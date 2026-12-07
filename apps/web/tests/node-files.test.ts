@@ -1,377 +1,240 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NodeChannel } from "../src/nodes/channel";
-import { EditorStore, isDirty, type FileTab } from "../src/nodes/editor";
+import { EditorStore, type FileTab, isDirty } from "../src/nodes/editor";
 import { NodeFiles } from "../src/nodes/files";
 import { languageFor } from "../src/nodes/language";
 import { LAYOUT_DEFAULTS, LAYOUT_KEY, loadLayout, saveLayout } from "../src/nodes/layout";
-import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
 import { FileTree, rootFor, TREE_WATCH_BUDGET, visibleEntries } from "../src/nodes/tree";
 import { FakeFs } from "./support/fakeFs";
 import { FakeNode, nodeCrypto, settle } from "./support/fakeNode";
+import { pinFakeNode } from "./support/workspace";
 
-beforeAll(() => {
-	vi.stubGlobal("crypto", nodeCrypto);
-});
-
-let node: FakeNode;
-let fs: FakeFs;
-let files: NodeFiles;
+const A = "/repo/a.ts", KA = `file:${A}`;
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const disposers: (() => void)[] = [];
+let node: FakeNode, fs: FakeFs, files: NodeFiles;
 
-/** A ready, pinned channel to a fake node whose files live in `fs`. */
+const track = <T extends { dispose(): void }>(x: T): T => (disposers.push(() => x.dispose()), x);
+const step = async (fn: () => unknown) => { await fn(); await settle(); };
+const makeTree = (root: string) => track(new FileTree(files, root));
+const settledTree = async (root: string) => { const t = makeTree(root); await settle(); return t; };
+const makeStore = (opts?: { echoWindowMs?: number }) => { const s = track(new EditorStore(opts)); s.setFiles(files); return s; };
+const fileTab = (store: EditorStore, path = A): FileTab => { const t = store.tab(`file:${path}`); if (t?.kind !== "file") throw new Error(`no file tab for ${path}`); return t; };
+const dirOf = (tree: FileTree, path: string) => tree.getSnapshot().dirs.get(path)!;
+const dirNames = (tree: FileTree, path: string) => dirOf(tree, path).entries.map((e) => e.name);
+const editSave = (store: EditorStore, text: string) => { store.edit(KA, text); return store.save(KA); };
+const openA = async (content: string, opts?: { echoWindowMs?: number }) => { fs.put(A, content); const s = makeStore(opts); await step(() => s.open(A)); return s; };
 async function connect(): Promise<NodeFiles> {
-	const identity = await clientIdentity(new MemoryKeyStore());
-	node.allowed.add(identity.fingerprint);
+	const { identity } = await pinFakeNode(node);
 	const channel = new NodeChannel(node.route(), { identity, pinned: node.identity.fingerprint });
-	await channel.start();
-	await settle();
+	await step(() => channel.start());
 	expect(channel.state.kind).toBe("ready");
-	const next = new NodeFiles(channel);
-	disposers.push(() => next.dispose());
-	return next;
+	return track(new NodeFiles(channel));
 }
-
-beforeEach(async () => {
-	node = await FakeNode.create("node-1");
-	fs = new FakeFs(node);
-	files = await connect();
-});
-
-afterEach(() => {
-	for (const dispose of disposers.splice(0)) dispose();
-});
-
-/** Waits, a macrotask at a time, until `check` holds: for what a timer or a watch brings, which `settle` does not wait on. */
 async function until(check: () => boolean, what: string): Promise<void> {
-	for (let round = 0; round < 2_000; round++) {
-		if (check()) return;
-		await settle(1);
-	}
+	for (let i = 0; i < 2_000; i++) { if (check()) return; await settle(1); }
 	throw new Error(`timed out waiting for ${what}`);
 }
 
-const fileTab = (store: EditorStore, path: string): FileTab => {
-	const tab = store.tab(`file:${path}`);
-	if (tab?.kind !== "file") throw new Error(`no file tab for ${path}`);
-	return tab;
-};
+beforeAll(() => vi.stubGlobal("crypto", nodeCrypto));
+beforeEach(async () => { node = await FakeNode.create("node-1"); fs = new FakeFs(node); files = await connect(); });
+afterEach(() => { for (const dispose of disposers.splice(0)) dispose(); });
 
 describe("the file tree", () => {
 	it("lists the root, loads directories when expanded, and refreshes on fs.changed", async () => {
-		fs.put("/repo/README.md", "# hi");
-		fs.put("/repo/src/a.ts", "a");
-		fs.put("/repo/.env", "SECRET=1");
-		const tree = new FileTree(files, "/repo");
-		disposers.push(() => tree.dispose());
-		await settle();
-		const root = tree.getSnapshot().dirs.get("/repo")!;
-		expect(root.status).toBe("ready");
-		expect(root.watched).toBe(true);
-		expect(visibleEntries(root.entries, false).map((entry) => entry.name)).toEqual(["src", "README.md"]);
-		expect(visibleEntries(root.entries, true).map((entry) => entry.name)).toEqual(["src", ".env", "README.md"]);
-		// Nothing below the root is read before it is expanded.
-		expect(node.received.filter((message) => message.type === "fs.readDir").map((message) => "path" in message && message.path)).toEqual(["/repo"]);
+		for (const [p, d] of [["/repo/README.md", "# hi"], ["/repo/src/a.ts", "a"], ["/repo/.env", "SECRET=1"]] as const) fs.put(p, d);
+		const tree = await settledTree("/repo");
+		const root = dirOf(tree, "/repo");
+		expect(root).toMatchObject({ status: "ready", watched: true });
+		expect([visibleEntries(root.entries, false).map((e) => e.name), visibleEntries(root.entries, true).map((e) => e.name)]).toEqual([["src", "README.md"], ["src", ".env", "README.md"]]);
+		expect(node.received.filter((m) => m.type === "fs.readDir").map((m) => "path" in m && m.path)).toEqual(["/repo"]);
 
-		tree.expand("/repo/src");
-		await settle();
-		expect(tree.getSnapshot().dirs.get("/repo/src")!.entries.map((entry) => entry.name)).toEqual(["a.ts"]);
-
-		fs.put("/repo/src/b.ts", "b");
-		await settle();
-		expect(tree.getSnapshot().dirs.get("/repo/src")!.entries.map((entry) => entry.name)).toEqual(["a.ts", "b.ts"]);
-
-		tree.collapse("/repo/src");
-		await settle();
-		expect(tree.getSnapshot().dirs.has("/repo/src")).toBe(false);
-		expect([...fs.watches.values()]).toEqual(["/repo"]);
+		await step(() => tree.expand("/repo/src"));
+		expect(dirNames(tree, "/repo/src")).toEqual(["a.ts"]);
+		await step(() => fs.put("/repo/src/b.ts", "b"));
+		expect(dirNames(tree, "/repo/src")).toEqual(["a.ts", "b.ts"]);
+		await step(() => tree.collapse("/repo/src"));
+		expect([tree.getSnapshot().dirs.has("/repo/src"), [...fs.watches.values()]]).toEqual([false, ["/repo"]]);
 	});
 
 	it("shows that the node cut a long listing short", async () => {
 		fs.maxEntries = 3;
 		for (const name of ["a", "b", "c", "d", "e"]) fs.put(`/big/${name}`, name);
-		const tree = new FileTree(files, "/big");
-		disposers.push(() => tree.dispose());
-		await settle();
-		const view = tree.getSnapshot().dirs.get("/big")!;
-		expect(view.truncated).toBe(true);
-		expect(view.entries).toHaveLength(3);
+		const view = dirOf(await settledTree("/big"), "/big");
+		expect([view.truncated, view.entries.length]).toEqual([true, 3]);
 	});
 
 	it("reports a directory it cannot list, and keeps its watches within budget", async () => {
 		fs.put("/repo/file.txt", "x");
-		const tree = new FileTree(files, "/repo/missing");
-		disposers.push(() => tree.dispose());
-		await settle();
-		expect(tree.getSnapshot().dirs.get("/repo/missing")).toMatchObject({ status: "failed", error: expect.stringMatching(/^not_found/), watched: false });
+		expect(dirOf(await settledTree("/repo/missing"), "/repo/missing")).toMatchObject({ status: "failed", error: expect.stringMatching(/^not_found/), watched: false });
 
-		for (let i = 0; i < TREE_WATCH_BUDGET + 5; i++) fs.put(`/many/d${String(i).padStart(2, "0")}/f`, "x");
-		const many = new FileTree(files, "/many");
-		disposers.push(() => many.dispose());
-		for (let i = 0; i < TREE_WATCH_BUDGET + 5; i++) many.expand(`/many/d${String(i).padStart(2, "0")}`);
-		await until(() => [...many.getSnapshot().dirs.values()].every((dir) => dir.status === "ready"), "every listing");
-		await settle();
+		const names = Array.from({ length: TREE_WATCH_BUDGET + 5 }, (_, i) => `/many/d${String(i).padStart(2, "0")}`);
+		for (const dir of names) fs.put(`${dir}/f`, "x");
+		const many = makeTree("/many");
+		for (const dir of names) many.expand(dir);
+		await step(() => until(() => [...many.getSnapshot().dirs.values()].every((d) => d.status === "ready"), "every listing"));
 		expect(fs.watches.size).toBeLessThanOrEqual(TREE_WATCH_BUDGET + 1);
-		expect(many.getSnapshot().dirs.get("/many/d44")).toMatchObject({ status: "ready", watched: false });
+		expect(dirOf(many, "/many/d44")).toMatchObject({ status: "ready", watched: false });
 	});
 });
 
 describe("editor tabs", () => {
 	it("opens text, and says why it does not open binary, large, or missing files", async () => {
-		fs.put("/repo/a.ts", "const a = 1;\n");
+		fs.put(A, "const a = 1;\n");
 		fs.put("/repo/logo.png", "", { binary: true });
 		fs.put("/repo/big.log", "x".repeat(512 * 1024 + 1));
-		const store = new EditorStore();
-		store.setFiles(files);
-		await store.open("/repo/a.ts");
-		await store.open("/repo/logo.png");
-		await store.open("/repo/big.log");
-		await store.open("/repo/gone.txt");
-		expect(store.getSnapshot().tabs.map((tab) => (tab.kind === "file" ? tab.body.kind : tab.kind))).toEqual(["text", "binary", "too_large", "missing"]);
-		expect(store.getSnapshot().tabs.map((tab) => tab.key)).toEqual([
-			"file:/repo/a.ts",
-			"file:/repo/logo.png",
-			"file:/repo/big.log",
-			"file:/repo/gone.txt",
+		const store = makeStore();
+		const paths = [A, "/repo/logo.png", "/repo/big.log", "/repo/gone.txt"];
+		for (const p of paths) await store.open(p);
+		expect(store.getSnapshot().tabs.map((t) => [t.key, t.kind === "file" ? t.body.kind : t.kind])).toEqual([
+			[KA, "text"], ["file:/repo/logo.png", "binary"], ["file:/repo/big.log", "too_large"], ["file:/repo/gone.txt", "missing"],
 		]);
 		await settle();
-		expect(fileTab(store, "/repo/a.ts").watched).toBe(true);
+		expect(fileTab(store).watched).toBe(true);
 		store.close("file:/repo/gone.txt");
-		expect(store.getSnapshot().tabs.map((tab) => tab.key)).toEqual(["file:/repo/a.ts", "file:/repo/logo.png", "file:/repo/big.log"]);
-		store.dispose();
+		expect(store.getSnapshot().tabs.map((t) => t.key)).toEqual(paths.slice(0, 3).map((p) => `file:${p}`));
 	});
 
 	it("saves with the mtime and size it read, marks the tab dirty until then, and swallows the save's echo", async () => {
-		fs.put("/repo/a.ts", "one");
-		const store = new EditorStore({ echoWindowMs: 200 });
-		store.setFiles(files);
-		await store.open("/repo/a.ts");
+		const store = await openA("one", { echoWindowMs: 200 });
+		const before = fs.stat(A)!;
+		store.edit(KA, "two");
+		expect(isDirty(fileTab(store))).toBe(true);
+		expect([await store.save(KA), fs.writes, fs.files.get(A)!.data, isDirty(fileTab(store))]).toEqual([
+			"saved", [{ path: A, expected: { mtimeMs: before.mtimeMs, size: before.size } }], "two", false,
+		]);
 		await settle();
-		const before = fs.stat("/repo/a.ts")!;
-		store.edit("file:/repo/a.ts", "two");
-		expect(isDirty(fileTab(store, "/repo/a.ts"))).toBe(true);
-		expect(await store.save("file:/repo/a.ts")).toBe("saved");
-		expect(fs.writes).toEqual([{ path: "/repo/a.ts", expected: { mtimeMs: before.mtimeMs, size: before.size } }]);
-		expect(fs.files.get("/repo/a.ts")!.data).toBe("two");
-		expect(isDirty(fileTab(store, "/repo/a.ts"))).toBe(false);
-		await settle();
-		const reads = () => node.received.filter((message) => message.type === "fs.read").length;
-		// The save's own fs.changed reads nothing within the window...
+		const reads = () => node.received.filter((m) => m.type === "fs.read").length;
 		const readsAfterSave = reads();
-		fs.changed("/repo/a.ts");
-		await settle();
+		await step(() => fs.changed(A));
 		expect(reads()).toBe(readsAfterSave);
-		// ...and, as something changed during it, the file is read once when it ends: unchanged, so nothing to show.
-		await new Promise((resolve) => setTimeout(resolve, 250));
-		await settle();
-		expect(reads()).toBe(readsAfterSave + 1);
-		expect(fileTab(store, "/repo/a.ts").disk).toBeUndefined();
-		// A second save uses the stat of the first.
-		store.edit("file:/repo/a.ts", "three");
-		expect(await store.save("file:/repo/a.ts")).toBe("saved");
-		expect(fs.writes[1]!.expected).toEqual({ mtimeMs: fs.stat("/repo/a.ts")!.mtimeMs - 10, size: 3 });
-		store.dispose();
+		await step(() => wait(250));
+		expect([reads(), fileTab(store).disk]).toEqual([readsAfterSave + 1, undefined]);
+		expect([await editSave(store, "three"), fs.writes[1]!.expected]).toEqual(["saved", { mtimeMs: fs.stat(A)!.mtimeMs - 10, size: 3 }]);
 	});
 
 	it("still sees a real change hidden behind the save's echo", async () => {
-		fs.put("/repo/a.ts", "one");
-		const store = new EditorStore({ echoWindowMs: 150 });
-		store.setFiles(files);
-		await store.open("/repo/a.ts");
-		store.edit("file:/repo/a.ts", "two");
-		await store.save("file:/repo/a.ts");
-		fs.put("/repo/a.ts", "from the shell");
-		await settle();
-		expect(fileTab(store, "/repo/a.ts").body).toMatchObject({ text: "two" });
-		await new Promise((resolve) => setTimeout(resolve, 200));
-		await settle();
-		// A clean buffer follows the file.
-		expect(fileTab(store, "/repo/a.ts").body).toMatchObject({ kind: "text", text: "from the shell", saved: "from the shell" });
-		store.dispose();
+		const store = await openA("one", { echoWindowMs: 150 });
+		await editSave(store, "two");
+		await step(() => fs.put(A, "from the shell"));
+		expect(fileTab(store).body).toMatchObject({ text: "two" });
+		await step(() => wait(200));
+		expect(fileTab(store).body).toMatchObject({ kind: "text", text: "from the shell", saved: "from the shell" });
 	});
 
 	it("reloads a clean buffer on an external change, and keeps a dirty one with the change beside it", async () => {
-		fs.put("/repo/a.ts", "one");
-		const store = new EditorStore({ echoWindowMs: 50 });
-		store.setFiles(files);
-		await store.open("/repo/a.ts");
-		await settle();
-		fs.put("/repo/a.ts", "two");
-		await settle();
-		expect(fileTab(store, "/repo/a.ts").body).toMatchObject({ text: "two", saved: "two" });
-
-		store.edit("file:/repo/a.ts", "mine");
-		fs.put("/repo/a.ts", "theirs");
-		await settle();
-		const tab = fileTab(store, "/repo/a.ts");
-		expect(tab.body).toMatchObject({ text: "mine" });
-		expect(tab.disk).toMatchObject({ kind: "changed", text: "theirs" });
-
-		// A touch that keeps the content adopts the new stat and shows nothing.
-		store.reload("file:/repo/a.ts");
-		await settle();
-		const mtime = fileTab(store, "/repo/a.ts").body.kind === "text" && (fileTab(store, "/repo/a.ts").body as { stat: { mtimeMs: number } }).stat.mtimeMs;
-		fs.put("/repo/a.ts", "theirs");
-		await settle();
-		const touched = fileTab(store, "/repo/a.ts");
+		const store = await openA("one", { echoWindowMs: 50 });
+		await step(() => fs.put(A, "two"));
+		expect(fileTab(store).body).toMatchObject({ text: "two", saved: "two" });
+		store.edit(KA, "mine");
+		await step(() => fs.put(A, "theirs"));
+		expect(fileTab(store)).toMatchObject({ body: { text: "mine" }, disk: { kind: "changed", text: "theirs" } });
+		await step(() => store.reload(KA));
+		const before = fileTab(store).body;
+		const mtime = before.kind === "text" ? before.stat.mtimeMs : 0;
+		await step(() => fs.put(A, "theirs"));
+		const touched = fileTab(store);
 		expect(touched.disk).toBeUndefined();
-		expect(touched.body.kind === "text" && touched.body.stat.mtimeMs).toBeGreaterThan(mtime as number);
-		store.dispose();
+		expect(touched.body.kind === "text" && touched.body.stat.mtimeMs).toBeGreaterThan(mtime);
 	});
 
 	it("turns a refused save into a conflict: compare reads the disk, overwrite writes over its stat, reload drops the edits", async () => {
-		fs.put("/repo/a.ts", "base");
-		const store = new EditorStore({ echoWindowMs: 50 });
-		store.setFiles(files);
-		await store.open("/repo/a.ts");
-		// Changed behind the watch's back: the daemon is the judge.
-		fs.put("/repo/a.ts", "theirs", { silent: true });
-		store.edit("file:/repo/a.ts", "mine");
-		expect(await store.save("file:/repo/a.ts")).toBe("conflict");
-		expect(fs.files.get("/repo/a.ts")!.data).toBe("theirs");
-		let tab = fileTab(store, "/repo/a.ts");
-		expect(tab.disk).toMatchObject({ kind: "conflict", stat: { size: 6 } });
+		const store = await openA("base", { echoWindowMs: 50 });
+		fs.put(A, "theirs", { silent: true });
+		expect([await editSave(store, "mine"), fs.files.get(A)!.data]).toEqual(["conflict", "theirs"]);
+		expect(fileTab(store).disk).toMatchObject({ kind: "conflict", stat: { size: 6 } });
 
-		// The node changes the file again: still the conflict, now with the newer content.
-		fs.put("/repo/a.ts", "theirs!");
-		await settle();
-		expect(fileTab(store, "/repo/a.ts").disk).toMatchObject({ kind: "conflict", stat: { size: 7 }, text: "theirs!" });
+		await step(() => fs.put(A, "theirs!"));
+		expect(fileTab(store).disk).toMatchObject({ kind: "conflict", stat: { size: 7 }, text: "theirs!" });
+		await store.compare(KA, true);
+		expect(fileTab(store)).toMatchObject({ compare: true, disk: { kind: "conflict", text: "theirs!" } });
 
-		await store.compare("file:/repo/a.ts", true);
-		tab = fileTab(store, "/repo/a.ts");
-		expect(tab.compare).toBe(true);
-		expect(tab.disk).toMatchObject({ kind: "conflict", text: "theirs!" });
-
-		expect(await store.overwrite("file:/repo/a.ts")).toBe("saved");
-		expect(fs.files.get("/repo/a.ts")!.data).toBe("mine");
+		expect([await store.overwrite(KA), fs.files.get(A)!.data, fileTab(store).disk, fileTab(store).compare]).toEqual(["saved", "mine", undefined, false]);
 		expect(fs.writes.at(-1)!.expected).toMatchObject({ size: 7 });
-		tab = fileTab(store, "/repo/a.ts");
-		expect(tab.disk).toBeUndefined();
-		expect(tab.compare).toBe(false);
 
-		fs.put("/repo/a.ts", "again", { silent: true });
-		store.edit("file:/repo/a.ts", "mine 2");
-		expect(await store.save("file:/repo/a.ts")).toBe("conflict");
-		await store.reload("file:/repo/a.ts");
-		tab = fileTab(store, "/repo/a.ts");
-		expect(tab.body).toMatchObject({ text: "again", saved: "again" });
-		expect(tab.disk).toBeUndefined();
-		store.dispose();
+		fs.put(A, "again", { silent: true });
+		expect(await editSave(store, "mine 2")).toBe("conflict");
+		await store.reload(KA);
+		expect(fileTab(store).body).toMatchObject({ text: "again", saved: "again" });
+		expect(fileTab(store).disk).toBeUndefined();
 	});
 
 	it("keeps a deleted file's buffer and saves it as a new file", async () => {
-		fs.put("/repo/a.ts", "one");
-		const store = new EditorStore({ echoWindowMs: 50 });
-		store.setFiles(files);
-		await store.open("/repo/a.ts");
+		const store = await openA("one", { echoWindowMs: 50 });
+		store.edit(KA, "keep me");
+		await step(() => fs.remove(A));
+		expect(fileTab(store).disk).toEqual({ kind: "deleted" });
+		expect([await store.save(KA), fs.writes.at(-1)!.expected, fs.files.get(A)!.data]).toEqual(["saved", { absent: true }, "keep me"]);
 		await settle();
-		store.edit("file:/repo/a.ts", "keep me");
-		fs.remove("/repo/a.ts");
-		await settle();
-		expect(fileTab(store, "/repo/a.ts").disk).toEqual({ kind: "deleted" });
-		expect(await store.save("file:/repo/a.ts")).toBe("saved");
-		expect(fs.writes.at(-1)!.expected).toEqual({ absent: true });
-		expect(fs.files.get("/repo/a.ts")!.data).toBe("keep me");
-		await settle();
-		expect(fileTab(store, "/repo/a.ts").watched).toBe(true);
-		store.dispose();
+		expect(fileTab(store).watched).toBe(true);
 	});
 
 	it("checks open files again on a new channel", async () => {
-		fs.put("/repo/a.ts", "one");
-		const store = new EditorStore();
-		store.setFiles(files);
-		await store.open("/repo/a.ts");
-		await settle();
-		store.setFiles(undefined);
-		// The fake node has one channel at a time: let the old one finish its unwatch. Its watches end with it.
-		await settle();
+		const store = await openA("one");
+		await step(() => store.setFiles(undefined));
 		fs.watches.clear();
-		fs.put("/repo/a.ts", "changed while away");
-		const next = await connect();
-		store.setFiles(next);
-		await settle();
-		expect(fileTab(store, "/repo/a.ts")).toMatchObject({ watched: true, body: { text: "changed while away" } });
-		store.dispose();
+		fs.put(A, "changed while away");
+		await step(async () => store.setFiles(await connect()));
+		expect(fileTab(store)).toMatchObject({ watched: true, body: { text: "changed while away" } });
 	});
 
 	it("diffs the working file against the index, and the index against HEAD", async () => {
-		fs.put("/repo/a.ts", "working");
-		fs.index.set("/repo/a.ts", "staged");
-		fs.head.set("/repo/a.ts", "committed");
+		fs.put(A, "working");
+		fs.index.set(A, "staged");
+		fs.head.set(A, "committed");
 		fs.put("/repo/new.ts", "brand new");
-		const store = new EditorStore();
-		store.setFiles(files);
-		await store.openDiff("/repo/a.ts", "worktree");
-		await store.openDiff("/repo/a.ts", "staged");
-		await store.openDiff("/repo/new.ts", "worktree");
-		expect(store.getSnapshot().tabs.map((tab) => tab.key)).toEqual([
-			"diff:worktree:/repo/a.ts",
-			"diff:staged:/repo/a.ts",
-			"diff:worktree:/repo/new.ts",
+		const store = makeStore();
+		for (const [p, kind] of [[A, "worktree"], [A, "staged"], ["/repo/new.ts", "worktree"]] as const) await store.openDiff(p, kind);
+		expect(store.getSnapshot().tabs.map((t) => t.kind === "diff" && [t.key, t.labels.join(" → "), t.original, t.modified])).toEqual([
+			["diff:worktree:/repo/a.ts", "Index → Working tree", "staged", "working"],
+			["diff:staged:/repo/a.ts", "HEAD → Index", "committed", "staged"],
+			["diff:worktree:/repo/new.ts", "Index → Working tree", "", "brand new"],
 		]);
-		const diffs = store.getSnapshot().tabs.map((tab) => tab.kind === "diff" && [tab.labels.join(" → "), tab.original, tab.modified]);
-		expect(diffs).toEqual([
-			["Index → Working tree", "staged", "working"],
-			["HEAD → Index", "committed", "staged"],
-			["Index → Working tree", "", "brand new"],
-		]);
-
 		fs.unsupported.add("fs.gitShow");
 		await store.refreshDiff("diff:worktree:/repo/a.ts");
 		expect(store.tab("diff:worktree:/repo/a.ts")).toMatchObject({ status: "failed", error: expect.stringMatching(/update it/) });
-		store.dispose();
 	});
 
 	it("reveals a requested line and column, and bumps the reveal serial when reopened at the same place", async () => {
 		fs.put("/repo/src/a.ts", "one\ntwo\nthree\n");
-		const store = new EditorStore();
-		store.setFiles(files);
+		const store = makeStore();
 		await store.open("/repo/src/a.ts", { line: 3, column: 2 });
 		const first = fileTab(store, "/repo/src/a.ts");
-		expect(first.body).toMatchObject({ kind: "text", text: "one\ntwo\nthree\n" });
-		expect(first.reveal).toMatchObject({ line: 3, column: 2 });
-
-		// Asked again for the same place: the same tab, revealed again.
+		expect(first).toMatchObject({ body: { kind: "text", text: "one\ntwo\nthree\n" }, reveal: { line: 3, column: 2 } });
 		await store.open("/repo/src/a.ts", { line: 3, column: 2 });
 		expect(store.getSnapshot().tabs).toHaveLength(1);
 		expect(fileTab(store, "/repo/src/a.ts").reveal!.serial).toBeGreaterThan(first.reveal!.serial);
-		store.dispose();
 	});
 });
 
 describe("the tree's root", () => {
 	const projects = [{ path: "/home/me/code" }, { path: "/home/me/code/pika" }, { path: "/srv/site" }];
 	it("is the innermost project holding the pane's cwd, else the cwd, else the first project or home", () => {
-		expect(rootFor(projects, "/home/me/code/pika/web/src", "/home/me")).toBe("/home/me/code/pika");
-		expect(rootFor(projects, "/home/me/code/other", "/home/me")).toBe("/home/me/code");
-		expect(rootFor(projects, "/home/me/code/pikachu", "/home/me")).toBe("/home/me/code");
-		expect(rootFor(projects, "/tmp/scratch", "/home/me")).toBe("/tmp/scratch");
-		expect(rootFor(projects, undefined, "/home/me")).toBe("/home/me/code");
-		expect(rootFor([], undefined, "/home/me")).toBe("/home/me");
+		for (const [list, cwd, want] of [
+			[projects, "/home/me/code/pika/web/src", "/home/me/code/pika"], [projects, "/home/me/code/other", "/home/me/code"],
+			[projects, "/home/me/code/pikachu", "/home/me/code"], [projects, "/tmp/scratch", "/tmp/scratch"],
+			[projects, undefined, "/home/me/code"], [[], undefined, "/home/me"],
+		] as const) expect(rootFor(list, cwd, "/home/me")).toBe(want);
 	});
 });
 
 describe("languageFor", () => {
 	const languages = [
-		{ id: "typescript", extensions: [".ts", ".tsx"] },
-		{ id: "dockerfile", extensions: [".dockerfile"], filenames: ["Dockerfile"] },
-		{ id: "markdown", extensions: [".md"] },
-		{ id: "declarations", extensions: [".d.ts"] },
+		{ id: "typescript", extensions: [".ts", ".tsx"] }, { id: "dockerfile", extensions: [".dockerfile"], filenames: ["Dockerfile"] },
+		{ id: "markdown", extensions: [".md"] }, { id: "declarations", extensions: [".d.ts"] },
 	];
 	it("matches file names, then the longest extension, case-insensitively", () => {
-		expect(languageFor("/r/src/App.TSX", languages)).toBe("typescript");
-		expect(languageFor("/r/Dockerfile", languages)).toBe("dockerfile");
-		expect(languageFor("/r/types.d.ts", languages)).toBe("declarations");
-		expect(languageFor("/r/README.md", languages)).toBe("markdown");
-		expect(languageFor("/r/.md", languages)).toBe("plaintext");
-		expect(languageFor("/r/Makefile", languages)).toBe("plaintext");
+		for (const [path, want] of [
+			["/r/src/App.TSX", "typescript"], ["/r/Dockerfile", "dockerfile"], ["/r/types.d.ts", "declarations"],
+			["/r/README.md", "markdown"], ["/r/.md", "plaintext"], ["/r/Makefile", "plaintext"],
+		] as const) expect(languageFor(path, languages)).toBe(want);
 	});
 });
 
 describe("the page's layout", () => {
 	it("keeps widths within bounds and falls back to defaults", () => {
 		const store = new Map<string, string>();
-		const storage = { getItem: (key: string) => store.get(key) ?? null, setItem: (key: string, value: string) => void store.set(key, value) };
+		const storage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) };
 		expect(loadLayout(storage)).toEqual(LAYOUT_DEFAULTS);
 		saveLayout({ ...LAYOUT_DEFAULTS, rail: 300, filesOpen: false }, storage);
 		expect(loadLayout(storage)).toMatchObject({ rail: 300, filesOpen: false });

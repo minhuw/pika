@@ -1,17 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WorkspaceProjectRow } from "../src/lib/api";
-import { WorkspaceProjects } from "../src/nodes/workspace-projects";
 import { IndexedDbKeyStore, type PinnedNode } from "../src/nodes/identity";
-
-function deferred<T>() {
-	let resolve!: (value: T) => void;
-	let reject!: (reason?: unknown) => void;
-	const promise = new Promise<T>((res, rej) => {
-		resolve = res;
-		reject = rej;
-	});
-	return { promise, resolve, reject };
-}
+import { WorkspaceProjects } from "../src/nodes/workspace-projects";
+import { createDeferred as deferred } from "./support/workspace";
 
 interface FakeOpenRequest {
 	result: FakeDb | undefined;
@@ -28,51 +19,31 @@ interface FakeDb {
 	close: ReturnType<typeof vi.fn>;
 	onclose: (() => void) | null;
 	onversionchange: (() => void) | null;
-	transaction: (name: string, mode: IDBTransactionMode) => {
-		objectStore: (storeName: string) => {
-			getAll: () => IDBRequest<PinnedNode[]>;
-		};
-	};
+	transaction: (name: string, mode: IDBTransactionMode) => { objectStore: (storeName: string) => { getAll: () => IDBRequest<PinnedNode[]> } };
 }
 
-function makeFakeDb(pins: PinnedNode[]): FakeDb {
-	return {
-		objectStoreNames: { contains: () => true },
-		createObjectStore: vi.fn(),
-		close: vi.fn(),
-		onclose: null,
-		onversionchange: null,
-		transaction: () => ({
-			objectStore: () => ({
-				getAll: () => {
-					const req = {
-						result: pins,
-						error: null,
-						onsuccess: null as (() => void) | null,
-						onerror: null as (() => void) | null,
-					};
-					queueMicrotask(() => req.onsuccess?.());
-					return req as unknown as IDBRequest<PinnedNode[]>;
-				},
-			}),
+const makeFakeDb = (pins: PinnedNode[]): FakeDb => ({
+	objectStoreNames: { contains: () => true },
+	createObjectStore: vi.fn(),
+	close: vi.fn(),
+	onclose: null,
+	onversionchange: null,
+	transaction: () => ({
+		objectStore: () => ({
+			getAll: () => {
+				const req = { result: pins, error: null, onsuccess: null as (() => void) | null, onerror: null as (() => void) | null };
+				queueMicrotask(() => req.onsuccess?.());
+				return req as unknown as IDBRequest<PinnedNode[]>;
+			},
 		}),
-	};
-}
+	}),
+});
 
-function makeOpenRequest(): FakeOpenRequest {
-	return {
-		result: undefined,
-		error: null,
-		onupgradeneeded: null,
-		onsuccess: null,
-		onerror: null,
-		onblocked: null,
-	};
-}
+const makeOpenRequest = (): FakeOpenRequest => ({ result: undefined, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null });
+const stubIdb = (open: () => FakeOpenRequest) => Object.defineProperty(globalThis, "indexedDB", { configurable: true, value: { open } });
 
 describe("IndexedDbKeyStore.#open retry cache", () => {
 	const originalIndexedDB = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
-
 	afterEach(() => {
 		if (originalIndexedDB) Object.defineProperty(globalThis, "indexedDB", originalIndexedDB);
 		else Reflect.deleteProperty(globalThis, "indexedDB");
@@ -82,69 +53,38 @@ describe("IndexedDbKeyStore.#open retry cache", () => {
 		const pin: PinnedNode = { node: "node-1", fingerprint: "fp-1", publicKey: "pk-1", name: "Node 1", pinnedAt: 1 };
 		const db = makeFakeDb([pin]);
 		let opens = 0;
-
-		Object.defineProperty(globalThis, "indexedDB", {
-			configurable: true,
-			value: {
-				open: () => {
-					opens++;
-					const req = makeOpenRequest();
-					if (opens === 1) {
-						req.error = new Error("transient open failure");
-						queueMicrotask(() => req.onerror?.());
-					} else {
-						req.result = db;
-						queueMicrotask(() => req.onsuccess?.());
-					}
-					return req;
-				},
-			},
+		stubIdb(() => {
+			opens++;
+			const req = makeOpenRequest();
+			if (opens === 1) { req.error = new Error("transient open failure"); queueMicrotask(() => req.onerror?.()); }
+			else { req.result = db; queueMicrotask(() => req.onsuccess?.()); }
+			return req;
 		});
-
 		const store = new IndexedDbKeyStore();
 		await expect(store.pins()).rejects.toThrow("transient open failure");
 		expect(opens).toBe(1);
-
 		await expect(store.pins()).resolves.toEqual([pin]);
 		expect(opens).toBe(2);
-
-		// Once open succeeds, subsequent calls reuse the cached connection.
 		await expect(store.pins()).resolves.toEqual([pin]);
 		expect(opens).toBe(2);
 	});
 
 	it("clears the cached promise on onblocked and closes any late-arriving orphaned connection", async () => {
-		const orphanedDb = makeFakeDb([]);
-		const freshDb = makeFakeDb([]);
+		const [orphanedDb, freshDb] = [makeFakeDb([]), makeFakeDb([])];
 		let firstReq: FakeOpenRequest | undefined;
 		let opens = 0;
-
-		Object.defineProperty(globalThis, "indexedDB", {
-			configurable: true,
-			value: {
-				open: () => {
-					opens++;
-					const req = makeOpenRequest();
-					if (opens === 1) {
-						firstReq = req;
-						queueMicrotask(() => req.onblocked?.());
-					} else {
-						req.result = freshDb;
-						queueMicrotask(() => req.onsuccess?.());
-					}
-					return req;
-				},
-			},
+		stubIdb(() => {
+			opens++;
+			const req = makeOpenRequest();
+			if (opens === 1) { firstReq = req; queueMicrotask(() => req.onblocked?.()); }
+			else { req.result = freshDb; queueMicrotask(() => req.onsuccess?.()); }
+			return req;
 		});
-
 		const store = new IndexedDbKeyStore();
 		await expect(store.pins()).rejects.toThrow(/blocked/);
-
-		// Late onsuccess on the abandoned request closes the orphaned DB instead of leaking it.
 		firstReq!.result = orphanedDb;
 		firstReq!.onsuccess?.();
 		expect(orphanedDb.close).toHaveBeenCalledTimes(1);
-
 		await expect(store.pins()).resolves.toEqual([]);
 		expect(opens).toBe(2);
 	});
@@ -152,21 +92,13 @@ describe("IndexedDbKeyStore.#open retry cache", () => {
 	it("clears the cached promise when indexedDB.open throws synchronously", async () => {
 		const db = makeFakeDb([]);
 		let opens = 0;
-
-		Object.defineProperty(globalThis, "indexedDB", {
-			configurable: true,
-			value: {
-				open: () => {
-					opens++;
-					if (opens === 1) throw new Error("storage temporarily unavailable");
-					const req = makeOpenRequest();
-					req.result = db;
-					queueMicrotask(() => req.onsuccess?.());
-					return req;
-				},
-			},
+		stubIdb(() => {
+			if (++opens === 1) throw new Error("storage temporarily unavailable");
+			const req = makeOpenRequest();
+			req.result = db;
+			queueMicrotask(() => req.onsuccess?.());
+			return req;
 		});
-
 		const store = new IndexedDbKeyStore();
 		await expect(store.pins()).rejects.toThrow("storage temporarily unavailable");
 		await expect(store.pins()).resolves.toEqual([]);
@@ -176,27 +108,18 @@ describe("IndexedDbKeyStore.#open retry cache", () => {
 	it("clears the cached promise on db.onclose and db.onversionchange so later calls reopen", async () => {
 		const dbs = [makeFakeDb([]), makeFakeDb([]), makeFakeDb([])];
 		let opens = 0;
-
-		Object.defineProperty(globalThis, "indexedDB", {
-			configurable: true,
-			value: {
-				open: () => {
-					const req = makeOpenRequest();
-					req.result = dbs[opens++]!;
-					queueMicrotask(() => req.onsuccess?.());
-					return req;
-				},
-			},
+		stubIdb(() => {
+			const req = makeOpenRequest();
+			req.result = dbs[opens++]!;
+			queueMicrotask(() => req.onsuccess?.());
+			return req;
 		});
-
 		const store = new IndexedDbKeyStore();
 		await store.pins();
 		expect(opens).toBe(1);
-
 		dbs[0]!.onclose?.();
 		await store.pins();
 		expect(opens).toBe(2);
-
 		dbs[1]!.onversionchange?.();
 		expect(dbs[1]!.close).toHaveBeenCalledTimes(1);
 		await store.pins();
@@ -215,18 +138,10 @@ describe("loadHighlighter retry cache", () => {
 		let attempts = 0;
 		const highlightFn = vi.fn((code: string) => `<span class="tok">${code}</span>`);
 		vi.doMock("../src/lib/highlight-languages", () => {
-			attempts++;
-			if (attempts === 1) throw new Error("chunk load failed");
-			return {
-				default: {
-					getLanguage: (lang: string) => (lang === "typescript" ? {} : undefined),
-					highlight: (code: string) => ({ value: highlightFn(code) }),
-				},
-			};
+			if (++attempts === 1) throw new Error("chunk load failed");
+			return { default: { getLanguage: (lang: string) => (lang === "typescript" ? {} : undefined), highlight: (code: string) => ({ value: highlightFn(code) }) } };
 		});
-
 		const { loadHighlighter } = await import("../src/lib/highlight");
-
 		const firstError = await loadHighlighter().catch((error: unknown) => error);
 		expect(firstError).toBeInstanceOf(Error);
 		expect(String((firstError as Error & { cause?: unknown }).cause ?? firstError)).toContain("chunk load failed");
@@ -237,8 +152,6 @@ describe("loadHighlighter retry cache", () => {
 		expect(attempts).toBe(2);
 		expect(highlighter("const x = 1", "typescript")).toBe('<span class="tok">const x = 1</span>');
 		expect(highlighter("const x = 1", "unknown-lang")).toBeNull();
-
-		// Once loaded, subsequent calls reuse the cached promise without re-importing.
 		expect(loadHighlighter()).toBe(secondPromise);
 		expect(attempts).toBe(2);
 	});
@@ -247,66 +160,48 @@ describe("loadHighlighter retry cache", () => {
 describe("WorkspaceProjects.#change optimistic rollback race", () => {
 	const key = "repo:https://example.invalid/org/app";
 	const initial: WorkspaceProjectRow = { key, name: "Initial", collapsed: false, updatedAt: "2026-11-12T00:00:00Z" };
+	const committedB: WorkspaceProjectRow = { key, name: "Second", collapsed: false, updatedAt: "2026-11-12T02:00:00Z" };
+	const loadStore = async (patch: () => Promise<WorkspaceProjectRow>, remove: () => Promise<{ deleted: boolean }> = async () => ({ deleted: true })) => {
+		const store = new WorkspaceProjects({ list: async () => ({ projects: [initial] }), patch, remove });
+		await store.load();
+		return store;
+	};
 
 	it("does not roll back over a newer in-flight optimistic change when an earlier request fails", async () => {
-		const reqA = deferred<WorkspaceProjectRow>();
-		const reqB = deferred<WorkspaceProjectRow>();
+		const [reqA, reqB] = [deferred<WorkspaceProjectRow>(), deferred<WorkspaceProjectRow>()];
 		let patchCount = 0;
-
-		const store = new WorkspaceProjects({
-			list: async () => ({ projects: [initial] }),
-			patch: () => (++patchCount === 1 ? reqA.promise : reqB.promise),
-			remove: async () => ({ deleted: true }),
-		});
-		await store.load();
-
+		const store = await loadStore(() => (++patchCount === 1 ? reqA.promise : reqB.promise));
 		const listener = vi.fn();
 		store.subscribe(listener);
 
 		const callA = store.rename(key, "First");
 		expect(store.row(key)?.name).toBe("First");
-
 		const callB = store.rename(key, "Second");
 		expect(store.row(key)?.name).toBe("Second");
+		const beforeFail = listener.mock.calls.length;
 
-		const notificationsBeforeAFails = listener.mock.calls.length;
-
-		// Request A fails while B is still in flight: B's optimistic state must remain intact.
 		reqA.reject(new Error("request A failed"));
 		await expect(callA).rejects.toThrow("request A failed");
 		expect(store.row(key)?.name).toBe("Second");
-		expect(listener).toHaveBeenCalledTimes(notificationsBeforeAFails);
+		expect(listener).toHaveBeenCalledTimes(beforeFail);
 
-		// Request B then commits cleanly.
-		const committedB: WorkspaceProjectRow = { key, name: "Second", collapsed: false, updatedAt: "2026-11-12T02:00:00Z" };
 		reqB.resolve(committedB);
 		await callB;
 		expect(store.row(key)).toEqual(committedB);
 	});
 
 	it("does not roll back over a newer already-committed change when an earlier request fails", async () => {
-		const reqA = deferred<WorkspaceProjectRow>();
-		const reqB = deferred<WorkspaceProjectRow>();
+		const [reqA, reqB] = [deferred<WorkspaceProjectRow>(), deferred<WorkspaceProjectRow>()];
 		let patchCount = 0;
-
-		const store = new WorkspaceProjects({
-			list: async () => ({ projects: [initial] }),
-			patch: () => (++patchCount === 1 ? reqA.promise : reqB.promise),
-			remove: async () => ({ deleted: true }),
-		});
-		await store.load();
-
+		const store = await loadStore(() => (++patchCount === 1 ? reqA.promise : reqB.promise));
 		const callA = store.rename(key, "First");
 		const callB = store.rename(key, "Second");
-
-		const committedB: WorkspaceProjectRow = { key, name: "Second", collapsed: false, updatedAt: "2026-11-12T02:00:00Z" };
 		reqB.resolve(committedB);
 		await callB;
 		expect(store.row(key)).toEqual(committedB);
 
 		const listener = vi.fn();
 		store.subscribe(listener);
-
 		reqA.reject(new Error("stale A failed"));
 		await expect(callA).rejects.toThrow("stale A failed");
 		expect(store.row(key)).toEqual(committedB);
@@ -314,24 +209,14 @@ describe("WorkspaceProjects.#change optimistic rollback race", () => {
 	});
 
 	it("rolls back a standalone failed patch to the previous row (or deletes if none existed) and notifies listeners", async () => {
-		const store = new WorkspaceProjects({
-			list: async () => ({ projects: [initial] }),
-			patch: async () => {
-				throw new Error("server rejected");
-			},
-			remove: async () => ({ deleted: true }),
-		});
-		await store.load();
-
+		const store = await loadStore(async () => { throw new Error("server rejected"); });
 		const listener = vi.fn();
 		store.subscribe(listener);
 
-		// Existing row rolls back to `initial`.
 		await expect(store.rename(key, "Broken")).rejects.toThrow("server rejected");
 		expect(store.row(key)).toEqual(initial);
-		expect(listener).toHaveBeenCalledTimes(2); // optimistic + rollback
+		expect(listener).toHaveBeenCalledTimes(2);
 
-		// Brand-new row rolls back to deleted.
 		listener.mockClear();
 		const newKey = "local:fresh@node:mac";
 		await expect(store.setCollapsed(newKey, true)).rejects.toThrow("server rejected");
@@ -340,46 +225,26 @@ describe("WorkspaceProjects.#change optimistic rollback race", () => {
 	});
 
 	it("rolls back a standalone failed remove, but does not overwrite a newer change or newer remove", async () => {
-		const remA = deferred<{ deleted: boolean }>();
-		const patchB = deferred<WorkspaceProjectRow>();
-		const remC = deferred<{ deleted: boolean }>();
+		const [remA, patchB, remC] = [deferred<{ deleted: boolean }>(), deferred<WorkspaceProjectRow>(), deferred<{ deleted: boolean }>()];
 		let removes = 0;
+		const store = await loadStore(() => patchB.promise, () => (++removes === 1 ? remA.promise : remC.promise));
 
-		const store = new WorkspaceProjects({
-			list: async () => ({ projects: [initial] }),
-			patch: () => patchB.promise,
-			remove: () => (++removes === 1 ? remA.promise : remC.promise),
-		});
-		await store.load();
-
-		// Standalone failed remove rolls back to `initial`.
-		const failingOnly = new WorkspaceProjects({
-			list: async () => ({ projects: [initial] }),
-			patch: async () => initial,
-			remove: async () => {
-				throw new Error("remove failed");
-			},
-		});
-		await failingOnly.load();
+		const failingOnly = await loadStore(async () => initial, async () => { throw new Error("remove failed"); });
 		const standaloneListener = vi.fn();
 		failingOnly.subscribe(standaloneListener);
 		await expect(failingOnly.rename(key, null)).rejects.toThrow("remove failed");
 		expect(failingOnly.row(key)).toEqual(initial);
 		expect(standaloneListener).toHaveBeenCalledTimes(2);
 
-		// A deletes, B renames, C deletes again; then stale A fails -> must NOT restore `initial`.
 		const callA = store.rename(key, null);
 		expect(store.row(key)).toBeUndefined();
-
 		const callB = store.rename(key, "Reborn");
 		expect(store.row(key)?.name).toBe("Reborn");
-
 		const callC = store.rename(key, null);
 		expect(store.row(key)).toBeUndefined();
 
 		const listener = vi.fn();
 		store.subscribe(listener);
-
 		remA.reject(new Error("stale remove A failed"));
 		await expect(callA).rejects.toThrow("stale remove A failed");
 		expect(store.row(key)).toBeUndefined();
@@ -387,9 +252,7 @@ describe("WorkspaceProjects.#change optimistic rollback race", () => {
 
 		patchB.resolve({ key, name: "Reborn", collapsed: false, updatedAt: "2026-11-12T03:00:00Z" });
 		await callB;
-		// Stale patch B must not overwrite C's deletion either.
 		expect(store.row(key)).toBeUndefined();
-
 		remC.resolve({ deleted: true });
 		await callC;
 		expect(store.row(key)).toBeUndefined();

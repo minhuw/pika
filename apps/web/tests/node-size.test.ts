@@ -1,74 +1,49 @@
 import { describe, expect, it } from "vitest";
 import { CLAIM_RETRY_MS, SizeOwner, type ResizeNotice } from "../src/nodes/size";
 
-function owner(initial = { cols: 80, rows: 24 }) {
+function owner(cols = 80, rows = 24) {
 	const sent: ResizeNotice[] = [];
 	let now = 1_000;
-	const size = new SizeOwner(initial, (notice) => sent.push(notice), () => now);
-	return { size, sent, advance: (ms: number) => (now += ms) };
+	const s = new SizeOwner({ cols, rows }, (n) => sent.push(n), () => now);
+	const o = {
+		s, sent,
+		fit: (c: number, r: number) => (s.fitChanged({ cols: c, rows: r }), o),
+		res: (c: number, r: number, owned: boolean) => (s.resized({ cols: c, rows: r, owned }), o),
+		att: (c: number, r: number) => (s.attached({ cols: c, rows: r }), o),
+		input: () => (s.input(), o),
+		fitHere: () => (s.fitHere(), o),
+		adv: (ms: number) => ((now += ms), o),
+		clear: () => ((sent.length = 0), o),
+	};
+	return o;
 }
 
 describe("one size owner", () => {
 	it("proposes a passive fit without claiming", () => {
-		const { size, sent } = owner();
-		size.fitChanged({ cols: 100, rows: 30 });
-		expect(sent).toEqual([{ cols: 100, rows: 30 }]);
-		// The same fit again sends nothing; a fit equal to the PTY's sends nothing.
-		size.fitChanged({ cols: 100, rows: 30 });
-		size.fitChanged({ cols: 80, rows: 24 });
-		expect(sent).toHaveLength(1);
+		const o = owner().fit(100, 30);
+		expect(o.sent).toEqual([{ cols: 100, rows: 30 }]);
+		expect(o.fit(100, 30).fit(80, 24).sent).toHaveLength(1);
 	});
-
 	it("claims on keyboard input while not the owner, once until the daemon answers", () => {
-		const { size, sent, advance } = owner();
-		size.fitChanged({ cols: 100, rows: 30 });
-		sent.length = 0;
-		size.input();
-		size.input();
-		expect(sent).toEqual([{ cols: 100, rows: 30, claim: true }]);
-		advance(CLAIM_RETRY_MS);
-		size.input();
-		expect(sent).toHaveLength(2);
-		size.resized({ cols: 100, rows: 30, owned: true });
-		size.input();
-		expect(sent).toHaveLength(2);
-		expect(size.owned).toBe(true);
+		const o = owner().fit(100, 30).clear().input().input();
+		expect(o.sent).toEqual([{ cols: 100, rows: 30, claim: true }]);
+		expect(o.adv(CLAIM_RETRY_MS).input().sent).toHaveLength(2);
+		expect([o.res(100, 30, true).input().sent.length, o.s.owned]).toEqual([2, true]);
 	});
-
 	it("renders a non-owner at exactly the broadcast size, offering Fit here", () => {
-		const { size, sent } = owner();
-		size.fitChanged({ cols: 100, rows: 30 });
-		size.resized({ cols: 120, rows: 40, owned: false });
-		expect(size.size).toEqual({ cols: 120, rows: 40 });
-		expect(size.canFitHere).toBe(true);
-		sent.length = 0;
-		size.fitHere();
-		expect(sent).toEqual([{ cols: 100, rows: 30, claim: true }]);
+		const o = owner().fit(100, 30).res(120, 40, false);
+		expect([o.s.size, o.s.canFitHere]).toEqual([{ cols: 120, rows: 40 }, true]);
+		expect(o.clear().fitHere().sent).toEqual([{ cols: 100, rows: 30, claim: true }]);
 	});
-
 	it("does not offer Fit here to the owner, or when the sizes already match", () => {
-		const { size } = owner();
-		size.fitChanged({ cols: 100, rows: 30 });
-		size.resized({ cols: 100, rows: 30, owned: false });
-		expect(size.canFitHere).toBe(false);
-		size.fitChanged({ cols: 90, rows: 30 });
-		size.resized({ cols: 120, rows: 40, owned: true });
-		expect(size.canFitHere).toBe(false);
+		const o = owner().fit(100, 30).res(100, 30, false);
+		expect([o.s.canFitHere, o.fit(90, 30).res(120, 40, true).s.canFitHere]).toEqual([false, false]);
 	});
-
 	it("loses ownership when another client claims, and on a fresh attach", () => {
-		const { size } = owner();
-		size.resized({ cols: 100, rows: 30, owned: true });
-		size.resized({ cols: 90, rows: 20, owned: false });
-		expect(size.owned).toBe(false);
-		size.resized({ cols: 90, rows: 20, owned: true });
-		size.attached({ cols: 90, rows: 20 });
-		expect(size.owned).toBe(false);
+		const o = owner().res(100, 30, true).res(90, 20, false);
+		expect([o.s.owned, o.res(90, 20, true).att(90, 20).s.owned]).toEqual([false, false]);
 	});
-
 	it("claims at the PTY's size before any fit is known", () => {
-		const { size, sent } = owner({ cols: 70, rows: 20 });
-		size.input();
-		expect(sent).toEqual([{ cols: 70, rows: 20, claim: true }]);
+		expect(owner(70, 20).input().sent).toEqual([{ cols: 70, rows: 20, claim: true }]);
 	});
 });

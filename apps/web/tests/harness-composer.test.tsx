@@ -1,11 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import {
-	ComposerDock,
-	detectAutocompleteTrigger,
-	type HarnessChangedFileSummary,
-	type HarnessSlashCommand,
-} from "../src/nodes/workspace/ComposerDock";
+import { ComposerDock, detectAutocompleteTrigger, type HarnessChangedFileSummary, type HarnessSlashCommand } from "../src/nodes/workspace/ComposerDock";
 import { ModeStatusPill } from "../src/nodes/workspace/ModeStatusPill";
 import { ModelPickerPopover } from "../src/nodes/workspace/ModelPickerPopover";
 import {
@@ -47,27 +42,14 @@ const SAMPLE_PROVIDERS: HarnessModelProvider[] = [
 			{ id: "gpt-4o-mini", name: "GPT-4o Mini", reasoning: false, contextWindow: 128_000 },
 		],
 	},
-	{
-		providerId: "google",
-		name: "Google Gemini",
-		configured: false,
-		models: [{ id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", reasoning: true, contextWindow: 1_000_000 }],
-	},
+	{ providerId: "google", name: "Google Gemini", configured: false, models: [{ id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", reasoning: true, contextWindow: 1_000_000 }] },
 ];
 
 const SAMPLE_FILES = [
-	"apps/web/src/nodes/workspace/ComposerDock.tsx",
-	"apps/web/src/nodes/workspace/ModelPickerPopover.tsx",
-	"apps/web/src/nodes/workspace/WorklogGroup.tsx",
-	"apps/web/src/nodes/workspace/DraftThreadView.tsx",
-	"apps/web/src/styles.css",
-	"packages/protocol/src/protocol.ts",
-	"packages/pika-node/src/agent-host.ts",
-	"docs/specs/DESIGN.workspace.md",
-	"README.md",
-	"AGENTS.md",
-	"Cargo.toml",
-	"package.json",
+	"apps/web/src/nodes/workspace/ComposerDock.tsx", "apps/web/src/nodes/workspace/ModelPickerPopover.tsx",
+	"apps/web/src/nodes/workspace/WorklogGroup.tsx", "apps/web/src/nodes/workspace/DraftThreadView.tsx",
+	"apps/web/src/styles.css", "packages/protocol/src/protocol.ts", "packages/pika-node/src/agent-host.ts",
+	"docs/specs/DESIGN.workspace.md", "README.md", "AGENTS.md", "Cargo.toml", "package.json",
 ];
 
 const SAMPLE_COMMANDS: HarnessSlashCommand[] = [
@@ -78,57 +60,40 @@ const SAMPLE_COMMANDS: HarnessSlashCommand[] = [
 	{ name: "review", description: "Audit current diff", source: "skill" },
 ];
 
+const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel);
+const waitForEl = <T extends Element = HTMLElement>(sel: string) =>
+	waitFor(() => {
+		const el = q<T>(sel);
+		if (!el) throw new Error(`${sel} missing`);
+		return el;
+	});
+
 describe("modelPreferences", () => {
 	it("formats and parses model keys including nested slashes", () => {
 		expect(formatModelKey("anthropic", "claude-sonnet-4-5")).toBe("anthropic/claude-sonnet-4-5");
-		expect(parseModelKey("anthropic/claude-sonnet-4-5")).toEqual({
-			provider: "anthropic",
-			modelId: "claude-sonnet-4-5",
-		});
-		expect(parseModelKey("openrouter/anthropic/claude-sonnet-4")).toEqual({
-			provider: "openrouter",
-			modelId: "anthropic/claude-sonnet-4",
-		});
-		expect(parseModelKey("invalid")).toBeUndefined();
-		expect(parseModelKey("/leading")).toBeUndefined();
-		expect(parseModelKey("trailing/")).toBeUndefined();
+		expect(parseModelKey("anthropic/claude-sonnet-4-5")).toEqual({ provider: "anthropic", modelId: "claude-sonnet-4-5" });
+		expect(parseModelKey("openrouter/anthropic/claude-sonnet-4")).toEqual({ provider: "openrouter", modelId: "anthropic/claude-sonnet-4" });
+		for (const bad of ["invalid", "/leading", "trailing/"]) expect(parseModelKey(bad)).toBeUndefined();
 	});
 
 	it("persists last selection, favorites, and MRU recents safely with caps", () => {
 		expect(loadModelPreferences()).toEqual({ favorites: [], recents: [] });
-
-		// Corrupted JSON falls back cleanly.
 		localStorage.setItem(MODEL_PREFS_STORAGE_KEY, "{not-json");
 		expect(loadModelPreferences()).toEqual({ favorites: [], recents: [] });
 
 		saveLastSelection({ provider: "anthropic", modelId: "claude-sonnet-4-5", thinking: "high" });
-		expect(loadModelPreferences()).toEqual({
-			lastModel: { provider: "anthropic", modelId: "claude-sonnet-4-5" },
-			lastThinking: "high",
-			favorites: [],
-			recents: ["anthropic/claude-sonnet-4-5"],
-		});
+		expect(loadModelPreferences()).toEqual({ lastModel: { provider: "anthropic", modelId: "claude-sonnet-4-5" }, lastThinking: "high", favorites: [], recents: ["anthropic/claude-sonnet-4-5"] });
 
-		// Toggle favorite on and off.
-		const fav1 = toggleFavoriteModel("openai", "gpt-5");
-		expect(fav1.favorites).toEqual(["openai/gpt-5"]);
-		const fav2 = toggleFavoriteModel("openai", "gpt-5");
-		expect(fav2.favorites).toEqual([]);
+		expect(toggleFavoriteModel("openai", "gpt-5").favorites).toEqual(["openai/gpt-5"]);
+		expect(toggleFavoriteModel("openai", "gpt-5").favorites).toEqual([]);
 
-		// Enforce favorite cap (24).
-		for (let i = 0; i < MAX_FAVORITE_MODELS + 5; i++) {
-			toggleFavoriteModel("prov", `model-${i}`);
-		}
+		for (let i = 0; i < MAX_FAVORITE_MODELS + 5; i++) toggleFavoriteModel("prov", `model-${i}`);
 		expect(loadModelPreferences().favorites).toHaveLength(MAX_FAVORITE_MODELS);
 
-		// Enforce recent MRU order and cap (8).
-		for (let i = 0; i < MAX_RECENT_MODELS + 4; i++) {
-			recordRecentModel("prov", `recent-${i}`);
-		}
+		for (let i = 0; i < MAX_RECENT_MODELS + 4; i++) recordRecentModel("prov", `recent-${i}`);
 		const recents = loadModelPreferences().recents;
 		expect(recents).toHaveLength(MAX_RECENT_MODELS);
 		expect(recents[0]).toBe(`prov/recent-${MAX_RECENT_MODELS + 3}`);
-		// Re-recording an existing entry promotes it to front without duplicating.
 		recordRecentModel("prov", `recent-${MAX_RECENT_MODELS}`);
 		const promoted = loadModelPreferences().recents;
 		expect(promoted[0]).toBe(`prov/recent-${MAX_RECENT_MODELS}`);
@@ -137,21 +102,14 @@ describe("modelPreferences", () => {
 
 	it("looks up rich catalog metadata and formats context windows", () => {
 		expect(findModelMetadata(SAMPLE_PROVIDERS, "anthropic", "claude-sonnet-4-5")).toEqual({
-			providerId: "anthropic",
-			providerName: "Anthropic",
-			modelId: "claude-sonnet-4-5",
-			modelName: "Claude Sonnet 4.5",
-			reasoning: true,
-			contextWindow: 200_000,
-			configured: true,
+			providerId: "anthropic", providerName: "Anthropic", modelId: "claude-sonnet-4-5",
+			modelName: "Claude Sonnet 4.5", reasoning: true, contextWindow: 200_000, configured: true,
 		});
 		expect(findModelMetadata(SAMPLE_PROVIDERS, undefined, "gpt-4o-mini")?.reasoning).toBe(false);
 		expect(findModelMetadata(SAMPLE_PROVIDERS, "unknown", "missing")).toBeUndefined();
-
-		expect(formatContextWindow(200_000)).toBe("200k");
-		expect(formatContextWindow(1_000_000)).toBe("1M");
-		expect(formatContextWindow(1_500_000)).toBe("1.5M");
-		expect(formatContextWindow(0)).toBeUndefined();
+		for (const [n, out] of [[200_000, "200k"], [1_000_000, "1M"], [1_500_000, "1.5M"], [0, undefined]] as const) {
+			expect(formatContextWindow(n)).toBe(out);
+		}
 	});
 });
 
@@ -159,129 +117,98 @@ describe("ModelPickerPopover", () => {
 	it("shows active model name, searches across providers, toggles favorites, and navigates with keyboard", () => {
 		recordRecentModel("openai", "gpt-5");
 		const onSelect = vi.fn();
-
 		render(<ModelPickerPopover providers={SAMPLE_PROVIDERS} provider="anthropic" modelId="claude-sonnet-4-5" onSelect={onSelect} />);
 
-		const trigger = document.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!;
+		const trigger = q<HTMLButtonElement>("[data-model-picker-trigger]")!;
 		expect(trigger.textContent).toContain("Claude Sonnet 4.5");
-
 		fireEvent.click(trigger);
 
-		const popover = document.querySelector("[data-model-picker-popover]")!;
-		expect(popover).not.toBeNull();
-		const search = document.querySelector<HTMLInputElement>("[data-model-picker-search]")!;
+		const popover = q("[data-model-picker-popover]")!;
+		const search = q<HTMLInputElement>("[data-model-picker-search]")!;
 		expect(document.activeElement).toBe(search);
 
-		// Recent section is visible before searching and shows context window & reasoning metadata.
-		const recentSection = popover.querySelector("[data-model-section='recent']")!;
-		expect(recentSection).not.toBeNull();
-		expect(recentSection.querySelector("[data-model-context]")?.textContent).toBe("400k");
-		const sonnetRow = popover.querySelector("[data-model-row='anthropic/claude-sonnet-4-5']")!;
-		expect(sonnetRow.querySelector("[data-model-reasoning]")).not.toBeNull();
-		expect(sonnetRow.querySelector("[data-model-context]")?.textContent).toBe("200k");
+		expect(q("[data-model-section='recent'] [data-model-context]", popover)?.textContent).toBe("400k");
+		const sonnetRow = q("[data-model-row='anthropic/claude-sonnet-4-5']", popover)!;
+		expect(q("[data-model-reasoning]", sonnetRow)).not.toBeNull();
+		expect(q("[data-model-context]", sonnetRow)?.textContent).toBe("200k");
 		expect(sonnetRow.getAttribute("aria-selected")).toBe("true");
 
-		// Star a model -> moves into Favorites without closing or selecting.
-		const starBtn = popover.querySelector<HTMLButtonElement>("[data-model-favorite-toggle='anthropic/claude-sonnet-4-5']")!;
-		fireEvent.click(starBtn);
+		fireEvent.click(q<HTMLButtonElement>("[data-model-favorite-toggle='anthropic/claude-sonnet-4-5']", popover)!);
 		expect(onSelect).not.toHaveBeenCalled();
-		expect(popover.querySelector("[data-model-section='favorites']")).not.toBeNull();
+		expect(q("[data-model-section='favorites']", popover)).not.toBeNull();
 		expect(loadModelPreferences().favorites).toContain("anthropic/claude-sonnet-4-5");
 
-		// Search filters rows and hides Recent section.
 		fireEvent.change(search, { target: { value: "openai" } });
-		expect(popover.querySelector("[data-model-section='recent']")).toBeNull();
-		expect(popover.querySelector("[data-model-row='openai/gpt-5']")).not.toBeNull();
-		expect(popover.querySelector("[data-model-row='anthropic/claude-haiku-3-5']")).toBeNull();
+		expect(q("[data-model-section='recent']", popover)).toBeNull();
+		expect(q("[data-model-row='openai/gpt-5']", popover)).not.toBeNull();
+		expect(q("[data-model-row='anthropic/claude-haiku-3-5']", popover)).toBeNull();
 
-		// ArrowDown moves to second OpenAI model (gpt-4o-mini) and Enter selects it.
 		fireEvent.keyDown(search, { key: "ArrowDown" });
 		fireEvent.keyDown(search, { key: "Enter" });
 		expect(onSelect).toHaveBeenCalledWith("openai", "gpt-4o-mini");
-		expect(document.querySelector("[data-model-picker-popover]")).toBeNull();
+		expect(q("[data-model-picker-popover]")).toBeNull();
 	});
 
 	it("handles unconfigured providers, Connect provider action, Escape dismissal, and Custom model ID fallback", () => {
 		const onSelect = vi.fn();
 		const onConnectProvider = vi.fn();
+		render(<ModelPickerPopover providers={SAMPLE_PROVIDERS} canManageProviders onConnectProvider={onConnectProvider} onSelect={onSelect} />);
 
-		render(
-			<ModelPickerPopover providers={SAMPLE_PROVIDERS} canManageProviders onConnectProvider={onConnectProvider} onSelect={onSelect} />,
-		);
-
-		const trigger = document.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!;
+		const trigger = q<HTMLButtonElement>("[data-model-picker-trigger]")!;
 		expect(trigger.textContent).toContain("Select model");
 		fireEvent.click(trigger);
 
-		// Unconfigured providers start collapsed; expanding reveals dimmed models + Connect hint.
-		expect(document.querySelector("[data-unconfigured-provider='google']")).toBeNull();
-		fireEvent.click(document.querySelector("[data-unconfigured-toggle]")!);
-		const uncfg = document.querySelector("[data-unconfigured-provider='google']")!;
-		expect(uncfg).not.toBeNull();
-
-		fireEvent.click(uncfg.querySelector("[data-connect-provider='google']")!);
+		expect(q("[data-unconfigured-provider='google']")).toBeNull();
+		fireEvent.click(q("[data-unconfigured-toggle]")!);
+		const uncfg = q("[data-unconfigured-provider='google']")!;
+		fireEvent.click(q("[data-connect-provider='google']", uncfg)!);
 		expect(onConnectProvider).toHaveBeenCalledWith("google");
-		expect(document.querySelector("[data-model-picker-popover]")).toBeNull();
+		expect(q("[data-model-picker-popover]")).toBeNull();
 
-		// Re-open and test footer "Connect provider…" button.
 		fireEvent.click(trigger);
-		fireEvent.click(document.querySelector("[data-model-connect-provider]")!);
+		fireEvent.click(q("[data-model-connect-provider]")!);
 		expect(onConnectProvider).toHaveBeenCalledWith();
 
-		// Re-open and test Custom model ID fallback form.
 		fireEvent.click(trigger);
-		fireEvent.click(document.querySelector("[data-model-custom-toggle]")!);
-		fireEvent.change(document.querySelector("[data-custom-provider-input]")!, { target: { value: "ollama" } });
-		fireEvent.change(document.querySelector("[data-custom-model-input]")!, { target: { value: "qwen3-coder" } });
-		fireEvent.click(document.querySelector("[data-custom-model-submit]")!);
+		fireEvent.click(q("[data-model-custom-toggle]")!);
+		fireEvent.change(q("[data-custom-provider-input]")!, { target: { value: "ollama" } });
+		fireEvent.change(q("[data-custom-model-input]")!, { target: { value: "qwen3-coder" } });
+		fireEvent.click(q("[data-custom-model-submit]")!);
 		expect(onSelect).toHaveBeenCalledWith("ollama", "qwen3-coder");
-		expect(document.querySelector("[data-model-picker-popover]")).toBeNull();
+		expect(q("[data-model-picker-popover]")).toBeNull();
 
-		// Re-open and press Escape to close.
 		fireEvent.click(trigger);
-		const search = document.querySelector<HTMLInputElement>("[data-model-picker-search]")!;
-		// Searching for an unconfigured model auto-expands unconfigured providers.
+		const search = q<HTMLInputElement>("[data-model-picker-search]")!;
 		fireEvent.change(search, { target: { value: "gemini" } });
-		expect(document.querySelector("[data-model-row='google/gemini-2.5-pro']")).not.toBeNull();
+		expect(q("[data-model-row='google/gemini-2.5-pro']")).not.toBeNull();
 		fireEvent.keyDown(search, { key: "Escape" });
-		expect(document.querySelector("[data-model-picker-popover]")).toBeNull();
+		expect(q("[data-model-picker-popover]")).toBeNull();
 	});
 });
 
 describe("ThinkingEffortPicker", () => {
 	it("cycles thinking levels and renders dropdown selection for reasoning models", async () => {
-		expect(cycleThinkingLevel(undefined)).toBe("minimal");
-		expect(cycleThinkingLevel("off")).toBe("minimal");
-		expect(cycleThinkingLevel("minimal")).toBe("low");
-		expect(cycleThinkingLevel("low")).toBe("medium");
-		expect(cycleThinkingLevel("medium")).toBe("high");
-		expect(cycleThinkingLevel("high")).toBe("xhigh");
-		expect(cycleThinkingLevel("xhigh")).toBe("off");
-		expect(cycleThinkingLevel("max")).toBe("off");
-
+		for (const [inp, out] of [[undefined, "minimal"], ["off", "minimal"], ["minimal", "low"], ["low", "medium"], ["medium", "high"], ["high", "xhigh"], ["xhigh", "off"], ["max", "off"]] as const) {
+			expect(cycleThinkingLevel(inp)).toBe(out);
+		}
 		const onChange = vi.fn();
 		render(<ThinkingEffortPicker value="medium" reasoningSupported onChange={onChange} />);
-
-		const trigger = document.querySelector<HTMLButtonElement>("[data-thinking-picker]")!;
+		const trigger = q<HTMLButtonElement>("[data-thinking-picker]")!;
 		expect(trigger.textContent).toContain("Medium");
 		expect(trigger.disabled).toBe(false);
-
 		fireEvent.click(trigger);
-		const xhigh = await screen.findByText("Extra High");
-		fireEvent.click(xhigh);
+		fireEvent.click(await screen.findByText("Extra High"));
 		expect(onChange).toHaveBeenCalledWith("xhigh");
 	});
 
 	it("renders a disabled quiet indicator when reasoningSupported is explicitly false", () => {
-		const onChange = vi.fn();
-		render(<ThinkingEffortPicker value="high" reasoningSupported={false} onChange={onChange} />);
-
-		const trigger = document.querySelector<HTMLButtonElement>("[data-thinking-picker]")!;
+		render(<ThinkingEffortPicker value="high" reasoningSupported={false} onChange={vi.fn()} />);
+		const trigger = q<HTMLButtonElement>("[data-thinking-picker]")!;
 		expect(trigger.disabled).toBe(true);
 		expect(trigger.dataset.thinkingUnsupported).toBe("true");
 		expect(trigger.textContent).toContain("No thinking");
 		fireEvent.click(trigger);
-		expect(document.querySelector("[data-thinking-menu]")).toBeNull();
+		expect(q("[data-thinking-menu]")).toBeNull();
 	});
 });
 
@@ -290,30 +217,27 @@ describe("ModeStatusPill", () => {
 		const onToggle = vi.fn();
 		const { rerender } = render(<ModeStatusPill sessionModes={["goal", "herder"]} onToggleSelfdrive={onToggle} />);
 
-		const trigger = document.querySelector<HTMLButtonElement>("[data-mode-pill]")!;
+		const trigger = q<HTMLButtonElement>("[data-mode-pill]")!;
 		expect(trigger.dataset.mode).toBe("interactive");
 		expect(trigger.textContent).toContain("Interactive");
 
-		// Adjacent runtime mode chips render with explanatory tooltips.
-		const goalChip = document.querySelector<HTMLElement>("[data-runtime-mode='goal']")!;
-		const herderChip = document.querySelector<HTMLElement>("[data-runtime-mode='herder']")!;
+		const goalChip = q("[data-runtime-mode='goal']")!;
+		const herderChip = q("[data-runtime-mode='herder']")!;
 		expect(goalChip.textContent).toBe("Goal");
 		expect(goalChip.dataset.tip).toContain("Goal mode");
 		expect(herderChip.textContent).toBe("Herder");
 		expect(herderChip.dataset.tip).toContain("Herder workflow");
 
 		fireEvent.click(trigger);
-		const selfdriveItem = await screen.findByText("Selfdrive");
-		fireEvent.click(selfdriveItem);
+		fireEvent.click(await screen.findByText("Selfdrive"));
 		expect(onToggle).toHaveBeenCalledWith(true);
 
 		rerender(<ModeStatusPill sessionModes={["selfdrive", "swarm"]} onToggleSelfdrive={onToggle} />);
-		expect(document.querySelector<HTMLElement>("[data-mode-pill]")!.dataset.mode).toBe("selfdrive");
-		expect(document.querySelector<HTMLElement>("[data-runtime-mode='swarm']")?.textContent).toBe("Swarm");
+		expect(q("[data-mode-pill]")!.dataset.mode).toBe("selfdrive");
+		expect(q("[data-runtime-mode='swarm']")?.textContent).toBe("Swarm");
 
-		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-mode-pill]")!);
-		const interactiveItem = await screen.findByText("Interactive");
-		fireEvent.click(interactiveItem);
+		fireEvent.click(q<HTMLButtonElement>("[data-mode-pill]")!);
+		fireEvent.click(await screen.findByText("Interactive"));
 		expect(onToggle).toHaveBeenCalledWith(false);
 	});
 
@@ -321,28 +245,13 @@ describe("ModeStatusPill", () => {
 		const onToggleSelfdrive = vi.fn();
 		const onToggleSwarm = vi.fn();
 		const onOpenSwarmBoard = vi.fn();
-		const { rerender } = render(
-			<ModeStatusPill
-				sessionModes={["interactive"]}
-				onToggleSelfdrive={onToggleSelfdrive}
-				onToggleSwarm={onToggleSwarm}
-				onOpenSwarmBoard={onOpenSwarmBoard}
-			/>,
-		);
+		const { rerender } = render(<ModeStatusPill sessionModes={["interactive"]} onToggleSelfdrive={onToggleSelfdrive} onToggleSwarm={onToggleSwarm} onOpenSwarmBoard={onOpenSwarmBoard} />);
 
-		expect(document.querySelector("[data-swarm-chip]")).toBeNull();
-
-		// Open dropdown and toggle Swarm on.
-		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-mode-pill]")!);
-		const swarmOption = await waitFor(() => {
-			const el = document.querySelector<HTMLElement>("[data-mode-option='swarm']");
-			if (!el) throw new Error("Swarm dropdown option missing");
-			return el;
-		});
-		fireEvent.click(swarmOption);
+		expect(q("[data-swarm-chip]")).toBeNull();
+		fireEvent.click(q<HTMLButtonElement>("[data-mode-pill]")!);
+		fireEvent.click(await waitForEl("[data-mode-option='swarm']"));
 		expect(onToggleSwarm).toHaveBeenCalledWith(true);
 
-		// Re-render with Swarm active and a live board containing 1 blocked + 2 doing cards.
 		rerender(
 			<ModeStatusPill
 				sessionModes={["interactive", "swarm"]}
@@ -361,23 +270,16 @@ describe("ModeStatusPill", () => {
 			/>,
 		);
 
-		const swarmChip = document.querySelector<HTMLButtonElement>("[data-swarm-chip]")!;
-		expect(swarmChip).not.toBeNull();
+		const swarmChip = q<HTMLButtonElement>("[data-swarm-chip]")!;
 		expect(swarmChip.dataset.swarmBlocked).toBe("1");
 		expect(swarmChip.textContent).toContain("Swarm");
 		expect(swarmChip.textContent).toContain("1 blocked");
 		expect(swarmChip.textContent).not.toContain("·");
-
 		fireEvent.click(swarmChip);
 		expect(onOpenSwarmBoard).toHaveBeenCalledTimes(1);
 
-		// Toggle Swarm off via dropdown.
-		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-mode-pill]")!);
-		const swarmOptionOn = await waitFor(() => {
-			const el = document.querySelector<HTMLElement>("[data-mode-option='swarm']");
-			if (!el) throw new Error("Swarm dropdown option missing");
-			return el;
-		});
+		fireEvent.click(q<HTMLButtonElement>("[data-mode-pill]")!);
+		const swarmOptionOn = await waitForEl("[data-mode-option='swarm']");
 		expect(swarmOptionOn.dataset.selected).toBe("true");
 		fireEvent.click(swarmOptionOn);
 		expect(onToggleSwarm).toHaveBeenCalledWith(false);
@@ -397,203 +299,120 @@ describe("ComposerDock", () => {
 	it("supports @file mention autocomplete with fuzzy filtering, keyboard navigation, insertion, and Escape dismissal", () => {
 		const onSubmit = vi.fn();
 		render(<ComposerDock providers={SAMPLE_PROVIDERS} filePaths={SAMPLE_FILES} availableCommands={SAMPLE_COMMANDS} onSubmit={onSubmit} />);
+		const textarea = q<HTMLTextAreaElement>("[data-composer-textarea]")!;
 
-		const textarea = document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
 		fireEvent.change(textarea, { target: { value: "Inspect @dock", selectionStart: 13 } });
+		expect(within(q("[data-composer-autocomplete='file']")!).getByText("ComposerDock.tsx")).toBeTruthy();
 
-		const popup = document.querySelector("[data-composer-autocomplete='file']")!;
-		expect(popup).not.toBeNull();
-		expect(within(popup as HTMLElement).getByText("ComposerDock.tsx")).toBeTruthy();
-
-		// Press Enter to insert `@path ` cleanly without submitting the prompt.
 		fireEvent.keyDown(textarea, { key: "Enter" });
 		expect(onSubmit).not.toHaveBeenCalled();
 		expect(textarea.value).toBe("Inspect @apps/web/src/nodes/workspace/ComposerDock.tsx ");
-		expect(document.querySelector("[data-composer-autocomplete]")).toBeNull();
+		expect(q("[data-composer-autocomplete]")).toBeNull();
 
-		// Trigger `@` with empty query -> capped at 10 suggestions; Escape dismisses.
 		fireEvent.change(textarea, { target: { value: "@", selectionStart: 1 } });
-		const allPopup = document.querySelector("[data-composer-autocomplete='file']")!;
-		expect(allPopup.querySelectorAll("[data-autocomplete-option]").length).toBe(10);
+		expect(q("[data-composer-autocomplete='file']")!.querySelectorAll("[data-autocomplete-option]").length).toBe(10);
 		fireEvent.keyDown(textarea, { key: "Escape" });
-		expect(document.querySelector("[data-composer-autocomplete]")).toBeNull();
+		expect(q("[data-composer-autocomplete]")).toBeNull();
 	});
 
 	it("supports / slash-command autocomplete and Tab/Enter completion", () => {
 		const onSubmit = vi.fn();
 		render(<ComposerDock providers={SAMPLE_PROVIDERS} availableCommands={SAMPLE_COMMANDS} onSubmit={onSubmit} />);
-
-		const textarea = document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
+		const textarea = q<HTMLTextAreaElement>("[data-composer-textarea]")!;
 		fireEvent.change(textarea, { target: { value: "/se", selectionStart: 3 } });
 
-		const popup = document.querySelector("[data-composer-autocomplete='slash']")!;
-		expect(popup).not.toBeNull();
+		const popup = q("[data-composer-autocomplete='slash']")!;
 		expect(popup.textContent).toContain("/selfdrive");
 		expect(popup.textContent).toContain("Toggle autonomous selfdrive mode");
-
 		fireEvent.keyDown(textarea, { key: "Tab" });
 		expect(onSubmit).not.toHaveBeenCalled();
 		expect(textarea.value).toBe("/selfdrive ");
-		expect(document.querySelector("[data-composer-autocomplete]")).toBeNull();
+		expect(q("[data-composer-autocomplete]")).toBeNull();
 	});
 
 	it("renders ChangesReviewBar, ContextUsageMeter, Send/Stop/Steer transitions, and keyboard shortcuts", async () => {
-		const onSubmit = vi.fn(async () => {});
-		const onAbort = vi.fn();
-		const onReviewChanges = vi.fn();
-		const onCompact = vi.fn();
-		const onThinkingChange = vi.fn();
+		const [onSubmit, onAbort, onReviewChanges, onCompact, onThinkingChange] = [vi.fn(async () => {}), vi.fn(), vi.fn(), vi.fn(), vi.fn()];
 		const changedFiles: HarnessChangedFileSummary = { count: 4, added: 120, removed: 18 };
+		const baseProps = { providers: SAMPLE_PROVIDERS, provider: "anthropic", modelId: "claude-sonnet-4-5", thinking: "medium" as const, onSelectModel: () => {}, onThinkingChange, onSubmit, onAbort };
 
 		const { rerender } = render(
-			<ComposerDock
-				providers={SAMPLE_PROVIDERS}
-				provider="anthropic"
-				modelId="claude-sonnet-4-5"
-				thinking="medium"
-				onSelectModel={() => {}}
-				onThinkingChange={onThinkingChange}
-				contextUsage={{ tokens: 84_000, contextWindow: 200_000, percent: 42 }}
-				onCompact={onCompact}
-				changedFiles={changedFiles}
-				onReviewChanges={onReviewChanges}
-				running={false}
-				onSubmit={onSubmit}
-				onAbort={onAbort}
-			/>,
+			<ComposerDock {...baseProps} contextUsage={{ tokens: 84_000, contextWindow: 200_000, percent: 42 }} onCompact={onCompact} changedFiles={changedFiles} onReviewChanges={onReviewChanges} running={false} />,
 		);
 
-		// ChangesReviewBar above composer.
-		const diffBar = document.querySelector("[data-composer-diff-bar]")!;
-		expect(diffBar.textContent).toContain("4 files changed");
-		expect(diffBar.textContent).toContain("+120");
-		expect(diffBar.textContent).toContain("-18");
-		fireEvent.click(document.querySelector("[data-composer-review-changes]")!);
+		const diffBar = q("[data-composer-diff-bar]")!;
+		for (const s of ["4 files changed", "+120", "-18"]) expect(diffBar.textContent).toContain(s);
+		fireEvent.click(q("[data-composer-review-changes]")!);
 		expect(onReviewChanges).toHaveBeenCalledTimes(1);
 
-		// ContextUsageMeter click triggers compact.
-		const meter = document.querySelector<HTMLButtonElement>("[data-context-usage-meter]")!;
+		const meter = q<HTMLButtonElement>("[data-context-usage-meter]")!;
 		expect(meter.textContent).toContain("42%");
 		fireEvent.click(meter);
 		expect(onCompact).toHaveBeenCalledTimes(1);
 
-		// Keyboard shortcuts on dock: Cmd+Shift+M opens model picker, Cmd+Shift+E cycles thinking.
-		const dock = document.querySelector<HTMLDivElement>("[data-composer-dock]")!;
+		const dock = q<HTMLDivElement>("[data-composer-dock]")!;
 		fireEvent.keyDown(dock, { key: "M", metaKey: true, shiftKey: true });
-		expect(document.querySelector("[data-model-picker-popover]")).not.toBeNull();
+		expect(q("[data-model-picker-popover]")).not.toBeNull();
 		fireEvent.keyDown(dock, { key: "M", metaKey: true, shiftKey: true });
-		expect(document.querySelector("[data-model-picker-popover]")).toBeNull();
-
+		expect(q("[data-model-picker-popover]")).toBeNull();
 		fireEvent.keyDown(dock, { key: "E", metaKey: true, shiftKey: true });
 		expect(onThinkingChange).toHaveBeenCalledWith("high");
 
-		// Running with empty input: shows Stop button, hides delivery selector, Escape aborts.
-		rerender(
-			<ComposerDock
-				providers={SAMPLE_PROVIDERS}
-				provider="anthropic"
-				modelId="claude-sonnet-4-5"
-				thinking="medium"
-				onSelectModel={() => {}}
-				onThinkingChange={onThinkingChange}
-				running
-				onSubmit={onSubmit}
-				onAbort={onAbort}
-			/>,
-		);
-		expect(document.querySelector("[data-composer-stop]")).not.toBeNull();
-		expect(document.querySelector("[data-composer-delivery]")).toBeNull();
+		rerender(<ComposerDock {...baseProps} running />);
+		expect(q("[data-composer-stop]")).not.toBeNull();
+		expect(q("[data-composer-delivery]")).toBeNull();
 
-		const textarea = document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
+		const textarea = q<HTMLTextAreaElement>("[data-composer-textarea]")!;
 		fireEvent.keyDown(textarea, { key: "Escape" });
 		expect(onAbort).toHaveBeenCalledTimes(1);
 
-		// Running with text draft: shows Steer/Follow-up selector + Send button; Escape does NOT abort.
 		fireEvent.change(textarea, { target: { value: "Switch to vitest" } });
-		expect(document.querySelector("[data-composer-stop]")).toBeNull();
-		const deliveryTrigger = document.querySelector<HTMLButtonElement>("[data-composer-delivery]")!;
+		expect(q("[data-composer-stop]")).toBeNull();
+		const deliveryTrigger = q<HTMLButtonElement>("[data-composer-delivery]")!;
 		expect(deliveryTrigger.textContent).toContain("Steer");
-
 		fireEvent.keyDown(textarea, { key: "Escape" });
 		expect(onAbort).toHaveBeenCalledTimes(1);
 
-		// Switch delivery to Follow up and submit.
 		fireEvent.click(deliveryTrigger);
 		fireEvent.click(await screen.findByText("Follow up"));
-		fireEvent.click(document.querySelector("[data-composer-send]")!);
-		await waitFor(() =>
-			expect(onSubmit).toHaveBeenCalledWith({
-				message: "Switch to vitest",
-				images: [],
-				delivery: "follow_up",
-			}),
-		);
+		fireEvent.click(q("[data-composer-send]")!);
+		await waitFor(() => expect(onSubmit).toHaveBeenCalledWith({ message: "Switch to vitest", images: [], delivery: "follow_up" }));
 	});
 
 	it("respects IME composition and preserves draft if onSubmit rejects", async () => {
-		const onSubmit = vi.fn(async () => {
-			throw new Error("Network failure");
-		});
+		const onSubmit = vi.fn(async () => { throw new Error("Network failure"); });
 		render(<ComposerDock onSubmit={onSubmit} />);
-
-		const textarea = document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
+		const textarea = q<HTMLTextAreaElement>("[data-composer-textarea]")!;
 		fireEvent.change(textarea, { target: { value: "Keep my prompt" } });
 
-		// IME composition Enter does not submit.
 		fireEvent.compositionStart(textarea);
 		fireEvent.keyDown(textarea, { key: "Enter" });
 		expect(onSubmit).not.toHaveBeenCalled();
 		fireEvent.compositionEnd(textarea);
 
-		// Shift+Enter does not submit.
 		fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true });
 		expect(onSubmit).not.toHaveBeenCalled();
 
-		// Normal Enter submits; failure restores draft.
 		fireEvent.keyDown(textarea, { key: "Enter" });
 		await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
 		await waitFor(() => expect(textarea.value).toBe("Keep my prompt"));
 	});
 
 	it("renders controlled image attachments, removes chips, and disables thinking shortcut for non-reasoning models", async () => {
-		const onSubmit = vi.fn(async () => {});
-		const onThinkingChange = vi.fn();
-		const onImagesChange = vi.fn();
+		const [onSubmit, onThinkingChange, onImagesChange] = [vi.fn(async () => {}), vi.fn(), vi.fn()];
 		const sampleImg = { type: "image" as const, mimeType: "image/png", data: "iVBORw0KGgo=" };
+		render(<ComposerDock providers={SAMPLE_PROVIDERS} provider="anthropic" modelId="claude-haiku-3-5" thinking="medium" onThinkingChange={onThinkingChange} images={[sampleImg]} onImagesChange={onImagesChange} onSubmit={onSubmit} />);
 
-		render(
-			<ComposerDock
-				providers={SAMPLE_PROVIDERS}
-				provider="anthropic"
-				modelId="claude-haiku-3-5"
-				thinking="medium"
-				onThinkingChange={onThinkingChange}
-				images={[sampleImg]}
-				onImagesChange={onImagesChange}
-				onSubmit={onSubmit}
-			/>,
-		);
-
-		// Non-reasoning model shows No thinking and ignores Cmd+Shift+E.
-		expect(document.querySelector<HTMLButtonElement>("[data-thinking-picker]")!.disabled).toBe(true);
-		fireEvent.keyDown(document.querySelector("[data-composer-dock]")!, { key: "E", metaKey: true, shiftKey: true });
+		expect(q<HTMLButtonElement>("[data-thinking-picker]")!.disabled).toBe(true);
+		fireEvent.keyDown(q("[data-composer-dock]")!, { key: "E", metaKey: true, shiftKey: true });
 		expect(onThinkingChange).not.toHaveBeenCalled();
 
-		// Image preview chip renders with remove button, and Send is enabled even with empty text.
-		expect(document.querySelector("[data-composer-image-chip='0']")).not.toBeNull();
-		const sendBtn = document.querySelector<HTMLButtonElement>("[data-composer-send]")!;
+		expect(q("[data-composer-image-chip='0']")).not.toBeNull();
+		const sendBtn = q<HTMLButtonElement>("[data-composer-send]")!;
 		expect(sendBtn.disabled).toBe(false);
 		fireEvent.click(sendBtn);
-		await waitFor(() =>
-			expect(onSubmit).toHaveBeenCalledWith({
-				message: "(image)",
-				images: [sampleImg],
-				delivery: "steer",
-			}),
-		);
+		await waitFor(() => expect(onSubmit).toHaveBeenCalledWith({ message: "(image)", images: [sampleImg], delivery: "steer" }));
 
-		// Clicking remove chip invokes onImagesChange with empty array.
-		fireEvent.click(document.querySelector("[data-remove-image='0']")!);
+		fireEvent.click(q("[data-remove-image='0']")!);
 		expect(onImagesChange).toHaveBeenCalledWith([]);
 	});
 });

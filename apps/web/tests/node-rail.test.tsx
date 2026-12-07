@@ -1,422 +1,203 @@
 import { act, fireEvent, render, within } from "@testing-library/react";
 import { readFileSync } from "node:fs";
-import { useMemo, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NodeView } from "../src/nodes/client";
-import type { AgentInfo, TerminalInfo } from "../src/nodes/contract";
 import { WORKSPACE_TOKENS } from "../src/nodes/chrome/tokens";
-import { AgentRail, loadRailPrefs, RAIL_KEY, railAgents, useInbox } from "../src/nodes/workspace/AgentRail";
-import { placeOfTerminal, placeWords, type RailNode } from "../src/nodes/workspace/places";
+import type { AgentInfo, TerminalInfo } from "../src/nodes/contract";
+import { loadRailPrefs, RAIL_KEY } from "../src/nodes/workspace/AgentRail";
+import type { RailNode } from "../src/nodes/workspace/places";
 import { gitCheckout, rail, worktree } from "./support/checkouts";
+import { DEFAULT_HOME, DEFAULT_REPO, makeAgent as baseAgent, makeNodeView, makeTerminal } from "./support/workspace";
+import { RailHarness } from "./support/workspaceMount";
 
-const REPO = gitCheckout("a", "/home/me/repo");
+const REPO = gitCheckout("a", DEFAULT_REPO);
 const RAIL = rail("mac", [REPO]);
-
-const makeAgent = (id: string, extra: Partial<AgentInfo> = {}): AgentInfo => ({
-	agentId: id,
-	sessionId: `sess-${id}`,
-	rootSessionId: `sess-${id}`,
-	name: id,
-	cwd: "/home/me/repo",
-	runState: "idle",
-	archived: false,
-	pinned: false,
-	generation: 1,
-	leafId: null,
-	checkoutId: REPO.id,
-	worktreePath: "/home/me/repo",
-	pendingRequests: [],
-	createdAt: 1,
-	...extra,
-});
-
-const shellTerm = (id: string): TerminalInfo => ({
-	terminalId: id,
-	title: id,
-	cwd: "/home/me/repo",
-	cols: 80,
-	rows: 24,
-	pid: 1,
-	createdAt: 1,
-	argv: ["zsh"],
-	checkoutId: REPO.id,
-	worktreePath: "/home/me/repo",
-});
-
-const node = (id: string, agents: AgentInfo[], ready = true, terminals: TerminalInfo[] = []): NodeView =>
-	({
-		info: { id, name: id, online: ready },
-		pin: { node: id, fingerprint: "f", publicKey: "k", name: id, pinnedAt: 0 },
-		link: ready ? { kind: "ready", welcome: { home: "/home/me" } } : { kind: "idle" },
-		terminals,
-		agents,
-		listed: ready,
-		agentsListed: ready,
-		epoch: 1,
-	}) as unknown as NodeView;
-
-interface Calls {
-	agent: string[];
-	kill: string[];
-	close: string[];
-	newThread: number;
-}
-
-function Harness({
-	nodes,
-	calls,
-	selected,
-	unreadKeys,
-	railNode = RAIL,
-	darwinDesktop = false,
-}: {
-	nodes: NodeView[];
-	calls: Calls;
-	selected?: string;
-	unreadKeys?: ReadonlySet<string>;
-	railNode?: RailNode;
-	darwinDesktop?: boolean;
-}) {
-	const [hovering, setHovering] = useState(false);
-	const agents = useMemo(
-		() =>
-			railAgents(
-				nodes,
-				(_node, item) => placeOfTerminal(railNode.places, item),
-				(_node, place) => placeWords(railNode.places.get(place)),
-			).map((item) => (unreadKeys?.has(item.key) ? { ...item, unread: true } : item)),
-		[nodes, unreadKeys, railNode],
-	);
-	const map = useMemo(() => new Map(agents.map((agent) => [agent.key, agent])), [agents]);
-	const inbox = useInbox(agents, selected, hovering);
-	return (
-		<div data-workspace="">
-			<AgentRail
-				nodes={nodes}
-				agents={map}
-				inbox={inbox}
-				darwinDesktop={darwinDesktop}
-				{...(selected ? { selected } : {})}
-				railNodeOf={() => railNode}
-				homeOf={() => "/home/me"}
-				onHover={setHovering}
-				onAgent={(key) => calls.agent.push(key)}
-				onNode={() => {}}
-				onPlace={() => {}}
-				canClosePane={(key) => key.endsWith("agent:busy")}
-				onClosePane={(key) => calls.close.push(key)}
-				onKill={(key) => calls.kill.push(key)}
-				onNewThread={() => {
-					calls.newThread += 1;
-				}}
-			/>
-		</div>
-	);
-}
-
-const sectionKeys = (container: HTMLElement, section: string) =>
-	[...container.querySelectorAll(`[data-rail-section='${section}'] [data-agent-row]`)].map((row) => row.getAttribute("data-agent-row"));
-
-/** Switches the rail grouping view via the header `⋯` menu. */
-function switchView(container: HTMLElement, view: "workspace" | "project" | "machine" | "directory" | "recents") {
-	fireEvent.click(container.querySelector<HTMLElement>("[data-rail-menu]")!);
-	const menu = document.querySelector<HTMLElement>("[data-rail-options-menu]")!;
-	fireEvent.click(menu.querySelector<HTMLElement>(`[data-menu-item='view-${view}']`)!);
-}
+const agent = (id: string, extra: Partial<AgentInfo> = {}) =>
+	baseAgent(id, { checkoutId: REPO.id, worktreePath: DEFAULT_REPO, createdAt: 1, ...extra });
+const shellTerm = (id: string) =>
+	makeTerminal(id, { pid: 1, createdAt: 1, argv: ["zsh"], checkoutId: REPO.id, worktreePath: DEFAULT_REPO });
+const node = (id: string, agents: AgentInfo[], ready = true, terminals: TerminalInfo[] = [], host?: string, capabilities?: string[]) =>
+	makeNodeView(id, agents, { ready, terminals, ...(host ? { host } : {}), ...(capabilities ? { capabilities } : {}) });
+const rowAttrs = (root: ParentNode, sel = "[data-agent-row]") => [...root.querySelectorAll(sel)].map((r) => r.getAttribute("data-agent-row"));
+const sectionKeys = (root: ParentNode, section: string) => rowAttrs(root, `[data-rail-section='${section}'] [data-agent-row]`);
+const switchView = (root: ParentNode, view: "workspace" | "project" | "machine" | "directory" | "recents") => {
+	fireEvent.click(root.querySelector<HTMLElement>("[data-rail-menu]")!);
+	fireEvent.click(document.querySelector<HTMLElement>(`[data-rail-options-menu] [data-menu-item='view-${view}']`)!);
+};
 
 describe("the agent rail", () => {
-	let calls: Calls;
-	beforeEach(() => {
-		localStorage.clear();
-		Element.prototype.scrollIntoView = () => {};
-		calls = { agent: [], kill: [], close: [], newThread: 0 };
-	});
-	afterEach(() => {
-		localStorage.clear();
-		vi.useRealTimers();
-	});
+	let calls: { agent: string[]; kill: string[]; close: string[]; newThread: number };
+	const el = (nodes: NodeView[], opts: { unreadKeys?: ReadonlySet<string>; railNode?: RailNode; darwinDesktop?: boolean } = {}) => (
+		<RailHarness
+			nodes={nodes} railNodeOf={() => opts.railNode ?? RAIL} home={DEFAULT_HOME} darwinDesktop={opts.darwinDesktop ?? false}
+			{...(opts.unreadKeys ? { unreadKeys: opts.unreadKeys } : {})}
+			onAgent={(k) => calls.agent.push(k)} canClosePane={(k) => k.endsWith("agent:busy")}
+			onClosePane={(k) => calls.close.push(k)} onKill={(k) => calls.kill.push(k)} onNewThread={() => { calls.newThread += 1; }}
+		/>
+	);
+	const mount = (nodes: NodeView[], opts: { unreadKeys?: ReadonlySet<string>; railNode?: RailNode; darwinDesktop?: boolean } = {}) => {
+		const r = render(el(nodes, opts));
+		return { ...r, q: <T extends Element = HTMLElement>(sel: string, root: ParentNode = r.container) => root.querySelector<T>(sel) };
+	};
+	beforeEach(() => { localStorage.clear(); Element.prototype.scrollIntoView = () => {}; calls = { agent: [], kill: [], close: [], newThread: 0 }; });
+	afterEach(() => { localStorage.clear(); vi.useRealTimers(); });
 
 	it("defaults to Project view, flattens single-worktree projects cleanly, and shows 2+ worktree sub-rows", () => {
 		expect(loadRailPrefs().view).toBe("project");
-		const nodes = [node("mac", [makeAgent("a", { runState: "waiting_approval" }), makeAgent("b", { runState: "running" })])];
-		const { container, unmount } = render(<Harness nodes={nodes} calls={calls} darwinDesktop />);
-
-		// Aligned 40 px macOS drag header with left traffic-light clearance and clean New thread action row.
-		const header = container.querySelector<HTMLElement>("[data-rail-header]")!;
-		expect(header.className).toContain("h-10");
-		expect(header.className).toContain("pl-7");
-		expect(header.hasAttribute("data-electron-drag")).toBe(true);
-		const newThread = container.querySelector<HTMLButtonElement>("[data-new-rpc-agent]")!;
+		const { q, unmount } = mount([node("mac", [agent("a", { runState: "waiting_approval" }), agent("b", { runState: "running" })])], { darwinDesktop: true });
+		const header = q("[data-rail-header]")!;
+		expect([header.className.includes("h-10"), header.className.includes("pl-7"), header.hasAttribute("data-electron-drag")]).toEqual([true, true, true]);
+		const newThread = q<HTMLButtonElement>("[data-new-rpc-agent]")!;
 		expect(newThread.textContent).toContain("New thread");
 		fireEvent.click(newThread);
-		expect(calls.newThread).toBe(1);
+		expect([calls.newThread, q("[data-agent-filter]"), q("[data-node]")]).toEqual([1, null, null]);
 
-		// Filter hidden by default; single online node hides lonely node header.
-		expect(container.querySelector("[data-agent-filter]")).toBeNull();
-		expect(container.querySelector("[data-node]")).toBeNull();
+		const project = q("[data-project]")!;
+		expect([q("[data-worktree-card]", project), rowAttrs(project)]).toEqual([null, ["agent:a", "agent:b"]]);
+		const rowA = q("[data-agent-row='agent:a']", project)!;
+		expect([rowA.className.includes("h-[28px]"), rowA.textContent?.includes("main · repo")]).toEqual([true, false]);
+		for (const part of ["main · repo", "mac"]) expect(rowA.getAttribute("data-tip")).toContain(part);
 
-		// 1-worktree project renders threads directly under [data-project] with no redundant [data-worktree-card].
-		const project = container.querySelector<HTMLElement>("[data-project]")!;
-		expect(project.querySelector("[data-worktree-card]")).toBeNull();
-		expect([...project.querySelectorAll("[data-agent-row]")].map((row) => row.getAttribute("data-agent-row"))).toEqual(["agent:a", "agent:b"]);
-
-		// Single-line compact 28 px thread rows with zero 2nd metadata line repeating branch · project · node.
-		const rowA = project.querySelector<HTMLElement>("[data-agent-row='agent:a']")!;
-		expect(rowA.className).toContain("h-[28px]");
-		expect(rowA.textContent).not.toContain("main · repo");
-		expect(rowA.getAttribute("data-tip")).toContain("main · repo");
-		expect(rowA.getAttribute("data-tip")).toContain("mac");
-
-		// Collapsing the project shows strongest state dot + count.
-		const heading = project.querySelector<HTMLElement>("[data-project-heading]")!;
+		const heading = q("[data-project-heading]", project)!;
 		fireEvent.click(heading);
-		expect(heading.getAttribute("aria-expanded")).toBe("false");
-		expect(project.querySelectorAll("[data-agent-row]")).toHaveLength(0);
-		expect(heading.querySelector("[data-pane-mark='waiting']")).not.toBeNull();
-		expect(heading.textContent).toContain("2");
-		expect(loadRailPrefs().folded).toEqual([`mac\nrepo:${REPO.repository}`]);
+		expect([heading.getAttribute("aria-expanded"), rowAttrs(project).length, q("[data-pane-mark='waiting']", heading) !== null, heading.textContent?.includes("2"), loadRailPrefs().folded]).toEqual([
+			"false", 0, true, true, [`mac\nrepo:${REPO.repository}`],
+		]);
 		unmount();
 		localStorage.clear();
 
-		// 2-worktree project renders crisp single-line worktree sub-rows (`main`, `feat/x`).
-		const multiRepo = gitCheckout("a", "/home/me/repo", { linked: [worktree("/home/me/repo-feat", "feat/x")] });
-		const multiRail = rail("mac", [multiRepo]);
-		const multi = render(
-			<Harness
-				nodes={[
-					node("mac", [
-						makeAgent("a", { runState: "running" }),
-						makeAgent("b", { runState: "idle", cwd: "/home/me/repo-feat", worktreePath: "/home/me/repo-feat" }),
-					]),
-				]}
-				calls={calls}
-				railNode={multiRail}
-			/>,
-		);
+		const multiRail = rail("mac", [gitCheckout("a", DEFAULT_REPO, { linked: [worktree("/home/me/repo-feat", "feat/x")] })]);
+		const multi = mount([node("mac", [agent("a", { runState: "running" }), agent("b", { runState: "idle", cwd: "/home/me/repo-feat", worktreePath: "/home/me/repo-feat" })])], { railNode: multiRail });
 		const cards = [...multi.container.querySelectorAll("[data-worktree-card]")];
-		expect(cards.map((card) => card.querySelector("[data-worktree-meta]")?.textContent)).toEqual(["main", "feat/x"]);
-		expect([...cards[1]!.querySelectorAll("[data-agent-row]")].map((row) => row.getAttribute("data-agent-row"))).toEqual(["agent:b"]);
+		expect([cards.map((c) => c.querySelector("[data-worktree-meta]")?.textContent), rowAttrs(cards[1]!)]).toEqual([["main", "feat/x"], ["agent:b"]]);
 	});
-
 	it("tracks AgentSession threads exclusively, excludes auxiliary shells and archived agents, and sorts Recents view into non-empty sections", () => {
 		const nodes = [
-			node(
-				"mac",
-				[
-					makeAgent("ask", {
-						runState: "waiting_approval",
-						pendingRequests: [{ id: "req-1", method: "confirm", title: "Import session?", message: "Allow import?", createdAt: 1 }],
-					}),
-					makeAgent("busy", { runState: "running" }),
-					makeAgent("idle", { runState: "idle" }),
-					makeAgent("arch", { runState: "idle", archived: true }),
-				],
-				true,
-				[shellTerm("shell-1")],
-			),
-			node("node01", [
-				makeAgent("crash", { runState: "hibernated", exited: { code: 1, signal: null } }),
-				makeAgent("fin", { runState: "idle" }),
-			]),
+			node("mac", [
+				agent("ask", { runState: "waiting_approval", pendingRequests: [{ id: "req-1", method: "confirm", title: "Import session?", message: "Allow import?", createdAt: 1 }] }),
+				agent("busy", { runState: "running" }), agent("idle", { runState: "idle" }), agent("arch", { runState: "idle", archived: true }),
+			], true, [shellTerm("shell-1")]),
+			node("node01", [agent("crash", { runState: "hibernated", exited: { code: 1, signal: null } }), agent("fin", { runState: "idle" })]),
 		];
-		const { container } = render(<Harness nodes={nodes} calls={calls} unreadKeys={new Set(["node01\nagent:fin"])} />);
+		const { container, q } = mount(nodes, { unreadKeys: new Set(["node01\nagent:fin"]) });
 		switchView(container, "recents");
-		expect(loadRailPrefs().view).toBe("recents");
-		expect([...container.querySelectorAll("[data-rail-section]")].map((item) => item.getAttribute("data-rail-section"))).toEqual(["needs", "failed", "done", "working", "quiet"]);
-		expect(sectionKeys(container, "needs")).toEqual(["agent:ask"]);
-		expect(sectionKeys(container, "failed")).toEqual(["agent:crash"]);
-		expect(sectionKeys(container, "done")).toEqual(["agent:fin"]);
-		expect(sectionKeys(container, "working")).toEqual(["agent:busy"]);
-		// Recents (previously "Quiet") is expanded by default and cleanly labeled "Recents".
-		expect(sectionKeys(container, "quiet")).toEqual(["agent:idle"]);
-		const recents = container.querySelector<HTMLElement>("[data-section-toggle='quiet']")!;
-		expect(recents.getAttribute("aria-expanded")).toBe("true");
-		expect(recents.textContent).toBe("Recents1");
+		expect([loadRailPrefs().view, [...container.querySelectorAll("[data-rail-section]")].map((s) => s.getAttribute("data-rail-section"))]).toEqual([
+			"recents", ["needs", "failed", "done", "working", "quiet"],
+		]);
+		for (const [sec, key] of [["needs", "agent:ask"], ["failed", "agent:crash"], ["done", "agent:fin"], ["working", "agent:busy"], ["quiet", "agent:idle"]] as const) {
+			expect(sectionKeys(container, sec)).toEqual([key]);
+		}
+		const recents = q("[data-section-toggle='quiet']")!;
+		expect([recents.getAttribute("aria-expanded"), recents.textContent]).toEqual(["true", "Recents1"]);
 		fireEvent.click(recents);
-		expect(sectionKeys(container, "quiet")).toEqual([]);
-		expect(JSON.parse(localStorage.getItem(RAIL_KEY)!).collapsed).toEqual(["quiet"]);
-
-		// Auxiliary shell and archived agent are excluded from AgentRail.
-		expect(container.querySelector("[data-agent-row='shell-1']")).toBeNull();
-		expect(container.querySelector("[data-agent-row='agent:arch']")).toBeNull();
-
-		// Full metadata lives in the tooltip, NOT a 2nd metadata line on the row.
-		const ask = container.querySelector<HTMLElement>("[data-agent-row='agent:ask']")!;
+		expect([sectionKeys(container, "quiet"), JSON.parse(localStorage.getItem(RAIL_KEY)!).collapsed]).toEqual([[], ["quiet"]]);
+		expect([q("[data-agent-row='shell-1']"), q("[data-agent-row='agent:arch']"), q("[data-terminal='agent:fin'] [aria-label='Unread']") !== null, container.querySelectorAll("[data-node-strip] [data-node]").length]).toEqual([null, null, true, 2]);
+		const ask = q("[data-agent-row='agent:ask']")!;
 		expect(ask.textContent).not.toContain("main · repo");
-		expect(ask.getAttribute("data-tip")).toContain("Import session?");
-		expect(ask.getAttribute("data-tip")).toContain("main · repo");
-		expect(ask.getAttribute("data-tip")).toContain("mac");
-		expect(container.querySelector("[data-agent-row='agent:crash']")!.getAttribute("data-tip")).toContain("Exited with code 1");
-		expect(container.querySelector("[data-terminal='agent:fin'] [aria-label='Unread']")).not.toBeNull();
-
-		// 2 nodes -> compact node strip is shown.
-		expect(container.querySelectorAll("[data-node-strip] [data-node]")).toHaveLength(2);
+		for (const part of ["Import session?", "main · repo", "mac"]) expect(ask.getAttribute("data-tip")).toContain(part);
+		expect(q("[data-agent-row='agent:crash']")!.getAttribute("data-tip")).toContain("Exited with code 1");
 	});
-
 	it("hides empty Needs you completely and hides the node strip when only 1 online node is connected", () => {
-		const { container } = render(<Harness nodes={[node("mac", [makeAgent("busy", { runState: "running" })])]} calls={calls} />);
+		const { container, q } = mount([node("mac", [agent("busy", { runState: "running" })])]);
 		switchView(container, "recents");
-		expect(container.querySelector("[data-rail-section='needs']")).toBeNull();
-		expect(container.querySelector("[data-nothing-needs-you]")).toBeNull();
-		expect(container.textContent).not.toContain("Nothing needs you");
-		expect(container.textContent).not.toContain("Needs you");
-		expect(container.textContent).not.toContain("Quiet");
-		expect(container.querySelector("[data-rail-section='failed']")).toBeNull();
-		expect(container.querySelector("[data-rail-section='done']")).toBeNull();
-		expect(container.querySelector("[data-node-strip]")).toBeNull();
+		for (const sel of ["[data-rail-section='needs']", "[data-nothing-needs-you]", "[data-rail-section='failed']", "[data-rail-section='done']", "[data-node-strip]"]) expect(q(sel)).toBeNull();
+		for (const txt of ["Nothing needs you", "Needs you", "Quiet"]) expect(container.textContent).not.toContain(txt);
 	});
-
 	it("keeps rows in place while the pointer is over the list, and sorts them when it leaves", () => {
 		const unread = new Set(["mac\nagent:b"]);
-		const first = [node("mac", [makeAgent("a", { runState: "running" }), makeAgent("b", { runState: "idle" })])];
-		const { container, rerender } = render(<Harness nodes={first} calls={calls} unreadKeys={unread} />);
+		const { container, rerender, q } = mount([node("mac", [agent("a", { runState: "running" }), agent("b", { runState: "idle" })])], { unreadKeys: unread });
 		switchView(container, "recents");
-		const list = container.querySelector<HTMLElement>("[data-rail-list]")!;
+		const list = q("[data-rail-list]")!;
 		fireEvent.pointerEnter(list);
-		rerender(
-			<Harness
-				nodes={[node("mac", [makeAgent("a", { runState: "waiting_approval" }), makeAgent("b", { runState: "idle" })])]}
-				calls={calls}
-				unreadKeys={unread}
-			/>,
-		);
+		rerender(el([node("mac", [agent("a", { runState: "waiting_approval" }), agent("b", { runState: "idle" })])], { unreadKeys: unread }));
 		expect(sectionKeys(container, "working")).toEqual(["agent:a"]);
 		fireEvent.pointerLeave(list);
-		expect(sectionKeys(container, "needs")).toEqual(["agent:a"]);
-		expect(sectionKeys(container, "working")).toEqual([]);
+		expect([sectionKeys(container, "needs"), sectionKeys(container, "working")]).toEqual([["agent:a"], []]);
 	});
-
 	it("keeps an agent that stopped working in Working for two seconds", () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "Date"] });
-		const { container, rerender } = render(<Harness nodes={[node("mac", [makeAgent("a", { runState: "running" })])]} calls={calls} />);
+		const { container, rerender } = mount([node("mac", [agent("a", { runState: "running" })])]);
 		switchView(container, "recents");
-		rerender(<Harness nodes={[node("mac", [makeAgent("a", { runState: "idle" })])]} calls={calls} unreadKeys={new Set(["mac\nagent:a"])} />);
+		rerender(el([node("mac", [agent("a", { runState: "idle" })])], { unreadKeys: new Set(["mac\nagent:a"]) }));
 		expect(sectionKeys(container, "working")).toEqual(["agent:a"]);
 		act(() => vi.advanceTimersByTime(2_100));
-		expect(sectionKeys(container, "working")).toEqual([]);
-		expect(sectionKeys(container, "done")).toEqual(["agent:a"]);
+		expect([sectionKeys(container, "working"), sectionKeys(container, "done")]).toEqual([[], ["agent:a"]]);
 	});
-
 	it("opens an agent on click, and offers hover menu, close pane, and kill without moving the row", () => {
-		const { container } = render(
-			<Harness
-				nodes={[
-					node("mac", [
-						makeAgent("busy", { runState: "running" }),
-						makeAgent("run2", { runState: "running" }),
-						makeAgent("gone", { runState: "hibernated", exited: { code: 0, signal: null } }),
-					]),
-				]}
-				calls={calls}
-			/>,
-		);
-		fireEvent.click(container.querySelector<HTMLElement>("[data-agent-row='agent:busy']")!);
-		expect(calls.agent).toEqual(["mac\nagent:busy"]);
-
-		const busy = container.querySelector<HTMLElement>("[data-terminal='agent:busy']")!;
+		const { q } = mount([node("mac", [agent("busy", { runState: "running" }), agent("run2", { runState: "running" }), agent("gone", { runState: "hibernated", exited: { code: 0, signal: null } })])]);
+		fireEvent.click(q("[data-agent-row='agent:busy']")!);
+		const busy = q("[data-terminal='agent:busy']")!;
 		fireEvent.click(within(busy).getByRole("button", { name: "Close busy's pane" }));
-		expect(calls.close).toEqual(["mac\nagent:busy"]);
-
-		// Hover ⋯ menu on busy still offers Kill…
 		fireEvent.click(within(busy).getByRole("button", { name: "Actions for busy" }));
 		fireEvent.click(within(document.querySelector("[data-agent-menu]") as HTMLElement).getByRole("menuitem", { name: /Kill/ }));
-		expect(calls.kill).toEqual(["mac\nagent:busy"]);
-
-		// Live row without an open pane offers direct Kill hover action.
-		const run2 = container.querySelector<HTMLElement>("[data-terminal='agent:run2']")!;
-		fireEvent.click(within(run2).getByRole("button", { name: "Kill run2" }));
-		expect(calls.kill).toEqual(["mac\nagent:busy", "mac\nagent:run2"]);
-
-		// Hibernated/settled row shows quiet relative age rather than "Exited" jargon and no close button.
-		const gone = container.querySelector<HTMLElement>("[data-terminal='agent:gone']")!;
-		expect(within(gone).queryByRole("button", { name: /Close/ })).toBeNull();
-		expect(gone.querySelector("[data-status-slot]")!.textContent).not.toBe("Exited");
+		fireEvent.click(within(q("[data-terminal='agent:run2']")!).getByRole("button", { name: "Kill run2" }));
+		expect([calls.agent, calls.close, calls.kill]).toEqual([["mac\nagent:busy"], ["mac\nagent:busy"], ["mac\nagent:busy", "mac\nagent:run2"]]);
+		const gone = q("[data-terminal='agent:gone']")!;
+		expect([within(gone).queryByRole("button", { name: /Close/ }), q("[data-status-slot]", gone)!.textContent === "Exited"]).toEqual([null, false]);
 	});
-
 	it("dims a disconnected node's agents and shows actionable node status when the sole node is offline", () => {
-		const { container } = render(<Harness nodes={[node("node01", [makeAgent("w", { runState: "running" })], false)]} calls={calls} />);
-		// Projects view: sole offline node header is visible so user sees actionable offline status.
-		expect(container.querySelector("[data-node='node01']")!.getAttribute("data-node-state")).toBe("offline");
-		const row = container.querySelector<HTMLElement>("[data-agent-row='agent:w']")!;
-		expect(row.className).toContain("opacity-60");
-		expect(row.getAttribute("data-row-node-state")).toBe("offline");
-		expect(row.getAttribute("data-tip")).toContain("Offline");
-
-		// Recents view: sole offline node also shows in the compact node strip.
+		const { container, q } = mount([node("node01", [agent("w", { runState: "running" })], false)]);
+		const row = q("[data-agent-row='agent:w']")!;
+		expect([q("[data-node='node01']")!.getAttribute("data-node-state"), row.className.includes("opacity-60"), row.getAttribute("data-row-node-state"), row.getAttribute("data-tip")?.includes("Offline")]).toEqual([
+			"offline", true, "offline", true,
+		]);
 		switchView(container, "recents");
-		expect(container.querySelector("[data-node-strip] [data-node='node01']")!.getAttribute("data-node-state")).toBe("offline");
+		expect(q("[data-node-strip] [data-node='node01']")!.getAttribute("data-node-state")).toBe("offline");
 	});
-
 	it("moves focus between rows with the arrow keys and folds sections with left and right", () => {
-		const { container } = render(
-			<Harness nodes={[node("mac", [makeAgent("a", { runState: "waiting_approval" }), makeAgent("b", { runState: "running" })])]} calls={calls} />,
-		);
+		const { container, q } = mount([node("mac", [agent("a", { runState: "waiting_approval" }), agent("b", { runState: "running" })])]);
 		switchView(container, "recents");
-		const a = container.querySelector<HTMLElement>("[data-agent-row='agent:a']")!;
-		a.focus();
-		fireEvent.keyDown(a, { key: "ArrowDown" });
+		q("[data-agent-row='agent:a']")!.focus();
+		const press = (key: string) => fireEvent.keyDown(document.activeElement!, { key });
+		press("ArrowDown");
 		expect(document.activeElement?.getAttribute("data-section-toggle")).toBe("working");
-		fireEvent.keyDown(document.activeElement!, { key: "ArrowLeft" });
+		press("ArrowLeft");
 		expect(sectionKeys(container, "working")).toEqual([]);
-		fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+		press("ArrowRight");
 		expect(sectionKeys(container, "working")).toEqual(["agent:b"]);
-		fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+		press("ArrowRight");
 		expect(document.activeElement?.getAttribute("data-agent-row")).toBe("agent:b");
-		fireEvent.keyDown(document.activeElement!, { key: "Home" });
+		press("Home");
 		expect(document.activeElement?.getAttribute("data-section-toggle")).toBe("needs");
 	});
-
 	it("surfaces adaptive project and machine property strips on grouped cards", () => {
-		const onlineNode = node("mac", [makeAgent("a", { runState: "running" })], true);
-		onlineNode.info.host = "mini.local";
+		const onlineNode = node("mac", [agent("a", { runState: "running" })], true, [], "mini.local", ["agent", "checkouts", "rtc"]);
 		onlineNode.info.connectedAt = Date.now() - 2 * 3_600_000;
-		if (onlineNode.link.kind === "ready") {
-			onlineNode.link.welcome.capabilities = ["agent", "checkouts", "rtc"];
-		}
-		const offlineNode = node("gpu", [], false);
-		offlineNode.info.host = "100.64.0.14";
+		const offlineNode = node("gpu", [], false, [], "100.64.0.14");
 		offlineNode.info.lastSeenAt = Date.now() - 3 * 3_600_000;
 
-		const single = render(<Harness nodes={[onlineNode]} calls={calls} />);
-
-		// By Project card shows branch + short path properties outside the heading button.
-		const projectCard = single.container.querySelector<HTMLElement>("[data-project]")!;
-		expect(projectCard.className).toContain("ws-card");
-		const projectProps = projectCard.querySelector<HTMLElement>("[data-project-properties]")!;
-		expect(projectProps.querySelector("[data-project-branch]")?.textContent).toBe("main");
-		expect(projectProps.querySelector("[data-project-path]")?.textContent).toBe("~/repo");
+		const single = mount([onlineNode]);
+		const projectCard = single.q("[data-project]")!;
+		expect([projectCard.className.includes("ws-card"), single.q("[data-project-properties] [data-project-branch]", projectCard)?.textContent, single.q("[data-project-properties] [data-project-path]", projectCard)?.textContent]).toEqual([
+			true, "main", "~/repo",
+		]);
 		single.unmount();
 
-		const { container } = render(<Harness nodes={[onlineNode, offlineNode]} calls={calls} />);
-
-		// Switch to By Machine: cards show live status pill, host, repos, running count, uptime/last seen, and Desktop (RTC) capability.
+		const { container, q } = mount([onlineNode, offlineNode]);
 		switchView(container, "machine");
-		const macCard = container.querySelector<HTMLElement>("[data-machine-group='mac']")!;
+		const macCard = q("[data-machine-group='mac']")!;
 		expect(macCard.className).toContain("ws-card");
-		expect(macCard.querySelector("[data-machine-status-pill='online']")?.textContent).toBe("Online");
-		expect(macCard.querySelector("[data-machine-host]")?.textContent).toBe("mini.local");
-		expect(macCard.querySelector("[data-machine-repos]")?.textContent).toBe("1 repo");
-		expect(macCard.querySelector("[data-machine-running]")?.textContent).toBe("1 running");
-		expect(macCard.querySelector("[data-machine-duration]")?.textContent).toContain("up");
-		expect(macCard.querySelector("[data-machine-cap='rtc']")?.textContent).toBe("Desktop");
+		for (const [sel, want] of [
+			["[data-machine-status-pill='online']", "Online"], ["[data-machine-host]", "mini.local"],
+			["[data-machine-repos]", "1 repo"], ["[data-machine-running]", "1 running"], ["[data-machine-cap='rtc']", "Desktop"],
+		] as const) expect(q(sel, macCard)?.textContent).toBe(want);
+		expect(q("[data-machine-duration]", macCard)?.textContent).toContain("up");
 
-		const gpuCard = container.querySelector<HTMLElement>("[data-machine-group='gpu']")!;
-		expect(gpuCard.querySelector("[data-machine-status-pill='offline']")?.textContent).toBe("Offline");
-		expect(gpuCard.querySelector("[data-machine-host]")?.textContent).toBe("100.64.0.14");
-		expect(gpuCard.querySelector("[data-machine-duration]")?.textContent).toContain("seen");
+		const gpuCard = q("[data-machine-group='gpu']")!;
+		expect([q("[data-machine-status-pill='offline']", gpuCard)?.textContent, q("[data-machine-host]", gpuCard)?.textContent, q("[data-machine-duration]", gpuCard)?.textContent?.includes("seen")]).toEqual([
+			"Offline", "100.64.0.14", true,
+		]);
 	});
 });
 
 describe("the Workspace tokens", () => {
 	it("gives the terminal and Monaco the values styles.css sets", () => {
 		const css = readFileSync("src/styles.css", "utf8");
-		const light = css.slice(css.indexOf("@theme {"), css.indexOf('[data-theme="dark"] {'));
-		const dark = css.slice(css.indexOf('[data-theme="dark"] {'), css.indexOf("@layer base"));
-		const value = (block: string, name: string) => block.match(new RegExp(`--color-${name}: (#[0-9a-f]{6});`))?.[1];
+		const [light, dark] = [css.slice(css.indexOf("@theme {"), css.indexOf('[data-theme="dark"] {')), css.slice(css.indexOf('[data-theme="dark"] {'), css.indexOf("@layer base"))];
+		const val = (block: string, name: string) => block.match(new RegExp(`--color-${name}: (#[0-9a-f]{6});`))?.[1];
 		const names = { ground: "page", chrome: "sidebar", line: "line", ink: "ink", ink2: "muted", accent: "accent" } as const;
-		for (const [key, name] of Object.entries(names)) {
-			expect(value(light, name), name).toBe(WORKSPACE_TOKENS.light[key as keyof typeof names]);
-			expect(value(dark, name), name).toBe(WORKSPACE_TOKENS.dark[key as keyof typeof names]);
+		for (const [k, name] of Object.entries(names)) {
+			expect([val(light, name), val(dark, name)], name).toEqual([WORKSPACE_TOKENS.light[k as keyof typeof names], WORKSPACE_TOKENS.dark[k as keyof typeof names]]);
 		}
 	});
 });

@@ -2,13 +2,11 @@ import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { createElement, useSyncExternalStore } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-	NodesClient,
+	type NodesClient,
 	PREWARM_COOLDOWN_MS,
 	PREWARM_DEBOUNCE_MS,
 	PREWARM_HEADROOM_COOLDOWN_MS,
 	stopTaskTargetKey,
-	type AgentThreadState,
-	type NodeView,
 	type ResolvedApprovalRecord,
 } from "../src/nodes/client";
 import type {
@@ -18,20 +16,27 @@ import type {
 	AgentPrewarmStatus,
 	ClientMessage,
 	ConversationTools,
-	NodeMessage,
-	PendingAgentUIRequest,
 	TerminalInfo,
 } from "../src/nodes/contract";
-import { DevLatencyController, wrapWebSocketWithLatency } from "../src/nodes/dev-latency";
-import { MemoryKeyStore } from "../src/nodes/identity";
+import { DevLatencyController } from "../src/nodes/dev-latency";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
 import { ComposerDock } from "../src/nodes/workspace/ComposerDock";
 import { ConversationCanvas } from "../src/nodes/workspace/ConversationsView";
 import { resetModelCatalogCacheForTests } from "../src/nodes/workspace/hud/modelCatalogClient";
 import type { HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
 import { groupTranscriptEntries, hasVisibleTranscriptItems } from "../src/nodes/workspace/WorklogGroup";
-import { gitCheckout } from "./support/checkouts";
-import { FakeNode, nodeCrypto, settle, socketTo } from "./support/fakeNode";
+import { type FakeNode, nodeCrypto, settle } from "./support/fakeNode";
+import {
+	connectFakeClient,
+	makeAgent as baseAgent,
+	makeConversation as baseConv,
+	makeDiffRequest,
+	makeNodeView,
+	makeTerminal as baseTerminal,
+	makeThread,
+	reply,
+	replyError,
+} from "./support/workspace";
 
 beforeAll(() => {
 	vi.stubGlobal("crypto", nodeCrypto);
@@ -39,12 +44,10 @@ beforeAll(() => {
 });
 
 const activeClients: NodesClient[] = [];
-
 beforeEach(() => {
 	localStorage.clear();
 	resetModelCatalogCacheForTests();
 });
-
 afterEach(() => {
 	cleanup();
 	for (const c of activeClients.splice(0)) c.dispose();
@@ -52,68 +55,13 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-function makeAgent(overrides: Partial<AgentInfo> = {}): AgentInfo {
-	return {
-		agentId: "ag-1",
-		sessionId: "sess-1",
-		rootSessionId: "sess-1",
-		name: "Worker One",
-		cwd: "/home/me/pika",
-		runState: "idle",
-		archived: false,
-		pinned: false,
-		generation: 1,
-		leafId: "e2",
-		pendingRequests: [],
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		thinking: "medium",
-		serviceTier: "standard",
-		sessionModes: [],
-		...overrides,
-	};
-}
-
-function makeConversation(overrides: Partial<AgentInfo> = {}): AgentInfo {
-	return makeAgent({
-		agentId: "conv-1",
-		sessionId: "conv-sess-1",
-		rootSessionId: "conv-sess-1",
-		name: "Chat One",
-		kind: "conversation",
-		conversationTools: { memory: false, web: false, browser: false, mcp: false },
-		...overrides,
-	});
-}
-
-function makeDiffRequest(id = "req-diff-1"): PendingAgentUIRequest {
-	return {
-		id,
-		method: "diff_review",
-		title: "Apply edit to status.tsx",
-		payload: {
-			path: "apps/web/src/nodes/workspace/status.tsx",
-			before: "const old = 1;",
-			after: "const next = 2;",
-			tool: "edit",
-		},
-		createdAt: 1_700_000_000_000,
-	};
-}
-
-function makeTerminal(overrides: Partial<TerminalInfo> = {}): TerminalInfo {
-	return {
-		terminalId: "t1",
-		title: "bash",
-		cwd: "/home/me/pika",
-		cols: 80,
-		rows: 24,
-		pid: 42,
-		createdAt: 1,
-		argv: ["/bin/bash", "-l"],
-		...overrides,
-	};
-}
+const makeAgent = (overrides: Partial<AgentInfo> = {}) =>
+	baseAgent({ agentId: "ag-1", sessionId: "sess-1", rootSessionId: "sess-1", name: "Worker One", cwd: "/home/me/pika", leafId: "e2", provider: "anthropic", model: "claude-sonnet-4-5", thinking: "medium", serviceTier: "standard", sessionModes: [], ...overrides });
+const makeConversation = (overrides: Partial<AgentInfo> = {}) =>
+	baseConv({ agentId: "conv-1", sessionId: "conv-sess-1", rootSessionId: "conv-sess-1", name: "Chat One", cwd: "/home/me/pika", leafId: "e2", provider: "anthropic", model: "claude-sonnet-4-5", thinking: "medium", serviceTier: "standard", sessionModes: [], ...overrides });
+const makeTerminal = (overrides: Partial<TerminalInfo> = {}) => baseTerminal({ cwd: "/home/me/pika", createdAt: 1, ...overrides });
+const noopConvProps = { onSpawnConversation: async () => {}, onUpdateTools: async () => {}, onAttach: () => {}, onDetach: () => {}, onCommand: async () => {}, onRespond: async () => {}, onStop: async () => {} };
+const noopAgentProps = { onAttach: () => {}, onDetach: () => {}, onCommand: async () => {}, onRespond: async () => {}, onStop: async () => {} };
 
 async function createConnectedHarness(
 	options: {
@@ -124,72 +72,58 @@ async function createConnectedHarness(
 		onMessage?: (msg: ClientMessage, node: FakeNode) => boolean | void;
 	} = {},
 ) {
-	const node = await FakeNode.create("node-1");
-	const baseWelcome = node.welcome.bind(node);
-	node.welcome = () => ({
-		...baseWelcome(),
-		capabilities: [
-			...baseWelcome().capabilities,
-			"agent",
-			"agent.service_tier",
-			"conversation",
-			"checkouts",
-			"term.rename",
-			...(options.extraCapabilities ?? []),
-		],
+	const res = await connectFakeClient({
+		nodeId: "node-1",
+		nodeName: "remote-mac",
+		repoPath: "/home/me/pika",
+		pairFlow: true,
+		agents: options.agents ?? [makeAgent()],
+		terminals: options.terminals ?? [makeTerminal()],
+		capabilities: ["agent", "agent.service_tier", "conversation", "checkouts", "term.rename", ...(options.extraCapabilities ?? [])],
+		latencyController: options.latencyController,
+		onMessage: options.onMessage,
 	});
-
-	const agents = options.agents ?? [makeAgent()];
-	const terminals = options.terminals ?? [makeTerminal()];
-	const repo = gitCheckout("a", "/home/me/pika", { name: "pika" });
-
-	node.onMessage = (msg, fake) => {
-		if (options.onMessage?.(msg, fake) === true) return;
-		if (msg.type === "term.list") {
-			void fake.send({ type: "reply", id: msg.id, result: { terminals } } as NodeMessage);
-		} else if (msg.type === "agent.list") {
-			void fake.send({ type: "reply", id: msg.id, result: { agents } } as NodeMessage);
-		} else if (msg.type === "checkouts.list") {
-			void fake.send({ type: "reply", id: msg.id, result: { checkouts: [repo], truncated: false } } as NodeMessage);
-		} else if (msg.type === "agent.detach") {
-			void fake.send({ type: "reply", id: msg.id, result: {} } as NodeMessage);
-		}
-	};
-
-	const store = new MemoryKeyStore();
-	const baseCreate = socketTo(node, "remote-mac");
-	const create = options.latencyController ? () => wrapWebSocketWithLatency(baseCreate(), options.latencyController!) : baseCreate;
-
-	const client = new NodesClient({
-		socketUrl: "ws://pika.test/api/v1/node/connect",
-		store,
-		label: "Test",
-		socket: { create },
-	});
-	activeClients.push(client);
-	await client.start();
-	await settle();
-
-	node.allowed.add(client.getSnapshot().fingerprint!);
-	client.pair("node-1");
-	await settle();
-	await client.confirmPin("node-1");
-	await settle();
-	expect(client.getSnapshot().nodes[0]?.link.kind).toBe("ready");
-
-	return {
-		node,
-		client,
-		repo,
-		agentOf: (id = "ag-1") => client.getSnapshot().nodes[0]?.agents?.find((a) => a.agentId === id),
-		threadOf: (id = "ag-1"): AgentThreadState | undefined => client.getSnapshot().nodes[0]?.agentThreads?.get(id),
-	};
+	activeClients.push(res.client);
+	expect(res.client.getSnapshot().nodes[0]?.link.kind).toBe("ready");
+	return res;
 }
+
+const attachOk = (fake: FakeNode, id: string, extra: Record<string, unknown> = {}) =>
+	reply(fake, id, { generation: 1, sessionId: "sess-1", leafId: "e2", entries: [], hasMoreBefore: false, resync: false, runState: "idle", pendingRequests: [], ...extra });
+
+const sendAgentEvent = (node: FakeNode, seq: number, event: Record<string, unknown>) =>
+	node.send({ type: "agent.event", agentId: "ag-1", generation: 1, seq, event } as never);
+
+const approvalResolutionEntry = (
+	id: string,
+	parentId: string | null,
+	requestId: string,
+	data: Record<string, unknown> = {},
+): AgentAttachEntry => ({
+	id,
+	parentId,
+	type: "custom",
+	customType: "pika.approval_resolution",
+	data: { v: 1, requestId, ...data },
+});
+
+const diffApprovalData = (note: string, resolvedAt: number) => ({
+	method: "diff_review",
+	title: "Apply edit to status.tsx",
+	path: "apps/web/src/nodes/workspace/status.tsx",
+	tool: "edit",
+	outcome: { tone: "positive", decisionLabel: "Applied", summary: "apps/web/src/nodes/workspace/status.tsx", note },
+	resolvedAt,
+});
+
+const editEntries: AgentAttachEntry[] = [
+	{ id: "e1", parentId: null, type: "message", message: { role: "user", content: "edit status" } },
+	{ id: "e2", parentId: "e1", type: "message", message: { role: "assistant", content: [{ type: "text", text: "proposing" }] } },
+];
 
 describe("Unified OptimisticLedger & Mutations", () => {
 	it("applies set_model (with atomic serviceTier), set_thinking_level, and setAgentServiceTier at 0ms under 300ms synthetic RTT", async () => {
 		const latency = new DevLatencyController({ persist: false });
-		// Keep handshake fast, then enable 300ms RTT right before mutations.
 		const agentState = makeAgent();
 		const { node, client, agentOf } = await createConnectedHarness({
 			agents: [agentState],
@@ -201,87 +135,38 @@ describe("Unified OptimisticLedger & Mutations", () => {
 						agentState.provider = cmd.provider;
 						agentState.model = cmd.modelId;
 						if (cmd.serviceTier) agentState.serviceTier = cmd.serviceTier;
-						void fake.send({
-							type: "reply",
-							id: msg.id,
-							result: {
-								response: {
-									command: "set_model",
-									data: {
-										provider: cmd.provider,
-										model: cmd.modelId,
-										...(cmd.serviceTier ? { serviceTier: cmd.serviceTier } : {}),
-									},
-								},
-							},
-						} as NodeMessage);
+						reply(fake, msg.id, { response: { command: "set_model", data: { provider: cmd.provider, model: cmd.modelId, ...(cmd.serviceTier ? { serviceTier: cmd.serviceTier } : {}) } } });
 						return true;
 					}
 					if (cmd.type === "set_thinking_level") {
 						agentState.thinking = cmd.level;
-						void fake.send({
-							type: "reply",
-							id: msg.id,
-							result: { response: { command: "set_thinking_level", data: { thinking: cmd.level } } },
-						} as NodeMessage);
+						reply(fake, msg.id, { response: { command: "set_thinking_level", data: { thinking: cmd.level } } });
 						return true;
 					}
 				}
 				if (msg.type === "agent.set_service_tier") {
 					agentState.serviceTier = msg.serviceTier;
-					void fake.send({
-						type: "reply",
-						id: msg.id,
-						result: { agent: { ...agentState } },
-					} as NodeMessage);
+					reply(fake, msg.id, { agent: { ...agentState } });
 					return true;
 				}
 			},
 		});
 
 		latency.setPreset("300ms");
-
 		const t0 = performance.now();
-		const modelPromise = client.commandAgent("node-1", "ag-1", {
-			type: "set_model",
-			provider: "openai",
-			modelId: "gpt-5.2",
-			serviceTier: "fast",
-		});
-		const thinkingPromise = client.commandAgent("node-1", "ag-1", {
-			type: "set_thinking_level",
-			level: "high",
-		});
+		const modelPromise = client.commandAgent("node-1", "ag-1", { type: "set_model", provider: "openai", modelId: "gpt-5.2", serviceTier: "fast" });
+		const thinkingPromise = client.commandAgent("node-1", "ag-1", { type: "set_thinking_level", level: "high" });
 
-		// 0ms optimistic projection synchronously BEFORE 300ms RTT finishes.
+		const expected = { provider: "openai", model: "gpt-5.2", serviceTier: "fast", thinking: "high" };
 		expect(performance.now() - t0).toBeLessThan(50);
-		expect(agentOf()).toMatchObject({
-			provider: "openai",
-			model: "gpt-5.2",
-			serviceTier: "fast",
-			thinking: "high",
-		});
+		expect(agentOf()).toMatchObject(expected);
 		expect(client.getAgentMutationMeta("node-1", "ag-1").pendingLanes.size).toBe(3);
 
-		// A stale agent.status carrying old values while 300ms RPC is in flight must not flicker UI back.
-		await node.send({
-			type: "agent.status",
-			agent: makeAgent({ provider: "anthropic", model: "claude-sonnet-4-5", thinking: "medium", serviceTier: "standard" }),
-		});
-		expect(agentOf()).toMatchObject({
-			provider: "openai",
-			model: "gpt-5.2",
-			serviceTier: "fast",
-			thinking: "high",
-		});
+		await node.send({ type: "agent.status", agent: makeAgent({ provider: "anthropic", model: "claude-sonnet-4-5", thinking: "medium", serviceTier: "standard" }) });
+		expect(agentOf()).toMatchObject(expected);
 
 		await Promise.all([modelPromise, thinkingPromise]);
-		expect(agentOf()).toMatchObject({
-			provider: "openai",
-			model: "gpt-5.2",
-			serviceTier: "fast",
-			thinking: "high",
-		});
+		expect(agentOf()).toMatchObject(expected);
 		expect(client.getAgentMutationMeta("node-1", "ag-1").pendingLanes.size).toBe(0);
 
 		const tierPromise = client.setAgentServiceTier("node-1", "ag-1", "flex");
@@ -291,37 +176,22 @@ describe("Unified OptimisticLedger & Mutations", () => {
 	});
 
 	it("rapid A -> B failure restores last server-confirmed truth (never failed A) and preserves concurrent agent.status", async () => {
-		const pendingReplies: Array<{ id: string; ok: boolean; data?: Record<string, unknown>; resolve: (ok: boolean) => void }> = [];
+		const pendingReplies: Array<{ resolve: (ok: boolean) => void }> = [];
 		const { node, client, agentOf } = await createConnectedHarness({
 			agents: [makeAgent({ provider: "anthropic", model: "orig-model", thinking: "medium", runState: "idle" })],
 			onMessage: (msg, fake) => {
 				if (msg.type === "agent.command" && msg.command.type === "set_model") {
 					const cmd = msg.command;
 					pendingReplies.push({
-						id: msg.id,
-						ok: false,
-						resolve: (ok: boolean) => {
-							if (ok) {
-								void fake.send({
-									type: "reply",
-									id: msg.id,
-									result: { response: { command: "set_model", data: { provider: cmd.provider, model: cmd.modelId } } },
-								} as NodeMessage);
-							} else {
-								void fake.send({
-									type: "reply",
-									id: msg.id,
-									error: { code: "invalid", message: `failed ${cmd.modelId}` },
-								} as NodeMessage);
-							}
-						},
+						resolve: (ok) => ok
+							? reply(fake, msg.id, { response: { command: "set_model", data: { provider: cmd.provider, model: cmd.modelId } } })
+							: replyError(fake, msg.id, "invalid", `failed ${cmd.modelId}`),
 					});
 					return true;
 				}
 			},
 		});
 
-		// Fire rapid A -> B before either resolves.
 		const pA = client.commandAgent("node-1", "ag-1", { type: "set_model", provider: "openai", modelId: "model-A" });
 		expect(agentOf()?.model).toBe("model-A");
 		const pB = client.commandAgent("node-1", "ag-1", { type: "set_model", provider: "magpie", modelId: "model-B" });
@@ -329,36 +199,18 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		await settle();
 		expect(pendingReplies).toHaveLength(2);
 
-		// Concurrent server update changes runState and thinking while A & B are in flight.
-		await node.send({
-			type: "agent.status",
-			agent: makeAgent({
-				provider: "anthropic",
-				model: "orig-model",
-				thinking: "high",
-				runState: "running",
-			}),
-		});
+		await node.send({ type: "agent.status", agent: makeAgent({ provider: "anthropic", model: "orig-model", thinking: "high", runState: "running" }) });
 		await settle();
 		expect(agentOf()).toMatchObject({ model: "model-B", thinking: "high", runState: "running" });
 
-		// A fails first -> seq guard ignores stale rollback; B stays displayed!
 		pendingReplies[0]!.resolve(false);
 		await expect(pA).rejects.toThrow("failed model-A");
 		expect(agentOf()).toMatchObject({ provider: "magpie", model: "model-B", thinking: "high", runState: "running" });
 
-		// B fails -> rolls back cleanly to server-confirmed "orig-model" (NEVER failed "model-A"!)
-		// while preserving concurrent runState: "running" and thinking: "high".
 		pendingReplies[1]!.resolve(false);
 		await expect(pB).rejects.toThrow("failed model-B");
-		expect(agentOf()).toMatchObject({
-			provider: "anthropic",
-			model: "orig-model",
-			thinking: "high",
-			runState: "running",
-		});
+		expect(agentOf()).toMatchObject({ provider: "anthropic", model: "orig-model", thinking: "high", runState: "running" });
 
-		// Now test A succeeds while B is in flight, then B fails -> restores server-confirmed A!
 		pendingReplies.length = 0;
 		const pA2 = client.commandAgent("node-1", "ag-1", { type: "set_model", provider: "openai", modelId: "model-A2" });
 		const pB2 = client.commandAgent("node-1", "ag-1", { type: "set_model", provider: "magpie", modelId: "model-B2" });
@@ -372,67 +224,46 @@ describe("Unified OptimisticLedger & Mutations", () => {
 	});
 
 	it("optimistically projects archive & pin with single-flight coalescing, zero stale double-toggle flips, and rollback on failure", async () => {
-		const archiveCalls: Array<{
-			archived: boolean;
-			pinned?: boolean;
-			reply: (ok: boolean) => void;
-		}> = [];
+		const archiveCalls: Array<{ archived: boolean; pinned?: boolean; reply: (ok: boolean) => void }> = [];
 		let serverAgent = makeAgent({ archived: false, pinned: false });
 
 		const { client, agentOf } = await createConnectedHarness({
 			agents: [serverAgent],
 			onMessage: (msg, fake) => {
 				if (msg.type === "agent.archive") {
-					const call = {
+					archiveCalls.push({
 						archived: msg.archived,
 						...(msg.pinned !== undefined ? { pinned: msg.pinned } : {}),
-						reply: (ok: boolean) => {
-							if (ok) {
-								serverAgent = {
-									...serverAgent,
-									archived: msg.archived,
-									...(msg.pinned !== undefined ? { pinned: msg.pinned } : {}),
-								};
-								void fake.send({ type: "reply", id: msg.id, result: { agent: serverAgent } } as NodeMessage);
-							} else {
-								void fake.send({
-									type: "reply",
-									id: msg.id,
-									error: { code: "internal", message: "archive failed" },
-								} as NodeMessage);
-							}
+						reply: (ok) => {
+							if (!ok) return replyError(fake, msg.id, "internal", "archive failed");
+							serverAgent = { ...serverAgent, archived: msg.archived, ...(msg.pinned !== undefined ? { pinned: msg.pinned } : {}) };
+							reply(fake, msg.id, { agent: serverAgent });
 						},
-					};
-					archiveCalls.push(call);
+					});
 					return true;
 				}
 			},
 		});
 
-		// Rapid double-toggle on pin (true -> false) while first RPC is in flight.
 		const p1 = client.toggleAgentPin("node-1", "ag-1");
 		expect(agentOf()?.pinned).toBe(true);
 		const p2 = client.toggleAgentPin("node-1", "ag-1");
 		expect(agentOf()?.pinned).toBe(false);
 
 		await settle();
-		// Single-flight coalescer: ONLY 1 RPC in flight so far!
 		expect(archiveCalls).toHaveLength(1);
 		expect(archiveCalls[0]).toMatchObject({ archived: false, pinned: true });
 
-		// Resolve RPC #1 (server replies pinned: true) -> UI MUST NOT flip back to true!
 		archiveCalls[0]!.reply(true);
 		await p1;
 		await settle();
 		expect(agentOf()?.pinned).toBe(false);
 		expect(archiveCalls).toHaveLength(2);
 		expect(archiveCalls[1]).toMatchObject({ archived: false, pinned: false });
-
 		archiveCalls[1]!.reply(true);
 		await p2;
 		expect(agentOf()?.pinned).toBe(false);
 
-		// Concurrent pin=true then archive=true merges cleanly on second coalesced RPC.
 		archiveCalls.length = 0;
 		const pPin = client.archiveAgent("node-1", "ag-1", false, true);
 		expect(agentOf()).toMatchObject({ archived: false, pinned: true });
@@ -449,7 +280,6 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		await pArch;
 		expect(agentOf()).toMatchObject({ archived: true, pinned: true });
 
-		// Failure rollback restores server truth (`archived: true`).
 		archiveCalls.length = 0;
 		const pFail = client.archiveAgent("node-1", "ag-1", false);
 		expect(agentOf()?.archived).toBe(false);
@@ -461,30 +291,14 @@ describe("Unified OptimisticLedger & Mutations", () => {
 	});
 
 	it("optimistically hides deleted agent at 0ms and restores row at exact index on error", async () => {
-		const ag1 = makeAgent({ agentId: "ag-1", sessionId: "s1", rootSessionId: "s1" });
-		const ag2 = makeAgent({ agentId: "ag-2", sessionId: "s2", rootSessionId: "s2" });
-		const ag3 = makeAgent({ agentId: "ag-3", sessionId: "s3", rootSessionId: "s3" });
 		let replyDelete: ((ok: boolean) => void) | undefined;
-
 		const { client } = await createConnectedHarness({
-			agents: [ag1, ag2, ag3],
+			agents: ["1", "2", "3"].map((n) => makeAgent({ agentId: `ag-${n}`, sessionId: `s${n}`, rootSessionId: `s${n}` })),
 			onMessage: (msg, fake) => {
 				if (msg.type === "agent.delete") {
-					replyDelete = (ok: boolean) => {
-						if (ok) {
-							void fake.send({
-								type: "reply",
-								id: msg.id,
-								result: { deleted: true, removedAgentIds: ["ag-2"], removedFiles: 1 },
-							} as NodeMessage);
-						} else {
-							void fake.send({
-								type: "reply",
-								id: msg.id,
-								error: { code: "forbidden", message: "admin required" },
-							} as NodeMessage);
-						}
-					};
+					replyDelete = (ok) => ok
+						? reply(fake, msg.id, { deleted: true, removedAgentIds: ["ag-2"], removedFiles: 1 })
+						: replyError(fake, msg.id, "forbidden", "admin required");
 					return true;
 				}
 			},
@@ -493,7 +307,6 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		const ids = () => client.getSnapshot().nodes[0]?.agents?.map((a) => a.agentId);
 		expect(ids()).toEqual(["ag-1", "ag-2", "ag-3"]);
 
-		// 1. Delete fails -> row hides at 0ms, then restores at exact middle index on error.
 		const pFail = client.deleteAgent("node-1", "s2");
 		expect(ids()).toEqual(["ag-1", "ag-3"]);
 		await settle();
@@ -501,7 +314,6 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		await expect(pFail).rejects.toThrow("admin required");
 		expect(ids()).toEqual(["ag-1", "ag-2", "ag-3"]);
 
-		// 2. Delete succeeds -> row hides at 0ms and stays gone permanently.
 		const pOk = client.deleteAgent("node-1", "s2");
 		expect(ids()).toEqual(["ag-1", "ag-3"]);
 		await settle();
@@ -512,9 +324,7 @@ describe("Unified OptimisticLedger & Mutations", () => {
 
 	it("coalesces rapid conversationTools toggles (Memory -> Web -> MCP) in single-flight with ZERO clobber race", async () => {
 		const rpcLog: Array<{ tools: ConversationTools; reply: (ok: boolean) => void }> = [];
-		let serverConv = makeConversation({
-			conversationTools: { memory: false, web: false, browser: false, mcp: false },
-		});
+		let serverConv = makeConversation({ conversationTools: { memory: false, web: false, browser: false, mcp: false } });
 
 		const { client, agentOf } = await createConnectedHarness({
 			agents: [serverConv],
@@ -522,17 +332,10 @@ describe("Unified OptimisticLedger & Mutations", () => {
 				if (msg.type === "conversation.updateTools") {
 					rpcLog.push({
 						tools: { ...msg.conversationTools },
-						reply: (ok: boolean) => {
-							if (ok) {
-								serverConv = { ...serverConv, conversationTools: { ...msg.conversationTools } };
-								void fake.send({ type: "reply", id: msg.id, result: { agent: serverConv } } as NodeMessage);
-							} else {
-								void fake.send({
-									type: "reply",
-									id: msg.id,
-									error: { code: "internal", message: "worker recycle failed" },
-								} as NodeMessage);
-							}
+						reply: (ok) => {
+							if (!ok) return replyError(fake, msg.id, "internal", "worker recycle failed");
+							serverConv = { ...serverConv, conversationTools: { ...msg.conversationTools } };
+							reply(fake, msg.id, { agent: serverConv });
 						},
 					});
 					return true;
@@ -540,32 +343,27 @@ describe("Unified OptimisticLedger & Mutations", () => {
 			},
 		});
 
-		// t=0ms: toggle Memory -> fires RPC #1.
 		const pMem = client.toggleConversationTool("node-1", "conv-1", "memory");
 		expect(agentOf("conv-1")?.conversationTools).toEqual({ memory: true, web: false, browser: false, mcp: false });
 
-		// While RPC #1 is in flight, toggle Web then MCP -> projected updates at 0ms, NO second RPC fired yet.
 		const pWeb = client.toggleConversationTool("node-1", "conv-1", "web");
 		const pMcp = client.toggleConversationTool("node-1", "conv-1", "mcp");
-		expect(agentOf("conv-1")?.conversationTools).toEqual({ memory: true, web: true, browser: false, mcp: true });
+		const wantAll = { memory: true, web: true, browser: false, mcp: true };
+		expect(agentOf("conv-1")?.conversationTools).toEqual(wantAll);
 		await settle();
 		expect(rpcLog).toHaveLength(1);
 		expect(rpcLog[0]!.tools).toEqual({ memory: true, web: false, browser: false, mcp: false });
 
-		// RPC #1 resolves with ONLY memory: true -> projected MUST NOT flicker web/mcp back to false!
 		rpcLog[0]!.reply(true);
 		await pMem;
 		await settle();
-		expect(agentOf("conv-1")?.conversationTools).toEqual({ memory: true, web: true, browser: false, mcp: true });
-
-		// Coalescer immediately fires ONE merged RPC #2 with { memory: true, web: true, browser: false, mcp: true }.
+		expect(agentOf("conv-1")?.conversationTools).toEqual(wantAll);
 		expect(rpcLog).toHaveLength(2);
-		expect(rpcLog[1]!.tools).toEqual({ memory: true, web: true, browser: false, mcp: true });
+		expect(rpcLog[1]!.tools).toEqual(wantAll);
 		rpcLog[1]!.reply(true);
 		await Promise.all([pWeb, pMcp]);
-		expect(agentOf("conv-1")?.conversationTools).toEqual({ memory: true, web: true, browser: false, mcp: true });
+		expect(agentOf("conv-1")?.conversationTools).toEqual(wantAll);
 
-		// Failure on RPC #1 while a new toggle is queued rolls back only the failed lane and still flushes the new lane.
 		rpcLog.length = 0;
 		const pFailBrowser = client.toggleConversationTool("node-1", "conv-1", "browser");
 		const pToggleMcpOff = client.toggleConversationTool("node-1", "conv-1", "mcp");
@@ -575,13 +373,13 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		rpcLog[0]!.reply(false);
 		await expect(pFailBrowser).rejects.toThrow("worker recycle failed");
 		await settle();
-		// browser rolled back to false, mcp: false stayed projected and flushed in RPC #2!
-		expect(agentOf("conv-1")?.conversationTools).toEqual({ memory: true, web: true, browser: false, mcp: false });
+		const wantFinal = { memory: true, web: true, browser: false, mcp: false };
+		expect(agentOf("conv-1")?.conversationTools).toEqual(wantFinal);
 		expect(rpcLog).toHaveLength(2);
-		expect(rpcLog[1]!.tools).toEqual({ memory: true, web: true, browser: false, mcp: false });
+		expect(rpcLog[1]!.tools).toEqual(wantFinal);
 		rpcLog[1]!.reply(true);
 		await pToggleMcpOff;
-		expect(agentOf("conv-1")?.conversationTools).toEqual({ memory: true, web: true, browser: false, mcp: false });
+		expect(agentOf("conv-1")?.conversationTools).toEqual(wantFinal);
 	});
 
 	it("handles selfdrive optimistic settling, waiting_ui immediate drop, and compact/abort/stopTask dedup", async () => {
@@ -591,62 +389,20 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		const { node, client, agentOf, threadOf } = await createConnectedHarness({
 			agents: [makeAgent({ sessionModes: [] })],
 			onMessage: (msg, fake) => {
-				if (msg.type === "agent.attach") {
-					void fake.send({
-						type: "reply",
-						id: msg.id,
-						result: {
-							generation: 1,
-							sessionId: "sess-1",
-							leafId: "e2",
-							entries: [],
-							hasMoreBefore: false,
-							resync: false,
-							runState: "idle",
-							pendingRequests: [],
-						},
-					} as NodeMessage);
-					return true;
-				}
+				if (msg.type === "agent.attach") { attachOk(fake, msg.id); return true; }
 				if (msg.type === "agent.command") {
 					commandCalls.push({
 						type: msg.command.type,
-						reply: (ok: boolean, data: Record<string, unknown> = {}) => {
-							if (ok) {
-								void fake.send({
-									type: "reply",
-									id: msg.id,
-									result: { response: { command: msg.command.type, data } },
-								} as NodeMessage);
-							} else {
-								void fake.send({
-									type: "reply",
-									id: msg.id,
-									error: { code: "internal", message: `${msg.command.type} failed` },
-								} as NodeMessage);
-							}
-						},
+						reply: (ok, data = {}) => ok
+							? reply(fake, msg.id, { response: { command: msg.command.type, data } })
+							: replyError(fake, msg.id, "internal", `${msg.command.type} failed`),
 					});
 					return true;
 				}
 				if (msg.type === "agent.stopTask") {
 					stopTaskCalls.push({
 						key: stopTaskTargetKey(msg.target),
-						reply: (ok: boolean) => {
-							if (ok) {
-								void fake.send({
-									type: "reply",
-									id: msg.id,
-									result: { stopped: true, scope: msg.target.kind },
-								} as NodeMessage);
-							} else {
-								void fake.send({
-									type: "reply",
-									id: msg.id,
-									error: { code: "internal", message: "stop failed" },
-								} as NodeMessage);
-							}
-						},
+						reply: (ok) => ok ? reply(fake, msg.id, { stopped: true, scope: msg.target.kind }) : replyError(fake, msg.id, "internal", "stop failed"),
 					});
 					return true;
 				}
@@ -655,20 +411,17 @@ describe("Unified OptimisticLedger & Mutations", () => {
 
 		await client.attachAgent("node-1", "ag-1");
 
-		// 1. Selfdrive toggle -> 0ms mode flip, stays projected during settling, confirmed on agent.status.
 		const pSd = client.commandAgent("node-1", "ag-1", { type: "prompt", message: "/selfdrive" });
 		expect(agentOf()?.sessionModes).toContain("selfdrive");
 		await settle();
 		commandCalls[0]!.reply(true);
 		await pSd;
-		// Still settling while awaiting agent.status confirmation.
 		expect(agentOf()?.sessionModes).toContain("selfdrive");
 		await node.send({ type: "agent.status", agent: makeAgent({ sessionModes: ["selfdrive"] }) });
 		await settle();
 		expect(agentOf()?.sessionModes).toContain("selfdrive");
 		expect(client.getAgentMutationMeta("node-1", "ag-1").pendingLanes.size).toBe(0);
 
-		// 2. Selfdrive returning waiting_ui drops optimistic flip immediately.
 		commandCalls.length = 0;
 		const pSdUi = client.commandAgent("node-1", "ag-1", { type: "prompt", message: "/selfdrive off" });
 		expect(agentOf()?.sessionModes).not.toContain("selfdrive");
@@ -677,7 +430,6 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		await pSdUi;
 		expect(agentOf()?.sessionModes).toContain("selfdrive");
 
-		// 3. Compact double-click dedup + `compacting` overlay.
 		commandCalls.length = 0;
 		const c1 = client.commandAgent("node-1", "ag-1", { type: "compact" });
 		const c2 = client.commandAgent("node-1", "ag-1", { type: "compact" });
@@ -690,7 +442,6 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		expect(threadOf()?.compacting).toBe(false);
 		expect(client.getAgentMutationMeta("node-1", "ag-1").compactingSince).toBeUndefined();
 
-		// 4. Abort double-click dedup.
 		commandCalls.length = 0;
 		const a1 = client.commandAgent("node-1", "ag-1", { type: "abort" });
 		const a2 = client.commandAgent("node-1", "ag-1", { type: "abort" });
@@ -701,7 +452,6 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		await Promise.all([a1, a2]);
 		expect(client.getAgentMutationMeta("node-1", "ag-1").abortingSince).toBeUndefined();
 
-		// 5. stopTask in-flight dedup per targetKey (allowing distinct targets concurrently).
 		const targetA = { kind: "subagent" as const, subagentId: "sub-1" };
 		const targetB = { kind: "council" as const, councilId: "c-1" };
 		const s1 = client.stopAgentTask("node-1", "ag-1", targetA);
@@ -718,49 +468,18 @@ describe("Unified OptimisticLedger & Mutations", () => {
 	});
 
 	it("implements Dual-View Persistent Approval Lifecycle: 0ms badge clear, permanent settlement, pika.approval_resolution dedup, not_found neutral settle, and lossless rollback", async () => {
-		const req1 = makeDiffRequest("req-1");
-		const req2 = makeDiffRequest("req-2");
-		const req3 = makeDiffRequest("req-3");
+		const [req1, req2, req3] = [makeDiffRequest("req-1"), makeDiffRequest("req-2"), makeDiffRequest("req-3")];
 		let respondHandler: ((id: string, reqId: string, fake: FakeNode) => void) | undefined;
-
-		const initialAgent = makeAgent({
-			runState: "waiting_approval",
-			pendingRequests: [req1],
-		});
+		const initialAgent = makeAgent({ runState: "waiting_approval", pendingRequests: [req1] });
 
 		const { node, client, agentOf, threadOf } = await createConnectedHarness({
 			agents: [initialAgent],
 			onMessage: (msg, fake) => {
 				if (msg.type === "agent.attach") {
-					void fake.send({
-						type: "reply",
-						id: msg.id,
-						result: {
-							generation: 1,
-							sessionId: "sess-1",
-							leafId: "e2",
-							entries: [
-								{ id: "e1", parentId: null, type: "message", message: { role: "user", content: "edit status" } },
-								{
-									id: "e2",
-									parentId: "e1",
-									type: "message",
-									message: { role: "assistant", content: [{ type: "text", text: "proposing" }] },
-								},
-							],
-							hasMoreBefore: false,
-							resync: false,
-							runState: "waiting_approval",
-							pendingRequests: [req1],
-							agent: initialAgent,
-						},
-					} as NodeMessage);
+					attachOk(fake, msg.id, { entries: editEntries, runState: "waiting_approval", pendingRequests: [req1], agent: initialAgent });
 					return true;
 				}
-				if (msg.type === "agent.respond") {
-					respondHandler?.(msg.id, msg.requestId, fake);
-					return true;
-				}
+				if (msg.type === "agent.respond") { respondHandler?.(msg.id, msg.requestId, fake); return true; }
 			},
 		});
 
@@ -768,20 +487,11 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		expect(agentOf()?.runState).toBe("waiting_approval");
 		expect(agentOf()?.pendingRequests).toHaveLength(1);
 
-		// --- Scenario 1: Happy path ACK -> permanent settled record + Phase 4 handoff dedup ---
+		// Scenario 1: Happy path ACK -> permanent settled record + Phase 4 handoff dedup
 		let replyAck: (() => void) | undefined;
-		respondHandler = (id, _reqId, fake) => {
-			replyAck = () =>
-				void fake.send({
-					type: "reply",
-					id,
-					result: { agent: makeAgent({ runState: "running", pendingRequests: [] }) },
-				} as NodeMessage);
-		};
-
+		respondHandler = (id, _reqId, fake) => { replyAck = () => reply(fake, id, { agent: makeAgent({ runState: "running", pendingRequests: [] }) }); };
 		const pRespond = client.respondAgent("node-1", "ag-1", "req-1", { choice: "apply", note: "looks great" });
 
-		// t = 0ms: rail/tab badge cleared AND in_flight ResolvedApprovalRecord anchored at "e2".
 		expect(agentOf()?.pendingRequests).toEqual([]);
 		expect(agentOf()?.runState).toBe("running");
 		expect(threadOf()?.runState).toBe("running");
@@ -804,114 +514,49 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		replyAck!();
 		await pRespond;
 
-		// On ACK: phase -> "settled", pendingSnapshot dropped, AND kept permanently in resolvedApprovals!
 		const settledRec = threadOf()?.resolvedApprovals?.find((r) => r.requestId === "req-1");
-		expect(settledRec).toMatchObject({
-			requestId: "req-1",
-			phase: "settled",
-			outcomeTone: "positive",
-			decisionLabel: "Applied",
-			note: "looks great",
-		});
+		expect(settledRec).toMatchObject({ requestId: "req-1", phase: "settled", outcomeTone: "positive", decisionLabel: "Applied", note: "looks great" });
 		expect(settledRec?.pendingSnapshot).toBeUndefined();
 		expect(client.getAgentMutationMeta("node-1", "ag-1").inFlightRequestIds.size).toBe(0);
 
-		// Wait > 600ms to assert settled record is NEVER auto-deleted after 450ms (Locked Decision #2).
 		await new Promise((r) => setTimeout(r, 550));
 		expect(threadOf()?.resolvedApprovals?.find((r) => r.requestId === "req-1")?.phase).toBe("settled");
 
-		// Phase 4 persisted `pika.approval_resolution` entry arrives -> handoff key recorded & in-memory record retired synchronously.
-		await node.send({
-			type: "agent.event",
-			agentId: "ag-1",
-			generation: 1,
-			seq: 10,
-			event: {
-				type: "entry_appended",
-				agentId: "ag-1",
-				entry: {
-					id: "e3-approval",
-					parentId: "e2",
-					type: "custom",
-					customType: "pika.approval_resolution",
-					data: { v: 1, requestId: "req-1" },
-				},
-			},
-		});
+		await sendAgentEvent(node, 10, { type: "entry_appended", agentId: "ag-1", entry: approvalResolutionEntry("e3-approval", "e2", "req-1") });
 		await settle();
 		expect(client.getAgentStreamSnapshot("node-1", "ag-1").handoffKeys.get("e3-approval")).toBe("ag-1:req-1");
 		expect(threadOf()?.resolvedApprovals?.some((r) => r.requestId === "req-1")).toBe(false);
 
-		// --- Scenario 2: Error `not_found` -> settles neutrally ("Handled elsewhere") ---
-		await node.send({
-			type: "agent.event",
-			agentId: "ag-1",
-			generation: 1,
-			seq: 11,
-			event: { type: "extension_ui_request", agentId: "ag-1", request: req2 },
-		});
+		// Scenario 2: not_found -> neutral settle
+		await sendAgentEvent(node, 11, { type: "extension_ui_request", agentId: "ag-1", request: req2 });
 		await settle();
 		expect(agentOf()?.pendingRequests.map((r) => r.id)).toEqual(["req-2"]);
 
-		respondHandler = (id, _reqId, fake) => {
-			void fake.send({
-				type: "reply",
-				id,
-				error: { code: "not_found", message: "request already resolved" },
-			} as NodeMessage);
-		};
+		respondHandler = (id, _reqId, fake) => replyError(fake, id, "not_found", "request already resolved");
 		await expect(client.respondAgent("node-1", "ag-1", "req-2", { choice: "approve" })).rejects.toThrow("request already resolved");
 		expect(agentOf()?.pendingRequests).toEqual([]);
-		expect(threadOf()?.resolvedApprovals?.find((r) => r.requestId === "req-2")).toMatchObject({
-			requestId: "req-2",
-			phase: "settled",
-			outcomeTone: "neutral",
-			decisionLabel: "Handled elsewhere",
-			summary: "Expired or already resolved",
-		});
-		expect(threadOf()?.resolvedApprovals?.find((r) => r.requestId === "req-2")?.pendingSnapshot).toBeUndefined();
+		const neutralRec = threadOf()?.resolvedApprovals?.find((r) => r.requestId === "req-2");
+		expect(neutralRec).toMatchObject({ requestId: "req-2", phase: "settled", outcomeTone: "neutral", decisionLabel: "Handled elsewhere", summary: "Expired or already resolved" });
+		expect(neutralRec?.pendingSnapshot).toBeUndefined();
 
-		// --- Scenario 3: Transient error -> rollback restores pendingRequests + waiting_approval while preserving concurrent agent.status ---
-		await node.send({
-			type: "agent.event",
-			agentId: "ag-1",
-			generation: 1,
-			seq: 12,
-			event: { type: "extension_ui_request", agentId: "ag-1", request: req3 },
-		});
+		// Scenario 3: Transient error -> lossless rollback preserving concurrent agent.status
+		await sendAgentEvent(node, 12, { type: "extension_ui_request", agentId: "ag-1", request: req3 });
 		await settle();
 		expect(agentOf()?.runState).toBe("waiting_approval");
 
 		let failTransient: (() => void) | undefined;
-		respondHandler = (id, _reqId, fake) => {
-			failTransient = () =>
-				void fake.send({
-					type: "reply",
-					id,
-					error: { code: "internal", message: "relay timeout" },
-				} as NodeMessage);
-		};
+		respondHandler = (id, _reqId, fake) => { failTransient = () => replyError(fake, id, "internal", "relay timeout"); };
 		const pFail = client.respondAgent("node-1", "ag-1", "req-3", { choice: "reject", note: "fix lint" });
 		expect(agentOf()?.pendingRequests).toEqual([]);
 		expect(agentOf()?.runState).toBe("running");
 
-		// Concurrent agent.status updates model while respondAgent is in flight.
-		await node.send({
-			type: "agent.status",
-			agent: makeAgent({
-				model: "gpt-5-concurrent",
-				runState: "waiting_approval",
-				pendingRequests: [req3],
-			}),
-		});
+		await node.send({ type: "agent.status", agent: makeAgent({ model: "gpt-5-concurrent", runState: "waiting_approval", pendingRequests: [req3] }) });
 		await settle();
-		// Still optimistically hidden while in flight, with updated model visible.
 		expect(agentOf()?.model).toBe("gpt-5-concurrent");
 		expect(agentOf()?.pendingRequests).toEqual([]);
 
 		failTransient!();
 		await expect(pFail).rejects.toThrow("relay timeout");
-		// Rollback removes in_flight record, restores pendingRequests + waiting_approval, and keeps model: "gpt-5-concurrent"!
 		expect(threadOf()?.resolvedApprovals?.some((r) => r.requestId === "req-3")).toBe(false);
 		expect(agentOf()?.pendingRequests.map((r) => r.id)).toEqual(["req-3"]);
 		expect(agentOf()?.runState).toBe("waiting_approval");
@@ -924,33 +569,16 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		const { client, repo, agentOf } = await createConnectedHarness({
 			onMessage: (msg, fake) => {
 				if (msg.type === "term.rename") {
-					if (failNext) {
-						void fake.send({ type: "reply", id: msg.id, error: { code: "internal", message: "rename failed" } } as NodeMessage);
-					} else {
-						void fake.send({
-							type: "reply",
-							id: msg.id,
-							result: { terminal: makeTerminal(msg.label ? { label: msg.label } : {}) },
-						} as NodeMessage);
-					}
+					failNext ? replyError(fake, msg.id, "internal", "rename failed") : reply(fake, msg.id, { terminal: makeTerminal(msg.label ? { label: msg.label } : {}) });
 					return true;
 				}
 				if (msg.type === "checkout.update") {
-					if (failNext) {
-						void fake.send({ type: "reply", id: msg.id, error: { code: "internal", message: "checkout failed" } } as NodeMessage);
-					} else {
-						void fake.send({
-							type: "reply",
-							id: msg.id,
-							result: { checkout: { ...repo, name: msg.name ?? "pika", named: true } },
-						} as NodeMessage);
-					}
+					failNext ? replyError(fake, msg.id, "internal", "checkout failed") : reply(fake, msg.id, { checkout: { ...repo, name: msg.name ?? "pika", named: true } });
 					return true;
 				}
 			},
 		});
 
-		// Agent optimistic name helper: 0ms overlay + rollback + commit.
 		const renameOp = client.beginOptimisticAgentName("node-1", "ag-1", "Refactored Name");
 		expect(agentOf()?.name).toBe("Refactored Name");
 		renameOp.rollback("HTTP 500");
@@ -960,20 +588,17 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		renameOk.commit();
 		expect(agentOf()?.name).toBe("Final Name");
 
-		// Agent optimistic workspace helper: 0ms overlay + rollback.
 		const wsOp = client.beginOptimisticAgentWorkspace("node-1", "ag-1", "ws-42");
 		expect(agentOf()?.workspaceId).toBe("ws-42");
 		wsOp.rollback("move failed");
 		expect(agentOf()?.workspaceId).toBeUndefined();
 
-		// Terminal rename optimistic + rollback.
 		failNext = true;
 		const pTermFail = client.renameTerminal("node-1", "t1", "Build Shell");
 		expect(client.getSnapshot().nodes[0]?.terminals[0]?.label).toBe("Build Shell");
 		await expect(pTermFail).rejects.toThrow("rename failed");
 		expect(client.getSnapshot().nodes[0]?.terminals[0]?.label).toBeUndefined();
 
-		// Checkout rename optimistic + rollback.
 		const pChkFail = client.updateCheckout("node-1", repo.id, { name: "Atlas" });
 		expect(client.getSnapshot().nodes[0]?.checkouts?.[0]?.name).toBe("Atlas");
 		await expect(pChkFail).rejects.toThrow("checkout failed");
@@ -981,32 +606,16 @@ describe("Unified OptimisticLedger & Mutations", () => {
 	});
 
 	it("tombstones deleted agent at 0ms before beforeNodeDelete runs, enforces owner-first order, and rolls back if either step fails", async () => {
-		const ag1 = makeAgent({ agentId: "ag-1", sessionId: "s1", rootSessionId: "s1" });
-		const ag2 = makeAgent({ agentId: "ag-2", sessionId: "s2", rootSessionId: "s2" });
-		const ag3 = makeAgent({ agentId: "ag-3", sessionId: "s3", rootSessionId: "s3" });
 		const order: string[] = [];
 		let replyNodeDelete: ((ok: boolean) => void) | undefined;
-
 		const { node, client } = await createConnectedHarness({
-			agents: [ag1, ag2, ag3],
+			agents: ["1", "2", "3"].map((n) => makeAgent({ agentId: `ag-${n}`, sessionId: `s${n}`, rootSessionId: `s${n}` })),
 			onMessage: (msg, fake) => {
 				if (msg.type === "agent.delete") {
 					order.push("node.delete");
-					replyNodeDelete = (ok: boolean) => {
-						if (ok) {
-							void fake.send({
-								type: "reply",
-								id: msg.id,
-								result: { deleted: true, removedAgentIds: ["ag-2"], removedFiles: 1 },
-							} as NodeMessage);
-						} else {
-							void fake.send({
-								type: "reply",
-								id: msg.id,
-								error: { code: "internal", message: "node delete failed" },
-							} as NodeMessage);
-						}
-					};
+					replyNodeDelete = (ok) => ok
+						? reply(fake, msg.id, { deleted: true, removedAgentIds: ["ag-2"], removedFiles: 1 })
+						: replyError(fake, msg.id, "internal", "node delete failed");
 					return true;
 				}
 			},
@@ -1015,39 +624,26 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		const ids = () => client.getSnapshot().nodes[0]?.agents?.map((a) => a.agentId);
 		expect(ids()).toEqual(["ag-1", "ag-2", "ag-3"]);
 
-		// 1. beforeNodeDelete fails -> row hides at 0ms while HTTP delete is in flight, stays hidden across concurrent agent.status,
-		//    NEVER invokes agent.delete, and restores at exact middle index when beforeNodeDelete rejects.
 		let rejectServerDelete!: (err: Error) => void;
 		const pServerFail = client.deleteAgent("node-1", "s2", {
-			beforeNodeDelete: () =>
-				new Promise<void>((_resolve, reject) => {
-					order.push("server.delete");
-					rejectServerDelete = reject;
-				}),
+			beforeNodeDelete: () => new Promise<void>((_res, rej) => { order.push("server.delete"); rejectServerDelete = rej; }),
 		});
 		expect(ids()).toEqual(["ag-1", "ag-3"]);
 		await settle();
 		expect(order).toEqual(["server.delete"]);
-		// Concurrent agent.status for ag-2 while server delete is in flight must not un-hide it.
 		await node.send({ type: "agent.status", agent: makeAgent({ agentId: "ag-2", sessionId: "s2", rootSessionId: "s2", runState: "running" }) });
 		await settle();
 		expect(ids()).toEqual(["ag-1", "ag-3"]);
 		expect(order).toEqual(["server.delete"]);
-
 		rejectServerDelete(new Error("server HTTP 500"));
 		await expect(pServerFail).rejects.toThrow("server HTTP 500");
 		expect(order).toEqual(["server.delete"]);
 		expect(ids()).toEqual(["ag-1", "ag-2", "ag-3"]);
 
-		// 2. beforeNodeDelete succeeds, then agent.delete fails -> restores row at exact middle index.
 		order.length = 0;
 		let resolveServerDelete!: () => void;
 		const pNodeFail = client.deleteAgent("node-1", "s2", {
-			beforeNodeDelete: () =>
-				new Promise<void>((resolve) => {
-					order.push("server.delete");
-					resolveServerDelete = resolve;
-				}),
+			beforeNodeDelete: () => new Promise<void>((res) => { order.push("server.delete"); resolveServerDelete = res; }),
 		});
 		expect(ids()).toEqual(["ag-1", "ag-3"]);
 		resolveServerDelete();
@@ -1057,13 +653,8 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		await expect(pNodeFail).rejects.toThrow("node delete failed");
 		expect(ids()).toEqual(["ag-1", "ag-2", "ag-3"]);
 
-		// 3. Both succeed -> owner-first order preserved, row hidden at 0ms and stays permanently removed.
 		order.length = 0;
-		const pOk = client.deleteAgent("node-1", "s2", {
-			beforeNodeDelete: async () => {
-				order.push("server.delete");
-			},
-		});
+		const pOk = client.deleteAgent("node-1", "s2", { beforeNodeDelete: async () => { order.push("server.delete"); } });
 		expect(ids()).toEqual(["ag-1", "ag-3"]);
 		await settle();
 		expect(order).toEqual(["server.delete", "node.delete"]);
@@ -1081,28 +672,15 @@ describe("Unified OptimisticLedger & Mutations", () => {
 					const cmd = msg.command;
 					pendingReplies.push({
 						modelId: cmd.modelId,
-						resolve: (ok: boolean) => {
-							if (ok) {
-								void fake.send({
-									type: "reply",
-									id: msg.id,
-									result: { response: { command: "set_model", data: { provider: cmd.provider, model: cmd.modelId } } },
-								} as NodeMessage);
-							} else {
-								void fake.send({
-									type: "reply",
-									id: msg.id,
-									error: { code: "invalid", message: `failed ${cmd.modelId}` },
-								} as NodeMessage);
-							}
-						},
+						resolve: (ok) => ok
+							? reply(fake, msg.id, { response: { command: "set_model", data: { provider: cmd.provider, model: cmd.modelId } } })
+							: replyError(fake, msg.id, "invalid", `failed ${cmd.modelId}`),
 					});
 					return true;
 				}
 			},
 		});
 
-		// Fire rapid A (seq=1) -> B (seq=2) -> C (seq=3) before any resolve.
 		const pA = client.commandAgent("node-1", "ag-1", { type: "set_model", provider: "openai", modelId: "model-A" });
 		const pB = client.commandAgent("node-1", "ag-1", { type: "set_model", provider: "google", modelId: "model-B" });
 		const pC = client.commandAgent("node-1", "ag-1", { type: "set_model", provider: "magpie", modelId: "model-C" });
@@ -1110,38 +688,28 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		await settle();
 		expect(pendingReplies.map((r) => r.modelId)).toEqual(["model-A", "model-B", "model-C"]);
 
-		// B (seq=2) confirms first while C (seq=3) is still pending.
 		pendingReplies[1]!.resolve(true);
 		await pB;
 		expect(agentOf()?.model).toBe("model-C");
-
-		// Delayed A (seq=1) resolves next while C (seq=3) is still pending -> MUST NOT overwrite confirmed B in rawAgents!
 		pendingReplies[0]!.resolve(true);
 		await pA;
 		expect(agentOf()?.model).toBe("model-C");
-
-		// C (seq=3) fails -> rollback MUST restore newer confirmed B ("model-B"), NEVER stale A ("model-A")!
 		pendingReplies[2]!.resolve(false);
 		await expect(pC).rejects.toThrow("failed model-C");
 		expect(agentOf()).toMatchObject({ provider: "google", model: "model-B" });
 
-		// Same monotonic confirmed-seq guard for beginOptimisticAgentName & beginOptimisticAgentWorkspace.
-		const nameA = client.beginOptimisticAgentName("node-1", "ag-1", "Name A");
-		const nameB = client.beginOptimisticAgentName("node-1", "ag-1", "Name B");
-		const nameC = client.beginOptimisticAgentName("node-1", "ag-1", "Name C");
+		const [nameA, nameB, nameC] = ["Name A", "Name B", "Name C"].map((n) => client.beginOptimisticAgentName("node-1", "ag-1", n));
 		expect(agentOf()?.name).toBe("Name C");
-		nameB.commit();
-		nameA.commit();
-		nameC.rollback("rename C failed");
+		nameB!.commit();
+		nameA!.commit();
+		nameC!.rollback("rename C failed");
 		expect(agentOf()?.name).toBe("Name B");
 
-		const wsA = client.beginOptimisticAgentWorkspace("node-1", "ag-1", "ws-A");
-		const wsB = client.beginOptimisticAgentWorkspace("node-1", "ag-1", "ws-B");
-		const wsC = client.beginOptimisticAgentWorkspace("node-1", "ag-1", "ws-C");
+		const [wsA, wsB, wsC] = ["ws-A", "ws-B", "ws-C"].map((w) => client.beginOptimisticAgentWorkspace("node-1", "ag-1", w));
 		expect(agentOf()?.workspaceId).toBe("ws-C");
-		wsB.commit();
-		wsA.commit();
-		wsC.rollback("move C failed");
+		wsB!.commit();
+		wsA!.commit();
+		wsC!.rollback("move C failed");
 		expect(agentOf()?.workspaceId).toBe("ws-B");
 	});
 });
@@ -1153,24 +721,7 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 			agents: [hibernated],
 			extraCapabilities: ["agent.fast_spawn", "agent.prewarm", "agent.atomic_config"],
 			onMessage: (msg, fake) => {
-				if (msg.type === "agent.attach") {
-					void fake.send({
-						type: "reply",
-						id: msg.id,
-						result: {
-							generation: 1,
-							sessionId: "sess-1",
-							leafId: "e2",
-							entries: [],
-							hasMoreBefore: false,
-							resync: false,
-							runState: "hibernated",
-							pendingRequests: [],
-							agent: hibernated,
-						},
-					} as NodeMessage);
-					return true;
-				}
+				if (msg.type === "agent.attach") { attachOk(fake, msg.id, { runState: "hibernated", agent: hibernated }); return true; }
 			},
 		});
 
@@ -1185,7 +736,6 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		expect(threadOf()?.availableCommands).toBeUndefined();
 		expect(client.resolveCommands("node-1", "ag-1", "agent").some((c) => c.name === "repo-release")).toBe(false);
 
-		// Waking worker broadcasts `agent.status` with custom repo skills/prompts in `availableCommands`.
 		await node.send({
 			type: "agent.status",
 			agent: makeAgent({ runState: "idle" }),
@@ -1196,31 +746,22 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 			],
 		});
 		await settle();
-
 		expect(threadOf()?.availableCommands?.map((c) => c.name)).toEqual(["compact", "repo-release", "audit-pr"]);
 		expect(client.learnedCommands("node-1", "agent").map((c) => c.name)).toContain("repo-release");
-		expect(client.resolveCommands("node-1", "ag-1", "agent").map((c) => c.name)).toContain("repo-release");
-		expect(client.resolveCommands("node-1", "ag-1", "agent").map((c) => c.name)).toContain("audit-pr");
+		expect(client.resolveCommands("node-1", "ag-1", "agent").map((c) => c.name)).toEqual(expect.arrayContaining(["repo-release", "audit-pr"]));
 	});
 
 	it("handles NodesClient.prewarmAgent: N-1 0-wire no-op, dedup, 30s normal / 60s headroom cooldowns, re-hibernate reset, and silent error handling", async () => {
-		// Part A: N-1 daemon without `agent.prewarm` -> 0 wire traffic!
 		const legacyWireCalls: string[] = [];
 		const legacy = await createConnectedHarness({
 			agents: [makeAgent({ runState: "hibernated" })],
-			onMessage: (msg) => {
-				if (msg.type === "agent.prewarm") {
-					legacyWireCalls.push(msg.agentId);
-					return true;
-				}
-			},
+			onMessage: (msg) => { if (msg.type === "agent.prewarm") { legacyWireCalls.push(msg.agentId); return true; } },
 		});
 		expect(legacy.client.hasCapability("node-1", "agent.prewarm")).toBe(false);
 		expect(await legacy.client.prewarmAgent("node-1", "ag-1")).toBeUndefined();
 		await settle();
 		expect(legacyWireCalls).toEqual([]);
 
-		// Part B: Capable daemon with fake clock for cooldowns, dedup, state checks, re-hibernation reset, and silent errors.
 		const prewarmCalls: Array<{ agentId: string; reply: (status: AgentPrewarmStatus | Error) => void }> = [];
 		const { node, client, agentOf } = await createConnectedHarness({
 			agents: [
@@ -1233,50 +774,30 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 				if (msg.type === "agent.prewarm") {
 					prewarmCalls.push({
 						agentId: msg.agentId,
-						reply: (outcome) => {
-							if (outcome instanceof Error) {
-								void fake.send({
-									type: "reply",
-									id: msg.id,
-									error: { code: "io", message: outcome.message },
-								} as NodeMessage);
-							} else {
-								void fake.send({
-									type: "reply",
-									id: msg.id,
-									result: { status: outcome, agentId: msg.agentId },
-								} as NodeMessage);
-							}
-						},
+						reply: (outcome) => outcome instanceof Error
+							? replyError(fake, msg.id, "io", outcome.message)
+							: reply(fake, msg.id, { status: outcome, agentId: msg.agentId }),
 					});
 					return true;
 				}
 			},
 		});
 
-		// Non-hibernated or archived agents produce 0 wire traffic.
-		expect(await client.prewarmAgent("node-1", "ag-idle")).toBeUndefined();
-		expect(await client.prewarmAgent("node-1", "ag-arch")).toBeUndefined();
-		expect(await client.prewarmAgent("node-1", "ag-missing")).toBeUndefined();
+		for (const id of ["ag-idle", "ag-arch", "ag-missing"]) expect(await client.prewarmAgent("node-1", id)).toBeUndefined();
 		expect(prewarmCalls).toHaveLength(0);
 
 		let fakeNow = 1_000_000;
 		vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
 
-		// Concurrent calls while 1 is in-flight -> max 1 wire RPC (deduplicated).
 		const p1 = client.prewarmAgent("node-1", "ag-hib");
-		const p2 = client.prewarmAgent("node-1", "ag-hib");
-		expect(await p2).toBeUndefined();
+		expect(await client.prewarmAgent("node-1", "ag-hib")).toBeUndefined();
 		await settle();
 		expect(prewarmCalls).toHaveLength(1);
-		// Must never flip runState while prewarming!
 		expect(agentOf("ag-hib")?.runState).toBe("hibernated");
-
 		prewarmCalls[0]!.reply("hydrating");
 		expect(await p1).toBe("hydrating");
 		expect(agentOf("ag-hib")?.runState).toBe("hibernated");
 
-		// Normal 30s cooldown suppresses calls before 30s, allows after 30s.
 		fakeNow += PREWARM_COOLDOWN_MS - 1_000;
 		expect(await client.prewarmAgent("node-1", "ag-hib")).toBeUndefined();
 		expect(prewarmCalls).toHaveLength(1);
@@ -1288,12 +809,10 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		prewarmCalls[1]!.reply("skipped_headroom");
 		expect(await pHeadroom).toBe("skipped_headroom");
 
-		// 60s headroom cooldown suppresses at +45s, allows at +61s.
 		fakeNow += 45_000;
 		expect(await client.prewarmAgent("node-1", "ag-hib")).toBeUndefined();
 		expect(prewarmCalls).toHaveLength(2);
 
-		// Transitioning hibernated -> idle -> hibernated clears the active cooldown immediately!
 		await node.send({ type: "agent.status", agent: makeAgent({ agentId: "ag-hib", runState: "idle" }) });
 		await settle();
 		await node.send({ type: "agent.status", agent: makeAgent({ agentId: "ag-hib", runState: "hibernated" }) });
@@ -1302,13 +821,11 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		const pAfterRehib = client.prewarmAgent("node-1", "ag-hib");
 		await settle();
 		expect(prewarmCalls).toHaveLength(3);
-		// Error is swallowed silently: never sets node.error, never flips runState!
 		prewarmCalls[2]!.reply(new Error("worker fork failed"));
 		expect(await pAfterRehib).toBeUndefined();
 		expect(client.getSnapshot().nodes[0]?.error).toBeUndefined();
 		expect(agentOf("ag-hib")?.runState).toBe("hibernated");
 
-		// After 60s headroom cooldown expires without re-hibernation, fires again too.
 		fakeNow += PREWARM_HEADROOM_COOLDOWN_MS + 1_000;
 		const pAfterHeadroom = client.prewarmAgent("node-1", "ag-hib");
 		await settle();
@@ -1319,163 +836,69 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 
 	it("debounces silent typing pre-warm in ComposerDock and ConversationCanvas (500ms, cancel on clear/submit/unmount/switch, image attach, 0 spinner)", async () => {
 		vi.useFakeTimers();
+		const tick = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
 		const onPrewarm = vi.fn();
 
-		const dockView = render(
-			createElement(ComposerDock, {
-				onSubmit: () => {},
-				onPrewarm,
-				canPrewarm: true,
-				prewarmScopeKey: "ag-hib-1",
-			}),
-		);
+		const dockView = render(createElement(ComposerDock, { onSubmit: () => {}, onPrewarm, canPrewarm: true, prewarmScopeKey: "ag-hib-1" }));
 		const textarea = dockView.container.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
 
-		// 1. Whitespace-only input does NOT trigger prewarm.
 		fireEvent.change(textarea, { target: { value: "   \n\t " } });
-		act(() => {
-			vi.advanceTimersByTime(PREWARM_DEBOUNCE_MS + 100);
-		});
+		tick(PREWARM_DEBOUNCE_MS + 100);
 		expect(onPrewarm).not.toHaveBeenCalled();
 
-		// 2. First non-whitespace char starts 500ms timer; clearing before 500ms cancels it!
 		fireEvent.change(textarea, { target: { value: "h" } });
-		act(() => {
-			vi.advanceTimersByTime(300);
-		});
+		tick(300);
 		expect(onPrewarm).not.toHaveBeenCalled();
 		fireEvent.change(textarea, { target: { value: "" } });
-		act(() => {
-			vi.advanceTimersByTime(PREWARM_DEBOUNCE_MS);
-		});
+		tick(PREWARM_DEBOUNCE_MS);
 		expect(onPrewarm).not.toHaveBeenCalled();
 
-		// 3. Typing non-empty and keeping it for 500ms fires ONCE with zero spinner/pulse!
 		fireEvent.change(textarea, { target: { value: "fix bug" } });
-		act(() => {
-			vi.advanceTimersByTime(PREWARM_DEBOUNCE_MS - 1);
-		});
+		tick(PREWARM_DEBOUNCE_MS - 1);
 		expect(onPrewarm).not.toHaveBeenCalled();
 		expect(dockView.container.querySelector(".pika-spinner")).toBeNull();
-		act(() => {
-			vi.advanceTimersByTime(1);
-		});
+		tick(1);
 		expect(onPrewarm).toHaveBeenCalledTimes(1);
 
-		// 4. Submitting before 500ms cancels timer cleanly.
 		onPrewarm.mockClear();
 		fireEvent.change(textarea, { target: { value: "" } });
 		fireEvent.change(textarea, { target: { value: "quick send" } });
-		act(() => {
-			vi.advanceTimersByTime(200);
-		});
+		tick(200);
 		fireEvent.click(dockView.container.querySelector<HTMLButtonElement>("[data-agent-send]")!);
-		act(() => {
-			vi.advanceTimersByTime(PREWARM_DEBOUNCE_MS);
-		});
+		tick(PREWARM_DEBOUNCE_MS);
 		expect(onPrewarm).not.toHaveBeenCalled();
 
-		// 5. Image attach when text is empty also triggers 500ms prewarm!
 		onPrewarm.mockClear();
-		dockView.rerender(
-			createElement(ComposerDock, {
-				images: [{ type: "image", data: "AA==", mimeType: "image/png" }],
-				onSubmit: () => {},
-				onPrewarm,
-				canPrewarm: true,
-				prewarmScopeKey: "ag-hib-1",
-			}),
-		);
-		act(() => {
-			vi.advanceTimersByTime(PREWARM_DEBOUNCE_MS);
-		});
+		dockView.rerender(createElement(ComposerDock, { images: [{ type: "image", data: "AA==", mimeType: "image/png" }], onSubmit: () => {}, onPrewarm, canPrewarm: true, prewarmScopeKey: "ag-hib-1" }));
+		tick(PREWARM_DEBOUNCE_MS);
 		expect(onPrewarm).toHaveBeenCalledTimes(1);
 
-		// 6. Switching prewarmScopeKey (or unmounting) before 500ms cancels pending timer.
 		onPrewarm.mockClear();
-		dockView.rerender(
-			createElement(ComposerDock, {
-				images: [],
-				onSubmit: () => {},
-				onPrewarm,
-				canPrewarm: true,
-				prewarmScopeKey: "ag-hib-2",
-			}),
-		);
+		dockView.rerender(createElement(ComposerDock, { images: [], onSubmit: () => {}, onPrewarm, canPrewarm: true, prewarmScopeKey: "ag-hib-2" }));
 		fireEvent.change(textarea, { target: { value: "draft before unmount" } });
-		act(() => {
-			vi.advanceTimersByTime(250);
-		});
+		tick(250);
 		dockView.unmount();
-		act(() => {
-			vi.advanceTimersByTime(PREWARM_DEBOUNCE_MS);
-		});
+		tick(PREWARM_DEBOUNCE_MS);
 		expect(onPrewarm).not.toHaveBeenCalled();
 
-		// 7. ConversationCanvas hibernated composer uses the exact same 500ms debounce + cancel on clear/submit.
 		const onConvPrewarm = vi.fn();
 		const convAgent = makeConversation({ agentId: "conv-hib", runState: "hibernated" });
-		const convNode: NodeView = {
-			info: { id: "node-1", name: "Mac", online: true },
-			link: {
-				kind: "ready",
-				nodeFingerprint: "fp-node-1",
-				welcome: {
-					type: "welcome",
-					node: "node-1",
-					name: "Mac",
-					host: "mac.local",
-					home: "/home/me",
-					version: "0.3.0",
-					protocolVersion: 1,
-					capabilities: ["agent", "conversation", "agent.prewarm"],
-					limits: {
-						maxRecordBytes: 1024 * 1024,
-						maxSnapshotBytes: 512 * 1024,
-						maxReadBytes: 512 * 1024,
-						maxUploadBytes: 1024 * 1024,
-						maxUploadChunkBytes: 512 * 1024,
-					},
-				},
-			},
-			terminals: [],
-			listed: true,
-			agents: [convAgent],
-			agentsListed: true,
-			epoch: 1,
-		};
+		const convNode = makeNodeView("node-1", [convAgent], { name: "Mac", capabilities: ["agent", "conversation", "agent.prewarm"] });
 		const convView = render(
-			createElement(ConversationCanvas, {
-				nodes: [convNode],
-				active: { key: "node-1:conv-hib", node: convNode, agent: convAgent },
-				onSpawnConversation: async () => {},
-				onUpdateTools: async () => {},
-				onAttach: () => {},
-				onDetach: () => {},
-				onCommand: async () => {},
-				onPrewarm: onConvPrewarm,
-				onRespond: async () => {},
-				onStop: async () => {},
-			}),
+			createElement(ConversationCanvas, { nodes: [convNode], active: { key: "node-1:conv-hib", node: convNode, agent: convAgent }, ...noopConvProps, onPrewarm: onConvPrewarm }),
 		);
 		const convInput = convView.container.querySelector<HTMLTextAreaElement>("[data-conversation-input]")!;
 		fireEvent.change(convInput, { target: { value: "   " } });
-		act(() => {
-			vi.advanceTimersByTime(PREWARM_DEBOUNCE_MS + 50);
-		});
+		tick(PREWARM_DEBOUNCE_MS + 50);
 		expect(onConvPrewarm).not.toHaveBeenCalled();
-
 		fireEvent.change(convInput, { target: { value: "hello" } });
-		act(() => {
-			vi.advanceTimersByTime(PREWARM_DEBOUNCE_MS);
-		});
+		tick(PREWARM_DEBOUNCE_MS);
 		expect(onConvPrewarm).toHaveBeenCalledTimes(1);
 		expect(onConvPrewarm).toHaveBeenCalledWith("node-1", "conv-hib");
 		convView.unmount();
 	});
 
 	it("supports agent.atomic_config: 1-RPC set_model with thinking + serviceTier in NodesClient ledger AND capability-gated scatter-plot click vs N-1 fallback", async () => {
-		// Part A: NodesClient optimistic projection, confirmed-seq protection, and atomic rollback of model + thinking + serviceTier.
 		const receivedCmds: Array<{ cmd: AgentCommand; reply: (ok: boolean) => void }> = [];
 		const { node, client, agentOf } = await createConnectedHarness({
 			agents: [makeAgent({ provider: "anthropic", model: "claude-fable-5-2", thinking: "medium", serviceTier: "standard" })],
@@ -1486,28 +909,18 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 						cmd: msg.command,
 						reply: (ok) => {
 							if (ok && msg.command.type === "set_model") {
-								void fake.send({
-									type: "reply",
-									id: msg.id,
-									result: {
-										response: {
-											command: "set_model",
-											data: {
-												provider: msg.command.provider,
-												model: msg.command.modelId,
-												...(msg.command.thinking ? { thinking: msg.command.thinking } : {}),
-												...(msg.command.serviceTier ? { serviceTier: msg.command.serviceTier } : {}),
-											},
+								reply(fake, msg.id, {
+									response: {
+										command: "set_model",
+										data: {
+											provider: msg.command.provider,
+											model: msg.command.modelId,
+											...(msg.command.thinking ? { thinking: msg.command.thinking } : {}),
+											...(msg.command.serviceTier ? { serviceTier: msg.command.serviceTier } : {}),
 										},
 									},
-								} as NodeMessage);
-							} else {
-								void fake.send({
-									type: "reply",
-									id: msg.id,
-									error: { code: "invalid", message: "atomic switch rejected" },
-								} as NodeMessage);
-							}
+								});
+							} else replyError(fake, msg.id, "invalid", "atomic switch rejected");
 						},
 					});
 					return true;
@@ -1515,65 +928,31 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 			},
 		});
 
-		const pOk = client.commandAgent("node-1", "ag-1", {
-			type: "set_model",
-			provider: "openai",
-			modelId: "gpt-6.2-astra",
-			thinking: "high",
-			serviceTier: "fast",
-		});
-		// 0ms optimistic projection across all 3 lanes simultaneously!
-		expect(agentOf()).toMatchObject({
-			provider: "openai",
-			model: "gpt-6.2-astra",
-			thinking: "high",
-			serviceTier: "fast",
-		});
+		const wantAstra = { provider: "openai", model: "gpt-6.2-astra", thinking: "high", serviceTier: "fast" };
+		const pOk = client.commandAgent("node-1", "ag-1", { type: "set_model", provider: "openai", modelId: "gpt-6.2-astra", thinking: "high", serviceTier: "fast" });
+		expect(agentOf()).toMatchObject(wantAstra);
 		expect(client.getAgentMutationMeta("node-1", "ag-1").pendingLanes.size).toBe(3);
 
-		// Stale agent.status while in-flight must not clobber optimistic thinking/model/tier.
-		await node.send({
-			type: "agent.status",
-			agent: makeAgent({ provider: "anthropic", model: "claude-fable-5-2", thinking: "medium", serviceTier: "standard" }),
-		});
+		await node.send({ type: "agent.status", agent: makeAgent({ provider: "anthropic", model: "claude-fable-5-2", thinking: "medium", serviceTier: "standard" }) });
 		await settle();
-		expect(agentOf()).toMatchObject({ provider: "openai", model: "gpt-6.2-astra", thinking: "high", serviceTier: "fast" });
+		expect(agentOf()).toMatchObject(wantAstra);
 		expect(receivedCmds).toHaveLength(1);
 		receivedCmds[0]!.reply(true);
 		await pOk;
-		expect(agentOf()).toMatchObject({ provider: "openai", model: "gpt-6.2-astra", thinking: "high", serviceTier: "fast" });
+		expect(agentOf()).toMatchObject(wantAstra);
 		expect(client.getAgentMutationMeta("node-1", "ag-1").pendingLanes.size).toBe(0);
 
-		// Failed atomic set_model rolls back all 3 lanes cleanly back to confirmed truth!
-		const pFail = client.commandAgent("node-1", "ag-1", {
-			type: "set_model",
-			provider: "google",
-			modelId: "gemini-4-neon",
-			thinking: "low",
-			serviceTier: "flex",
-		});
+		const pFail = client.commandAgent("node-1", "ag-1", { type: "set_model", provider: "google", modelId: "gemini-4-neon", thinking: "low", serviceTier: "flex" });
 		expect(agentOf()).toMatchObject({ provider: "google", model: "gemini-4-neon", thinking: "low", serviceTier: "flex" });
 		await settle();
 		receivedCmds[1]!.reply(false);
 		await expect(pFail).rejects.toThrow("atomic switch rejected");
-		expect(agentOf()).toMatchObject({ provider: "openai", model: "gpt-6.2-astra", thinking: "high", serviceTier: "fast" });
+		expect(agentOf()).toMatchObject(wantAstra);
 
-		// Part B: UI scatter-plot click — 1 atomic set_model RPC with thinking when supported vs 2 RPCs on N-1!
 		const providers: HarnessModelProvider[] = [
-			{
-				providerId: "anthropic",
-				name: "Anthropic",
-				configured: true,
-				models: [{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 }],
-			},
-			{
-				providerId: "openai",
-				name: "OpenAI",
-				configured: true,
-				models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", reasoning: true, contextWindow: 1_050_000 }],
-			},
+			{ providerId: "anthropic", name: "Anthropic", configured: true, models: [{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 }] },
+			{ providerId: "openai", name: "OpenAI", configured: true, models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", reasoning: true, contextWindow: 1_050_000 }] },
 		];
-
 		for (const atomic of [true, false]) {
 			const sentCommands: AgentCommand[] = [];
 			const view = render(
@@ -1585,100 +964,33 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 					connected: true,
 					providers,
 					supportsAtomicConfig: atomic,
-					onAttach: () => {},
-					onDetach: () => {},
-					onCommand: async (_id, cmd) => {
-						sentCommands.push(cmd);
-					},
-					onRespond: async () => {},
-					onStop: async () => {},
+					...noopAgentProps,
+					onCommand: async (_id, cmd) => { sentCommands.push(cmd); },
 				}),
 			);
-
 			fireEvent.click(view.container.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!);
-			const astraRow = document.querySelector<HTMLElement>("[data-model-row='openai/gpt-6.2-astra']")!;
-			fireEvent.mouseEnter(astraRow);
-			// Click Compare or previewed scatter dot for GPT-6.2 Astra high effort (or use keyboard ArrowDown to activate preview row).
-			const searchInput = document.querySelector<HTMLInputElement>("[data-model-picker-search]")!;
-			fireEvent.change(searchInput, { target: { value: "astra" } });
+			fireEvent.mouseEnter(document.querySelector<HTMLElement>("[data-model-row='openai/gpt-6.2-astra']")!);
+			fireEvent.change(document.querySelector<HTMLInputElement>("[data-model-picker-search]")!, { target: { value: "astra" } });
 			const highDot = document.querySelector<HTMLElement>("[data-chart-point='gpt-6.2-astra:standard:high']")!;
 			expect(highDot).not.toBeNull();
 			fireEvent.click(highDot);
-
-			if (atomic) {
-				expect(sentCommands).toEqual([
-					{ type: "set_model", provider: "openai", modelId: "gpt-6.2-astra", thinking: "high" },
-				]);
-			} else {
-				expect(sentCommands).toEqual([
-					{ type: "set_model", provider: "openai", modelId: "gpt-6.2-astra" },
-					{ type: "set_thinking_level", level: "high" },
-				]);
-			}
+			expect(sentCommands).toEqual(
+				atomic
+					? [{ type: "set_model", provider: "openai", modelId: "gpt-6.2-astra", thinking: "high" }]
+					: [{ type: "set_model", provider: "openai", modelId: "gpt-6.2-astra" }, { type: "set_thinking_level", level: "high" }],
+			);
 			view.unmount();
 		}
 	});
 
 	it("renders persisted pika.approval_resolution entries (including mid-worklog ordering), preserves DOM identity via handoffKeys with 0 flicker/dedup, and renders identically across reload in Agent & Conversation views", async () => {
-		// Part A: Pure grouping & visibility — mid-worklog approval preserves toolCall <-> toolResult pairing!
 		const midWorklogEntries: AgentAttachEntry[] = [
 			{ id: "e1", parentId: null, type: "message", message: { role: "user", content: "Edit status.tsx" } },
-			{
-				id: "e2",
-				parentId: "e1",
-				type: "message",
-				message: {
-					role: "assistant",
-					content: [{ type: "toolCall", id: "tc-1", name: "edit", arguments: { path: "status.tsx" } }],
-				},
-			},
-			{
-				id: "e3-approval",
-				parentId: "e2",
-				type: "custom",
-				customType: "pika.approval_resolution",
-				data: {
-					v: 1,
-					requestId: "req-mid",
-					method: "diff_review",
-					title: "Apply edit to status.tsx",
-					path: "apps/web/src/nodes/workspace/status.tsx",
-					tool: "edit",
-					outcome: {
-						tone: "positive",
-						decisionLabel: "Applied",
-						summary: "apps/web/src/nodes/workspace/status.tsx",
-						note: "looks clean",
-					},
-					resolvedAt: 1_700_000_000_123,
-				},
-			},
-			{
-				id: "e4",
-				parentId: "e3-approval",
-				type: "message",
-				message: {
-					role: "toolResult",
-					toolCallId: "tc-1",
-					toolName: "edit",
-					content: [{ type: "text", text: "updated" }],
-					isError: false,
-				},
-			},
-			{
-				id: "e5",
-				parentId: "e4",
-				type: "message",
-				message: { role: "assistant", content: [{ type: "text", text: "All updated." }] },
-			},
-			// Future schema version v: 2 is ignored safely without breaking rendering.
-			{
-				id: "e6-future",
-				parentId: "e5",
-				type: "custom",
-				customType: "pika.approval_resolution",
-				data: { v: 2, requestId: "req-future", outcome: { tone: "positive", decisionLabel: "Approved" } },
-			},
+			{ id: "e2", parentId: "e1", type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name: "edit", arguments: { path: "status.tsx" } }] } },
+			approvalResolutionEntry("e3-approval", "e2", "req-mid", diffApprovalData("looks clean", 1_700_000_000_123)),
+			{ id: "e4", parentId: "e3-approval", type: "message", message: { role: "toolResult", toolCallId: "tc-1", toolName: "edit", content: [{ type: "text", text: "updated" }], isError: false } },
+			{ id: "e5", parentId: "e4", type: "message", message: { role: "assistant", content: [{ type: "text", text: "All updated." }] } },
+			{ id: "e6-future", parentId: "e5", type: "custom", customType: "pika.approval_resolution", data: { v: 2, requestId: "req-future", outcome: { tone: "positive", decisionLabel: "Approved" } } },
 		];
 		const grouped = groupTranscriptEntries(midWorklogEntries);
 		expect(grouped.map((g) => g.kind)).toEqual(["entry", "worklog", "approval_resolution", "assistant", "entry"]);
@@ -1686,8 +998,7 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		expect(worklog.kind).toBe("worklog");
 		if (worklog.kind === "worklog") {
 			expect(worklog.steps).toHaveLength(1);
-			expect(worklog.steps[0]?.resultEntryId).toBe("e4");
-			expect(worklog.steps[0]?.status).toBe("done");
+			expect(worklog.steps[0]).toMatchObject({ resultEntryId: "e4", status: "done" });
 		}
 		const approvalItem = grouped[2]!;
 		expect(approvalItem.kind).toBe("approval_resolution");
@@ -1702,83 +1013,47 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 				note: "looks clean",
 			});
 		}
-		// Standalone persisted approval resolution counts as visible transcript content (suppresses empty-state copy!).
 		expect(hasVisibleTranscriptItems([approvalItem])).toBe(true);
 
-		// Part B: Live ApprovalCard -> persisted pika.approval_resolution entry_appended preserves exact DOM node via handoffKeys (0 flicker, 0 duplicate)!
 		const liveReq = makeDiffRequest("req-live-1");
 		const initialAgent = makeAgent({ runState: "waiting_approval", pendingRequests: [liveReq] });
 		const { node, client } = await createConnectedHarness({
 			agents: [initialAgent],
 			onMessage: (msg, fake) => {
 				if (msg.type === "agent.attach") {
-					void fake.send({
-						type: "reply",
-						id: msg.id,
-						result: {
-							generation: 1,
-							sessionId: "sess-1",
-							leafId: "e2",
-							entries: [
-								{ id: "e1", parentId: null, type: "message", message: { role: "user", content: "edit status" } },
-								{
-									id: "e2",
-									parentId: "e1",
-									type: "message",
-									message: { role: "assistant", content: [{ type: "text", text: "Ready to apply" }] },
-								},
-							],
-							hasMoreBefore: false,
-							resync: false,
-							runState: "waiting_approval",
-							pendingRequests: [liveReq],
-							agent: initialAgent,
-						},
-					} as NodeMessage);
+					attachOk(fake, msg.id, {
+						entries: [editEntries[0]!, { id: "e2", parentId: "e1", type: "message", message: { role: "assistant", content: [{ type: "text", text: "Ready to apply" }] } }],
+						runState: "waiting_approval",
+						pendingRequests: [liveReq],
+						agent: initialAgent,
+					});
 					return true;
 				}
-				if (msg.type === "agent.respond") {
-					void fake.send({
-						type: "reply",
-						id: msg.id,
-						result: { agent: makeAgent({ runState: "running", pendingRequests: [] }) },
-					} as NodeMessage);
-					return true;
-				}
+				if (msg.type === "agent.respond") { reply(fake, msg.id, { agent: makeAgent({ runState: "running", pendingRequests: [] }) }); return true; }
 			},
 		});
-
 		await client.attachAgent("node-1", "ag-1");
 
 		function LiveAgentHarness() {
 			const snap = useSyncExternalStore(client.subscribe, client.getSnapshot);
-			const nodeView = snap.nodes[0];
-			const agent = nodeView?.agents?.find((a) => a.agentId === "ag-1");
-			const thread = nodeView?.agentThreads?.get("ag-1");
+			const nv = snap.nodes[0];
 			return createElement(AgentThreadView, {
 				node: "node-1",
 				nodeName: "Mac",
 				home: "/home/me",
-				agent,
-				thread,
+				agent: nv?.agents?.find((a) => a.agentId === "ag-1"),
+				thread: nv?.agentThreads?.get("ag-1"),
 				connected: true,
 				streamSource: client,
-				onAttach: () => {},
-				onDetach: () => {},
-				onCommand: async () => {},
-				onRespond: async (agentId, requestId, response) => {
-					await client.respondAgent("node-1", agentId, requestId, response);
-				},
-				onStop: async () => {},
+				...noopAgentProps,
+				onRespond: async (agentId, requestId, response) => { await client.respondAgent("node-1", agentId, requestId, response); },
 			});
 		}
 
 		const liveView = render(createElement(LiveAgentHarness));
 		const cardPending = liveView.container.querySelector<HTMLElement>("[data-agent-approval='req-live-1']")!;
 		expect(cardPending).not.toBeNull();
-		fireEvent.change(liveView.container.querySelector<HTMLInputElement>("[data-diff-review-note]")!, {
-			target: { value: "ship it" },
-		});
+		fireEvent.change(liveView.container.querySelector<HTMLInputElement>("[data-diff-review-note]")!, { target: { value: "ship it" } });
 		await act(async () => {
 			fireEvent.click(liveView.container.querySelector<HTMLButtonElement>("[data-diff-apply]")!);
 			await settle();
@@ -1790,45 +1065,13 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		expect(cardSettled.querySelector("[data-approval-decision]")?.textContent).toBe("Applied");
 		expect(cardSettled.querySelector("[data-approval-note]")?.textContent).toContain("ship it");
 
-		// Daemon broadcasts persisted `pika.approval_resolution` entry_appended -> handoffKeys preserves exact DOM node with 0 duplicates!
 		await act(async () => {
-			await node.send({
-				type: "agent.event",
-				agentId: "ag-1",
-				generation: 1,
-				seq: 20,
-				event: {
-					type: "entry_appended",
-					agentId: "ag-1",
-					entry: {
-						id: "e3-live-approval",
-						parentId: "e2",
-						type: "custom",
-						customType: "pika.approval_resolution",
-						data: {
-							v: 1,
-							requestId: "req-live-1",
-							method: "diff_review",
-							title: "Apply edit to status.tsx",
-							path: "apps/web/src/nodes/workspace/status.tsx",
-							tool: "edit",
-							outcome: {
-								tone: "positive",
-								decisionLabel: "Applied",
-								summary: "apps/web/src/nodes/workspace/status.tsx",
-								note: "ship it",
-							},
-							resolvedAt: 1_700_000_000_999,
-						},
-					},
-				},
-			});
+			await sendAgentEvent(node, 20, { type: "entry_appended", agentId: "ag-1", entry: approvalResolutionEntry("e3-live-approval", "e2", "req-live-1", diffApprovalData("ship it", 1_700_000_000_999)) });
 			await settle();
 		});
 
 		expect(client.getAgentStreamSnapshot("node-1", "ag-1").handoffKeys.get("e3-live-approval")).toBe("ag-1:req-live-1");
-		const allApprovalNodes = liveView.container.querySelectorAll("[data-agent-approval='req-live-1']");
-		expect(allApprovalNodes).toHaveLength(1);
+		expect(liveView.container.querySelectorAll("[data-agent-approval='req-live-1']")).toHaveLength(1);
 		const persistedCard = liveView.container.querySelector<HTMLElement>("[data-entry-id='e3-live-approval']")!;
 		expect(persistedCard).toBe(cardPending);
 		expect(persistedCard.querySelector("[data-approval-settled-row]")?.getAttribute("data-approval-tone")).toBe("positive");
@@ -1836,90 +1079,26 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		expect(persistedCard.querySelector("[data-approval-note]")?.textContent).toContain("ship it");
 		liveView.unmount();
 
-		// Part C: Cold reload from disk in ConversationCanvas renders identical SettledApprovalRow and suppresses empty-state!
 		const convAgent = makeConversation({ agentId: "conv-reload", runState: "idle" });
-		const convNode: NodeView = {
-			info: { id: "node-1", name: "Mac", online: true },
-			link: {
-				kind: "ready",
-				nodeFingerprint: "fp-node-1",
-				welcome: {
-					type: "welcome",
-					node: "node-1",
-					name: "Mac",
-					host: "mac.local",
-					home: "/home/me",
-					version: "0.3.0",
-					protocolVersion: 1,
-					capabilities: ["agent", "conversation"],
-					limits: {
-						maxRecordBytes: 1024 * 1024,
-						maxSnapshotBytes: 512 * 1024,
-						maxReadBytes: 512 * 1024,
-						maxUploadBytes: 1024 * 1024,
-						maxUploadChunkBytes: 512 * 1024,
-					},
-				},
-			},
-			terminals: [],
-			listed: true,
-			agents: [convAgent],
-			agentsListed: true,
-			epoch: 1,
-		};
-		const reloadedThread: AgentThreadState = {
+		const convNode = makeNodeView("node-1", [convAgent], { name: "Mac", capabilities: ["agent", "conversation"] });
+		const reloadedThread = makeThread({
 			agentId: "conv-reload",
-			attached: true,
 			hydrationState: "hydrated",
-			generation: 1,
 			sessionId: "conv-sess-1",
 			leafId: "e-conv-deny",
 			entries: [
-				{
-					id: "e-conv-deny",
-					parentId: null,
-					type: "custom",
-					customType: "pika.approval_resolution",
-					data: {
-						v: 1,
-						requestId: "req-conv-deny",
-						method: "confirm",
-						title: "Run external script",
-						outcome: {
-							tone: "negative",
-							decisionLabel: "Denied",
-							summary: "rm -rf /tmp/demo",
-							note: "too risky",
-						},
-						resolvedAt: 1_700_000_001_000,
-					},
-				},
+				approvalResolutionEntry("e-conv-deny", null, "req-conv-deny", {
+					method: "confirm",
+					title: "Run external script",
+					outcome: { tone: "negative", decisionLabel: "Denied", summary: "rm -rf /tmp/demo", note: "too risky" },
+					resolvedAt: 1_700_000_001_000,
+				}),
 			],
-			hasMoreBefore: false,
-			resync: false,
-			runState: "idle",
-			streamingMessages: [],
-			bashExecutions: [],
-			herderRuns: {},
-			processes: [],
-			loadedEntries: {},
-			notices: [],
 			resolvedApprovals: [],
 			optimisticPrompts: [],
-		};
+		});
 		const reloadView = render(
-			createElement(ConversationCanvas, {
-				nodes: [convNode],
-				active: { key: "node-1:conv-reload", node: convNode, agent: convAgent },
-				thread: reloadedThread,
-				onSpawnConversation: async () => {},
-				onUpdateTools: async () => {},
-				onAttach: () => {},
-				onDetach: () => {},
-				onCommand: async () => {},
-				onRespond: async () => {},
-				onStop: async () => {},
-			}),
+			createElement(ConversationCanvas, { nodes: [convNode], active: { key: "node-1:conv-reload", node: convNode, agent: convAgent }, thread: reloadedThread, ...noopConvProps }),
 		);
 		expect(reloadView.container.querySelector("[data-conversation-empty]")).toBeNull();
 		const reloadedRow = reloadView.container.querySelector<HTMLElement>("[data-entry-id='e-conv-deny'] [data-approval-settled-row]")!;

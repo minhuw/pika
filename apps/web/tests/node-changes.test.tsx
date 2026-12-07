@@ -7,87 +7,67 @@ import type { GitStatus, GitStatusEntry } from "../src/nodes/contract";
 import { EditorStore, type DiffTab } from "../src/nodes/editor";
 import { ChangesPanel, EditorTabBody, useChanges } from "../src/nodes/FilePanel";
 import { NodeFiles } from "../src/nodes/files";
-import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
 import { FakeFs } from "./support/fakeFs";
 import { FakeNode, nodeCrypto, settle } from "./support/fakeNode";
+import { DEFAULT_HOME, pinFakeNode, waitUntil } from "./support/workspace";
 
-// Monaco does not run in jsdom; the panel's diff tab gets a stand-in.
 vi.mock("../src/nodes/CodeEditor", () => ({ default: () => <div data-stub-editor="" /> }));
-
-beforeAll(() => {
-	vi.stubGlobal("crypto", nodeCrypto);
-});
+beforeAll(() => { vi.stubGlobal("crypto", nodeCrypto); });
 
 let node: FakeNode;
 let fs: FakeFs;
 let files: NodeFiles;
 const disposers: (() => void)[] = [];
-
-async function connect(): Promise<NodeFiles> {
-	const identity = await clientIdentity(new MemoryKeyStore());
-	node.allowed.add(identity.fingerprint);
-	const channel = new NodeChannel(node.route(), { identity, pinned: node.identity.fingerprint });
-	await channel.start();
-	await settle();
-	expect(channel.state.kind).toBe("ready");
-	const next = new NodeFiles(channel);
-	disposers.push(() => next.dispose());
-	return next;
-}
-
-beforeEach(async () => {
-	node = await FakeNode.create("node-1");
-	fs = new FakeFs(node);
-	files = await connect();
-});
-
-afterEach(() => {
-	for (const dispose of disposers.splice(0)) dispose();
-	vi.useRealTimers();
-});
-
-async function until(check: () => boolean, what: string): Promise<void> {
-	for (let round = 0; round < 2_000; round++) {
-		if (check()) return;
-		await settle(1);
-	}
-	throw new Error(`timed out waiting for ${what}`);
-}
-
+const A = "/repo/a.ts";
+const own = <T extends { dispose(): void }>(x: T) => { disposers.push(() => x.dispose()); return x; };
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const entry = (path: string, x: string, y: string, extra: Partial<GitStatusEntry> = {}): GitStatusEntry => ({ path, x, y, ...extra });
 const status = (entries: GitStatusEntry[], extra: Partial<GitStatus> = {}): GitStatus => ({ top: "/repo", branch: "main", entries, truncated: false, ...extra });
-const diffTab = (store: EditorStore, key: string): DiffTab => {
-	const tab = store.tab(key);
-	if (tab?.kind !== "diff") throw new Error(`no diff tab ${key}`);
-	return tab;
+const statusRequests = () => node.received.filter((m) => m.type === "git.status").length;
+const D = (s: EditorStore, mode: "worktree" | "staged" | "untracked", p = A): DiffTab => {
+	const t = s.tab(`diff:${mode}:${p}`);
+	if (t?.kind !== "diff") throw new Error(`no diff tab diff:${mode}:${p}`);
+	return t;
 };
-const statusRequests = () => node.received.filter((message) => message.type === "git.status").length;
+const seed = (p: string, o: { disk?: string; index?: string; head?: string; binary?: boolean }) => {
+	if (o.disk !== undefined) fs.put(p, o.disk, o.binary ? { binary: true } : {});
+	if (o.index !== undefined) fs.index.set(p, o.index);
+	if (o.head !== undefined) fs.head.set(p, o.head);
+};
+const openStore = (opts?: { echoWindowMs?: number }) => { const s = own(new EditorStore(opts)); s.setFiles(files); return s; };
+const openChanges = (root = "/repo", opts?: { pollMs?: number; onChanged?: (paths: string[]) => void }) => own(new ChangesStore(files, root, opts));
+const activeChanges = async (root: string, want: string, opts?: { pollMs?: number; onChanged?: (paths: string[]) => void }) => {
+	const c = openChanges(root, opts); c.setActive(true); await waitUntil(() => c.getSnapshot().status === want, want); return c;
+};
+
+beforeEach(async () => {
+	node = await FakeNode.create("node-1"); fs = new FakeFs(node);
+	const { identity } = await pinFakeNode(node);
+	const channel = new NodeChannel(node.route(), { identity, pinned: node.identity.fingerprint });
+	await channel.start(); await settle();
+	expect(channel.state.kind).toBe("ready");
+	files = own(new NodeFiles(channel));
+});
+afterEach(() => { for (const d of disposers.splice(0)) d(); vi.useRealTimers(); });
 
 describe("grouping a status", () => {
 	it("puts each path where git status shows it: conflicts alone, staged and changed both, untracked last", () => {
-		const groups = groupChanges(
-			status([
-				entry("both.ts", "M", "M", { indexHash: "1" }),
-				entry("src/new name.ts", "R", ".", { from: "old name.ts" }),
-				entry("gone.ts", ".", "D"),
-				entry("added.ts", "A", "."),
-				entry("clash.ts", "U", "U", { conflict: true }),
-				entry("vendor/lib", ".", "M", { submodule: true }),
-				entry("fresh.ts", "?", "?"),
-			]),
-		);
-		const summary = (group: keyof typeof groups) => groups[group].map((change) => `${change.code} ${change.path}${change.from ? ` <- ${change.from}` : ""}`);
-		expect(summary("conflicts")).toEqual(["U /repo/clash.ts"]);
-		expect(summary("staged")).toEqual(["M /repo/both.ts", "R /repo/src/new name.ts <- /repo/old name.ts", "A /repo/added.ts"]);
-		expect(summary("unstaged")).toEqual(["M /repo/both.ts", "D /repo/gone.ts", "M /repo/vendor/lib"]);
-		expect(summary("untracked")).toEqual(["? /repo/fresh.ts"]);
+		const groups = groupChanges(status([
+			entry("both.ts", "M", "M", { indexHash: "1" }), entry("src/new name.ts", "R", ".", { from: "old name.ts" }),
+			entry("gone.ts", ".", "D"), entry("added.ts", "A", "."), entry("clash.ts", "U", "U", { conflict: true }),
+			entry("vendor/lib", ".", "M", { submodule: true }), entry("fresh.ts", "?", "?"),
+		]));
+		const sum = (g: keyof typeof groups) => groups[g].map((c) => `${c.code} ${c.path}${c.from ? ` <- ${c.from}` : ""}`);
+		expect([sum("conflicts"), sum("staged"), sum("unstaged"), sum("untracked")]).toEqual([
+			["U /repo/clash.ts"],
+			["M /repo/both.ts", "R /repo/src/new name.ts <- /repo/old name.ts", "A /repo/added.ts"],
+			["M /repo/both.ts", "D /repo/gone.ts", "M /repo/vendor/lib"], ["? /repo/fresh.ts"],
+		]);
 		expect(groups.unstaged[2]).toMatchObject({ submodule: true, relative: "vendor/lib" });
-		expect(groups.staged.map(changeMode)).toEqual(["staged", "staged", "staged"]);
-		expect(changeMode(groups.unstaged[0]!)).toBe("worktree");
-		expect(changeMode(groups.untracked[0]!)).toBe("untracked");
-		expect(changeMode(groups.conflicts[0]!)).toBeUndefined();
+		expect([groups.staged.map(changeMode), changeMode(groups.unstaged[0]!), changeMode(groups.untracked[0]!), changeMode(groups.conflicts[0]!)]).toEqual([
+			["staged", "staged", "staged"], "worktree", "untracked", undefined,
+		]);
 	});
-
 	it("joins paths onto a top level at the root of the file system", () => {
 		expect(groupChanges(status([entry("etc/x", ".", "M")], { top: "/" })).unstaged[0]!.path).toBe("/etc/x");
 	});
@@ -95,127 +75,80 @@ describe("grouping a status", () => {
 
 describe("choosing a diff's sides", () => {
 	it("compares HEAD (at a rename's source) with the index, the index with the disk, and nothing with a new file", () => {
-		expect(diffSpec("staged", "/repo/new.ts", "/repo/old.ts")).toEqual({
-			original: { ref: "HEAD", path: "/repo/old.ts" },
-			modified: { ref: "index", path: "/repo/new.ts" },
-			labels: ["HEAD", "Index"],
-		});
-		expect(diffSpec("staged", "/repo/a.ts").original).toEqual({ ref: "HEAD", path: "/repo/a.ts" });
-		expect(diffSpec("worktree", "/repo/a.ts")).toEqual({
-			original: { ref: "index", path: "/repo/a.ts" },
-			modified: { ref: "working", path: "/repo/a.ts" },
-			labels: ["Index", "Working tree"],
-		});
-		expect(diffSpec("untracked", "/repo/a.ts")).toEqual({ original: { ref: "none" }, modified: { ref: "working", path: "/repo/a.ts" }, labels: ["Nothing", "Working tree"] });
+		expect([diffSpec("staged", "/repo/new.ts", "/repo/old.ts"), diffSpec("staged", A).original, diffSpec("worktree", A), diffSpec("untracked", A)]).toEqual([
+			{ original: { ref: "HEAD", path: "/repo/old.ts" }, modified: { ref: "index", path: "/repo/new.ts" }, labels: ["HEAD", "Index"] },
+			{ ref: "HEAD", path: A },
+			{ original: { ref: "index", path: A }, modified: { ref: "working", path: A }, labels: ["Index", "Working tree"] },
+			{ original: { ref: "none" }, modified: { ref: "working", path: A }, labels: ["Nothing", "Working tree"] },
+		]);
 	});
-
 	it("reads each side from where the spec says, and shows a new file as all added", async () => {
-		fs.put("/repo/new.ts", "fresh\n");
-		fs.head.set("/repo/old.ts", "before\n");
-		fs.index.set("/repo/new.ts", "after\n");
-		const store = new EditorStore();
-		store.setFiles(files);
+		seed("/repo/new.ts", { disk: "fresh\n", index: "after\n" }); seed("/repo/old.ts", { head: "before\n" });
+		const store = openStore();
 		await store.openDiff("/repo/new.ts", "untracked");
-		expect(diffTab(store, "diff:untracked:/repo/new.ts")).toMatchObject({ status: "ready", original: "", modified: "fresh\n", labels: ["Nothing", "Working tree"] });
-		// A new file asks git for nothing.
-		expect(node.received.filter((message) => message.type === "fs.gitShow")).toHaveLength(0);
-
+		expect(D(store, "untracked", "/repo/new.ts")).toMatchObject({ status: "ready", original: "", modified: "fresh\n", labels: ["Nothing", "Working tree"] });
+		expect(node.received.filter((m) => m.type === "fs.gitShow")).toHaveLength(0);
 		await store.openDiff("/repo/new.ts", "staged", "/repo/old.ts");
-		expect(diffTab(store, "diff:staged:/repo/new.ts")).toMatchObject({ status: "ready", original: "before\n", modified: "after\n", from: "/repo/old.ts" });
-		// A staged deletion: the index has no such file.
-		fs.head.set("/repo/deleted.ts", "was here\n");
+		expect(D(store, "staged", "/repo/new.ts")).toMatchObject({ status: "ready", original: "before\n", modified: "after\n", from: "/repo/old.ts" });
+		seed("/repo/deleted.ts", { head: "was here\n" });
 		await store.openDiff("/repo/deleted.ts", "staged");
-		expect(diffTab(store, "diff:staged:/repo/deleted.ts")).toMatchObject({ status: "ready", original: "was here\n", modified: "" });
-		store.dispose();
+		expect(D(store, "staged", "/repo/deleted.ts")).toMatchObject({ status: "ready", original: "was here\n", modified: "" });
 	});
-
 	it("names a binary or too large side instead of diffing it", async () => {
-		fs.put("/repo/logo.png", "x", { binary: true });
-		fs.index.set("/repo/logo.png", "y");
-		fs.index.set("/repo/big.txt", "z".repeat(512 * 1024 + 1));
-		fs.put("/repo/big.txt", "small now");
-		const store = new EditorStore();
-		store.setFiles(files);
+		seed("/repo/logo.png", { disk: "x", index: "y", binary: true }); seed("/repo/big.txt", { disk: "small now", index: "z".repeat(512 * 1024 + 1) });
+		const store = openStore();
 		await store.openDiff("/repo/logo.png", "worktree");
-		expect(diffTab(store, "diff:worktree:/repo/logo.png")).toMatchObject({ status: "ready", blocked: { side: "modified", reason: "binary" }, original: "", modified: "" });
+		expect(D(store, "worktree", "/repo/logo.png")).toMatchObject({ status: "ready", blocked: { side: "modified", reason: "binary" }, original: "", modified: "" });
 		fs.binaryRefs.add("index:/repo/logo.png");
 		await store.refreshDiff("diff:worktree:/repo/logo.png");
-		expect(diffTab(store, "diff:worktree:/repo/logo.png").blocked).toEqual({ side: "original", reason: "binary" });
+		expect(D(store, "worktree", "/repo/logo.png").blocked).toEqual({ side: "original", reason: "binary" });
 		await store.openDiff("/repo/big.txt", "worktree");
-		expect(diffTab(store, "diff:worktree:/repo/big.txt")).toMatchObject({ blocked: { side: "original", reason: "too_large" } });
-
-		// Once the file is text on both sides again, the diff shows.
-		fs.binaryRefs.clear();
-		fs.index.set("/repo/big.txt", "small");
+		expect(D(store, "worktree", "/repo/big.txt")).toMatchObject({ blocked: { side: "original", reason: "too_large" } });
+		fs.binaryRefs.clear(); fs.index.set("/repo/big.txt", "small");
 		await store.refreshDiff("diff:worktree:/repo/big.txt");
-		const fixed = diffTab(store, "diff:worktree:/repo/big.txt");
-		expect(fixed.blocked).toBeUndefined();
-		expect(fixed).toMatchObject({ original: "small", modified: "small now" });
-		store.dispose();
+		const fixed = D(store, "worktree", "/repo/big.txt");
+		expect([fixed.blocked, fixed.original, fixed.modified]).toEqual([undefined, "small", "small now"]);
 	});
 });
 
 describe("live diffs", () => {
 	it("follow the file on disk through its watch, saves included, and share the watch with its file tab", async () => {
-		fs.put("/repo/a.ts", "one\n");
-		fs.index.set("/repo/a.ts", "zero\n");
-		const store = new EditorStore({ echoWindowMs: 50 });
-		store.setFiles(files);
-		await store.openDiff("/repo/a.ts", "worktree");
-		await until(() => fs.watches.size === 1, "the diff's watch");
-
-		fs.put("/repo/a.ts", "two\n");
-		await until(() => diffTab(store, "diff:worktree:/repo/a.ts").modified === "two\n", "the diff to follow the change");
-
-		// The file tab and the diff watch the path once; the diff refreshes on the tab's own save.
-		await store.open("/repo/a.ts");
+		seed(A, { disk: "one\n", index: "zero\n" });
+		const store = openStore({ echoWindowMs: 50 });
+		await store.openDiff(A, "worktree");
+		await waitUntil(() => fs.watches.size === 1, "the diff's watch");
+		fs.put(A, "two\n");
+		await waitUntil(() => D(store, "worktree").modified === "two\n", "the diff to follow the change");
+		await store.open(A);
 		expect(fs.watches.size).toBe(1);
-		store.edit("file:/repo/a.ts", "three\n");
-		expect(await store.save("file:/repo/a.ts")).toBe("saved");
-		await until(() => diffTab(store, "diff:worktree:/repo/a.ts").modified === "three\n", "the diff to follow the save");
-
-		// Closing one keeps the watch for the other; closing both ends it.
-		store.close("file:/repo/a.ts");
+		store.edit(`file:${A}`, "three\n");
+		expect(await store.save(`file:${A}`)).toBe("saved");
+		await waitUntil(() => D(store, "worktree").modified === "three\n", "the diff to follow the save");
+		store.close(`file:${A}`);
 		await settle();
 		expect(fs.watches.size).toBe(1);
-		store.close("diff:worktree:/repo/a.ts");
-		await until(() => fs.watches.size === 0, "the watch to end");
-		store.dispose();
+		store.close(`diff:worktree:${A}`);
+		await waitUntil(() => fs.watches.size === 0, "the watch to end");
 	});
-
 	it("refresh the diffs a new status names, which staging changes without touching the file", async () => {
-		fs.put("/repo/a.ts", "work\n");
-		fs.index.set("/repo/a.ts", "old\n");
-		fs.head.set("/repo/a.ts", "old\n");
+		seed(A, { disk: "work\n", index: "old\n", head: "old\n" });
 		fs.status = status([entry("a.ts", ".", "M", { indexHash: "h1" })]);
-		const store = new EditorStore();
-		store.setFiles(files);
-		await store.openDiff("/repo/a.ts", "worktree");
-		await store.openDiff("/repo/a.ts", "staged");
-		const changes = new ChangesStore(files, "/repo", { pollMs: 10, onChanged: (paths) => store.refreshDiffs(paths) });
-		disposers.push(() => changes.dispose());
-		changes.setActive(true);
-		await until(() => changes.getSnapshot().status === "ready", "the first status");
-
-		// `git add a.ts`: the index changes, the file does not.
-		fs.index.set("/repo/a.ts", "work\n");
+		const store = openStore();
+		await Promise.all([store.openDiff(A, "worktree"), store.openDiff(A, "staged")]);
+		await activeChanges("/repo", "ready", { pollMs: 10, onChanged: (paths) => store.refreshDiffs(paths) });
+		fs.index.set(A, "work\n");
 		fs.status = status([entry("a.ts", "M", ".", { indexHash: "h2" })]);
-		await until(() => diffTab(store, "diff:staged:/repo/a.ts").modified === "work\n", "the staged diff to refresh");
-		expect(diffTab(store, "diff:worktree:/repo/a.ts")).toMatchObject({ original: "work\n", modified: "work\n" });
-		store.dispose();
+		await waitUntil(() => D(store, "staged").modified === "work\n", "the staged diff to refresh");
+		expect(D(store, "worktree")).toMatchObject({ original: "work\n", modified: "work\n" });
 	});
-
 	it("keep the newest refresh when two overlap", async () => {
-		fs.put("/repo/a.ts", "first\n");
-		const store = new EditorStore();
-		store.setFiles(files);
-		await store.openDiff("/repo/a.ts", "untracked");
-		const older = store.refreshDiff("diff:untracked:/repo/a.ts");
-		fs.put("/repo/a.ts", "second\n", { silent: true });
-		const newer = store.refreshDiff("diff:untracked:/repo/a.ts");
-		await Promise.all([older, newer]);
-		expect(diffTab(store, "diff:untracked:/repo/a.ts").modified).toBe("second\n");
-		store.dispose();
+		fs.put(A, "first\n");
+		const store = openStore();
+		await store.openDiff(A, "untracked");
+		const older = store.refreshDiff(`diff:untracked:${A}`);
+		fs.put(A, "second\n", { silent: true });
+		await Promise.all([older, store.refreshDiff(`diff:untracked:${A}`)]);
+		expect(D(store, "untracked").modified).toBe("second\n");
 	});
 });
 
@@ -223,204 +156,113 @@ describe("the changes store", () => {
 	it("polls only while active, one request at a time, and reports which paths changed", async () => {
 		fs.status = status([entry("a.ts", ".", "M", { indexHash: "1" }), entry("b.ts", "?", "?")]);
 		const changed: string[][] = [];
-		const changes = new ChangesStore(files, "/repo/src", { pollMs: 20, onChanged: (paths) => changed.push(paths) });
-		disposers.push(() => changes.dispose());
+		const changes = openChanges("/repo/src", { pollMs: 20, onChanged: (paths) => changed.push(paths) });
 		await settle();
 		expect(statusRequests()).toBe(0);
-
 		changes.setActive(true);
-		await until(() => changes.getSnapshot().status === "ready", "the first status");
-		expect(node.received.find((message) => message.type === "git.status")).toMatchObject({ root: "/repo/src" });
-		const ready = changes.getSnapshot();
-		expect(ready).toMatchObject({ status: "ready", top: "/repo", branch: "main", count: 2, truncated: false });
-
+		await waitUntil(() => changes.getSnapshot().status === "ready", "the first status");
+		expect(node.received.find((m) => m.type === "git.status")).toMatchObject({ root: "/repo/src" });
+		expect(changes.getSnapshot()).toMatchObject({ status: "ready", top: "/repo", branch: "main", count: 2, truncated: false });
 		fs.status = status([entry("a.ts", "M", ".", { indexHash: "2" }), entry("c.ts", "?", "?")]);
-		await until(() => changed.length > 0, "a change report");
-		expect(changed[0]!.sort()).toEqual(["/repo/a.ts", "/repo/b.ts", "/repo/c.ts"]);
-
-		changes.setActive(false);
-		await settle(5);
-		const stopped = statusRequests();
-		await new Promise((resolve) => setTimeout(resolve, 80));
+		await waitUntil(() => changed.length > 0, "a change report");
+		expect(changed[0]!.sort()).toEqual([A, "/repo/b.ts", "/repo/c.ts"]);
+		changes.setActive(false); await settle(5);
+		const stopped = statusRequests(); await wait(80);
 		expect(statusRequests()).toBe(stopped);
-
-		// Asked three times at once: one request, and one more for the asks made while it was in flight.
-		void changes.refresh();
-		void changes.refresh();
-		await changes.refresh();
-		await until(() => statusRequests() === stopped + 2, "the second request");
-		await new Promise((resolve) => setTimeout(resolve, 60));
+		void changes.refresh(); void changes.refresh(); await changes.refresh();
+		await waitUntil(() => statusRequests() === stopped + 2, "the second request");
+		await wait(60);
 		expect(statusRequests()).toBe(stopped + 2);
 	});
-
 	it("says when the root is in no work tree, or the node has no git.status, and stops polling the latter", async () => {
-		const changes = new ChangesStore(files, "/plain", { pollMs: 10 });
-		disposers.push(() => changes.dispose());
-		changes.setActive(true);
-		await until(() => changes.getSnapshot().status === "not_repo", "not_repo");
-
+		const changes = await activeChanges("/plain", "not_repo", { pollMs: 10 });
 		fs.unsupported.add("git.status");
-		const old = new ChangesStore(files, "/repo", { pollMs: 10 });
-		disposers.push(() => old.dispose());
-		old.setActive(true);
-		await until(() => old.getSnapshot().status === "unsupported", "unsupported");
-		changes.setActive(false);
-		await settle(5);
-		const asked = statusRequests();
-		await new Promise((resolve) => setTimeout(resolve, 60));
+		await activeChanges("/repo", "unsupported", { pollMs: 10 });
+		changes.setActive(false); await settle(5);
+		const asked = statusRequests(); await wait(60);
 		expect(statusRequests()).toBe(asked);
 	});
-
 	it("handles malformed git.status responses cleanly without throwing unhandled rejections", async () => {
-		const malformedFiles = {
-			request: async () => ({ top: "/repo", branch: "main", changes: [], truncated: false }),
-		} as unknown as NodeFiles;
-		expect(groupChanges({ top: "/repo", entries: undefined as unknown as [] })).toEqual({
-			conflicts: [],
-			staged: [],
-			unstaged: [],
-			untracked: [],
-		});
-		const changes = new ChangesStore(malformedFiles, "/repo", { pollMs: 100 });
-		disposers.push(() => changes.dispose());
+		const malformedFiles = { request: async () => ({ top: "/repo", branch: "main", changes: [], truncated: false }) } as unknown as NodeFiles;
+		expect(groupChanges({ top: "/repo", entries: undefined as unknown as [] })).toEqual({ conflicts: [], staged: [], unstaged: [], untracked: [] });
+		const changes = own(new ChangesStore(malformedFiles, "/repo", { pollMs: 100 }));
 		await changes.refresh();
 		expect(changes.getSnapshot()).toEqual({ status: "failed", error: "Malformed git.status response" });
 	});
 });
 
-/** The Changes panel and the tab it opens, wired as Deck wires them (its sidebar and a tab group's body). */
 function ChangesHarness({ store, onStore }: { store: EditorStore; onStore?: (changes: ChangesStore) => void }) {
 	const changes = useMemo(() => new ChangesStore(files, "/repo", { onChanged: (paths) => store.refreshDiffs(paths) }), [store]);
-	useEffect(() => {
-		changes.setActive(true);
-		onStore?.(changes);
-		return () => changes.dispose();
-	}, [changes, onStore]);
-	const view = useChanges(changes);
-	const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
+	useEffect(() => { changes.setActive(true); onStore?.(changes); return () => changes.dispose(); }, [changes, onStore]);
+	const [view, snapshot] = [useChanges(changes), useSyncExternalStore(store.subscribe, store.getSnapshot)];
 	const [activeKey, setActiveKey] = useState<string | undefined>();
-	const active = snapshot.tabs.find((tab) => tab.key === activeKey);
+	const active = snapshot.tabs.find((t) => t.key === activeKey);
 	return (
 		<>
 			<ChangesPanel
-				connected
-				root="/repo"
-				view={view}
-				home="/home/me"
-				{...(active ? { activeKey: active.key } : {})}
-				onOpen={(change) => {
-					const mode = changeMode(change);
-					if (change.submodule) return;
-					if (mode) {
-						setActiveKey(`diff:${mode}:${change.path}`);
-						void store.openDiff(change.path, mode, change.from);
-					} else {
-						setActiveKey(`file:${change.path}`);
-						void store.open(change.path);
-					}
+				connected root="/repo" view={view} home={DEFAULT_HOME} {...(active ? { activeKey: active.key } : {})} onRefresh={() => void changes.refresh()}
+				onOpen={(c) => {
+					if (c.submodule) return;
+					const m = changeMode(c);
+					setActiveKey(m ? `diff:${m}:${c.path}` : `file:${c.path}`);
+					void (m ? store.openDiff(c.path, m, c.from) : store.open(c.path));
 				}}
-				onRefresh={() => void changes.refresh()}
 			/>
-			{active && (
-				<EditorTabBody
-					node="node-1"
-					nodeName="node01"
-					home="/home/me"
-					store={store}
-					tab={active}
-					keys={snapshot.tabs.map((tab) => tab.key)}
-					theme="light"
-					diffInline={false}
-					onDiffInline={() => {}}
-				/>
-			)}
+			{active && <EditorTabBody node="node-1" nodeName="node01" home={DEFAULT_HOME} store={store} tab={active} keys={snapshot.tabs.map((t) => t.key)} theme="light" diffInline={false} onDiffInline={() => {}} />}
 		</>
 	);
 }
 
 describe("the Changes list", () => {
-	const panel = (store: EditorStore, onStore?: (changes: ChangesStore) => void) => render(<ChangesHarness store={store} {...(onStore ? { onStore } : {})} />);
-
+	const mountPanel = (store: EditorStore, onStore?: (changes: ChangesStore) => void) => {
+		const r = render(<ChangesHarness store={store} {...(onStore ? { onStore } : {})} />);
+		const q = <T extends Element = HTMLElement>(sel: string) => r.container.querySelector<T>(sel);
+		return { ...r, q, waitSel: (sel: string, what: string) => waitUntil(() => q(sel) !== null, what) };
+	};
 	it("lists the groups, and opens a diff, a new file, or a conflicted file from them", async () => {
-		fs.put("/repo/src/a.ts", "work\n");
-		fs.index.set("/repo/src/a.ts", "base\n");
-		fs.put("/repo/notes.md", "new\n");
-		fs.put("/repo/clash.ts", "<<<<<<<\n");
+		seed("/repo/src/a.ts", { disk: "work\n", index: "base\n" }); fs.put("/repo/notes.md", "new\n"); fs.put("/repo/clash.ts", "<<<<<<<\n");
 		fs.status = status([
-			entry("src/a.ts", ".", "M", { indexHash: "1" }),
-			entry("clash.ts", "U", "U", { conflict: true }),
-			entry("vendor/lib", "M", ".", { submodule: true, indexHash: "2" }),
-			entry("notes.md", "?", "?"),
+			entry("src/a.ts", ".", "M", { indexHash: "1" }), entry("clash.ts", "U", "U", { conflict: true }),
+			entry("vendor/lib", "M", ".", { submodule: true, indexHash: "2" }), entry("notes.md", "?", "?"),
 		]);
-		const store = new EditorStore();
-		store.setFiles(files);
+		const store = openStore();
 		let changes: ChangesStore | undefined;
-		const { container } = panel(store, (made) => (changes = made));
-		await until(() => container.querySelector("[data-change]") !== null, "the list");
-		expect([...container.querySelectorAll("[data-change-group]")].map((group) => group.getAttribute("data-change-group"))).toEqual([
-			"conflicts",
-			"staged",
-			"unstaged",
-			"untracked",
-		]);
+		const { container, q, waitSel } = mountPanel(store, (made) => { changes = made; });
+		await waitSel("[data-change]", "the list");
+		expect([...container.querySelectorAll("[data-change-group]")].map((g) => g.getAttribute("data-change-group"))).toEqual(["conflicts", "staged", "unstaged", "untracked"]);
 		expect(changes!.getSnapshot()).toMatchObject({ status: "ready", count: 4 });
-		expect(container.querySelector("[data-changes-branch]")!.textContent).toContain("main");
-		expect((container.querySelector("[data-change='/repo/vendor/lib']") as HTMLButtonElement).disabled).toBe(true);
+		expect([q("[data-changes-branch]")!.textContent?.includes("main"), q<HTMLButtonElement>("[data-change='/repo/vendor/lib']")!.disabled]).toEqual([true, true]);
 
-		fireEvent.click(container.querySelector("[data-change-group='unstaged'] [data-change='/repo/src/a.ts']")!);
-		await until(() => store.tab("diff:worktree:/repo/src/a.ts")?.kind === "diff" && diffTab(store, "diff:worktree:/repo/src/a.ts").status === "ready", "the diff");
-		await until(() => container.querySelector("[data-diff-view]") !== null, "the diff view");
-		expect(container.querySelector("[data-diff-labels]")!.textContent).toBe("Index → Working tree");
-		expect(container.querySelector("[data-change='/repo/src/a.ts']")!.getAttribute("aria-current")).toBe("true");
+		fireEvent.click(q("[data-change-group='unstaged'] [data-change='/repo/src/a.ts']")!);
+		await waitUntil(() => store.tab("diff:worktree:/repo/src/a.ts")?.kind === "diff" && D(store, "worktree", "/repo/src/a.ts").status === "ready", "the diff");
+		await waitSel("[data-diff-view]", "the diff view");
+		expect([q("[data-diff-labels]")!.textContent, q("[data-change='/repo/src/a.ts']")!.getAttribute("aria-current")]).toEqual(["Index → Working tree", "true"]);
 
-		fireEvent.click(container.querySelector("[data-change='/repo/notes.md']")!);
-		await until(() => store.tab("diff:untracked:/repo/notes.md") !== undefined, "the new file's diff");
-		await until(() => container.querySelector("[data-diff-labels]")?.textContent === "Untracked: every line is new", "its header");
+		fireEvent.click(q("[data-change='/repo/notes.md']")!);
+		await waitUntil(() => store.tab("diff:untracked:/repo/notes.md") !== undefined && q("[data-diff-labels]")?.textContent === "Untracked: every line is new", "new file diff");
 
-		fireEvent.click(container.querySelector("[data-change='/repo/clash.ts']")!);
-		await until(() => store.tab("file:/repo/clash.ts") !== undefined, "the conflicted file");
-		expect(store.getSnapshot().tabs.map((tab) => tab.key)).toEqual([
-			"diff:worktree:/repo/src/a.ts",
-			"diff:untracked:/repo/notes.md",
-			"file:/repo/clash.ts",
+		fireEvent.click(q("[data-change='/repo/clash.ts']")!);
+		await waitUntil(() => store.tab("file:/repo/clash.ts") !== undefined, "the conflicted file");
+		expect([store.getSnapshot().tabs.map((t) => t.key), q("[data-change='/repo/clash.ts']")!.getAttribute("aria-current")]).toEqual([
+			["diff:worktree:/repo/src/a.ts", "diff:untracked:/repo/notes.md", "file:/repo/clash.ts"], "true",
 		]);
-		expect(container.querySelector("[data-change='/repo/clash.ts']")!.getAttribute("aria-current")).toBe("true");
-		store.dispose();
 	});
-
 	it("says why there is no list, and shows a blocked diff's reason", async () => {
-		const store = new EditorStore();
-		store.setFiles(files);
-		const { container, unmount } = panel(store);
-		await until(() => container.querySelector("[data-changes-state='not_repo']") !== null, "not a repository");
-		unmount();
-
-		fs.status = status([]);
-		const clean = panel(store);
-		await until(() => clean.container.querySelector("[data-changes-state='clean']") !== null, "no changes");
-		clean.unmount();
-
-		fs.status = status([entry("logo.png", ".", "M", { indexHash: "1" })]);
-		fs.put("/repo/logo.png", "x", { binary: true });
-		fs.index.set("/repo/logo.png", "y");
-		const binary = panel(store);
-		await until(() => binary.container.querySelector("[data-change]") !== null, "the list");
-		fireEvent.click(binary.container.querySelector("[data-change]")!);
-		await until(() => binary.container.querySelector("[data-diff-blocked='binary']") !== null, "the binary message");
-		expect(binary.container.querySelector("[data-diff-blocked]")!.textContent).toMatch(/logo\.png is binary in the working tree/);
-		expect(binary.container.querySelector("[data-stub-editor]")).toBeNull();
+		const store = openStore();
+		for (const [nextStatus, state] of [[undefined, "not_repo"], [status([]), "clean"]] as const) {
+			fs.status = nextStatus; const p = mountPanel(store); await p.waitSel(`[data-changes-state='${state}']`, state); p.unmount();
+		}
+		const openFirst = async (sel: string, what: string) => {
+			const p = mountPanel(store); await p.waitSel("[data-change]", "the list"); fireEvent.click(p.q("[data-change]")!); await p.waitSel(sel, what); return p;
+		};
+		fs.status = status([entry("logo.png", ".", "M", { indexHash: "1" })]); seed("/repo/logo.png", { disk: "x", index: "y", binary: true });
+		const binary = await openFirst("[data-diff-blocked='binary']", "the binary message");
+		expect([binary.q("[data-diff-blocked]")!.textContent, binary.q("[data-stub-editor]")]).toEqual([expect.stringMatching(/logo\.png is binary in the working tree/), null]);
 		binary.unmount();
-
-		// A pure rename: the same content under a new name, said as much rather than "no changes".
-		fs.status = status([entry("src/new.ts", "R", ".", { from: "old.ts", indexHash: "1" })]);
-		fs.head.set("/repo/old.ts", "same\n");
-		fs.index.set("/repo/src/new.ts", "same\n");
-		const renamed = panel(store);
-		await until(() => renamed.container.querySelector("[data-change]") !== null, "the list");
-		fireEvent.click(renamed.container.querySelector("[data-change]")!);
-		await until(() => renamed.container.querySelector("[data-diff-empty]") !== null, "the rename message");
-		expect(renamed.container.querySelector("[data-diff-empty]")!.textContent).toBe("Renamed from /repo/old.ts, with the same content.");
-		expect(renamed.container.querySelector("[data-diff-labels]")!.textContent).toBe("HEAD → Index, renamed from /repo/old.ts");
-		store.dispose();
+		fs.status = status([entry("src/new.ts", "R", ".", { from: "old.ts", indexHash: "1" })]); seed("/repo/old.ts", { head: "same\n" }); seed("/repo/src/new.ts", { index: "same\n" });
+		const renamed = await openFirst("[data-diff-empty]", "the rename message");
+		expect([renamed.q("[data-diff-empty]")!.textContent, renamed.q("[data-diff-labels]")!.textContent]).toEqual([
+			"Renamed from /repo/old.ts, with the same content.", "HEAD → Index, renamed from /repo/old.ts",
+		]);
 	});
 });

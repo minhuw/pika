@@ -1,380 +1,238 @@
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import type { ComponentProps } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { AgentThreadState } from "../src/nodes/client";
 import type { AgentInfo } from "../src/nodes/contract";
 import { EditorStore } from "../src/nodes/editor";
 import type { TerminalSlots } from "../src/nodes/panes/slot-contract";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
-import {
-	ComposerDock,
-	HUD_CLICK_AFTER_HOVER_GUARD_MS,
-	HUD_HOVER_OPEN_DELAY_MS,
-	HUD_POPOVER_LEAVE_CLOSE_DELAY_MS,
-	HUD_UPWARD_TRAVEL_GRACE_MS,
-} from "../src/nodes/workspace/ComposerDock";
+import { ComposerDock, HUD_CLICK_AFTER_HOVER_GUARD_MS, HUD_HOVER_OPEN_DELAY_MS, HUD_POPOVER_LEAVE_CLOSE_DELAY_MS, HUD_UPWARD_TRAVEL_GRACE_MS } from "../src/nodes/workspace/ComposerDock";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
-import {
-	HUD_STRIP_HOVER_OPEN_DELAY_MS,
-	HUD_STRIP_LEAVE_CLOSE_DELAY_MS,
-} from "../src/nodes/workspace/hud/HudBezel";
+import { HUD_STRIP_HOVER_OPEN_DELAY_MS, HUD_STRIP_LEAVE_CLOSE_DELAY_MS } from "../src/nodes/workspace/hud/HudBezel";
 import { HudTelemetryContext } from "../src/nodes/workspace/hud/HudTelemetryContext";
 import type { AgentChatroomSummary, AgentTelemetrySnapshot } from "../src/nodes/workspace/hud/types";
 import { addTab, agentTab, createWorkspace } from "../src/nodes/workspace/model";
 import { cleanModelLabel, ModelPickerPopover } from "../src/nodes/workspace/ModelPickerPopover";
 import type { HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
 import { WorkspaceView, type AgentThreadActions, type WorkspaceActions } from "../src/nodes/workspace/WorkspaceView";
+import { createDeferred, DEFAULT_HOME, makeAgent, makeThread } from "./support/workspace";
 
-beforeAll(() => {
-	Element.prototype.scrollIntoView = () => {};
-});
+beforeAll(() => { Element.prototype.scrollIntoView = () => {}; });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
-afterEach(() => {
-	cleanup();
-	vi.useRealTimers();
-	vi.restoreAllMocks();
-});
+const noop = () => {};
+const asyncNoop = async () => {};
+const q = <T extends Element = HTMLElement>(root: ParentNode, sel: string) => root.querySelector<T>(sel)!;
+const click = (root: ParentNode, sel: string) => fireEvent.click(q(root, sel));
+const txt = (root: ParentNode, sel: string) => root.querySelector(sel)?.textContent;
+const attr = (root: ParentNode, sel: string, name: string) => root.querySelector(sel)?.getAttribute(name);
+const advance = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
+const expectContains = (text: string | null | undefined, parts: readonly string[]) => {
+	for (const p of parts) expect(text).toContain(p);
+};
+const expectOpenState = (root: ParentNode, pairs: ReadonlyArray<[string, "true" | "false"]>) => {
+	for (const [sel, state] of pairs) expect(attr(root, sel, "data-open")).toBe(state);
+};
 
 const PROVIDERS: HarnessModelProvider[] = [
-	{
-		providerId: "anthropic",
-		name: "Anthropic",
-		configured: true,
-		models: [{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 }],
-	},
-	{
-		providerId: "openai",
-		name: "OpenAI",
-		configured: true,
-		models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", reasoning: true, contextWindow: 1_050_000 }],
-	},
-	{
-		providerId: "google",
-		name: "Google",
-		configured: true,
-		models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", reasoning: true, contextWindow: 1_000_000 }],
-	},
+	{ providerId: "anthropic", name: "Anthropic", configured: true, models: [{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 }] },
+	{ providerId: "openai", name: "OpenAI", configured: true, models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", reasoning: true, contextWindow: 1_050_000 }] },
+	{ providerId: "google", name: "Google", configured: true, models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", reasoning: true, contextWindow: 1_000_000 }] },
 ];
 
 const SAMPLE_TELEMETRY: AgentTelemetrySnapshot = {
-	tokensPerSec: 84,
-	sparkline: [42, 65, 88, 76, 102, 84],
-	ttftMs: 620,
-	usage: {
-		input: 12_100,
-		cacheRead: 54_200,
-		cacheWrite: 6_300,
-		thinking: 6_100,
-		output: 3_900,
-		totalTokens: 82_600,
-		costUsd: 0.56,
-		cacheSavedUsd: 0.42,
-	},
-	contextBreakdown: {
-		system: 20_000,
-		cacheRead: 54_200,
-		input: 12_100,
-		thinking: 6_100,
-		output: 3_900,
-		window: 250_000,
-	},
+	tokensPerSec: 84, sparkline: [42, 65, 88, 76, 102, 84], ttftMs: 620,
+	usage: { input: 12_100, cacheRead: 54_200, cacheWrite: 6_300, thinking: 6_100, output: 3_900, totalTokens: 82_600, costUsd: 0.56, cacheSavedUsd: 0.42 },
+	contextBreakdown: { system: 20_000, cacheRead: 54_200, input: 12_100, thinking: 6_100, output: 3_900, window: 250_000 },
 	turns: [
+		{ id: "t-1", turnIndex: 1, ttftMs: 480, thinkingMs: 1400, outputMs: 1100, toolMs: 400, tokensPerSec: 76, thinkingTokens: 600, outputTokens: 320, toolCount: 2, costUsd: 0.05 },
 		{
-			id: "t-1",
-			turnIndex: 1,
-			ttftMs: 480,
-			thinkingMs: 1400,
-			outputMs: 1100,
-			toolMs: 400,
-			tokensPerSec: 76,
-			thinkingTokens: 600,
-			outputTokens: 320,
-			toolCount: 2,
-			costUsd: 0.05,
-		},
-		{
-			id: "t-2",
-			turnIndex: 2,
-			ttftMs: 620,
-			thinkingMs: 3400,
-			outputMs: 2100,
-			toolMs: 4100,
-			tokensPerSec: 84,
-			thinkingTokens: 1400,
-			outputTokens: 780,
-			toolCount: 5,
-			costUsd: 0.19,
+			id: "t-2", turnIndex: 2, ttftMs: 620, thinkingMs: 3400, outputMs: 2100, toolMs: 4100, tokensPerSec: 84, thinkingTokens: 1400, outputTokens: 780, toolCount: 5, costUsd: 0.19,
 			detail: "Turn #2  TTFT 0.62s  Thinking 3.4s (1.4k)  Output 2.1s (84 tok/s)  Tools 4.1s  $0.19",
 		},
 	],
 	toolStats: {
-		totalCalls: 11,
-		errorCount: 1,
-		totalDurationMs: 7900,
-		byTool: [
-			{ name: "Bash", calls: 3, errors: 1, totalMs: 4100 },
-			{ name: "Edit", calls: 2, errors: 0, totalMs: 140 },
-		],
+		totalCalls: 11, errorCount: 1, totalDurationMs: 7900,
+		byTool: [{ name: "Bash", calls: 3, errors: 1, totalMs: 4100 }, { name: "Edit", calls: 2, errors: 0, totalMs: 140 }],
 		hotspots: [
 			{ callId: "c-1", name: "Bash", summary: "pnpm test", durationMs: 2200 },
 			{ callId: "c-2", name: "Bash", summary: "pnpm lint", durationMs: 1420, isError: true },
 		],
 	},
 	chatrooms: [
-		{
-			room: "ws-auth",
-			unread: 2,
-			peerCount: 3,
-			lastSender: "node-worker",
-			lastPreview: "backoff patch green",
-			lastAt: Date.now() - 12_000,
-			isRep: true,
-		},
-		{
-			room: "proj-pika",
-			unread: 0,
-			peerCount: 2,
-		},
+		{ room: "ws-auth", unread: 2, peerCount: 3, lastSender: "node-worker", lastPreview: "backoff patch green", lastAt: Date.now() - 12_000, isRep: true },
+		{ room: "proj-pika", unread: 0, peerCount: 2 },
 	],
 };
+
+const dockEl = (props: Partial<ComponentProps<typeof ComposerDock>> = {}) => (
+	<ComposerDock providers={PROVIDERS} provider="anthropic" modelId="claude-fable-5-2" onSelectModel={noop} onThinkingChange={noop} onSubmit={noop} {...props} />
+);
+const STUB_SLOTS: TerminalSlots = { attach: noop, resizeEnd: noop, command: () => false, offersFit: () => false };
+const makeWsActions = (): WorkspaceActions => ({
+	activate: vi.fn(), focusGroup: vi.fn(), close: vi.fn(), closeOthers: vi.fn(), setPinned: vi.fn(), move: vi.fn(),
+	split: vi.fn(), setRatio: vi.fn(), setPanes: vi.fn(), focusPane: vi.fn(), splitPane: vi.fn(), closePane: vi.fn(),
+	newTerminal: vi.fn(), promote: vi.fn(), resizeEnd: vi.fn(),
+});
+const makeAgentActions = (onError?: (err: unknown) => void): AgentThreadActions => ({
+	attach: vi.fn(), detach: vi.fn(), command: vi.fn(asyncNoop), respond: vi.fn(asyncNoop), stop: vi.fn(asyncNoop),
+	...(onError ? { onError } : {}),
+});
+const hudAgent = (id: string, extra: Partial<AgentInfo> = {}) =>
+	makeAgent(id, { cwd: "/home/me/pika", provider: "openai", model: "gpt-6.2-astra", thinking: "high", ...extra });
+
+function workspaceViewEl(agentId: string, agent: AgentInfo, opts: Partial<ComponentProps<typeof WorkspaceView>> & { onError?: (err: unknown) => void } = {}) {
+	const { onError, ...rest } = opts;
+	return (
+		<WorkspaceView
+			node="n1" nodeName="mac" home={DEFAULT_HOME} ws={addTab(createWorkspace("g1"), agentTab(agentId))} modelProviders={PROVIDERS}
+			terminals={new Map()} agents={new Map([[agentId, agent]])} agentThreads={new Map()}
+			agentConnected agentActions={makeAgentActions(onError)} editors={new EditorStore()}
+			editorSnapshot={{ tabs: [] }} editorKeys={[]} slots={STUB_SLOTS} theme="dark"
+			diffInline={false} onDiffInline={noop} actions={makeWsActions()} onLayout={noop}
+			{...rest}
+		/>
+	);
+}
 
 describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and adaptive ModelPickerPopover", () => {
 	it("renders serene single-layer composer at rest without permanent top bezel, and opens rich on-demand Telemetry & Context popover", () => {
 		const onCompact = vi.fn();
-		const onChangeServiceTier = vi.fn();
+		const baseProps = { thinking: "high" as const, serviceTier: "fast" as const, telemetry: SAMPLE_TELEMETRY, onCompact, onChangeServiceTier: vi.fn() };
+		const { container, rerender } = render(dockEl(baseProps));
 
-		const { container, rerender } = render(
-			<ComposerDock
-				providers={PROVIDERS}
-				provider="anthropic"
-				modelId="claude-fable-5-2"
-				thinking="high"
-				serviceTier="fast"
-				telemetry={SAMPLE_TELEMETRY}
-				onCompact={onCompact}
-				onChangeServiceTier={onChangeServiceTier}
-				onSelectModel={() => {}}
-				onThinkingChange={() => {}}
-				onSubmit={() => {}}
-			/>,
-		);
-
-		// Single-layer `.surface-composer` frame must NOT use overflow-hidden and hosts the integrated top telemetry strip.
-		const frame = container.querySelector<HTMLElement>("[data-composer-frame]")!;
+		const frame = q(container, "[data-composer-frame]");
 		expect(frame.className).toContain("surface-composer");
 		expect(frame.className).not.toContain("overflow-hidden");
-		const bezel = container.querySelector<HTMLElement>("[data-hud-bezel]")!;
+		const bezel = q(container, "[data-hud-bezel]");
 		expect(bezel).not.toBeNull();
 		expect(frame.contains(bezel)).toBe(true);
 		expect(container.querySelector("[data-hud-loadout-capsule]")).toBeNull();
 		expect(frame.textContent).not.toContain("·");
 
-		// Calm resting toolbar: borderless Model trigger, Thinking effort, active Fast pill, and integrated top telemetry strip.
-		const modelTrigger = container.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!;
-		expect(modelTrigger.textContent).toContain("Claude Fable 5.2");
-		expect(container.querySelector("[data-thinking-picker]")?.textContent).toContain("High");
-		expect(container.querySelector("[data-hud-effort-bars]")?.getAttribute("data-hud-effort-bars")).toBe("3");
-		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
+		expect(txt(container, "[data-model-picker-trigger]")).toContain("Claude Fable 5.2");
+		expect(txt(container, "[data-thinking-picker]")).toContain("High");
+		expect(attr(container, "[data-hud-effort-bars]", "data-hud-effort-bars")).toBe("3");
+		expect(txt(container, "[data-hud-tier-pill]")).toContain("Fast");
+		for (const [sel, val] of [
+			["[data-hud-tps]", "84"], ["[data-hud-tool-count]", "11"], ["[data-hud-tool-errors]", "1 err"],
+			["[data-hud-total-tokens]", "82.6k"], ["[data-hud-cost]", "$0.56"],
+		] as const) expect(txt(bezel, sel)).toBe(val);
+		expect(txt(bezel, "[data-hud-ttft]")).toContain("620ms");
 
-		// Live speed, TTFT, tokens, cost, and tool counts live directly on the quiet integrated top strip.
-		expect(bezel.querySelector("[data-hud-tps]")?.textContent).toBe("84");
-		expect(bezel.querySelector("[data-hud-ttft]")?.textContent).toContain("620ms");
-		expect(bezel.querySelector("[data-hud-tool-count]")?.textContent).toBe("11");
-		expect(bezel.querySelector("[data-hud-tool-errors]")?.textContent).toBe("1 err");
-		expect(bezel.querySelector("[data-hud-total-tokens]")?.textContent).toBe("82.6k");
-		expect(bezel.querySelector("[data-hud-cost]")?.textContent).toBe("$0.56");
-
-		const telemetryTrigger = container.querySelector<HTMLButtonElement>("[data-hud-telemetry-trigger]")!;
+		const telemetryTrigger = q<HTMLButtonElement>(container, "[data-hud-telemetry-trigger]");
 		expect(telemetryTrigger).not.toBeNull();
 		expect(telemetryTrigger.getAttribute("aria-expanded")).toBe("false");
-		expect(telemetryTrigger.querySelector("[data-hud-ctx-pct]")?.textContent).toBe("39%");
-
-		const telemetryPopover = container.querySelector<HTMLElement>("[data-hud-telemetry-popover]")!;
+		expect(txt(telemetryTrigger, "[data-hud-ctx-pct]")).toBe("39%");
+		const telemetryPopover = q(container, "[data-hud-telemetry-popover]");
 		expect(telemetryPopover.getAttribute("data-open")).toBe("false");
 
-		// Clicking the integrated Context bar opens its focused Context Breakdown card without accidentally compacting.
+		// Context popover opens without triggering onCompact.
 		fireEvent.click(telemetryTrigger);
 		expect(telemetryTrigger.getAttribute("aria-expanded")).toBe("true");
-		expect(telemetryPopover.getAttribute("data-open")).toBe("true");
-		expect(container.querySelector("[data-hud-token-popover]")?.getAttribute("data-open")).toBe("false");
-		expect(container.querySelector("[data-hud-cost-popover]")?.getAttribute("data-open")).toBe("false");
+		expectOpenState(container, [["[data-hud-telemetry-popover]", "true"], ["[data-hud-token-popover]", "false"], ["[data-hud-cost-popover]", "false"]]);
 		expect(onCompact).not.toHaveBeenCalled();
+		expectContains(q(telemetryPopover, "[data-hud-context-breakdown]").textContent, [
+			"Context", "System", "Cached Read", "Input", "Thinking", "Output", "96.3k / 250k", "153.7k free",
+		]);
 
-		// Context Memory Map + breakdown + headroom live exclusively in the Context card.
-		const ctxCard = telemetryPopover.querySelector<HTMLElement>("[data-hud-context-breakdown]")!;
-		expect(ctxCard.textContent).toContain("Context");
-		expect(ctxCard.textContent).toContain("System");
-		expect(ctxCard.textContent).toContain("Cached Read");
-		expect(ctxCard.textContent).toContain("Input");
-		expect(ctxCard.textContent).toContain("Thinking");
-		expect(ctxCard.textContent).toContain("Output");
-		expect(ctxCard.textContent).toContain("96.3k / 250k");
-		expect(ctxCard.textContent).toContain("153.7k free");
+		// Token & Cost popovers are mutually exclusive with Context.
+		click(bezel, "[data-hud-tokens-trigger]");
+		expectOpenState(container, [["[data-hud-token-popover]", "true"], ["[data-hud-telemetry-popover]", "false"], ["[data-hud-cost-popover]", "false"]]);
+		expectContains(txt(container, "[data-hud-token-popover]"), ["Token Breakdown", "Cached Read", "Cached Write", "75% cached", "82.6k tokens"]);
 
-		// Token Breakdown and Cost Breakdown are separate split popovers (mutually exclusive with Context).
-		fireEvent.click(bezel.querySelector("[data-hud-tokens-trigger]")!);
-		const tokPopover = container.querySelector<HTMLElement>("[data-hud-token-popover]")!;
-		expect(tokPopover.getAttribute("data-open")).toBe("true");
-		expect(telemetryPopover.getAttribute("data-open")).toBe("false");
-		expect(container.querySelector("[data-hud-cost-popover]")?.getAttribute("data-open")).toBe("false");
-		expect(tokPopover.textContent).toContain("Token Breakdown");
-		expect(tokPopover.textContent).toContain("Cached Read");
-		expect(tokPopover.textContent).toContain("Cached Write");
-		expect(tokPopover.textContent).toContain("75% cached");
-		expect(tokPopover.textContent).toContain("82.6k tokens");
+		click(bezel, "[data-hud-cost-trigger]");
+		expectOpenState(container, [["[data-hud-cost-popover]", "true"], ["[data-hud-token-popover]", "false"], ["[data-hud-telemetry-popover]", "false"]]);
+		expectContains(txt(container, "[data-hud-cost-popover]"), ["Cost Breakdown", "Fast", "Cache Savings", "-$0.42", "Session Total"]);
 
-		fireEvent.click(bezel.querySelector("[data-hud-cost-trigger]")!);
-		const costPopover = container.querySelector<HTMLElement>("[data-hud-cost-popover]")!;
-		expect(costPopover.getAttribute("data-open")).toBe("true");
-		expect(tokPopover.getAttribute("data-open")).toBe("false");
-		expect(telemetryPopover.getAttribute("data-open")).toBe("false");
-		expect(costPopover.textContent).toContain("Cost Breakdown");
-		expect(costPopover.textContent).toContain("Fast");
-		expect(costPopover.textContent).toContain("Cache Savings");
-		expect(costPopover.textContent).toContain("-$0.42");
-		expect(costPopover.textContent).toContain("Session Total");
-
-		// Clicking Compact inside the Context card invokes onCompact and closes the popover.
+		// Compact inside Context card invokes onCompact and closes; compacting state disables button.
 		fireEvent.click(telemetryTrigger);
 		expect(telemetryPopover.getAttribute("data-open")).toBe("true");
-		const compactBtn = telemetryPopover.querySelector<HTMLButtonElement>("[data-hud-compact-btn]")!;
+		const compactBtn = q<HTMLButtonElement>(telemetryPopover, "[data-hud-compact-btn]");
 		expect(compactBtn.textContent).toContain("Compact");
 		expect(compactBtn.getAttribute("data-context-usage-meter")).toBe("");
 		fireEvent.click(compactBtn);
 		expect(onCompact).toHaveBeenCalledTimes(1);
 		expect(telemetryTrigger.getAttribute("aria-expanded")).toBe("false");
 
-		// Compacting state shows subtle tactile Compacting… feedback on both trigger and button.
-		rerender(
-			<ComposerDock
-				providers={PROVIDERS}
-				provider="anthropic"
-				modelId="claude-fable-5-2"
-				thinking="high"
-				serviceTier="fast"
-				telemetry={SAMPLE_TELEMETRY}
-				onCompact={onCompact}
-				compacting
-				onChangeServiceTier={onChangeServiceTier}
-				onSelectModel={() => {}}
-				onThinkingChange={() => {}}
-				onSubmit={() => {}}
-			/>,
-		);
-		expect(container.querySelector("[data-hud-telemetry-trigger]")?.textContent).toContain("Compacting…");
+		rerender(dockEl({ ...baseProps, compacting: true }));
+		expect(txt(container, "[data-hud-telemetry-trigger]")).toContain("Compacting…");
 		expect(container.querySelector("[data-hud-context-compacting]")).not.toBeNull();
-		expect(container.querySelector<HTMLButtonElement>("[data-hud-compact-btn]")?.disabled).toBe(true);
+		expect(q<HTMLButtonElement>(container, "[data-hud-compact-btn]").disabled).toBe(true);
 
-		// Open Live Turn Waterfall popover from Telemetry card and inspect turn on hover.
-		fireEvent.click(container.querySelector("[data-hud-telemetry-trigger]")!);
-		fireEvent.click(container.querySelector("[data-hud-wf-trigger]")!);
-		const wfPop = container.querySelector("[data-hud-waterfall-popover]")!;
+		// Waterfall -> hover turn -> Tool Stats (mutually exclusive) -> Escape closes.
+		click(container, "[data-hud-telemetry-trigger]");
+		click(container, "[data-hud-wf-trigger]");
+		const wfPop = q(container, "[data-hud-waterfall-popover]");
 		expect(wfPop).not.toBeNull();
-		expect(container.querySelector("[data-hud-telemetry-popover]")?.getAttribute("data-open")).toBe("false");
-		fireEvent.mouseEnter(wfPop.querySelector("[data-waterfall-row='t-2']")!);
-		expect(wfPop.querySelector("[data-waterfall-detail]")?.textContent).toContain("Turn #2");
-		expect(wfPop.querySelector("[data-waterfall-detail]")?.textContent).toContain("84 tok/s");
+		expect(attr(container, "[data-hud-telemetry-popover]", "data-open")).toBe("false");
+		fireEvent.mouseEnter(q(wfPop, "[data-waterfall-row='t-2']"));
+		expectContains(txt(wfPop, "[data-waterfall-detail]"), ["Turn #2", "84 tok/s"]);
 
-		// Opening Tool Stats closes Waterfall (mutually exclusive).
-		fireEvent.click(container.querySelector("[data-hud-tools-trigger]")!);
+		click(container, "[data-hud-tools-trigger]");
 		expect(container.querySelector("[data-hud-waterfall-popover]")).toBeNull();
-		const toolsPop = container.querySelector("[data-hud-tools-popover]")!;
+		const toolsPop = q(container, "[data-hud-tools-popover]");
 		expect(toolsPop).not.toBeNull();
-		expect(toolsPop.querySelector("[data-tool-wall-split]")?.textContent).toContain("Session Wall Time Split");
-		expect(toolsPop.querySelector("[data-tool-stat-row='Bash']")?.textContent).toContain("(1 err)");
-		expect(toolsPop.querySelector("[data-tool-hotspot='c-2']")?.textContent).toContain("Bash (err)");
+		expect(txt(toolsPop, "[data-tool-wall-split]")).toContain("Session Wall Time Split");
+		expect(txt(toolsPop, "[data-tool-stat-row='Bash']")).toContain("(1 err)");
+		expect(txt(toolsPop, "[data-tool-hotspot='c-2']")).toContain("Bash (err)");
 
-		// Escape closes open HUD popover cleanly.
-		fireEvent.keyDown(container.querySelector("[data-composer-dock]")!, { key: "Escape" });
+		fireEvent.keyDown(q(container, "[data-composer-dock]"), { key: "Escape" });
 		expect(container.querySelector("[data-hud-tools-popover]")).toBeNull();
 	});
 
 	it("opens Performance Waterfall, Context, Tools, Token, and Cost split cards on hover, switches seamlessly, pins on click, and suppresses hover while ModelPicker is open", () => {
 		vi.useFakeTimers();
+		const { container } = render(dockEl({ thinking: "high", serviceTier: "fast", telemetry: SAMPLE_TELEMETRY, onCompact: noop }));
+		const wfTrigger = q<HTMLButtonElement>(container, "[data-hud-wf-trigger]");
+		const costTrigger = q<HTMLButtonElement>(container, "[data-hud-cost-trigger]");
 
-		const { container } = render(
-			<ComposerDock
-				providers={PROVIDERS}
-				provider="anthropic"
-				modelId="claude-fable-5-2"
-				thinking="high"
-				serviceTier="fast"
-				telemetry={SAMPLE_TELEMETRY}
-				onCompact={() => {}}
-				onSelectModel={() => {}}
-				onThinkingChange={() => {}}
-				onSubmit={() => {}}
-			/>,
-		);
-
-		const wfTrigger = container.querySelector<HTMLButtonElement>("[data-hud-wf-trigger]")!;
-		const ctxTrigger = container.querySelector<HTMLButtonElement>("[data-hud-telemetry-trigger]")!;
-		const toolsTrigger = container.querySelector<HTMLButtonElement>("[data-hud-tools-trigger]")!;
-		const tokensTrigger = container.querySelector<HTMLButtonElement>("[data-hud-tokens-trigger]")!;
-		const costTrigger = container.querySelector<HTMLButtonElement>("[data-hud-cost-trigger]")!;
-
-		// 1. Hovering Performance opens Live Turn Waterfall after the hover-intent delay.
+		// Hover-intent opens Waterfall; gliding across siblings switches at 0ms.
 		fireEvent.mouseEnter(wfTrigger);
 		expect(container.querySelector("[data-hud-waterfall-popover]")).toBeNull();
-		act(() => {
-			vi.advanceTimersByTime(HUD_STRIP_HOVER_OPEN_DELAY_MS + 10);
-		});
+		advance(HUD_STRIP_HOVER_OPEN_DELAY_MS + 10);
 		expect(container.querySelector("[data-hud-waterfall-popover]")).not.toBeNull();
 
-		// 2. Gliding across sibling triggers while in hover-peek switches instantaneously (0ms) and stays mutually exclusive.
-		fireEvent.mouseEnter(ctxTrigger);
+		fireEvent.mouseEnter(q(container, "[data-hud-telemetry-trigger]"));
 		expect(container.querySelector("[data-hud-waterfall-popover]")).toBeNull();
-		expect(container.querySelector("[data-hud-telemetry-popover]")?.getAttribute("data-open")).toBe("true");
+		expect(attr(container, "[data-hud-telemetry-popover]", "data-open")).toBe("true");
 
-		fireEvent.mouseEnter(toolsTrigger);
-		expect(container.querySelector("[data-hud-telemetry-popover]")?.getAttribute("data-open")).toBe("false");
+		fireEvent.mouseEnter(q(container, "[data-hud-tools-trigger]"));
+		expect(attr(container, "[data-hud-telemetry-popover]", "data-open")).toBe("false");
 		expect(container.querySelector("[data-hud-tools-popover]")).not.toBeNull();
 
-		fireEvent.mouseEnter(tokensTrigger);
+		fireEvent.mouseEnter(q(container, "[data-hud-tokens-trigger]"));
 		expect(container.querySelector("[data-hud-tools-popover]")).toBeNull();
-		expect(container.querySelector("[data-hud-token-popover]")?.getAttribute("data-open")).toBe("true");
-		expect(container.querySelector("[data-hud-cost-popover]")?.getAttribute("data-open")).toBe("false");
+		expectOpenState(container, [["[data-hud-token-popover]", "true"], ["[data-hud-cost-popover]", "false"]]);
 
 		fireEvent.mouseEnter(costTrigger);
-		expect(container.querySelector("[data-hud-token-popover]")?.getAttribute("data-open")).toBe("false");
-		expect(container.querySelector("[data-hud-cost-popover]")?.getAttribute("data-open")).toBe("true");
+		expectOpenState(container, [["[data-hud-token-popover]", "false"], ["[data-hud-cost-popover]", "true"]]);
 
-		// 3. Moving pointer up into the Cost popover cancels close and keeps it open; leaving closes after grace delay.
+		// Entering popover cancels close; leaving closes after grace delay.
+		const costHost = q(container, "[data-hud-cost-popover]").parentElement!;
 		fireEvent.mouseLeave(costTrigger, { clientY: 100 });
-		fireEvent.mouseEnter(container.querySelector("[data-hud-cost-popover]")!.parentElement!);
-		act(() => {
-			vi.advanceTimersByTime(HUD_STRIP_LEAVE_CLOSE_DELAY_MS + 200);
-		});
-		expect(container.querySelector("[data-hud-cost-popover]")?.getAttribute("data-open")).toBe("true");
+		fireEvent.mouseEnter(costHost);
+		advance(HUD_STRIP_LEAVE_CLOSE_DELAY_MS + 200);
+		expect(attr(container, "[data-hud-cost-popover]", "data-open")).toBe("true");
+		fireEvent.mouseLeave(costHost, { clientY: 0 });
+		advance(HUD_STRIP_LEAVE_CLOSE_DELAY_MS + 20);
+		expect(attr(container, "[data-hud-cost-popover]", "data-open")).toBe("false");
 
-		fireEvent.mouseLeave(container.querySelector("[data-hud-cost-popover]")!.parentElement!, { clientY: 0 });
-		act(() => {
-			vi.advanceTimersByTime(HUD_STRIP_LEAVE_CLOSE_DELAY_MS + 20);
-		});
-		expect(container.querySelector("[data-hud-cost-popover]")?.getAttribute("data-open")).toBe("false");
-
-		// 4. Clicking a hover-opened trigger pins it (does NOT flash closed) and keeps it open after mouseLeave.
+		// Clicking hover-opened trigger pins it across mouseLeave; second click unpins.
 		fireEvent.mouseEnter(wfTrigger);
-		act(() => {
-			vi.advanceTimersByTime(HUD_STRIP_HOVER_OPEN_DELAY_MS + 10);
-		});
+		advance(HUD_STRIP_HOVER_OPEN_DELAY_MS + 10);
 		expect(container.querySelector("[data-hud-waterfall-popover]")).not.toBeNull();
 		fireEvent.click(wfTrigger);
 		fireEvent.mouseLeave(wfTrigger, { clientY: 500 });
-		act(() => {
-			vi.advanceTimersByTime(HUD_STRIP_LEAVE_CLOSE_DELAY_MS + 200);
-		});
+		advance(HUD_STRIP_LEAVE_CLOSE_DELAY_MS + 200);
 		expect(container.querySelector("[data-hud-waterfall-popover]")).not.toBeNull();
-		// Clicking again unpins and closes.
 		fireEvent.click(wfTrigger);
 		expect(container.querySelector("[data-hud-waterfall-popover]")).toBeNull();
 
-		// 5. While ModelPicker is open, hovering across the top telemetry strip is suppressed so upward travel never hijacks it.
-		fireEvent.click(container.querySelector("[data-model-picker-trigger]")!);
+		// Hover is suppressed while ModelPicker is open.
+		click(container, "[data-model-picker-trigger]");
 		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
 		fireEvent.mouseEnter(wfTrigger);
-		act(() => {
-			vi.advanceTimersByTime(HUD_STRIP_HOVER_OPEN_DELAY_MS + 100);
-		});
+		advance(HUD_STRIP_HOVER_OPEN_DELAY_MS + 100);
 		expect(container.querySelector("[data-hud-waterfall-popover]")).toBeNull();
 		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
 	});
@@ -383,270 +241,129 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		const semanticTelemetry: AgentTelemetrySnapshot = {
 			...SAMPLE_TELEMETRY,
 			contextBreakdown: {
-				system: 10_000,
-				cacheRead: 60_000,
-				input: 20_000,
-				thinking: 4_000,
-				output: 6_000,
-				window: 200_000,
-				systemPrompt: 3_600,
-				toolDefinitions: 6_400,
-				userMessages: 5_000,
-				assistantText: 9_000,
-				toolCalls: 4_000,
-				toolResults: 68_000,
+				system: 10_000, cacheRead: 60_000, input: 20_000, thinking: 4_000, output: 6_000, window: 200_000,
+				systemPrompt: 3_600, toolDefinitions: 6_400, userMessages: 5_000, assistantText: 9_000, toolCalls: 4_000, toolResults: 68_000,
 			},
 		};
-
-		const { container, rerender } = render(
-			<ComposerDock
-				providers={PROVIDERS}
-				provider="anthropic"
-				modelId="claude-fable-5-2"
-				thinking="high"
-				telemetry={semanticTelemetry}
-				onCompact={() => {}}
-				onSelectModel={() => {}}
-				onThinkingChange={() => {}}
-				onSubmit={() => {}}
-			/>,
-		);
-
-		fireEvent.click(container.querySelector("[data-hud-telemetry-trigger]")!);
-		const ctxCard = container.querySelector<HTMLElement>("[data-hud-context-breakdown]")!;
+		const { container, rerender } = render(dockEl({ thinking: "high", telemetry: semanticTelemetry, onCompact: noop }));
+		click(container, "[data-hud-telemetry-trigger]");
+		const ctxCard = q(container, "[data-hud-context-breakdown]");
 		expect(ctxCard.dataset.hudContextMode).toBe("semantic");
-		expect(ctxCard.textContent).toContain("System prompt");
-		expect(ctxCard.textContent).toContain("Tool definitions");
-		expect(ctxCard.textContent).toContain("User");
-		expect(ctxCard.textContent).toContain("Assistant");
-		expect(ctxCard.textContent).toContain("Tool calls");
-		expect(ctxCard.textContent).toContain("Tool results");
-		expect(ctxCard.textContent).toContain("Thinking");
-		expect(ctxCard.textContent).toContain("100.0k / 200k");
-		expect(ctxCard.textContent).toContain("100.0k free");
+		expectContains(ctxCard.textContent, [
+			"System prompt", "Tool definitions", "User", "Assistant", "Tool calls", "Tool results", "Thinking", "100.0k / 200k", "100.0k free",
+		]);
 
-		// Pure conversation with zero tool calls/results omits those empty rows cleanly.
-		rerender(
-			<ComposerDock
-				providers={PROVIDERS}
-				provider="anthropic"
-				modelId="claude-fable-5-2"
-				thinking="high"
-				telemetry={{
-					...SAMPLE_TELEMETRY,
-					contextBreakdown: {
-						system: 2_000,
-						cacheRead: 4_000,
-						input: 2_000,
-						thinking: 1_000,
-						output: 1_000,
-						window: 200_000,
-						systemPrompt: 2_000,
-						toolDefinitions: 0,
-						userMessages: 3_000,
-						assistantText: 4_000,
-						toolCalls: 0,
-						toolResults: 0,
-					},
-				}}
-				onCompact={() => {}}
-				onSelectModel={() => {}}
-				onThinkingChange={() => {}}
-				onSubmit={() => {}}
-			/>,
-		);
-		expect(ctxCard.querySelector("[data-hud-ctx-row='systemPrompt']")).not.toBeNull();
-		expect(ctxCard.querySelector("[data-hud-ctx-row='userMessages']")).not.toBeNull();
-		expect(ctxCard.querySelector("[data-hud-ctx-row='assistantText']")).not.toBeNull();
-		expect(ctxCard.querySelector("[data-hud-ctx-row='thinking']")).not.toBeNull();
-		expect(ctxCard.querySelector("[data-hud-ctx-row='toolDefinitions']")).toBeNull();
-		expect(ctxCard.querySelector("[data-hud-ctx-row='toolCalls']")).toBeNull();
-		expect(ctxCard.querySelector("[data-hud-ctx-row='toolResults']")).toBeNull();
+		rerender(dockEl({
+			thinking: "high", onCompact: noop,
+			telemetry: {
+				...SAMPLE_TELEMETRY,
+				contextBreakdown: {
+					system: 2_000, cacheRead: 4_000, input: 2_000, thinking: 1_000, output: 1_000, window: 200_000,
+					systemPrompt: 2_000, toolDefinitions: 0, userMessages: 3_000, assistantText: 4_000, toolCalls: 0, toolResults: 0,
+				},
+			},
+		}));
+		for (const k of ["systemPrompt", "userMessages", "assistantText", "thinking"]) expect(ctxCard.querySelector(`[data-hud-ctx-row='${k}']`)).not.toBeNull();
+		for (const k of ["toolDefinitions", "toolCalls", "toolResults"]) expect(ctxCard.querySelector(`[data-hud-ctx-row='${k}']`)).toBeNull();
 	});
 
 	it("cleans messy gateway model names like 'Grok 4.7 @ 500k', renders compact single-column picker for unmatched models, and expands benchmarks only for catalog-matched models", () => {
-		// Unit checks for smart model name splitting.
-		expect(cleanModelLabel("Grok 4.7 @ 500k", "gateway/grok-4.7-custom")).toEqual({
-			title: "Grok 4.7",
-			contextTag: "500k",
-			extractedContext: "500k",
-		});
-		expect(cleanModelLabel("Custom Model (200K)", "gateway/custom-200k")).toEqual({
-			title: "Custom Model",
-			contextTag: "200k",
-			extractedContext: "200k",
-		});
+		expect(cleanModelLabel("Grok 4.7 @ 500k", "gateway/grok-4.7-custom")).toEqual({ title: "Grok 4.7", contextTag: "500k", extractedContext: "500k" });
+		expect(cleanModelLabel("Custom Model (200K)", "gateway/custom-200k")).toEqual({ title: "Custom Model", contextTag: "200k", extractedContext: "200k" });
 
-		const messyProviders: HarnessModelProvider[] = [
-			{
-				providerId: "gateway",
-				name: "Custom Gateway",
-				configured: true,
-				models: [
-					{ id: "xai-custom-unmatched", name: "Grok 4.7 @ 500k", reasoning: false },
-					{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 },
-				],
-			},
-		];
+		const messyProviders: HarnessModelProvider[] = [{
+			providerId: "gateway", name: "Custom Gateway", configured: true,
+			models: [
+				{ id: "xai-custom-unmatched", name: "Grok 4.7 @ 500k", reasoning: false },
+				{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 },
+			],
+		}];
 
-		// 1. ComposerDock cleans "Grok 4.7 @ 500k" -> title "Grok 4.7" + quiet "500k" suffix, hides noisy "No thinking", hides default Standard pill.
-		const { container } = render(
-			<ComposerDock
-				providers={messyProviders}
-				provider="gateway"
-				modelId="xai-custom-unmatched"
-				serviceTier="standard"
-				onSelectModel={() => {}}
-				onThinkingChange={() => {}}
-				onSubmit={() => {}}
-			/>,
-		);
-
-		const trigger = container.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!;
+		const { container } = render(dockEl({ providers: messyProviders, provider: "gateway", modelId: "xai-custom-unmatched", serviceTier: "standard" }));
+		const trigger = q<HTMLButtonElement>(container, "[data-model-picker-trigger]");
 		expect(trigger.textContent).toContain("Grok 4.7");
 		expect(trigger.textContent).not.toContain("@ 500k");
-		expect(trigger.querySelector("[data-model-trigger-context]")?.textContent).toBe("500k");
-		// Non-reasoning model hides thinking button cleanly (no boxed "No thinking" text) and default Standard tier adds zero clutter.
+		expect(txt(trigger, "[data-model-trigger-context]")).toBe("500k");
 		expect(container.textContent).not.toContain("No thinking");
 		expect(container.querySelector("[data-hud-tier-pill]")).toBeNull();
 
-		// 2. Opening ModelPickerPopover on an unmatched custom model renders compact single-column with ZERO empty dashed chart void!
 		fireEvent.click(trigger);
-		const popover = container.querySelector<HTMLElement>("[data-model-picker-popover]")!;
+		const popover = q(container, "[data-model-picker-popover]");
 		expect(popover).not.toBeNull();
-		expect(popover.querySelector("[data-model-intelligence-panel]")?.getAttribute("data-picker-layout")).toBe("single");
+		expect(attr(popover, "[data-model-intelligence-panel]", "data-picker-layout")).toBe("single");
 		expect(popover.querySelector("[data-model-right-pane]")).toBeNull();
 		expect(popover.querySelector("[data-model-chart-unavailable]")).toBeNull();
 
-		const grokRow = popover.querySelector<HTMLElement>("[data-model-option='gateway/xai-custom-unmatched']")!;
+		const grokRow = q(popover, "[data-model-option='gateway/xai-custom-unmatched']");
 		expect(grokRow).not.toBeNull();
 		expect(grokRow.textContent).toContain("Grok 4.7");
 		expect(grokRow.textContent).not.toContain("@ 500k");
-		expect(grokRow.querySelector("[data-model-context]")?.textContent).toBe("500k");
+		expect(txt(grokRow, "[data-model-context]")).toBe("500k");
 
-		// 3. Standalone ModelPickerPopover on a catalog-matched model renders the progressive 2-pane Intelligence Card + toggle!
-		const matchedView = render(
-			<ModelPickerPopover
-				providers={messyProviders}
-				provider="gateway"
-				modelId="claude-fable-5-2"
-				onSelect={() => {}}
-			/>,
-		);
-		fireEvent.click(matchedView.container.querySelector("[data-model-picker-trigger]")!);
-		const matchedPopover = document.querySelector<HTMLElement>("[data-model-picker-popover][class*='menu-in']")!;
-		expect(matchedPopover.querySelector("[data-model-intelligence-panel]")?.getAttribute("data-picker-layout")).toBe("split");
+		// Catalog-matched model renders 2-pane Intelligence Card + toggleable Benchmarks pane.
+		const matchedView = render(<ModelPickerPopover providers={messyProviders} provider="gateway" modelId="claude-fable-5-2" onSelect={noop} />);
+		click(matchedView.container, "[data-model-picker-trigger]");
+		const matchedPopover = q(document, "[data-model-picker-popover][class*='menu-in']");
+		expect(attr(matchedPopover, "[data-model-intelligence-panel]", "data-picker-layout")).toBe("split");
 		expect(matchedPopover.querySelector("[data-model-right-pane]")).not.toBeNull();
 		expect(matchedPopover.querySelector("[data-model-chart-svg]")).not.toBeNull();
 
-		// Clicking Benchmarks toggle collapses cleanly to single-column and expands back on demand.
-		const benchToggle = matchedPopover.querySelector<HTMLButtonElement>("[data-model-benchmarks-toggle]")!;
+		const benchToggle = q<HTMLButtonElement>(matchedPopover, "[data-model-benchmarks-toggle]");
 		fireEvent.click(benchToggle);
-		expect(matchedPopover.querySelector("[data-model-intelligence-panel]")?.getAttribute("data-picker-layout")).toBe("single");
+		expect(attr(matchedPopover, "[data-model-intelligence-panel]", "data-picker-layout")).toBe("single");
 		expect(matchedPopover.querySelector("[data-model-right-pane]")).toBeNull();
 		fireEvent.click(benchToggle);
-		expect(matchedPopover.querySelector("[data-model-intelligence-panel]")?.getAttribute("data-picker-layout")).toBe("split");
+		expect(attr(matchedPopover, "[data-model-intelligence-panel]", "data-picker-layout")).toBe("split");
 		expect(matchedPopover.querySelector("[data-model-right-pane]")).not.toBeNull();
 	});
 
 	it("degrades gracefully on older nodes without telemetry (falls back to legacy contextUsage and clean placeholders)", () => {
 		const { container } = render(
-			<ComposerDock
-				providers={PROVIDERS}
-				provider="google"
-				modelId="gemini-4-neon"
-				contextUsage={{ tokens: 50_000, contextWindow: 200_000, percent: 25 }}
-				onSelectModel={() => {}}
-				onSubmit={() => {}}
-			/>,
+			<ComposerDock providers={PROVIDERS} provider="google" modelId="gemini-4-neon" contextUsage={{ tokens: 50_000, contextWindow: 200_000, percent: 25 }} onSelectModel={noop} onSubmit={noop} />,
 		);
-
-		// Integrated top strip renders legacy 25% with clean placeholders (no fake tok/s).
 		expect(container.querySelector("[data-hud-bezel]")).not.toBeNull();
-		expect(container.querySelector("[data-hud-ctx-pct]")?.textContent).toBe("25%");
-		expect(container.querySelector("[data-hud-tps]")?.textContent).toBe("—");
-		expect(container.querySelector("[data-hud-ttft]")?.textContent).toContain("—");
-		expect(container.querySelector("[data-hud-total-tokens]")?.textContent).toBe("—");
-		expect(container.querySelector("[data-hud-cost]")?.textContent).toBe("—");
-
-		// Opening Waterfall / Tool Stats without telemetry renders clean empty states.
-		fireEvent.click(container.querySelector("[data-hud-wf-trigger]")!);
+		for (const [sel, val] of [
+			["[data-hud-ctx-pct]", "25%"], ["[data-hud-tps]", "—"], ["[data-hud-total-tokens]", "—"], ["[data-hud-cost]", "—"],
+		] as const) expect(txt(container, sel)).toBe(val);
+		expect(txt(container, "[data-hud-ttft]")).toContain("—");
+		click(container, "[data-hud-wf-trigger]");
 		expect(container.querySelector("[data-waterfall-empty]")).not.toBeNull();
-		fireEvent.click(container.querySelector("[data-hud-tools-trigger]")!);
+		click(container, "[data-hud-tools-trigger]");
 		expect(container.querySelector("[data-tool-stats-empty]")).not.toBeNull();
 	});
 
 	it("supports hover-to-open (90ms), 450ms click-after-hover guard, 560ms upward travel grace, and 240ms leave auto-close", () => {
 		vi.useFakeTimers();
-
-		const { container } = render(
-			<ComposerDock
-				providers={PROVIDERS}
-				provider="anthropic"
-				modelId="claude-fable-5-2"
-				onSelectModel={() => {}}
-				onSubmit={() => {}}
-			/>,
-		);
-
-		const trigger = container.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!;
+		const { container } = render(<ComposerDock providers={PROVIDERS} provider="anthropic" modelId="claude-fable-5-2" onSelectModel={noop} onSubmit={noop} />);
+		const trigger = q<HTMLButtonElement>(container, "[data-model-picker-trigger]");
 		const triggerWrap = trigger.parentElement!;
-		vi.spyOn(triggerWrap, "getBoundingClientRect").mockReturnValue({
-			top: 500,
-			bottom: 528,
-			left: 40,
-			right: 260,
-			width: 220,
-			height: 28,
-			x: 40,
-			y: 500,
-			toJSON: () => {},
-		});
+		vi.spyOn(triggerWrap, "getBoundingClientRect").mockReturnValue({ top: 500, bottom: 528, left: 40, right: 260, width: 220, height: 28, x: 40, y: 500, toJSON: noop });
 
-		// Hover opens after 90ms intent delay.
 		fireEvent.mouseEnter(triggerWrap);
-		act(() => {
-			vi.advanceTimersByTime(HUD_HOVER_OPEN_DELAY_MS - 10);
-		});
+		advance(HUD_HOVER_OPEN_DELAY_MS - 10);
 		expect(container.querySelector("[data-model-picker-popover]")).toBeNull();
-		act(() => {
-			vi.advanceTimersByTime(20);
-		});
+		advance(20);
 		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
 
-		// Clicking trigger within 450ms click-after-hover guard does NOT accidentally close it!
-		act(() => {
-			vi.advanceTimersByTime(200);
-		});
+		// Within 450ms guard, click keeps popover open; upward leave grants 560ms grace; entering panel cancels close.
+		advance(200);
 		fireEvent.click(trigger);
 		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
-
-		// Leaving trigger upward gets generous 560ms travel grace; entering popover cancels close.
 		fireEvent.mouseLeave(triggerWrap, { clientY: 480 });
-		act(() => {
-			vi.advanceTimersByTime(HUD_UPWARD_TRAVEL_GRACE_MS - 60);
-		});
+		advance(HUD_UPWARD_TRAVEL_GRACE_MS - 60);
 		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
 
-		const panel = container.querySelector("[data-model-intelligence-panel]")!;
+		const panel = q(container, "[data-model-intelligence-panel]");
 		fireEvent.mouseEnter(panel);
-		act(() => {
-			vi.advanceTimersByTime(500);
-		});
+		advance(500);
 		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
-
-		// Leaving popover auto-closes after 240ms.
 		fireEvent.mouseLeave(panel);
-		act(() => {
-			vi.advanceTimersByTime(HUD_POPOVER_LEAVE_CLOSE_DELAY_MS + 10);
-		});
+		advance(HUD_POPOVER_LEAVE_CLOSE_DELAY_MS + 10);
 		expect(container.querySelector("[data-model-picker-popover]")).toBeNull();
 
-		// After >450ms post hover-open, clicking trigger toggles closed normally.
+		// Past 450ms guard, clicking trigger closes normally.
 		fireEvent.mouseEnter(triggerWrap);
-		act(() => {
-			vi.advanceTimersByTime(HUD_HOVER_OPEN_DELAY_MS + HUD_CLICK_AFTER_HOVER_GUARD_MS + 50);
-		});
+		advance(HUD_HOVER_OPEN_DELAY_MS + HUD_CLICK_AFTER_HOVER_GUARD_MS + 50);
 		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
 		fireEvent.click(trigger);
 		expect(container.querySelector("[data-model-picker-popover]")).toBeNull();
@@ -654,35 +371,21 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 
 	it("anchors the portaled ModelPickerPopover cleanly in compact mode and accepts clicks inside the portal without outside-mousedown dismissal", () => {
 		const onSelectModel = vi.fn();
-
-		const { container } = render(
-			<ComposerDock
-				compact
-				providers={PROVIDERS}
-				provider="anthropic"
-				modelId="claude-fable-5-2"
-				onSelectModel={onSelectModel}
-				onSubmit={() => {}}
-			/>,
-		);
-
-		const trigger = container.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!;
+		const { container } = render(<ComposerDock compact providers={PROVIDERS} provider="anthropic" modelId="claude-fable-5-2" onSelectModel={onSelectModel} onSubmit={noop} />);
+		const trigger = q<HTMLButtonElement>(container, "[data-model-picker-trigger]");
 		expect(trigger).not.toBeNull();
 
-		// Open in compact mode -> renders portaled popover outside the composer dock.
 		fireEvent.click(trigger);
-		const portalPopover = document.querySelector<HTMLElement>("[data-model-picker-popover]")!;
+		const portalPopover = q(document, "[data-model-picker-popover]");
 		expect(portalPopover).not.toBeNull();
 		expect(container.contains(portalPopover)).toBe(false);
 
-		// Firing mousedown + click inside the portaled popover must NOT close it prematurely!
-		const search = portalPopover.querySelector<HTMLInputElement>("[data-model-picker-search]")!;
+		const search = q<HTMLInputElement>(portalPopover, "[data-model-picker-search]");
 		fireEvent.mouseDown(search);
 		fireEvent.click(search);
 		expect(document.querySelector("[data-model-picker-popover]")).not.toBeNull();
 
-		// Clicking a model row inside the portaled popover selects it cleanly and closes.
-		const geminiRow = portalPopover.querySelector<HTMLElement>("[data-model-row='google/gemini-4-neon']")!;
+		const geminiRow = q(portalPopover, "[data-model-row='google/gemini-4-neon']");
 		fireEvent.mouseDown(geminiRow);
 		fireEvent.click(geminiRow);
 		expect(onSelectModel).toHaveBeenCalledWith("google", "gemini-4-neon");
@@ -693,73 +396,42 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pass-through", () => {
 	it("renders Chatrooms section above Subagents and Changes with unread badge, last sender/preview, and click handler", () => {
 		const onSelectChatroom = vi.fn();
-		const chatrooms: AgentChatroomSummary[] = SAMPLE_TELEMETRY.chatrooms!;
-
 		const { container } = render(
 			<FloatingHighlightsCard
-				open
-				onClose={() => {}}
-				modeLabel="Interactive"
-				runState="running"
-				chatrooms={chatrooms}
-				onSelectChatroom={onSelectChatroom}
+				open onClose={noop} modeLabel="Interactive" runState="running"
+				chatrooms={SAMPLE_TELEMETRY.chatrooms!} onSelectChatroom={onSelectChatroom}
 				subagentsTelemetry={{ agents: [{ id: "sub-1", name: "token-auditor", state: "done" }] }}
 				changedFiles={[{ path: "src/auth.ts", insertions: 28, deletions: 9 }]}
 			/>,
 		);
-
-		const card = container.querySelector<HTMLElement>("[data-floating-highlights]")!;
-		const headings = [...card.querySelectorAll("h3")].map((h) => h.textContent);
-		expect(headings).toEqual(["Chatrooms", "Subagents", "Changes"]);
-		for (const heading of card.querySelectorAll("h3")) {
-			expect(heading.className).not.toContain("uppercase");
-		}
+		const card = q(container, "[data-floating-highlights]");
+		const h3s = [...card.querySelectorAll("h3")];
+		expect(h3s.map((h) => h.textContent)).toEqual(["Chatrooms", "Subagents", "Changes"]);
+		for (const heading of h3s) expect(heading.className).not.toContain("uppercase");
 		expect(card.textContent).not.toContain("·");
 
-		const activeRoom = card.querySelector<HTMLButtonElement>("[data-highlights-chatroom='ws-auth']")!;
-		expect(activeRoom.textContent).toContain("#ws-auth");
-		expect(activeRoom.querySelector("[data-chatroom-unread='2']")?.textContent).toBe("2 new");
-		expect(activeRoom.querySelector("[data-chatroom-preview]")?.textContent).toContain("@node-worker: backoff patch green");
-		expect(activeRoom.textContent).toContain("3 agents, rep: you");
-
-		const peerRoom = card.querySelector<HTMLButtonElement>("[data-highlights-chatroom='proj-pika']")!;
-		expect(peerRoom.textContent).toContain("#proj-pika");
-		expect(peerRoom.textContent).toContain("2 peers");
+		const activeRoom = q<HTMLButtonElement>(card, "[data-highlights-chatroom='ws-auth']");
+		expectContains(activeRoom.textContent, ["#ws-auth", "3 agents, rep: you"]);
+		expect(txt(activeRoom, "[data-chatroom-unread='2']")).toBe("2 new");
+		expect(txt(activeRoom, "[data-chatroom-preview]")).toContain("@node-worker: backoff patch green");
+		expectContains(q(card, "[data-highlights-chatroom='proj-pika']").textContent, ["#proj-pika", "2 peers"]);
 
 		fireEvent.click(activeRoom);
 		expect(onSelectChatroom).toHaveBeenCalledWith("ws-auth");
 	});
 
 	it("separates UI-sans section headings from reading-font content rows, supports collapsing sections, and caps >4 items behind See all", () => {
-		const manyFiles = Array.from({ length: 6 }, (_, i) => ({
-			path: `src/file-${i + 1}.ts`,
-			insertions: 10 + i,
-			deletions: 2 + i,
-		}));
-
-		const { container } = render(
-			<FloatingHighlightsCard
-				open
-				onClose={() => {}}
-				modeLabel="Interactive"
-				runState="idle"
-				changedFiles={manyFiles}
-			/>,
-		);
-
-		const card = container.querySelector<HTMLElement>("[data-floating-highlights]")!;
-		const changesSection = card.querySelector<HTMLElement>('[data-highlights-section="changes"]')!;
-		const heading = changesSection.querySelector("h3")!;
-		expect(heading.className).toContain("font-sans");
+		const manyFiles = Array.from({ length: 6 }, (_, i) => ({ path: `src/file-${i + 1}.ts`, insertions: 10 + i, deletions: 2 + i }));
+		const { container } = render(<FloatingHighlightsCard open onClose={noop} modeLabel="Interactive" runState="idle" changedFiles={manyFiles} />);
+		const changesSection = q(q(container, "[data-floating-highlights]"), '[data-highlights-section="changes"]');
+		expect(q(changesSection, "h3").className).toContain("font-sans");
 		expect(changesSection.textContent).toContain("+75 -27");
 
-		// Capped to 4 preview rows by default, rendered in Google Sans (`font-reading`).
 		const initialRows = changesSection.querySelectorAll<HTMLButtonElement>("[data-highlights-file]");
 		expect(initialRows).toHaveLength(4);
 		expect(initialRows[0]?.innerHTML).toContain("font-reading");
 
-		// Clicking "See all" reveals all 6 files; clicking "Show less" collapses back to 4.
-		const seeAllBtn = changesSection.querySelector<HTMLButtonElement>('[data-highlights-see-all="changes"]')!;
+		const seeAllBtn = q<HTMLButtonElement>(changesSection, '[data-highlights-see-all="changes"]');
 		expect(seeAllBtn.textContent).toContain("See all (6)");
 		fireEvent.click(seeAllBtn);
 		expect(changesSection.querySelectorAll("[data-highlights-file]")).toHaveLength(6);
@@ -767,8 +439,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		fireEvent.click(seeAllBtn);
 		expect(changesSection.querySelectorAll("[data-highlights-file]")).toHaveLength(4);
 
-		// Clicking the section header collapses the section body while keeping the title & count pill visible.
-		const toggleBtn = changesSection.querySelector<HTMLButtonElement>('[data-highlights-toggle="changes"]')!;
+		const toggleBtn = q<HTMLButtonElement>(changesSection, '[data-highlights-toggle="changes"]');
 		expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
 		fireEvent.click(toggleBtn);
 		expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
@@ -777,96 +448,12 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 
 	it("threads optional telemetry, serviceTier, and chatrooms through WorkspaceView into ComposerDock and FloatingHighlightsCard", () => {
 		const onSelectChatroom = vi.fn();
-		const onChangeServiceTier = vi.fn();
-
-		let ws = createWorkspace("g1");
-		ws = addTab(ws, agentTab("ag-hud-1"));
-
-		const agentWithTelemetry = {
-			agentId: "ag-hud-1",
-			sessionId: "sess-1",
-			rootSessionId: "sess-1",
-			name: "HUD Agent",
-			cwd: "/home/me/pika",
-			runState: "idle",
-			archived: false,
-			pinned: false,
-			generation: 1,
-			leafId: null,
-			pendingRequests: [],
-			provider: "anthropic",
-			model: "claude-fable-5-2",
-			thinking: "high",
-			createdAt: 1_700_000_000_000,
-			serviceTier: "fast",
-			telemetry: SAMPLE_TELEMETRY,
-		} as unknown as AgentInfo;
-
-		const slots: TerminalSlots = {
-			attach: () => {},
-			resizeEnd: () => {},
-			command: () => false,
-			offersFit: () => false,
-		};
-		const actions: WorkspaceActions = {
-			activate: vi.fn(),
-			focusGroup: vi.fn(),
-			close: vi.fn(),
-			closeOthers: vi.fn(),
-			setPinned: vi.fn(),
-			move: vi.fn(),
-			split: vi.fn(),
-			setRatio: vi.fn(),
-			setPanes: vi.fn(),
-			focusPane: vi.fn(),
-			splitPane: vi.fn(),
-			closePane: vi.fn(),
-			newTerminal: vi.fn(),
-			promote: vi.fn(),
-			resizeEnd: vi.fn(),
-		};
-		const agentActions: AgentThreadActions = {
-			attach: vi.fn(),
-			detach: vi.fn(),
-			command: vi.fn(async () => {}),
-			respond: vi.fn(async () => {}),
-			stop: vi.fn(async () => {}),
-		};
-
-		const { container } = render(
-			<WorkspaceView
-				node="n1"
-				nodeName="mac"
-				home="/home/me"
-				ws={ws}
-				modelProviders={PROVIDERS}
-				highlightsOpen
-				onSelectChatroom={onSelectChatroom}
-				onChangeServiceTier={onChangeServiceTier}
-				terminals={new Map()}
-				agents={new Map([["ag-hud-1", agentWithTelemetry]])}
-				agentThreads={new Map()}
-				agentConnected
-				agentActions={agentActions}
-				editors={new EditorStore()}
-				editorSnapshot={{ tabs: [] }}
-				editorKeys={[]}
-				slots={slots}
-				theme="dark"
-				diffInline={false}
-				onDiffInline={() => {}}
-				actions={actions}
-				onLayout={() => {}}
-			/>,
-		);
-
-		// HUD bezel automatically lights up from AgentInfo.telemetry!
-		expect(container.querySelector("[data-hud-tps]")?.textContent).toBe("84");
-		expect(container.querySelector("[data-hud-total-tokens]")?.textContent).toBe("82.6k");
-		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
-
-		// Highlights panel automatically surfaces telemetry.chatrooms!
-		const roomBtn = container.querySelector<HTMLButtonElement>("[data-highlights-chatroom='ws-auth']")!;
+		const agent = hudAgent("ag-hud-1", { name: "HUD Agent", provider: "anthropic", model: "claude-fable-5-2", serviceTier: "fast", telemetry: SAMPLE_TELEMETRY });
+		const { container } = render(workspaceViewEl("ag-hud-1", agent, { highlightsOpen: true, onSelectChatroom, onChangeServiceTier: vi.fn() }));
+		expect(txt(container, "[data-hud-tps]")).toBe("84");
+		expect(txt(container, "[data-hud-total-tokens]")).toBe("82.6k");
+		expect(txt(container, "[data-hud-tier-pill]")).toContain("Fast");
+		const roomBtn = q<HTMLButtonElement>(container, "[data-highlights-chatroom='ws-auth']");
 		expect(roomBtn).not.toBeNull();
 		fireEvent.click(roomBtn);
 		expect(onSelectChatroom).toHaveBeenCalledWith("ws-auth");
@@ -874,100 +461,19 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 
 	it("does not let local optimistic serviceTier shadow subsequent remote/daemon agent.serviceTier updates", () => {
 		const onChangeServiceTier = vi.fn();
-
-		let ws = createWorkspace("g1");
-		ws = addTab(ws, agentTab("ag-tier-1"));
-
-		const makeAgent = (serviceTier: "standard" | "fast" | "flex") =>
-			({
-				agentId: "ag-tier-1",
-				sessionId: "sess-tier-1",
-				rootSessionId: "sess-tier-1",
-				name: "Tier Agent",
-				cwd: "/home/me/pika",
-				runState: "idle",
-				archived: false,
-				pinned: false,
-				generation: 1,
-				leafId: null,
-				pendingRequests: [],
-				provider: "openai",
-				model: "gpt-6.2-astra",
-				thinking: "high",
-				createdAt: 1_700_000_000_000,
-				serviceTier,
-			}) as unknown as AgentInfo;
-
-		const slots: TerminalSlots = {
-			attach: () => {},
-			resizeEnd: () => {},
-			command: () => false,
-			offersFit: () => false,
-		};
-		const actions: WorkspaceActions = {
-			activate: vi.fn(),
-			focusGroup: vi.fn(),
-			close: vi.fn(),
-			closeOthers: vi.fn(),
-			setPinned: vi.fn(),
-			move: vi.fn(),
-			split: vi.fn(),
-			setRatio: vi.fn(),
-			setPanes: vi.fn(),
-			focusPane: vi.fn(),
-			splitPane: vi.fn(),
-			closePane: vi.fn(),
-			newTerminal: vi.fn(),
-			promote: vi.fn(),
-			resizeEnd: vi.fn(),
-		};
-		const agentActions: AgentThreadActions = {
-			attach: vi.fn(),
-			detach: vi.fn(),
-			command: vi.fn(async () => {}),
-			respond: vi.fn(async () => {}),
-			stop: vi.fn(async () => {}),
-		};
-
-		const renderView = (serviceTier: "standard" | "fast" | "flex") => (
-			<WorkspaceView
-				node="n1"
-				nodeName="mac"
-				home="/home/me"
-				ws={ws}
-				modelProviders={PROVIDERS}
-				onChangeServiceTier={onChangeServiceTier}
-				terminals={new Map()}
-				agents={new Map([["ag-tier-1", makeAgent(serviceTier)]])}
-				agentThreads={new Map()}
-				agentConnected
-				agentActions={agentActions}
-				editors={new EditorStore()}
-				editorSnapshot={{ tabs: [] }}
-				editorKeys={[]}
-				slots={slots}
-				theme="dark"
-				diffInline={false}
-				onDiffInline={() => {}}
-				actions={actions}
-				onLayout={() => {}}
-			/>
-		);
+		const renderView = (serviceTier: "standard" | "fast" | "flex") =>
+			workspaceViewEl("ag-tier-1", hudAgent("ag-tier-1", { name: "Tier Agent", serviceTier }), { onChangeServiceTier });
 
 		const { container, rerender } = render(renderView("standard"));
-		// Calm default Standard tier stays clutter-free in the resting toolbar.
 		expect(container.querySelector("[data-hud-tier-pill]")).toBeNull();
-
-		// Open Model Picker and switch Standard -> Fast: delegates to ledger/parent handler without local shadowing.
-		fireEvent.click(container.querySelector("[data-model-picker-trigger]")!);
-		fireEvent.click(container.querySelector("[data-switch-tier='fast']")!);
+		click(container, "[data-model-picker-trigger]");
+		click(container, "[data-switch-tier='fast']");
 		expect(onChangeServiceTier).toHaveBeenCalledWith("ag-tier-1", "fast");
 
-		// Projected/remote daemon updates reflect immediately without local optimistic shadowing.
 		rerender(renderView("fast"));
-		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
+		expect(txt(container, "[data-hud-tier-pill]")).toContain("Fast");
 		rerender(renderView("flex"));
-		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Flex");
+		expect(txt(container, "[data-hud-tier-pill]")).toContain("Flex");
 		rerender(renderView("standard"));
 		expect(container.querySelector("[data-hud-tier-pill]")).toBeNull();
 	});
@@ -975,216 +481,64 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 	it("AgentThreadView respects HudTelemetryContext without shadowing with stale agent metadata", () => {
 		const onSelectChatroom = vi.fn();
 		const onChangeServiceTier = vi.fn();
-
-		const staleAgent: AgentInfo = {
-			agentId: "ag-ctx-1",
-			sessionId: "sess-ctx-1",
-			rootSessionId: "sess-ctx-1",
-			name: "Stale Agent",
-			cwd: "/home/me/pika",
-			runState: "idle",
-			archived: false,
-			pinned: false,
-			generation: 1,
-			leafId: null,
-			pendingRequests: [],
-			provider: "openai",
-			model: "gpt-6.2-astra",
-			thinking: "high",
-			createdAt: 1_700_000_000_000,
-			serviceTier: "standard",
-			telemetry: {
-				tokensPerSec: 12,
-				chatrooms: [{ room: "stale-room", unread: 0, peerCount: 1 }],
-			},
-		};
-
-		const liveTelemetry: AgentTelemetrySnapshot = {
-			...SAMPLE_TELEMETRY,
-			tokensPerSec: 118,
-		};
+		const staleAgent = hudAgent("ag-ctx-1", {
+			name: "Stale Agent", serviceTier: "standard",
+			telemetry: { tokensPerSec: 12, chatrooms: [{ room: "stale-room", unread: 0, peerCount: 1 }] },
+		});
 		const liveChatrooms: AgentChatroomSummary[] = [{ room: "live-ctx-room", unread: 3, peerCount: 4 }];
 
 		const { container } = render(
-			<HudTelemetryContext.Provider
-				value={{
-					telemetry: liveTelemetry,
-					serviceTier: "flex",
-					onChangeServiceTier,
-					chatrooms: liveChatrooms,
-					onSelectChatroom,
-				}}
-			>
+			<HudTelemetryContext.Provider value={{ telemetry: { ...SAMPLE_TELEMETRY, tokensPerSec: 118 }, serviceTier: "flex", onChangeServiceTier, chatrooms: liveChatrooms, onSelectChatroom }}>
 				<AgentThreadView
-					node="n1"
-					nodeName="mac"
-					home="/home/me"
-					agent={staleAgent}
-					connected
-					providers={PROVIDERS}
-					highlightsOpen
-					onAttach={() => {}}
-					onDetach={() => {}}
-					onCommand={async () => {}}
-					onRespond={async () => {}}
-					onStop={async () => {}}
+					node="n1" nodeName="mac" home={DEFAULT_HOME} agent={staleAgent} connected providers={PROVIDERS} highlightsOpen
+					onAttach={noop} onDetach={noop} onCommand={asyncNoop} onRespond={asyncNoop} onStop={asyncNoop}
 				/>
 			</HudTelemetryContext.Provider>,
 		);
 
-		// Context telemetry, serviceTier, and chatrooms must win over stale `agent` metadata.
-		expect(container.querySelector("[data-hud-tps]")?.textContent).toBe("118");
-		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Flex");
+		expect(txt(container, "[data-hud-tps]")).toBe("118");
+		expect(txt(container, "[data-hud-tier-pill]")).toContain("Flex");
 		expect(container.querySelector("[data-highlights-chatroom='stale-room']")).toBeNull();
-
-		const roomBtn = container.querySelector<HTMLButtonElement>("[data-highlights-chatroom='live-ctx-room']")!;
+		const roomBtn = q<HTMLButtonElement>(container, "[data-highlights-chatroom='live-ctx-room']");
 		expect(roomBtn).not.toBeNull();
 		fireEvent.click(roomBtn);
 		expect(onSelectChatroom).toHaveBeenCalledWith("live-ctx-room");
-
-		fireEvent.click(container.querySelector("[data-model-picker-trigger]")!);
-		fireEvent.click(container.querySelector("[data-switch-tier='fast']")!);
+		click(container, "[data-model-picker-trigger]");
+		click(container, "[data-switch-tier='fast']");
 		expect(onChangeServiceTier).toHaveBeenCalledWith("fast");
 	});
 
 	it("WorkspaceView passes live thread telemetry, view chatrooms, callbacks, and rolls back optimistic serviceTier on RPC rejection without shadowing", async () => {
 		const onSelectChatroom = vi.fn();
 		const onError = vi.fn();
-		let rejectTierChange: ((err: Error) => void) | undefined;
-		const onChangeServiceTier = vi.fn(
-			() =>
-				new Promise<void>((_resolve, reject) => {
-					rejectTierChange = reject;
-				}),
-		);
-
-		let ws = createWorkspace("g1");
-		ws = addTab(ws, agentTab("ag-shadow-1"));
-
-		const staleAgent: AgentInfo = {
-			agentId: "ag-shadow-1",
-			sessionId: "sess-shadow-1",
-			rootSessionId: "sess-shadow-1",
-			name: "Shadow Guard Agent",
-			cwd: "/home/me/pika",
-			runState: "idle",
-			archived: false,
-			pinned: false,
-			generation: 1,
-			leafId: null,
-			pendingRequests: [],
-			provider: "openai",
-			model: "gpt-6.2-astra",
-			thinking: "high",
-			createdAt: 1_700_000_000_000,
-			serviceTier: "standard",
-			telemetry: {
-				tokensPerSec: 14,
-				chatrooms: [{ room: "stale-agent-room", unread: 0, peerCount: 1 }],
-			},
-		};
-
-		const liveThread = {
-			agentId: "ag-shadow-1",
-			attached: true,
-			generation: 1,
-			sessionId: "sess-shadow-1",
-			leafId: null,
-			entries: [],
-			hasMoreBefore: false,
-			resync: false,
-			runState: "idle",
-			streamingMessages: [],
-			bashExecutions: [],
-			herderRuns: {},
-			processes: [],
-			loadedEntries: {},
-			notices: [],
-			telemetry: {
-				...SAMPLE_TELEMETRY,
-				tokensPerSec: 96,
-			},
-		} as unknown as AgentThreadState;
-
-		const liveViewChatrooms: AgentChatroomSummary[] = [{ room: "live-ws-room", unread: 5, peerCount: 6 }];
-
-		const slots: TerminalSlots = {
-			attach: () => {},
-			resizeEnd: () => {},
-			command: () => false,
-			offersFit: () => false,
-		};
-		const actions: WorkspaceActions = {
-			activate: vi.fn(),
-			focusGroup: vi.fn(),
-			close: vi.fn(),
-			closeOthers: vi.fn(),
-			setPinned: vi.fn(),
-			move: vi.fn(),
-			split: vi.fn(),
-			setRatio: vi.fn(),
-			setPanes: vi.fn(),
-			focusPane: vi.fn(),
-			splitPane: vi.fn(),
-			closePane: vi.fn(),
-			newTerminal: vi.fn(),
-			promote: vi.fn(),
-			resizeEnd: vi.fn(),
-		};
-		const agentActions: AgentThreadActions = {
-			attach: vi.fn(),
-			detach: vi.fn(),
-			command: vi.fn(async () => {}),
-			respond: vi.fn(async () => {}),
-			stop: vi.fn(async () => {}),
-			onError,
-		};
+		const tierDeferred = createDeferred<void>();
+		const onChangeServiceTier = vi.fn(() => tierDeferred.promise);
+		const staleAgent = hudAgent("ag-shadow-1", {
+			name: "Shadow Guard Agent", serviceTier: "standard",
+			telemetry: { tokensPerSec: 14, chatrooms: [{ room: "stale-agent-room", unread: 0, peerCount: 1 }] },
+		});
+		const liveThread = Object.assign(makeThread({ agentId: "ag-shadow-1" }), { telemetry: { ...SAMPLE_TELEMETRY, tokensPerSec: 96 } });
 
 		const { container } = render(
-			<WorkspaceView
-				node="n1"
-				nodeName="mac"
-				home="/home/me"
-				ws={ws}
-				modelProviders={PROVIDERS}
-				highlightsOpen
-				chatrooms={liveViewChatrooms}
-				onSelectChatroom={onSelectChatroom}
-				onChangeServiceTier={onChangeServiceTier}
-				terminals={new Map()}
-				agents={new Map([["ag-shadow-1", staleAgent]])}
-				agentThreads={new Map([["ag-shadow-1", liveThread]])}
-				agentConnected
-				agentActions={agentActions}
-				editors={new EditorStore()}
-				editorSnapshot={{ tabs: [] }}
-				editorKeys={[]}
-				slots={slots}
-				theme="dark"
-				diffInline={false}
-				onDiffInline={() => {}}
-				actions={actions}
-				onLayout={() => {}}
-			/>,
+			workspaceViewEl("ag-shadow-1", staleAgent, {
+				highlightsOpen: true, chatrooms: [{ room: "live-ws-room", unread: 5, peerCount: 6 }],
+				onSelectChatroom, onChangeServiceTier, onError, agentThreads: new Map([["ag-shadow-1", liveThread]]),
+			}),
 		);
 
-		// Live thread.telemetry and view.chatrooms must NOT be shadowed by stale agent.telemetry.
-		expect(container.querySelector("[data-hud-tps]")?.textContent).toBe("96");
+		expect(txt(container, "[data-hud-tps]")).toBe("96");
 		expect(container.querySelector("[data-highlights-chatroom='stale-agent-room']")).toBeNull();
-		const roomBtn = container.querySelector<HTMLButtonElement>("[data-highlights-chatroom='live-ws-room']")!;
+		const roomBtn = q<HTMLButtonElement>(container, "[data-highlights-chatroom='live-ws-room']");
 		expect(roomBtn).not.toBeNull();
 		fireEvent.click(roomBtn);
 		expect(onSelectChatroom).toHaveBeenCalledWith("live-ws-room");
 
-		// Service tier changes delegate to parent/ledger and surface RPC rejections via onError without stale local shadow state.
 		expect(container.querySelector("[data-hud-tier-pill]")).toBeNull();
-		fireEvent.click(container.querySelector("[data-model-picker-trigger]")!);
-		fireEvent.click(container.querySelector("[data-switch-tier='fast']")!);
+		click(container, "[data-model-picker-trigger]");
+		click(container, "[data-switch-tier='fast']");
 		expect(onChangeServiceTier).toHaveBeenCalledWith("ag-shadow-1", "fast");
 
-		act(() => {
-			rejectTierChange?.(new Error("RPC rejected"));
-		});
+		act(() => { tierDeferred.reject(new Error("RPC rejected")); });
 		await waitFor(() => {
 			expect(onError).toHaveBeenCalledTimes(1);
 			expect(container.querySelector("[data-hud-tier-pill]")).toBeNull();

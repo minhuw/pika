@@ -7,41 +7,40 @@ import { VisitorOriginsSection } from "../src/components/VisitorOrigins";
 import { PikaApi, type VisitorOrigins } from "../src/lib/api";
 import { renderApp, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
+import { jsonResponse } from "./support/workspace";
 
-const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json" } });
-const data: VisitorOrigins = { mode: "direct", days: 30, views: 9, dailyVisitors: 6, daily: [], countries: [{ country: "US", views: 5, dailyVisitors: 3 }, { country: null, views: 4, dailyVisitors: 3 }], projects: [{ project: "pika", views: 4, dailyVisitors: 2 }] };
-
+const data: VisitorOrigins = {
+	mode: "direct", days: 30, views: 9, dailyVisitors: 6, daily: [],
+	countries: [{ country: "US", views: 5, dailyVisitors: 3 }, { country: null, views: 4, dailyVisitors: 3 }],
+	projects: [{ project: "pika", views: 4, dailyVisitors: 2 }],
+};
+const paths = ["/public?project=pika", "/public?project=pika&view=grid", "/public?project=other", "/public/s/a%2Eb", "/public/s/a%2Eb?view=transcript", "/public/search?q=foo", "/public", "/public/s/%ZZ", "/public/s/%00", "/public/s/a%2Fb"];
 function Tracker({ api, guest = false }: { api: PikaApi; guest?: boolean }) {
-	const location = useLocation();
-	useVisitorView(api, location, guest);
-	return <nav>{["/public?project=pika", "/public?project=pika&view=grid", "/public?project=other", "/public/s/a%2Eb", "/public/s/a%2Eb?view=transcript", "/public/search?q=foo", "/public", "/public/s/%ZZ", "/public/s/%00", "/public/s/a%2Fb"].map((path) => <Link key={path} to={path}>{path}</Link>)}</nav>;
+	useVisitorView(api, useLocation(), guest);
+	return <nav>{paths.map((p) => <Link key={p} to={p}>{p}</Link>)}</nav>;
 }
+const publicFetch = (source: ReturnType<typeof createFakeServer>, calls?: { url: string; init?: RequestInit }[]): typeof fetch => async (input, init) => {
+	const url = String(input);
+	calls?.push({ url, init });
+	return url === "/api/public/v1/visitor-view" ? new Response(null, { status: 204 }) : source.fetch(url.replace("/api/public/v1/", "/api/v1/"), init);
+};
+const renderOrigins = (body: unknown, status = 200) => renderWithApi(<VisitorOriginsSection />, async () => jsonResponse(body, status));
 
 describe("public visitor tracking", () => {
 	it("sends a gallery view from the real public layout without fetching owner analytics", async () => {
-		const source = createFakeServer({});
 		const calls: { url: string; init?: RequestInit }[] = [];
-		renderApp("/public?project=pika", async (input, init) => {
-			const url = String(input);
-			calls.push({ url, init });
-			if (url === "/api/public/v1/visitor-view") return new Response(null, { status: 204 });
-			return source.fetch(url.replace("/api/public/v1/", "/api/v1/"), init);
-		});
-		await waitFor(() => expect(calls.some((call) => call.url === "/api/public/v1/visitor-view")).toBe(true));
-		expect(JSON.parse(String(calls.find((call) => call.url.endsWith("visitor-view"))?.init?.body))).toEqual({ page: "gallery", project: "pika" });
-		expect(calls.some((call) => call.url.includes("visitor-origins"))).toBe(false);
+		renderApp("/public?project=pika", publicFetch(createFakeServer({}), calls));
+		await waitFor(() => expect(calls.some((c) => c.url === "/api/public/v1/visitor-view")).toBe(true));
+		expect([JSON.parse(String(calls.find((c) => c.url.endsWith("visitor-view"))?.init?.body)), calls.some((c) => c.url.includes("visitor-origins"))]).toEqual([{ page: "gallery", project: "pika" }, false]);
 	});
 	it("tracks meaningful navigation once under strict effects, with anonymous base-aware requests and harmless failures", async () => {
 		const calls: { url: string; init?: RequestInit }[] = [];
 		const api = new PikaApi("/pika", async (input, init) => { calls.push({ url: String(input), init }); throw new Error("offline"); }).forPublic();
 		render(<StrictMode><MemoryRouter initialEntries={["/public"]}><Tracker api={api} /></MemoryRouter></StrictMode>);
-		const click = (path: string) => fireEvent.click(screen.getByRole("link", { name: path }));
-		click("/public?project=pika"); click("/public?project=pika&view=grid"); click("/public?project=other");
-		click("/public/s/a%2Eb"); click("/public/s/a%2Eb?view=transcript"); click("/public/search?q=foo"); click("/public");
-		click("/public/s/%ZZ"); click("/public/s/%00"); click("/public/s/a%2Fb");
+		for (const p of paths) fireEvent.click(screen.getByRole("link", { name: p }));
 		await waitFor(() => expect(calls).toHaveLength(6));
-		expect(calls.map((call) => JSON.parse(String(call.init?.body)))).toEqual([{ page: "gallery" }, { page: "gallery", project: "pika" }, { page: "gallery", project: "other" }, { page: "session", sessionId: "a.b" }, { page: "gallery" }, { page: "session", sessionId: "a/b" }]);
-		expect(calls.every((call) => call.url === "/pika/api/public/v1/visitor-view" && call.init?.credentials === "omit" && call.init?.method === "POST")).toBe(true);
+		expect([calls.map((c) => JSON.parse(String(c.init?.body))), calls.every((c) => c.url === "/pika/api/public/v1/visitor-view" && c.init?.credentials === "omit" && c.init?.method === "POST")])
+			.toEqual([[{ page: "gallery" }, { page: "gallery", project: "pika" }, { page: "gallery", project: "other" }, { page: "session", sessionId: "a.b" }, { page: "gallery" }, { page: "session", sessionId: "a/b" }], true]);
 	});
 	it("excludes the marked owner guest view", () => {
 		const calls: string[] = [];
@@ -55,56 +54,35 @@ describe("public visitor tracking", () => {
 describe("visitor origins dashboard", () => {
 	it("shows accurate totals, country and project breakdowns, and 30 UTC dates using the owner API", async () => {
 		const calls: { url: string; init?: RequestInit }[] = [];
-		const dates = Array.from({ length: 30 }, (_, index) => `2024-01-${String(index + 1).padStart(2, "0")}`);
-		renderWithApi(<VisitorOriginsSection />, async (input, init) => { calls.push({ url: String(input), init }); return json({ ...data, daily: dates.map((date, index) => ({ date, views: index === 29 ? 7 : 0, dailyVisitors: 0 })) }); });
+		const daily = Array.from({ length: 30 }, (_, i) => ({ date: `2024-01-${String(i + 1).padStart(2, "0")}`, views: i === 29 ? 7 : 0, dailyVisitors: 0 }));
+		renderWithApi(<VisitorOriginsSection />, async (input, init) => { calls.push({ url: String(input), init }); return jsonResponse({ ...data, daily }); });
 		expect(await screen.findByText("United States")).toBeTruthy();
-		expect(screen.getByText("Unknown")).toBeTruthy();
-		expect(screen.getByText("pika")).toBeTruthy();
-		expect(screen.getByText("Total views").nextElementSibling?.textContent).toBe("9");
-		expect(screen.getByText("Sum of daily estimated visitors", { selector: "dt" }).nextElementSibling?.textContent).toBe("6");
-		expect(screen.getByText(/not unique people over 30 days/)).toBeTruthy();
 		fireEvent.click(screen.getByText(/Daily views ·/));
-		// The daily table is the third table and contains the full UTC window.
 		const rows = within(screen.getAllByRole("table")[2]!).getAllByRole("row");
-		expect(rows).toHaveLength(31);
-		expect(within(rows[30]!).getByText("2024-01-30")).toBeTruthy();
-		expect(within(rows[30]!).getByText("7")).toBeTruthy();
-		expect(calls[0]?.url).toBe("/api/v1/visitor-origins");
-		expect(calls[0]?.init?.credentials).toBe("same-origin");
+		expect([
+			...["Unknown", "pika", /not unique people over 30 days/].map((t) => Boolean(screen.getByText(t))),
+			screen.getByText("Total views").nextElementSibling?.textContent,
+			screen.getByText("Sum of daily estimated visitors", { selector: "dt" }).nextElementSibling?.textContent,
+			rows.length, Boolean(within(rows[30]!).getByText("2024-01-30")), Boolean(within(rows[30]!).getByText("7")), calls[0]?.url, calls[0]?.init?.credentials,
+		]).toEqual([true, true, true, "9", "6", 31, true, true, "/api/v1/visitor-origins", "same-origin"]);
 	});
 	it("explains disabled analytics without showing results", async () => {
-		renderWithApi(<VisitorOriginsSection />, async () => json({ ...data, mode: "off" }));
-		expect(await screen.findByText(/Visitor analytics is off/)).toBeTruthy();
-		expect(screen.getByText("PIKA_TRUST_PROXY=1")).toBeTruthy();
-		expect(screen.getByText(/Remove the server option or environment variable/)).toBeTruthy();
-		expect(screen.queryByText("Total views")).toBeNull();
+		renderOrigins({ ...data, mode: "off" });
+		expect([Boolean(await screen.findByText(/Visitor analytics is off/)), Boolean(screen.getByText("PIKA_TRUST_PROXY=1")), Boolean(screen.getByText(/Remove the server option or environment variable/)), screen.queryByText("Total views")]).toEqual([true, true, true, null]);
 	});
 	it("shows empty and error states", async () => {
-		const result = renderWithApi(<VisitorOriginsSection />, async () => json({ ...data, views: 0, dailyVisitors: 0, countries: [], projects: [] }));
-		expect(await screen.findByText("No views yet")).toBeTruthy();
-		expect(screen.getAllByText("No data yet.")).toHaveLength(2);
+		const result = renderOrigins({ ...data, views: 0, dailyVisitors: 0, countries: [], projects: [] });
+		expect([Boolean(await screen.findByText("No views yet")), screen.getAllByText("No data yet.").length]).toEqual([true, 2]);
 		result.unmount();
-		renderWithApi(<VisitorOriginsSection />, async () => json({ error: "unavailable" }, 500));
-		expect(await screen.findByText("unavailable")).toBeTruthy();
-		expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+		renderOrigins({ error: "unavailable" }, 500);
+		expect([Boolean(await screen.findByText("unavailable")), Boolean(screen.getByRole("button", { name: "Try again" }))]).toEqual([true, true]);
 	});
-
 	it("mounts as the owner-only Visitors tab inside Statistics and stays hidden in public view", async () => {
 		const source = createFakeServer({ password: "secret", authenticated: true });
-		const ownerFetch: typeof fetch = async (input, init) => {
-			if (String(input) === "/api/v1/visitor-origins") return json(data);
-			return source.fetch(input, init);
-		};
-		const ownerView = renderApp("/statistics?view=visitors", ownerFetch);
-		expect(await screen.findByRole("button", { name: "Visitors" })).toBeTruthy();
-		expect(await screen.findByText("United States")).toBeTruthy();
+		const ownerView = renderApp("/statistics?view=visitors", (input, init) => String(input) === "/api/v1/visitor-origins" ? Promise.resolve(jsonResponse(data)) : source.fetch(input, init));
+		expect([Boolean(await screen.findByRole("button", { name: "Visitors" })), Boolean(await screen.findByText("United States"))]).toEqual([true, true]);
 		ownerView.unmount();
-
-		renderApp("/public/statistics", async (input, init) => {
-			const url = String(input);
-			if (url === "/api/public/v1/visitor-view") return new Response(null, { status: 204 });
-			return source.fetch(url.replace("/api/public/v1/", "/api/v1/"), init);
-		});
+		renderApp("/public/statistics", publicFetch(source));
 		await waitFor(() => expect(screen.getByRole("heading", { name: "Statistics", level: 1 })).toBeTruthy());
 		expect(screen.queryByRole("button", { name: "Visitors" })).toBeNull();
 	});

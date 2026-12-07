@@ -1,27 +1,18 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { ComponentProps } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PikaDesktopBridge } from "../src/lib/desktop";
 import type { NodeSummary } from "../src/lib/types";
 import { CloneCheckoutDialog, repoNameFromUrl } from "../src/nodes/CloneCheckoutDialog";
 import { AddCheckoutDialog } from "../src/nodes/chrome/RailDialogs";
-import {
-	buildQuickRoots,
-	extractLocalNodeIdentity,
-	isLocalDesktopNode,
-	loadRecentFolders,
-	makeNativeDirectoryPicker,
-	makeNodeListFolders,
-	RECENT_FOLDERS_STORAGE_KEY,
-	saveRecentFolder,
-} from "../src/nodes/chrome/folderPickerWiring";
-import { NodesClient, type NodeView } from "../src/nodes/client";
-import type { Body, ClientMessage, NodeMessage } from "../src/nodes/contract";
+import { buildQuickRoots, extractLocalNodeIdentity, isLocalDesktopNode, loadRecentFolders, makeNativeDirectoryPicker, makeNodeListFolders, RECENT_FOLDERS_STORAGE_KEY, saveRecentFolder } from "../src/nodes/chrome/folderPickerWiring";
+import { NodesClient } from "../src/nodes/client";
+import type { Body } from "../src/nodes/contract";
 import type { NodeFiles } from "../src/nodes/files";
 import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
 import { NodesClientFactory, WorkspaceRuntimeProvider } from "../src/nodes/runtime";
 import type { WebSocketLike } from "../src/nodes/socket";
 import { AgentSpawnDialog } from "../src/nodes/workspace/AgentSpawnDialog";
-import { AgentRail, useInbox, type RailOps } from "../src/nodes/workspace/AgentRail";
 import { DraftThreadView } from "../src/nodes/workspace/DraftThreadView";
 import { nodeMenu, sidebarBackgroundMenu } from "../src/nodes/workspace/rail-menus";
 import { NodesPage } from "../src/pages/Devices";
@@ -29,145 +20,90 @@ import { folderCheckout, gitCheckout, rail } from "./support/checkouts";
 import { FakeNode, nodeCrypto, settle } from "./support/fakeNode";
 import { renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
+import { DEFAULT_HOME as HOME, makeNodeView, reply, replyError, wireFakeNodeRpc } from "./support/workspace";
+import { makeRailOps, RailHarness } from "./support/workspaceMount";
 
-const HOME = "/home/me";
+const noop = () => {};
+const asyncNoop = async () => {};
+const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel)!;
+const click = (sel: string, root?: ParentNode) => fireEvent.click(q(sel, root));
+const typeIn = (el: Element, value: string) => fireEvent.change(el, { target: { value } });
+const waitForEl = <T extends Element = HTMLElement>(sel: string, label = sel) =>
+	waitFor(() => {
+		const el = document.querySelector<T>(sel);
+		if (!el) throw new Error(`${label} missing`);
+		return el;
+	});
+const openDraftBrowsePicker = async () => {
+	click("[data-draft-worktree-picker]");
+	fireEvent.click(await waitForEl("[data-draft-browse-folder-option]"));
+	return waitForEl("[data-dialog='folder-picker']", "picker");
+};
 
-beforeAll(() => {
-	vi.stubGlobal("crypto", nodeCrypto);
-	Element.prototype.scrollIntoView = () => {};
-});
+beforeAll(() => { vi.stubGlobal("crypto", nodeCrypto); Element.prototype.scrollIntoView = noop; });
+beforeEach(() => { localStorage.clear(); delete window.electronAPI; });
+afterEach(() => { localStorage.clear(); delete window.electronAPI; vi.restoreAllMocks(); });
 
-beforeEach(() => {
-	localStorage.clear();
-	delete window.electronAPI;
-});
-
-afterEach(() => {
-	localStorage.clear();
-	delete window.electronAPI;
-	vi.restoreAllMocks();
-});
-
-function makeNodeView(overrides: {
-	id?: string;
-	name?: string;
-	host?: string;
-	publicKey?: string;
-	readyFp?: string;
-	pinFp?: string;
-}): Pick<NodeView, "info" | "link" | "pin"> {
-	return {
-		info: {
-			id: overrides.id ?? "n1",
-			name: overrides.name ?? "mac",
-			host: overrides.host ?? "mac.local",
-			online: true,
-			...(overrides.publicKey ? { publicKey: overrides.publicKey } : {}),
-		},
-		link: overrides.readyFp
-			? {
-					kind: "ready",
-					nodeFingerprint: overrides.readyFp,
-					welcome: { home: HOME, capabilities: [], version: "0.4.0" } as never,
-				}
-			: { kind: "idle" },
-		...(overrides.pinFp
-			? { pin: { node: overrides.id ?? "n1", fingerprint: overrides.pinFp, publicKey: "pk", name: "mac", pinnedAt: 1 } }
-			: {}),
-	};
-}
+const renderClone = (props: Partial<ComponentProps<typeof CloneCheckoutDialog>> = {}) =>
+	render(<CloneCheckoutDialog nodeName="mac" home={HOME} onClone={asyncNoop} onCreate={asyncNoop} onCancel={noop} {...props} />);
+const renderDraft = (props: Partial<ComponentProps<typeof DraftThreadView>> = {}) =>
+	render(<DraftThreadView nodeId="node-mac" nodeName="macbook" home={HOME} checkouts={[]} onSubmitDraft={asyncNoop} {...props} />);
+const renderSpawn = (props: Partial<ComponentProps<typeof AgentSpawnDialog>> = {}) =>
+	render(<AgentSpawnDialog nodeName="mac" defaultCwd={`${HOME}/repo`} home={HOME} onSpawn={asyncNoop} onCancel={noop} {...props} />);
 
 describe("folderPickerWiring helpers", () => {
 	it("verifies local Desktop node cryptographically by fingerprint or publicKey and never by hostname", async () => {
 		const pickDirectory = vi.fn(async () => ({ canceled: false, path: "/home/me/code" }));
 		const bridge = { platform: "darwin", pickDirectory } as unknown as PikaDesktopBridge;
-		const localIdentity = extractLocalNodeIdentity({
-			nodeFingerprint: "AA".repeat(32),
-			nodePublicKey: "pk-local-1",
-		});
-
+		const localIdentity = extractLocalNodeIdentity({ nodeFingerprint: "AA".repeat(32), nodePublicKey: "pk-local-1" });
 		expect(localIdentity).toEqual({ fingerprint: "aa".repeat(32), publicKey: "pk-local-1" });
 
-		// Ready channel with matching fingerprint (case-insensitive) -> true.
-		const localReady = makeNodeView({ readyFp: "aa".repeat(32), host: "mac.local" });
+		const localReady = makeNodeView("n1", [], { host: "mac.local", fingerprint: "aa".repeat(32) });
+		const localPinned = makeNodeView("n1", [], { ready: false, fingerprint: "AA".repeat(32) });
+		const remoteSameHost = makeNodeView("remote", [], { name: "mac", host: "mac.local", fingerprint: "bb".repeat(32), publicKey: "pk-local-1" });
 		expect(isLocalDesktopNode(localReady, localIdentity, bridge)).toBe(true);
-
-		// Disconnected/pinned node with matching pin fingerprint -> true.
-		const localPinned = makeNodeView({ pinFp: "AA".repeat(32) });
 		expect(isLocalDesktopNode(localPinned, localIdentity, bridge)).toBe(true);
-
-		// Remote node with DIFFERENT fingerprint even if same hostname & name -> MUST be false!
-		const remoteSameHost = makeNodeView({ id: "remote", name: "mac", host: "mac.local", readyFp: "bb".repeat(32), publicKey: "pk-local-1" });
 		expect(isLocalDesktopNode(remoteSameHost, localIdentity, bridge)).toBe(false);
 
-		// Fallback to publicKey ONLY when fingerprint is unavailable on either side.
 		const pkOnlyIdentity = extractLocalNodeIdentity({ nodePublicKey: "pk-local-1" });
-		expect(isLocalDesktopNode(makeNodeView({ publicKey: "pk-local-1" }), pkOnlyIdentity, bridge)).toBe(true);
-		expect(isLocalDesktopNode(makeNodeView({ publicKey: "pk-other" }), pkOnlyIdentity, bridge)).toBe(false);
+		expect(isLocalDesktopNode(makeNodeView("n1", [], { ready: false, fingerprint: "", publicKey: "pk-local-1" }), pkOnlyIdentity, bridge)).toBe(true);
+		expect(isLocalDesktopNode(makeNodeView("n1", [], { ready: false, fingerprint: "", publicKey: "pk-other" }), pkOnlyIdentity, bridge)).toBe(false);
 
-		// Browser (no bridge) or Desktop without pickDirectory -> false.
 		expect(isLocalDesktopNode(localReady, localIdentity, undefined)).toBe(false);
 		expect(isLocalDesktopNode(localReady, localIdentity, { platform: "darwin" } as unknown as PikaDesktopBridge)).toBe(false);
 		expect(isLocalDesktopNode(localReady, undefined, bridge)).toBe(false);
 
-		// Native picker callback returned ONLY for local Desktop node.
 		expect(makeNativeDirectoryPicker(remoteSameHost, localIdentity, bridge)).toBeUndefined();
 		const picker = makeNativeDirectoryPicker(localReady, localIdentity, bridge, { title: "Pick", buttonLabel: "Select" });
 		expect(picker).toBeDefined();
-		expect(await picker?.("/home/me")).toBe("/home/me/code");
-		expect(pickDirectory).toHaveBeenCalledWith({ defaultPath: "/home/me", title: "Pick", buttonLabel: "Select" });
+		expect(await picker?.(HOME)).toBe("/home/me/code");
+		expect(pickDirectory).toHaveBeenCalledWith({ defaultPath: HOME, title: "Pick", buttonLabel: "Select" });
 	});
 
 	it("returns referentially stable listFolders for a NodeFiles instance and undefined for mocks without readDir", async () => {
 		const readDir = vi.fn(async () => ({
-			entries: [
-				{ name: "src", kind: "dir" as const, size: 0, mtimeMs: 1 },
-				{ name: "README.md", kind: "file" as const, size: 10, mtimeMs: 1 },
-			],
+			entries: [{ name: "src", kind: "dir" as const, size: 0, mtimeMs: 1 }, { name: "README.md", kind: "file" as const, size: 10, mtimeMs: 1 }],
 			truncated: false,
 		}));
 		const files = { readDir } as unknown as NodeFiles;
 		const fn1 = makeNodeListFolders(files);
-		const fn2 = makeNodeListFolders(files);
-		expect(fn1).toBe(fn2);
-		expect(await fn1?.("/home/me")).toEqual(["src"]);
+		expect(fn1).toBe(makeNodeListFolders(files));
+		expect(await fn1?.(HOME)).toEqual(["src"]);
 		expect(makeNodeListFolders(undefined)).toBeUndefined();
 		expect(makeNodeListFolders({ request: vi.fn() } as unknown as NodeFiles)).toBeUndefined();
 	});
 
 	it("builds deduped quickRoots with ~ Home first and persists per-node recent folders capped at 5", () => {
-		const roots = buildQuickRoots(
-			[
-				gitCheckout("a", `${HOME}/code/pika`),
-				folderCheckout("b", `${HOME}/`),
-				gitCheckout("c", `${HOME}/code/pika/`),
-				folderCheckout("d", "/srv/notes"),
-			],
-			HOME,
-		);
-		expect(roots).toEqual([
-			{ label: "~", path: HOME, kind: "home" },
-			{ label: "pika", path: `${HOME}/code/pika`, kind: "git" },
-			{ label: "notes", path: "/srv/notes", kind: "folder" },
-		]);
+		expect(
+			buildQuickRoots([gitCheckout("a", `${HOME}/code/pika`), folderCheckout("b", `${HOME}/`), gitCheckout("c", `${HOME}/code/pika/`), folderCheckout("d", "/srv/notes")], HOME),
+		).toEqual([{ label: "~", path: HOME, kind: "home" }, { label: "pika", path: `${HOME}/code/pika`, kind: "git" }, { label: "notes", path: "/srv/notes", kind: "folder" }]);
 
-		for (let i = 1; i <= 6; i++) {
-			saveRecentFolder("node-1", `/home/me/dir-${i}`);
-		}
-		// Duplicate moves to front without growing beyond 5.
-		saveRecentFolder("node-1", "/home/me/dir-3/");
-		expect(loadRecentFolders("node-1")).toEqual([
-			"/home/me/dir-3",
-			"/home/me/dir-6",
-			"/home/me/dir-5",
-			"/home/me/dir-4",
-			"/home/me/dir-2",
-		]);
+		for (let i = 1; i <= 6; i++) saveRecentFolder("node-1", `${HOME}/dir-${i}`);
+		saveRecentFolder("node-1", `${HOME}/dir-3/`);
+		expect(loadRecentFolders("node-1")).toEqual(["/home/me/dir-3", "/home/me/dir-6", "/home/me/dir-5", "/home/me/dir-4", "/home/me/dir-2"]);
 		expect(loadRecentFolders("node-2")).toEqual([]);
-		// Relative paths are ignored.
 		saveRecentFolder("node-1", "relative/path");
 		expect(loadRecentFolders("node-1")).toHaveLength(5);
-		// Corrupt storage recovers cleanly.
 		localStorage.setItem(RECENT_FOLDERS_STORAGE_KEY, "{not-json");
 		expect(loadRecentFolders("node-1")).toEqual([]);
 	});
@@ -176,55 +112,29 @@ describe("folderPickerWiring helpers", () => {
 describe("AddCheckoutDialog & CloneCheckoutDialog polish", () => {
 	it("AddCheckoutDialog supports Browse (native & remote) and optional Clone/Create switch", async () => {
 		const onSwitchToClone = vi.fn();
-		const onAdd = vi.fn(async () => {});
-		const onPickNative = vi.fn(async () => `${HOME}/code/atlas`);
-		render(
-			<AddCheckoutDialog
-				nodeName="mac"
-				home={HOME}
-				listFolders={async () => ["code"]}
-				onPickNative={onPickNative}
-				onSwitchToClone={onSwitchToClone}
-				onAdd={onAdd}
-				onCancel={() => {}}
-			/>,
-		);
+		const onAdd = vi.fn(asyncNoop);
+		render(<AddCheckoutDialog nodeName="mac" home={HOME} listFolders={async () => ["code"]} onPickNative={vi.fn(async () => `${HOME}/code/atlas`)} onSwitchToClone={onSwitchToClone} onAdd={onAdd} onCancel={noop} />);
 
-		fireEvent.click(document.querySelector("[data-folder-browse]")!);
-		await waitFor(() => expect(document.querySelector<HTMLInputElement>("[data-add-checkout-path]")!.value).toBe("~/code/atlas"));
-		fireEvent.click(document.querySelector("[data-add-checkout-submit]")!);
+		click("[data-folder-browse]");
+		await waitFor(() => expect(q<HTMLInputElement>("[data-add-checkout-path]").value).toBe("~/code/atlas"));
+		click("[data-add-checkout-submit]");
 		await waitFor(() => expect(onAdd).toHaveBeenCalledWith(`${HOME}/code/atlas`));
-
-		fireEvent.click(document.querySelector("[data-add-checkout-switch-clone]")!);
+		click("[data-add-checkout-switch-clone]");
 		expect(onSwitchToClone).toHaveBeenCalledTimes(1);
 	});
 
 	it("repoNameFromUrl extracts safe repo names across URL formats and rejects unsafe inputs", () => {
-		expect(repoNameFromUrl("https://github.com/org/pika.git")).toBe("pika");
-		expect(repoNameFromUrl("https://github.com/org/pika/")).toBe("pika");
-		expect(repoNameFromUrl("ssh://git@github.com/org/atlas.git")).toBe("atlas");
-		expect(repoNameFromUrl("git@github.com:org/zephyr.git")).toBe("zephyr");
-		expect(repoNameFromUrl("file:///etc/passwd")).toBeUndefined();
-		expect(repoNameFromUrl("--upload-pack=evil")).toBeUndefined();
-		expect(repoNameFromUrl("https://github.com/org/..")).toBeUndefined();
-		expect(repoNameFromUrl("https://github.com/org/.git")).toBeUndefined();
+		for (const [url, expected] of [
+			["https://github.com/org/pika.git", "pika"], ["https://github.com/org/pika/", "pika"],
+			["ssh://git@github.com/org/atlas.git", "atlas"], ["git@github.com:org/zephyr.git", "zephyr"],
+			["file:///etc/passwd", undefined], ["--upload-pack=evil", undefined],
+			["https://github.com/org/..", undefined], ["https://github.com/org/.git", undefined],
+		] as const) expect(repoNameFromUrl(url)).toBe(expected);
 	});
 
 	it("CloneCheckoutDialog defaults to ~/code, auto-derives repo folder from URL, preserves manual edits, and appends repo on Browse", async () => {
-		const onClone = vi.fn(async () => {});
-		const onCreate = vi.fn(async () => {});
-		const onPickNative = vi.fn(async () => `${HOME}/work`);
-		render(
-			<CloneCheckoutDialog
-				nodeName="mac"
-				home={HOME}
-				onPickNative={onPickNative}
-				onClone={onClone}
-				onCreate={onCreate}
-				onCancel={() => {}}
-			/>,
-		);
-
+		const onClone = vi.fn(asyncNoop);
+		renderClone({ onPickNative: vi.fn(async () => `${HOME}/work`), onClone });
 		expect(screen.getByRole("dialog", { name: "Clone a repository on mac" })).toBeTruthy();
 		expect(screen.queryByText(/admin role required/i)).toBeNull();
 
@@ -232,97 +142,68 @@ describe("AddCheckoutDialog & CloneCheckoutDialog polish", () => {
 		const pathInput = screen.getByLabelText("Target path") as HTMLInputElement;
 		expect(pathInput.value).toBe("~/code");
 
-		// Pasting URL auto-derives ~/code/pika.
-		fireEvent.change(urlInput, { target: { value: "https://github.com/org/pika.git" } });
+		typeIn(urlInput, "https://github.com/org/pika.git");
 		expect(pathInput.value).toBe("~/code/pika");
-
-		// Changing URL updates derived name cleanly.
-		fireEvent.change(urlInput, { target: { value: "git@github.com:org/atlas.git" } });
+		typeIn(urlInput, "git@github.com:org/atlas.git");
 		expect(pathInput.value).toBe("~/code/atlas");
 
-		// Clicking Browse… picks parent ~/work and appends /atlas.
-		fireEvent.click(document.querySelector("[data-folder-browse]")!);
+		click("[data-folder-browse]");
 		await waitFor(() => expect(pathInput.value).toBe("~/work/atlas"));
-
-		// Manually editing Target path locks it so subsequent URL edits NEVER overwrite it (desktop.spec.ts contract).
-		fireEvent.change(pathInput, { target: { value: "/home/me/custom-dir" } });
-		fireEvent.change(urlInput, { target: { value: "https://github.com/org/another.git" } });
+		typeIn(pathInput, "/home/me/custom-dir");
+		typeIn(urlInput, "https://github.com/org/another.git");
 		expect(pathInput.value).toBe("/home/me/custom-dir");
 
-		fireEvent.click(document.querySelector("[data-clone-submit]")!);
-		await waitFor(() =>
-			expect(onClone).toHaveBeenCalledWith({
-				url: "https://github.com/org/another.git",
-				targetPath: "/home/me/custom-dir",
-			}),
-		);
+		click("[data-clone-submit]");
+		await waitFor(() => expect(onClone).toHaveBeenCalledWith({ url: "https://github.com/org/another.git", targetPath: "/home/me/custom-dir" }));
 	});
 
 	it("CloneCheckoutDialog Create Folder mode uses shadcn Checkbox and submits initGit", async () => {
-		const onCreate = vi.fn(async () => {});
-		render(
-			<CloneCheckoutDialog
-				nodeName="mac"
-				home={HOME}
-				onClone={async () => {}}
-				onCreate={onCreate}
-				onCancel={() => {}}
-			/>,
-		);
-
+		const onCreate = vi.fn(asyncNoop);
+		renderClone({ onCreate });
 		fireEvent.click(screen.getByRole("button", { name: "Create Folder" }));
 		expect(screen.getByRole("dialog", { name: "Create a folder on mac" })).toBeTruthy();
-		const checkbox = document.querySelector("[data-create-init-git]")!;
+		const checkbox = q("[data-create-init-git]");
 		expect(checkbox.getAttribute("role")).toBe("checkbox");
 		expect(checkbox.getAttribute("aria-checked")).toBe("true");
 		fireEvent.click(checkbox);
 		expect(checkbox.getAttribute("aria-checked")).toBe("false");
 
-		fireEvent.change(screen.getByLabelText("Target path"), { target: { value: "~/code/scratch" } });
-		fireEvent.click(document.querySelector("[data-clone-submit]")!);
+		typeIn(screen.getByLabelText("Target path"), "~/code/scratch");
+		click("[data-clone-submit]");
 		await waitFor(() => expect(onCreate).toHaveBeenCalledWith({ targetPath: `${HOME}/code/scratch`, initGit: false }));
 	});
 });
 
 function socketToMany(entries: ReadonlyArray<{ node: FakeNode; name: string }>): () => WebSocketLike {
 	return () => {
-		const byId = new Map(entries.map((entry) => [entry.node.id, entry.node]));
+		const byId = new Map(entries.map((e) => [e.node.id, e.node]));
 		const routes = new Map<string, ReturnType<FakeNode["route"]>>();
 		let channels = 0;
+		const emit = (frame: object) => queueMicrotask(() => socket.onmessage?.(new MessageEvent("message", { data: JSON.stringify(frame) })));
 		const socket: WebSocketLike = {
-			readyState: 0,
-			onopen: null,
-			onmessage: null,
-			onclose: null,
-			onerror: null,
+			readyState: 0, onopen: null, onmessage: null, onclose: null, onerror: null,
 			send(text: string) {
-				const frame = JSON.parse(text) as { type: string; ref?: string; node?: string; channel?: string; body?: Body; code?: string };
-				if (frame.type === "open" && frame.node) {
-					const target = byId.get(frame.node);
+				const f = JSON.parse(text) as { type: string; ref?: string; node?: string; channel?: string; body?: Body; code?: string };
+				if (f.type === "open" && f.node) {
+					const target = byId.get(f.node);
 					if (!target) return;
-					const channel = `ch${++channels}`;
-					const route = target.route(channel);
-					route.onFrame = (body) => emit({ type: "frame", channel, body });
-					route.onClose = (code) => emit({ type: "close", channel, code });
-					routes.set(channel, route);
-					emit({ type: "opened", ref: frame.ref, channel, node: target.id });
-				} else if (frame.type === "frame") routes.get(frame.channel!)?.send(frame.body!);
-				else if (frame.type === "close") routes.get(frame.channel!)?.close(frame.code!);
-				else if (frame.type === "ping") emit({ type: "pong" });
+					const ch = `ch${++channels}`;
+					const route = target.route(ch);
+					route.onFrame = (body) => emit({ type: "frame", channel: ch, body });
+					route.onClose = (code) => emit({ type: "close", channel: ch, code });
+					routes.set(ch, route);
+					emit({ type: "opened", ref: f.ref, channel: ch, node: target.id });
+				} else if (f.type === "frame") routes.get(f.channel!)?.send(f.body!);
+				else if (f.type === "close") routes.get(f.channel!)?.close(f.code!);
+				else if (f.type === "ping") emit({ type: "pong" });
 			},
-			close() {
-				(socket as { readyState: number }).readyState = 3;
-			},
+			close() { (socket as { readyState: number }).readyState = 3; },
 		} as WebSocketLike;
-		const emit = (frame: object) => {
-			const data = JSON.stringify(frame);
-			queueMicrotask(() => socket.onmessage?.(new MessageEvent("message", { data })));
-		};
 		queueMicrotask(() => {
 			(socket as { readyState: number }).readyState = 1;
 			socket.onopen?.(new Event("open"));
 			emit({ type: "welcome", serverVersion: "0.9.0", transportVersion: 2, limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 } });
-			emit({ type: "nodes", items: entries.map((entry) => ({ id: entry.node.id, name: entry.name, online: true })) });
+			emit({ type: "nodes", items: entries.map((e) => ({ id: e.node.id, name: e.name, online: true })) });
 		});
 		return socket;
 	};
@@ -330,126 +211,64 @@ function socketToMany(entries: ReadonlyArray<{ node: FakeNode; name: string }>):
 
 describe("Devices.tsx cloneNodeHome bug fix and folder-picker wiring", () => {
 	it("passes cloneNode's own home and fs.readDir to CloneCheckoutDialog even when another node is managed (or none)", async () => {
-		const fakeA = await FakeNode.create("node-a");
-		const fakeB = await FakeNode.create("node-b");
-		const baseWelcomeA = fakeA.welcome.bind(fakeA);
-		fakeA.welcome = () => ({ ...baseWelcomeA(), home: "/Users/alice", clientRole: "admin" });
-		const baseWelcomeB = fakeB.welcome.bind(fakeB);
-		fakeB.welcome = () => ({ ...baseWelcomeB(), home: "/srv/beta", clientRole: "admin" });
-
+		const [fakeA, fakeB] = await Promise.all([FakeNode.create("node-a"), FakeNode.create("node-b")]);
 		const readDirCalls: Array<{ node: string; path: string }> = [];
 		const clonedParams: unknown[] = [];
-
-		for (const [id, fake] of [
-			["node-a", fakeA],
-			["node-b", fakeB],
-		] as const) {
-			const baseOnMessage = fake.onMessage;
-			fake.onMessage = (msg: ClientMessage, node: FakeNode) => {
-				if ("id" in msg && msg.type === "fs.readDir") {
-					readDirCalls.push({ node: id, path: msg.path });
-					if (id === "node-b" && msg.path === "/srv/beta/code") {
-						void node.send({
-							type: "reply",
-							id: msg.id,
-							error: { code: "not_found", message: "ENOENT: /srv/beta/code" },
-						} as NodeMessage);
-						return;
-					}
-					const entries =
-						id === "node-b" && msg.path === "/srv/beta"
-							? [{ name: "projects", kind: "dir" as const, size: 0, mtimeMs: 1 }]
-							: [];
-					void node.send({ type: "reply", id: msg.id, result: { entries, truncated: false } } as NodeMessage);
-					return;
-				}
-				if ("id" in msg && msg.type === "checkout.clone") {
-					clonedParams.push({ node: id, url: msg.url, targetPath: msg.targetPath });
-					void node.send({
-						type: "reply",
-						id: msg.id,
-						result: { checkout: gitCheckout("c1", msg.targetPath) },
-					} as NodeMessage);
-					return;
-				}
-				baseOnMessage(msg, node);
-			};
-		}
-
 		const store = new MemoryKeyStore();
 		const clientId = await clientIdentity(store);
-		fakeA.allowed.add(clientId.fingerprint);
-		fakeB.allowed.add(clientId.fingerprint);
-		await store.pin({ node: fakeA.id, fingerprint: fakeA.identity.fingerprint, publicKey: "ka", name: "Alice Mac", pinnedAt: 1 });
-		await store.pin({ node: fakeB.id, fingerprint: fakeB.identity.fingerprint, publicKey: "kb", name: "Beta Linux", pinnedAt: 1 });
 
-		let client: NodesClient | undefined;
-		const factory = (options: ConstructorParameters<typeof NodesClient>[0]) => {
-			client = new NodesClient({
-				...options,
-				store,
-				label: "admin",
-				socket: {
-					create: socketToMany([
-						{ node: fakeA, name: "Alice Mac" },
-						{ node: fakeB, name: "Beta Linux" },
-					]),
+		for (const [id, fake, home, name, pk] of [["node-a", fakeA, "/Users/alice", "Alice Mac", "ka"], ["node-b", fakeB, "/srv/beta", "Beta Linux", "kb"]] as const) {
+			fake.allowed.add(clientId.fingerprint);
+			await store.pin({ node: fake.id, fingerprint: fake.identity.fingerprint, publicKey: pk, name, pinnedAt: 1 });
+			wireFakeNodeRpc(fake, {
+				home, clientRole: "admin",
+				onMessage(msg, node) {
+					if ("id" in msg && msg.type === "fs.readDir") {
+						readDirCalls.push({ node: id, path: msg.path });
+						if (id === "node-b" && msg.path === "/srv/beta/code") replyError(node, msg.id, "not_found", "ENOENT: /srv/beta/code");
+						else reply(node, msg.id, { entries: id === "node-b" && msg.path === "/srv/beta" ? [{ name: "projects", kind: "dir" as const, size: 0, mtimeMs: 1 }] : [], truncated: false });
+						return true;
+					}
+					if ("id" in msg && msg.type === "checkout.clone") {
+						clonedParams.push({ node: id, url: msg.url, targetPath: msg.targetPath });
+						reply(node, msg.id, { checkout: gitCheckout("c1", msg.targetPath) });
+						return true;
+					}
 				},
 			});
-			return client;
-		};
+		}
 
+		let client: NodesClient | undefined;
+		const factory = (options: ConstructorParameters<typeof NodesClient>[0]) =>
+			(client = new NodesClient({ ...options, store, label: "admin", socket: { create: socketToMany([{ node: fakeA, name: "Alice Mac" }, { node: fakeB, name: "Beta Linux" }]) } }));
 		const nodes: NodeSummary[] = [
 			{ id: "node-a", name: "Alice Mac", online: true, readAccess: false, legacyDeviceIds: [], host: "alice.local", lastSeenAt: "2026-12-01T10:00:00Z" },
 			{ id: "node-b", name: "Beta Linux", online: true, readAccess: false, legacyDeviceIds: [], host: "beta.local", lastSeenAt: "2026-12-01T10:00:00Z" },
 		];
-		const server = createFakeServer({ password: "pw", authenticated: true, nodes });
 		const view = renderWithApi(
-			<NodesClientFactory.Provider value={factory}>
-				<WorkspaceRuntimeProvider>
-					<NodesPage />
-				</WorkspaceRuntimeProvider>
-			</NodesClientFactory.Provider>,
-			server.fetch,
+			<NodesClientFactory.Provider value={factory}><WorkspaceRuntimeProvider><NodesPage /></WorkspaceRuntimeProvider></NodesClientFactory.Provider>,
+			createFakeServer({ password: "pw", authenticated: true, nodes }).fetch,
 			"/devices",
 		);
-		await waitFor(() => {
-			expect(client?.channel("node-a")).toBeDefined();
-			expect(client?.channel("node-b")).toBeDefined();
-		});
-		await waitFor(() => expect(document.querySelector("[data-clone-node='node-b']")).not.toBeNull());
+		await waitFor(() => { expect(client?.channel("node-a")).toBeDefined(); expect(client?.channel("node-b")).toBeDefined(); });
+		await waitForEl("[data-clone-node='node-b']");
 
-		// Click Clone on node-b WITHOUT first selecting/managing node-b (previously passed home="/"!).
-		fireEvent.click(document.querySelector("[data-clone-node='node-b']")!);
-		const dialog = await waitFor(() => {
-			const el = document.querySelector<HTMLElement>("[data-clone-checkout-dialog]");
-			if (!el) throw new Error("clone dialog not open");
-			return el;
-		});
-
-		// Target path defaults to ~/code (non-root home resolved from node-b!).
+		click("[data-clone-node='node-b']");
+		const dialog = await waitForEl("[data-clone-checkout-dialog]", "clone dialog");
 		const targetInput = within(dialog).getByLabelText("Target path") as HTMLInputElement;
 		expect(targetInput.value).toBe("~/code");
 
-		// Browse opens remote FolderPickerDialog backed by node-b's fs.readDir at /srv/beta.
-		fireEvent.click(dialog.querySelector("[data-folder-browse]")!);
-		const picker = await waitFor(() => {
-			const el = document.querySelector<HTMLElement>("[data-dialog='folder-picker']");
-			if (!el) throw new Error("picker not open");
-			return el;
-		});
+		click("[data-folder-browse]", dialog);
+		const picker = await waitForEl("[data-dialog='folder-picker']", "picker");
 		await waitFor(() => expect(picker.textContent).toContain("projects"));
 		expect(readDirCalls.some((c) => c.node === "node-b" && c.path === "/srv/beta")).toBe(true);
-		// Close picker and submit clone -> expands ~ using node-b's /srv/beta (NOT /Users/alice or /)!
 		fireEvent.click(within(picker).getByRole("button", { name: "Cancel" }));
 		await waitFor(() => expect(document.querySelector("[data-dialog='folder-picker']")).toBeNull());
 
-		fireEvent.change(within(dialog).getByLabelText("Repository URL"), { target: { value: "https://github.com/org/demo.git" } });
+		typeIn(within(dialog).getByLabelText("Repository URL"), "https://github.com/org/demo.git");
 		expect(targetInput.value).toBe("~/code/demo");
-		fireEvent.click(dialog.querySelector("[data-clone-submit]")!);
-		await waitFor(() =>
-			expect(clonedParams).toEqual([{ node: "node-b", url: "https://github.com/org/demo.git", targetPath: "/srv/beta/code/demo" }]),
-		);
+		click("[data-clone-submit]", dialog);
+		await waitFor(() => expect(clonedParams).toEqual([{ node: "node-b", url: "https://github.com/org/demo.git", targetPath: "/srv/beta/code/demo" }]));
 
 		view.unmount();
 		client?.dispose();
@@ -457,292 +276,128 @@ describe("Devices.tsx cloneNodeHome bug fix and folder-picker wiring", () => {
 	});
 });
 
-function EmptyRailHarness({ emptyNode, ops }: { emptyNode: NodeView; ops: RailOps }) {
-	const inbox = useInbox([], undefined, false);
-	return (
-		<AgentRail
-			nodes={[emptyNode]}
-			agents={new Map()}
-			inbox={inbox}
-			currentNode="mac"
-			currentPlace="other"
-			railNodeOf={() => rail("mac", [])}
-			homeOf={() => HOME}
-			onHover={() => {}}
-			onAgent={() => {}}
-			onNode={() => {}}
-			onPlace={() => {}}
-			canClosePane={() => false}
-			onClosePane={() => {}}
-			onKill={() => {}}
-			ops={ops}
-			commands={{ current: {} }}
-		/>
-	);
-}
-
 describe("DraftThreadView & AgentSpawnDialog polish", () => {
 	it("supports Browse folder in target menu, smart-matches existing checkouts, persists per-node recent folders, and keeps More options accessible", async () => {
 		const repo = gitCheckout("a", `${HOME}/pika`);
-		const onSubmitDraft = vi.fn(async () => {});
 		const onOpenSpawnDialog = vi.fn();
-		const listFolders = vi.fn(async (dir: string) =>
-			dir === HOME ? ["scratch", "pika"] : dir === `${HOME}/scratch` ? ["demo"] : [],
-		);
+		const listFolders = vi.fn(async (dir: string) => (dir === HOME ? ["scratch", "pika"] : dir === `${HOME}/scratch` ? ["demo"] : []));
+		const { unmount } = renderDraft({ checkouts: [repo], listFolders, onOpenSpawnDialog });
 
-		const { unmount } = render(
-			<DraftThreadView
-				nodeId="node-mac"
-				nodeName="macbook"
-				home={HOME}
-				checkouts={[repo]}
-				listFolders={listFolders}
-				onOpenSpawnDialog={onOpenSpawnDialog}
-				onSubmitDraft={onSubmitDraft}
-			/>,
-		);
-
-		// "More options…" is visible immediately in checkout mode too (not hidden in custom-only mode).
-		const moreBtn = document.querySelector<HTMLButtonElement>("[data-draft-open-spawn-dialog]")!;
+		const moreBtn = q<HTMLButtonElement>("[data-draft-open-spawn-dialog]");
 		expect(moreBtn).not.toBeNull();
 		fireEvent.click(moreBtn);
 		expect(onOpenSpawnDialog).toHaveBeenCalledTimes(1);
 
-		// Open target dropdown -> click "Browse folder…" -> opens remote FolderPickerDialog.
-		fireEvent.click(document.querySelector("[data-draft-worktree-picker]")!);
-		fireEvent.click(await waitFor(() => {
-			const opt = document.querySelector("[data-draft-browse-folder-option]");
-			if (!opt) throw new Error("browse option missing");
-			return opt;
-		}));
-
-		const picker = await waitFor(() => {
-			const el = document.querySelector<HTMLElement>("[data-dialog='folder-picker']");
-			if (!el) throw new Error("picker not open");
-			return el;
-		});
-		// Starts in current checkout ~/pika; go up to ~, navigate into scratch -> select demo.
-		fireEvent.click(picker.querySelector("[data-folder-picker-up]")!);
+		const picker = await openDraftBrowsePicker();
+		click("[data-folder-picker-up]", picker);
 		fireEvent.doubleClick(await within(picker).findByRole("option", { name: "scratch" }));
-		const demoOpt = await within(picker).findByRole("option", { name: "demo" });
-		fireEvent.click(demoOpt);
-		fireEvent.click(picker.querySelector("[data-folder-picker-confirm]")!);
+		fireEvent.click(await within(picker).findByRole("option", { name: "demo" }));
+		click("[data-folder-picker-confirm]", picker);
 
 		await waitFor(() => expect(document.querySelector("[data-dialog='folder-picker']")).toBeNull());
-		const customInput = document.querySelector<HTMLInputElement>("[data-draft-custom-path-input]")!;
-		expect(customInput.value).toBe("~/scratch/demo");
+		expect(q<HTMLInputElement>("[data-draft-custom-path-input]").value).toBe("~/scratch/demo");
 		expect(loadRecentFolders("node-mac")).toEqual([`${HOME}/scratch/demo`]);
 
-		// Re-opening target menu shows "Recent folders" with ~/scratch/demo.
-		fireEvent.click(document.querySelector("[data-draft-worktree-picker]")!);
+		click("[data-draft-worktree-picker]");
 		await waitFor(() => expect(document.querySelector(`[data-draft-recent-folder-option="${HOME}/scratch/demo"]`)).not.toBeNull());
-		fireEvent.keyDown(document.querySelector("[data-draft-worktree-menu]")!, { key: "Escape" });
+		fireEvent.keyDown(q("[data-draft-worktree-menu]"), { key: "Escape" });
 
-		// Smart-match: picking an existing checkout path via Browse switches back to that checkout target!
+		// Smart-match: picking an existing checkout path via Browse switches back to that checkout target.
 		unmount();
-		const onPickNative = vi.fn(async () => `${HOME}/pika`);
-		render(
-			<DraftThreadView
-				nodeId="node-mac"
-				nodeName="macbook"
-				home={HOME}
-				checkouts={[repo]}
-				onPickNative={onPickNative}
-				onSubmitDraft={onSubmitDraft}
-			/>,
-		);
-		// Start in custom mode, then Browse and pick ~/pika -> smart-matches checkout and shows isolated worktree toggle!
-		fireEvent.click(document.querySelector("[data-draft-worktree-picker]")!);
+		renderDraft({ checkouts: [repo], onPickNative: vi.fn(async () => `${HOME}/pika`) });
+		click("[data-draft-worktree-picker]");
 		fireEvent.click(await screen.findByText("Custom path…"));
 		expect(document.querySelector("[data-draft-worktree-toggle]")).toBeNull();
-		fireEvent.click(document.querySelector("[data-folder-browse]")!);
+		click("[data-folder-browse]");
 		await waitFor(() => expect(document.querySelector("[data-draft-worktree-toggle]")).not.toBeNull());
 		expect(document.querySelector("[data-draft-custom-path-input]")).toBeNull();
 	});
 
 	it("AgentSpawnDialog initializes cwd with ~ shorthand, supports Browse fill, and clears errors when editing cwd or name", async () => {
-		const onSpawn = vi.fn(async () => {});
-		const onPickNative = vi.fn(async () => `${HOME}/code/service`);
+		const onSpawn = vi.fn(asyncNoop);
+		renderSpawn({ onPickNative: vi.fn(async () => `${HOME}/code/service`), onSpawn });
 
-		render(
-			<AgentSpawnDialog
-				nodeName="mac"
-				defaultCwd={`${HOME}/repo`}
-				home={HOME}
-				onPickNative={onPickNative}
-				onSpawn={onSpawn}
-				onCancel={() => {}}
-			/>,
-		);
-
-		const cwdInput = document.querySelector<HTMLInputElement>("[data-spawn-cwd]")!;
+		const cwdInput = q<HTMLInputElement>("[data-spawn-cwd]");
 		expect(cwdInput.value).toBe("~/repo");
 
-		// Trigger validation error on relative cwd, then verify editing cwd clears it.
-		fireEvent.change(cwdInput, { target: { value: "relative" } });
-		fireEvent.click(document.querySelector("[data-spawn-submit]")!);
+		typeIn(cwdInput, "relative");
+		click("[data-spawn-submit]");
 		expect(await waitFor(() => document.querySelector("[data-spawn-error]")?.textContent)).toContain("absolute path");
-		fireEvent.change(cwdInput, { target: { value: "~/repo" } });
+		typeIn(cwdInput, "~/repo");
 		expect(document.querySelector("[data-spawn-error]")).toBeNull();
 
-		// Trigger validation error again, then verify editing name clears it too.
-		fireEvent.change(cwdInput, { target: { value: "relative" } });
-		fireEvent.click(document.querySelector("[data-spawn-submit]")!);
+		typeIn(cwdInput, "relative");
+		click("[data-spawn-submit]");
 		expect(await waitFor(() => document.querySelector("[data-spawn-error]"))).not.toBeNull();
-		fireEvent.change(document.querySelector("[data-spawn-name]")!, { target: { value: "Build Fix" } });
+		typeIn(q("[data-spawn-name]"), "Build Fix");
 		expect(document.querySelector("[data-spawn-error]")).toBeNull();
 
-		// Browse fills cwd with ~ shorthand and submit expands to absolute path.
-		fireEvent.click(document.querySelector("[data-folder-browse]")!);
+		click("[data-folder-browse]");
 		await waitFor(() => expect(cwdInput.value).toBe("~/code/service"));
-		fireEvent.click(document.querySelector("[data-spawn-submit]")!);
+		click("[data-spawn-submit]");
 		await waitFor(() => expect(onSpawn).toHaveBeenCalledWith({ cwd: `${HOME}/code/service`, name: "Build Fix" }));
 	});
 
 	it("AgentSpawnDialog does not auto-open floating folder suggestions on initial autoFocus until edited or ArrowDown", async () => {
 		const listFolders = vi.fn(async (dir: string) => (dir === HOME ? ["repo", "scratch"] : dir === `${HOME}/repo` ? ["src"] : []));
-
-		render(
-			<AgentSpawnDialog
-				nodeName="mac"
-				defaultCwd={`${HOME}/repo`}
-				home={HOME}
-				listFolders={listFolders}
-				onSpawn={async () => {}}
-				onCancel={() => {}}
-			/>,
-		);
-
-		const cwdInput = document.querySelector<HTMLInputElement>("[data-spawn-cwd]")!;
+		renderSpawn({ listFolders });
+		const cwdInput = q<HTMLInputElement>("[data-spawn-cwd]");
 		await waitFor(() => expect(document.activeElement).toBe(cwdInput));
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		expect(listFolders).not.toHaveBeenCalled();
 		expect(document.querySelector("[data-folder-suggestions]")).toBeNull();
 
-		// Editing the path opens floating suggestions cleanly.
-		fireEvent.change(cwdInput, { target: { value: "~/r" } });
+		typeIn(cwdInput, "~/r");
 		await waitFor(() => expect(listFolders).toHaveBeenCalledWith(HOME));
 		await waitFor(() => expect(document.querySelector("[data-folder='repo']")).not.toBeNull());
 	});
 
 	it("DraftThreadView initializes custom directory input with ~ shorthand matching the target trigger", async () => {
-		const onSubmitDraft = vi.fn(async () => {});
-		render(<DraftThreadView nodeId="node-empty" nodeName="macbook" home={HOME} checkouts={[]} onSubmitDraft={onSubmitDraft} />);
-
-		expect(document.querySelector("[data-draft-worktree-picker]")!.textContent).toContain("~");
-		const customInput = document.querySelector<HTMLInputElement>("[data-draft-custom-path-input]")!;
-		expect(customInput.value).toBe("~");
-
-		fireEvent.change(document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!, { target: { value: "Hello home" } });
-		fireEvent.click(document.querySelector("[data-composer-send]")!);
+		const onSubmitDraft = vi.fn(asyncNoop);
+		renderDraft({ nodeId: "node-empty", onSubmitDraft });
+		expect(q("[data-draft-worktree-picker]").textContent).toContain("~");
+		expect(q<HTMLInputElement>("[data-draft-custom-path-input]").value).toBe("~");
+		typeIn(q<HTMLTextAreaElement>("[data-composer-textarea]"), "Hello home");
+		click("[data-composer-send]");
 		await waitFor(() => expect(onSubmitDraft).toHaveBeenCalledWith(expect.objectContaining({ cwd: HOME, message: "Hello home" })));
 	});
 
 	it("rail menus use unified Clone or Create Repository labels while keeping menu IDs", () => {
-		const nMenu = nodeMenu(
-			{ nodeName: "mac", connected: true, canCheckouts: true, pinned: true, foldable: true, folded: false },
-			{ newTerminal: () => {}, addCheckout: () => {}, cloneCheckout: () => {}, copyFingerprint: () => {}, repair: () => {}, fold: () => {} },
-		);
-		const cloneEntry = nMenu.find((e) => typeof e === "object" && e !== null && "id" in e && e.id === "clone-checkout");
-		expect(cloneEntry && typeof cloneEntry === "object" && "label" in cloneEntry ? cloneEntry.label : undefined).toBe(
-			"Clone or Create Repository…",
-		);
-
-		const bgMenu = sidebarBackgroundMenu(
-			{
-				groupBy: "project",
-				groupByOptions: [{ id: "project", label: "Project" }],
-				canNewThread: true,
-				checkoutNodes: [{ id: "n1", name: "mac" }],
-				hasFoldedGroups: false,
-				canCollapseAll: false,
-			},
-			{ addCheckout: () => {}, cloneCheckout: () => {}, setGroupBy: () => {} },
-		);
-		const bgClone = bgMenu.find((e) => typeof e === "object" && e !== null && "id" in e && e.id === "clone-checkout");
-		expect(bgClone && typeof bgClone === "object" && "label" in bgClone ? bgClone.label : undefined).toBe(
-			"Clone or Create Repository…",
-		);
+		const labelOf = (items: readonly unknown[], id: string) => {
+			const entry = items.find((e) => typeof e === "object" && e !== null && "id" in e && e.id === id);
+			return entry && typeof entry === "object" && "label" in entry ? entry.label : undefined;
+		};
+		expect(labelOf(
+			nodeMenu({ nodeName: "mac", connected: true, canCheckouts: true, pinned: true, foldable: true, folded: false }, { newTerminal: noop, addCheckout: noop, cloneCheckout: noop, copyFingerprint: noop, repair: noop, fold: noop }),
+			"clone-checkout",
+		)).toBe("Clone or Create Repository…");
+		expect(labelOf(
+			sidebarBackgroundMenu({ groupBy: "project", groupByOptions: [{ id: "project", label: "Project" }], canNewThread: true, checkoutNodes: [{ id: "n1", name: "mac" }], hasFoldedGroups: false, canCollapseAll: false }, { addCheckout: noop, cloneCheckout: noop, setGroupBy: noop }),
+			"clone-checkout",
+		)).toBe("Clone or Create Repository…");
 	});
 
 	it("AgentRail empty state exposes Clone or create… beside Add Repository… and unifies Add Project menu labels", () => {
-		const addCheckout = vi.fn();
 		const cloneCheckout = vi.fn();
-		const emptyNode = {
-			info: { id: "mac", name: "mac", online: true },
-			pin: { node: "mac", fingerprint: "f".repeat(64), publicKey: "k", name: "mac", pinnedAt: 0 },
-			link: { kind: "ready", nodeFingerprint: "f".repeat(64), welcome: { home: HOME } },
-			terminals: [],
-			agents: [],
-			listed: true,
-			agentsListed: true,
-			epoch: 1,
-		} as unknown as NodeView;
-		const ops = {
-			can: () => true,
-			connected: () => true,
-			fingerprint: () => "f".repeat(64),
-			newTerminal: vi.fn(),
-			addCheckout,
-			cloneCheckout,
-			newWorktree: vi.fn(),
-			revealPlace: vi.fn(),
-			renameProject: vi.fn(),
-			setCollapsed: vi.fn(),
-			renameCheckout: vi.fn(),
-			checkoutSettings: vi.fn(),
-			keepCheckout: vi.fn(),
-			hideCheckout: vi.fn(),
-			removeWorktree: vi.fn(),
-			renameAgent: vi.fn(),
-			markRead: vi.fn(),
-			markUnread: vi.fn(),
-			split: vi.fn(),
-			restart: vi.fn(),
-			repair: vi.fn(),
-		} as unknown as RailOps;
-
-		const { container } = render(<EmptyRailHarness emptyNode={emptyNode} ops={ops} />);
-
-		fireEvent.click(container.querySelector("[data-empty-clone-checkout]")!);
+		const ops = { ...makeRailOps({}, ["checkouts", "agent", "terminal", "files"]), can: () => true, cloneCheckout };
+		const { container } = render(
+			<RailHarness nodes={[makeNodeView("mac", [], { home: HOME })]} railNodeOf={() => rail("mac", [])} currentNode="mac" currentPlace="other" ops={ops} wrapper="aside" />,
+		);
+		click("[data-empty-clone-checkout]", container);
 		expect(cloneCheckout).toHaveBeenCalledWith("mac");
-
-		fireEvent.click(container.querySelector("[data-rail-add-project]")!);
-		const menu = document.querySelector<HTMLElement>("[data-add-project-menu]")!;
+		click("[data-rail-add-project]", container);
+		const menu = q("[data-add-project-menu]");
 		expect(within(menu).getByRole("menuitem", { name: "Add Existing Repository…" })).toBeTruthy();
 		expect(within(menu).getByRole("menuitem", { name: "Clone or Create Repository…" })).toBeTruthy();
 	});
 
 	it("DraftThreadView falls back cleanly to FolderPickerDialog when native Browse folder fails in target menu", async () => {
-		const onPickNative = vi.fn(async () => {
-			throw new Error("OS dialog unavailable");
+		renderDraft({
+			nodeId: "node-local",
+			onPickNative: vi.fn(async () => { throw new Error("OS dialog unavailable"); }),
+			listFolders: vi.fn(async (dir: string) => (dir === HOME ? ["fallback-dir"] : [])),
 		});
-		const listFolders = vi.fn(async (dir: string) => (dir === HOME ? ["fallback-dir"] : []));
-
-		render(
-			<DraftThreadView
-				nodeId="node-local"
-				nodeName="macbook"
-				home={HOME}
-				checkouts={[]}
-				onPickNative={onPickNative}
-				listFolders={listFolders}
-				onSubmitDraft={async () => {}}
-			/>,
-		);
-
-		fireEvent.click(document.querySelector("[data-draft-worktree-picker]")!);
-		fireEvent.click(await waitFor(() => {
-			const opt = document.querySelector("[data-draft-browse-folder-option]");
-			if (!opt) throw new Error("browse option missing");
-			return opt;
-		}));
-
-		const picker = await waitFor(() => {
-			const el = document.querySelector<HTMLElement>("[data-dialog='folder-picker']");
-			if (!el) throw new Error("fallback picker did not open");
-			return el;
-		});
+		const picker = await openDraftBrowsePicker();
 		expect(picker.textContent).toContain("OS dialog unavailable");
 		expect(await within(picker).findByRole("option", { name: "fallback-dir" })).toBeTruthy();
 	});

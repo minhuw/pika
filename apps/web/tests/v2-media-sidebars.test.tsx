@@ -1,511 +1,260 @@
 import { cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-	captureElementRegionDataUrl,
-	FULL_FRAME_RECT,
-	normalizeClientPoint,
-	normalizeDragRect,
-	VisualPinOverlay,
-} from "../src/nodes/panes/VisualPinOverlay";
-import {
-	BrowserModeSidebar,
-	type BrowserConsoleError,
-	type BrowserPinnedElement,
-} from "../src/nodes/workspace/BrowserModeSidebar";
-import {
-	DesktopModeSidebar,
-	type DesktopSidebarDisplay,
-	type DesktopSidebarNode,
-	type DesktopSidebarSnapshot,
-} from "../src/nodes/workspace/DesktopModeSidebar";
+import { captureElementRegionDataUrl, FULL_FRAME_RECT, normalizeClientPoint, normalizeDragRect, VisualPinOverlay } from "../src/nodes/panes/VisualPinOverlay";
+import { BrowserModeSidebar, type BrowserConsoleError, type BrowserPinnedElement } from "../src/nodes/workspace/BrowserModeSidebar";
+import { DesktopModeSidebar, type DesktopSidebarDisplay, type DesktopSidebarNode, type DesktopSidebarSnapshot } from "../src/nodes/workspace/DesktopModeSidebar";
 
 const FORBIDDEN_GLYPHS = /[⚡🛡💬⚠⊕⊞◔×✦🌐🖥🖼📄✎]/u;
+const BOUNDS = { left: 100, top: 50, width: 400, height: 200 };
+const q = <T extends Element = HTMLElement>(root: ParentNode, sel: string) => root.querySelector<T>(sel)!;
+const has = (actual: string | null | undefined, ...parts: string[]) => { for (const p of parts) expect(actual).toContain(p); };
+const ptr = (el: Element, type: "pointerDown" | "pointerMove" | "pointerUp", pointerId: number, clientX: number, clientY: number) =>
+	fireEvent[type](el, { pointerId, ...(type !== "pointerMove" ? { button: 0 } : {}), clientX, clientY });
+const mockRect = (el: Element, rect: typeof BOUNDS) =>
+	vi.spyOn(el, "getBoundingClientRect").mockReturnValue({ x: rect.left, y: rect.top, ...rect, right: rect.left + rect.width, bottom: rect.top + rect.height, toJSON: () => rect } as DOMRect);
 
-function mockElementRect(element: Element, rect: { left: number; top: number; width: number; height: number }) {
-	vi.spyOn(element, "getBoundingClientRect").mockReturnValue({
-		x: rect.left,
-		y: rect.top,
-		left: rect.left,
-		top: rect.top,
-		width: rect.width,
-		height: rect.height,
-		right: rect.left + rect.width,
-		bottom: rect.top + rect.height,
-		toJSON: () => rect,
-	} as DOMRect);
+function assertHeader(root: ParentNode, heading: string, darwin: boolean, onCollapse?: ReturnType<typeof vi.fn>) {
+	const header = q(root, "[data-rail-header]");
+	has(header.className, "h-10", darwin ? "pl-7" : "pl-2.5");
+	expect([header.hasAttribute("data-electron-drag"), header.querySelector("[data-sidebar-heading]")?.textContent]).toEqual([darwin, heading]);
+	if (onCollapse) { const btn = q<HTMLButtonElement>(root, "[data-toggle-rail]"); expect(btn).not.toBeNull(); fireEvent.click(btn); expect(onCollapse).toHaveBeenCalledTimes(1); }
 }
 
-afterEach(() => {
-	cleanup();
-});
+function assertCleanHeadings(root: ParentNode, expected: string[]) {
+	const headings = [...root.querySelectorAll("h3")];
+	expect(headings.map((h) => h.textContent)).toEqual(expected);
+	for (const h of headings) expect(h.className).not.toContain("uppercase");
+	expect(root.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
+}
+
+function assertSelectAndRemove(row: Element, removeBtn: Element, onSelect: ReturnType<typeof vi.fn>, selectArg: unknown, onRemove: ReturnType<typeof vi.fn>, removeArg: string) {
+	fireEvent.click(row);
+	expect(onSelect).toHaveBeenCalledTimes(1);
+	expect(onSelect).toHaveBeenCalledWith(selectArg);
+	fireEvent.click(removeBtn);
+	expect(onRemove).toHaveBeenCalledWith(removeArg);
+	expect(onSelect).toHaveBeenCalledTimes(1);
+}
+
+function mountRegion(rect: typeof BOUNDS) {
+	const [onSelectRegion, onCancel] = [vi.fn(), vi.fn()];
+	const view = render(<VisualPinOverlay active mode="region" onSelectRegion={onSelectRegion} onCancel={onCancel} />);
+	const overlay = q(view.container, '[data-visual-pin-overlay="region"]');
+	mockRect(overlay, rect);
+	return { ...view, overlay, onSelectRegion, onCancel };
+}
+
+afterEach(() => cleanup());
 
 describe("BrowserModeSidebar", () => {
 	it("matches AgentRail/CodeSidebar 40px macOS drag header craft and collapses cleanly", () => {
 		const onCollapse = vi.fn();
 		const { container, rerender } = render(<BrowserModeSidebar darwinDesktop onCollapse={onCollapse} />);
-
-		const sidebar = container.querySelector<HTMLElement>("[data-browser-sidebar]")!;
+		const sidebar = q(container, "[data-browser-sidebar]");
 		expect(sidebar).not.toBeNull();
-		const header = sidebar.querySelector<HTMLElement>("[data-rail-header]")!;
-		expect(header.className).toContain("h-10");
-		expect(header.className).toContain("pl-7");
-		expect(header.hasAttribute("data-electron-drag")).toBe(true);
-		expect(header.querySelector("[data-sidebar-heading]")?.textContent).toBe("Browser");
-
-		const collapseBtn = sidebar.querySelector<HTMLButtonElement>("[data-toggle-rail]")!;
-		expect(collapseBtn).not.toBeNull();
-		fireEvent.click(collapseBtn);
-		expect(onCollapse).toHaveBeenCalledTimes(1);
-
-		// Empty hints for Pages and Pinned elements; Console section omitted when empty.
-		expect(sidebar.querySelector("[data-browser-pages-empty]")).not.toBeNull();
-		expect(sidebar.querySelector("[data-browser-pins-empty]")).not.toBeNull();
+		assertHeader(sidebar, "Browser", true, onCollapse);
+		expect([sidebar.querySelector("[data-browser-pages-empty]"), sidebar.querySelector("[data-browser-pins-empty]")]).not.toContain(null);
 		expect(sidebar.querySelector("[data-browser-console-section]")).toBeNull();
 		expect(sidebar.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
-
 		rerender(<BrowserModeSidebar darwinDesktop={false} onCollapse={onCollapse} />);
-		const webHeader = container.querySelector<HTMLElement>("[data-rail-header]")!;
-		expect(webHeader.className).toContain("pl-2.5");
-		expect(webHeader.hasAttribute("data-electron-drag")).toBe(false);
+		assertHeader(container, "Browser", false);
 	});
 
 	it("renders Pages, Pinned elements, and Console errors with flat .ws-nav-row styling and full interactions", () => {
-		const onNavigate = vi.fn();
-		const onSelectPin = vi.fn();
-		const onRemovePin = vi.fn();
-		const onAskError = vi.fn();
-
-		const pins: BrowserPinnedElement[] = [
-			{ id: "pin-1", selector: "button.submit-btn", text: "Sign in" },
-			{ id: "pin-2", selector: "#email-input" },
-		];
-		const errors: BrowserConsoleError[] = [
-			{ id: "err-1", message: "TypeError: Cannot read properties of undefined", source: "login.tsx", line: 42 },
-			{ id: "err-2", message: "Failed to load resource: 500", source: "/api/session" },
-		];
-
+		const [onNavigate, onSelectPin, onRemovePin, onAskError] = [vi.fn(), vi.fn(), vi.fn(), vi.fn()];
+		const pins: BrowserPinnedElement[] = [{ id: "pin-1", selector: "button.submit-btn", text: "Sign in" }, { id: "pin-2", selector: "#email-input" }];
+		const errors: BrowserConsoleError[] = [{ id: "err-1", message: "TypeError: Cannot read properties of undefined", source: "login.tsx", line: 42 }, { id: "err-2", message: "Failed to load resource: 500", source: "/api/session" }];
 		const { container } = render(
 			<BrowserModeSidebar
-				activeUrl="http://localhost:5173/login"
-				activeTitle="Login"
-				recentPages={[
-					"http://localhost:5173/login",
-					{ url: "http://localhost:5173/dashboard", title: "Dashboard" },
-					"https://docs.example.com/",
-				]}
-				pinnedElements={pins}
-				consoleErrors={errors}
-				onNavigate={onNavigate}
-				onSelectPin={onSelectPin}
-				onRemovePin={onRemovePin}
-				onAskError={onAskError}
+				activeUrl="http://localhost:5173/login" activeTitle="Login" pinnedElements={pins} consoleErrors={errors}
+				recentPages={["http://localhost:5173/login", { url: "http://localhost:5173/dashboard", title: "Dashboard" }, "https://docs.example.com/"]}
+				{...{ onNavigate, onSelectPin, onRemovePin, onAskError }}
 			/>,
 		);
+		const sidebar = q(container, "[data-browser-sidebar]");
+		assertCleanHeadings(sidebar, ["Pages", "Pinned elements", "Console"]);
 
-		const sidebar = container.querySelector<HTMLElement>("[data-browser-sidebar]")!;
-
-		// No ALL-CAPS section headings and zero forbidden glyphs.
-		const headings = [...sidebar.querySelectorAll("h3")];
-		expect(headings.map((h) => h.textContent)).toEqual(["Pages", "Pinned elements", "Console"]);
-		for (const heading of headings) {
-			expect(heading.className).not.toContain("uppercase");
-		}
-		expect(sidebar.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
-
-		// Pages deduplicated, active highlighted, and clickable to navigate.
 		const pageRows = sidebar.querySelectorAll<HTMLButtonElement>("[data-browser-page-row]");
-		expect(pageRows).toHaveLength(3);
-		expect(pageRows[0]!.dataset.active).toBe("true");
-		expect(pageRows[0]!.getAttribute("aria-current")).toBe("page");
-		expect(pageRows[0]!.className).toContain("ws-nav-row");
-		expect(pageRows[0]!.textContent).toContain("Login");
-		expect(pageRows[0]!.textContent).toContain("localhost:5173/login");
-		expect(pageRows[2]!.textContent).toBe("docs.example.com");
-
+		expect([pageRows.length, pageRows[0]!.dataset.active, pageRows[0]!.getAttribute("aria-current"), pageRows[2]!.textContent]).toEqual([3, "true", "page", "docs.example.com"]);
+		has(pageRows[0]!.className, "ws-nav-row");
+		has(pageRows[0]!.textContent, "Login", "localhost:5173/login");
 		fireEvent.click(pageRows[1]!);
 		expect(onNavigate).toHaveBeenCalledWith("http://localhost:5173/dashboard");
 
-		// Pinned elements select and remove cleanly without bubbling.
-		const pinRow = sidebar.querySelector<HTMLButtonElement>('[data-browser-pin-row="pin-1"]')!;
-		expect(pinRow.className).toContain("ws-nav-row");
-		expect(pinRow.textContent).toContain("button.submit-btn");
-		expect(pinRow.textContent).toContain("Sign in");
-		fireEvent.click(pinRow);
-		expect(onSelectPin).toHaveBeenCalledTimes(1);
-		expect(onSelectPin).toHaveBeenCalledWith(pins[0]);
+		const pinRow = q<HTMLButtonElement>(sidebar, '[data-browser-pin-row="pin-1"]');
+		has(pinRow.className, "ws-nav-row");
+		has(pinRow.textContent, "button.submit-btn", "Sign in");
+		assertSelectAndRemove(pinRow, q(sidebar, '[data-browser-pin-remove="pin-1"]'), onSelectPin, pins[0], onRemovePin, "pin-1");
 
-		const removePinBtn = sidebar.querySelector<HTMLButtonElement>('[data-browser-pin-remove="pin-1"]')!;
-		fireEvent.click(removePinBtn);
-		expect(onRemovePin).toHaveBeenCalledWith("pin-1");
-		expect(onSelectPin).toHaveBeenCalledTimes(1);
-
-		// Console errors rendered and clickable to ask Companion Agent.
-		const consoleSection = sidebar.querySelector("[data-browser-console-section]");
-		expect(consoleSection).not.toBeNull();
-		const errRow = sidebar.querySelector<HTMLButtonElement>('[data-browser-console-row="err-1"]')!;
-		expect(errRow.textContent).toContain("TypeError: Cannot read properties of undefined");
-		expect(errRow.textContent).toContain("login.tsx:42");
+		expect(sidebar.querySelector("[data-browser-console-section]")).not.toBeNull();
+		const errRow = q<HTMLButtonElement>(sidebar, '[data-browser-console-row="err-1"]');
+		has(errRow.textContent, "TypeError: Cannot read properties of undefined", "login.tsx:42");
 		fireEvent.click(errRow);
 		expect(onAskError).toHaveBeenCalledWith(errors[0]);
 	});
 
 	it("prepends standalone activeUrl when it is not yet present in recentPages", () => {
-		const { container } = render(
-			<BrowserModeSidebar activeUrl="https://pika.local/settings" recentPages={["https://pika.local/home"]} />,
-		);
-		const rows = [...container.querySelectorAll<HTMLButtonElement>("[data-browser-page-row]")];
-		expect(rows.map((r) => r.dataset.browserPageRow)).toEqual(["https://pika.local/settings", "https://pika.local/home"]);
-		expect(rows[0]!.dataset.active).toBe("true");
-		expect(rows[1]!.dataset.active).toBeUndefined();
+		const { container } = render(<BrowserModeSidebar activeUrl="https://pika.local/settings" recentPages={["https://pika.local/home"]} />);
+		expect([...container.querySelectorAll<HTMLButtonElement>("[data-browser-page-row]")].map((r) => [r.dataset.browserPageRow, r.dataset.active])).toEqual([["https://pika.local/settings", "true"], ["https://pika.local/home", undefined]]);
 	});
 });
 
 describe("DesktopModeSidebar", () => {
-	const nodes: DesktopSidebarNode[] = [
-		{ id: "n-mini", name: "mac-mini", online: true, rtcCapable: true },
-		{ id: "n-linux", name: "build-box", online: true, rtcCapable: false },
-		{ id: "n-offline", name: "lab-imac", online: false, rtcCapable: true },
-	];
-	const displays: DesktopSidebarDisplay[] = [
-		{ id: "disp-1", label: "Display 1", resolution: "2560x1440", active: true },
-		{ id: "disp-2", label: "Display 2", resolution: "1920x1080", active: false },
-	];
 	const baseNow = 1_700_000_000_000;
-	const snapshots: DesktopSidebarSnapshot[] = [
-		{ id: "snap-1", label: "Desktop crop (0.42, 0.18)", timestamp: baseNow - 20_000 },
-		{ id: "snap-2", label: "Full frame", timestamp: baseNow - 5 * 60_000 },
-	];
+	const nodes: DesktopSidebarNode[] = [{ id: "n-mini", name: "mac-mini", online: true, rtcCapable: true }, { id: "n-linux", name: "build-box", online: true, rtcCapable: false }, { id: "n-offline", name: "lab-imac", online: false, rtcCapable: true }];
+	const displays: DesktopSidebarDisplay[] = [{ id: "disp-1", label: "Display 1", resolution: "2560x1440", active: true }, { id: "disp-2", label: "Display 2", resolution: "1920x1080", active: false }];
+	const snapshots: DesktopSidebarSnapshot[] = [{ id: "snap-1", label: "Desktop crop (0.42, 0.18)", timestamp: baseNow - 20_000 }, { id: "snap-2", label: "Full frame", timestamp: baseNow - 5 * 60_000 }];
 
 	it("renders 40px macOS drag header, Nodes, Displays + Lease indicator, and Snapshots with Anti-Slop craft", () => {
-		const onCollapse = vi.fn();
-		const onSelectNode = vi.fn();
-		const onSelectDisplay = vi.fn();
-		const onSelectSnapshot = vi.fn();
-		const onRemoveSnapshot = vi.fn();
-
-		const { container, rerender } = render(
-			<DesktopModeSidebar
-				darwinDesktop
-				nodes={nodes}
-				activeNodeId="n-mini"
-				onSelectNode={onSelectNode}
-				displays={displays}
-				onSelectDisplay={onSelectDisplay}
-				leaseMode="view_only"
-				snapshots={snapshots}
-				onSelectSnapshot={onSelectSnapshot}
-				onRemoveSnapshot={onRemoveSnapshot}
-				onCollapse={onCollapse}
-				now={baseNow}
-			/>,
-		);
-
-		const sidebar = container.querySelector<HTMLElement>("[data-desktop-sidebar]")!;
+		const [onCollapse, onSelectNode, onSelectDisplay, onSelectSnapshot, onRemoveSnapshot] = [vi.fn(), vi.fn(), vi.fn(), vi.fn(), vi.fn()];
+		const { container, rerender } = render(<DesktopModeSidebar darwinDesktop activeNodeId="n-mini" leaseMode="view_only" now={baseNow} {...{ nodes, displays, snapshots, onCollapse, onSelectNode, onSelectDisplay, onSelectSnapshot, onRemoveSnapshot }} />);
+		const sidebar = q(container, "[data-desktop-sidebar]");
 		expect(sidebar).not.toBeNull();
-		const header = sidebar.querySelector<HTMLElement>("[data-rail-header]")!;
-		expect(header.className).toContain("h-10");
-		expect(header.className).toContain("pl-7");
-		expect(header.hasAttribute("data-electron-drag")).toBe(true);
-		expect(header.querySelector("[data-sidebar-heading]")?.textContent).toBe("Displays");
+		assertHeader(sidebar, "Displays", true, onCollapse);
+		assertCleanHeadings(sidebar, ["Nodes", "Displays", "Snapshots"]);
 
-		fireEvent.click(sidebar.querySelector<HTMLButtonElement>("[data-toggle-rail]")!);
-		expect(onCollapse).toHaveBeenCalledTimes(1);
+		const miniRow = q<HTMLButtonElement>(sidebar, '[data-desktop-node-row="n-mini"]');
+		expect([miniRow.dataset.active, miniRow.getAttribute("aria-current")]).toEqual(["true", "page"]);
+		has(miniRow.className, "ws-nav-row");
+		has(q(miniRow, '[data-node-status-dot="online"]').className, "size-[6px]", "bg-green-glyph");
 
-		// Quiet title-case headings and zero forbidden glyphs.
-		const headings = [...sidebar.querySelectorAll("h3")];
-		expect(headings.map((h) => h.textContent)).toEqual(["Nodes", "Displays", "Snapshots"]);
-		for (const heading of headings) {
-			expect(heading.className).not.toContain("uppercase");
-		}
-		expect(sidebar.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
-
-		// Nodes section: 6px online dot, active node highlight, No RTC & Offline hints, click handler.
-		const miniRow = sidebar.querySelector<HTMLButtonElement>('[data-desktop-node-row="n-mini"]')!;
-		expect(miniRow.dataset.active).toBe("true");
-		expect(miniRow.getAttribute("aria-current")).toBe("page");
-		expect(miniRow.className).toContain("ws-nav-row");
-		const onlineDot = miniRow.querySelector<HTMLElement>('[data-node-status-dot="online"]')!;
-		expect(onlineDot.className).toContain("size-[6px]");
-		expect(onlineDot.className).toContain("bg-green-glyph");
-
-		const linuxRow = sidebar.querySelector<HTMLButtonElement>('[data-desktop-node-row="n-linux"]')!;
-		expect(linuxRow.textContent).toContain("No RTC");
+		const linuxRow = q<HTMLButtonElement>(sidebar, '[data-desktop-node-row="n-linux"]');
+		has(linuxRow.textContent, "No RTC");
 		fireEvent.click(linuxRow);
 		expect(onSelectNode).toHaveBeenCalledWith("n-linux");
 
-		const offlineRow = sidebar.querySelector<HTMLButtonElement>('[data-desktop-node-row="n-offline"]')!;
-		expect(offlineRow.textContent).toContain("Offline");
-		expect(offlineRow.querySelector('[data-node-status-dot="offline"]')?.className).toContain("size-[6px]");
+		const offlineRow = q<HTMLButtonElement>(sidebar, '[data-desktop-node-row="n-offline"]');
+		has(offlineRow.textContent, "Offline");
+		has(offlineRow.querySelector('[data-node-status-dot="offline"]')?.className, "size-[6px]");
 
-		// Displays section + View-only lease indicator.
-		const leaseEl = sidebar.querySelector<HTMLElement>('[data-desktop-lease-indicator="view_only"]')!;
-		expect(leaseEl.textContent).toContain("View-only");
-
-		const disp1 = sidebar.querySelector<HTMLButtonElement>('[data-desktop-display-row="disp-1"]')!;
-		const disp2 = sidebar.querySelector<HTMLButtonElement>('[data-desktop-display-row="disp-2"]')!;
-		expect(disp1.dataset.active).toBe("true");
-		expect(disp1.textContent).toContain("2560x1440");
-		expect(disp2.dataset.active).toBeUndefined();
+		has(q(sidebar, '[data-desktop-lease-indicator="view_only"]').textContent, "View-only");
+		const [disp1, disp2] = [q<HTMLButtonElement>(sidebar, '[data-desktop-display-row="disp-1"]'), q<HTMLButtonElement>(sidebar, '[data-desktop-display-row="disp-2"]')];
+		expect([disp1.dataset.active, disp2.dataset.active]).toEqual(["true", undefined]);
+		has(disp1.textContent, "2560x1440");
 		fireEvent.click(disp2);
 		expect(onSelectDisplay).toHaveBeenCalledWith("disp-2");
 
-		// Snapshots section: attach & remove without bubbling, deterministic relative timestamps.
-		const snap1 = sidebar.querySelector<HTMLButtonElement>('[data-desktop-snapshot-row="snap-1"]')!;
-		const snap2 = sidebar.querySelector<HTMLButtonElement>('[data-desktop-snapshot-row="snap-2"]')!;
-		expect(snap1.querySelector("[data-snapshot-age]")?.textContent).toBe("now");
-		expect(snap2.querySelector("[data-snapshot-age]")?.textContent).toBe("5m");
+		const snap1 = q<HTMLButtonElement>(sidebar, '[data-desktop-snapshot-row="snap-1"]');
+		expect([snap1.querySelector("[data-snapshot-age]")?.textContent, q(sidebar, '[data-desktop-snapshot-row="snap-2"] [data-snapshot-age]').textContent]).toEqual(["now", "5m"]);
+		assertSelectAndRemove(snap1, q(sidebar, '[data-desktop-snapshot-remove="snap-1"]'), onSelectSnapshot, snapshots[0], onRemoveSnapshot, "snap-1");
 
-		fireEvent.click(snap1);
-		expect(onSelectSnapshot).toHaveBeenCalledTimes(1);
-		expect(onSelectSnapshot).toHaveBeenCalledWith(snapshots[0]);
-
-		fireEvent.click(sidebar.querySelector<HTMLButtonElement>('[data-desktop-snapshot-remove="snap-1"]')!);
-		expect(onRemoveSnapshot).toHaveBeenCalledWith("snap-1");
-		expect(onSelectSnapshot).toHaveBeenCalledTimes(1);
-
-		// Interactive lease + activeDisplayId override + empty snapshots hint.
-		rerender(
-			<DesktopModeSidebar
-				darwinDesktop={false}
-				nodes={nodes}
-				activeNodeId="n-mini"
-				displays={displays}
-				activeDisplayId="disp-2"
-				leaseMode="interactive"
-				leaseHolder="you"
-				snapshots={[]}
-			/>,
-		);
-		expect(container.querySelector<HTMLElement>("[data-rail-header]")?.hasAttribute("data-electron-drag")).toBe(false);
-		expect(container.querySelector<HTMLElement>('[data-desktop-lease-indicator="interactive"]')?.textContent).toContain("Interactive");
-		expect(container.querySelector<HTMLButtonElement>('[data-desktop-display-row="disp-1"]')?.dataset.active).toBeUndefined();
-		expect(container.querySelector<HTMLButtonElement>('[data-desktop-display-row="disp-2"]')?.dataset.active).toBe("true");
-		expect(container.querySelector("[data-desktop-snapshots-empty]")).not.toBeNull();
+		rerender(<DesktopModeSidebar darwinDesktop={false} nodes={nodes} activeNodeId="n-mini" displays={displays} activeDisplayId="disp-2" leaseMode="interactive" leaseHolder="you" snapshots={[]} />);
+		expect([q(container, "[data-rail-header]").hasAttribute("data-electron-drag"), q<HTMLButtonElement>(container, '[data-desktop-display-row="disp-1"]').dataset.active, q<HTMLButtonElement>(container, '[data-desktop-display-row="disp-2"]').dataset.active, Boolean(container.querySelector("[data-desktop-snapshots-empty]"))]).toEqual([false, undefined, "true", true]);
+		has(q(container, '[data-desktop-lease-indicator="interactive"]').textContent, "Interactive");
 	});
 
 	it("renders quiet empty hints for Nodes, Displays, and Snapshots and formats hour/day snapshot ages", () => {
 		const { container, rerender } = render(<DesktopModeSidebar />);
-		expect(container.querySelector("[data-desktop-nodes-empty]")).not.toBeNull();
-		expect(container.querySelector("[data-desktop-displays-empty]")).not.toBeNull();
-		expect(container.querySelector("[data-desktop-snapshots-empty]")).not.toBeNull();
+		for (const sel of ["[data-desktop-nodes-empty]", "[data-desktop-displays-empty]", "[data-desktop-snapshots-empty]"]) expect(container.querySelector(sel)).not.toBeNull();
 		expect(container.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
-
-		rerender(
-			<DesktopModeSidebar
-				now={baseNow}
-				snapshots={[
-					{ id: "snap-h", label: "Hour snap", timestamp: baseNow - 2 * 3600_000 },
-					{ id: "snap-d", label: "Day snap", timestamp: baseNow - 3 * 86_400_000 },
-				]}
-			/>,
-		);
-		expect(container.querySelector('[data-desktop-snapshot-row="snap-h"] [data-snapshot-age]')?.textContent).toBe("2h");
-		expect(container.querySelector('[data-desktop-snapshot-row="snap-d"] [data-snapshot-age]')?.textContent).toBe("3d");
+		rerender(<DesktopModeSidebar now={baseNow} snapshots={[{ id: "snap-h", label: "Hour snap", timestamp: baseNow - 2 * 3600_000 }, { id: "snap-d", label: "Day snap", timestamp: baseNow - 3 * 86_400_000 }]} />);
+		expect([q(container, '[data-desktop-snapshot-row="snap-h"] [data-snapshot-age]').textContent, q(container, '[data-desktop-snapshot-row="snap-d"] [data-snapshot-age]').textContent]).toEqual(["2h", "3d"]);
 	});
 });
 
 describe("VisualPinOverlay helpers", () => {
-	const bounds = { left: 100, top: 50, width: 400, height: 200 };
-
 	it("normalizes client points and clamps out-of-bounds and degenerate values strictly to [0, 1]", () => {
-		expect(normalizeClientPoint(100, 50, bounds)).toEqual({ x: 0, y: 0 });
-		expect(normalizeClientPoint(300, 150, bounds)).toEqual({ x: 0.5, y: 0.5 });
-		expect(normalizeClientPoint(500, 250, bounds)).toEqual({ x: 1, y: 1 });
-		expect(normalizeClientPoint(-999, -50, bounds)).toEqual({ x: 0, y: 0 });
-		expect(normalizeClientPoint(9999, 5000, bounds)).toEqual({ x: 1, y: 1 });
-		expect(normalizeClientPoint(Number.NaN, Number.POSITIVE_INFINITY, bounds)).toEqual({ x: 0, y: 0 });
-		expect(normalizeClientPoint(200, 100, { left: 0, top: 0, width: 0, height: 0 })).toEqual({ x: 0, y: 0 });
+		const cases: Array<[number, number, typeof BOUNDS, { x: number; y: number }]> = [
+			[100, 50, BOUNDS, { x: 0, y: 0 }], [300, 150, BOUNDS, { x: 0.5, y: 0.5 }], [500, 250, BOUNDS, { x: 1, y: 1 }], [-999, -50, BOUNDS, { x: 0, y: 0 }],
+			[9999, 5000, BOUNDS, { x: 1, y: 1 }], [Number.NaN, Number.POSITIVE_INFINITY, BOUNDS, { x: 0, y: 0 }], [200, 100, { left: 0, top: 0, width: 0, height: 0 }, { x: 0, y: 0 }],
+		];
+		for (const [x, y, b, expected] of cases) expect(normalizeClientPoint(x, y, b)).toEqual(expected);
 	});
 
 	it("computes normalized drag rects in any drag direction and clamps strictly within [0, 1]", () => {
-		// Top-left to bottom-right with client bounds.
-		expect(normalizeDragRect({ x: 200, y: 100 }, { x: 400, y: 200 }, bounds)).toEqual({
-			x: 0.25,
-			y: 0.25,
-			width: 0.5,
-			height: 0.5,
-		});
-
-		// Reversed drag (bottom-right to top-left) with out-of-bounds endpoints.
-		const reversed = normalizeDragRect({ x: 650, y: 400 }, { x: 20, y: 10 }, bounds);
-		expect(reversed).toEqual({ x: 0, y: 0, width: 1, height: 1 });
-		expect(reversed.x + reversed.width).toBeLessThanOrEqual(1);
-		expect(reversed.y + reversed.height).toBeLessThanOrEqual(1);
-
-		// Already-normalized points (no bounds argument).
-		const direct = normalizeDragRect({ x: 0.8, y: 1.5 }, { x: -0.2, y: 0.25 });
-		expect(direct.x).toBe(0);
-		expect(direct.y).toBeCloseTo(0.25, 6);
-		expect(direct.width).toBeCloseTo(0.8, 6);
-		expect(direct.height).toBeCloseTo(0.75, 6);
+		expect(normalizeDragRect({ x: 200, y: 100 }, { x: 400, y: 200 }, BOUNDS)).toEqual({ x: 0.25, y: 0.25, width: 0.5, height: 0.5 });
+		const rev = normalizeDragRect({ x: 650, y: 400 }, { x: 20, y: 10 }, BOUNDS);
+		expect(rev).toEqual({ x: 0, y: 0, width: 1, height: 1 });
+		expect(rev.x + rev.width).toBeLessThanOrEqual(1);
+		expect(rev.y + rev.height).toBeLessThanOrEqual(1);
+		const dir = normalizeDragRect({ x: 0.8, y: 1.5 }, { x: -0.2, y: 0.25 });
+		expect(dir.x).toBe(0);
+		expect(dir.y).toBeCloseTo(0.25, 6);
+		expect(dir.width).toBeCloseTo(0.8, 6);
+		expect(dir.height).toBeCloseTo(0.75, 6);
 	});
 
 	it("safely guards captureElementRegionDataUrl in jsdom and crops accurately when 2D canvas is available", () => {
-		expect(captureElementRegionDataUrl(null)).toBeNull();
-		expect(captureElementRegionDataUrl(undefined)).toBeNull();
-
-		const img = document.createElement("img");
-		Object.defineProperty(img, "naturalWidth", { value: 1000, configurable: true });
-		Object.defineProperty(img, "naturalHeight", { value: 500, configurable: true });
-
-		// Zero-area rect returns null immediately.
+		expect([captureElementRegionDataUrl(null), captureElementRegionDataUrl(undefined)]).toEqual([null, null]);
+		const sized = <K extends "img" | "video">(tag: K, wk: string, w: number, hk: string, h: number) =>
+			Object.defineProperties(document.createElement(tag), { [wk]: { value: w, configurable: true }, [hk]: { value: h, configurable: true } });
+		const img = sized("img", "naturalWidth", 1000, "naturalHeight", 500);
 		expect(captureElementRegionDataUrl(img, { x: 0.2, y: 0.2, width: 0, height: 0.4 })).toBeNull();
-
-		// Guarded when jsdom canvas getContext returns null.
 		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
 		expect(captureElementRegionDataUrl(img)).toBeNull();
 
-		// Accurate cropped pixel math when canvas 2D context is present.
 		const drawImage = vi.fn();
-		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
-			drawImage,
-		} as unknown as CanvasRenderingContext2D);
+		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
 		const toDataURL = vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue("data:image/png;base64,QUJD");
-
-		const cropped = captureElementRegionDataUrl(
-			img,
-			{ x: 0.2, y: 0.1, width: 0.5, height: 0.4 },
-			{ mimeType: "image/jpeg", quality: 0.85 },
-		);
-		expect(cropped).toBe("data:image/png;base64,QUJD");
+		expect(captureElementRegionDataUrl(img, { x: 0.2, y: 0.1, width: 0.5, height: 0.4 }, { mimeType: "image/jpeg", quality: 0.85 })).toBe("data:image/png;base64,QUJD");
 		expect(drawImage).toHaveBeenCalledWith(img, 200, 50, 500, 200, 0, 0, 500, 200);
 		expect(toDataURL).toHaveBeenCalledWith("image/jpeg", 0.85);
 
-		// Video element full-frame capture with maxDimension downscaling.
 		drawImage.mockClear();
-		const video = document.createElement("video");
-		Object.defineProperty(video, "videoWidth", { value: 2000, configurable: true });
-		Object.defineProperty(video, "videoHeight", { value: 1000, configurable: true });
-
-		const fullVideo = captureElementRegionDataUrl(video, undefined, { maxDimension: 1000 });
-		expect(fullVideo).toBe("data:image/png;base64,QUJD");
+		const video = sized("video", "videoWidth", 2000, "videoHeight", 1000);
+		expect(captureElementRegionDataUrl(video, undefined, { maxDimension: 1000 })).toBe("data:image/png;base64,QUJD");
 		expect(drawImage).toHaveBeenCalledWith(video, 0, 0, 2000, 1000, 0, 0, 1000, 500);
 
-		// Throws inside toDataURL (e.g. tainted cross-origin canvas) are caught safely.
-		toDataURL.mockImplementation(() => {
-			throw new Error("SecurityError: tainted canvas");
-		});
+		toDataURL.mockImplementation(() => { throw new Error("SecurityError: tainted canvas"); });
 		expect(captureElementRegionDataUrl(img)).toBeNull();
 	});
 });
 
 describe("VisualPinOverlay component", () => {
 	it("renders nothing when inactive and pins normalized (x, y) in point mode without leaking clicks to viewport", () => {
-		const onPinPoint = vi.fn();
-		const onViewportClick = vi.fn();
-
-		const { container, rerender } = render(
-			<div onClick={onViewportClick} onMouseDown={onViewportClick}>
-				<VisualPinOverlay active={false} mode="point" onPinPoint={onPinPoint} />
-			</div>,
-		);
+		const [onPinPoint, onViewportClick] = [vi.fn(), vi.fn()];
+		const wrap = (active: boolean) => <div onClick={onViewportClick} onMouseDown={onViewportClick}><VisualPinOverlay active={active} mode="point" onPinPoint={onPinPoint} /></div>;
+		const { container, rerender } = render(wrap(false));
 		expect(container.querySelector("[data-visual-pin-overlay]")).toBeNull();
-
-		rerender(
-			<div onClick={onViewportClick} onMouseDown={onViewportClick}>
-				<VisualPinOverlay active mode="point" onPinPoint={onPinPoint} />
-			</div>,
-		);
-
-		const overlay = container.querySelector<HTMLElement>('[data-visual-pin-overlay="point"]')!;
+		rerender(wrap(true));
+		const overlay = q(container, '[data-visual-pin-overlay="point"]');
 		expect(overlay).not.toBeNull();
-		expect(overlay.className).toContain("cursor-crosshair");
+		has(overlay.className, "cursor-crosshair");
 		expect(overlay.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
-		mockElementRect(overlay, { left: 100, top: 50, width: 400, height: 200 });
+		mockRect(overlay, BOUNDS);
 
-		// Pointer down + up + trailing browser click fires onPinPoint exactly once.
-		fireEvent.pointerDown(overlay, { pointerId: 1, button: 0, clientX: 300, clientY: 150 });
-		fireEvent.pointerUp(overlay, { pointerId: 1, button: 0, clientX: 300, clientY: 150 });
+		ptr(overlay, "pointerDown", 1, 300, 150);
+		ptr(overlay, "pointerUp", 1, 300, 150);
 		fireEvent.click(overlay, { clientX: 300, clientY: 150 });
-
 		expect(onPinPoint).toHaveBeenCalledTimes(1);
 		expect(onPinPoint).toHaveBeenCalledWith({ x: 0.5, y: 0.5 });
 		expect(onViewportClick).not.toHaveBeenCalled();
 
-		// Standalone synthetic click outside bounds clamps strictly to [0, 1].
 		fireEvent.click(overlay, { clientX: 900, clientY: -20 });
 		expect(onPinPoint).toHaveBeenCalledTimes(2);
 		expect(onPinPoint).toHaveBeenLastCalledWith({ x: 1, y: 0 });
 	});
 
-	it("renders 1.5px dashed selection marquee while dragging in region mode and commits cropped rect", () => {
-		const onSelectRegion = vi.fn();
-		const { container } = render(<VisualPinOverlay active mode="region" onSelectRegion={onSelectRegion} />);
-
-		const overlay = container.querySelector<HTMLElement>('[data-visual-pin-overlay="region"]')!;
-		mockElementRect(overlay, { left: 100, top: 50, width: 400, height: 200 });
-
-		fireEvent.pointerDown(overlay, { pointerId: 2, button: 0, clientX: 200, clientY: 100 });
-		expect(container.querySelector("[data-visual-pin-marquee]")).toBeNull();
-
-		fireEvent.pointerMove(overlay, { pointerId: 2, clientX: 400, clientY: 200 });
-		const marquee = container.querySelector<HTMLElement>("[data-visual-pin-marquee]")!;
-		expect(marquee).not.toBeNull();
-		expect(marquee.className).toContain("border-[1.5px]");
-		expect(marquee.className).toContain("border-dashed");
-		expect(marquee.style.left).toBe("25%");
-		expect(marquee.style.top).toBe("25%");
-		expect(marquee.style.width).toBe("50%");
-		expect(marquee.style.height).toBe("50%");
-		expect(overlay.dataset.pinDragging).toBe("true");
-
-		fireEvent.pointerUp(overlay, { pointerId: 2, button: 0, clientX: 400, clientY: 200 });
+	it.each([
+		{ label: "renders 1.5px dashed selection marquee while dragging in region mode and commits cropped rect", rect: BOUNDS, id: 2, from: [200, 100] as const, to: [400, 200] as const, checkMarquee: true, expected: [{ x: 0.25, y: 0.25, width: 0.5, height: 0.5 }, "crop"] as const },
+		{ label: "captures full frame on single click (below drag threshold) in region mode", rect: { left: 0, top: 0, width: 400, height: 200 }, id: 3, from: [120, 80] as const, to: [123, 82] as const, checkMarquee: false, expected: [FULL_FRAME_RECT, "full"] as const },
+		{ label: "clamps reversed out-of-bounds drag in region mode strictly to [0, 1]", rect: { left: 100, top: 50, width: 200, height: 100 }, id: 5, from: [250, 125] as const, to: [20, 10] as const, checkMarquee: null, expected: [{ x: 0, y: 0, width: 0.75, height: 0.75 }, "crop"] as const },
+	])("$label", ({ rect, id, from, to, checkMarquee, expected }) => {
+		const { container, overlay, onSelectRegion } = mountRegion(rect);
+		ptr(overlay, "pointerDown", id, from[0], from[1]);
+		if (checkMarquee === true) expect(container.querySelector("[data-visual-pin-marquee]")).toBeNull();
+		ptr(overlay, "pointerMove", id, to[0], to[1]);
+		if (checkMarquee === true) {
+			const m = q(container, "[data-visual-pin-marquee]");
+			expect(m).not.toBeNull();
+			has(m.className, "border-[1.5px]", "border-dashed");
+			expect([m.style.left, m.style.top, m.style.width, m.style.height, overlay.dataset.pinDragging]).toEqual(["25%", "25%", "50%", "50%", "true"]);
+		} else if (checkMarquee === false) expect(container.querySelector("[data-visual-pin-marquee]")).toBeNull();
+		ptr(overlay, "pointerUp", id, to[0], to[1]);
 		expect(container.querySelector("[data-visual-pin-marquee]")).toBeNull();
 		expect(onSelectRegion).toHaveBeenCalledTimes(1);
-		expect(onSelectRegion).toHaveBeenCalledWith({ x: 0.25, y: 0.25, width: 0.5, height: 0.5 }, "crop");
-	});
-
-	it("captures full frame on single click (below drag threshold) in region mode", () => {
-		const onSelectRegion = vi.fn();
-		const { container } = render(<VisualPinOverlay active mode="region" onSelectRegion={onSelectRegion} />);
-
-		const overlay = container.querySelector<HTMLElement>('[data-visual-pin-overlay="region"]')!;
-		mockElementRect(overlay, { left: 0, top: 0, width: 400, height: 200 });
-
-		// Small pointer jitter under default 8px threshold -> full frame.
-		fireEvent.pointerDown(overlay, { pointerId: 3, button: 0, clientX: 120, clientY: 80 });
-		fireEvent.pointerMove(overlay, { pointerId: 3, clientX: 123, clientY: 82 });
-		expect(container.querySelector("[data-visual-pin-marquee]")).toBeNull();
-		fireEvent.pointerUp(overlay, { pointerId: 3, button: 0, clientX: 123, clientY: 82 });
-
-		expect(onSelectRegion).toHaveBeenCalledTimes(1);
-		expect(onSelectRegion).toHaveBeenCalledWith(FULL_FRAME_RECT, "full");
+		expect(onSelectRegion).toHaveBeenCalledWith(...expected);
 	});
 
 	it("cancels picking and clears active marquee on Escape without firing selection on subsequent pointerUp", () => {
-		const onSelectRegion = vi.fn();
-		const onCancel = vi.fn();
-		const { container } = render(<VisualPinOverlay active mode="region" onSelectRegion={onSelectRegion} onCancel={onCancel} />);
-
-		const overlay = container.querySelector<HTMLElement>('[data-visual-pin-overlay="region"]')!;
-		mockElementRect(overlay, { left: 0, top: 0, width: 400, height: 200 });
-
-		fireEvent.pointerDown(overlay, { pointerId: 4, button: 0, clientX: 40, clientY: 40 });
-		fireEvent.pointerMove(overlay, { pointerId: 4, clientX: 240, clientY: 140 });
+		const { container, overlay, onSelectRegion, onCancel } = mountRegion({ left: 0, top: 0, width: 400, height: 200 });
+		ptr(overlay, "pointerDown", 4, 40, 40);
+		ptr(overlay, "pointerMove", 4, 240, 140);
 		expect(container.querySelector("[data-visual-pin-marquee]")).not.toBeNull();
-
 		fireEvent.keyDown(window, { key: "Escape" });
 		expect(onCancel).toHaveBeenCalledTimes(1);
 		expect(container.querySelector("[data-visual-pin-marquee]")).toBeNull();
-
-		// Releasing mouse after Escape must not commit a crop.
-		fireEvent.pointerUp(overlay, { pointerId: 4, button: 0, clientX: 240, clientY: 140 });
+		ptr(overlay, "pointerUp", 4, 240, 140);
 		expect(onSelectRegion).not.toHaveBeenCalled();
-	});
-
-	it("clamps reversed out-of-bounds drag in region mode strictly to [0, 1]", () => {
-		const onSelectRegion = vi.fn();
-		const { container } = render(<VisualPinOverlay active mode="region" onSelectRegion={onSelectRegion} />);
-
-		const overlay = container.querySelector<HTMLElement>('[data-visual-pin-overlay="region"]')!;
-		mockElementRect(overlay, { left: 100, top: 50, width: 200, height: 100 });
-
-		// Drag bottom-right -> past top-left outside overlay bounds.
-		fireEvent.pointerDown(overlay, { pointerId: 5, button: 0, clientX: 250, clientY: 125 });
-		fireEvent.pointerMove(overlay, { pointerId: 5, clientX: 20, clientY: 10 });
-		fireEvent.pointerUp(overlay, { pointerId: 5, button: 0, clientX: 20, clientY: 10 });
-
-		expect(onSelectRegion).toHaveBeenCalledTimes(1);
-		expect(onSelectRegion).toHaveBeenCalledWith({ x: 0, y: 0, width: 0.75, height: 0.75 }, "crop");
 	});
 });

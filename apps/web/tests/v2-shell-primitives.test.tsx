@@ -3,39 +3,24 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { storageKey } from "../src/lib/storage";
 import { ActivityRail, type ActivityRailProps } from "../src/nodes/chrome/ActivityRail";
 import { WorkspaceTopStrip } from "../src/nodes/chrome/Chrome";
-import {
-	getPikaArchiveSectionLabel,
-	isPikaArchiveSection,
-	PIKA_ARCHIVE_SECTIONS,
-	PikaArchiveCanvas,
-	PikaArchiveSidebar,
-	type PikaArchiveSection,
-} from "../src/nodes/chrome/PikaArchiveView";
-import type { AgentInfo } from "../src/nodes/contract";
+import { getPikaArchiveSectionLabel, isPikaArchiveSection, PIKA_ARCHIVE_SECTIONS, PikaArchiveCanvas, PikaArchiveSidebar, type PikaArchiveSection } from "../src/nodes/chrome/PikaArchiveView";
+import type { AgentRunState } from "../src/nodes/contract";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
-import { AgentStatusBadge } from "../src/nodes/workspace/status";
 import {
-	DEFAULT_MAJOR_MODE,
-	DEFAULT_SHELL_DOMAIN,
-	getMajorModeMeta,
-	isMajorMode,
-	isShellDomain,
-	loadSessionMajorMode,
-	MAJOR_MODES,
-	MAX_SESSION_MAJOR_MODES,
-	SESSION_MAJOR_MODES_KEY,
-	saveSessionMajorMode,
+	DEFAULT_MAJOR_MODE, DEFAULT_SHELL_DOMAIN, getMajorModeMeta, isMajorMode, isShellDomain,
+	loadSessionMajorMode, MAJOR_MODES, MAX_SESSION_MAJOR_MODES, SESSION_MAJOR_MODES_KEY, saveSessionMajorMode,
 } from "../src/nodes/workspace/majorMode";
+import { AgentStatusBadge } from "../src/nodes/workspace/status";
 import { firstRender, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
+import { makeAgent } from "./support/workspace";
 
 const FORBIDDEN_GLYPHS = /[⚡🛡💬⚠⊕⊞◔]/u;
+const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel);
 
 afterEach(() => {
 	cleanup();
-	for (const meta of document.querySelectorAll('meta[name="pika-base"], meta[name="pika-storage-base"]')) {
-		meta.remove();
-	}
+	for (const meta of document.querySelectorAll('meta[name="pika-base"], meta[name="pika-storage-base"]')) meta.remove();
 });
 
 describe("majorMode", () => {
@@ -45,43 +30,23 @@ describe("majorMode", () => {
 		expect(MAJOR_MODES.map((m) => m.id)).toEqual(["agent", "code", "writing", "browser", "desktop"]);
 
 		for (const mode of MAJOR_MODES) {
-			expect(mode.label.length).toBeGreaterThan(0);
-			expect(mode.shortLabel.length).toBeGreaterThan(0);
-			expect(mode.sidebarHeading.length).toBeGreaterThan(0);
-			expect(mode.shortcutHint.length).toBeGreaterThan(0);
+			for (const field of [mode.label, mode.shortLabel, mode.sidebarHeading, mode.shortcutHint]) expect(field.length).toBeGreaterThan(0);
 			expect(getMajorModeMeta(mode.id)).toEqual(mode);
 			expect(isMajorMode(mode.id)).toBe(true);
 		}
-
-		expect(isMajorMode("unknown")).toBe(false);
-		expect(isMajorMode(null)).toBe(false);
-		expect(isMajorMode(123)).toBe(false);
-
-		expect(isShellDomain("agents")).toBe(true);
-		expect(isShellDomain("conversations")).toBe(true);
-		expect(isShellDomain("chatrooms")).toBe(true);
-		expect(isShellDomain("pika")).toBe(true);
+		for (const bad of ["unknown", null, 123]) expect(isMajorMode(bad)).toBe(false);
+		for (const domain of ["agents", "conversations", "chatrooms", "pika"]) expect(isShellDomain(domain)).toBe(true);
 		expect(isShellDomain("dashboard")).toBe(false);
 	});
 
 	it("persists and loads per-session Major Mode via base-scoped storageKey", () => {
-		expect(loadSessionMajorMode(undefined)).toBe("agent");
-		expect(loadSessionMajorMode("   ")).toBe("agent");
-		expect(loadSessionMajorMode("node-1:agent-1")).toBe("agent");
+		for (const key of [undefined, "   ", "node-1:agent-1"]) expect(loadSessionMajorMode(key)).toBe("agent");
 
 		saveSessionMajorMode("node-1:agent-1", "writing");
 		saveSessionMajorMode("node-1:agent-2", "code");
+		expect([loadSessionMajorMode("node-1:agent-1"), loadSessionMajorMode("node-1:agent-2"), loadSessionMajorMode("node-1:agent-3")]).toEqual(["writing", "code", "agent"]);
 
-		expect(loadSessionMajorMode("node-1:agent-1")).toBe("writing");
-		expect(loadSessionMajorMode("node-1:agent-2")).toBe("code");
-		expect(loadSessionMajorMode("node-1:agent-3")).toBe("agent");
-
-		// Verifies base-scoped keying through `storageKey`.
-		const meta = document.createElement("meta");
-		meta.name = "pika-base";
-		meta.content = "/sub";
-		document.head.appendChild(meta);
-
+		document.head.appendChild(Object.assign(document.createElement("meta"), { name: "pika-base", content: "/sub" }));
 		expect(loadSessionMajorMode("node-1:agent-1")).toBe("agent");
 		saveSessionMajorMode("node-1:agent-1", "browser");
 		expect(loadSessionMajorMode("node-1:agent-1")).toBe("browser");
@@ -92,401 +57,243 @@ describe("majorMode", () => {
 		expect(loadSessionMajorMode("s1", null)).toBe("agent");
 		expect(() => saveSessionMajorMode("s1", "code", null)).not.toThrow();
 
-		const throwingStorage = {
-			getItem: () => {
-				throw new Error("SecurityError");
-			},
-			setItem: () => {
-				throw new Error("QuotaExceededError");
-			},
-		};
+		const throwingStorage = { getItem: () => { throw new Error("SecurityError"); }, setItem: () => { throw new Error("QuotaExceededError"); } };
 		expect(loadSessionMajorMode("s1", throwingStorage)).toBe("agent");
 		expect(() => saveSessionMajorMode("s1", "desktop", throwingStorage)).not.toThrow();
 
 		localStorage.setItem(storageKey(SESSION_MAJOR_MODES_KEY), "{not valid json");
 		expect(loadSessionMajorMode("s1")).toBe("agent");
-
 		localStorage.setItem(storageKey(SESSION_MAJOR_MODES_KEY), JSON.stringify({ s1: "bogus", s2: "code" }));
-		expect(loadSessionMajorMode("s1")).toBe("agent");
-		expect(loadSessionMajorMode("s2")).toBe("code");
+		expect([loadSessionMajorMode("s1"), loadSessionMajorMode("s2")]).toEqual(["agent", "code"]);
 	});
 
 	it("bounds persisted session entries to MAX_SESSION_MAJOR_MODES keeping most recent entries", () => {
-		for (let i = 0; i < MAX_SESSION_MAJOR_MODES + 5; i += 1) {
-			saveSessionMajorMode(`session-${i}`, "code");
-		}
-		expect(loadSessionMajorMode("session-0")).toBe("agent");
-		expect(loadSessionMajorMode("session-4")).toBe("agent");
-		expect(loadSessionMajorMode("session-5")).toBe("code");
-		expect(loadSessionMajorMode(`session-${MAX_SESSION_MAJOR_MODES + 4}`)).toBe("code");
+		for (let i = 0; i < MAX_SESSION_MAJOR_MODES + 5; i += 1) saveSessionMajorMode(`session-${i}`, "code");
+		expect([
+			loadSessionMajorMode("session-0"), loadSessionMajorMode("session-4"),
+			loadSessionMajorMode("session-5"), loadSessionMajorMode(`session-${MAX_SESSION_MAJOR_MODES + 4}`),
+		]).toEqual(["agent", "agent", "code", "code"]);
 	});
 });
 
-function railProps(overrides: Partial<ActivityRailProps> = {}): ActivityRailProps {
-	return {
-		domain: "agents",
-		onSelectDomain: vi.fn(),
-		socket: "open",
-		online: 2,
-		nodes: 2,
-		theme: "light",
-		onTheme: vi.fn(),
-		...overrides,
-	};
-}
+const railEl = (overrides: Partial<ActivityRailProps> = {}) => (
+	<ActivityRail domain="agents" onSelectDomain={vi.fn()} socket="open" online={2} nodes={2} theme="light" onTheme={vi.fn()} {...overrides} />
+);
 
 describe("ActivityRail", () => {
 	it("renders 56px rail with macOS drag clearance, 20px domain icons, active indicator pill, and subtle activity dots without pill badges", () => {
 		const onSelectDomain = vi.fn();
-		const { container, rerender } = render(
-			<ActivityRail
-				{...railProps({
-					domain: "agents",
-					onSelectDomain,
-					darwinDesktop: true,
-					onlineSessions: 3,
-					unreadChatrooms: true,
-				})}
-			/>,
-		);
+		const { container, rerender } = render(railEl({ onSelectDomain, darwinDesktop: true, onlineSessions: 3, unreadChatrooms: true }));
 
-		const rail = container.querySelector<HTMLElement>("[data-activity-rail]");
+		const rail = q("[data-activity-rail]", container)!;
 		expect(rail).not.toBeNull();
-		expect(rail!.className).toContain("w-[56px]");
-		expect(rail!.querySelector("[data-electron-drag]")).not.toBeNull();
+		expect(rail.className).toContain("w-[56px]");
+		expect(q("[data-electron-drag]", rail)).not.toBeNull();
 
-		const agentsBtn = rail!.querySelector<HTMLButtonElement>('[data-rail-domain="agents"]')!;
-		const convBtn = rail!.querySelector<HTMLButtonElement>('[data-rail-domain="conversations"]')!;
-		const chatBtn = rail!.querySelector<HTMLButtonElement>('[data-rail-domain="chatrooms"]')!;
-		const pikaBtn = rail!.querySelector<HTMLButtonElement>('[data-rail-domain="pika"]')!;
-
+		const [agentsBtn, convBtn, chatBtn, pikaBtn] = (["agents", "conversations", "chatrooms", "pika"] as const).map(
+			(d) => q<HTMLButtonElement>(`[data-rail-domain="${d}"]`, rail)!,
+		);
 		expect(agentsBtn.getAttribute("aria-pressed")).toBe("true");
-		expect(agentsBtn.querySelector("[data-rail-active-pill]")).not.toBeNull();
-		expect(agentsBtn.querySelector("svg")?.getAttribute("width")).toBe("20");
-		expect(convBtn.getAttribute("aria-pressed")).toBe("false");
-		expect(convBtn.querySelector("[data-rail-active-pill]")).toBeNull();
-		expect(chatBtn.getAttribute("aria-pressed")).toBe("false");
-		expect(pikaBtn.getAttribute("aria-pressed")).toBe("false");
+		expect(q("[data-rail-active-pill]", agentsBtn)).not.toBeNull();
+		expect(q("svg", agentsBtn)?.getAttribute("width")).toBe("20");
+		expect(q("[data-rail-active-pill]", convBtn)).toBeNull();
+		for (const btn of [convBtn, chatBtn, pikaBtn]) expect(btn.getAttribute("aria-pressed")).toBe("false");
 
-		// Subtle 5px indicator dots only, zero noisy numeric badge pills on the rail itself.
-		expect(chatBtn.querySelector('[data-rail-dot="chatrooms"]')).not.toBeNull();
-		expect(pikaBtn.querySelector('[data-rail-dot="pika"]')).not.toBeNull();
-		expect(pikaBtn.textContent?.trim()).toBe("");
-		expect(chatBtn.textContent?.trim()).toBe("");
+		expect(q('[data-rail-dot="chatrooms"]', chatBtn)).not.toBeNull();
+		expect(q('[data-rail-dot="pika"]', pikaBtn)).not.toBeNull();
+		expect([pikaBtn.textContent?.trim(), chatBtn.textContent?.trim()]).toEqual(["", ""]);
 
-		fireEvent.click(convBtn);
-		expect(onSelectDomain).toHaveBeenCalledWith("conversations");
-		fireEvent.click(chatBtn);
-		expect(onSelectDomain).toHaveBeenCalledWith("chatrooms");
-		fireEvent.click(pikaBtn);
-		expect(onSelectDomain).toHaveBeenCalledWith("pika");
+		for (const [btn, domain] of [[convBtn, "conversations"], [chatBtn, "chatrooms"], [pikaBtn, "pika"]] as const) {
+			fireEvent.click(btn);
+			expect(onSelectDomain).toHaveBeenCalledWith(domain);
+		}
+		expect(rail.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
 
-		// No emoji / raw Unicode glyph hacks in chrome.
-		expect(rail!.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
-
-		rerender(<ActivityRail {...railProps({ darwinDesktop: false, onlineSessions: 0, unreadChatrooms: false })} />);
-		expect(container.querySelector("[data-electron-drag]")).toBeNull();
-		expect(container.querySelector('[data-rail-dot="chatrooms"]')).toBeNull();
-		expect(container.querySelector('[data-rail-dot="pika"]')).toBeNull();
+		rerender(railEl({ darwinDesktop: false, onlineSessions: 0, unreadChatrooms: false }));
+		for (const sel of ["[data-electron-drag]", '[data-rail-dot="chatrooms"]', '[data-rail-dot="pika"]']) expect(q(sel, container)).toBeNull();
 	});
 
 	it("reflects socket, needs, and failed health tones on the status dot and opens the health popover", async () => {
 		const onNotify = vi.fn();
-		const { rerender } = render(
-			<ActivityRail
-				{...railProps({
-					socket: "open",
-					online: 1,
-					nodes: 2,
-					needs: 1,
-					failed: 0,
-					working: 3,
-					renderer: "no-webgl",
-					version: "0.4.2",
-					revision: "abc1234",
-					onNotify,
-					nodeItems: [
-						{ id: "n1", name: "mac-mini", detail: "Local", online: true },
-						{ id: "n2", name: "gpu-box", detail: "Offline", online: false },
-					],
-				})}
-			/>,
-		);
+		const { rerender } = render(railEl({
+			online: 1, needs: 1, failed: 0, working: 3, renderer: "no-webgl", version: "0.4.2", revision: "abc1234", onNotify,
+			nodeItems: [{ id: "n1", name: "mac-mini", detail: "Local", online: true }, { id: "n2", name: "gpu-box", detail: "Offline", online: false }],
+		}));
 
-		const trigger = document.querySelector<HTMLButtonElement>("[data-health-trigger]")!;
-		expect(trigger.dataset.socketStatus).toBe("open");
-		expect(trigger.dataset.healthTone).toBe("needs");
+		const trigger = q<HTMLButtonElement>("[data-health-trigger]")!;
+		expect([trigger.dataset.socketStatus, trigger.dataset.healthTone]).toEqual(["open", "needs"]);
 
 		fireEvent.click(trigger);
-		const popover = await waitFor(() => {
-			const el = document.querySelector<HTMLElement>("[data-health-popover]");
-			if (!el) throw new Error("health popover did not open");
-			return el;
-		});
-
+		const popover = await waitFor(() => { const el = q("[data-health-popover]"); if (!el) throw new Error("popover missing"); return el; });
 		expect(popover.textContent).toContain("Connected");
-		expect(popover.querySelector("[data-status-nodes]")?.textContent).toBe("1 of 2 nodes online");
-		expect(popover.querySelector("[data-status-needs]")?.textContent).toBe("1 needs you");
-		expect(popover.querySelector("[data-status-working]")?.textContent).toBe("3 working");
-		expect(popover.querySelector('[data-renderer="no-webgl"]')?.textContent).toContain("DOM renderer");
-		expect(popover.querySelector("[data-server-version]")?.textContent).toBe("pika 0.4.2");
 		expect(popover.textContent).toContain("mac-mini");
 		expect(popover.textContent).not.toMatch(FORBIDDEN_GLYPHS);
+		expect(q("[data-status-nodes]", popover)?.textContent).toBe("1 of 2 nodes online");
+		expect(q("[data-status-needs]", popover)?.textContent).toBe("1 needs you");
+		expect(q("[data-status-working]", popover)?.textContent).toBe("3 working");
+		expect(q('[data-renderer="no-webgl"]', popover)?.textContent).toContain("DOM renderer");
+		expect(q("[data-server-version]", popover)?.textContent).toBe("pika 0.4.2");
 
-		const notifyBtn = popover.querySelector<HTMLButtonElement>("[data-notify-enable]")!;
-		fireEvent.click(notifyBtn);
+		fireEvent.click(q<HTMLButtonElement>("[data-notify-enable]", popover)!);
 		expect(onNotify).toHaveBeenCalledTimes(1);
-		await waitFor(() => expect(document.querySelector("[data-health-popover]")).toBeNull());
+		await waitFor(() => expect(q("[data-health-popover]")).toBeNull());
 
-		// Failed takes priority over needs -> red dot.
-		rerender(<ActivityRail {...railProps({ socket: "open", online: 2, nodes: 2, needs: 2, failed: 1 })} />);
-		expect(document.querySelector<HTMLElement>("[data-health-trigger]")?.dataset.healthTone).toBe("failed");
+		rerender(railEl({ needs: 2, failed: 1 }));
+		expect(q("[data-health-trigger]")?.dataset.healthTone).toBe("failed");
 
-		// Reconnecting socket -> dashed dot.
-		rerender(<ActivityRail {...railProps({ socket: "closed", online: 0, nodes: 2, needs: 1, failed: 1 })} />);
-		const reconnectingTrigger = document.querySelector<HTMLElement>("[data-health-trigger]")!;
-		expect(reconnectingTrigger.dataset.socketStatus).toBe("closed");
-		expect(reconnectingTrigger.dataset.healthTone).toBe("reconnecting");
-		expect(reconnectingTrigger.querySelector('[data-health-dot="reconnecting"]')?.className).toContain("border-dashed");
+		rerender(railEl({ socket: "closed", online: 0, needs: 1, failed: 1 }));
+		const reconnecting = q("[data-health-trigger]")!;
+		expect([reconnecting.dataset.socketStatus, reconnecting.dataset.healthTone]).toEqual(["closed", "reconnecting"]);
+		expect(q('[data-health-dot="reconnecting"]', reconnecting)?.className).toContain("border-dashed");
 	});
 
 	it("toggles theme and opens Settings directly from the bottom rail button", () => {
-		const onTheme = vi.fn();
-		const onSettings = vi.fn();
+		const [onTheme, onSettings] = [vi.fn(), vi.fn()];
+		const { rerender } = render(railEl({ theme: "light", onTheme, onSettings, settingsOpen: false }));
 
-		const { rerender } = render(
-			<ActivityRail
-				{...railProps({
-					theme: "light",
-					onTheme,
-					onSettings,
-					settingsOpen: false,
-				})}
-			/>,
-		);
-
-		const themeBtn = document.querySelector<HTMLButtonElement>("[data-theme-toggle]")!;
+		const themeBtn = q<HTMLButtonElement>("[data-theme-toggle]")!;
 		expect(themeBtn.getAttribute("aria-label")).toBe("Switch to dark theme");
 		fireEvent.click(themeBtn);
 		expect(onTheme).toHaveBeenCalledTimes(1);
 
-		const settingsBtn = document.querySelector<HTMLButtonElement>("[data-app-menu-open]")!;
-		expect(settingsBtn.getAttribute("aria-pressed")).toBe("false");
-		expect(settingsBtn.dataset.settingsOpen).toBeUndefined();
+		const settingsBtn = q<HTMLButtonElement>("[data-app-menu-open]")!;
+		expect([settingsBtn.getAttribute("aria-pressed"), settingsBtn.dataset.settingsOpen]).toEqual(["false", undefined]);
 		fireEvent.click(settingsBtn);
 		expect(onSettings).toHaveBeenCalledTimes(1);
 
-		rerender(
-			<ActivityRail
-				{...railProps({
-					theme: "dark",
-					onTheme,
-					onSettings,
-					settingsOpen: true,
-				})}
-			/>,
-		);
-		expect(document.querySelector<HTMLButtonElement>("[data-theme-toggle]")?.getAttribute("aria-label")).toBe("Switch to light theme");
-		const openBtn = document.querySelector<HTMLButtonElement>("[data-app-menu-open]")!;
-		expect(openBtn.getAttribute("aria-pressed")).toBe("true");
-		expect(openBtn.dataset.settingsOpen).toBe("true");
+		rerender(railEl({ theme: "dark", onTheme, onSettings, settingsOpen: true }));
+		expect(q("[data-theme-toggle]")?.getAttribute("aria-label")).toBe("Switch to light theme");
+		const openBtn = q<HTMLButtonElement>("[data-app-menu-open]")!;
+		expect([openBtn.getAttribute("aria-pressed"), openBtn.dataset.settingsOpen]).toEqual(["true", "true"]);
 	});
 });
 
 describe("PikaArchiveView", () => {
 	it("renders PikaArchiveSidebar with all 7 read/analytics sections and plain tabular online count beside Active fleet", () => {
-		expect(PIKA_ARCHIVE_SECTIONS.map((s) => s.id)).toEqual([
-			"sessions",
-			"active",
-			"herder",
-			"memory",
-			"statistics",
-			"extensions",
-			"search",
-		]);
-		expect(isPikaArchiveSection("sessions")).toBe(true);
-		expect(isPikaArchiveSection("search")).toBe(true);
-		expect(isPikaArchiveSection("devices")).toBe(false);
-		expect(isPikaArchiveSection("publishing")).toBe(false);
-		expect(isPikaArchiveSection("settings")).toBe(false);
-		expect(isPikaArchiveSection("unknown")).toBe(false);
-		expect(getPikaArchiveSectionLabel("active")).toBe("Active fleet");
-		expect(getPikaArchiveSectionLabel("search")).toBe("Search");
+		expect(PIKA_ARCHIVE_SECTIONS.map((s) => s.id)).toEqual(["sessions", "active", "herder", "memory", "statistics", "extensions", "search"]);
+		for (const ok of ["sessions", "search"]) expect(isPikaArchiveSection(ok)).toBe(true);
+		for (const bad of ["devices", "publishing", "settings", "unknown"]) expect(isPikaArchiveSection(bad)).toBe(false);
+		expect([getPikaArchiveSectionLabel("active"), getPikaArchiveSectionLabel("search")]).toEqual(["Active fleet", "Search"]);
 
-		const onSelectSection = vi.fn();
-		const onCollapse = vi.fn();
-		const { container, rerender } = render(
-			<PikaArchiveSidebar section="sessions" onSelectSection={onSelectSection} onlineSessions={4} onCollapse={onCollapse} />,
-		);
+		const [onSelectSection, onCollapse] = [vi.fn(), vi.fn()];
+		const { container, rerender } = render(<PikaArchiveSidebar section="sessions" onSelectSection={onSelectSection} onlineSessions={4} onCollapse={onCollapse} />);
 
-		const sidebar = container.querySelector<HTMLElement>("[data-pika-archive-sidebar]")!;
+		const sidebar = q("[data-pika-archive-sidebar]", container)!;
 		expect(sidebar).not.toBeNull();
 		expect(sidebar.textContent).not.toMatch(FORBIDDEN_GLYPHS);
 
-		const sessionsBtn = sidebar.querySelector<HTMLButtonElement>('[data-pika-section="sessions"]')!;
-		expect(sessionsBtn.getAttribute("aria-current")).toBe("page");
-		expect(sessionsBtn.dataset.active).toBe("true");
+		const sessionsBtn = q<HTMLButtonElement>('[data-pika-section="sessions"]', sidebar)!;
+		expect([sessionsBtn.getAttribute("aria-current"), sessionsBtn.dataset.active]).toEqual(["page", "true"]);
 
-		const activeBtn = sidebar.querySelector<HTMLButtonElement>('[data-pika-section="active"]')!;
-		const countEl = activeBtn.querySelector<HTMLElement>("[data-archive-online-count]")!;
+		const activeBtn = q<HTMLButtonElement>('[data-pika-section="active"]', sidebar)!;
+		const countEl = q("[data-archive-online-count]", activeBtn)!;
 		expect(countEl.textContent).toBe("4");
 		expect(countEl.className).toContain("tnum");
 
 		fireEvent.click(activeBtn);
 		expect(onSelectSection).toHaveBeenCalledWith("active");
-
 		fireEvent.click(screen.getByRole("button", { name: "Hide sidebar" }));
 		expect(onCollapse).toHaveBeenCalledTimes(1);
 
 		rerender(<PikaArchiveSidebar section="search" onSelectSection={onSelectSection} onlineSessions={0} showActive={false} />);
-		expect(container.querySelector('[data-pika-section="active"]')).toBeNull();
-		expect(container.querySelector('[data-pika-section="settings"]')).toBeNull();
-		expect(container.querySelector('[data-pika-section="devices"]')).toBeNull();
-		expect(container.querySelector('[data-pika-section="publishing"]')).toBeNull();
-		expect(container.querySelector('[data-pika-section="search"]')?.getAttribute("aria-current")).toBe("page");
+		for (const hidden of ["active", "settings", "devices", "publishing"]) expect(q(`[data-pika-section="${hidden}"]`, container)).toBeNull();
+		expect(q('[data-pika-section="search"]', container)?.getAttribute("aria-current")).toBe("page");
 	});
 
 	it("renders embedded dashboard pages cleanly inside PikaArchiveCanvas with ScrollRootContext", async () => {
 		const server = createFakeServer({ features: ["relay", "nodes"] });
-
-		const cases: readonly { section: PikaArchiveSection; heading: RegExp }[] = [
-			{ section: "sessions", heading: /^Sessions$/i },
-			{ section: "active", heading: /^Active sessions$/i },
-			{ section: "herder", heading: /^Herder runs$/i },
-			{ section: "memory", heading: /^Memory$/i },
-			{ section: "statistics", heading: /^Statistics$/i },
-			{ section: "extensions", heading: /^Extensions$/i },
-			{ section: "search", heading: /^Search$/i },
+		const cases: readonly [PikaArchiveSection, RegExp][] = [
+			["sessions", /^Sessions$/i], ["active", /^Active sessions$/i], ["herder", /^Herder runs$/i],
+			["memory", /^Memory$/i], ["statistics", /^Statistics$/i], ["extensions", /^Extensions$/i], ["search", /^Search$/i],
 		];
 
-		for (const item of cases) {
-			const { unmount } = renderWithApi(
-				<PikaArchiveCanvas section={item.section} chatroomsPath="/workspace/chatrooms" />,
-				server.fetch,
-				"/workspace",
-			);
-			const canvas = document.querySelector<HTMLElement>(`[data-pika-archive-canvas="${item.section}"]`);
+		for (const [section, heading] of cases) {
+			const { unmount } = renderWithApi(<PikaArchiveCanvas section={section} chatroomsPath="/workspace/chatrooms" />, server.fetch, "/workspace");
+			const canvas = q(`[data-pika-archive-canvas="${section}"]`);
 			expect(canvas).not.toBeNull();
 			expect(canvas?.hasAttribute("data-scroll-root")).toBe(true);
-			await screen.findByRole("heading", { level: 1, name: item.heading }, firstRender);
-			if (item.section === "active") {
-				const chatroomsLink = await screen.findByRole("link", { name: /Chatrooms/i });
-				expect(chatroomsLink.getAttribute("href")).toBe("/workspace/chatrooms");
-			}
+			await screen.findByRole("heading", { level: 1, name: heading }, firstRender);
+			if (section === "active") expect((await screen.findByRole("link", { name: /Chatrooms/i })).getAttribute("href")).toBe("/workspace/chatrooms");
 			unmount();
 		}
 	}, 15_000);
 });
 
+function assertCardShell(card: HTMLElement) {
+	expect(card).not.toBeNull();
+	for (const cls of ["w-[256px]", "surface-inspector", "absolute"]) expect(card.className).toContain(cls);
+	expect(card.className).not.toContain("h-full");
+	expect(q('[data-highlights-section="overview"]', card)).toBeNull();
+}
+
 describe("FloatingHighlightsCard", () => {
 	it("returns null when closed and renders a serene floating empty state when explicitly opened with nothing active", () => {
 		const onClose = vi.fn();
 		const { container, rerender } = render(<FloatingHighlightsCard open={false} onClose={onClose} modeLabel="Interactive" runState="idle" />);
-		expect(container.querySelector("[data-floating-highlights]")).toBeNull();
+		expect(q("[data-floating-highlights]", container)).toBeNull();
 
 		rerender(
 			<FloatingHighlightsCard
-				open
-				onClose={onClose}
-				modeLabel="Selfdrive"
-				runState="running"
+				open onClose={onClose} modeLabel="Selfdrive" runState="running"
 				contextUsage={{ tokens: 64_000, contextWindow: 200_000, percent: 32 }}
-				subagentsTelemetry={{ agents: [] }}
-				herderRuns={{}}
-				processes={[]}
-				changedFiles={[]}
+				subagentsTelemetry={{ agents: [] }} herderRuns={{}} processes={[]} changedFiles={[]}
 			/>,
 		);
-		const card = container.querySelector<HTMLElement>("[data-floating-highlights]")!;
-		expect(card).not.toBeNull();
-		expect(card.className).toContain("w-[256px]");
-		expect(card.className).toContain("surface-inspector");
-		expect(card.className).toContain("absolute");
-		expect(card.className).not.toContain("h-full");
-		// Redundant Overview section is permanently retired; only empty state renders when no operational items exist.
-		expect(card.querySelector('[data-highlights-section="overview"]')).toBeNull();
-		expect(card.querySelector("[data-highlights-empty]")).not.toBeNull();
-		fireEvent.click(card.querySelector<HTMLButtonElement>("[data-highlights-close]")!);
+		const card = q("[data-floating-highlights]", container)!;
+		assertCardShell(card);
+		expect(q("[data-highlights-empty]", card)).not.toBeNull();
+		fireEvent.click(q<HTMLButtonElement>("[data-highlights-close]", card)!);
 		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 
 	it("renders only non-empty operational sections inside the compact floating card with quiet headings, no Overview duplication, and clickable changed files", () => {
-		const onClose = vi.fn();
-		const onSelectChangedFile = vi.fn();
-
+		const [onClose, onSelectChangedFile] = [vi.fn(), vi.fn()];
 		const { container } = render(
 			<FloatingHighlightsCard
-				open
-				onClose={onClose}
-				modeLabel="Selfdrive"
-				runState="waiting_approval"
+				open onClose={onClose} modeLabel="Selfdrive" runState="waiting_approval"
 				contextUsage={{ tokens: 128_000, contextWindow: 200_000, percent: 64 }}
-				subagentsTelemetry={{
-					agents: [
-						{ id: "sub-1", name: "verifier", state: "running" },
-						{ id: "sub-2", name: "parser", state: "completed" },
-					],
-				}}
-				herderRuns={{
-					"run-1": { title: "Release audit", status: "running", completedSteps: 2, totalSteps: 4 },
-				}}
+				subagentsTelemetry={{ agents: [{ id: "sub-1", name: "verifier", state: "running" }, { id: "sub-2", name: "parser", state: "completed" }] }}
+				herderRuns={{ "run-1": { title: "Release audit", status: "running", completedSteps: 2, totalSteps: 4 } }}
 				processes={[{ id: "p-1", name: "vitest", status: "passed" }]}
-				changedFiles={[
-					{ path: "apps/web/src/lib/api.ts", insertions: 24, deletions: 6 },
-					{ path: "apps/web/src/lib/auth.ts", insertions: 8 },
-				]}
+				changedFiles={[{ path: "apps/web/src/lib/api.ts", insertions: 24, deletions: 6 }, { path: "apps/web/src/lib/auth.ts", insertions: 8 }]}
 				onSelectChangedFile={onSelectChangedFile}
 			/>,
 		);
 
-		const card = container.querySelector<HTMLElement>("[data-floating-highlights]")!;
-		expect(card).not.toBeNull();
-		expect(card.className).toContain("w-[256px]");
-		expect(card.className).toContain("surface-inspector");
-		expect(card.className).toContain("absolute");
-		expect(card.className).not.toContain("h-full");
-		expect(card.querySelector('[data-highlights-section="overview"]')).toBeNull();
-		expect(card.querySelector("[data-highlights-empty]")).toBeNull();
+		const card = q("[data-floating-highlights]", container)!;
+		assertCardShell(card);
+		expect(q("[data-highlights-empty]", card)).toBeNull();
 
-		const headings = [...card.querySelectorAll("h3")].map((h) => h.textContent);
-		expect(headings).toEqual(["Subagents", "Tasks", "Changes"]);
-		for (const heading of card.querySelectorAll("h3")) {
-			expect(heading.className).not.toContain("uppercase");
-		}
+		const headings = [...card.querySelectorAll("h3")];
+		expect(headings.map((h) => h.textContent)).toEqual(["Subagents", "Tasks", "Changes"]);
+		for (const h of headings) expect(h.className).not.toContain("uppercase");
 
-		expect(card.querySelector('[data-highlights-subagent="sub-1"]')?.textContent).toContain("verifier");
-		expect(card.querySelector('[data-highlights-herder="run-1"]')?.textContent).toContain("2/4");
-		expect(card.querySelector('[data-highlights-process="p-1"]')?.textContent).toContain("vitest");
+		expect(q('[data-highlights-subagent="sub-1"]', card)?.textContent).toContain("verifier");
+		expect(q('[data-highlights-herder="run-1"]', card)?.textContent).toContain("2/4");
+		expect(q('[data-highlights-process="p-1"]', card)?.textContent).toContain("vitest");
 
-		const apiFileBtn = card.querySelector<HTMLButtonElement>('[data-highlights-file="apps/web/src/lib/api.ts"]')!;
+		const apiFileBtn = q<HTMLButtonElement>('[data-highlights-file="apps/web/src/lib/api.ts"]', card)!;
 		expect(apiFileBtn.textContent).toContain("api.ts");
 		expect(apiFileBtn.textContent).toContain("+24 -6");
 		fireEvent.click(apiFileBtn);
 		expect(onSelectChangedFile).toHaveBeenCalledWith("apps/web/src/lib/api.ts");
 
-		fireEvent.click(card.querySelector<HTMLButtonElement>("[data-highlights-close]")!);
+		fireEvent.click(q<HTMLButtonElement>("[data-highlights-close]", card)!);
 		expect(onClose).toHaveBeenCalledTimes(1);
-
-		// Anti-Slop craft check: zero emojis or raw Unicode glyph hacks.
 		expect(card.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
 	});
 
 	it("keeps the close button accessible and supports numeric subagent summaries and deletions-only diffs", () => {
 		const onClose = vi.fn();
 		const { container } = render(
-			<FloatingHighlightsCard
-				open
-				onClose={onClose}
-				subagentsTelemetry={{ active: 2 }}
-				changedFiles={[{ path: "src/removed.ts", insertions: 0, deletions: 11 }]}
-			/>,
+			<FloatingHighlightsCard open onClose={onClose} subagentsTelemetry={{ active: 2 }} changedFiles={[{ path: "src/removed.ts", insertions: 0, deletions: 11 }]} />,
 		);
-
-		expect(container.querySelector('[data-highlights-section="overview"]')).toBeNull();
-		expect(container.querySelector('[data-highlights-section="subagents"]')?.textContent).toContain("2");
-		expect(container.querySelector('[data-highlights-file="src/removed.ts"]')?.textContent).toContain("-11");
-		expect(container.querySelector('[data-highlights-file="src/removed.ts"]')?.textContent).not.toContain("+0");
-		fireEvent.click(container.querySelector<HTMLButtonElement>("[data-highlights-close]")!);
+		expect(q('[data-highlights-section="overview"]', container)).toBeNull();
+		expect(q('[data-highlights-section="subagents"]', container)?.textContent).toContain("2");
+		const fileText = q('[data-highlights-file="src/removed.ts"]', container)?.textContent;
+		expect(fileText).toContain("-11");
+		expect(fileText).not.toContain("+0");
+		fireEvent.click(q<HTMLButtonElement>("[data-highlights-close]", container)!);
 		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 });
@@ -496,115 +303,54 @@ describe("WorkspaceTopStrip", () => {
 		const onToggle = vi.fn();
 		const { container, rerender } = render(
 			<WorkspaceTopStrip
-				domain="agents"
-				majorMode="agent"
-				sidebarOpen
-				title="Refactor tokens"
+				domain="agents" majorMode="agent" sidebarOpen title="Refactor tokens"
 				statusBadge={<span data-pane-badge="working">Working</span>}
 				place={{ label: "pika · main", onOpen: vi.fn() }}
 				highlights={{ open: false, onToggle, hasActivity: true }}
 			/>,
 		);
 
-		const bar = container.querySelector<HTMLElement>("[data-workspace-bar]")!;
-		expect(bar.className).toContain("h-11");
-		expect(bar.className).toContain("border-b");
-		expect(bar.className).toContain("border-line");
-		expect(bar.querySelector("[data-highlights-activity-dot]")).not.toBeNull();
-
-		fireEvent.click(bar.querySelector<HTMLButtonElement>("[data-toggle-highlights]")!);
+		const bar = q("[data-workspace-bar]", container)!;
+		for (const cls of ["h-11", "border-b", "border-line"]) expect(bar.className).toContain(cls);
+		expect(q("[data-highlights-activity-dot]", bar)).not.toBeNull();
+		fireEvent.click(q<HTMLButtonElement>("[data-toggle-highlights]", bar)!);
 		expect(onToggle).toHaveBeenCalledTimes(1);
 
-		rerender(
-			<WorkspaceTopStrip
-				domain="agents"
-				majorMode="agent"
-				sidebarOpen
-				title="Refactor tokens"
-				highlights={{ open: true, onToggle, hasActivity: true }}
-			/>,
-		);
-		expect(container.querySelector("[data-highlights-activity-dot]")).toBeNull();
+		rerender(<WorkspaceTopStrip domain="agents" majorMode="agent" sidebarOpen title="Refactor tokens" highlights={{ open: true, onToggle, hasActivity: true }} />);
+		expect(q("[data-highlights-activity-dot]", container)).toBeNull();
 	});
 
 	it("keeps title and branch identity on the left, places runtime status in the right cluster, hides Idle, and renders a quiet sleep icon for Hibernated", () => {
-		const baseAgent: AgentInfo = {
-			agentId: "ag-top-1",
-			sessionId: "sess-top-1",
-			rootSessionId: "sess-top-1",
-			kind: "agent",
-			name: "carrel",
-			cwd: "/Users/dev/Code/carrel",
-			runState: "idle",
-			archived: false,
-			pinned: false,
-			generation: 1,
-			leafId: null,
-			pendingRequests: [],
-			createdAt: Date.now() - 60_000,
-			updatedAt: Date.now(),
-		};
-
-		const { container, rerender } = render(
+		const baseAgent = makeAgent({
+			agentId: "ag-top-1", sessionId: "sess-top-1", rootSessionId: "sess-top-1", kind: "agent",
+			name: "carrel", cwd: "/Users/dev/Code/carrel", createdAt: Date.now() - 60_000, updatedAt: Date.now(),
+		});
+		const strip = (runState: AgentRunState) => (
 			<WorkspaceTopStrip
-				domain="agents"
-				majorMode="agent"
-				sidebarOpen
-				title="carrel"
+				domain="agents" majorMode="agent" sidebarOpen title="carrel"
 				place={{ label: "79c8869 carrel", onOpen: vi.fn() }}
-				statusBadge={<AgentStatusBadge agent={baseAgent} runState="idle" />}
-			/>,
+				statusBadge={<AgentStatusBadge agent={{ ...baseAgent, runState }} runState={runState} />}
+			/>
 		);
 
-		const identity = container.querySelector<HTMLElement>("[data-workspace-identity]")!;
-		const right = container.querySelector<HTMLElement>("[data-workspace-right]")!;
-		expect(identity.querySelector("[data-workspace-title]")?.textContent).toBe("carrel");
-		expect(identity.querySelector("[data-workspace-place]")?.textContent).toContain("79c8869 carrel");
-		expect(identity.querySelector("[data-pane-badge]")).toBeNull();
-		// Quiet resting states (`idle` / `waiting_input`) render nothing.
-		expect(right.querySelector("[data-agent-header-status]")).toBeNull();
+		const { container, rerender } = render(strip("idle"));
+		const [identity, right] = [q("[data-workspace-identity]", container)!, q("[data-workspace-right]", container)!];
+		expect(q("[data-workspace-title]", identity)?.textContent).toBe("carrel");
+		expect(q("[data-workspace-place]", identity)?.textContent).toContain("79c8869 carrel");
+		expect(q("[data-pane-badge]", identity)).toBeNull();
+		expect(q("[data-agent-header-status]", right)).toBeNull();
 
-		// Hibernated renders a quiet icon-only tooltip indicator in the right cluster (no noisy text).
-		rerender(
-			<WorkspaceTopStrip
-				domain="agents"
-				majorMode="agent"
-				sidebarOpen
-				title="carrel"
-				place={{ label: "79c8869 carrel", onOpen: vi.fn() }}
-				statusBadge={<AgentStatusBadge agent={{ ...baseAgent, runState: "hibernated" }} runState="hibernated" />}
-			/>,
-		);
-		expect(identity.querySelector("[data-agent-header-status]")).toBeNull();
-		const hibBadge = right.querySelector<HTMLElement>("[data-agent-header-status='hibernated']")!;
+		rerender(strip("hibernated"));
+		expect(q("[data-agent-header-status]", identity)).toBeNull();
+		const hibBadge = q("[data-agent-header-status='hibernated']", right)!;
 		expect(hibBadge).not.toBeNull();
 		expect(hibBadge.textContent?.trim()).toBe("");
 		expect(hibBadge.getAttribute("data-tip")).toContain("Hibernated");
 		expect(hibBadge.getAttribute("data-tip")).toContain("0 MB RAM");
 
-		// Live / actionable states render full semantic glyph + label in the right cluster.
-		rerender(
-			<WorkspaceTopStrip
-				domain="agents"
-				majorMode="agent"
-				sidebarOpen
-				title="carrel"
-				place={{ label: "79c8869 carrel", onOpen: vi.fn() }}
-				statusBadge={<AgentStatusBadge agent={{ ...baseAgent, runState: "running" }} runState="running" />}
-			/>,
-		);
-		expect(right.querySelector("[data-agent-header-status='running']")?.textContent).toContain("Working");
-
-		rerender(
-			<WorkspaceTopStrip
-				domain="agents"
-				majorMode="agent"
-				sidebarOpen
-				title="carrel"
-				place={{ label: "79c8869 carrel", onOpen: vi.fn() }}
-				statusBadge={<AgentStatusBadge agent={{ ...baseAgent, runState: "waiting_approval" }} runState="waiting_approval" />}
-			/>,
-		);
-		expect(right.querySelector("[data-agent-header-status='waiting_approval']")?.textContent).toContain("Needs approval");
+		for (const [state, label] of [["running", "Working"], ["waiting_approval", "Needs approval"]] as const) {
+			rerender(strip(state));
+			expect(q(`[data-agent-header-status='${state}']`, right)?.textContent).toContain(label);
+		}
 	});
 });
