@@ -916,8 +916,7 @@ export class NodesClient {
 			commit: (confirmedName) => {
 				const finalName = confirmedName !== undefined ? confirmedName : name;
 				const idx = entry.rawAgents.findIndex((a) => a.agentId === agentId);
-				const active = entry.ledger.get(lane);
-				if (idx >= 0 && (active !== undefined || entry.ledger.currentSeq(lane) === mutation.seq)) {
+				if (entry.ledger.markConfirmed(lane, mutation.seq) && idx >= 0) {
 					const raw = entry.rawAgents[idx]!;
 					const cleaned = finalName ? sanitize(finalName).trim() : "";
 					const nextRaw = { ...raw };
@@ -957,8 +956,7 @@ export class NodesClient {
 		return {
 			commit: () => {
 				const idx = entry.rawAgents.findIndex((a) => a.agentId === agentId);
-				const active = entry.ledger.get(lane);
-				if (idx >= 0 && (active !== undefined || entry.ledger.currentSeq(lane) === mutation.seq)) {
+				if (entry.ledger.markConfirmed(lane, mutation.seq) && idx >= 0) {
 					const raw = entry.rawAgents[idx]!;
 					if (raw.kind !== "conversation") {
 						const { workspaceId: _old, ...rest } = raw;
@@ -1891,11 +1889,8 @@ export class NodesClient {
 				let changed = false;
 
 				for (const item of trackedLanes) {
-					const active = entry.ledger.get(item.lane);
-					const notSupersededByCompleted = active !== undefined || entry.ledger.currentSeq(item.lane) === item.seq;
-
 					if (item.kind === "model" && command.type === "set_model") {
-						if (notSupersededByCompleted) {
+						if (entry.ledger.markConfirmed(item.lane, item.seq)) {
 							const data = response.data;
 							this.#applyConfirmedAgentFields(entry, agentId, {
 								provider: typeof data?.provider === "string" ? data.provider : command.provider,
@@ -1905,7 +1900,7 @@ export class NodesClient {
 						entry.ledger.confirm(item.lane, item.seq);
 						changed = true;
 					} else if (item.kind === "serviceTier") {
-						if (notSupersededByCompleted) {
+						if (entry.ledger.markConfirmed(item.lane, item.seq)) {
 							const data = response.data;
 							const confirmedTier = isServiceTier(data?.serviceTier)
 								? data.serviceTier
@@ -1921,7 +1916,7 @@ export class NodesClient {
 						entry.ledger.confirm(item.lane, item.seq);
 						changed = true;
 					} else if (item.kind === "thinking" && command.type === "set_thinking_level") {
-						if (notSupersededByCompleted) {
+						if (entry.ledger.markConfirmed(item.lane, item.seq)) {
 							const data = response.data;
 							this.#applyConfirmedAgentFields(entry, agentId, {
 								thinking: typeof data?.thinking === "string" ? data.thinking : command.level,
@@ -2056,9 +2051,17 @@ export class NodesClient {
 			const { agent } = await this.#ask(node, "agent.set_service_tier", { agentId, serviceTier });
 			const cleaned = cleanAgent(agent);
 			if (mutation) {
+				const applied = entry.ledger.markConfirmed(lane, mutation.seq);
 				entry.ledger.confirm(lane, mutation.seq);
+				if (applied) {
+					this.#upsertAgent(node, cleaned, { forceEmit: true });
+				} else {
+					this.#reprojectAgents(entry);
+					this.#emit();
+				}
+			} else {
+				this.#upsertAgent(node, cleaned);
 			}
-			this.#upsertAgent(node, cleaned, { forceEmit: Boolean(mutation) });
 			return cleaned;
 		} catch (error) {
 			const unsupported =
@@ -2337,9 +2340,14 @@ export class NodesClient {
 
 	/**
 	 * `agent.delete`: admin-only deletion of local `.jsonl` lineage after owner-first `DELETE /api/v1/sessions/:id`.
-	 * Optimistically tombstones matching rows at 0ms and restores them cleanly at their exact index on failure.
+	 * Optimistically tombstones matching rows at 0ms (before any optional `beforeNodeDelete` server DELETE step)
+	 * and restores them cleanly at their exact index if either step fails.
 	 */
-	async deleteAgent(node: string, sessionId: string): Promise<Results["agent.delete"]> {
+	async deleteAgent(
+		node: string,
+		sessionId: string,
+		options?: { beforeNodeDelete?: () => Promise<void> },
+	): Promise<Results["agent.delete"]> {
 		const entry = this.#entry(node);
 		const matchingIds = entry.rawAgents
 			.filter((a) => a.sessionId === sessionId || a.rootSessionId === sessionId)
@@ -2361,6 +2369,9 @@ export class NodesClient {
 		}
 
 		try {
+			if (options?.beforeNodeDelete) {
+				await options.beforeNodeDelete();
+			}
 			const res = await this.#ask(node, "agent.delete", { sessionId });
 			const removedIds = new Set<string>([
 				...matchingIds,

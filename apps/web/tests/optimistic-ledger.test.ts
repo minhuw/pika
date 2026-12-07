@@ -940,4 +940,169 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		await expect(pChkFail).rejects.toThrow("checkout failed");
 		expect(client.getSnapshot().nodes[0]?.checkouts?.[0]?.name).toBe("pika");
 	});
+
+	it("tombstones deleted agent at 0ms before beforeNodeDelete runs, enforces owner-first order, and rolls back if either step fails", async () => {
+		const ag1 = makeAgent({ agentId: "ag-1", sessionId: "s1", rootSessionId: "s1" });
+		const ag2 = makeAgent({ agentId: "ag-2", sessionId: "s2", rootSessionId: "s2" });
+		const ag3 = makeAgent({ agentId: "ag-3", sessionId: "s3", rootSessionId: "s3" });
+		const order: string[] = [];
+		let replyNodeDelete: ((ok: boolean) => void) | undefined;
+
+		const { node, client } = await createConnectedHarness({
+			agents: [ag1, ag2, ag3],
+			onMessage: (msg, fake) => {
+				if (msg.type === "agent.delete") {
+					order.push("node.delete");
+					replyNodeDelete = (ok: boolean) => {
+						if (ok) {
+							void fake.send({
+								type: "reply",
+								id: msg.id,
+								result: { deleted: true, removedAgentIds: ["ag-2"], removedFiles: 1 },
+							} as NodeMessage);
+						} else {
+							void fake.send({
+								type: "reply",
+								id: msg.id,
+								error: { code: "internal", message: "node delete failed" },
+							} as NodeMessage);
+						}
+					};
+					return true;
+				}
+			},
+		});
+
+		const ids = () => client.getSnapshot().nodes[0]?.agents?.map((a) => a.agentId);
+		expect(ids()).toEqual(["ag-1", "ag-2", "ag-3"]);
+
+		// 1. beforeNodeDelete fails -> row hides at 0ms while HTTP delete is in flight, stays hidden across concurrent agent.status,
+		//    NEVER invokes agent.delete, and restores at exact middle index when beforeNodeDelete rejects.
+		let rejectServerDelete!: (err: Error) => void;
+		const pServerFail = client.deleteAgent("node-1", "s2", {
+			beforeNodeDelete: () =>
+				new Promise<void>((_resolve, reject) => {
+					order.push("server.delete");
+					rejectServerDelete = reject;
+				}),
+		});
+		expect(ids()).toEqual(["ag-1", "ag-3"]);
+		await settle();
+		expect(order).toEqual(["server.delete"]);
+		// Concurrent agent.status for ag-2 while server delete is in flight must not un-hide it.
+		await node.send({ type: "agent.status", agent: makeAgent({ agentId: "ag-2", sessionId: "s2", rootSessionId: "s2", runState: "running" }) });
+		await settle();
+		expect(ids()).toEqual(["ag-1", "ag-3"]);
+		expect(order).toEqual(["server.delete"]);
+
+		rejectServerDelete(new Error("server HTTP 500"));
+		await expect(pServerFail).rejects.toThrow("server HTTP 500");
+		expect(order).toEqual(["server.delete"]);
+		expect(ids()).toEqual(["ag-1", "ag-2", "ag-3"]);
+
+		// 2. beforeNodeDelete succeeds, then agent.delete fails -> restores row at exact middle index.
+		order.length = 0;
+		let resolveServerDelete!: () => void;
+		const pNodeFail = client.deleteAgent("node-1", "s2", {
+			beforeNodeDelete: () =>
+				new Promise<void>((resolve) => {
+					order.push("server.delete");
+					resolveServerDelete = resolve;
+				}),
+		});
+		expect(ids()).toEqual(["ag-1", "ag-3"]);
+		resolveServerDelete();
+		await settle();
+		expect(order).toEqual(["server.delete", "node.delete"]);
+		replyNodeDelete!(false);
+		await expect(pNodeFail).rejects.toThrow("node delete failed");
+		expect(ids()).toEqual(["ag-1", "ag-2", "ag-3"]);
+
+		// 3. Both succeed -> owner-first order preserved, row hidden at 0ms and stays permanently removed.
+		order.length = 0;
+		const pOk = client.deleteAgent("node-1", "s2", {
+			beforeNodeDelete: async () => {
+				order.push("server.delete");
+			},
+		});
+		expect(ids()).toEqual(["ag-1", "ag-3"]);
+		await settle();
+		expect(order).toEqual(["server.delete", "node.delete"]);
+		replyNodeDelete!(true);
+		await pOk;
+		expect(ids()).toEqual(["ag-1", "ag-3"]);
+	});
+
+	it("prevents out-of-order stale ACK A (seq=1) from overwriting newer confirmed B (seq=2) while C (seq=3) is pending", async () => {
+		const pendingReplies: Array<{ modelId: string; resolve: (ok: boolean) => void }> = [];
+		const { client, agentOf } = await createConnectedHarness({
+			agents: [makeAgent({ provider: "anthropic", model: "orig-model", name: "Orig Name", workspaceId: "ws-0" })],
+			onMessage: (msg, fake) => {
+				if (msg.type === "agent.command" && msg.command.type === "set_model") {
+					const cmd = msg.command;
+					pendingReplies.push({
+						modelId: cmd.modelId,
+						resolve: (ok: boolean) => {
+							if (ok) {
+								void fake.send({
+									type: "reply",
+									id: msg.id,
+									result: { response: { command: "set_model", data: { provider: cmd.provider, model: cmd.modelId } } },
+								} as NodeMessage);
+							} else {
+								void fake.send({
+									type: "reply",
+									id: msg.id,
+									error: { code: "invalid", message: `failed ${cmd.modelId}` },
+								} as NodeMessage);
+							}
+						},
+					});
+					return true;
+				}
+			},
+		});
+
+		// Fire rapid A (seq=1) -> B (seq=2) -> C (seq=3) before any resolve.
+		const pA = client.commandAgent("node-1", "ag-1", { type: "set_model", provider: "openai", modelId: "model-A" });
+		const pB = client.commandAgent("node-1", "ag-1", { type: "set_model", provider: "google", modelId: "model-B" });
+		const pC = client.commandAgent("node-1", "ag-1", { type: "set_model", provider: "magpie", modelId: "model-C" });
+		expect(agentOf()?.model).toBe("model-C");
+		await settle();
+		expect(pendingReplies.map((r) => r.modelId)).toEqual(["model-A", "model-B", "model-C"]);
+
+		// B (seq=2) confirms first while C (seq=3) is still pending.
+		pendingReplies[1]!.resolve(true);
+		await pB;
+		expect(agentOf()?.model).toBe("model-C");
+
+		// Delayed A (seq=1) resolves next while C (seq=3) is still pending -> MUST NOT overwrite confirmed B in rawAgents!
+		pendingReplies[0]!.resolve(true);
+		await pA;
+		expect(agentOf()?.model).toBe("model-C");
+
+		// C (seq=3) fails -> rollback MUST restore newer confirmed B ("model-B"), NEVER stale A ("model-A")!
+		pendingReplies[2]!.resolve(false);
+		await expect(pC).rejects.toThrow("failed model-C");
+		expect(agentOf()).toMatchObject({ provider: "google", model: "model-B" });
+
+		// Same monotonic confirmed-seq guard for beginOptimisticAgentName & beginOptimisticAgentWorkspace.
+		const nameA = client.beginOptimisticAgentName("node-1", "ag-1", "Name A");
+		const nameB = client.beginOptimisticAgentName("node-1", "ag-1", "Name B");
+		const nameC = client.beginOptimisticAgentName("node-1", "ag-1", "Name C");
+		expect(agentOf()?.name).toBe("Name C");
+		nameB.commit();
+		nameA.commit();
+		nameC.rollback("rename C failed");
+		expect(agentOf()?.name).toBe("Name B");
+
+		const wsA = client.beginOptimisticAgentWorkspace("node-1", "ag-1", "ws-A");
+		const wsB = client.beginOptimisticAgentWorkspace("node-1", "ag-1", "ws-B");
+		const wsC = client.beginOptimisticAgentWorkspace("node-1", "ag-1", "ws-C");
+		expect(agentOf()?.workspaceId).toBe("ws-C");
+		wsB.commit();
+		wsA.commit();
+		wsC.rollback("move C failed");
+		expect(agentOf()?.workspaceId).toBe("ws-B");
+	});
 });

@@ -187,6 +187,7 @@ export class OptimisticLedger {
 	readonly #wallNow: () => number;
 	readonly #onExpire?: (mutation: OptimisticMutation) => void;
 	#seqs = new Map<string, number>();
+	#confirmedSeqs = new Map<string, number>();
 	#mutations = new Map<string, OptimisticMutation>();
 	#byEntity = new Map<string, Set<string>>();
 	#rollbacks = new Map<string, AgentRollbackInfo>();
@@ -245,6 +246,30 @@ export class OptimisticLedger {
 		return this.#seqs.get(lane) ?? 0;
 	}
 
+	confirmedSeq(lane: string): number {
+		return this.#confirmedSeqs.get(lane) ?? 0;
+	}
+
+	/**
+	 * Returns `true` iff `seq` is strictly newer than the highest confirmed seq on `lane`
+	 * so an out-of-order older ACK can never overwrite newer confirmed truth in `raw*`.
+	 */
+	canApplyConfirmed(lane: string, seq: number): boolean {
+		return seq > (this.#confirmedSeqs.get(lane) ?? 0);
+	}
+
+	/**
+	 * Advances the monotonic confirmed high-water mark for `lane` to `seq` iff `seq` is strictly
+	 * newer than any previously confirmed seq on that lane. Returns `true` when the caller should
+	 * apply its confirmed value to `raw*`, or `false` if a newer mutation already confirmed.
+	 */
+	markConfirmed(lane: string, seq: number): boolean {
+		const prev = this.#confirmedSeqs.get(lane) ?? 0;
+		if (seq <= prev) return false;
+		this.#confirmedSeqs.set(lane, seq);
+		return true;
+	}
+
 	get(lane: string): OptimisticMutation | undefined {
 		return this.#mutations.get(lane);
 	}
@@ -254,8 +279,11 @@ export class OptimisticLedger {
 		return active !== undefined && active.seq === seq;
 	}
 
-	/** Confirms and removes a mutation iff `seq` still matches the lane head. */
+	/** Confirms and removes a mutation iff `seq` still matches the lane head; advances `#confirmedSeqs`. */
 	confirm(lane: string, seq: number): boolean {
+		if (seq > (this.#confirmedSeqs.get(lane) ?? 0)) {
+			this.#confirmedSeqs.set(lane, seq);
+		}
 		const active = this.#mutations.get(lane);
 		if (!active || active.seq !== seq) return false;
 		this.#deleteActive(active);

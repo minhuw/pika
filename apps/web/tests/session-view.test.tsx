@@ -242,9 +242,9 @@ describe("session view", () => {
 		const row = within(read).getByRole("button", { expanded: false });
 		expect(row.textContent).toContain("READ");
 		expect(row.textContent).toContain("src/api.ts");
-		expect(within(read).queryByText("export const base = '/';")).toBeNull();
+		expect([...read.querySelectorAll("code")].some((code) => code.textContent?.includes("export const base = '/';"))).toBe(false);
 		fireEvent.click(row);
-		expect(within(read).getByText("export const base = '/';")).toBeTruthy();
+		expect([...read.querySelectorAll("code")].some((code) => code.textContent?.includes("export const base = '/';"))).toBe(true);
 		expect(document.querySelectorAll('[data-entry-seq="4"]').length).toBe(0);
 
 		// Compaction is a callout with a summary toggle; custom entries stay hidden.

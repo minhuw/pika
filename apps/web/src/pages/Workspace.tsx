@@ -912,6 +912,10 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const [agentWorkspaceOverrides, setAgentWorkspaceOverrides] = useState<Map<string, string | null>>(() => new Map());
 	const agentWorkspaceOverridesRef = useRef(agentWorkspaceOverrides);
 	agentWorkspaceOverridesRef.current = agentWorkspaceOverrides;
+	const assignWorkspaceSeqRef = useRef<Map<string, number>>(new Map());
+	const assignWorkspaceConfirmedSeqRef = useRef<Map<string, number>>(new Map());
+	const assignWorkspaceInFlightRef = useRef<Map<string, number>>(new Map());
+	const assignWorkspaceBaselineRef = useRef<Map<string, { hadPrev: boolean; value: string | null }>>(new Map());
 	const prevLiveWorkspaceIdsRef = useRef<Map<string, string | null>>(new Map());
 	const workspaceSyncSeqRef = useRef(0);
 	const workspaceFetchSeqRef = useRef(0);
@@ -929,10 +933,15 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 			if (workspaceFetchSeqRef.current !== fetchSeq) return;
 			if (wsRes?.items) setWorkspaces(wsRes.items);
 			if (agentsRes?.items && workspaceSyncSeqRef.current === seqAtStart) {
-				setAgentWorkspaceOverrides(() => {
+				setAgentWorkspaceOverrides((current) => {
 					const next = new Map<string, string | null>();
 					for (const item of agentsRes.items) {
 						next.set(`${item.nodeId}\n${item.agentId}`, item.workspaceId ?? null);
+					}
+					for (const inFlightKey of assignWorkspaceInFlightRef.current.keys()) {
+						if (current.has(inFlightKey)) {
+							next.set(inFlightKey, current.get(inFlightKey) ?? null);
+						}
 					}
 					return next;
 				});
@@ -2473,8 +2482,16 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const handleAssignAgentWorkspace = useCallback(
 		async (targetNodeId: string, agentId: string, workspaceId: string | null) => {
 			const key = `${targetNodeId}\n${agentId}`;
-			const hadPrev = agentWorkspaceOverridesRef.current.has(key);
-			const prevOverride = hadPrev ? agentWorkspaceOverridesRef.current.get(key) : undefined;
+			const seq = (assignWorkspaceSeqRef.current.get(key) ?? 0) + 1;
+			assignWorkspaceSeqRef.current.set(key, seq);
+			const prevInFlight = assignWorkspaceInFlightRef.current.get(key) ?? 0;
+			if (prevInFlight === 0) {
+				const hadPrev = agentWorkspaceOverridesRef.current.has(key);
+				const prevOverride = hadPrev ? (agentWorkspaceOverridesRef.current.get(key) ?? null) : null;
+				assignWorkspaceBaselineRef.current.set(key, { hadPrev, value: prevOverride });
+			}
+			assignWorkspaceInFlightRef.current.set(key, prevInFlight + 1);
+
 			const ledgerOp = client?.beginOptimisticAgentWorkspace(targetNodeId, agentId, workspaceId);
 			setAgentWorkspaceOverrides((current) => {
 				const next = new Map(current);
@@ -2485,16 +2502,31 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				await api.assignAgentWorkspace(targetNodeId, agentId, workspaceId);
 				workspaceSyncSeqRef.current += 1;
 				ledgerOp?.commit();
+				if (seq > (assignWorkspaceConfirmedSeqRef.current.get(key) ?? 0)) {
+					assignWorkspaceConfirmedSeqRef.current.set(key, seq);
+					assignWorkspaceBaselineRef.current.set(key, { hadPrev: true, value: workspaceId });
+				}
 				void refreshWorkspaces();
 			} catch (error) {
 				ledgerOp?.rollback(error instanceof Error ? error.message : String(error));
-				setAgentWorkspaceOverrides((current) => {
-					const next = new Map(current);
-					if (!hadPrev) next.delete(key);
-					else next.set(key, prevOverride ?? null);
-					return next;
-				});
+				if (assignWorkspaceSeqRef.current.get(key) === seq) {
+					const baseline = assignWorkspaceBaselineRef.current.get(key);
+					setAgentWorkspaceOverrides((current) => {
+						const next = new Map(current);
+						if (!baseline || !baseline.hadPrev) next.delete(key);
+						else next.set(key, baseline.value);
+						return next;
+					});
+				}
 				reportActionError(error);
+			} finally {
+				const remaining = (assignWorkspaceInFlightRef.current.get(key) ?? 1) - 1;
+				if (remaining <= 0) {
+					assignWorkspaceInFlightRef.current.delete(key);
+					assignWorkspaceBaselineRef.current.delete(key);
+				} else {
+					assignWorkspaceInFlightRef.current.set(key, remaining);
+				}
 			}
 		},
 		[api, client, refreshWorkspaces, reportActionError],
@@ -3712,10 +3744,19 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						if (owner && tab) targetWs.update(owner, (current) => closeTab(current, tab.id, { forget: true }));
 						void runOptimistic(async () => {
 							try {
-								// Owner-first recursive delete on server, then delete local agent + JSONL on origin node.
+								// Tombstone rail/sidebar row at 0ms, run owner-first recursive delete on server,
+								// then delete local agent + JSONL on origin node (rolling back tombstone + tab on failure).
 								if (agent.sessionId) {
-									await api.deleteSession(agent.sessionId);
-									await client?.deleteAgent(node, agent.sessionId);
+									const sessionId = agent.sessionId;
+									if (client) {
+										await client.deleteAgent(node, sessionId, {
+											beforeNodeDelete: async () => {
+												await api.deleteSession(sessionId);
+											},
+										});
+									} else {
+										await api.deleteSession(sessionId);
+									}
 								} else {
 									await client?.stopAgent(node, agent.agentId);
 								}
