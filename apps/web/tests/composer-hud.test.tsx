@@ -154,20 +154,30 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 			/>,
 		);
 
-		// Single-layer `.surface-composer` frame must NOT use overflow-hidden and must NOT render the old permanent top HUD bezel.
+		// Single-layer `.surface-composer` frame must NOT use overflow-hidden and hosts the integrated top telemetry strip.
 		const frame = container.querySelector<HTMLElement>("[data-composer-frame]")!;
 		expect(frame.className).toContain("surface-composer");
 		expect(frame.className).not.toContain("overflow-hidden");
-		expect(container.querySelector("[data-hud-bezel]")).toBeNull();
+		const bezel = container.querySelector<HTMLElement>("[data-hud-bezel]")!;
+		expect(bezel).not.toBeNull();
+		expect(frame.contains(bezel)).toBe(true);
 		expect(container.querySelector("[data-hud-loadout-capsule]")).toBeNull();
 		expect(frame.textContent).not.toContain("·");
 
-		// Calm resting toolbar: borderless Model trigger, Thinking effort, active Fast pill, and quiet micro context ring.
+		// Calm resting toolbar: borderless Model trigger, Thinking effort, active Fast pill, and integrated top telemetry strip.
 		const modelTrigger = container.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!;
 		expect(modelTrigger.textContent).toContain("Claude Fable 5.2");
 		expect(container.querySelector("[data-thinking-picker]")?.textContent).toContain("High");
 		expect(container.querySelector("[data-hud-effort-bars]")?.getAttribute("data-hud-effort-bars")).toBe("3");
 		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
+
+		// Live speed, TTFT, tokens, cost, and tool counts live directly on the quiet integrated top strip.
+		expect(bezel.querySelector("[data-hud-tps]")?.textContent).toBe("84");
+		expect(bezel.querySelector("[data-hud-ttft]")?.textContent).toContain("620ms");
+		expect(bezel.querySelector("[data-hud-tool-count]")?.textContent).toBe("11");
+		expect(bezel.querySelector("[data-hud-tool-errors]")?.textContent).toBe("1 err");
+		expect(bezel.querySelector("[data-hud-total-tokens]")?.textContent).toBe("82.6k");
+		expect(bezel.querySelector("[data-hud-cost]")?.textContent).toBe("$0.56");
 
 		const telemetryTrigger = container.querySelector<HTMLButtonElement>("[data-hud-telemetry-trigger]")!;
 		expect(telemetryTrigger).not.toBeNull();
@@ -177,7 +187,7 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		const telemetryPopover = container.querySelector<HTMLElement>("[data-hud-telemetry-popover]")!;
 		expect(telemetryPopover.getAttribute("data-open")).toBe("false");
 
-		// Clicking the quiet micro ring opens the on-demand Telemetry & Context card without accidentally compacting.
+		// Clicking the integrated Context bar opens the on-demand Telemetry & Context card without accidentally compacting.
 		fireEvent.click(telemetryTrigger);
 		expect(telemetryTrigger.getAttribute("aria-expanded")).toBe("true");
 		expect(telemetryPopover.getAttribute("data-open")).toBe("true");
@@ -194,22 +204,14 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		expect(ctxCard.textContent).toContain("96.3k / 250k");
 		expect(ctxCard.textContent).toContain("153.7k free");
 
-		// Live speed, TTFT, tokens, cost, and tool counts live cleanly inside the Telemetry card.
-		expect(telemetryPopover.querySelector("[data-hud-tps]")?.textContent).toBe("84");
-		expect(telemetryPopover.querySelector("[data-hud-ttft]")?.textContent).toContain("620ms");
-		expect(telemetryPopover.querySelector("[data-hud-tool-count]")?.textContent).toBe("11");
-		expect(telemetryPopover.querySelector("[data-hud-tool-errors]")?.textContent).toBe("1 err");
-		expect(telemetryPopover.querySelector("[data-hud-total-tokens]")?.textContent).toBe("82.6k");
-		expect(telemetryPopover.querySelector("[data-hud-cost]")?.textContent).toBe("$0.56");
-
-		// Token & Cost breakdowns switch cleanly on demand inside the card.
+		// Token & Cost breakdowns switch cleanly on demand inside the card (or via top strip Cost trigger).
 		const tokCard = telemetryPopover.querySelector("[data-hud-token-breakdown]")!;
 		expect(tokCard.textContent).toContain("Token Breakdown");
 		expect(tokCard.textContent).toContain("Cached Read");
 		expect(tokCard.textContent).toContain("Cached Write");
 		expect(tokCard.textContent).toContain("75% cached");
 
-		fireEvent.click(telemetryPopover.querySelector("[data-hud-cost-trigger]")!);
+		fireEvent.click(bezel.querySelector("[data-hud-cost-trigger]")!);
 		const costCard = telemetryPopover.querySelector("[data-hud-cost-breakdown]")!;
 		expect(costCard.textContent).toContain("Cost Breakdown");
 		expect(costCard.textContent).toContain("Fast");
@@ -367,12 +369,9 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 			/>,
 		);
 
-		// Resting micro ring shows legacy 25% without fake tok/s or permanent bezel.
-		expect(container.querySelector("[data-hud-bezel]")).toBeNull();
+		// Integrated top strip renders legacy 25% with clean placeholders (no fake tok/s).
+		expect(container.querySelector("[data-hud-bezel]")).not.toBeNull();
 		expect(container.querySelector("[data-hud-ctx-pct]")?.textContent).toBe("25%");
-
-		// Open on-demand Telemetry popover -> clean placeholders, no fake hardcoded metrics.
-		fireEvent.click(container.querySelector("[data-hud-telemetry-trigger]")!);
 		expect(container.querySelector("[data-hud-tps]")?.textContent).toBe("—");
 		expect(container.querySelector("[data-hud-ttft]")?.textContent).toContain("—");
 		expect(container.querySelector("[data-hud-total-tokens]")?.textContent).toBe("—");

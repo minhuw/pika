@@ -1406,6 +1406,39 @@ export function ComposerDock({
 					</PopoverContent>
 				</Popover>
 
+				{/* Integrated Hairline Top Telemetry Strip inside `.surface-composer` (absent on empty drafts & compact panes) */}
+				{!compact && (
+					<ContextTelemetryTrigger
+						telemetry={telemetry}
+						contextUsage={contextUsage}
+						onCompact={onCompact}
+						compacting={isCompacting}
+						activeCatalogModel={activeCatalogModel}
+						serviceTier={effectiveTierForModel}
+						chartEffort={chartEffort}
+						running={running}
+						disabled={disabled}
+						open={telemetryOpen}
+						onOpenChange={(next) => {
+							cancelModelOpenTimer();
+							cancelModelCloseTimer();
+							setActivePopover(next ? "telemetry" : null);
+						}}
+						waterfallOpen={waterfallOpen}
+						onToggleWaterfall={() => {
+							cancelModelOpenTimer();
+							cancelModelCloseTimer();
+							setActivePopover((cur) => (cur === "waterfall" ? null : "waterfall"));
+						}}
+						toolStatsOpen={toolStatsOpen}
+						onToggleToolStats={() => {
+							cancelModelOpenTimer();
+							cancelModelCloseTimer();
+							setActivePopover((cur) => (cur === "tools" ? null : "tools"));
+						}}
+					/>
+				)}
+
 				{surfaceChips && surfaceChips.length > 0 && (
 					<div className="flex flex-wrap items-center gap-1.5 px-3.5 pt-2.5" data-surface-context-strip="">
 						{surfaceChips.map((chip) => {
@@ -1760,43 +1793,13 @@ export function ComposerDock({
 							</DropdownMenu>
 						)}
 
-						{/* Quiet Micro Context Ring + On-Demand Telemetry Popover */}
-						{compact ? (
+						{/* Compact narrow-pane context meter only (full mode renders the integrated top telemetry strip without duplicating here) */}
+						{compact && (
 							<LiveCompactContextUsageMeter
 								fallbackUsage={contextUsage}
 								onCompact={onCompact}
 								compacting={isCompacting}
 								disabled={disabled}
-							/>
-						) : (
-							<ContextTelemetryTrigger
-								telemetry={telemetry}
-								contextUsage={contextUsage}
-								onCompact={onCompact}
-								compacting={isCompacting}
-								activeCatalogModel={activeCatalogModel}
-								serviceTier={effectiveTierForModel}
-								chartEffort={chartEffort}
-								running={running}
-								disabled={disabled}
-								open={telemetryOpen}
-								onOpenChange={(next) => {
-									cancelModelOpenTimer();
-									cancelModelCloseTimer();
-									setActivePopover(next ? "telemetry" : null);
-								}}
-								waterfallOpen={waterfallOpen}
-								onToggleWaterfall={() => {
-									cancelModelOpenTimer();
-									cancelModelCloseTimer();
-									setActivePopover((cur) => (cur === "waterfall" ? null : "waterfall"));
-								}}
-								toolStatsOpen={toolStatsOpen}
-								onToggleToolStats={() => {
-									cancelModelOpenTimer();
-									cancelModelCloseTimer();
-									setActivePopover((cur) => (cur === "tools" ? null : "tools"));
-								}}
 							/>
 						)}
 

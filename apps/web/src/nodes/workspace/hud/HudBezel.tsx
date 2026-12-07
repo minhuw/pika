@@ -64,10 +64,13 @@ function buildSparklinePoints(samples: readonly number[] | undefined): { points:
 }
 
 /**
- * Quiet Micro Context Ring trigger (`14px SVG ring + tabular %`) in the bottom-right composer toolbar.
- * Hovering or clicking reveals an on-demand `.surface-popover` Telemetry & Context Card containing
- * Context Memory Map + Compact action, live `tok/s` sparkline + `TTFT`, Session Tokens & Cost, and
- * 1-click links to Live Turn Waterfall and Tool Execution Stats.
+ * Integrated top telemetry status strip inside `.surface-composer` (`docs/specs/DESIGN_SYSTEM.md`).
+ *
+ * Single-layer hairline top band (`h-[30px]`, `border-b border-line/70`, `bg-soft/45`, `rounded-t-[11px]`):
+ * - Left: live sparkline, `tok/s`, and `TTFT` (clicks toggle `LiveWaterfallPopover`).
+ * - Center: 5-segment micro context meter + tabular `%` (clicks open the Context & Token/Cost Breakdown `.surface-popover`).
+ * - Right: tool count + latency (`LiveToolStatsPopover`), session tokens, and cost (open Breakdown directly on their tab).
+ * - Zero double borders, zero separate outer bezel box, zero duplication with bottom composer controls.
  */
 export function ContextTelemetryTrigger({
 	telemetry: propTelemetry,
@@ -272,9 +275,6 @@ export function ContextTelemetryTrigger({
 		return null;
 	}
 
-	const radius = 5;
-	const circumference = 2 * Math.PI * radius;
-	const dashOffset = circumference * (1 - (contextMap.hasData ? contextMap.pct : 0) / 100);
 	const severityTone =
 		contextMap.hasData && contextMap.pct >= 90
 			? "text-red"
@@ -282,9 +282,73 @@ export function ContextTelemetryTrigger({
 				? "text-yellow"
 				: "text-muted";
 
+	const toggleBreakdownTab = (tab: "tokens" | "cost") => {
+		if (isOpen && detailTab === tab) {
+			setOpen(false);
+		} else {
+			setDetailTab(tab);
+			setOpen(true);
+		}
+	};
+
 	return (
-		<div ref={wrapRef} className="group/telemetry relative inline-flex items-center" data-hud-telemetry-wrap="">
-			{/* Quiet Micro Context Ring Button */}
+		<div
+			ref={wrapRef}
+			data-hud-bezel=""
+			data-hud-telemetry-wrap=""
+			className="relative flex h-[30px] items-center justify-between gap-2 rounded-t-[11px] border-b border-line/70 bg-soft/45 px-2.5 font-sans text-[11px] text-muted select-none"
+		>
+			{/* 1. Left: Live Sparkline, tok/s & TTFT -> Waterfall */}
+			<button
+				type="button"
+				onClick={() => {
+					setOpen(false);
+					onToggleWaterfall();
+				}}
+				aria-label="Inspect live turn waterfall"
+				aria-expanded={waterfallOpen}
+				data-hud-wf-trigger=""
+				data-hud-speed-meter=""
+				className={cx(
+					"inline-flex h-[22px] min-w-0 shrink-0 items-center gap-2 rounded-[5px] px-1.5 transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+					waterfallOpen && "bg-hover text-ink",
+				)}
+			>
+				<span className="inline-flex items-center gap-1.5">
+					<svg width="34" height="12" viewBox="0 0 44 14" aria-hidden="true" className="shrink-0 overflow-visible">
+						<line x1="0" y1="12.5" x2="44" y2="12.5" stroke="var(--color-line)" strokeWidth={1} />
+						<polyline
+							fill="none"
+							stroke={spark.hasData ? "var(--color-ink)" : "var(--color-subtle)"}
+							strokeOpacity={spark.hasData ? 0.85 : 0.35}
+							strokeWidth={1.35}
+							strokeLinecap="round"
+							strokeLinejoin="round"
+							points={spark.points}
+						/>
+						<circle
+							cx={spark.lastX}
+							cy={spark.lastY}
+							r={2}
+							fill={running || spark.hasData ? "var(--color-blue)" : "var(--color-subtle)"}
+							opacity={spark.hasData || running ? 1 : 0.4}
+						/>
+					</svg>
+					<span className="font-mono text-[11px] tnum">
+						<span className="font-medium text-ink" data-hud-tps="">
+							{liveTps !== undefined ? liveTps : "—"}
+						</span>{" "}
+						<span className="text-subtle">tok/s</span>
+					</span>
+				</span>
+				<span className="hidden font-mono text-[11px] text-subtle tnum sm:inline" data-hud-ttft="">
+					TTFT <span className="text-muted">{liveTtft ?? "—"}</span>
+				</span>
+			</button>
+
+			<span className="h-3 w-px shrink-0 bg-line" aria-hidden="true" />
+
+			{/* 2. Center: Micro 5-Segment Context Bar -> Telemetry & Context Breakdown Popover */}
 			<button
 				type="button"
 				onClick={() => setOpen(!isOpen)}
@@ -301,40 +365,29 @@ export function ContextTelemetryTrigger({
 				data-hud-telemetry-trigger=""
 				data-hud-compacting={compacting ? "true" : undefined}
 				className={cx(
-					"inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] transition-colors duration-[120ms] outline-none select-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+					"inline-flex h-[22px] min-w-0 flex-1 items-center justify-center gap-2 rounded-[5px] px-1.5 transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
 					severityTone,
 					isOpen && "bg-hover text-ink",
 				)}
 			>
 				{compacting ? (
 					<>
-						<WorkingRing size={12} />
-						<span className="text-[12px] text-muted">Compacting…</span>
+						<WorkingRing size={11} />
+						<span className="text-[11px] text-muted">Compacting…</span>
 					</>
 				) : (
 					<>
-						<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" className="shrink-0">
-							<g className="-rotate-90" style={{ transformOrigin: "7px 7px" }}>
-								<circle cx="7" cy="7" r={radius} fill="none" stroke="currentColor" strokeOpacity={0.2} strokeWidth={1.6} />
-								{contextMap.hasData && (
-									<circle
-										cx="7"
-										cy="7"
-										r={radius}
-										fill="none"
-										stroke="currentColor"
-										strokeWidth={1.6}
-										strokeLinecap="round"
-										strokeDasharray={circumference}
-										strokeDashoffset={dashOffset}
-										className="transition-[stroke-dashoffset] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
-									/>
-								)}
-							</g>
-							{running && <circle cx="7" cy="7" r={1.6} fill="var(--color-blue)" className="running-dot" />}
-						</svg>
+						<span className="relative flex h-[4px] w-full max-w-[116px] min-w-[44px] gap-[1px] overflow-hidden rounded-full bg-line/80">
+							{contextMap.segments.map((seg) => (
+								<span
+									key={seg.key}
+									className="h-full rounded-full transition-[width] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
+									style={{ width: `${seg.width.toFixed(1)}%`, background: seg.color, opacity: seg.opacity }}
+								/>
+							))}
+						</span>
 						{contextMap.hasData && (
-							<span className={cx("text-[12px] tnum", contextMap.pct >= 75 && "font-medium")} data-hud-ctx-pct="">
+							<span className={cx("shrink-0 font-mono text-[11px] tnum", contextMap.pct >= 75 && "font-medium")} data-hud-ctx-pct="">
 								{contextMap.pct}%
 							</span>
 						)}
@@ -342,13 +395,80 @@ export function ContextTelemetryTrigger({
 				)}
 			</button>
 
-			{/* On-Demand Telemetry & Context Card */}
+			<span className="h-3 w-px shrink-0 bg-line" aria-hidden="true" />
+
+			{/* 3. Right: Tool Stats, Session Tokens & Cost */}
+			<div className="flex shrink-0 items-center gap-0.5">
+				<button
+					type="button"
+					onClick={() => {
+						setOpen(false);
+						onToggleToolStats();
+					}}
+					aria-label="Inspect tool call count and execution latency"
+					aria-expanded={toolStatsOpen}
+					data-hud-tools-trigger=""
+					className={cx(
+						"inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[5px] px-1.5 font-mono text-[11px] text-muted transition-colors duration-[120ms] tnum outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+						toolStatsOpen && "bg-hover text-ink",
+					)}
+				>
+					<WrenchToolIcon size={11} />
+					<span className="font-medium text-ink" data-hud-tool-count="">
+						{toolCalls}
+					</span>
+					{toolDurationMs > 0 && (
+						<span className="hidden text-subtle sm:inline" data-hud-tool-duration="">
+							{fmtDurationMs(toolDurationMs)}
+						</span>
+					)}
+					{toolErrors > 0 && (
+						<span className="text-red" data-hud-tool-errors="">
+							{toolErrors} err
+						</span>
+					)}
+				</button>
+
+				<button
+					type="button"
+					onClick={() => toggleBreakdownTab("tokens")}
+					aria-pressed={isOpen && detailTab === "tokens"}
+					aria-label="Inspect session token breakdown"
+					data-hud-tokens-trigger=""
+					className={cx(
+						"inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[5px] px-1.5 font-mono text-[11px] text-muted transition-colors duration-[120ms] tnum outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+						isOpen && detailTab === "tokens" && "bg-hover text-ink",
+					)}
+				>
+					<CubeTokensIcon size={11} />
+					<span className="font-medium text-ink" data-hud-total-tokens="">
+						{usageStats ? fmtTok(usageStats.totalTok) : "—"}
+					</span>
+				</button>
+
+				<button
+					type="button"
+					onClick={() => toggleBreakdownTab("cost")}
+					aria-pressed={isOpen && detailTab === "cost"}
+					aria-label="Inspect session cost breakdown"
+					data-hud-cost-trigger=""
+					className={cx(
+						"inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[5px] px-1.5 font-mono text-[11px] text-muted transition-colors duration-[120ms] tnum outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+						isOpen && detailTab === "cost" && "bg-hover text-ink",
+					)}
+				>
+					<ReceiptCostIcon size={11} />
+					<span className="font-medium text-ink" data-hud-cost="">
+						{usageStats?.totalCost !== undefined ? fmtCost(usageStats.totalCost) : "—"}
+					</span>
+				</button>
+			</div>
+
+			{/* On-Demand Context, Token & Cost Breakdown Popover */}
 			<div
 				className={cx(
 					"absolute right-0 bottom-full z-40 pb-2 font-sans transition-[opacity,translate] duration-(--dur-enter) ease-(--ease-out-expo) motion-reduce:transition-none",
-					isOpen
-						? "visible pointer-events-auto translate-y-0 opacity-100"
-						: "invisible pointer-events-none translate-y-1 opacity-0 group-focus-within/telemetry:visible group-focus-within/telemetry:pointer-events-auto group-focus-within/telemetry:translate-y-0 group-focus-within/telemetry:opacity-100 group-hover/telemetry:visible group-hover/telemetry:pointer-events-auto group-hover/telemetry:translate-y-0 group-hover/telemetry:opacity-100",
+					isOpen ? "visible pointer-events-auto translate-y-0 opacity-100" : "invisible pointer-events-none translate-y-1 opacity-0",
 				)}
 			>
 				<div
@@ -469,59 +589,7 @@ export function ContextTelemetryTrigger({
 						)}
 					</div>
 
-					{/* 2. Live Speed Sparkline, TTFT & Waterfall Trigger */}
-					<div className="mt-3 flex items-center justify-between gap-2 border-t border-line pt-3">
-						<div className="flex min-w-0 items-center gap-2.5">
-							<div className="inline-flex items-center gap-1.5" data-hud-speed-meter="">
-								<svg width="44" height="14" viewBox="0 0 44 14" aria-hidden="true" className="shrink-0 overflow-visible">
-									<line x1="0" y1="12.5" x2="44" y2="12.5" stroke="var(--color-line)" strokeWidth={1} />
-									<polyline
-										fill="none"
-										stroke={spark.hasData ? "var(--color-ink)" : "var(--color-subtle)"}
-										strokeOpacity={spark.hasData ? 0.9 : 0.35}
-										strokeWidth={1.35}
-										strokeLinecap="round"
-										strokeLinejoin="round"
-										points={spark.points}
-									/>
-									<circle
-										cx={spark.lastX}
-										cy={spark.lastY}
-										r={2}
-										fill={running || spark.hasData ? "var(--color-blue)" : "var(--color-subtle)"}
-										opacity={spark.hasData || running ? 1 : 0.4}
-									/>
-								</svg>
-								<span className="font-mono text-[12px] font-semibold text-ink tnum">
-									<span data-hud-tps="">{liveTps !== undefined ? liveTps : "—"}</span>{" "}
-									<span className="text-[11px] font-normal text-subtle">tok/s</span>
-								</span>
-							</div>
-							<span className="font-mono text-[11px] text-subtle tnum" data-hud-ttft="">
-								TTFT <span className="text-muted">{liveTtft ?? "—"}</span>
-							</span>
-						</div>
-
-						<button
-							type="button"
-							onClick={() => {
-								setOpen(false);
-								onToggleWaterfall();
-							}}
-							aria-label="Inspect live turn waterfall"
-							aria-expanded={waterfallOpen}
-							data-hud-wf-trigger=""
-							className={cx(
-								"inline-flex h-[24px] shrink-0 items-center gap-1.5 rounded-[6px] px-2 text-[11px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink",
-								waterfallOpen && "bg-hover text-ink",
-							)}
-						>
-							<WaterfallIcon size={11} />
-							<span>Waterfall</span>
-						</button>
-					</div>
-
-					{/* 3. Session Tokens, Cost & Tool Stats */}
+					{/* 2. Session Token & Cost Breakdown Tabs + Waterfall shortcut */}
 					<div className="mt-3 border-t border-line pt-3">
 						<div className="flex items-center justify-between gap-2">
 							<div className="flex items-center gap-1">
@@ -529,58 +597,37 @@ export function ContextTelemetryTrigger({
 									type="button"
 									onClick={() => setDetailTab("tokens")}
 									aria-pressed={detailTab === "tokens"}
-									data-hud-tokens-trigger=""
 									className={cx(
 										"inline-flex h-[24px] items-center gap-1.5 rounded-[6px] px-2 text-[11px] transition-colors",
-										detailTab === "tokens" && usageStats ? "bg-soft font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
+										detailTab === "tokens" ? "bg-soft font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
 									)}
 								>
-									<CubeTokensIcon size={12} />
-									<span className="font-mono font-medium text-ink tnum" data-hud-total-tokens="">
-										{usageStats ? fmtTok(usageStats.totalTok) : "—"}
-									</span>
+									<CubeTokensIcon size={11} />
+									<span>Tokens</span>
 								</button>
 								<button
 									type="button"
 									onClick={() => setDetailTab("cost")}
 									aria-pressed={detailTab === "cost"}
-									data-hud-cost-trigger=""
 									className={cx(
 										"inline-flex h-[24px] items-center gap-1.5 rounded-[6px] px-2 text-[11px] transition-colors",
-										detailTab === "cost" && usageStats ? "bg-soft font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
+										detailTab === "cost" ? "bg-soft font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
 									)}
 								>
-									<ReceiptCostIcon size={12} />
-									<span className="font-mono font-medium text-ink tnum" data-hud-cost="">
-										{usageStats?.totalCost !== undefined ? fmtCost(usageStats.totalCost) : "—"}
-									</span>
+									<ReceiptCostIcon size={11} />
+									<span>Cost</span>
 								</button>
 							</div>
-
 							<button
 								type="button"
 								onClick={() => {
 									setOpen(false);
-									onToggleToolStats();
+									onToggleWaterfall();
 								}}
-								aria-label="Inspect tool call count and execution latency"
-								aria-expanded={toolStatsOpen}
-								data-hud-tools-trigger=""
-								className={cx(
-									"inline-flex h-[24px] shrink-0 items-center gap-1.5 rounded-[6px] px-2 font-mono text-[11px] text-muted transition-colors tnum hover:bg-hover hover:text-ink",
-									toolStatsOpen && "bg-hover text-ink",
-								)}
+								className="inline-flex h-[24px] shrink-0 items-center gap-1 rounded-[6px] px-2 text-[11px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
 							>
-								<WrenchToolIcon size={11} />
-								<span className="text-ink" data-hud-tool-count="">
-									{toolCalls}
-								</span>
-								{toolDurationMs > 0 && <span data-hud-tool-duration="">{fmtDurationMs(toolDurationMs)}</span>}
-								{toolErrors > 0 && (
-									<span className="text-red" data-hud-tool-errors="">
-										{toolErrors} err
-									</span>
-								)}
+								<WaterfallIcon size={11} />
+								<span>Waterfall</span>
 							</button>
 						</div>
 
