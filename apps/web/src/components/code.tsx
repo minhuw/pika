@@ -1,44 +1,104 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useCopyFeedback } from "../lib/clipboard";
-import { loadHighlighter, normalizeLanguage } from "../lib/highlight";
+import { getCachedHighlight, highlightCodeSync, loadHighlighter, normalizeLanguage } from "../lib/highlight";
 import { cx } from "./ui";
 
 const HIGHLIGHT_LIMIT = 200_000;
 const DISPLAY_LIMIT = 50_000;
+const STREAM_HIGHLIGHT_THROTTLE_MS = 150;
 
-/** Monospace code with lazily loaded syntax highlighting. */
+interface HighlightEntry {
+	code: string;
+	lang: string;
+	value: string;
+}
+
+/** Monospace code with synchronous LRU cache hit and throttled streaming syntax highlighting. */
 export function CodeBlock({
 	code,
 	language,
 	wrap = false,
 	className,
 	maxHeight = "28rem",
+	streaming = false,
 }: {
 	code: string;
 	language?: string;
 	wrap?: boolean;
 	className?: string;
 	maxHeight?: string;
+	streaming?: boolean;
 }) {
 	const lang = normalizeLanguage(language);
-	const [html, setHtml] = useState<{ code: string; lang: string; value: string } | null>(null);
+	const canHighlight = Boolean(lang) && code.length <= HIGHLIGHT_LIMIT;
+	// Check synchronous 256-entry LRU cache on initial render for zero raw-text flash across remounts & handoffs.
+	const syncHtml = canHighlight && lang ? getCachedHighlight(code, lang) : null;
+
+	const [html, setHtml] = useState<HighlightEntry | null>(() =>
+		syncHtml !== null && lang ? { code, lang, value: syncHtml } : null,
+	);
+	const lastRunAtRef = useRef<number>(-Infinity);
+	const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const { copied, copy } = useCopyFeedback();
 
 	useEffect(() => {
-		if (!lang || code.length > HIGHLIGHT_LIMIT) return;
+		if (!canHighlight || !lang) return;
+		if (syncHtml !== null) {
+			setHtml((prev) => (prev && prev.code === code && prev.lang === lang && prev.value === syncHtml ? prev : { code, lang, value: syncHtml }));
+			return;
+		}
 		let cancelled = false;
-		loadHighlighter()
-			.then((highlight) => {
-				const value = highlight(code, lang);
-				if (!cancelled && value !== null) setHtml({ code, lang, value });
-			})
-			.catch(() => undefined);
+
+		const runHighlight = () => {
+			if (cancelled) return;
+			lastRunAtRef.current = typeof performance !== "undefined" ? performance.now() : Date.now();
+			const immediate = highlightCodeSync(code, lang);
+			if (immediate !== null) {
+				setHtml({ code, lang, value: immediate });
+				return;
+			}
+			loadHighlighter()
+				.then((highlight) => {
+					const value = highlight(code, lang);
+					if (!cancelled && value !== null) setHtml({ code, lang, value });
+				})
+				.catch(() => undefined);
+		};
+
+		if (!streaming) {
+			runHighlight();
+			return () => {
+				cancelled = true;
+			};
+		}
+
+		const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+		const elapsed = now - lastRunAtRef.current;
+		if (elapsed >= STREAM_HIGHLIGHT_THROTTLE_MS) {
+			runHighlight();
+		} else {
+			const remaining = Math.max(0, STREAM_HIGHLIGHT_THROTTLE_MS - elapsed);
+			timerRef.current = setTimeout(() => {
+				timerRef.current = null;
+				runHighlight();
+			}, remaining);
+		}
+
 		return () => {
 			cancelled = true;
+			if (timerRef.current !== null) {
+				clearTimeout(timerRef.current);
+				timerRef.current = null;
+			}
 		};
-	}, [code, lang]);
+	}, [canHighlight, code, lang, streaming, syncHtml]);
 
-	const highlighted = html && html.code === code && html.lang === lang ? html.value : null;
+	const exactHighlighted = syncHtml ?? (html && html.code === code && html.lang === lang ? html.value : null);
+	const prefixHighlighted =
+		exactHighlighted === null && html && html.lang === lang && html.code.length > 0 && code.startsWith(html.code)
+			? { html: html.value, tail: code.slice(html.code.length) }
+			: null;
+
 	return (
 		<div className={cx("overflow-hidden rounded-sm border border-line bg-code", className)} data-code-block="">
 			<div className="flex h-[26px] items-center justify-between border-b border-line/80 bg-sidebar/70 px-2.5 text-[11px] text-muted">
@@ -57,9 +117,15 @@ export function CodeBlock({
 				style={{ maxHeight }}
 				data-language={lang}
 			>
-				{highlighted !== null ? (
+				{exactHighlighted !== null ? (
 					// biome-ignore lint/security/noDangerouslySetInnerHtml: highlight.js escapes raw code HTML before highlighting
-					<code className="hljs" dangerouslySetInnerHTML={{ __html: highlighted }} />
+					<code className="hljs" dangerouslySetInnerHTML={{ __html: exactHighlighted }} />
+				) : prefixHighlighted !== null ? (
+					<code className="hljs">
+						{/* biome-ignore lint/security/noDangerouslySetInnerHtml: highlight.js escapes raw code HTML before highlighting */}
+						<span dangerouslySetInnerHTML={{ __html: prefixHighlighted.html }} />
+						{prefixHighlighted.tail}
+					</code>
 				) : (
 					<code>{code}</code>
 				)}

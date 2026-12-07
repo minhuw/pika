@@ -48,6 +48,21 @@ import {
 import { NodeFiles } from "./files";
 import { clientIdentity, webCryptoAvailable, type KeyStore, type PinnedNode } from "./identity";
 import { NodeSocket, OpenRefused, type NodeSocketOptions, type SocketCloseInfo, type SocketStatus } from "./socket";
+import {
+	AgentStreamStore,
+	EMPTY_AGENT_STREAM_SNAPSHOT,
+	type AgentStreamSnapshot,
+	type StreamingBashState,
+	type StreamingMessageState,
+} from "./stream-store";
+
+export {
+	AgentStreamStore,
+	EMPTY_AGENT_STREAM_SNAPSHOT,
+	type AgentStreamSnapshot,
+	type StreamingBashState,
+	type StreamingMessageState,
+};
 
 /** Channel closes after which the page opens a new channel on its own; any other close waits for the user. */
 const TRANSIENT = new Set(["disconnected", "node_offline", "client_gone"]);
@@ -65,22 +80,6 @@ function formatFatalClose(close: SocketCloseInfo | undefined): string {
 }
 
 export type NodeLink = { kind: "idle" } | { kind: "opening" } | { kind: "refused"; code: string } | ChannelState;
-
-export interface StreamingMessageState {
-	messageId: string;
-	contentIndex: number;
-	kind: string;
-	text: string;
-	thinking: string;
-}
-
-export interface StreamingBashState {
-	id: string;
-	toolCallId?: string;
-	command?: string;
-	stdout: string;
-	stderr: string;
-}
 
 export interface AgentNoticeItem {
 	id: string;
@@ -230,6 +229,50 @@ function normalizeRunState(value: unknown): AgentRunState {
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+const TELEMETRY_ONLY_AGENT_KEYS: ReadonlySet<string> = new Set(["telemetry", "contextUsage", "updatedAt"]);
+
+function structuralValueEqual(a: unknown, b: unknown): boolean {
+	if (Object.is(a, b)) return true;
+	if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") return false;
+	if (Array.isArray(a) || Array.isArray(b)) {
+		if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+		for (let i = 0; i < a.length; i++) {
+			if (!structuralValueEqual(a[i], b[i])) return false;
+		}
+		return true;
+	}
+	const recA = a as Record<string, unknown>;
+	const recB = b as Record<string, unknown>;
+	const keysA = Object.keys(recA);
+	const keysB = Object.keys(recB);
+	if (keysA.length !== keysB.length) return false;
+	for (const key of keysA) {
+		if (!Object.hasOwn(recB, key)) return false;
+		if (!structuralValueEqual(recA[key], recB[key])) return false;
+	}
+	return true;
+}
+
+/**
+ * Compares two `AgentInfo` records across all structural fields while ignoring high-frequency
+ * `telemetry`, `contextUsage`, and `updatedAt` ticks so telemetry-only `agent.status` updates can
+ * short-circuit root snapshot emission.
+ */
+function agentStructuralEqual(a: AgentInfo, b: AgentInfo): boolean {
+	if (a === b) return true;
+	const recA = a as unknown as Record<string, unknown>;
+	const recB = b as unknown as Record<string, unknown>;
+	for (const key of Object.keys(recA)) {
+		if (TELEMETRY_ONLY_AGENT_KEYS.has(key)) continue;
+		if (!structuralValueEqual(recA[key], recB[key])) return false;
+	}
+	for (const key of Object.keys(recB)) {
+		if (TELEMETRY_ONLY_AGENT_KEYS.has(key)) continue;
+		if (!Object.hasOwn(recA, key) && recB[key] !== undefined) return false;
+	}
+	return true;
 }
 
 function emptyThread(agentId: string, attached: boolean, agent?: AgentInfo): AgentThreadState {
@@ -572,6 +615,7 @@ export class NodesClient {
 	#localTrust: { nodePublicKey: string; nodeFingerprint: string } | undefined;
 	#socket: NodeSocket | undefined;
 	#entries = new Map<string, NodeEntry>();
+	#streamStore = new AgentStreamStore();
 	#listeners = new Set<() => void>();
 	#eventListeners = new Set<(node: string, event: NodeEvent) => void>();
 	#snapshot: NodesSnapshot = { status: "loading", nodes: [] };
@@ -628,6 +672,7 @@ export class NodesClient {
 			entry.retryTimer = undefined;
 			entry.channel?.close("closed");
 		}
+		this.#streamStore.dispose();
 		this.#socket?.dispose();
 	}
 
@@ -637,6 +682,19 @@ export class NodesClient {
 	};
 
 	getSnapshot = (): NodesSnapshot => this.#snapshot;
+
+	/** Subscribes a leaf component (`AgentLiveStreamRegion`, `HudBezel`, `FloatingHighlightsCard`) to one agent's isolated stream store. */
+	subscribeAgentStream = (node: string, agentId: string, listener: () => void): (() => void) =>
+		this.#streamStore.subscribe(node, agentId, listener);
+
+	/** Returns the referentially stable immutable stream snapshot for `(node, agentId)` (or `EMPTY_AGENT_STREAM_SNAPSHOT`). */
+	getAgentStreamSnapshot = (node: string, agentId: string): AgentStreamSnapshot =>
+		this.#streamStore.getSnapshot(node, agentId);
+
+	/** Records a persisted `entry.id -> liveKey` handoff mapping (e.g. optimistic user bubble or streaming message identity). */
+	recordAgentHandoffKey(node: string, agentId: string, entryId: string, liveKey: string): void {
+		this.#streamStore.recordHandoffKey(node, agentId, entryId, liveKey);
+	}
 
 	/** The client's P-256 identity SPKI (base64url) once loaded. */
 	identitySpki(): string | undefined {
@@ -819,9 +877,14 @@ export class NodesClient {
 		const { agents } = await this.#request(node, (current) =>
 			current.request("agent.list", includeArchived ? { includeArchived: true } : {}),
 		);
-		entry.agents = agents.map(cleanAgent);
+		const cleanedAgents = agents.map(cleanAgent);
+		entry.agents = cleanedAgents;
+		const streamNotifiers: Array<(() => void) | null> = [];
+		for (const agent of cleanedAgents) {
+			streamNotifiers.push(this.#streamStore.setTelemetry(node, agent.agentId, agent.telemetry, agent.contextUsage, { sync: true }));
+		}
 		if (channel && entry.channel === channel) entry.agentsListedBy = channel;
-		this.#emit();
+		this.#emitWithStream(streamNotifiers);
 	}
 
 	/** `agent.spawn`: starts a managed headless `AgentSession` on `node`. */
@@ -915,6 +978,11 @@ export class NodesClient {
 			} else if (nextLeafId && result.entries.length === 0 && !result.resync) {
 				entry.agentSyncAttemptedLeaf.set(agentId, nextLeafId);
 			}
+			let notifyResync: (() => void) | null = null;
+			if (result.resync) {
+				notifyResync = this.#streamStore.prepareHandoffSync(node, agentId, { clearsStreaming: true, clearsBash: true });
+			}
+			const extras = this.#streamStore.peekExtras(node, agentId);
 			const nextThread: AgentThreadState = {
 				...current,
 				attached: stillAttached,
@@ -926,15 +994,19 @@ export class NodesClient {
 				resync: result.resync,
 				runState,
 				...(result.inflight ? { inflight: result.inflight } : { inflight: undefined }),
-				streamingMessages: result.resync ? [] : current.streamingMessages,
-				bashExecutions: result.resync ? [] : current.bashExecutions,
+				streamingMessages: result.resync ? [] : this.#streamStore.peekStreamingMessages(node, agentId),
+				bashExecutions: result.resync ? [] : this.#streamStore.peekBashExecutions(node, agentId),
+				...(extras.subagentsTelemetry !== undefined ? { subagentsTelemetry: extras.subagentsTelemetry } : {}),
+				herderRuns: Object.keys(extras.herderRuns).length > 0 ? extras.herderRuns : current.herderRuns,
+				...(extras.councils !== undefined ? { councils: extras.councils } : {}),
+				processes: extras.processes.length > 0 ? extras.processes : current.processes,
 				...(runState !== "interrupted" ? { hostExit: undefined } : {}),
 				...(nextCommands !== undefined ? { availableCommands: nextCommands } : {}),
 			};
 			const nextMap = new Map(entry.agentThreads);
 			nextMap.set(agentId, nextThread);
 			entry.agentThreads = nextMap;
-			this.#emit();
+			this.#emitWithStream([notifyResync]);
 			return {
 				...result,
 				pendingRequests: cleanedPending,
@@ -1232,6 +1304,7 @@ export class NodesClient {
 				entry.activeAgentAttachments.delete(id);
 				entry.attachingAgents.delete(id);
 				nextMap.delete(id);
+				this.#streamStore.deleteAgent(node, id);
 			}
 			entry.agentThreads = nextMap;
 			this.#emit();
@@ -1621,6 +1694,7 @@ export class NodesClient {
 						entry.agents = [];
 						entry.agentThreads = new Map();
 						entry.activeAgentAttachments.clear();
+						this.#streamStore.clearNode(id);
 						entry.checkouts = undefined;
 						entry.checkoutsTruncated = undefined;
 						entry.error = undefined;
@@ -1823,6 +1897,7 @@ export class NodesClient {
 					nextMap.delete(event.agentId);
 					entry.agentThreads = nextMap;
 				}
+				this.#streamStore.deleteAgent(node, event.agentId);
 				this.#emit();
 				return;
 			}
@@ -1883,16 +1958,51 @@ export class NodesClient {
 		const entry = this.#entry(node);
 		const effectiveAgent = this.#applyPendingConfig(entry, agent);
 		const index = entry.agents.findIndex((item) => item.agentId === effectiveAgent.agentId);
+		const prevAgent = index >= 0 ? entry.agents[index] : undefined;
+		const existingThread = entry.agentThreads.get(agent.agentId);
+
+		if (prevAgent && agentStructuralEqual(prevAgent, effectiveAgent)) {
+			const threadInSync =
+				!existingThread ||
+				(existingThread.runState === effectiveAgent.runState &&
+					existingThread.generation === effectiveAgent.generation &&
+					(!effectiveAgent.sessionId || existingThread.sessionId === effectiveAgent.sessionId) &&
+					(effectiveAgent.leafId === null || existingThread.leafId === effectiveAgent.leafId));
+			if (threadInSync) {
+				// Telemetry/contextUsage/updatedAt-only update: isolate into AgentStreamStore (rAF-batched)
+				// and keep entry.agents updated for future structural emits without calling root #emit().
+				if (
+					prevAgent.updatedAt !== effectiveAgent.updatedAt ||
+					prevAgent.telemetry !== effectiveAgent.telemetry ||
+					prevAgent.contextUsage !== effectiveAgent.contextUsage
+				) {
+					entry.agents = entry.agents.map((item, i) => (i === index ? effectiveAgent : item));
+				}
+				this.#streamStore.setTelemetry(node, effectiveAgent.agentId, effectiveAgent.telemetry, effectiveAgent.contextUsage);
+				const nextLeafId = effectiveAgent.leafId ?? existingThread?.leafId;
+				if (
+					effectiveAgent.runState === "idle" &&
+					existingThread?.attached &&
+					nextLeafId &&
+					!hasEntryId(existingThread.entries, nextLeafId)
+				) {
+					this.#maybeCatchUpThread(node, effectiveAgent.agentId, nextLeafId);
+				}
+				return;
+			}
+		}
+
 		entry.agents =
 			index < 0 ? [effectiveAgent, ...entry.agents] : entry.agents.map((item, i) => (i === index ? effectiveAgent : item));
-		const existingThread = entry.agentThreads.get(agent.agentId);
 		let triggerResyncForRotation = false;
 		let catchUpLeafId: string | undefined;
+		let notifyStream: (() => void) | null = null;
 		if (existingThread) {
 			const rotatedSession = Boolean(agent.sessionId && existingThread.sessionId && agent.sessionId !== existingThread.sessionId);
 			const nextMap = new Map(entry.agentThreads);
 			if (rotatedSession) {
 				entry.agentSyncAttemptedLeaf.delete(agent.agentId);
+				notifyStream = this.#streamStore.prepareHandoffSync(node, agent.agentId, { clearsStreaming: true, clearsBash: true });
 				nextMap.set(agent.agentId, {
 					...existingThread,
 					generation: agent.generation,
@@ -1929,7 +2039,14 @@ export class NodesClient {
 			}
 			entry.agentThreads = nextMap;
 		}
-		this.#emit();
+		const notifyTelemetry = this.#streamStore.setTelemetry(
+			node,
+			effectiveAgent.agentId,
+			effectiveAgent.telemetry,
+			effectiveAgent.contextUsage,
+			{ sync: true },
+		);
+		this.#emitWithStream([notifyStream ?? notifyTelemetry]);
 		if (triggerResyncForRotation && this.channel(node) && !entry.attachingAgents.has(agent.agentId)) {
 			void this.attachAgent(node, agent.agentId, { force: true }).catch(() => {});
 		} else if (catchUpLeafId) {
@@ -1938,47 +2055,16 @@ export class NodesClient {
 	}
 
 	#applyAgentEvent(node: string, agentId: string, event: AgentEventPayload): void {
-		const entry = this.#entry(node);
-		const agent = entry.agents.find((a) => a.agentId === agentId);
-		const existing = entry.agentThreads.get(agentId) ?? emptyThread(agentId, entry.activeAgentAttachments.has(agentId), agent);
-		let nextThread: AgentThreadState = existing;
-
+		// High-frequency ephemeral stream & descendant telemetry events update ONLY AgentStreamStore
+		// (rAF-batched) and never trigger a root NodesSnapshot clone / emit.
 		switch (event.type) {
 			case "message_update": {
 				const messageId = typeof event.messageId === "string" ? event.messageId : "streaming";
 				const contentIndex = typeof event.contentIndex === "number" ? event.contentIndex : 0;
 				const kind = typeof event.kind === "string" ? event.kind : "text_delta";
 				const delta = typeof event.delta === "string" ? event.delta : "";
-				const isThinking = kind === "thinking" || kind === "thinking_delta";
-				const idx = existing.streamingMessages.findIndex((m) => m.messageId === messageId);
-				let streamingMessages: StreamingMessageState[];
-				if (idx >= 0) {
-					const cur = existing.streamingMessages[idx]!;
-					streamingMessages = existing.streamingMessages.map((item, i) =>
-						i === idx
-							? {
-									...cur,
-									contentIndex,
-									kind,
-									text: isThinking ? cur.text : cur.text + delta,
-									thinking: isThinking ? cur.thinking + delta : cur.thinking,
-								}
-							: item,
-					);
-				} else {
-					streamingMessages = [
-						...existing.streamingMessages,
-						{
-							messageId,
-							contentIndex,
-							kind,
-							text: isThinking ? "" : delta,
-							thinking: isThinking ? delta : "",
-						},
-					];
-				}
-				nextThread = { ...existing, streamingMessages };
-				break;
+				this.#streamStore.appendMessageUpdate(node, agentId, { messageId, contentIndex, kind, delta });
+				return;
 			}
 			case "bash_execution_update": {
 				const toolCallId = typeof event.toolCallId === "string" ? event.toolCallId : undefined;
@@ -1986,178 +2072,21 @@ export class NodesClient {
 				const delta = typeof event.delta === "string" ? event.delta : "";
 				const stream = event.stream === "stderr" ? "stderr" : "stdout";
 				const key = toolCallId ?? command ?? "bash";
-				const idx = existing.bashExecutions.findIndex((b) => b.id === key);
-				let bashExecutions: StreamingBashState[];
-				if (idx >= 0) {
-					const cur = existing.bashExecutions[idx]!;
-					bashExecutions = existing.bashExecutions.map((item, i) =>
-						i === idx
-							? {
-									...cur,
-									...(command ? { command } : {}),
-									stdout: stream === "stdout" ? cur.stdout + delta : cur.stdout,
-									stderr: stream === "stderr" ? cur.stderr + delta : cur.stderr,
-								}
-							: item,
-					);
-				} else {
-					bashExecutions = [
-						...existing.bashExecutions,
-						{
-							id: key,
-							...(toolCallId ? { toolCallId } : {}),
-							...(command ? { command } : {}),
-							stdout: stream === "stdout" ? delta : "",
-							stderr: stream === "stderr" ? delta : "",
-						},
-					];
-				}
-				nextThread = { ...existing, bashExecutions };
-				break;
-			}
-			case "entry_appended": {
-				const rawEntry = asRecord(event.entry);
-				if (rawEntry && typeof rawEntry.id === "string" && typeof rawEntry.type === "string") {
-					const record = rawEntry as SessionEntryRecord;
-					const parentId = typeof record.parentId === "string" && record.parentId.length > 0 ? record.parentId : null;
-					const hasGap = parentId !== null && !hasEntryId(existing.entries, parentId);
-					if (hasGap && existing.attached && entry.activeAgentAttachments.has(agentId) && this.channel(node)) {
-						// An intermediate persisted entry was missed before this record (e.g. an older daemon
-						// that skipped regular message entries). Preserve the pre-gap `entries` cursor and pull
-						// the missing range from disk instead of advancing past the gap.
-						nextThread = { ...existing, leafId: record.id };
-						entry.agents = entry.agents.map((item) => (item.agentId === agentId ? { ...item, leafId: record.id } : item));
-						queueMicrotask(() => this.#maybeCatchUpThread(node, agentId, record.id));
-						break;
-					}
-					const role = entryMessageRole(record);
-					const clearsStreaming = role === "assistant";
-					const clearsBash = role === "assistant" || role === "toolResult" || role === "bashExecution";
-					const entries = mergeEntriesById(existing.entries, [record], false);
-					entry.agentSyncAttemptedLeaf.delete(agentId);
-					nextThread = {
-						...existing,
-						entries,
-						leafId: record.id,
-						streamingMessages: clearsStreaming ? [] : existing.streamingMessages,
-						bashExecutions: clearsBash ? [] : existing.bashExecutions,
-					};
-					entry.agents = entry.agents.map((item) => (item.agentId === agentId ? { ...item, leafId: record.id } : item));
-				}
-				break;
-			}
-			case "message_end": {
-				const rawEntry = asRecord(event.entry);
-				let entries = existing.entries;
-				let leafId = existing.leafId;
-				if (rawEntry && typeof rawEntry.id === "string" && typeof rawEntry.type === "string") {
-					const record = rawEntry as SessionEntryRecord;
-					const parentId = typeof record.parentId === "string" && record.parentId.length > 0 ? record.parentId : null;
-					const hasGap = parentId !== null && !hasEntryId(entries, parentId);
-					if (!hasGap || !existing.attached || !this.channel(node)) {
-						entries = mergeEntriesById(entries, [record], false);
-						leafId = record.id;
-					}
-				}
-				const rawMsg = asRecord(event.message);
-				const msgRole = typeof rawMsg?.role === "string" ? rawMsg.role : undefined;
-				const clearsStreaming = !msgRole || msgRole === "assistant";
-				const clearsBash = clearsStreaming || msgRole === "toolResult" || msgRole === "bashExecution";
-				nextThread = {
-					...existing,
-					entries,
-					leafId,
-					streamingMessages: clearsStreaming ? [] : existing.streamingMessages,
-					bashExecutions: clearsBash ? [] : existing.bashExecutions,
-				};
-				break;
-			}
-			case "turn_end":
-			case "agent_end":
-			case "agent_settled": {
-				const rawEntry = asRecord(event.entry);
-				let entries = existing.entries;
-				let leafId = existing.leafId;
-				if (rawEntry && typeof rawEntry.id === "string" && typeof rawEntry.type === "string") {
-					const record = rawEntry as SessionEntryRecord;
-					const parentId = typeof record.parentId === "string" && record.parentId.length > 0 ? record.parentId : null;
-					const hasGap = parentId !== null && !hasEntryId(entries, parentId);
-					if (!hasGap || !existing.attached || !this.channel(node)) {
-						entries = mergeEntriesById(entries, [record], false);
-						leafId = record.id;
-					}
-				}
-				const notices =
-					event.aborted === true
-						? [
-								...existing.notices,
-								{ id: `abort-${Date.now()}-${existing.notices.length}`, tone: "info" as const, message: "Turn aborted" },
-							]
-						: existing.notices;
-				nextThread = {
-					...existing,
-					entries,
-					leafId,
-					streamingMessages: [],
-					bashExecutions: [],
-					notices,
-				};
-				const expectedLeaf = leafId ?? agent?.leafId;
-				if (expectedLeaf && !hasEntryId(entries, expectedLeaf)) {
-					queueMicrotask(() => this.#maybeCatchUpThread(node, agentId, expectedLeaf));
-				}
-				break;
-			}
-			case "host_exit": {
-				// RFC-004 §3.3: worker exited unexpectedly -> mark interrupted, invalidate all pendingRequests, never auto-replay.
-				const code = typeof event.code === "number" ? event.code : null;
-				const signal = typeof event.signal === "string" ? sanitize(event.signal) : null;
-				const lostRun = event.lostRun === true;
-				nextThread = {
-					...existing,
-					runState: "interrupted",
-					streamingMessages: [],
-					bashExecutions: [],
-					hostExit: { code, signal, lostRun },
-				};
-				entry.agents = entry.agents.map((item) =>
-					item.agentId === agentId
-						? {
-								...item,
-								runState: "interrupted",
-								pendingRequests: [],
-								exited: { code, signal },
-							}
-						: item,
-				);
-				break;
+				this.#streamStore.appendBashUpdate(node, agentId, {
+					id: key,
+					...(toolCallId !== undefined ? { toolCallId } : {}),
+					...(command !== undefined ? { command } : {}),
+					delta,
+					stream,
+				});
+				return;
 			}
 			case "subagents_telemetry": {
 				const payload = asRecord(event.payload);
 				if (payload) {
-					const hasCollection =
-						Array.isArray(payload.agents) ||
-						Array.isArray(payload.nodes) ||
-						Array.isArray(payload.children) ||
-						Array.isArray(payload.items);
-					const singleId =
-						!hasCollection && typeof payload.id === "string"
-							? payload.id
-							: !hasCollection && typeof payload.agentId === "string"
-								? payload.agentId
-								: undefined;
-					if (singleId) {
-						const prevList = Array.isArray(existing.subagentsTelemetry?.agents)
-							? existing.subagentsTelemetry.agents.filter((item): item is Record<string, unknown> => asRecord(item) !== undefined)
-							: [];
-						const idx = prevList.findIndex((item) => item.id === singleId || item.agentId === singleId);
-						const nextList = idx >= 0 ? prevList.map((item, i) => (i === idx ? { ...item, ...payload } : item)) : [...prevList, payload];
-						nextThread = { ...existing, subagentsTelemetry: { ...existing.subagentsTelemetry, agents: nextList } };
-					} else {
-						nextThread = { ...existing, subagentsTelemetry: payload };
-					}
+					this.#streamStore.applySubagentsTelemetry(node, agentId, payload);
 				}
-				break;
+				return;
 			}
 			case "council_state":
 			case "council_run": {
@@ -2169,31 +2098,198 @@ export class NodesClient {
 							? sanitize(payload.councilId)
 							: "";
 				if (councilId && payload) {
-					nextThread = {
-						...existing,
-						councils: { ...(existing.councils ?? {}), [councilId]: payload },
-					};
+					this.#streamStore.applyCouncil(node, agentId, councilId, payload);
 				}
-				break;
+				return;
 			}
 			case "herder_run": {
 				const runId = typeof event.runId === "string" ? sanitize(event.runId) : "";
 				const payload = asRecord(event.payload);
 				if (runId && payload) {
-					nextThread = {
-						...existing,
-						herderRuns: { ...existing.herderRuns, [runId]: payload },
-					};
+					this.#streamStore.applyHerderRun(node, agentId, runId, payload);
 				}
-				break;
+				return;
 			}
 			case "processes_state": {
 				if (Array.isArray(event.processes)) {
-					nextThread = {
-						...existing,
-						processes: event.processes.filter((p): p is Record<string, unknown> => asRecord(p) !== undefined),
-					};
+					this.#streamStore.setProcesses(
+						node,
+						agentId,
+						event.processes.filter((p): p is Record<string, unknown> => asRecord(p) !== undefined),
+					);
 				}
+				return;
+			}
+		}
+
+		const entry = this.#entry(node);
+		const agent = entry.agents.find((a) => a.agentId === agentId);
+		const existing = entry.agentThreads.get(agentId) ?? emptyThread(agentId, entry.activeAgentAttachments.has(agentId), agent);
+		let nextThread: AgentThreadState = existing;
+		let notifyStream: (() => void) | null = null;
+		let structuralChanged = false;
+
+		const withStreamExtras = (thread: AgentThreadState): AgentThreadState => {
+			const extras = this.#streamStore.peekExtras(node, agentId);
+			return {
+				...thread,
+				...(extras.subagentsTelemetry !== undefined ? { subagentsTelemetry: extras.subagentsTelemetry } : {}),
+				herderRuns: Object.keys(extras.herderRuns).length > 0 ? extras.herderRuns : thread.herderRuns,
+				...(extras.councils !== undefined ? { councils: extras.councils } : {}),
+				processes: extras.processes.length > 0 ? extras.processes : thread.processes,
+			};
+		};
+
+		switch (event.type) {
+			case "entry_appended": {
+				const rawEntry = asRecord(event.entry);
+				if (rawEntry && typeof rawEntry.id === "string" && typeof rawEntry.type === "string") {
+					const record = rawEntry as SessionEntryRecord;
+					const parentId = typeof record.parentId === "string" && record.parentId.length > 0 ? record.parentId : null;
+					const hasGap = parentId !== null && !hasEntryId(existing.entries, parentId);
+					if (hasGap && existing.attached && entry.activeAgentAttachments.has(agentId) && this.channel(node)) {
+						// An intermediate persisted entry was missed before this record (e.g. an older daemon
+						// that skipped regular message entries). Preserve the pre-gap `entries` cursor and pull
+						// the missing range from disk instead of advancing past the gap.
+						nextThread = withStreamExtras({
+							...existing,
+							leafId: record.id,
+							streamingMessages: this.#streamStore.peekStreamingMessages(node, agentId),
+							bashExecutions: this.#streamStore.peekBashExecutions(node, agentId),
+						});
+						entry.agents = entry.agents.map((item) => (item.agentId === agentId ? { ...item, leafId: record.id } : item));
+						structuralChanged = true;
+						queueMicrotask(() => this.#maybeCatchUpThread(node, agentId, record.id));
+						break;
+					}
+					const role = entryMessageRole(record);
+					const clearsStreaming = role === "assistant";
+					const clearsBash = role === "assistant" || role === "toolResult" || role === "bashExecution";
+					if (clearsStreaming || clearsBash) {
+						notifyStream = this.#streamStore.prepareHandoffSync(node, agentId, {
+							...(clearsStreaming ? { entryId: record.id } : {}),
+							clearsStreaming,
+							clearsBash,
+						});
+					}
+					const entries = mergeEntriesById(existing.entries, [record], false);
+					entry.agentSyncAttemptedLeaf.delete(agentId);
+					nextThread = withStreamExtras({
+						...existing,
+						entries,
+						leafId: record.id,
+						streamingMessages: clearsStreaming ? [] : this.#streamStore.peekStreamingMessages(node, agentId),
+						bashExecutions: clearsBash ? [] : this.#streamStore.peekBashExecutions(node, agentId),
+					});
+					entry.agents = entry.agents.map((item) => (item.agentId === agentId ? { ...item, leafId: record.id } : item));
+					structuralChanged = true;
+				}
+				break;
+			}
+			case "message_end": {
+				const rawEntry = asRecord(event.entry);
+				let entries = existing.entries;
+				let leafId = existing.leafId;
+				let appendedEntryId: string | undefined;
+				if (rawEntry && typeof rawEntry.id === "string" && typeof rawEntry.type === "string") {
+					const record = rawEntry as SessionEntryRecord;
+					const parentId = typeof record.parentId === "string" && record.parentId.length > 0 ? record.parentId : null;
+					const hasGap = parentId !== null && !hasEntryId(entries, parentId);
+					if (!hasGap || !existing.attached || !this.channel(node)) {
+						entries = mergeEntriesById(entries, [record], false);
+						leafId = record.id;
+						appendedEntryId = record.id;
+					}
+				}
+				const rawMsg = asRecord(event.message);
+				const msgRole = typeof rawMsg?.role === "string" ? rawMsg.role : undefined;
+				const clearsStreaming = !msgRole || msgRole === "assistant";
+				const clearsBash = clearsStreaming || msgRole === "toolResult" || msgRole === "bashExecution";
+				if (clearsStreaming || clearsBash) {
+					notifyStream = this.#streamStore.prepareHandoffSync(node, agentId, {
+						...(appendedEntryId && clearsStreaming ? { entryId: appendedEntryId } : {}),
+						clearsStreaming,
+						clearsBash,
+					});
+				}
+				nextThread = withStreamExtras({
+					...existing,
+					entries,
+					leafId,
+					streamingMessages: clearsStreaming ? [] : this.#streamStore.peekStreamingMessages(node, agentId),
+					bashExecutions: clearsBash ? [] : this.#streamStore.peekBashExecutions(node, agentId),
+				});
+				structuralChanged = true;
+				break;
+			}
+			case "turn_end":
+			case "agent_end":
+			case "agent_settled": {
+				const rawEntry = asRecord(event.entry);
+				let entries = existing.entries;
+				let leafId = existing.leafId;
+				let assistantEntryId: string | undefined;
+				if (rawEntry && typeof rawEntry.id === "string" && typeof rawEntry.type === "string") {
+					const record = rawEntry as SessionEntryRecord;
+					const parentId = typeof record.parentId === "string" && record.parentId.length > 0 ? record.parentId : null;
+					const hasGap = parentId !== null && !hasEntryId(entries, parentId);
+					if (!hasGap || !existing.attached || !this.channel(node)) {
+						entries = mergeEntriesById(entries, [record], false);
+						leafId = record.id;
+						if (entryMessageRole(record) === "assistant") assistantEntryId = record.id;
+					}
+				}
+				notifyStream = this.#streamStore.prepareHandoffSync(node, agentId, {
+					...(assistantEntryId ? { entryId: assistantEntryId } : {}),
+					clearsStreaming: true,
+					clearsBash: true,
+				});
+				const notices =
+					event.aborted === true
+						? [
+								...existing.notices,
+								{ id: `abort-${Date.now()}-${existing.notices.length}`, tone: "info" as const, message: "Turn aborted" },
+							]
+						: existing.notices;
+				nextThread = withStreamExtras({
+					...existing,
+					entries,
+					leafId,
+					streamingMessages: [],
+					bashExecutions: [],
+					notices,
+				});
+				structuralChanged = true;
+				const expectedLeaf = leafId ?? agent?.leafId;
+				if (expectedLeaf && !hasEntryId(entries, expectedLeaf)) {
+					queueMicrotask(() => this.#maybeCatchUpThread(node, agentId, expectedLeaf));
+				}
+				break;
+			}
+			case "host_exit": {
+				// RFC-004 §3.3: worker exited unexpectedly -> mark interrupted, invalidate all pendingRequests, never auto-replay.
+				const code = typeof event.code === "number" ? event.code : null;
+				const signal = typeof event.signal === "string" ? sanitize(event.signal) : null;
+				const lostRun = event.lostRun === true;
+				notifyStream = this.#streamStore.prepareHandoffSync(node, agentId, { clearsStreaming: true, clearsBash: true });
+				nextThread = withStreamExtras({
+					...existing,
+					runState: "interrupted",
+					streamingMessages: [],
+					bashExecutions: [],
+					hostExit: { code, signal, lostRun },
+				});
+				entry.agents = entry.agents.map((item) =>
+					item.agentId === agentId
+						? {
+								...item,
+								runState: "interrupted",
+								pendingRequests: [],
+								exited: { code, signal },
+							}
+						: item,
+				);
+				structuralChanged = true;
 				break;
 			}
 			case "extension_ui_request": {
@@ -2204,7 +2300,13 @@ export class NodesClient {
 						const rest = item.pendingRequests.filter((req) => req.id !== parsed.id);
 						return { ...item, runState: "waiting_approval", pendingRequests: [...rest, parsed] };
 					});
-					nextThread = { ...existing, runState: "waiting_approval" };
+					nextThread = withStreamExtras({
+						...existing,
+						runState: "waiting_approval",
+						streamingMessages: this.#streamStore.peekStreamingMessages(node, agentId),
+						bashExecutions: this.#streamStore.peekBashExecutions(node, agentId),
+					});
+					structuralChanged = true;
 				}
 				break;
 			}
@@ -2216,6 +2318,7 @@ export class NodesClient {
 							? { ...item, pendingRequests: item.pendingRequests.filter((req) => req.id !== reqId) }
 							: item,
 					);
+					structuralChanged = true;
 				}
 				break;
 			}
@@ -2224,26 +2327,30 @@ export class NodesClient {
 				const message = sanitize(
 					typeof event.error === "string" ? event.error : typeof event.message === "string" ? event.message : "Agent error",
 				);
-				nextThread = {
+				nextThread = withStreamExtras({
 					...existing,
+					streamingMessages: this.#streamStore.peekStreamingMessages(node, agentId),
+					bashExecutions: this.#streamStore.peekBashExecutions(node, agentId),
 					notices: [
 						...existing.notices,
 						{ id: `err-${Date.now()}-${existing.notices.length}`, tone: "error", title: "Agent error", message },
 					],
-				};
+				});
+				structuralChanged = true;
 				break;
 			}
 			default:
-				break;
+				return;
 		}
 
+		if (!structuralChanged && !notifyStream) return;
 		const nextMap = new Map(entry.agentThreads);
 		nextMap.set(agentId, nextThread);
 		entry.agentThreads = nextMap;
-		this.#emit();
+		this.#emitWithStream([notifyStream]);
 	}
 
-	#emit(): void {
+	#rebuildSnapshot(): void {
 		const authoritative = this.#socket?.status === "open" && this.#socket.nodesReceived;
 		const online = new Map((this.#socket?.nodes ?? []).map((info) => [info.id, info]));
 		// Before the server's authoritative node list arrives (connecting/offline), keep pinned nodes
@@ -2277,7 +2384,23 @@ export class NodesClient {
 				};
 			}),
 		};
+	}
+
+	#notifyListeners(): void {
 		for (const listener of this.#listeners) listener();
+	}
+
+	#emit(): void {
+		this.#rebuildSnapshot();
+		this.#notifyListeners();
+	}
+
+	#emitWithStream(streamNotifiers: Array<(() => void) | null | undefined>): void {
+		this.#rebuildSnapshot();
+		for (const notify of streamNotifiers) {
+			notify?.();
+		}
+		this.#notifyListeners();
 	}
 }
 

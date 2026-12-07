@@ -5,8 +5,9 @@ import { useDesktop } from "../lib/desktop";
 import { shortUserAgent } from "../lib/devices";
 import { indexedDbName, readStorageBase } from "../lib/storage";
 import { NodesClient, type NodesClientOptions } from "./client";
+import { createDevLatencySocketFactory } from "./dev-latency";
 import { IndexedDbKeyStore } from "./identity";
-import { nodeSocketUrl } from "./socket";
+import { nodeSocketUrl, type WebSocketLike } from "./socket";
 import { RecentTerminals } from "./workspace/recent";
 import { WorkspaceHub } from "./workspace/store";
 
@@ -56,11 +57,13 @@ export function WorkspaceRuntimeProvider({ children }: { children: ReactNode }) 
 		const serverOrigin = api.origin || window.location.origin;
 		const serverUrl = `${serverOrigin}${api.base === "/" ? "" : api.base}`.replace(/\/+$/, "");
 		const trustClientKey = bridge?.localNode?.trustClientKey;
+		const baseSocketCreate: ((url: string) => WebSocketLike) | undefined = bridge ? (url) => bridge.createWebSocket(url) : undefined;
+		const socketCreate = import.meta.env.DEV ? createDevLatencySocketFactory(baseSocketCreate) : baseSocketCreate;
 		const options: NodesClientOptions = {
 			socketUrl: nodeSocketUrl(withBase(api.base, "api/v1/node/connect?v=2"), api.origin ? { href: api.origin } : window.location),
 			store: new IndexedDbKeyStore(indexedDbName(storageScope)),
 			label: (desktop.config?.clientName || shortUserAgent(navigator.userAgent)).slice(0, 64),
-			...(bridge ? { socket: { create: (url) => bridge.createWebSocket(url) } } : {}),
+			...(socketCreate ? { socket: { create: socketCreate } } : {}),
 			...(trustClientKey
 				? {
 						localTrust: {
