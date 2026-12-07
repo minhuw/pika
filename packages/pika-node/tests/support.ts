@@ -1,14 +1,25 @@
 /** Test helpers: temporary node homes, an inner-protocol client over the daemon socket, and a headless screen. */
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+	encodeLine,
+	LineDecoder,
+	parseNodeMessage,
+	PROTOCOL_VERSION,
+	sanitize,
+	type NodeEvent,
+	type NodeMessage,
+	type Snapshot,
+} from "@pika/protocol/protocol";
+import { Daemon, type DaemonOptions, type Peer } from "../src/daemon.ts";
 import { asNodeError } from "../src/errors.ts";
-import { paths, type Paths } from "../src/paths.ts";
-import { encodeLine, LineDecoder, PROTOCOL_VERSION, sanitize, type NodeMessage, type Snapshot } from "@pika/protocol/protocol";
+import { ensureDirs, paths, type Paths } from "../src/paths.ts";
+import { saveConfig, type Config } from "../src/store.ts";
 import { applyWidths } from "../src/widths.ts";
 
 const require = createRequire(import.meta.url);
@@ -16,6 +27,8 @@ const { Terminal } = require("@xterm/headless") as typeof import("@xterm/headles
 
 export const ROOT = fileURLToPath(new URL("..", import.meta.url));
 export const BIN = join(ROOT, "bin", "pika-node");
+export const MOCK_AGENT_WORKER = join(ROOT, "tests", "fixtures", "mock-agent-host.mjs");
+export const REAL_AGENT_WORKER = join(ROOT, "src", "agent-host.ts");
 
 /** A short temporary home (unix socket paths are limited to ~104 bytes on macOS). */
 export function tempHome(): Paths & { cleanup: () => void } {
@@ -194,4 +207,247 @@ export async function settle(inbox: Inbox, terminalId: string, quietMs = 700, ti
         const now = count();
         if (now !== seen) { seen = now; quietSince = Date.now(); }
     }
+}
+
+export interface ConnectedDaemonPeer {
+    client: InnerClient;
+    peer: Peer;
+    welcome: Record<string, unknown>;
+}
+
+/** Connects an in-process `Peer` to `daemon`, optionally validating every emitted frame via `parseNodeMessage`. */
+export function connectDaemonPeer(
+    daemon: Daemon,
+    options: {
+        role?: "admin" | "member";
+        name?: string;
+        channelId?: string;
+        fingerprint?: string;
+        validate?: boolean;
+        onClosedSend?: () => void;
+    } = {},
+): ConnectedDaemonPeer {
+    const inbox = new Inbox();
+    let closed = false;
+    const peer: Peer = {
+        name: options.name ?? "peer-1",
+        ...(options.channelId ? { channelId: options.channelId } : {}),
+        ...(options.fingerprint ? { clientFingerprint: options.fingerprint } : {}),
+        role: options.role ?? "admin",
+        get closed() { return closed; },
+        send(message: NodeMessage) {
+            if (closed) {
+                options.onClosedSend?.();
+                return;
+            }
+            if (options.validate !== false) {
+                const parsed = parseNodeMessage(message);
+                if (!parsed.ok) {
+                    throw new Error(`daemon emitted invalid ${message.type}: ${JSON.stringify(message).slice(0, 500)}`);
+                }
+            }
+            inbox.push(message as Message);
+        },
+        buffered: () => 0,
+    };
+    daemon.addPeer(peer);
+    const welcome = (inbox.messages.find(m => m.type === "welcome") ?? {}) as Record<string, unknown>;
+    const client = innerClient(
+        inbox,
+        msg => daemon.handle(peer, msg),
+        () => {
+            if (closed) return;
+            closed = true;
+            daemon.removePeer(peer);
+        },
+    );
+    return { client, peer, welcome };
+}
+
+export interface DaemonTestEnvOptions {
+    home?: Paths & { cleanup: () => void };
+    workspace?: { dir: string; cleanup: () => void };
+    accountHome?: string;
+    nodeId?: string | (() => string);
+    server?: { url: string; credential: string } | null;
+    config?: Partial<Config>;
+    beforeDaemon?: (home: Paths & { cleanup: () => void }, workspace: { dir: string; cleanup: () => void }) => void;
+    agentOptions?: DaemonOptions["agentOptions"];
+    modelsOptions?: DaemonOptions["modelsOptions"];
+    browserOptions?: DaemonOptions["browserOptions"];
+    rtcOptions?: DaemonOptions["rtcOptions"];
+    fpChar?: string;
+}
+
+export interface DaemonTestEnv {
+    home: Paths & { cleanup: () => void };
+    workspace: { dir: string; cleanup: () => void };
+    readonly daemon: Daemon;
+    connect(role?: "admin" | "member", name?: string, fp?: string): InnerClient;
+    connectPeer(role?: "admin" | "member", name?: string, fp?: string): ConnectedDaemonPeer;
+    restart(overrides?: Partial<DaemonTestEnvOptions>): Daemon;
+    cleanup(): Promise<void>;
+}
+
+/** Creates an isolated in-process `Daemon` + `tempHome` + `tempWorkspace` test environment with protocol-validated peers. */
+export function createDaemonTestEnv(options: DaemonTestEnvOptions = {}): DaemonTestEnv {
+    const ownsHome = !options.home;
+    const ownsWorkspace = !options.workspace;
+    const home = options.home ?? tempHome();
+    const workspace = options.workspace ?? tempWorkspace();
+    ensureDirs(home);
+
+    const serverCfg = options.server === undefined
+        ? { url: "https://pika.example", credential: `pkn_${"a".repeat(43)}` }
+        : options.server;
+    saveConfig(home, {
+        version: 1,
+        roots: [workspace.dir],
+        ...(serverCfg ? { server: serverCfg } : {}),
+        ...(options.config ?? {}),
+    });
+    options.beforeDaemon?.(home, workspace);
+
+    const makeDaemon = (opts: DaemonTestEnvOptions): Daemon =>
+        new Daemon({
+            paths: home,
+            account: { home: opts.accountHome ?? workspace.dir, user: "tester", shell: "/bin/sh" },
+            ...(opts.nodeId !== undefined ? { nodeId: typeof opts.nodeId === "function" ? opts.nodeId : () => opts.nodeId as string } : {}),
+            agentOptions: { workerPath: MOCK_AGENT_WORKER, ...(opts.agentOptions ?? {}) },
+            ...(opts.modelsOptions ? { modelsOptions: opts.modelsOptions } : {}),
+            ...(opts.browserOptions ? { browserOptions: opts.browserOptions } : {}),
+            ...(opts.rtcOptions ? { rtcOptions: opts.rtcOptions } : {}),
+        });
+
+    let daemon = makeDaemon(options);
+    let peerSeq = 0;
+    const fpChar = options.fpChar ?? "a";
+
+    const connectPeer = (role: "admin" | "member" = "admin", name?: string, fp?: string): ConnectedDaemonPeer => {
+        const id = ++peerSeq;
+        return connectDaemonPeer(daemon, {
+            role,
+            name: name ?? `peer-${id}`,
+            channelId: `ch-${id}`,
+            fingerprint: fp ?? `${id}`.padStart(64, fpChar),
+        });
+    };
+
+    return {
+        home,
+        workspace,
+        get daemon() { return daemon; },
+        connect(role, name, fp) { return connectPeer(role, name, fp).client; },
+        connectPeer,
+        restart(overrides = {}) {
+            daemon = makeDaemon({
+                ...options,
+                ...overrides,
+                agentOptions: { ...(options.agentOptions ?? {}), ...(overrides.agentOptions ?? {}) },
+            });
+            return daemon;
+        },
+        async cleanup() {
+            await daemon.shutdown();
+            if (ownsHome) home.cleanup();
+            if (ownsWorkspace) workspace.cleanup();
+        },
+    };
+}
+
+/** Writes a JSONL file from an array of entry objects. */
+export function writeJsonl(filePath: string, entries: readonly unknown[]): void {
+    writeFileSync(filePath, `${entries.map(e => JSON.stringify(e)).join("\n")}\n`, "utf8");
+}
+
+/** Seeds `agents.json` with hibernated (or custom-state) catalog agent records. */
+export function seedCatalogAgents(
+    home: Paths,
+    cwd: string,
+    specs: ReadonlyArray<{ agentId: string; runState?: string; archived?: boolean; name?: string }>,
+): void {
+    const now = Date.now();
+    const agents = specs.map(spec => ({
+        agentId: spec.agentId,
+        sessionId: `sess_${spec.agentId}`,
+        rootSessionId: `sess_${spec.agentId}`,
+        kind: "agent",
+        cwd,
+        realCwd: cwd,
+        ...(spec.name ? { name: spec.name } : {}),
+        archived: Boolean(spec.archived),
+        pinned: false,
+        generation: 1,
+        leafId: null,
+        createdAt: now,
+        updatedAt: now,
+        runState: spec.runState ?? "hibernated",
+    }));
+    writeFileSync(home.agents, `${JSON.stringify({ version: 1, agents }, null, 2)}\n`, { mode: 0o600 });
+}
+
+/** Lightweight mock event-collecting peer shared by `BrowserManager` and `RtcManager` unit tests. */
+export function makeMockEventPeer(
+    overrides: Partial<{ name: string; closed: boolean; channelId: string; clientFingerprint: string; clientLabel: string; role: "admin" | "member" }> = {},
+) {
+    const events: NodeEvent[] = [];
+    return {
+        name: overrides.name ?? "peer-1",
+        closed: overrides.closed ?? false,
+        channelId: overrides.channelId ?? "ch-1",
+        clientFingerprint: overrides.clientFingerprint ?? "a".repeat(64),
+        clientLabel: overrides.clientLabel ?? "laptop",
+        role: overrides.role ?? ("admin" as const),
+        events,
+        send(message: NodeEvent) { events.push(message); },
+    };
+}
+
+/** Generates a lightweight temporary IPC worker `.mjs` fixture for deterministic latency/failure/fork-count tests. */
+export function writeMockWorkerScript(
+    dir: string,
+    filename: string,
+    opts: {
+        readyDelayMs?: number;
+        hibernateDelayMs?: number;
+        failInitName?: string;
+        failInitMessage?: string;
+        forkLogPath?: string;
+        updateToolsDelayMs?: number;
+        handleInitialPrompt?: boolean;
+        onCommandBody?: string;
+    } = {},
+): string {
+    const file = join(dir, filename);
+    const readySend = `send({ type: "ready", sessionId: msg.sessionId, sessionFile, leafId: null, provider: "mock", model: "mock-1", tools: [], chdirDisabled: true });`;
+    const body = `
+import { appendFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+let sessionFile = "", loadedTools = null, activeTools = null;
+const send = (m, cb) => typeof process.send === "function" && process.connected ? process.send(m, undefined, undefined, cb) : cb?.();
+process.on("message", (msg) => {
+	if (!msg || typeof msg !== "object") return;
+	if (msg.type === "init") {
+		${opts.forkLogPath ? `appendFileSync(${JSON.stringify(opts.forkLogPath)}, String(process.pid) + "\\n");` : ""}
+		${opts.failInitName ? `if (msg.name === ${JSON.stringify(opts.failInitName)}) { send({ type: "init_error", message: ${JSON.stringify(opts.failInitMessage ?? "simulated boot failure")} }, () => process.exit(1)); return; }` : ""}
+		loadedTools = msg.conversationTools ? { ...msg.conversationTools } : null;
+		activeTools = msg.conversationTools ? { ...msg.conversationTools } : null;
+		sessionFile = join(msg.sessionDir, msg.sessionId + ".jsonl");
+		writeFileSync(sessionFile, JSON.stringify({ type: "session", version: 3, id: msg.sessionId, cwd: msg.cwd }) + "\\n");
+		${opts.readyDelayMs ? `setTimeout(() => { ${readySend} }, ${opts.readyDelayMs});` : readySend}
+		${opts.handleInitialPrompt ? `if (msg.initialPrompt) { if (msg.initialPrompt.message === "FAIL_PROMPT") { setTimeout(() => send({ type: "initial_prompt_error", message: "simulated initial prompt failure" }, () => process.exit(1)), 25); return; } setTimeout(() => { send({ type: "status", runState: "running", leafId: null }); send({ type: "event", event: { type: "turn_end", agentId: msg.agentId, text: msg.initialPrompt.message }, leafId: null }); send({ type: "status", runState: "idle", leafId: null }); send({ type: "initial_prompt_done" }); }, 25); }` : ""}
+		return;
+	}
+	${opts.updateToolsDelayMs !== undefined ? `if (msg.type === "conversation.update_tools") { setTimeout(() => { activeTools = { ...msg.conversationTools }; const needsRecycle = Boolean(loadedTools) && (Boolean(loadedTools.browser) !== Boolean(activeTools.browser) || Boolean(loadedTools.mcp) !== Boolean(activeTools.mcp) || Boolean(loadedTools.web) !== Boolean(activeTools.web)); send({ type: "conversation.update_tools_reply", reqId: msg.reqId, ok: true, needsRecycle }); }, ${opts.updateToolsDelayMs}); return; }` : ""}
+	if (msg.type === "command") {
+		${opts.onCommandBody ?? `send({ type: "command_reply", reqId: msg.reqId, ok: true, data: { pid: process.pid } });`}
+		return;
+	}
+	if (msg.type === "hibernate" || msg.type === "shutdown") {
+		${opts.hibernateDelayMs ? `setTimeout(() => send({ type: "hibernating" }, () => process.exit(0)), ${opts.hibernateDelayMs});` : `send({ type: "hibernating" }, () => process.exit(0));`}
+	}
+});
+`;
+    writeFileSync(file, body, "utf8");
+    return file;
 }

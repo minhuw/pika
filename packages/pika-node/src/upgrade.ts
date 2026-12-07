@@ -127,17 +127,30 @@ function decodeSignatureBytes(signature: string): Buffer | undefined {
 
 function parseEd25519PublicKey(publicKeyPemOrB64: string) {
 	const trimmed = publicKeyPemOrB64.trim();
-	if (trimmed.includes("-----BEGIN")) {
-		const key = createPublicKey(trimmed);
-		if (key.asymmetricKeyType !== "ed25519") return undefined;
-		return key;
-	}
-	const derBytes = fromBase64Url(trimmed) ?? Buffer.from(trimmed, "base64");
-	if (derBytes.length === 0) return undefined;
-	const key = createPublicKey({ key: Buffer.from(derBytes), format: "der", type: "spki" });
-	if (key.asymmetricKeyType !== "ed25519") return undefined;
-	return key;
+	const key = trimmed.includes("-----BEGIN")
+		? createPublicKey(trimmed)
+		: (() => {
+				const derBytes = fromBase64Url(trimmed) ?? Buffer.from(trimmed, "base64");
+				return derBytes.length > 0 ? createPublicKey({ key: Buffer.from(derBytes), format: "der", type: "spki" }) : undefined;
+			})();
+	return key?.asymmetricKeyType === "ed25519" ? key : undefined;
 }
+
+const rmSafe = (targetPath: string, recursive = false): void => {
+	try {
+		rmSync(targetPath, { recursive, force: true });
+	} catch {
+		/* best effort */
+	}
+};
+
+const parseVersionBuild = (raw: unknown): { version?: string; buildNumber?: number } => {
+	const rec = raw as { version?: unknown; buildNumber?: unknown } | undefined;
+	return {
+		...(typeof rec?.version === "string" ? { version: rec.version } : {}),
+		...(typeof rec?.buildNumber === "number" ? { buildNumber: rec.buildNumber } : {}),
+	};
+};
 
 /**
  * Verifies an Ed25519 signature (base64 or base64url) over `manifestBytes` against a PEM or base64/base64url SPKI key.
@@ -160,36 +173,17 @@ export function verifyManifestSignature(manifestBytes: Buffer | string, signatur
  * contract as `apps/desktop/src/main/localNode.ts` (`resolvePikaNodeEntryFromDir`).
  */
 export function resolveRunnableReleaseEntry(rootDir: string): { entry: string; pathsModule?: string; needsNode: boolean } | null {
-	const candidates: readonly { entry: string; pathsModule?: string; needsNode: boolean }[] = [
-		{
-			entry: join(rootDir, "packages", "pika-node", "src", "cli.ts"),
-			pathsModule: join(rootDir, "packages", "pika-node", "src", "paths.ts"),
-			needsNode: true,
-		},
-		{
-			entry: join(rootDir, "src", "cli.ts"),
-			pathsModule: join(rootDir, "src", "paths.ts"),
-			needsNode: true,
-		},
-		{
-			entry: join(rootDir, "packages", "pika-node", "bin", "pika-node"),
-			pathsModule: join(rootDir, "packages", "pika-node", "src", "paths.ts"),
-			needsNode: false,
-		},
-		{
-			entry: join(rootDir, "bin", "pika-node"),
-			pathsModule: join(rootDir, "src", "paths.ts"),
-			needsNode: false,
-		},
+	const specs: ReadonlyArray<[string[], string[], boolean]> = [
+		[["packages", "pika-node", "src", "cli.ts"], ["packages", "pika-node", "src", "paths.ts"], true],
+		[["src", "cli.ts"], ["src", "paths.ts"], true],
+		[["packages", "pika-node", "bin", "pika-node"], ["packages", "pika-node", "src", "paths.ts"], false],
+		[["bin", "pika-node"], ["src", "paths.ts"], false],
 	];
-	for (const c of candidates) {
-		if (existsSync(c.entry)) {
-			return {
-				entry: c.entry,
-				...(c.pathsModule && existsSync(c.pathsModule) ? { pathsModule: c.pathsModule } : {}),
-				needsNode: c.needsNode,
-			};
-		}
+	for (const [entrySegs, pathsSegs, needsNode] of specs) {
+		const entry = join(rootDir, ...entrySegs);
+		if (!existsSync(entry)) continue;
+		const pathsModule = join(rootDir, ...pathsSegs);
+		return { entry, ...(existsSync(pathsModule) ? { pathsModule } : {}), needsNode };
 	}
 	return null;
 }
@@ -258,11 +252,7 @@ function probeUnpackedRuntimeBuild(
 	let metaInfo: { version?: string; buildNumber?: number } | undefined;
 	if (existsSync(metaPath)) {
 		try {
-			const parsed = JSON.parse(readFileSync(metaPath, "utf8")) as { version?: unknown; buildNumber?: unknown };
-			metaInfo = {
-				...(typeof parsed.version === "string" ? { version: parsed.version } : {}),
-				...(typeof parsed.buildNumber === "number" ? { buildNumber: parsed.buildNumber } : {}),
-			};
+			metaInfo = parseVersionBuild(JSON.parse(readFileSync(metaPath, "utf8")));
 		} catch (error) {
 			throw new NodeError("invalid", `invalid release-metadata.json: ${error instanceof Error ? error.message : String(error)}`);
 		}
@@ -285,11 +275,7 @@ function probeUnpackedRuntimeBuild(
 					timeout: 10_000,
 				},
 			);
-			const probed = JSON.parse(out.trim()) as { version?: unknown; buildNumber?: unknown };
-			const reported = {
-				...(typeof probed.version === "string" ? { version: probed.version } : {}),
-				...(typeof probed.buildNumber === "number" ? { buildNumber: probed.buildNumber } : {}),
-			};
+			const reported = parseVersionBuild(JSON.parse(out.trim()));
 			if (metaInfo?.version && reported.version && metaInfo.version !== reported.version) {
 				throw new NodeError("conflict", `unpacked runtime VERSION (${reported.version}) does not match release-metadata.json (${metaInfo.version})`);
 			}
@@ -326,19 +312,12 @@ function atomicSymlink(target: string, linkPath: string): void {
 
 function rollbackRuntimeSymlink(linkPath: string, previousTarget: string | undefined, pendingUpgradePath: string): void {
 	try {
-		if (previousTarget) {
-			atomicSymlink(previousTarget, linkPath);
-		} else {
-			rmSync(linkPath, { force: true });
-		}
+		if (previousTarget) atomicSymlink(previousTarget, linkPath);
+		else rmSync(linkPath, { force: true });
 	} catch {
-		// Best-effort rollback.
+		/* best-effort rollback */
 	}
-	try {
-		rmSync(pendingUpgradePath, { force: true });
-	} catch {
-		// Best-effort cleanup.
-	}
+	rmSafe(pendingUpgradePath);
 }
 
 export function readPendingUpgrade(paths: Paths): PendingUpgradeRecord | undefined {
@@ -410,22 +389,23 @@ export function spawnDetachedUpgradeSupervisor(options: {
 	const logFd = openSync(options.paths.daemonLog, "a", 0o600);
 	const args = [
 		options.supervisorScript,
-		"--home",
-		options.paths.home,
-		"--target-dir",
-		options.targetDir,
-		"--target-version",
-		options.targetVersion,
-		"--target-build",
-		String(options.targetBuildNumber),
+		"--home", options.paths.home,
+		"--target-dir", options.targetDir,
+		"--target-version", options.targetVersion,
+		"--target-build", String(options.targetBuildNumber),
 	];
-	if (options.previousDir) args.push("--previous-dir", options.previousDir);
-	if (options.previousEntry) args.push("--previous-entry", options.previousEntry);
-	if (options.previousPid !== undefined) args.push("--previous-pid", String(options.previousPid));
-	if (options.previousVersion) args.push("--previous-version", options.previousVersion);
-	if (options.previousBuildNumber !== undefined) args.push("--previous-build", String(options.previousBuildNumber));
-	if (options.delayMs !== undefined) args.push("--delay-ms", String(options.delayMs));
-	if (options.readyTimeoutMs !== undefined) args.push("--ready-timeout-ms", String(options.readyTimeoutMs));
+	const optionalFlags: ReadonlyArray<[string, string | number | undefined]> = [
+		["--previous-dir", options.previousDir],
+		["--previous-entry", options.previousEntry],
+		["--previous-pid", options.previousPid],
+		["--previous-version", options.previousVersion],
+		["--previous-build", options.previousBuildNumber],
+		["--delay-ms", options.delayMs],
+		["--ready-timeout-ms", options.readyTimeoutMs],
+	];
+	for (const [flag, val] of optionalFlags) {
+		if (val !== undefined && val !== "") args.push(flag, String(val));
+	}
 
 	const child = spawn(process.execPath, args, {
 		detached: true,
@@ -460,11 +440,7 @@ export function commitPendingUpgradeOnBoot(
 		} catch (error) {
 			log?.(`upgrade commit warning: could not update config.buildNumber: ${error instanceof Error ? error.message : String(error)}`);
 		}
-		try {
-			rmSync(paths.pendingUpgrade, { force: true });
-		} catch {
-			// Best effort.
-		}
+		rmSafe(paths.pendingUpgrade);
 		log?.(`upgrade committed on boot: v${runningVersion} (build ${runningBuildNumber})`);
 		return { committed: true, targetBuildNumber: pending.targetBuildNumber };
 	}
@@ -770,11 +746,7 @@ export async function performUpgrade(options: UpgradeOptions): Promise<NodeUpgra
 			options.config.buildNumber = activated.buildNumber;
 			options.saveConfig(options.config);
 		}
-		try {
-			rmSync(options.paths.pendingUpgrade, { force: true });
-		} catch {
-			// Best effort.
-		}
+		rmSafe(options.paths.pendingUpgrade);
 		options.log?.(`activated and committed release ${manifest.version} (build ${manifest.buildNumber}) at ${releaseDir}`);
 		return {
 			status: "upgrading",

@@ -12,16 +12,13 @@
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { isAgentModelProviderCatalog, isAgentModelsResult, parseNodeMessage, type AgentModelProviderCatalog, type NodeMessage } from "@pika/protocol/protocol";
+import { isAgentModelProviderCatalog, isAgentModelsResult, type AgentModelProviderCatalog } from "@pika/protocol/protocol";
 import { Checkouts, cloneGitEnv } from "../src/checkouts.ts";
-import { Daemon, type Peer } from "../src/daemon.ts";
 import { FFF_ALLOWED_METHODS } from "../src/fff-host.ts";
 import { ensureDirs } from "../src/paths.ts";
-import { saveConfig } from "../src/store.ts";
 import { TerminalInputDeduper } from "../src/terminal.ts";
-import { Inbox, innerClient, ROOT, tempHome, tempWorkspace, type InnerClient } from "./support.ts";
+import { connectDaemonPeer, createDaemonTestEnv, tempHome, tempWorkspace, until } from "./support.ts";
 
-const MOCK_WORKER = join(ROOT, "tests", "fixtures", "mock-agent-host.mjs");
 const cleanups: (() => Promise<void> | void)[] = [];
 
 afterEach(async () => {
@@ -29,63 +26,31 @@ afterEach(async () => {
 });
 
 function createDaemonPair() {
-	const home = tempHome();
-	const workspace = tempWorkspace();
 	const fakeUserHome = tempWorkspace();
-	ensureDirs(home);
 	mkdirSync(join(fakeUserHome.dir, ".pi", "agent"), { recursive: true });
 	writeFileSync(join(fakeUserHome.dir, ".pi", "agent", "auth.json"), '{"secret":"do-not-read"}\n');
-	writeFileSync(home.identity, '{"secret":"node-key"}\n');
-	mkdirSync(home.uploads, { recursive: true });
-	writeFileSync(join(home.uploads, "ok.txt"), "allowed upload\n");
-	saveConfig(home, { version: 1, roots: [workspace.dir], desktop: "control" });
-
-	const daemon = new Daemon({
-		paths: home,
-		account: { home: fakeUserHome.dir, user: "tester", shell: "/bin/sh" },
-		agentOptions: { workerPath: MOCK_WORKER },
+	const env = createDaemonTestEnv({
+		accountHome: fakeUserHome.dir,
+		server: null,
+		config: { desktop: "control" },
+		fpChar: "b",
+		beforeDaemon: (home) => {
+			writeFileSync(home.identity, '{"secret":"node-key"}\n');
+			mkdirSync(home.uploads, { recursive: true });
+			writeFileSync(join(home.uploads, "ok.txt"), "allowed upload\n");
+		},
 	});
-
-	let seq = 0;
-	const connect = (role: "admin" | "member", fp?: string): InnerClient => {
-		const inbox = new Inbox();
-		let closed = false;
-		const id = ++seq;
-		const peer: Peer = {
-			name: `${role}-${id}`,
-			channelId: `ch-${id}`,
-			clientFingerprint: fp ?? `${id}`.padStart(64, "b"),
-			role,
-			get closed() {
-				return closed;
-			},
-			send(message: NodeMessage) {
-				if (closed) return;
-				const parsed = parseNodeMessage(message);
-				if (!parsed.ok) throw new Error(`invalid daemon message ${message.type}: ${JSON.stringify(message)}`);
-				inbox.push(message as NodeMessage & Record<string, unknown>);
-			},
-			buffered: () => 0,
-		};
-		daemon.addPeer(peer);
-		return innerClient(
-			inbox,
-			(msg) => daemon.handle(peer, msg),
-			() => {
-				closed = true;
-				daemon.removePeer(peer);
-			},
-		);
-	};
-
 	cleanups.push(async () => {
-		await daemon.shutdown();
-		home.cleanup();
-		workspace.cleanup();
+		await env.cleanup();
 		fakeUserHome.cleanup();
 	});
-
-	return { home, workspace, fakeUserHome, daemon, connect };
+	return {
+		home: env.home,
+		workspace: env.workspace,
+		fakeUserHome,
+		daemon: env.daemon,
+		connect: (role: "admin" | "member", fp?: string) => env.connect(role, undefined, fp),
+	};
 }
 
 describe("admin privilege boundary & path deny policy (RFC-004 §3.1.4 & §3.2.1)", () => {
@@ -94,22 +59,24 @@ describe("admin privilege boundary & path deny policy (RFC-004 §3.1.4 & §3.2.1
 		const member = connect("member");
 		const fp = "a".repeat(64);
 
-		expect((await member.requestError("clients.allow", { fingerprint: fp })).code).toBe("forbidden");
-		expect((await member.requestError("clients.remove", { fingerprint: fp })).code).toBe("forbidden");
-		expect((await member.requestError("models.status")).code).toBe("forbidden");
-		expect((await member.requestError("models.login_start", { providerId: "anthropic", authType: "api_key" })).code).toBe("forbidden");
-		expect((await member.requestError("models.login_respond", { loginId: "l1", promptId: "p1", cancelled: true })).code).toBe("forbidden");
-		expect((await member.requestError("models.login_cancel", { loginId: "l1" })).code).toBe("forbidden");
-		expect((await member.requestError("models.logout", { providerId: "anthropic" })).code).toBe("forbidden");
-		expect((await member.requestError("models.sync_magpie", { apiKey: "secret-key" })).code).toBe("forbidden");
-		expect(
-			(await member.requestError("checkout.clone", { url: "https://github.com/org/repo.git", targetPath: join(workspace.dir, "cloned") }))
-				.code,
-		).toBe("forbidden");
-		expect((await member.requestError("checkout.create", { targetPath: join(workspace.dir, "created") })).code).toBe("forbidden");
-		expect((await member.requestError("agent.delete", { sessionId: "sess-1" })).code).toBe("forbidden");
-		expect((await member.requestError("node.upgrade", {})).code).toBe("forbidden");
-		expect((await member.requestError("node.diagnostics", { includeLogs: true })).code).toBe("forbidden");
+		const adminOnlyRpcs: ReadonlyArray<[string, Record<string, unknown>?]> = [
+			["clients.allow", { fingerprint: fp }],
+			["clients.remove", { fingerprint: fp }],
+			["models.status"],
+			["models.login_start", { providerId: "anthropic", authType: "api_key" }],
+			["models.login_respond", { loginId: "l1", promptId: "p1", cancelled: true }],
+			["models.login_cancel", { loginId: "l1" }],
+			["models.logout", { providerId: "anthropic" }],
+			["models.sync_magpie", { apiKey: "secret-key" }],
+			["checkout.clone", { url: "https://github.com/org/repo.git", targetPath: join(workspace.dir, "cloned") }],
+			["checkout.create", { targetPath: join(workspace.dir, "created") }],
+			["agent.delete", { sessionId: "sess-1" }],
+			["node.upgrade", {}],
+			["node.diagnostics", { includeLogs: true }],
+		];
+		for (const [method, params] of adminOnlyRpcs) {
+			expect((await member.requestError(method, params)).code, method).toBe("forbidden");
+		}
 
 		// Member CAN call read-only `agent.models` (no credentials, tokens, or authTypes exposed) while `models.status` stays admin-only
 		const admin = connect("admin");
@@ -294,29 +261,23 @@ describe("pika-term/1 <-> Plane 1 input deduplication (RFC-005 §3.5.2) & FffHos
 	});
 
 	it("tracks live peer.closed on #asRtcPeer and detaches #rtcTermPeers from PTYs on removePeer and rtc.close", async () => {
-		const home = tempHome();
-		const workspace = tempWorkspace();
-		ensureDirs(home);
-		saveConfig(home, { version: 1, roots: [workspace.dir], desktop: "off" });
-
 		const helperSent: Record<string, unknown>[] = [];
 		const msgListeners = new Set<(msg: Record<string, unknown>) => void>();
 		const exitListeners = new Set<(code: number | null, signal: string | null) => void>();
-		const daemon = new Daemon({
-			paths: home,
-			account: { home: workspace.dir, user: "tester", shell: "/bin/sh" },
-			agentOptions: { workerPath: MOCK_WORKER },
+		const env = createDaemonTestEnv({
+			server: null,
+			config: { desktop: "off" },
 			rtcOptions: {
 				spawnHelper: () => ({
 					pid: 7777,
-					send(msg) {
+					send: (msg) => {
 						helperSent.push(msg);
 					},
-					onMessage(fn) {
+					onMessage: (fn) => {
 						msgListeners.add(fn);
 						return () => msgListeners.delete(fn);
 					},
-					onExit(fn) {
+					onExit: (fn) => {
 						exitListeners.add(fn);
 						return () => exitListeners.delete(fn);
 					},
@@ -324,46 +285,24 @@ describe("pika-term/1 <-> Plane 1 input deduplication (RFC-005 §3.5.2) & FffHos
 				}),
 			},
 		});
-		cleanups.push(async () => {
-			await daemon.shutdown();
-			home.cleanup();
-			workspace.cleanup();
-		});
+		cleanups.push(() => env.cleanup());
 
-		const inbox = new Inbox();
-		let closed = false;
 		let sentAfterClose = 0;
-		const peer: Peer = {
+		const { client } = connectDaemonPeer(env.daemon, {
 			name: "rtc-peer",
 			channelId: "ch-rtc-term-1",
-			clientFingerprint: "d".repeat(64),
+			fingerprint: "d".repeat(64),
 			role: "admin",
-			get closed() {
-				return closed;
+			validate: false,
+			onClosedSend: () => {
+				sentAfterClose++;
 			},
-			send(msg: NodeMessage) {
-				if (closed) {
-					sentAfterClose++;
-					return;
-				}
-				inbox.push(msg as NodeMessage & Record<string, unknown>);
-			},
-			buffered: () => 0,
-		};
-		daemon.addPeer(peer);
-		const client = innerClient(
-			inbox,
-			(msg) => daemon.handle(peer, msg),
-			() => {
-				closed = true;
-				daemon.removePeer(peer);
-			},
-		);
+		});
 
 		const { terminal } = await client.request<{ terminal: { terminalId: string } }>("term.create", {
 			cols: 80,
 			rows: 24,
-			cwd: workspace.dir,
+			cwd: env.workspace.dir,
 			argv: ["cat"],
 		});
 		const tid = terminal.terminalId;
@@ -375,11 +314,7 @@ describe("pika-term/1 <-> Plane 1 input deduplication (RFC-005 §3.5.2) & FffHos
 		// Attach PTY over pika-term/1 DataChannel
 		const attachFrame = JSON.stringify({ type: "term.attach", id: "rt1", terminalId: tid });
 		for (const fn of [...msgListeners]) {
-			fn({
-				type: "channel.open",
-				rtcId: opened.rtcId,
-				channel: "pika-term/1",
-			});
+			fn({ type: "channel.open", rtcId: opened.rtcId, channel: "pika-term/1" });
 			fn({
 				type: "channel.data",
 				rtcId: opened.rtcId,
@@ -390,46 +325,29 @@ describe("pika-term/1 <-> Plane 1 input deduplication (RFC-005 §3.5.2) & FffHos
 		}
 
 		// Wait until reply for rt1 goes out on pika-term/1
-		const waitReply = async () => {
-			for (let i = 0; i < 40; i++) {
-				if (helperSent.some((m) => m.type === "channel.send" && m.channel === "pika-term/1")) return;
-				await new Promise((r) => setTimeout(r, 25));
-			}
-		};
-		await waitReply();
-		expect(helperSent.some((m) => m.type === "channel.send" && m.channel === "pika-term/1")).toBe(true);
+		const termChannelFrames = () => helperSent.filter((m) => m.type === "channel.send" && m.channel === "pika-term/1");
+		await until(() => termChannelFrames().length > 0, 1_000, "pika-term/1 reply");
+		expect(termChannelFrames().length).toBeGreaterThan(0);
 
 		// Close parent Plane 1 peer -> live `closed` getter prevents rtc.state send to closed peer AND detaches #rtcTermPeers
 		client.close();
 		expect(sentAfterClose).toBe(0);
 
-		const sentCountAfterClose = helperSent.filter((m) => m.type === "channel.send" && m.channel === "pika-term/1").length;
+		const sentCountAfterClose = termChannelFrames().length;
 		// Write to PTY from another peer -> detached rtcTermPeer must NOT receive any more term.output frames
-		const peer2Inbox = new Inbox();
-		const peer2: Peer = {
+		const { client: obs } = connectDaemonPeer(env.daemon, {
 			name: "observer",
 			channelId: "ch-obs",
-			clientFingerprint: "e".repeat(64),
+			fingerprint: "e".repeat(64),
 			role: "admin",
-			closed: false,
-			send(msg: NodeMessage) {
-				peer2Inbox.push(msg as NodeMessage & Record<string, unknown>);
-			},
-			buffered: () => 0,
-		};
-		daemon.addPeer(peer2);
-		const obs = innerClient(
-			peer2Inbox,
-			(m) => daemon.handle(peer2, m),
-			() => daemon.removePeer(peer2),
-		);
+			validate: false,
+		});
 		await obs.request("term.attach", { terminalId: tid });
 		obs.send({ type: "term.input", terminalId: tid, data: "after-disconnect\n" });
-		await peer2Inbox.waitFor((m) => m.type === "term.output" && m.terminalId === tid && String(m.data).includes("after-disconnect"), 5_000);
+		await obs.inbox.waitFor((m) => m.type === "term.output" && m.terminalId === tid && String(m.data).includes("after-disconnect"), 5_000);
 		await new Promise((r) => setTimeout(r, 50));
 
-		const sentCountLater = helperSent.filter((m) => m.type === "channel.send" && m.channel === "pika-term/1").length;
-		expect(sentCountLater).toBe(sentCountAfterClose);
+		expect(termChannelFrames().length).toBe(sentCountAfterClose);
 
 		await obs.request("term.kill", { terminalId: tid, signal: "SIGKILL" });
 	});

@@ -525,31 +525,40 @@ export class RtcManager {
 		return {};
 	}
 
-	/**
-	 * 0 s revocation fence: immediately suspends & closes all RTC sessions for `fingerprint`,
-	 * releases `desktop.json`, notifies helper (which synthesizes keyup/mouseup), and blocks resume.
-	 */
-	onClientRemoved(fingerprint: string): void {
-		if (this.#desktopLease?.record.holderFingerprint === fingerprint) {
+	#revokeMatching(matchLease: (lease: ActiveDesktopLease) => boolean, matchSession: (session: RtcSession) => boolean): void {
+		if (this.#desktopLease && matchLease(this.#desktopLease)) {
 			this.#releaseDesktopLease("revoked");
 		}
 		for (const session of [...this.#sessions.values()]) {
-			if (session.clientFingerprint === fingerprint) {
-				this.#revokeSession(session);
+			if (matchSession(session)) {
+				this.#terminateSession(session, {
+					reason: "revoked",
+					state: "closed",
+					revoked: true,
+					sendSuspend: true,
+					sendClose: true,
+					notifyPeer: true,
+					teardownIfIdle: false,
+				});
 			}
 		}
 		this.#teardownHelperIfIdle();
 	}
 
+	/**
+	 * 0 s revocation fence: immediately suspends & closes all RTC sessions for `fingerprint`,
+	 * releases `desktop.json`, notifies helper (which synthesizes keyup/mouseup), and blocks resume.
+	 */
+	onClientRemoved(fingerprint: string): void {
+		this.#revokeMatching(
+			(lease) => lease.record.holderFingerprint === fingerprint,
+			(session) => session.clientFingerprint === fingerprint,
+		);
+	}
+
 	/** 0 s revocation fence for hub `4401` node revocation: immediately kills every active session & lease. */
 	onHubRevoked(): void {
-		if (this.#desktopLease) {
-			this.#releaseDesktopLease("revoked");
-		}
-		for (const session of [...this.#sessions.values()]) {
-			this.#revokeSession(session);
-		}
-		this.#teardownHelperIfIdle();
+		this.#revokeMatching(() => true, () => true);
 	}
 
 	/**
@@ -762,69 +771,62 @@ export class RtcManager {
 		});
 	}
 
-	#abortForDtlsMismatch(session: RtcSession): void {
-		session.revoked = true;
-		session.suspended = true;
-		session.desktopMode = "view_only";
-		session.state = "failed";
+	#clearGraceTimer(session: RtcSession): void {
 		if (session.graceTimer !== undefined) {
 			clearTimeout(session.graceTimer);
 			session.graceTimer = undefined;
 		}
-		if (this.#desktopLease?.rtcId === session.rtcId) {
-			this.#releaseDesktopLease("dtls_fingerprint_mismatch");
-		}
-		this.#helper?.transport.send({
-			type: "session.close",
-			rtcId: session.rtcId,
-			reason: "dtls_fingerprint_mismatch",
-		});
-		this.#emitRtcState(session, "dtls_fingerprint_mismatch");
-		if (!session.peer.closed) {
-			session.peer.send({
-				type: "rtc.close",
-				rtcId: session.rtcId,
-				reason: "dtls_fingerprint_mismatch",
-			});
-		}
-		this.#bankStats(session);
-		this.#sessions.delete(session.rtcId);
-		this.#teardownHelperIfIdle();
 	}
 
-	#revokeSession(session: RtcSession): void {
-		session.revoked = true;
-		session.suspended = true;
-		session.desktopMode = "view_only";
-		session.state = "closed";
-		if (session.graceTimer !== undefined) {
-			clearTimeout(session.graceTimer);
-			session.graceTimer = undefined;
+	#terminateSession(
+		session: RtcSession,
+		opts: {
+			reason: string;
+			state: "closed" | "failed";
+			revoked?: boolean;
+			sendSuspend?: boolean;
+			sendClose: boolean;
+			notifyPeer: boolean;
+			teardownIfIdle: boolean;
+		},
+	): void {
+		if (opts.revoked) {
+			session.revoked = true;
+			session.suspended = true;
 		}
+		this.#clearGraceTimer(session);
 		if (this.#desktopLease?.rtcId === session.rtcId) {
-			this.#releaseDesktopLease("revoked");
+			this.#releaseDesktopLease(opts.reason);
 		}
-		// Send session.suspend BEFORE session.close so helper synthesizes keyup/mouseup and emits desktop.keys_released.
-		this.#helper?.transport.send({
-			type: "session.suspend",
-			rtcId: session.rtcId,
-			reason: "revoked",
-		});
-		this.#helper?.transport.send({
-			type: "session.close",
-			rtcId: session.rtcId,
-			reason: "revoked",
-		});
-		this.#emitRtcState(session, "revoked");
-		if (!session.peer.closed) {
-			session.peer.send({
-				type: "rtc.close",
-				rtcId: session.rtcId,
-				reason: "revoked",
-			});
+		session.desktopMode = "view_only";
+		session.state = opts.state;
+		// Send session.suspend BEFORE session.close on revoke so helper synthesizes keyup/mouseup and emits desktop.keys_released.
+		if (opts.sendSuspend) {
+			this.#helper?.transport.send({ type: "session.suspend", rtcId: session.rtcId, reason: opts.reason });
+		}
+		if (opts.sendClose) {
+			this.#helper?.transport.send({ type: "session.close", rtcId: session.rtcId, reason: opts.reason });
+		}
+		if (opts.notifyPeer) {
+			this.#emitRtcState(session, opts.reason);
+			if (!session.peer.closed) {
+				session.peer.send({ type: "rtc.close", rtcId: session.rtcId, reason: opts.reason });
+			}
 		}
 		this.#bankStats(session);
 		this.#sessions.delete(session.rtcId);
+		if (opts.teardownIfIdle) this.#teardownHelperIfIdle();
+	}
+
+	#abortForDtlsMismatch(session: RtcSession): void {
+		this.#terminateSession(session, {
+			reason: "dtls_fingerprint_mismatch",
+			state: "failed",
+			revoked: true,
+			sendClose: true,
+			notifyPeer: true,
+			teardownIfIdle: true,
+		});
 	}
 
 	#suspendSession(session: RtcSession, reason: "plane1_disconnect" | "auth_stale", now: number, startGraceTimer: boolean): void {
@@ -837,18 +839,10 @@ export class RtcManager {
 			this.#releaseDesktopLease(reason);
 		}
 
-		this.#helper?.transport.send({
-			type: "session.suspend",
-			rtcId: session.rtcId,
-			reason,
-		});
-
+		this.#helper?.transport.send({ type: "session.suspend", rtcId: session.rtcId, reason });
 		this.#emitRtcState(session, reason);
+		this.#clearGraceTimer(session);
 
-		if (session.graceTimer !== undefined) {
-			clearTimeout(session.graceTimer);
-			session.graceTimer = undefined;
-		}
 		if (startGraceTimer) {
 			const timer = setTimeout(() => {
 				const current = this.#sessions.get(session.rtcId);
@@ -862,33 +856,7 @@ export class RtcManager {
 	}
 
 	#closeSession(session: RtcSession, reason: string, notifyPeer: boolean): void {
-		if (session.graceTimer !== undefined) {
-			clearTimeout(session.graceTimer);
-			session.graceTimer = undefined;
-		}
-		if (this.#desktopLease?.rtcId === session.rtcId) {
-			this.#releaseDesktopLease(reason);
-		}
-		session.desktopMode = "view_only";
-		session.state = "closed";
-		this.#helper?.transport.send({
-			type: "session.close",
-			rtcId: session.rtcId,
-			reason,
-		});
-		if (notifyPeer) {
-			this.#emitRtcState(session, reason);
-			if (!session.peer.closed) {
-				session.peer.send({
-					type: "rtc.close",
-					rtcId: session.rtcId,
-					reason,
-				});
-			}
-		}
-		this.#bankStats(session);
-		this.#sessions.delete(session.rtcId);
-		this.#teardownHelperIfIdle();
+		this.#terminateSession(session, { reason, state: "closed", sendClose: true, notifyPeer, teardownIfIdle: true });
 	}
 
 	#bankStats(session: RtcSession): void {
@@ -1044,26 +1012,15 @@ export class RtcManager {
 		this.#helper = undefined;
 		this.#log(`rtc-helper exited (code=${String(code)}, signal=${String(signal)})`);
 
-		if (this.#desktopLease) {
-			this.#releaseDesktopLease("helper_exited");
-		}
+		if (this.#desktopLease) this.#releaseDesktopLease("helper_exited");
 		for (const session of [...this.#sessions.values()]) {
-			if (session.graceTimer !== undefined) {
-				clearTimeout(session.graceTimer);
-				session.graceTimer = undefined;
-			}
-			session.desktopMode = "view_only";
-			session.state = "closed";
-			this.#emitRtcState(session, "helper_exited");
-			if (!session.peer.closed) {
-				session.peer.send({
-					type: "rtc.close",
-					rtcId: session.rtcId,
-					reason: "helper_exited",
-				});
-			}
-			this.#bankStats(session);
-			this.#sessions.delete(session.rtcId);
+			this.#terminateSession(session, {
+				reason: "helper_exited",
+				state: "closed",
+				sendClose: false,
+				notifyPeer: true,
+				teardownIfIdle: false,
+			});
 		}
 	}
 
@@ -1194,22 +1151,7 @@ export class RtcManager {
 			if (p2p !== undefined) session.p2pBytes = Math.max(session.p2pBytes, p2p);
 			if (turn !== undefined) session.turnBytes = Math.max(session.turnBytes, turn);
 			const reason = typeof msg.reason === "string" ? msg.reason : "closed";
-			if (session.graceTimer !== undefined) {
-				clearTimeout(session.graceTimer);
-				session.graceTimer = undefined;
-			}
-			if (this.#desktopLease?.rtcId === session.rtcId) {
-				this.#releaseDesktopLease(reason);
-			}
-			session.desktopMode = "view_only";
-			session.state = "closed";
-			this.#emitRtcState(session, reason);
-			if (!session.peer.closed) {
-				session.peer.send({ type: "rtc.close", rtcId: session.rtcId, reason });
-			}
-			this.#bankStats(session);
-			this.#sessions.delete(session.rtcId);
-			this.#teardownHelperIfIdle();
+			this.#terminateSession(session, { reason, state: "closed", sendClose: false, notifyPeer: true, teardownIfIdle: true });
 			return;
 		}
 

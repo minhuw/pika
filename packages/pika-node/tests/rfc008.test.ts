@@ -34,11 +34,9 @@ import {
 	registerSubagentsHostStop,
 } from "@pika/agent-modules/runtime-registry";
 import {
-	parseNodeMessage,
 	type AgentInfo,
 	type AgentStopTaskResult,
 	type ConversationTools,
-	type NodeMessage,
 } from "@pika/protocol/protocol";
 import {
 	computeConversationAllowedTools,
@@ -46,8 +44,7 @@ import {
 	dispatchHostStopTask,
 	resolveConversationModulePaths,
 } from "../src/agent-host.ts";
-import { Daemon, type Peer } from "../src/daemon.ts";
-import { ensureDirs } from "../src/paths.ts";
+import type { Daemon } from "../src/daemon.ts";
 import {
 	batchAgentSync,
 	filterUnmanagedRooms,
@@ -59,15 +56,19 @@ import {
 	toRelayCatalogEntries,
 } from "../src/relay.ts";
 import { canonicalizeProjectRoot, localProjectKey, repoProjectKey } from "../src/repository.ts";
-import { saveConfig } from "../src/store.ts";
-import { Inbox, innerClient, ROOT, tempHome, tempWorkspace, until, type InnerClient } from "./support.ts";
-
-const MOCK_WORKER = join(ROOT, "tests", "fixtures", "mock-agent-host.mjs");
-const REAL_WORKER = join(ROOT, "src", "agent-host.ts");
+import {
+	connectDaemonPeer,
+	createDaemonTestEnv,
+	REAL_AGENT_WORKER as REAL_WORKER,
+	tempHome,
+	until,
+	type DaemonTestEnv,
+	type InnerClient,
+} from "./support.ts";
 
 interface TestEnv {
-	home: ReturnType<typeof tempHome>;
-	workspace: ReturnType<typeof tempWorkspace>;
+	home: DaemonTestEnv["home"];
+	workspace: DaemonTestEnv["workspace"];
 	daemon: Daemon;
 	connect(role?: "admin" | "member", name?: string): { client: InnerClient; welcome: Record<string, unknown> };
 	restart(overrides?: Partial<CreateEnvOptions>): Daemon;
@@ -75,7 +76,7 @@ interface TestEnv {
 }
 
 interface CreateEnvOptions {
-	nodeId?: string;
+	nodeId?: string | (() => string);
 	maxHostWorkers?: number;
 	idleHibernateMs?: number;
 	memoryProvider?: () => { free: number; total: number };
@@ -84,6 +85,8 @@ interface CreateEnvOptions {
 	skipAgentModules?: boolean;
 	serverUrl?: string;
 	serverToken?: string;
+	home?: DaemonTestEnv["home"];
+	beforeDaemon?: (home: DaemonTestEnv["home"], workspace: DaemonTestEnv["workspace"]) => void;
 	relayBridge?: NonNullable<ConstructorParameters<typeof Daemon>[0]["agentOptions"]>["relayBridge"];
 }
 
@@ -91,103 +94,48 @@ const activeEnvs: TestEnv[] = [];
 const activeServers: Array<{ close(): Promise<void> }> = [];
 
 afterEach(async () => {
-	while (activeEnvs.length > 0) {
-		await activeEnvs.pop()!.cleanup();
-	}
-	while (activeServers.length > 0) {
-		await activeServers.pop()!.close();
-	}
+	while (activeEnvs.length > 0) await activeEnvs.pop()!.cleanup();
+	while (activeServers.length > 0) await activeServers.pop()!.close();
 });
 
 function createEnv(options: CreateEnvOptions = {}): TestEnv {
-	const home = tempHome();
-	const workspace = tempWorkspace();
-	ensureDirs(home);
-	saveConfig(home, {
-		version: 1,
-		roots: [workspace.dir],
-		...(options.serverUrl
-			? { server: { url: options.serverUrl, credential: options.serverToken ?? `pkn_${"a".repeat(43)}` } }
-			: {}),
-	});
-
-	const makeDaemon = (opts: CreateEnvOptions): Daemon =>
-		new Daemon({
-			paths: home,
-			account: { home: workspace.dir, user: "tester", shell: "/bin/sh" },
-			nodeId: () => opts.nodeId ?? "node-test-1",
-			agentOptions: {
-				workerPath: opts.workerPath ?? MOCK_WORKER,
-				...(opts.relayBridge ? { relayBridge: opts.relayBridge } : {}),
-				...(opts.maxHostWorkers !== undefined ? { maxHostWorkers: opts.maxHostWorkers } : {}),
-				...(opts.idleHibernateMs !== undefined ? { idleHibernateMs: opts.idleHibernateMs } : {}),
-				...(opts.memoryProvider ? { memoryProvider: opts.memoryProvider } : {}),
-				...(opts.injectFauxProvider !== undefined ? { injectFauxProvider: opts.injectFauxProvider } : {}),
-				...(opts.skipAgentModules !== undefined ? { skipAgentModules: opts.skipAgentModules } : {}),
-			},
-		});
-
-	let daemon = makeDaemon(options);
-	let peerSeq = 0;
-
-	const connect = (role: "admin" | "member" = "admin", name = `peer-${++peerSeq}`) => {
-		const inbox = new Inbox();
-		let closed = false;
-		const peer: Peer = {
-			name,
-			channelId: `ch-${peerSeq}`,
-			clientFingerprint: `${peerSeq}`.padStart(64, "a"),
-			role,
-			get closed() {
-				return closed;
-			},
-			send(message: NodeMessage) {
-				if (closed) return;
-				const parsed = parseNodeMessage(message);
-				if (!parsed.ok) {
-					throw new Error(`daemon emitted invalid ${message.type}: ${JSON.stringify(message).slice(0, 400)}`);
-				}
-				inbox.push(message as NodeMessage & Record<string, unknown>);
-			},
-			buffered: () => 0,
+	const toOpts = (o: CreateEnvOptions) => {
+		const { nodeId, serverUrl, serverToken, home, beforeDaemon, ...agentOptions } = o;
+		return {
+			nodeId: nodeId ?? "node-test-1",
+			server: serverUrl ? { url: serverUrl, credential: serverToken ?? `pkn_${"a".repeat(43)}` } : null,
+			...(home ? { home } : {}),
+			...(beforeDaemon ? { beforeDaemon } : {}),
+			agentOptions,
 		};
-		daemon.addPeer(peer);
-		const welcome = inbox.messages.find((m) => m.type === "welcome") as Record<string, unknown>;
-		const client = innerClient(
-			inbox,
-			(frame) => daemon.handle(peer, frame),
-			() => {
-				closed = true;
-				daemon.removePeer(peer);
-			},
-		);
-		return { client, welcome };
 	};
-
+	const base = createDaemonTestEnv(toOpts(options));
 	const env: TestEnv = {
-		home,
-		workspace,
+		home: base.home,
+		workspace: base.workspace,
 		get daemon() {
-			return daemon;
+			return base.daemon;
 		},
-		connect,
-		restart(overrides = {}) {
-			daemon = makeDaemon({ ...options, ...overrides });
-			return daemon;
-		},
-		async cleanup() {
-			try {
-				await daemon.shutdown();
-			} catch {
-				/* ignore */
-			}
-			home.cleanup();
-			workspace.cleanup();
-		},
+		connect: (role, name) => base.connectPeer(role, name),
+		restart: (overrides = {}) => base.restart(toOpts({ ...options, ...overrides })),
+		cleanup: () => base.cleanup().catch(() => {}),
 	};
 	activeEnvs.push(env);
 	return env;
 }
+
+const makeNoopRelayBridge = (
+	onAgentUpsert: (rec: { agentId: string; projectKey?: string }) => void,
+): NonNullable<CreateEnvOptions["relayBridge"]> => ({
+	onConnect() {},
+	onSend() {},
+	onDisconnect() {},
+	onHttp: async () => ({}),
+	onCatalogChanged() {},
+	onAgentUpsert,
+	onSessionArchived() {},
+	onSessionDeleted() {},
+});
 
 function runGit(cwd: string, args: string[]): void {
 	execFileSync("git", args, {
@@ -321,31 +269,27 @@ async function promptAndCollectReply(
 	});
 	await waitDone;
 	const slice = client.inbox.messages.slice(beforeCount);
+	const extractAssistantText = (raw: unknown): string => {
+		const msg = raw as { role?: string; content?: Array<{ type?: string; text?: string }> } | undefined;
+		if (msg?.role !== "assistant" || !Array.isArray(msg.content)) return "";
+		return msg.content
+			.filter((b) => b.type === "text" && typeof b.text === "string")
+			.map((b) => b.text)
+			.join("");
+	};
 	// Extract the last assistant message text from message_end / agent_end events
 	let lastText = "";
 	for (const m of slice) {
 		if (m.type !== "agent.event" || m.agentId !== agentId) continue;
 		const ev = m.event as Record<string, unknown>;
 		if (ev.type === "message_end") {
-			const msg = ev.message as { role?: string; content?: Array<{ type?: string; text?: string }> } | undefined;
-			if (msg?.role === "assistant" && Array.isArray(msg.content)) {
-				const text = msg.content
-					.filter((b) => b.type === "text" && typeof b.text === "string")
-					.map((b) => b.text)
-					.join("");
-				if (text) lastText = text;
-			}
+			const text = extractAssistantText(ev.message);
+			if (text) lastText = text;
 		}
 		if (ev.type === "agent_end" && Array.isArray(ev.messages)) {
 			for (const raw of ev.messages) {
-				const msg = raw as { role?: string; content?: Array<{ type?: string; text?: string }> };
-				if (msg?.role === "assistant" && Array.isArray(msg.content)) {
-					const text = msg.content
-						.filter((b) => b.type === "text" && typeof b.text === "string")
-						.map((b) => b.text)
-						.join("");
-					if (text) lastText = text;
-				}
+				const text = extractAssistantText(raw);
+				if (text) lastText = text;
 			}
 		}
 	}
@@ -501,18 +445,7 @@ describe("RFC-008: Canonical projectKey derivation, empty-dir spawn, and remote 
 		const upserts: Array<{ agentId: string; projectKey?: string }> = [];
 		const env = createEnv({
 			nodeId: "node-alpha",
-			relayBridge: {
-				onConnect() {},
-				onSend() {},
-				onDisconnect() {},
-				onHttp: async () => ({}),
-				onCatalogChanged() {},
-				onAgentUpsert(rec) {
-					upserts.push({ agentId: rec.agentId, projectKey: rec.projectKey });
-				},
-				onSessionArchived() {},
-				onSessionDeleted() {},
-			},
+			relayBridge: makeNoopRelayBridge((rec) => upserts.push({ agentId: rec.agentId, projectKey: rec.projectKey })),
 		});
 		const { client } = env.connect("admin");
 
@@ -1408,14 +1341,6 @@ describe("RFC-008: Relay v2 agent.upsert / agent.sync / agent.remove / workspace
 
 		const serverUrl = `http://127.0.0.1:${wsPort}`;
 		const home = tempHome();
-		const workspace = tempWorkspace();
-		ensureDirs(home);
-		saveConfig(home, {
-			version: 1,
-			roots: [workspace.dir],
-			server: { url: serverUrl, credential: `pkn_${"r".repeat(43)}` },
-		});
-
 		let daemonRef: Daemon | undefined;
 		const relay = new RelayV2Client({
 			paths: home,
@@ -1425,46 +1350,29 @@ describe("RFC-008: Relay v2 agent.upsert / agent.sync / agent.remove / workspace
 			onWorkspaceSync: (updates) => daemonRef?.agents.applyWorkspaceSync(updates),
 		});
 		const bridge = relay.createWorkerBridge();
-		const daemon = new Daemon({
-			paths: home,
-			account: { home: workspace.dir, user: "tester", shell: "/bin/sh" },
-			nodeId: () => "node-relay-1",
-			agentOptions: { workerPath: MOCK_WORKER, relayBridge: bridge },
+		const env = createEnv({
+			home,
+			nodeId: "node-relay-1",
+			serverUrl,
+			serverToken: `pkn_${"r".repeat(43)}`,
+			relayBridge: bridge,
 		});
+		const { workspace, daemon } = env;
 		daemonRef = daemon;
 		activeServers.push({
 			close: async () => {
 				relay.stop();
-				await daemon.shutdown();
 				home.cleanup();
-				workspace.cleanup();
 			},
 		});
 
-		const inbox = new Inbox();
-		let closed = false;
-		const peer: Peer = {
+		const { client } = connectDaemonPeer(daemon, {
 			name: "relay-peer",
 			channelId: "ch-relay",
-			clientFingerprint: "f".repeat(64),
+			fingerprint: "f".repeat(64),
 			role: "admin",
-			get closed() {
-				return closed;
-			},
-			send(msg: NodeMessage) {
-				if (!closed) inbox.push(msg as NodeMessage & Record<string, unknown>);
-			},
-			buffered: () => 0,
-		};
-		daemon.addPeer(peer);
-		const client = innerClient(
-			inbox,
-			(frame) => daemon.handle(peer, frame),
-			() => {
-				closed = true;
-				daemon.removePeer(peer);
-			},
-		);
+			validate: false,
+		});
 
 		relay.start();
 		await until(() => relay.online && received.some((f) => f.type === "agent.sync"), 5_000, "initial agent.sync");
@@ -1635,127 +1543,57 @@ describe("RFC-008: Relay v2 agent.upsert / agent.sync / agent.remove / workspace
 
 describe("RFC-008: Review regressions (offline/online projectKey, deferred busy updateTools recycle, clean-eviction exit race)", () => {
 	it("upgrades legacy/offline local:local: projectKeys when nodeId comes online and preserves real local:<nodeId> across offline resume", async () => {
-		const home = tempHome();
-		const workspace = tempWorkspace();
-		ensureDirs(home);
-		saveConfig(home, { version: 1, roots: [workspace.dir] });
-
-		const localOnlyDir = join(workspace.dir, "offline-folder");
-		const gitRepoDir = join(workspace.dir, "legacy-git-repo");
-		mkdirSync(localOnlyDir, { recursive: true });
-		mkdirSync(gitRepoDir, { recursive: true });
-		runGit(gitRepoDir, ["init"]);
-		runGit(gitRepoDir, ["remote", "add", "origin", "https://github.com/acme/legacy-repo.git"]);
-
 		const localSid = "legacy-local-s1";
 		const gitSid = "legacy-git-s1";
-		const localFile = join(home.agentSessions, `${localSid}.jsonl`);
-		const gitFile = join(home.agentSessions, `${gitSid}.jsonl`);
-		const realLocalDir = realpathSync(localOnlyDir);
-		const realGitDir = realpathSync(gitRepoDir);
-		writeFileSync(
-			localFile,
-			`${JSON.stringify({ type: "session", version: 3, id: localSid, timestamp: new Date().toISOString(), cwd: realLocalDir })}\n`,
-		);
-		writeFileSync(
-			gitFile,
-			`${JSON.stringify({ type: "session", version: 3, id: gitSid, timestamp: new Date().toISOString(), cwd: realGitDir })}\n`,
-		);
-
-		// Pre-RFC-008 agents.json with no projectKey/projectName/projectRoot fields
-		writeFileSync(
-			home.agents,
-			JSON.stringify({
-				version: 1,
-				agents: [
-					{
-						agentId: "alegacy000000001",
-						sessionId: localSid,
-						rootSessionId: localSid,
-						cwd: realLocalDir,
-						realCwd: realLocalDir,
-						archived: false,
-						pinned: false,
-						generation: 1,
-						leafId: null,
-						sessionFile: localFile,
-						createdAt: 1,
-						updatedAt: 1,
-						runState: "hibernated",
-					},
-					{
-						agentId: "alegacy000000002",
-						sessionId: gitSid,
-						rootSessionId: gitSid,
-						cwd: realGitDir,
-						realCwd: realGitDir,
-						archived: false,
-						pinned: false,
-						generation: 1,
-						leafId: null,
-						sessionFile: gitFile,
-						createdAt: 1,
-						updatedAt: 1,
-						runState: "hibernated",
-					},
-				],
-			}),
-		);
-
+		let realLocalDir = "";
+		let realGitDir = "";
 		let currentNodeId = "local";
 		const upserts: Array<{ agentId: string; projectKey?: string }> = [];
-		const daemon = new Daemon({
-			paths: home,
-			account: { home: workspace.dir, user: "tester", shell: "/bin/sh" },
+
+		const base = createDaemonTestEnv({
+			server: null,
+			beforeDaemon: (home, workspace) => {
+				const localOnlyDir = join(workspace.dir, "offline-folder");
+				const gitRepoDir = join(workspace.dir, "legacy-git-repo");
+				mkdirSync(localOnlyDir, { recursive: true });
+				mkdirSync(gitRepoDir, { recursive: true });
+				runGit(gitRepoDir, ["init"]);
+				runGit(gitRepoDir, ["remote", "add", "origin", "https://github.com/acme/legacy-repo.git"]);
+
+				const localFile = join(home.agentSessions, `${localSid}.jsonl`);
+				const gitFile = join(home.agentSessions, `${gitSid}.jsonl`);
+				realLocalDir = realpathSync(localOnlyDir);
+				realGitDir = realpathSync(gitRepoDir);
+				writeFileSync(
+					localFile,
+					`${JSON.stringify({ type: "session", version: 3, id: localSid, timestamp: new Date().toISOString(), cwd: realLocalDir })}\n`,
+				);
+				writeFileSync(
+					gitFile,
+					`${JSON.stringify({ type: "session", version: 3, id: gitSid, timestamp: new Date().toISOString(), cwd: realGitDir })}\n`,
+				);
+
+				// Pre-RFC-008 agents.json with no projectKey/projectName/projectRoot fields
+				const baseRec = { archived: false, pinned: false, generation: 1, leafId: null, createdAt: 1, updatedAt: 1, runState: "hibernated" };
+				writeFileSync(
+					home.agents,
+					JSON.stringify({
+						version: 1,
+						agents: [
+							{ ...baseRec, agentId: "alegacy000000001", sessionId: localSid, rootSessionId: localSid, cwd: realLocalDir, realCwd: realLocalDir, sessionFile: localFile },
+							{ ...baseRec, agentId: "alegacy000000002", sessionId: gitSid, rootSessionId: gitSid, cwd: realGitDir, realCwd: realGitDir, sessionFile: gitFile },
+						],
+					}),
+				);
+			},
 			nodeId: () => currentNodeId,
 			agentOptions: {
-				workerPath: MOCK_WORKER,
-				relayBridge: {
-					onConnect() {},
-					onSend() {},
-					onDisconnect() {},
-					onHttp: async () => ({}),
-					onCatalogChanged() {},
-					onAgentUpsert(rec) {
-						upserts.push({ agentId: rec.agentId, projectKey: rec.projectKey });
-					},
-					onSessionArchived() {},
-					onSessionDeleted() {},
-				},
+				relayBridge: makeNoopRelayBridge((rec) => upserts.push({ agentId: rec.agentId, projectKey: rec.projectKey })),
 			},
 		});
-		activeServers.push({
-			close: async () => {
-				await daemon.shutdown();
-				home.cleanup();
-				workspace.cleanup();
-			},
-		});
-
-		const inbox = new Inbox();
-		let closed = false;
-		const peer: Peer = {
-			name: "p1",
-			channelId: "ch-1",
-			clientFingerprint: "a".repeat(64),
-			role: "admin",
-			get closed() {
-				return closed;
-			},
-			send(msg: NodeMessage) {
-				if (!closed) inbox.push(msg as NodeMessage & Record<string, unknown>);
-			},
-			buffered: () => 0,
-		};
-		daemon.addPeer(peer);
-		const client = innerClient(
-			inbox,
-			(frame) => daemon.handle(peer, frame),
-			() => {
-				closed = true;
-				daemon.removePeer(peer);
-			},
-		);
+		const { home, daemon } = base;
+		activeServers.push({ close: () => base.cleanup() });
+		const { client } = connectDaemonPeer(daemon, { name: "p1", channelId: "ch-1", fingerprint: "a".repeat(64), role: "admin", validate: false });
 
 		// Initially loaded offline: fallback local:local:<hash>
 		const initialList = await client.request<{ agents: AgentInfo[] }>("agent.list", {});

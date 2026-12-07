@@ -14,41 +14,30 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	CAPABILITIES,
-	parseNodeMessage,
 	PROTOCOL_VERSION,
 	type AgentAttachEntry,
 	type AgentInfo,
 	type AgentSlashCommand,
 	type ConversationTools,
-	type NodeMessage,
 	type Results,
 } from "@pika/protocol/protocol";
 import {
 	APPROVAL_RESOLUTION_CUSTOM_TYPE,
 	buildApprovalResolutionEntryData,
 } from "../src/agent-host.ts";
-import { Daemon, type Peer } from "../src/daemon.ts";
-import { ensureDirs } from "../src/paths.ts";
-import { saveConfig } from "../src/store.ts";
-import { Inbox, innerClient, ROOT, tempHome, tempWorkspace, until, type InnerClient } from "./support.ts";
+import {
+	createDaemonTestEnv,
+	REAL_AGENT_WORKER as REAL_WORKER,
+	tempWorkspace,
+	until,
+	writeMockWorkerScript,
+	type DaemonTestEnv,
+} from "./support.ts";
 
-const REAL_WORKER = join(ROOT, "src", "agent-host.ts");
-const MOCK_WORKER = join(ROOT, "tests", "fixtures", "mock-agent-host.mjs");
-
-interface TestEnv {
-	home: ReturnType<typeof tempHome>;
-	workspace: ReturnType<typeof tempWorkspace>;
-	daemon: Daemon;
-	connect(role?: "admin" | "member", name?: string): InnerClient;
-	cleanup(): Promise<void>;
-}
-
-const activeEnvs: TestEnv[] = [];
+const activeEnvs: DaemonTestEnv[] = [];
 
 afterEach(async () => {
-	while (activeEnvs.length > 0) {
-		await activeEnvs.pop()!.cleanup();
-	}
+	while (activeEnvs.length > 0) await activeEnvs.pop()!.cleanup();
 });
 
 function createEnv(
@@ -59,83 +48,17 @@ function createEnv(
 		workerPath?: string;
 		injectFauxProvider?: boolean;
 		skipAgentModules?: boolean;
+		beforeDaemon?: (home: DaemonTestEnv["home"], workspace: DaemonTestEnv["workspace"]) => void;
 	} = {},
-): TestEnv {
-	const home = tempHome();
-	const workspace = tempWorkspace();
-	ensureDirs(home);
-	saveConfig(home, {
-		version: 1,
-		roots: [workspace.dir],
-		server: { url: "https://pika.example", credential: `pkn_${"a".repeat(43)}` },
+): DaemonTestEnv {
+	const { beforeDaemon, ...agentOptions } = options;
+	const env = createDaemonTestEnv({
+		...(beforeDaemon ? { beforeDaemon } : {}),
+		agentOptions,
+		fpChar: "b",
 	});
-
-	const daemon = new Daemon({
-		paths: home,
-		account: { home: workspace.dir, user: "tester", shell: "/bin/sh" },
-		agentOptions: {
-			workerPath: options.workerPath ?? MOCK_WORKER,
-			...(options.maxHostWorkers !== undefined ? { maxHostWorkers: options.maxHostWorkers } : {}),
-			...(options.idleHibernateMs !== undefined ? { idleHibernateMs: options.idleHibernateMs } : {}),
-			...(options.memoryProvider ? { memoryProvider: options.memoryProvider } : {}),
-			...(options.injectFauxProvider !== undefined ? { injectFauxProvider: options.injectFauxProvider } : {}),
-			...(options.skipAgentModules !== undefined ? { skipAgentModules: options.skipAgentModules } : {}),
-		},
-	});
-
-	let peerSeq = 0;
-	const connect = (role: "admin" | "member" = "admin", name = `peer-${++peerSeq}`): InnerClient => {
-		const inbox = new Inbox();
-		let closed = false;
-		const peer: Peer = {
-			name,
-			channelId: `ch-${peerSeq}`,
-			clientFingerprint: `${peerSeq}`.padStart(64, "b"),
-			role,
-			get closed() {
-				return closed;
-			},
-			send(message: NodeMessage) {
-				if (closed) return;
-				const parsed = parseNodeMessage(message);
-				if (!parsed.ok) {
-					throw new Error(`daemon emitted invalid ${message.type}: ${JSON.stringify(message).slice(0, 400)}`);
-				}
-				inbox.push(message as NodeMessage & Record<string, unknown>);
-			},
-			buffered: () => 0,
-		};
-		daemon.addPeer(peer);
-		return innerClient(
-			inbox,
-			(msg) => daemon.handle(peer, msg),
-			() => {
-				if (closed) return;
-				closed = true;
-				daemon.removePeer(peer);
-			},
-		);
-	};
-
-	const env: TestEnv = {
-		home,
-		workspace,
-		daemon,
-		connect,
-		async cleanup() {
-			await daemon.shutdown();
-			home.cleanup();
-			workspace.cleanup();
-		},
-	};
 	activeEnvs.push(env);
 	return env;
-}
-
-function writeTempWorker(dir: string, filename: string, body: string): string {
-	const file = join(dir, filename);
-	writeFileSync(file, body, "utf8");
-	return file;
 }
 
 describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and approval persistence", () => {
@@ -325,75 +248,12 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 		const workerDir = tempWorkspace();
 		try {
 			// Custom worker supporting slow ready, initialPrompt execution, and deterministic init/prompt failures.
-			const customWorker = writeTempWorker(
-				workerDir.dir,
-				"fast-spawn-worker.mjs",
-				`
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
-
-let init = null;
-let sessionFile = "";
-
-function send(msg, cb) {
-	if (typeof process.send === "function" && process.connected) {
-		process.send(msg, undefined, undefined, cb);
-	} else if (cb) {
-		cb();
-	}
-}
-
-process.on("message", (msg) => {
-	if (!msg || typeof msg !== "object") return;
-	if (msg.type === "init") {
-		init = msg;
-		if (msg.name === "FAIL_INIT") {
-			send({ type: "init_error", message: "simulated boot failure" }, () => process.exit(1));
-			return;
-		}
-		sessionFile = join(msg.sessionDir, msg.sessionId + ".jsonl");
-		writeFileSync(sessionFile, JSON.stringify({ type: "session", version: 3, id: msg.sessionId, cwd: msg.cwd }) + "\\n");
-		send({
-			type: "ready",
-			sessionId: msg.sessionId,
-			sessionFile,
-			leafId: null,
-			provider: "mock",
-			model: "mock-1",
-			tools: [],
-			chdirDisabled: true,
-		});
-		if (msg.initialPrompt) {
-			if (msg.initialPrompt.message === "FAIL_PROMPT") {
-				setTimeout(() => {
-					send({ type: "initial_prompt_error", message: "simulated initial prompt failure" }, () => process.exit(1));
-				}, 25);
-				return;
-			}
-			setTimeout(() => {
-				send({ type: "status", runState: "running", leafId: null });
-				send({ type: "event", event: { type: "turn_end", agentId: msg.agentId, text: msg.initialPrompt.message }, leafId: null });
-				send({ type: "status", runState: "idle", leafId: null });
-				send({ type: "initial_prompt_done" });
-			}, 25);
-		}
-		return;
-	}
-	if (msg.type === "command") {
-		if (msg.command.type === "prompt" && msg.command.message === "STAY_RUNNING") {
-			send({ type: "status", runState: "running", leafId: null });
-			send({ type: "command_reply", reqId: msg.reqId, ok: true, data: {} });
-			return;
-		}
-		send({ type: "command_reply", reqId: msg.reqId, ok: true, data: {} });
-		return;
-	}
-	if (msg.type === "hibernate" || msg.type === "shutdown") {
-		send({ type: "hibernating" }, () => process.exit(0));
-	}
-});
-`,
-			);
+			const customWorker = writeMockWorkerScript(workerDir.dir, "fast-spawn-worker.mjs", {
+				failInitName: "FAIL_INIT",
+				failInitMessage: "simulated boot failure",
+				handleInitialPrompt: true,
+				onCommandBody: `if (msg.command.type === "prompt" && msg.command.message === "STAY_RUNNING") send({ type: "status", runState: "running", leafId: null }); send({ type: "command_reply", reqId: msg.reqId, ok: true, data: {} });`,
+			});
 
 			const env = createEnv({ maxHostWorkers: 1, workerPath: customWorker });
 			const c = env.connect("admin");
@@ -527,75 +387,11 @@ process.on("message", (msg) => {
 		const workerDir = tempWorkspace();
 		try {
 			// Worker with 180ms IPC latency on `conversation.update_tools` and `hibernate` so non-blocking timing is unmistakable.
-			const delayedWorker = writeTempWorker(
-				workerDir.dir,
-				"delayed-maintenance-worker.mjs",
-				`
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
-
-let init = null;
-let loadedTools = null;
-let activeTools = null;
-let sessionFile = "";
-
-function send(msg, cb) {
-	if (typeof process.send === "function" && process.connected) {
-		process.send(msg, undefined, undefined, cb);
-	} else if (cb) {
-		cb();
-	}
-}
-
-process.on("message", (msg) => {
-	if (!msg || typeof msg !== "object") return;
-	if (msg.type === "init") {
-		init = msg;
-		loadedTools = msg.conversationTools ? { ...msg.conversationTools } : null;
-		activeTools = msg.conversationTools ? { ...msg.conversationTools } : null;
-		sessionFile = join(msg.sessionDir, msg.sessionId + ".jsonl");
-		writeFileSync(sessionFile, JSON.stringify({ type: "session", version: 3, id: msg.sessionId, cwd: msg.cwd }) + "\\n");
-		send({
-			type: "ready",
-			sessionId: msg.sessionId,
-			sessionFile,
-			leafId: null,
-			provider: "mock",
-			model: "mock-1",
-			tools: [],
-			chdirDisabled: true,
-		});
-		return;
-	}
-	if (msg.type === "conversation.update_tools") {
-		setTimeout(() => {
-			activeTools = { ...msg.conversationTools };
-			const needsRecycle =
-				Boolean(loadedTools) &&
-				(Boolean(loadedTools.browser) !== Boolean(activeTools.browser) ||
-					Boolean(loadedTools.mcp) !== Boolean(activeTools.mcp) ||
-					Boolean(loadedTools.web) !== Boolean(activeTools.web));
-			send({ type: "conversation.update_tools_reply", reqId: msg.reqId, ok: true, needsRecycle });
-		}, 180);
-		return;
-	}
-	if (msg.type === "command") {
-		send({
-			type: "command_reply",
-			reqId: msg.reqId,
-			ok: true,
-			data: { activeTools, loadedTools, pid: process.pid },
-		});
-		return;
-	}
-	if (msg.type === "hibernate" || msg.type === "shutdown") {
-		setTimeout(() => {
-			send({ type: "hibernating" }, () => process.exit(0));
-		}, 180);
-	}
-});
-`,
-			);
+			const delayedWorker = writeMockWorkerScript(workerDir.dir, "delayed-maintenance-worker.mjs", {
+				updateToolsDelayMs: 180,
+				hibernateDelayMs: 180,
+				onCommandBody: `send({ type: "command_reply", reqId: msg.reqId, ok: true, data: { activeTools, loadedTools, pid: process.pid } });`,
+			});
 
 			const env = createEnv({ workerPath: delayedWorker });
 			const c = env.connect("admin");
@@ -923,137 +719,93 @@ process.on("message", (msg) => {
 	}, 30_000);
 
 	it("preserves agents.json & conversations.json version: 1 schema and unknown future fields across load -> modify -> save", async () => {
-		const home = tempHome();
-		const workspace = tempWorkspace();
-		ensureDirs(home);
-		saveConfig(home, { version: 1, roots: [workspace.dir] });
-
 		const now = Date.now();
-		writeFileSync(
-			home.agents,
-			`${JSON.stringify(
-				{
-					version: 1,
-					futureTopFlag: "preserve-agents-top",
-					agents: [
+		const baseRec = { archived: false, pinned: false, generation: 1, leafId: null, createdAt: now, updatedAt: now, runState: "hibernated" };
+		const env = createEnv({
+			beforeDaemon: (home, workspace) => {
+				writeFileSync(
+					home.agents,
+					`${JSON.stringify(
 						{
-							agentId: "a_rb_1",
-							sessionId: "sess_rb_1",
-							rootSessionId: "sess_rb_1",
-							kind: "agent",
-							cwd: workspace.dir,
-							realCwd: workspace.dir,
-							archived: false,
-							pinned: false,
-							generation: 1,
-							leafId: null,
-							createdAt: now,
-							updatedAt: now,
-							runState: "hibernated",
-							futureRecordField: { keep: "agent-extra" },
+							version: 1,
+							futureTopFlag: "preserve-agents-top",
+							agents: [{ ...baseRec, agentId: "a_rb_1", sessionId: "sess_rb_1", rootSessionId: "sess_rb_1", kind: "agent", cwd: workspace.dir, realCwd: workspace.dir, futureRecordField: { keep: "agent-extra" } }],
 						},
-					],
-				},
-				null,
-				2,
-			)}\n`,
-			{ mode: 0o600 },
-		);
-		writeFileSync(
-			home.conversations,
-			`${JSON.stringify(
-				{
-					version: 1,
-					futureConvTop: "preserve-convs-top",
-					conversations: [
+						null,
+						2,
+					)}\n`,
+					{ mode: 0o600 },
+				);
+				const convDir = join(home.conversationsDir, "sess_conv_rb_1");
+				writeFileSync(
+					home.conversations,
+					`${JSON.stringify(
 						{
-							agentId: "c_rb_1",
-							sessionId: "sess_conv_rb_1",
-							rootSessionId: "sess_conv_rb_1",
-							kind: "conversation",
-							cwd: join(home.conversationsDir, "sess_conv_rb_1"),
-							realCwd: join(home.conversationsDir, "sess_conv_rb_1"),
-							archived: false,
-							pinned: false,
-							generation: 1,
-							leafId: null,
-							conversationTools: { browser: false, mcp: false, memory: true, web: false },
-							createdAt: now,
-							updatedAt: now,
-							runState: "hibernated",
-							futureConvField: ["keep-conv-extra"],
+							version: 1,
+							futureConvTop: "preserve-convs-top",
+							conversations: [{ ...baseRec, agentId: "c_rb_1", sessionId: "sess_conv_rb_1", rootSessionId: "sess_conv_rb_1", kind: "conversation", cwd: convDir, realCwd: convDir, conversationTools: { browser: false, mcp: false, memory: true, web: false }, futureConvField: ["keep-conv-extra"] }],
 						},
-					],
-				},
-				null,
-				2,
-			)}\n`,
-			{ mode: 0o600 },
-		);
-
-		const daemon = new Daemon({
-			paths: home,
-			account: { home: workspace.dir, user: "tester", shell: "/bin/sh" },
-			agentOptions: { workerPath: MOCK_WORKER },
+						null,
+						2,
+					)}\n`,
+					{ mode: 0o600 },
+				);
+			},
 		});
-		try {
-			// Exercise Phase 4 write-back paths: atomic set_model.thinking on hibernated agent,
-			// non-blocking updateConversationTools, non-blocking archive, and deferred fast-spawn.
-			await daemon.agents.command("a_rb_1", {
-				type: "set_model",
-				provider: "openai",
-				modelId: "gpt-5",
-				thinking: "high",
-				serviceTier: "fast",
-			});
-			await daemon.agents.updateConversationTools("c_rb_1", {
-				browser: false,
-				mcp: false,
-				memory: false,
-				web: true,
-			});
-			await daemon.agents.archive({ agentId: "a_rb_1", archived: true, pinned: true });
-			await daemon.agents.spawn(undefined, {
-				cwd: workspace.dir,
-				name: "Fast Spawn Schema Check",
-				clientNonce: "nonce-schema-1",
-				deferHydration: true,
-			});
+		const { home, workspace, daemon } = env;
 
-			expect(existsSync(home.agents)).toBe(true);
-			const savedAgents = JSON.parse(readFileSync(home.agents, "utf8")) as Record<string, unknown> & {
-				version: number;
-				agents: Array<Record<string, unknown>>;
-			};
-			expect(savedAgents.version).toBe(1);
-			expect(savedAgents.futureTopFlag).toBe("preserve-agents-top");
-			const recA = savedAgents.agents.find((a) => a.agentId === "a_rb_1")!;
-			expect(recA.archived).toBe(true);
-			expect(recA.pinned).toBe(true);
-			expect(recA.thinking).toBe("high");
-			expect(recA.serviceTier).toBe("fast");
-			expect(recA.futureRecordField).toEqual({ keep: "agent-extra" });
-			// Ensure no transient fast-spawn/prewarm fields leak into agents.json!
-			for (const rec of savedAgents.agents) {
-				expect("clientNonce" in rec).toBe(false);
-				expect("prewarmedOnly" in rec).toBe(false);
-				expect("deferHydration" in rec).toBe(false);
-				expect("initialPrompt" in rec).toBe(false);
-			}
+		// Exercise Phase 4 write-back paths: atomic set_model.thinking on hibernated agent,
+		// non-blocking updateConversationTools, non-blocking archive, and deferred fast-spawn.
+		await daemon.agents.command("a_rb_1", {
+			type: "set_model",
+			provider: "openai",
+			modelId: "gpt-5",
+			thinking: "high",
+			serviceTier: "fast",
+		});
+		await daemon.agents.updateConversationTools("c_rb_1", {
+			browser: false,
+			mcp: false,
+			memory: false,
+			web: true,
+		});
+		await daemon.agents.archive({ agentId: "a_rb_1", archived: true, pinned: true });
+		await daemon.agents.spawn(undefined, {
+			cwd: workspace.dir,
+			name: "Fast Spawn Schema Check",
+			clientNonce: "nonce-schema-1",
+			deferHydration: true,
+		});
 
-			const savedConvs = JSON.parse(readFileSync(home.conversations, "utf8")) as Record<string, unknown> & {
-				version: number;
-				conversations: Array<Record<string, unknown>>;
-			};
-			expect(savedConvs.version).toBe(1);
-			expect(savedConvs.futureConvTop).toBe("preserve-convs-top");
-			const recC = savedConvs.conversations.find((c) => c.agentId === "c_rb_1")!;
-			expect(recC.conversationTools).toEqual({ browser: false, mcp: false, memory: false, web: true });
-			expect(recC.futureConvField).toEqual(["keep-conv-extra"]);
-		} finally {
-			await daemon.shutdown();
-			home.cleanup();
-			workspace.cleanup();
+		expect(existsSync(home.agents)).toBe(true);
+		const savedAgents = JSON.parse(readFileSync(home.agents, "utf8")) as Record<string, unknown> & {
+			version: number;
+			agents: Array<Record<string, unknown>>;
+		};
+		expect(savedAgents.version).toBe(1);
+		expect(savedAgents.futureTopFlag).toBe("preserve-agents-top");
+		const recA = savedAgents.agents.find((a) => a.agentId === "a_rb_1")!;
+		expect(recA.archived).toBe(true);
+		expect(recA.pinned).toBe(true);
+		expect(recA.thinking).toBe("high");
+		expect(recA.serviceTier).toBe("fast");
+		expect(recA.futureRecordField).toEqual({ keep: "agent-extra" });
+		// Ensure no transient fast-spawn/prewarm fields leak into agents.json!
+		for (const rec of savedAgents.agents) {
+			expect("clientNonce" in rec).toBe(false);
+			expect("prewarmedOnly" in rec).toBe(false);
+			expect("deferHydration" in rec).toBe(false);
+			expect("initialPrompt" in rec).toBe(false);
 		}
+
+		const savedConvs = JSON.parse(readFileSync(home.conversations, "utf8")) as Record<string, unknown> & {
+			version: number;
+			conversations: Array<Record<string, unknown>>;
+		};
+		expect(savedConvs.version).toBe(1);
+		expect(savedConvs.futureConvTop).toBe("preserve-convs-top");
+		const recC = savedConvs.conversations.find((c) => c.agentId === "c_rb_1")!;
+		expect(recC.conversationTools).toEqual({ browser: false, mcp: false, memory: false, web: true });
+		expect(recC.futureConvField).toEqual(["keep-conv-extra"]);
 	}, 20_000);
 });

@@ -8,11 +8,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
 	isAgentInfo,
 	isAgentTelemetrySnapshot,
-	parseNodeMessage,
 	utf8Length,
 	type AgentInfo,
 	type AgentTelemetrySnapshot,
-	type NodeMessage,
 } from "@pika/protocol/protocol";
 import { projectSessionEvent } from "../src/agent-host.ts";
 import {
@@ -33,29 +31,20 @@ import {
 	type ModelCostLike,
 	type ServiceTierSessionLike,
 } from "../src/agent-telemetry.ts";
-import { Daemon, type Peer } from "../src/daemon.ts";
 import type { ModelsManagerOptions } from "../src/models.ts";
-import { ensureDirs } from "../src/paths.ts";
-import { saveConfig } from "../src/store.ts";
-import { Inbox, innerClient, ROOT, tempHome, tempWorkspace, type InnerClient } from "./support.ts";
+import {
+	createDaemonTestEnv,
+	REAL_AGENT_WORKER as REAL_WORKER,
+	tempHome,
+	tempWorkspace,
+	writeJsonl,
+	type DaemonTestEnv,
+} from "./support.ts";
 
-const MOCK_WORKER = join(ROOT, "tests", "fixtures", "mock-agent-host.mjs");
-const REAL_WORKER = join(ROOT, "src", "agent-host.ts");
-
-interface TestEnv {
-	home: ReturnType<typeof tempHome>;
-	workspace: ReturnType<typeof tempWorkspace>;
-	daemon: Daemon;
-	connect(role?: "admin" | "member", name?: string): InnerClient;
-	cleanup(): Promise<void>;
-}
-
-const activeEnvs: TestEnv[] = [];
+const activeEnvs: DaemonTestEnv[] = [];
 
 afterEach(async () => {
-	while (activeEnvs.length > 0) {
-		await activeEnvs.pop()!.cleanup();
-	}
+	while (activeEnvs.length > 0) await activeEnvs.pop()!.cleanup();
 });
 
 function createEnv(
@@ -70,75 +59,17 @@ function createEnv(
 		modelsOptions?: Partial<ModelsManagerOptions>;
 		beforeDaemon?: (home: ReturnType<typeof tempHome>, workspace: ReturnType<typeof tempWorkspace>) => void;
 	} = {},
-): TestEnv {
-	const home = options.home ?? tempHome();
-	const workspace = options.workspace ?? tempWorkspace();
-	ensureDirs(home);
-	saveConfig(home, {
-		version: 1,
-		roots: [workspace.dir],
+): DaemonTestEnv {
+	const { home, workspace, modelsOptions, beforeDaemon, ...agentOptions } = options;
+	const env = createDaemonTestEnv({
+		...(home ? { home } : {}),
+		...(workspace ? { workspace } : {}),
 		server: { url: "https://pika.example", credential: `pkn_${"b".repeat(43)}` },
+		...(beforeDaemon ? { beforeDaemon } : {}),
+		...(modelsOptions ? { modelsOptions } : {}),
+		agentOptions,
+		fpChar: "c",
 	});
-	options.beforeDaemon?.(home, workspace);
-
-	const daemon = new Daemon({
-		paths: home,
-		account: { home: workspace.dir, user: "tester", shell: "/bin/sh" },
-		agentOptions: {
-			workerPath: options.workerPath ?? MOCK_WORKER,
-			...(options.injectFauxProvider !== undefined ? { injectFauxProvider: options.injectFauxProvider } : {}),
-			...(options.skipAgentModules !== undefined ? { skipAgentModules: options.skipAgentModules } : {}),
-			...(options.idleHibernateMs !== undefined ? { idleHibernateMs: options.idleHibernateMs } : {}),
-			...(options.telemetryThrottleMs !== undefined ? { telemetryThrottleMs: options.telemetryThrottleMs } : {}),
-		},
-		...(options.modelsOptions ? { modelsOptions: options.modelsOptions } : {}),
-	});
-
-	let peerSeq = 0;
-	const connect = (role: "admin" | "member" = "admin", name = `peer-${++peerSeq}`): InnerClient => {
-		const inbox = new Inbox();
-		let closed = false;
-		const peer: Peer = {
-			name,
-			channelId: `ch-tel-${peerSeq}`,
-			clientFingerprint: `${peerSeq}`.padStart(64, "c"),
-			role,
-			get closed() {
-				return closed;
-			},
-			send(message: NodeMessage) {
-				if (closed) return;
-				const parsed = parseNodeMessage(message);
-				if (!parsed.ok) {
-					throw new Error(`daemon emitted invalid ${message.type}: ${JSON.stringify(message).slice(0, 500)}`);
-				}
-				inbox.push(message as NodeMessage & Record<string, unknown>);
-			},
-			buffered: () => 0,
-		};
-		daemon.addPeer(peer);
-		return innerClient(
-			inbox,
-			(msg) => daemon.handle(peer, msg),
-			() => {
-				if (closed) return;
-				closed = true;
-				daemon.removePeer(peer);
-			},
-		);
-	};
-
-	const env: TestEnv = {
-		home,
-		workspace,
-		daemon,
-		connect,
-		async cleanup() {
-			await daemon.shutdown();
-			if (!options.home) home.cleanup();
-			if (!options.workspace) workspace.cleanup();
-		},
-	};
 	activeEnvs.push(env);
 	return env;
 }
@@ -1213,154 +1144,63 @@ describe("Daemon & AgentManager integration (serviceTier RPC, persistence, real 
 				mkdirSync(convDir2, { recursive: true });
 
 				const file1 = join(convDir1, "sess_hist_grok.jsonl");
-				writeFileSync(
-					file1,
-					[
-						JSON.stringify({ type: "session", version: 3, id: "sess_hist_grok", timestamp: new Date(t0).toISOString(), cwd: convDir1 }),
-						JSON.stringify({ id: "m1", parentId: null, type: "model_change", provider: "magpie", modelId: "grok/grok-4.7@500k" }),
-						JSON.stringify({
-							id: "c1",
-							parentId: "m1",
-							type: "custom",
-							customType: "pi-extensions.context-snapshot",
-							data: { hash: "h1", sections: { preamble: "System instructions ".repeat(60) }, tools: [] },
-						}),
-						JSON.stringify({
-							id: "u1",
-							parentId: "c1",
-							type: "message",
-							timestamp: new Date(t0).toISOString(),
-							message: { role: "user", content: [{ type: "text", text: "Assess sample size" }], timestamp: t0 },
-						}),
-						JSON.stringify({
-							id: "a1",
-							parentId: "u1",
-							type: "message",
-							timestamp: new Date(t0 + 24_000).toISOString(),
-							message: {
-								role: "assistant",
-								provider: "magpie",
-								model: "grok/grok-4.7@500k",
-								stopReason: "stop",
-								timestamp: t0 + 10,
-								content: [
-									{ type: "thinking", thinking: "Reasoning ".repeat(50) },
-									{ type: "text", text: "Answer ".repeat(50) },
-								],
-								usage: {
-									input: 5_000,
-									output: 2_000,
-									reasoning: 1_500,
-									cacheRead: 1_000,
-									cacheWrite: 0,
-									totalTokens: 8_000,
-									cost: { input: 0.01, output: 0.012, cacheRead: 0.0005, cacheWrite: 0, total: 0.0225 },
-								},
-							},
-						}),
-						JSON.stringify({
-							id: "t1",
-							parentId: "a1",
-							type: "custom",
-							customType: "pi-extensions.timing",
-							data: { targetEntryId: "a1", sentAt: t0, responseAt: t0 + 3_980, firstTokenAt: t0 + 4_000, firstToken: "thinking" },
-						}),
-					].join("\n") + "\n",
-					"utf8",
-				);
+				writeJsonl(file1, [
+					{ type: "session", version: 3, id: "sess_hist_grok", timestamp: new Date(t0).toISOString(), cwd: convDir1 },
+					{ id: "m1", parentId: null, type: "model_change", provider: "magpie", modelId: "grok/grok-4.7@500k" },
+					{ id: "c1", parentId: "m1", type: "custom", customType: "pi-extensions.context-snapshot", data: { hash: "h1", sections: { preamble: "System instructions ".repeat(60) }, tools: [] } },
+					{ id: "u1", parentId: "c1", type: "message", timestamp: new Date(t0).toISOString(), message: { role: "user", content: [{ type: "text", text: "Assess sample size" }], timestamp: t0 } },
+					{
+						id: "a1",
+						parentId: "u1",
+						type: "message",
+						timestamp: new Date(t0 + 24_000).toISOString(),
+						message: {
+							role: "assistant",
+							provider: "magpie",
+							model: "grok/grok-4.7@500k",
+							stopReason: "stop",
+							timestamp: t0 + 10,
+							content: [
+								{ type: "thinking", thinking: "Reasoning ".repeat(50) },
+								{ type: "text", text: "Answer ".repeat(50) },
+							],
+							usage: { input: 5_000, output: 2_000, reasoning: 1_500, cacheRead: 1_000, cacheWrite: 0, totalTokens: 8_000, cost: { input: 0.01, output: 0.012, cacheRead: 0.0005, cacheWrite: 0, total: 0.0225 } },
+						},
+					},
+					{ id: "t1", parentId: "a1", type: "custom", customType: "pi-extensions.timing", data: { targetEntryId: "a1", sentAt: t0, responseAt: t0 + 3_980, firstTokenAt: t0 + 4_000, firstToken: "thinking" } },
+				]);
 
 				const file2 = join(convDir2, "sess_hist_sol.jsonl");
-				writeFileSync(
-					file2,
-					[
-						JSON.stringify({ type: "session", version: 3, id: "sess_hist_sol", timestamp: new Date(t0).toISOString(), cwd: convDir2 }),
-						JSON.stringify({ id: "m1", parentId: null, type: "model_change", provider: "magpie", modelId: "gpt-6.2-sol" }),
-						JSON.stringify({
-							id: "c1",
-							parentId: "m1",
-							type: "custom",
-							customType: "pi-extensions.context-snapshot",
-							data: { hash: "h2", sections: { preamble: "System instructions ".repeat(60) }, tools: [] },
-						}),
-						JSON.stringify({
-							id: "a1",
-							parentId: "c1",
-							type: "message",
-							timestamp: new Date(t0 + 12_000).toISOString(),
-							message: {
-								role: "assistant",
-								provider: "magpie",
-								model: "gpt-6.2-sol",
-								stopReason: "stop",
-								timestamp: t0 + 10,
-								content: [{ type: "text", text: "Methodology review ".repeat(50) }],
-								usage: {
-									input: 11_000,
-									output: 10_000,
-									reasoning: 8_000,
-									cacheRead: 0,
-									cacheWrite: 0,
-									totalTokens: 21_000,
-									cost: { input: 0.022, output: 0.1, cacheRead: 0, cacheWrite: 0, total: 0.122 },
-								},
-							},
-						}),
-						JSON.stringify({
-							id: "t1",
-							parentId: "a1",
-							type: "custom",
-							customType: "pi-extensions.timing",
-							data: { targetEntryId: "a1", sentAt: t0, responseAt: t0 + 1_900, firstTokenAt: t0 + 2_000, firstToken: "thinking" },
-						}),
-					].join("\n") + "\n",
-					"utf8",
-				);
+				writeJsonl(file2, [
+					{ type: "session", version: 3, id: "sess_hist_sol", timestamp: new Date(t0).toISOString(), cwd: convDir2 },
+					{ id: "m1", parentId: null, type: "model_change", provider: "magpie", modelId: "gpt-6.2-sol" },
+					{ id: "c1", parentId: "m1", type: "custom", customType: "pi-extensions.context-snapshot", data: { hash: "h2", sections: { preamble: "System instructions ".repeat(60) }, tools: [] } },
+					{
+						id: "a1",
+						parentId: "c1",
+						type: "message",
+						timestamp: new Date(t0 + 12_000).toISOString(),
+						message: {
+							role: "assistant",
+							provider: "magpie",
+							model: "gpt-6.2-sol",
+							stopReason: "stop",
+							timestamp: t0 + 10,
+							content: [{ type: "text", text: "Methodology review ".repeat(50) }],
+							usage: { input: 11_000, output: 10_000, reasoning: 8_000, cacheRead: 0, cacheWrite: 0, totalTokens: 21_000, cost: { input: 0.022, output: 0.1, cacheRead: 0, cacheWrite: 0, total: 0.122 } },
+						},
+					},
+					{ id: "t1", parentId: "a1", type: "custom", customType: "pi-extensions.timing", data: { targetEntryId: "a1", sentAt: t0, responseAt: t0 + 1_900, firstTokenAt: t0 + 2_000, firstToken: "thinking" } },
+				]);
 
+				const baseConv = { kind: "conversation", provider: "magpie", archived: false, pinned: false, generation: 1, leafId: "t1", createdAt: 1000, runState: "hibernated" };
 				writeFileSync(
 					home.conversations,
 					JSON.stringify({
 						version: 1,
 						conversations: [
-							{
-								agentId: "a3333333333333333",
-								sessionId: "sess_hist_grok",
-								rootSessionId: "sess_hist_grok",
-								sessionIds: ["sess_hist_grok"],
-								kind: "conversation",
-								name: "Grok Sample Study",
-								cwd: convDir1,
-								realCwd: convDir1,
-								provider: "magpie",
-								model: "grok/grok-4.7@500k",
-								archived: false,
-								pinned: false,
-								generation: 1,
-								leafId: "t1",
-								sessionFile: file1,
-								createdAt: 1000,
-								updatedAt: 2000,
-								runState: "hibernated",
-							},
-							{
-								agentId: "a4444444444444444",
-								sessionId: "sess_hist_sol",
-								rootSessionId: "sess_hist_sol",
-								sessionIds: ["sess_hist_sol"],
-								kind: "conversation",
-								name: "Sol Corpus Review",
-								cwd: convDir2,
-								realCwd: convDir2,
-								provider: "magpie",
-								model: "gpt-6.2-sol",
-								archived: false,
-								pinned: false,
-								generation: 1,
-								leafId: "t1",
-								sessionFile: file2,
-								createdAt: 1000,
-								updatedAt: 3000,
-								runState: "hibernated",
-							},
+							{ ...baseConv, agentId: "a3333333333333333", sessionId: "sess_hist_grok", rootSessionId: "sess_hist_grok", sessionIds: ["sess_hist_grok"], name: "Grok Sample Study", cwd: convDir1, realCwd: convDir1, model: "grok/grok-4.7@500k", sessionFile: file1, updatedAt: 2000 },
+							{ ...baseConv, agentId: "a4444444444444444", sessionId: "sess_hist_sol", rootSessionId: "sess_hist_sol", sessionIds: ["sess_hist_sol"], name: "Sol Corpus Review", cwd: convDir2, realCwd: convDir2, model: "gpt-6.2-sol", sessionFile: file2, updatedAt: 3000 },
 						],
 					}),
 					"utf8",

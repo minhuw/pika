@@ -147,66 +147,62 @@ export function toRelayAgentSyncEntry(record: CatalogAgentRecord): RelayAgentSyn
 	};
 }
 
+function batchItemsByUtf8Bytes<T>(
+	items: readonly T[],
+	emptyFrameJson: string,
+	maxBatchBytes: number,
+	emitEmptyWhenNoItems: boolean,
+): T[][] {
+	const capped = items.slice(0, LIMITS.maxCatalogAgents);
+	if (capped.length === 0) return emitEmptyWhenNoItems ? [[]] : [];
+	const batches: T[][] = [];
+	const overhead = utf8Length(emptyFrameJson);
+	let current: T[] = [];
+	let currentBytes = overhead;
+	for (const item of capped) {
+		const rawBytes = utf8Length(JSON.stringify(item));
+		if (current.length > 0 && currentBytes + rawBytes + 1 > maxBatchBytes) {
+			batches.push(current);
+			current = [];
+			currentBytes = overhead;
+		}
+		current.push(item);
+		currentBytes += rawBytes + (current.length > 1 ? 1 : 0);
+	}
+	if (current.length > 0) batches.push(current);
+	return batches;
+}
+
 /** Splits root-agent sync entries into `agent.sync` JSON frames each strictly `<= 64 KiB` UTF-8. */
 export function batchAgentSync(
 	agents: readonly RelayAgentSyncEntry[],
 	maxBatchBytes = MAX_RELAY_UPSERT_BATCH_BYTES,
 ): Array<{ type: "agent.sync"; agents: RelayAgentSyncEntry[] }> {
-	const capped = agents.slice(0, LIMITS.maxCatalogAgents);
-	if (capped.length === 0) return [{ type: "agent.sync", agents: [] }];
-	const batches: Array<{ type: "agent.sync"; agents: RelayAgentSyncEntry[] }> = [];
-	let current: RelayAgentSyncEntry[] = [];
-	const overhead = utf8Length('{"type":"agent.sync","agents":[]}');
-	let currentBytes = overhead;
-
-	for (const item of capped) {
-		const itemBytes = utf8Length(JSON.stringify(item)) + (current.length > 0 ? 1 : 0);
-		if (current.length > 0 && currentBytes + itemBytes > maxBatchBytes) {
-			batches.push({ type: "agent.sync", agents: current });
-			current = [];
-			currentBytes = overhead;
-		}
-		current.push(item);
-		currentBytes += utf8Length(JSON.stringify(item)) + (current.length > 1 ? 1 : 0);
-	}
-	if (current.length > 0) {
-		batches.push({ type: "agent.sync", agents: current });
-	}
-	return batches;
+	return batchItemsByUtf8Bytes(agents, '{"type":"agent.sync","agents":[]}', maxBatchBytes, true).map((batch) => ({
+		type: "agent.sync",
+		agents: batch,
+	}));
 }
 
 /** Extracts deduplicated authoritative Workspace assignment updates from server `workspace.sync` / `agent.sync` reply frames. */
 export function parseWorkspaceSyncUpdates(frame: Record<string, unknown>): WorkspaceAssignmentUpdate[] {
 	const byAgent = new Map<string, WorkspaceAssignmentUpdate>();
-	const put = (update: WorkspaceAssignmentUpdate) => {
-		byAgent.set(update.agentId, update);
+	const parseRecord = (rec: Record<string, unknown>) => {
+		if (typeof rec.agentId === "string" && rec.agentId.length > 0 && (typeof rec.workspaceId === "string" || rec.workspaceId === null)) {
+			const rooms = Array.isArray(rec.rooms) ? rec.rooms.filter((r): r is string => typeof r === "string") : undefined;
+			byAgent.set(rec.agentId, { agentId: rec.agentId, workspaceId: rec.workspaceId, ...(rooms ? { rooms } : {}) });
+		}
 	};
-	if (typeof frame.agentId === "string" && frame.agentId.length > 0 && (typeof frame.workspaceId === "string" || frame.workspaceId === null)) {
-		const rooms = Array.isArray(frame.rooms) ? frame.rooms.filter((r): r is string => typeof r === "string") : undefined;
-		put({
-			agentId: frame.agentId,
-			workspaceId: frame.workspaceId,
-			...(rooms ? { rooms } : {}),
-		});
-	}
+	parseRecord(frame);
 	const assignments = frame.assignments;
 	if (Array.isArray(assignments)) {
 		for (const item of assignments) {
-			if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-			const rec = item as Record<string, unknown>;
-			if (typeof rec.agentId === "string" && rec.agentId.length > 0 && (typeof rec.workspaceId === "string" || rec.workspaceId === null)) {
-				const rooms = Array.isArray(rec.rooms) ? rec.rooms.filter((r): r is string => typeof r === "string") : undefined;
-				put({
-					agentId: rec.agentId,
-					workspaceId: rec.workspaceId,
-					...(rooms ? { rooms } : {}),
-				});
-			}
+			if (item && typeof item === "object" && !Array.isArray(item)) parseRecord(item as Record<string, unknown>);
 		}
 	} else if (assignments && typeof assignments === "object") {
 		for (const [agentId, workspaceId] of Object.entries(assignments as Record<string, unknown>)) {
 			if (agentId && (typeof workspaceId === "string" || workspaceId === null)) {
-				put({ agentId, workspaceId });
+				byAgent.set(agentId, { agentId, workspaceId });
 			}
 		}
 	}
@@ -220,26 +216,10 @@ export function batchSessionUpserts(
 	sessions: readonly RelayCatalogEntry[],
 	maxBatchBytes = MAX_RELAY_UPSERT_BATCH_BYTES,
 ): Array<{ type: "session.upsert"; sessions: RelayCatalogEntry[] }> {
-	const capped = sessions.slice(0, LIMITS.maxCatalogAgents);
-	const batches: Array<{ type: "session.upsert"; sessions: RelayCatalogEntry[] }> = [];
-	let current: RelayCatalogEntry[] = [];
-	const overhead = utf8Length('{"type":"session.upsert","sessions":[]}');
-	let currentBytes = overhead;
-
-	for (const item of capped) {
-		const itemBytes = utf8Length(JSON.stringify(item)) + (current.length > 0 ? 1 : 0);
-		if (current.length > 0 && currentBytes + itemBytes > maxBatchBytes) {
-			batches.push({ type: "session.upsert", sessions: current });
-			current = [];
-			currentBytes = overhead;
-		}
-		current.push(item);
-		currentBytes += utf8Length(JSON.stringify(item)) + (current.length > 1 ? 1 : 0);
-	}
-	if (current.length > 0) {
-		batches.push({ type: "session.upsert", sessions: current });
-	}
-	return batches;
+	return batchItemsByUtf8Bytes(sessions, '{"type":"session.upsert","sessions":[]}', maxBatchBytes, false).map((batch) => ({
+		type: "session.upsert",
+		sessions: batch,
+	}));
 }
 
 /** Bounded persistent `(sessionId, messageId)` dedupe log (`$PIKA_NODE_HOME/run/relay-dedupe.json`). */

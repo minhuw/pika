@@ -1,15 +1,7 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
-import {
-	type BrowserInspectResult,
-	isBrowserInspectResult,
-	LIMITS,
-	type NodeEvent,
-	type NodeMessage,
-	parseNodeMessage,
-} from "@pika/protocol/protocol";
+import { type BrowserInspectResult, isBrowserInspectResult, LIMITS } from "@pika/protocol/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	BROWSER_ACK_TIMEOUT_MS,
@@ -18,12 +10,11 @@ import {
 	type BrowserCdpClient,
 	type BrowserLeaseRecord,
 	BrowserManager,
-	type BrowserPeer,
 } from "../src/browser.ts";
-import { Daemon, type Peer } from "../src/daemon.ts";
+import { Daemon } from "../src/daemon.ts";
 import type { NodeError } from "../src/errors.ts";
-import { ensureDirs, paths as makePaths, type Paths } from "../src/paths.ts";
-import { Inbox, innerClient } from "./support.ts";
+import { ensureDirs, type Paths } from "../src/paths.ts";
+import { connectDaemonPeer, makeMockEventPeer as makePeer, tempHome } from "./support.ts";
 
 class MockCdpClient implements BrowserCdpClient {
 	readonly calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
@@ -68,72 +59,56 @@ class MockCdpClient implements BrowserCdpClient {
 	}
 }
 
-interface MockPeer extends BrowserPeer {
-	closed: boolean;
-	readonly events: NodeEvent[];
-}
-
-function makePeer(overrides: Partial<BrowserPeer> = {}): MockPeer {
-	const events: NodeEvent[] = [];
-	return {
-		name: overrides.name ?? "peer-1",
-		closed: overrides.closed ?? false,
-		channelId: overrides.channelId ?? "ch-1",
-		clientFingerprint: overrides.clientFingerprint ?? "a".repeat(64),
-		clientLabel: overrides.clientLabel ?? "laptop",
-		role: overrides.role ?? "admin",
-		events,
-		send(message: NodeEvent) {
-			events.push(message);
-		},
-	};
-}
-
 function makeJpegBase64(byteLength: number): string {
 	return Buffer.alloc(byteLength, 0x42).toString("base64");
 }
 
 describe("BrowserManager", () => {
-	let home: string;
-	let nodePaths: Paths;
+	let home: Paths & { cleanup: () => void };
+	const managers: BrowserManager[] = [];
+
+	const makeManager = (
+		opts: Partial<ConstructorParameters<typeof BrowserManager>[0]> & { sessionId?: string; cdp?: BrowserCdpClient } = {},
+	) => {
+		const { sessionId = "sess-1", cdp, ...rest } = opts;
+		const m = new BrowserManager({
+			paths: home,
+			resolveAgent: (agentId) => ({ agentId, sessionId, cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" }),
+			...(cdp ? { connectCdp: async () => cdp } : {}),
+			...rest,
+		});
+		managers.push(m);
+		return m;
+	};
 
 	beforeEach(() => {
-		home = mkdtempSync(join(tmpdir(), "pika-browser-test-"));
-		nodePaths = makePaths(home);
-		ensureDirs(nodePaths);
+		home = tempHome();
+		ensureDirs(home);
 	});
 
 	afterEach(() => {
+		while (managers.length > 0) managers.pop()!.dispose();
 		vi.useRealTimers();
-		rmSync(home, { recursive: true, force: true });
+		home.cleanup();
 	});
 
 	it("rejects unowned/unknown agentId with not_found", async () => {
-		const manager = new BrowserManager({
-			paths: nodePaths,
-			resolveAgent: () => undefined,
-		});
-		const peer = makePeer();
-
-		await expect(manager.attach(peer, { agentId: "unknown-agent" })).rejects.toMatchObject({
+		const manager = makeManager({ resolveAgent: () => undefined });
+		await expect(manager.attach(makePeer(), { agentId: "unknown-agent" })).rejects.toMatchObject({
 			code: "not_found",
 		} satisfies Partial<NodeError>);
-		manager.dispose();
 	});
 
 	it("rejects non-loopback CDP URLs with permission_denied and allows loopback URLs", async () => {
-		const badUrls = [
+		for (const badUrl of [
 			"ws://192.168.1.50:9222/devtools/page/1",
 			"ws://example.com:9222/devtools/page/1",
 			"ws://0.0.0.0:9222/devtools/page/1",
 			"ws://user:pass@127.0.0.1:9222/devtools/page/1",
 			"ftp://127.0.0.1:9222/devtools/page/1",
-		];
-
-		for (const badUrl of badUrls) {
+		]) {
 			let connectCalled = false;
-			const manager = new BrowserManager({
-				paths: nodePaths,
+			const manager = makeManager({
 				resolveAgent: (agentId) => ({ agentId, sessionId: "sess-1", cdpUrl: badUrl }),
 				connectCdp: async () => {
 					connectCalled = true;
@@ -144,7 +119,6 @@ describe("BrowserManager", () => {
 				code: "permission_denied",
 			});
 			expect(connectCalled).toBe(false);
-			manager.dispose();
 		}
 
 		for (const goodUrl of [
@@ -153,10 +127,9 @@ describe("BrowserManager", () => {
 			"ws://[::1]:9222/devtools/page/3",
 		]) {
 			const cdp = new MockCdpClient();
-			const manager = new BrowserManager({
-				paths: nodePaths,
+			const manager = makeManager({
+				cdp,
 				resolveAgent: (agentId) => ({ agentId, sessionId: "sess-ok", cdpUrl: goodUrl }),
-				connectCdp: async () => cdp,
 			});
 			const result = await manager.attach(makePeer(), { agentId: "ag-ok" });
 			expect(result.attached).toBe(true);
@@ -165,18 +138,13 @@ describe("BrowserManager", () => {
 				method: "Page.startScreencast",
 				params: { format: "jpeg", quality: 75, maxWidth: 1280, maxHeight: 800, everyNthFrame: 1 },
 			});
-			manager.dispose();
 		}
 	});
 
 	it("steps JPEG quality down and never sends frames larger than 256 KiB", async () => {
 		vi.useFakeTimers();
 		const cdp = new MockCdpClient();
-		const manager = new BrowserManager({
-			paths: nodePaths,
-			resolveAgent: (agentId) => ({ agentId, sessionId: "sess-q", cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" }),
-			connectCdp: async () => cdp,
-		});
+		const manager = makeManager({ sessionId: "sess-q", cdp });
 		const peer = makePeer();
 		await manager.attach(peer, { agentId: "ag-1", quality: 75 });
 
@@ -189,8 +157,7 @@ describe("BrowserManager", () => {
 		await Promise.resolve();
 
 		// Oversized frame must NEVER be delivered to the viewer
-		const deliveredAfterOversize = peer.events.filter((e) => e.type === "browser.frame");
-		expect(deliveredAfterOversize).toHaveLength(0);
+		expect(peer.events.filter((e) => e.type === "browser.frame")).toHaveLength(0);
 
 		// CDP ack must still have been called and Page.startScreencast re-issued with lower quality
 		expect(cdp.calls.some((c) => c.method === "Page.screencastFrameAck" && c.params?.sessionId === 1)).toBe(true);
@@ -207,18 +174,12 @@ describe("BrowserManager", () => {
 		const frames = peer.events.filter((e) => e.type === "browser.frame");
 		expect(frames).toHaveLength(1);
 		expect(frames[0]!.frameSeq).toBe(1);
-
-		manager.dispose();
 	});
 
 	it("enforces <= 12 fps pacing over Plane 1", async () => {
 		vi.useFakeTimers();
 		const cdp = new MockCdpClient();
-		const manager = new BrowserManager({
-			paths: nodePaths,
-			resolveAgent: (agentId) => ({ agentId, sessionId: "sess-fps", cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" }),
-			connectCdp: async () => cdp,
-		});
+		const manager = makeManager({ sessionId: "sess-fps", cdp });
 		const peer = makePeer();
 		await manager.attach(peer, { agentId: "ag-1" });
 
@@ -237,18 +198,12 @@ describe("BrowserManager", () => {
 		vi.advanceTimersByTime(80);
 		cdp.emit("Page.screencastFrame", { sessionId: 4, data: small });
 		expect(peer.events.filter((e) => e.type === "browser.frame")).toHaveLength(2);
-
-		manager.dispose();
 	});
 
 	it("isolates 2 viewers when viewer 2 freezes and triggers 1,500 ms non-blocking ack timeout", async () => {
 		vi.useFakeTimers();
 		const cdp = new MockCdpClient();
-		const manager = new BrowserManager({
-			paths: nodePaths,
-			resolveAgent: (agentId) => ({ agentId, sessionId: "sess-2v", cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" }),
-			connectCdp: async () => cdp,
-		});
+		const manager = makeManager({ sessionId: "sess-2v", cdp });
 
 		const viewer1 = makePeer({ name: "viewer-1", channelId: "ch-1", clientFingerprint: "1".repeat(64) });
 		const viewer2 = makePeer({ name: "viewer-2", channelId: "ch-2", clientFingerprint: "2".repeat(64) });
@@ -290,8 +245,6 @@ describe("BrowserManager", () => {
 		manager.detach(viewer2, "ag-1");
 		expect(cdp.calls.some((c) => c.method === "Page.stopScreencast")).toBe(true);
 		expect(cdp.closed).toBe(true);
-
-		manager.dispose();
 	});
 
 	it("delivers frames opportunistically over WebRTC when available", async () => {
@@ -299,10 +252,9 @@ describe("BrowserManager", () => {
 		const rtcFrames: Array<{ peerName: string; frameSeq: number }> = [];
 		let rtcEnabled = true;
 
-		const manager = new BrowserManager({
-			paths: nodePaths,
-			resolveAgent: (agentId) => ({ agentId, sessionId: "sess-rtc", cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" }),
-			connectCdp: async () => cdp,
+		const manager = makeManager({
+			sessionId: "sess-rtc",
+			cdp,
 			sendRtcBrowserFrame: (peer, frame) => {
 				if (!rtcEnabled) return false;
 				rtcFrames.push({ peerName: peer.name, frameSeq: frame.frameSeq });
@@ -318,7 +270,6 @@ describe("BrowserManager", () => {
 		expect(peer.events.filter((e) => e.type === "browser.frame")).toHaveLength(0);
 
 		rtcEnabled = false;
-		manager.dispose();
 	});
 
 	it("enforces Human Browser Lease drain-then-fence, blocks agent-browser observation & mutation, and cleans up on view_only", async () => {
@@ -328,10 +279,9 @@ describe("BrowserManager", () => {
 		let resolveDrain!: () => void;
 		let drainCalledWith: { sessionId: string; timeoutMs: number } | undefined;
 
-		const manager = new BrowserManager({
-			paths: nodePaths,
-			resolveAgent: (agentId) => ({ agentId, sessionId: "sess-takeover", cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" }),
-			connectCdp: async () => cdp,
+		const manager = makeManager({
+			sessionId: "sess-takeover",
+			cdp,
 			onLeaseChanged: (sessionId, lease) => {
 				leaseNotifications.push({ sessionId, lease });
 			},
@@ -357,7 +307,7 @@ describe("BrowserManager", () => {
 		const controlPromise = manager.control(peer1, { agentId: "ag-1", mode: "interactive" });
 		expect(drainCalledWith).toEqual({ sessionId: "sess-takeover", timeoutMs: BROWSER_LEASE_DRAIN_MS });
 
-		const leaseFile = join(nodePaths.leasesDir, "browser-sess-takeover.json");
+		const leaseFile = join(home.leasesDir, "browser-sess-takeover.json");
 		expect(existsSync(leaseFile)).toBe(true);
 		expect(statSync(leaseFile).mode & 0o777).toBe(0o600);
 		const parsedLease = JSON.parse(readFileSync(leaseFile, "utf8")) as BrowserLeaseRecord;
@@ -385,7 +335,7 @@ describe("BrowserManager", () => {
 
 		expect(
 			await agentBrowserMod.isHumanBrowserLeaseActive(["sess-takeover", "pi-sess-takeover"], {
-				nodeHome: home,
+				nodeHome: home.home,
 				nowMs: Date.now(),
 			}),
 		).toBe(true);
@@ -412,11 +362,11 @@ describe("BrowserManager", () => {
 		});
 
 		const prevNodeHome = process.env.PIKA_NODE_HOME;
-		process.env.PIKA_NODE_HOME = home;
+		process.env.PIKA_NODE_HOME = home.home;
 		try {
 			for (const argv of [["screenshot"], ["snapshot", "-i"], ["click", "@e1"]]) {
 				const res = await registeredTool!.execute("tc-1", { argv }, undefined, undefined, {
-					cwd: home,
+					cwd: home.home,
 					sessionManager: { getSessionId: () => "sess-takeover" },
 				});
 				expect(res.details.status).toBe("paused");
@@ -461,23 +411,17 @@ describe("BrowserManager", () => {
 		expect(manager.getActiveLease("sess-takeover")).toBeUndefined();
 		expect(
 			await agentBrowserMod.isHumanBrowserLeaseActive(["sess-takeover", "pi-sess-takeover"], {
-				nodeHome: home,
+				nodeHome: home.home,
 				nowMs: Date.now(),
 			}),
 		).toBe(false);
 		expect(leaseNotifications.at(-1)?.lease).toBeUndefined();
-
-		manager.dispose();
 	});
 
 	it("immediately revokes browser lease on revokeFingerprint, suspendChannel, and 5-minute expiry", async () => {
 		vi.useFakeTimers();
 		const cdp = new MockCdpClient();
-		const manager = new BrowserManager({
-			paths: nodePaths,
-			resolveAgent: (agentId) => ({ agentId, sessionId: "sess-rev", cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" }),
-			connectCdp: async () => cdp,
-		});
+		const manager = makeManager({ sessionId: "sess-rev", cdp });
 
 		const peer = makePeer({ name: "owner", channelId: "ch-rev", clientFingerprint: "f".repeat(64) });
 		await manager.attach(peer, { agentId: "ag-1" });
@@ -487,7 +431,7 @@ describe("BrowserManager", () => {
 		// Revoke fingerprint -> 0 s immediate release
 		manager.revokeFingerprint("f".repeat(64), "client_removed");
 		expect(manager.getActiveLease("sess-rev")).toBeUndefined();
-		expect(existsSync(join(nodePaths.leasesDir, "browser-sess-rev.json"))).toBe(false);
+		expect(existsSync(join(home.leasesDir, "browser-sess-rev.json"))).toBe(false);
 
 		// Re-attach, acquire lease, and test 5 min inactivity expiry
 		await manager.attach(peer, { agentId: "ag-1" });
@@ -500,14 +444,12 @@ describe("BrowserManager", () => {
 		// Another 1 min + 1 ms -> expires
 		vi.advanceTimersByTime(60_001);
 		expect(manager.getActiveLease("sess-rev")).toBeUndefined();
-		expect(existsSync(join(nodePaths.leasesDir, "browser-sess-rev.json"))).toBe(false);
+		expect(existsSync(join(home.leasesDir, "browser-sess-rev.json"))).toBe(false);
 
 		// Acquire lease again and test suspendChannel
 		await manager.control(peer, { agentId: "ag-1", mode: "interactive" });
 		manager.suspendChannel("ch-rev", "plane1_disconnect");
 		expect(manager.getActiveLease("sess-rev")).toBeUndefined();
-
-		manager.dispose();
 	});
 
 	describe("browser.inspect", () => {
@@ -666,11 +608,7 @@ describe("BrowserManager", () => {
 
 			const cdp = new MockCdpClient();
 			cdp.onEvaluate = (params) => dom.evaluate(String(params.expression ?? ""));
-			const manager = new BrowserManager({
-				paths: nodePaths,
-				resolveAgent: (agentId) => ({ agentId, sessionId: "sess-inspect", cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" }),
-				connectCdp: async () => cdp,
-			});
+			const manager = makeManager({ sessionId: "sess-inspect", cdp });
 
 			const peer1 = makePeer({ name: "viewer-1", channelId: "ch-1", clientFingerprint: "1".repeat(64) });
 			const peer2 = makePeer({ name: "viewer-2", channelId: "ch-2", clientFingerprint: "2".repeat(64) });
@@ -713,11 +651,11 @@ describe("BrowserManager", () => {
 			// Point with no matching element returns { found: false } cleanly.
 			const miss = await manager.inspect(peer1, { agentId: "ag-1", x: 0.9, y: 0.9 });
 			expect(miss).toEqual({ found: false });
-
-			manager.dispose();
 		});
 
 		it("builds deterministic concise selectors (#id, tag.class, ancestor path <= 4 segments, nth-of-type) and masks password inputs", async () => {
+			const nestDivs = (classes: string[], leaf: MockDomElement): MockDomElement =>
+				classes.reduceRight((child, cls) => makeDomNode({ tagName: "div", classes: [cls], children: [child] }), leaf);
 			const uniqueClassBtn = makeDomNode({
 				tagName: "button",
 				classes: ["save-btn", "btn-lg"],
@@ -749,66 +687,9 @@ describe("BrowserManager", () => {
 				textContent: "Deep text",
 				rect: { left: 300, top: 300, width: 50, height: 20 },
 			});
-			const deepTree = makeDomNode({
-				tagName: "div",
-				classes: ["l1"],
-				children: [
-					makeDomNode({
-						tagName: "div",
-						classes: ["l2"],
-						children: [
-							makeDomNode({
-								tagName: "div",
-								classes: ["l3"],
-								children: [
-									makeDomNode({
-										tagName: "div",
-										classes: ["l4"],
-										children: [
-											makeDomNode({
-												tagName: "div",
-												classes: ["l5"],
-												children: [deepSpan],
-											}),
-										],
-									}),
-								],
-							}),
-						],
-					}),
-				],
-			});
+			const deepTree = nestDivs(["l1", "l2", "l3", "l4", "l5"], deepSpan);
 			// Add a second identical 5-level deep tree so the selector builder must climb and cap at 4 segments.
-			const makeRepeatedDeepTree = (leaf: MockDomElement) =>
-				makeDomNode({
-					tagName: "div",
-					classes: ["g1"],
-					children: [
-						makeDomNode({
-							tagName: "div",
-							classes: ["g2"],
-							children: [
-								makeDomNode({
-									tagName: "div",
-									classes: ["g3"],
-									children: [
-										makeDomNode({
-											tagName: "div",
-											classes: ["g4"],
-											children: [
-												makeDomNode({
-													tagName: "div",
-													classes: ["g5"],
-													children: [leaf],
-												}),
-											],
-										}),
-									],
-								}),
-							],
-						}),
-					],
-				});
+			const makeRepeatedDeepTree = (leaf: MockDomElement) => nestDivs(["g1", "g2", "g3", "g4", "g5"], leaf);
 			const cappedLeaf1 = makeDomNode({ tagName: "span", classes: ["dup-leaf"], textContent: "Branch 1" });
 			const cappedLeaf2 = makeDomNode({ tagName: "span", classes: ["dup-leaf"], textContent: "Branch 2" });
 			const deepSpanTwin = makeDomNode({ tagName: "span", classes: ["leaf"], textContent: "Other" });
@@ -851,11 +732,7 @@ describe("BrowserManager", () => {
 
 			const cdp = new MockCdpClient();
 			cdp.onEvaluate = (params) => dom.evaluate(String(params.expression ?? ""));
-			const manager = new BrowserManager({
-				paths: nodePaths,
-				resolveAgent: (agentId) => ({ agentId, sessionId: "sess-sel", cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" }),
-				connectCdp: async () => cdp,
-			});
+			const manager = makeManager({ sessionId: "sess-sel", cdp });
 			const peer = makePeer();
 			await manager.attach(peer, { agentId: "ag-1" });
 
@@ -903,8 +780,6 @@ describe("BrowserManager", () => {
 			targetNode = textInput;
 			const r5 = await manager.inspect(peer, { agentId: "ag-1", x: 0.5, y: 0.15 });
 			expect(r5.text).toBe("alice@example.com");
-
-			manager.dispose();
 		});
 
 		it("falls back to screencast viewport dimensions when window.innerWidth is unavailable", async () => {
@@ -920,11 +795,7 @@ describe("BrowserManager", () => {
 
 			const cdp = new MockCdpClient();
 			cdp.onEvaluate = (params) => dom.evaluate(String(params.expression ?? ""));
-			const manager = new BrowserManager({
-				paths: nodePaths,
-				resolveAgent: (agentId) => ({ agentId, sessionId: "sess-vp", cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" }),
-				connectCdp: async () => cdp,
-			});
+			const manager = makeManager({ sessionId: "sess-vp", cdp });
 			const peer = makePeer();
 			await manager.attach(peer, { agentId: "ag-1" });
 			cdp.emit("Page.screencastFrame", {
@@ -936,16 +807,14 @@ describe("BrowserManager", () => {
 			const res = await manager.inspect(peer, { agentId: "ag-1", x: 0.5, y: 0.25 });
 			expect(dom.hitCalls).toEqual([{ px: 800, py: 250 }]);
 			expect(res.box).toEqual({ x: 0.2, y: 0.2, width: 0.4, height: 0.4 });
-			manager.dispose();
 		});
 
 		it("sanitizes untrusted CDP payloads and returns { found: false } on CDP errors, missing sessions, or exceptions", async () => {
 			const cdp = new MockCdpClient();
-			const manager = new BrowserManager({
-				paths: nodePaths,
+			const manager = makeManager({
+				cdp,
 				resolveAgent: (agentId) =>
 					agentId === "ag-1" ? { agentId, sessionId: "sess-san", cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" } : undefined,
-				connectCdp: async () => cdp,
 			});
 
 			const peer1 = makePeer({ name: "p1", channelId: "ch-1" });
@@ -1012,8 +881,6 @@ describe("BrowserManager", () => {
 			// After detach closes session -> { found: false }
 			manager.detach(peer1, "ag-1");
 			expect(await manager.inspect(peer1, { agentId: "ag-1", x: 0.5, y: 0.5 })).toEqual({ found: false });
-
-			manager.dispose();
 		});
 
 		it("dispatches browser.inspect end-to-end through Daemon in view_only mode for admin and member peers", async () => {
@@ -1032,7 +899,7 @@ describe("BrowserManager", () => {
 			});
 
 			const daemon = new Daemon({
-				paths: nodePaths,
+				paths: home,
 				browserOptions: {
 					resolveAgent: (agentId) =>
 						agentId === "ag-1" ? { agentId, sessionId: "sess-daemon", cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" } : undefined,
@@ -1040,38 +907,13 @@ describe("BrowserManager", () => {
 				},
 			});
 
-			const connect = (role: "admin" | "member", idx: number) => {
-				const inbox = new Inbox();
-				let closed = false;
-				const peer: Peer = {
-					name: `${role}-${idx}`,
-					channelId: `ch-${idx}`,
-					clientFingerprint: `${idx}`.padStart(64, "c"),
-					role,
-					get closed() {
-						return closed;
-					},
-					send(message: NodeMessage) {
-						if (closed) return;
-						const parsed = parseNodeMessage(message);
-						if (!parsed.ok) throw new Error(`invalid daemon message: ${JSON.stringify(message)}`);
-						inbox.push(message as NodeMessage & Record<string, unknown>);
-					},
-					buffered: () => 0,
-				};
-				daemon.addPeer(peer);
-				return innerClient(
-					inbox,
-					(msg) => daemon.handle(peer, msg),
-					() => {
-						closed = true;
-						daemon.removePeer(peer);
-					},
-				);
-			};
-
 			try {
-				const member = connect("member", 1);
+				const { client: member } = connectDaemonPeer(daemon, {
+					role: "member",
+					name: "member-1",
+					channelId: "ch-1",
+					fingerprint: "1".padStart(64, "c"),
+				});
 				await member.request("browser.attach", { agentId: "ag-1" });
 				const result = await member.request<BrowserInspectResult>("browser.inspect", { agentId: "ag-1", x: 0.3, y: 0.52 });
 				expect(isBrowserInspectResult(result)).toBe(true);

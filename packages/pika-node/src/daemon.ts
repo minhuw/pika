@@ -141,6 +141,29 @@ export interface DaemonOptions {
 
 const newId = (): string => `t${randomBytes(8).toString("hex")}`;
 
+const ADMIN_ONLY_REQUESTS = new Set<Request["type"]>([
+	"clients.allow",
+	"clients.remove",
+	"checkout.clone",
+	"checkout.create",
+	"agent.delete",
+	"models.status",
+	"models.login_start",
+	"models.login_respond",
+	"models.login_cancel",
+	"models.logout",
+	"models.sync_magpie",
+	"node.upgrade",
+]);
+
+function mapNotFound<T>(fn: () => T): T {
+	try {
+		return fn();
+	} catch (error) {
+		throw new NodeError("not_found", error instanceof Error ? error.message : String(error));
+	}
+}
+
 export class Daemon {
 	readonly paths: Paths;
 	readonly account: Account;
@@ -323,12 +346,9 @@ export class Daemon {
 		if (peer.channelId) {
 			this.rtc.onPlane1Disconnect(peer.channelId);
 			this.browser.suspendChannel(peer.channelId, "plane1_disconnect");
-			this.#detachRtcTermPeersForChannel(peer.channelId);
+			this.#detachMatchingRtcTermPeers((tp) => tp.channelId === peer.channelId);
 		}
-		for (const pty of this.#terminals.values()) {
-			pty.attachments.delete(peer);
-			if (pty.owner === peer) pty.owner = undefined;
-		}
+		this.#detachPeerFromPtys(peer);
 		this.browser.detachPeer(peer);
 		this.models.cancelPeer(peer);
 		this.agents.detachPeer(peer);
@@ -339,23 +359,22 @@ export class Daemon {
 	onClientRevoked(fingerprint: string, reason = "client_removed"): void {
 		this.rtc.onClientRemoved(fingerprint);
 		this.browser.revokeFingerprint(fingerprint, reason);
-		for (const [rtcId, termPeer] of [...this.#rtcTermPeers.entries()]) {
-			if (termPeer.clientFingerprint === fingerprint) {
-				this.#detachRtcTermPeer(rtcId);
-			}
-		}
+		this.#detachMatchingRtcTermPeers((tp) => tp.clientFingerprint === fingerprint);
 	}
 
 	/** 0 s revocation fence on hub `4401` revocation (RFC-005 §3.1.1). */
 	onHubRevoked(): void {
 		this.rtc.onHubRevoked();
-		for (const rtcId of [...this.#rtcTermPeers.keys()]) {
-			this.#detachRtcTermPeer(rtcId);
-		}
+		this.#detachMatchingRtcTermPeers(() => true);
 		for (const [, lease] of this.browser.getAllActiveLeases()) {
-			if (lease.holderFingerprint) {
-				this.browser.revokeFingerprint(lease.holderFingerprint, "revoked");
-			}
+			if (lease.holderFingerprint) this.browser.revokeFingerprint(lease.holderFingerprint, "revoked");
+		}
+	}
+
+	#detachPeerFromPtys(peer: Peer): void {
+		for (const pty of this.#terminals.values()) {
+			pty.attachments.delete(peer);
+			if (pty.owner === peer) pty.owner = undefined;
 		}
 	}
 
@@ -363,17 +382,12 @@ export class Daemon {
 		const termPeer = this.#rtcTermPeers.get(rtcId);
 		if (!termPeer) return;
 		this.#rtcTermPeers.delete(rtcId);
-		for (const pty of this.#terminals.values()) {
-			pty.attachments.delete(termPeer);
-			if (pty.owner === termPeer) pty.owner = undefined;
-		}
+		this.#detachPeerFromPtys(termPeer);
 	}
 
-	#detachRtcTermPeersForChannel(channelId: string): void {
+	#detachMatchingRtcTermPeers(pred: (termPeer: Peer) => boolean): void {
 		for (const [rtcId, termPeer] of [...this.#rtcTermPeers.entries()]) {
-			if (termPeer.channelId === channelId) {
-				this.#detachRtcTermPeer(rtcId);
-			}
+			if (pred(termPeer)) this.#detachRtcTermPeer(rtcId);
 		}
 	}
 
@@ -402,14 +416,18 @@ export class Daemon {
 		return peer.clientFingerprint ?? peer.channelId ?? peer.name;
 	}
 
+	#sendOrdered(peer: Peer, message: NodeMessage, pty?: Pty): void {
+		const attachment = pty?.attachments.get(peer);
+		if (attachment) this.#enqueue(pty!, attachment, { message, bytes: messageBytes(message) });
+		else peer.send(message);
+	}
+
 	/** Sends to every peer; to an attached one through its terminal queue, so it stays ordered with output. */
 	#broadcast(message: NodeEvent, pty?: Pty, exclude?: Peer): number {
 		let delivered = 0;
 		for (const peer of this.#peers) {
 			if (peer === exclude) continue;
-			const attachment = pty?.attachments.get(peer);
-			if (attachment) this.#enqueue(pty!, attachment, { message, bytes: messageBytes(message) });
-			else peer.send(message);
+			this.#sendOrdered(peer, message, pty);
 			delivered++;
 		}
 		return delivered;
@@ -465,7 +483,16 @@ export class Daemon {
 		})().then((reply) => peer.send(reply));
 	}
 
+	#requireRtcPeer(peer: Peer): RtcPeer {
+		const rtcPeer = this.#asRtcPeer(peer);
+		if (!rtcPeer) throw new NodeError("unsupported", "rtc requires an authenticated channel");
+		return rtcPeer;
+	}
+
 	async #request(peer: Peer, request: Request): Promise<object> {
+		if (ADMIN_ONLY_REQUESTS.has(request.type)) {
+			this.#requireAdmin(peer, request.type);
+		}
 		switch (request.type) {
 			// Terminals
 			case "term.create":
@@ -479,14 +506,11 @@ export class Daemon {
 			case "term.attach": {
 				const pty = this.#terminal(request.terminalId);
 				const snapshot = await this.#attach(pty, peer);
-				const writerEpoch = pty.deduper.assignEpoch(this.#clientKey(peer));
-				return { terminal: this.#info(pty), snapshot, writerEpoch };
+				return { terminal: this.#info(pty), snapshot, writerEpoch: pty.deduper.assignEpoch(this.#clientKey(peer)) };
 			}
-			case "term.detach": {
-				const pty = this.#terminal(request.terminalId);
-				pty.attachments.delete(peer);
+			case "term.detach":
+				this.#terminal(request.terminalId).attachments.delete(peer);
 				return {};
-			}
 			case "term.cwd": {
 				const pty = this.#terminal(request.terminalId);
 				if (pty.terminal.exited) throw new NodeError("exited", "the terminal has exited");
@@ -513,47 +537,34 @@ export class Daemon {
 				return { terminal: this.#restart(peer, this.#terminal(request.terminalId)) };
 
 			// Clients allowlist & roles (RFC-004 §3.1.4)
-			case "clients.list": {
+			case "clients.list":
 				return { clients: readClients(this.paths).clients, pending: readPending(this.paths) };
-			}
-			case "clients.allow": {
-				this.#requireAdmin(peer, "clients.allow");
-				try {
+			case "clients.allow":
+				return mapNotFound(() => {
 					const client = allowPending(this.paths, request.fingerprint, Date.now(), {
 						role: request.role ?? "member",
 						...(request.label ? { label: request.label } : {}),
 					});
 					this.#options.onClientsChanged?.();
 					return { client };
-				} catch (error) {
-					throw new NodeError("not_found", error instanceof Error ? error.message : String(error));
-				}
-			}
-			case "clients.remove": {
-				this.#requireAdmin(peer, "clients.remove");
-				try {
+				});
+			case "clients.remove":
+				return mapNotFound(() => {
 					const removed = removeClient(this.paths, request.fingerprint);
 					this.onClientRevoked(removed.fingerprint, "clients.remove");
 					this.#options.onClientsChanged?.(removed.fingerprint);
 					return { removed: true };
-				} catch (error) {
-					throw new NodeError("not_found", error instanceof Error ? error.message : String(error));
-				}
-			}
+				});
 
 			// Checkouts & worktrees
 			case "checkouts.list":
 				return await this.checkouts.scan();
 			case "checkout.add":
 				return { checkout: await this.checkouts.add(request.path) };
-			case "checkout.clone": {
-				this.#requireAdmin(peer, "checkout.clone");
+			case "checkout.clone":
 				return { checkout: await this.checkouts.clone(request) };
-			}
-			case "checkout.create": {
-				this.#requireAdmin(peer, "checkout.create");
+			case "checkout.create":
 				return { checkout: await this.checkouts.create(request) };
-			}
 			case "checkout.hide":
 				await this.checkouts.hide(request.checkoutId);
 				return {};
@@ -595,10 +606,8 @@ export class Daemon {
 				return { agent: await this.agents.archive(request) };
 			case "agent.resume":
 				return { agent: await this.agents.resume(request.sessionId) };
-			case "agent.delete": {
-				this.#requireAdmin(peer, "agent.delete");
+			case "agent.delete":
 				return await this.agents.delete(request.sessionId);
-			}
 			case "agent.stop":
 				this.agents.stop(request.agentId, request.signal);
 				return {};
@@ -612,37 +621,24 @@ export class Daemon {
 				return { agent: await this.agents.updateConversationTools(request.agentId, request.conversationTools) };
 
 			// Models & provider auth (RFC-004 §3.3.3, admin-only)
-			case "models.status": {
-				this.#requireAdmin(peer, "models.status");
+			case "models.status":
 				return await this.models.status();
-			}
-			case "models.login_start": {
-				this.#requireAdmin(peer, "models.login_start");
+			case "models.login_start":
 				return await this.models.loginStart(peer, request);
-			}
-			case "models.login_respond": {
-				this.#requireAdmin(peer, "models.login_respond");
+			case "models.login_respond":
 				this.models.loginRespond(peer, request);
 				return {};
-			}
-			case "models.login_cancel": {
-				this.#requireAdmin(peer, "models.login_cancel");
+			case "models.login_cancel":
 				this.models.loginCancel(peer, request.loginId);
 				return {};
-			}
-			case "models.logout": {
-				this.#requireAdmin(peer, "models.logout");
+			case "models.logout":
 				await this.models.logout(request.providerId);
 				return {};
-			}
-			case "models.sync_magpie": {
-				this.#requireAdmin(peer, "models.sync_magpie");
+			case "models.sync_magpie":
 				return await this.models.syncMagpie(request);
-			}
 
 			// Node operational RPCs (RFC-004 §3.1.3 & RFC-006 §3.3)
-			case "node.diagnostics": {
-				const role = normalizeClientRole(peer.role);
+			case "node.diagnostics":
 				return await collectDiagnostics(
 					{
 						paths: this.paths,
@@ -656,11 +652,9 @@ export class Daemon {
 						workerStderrTails: () => this.agents.workerStderrTails(),
 						lingerStatus: () => this.#lingerStatus,
 					},
-					{ includeLogs: request.includeLogs === true, role },
+					{ includeLogs: request.includeLogs === true, role: normalizeClientRole(peer.role) },
 				);
-			}
 			case "node.upgrade": {
-				this.#requireAdmin(peer, "node.upgrade");
 				if (this.#upgradeInFlight) {
 					throw new NodeError("conflict", "an upgrade is already in progress");
 				}
@@ -705,9 +699,7 @@ export class Daemon {
 						log: this.#log,
 					});
 				} finally {
-					if (!handedOffToSupervisor) {
-						this.#upgradeInFlight = false;
-					}
+					if (!handedOffToSupervisor) this.#upgradeInFlight = false;
 				}
 			}
 
@@ -717,39 +709,28 @@ export class Daemon {
 			case "browser.detach":
 				await this.browser.detach(peer, request.agentId);
 				return {};
-			case "browser.control": {
+			case "browser.control":
 				if (request.mode === "interactive" && request.pauseRun) {
 					await this.agents.command(request.agentId, { type: "abort" }).catch(() => {});
 				}
 				return await this.browser.control(peer, request);
-			}
 			case "browser.inspect":
 				return await this.browser.inspect(peer, request);
 
 			// RFC-005 WebRTC Plane 2
-			case "rtc.open": {
-				const rtcPeer = this.#asRtcPeer(peer);
-				if (!rtcPeer) throw new NodeError("unsupported", "rtc requires an authenticated channel");
-				return await this.rtc.open(rtcPeer, request);
-			}
+			case "rtc.open":
+				return await this.rtc.open(this.#requireRtcPeer(peer), request);
 			case "rtc.close": {
-				const rtcPeer = this.#asRtcPeer(peer);
-				if (!rtcPeer) throw new NodeError("unsupported", "rtc requires an authenticated channel");
+				const rtcPeer = this.#requireRtcPeer(peer);
 				this.#detachRtcTermPeer(request.rtcId);
 				await this.rtc.close(rtcPeer, request.rtcId, request.reason);
 				return {};
 			}
-			case "rtc.control": {
-				const rtcPeer = this.#asRtcPeer(peer);
-				if (!rtcPeer) throw new NodeError("unsupported", "rtc requires an authenticated channel");
-				return await this.rtc.control(rtcPeer, request);
-			}
-			case "rtc.clipboard": {
-				const rtcPeer = this.#asRtcPeer(peer);
-				if (!rtcPeer) throw new NodeError("unsupported", "rtc requires an authenticated channel");
-				await this.rtc.clipboard(rtcPeer, request);
+			case "rtc.control":
+				return await this.rtc.control(this.#requireRtcPeer(peer), request);
+			case "rtc.clipboard":
+				await this.rtc.clipboard(this.#requireRtcPeer(peer), request);
 				return {};
-			}
 
 			default:
 				return this.files.request(peer, request);
@@ -869,24 +850,15 @@ export class Daemon {
 				});
 				return;
 			}
-			case "rtc.offer": {
-				const rtcPeer = this.#asRtcPeer(peer);
-				if (!rtcPeer) throw new NodeError("unsupported", "rtc requires an authenticated channel");
-				this.rtc.handleOffer(rtcPeer, notice);
+			case "rtc.offer":
+				this.rtc.handleOffer(this.#requireRtcPeer(peer), notice);
 				return;
-			}
-			case "rtc.answer": {
-				const rtcPeer = this.#asRtcPeer(peer);
-				if (!rtcPeer) throw new NodeError("unsupported", "rtc requires an authenticated channel");
-				this.rtc.handleAnswer(rtcPeer, notice);
+			case "rtc.answer":
+				this.rtc.handleAnswer(this.#requireRtcPeer(peer), notice);
 				return;
-			}
-			case "rtc.ice": {
-				const rtcPeer = this.#asRtcPeer(peer);
-				if (!rtcPeer) throw new NodeError("unsupported", "rtc requires an authenticated channel");
-				this.rtc.handleIce(rtcPeer, notice);
+			case "rtc.ice":
+				this.rtc.handleIce(this.#requireRtcPeer(peer), notice);
 				return;
-			}
 		}
 	}
 
@@ -1018,16 +990,11 @@ export class Daemon {
 	#resize(pty: Pty, peer: Peer, cols: number, rows: number, claim: boolean): void {
 		if (claim || !pty.owner || pty.owner.closed) pty.owner = peer;
 		if (pty.owner !== peer) {
-			const attachment = pty.attachments.get(peer);
-			const message: NodeMessage = {
-				type: "term.resized",
-				terminalId: pty.id,
-				cols: pty.terminal.cols,
-				rows: pty.terminal.rows,
-				owned: false,
-			};
-			if (attachment) this.#enqueue(pty, attachment, { message, bytes: messageBytes(message) });
-			else peer.send(message);
+			this.#sendOrdered(
+				peer,
+				{ type: "term.resized", terminalId: pty.id, cols: pty.terminal.cols, rows: pty.terminal.rows, owned: false },
+				pty,
+			);
 			return;
 		}
 		if (cols !== pty.terminal.cols || rows !== pty.terminal.rows) pty.terminal.resize(cols, rows);

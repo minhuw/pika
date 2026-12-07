@@ -19,11 +19,9 @@ import {
 	isAgentInfo,
 	isAgentSlashCommand,
 	LIMITS,
-	parseNodeMessage,
 	type AgentAttachEntry,
 	type AgentInfo,
 	type AgentSlashCommand,
-	type NodeMessage,
 	type OversizedSessionEntryStub,
 } from "@pika/protocol/protocol";
 import { readSessionNameFromFile } from "../src/agent.ts";
@@ -40,28 +38,32 @@ import {
 	SessionEntrySyncer,
 	toWireSessionEntry,
 } from "../src/agent-host.ts";
-import { Daemon, type Peer } from "../src/daemon.ts";
 import { ensureDirs } from "../src/paths.ts";
-import { loadConfig, saveConfig } from "../src/store.ts";
-import { Inbox, innerClient, ROOT, tempHome, tempWorkspace, until, type InnerClient } from "./support.ts";
+import { loadConfig } from "../src/store.ts";
+import {
+	createDaemonTestEnv,
+	REAL_AGENT_WORKER as REAL_WORKER,
+	tempHome,
+	tempWorkspace,
+	until,
+	writeJsonl,
+	type DaemonTestEnv,
+	type InnerClient,
+} from "./support.ts";
 
-const MOCK_WORKER = join(ROOT, "tests", "fixtures", "mock-agent-host.mjs");
-
-interface TestEnv {
-	home: ReturnType<typeof tempHome>;
-	workspace: ReturnType<typeof tempWorkspace>;
-	daemon: Daemon;
-	connect(role?: "admin" | "member", name?: string): InnerClient;
-	cleanup(): Promise<void>;
-}
-
-const activeEnvs: TestEnv[] = [];
+const activeEnvs: DaemonTestEnv[] = [];
 
 afterEach(async () => {
-	while (activeEnvs.length > 0) {
-		await activeEnvs.pop()!.cleanup();
-	}
+	while (activeEnvs.length > 0) await activeEnvs.pop()!.cleanup();
 });
+
+const nextStatus = (
+	c: InnerClient,
+	agentId: string,
+	pred: (agent: AgentInfo) => boolean,
+	label: string,
+	timeoutMs = 5_000,
+) => c.inbox.next((m) => m.type === "agent.status" && (m.agent as AgentInfo).agentId === agentId && pred(m.agent as AgentInfo), timeoutMs, label);
 
 function createEnv(
 	options: {
@@ -75,77 +77,16 @@ function createEnv(
 		skipAgentModules?: boolean;
 		beforeDaemon?: (home: ReturnType<typeof tempHome>, workspace: ReturnType<typeof tempWorkspace>) => void;
 	} = {},
-): TestEnv {
-	const home = tempHome();
-	const workspace = tempWorkspace();
-	ensureDirs(home);
-	saveConfig(home, {
-		version: 1,
-		roots: [workspace.dir],
-		server: { url: "https://pika.example", credential: `pkn_${"a".repeat(43)}` },
-		...(options.hostWorkerMaxOldSpaceMb ? { hostWorkerMaxOldSpaceMb: options.hostWorkerMaxOldSpaceMb } : {}),
-		...(options.optionalModules ? { optionalModules: options.optionalModules } : {}),
-	});
-	options.beforeDaemon?.(home, workspace);
-
-	const daemon = new Daemon({
-		paths: home,
-		account: { home: workspace.dir, user: "tester", shell: "/bin/sh" },
-		agentOptions: {
-			workerPath: options.workerPath ?? MOCK_WORKER,
-			...(options.maxHostWorkers !== undefined ? { maxHostWorkers: options.maxHostWorkers } : {}),
-			...(options.idleHibernateMs !== undefined ? { idleHibernateMs: options.idleHibernateMs } : {}),
-			...(options.memoryProvider ? { memoryProvider: options.memoryProvider } : {}),
-			...(options.injectFauxProvider !== undefined ? { injectFauxProvider: options.injectFauxProvider } : {}),
-			...(options.skipAgentModules !== undefined ? { skipAgentModules: options.skipAgentModules } : {}),
+): DaemonTestEnv {
+	const { hostWorkerMaxOldSpaceMb, optionalModules, beforeDaemon, ...agentOptions } = options;
+	const env = createDaemonTestEnv({
+		config: {
+			...(hostWorkerMaxOldSpaceMb ? { hostWorkerMaxOldSpaceMb } : {}),
+			...(optionalModules ? { optionalModules } : {}),
 		},
+		...(beforeDaemon ? { beforeDaemon } : {}),
+		agentOptions,
 	});
-
-	let peerSeq = 0;
-	const connect = (role: "admin" | "member" = "admin", name = `peer-${++peerSeq}`): InnerClient => {
-		const inbox = new Inbox();
-		let closed = false;
-		const peer: Peer = {
-			name,
-			channelId: `ch-${peerSeq}`,
-			clientFingerprint: `${peerSeq}`.padStart(64, "a"),
-			role,
-			get closed() {
-				return closed;
-			},
-			send(message: NodeMessage) {
-				if (closed) return;
-				const parsed = parseNodeMessage(message);
-				if (!parsed.ok) {
-					throw new Error(`daemon emitted invalid ${message.type}: ${JSON.stringify(message).slice(0, 400)}`);
-				}
-				inbox.push(message as NodeMessage & Record<string, unknown>);
-			},
-			buffered: () => 0,
-		};
-		daemon.addPeer(peer);
-		return innerClient(
-			inbox,
-			(msg) => daemon.handle(peer, msg),
-			() => {
-				if (closed) return;
-				closed = true;
-				daemon.removePeer(peer);
-			},
-		);
-	};
-
-	const env: TestEnv = {
-		home,
-		workspace,
-		daemon,
-		connect,
-		async cleanup() {
-			await daemon.shutdown();
-			home.cleanup();
-			workspace.cleanup();
-		},
-	};
 	activeEnvs.push(env);
 	return env;
 }
@@ -567,9 +508,8 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 	});
 
 	it("runs real headless agent-host with availableCommands, live contextUsage, live sessionModes, and extension slash commands", async () => {
-		const realWorker = join(ROOT, "src", "agent-host.ts");
 		const env = createEnv({
-			workerPath: realWorker,
+			workerPath: REAL_WORKER,
 			injectFauxProvider: true,
 			skipAgentModules: false,
 		});
@@ -636,41 +576,18 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		);
 
 		// 3. Live sessionModes updates via /swarm off -> /swarm on
-		const swarmOffWait = c.inbox.next(
-			(m) =>
-				m.type === "agent.status" &&
-				(m.agent as AgentInfo).agentId === agent.agentId &&
-				!((m.agent as AgentInfo).sessionModes ?? []).includes("swarm") &&
-				(m.agent as AgentInfo).runState === "idle",
-			5_000,
-			"swarm mode off status",
-		);
+		const swarmOffWait = nextStatus(c, agent.agentId, (a) => !(a.sessionModes ?? []).includes("swarm") && a.runState === "idle", "swarm mode off status");
 		await c.request("agent.command", { agentId: agent.agentId, command: { type: "prompt", message: "/swarm off" } });
 		const afterSwarmOff = await swarmOffWait;
 		expect((afterSwarmOff.agent as AgentInfo).sessionModes ?? []).not.toContain("swarm");
 
-		const swarmOnWait = c.inbox.next(
-			(m) =>
-				m.type === "agent.status" &&
-				(m.agent as AgentInfo).agentId === agent.agentId &&
-				((m.agent as AgentInfo).sessionModes ?? []).includes("swarm") &&
-				(m.agent as AgentInfo).runState === "idle",
-			5_000,
-			"swarm mode on status",
-		);
+		const swarmOnWait = nextStatus(c, agent.agentId, (a) => (a.sessionModes ?? []).includes("swarm") && a.runState === "idle", "swarm mode on status");
 		await c.request("agent.command", { agentId: agent.agentId, command: { type: "prompt", message: "/swarm on" } });
 		const afterSwarmOn = await swarmOnWait;
 		expect((afterSwarmOn.agent as AgentInfo).sessionModes).toContain("swarm");
 
 		// 4. Headless `/selfdrive` command opens confirm UI without RPC timeout, publishes `selfdrive` mode on confirm, and clears on `/selfdrive off`
-		const confirmWait = c.inbox.next(
-			(m) =>
-				m.type === "agent.status" &&
-				(m.agent as AgentInfo).agentId === agent.agentId &&
-				(m.agent as AgentInfo).pendingRequests.some((r) => r.method === "confirm"),
-			5_000,
-			"selfdrive confirm request",
-		);
+		const confirmWait = nextStatus(c, agent.agentId, (a) => a.pendingRequests.some((r) => r.method === "confirm"), "selfdrive confirm request");
 		const sdReply = await c.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
 			agentId: agent.agentId,
 			command: { type: "prompt", message: "/selfdrive" },
@@ -678,14 +595,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		expect(sdReply.response.data?.disposition).toBe("waiting_ui");
 		const confirmStatus = await confirmWait;
 		const confirmReq = (confirmStatus.agent as AgentInfo).pendingRequests.find((r) => r.method === "confirm")!;
-		const sdOnWait = c.inbox.next(
-			(m) =>
-				m.type === "agent.status" &&
-				(m.agent as AgentInfo).agentId === agent.agentId &&
-				((m.agent as AgentInfo).sessionModes ?? []).includes("selfdrive"),
-			5_000,
-			"selfdrive mode active",
-		);
+		const sdOnWait = nextStatus(c, agent.agentId, (a) => (a.sessionModes ?? []).includes("selfdrive"), "selfdrive mode active");
 		await c.request("agent.respond", {
 			agentId: agent.agentId,
 			requestId: confirmReq.id,
@@ -694,57 +604,27 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		const afterSelfdriveOn = await sdOnWait;
 		expect((afterSelfdriveOn.agent as AgentInfo).sessionModes).toContain("selfdrive");
 
-		const sdOffWait = c.inbox.next(
-			(m) =>
-				m.type === "agent.status" &&
-				(m.agent as AgentInfo).agentId === agent.agentId &&
-				!((m.agent as AgentInfo).sessionModes ?? []).includes("selfdrive") &&
-				(m.agent as AgentInfo).runState === "idle",
-			5_000,
-			"selfdrive mode off",
-		);
+		const sdOffWait = nextStatus(c, agent.agentId, (a) => !(a.sessionModes ?? []).includes("selfdrive") && a.runState === "idle", "selfdrive mode off");
 		await c.request("agent.command", { agentId: agent.agentId, command: { type: "prompt", message: "/selfdrive off" } });
 		const afterSelfdriveOff = await sdOffWait;
 		expect((afterSelfdriveOff.agent as AgentInfo).sessionModes ?? []).not.toContain("selfdrive");
 
 		// 5. Normal turns update live contextUsage, then set_thinking_level + set_model + compact + new_session + /new emit live status updates
-		const turn1Wait = c.inbox.next(
-			(m) =>
-				m.type === "agent.status" &&
-				(m.agent as AgentInfo).agentId === agent.agentId &&
-				(m.agent as AgentInfo).runState === "idle" &&
-				((m.agent as AgentInfo).contextUsage?.tokens ?? 0) > 0,
-			10_000,
-			"contextUsage populated after turn 1",
-		);
+		const turn1Wait = nextStatus(c, agent.agentId, (a) => a.runState === "idle" && (a.contextUsage?.tokens ?? 0) > 0, "contextUsage populated after turn 1", 10_000);
 		await c.request("agent.command", {
 			agentId: agent.agentId,
 			command: { type: "prompt", message: `turn one context ${"alpha beta gamma delta ".repeat(5_000)}` },
 		});
 		await turn1Wait;
 
-		const turn2Wait = c.inbox.next(
-			(m) =>
-				m.type === "agent.status" &&
-				(m.agent as AgentInfo).agentId === agent.agentId &&
-				(m.agent as AgentInfo).runState === "idle",
-			10_000,
-			"turn 2 idle",
-		);
+		const turn2Wait = nextStatus(c, agent.agentId, (a) => a.runState === "idle", "turn 2 idle", 10_000);
 		await c.request("agent.command", {
 			agentId: agent.agentId,
 			command: { type: "prompt", message: `turn two context ${"epsilon zeta eta theta ".repeat(4_000)}` },
 		});
 		await turn2Wait;
 
-		const thinkingWait = c.inbox.next(
-			(m) =>
-				m.type === "agent.status" &&
-				(m.agent as AgentInfo).agentId === agent.agentId &&
-				(m.agent as AgentInfo).thinking === "high",
-			5_000,
-			"thinking level updated after set_thinking_level",
-		);
+		const thinkingWait = nextStatus(c, agent.agentId, (a) => a.thinking === "high", "thinking level updated after set_thinking_level");
 		await c.request("agent.command", {
 			agentId: agent.agentId,
 			command: { type: "set_thinking_level", level: "high" },
@@ -752,15 +632,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		const afterThinking = await thinkingWait;
 		expect((afterThinking.agent as AgentInfo).thinking).toBe("high");
 
-		const modelWait = c.inbox.next(
-			(m) =>
-				m.type === "agent.status" &&
-				(m.agent as AgentInfo).agentId === agent.agentId &&
-				(m.agent as AgentInfo).model === "test-small" &&
-				(m.agent as AgentInfo).contextUsage?.contextWindow === 32_000,
-			5_000,
-			"contextWindow updated after set_model",
-		);
+		const modelWait = nextStatus(c, agent.agentId, (a) => a.model === "test-small" && a.contextUsage?.contextWindow === 32_000, "contextWindow updated after set_model");
 		await c.request("agent.command", {
 			agentId: agent.agentId,
 			command: { type: "set_model", provider: "pika-host-faux", modelId: "test-small" },
@@ -768,14 +640,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		const afterModel = await modelWait;
 		expect((afterModel.agent as AgentInfo).contextUsage?.contextWindow).toBe(32_000);
 
-		const compactStatusWait = c.inbox.next(
-			(m) =>
-				m.type === "agent.status" &&
-				(m.agent as AgentInfo).agentId === agent.agentId &&
-				(m.agent as AgentInfo).contextUsage === undefined,
-			10_000,
-			"status emitted after compact (post-compaction contextUsage cleared)",
-		);
+		const compactStatusWait = nextStatus(c, agent.agentId, (a) => a.contextUsage === undefined, "status emitted after compact (post-compaction contextUsage cleared)", 10_000);
 		await c.request("agent.command", {
 			agentId: agent.agentId,
 			command: { type: "compact", customInstructions: "keep key facts" },
@@ -784,28 +649,14 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		expect((afterCompact.agent as AgentInfo).contextUsage).toBeUndefined();
 
 		const prevSessionId = (afterCompact.agent as AgentInfo).sessionId;
-		const newSessionWait = c.inbox.next(
-			(m) =>
-				m.type === "agent.status" &&
-				(m.agent as AgentInfo).agentId === agent.agentId &&
-				(m.agent as AgentInfo).sessionId !== prevSessionId,
-			5_000,
-			"status emitted after new_session",
-		);
+		const newSessionWait = nextStatus(c, agent.agentId, (a) => a.sessionId !== prevSessionId, "status emitted after new_session");
 		await c.request("agent.command", { agentId: agent.agentId, command: { type: "new_session" } });
 		const afterNew = await newSessionWait;
 		const sessionIdAfterNewCmd = (afterNew.agent as AgentInfo).sessionId;
 		expect(sessionIdAfterNewCmd).not.toBe(prevSessionId);
 
 		// Built-in `/new` slash command via prompt also creates a fresh session and emits status
-		const slashNewWait = c.inbox.next(
-			(m) =>
-				m.type === "agent.status" &&
-				(m.agent as AgentInfo).agentId === agent.agentId &&
-				(m.agent as AgentInfo).sessionId !== sessionIdAfterNewCmd,
-			5_000,
-			"status emitted after /new slash command",
-		);
+		const slashNewWait = nextStatus(c, agent.agentId, (a) => a.sessionId !== sessionIdAfterNewCmd, "status emitted after /new slash command");
 		const slashNewReply = await c.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
 			agentId: agent.agentId,
 			command: { type: "prompt", message: "/new" },
@@ -845,9 +696,8 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 	});
 
 	it("real agent-host emits entry_appended for user & assistant messages before agent_end and switches hibernated model/thinking without hydrating", async () => {
-		const realWorker = join(ROOT, "src", "agent-host.ts");
 		const env = createEnv({
-			workerPath: realWorker,
+			workerPath: REAL_WORKER,
 			skipAgentModules: true,
 			injectFauxProvider: true,
 			idleHibernateMs: 350,
@@ -971,9 +821,8 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 	}, 30_000);
 
 	it("real agent-host spawns without startup timeout in projects with .agents/skills and defers trust confirmation to first prompt", async () => {
-		const realWorker = join(ROOT, "src", "agent-host.ts");
 		const env = createEnv({
-			workerPath: realWorker,
+			workerPath: REAL_WORKER,
 			skipAgentModules: true,
 			injectFauxProvider: true,
 		});
@@ -1075,14 +924,10 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		expect(readSessionNameFromFile(file)).toBe("Refined Title");
 
 		// Explicit empty session_info clears the title, matching Pi SessionManager.getSessionName().
-		writeFileSync(
-			file,
-			[
-				JSON.stringify({ type: "session_info", id: "e1", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", name: "First title" }),
-				JSON.stringify({ type: "session_info", id: "e2", parentId: "e1", timestamp: "2026-01-01T00:00:02.000Z", name: "" }),
-			].join("\n") + "\n",
-			"utf8",
-		);
+		writeJsonl(file, [
+			{ type: "session_info", id: "e1", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", name: "First title" },
+			{ type: "session_info", id: "e2", parentId: "e1", timestamp: "2026-01-01T00:00:02.000Z", name: "" },
+		]);
 		expect(readSessionNameFromFile(file)).toBeUndefined();
 		home.cleanup();
 	});
@@ -1091,55 +936,24 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		const env = createEnv({
 			beforeDaemon(home, workspace) {
 				const agentSessionFile = join(home.agentSessions, "sess_agent_bf.jsonl");
-				writeFileSync(
-					agentSessionFile,
-					[
-						JSON.stringify({ type: "session", version: 3, id: "sess_agent_bf", timestamp: "2026-01-01T00:00:00.000Z", cwd: workspace.dir }),
-						JSON.stringify({ type: "session_info", id: "e1", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", name: "Fix agent-host title sync" }),
-					].join("\n") + "\n",
-					"utf8",
-				);
+				writeJsonl(agentSessionFile, [
+					{ type: "session", version: 3, id: "sess_agent_bf", timestamp: "2026-01-01T00:00:00.000Z", cwd: workspace.dir },
+					{ type: "session_info", id: "e1", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", name: "Fix agent-host title sync" },
+				]);
 				const convDir = join(home.conversationsDir, "sess_conv_bf");
 				mkdirSync(convDir, { recursive: true });
 				const convSessionFile = join(convDir, "sess_conv_bf.jsonl");
-				writeFileSync(
-					convSessionFile,
-					[
-						JSON.stringify({ type: "session", version: 3, id: "sess_conv_bf", timestamp: "2026-01-01T00:00:00.000Z", cwd: convDir }),
-						JSON.stringify({
-							type: "session_info",
-							id: "e1",
-							parentId: null,
-							timestamp: "2026-01-01T00:00:01.000Z",
-							name: "Critique infrastructure benchmark methodology",
-						}),
-					].join("\n") + "\n",
-					"utf8",
-				);
+				writeJsonl(convSessionFile, [
+					{ type: "session", version: 3, id: "sess_conv_bf", timestamp: "2026-01-01T00:00:00.000Z", cwd: convDir },
+					{ type: "session_info", id: "e1", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", name: "Critique infrastructure benchmark methodology" },
+				]);
 
+				const baseRec = { archived: false, pinned: false, generation: 1, leafId: "e1", createdAt: 1000, runState: "hibernated" };
 				writeFileSync(
 					home.agents,
 					JSON.stringify({
 						version: 1,
-						agents: [
-							{
-								agentId: "a1111111111111111",
-								sessionId: "sess_agent_bf",
-								rootSessionId: "sess_agent_bf",
-								sessionIds: ["sess_agent_bf"],
-								kind: "agent",
-								cwd: workspace.dir,
-								realCwd: workspace.dir,
-								archived: false,
-								pinned: false,
-								generation: 1,
-								leafId: "e1",
-								sessionFile: agentSessionFile,
-								createdAt: 1000,
-								updatedAt: 2000,
-								runState: "hibernated",
-							},
-						],
+						agents: [{ ...baseRec, agentId: "a1111111111111111", sessionId: "sess_agent_bf", rootSessionId: "sess_agent_bf", sessionIds: ["sess_agent_bf"], kind: "agent", cwd: workspace.dir, realCwd: workspace.dir, sessionFile: agentSessionFile, updatedAt: 2000 }],
 					}),
 					"utf8",
 				);
@@ -1147,25 +961,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 					home.conversations,
 					JSON.stringify({
 						version: 1,
-						conversations: [
-							{
-								agentId: "a2222222222222222",
-								sessionId: "sess_conv_bf",
-								rootSessionId: "sess_conv_bf",
-								sessionIds: ["sess_conv_bf"],
-								kind: "conversation",
-								cwd: convDir,
-								realCwd: convDir,
-								archived: false,
-								pinned: false,
-								generation: 1,
-								leafId: "e1",
-								sessionFile: convSessionFile,
-								createdAt: 1000,
-								updatedAt: 3000,
-								runState: "hibernated",
-							},
-						],
+						conversations: [{ ...baseRec, agentId: "a2222222222222222", sessionId: "sess_conv_bf", rootSessionId: "sess_conv_bf", sessionIds: ["sess_conv_bf"], kind: "conversation", cwd: convDir, realCwd: convDir, sessionFile: convSessionFile, updatedAt: 3000 }],
 					}),
 					"utf8",
 				);
@@ -1189,9 +985,8 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 	});
 
 	it("propagates live model-summarized session_info names from real agent-host + session-name to AgentInfo, catalog, and wake cycles without duplicate session_info", async () => {
-		const realWorker = join(ROOT, "src", "agent-host.ts");
 		const env = createEnv({
-			workerPath: realWorker,
+			workerPath: REAL_WORKER,
 			skipAgentModules: false,
 			injectFauxProvider: true,
 			idleHibernateMs: 2_500,
@@ -1260,9 +1055,8 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 	}, 35_000);
 
 	it("restores persisted swarm mode on hibernated attach at 0 live workers and emits live swarm_board updates across /swarm board clear and hibernation", async () => {
-		const realWorker = join(ROOT, "src", "agent-host.ts");
 		const env = createEnv({
-			workerPath: realWorker,
+			workerPath: REAL_WORKER,
 			skipAgentModules: false,
 			injectFauxProvider: true,
 			idleHibernateMs: 2_500,
@@ -1271,8 +1065,6 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 				mkdirSync(sessDir, { recursive: true });
 				const activeFile = join(sessDir, "swarm-active.jsonl");
 				const disabledFile = join(sessDir, "swarm-off.jsonl");
-				const writeJsonl = (file: string, lines: unknown[]) =>
-					writeFileSync(file, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`, "utf8");
 
 				writeJsonl(activeFile, [
 					{ type: "session", version: 3, id: "sess_swarm_active", timestamp: "2026-12-08T00:00:00.000Z", cwd: workspace.dir },
@@ -1321,47 +1113,14 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 					{ type: "custom", id: "o2", parentId: "o1", timestamp: "2026-12-08T00:00:02.000Z", customType: "swarm", data: { active: false } },
 				]);
 
+				const baseSwarmRec = { kind: "agent", cwd: workspace.dir, realCwd: workspace.dir, archived: false, pinned: false, generation: 1, createdAt: 1000, updatedAt: 3000, runState: "hibernated" };
 				writeFileSync(
 					home.agents,
 					JSON.stringify({
 						version: 1,
 						agents: [
-							{
-								agentId: "a3333333333333333",
-								sessionId: "sess_swarm_active",
-								rootSessionId: "sess_swarm_active",
-								sessionIds: ["sess_swarm_active"],
-								kind: "agent",
-								name: "Swarm active session",
-								cwd: workspace.dir,
-								realCwd: workspace.dir,
-								archived: false,
-								pinned: false,
-								generation: 1,
-								leafId: "e3",
-								sessionFile: activeFile,
-								createdAt: 1000,
-								updatedAt: 3000,
-								runState: "hibernated",
-							},
-							{
-								agentId: "a4444444444444444",
-								sessionId: "sess_swarm_off",
-								rootSessionId: "sess_swarm_off",
-								sessionIds: ["sess_swarm_off"],
-								kind: "agent",
-								name: "Swarm disabled session",
-								cwd: workspace.dir,
-								realCwd: workspace.dir,
-								archived: false,
-								pinned: false,
-								generation: 1,
-								leafId: "o2",
-								sessionFile: disabledFile,
-								createdAt: 1000,
-								updatedAt: 3000,
-								runState: "hibernated",
-							},
+							{ ...baseSwarmRec, agentId: "a3333333333333333", sessionId: "sess_swarm_active", rootSessionId: "sess_swarm_active", sessionIds: ["sess_swarm_active"], name: "Swarm active session", leafId: "e3", sessionFile: activeFile },
+							{ ...baseSwarmRec, agentId: "a4444444444444444", sessionId: "sess_swarm_off", rootSessionId: "sess_swarm_off", sessionIds: ["sess_swarm_off"], name: "Swarm disabled session", leafId: "o2", sessionFile: disabledFile },
 						],
 					}),
 					"utf8",

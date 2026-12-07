@@ -137,21 +137,31 @@ export class Link {
 
 	/** Forces an immediate allowlist reload + channel eviction for removed clients (called on `clients.remove`). */
 	syncAllowlistNow(removedFingerprint?: string): void {
-		if (removedFingerprint) {
-			this.#daemon.onClientRevoked(removedFingerprint, "clients.remove");
-		}
+		if (removedFingerprint) this.#daemon.onClientRevoked(removedFingerprint, "clients.remove");
 		this.#allowlist.reload();
+		this.#reconcileOpenChannels();
+	}
+
+	#reconcileOpenChannels(): void {
 		for (const channel of [...this.#channels.values()]) {
-			if (channel.phase === "open") {
-				const fp = channel.clientFingerprint!;
-				if (!this.#allowlist.has(fp)) {
-					this.#daemon.onClientRevoked(fp, "client_removed");
-					this.closeChannel(channel, "client_removed");
-				} else {
-					channel.role = this.#allowlist.roleOf(fp);
-				}
+			if (channel.phase !== "open") continue;
+			const fp = channel.clientFingerprint!;
+			if (!this.#allowlist.has(fp)) {
+				this.#daemon.onClientRevoked(fp, "client_removed");
+				this.closeChannel(channel, "client_removed");
+			} else {
+				channel.role = this.#allowlist.roleOf(fp);
 			}
 		}
+	}
+
+	#drainDeletes(rawList: unknown): void {
+		if (!Array.isArray(rawList)) return;
+		const ids = rawList.filter((s): s is string => typeof s === "string" && s.length > 0);
+		if (ids.length === 0) return;
+		void this.#daemon.agents.drainPendingDeletes(ids).then(() => {
+			this.sendRaw({ type: "pending_deletes_ack", sessionIds: ids });
+		});
 	}
 
 	#setState(patch: Omit<LinkState, "since" | "channels">): void {
@@ -353,16 +363,7 @@ export class Link {
 		if (raw && typeof raw === "object" && !Array.isArray(raw)) {
 			const rec = raw as Record<string, unknown>;
 			if (rec.type === "pending_deletes" || rec.type === "pending_node_deletes") {
-				const list = Array.isArray(rec.sessionIds)
-					? rec.sessionIds.filter((s): s is string => typeof s === "string" && s.length > 0)
-					: Array.isArray(rec.sessions)
-						? rec.sessions.filter((s): s is string => typeof s === "string" && s.length > 0)
-						: [];
-				if (list.length > 0) {
-					void this.#daemon.agents.drainPendingDeletes(list).then(() => {
-						this.sendRaw({ type: "pending_deletes_ack", sessionIds: list });
-					});
-				}
+				this.#drainDeletes(Array.isArray(rec.sessionIds) ? rec.sessionIds : rec.sessions);
 				return;
 			}
 			if (rec.type === "settings_sync" && rec.scope === "magpie") {
@@ -386,15 +387,7 @@ export class Link {
 				this.#log(`server link: online as node ${frame.node} (${frame.nodeName})`);
 				this.#setState({ state: "online", url: this.state.url, node: frame.node, nodeName: frame.nodeName });
 				// Also drain any inline `pendingDeletes` carried on `welcome`
-				const rawPending = (raw as { pendingDeletes?: unknown })?.pendingDeletes;
-				if (Array.isArray(rawPending)) {
-					const ids = rawPending.filter((s): s is string => typeof s === "string" && s.length > 0);
-					if (ids.length > 0) {
-						void this.#daemon.agents.drainPendingDeletes(ids).then(() => {
-							this.sendRaw({ type: "pending_deletes_ack", sessionIds: ids });
-						});
-					}
-				}
+				this.#drainDeletes((raw as { pendingDeletes?: unknown })?.pendingDeletes);
 				return;
 			}
 			case "ping":
@@ -501,18 +494,7 @@ export class Link {
 
 	/** Removing a key closes that key's open channels at once and trips the 0 s RTC/Browser revocation fence. */
 	#checkAllowlist(): void {
-		if (!this.#reloadAllowlist()) return;
-		for (const channel of [...this.#channels.values()]) {
-			if (channel.phase === "open") {
-				const fp = channel.clientFingerprint!;
-				if (!this.#allowlist.has(fp)) {
-					this.#daemon.onClientRevoked(fp, "client_removed");
-					this.closeChannel(channel, "client_removed");
-				} else {
-					channel.role = this.#allowlist.roleOf(fp);
-				}
-			}
-		}
+		if (this.#reloadAllowlist()) this.#reconcileOpenChannels();
 	}
 
 	/** Ends a channel from this side and tells the server. */

@@ -1,10 +1,8 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import type { NodeEvent } from "@pika/protocol/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NodeError } from "../src/errors.ts";
-import { ensureDirs, paths as makePaths, type Paths } from "../src/paths.ts";
+import { ensureDirs, type Paths } from "../src/paths.ts";
 import {
 	DESKTOP_LEASE_DRAIN_MS,
 	type DesktopLeaseRecord,
@@ -12,10 +10,10 @@ import {
 	type RtcHelperTransport,
 	type RtcKeysReleasedEvent,
 	RtcManager,
-	type RtcPeer,
 	TRANSIENT_RESUME_WINDOW_MS,
 } from "../src/rtc.ts";
 import type { Config } from "../src/store.ts";
+import { makeMockEventPeer, tempHome } from "./support.ts";
 
 class MockHelperTransport implements RtcHelperTransport {
 	readonly pid: number;
@@ -71,28 +69,29 @@ class MockHelperTransport implements RtcHelperTransport {
 	kill(signal: NodeJS.Signals = "SIGTERM"): void {
 		this.killedWith = signal;
 	}
+
+	get msgListenerCount(): number {
+		return this.#msgListeners.size;
+	}
+
+	get exitListenerCount(): number {
+		return this.#exitListeners.size;
+	}
 }
 
-interface MockRtcPeer extends RtcPeer {
-	closed: boolean;
-	readonly events: NodeEvent[];
-}
+const makePeer = (overrides: Parameters<typeof makeMockEventPeer>[0] = {}) =>
+	makeMockEventPeer({ name: "peer-admin", clientLabel: "macbook", ...overrides });
 
-function makePeer(overrides: Partial<RtcPeer> = {}): MockRtcPeer {
-	const events: NodeEvent[] = [];
-	return {
-		name: overrides.name ?? "peer-admin",
-		closed: overrides.closed ?? false,
-		channelId: overrides.channelId ?? "ch-1",
-		clientFingerprint: overrides.clientFingerprint ?? "a".repeat(64),
-		clientLabel: overrides.clientLabel ?? "macbook",
-		role: overrides.role ?? "admin",
-		events,
-		send(message: NodeEvent) {
-			events.push(message);
-		},
-	};
-}
+const makeBrowserFrame = (frameSeq: number) => ({
+	type: "browser.frame" as const,
+	agentId: "ag-1",
+	frameSeq,
+	mimeType: "image/jpeg" as const,
+	data: "AAAA",
+	width: 100,
+	height: 100,
+	timestamp: Date.now(),
+});
 
 const VALID_COLON_FP = Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, "0").toUpperCase()).join(":");
 const VALID_HEX_FP = Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, "0")).join("");
@@ -111,31 +110,37 @@ function makeSdp(fingerprints: string[]): string {
 }
 
 describe("RtcManager", () => {
-	let home: string;
-	let nodePaths: Paths;
+	let home: Paths & { cleanup: () => void };
+	const managers: RtcManager[] = [];
+
+	const makeManager = (overrides: Partial<ConstructorParameters<typeof RtcManager>[0]> = {}) => {
+		const m = new RtcManager({
+			paths: home,
+			config: () => ({ version: 1, desktop: "control" }),
+			lastHubPongAt: () => Date.now(),
+			...overrides,
+		});
+		managers.push(m);
+		return m;
+	};
 
 	beforeEach(() => {
-		home = mkdtempSync(join(tmpdir(), "pika-rtc-test-"));
-		nodePaths = makePaths(home);
-		ensureDirs(nodePaths);
+		home = tempHome();
+		ensureDirs(home);
 	});
 
 	afterEach(() => {
+		while (managers.length > 0) managers.pop()!.dispose();
 		vi.useRealTimers();
-		rmSync(home, { recursive: true, force: true });
+		home.cleanup();
 	});
 
 	it("rejects desktop when desktop policy is default off and spawns 0 helpers while idle", () => {
 		let spawnCount = 0;
 		const config: Config = { version: 1 };
-		const manager = new RtcManager({
-			paths: nodePaths,
+		const manager = makeManager({
 			config: () => config,
-			lastHubPongAt: () => Date.now(),
-			spawnHelper: () => {
-				spawnCount++;
-				return new MockHelperTransport(5000 + spawnCount);
-			},
+			spawnHelper: () => new MockHelperTransport(5000 + ++spawnCount),
 		});
 
 		expect(spawnCount).toBe(0);
@@ -160,17 +165,13 @@ describe("RtcManager", () => {
 		manager.close(admin, opened.rtcId);
 		expect(manager.stats().activeCount).toBe(0);
 		expect(manager.stats().helperPid).toBeUndefined();
-
-		manager.dispose();
 	});
 
 	it("forbids member role from interactive desktop control and forbids interactive when desktop=view", async () => {
 		const helper = new MockHelperTransport();
 		let desktopPolicy: Config["desktop"] = "control";
-		const manager = new RtcManager({
-			paths: nodePaths,
+		const manager = makeManager({
 			config: () => ({ version: 1, desktop: desktopPolicy }),
-			lastHubPongAt: () => Date.now(),
 			spawnHelper: () => helper,
 		});
 
@@ -188,22 +189,18 @@ describe("RtcManager", () => {
 		// Member can open desktop in view_only mode, but rtc.control(interactive) returns forbidden
 		const memberSession = manager.open(member, { targets: [{ kind: "desktop" }] });
 		await expect(manager.control(member, { rtcId: memberSession.rtcId, mode: "interactive" })).rejects.toMatchObject({ code: "forbidden" });
-		expect(existsSync(join(nodePaths.leasesDir, "desktop.json"))).toBe(false);
+		expect(existsSync(join(home.leasesDir, "desktop.json"))).toBe(false);
 
 		// When desktop="view", even admin gets forbidden on interactive control
 		desktopPolicy = "view";
 		const adminSession = manager.open(admin, { targets: [{ kind: "desktop" }] });
 		await expect(manager.control(admin, { rtcId: adminSession.rtcId, mode: "interactive" })).rejects.toMatchObject({ code: "forbidden" });
-
-		manager.dispose();
 	});
 
 	it("strictly enforces single-fingerprint sha-256 DTLS SDP verification on inbound and outbound SDPs", () => {
 		const helpers: MockHelperTransport[] = [];
-		const manager = new RtcManager({
-			paths: nodePaths,
+		const manager = makeManager({
 			config: () => ({ version: 1 }),
-			lastHubPongAt: () => Date.now(),
 			spawnHelper: () => {
 				const h = new MockHelperTransport(6000 + helpers.length);
 				helpers.push(h);
@@ -253,8 +250,6 @@ describe("RtcManager", () => {
 		});
 		expect(peer.events.some((e) => e.type === "rtc.answer")).toBe(false);
 		expect(manager.stats().activeCount).toBe(0);
-
-		manager.dispose();
 	});
 
 	it("enforces 0 s revocation fence on clients.remove, 4401 hub revocation, and Plane 1 disconnect with keys_released", async () => {
@@ -263,10 +258,7 @@ describe("RtcManager", () => {
 		const keysReleased: RtcKeysReleasedEvent[] = [];
 		const leaseUpdates: Array<DesktopLeaseRecord | undefined> = [];
 
-		const manager = new RtcManager({
-			paths: nodePaths,
-			config: () => ({ version: 1, desktop: "control" }),
-			lastHubPongAt: () => Date.now(),
+		const manager = makeManager({
 			onDesktopLeaseChanged: (lease) => leaseUpdates.push(lease),
 			onKeysReleased: (ev) => keysReleased.push(ev),
 			spawnHelper: () => helper,
@@ -275,11 +267,11 @@ describe("RtcManager", () => {
 		const admin = makePeer({ name: "admin", channelId: "ch-1", clientFingerprint: "a".repeat(64), role: "admin" });
 		const opened = manager.open(admin, { targets: [{ kind: "desktop" }, { kind: "terminal" }] });
 		await manager.control(admin, { rtcId: opened.rtcId, mode: "interactive" });
-		expect(existsSync(join(nodePaths.leasesDir, "desktop.json"))).toBe(true);
+		expect(existsSync(join(home.leasesDir, "desktop.json"))).toBe(true);
 
 		// Trigger clients.remove -> 0 s suspend + close + lease release + keys_released
 		manager.onClientRemoved("a".repeat(64));
-		expect(existsSync(join(nodePaths.leasesDir, "desktop.json"))).toBe(false);
+		expect(existsSync(join(home.leasesDir, "desktop.json"))).toBe(false);
 		expect(manager.getActiveDesktopLease()).toBeUndefined();
 		expect(manager.stats().activeCount).toBe(0);
 		expect(helper.sent.some((m) => m.type === "session.suspend" && m.reason === "revoked")).toBe(true);
@@ -294,23 +286,17 @@ describe("RtcManager", () => {
 		// Trigger 4401 hub revocation -> immediately kills all active sessions
 		const helper2 = new MockHelperTransport(7002);
 		helper2.autoEmitKeysReleasedOnSuspend = true;
-		const manager2 = new RtcManager({
-			paths: nodePaths,
-			config: () => ({ version: 1, desktop: "control" }),
-			lastHubPongAt: () => Date.now(),
+		const manager2 = makeManager({
 			onKeysReleased: (ev) => keysReleased.push(ev),
 			spawnHelper: () => helper2,
 		});
 		const s2 = manager2.open(admin, { targets: [{ kind: "desktop" }] });
 		await manager2.control(admin, { rtcId: s2.rtcId, mode: "interactive" });
 		manager2.onHubRevoked();
-		expect(existsSync(join(nodePaths.leasesDir, "desktop.json"))).toBe(false);
+		expect(existsSync(join(home.leasesDir, "desktop.json"))).toBe(false);
 		expect(manager2.stats().activeCount).toBe(0);
 		expect(helper2.sent.some((m) => m.type === "session.suspend" && m.reason === "revoked")).toBe(true);
 		expect(keysReleased).toHaveLength(2);
-
-		manager.dispose();
-		manager2.dispose();
 	});
 
 	it("handles transient Plane 1 disconnect: suspends at 0 s, resumes <= 30 s only for same fingerprint, closes > 30 s", async () => {
@@ -318,10 +304,7 @@ describe("RtcManager", () => {
 		const helper = new MockHelperTransport();
 		helper.autoEmitKeysReleasedOnSuspend = true;
 		const termChunks: Buffer[] = [];
-		const manager = new RtcManager({
-			paths: nodePaths,
-			config: () => ({ version: 1, desktop: "control" }),
-			lastHubPongAt: () => Date.now(),
+		const manager = makeManager({
 			onTerminalDataChannel: (_peer, _rtcId, data) => termChunks.push(data),
 			spawnHelper: () => helper,
 		});
@@ -334,21 +317,10 @@ describe("RtcManager", () => {
 
 		// Plane 1 disconnects -> immediate 0 s suspension, lease released, data channels halted
 		manager.onPlane1Disconnect("ch-1");
-		expect(existsSync(join(nodePaths.leasesDir, "desktop.json"))).toBe(false);
+		expect(existsSync(join(home.leasesDir, "desktop.json"))).toBe(false);
 		expect(helper.sent.some((m) => m.type === "session.suspend" && m.reason === "plane1_disconnect")).toBe(true);
 		expect(manager.sendChannelData(opened.rtcId, "pika-term/1", "ls\n")).toBe(false);
-		expect(
-			manager.sendBrowserFrameToPeer(peer1, {
-				type: "browser.frame",
-				agentId: "ag-1",
-				frameSeq: 1,
-				mimeType: "image/jpeg",
-				data: "AAAA",
-				width: 100,
-				height: 100,
-				timestamp: Date.now(),
-			}),
-		).toBe(false);
+		expect(manager.sendBrowserFrameToPeer(peer1, makeBrowserFrame(1))).toBe(false);
 		// Inbound channel.data from helper while suspended is dropped
 		helper.emit({
 			type: "channel.data",
@@ -371,18 +343,7 @@ describe("RtcManager", () => {
 
 		// Data channels work again on rebound channel
 		expect(manager.sendChannelData(opened.rtcId, "pika-term/1", "echo ok\n")).toBe(true);
-		expect(
-			manager.sendBrowserFrameToPeer(peer1Reconnected, {
-				type: "browser.frame",
-				agentId: "ag-1",
-				frameSeq: 2,
-				mimeType: "image/jpeg",
-				data: "AAAA",
-				width: 100,
-				height: 100,
-				timestamp: Date.now(),
-			}),
-		).toBe(true);
+		expect(manager.sendBrowserFrameToPeer(peer1Reconnected, makeBrowserFrame(2))).toBe(true);
 		helper.emit({
 			type: "channel.data",
 			rtcId: opened.rtcId,
@@ -397,17 +358,13 @@ describe("RtcManager", () => {
 		vi.advanceTimersByTime(TRANSIENT_RESUME_WINDOW_MS + 1);
 		expect(manager.stats().activeCount).toBe(0);
 		expect(manager.onPlane1Reconnect(makePeer({ channelId: "ch-3", clientFingerprint: "a".repeat(64) }))).toEqual([]);
-
-		manager.dispose();
 	});
 
 	it("rejects open and suspends active sessions when lastHubPongAt exceeds 60 s", async () => {
 		vi.useFakeTimers();
 		let lastPong = Date.now();
 		const helper = new MockHelperTransport();
-		const manager = new RtcManager({
-			paths: nodePaths,
-			config: () => ({ version: 1, desktop: "control" }),
+		const manager = makeManager({
 			lastHubPongAt: () => lastPong,
 			spawnHelper: () => helper,
 		});
@@ -415,7 +372,7 @@ describe("RtcManager", () => {
 		const admin = makePeer({ role: "admin" });
 		const opened = manager.open(admin, { targets: [{ kind: "desktop" }] });
 		await manager.control(admin, { rtcId: opened.rtcId, mode: "interactive" });
-		expect(existsSync(join(nodePaths.leasesDir, "desktop.json"))).toBe(true);
+		expect(existsSync(join(home.leasesDir, "desktop.json"))).toBe(true);
 
 		// Advance past 60 s without hub pong
 		vi.advanceTimersByTime(MAX_HUB_PONG_AGE_MS + 1_000);
@@ -423,12 +380,11 @@ describe("RtcManager", () => {
 
 		const suspended = manager.checkHubPongStaleness();
 		expect(suspended).toBe(1);
-		expect(existsSync(join(nodePaths.leasesDir, "desktop.json"))).toBe(false);
+		expect(existsSync(join(home.leasesDir, "desktop.json"))).toBe(false);
 		expect(helper.sent.some((m) => m.type === "session.suspend" && m.reason === "auth_stale")).toBe(true);
 		expect(admin.events.some((e) => e.type === "rtc.state" && e.state === "suspended" && e.reason === "auth_stale")).toBe(true);
 
 		lastPong = Date.now();
-		manager.dispose();
 	});
 
 	it("enforces Human Input Lease desktop.json drain-then-fence, blocks agent-desktop screenshot & headed:false set-value, and tracks rtc_p2p/turn bytes", async () => {
@@ -437,10 +393,7 @@ describe("RtcManager", () => {
 		let drainTimeoutSeen: number | undefined;
 		const leaseUpdates: Array<DesktopLeaseRecord | undefined> = [];
 
-		const manager = new RtcManager({
-			paths: nodePaths,
-			config: () => ({ version: 1, desktop: "control" }),
-			lastHubPongAt: () => Date.now(),
+		const manager = makeManager({
 			onDesktopLeaseChanged: (lease) => leaseUpdates.push(lease),
 			drainAgentDesktopCalls: async (timeoutMs) => {
 				drainTimeoutSeen = timeoutMs;
@@ -458,7 +411,7 @@ describe("RtcManager", () => {
 		const controlPromise = manager.control(admin, { rtcId: opened.rtcId, mode: "interactive" });
 		expect(drainTimeoutSeen).toBe(DESKTOP_LEASE_DRAIN_MS);
 
-		const leaseFile = join(nodePaths.leasesDir, "desktop.json");
+		const leaseFile = join(home.leasesDir, "desktop.json");
 		expect(existsSync(leaseFile)).toBe(true);
 		expect(statSync(leaseFile).mode & 0o777).toBe(0o600);
 		expect(JSON.parse(readFileSync(leaseFile, "utf8"))).toMatchObject({
@@ -477,7 +430,7 @@ describe("RtcManager", () => {
 			HUMAN_TAKEOVER_PAUSED_MESSAGE: string;
 			default: (pi: unknown) => void;
 		};
-		expect(await agentDesktopMod.isHumanDesktopLeaseActive({ nodeHome: home, nowMs: Date.now() })).toBe(true);
+		expect(await agentDesktopMod.isHumanDesktopLeaseActive({ nodeHome: home.home, nowMs: Date.now() })).toBe(true);
 
 		let registeredTool:
 			| {
@@ -500,14 +453,14 @@ describe("RtcManager", () => {
 		});
 
 		const prevNodeHome = process.env.PIKA_NODE_HOME;
-		process.env.PIKA_NODE_HOME = home;
+		process.env.PIKA_NODE_HOME = home.home;
 		try {
 			for (const call of [
 				{ argv: ["screenshot"], headed: false },
 				{ argv: ["set-value", "@s1:e3", "secret-2fa"], headed: false },
 			]) {
 				const res = await registeredTool!.execute("tc-d", call, undefined, undefined, {
-					cwd: home,
+					cwd: home.home,
 					sessionManager: { getSessionId: () => "sess-desk" },
 				});
 				expect(res.details.status).toBe("paused");
@@ -556,7 +509,7 @@ describe("RtcManager", () => {
 		// Release back to view_only -> desktop.json removed
 		await manager.control(admin, { rtcId: opened.rtcId, mode: "view_only" });
 		expect(existsSync(leaseFile)).toBe(false);
-		expect(await agentDesktopMod.isHumanDesktopLeaseActive({ nodeHome: home, nowMs: Date.now() })).toBe(false);
+		expect(await agentDesktopMod.isHumanDesktopLeaseActive({ nodeHome: home.home, nowMs: Date.now() })).toBe(false);
 		expect(
 			helper.sent.some(
 				(m) => m.type === "desktop.control" && m.rtcId === opened.rtcId && m.mode === "view_only" && m.leaseActive === false,
@@ -577,68 +530,38 @@ describe("RtcManager", () => {
 			p2pBytes: 200_000,
 			turnBytes: 8_192,
 		});
-
-		manager.dispose();
 	});
 
 	it("receives async desktop.keys_released during helper teardown until helper exits", async () => {
-		// Async helper that emits desktop.keys_released on a subsequent tick after shutdown (like real stdio)
-		const sent: Record<string, unknown>[] = [];
-		const msgListeners = new Set<(msg: Record<string, unknown>) => void>();
-		const exitListeners = new Set<(code: number | null, signal: string | null) => void>();
-		const asyncHelper: RtcHelperTransport = {
-			pid: 5151,
-			send(msg) {
-				sent.push(msg);
-			},
-			onMessage(listener) {
-				msgListeners.add(listener);
-				return () => msgListeners.delete(listener);
-			},
-			onExit(listener) {
-				exitListeners.add(listener);
-				return () => exitListeners.delete(listener);
-			},
-			kill() {},
-		};
-
-		const keysReleased: Array<{ rtcId: string; reason: string; keys: string[]; buttons: string[] }> = [];
-		const manager = new RtcManager({
-			paths: nodePaths,
-			config: () => ({ version: 1, desktop: "control" }),
-			lastHubPongAt: () => Date.now(),
+		const asyncHelper = new MockHelperTransport(5151);
+		const keysReleased: RtcKeysReleasedEvent[] = [];
+		const manager = makeManager({
 			spawnHelper: () => asyncHelper,
 			onKeysReleased: (ev) => keysReleased.push(ev),
 		});
 
 		const admin = makePeer({ name: "admin-1", channelId: "ch-async-1", clientFingerprint: "f".repeat(64), role: "admin" });
-		const opened = await manager.open(admin, { targets: [{ kind: "desktop" }] });
+		const opened = manager.open(admin, { targets: [{ kind: "desktop" }] });
 		await manager.control(admin, { rtcId: opened.rtcId, mode: "interactive" });
 
 		// Revoke fingerprint -> hits 0 active sessions and sends shutdown to helper
 		manager.onClientRemoved(admin.clientFingerprint);
-		expect(sent.some((m) => m.type === "shutdown")).toBe(true);
+		expect(asyncHelper.sent.some((m) => m.type === "shutdown")).toBe(true);
 		expect(keysReleased).toHaveLength(0);
 
 		// Helper asynchronously flushes desktop.keys_released over stdout BEFORE exiting
-		for (const listener of [...msgListeners]) {
-			listener({
-				type: "desktop.keys_released",
-				rtcId: opened.rtcId,
-				reason: "revoked",
-				keys: ["Shift"],
-				buttons: ["left"],
-			});
-		}
+		asyncHelper.emit({
+			type: "desktop.keys_released",
+			rtcId: opened.rtcId,
+			reason: "revoked",
+			keys: ["Shift"],
+			buttons: ["left"],
+		});
 		expect(keysReleased).toEqual([{ rtcId: opened.rtcId, reason: "revoked", keys: ["Shift"], buttons: ["left"] }]);
 
 		// Once helper exits, teardown listener is unsubscribed cleanly
-		for (const listener of [...exitListeners]) {
-			listener(0, null);
-		}
-		expect(msgListeners.size).toBe(0);
-		expect(exitListeners.size).toBe(0);
-
-		manager.dispose();
+		asyncHelper.emitExit(0, null);
+		expect(asyncHelper.msgListenerCount).toBe(0);
+		expect(asyncHelper.exitListenerCount).toBe(0);
 	});
 });

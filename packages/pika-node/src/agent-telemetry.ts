@@ -15,6 +15,7 @@ import {
 	type AgentUsageTelemetry,
 	type ServiceTier,
 } from "@pika/protocol/protocol";
+import { detectBranchModelAndContext } from "./session-jsonl.ts";
 
 export const MAX_SPARKLINE_SAMPLES = 12;
 export const MAX_TELEMETRY_TURNS = 16;
@@ -413,16 +414,144 @@ function measureContentTokens(content: unknown): { textTokens: number; imageToke
 	return { textTokens: bytes > 0 ? Math.round(bytes / 4) : 0, imageTokens };
 }
 
-function estimateMessageComposition(msg: unknown): SessionContextComposition {
-	const out: SessionContextComposition = {
-		systemPrompt: 0,
-		toolDefinitions: 0,
-		userMessages: 0,
-		assistantText: 0,
-		toolCalls: 0,
-		toolResults: 0,
-		thinking: 0,
+function emptyComposition(): SessionContextComposition {
+	return { systemPrompt: 0, toolDefinitions: 0, userMessages: 0, assistantText: 0, toolCalls: 0, toolResults: 0, thinking: 0 };
+}
+
+function sumComposition(c: SessionContextComposition): number {
+	return c.systemPrompt + c.toolDefinitions + c.userMessages + c.assistantText + c.toolCalls + c.toolResults + c.thinking;
+}
+
+function addMessageComposition(totals: SessionContextComposition, est: SessionContextComposition, includeSystem: boolean): void {
+	if (includeSystem) totals.systemPrompt += est.systemPrompt;
+	totals.userMessages += est.userMessages;
+	totals.assistantText += est.assistantText;
+	totals.toolCalls += est.toolCalls;
+	totals.toolResults += est.toolResults;
+	totals.thinking += est.thinking;
+}
+
+function splitGenerationDuration(
+	genMs: number,
+	thinkingTokens: number,
+	outputTokens: number,
+): { thinkingMs: number; outputMs: number } {
+	if (genMs <= 0) return { thinkingMs: 0, outputMs: 0 };
+	if (thinkingTokens > 0 && outputTokens > 0) {
+		const thinkingMs = Math.round(genMs * (thinkingTokens / Math.max(1, thinkingTokens + outputTokens)));
+		return { thinkingMs, outputMs: Math.max(0, genMs - thinkingMs) };
+	}
+	return thinkingTokens > 0 ? { thinkingMs: genMs, outputMs: 0 } : { thinkingMs: 0, outputMs: genMs };
+}
+
+function computeGuardedTps(totalGenTokens: number, genMs: number, wallMs?: number): number | undefined {
+	if (totalGenTokens <= 0 || genMs <= 0) return undefined;
+	let effectiveGenMs = genMs;
+	// Guard against buffered/non-streaming gateway responses where the entire body arrives in
+	// <100ms after a long TTFT (preventing 10,000+ tok/s finalization artifacts).
+	if (
+		effectiveGenMs < MIN_FINAL_GEN_MS &&
+		(totalGenTokens * 1000) / effectiveGenMs > BUFFERED_FLUSH_TPS_THRESHOLD &&
+		wallMs !== undefined &&
+		wallMs > effectiveGenMs
+	) {
+		effectiveGenMs = wallMs;
+	}
+	const tps = roundTps((totalGenTokens * 1000) / effectiveGenMs);
+	return tps > 0 ? tps : undefined;
+}
+
+function buildTurnTelemetry(params: {
+	id: string;
+	turnIndex: number;
+	ttftMs: number;
+	thinkingMs: number;
+	outputMs: number;
+	toolMs: number;
+	tokensPerSec?: number;
+	thinkingTokens?: number;
+	outputTokens?: number;
+	omitZeroTokenFields?: boolean;
+	toolCount: number;
+	toolNames: readonly string[];
+	costUsd?: number;
+}): AgentTurnTelemetry {
+	const ttftMs = Math.max(0, Math.round(params.ttftMs));
+	const thinkingMs = Math.max(0, Math.round(params.thinkingMs));
+	const outputMs = Math.max(0, Math.round(params.outputMs));
+	const toolMs = Math.max(0, Math.round(params.toolMs));
+	const detailParts: string[] = [`Turn #${params.turnIndex}`];
+	if (ttftMs > 0) detailParts.push(`TTFT ${fmtSeconds(ttftMs)}`);
+	if (thinkingMs > 0 || (params.thinkingTokens ?? 0) > 0) {
+		detailParts.push(
+			`Thinking ${fmtSeconds(thinkingMs)}${params.thinkingTokens ? ` (${fmtTokensShort(params.thinkingTokens)})` : ""}`,
+		);
+	}
+	if (outputMs > 0 || (params.outputTokens ?? 0) > 0) {
+		detailParts.push(
+			`Output ${fmtSeconds(outputMs)}${params.tokensPerSec ? ` (${params.tokensPerSec} tok/s)` : ""}`,
+		);
+	}
+	if (params.toolCount > 0 || toolMs > 0) {
+		const uniqueNames = [...new Set(params.toolNames)].slice(0, 2).join(" + ");
+		detailParts.push(`Tools ${fmtSeconds(toolMs)}${uniqueNames ? ` (${uniqueNames})` : ""}`);
+	}
+	if (params.costUsd !== undefined && params.costUsd > 0) {
+		detailParts.push(fmtCostShort(params.costUsd));
+	}
+	const includeThinking =
+		params.thinkingTokens !== undefined && (!params.omitZeroTokenFields || params.thinkingTokens > 0);
+	const includeOutput =
+		params.outputTokens !== undefined && (!params.omitZeroTokenFields || params.outputTokens > 0);
+	return {
+		id: params.id,
+		turnIndex: params.turnIndex,
+		ttftMs,
+		thinkingMs,
+		outputMs,
+		toolMs,
+		...(params.tokensPerSec !== undefined ? { tokensPerSec: roundTps(params.tokensPerSec) } : {}),
+		...(includeThinking ? { thinkingTokens: Math.max(0, Math.round(params.thinkingTokens!)) } : {}),
+		...(includeOutput ? { outputTokens: Math.max(0, Math.round(params.outputTokens!)) } : {}),
+		toolCount: params.toolCount,
+		...(params.costUsd !== undefined ? { costUsd: roundUsd(params.costUsd) } : {}),
+		detail: cleanText(detailParts.join("  "), MAX_TURN_DETAIL_CHARS),
 	};
+}
+
+function sumSectionBytes(sections: Record<string, unknown> | undefined): number {
+	if (!sections || typeof sections !== "object") return 0;
+	let bytes = 0;
+	for (const val of Object.values(sections)) {
+		if (typeof val === "string") bytes += utf8Length(val);
+	}
+	return bytes;
+}
+
+const emptyUsageState = () => ({
+	input: 0,
+	output: 0,
+	thinking: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 0,
+	costUsd: 0,
+	cacheSavedUsd: 0,
+	hasUsage: false,
+	hasCost: false,
+});
+
+const emptyLatestRequestUsage = () => ({
+	input: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	thinking: 0,
+	output: 0,
+	hasData: false,
+});
+
+function estimateMessageComposition(msg: unknown): SessionContextComposition {
+	const out = emptyComposition();
 	if (!msg || typeof msg !== "object") return out;
 	const rec = msg as {
 		role?: unknown;
@@ -435,15 +564,7 @@ function estimateMessageComposition(msg: unknown): SessionContextComposition {
 	const role = typeof rec.role === "string" ? rec.role : "";
 
 	if (role === "system") {
-		const { textTokens } = measureContentTokens(rec.content);
-		out.systemPrompt += textTokens;
-		if (rec.sections && typeof rec.sections === "object") {
-			let secBytes = 0;
-			for (const val of Object.values(rec.sections)) {
-				if (typeof val === "string") secBytes += utf8Length(val);
-			}
-			out.systemPrompt += Math.round(secBytes / 4);
-		}
+		out.systemPrompt += measureContentTokens(rec.content).textTokens + Math.round(sumSectionBytes(rec.sections) / 4);
 		return out;
 	}
 
@@ -516,15 +637,7 @@ export function estimateSessionContextComposition(session: unknown): SessionCont
 		};
 	};
 
-	const totals: SessionContextComposition = {
-		systemPrompt: 0,
-		toolDefinitions: 0,
-		userMessages: 0,
-		assistantText: 0,
-		toolCalls: 0,
-		toolResults: 0,
-		thinking: 0,
-	};
+	const totals = emptyComposition();
 
 	// 1. System prompt
 	if (typeof s.systemPrompt === "string") {
@@ -578,24 +691,11 @@ export function estimateSessionContextComposition(session: unknown): SessionCont
 			} else {
 				est = estimateMessageComposition(msg);
 			}
-			if (!hadExplicitSystem) totals.systemPrompt += est.systemPrompt;
-			totals.userMessages += est.userMessages;
-			totals.assistantText += est.assistantText;
-			totals.toolCalls += est.toolCalls;
-			totals.toolResults += est.toolResults;
-			totals.thinking += est.thinking;
+			addMessageComposition(totals, est, !hadExplicitSystem);
 		}
 	}
 
-	const rawSum =
-		totals.systemPrompt +
-		totals.toolDefinitions +
-		totals.userMessages +
-		totals.assistantText +
-		totals.toolCalls +
-		totals.toolResults +
-		totals.thinking;
-	return rawSum > 0 ? totals : undefined;
+	return sumComposition(totals) > 0 ? totals : undefined;
 }
 
 const MODEL_CONTEXT_WINDOW_SUFFIX_RE = /@(\d+(?:\.\d+)?)([km])(?:\b|[^a-z0-9])/i;
@@ -619,15 +719,7 @@ export function inferContextWindowFromModelId(modelId?: string): number | undefi
 export function estimateBranchContextComposition(
 	entries: readonly unknown[],
 ): { composition?: SessionContextComposition; systemTokens: number } {
-	const totals: SessionContextComposition = {
-		systemPrompt: 0,
-		toolDefinitions: 0,
-		userMessages: 0,
-		assistantText: 0,
-		toolCalls: 0,
-		toolResults: 0,
-		thinking: 0,
-	};
+	const totals = emptyComposition();
 
 	let latestCompactionIdx = -1;
 	let latestCompactionFirstKeptId: string | undefined;
@@ -659,13 +751,8 @@ export function estimateBranchContextComposition(
 	}
 
 	if (latestSnapshot) {
-		if (latestSnapshot.sections && typeof latestSnapshot.sections === "object") {
-			let secBytes = 0;
-			for (const val of Object.values(latestSnapshot.sections)) {
-				if (typeof val === "string") secBytes += utf8Length(val);
-			}
-			if (secBytes > 0) totals.systemPrompt += Math.round(secBytes / 4);
-		}
+		const secBytes = sumSectionBytes(latestSnapshot.sections);
+		if (secBytes > 0) totals.systemPrompt += Math.round(secBytes / 4);
 		if (Array.isArray(latestSnapshot.tools) && latestSnapshot.tools.length > 0) {
 			totals.toolDefinitions += estimateToolListTokens(latestSnapshot.tools);
 		}
@@ -707,13 +794,7 @@ export function estimateBranchContextComposition(
 			continue;
 		}
 		if (entry.type === "message" && entry.message && typeof entry.message === "object") {
-			const est = estimateMessageComposition(entry.message);
-			if (!hadSnapshotSystem) totals.systemPrompt += est.systemPrompt;
-			totals.userMessages += est.userMessages;
-			totals.assistantText += est.assistantText;
-			totals.toolCalls += est.toolCalls;
-			totals.toolResults += est.toolResults;
-			totals.thinking += est.thinking;
+			addMessageComposition(totals, estimateMessageComposition(entry.message), !hadSnapshotSystem);
 		} else if (entry.type === "branch_summary" && typeof entry.summary === "string") {
 			totals.userMessages += estimateUtf8Tokens(entry.summary);
 		} else if (entry.type === "custom_message" && entry.content !== undefined) {
@@ -723,16 +804,8 @@ export function estimateBranchContextComposition(
 	}
 
 	const systemTokens = totals.systemPrompt + totals.toolDefinitions;
-	const rawSum =
-		totals.systemPrompt +
-		totals.toolDefinitions +
-		totals.userMessages +
-		totals.assistantText +
-		totals.toolCalls +
-		totals.toolResults +
-		totals.thinking;
 	return {
-		...(rawSum > 0 ? { composition: totals } : {}),
+		...(sumComposition(totals) > 0 ? { composition: totals } : {}),
 		systemTokens,
 	};
 }
@@ -748,15 +821,7 @@ const COMPOSITION_KEYS = [
 ] as const satisfies readonly (keyof SessionContextComposition)[];
 
 function normalizeSemanticComposition(raw: SessionContextComposition, targetTotal: number): SessionContextComposition {
-	const out: SessionContextComposition = {
-		systemPrompt: 0,
-		toolDefinitions: 0,
-		userMessages: 0,
-		assistantText: 0,
-		toolCalls: 0,
-		toolResults: 0,
-		thinking: 0,
-	};
+	const out = emptyComposition();
 	const target = nonNegInt(targetTotal);
 	if (target <= 0) return out;
 	let rawSum = 0;
@@ -941,27 +1006,8 @@ export class AgentTelemetryTracker {
 	#lastSparkAt = -Infinity;
 	#streamSamples: Array<{ at: number; tokens: number }> = [];
 
-	#usage = {
-		input: 0,
-		output: 0,
-		thinking: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		costUsd: 0,
-		cacheSavedUsd: 0,
-		hasUsage: false,
-		hasCost: false,
-	};
-
-	#latestRequestUsage = {
-		input: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		thinking: 0,
-		output: 0,
-		hasData: false,
-	};
+	#usage = emptyUsageState();
+	#latestRequestUsage = emptyLatestRequestUsage();
 
 	#activeTools = new Map<string, ActiveToolCall>();
 	#toolTotalCalls = 0;
@@ -993,35 +1039,15 @@ export class AgentTelemetryTracker {
 		this.#sparkline = [];
 		this.#lastSparkAt = -Infinity;
 		this.#streamSamples = [];
-		this.#usage = {
-			input: 0,
-			output: 0,
-			thinking: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			costUsd: 0,
-			cacheSavedUsd: 0,
-			hasUsage: false,
-			hasCost: false,
-		};
-		this.#latestRequestUsage = {
-			input: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			thinking: 0,
-			output: 0,
-			hasData: false,
-		};
+		this.#usage = emptyUsageState();
+		this.#latestRequestUsage = emptyLatestRequestUsage();
 		this.#activeTools.clear();
 		this.#toolTotalCalls = 0;
 		this.#toolErrorCount = 0;
 		this.#toolTotalDurationMs = 0;
 		this.#byTool.clear();
 		this.#hotspots = [];
-		if (!options.preserveChatrooms) {
-			this.#chatrooms.clear();
-		}
+		if (!options.preserveChatrooms) this.#chatrooms.clear();
 	}
 
 	/**
@@ -1147,32 +1173,15 @@ export class AgentTelemetryTracker {
 					}
 					const thinkingTokens = applied?.thinkingTokens ?? 0;
 					const outputTokens = applied?.outputTokens ?? 0;
-					const totalGenTokens = thinkingTokens + outputTokens;
 					if (genMs > 0) {
-						if (thinkingTokens > 0 && outputTokens > 0) {
-							const share = thinkingTokens / Math.max(1, totalGenTokens);
-							thinkingMs = Math.round(genMs * share);
-							outputMs = Math.max(0, genMs - thinkingMs);
-						} else if (thinkingTokens > 0) {
-							thinkingMs = genMs;
-						} else {
-							outputMs = genMs;
-						}
-						if (totalGenTokens > 0) {
-							let effectiveGenMs = genMs;
-							if (effectiveGenMs < MIN_FINAL_GEN_MS && (totalGenTokens * 1000) / effectiveGenMs > BUFFERED_FLUSH_TPS_THRESHOLD) {
-								const wallMs = entryEndAt !== undefined && entryEndAt > sentAt ? Math.round(entryEndAt - sentAt) : effectiveGenMs;
-								if (wallMs > effectiveGenMs) effectiveGenMs = wallMs;
-							}
-							const tps = roundTps((totalGenTokens * 1000) / effectiveGenMs);
-							if (tps > 0) {
-								tokensPerSec = tps;
-								this.#tokensPerSec = tps;
-								this.#sparkline.push(tps);
-								if (this.#sparkline.length > MAX_SPARKLINE_SAMPLES) {
-									this.#sparkline.shift();
-								}
-							}
+						({ thinkingMs, outputMs } = splitGenerationDuration(genMs, thinkingTokens, outputTokens));
+						const wallMs = entryEndAt !== undefined && entryEndAt > sentAt ? Math.round(entryEndAt - sentAt) : undefined;
+						const tps = computeGuardedTps(thinkingTokens + outputTokens, genMs, wallMs);
+						if (tps !== undefined) {
+							tokensPerSec = tps;
+							this.#tokensPerSec = tps;
+							this.#sparkline.push(tps);
+							if (this.#sparkline.length > MAX_SPARKLINE_SAMPLES) this.#sparkline.shift();
 						}
 					}
 				}
@@ -1237,39 +1246,7 @@ export class AgentTelemetryTracker {
 		}
 
 		for (const turn of seededTurns) {
-			const detailParts: string[] = [`Turn #${turn.turnIndex}`];
-			if (turn.ttftMs > 0) detailParts.push(`TTFT ${fmtSeconds(turn.ttftMs)}`);
-			if (turn.thinkingMs > 0 || turn.thinkingTokens > 0) {
-				detailParts.push(
-					`Thinking ${fmtSeconds(turn.thinkingMs)}${turn.thinkingTokens > 0 ? ` (${fmtTokensShort(turn.thinkingTokens)})` : ""}`,
-				);
-			}
-			if (turn.outputMs > 0 || turn.outputTokens > 0) {
-				detailParts.push(
-					`Output ${fmtSeconds(turn.outputMs)}${turn.tokensPerSec ? ` (${turn.tokensPerSec} tok/s)` : ""}`,
-				);
-			}
-			if (turn.toolCount > 0 || turn.toolMs > 0) {
-				const uniqueNames = [...new Set(turn.toolNames)].slice(0, 2).join(" + ");
-				detailParts.push(`Tools ${fmtSeconds(turn.toolMs)}${uniqueNames ? ` (${uniqueNames})` : ""}`);
-			}
-			if (turn.costUsd !== undefined && turn.costUsd > 0) {
-				detailParts.push(fmtCostShort(turn.costUsd));
-			}
-			this.#completedTurns.push({
-				id: turn.id,
-				turnIndex: turn.turnIndex,
-				ttftMs: turn.ttftMs,
-				thinkingMs: turn.thinkingMs,
-				outputMs: turn.outputMs,
-				toolMs: turn.toolMs,
-				...(turn.tokensPerSec !== undefined ? { tokensPerSec: turn.tokensPerSec } : {}),
-				...(turn.thinkingTokens > 0 ? { thinkingTokens: turn.thinkingTokens } : {}),
-				...(turn.outputTokens > 0 ? { outputTokens: turn.outputTokens } : {}),
-				toolCount: turn.toolCount,
-				...(turn.costUsd !== undefined ? { costUsd: roundUsd(turn.costUsd) } : {}),
-				detail: cleanText(detailParts.join("  "), MAX_TURN_DETAIL_CHARS),
-			});
+			this.#completedTurns.push(buildTurnTelemetry({ ...turn, omitZeroTokenFields: true }));
 		}
 		if (this.#completedTurns.length > MAX_TELEMETRY_TURNS) {
 			this.#completedTurns.splice(0, this.#completedTurns.length - MAX_TELEMETRY_TURNS);
@@ -1419,28 +1396,33 @@ export class AgentTelemetryTracker {
 	// -----------------------------------------------------------------------------------------------------------
 	// Relay chatroom ingestion (best-effort, non-blocking)
 
+	#upsertRelayRoom(raw: unknown, selfSessionId: string | undefined): { room: string; changed: boolean } | undefined {
+		const parsed = this.#parseRelayRoomObject(raw, selfSessionId);
+		if (!parsed) return undefined;
+		const prev = this.#chatrooms.get(parsed.room);
+		const next: InternalChatroomState = {
+			room: parsed.room,
+			unread: prev?.unread ?? 0,
+			peerCount: parsed.peerCount,
+			...(parsed.lastSender ? { lastSender: parsed.lastSender } : prev?.lastSender ? { lastSender: prev.lastSender } : {}),
+			...(parsed.lastPreview ? { lastPreview: parsed.lastPreview } : prev?.lastPreview ? { lastPreview: prev.lastPreview } : {}),
+			...(parsed.lastAt !== undefined ? { lastAt: parsed.lastAt } : prev?.lastAt !== undefined ? { lastAt: prev.lastAt } : {}),
+			...(parsed.isRep !== undefined ? { isRep: parsed.isRep } : {}),
+		};
+		if (prev && chatroomStateEqual(prev, next)) return { room: parsed.room, changed: false };
+		this.#chatrooms.set(parsed.room, next);
+		return { room: parsed.room, changed: true };
+	}
+
 	ingestRelayRooms(rooms: readonly unknown[], selfSessionId = this.#sessionIdProvider()): boolean {
 		if (!Array.isArray(rooms)) return false;
 		const seen = new Set<string>();
 		let changed = false;
 		for (const item of rooms) {
-			const parsed = this.#parseRelayRoomObject(item, selfSessionId);
-			if (!parsed) continue;
-			seen.add(parsed.room);
-			const prev = this.#chatrooms.get(parsed.room);
-			const next: InternalChatroomState = {
-				room: parsed.room,
-				unread: prev?.unread ?? 0,
-				peerCount: parsed.peerCount,
-				...(parsed.lastSender ? { lastSender: parsed.lastSender } : prev?.lastSender ? { lastSender: prev.lastSender } : {}),
-				...(parsed.lastPreview ? { lastPreview: parsed.lastPreview } : prev?.lastPreview ? { lastPreview: prev.lastPreview } : {}),
-				...(parsed.lastAt !== undefined ? { lastAt: parsed.lastAt } : prev?.lastAt !== undefined ? { lastAt: prev.lastAt } : {}),
-				...(parsed.isRep !== undefined ? { isRep: parsed.isRep } : {}),
-			};
-			if (!prev || !chatroomStateEqual(prev, next)) {
-				this.#chatrooms.set(parsed.room, next);
-				changed = true;
-			}
+			const res = this.#upsertRelayRoom(item, selfSessionId);
+			if (!res) continue;
+			seen.add(res.room);
+			if (res.changed) changed = true;
 		}
 		for (const existing of [...this.#chatrooms.keys()]) {
 			if (!seen.has(existing)) {
@@ -1452,21 +1434,7 @@ export class AgentTelemetryTracker {
 	}
 
 	ingestRelayRoom(room: unknown, selfSessionId = this.#sessionIdProvider()): boolean {
-		const parsed = this.#parseRelayRoomObject(room, selfSessionId);
-		if (!parsed) return false;
-		const prev = this.#chatrooms.get(parsed.room);
-		const next: InternalChatroomState = {
-			room: parsed.room,
-			unread: prev?.unread ?? 0,
-			peerCount: parsed.peerCount,
-			...(parsed.lastSender ? { lastSender: parsed.lastSender } : prev?.lastSender ? { lastSender: prev.lastSender } : {}),
-			...(parsed.lastPreview ? { lastPreview: parsed.lastPreview } : prev?.lastPreview ? { lastPreview: prev.lastPreview } : {}),
-			...(parsed.lastAt !== undefined ? { lastAt: parsed.lastAt } : prev?.lastAt !== undefined ? { lastAt: prev.lastAt } : {}),
-			...(parsed.isRep !== undefined ? { isRep: parsed.isRep } : {}),
-		};
-		if (prev && chatroomStateEqual(prev, next)) return false;
-		this.#chatrooms.set(parsed.room, next);
-		return true;
+		return this.#upsertRelayRoom(room, selfSessionId)?.changed ?? false;
 	}
 
 	ingestRelayHttpReply(path: string | undefined, value: unknown, selfSessionId = this.#sessionIdProvider()): boolean {
@@ -1481,7 +1449,7 @@ export class AgentTelemetryTracker {
 		}
 		if (rec.room && typeof rec.room === "object") {
 			const changed = this.ingestRelayRoom(rec.room, selfSessionId);
-			const roomName = normalizeRoomName((rec.room as { name?: unknown }).name);
+			const roomName = normalizeChatroomName((rec.room as { name?: unknown }).name);
 			// Reading a room detail clears local unread count for that room.
 			if (roomName && Array.isArray(rec.messages)) {
 				const existing = this.#chatrooms.get(roomName);
@@ -1503,7 +1471,7 @@ export class AgentTelemetryTracker {
 		if (!frame || typeof frame !== "object") return false;
 		const type = frame.type;
 		if (type === "room" && typeof frame.room === "string") {
-			const room = normalizeRoomName(frame.room);
+			const room = normalizeChatroomName(frame.room);
 			if (!room) return false;
 			const existing = this.#chatrooms.get(room) ?? { room, unread: 0, peerCount: 1 };
 			const isRep = typeof frame.representative === "string" && selfSessionId ? frame.representative === selfSessionId : false;
@@ -1519,25 +1487,22 @@ export class AgentTelemetryTracker {
 					: typeof frame.to === "string" && frame.to.trim().startsWith("#")
 						? frame.to
 						: undefined;
-			const room = normalizeRoomName(rawRoom);
+			const room = normalizeChatroomName(rawRoom);
 			if (!room) return false;
 			const existing = this.#chatrooms.get(room) ?? { room, unread: 0, peerCount: 1 };
 			const lastPreview = cleanText(frame.text, MAX_CHATROOM_PREVIEW_CHARS);
 			const lastAt = parseTimestampMs(frame.sentAt ?? frame.at) ?? this.#now();
-			let lastSender: string | undefined;
-			if (direction === "out") {
-				lastSender = "you";
-			} else {
-				lastSender = extractSenderLabel(frame.from) || cleanText(frame.fromSessionId, MAX_CHATROOM_SENDER_CHARS) || undefined;
-			}
-			const next: InternalChatroomState = {
+			const lastSender =
+				direction === "out"
+					? "you"
+					: extractSenderLabel(frame.from) || cleanText(frame.fromSessionId, MAX_CHATROOM_SENDER_CHARS) || undefined;
+			this.#chatrooms.set(room, {
 				...existing,
 				unread: direction === "in" ? existing.unread + 1 : 0,
 				...(lastSender ? { lastSender } : {}),
 				...(lastPreview ? { lastPreview } : {}),
 				lastAt,
-			};
-			this.#chatrooms.set(room, next);
+			});
 			return true;
 		}
 		return false;
@@ -1546,7 +1511,7 @@ export class AgentTelemetryTracker {
 	mergeWorkspaceRooms(rooms: readonly string[]): boolean {
 		let changed = false;
 		for (const raw of rooms) {
-			const room = normalizeRoomName(raw);
+			const room = normalizeChatroomName(raw);
 			if (!room || this.#chatrooms.has(room)) continue;
 			this.#chatrooms.set(room, { room, unread: 0, peerCount: 1 });
 			changed = true;
@@ -1693,53 +1658,39 @@ export class AgentTelemetryTracker {
 		switch (kind) {
 			case "start":
 				return false;
-			case "thinking_start": {
-				this.#recordFirstToken(turn, now);
-				this.#closeOutputPhase(turn, now);
-				if (turn.thinkingStartedAt === undefined) turn.thinkingStartedAt = now;
-				if (turn.streamAnchorAt === undefined) turn.streamAnchorAt = now;
-				return true;
-			}
+			case "thinking_start":
 			case "thinking_delta": {
 				this.#recordFirstToken(turn, now);
 				this.#closeOutputPhase(turn, now);
 				if (turn.thinkingStartedAt === undefined) turn.thinkingStartedAt = now;
 				if (turn.streamAnchorAt === undefined) turn.streamAnchorAt = now;
-				if (delta.length > 0) {
+				if (kind === "thinking_delta" && delta.length > 0) {
 					turn.thinkingChars += delta.length;
 					this.#recordStreamDelta(turn, now, utf8Length(delta) / 4);
 				}
 				return true;
 			}
-			case "thinking_end": {
+			case "thinking_end":
 				this.#closeThinkingPhase(turn, now);
 				return true;
-			}
 			case "text_start":
-			case "toolcall_start": {
-				this.#recordFirstToken(turn, now);
-				this.#closeThinkingPhase(turn, now);
-				if (turn.outputStartedAt === undefined) turn.outputStartedAt = now;
-				if (turn.streamAnchorAt === undefined) turn.streamAnchorAt = now;
-				return true;
-			}
+			case "toolcall_start":
 			case "text_delta":
 			case "toolcall_delta": {
 				this.#recordFirstToken(turn, now);
 				this.#closeThinkingPhase(turn, now);
 				if (turn.outputStartedAt === undefined) turn.outputStartedAt = now;
 				if (turn.streamAnchorAt === undefined) turn.streamAnchorAt = now;
-				if (delta.length > 0) {
+				if ((kind === "text_delta" || kind === "toolcall_delta") && delta.length > 0) {
 					turn.outputChars += delta.length;
 					this.#recordStreamDelta(turn, now, utf8Length(delta) / 4);
 				}
 				return true;
 			}
 			case "text_end":
-			case "toolcall_end": {
+			case "toolcall_end":
 				this.#closeOutputPhase(turn, now);
 				return true;
-			}
 			case "done":
 			case "error": {
 				this.#closeGenerationPhases(turn, now);
@@ -1816,30 +1767,22 @@ export class AgentTelemetryTracker {
 		if (effectiveMs <= 0 || tokensInWindow <= 0) return;
 
 		const rawTps = (tokensInWindow * 1000) / effectiveMs;
-		let smoothedTps: number;
+		const emaBlend = (prev: number | undefined, dtMs: number): number => {
+			if (prev === undefined || dtMs <= 0) return rawTps;
+			const alpha = Math.min(MAX_STREAM_RATE_EMA_ALPHA, 1 - Math.exp(-dtMs / STREAM_RATE_EMA_TAU_MS));
+			return prev * (1 - alpha) + rawTps * alpha;
+		};
 		if (this.#lastRateAt === undefined) {
 			this.#prevSmoothedTps = undefined;
 			this.#lastRateAt = now;
 			this.#lastRateDtMs = 0;
-			smoothedTps = rawTps;
-		} else if (now <= this.#lastRateAt) {
-			// Same-millisecond TCP burst: recompute from the prior timestamp's anchor so
-			// chunk slicing never over-compounds EMA smoothing.
-			if (this.#prevSmoothedTps === undefined || this.#lastRateDtMs <= 0) {
-				smoothedTps = rawTps;
-			} else {
-				const alpha = Math.min(MAX_STREAM_RATE_EMA_ALPHA, 1 - Math.exp(-this.#lastRateDtMs / STREAM_RATE_EMA_TAU_MS));
-				smoothedTps = this.#prevSmoothedTps * (1 - alpha) + rawTps * alpha;
-			}
-		} else {
-			const dtMs = now - this.#lastRateAt;
+		} else if (now > this.#lastRateAt) {
 			this.#prevSmoothedTps = this.#turnSmoothedTps;
+			this.#lastRateDtMs = now - this.#lastRateAt;
 			this.#lastRateAt = now;
-			this.#lastRateDtMs = dtMs;
-			const alpha = Math.min(MAX_STREAM_RATE_EMA_ALPHA, 1 - Math.exp(-dtMs / STREAM_RATE_EMA_TAU_MS));
-			smoothedTps =
-				this.#prevSmoothedTps === undefined ? rawTps : this.#prevSmoothedTps * (1 - alpha) + rawTps * alpha;
 		}
+		// Same-millisecond TCP bursts reuse prior timestamp's anchor so chunk slicing never over-compounds EMA.
+		const smoothedTps = emaBlend(this.#prevSmoothedTps, this.#lastRateDtMs);
 		this.#turnSmoothedTps = smoothedTps;
 
 		const tps = roundTps(smoothedTps);
@@ -1987,35 +1930,19 @@ export class AgentTelemetryTracker {
 		let genMs = turn.thinkingMs + turn.outputMs;
 		if (genMs <= 0 && typeof msg.durationMs === "number" && Number.isFinite(msg.durationMs) && msg.durationMs > 0) {
 			genMs = Math.max(1, Math.round(msg.durationMs - turn.ttftMs));
-			if (applied.thinkingTokens > 0 && applied.outputTokens > 0) {
-				const thinkShare = applied.thinkingTokens / Math.max(1, totalGenTokens);
-				turn.thinkingMs = Math.round(genMs * thinkShare);
-				turn.outputMs = Math.max(0, genMs - turn.thinkingMs);
-			} else if (applied.thinkingTokens > 0) {
-				turn.thinkingMs = genMs;
-			} else {
-				turn.outputMs = genMs;
-			}
+			const split = splitGenerationDuration(genMs, applied.thinkingTokens, applied.outputTokens);
+			turn.thinkingMs = split.thinkingMs;
+			turn.outputMs = split.outputMs;
 		}
-		if (totalGenTokens > 0 && genMs > 0) {
-			let effectiveGenMs = genMs;
-			// Guard against buffered/non-streaming gateway responses where the entire body arrives in
-			// <100ms after a long TTFT (preventing 10,000+ tok/s finalization artifacts).
-			if (effectiveGenMs < MIN_FINAL_GEN_MS && (totalGenTokens * 1000) / effectiveGenMs > BUFFERED_FLUSH_TPS_THRESHOLD) {
-				const wallMs =
-					typeof msg.durationMs === "number" && Number.isFinite(msg.durationMs) && msg.durationMs > effectiveGenMs
-						? Math.round(msg.durationMs)
-						: Math.max(effectiveGenMs, Math.round(now - turn.startedAt));
-				if (wallMs > effectiveGenMs) {
-					effectiveGenMs = wallMs;
-				}
-			}
-			const finalTps = roundTps((totalGenTokens * 1000) / effectiveGenMs);
-			if (finalTps > 0) {
-				turn.tokensPerSec = finalTps;
-				this.#tokensPerSec = finalTps;
-				this.#pushSparkline(finalTps, now);
-			}
+		const wallMs =
+			typeof msg.durationMs === "number" && Number.isFinite(msg.durationMs) && msg.durationMs > genMs
+				? Math.round(msg.durationMs)
+				: Math.max(genMs, Math.round(now - turn.startedAt));
+		const finalTps = computeGuardedTps(totalGenTokens, genMs, wallMs);
+		if (finalTps !== undefined) {
+			turn.tokensPerSec = finalTps;
+			this.#tokensPerSec = finalTps;
+			this.#pushSparkline(finalTps, now);
 		}
 	}
 
@@ -2079,40 +2006,20 @@ export class AgentTelemetryTracker {
 			tokensPerSec = roundTps((totalGenTok * 1000) / totalGenMs);
 		}
 
-		const detailParts: string[] = [`Turn #${turn.turnIndex}`];
-		if (ttftMs > 0) detailParts.push(`TTFT ${fmtSeconds(ttftMs)}`);
-		if (liveThinkingMs > 0 || (thinkingTokens ?? 0) > 0) {
-			detailParts.push(
-				`Thinking ${fmtSeconds(liveThinkingMs)}${thinkingTokens ? ` (${fmtTokensShort(thinkingTokens)})` : ""}`,
-			);
-		}
-		if (liveOutputMs > 0 || (outputTokens ?? 0) > 0) {
-			detailParts.push(
-				`Output ${fmtSeconds(liveOutputMs)}${tokensPerSec ? ` (${tokensPerSec} tok/s)` : ""}`,
-			);
-		}
-		if (turn.toolCount > 0 || liveToolMs > 0) {
-			const uniqueNames = [...new Set(turn.toolNames)].slice(0, 2).join(" + ");
-			detailParts.push(`Tools ${fmtSeconds(liveToolMs)}${uniqueNames ? ` (${uniqueNames})` : ""}`);
-		}
-		if (turn.costUsd !== undefined && turn.costUsd > 0) {
-			detailParts.push(fmtCostShort(turn.costUsd));
-		}
-
-		return {
+		return buildTurnTelemetry({
 			id: turn.id,
 			turnIndex: turn.turnIndex,
-			ttftMs: Math.max(0, Math.round(ttftMs)),
-			thinkingMs: Math.max(0, Math.round(liveThinkingMs)),
-			outputMs: Math.max(0, Math.round(liveOutputMs)),
-			toolMs: Math.max(0, Math.round(liveToolMs)),
-			...(tokensPerSec !== undefined ? { tokensPerSec: roundTps(tokensPerSec) } : {}),
-			...(thinkingTokens !== undefined ? { thinkingTokens: Math.max(0, Math.round(thinkingTokens)) } : {}),
-			...(outputTokens !== undefined ? { outputTokens: Math.max(0, Math.round(outputTokens)) } : {}),
+			ttftMs,
+			thinkingMs: liveThinkingMs,
+			outputMs: liveOutputMs,
+			toolMs: liveToolMs,
+			...(tokensPerSec !== undefined ? { tokensPerSec } : {}),
+			...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
+			...(outputTokens !== undefined ? { outputTokens } : {}),
 			toolCount: turn.toolCount,
-			...(turn.costUsd !== undefined ? { costUsd: roundUsd(turn.costUsd) } : {}),
-			detail: cleanText(detailParts.join("  "), MAX_TURN_DETAIL_CHARS),
-		};
+			toolNames: turn.toolNames,
+			...(turn.costUsd !== undefined ? { costUsd: turn.costUsd } : {}),
+		});
 	}
 
 	#buildTurnsSnapshot(now: number): AgentTurnTelemetry[] {
@@ -2206,14 +2113,7 @@ export class AgentTelemetryTracker {
 				semantic = normalizeSemanticComposition(ctx.composition, totalUsed);
 			}
 
-			const semanticTotal =
-				semantic.systemPrompt +
-				semantic.toolDefinitions +
-				semantic.userMessages +
-				semantic.assistantText +
-				semantic.toolCalls +
-				semantic.toolResults +
-				semantic.thinking;
+			const semanticTotal = sumComposition(semantic);
 
 			// Keep legacy fields consistent with `semanticTotal` so older clients also see exact totals.
 			const legacyThinking = semantic.thinking;
@@ -2286,7 +2186,7 @@ export class AgentTelemetryTracker {
 			lastMessage?: { from?: unknown; text?: unknown; at?: unknown; sentAt?: unknown };
 			updatedAt?: unknown;
 		};
-		const room = normalizeRoomName(rec.name);
+		const room = normalizeChatroomName(rec.name);
 		if (!room) return undefined;
 		const members = Array.isArray(rec.members) ? rec.members : [];
 		if (selfSessionId && members.length > 0) {
@@ -2310,10 +2210,6 @@ export class AgentTelemetryTracker {
 			...(isRep !== undefined ? { isRep } : {}),
 		};
 	}
-}
-
-function normalizeRoomName(raw: unknown): string | undefined {
-	return normalizeChatroomName(raw);
 }
 
 function extractSenderLabel(raw: unknown): string | undefined {
@@ -2374,23 +2270,22 @@ export class TelemetryBroadcaster {
 		this.#now = now;
 	}
 
+	#emitFrom(getter: (() => AgentTelemetrySnapshot | undefined) | undefined): void {
+		const snap = getter?.();
+		if (!snap) return;
+		this.#lastEmitAt = this.#now();
+		this.#emit(snap);
+	}
+
 	schedule(getSnapshot: () => AgentTelemetrySnapshot | undefined, immediate = false): void {
 		if (immediate || this.#throttleMs === 0) {
 			this.#clearTimer();
-			const snap = getSnapshot();
-			if (snap) {
-				this.#lastEmitAt = this.#now();
-				this.#emit(snap);
-			}
+			this.#emitFrom(getSnapshot);
 			return;
 		}
 		const elapsed = this.#now() - this.#lastEmitAt;
 		if (elapsed >= this.#throttleMs && !this.#timer) {
-			const snap = getSnapshot();
-			if (snap) {
-				this.#lastEmitAt = this.#now();
-				this.#emit(snap);
-			}
+			this.#emitFrom(getSnapshot);
 			return;
 		}
 		this.#pendingGetter = getSnapshot;
@@ -2400,11 +2295,7 @@ export class TelemetryBroadcaster {
 			this.#timer = undefined;
 			const getter = this.#pendingGetter;
 			this.#pendingGetter = undefined;
-			const snap = getter?.();
-			if (snap) {
-				this.#lastEmitAt = this.#now();
-				this.#emit(snap);
-			}
+			this.#emitFrom(getter);
 		}, delay);
 		this.#timer.unref();
 	}
@@ -2412,11 +2303,7 @@ export class TelemetryBroadcaster {
 	flush(getSnapshot?: () => AgentTelemetrySnapshot | undefined): void {
 		const getter = getSnapshot ?? this.#pendingGetter;
 		this.#clearTimer();
-		const snap = getter?.();
-		if (snap) {
-			this.#lastEmitAt = this.#now();
-			this.#emit(snap);
-		}
+		this.#emitFrom(getter);
 	}
 
 	cancel(): void {
@@ -2455,38 +2342,10 @@ export function reconstructTelemetryFromBranchEntries(
 	entries: readonly unknown[],
 	options: ReconstructTelemetryOptions = {},
 ): ReconstructedSessionTelemetry {
-	let provider = options.provider;
-	let model = options.model;
-	let latestCompactionIdx = -1;
-	let latestContextTokens: number | undefined;
-
-	for (let i = 0; i < entries.length; i++) {
-		const raw = entries[i];
-		if (!raw || typeof raw !== "object") continue;
-		const entry = raw as {
-			type?: unknown;
-			provider?: unknown;
-			modelId?: unknown;
-			message?: AssistantMessageLike & { provider?: unknown; model?: unknown; stopReason?: unknown };
-		};
-		if (entry.type === "model_change") {
-			if (typeof entry.provider === "string" && entry.provider) provider = entry.provider;
-			if (typeof entry.modelId === "string" && entry.modelId) model = entry.modelId;
-		} else if (entry.type === "compaction") {
-			latestCompactionIdx = i;
-			latestContextTokens = undefined;
-		} else if (entry.type === "message" && entry.message && entry.message.role === "assistant") {
-			const msg = entry.message;
-			if (typeof msg.provider === "string" && msg.provider) provider = msg.provider;
-			if (typeof msg.model === "string" && msg.model) model = msg.model;
-			if (i > latestCompactionIdx && msg.stopReason !== "aborted" && msg.stopReason !== "error" && msg.usage) {
-				const u = msg.usage;
-				const sum = nonNegInt(u.input) + nonNegInt(u.cacheRead) + nonNegInt(u.cacheWrite) + nonNegInt(u.output);
-				const total = Math.max(nonNegInt(u.totalTokens), sum);
-				if (total > 0) latestContextTokens = total;
-			}
-		}
-	}
+	const { provider, model, latestContextTokens } = detectBranchModelAndContext(entries, {
+		...(options.provider ? { provider: options.provider } : {}),
+		...(options.model ? { model: options.model } : {}),
+	});
 
 	const contextWindow =
 		typeof options.contextWindow === "number" && Number.isFinite(options.contextWindow) && options.contextWindow > 0

@@ -857,50 +857,18 @@ export class BrowserManager {
 
 		if (event.kind === "mouse") {
 			const modifiers = event.modifiers ?? 0;
-			const button = event.button ?? "left";
-			const clickCount = event.clickCount ?? 1;
+			const base = { x: event.x, y: event.y, modifiers };
+			const btn = { ...base, button: event.button ?? "left", clickCount: event.clickCount ?? 1 };
 			if (event.action === "move") {
+				await session.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...base });
+			} else if (event.action === "down" || event.action === "up") {
 				await session.cdp.send("Input.dispatchMouseEvent", {
-					type: "mouseMoved",
-					x: event.x,
-					y: event.y,
-					modifiers,
-				});
-			} else if (event.action === "down") {
-				await session.cdp.send("Input.dispatchMouseEvent", {
-					type: "mousePressed",
-					x: event.x,
-					y: event.y,
-					button,
-					clickCount,
-					modifiers,
-				});
-			} else if (event.action === "up") {
-				await session.cdp.send("Input.dispatchMouseEvent", {
-					type: "mouseReleased",
-					x: event.x,
-					y: event.y,
-					button,
-					clickCount,
-					modifiers,
+					type: event.action === "down" ? "mousePressed" : "mouseReleased",
+					...btn,
 				});
 			} else if (event.action === "click") {
-				await session.cdp.send("Input.dispatchMouseEvent", {
-					type: "mousePressed",
-					x: event.x,
-					y: event.y,
-					button,
-					clickCount,
-					modifiers,
-				});
-				await session.cdp.send("Input.dispatchMouseEvent", {
-					type: "mouseReleased",
-					x: event.x,
-					y: event.y,
-					button,
-					clickCount,
-					modifiers,
-				});
+				await session.cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", ...btn });
+				await session.cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...btn });
 			}
 			return;
 		}
@@ -918,29 +886,15 @@ export class BrowserManager {
 		}
 
 		if (event.kind === "key") {
-			const modifiers = event.modifiers ?? 0;
-			if (event.action === "down") {
+			const cdpType = event.action === "down" ? "keyDown" : event.action === "up" ? "keyUp" : event.action === "char" ? "char" : undefined;
+			if (cdpType) {
+				const text = event.action === "char" ? (event.text ?? event.key) : event.action === "down" ? event.text : undefined;
 				await session.cdp.send("Input.dispatchKeyEvent", {
-					type: "keyDown",
+					type: cdpType,
 					key: event.key,
 					...(event.code ? { code: event.code } : {}),
-					...(event.text !== undefined ? { text: event.text } : {}),
-					modifiers,
-				});
-			} else if (event.action === "up") {
-				await session.cdp.send("Input.dispatchKeyEvent", {
-					type: "keyUp",
-					key: event.key,
-					...(event.code ? { code: event.code } : {}),
-					modifiers,
-				});
-			} else if (event.action === "char") {
-				await session.cdp.send("Input.dispatchKeyEvent", {
-					type: "char",
-					key: event.key,
-					...(event.code ? { code: event.code } : {}),
-					text: event.text ?? event.key,
-					modifiers,
+					...(text !== undefined ? { text } : {}),
+					modifiers: event.modifiers ?? 0,
 				});
 			}
 			return;
@@ -1021,34 +975,35 @@ export class BrowserManager {
 		}
 	}
 
-	revokeFingerprint(fingerprint: string, reason: string): void {
+	#evictMatchingPeers(
+		matchLease: (lease: ActiveLease) => boolean,
+		matchPeer: (peer: BrowserPeer) => boolean,
+		reason: string,
+	): void {
 		for (const [sessionId, lease] of [...this.#leases]) {
-			if (lease.record.holderFingerprint === fingerprint || lease.holderPeer.clientFingerprint === fingerprint) {
-				this.#releaseLease(sessionId, reason);
-			}
+			if (matchLease(lease)) this.#releaseLease(sessionId, reason);
 		}
 		for (const [agentId, session] of [...this.#sessions]) {
 			for (const viewerPeer of [...session.viewers.keys()]) {
-				if (viewerPeer.clientFingerprint === fingerprint) {
-					this.detach(viewerPeer, agentId);
-				}
+				if (matchPeer(viewerPeer)) this.detach(viewerPeer, agentId);
 			}
 		}
 	}
 
+	revokeFingerprint(fingerprint: string, reason: string): void {
+		this.#evictMatchingPeers(
+			(lease) => lease.record.holderFingerprint === fingerprint || lease.holderPeer.clientFingerprint === fingerprint,
+			(peer) => peer.clientFingerprint === fingerprint,
+			reason,
+		);
+	}
+
 	suspendChannel(channelId: string, reason: string): void {
-		for (const [sessionId, lease] of [...this.#leases]) {
-			if (lease.holderPeer.channelId === channelId) {
-				this.#releaseLease(sessionId, reason);
-			}
-		}
-		for (const [agentId, session] of [...this.#sessions]) {
-			for (const viewerPeer of [...session.viewers.keys()]) {
-				if (viewerPeer.channelId === channelId) {
-					this.detach(viewerPeer, agentId);
-				}
-			}
-		}
+		this.#evictMatchingPeers(
+			(lease) => lease.holderPeer.channelId === channelId,
+			(peer) => peer.channelId === channelId,
+			reason,
+		);
 	}
 
 	getActiveLease(sessionId: string): BrowserLeaseRecord | undefined {
@@ -1338,26 +1293,10 @@ export class BrowserManager {
 		}
 
 		const metadata = (params.metadata as Record<string, unknown> | undefined) ?? {};
-		const width = Math.max(
-			1,
-			Math.min(
-				8_192,
-				Math.round(
-					typeof metadata.deviceWidth === "number" && metadata.deviceWidth > 0 ? metadata.deviceWidth : (session.width ?? session.maxWidth),
-				),
-			),
-		);
-		const height = Math.max(
-			1,
-			Math.min(
-				8_192,
-				Math.round(
-					typeof metadata.deviceHeight === "number" && metadata.deviceHeight > 0
-						? metadata.deviceHeight
-						: (session.height ?? session.maxHeight),
-				),
-			),
-		);
+		const clampDim = (val: unknown, fallback: number) =>
+			Math.max(1, Math.min(8_192, Math.round(typeof val === "number" && val > 0 ? val : fallback)));
+		const width = clampDim(metadata.deviceWidth, session.width ?? session.maxWidth);
+		const height = clampDim(metadata.deviceHeight, session.height ?? session.maxHeight);
 		session.width = width;
 		session.height = height;
 

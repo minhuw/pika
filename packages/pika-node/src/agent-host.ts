@@ -14,7 +14,7 @@
  * - Cleanly hibernates after `15 min` idle via `await runtime.dispose()`, keeping `kind: "service"` alive
  */
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -81,12 +81,17 @@ import {
 	type DiffReviewPayload,
 	type FindingsPickerPayload,
 	type HerderReviewPayload,
-	type OversizedSessionEntryStub,
 	type PendingAgentUIRequest,
 	type ServiceTier,
-	type SessionEntryRecord,
 	type StopTaskTarget,
 } from "@pika/protocol/protocol";
+import {
+	CONTROL_CHARS_RE,
+	normalizeAgentSessionName,
+	toWireSessionEntry,
+} from "./session-jsonl.ts";
+
+export { normalizeAgentSessionName, readSessionFileHeader, toWireSessionEntry } from "./session-jsonl.ts";
 import {
 	AgentTelemetryTracker,
 	DEFAULT_TELEMETRY_THROTTLE_MS,
@@ -190,56 +195,30 @@ export type ParentToWorkerMessage =
 	| { type: "hibernate"; reqId?: string; force?: boolean }
 	| { type: "shutdown" };
 
+interface WorkerSnapshotFields {
+	sessionFile?: string;
+	leafId: string | null;
+	name?: string | null;
+	provider?: string;
+	model?: string;
+	thinking?: string;
+	serviceTier?: ServiceTier;
+	contextUsage?: AgentContextUsage | null;
+	telemetry?: AgentTelemetrySnapshot;
+	sessionModes?: string[];
+	availableCommands?: AgentSlashCommand[];
+	activeDescendants?: number;
+}
+
 export type WorkerToParentMessage =
-	| {
-			type: "ready";
-			sessionId: string;
-			sessionFile?: string;
-			leafId: string | null;
-			name?: string | null;
-			provider?: string;
-			model?: string;
-			thinking?: string;
-			serviceTier?: ServiceTier;
-			contextUsage?: AgentContextUsage | null;
-			telemetry?: AgentTelemetrySnapshot;
-			sessionModes?: string[];
-			availableCommands?: AgentSlashCommand[];
-			activeDescendants?: number;
-			tools: string[];
-			chdirDisabled: boolean;
-	  }
+	| ({ type: "ready"; sessionId: string; tools: string[]; chdirDisabled: boolean } & WorkerSnapshotFields)
 	| { type: "init_error"; message: string }
 	| { type: "event"; event: AgentEventPayload; leafId?: string | null; rawSdkDeltas?: number; coalescedWsFrames?: number }
 	| { type: "telemetry"; telemetry: AgentTelemetrySnapshot }
-	| {
-			type: "status";
-			runState: string;
-			leafId: string | null;
-			sessionId?: string;
-			sessionFile?: string;
-			name?: string | null;
-			provider?: string;
-			model?: string;
-			thinking?: string;
-			serviceTier?: ServiceTier;
-			contextUsage?: AgentContextUsage | null;
-			telemetry?: AgentTelemetrySnapshot;
-			sessionModes?: string[];
-			availableCommands?: AgentSlashCommand[];
-			activeDescendants?: number;
-	  }
+	| ({ type: "status"; runState: string; sessionId?: string } & WorkerSnapshotFields)
 	| { type: "command_reply"; reqId: string; ok: boolean; data?: Record<string, unknown>; code?: string; message?: string }
 	| { type: "set_service_tier_reply"; reqId: string; ok: boolean; serviceTier?: ServiceTier; code?: string; message?: string }
-	| {
-			type: "conversation.update_tools_reply";
-			reqId: string;
-			ok: boolean;
-			needsRecycle?: boolean;
-			tools?: string[];
-			code?: string;
-			message?: string;
-	  }
+	| { type: "conversation.update_tools_reply"; reqId: string; ok: boolean; needsRecycle?: boolean; tools?: string[]; code?: string; message?: string }
 	| { type: "stop_task_reply"; reqId: string; ok: boolean; result?: AgentStopTaskResult; code?: string; message?: string }
 	| { type: "ui_request"; request: PendingAgentUIRequest }
 	| { type: "fff.call"; callId: string; method: string; params: Record<string, unknown> }
@@ -247,17 +226,7 @@ export type WorkerToParentMessage =
 	| { type: "relay.send"; handleId: string; frame: Record<string, unknown> }
 	| { type: "relay.disconnect"; handleId: string }
 	| { type: "relay.http"; callId: string; options: Record<string, unknown> }
-	| {
-			type: "stats.reply";
-			reqId: string;
-			rssBytes: number;
-			heapUsedBytes: number;
-			rawSdkDeltas: number;
-			coalescedWsFrames: number;
-			activeOneShotProcesses: number;
-			activeServiceProcesses: number;
-			activeDescendants?: number;
-	  }
+	| { type: "stats.reply"; reqId: string; rssBytes: number; heapUsedBytes: number; rawSdkDeltas: number; coalescedWsFrames: number; activeOneShotProcesses: number; activeServiceProcesses: number; activeDescendants?: number }
 	| { type: "hibernating" }
 	| { type: "hibernate_declined"; reqId?: string; activeDescendants: number; reason: string }
 	| { type: "initial_prompt_done" }
@@ -506,6 +475,21 @@ function resolveModulesRootDir(): string {
 	return resolve(here, "..", "..", "agent-modules");
 }
 
+function resolveManifestPaths(
+	resolved: { runtimeModules: readonly string[]; skills: readonly string[]; prompts: readonly string[] },
+	invariantName: string,
+): { modulesDir: string; extensionPaths: string[]; skillPaths: string[]; promptPaths: string[] } {
+	const modulesDir = resolveModulesRootDir();
+	const extensionPaths = resolved.runtimeModules.map((rel) => resolve(modulesDir, rel));
+	const last = extensionPaths.at(-1);
+	if (!last || !last.endsWith(join("pika", "index.ts"))) {
+		throw new Error(`${invariantName} invariant violated: ./pika/index.ts must be strictly last`);
+	}
+	const skillPaths = resolved.skills.map((rel) => resolve(modulesDir, rel)).filter((p) => existsSync(p));
+	const promptPaths = resolved.prompts.map((rel) => resolve(modulesDir, rel)).filter((p) => existsSync(p));
+	return { modulesDir, extensionPaths, skillPaths, promptPaths };
+}
+
 /** Resolves the `packages/agent-modules/` root directory and module paths with `./pika/index.ts` strictly last. */
 export function resolveAgentModulePaths(enabledOptional: readonly string[] = []): {
 	modulesDir: string;
@@ -513,16 +497,7 @@ export function resolveAgentModulePaths(enabledOptional: readonly string[] = [])
 	skillPaths: string[];
 	promptPaths: string[];
 } {
-	const modulesDir = resolveModulesRootDir();
-	const resolved = resolveRuntimeManifest(enabledOptional);
-	const extensionPaths = resolved.runtimeModules.map((rel) => resolve(modulesDir, rel));
-	const last = extensionPaths.at(-1);
-	if (!last || !last.endsWith(join("pika", "index.ts"))) {
-		throw new Error("AGENT_RUNTIME_MODULES invariant violated: ./pika/index.ts must be strictly last");
-	}
-	const skillPaths = resolved.skills.map((rel) => resolve(modulesDir, rel)).filter((p) => existsSync(p));
-	const promptPaths = resolved.prompts.map((rel) => resolve(modulesDir, rel)).filter((p) => existsSync(p));
-	return { modulesDir, extensionPaths, skillPaths, promptPaths };
+	return resolveManifestPaths(resolveRuntimeManifest(enabledOptional), "AGENT_RUNTIME_MODULES");
 }
 
 /** Pi built-in coding tools excluded from Conversation sessions (RFC-008 §4.4). */
@@ -575,17 +550,7 @@ export function resolveConversationModulePaths(tools?: Partial<ConversationTools
 	skillPaths: string[];
 	promptPaths: string[];
 } {
-	const modulesDir = resolveModulesRootDir();
-	const normalized = normalizeConversationTools(tools);
-	const resolved = resolveConversationManifest(normalized);
-	const extensionPaths = resolved.runtimeModules.map((rel) => resolve(modulesDir, rel));
-	const last = extensionPaths.at(-1);
-	if (!last || !last.endsWith(join("pika", "index.ts"))) {
-		throw new Error("AGENT_CONVERSATION_MODULES invariant violated: ./pika/index.ts must be strictly last");
-	}
-	const skillPaths = resolved.skills.map((rel) => resolve(modulesDir, rel)).filter((p) => existsSync(p));
-	const promptPaths = resolved.prompts.map((rel) => resolve(modulesDir, rel)).filter((p) => existsSync(p));
-	return { modulesDir, extensionPaths, skillPaths, promptPaths };
+	return resolveManifestPaths(resolveConversationManifest(normalizeConversationTools(tools)), "AGENT_CONVERSATION_MODULES");
 }
 
 /** Whether `toolName` is permitted for a Conversation under `tools` (RFC-008 §4.4). */
@@ -743,32 +708,6 @@ export async function dispatchHostStopTask(target: StopTaskTarget): Promise<Agen
 	}
 }
 
-const WIRE_PREVIEW_MAX_CHARS = 512;
-
-/**
- * Converts a persisted `SessionEntry` into a wire-safe `AgentAttachEntry`, replacing entries
- * exceeding `LIMITS.oversizedEntryThreshold` (256 KiB) with an `OversizedSessionEntryStub`
- * matching `readSessionEntriesFromFile()`.
- */
-export function toWireSessionEntry(entry: SessionEntry): AgentAttachEntry {
-	const raw = JSON.stringify(entry);
-	const byteLength = Buffer.byteLength(raw, "utf8");
-	if (byteLength > LIMITS.oversizedEntryThreshold) {
-		const cleaned = raw.replace(/\s+/g, " ").trim();
-		const preview = cleaned.length > WIRE_PREVIEW_MAX_CHARS ? `${cleaned.slice(0, WIRE_PREVIEW_MAX_CHARS)}…` : cleaned;
-		const stub: OversizedSessionEntryStub = {
-			id: entry.id,
-			type: entry.type,
-			parentId: typeof entry.parentId === "string" ? entry.parentId : null,
-			oversized: true,
-			byteLength,
-			preview,
-		};
-		return stub;
-	}
-	return entry as unknown as SessionEntryRecord;
-}
-
 /**
  * Tracks persisted `SessionManager` branch entries already forwarded over the live event stream
  * so regular LLM messages (`user`, `assistant`, `toolResult`, `bashExecution`, `compaction`, etc.)
@@ -873,26 +812,7 @@ export function projectSessionEvent(
 }
 
 const SLASH_COMMAND_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._:/-]{0,127}$/;
-const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g;
 const MAX_COMMAND_DESCRIPTION_CHARS = 256;
-
-/**
- * Sanitizes a Pi `session_info` display name so it strictly satisfies `@pika/protocol`'s
- * `label(LIMITS.maxAgentName)` contract (no ANSI/control characters, collapsed single-line
- * whitespace, bounded to `LIMITS.maxAgentName` UTF-16 code units without splitting a surrogate pair).
- */
-export function normalizeAgentSessionName(raw: unknown): string | undefined {
-	if (typeof raw !== "string") return undefined;
-	const cleaned = sanitize(raw).replace(CONTROL_CHARS_RE, " ").replace(/\s+/g, " ").trim();
-	if (!cleaned) return undefined;
-	if (cleaned.length <= LIMITS.maxAgentName) return cleaned;
-	let cut = cleaned.slice(0, LIMITS.maxAgentName);
-	const lastCode = cut.charCodeAt(cut.length - 1);
-	if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-		cut = cut.slice(0, -1);
-	}
-	return cut.trim() || undefined;
-}
 
 function extractSessionName(session?: AgentSession): string | null {
 	return normalizeAgentSessionName(session?.sessionManager.getSessionName()) ?? null;
@@ -1058,37 +978,19 @@ export function buildApprovalResolutionEntryData(
 	}
 
 	if ("cancelled" in response && response.cancelled === true) {
-		tone = "neutral";
-		decisionLabel = "Cancelled";
+		[tone, decisionLabel] = ["neutral", "Cancelled"];
 	} else if ("choice" in response) {
-		if (response.choice === "apply") {
-			tone = "positive";
-			decisionLabel = "Applied";
-		} else if (response.choice === "approve") {
-			tone = "positive";
-			decisionLabel = "Approved";
-		} else {
-			tone = "negative";
-			decisionLabel = "Denied";
-		}
+		[tone, decisionLabel] =
+			response.choice === "apply" ? ["positive", "Applied"] : response.choice === "approve" ? ["positive", "Approved"] : ["negative", "Denied"];
 	} else if ("confirmed" in response) {
-		if (response.confirmed) {
-			tone = "positive";
-			decisionLabel = "Approved";
-		} else {
-			tone = "negative";
-			decisionLabel = "Denied";
-		}
+		[tone, decisionLabel] = response.confirmed ? ["positive", "Approved"] : ["negative", "Denied"];
 	} else if ("selected" in response) {
-		tone = "positive";
-		decisionLabel = "Submitted";
+		[tone, decisionLabel] = ["positive", "Submitted"];
 		const total = request.method === "findings_picker" ? request.payload.findings.length : undefined;
 		summary = total !== undefined ? `${response.selected.length} of ${total} selected` : `${response.selected.length} selected`;
 	} else if ("value" in response) {
-		tone = "positive";
-		decisionLabel = request.method === "select" ? "Selected" : "Submitted";
-		const trimmed = truncateApprovalText(response.value, MAX_APPROVAL_SUMMARY_CHARS);
-		if (trimmed) summary = trimmed;
+		[tone, decisionLabel] = ["positive", request.method === "select" ? "Selected" : "Submitted"];
+		summary = truncateApprovalText(response.value, MAX_APPROVAL_SUMMARY_CHARS) || undefined;
 	}
 
 	if (!summary) {
@@ -1250,36 +1152,42 @@ async function runWorkerMain(): Promise<void> {
 		});
 	};
 
-	const emitStatus = (runState: string, session?: AgentSession, extra?: { availableCommands?: AgentSlashCommand[] }) => {
-		lastRunState = runState;
-		telemetryBroadcaster?.cancel();
+	const effectiveRunState = (session: AgentSession): string =>
+		pendingUi.size > 0 ? lastRunState : isBusy || session.isStreaming ? "running" : "idle";
+
+	const sessionSnapshotFields = (session?: AgentSession) => {
 		const contextUsage = extractContextUsage(session);
-		const sessionModes = readSessionModes(session?.sessionId);
-		const activeDescendants = computeTotalActiveDescendants(session?.sessionId ?? runtime?.session.sessionId, activeOneShotProcesses);
 		const telemetry = telemetryTracker?.snapshot();
-		sendToParent({
-			type: "status",
-			runState,
+		return {
 			leafId: session?.sessionManager.getLeafId() ?? null,
-			...(session?.sessionId ? { sessionId: session.sessionId } : {}),
 			...(session?.sessionFile ? { sessionFile: session.sessionFile } : {}),
-			...(session ? { name: extractSessionName(session) } : {}),
 			...(session?.model?.provider ? { provider: session.model.provider } : {}),
 			...(session?.model?.id ? { model: session.model.id } : {}),
 			...(session?.thinkingLevel ? { thinking: session.thinkingLevel } : {}),
 			...(currentServiceTier ? { serviceTier: currentServiceTier } : {}),
 			contextUsage: contextUsage ?? null,
 			...(telemetry ? { telemetry } : {}),
-			sessionModes,
-			activeDescendants,
+			sessionModes: readSessionModes(session?.sessionId),
+			activeDescendants: computeTotalActiveDescendants(session?.sessionId ?? runtime?.session.sessionId, activeOneShotProcesses),
+		};
+	};
+
+	const emitStatus = (runState: string, session?: AgentSession, extra?: { availableCommands?: AgentSlashCommand[] }) => {
+		lastRunState = runState;
+		telemetryBroadcaster?.cancel();
+		sendToParent({
+			type: "status",
+			runState,
+			...sessionSnapshotFields(session),
+			...(session?.sessionId ? { sessionId: session.sessionId } : {}),
+			...(session ? { name: extractSessionName(session) } : {}),
 			...(extra?.availableCommands ? { availableCommands: extra.availableCommands } : {}),
 		});
 	};
 
 	const onSessionModesChanged = (changedSessionId: string) => {
 		if (!isReady || !runtime || changedSessionId !== runtime.session.sessionId) return;
-		const effectiveState = pendingUi.size > 0 ? lastRunState : isBusy || runtime.session.isStreaming ? "running" : "idle";
-		emitStatus(effectiveState, runtime.session);
+		emitStatus(effectiveRunState(runtime.session), runtime.session);
 		resetIdleTimer();
 	};
 
@@ -1315,8 +1223,7 @@ async function runWorkerMain(): Promise<void> {
 
 	const onActiveDescendantsChanged = () => {
 		if (!isReady || !runtime) return;
-		const effectiveState = pendingUi.size > 0 ? lastRunState : isBusy || runtime.session.isStreaming ? "running" : "idle";
-		emitStatus(effectiveState, runtime.session);
+		emitStatus(effectiveRunState(runtime.session), runtime.session);
 		resetIdleTimer();
 	};
 
@@ -1348,20 +1255,31 @@ async function runWorkerMain(): Promise<void> {
 		process.exit(0);
 	};
 
-	const resetIdleTimer = (): void => {
-		if (idleTimer) {
-			clearTimeout(idleTimer);
-			idleTimer = undefined;
+	const clearIdleTimer = (): void => {
+		if (!idleTimer) return;
+		clearTimeout(idleTimer);
+		idleTimer = undefined;
+	};
+
+	const applyTierToSession = (session: AgentSession, installWrapper = false): void => {
+		const target = session as unknown as ServiceTierSessionLike;
+		if (installWrapper) installServiceTierWrapper(target, () => currentServiceTier);
+		if (currentServiceTier) forwardServiceTierToSession(target, currentServiceTier, () => currentServiceTier);
+	};
+
+	const scheduleTelemetry = (outcome: { changed: boolean; isBarrier: boolean } | undefined): void => {
+		if (outcome?.changed && isReady) {
+			telemetryBroadcaster?.schedule(() => telemetryTracker?.snapshot(), outcome.isBarrier);
 		}
-		if (hibernating || !Number.isFinite(idleHibernateMs) || idleHibernateMs <= 0) return;
-		if (!canHibernateNow()) return;
+	};
+
+	const resetIdleTimer = (): void => {
+		clearIdleTimer();
+		if (hibernating || !Number.isFinite(idleHibernateMs) || idleHibernateMs <= 0 || !canHibernateNow()) return;
 		idleTimer = setTimeout(() => {
 			idleTimer = undefined;
-			if (canHibernateNow()) {
-				void performHibernate();
-			} else {
-				resetIdleTimer();
-			}
+			if (canHibernateNow()) void performHibernate();
+			else resetIdleTimer();
 		}, idleHibernateMs);
 		idleTimer.unref();
 	};
@@ -1414,84 +1332,47 @@ async function runWorkerMain(): Promise<void> {
 	const newReqId = (): string => `ui-${randomBytes(6).toString("hex")}`;
 
 	const buildUiContext = (): ExtensionUIContext => {
-		const ctx: Record<string, unknown> = {
+		const noop = () => {};
+		const ask = (body: Record<string, unknown>, opts?: { timeout?: number; signal?: AbortSignal }) =>
+			requestUi(
+				{ id: newReqId(), ...body, ...(opts?.timeout ? { timeout: opts.timeout } : {}), createdAt: Date.now() } as PendingAgentUIRequest,
+				opts?.signal,
+			);
+		return {
 			async select(title: string, options: string[], opts?: { timeout?: number; signal?: AbortSignal }) {
-				const ans = await requestUi(
-					{
-						id: newReqId(),
-						method: "select",
-						title,
-						options,
-						...(opts?.timeout ? { timeout: opts.timeout } : {}),
-						createdAt: Date.now(),
-					},
-					opts?.signal,
-				);
+				const ans = await ask({ method: "select", title, options }, opts);
 				return "value" in ans ? ans.value : undefined;
 			},
 			async confirm(title: string, message: string, opts?: { timeout?: number; signal?: AbortSignal }) {
-				const ans = await requestUi(
-					{
-						id: newReqId(),
-						method: "confirm",
-						title,
-						message,
-						...(opts?.timeout ? { timeout: opts.timeout } : {}),
-						createdAt: Date.now(),
-					},
-					opts?.signal,
-				);
+				const ans = await ask({ method: "confirm", title, message }, opts);
 				return "confirmed" in ans ? ans.confirmed : false;
 			},
 			async input(title: string, placeholder?: string, opts?: { timeout?: number; signal?: AbortSignal }) {
-				const ans = await requestUi(
-					{
-						id: newReqId(),
-						method: "input",
-						title,
-						...(placeholder !== undefined ? { placeholder } : {}),
-						...(opts?.timeout ? { timeout: opts.timeout } : {}),
-						createdAt: Date.now(),
-					},
-					opts?.signal,
-				);
+				const ans = await ask({ method: "input", title, ...(placeholder !== undefined ? { placeholder } : {}) }, opts);
 				return "value" in ans ? ans.value : undefined;
 			},
 			async editor(title: string, prefill?: string) {
-				const ans = await requestUi({
-					id: newReqId(),
-					method: "editor",
-					title,
-					...(prefill !== undefined ? { prefill } : {}),
-					createdAt: Date.now(),
-				});
+				const ans = await ask({ method: "editor", title, ...(prefill !== undefined ? { prefill } : {}) });
 				return "value" in ans ? ans.value : undefined;
 			},
 			notify(message: string, type?: "info" | "warning" | "error") {
 				emitEvent({ type: "notify", agentId, message, level: type ?? "info" });
 			},
-			setStatus() {},
-			setWorkingMessage() {},
-			setWidget() {},
-			setFooter() {},
-			setHeader() {},
-			setTitle() {},
-			onTerminalInput() {
-				return () => {};
-			},
-			setEditorText() {},
-			getEditorText() {
-				return "";
-			},
-			pasteToEditor() {},
-			setEditorComponent() {},
-			addAutocompleteProvider() {},
-			getToolsExpanded() {
-				return false;
-			},
-			setToolsExpanded() {},
-		};
-		return ctx as unknown as ExtensionUIContext;
+			setStatus: noop,
+			setWorkingMessage: noop,
+			setWidget: noop,
+			setFooter: noop,
+			setHeader: noop,
+			setTitle: noop,
+			onTerminalInput: () => noop,
+			setEditorText: noop,
+			getEditorText: () => "",
+			pasteToEditor: noop,
+			setEditorComponent: noop,
+			addAutocompleteProvider: noop,
+			getToolsExpanded: () => false,
+			setToolsExpanded: noop,
+		} as unknown as ExtensionUIContext;
 	};
 
 	const initWorker = async (init: WorkerInitMessage): Promise<void> => {
@@ -1679,8 +1560,7 @@ async function runWorkerMain(): Promise<void> {
 			activeServiceProcesses = list.filter((p) => p.kind === "service" && p.running !== false && p.status !== "exited").length;
 			coalescer?.push({ type: "processes_state", agentId, processes: list });
 			if (isReady && runtime && prevOneShot !== activeOneShotProcesses) {
-				const effectiveState = pendingUi.size > 0 ? lastRunState : isBusy || runtime.session.isStreaming ? "running" : "idle";
-				emitStatus(effectiveState, runtime.session);
+				emitStatus(effectiveRunState(runtime.session), runtime.session);
 			}
 			resetIdleTimer();
 		};
@@ -1712,10 +1592,7 @@ async function runWorkerMain(): Promise<void> {
 				settingsManager.setProjectTrusted(true);
 				try {
 					await session.reload();
-					installServiceTierWrapper(session as unknown as ServiceTierSessionLike, () => currentServiceTier);
-					if (currentServiceTier) {
-						forwardServiceTierToSession(session as unknown as ServiceTierSessionLike, currentServiceTier, () => currentServiceTier);
-					}
+					applyTierToSession(session, true);
 					emitStatus(lastRunState, session, {
 						availableCommands: collectAvailableCommands(session),
 					});
@@ -1986,10 +1863,7 @@ async function runWorkerMain(): Promise<void> {
 				},
 			});
 			applyConversationToolAllowlist(session);
-			installServiceTierWrapper(session as unknown as ServiceTierSessionLike, () => currentServiceTier);
-			if (currentServiceTier) {
-				forwardServiceTierToSession(session as unknown as ServiceTierSessionLike, currentServiceTier, () => currentServiceTier);
-			}
+			applyTierToSession(session, true);
 			telemetryTracker?.reset({ preserveChatrooms: true });
 			try {
 				telemetryTracker?.seedFromEntries(session.sessionManager.getBranch(), session.model?.cost as ModelCostLike | undefined);
@@ -2060,9 +1934,7 @@ async function runWorkerMain(): Promise<void> {
 							queueMicrotask(drainDeferred);
 						}
 					}
-					if (telemetryOutcome?.changed && isReady) {
-						telemetryBroadcaster?.schedule(() => telemetryTracker?.snapshot(), telemetryOutcome.isBarrier);
-					}
+					scheduleTelemetry(telemetryOutcome);
 					return;
 				}
 
@@ -2080,9 +1952,7 @@ async function runWorkerMain(): Promise<void> {
 							);
 						}
 					}
-					if (telemetryOutcome?.changed && isReady) {
-						telemetryBroadcaster?.schedule(() => telemetryTracker?.snapshot(), telemetryOutcome.isBarrier);
-					}
+					scheduleTelemetry(telemetryOutcome);
 					return;
 				}
 
@@ -2100,10 +1970,7 @@ async function runWorkerMain(): Promise<void> {
 				let statusEmitted = false;
 				if (event.type === "agent_start") {
 					isBusy = true;
-					if (idleTimer) {
-						clearTimeout(idleTimer);
-						idleTimer = undefined;
-					}
+					clearIdleTimer();
 					emitStatus("running", session);
 					statusEmitted = true;
 				} else if (
@@ -2112,7 +1979,7 @@ async function runWorkerMain(): Promise<void> {
 					event.type === "thinking_level_changed" ||
 					event.type === "session_info_changed"
 				) {
-					emitStatus(pendingUi.size > 0 ? lastRunState : isBusy || session.isStreaming ? "running" : "idle", session);
+					emitStatus(effectiveRunState(session), session);
 					statusEmitted = true;
 				} else if (event.type === "agent_end") {
 					// Emit live metadata on agent_end without claiming idle while post-run settlement is still active.
@@ -2127,16 +1994,12 @@ async function runWorkerMain(): Promise<void> {
 					statusEmitted = true;
 					resetIdleTimer();
 				}
-				if (projected) {
-					coalescer?.push(projected);
-				}
-				if (!statusEmitted && telemetryOutcome?.changed && isReady) {
-					telemetryBroadcaster?.schedule(() => telemetryTracker?.snapshot(), telemetryOutcome.isBarrier);
-				}
+				if (projected) coalescer?.push(projected);
+				if (!statusEmitted) scheduleTelemetry(telemetryOutcome);
 			});
 			// If this bind happened after initial startup (e.g., /molt, /new, /fork, switchSession), emit updated status immediately.
 			if (isReady) {
-				emitStatus(pendingUi.size > 0 ? lastRunState : isBusy || session.isStreaming ? "running" : "idle", session, {
+				emitStatus(effectiveRunState(session), session, {
 					availableCommands: collectAvailableCommands(session),
 				});
 				const reboundBoard = swarmBoardsRegistry.boards.get(session.sessionId);
@@ -2160,27 +2023,13 @@ async function runWorkerMain(): Promise<void> {
 			? runtime.session.getActiveToolNames()
 			: runtime.session.getAllTools().map((t) => t.name);
 		const availableCommands = collectAvailableCommands(runtime.session);
-		const contextUsage = extractContextUsage(runtime.session);
-		const sessionModes = readSessionModes(runtime.session.sessionId);
-		const activeDescendants = computeActiveDescendants();
-		const initialTelemetry = telemetryTracker?.snapshot();
-		const sessionName = extractSessionName(runtime.session);
 		isReady = true;
 		sendToParent({
 			type: "ready",
 			sessionId: runtime.session.sessionId,
-			...(runtime.session.sessionFile ? { sessionFile: runtime.session.sessionFile } : {}),
-			leafId: runtime.session.sessionManager.getLeafId(),
-			name: sessionName,
-			...(runtime.session.model?.provider ? { provider: runtime.session.model.provider } : {}),
-			...(runtime.session.model?.id ? { model: runtime.session.model.id } : {}),
-			...(runtime.session.thinkingLevel ? { thinking: runtime.session.thinkingLevel } : {}),
-			...(currentServiceTier ? { serviceTier: currentServiceTier } : {}),
-			contextUsage: contextUsage ?? null,
-			...(initialTelemetry ? { telemetry: initialTelemetry } : {}),
-			sessionModes,
+			name: extractSessionName(runtime.session),
+			...sessionSnapshotFields(runtime.session),
 			availableCommands,
-			activeDescendants,
 			tools: activeTools,
 			chdirDisabled: Boolean((process.chdir as unknown as { disabled?: boolean }).disabled),
 		});
@@ -2230,13 +2079,41 @@ async function runWorkerMain(): Promise<void> {
 		}
 	};
 
+	const settleIdleIfReady = (session: AgentSession): void => {
+		if (!session.isStreaming && pendingUi.size === 0) {
+			isBusy = false;
+			emitStatus("idle", session);
+			resetIdleTimer();
+		}
+	};
+
+	const compactSession = async (session: AgentSession, instructions?: string): Promise<Record<string, unknown>> => {
+		const result = await session.compact(instructions);
+		flushSessionEntries();
+		emitStatus(lastRunState, session);
+		return { summary: result.summary, firstKeptEntryId: result.firstKeptEntryId, leafId: session.sessionManager.getLeafId() };
+	};
+
+	const startNewSession = async (parentSession?: string): Promise<Record<string, unknown>> => {
+		const res = await runtime!.newSession(parentSession ? { parentSession } : undefined);
+		if (!res.cancelled) isBusy = false;
+		emitStatus(isBusy ? lastRunState : "idle", runtime!.session, {
+			availableCommands: collectAvailableCommands(runtime!.session),
+		});
+		resetIdleTimer();
+		return {
+			cancelled: res.cancelled,
+			sessionId: runtime!.session.sessionId,
+			...(runtime!.session.sessionFile ? { sessionFile: runtime!.session.sessionFile } : {}),
+			leafId: runtime!.session.sessionManager.getLeafId(),
+		};
+	};
+
 	const runPromptCommand = (
 		command: { message: string; images?: AgentImage[]; streamingBehavior?: "steer" | "followUp" },
 		options?: { onTurnPromise?: (promise: Promise<void>) => void },
 	): Promise<Record<string, unknown>> => {
-		if (!runtime) {
-			return Promise.reject(new Error("worker not initialized"));
-		}
+		if (!runtime) return Promise.reject(new Error("worker not initialized"));
 		const session = runtime.session;
 		// Ensure any unmatched trailing toolCall from a prior crash is closed with a synthetic interrupted result
 		repairUnmatchedTrailingToolCalls(session.sessionManager);
@@ -2248,36 +2125,13 @@ async function runWorkerMain(): Promise<void> {
 			const spaceIdx = trimmed.indexOf(" ");
 			const cmdName = (spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx)).trim();
 			const cmdArgs = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
-			const hasExtCmd = Boolean(session.extensionRunner?.getCommand?.(cmdName));
-			if (!hasExtCmd && cmdName === "compact") {
-				return (async () => {
-					const result = await session.compact(cmdArgs || undefined);
-					flushSessionEntries();
-					emitStatus(lastRunState, session);
-					return {
-						handledCommand: "compact",
-						summary: result.summary,
-						firstKeptEntryId: result.firstKeptEntryId,
-						leafId: session.sessionManager.getLeafId(),
-					};
-				})();
-			}
-			if (!hasExtCmd && cmdName === "new") {
-				return (async () => {
-					const res = await runtime!.newSession();
-					if (!res.cancelled) isBusy = false;
-					emitStatus(isBusy ? lastRunState : "idle", runtime!.session, {
-						availableCommands: collectAvailableCommands(runtime!.session),
-					});
-					resetIdleTimer();
-					return {
-						handledCommand: "new",
-						cancelled: res.cancelled,
-						sessionId: runtime!.session.sessionId,
-						...(runtime!.session.sessionFile ? { sessionFile: runtime!.session.sessionFile } : {}),
-						leafId: runtime!.session.sessionManager.getLeafId(),
-					};
-				})();
+			if (!session.extensionRunner?.getCommand?.(cmdName)) {
+				if (cmdName === "compact") {
+					return compactSession(session, cmdArgs || undefined).then((r) => ({ handledCommand: "compact", ...r }));
+				}
+				if (cmdName === "new") {
+					return startNewSession().then((r) => ({ handledCommand: "new", ...r }));
+				}
 			}
 		}
 
@@ -2309,15 +2163,10 @@ async function runWorkerMain(): Promise<void> {
 					preflightResult: (disposition) => {
 						if (disposition === "started") {
 							isBusy = true;
-							if (idleTimer) {
-								clearTimeout(idleTimer);
-								idleTimer = undefined;
-							}
+							clearIdleTimer();
 							emitStatus("running", session);
-						} else if (disposition === "handled" && !session.isStreaming && pendingUi.size === 0) {
-							isBusy = false;
-							emitStatus("idle", session);
-							resetIdleTimer();
+						} else if (disposition === "handled") {
+							settleIdleIfReady(session);
 						}
 						replyOk({ disposition });
 					},
@@ -2326,36 +2175,22 @@ async function runWorkerMain(): Promise<void> {
 				.then(() => {
 					flushSessionEntries();
 					if (!replied) {
-						if (!session.isStreaming && pendingUi.size === 0) {
-							isBusy = false;
-							emitStatus("idle", session);
-							resetIdleTimer();
-						}
+						settleIdleIfReady(session);
 						replyOk();
-					} else if (!session.isStreaming && pendingUi.size === 0 && (isBusy || lastRunState !== "idle")) {
-						isBusy = false;
-						emitStatus("idle", session);
-						resetIdleTimer();
+					} else if (isBusy || lastRunState !== "idle") {
+						settleIdleIfReady(session);
 					}
 				})
 				.catch((error) => {
 					if (!replied) {
 						replyErr(error);
 					} else if (options?.onTurnPromise) {
-						if (!session.isStreaming && pendingUi.size === 0) {
-							isBusy = false;
-							emitStatus("idle", session);
-							resetIdleTimer();
-						}
+						settleIdleIfReady(session);
 						throw error;
 					} else {
 						process.stderr.write(`agent-host prompt error: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
 					}
-					if (!session.isStreaming && pendingUi.size === 0) {
-						isBusy = false;
-						emitStatus("idle", session);
-						resetIdleTimer();
-					}
+					settleIdleIfReady(session);
 				})
 				.finally(() => {
 					promptUiListeners.delete(onUi);
@@ -2366,8 +2201,12 @@ async function runWorkerMain(): Promise<void> {
 	};
 
 	const executeCommand = async (reqId: string, command: AgentCommand): Promise<void> => {
+		const replyOk = (data?: Record<string, unknown>) =>
+			sendToParent({ type: "command_reply", reqId, ok: true, ...(data ? { data } : {}) });
+		const replyErr = (code: "io" | "not_found", message: string) =>
+			sendToParent({ type: "command_reply", reqId, ok: false, code, message });
 		if (!runtime) {
-			sendToParent({ type: "command_reply", reqId, ok: false, code: "io", message: "worker not initialized" });
+			replyErr("io", "worker not initialized");
 			return;
 		}
 		if (command.type !== "abort" && initialBootstrapPromise) {
@@ -2376,138 +2215,81 @@ async function runWorkerMain(): Promise<void> {
 		const session = runtime.session;
 		try {
 			switch (command.type) {
-				case "prompt": {
-					const data = await runPromptCommand(command);
-					sendToParent({ type: "command_reply", reqId, ok: true, data });
+				case "prompt":
+					replyOk(await runPromptCommand(command));
 					return;
-				}
-				case "steer": {
+				case "steer":
 					await session.steer(command.message, command.images);
-					sendToParent({ type: "command_reply", reqId, ok: true });
+					replyOk();
 					return;
-				}
-				case "follow_up": {
+				case "follow_up":
 					await session.followUp(command.message, command.images);
-					sendToParent({ type: "command_reply", reqId, ok: true });
+					replyOk();
 					return;
-				}
-				case "abort": {
+				case "abort":
 					await session.abort();
 					isBusy = false;
 					emitStatus("idle", session);
 					resetIdleTimer();
-					sendToParent({ type: "command_reply", reqId, ok: true });
+					replyOk();
 					return;
-				}
 				case "set_model": {
 					let found = runtime.services.modelRuntime.getModel(command.provider, command.modelId);
 					if (!found) {
 						try {
-							await runtime.services.modelRuntime.refresh({
-								providers: [command.provider],
-								allowNetwork: true,
-								force: true,
-							});
+							await runtime.services.modelRuntime.refresh({ providers: [command.provider], allowNetwork: true, force: true });
 							found = runtime.services.modelRuntime.getModel(command.provider, command.modelId);
 						} catch {
 							// Best-effort refresh on model lookup miss.
 						}
 					}
 					if (!found) {
-						sendToParent({
-							type: "command_reply",
-							reqId,
-							ok: false,
-							code: "not_found",
-							message: `model ${command.provider}/${command.modelId} not found`,
-						});
+						replyErr("not_found", `model ${command.provider}/${command.modelId} not found`);
 						return;
 					}
 					await session.setModel(found);
-					if (command.thinking !== undefined) {
-						session.setThinkingLevel(command.thinking as never);
-					}
+					if (command.thinking !== undefined) session.setThinkingLevel(command.thinking as never);
 					if (command.serviceTier && isServiceTier(command.serviceTier)) {
 						currentServiceTier = command.serviceTier;
-						forwardServiceTierToSession(session as unknown as ServiceTierSessionLike, currentServiceTier, () => currentServiceTier);
+						applyTierToSession(session);
 					}
 					flushSessionEntries();
 					emitStatus(lastRunState, session);
-					sendToParent({
-						type: "command_reply",
-						reqId,
-						ok: true,
-						data: {
-							provider: found.provider,
-							model: found.id,
-							...(session.thinkingLevel ? { thinking: session.thinkingLevel } : {}),
-							...(currentServiceTier ? { serviceTier: currentServiceTier } : {}),
-						},
+					replyOk({
+						provider: found.provider,
+						model: found.id,
+						...(session.thinkingLevel ? { thinking: session.thinkingLevel } : {}),
+						...(currentServiceTier ? { serviceTier: currentServiceTier } : {}),
 					});
 					return;
 				}
-				case "set_thinking_level": {
+				case "set_thinking_level":
 					session.setThinkingLevel(command.level as never);
 					flushSessionEntries();
 					emitStatus(lastRunState, session);
-					sendToParent({ type: "command_reply", reqId, ok: true, data: { thinking: session.thinkingLevel } });
+					replyOk({ thinking: session.thinkingLevel });
 					return;
-				}
-				case "set_service_tier": {
+				case "set_service_tier":
 					currentServiceTier = command.serviceTier;
-					forwardServiceTierToSession(session as unknown as ServiceTierSessionLike, currentServiceTier, () => currentServiceTier);
+					applyTierToSession(session);
 					emitStatus(lastRunState, session);
-					sendToParent({ type: "command_reply", reqId, ok: true, data: { serviceTier: currentServiceTier } });
+					replyOk({ serviceTier: currentServiceTier });
 					return;
-				}
-				case "compact": {
-					const result = await session.compact(command.customInstructions);
-					flushSessionEntries();
-					emitStatus(lastRunState, session);
-					sendToParent({
-						type: "command_reply",
-						reqId,
-						ok: true,
-						data: { summary: result.summary, firstKeptEntryId: result.firstKeptEntryId, leafId: session.sessionManager.getLeafId() },
-					});
+				case "compact":
+					replyOk(await compactSession(session, command.customInstructions));
 					return;
-				}
-				case "new_session": {
-					const res = await runtime.newSession(command.parentSession ? { parentSession: command.parentSession } : undefined);
-					if (!res.cancelled) isBusy = false;
-					emitStatus(isBusy ? lastRunState : "idle", runtime.session, {
-						availableCommands: collectAvailableCommands(runtime.session),
-					});
-					resetIdleTimer();
-					sendToParent({
-						type: "command_reply",
-						reqId,
-						ok: true,
-						data: {
-							cancelled: res.cancelled,
-							sessionId: runtime.session.sessionId,
-							...(runtime.session.sessionFile ? { sessionFile: runtime.session.sessionFile } : {}),
-							leafId: runtime.session.sessionManager.getLeafId(),
-						},
-					});
+				case "new_session":
+					replyOk(await startNewSession(command.parentSession));
 					return;
-				}
 				case "fork": {
 					const res = await runtime.fork(command.entryId);
-					emitStatus(lastRunState, runtime.session, {
-						availableCommands: collectAvailableCommands(runtime.session),
-					});
-					sendToParent({
-						type: "command_reply",
-						reqId,
-						ok: true,
-						data: {
-							cancelled: res.cancelled,
-							...(res.selectedText ? { selectedText: res.selectedText } : {}),
-							sessionId: runtime.session.sessionId,
-							...(runtime.session.sessionFile ? { sessionFile: runtime.session.sessionFile } : {}),
-							leafId: runtime.session.sessionManager.getLeafId(),
-						},
+					emitStatus(lastRunState, runtime.session, { availableCommands: collectAvailableCommands(runtime.session) });
+					replyOk({
+						cancelled: res.cancelled,
+						...(res.selectedText ? { selectedText: res.selectedText } : {}),
+						sessionId: runtime.session.sessionId,
+						...(runtime.session.sessionFile ? { sessionFile: runtime.session.sessionFile } : {}),
+						leafId: runtime.session.sessionManager.getLeafId(),
 					});
 					return;
 				}
@@ -2520,27 +2302,12 @@ async function runWorkerMain(): Promise<void> {
 					});
 					flushSessionEntries();
 					emitStatus(lastRunState, session);
-					sendToParent({
-						type: "command_reply",
-						reqId,
-						ok: true,
-						data: {
-							cancelled: res.cancelled,
-							aborted: res.aborted ?? false,
-							leafId: session.sessionManager.getLeafId(),
-						},
-					});
+					replyOk({ cancelled: res.cancelled, aborted: res.aborted ?? false, leafId: session.sessionManager.getLeafId() });
 					return;
 				}
 			}
 		} catch (error) {
-			sendToParent({
-				type: "command_reply",
-				reqId,
-				ok: false,
-				code: "io",
-				message: error instanceof Error ? error.message : String(error),
-			});
+			replyErr("io", error instanceof Error ? error.message : String(error));
 		}
 	};
 
@@ -2565,11 +2332,8 @@ async function runWorkerMain(): Promise<void> {
 			case "set_service_tier": {
 				currentServiceTier = msg.serviceTier;
 				if (runtime) {
-					forwardServiceTierToSession(runtime.session as unknown as ServiceTierSessionLike, currentServiceTier, () => currentServiceTier);
-					if (isReady) {
-						const effectiveState = pendingUi.size > 0 ? lastRunState : isBusy || runtime.session.isStreaming ? "running" : "idle";
-						emitStatus(effectiveState, runtime.session);
-					}
+					applyTierToSession(runtime.session);
+					if (isReady) emitStatus(effectiveRunState(runtime.session), runtime.session);
 				}
 				sendToParent({ type: "set_service_tier_reply", reqId: msg.reqId, ok: true, serviceTier: currentServiceTier });
 				return;
@@ -2606,8 +2370,7 @@ async function runWorkerMain(): Promise<void> {
 				void dispatchHostStopTask(msg.target).then(
 					(result) => {
 						if (runtime) {
-							const effectiveState = pendingUi.size > 0 ? lastRunState : isBusy || runtime.session.isStreaming ? "running" : "idle";
-							emitStatus(effectiveState, runtime.session);
+							emitStatus(effectiveRunState(runtime.session), runtime.session);
 							resetIdleTimer();
 						}
 						sendToParent({ type: "stop_task_reply", reqId: msg.reqId, ok: true, result });
@@ -2735,29 +2498,6 @@ async function runWorkerMain(): Promise<void> {
 
 if (isRunningAsEntrypoint()) {
 	void runWorkerMain();
-}
-
-/** Helper to read the header of a session JSONL file without opening/mutating it via SessionManager. */
-export function readSessionFileHeader(
-	filePath: string,
-): { id: string; cwd?: string; parentSession?: string; timestamp?: string } | undefined {
-	if (!existsSync(filePath)) return undefined;
-	try {
-		const content = readFileSync(filePath, "utf8");
-		const nl = content.indexOf("\n");
-		const firstLine = (nl >= 0 ? content.slice(0, nl) : content).trim();
-		if (!firstLine) return undefined;
-		const parsed = JSON.parse(firstLine) as Record<string, unknown>;
-		if (parsed.type !== "session" || typeof parsed.id !== "string" || !parsed.id) return undefined;
-		return {
-			id: parsed.id,
-			...(typeof parsed.cwd === "string" ? { cwd: parsed.cwd } : {}),
-			...(typeof parsed.parentSession === "string" ? { parentSession: parsed.parentSession } : {}),
-			...(typeof parsed.timestamp === "string" ? { timestamp: parsed.timestamp } : {}),
-		};
-	} catch {
-		return undefined;
-	}
 }
 
 /** Helper exported for tests: validates `DefaultResourceLoader({ noExtensions: true, noThemes: true })` built-in wiring. */

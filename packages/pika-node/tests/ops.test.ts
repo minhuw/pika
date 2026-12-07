@@ -45,7 +45,7 @@ import {
 	verifyManifestSignature,
 } from "../src/upgrade.ts";
 import { probeDaemonSocketWelcome, runSupervisedActivation } from "../src/upgrade-supervisor.mjs";
-import { ROOT, tempHome } from "./support.ts";
+import { MOCK_AGENT_WORKER, ROOT, tempHome, tempWorkspace } from "./support.ts";
 
 const VALID_CREDENTIAL = `pkn_${"A".repeat(43)}`;
 const VALID_SECRET = `pkt_${"B".repeat(43)}`;
@@ -62,6 +62,14 @@ function makeTempHome() {
 	cleanups.push(home.cleanup);
 	return home;
 }
+
+function makeTempDir() {
+	const ws = tempWorkspace();
+	cleanups.push(ws.cleanup);
+	return ws.dir;
+}
+
+const writeJson600 = (file: string, data: unknown) => writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
 
 describe("join (RFC-004 §3.1.2)", () => {
 	it("parses valid join tickets and normalizes hex pin to lowercase", () => {
@@ -472,6 +480,28 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 		};
 	}
 
+	const makeFixtureFetch =
+		(fx: ReturnType<typeof makeTestReleaseFixture>, manifestSuffix = "manifest.json"): typeof fetch =>
+		async (url) =>
+			String(url).endsWith(manifestSuffix)
+				? new Response(JSON.stringify(fx.envelope), { status: 200 })
+				: new Response(new Uint8Array(fx.artifactBytes), { status: 200 });
+
+	const makeTestAgentManager = (
+		home: ReturnType<typeof makeTempHome>,
+		wsDir: string,
+		opts: { config?: () => Config; log?: (line: string) => void } = {},
+	) =>
+		new AgentManager({
+			paths: home,
+			userHome: wsDir,
+			config: opts.config ?? (() => ({ version: 1 })),
+			place: () => undefined,
+			broadcast: () => {},
+			log: opts.log ?? (() => {}),
+			workerPath: MOCK_AGENT_WORKER,
+		});
+
 	it("ships a valid Ed25519 embedded publisher public key PEM", () => {
 		const keyObj = createPublicKey(EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM);
 		expect(keyObj.asymmetricKeyType).toBe("ed25519");
@@ -597,12 +627,7 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 				currentBuildNumber: 10,
 				releaseUrl: "https://releases.example.com/manifest.json",
 				publisherPublicKey: badShaFx.publicKeyPem,
-				fetchFn: async (url) => {
-					if (String(url).endsWith("manifest.json")) {
-						return new Response(JSON.stringify(badShaFx.envelope), { status: 200 });
-					}
-					return new Response(new Uint8Array(badShaFx.artifactBytes), { status: 200 });
-				},
+				fetchFn: makeFixtureFetch(badShaFx),
 			}),
 		).rejects.toMatchObject({ code: "conflict" });
 		expect(existsSync(home.runtimeLink)).toBe(false);
@@ -621,12 +646,7 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 			buildNumber: 1,
 		};
 
-		const fetchFn: typeof fetch = async (url) => {
-			if (String(url).endsWith("manifest.json")) {
-				return new Response(JSON.stringify(fx.envelope), { status: 200 });
-			}
-			return new Response(new Uint8Array(fx.artifactBytes), { status: 200 });
-		};
+		const fetchFn = makeFixtureFetch(fx);
 
 		const aborted = await performUpgrade({
 			paths: home,
@@ -679,12 +699,7 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 		};
 		saveConfig(home, config);
 
-		const fetchFn: typeof fetch = async (url) => {
-			if (String(url).endsWith("pika-node-manifest.json")) {
-				return new Response(JSON.stringify(fx.envelope), { status: 200 });
-			}
-			return new Response(new Uint8Array(fx.artifactBytes), { status: 200 });
-		};
+		const fetchFn = makeFixtureFetch(fx, "pika-node-manifest.json");
 
 		// 1. Staging without activateTarget unpacks runnable cli.ts + records pending-upgrade.json,
 		//    and MUST NOT commit config.buildNumber before the target daemon boots.
@@ -767,10 +782,7 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 				releaseUrl: "https://releases.example.com/pika-node-manifest.json",
 				publisherPublicKey: fx8.publicKeyPem,
 				activateTarget: async () => ({ version: "0.7.0", buildNumber: 7 }),
-				fetchFn: async (url) =>
-					String(url).endsWith("pika-node-manifest.json")
-						? new Response(JSON.stringify(fx8.envelope), { status: 200 })
-						: new Response(new Uint8Array(fx8.artifactBytes), { status: 200 }),
+				fetchFn: makeFixtureFetch(fx8, "pika-node-manifest.json"),
 			}),
 		).rejects.toMatchObject({ code: "conflict" });
 		expect(readlinkSync(home.runtimeLink)).toBe(linkTarget);
@@ -796,8 +808,7 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 		writeFileSync(join(badDir, "packages", "pika-node", "src", "cli.ts"), "// bad\n");
 		symlinkSync(prevDir, home.runtimeLink);
 
-		const fakeHomeDir = mkdtempSync(join(tmpdir(), "pika-sup-launchd-"));
-		cleanups.push(() => rmSync(fakeHomeDir, { recursive: true, force: true }));
+		const fakeHomeDir = makeTempDir();
 		const plistPath = join(fakeHomeDir, "Library", "LaunchAgents", "com.pika.node.plist");
 		mkdirSync(join(fakeHomeDir, "Library", "LaunchAgents"), { recursive: true });
 		const originalPlist = [
@@ -862,8 +873,7 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 
 	it("accepts real scripts/release-node.mjs self-contained tarball end-to-end and boots candidate daemon on socket", async () => {
 		const home = makeTempHome();
-		const outDir = mkdtempSync(join(tmpdir(), "pika-release-e2e-"));
-		cleanups.push(() => rmSync(outDir, { recursive: true, force: true }));
+		const outDir = makeTempDir();
 
 		const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 		const keyFile = join(outDir, "test-ed25519.pem");
@@ -1050,133 +1060,40 @@ process.on("SIGINT", stop);
 
 	it("preserves unknown optional fields round-trip on same-schema v1 load -> modify -> save across node state files", async () => {
 		const home = makeTempHome();
-		const wsDir = mkdtempSync(join(tmpdir(), "pika-v1-roundtrip-ws-"));
-		cleanups.push(() => rmSync(wsDir, { recursive: true, force: true }));
+		const wsDir = makeTempDir();
 
 		// Seed v1 config.json (including nested server unknown field), clients.json, pending.json, agents.json, conversations.json, and session-index.json with unknown future fields.
-		writeFileSync(
-			home.config,
-			`${JSON.stringify(
-				{
-					version: 1,
-					desktop: "off",
-					server: {
-						url: "https://hub.example.com",
-						credential: `pkn_${"a".repeat(43)}`,
-						futureServerRegion: "us-west",
-					},
-					futureConfigChannel: { canary: true },
-				},
-				null,
-				2,
-			)}\n`,
-			{ mode: 0o600 },
-		);
-		writeFileSync(
-			home.pending,
-			`${JSON.stringify({ version: 1, futurePendingTop: "keep-pending-top", pending: [] }, null, 2)}\n`,
-			{ mode: 0o600 },
-		);
-		writeFileSync(
-			home.clients,
-			`${JSON.stringify(
-				{
-					version: 1,
-					futureClientsMeta: "keep-top",
-					clients: [
-						{
-							fingerprint: "a".repeat(64),
-							publicKey: "pubA",
-							label: "Old",
-							addedAt: 1000,
-							role: "member",
-							futureClientTag: "keep-entry",
-						},
-					],
-				},
-				null,
-				2,
-			)}\n`,
-			{ mode: 0o600 },
-		);
-		writeFileSync(
-			home.agents,
-			`${JSON.stringify(
-				{
-					version: 1,
-					futureAgentsTop: { schemaHint: "1.2" },
-					agents: [
-						{
-							agentId: "a_keep_1",
-							sessionId: "sess_keep_1",
-							rootSessionId: "sess_keep_1",
-							kind: "agent",
-							cwd: wsDir,
-							realCwd: wsDir,
-							name: "Before Rename",
-							archived: false,
-							pinned: false,
-							generation: 1,
-							leafId: null,
-							createdAt: 1000,
-							updatedAt: 1000,
-							runState: "hibernated",
-							futureAgentField: { label: "preserve-agent" },
-						},
-					],
-				},
-				null,
-				2,
-			)}\n`,
-			{ mode: 0o600 },
-		);
-		writeFileSync(
-			home.conversations,
-			`${JSON.stringify(
-				{
-					version: 1,
-					futureConvsTop: "preserve-convs-top",
-					conversations: [
-						{
-							agentId: "c_keep_1",
-							sessionId: "sess_conv_1",
-							rootSessionId: "sess_conv_1",
-							kind: "conversation",
-							cwd: wsDir,
-							realCwd: wsDir,
-							name: "Conv Before",
-							archived: false,
-							pinned: false,
-							generation: 1,
-							leafId: null,
-							createdAt: 1000,
-							updatedAt: 1000,
-							runState: "hibernated",
-							futureConvField: ["keep-conv"],
-						},
-					],
-				},
-				null,
-				2,
-			)}\n`,
-			{ mode: 0o600 },
-		);
-		writeFileSync(
-			home.sessionIndex,
-			`${JSON.stringify(
-				{
-					version: 1,
-					futureIndexTop: 42,
-					entries: {
-						sess_keep_1: { agentId: "a_keep_1", kind: "agent", futureIdxFlag: true },
-						sess_conv_1: { agentId: "c_keep_1", kind: "conversation", futureIdxFlag: "conv" },
-					},
-				},
-				null,
-				2,
-			)}\n`,
-			{ mode: 0o600 },
-		);
+		writeJson600(home.config, {
+			version: 1,
+			desktop: "off",
+			server: { url: "https://hub.example.com", credential: `pkn_${"a".repeat(43)}`, futureServerRegion: "us-west" },
+			futureConfigChannel: { canary: true },
+		});
+		writeJson600(home.pending, { version: 1, futurePendingTop: "keep-pending-top", pending: [] });
+		writeJson600(home.clients, {
+			version: 1,
+			futureClientsMeta: "keep-top",
+			clients: [{ fingerprint: "a".repeat(64), publicKey: "pubA", label: "Old", addedAt: 1000, role: "member", futureClientTag: "keep-entry" }],
+		});
+		const baseRecord = { cwd: wsDir, realCwd: wsDir, archived: false, pinned: false, generation: 1, leafId: null, createdAt: 1000, updatedAt: 1000, runState: "hibernated" };
+		writeJson600(home.agents, {
+			version: 1,
+			futureAgentsTop: { schemaHint: "1.2" },
+			agents: [{ ...baseRecord, agentId: "a_keep_1", sessionId: "sess_keep_1", rootSessionId: "sess_keep_1", kind: "agent", name: "Before Rename", futureAgentField: { label: "preserve-agent" } }],
+		});
+		writeJson600(home.conversations, {
+			version: 1,
+			futureConvsTop: "preserve-convs-top",
+			conversations: [{ ...baseRecord, agentId: "c_keep_1", sessionId: "sess_conv_1", rootSessionId: "sess_conv_1", kind: "conversation", name: "Conv Before", futureConvField: ["keep-conv"] }],
+		});
+		writeJson600(home.sessionIndex, {
+			version: 1,
+			futureIndexTop: 42,
+			entries: {
+				sess_keep_1: { agentId: "a_keep_1", kind: "agent", futureIdxFlag: true },
+				sess_conv_1: { agentId: "c_keep_1", kind: "conversation", futureIdxFlag: "conv" },
+			},
+		});
 
 		// 1. Modify a known field in config.json and save -> top-level & nested server unknown fields must survive.
 		const cfg = loadConfig(home);
@@ -1203,15 +1120,7 @@ process.on("SIGINT", stop);
 		expect(savedClients.clients.find((c) => c.fingerprint === "a".repeat(64))?.futureClientTag).toBe("keep-entry");
 
 		// 3. Load catalogs with AgentManager, mutate known fields on agent & conversation, and save -> unknown fields must survive.
-		const manager = new AgentManager({
-			paths: home,
-			userHome: wsDir,
-			config: () => loadConfig(home),
-			place: () => undefined,
-			broadcast: () => {},
-			log: () => {},
-			workerPath: join(ROOT, "tests", "fixtures", "mock-agent-host.mjs"),
-		});
+		const manager = makeTestAgentManager(home, wsDir, { config: () => loadConfig(home) });
 		try {
 			await manager.archive({ agentId: "a_keep_1", archived: true, pinned: true });
 			await manager.archive({ agentId: "c_keep_1", archived: false, pinned: true });
@@ -1296,8 +1205,7 @@ process.on("SIGINT", stop);
 
 	it("refuses to overwrite future-version agents.json, conversations.json, and session-index.json on real rollback write-back", async () => {
 		const home = makeTempHome();
-		const wsDir = mkdtempSync(join(tmpdir(), "pika-agent-rollback-ws-"));
-		cleanups.push(() => rmSync(wsDir, { recursive: true, force: true }));
+		const wsDir = makeTempDir();
 
 		const futureAgents = `${JSON.stringify({ version: 2, agents: [{ agentId: "future-a1", sessionId: "s-fut" }] }, null, 2)}\n`;
 		const futureConvs = `${JSON.stringify({ version: 2, conversations: [{ agentId: "future-c1", sessionId: "c-fut" }] }, null, 2)}\n`;
@@ -1307,15 +1215,7 @@ process.on("SIGINT", stop);
 		writeFileSync(home.sessionIndex, futureIdx, { mode: 0o600 });
 
 		const logs: string[] = [];
-		const manager = new AgentManager({
-			paths: home,
-			userHome: wsDir,
-			config: () => ({ version: 1 }),
-			place: () => undefined,
-			broadcast: () => {},
-			log: (line) => logs.push(line),
-			workerPath: join(ROOT, "tests", "fixtures", "mock-agent-host.mjs"),
-		});
+		const manager = makeTestAgentManager(home, wsDir, { log: (line) => logs.push(line) });
 		try {
 			// Trigger an actual `#saveCatalog()` write-back by spawning a session while v2 files exist on disk.
 			await manager.spawn(undefined, { cwd: wsDir, name: "Rollback Guard Test" });

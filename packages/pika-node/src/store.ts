@@ -161,38 +161,29 @@ export function loadConfig(p: Paths): Config {
 	if (names) config.checkoutNames = names;
 	const settings = byId<CheckoutSettings>("checkoutSettings", isCheckoutSettings, "settings");
 	if (settings) config.checkoutSettings = settings;
-	if (raw.piPath !== undefined) {
-		if (typeof raw.piPath !== "string" || !isAbsolutePath(raw.piPath)) throw new Error(`${p.config}: piPath must be an absolute path`);
-		config.piPath = raw.piPath;
-	}
+	const expectAbsPath = (key: "piPath" | "rtcHelperPath") => {
+		const val = raw[key];
+		if (val === undefined) return;
+		if (typeof val !== "string" || !isAbsolutePath(val)) throw new Error(`${p.config}: ${key} must be an absolute path`);
+		config[key] = val;
+	};
+	const expectIntRange = (key: "hostWorkerMaxOldSpaceMb" | "dreamIdleMinutes", min: number, max: number) => {
+		const val = raw[key];
+		if (val === undefined) return;
+		if (typeof val !== "number" || !Number.isSafeInteger(val) || val < min || val > max) {
+			throw new Error(`${p.config}: ${key} must be an integer between ${min} and ${max}`);
+		}
+		config[key] = val;
+	};
+	expectAbsPath("piPath");
 	if (raw.desktop !== undefined) {
 		if (raw.desktop !== "off" && raw.desktop !== "view" && raw.desktop !== "control") {
 			throw new Error(`${p.config}: desktop must be "off", "view", or "control"`);
 		}
 		config.desktop = raw.desktop;
 	}
-	if (raw.hostWorkerMaxOldSpaceMb !== undefined) {
-		if (
-			typeof raw.hostWorkerMaxOldSpaceMb !== "number" ||
-			!Number.isSafeInteger(raw.hostWorkerMaxOldSpaceMb) ||
-			raw.hostWorkerMaxOldSpaceMb < 256 ||
-			raw.hostWorkerMaxOldSpaceMb > 32_768
-		) {
-			throw new Error(`${p.config}: hostWorkerMaxOldSpaceMb must be an integer between 256 and 32768`);
-		}
-		config.hostWorkerMaxOldSpaceMb = raw.hostWorkerMaxOldSpaceMb;
-	}
-	if (raw.dreamIdleMinutes !== undefined) {
-		if (
-			typeof raw.dreamIdleMinutes !== "number" ||
-			!Number.isSafeInteger(raw.dreamIdleMinutes) ||
-			raw.dreamIdleMinutes < 1 ||
-			raw.dreamIdleMinutes > 1_440
-		) {
-			throw new Error(`${p.config}: dreamIdleMinutes must be an integer between 1 and 1440`);
-		}
-		config.dreamIdleMinutes = raw.dreamIdleMinutes;
-	}
+	expectIntRange("hostWorkerMaxOldSpaceMb", 256, 32_768);
+	expectIntRange("dreamIdleMinutes", 1, 1_440);
 	if (raw.releaseUrl !== undefined) {
 		if (typeof raw.releaseUrl !== "string" || !/^https?:\/\/[^/]+/.test(raw.releaseUrl)) {
 			throw new Error(`${p.config}: releaseUrl must be an http(s) URL`);
@@ -211,12 +202,7 @@ export function loadConfig(p: Paths): Config {
 		}
 		config.buildNumber = raw.buildNumber;
 	}
-	if (raw.rtcHelperPath !== undefined) {
-		if (typeof raw.rtcHelperPath !== "string" || !isAbsolutePath(raw.rtcHelperPath)) {
-			throw new Error(`${p.config}: rtcHelperPath must be an absolute path`);
-		}
-		config.rtcHelperPath = raw.rtcHelperPath;
-	}
+	expectAbsPath("rtcHelperPath");
 	if (raw.optionalModules !== undefined) {
 		if (!Array.isArray(raw.optionalModules)) {
 			throw new Error(`${p.config}: optionalModules must be an array of module names`);

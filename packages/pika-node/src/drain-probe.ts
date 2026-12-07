@@ -43,6 +43,23 @@ function defaultIsPidAlive(pid: number): boolean {
 	}
 }
 
+function safeIntAtLeast(value: unknown, min: number): number | undefined {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= min ? value : undefined;
+}
+
+function reachableWelcomeResult(
+	welcome: { version?: string; buildNumber?: number; activeRuns?: number },
+	activeRunsOverride?: number,
+): DaemonSocketProbeResult {
+	const activeRuns = activeRunsOverride ?? welcome.activeRuns;
+	return {
+		reachable: true,
+		...(welcome.version ? { version: welcome.version } : {}),
+		...(welcome.buildNumber !== undefined ? { buildNumber: welcome.buildNumber } : {}),
+		...(activeRuns !== undefined ? { activeRuns } : {}),
+	};
+}
+
 /**
  * Connects to `socketPath`, sends a local client `hello`, reads `welcome` (including live `version`,
  * `buildNumber`, and `activeRuns` on current daemons), and optionally queries `agent.list` on older
@@ -77,34 +94,14 @@ export function probeDaemonOverSocket(
 		};
 
 		const timer = setTimeout(() => {
-			if (welcome) {
-				finish({
-					reachable: true,
-					...(welcome.version ? { version: welcome.version } : {}),
-					...(welcome.buildNumber !== undefined ? { buildNumber: welcome.buildNumber } : {}),
-					...(welcome.activeRuns !== undefined ? { activeRuns: welcome.activeRuns } : {}),
-				});
-			} else {
-				finish({ reachable: false, error: "timeout" });
-			}
+			finish(welcome ? reachableWelcomeResult(welcome) : { reachable: false, error: "timeout" });
 		}, timeoutMs);
 		timer.unref();
 
 		socket.setEncoding("utf8");
-		socket.once("error", (err) => {
-			finish({ reachable: false, error: err.message });
-		});
+		socket.once("error", (err) => finish({ reachable: false, error: err.message }));
 		socket.once("close", () => {
-			if (welcome) {
-				finish({
-					reachable: true,
-					...(welcome.version ? { version: welcome.version } : {}),
-					...(welcome.buildNumber !== undefined ? { buildNumber: welcome.buildNumber } : {}),
-					...(welcome.activeRuns !== undefined ? { activeRuns: welcome.activeRuns } : {}),
-				});
-			} else {
-				finish({ reachable: false, error: "closed_before_welcome" });
-			}
+			finish(welcome ? reachableWelcomeResult(welcome) : { reachable: false, error: "closed_before_welcome" });
 		});
 		socket.once("connect", () => {
 			socket.write(`${JSON.stringify({ type: "hello", role: "client", version: "probe", protocolVersion: PROTOCOL_VERSION })}\n`);
@@ -124,22 +121,15 @@ export function probeDaemonOverSocket(
 					continue;
 				}
 				if (msg.type === "welcome" && !welcome) {
+					const buildNumber = safeIntAtLeast(msg.buildNumber, 1);
+					const activeRuns = safeIntAtLeast(msg.activeRuns, 0);
 					welcome = {
 						...(typeof msg.version === "string" ? { version: msg.version } : {}),
-						...(typeof msg.buildNumber === "number" && Number.isSafeInteger(msg.buildNumber) && msg.buildNumber >= 1
-							? { buildNumber: msg.buildNumber }
-							: {}),
-						...(typeof msg.activeRuns === "number" && Number.isSafeInteger(msg.activeRuns) && msg.activeRuns >= 0
-							? { activeRuns: msg.activeRuns }
-							: {}),
+						...(buildNumber !== undefined ? { buildNumber } : {}),
+						...(activeRuns !== undefined ? { activeRuns } : {}),
 					};
 					if (!queryActiveRuns || welcome.activeRuns !== undefined) {
-						finish({
-							reachable: true,
-							...(welcome.version ? { version: welcome.version } : {}),
-							...(welcome.buildNumber !== undefined ? { buildNumber: welcome.buildNumber } : {}),
-							...(welcome.activeRuns !== undefined ? { activeRuns: welcome.activeRuns } : {}),
-						});
+						finish(reachableWelcomeResult(welcome));
 						return;
 					}
 					waitingForAgents = true;
@@ -148,18 +138,11 @@ export function probeDaemonOverSocket(
 				}
 				if (waitingForAgents && msg.type === "reply" && msg.id === reqId) {
 					const result = msg.result as { agents?: Array<{ runState?: unknown }> } | undefined;
-					let activeRuns: number | undefined;
-					if (result && Array.isArray(result.agents)) {
-						activeRuns = result.agents.filter(
-							(agent) => typeof agent?.runState === "string" && ACTIVE_RUN_STATES.has(agent.runState),
-						).length;
-					}
-					finish({
-						reachable: true,
-						...(welcome?.version ? { version: welcome.version } : {}),
-						...(welcome?.buildNumber !== undefined ? { buildNumber: welcome.buildNumber } : {}),
-						...(activeRuns !== undefined ? { activeRuns } : {}),
-					});
+					const activeRuns =
+						result && Array.isArray(result.agents)
+							? result.agents.filter((a) => typeof a?.runState === "string" && ACTIVE_RUN_STATES.has(a.runState)).length
+							: undefined;
+					finish(reachableWelcomeResult(welcome ?? {}, activeRuns));
 					return;
 				}
 			}
@@ -170,8 +153,7 @@ export function probeDaemonOverSocket(
 function readPidFile(pidPath: string): number | undefined {
 	if (!existsSync(pidPath)) return undefined;
 	try {
-		const pid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10);
-		return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+		return safeIntAtLeast(Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10), 1);
 	} catch {
 		return undefined;
 	}
@@ -182,16 +164,10 @@ function readStateFile(statePath: string): { pid?: number; version?: string; bui
 	try {
 		const raw = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>;
 		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-		const pid = typeof raw.pid === "number" && Number.isSafeInteger(raw.pid) && raw.pid > 0 ? raw.pid : undefined;
+		const pid = safeIntAtLeast(raw.pid, 1);
 		const version = typeof raw.version === "string" ? raw.version : undefined;
-		const buildNumber =
-			typeof raw.buildNumber === "number" && Number.isSafeInteger(raw.buildNumber) && raw.buildNumber >= 1
-				? raw.buildNumber
-				: undefined;
-		const activeRuns =
-			typeof raw.activeRuns === "number" && Number.isSafeInteger(raw.activeRuns) && raw.activeRuns >= 0
-				? raw.activeRuns
-				: undefined;
+		const buildNumber = safeIntAtLeast(raw.buildNumber, 1);
+		const activeRuns = safeIntAtLeast(raw.activeRuns, 0);
 		return {
 			...(pid !== undefined ? { pid } : {}),
 			...(version !== undefined ? { version } : {}),

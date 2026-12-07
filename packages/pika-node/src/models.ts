@@ -389,13 +389,28 @@ export class ModelsManager {
 		}
 	}
 
-	async status(): Promise<{ providers: ModelProviderStatus[] }> {
+	async #prepareRuntime() {
 		const runtime = await this.#runtime();
 		const magpieModelsBefore = runtime.getModels ? runtime.getModels("magpie") : [];
 		if (magpieModelsBefore.length === 0 && runtime.getProviders().some((p) => p.id === "magpie")) {
 			await this.#refreshMagpie(false);
 		}
 		this.#indexRuntimeModels(runtime);
+		return runtime;
+	}
+
+	#readAuthFileObject(): Record<string, unknown> {
+		if (!existsSync(this.#options.paths.agentAuth)) return {};
+		try {
+			const parsed = JSON.parse(readFileSync(this.#options.paths.agentAuth, "utf8")) as unknown;
+			return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+		} catch {
+			return {};
+		}
+	}
+
+	async status(): Promise<{ providers: ModelProviderStatus[] }> {
+		const runtime = await this.#prepareRuntime();
 		const creds = await runtime.listCredentials();
 		const credMap = new Map(creds.map((c) => [c.providerId, c.type]));
 		const providers: ModelProviderStatus[] = [];
@@ -427,12 +442,7 @@ export class ModelsManager {
 	 * Configured providers sort first (with Magpie surfaced first when configured), alphabetical within each group.
 	 */
 	async catalog(): Promise<{ providers: AgentModelProviderCatalog[] }> {
-		const runtime = await this.#runtime();
-		const magpieModelsBefore = runtime.getModels ? runtime.getModels("magpie") : [];
-		if (magpieModelsBefore.length === 0 && runtime.getProviders().some((p) => p.id === "magpie")) {
-			await this.#refreshMagpie(false);
-		}
-		this.#indexRuntimeModels(runtime);
+		const runtime = await this.#prepareRuntime();
 		const creds = await runtime.listCredentials();
 		const configuredIds = new Set(creds.map((c) => c.providerId));
 		const providers: AgentModelProviderCatalog[] = [];
@@ -609,22 +619,10 @@ export class ModelsManager {
 	async syncMagpie(params: { providerId?: string; apiKey: string; baseUrl?: string; env?: Record<string, string> }): Promise<MagpieSyncResult> {
 		ensureDirs(this.#options.paths);
 		const providerId = params.providerId ?? "magpie";
-		let existing: Record<string, unknown> = {};
-		if (existsSync(this.#options.paths.agentAuth)) {
-			try {
-				const parsed = JSON.parse(readFileSync(this.#options.paths.agentAuth, "utf8")) as unknown;
-				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-					existing = parsed as Record<string, unknown>;
-				}
-			} catch {
-				existing = {};
-			}
-		}
+		const existing = this.#readAuthFileObject();
 		const env: Record<string, string> = { ...(params.env ?? {}) };
 		const cleanBaseUrl = params.baseUrl?.trim().replace(/\/v1\/?$/, "").replace(/\/+$/, "");
-		if (cleanBaseUrl) {
-			env.MAGPIE_BASE_URL = cleanBaseUrl;
-		}
+		if (cleanBaseUrl) env.MAGPIE_BASE_URL = cleanBaseUrl;
 		existing[providerId] = {
 			type: "api_key",
 			key: params.apiKey,
@@ -649,17 +647,7 @@ export class ModelsManager {
 	 */
 	async applySyncedMagpie(payload: SyncedMagpiePayload): Promise<MagpieSyncResult> {
 		ensureDirs(this.#options.paths);
-		let existing: Record<string, unknown> = {};
-		if (existsSync(this.#options.paths.agentAuth)) {
-			try {
-				const parsed = JSON.parse(readFileSync(this.#options.paths.agentAuth, "utf8")) as unknown;
-				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-					existing = parsed as Record<string, unknown>;
-				}
-			} catch {
-				existing = {};
-			}
-		}
+		const existing = this.#readAuthFileObject();
 
 		const cleanBaseUrl = payload.baseUrl?.trim().replace(/\/v1\/?$/, "").replace(/\/+$/, "") || undefined;
 		const cleanKey = payload.apiKey?.trim() || undefined;

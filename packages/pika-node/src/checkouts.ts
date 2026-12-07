@@ -553,32 +553,46 @@ export class Checkouts {
         return resolvedTarget;
     }
 
-    /** `checkout.add`: records the main worktree (a bare repository's directory) or the folder; it leaves `hiddenCheckouts`. */
-    add(path: string): Promise<Checkout> {
-        return this.#edit(async () => {
-            this.#assertAllowed(path);
-            const real = await realDirectory(path);
-            this.#assertAllowed(real);
-            const located = await locate(real);
-            if (!located) throw new NodeError("io", `git did not answer for ${real}`);
-            let record: string;
-            let id: string;
-            if (located.kind === "git") {
-                id = checkoutId(located.commonDir);
+    async #registerCheckoutDir(
+        target: string,
+        opts: { resolveMainWorktree?: boolean; errorContext: string; name?: string },
+    ): Promise<Checkout> {
+        const real = await realDirectory(target);
+        this.#assertAllowed(real);
+        const located = await locate(real);
+        if (!located) throw new NodeError("io", `${opts.errorContext} ${real}`);
+        let id: string;
+        let record: string;
+        if (located.kind === "git") {
+            id = checkoutId(located.commonDir);
+            if (opts.resolveMainWorktree) {
                 const listed = await git(located.at, ["worktree", "list", "--porcelain", "-z"]);
                 if (listed.code !== 0) throw new NodeError("io", `git worktree list failed: ${gitMessage(listed)}`);
                 const main = parseWorktrees(listed.stdout).find(worktree => worktree.isMain);
                 record = main ? await realpath(main.path) : located.commonDir;
             } else {
-                id = checkoutId(located.path);
-                record = located.path;
+                record = real;
             }
-            this.#change(config => {
-                if (!(config.checkouts ?? []).includes(record)) config.checkouts = [...(config.checkouts ?? []), record];
-                config.hiddenCheckouts = config.hiddenCheckouts?.filter(item => item !== id);
-            });
-            await this.scan();
-            return this.#listedNow(id);
+        } else {
+            id = checkoutId(located.path);
+            record = located.path;
+        }
+        this.#change(config => {
+            if (!(config.checkouts ?? []).includes(record)) config.checkouts = [...(config.checkouts ?? []), record];
+            config.hiddenCheckouts = config.hiddenCheckouts?.filter(item => item !== id);
+            if (opts.name?.trim()) {
+                config.checkoutNames = { ...(config.checkoutNames ?? {}), [id]: opts.name.trim() };
+            }
+        });
+        await this.scan();
+        return this.#listedNow(id);
+    }
+
+    /** `checkout.add`: records the main worktree (a bare repository's directory) or the folder; it leaves `hiddenCheckouts`. */
+    add(path: string): Promise<Checkout> {
+        return this.#edit(async () => {
+            this.#assertAllowed(path);
+            return this.#registerCheckoutDir(path, { resolveMainWorktree: true, errorContext: "git did not answer for" });
         });
     }
 
@@ -605,18 +619,7 @@ export class Checkouts {
                 const stderr = result.stderr.toString("utf8").trim();
                 throw new NodeError("io", `git clone failed: ${stderr || result.message || `git exited with ${result.code}`}`);
             }
-            const real = await realDirectory(resolvedTarget);
-            this.#assertAllowed(real);
-            const located = await locate(real);
-            if (!located) throw new NodeError("io", `git did not answer for cloned checkout ${real}`);
-            const id = located.kind === "git" ? checkoutId(located.commonDir) : checkoutId(located.path);
-            const record = located.kind === "git" ? real : located.path;
-            this.#change(config => {
-                if (!(config.checkouts ?? []).includes(record)) config.checkouts = [...(config.checkouts ?? []), record];
-                config.hiddenCheckouts = config.hiddenCheckouts?.filter(item => item !== id);
-            });
-            await this.scan();
-            return this.#listedNow(id);
+            return this.#registerCheckoutDir(resolvedTarget, { errorContext: "git did not answer for cloned checkout" });
         });
     }
 
@@ -634,21 +637,10 @@ export class Checkouts {
                     throw new NodeError("io", `git init failed: ${initResult.stderr.toString("utf8").trim() || initResult.message || `git exited with ${initResult.code}`}`);
                 }
             }
-            const real = await realDirectory(resolvedTarget);
-            this.#assertAllowed(real);
-            const located = await locate(real);
-            if (!located) throw new NodeError("io", `failed to inspect created checkout ${real}`);
-            const id = located.kind === "git" ? checkoutId(located.commonDir) : checkoutId(located.path);
-            const record = located.kind === "git" ? real : located.path;
-            this.#change(config => {
-                if (!(config.checkouts ?? []).includes(record)) config.checkouts = [...(config.checkouts ?? []), record];
-                config.hiddenCheckouts = config.hiddenCheckouts?.filter(item => item !== id);
-                if (params.name?.trim()) {
-                    config.checkoutNames = { ...(config.checkoutNames ?? {}), [id]: params.name.trim() };
-                }
+            return this.#registerCheckoutDir(resolvedTarget, {
+                errorContext: "failed to inspect created checkout",
+                ...(params.name !== undefined ? { name: params.name } : {}),
             });
-            await this.scan();
-            return this.#listedNow(id);
         });
     }
 
