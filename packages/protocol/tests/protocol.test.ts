@@ -1508,6 +1508,12 @@ describe("Agent HUD telemetry & Service Tier additive wire contract", () => {
             thinking: 1400,
             output: 920,
             window: 200000,
+            systemPrompt: 3200,
+            toolDefinitions: 2800,
+            userMessages: 4500,
+            assistantText: 5200,
+            toolCalls: 3100,
+            toolResults: 26520,
         },
         turns: [fullTurn],
         toolStats: {
@@ -1541,6 +1547,12 @@ describe("Agent HUD telemetry & Service Tier additive wire contract", () => {
         expect(isAgentToolHotspot(roundTrip(fullHotspot))).toBe(true);
         expect(isAgentChatroomSummary(roundTrip(fullChatroom))).toBe(true);
         expect(isAgentTelemetrySnapshot(roundTrip(fullTelemetry))).toBe(true);
+        // Legacy 6-field contextBreakdown (from older N-1 pika-node peers) remains valid.
+        expect(
+            isAgentTelemetrySnapshot({
+                contextBreakdown: { system: 6000, cacheRead: 36000, input: 2400, thinking: 1400, output: 920, window: 200000 },
+            }),
+        ).toBe(true);
         expect(isAgentTelemetrySnapshot({})).toBe(true);
 
         for (const badTurn of [
@@ -1592,6 +1604,8 @@ describe("Agent HUD telemetry & Service Tier additive wire contract", () => {
             { ttftMs: Number.NaN },
             { usage: { input: -1, output: 0, thinking: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } },
             { contextBreakdown: { system: 0, cacheRead: 0, input: 0, thinking: 0, output: -1, window: 1000 } },
+            { contextBreakdown: { system: 0, cacheRead: 0, input: 0, thinking: 0, output: 0, window: 1000, toolDefinitions: -5 } },
+            { contextBreakdown: { system: 0, cacheRead: 0, input: 0, thinking: 0, output: 0, window: 1000, toolResults: 1.5 } },
             { toolStats: { totalCalls: 1, errorCount: 0, totalDurationMs: -1, byTool: [], hotspots: [] } },
         ]) {
             expect(isAgentTelemetrySnapshot(badSnap), JSON.stringify(badSnap)).toBe(false);

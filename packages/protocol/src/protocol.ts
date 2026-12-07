@@ -447,6 +447,13 @@ export interface AgentContextBreakdown {
     thinking: number;
     output: number;
     window: number;
+    /** Magpie-style semantic context-window composition (additive optional fields). */
+    systemPrompt?: number;
+    toolDefinitions?: number;
+    userMessages?: number;
+    assistantText?: number;
+    toolCalls?: number;
+    toolResults?: number;
 }
 export interface AgentToolStats {
     totalCalls: number;
@@ -1780,6 +1787,12 @@ const agentContextBreakdown = object({
     thinking: int(0),
     output: int(0),
     window: int(0),
+    "?systemPrompt": int(0),
+    "?toolDefinitions": int(0),
+    "?userMessages": int(0),
+    "?assistantText": int(0),
+    "?toolCalls": int(0),
+    "?toolResults": int(0),
 });
 
 const agentToolStats = object({

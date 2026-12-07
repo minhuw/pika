@@ -92,6 +92,13 @@ export interface AgentContextBreakdown {
 	thinking: number;
 	output: number;
 	window: number;
+	/** Magpie-style semantic context-window composition (additive optional fields). */
+	systemPrompt?: number;
+	toolDefinitions?: number;
+	userMessages?: number;
+	assistantText?: number;
+	toolCalls?: number;
+	toolResults?: number;
 }
 
 export interface AgentToolStatsTelemetry {

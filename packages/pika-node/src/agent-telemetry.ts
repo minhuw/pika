@@ -332,6 +332,320 @@ export function summarizeToolArgs(toolName: string, args: unknown): string {
 	return "";
 }
 
+const IMAGE_TOKEN_ESTIMATE = 1_000;
+const TOOL_DEF_OVERHEAD_BYTES = 48;
+const TOOL_CALL_OVERHEAD_BYTES = 32;
+
+export interface SessionContextComposition {
+	systemPrompt: number;
+	toolDefinitions: number;
+	userMessages: number;
+	assistantText: number;
+	toolCalls: number;
+	toolResults: number;
+	thinking: number;
+}
+
+const TOOL_LIST_TOKEN_CACHE = new WeakMap<readonly unknown[], number>();
+const TOOL_DEF_TOKEN_CACHE = new WeakMap<object, number>();
+const MESSAGE_COMPOSITION_CACHE = new WeakMap<object, SessionContextComposition>();
+
+function estimateUtf8Tokens(text: string): number {
+	return text.length > 0 ? Math.round(utf8Length(text) / 4) : 0;
+}
+
+function safeJsonByteLength(value: unknown): number {
+	if (value === undefined || value === null) return 0;
+	if (typeof value === "string") return utf8Length(value);
+	try {
+		const raw = JSON.stringify(value);
+		return typeof raw === "string" ? utf8Length(raw) : 0;
+	} catch {
+		return 0;
+	}
+}
+
+function estimateSingleToolDefTokens(tool: unknown): number {
+	if (!tool || typeof tool !== "object") return 0;
+	const cached = TOOL_DEF_TOKEN_CACHE.get(tool);
+	if (cached !== undefined) return cached;
+	const rec = tool as { name?: unknown; description?: unknown; parameters?: unknown; inputSchema?: unknown };
+	let bytes = TOOL_DEF_OVERHEAD_BYTES;
+	if (typeof rec.name === "string") bytes += utf8Length(rec.name);
+	if (typeof rec.description === "string") bytes += utf8Length(rec.description);
+	if (rec.parameters !== undefined) bytes += safeJsonByteLength(rec.parameters);
+	else if (rec.inputSchema !== undefined) bytes += safeJsonByteLength(rec.inputSchema);
+	const tokens = Math.max(1, Math.round(bytes / 4));
+	TOOL_DEF_TOKEN_CACHE.set(tool, tokens);
+	return tokens;
+}
+
+function estimateToolListTokens(tools: readonly unknown[] | undefined): number {
+	if (!Array.isArray(tools) || tools.length === 0) return 0;
+	const cached = TOOL_LIST_TOKEN_CACHE.get(tools);
+	if (cached !== undefined) return cached;
+	let total = 0;
+	for (const tool of tools) {
+		total += estimateSingleToolDefTokens(tool);
+	}
+	TOOL_LIST_TOKEN_CACHE.set(tools, total);
+	return total;
+}
+
+function measureContentTokens(content: unknown): { textTokens: number; imageTokens: number } {
+	if (typeof content === "string") {
+		return { textTokens: estimateUtf8Tokens(content), imageTokens: 0 };
+	}
+	if (!Array.isArray(content)) return { textTokens: 0, imageTokens: 0 };
+	let bytes = 0;
+	let imageTokens = 0;
+	for (const part of content) {
+		if (!part || typeof part !== "object") continue;
+		const rec = part as { type?: unknown; text?: unknown; thinking?: unknown; data?: unknown };
+		if (rec.type === "image") {
+			imageTokens += IMAGE_TOKEN_ESTIMATE;
+		} else if (typeof rec.text === "string") {
+			bytes += utf8Length(rec.text);
+		} else if (typeof rec.thinking === "string") {
+			bytes += utf8Length(rec.thinking);
+		}
+	}
+	return { textTokens: bytes > 0 ? Math.round(bytes / 4) : 0, imageTokens };
+}
+
+function estimateMessageComposition(msg: unknown): SessionContextComposition {
+	const out: SessionContextComposition = {
+		systemPrompt: 0,
+		toolDefinitions: 0,
+		userMessages: 0,
+		assistantText: 0,
+		toolCalls: 0,
+		toolResults: 0,
+		thinking: 0,
+	};
+	if (!msg || typeof msg !== "object") return out;
+	const rec = msg as {
+		role?: unknown;
+		content?: unknown;
+		summary?: unknown;
+		output?: unknown;
+		command?: unknown;
+		sections?: Record<string, unknown>;
+	};
+	const role = typeof rec.role === "string" ? rec.role : "";
+
+	if (role === "system") {
+		const { textTokens } = measureContentTokens(rec.content);
+		out.systemPrompt += textTokens;
+		if (rec.sections && typeof rec.sections === "object") {
+			let secBytes = 0;
+			for (const val of Object.values(rec.sections)) {
+				if (typeof val === "string") secBytes += utf8Length(val);
+			}
+			out.systemPrompt += Math.round(secBytes / 4);
+		}
+		return out;
+	}
+
+	if (role === "user" || role === "compactionSummary" || role === "branchSummary" || role === "custom") {
+		const { textTokens, imageTokens } = measureContentTokens(rec.content);
+		out.userMessages += textTokens + imageTokens;
+		if (typeof rec.summary === "string") out.userMessages += estimateUtf8Tokens(rec.summary);
+		return out;
+	}
+
+	if (role === "toolResult" || role === "bashExecution") {
+		const { textTokens, imageTokens } = measureContentTokens(rec.content);
+		out.toolResults += textTokens + imageTokens;
+		if (typeof rec.command === "string") out.toolResults += estimateUtf8Tokens(rec.command);
+		if (typeof rec.output === "string") out.toolResults += estimateUtf8Tokens(rec.output);
+		return out;
+	}
+
+	if (role === "assistant") {
+		if (typeof rec.content === "string") {
+			out.assistantText += estimateUtf8Tokens(rec.content);
+			return out;
+		}
+		if (Array.isArray(rec.content)) {
+			let textBytes = 0;
+			let thinkBytes = 0;
+			let callBytes = 0;
+			for (const part of rec.content) {
+				if (!part || typeof part !== "object") continue;
+				const block = part as { type?: unknown; text?: unknown; thinking?: unknown; name?: unknown; arguments?: unknown };
+				if (block.type === "thinking") {
+					if (typeof block.thinking === "string") thinkBytes += utf8Length(block.thinking);
+					else if (typeof block.text === "string") thinkBytes += utf8Length(block.text);
+				} else if (block.type === "toolCall") {
+					callBytes += TOOL_CALL_OVERHEAD_BYTES;
+					if (typeof block.name === "string") callBytes += utf8Length(block.name);
+					if (block.arguments !== undefined) callBytes += safeJsonByteLength(block.arguments);
+				} else if (block.type === "image") {
+					out.assistantText += IMAGE_TOKEN_ESTIMATE;
+				} else if (typeof block.text === "string") {
+					textBytes += utf8Length(block.text);
+				}
+			}
+			if (textBytes > 0) out.assistantText += Math.round(textBytes / 4);
+			if (thinkBytes > 0) out.thinking += Math.round(thinkBytes / 4);
+			if (callBytes > 0) out.toolCalls += Math.round(callBytes / 4);
+		}
+	}
+	return out;
+}
+
+/**
+ * Estimates Magpie-style semantic context-window composition (`systemPrompt`, `toolDefinitions`,
+ * `userMessages`, `assistantText`, `toolCalls`, `toolResults`, `thinking`) from a live `AgentSession`
+ * without I/O, using WeakMap caching for tool schemas and settled messages.
+ */
+export function estimateSessionContextComposition(session: unknown): SessionContextComposition | undefined {
+	if (!session || typeof session !== "object") return undefined;
+	const s = session as {
+		systemPrompt?: unknown;
+		messages?: readonly unknown[];
+		getActiveToolNames?: () => string[];
+		getAllTools?: () => readonly unknown[];
+		agent?: {
+			state?: {
+				systemPrompt?: unknown;
+				tools?: readonly unknown[];
+				messages?: readonly unknown[];
+			};
+		};
+	};
+
+	const totals: SessionContextComposition = {
+		systemPrompt: 0,
+		toolDefinitions: 0,
+		userMessages: 0,
+		assistantText: 0,
+		toolCalls: 0,
+		toolResults: 0,
+		thinking: 0,
+	};
+
+	// 1. System prompt
+	if (typeof s.systemPrompt === "string") {
+		totals.systemPrompt = estimateUtf8Tokens(s.systemPrompt);
+	} else if (typeof s.agent?.state?.systemPrompt === "string") {
+		totals.systemPrompt = estimateUtf8Tokens(s.agent.state.systemPrompt);
+	}
+
+	// 2. Active declared tool definitions
+	if (Array.isArray(s.agent?.state?.tools)) {
+		totals.toolDefinitions = estimateToolListTokens(s.agent.state.tools);
+	} else if (typeof s.getAllTools === "function") {
+		try {
+			const allTools = s.getAllTools();
+			if (Array.isArray(allTools) && allTools.length > 0) {
+				const activeNames = typeof s.getActiveToolNames === "function" ? new Set(s.getActiveToolNames()) : undefined;
+				let toolTokens = 0;
+				for (const tool of allTools) {
+					const name = tool && typeof tool === "object" ? (tool as { name?: unknown }).name : undefined;
+					if (activeNames && (typeof name !== "string" || !activeNames.has(name))) continue;
+					toolTokens += estimateSingleToolDefTokens(tool);
+				}
+				totals.toolDefinitions = toolTokens;
+			}
+		} catch {
+			// Best-effort tool estimation degrades gracefully if session is mid-teardown.
+		}
+	}
+
+	// 3. Active context messages (cache settled messages; always re-measure the tail message in case it mutates live)
+	const messages = Array.isArray(s.agent?.state?.messages)
+		? s.agent.state.messages
+		: Array.isArray(s.messages)
+			? s.messages
+			: undefined;
+	if (messages && messages.length > 0) {
+		const hadExplicitSystem = totals.systemPrompt > 0;
+		const lastIdx = messages.length - 1;
+		for (let i = 0; i < messages.length; i++) {
+			const msg = messages[i];
+			if (!msg || typeof msg !== "object") continue;
+			let est: SessionContextComposition;
+			if (i < lastIdx) {
+				const cached = MESSAGE_COMPOSITION_CACHE.get(msg);
+				if (cached) {
+					est = cached;
+				} else {
+					est = estimateMessageComposition(msg);
+					MESSAGE_COMPOSITION_CACHE.set(msg, est);
+				}
+			} else {
+				est = estimateMessageComposition(msg);
+			}
+			if (!hadExplicitSystem) totals.systemPrompt += est.systemPrompt;
+			totals.userMessages += est.userMessages;
+			totals.assistantText += est.assistantText;
+			totals.toolCalls += est.toolCalls;
+			totals.toolResults += est.toolResults;
+			totals.thinking += est.thinking;
+		}
+	}
+
+	const rawSum =
+		totals.systemPrompt +
+		totals.toolDefinitions +
+		totals.userMessages +
+		totals.assistantText +
+		totals.toolCalls +
+		totals.toolResults +
+		totals.thinking;
+	return rawSum > 0 ? totals : undefined;
+}
+
+const COMPOSITION_KEYS = [
+	"systemPrompt",
+	"toolDefinitions",
+	"userMessages",
+	"assistantText",
+	"toolCalls",
+	"toolResults",
+	"thinking",
+] as const satisfies readonly (keyof SessionContextComposition)[];
+
+function normalizeSemanticComposition(raw: SessionContextComposition, targetTotal: number): SessionContextComposition {
+	const out: SessionContextComposition = {
+		systemPrompt: 0,
+		toolDefinitions: 0,
+		userMessages: 0,
+		assistantText: 0,
+		toolCalls: 0,
+		toolResults: 0,
+		thinking: 0,
+	};
+	const target = nonNegInt(targetTotal);
+	if (target <= 0) return out;
+	let rawSum = 0;
+	for (const key of COMPOSITION_KEYS) {
+		rawSum += nonNegInt(raw[key]);
+	}
+	if (rawSum <= 0) return out;
+
+	let scaledSum = 0;
+	let maxKey: keyof SessionContextComposition = "systemPrompt";
+	let maxVal = -1;
+	for (const key of COMPOSITION_KEYS) {
+		const v = nonNegInt(raw[key]);
+		const scaled = v > 0 ? Math.round((v / rawSum) * target) : 0;
+		out[key] = scaled;
+		scaledSum += scaled;
+		if (v > maxVal) {
+			maxVal = v;
+			maxKey = key;
+		}
+	}
+	const diff = target - scaledSum;
+	if (diff !== 0) {
+		out[maxKey] = Math.max(0, out[maxKey] + diff);
+	}
+	return out;
+}
+
 /** Estimates system prompt + tool declaration tokens from a live `AgentSession` without I/O. */
 export function estimateSessionSystemTokens(session: unknown): number {
 	if (!session || typeof session !== "object") return 0;
@@ -427,6 +741,7 @@ export interface TelemetryContextInfo {
 	contextUsage?: AgentContextUsage;
 	contextWindow?: number;
 	systemTokens?: number;
+	composition?: SessionContextComposition;
 }
 
 export interface TelemetryTrackerOptions {
@@ -1483,6 +1798,68 @@ export class AgentTelemetryTracker {
 			cacheRead -= fromCache;
 			const remainder = system - fromCache;
 			input = Math.max(0, input - remainder);
+		}
+
+		// When live session semantic composition is available, normalize it proportionally against
+		// the authoritative total context size so all 7 Magpie-style categories sum cleanly to used tokens
+		// while preserving exact legacy 6-field compatibility for older N-1 clients.
+		if (ctx.composition) {
+			let semantic: SessionContextComposition;
+			if (isStreamingInflight) {
+				if (promptBudget > 0) {
+					const base = normalizeSemanticComposition(ctx.composition, promptBudget);
+					semantic = {
+						...base,
+						thinking: base.thinking + inflightThinking,
+						assistantText: base.assistantText + inflightOutput,
+					};
+				} else {
+					semantic = {
+						systemPrompt: nonNegInt(ctx.composition.systemPrompt),
+						toolDefinitions: nonNegInt(ctx.composition.toolDefinitions),
+						userMessages: nonNegInt(ctx.composition.userMessages),
+						assistantText: nonNegInt(ctx.composition.assistantText) + inflightOutput,
+						toolCalls: nonNegInt(ctx.composition.toolCalls),
+						toolResults: nonNegInt(ctx.composition.toolResults),
+						thinking: nonNegInt(ctx.composition.thinking) + inflightThinking,
+					};
+				}
+			} else {
+				const totalUsed = promptBudget + thinking + output;
+				semantic = normalizeSemanticComposition(ctx.composition, totalUsed);
+			}
+
+			const semanticTotal =
+				semantic.systemPrompt +
+				semantic.toolDefinitions +
+				semantic.userMessages +
+				semantic.assistantText +
+				semantic.toolCalls +
+				semantic.toolResults +
+				semantic.thinking;
+
+			// Keep legacy fields consistent with `semanticTotal` so older clients also see exact totals.
+			const legacyThinking = semantic.thinking;
+			const legacyOutput = isStreamingInflight ? inflightOutput : Math.min(output, Math.max(0, semanticTotal - legacyThinking));
+			const legacyPromptBudget = Math.max(0, semanticTotal - legacyThinking - legacyOutput);
+			const legacySystem = Math.min(semantic.systemPrompt + semantic.toolDefinitions, legacyPromptBudget);
+			const legacyCacheRead = Math.min(Math.max(0, legacyPromptBudget - legacySystem), cacheRead);
+			const legacyInput = Math.max(0, legacyPromptBudget - legacySystem - legacyCacheRead);
+
+			return {
+				system: legacySystem,
+				cacheRead: legacyCacheRead,
+				input: legacyInput,
+				thinking: legacyThinking,
+				output: legacyOutput,
+				window,
+				systemPrompt: semantic.systemPrompt,
+				toolDefinitions: semantic.toolDefinitions,
+				userMessages: semantic.userMessages,
+				assistantText: semantic.assistantText,
+				toolCalls: semantic.toolCalls,
+				toolResults: semantic.toolResults,
+			};
 		}
 
 		return {

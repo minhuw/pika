@@ -17,6 +17,7 @@ import {
 import { projectSessionEvent } from "../src/agent-host.ts";
 import {
 	AgentTelemetryTracker,
+	estimateSessionContextComposition,
 	forwardServiceTierToSession,
 	installServiceTierWrapper,
 	MAX_SPARKLINE_SAMPLES,
@@ -517,6 +518,82 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 		// Must fall back to request wall time (~200 tokens / 2.002s ~= 100 tok/s), NOT 100,000 tok/s!
 		expect(bufferedSnap.tokensPerSec).toBeGreaterThanOrEqual(80);
 		expect(bufferedSnap.tokensPerSec).toBeLessThanOrEqual(120);
+	});
+
+	it("estimates Magpie-style semantic context composition (systemPrompt, toolDefinitions, user, assistant, toolCalls, toolResults, thinking) and normalizes exactly to authoritative total", () => {
+		const fakeSession = {
+			systemPrompt: "S".repeat(4_000), // ~1000 tok
+			agent: {
+				state: {
+					tools: [
+						{
+							name: "bash",
+							description: "Run shell commands in the repository",
+							parameters: { type: "object", properties: { command: { type: "string", description: "D".repeat(1_200) } } },
+						},
+						{
+							name: "read",
+							description: "Read a file from disk",
+							parameters: { type: "object", properties: { path: { type: "string", description: "P".repeat(1_200) } } },
+						},
+					],
+					messages: [
+						{ role: "user", content: [{ type: "text", text: "U".repeat(2_000) }] }, // ~500 tok
+						{
+							role: "assistant",
+							content: [
+								{ type: "thinking", thinking: "T".repeat(1_600) }, // ~400 tok
+								{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "A".repeat(800) } }, // ~200 tok
+								{ type: "text", text: "R".repeat(1_200) }, // ~300 tok
+							],
+						},
+						{
+							role: "toolResult",
+							toolCallId: "tc-1",
+							content: [{ type: "text", text: "F".repeat(16_000) }], // ~4000 tok
+						},
+					],
+				},
+			},
+		};
+
+		const raw = estimateSessionContextComposition(fakeSession)!;
+		expect(raw).toBeDefined();
+		expect(raw.systemPrompt).toBe(1_000);
+		expect(raw.toolDefinitions).toBeGreaterThan(500);
+		expect(raw.userMessages).toBe(500);
+		expect(raw.thinking).toBe(400);
+		expect(raw.toolCalls).toBeGreaterThan(180);
+		expect(raw.assistantText).toBe(300);
+		expect(raw.toolResults).toBe(4_000);
+
+		const authoritativeTokens = 10_000;
+		const tracker = new AgentTelemetryTracker({
+			contextProvider: () => ({
+				contextUsage: { tokens: authoritativeTokens, contextWindow: 200_000, percent: 5 },
+				contextWindow: 200_000,
+				systemTokens: raw.systemPrompt + raw.toolDefinitions,
+				composition: raw,
+			}),
+		});
+
+		const snap = tracker.snapshot()!;
+		expect(isAgentTelemetrySnapshot(snap)).toBe(true);
+		const bd = snap.contextBreakdown!;
+		expect(bd.systemPrompt).toBeGreaterThan(0);
+		expect(bd.toolDefinitions).toBeGreaterThan(0);
+		expect(bd.userMessages).toBeGreaterThan(0);
+		expect(bd.assistantText).toBeGreaterThan(0);
+		expect(bd.toolCalls).toBeGreaterThan(0);
+		expect(bd.toolResults).toBeGreaterThan(bd.systemPrompt!);
+		expect(bd.thinking).toBeGreaterThan(0);
+
+		// All 7 semantic buckets sum EXACTLY to authoritative context usage
+		const semanticSum =
+			bd.systemPrompt! + bd.toolDefinitions! + bd.userMessages! + bd.assistantText! + bd.toolCalls! + bd.toolResults! + bd.thinking;
+		expect(semanticSum).toBe(authoritativeTokens);
+		// Legacy 6 fields ALSO sum EXACTLY to authoritative context usage for N-1 clients
+		expect(bd.system + bd.cacheRead + bd.input + bd.thinking + bd.output).toBe(authoritativeTokens);
 	});
 
 	it("tracks Relay chatrooms best-effort (rooms list, incoming unread, send/read clear, representative) and omits when empty", () => {

@@ -327,30 +327,51 @@ export function ContextTelemetryTrigger({
 	const liveTtft =
 		typeof telemetry?.ttftMs === "number" && Number.isFinite(telemetry.ttftMs) ? fmtDurationMs(telemetry.ttftMs) : undefined;
 
-	// Proportional 5-segment Context Memory Map when breakdown available; graceful single-bar fallback for legacy contextUsage.
+	// Proportional Context Memory Map: Magpie-style semantic composition when available, with legacy fallback for N-1 nodes.
 	const contextMap = useMemo(() => {
 		const cb = telemetry?.contextBreakdown;
 		if (cb && cb.window > 0) {
-			const used = cb.system + cb.cacheRead + cb.input + cb.thinking + cb.output;
+			const hasSemantic =
+				cb.systemPrompt !== undefined ||
+				cb.toolDefinitions !== undefined ||
+				cb.userMessages !== undefined ||
+				cb.assistantText !== undefined ||
+				cb.toolCalls !== undefined ||
+				cb.toolResults !== undefined;
+
+			const allRows = hasSemantic
+				? [
+						{ key: "systemPrompt", label: "System prompt", val: cb.systemPrompt ?? 0, color: "var(--color-subtle)", opacity: 0.7 },
+						{ key: "toolDefinitions", label: "Tool definitions", val: cb.toolDefinitions ?? 0, color: "var(--color-yellow)", opacity: 0.95 },
+						{ key: "userMessages", label: "User", val: cb.userMessages ?? 0, color: "var(--color-blue)", opacity: 1 },
+						{ key: "assistantText", label: "Assistant", val: cb.assistantText ?? 0, color: "var(--color-ink)", opacity: 1 },
+						{ key: "toolCalls", label: "Tool calls", val: cb.toolCalls ?? 0, color: "var(--color-hud-agent)", opacity: 0.95 },
+						{ key: "toolResults", label: "Tool results", val: cb.toolResults ?? 0, color: "var(--color-green)", opacity: 0.95 },
+						{ key: "thinking", label: "Thinking", val: cb.thinking, color: "var(--color-hud-think)", opacity: 1 },
+					]
+				: [
+						{ key: "system", label: "System", val: cb.system, color: "var(--color-subtle)", opacity: 0.65 },
+						{ key: "cacheRead", label: "Cached Read", val: cb.cacheRead, color: "var(--color-green)", opacity: 0.9 },
+						{ key: "input", label: "Input", val: cb.input, color: "var(--color-blue)", opacity: 1 },
+						{ key: "thinking", label: "Thinking", val: cb.thinking, color: "var(--color-hud-think)", opacity: 1 },
+						{ key: "output", label: "Output", val: cb.output, color: "var(--color-ink)", opacity: 1 },
+					];
+
+			const used = allRows.reduce((sum, r) => sum + r.val, 0);
+			const rows = hasSemantic ? allRows.filter((r) => r.val > 0) : allRows;
 			const denom = Math.max(cb.window, used);
 			const remaining = Math.max(0, cb.window - used);
 			const pct = Math.max(0, Math.min(100, Math.round((used / cb.window) * 100)));
 			const seg = (val: number) => (val > 0 ? Math.max(1.5, (val / denom) * 100) : 0);
-			const rows = [
-				{ key: "system", label: "System", val: cb.system, color: "var(--color-subtle)", opacity: 0.65 },
-				{ key: "cacheRead", label: "Cached Read", val: cb.cacheRead, color: "var(--color-green)", opacity: 0.9 },
-				{ key: "input", label: "Input", val: cb.input, color: "var(--color-blue)", opacity: 1 },
-				{ key: "thinking", label: "Thinking", val: cb.thinking, color: "var(--color-hud-think)", opacity: 1 },
-				{ key: "output", label: "Output", val: cb.output, color: "var(--color-ink)", opacity: 1 },
-			];
 			return {
 				hasData: true,
+				mode: hasSemantic ? ("semantic" as const) : ("legacy" as const),
 				pct,
 				used,
 				window: cb.window,
 				remaining,
-				rows,
-				segments: rows
+				rows: rows.length > 0 ? rows : allRows,
+				segments: allRows
 					.map((r) => ({ key: r.key, width: seg(r.val), color: r.color, opacity: r.opacity }))
 					.filter((s) => s.width > 0),
 			};
@@ -363,6 +384,7 @@ export function ContextTelemetryTrigger({
 			const rows = [{ key: "legacy", label: "Active Context", val: used, color: "var(--color-blue)", opacity: 0.85 }];
 			return {
 				hasData: true,
+				mode: "legacy" as const,
 				pct,
 				used,
 				window,
@@ -373,6 +395,7 @@ export function ContextTelemetryTrigger({
 		}
 		return {
 			hasData: false,
+			mode: "legacy" as const,
 			pct: 0,
 			used: 0,
 			window: 0,
@@ -690,9 +713,9 @@ export function ContextTelemetryTrigger({
 					data-hud-telemetry-popover=""
 					data-hud-context-popover=""
 					data-open={contextOpen ? "true" : "false"}
-					className="surface-popover w-[296px] max-w-[calc(100vw-24px)] rounded-[14px] border border-menu-line bg-float p-3.5 text-[12px] leading-[1.45] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]"
+					className="surface-popover w-[308px] max-w-[calc(100vw-24px)] rounded-[14px] border border-menu-line bg-float p-3.5 text-[12px] leading-[1.45] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]"
 				>
-					<div data-hud-context-breakdown="">
+					<div data-hud-context-breakdown="" data-hud-context-mode={contextMap.mode}>
 						<div className="flex items-center justify-between gap-2">
 							<div className="flex min-w-0 items-center gap-1.5">
 								<span className="text-[13px] font-semibold text-ink">Context</span>
@@ -763,8 +786,9 @@ export function ContextTelemetryTrigger({
 								<div className="mt-2 space-y-0.5 text-[12px] tnum">
 									{contextMap.rows.map((row) => {
 										const sharePct = contextMap.window > 0 ? Math.round((row.val / contextMap.window) * 100) : 0;
+										const shareLabel = row.val > 0 && sharePct === 0 ? "<1%" : `${sharePct}%`;
 										return (
-											<div key={row.key} className="flex items-center justify-between py-0.5">
+											<div key={row.key} className="flex items-center justify-between py-0.5" data-hud-ctx-row={row.key}>
 												<span className="inline-flex items-center gap-2 text-muted">
 													<span
 														className="inline-block h-2.5 w-[2.5px] rounded-full"
@@ -774,7 +798,7 @@ export function ContextTelemetryTrigger({
 												</span>
 												<span className="inline-flex items-baseline gap-2.5">
 													<span className="font-mono text-[11px] font-medium text-ink">{fmtTok(row.val)}</span>
-													<span className="w-7 text-right font-mono text-[11px] text-subtle">{sharePct}%</span>
+													<span className="w-8 text-right font-mono text-[11px] text-subtle">{shareLabel}</span>
 												</span>
 											</div>
 										);

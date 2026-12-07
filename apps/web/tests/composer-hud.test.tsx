@@ -379,6 +379,91 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		expect(container.querySelector("[data-model-picker-popover]")).not.toBeNull();
 	});
 
+	it("renders Magpie-style semantic Context Breakdown (System prompt, Tool definitions, User, Assistant, Tool calls, Tool results, Thinking) and hides zero-token tool rows on non-tool chats", () => {
+		const semanticTelemetry: AgentTelemetrySnapshot = {
+			...SAMPLE_TELEMETRY,
+			contextBreakdown: {
+				system: 10_000,
+				cacheRead: 60_000,
+				input: 20_000,
+				thinking: 4_000,
+				output: 6_000,
+				window: 200_000,
+				systemPrompt: 3_600,
+				toolDefinitions: 6_400,
+				userMessages: 5_000,
+				assistantText: 9_000,
+				toolCalls: 4_000,
+				toolResults: 68_000,
+			},
+		};
+
+		const { container, rerender } = render(
+			<ComposerDock
+				providers={PROVIDERS}
+				provider="anthropic"
+				modelId="claude-fable-5-2"
+				thinking="high"
+				telemetry={semanticTelemetry}
+				onCompact={() => {}}
+				onSelectModel={() => {}}
+				onThinkingChange={() => {}}
+				onSubmit={() => {}}
+			/>,
+		);
+
+		fireEvent.click(container.querySelector("[data-hud-telemetry-trigger]")!);
+		const ctxCard = container.querySelector<HTMLElement>("[data-hud-context-breakdown]")!;
+		expect(ctxCard.dataset.hudContextMode).toBe("semantic");
+		expect(ctxCard.textContent).toContain("System prompt");
+		expect(ctxCard.textContent).toContain("Tool definitions");
+		expect(ctxCard.textContent).toContain("User");
+		expect(ctxCard.textContent).toContain("Assistant");
+		expect(ctxCard.textContent).toContain("Tool calls");
+		expect(ctxCard.textContent).toContain("Tool results");
+		expect(ctxCard.textContent).toContain("Thinking");
+		expect(ctxCard.textContent).toContain("100.0k / 200k");
+		expect(ctxCard.textContent).toContain("100.0k free");
+
+		// Pure conversation with zero tool calls/results omits those empty rows cleanly.
+		rerender(
+			<ComposerDock
+				providers={PROVIDERS}
+				provider="anthropic"
+				modelId="claude-fable-5-2"
+				thinking="high"
+				telemetry={{
+					...SAMPLE_TELEMETRY,
+					contextBreakdown: {
+						system: 2_000,
+						cacheRead: 4_000,
+						input: 2_000,
+						thinking: 1_000,
+						output: 1_000,
+						window: 200_000,
+						systemPrompt: 2_000,
+						toolDefinitions: 0,
+						userMessages: 3_000,
+						assistantText: 4_000,
+						toolCalls: 0,
+						toolResults: 0,
+					},
+				}}
+				onCompact={() => {}}
+				onSelectModel={() => {}}
+				onThinkingChange={() => {}}
+				onSubmit={() => {}}
+			/>,
+		);
+		expect(ctxCard.querySelector("[data-hud-ctx-row='systemPrompt']")).not.toBeNull();
+		expect(ctxCard.querySelector("[data-hud-ctx-row='userMessages']")).not.toBeNull();
+		expect(ctxCard.querySelector("[data-hud-ctx-row='assistantText']")).not.toBeNull();
+		expect(ctxCard.querySelector("[data-hud-ctx-row='thinking']")).not.toBeNull();
+		expect(ctxCard.querySelector("[data-hud-ctx-row='toolDefinitions']")).toBeNull();
+		expect(ctxCard.querySelector("[data-hud-ctx-row='toolCalls']")).toBeNull();
+		expect(ctxCard.querySelector("[data-hud-ctx-row='toolResults']")).toBeNull();
+	});
+
 	it("cleans messy gateway model names like 'Grok 4.7 @ 500k', renders compact single-column picker for unmatched models, and expands benchmarks only for catalog-matched models", () => {
 		// Unit checks for smart model name splitting.
 		expect(cleanModelLabel("Grok 4.7 @ 500k", "gateway/grok-4.7-custom")).toEqual({

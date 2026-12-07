@@ -88,6 +88,7 @@ import {
 import {
 	AgentTelemetryTracker,
 	DEFAULT_TELEMETRY_THROTTLE_MS,
+	estimateSessionContextComposition,
 	estimateSessionSystemTokens,
 	forwardServiceTierToSession,
 	installServiceTierWrapper,
@@ -100,6 +101,7 @@ import {
 export {
 	AgentTelemetryTracker,
 	DEFAULT_TELEMETRY_THROTTLE_MS,
+	estimateSessionContextComposition,
 	estimateSessionSystemTokens,
 	forwardServiceTierToSession,
 	installServiceTierWrapper,
@@ -1454,10 +1456,12 @@ async function runWorkerMain(): Promise<void> {
 			modelCostProvider: () => runtime?.session.model?.cost as ModelCostLike | undefined,
 			contextProvider: () => {
 				const session = runtime?.session;
+				const composition = estimateSessionContextComposition(session);
 				return {
 					contextUsage: extractContextUsage(session),
 					contextWindow: session?.model?.contextWindow,
-					systemTokens: estimateSessionSystemTokens(session),
+					systemTokens: composition ? composition.systemPrompt + composition.toolDefinitions : estimateSessionSystemTokens(session),
+					composition,
 				};
 			},
 			sessionIdProvider: () => runtime?.session.sessionId,
