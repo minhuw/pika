@@ -3,6 +3,7 @@ import { cx } from "../../../components/ui";
 import { useOptionalTargetAgentStream, type AgentStreamTarget } from "../AgentStreamContext";
 import type { HarnessContextUsage } from "../ComposerDock";
 import { formatContextWindow } from "../modelPreferences";
+import { WorkingRing } from "../status";
 import { modelMetrics, type ModelCatalogEntry } from "./modelCatalogClient";
 import { CompactCompressIcon, CubeTokensIcon, ReceiptCostIcon, ServiceTierIcon, WaterfallIcon, WrenchToolIcon } from "./modelIcons";
 import {
@@ -21,6 +22,7 @@ export interface HudBezelProps {
 	/** Optional explicit stream target override (defaults to enclosing `AgentStreamTargetProvider`). */
 	streamTarget?: AgentStreamTarget | null;
 	onCompact?: () => void;
+	compacting?: boolean;
 	activeCatalogModel?: ModelCatalogEntry;
 	serviceTier?: ServiceTier;
 	chartEffort?: ChartEffort;
@@ -61,6 +63,7 @@ export function HudBezel({
 	contextUsage: propContextUsage,
 	streamTarget,
 	onCompact,
+	compacting = false,
 	activeCatalogModel,
 	serviceTier = "standard",
 	chartEffort = "high",
@@ -316,7 +319,7 @@ export function HudBezel({
 						contextPinned && "bg-hover",
 					)}
 				>
-					<div className="flex h-[9px] flex-1 gap-[1.5px] overflow-hidden rounded-[3px] border border-line-strong bg-page p-[1px]">
+					<div className="relative flex h-[9px] flex-1 gap-[1.5px] overflow-hidden rounded-[3px] border border-line-strong bg-page p-[1px]">
 						{contextMap.segments.map((seg) => (
 							<div
 								key={seg.key}
@@ -324,6 +327,13 @@ export function HudBezel({
 								style={{ width: `${seg.width.toFixed(1)}%`, background: seg.color, opacity: seg.opacity }}
 							/>
 						))}
+						{compacting && (
+							<span
+								aria-hidden="true"
+								data-hud-context-compacting=""
+								className="pika-hairline-sweep pointer-events-none absolute inset-0"
+							/>
+						)}
 					</div>
 					<span
 						className={cx(
@@ -376,24 +386,29 @@ export function HudBezel({
 									{onCompact && (
 										<button
 											type="button"
-											disabled={disabled}
+											disabled={disabled || compacting}
+											aria-busy={compacting || undefined}
 											onClick={() => {
+												if (compacting) return;
 												setContextPinned(false);
 												onCompact();
 											}}
-											aria-label={`Compact context (${contextMap.pct}% used)`}
+											aria-label={compacting ? "Compacting context…" : `Compact context (${contextMap.pct}% used)`}
 											data-hud-compact-btn=""
+											data-hud-compacting={compacting ? "true" : undefined}
 											data-context-usage-meter=""
 											className={cx(
-												"group/compact inline-flex h-[22px] shrink-0 items-center gap-1.5 rounded-[4px] border px-2 text-[11px] font-medium transition-[background-color,border-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[var(--scale-press)] disabled:cursor-not-allowed disabled:opacity-45 motion-reduce:transition-none",
-												contextMap.pct >= 75
-													? "border-yellow/45 bg-yellow-soft text-yellow hover:border-yellow hover:bg-yellow hover:text-page"
-													: "border-line-strong bg-soft text-ink hover:border-accent hover:bg-accent hover:text-on-accent",
+												"group/compact relative inline-flex h-[22px] shrink-0 items-center gap-1.5 overflow-hidden rounded-[4px] border px-2 text-[11px] font-medium transition-[background-color,border-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[var(--scale-press)] disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none",
+												compacting
+													? "border-line-strong bg-soft text-muted"
+													: contextMap.pct >= 75
+														? "border-yellow/45 bg-yellow-soft text-yellow hover:border-yellow hover:bg-yellow hover:text-page"
+														: "border-line-strong bg-soft text-ink hover:border-accent hover:bg-accent hover:text-on-accent",
 											)}
 										>
-											<CompactCompressIcon size={11} />
-											<span>Compact</span>
-											<span className="sr-only"> ({contextMap.pct}%)</span>
+											{compacting ? <WorkingRing size={10} /> : <CompactCompressIcon size={11} />}
+											<span>{compacting ? "Compacting…" : "Compact"}</span>
+											{!compacting && <span className="sr-only"> ({contextMap.pct}%)</span>}
 										</button>
 									)}
 								</div>

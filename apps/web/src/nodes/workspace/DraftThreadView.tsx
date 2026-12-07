@@ -19,8 +19,9 @@ import { FolderPickerDialog, normalizeFolderPath, resolveAbsFolderPath } from ".
 import { buildQuickRoots, loadRecentFolders, makeNodeListFolders, saveRecentFolder } from "../chrome/folderPickerWiring";
 import { homePath } from "../client";
 import { sanitize, type AgentImage, type AgentThinkingLevel, type Checkout, type ServiceTier } from "../contract";
+import { loadFilePathsSWR, normalizeFileListRoot, sharedFileListCache } from "../file-list-cache";
 import { baseName, expandHome, type NodeFiles } from "../files";
-import { loadFilePathsCached } from "./AgentThreadView";
+import { resolveSlashCommands } from "../slash-commands";
 import { ComposerDock, type ComposerSubmitPayload, type HarnessModelProvider, type HarnessSlashCommand } from "./ComposerDock";
 import { findModelMetadata, loadModelPreferences, saveLastSelection, type ModelPreferences } from "./modelPreferences";
 import { makesWorktrees, worktreePathFor, worktreeSlug } from "./places";
@@ -245,12 +246,13 @@ export function DraftThreadView({
 		[recentFolders, targetPathSet],
 	);
 
-	const [loadedFiles, setLoadedFiles] = useState<{ root: string; paths: string[] } | null>(null);
+	const [loadedFiles, setLoadedFiles] = useState<{ root: string; paths: readonly string[] } | null>(null);
+	const [loadingFiles, setLoadingFiles] = useState(false);
 	const [mentionRequested, setMentionRequested] = useState(false);
 
 	const normalizedHome = useMemo(() => normalizeDirPath(home), [home]);
 	const activeDirectory = useMemo(
-		() => normalizeDirPath(isCustomMode ? expandHome(customPath.trim(), home) : selectedTarget.path),
+		() => normalizeFileListRoot(isCustomMode ? customPath.trim() : selectedTarget.path, home),
 		[customPath, home, isCustomMode, selectedTarget],
 	);
 	const isBroadRoot = !activeDirectory || activeDirectory === "/" || (normalizedHome !== "" && activeDirectory === normalizedHome);
@@ -262,17 +264,39 @@ export function DraftThreadView({
 		(!isCustomMode || mentionRequested);
 
 	useEffect(() => {
-		if (!shouldLoadFilePaths || !files) return;
+		if (!shouldLoadFilePaths || !files) {
+			setLoadingFiles(false);
+			return;
+		}
 		let cancelled = false;
-		void loadFilePathsCached(files, activeDirectory).then((paths) => {
-			if (!cancelled) setLoadedFiles({ root: activeDirectory, paths });
+		const cached = sharedFileListCache.peek(files, activeDirectory, { home });
+		if (cached) {
+			setLoadedFiles({ root: activeDirectory, paths: cached.paths });
+			setLoadingFiles(false);
+		} else {
+			setLoadingFiles(true);
+		}
+		void loadFilePathsSWR(files, activeDirectory, {
+			home,
+			onUpdate: (freshPaths) => {
+				if (!cancelled) {
+					setLoadedFiles({ root: activeDirectory, paths: freshPaths });
+					setLoadingFiles(false);
+				}
+			},
+		}).then((paths) => {
+			if (!cancelled) {
+				setLoadedFiles({ root: activeDirectory, paths });
+				setLoadingFiles(false);
+			}
 		});
 		return () => {
 			cancelled = true;
 		};
-	}, [activeDirectory, files, shouldLoadFilePaths]);
+	}, [activeDirectory, files, home, shouldLoadFilePaths]);
 	const resolvedFilePaths =
 		filePaths ?? (shouldLoadFilePaths && loadedFiles?.root === activeDirectory ? loadedFiles.paths : []);
+	const resolvedCommands = useMemo(() => resolveSlashCommands("agent", availableCommands), [availableCommands]);
 
 	const previewWorktreePath = useMemo(() => {
 		if (!isolateActive || !selectedTarget) return undefined;
@@ -349,10 +373,20 @@ export function DraftThreadView({
 		}
 	};
 
-	const handleSelectModel = (nextProvider: string, nextModelId: string) => {
+	const handleSelectModel = (nextProvider: string, nextModelId: string, nextServiceTier?: ServiceTier) => {
 		setProvider(nextProvider);
 		setModelId(nextModelId);
-		setPrefs((current) => saveLastSelection({ provider: nextProvider, modelId: nextModelId }, current));
+		if (nextServiceTier) setServiceTier(nextServiceTier);
+		setPrefs((current) =>
+			saveLastSelection(
+				{
+					provider: nextProvider,
+					modelId: nextModelId,
+					...(nextServiceTier ? { serviceTier: nextServiceTier } : {}),
+				},
+				current,
+			),
+		);
 	};
 
 	const handleThinkingChange = (nextThinking: AgentThinkingLevel) => {
@@ -666,18 +700,25 @@ export function DraftThreadView({
 					selfdrive={selfdrive}
 					onToggleSelfdrive={setSelfdrive}
 					filePaths={resolvedFilePaths}
+					filePathsLoading={shouldLoadFilePaths && loadingFiles}
 					onValueChange={(nextValue) => {
 						const hasMention = /(?:^|\s)@/.test(nextValue);
 						if (hasMention !== mentionRequested) setMentionRequested(hasMention);
 					}}
-					availableCommands={availableCommands}
+					availableCommands={resolvedCommands}
 					{...(surfaceChips ? { surfaceChips } : {})}
 					{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
 					sending={submitting}
 					disabled={!connected}
 					autoFocus={!compact}
 					error={error}
-					placeholder={submitting ? "Starting thread…" : compact ? "Ask anything…" : "What would you like to work on?"}
+					placeholder={
+						submitting
+							? "Starting thread…"
+							: compact
+								? "Ask anything…"
+								: "Ask anything, @ to mention files, / for commands…"
+					}
 					onSubmit={handleSubmit}
 					modelPreferences={prefs}
 					onModelPreferencesChange={setPrefs}

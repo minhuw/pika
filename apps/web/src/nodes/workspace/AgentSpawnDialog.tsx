@@ -51,10 +51,20 @@ export function AgentSpawnDialog({
 
 	const activeModelMeta = useMemo(() => findModelMetadata(providers, provider, model), [model, provider, providers]);
 
-	const handleSelectModel = (nextProvider: string, nextModelId: string) => {
+	const handleSelectModel = (nextProvider: string, nextModelId: string, nextServiceTier?: ServiceTier) => {
 		setProvider(nextProvider);
 		setModel(nextModelId);
-		setPrefs((current) => saveLastSelection({ provider: nextProvider, modelId: nextModelId }, current));
+		if (nextServiceTier) setServiceTier(nextServiceTier);
+		setPrefs((current) =>
+			saveLastSelection(
+				{
+					provider: nextProvider,
+					modelId: nextModelId,
+					...(nextServiceTier ? { serviceTier: nextServiceTier } : {}),
+				},
+				current,
+			),
+		);
 	};
 
 	const handleSelectThinking = (nextThinking: AgentThinkingLevel) => {

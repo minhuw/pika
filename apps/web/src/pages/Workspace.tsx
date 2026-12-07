@@ -38,10 +38,12 @@ import {
 	type AgentInfo,
 	type AgentModelProviderCatalog,
 	type Checkout,
+	type ConversationTools,
 	type NodeEvent,
 	type ServiceTier,
 	type TerminalInfo,
 } from "../nodes/contract";
+import { resolveSlashCommands } from "../nodes/slash-commands";
 import { WorkspaceProjects, keyItemOf, ProjectKeys, type WorkspaceProjectsSnapshot } from "../nodes/workspace-projects";
 import { EditorStore, isDirty, type EditorSnapshot } from "../nodes/editor";
 import { ChangesPanel, diffControlAt, Explorer, pruneCodeEditorModels, useChanges, usePageVisible } from "../nodes/FilePanel";
@@ -1333,6 +1335,20 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		[reportActionError],
 	);
 
+	/** Runs optimistic per-entity mutations without setting the global `busy` lock (prevents lock bleed to unrelated controls). */
+	const runOptimistic = useCallback(
+		async (action: () => Promise<unknown>) => {
+			setActionError(null);
+			setActionErrorRequestId(null);
+			try {
+				await action();
+			} catch (error) {
+				reportActionError(error);
+			}
+		},
+		[reportActionError],
+	);
+
 	onNodeEvent.current = (node, event) => {
 		if (event.type === "agent.event") {
 			const ev = event.event as Record<string, unknown> | undefined;
@@ -2090,7 +2106,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		void change.catch((error: unknown) => setActionError(error instanceof Error ? error.message : String(error)));
 	/** "Remove from Workspace": the checkout is hidden at once; Undo unhides it, for five seconds. */
 	const hideCheckout = (node: string, checkout: Checkout) =>
-		void run(async () => {
+		void runOptimistic(async () => {
 			await nodeClient().hideCheckout(node, checkout.id);
 			const ws = hub.get(node);
 			const wasActive = ws.active && splitPlace(ws.active)?.checkoutId === checkout.id ? ws.active : undefined;
@@ -2130,15 +2146,29 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	const archiveAgent = useCallback(
 		async (node: string, agentId: string, archived: boolean) => {
 			if (!client) return;
-			await client.archiveAgent(node, agentId, archived);
-			if (archived) {
-				const targetWs = hub.get(node);
-				const owner = targetWs.placeOfAgent(agentId);
-				const tab = owner ? tabOfAgent(targetWs.layout(owner), agentId) : undefined;
-				if (owner && tab) targetWs.update(owner, (current) => closeTab(current, tab.id, { forget: true }));
+			const targetWs = hub.get(node);
+			const owner = archived ? targetWs.placeOfAgent(agentId) : undefined;
+			const tab = owner ? tabOfAgent(targetWs.layout(owner), agentId) : undefined;
+			if (archived && owner && tab) {
+				targetWs.update(owner, (current) => closeTab(current, tab.id, { forget: true }));
+			}
+			try {
+				await client.archiveAgent(node, agentId, archived);
+			} catch (error) {
+				if (archived && owner && tab) {
+					targetWs.update(owner, (current) => addTab(current, tab));
+				}
+				throw error;
 			}
 		},
 		[client, hub],
+	);
+
+	const handlePrefetchAgent = useCallback(
+		(targetNodeId: string, agentId: string) => {
+			void client?.prefetchAgent(targetNodeId, agentId, { limit: 80 });
+		},
+		[client],
 	);
 
 	const ops: RailOps = {
@@ -2157,7 +2187,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		cloneCheckout: (node) => setCloningCheckout(node),
 		openDesktop: (node) => openDesktopTab(node),
 		openBrowser: (node, agentId) => openBrowserTab(node, agentId),
-		archiveAgent: (node, agentId, archived) => void run(() => archiveAgent(node, agentId, archived)),
+		archiveAgent: (node, agentId, archived) => void runOptimistic(() => archiveAgent(node, agentId, archived)),
 		deleteAgent: (node, agent) => setDeletingAgent({ node, agent }),
 		newWorktree: (node, checkoutId) => setCreatingWorktree({ node, checkoutId }),
 		revealPlace: (node, where) => {
@@ -2172,15 +2202,20 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 		setCollapsed: (project: RailProject, collapsed) => {
 			if (project.serverKey) report(presentation.setCollapsed(project.serverKey, collapsed));
 		},
-		renameCheckout: (node, checkout, name) => void run(() => nodeClient().updateCheckout(node, checkout.id, { name })),
+		renameCheckout: (node, checkout, name) => void runOptimistic(() => nodeClient().updateCheckout(node, checkout.id, { name })),
 		checkoutSettings: (node, checkout) => setEditingSettings({ node, checkoutId: checkout.id }),
-		keepCheckout: (node, checkout) => void run(() => nodeClient().addCheckout(node, checkout.path)),
+		keepCheckout: (node, checkout) => void runOptimistic(() => nodeClient().addCheckout(node, checkout.path)),
 		hideCheckout,
 		removeWorktree: (node, checkout, worktree) => setRemovingWorktree({ node, checkout, worktree }),
 		renameAgent: (key, label) =>
-			void run(async () => {
-				if (agentIdOfKey(key) !== undefined) return;
+			void runOptimistic(async () => {
+				const agentId = agentIdOfKey(key);
 				const { node, terminalId } = splitKey(key);
+				if (agentId !== undefined) {
+					const op = client?.beginOptimisticAgentName(node, agentId, label);
+					op?.commit(label);
+					return;
+				}
 				await client?.renameTerminal(node, terminalId, label);
 			}),
 		markRead: (key) => {
@@ -2437,17 +2472,28 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 
 	const handleAssignAgentWorkspace = useCallback(
 		async (targetNodeId: string, agentId: string, workspaceId: string | null) => {
+			const key = `${targetNodeId}\n${agentId}`;
+			const hadPrev = agentWorkspaceOverridesRef.current.has(key);
+			const prevOverride = hadPrev ? agentWorkspaceOverridesRef.current.get(key) : undefined;
+			const ledgerOp = client?.beginOptimisticAgentWorkspace(targetNodeId, agentId, workspaceId);
+			setAgentWorkspaceOverrides((current) => {
+				const next = new Map(current);
+				next.set(key, workspaceId);
+				return next;
+			});
 			try {
 				await api.assignAgentWorkspace(targetNodeId, agentId, workspaceId);
 				workspaceSyncSeqRef.current += 1;
-				setAgentWorkspaceOverrides((current) => {
-					const next = new Map(current);
-					next.set(`${targetNodeId}\n${agentId}`, workspaceId);
-					return next;
-				});
-				client?.setAgentWorkspaceLocal(targetNodeId, agentId, workspaceId);
+				ledgerOp?.commit();
 				void refreshWorkspaces();
 			} catch (error) {
+				ledgerOp?.rollback(error instanceof Error ? error.message : String(error));
+				setAgentWorkspaceOverrides((current) => {
+					const next = new Map(current);
+					if (!hadPrev) next.delete(key);
+					else next.set(key, prevOverride ?? null);
+					return next;
+				});
 				reportActionError(error);
 			}
 		},
@@ -2482,9 +2528,17 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	);
 
 	const handleUpdateConversationTools = useCallback(
-		async (targetNodeId: string, agentId: string, tools: { browser: boolean; mcp: boolean; memory: boolean; web: boolean }) => {
+		async (targetNodeId: string, agentId: string, tools: ConversationTools) => {
 			if (!client) throw new Error("Workspace is not connected.");
 			await client.updateConversationTools(targetNodeId, agentId, tools);
+		},
+		[client],
+	);
+
+	const handleToggleConversationTool = useCallback(
+		async (targetNodeId: string, agentId: string, tool: keyof ConversationTools) => {
+			if (!client) throw new Error("Workspace is not connected.");
+			await client.toggleConversationTool(targetNodeId, agentId, tool);
 		},
 		[client],
 	);
@@ -3225,6 +3279,10 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 					home={home}
 					connected={Boolean(client?.channel(ready.info.id))}
 					running={activeAgentRunning}
+					compacting={Boolean(
+						ready.agentThreads?.get(activeAgentInfo.agentId)?.compacting ||
+							ready.agentMutationMeta?.get(activeAgentInfo.agentId)?.compactingSince,
+					)}
 					onCommand={agentActions.command}
 					onStop={agentActions.stop}
 					{...(agentActions.archive ? { onArchive: agentActions.archive } : {})}
@@ -3404,11 +3462,12 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 							setSelectedConversationKey(key);
 						}}
 						onNewConversation={() => setConversationDraft(true)}
+						onPrefetchAgent={handlePrefetchAgent}
 						onTogglePin={(targetNodeId, agent) => {
-							void run(() => client!.archiveAgent(targetNodeId, agent.agentId, agent.archived, !agent.pinned));
+							void runOptimistic(() => client!.toggleAgentPin(targetNodeId, agent.agentId));
 						}}
 						onArchive={(targetNodeId, agent) => {
-							void run(() => client!.archiveAgent(targetNodeId, agent.agentId, true));
+							void runOptimistic(() => client!.archiveAgent(targetNodeId, agent.agentId, true));
 						}}
 						onDelete={(targetNodeId, agent) => setDeletingAgent({ node: targetNodeId, agent })}
 						onCollapse={() => setLayout({ railOpen: false })}
@@ -3508,12 +3567,12 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 							if (!agent) return;
 							if (agent.agent) {
 								if (confirm) setKilling({ node: agent.node.info.id, agent: agent.agent });
-								else void run(() => client!.stopAgent(agent.node.info.id, agent.agent!.agentId));
+								else void runOptimistic(() => client!.stopAgent(agent.node.info.id, agent.agent!.agentId));
 								return;
 							}
 							if (!agent.terminal) return;
 							if (confirm) setKilling({ node: agent.node.info.id, terminal: agent.terminal });
-							else void run(() => client!.killTerminal(agent.node.info.id, agent.terminal!.terminalId));
+							else void runOptimistic(() => client!.killTerminal(agent.node.info.id, agent.terminal!.terminalId));
 						}}
 						{...(ready && place && canAgent ? { onNewThread: () => openDraftThread(ready.info.id, place), canNewThread: !busy } : {})}
 						onAddNode={() => setAddNodeOpen(true)}
@@ -3536,6 +3595,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						onAssignAgentWorkspace={(targetNodeId, agentId, wid) => {
 							void handleAssignAgentWorkspace(targetNodeId, agentId, wid);
 						}}
+						onPrefetchAgent={handlePrefetchAgent}
 						ops={ops}
 						commands={commands}
 					/>
@@ -3642,25 +3702,29 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				<ConfirmDialog
 					title={`Delete ${agentLabel(deletingAgent.agent)}?`}
 					confirmLabel="Delete session"
-					busy={busy}
 					onCancel={() => setDeletingAgent(null)}
-					onConfirm={() =>
-						void run(async () => {
-							const { node, agent } = deletingAgent;
-							// Owner-first recursive delete on server, then delete local agent + JSONL on origin node.
-							if (agent.sessionId) {
-								await api.deleteSession(agent.sessionId);
-								await client?.deleteAgent(node, agent.sessionId);
-							} else {
-								await client?.stopAgent(node, agent.agentId);
+					onConfirm={() => {
+						const { node, agent } = deletingAgent;
+						setDeletingAgent(null);
+						const targetWs = hub.get(node);
+						const owner = targetWs.placeOfAgent(agent.agentId);
+						const tab = owner ? tabOfAgent(targetWs.layout(owner), agent.agentId) : undefined;
+						if (owner && tab) targetWs.update(owner, (current) => closeTab(current, tab.id, { forget: true }));
+						void runOptimistic(async () => {
+							try {
+								// Owner-first recursive delete on server, then delete local agent + JSONL on origin node.
+								if (agent.sessionId) {
+									await api.deleteSession(agent.sessionId);
+									await client?.deleteAgent(node, agent.sessionId);
+								} else {
+									await client?.stopAgent(node, agent.agentId);
+								}
+							} catch (error) {
+								if (owner && tab) targetWs.update(owner, (current) => addTab(current, tab));
+								throw error;
 							}
-							const targetWs = hub.get(node);
-							const owner = targetWs.placeOfAgent(agent.agentId);
-							const tab = owner ? tabOfAgent(targetWs.layout(owner), agent.agentId) : undefined;
-							if (owner && tab) targetWs.update(owner, (current) => closeTab(current, tab.id, { forget: true }));
-							setDeletingAgent(null);
-						})
-					}
+						});
+					}}
 				>
 					This recursively deletes the session and its descendants from Pika first, then removes the local agent and session file on{" "}
 					{viewOf(deletingAgent.node)?.info.name ?? "the node"}. <strong className="font-medium text-ink">It cannot be undone.</strong>
@@ -3918,7 +3982,14 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						}}
 						onSpawnConversation={handleSpawnConversation}
 						onChangeServiceTier={handleChangeServiceTier}
+						onToggleTool={handleToggleConversationTool}
 						onUpdateTools={handleUpdateConversationTools}
+						resolveCommands={(targetNodeId, agentId) =>
+							client?.resolveCommands(targetNodeId, agentId, "conversation") ?? resolveSlashCommands("conversation")
+						}
+						{...(activeConversation
+							? { mutationMeta: activeConversation.node.agentMutationMeta?.get(activeConversation.agent.agentId) }
+							: {})}
 						onAttach={handleAttachConversation}
 						onDetach={handleDetachConversation}
 						onLoadMore={async (targetNodeId, agentId, beforeEntryId) => {
@@ -3938,10 +4009,10 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 							await client?.stopAgent(targetNodeId, agentId, signal);
 						}}
 						onTogglePin={(targetNodeId, agent) => {
-							void run(() => client!.archiveAgent(targetNodeId, agent.agentId, agent.archived, !agent.pinned));
+							void runOptimistic(() => client!.toggleAgentPin(targetNodeId, agent.agentId));
 						}}
 						onArchive={(targetNodeId, agent) => {
-							void run(() => client!.archiveAgent(targetNodeId, agent.agentId, true));
+							void runOptimistic(() => client!.archiveAgent(targetNodeId, agent.agentId, true));
 						}}
 						onDelete={(targetNodeId, agent) => setDeletingAgent({ node: targetNodeId, agent })}
 					/>
@@ -4059,6 +4130,8 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 										terminals={new Map(ready.terminals.map((item) => [item.terminalId, item]))}
 										agents={agentsMap}
 										agentThreads={ready.agentThreads}
+										{...(ready.agentMutationMeta ? { agentMutationMeta: ready.agentMutationMeta } : {})}
+										learnedCommands={client?.learnedCommands(ready.info.id, "agent") ?? ready.learnedCommands?.agent}
 										agentConnected={Boolean(client?.channel(ready.info.id))}
 										{...(agentActions ? { agentActions } : {})}
 										editors={editors}
@@ -4173,6 +4246,14 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 										providers={modelCatalogs.get(ready.info.id) ?? EMPTY_MODEL_PROVIDERS}
 										{...(readyFiles ? { files: readyFiles } : {})}
 										highlightsOpen={false}
+										availableCommands={
+											client
+												? client.resolveCommands(ready.info.id, boundAgentInfo.agentId, "agent")
+												: resolveSlashCommands("agent", boundAgentThread?.availableCommands, ready.learnedCommands?.agent)
+										}
+										{...(ready.agentMutationMeta?.get(boundAgentInfo.agentId)
+											? { mutationMeta: ready.agentMutationMeta.get(boundAgentInfo.agentId) }
+											: {})}
 										surfaceChips={activeSurfaceChips}
 										onDismissSurfaceChip={dismissSurfaceChip}
 										onConnectProvider={(providerId) => handleConnectProvider(ready.info.id, providerId)}
@@ -4208,6 +4289,11 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 										{...(readyFiles ? { files: readyFiles } : {})}
 										{...(readyListFolders ? { listFolders: readyListFolders } : {})}
 										{...(readyDraftPickNative ? { onPickNative: readyDraftPickNative } : {})}
+										availableCommands={
+											client
+												? client.resolveCommands(ready.info.id, undefined, "agent")
+												: resolveSlashCommands("agent", undefined, ready.learnedCommands?.agent)
+										}
 										canManageProviders={client?.clientRole(ready.info.id) === "admin"}
 										onConnectProvider={(providerId) => handleConnectProvider(ready.info.id, providerId)}
 										{...(place ? { onOpenSpawnDialog: () => setSpawningAgent({ node: ready.info.id, place }) } : {})}

@@ -11,6 +11,7 @@ import { type ReactNode, useState } from "react";
 import { cx } from "../../components/ui";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui-shadcn/collapsible";
 import { sanitize, type AgentRunState, type AgentStopTaskResult, type StopTaskTarget } from "../contract";
+import { stopTaskTargetKey, type AgentMutationMeta } from "../optimistic-ledger";
 import { tip } from "../chrome/Tooltips";
 import { useOptionalTargetAgentStream, type AgentStreamTarget } from "./AgentStreamContext";
 import type { HarnessContextUsage } from "./ComposerDock";
@@ -18,6 +19,7 @@ import { parseCouncils, parseHerderRuns, parseSubagentTree, type DescendantSelec
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { fmtRelativeTime, type AgentChatroomSummary } from "./hud/types";
 import { formatContextWindow } from "./modelPreferences";
+import { WorkingRing } from "./status";
 
 const MAX_PREVIEW_ROWS = 4;
 
@@ -48,6 +50,8 @@ export interface FloatingHighlightsCardProps {
 	onSelectDescendant?: (selection: DescendantSelection) => void;
 	/** Typed Stop control dispatched from run/deliberation headers. */
 	onStopTask?: (target: StopTaskTarget) => Promise<AgentStopTaskResult>;
+	/** Per-agent optimistic mutation metadata from `NodesClient` (guards `stoppingTasks` double-clicks). */
+	mutationMeta?: AgentMutationMeta;
 	/** Optional explicit stream target override (defaults to enclosing `AgentStreamTargetProvider`). */
 	streamTarget?: AgentStreamTarget | null;
 	connected?: boolean;
@@ -396,6 +400,7 @@ export function FloatingHighlightsCard({
 	onSelectChangedFile,
 	onSelectDescendant,
 	onStopTask,
+	mutationMeta,
 	streamTarget,
 	connected = true,
 	className,
@@ -404,6 +409,32 @@ export function FloatingHighlightsCard({
 	const stream = useOptionalTargetAgentStream(open, streamTarget);
 	const [collapsedSections, setCollapsedSections] = useState<Partial<Record<CollapsibleSectionKey, boolean>>>({});
 	const [expandedLists, setExpandedLists] = useState<Partial<Record<CollapsibleSectionKey, boolean>>>({});
+	const [localStopping, setLocalStopping] = useState<ReadonlySet<string>>(() => new Set());
+
+	const isStoppingTarget = (target: StopTaskTarget): boolean => {
+		const key = stopTaskTargetKey(target);
+		return Boolean(mutationMeta?.stoppingTasks.has(key)) || localStopping.has(key);
+	};
+
+	const handleStopTaskClick = (target: StopTaskTarget) => {
+		if (!onStopTask) return;
+		const key = stopTaskTargetKey(target);
+		if (mutationMeta?.stoppingTasks.has(key) || localStopping.has(key)) return;
+		setLocalStopping((prev) => {
+			if (prev.has(key)) return prev;
+			const next = new Set(prev);
+			next.add(key);
+			return next;
+		});
+		void Promise.resolve(onStopTask(target)).finally(() => {
+			setLocalStopping((prev) => {
+				if (!prev.has(key)) return prev;
+				const next = new Set(prev);
+				next.delete(key);
+				return next;
+			});
+		});
+	};
 
 	if (!open) return null;
 
@@ -726,20 +757,26 @@ export function FloatingHighlightsCard({
 												</span>
 												<span className={cx("shrink-0 font-sans text-[11px]", statusTextTone(council.status))}>{council.status}</span>
 											</button>
-											{council.running && onStopTask && (
-												<button
-													type="button"
-													disabled={!connected}
-													onClick={() => void onStopTask({ kind: "council", councilId: council.councilId })}
-													aria-label={`Stop council ${council.title}`}
-													data-highlights-stop-council={council.councilId}
-													data-stop-task="council"
-													{...tip("Stop Council deliberation")}
-													className="flex size-5 shrink-0 items-center justify-center rounded-[4px] text-subtle hover:bg-red/10 hover:text-red disabled:opacity-45"
-												>
-													<StopMiniGlyph />
-												</button>
-											)}
+											{council.running && onStopTask && (() => {
+												const target: StopTaskTarget = { kind: "council", councilId: council.councilId };
+												const stopping = isStoppingTarget(target);
+												return (
+													<button
+														type="button"
+														disabled={!connected || stopping}
+														aria-busy={stopping || undefined}
+														onClick={() => handleStopTaskClick(target)}
+														aria-label={stopping ? `Stopping council ${council.title}` : `Stop council ${council.title}`}
+														data-highlights-stop-council={council.councilId}
+														data-stop-task="council"
+														data-stop-task-pending={stopping ? "true" : undefined}
+														{...tip(stopping ? "Stopping Council deliberation…" : "Stop Council deliberation")}
+														className="flex size-5 shrink-0 items-center justify-center rounded-[4px] text-subtle hover:bg-red/10 hover:text-red disabled:opacity-45"
+													>
+														{stopping ? <WorkingRing size={10} /> : <StopMiniGlyph />}
+													</button>
+												);
+											})()}
 										</div>
 										{council.advisors.length > 0 && (
 											<ul className="space-y-0.5 pl-4">
@@ -801,26 +838,40 @@ export function FloatingHighlightsCard({
 														</span>
 														<span className={cx("shrink-0 font-sans text-[11px] tnum", statusTextTone(run.status))}>{trailing}</span>
 													</button>
-													{run.running && onStopTask && (
-														<button
-															type="button"
-															disabled={!connected}
-															onClick={() =>
-																void onStopTask(
-																	run.launchActive
-																		? { kind: "herder_launch", runId: run.runId }
-																		: { kind: "herder_run", runId: run.runId },
-																)
-															}
-															aria-label={run.launchActive ? `Stop Herder launch ${run.title}` : `Abort Herder run ${run.title}`}
-															data-highlights-stop-herder={run.runId}
-															data-stop-task={run.launchActive ? "herder_launch" : "herder_run"}
-															{...tip(run.launchActive ? "Stop Herder Launch" : "Abort Herder Run")}
-															className="flex size-5 shrink-0 items-center justify-center rounded-[4px] text-subtle hover:bg-red/10 hover:text-red disabled:opacity-45"
-														>
-															<StopMiniGlyph />
-														</button>
-													)}
+													{run.running && onStopTask && (() => {
+														const target: StopTaskTarget = run.launchActive
+															? { kind: "herder_launch", runId: run.runId }
+															: { kind: "herder_run", runId: run.runId };
+														const stopping = isStoppingTarget(target);
+														return (
+															<button
+																type="button"
+																disabled={!connected || stopping}
+																aria-busy={stopping || undefined}
+																onClick={() => handleStopTaskClick(target)}
+																aria-label={
+																	stopping
+																		? `Stopping ${run.title}`
+																		: run.launchActive
+																			? `Stop Herder launch ${run.title}`
+																			: `Abort Herder run ${run.title}`
+																}
+																data-highlights-stop-herder={run.runId}
+																data-stop-task={run.launchActive ? "herder_launch" : "herder_run"}
+																data-stop-task-pending={stopping ? "true" : undefined}
+																{...tip(
+																	stopping
+																		? "Stopping…"
+																		: run.launchActive
+																			? "Stop Herder Launch"
+																			: "Abort Herder Run",
+																)}
+																className="flex size-5 shrink-0 items-center justify-center rounded-[4px] text-subtle hover:bg-red/10 hover:text-red disabled:opacity-45"
+															>
+																{stopping ? <WorkingRing size={10} /> : <StopMiniGlyph />}
+															</button>
+														);
+													})()}
 												</div>
 												{run.steps.length > 0 && (
 													<ul className="space-y-0.5 pl-4">

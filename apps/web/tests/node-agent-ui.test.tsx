@@ -561,7 +561,7 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 				],
 			},
 		];
-		render(
+		const { rerender } = render(
 			<AgentThreadView
 				node="n1"
 				nodeName="mac"
@@ -587,7 +587,7 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		// Non-visible metadata entries must not produce a blank transcript without the empty-state hint.
 		expect(document.querySelector("[data-agent-empty]")).not.toBeNull();
 
-		// Switching model updates the capsule immediately with switching feedback while RPC is in-flight.
+		// Switching model dispatches set_model and reflects ledger-projected model + mutationMeta switching state.
 		const trigger = document.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!;
 		expect(trigger.textContent).toContain("Claude Sonnet 5.5");
 		fireEvent.click(trigger);
@@ -598,18 +598,57 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		});
 		fireEvent.click(opusOption);
 
-		expect(trigger.textContent).toContain("Claude Opus 5.5");
-		expect(trigger.getAttribute("data-model-switching")).toBe("true");
 		expect(onCommand).toHaveBeenCalledWith("ag-1", {
 			type: "set_model",
 			provider: "anthropic",
 			modelId: "claude-opus-5-5",
 		});
 
-		// Rejecting the RPC rolls back to the authoritative model and surfaces the error.
+		// Simulate NodesClient OptimisticLedger 0ms projection + pending lane metadata.
+		rerender(
+			<AgentThreadView
+				node="n1"
+				nodeName="mac"
+				home={HOME}
+				agent={makeAgent({ runState: "idle", provider: "anthropic", model: "claude-opus-5-5" })}
+				thread={makeThread({ runState: "idle" })}
+				mutationMeta={{
+					pendingLanes: new Set(["agent:ag-1:model"]),
+					stoppingTasks: new Map(),
+					inFlightRequestIds: new Set(),
+				}}
+				providers={providers}
+				connected
+				onAttach={() => {}}
+				onDetach={() => {}}
+				onCommand={onCommand}
+				onRespond={async () => {}}
+				onStop={async () => {}}
+			/>,
+		);
+		expect(trigger.textContent).toContain("Claude Opus 5.5");
+		expect(trigger.getAttribute("data-model-switching")).toBe("true");
+
+		// Rejecting the RPC surfaces the error and ledger rollback restores the authoritative model.
 		await act(async () => {
 			rejectCmd!(new Error("model unavailable"));
 		});
+		rerender(
+			<AgentThreadView
+				node="n1"
+				nodeName="mac"
+				home={HOME}
+				agent={makeAgent({ runState: "idle", provider: "anthropic", model: "claude-sonnet-5-5" })}
+				thread={makeThread({ runState: "idle" })}
+				providers={providers}
+				connected
+				onAttach={() => {}}
+				onDetach={() => {}}
+				onCommand={onCommand}
+				onRespond={async () => {}}
+				onStop={async () => {}}
+			/>,
+		);
 		await waitFor(() => expect(trigger.getAttribute("data-model-switching")).toBeNull());
 		expect(trigger.textContent).toContain("Claude Sonnet 5.5");
 		expect(document.querySelector("[data-agent-command-error]")?.textContent).toContain("model unavailable");

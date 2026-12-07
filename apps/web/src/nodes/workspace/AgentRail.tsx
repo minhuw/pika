@@ -277,6 +277,8 @@ export interface AgentRailProps {
 	onOpenWorkspaceChatroom?: (workspace: WorkspaceSummary) => void;
 	/** Moves a coding Agent to `workspaceId` (or `null` to ungroup) via server-authoritative `PUT /api/v1/workspaces/agents/:nodeId/:agentId`. */
 	onAssignAgentWorkspace?: (nodeId: string, agentId: string, workspaceId: string | null) => void;
+	/** Optional read-only thread prefetch callback (`120ms` hover/focus debounced on managed RPC agent rows). */
+	onPrefetchAgent?: (nodeId: string, agentId: string) => void;
 	/** What the rail's menus do; without it, rows offer only opening, closing, copying, and killing. */
 	ops?: RailOps;
 	/** The page's shortcut handlers, where the rail puts its own (`rail.*`) while it shows. */
@@ -367,10 +369,32 @@ export function AgentRail(props: AgentRailProps) {
 	const filterFocusRequested = useRef(false);
 	const list = useRef<HTMLDivElement>(null);
 	const filterField = useRef<HTMLInputElement>(null);
+	const prefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	useEffect(() => (list.current ? installRailTree(list.current) : undefined), []);
 	const rowMenu = useMenu();
-	const { ops } = props;
+	const { ops, onPrefetchAgent } = props;
 	const showFilter = filterOpen || filter.length > 0;
+
+	const cancelPrefetch = useCallback(() => {
+		if (prefetchTimerRef.current !== null) {
+			clearTimeout(prefetchTimerRef.current);
+			prefetchTimerRef.current = null;
+		}
+	}, []);
+
+	const schedulePrefetch = useCallback(
+		(nodeId: string, agentId: string) => {
+			cancelPrefetch();
+			if (!onPrefetchAgent) return;
+			prefetchTimerRef.current = setTimeout(() => {
+				prefetchTimerRef.current = null;
+				onPrefetchAgent(nodeId, agentId);
+			}, 120);
+		},
+		[cancelPrefetch, onPrefetchAgent],
+	);
+
+	useEffect(() => cancelPrefetch, [cancelPrefetch]);
 
 	const openFilter = useCallback(() => {
 		filterFocusRequested.current = true;
@@ -997,6 +1021,8 @@ export function AgentRail(props: AgentRailProps) {
 		onWorkspaceMenu,
 		onUngroupedWorkspaceMenu,
 		onDirectoryMenu,
+		onSchedulePrefetch: schedulePrefetch,
+		onCancelPrefetch: cancelPrefetch,
 		isCollapsed,
 		toggleProject,
 		fold,
@@ -1372,6 +1398,8 @@ type ViewProps = AgentRailProps & {
 	onWorkspaceMenu: (workspace: WorkspaceSummary, at: MenuAt) => void;
 	onUngroupedWorkspaceMenu: (at: MenuAt) => void;
 	onDirectoryMenu: (group: DirectoryGroupItem, at: MenuAt) => void;
+	onSchedulePrefetch?: (nodeId: string, agentId: string) => void;
+	onCancelPrefetch?: () => void;
 	isCollapsed: (node: string, project: RailProject) => boolean;
 	toggleProject: (node: string, project: RailProject) => void;
 	/** Folds or unfolds a key of `RailPrefs.folded`. */
@@ -3282,6 +3310,8 @@ function AgentRow({
 	onClosePane,
 	onKill,
 	onRowMenu,
+	onSchedulePrefetch,
+	onCancelPrefetch,
 	ops,
 	renaming,
 	setRenaming,
@@ -3320,6 +3350,10 @@ function AgentRow({
 				)}
 				{...tip(tooltipText)}
 				onClick={() => onAgent(key)}
+				onMouseEnter={agent.agent && state === "online" ? () => onSchedulePrefetch?.(node.info.id, agent.agent!.agentId) : undefined}
+				onMouseLeave={agent.agent ? onCancelPrefetch : undefined}
+				onFocus={agent.agent && state === "online" ? () => onSchedulePrefetch?.(node.info.id, agent.agent!.agentId) : undefined}
+				onBlur={agent.agent ? onCancelPrefetch : undefined}
 				{...menuEvents((at) => onRowMenu(key, at))}
 				data-sidebar-row={key}
 				data-sidebar-parent={parent}

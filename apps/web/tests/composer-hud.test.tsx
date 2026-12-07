@@ -645,21 +645,16 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		const { container, rerender } = render(renderView("standard"));
 		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Standard");
 
-		// Open Model Picker and switch locally from Standard -> Fast (optimistic UI).
+		// Open Model Picker and switch Standard -> Fast: delegates to ledger/parent handler without local shadowing.
 		fireEvent.click(container.querySelector("[data-model-picker-trigger]")!);
 		fireEvent.click(container.querySelector("[data-switch-tier='fast']")!);
 		expect(onChangeServiceTier).toHaveBeenCalledWith("ag-tier-1", "fast");
-		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
 
-		// Remote daemon pushes "flex" -> must override optimistic "fast" cleanly!
-		rerender(renderView("flex"));
-		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Flex");
-
-		// Switch locally from Flex -> Fast, daemon confirms "fast", then daemon remotely reverts to "standard".
-		fireEvent.click(container.querySelector("[data-switch-tier='fast']")!);
-		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
+		// Projected/remote daemon updates reflect immediately without local optimistic shadowing.
 		rerender(renderView("fast"));
 		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
+		rerender(renderView("flex"));
+		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Flex");
 		rerender(renderView("standard"));
 		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Standard");
 	});
@@ -868,12 +863,11 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		fireEvent.click(roomBtn);
 		expect(onSelectChatroom).toHaveBeenCalledWith("live-ws-room");
 
-		// Optimistic tier update must flow through WorkspaceView -> AgentThreadView -> ComposerDock AND roll back on rejection.
+		// Service tier changes delegate to parent/ledger and surface RPC rejections via onError without stale local shadow state.
 		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Standard");
 		fireEvent.click(container.querySelector("[data-model-picker-trigger]")!);
 		fireEvent.click(container.querySelector("[data-switch-tier='fast']")!);
 		expect(onChangeServiceTier).toHaveBeenCalledWith("ag-shadow-1", "fast");
-		expect(container.querySelector("[data-hud-tier-pill]")?.textContent).toContain("Fast");
 
 		act(() => {
 			rejectTierChange?.(new Error("RPC rejected"));

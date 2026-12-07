@@ -83,7 +83,7 @@ export interface ModelPickerPopoverProps {
 	/** Controlled open state (allows parent to wire `⌘⇧M` and hover-to-open). */
 	open?: boolean;
 	onOpenChange?: (open: boolean) => void;
-	onSelect: (provider: string, modelId: string) => void;
+	onSelect: (provider: string, modelId: string, serviceTier?: ServiceTier) => void;
 	/** Optional active thinking effort & callback for 1-click scatter point loadout selection. */
 	thinking?: AgentThinkingLevel;
 	onThinkingChange?: (level: AgentThinkingLevel) => void;
@@ -341,6 +341,11 @@ export function ModelPickerPopover({
 
 	const activeEquippedKey = provider && modelId ? formatModelKey(provider, modelId) : "";
 	const activeEffort: ChartEffort = thinkingToChartEffort(thinking);
+
+	// Keep right-pane preview tier synced when authoritative `serviceTier` updates (e.g. optimistic ledger rollback).
+	useEffect(() => {
+		setPreviewTier(serviceTier);
+	}, [serviceTier]);
 
 	// Reset transient search, menus & preview state ONLY on the closed -> open transition
 	// so starring favorites or toggling Service Tier while open never wipes query or previewKey.
@@ -701,8 +706,11 @@ export function ModelPickerPopover({
 				)
 			: recordRecentModel(p, m, prefs);
 		updatePrefs(updated);
-		onSelect(p, m);
-		if (opts?.tier) onChangeServiceTier?.(opts.tier);
+		if (opts?.tier !== undefined) {
+			onSelect(p, m, opts.tier);
+		} else {
+			onSelect(p, m);
+		}
 		if (opts?.effort) onThinkingChange?.(opts.effort);
 		closePopover(true);
 	};

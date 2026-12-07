@@ -360,10 +360,10 @@ describe("ModelPickerPopover interactive Model Intelligence UX", () => {
 		expect(tooltip.textContent).toContain("GPT-6.2 Astra");
 		expect(tooltip.style.backdropFilter).toContain("blur(10px)");
 
-		// Click the scatter point -> immediately equips (openai, gpt-6.2-astra, standard, high) and closes!
+		// Click the scatter point -> atomically equips (openai, gpt-6.2-astra, standard) + effort without a colliding split tier RPC and closes!
 		fireEvent.click(astraHighDot);
-		expect(onSelect).toHaveBeenCalledWith("openai", "gpt-6.2-astra");
-		expect(onChangeServiceTier).toHaveBeenCalledWith("standard");
+		expect(onSelect).toHaveBeenCalledWith("openai", "gpt-6.2-astra", "standard");
+		expect(onChangeServiceTier).toHaveBeenCalledTimes(1);
 		expect(onThinkingChange).toHaveBeenCalledWith("high");
 		expect(document.querySelector("[data-model-picker-popover]")).toBeNull();
 	});

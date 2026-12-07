@@ -113,6 +113,8 @@ export interface ModeStatusPillProps {
 	/** Optional explicit controlled override for Selfdrive (useful before session spawn, e.g. in `DraftThreadView`). */
 	selfdrive?: boolean;
 	onToggleSelfdrive?: (nextEnabled: boolean) => void;
+	/** Shows a subtle bottom hairline sweep when a selfdrive toggle mutation exceeds 350ms in flight. */
+	syncing?: boolean;
 	disabled?: boolean;
 	side?: "top" | "bottom";
 	align?: "start" | "center" | "end";
@@ -128,6 +130,7 @@ export function ModeStatusPill({
 	sessionModes,
 	selfdrive,
 	onToggleSelfdrive,
+	syncing = false,
 	disabled = false,
 	side = "top",
 	align = "start",
@@ -165,10 +168,17 @@ export function ModeStatusPill({
 							: "Interactive mode — asks before guarded approvals"
 					}
 					className={cx(
-						"inline-flex h-[26px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
+						"relative inline-flex h-[26px] items-center gap-1.5 overflow-hidden rounded-[6px] px-2 text-[12px] ws-ghost outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45",
 						isSelfdrive && "bg-[var(--ws-active,var(--color-hover))] text-ink",
 					)}
 				>
+					{syncing && (
+						<span
+							aria-hidden="true"
+							data-mode-syncing-hairline=""
+							className="pika-hairline-sweep pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px]"
+						/>
+					)}
 					<ModeGlyph selfdrive={isSelfdrive} />
 					<span className={cx("truncate", isSelfdrive && "font-medium")}>{modeLabel}</span>
 					<ChevronGlyph />

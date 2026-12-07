@@ -17,7 +17,7 @@
  */
 
 import { DndContext, DragOverlay, PointerSensor, useDraggable, useSensor, useSensors, type DragEndEvent, type DragMoveEvent, type DragStartEvent } from "@dnd-kit/core";
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { Icon } from "../../components/icons";
 import { BUTTON, cx } from "../../components/ui";
 import { ApiContext } from "../../lib/api";
@@ -30,6 +30,8 @@ import { tip } from "../chrome/Tooltips";
 import { actionShortcut, type ActionId } from "../keys";
 import { sanitize, type AgentCommand, type AgentInfo, type AgentSignal, type AgentStopTaskResult, type AgentUIResponse, type Checkout, type ClientRole, type StopTaskTarget, type TerminalInfo } from "../contract";
 import { isDirty, type EditorSnapshot, type EditorStore } from "../editor";
+import type { AgentMutationMeta } from "../optimistic-ledger";
+import { resolveSlashCommands } from "../slash-commands";
 import type { CodeEditorSelection } from "../CodeEditor";
 import { EditorTabBody, diffKind } from "../FilePanel";
 import { baseName, type NodeFiles } from "../files";
@@ -40,7 +42,7 @@ import { TerminalSlotsContext, type TerminalCommand, type TerminalSlots } from "
 import type { PaneDirection, PaneTree } from "../panes/pane-tree";
 import { AgentStreamProvider, type AgentStreamSource } from "./AgentStreamContext";
 import { AgentOverflowMenu, AgentThreadView } from "./AgentThreadView";
-import type { HarnessChangedFileSummary } from "./ComposerDock";
+import type { HarnessChangedFileSummary, HarnessSlashCommand } from "./ComposerDock";
 import { ReviewCommentsCard } from "./DiffReviewControls";
 import { DraftThreadView, type DraftThreadSubmitParams } from "./DraftThreadView";
 import type { FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
@@ -127,6 +129,10 @@ export interface WorkspaceViewProps {
 	terminals: ReadonlyMap<string, TerminalInfo>;
 	agents?: ReadonlyMap<string, AgentInfo>;
 	agentThreads?: ReadonlyMap<string, AgentThreadState>;
+	/** Per-agent optimistic mutation metadata from `NodesClient`'s `OptimisticLedger`. */
+	agentMutationMeta?: ReadonlyMap<string, AgentMutationMeta>;
+	/** Tier 1 learned agent slash commands for instant 0ms `/` autocomplete on Draft & unhydrated threads. */
+	learnedCommands?: readonly HarnessSlashCommand[];
 	agentConnected?: boolean;
 	agentActions?: AgentThreadActions;
 	/** Optional isolated stream store source (`NodesClient`); falls back to enclosing `AgentStreamProvider` / `WorkspaceRuntime`. */
@@ -533,43 +539,30 @@ function AgentTabBody({
 	agent?: AgentInfo;
 	thread?: AgentThreadState;
 }) {
-	const [optimisticTier, setOptimisticTier] = useState<{
-		agentId: string;
-		base: ServiceTier | undefined;
-		tier: ServiceTier;
-	} | null>(null);
-
 	const agentCarrier = agent as (AgentInfo & TolerantHudCarrier) | undefined;
 	const threadCarrier = thread as (AgentThreadState & TolerantHudCarrier) | undefined;
 
 	const telemetry = threadCarrier?.telemetry ?? agentCarrier?.telemetry;
-	const remoteTier = isServiceTier(threadCarrier?.serviceTier)
+	const serviceTier = isServiceTier(threadCarrier?.serviceTier)
 		? threadCarrier.serviceTier
 		: isServiceTier(agentCarrier?.serviceTier)
 			? agentCarrier.serviceTier
 			: undefined;
-	useEffect(() => {
-		if (optimisticTier && (optimisticTier.agentId !== tab.agentId || optimisticTier.base !== remoteTier)) {
-			setOptimisticTier(null);
-		}
-	}, [optimisticTier, remoteTier, tab.agentId]);
-	const serviceTier =
-		optimisticTier && optimisticTier.agentId === tab.agentId && optimisticTier.base === remoteTier
-			? optimisticTier.tier
-			: (remoteTier ?? undefined);
 	const chatrooms = view.chatrooms ?? telemetry?.chatrooms;
+	const mutationMeta = view.agentMutationMeta?.get(tab.agentId);
+	const availableCommands = useMemo(
+		() => resolveSlashCommands("agent", thread?.availableCommands ?? thread?.lastKnownCommands, view.learnedCommands),
+		[thread?.availableCommands, thread?.lastKnownCommands, view.learnedCommands],
+	);
 
 	const handleChangeServiceTier = useCallback(
 		(tier: ServiceTier) => {
-			setOptimisticTier({ agentId: tab.agentId, base: remoteTier, tier });
 			if (view.onChangeServiceTier) {
 				try {
 					void Promise.resolve(view.onChangeServiceTier(tab.agentId, tier)).catch((err) => {
-						setOptimisticTier((prev) => (prev && prev.agentId === tab.agentId && prev.tier === tier ? null : prev));
 						view.agentActions?.onError?.(err);
 					});
 				} catch (err) {
-					setOptimisticTier((prev) => (prev && prev.agentId === tab.agentId && prev.tier === tier ? null : prev));
 					view.agentActions?.onError?.(err);
 				}
 				return;
@@ -588,7 +581,7 @@ function AgentTabBody({
 				}
 			}
 		},
-		[remoteTier, tab.agentId, view.agentActions, view.channel, view.onChangeServiceTier],
+		[tab.agentId, view.agentActions, view.channel, view.onChangeServiceTier],
 	);
 
 	const hudContextValue = useMemo(
@@ -628,6 +621,8 @@ function AgentTabBody({
 					onChangeServiceTier={handleChangeServiceTier}
 					{...(chatrooms !== undefined ? { chatrooms } : {})}
 					{...(view.onSelectChatroom ? { onSelectChatroom: view.onSelectChatroom } : {})}
+					availableCommands={availableCommands}
+					{...(mutationMeta ? { mutationMeta } : {})}
 					onAttach={(id) => view.agentActions?.attach(id)}
 					onDetach={(id) => view.agentActions?.detach(id)}
 					{...(view.agentActions?.loadMore ? { onLoadMore: view.agentActions.loadMore } : {})}
@@ -688,6 +683,7 @@ function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps })
 					files={view.files}
 					{...(view.listFolders ? { listFolders: view.listFolders } : {})}
 					{...(view.onPickNative ? { onPickNative: view.onPickNative } : {})}
+					availableCommands={resolveSlashCommands("agent", undefined, view.learnedCommands)}
 					canManageProviders={view.clientRole === "admin"}
 					onConnectProvider={view.onConnectProvider}
 					onOpenSpawnDialog={view.onOpenSpawnDialog}
@@ -869,6 +865,10 @@ function AgentActions({ tab, view }: { tab: AgentTab; view: WorkspaceViewProps }
 				home={view.home}
 				connected={connected}
 				running={running}
+				compacting={Boolean(
+					view.agentThreads?.get(tab.agentId)?.compacting ||
+						view.agentMutationMeta?.get(tab.agentId)?.compactingSince,
+				)}
 				onCommand={(id, cmd) => agentActions?.command(id, cmd) ?? Promise.resolve()}
 				onStop={(id, signal) => agentActions?.stop(id, signal) ?? Promise.resolve()}
 				{...(agentActions?.archive ? { onArchive: agentActions.archive } : {})}
