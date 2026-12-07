@@ -1022,11 +1022,7 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 }: UserPromptBubbleProps) {
 	return (
 		<div
-			className={cx(
-				"group/entry ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 font-reading text-ink",
-				compact ? "text-[13.5px] leading-[1.55]" : "text-[15px] leading-[1.6]",
-				optimistic && "pika-bubble-morph",
-			)}
+			className={cx("group/entry flex flex-col items-end", optimistic && "pika-bubble-morph")}
 			data-user-surface={surfaceId}
 			data-agent-user-prompt=""
 			{...(optimistic
@@ -1037,21 +1033,31 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 					? { "data-entry-id": entryId }
 					: {})}
 		>
-			{text && <p className="whitespace-pre-wrap">{text}</p>}
-			{imageCount > 0 && (
-				<p className={cx("mt-1 text-muted", optimistic ? "text-[12px]" : "text-[11.5px]")}>
-					{imageCount} attached image(s)
-				</p>
-			)}
-			{!optimistic && entryId && onFork && onNavigateTree && (
-				<EntryActionBar
-					entryId={entryId}
-					copyTextValue={text || undefined}
-					connected={connected}
-					onFork={onFork}
-					onNavigateTree={onNavigateTree}
-				/>
-			)}
+			<div
+				className={cx(
+					"w-fit max-w-[85%] rounded-[14px] bg-[var(--ws-subtle,var(--color-soft))] px-3.5 py-2 font-reading text-ink",
+					compact ? "text-[13.5px] leading-[1.55]" : "text-[14.5px] leading-[1.58]",
+				)}
+			>
+				{text && <p className="whitespace-pre-wrap break-words">{text}</p>}
+				{imageCount > 0 && (
+					<p className={cx("mt-1 text-muted", optimistic ? "text-[12px]" : "text-[11.5px]")}>
+						{imageCount} attached image(s)
+					</p>
+				)}
+			</div>
+			<div className="mt-1 -mb-1 flex h-[16px] items-center justify-end px-1">
+				{!optimistic && entryId && onFork && onNavigateTree && (
+					<EntryActionBar
+						entryId={entryId}
+						copyTextValue={text || undefined}
+						connected={connected}
+						onFork={onFork}
+						onNavigateTree={onNavigateTree}
+						className="mt-0"
+					/>
+				)}
+			</div>
 		</div>
 	);
 });
