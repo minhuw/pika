@@ -400,6 +400,7 @@ interface SpeculativeThreadRecord {
 	createdAt: number;
 	cancelled: boolean;
 	holdBootstrapQueue: boolean;
+	initialPromptId?: string;
 	queuedCommands: QueuedSpeculativeCommand[];
 }
 
@@ -447,6 +448,8 @@ interface NodeEntry {
 	pendingByNonce: Map<string, string>;
 	/** Lookup `nonce -> realAgentId` once promoted (ensures idempotent zero-duplicate promotion). */
 	promotedByNonce: Map<string, string>;
+	/** Initial speculative prompt ID per `nonce` so `fast_spawn` `promptAccepted` settles only the initial prompt, never queued follow-ups. */
+	initialPromptByNonce: Map<string, string>;
 	/** Alias `pending:<nonce> -> realAgentId` for transparent post-promotion forwarding. */
 	speculativeAliases: Map<string, string>;
 	/** Nonces cancelled mid-spawn (tab closed) so late-resolving spawns stop cleanly. */
@@ -639,31 +642,47 @@ export function reconcileOptimisticPromptsWithEntries(
 	const consumed = new Array<boolean>(newUserEntries.length).fill(false);
 	const remaining: OptimisticUserPrompt[] = [];
 	const matched: Array<{ entryId: string; promptId: string }> = [];
+	let maxMatchedIdx = -1;
+	let maxMatchedEntryId: string | null = null;
 
 	for (let pIdx = 0; pIdx < forAgent.length; pIdx++) {
 		const p = forAgent[pIdx]!;
-		const minIdx = startIndices[pIdx]!;
+		const minIdx = Math.max(startIndices[pIdx]!, maxMatchedIdx + 1);
 		const target = p.text.trim();
 		const exactIdx = newUserEntries.findIndex(
 			(item, pos) => !consumed[pos] && item.idx >= minIdx && item.text === target,
 		);
 		if (exactIdx >= 0) {
 			consumed[exactIdx] = true;
-			matched.push({ entryId: newUserEntries[exactIdx]!.entryId, promptId: p.id });
+			const matchedItem = newUserEntries[exactIdx]!;
+			matched.push({ entryId: matchedItem.entryId, promptId: p.id });
+			if (matchedItem.idx > maxMatchedIdx) {
+				maxMatchedIdx = matchedItem.idx;
+				maxMatchedEntryId = matchedItem.entryId;
+			}
 			continue;
 		}
 		if (p.settled) {
 			const fallbackUserIdx = newUserEntries.findIndex((item, pos) => !consumed[pos] && item.idx >= minIdx);
 			if (fallbackUserIdx >= 0) {
 				consumed[fallbackUserIdx] = true;
-				matched.push({ entryId: newUserEntries[fallbackUserIdx]!.entryId, promptId: p.id });
+				const matchedItem = newUserEntries[fallbackUserIdx]!;
+				matched.push({ entryId: matchedItem.entryId, promptId: p.id });
+				if (matchedItem.idx > maxMatchedIdx) {
+					maxMatchedIdx = matchedItem.idx;
+					maxMatchedEntryId = matchedItem.entryId;
+				}
 				continue;
 			}
 			if (newAssistantIndices.some((idx) => idx >= minIdx)) {
 				continue;
 			}
 		}
-		remaining.push(p);
+		if (maxMatchedEntryId !== null && startIndices[pIdx]! <= maxMatchedIdx) {
+			remaining.push({ ...p, baselineLastEntryId: maxMatchedEntryId });
+		} else {
+			remaining.push(p);
+		}
 	}
 
 	return { remaining, matched };
@@ -1109,6 +1128,7 @@ export class NodesClient {
 			entry.speculativeByPendingId.clear();
 			entry.pendingByNonce.clear();
 			entry.promotedByNonce.clear();
+			entry.initialPromptByNonce.clear();
 			entry.speculativeAliases.clear();
 			entry.cancelledNonces.clear();
 			entry.prewarmInFlight.clear();
@@ -1565,11 +1585,14 @@ export class NodesClient {
 			createdAt: now,
 			cancelled: false,
 			holdBootstrapQueue: params.holdBootstrapQueue ?? (hasInitialPrompt || Boolean(params.selfdrive)),
+			...(initialPromptId ? { initialPromptId } : {}),
 			queuedCommands: [],
 		};
 
 		entry.cancelledNonces.delete(nonce);
 		entry.promotedByNonce.delete(nonce);
+		entry.initialPromptByNonce.delete(nonce);
+		if (initialPromptId) entry.initialPromptByNonce.set(nonce, initialPromptId);
 		entry.pendingByNonce.set(nonce, pendingId);
 		entry.speculativeByPendingId.set(pendingId, record);
 
@@ -1681,6 +1704,7 @@ export class NodesClient {
 			const cancelledPendingId = entry.pendingByNonce.get(nonce) ?? speculativeAgentId(nonce);
 			const hadNonce = entry.pendingByNonce.delete(nonce);
 			const hadRecord = entry.speculativeByPendingId.delete(cancelledPendingId);
+			entry.initialPromptByNonce.delete(nonce);
 			const hadPending = hadNonce || hadRecord;
 			entry.bootstrapPendingAgents.delete(cleaned.agentId);
 			if (hadPending) {
@@ -1723,17 +1747,30 @@ export class NodesClient {
 				};
 				threadChanged = true;
 			}
-			if (existingThread && options.promptAccepted && (existingThread.optimisticPrompts?.length ?? 0) > 0) {
-				const marked = (existingThread.optimisticPrompts ?? []).map((p) => (p.settled ? p : { ...p, settled: true }));
-				const reconciled = reconcileOptimisticPromptsWithEntries(marked, cleaned.agentId, existingThread.entries);
-				for (const m of reconciled.matched) {
-					this.#streamStore.recordHandoffKey(node, cleaned.agentId, m.entryId, m.promptId, { sync: true });
+			if (options.promptAccepted) {
+				const initialPromptId = entry.initialPromptByNonce.get(nonce);
+				entry.initialPromptByNonce.delete(nonce);
+				if (existingThread && initialPromptId && (existingThread.optimisticPrompts?.length ?? 0) > 0) {
+					let markedInitial = false;
+					const marked = (existingThread.optimisticPrompts ?? []).map((p) => {
+						if (p.id === initialPromptId && !p.settled) {
+							markedInitial = true;
+							return { ...p, settled: true };
+						}
+						return p;
+					});
+					if (markedInitial) {
+						const reconciled = reconcileOptimisticPromptsWithEntries(marked, cleaned.agentId, existingThread.entries);
+						for (const m of reconciled.matched) {
+							this.#streamStore.recordHandoffKey(node, cleaned.agentId, m.entryId, m.promptId, { sync: true });
+						}
+						existingThread = {
+							...existingThread,
+							optimisticPrompts: reconciled.remaining,
+						};
+						threadChanged = true;
+					}
 				}
-				existingThread = {
-					...existingThread,
-					optimisticPrompts: reconciled.remaining,
-				};
-				threadChanged = true;
 			}
 			if (existingThread && options.phase !== undefined && existingThread.entries.length === 0) {
 				const nextPhase = cleaned.runState === "queued" ? "queued" : options.phase;
@@ -1781,6 +1818,8 @@ export class NodesClient {
 		// Migrate AgentThreadState (optimisticPrompts, resolvedApprovals, speculativeNonce, notices, entries).
 		const pendingThread = entry.agentThreads.get(pendingId);
 		const existingRealThread = entry.agentThreads.get(cleaned.agentId);
+		const initialPromptId = record.initialPromptId ?? entry.initialPromptByNonce.get(nonce);
+		const shouldSettleInitial = Boolean(options.promptAccepted && initialPromptId);
 		const migratedPrompts: OptimisticUserPrompt[] = [];
 		const seenPromptIds = new Set<string>();
 		for (const p of pendingThread?.optimisticPrompts ?? []) {
@@ -1789,7 +1828,7 @@ export class NodesClient {
 			migratedPrompts.push({
 				...p,
 				agentId: cleaned.agentId,
-				...(options.promptAccepted ? { settled: true } : {}),
+				...(shouldSettleInitial && p.id === initialPromptId ? { settled: true } : {}),
 			});
 		}
 		for (const p of existingRealThread?.optimisticPrompts ?? []) {
@@ -1798,8 +1837,11 @@ export class NodesClient {
 			migratedPrompts.push({
 				...p,
 				agentId: cleaned.agentId,
-				...(options.promptAccepted ? { settled: true } : {}),
+				...(shouldSettleInitial && p.id === initialPromptId ? { settled: true } : {}),
 			});
+		}
+		if (options.promptAccepted) {
+			entry.initialPromptByNonce.delete(nonce);
 		}
 
 		const migratedApprovals: ResolvedApprovalRecord[] = [];
@@ -1907,6 +1949,8 @@ export class NodesClient {
 		if (!entry) return;
 		const resolvedId = entry.speculativeAliases.get(agentId) ?? agentId;
 		entry.bootstrapPendingAgents.delete(resolvedId);
+		const specNonce = entry.agentThreads.get(resolvedId)?.speculativeNonce;
+		if (specNonce) entry.initialPromptByNonce.delete(specNonce);
 		const queued = entry.bootstrapQueues.get(resolvedId);
 		entry.bootstrapQueues.delete(resolvedId);
 		if (!queued || queued.length === 0) return;
@@ -1958,6 +2002,7 @@ export class NodesClient {
 		const record = entry.speculativeByPendingId.get(pendingId);
 		entry.pendingByNonce.delete(nonce);
 		entry.speculativeByPendingId.delete(pendingId);
+		entry.initialPromptByNonce.delete(nonce);
 		entry.cancelledNonces.delete(nonce);
 		entry.threadLru.delete(pendingId);
 
@@ -1988,6 +2033,7 @@ export class NodesClient {
 		if (!entry) return;
 		if (entry.promotedByNonce.has(nonce)) return;
 		entry.cancelledNonces.add(nonce);
+		entry.initialPromptByNonce.delete(nonce);
 		const pendingId = entry.pendingByNonce.get(nonce) ?? speculativeAgentId(nonce);
 		const record = entry.speculativeByPendingId.get(pendingId);
 		if (record) {
@@ -3025,6 +3071,19 @@ export class NodesClient {
 				entry.agentThreads = nextMap;
 				this.#touchThreadLru(entry, agentId);
 				optimisticPromptAdded = true;
+			} else {
+				const latestBaseline = lastLoadedEntryId(existingThread) ?? null;
+				const existingOpt = currentPrompts.find((p) => p.id === optId);
+				if (existingOpt && !existingOpt.settled && existingOpt.baselineLastEntryId !== latestBaseline) {
+					const nextMap = new Map(entry.agentThreads);
+					nextMap.set(agentId, {
+						...existingThread,
+						optimisticPrompts: currentPrompts.map((p) =>
+							p.id === optId ? { ...p, baselineLastEntryId: latestBaseline } : p,
+						),
+					});
+					entry.agentThreads = nextMap;
+				}
 			}
 		}
 
@@ -4348,6 +4407,7 @@ export class NodesClient {
 				speculativeByPendingId: new Map(),
 				pendingByNonce: new Map(),
 				promotedByNonce: new Map(),
+				initialPromptByNonce: new Map(),
 				speculativeAliases: new Map(),
 				cancelledNonces: new Set(),
 				bootstrapPendingAgents: new Set(),
@@ -4374,6 +4434,7 @@ export class NodesClient {
 		entry.prewarmInFlight.clear();
 		entry.prewarmCooldownUntil.clear();
 		entry.cachedCapabilities = undefined;
+		entry.initialPromptByNonce.clear();
 		entry.bootstrapPendingAgents.clear();
 		if (entry.bootstrapQueues.size > 0) {
 			const disconnectErr = new Error("Node disconnected before queued command could be sent.");
@@ -4438,6 +4499,7 @@ export class NodesClient {
 						entry.speculativeByPendingId.clear();
 						entry.pendingByNonce.clear();
 						entry.promotedByNonce.clear();
+						entry.initialPromptByNonce.clear();
 						entry.speculativeAliases.clear();
 						entry.cancelledNonces.clear();
 						entry.prewarmInFlight.clear();

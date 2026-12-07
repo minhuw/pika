@@ -1863,4 +1863,192 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 			fbHarness.view.unmount();
 		}
 	});
+
+	it("marks only the initial prompt settled on fast_spawn promptAccepted, preserving queued follow-ups across both promotion orders", async () => {
+		for (const emitCreatedBeforeSpawnReply of [false, true]) {
+			localStorage.clear();
+			const agentId = emitCreatedBeforeSpawnReply ? "ag-fast-pre" : "ag-fast-direct";
+			const spawnGate = createDeferred<void>();
+			const followUpCommandGate = createDeferred<void>();
+			let capturedSpawnMsg: Extract<ClientMessage, { type: "agent.spawn" }> | undefined;
+			const commandMessages: Array<Extract<ClientMessage, { type: "agent.command" }>> = [];
+			const targetAgent = makeAgent({
+				agentId,
+				sessionId: `sess-${agentId}`,
+				rootSessionId: `sess-${agentId}`,
+				name: "Queued Followup Fast Spawn",
+				runState: "running",
+			});
+
+			const serverEntries: AgentAttachEntry[] = [];
+			const { fake, client, agents, view } = await mountWorkspaceHarness({
+				capabilities: ["agent.fast_spawn"],
+				onAttach: (msg, node) => {
+					void node.send({
+						type: "reply",
+						id: msg.id,
+						result: {
+							entries: [...serverEntries],
+							hasMoreBefore: false,
+							resync: false,
+							generation: 1,
+							runState: "running",
+						},
+					} as NodeMessage);
+				},
+				onSpawn: (msg, node) => {
+					capturedSpawnMsg = msg;
+					agents.push(targetAgent);
+					void spawnGate.promise.then(() => {
+						void node.send({
+							type: "reply",
+							id: msg.id,
+							result: {
+								agent: targetAgent,
+								clientNonce: msg.clientNonce,
+								attached: true,
+								promptAccepted: true,
+							},
+						} as NodeMessage);
+					});
+				},
+				onCommand: (msg, node) => {
+					commandMessages.push(msg);
+					void followUpCommandGate.promise.then(() => {
+						void node.send({
+							type: "reply",
+							id: msg.id,
+							result: { response: { command: msg.command.type } },
+						} as NodeMessage);
+					});
+				},
+			});
+
+			fireEvent.click(await waitFor(() => document.querySelector<HTMLButtonElement>("[data-new-rpc-agent]")!));
+			await waitFor(() => expect(document.querySelector("[data-draft-thread]")).not.toBeNull());
+
+			const textarea = document.querySelector<HTMLTextAreaElement>("[data-agent-composer]")!;
+			fireEvent.change(textarea, { target: { value: "Initial fast prompt" } });
+			fireEvent.click(document.querySelector<HTMLButtonElement>("[data-agent-send]")!);
+			await waitFor(() => expect(capturedSpawnMsg).toBeDefined());
+
+			// Queue a follow-up while fast_spawn is still in flight.
+			fireEvent.change(textarea, { target: { value: "Queued follow-up while spawning" } });
+			fireEvent.click(document.querySelector<HTMLButtonElement>("[data-agent-send]")!);
+			await waitFor(() => expect(document.querySelectorAll("[data-agent-optimistic-prompt]").length).toBe(2));
+
+			if (emitCreatedBeforeSpawnReply) {
+				// Already-promoted path: `agent.created` promotes `pending:<nonce>` before `agent.spawn` replies.
+				await act(async () => {
+					await fake.send({
+						type: "agent.created",
+						agent: targetAgent,
+						clientNonce: capturedSpawnMsg!.clientNonce,
+					} as NodeMessage);
+				});
+				await waitFor(() => expect(document.querySelector(`[data-agent-thread='${agentId}']`)).not.toBeNull());
+
+				// Assistant reply to the initial prompt arrives before `agent.spawn` reply resolves!
+				const preAssistantEntry: AgentAttachEntry = {
+					id: `a-${agentId}-1`,
+					parentId: null,
+					type: "message",
+					message: { role: "assistant", content: [{ type: "text", text: "Reply to initial prompt" }] },
+				};
+				serverEntries.push(preAssistantEntry);
+				await act(async () => {
+					await fake.send({
+						type: "agent.event",
+						agentId,
+						generation: 1,
+						event: {
+							type: "entry_appended",
+							entry: preAssistantEntry,
+						},
+					} as NodeMessage);
+				});
+				await waitFor(() =>
+					expect(client.getSnapshot().nodes[0]?.agentThreads?.get(agentId)?.entries.some((e) => e.id === `a-${agentId}-1`)).toBe(true),
+				);
+			}
+
+			// Resolve `agent.spawn` with `{ attached: true, promptAccepted: true }`.
+			spawnGate.resolve();
+			await waitFor(() => expect(document.querySelector(`[data-agent-thread='${agentId}']`)).not.toBeNull());
+			await waitFor(() => expect(commandMessages).toHaveLength(1));
+			expect(commandMessages[0]!.command).toMatchObject({ type: "steer", message: "Queued follow-up while spawning" });
+
+			if (!emitCreatedBeforeSpawnReply) {
+				// Immediately after first-promotion (before entries arrive), ONLY the initial prompt is settled.
+				const promptsAfterSpawn = client.getSnapshot().nodes[0]?.agentThreads?.get(agentId)?.optimisticPrompts ?? [];
+				expect(promptsAfterSpawn).toHaveLength(2);
+				expect(promptsAfterSpawn[0]).toMatchObject({ text: "Initial fast prompt", settled: true });
+				expect(promptsAfterSpawn[1]).toMatchObject({ text: "Queued follow-up while spawning", settled: false });
+
+				// Now initial prompt's user + assistant entries arrive while follow-up RPC is still in flight.
+				await act(async () => {
+					await fake.send({
+						type: "agent.event",
+						agentId,
+						generation: 1,
+						event: { type: "entry_appended", entry: makeUserEntry(`u-${agentId}-1`, "Initial fast prompt") },
+					} as NodeMessage);
+					await fake.send({
+						type: "agent.event",
+						agentId,
+						generation: 1,
+						event: {
+							type: "entry_appended",
+							entry: {
+								id: `a-${agentId}-1`,
+								parentId: `u-${agentId}-1`,
+								type: "message",
+								message: { role: "assistant", content: [{ type: "text", text: "Reply to initial prompt" }] },
+							},
+						},
+					} as NodeMessage);
+				});
+			}
+
+			// In BOTH orders, the initial prompt retired/reconciled while the queued follow-up MUST remain intact & unsettled!
+			await waitFor(() => {
+				const remaining = client.getSnapshot().nodes[0]?.agentThreads?.get(agentId)?.optimisticPrompts ?? [];
+				expect(remaining).toHaveLength(1);
+				expect(remaining[0]).toMatchObject({ text: "Queued follow-up while spawning", settled: false });
+			});
+			const visibleOptBubbles = document.querySelectorAll<HTMLElement>("[data-agent-optimistic-prompt]");
+			expect(visibleOptBubbles).toHaveLength(1);
+			const followUpBubble = visibleOptBubbles[0]!;
+			expect(followUpBubble.textContent).toContain("Queued follow-up while spawning");
+
+			if (emitCreatedBeforeSpawnReply) {
+				// Because `a-pre-1` was already present before the follow-up dispatched, resolving the follow-up's
+				// own RPC marks it `settled: true` without dropping it against the earlier turn's assistant reply.
+				followUpCommandGate.resolve();
+				await waitFor(() => {
+					const remaining = client.getSnapshot().nodes[0]?.agentThreads?.get(agentId)?.optimisticPrompts ?? [];
+					expect(remaining).toHaveLength(1);
+					expect(remaining[0]?.settled).toBe(true);
+				});
+			}
+
+			// Persisted user entry for the queued follow-up arrives and reconciles with exact DOM node identity.
+			await act(async () => {
+				await fake.send({
+					type: "agent.event",
+					agentId,
+					generation: 1,
+					event: { type: "entry_appended", entry: makeUserEntry(`u-${agentId}-2`, "Queued follow-up while spawning") },
+				} as NodeMessage);
+			});
+			if (!emitCreatedBeforeSpawnReply) {
+				followUpCommandGate.resolve();
+			}
+			await waitFor(() => expect(document.querySelector(`[data-entry-id='u-${agentId}-2']`)).not.toBeNull());
+			expect(document.querySelector(`[data-entry-id='u-${agentId}-2']`)).toBe(followUpBubble);
+			expect(client.getSnapshot().nodes[0]?.agentThreads?.get(agentId)?.optimisticPrompts ?? []).toEqual([]);
+
+			view.unmount();
+		}
+	});
 });
