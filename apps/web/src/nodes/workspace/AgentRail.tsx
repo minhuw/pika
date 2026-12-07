@@ -12,7 +12,6 @@ import {
 	MessageSquare,
 	Monitor,
 	Plus,
-	Search,
 	SquarePen,
 	Trash2,
 	X,
@@ -93,6 +92,7 @@ import {
 	type CheckoutMenuState,
 } from "./rail-menus";
 import { installRailTree } from "./rail-tree";
+import { SidebarSearch } from "./SidebarSearch";
 import { markLabel, sectionMark, StatusGlyph, WorkingRing, type PaneMark } from "./status";
 import { OTHER } from "./store";
 
@@ -1134,69 +1134,23 @@ export function AgentRail(props: AgentRailProps) {
 				</div>
 			</div>
 
-			{/* Orca-style top Search pill: button at rest, live filter input in-place when active */}
-			<div className="shrink-0 px-2 pb-1.5">
-				{showFilter ? (
-					<div className="relative flex items-center">
-						<Search
-							size={14}
-							strokeWidth={UI_ICON_STROKE}
-							absoluteStrokeWidth
-							className="pointer-events-none absolute left-2.5 text-subtle"
-							aria-hidden="true"
-						/>
-						<input
-							ref={filterField}
-							type="search"
-							className="h-[28px] w-full rounded-[4px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-[var(--ws-inset,var(--color-page))] pr-2.5 pl-8 text-[13px] text-ink outline-none placeholder:text-subtle focus-visible:border-accent"
-							placeholder={filterShortcut ? `Search threads, projects, machines…` : "Search…"}
-							aria-label="Filter threads"
-							value={filter}
-							spellCheck={false}
-							onChange={(event) => setFilter(event.target.value)}
-							onBlur={() => {
-								if (!filter.trim()) {
-									setFilter("");
-									setFilterOpen(false);
-								}
-							}}
-							onKeyDown={(event) => {
-								if (event.key === "Escape") {
-									event.preventDefault();
-									event.stopPropagation();
-									setFilter("");
-									setFilterOpen(false);
-								} else if (event.key === "ArrowDown") {
-									event.preventDefault();
-									list.current?.querySelector<HTMLElement>("[data-sidebar-row]")?.focus();
-								}
-							}}
-							data-rail-filter=""
-							data-agent-filter=""
-						/>
-					</div>
-				) : (
-					<button
-						type="button"
-						aria-label="Filter threads"
-						aria-pressed={false}
-						data-rail-filter-toggle=""
-						onClick={openFilter}
-						{...tip("Search threads, projects & machines", "rail.filter")}
-						className="flex h-[28px] w-full items-center gap-2 rounded-[4px] border border-[var(--ws-line,var(--color-line))] bg-[var(--ws-subtle,var(--color-soft))] px-2.5 text-left text-[13px] text-muted transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
-					>
-						<Search
-							size={14}
-							strokeWidth={UI_ICON_STROKE}
-							absoluteStrokeWidth
-							className="shrink-0 text-subtle"
-							aria-hidden="true"
-						/>
-						<span className="min-w-0 flex-1 truncate">Search</span>
-						{filterShortcut && <span className="shrink-0 font-mono text-[11px] text-subtle">{filterShortcut}</span>}
-					</button>
-				)}
-			</div>
+			{/* Unified Graphite top Search pill: button at rest, live filter input in-place when active */}
+			<SidebarSearch
+				inputRef={filterField}
+				open={filterOpen}
+				value={filter}
+				onChange={setFilter}
+				onOpen={openFilter}
+				onClose={() => setFilterOpen(false)}
+				onArrowDown={() => list.current?.querySelector<HTMLElement>("[data-sidebar-row]")?.focus()}
+				placeholder={filterShortcut ? "Search threads, projects, machines…" : "Search…"}
+				ariaLabel="Filter threads"
+				tooltip="Search threads, projects & machines"
+				tooltipAction="rail.filter"
+				{...(filterShortcut ? { shortcut: filterShortcut } : {})}
+				toggleAttrs={{ "data-rail-filter-toggle": "" }}
+				inputAttrs={{ "data-rail-filter": "", "data-agent-filter": "" }}
+			/>
 
 			{/* Orca-style primary quick navigation rows: New thread + Active fleet */}
 			{(props.onNewThread || props.onOpenActiveFleet) && (

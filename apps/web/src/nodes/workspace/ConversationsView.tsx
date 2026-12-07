@@ -1,5 +1,5 @@
-import { AppWindow, ArrowUp, Bookmark, Ellipsis, Globe, Pin, Plug, Search, Square, SquarePen } from "lucide-react";
-import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { AppWindow, ArrowUp, Bookmark, Ellipsis, Globe, Pin, Plug, Square, SquarePen } from "lucide-react";
+import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject } from "react";
 import { UI_ICON_STROKE } from "../../components/icons";
 import { KubaiConversationHero } from "../../components/KubaiIcons";
 import { BUTTON, Callout, cx } from "../../components/ui";
@@ -39,6 +39,7 @@ import {
 	type ServiceTier,
 } from "../contract";
 import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta } from "../optimistic-ledger";
+import { actionShortcut, type PageCommands } from "../keys";
 import { resolveSlashCommands } from "../slash-commands";
 import { useAgentStreamSource, type AgentStreamSource } from "./AgentStreamContext";
 import {
@@ -53,6 +54,7 @@ import { ContextTelemetryTrigger, type HudStripPopover } from "./hud/HudBezel";
 import { matchCatalogEntry, useModelCatalog } from "./hud/modelCatalogClient";
 import { thinkingToChartEffort, type AgentTelemetrySnapshot } from "./hud/types";
 import { shortAgo } from "./inbox";
+import { SidebarSearch } from "./SidebarSearch";
 import {
 	findModelMetadata,
 	isThinkingLevel,
@@ -97,10 +99,6 @@ export function listConversations(nodes: readonly NodeView[]): ConversationEntry
 // =========================================================================
 // Crisp Lucide vector glyphs (unified optical 1.55px stroke)
 // =========================================================================
-
-function SearchGlyph({ className }: { className?: string }) {
-	return <Search size={13} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className={className} aria-hidden="true" />;
-}
 
 function ComposeGlyph({ className }: { className?: string }) {
 	return <SquarePen size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className={className} aria-hidden="true" />;
@@ -211,6 +209,7 @@ export interface ConversationsSidebarProps {
 	onArchive?: (nodeId: string, agent: AgentInfo) => void;
 	onDelete?: (nodeId: string, agent: AgentInfo) => void;
 	onCollapse?: () => void;
+	commands?: MutableRefObject<PageCommands>;
 }
 
 export function ConversationsSidebar({
@@ -225,8 +224,41 @@ export function ConversationsSidebar({
 	onArchive,
 	onDelete,
 	onCollapse,
+	commands,
 }: ConversationsSidebarProps) {
 	const [query, setQuery] = useState("");
+	const [searchOpen, setSearchOpen] = useState(false);
+	const searchFocusRequested = useRef(false);
+	const searchField = useRef<HTMLInputElement>(null);
+	const listRef = useRef<HTMLDivElement>(null);
+	const showSearch = searchOpen || query.length > 0;
+	const searchShortcut = actionShortcut("rail.filter");
+	const openSearch = useCallback(() => {
+		searchFocusRequested.current = true;
+		setSearchOpen(true);
+		if (searchField.current) {
+			searchFocusRequested.current = false;
+			searchField.current.focus();
+			searchField.current.select();
+		}
+	}, []);
+	useEffect(() => {
+		if (showSearch && searchFocusRequested.current && searchField.current) {
+			searchFocusRequested.current = false;
+			searchField.current.focus();
+			searchField.current.select();
+		}
+	}, [showSearch]);
+	useEffect(() => {
+		const bag = commands?.current;
+		if (!bag) return;
+		bag["rail.filter"] = openSearch;
+		bag["rail.find"] = openSearch;
+		return () => {
+			if (bag["rail.filter"] === openSearch) delete bag["rail.filter"];
+			if (bag["rail.find"] === openSearch) delete bag["rail.find"];
+		};
+	}, [commands, openSearch]);
 	const rowMenu = useMenu();
 	const prefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const cancelPrefetch = useCallback(() => {
@@ -385,7 +417,7 @@ export function ConversationsSidebar({
 				{onCollapse && (
 					<button
 						type="button"
-						className="ml-auto flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
+						className="ml-auto flex size-7 shrink-0 items-center justify-center rounded-[4px] ws-ghost"
 						aria-label="Hide sidebar"
 						aria-pressed={true}
 						onClick={onCollapse}
@@ -397,13 +429,30 @@ export function ConversationsSidebar({
 				)}
 			</div>
 
-			<div className="shrink-0 space-y-2 px-2 pb-2">
+			<SidebarSearch
+				inputRef={searchField}
+				open={searchOpen}
+				value={query}
+				onChange={setQuery}
+				onOpen={openSearch}
+				onClose={() => setSearchOpen(false)}
+				onArrowDown={() => listRef.current?.querySelector<HTMLElement>("[data-conversation-row]")?.focus()}
+				placeholder="Search conversations…"
+				ariaLabel="Search conversations"
+				tooltip="Search conversations"
+				tooltipAction="rail.filter"
+				{...(searchShortcut ? { shortcut: searchShortcut } : {})}
+				toggleAttrs={{ "data-conversations-search-toggle": "", "data-rail-filter-toggle": "" }}
+				inputAttrs={{ "data-conversations-search": "", "data-rail-filter": "" }}
+			/>
+
+			<div className="shrink-0 space-y-1.5 px-2 pb-2">
 				<button
 					type="button"
 					disabled={!canSpawn}
 					onClick={onNewConversation}
 					data-new-conversation=""
-					className="group flex h-[30px] w-full items-center gap-2 rounded-[4px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-[var(--ws-inset,var(--color-page))] px-2.5 text-left text-[12px] font-medium text-ink transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] disabled:cursor-not-allowed disabled:opacity-45"
+					className="group flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[13px] font-medium text-ink transition-colors duration-[120ms] ws-nav-row disabled:cursor-not-allowed disabled:opacity-45"
 				>
 					<ComposeGlyph className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
 					<span className="min-w-0 flex-1 truncate">New Conversation</span>
@@ -429,23 +478,10 @@ export function ConversationsSidebar({
 						Connect a node to start a conversation.
 					</p>
 				)}
-
-				<div className="relative flex items-center">
-					<SearchGlyph className="pointer-events-none absolute left-2.5 text-subtle" />
-					<input
-						type="search"
-						value={query}
-						onChange={(event) => setQuery(event.target.value)}
-						placeholder="Search conversations…"
-						aria-label="Search conversations"
-						spellCheck={false}
-						data-conversations-search=""
-						className="h-[28px] w-full rounded-[4px] border border-[var(--ws-line,var(--color-line))] bg-[var(--ws-inset,var(--color-page))] pr-2.5 pl-7 text-[13px] text-ink outline-none placeholder:text-subtle focus-visible:border-accent"
-					/>
-				</div>
 			</div>
 
 			<div
+				ref={listRef}
 				className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pb-3"
 				data-conversations-list=""
 				onContextMenu={(event) => {

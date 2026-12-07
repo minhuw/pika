@@ -11,6 +11,7 @@ const GUARDED_WORKSPACE_FILES = [
 	"apps/web/src/nodes/workspace/FloatingHighlightsCard.tsx",
 	"apps/web/src/nodes/chrome/Chrome.tsx",
 	"apps/web/src/nodes/workspace/AgentRail.tsx",
+	"apps/web/src/nodes/workspace/SidebarSearch.tsx",
 	"apps/web/src/nodes/workspace/ComposerDock.tsx",
 	"apps/web/src/nodes/workspace/ModeStatusPill.tsx",
 	"apps/web/src/nodes/workspace/ConversationsView.tsx",

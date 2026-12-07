@@ -4025,6 +4025,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						}}
 						onDelete={(targetNodeId, agent) => setDeletingAgent({ node: targetNodeId, agent })}
 						onCollapse={() => setLayout({ railOpen: false })}
+						commands={commands}
 					/>
 				) : isCodeSidebar ? (
 					<CodeSidebar

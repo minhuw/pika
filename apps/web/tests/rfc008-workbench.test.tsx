@@ -674,6 +674,54 @@ describe("RFC-008 Alma / Cherry Studio Conversations domain", () => {
 		fireEvent.click(bgMenu.querySelector<HTMLElement>("[data-menu-item='new-conversation']")!);
 		expect(onNewConversation).toHaveBeenCalledTimes(1);
 	});
+
+	it("renders the unified expandable SidebarSearch above New Conversation with shortcut, filtering, Escape close, and ArrowDown focus", () => {
+		const convA = makeAgent("conv-a", { kind: "conversation", name: "Infrastructure Benchmark Critique" });
+		const convB = makeAgent("conv-b", { kind: "conversation", name: "Carrel Planning Notes" });
+		const capableNode = makeNode("mac", [convA, convB], { capabilities: ["agent", "conversation"] });
+		const commands = { current: {} as Record<string, () => void> };
+
+		const { container } = render(
+			<ConversationsSidebar
+				nodes={[capableNode]}
+				onSelect={vi.fn()}
+				onNewConversation={vi.fn()}
+				commands={commands}
+			/>,
+		);
+
+		// At rest: recessed Search button sits above New Conversation (matching AgentRail).
+		const toggle = container.querySelector<HTMLButtonElement>("[data-conversations-search-toggle]")!;
+		const newBtn = container.querySelector<HTMLButtonElement>("[data-new-conversation]")!;
+		expect(toggle).not.toBeNull();
+		expect(toggle.hasAttribute("data-rail-filter-toggle")).toBe(true);
+		expect(container.querySelector("[data-conversations-search]")).toBeNull();
+		expect(toggle.compareDocumentPosition(newBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+		// Clicking Search expands the in-place filter input and focuses it.
+		fireEvent.click(toggle);
+		const input = container.querySelector<HTMLInputElement>("[data-conversations-search]")!;
+		expect(input).not.toBeNull();
+		expect(document.activeElement).toBe(input);
+
+		// Filtering narrows visible conversation rows; ArrowDown moves focus into the first row.
+		fireEvent.change(input, { target: { value: "benchmark" } });
+		expect(container.querySelector("[data-conversation-row='conv-a']")).not.toBeNull();
+		expect(container.querySelector("[data-conversation-row='conv-b']")).toBeNull();
+
+		fireEvent.keyDown(input, { key: "ArrowDown" });
+		expect(document.activeElement).toBe(container.querySelector("[data-conversation-row='conv-a']"));
+
+		// Escape clears the query and collapses back to the rest pill.
+		fireEvent.keyDown(input, { key: "Escape" });
+		expect(container.querySelector("[data-conversations-search]")).toBeNull();
+		expect(container.querySelector("[data-conversation-row='conv-b']")).not.toBeNull();
+
+		// Global `rail.filter` command also opens and focuses Conversations search.
+		expect(typeof commands.current["rail.filter"]).toBe("function");
+		fireEvent.click(container.querySelector<HTMLButtonElement>("[data-conversations-search-toggle]")!);
+		expect(container.querySelector("[data-conversations-search]")).not.toBeNull();
+	});
 });
 
 describe("RFC-008 Read-Only Descendant Inspector & Typed Stop Controls", () => {
