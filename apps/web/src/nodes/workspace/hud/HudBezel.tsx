@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { cx } from "../../../components/ui";
+import { useOptionalTargetAgentStream, type AgentStreamTarget } from "../AgentStreamContext";
 import type { HarnessContextUsage } from "../ComposerDock";
 import { formatContextWindow } from "../modelPreferences";
 import { modelMetrics, type ModelCatalogEntry } from "./modelCatalogClient";
@@ -17,6 +18,8 @@ import {
 export interface HudBezelProps {
 	telemetry?: AgentTelemetrySnapshot;
 	contextUsage?: HarnessContextUsage;
+	/** Optional explicit stream target override (defaults to enclosing `AgentStreamTargetProvider`). */
+	streamTarget?: AgentStreamTarget | null;
 	onCompact?: () => void;
 	activeCatalogModel?: ModelCatalogEntry;
 	serviceTier?: ServiceTier;
@@ -54,8 +57,9 @@ function buildSparklinePoints(samples: readonly number[] | undefined): { points:
 }
 
 export function HudBezel({
-	telemetry,
-	contextUsage,
+	telemetry: propTelemetry,
+	contextUsage: propContextUsage,
+	streamTarget,
 	onCompact,
 	activeCatalogModel,
 	serviceTier = "standard",
@@ -67,6 +71,9 @@ export function HudBezel({
 	toolStatsOpen,
 	onToggleToolStats,
 }: HudBezelProps) {
+	const stream = useOptionalTargetAgentStream(true, streamTarget);
+	const telemetry = stream?.telemetry ?? propTelemetry;
+	const contextUsage = stream?.contextUsage ?? propContextUsage;
 	const [contextPinned, setContextPinned] = useState(false);
 	const contextWrapRef = useRef<HTMLDivElement>(null);
 
@@ -313,7 +320,7 @@ export function HudBezel({
 						{contextMap.segments.map((seg) => (
 							<div
 								key={seg.key}
-								className="h-full rounded-[1px] transition-all duration-300"
+								className="h-full rounded-[1px] transition-[width] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
 								style={{ width: `${seg.width.toFixed(1)}%`, background: seg.color, opacity: seg.opacity }}
 							/>
 						))}
@@ -338,7 +345,7 @@ export function HudBezel({
 				{/* Hover / Pinned Context Breakdown Floating Card (with dedicated Compact button on header right) */}
 				<div
 					className={cx(
-						"absolute bottom-full left-1/2 z-40 -translate-x-1/2 pb-2 font-sans transition-all duration-150",
+						"absolute bottom-full left-1/2 z-40 -translate-x-1/2 pb-2 font-sans transition-[opacity,translate] duration-(--dur-enter) ease-(--ease-out-expo) motion-reduce:transition-none",
 						contextPinned
 							? "pointer-events-auto translate-y-0 opacity-100"
 							: "pointer-events-none translate-y-1 opacity-0 group-focus-within/ctx:pointer-events-auto group-focus-within/ctx:translate-y-0 group-focus-within/ctx:opacity-100 group-hover/ctx:pointer-events-auto group-hover/ctx:translate-y-0 group-hover/ctx:opacity-100",
@@ -378,7 +385,7 @@ export function HudBezel({
 											data-hud-compact-btn=""
 											data-context-usage-meter=""
 											className={cx(
-												"group/compact inline-flex h-[22px] shrink-0 items-center gap-1.5 rounded-[4px] border px-2 text-[11px] font-medium transition-all duration-150 outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45",
+												"group/compact inline-flex h-[22px] shrink-0 items-center gap-1.5 rounded-[4px] border px-2 text-[11px] font-medium transition-[background-color,border-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[var(--scale-press)] disabled:cursor-not-allowed disabled:opacity-45 motion-reduce:transition-none",
 												contextMap.pct >= 75
 													? "border-yellow/45 bg-yellow-soft text-yellow hover:border-yellow hover:bg-yellow hover:text-page"
 													: "border-line-strong bg-soft text-ink hover:border-accent hover:bg-accent hover:text-on-accent",
@@ -396,7 +403,7 @@ export function HudBezel({
 									{contextMap.segments.map((seg) => (
 										<div
 											key={seg.key}
-											className="h-full rounded-[1px] transition-all duration-300"
+											className="h-full rounded-[1px] transition-[width] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
 											style={{ width: `${seg.width.toFixed(1)}%`, background: seg.color, opacity: seg.opacity }}
 										/>
 									))}
@@ -487,7 +494,7 @@ export function HudBezel({
 						</span>
 					</button>
 
-					<div className="pointer-events-none absolute right-0 bottom-full z-40 translate-y-1 pb-2 font-sans opacity-0 transition-all duration-150 group-focus-within:pointer-events-auto group-focus-within:translate-y-0 group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100">
+					<div className="pointer-events-none absolute right-0 bottom-full z-40 translate-y-1 pb-2 font-sans opacity-0 transition-[opacity,translate] duration-(--dur-enter) ease-(--ease-out-expo) group-focus-within:pointer-events-auto group-focus-within:translate-y-0 group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100 motion-reduce:transition-none">
 						<div
 							data-hud-token-breakdown=""
 							className="w-[252px] rounded-[6px] border border-menu-line bg-float p-3 text-[11.5px] leading-[1.45] text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))]"
@@ -556,7 +563,7 @@ export function HudBezel({
 						</span>
 					</button>
 
-					<div className="pointer-events-none absolute right-0 bottom-full z-40 translate-y-1 pb-2 font-sans opacity-0 transition-all duration-150 group-focus-within:pointer-events-auto group-focus-within:translate-y-0 group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100">
+					<div className="pointer-events-none absolute right-0 bottom-full z-40 translate-y-1 pb-2 font-sans opacity-0 transition-[opacity,translate] duration-(--dur-enter) ease-(--ease-out-expo) group-focus-within:pointer-events-auto group-focus-within:translate-y-0 group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100 motion-reduce:transition-none">
 						<div
 							data-hud-cost-breakdown=""
 							className="w-[264px] rounded-[6px] border border-menu-line bg-float p-3 text-[11.5px] leading-[1.45] text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))]"

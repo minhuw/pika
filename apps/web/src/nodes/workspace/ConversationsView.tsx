@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { Markdown } from "../../components/Markdown";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { BUTTON, Callout, cx } from "../../components/ui";
 import {
 	DropdownMenu,
@@ -24,11 +23,12 @@ import {
 	type ConversationTools,
 	type ServiceTier,
 } from "../contract";
+import { useAgentStreamSource, type AgentStreamSource } from "./AgentStreamContext";
 import {
+	AgentLiveStreamRegion,
 	ApprovalCard,
-	AssistantProseView,
 	filterUnmatchedOptimisticPrompts,
-	SessionEntryView,
+	JumpToBottomChip,
 	type OptimisticUserPrompt,
 } from "./AgentThreadView";
 import { shortAgo } from "./inbox";
@@ -41,9 +41,11 @@ import {
 	type ModelPreferences,
 } from "./modelPreferences";
 import { ModelPickerPopover } from "./ModelPickerPopover";
-import { agentMark, StatusGlyph } from "./status";
+import { agentMark, StatusGlyph, WorkingRing } from "./status";
 import { ThinkingEffortPicker } from "./ThinkingEffortPicker";
-import { groupTranscriptEntries, hasVisibleTranscriptItems, WorklogGroupView } from "./WorklogGroup";
+import { useDelayedPending } from "./useDelayedPending";
+import { useLoadMoreScrollAnchor, useStickyScroll } from "./useStickyScroll";
+import { groupTranscriptEntries, hasVisibleTranscriptItems } from "./WorklogGroup";
 
 export interface ConversationEntry {
 	key: string;
@@ -519,6 +521,8 @@ export interface ConversationCanvasProps {
 	onTogglePin?: (nodeId: string, agent: AgentInfo) => void;
 	onArchive?: (nodeId: string, agent: AgentInfo) => void;
 	onDelete?: (nodeId: string, agent: AgentInfo) => void;
+	/** Optional isolated stream store source (`NodesClient`); falls back to `AgentStreamContext` / `WorkspaceRuntime` / static `thread` props. */
+	streamSource?: AgentStreamSource | null;
 }
 
 export function ConversationCanvas({
@@ -543,7 +547,9 @@ export function ConversationCanvas({
 	onTogglePin,
 	onArchive,
 	onDelete,
+	streamSource,
 }: ConversationCanvasProps) {
+	const resolvedStreamSource = useAgentStreamSource(streamSource);
 	const connectedNodes = useMemo(() => nodes.filter((n) => n.link.kind === "ready"), [nodes]);
 	const capableNodes = useMemo(() => connectedNodes.filter(nodeSupportsConversation), [connectedNodes]);
 	const legacyOnly = connectedNodes.length > 0 && capableNodes.length === 0;
@@ -568,6 +574,7 @@ export function ConversationCanvas({
 	const [optimisticPrompts, setOptimisticPrompts] = useState<OptimisticUserPrompt[]>([]);
 	const [error, setError] = useState<string>();
 	const scrollRef = useRef<HTMLDivElement>(null);
+	const contentRef = useRef<HTMLDivElement>(null);
 	const configSeqRef = useRef(0);
 
 	// Keep draft target node synced to an available capable node.
@@ -602,14 +609,12 @@ export function ConversationCanvas({
 		[onConnectProvider, effectiveNodeId],
 	);
 
-	const onAttachRef = useRef(onAttach);
-	onAttachRef.current = onAttach;
-	const onDetachRef = useRef(onDetach);
-	onDetachRef.current = onDetach;
+	const attachConversation = useEffectEvent((nodeId: string, agentId: string) => onAttach(nodeId, agentId));
+	const detachConversation = useEffectEvent((nodeId: string, agentId: string) => onDetach(nodeId, agentId));
 	useEffect(() => {
 		if (!activeNodeId || !activeAgentId || !activeConnected) return;
-		onAttachRef.current(activeNodeId, activeAgentId);
-		return () => onDetachRef.current(activeNodeId, activeAgentId);
+		attachConversation(activeNodeId, activeAgentId);
+		return () => detachConversation(activeNodeId, activeAgentId);
 	}, [activeNodeId, activeAgentId, activeConnected]);
 
 	useEffect(() => {
@@ -621,7 +626,8 @@ export function ConversationCanvas({
 	}, [activeNodeId, activeAgentId]);
 
 	const entries = thread?.entries ?? [];
-	const streamingMessages = thread?.streamingMessages ?? [];
+	const fallbackStreamingMessages = thread?.streamingMessages ?? [];
+	const fallbackBashExecutions = thread?.bashExecutions ?? [];
 	const notices = thread?.notices ?? [];
 	const pendingRequests = useMemo(() => active?.agent.pendingRequests ?? [], [active?.agent.pendingRequests]);
 	const grouped = useMemo(() => groupTranscriptEntries(entries), [entries]);
@@ -638,14 +644,29 @@ export function ConversationCanvas({
 		}
 	}, [optimisticPrompts.length, visibleOptimisticPrompts]);
 
+	const showLoadingMore = useDelayedPending(loadingMore);
+	const showUpdatingTool = useDelayedPending(updatingTool !== null, { showDelayMs: 350, minHoldMs: 300 });
+	useLoadMoreScrollAnchor(scrollRef, entries[0]?.id ?? null, entries.length);
+	const { isDetached, hasUnread, scrollToBottom, onContentMutate } = useStickyScroll({
+		scrollRef,
+		contentRef,
+		threadKey: activeNodeId && activeAgentId ? `${activeNodeId}:${activeAgentId}` : null,
+		enabled: Boolean(activeNodeId && activeAgentId),
+	});
+
+	const prevTranscriptCountRef = useRef<number>(0);
 	useEffect(() => {
-		const el = scrollRef.current;
-		if (el) el.scrollTop = el.scrollHeight;
-	}, [grouped.length, visibleOptimisticPrompts.length, streamingMessages.length, pendingRequests.length]);
+		const nextCount = grouped.length + visibleOptimisticPrompts.length + pendingRequests.length;
+		if (nextCount > prevTranscriptCountRef.current) {
+			onContentMutate();
+		}
+		prevTranscriptCountRef.current = nextCount;
+	}, [grouped.length, onContentMutate, pendingRequests.length, visibleOptimisticPrompts.length]);
 
 	const runState = thread?.runState ?? active?.agent.runState ?? "idle";
 	const running = active !== undefined && (runState === "running" || runState === "waiting_approval" || runState === "queued");
 	const interrupted = active !== undefined && (runState === "interrupted" || Boolean(thread?.hostExit));
+	const attaching = Boolean(active && activeConnected && thread === undefined && runState !== "hibernated");
 
 	const activePendingModel = active && pendingModel?.agentId === active.agent.agentId ? pendingModel : null;
 	const activePendingThinking = active && pendingThinking?.agentId === active.agent.agentId ? pendingThinking : null;
@@ -674,15 +695,36 @@ export function ConversationCanvas({
 		? (active.agent.conversationTools ?? DEFAULT_CONVERSATION_TOOLS)
 		: draftTools;
 
-	const runActiveCmd = async (command: AgentCommand) => {
-		if (!active) return;
-		setError(undefined);
-		try {
-			await onCommand(active.node.info.id, active.agent.agentId, command);
-		} catch (failure) {
-			setError(failure instanceof Error ? failure.message : String(failure));
-		}
-	};
+	const runActiveCmd = useCallback(
+		async (command: AgentCommand) => {
+			if (!activeNodeId || !activeAgentId) return;
+			setError(undefined);
+			try {
+				await onCommand(activeNodeId, activeAgentId, command);
+			} catch (failure) {
+				setError(failure instanceof Error ? failure.message : String(failure));
+			}
+		},
+		[activeAgentId, activeNodeId, onCommand],
+	);
+
+	const handleForkEntry = useCallback(
+		(entryId: string) => {
+			void runActiveCmd({ type: "fork", entryId });
+		},
+		[runActiveCmd],
+	);
+
+	const handleNavigateTreeEntry = useCallback(
+		(targetId: string) => {
+			void runActiveCmd({ type: "navigate_tree", targetId });
+		},
+		[runActiveCmd],
+	);
+
+	const handleStreamMutate = useCallback(() => {
+		onContentMutate();
+	}, [onContentMutate]);
 
 	const handleSelectModel = (nextProvider: string, nextModelId: string) => {
 		setModelPrefs((current) => saveLastSelection({ provider: nextProvider, modelId: nextModelId }, current));
@@ -791,6 +833,7 @@ export function ConversationCanvas({
 					settled: false,
 				},
 			]);
+			onContentMutate({ forcePin: true });
 		}
 		setMessage("");
 		setSending(true);
@@ -833,21 +876,37 @@ export function ConversationCanvas({
 		}
 	};
 
-	const handleReadEntry = async (entryId: string) => {
-		if (!active || !onReadEntry || loadingEntries.has(entryId)) return;
-		setLoadingEntries((prev) => new Set(prev).add(entryId));
-		try {
-			await onReadEntry(active.node.info.id, active.agent.agentId, entryId);
-		} catch (failure) {
-			setError(failure instanceof Error ? failure.message : String(failure));
-		} finally {
+	const handleReadEntry = useCallback(
+		async (entryId: string) => {
+			if (!activeNodeId || !activeAgentId || !onReadEntry) return;
+			let alreadyLoading = false;
 			setLoadingEntries((prev) => {
-				const next = new Set(prev);
-				next.delete(entryId);
-				return next;
+				if (prev.has(entryId)) {
+					alreadyLoading = true;
+					return prev;
+				}
+				return new Set(prev).add(entryId);
 			});
-		}
-	};
+			if (alreadyLoading) return;
+			try {
+				await onReadEntry(activeNodeId, activeAgentId, entryId);
+			} catch (failure) {
+				setError(failure instanceof Error ? failure.message : String(failure));
+			} finally {
+				setLoadingEntries((prev) => {
+					const next = new Set(prev);
+					next.delete(entryId);
+					return next;
+				});
+			}
+		},
+		[activeAgentId, activeNodeId, onReadEntry],
+	);
+
+	const handleReadEntryAction = useMemo(
+		() => (onReadEntry ? (id: string) => void handleReadEntry(id) : undefined),
+		[handleReadEntry, onReadEntry],
+	);
 
 	const canSend = Boolean(message.trim()) && !sending && (active ? activeConnected : capableNodes.length > 0);
 	const title = active ? agentLabel(active.agent) : "New Conversation";
@@ -957,150 +1016,96 @@ export function ConversationCanvas({
 				</div>
 			)}
 
-			<div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-5 select-text" data-conversation-stream="">
-				<div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
-					{!active ? (
-						<div className="flex flex-col items-center justify-center py-16 text-center" data-conversation-draft-empty="">
-							<h2 className="text-[18px] font-semibold tracking-[-0.02em] text-ink">Start a conversation</h2>
-							<p className="mt-1.5 max-w-[420px] text-[13px] leading-[1.55] text-muted">
-								General chat without a repository, git tree, or coding sandbox. Toggle Memory, Web, Browser, or MCP tools below anytime.
-							</p>
-							{legacyOnly && (
-								<div className="mt-5 w-full max-w-[460px] text-left" data-conversation-capability-callout="">
-									<Callout title="Update pika-node to enable Conversations">
-										<p className="text-[12.5px] leading-[1.5]">
-											Connected node{connectedNodes.length === 1 ? "" : "s"} ({connectedNodes.map((n) => n.info.name).join(", ")}) do not advertise the{" "}
-											<code className="font-mono text-[11.5px]">conversation</code> capability yet. Upgrade <code className="font-mono text-[11.5px]">pika-node</code> to create repo-less Conversations.
-										</p>
-									</Callout>
-								</div>
-							)}
-						</div>
-					) : (
-						<>
-							{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
-								<div className="flex justify-center">
-									<button
-										type="button"
-										disabled={!activeConnected || loadingMore}
-										onClick={() => void handleLoadMore()}
-										className={cx(BUTTON.secondary, "h-7 px-3 text-[12px]")}
-									>
-										{loadingMore ? "Loading earlier entries…" : "Load earlier entries"}
-									</button>
-								</div>
-							)}
-
-							{!hasVisibleEntries && visibleOptimisticPrompts.length === 0 && streamingMessages.length === 0 && (
-								<p className="py-10 text-center text-[13px] text-subtle" data-conversation-empty="">
-									{runState === "hibernated"
-										? "This conversation is hibernated. Send a message below to wake it."
-										: "Send a message below to begin."}
+			<div className="relative flex min-h-0 flex-1 flex-col">
+				<div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-5 select-text" data-conversation-stream="">
+					<div ref={contentRef} className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
+						{!active ? (
+							<div className="flex flex-col items-center justify-center py-16 text-center" data-conversation-draft-empty="">
+								<h2 className="text-[18px] font-semibold tracking-[-0.02em] text-ink">Start a conversation</h2>
+								<p className="mt-1.5 max-w-[420px] text-[13px] leading-[1.55] text-muted">
+									General chat without a repository, git tree, or coding sandbox. Toggle Memory, Web, Browser, or MCP tools below anytime.
 								</p>
-							)}
+								{legacyOnly && (
+									<div className="mt-5 w-full max-w-[460px] text-left" data-conversation-capability-callout="">
+										<Callout title="Update pika-node to enable Conversations">
+											<p className="text-[12.5px] leading-[1.5]">
+												Connected node{connectedNodes.length === 1 ? "" : "s"} ({connectedNodes.map((n) => n.info.name).join(", ")}) do not advertise the{" "}
+												<code className="font-mono text-[11.5px]">conversation</code> capability yet. Upgrade <code className="font-mono text-[11.5px]">pika-node</code> to create repo-less Conversations.
+											</p>
+										</Callout>
+									</div>
+								)}
+							</div>
+						) : (
+							<>
+								{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
+									<div className="flex justify-center">
+										<button
+											type="button"
+											disabled={!activeConnected || loadingMore}
+											onClick={() => void handleLoadMore()}
+											className={cx(BUTTON.secondary, "inline-flex h-7 items-center gap-1.5 px-3 text-[12px]")}
+										>
+											{showLoadingMore && <WorkingRing size={11} />}
+											<span>{showLoadingMore ? "Loading earlier entries…" : "Load earlier entries"}</span>
+										</button>
+									</div>
+								)}
 
-							{grouped.map((item, index) => {
-								const isLastGroup = index === grouped.length - 1;
-								if (item.kind === "worklog") {
-									return (
-										<WorklogGroupView
-											key={item.id}
-											block={item}
-											isLive={running && isLastGroup}
-											{...(activeConnected
-												? {
-														onFork: (entryId) => void runActiveCmd({ type: "fork", entryId }),
-														onNavigateTree: (targetId) => void runActiveCmd({ type: "navigate_tree", targetId }),
-													}
-												: {})}
-										/>
-									);
-								}
-								if (item.kind === "assistant") {
-									return (
-										<AssistantProseView
-											key={item.id}
-											item={item}
-											connected={activeConnected}
-											onFork={(entryId) => void runActiveCmd({ type: "fork", entryId })}
-											onNavigateTree={(targetId) => void runActiveCmd({ type: "navigate_tree", targetId })}
-										/>
-									);
-								}
-								return (
-									<SessionEntryView
-										key={item.entry.id}
-										entry={item.entry}
-										loadedContent={thread?.loadedEntries[item.entry.id]}
-										loadingEntry={loadingEntries.has(item.entry.id)}
-										connected={activeConnected}
-										{...(onReadEntry ? { onReadEntry: (id) => void handleReadEntry(id) } : {})}
-										onFork={(entryId) => void runActiveCmd({ type: "fork", entryId })}
-										onNavigateTree={(targetId) => void runActiveCmd({ type: "navigate_tree", targetId })}
-									/>
-								);
-							})}
+								<AgentLiveStreamRegion
+									key={`${active.node.info.id}:${active.agent.agentId}`}
+									streamSource={resolvedStreamSource}
+									node={active.node.info.id}
+									agentId={active.agent.agentId}
+									surface="conversation"
+									grouped={grouped}
+									hasVisibleEntries={hasVisibleEntries}
+									visibleOptimisticPrompts={visibleOptimisticPrompts}
+									loadedEntries={thread?.loadedEntries}
+									loadingEntries={loadingEntries}
+									fallbackStreamingMessages={fallbackStreamingMessages}
+									fallbackBashExecutions={fallbackBashExecutions}
+									running={running}
+									connected={activeConnected}
+									attaching={attaching}
+									emptyMessage={
+										runState === "hibernated"
+											? "This conversation is hibernated. Send a message below to wake it."
+											: "Send a message below to begin."
+									}
+									pendingWakingLabel="Waking conversation…"
+									pendingThinkingLabel="Thinking…"
+									{...(handleReadEntryAction ? { onReadEntry: handleReadEntryAction } : {})}
+									onFork={handleForkEntry}
+									onNavigateTree={handleNavigateTreeEntry}
+									onStreamMutate={handleStreamMutate}
+								/>
 
-							{visibleOptimisticPrompts.map((prompt) => (
-								<div
-									key={prompt.id}
-									className="row-in ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 font-reading text-[15px] leading-[1.6] text-ink"
-									data-agent-user-prompt=""
-									data-conversation-optimistic-prompt={prompt.id}
-								>
-									<p className="whitespace-pre-wrap">{prompt.text}</p>
-								</div>
-							))}
+								{notices.map((n) => (
+									<Callout key={n.id} tone={n.tone === "error" ? "red" : undefined} title={n.title}>
+										{n.message}
+									</Callout>
+								))}
 
-							{visibleOptimisticPrompts.length > 0 && streamingMessages.length === 0 && (
-								<div
-									className="row-in inline-flex items-center gap-2 py-1 text-[12.5px] text-subtle"
-									data-conversation-pending-status=""
-								>
-									<StatusGlyph mark="working" size={11} />
-									<span>{visibleOptimisticPrompts.some((p) => p.waking) ? "Waking conversation…" : "Thinking…"}</span>
-								</div>
-							)}
-
-							{streamingMessages.map((msg) => (
-								<div key={msg.messageId} className="space-y-2 py-1 font-reading text-[15px] leading-[1.68] text-ink" data-conversation-streaming={msg.messageId}>
-									{msg.thinking && (
-										<details open className="rounded-[6px] border border-line bg-sidebar/50 px-2.5 py-1.5 text-[12px] text-muted">
-											<summary className="cursor-pointer font-medium">Thinking…</summary>
-											<pre className="mt-1.5 whitespace-pre-wrap font-mono text-[11.5px]">{msg.thinking}</pre>
-										</details>
-									)}
-									{msg.text && <Markdown text={msg.text} />}
-									<span className="inline-flex items-center gap-1.5 text-[11.5px] text-subtle">
-										<StatusGlyph mark="working" size={11} />
-										Streaming…
-									</span>
-								</div>
-							))}
-
-							{notices.map((n) => (
-								<Callout key={n.id} tone={n.tone === "error" ? "red" : undefined} title={n.title}>
-									{n.message}
-								</Callout>
-							))}
-
-							{pendingRequests.length > 0 && (
-								<div className="space-y-2">
-									{pendingRequests.map((request) => (
-										<ApprovalCard
-											key={`${active.agent.agentId}:${request.id}`}
-											agentId={active.agent.agentId}
-											request={request}
-											onRespond={(requestId, response) =>
-												onRespond(active.node.info.id, active.agent.agentId, requestId, response)
-											}
-										/>
-									))}
-								</div>
-							)}
-						</>
-					)}
+								{pendingRequests.length > 0 && (
+									<div className="space-y-2">
+										{pendingRequests.map((request) => (
+											<ApprovalCard
+												key={`${active.agent.agentId}:${request.id}`}
+												agentId={active.agent.agentId}
+												request={request}
+												onRespond={(requestId, response) =>
+													onRespond(active.node.info.id, active.agent.agentId, requestId, response)
+												}
+											/>
+										))}
+									</div>
+								)}
+							</>
+						)}
+					</div>
 				</div>
+				{active && <JumpToBottomChip visible={isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} />}
 			</div>
 
 			<div className="shrink-0 px-5 pt-2 pb-4">
@@ -1171,12 +1176,18 @@ export function ConversationCanvas({
 										onClick={() => void handleToggleTool(item.key)}
 										{...tip(item.description)}
 										className={cx(
-											"inline-flex h-[26px] items-center gap-1.5 rounded-[6px] px-2 text-[11.5px] transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45",
+											"relative inline-flex h-[26px] items-center gap-1.5 overflow-hidden rounded-[6px] px-2 text-[11.5px] transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45",
 											enabled
 												? "bg-[var(--ws-active,var(--color-soft))] font-medium text-ink ring-1 ring-inset ring-[var(--ws-line,var(--color-line-strong))]"
 												: "text-subtle hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
 										)}
 									>
+										{busy && showUpdatingTool && (
+											<span
+												aria-hidden="true"
+												className="pika-hairline-sweep pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px]"
+											/>
+										)}
 										<ToolGlyph tool={item.key} />
 										<span>{item.label}</span>
 									</button>

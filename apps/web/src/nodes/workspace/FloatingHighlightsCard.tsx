@@ -9,8 +9,10 @@
 
 import { type ReactNode, useState } from "react";
 import { cx } from "../../components/ui";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui-shadcn/collapsible";
 import { sanitize, type AgentRunState, type AgentStopTaskResult, type StopTaskTarget } from "../contract";
 import { tip } from "../chrome/Tooltips";
+import { useOptionalTargetAgentStream, type AgentStreamTarget } from "./AgentStreamContext";
 import type { HarnessContextUsage } from "./ComposerDock";
 import { parseCouncils, parseHerderRuns, parseSubagentTree, type DescendantSelection } from "./descendants";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
@@ -46,6 +48,8 @@ export interface FloatingHighlightsCardProps {
 	onSelectDescendant?: (selection: DescendantSelection) => void;
 	/** Typed Stop control dispatched from run/deliberation headers. */
 	onStopTask?: (target: StopTaskTarget) => Promise<AgentStopTaskResult>;
+	/** Optional explicit stream target override (defaults to enclosing `AgentStreamTargetProvider`). */
+	streamTarget?: AgentStreamTarget | null;
 	connected?: boolean;
 	className?: string;
 }
@@ -318,16 +322,14 @@ function CountPill({ count }: { count: number }) {
 function SectionHeader({
 	title,
 	count,
-	collapsed,
-	onToggle,
 	toggleKey,
+	collapsible = false,
 	right,
 }: {
 	title: string;
 	count?: number;
-	collapsed?: boolean;
-	onToggle?: () => void;
 	toggleKey?: CollapsibleSectionKey;
+	collapsible?: boolean;
 	right?: ReactNode;
 }) {
 	const label = (
@@ -339,16 +341,14 @@ function SectionHeader({
 
 	return (
 		<div className="flex items-center justify-between gap-2">
-			{onToggle ? (
-				<button
+			{collapsible ? (
+				<CollapsibleTrigger
 					type="button"
-					onClick={onToggle}
-					aria-expanded={!collapsed}
 					data-highlights-toggle={toggleKey}
 					className="group/hdr -mx-1 flex min-w-0 flex-1 items-center gap-2 rounded-[4px] px-1 py-0.5 text-left transition-colors hover:bg-[var(--ws-hover,var(--color-hover))] outline-none focus-visible:outline-2 focus-visible:outline-accent"
 				>
 					{label}
-				</button>
+				</CollapsibleTrigger>
 			) : (
 				label
 			)}
@@ -385,39 +385,47 @@ export function FloatingHighlightsCard({
 	onClose,
 	modeLabel,
 	runState,
-	contextUsage,
+	contextUsage: propContextUsage,
 	chatrooms: propChatrooms,
 	onSelectChatroom: propOnSelectChatroom,
-	subagentsTelemetry,
-	herderRuns,
-	councils,
-	processes,
+	subagentsTelemetry: propSubagentsTelemetry,
+	herderRuns: propHerderRuns,
+	councils: propCouncils,
+	processes: propProcesses,
 	changedFiles,
 	onSelectChangedFile,
 	onSelectDescendant,
 	onStopTask,
+	streamTarget,
 	connected = true,
 	className,
 }: FloatingHighlightsCardProps) {
 	const hudCtx = useHudTelemetry();
+	const stream = useOptionalTargetAgentStream(open, streamTarget);
 	const [collapsedSections, setCollapsedSections] = useState<Partial<Record<CollapsibleSectionKey, boolean>>>({});
 	const [expandedLists, setExpandedLists] = useState<Partial<Record<CollapsibleSectionKey, boolean>>>({});
 
 	if (!open) return null;
 
-	const toggleSection = (key: CollapsibleSectionKey) => {
-		setCollapsedSections((cur) => ({ ...cur, [key]: !cur[key] }));
+	const setSectionOpen = (key: CollapsibleSectionKey, isOpen: boolean) => {
+		setCollapsedSections((cur) => ({ ...cur, [key]: !isOpen }));
 	};
 
 	const toggleExpandedList = (key: CollapsibleSectionKey) => {
 		setExpandedLists((cur) => ({ ...cur, [key]: !cur[key] }));
 	};
 
+	const contextUsage = stream?.contextUsage ?? propContextUsage;
+	const subagentsTelemetry = stream?.subagentsTelemetry ?? propSubagentsTelemetry;
+	const herderRuns = stream && Object.keys(stream.herderRuns).length > 0 ? stream.herderRuns : propHerderRuns;
+	const councils = stream?.councils ?? propCouncils;
+	const processes = stream && stream.processes.length > 0 ? stream.processes : propProcesses;
+
 	const cleanModeLabel = modeLabel?.trim() ? sanitize(modeLabel.trim()) : "";
 	const cleanRunState = runState?.trim() ? sanitize(runState.trim()) : "";
 	const hasOverview = Boolean(cleanModeLabel || cleanRunState || contextUsage);
 
-	const chatroomsList = propChatrooms ?? hudCtx?.chatrooms ?? hudCtx?.telemetry?.chatrooms ?? [];
+	const chatroomsList = propChatrooms ?? stream?.telemetry?.chatrooms ?? hudCtx?.chatrooms ?? hudCtx?.telemetry?.chatrooms ?? [];
 	const onSelectChatroom = propOnSelectChatroom ?? hudCtx?.onSelectChatroom;
 	const hasChatrooms = chatroomsList.length > 0;
 
@@ -541,381 +549,386 @@ export function FloatingHighlightsCard({
 
 			{hasChatrooms && (
 				<section className="px-3.5 py-2.5" data-highlights-section="chatrooms">
-					<SectionHeader
-						title="Chatrooms"
-						count={chatroomsList.length}
-						collapsed={Boolean(collapsedSections.chatrooms)}
-						onToggle={() => toggleSection("chatrooms")}
-						toggleKey="chatrooms"
-						right={firstSection === "chatrooms" ? closeButton : undefined}
-					/>
-					{!collapsedSections.chatrooms && (
-						<div className="mt-2 space-y-1">
-							{visibleChatrooms.map((room) => {
-								const cleanRoom = sanitize(room.room.replace(/^#/, ""));
-								const cleanSender = room.lastSender ? sanitize(room.lastSender.replace(/^@/, "")) : "";
-								const cleanPreview = room.lastPreview ? sanitize(room.lastPreview) : "";
-								const hasRichDetails = room.unread > 0 || Boolean(cleanPreview);
-								const relTime = fmtRelativeTime(room.lastAt);
-								if (hasRichDetails) {
+					<Collapsible open={!collapsedSections.chatrooms} onOpenChange={(isOpen) => setSectionOpen("chatrooms", isOpen)}>
+						<SectionHeader
+							title="Chatrooms"
+							count={chatroomsList.length}
+							collapsible
+							toggleKey="chatrooms"
+							right={firstSection === "chatrooms" ? closeButton : undefined}
+						/>
+						<CollapsiblePanel className="my-0 py-0">
+							<div className="mt-2 space-y-1">
+								{visibleChatrooms.map((room) => {
+									const cleanRoom = sanitize(room.room.replace(/^#/, ""));
+									const cleanSender = room.lastSender ? sanitize(room.lastSender.replace(/^@/, "")) : "";
+									const cleanPreview = room.lastPreview ? sanitize(room.lastPreview) : "";
+									const hasRichDetails = room.unread > 0 || Boolean(cleanPreview);
+									const relTime = fmtRelativeTime(room.lastAt);
+									if (hasRichDetails) {
+										return (
+											<button
+												key={room.room}
+												type="button"
+												onClick={() => onSelectChatroom?.(room.room)}
+												data-highlights-chatroom={room.room}
+												className="-mx-1.5 block w-[calc(100%+12px)] rounded-[5px] px-2 py-1.5 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent"
+											>
+												<div className="flex items-center justify-between gap-1.5">
+													<span className="inline-flex min-w-0 items-center gap-2 font-reading text-[13px] leading-[1.35] text-ink">
+														<span className="relative flex size-2 shrink-0 items-center justify-center" aria-hidden="true">
+															{room.unread > 0 && (
+																<span className="hud-sonar-ring absolute inline-flex size-full rounded-full bg-blue-glyph" />
+															)}
+															<span className="relative inline-flex size-1.5 rounded-full bg-blue-glyph" />
+														</span>
+														<span className="truncate">#{cleanRoom}</span>
+													</span>
+													{room.unread > 0 && (
+														<span
+															data-chatroom-unread={room.unread}
+															className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px font-sans text-[10.5px] font-medium text-blue tnum"
+														>
+															{room.unread} new
+														</span>
+													)}
+												</div>
+												{cleanPreview && (
+													<p className="mt-0.5 truncate pl-4 font-reading text-[11.5px] text-muted" data-chatroom-preview="">
+														{cleanSender && <span className="font-mono text-[11px] text-ink">@{cleanSender}</span>}
+														{cleanSender ? ": " : ""}
+														{cleanPreview}
+													</p>
+												)}
+												<div className="mt-0.5 flex items-center justify-between gap-2 pl-4 font-sans text-[10.5px] text-subtle tnum">
+													<span>
+														{room.peerCount} {room.peerCount === 1 ? "agent" : "agents"}
+														{room.isRep ? ", rep: you" : ""}
+													</span>
+													{relTime && <span>{relTime}</span>}
+												</div>
+											</button>
+										);
+									}
 									return (
 										<button
 											key={room.room}
 											type="button"
 											onClick={() => onSelectChatroom?.(room.room)}
 											data-highlights-chatroom={room.room}
-											className="-mx-1.5 block w-[calc(100%+12px)] rounded-[5px] px-2 py-1.5 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent"
+											className="-mx-1.5 flex w-[calc(100%+12px)] items-center justify-between gap-2 rounded-[5px] px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent"
 										>
-											<div className="flex items-center justify-between gap-1.5">
-												<span className="inline-flex min-w-0 items-center gap-2 font-reading text-[13px] leading-[1.35] text-ink">
-													<span className="relative flex size-2 shrink-0 items-center justify-center" aria-hidden="true">
-														{room.unread > 0 && (
-															<span className="hud-sonar-ring absolute inline-flex size-full rounded-full bg-blue-glyph" />
-														)}
-														<span className="relative inline-flex size-1.5 rounded-full bg-blue-glyph" />
-													</span>
-													<span className="truncate">#{cleanRoom}</span>
-												</span>
-												{room.unread > 0 && (
-													<span
-														data-chatroom-unread={room.unread}
-														className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px font-sans text-[10.5px] font-medium text-blue tnum"
-													>
-														{room.unread} new
-													</span>
-												)}
-											</div>
-											{cleanPreview && (
-												<p className="mt-0.5 truncate pl-4 font-reading text-[11.5px] text-muted" data-chatroom-preview="">
-													{cleanSender && <span className="font-mono text-[11px] text-ink">@{cleanSender}</span>}
-													{cleanSender ? ": " : ""}
-													{cleanPreview}
-												</p>
-											)}
-											<div className="mt-0.5 flex items-center justify-between gap-2 pl-4 font-sans text-[10.5px] text-subtle tnum">
-												<span>
-													{room.peerCount} {room.peerCount === 1 ? "agent" : "agents"}
-													{room.isRep ? ", rep: you" : ""}
-												</span>
-												{relTime && <span>{relTime}</span>}
-											</div>
+											<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-[13px] leading-[1.35] text-ink">
+												<ChatroomGlyph />
+												<span className="truncate">#{cleanRoom}</span>
+											</span>
+											<span className="shrink-0 font-sans text-[11px] text-subtle tnum">
+												{room.peerCount} {room.peerCount === 1 ? "peer" : "peers"}
+											</span>
 										</button>
 									);
-								}
-								return (
-									<button
-										key={room.room}
-										type="button"
-										onClick={() => onSelectChatroom?.(room.room)}
-										data-highlights-chatroom={room.room}
-										className="-mx-1.5 flex w-[calc(100%+12px)] items-center justify-between gap-2 rounded-[5px] px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent"
-									>
-										<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-[13px] leading-[1.35] text-ink">
-											<ChatroomGlyph />
-											<span className="truncate">#{cleanRoom}</span>
-										</span>
-										<span className="shrink-0 font-sans text-[11px] text-subtle tnum">
-											{room.peerCount} {room.peerCount === 1 ? "peer" : "peers"}
-										</span>
-									</button>
-								);
-							})}
-							{chatroomsList.length > MAX_PREVIEW_ROWS && (
-								<SeeAllButton
-									section="chatrooms"
-									expanded={Boolean(expandedLists.chatrooms)}
-									hiddenCount={chatroomsList.length - MAX_PREVIEW_ROWS}
-									onToggle={() => toggleExpandedList("chatrooms")}
-								/>
-							)}
-						</div>
-					)}
+								})}
+								{chatroomsList.length > MAX_PREVIEW_ROWS && (
+									<SeeAllButton
+										section="chatrooms"
+										expanded={Boolean(expandedLists.chatrooms)}
+										hiddenCount={chatroomsList.length - MAX_PREVIEW_ROWS}
+										onToggle={() => toggleExpandedList("chatrooms")}
+									/>
+								)}
+							</div>
+						</CollapsiblePanel>
+					</Collapsible>
 				</section>
 			)}
 
 			{hasSubagents && (
 				<section className="px-3.5 py-2.5" data-highlights-section="subagents">
-					<SectionHeader
-						title="Subagents"
-						count={subagentCount}
-						collapsed={Boolean(collapsedSections.subagents)}
-						onToggle={() => toggleSection("subagents")}
-						toggleKey="subagents"
-						right={firstSection === "subagents" ? closeButton : undefined}
-					/>
-					{!collapsedSections.subagents && (
-						<div className="mt-2">
-							{parsedSubagents.nodes.length > 0 ? (
-								<>
-									<ul className="-mx-1.5 space-y-0.5">
-										{visibleSubagents.map((node) => (
-											<li key={node.subagentId} data-highlights-subagent={node.subagentId} data-subagent-depth={node.depth}>
-												<button
-													type="button"
-													onClick={() => onSelectDescendant?.({ kind: "subagent", node })}
-													style={node.depth > 0 ? { paddingLeft: 8 + Math.min(node.depth, 4) * 10 } : undefined}
-													className="flex w-full items-center justify-between gap-2 rounded-[5px] px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent"
-												>
-													<span className="inline-flex min-w-0 items-center gap-2 font-reading text-[13px] leading-[1.35] text-ink">
-														<SubagentGlyph />
-														<span className={cx("size-[5.5px] shrink-0 rounded-full", statusDotTone(node.status))} aria-hidden="true" />
-														<span className="truncate">{node.label}</span>
-													</span>
-													<span className={cx("shrink-0 font-sans text-[11px]", statusTextTone(node.status))}>{node.status}</span>
-												</button>
-											</li>
-										))}
-									</ul>
-									{parsedSubagents.nodes.length > MAX_PREVIEW_ROWS && (
-										<SeeAllButton
-											section="subagents"
-											expanded={Boolean(expandedLists.subagents)}
-											hiddenCount={parsedSubagents.nodes.length - MAX_PREVIEW_ROWS}
-											onToggle={() => toggleExpandedList("subagents")}
-										/>
-									)}
-								</>
-							) : (
-								<div className="flex items-center justify-between gap-2 py-0.5">
-									<span className="inline-flex items-center gap-2.5 font-reading text-[13px] text-ink">
-										<SubagentGlyph />
-										<span>Active</span>
-									</span>
-									<span className="font-sans text-[12px] font-medium text-muted tnum">{subagentCount}</span>
-								</div>
-							)}
-						</div>
-					)}
+					<Collapsible open={!collapsedSections.subagents} onOpenChange={(isOpen) => setSectionOpen("subagents", isOpen)}>
+						<SectionHeader
+							title="Subagents"
+							count={subagentCount}
+							collapsible
+							toggleKey="subagents"
+							right={firstSection === "subagents" ? closeButton : undefined}
+						/>
+						<CollapsiblePanel className="my-0 py-0">
+							<div className="mt-2">
+								{parsedSubagents.nodes.length > 0 ? (
+									<>
+										<ul className="-mx-1.5 space-y-0.5">
+											{visibleSubagents.map((node) => (
+												<li key={node.subagentId} data-highlights-subagent={node.subagentId} data-subagent-depth={node.depth}>
+													<button
+														type="button"
+														onClick={() => onSelectDescendant?.({ kind: "subagent", node })}
+														style={node.depth > 0 ? { paddingLeft: 8 + Math.min(node.depth, 4) * 10 } : undefined}
+														className="flex w-full items-center justify-between gap-2 rounded-[5px] px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent"
+													>
+														<span className="inline-flex min-w-0 items-center gap-2 font-reading text-[13px] leading-[1.35] text-ink">
+															<SubagentGlyph />
+															<span className={cx("size-[5.5px] shrink-0 rounded-full", statusDotTone(node.status))} aria-hidden="true" />
+															<span className="truncate">{node.label}</span>
+														</span>
+														<span className={cx("shrink-0 font-sans text-[11px]", statusTextTone(node.status))}>{node.status}</span>
+													</button>
+												</li>
+											))}
+										</ul>
+										{parsedSubagents.nodes.length > MAX_PREVIEW_ROWS && (
+											<SeeAllButton
+												section="subagents"
+												expanded={Boolean(expandedLists.subagents)}
+												hiddenCount={parsedSubagents.nodes.length - MAX_PREVIEW_ROWS}
+												onToggle={() => toggleExpandedList("subagents")}
+											/>
+										)}
+									</>
+								) : (
+									<div className="flex items-center justify-between gap-2 py-0.5">
+										<span className="inline-flex items-center gap-2.5 font-reading text-[13px] text-ink">
+											<SubagentGlyph />
+											<span>Active</span>
+										</span>
+										<span className="font-sans text-[12px] font-medium text-muted tnum">{subagentCount}</span>
+									</div>
+								)}
+							</div>
+						</CollapsiblePanel>
+					</Collapsible>
 				</section>
 			)}
 
 			{hasCouncils && (
 				<section className="px-3.5 py-2.5" data-highlights-section="councils">
-					<SectionHeader
-						title="Council"
-						count={parsedCouncils.length}
-						collapsed={Boolean(collapsedSections.councils)}
-						onToggle={() => toggleSection("councils")}
-						toggleKey="councils"
-						right={firstSection === "councils" ? closeButton : undefined}
-					/>
-					{!collapsedSections.councils && (
-						<ul className="-mx-1.5 mt-2 space-y-1">
-							{parsedCouncils.map((council) => (
-								<li key={council.councilId} className="space-y-0.5" data-highlights-council={council.councilId}>
-									<div className="flex items-center gap-1">
-										<button
-											type="button"
-											onClick={() => onSelectDescendant?.({ kind: "council", council })}
-											className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-[5px] px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent"
-										>
-											<span className="inline-flex min-w-0 items-center gap-2 font-reading text-[13px] leading-[1.35] text-ink">
-												<CouncilGlyph />
-												<span className={cx("size-[5.5px] shrink-0 rounded-full", statusDotTone(council.status))} aria-hidden="true" />
-												<span className="truncate">{council.title}</span>
-											</span>
-											<span className={cx("shrink-0 font-sans text-[11px]", statusTextTone(council.status))}>{council.status}</span>
-										</button>
-										{council.running && onStopTask && (
+					<Collapsible open={!collapsedSections.councils} onOpenChange={(isOpen) => setSectionOpen("councils", isOpen)}>
+						<SectionHeader
+							title="Council"
+							count={parsedCouncils.length}
+							collapsible
+							toggleKey="councils"
+							right={firstSection === "councils" ? closeButton : undefined}
+						/>
+						<CollapsiblePanel className="my-0 py-0">
+							<ul className="-mx-1.5 mt-2 space-y-1">
+								{parsedCouncils.map((council) => (
+									<li key={council.councilId} className="space-y-0.5" data-highlights-council={council.councilId}>
+										<div className="flex items-center gap-1">
 											<button
 												type="button"
-												disabled={!connected}
-												onClick={() => void onStopTask({ kind: "council", councilId: council.councilId })}
-												aria-label={`Stop council ${council.title}`}
-												data-highlights-stop-council={council.councilId}
-												data-stop-task="council"
-												{...tip("Stop Council deliberation")}
-												className="flex size-5 shrink-0 items-center justify-center rounded-[4px] text-subtle hover:bg-red/10 hover:text-red disabled:opacity-45"
+												onClick={() => onSelectDescendant?.({ kind: "council", council })}
+												className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-[5px] px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent"
 											>
-												<StopMiniGlyph />
+												<span className="inline-flex min-w-0 items-center gap-2 font-reading text-[13px] leading-[1.35] text-ink">
+													<CouncilGlyph />
+													<span className={cx("size-[5.5px] shrink-0 rounded-full", statusDotTone(council.status))} aria-hidden="true" />
+													<span className="truncate">{council.title}</span>
+												</span>
+												<span className={cx("shrink-0 font-sans text-[11px]", statusTextTone(council.status))}>{council.status}</span>
 											</button>
+											{council.running && onStopTask && (
+												<button
+													type="button"
+													disabled={!connected}
+													onClick={() => void onStopTask({ kind: "council", councilId: council.councilId })}
+													aria-label={`Stop council ${council.title}`}
+													data-highlights-stop-council={council.councilId}
+													data-stop-task="council"
+													{...tip("Stop Council deliberation")}
+													className="flex size-5 shrink-0 items-center justify-center rounded-[4px] text-subtle hover:bg-red/10 hover:text-red disabled:opacity-45"
+												>
+													<StopMiniGlyph />
+												</button>
+											)}
+										</div>
+										{council.advisors.length > 0 && (
+											<ul className="space-y-0.5 pl-4">
+												{council.advisors.map((advisor) => (
+													<li key={advisor.advisorId} data-highlights-council-advisor={advisor.advisorId}>
+														<button
+															type="button"
+															onClick={() => onSelectDescendant?.({ kind: "council_advisor", council, advisor })}
+															className="flex w-full items-center justify-between gap-2 rounded-[5px] px-2 py-0.5 text-left transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))]"
+														>
+															<span className="inline-flex min-w-0 items-center gap-2 font-reading text-[12px] text-muted hover:text-ink">
+																<span className={cx("size-[4.5px] shrink-0 rounded-full", statusDotTone(advisor.status))} aria-hidden="true" />
+																<span className="truncate">{advisor.label}</span>
+															</span>
+															<span className={cx("shrink-0 font-sans text-[10.5px]", statusTextTone(advisor.status))}>{advisor.status}</span>
+														</button>
+													</li>
+												))}
+											</ul>
 										)}
-									</div>
-									{council.advisors.length > 0 && (
-										<ul className="space-y-0.5 pl-4">
-											{council.advisors.map((advisor) => (
-												<li key={advisor.advisorId} data-highlights-council-advisor={advisor.advisorId}>
-													<button
-														type="button"
-														onClick={() => onSelectDescendant?.({ kind: "council_advisor", council, advisor })}
-														className="flex w-full items-center justify-between gap-2 rounded-[5px] px-2 py-0.5 text-left transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))]"
-													>
-														<span className="inline-flex min-w-0 items-center gap-2 font-reading text-[12px] text-muted hover:text-ink">
-															<span className={cx("size-[4.5px] shrink-0 rounded-full", statusDotTone(advisor.status))} aria-hidden="true" />
-															<span className="truncate">{advisor.label}</span>
-														</span>
-														<span className={cx("shrink-0 font-sans text-[10.5px]", statusTextTone(advisor.status))}>{advisor.status}</span>
-													</button>
-												</li>
-											))}
-										</ul>
-									)}
-								</li>
-							))}
-						</ul>
-					)}
+									</li>
+								))}
+							</ul>
+						</CollapsiblePanel>
+					</Collapsible>
 				</section>
 			)}
 
 			{hasTasks && (
 				<section className="px-3.5 py-2.5" data-highlights-section="tasks">
-					<SectionHeader
-						title="Tasks"
-						count={taskCount}
-						collapsed={Boolean(collapsedSections.tasks)}
-						onToggle={() => toggleSection("tasks")}
-						toggleKey="tasks"
-						right={firstSection === "tasks" ? closeButton : undefined}
-					/>
-					{!collapsedSections.tasks && (
-						<div className="mt-2">
-							<ul className="-mx-1.5 space-y-0.5">
-								{visibleHerderRuns.map((run) => {
-									const trailing =
-										run.completedSteps !== undefined && run.totalSteps !== undefined
-											? `${run.completedSteps}/${run.totalSteps}`
-											: run.status;
-									return (
-										<li key={run.runId} className="space-y-0.5" data-highlights-herder={run.runId}>
-											<div className="flex items-center gap-1">
-												<button
-													type="button"
-													onClick={() => onSelectDescendant?.({ kind: "herder_run", run })}
-													className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-[5px] px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent"
-												>
-													<span className="inline-flex min-w-0 items-center gap-2 font-reading text-[13px] leading-[1.35] text-ink">
-														<WorkflowRunGlyph />
-														<span className={cx("size-[5.5px] shrink-0 rounded-full", statusDotTone(run.status))} aria-hidden="true" />
-														<span className="truncate">{run.title}</span>
-													</span>
-													<span className={cx("shrink-0 font-sans text-[11px] tnum", statusTextTone(run.status))}>{trailing}</span>
-												</button>
-												{run.running && onStopTask && (
+					<Collapsible open={!collapsedSections.tasks} onOpenChange={(isOpen) => setSectionOpen("tasks", isOpen)}>
+						<SectionHeader
+							title="Tasks"
+							count={taskCount}
+							collapsible
+							toggleKey="tasks"
+							right={firstSection === "tasks" ? closeButton : undefined}
+						/>
+						<CollapsiblePanel className="my-0 py-0">
+							<div className="mt-2">
+								<ul className="-mx-1.5 space-y-0.5">
+									{visibleHerderRuns.map((run) => {
+										const trailing =
+											run.completedSteps !== undefined && run.totalSteps !== undefined
+												? `${run.completedSteps}/${run.totalSteps}`
+												: run.status;
+										return (
+											<li key={run.runId} className="space-y-0.5" data-highlights-herder={run.runId}>
+												<div className="flex items-center gap-1">
 													<button
 														type="button"
-														disabled={!connected}
-														onClick={() =>
-															void onStopTask(
-																run.launchActive
-																	? { kind: "herder_launch", runId: run.runId }
-																	: { kind: "herder_run", runId: run.runId },
-															)
-														}
-														aria-label={run.launchActive ? `Stop Herder launch ${run.title}` : `Abort Herder run ${run.title}`}
-														data-highlights-stop-herder={run.runId}
-														data-stop-task={run.launchActive ? "herder_launch" : "herder_run"}
-														{...tip(run.launchActive ? "Stop Herder Launch" : "Abort Herder Run")}
-														className="flex size-5 shrink-0 items-center justify-center rounded-[4px] text-subtle hover:bg-red/10 hover:text-red disabled:opacity-45"
+														onClick={() => onSelectDescendant?.({ kind: "herder_run", run })}
+														className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-[5px] px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent"
 													>
-														<StopMiniGlyph />
+														<span className="inline-flex min-w-0 items-center gap-2 font-reading text-[13px] leading-[1.35] text-ink">
+															<WorkflowRunGlyph />
+															<span className={cx("size-[5.5px] shrink-0 rounded-full", statusDotTone(run.status))} aria-hidden="true" />
+															<span className="truncate">{run.title}</span>
+														</span>
+														<span className={cx("shrink-0 font-sans text-[11px] tnum", statusTextTone(run.status))}>{trailing}</span>
 													</button>
+													{run.running && onStopTask && (
+														<button
+															type="button"
+															disabled={!connected}
+															onClick={() =>
+																void onStopTask(
+																	run.launchActive
+																		? { kind: "herder_launch", runId: run.runId }
+																		: { kind: "herder_run", runId: run.runId },
+																)
+															}
+															aria-label={run.launchActive ? `Stop Herder launch ${run.title}` : `Abort Herder run ${run.title}`}
+															data-highlights-stop-herder={run.runId}
+															data-stop-task={run.launchActive ? "herder_launch" : "herder_run"}
+															{...tip(run.launchActive ? "Stop Herder Launch" : "Abort Herder Run")}
+															className="flex size-5 shrink-0 items-center justify-center rounded-[4px] text-subtle hover:bg-red/10 hover:text-red disabled:opacity-45"
+														>
+															<StopMiniGlyph />
+														</button>
+													)}
+												</div>
+												{run.steps.length > 0 && (
+													<ul className="space-y-0.5 pl-4">
+														{run.steps.map((step) => (
+															<li key={step.stepId} data-highlights-herder-step={step.stepId}>
+																<button
+																	type="button"
+																	onClick={() => onSelectDescendant?.({ kind: "herder_step", run, step })}
+																	className="flex w-full items-center justify-between gap-2 rounded-[5px] px-2 py-0.5 text-left transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))]"
+																>
+																	<span className="inline-flex min-w-0 items-center gap-2 font-reading text-[12px] text-muted hover:text-ink">
+																		<span className={cx("size-[4.5px] shrink-0 rounded-full", statusDotTone(step.status))} aria-hidden="true" />
+																		<span className="truncate">{step.label}</span>
+																	</span>
+																	<span className={cx("shrink-0 font-sans text-[10.5px]", statusTextTone(step.status))}>{step.status}</span>
+																</button>
+															</li>
+														))}
+													</ul>
 												)}
-											</div>
-											{run.steps.length > 0 && (
-												<ul className="space-y-0.5 pl-4">
-													{run.steps.map((step) => (
-														<li key={step.stepId} data-highlights-herder-step={step.stepId}>
-															<button
-																type="button"
-																onClick={() => onSelectDescendant?.({ kind: "herder_step", run, step })}
-																className="flex w-full items-center justify-between gap-2 rounded-[5px] px-2 py-0.5 text-left transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))]"
-															>
-																<span className="inline-flex min-w-0 items-center gap-2 font-reading text-[12px] text-muted hover:text-ink">
-																	<span className={cx("size-[4.5px] shrink-0 rounded-full", statusDotTone(step.status))} aria-hidden="true" />
-																	<span className="truncate">{step.label}</span>
-																</span>
-																<span className={cx("shrink-0 font-sans text-[10.5px]", statusTextTone(step.status))}>{step.status}</span>
-															</button>
-														</li>
-													))}
-												</ul>
-											)}
-										</li>
-									);
-								})}
-								{visibleProcesses.map((proc, index) => {
-									const id = strOf(proc, "id", "name") || `proc-${index}`;
-									const label = strOf(proc, "name", "command", "label") || id;
-									const status = strOf(proc, "status", "state") || "running";
-									return (
-										<li
-											key={id}
-											className="flex items-center justify-between gap-2 rounded-[5px] px-2 py-1"
-											data-highlights-process={id}
-										>
-											<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-[13px] leading-[1.35] text-ink">
-												<TerminalPromptGlyph />
-												<span className="truncate">{label}</span>
-											</span>
-											<span className={cx("shrink-0 font-sans text-[11px]", statusTextTone(status))}>{status}</span>
-										</li>
-									);
-								})}
-							</ul>
-							{taskCount > MAX_PREVIEW_ROWS && (
-								<SeeAllButton
-									section="tasks"
-									expanded={Boolean(expandedLists.tasks)}
-									hiddenCount={taskCount - MAX_PREVIEW_ROWS}
-									onToggle={() => toggleExpandedList("tasks")}
-								/>
-							)}
-						</div>
-					)}
+											</li>
+										);
+									})}
+									{visibleProcesses.map((proc, index) => {
+										const id = strOf(proc, "id", "name") || `proc-${index}`;
+										const label = strOf(proc, "name", "command", "label") || id;
+										const status = strOf(proc, "status", "state") || "running";
+										return (
+											<li
+												key={id}
+												className="flex items-center justify-between gap-2 rounded-[5px] px-2 py-1"
+												data-highlights-process={id}
+											>
+												<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-[13px] leading-[1.35] text-ink">
+													<TerminalPromptGlyph />
+													<span className="truncate">{label}</span>
+												</span>
+												<span className={cx("shrink-0 font-sans text-[11px]", statusTextTone(status))}>{status}</span>
+											</li>
+										);
+									})}
+								</ul>
+								{taskCount > MAX_PREVIEW_ROWS && (
+									<SeeAllButton
+										section="tasks"
+										expanded={Boolean(expandedLists.tasks)}
+										hiddenCount={taskCount - MAX_PREVIEW_ROWS}
+										onToggle={() => toggleExpandedList("tasks")}
+									/>
+								)}
+							</div>
+						</CollapsiblePanel>
+					</Collapsible>
 				</section>
 			)}
 
 			{hasChanges && (
 				<section className="px-3.5 py-2.5" data-highlights-section="changes">
-					<SectionHeader
-						title="Changes"
-						count={filesList.length}
-						collapsed={Boolean(collapsedSections.changes)}
-						onToggle={() => toggleSection("changes")}
-						toggleKey="changes"
-						right={
-							<>
-								{(totalInsertions > 0 || totalDeletions > 0) && (
-									<DiffStatBadges insertions={totalInsertions} deletions={totalDeletions} />
+					<Collapsible open={!collapsedSections.changes} onOpenChange={(isOpen) => setSectionOpen("changes", isOpen)}>
+						<SectionHeader
+							title="Changes"
+							count={filesList.length}
+							collapsible
+							toggleKey="changes"
+							right={
+								<>
+									{(totalInsertions > 0 || totalDeletions > 0) && (
+										<DiffStatBadges insertions={totalInsertions} deletions={totalDeletions} />
+									)}
+									{firstSection === "changes" && closeButton}
+								</>
+							}
+						/>
+						<CollapsiblePanel className="my-0 py-0">
+							<div className="mt-2">
+								<div className="-mx-1.5 space-y-0.5">
+									{visibleFiles.map((file) => {
+										const cleanPath = sanitize(file.path);
+										const base = basenameOf(file.path);
+										return (
+											<button
+												key={file.path}
+												type="button"
+												onClick={() => onSelectChangedFile?.(file.path)}
+												data-highlights-file={file.path}
+												{...tip(cleanPath)}
+												className="flex w-full items-center justify-between gap-2 rounded-[5px] px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
+											>
+												<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-[13px] leading-[1.35] text-ink">
+													<FileDiffGlyph />
+													<span className="truncate">{base}</span>
+												</span>
+												<DiffStatBadges insertions={file.insertions} deletions={file.deletions} />
+											</button>
+										);
+									})}
+								</div>
+								{filesList.length > MAX_PREVIEW_ROWS && (
+									<SeeAllButton
+										section="changes"
+										expanded={Boolean(expandedLists.changes)}
+										hiddenCount={filesList.length - MAX_PREVIEW_ROWS}
+										onToggle={() => toggleExpandedList("changes")}
+									/>
 								)}
-								{firstSection === "changes" && closeButton}
-							</>
-						}
-					/>
-					{!collapsedSections.changes && (
-						<div className="mt-2">
-							<div className="-mx-1.5 space-y-0.5">
-								{visibleFiles.map((file) => {
-									const cleanPath = sanitize(file.path);
-									const base = basenameOf(file.path);
-									return (
-										<button
-											key={file.path}
-											type="button"
-											onClick={() => onSelectChangedFile?.(file.path)}
-											data-highlights-file={file.path}
-											{...tip(cleanPath)}
-											className="flex w-full items-center justify-between gap-2 rounded-[5px] px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
-										>
-											<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-[13px] leading-[1.35] text-ink">
-												<FileDiffGlyph />
-												<span className="truncate">{base}</span>
-											</span>
-											<DiffStatBadges insertions={file.insertions} deletions={file.deletions} />
-										</button>
-									);
-								})}
 							</div>
-							{filesList.length > MAX_PREVIEW_ROWS && (
-								<SeeAllButton
-									section="changes"
-									expanded={Boolean(expandedLists.changes)}
-									hiddenCount={filesList.length - MAX_PREVIEW_ROWS}
-									onToggle={() => toggleExpandedList("changes")}
-								/>
-							)}
-						</div>
-					)}
+						</CollapsiblePanel>
+					</Collapsible>
 				</section>
 			)}
 		</aside>

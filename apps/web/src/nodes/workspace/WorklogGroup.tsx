@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { CodeBlock, OutputBlock } from "../../components/code";
 import { cx } from "../../components/ui";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui-shadcn/collapsible";
@@ -668,6 +668,20 @@ export function hasVisibleTranscriptItems(items: readonly TranscriptGroupItem[])
 	return false;
 }
 
+/**
+ * Resolves a stable turn key for a settled `WorklogBlock` using `handoffKeys` so a user who expanded
+ * `StreamingThinkingBlock` during live streaming keeps the settled `WorklogGroupView` expanded seamlessly.
+ */
+export function resolveWorklogTurnKey(block: WorklogBlock, handoffKeys?: ReadonlyMap<string, string>): string {
+	if (handoffKeys && handoffKeys.size > 0) {
+		for (const entryId of block.entryIds) {
+			const liveKey = handoffKeys.get(entryId);
+			if (liveKey) return liveKey;
+		}
+	}
+	return block.id;
+}
+
 function ChevronGlyph({ open, size = 10 }: { open: boolean; size?: number }) {
 	return (
 		<svg
@@ -680,7 +694,7 @@ function ChevronGlyph({ open, size = 10 }: { open: boolean; size?: number }) {
 			strokeLinecap="round"
 			strokeLinejoin="round"
 			aria-hidden="true"
-			className={cx("shrink-0 text-subtle transition-transform duration-150", open && "rotate-90")}
+			className={cx("shrink-0 text-subtle transition-transform duration-(--dur-micro) ease-(--ease-standard) motion-reduce:transition-none", open && "rotate-90")}
 		>
 			<path d="M3.75 2.25 6.5 5 3.75 7.75" />
 		</svg>
@@ -702,8 +716,16 @@ function stepLivePreview(step: WorklogStep): string {
 	return summary ? `${label} ${summary}` : label;
 }
 
-function WorklogThinkingRow({ step, isLive }: { step: WorklogStep; isLive: boolean }) {
-	const [open, setOpen] = useState(false);
+function WorklogThinkingRow({
+	step,
+	isLive,
+	defaultExpanded = false,
+}: {
+	step: WorklogStep;
+	isLive: boolean;
+	defaultExpanded?: boolean;
+}) {
+	const [open, setOpen] = useState(defaultExpanded);
 	const duration = step.thinkingDurationMs ?? step.durationMs;
 	const hasDetail = Boolean(step.thinkingText);
 	const label = step.status === "running" && isLive ? "Thinking" : "Thought";
@@ -743,9 +765,11 @@ function WorklogThinkingRow({ step, isLive }: { step: WorklogStep; isLive: boole
 					<ChevronGlyph open={open} size={9} />
 				</span>
 			</CollapsibleTrigger>
-			<CollapsiblePanel className="mt-1 mb-1.5 ml-1.5 border-l border-line pl-3" data-worklog-step-detail={step.id}>
-				<div className="max-h-72 overflow-auto text-[12px] leading-relaxed whitespace-pre-wrap text-muted select-text">
-					{step.thinkingText}
+			<CollapsiblePanel className="my-0 py-0" data-worklog-step-detail={step.id}>
+				<div className="mt-1 mb-1.5 ml-1.5 border-l border-line pl-3">
+					<div className="max-h-72 overflow-auto text-[12px] leading-relaxed whitespace-pre-wrap text-muted select-text">
+						{step.thinkingText}
+					</div>
 				</div>
 			</CollapsiblePanel>
 		</Collapsible>
@@ -797,20 +821,30 @@ function WorklogToolRow({ step, isLive }: { step: WorklogStep; isLive: boolean }
 					<ChevronGlyph open={open} size={9} />
 				</span>
 			</CollapsibleTrigger>
-			<CollapsiblePanel className="mt-1.5 mb-2 ml-2 border-l border-line pl-3" data-worklog-step-detail={step.id}>
-				<Component call={call} result={result} />
-				{result?.isError && !renderer.handlesErrors && (
-					<div className="mt-2">
-						<ToolErrorCallout result={result} />
-					</div>
-				)}
+			<CollapsiblePanel className="my-0 py-0" data-worklog-step-detail={step.id}>
+				<div className="mt-1.5 mb-2 ml-2 border-l border-line pl-3">
+					<Component call={call} result={result} />
+					{result?.isError && !renderer.handlesErrors && (
+						<div className="mt-2">
+							<ToolErrorCallout result={result} />
+						</div>
+					)}
+				</div>
 			</CollapsiblePanel>
 		</Collapsible>
 	);
 }
 
-function WorklogStepRow({ step, isLive }: { step: WorklogStep; isLive: boolean }) {
-	if (step.kind === "thinking") return <WorklogThinkingRow step={step} isLive={isLive} />;
+function WorklogStepRow({
+	step,
+	isLive,
+	defaultThinkingExpanded = false,
+}: {
+	step: WorklogStep;
+	isLive: boolean;
+	defaultThinkingExpanded?: boolean;
+}) {
+	if (step.kind === "thinking") return <WorklogThinkingRow step={step} isLive={isLive} defaultExpanded={defaultThinkingExpanded} />;
 	return <WorklogToolRow step={step} isLive={isLive} />;
 }
 
@@ -819,6 +853,16 @@ export interface WorklogGroupViewProps {
 	/** True while the worklog belongs to the active streaming/running turn. */
 	isLive?: boolean;
 	defaultExpanded?: boolean;
+	/** Optional controlled expanded state for carrying disclosure continuity from `StreamingThinkingBlock`. */
+	expanded?: boolean;
+	/** Called when expanded state changes in controlled or uncontrolled mode. */
+	onExpandedChange?: (expanded: boolean) => void;
+	/** Stable turn key passed back to `onToggleExpanded` to avoid per-item inline closures. */
+	turnKey?: string;
+	/** Stable keyed toggle handler `(turnKey, expanded) => void` for memoized transcript rows. */
+	onToggleExpanded?: (turnKey: string, expanded: boolean) => void;
+	/** Opens nested thinking rows automatically when carrying an expanded live thinking block into settled state. */
+	defaultThinkingExpanded?: boolean;
 	onFork?: (entryId: string) => void;
 	onNavigateTree?: (targetId: string) => void;
 	className?: string;
@@ -832,15 +876,29 @@ export interface WorklogGroupViewProps {
  * - Expanded rows render thinking blocks cleanly and delegate every tool call to the unified
  *   `apps/web/src/session/tools/registry.tsx` renderer with right-aligned tabular execution latency.
  */
-export function WorklogGroupView({
+export const WorklogGroupView = memo(function WorklogGroupView({
 	block,
 	isLive = false,
 	defaultExpanded = false,
+	expanded: controlledExpanded,
+	onExpandedChange,
+	turnKey,
+	onToggleExpanded,
+	defaultThinkingExpanded = false,
 	onFork,
 	onNavigateTree,
 	className,
 }: WorklogGroupViewProps) {
-	const [expanded, setExpanded] = useState<boolean>(() => defaultExpanded);
+	const [uncontrolledExpanded, setUncontrolledExpanded] = useState<boolean>(() => defaultExpanded);
+	const isControlled = controlledExpanded !== undefined;
+	const expanded = isControlled ? controlledExpanded : uncontrolledExpanded;
+	const resolvedTurnKey = turnKey ?? block.id;
+
+	const handleOpenChange = (next: boolean) => {
+		if (!isControlled) setUncontrolledExpanded(next);
+		onExpandedChange?.(next);
+		onToggleExpanded?.(resolvedTurnKey, next);
+	};
 
 	const stats = useMemo(() => {
 		if (
@@ -873,7 +931,7 @@ export function WorklogGroupView({
 	return (
 		<Collapsible
 			open={expanded}
-			onOpenChange={setExpanded}
+			onOpenChange={handleOpenChange}
 			className={cx("space-y-1 text-ink", className)}
 			data-worklog-group=""
 			data-worklog-id={block.id}
@@ -936,63 +994,90 @@ export function WorklogGroupView({
 				</span>
 			</CollapsibleTrigger>
 
-			<CollapsiblePanel className="ml-[5px] space-y-1 border-l border-line py-1 pl-3.5" data-worklog-steps="">
-				<div className="space-y-0.5">
-					{block.steps.map((step) => (
-						<WorklogStepRow key={step.id} step={step} isLive={isLive} />
-					))}
-				</div>
-				{(onFork || onNavigateTree) && (
-					<div className="mt-1.5 flex items-center gap-3 border-t border-line/70 px-1.5 pt-1.5 text-[11px] text-subtle">
-						{onFork && (
-							<button
-								type="button"
-								onClick={() => onFork(block.lastEntryId)}
-								className="hover:text-ink"
-								data-worklog-fork={block.lastEntryId}
-							>
-								Fork here
-							</button>
-						)}
-						{onNavigateTree && (
-							<button
-								type="button"
-								onClick={() => onNavigateTree(block.lastEntryId)}
-								className="hover:text-ink"
-								data-worklog-navigate={block.lastEntryId}
-							>
-								Navigate branch
-							</button>
-						)}
+			<CollapsiblePanel className="my-0 py-0" data-worklog-steps="">
+				<div className="ml-[5px] space-y-1 border-l border-line py-1 pl-3.5">
+					<div className="space-y-0.5">
+						{block.steps.map((step) => (
+							<WorklogStepRow
+								key={step.id}
+								step={step}
+								isLive={isLive}
+								defaultThinkingExpanded={defaultThinkingExpanded}
+							/>
+						))}
 					</div>
-				)}
+					{(onFork || onNavigateTree) && (
+						<div className="mt-1.5 flex items-center gap-3 border-t border-line/70 px-1.5 pt-1.5 text-[11px] text-subtle">
+							{onFork && (
+								<button
+									type="button"
+									onClick={() => onFork(block.lastEntryId)}
+									className="hover:text-ink"
+									data-worklog-fork={block.lastEntryId}
+								>
+									Fork here
+								</button>
+							)}
+							{onNavigateTree && (
+								<button
+									type="button"
+									onClick={() => onNavigateTree(block.lastEntryId)}
+									className="hover:text-ink"
+									data-worklog-navigate={block.lastEntryId}
+								>
+									Navigate branch
+								</button>
+							)}
+						</div>
+					)}
+				</div>
 			</CollapsiblePanel>
 		</Collapsible>
 	);
-}
+});
 
-/**
- * Default-folded live streaming thinking row for `AgentThreadView`.
- * Expands/collapses cleanly in 1 click at any time without jumping open while tokens arrive.
- */
-export function StreamingThinkingBlock({
-	thinking,
-	durationMs,
-	tokens,
-	defaultExpanded = false,
-}: {
+export interface StreamingThinkingBlockProps {
 	thinking: string;
 	durationMs?: number;
 	tokens?: number;
 	defaultExpanded?: boolean;
-}) {
-	const [open, setOpen] = useState(defaultExpanded);
+	/** Optional controlled expanded state carried into `WorklogGroupView` upon `entry_appended`. */
+	expanded?: boolean;
+	onExpandedChange?: (expanded: boolean) => void;
+	/** Stable turn key passed back to `onToggleExpanded` to avoid per-item inline closures. */
+	turnKey?: string;
+	onToggleExpanded?: (turnKey: string, expanded: boolean) => void;
+}
+
+/**
+ * Default-folded live streaming thinking row for `AgentThreadView` and `ConversationsView`.
+ * Expands/collapses cleanly in 1 click at any time without jumping open while tokens arrive.
+ */
+export const StreamingThinkingBlock = memo(function StreamingThinkingBlock({
+	thinking,
+	durationMs,
+	tokens,
+	defaultExpanded = false,
+	expanded: controlledExpanded,
+	onExpandedChange,
+	turnKey,
+	onToggleExpanded,
+}: StreamingThinkingBlockProps) {
+	const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultExpanded);
+	const isControlled = controlledExpanded !== undefined;
+	const open = isControlled ? controlledExpanded : uncontrolledOpen;
 	const preview = truncateLine(thinking, 76);
+
+	const handleOpenChange = (next: boolean) => {
+		if (!isControlled) setUncontrolledOpen(next);
+		onExpandedChange?.(next);
+		if (turnKey !== undefined) onToggleExpanded?.(turnKey, next);
+	};
 
 	return (
 		<Collapsible
 			open={open}
-			onOpenChange={setOpen}
+			onOpenChange={handleOpenChange}
 			className="space-y-1"
 			data-thinking-block=""
 			data-thinking-expanded={open ? "true" : "false"}
@@ -1013,17 +1098,19 @@ export function StreamingThinkingBlock({
 					<span>{open ? "Collapse" : "Expand"}</span>
 				</span>
 			</CollapsibleTrigger>
-			<CollapsiblePanel className="ml-[5px] border-l border-line py-1 pl-3.5" data-thinking-body="">
-				<div className="max-h-72 overflow-auto text-[12px] leading-relaxed whitespace-pre-wrap text-muted select-text">{thinking}</div>
+			<CollapsiblePanel className="my-0 py-0" data-thinking-body="">
+				<div className="ml-[5px] border-l border-line py-1 pl-3.5">
+					<div className="max-h-72 overflow-auto text-[12px] leading-relaxed whitespace-pre-wrap text-muted select-text">{thinking}</div>
+				</div>
 			</CollapsiblePanel>
 		</Collapsible>
 	);
-}
+});
 
 /**
  * Default-folded live streaming shell command row for `AgentThreadView`.
  */
-export function StreamingBashBlock({
+export const StreamingBashBlock = memo(function StreamingBashBlock({
 	id,
 	command,
 	stdout,
@@ -1058,15 +1145,17 @@ export function StreamingBashBlock({
 				<span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted">{summary}</span>
 				<span className="ml-auto shrink-0 text-[11px] text-subtle">{open ? "Collapse" : "Expand"}</span>
 			</CollapsibleTrigger>
-			<CollapsiblePanel className="ml-[5px] space-y-2 border-l border-line py-1 pl-3.5" data-bash-body="">
-				{command && <CodeBlock code={command} language="bash" wrap />}
-				{stdout && <OutputBlock text={stdout} />}
-				{stderr && (
-					<pre className="max-h-60 overflow-auto rounded-[4px] border border-red/25 bg-red-soft p-2 font-mono text-[12px] whitespace-pre-wrap text-red">
-						{stderr}
-					</pre>
-				)}
+			<CollapsiblePanel className="my-0 py-0" data-bash-body="">
+				<div className="ml-[5px] space-y-2 border-l border-line py-1 pl-3.5">
+					{command && <CodeBlock code={command} language="bash" wrap />}
+					{stdout && <OutputBlock text={stdout} />}
+					{stderr && (
+						<pre className="max-h-60 overflow-auto rounded-[4px] border border-red/25 bg-red-soft p-2 font-mono text-[12px] whitespace-pre-wrap text-red">
+							{stderr}
+						</pre>
+					)}
+				</div>
 			</CollapsiblePanel>
 		</Collapsible>
 	);
-}
+});

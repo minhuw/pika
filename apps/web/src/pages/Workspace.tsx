@@ -97,7 +97,9 @@ import type { UndoNotice } from "../nodes/chrome/RailDialogs";
 import { WorkspaceTooltips, tip } from "../nodes/chrome/Tooltips";
 import { AgentRail, InboxBadge, railAgents, useInbox, type RailOps } from "../nodes/workspace/AgentRail";
 import { AgentSpawnDialog } from "../nodes/workspace/AgentSpawnDialog";
+import { AgentStreamProvider } from "../nodes/workspace/AgentStreamContext";
 import { AgentOverflowMenu, AgentThreadView } from "../nodes/workspace/AgentThreadView";
+import { DevLatencyHud } from "../nodes/workspace/DevLatencyHud";
 import {
 	BrowserModeSidebar,
 	type BrowserConsoleError,
@@ -3876,10 +3878,12 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				/>
 			)}
 			{notice && <UndoToast key={notice.id} notice={notice} onDone={() => setNotice(null)} />}
+			{import.meta.env.DEV ? <DevLatencyHud /> : null}
 		</>
 	);
 
 	return (
+		<AgentStreamProvider value={client}>
 		<WorkspaceFrame
 			darwinDesktop={darwinDesktop}
 			activityRail={activityRail}
@@ -4231,6 +4235,7 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 				</section>
 			)}
 		</WorkspaceFrame>
+		</AgentStreamProvider>
 	);
 }
 

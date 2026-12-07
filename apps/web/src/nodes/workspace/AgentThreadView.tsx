@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from "react";
 import { Icon } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
+import { StreamingMarkdown } from "../../components/StreamingMarkdown";
 import { BUTTON, Callout, cx, Pill } from "../../components/ui";
 import {
 	DropdownMenu,
@@ -11,7 +12,7 @@ import {
 } from "../../components/ui-shadcn/dropdown-menu";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { classifyImageContent } from "../../lib/safe-image";
-import { agentLabel, homePath, type AgentThreadState } from "../client";
+import { agentLabel, homePath, type AgentThreadState, type StreamingBashState, type StreamingMessageState } from "../client";
 import {
 	sanitize,
 	type AgentAttachEntry,
@@ -29,6 +30,13 @@ import {
 	type StopTaskTarget,
 } from "../contract";
 import type { NodeFiles } from "../files";
+import {
+	AgentStreamTargetProvider,
+	useAgentStream,
+	useAgentStreamSource,
+	useOptionalTargetAgentStream,
+	type AgentStreamSource,
+} from "./AgentStreamContext";
 import { ComposerDock, type ComposerDockProps, type ComposerSubmitPayload, type HarnessChangedFileSummary } from "./ComposerDock";
 import { DescendantInspector } from "./DescendantInspector";
 import { parseCouncils, parseHerderRuns, parseSubagentTree, type DescendantSelection } from "./descendants";
@@ -36,15 +44,19 @@ import { FloatingHighlightsCard, type FloatingHighlightsCardProps, type Floating
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { isServiceTier } from "./hud/types";
 import { isThinkingLevel, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
-import { agentMark, StatusGlyph } from "./status";
+import { agentMark, StatusGlyph, WorkingRing } from "./status";
 import type { SurfaceContextChip } from "./surfaceContext";
+import { useDelayedPending } from "./useDelayedPending";
+import { useLoadMoreScrollAnchor, useStickyScroll } from "./useStickyScroll";
 import {
 	groupTranscriptEntries,
 	hasVisibleTranscriptItems,
+	resolveWorklogTurnKey,
 	StreamingBashBlock,
 	StreamingThinkingBlock,
 	WorklogGroupView,
 	type AssistantProseItem,
+	type TranscriptGroupItem,
 } from "./WorklogGroup";
 
 type ComposerTelemetryProp = ComposerDockProps extends { telemetry?: infer T } ? Exclude<T, undefined> : Record<string, unknown>;
@@ -96,6 +108,8 @@ export interface AgentThreadViewProps {
 	/** Optional active chatroom summaries forwarded to `FloatingHighlightsCard`. */
 	chatrooms?: HighlightsChatroomsProp;
 	onSelectChatroom?: (room: string) => void;
+	/** Optional isolated stream store source (`NodesClient`); falls back to `AgentStreamContext` / `WorkspaceRuntime` / static `thread` props. */
+	streamSource?: AgentStreamSource | null;
 	/** Compact layout for the right-docked `CompanionAgentPane`. */
 	compact?: boolean;
 	/** Hide the internal thread header when embedded in a Workspace tab whose strip renders agent actions. */
@@ -575,16 +589,23 @@ function EntryActionBar({
 	connected,
 	onFork,
 	onNavigateTree,
+	className,
 }: {
 	entryId: string;
 	copyTextValue?: string;
 	connected: boolean;
 	onFork: (entryId: string) => void;
 	onNavigateTree: (targetId: string) => void;
+	className?: string;
 }) {
 	const { copied, copy } = useCopyFeedback();
 	return (
-		<div className="mt-1.5 flex items-center gap-3 opacity-0 transition-opacity group-hover/entry:opacity-100 focus-within:opacity-100">
+		<div
+			className={cx(
+				"mt-1.5 flex items-center gap-3 opacity-0 transition-opacity duration-(--dur-micro) ease-(--ease-standard) group-hover/entry:opacity-100 focus-within:opacity-100 motion-reduce:transition-none",
+				className,
+			)}
+		>
 			{copyTextValue && (
 				<button
 					type="button"
@@ -617,7 +638,106 @@ function EntryActionBar({
 	);
 }
 
-export function AssistantProseView({
+export interface AssistantMessageSurfaceProps {
+	/** Stable identity key (`handoffKeys.get(entryId) ?? entryId` or live `messageId`). */
+	surfaceId: string;
+	/** Persisted session entry ID once settled (undefined while actively streaming). */
+	entryId?: string;
+	text: string;
+	images?: readonly AgentImage[];
+	streaming: boolean;
+	surface?: "agent" | "conversation";
+	connected: boolean;
+	compact?: boolean;
+	onFork?: (entryId: string) => void;
+	onNavigateTree?: (targetId: string) => void;
+}
+
+/**
+ * Shared assistant message surface across live streaming and persisted `SessionEntry` states:
+ * - Keeps identical component type, `StreamingMarkdown` frozen block keys, and DOM element identity
+ *   when `handoffKeys` transfers `messageId -> entryId` on `entry_appended` (0 unmount/flicker).
+ * - Reserves a fixed `20px` footer slot that crossfades (`120ms opacity`) from the working ring to
+ *   `EntryActionBar` with 0px vertical layout jump.
+ */
+export const AssistantMessageSurface = memo(function AssistantMessageSurface({
+	surfaceId,
+	entryId,
+	text,
+	images,
+	streaming,
+	surface = "agent",
+	connected,
+	compact = false,
+	onFork,
+	onNavigateTree,
+}: AssistantMessageSurfaceProps) {
+	return (
+		<div
+			className={cx(
+				"group/entry space-y-2 py-1 font-reading text-ink",
+				compact ? "text-[13.5px] leading-[1.58]" : "text-[15px] leading-[1.68]",
+			)}
+			data-assistant-surface={surfaceId}
+			{...(streaming
+				? surface === "conversation"
+					? { "data-conversation-streaming": surfaceId }
+					: { "data-agent-streaming": surfaceId }
+				: { "data-agent-assistant": "", ...(entryId ? { "data-entry-id": entryId } : {}) })}
+		>
+			{text && <StreamingMarkdown text={text} streaming={streaming} showCursor={streaming} />}
+			{images && images.length > 0 && (
+				<div className="flex flex-wrap gap-2">
+					{images.map((img, index) => {
+						const check = classifyImageContent(img);
+						if (check.kind !== "allowed") return null;
+						return (
+							<img
+								key={`${entryId ?? surfaceId}-img-${index}`}
+								src={check.src}
+								alt=""
+								className="max-h-72 rounded-[6px] border border-line object-contain"
+							/>
+						);
+					})}
+				</div>
+			)}
+			<div
+				className="relative mt-1.5 flex h-[20px] items-center"
+				data-assistant-footer-slot={streaming ? "streaming" : "settled"}
+			>
+				<span
+					aria-hidden={!streaming}
+					className={cx(
+						"inline-flex h-[20px] items-center gap-1.5 text-[11px] leading-none text-subtle transition-opacity duration-(--dur-micro) ease-(--ease-standard) motion-reduce:transition-none",
+						streaming ? "opacity-100" : "pointer-events-none opacity-0",
+					)}
+				>
+					{streaming && (
+						<>
+							<StatusGlyph mark="working" size={11} />
+							<span>Streaming…</span>
+						</>
+					)}
+				</span>
+				{!streaming && entryId && onFork && onNavigateTree && (
+					<div className="absolute inset-0 flex items-center">
+						<EntryActionBar
+							entryId={entryId}
+							copyTextValue={text || undefined}
+							connected={connected}
+							onFork={onFork}
+							onNavigateTree={onNavigateTree}
+							className="mt-0 h-[20px]"
+						/>
+					</div>
+				)}
+			</div>
+		</div>
+	);
+});
+
+export const AssistantProseView = memo(function AssistantProseView({
 	item,
 	connected,
 	compact = false,
@@ -631,43 +751,21 @@ export function AssistantProseView({
 	onNavigateTree: (targetId: string) => void;
 }) {
 	return (
-		<div
-			className={cx(
-				"group/entry space-y-2 py-1 font-reading text-ink",
-				compact ? "text-[13.5px] leading-[1.58]" : "text-[15px] leading-[1.68]",
-			)}
-			data-agent-assistant=""
-			data-entry-id={item.id}
-		>
-			{item.text && <Markdown text={item.text} />}
-			{item.images.length > 0 && (
-				<div className="flex flex-wrap gap-2">
-					{item.images.map((img, index) => {
-						const check = classifyImageContent(img);
-						if (check.kind !== "allowed") return null;
-						return (
-							<img
-								key={`${item.id}-img-${index}`}
-								src={check.src}
-								alt=""
-								className="max-h-72 rounded-[6px] border border-line object-contain"
-							/>
-						);
-					})}
-				</div>
-			)}
-			<EntryActionBar
-				entryId={item.id}
-				copyTextValue={item.text || undefined}
-				connected={connected}
-				onFork={onFork}
-				onNavigateTree={onNavigateTree}
-			/>
-		</div>
+		<AssistantMessageSurface
+			surfaceId={item.id}
+			entryId={item.id}
+			text={item.text}
+			images={item.images}
+			streaming={false}
+			connected={connected}
+			compact={compact}
+			onFork={onFork}
+			onNavigateTree={onNavigateTree}
+		/>
 	);
-}
+});
 
-export function SessionEntryView({
+export const SessionEntryView = memo(function SessionEntryView({
 	entry,
 	loadedContent,
 	loadingEntry,
@@ -686,6 +784,8 @@ export function SessionEntryView({
 	onFork: (entryId: string) => void;
 	onNavigateTree: (targetId: string) => void;
 }) {
+	const showLoadingEntry = useDelayedPending(loadingEntry);
+
 	if (isOversizedStub(entry)) {
 		return (
 			<div className="rounded-[6px] border border-line bg-sidebar/60 p-3 text-[12.5px]" data-oversized-entry={entry.id}>
@@ -698,10 +798,11 @@ export function SessionEntryView({
 							type="button"
 							disabled={!connected || loadingEntry}
 							onClick={() => onReadEntry(entry.id)}
-							className={cx(BUTTON.secondary, "ml-auto h-6 px-2 text-[11.5px]")}
+							className={cx(BUTTON.secondary, "ml-auto inline-flex h-6 items-center gap-1.5 px-2 text-[11.5px]")}
 							data-load-oversized={entry.id}
 						>
-							{loadingEntry ? "Streaming chunks…" : "Load full entry"}
+							{showLoadingEntry && <WorkingRing size={10} />}
+							<span>{showLoadingEntry ? "Streaming chunks…" : "Load full entry"}</span>
 						</button>
 					)}
 				</div>
@@ -760,6 +861,380 @@ export function SessionEntryView({
 	}
 
 	return null;
+});
+
+/** Floating Graphite "Jump to bottom" chip shown when scrolled up away from live output. */
+export function JumpToBottomChip({
+	visible,
+	hasUnread,
+	onClick,
+}: {
+	visible: boolean;
+	hasUnread: boolean;
+	onClick: () => void;
+}) {
+	if (!visible) return null;
+	return (
+		<div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center">
+			<button
+				type="button"
+				onClick={onClick}
+				aria-label="Jump to bottom"
+				data-jump-to-bottom=""
+				data-jump-unread={hasUnread ? "true" : "false"}
+				className="hud-pop pointer-events-auto inline-flex h-[28px] items-center gap-1.5 rounded-[6px] border border-menu-line bg-float px-2.5 text-[12px] font-medium text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))] transition-[background-color,border-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[var(--scale-press)] motion-reduce:transition-none"
+			>
+				{hasUnread && (
+					<span
+						className="size-1.5 shrink-0 rounded-full bg-blue-glyph"
+						data-jump-unread-dot=""
+						aria-hidden="true"
+					/>
+				)}
+				<span>Jump to bottom</span>
+				<svg
+					width="12"
+					height="12"
+					viewBox="0 0 16 16"
+					fill="none"
+					stroke="currentColor"
+					strokeWidth="1.6"
+					strokeLinecap="round"
+					strokeLinejoin="round"
+					aria-hidden="true"
+					className="shrink-0 text-muted"
+				>
+					<path d="M8 3.25v9.5M4.25 9.25 8 13l3.75-3.75" />
+				</svg>
+			</button>
+		</div>
+	);
+}
+
+const EMPTY_HANDOFF_KEYS: ReadonlyMap<string, string> = new Map<string, string>();
+
+export interface AgentLiveStreamRegionProps {
+	streamSource: AgentStreamSource | null;
+	node: string;
+	agentId: string;
+	surface?: "agent" | "conversation";
+	grouped: readonly TranscriptGroupItem[];
+	hasVisibleEntries: boolean;
+	visibleOptimisticPrompts: readonly OptimisticUserPrompt[];
+	loadedEntries?: Readonly<Record<string, string>>;
+	loadingEntries: ReadonlySet<string>;
+	fallbackStreamingMessages: readonly StreamingMessageState[];
+	fallbackBashExecutions: readonly StreamingBashState[];
+	running: boolean;
+	connected: boolean;
+	compact?: boolean;
+	attaching?: boolean;
+	emptyMessage: string;
+	pendingWakingLabel: string;
+	pendingThinkingLabel: string;
+	onReadEntry?: (entryId: string) => void;
+	onFork: (entryId: string) => void;
+	onNavigateTree: (targetId: string) => void;
+	onStreamMutate?: () => void;
+}
+
+/**
+ * Isolated leaf transcript region subscribing directly to `AgentStreamStore` via `useSyncExternalStore`.
+ * - High-frequency `message_update` / `bash_execution_update` ticks re-render ONLY this leaf and the active
+ *   tail block (0 re-renders in `Workspace`, `AgentRail`, `AgentThreadView`, `ComposerDock`, or memoized completed items).
+ * - Renders persisted `grouped` items and live streaming messages in one flat keyed array so `handoffKeys`
+ *   transfers live `AssistantMessageSurface` DOM nodes into persisted entries with 0 unmount/flicker.
+ * - Carries `StreamingThinkingBlock -> WorklogGroupView` disclosure state via controlled `ReadonlySet<string>` state.
+ */
+export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
+	streamSource,
+	node,
+	agentId,
+	surface = "agent",
+	grouped,
+	hasVisibleEntries,
+	visibleOptimisticPrompts,
+	loadedEntries,
+	loadingEntries,
+	fallbackStreamingMessages,
+	fallbackBashExecutions,
+	running,
+	connected,
+	compact = false,
+	attaching = false,
+	emptyMessage,
+	pendingWakingLabel,
+	pendingThinkingLabel,
+	onReadEntry,
+	onFork,
+	onNavigateTree,
+	onStreamMutate,
+}: AgentLiveStreamRegionProps) {
+	const stream = useAgentStream(streamSource, node, agentId);
+	const liveStreamingMessages = stream ? stream.streamingMessages : fallbackStreamingMessages;
+	const liveBashExecutions = stream ? stream.bashExecutions : fallbackBashExecutions;
+	const handoffKeys = stream ? stream.handoffKeys : EMPTY_HANDOFF_KEYS;
+
+	const [expandedWorklogKeys, setExpandedWorklogKeys] = useState<ReadonlySet<string>>(() => new Set());
+	const [expandedLiveThinkingKeys, setExpandedLiveThinkingKeys] = useState<ReadonlySet<string>>(() => new Set());
+
+	const handleToggleWorklogExpanded = useCallback((turnKey: string, next: boolean) => {
+		setExpandedWorklogKeys((prev) => {
+			if (prev.has(turnKey) === next) return prev;
+			const copy = new Set(prev);
+			if (next) copy.add(turnKey);
+			else copy.delete(turnKey);
+			return copy;
+		});
+	}, []);
+
+	const handleToggleLiveThinking = useCallback((turnKey: string, next: boolean) => {
+		setExpandedWorklogKeys((prev) => {
+			if (prev.has(turnKey) === next) return prev;
+			const copy = new Set(prev);
+			if (next) copy.add(turnKey);
+			else copy.delete(turnKey);
+			return copy;
+		});
+		setExpandedLiveThinkingKeys((prev) => {
+			if (prev.has(turnKey) === next) return prev;
+			const copy = new Set(prev);
+			if (next) copy.add(turnKey);
+			else copy.delete(turnKey);
+			return copy;
+		});
+	}, []);
+
+	const notifyStreamMutate = useEffectEvent(() => {
+		onStreamMutate?.();
+	});
+
+	useEffect(() => {
+		if (liveStreamingMessages.length > 0 || liveBashExecutions.length > 0) {
+			notifyStreamMutate();
+		}
+	}, [liveBashExecutions, liveStreamingMessages]);
+
+	const isEmpty =
+		!hasVisibleEntries &&
+		visibleOptimisticPrompts.length === 0 &&
+		liveStreamingMessages.length === 0 &&
+		liveBashExecutions.length === 0;
+	const showAttaching = useDelayedPending(attaching && isEmpty);
+
+	const nodes: ReactNode[] = [];
+
+	if (isEmpty) {
+		if (attaching) {
+			if (showAttaching) {
+				nodes.push(
+					<div
+						key="__attaching__"
+						className="flex items-center justify-center gap-2 py-8 text-[12.5px] text-subtle"
+						data-agent-attaching=""
+					>
+						<WorkingRing size={12} />
+						<span>Loading thread…</span>
+					</div>,
+				);
+			}
+		} else {
+			nodes.push(
+				<p
+					key="__empty__"
+					className={cx("text-center text-[13px] text-subtle", surface === "conversation" ? "py-10" : "py-6")}
+					{...(surface === "conversation" ? { "data-conversation-empty": "" } : { "data-agent-empty": "" })}
+				>
+					{emptyMessage}
+				</p>,
+			);
+		}
+	}
+
+	const lastGroupIndex = grouped.length - 1;
+	for (let index = 0; index < grouped.length; index++) {
+		const item = grouped[index]!;
+		const isLastGroup = index === lastGroupIndex;
+		if (item.kind === "worklog") {
+			const turnKey = resolveWorklogTurnKey(item, handoffKeys);
+			nodes.push(
+				<WorklogGroupView
+					key={item.id}
+					block={item}
+					isLive={running && isLastGroup}
+					expanded={expandedWorklogKeys.has(turnKey)}
+					turnKey={turnKey}
+					onToggleExpanded={handleToggleWorklogExpanded}
+					defaultThinkingExpanded={expandedLiveThinkingKeys.has(turnKey)}
+					{...(connected ? { onFork, onNavigateTree } : {})}
+				/>,
+			);
+		} else if (item.kind === "assistant") {
+			const surfaceKey = handoffKeys.get(item.id) ?? item.id;
+			nodes.push(
+				<AssistantMessageSurface
+					key={surfaceKey}
+					surfaceId={surfaceKey}
+					entryId={item.id}
+					text={item.text}
+					images={item.images}
+					streaming={false}
+					surface={surface}
+					connected={connected}
+					compact={compact}
+					onFork={onFork}
+					onNavigateTree={onNavigateTree}
+				/>,
+			);
+		} else {
+			const entryKey = handoffKeys.get(item.entry.id) ?? item.entry.id;
+			nodes.push(
+				<SessionEntryView
+					key={entryKey}
+					entry={item.entry}
+					loadedContent={loadedEntries?.[item.entry.id]}
+					loadingEntry={loadingEntries.has(item.entry.id)}
+					connected={connected}
+					compact={compact}
+					{...(onReadEntry ? { onReadEntry } : {})}
+					onFork={onFork}
+					onNavigateTree={onNavigateTree}
+				/>,
+			);
+		}
+	}
+
+	for (const prompt of visibleOptimisticPrompts) {
+		nodes.push(
+			<div
+				key={prompt.id}
+				className={cx(
+					"pika-bubble-morph ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 font-reading text-ink",
+					compact ? "text-[13.5px] leading-[1.55]" : "text-[15px] leading-[1.6]",
+				)}
+				data-agent-user-prompt=""
+				{...(surface === "conversation"
+					? { "data-conversation-optimistic-prompt": prompt.id }
+					: { "data-agent-optimistic-prompt": prompt.id })}
+			>
+				<p className="whitespace-pre-wrap">{prompt.text}</p>
+				{prompt.imageCount > 0 && <p className="mt-1 text-[12px] text-muted">{prompt.imageCount} attached image(s)</p>}
+			</div>,
+		);
+	}
+
+	if (visibleOptimisticPrompts.length > 0 && liveStreamingMessages.length === 0 && liveBashExecutions.length === 0) {
+		nodes.push(
+			<div
+				key="__pending-status__"
+				className="row-in inline-flex items-center gap-2 py-1 text-[12.5px] text-subtle"
+				{...(surface === "conversation"
+					? { "data-conversation-pending-status": "" }
+					: { "data-agent-pending-status": "" })}
+			>
+				<StatusGlyph mark="working" size={11} />
+				<span>{visibleOptimisticPrompts.some((p) => p.waking) ? pendingWakingLabel : pendingThinkingLabel}</span>
+			</div>,
+		);
+	}
+
+	for (const msg of liveStreamingMessages) {
+		if (msg.thinking) {
+			nodes.push(
+				<StreamingThinkingBlock
+					key={`thinking:${msg.messageId}`}
+					thinking={msg.thinking}
+					expanded={expandedWorklogKeys.has(msg.messageId)}
+					turnKey={msg.messageId}
+					onToggleExpanded={handleToggleLiveThinking}
+				/>,
+			);
+		}
+		nodes.push(
+			<AssistantMessageSurface
+				key={msg.messageId}
+				surfaceId={msg.messageId}
+				text={msg.text}
+				streaming={true}
+				surface={surface}
+				connected={connected}
+				compact={compact}
+			/>,
+		);
+	}
+
+	for (const bash of liveBashExecutions) {
+		nodes.push(
+			<StreamingBashBlock
+				key={`bash:${bash.id}`}
+				id={bash.id}
+				command={bash.command}
+				stdout={bash.stdout}
+				stderr={bash.stderr}
+			/>,
+		);
+	}
+
+	return <>{nodes}</>;
+});
+
+function LiveDescendantInspector({
+	selection,
+	fallbackSubagents,
+	fallbackHerderRuns,
+	fallbackCouncils,
+	connected,
+	onClose,
+	onStopTask,
+}: {
+	selection: DescendantSelection;
+	fallbackSubagents?: Record<string, unknown>;
+	fallbackHerderRuns?: Readonly<Record<string, Record<string, unknown>>>;
+	fallbackCouncils?: Readonly<Record<string, Record<string, unknown>>>;
+	connected: boolean;
+	onClose: () => void;
+	onStopTask?: (target: StopTaskTarget) => Promise<AgentStopTaskResult>;
+}) {
+	const stream = useOptionalTargetAgentStream();
+	const subagentsTelemetry = stream?.subagentsTelemetry ?? fallbackSubagents;
+	const herderRuns = stream && Object.keys(stream.herderRuns).length > 0 ? stream.herderRuns : fallbackHerderRuns;
+	const councils = stream?.councils ?? fallbackCouncils;
+
+	const liveSelection = useMemo<DescendantSelection>(() => {
+		switch (selection.kind) {
+			case "subagent": {
+				const found = parseSubagentTree(subagentsTelemetry).nodes.find((n) => n.subagentId === selection.node.subagentId);
+				return found ? { kind: "subagent", node: found } : selection;
+			}
+			case "herder_run": {
+				const found = parseHerderRuns(herderRuns).find((r) => r.runId === selection.run.runId);
+				return found ? { kind: "herder_run", run: found } : selection;
+			}
+			case "herder_step": {
+				const foundRun = parseHerderRuns(herderRuns).find((r) => r.runId === selection.run.runId);
+				const foundStep = foundRun?.steps.find((s) => s.stepId === selection.step.stepId);
+				return foundRun && foundStep ? { kind: "herder_step", run: foundRun, step: foundStep } : selection;
+			}
+			case "council": {
+				const found = parseCouncils(councils).find((c) => c.councilId === selection.council.councilId);
+				return found ? { kind: "council", council: found } : selection;
+			}
+			case "council_advisor": {
+				const foundCouncil = parseCouncils(councils).find((c) => c.councilId === selection.council.councilId);
+				const foundAdvisor = foundCouncil?.advisors.find((a) => a.advisorId === selection.advisor.advisorId);
+				return foundCouncil && foundAdvisor ? { kind: "council_advisor", council: foundCouncil, advisor: foundAdvisor } : selection;
+			}
+		}
+	}, [councils, herderRuns, selection, subagentsTelemetry]);
+
+	return (
+		<DescendantInspector
+			selection={liveSelection}
+			connected={connected}
+			onClose={onClose}
+			{...(onStopTask ? { onStopTask } : {})}
+		/>
+	);
 }
 
 function MoreDotsGlyph() {
@@ -1021,20 +1496,20 @@ export function AgentThreadView({
 	onChangeServiceTier,
 	chatrooms,
 	onSelectChatroom,
+	streamSource,
 	compact = false,
 	hideHeader = false,
 }: AgentThreadViewProps) {
 	const hudCtx = useHudTelemetry();
+	const resolvedStreamSource = useAgentStreamSource(streamSource);
 	const agentId = agent?.agentId;
 	const agentCwd = agent?.cwd;
-	const onAttachRef = useRef(onAttach);
-	onAttachRef.current = onAttach;
-	const onDetachRef = useRef(onDetach);
-	onDetachRef.current = onDetach;
+	const attachAgent = useEffectEvent((_targetNode: string, id: string) => onAttach(id));
+	const detachAgent = useEffectEvent((_targetNode: string, id: string) => onDetach(id));
 	useEffect(() => {
 		if (!connected || !agentId) return;
-		onAttachRef.current(agentId);
-		return () => onDetachRef.current(agentId);
+		attachAgent(node, agentId);
+		return () => detachAgent(node, agentId);
 	}, [agentId, connected, node]);
 
 	const [sending, setSending] = useState(false);
@@ -1049,6 +1524,7 @@ export function AgentThreadView({
 	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(true);
 	const [inspectedDescendant, setInspectedDescendant] = useState<DescendantSelection | null>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
+	const contentRef = useRef<HTMLDivElement>(null);
 	const prevAgentIdRef = useRef(agentId);
 	const configSeqRef = useRef(0);
 
@@ -1065,42 +1541,10 @@ export function AgentThreadView({
 		}
 	}, [agentId]);
 
-	// Keep the read-only DescendantInspector synchronized with fresh live telemetry while open.
-	const liveInspectedDescendant = useMemo<DescendantSelection | null>(() => {
-		if (!inspectedDescendant) return null;
-		switch (inspectedDescendant.kind) {
-			case "subagent": {
-				const found = parseSubagentTree(thread?.subagentsTelemetry).nodes.find(
-					(n) => n.subagentId === inspectedDescendant.node.subagentId,
-				);
-				return found ? { kind: "subagent", node: found } : inspectedDescendant;
-			}
-			case "herder_run": {
-				const found = parseHerderRuns(thread?.herderRuns).find((r) => r.runId === inspectedDescendant.run.runId);
-				return found ? { kind: "herder_run", run: found } : inspectedDescendant;
-			}
-			case "herder_step": {
-				const foundRun = parseHerderRuns(thread?.herderRuns).find((r) => r.runId === inspectedDescendant.run.runId);
-				const foundStep = foundRun?.steps.find((s) => s.stepId === inspectedDescendant.step.stepId);
-				return foundRun && foundStep ? { kind: "herder_step", run: foundRun, step: foundStep } : inspectedDescendant;
-			}
-			case "council": {
-				const found = parseCouncils(thread?.councils).find((c) => c.councilId === inspectedDescendant.council.councilId);
-				return found ? { kind: "council", council: found } : inspectedDescendant;
-			}
-			case "council_advisor": {
-				const foundCouncil = parseCouncils(thread?.councils).find(
-					(c) => c.councilId === inspectedDescendant.council.councilId,
-				);
-				const foundAdvisor = foundCouncil?.advisors.find(
-					(a) => a.advisorId === inspectedDescendant.advisor.advisorId,
-				);
-				return foundCouncil && foundAdvisor
-					? { kind: "council_advisor", council: foundCouncil, advisor: foundAdvisor }
-					: inspectedDescendant;
-			}
-		}
-	}, [inspectedDescendant, thread?.subagentsTelemetry, thread?.herderRuns, thread?.councils]);
+	const streamTarget = useMemo(
+		() => (resolvedStreamSource && agentId ? { source: resolvedStreamSource, node, agentId } : null),
+		[agentId, node, resolvedStreamSource],
+	);
 
 	const modeLabel = useMemo(() => {
 		const modes = (agent?.sessionModes ?? []).map((mode) => mode.trim().toLowerCase()).filter(Boolean);
@@ -1126,8 +1570,8 @@ export function AgentThreadView({
 	}, [agentCwd, connected, filePaths, files]);
 
 	const entries = thread?.entries ?? [];
-	const streamingMessages = thread?.streamingMessages ?? [];
-	const bashExecutions = thread?.bashExecutions ?? [];
+	const fallbackStreamingMessages = thread?.streamingMessages ?? [];
+	const fallbackBashExecutions = thread?.bashExecutions ?? [];
 	const notices = thread?.notices ?? [];
 	const pendingRequests = useMemo(() => agent?.pendingRequests ?? [], [agent?.pendingRequests]);
 	const grouped = useMemo(() => groupTranscriptEntries(entries), [entries]);
@@ -1144,10 +1588,86 @@ export function AgentThreadView({
 		}
 	}, [optimisticPrompts.length, visibleOptimisticPrompts]);
 
+	const showLoadingMore = useDelayedPending(loadingMore);
+	useLoadMoreScrollAnchor(scrollRef, entries[0]?.id ?? null, entries.length);
+	const { isDetached, hasUnread, scrollToBottom, onContentMutate } = useStickyScroll({
+		scrollRef,
+		contentRef,
+		threadKey: agentId ? `${node}:${agentId}` : null,
+		enabled: Boolean(agentId),
+	});
+
+	const prevTranscriptCountRef = useRef<number>(0);
 	useEffect(() => {
-		const el = scrollRef.current;
-		if (el) el.scrollTop = el.scrollHeight;
-	}, [grouped.length, visibleOptimisticPrompts.length, streamingMessages.length, bashExecutions.length, pendingRequests.length]);
+		const nextCount = grouped.length + visibleOptimisticPrompts.length + pendingRequests.length;
+		if (nextCount > prevTranscriptCountRef.current) {
+			onContentMutate();
+		}
+		prevTranscriptCountRef.current = nextCount;
+	}, [grouped.length, onContentMutate, pendingRequests.length, visibleOptimisticPrompts.length]);
+
+	const runCmd = useCallback(
+		async (command: AgentCommand) => {
+			if (!agentId) return;
+			setCommandError(undefined);
+			try {
+				await onCommand(agentId, command);
+			} catch (failure) {
+				setCommandError(failure instanceof Error ? failure.message : String(failure));
+			}
+		},
+		[agentId, onCommand],
+	);
+
+	const handleForkEntry = useCallback(
+		(entryId: string) => {
+			void runCmd({ type: "fork", entryId });
+		},
+		[runCmd],
+	);
+
+	const handleNavigateTreeEntry = useCallback(
+		(targetId: string) => {
+			void runCmd({ type: "navigate_tree", targetId });
+		},
+		[runCmd],
+	);
+
+	const handleReadEntry = useCallback(
+		async (entryId: string) => {
+			if (!agentId || !onReadEntry) return;
+			let alreadyLoading = false;
+			setLoadingEntries((prev) => {
+				if (prev.has(entryId)) {
+					alreadyLoading = true;
+					return prev;
+				}
+				return new Set(prev).add(entryId);
+			});
+			if (alreadyLoading) return;
+			try {
+				await onReadEntry(agentId, entryId);
+			} catch (failure) {
+				setCommandError(failure instanceof Error ? failure.message : String(failure));
+			} finally {
+				setLoadingEntries((prev) => {
+					const next = new Set(prev);
+					next.delete(entryId);
+					return next;
+				});
+			}
+		},
+		[agentId, onReadEntry],
+	);
+
+	const handleReadEntryAction = useMemo(
+		() => (onReadEntry ? (id: string) => void handleReadEntry(id) : undefined),
+		[handleReadEntry, onReadEntry],
+	);
+
+	const handleStreamMutate = useCallback(() => {
+		onContentMutate();
+	}, [onContentMutate]);
 
 	if (!agent) {
 		return (
@@ -1160,6 +1680,7 @@ export function AgentThreadView({
 	const runState = thread?.runState ?? agent.runState;
 	const running = runState === "running" || runState === "waiting_approval" || runState === "queued";
 	const interrupted = runState === "interrupted" || Boolean(thread?.hostExit);
+	const attaching = connected && thread === undefined && runState !== "hibernated";
 	const activePendingModel = pendingModel && pendingModel.agentId === agent.agentId ? pendingModel : null;
 	const activePendingThinking = pendingThinking && pendingThinking.agentId === agent.agentId ? pendingThinking : null;
 	const displayProvider = activePendingModel ? activePendingModel.provider : agent.provider;
@@ -1170,15 +1691,6 @@ export function AgentThreadView({
 			? agent.thinking
 			: undefined;
 	const resolvedFilePaths = filePaths ?? (loadedFiles?.cwd === agent.cwd ? loadedFiles.paths : []);
-
-	const runCmd = async (command: AgentCommand) => {
-		setCommandError(undefined);
-		try {
-			await onCommand(agent.agentId, command);
-		} catch (failure) {
-			setCommandError(failure instanceof Error ? failure.message : String(failure));
-		}
-	};
 
 	const handleSelectModel = (nextProvider: string, nextModelId: string) => {
 		const targetAgentId = agent.agentId;
@@ -1224,6 +1736,7 @@ export function AgentThreadView({
 					settled: false,
 				},
 			]);
+			onContentMutate({ forcePin: true });
 		}
 		setSending(true);
 		setCommandError(undefined);
@@ -1253,22 +1766,6 @@ export function AgentThreadView({
 			setCommandError(failure instanceof Error ? failure.message : String(failure));
 		} finally {
 			setLoadingMore(false);
-		}
-	};
-
-	const handleReadEntry = async (entryId: string) => {
-		if (!onReadEntry || loadingEntries.has(entryId)) return;
-		setLoadingEntries((prev) => new Set(prev).add(entryId));
-		try {
-			await onReadEntry(agent.agentId, entryId);
-		} catch (failure) {
-			setCommandError(failure instanceof Error ? failure.message : String(failure));
-		} finally {
-			setLoadingEntries((prev) => {
-				const next = new Set(prev);
-				next.delete(entryId);
-				return next;
-			});
 		}
 	};
 
@@ -1329,6 +1826,7 @@ export function AgentThreadView({
 	} as unknown as Partial<FloatingHighlightsCardProps>;
 
 	return (
+		<AgentStreamTargetProvider value={streamTarget}>
 		<div
 			className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--ws-inset,var(--color-page))] text-ink"
 			data-agent-thread={agent.agentId}
@@ -1457,145 +1955,84 @@ export function AgentThreadView({
 						className={cx(
 							"min-h-0 flex-1 overflow-y-auto select-text",
 							compact ? "px-3 py-3" : "px-5 py-5",
-							!compact && effectiveHighlightsOpen && !liveInspectedDescendant && "lg:pr-[276px] 2xl:pr-5",
+							!compact && effectiveHighlightsOpen && !inspectedDescendant && "lg:pr-[276px] 2xl:pr-5",
 						)}
 						data-agent-stream=""
 					>
-					<div className={cx("mx-auto flex w-full flex-col", compact ? "gap-3" : "max-w-[780px] gap-5")}>
-					{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
-						<div className="flex justify-center">
-							<button
-								type="button"
-								disabled={!connected || loadingMore}
-								onClick={() => void handleLoadMore()}
-								className={cx(BUTTON.secondary, "h-7 px-3 text-[12px]")}
-								data-agent-load-more=""
-							>
-								{loadingMore ? "Loading earlier entries…" : "Load earlier entries"}
-							</button>
-						</div>
-					)}
+						<div ref={contentRef} className={cx("mx-auto flex w-full flex-col", compact ? "gap-3" : "max-w-[780px] gap-5")}>
+							{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
+								<div className="flex justify-center">
+									<button
+										type="button"
+										disabled={!connected || loadingMore}
+										onClick={() => void handleLoadMore()}
+										className={cx(BUTTON.secondary, "inline-flex h-7 items-center gap-1.5 px-3 text-[12px]")}
+										data-agent-load-more=""
+									>
+										{showLoadingMore && <WorkingRing size={11} />}
+										<span>{showLoadingMore ? "Loading earlier entries…" : "Load earlier entries"}</span>
+									</button>
+								</div>
+							)}
 
-					{!hasVisibleEntries && visibleOptimisticPrompts.length === 0 && streamingMessages.length === 0 && bashExecutions.length === 0 && (
-						<p className="py-6 text-center text-[13px] text-subtle" data-agent-empty="">
-							{runState === "hibernated"
-								? "This session is hibernated at 0 MB RAM. Send a prompt below to wake it."
-								: "Send a prompt below to start working with this agent."}
-						</p>
-					)}
-
-					{grouped.map((item, index) => {
-						const isLastGroup = index === grouped.length - 1;
-						if (item.kind === "worklog") {
-							return (
-								<WorklogGroupView
-									key={item.id}
-									block={item}
-									isLive={running && isLastGroup}
-									{...(connected
-										? {
-												onFork: (entryId) => void runCmd({ type: "fork", entryId }),
-												onNavigateTree: (targetId) => void runCmd({ type: "navigate_tree", targetId }),
-											}
-										: {})}
-								/>
-							);
-						}
-						if (item.kind === "assistant") {
-							return (
-								<AssistantProseView
-									key={item.id}
-									item={item}
-									connected={connected}
-									compact={compact}
-									onFork={(entryId) => void runCmd({ type: "fork", entryId })}
-									onNavigateTree={(targetId) => void runCmd({ type: "navigate_tree", targetId })}
-								/>
-							);
-						}
-						return (
-							<SessionEntryView
-								key={item.entry.id}
-								entry={item.entry}
-								loadedContent={thread?.loadedEntries[item.entry.id]}
-								loadingEntry={loadingEntries.has(item.entry.id)}
+							<AgentLiveStreamRegion
+								key={`${node}:${agent.agentId}`}
+								streamSource={resolvedStreamSource}
+								node={node}
+								agentId={agent.agentId}
+								surface="agent"
+								grouped={grouped}
+								hasVisibleEntries={hasVisibleEntries}
+								visibleOptimisticPrompts={visibleOptimisticPrompts}
+								loadedEntries={thread?.loadedEntries}
+								loadingEntries={loadingEntries}
+								fallbackStreamingMessages={fallbackStreamingMessages}
+								fallbackBashExecutions={fallbackBashExecutions}
+								running={running}
 								connected={connected}
 								compact={compact}
-								{...(onReadEntry ? { onReadEntry: (id) => void handleReadEntry(id) } : {})}
-								onFork={(entryId) => void runCmd({ type: "fork", entryId })}
-								onNavigateTree={(targetId) => void runCmd({ type: "navigate_tree", targetId })}
+								attaching={attaching}
+								emptyMessage={
+									runState === "hibernated"
+										? "This session is hibernated at 0 MB RAM. Send a prompt below to wake it."
+										: "Send a prompt below to start working with this agent."
+								}
+								pendingWakingLabel="Waking agent…"
+								pendingThinkingLabel="Thinking…"
+								{...(handleReadEntryAction ? { onReadEntry: handleReadEntryAction } : {})}
+								onFork={handleForkEntry}
+								onNavigateTree={handleNavigateTreeEntry}
+								onStreamMutate={handleStreamMutate}
 							/>
-						);
-					})}
 
-					{visibleOptimisticPrompts.map((prompt) => (
-						<div
-							key={prompt.id}
-							className={cx(
-								"row-in ml-auto max-w-[85%] rounded-[16px] bg-[var(--ws-subtle,var(--color-soft))] px-4 py-2.5 font-reading text-ink",
-								compact ? "text-[13.5px] leading-[1.55]" : "text-[15px] leading-[1.6]",
-							)}
-							data-agent-user-prompt=""
-							data-agent-optimistic-prompt={prompt.id}
-						>
-							<p className="whitespace-pre-wrap">{prompt.text}</p>
-							{prompt.imageCount > 0 && <p className="mt-1 text-[12px] text-muted">{prompt.imageCount} attached image(s)</p>}
-						</div>
-					))}
-
-					{visibleOptimisticPrompts.length > 0 && streamingMessages.length === 0 && bashExecutions.length === 0 && (
-						<div
-							className="row-in inline-flex items-center gap-2 py-1 text-[12.5px] text-subtle"
-							data-agent-pending-status=""
-						>
-							<StatusGlyph mark="working" size={11} />
-							<span>{visibleOptimisticPrompts.some((p) => p.waking) ? "Waking agent…" : "Thinking…"}</span>
-						</div>
-					)}
-
-					{streamingMessages.map((msg) => (
-						<div
-							key={msg.messageId}
-							className={cx("space-y-2 py-1 font-reading text-ink", compact ? "text-[13.5px] leading-[1.58]" : "text-[15px] leading-[1.68]")}
-							data-agent-streaming={msg.messageId}
-						>
-							{msg.thinking && <StreamingThinkingBlock thinking={msg.thinking} />}
-							{msg.text && <Markdown text={msg.text} />}
-							<span className="inline-flex items-center gap-1.5 text-[11px] text-subtle">
-								<StatusGlyph mark="working" size={11} />
-								Streaming…
-							</span>
-						</div>
-					))}
-
-					{bashExecutions.map((bash) => (
-						<StreamingBashBlock key={bash.id} id={bash.id} command={bash.command} stdout={bash.stdout} stderr={bash.stderr} />
-					))}
-
-					{notices.map((n) => (
-						<Callout key={n.id} tone={n.tone === "error" ? "red" : undefined} title={n.title}>
-							{n.message}
-						</Callout>
-					))}
-
-					{pendingRequests.length > 0 && (
-						<div className="space-y-2" data-agent-approvals="">
-							{pendingRequests.map((request) => (
-								<ApprovalCard
-									key={`${agent.agentId}:${request.id}`}
-									agentId={agent.agentId}
-									request={request}
-									onRespond={(requestId, response) => onRespond(agent.agentId, requestId, response)}
-								/>
+							{notices.map((n) => (
+								<Callout key={n.id} tone={n.tone === "error" ? "red" : undefined} title={n.title}>
+									{n.message}
+								</Callout>
 							))}
+
+							{pendingRequests.length > 0 && (
+								<div className="space-y-2" data-agent-approvals="">
+									{pendingRequests.map((request) => (
+										<ApprovalCard
+											key={`${agent.agentId}:${request.id}`}
+											agentId={agent.agentId}
+											request={request}
+											onRespond={(requestId, response) => onRespond(agent.agentId, requestId, response)}
+										/>
+									))}
+								</div>
+							)}
 						</div>
-					)}
 					</div>
+					<JumpToBottomChip visible={isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} />
 				</div>
-				</div>
-				{liveInspectedDescendant && (
-					<DescendantInspector
-						selection={liveInspectedDescendant}
+				{inspectedDescendant && (
+					<LiveDescendantInspector
+						selection={inspectedDescendant}
+						fallbackSubagents={thread?.subagentsTelemetry}
+						fallbackHerderRuns={thread?.herderRuns}
+						fallbackCouncils={thread?.councils}
 						connected={connected}
 						onClose={() => setInspectedDescendant(null)}
 						{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
@@ -1645,5 +2082,6 @@ export function AgentThreadView({
 				/>
 			</div>
 		</div>
+		</AgentStreamTargetProvider>
 	);
 }

@@ -38,6 +38,7 @@ import { DesktopTab } from "../panes/DesktopTab";
 import { TerminalSplitView } from "../panes/TerminalSplitView";
 import { TerminalSlotsContext, type TerminalCommand, type TerminalSlots } from "../panes/slot-contract";
 import type { PaneDirection, PaneTree } from "../panes/pane-tree";
+import { AgentStreamProvider, type AgentStreamSource } from "./AgentStreamContext";
 import { AgentOverflowMenu, AgentThreadView } from "./AgentThreadView";
 import type { HarnessChangedFileSummary } from "./ComposerDock";
 import { ReviewCommentsCard } from "./DiffReviewControls";
@@ -128,6 +129,8 @@ export interface WorkspaceViewProps {
 	agentThreads?: ReadonlyMap<string, AgentThreadState>;
 	agentConnected?: boolean;
 	agentActions?: AgentThreadActions;
+	/** Optional isolated stream store source (`NodesClient`); falls back to enclosing `AgentStreamProvider` / `WorkspaceRuntime`. */
+	streamSource?: AgentStreamSource | null;
 	editors: EditorStore;
 	editorSnapshot: EditorSnapshot;
 	/** Every editor key open on the node, for Monaco's models. */
@@ -202,7 +205,7 @@ interface Menu {
 export function WorkspaceView(props: WorkspaceViewProps) {
 	const { ws, actions } = props;
 	const root = useRef<HTMLDivElement>(null);
-	const groupElements = useRef(new Map<string, HTMLElement>()).current;
+	const [groupElements] = useState(() => new Map<string, HTMLElement>());
 	const [dragging, setDragging] = useState<string>();
 	const [target, setTarget] = useState<DragTarget>();
 	const start = useRef<{ x: number; y: number } | null>(null);
@@ -279,7 +282,7 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 
 	const draggedTab = dragging ? ws.tabs[dragging] : undefined;
 
-	return (
+	const content = (
 		<TerminalSlotsContext.Provider value={props.slots}>
 			<DndContext sensors={sensors} onDragStart={onDragStart} onDragMove={onDragMove} onDragEnd={onDragEnd} onDragCancel={onDragCancel}>
 				<div ref={root} className="relative flex min-h-0 min-w-0 flex-1" data-workspace="">
@@ -312,6 +315,12 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 			</DndContext>
 			{tabMenu.menu}
 		</TerminalSlotsContext.Provider>
+	);
+
+	return props.streamSource !== undefined ? (
+		<AgentStreamProvider value={props.streamSource}>{content}</AgentStreamProvider>
+	) : (
+		content
 	);
 }
 
@@ -631,6 +640,7 @@ function AgentTabBody({
 					{...(view.agentActions?.deleteSession ? { onDelete: view.agentActions.deleteSession } : {})}
 					{...(view.agentActions?.openBrowser ? { onOpenBrowser: view.agentActions.openBrowser } : {})}
 					{...(view.agentActions?.openShell ? { onOpenShell: view.agentActions.openShell } : {})}
+					{...(view.streamSource !== undefined ? { streamSource: view.streamSource } : {})}
 					hideHeader
 				/>
 			</HudTelemetryContext.Provider>

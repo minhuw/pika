@@ -27,6 +27,7 @@ import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
 import { classifyImageContent } from "../../lib/safe-image";
 import { LIMITS, sanitize, type AgentImage, type AgentThinkingLevel } from "../contract";
 import { rankPaths } from "../fuzzy";
+import { useOptionalTargetAgentStream } from "./AgentStreamContext";
 import { HudBezel } from "./hud/HudBezel";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { matchCatalogEntry, useModelCatalog } from "./hud/modelCatalogClient";
@@ -51,6 +52,35 @@ import {
 	type SurfaceContextChipKind,
 } from "./surfaceContext";
 import { cycleThinkingLevel, THINKING_EFFORT_OPTIONS } from "./ThinkingEffortPicker";
+import { useDelayedPending } from "./useDelayedPending";
+
+function supportsCssFieldSizing(): boolean {
+	return typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
+}
+
+function LiveWaterfallPopover({
+	fallbackTelemetry,
+	onClose,
+}: {
+	fallbackTelemetry?: AgentTelemetrySnapshot;
+	onClose: () => void;
+}) {
+	const stream = useOptionalTargetAgentStream();
+	const telemetry = stream?.telemetry ?? fallbackTelemetry;
+	return <WaterfallPopover turns={telemetry?.turns} onClose={onClose} />;
+}
+
+function LiveToolStatsPopover({
+	fallbackTelemetry,
+	onClose,
+}: {
+	fallbackTelemetry?: AgentTelemetrySnapshot;
+	onClose: () => void;
+}) {
+	const stream = useOptionalTargetAgentStream();
+	const telemetry = stream?.telemetry ?? fallbackTelemetry;
+	return <ToolStatsPopover toolStats={telemetry?.toolStats} turns={telemetry?.turns} onClose={onClose} />;
+}
 
 export type { HarnessModelOption, HarnessModelProvider } from "./modelPreferences";
 export type { AgentTelemetrySnapshot, ServiceTier } from "./hud/types";
@@ -589,6 +619,8 @@ export function ComposerDock({
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
 	const composerBoxRef = useRef<HTMLDivElement>(null);
 	const dockWrapRef = useRef<HTMLDivElement>(null);
+	const lastMeasuredDraftRef = useRef<string>("");
+	const lastMeasuredHeightRef = useRef<string>("");
 
 	useEffect(() => {
 		const el = dockWrapRef.current;
@@ -693,12 +725,36 @@ export function ComposerDock({
 		onImagesChange?.(resolved);
 	};
 
-	// Auto-grow textarea height smoothly up to `max-h-48` (192px).
+	// Auto-grow textarea height smoothly up to `max-h-48` (192px) without forced layout reflow on empty/unchanged drafts.
 	useEffect(() => {
 		const el = textareaRef.current;
-		if (!el) return;
-		el.style.height = "auto";
-		el.style.height = draft.length > 0 ? `${Math.min(el.scrollHeight, MAX_TEXTAREA_HEIGHT_PX)}px` : "";
+		if (!el || supportsCssFieldSizing()) return;
+		if (draft.length === 0) {
+			lastMeasuredDraftRef.current = "";
+			if (lastMeasuredHeightRef.current !== "" || el.style.height !== "") {
+				el.style.height = "";
+				lastMeasuredHeightRef.current = "";
+			}
+			return;
+		}
+		if (lastMeasuredDraftRef.current === draft) return;
+		lastMeasuredDraftRef.current = draft;
+
+		const measure = () => {
+			el.style.height = "auto";
+			const nextHeight = `${Math.min(el.scrollHeight, MAX_TEXTAREA_HEIGHT_PX)}px`;
+			if (nextHeight !== lastMeasuredHeightRef.current || el.style.height !== nextHeight) {
+				el.style.height = nextHeight;
+				lastMeasuredHeightRef.current = nextHeight;
+			}
+		};
+
+		if (typeof requestAnimationFrame !== "function") {
+			measure();
+			return;
+		}
+		const rafId = requestAnimationFrame(measure);
+		return () => cancelAnimationFrame(rafId);
 	}, [draft]);
 
 	useEffect(() => {
@@ -987,6 +1043,7 @@ export function ComposerDock({
 				: "Ask anything, @ to mention files, / for commands…");
 
 	const reasoningUnsupported = activeModelMeta?.reasoning === false;
+	const showSwitchingHairline = useDelayedPending(Boolean(switchingModel), { showDelayMs: 350, minHoldMs: 300 });
 	const effortOptions = useMemo(
 		() => [
 			...THINKING_EFFORT_OPTIONS,
@@ -1014,14 +1071,10 @@ export function ComposerDock({
 
 			{/* Mutually-exclusive HUD Popovers anchored cleanly above the HUD frame */}
 			{!compact && waterfallOpen && (
-				<WaterfallPopover turns={telemetry?.turns} onClose={() => setActivePopover(null)} />
+				<LiveWaterfallPopover fallbackTelemetry={telemetry} onClose={() => setActivePopover(null)} />
 			)}
 			{!compact && toolStatsOpen && (
-				<ToolStatsPopover
-					toolStats={telemetry?.toolStats}
-					turns={telemetry?.turns}
-					onClose={() => setActivePopover(null)}
-				/>
+				<LiveToolStatsPopover fallbackTelemetry={telemetry} onClose={() => setActivePopover(null)} />
 			)}
 			<ModelPickerPopover
 				providers={providers}
@@ -1092,88 +1145,86 @@ export function ComposerDock({
 					/>
 				)}
 
-				{autocompleteOpen && (
-					<Popover open modal={false}>
-						<PopoverContent
-							anchor={composerBoxRef.current}
-							side="top"
-							align="start"
-							sideOffset={6}
-							initialFocus={false}
-							finalFocus={false}
-							className="menu-in w-[min(460px,calc(100vw-24px))] p-1"
-							data-composer-autocomplete={trigger?.kind}
+				<Popover open={autocompleteOpen} modal={false}>
+					<PopoverContent
+						anchor={composerBoxRef}
+						side="top"
+						align="start"
+						sideOffset={6}
+						initialFocus={false}
+						finalFocus={false}
+						className="w-[min(460px,calc(100vw-24px))] p-1"
+						data-composer-autocomplete={trigger?.kind}
+					>
+						<div
+							id={autocompleteListId}
+							role="listbox"
+							aria-label={trigger?.kind === "file" ? "File mentions" : "Slash commands"}
+							className="max-h-60 overflow-y-auto"
 						>
-							<div
-								id={autocompleteListId}
-								role="listbox"
-								aria-label={trigger?.kind === "file" ? "File mentions" : "Slash commands"}
-								className="max-h-60 overflow-y-auto"
-							>
-								{trigger?.kind === "file" &&
-									fileSuggestions.map((filePath, index) => {
-										const cleanPath = sanitize(filePath);
-										const slash = cleanPath.lastIndexOf("/");
-										const fileName = slash >= 0 ? cleanPath.slice(slash + 1) : cleanPath;
-										const dirName = slash > 0 ? cleanPath.slice(0, slash) : "";
-										const active = index === activeSuggestionIndex;
-										return (
-											<div
-												key={filePath}
-												id={`${autocompleteListId}-${index}`}
-												role="option"
-												tabIndex={-1}
-												aria-selected={active}
-												data-autocomplete-option={filePath}
-												data-highlighted={active ? "" : undefined}
-												onMouseDown={(event) => event.preventDefault()}
-												onMouseEnter={() => setAutocompleteIndex(index)}
-												onClick={() => applyAutocomplete(index)}
-												className={cx(
-													"flex h-[26px] cursor-default items-center gap-2 rounded-[4px] px-2 text-[12.5px] text-ink select-none",
-													active && "bg-menu-hi",
-												)}
-											>
-												<Icon name="file" size={12} className="shrink-0 text-muted" />
-												<span className="shrink-0 font-mono text-[12px] font-medium text-ink">{fileName}</span>
-												{dirName && <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-subtle">{dirName}</span>}
-											</div>
-										);
-									})}
+							{trigger?.kind === "file" &&
+								fileSuggestions.map((filePath, index) => {
+									const cleanPath = sanitize(filePath);
+									const slash = cleanPath.lastIndexOf("/");
+									const fileName = slash >= 0 ? cleanPath.slice(slash + 1) : cleanPath;
+									const dirName = slash > 0 ? cleanPath.slice(0, slash) : "";
+									const active = index === activeSuggestionIndex;
+									return (
+										<div
+											key={filePath}
+											id={`${autocompleteListId}-${index}`}
+											role="option"
+											tabIndex={-1}
+											aria-selected={active}
+											data-autocomplete-option={filePath}
+											data-highlighted={active ? "" : undefined}
+											onMouseDown={(event) => event.preventDefault()}
+											onMouseEnter={() => setAutocompleteIndex(index)}
+											onClick={() => applyAutocomplete(index)}
+											className={cx(
+												"flex h-[26px] cursor-default items-center gap-2 rounded-[4px] px-2 text-[12.5px] text-ink select-none",
+												active && "bg-menu-hi",
+											)}
+										>
+											<Icon name="file" size={12} className="shrink-0 text-muted" />
+											<span className="shrink-0 font-mono text-[12px] font-medium text-ink">{fileName}</span>
+											{dirName && <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-subtle">{dirName}</span>}
+										</div>
+									);
+								})}
 
-								{trigger?.kind === "slash" &&
-									slashSuggestions.map((cmd, index) => {
-										const active = index === activeSuggestionIndex;
-										const cleanName = sanitize(cmd.name);
-										return (
-											<div
-												key={cmd.name}
-												id={`${autocompleteListId}-${index}`}
-												role="option"
-												tabIndex={-1}
-												aria-selected={active}
-												data-autocomplete-option={`/${cmd.name}`}
-												data-highlighted={active ? "" : undefined}
-												onMouseDown={(event) => event.preventDefault()}
-												onMouseEnter={() => setAutocompleteIndex(index)}
-												onClick={() => applyAutocomplete(index)}
-												className={cx(
-													"flex min-h-[28px] cursor-default items-center gap-2 rounded-[4px] px-2 py-1 text-[12.5px] text-ink select-none",
-													active && "bg-menu-hi",
-												)}
-											>
-												<span className="shrink-0 font-mono text-[12px] font-medium text-ink">/{cleanName}</span>
-												{cmd.description && (
-													<span className="min-w-0 flex-1 truncate text-[12px] text-muted">{sanitize(cmd.description)}</span>
-												)}
-												{cmd.source && <span className="ml-auto shrink-0 text-[10.5px] text-subtle">{cmd.source}</span>}
-											</div>
-										);
-									})}
-							</div>
-						</PopoverContent>
-					</Popover>
-				)}
+							{trigger?.kind === "slash" &&
+								slashSuggestions.map((cmd, index) => {
+									const active = index === activeSuggestionIndex;
+									const cleanName = sanitize(cmd.name);
+									return (
+										<div
+											key={cmd.name}
+											id={`${autocompleteListId}-${index}`}
+											role="option"
+											tabIndex={-1}
+											aria-selected={active}
+											data-autocomplete-option={`/${cmd.name}`}
+											data-highlighted={active ? "" : undefined}
+											onMouseDown={(event) => event.preventDefault()}
+											onMouseEnter={() => setAutocompleteIndex(index)}
+											onClick={() => applyAutocomplete(index)}
+											className={cx(
+												"flex min-h-[28px] cursor-default items-center gap-2 rounded-[4px] px-2 py-1 text-[12.5px] text-ink select-none",
+												active && "bg-menu-hi",
+											)}
+										>
+											<span className="shrink-0 font-mono text-[12px] font-medium text-ink">/{cleanName}</span>
+											{cmd.description && (
+												<span className="min-w-0 flex-1 truncate text-[12px] text-muted">{sanitize(cmd.description)}</span>
+											)}
+											{cmd.source && <span className="ml-auto shrink-0 text-[10.5px] text-subtle">{cmd.source}</span>}
+										</div>
+									);
+								})}
+						</div>
+					</PopoverContent>
+				</Popover>
 
 				{surfaceChips && surfaceChips.length > 0 && (
 					<div className="flex flex-wrap items-center gap-1.5 px-3 pt-2.5" data-surface-context-strip="">
@@ -1259,21 +1310,26 @@ export function ComposerDock({
 					aria-controls={autocompleteOpen ? autocompleteListId : undefined}
 					aria-activedescendant={autocompleteOpen ? `${autocompleteListId}-${activeSuggestionIndex}` : undefined}
 					onChange={(event) => {
-						setDraft(event.target.value);
-						setCaret(event.target.selectionStart ?? event.target.value.length);
-						setAutocompleteIndex(0);
-						setDismissedTriggerKey(null);
+						const nextValue = event.target.value;
+						const nextCaret = event.target.selectionStart ?? nextValue.length;
+						setDraft(nextValue);
+						setCaret((cur) => (cur === nextCaret ? cur : nextCaret));
+						setAutocompleteIndex((cur) => (cur === 0 ? cur : 0));
+						setDismissedTriggerKey((cur) => (cur === null ? cur : null));
 					}}
 					onClick={(event) => {
-						setCaret(event.currentTarget.selectionStart ?? event.currentTarget.value.length);
+						const nextCaret = event.currentTarget.selectionStart ?? event.currentTarget.value.length;
+						setCaret((cur) => (cur === nextCaret ? cur : nextCaret));
 					}}
 					onKeyUp={(event) => {
 						if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Escape") {
-							setCaret(event.currentTarget.selectionStart ?? event.currentTarget.value.length);
+							const nextCaret = event.currentTarget.selectionStart ?? event.currentTarget.value.length;
+							setCaret((cur) => (cur === nextCaret ? cur : nextCaret));
 						}
 					}}
 					onSelect={(event) => {
-						setCaret(event.currentTarget.selectionStart ?? event.currentTarget.value.length);
+						const nextCaret = event.currentTarget.selectionStart ?? event.currentTarget.value.length;
+						setCaret((cur) => (cur === nextCaret ? cur : nextCaret));
 					}}
 					onKeyDown={handleTextareaKeyDown}
 					onPaste={handlePaste}
@@ -1286,7 +1342,7 @@ export function ComposerDock({
 					data-composer-textarea=""
 					data-agent-composer=""
 					className={cx(
-						"block max-h-48 w-full resize-none overflow-y-auto border-0 bg-transparent px-3.5 font-reading text-ink outline-none placeholder:text-subtle",
+						"block max-h-48 w-full resize-none overflow-y-auto border-0 bg-transparent px-3.5 font-reading text-ink outline-none [field-sizing:content] placeholder:text-subtle",
 						compact ? "min-h-[38px] pt-2 pb-1 text-[13px] leading-[1.5]" : "min-h-[44px] pt-2.5 pb-1 text-[14px] leading-[1.55]",
 					)}
 				/>
@@ -1324,8 +1380,15 @@ export function ComposerDock({
 							data-hud-loadout-capsule=""
 							onMouseEnter={handleCapsuleMouseEnter}
 							onMouseLeave={handleCapsuleMouseLeave}
-							className="inline-flex h-[28px] max-w-full items-center gap-0 overflow-hidden rounded-[6px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-soft text-[12px] select-none transition-colors"
+							className="relative inline-flex h-[28px] max-w-full items-center gap-0 overflow-hidden rounded-[6px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-soft text-[12px] select-none transition-colors"
 						>
+							{showSwitchingHairline && (
+								<span
+									aria-hidden="true"
+									data-model-switching-hairline=""
+									className="pika-hairline-sweep pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px]"
+								/>
+							)}
 							{/* Segment 1: Model Logo + Name */}
 							<button
 								type="button"
@@ -1341,11 +1404,11 @@ export function ComposerDock({
 								onClick={handleModelTriggerClick}
 								className="inline-flex h-full max-w-[200px] items-center gap-1.5 px-2 transition-colors outline-none hover:bg-hover focus-visible:bg-hover disabled:opacity-45"
 							>
-								<span className={cx("inline-flex size-3.5 shrink-0 items-center justify-center", switchingModel && "animate-pulse")}>
+								<span className="inline-flex size-3.5 shrink-0 items-center justify-center">
 									<MakerLogo maker={activeMaker} size={14} />
 								</span>
 								<span
-									className={cx("hud-model-title truncate text-[12.5px] font-medium", switchingModel && "animate-pulse opacity-80")}
+									className="hud-model-title truncate text-[12.5px] font-medium"
 									style={{ color: activeModelColor }}
 								>
 									{activeModelLabel}
