@@ -422,8 +422,8 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		});
 	});
 
-	it("renders live Subagents, Herder progress, and Processes inside FloatingHighlightsCard", () => {
-		render(
+	it("renders live Subagents, Herder progress, and Processes inside docked Inspector rail and avoids duplicating Changes bar", () => {
+		const { rerender } = render(
 			<AgentThreadView
 				node="n1"
 				nodeName="mac"
@@ -434,6 +434,10 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 					herderRuns: { "run-7": { runId: "run-7", status: "running", completedSteps: 2, totalSteps: 5 } },
 					processes: [{ id: "proc-1", command: "pnpm test", status: "running", pid: 4242 }],
 				})}
+				changedFiles={{ count: 1, added: 10, removed: 2 }}
+				changedFileItems={[{ path: "src/app.ts", insertions: 10, deletions: 2 }]}
+				highlightsOpen
+				onReviewChanges={() => {}}
 				connected
 				onAttach={() => {}}
 				onDetach={() => {}}
@@ -446,7 +450,7 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		expect(document.querySelector("[data-agent-live-panels]")).toBeNull();
 		const card = document.querySelector("[data-floating-highlights]")!;
 		expect(card).not.toBeNull();
-		expect(card.textContent).toContain("Overview");
+		expect(card.querySelector('[data-highlights-section="overview"]')).toBeNull();
 		expect(card.textContent).toContain("Subagents");
 		expect(card.textContent).toContain("Running tests");
 		expect(card.textContent).toContain("running");
@@ -454,6 +458,32 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		expect(card.textContent).toContain("run-7");
 		expect(card.textContent).toContain("2/5");
 		expect(card.textContent).toContain("pnpm test");
+		expect(card.querySelector('[data-highlights-file="src/app.ts"]')).not.toBeNull();
+		// When Inspector is open, ComposerDock does not duplicate ChangesReviewBar.
+		expect(document.querySelector("[data-composer-review-changes]")).toBeNull();
+
+		// When Inspector is closed (default), ChangesReviewBar appears in ComposerDock.
+		rerender(
+			<AgentThreadView
+				node="n1"
+				nodeName="mac"
+				home={HOME}
+				agent={makeAgent({ runState: "running" })}
+				thread={makeThread({})}
+				changedFiles={{ count: 1, added: 10, removed: 2 }}
+				changedFileItems={[{ path: "src/app.ts", insertions: 10, deletions: 2 }]}
+				highlightsOpen={false}
+				onReviewChanges={() => {}}
+				connected
+				onAttach={() => {}}
+				onDetach={() => {}}
+				onCommand={async () => {}}
+				onRespond={async () => {}}
+				onStop={async () => {}}
+			/>,
+		);
+		expect(document.querySelector("[data-floating-highlights]")).toBeNull();
+		expect(document.querySelector("[data-composer-review-changes]")).not.toBeNull();
 	});
 
 	it("supports agent.command types via composer and session controls", async () => {

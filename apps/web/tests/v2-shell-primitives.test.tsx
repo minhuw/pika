@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { storageKey } from "../src/lib/storage";
 import { ActivityRail, type ActivityRailProps } from "../src/nodes/chrome/ActivityRail";
+import { WorkspaceTopStrip } from "../src/nodes/chrome/Chrome";
 import {
 	getPikaArchiveSectionLabel,
 	isPikaArchiveSection,
@@ -376,30 +377,12 @@ describe("PikaArchiveView", () => {
 });
 
 describe("FloatingHighlightsCard", () => {
-	it("returns null when closed or when every section is empty", () => {
-		const { container, rerender } = render(<FloatingHighlightsCard open={false} onClose={vi.fn()} modeLabel="Interactive" runState="idle" />);
+	it("returns null when closed and renders a serene docked empty state when explicitly opened with nothing active", () => {
+		const onClose = vi.fn();
+		const { container, rerender } = render(<FloatingHighlightsCard open={false} onClose={onClose} modeLabel="Interactive" runState="idle" />);
 		expect(container.querySelector("[data-floating-highlights]")).toBeNull();
 
 		rerender(
-			<FloatingHighlightsCard
-				open
-				onClose={vi.fn()}
-				modeLabel=""
-				runState=""
-				subagentsTelemetry={{ agents: [] }}
-				herderRuns={{}}
-				processes={[]}
-				changedFiles={[]}
-			/>,
-		);
-		expect(container.querySelector("[data-floating-highlights]")).toBeNull();
-	});
-
-	it("renders only non-empty sections with quiet title-case headings, no emojis, and clickable changed files", () => {
-		const onClose = vi.fn();
-		const onSelectChangedFile = vi.fn();
-
-		const { container, rerender } = render(
 			<FloatingHighlightsCard
 				open
 				onClose={onClose}
@@ -410,27 +393,24 @@ describe("FloatingHighlightsCard", () => {
 				herderRuns={{}}
 				processes={[]}
 				changedFiles={[]}
-				onSelectChangedFile={onSelectChangedFile}
 			/>,
 		);
+		const rail = container.querySelector<HTMLElement>("[data-floating-highlights]")!;
+		expect(rail).not.toBeNull();
+		expect(rail.className).toContain("w-[256px]");
+		expect(rail.className).toContain("surface-inspector");
+		// Redundant Overview section is permanently retired; only empty state renders when no operational items exist.
+		expect(rail.querySelector('[data-highlights-section="overview"]')).toBeNull();
+		expect(rail.querySelector("[data-highlights-empty]")).not.toBeNull();
+		fireEvent.click(rail.querySelector<HTMLButtonElement>("[data-highlights-close]")!);
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
 
-		const card = container.querySelector<HTMLElement>("[data-floating-highlights]")!;
-		expect(card).not.toBeNull();
-		expect(card.className).toContain("w-[224px]");
-		expect(card.className).toContain("rounded-[6px]");
+	it("renders only non-empty operational sections inside the symmetrical docked rail with quiet headings, no Overview duplication, and clickable changed files", () => {
+		const onClose = vi.fn();
+		const onSelectChangedFile = vi.fn();
 
-		// Only Overview renders when other sections are empty.
-		expect(card.querySelector('[data-highlights-section="overview"]')).not.toBeNull();
-		expect(card.querySelector('[data-highlights-section="subagents"]')).toBeNull();
-		expect(card.querySelector('[data-highlights-section="tasks"]')).toBeNull();
-		expect(card.querySelector('[data-highlights-section="changes"]')).toBeNull();
-
-		expect(card.querySelector("[data-highlights-mode]")?.textContent).toBe("Selfdrive");
-		expect(card.querySelector('[data-highlights-run-state="running"]')?.textContent).toContain("Working");
-		expect(card.querySelector("[data-highlights-context]")?.textContent).toContain("32%");
-
-		// Now populate all four sections.
-		rerender(
+		const { container } = render(
 			<FloatingHighlightsCard
 				open
 				onClose={onClose}
@@ -455,8 +435,15 @@ describe("FloatingHighlightsCard", () => {
 			/>,
 		);
 
+		const card = container.querySelector<HTMLElement>("[data-floating-highlights]")!;
+		expect(card).not.toBeNull();
+		expect(card.className).toContain("w-[256px]");
+		expect(card.className).toContain("surface-inspector");
+		expect(card.querySelector('[data-highlights-section="overview"]')).toBeNull();
+		expect(card.querySelector("[data-highlights-empty]")).toBeNull();
+
 		const headings = [...card.querySelectorAll("h3")].map((h) => h.textContent);
-		expect(headings).toEqual(["Overview", "Subagents", "Tasks", "Changes"]);
+		expect(headings).toEqual(["Subagents", "Tasks", "Changes"]);
 		for (const heading of card.querySelectorAll("h3")) {
 			expect(heading.className).not.toContain("uppercase");
 		}
@@ -478,7 +465,7 @@ describe("FloatingHighlightsCard", () => {
 		expect(card.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
 	});
 
-	it("keeps the close button accessible even when Overview is omitted and supports numeric subagent summaries and deletions-only diffs", () => {
+	it("keeps the close button accessible and supports numeric subagent summaries and deletions-only diffs", () => {
 		const onClose = vi.fn();
 		const { container } = render(
 			<FloatingHighlightsCard
@@ -495,5 +482,42 @@ describe("FloatingHighlightsCard", () => {
 		expect(container.querySelector('[data-highlights-file="src/removed.ts"]')?.textContent).not.toContain("+0");
 		fireEvent.click(container.querySelector<HTMLButtonElement>("[data-highlights-close]")!);
 		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("WorkspaceTopStrip", () => {
+	it("renders a calm 44px hairline top strip with borderless status and a quiet activity dot on the closed Inspector toggle", () => {
+		const onToggle = vi.fn();
+		const { container, rerender } = render(
+			<WorkspaceTopStrip
+				domain="agents"
+				majorMode="agent"
+				sidebarOpen
+				title="Refactor tokens"
+				statusBadge={<span data-pane-badge="working">Working</span>}
+				place={{ label: "pika · main", onOpen: vi.fn() }}
+				highlights={{ open: false, onToggle, hasActivity: true }}
+			/>,
+		);
+
+		const bar = container.querySelector<HTMLElement>("[data-workspace-bar]")!;
+		expect(bar.className).toContain("h-11");
+		expect(bar.className).toContain("border-b");
+		expect(bar.className).toContain("border-line");
+		expect(bar.querySelector("[data-highlights-activity-dot]")).not.toBeNull();
+
+		fireEvent.click(bar.querySelector<HTMLButtonElement>("[data-toggle-highlights]")!);
+		expect(onToggle).toHaveBeenCalledTimes(1);
+
+		rerender(
+			<WorkspaceTopStrip
+				domain="agents"
+				majorMode="agent"
+				sidebarOpen
+				title="Refactor tokens"
+				highlights={{ open: true, onToggle, hasActivity: true }}
+			/>,
+		);
+		expect(container.querySelector("[data-highlights-activity-dot]")).toBeNull();
 	});
 });

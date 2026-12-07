@@ -121,6 +121,7 @@ import {
 } from "../nodes/workspace/DesktopModeSidebar";
 import type { DraftThreadSubmitParams } from "../nodes/workspace/DraftThreadView";
 import { ThreadTabShell } from "../nodes/workspace/ThreadTabShell";
+import { parseCouncils, parseHerderRuns, parseSubagentTree } from "../nodes/workspace/descendants";
 import type { FloatingHighlightsChangedFile } from "../nodes/workspace/FloatingHighlightsCard";
 import { agentIdOfKey, agentInboxKey, flatLayout, inboxBadge, inboxKey, nextNeeding, splitKey, stepKey } from "../nodes/workspace/inbox";
 import { loadSessionMajorMode, saveSessionMajorMode, type MajorMode, type ShellDomain } from "../nodes/workspace/majorMode";
@@ -3960,6 +3961,13 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 						highlights: {
 							open: layout.highlightsOpen,
 							onToggle: () => setLayout({ highlightsOpen: !layout.highlightsOpen }),
+							hasActivity: Boolean(
+								(activeAgentThread?.processes?.length ?? 0) > 0 ||
+									parseSubagentTree(activeAgentThread?.subagentsTelemetry).nodes.some((node) => node.running) ||
+									(parseSubagentTree(activeAgentThread?.subagentsTelemetry).summaryCount ?? 0) > 0 ||
+									parseHerderRuns(activeAgentThread?.herderRuns).some((run) => run.running) ||
+									parseCouncils(activeAgentThread?.councils).some((council) => council.running),
+							),
 						},
 					}
 				: {})}

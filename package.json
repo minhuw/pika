@@ -12,7 +12,7 @@
 	},
 	"scripts": {
 		"test": "pnpm run test:gates && pnpm run test:protocol && pnpm run test:agent-modules && pnpm run test:node && pnpm run test:web && pnpm run test:desktop",
-		"test:gates": "vitest run tests/collection-manifest.test.ts tests/agent-modules-headless.test.ts",
+		"test:gates": "vitest run tests/collection-manifest.test.ts tests/agent-modules-headless.test.ts tests/design-system-gate.test.ts",
 		"test:protocol": "pnpm --filter @pika/protocol test",
 		"test:agent-modules": "pnpm --filter @pika/agent-modules test",
 		"test:node": "pnpm --filter @pika/node test",

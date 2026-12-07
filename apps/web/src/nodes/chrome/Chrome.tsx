@@ -1,10 +1,8 @@
 /**
- * Workspace v2 Inset-Sheet Top Strip (`docs/specs/DESIGN.workspace.v2.md` §2.3).
+ * Workspace v2 Inset-Sheet Top Strip (`docs/specs/DESIGN_SYSTEM.md`, `docs/specs/DESIGN.workspace.v2.md` §2.3).
  *
- * Replaces the legacy 40 px `WorkspaceAppBar`, 36 px `WorkspaceHeader`, and 24 px `WorkspaceStatusBar`
- * with ONE unified 40 px top strip inside `.ws-inset-sheet`. In `agent` Major Mode the strip is
- * borderless (`border-b border-transparent`), letting the conversation breathe seamlessly from the
- * top edge of the inset canvas.
+ * Unified 44 px restrained Graphite top strip with clean vertical rhythm, borderless inline thread status,
+ * harmonized `6 px` ghost controls, hairline `border-b border-line` separation, and a quiet Inspector activity dot.
  */
 
 import type { ReactNode } from "react";
@@ -16,7 +14,7 @@ import { tip } from "./Tooltips";
 
 /** Compact 28 px ghost toolbar button: neutral tonal hover/active fill, crisp 6 px radius. */
 export const BAR_BUTTON =
-	"relative inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-[6px] px-1.5 ws-ghost disabled:opacity-45 disabled:hover:bg-transparent";
+	"relative inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-[6px] px-1.5 text-[12px] ws-ghost disabled:opacity-45 disabled:hover:bg-transparent";
 
 function StripSvg({ size = 15, children }: { size?: number; children: ReactNode }) {
 	return (
@@ -169,10 +167,12 @@ export interface WorkspaceTopStripProps {
 		open: boolean;
 		onToggle: () => void;
 	};
-	/** Optional Floating Highlights card toggle shown in `agent` Major Mode (`data-toggle-highlights=""`). */
+	/** Optional right-docked Session Inspector toggle shown in `agent` Major Mode (`data-toggle-highlights=""`). */
 	highlights?: {
 		open: boolean;
 		onToggle: () => void;
+		/** Quiet indicator dot surfaced when active subagents, tasks, or processes exist while closed. */
+		hasActivity?: boolean;
 	};
 	/** Single `⋯` overflow menu slot on the far right. */
 	overflowMenu?: ReactNode;
@@ -215,10 +215,10 @@ export function WorkspaceTopStrip({
 	return (
 		<header
 			className={cx(
-				"flex h-10 shrink-0 items-center gap-1.5 pr-2.5",
+				"flex h-11 shrink-0 items-center gap-1.5 pr-3",
 				inShellTitlebar
 					? "border-b border-transparent bg-transparent pl-7"
-					: cx("bg-[var(--ws-inset,var(--color-page))] pl-2.5", borderless ? "border-b border-transparent" : "border-b border-line"),
+					: "border-b border-line bg-[var(--ws-inset,var(--color-page))] pl-3",
 			)}
 			data-workspace-bar=""
 			data-borderless={borderless ? "true" : "false"}
@@ -249,14 +249,14 @@ export function WorkspaceTopStrip({
 							<div className="flex min-w-0 items-center gap-2">
 								{title && (
 									<span
-										className="min-w-0 truncate font-reading text-[13.5px] font-medium tracking-[-0.01em] text-ink"
+										className="min-w-0 truncate font-sans text-[13px] font-medium tracking-[-0.01em] text-ink"
 										data-workspace-title=""
 									>
 										{title}
 									</span>
 								)}
 								{statusBadge && (
-									<span className="inline-flex h-[20px] shrink-0 items-center rounded-full border border-line bg-[var(--ws-subtle,var(--color-soft))] px-2 [&_[data-pane-badge]]:gap-1.5 [&_[data-pane-badge]]:font-sans [&_[data-pane-badge]]:text-[11px] [&_[data-pane-badge]]:font-medium [&_[data-pane-badge]]:leading-none">
+									<span className="inline-flex h-7 shrink-0 items-center px-0.5 text-muted [&_[data-pane-badge]]:gap-1.5 [&_[data-pane-badge]]:font-sans [&_[data-pane-badge]]:text-[11px] [&_[data-pane-badge]]:font-medium [&_[data-pane-badge]]:leading-none">
 										{statusBadge}
 									</span>
 								)}
@@ -273,7 +273,7 @@ export function WorkspaceTopStrip({
 								aria-expanded={place.onOpen ? Boolean(place.open) : undefined}
 								onClick={(event) => place.onOpen?.(event.currentTarget)}
 								className={cx(
-									"inline-flex h-7 max-w-[260px] min-w-0 shrink items-center gap-1.5 rounded-[5px] px-2 text-[12px] ws-ghost disabled:opacity-60",
+									"inline-flex h-7 max-w-[260px] min-w-0 shrink items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost disabled:opacity-60",
 									place.open && "bg-[var(--ws-active,var(--color-hover))] text-ink",
 								)}
 								{...tip(place.title ?? place.label)}
@@ -281,7 +281,7 @@ export function WorkspaceTopStrip({
 							>
 								<BranchGlyph />
 								<span className="min-w-0 truncate">{place.label}</span>
-								{place.detail && <span className="shrink-0 text-[11.5px] text-subtle max-md:hidden">{place.detail}</span>}
+								{place.detail && <span className="shrink-0 text-[11px] text-subtle max-md:hidden">{place.detail}</span>}
 								{place.onOpen && <ChevronDownGlyph />}
 							</button>
 						)}
@@ -333,6 +333,7 @@ export function WorkspaceTopStrip({
 					<ModeArcSwitcher
 						mode={majorMode}
 						onSelectMode={onSelectMajorMode}
+						className="rounded-[6px] px-2"
 						{...(modeActivity ? { activity: modeActivity } : {})}
 						{...(modeSwitcherOpen !== undefined ? { open: modeSwitcherOpen } : {})}
 						{...(onModeSwitcherOpenChange ? { onOpenChange: onModeSwitcherOpenChange } : {})}
@@ -363,15 +364,22 @@ export function WorkspaceTopStrip({
 						type="button"
 						className={BAR_BUTTON}
 						aria-pressed={highlights.open}
-						aria-label={highlights.open ? "Hide session highlights" : "Show session highlights"}
+						aria-label={highlights.open ? "Hide session inspector" : "Show session inspector"}
 						data-active={highlights.open ? "true" : undefined}
 						data-toggle-highlights=""
 						onClick={highlights.onToggle}
 						{...tip(
-							highlightsKeys ? `Session highlights (${highlightsKeys})` : "Session highlights",
+							highlightsKeys ? `Session inspector (${highlightsKeys})` : "Session inspector",
 						)}
 					>
 						<HighlightsGlyph open={highlights.open} />
+						{highlights.hasActivity && !highlights.open && (
+							<span
+								className="pointer-events-none absolute top-1.5 right-1.5 size-[5.5px] rounded-full bg-blue-glyph ring-2 ring-[var(--ws-inset,var(--color-page))]"
+								data-highlights-activity-dot=""
+								aria-hidden="true"
+							/>
+						)}
 					</button>
 				)}
 

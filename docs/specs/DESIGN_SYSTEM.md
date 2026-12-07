@@ -2,66 +2,83 @@
 
 Single canonical visual language for Pika across Workspace (`Agent`, `Code`, `Writing`, `Browser`, `Desktop`, `Conversations`, `Chatrooms`), Archive/Trace, Settings, Dialogs, and Desktop chrome.
 
-Architecture and interaction workflows live in [DESIGN.workspace.v2.md](DESIGN.workspace.v2.md) and [DESIGN.workspace.md](DESIGN.workspace.md). All **visual tokens, typography, radii, elevation, and component primitives** are governed here.
+Architecture and interaction workflows live in [DESIGN.workspace.v2.md](DESIGN.workspace.v2.md) and [DESIGN.workspace.md](DESIGN.workspace.md). All **visual tokens, surface ownership rules, typography, radii, elevation, and component primitives** are governed here and enforced by `tests/design-system-gate.test.ts` (`pnpm run test:gates`).
 
 ---
 
 ## 1. Visual Identity
 
 - **Palette Temperature — Subtle Warm Graphite:** Eliminates cold blue-slate sterility while staying strictly neutral enough for Monaco syntax highlighting, ANSI terminals, Diff greens/reds, and macOS native chrome.
-- **Flat Tiled Architecture (Zero Boxed Cards):** Full-bleed edge-to-edge split panes (`0px` outer panes separated by crisp 1px hairlines) and flat tiled sidebar sections (separated by hairlines and whitespace, never wrapped in nested rounded-rectangle card boxes or raised pill shadows).
+- **Flat Tiled Architecture (Zero Boxed Cards):** Full-bleed edge-to-edge split panes (`0px` outer panes separated by crisp 1px hairlines) and symmetrical recessed side rails (left sidebar + optional right Inspector rail using identical `bg-sidebar` material and 1px border hairlines).
 - **95% Monochrome Accent:** Primary CTAs, active selections, and focus rings use high-contrast Graphite Ink (`#1c1b1a` light / `#f5f4ef` dark). Decorative brand purple/blue fills are retired.
 - **Color Means State:** Saturated hue is reserved exclusively for real semantic state (`blue` running, `green` online/done, `amber` needs approval/attention, `red` error/destructive) and Trace record-kind / model badges.
-- **Compact High-Density Layout:** `28px` standard control and nav-row height, tight vertical rhythm, crisp scannable metadata with tabular numbers.
-- **Restrained Elevation:** Main panes, sidebar sections, buttons, and inputs are flat with crisp 1px hairlines. Soft drop shadow is reserved strictly for floating overlays (Context Menus, Popovers, Dialogs, Toasts).
+- **Borderless Interior Discipline:** Outer containers carry a single clean 1px border; interior controls, toolbar buttons, list rows, and badges default to **borderless** surfaces separated by whitespace and whisper-light hover/active fills (`bg-hover` / `bg-soft`). Never build box-in-box wireframes or stack borders inside borders.
+- **Compact High-Density Layout:** `28px` standard control and nav-row height, `44px` calm top chrome strip, tight vertical rhythm, crisp scannable metadata with tabular numbers.
 
 ---
 
-## 2. Typography
+## 2. Surface Ownership Table (Single Home Per Datum)
 
-All primary fonts are self-hosted offline in `apps/web/src/assets/fonts/` under SIL OFL 1.1 (zero external CDN requests).
+Every session datum has **one primary home**. Never duplicate live status, mode, context percentage, or changed-file counts across multiple simultaneously visible surfaces.
+
+| Datum | Primary Home | Secondary / On-Demand Home | Forbidden Duplication |
+| --- | --- | --- | --- |
+| **Thread Title & Run Status** | Top Chrome Strip (`Chrome.tsx`, borderless inline glyph + label) | Left Sidebar row glyph | Never repeat `Status` inside the right Inspector rail |
+| **Worktree / Node Place** | Top Chrome Strip (`Chrome.tsx`, borderless ghost trigger) | Draft thread header | Never repeat cwd/branch in composer toolbar |
+| **Active Model, Effort, Tier & Mode (`Interactive` / `Selfdrive`)** | Bottom `ComposerDock` borderless toolbar | Model Picker popover | Never repeat `Mode` inside the right Inspector rail |
+| **Context Window % & Telemetry (`tok/s`, `TTFT`, cost, tools)** | Bottom `ComposerDock` quiet micro context ring (`%`) | On-demand `.surface-popover` Telemetry & Context card | Never mount a permanent gaming HUD strip above the prompt or repeat `Context` in the Inspector |
+| **Changed Files** | Right Docked Inspector rail (`Changes` section) when open; otherwise compact `ComposerDock` review strip when closed | Code Mode Left Sidebar (`Changes`) | Never show `ChangesReviewBar` in `ComposerDock` while the right Inspector rail is open |
+| **Active Operational Entities (Chatrooms, Subagents, Council, Tasks/Herder/Processes)** | Right Docked Inspector rail (`FloatingHighlightsCard`, closed by default; quiet activity dot on `[◨]` toggle when active) | Read-only `DescendantInspector` on row click | Never float as a shadowed white island over the transcript |
+
+---
+
+## 3. Typography
+
+UI chrome and reading prose use crisp native macOS/system typography with self-hosted offline fallbacks (`apps/web/src/assets/fonts/`, SIL OFL 1.1 — zero external CDN requests). Code and terminal surfaces always use self-hosted **Google Sans Code**.
 
 | Role | Token | Font Stack |
 | --- | --- | --- |
-| **UI & Prose** | `--font-sans` | `"Google Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif` |
+| **UI Chrome** | `--font-sans` | `-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif` |
+| **Reading Prose & Composer** | `--font-reading` | `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Google Sans", "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, sans-serif` |
 | **Code, Paths, Branches, Terminal** | `--font-mono` | `"Google Sans Code", "Symbols Nerd Font Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace` |
-| **Brand Wordmark** | `--font-brand` | `"Aileron", "Google Sans", system-ui, sans-serif` |
+| **Brand Wordmark** | `--font-brand` | `"Aileron", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif` |
 
 ### Strict Type Scale (5 steps)
 
 | Step | Size | Line Height | Usage |
 | --- | --- | --- | --- |
-| `micro` | `11px` | `1.35` | Card metadata, badges, timestamps, `kbd` hints, secondary tags |
-| `chrome` | `12px` | `1.4` | Sidebar items, toolbar labels, menus, compact controls |
-| `body` | `13px` | `1.45` | Default UI body, buttons, inputs, thread prose, dialog body |
-| `title` | `14px` | `1.35` | Card titles, dialog titles, section headings |
+| `micro` | `11px` | `1.35` | Metadata, badges, counts, timestamps, `kbd` hints, secondary tags |
+| `chrome` | `12px` | `1.4` | Sidebar items, toolbar labels, menus, compact controls, inspector headings |
+| `body` | `13px` | `1.45` | Default UI body, buttons, inputs, inspector rows, top-strip thread title |
+| `title` | `14px` | `1.35` | Reading prose, composer textarea, dialog titles, section headings |
 | `display` | `16px+` | `1.25` | Top-level page titles and empty-state headers |
 
-Avoid inventing half-pixel intermediates (`10.5px`, `11.5px`, `12.5px`, `13.5px`) in new code; prefer these 5 steps (`12px` or `13px`). Use `tabular-nums` (`tnum`) on all counts, durations, costs, and timestamps.
+**Zero off-scale micro sizes:** Never introduce `9px`, `9.5px`, `10.5px`, `11.5px`, `12.5px`, or `13.5px` in redesigned workspace components (ratchet-enforced by `tests/design-system-gate.test.ts`). Use `tabular-nums` (`tnum`) on all counts, durations, costs, and timestamps.
 
 ---
 
-## 3. Color & Surface Ladder
+## 4. Color, Ink Contrast Ladder & Single-Layer Lines
 
 One unified token set in `apps/web/src/styles.css` (`@theme` and `[data-theme="dark"]`). Workspace `--ws-*` utilities in `apps/web/src/nodes/chrome/workspace.css` alias directly to these tokens so Workspace, Dialogs, Menus, Archive, and Settings share one palette.
 
 | Level | Semantic Role | Light (`:root`) | Dark (`[data-theme="dark"]`) |
 | --- | --- | --- | --- |
-| `shell` (`--color-sidebar` / `--ws-shell`) | Recessed app chrome, Activity Rail, sidebar canvas | `#f5f5f3` | `#141413` |
-| `card` (`--color-soft` / `--ws-card`) | Adaptive sidebar cards, secondary surfaces | `#fbfbfa` | `#1b1b19` |
+| `shell` (`--color-sidebar` / `--ws-shell`) | Recessed app chrome, Activity Rail, left sidebar, docked right Inspector rail | `#f5f5f3` | `#141413` |
+| `card` (`--color-soft` / `--ws-card`) | Secondary recessed fills, subtle table headers, settled rows | `#fbfbfa` | `#1b1b19` |
 | `canvas` (`--color-page` / `--ws-inset`) | Main document sheet, thread stream, editor canvas | `#ffffff` | `#171715` |
-| `raised` (`--color-raised` / `--ws-pill`) | Active pill rows, inputs, secondary buttons, search bar | `#ffffff` | `#242421` |
-| `float` (`--color-float`) | Context menus, popovers, dialogs, floating cards | `#ffffff` | `#20201d` |
+| `raised` (`--color-raised` / `--ws-pill`) | Composer container, inputs, secondary buttons, active sidebar pill | `#ffffff` | `#242421` |
+| `float` (`--color-float`) | Context menus, popovers, dialogs, floating pills | `#ffffff` | `#20201d` |
 
-### Ink & Lines
+### 3-Step Ink Contrast Ladder & Single-Layer Hairlines
 
-| Token | Light | Dark |
-| --- | --- | --- |
-| `--color-ink` | `#1a1918` | `#efeee9` |
-| `--color-muted` | `#57544f` | `#a3a199` |
-| `--color-subtle` | `#7d7973` | `#7a7870` |
-| `--color-line` | `#e7e6e2` (`--ws-line`: `rgb(28 27 25 / 0.085)`) | `#2a2a27` (`--ws-line`: `rgb(248 246 240 / 0.085)`) |
-| `--color-line-strong` | `#d5d3cd` (`--ws-line-strong`: `rgb(28 27 25 / 0.15)`) | `#3b3a36` (`--ws-line-strong`: `rgb(248 246 240 / 0.15)`) |
+| Token | Light | Dark | Role |
+| --- | --- | --- | --- |
+| `--color-ink` | `#171716` | `#f0efe9` | Solid primary prose, thread titles, active controls |
+| `--color-muted` | `#57544f` | `#a6a39b` | Clearly legible secondary metadata, labels, inactive nav items |
+| `--color-subtle` | `#827e78` | `#7d7a72` | Calm tertiary hints, timestamps, section headers |
+| `--color-line` | `#e7e6e2` | `#2a2a27` | Structural hairlines (top strip, sidebar, docked inspector, section dividers) |
+| `--color-line-strong` | `#d8d6d0` | `#383733` | Interactive container borders (composer, inputs, secondary buttons) |
+| `--color-menu-line` | `rgb(28 27 25 / 0.09)` | `rgb(248 246 240 / 0.10)` | Single crisp 1px outer border for floating popovers, menus, dialogs |
 
 ### Monochrome Accent & Semantic Status
 
@@ -71,56 +88,75 @@ One unified token set in `apps/web/src/styles.css` (`@theme` and `[data-theme="d
 | `--color-on-accent` | `#ffffff` | `#141413` | Text/icons on `--color-accent` |
 | `--color-accent-soft` | `rgb(28 27 25 / 0.08)` | `rgb(245 244 239 / 0.14)` | Subtle focus halo, selection tint, highlighted rows |
 | `--color-menu-hi` | `rgb(28 27 25 / 0.065)` | `rgb(248 246 240 / 0.085)` | Menu item hover/focus highlight (strictly neutral) |
-| `--color-blue` / `-glyph` | `#2563eb` | `#68aaf7` | Running agent, active streaming |
+| `--color-blue` / `-glyph` | `#2563eb` | `#68aaf7` | Running agent, active streaming, inspector activity dot |
 | `--color-green` / `-glyph` | `#167a3e` | `#52d183` | Online node, completed run, git additions |
 | `--color-yellow` / `-glyph` | `#b45309` | `#f5ba42` | Needs approval / attention, warnings |
 | `--color-red` / `-glyph` | `#c82c23` | `#f6796d` | Error, failed command, destructive action |
 
 ---
 
-## 4. Geometry, Density & Elevation
+## 5. Geometry, Shadow-vs-Border Separation & Canonical Surfaces
 
-### Strict Radii (Flat Tiled — 3 micro tiers)
+### Proportional Radii (`4 / 6 / 12 / 14px`)
+
+Corner radii scale proportionally with container size to preserve optical concentricity across nested elements:
 
 | Tier | Token | Value | Usage |
 | --- | --- | --- | --- |
-| `pane` | — | `0px` | Split panes, main canvas sheet, tiled sidebar sections |
-| `xs` | `--radius-xs` | `3px` | Status badges, `kbd` keys, inline code chips, checkboxes |
-| `sm` | `--radius-sm` | `4px` | Buttons, inputs, search bars, sidebar nav rows, menu items, Activity Rail icons |
-| `md` | `--radius-md` / `--radius-lg` | `6px` | Floating overlays (context menus, popovers, dialogs, toasts) and composers |
-| `pill` | `9999px` | `9999px` | Live status dots and circular send icon buttons |
+| `pane` | — | `0px` | Split panes, main canvas sheet, left sidebar, docked right Inspector rail |
+| `xs` | `--radius-xs` | `4px` | Status badges, `kbd` keys, inline code chips, mini icon controls |
+| `sm` | `--radius-sm` | `6px` | Buttons, inputs, search bars, sidebar nav rows, inspector rows, menu items, toolbar ghost controls |
+| `md` | `--radius-md` | `12px` | Composer container (`.surface-composer`), embedded cards |
+| `lg` | `--radius-lg` | `14px` | Floating overlays (`.surface-popover`), Model Picker, dialogs, context popovers |
+| `pill` | `9999px` | `9999px` | Live status dots, circular send/stop buttons, floating `Jump to bottom` chip |
 
-Do not introduce boxy rounded cards (`9px`, `10px`, `11px`, `12px`, `14px`) in new code.
+### Strict Shadow-vs-Border Separation Rule
 
-### Control Heights
+**NEVER embed `0 0 0 1px` border rings inside ANY `--shadow-*` or `--ws-*-shadow` token.**
 
-| Tier | Height | Usage |
+Borders belong exclusively to `border` (`1px solid var(--color-line-strong)` or `var(--color-menu-line)`). Box shadows draw **ambient lift only**. Combining a `0 0 0 1px` shadow ring with a CSS `border` creates a muddy 2px double-stroke halo — this invariant is enforced permanently by `tests/design-system-gate.test.ts`.
+
+| Shadow Token | Light | Dark |
 | --- | --- | --- |
-| `compact` | `24px` (`h-6`) | Inline hover icon buttons, dense toolbar pills |
-| `standard` | `28px` (`h-7`) | Standard buttons, inputs, sidebar rows, menu items (`26–28px`) |
-| `prominent` | `32px` (`h-8`) | Sidebar search pill, primary dialog CTAs |
+| `--shadow-composer` (`--shadow-hud`) | `0 2px 10px -2px rgb(28 27 25 / 0.05), 0 1px 2px rgb(28 27 25 / 0.03)` | `0 4px 16px -4px rgb(0 0 0 / 0.36), 0 1px 2px rgb(0 0 0 / 0.24)` |
+| `--shadow-popover` (`--shadow-hud-float`) | `0 12px 32px -8px rgb(28 27 25 / 0.14), 0 2px 8px -2px rgb(28 27 25 / 0.06)` | `0 18px 42px -10px rgb(0 0 0 / 0.62), 0 2px 8px -2px rgb(0 0 0 / 0.35)` |
+| `--shadow-float` | `0 12px 28px -8px rgb(28 27 25 / 0.12), 0 2px 6px -2px rgb(28 27 25 / 0.05)` | `0 16px 36px -10px rgb(0 0 0 / 0.56), 0 2px 6px -2px rgb(0 0 0 / 0.3)` |
 
-### Shell Geometry
+### Reusable Semantic Surface Classes (`@layer components` in `styles.css`)
 
+- **`.surface-composer`**: `rounded-[var(--radius-md)]` (`12px`), `1px solid var(--color-line-strong)`, `bg-raised`, `shadow-[var(--shadow-composer)]`, crisp `focus-within` ink hairline (`25%`).
+- **`.surface-popover`**: `rounded-[var(--radius-lg)]` (`14px`), `1px solid var(--color-menu-line)`, `bg-float`, `shadow-[var(--shadow-popover)]`.
+- **`.surface-inspector`**: flush symmetrical docked right panel (`border-l border-line bg-sidebar`, matching the left sidebar).
+
+### Control Heights & Shell Geometry
+
+- **Control heights:** `compact` `24px` (`h-6`), `standard` `28px` (`h-7`), `prominent` `32px` (`h-8`).
 - **Far-Left Activity Rail:** `56px` wide, `40×40px` mode buttons, `20px` icons (`1.65px` stroke).
-- **Contextual Left Sidebar:** `272px` default width (`220–420px` resizable), `40px` header aligned with macOS traffic lights (`{ x: 16, y: 13 }`).
-- **Top Strip:** `40px` height (`h-10`).
-
-### Iconography & Motion
-
-- **Icons:** Linear stroke `1.5px` in standard UI, `1.65px` on Activity Rail; sizes `14px` (inline/menu), `16px` (toolbar), `20px` (Activity Rail).
-- **Motion:** `120ms ease` for hover/press/menu micro-interactions; `180ms ease` for panel collapse/expand; respect `prefers-reduced-motion`.
+- **Contextual Left Sidebar:** `272px` default width (`220–420px` resizable), recessed `bg-sidebar`, `border-r border-line`.
+- **Docked Right Session Inspector Rail:** `256px` width (`w-[256px] shrink-0 surface-inspector`), closed by default (`highlightsOpen: false`), toggled via `[◨]` in the top strip.
+- **Top Chrome Strip:** `44px` height (`h-11`), hairline `border-b border-line`, unified `rounded-[6px]` `h-7` ghost controls, borderless inline status indicator.
+- **Icons & Motion:** Linear stroke `1.5px` in standard UI (`1.65px` on Activity Rail); `120ms` micro-interactions, `180ms` panel collapse/expand; respect `prefers-reduced-motion`.
 
 ---
 
-## 5. Component Primitives (`apps/web/src/components/ui-shadcn/`)
+## 6. Component Primitives (`apps/web/src/components/ui-shadcn/`)
 
 All new and updated UI surfaces must use these primitives or match their exact token contract:
 
-- **`Button`**: `rounded-[4px]`, `h-7` default (`h-6` sm / `h-8` md). Flat hairline `outline` (zero drop shadow), monochrome Graphite Ink `default` (`bg-accent text-on-accent`), neutral `ghost`, error `destructive`.
-- **`Input`**: `rounded-[4px]`, `h-7`, crisp 1px hairline border (`border-line-strong`), flat `bg-raised`.
-- **`Dialog` / `AlertDialog`**: `rounded-[6px]`, `bg-float`, crisp hairline border + `--shadow-float`.
-- **`DropdownMenu` / Context Menu**: `rounded-[6px]`, `p-1`, `h-[26px]` items with `rounded-[4px]` neutral hover highlight (`--color-menu-hi`), soft red hover on destructive items.
-- **`Popover`**: `rounded-[6px]`, `bg-float`, hairline border + `--shadow-float`.
-- **`Badge`**: `rounded-[3px]`, `text-[11px]`, tabular numbers.
-- **`Composer` (Agent & Conversations)**: `rounded-[6px]`, crisp 1px border (`border-[var(--ws-line-strong)]`), flat `bg-[var(--ws-inset)]`.
+- **`Button`**: `rounded-[6px]`, `h-7` default (`h-6` sm / `h-8` md). Flat hairline `outline` (zero drop shadow), monochrome Graphite Ink `default` (`bg-accent text-on-accent`), neutral `ghost`, error `destructive`.
+- **`Input`**: `rounded-[6px]`, `h-7`, crisp 1px hairline border (`border-line-strong`), flat `bg-raised`.
+- **`Dialog` / `AlertDialog` / `Popover`**: `.surface-popover` (`rounded-[14px]`, `bg-float`, single `border-menu-line`, `--shadow-popover`).
+- **`DropdownMenu` / Context Menu**: `.surface-popover` container, `p-1`, `h-[26px]` borderless items with `rounded-[6px]` neutral hover highlight (`--color-menu-hi`), soft red hover on destructive items.
+- **`Badge`**: `rounded-[4px]`, `text-[11px]`, tabular numbers.
+- **`Composer` (Agent & Conversations)**: `.surface-composer` (`rounded-[12px]`, single `border-line-strong`, `bg-raised`, `--shadow-composer`, borderless bottom toolbar).
+
+---
+
+## 7. Closed-Loop Design Fidelity Workflow
+
+Static mockups hide real-world failure modes (long custom gateway model labels, empty-state voids, stacked borders, scroll-state edge cases). Every UI craft change follows a closed-loop verification workflow:
+
+1. **Real-CSS Dev Studio (`/__design`):** Prototype and inspect components inside the Vite dev studio route (`/__design`) using the real compiled `styles.css` + `workspace.css` tokens — never isolated mock CSS.
+2. **Real Messy Fixtures:** Verify every component against realistic edge-case fixtures: unmatched custom gateway models (e.g., `Grok 4.7 @ 500k`), long worktree names, empty threads (verifying zero false-positive `Jump to bottom`), active subagents/processes, and both Light + Dark themes.
+3. **Playwright Visual Screenshot Check:** Capture live desktop/light/dark screenshots via Playwright and inspect pixel-level alignment, border weight, typography hierarchy, and resting-state calm before shipping.
+4. **Automated Ratchet Gate (`pnpm run test:gates`):** Run `tests/design-system-gate.test.ts` to guarantee zero `0 0 0 1px` shadow rings, intact semantic surface classes + proportional radii, and zero off-scale micro typography regressions.

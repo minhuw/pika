@@ -26,6 +26,7 @@ import { AgentStreamTargetProvider, useAgentStreamSource, type AgentStreamSource
 import {
 	AgentThreadTranscriptBody,
 	filterUnmatchedOptimisticPrompts,
+	LiveDescendantInspector,
 } from "./AgentThreadView";
 import {
 	ComposerDock,
@@ -34,13 +35,14 @@ import {
 	type HarnessChangedFileSummary,
 	type HarnessSlashCommand,
 } from "./ComposerDock";
+import type { DescendantSelection } from "./descendants";
 import {
 	DraftFolderPickerModal,
 	DraftTargetHeader,
 	useDraftTargetController,
 	type DraftThreadSubmitParams,
 } from "./DraftThreadView";
-import type { FloatingHighlightsCardProps, FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
+import { FloatingHighlightsCard, type FloatingHighlightsCardProps, type FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { isServiceTier, type ServiceTier } from "./hud/types";
 import { isThinkingLevel, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
@@ -226,6 +228,8 @@ export function ThreadTabShell({
 	const [localOptimisticPrompts, setLocalOptimisticPrompts] = useState<OptimisticUserPrompt[]>([]);
 	const [agentLoadedFiles, setAgentLoadedFiles] = useState<{ cwd: string; paths: readonly string[] } | null>(null);
 	const [agentLoadingFiles, setAgentLoadingFiles] = useState(false);
+	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(false);
+	const [inspectedDescendant, setInspectedDescendant] = useState<DescendantSelection | null>(null);
 
 	const composerSlotRef = useRef<HTMLDivElement>(null);
 	const prevComposerTopRef = useRef<number | null>(null);
@@ -253,6 +257,7 @@ export function ThreadTabShell({
 			if (!prevWasSpec && agentId) {
 				setCommandError(undefined);
 				setLocalOptimisticPrompts([]);
+				setInspectedDescendant(null);
 				setAgentModelPrefs(loadModelPreferences());
 			}
 		}
@@ -620,6 +625,20 @@ export function ThreadTabShell({
 		runState === "hibernated" &&
 		Boolean(onPrewarm);
 
+	const effectiveHighlightsOpen = highlightsOpen ?? localHighlightsOpen;
+	const handleCloseHighlights = onCloseHighlights ?? (() => setLocalHighlightsOpen(false));
+	const resolvedChatrooms =
+		chatrooms ??
+		hudCtx?.chatrooms ??
+		(resolvedTelemetry && typeof resolvedTelemetry === "object" && "chatrooms" in resolvedTelemetry
+			? (resolvedTelemetry as { chatrooms?: HighlightsChatroomsProp }).chatrooms
+			: undefined);
+	const resolvedOnSelectChatroom = onSelectChatroom ?? hudCtx?.onSelectChatroom;
+	const highlightsHudProps = {
+		...(resolvedChatrooms !== undefined ? { chatrooms: resolvedChatrooms } : {}),
+		...(resolvedOnSelectChatroom ? { onSelectChatroom: resolvedOnSelectChatroom } : {}),
+	} as unknown as Partial<FloatingHighlightsCardProps>;
+
 	const composerHudProps = {
 		...(resolvedTelemetry !== undefined ? { telemetry: resolvedTelemetry } : {}),
 		...(resolvedServiceTier !== undefined ? { serviceTier: resolvedServiceTier } : {}),
@@ -630,8 +649,7 @@ export function ThreadTabShell({
 		<AgentStreamTargetProvider value={streamTarget}>
 			<div
 				className={cx(
-					"relative flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--ws-inset,var(--color-page))] text-ink",
-					isDraft && (compact ? "justify-end overflow-y-auto" : "justify-center overflow-y-auto"),
+					"relative flex min-h-0 min-w-0 flex-1 bg-[var(--ws-inset,var(--color-page))] text-ink",
 					className,
 				)}
 				data-thread-shell={isDraft ? "draft" : "agent"}
@@ -646,6 +664,12 @@ export function ThreadTabShell({
 							}
 						: {})}
 			>
+				<div
+					className={cx(
+						"relative flex min-h-0 min-w-0 flex-1 flex-col",
+						isDraft && (compact ? "justify-end overflow-y-auto" : "justify-center overflow-y-auto"),
+					)}
+				>
 				{/* SLOT 1: Upper body (Draft target header <-> Speculative/Live agent transcript) */}
 				{isDraft ? (
 					<div
@@ -695,8 +719,8 @@ export function ThreadTabShell({
 							connected={connected}
 							changedFileItems={changedFileItems}
 							onSelectChangedFile={onSelectChangedFile}
-							highlightsOpen={highlightsOpen}
-							onCloseHighlights={onCloseHighlights}
+							highlightsOpen={effectiveHighlightsOpen}
+							onCloseHighlights={handleCloseHighlights}
 							onAttach={onAttach}
 							onDetach={onDetach}
 							onLoadMore={onLoadMore}
@@ -719,6 +743,7 @@ export function ThreadTabShell({
 							mountKey={mountKey}
 							compact={compact}
 							hideHeader={hideHeader}
+							renderInspector={false}
 							onCommandError={setCommandError}
 						/>
 					</div>
@@ -778,7 +803,7 @@ export function ThreadTabShell({
 										onCompact: () => void runAgentCmd({ type: "compact" }),
 										compacting,
 										mutationMeta: effectiveMutationMeta,
-										changedFiles: compact ? undefined : changedFiles,
+										changedFiles: compact || effectiveHighlightsOpen ? undefined : changedFiles,
 										onReviewChanges,
 										onAbort: () => void runAgentCmd({ type: "abort" }),
 										...(agentId && onPrewarm ? { onPrewarm: () => onPrewarm(agentId) } : {}),
@@ -811,6 +836,37 @@ export function ThreadTabShell({
 							{...(compact ? { className: "max-w-none" } : {})}
 						/>
 					</div>
+				)}
+				</div>
+
+				{!isDraft && agent && !compact && (
+					<FloatingHighlightsCard
+						open={effectiveHighlightsOpen}
+						onClose={handleCloseHighlights}
+						subagentsTelemetry={thread?.subagentsTelemetry}
+						herderRuns={thread?.herderRuns}
+						councils={thread?.councils}
+						processes={thread?.processes}
+						changedFiles={changedFileItems}
+						onSelectChangedFile={onSelectChangedFile}
+						onSelectDescendant={setInspectedDescendant}
+						{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
+						mutationMeta={effectiveMutationMeta}
+						{...highlightsHudProps}
+						connected={connected}
+						className="max-lg:hidden"
+					/>
+				)}
+				{!isDraft && agent && inspectedDescendant && (
+					<LiveDescendantInspector
+						selection={inspectedDescendant}
+						fallbackSubagents={thread?.subagentsTelemetry}
+						fallbackHerderRuns={thread?.herderRuns}
+						fallbackCouncils={thread?.councils}
+						connected={connected}
+						onClose={() => setInspectedDescendant(null)}
+						{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
+					/>
 				)}
 
 				<DraftFolderPickerModal nodeName={nodeName} home={home} controller={draftController} />

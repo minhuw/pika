@@ -438,6 +438,7 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 								tokensPerSec: 60 + tick,
 								sparkline: [40, 50, 60 + tick],
 								ttftMs: 280,
+								chatrooms: [{ room: "live-room", peerCount: 2, unread: tick }],
 							},
 						},
 					} as NodeMessage);
@@ -465,10 +466,10 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 			expect(streamingSurface?.textContent).toContain("t0 ");
 			expect(streamingSurface?.textContent).toContain("t99");
 
-			// HudBezel and FloatingHighlightsCard subscribed directly and reflected the 20th telemetry tick (80 tok/s, 50% ctx).
+			// HudBezel and FloatingHighlightsCard subscribed directly and reflected the 20th telemetry tick (80 tok/s, 50% ctx, 20 unread).
 			expect(container.querySelector("[data-hud-tps]")?.textContent).toBe("80");
 			expect(container.querySelector("[data-hud-ctx-pct]")?.textContent).toBe("50%");
-			expect(container.querySelector("[data-highlights-context]")?.textContent).toContain("50%");
+			expect(container.querySelector("[data-highlights-chatroom='live-room'] [data-chatroom-unread='20']")?.textContent).toBe("20 new");
 		} finally {
 			raf.restore();
 			vi.stubGlobal("matchMedia", origMatchMedia);
@@ -815,6 +816,85 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 			/>,
 		);
 		expect(anchorEl!.scrollTop).toBe(360);
+	});
+
+	it("useStickyScroll never shows false-positive Jump to bottom on non-scrollable content, settled bottom gestures, or ResizeObserver layout shrink", () => {
+		const observedCallbacks: Array<() => void> = [];
+		const OrigResizeObserver = globalThis.ResizeObserver;
+		class MockResizeObserver {
+			constructor(cb: ResizeObserverCallback) {
+				observedCallbacks.push(() => cb([], this as unknown as ResizeObserver));
+			}
+			observe() {}
+			unobserve() {}
+			disconnect() {}
+		}
+		vi.stubGlobal("ResizeObserver", MockResizeObserver);
+
+		try {
+			const entries: AgentAttachEntry[] = [
+				makeEntry("e-short-1", "user", "Short question"),
+				makeEntry("e-short-2", "assistant", "Short reply"),
+			];
+			const { container, unmount } = render(
+				<AgentThreadView
+					node="n1"
+					nodeName="mac"
+					home={HOME}
+					agent={makeAgent({ agentId: "ag-short-scroll", runState: "idle" })}
+					thread={makeThread({ runState: "idle", entries })}
+					connected
+					onAttach={() => {}}
+					onDetach={() => {}}
+					onCommand={async () => {}}
+					onRespond={async () => {}}
+					onStop={async () => {}}
+				/>,
+			);
+
+			const scrollEl = container.querySelector<HTMLDivElement>("[data-agent-stream]")!;
+			let mockScrollHeight = 380;
+			let mockClientHeight = 400;
+			Object.defineProperty(scrollEl, "scrollHeight", { configurable: true, get: () => mockScrollHeight });
+			Object.defineProperty(scrollEl, "clientHeight", { configurable: true, get: () => mockClientHeight });
+			scrollEl.scrollTop = 0;
+
+			// 1. Non-scrollable container (`scrollHeight <= clientHeight + 2`): upward wheel, touch, and keys MUST NOT detach!
+			fireEvent.wheel(scrollEl, { deltaY: -120 });
+			fireEvent.keyDown(scrollEl, { key: "ArrowUp" });
+			fireEvent.keyDown(scrollEl, { key: "PageUp" });
+			fireEvent.keyDown(scrollEl, { key: "Home" });
+			fireEvent.touchStart(scrollEl, { touches: [{ clientY: 100 }] });
+			fireEvent.touchMove(scrollEl, { touches: [{ clientY: 160 }] });
+			fireEvent.touchEnd(scrollEl);
+			expect(container.querySelector("[data-jump-to-bottom]")).toBeNull();
+
+			// 2. Scrollable container ALREADY settled near bottom (`dist <= 24px`): upward wheel without moving > 24px MUST NOT detach!
+			mockScrollHeight = 1200;
+			mockClientHeight = 400;
+			scrollEl.scrollTop = 790; // dist = 10px <= 24px
+			fireEvent.wheel(scrollEl, { deltaY: -8 });
+			fireEvent.scroll(scrollEl);
+			expect(container.querySelector("[data-jump-to-bottom]")).toBeNull();
+
+			// 3. Genuinely scrolling up away from overflowing content DOES detach...
+			fireEvent.wheel(scrollEl, { deltaY: -160 });
+			scrollEl.scrollTop = 260; // dist = 540px > 24px
+			fireEvent.scroll(scrollEl);
+			expect(container.querySelector("[data-jump-to-bottom]")).not.toBeNull();
+
+			// 4. ...and ResizeObserver re-checks layout when viewport grows or content collapses so Jump to bottom clears immediately!
+			mockScrollHeight = 390;
+			scrollEl.scrollTop = 0;
+			act(() => {
+				for (const cb of observedCallbacks) cb();
+			});
+			expect(container.querySelector("[data-jump-to-bottom]")).toBeNull();
+
+			unmount();
+		} finally {
+			vi.stubGlobal("ResizeObserver", OrigResizeObserver);
+		}
 	});
 
 	it("preserves strict FIFO counter order across 100 outbound + 100 inbound frames under worst-case jitter and supports 1-click DevLatencyHud presets", () => {

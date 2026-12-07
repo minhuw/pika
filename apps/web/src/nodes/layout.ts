@@ -20,7 +20,7 @@ export interface NodesLayout {
 	sidebar: "files" | "changes";
 	/** Diffs one column above the other, rather than side by side. */
 	diffInline: boolean;
-	/** Whether the Agent-mode floating Highlights card is expanded. */
+	/** Whether the Agent-mode docked right Session Inspector rail is open. */
 	highlightsOpen: boolean;
 	/** Whether the Docked Right Agent companion is open in non-Agent Major Modes. */
 	companionOpen: boolean;
@@ -44,7 +44,7 @@ export const LAYOUT_DEFAULTS: NodesLayout = {
 	hidden: false,
 	sidebar: "files",
 	diffInline: false,
-	highlightsOpen: true,
+	highlightsOpen: false,
 	companionOpen: true,
 	majorMode: "agent",
 	domain: "agents",

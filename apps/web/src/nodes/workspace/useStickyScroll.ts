@@ -41,6 +41,7 @@ export interface UseStickyScrollResult {
 
 export const STICKY_DETACH_THRESHOLD_PX = 48;
 export const STICKY_REPIN_THRESHOLD_PX = 24;
+export const STICKY_SCROLLABLE_EPSILON_PX = 2;
 export const STICKY_SNAP_EPSILON_PX = 0.75;
 export const STICKY_LERP_LAMBDA = 16;
 export const STICKY_GLIDE_DURATION_MS = 220;
@@ -49,6 +50,7 @@ export const SCROLL_OFFSET_LRU_LIMIT = 32;
 const SCROLLBAR_GUTTER_PX = 20;
 const PROGRAMMATIC_GUARD_MS = 48;
 const PREPEND_SUPPRESS_MS = 80;
+const UPWARD_INTENT_WINDOW_MS = 200;
 
 const scrollOffsetLru = new Map<string, StoredScrollPosition>();
 const recentPrependAt = new WeakMap<HTMLElement, number>();
@@ -68,6 +70,14 @@ function maxScrollTop(el: HTMLElement): number {
 
 function distanceFromBottom(el: HTMLElement): number {
 	return Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
+}
+
+function isScrollable(el: HTMLElement): boolean {
+	return el.scrollHeight > el.clientHeight + STICKY_SCROLLABLE_EPSILON_PX;
+}
+
+function isEffectivelyAtBottom(el: HTMLElement): boolean {
+	return !isScrollable(el) || distanceFromBottom(el) <= STICKY_REPIN_THRESHOLD_PX;
 }
 
 function saveScrollOffset(threadKey: string, pos: StoredScrollPosition): void {
@@ -208,6 +218,7 @@ export function useStickyScroll({
 	const lastScrollHeightRef = useRef<number>(0);
 	const touchStartYRef = useRef<number | null>(null);
 	const scrollbarDragRef = useRef<boolean>(false);
+	const upwardIntentUntilRef = useRef<number>(0);
 	const threadKeyRef = useRef<string | null>(threadKey);
 
 	const cancelAnimation = useCallback(() => {
@@ -231,17 +242,29 @@ export function useStickyScroll({
 
 	const detachNow = useCallback(() => {
 		cancelAnimation();
+		const el = scrollRef.current;
+		if (!el || isEffectivelyAtBottom(el)) {
+			if (modeRef.current !== "pinned") {
+				modeRef.current = "pinned";
+				setIsDetached(false);
+			}
+			setHasUnread(false);
+			if (el && threadKeyRef.current) {
+				saveScrollOffset(threadKeyRef.current, { mode: "pinned", scrollTop: el.scrollTop });
+			}
+			return;
+		}
 		if (modeRef.current !== "detached") {
 			modeRef.current = "detached";
 			setIsDetached(true);
 		}
-		const el = scrollRef.current;
-		if (el && threadKeyRef.current) {
+		if (threadKeyRef.current) {
 			saveScrollOffset(threadKeyRef.current, { mode: "detached", scrollTop: el.scrollTop });
 		}
 	}, [cancelAnimation, scrollRef]);
 
 	const repinNow = useCallback(() => {
+		upwardIntentUntilRef.current = 0;
 		if (modeRef.current !== "pinned") {
 			modeRef.current = "pinned";
 			setIsDetached(false);
@@ -354,6 +377,10 @@ export function useStickyScroll({
 			}
 			if (el) {
 				lastScrollHeightRef.current = el.scrollHeight;
+				if (modeRef.current === "detached" && isEffectivelyAtBottom(el)) {
+					repinNow();
+					return;
+				}
 			}
 			if (modeRef.current === "pinned") {
 				startFollowLoop();
@@ -374,10 +401,20 @@ export function useStickyScroll({
 
 		const stored = threadKey ? getStoredScrollOffset(threadKey) : undefined;
 		if (stored && stored.mode === "detached") {
-			modeRef.current = "detached";
-			setIsDetached(true);
-			setHasUnread(false);
-			setScrollTopProgrammatic(el, stored.scrollTop);
+			const maxTop = maxScrollTop(el);
+			const clamped = Math.max(0, Math.min(maxTop, stored.scrollTop));
+			const dist = Math.max(0, maxTop - clamped);
+			if (isScrollable(el) && dist > STICKY_REPIN_THRESHOLD_PX) {
+				modeRef.current = "detached";
+				setIsDetached(true);
+				setHasUnread(false);
+				setScrollTopProgrammatic(el, clamped);
+			} else {
+				modeRef.current = "pinned";
+				setIsDetached(false);
+				setHasUnread(false);
+				setScrollTopProgrammatic(el, maxTop);
+			}
 		} else {
 			modeRef.current = "pinned";
 			setIsDetached(false);
@@ -401,9 +438,21 @@ export function useStickyScroll({
 		if (!el) return;
 		lastScrollHeightRef.current = el.scrollHeight;
 
+		const markUpwardIntent = () => {
+			if (!isScrollable(el)) {
+				if (modeRef.current === "detached") repinNow();
+				return;
+			}
+			cancelAnimation();
+			upwardIntentUntilRef.current = nowMs() + UPWARD_INTENT_WINDOW_MS;
+			if (!isEffectivelyAtBottom(el)) {
+				detachNow();
+			}
+		};
+
 		const onWheel = (event: WheelEvent) => {
 			if (event.deltaY < 0) {
-				detachNow();
+				markUpwardIntent();
 			}
 		};
 
@@ -417,7 +466,7 @@ export function useStickyScroll({
 			if (!first || touchStartYRef.current === null) return;
 			// Dragging finger downward scrolls viewport upward toward older content.
 			if (first.clientY > touchStartYRef.current + 2) {
-				detachNow();
+				markUpwardIntent();
 			}
 		};
 
@@ -442,13 +491,22 @@ export function useStickyScroll({
 			const active = typeof document !== "undefined" ? document.activeElement : null;
 			if (active && active !== el && !el.contains(active) && active !== document.body) return;
 			if (event.key === "PageUp" || event.key === "ArrowUp" || event.key === "Home") {
-				detachNow();
+				markUpwardIntent();
 			} else if (event.key === "End") {
 				repinNow();
 			}
 		};
 
 		const onScroll = () => {
+			if (isEffectivelyAtBottom(el)) {
+				if (modeRef.current === "detached") {
+					repinNow();
+				} else if (threadKeyRef.current) {
+					saveScrollOffset(threadKeyRef.current, { mode: "pinned", scrollTop: el.scrollTop });
+				}
+				return;
+			}
+
 			const now = nowMs();
 			const isProgrammatic =
 				!scrollbarDragRef.current &&
@@ -459,7 +517,8 @@ export function useStickyScroll({
 			if (isProgrammatic) return;
 
 			const dist = distanceFromBottom(el);
-			if (scrollbarDragRef.current && dist > STICKY_REPIN_THRESHOLD_PX) {
+			const hasUpwardIntent = now <= upwardIntentUntilRef.current;
+			if ((scrollbarDragRef.current || hasUpwardIntent) && dist > STICKY_REPIN_THRESHOLD_PX) {
 				detachNow();
 				return;
 			}
@@ -490,11 +549,15 @@ export function useStickyScroll({
 
 		let resizeObserver: ResizeObserver | null = null;
 		const observedTarget = contentRef?.current ?? (el.firstElementChild instanceof HTMLElement ? el.firstElementChild : el);
-		if (typeof ResizeObserver === "function" && observedTarget) {
+		if (typeof ResizeObserver === "function") {
 			resizeObserver = new ResizeObserver(() => {
 				const nextHeight = el.scrollHeight;
 				const grew = nextHeight > lastScrollHeightRef.current;
 				lastScrollHeightRef.current = nextHeight;
+				if (modeRef.current === "detached" && isEffectivelyAtBottom(el)) {
+					repinNow();
+					return;
+				}
 				if (!grew) return;
 				const prependSuppressUntil = recentPrependAt.get(el) ?? 0;
 				if (nowMs() <= prependSuppressUntil) return;
@@ -504,7 +567,10 @@ export function useStickyScroll({
 					setHasUnread(true);
 				}
 			});
-			resizeObserver.observe(observedTarget);
+			resizeObserver.observe(el);
+			if (observedTarget && observedTarget !== el) {
+				resizeObserver.observe(observedTarget);
+			}
 		}
 
 		return () => {

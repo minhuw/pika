@@ -14,16 +14,16 @@
 	--ws-card: transparent;
 	--ws-card-shadow: none;
 	--ws-pill: var(--color-raised);
-	--ws-pill-shadow: 0 0 0 1px rgb(28 27 25 / 0.1);
+	--ws-pill-shadow: 0 1px 2px rgb(28 27 25 / 0.06);
 	--ws-inset: var(--color-page);
 	--ws-inset-shadow: none;
 	--ws-subtle: rgb(28 27 25 / 0.045);
 	--ws-hover: var(--color-hover);
 	--ws-active: rgb(28 27 25 / 0.085);
 	--ws-line: rgb(28 27 25 / 0.085);
-	--ws-line-strong: rgb(28 27 25 / 0.16);
+	--ws-line-strong: rgb(28 27 25 / 0.14);
 	--ws-float-shadow: var(--shadow-float);
-	--ws-composer-shadow: 0 0 0 1px rgb(28 27 25 / 0.15);
+	--ws-composer-shadow: var(--shadow-composer);
 	--ws-hud-shadow: var(--shadow-hud);
 
 	font-size: 13px;
@@ -41,16 +41,16 @@
 	--ws-card: transparent;
 	--ws-card-shadow: none;
 	--ws-pill: var(--color-raised);
-	--ws-pill-shadow: 0 0 0 1px rgb(248 246 240 / 0.11);
+	--ws-pill-shadow: 0 1px 2px rgb(0 0 0 / 0.24);
 	--ws-inset: var(--color-page);
 	--ws-inset-shadow: none;
 	--ws-subtle: rgb(248 246 240 / 0.05);
 	--ws-hover: var(--color-hover);
 	--ws-active: rgb(248 246 240 / 0.105);
 	--ws-line: rgb(248 246 240 / 0.085);
-	--ws-line-strong: rgb(248 246 240 / 0.16);
+	--ws-line-strong: rgb(248 246 240 / 0.14);
 	--ws-float-shadow: var(--shadow-float);
-	--ws-composer-shadow: 0 0 0 1px rgb(248 246 240 / 0.15);
+	--ws-composer-shadow: var(--shadow-composer);
 	--ws-hud-shadow: var(--shadow-hud);
 }
 
@@ -137,6 +137,7 @@
 	}
 
 	[data-workspace] .ws-pill-cta {
+		border: 1px solid var(--ws-line);
 		background: var(--ws-pill);
 		box-shadow: var(--ws-pill-shadow);
 	}

@@ -566,7 +566,8 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 	it("wires code-mode fused top bar, Monaco selection chip, hunk Keep/Revert, batched Review notes, bottom terminal drawer, and CompanionAgentPane", async () => {
 		const ctx = await mountPhase2Workspace();
 		try {
-			// Open a changed diff from FloatingHighlightsCard -> enters code-mode
+			// Open the docked right Inspector rail (closed by default), then open a changed diff -> enters code-mode
+			fireEvent.click(document.querySelector("[data-toggle-highlights]")!);
 			const changedPath = `${REPO}/src/auth.ts`;
 			const fileButton = await waitFor(() => {
 				const el = document.querySelector<HTMLButtonElement>(`[data-floating-highlights] [data-highlights-file="${changedPath}"]`);

@@ -629,7 +629,7 @@ function ThreadTabShellBody({
 					onSubmitDraft={(params) => (view.onSubmitDraft ? view.onSubmitDraft(tab.id, params) : Promise.resolve())}
 					agent={agent}
 					thread={thread}
-					changedFiles={view.changedFiles}
+					changedFiles={view.highlightsOpen ? undefined : view.changedFiles}
 					changedFileItems={view.changedFileItems}
 					onSelectChangedFile={view.onSelectChangedFile}
 					highlightsOpen={view.highlightsOpen}

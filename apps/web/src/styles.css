@@ -126,16 +126,16 @@
 @theme {
 	/*
 	 * Two-voice typography:
-	 * - `--font-sans`: Crisp native UI chrome (macOS SF Pro Text / system UI) for sidebar, toolbars, HUD, menus, and section titles.
-	 * - `--font-reading`: Self-hosted Google Sans for conversation prose, user prompts, composer input, and floating card content rows.
+	 * - `--font-sans`: Crisp native UI chrome (macOS SF Pro Text / system UI) for sidebar, toolbars, menus, and section titles.
+	 * - `--font-reading`: Crisp native reading stack (-apple-system / SF Pro Text / Google Sans fallback) for solid, high-craft prose legibility.
 	 * - `--font-mono`: Self-hosted Google Sans Code for code, diffs, paths, and terminals.
 	 */
 	--font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-	--font-reading: "Google Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, sans-serif;
+	--font-reading: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Google Sans", "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, sans-serif;
 	--font-brand: "Aileron", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 	--font-mono: "Google Sans Code", "Symbols Nerd Font Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
 
-	/* Subtle Warm Graphite surface ladder, ink, and soft hairlines (`docs/specs/DESIGN_SYSTEM.md`). */
+	/* Subtle Warm Graphite surface ladder, 3-step ink contrast, and clean single-layer hairlines (`docs/specs/DESIGN_SYSTEM.md`). */
 	--color-page: #ffffff;
 	--color-sidebar: #f5f5f3;
 	--color-soft: #fbfbfa;
@@ -143,21 +143,21 @@
 	--color-code: #f0efec;
 	--color-raised: #ffffff;
 	--color-float: #ffffff;
-	--color-ink: #1a1918;
+	--color-ink: #171716;
 	--color-muted: #57544f;
-	--color-subtle: #7d7973;
+	--color-subtle: #827e78;
 	--color-line: #e7e6e2;
-	--color-line-strong: #d5d3cd;
-	--color-menu-line: rgb(28 27 25 / 0.11);
+	--color-line-strong: #d8d6d0;
+	--color-menu-line: rgb(28 27 25 / 0.09);
 	--color-menu-hi: rgb(28 27 25 / 0.065);
 	--color-tip: #1c1b1a;
 	--color-tip-ink: #f5f5f3;
-	--color-chip: #1a1918;
+	--color-chip: #171716;
 	--color-skeleton: #e6e5e0;
 
 	/* App masthead band aligned with the recessed Graphite shell. */
 	--color-band: #f5f5f3;
-	--color-band-ink: #1a1918;
+	--color-band-ink: #171716;
 	--color-band-muted: #57544f;
 	--color-band-hover: rgb(28 27 25 / 0.065);
 
@@ -183,7 +183,7 @@
 	--color-on-red: #ffffff;
 	--color-red-soft: rgb(200 44 35 / 0.1);
 
-	/* Gaming HUD surfaces, thinking/agent telemetry accents, and frosted chart tooltip glass (`agent-view-hud-redesign`). */
+	/* Telemetry & frosted chart tooltip glass surfaces, plus strict ambient-only elevation shadows (no 1px border rings). */
 	--color-hud: #ffffff;
 	--color-hud-bezel: #f7f6f3;
 	--color-hud-float: #ffffff;
@@ -192,8 +192,11 @@
 	--color-hud-agent: #d95d1e;
 	--color-tip-glass: rgb(255 255 255 / 0.76);
 	--color-tip-head: rgb(244 243 239 / 0.64);
-	--shadow-hud: 0 8px 24px -6px rgb(28 27 25 / 0.11), 0 0 0 1px rgb(28 27 25 / 0.12);
-	--shadow-hud-float: 0 18px 42px -10px rgb(28 27 25 / 0.18), 0 2px 8px -2px rgb(28 27 25 / 0.08), 0 0 0 1px rgb(28 27 25 / 0.11);
+	--shadow-composer: 0 2px 10px -2px rgb(28 27 25 / 0.05), 0 1px 2px rgb(28 27 25 / 0.03);
+	--shadow-popover: 0 12px 32px -8px rgb(28 27 25 / 0.14), 0 2px 8px -2px rgb(28 27 25 / 0.06);
+	--shadow-float: 0 12px 28px -8px rgb(28 27 25 / 0.12), 0 2px 6px -2px rgb(28 27 25 / 0.05);
+	--shadow-hud: var(--shadow-composer);
+	--shadow-hud-float: var(--shadow-popover);
 
 	/* Harmonized Model Intelligence scatter-chart & active-rail accents (`agent-view-hud-redesign`). */
 	--color-chart-claude: #c2542d;
@@ -246,11 +249,10 @@
 	--color-model-mistral: #f32e02;
 	--color-model-zai: #0e9aa7;
 
-	--radius-xs: 3px;
-	--radius-sm: 4px;
-	--radius-md: 6px;
-	--radius-lg: 6px;
-	--shadow-float: 0 10px 26px -6px rgb(28 27 25 / 0.14), 0 2px 6px -2px rgb(28 27 25 / 0.06), 0 0 0 1px rgb(28 27 25 / 0.1);
+	--radius-xs: 4px;
+	--radius-sm: 6px;
+	--radius-md: 12px;
+	--radius-lg: 14px;
 }
 
 /*
@@ -305,21 +307,21 @@
 	--color-code: #21211e;
 	--color-raised: #242421;
 	--color-float: #20201d;
-	--color-ink: #efeee9;
-	--color-muted: #a3a199;
-	--color-subtle: #7a7870;
+	--color-ink: #f0efe9;
+	--color-muted: #a6a39b;
+	--color-subtle: #7d7a72;
 	--color-line: #2a2a27;
-	--color-line-strong: #3b3a36;
-	--color-menu-line: rgb(248 246 240 / 0.11);
+	--color-line-strong: #383733;
+	--color-menu-line: rgb(248 246 240 / 0.10);
 	--color-menu-hi: rgb(248 246 240 / 0.085);
-	--color-tip: #efeee9;
+	--color-tip: #f0efe9;
 	--color-tip-ink: #141413;
-	--color-chip: #efeee9;
+	--color-chip: #f0efe9;
 	--color-skeleton: #262623;
 
 	--color-band: #141413;
-	--color-band-ink: #efeee9;
-	--color-band-muted: #a3a199;
+	--color-band-ink: #f0efe9;
+	--color-band-muted: #a6a39b;
 	--color-band-hover: rgb(248 246 240 / 0.07);
 
 	--color-accent: #f5f4ef;
@@ -351,8 +353,11 @@
 	--color-hud-agent: #f48449;
 	--color-tip-glass: rgb(24 24 21 / 0.72);
 	--color-tip-head: rgb(16 16 14 / 0.58);
-	--shadow-hud: 0 12px 32px -8px rgb(0 0 0 / 0.55), 0 0 0 1px rgb(248 246 240 / 0.11);
-	--shadow-hud-float: 0 20px 48px -10px rgb(0 0 0 / 0.72), inset 0 1px 0 rgb(255 253 245 / 0.07), 0 0 0 1px rgb(248 246 240 / 0.12);
+	--shadow-composer: 0 4px 16px -4px rgb(0 0 0 / 0.36), 0 1px 2px rgb(0 0 0 / 0.24);
+	--shadow-popover: 0 18px 42px -10px rgb(0 0 0 / 0.62), 0 2px 8px -2px rgb(0 0 0 / 0.35);
+	--shadow-float: 0 16px 36px -10px rgb(0 0 0 / 0.56), 0 2px 6px -2px rgb(0 0 0 / 0.3);
+	--shadow-hud: var(--shadow-composer);
+	--shadow-hud-float: var(--shadow-popover);
 
 	--color-chart-claude: #e07a55;
 	--color-chart-gemini: #4f94ff;
@@ -396,7 +401,6 @@
 	--color-model-mistral: #ff5a33;
 	--color-model-zai: #2cc3cf;
 
-	--shadow-float: 0 16px 38px -8px rgb(0 0 0 / 0.62), inset 0 1px 0 rgb(255 253 245 / 0.07), 0 0 0 1px rgb(248 246 240 / 0.1);
 	color-scheme: dark;
 }
 
@@ -476,6 +480,32 @@
 }
 
 @layer components {
+	/* Canonical single-layer Graphite surface primitives (strict shadow-vs-border separation). */
+	.surface-composer {
+		border-radius: var(--radius-md);
+		border: 1px solid var(--color-line-strong);
+		background: var(--color-raised);
+		box-shadow: var(--shadow-composer);
+		transition:
+			border-color var(--dur-fast, 120ms) var(--ease-standard, ease),
+			box-shadow var(--dur-fast, 120ms) var(--ease-standard, ease);
+	}
+	.surface-composer:focus-within {
+		border-color: color-mix(in srgb, var(--color-ink) 25%, transparent);
+	}
+
+	.surface-popover {
+		border-radius: var(--radius-lg);
+		border: 1px solid var(--color-menu-line);
+		background: var(--color-float);
+		box-shadow: var(--shadow-popover);
+	}
+
+	.surface-inspector {
+		border-left: 1px solid var(--color-line);
+		background: var(--color-sidebar);
+	}
+
 	.mono {
 		font-family: var(--font-mono);
 		font-size: 12.5px;
@@ -883,6 +913,9 @@
 	}
 	.pika-stream-cursor {
 		opacity: 0.5;
+	}
+	.surface-composer {
+		transition: none;
 	}
 }
 

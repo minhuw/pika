@@ -205,10 +205,11 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 			expect(document.querySelector("[data-tab-strip]")).toBeNull();
 			expect(document.querySelector("[data-agent-thread='ag-v2'] header")).toBeNull();
 
-			// Borderless 40 px inset strip with quiet title, status, worktree selector, Major Modes, compact Quick Open icon, and single overflow menu
+			// Harmonized 44 px hairline top strip with quiet title, borderless status, worktree selector, Major Modes, compact Quick Open icon, and single overflow menu
 			const topStrip = document.querySelector<HTMLElement>("[data-workspace-bar]")!;
 			expect(topStrip.getAttribute("data-borderless")).toBe("true");
-			expect(topStrip.className).toContain("border-transparent");
+			expect(topStrip.className).toContain("h-11");
+			expect(topStrip.className).toContain("border-line");
 			expect(topStrip.querySelector("[data-workspace-title]")?.textContent).toBe("Refactor Shell");
 			expect(topStrip.querySelector("[data-agent-header-status='running']")).not.toBeNull();
 			await waitFor(() => expect(topStrip.querySelector("[data-workspace-place]")?.textContent).toBe("main · repo"));
@@ -349,16 +350,16 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 	it("switches the Mode-Native Left Sidebar between Agent Threads and Code Explorer/Changes, and toggles Highlights", async () => {
 		const ctx = await mountWiredWorkspace();
 		try {
-			// Initially in agent-mode: Left Sidebar is Agent Threads and FloatingHighlightsCard is visible
+			// Initially in agent-mode: Left Sidebar is Agent Threads and docked Inspector rail is closed by default
 			expect(document.querySelector("[data-agent-list]")).not.toBeNull();
 			expect(document.querySelector("[data-file-panel]")).toBeNull();
-			expect(document.querySelector("[data-floating-highlights]")).not.toBeNull();
+			expect(document.querySelector("[data-floating-highlights]")).toBeNull();
 
-			// Toggle Highlights card via top strip button
-			fireEvent.click(document.querySelector("[data-toggle-highlights]")!);
-			await waitFor(() => expect(document.querySelector("[data-floating-highlights]")).toBeNull());
+			// Toggle Inspector rail via top strip button
 			fireEvent.click(document.querySelector("[data-toggle-highlights]")!);
 			await waitFor(() => expect(document.querySelector("[data-floating-highlights]")).not.toBeNull());
+			fireEvent.click(document.querySelector("[data-toggle-highlights]")!);
+			await waitFor(() => expect(document.querySelector("[data-floating-highlights]")).toBeNull());
 
 			// Switch to Code Major Mode via ModeArcSwitcher pill -> Arc Fan card
 			fireEvent.click(document.querySelector("[data-mode-switcher-trigger]")!);
@@ -380,11 +381,11 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 			expect(document.querySelector("[data-file-panel]")).toBeNull();
 			expect(document.querySelector("[data-workspace-bar]")?.getAttribute("data-borderless")).toBe("true");
 
-			// Toggle Highlights via keyboard shortcut (`highlights.toggle`: Ctrl+Shift+Alt+H on non-mac)
-			fireEvent.keyDown(window, { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true, altKey: true });
-			await waitFor(() => expect(document.querySelector("[data-floating-highlights]")).toBeNull());
+			// Toggle Inspector rail via keyboard shortcut (`highlights.toggle`: Ctrl+Shift+Alt+H on non-mac)
 			fireEvent.keyDown(window, { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true, altKey: true });
 			await waitFor(() => expect(document.querySelector("[data-floating-highlights]")).not.toBeNull());
+			fireEvent.keyDown(window, { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true, altKey: true });
+			await waitFor(() => expect(document.querySelector("[data-floating-highlights]")).toBeNull());
 		} finally {
 			await ctx.cleanup();
 		}
@@ -395,6 +396,8 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 			gitFiles: [{ path: "src/auth.ts", x: ".", y: "M" }],
 		});
 		try {
+			// Open the docked right Inspector rail (closed by default)
+			fireEvent.click(document.querySelector("[data-toggle-highlights]")!);
 			const changedPath = `${REPO}/src/auth.ts`;
 			const fileButton = await waitFor(() => {
 				const el = document.querySelector<HTMLButtonElement>(`[data-floating-highlights] [data-highlights-file="${changedPath}"]`);

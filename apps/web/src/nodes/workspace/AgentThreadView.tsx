@@ -1172,7 +1172,7 @@ export function JumpToBottomChip({
 				aria-label="Jump to bottom"
 				data-jump-to-bottom=""
 				data-jump-unread={hasUnread ? "true" : "false"}
-				className="hud-pop pointer-events-auto inline-flex h-[28px] items-center gap-1.5 rounded-[6px] border border-menu-line bg-float px-2.5 text-[12px] font-medium text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))] transition-[background-color,border-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[var(--scale-press)] motion-reduce:transition-none"
+				className="hud-pop pointer-events-auto inline-flex h-[28px] items-center gap-1.5 rounded-full border border-menu-line bg-float px-3 text-[12px] font-medium text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))] transition-[background-color,border-color,color,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[var(--scale-press)] motion-reduce:transition-none"
 			>
 				{hasUnread && (
 					<span
@@ -1663,7 +1663,7 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 	return <>{nodes}</>;
 });
 
-function LiveDescendantInspector({
+export function LiveDescendantInspector({
 	selection,
 	fallbackSubagents,
 	fallbackHerderRuns,
@@ -1928,6 +1928,8 @@ export interface AgentThreadTranscriptBodyProps {
 	mountKey?: string;
 	compact?: boolean;
 	hideHeader?: boolean;
+	/** Set false when the enclosing view docks the full-height right Inspector rail beside transcript + composer. */
+	renderInspector?: boolean;
 	onCommandError?: (message: string | undefined) => void;
 }
 
@@ -1968,6 +1970,7 @@ export function AgentThreadTranscriptBody({
 	mountKey,
 	compact = false,
 	hideHeader = false,
+	renderInspector = true,
 	onCommandError,
 }: AgentThreadTranscriptBodyProps) {
 	const hudCtx = useHudTelemetry();
@@ -1985,7 +1988,7 @@ export function AgentThreadTranscriptBody({
 
 	const [loadingMore, setLoadingMore] = useState(false);
 	const [loadingEntries, setLoadingEntries] = useState<ReadonlySet<string>>(() => new Set());
-	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(true);
+	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(false);
 	const [inspectedDescendant, setInspectedDescendant] = useState<DescendantSelection | null>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const contentRef = useRef<HTMLDivElement>(null);
@@ -2293,32 +2296,11 @@ export function AgentThreadTranscriptBody({
 
 			<div className="relative flex min-h-0 flex-1">
 				<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-					<FloatingHighlightsCard
-						open={effectiveHighlightsOpen}
-						onClose={handleCloseHighlights}
-						modeLabel={modeLabel}
-						runState={runState}
-						contextUsage={agent.contextUsage}
-						subagentsTelemetry={thread?.subagentsTelemetry}
-						herderRuns={thread?.herderRuns}
-						councils={thread?.councils}
-						processes={thread?.processes}
-						changedFiles={changedFileItems}
-						onSelectChangedFile={onSelectChangedFile}
-						onSelectDescendant={setInspectedDescendant}
-						{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
-						mutationMeta={effectiveMutationMeta}
-						{...highlightsHudProps}
-						connected={connected}
-						className="absolute top-3 right-5 z-20 max-h-[calc(100%-24px)] overflow-y-auto max-lg:hidden"
-					/>
-
 					<div
 						ref={scrollRef}
 						className={cx(
 							"min-h-0 flex-1 overflow-y-auto select-text",
 							compact ? "px-3 py-3" : "px-5 py-4",
-							!compact && effectiveHighlightsOpen && !inspectedDescendant && "lg:pr-[276px] 2xl:pr-5",
 						)}
 						data-agent-stream=""
 					>
@@ -2382,7 +2364,28 @@ export function AgentThreadTranscriptBody({
 					</div>
 					<JumpToBottomChip visible={isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} />
 				</div>
-				{inspectedDescendant && (
+				{renderInspector && !compact && (
+					<FloatingHighlightsCard
+						open={effectiveHighlightsOpen}
+						onClose={handleCloseHighlights}
+						modeLabel={modeLabel}
+						runState={runState}
+						contextUsage={agent.contextUsage}
+						subagentsTelemetry={thread?.subagentsTelemetry}
+						herderRuns={thread?.herderRuns}
+						councils={thread?.councils}
+						processes={thread?.processes}
+						changedFiles={changedFileItems}
+						onSelectChangedFile={onSelectChangedFile}
+						onSelectDescendant={setInspectedDescendant}
+						{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
+						mutationMeta={effectiveMutationMeta}
+						{...highlightsHudProps}
+						connected={connected}
+						className="max-lg:hidden"
+					/>
+				)}
+				{renderInspector && inspectedDescendant && (
 					<LiveDescendantInspector
 						selection={inspectedDescendant}
 						fallbackSubagents={thread?.subagentsTelemetry}
@@ -2458,6 +2461,8 @@ export function AgentThreadView({
 	const [scrollPinTrigger, setScrollPinTrigger] = useState(0);
 	const [loadedFiles, setLoadedFiles] = useState<{ cwd: string; paths: readonly string[] } | null>(null);
 	const [loadingFiles, setLoadingFiles] = useState(false);
+	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(false);
+	const [inspectedDescendant, setInspectedDescendant] = useState<DescendantSelection | null>(null);
 	const prevAgentIdRef = useRef(agentId);
 	const configSeqRef = useRef(0);
 
@@ -2470,6 +2475,7 @@ export function AgentThreadView({
 				setLocalOptimisticPrompts([]);
 				setDraftText("");
 				setDraftImages([]);
+				setInspectedDescendant(null);
 				setModelPrefs(loadModelPreferences());
 			}
 		}
@@ -2683,6 +2689,20 @@ export function AgentThreadView({
 			});
 	};
 
+	const effectiveHighlightsOpen = highlightsOpen ?? localHighlightsOpen;
+	const handleCloseHighlights = onCloseHighlights ?? (() => setLocalHighlightsOpen(false));
+	const resolvedChatrooms =
+		chatrooms ??
+		hudCtx?.chatrooms ??
+		(resolvedTelemetry && typeof resolvedTelemetry === "object" && "chatrooms" in resolvedTelemetry
+			? (resolvedTelemetry as { chatrooms?: HighlightsChatroomsProp }).chatrooms
+			: undefined);
+	const resolvedOnSelectChatroom = onSelectChatroom ?? hudCtx?.onSelectChatroom;
+	const highlightsHudProps = {
+		...(resolvedChatrooms !== undefined ? { chatrooms: resolvedChatrooms } : {}),
+		...(resolvedOnSelectChatroom ? { onSelectChatroom: resolvedOnSelectChatroom } : {}),
+	} as unknown as Partial<FloatingHighlightsCardProps>;
+
 	const composerHudProps = {
 		...(resolvedTelemetry !== undefined ? { telemetry: resolvedTelemetry } : {}),
 		...(resolvedServiceTier !== undefined ? { serviceTier: resolvedServiceTier } : {}),
@@ -2692,104 +2712,137 @@ export function AgentThreadView({
 	return (
 		<AgentStreamTargetProvider value={streamTarget}>
 		<div
-			className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--ws-inset,var(--color-page))] text-ink"
+			className="flex min-h-0 min-w-0 flex-1 bg-[var(--ws-inset,var(--color-page))] text-ink"
 			data-agent-thread={agent.agentId}
 			data-agent-status={runState}
 			aria-label={agentLabel(agent)}
 		>
-			<AgentThreadTranscriptBody
-				node={node}
-				nodeName={nodeName}
-				home={home}
-				agent={agent}
-				thread={thread}
-				connected={connected}
-				changedFileItems={changedFileItems}
-				onSelectChangedFile={onSelectChangedFile}
-				highlightsOpen={highlightsOpen}
-				onCloseHighlights={onCloseHighlights}
-				onAttach={onAttach}
-				onDetach={onDetach}
-				onLoadMore={onLoadMore}
-				onReadEntry={onReadEntry}
-				onCommand={onCommand}
-				onRespond={onRespond}
-				onStop={onStop}
-				onStopTask={onStopTask}
-				onArchive={onArchive}
-				onDelete={onDelete}
-				onOpenBrowser={onOpenBrowser}
-				onOpenShell={onOpenShell}
-				chatrooms={chatrooms}
-				onSelectChatroom={onSelectChatroom}
-				telemetry={resolvedTelemetry}
-				streamSource={streamSource}
-				mutationMeta={effectiveMutationMeta}
-				visibleOptimisticPrompts={visibleOptimisticPrompts}
-				scrollPinTrigger={scrollPinTrigger}
-				{...(mountKey ? { mountKey } : {})}
-				compact={compact}
-				hideHeader={hideHeader}
-				onCommandError={setCommandError}
-			/>
-
-			<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "px-3 pt-1.5 pb-3" : "px-5 pt-2 pb-4")}>
-				{commandError && (
-					<div className={cx("mx-auto mb-1.5 w-full px-1", !compact && "max-w-[780px]")}>
-						<p role="alert" className="text-[12px] text-red" data-agent-command-error="">
-							{commandError}
-						</p>
-					</div>
-				)}
-				<ComposerDock
-					value={draftText}
-					onValueChange={setDraftText}
-					images={draftImages}
-					onImagesChange={setDraftImages}
-					providers={providers}
-					provider={displayProvider}
-					modelId={displayModelId}
-					onSelectModel={handleSelectModel}
-					supportsAtomicConfig={supportsAtomicConfig}
-					canManageProviders={clientRole === "admin"}
-					onConnectProvider={onConnectProvider}
-					thinking={activeThinking}
-					onThinkingChange={handleSelectThinking}
-					sessionModes={agent.sessionModes}
-					onToggleSelfdrive={handleToggleSelfdrive}
-					contextUsage={agent.contextUsage}
-					onCompact={() => void runCmd({ type: "compact" })}
-					compacting={compacting}
+			<div className="flex min-h-0 min-w-0 flex-1 flex-col">
+				<AgentThreadTranscriptBody
+					node={node}
+					nodeName={nodeName}
+					home={home}
+					agent={agent}
+					thread={thread}
+					connected={connected}
+					changedFileItems={changedFileItems}
+					onSelectChangedFile={onSelectChangedFile}
+					highlightsOpen={effectiveHighlightsOpen}
+					onCloseHighlights={handleCloseHighlights}
+					onAttach={onAttach}
+					onDetach={onDetach}
+					onLoadMore={onLoadMore}
+					onReadEntry={onReadEntry}
+					onCommand={onCommand}
+					onRespond={onRespond}
+					onStop={onStop}
+					onStopTask={onStopTask}
+					onArchive={onArchive}
+					onDelete={onDelete}
+					onOpenBrowser={onOpenBrowser}
+					onOpenShell={onOpenShell}
+					chatrooms={chatrooms}
+					onSelectChatroom={onSelectChatroom}
+					telemetry={resolvedTelemetry}
+					streamSource={streamSource}
 					mutationMeta={effectiveMutationMeta}
-					changedFiles={compact ? undefined : changedFiles}
-					onReviewChanges={onReviewChanges}
-					{...(surfaceChips ? { surfaceChips } : {})}
-					{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
-					filePaths={resolvedFilePaths}
-					{...(recentFilePaths && recentFilePaths.length > 0 ? { recentFilePaths } : {})}
-					filePathsLoading={loadingFiles}
-					availableCommands={resolvedCommands}
-					slashCommandKind="agent"
-					running={running}
-					disabled={!connected}
-					onSubmit={handleComposerSubmit}
-					onAbort={() => void runCmd({ type: "abort" })}
-					{...(onPrewarm ? { onPrewarm: () => onPrewarm(agent.agentId) } : {})}
-					canPrewarm={
-						connected &&
-						!isSpeculativeAgentId(agent.agentId) &&
-						!agent.archived &&
-						runState === "hibernated" &&
-						Boolean(onPrewarm)
-					}
-					prewarmScopeKey={agent.agentId}
-					modelPreferences={modelPrefs}
-					onModelPreferencesChange={setModelPrefs}
+					visibleOptimisticPrompts={visibleOptimisticPrompts}
+					scrollPinTrigger={scrollPinTrigger}
+					{...(mountKey ? { mountKey } : {})}
 					compact={compact}
-					{...composerHudProps}
-					{...(compact ? { className: "max-w-none" } : {})}
+					hideHeader={hideHeader}
+					renderInspector={false}
+					onCommandError={setCommandError}
 				/>
+
+				<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "px-3 pt-1.5 pb-3" : "px-5 pt-2 pb-4")}>
+					{commandError && (
+						<div className={cx("mx-auto mb-1.5 w-full px-1", !compact && "max-w-[780px]")}>
+							<p role="alert" className="text-[12px] text-red" data-agent-command-error="">
+								{commandError}
+							</p>
+						</div>
+					)}
+					<ComposerDock
+						value={draftText}
+						onValueChange={setDraftText}
+						images={draftImages}
+						onImagesChange={setDraftImages}
+						providers={providers}
+						provider={displayProvider}
+						modelId={displayModelId}
+						onSelectModel={handleSelectModel}
+						supportsAtomicConfig={supportsAtomicConfig}
+						canManageProviders={clientRole === "admin"}
+						onConnectProvider={onConnectProvider}
+						thinking={activeThinking}
+						onThinkingChange={handleSelectThinking}
+						sessionModes={agent.sessionModes}
+						onToggleSelfdrive={handleToggleSelfdrive}
+						contextUsage={agent.contextUsage}
+						onCompact={() => void runCmd({ type: "compact" })}
+						compacting={compacting}
+						mutationMeta={effectiveMutationMeta}
+						changedFiles={compact || effectiveHighlightsOpen ? undefined : changedFiles}
+						onReviewChanges={onReviewChanges}
+						{...(surfaceChips ? { surfaceChips } : {})}
+						{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
+						filePaths={resolvedFilePaths}
+						{...(recentFilePaths && recentFilePaths.length > 0 ? { recentFilePaths } : {})}
+						filePathsLoading={loadingFiles}
+						availableCommands={resolvedCommands}
+						slashCommandKind="agent"
+						running={running}
+						disabled={!connected}
+						onSubmit={handleComposerSubmit}
+						onAbort={() => void runCmd({ type: "abort" })}
+						{...(onPrewarm ? { onPrewarm: () => onPrewarm(agent.agentId) } : {})}
+						canPrewarm={
+							connected &&
+							!isSpeculativeAgentId(agent.agentId) &&
+							!agent.archived &&
+							runState === "hibernated" &&
+							Boolean(onPrewarm)
+						}
+						prewarmScopeKey={agent.agentId}
+						modelPreferences={modelPrefs}
+						onModelPreferencesChange={setModelPrefs}
+						compact={compact}
+						{...composerHudProps}
+						{...(compact ? { className: "max-w-none" } : {})}
+					/>
+				</div>
 			</div>
+
+			{!compact && (
+				<FloatingHighlightsCard
+					open={effectiveHighlightsOpen}
+					onClose={handleCloseHighlights}
+					subagentsTelemetry={thread?.subagentsTelemetry}
+					herderRuns={thread?.herderRuns}
+					councils={thread?.councils}
+					processes={thread?.processes}
+					changedFiles={changedFileItems}
+					onSelectChangedFile={onSelectChangedFile}
+					onSelectDescendant={setInspectedDescendant}
+					{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
+					mutationMeta={effectiveMutationMeta}
+					{...highlightsHudProps}
+					connected={connected}
+					className="max-lg:hidden"
+				/>
+			)}
+			{inspectedDescendant && (
+				<LiveDescendantInspector
+					selection={inspectedDescendant}
+					fallbackSubagents={thread?.subagentsTelemetry}
+					fallbackHerderRuns={thread?.herderRuns}
+					fallbackCouncils={thread?.councils}
+					connected={connected}
+					onClose={() => setInspectedDescendant(null)}
+					{...(onStopTask ? { onStopTask: (target) => onStopTask(agent.agentId, target) } : {})}
+				/>
+			)}
 		</div>
 		</AgentStreamTargetProvider>
 	);
