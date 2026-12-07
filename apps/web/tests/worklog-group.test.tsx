@@ -313,4 +313,52 @@ describe("WorklogGroupView default-folded thinking & tool calls", () => {
 		rerender(<StreamingThinkingBlock thinking="Line 1\nLine 2\nLine 3\nLine 4\nLine 5" defaultExpanded />);
 		expect(scrollEl.scrollTop).toBe(840);
 	});
+
+	it("renders Markdown (bold, lists, inline code, fenced code blocks) inside both streaming and settled thinking blocks", () => {
+		const mdThinking = [
+			"### Plan",
+			"",
+			"Check **lock ordering** in `agent-telemetry.ts`:",
+			"",
+			"- Clamp `effectiveMs` to at least 250ms",
+			"- Apply continuous-time EMA",
+			"",
+			"```ts",
+			"const alpha = 1 - Math.exp(-dt / 500);",
+			"```",
+		].join("\n");
+
+		const { container } = render(<StreamingThinkingBlock thinking={mdThinking} defaultExpanded />);
+		const body = container.querySelector<HTMLElement>("[data-thinking-body]")!;
+		expect(body.querySelector(".prose-thinking")).not.toBeNull();
+		expect(body.querySelector("h3")?.textContent).toBe("Plan");
+		expect(body.querySelector("strong")?.textContent).toBe("lock ordering");
+		expect(body.querySelector("code.code-chip")?.textContent).toBe("agent-telemetry.ts");
+		expect(body.querySelectorAll("ul li").length).toBe(2);
+		expect(body.querySelector("pre")?.textContent).toContain("const alpha = 1 - Math.exp(-dt / 500);");
+
+		// Settled WorklogGroupView thinking step also renders Markdown via `.prose-thinking`.
+		const settledBlock = groupTranscriptEntries([
+			{
+				id: "e-t1",
+				type: "message",
+				parentId: null,
+				timestamp: "2026-12-07T00:00:00.000Z",
+				message: {
+					role: "assistant",
+					content: [{ type: "thinking", thinking: mdThinking }],
+				},
+			},
+		])[0];
+		expect(settledBlock?.kind).toBe("worklog");
+		if (settledBlock?.kind === "worklog") {
+			const settled = render(<WorklogGroupView block={settledBlock} defaultExpanded defaultThinkingExpanded />);
+			const detail = settled.container.querySelector<HTMLElement>("[data-worklog-step-detail]")!;
+			expect(detail.querySelector(".prose-thinking")).not.toBeNull();
+			expect(detail.querySelector("strong")?.textContent).toBe("lock ordering");
+			expect(detail.querySelector("code.code-chip")?.textContent).toBe("agent-telemetry.ts");
+			expect(detail.querySelectorAll("ul li").length).toBe(2);
+			settled.unmount();
+		}
+	});
 });

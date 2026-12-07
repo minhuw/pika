@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CodeBlock, OutputBlock } from "../../components/code";
+import { StreamingMarkdown } from "../../components/StreamingMarkdown";
 import { cx } from "../../components/ui";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui-shadcn/collapsible";
 import { formatCount } from "../../lib/format";
@@ -844,12 +845,15 @@ function stepLivePreview(step: WorklogStep): string {
 const THINKING_FOLLOW_THRESHOLD_PX = 24;
 
 /**
- * Scrollable thinking transcript body (`max-h-72 overflow-auto`) that automatically follows the latest
- * streamed tokens whenever a live thinking block is expanded, while yielding immediately if the user
- * scrolls upward to read earlier reasoning (and re-attaching once scrolled back within 24px of bottom).
+ * Scrollable Markdown thinking body (`max-h-72 overflow-auto`) shared by `StreamingThinkingBlock`
+ * and `WorklogThinkingRow` across Agent and Conversations views:
+ * - Renders GFM Markdown (bold, lists, inline code, fenced code blocks, tables) via block-memoized `StreamingMarkdown`.
+ * - Automatically stays scrolled to the latest tokens while live (observing both outer & inner content height),
+ *   pausing immediately if the user scrolls upward and resuming when scrolled back within 24px of bottom.
  */
 function ThinkingScrollBody({ text, open, isLive }: { text: string; open: boolean; isLive: boolean }) {
 	const scrollRef = useRef<HTMLDivElement>(null);
+	const contentRef = useRef<HTMLDivElement>(null);
 	const pinnedRef = useRef(true);
 	const prevOpenRef = useRef(false);
 
@@ -884,14 +888,16 @@ function ThinkingScrollBody({ text, open, isLive }: { text: string; open: boolea
 
 	useEffect(() => {
 		if (!open || !isLive || typeof ResizeObserver === "undefined") return;
-		const el = scrollRef.current;
-		if (!el) return;
+		const scrollEl = scrollRef.current;
+		const contentEl = contentRef.current;
+		if (!scrollEl) return;
 		const ro = new ResizeObserver(() => {
 			if (pinnedRef.current && scrollRef.current) {
 				scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
 			}
 		});
-		ro.observe(el);
+		ro.observe(scrollEl);
+		if (contentEl) ro.observe(contentEl);
 		return () => ro.disconnect();
 	}, [open, isLive]);
 
@@ -900,9 +906,11 @@ function ThinkingScrollBody({ text, open, isLive }: { text: string; open: boolea
 			ref={scrollRef}
 			onScroll={handleScroll}
 			data-thinking-scroll=""
-			className="max-h-72 overflow-auto text-[12px] leading-relaxed whitespace-pre-wrap text-muted select-text"
+			className="max-h-72 overflow-auto pr-1 select-text"
 		>
-			{text}
+			<div ref={contentRef}>
+				<StreamingMarkdown text={text} streaming={isLive} showCursor={false} className="prose-thinking" />
+			</div>
 		</div>
 	);
 }

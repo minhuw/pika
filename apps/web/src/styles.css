@@ -652,6 +652,49 @@
 		accent-color: var(--color-accent);
 	}
 
+	/* Compact Markdown prose tuned for expanded Thinking disclosures (`12px` subtle scale). */
+	.prose-thinking {
+		font-size: 12px;
+		line-height: 1.55;
+		color: var(--color-muted);
+	}
+	.prose-thinking > * + * {
+		margin-top: 0.45em;
+	}
+	.prose-thinking h1,
+	.prose-thinking h2,
+	.prose-thinking h3,
+	.prose-thinking h4 {
+		font-size: 12px;
+		font-weight: 600;
+		color: var(--color-ink);
+		margin-top: 0.7em;
+		margin-bottom: 0.2em;
+	}
+	.prose-thinking strong {
+		font-weight: 600;
+		color: var(--color-ink);
+	}
+	.prose-thinking ul,
+	.prose-thinking ol {
+		padding-left: 1.35em;
+	}
+	.prose-thinking li + li {
+		margin-top: 0.15em;
+	}
+	.prose-thinking .code-chip {
+		font-size: 11px;
+		padding: 0.08em 0.34em;
+	}
+	.prose-thinking .code-block {
+		font-size: 11px;
+		line-height: 1.5;
+		padding: 0.45rem 0.65rem;
+	}
+	.prose-thinking table {
+		font-size: 11px;
+	}
+
 	.code-block {
 		font-family: var(--font-mono);
 		font-size: 13px;
