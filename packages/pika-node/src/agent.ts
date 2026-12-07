@@ -55,6 +55,7 @@ import {
 	conversationToolsRequireRecycle,
 	DEFAULT_COALESCE_MS,
 	IDLE_HIBERNATE_MS,
+	normalizeAgentSessionName,
 	normalizeConversationTools,
 	PREWARM_IDLE_HIBERNATE_MS,
 	readSessionFileHeader,
@@ -328,6 +329,43 @@ function normalizeSessionIds(rootSessionId: string, sessionId: string, existing?
 	}
 	add(sessionId);
 	return out;
+}
+
+/**
+ * Reads the latest `session_info` display name from a JSONL session file, matching Pi's
+ * `SessionManager.getSessionName()` (latest `session_info` wins; empty name clears the title).
+ */
+export function readSessionNameFromFile(filePath: string): string | undefined {
+	if (!existsSync(filePath)) return undefined;
+	try {
+		const text = readFileSync(filePath, "utf8");
+		if (!text.includes('"session_info"')) return undefined;
+		let latest: string | undefined;
+		for (const line of text.split("\n")) {
+			if (!line.includes('"session_info"')) continue;
+			try {
+				const parsed = JSON.parse(line) as { type?: unknown; name?: unknown };
+				if (parsed.type === "session_info") {
+					latest = normalizeAgentSessionName(parsed.name);
+				}
+			} catch {
+				/* ignore malformed line */
+			}
+		}
+		return latest;
+	} catch {
+		return undefined;
+	}
+}
+
+function readSessionNameFromParsedEntries(entries: ParsedSessionLines["entries"]): string | undefined {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const parsed = entries[i]?.parsed as { type?: unknown; name?: unknown } | undefined;
+		if (parsed?.type === "session_info") {
+			return normalizeAgentSessionName(parsed.name);
+		}
+	}
+	return undefined;
 }
 
 function readSessionKindFromFile(filePath: string): AgentKind | undefined {
@@ -664,6 +702,7 @@ export class AgentManager {
 
 	#loadCatalog(): void {
 		this.#loadSessionIndex();
+		let backfilledNames = false;
 
 		// 1. Coding Agents (`$PIKA_NODE_HOME/agents.json` — strictly kind: "agent")
 		const agentsPath = this.#options.paths.agents;
@@ -692,6 +731,10 @@ export class AgentManager {
 										...(rec.projectName ? { projectName: rec.projectName } : {}),
 									})
 								: undefined;
+						const catalogName = normalizeAgentSessionName(rec.name);
+						const resolvedName =
+							catalogName ?? (typeof rec.sessionFile === "string" && rec.sessionFile ? readSessionNameFromFile(rec.sessionFile) : undefined);
+						if (resolvedName && resolvedName !== rec.name) backfilledNames = true;
 						const normalized: CatalogAgentRecord = {
 							agentId: rec.agentId,
 							sessionId: rec.sessionId,
@@ -700,7 +743,7 @@ export class AgentManager {
 							kind: "agent",
 							cwd: rec.cwd,
 							realCwd,
-							...(rec.name ? { name: rec.name } : {}),
+							...(resolvedName ? { name: resolvedName } : {}),
 							archived: Boolean(rec.archived),
 							pinned: Boolean(rec.pinned),
 							generation: typeof rec.generation === "number" ? rec.generation : 1,
@@ -771,6 +814,10 @@ export class AgentManager {
 						const rootSessionId = rec.rootSessionId || rec.sessionId;
 						const realCwd = rec.realCwd || rec.cwd;
 						const sessionIds = normalizeSessionIds(rootSessionId, rec.sessionId, rec.sessionIds);
+						const catalogName = normalizeAgentSessionName(rec.name);
+						const resolvedName =
+							catalogName ?? (typeof rec.sessionFile === "string" && rec.sessionFile ? readSessionNameFromFile(rec.sessionFile) : undefined);
+						if (resolvedName && resolvedName !== rec.name) backfilledNames = true;
 						const normalized: CatalogAgentRecord = {
 							agentId: rec.agentId,
 							sessionId: rec.sessionId,
@@ -779,7 +826,7 @@ export class AgentManager {
 							kind: "conversation",
 							cwd: rec.cwd,
 							realCwd,
-							...(rec.name ? { name: rec.name } : {}),
+							...(resolvedName ? { name: resolvedName } : {}),
 							archived: Boolean(rec.archived),
 							pinned: Boolean(rec.pinned),
 							generation: typeof rec.generation === "number" ? rec.generation : 1,
@@ -832,6 +879,10 @@ export class AgentManager {
 			if (session && !this.#bySessionId.has(sid)) {
 				this.#bySessionId.set(sid, session);
 			}
+		}
+
+		if (backfilledNames) {
+			this.#saveCatalog();
 		}
 	}
 
@@ -1000,17 +1051,30 @@ export class AgentManager {
 		};
 	}
 
+	#applySessionName(session: ManagedSession, rawName: string | null | undefined): boolean {
+		if (rawName === undefined) return false;
+		const next = rawName === null ? undefined : normalizeAgentSessionName(rawName);
+		if (next === session.record.name) return false;
+		if (next) {
+			session.record.name = next;
+		} else {
+			delete session.record.name;
+		}
+		return true;
+	}
+
 	#info(session: ManagedSession): AgentInfo {
 		const r = session.record;
 		const isConversation = r.kind === "conversation";
 		const activeDescendants = session.worker ? Math.max(0, Math.floor(session.worker.activeDescendants)) : 0;
 		const telemetry = this.#telemetryForInfo(session);
+		const safeName = normalizeAgentSessionName(r.name);
 		return {
 			agentId: r.agentId,
 			sessionId: r.sessionId,
 			rootSessionId: r.rootSessionId,
 			cwd: r.cwd,
-			...(r.name ? { name: r.name } : {}),
+			...(safeName ? { name: safeName } : {}),
 			runState: r.runState,
 			archived: r.archived,
 			pinned: r.pinned,
@@ -1554,6 +1618,7 @@ export class AgentManager {
 			case "ready": {
 				clearTimeout(readyTimer);
 				const rotated = this.#recordSessionLink(session, msg.sessionId || session.record.sessionId, msg.sessionFile);
+				const nameChanged = this.#applySessionName(session, msg.name);
 				session.record.leafId = msg.leafId ?? session.record.leafId;
 				if (msg.provider) session.record.provider = msg.provider;
 				if (msg.model) session.record.model = msg.model;
@@ -1569,9 +1634,12 @@ export class AgentManager {
 				session.record.runState = worker.pendingInitialPrompt ? "running" : "idle";
 				session.record.updatedAt = Date.now();
 				worker.resolveReady();
-				if (rotated) {
+				if (rotated || nameChanged) {
 					this.#saveCatalog();
 					this.#options.relayBridge?.onAgentUpsert?.(this.#recordSnapshot(session));
+					if (nameChanged && session.record.kind !== "conversation") {
+						this.#options.relayBridge?.onCatalogChanged?.();
+					}
 				}
 				this.#options.onChanged?.();
 				this.#options.broadcast({
@@ -1645,6 +1713,7 @@ export class AgentManager {
 				if (!msg.sessionId && msg.sessionFile) {
 					this.#recordSessionLink(session, session.record.sessionId, msg.sessionFile);
 				}
+				const nameChanged = this.#applySessionName(session, msg.name);
 				if (msg.provider) session.record.provider = msg.provider;
 				if (msg.model) session.record.model = msg.model;
 				if (msg.thinking) session.record.thinking = msg.thinking;
@@ -1669,10 +1738,10 @@ export class AgentManager {
 					this.#checkDrainWaiters();
 				}
 				this.#saveCatalog();
-				if (prev !== next) {
+				if (prev !== next || nameChanged) {
 					this.#options.onChanged?.();
 				}
-				if (rotated) {
+				if (rotated || nameChanged) {
 					this.#options.relayBridge?.onAgentUpsert?.(this.#recordSnapshot(session));
 					if (session.record.kind !== "conversation") {
 						this.#options.relayBridge?.onCatalogChanged?.();
@@ -2650,6 +2719,16 @@ export class AgentManager {
 		const branch = buildBranchOrder(parsed, session.record.leafId);
 		const latestLeaf = branch.at(-1)?.id ?? session.record.leafId ?? null;
 		session.record.leafId = latestLeaf;
+		if (!session.record.name && parsed.entries.length > 0) {
+			const fileName = readSessionNameFromParsedEntries(parsed.entries);
+			if (fileName && this.#applySessionName(session, fileName)) {
+				this.#saveCatalog();
+				this.#options.relayBridge?.onAgentUpsert?.(this.#recordSnapshot(session));
+				if (session.record.kind !== "conversation") {
+					this.#options.relayBridge?.onCatalogChanged?.();
+				}
+			}
+		}
 
 		let slice: ParsedSessionLines["entries"];
 		let hasMoreBefore = false;
@@ -2941,6 +3020,7 @@ export class AgentManager {
 			const agentId = indexed?.agentId ?? newId();
 			const now = Date.now();
 			const project = kind === "agent" ? await resolveDirectoryProjectIdentity(realCwd, this.#nodeId()) : undefined;
+			const resumedName = readSessionNameFromFile(sessionFile);
 			const record: CatalogAgentRecord = {
 				agentId,
 				sessionId,
@@ -2949,6 +3029,7 @@ export class AgentManager {
 				kind,
 				cwd,
 				realCwd,
+				...(resumedName ? { name: resumedName } : {}),
 				archived: false,
 				pinned: false,
 				generation: 0,
@@ -2975,13 +3056,17 @@ export class AgentManager {
 			if (session.evictPromise) {
 				await session.evictPromise;
 			}
-			if (session.record.sessionId !== sessionId && session.worker) {
+			const switchingSession = session.record.sessionId !== sessionId;
+			if (switchingSession && session.worker) {
 				const evicted = await this.#evictWorker(session);
 				if (!evicted && session.worker) {
 					throw new NodeError("busy", `agent ${session.record.agentId} has active descendants and cannot switch sessions`);
 				}
 			}
 			this.#recordSessionLink(session, sessionId, sessionFile);
+			if (switchingSession || !session.record.name) {
+				this.#applySessionName(session, readSessionNameFromFile(sessionFile) ?? null);
+			}
 			session.record.archived = false;
 			session.record.updatedAt = Date.now();
 			if (session.record.kind !== "conversation" && existsSync(session.record.realCwd)) {

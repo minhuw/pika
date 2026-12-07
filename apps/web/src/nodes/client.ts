@@ -961,6 +961,29 @@ function parseSlashCommands(raw: unknown): AgentSlashCommand[] | undefined {
 	return out;
 }
 
+function cleanSessionInfoName(raw: unknown): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const cleaned = sanitize(raw).replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+	return cleaned || undefined;
+}
+
+function latestSessionInfoName(entries: readonly AgentAttachEntry[]): string | undefined {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const item = asRecord(entries[i]);
+		if (item?.type === "session_info") {
+			return cleanSessionInfoName(item.name);
+		}
+	}
+	return undefined;
+}
+
+function withAgentSessionName(agent: AgentInfo, nextName: string | undefined): AgentInfo {
+	if (nextName === agent.name) return agent;
+	if (nextName) return { ...agent, name: nextName };
+	const { name: _dropped, ...rest } = agent;
+	return rest;
+}
+
 /** Untrusted metadata from a managed `AgentSession` or `Conversation`, cleaned for display. */
 export function cleanAgent(info: AgentInfo): AgentInfo {
 	const name = typeof info.name === "string" ? sanitize(info.name).trim() : "";
@@ -2533,6 +2556,14 @@ export class NodesClient {
 		const sessionChanged = Boolean(nextSessionId && current.sessionId && nextSessionId !== current.sessionId);
 		const replaceEntries = result.resync || meta.resetEntries || !meta.afterEntryId || sessionChanged;
 		const nextEntries = replaceEntries ? [...result.entries] : mergeEntriesById(current.entries, result.entries, false);
+		if (rawAgent && !rawAgent.name) {
+			const fallbackName = latestSessionInfoName(nextEntries);
+			if (fallbackName) {
+				entry.rawAgents = entry.rawAgents.map((item) =>
+					item.agentId === agentId ? withAgentSessionName(item, fallbackName) : item,
+				);
+			}
+		}
 		const nextCommands = cleanedCommands !== undefined ? cleanedCommands : current.availableCommands;
 		const nextLastKnownCommands =
 			cleanedCommands && cleanedCommands.length > 0
@@ -5165,7 +5196,28 @@ export class NodesClient {
 						streamingMessages: clearsStreaming ? [] : this.#streamStore.peekStreamingMessages(node, agentId),
 						bashExecutions: clearsBash ? [] : this.#streamStore.peekBashExecutions(node, agentId),
 					});
-					entry.rawAgents = entry.rawAgents.map((item) => (item.agentId === agentId ? { ...item, leafId: record.id } : item));
+					const sessionInfoUpdate = record.type === "session_info";
+					const nextSessionName = sessionInfoUpdate ? cleanSessionInfoName(record.name) : undefined;
+					entry.rawAgents = entry.rawAgents.map((item) => {
+						if (item.agentId !== agentId) return item;
+						const updated = { ...item, leafId: record.id };
+						return sessionInfoUpdate ? withAgentSessionName(updated, nextSessionName) : updated;
+					});
+					this.#reprojectAgents(entry);
+					structuralChanged = true;
+				}
+				break;
+			}
+			case "session_info_changed": {
+				const nextName = cleanSessionInfoName((event as { name?: unknown }).name);
+				let updatedName = false;
+				entry.rawAgents = entry.rawAgents.map((item) => {
+					if (item.agentId !== agentId) return item;
+					const next = withAgentSessionName(item, nextName);
+					if (next !== item) updatedName = true;
+					return next;
+				});
+				if (updatedName) {
 					this.#reprojectAgents(entry);
 					structuralChanged = true;
 				}
@@ -5435,6 +5487,7 @@ export function paneLabel(terminal: TerminalInfo): string {
 export function agentLabel(agent: AgentInfo): string {
 	const name = sanitize(agent.name).trim();
 	if (name) return name;
+	if (agent.kind === "conversation") return "New conversation";
 	const cwd = sanitize(agent.cwd);
 	const folder = cwd.slice(cwd.lastIndexOf("/") + 1);
 	return folder || sanitize(agent.model) || agent.agentId;

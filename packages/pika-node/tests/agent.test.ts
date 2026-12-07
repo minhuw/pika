@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	isAgentAttachResult,
+	isAgentInfo,
 	isAgentSlashCommand,
 	LIMITS,
 	parseNodeMessage,
@@ -25,11 +26,13 @@ import {
 	type NodeMessage,
 	type OversizedSessionEntryStub,
 } from "@pika/protocol/protocol";
+import { readSessionNameFromFile } from "../src/agent.ts";
 import {
 	collectAvailableCommands,
 	DeltaCoalescer,
 	extractContextUsage,
 	getOrCreateSessionModesRegistry,
+	normalizeAgentSessionName,
 	probeHeadlessBuiltins,
 	readSessionModes,
 	resolveAgentModulePaths,
@@ -70,6 +73,7 @@ function createEnv(
 		workerPath?: string;
 		injectFauxProvider?: boolean;
 		skipAgentModules?: boolean;
+		beforeDaemon?: (home: ReturnType<typeof tempHome>, workspace: ReturnType<typeof tempWorkspace>) => void;
 	} = {},
 ): TestEnv {
 	const home = tempHome();
@@ -82,6 +86,7 @@ function createEnv(
 		...(options.hostWorkerMaxOldSpaceMb ? { hostWorkerMaxOldSpaceMb: options.hostWorkerMaxOldSpaceMb } : {}),
 		...(options.optionalModules ? { optionalModules: options.optionalModules } : {}),
 	});
+	options.beforeDaemon?.(home, workspace);
 
 	const daemon = new Daemon({
 		paths: home,
@@ -1025,4 +1030,232 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		const trustJson = JSON.parse(readFileSync(trustFile, "utf8")) as Record<string, boolean>;
 		expect(Object.values(trustJson)).toContain(true);
 	}, 30_000);
+
+	it("sanitizes session_info names to satisfy protocol AgentInfo label bounds and reads latest JSONL session_info", () => {
+		const dirty = `Dirty\nName\t\x1b[31m-${"z".repeat(200)}`;
+		const cleaned = normalizeAgentSessionName(dirty);
+		expect(cleaned).toBeDefined();
+		expect(cleaned!.length).toBeLessThanOrEqual(LIMITS.maxAgentName);
+		expect(cleaned!.startsWith("Dirty Name -zzz")).toBe(true);
+		expect(
+			isAgentInfo({
+				agentId: "a1234567890abcdef",
+				sessionId: "sess_1",
+				rootSessionId: "sess_1",
+				cwd: "/tmp/project",
+				name: cleaned,
+				runState: "idle",
+				archived: false,
+				pinned: false,
+				generation: 1,
+				leafId: null,
+				pendingRequests: [],
+			}),
+		).toBe(true);
+
+		// Surrogate pair right at the 120-code-unit boundary must never split into a lone high surrogate.
+		const withEmoji = `${"a".repeat(LIMITS.maxAgentName - 1)}😀tail`;
+		const emojiClamped = normalizeAgentSessionName(withEmoji);
+		expect(emojiClamped).toBe("a".repeat(LIMITS.maxAgentName - 1));
+		expect(normalizeAgentSessionName("   \r\n\t  ")).toBeUndefined();
+
+		const home = tempHome();
+		ensureDirs(home);
+		const file = join(home.agentSessions, "session-name-parse.jsonl");
+		writeFileSync(
+			file,
+			[
+				JSON.stringify({ type: "session", version: 3, id: "sess_parse", timestamp: "2026-01-01T00:00:00.000Z", cwd: "/tmp" }),
+				JSON.stringify({ type: "session_info", id: "e1", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", name: "First title" }),
+				"{not valid json",
+				JSON.stringify({ type: "session_info", id: "e2", parentId: "e1", timestamp: "2026-01-01T00:00:02.000Z", name: "Refined\nTitle" }),
+			].join("\n") + "\n",
+			"utf8",
+		);
+		expect(readSessionNameFromFile(file)).toBe("Refined Title");
+
+		// Explicit empty session_info clears the title, matching Pi SessionManager.getSessionName().
+		writeFileSync(
+			file,
+			[
+				JSON.stringify({ type: "session_info", id: "e1", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", name: "First title" }),
+				JSON.stringify({ type: "session_info", id: "e2", parentId: "e1", timestamp: "2026-01-01T00:00:02.000Z", name: "" }),
+			].join("\n") + "\n",
+			"utf8",
+		);
+		expect(readSessionNameFromFile(file)).toBeUndefined();
+		home.cleanup();
+	});
+
+	it("backfills missing agent and conversation names from local JSONL session_info on catalog load without waking workers", async () => {
+		const env = createEnv({
+			beforeDaemon(home, workspace) {
+				const agentSessionFile = join(home.agentSessions, "sess_agent_bf.jsonl");
+				writeFileSync(
+					agentSessionFile,
+					[
+						JSON.stringify({ type: "session", version: 3, id: "sess_agent_bf", timestamp: "2026-01-01T00:00:00.000Z", cwd: workspace.dir }),
+						JSON.stringify({ type: "session_info", id: "e1", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", name: "Fix agent-host title sync" }),
+					].join("\n") + "\n",
+					"utf8",
+				);
+				const convDir = join(home.conversationsDir, "sess_conv_bf");
+				mkdirSync(convDir, { recursive: true });
+				const convSessionFile = join(convDir, "sess_conv_bf.jsonl");
+				writeFileSync(
+					convSessionFile,
+					[
+						JSON.stringify({ type: "session", version: 3, id: "sess_conv_bf", timestamp: "2026-01-01T00:00:00.000Z", cwd: convDir }),
+						JSON.stringify({
+							type: "session_info",
+							id: "e1",
+							parentId: null,
+							timestamp: "2026-01-01T00:00:01.000Z",
+							name: "Critique infrastructure benchmark methodology",
+						}),
+					].join("\n") + "\n",
+					"utf8",
+				);
+
+				writeFileSync(
+					home.agents,
+					JSON.stringify({
+						version: 1,
+						agents: [
+							{
+								agentId: "a1111111111111111",
+								sessionId: "sess_agent_bf",
+								rootSessionId: "sess_agent_bf",
+								sessionIds: ["sess_agent_bf"],
+								kind: "agent",
+								cwd: workspace.dir,
+								realCwd: workspace.dir,
+								archived: false,
+								pinned: false,
+								generation: 1,
+								leafId: "e1",
+								sessionFile: agentSessionFile,
+								createdAt: 1000,
+								updatedAt: 2000,
+								runState: "hibernated",
+							},
+						],
+					}),
+					"utf8",
+				);
+				writeFileSync(
+					home.conversations,
+					JSON.stringify({
+						version: 1,
+						conversations: [
+							{
+								agentId: "a2222222222222222",
+								sessionId: "sess_conv_bf",
+								rootSessionId: "sess_conv_bf",
+								sessionIds: ["sess_conv_bf"],
+								kind: "conversation",
+								cwd: convDir,
+								realCwd: convDir,
+								archived: false,
+								pinned: false,
+								generation: 1,
+								leafId: "e1",
+								sessionFile: convSessionFile,
+								createdAt: 1000,
+								updatedAt: 3000,
+								runState: "hibernated",
+							},
+						],
+					}),
+					"utf8",
+				);
+			},
+		});
+
+		expect(env.daemon.agents.liveCount).toBe(0);
+		const c = env.connect("admin", "backfill-peer");
+		const { agents } = await c.request<{ agents: AgentInfo[] }>("agent.list", {});
+		const ag = agents.find((item) => item.agentId === "a1111111111111111");
+		const conv = agents.find((item) => item.agentId === "a2222222222222222");
+		expect(ag?.name).toBe("Fix agent-host title sync");
+		expect(conv?.name).toBe("Critique infrastructure benchmark methodology");
+		expect(env.daemon.agents.liveCount).toBe(0);
+
+		// Backfilled names must be persisted back to disk so future loads need no scan.
+		const savedAgents = JSON.parse(readFileSync(env.home.agents, "utf8")) as { agents: Array<{ agentId: string; name?: string }> };
+		const savedConvs = JSON.parse(readFileSync(env.home.conversations, "utf8")) as { conversations: Array<{ agentId: string; name?: string }> };
+		expect(savedAgents.agents[0]?.name).toBe("Fix agent-host title sync");
+		expect(savedConvs.conversations[0]?.name).toBe("Critique infrastructure benchmark methodology");
+	});
+
+	it("propagates live model-summarized session_info names from real agent-host + session-name to AgentInfo, catalog, and wake cycles without duplicate session_info", async () => {
+		const realWorker = join(ROOT, "src", "agent-host.ts");
+		const env = createEnv({
+			workerPath: realWorker,
+			skipAgentModules: false,
+			injectFauxProvider: true,
+			idleHibernateMs: 2_500,
+		});
+		const c = env.connect("admin", "session-name-peer");
+
+		// Spawn an unnamed agent so `session-name` summarizes it after the first completed run.
+		const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
+			cwd: env.workspace.dir,
+			provider: "pika-host-faux",
+			model: "test",
+		});
+		expect(agent.name).toBeUndefined();
+
+		const namedStatus = c.inbox.next(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === agent.agentId &&
+				typeof (m.agent as AgentInfo).name === "string" &&
+				((m.agent as AgentInfo).name ?? "").length > 0,
+			15_000,
+			"agent.status with model-summarized session name",
+		);
+
+		await c.request("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "prompt", message: "Summarize how agent-host propagates session titles" },
+		});
+
+		const updated = (await namedStatus).agent as AgentInfo;
+		expect(updated.name).toBeTruthy();
+		expect(isAgentInfo(updated)).toBe(true);
+
+		const { agents } = await c.request<{ agents: AgentInfo[] }>("agent.list", {});
+		expect(agents.find((a) => a.agentId === agent.agentId)?.name).toBe(updated.name);
+
+		const persisted = JSON.parse(readFileSync(env.home.agents, "utf8")) as { agents: Array<{ agentId: string; name?: string; sessionFile?: string }> };
+		const savedRec = persisted.agents.find((a) => a.agentId === agent.agentId);
+		expect(savedRec?.name).toBe(updated.name);
+		expect(savedRec?.sessionFile).toBeTruthy();
+
+		const countSessionInfo = () =>
+			readFileSync(savedRec!.sessionFile!, "utf8")
+				.split("\n")
+				.filter((line) => {
+					if (!line.trim()) return false;
+					try {
+						return (JSON.parse(line) as { type?: string }).type === "session_info";
+					} catch {
+						return false;
+					}
+				}).length;
+		const beforeWakeCount = countSessionInfo();
+		expect(beforeWakeCount).toBe(1);
+
+		// Hibernate and wake the worker: must preserve the name WITHOUT appending a duplicate `session_info` line.
+		await until(() => env.daemon.agents.liveCount === 0, 10_000, "named agent hibernated");
+		await c.request("agent.command", {
+			agentId: agent.agentId,
+			command: { type: "prompt", message: "Follow-up after hibernation" },
+		});
+		await until(() => env.daemon.agents.liveCount === 1, 10_000, "named agent woken");
+		expect(countSessionInfo()).toBe(1);
+		const afterWakeList = await c.request<{ agents: AgentInfo[] }>("agent.list", {});
+		expect(afterWakeList.agents.find((a) => a.agentId === agent.agentId)?.name).toBe(updated.name);
+	}, 35_000);
 });

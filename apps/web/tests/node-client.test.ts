@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { compareCheckouts, liveBridge, NodesClient } from "../src/nodes/client";
+import { agentLabel, compareCheckouts, liveBridge, NodesClient } from "../src/nodes/client";
 import { toBase64Url, type AgentInfo, type Body, type Checkout, type TerminalInfo } from "../src/nodes/contract";
 import { gitCheckout, worktree } from "./support/checkouts";
 import { MemoryKeyStore } from "../src/nodes/identity";
@@ -801,6 +801,111 @@ describe("Deck client", () => {
 		expect(c.getSnapshot().nodes).toEqual([]);
 		// Cryptographic TOFU pin stays preserved in storage so a compromised server cannot erase it by omission.
 		expect((await store.pins()).map((p) => p.node)).toEqual(["node-1"]);
+	});
+	it("updates agent labels from agent.status, live session_info events, and attach entries, and uses a clean unnamed conversation fallback", async () => {
+		const initialConversation: AgentInfo = {
+			agentId: "ag-conv-1",
+			sessionId: "sess_25adbfc369b93ad58e41025b",
+			rootSessionId: "sess_25adbfc369b93ad58e41025b",
+			cwd: "/Users/me/.pika-node/conversations/sess_25adbfc369b93ad58e41025b",
+			kind: "conversation",
+			runState: "idle",
+			archived: false,
+			pinned: false,
+			generation: 1,
+			leafId: null,
+			pendingRequests: [],
+			conversationTools: { browser: false, mcp: true, memory: true, web: true },
+		};
+		const initialCoding: AgentInfo = {
+			agentId: "ag-code-1",
+			sessionId: "sess_code_1",
+			rootSessionId: "sess_code_1",
+			cwd: "/Users/me/Code/carrel",
+			kind: "agent",
+			runState: "idle",
+			archived: false,
+			pinned: false,
+			generation: 1,
+			leafId: null,
+			pendingRequests: [],
+		};
+
+		expect(agentLabel(initialConversation)).toBe("New conversation");
+		expect(agentLabel(initialCoding)).toBe("carrel");
+		expect(agentLabel({ ...initialConversation, name: "Assessing a Defensible 100-Server Study Sample" })).toBe(
+			"Assessing a Defensible 100-Server Study Sample",
+		);
+
+		const { node, client: c } = await setup();
+		const baseWelcome = node.welcome.bind(node);
+		node.welcome = () => ({ ...baseWelcome(), capabilities: [...baseWelcome().capabilities, "agent", "conversation"] });
+		node.onMessage = (message, fake) => {
+			if (message.type === "term.list") void fake.send({ type: "reply", id: message.id, result: { terminals: [] } });
+			if (message.type === "agent.list") {
+				void fake.send({ type: "reply", id: message.id, result: { agents: [initialConversation, initialCoding] } });
+			}
+			if (message.type === "agent.attach") {
+				const result =
+					message.agentId === "ag-code-1"
+						? {
+								generation: 1,
+								sessionId: "sess_code_1",
+								leafId: "e2",
+								entries: [
+									{ id: "e1", type: "message", parentId: null, message: { role: "user", content: "hi" } },
+									{ id: "e2", type: "session_info", parentId: "e1", name: "Carrel task kickoff" },
+								],
+								hasMoreBefore: false,
+								resync: false,
+								runState: "idle",
+								pendingRequests: [],
+								agent: initialCoding,
+							}
+						: {
+								generation: 1,
+								sessionId: initialConversation.sessionId,
+								leafId: null,
+								entries: [],
+								hasMoreBefore: false,
+								resync: false,
+								runState: "idle",
+								pendingRequests: [],
+								agent: initialConversation,
+							};
+				void fake.send({ type: "reply", id: message.id, result });
+			}
+		};
+		node.allowed.add(c.getSnapshot().fingerprint!);
+		c.pair("node-1");
+		await settle();
+		await c.confirmPin("node-1");
+		await settle();
+
+		// 1. N-1 fallback: attaching a session whose entries contain `session_info` backfills the title immediately.
+		await c.attachAgent("node-1", "ag-code-1");
+		await settle();
+		const codeAfterAttach = c.getSnapshot().nodes[0]?.agents?.find((a) => a.agentId === "ag-code-1");
+		expect(codeAfterAttach?.name).toBe("Carrel task kickoff");
+
+		// 2. Live `session_info_changed` event updates the label immediately.
+		await node.send({
+			type: "agent.event",
+			agentId: "ag-conv-1",
+			event: { type: "session_info_changed", name: "Infrastructure Corpus Review" },
+		});
+		await settle();
+		const convAfterEvent = c.getSnapshot().nodes[0]?.agents?.find((a) => a.agentId === "ag-conv-1");
+		expect(convAfterEvent?.name).toBe("Infrastructure Corpus Review");
+
+		// 3. Authoritative `agent.status` with refreshed model-summarized title wins and re-emits.
+		await node.send({
+			type: "agent.status",
+			agent: { ...initialConversation, name: "Benchmark Methodology Critique" },
+		});
+		await settle();
+		const convAfterStatus = c.getSnapshot().nodes[0]?.agents?.find((a) => a.agentId === "ag-conv-1");
+		expect(convAfterStatus?.name).toBe("Benchmark Methodology Critique");
 	});
 });
 

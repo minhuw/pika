@@ -194,6 +194,7 @@ export type WorkerToParentMessage =
 			sessionId: string;
 			sessionFile?: string;
 			leafId: string | null;
+			name?: string | null;
 			provider?: string;
 			model?: string;
 			thinking?: string;
@@ -215,6 +216,7 @@ export type WorkerToParentMessage =
 			leafId: string | null;
 			sessionId?: string;
 			sessionFile?: string;
+			name?: string | null;
 			provider?: string;
 			model?: string;
 			thinking?: string;
@@ -872,6 +874,28 @@ const SLASH_COMMAND_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._:/-]{0,127}$/;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g;
 const MAX_COMMAND_DESCRIPTION_CHARS = 256;
 
+/**
+ * Sanitizes a Pi `session_info` display name so it strictly satisfies `@pika/protocol`'s
+ * `label(LIMITS.maxAgentName)` contract (no ANSI/control characters, collapsed single-line
+ * whitespace, bounded to `LIMITS.maxAgentName` UTF-16 code units without splitting a surrogate pair).
+ */
+export function normalizeAgentSessionName(raw: unknown): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const cleaned = sanitize(raw).replace(CONTROL_CHARS_RE, " ").replace(/\s+/g, " ").trim();
+	if (!cleaned) return undefined;
+	if (cleaned.length <= LIMITS.maxAgentName) return cleaned;
+	let cut = cleaned.slice(0, LIMITS.maxAgentName);
+	const lastCode = cut.charCodeAt(cut.length - 1);
+	if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+		cut = cut.slice(0, -1);
+	}
+	return cut.trim() || undefined;
+}
+
+function extractSessionName(session?: AgentSession): string | null {
+	return normalizeAgentSessionName(session?.sessionManager.getSessionName()) ?? null;
+}
+
 const CORE_BUILTIN_SLASH_COMMANDS: readonly AgentSlashCommand[] = [
 	{ name: "compact", description: "Manually compact the session context", source: "builtin" },
 	{ name: "new", description: "Start a new session", source: "builtin" },
@@ -1236,6 +1260,7 @@ async function runWorkerMain(): Promise<void> {
 			leafId: session?.sessionManager.getLeafId() ?? null,
 			...(session?.sessionId ? { sessionId: session.sessionId } : {}),
 			...(session?.sessionFile ? { sessionFile: session.sessionFile } : {}),
+			...(session ? { name: extractSessionName(session) } : {}),
 			...(session?.model?.provider ? { provider: session.model.provider } : {}),
 			...(session?.model?.id ? { model: session.model.id } : {}),
 			...(session?.thinkingLevel ? { thinking: session.thinkingLevel } : {}),
@@ -2031,6 +2056,7 @@ async function runWorkerMain(): Promise<void> {
 					event.type === "turn_end" ||
 					event.type === "compaction_end" ||
 					event.type === "thinking_level_changed" ||
+					event.type === "session_info_changed" ||
 					event.type === "agent_end" ||
 					event.type === "agent_settled"
 				) {
@@ -2046,7 +2072,12 @@ async function runWorkerMain(): Promise<void> {
 					}
 					emitStatus("running", session);
 					statusEmitted = true;
-				} else if (event.type === "turn_end" || event.type === "compaction_end" || event.type === "thinking_level_changed") {
+				} else if (
+					event.type === "turn_end" ||
+					event.type === "compaction_end" ||
+					event.type === "thinking_level_changed" ||
+					event.type === "session_info_changed"
+				) {
 					emitStatus(pendingUi.size > 0 ? lastRunState : isBusy || session.isStreaming ? "running" : "idle", session);
 					statusEmitted = true;
 				} else if (event.type === "agent_end") {
@@ -2082,7 +2113,8 @@ async function runWorkerMain(): Promise<void> {
 		runtime.setRebindSession(bindSession);
 		await bindSession(runtime.session);
 
-		if (init.name) {
+		const existingSessionName = extractSessionName(runtime.session);
+		if (init.name && !existingSessionName) {
 			runtime.session.sessionManager.appendSessionInfo(init.name);
 			seedSessionEntries();
 		}
@@ -2095,12 +2127,14 @@ async function runWorkerMain(): Promise<void> {
 		const sessionModes = readSessionModes(runtime.session.sessionId);
 		const activeDescendants = computeActiveDescendants();
 		const initialTelemetry = telemetryTracker?.snapshot();
+		const sessionName = extractSessionName(runtime.session);
 		isReady = true;
 		sendToParent({
 			type: "ready",
 			sessionId: runtime.session.sessionId,
 			...(runtime.session.sessionFile ? { sessionFile: runtime.session.sessionFile } : {}),
 			leafId: runtime.session.sessionManager.getLeafId(),
+			name: sessionName,
 			...(runtime.session.model?.provider ? { provider: runtime.session.model.provider } : {}),
 			...(runtime.session.model?.id ? { model: runtime.session.model.id } : {}),
 			...(runtime.session.thinkingLevel ? { thinking: runtime.session.thinkingLevel } : {}),
