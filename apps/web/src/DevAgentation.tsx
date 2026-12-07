@@ -24,6 +24,9 @@ async function syncFeedback(payload: {
 }
 
 export default function DevAgentation() {
+	if (typeof window !== "undefined" && window.location.pathname === "/__design") {
+		return null;
+	}
 	const endpoint = import.meta.env.VITE_AGENTATION_ENDPOINT as string | undefined;
 	return (
 		<Agentation

@@ -1502,7 +1502,7 @@ export function ConversationCanvas({
 				)}
 				<div
 					ref={composerBoxRef}
-					className="mx-auto w-full max-w-[760px] rounded-[6px] border border-[var(--ws-line-strong,var(--color-line-strong))] bg-[var(--ws-inset,var(--color-page))] px-3 pt-2.5 pb-2 transition-colors duration-[120ms] focus-within:border-accent"
+					className="surface-composer mx-auto w-full max-w-[760px] rounded-[12px] border border-line-strong bg-raised px-3.5 pt-3 pb-2 shadow-[var(--shadow-composer,var(--shadow-hud))] transition-colors duration-[120ms] focus-within:border-ink/25"
 					data-conversation-composer=""
 				>
 					<Popover open={slashOpen} modal={false}>
@@ -1598,7 +1598,7 @@ export function ConversationCanvas({
 						className="max-h-48 min-h-[44px] w-full resize-none bg-transparent font-reading text-[14px] leading-[1.55] text-ink outline-none placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50"
 					/>
 
-					<div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--ws-line,var(--color-line))] pt-2">
+					<div className="mt-1.5 flex min-h-[34px] flex-wrap items-center justify-between gap-2 pt-1">
 						<div className="flex flex-wrap items-center gap-1">
 							<ModelPickerPopover
 								providers={resolvedProviders}
@@ -1656,7 +1656,7 @@ export function ConversationCanvas({
 									aria-label={aborting ? "Stopping response" : "Stop response"}
 									data-conversation-abort=""
 									data-conversation-aborting={aborting ? "true" : undefined}
-									className="ml-1 inline-flex size-7 items-center justify-center rounded-[4px] bg-ink text-page transition-opacity hover:opacity-85 disabled:opacity-45"
+									className="ml-1 inline-flex size-[28px] items-center justify-center rounded-full bg-ink text-page transition-opacity hover:opacity-85 disabled:opacity-45"
 								>
 									<StopSquareGlyph />
 								</button>
@@ -1667,7 +1667,7 @@ export function ConversationCanvas({
 									onClick={() => void handleSubmit()}
 									aria-label="Send message"
 									data-conversation-send=""
-									className="ml-1 inline-flex size-7 items-center justify-center rounded-[4px] bg-ink text-page transition-opacity hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-30"
+									className="ml-1 inline-flex size-[28px] items-center justify-center rounded-full bg-ink text-page transition-opacity hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-30"
 								>
 									<SendArrowGlyph />
 								</button>

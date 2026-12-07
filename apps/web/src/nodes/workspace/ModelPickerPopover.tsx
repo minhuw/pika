@@ -998,13 +998,13 @@ export function ModelPickerPopover({
 						>
 							{cleaned.title}
 						</span>
-						{rowMetrics && rowMetrics.tier === "fast" && (
+						{!hasSubMeta && rowMetrics && rowMetrics.tier === "fast" && (
 							<span className="inline-flex shrink-0 items-center gap-0.5 rounded-[4px] bg-yellow-soft px-1.5 py-px text-[11px] font-medium text-yellow">
 								<ServiceTierIcon tier="fast" size={10} />
 								<span>Fast</span>
 							</span>
 						)}
-						{rowMetrics && rowMetrics.tier === "flex" && (
+						{!hasSubMeta && rowMetrics && rowMetrics.tier === "flex" && (
 							<span className="inline-flex shrink-0 items-center gap-0.5 rounded-[4px] bg-green-soft px-1.5 py-px text-[11px] font-medium text-green">
 								<ServiceTierIcon tier="flex" size={10} />
 								<span>Flex</span>
@@ -1013,10 +1013,22 @@ export function ModelPickerPopover({
 						{isSelected && <GreenCheckIcon size={11} />}
 					</span>
 					{hasSubMeta && (
-						<span className="mt-0.5 flex items-center gap-2 text-[11px] text-subtle tnum">
+						<span className="mt-0.5 flex items-center gap-1.5 text-[11px] text-subtle tnum">
 							{rowPriceIn !== undefined && rowPriceOut !== undefined && (
 								<span data-model-price="">
 									{fmtPrice(rowPriceIn)} / {fmtPrice(rowPriceOut)}
+								</span>
+							)}
+							{rowMetrics && rowMetrics.tier === "fast" && (
+								<span className="inline-flex shrink-0 items-center gap-0.5 rounded-[4px] bg-yellow-soft px-1.5 py-px text-[11px] font-medium text-yellow">
+									<ServiceTierIcon tier="fast" size={10} />
+									<span>Fast</span>
+								</span>
+							)}
+							{rowMetrics && rowMetrics.tier === "flex" && (
+								<span className="inline-flex shrink-0 items-center gap-0.5 rounded-[4px] bg-green-soft px-1.5 py-px text-[11px] font-medium text-green">
+									<ServiceTierIcon tier="flex" size={10} />
+									<span>Flex</span>
 								</span>
 							)}
 							{showProviderHint && <span className="truncate">{row.providerName}</span>}
@@ -1113,7 +1125,7 @@ export function ModelPickerPopover({
 			}}
 			className={cx(
 				"grid overflow-hidden text-[12px]",
-				showRightPane ? "@[640px]:h-[472px] @[640px]:grid-cols-[276px_1fr]" : "grid-cols-1",
+				showRightPane ? "@[640px]:h-[472px] @[640px]:grid-cols-[280px_1fr]" : "grid-cols-1",
 			)}
 			data-model-intelligence-panel=""
 			data-picker-layout={showRightPane ? "split" : "single"}
@@ -1497,7 +1509,7 @@ export function ModelPickerPopover({
 							className="mt-2.5 flex h-[28px] shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-line pb-2.5 whitespace-nowrap tnum"
 							data-mc-pricing-strip=""
 						>
-							<div className="flex min-w-0 flex-nowrap items-baseline gap-x-3">
+							<div className="flex min-w-0 flex-nowrap items-baseline gap-x-2.5">
 								<span className="inline-flex items-baseline gap-1">
 									<span className="text-[11px] text-subtle">Input</span>
 									<strong className="text-[12px] font-semibold text-ink" data-mc-price-in="">
@@ -1775,7 +1787,7 @@ export function ModelPickerPopover({
 				data-model-picker-popover=""
 				className={cx(
 					"surface-popover hud-pop @container absolute bottom-[calc(100%+10px)] left-0 z-30 overflow-hidden rounded-[14px] border border-menu-line bg-float shadow-[var(--shadow-popover,var(--shadow-float))] transition-[width] duration-(--dur-panel) ease-(--ease-out-expo) motion-reduce:transition-none",
-					showRightPane ? "w-[min(720px,100%)]" : "w-[min(356px,100%)]",
+					showRightPane ? "w-[min(768px,100%)]" : "w-[min(356px,100%)]",
 					className,
 				)}
 			>
@@ -1841,7 +1853,7 @@ export function ModelPickerPopover({
 						}}
 						className={cx(
 							"surface-popover menu-in @container max-w-[calc(100vw-16px)] overflow-hidden rounded-[14px] border border-menu-line bg-float p-0 shadow-[var(--shadow-popover,var(--shadow-float))]",
-							showRightPane ? "w-[min(720px,calc(100vw-24px))]" : "w-[min(356px,calc(100vw-24px))]",
+							showRightPane ? "w-[min(768px,calc(100vw-24px))]" : "w-[min(356px,calc(100vw-24px))]",
 						)}
 						data-model-picker-popover=""
 					>

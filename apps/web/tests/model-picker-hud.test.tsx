@@ -385,10 +385,13 @@ describe("ModelPickerPopover interactive Model Intelligence UX", () => {
 		expect(popover.querySelector("[data-mc-cache-write]")).toBeNull();
 		expect(popover.querySelector("[data-switch-tier='flex']")).not.toBeNull();
 
-		// Navigate with keyboard to uncataloged local model -> renders clean unavailable state with 0 errors.
+		// Navigate with keyboard to uncataloged local model -> adaptively collapses into sleek single-column picker with zero empty-state void.
 		const search = popover.querySelector<HTMLInputElement>("[data-model-picker-search]")!;
 		fireEvent.change(search, { target: { value: "llama3" } });
-		expect(popover.querySelector("[data-model-chart-unavailable]")).not.toBeNull();
+		expect(popover.querySelector("[data-model-intelligence-panel]")?.getAttribute("data-picker-layout")).toBe("single");
+		expect(popover.querySelector("[data-model-right-pane]")).toBeNull();
+		expect(popover.querySelector("[data-model-chart-unavailable]")).toBeNull();
+		expect(popover.querySelector("[data-model-row='ollama/llama3-local']")).not.toBeNull();
 	});
 
 	it("does not allow selecting a compared catalog reference peer that is absent from live node providers", () => {
@@ -526,17 +529,18 @@ describe("ModelPickerPopover interactive Model Intelligence UX", () => {
 		// Overflow drawer holds the folded regional/variant/long-tail models.
 		expect(popover.querySelector("[data-provider-more-toggle='magpie']")).not.toBeNull();
 
-		// Searching reveals folded uncataloged models with live node pricing, Kimi SVG, and Moonshot AI company attribution.
+		// Searching reveals folded uncataloged models with live node pricing & Kimi SVG in sleek single-column layout (zero empty-state chart void).
 		const search = popover.querySelector<HTMLInputElement>("[data-model-picker-search]")!;
 		fireEvent.change(search, { target: { value: "kimi" } });
 		const kimiRow = popover.querySelector("[data-model-row='magpie/kimi-k3']")!;
 		expect(kimiRow).not.toBeNull();
 		expect(kimiRow.querySelector("[data-hud-maker='kimi']")).not.toBeNull();
 		expect(kimiRow.querySelector("[data-model-price]")?.textContent).toContain("$1.2 / $4.8");
-		expect(popover.querySelector("[data-mc-company]")?.textContent).toContain("Moonshot AI");
-		expect(popover.querySelector("[data-mc-price-in]")?.textContent).toBe("$1.2");
-		expect(popover.querySelector("[data-mc-price-out]")?.textContent).toBe("$4.8");
-		expect(popover.querySelector("[data-mc-price-cache-read]")?.textContent).toBe("$0.15");
+		expect(kimiRow.querySelector("[data-model-context]")?.textContent).toBe("256k");
+		expect(kimiRow.querySelector("[data-model-reasoning]")).not.toBeNull();
+		expect(popover.querySelector("[data-model-intelligence-panel]")?.getAttribute("data-picker-layout")).toBe("single");
+		expect(popover.querySelector("[data-model-right-pane]")).toBeNull();
+		expect(popover.querySelector("[data-model-chart-unavailable]")).toBeNull();
 
 		// Searching a regional variant still finds it immediately.
 		fireEvent.change(search, { target: { value: "@eu" } });

@@ -29,6 +29,10 @@ const StatisticsPage = lazy(() => import("./pages/Statistics").then((module) => 
 const SessionViewPage = lazy(() => import("./pages/SessionView").then((module) => ({ default: module.SessionViewPage })));
 // Workspace bundles xterm.js and its renderers; it loads on demand too.
 const WorkspacePage = lazy(() => import("./pages/Workspace").then((module) => ({ default: module.WorkspacePage })));
+// Dev-only Live Design Studio (`/ __design`); strictly dead-code eliminated in production builds.
+const DevDesignPlayground = import.meta.env.DEV
+	? lazy(() => import("./dev/DesignPlayground").then((module) => ({ default: module.DesignPlayground })))
+	: null;
 
 function SessionPageLoading() {
 	return (
@@ -209,6 +213,14 @@ export function AppRoutes() {
 	const isDesktop = Boolean(desktop.bridge);
 	const location = useLocation();
 	const isDocs = location.pathname === "/docs" || location.pathname.startsWith("/docs/");
+
+	if (import.meta.env.DEV && DevDesignPlayground && location.pathname === "/__design") {
+		return (
+			<Suspense fallback={null}>
+				<DevDesignPlayground />
+			</Suspense>
+		);
+	}
 
 	if (desktop.bridge && desktop.loading && !isDocs) {
 		return null;

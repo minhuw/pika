@@ -1022,6 +1022,14 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		});
 		expect(threadEl.querySelector("[data-hud-tps]")?.textContent).toBe("72");
 
+		// Open the docked right Inspector rail (closed by default) to access chatrooms.
+		const toggleHighlights = await waitFor(() => {
+			const btn = document.querySelector<HTMLButtonElement>("[data-toggle-highlights]");
+			if (!btn) throw new Error("inspector toggle button not ready");
+			return btn;
+		});
+		fireEvent.click(toggleHighlights);
+
 		const highlightsRoom = await waitFor(() => {
 			const btn = document.querySelector<HTMLButtonElement>("[data-highlights-chatroom='ws-auth']");
 			if (!btn) throw new Error("chatroom row not visible");

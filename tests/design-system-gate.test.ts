@@ -10,6 +10,12 @@ const workspaceCssPath = path.join(repoRoot, "apps", "web", "src", "nodes", "chr
 const GUARDED_WORKSPACE_FILES = [
 	"apps/web/src/nodes/workspace/FloatingHighlightsCard.tsx",
 	"apps/web/src/nodes/chrome/Chrome.tsx",
+	"apps/web/src/nodes/workspace/ComposerDock.tsx",
+	"apps/web/src/nodes/workspace/hud/HudBezel.tsx",
+	"apps/web/src/nodes/workspace/ModelPickerPopover.tsx",
+	"apps/web/src/nodes/workspace/hud/ModelCatalogChart.tsx",
+	"apps/web/src/nodes/workspace/hud/WaterfallPopover.tsx",
+	"apps/web/src/nodes/workspace/hud/ToolStatsPopover.tsx",
 ] as const;
 
 const RING_STROKE_RE = /\b0(?:px)?\s+0(?:px)?\s+0(?:px)?\s+1px\b/i;

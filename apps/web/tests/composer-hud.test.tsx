@@ -519,7 +519,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 
 		const card = container.querySelector<HTMLElement>("[data-floating-highlights]")!;
 		const headings = [...card.querySelectorAll("h3")].map((h) => h.textContent);
-		expect(headings).toEqual(["Overview", "Chatrooms", "Subagents", "Changes"]);
+		expect(headings).toEqual(["Chatrooms", "Subagents", "Changes"]);
 		for (const heading of card.querySelectorAll("h3")) {
 			expect(heading.className).not.toContain("uppercase");
 		}

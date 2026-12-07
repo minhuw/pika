@@ -8,7 +8,8 @@
 		"dev:mock": "vite --mode mock",
 		"build": "tsc -p tsconfig.json && vite build",
 		"test": "vitest run",
-		"typecheck": "tsc -p tsconfig.json"
+		"typecheck": "tsc -p tsconfig.json",
+		"visual:check": "node scripts/visual-check.mjs"
 	},
 	"dependencies": {
 		"@base-ui/react": "1.9.0",
