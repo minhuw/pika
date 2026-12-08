@@ -11,7 +11,7 @@ use crate::fold::{
 };
 use crate::object_writer::{BufferedObjectWriter, SlabPool};
 use crate::pdx::{
-    PDX_DIR_ENTRY_LEN, PDX_HEADER_LEN, PdxAssistantFact, PdxCompactionTokens, PdxContextSnapshotPtr,
+    PDX_DIR_ENTRY_LEN, PDX_HEADER_LEN, PdxAssistantFact, PdxCompactionTokens,
     PdxEntryMeta, PdxFile, PdxFoldCheckpoint, PdxHerderEvent, PdxModelCall, PdxOwnerTraceSummaries,
     PdxSection, PdxSpillRef, PdxSpokesmanRewrite, PdxStreamKind, PdxToolCall, PdxToolSummary,
     PdxTurn, PdxUsageEvent, RunProgressState, SectionTag, decode_pdx_header, encode_pdx,
@@ -258,7 +258,6 @@ fn build_pdx_from_facts(
     let mut usage_events = Vec::new();
     let mut herder_events = Vec::new();
     let mut spokesman_rewrites = Vec::new();
-    let mut context_snapshots = Vec::new();
     let mut owner_trace = PdxOwnerTraceSummaries::default();
 
     let (
@@ -583,13 +582,6 @@ fn build_pdx_from_facts(
                             spokesman_model: spokesman_model.clone(),
                         });
                     }
-                    SessionLineFact::ContextSnapshot { hash } => {
-                        context_snapshots.push(PdxContextSnapshotPtr {
-                            seq: f.seq,
-                            offset: f.offset,
-                            hash: hash.clone(),
-                        });
-                    }
                     _ => {}
                 }
 
@@ -650,7 +642,6 @@ fn build_pdx_from_facts(
         usage_events,
         herder_events,
         spokesman_rewrites,
-        context_snapshots,
         owner_trace_summaries: owner_trace,
         fold_checkpoint,
     })

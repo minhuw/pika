@@ -12,7 +12,7 @@ use super::nodes::{
     build_node_browser_initial_frames, handle_node_ws_frame, replace_node_sockets,
     update_node_hello_tx,
 };
-use super::relay::{build_relay_node_welcome, handle_relay_v2_ws_frame};
+use super::relay::handle_relay_v2_ws_frame;
 use super::{
     LAST_SEEN_REFRESH_MS, NODE_MAX_FRAME_BYTES, RELAY_MAX_FRAME_BYTES, WS_CLOSE_BAD_FRAME,
     WS_CLOSE_POLICY, WS_CLOSE_UNAUTHORIZED, WsAttachment, WsKind, WsTransport,
@@ -198,21 +198,8 @@ fn handle_ws_hello<M: Meta>(
 ) -> anyhow::Result<()> {
     match att.kind {
         WsKind::RelayNode => {
-            let Some(ref nid) = att.node_id else {
-                transport.close_conn(conn_id, WS_CLOSE_UNAUTHORIZED, "missing_node_id");
-                return Ok(());
-            };
-            let host = extract_raw_host(val);
-            let Some(node_name) = update_node_hello_tx(meta, nid, now, host.as_deref(), None)?
-            else {
-                transport.close_conn(conn_id, WS_CLOSE_UNAUTHORIZED, "node_revoked");
-                return Ok(());
-            };
-            replace_node_sockets(meta, transport, conn_id, nid, WsKind::RelayNode);
-            att.hello_done = true;
-            att.last_seen_ms = now;
-            transport.update_attachment(conn_id, &att);
-            transport.send_text(conn_id, &build_relay_node_welcome(nid, &node_name));
+            // RelayNode sockets are accepted with `hello_done: true`.
+            transport.close_conn(conn_id, WS_CLOSE_BAD_FRAME, "unexpected_hello");
         }
         WsKind::NodeAgent => {
             let Some(ref nid) = att.node_id else {

@@ -2,7 +2,7 @@ use serde_json::Value;
 
 use super::herder::extract_herder_line;
 use super::parse::{
-    COMMAND_CUSTOM_TYPE, CONTEXT_SNAPSHOT_CUSTOM_TYPE, ExtractedLine, ExtractedToolCall,
+    COMMAND_CUSTOM_TYPE, ExtractedLine, ExtractedToolCall,
     FACTS_ARGUMENTS_INLINE_LIMIT, FACTS_MAX_LINE_BYTES, FACTS_REWRITE_INLINE_LIMIT,
     FACTS_TOOL_ARGS_INLINE_LIMIT, FACTS_TOOL_CALL_COUNT_INLINE_LIMIT, FOLD_TEXT_INLINE_LIMIT,
     LINK_CUSTOM_TYPE, LineFactPayload, MEMORY_CALLS_TYPE, ParsedUsage, SESSION_KIND_CUSTOM_TYPE,
@@ -489,10 +489,6 @@ pub fn extract_line(
                         None => SessionLineFact::Other,
                     }
                 }
-                Some(CONTEXT_SNAPSHOT_CUSTOM_TYPE) => str_field(data, "hash").map_or(
-                    SessionLineFact::Other,
-                    |h| SessionLineFact::ContextSnapshot { hash: h.to_owned() },
-                ),
                 Some(SPOKESMAN_CUSTOM_TYPE) => {
                     let target = data["targetEntryId"].as_str().filter(|s| !s.is_empty());
                     let orig = data["originalText"].as_str().filter(|s| !s.trim().is_empty());

@@ -7,7 +7,7 @@ use serde_json::value::RawValue;
 
 use super::herder::extract_herder_line;
 use super::parse::{
-    CONTEXT_SNAPSHOT_CUSTOM_TYPE, ExtractedLine, ExtractedToolCall, FACTS_ARGUMENTS_INLINE_LIMIT,
+    ExtractedLine, ExtractedToolCall, FACTS_ARGUMENTS_INLINE_LIMIT,
     FACTS_TOOL_ARGS_INLINE_LIMIT, FACTS_TOOL_CALL_COUNT_INLINE_LIMIT, FOLD_TEXT_INLINE_LIMIT,
     LineFactPayload, MEMORY_CALLS_TYPE, ParsedUsage, SESSION_KIND_CUSTOM_TYPE,
     SPOKESMAN_CUSTOM_TYPE, SUMMARY_CHARS, SessionLineFact, TEXT_BYTES, TOOL_CALL_BYTES,
@@ -580,12 +580,6 @@ pub(super) fn extract_line_streaming_large(
                         _ => SessionLineFact::Other,
                     }
                 }
-                Some(CONTEXT_SNAPSHOT_CUSTOM_TYPE) => raw_field(fields, "data")
-                    .and_then(|d| scan_raw_object(d.get()))
-                    .and_then(|df| raw_string_field(&df, "hash", 256))
-                    .map_or(SessionLineFact::Other, |hash| {
-                        SessionLineFact::ContextSnapshot { hash }
-                    }),
                 Some(SPOKESMAN_CUSTOM_TYPE) => {
                     let df = raw_field(fields, "data")
                         .and_then(|d| scan_raw_object(d.get()))

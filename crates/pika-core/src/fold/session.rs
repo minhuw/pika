@@ -602,7 +602,6 @@ pub fn fold_session_lines(
                 )?;
             }
             SessionLineFact::Command { ts: None, .. }
-            | SessionLineFact::ContextSnapshot { .. }
             | SessionLineFact::SpokesmanRewrite { .. }
             | SessionLineFact::Other => {}
             SessionLineFact::CustomMessage {

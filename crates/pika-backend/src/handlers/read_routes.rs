@@ -536,7 +536,6 @@ where
         return match handle_record_visitor_view(
             env.meta,
             env.clock,
-            env.id_gen,
             if env.worker_cfg.trust_proxy {
                 req.header("cf-ipcountry")
             } else {

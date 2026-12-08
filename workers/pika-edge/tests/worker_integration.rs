@@ -20,7 +20,7 @@ use pika_edge::ws_hub::{
     WS_CLOSE_GOING_AWAY, WS_CLOSE_HELLO_TIMEOUT, WS_CLOSE_RATE_LIMITED, WS_CLOSE_UNAUTHORIZED,
     on_ws_close,
 };
-use pika_edge::{RouteError, parse_worker_route, resolve_worker_request};
+use pika_edge::{RouteError, resolve_worker_request};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -781,8 +781,6 @@ async fn group6_deletion_closes_relay_ws_and_gc_sweeps_objects() {
 #[tokio::test]
 async fn group7_remediation_item_coverage() {
     // 1. Percent-encoded <uid> rejection
-    assert!(parse_worker_route("/u/alice%2fbob/api/health").is_err());
-    assert!(parse_worker_route("/u/alice%25/api/health").is_err());
     for bad_path in [
         "/u/alice%2fbob/api/health",
         "/u/alice%2Fbob/api/health",

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::helpers::{
     SessionMetaLookup, enrich_device_name, enrich_targets_array, is_managed_room_kind,
-    is_reserved_room_prefix, json_opt_str_strict, load_device_names, lookup_online_or_session_tx,
+    is_reserved_room_prefix, load_device_names, lookup_online_or_session_tx,
     normalize_room_name, parse_json_arr, resolve_session_owner_tx, set_opt, slugify_ascii,
     valid_room_name, valid_session_id,
 };
@@ -640,14 +640,12 @@ enum WorkerRoomAction {
     Unrepresent,
 }
 
-fn apply_room_member_inner<M: Meta>(
+pub fn http_relay_room_member_apply<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,
     clock: &dyn Clock,
     room: &str,
     input: RoomMemberActionInput,
-    acting_device: Option<&str>,
-    topic: Option<String>,
 ) -> Result<Value, HubHttpError> {
     let clean_room = normalize_room_name(room).to_owned();
     let sid = input.session_id.trim().to_owned();
@@ -661,9 +659,6 @@ fn apply_room_member_inner<M: Meta>(
         Some("unrepresent") => WorkerRoomAction::Unrepresent,
         Some(_) => return Err(HubHttpError::new(400, "invalid")),
     };
-    let clean_topic = topic
-        .map(|t| t.trim().chars().take(200).collect::<String>())
-        .filter(|t| !t.is_empty());
     let now = clock.now_ms();
 
     type MemberApplyOutcome = Result<(Value, Option<Option<String>>, Vec<String>), HubHttpError>;
@@ -676,16 +671,6 @@ fn apply_room_member_inner<M: Meta>(
             let already_member = member_row.is_some();
             let member_device =
                 member_row.and_then(|r| r.get_opt_str(0).ok().flatten().map(str::to_owned));
-
-            if let Some(dev) = acting_device {
-                match resolve_session_owner_tx(tx, &sid, member_device.as_deref(), now)? {
-                    None => return Ok(Err(HubHttpError::new(400, "unknown_session"))),
-                    Some(owner) if owner != dev => {
-                        return Ok(Err(HubHttpError::new(403, "not_owner")));
-                    }
-                    Some(_) => {}
-                }
-            }
 
             let room_row = tx.query_opt(
                 "SELECT representative, kind, archived_at FROM relay_rooms WHERE name = ?1",
@@ -772,15 +757,8 @@ fn apply_room_member_inner<M: Meta>(
                     if room_row.is_none() {
                         tx.execute(
                             "INSERT INTO relay_rooms (name, topic, created_at, updated_at, representative, next_seq, kind) \
-                             VALUES (?1, ?2, ?3, ?3, NULL, 1, 'custom')",
-                            sql_params!(&clean_room, clean_topic.as_deref(), now),
-                        )?;
-                    } else if let Some(ref t) = clean_topic
-                        && !is_managed
-                    {
-                        tx.execute(
-                            "UPDATE relay_rooms SET topic = ?1 WHERE name = ?2",
-                            sql_params!(t, &clean_room),
+                             VALUES (?1, NULL, ?2, ?2, NULL, 1, 'custom')",
+                            sql_params!(&clean_room, now),
                         )?;
                     }
                     if !is_managed {
@@ -870,55 +848,4 @@ fn apply_room_member_inner<M: Meta>(
         );
     }
     Ok(detail)
-}
-
-pub fn http_relay_room_member_apply<M: Meta>(
-    meta: &M,
-    transport: &dyn WsTransport,
-    clock: &dyn Clock,
-    room: &str,
-    input: RoomMemberActionInput,
-) -> Result<Value, HubHttpError> {
-    apply_room_member_inner(meta, transport, clock, room, input, None, None)
-}
-
-pub fn http_relay_device_room_action<M: Meta>(
-    meta: &M,
-    transport: &dyn WsTransport,
-    clock: &dyn Clock,
-    device_id: &str,
-    body: &Value,
-) -> Result<Value, HubHttpError> {
-    let Some(obj) = body.as_object() else {
-        return Err(HubHttpError::new(400, "invalid"));
-    };
-    let opt_str_field = |key: &str| {
-        json_opt_str_strict(obj, key)
-            .map(|o| o.map(str::to_owned))
-            .map_err(|()| HubHttpError::new(400, "invalid"))
-    };
-    let Some(room) = obj.get("room").and_then(Value::as_str) else {
-        return Err(HubHttpError::new(400, "invalid"));
-    };
-    let Some(session_id) = obj.get("sessionId").and_then(Value::as_str) else {
-        return Err(HubHttpError::new(400, "invalid"));
-    };
-    let input = RoomMemberActionInput {
-        action: opt_str_field("action")?,
-        session_id: session_id.to_owned(),
-        device: None,
-        name: None,
-        title: None,
-        project: None,
-        model: None,
-    };
-    apply_room_member_inner(
-        meta,
-        transport,
-        clock,
-        room,
-        input,
-        Some(device_id),
-        opt_str_field("topic")?,
-    )
 }

@@ -39,7 +39,6 @@ pub enum SectionTag {
     UsageEvents = 5,
     HerderEvents = 6,
     SpokesmanRewrites = 7,
-    ContextSnapshots = 8,
     OwnerTraceSummaries = 9,
     FoldCheckpoint = 10,
 }
@@ -54,7 +53,6 @@ impl SectionTag {
             5 => Ok(Self::UsageEvents),
             6 => Ok(Self::HerderEvents),
             7 => Ok(Self::SpokesmanRewrites),
-            8 => Ok(Self::ContextSnapshots),
             9 => Ok(Self::OwnerTraceSummaries),
             10 => Ok(Self::FoldCheckpoint),
             other => Err(CoreError::BadRequest(format!("unknown pdx section tag {other}"))),
@@ -194,13 +192,6 @@ pub struct PdxSpokesmanRewrite {
     pub rewritten_text: String,
     pub original_model: Option<String>,
     pub spokesman_model: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PdxContextSnapshotPtr {
-    pub seq: u32,
-    pub offset: u64,
-    pub hash: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -370,7 +361,6 @@ pub struct PdxFile {
     pub usage_events: Vec<PdxUsageEvent>,
     pub herder_events: Vec<PdxHerderEvent>,
     pub spokesman_rewrites: Vec<PdxSpokesmanRewrite>,
-    pub context_snapshots: Vec<PdxContextSnapshotPtr>,
     pub owner_trace_summaries: PdxOwnerTraceSummaries,
     pub fold_checkpoint: PdxFoldCheckpoint,
 }
@@ -385,7 +375,6 @@ pub enum PdxSection {
     UsageEvents(Vec<PdxUsageEvent>),
     HerderEvents(Vec<PdxHerderEvent>),
     SpokesmanRewrites(Vec<PdxSpokesmanRewrite>),
-    ContextSnapshots(Vec<PdxContextSnapshotPtr>),
     OwnerTraceSummaries(PdxOwnerTraceSummaries),
     FoldCheckpoint(PdxFoldCheckpoint),
 }
@@ -633,7 +622,6 @@ pdx_codec!(PdxHerderEvent { seq, offset, t, at });
 pdx_codec!(PdxSpokesmanRewrite {
     seq, target_entry_id, original_text, rewritten_text, original_model, spokesman_model,
 });
-pdx_codec!(PdxContextSnapshotPtr { seq, offset, hash });
 pdx_codec!(PdxAssistantFact { seq, summary_160, thinking, duration_ms });
 pdx_codec!(PdxCompactionTokens { seq, tokens_before });
 pdx_codec!(PdxToolSummary { call_id, summary_160 });
@@ -866,7 +854,6 @@ pub fn encode_section_payload(section: &PdxSection) -> CoreResult<Vec<u8>> {
         PdxSection::UsageEvents(v) => encode_bin(v),
         PdxSection::HerderEvents(v) => encode_bin(v),
         PdxSection::SpokesmanRewrites(v) => encode_bin(v),
-        PdxSection::ContextSnapshots(v) => encode_bin(v),
         PdxSection::OwnerTraceSummaries(v) => encode_bin(v),
         PdxSection::FoldCheckpoint(v) => encode_bin(v),
     }
@@ -882,7 +869,6 @@ pub fn decode_section_payload(tag: SectionTag, raw: &[u8]) -> CoreResult<PdxSect
         SectionTag::UsageEvents => PdxSection::UsageEvents(BinDecode::decode(&mut r)?),
         SectionTag::HerderEvents => PdxSection::HerderEvents(BinDecode::decode(&mut r)?),
         SectionTag::SpokesmanRewrites => PdxSection::SpokesmanRewrites(BinDecode::decode(&mut r)?),
-        SectionTag::ContextSnapshots => PdxSection::ContextSnapshots(BinDecode::decode(&mut r)?),
         SectionTag::OwnerTraceSummaries => {
             PdxSection::OwnerTraceSummaries(BinDecode::decode(&mut r)?)
         }
@@ -893,7 +879,7 @@ pub fn decode_section_payload(tag: SectionTag, raw: &[u8]) -> CoreResult<PdxSect
 }
 
 pub fn encode_pdx(codec: &dyn ZstdCodec, pdx: &PdxFile) -> CoreResult<Vec<u8>> {
-    let raw_sections: [(SectionTag, Vec<u8>); 10] = [
+    let raw_sections: [(SectionTag, Vec<u8>); 9] = [
         (SectionTag::Entries, encode_bin(&pdx.entries)?),
         (SectionTag::Turns, encode_bin(&pdx.turns)?),
         (SectionTag::ModelCalls, encode_bin(&pdx.model_calls)?),
@@ -901,7 +887,6 @@ pub fn encode_pdx(codec: &dyn ZstdCodec, pdx: &PdxFile) -> CoreResult<Vec<u8>> {
         (SectionTag::UsageEvents, encode_bin(&pdx.usage_events)?),
         (SectionTag::HerderEvents, encode_bin(&pdx.herder_events)?),
         (SectionTag::SpokesmanRewrites, encode_bin(&pdx.spokesman_rewrites)?),
-        (SectionTag::ContextSnapshots, encode_bin(&pdx.context_snapshots)?),
         (SectionTag::OwnerTraceSummaries, encode_bin(&pdx.owner_trace_summaries)?),
         (SectionTag::FoldCheckpoint, encode_bin(&pdx.fold_checkpoint)?),
     ];
@@ -986,7 +971,7 @@ pub fn decode_pdx_header(bytes: &[u8]) -> CoreResult<PdxHeader> {
     let mut sections = Vec::with_capacity(section_count as usize);
     let mut pos = PDX_HEADER_LEN;
     for _ in 0..section_count {
-        let tag = SectionTag::from_u16(u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap()))?;
+        let raw_tag = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap());
         let comp_off = u64::from_le_bytes(bytes[pos + 2..pos + 10].try_into().unwrap());
         let comp_len = u32::from_le_bytes(bytes[pos + 10..pos + 14].try_into().unwrap());
         let raw_len = u32::from_le_bytes(bytes[pos + 14..pos + 18].try_into().unwrap());
@@ -996,6 +981,11 @@ pub fn decode_pdx_header(bytes: &[u8]) -> CoreResult<PdxHeader> {
                 "pdx section comp_off overlaps directory".to_owned(),
             ));
         }
+        if raw_tag == 8 {
+            // Retired SectionTag::ContextSnapshots — skip cleanly for forward/backward tolerance.
+            continue;
+        }
+        let tag = SectionTag::from_u16(raw_tag)?;
         sections.push(PdxSectionDirEntry {
             tag,
             comp_off,
@@ -1106,7 +1096,6 @@ pub fn decode_pdx(codec: &dyn ZstdCodec, bytes: &[u8]) -> CoreResult<PdxFile> {
     let mut usage_events = None;
     let mut herder_events = None;
     let mut spokesman_rewrites = None;
-    let mut context_snapshots = None;
     let mut owner_trace_summaries = None;
     let mut fold_checkpoint = None;
 
@@ -1119,7 +1108,6 @@ pub fn decode_pdx(codec: &dyn ZstdCodec, bytes: &[u8]) -> CoreResult<PdxFile> {
             PdxSection::UsageEvents(v) => usage_events = Some(v),
             PdxSection::HerderEvents(v) => herder_events = Some(v),
             PdxSection::SpokesmanRewrites(v) => spokesman_rewrites = Some(v),
-            PdxSection::ContextSnapshots(v) => context_snapshots = Some(v),
             PdxSection::OwnerTraceSummaries(v) => owner_trace_summaries = Some(v),
             PdxSection::FoldCheckpoint(v) => fold_checkpoint = Some(v),
         }
@@ -1138,7 +1126,6 @@ pub fn decode_pdx(codec: &dyn ZstdCodec, bytes: &[u8]) -> CoreResult<PdxFile> {
         usage_events: usage_events.unwrap_or_default(),
         herder_events: herder_events.unwrap_or_default(),
         spokesman_rewrites: spokesman_rewrites.unwrap_or_default(),
-        context_snapshots: context_snapshots.unwrap_or_default(),
         owner_trace_summaries: owner_trace_summaries.unwrap_or_default(),
         fold_checkpoint: fold_checkpoint
             .ok_or_else(|| CoreError::BadRequest("pdx missing FoldCheckpoint section".to_owned()))?,
@@ -1245,11 +1232,6 @@ mod tests {
                 original_model: Some("m1".into()),
                 spokesman_model: Some("m2".into()),
             }],
-            context_snapshots: vec![PdxContextSnapshotPtr {
-                seq: 5,
-                offset: 1024,
-                hash: "deadbeef".into(),
-            }],
             owner_trace_summaries: PdxOwnerTraceSummaries {
                 assistant_facts: vec![PdxAssistantFact {
                     seq: 6,
@@ -1321,7 +1303,7 @@ mod tests {
         assert_eq!(decoded, pdx);
 
         let header = decode_pdx_header(&bytes).unwrap();
-        assert_eq!(header.sections.len(), 10);
+        assert_eq!(header.sections.len(), 9);
 
         let objs = MemoryObjects::default();
         objs.put("seg.pdx", bytes).await.unwrap();
@@ -1360,7 +1342,6 @@ mod tests {
                 at: Some(42),
             }],
             spokesman_rewrites: vec![],
-            context_snapshots: vec![],
             owner_trace_summaries: PdxOwnerTraceSummaries::default(),
             fold_checkpoint: PdxFoldCheckpoint::Herder(HerderFoldCheckpoint {
                 run_id: "r1".into(),

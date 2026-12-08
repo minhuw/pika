@@ -157,7 +157,6 @@ async fn pdx_priced_calls_and_pdc_cross_codec_parity() {
         usage_events: vec![],
         herder_events: vec![],
         spokesman_rewrites: vec![],
-        context_snapshots: vec![],
         owner_trace_summaries: PdxOwnerTraceSummaries::default(),
         fold_checkpoint: PdxFoldCheckpoint::Session(SessionFoldCheckpoint {
             session_id: "sess-1".into(),

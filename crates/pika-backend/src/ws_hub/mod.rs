@@ -144,9 +144,7 @@ impl HubHttpError {
 
 pub use agents::http_agents_list;
 pub use alarms::{has_pending_hello_sockets, on_alarm_ws};
-pub use boards::{
-    BoardPutError, http_relay_board_detail, http_relay_put_board, http_relay_room_boards,
-};
+pub use boards::{http_relay_board_detail, http_relay_room_boards};
 pub use deck::{
     DeckProjectInput, deck_project_key, http_deck_project_create, http_deck_project_delete,
     http_deck_project_keys, http_deck_project_patch, http_deck_projects_list, valid_deck_key,
@@ -165,10 +163,9 @@ pub use relay_http::{
     http_relay_sessions,
 };
 pub use rooms::{
-    CreateRelayRoomInput, RoomMemberActionInput, http_relay_device_room_action,
-    http_relay_room_create, http_relay_room_delete, http_relay_room_detail,
-    http_relay_room_member_apply, http_relay_room_members_list, http_relay_rooms_list,
-    http_relay_rooms_list_with_options,
+    CreateRelayRoomInput, RoomMemberActionInput, http_relay_room_create, http_relay_room_delete,
+    http_relay_room_detail, http_relay_room_member_apply, http_relay_room_members_list,
+    http_relay_rooms_list, http_relay_rooms_list_with_options,
 };
 pub use workspaces::{
     AssignAgentWorkspaceInput, WorkspaceCreateInput, WorkspacePatchInput,

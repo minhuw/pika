@@ -1,6 +1,6 @@
 pub use pika_backend::routing::{
     MODEL_CATALOG_PATH, ResolvedRoute, RouteError, is_internal_route, is_model_catalog_route,
-    is_tail_ingest_route, parse_worker_route, resolve_worker_request,
+    is_tail_ingest_route, resolve_worker_request,
 };
 pub use pika_backend::{
     auth, bots, handlers, jobs, memory, read, routing, split_rpc, telemetry_api, ui, ws_hub,

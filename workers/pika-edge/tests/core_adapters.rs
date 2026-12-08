@@ -43,7 +43,7 @@ use pika_edge::platform::{
     BodyDecodeError, HostIdGen, IsolateCaps, Semaphore, SystemClock, decode_gzip_body,
 };
 use pika_edge::zstd_codec::StructuredZstdCodec;
-use pika_edge::{is_internal_route, parse_worker_route};
+use pika_edge::{is_internal_route, resolve_worker_request};
 
 struct AdapterEnv {
     cfg: EngineConfig,
@@ -270,7 +270,7 @@ fn sqlite_test_meta_initializes_53_tables_rolls_back_and_enforces_bind_limit() {
             .len())
         })
         .unwrap();
-    assert_eq!(table_count, 64);
+    assert_eq!(table_count, 63);
 
     // Rollback on Err
     let rollback_res: anyhow::Result<()> = meta.tx(|tx| {
@@ -864,7 +864,7 @@ async fn decode_gzip_usize_max_route_blocking_and_do_hardening() {
         assert_eq!(decode_gzip_body(&gzip_bytes(raw), usize::MAX).unwrap(), raw);
     }
 
-    // 2. Worker route parsing & /__internal/* blocking
+    // 2. Worker route resolution & /__internal/* blocking
     for (input, exp_uid, exp_rel) in [
         ("/", DEFAULT_UID, "/"),
         ("", DEFAULT_UID, "/"),
@@ -873,16 +873,17 @@ async fn decode_gzip_usize_max_route_blocking_and_do_hardening() {
         ("/u/alice", "alice", "/"),
         ("/u/alice/api/health", "alice", "/api/health"),
         ("/u/alice/__internal/job", "alice", "/__internal/job"),
-        ("/u/alice?x=1", "alice", "/"),
-        ("/u/alice/api/health?x=1#frag", "alice", "/api/health"),
-        ("/u/alice#frag", "alice", "/"),
-        ("/__internal/job?x=1", DEFAULT_UID, "/__internal/job"),
     ] {
-        assert_eq!(parse_worker_route(input), Ok((exp_uid, exp_rel)), "route {input}");
+        let r = resolve_worker_request(input, "", "", DEFAULT_UID).expect(input);
+        assert_eq!((r.uid.as_str(), r.rel_path.as_str()), (exp_uid, exp_rel), "route {input}");
     }
-    assert!(is_internal_route(parse_worker_route("/__internal/job?x=1").unwrap().1));
-    for bad in ["/u?x=1", "/u", "/u/", "/u/..", "/u/a b/api/health"] {
-        assert!(parse_worker_route(bad).is_err(), "expected err for {bad}");
+    assert!(is_internal_route(
+        &resolve_worker_request("/__internal/job", "x=1", "", DEFAULT_UID)
+            .unwrap()
+            .rel_path
+    ));
+    for bad in ["/u", "/u/", "/u/..", "/u/a b/api/health"] {
+        assert!(resolve_worker_request(bad, "", "", DEFAULT_UID).is_err(), "expected err for {bad}");
     }
     for (path, exp) in [
         ("/__internal", true),

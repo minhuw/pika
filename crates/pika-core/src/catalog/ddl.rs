@@ -22,7 +22,6 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "relay_mailbox",
     "relay_boards",
     "workspace_projects",
-    "visitor_day_key",
     "visitor_views",
     "owner_tokens",
     "node_channels",
@@ -301,12 +300,6 @@ CREATE TABLE IF NOT EXISTS workspace_projects (
     collapsed INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1)),
     updated_at INTEGER NOT NULL
 ) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS visitor_day_key (
-    day TEXT PRIMARY KEY,
-    key BLOB NOT NULL,
-    row_count INTEGER NOT NULL DEFAULT 0
-);
 
 CREATE TABLE IF NOT EXISTS visitor_views (
     day TEXT NOT NULL,

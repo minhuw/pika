@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use pika_core::catalog;
-use pika_core::traits::{Clock, IdGen, Meta, SqlVal};
+use pika_core::traits::{Clock, Meta, SqlVal};
 use pika_core::util::{format_iso_ms, parse_iso_ms, sha256_hex, valid_project};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -138,7 +138,6 @@ pub enum VisitorViewRequest {
 pub fn handle_record_visitor_view<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
-    id_gen: &dyn IdGen,
     country_hdr: Option<&str>,
     client_ip: &str,
     user_agent: Option<&str>,
@@ -165,7 +164,6 @@ pub fn handle_record_visitor_view<M: Meta>(
     let visitor_seed = format!("{}:{}:{}", day, client_ip, user_agent.unwrap_or(""));
     let visitor_digest = sha256_hex(visitor_seed.as_bytes());
     let visitor_blob = visitor_digest.as_bytes()[..16].to_vec();
-    let rand_key = id_gen.random_u128().to_le_bytes().to_vec();
 
     meta.tx(|tx| {
         let published = load_published_projects_tx(tx)?;
@@ -206,10 +204,6 @@ pub fn handle_record_visitor_view<M: Meta>(
         let Some(project) = project else {
             return Ok(());
         };
-        tx.execute(
-            "INSERT OR IGNORE INTO visitor_day_key (day, key, row_count) VALUES (?1, ?2, 0)",
-            &[SqlVal::Text(day.clone()), SqlVal::Blob(rand_key)],
-        )?;
         tx.execute(
             "INSERT INTO visitor_views (day, country, project, visitor, views) VALUES (?1, ?2, ?3, ?4, 1) ON CONFLICT(day, country, project, visitor) DO UPDATE SET views = views + 1",
             &[

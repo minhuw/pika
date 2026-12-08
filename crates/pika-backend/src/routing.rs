@@ -5,27 +5,6 @@
 
 use crate::ui;
 
-pub fn parse_worker_route(path: &str) -> Result<(&str, &str), &'static str> {
-    let path = path.split(['?', '#']).next().unwrap_or(path);
-    if path == "/u" || path == "/u/" {
-        return Err("missing user id");
-    }
-    if let Some(after_u) = path.strip_prefix("/u/") {
-        let (raw_uid, rel_path) = match after_u.find('/') {
-            Some(pos) => (&after_u[..pos], &after_u[pos..]),
-            None => (after_u, "/"),
-        };
-        if raw_uid.contains('%') {
-            return Err("invalid user id");
-        }
-        let uid = pika_core::validate_uid(raw_uid).map_err(|_| "invalid user id")?;
-        Ok((uid, rel_path))
-    } else {
-        let rel_path = if path.is_empty() { "/" } else { path };
-        Ok((pika_core::DEFAULT_UID, rel_path))
-    }
-}
-
 pub fn is_internal_route(rel_path: &str) -> bool {
     let trimmed = rel_path.trim_start_matches('/');
     trimmed == "__internal" || trimmed.starts_with("__internal/")

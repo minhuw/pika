@@ -262,9 +262,6 @@ pub enum SessionLineFact {
         kind: String,
         extension: Option<String>,
     },
-    ContextSnapshot {
-        hash: String,
-    },
     SpokesmanRewrite {
         target_entry_id: String,
         original_text: String,
