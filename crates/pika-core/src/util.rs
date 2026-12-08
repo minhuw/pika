@@ -93,7 +93,7 @@ fn surrogate_escape(b: &[u8], i: usize) -> Option<u16> {
     (0xD800..=0xDFFF).contains(&n).then_some(n)
 }
 
-fn replace_lone_surrogates(text: &str) -> Option<String> {
+pub(crate) fn replace_lone_surrogates(text: &str) -> Option<String> {
     let b = text.as_bytes();
     let mut out = String::new();
     let (mut copied, mut i) = (0, 0);

@@ -4,10 +4,10 @@
 mod extract;
 mod herder;
 mod parse;
+mod reducer;
 mod rollup;
 mod session;
 mod state;
-mod streaming;
 mod visibility;
 
 #[cfg(test)]
@@ -26,6 +26,10 @@ pub use parse::{
     USER_TEXT_CHARS, content_size, content_text, decode_tail_facts, encode_tail_facts, int_field,
     is_memory_tool, nested_memory, session_id_from_file, str_field, string_field, time_field,
     utc_day_ms,
+};
+pub use reducer::{
+    SessionReduced, SessionReducer, SessionTurnState, TurnSpillMode,
+    extract_assistant_trace_facts, tool_summary_from_json, tool_summary_from_value,
 };
 pub use rollup::{
     OUTCOME_ABORTED, OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_UNKNOWN, PricedCallTuple,

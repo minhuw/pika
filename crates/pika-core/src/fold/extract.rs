@@ -1,47 +1,273 @@
+//! Unified zero-DOM streaming JSONL line extractor (`RFC-007` §3.2.2).
+//!
+//! Handles all line sizes (bytes to 32 MiB) through ONE `&RawValue`-based streaming scanner
+//! in flat `<= 4 MiB` RAM, without ever building a full-line `serde_json::Value` DOM tree.
+
+use std::borrow::Cow;
+
+use serde::Deserialize;
+use serde::de::{self, MapAccess, Visitor};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::herder::extract_herder_line;
 use super::parse::{
-    COMMAND_CUSTOM_TYPE, ExtractedLine, ExtractedToolCall,
-    FACTS_ARGUMENTS_INLINE_LIMIT, FACTS_MAX_LINE_BYTES, FACTS_REWRITE_INLINE_LIMIT,
-    FACTS_TOOL_ARGS_INLINE_LIMIT, FACTS_TOOL_CALL_COUNT_INLINE_LIMIT, FOLD_TEXT_INLINE_LIMIT,
-    LINK_CUSTOM_TYPE, LineFactPayload, MEMORY_CALLS_TYPE, ParsedUsage, SESSION_KIND_CUSTOM_TYPE,
-    SPOKESMAN_CUSTOM_TYPE, SUMMARY_CHARS, SessionLineFact, TIMING_CUSTOM_TYPE, TailLineFacts,
-    USER_TEXT_CHARS, append_tool_args_doc, build_user_fact, content_size, content_text, cut_to,
-    encode_tail_facts, int_field, is_memory_tool, nested_memory, pricing_state_for,
-    push_doc_draft, session_id_from_file, str_field, string_field, strip_marker, time_field,
-    usage_tuple_opt,
+    COMMAND_CUSTOM_TYPE, ExtractedLine, ExtractedToolCall, FACTS_ARGUMENTS_INLINE_LIMIT,
+    FACTS_MAX_LINE_BYTES, FACTS_REWRITE_INLINE_LIMIT, FACTS_TOOL_ARGS_INLINE_LIMIT,
+    FACTS_TOOL_CALL_COUNT_INLINE_LIMIT, FOLD_TEXT_INLINE_LIMIT, LINK_CUSTOM_TYPE,
+    LineFactPayload, MEMORY_CALLS_TYPE, ParsedUsage, SESSION_KIND_CUSTOM_TYPE,
+    SPOKESMAN_CUSTOM_TYPE, SUMMARY_CHARS, SessionLineFact, TEXT_BYTES, TIMING_CUSTOM_TYPE,
+    TOOL_CALL_BYTES, TOOL_RESULT_BYTES, TailLineFacts, USER_TEXT_CHARS, append_tool_args_doc,
+    build_user_fact, calls_contain_memory_tool, cut_to, encode_tail_facts, int_field,
+    is_memory_tool, pricing_state_for, push_doc_draft, session_id_from_file, str_field,
+    string_field, strip_marker, usage_tuple_opt,
 };
-use super::streaming::{extract_line_streaming_large, rehydrate_line_facts_streaming_large};
 use crate::EngineConfig;
 use crate::pdx::PdxStreamKind;
 use crate::pricing::RECORDED;
 use crate::redact::{self, Scope, scrub_text};
 use crate::requests;
 use crate::search_seam::{DocDraft, SearchKind};
-use crate::util::{bare_model, cut_chars, one_line, parse_json_lenient};
+use crate::util::{
+    bare_model, cut_bytes, cut_chars, one_line, parse_iso_ms, parse_json_lenient,
+    replace_lone_surrogates,
+};
 
-/// Structural key/type pre-pass on lines > `large_line_extract_bytes` (`256 KiB`) to drop image
-/// payloads and unused fields before running `redact::Scope` (`depth < 32`), keeping RAM well
-/// under the 128 MB isolate ceiling.
-fn prepass_strip_images_in_content(content: &mut Value) {
-    let Some(blocks) = content.as_array_mut() else {
-        return;
+const RAW_META_MAX_BYTES: usize = 256 * 1024;
+const RAW_EXTRACT_WINDOW_BYTES: usize = TEXT_BYTES + 1024;
+/// Total cap on small `toolCall.arguments` parsed into `Value` for JSON secret-field redaction
+/// within one assistant line so pathological lines with thousands of tool calls stay `<= 4 MiB`.
+const MAX_PARSED_TOOL_DOC_BYTES: usize = 512 * 1024;
+
+struct RawObjectFields<'a>(Vec<(Cow<'a, str>, &'a RawValue)>);
+
+impl<'de> Deserialize<'de> for RawObjectFields<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjVisitor;
+        impl<'de> Visitor<'de> for ObjVisitor {
+            type Value = RawObjectFields<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut fields = Vec::new();
+                while let Some((k, v)) = map.next_entry::<Cow<'de, str>, &'de RawValue>()? {
+                    fields.push((k, v));
+                }
+                Ok(RawObjectFields(fields))
+            }
+        }
+        deserializer.deserialize_map(ObjVisitor)
+    }
+}
+
+fn scan_raw_object(raw: &str) -> Option<Vec<(Cow<'_, str>, &RawValue)>> {
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let fields = RawObjectFields::deserialize(&mut de).ok()?.0;
+    de.end().ok()?;
+    Some(fields)
+}
+
+fn prepare_lenient_line(raw_line: &str) -> Cow<'_, str> {
+    if scan_raw_object(raw_line).is_some() {
+        return Cow::Borrowed(raw_line);
+    }
+    if raw_line.len() <= redact::MAX_DOM_JSON_BYTES
+        && let Some(fixed) = replace_lone_surrogates(raw_line)
+    {
+        return Cow::Owned(fixed);
+    }
+    Cow::Borrowed(raw_line)
+}
+
+fn scan_raw_array(raw: &str) -> Option<Vec<&RawValue>> {
+    serde_json::from_str::<Vec<&RawValue>>(raw).ok()
+}
+
+fn raw_field<'a>(fields: &[(Cow<'a, str>, &'a RawValue)], key: &str) -> Option<&'a RawValue> {
+    // JSON object semantics: last duplicate key wins (matching serde_json::Map).
+    fields
+        .iter()
+        .rev()
+        .find(|(k, _)| k.as_ref() == key)
+        .map(|(_, v)| *v)
+}
+
+fn raw_str_prefix(raw: &RawValue, max_bytes: usize) -> Option<(String, usize)> {
+    let s = raw.get();
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return None;
+    }
+    let inner = &bytes[1..bytes.len() - 1];
+    let mut out = String::with_capacity(inner.len().min(max_bytes));
+    let mut pos = 0usize;
+    redact::decode_json_string_chunk(inner, &mut pos, &mut out, max_bytes);
+    let total_len = if pos >= inner.len() {
+        out.len()
+    } else {
+        redact::json_string_decoded_len(inner)
     };
+    Some((out, total_len))
+}
+
+fn raw_string_field(
+    fields: &[(Cow<'_, str>, &RawValue)],
+    key: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    raw_field(fields, key).and_then(|v| raw_str_prefix(v, max_bytes).map(|(s, _)| s))
+}
+
+fn raw_int_field(fields: &[(Cow<'_, str>, &RawValue)], key: &str) -> Option<i64> {
+    let v = raw_field(fields, key)?;
+    if v.get().len() > 64 {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(v.get()).ok()?;
+    parsed
+        .as_i64()
+        .or_else(|| parsed.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+}
+
+fn raw_f64_field(fields: &[(Cow<'_, str>, &RawValue)], key: &str) -> Option<f64> {
+    let v = raw_field(fields, key)?;
+    if v.get().len() > 64 {
+        return None;
+    }
+    serde_json::from_str::<Value>(v.get()).ok()?.as_f64()
+}
+
+fn raw_bool_field(fields: &[(Cow<'_, str>, &RawValue)], key: &str) -> Option<bool> {
+    let v = raw_field(fields, key)?;
+    match v.get() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn raw_time_field(fields: &[(Cow<'_, str>, &RawValue)], key: &str) -> Option<i64> {
+    let v = raw_field(fields, key)?;
+    if v.get().starts_with('"') {
+        let (s, _) = raw_str_prefix(v, 128)?;
+        parse_iso_ms(&s)
+    } else {
+        raw_int_field(fields, key)
+    }
+}
+
+fn raw_small_value(raw: &RawValue, max_bytes: usize) -> Option<Value> {
+    if raw.get().len() > max_bytes {
+        return None;
+    }
+    parse_json_lenient(raw.get()).ok()
+}
+
+struct StreamingContentScan {
+    text_window: String,
+    text_truncated: bool,
+    content_size: i64,
+    thinking: bool,
+    first_text_160: Option<String>,
+}
+
+fn scan_raw_content(content: Option<&RawValue>, max_text_bytes: usize) -> StreamingContentScan {
+    let mut scan = StreamingContentScan {
+        text_window: String::new(),
+        text_truncated: false,
+        content_size: 0,
+        thinking: false,
+        first_text_160: None,
+    };
+    let Some(raw) = content else {
+        return scan;
+    };
+    let s = raw.get();
+    if s.starts_with('"') {
+        if let Some((prefix, total)) = raw_str_prefix(raw, max_text_bytes) {
+            scan.content_size = total as i64;
+            scan.text_truncated = total > prefix.len();
+            scan.text_window = prefix;
+        }
+        return scan;
+    }
+    if !s.starts_with('[') {
+        return scan;
+    }
+    let Some(blocks) = scan_raw_array(s) else {
+        return scan;
+    };
+    let mut any_text = false;
     for block in blocks {
-        let Some(obj) = block.as_object_mut() else {
+        let Some(bfields) = scan_raw_object(block.get()) else {
             continue;
         };
-        let is_image = obj.get("type").and_then(Value::as_str) == Some("image")
-            || ["mimeType", "mime_type", "media_type"].iter().any(|k| {
-                obj.get(*k)
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| t.starts_with("image/"))
-            });
-        if is_image && let Some(data) = obj.get_mut("data") {
-            *data = Value::String(String::new());
+        let btype = raw_string_field(&bfields, "type", 64);
+        match btype.as_deref() {
+            Some("thinking") => {
+                scan.thinking = true;
+            }
+            Some("image") => {
+                if let Some(data_raw) = raw_field(&bfields, "data") {
+                    let b = data_raw.get().as_bytes();
+                    if b.len() >= 2 && b[0] == b'"' && b[b.len() - 1] == b'"' {
+                        scan.content_size = scan.content_size.saturating_add(
+                            redact::json_string_decoded_len(&b[1..b.len() - 1]) as i64,
+                        );
+                    }
+                }
+            }
+            Some("text") => {
+                let Some(text_raw) = raw_field(&bfields, "text") else {
+                    continue;
+                };
+                let b = text_raw.get().as_bytes();
+                if b.len() < 2 || b[0] != b'"' || b[b.len() - 1] != b'"' {
+                    continue;
+                }
+                let inner = &b[1..b.len() - 1];
+                let decoded_len = redact::json_string_decoded_len(inner);
+                scan.content_size = scan.content_size.saturating_add(decoded_len as i64);
+
+                if scan.first_text_160.is_none() {
+                    let mut sample = String::new();
+                    let mut p = 0usize;
+                    redact::decode_json_string_chunk(inner, &mut p, &mut sample, 1024);
+                    let stripped = strip_marker(&sample);
+                    if !stripped.trim().is_empty() {
+                        let mut line = one_line(stripped);
+                        cut_to(&mut line, SUMMARY_CHARS);
+                        scan.first_text_160 = Some(line);
+                    }
+                }
+
+                let remaining = max_text_bytes.saturating_sub(scan.text_window.len());
+                if remaining > 0 {
+                    if any_text {
+                        scan.text_window.push('\n');
+                    }
+                    let rem_after_nl = max_text_bytes.saturating_sub(scan.text_window.len());
+                    let mut p = 0usize;
+                    let before_len = scan.text_window.len();
+                    redact::decode_json_string_chunk(
+                        inner,
+                        &mut p,
+                        &mut scan.text_window,
+                        before_len.saturating_add(rem_after_nl),
+                    );
+                    if p < inner.len() {
+                        scan.text_truncated = true;
+                    }
+                } else if decoded_len > 0 {
+                    scan.text_truncated = true;
+                }
+                any_text = true;
+            }
+            _ => {}
         }
     }
+    scan
 }
 
 fn cap_fact_text(s: &mut String) {
@@ -51,61 +277,33 @@ fn cap_fact_text(s: &mut String) {
     }
 }
 
-fn extract_assistant_docs(
-    _seq: u32,
-    entry_id: Option<&str>,
-    ts: Option<i64>,
-    content: Option<&Value>,
-    drafts: &mut Vec<DocDraft>,
-    overflows: &mut u64,
-) {
-    let mut text = content_text(content);
-    let blocks = content
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let calls: Vec<&Value> = blocks
-        .iter()
-        .filter(|b| str_field(b, "type") == Some("toolCall"))
-        .collect();
-    let mut arguments: Vec<Option<(String, Value)>> = calls
-        .iter()
-        .map(|block| {
-            let name = str_field(block, "name").unwrap_or("");
-            (!is_memory_tool(name))
-                .then(|| (name.to_owned(), block.get("arguments").cloned().unwrap_or(Value::Null)))
-        })
-        .collect();
+enum ToolDocInput {
+    Parsed {
+        part: u16,
+        call_id: Option<String>,
+        name: String,
+        args: Value,
+    },
+    RawWindow {
+        part: u16,
+        call_id: Option<String>,
+        buf: String,
+    },
+}
 
-    let mut scope = Scope::new();
-    scope.text(&mut text);
-    for (name, args) in arguments.iter_mut().flatten() {
-        scope.text(name);
-        scope.content(args);
+fn has_nested_memory(msg_fields: &[(Cow<'_, str>, &RawValue)]) -> bool {
+    let check_nc = |raw: &RawValue| {
+        raw_small_value(raw, RAW_META_MAX_BYTES)
+            .is_some_and(|nc| calls_contain_memory_tool(&nc))
+    };
+    if let Some(details) = raw_field(msg_fields, "details")
+        && let Some(df) = scan_raw_object(details.get())
+        && let Some(nc) = raw_field(&df, "nestedCalls")
+        && check_nc(nc)
+    {
+        return true;
     }
-    scope.finish();
-
-    push_doc_draft(drafts, 0, None, SearchKind::Assistant, entry_id, ts, &text);
-
-    for (idx, (call, block)) in arguments.into_iter().zip(calls).enumerate() {
-        let Ok(part) = u16::try_from(idx + 1) else {
-            *overflows += 1;
-            continue;
-        };
-        let Some((mut name, args)) = call else {
-            continue;
-        };
-        append_tool_args_doc(&mut name, args);
-        push_doc_draft(
-            drafts,
-            part,
-            string_field(block, "id"),
-            SearchKind::ToolCall,
-            entry_id,
-            ts,
-            &name,
-        );
-    }
+    raw_field(msg_fields, "nestedCalls").is_some_and(check_nc)
 }
 
 pub fn extract_line(
@@ -113,36 +311,32 @@ pub fn extract_line(
     seq: u32,
     offset: u64,
     raw_line: &str,
-    config: &EngineConfig,
+    _config: &EngineConfig,
 ) -> ExtractedLine {
-    if raw_line.len() > redact::MAX_DOM_JSON_BYTES {
-        return extract_line_streaming_large(kind, seq, offset, raw_line);
-    }
     let wire_len = u32::try_from(raw_line.len().saturating_add(1)).unwrap_or(u32::MAX);
-    let parsed: Option<Value> = parse_json_lenient(raw_line).ok().filter(Value::is_object);
-    let empty = Value::Null;
+    let sanitized = prepare_lenient_line(raw_line);
+    let top = scan_raw_object(&sanitized);
+    let fields = top.as_deref().unwrap_or(&[]);
 
     if kind == PdxStreamKind::HerderJournal {
-        let v = parsed.as_ref().unwrap_or(&empty);
         return extract_herder_line(
             seq,
             offset,
             wire_len,
-            |k, _| string_field(v, k),
-            |k| int_field(v, k),
-            |k| time_field(v, k),
+            |k, max| raw_string_field(fields, k, max),
+            |k| raw_int_field(fields, k),
+            |k| raw_time_field(fields, k),
         );
     }
 
-    let mut v_mut = parsed;
-    let ty = match v_mut.as_ref() {
-        Some(v) => str_field(v, "type").unwrap_or("").to_owned(),
-        None => "invalid".to_owned(),
+    let ty = if top.is_some() {
+        raw_string_field(fields, "type", 128).unwrap_or_default()
+    } else {
+        "invalid".to_owned()
     };
-    let v_ref = v_mut.as_ref().unwrap_or(&empty);
-    let ts = time_field(v_ref, "timestamp");
-    let entry_id = string_field(v_ref, "id");
-    let parent_id = string_field(v_ref, "parentId");
+    let ts = raw_time_field(fields, "timestamp");
+    let entry_id = raw_string_field(fields, "id", 256);
+    let parent_id = raw_string_field(fields, "parentId", 256);
     let mut role: Option<String> = None;
     let mut custom_type: Option<String> = None;
     let mut tool_call_ids: Vec<String> = Vec::new();
@@ -151,25 +345,33 @@ pub fn extract_line(
     let mut tool_call_part_overflows = 0u64;
     let mut rehydrate_from_raw = false;
 
+    let raw_usage = |fs: &[(Cow<'_, str>, &RawValue)]| {
+        raw_field(fs, "usage")
+            .and_then(|v| raw_small_value(v, 4096))
+            .and_then(|v| ParsedUsage::parse(Some(&v)))
+    };
+
     let payload = match ty.as_str() {
         "session" => SessionLineFact::Header {
-            cwd: string_field(v_ref, "cwd"),
-            version: int_field(v_ref, "version"),
-            parent_session: string_field(v_ref, "parentSession"),
+            cwd: raw_string_field(fields, "cwd", 2048),
+            version: raw_int_field(fields, "version"),
+            parent_session: raw_string_field(fields, "parentSession", 512),
         },
         "message" => {
-            let role_str = v_ref
-                .get("message")
-                .and_then(|m| str_field(m, "role"))
-                .map(str::to_owned);
+            let msg_fields = raw_field(fields, "message")
+                .and_then(|m| scan_raw_object(m.get()))
+                .unwrap_or_default();
+            let role_str = raw_string_field(&msg_fields, "role", 64);
             role = role_str.clone();
             match role_str.as_deref() {
                 Some("user") => {
-                    let message = v_ref.get("message").unwrap_or(&empty);
-                    let full_text = content_text(message.get("content"));
+                    let cscan = scan_raw_content(
+                        raw_field(&msg_fields, "content"),
+                        RAW_EXTRACT_WINDOW_BYTES,
+                    );
                     build_user_fact(
-                        &full_text,
-                        false,
+                        &cscan.text_window,
+                        cscan.text_truncated,
                         entry_id.as_deref(),
                         ts,
                         &mut doc_drafts,
@@ -177,85 +379,140 @@ pub fn extract_line(
                     )
                 }
                 Some("assistant") => {
-                    let message = v_ref.get("message").unwrap_or(&empty);
-                    let usage = ParsedUsage::parse(message.get("usage")).unwrap_or_default();
-                    let provider = string_field(message, "provider");
+                    let usage = raw_usage(&msg_fields).unwrap_or_default();
+                    let provider = raw_string_field(&msg_fields, "provider", 256);
                     let pricing_state = pricing_state_for(provider.as_deref(), &usage);
-                    let model = str_field(message, "model").map(|m| bare_model(m).to_owned());
-                    let api = string_field(message, "api");
-                    let message_ts = int_field(message, "timestamp");
-                    let at = ts.or_else(|| time_field(message, "timestamp"));
-                    let stop_reason = string_field(message, "stopReason");
-                    let response_id = string_field(message, "responseId");
-                    let error_message = string_field(message, "errorMessage");
-                    let duration_ms = message.get("durationMs").and_then(Value::as_f64);
+                    let model = raw_string_field(&msg_fields, "model", 256)
+                        .map(|m| bare_model(&m).to_owned());
+                    let api = raw_string_field(&msg_fields, "api", 256);
+                    let message_ts = raw_int_field(&msg_fields, "timestamp");
+                    let at = ts.or_else(|| raw_time_field(&msg_fields, "timestamp"));
+                    let stop_reason = raw_string_field(&msg_fields, "stopReason", 128);
+                    let response_id = raw_string_field(&msg_fields, "responseId", 256);
+                    let error_message = raw_string_field(&msg_fields, "errorMessage", 4096);
+                    let duration_ms = raw_f64_field(&msg_fields, "durationMs");
 
-                    let blocks = message
-                        .get("content")
-                        .and_then(Value::as_array)
-                        .map(Vec::as_slice)
-                        .unwrap_or_default();
-                    let mut thinking = false;
-                    let mut first_text: Option<String> = None;
-                    for b in blocks {
-                        match str_field(b, "type") {
-                            Some("thinking") => thinking = true,
-                            Some("text") if first_text.is_none() => {
-                                first_text = str_field(b, "text")
-                                    .map(strip_marker)
-                                    .filter(|t| !t.trim().is_empty())
-                                    .map(one_line)
-                                    .map(|mut s| {
-                                        cut_to(&mut s, SUMMARY_CHARS);
-                                        s
-                                    });
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    let full_text = content_text(message.get("content"));
-                    let final_text = (!full_text.trim().is_empty()).then_some(full_text);
-                    if final_text
-                        .as_ref()
-                        .is_some_and(|t| t.len() > FACTS_ARGUMENTS_INLINE_LIMIT)
+                    let content_raw = raw_field(&msg_fields, "content");
+                    let cscan = scan_raw_content(content_raw, RAW_EXTRACT_WINDOW_BYTES);
+                    if cscan.text_truncated
+                        || cscan.text_window.len() > FACTS_ARGUMENTS_INLINE_LIMIT
                     {
                         rehydrate_from_raw = true;
                     }
 
+                    let mut text_for_doc = cscan.text_window.clone();
                     let mut tool_calls = Vec::new();
                     let mut total_args_bytes = 0usize;
-                    for (idx, block) in blocks
-                        .iter()
-                        .filter(|b| str_field(b, "type") == Some("toolCall"))
-                        .enumerate()
+                    let mut parsed_tool_doc_bytes = 0usize;
+                    let mut tool_doc_inputs: Vec<ToolDocInput> = Vec::new();
+
+                    if let Some(arr_raw) = content_raw.filter(|c| c.get().starts_with('['))
+                        && let Some(blocks) = scan_raw_array(arr_raw.get())
                     {
-                        let part = u16::try_from(idx + 1).ok();
-                        let Some(call_id) = string_field(block, "id") else {
-                            continue;
-                        };
-                        let name = string_field(block, "name");
-                        let is_mem = name.as_deref().is_some_and(is_memory_tool);
-                        assistant_tool_calls.push(ExtractedToolCall {
-                            call_id: call_id.clone(),
-                            name: name.clone(),
-                            arguments: None,
-                            part,
-                            is_memory: is_mem,
-                        });
-                        tool_call_ids.push(call_id.clone());
-                        let args_str = block.get("arguments").map(Value::to_string);
-                        if let Some(a) = &args_str {
-                            total_args_bytes = total_args_bytes.saturating_add(a.len());
+                        let mut tc_ordinal = 0usize;
+                        for block in blocks {
+                            let Some(bfields) = scan_raw_object(block.get()) else {
+                                continue;
+                            };
+                            if raw_string_field(&bfields, "type", 32).as_deref() != Some("toolCall")
+                            {
+                                continue;
+                            }
+                            tc_ordinal += 1;
+                            let part = match u16::try_from(tc_ordinal) {
+                                Ok(p) => Some(p),
+                                Err(_) => {
+                                    tool_call_part_overflows += 1;
+                                    None
+                                }
+                            };
+                            let call_id = raw_string_field(&bfields, "id", 256);
+                            let name = raw_string_field(&bfields, "name", 256);
+                            let is_mem = name.as_deref().is_some_and(is_memory_tool);
+                            let args_raw = raw_field(&bfields, "arguments");
+
+                            if let Some(cid) = &call_id {
+                                assistant_tool_calls.push(ExtractedToolCall {
+                                    call_id: cid.clone(),
+                                    name: name.clone(),
+                                    arguments: None,
+                                    part,
+                                    is_memory: is_mem,
+                                });
+                                tool_call_ids.push(cid.clone());
+                                let args_str = args_raw.and_then(|a| {
+                                    if a.get().len() <= FACTS_TOOL_ARGS_INLINE_LIMIT {
+                                        Some(a.get().to_owned())
+                                    } else {
+                                        rehydrate_from_raw = true;
+                                        None
+                                    }
+                                });
+                                if let Some(a) = &args_str {
+                                    total_args_bytes = total_args_bytes.saturating_add(a.len());
+                                }
+                                tool_calls.push(ExtractedToolCall {
+                                    call_id: cid.clone(),
+                                    name: name.clone(),
+                                    arguments: args_str,
+                                    part,
+                                    is_memory: is_mem,
+                                });
+                            }
+
+                            if !is_mem
+                                && let Some(part_num) = part
+                            {
+                                let name_str = name.clone().unwrap_or_default();
+                                match args_raw {
+                                    None => tool_doc_inputs.push(ToolDocInput::Parsed {
+                                        part: part_num,
+                                        call_id,
+                                        name: name_str,
+                                        args: Value::Null,
+                                    }),
+                                    Some(a_raw)
+                                        if a_raw.get().len() <= TOOL_CALL_BYTES * 2
+                                            && parsed_tool_doc_bytes
+                                                .saturating_add(a_raw.get().len())
+                                                <= MAX_PARSED_TOOL_DOC_BYTES =>
+                                    {
+                                        if let Some(val) =
+                                            raw_small_value(a_raw, TOOL_CALL_BYTES * 2)
+                                        {
+                                            parsed_tool_doc_bytes += a_raw.get().len();
+                                            tool_doc_inputs.push(ToolDocInput::Parsed {
+                                                part: part_num,
+                                                call_id,
+                                                name: name_str,
+                                                args: val,
+                                            });
+                                        } else {
+                                            let mut buf = name_str;
+                                            buf.push('\n');
+                                            buf.push_str(cut_bytes(a_raw.get(), TOOL_CALL_BYTES));
+                                            tool_doc_inputs.push(ToolDocInput::RawWindow {
+                                                part: part_num,
+                                                call_id,
+                                                buf,
+                                            });
+                                        }
+                                    }
+                                    Some(a_raw) => {
+                                        let mut buf = name_str;
+                                        buf.push('\n');
+                                        buf.push_str(cut_bytes(a_raw.get(), TOOL_CALL_BYTES));
+                                        tool_doc_inputs.push(ToolDocInput::RawWindow {
+                                            part: part_num,
+                                            call_id,
+                                            buf,
+                                        });
+                                    }
+                                }
+                            }
                         }
-                        tool_calls.push(ExtractedToolCall {
-                            call_id,
-                            name,
-                            arguments: args_str,
-                            part,
-                            is_memory: is_mem,
-                        });
                     }
+
                     if tool_calls.len() > FACTS_TOOL_CALL_COUNT_INLINE_LIMIT
                         || total_args_bytes > FACTS_TOOL_ARGS_INLINE_LIMIT
                     {
@@ -264,26 +521,72 @@ pub fn extract_line(
                         tool_call_ids.clear();
                     }
 
-                    // Run structural pre-pass on large lines (> 256 KiB) before Scope discovery
-                    if raw_line.len() > config.large_line_extract_bytes
-                        && let Some(msg_obj) = v_mut
-                            .as_mut()
-                            .and_then(|root| root.get_mut("message"))
-                            .and_then(|m| m.get_mut("content"))
+                    // Single sibling-scope redaction across assistant prose + all non-memory tool calls.
                     {
-                        prepass_strip_images_in_content(msg_obj);
+                        let mut scope = Scope::new();
+                        scope.text(&mut text_for_doc);
+                        for item in &mut tool_doc_inputs {
+                            match item {
+                                ToolDocInput::Parsed { name, args, .. } => {
+                                    scope.text(name);
+                                    scope.content(args);
+                                }
+                                ToolDocInput::RawWindow { buf, .. } => {
+                                    scope.text(buf);
+                                }
+                            }
+                        }
+                        scope.finish();
                     }
-                    let msg_content = v_mut
-                        .as_ref()
-                        .and_then(|root| root.get("message"))
-                        .and_then(|m| m.get("content"));
-                    extract_assistant_docs(
-                        seq,
+
+                    push_doc_draft(
+                        &mut doc_drafts,
+                        0,
+                        None,
+                        SearchKind::Assistant,
                         entry_id.as_deref(),
                         ts,
-                        msg_content,
-                        &mut doc_drafts,
-                        &mut tool_call_part_overflows,
+                        &text_for_doc,
+                    );
+                    for item in tool_doc_inputs {
+                        match item {
+                            ToolDocInput::Parsed {
+                                part,
+                                call_id,
+                                mut name,
+                                args,
+                            } => {
+                                append_tool_args_doc(&mut name, args);
+                                push_doc_draft(
+                                    &mut doc_drafts,
+                                    part,
+                                    call_id,
+                                    SearchKind::ToolCall,
+                                    entry_id.as_deref(),
+                                    ts,
+                                    &name,
+                                );
+                            }
+                            ToolDocInput::RawWindow { part, call_id, buf } => {
+                                push_doc_draft(
+                                    &mut doc_drafts,
+                                    part,
+                                    call_id,
+                                    SearchKind::ToolCall,
+                                    entry_id.as_deref(),
+                                    ts,
+                                    &buf,
+                                );
+                            }
+                        }
+                    }
+
+                    let final_text = (!cscan.text_window.trim().is_empty()).then_some(
+                        if rehydrate_from_raw {
+                            cut_chars(&cscan.text_window, FOLD_TEXT_INLINE_LIMIT + 1).to_owned()
+                        } else {
+                            cscan.text_window
+                        },
                     );
 
                     SessionLineFact::Assistant {
@@ -306,51 +609,31 @@ pub fn extract_line(
                         response_id,
                         error_message,
                         request_id: None,
-                        summary_160: first_text,
-                        final_text: if rehydrate_from_raw {
-                            final_text
-                                .as_deref()
-                                .map(|t| cut_chars(t, FOLD_TEXT_INLINE_LIMIT + 1).to_owned())
-                        } else {
-                            final_text
-                        },
-                        thinking,
+                        summary_160: cscan.first_text_160,
+                        final_text,
+                        thinking: cscan.thinking,
                         duration_ms,
                         tool_calls,
                         tool_call_ids: tool_call_ids.clone(),
                     }
                 }
                 Some("toolResult") => {
-                    let message = v_ref.get("message").unwrap_or(&empty);
-                    let call_id = string_field(message, "toolCallId");
+                    let call_id = raw_string_field(&msg_fields, "toolCallId", 256);
                     if let Some(cid) = &call_id {
                         tool_call_ids.push(cid.clone());
                     }
-                    let tool_name = string_field(message, "toolName");
-                    let is_error = message
-                        .get("isError")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let size = content_size(message.get("content"));
-                    let is_nested_mem = nested_memory(message);
+                    let tool_name = raw_string_field(&msg_fields, "toolName", 256);
+                    let is_error = raw_bool_field(&msg_fields, "isError").unwrap_or(false);
+                    let cscan = scan_raw_content(
+                        raw_field(&msg_fields, "content"),
+                        TOOL_RESULT_BYTES + 1024,
+                    );
+                    let is_nested_mem = has_nested_memory(&msg_fields);
                     if is_nested_mem {
                         custom_type = Some(MEMORY_CALLS_TYPE.to_owned());
                     }
                     if !tool_name.as_deref().is_some_and(is_memory_tool) && !is_nested_mem {
-                        if raw_line.len() > config.large_line_extract_bytes
-                            && let Some(msg_content) = v_mut
-                                .as_mut()
-                                .and_then(|root| root.get_mut("message"))
-                                .and_then(|m| m.get_mut("content"))
-                        {
-                            prepass_strip_images_in_content(msg_content);
-                        }
-                        let msg_content = v_mut
-                            .as_ref()
-                            .and_then(|root| root.get("message"))
-                            .and_then(|m| m.get("content"));
-                        let raw_text = content_text(msg_content);
-                        let scrubbed = scrub_text(&raw_text);
+                        let scrubbed = scrub_text(&cscan.text_window);
                         push_doc_draft(
                             &mut doc_drafts,
                             0,
@@ -365,7 +648,7 @@ pub fn extract_line(
                         call_id,
                         tool_name,
                         is_error,
-                        output_size: size,
+                        output_size: cscan.content_size,
                         ts,
                         nested_memory: is_nested_mem,
                     }
@@ -373,7 +656,7 @@ pub fn extract_line(
                 _ => SessionLineFact::Other,
             }
         }
-        "usage" => match ParsedUsage::parse(v_ref.get("usage")) {
+        "usage" => match raw_usage(fields) {
             Some(u) => SessionLineFact::UsageSummary {
                 requests: 0,
                 tokens: [u.input, u.output, u.cache_read, u.cache_write],
@@ -383,17 +666,15 @@ pub fn extract_line(
             None => SessionLineFact::Other,
         },
         "compaction" => SessionLineFact::Compaction {
-            usage: usage_tuple_opt(ParsedUsage::parse(v_ref.get("usage"))),
-            tokens_before: v_ref
-                .get("tokensBefore")
-                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64))),
+            usage: usage_tuple_opt(raw_usage(fields)),
+            tokens_before: raw_int_field(fields, "tokensBefore"),
         },
         "branch_summary" => SessionLineFact::BranchSummary {
-            usage: usage_tuple_opt(ParsedUsage::parse(v_ref.get("usage"))),
+            usage: usage_tuple_opt(raw_usage(fields)),
         },
         "context_edit" => SessionLineFact::ContextEdit,
         "session_info" => {
-            let name = string_field(v_ref, "name");
+            let name = raw_string_field(fields, "name", 4096);
             if let Some(n) = &name {
                 push_doc_draft(
                     &mut doc_drafts,
@@ -408,77 +689,99 @@ pub fn extract_line(
             SessionLineFact::SessionInfo { name }
         }
         "custom" => {
-            custom_type = string_field(v_ref, "customType");
-            let data = v_ref.get("data").unwrap_or(&empty);
+            custom_type = raw_string_field(fields, "customType", 256);
+            let data_raw = raw_field(fields, "data");
             match custom_type.as_deref() {
                 Some(SESSION_KIND_CUSTOM_TYPE) => {
-                    match str_field(data, "kind").or_else(|| data.as_str()) {
+                    let k = data_raw.and_then(|d| {
+                        scan_raw_object(d.get())
+                            .and_then(|df| raw_string_field(&df, "kind", 64))
+                            .or_else(|| raw_str_prefix(d, 64).map(|(s, _)| s))
+                    });
+                    match k.as_deref() {
                         Some(v @ ("agent" | "conversation")) => SessionLineFact::SessionKind {
                             kind: v.to_owned(),
                         },
                         _ => SessionLineFact::Other,
                     }
                 }
-                Some(LINK_CUSTOM_TYPE) if data.is_object() => {
-                    let herder = data.get("herder").filter(|h| h.is_object());
-                    let h = |k: &str| herder.and_then(|h| string_field(h, k));
-                    let hi = |k: &str| herder.and_then(|h| int_field(h, k));
-                    let parent_file = string_field(data, "parentSessionFile");
-                    let parent_id = string_field(data, "parentSessionId")
-                        .or_else(|| parent_file.as_deref().and_then(session_id_from_file));
-                    SessionLineFact::SessionLink {
-                        data_json: data.to_string(),
-                        kind: string_field(data, "kind"),
-                        parent_session_id: parent_id,
-                        parent_session_file: parent_file,
-                        parent_tool_call_id: string_field(data, "parentToolCallId"),
-                        agent_id: string_field(data, "agentId"),
-                        parent_agent_id: string_field(data, "parentAgentId"),
-                        workflow_id: string_field(data, "workflowId"),
-                        agent_type: string_field(data, "agentType"),
-                        description: string_field(data, "description"),
-                        herder_run_id: h("runId"),
-                        herder_step_key: h("stepKey"),
-                        herder_step_id: h("stepId"),
-                        herder_role: h("role"),
-                        herder_attempt: hi("attempt"),
-                        herder_launch: hi("launch"),
+                Some(LINK_CUSTOM_TYPE) => {
+                    if let Some(data) = data_raw
+                        .and_then(|d| raw_small_value(d, RAW_META_MAX_BYTES))
+                        .filter(Value::is_object)
+                    {
+                        let herder = data.get("herder").filter(|h| h.is_object());
+                        let h = |k: &str| herder.and_then(|h| string_field(h, k));
+                        let hi = |k: &str| herder.and_then(|h| int_field(h, k));
+                        let parent_file = string_field(&data, "parentSessionFile");
+                        let parent_id = string_field(&data, "parentSessionId")
+                            .or_else(|| parent_file.as_deref().and_then(session_id_from_file));
+                        SessionLineFact::SessionLink {
+                            data_json: data.to_string(),
+                            kind: string_field(&data, "kind"),
+                            parent_session_id: parent_id,
+                            parent_session_file: parent_file,
+                            parent_tool_call_id: string_field(&data, "parentToolCallId"),
+                            agent_id: string_field(&data, "agentId"),
+                            parent_agent_id: string_field(&data, "parentAgentId"),
+                            workflow_id: string_field(&data, "workflowId"),
+                            agent_type: string_field(&data, "agentType"),
+                            description: string_field(&data, "description"),
+                            herder_run_id: h("runId"),
+                            herder_step_key: h("stepKey"),
+                            herder_step_id: h("stepId"),
+                            herder_role: h("role"),
+                            herder_attempt: hi("attempt"),
+                            herder_launch: hi("launch"),
+                        }
+                    } else {
+                        SessionLineFact::Other
                     }
                 }
                 Some(TIMING_CUSTOM_TYPE) => {
-                    let target = str_field(data, "targetEntryId")
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                    match (target, requests::timing(data)) {
-                        (Some(target_entry_id), Some(timing_json)) => {
-                            let parsed_t = serde_json::from_str::<Value>(&timing_json).ok();
-                            let t_i64 =
-                                |k| parsed_t.as_ref().and_then(|o| o.get(k)).and_then(Value::as_i64);
-                            SessionLineFact::Timing {
-                                target_entry_id,
-                                timing_json,
-                                sent_at: t_i64("sentAt"),
-                                first_token_at: t_i64("firstTokenAt"),
+                    if let Some(data) = data_raw.and_then(|d| raw_small_value(d, RAW_META_MAX_BYTES)) {
+                        let target = str_field(&data, "targetEntryId")
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        match (target, requests::timing(&data)) {
+                            (Some(target_entry_id), Some(timing_json)) => {
+                                let parsed_t = serde_json::from_str::<Value>(&timing_json).ok();
+                                let t_i64 = |k| {
+                                    parsed_t
+                                        .as_ref()
+                                        .and_then(|o| o.get(k))
+                                        .and_then(Value::as_i64)
+                                };
+                                SessionLineFact::Timing {
+                                    target_entry_id,
+                                    timing_json,
+                                    sent_at: t_i64("sentAt"),
+                                    first_token_at: t_i64("firstTokenAt"),
+                                }
                             }
+                            _ => SessionLineFact::Other,
                         }
-                        _ => SessionLineFact::Other,
+                    } else {
+                        SessionLineFact::Other
                     }
                 }
                 Some(COMMAND_CUSTOM_TYPE) => {
-                    let parsed_cmd = (|| -> Option<(String, String, Option<String>)> {
-                        let d = data.as_object()?;
-                        let command = d.get("command")?.as_str().filter(|c| !c.is_empty())?;
-                        let kind = d
-                            .get("kind")?
-                            .as_str()
-                            .filter(|k| ["extension", "template", "skill"].contains(k))?;
-                        let extension = match d.get("extension") {
-                            None | Some(Value::Null) => None,
-                            Some(Value::String(e)) => Some(e.clone()),
-                            Some(_) => return None,
-                        };
-                        Some((command.to_owned(), kind.to_owned(), extension))
-                    })();
+                    let parsed_cmd = data_raw
+                        .and_then(|d| raw_small_value(d, RAW_META_MAX_BYTES))
+                        .and_then(|data| {
+                            let d = data.as_object()?;
+                            let command = d.get("command")?.as_str().filter(|c| !c.is_empty())?;
+                            let kind = d
+                                .get("kind")?
+                                .as_str()
+                                .filter(|k| ["extension", "template", "skill"].contains(k))?;
+                            let extension = match d.get("extension") {
+                                None | Some(Value::Null) => None,
+                                Some(Value::String(e)) => Some(e.clone()),
+                                Some(_) => return None,
+                            };
+                            Some((command.to_owned(), kind.to_owned(), extension))
+                        });
                     match parsed_cmd {
                         Some((command, kind, extension)) => SessionLineFact::Command {
                             ts,
@@ -490,26 +793,33 @@ pub fn extract_line(
                     }
                 }
                 Some(SPOKESMAN_CUSTOM_TYPE) => {
-                    let target = data["targetEntryId"].as_str().filter(|s| !s.is_empty());
-                    let orig = data["originalText"].as_str().filter(|s| !s.trim().is_empty());
-                    let rewr = data["rewrittenText"].as_str().filter(|s| !s.trim().is_empty());
-                    let bare = |k: &str| {
-                        data[k]
-                            .as_str()
+                    let df = data_raw
+                        .and_then(|d| scan_raw_object(d.get()))
+                        .unwrap_or_default();
+                    let bare = |k| {
+                        raw_string_field(&df, k, 256)
                             .filter(|s| !s.trim().is_empty())
-                            .map(|s| bare_model(s).to_owned())
+                            .map(|s| bare_model(&s).to_owned())
                     };
+                    let target =
+                        raw_string_field(&df, "targetEntryId", 256).filter(|s| !s.is_empty());
+                    let orig = raw_field(&df, "originalText")
+                        .and_then(|v| raw_str_prefix(v, FACTS_REWRITE_INLINE_LIMIT + 1));
+                    let rewr = raw_field(&df, "rewrittenText")
+                        .and_then(|v| raw_str_prefix(v, FACTS_REWRITE_INLINE_LIMIT + 1));
                     match (target, orig, rewr) {
-                        (Some(t), Some(o), Some(r)) => {
-                            let big = o.len() > FACTS_REWRITE_INLINE_LIMIT
-                                || r.len() > FACTS_REWRITE_INLINE_LIMIT;
+                        (Some(t), Some((o, o_total)), Some((r, r_total)))
+                            if !o.trim().is_empty() && !r.trim().is_empty() =>
+                        {
+                            let big = o_total > FACTS_REWRITE_INLINE_LIMIT
+                                || r_total > FACTS_REWRITE_INLINE_LIMIT;
                             if big {
                                 rehydrate_from_raw = true;
                             }
                             SessionLineFact::SpokesmanRewrite {
-                                target_entry_id: t.to_owned(),
-                                original_text: if big { String::new() } else { o.to_owned() },
-                                rewritten_text: if big { String::new() } else { r.to_owned() },
+                                target_entry_id: t,
+                                original_text: if big { String::new() } else { o },
+                                rewritten_text: if big { String::new() } else { r },
                                 original_model: bare("originalModel"),
                                 spokesman_model: bare("spokesmanModel"),
                             }
@@ -521,27 +831,30 @@ pub fn extract_line(
             }
         }
         "custom_message" => {
-            custom_type = string_field(v_ref, "customType");
-            let display = v_ref
-                .get("display")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            custom_type = raw_string_field(fields, "customType", 256);
+            let display = raw_bool_field(fields, "display").unwrap_or(false);
             let text = if display {
-                content_text(v_ref.get("content"))
+                let cscan = scan_raw_content(
+                    raw_field(fields, "content"),
+                    FACTS_ARGUMENTS_INLINE_LIMIT + 1024,
+                );
+                if cscan.text_truncated
+                    || cscan.text_window.len() > FACTS_ARGUMENTS_INLINE_LIMIT
+                {
+                    rehydrate_from_raw = true;
+                }
+                if rehydrate_from_raw {
+                    cut_chars(&cscan.text_window, FOLD_TEXT_INLINE_LIMIT + 1).to_owned()
+                } else {
+                    cscan.text_window
+                }
             } else {
                 String::new()
             };
-            if text.len() > FACTS_ARGUMENTS_INLINE_LIMIT {
-                rehydrate_from_raw = true;
-            }
             SessionLineFact::CustomMessage {
                 display,
                 custom_type: custom_type.clone(),
-                text: if rehydrate_from_raw {
-                    cut_chars(&text, FOLD_TEXT_INLINE_LIMIT + 1).to_owned()
-                } else {
-                    text
-                },
+                text,
             }
         }
         _ => SessionLineFact::Other,
@@ -610,34 +923,30 @@ pub fn extract_line(
     }
 }
 
-/// Rehydrates oversized arguments/texts from the raw `.jsonl` line when `seal` writes `.pdx`.
-/// Uses the non-DOM `RawValue` scanner for lines `> 2 MiB` (`RFC-007` §3.2.2).
+/// Rehydrates oversized arguments/texts from the raw `.jsonl` line when `seal` writes `.pdx`
+/// or read assembly folds unsealed tail lines, using the single zero-DOM `&RawValue` scanner.
 pub fn rehydrate_line_facts_for_pdx(
     kind: PdxStreamKind,
     raw_line: &str,
     facts: &mut TailLineFacts,
-    config: &EngineConfig,
+    _config: &EngineConfig,
 ) {
     if !facts.rehydrate_from_raw {
         return;
     }
-    if raw_line.len() > redact::MAX_DOM_JSON_BYTES {
-        rehydrate_line_facts_streaming_large(kind, raw_line, facts);
-        return;
-    }
-    let Some(parsed) = parse_json_lenient(raw_line).ok().filter(Value::is_object) else {
+    let sanitized = prepare_lenient_line(raw_line);
+    let Some(top) = scan_raw_object(&sanitized) else {
         return;
     };
-    let _ = config;
     let mut rebuilt_top_ids: Option<Vec<String>> = None;
     match (kind, &mut facts.payload) {
         (
             PdxStreamKind::Session,
             LineFactPayload::Session(SessionLineFact::User { user_text, .. }),
         ) => {
-            if let Some(msg) = parsed.get("message") {
-                let full = content_text(msg.get("content"));
-                *user_text = cut_chars(&full, USER_TEXT_CHARS).to_owned();
+            if let Some(msg) = raw_field(&top, "message").and_then(|m| scan_raw_object(m.get())) {
+                let cscan = scan_raw_content(raw_field(&msg, "content"), USER_TEXT_CHARS * 4);
+                *user_text = cut_chars(&cscan.text_window, USER_TEXT_CHARS).to_owned();
             }
         }
         (
@@ -650,38 +959,47 @@ pub fn rehydrate_line_facts_for_pdx(
                 ..
             }),
         ) => {
-            if let Some(msg) = parsed.get("message") {
-                let full = content_text(msg.get("content"));
-                *final_text = (!full.trim().is_empty()).then_some(full);
-                *error_message = string_field(msg, "errorMessage");
-                let blocks = msg
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
+            if let Some(msg) = raw_field(&top, "message").and_then(|m| scan_raw_object(m.get())) {
+                let content_raw = raw_field(&msg, "content");
+                let cscan = scan_raw_content(content_raw, USER_TEXT_CHARS * 4);
+                *final_text = (!cscan.text_window.trim().is_empty()).then_some(cscan.text_window);
+                *error_message = raw_string_field(&msg, "errorMessage", 4096);
                 let mut rebuilt_calls = Vec::new();
                 let mut rebuilt_ids = Vec::new();
-                for (idx, block) in blocks
-                    .iter()
-                    .filter(|b| str_field(b, "type") == Some("toolCall"))
-                    .enumerate()
+                if let Some(arr) = content_raw.filter(|c| c.get().starts_with('['))
+                    && let Some(blocks) = scan_raw_array(arr.get())
                 {
-                    let ordinal = idx + 1;
-                    let part = u16::try_from(ordinal).ok();
-                    let Some(call_id) = string_field(block, "id") else {
-                        continue;
-                    };
-                    rebuilt_ids.push(call_id.clone());
-                    let name = string_field(block, "name");
-                    let is_mem = name.as_deref().is_some_and(is_memory_tool);
-                    let args_str = block.get("arguments").map(Value::to_string);
-                    rebuilt_calls.push(ExtractedToolCall {
-                        call_id,
-                        name,
-                        arguments: args_str,
-                        part,
-                        is_memory: is_mem,
-                    });
+                    let mut ordinal = 0usize;
+                    for block in blocks {
+                        let Some(bf) = scan_raw_object(block.get()) else {
+                            continue;
+                        };
+                        if raw_string_field(&bf, "type", 32).as_deref() != Some("toolCall") {
+                            continue;
+                        }
+                        ordinal += 1;
+                        let part = u16::try_from(ordinal).ok();
+                        let Some(call_id) = raw_string_field(&bf, "id", 256) else {
+                            continue;
+                        };
+                        rebuilt_ids.push(call_id.clone());
+                        let name = raw_string_field(&bf, "name", 256);
+                        let is_mem = name.as_deref().is_some_and(is_memory_tool);
+                        let args_str = raw_field(&bf, "arguments").and_then(|a| {
+                            if a.get().len() <= RAW_META_MAX_BYTES {
+                                Some(a.get().to_owned())
+                            } else {
+                                None
+                            }
+                        });
+                        rebuilt_calls.push(ExtractedToolCall {
+                            call_id,
+                            name,
+                            arguments: args_str,
+                            part,
+                            is_memory: is_mem,
+                        });
+                    }
                 }
                 *tool_calls = rebuilt_calls;
                 *inner_ids = rebuilt_ids.clone();
@@ -692,7 +1010,8 @@ pub fn rehydrate_line_facts_for_pdx(
             PdxStreamKind::Session,
             LineFactPayload::Session(SessionLineFact::CustomMessage { text, .. }),
         ) => {
-            *text = content_text(parsed.get("content"));
+            let cscan = scan_raw_content(raw_field(&top, "content"), USER_TEXT_CHARS * 4);
+            *text = cscan.text_window;
         }
         (
             PdxStreamKind::Session,
@@ -702,12 +1021,13 @@ pub fn rehydrate_line_facts_for_pdx(
                 ..
             }),
         ) => {
-            let data = &parsed["data"];
-            if let Some(o) = data["originalText"].as_str() {
-                *original_text = o.to_owned();
-            }
-            if let Some(r) = data["rewrittenText"].as_str() {
-                *rewritten_text = r.to_owned();
+            if let Some(df) = raw_field(&top, "data").and_then(|d| scan_raw_object(d.get())) {
+                if let Some(o) = raw_string_field(&df, "originalText", RAW_META_MAX_BYTES) {
+                    *original_text = o;
+                }
+                if let Some(r) = raw_string_field(&df, "rewrittenText", RAW_META_MAX_BYTES) {
+                    *rewritten_text = r;
+                }
             }
         }
         _ => {}

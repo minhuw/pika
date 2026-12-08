@@ -1,26 +1,20 @@
-use std::collections::BTreeMap;
-
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::catalog::{self, ObjectIntentRow, SegmentRow};
 use crate::fold::{
-    FoldState, LineFactPayload, SUMMARY_CHARS, SessionLineFact, TailLineFacts,
-    decode_tail_facts, rehydrate_line_facts_for_pdx,
+    FoldState, LineFactPayload, SessionReducer, TailLineFacts, decode_tail_facts,
+    rehydrate_line_facts_for_pdx,
 };
 use crate::object_writer::{BufferedObjectWriter, SlabPool};
 use crate::pdx::{
-    PDX_DIR_ENTRY_LEN, PDX_HEADER_LEN, PdxAssistantFact, PdxCompactionTokens,
-    PdxEntryMeta, PdxFile, PdxFoldCheckpoint, PdxHerderEvent, PdxModelCall, PdxOwnerTraceSummaries,
-    PdxSection, PdxSpillRef, PdxSpokesmanRewrite, PdxStreamKind, PdxToolCall, PdxToolSummary,
-    PdxTurn, PdxUsageEvent, RunProgressState, SectionTag, decode_pdx_header, encode_pdx,
-    read_pdx_section,
+    PDX_DIR_ENTRY_LEN, PDX_HEADER_LEN, PdxFile, PdxFoldCheckpoint, PdxHerderEvent, PdxSection,
+    PdxStreamKind, SectionTag, decode_pdx_header, encode_pdx, read_pdx_section,
 };
 use crate::pjl::{LineIndexEntry, StreamingPjlWriter, decode_line_index};
 use crate::pjl_cursor::PjlFrameCursor;
 use crate::traits::{Clock, IdGen, Meta, Objects, ZstdCodec};
-use crate::util::{cut_chars, parse_json_lenient, sha256_128};
+use crate::util::sha256_128;
 use crate::{
     CoreError, CoreResult, EngineConfig, ObjectsError, StreamBucket, segment_pdx_key,
     segment_pjl_key, validate_uid,
@@ -46,89 +40,6 @@ pub enum SealOutcome {
     },
     NothingToSeal,
     RetryConcurrent,
-}
-
-use crate::util::one_line;
-
-fn cut_to_chars(mut s: String, max: usize) -> String {
-    let len = cut_chars(&s, max).len();
-    s.truncate(len);
-    s
-}
-
-fn first_line(s: &str) -> &str {
-    let s = s.trim_start();
-    s.split(['\n', '\r']).next().unwrap_or(s)
-}
-
-pub(crate) fn tool_summary_from_value(name: &str, args: &Value) -> String {
-    let arg_str = |keys: &[&str]| -> Option<String> {
-        keys.iter()
-            .find_map(|k| args.get(*k).and_then(Value::as_str))
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-    };
-    let arg_num = |key: &str| -> Option<String> {
-        match args.get(key)? {
-            Value::Number(n) => Some(n.to_string()),
-            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-            _ => None,
-        }
-    };
-    let path = || arg_str(&["path", "file_path"]);
-    let text = match name.to_ascii_lowercase().as_str() {
-        "bash" | "shell" | "powershell" => {
-            arg_str(&["command", "cmd"]).map(|c| one_line(first_line(&c)))
-        }
-        "read" => path().map(|p| {
-            let range = match (arg_num("offset"), arg_num("limit")) {
-                (Some(offset), Some(limit)) => format!(":{offset}-{limit}"),
-                (Some(offset), None) => format!(":{offset}"),
-                (None, Some(limit)) => format!(":-{limit}"),
-                (None, None) => String::new(),
-            };
-            one_line(&format!("{p}{range}"))
-        }),
-        "write" | "edit" => path().map(|p| one_line(&p)),
-        "grep" | "find" | "ls" | "glob" => match (arg_str(&["pattern"]), path()) {
-            (Some(pattern), Some(path)) => Some(one_line(&format!("{pattern} in {path}"))),
-            (pattern, path) => pattern.or(path).map(|s| one_line(&s)),
-        },
-        "web_search" => arg_str(&["query"]).map(|s| one_line(&s)),
-        "web_fetch" => arg_str(&["url"]).map(|s| one_line(&s)),
-        "agent" => match (arg_str(&["subagent_type"]), arg_str(&["description"])) {
-            (Some(ty), Some(desc)) => Some(one_line(&format!("{ty}: {desc}"))),
-            (ty, desc) => ty.or(desc).map(|s| one_line(&s)),
-        },
-        _ => None,
-    };
-    let summary = text.unwrap_or_else(|| {
-        let mut first: Option<&str> = None;
-        if let Some(obj) = args.as_object() {
-            for (_, v) in obj {
-                if let Some(s) = v.as_str()
-                    && !s.trim().is_empty()
-                {
-                    if s.chars().nth(SUMMARY_CHARS).is_none() {
-                        return one_line(s);
-                    }
-                    first.get_or_insert(s);
-                }
-            }
-        }
-        first.map(|s| one_line(first_line(s))).unwrap_or_default()
-    });
-    cut_to_chars(summary, SUMMARY_CHARS)
-}
-
-fn tool_summary_160(name: &str, arguments_json: &str) -> String {
-    let Ok(val) = parse_json_lenient(arguments_json) else {
-        return String::new();
-    };
-    if !val.is_object() {
-        return String::new();
-    }
-    tool_summary_from_value(name, &val)
 }
 
 fn split_inline_lines<'a>(
@@ -166,43 +77,6 @@ fn split_inline_lines<'a>(
         ));
     }
     Ok(out)
-}
-
-fn get_or_insert_tool_call<'a>(
-    map: &'a mut BTreeMap<String, PdxToolCall>,
-    order: &mut Vec<String>,
-    call_id: &str,
-) -> &'a mut PdxToolCall {
-    map.entry(call_id.to_owned()).or_insert_with(|| {
-        order.push(call_id.to_owned());
-        PdxToolCall {
-            call_id: call_id.to_owned(),
-            name: None,
-            arguments: None,
-            turn: None,
-            call_seq: None,
-            result_seq: None,
-            is_error: None,
-            started_at: None,
-            ended_at: None,
-            duration_ms: None,
-            output_size: None,
-        }
-    })
-}
-
-fn record_usage_event(
-    usage_events: &mut Vec<PdxUsageEvent>,
-    cur_turn: &mut Option<PdxTurn>,
-    ev: PdxUsageEvent,
-) {
-    if let Some(turn) = cur_turn {
-        for (slot, val) in turn.tokens.iter_mut().zip(ev.tokens) {
-            *slot += val;
-        }
-        turn.recorded_cost += ev.recorded_cost;
-    }
-    usage_events.push(ev);
 }
 
 fn record_upload_intent(
@@ -248,45 +122,16 @@ fn build_pdx_from_facts(
     end_seq: u32,
     facts: &[TailLineFacts],
     prev_checkpoint: Option<&PdxFoldCheckpoint>,
-    fold_checkpoint: PdxFoldCheckpoint,
+    mut fold_checkpoint: PdxFoldCheckpoint,
 ) -> CoreResult<PdxFile> {
-    let mut entries = Vec::with_capacity(facts.len());
-    let mut turns: Vec<PdxTurn> = Vec::new();
-    let mut model_calls = Vec::new();
-    let mut tool_calls_map: BTreeMap<String, PdxToolCall> = BTreeMap::new();
-    let mut tool_call_order: Vec<String> = Vec::new();
-    let mut usage_events = Vec::new();
-    let mut herder_events = Vec::new();
-    let mut spokesman_rewrites = Vec::new();
-    let mut owner_trace = PdxOwnerTraceSummaries::default();
-
-    let (
-        mut cur_turn,
-        mut cur_turn_from_prev,
-        mut next_turn_idx,
-        mut run_progress,
-        mut last_at,
-        mut started_at,
-    ) = match (stream_kind, prev_checkpoint) {
-        (PdxStreamKind::Session, Some(PdxFoldCheckpoint::Session(prev))) => (
-            prev.open_turn.clone(),
-            prev.open_turn.is_some(),
-            prev.turn_count,
-            prev.run_progress.clone(),
-            prev.last_at,
-            prev.started_at,
-        ),
-        _ => (None, false, 0u32, RunProgressState::default(), 0i64, None),
+    let prev_session_cp = match (stream_kind, prev_checkpoint) {
+        (PdxStreamKind::Session, Some(PdxFoldCheckpoint::Session(prev))) => Some(prev),
+        _ => None,
     };
-    let mut timing_by_entry_id: BTreeMap<String, (u32, String)> = BTreeMap::new();
+    let mut reducer = SessionReducer::new_for_seal(prev_session_cp, facts.len());
+    let mut herder_events = Vec::new();
 
     for f in facts {
-        if let Some(ts) = f.ts {
-            last_at = last_at.max(ts);
-            if started_at.is_none() {
-                started_at = Some(ts);
-            }
-        }
         match &f.payload {
             LineFactPayload::Herder(hf) => {
                 herder_events.push(PdxHerderEvent {
@@ -296,338 +141,16 @@ fn build_pdx_from_facts(
                     at: hf.at,
                 });
             }
-            LineFactPayload::Session(sf) => {
-                let mut open_new_turn =
-                    |text: &str,
-                     start_custom_type: Option<String>,
-                     turn_start_is_user: bool,
-                     only_if_idle: bool| {
-                        if only_if_idle && run_progress.is_in_progress(cur_turn.is_some()) {
-                            return;
-                        }
-                        if let Some(prev) = cur_turn.take()
-                            && !cur_turn_from_prev
-                        {
-                            turns.push(prev);
-                        }
-                        cur_turn_from_prev = false;
-                        cur_turn = Some(PdxTurn {
-                            idx: next_turn_idx,
-                            start_seq: f.seq,
-                            end_seq: f.seq,
-                            user_text: text.to_owned(),
-                            user_text_spill: (text.len() > 2048).then_some(PdxSpillRef {
-                                seq: f.seq,
-                                offset: f.offset,
-                                len: f.wire_len,
-                            }),
-                            at: f.ts,
-                            duration_ms: 0,
-                            model_calls: 0,
-                            tool_calls: 0,
-                            tool_errors: 0,
-                            tokens: [0; 4],
-                            recorded_cost: 0.0,
-                            final_text: None,
-                            final_text_spill: None,
-                            start_custom_type,
-                        });
-                        next_turn_idx = next_turn_idx.saturating_add(1);
-                        run_progress = RunProgressState {
-                            turn_start_is_user,
-                            ..RunProgressState::default()
-                        };
-                    };
-                let fallback_at = || if last_at != 0 { Some(last_at) } else { started_at };
-
-                match sf {
-                    SessionLineFact::User { user_text, .. } => {
-                        open_new_turn(user_text, None, true, false);
-                    }
-                    SessionLineFact::CustomMessage {
-                        display: true,
-                        custom_type,
-                        text,
-                    } => {
-                        open_new_turn(text, custom_type.clone(), false, true);
-                    }
-                    SessionLineFact::Assistant {
-                        entry_id,
-                        ts: msg_ts,
-                        at,
-                        provider,
-                        model,
-                        api,
-                        stop_reason,
-                        tokens,
-                        total_tokens,
-                        recorded_cost,
-                        pricing_state,
-                        response_id,
-                        error_message,
-                        request_id,
-                        summary_160,
-                        final_text,
-                        thinking,
-                        duration_ms,
-                        tool_calls,
-                        ..
-                    } => {
-                        let effective_at = at.or_else(fallback_at);
-                        let turn_idx = cur_turn.as_ref().map(|t| t.idx);
-                        record_usage_event(
-                            &mut usage_events,
-                            &mut cur_turn,
-                            PdxUsageEvent {
-                                seq: f.seq,
-                                at: effective_at,
-                                requests: 1,
-                                tokens: *tokens,
-                                recorded_cost: *recorded_cost,
-                                pricing_state: *pricing_state,
-                            },
-                        );
-                        let mc_idx = model_calls.len();
-                        model_calls.push(PdxModelCall {
-                            seq: f.seq,
-                            entry_id: entry_id.clone(),
-                            turn: turn_idx,
-                            ts: *msg_ts,
-                            at: f.ts,
-                            provider: provider.clone(),
-                            model: model.clone(),
-                            api: api.clone(),
-                            stop_reason: stop_reason.clone(),
-                            tokens: *tokens,
-                            total_tokens: *total_tokens,
-                            recorded_cost: *recorded_cost,
-                            pricing_state: *pricing_state,
-                            response_id: response_id.clone(),
-                            error_message: error_message.clone(),
-                            request_id: request_id.clone(),
-                            timing: None,
-                        });
-                        if let Some(eid) = entry_id {
-                            timing_by_entry_id
-                                .entry(eid.clone())
-                                .and_modify(|e| e.0 = u32::MAX) // duplicate -> ambiguous
-                                .or_insert((mc_idx as u32, String::new()));
-                        }
-                        owner_trace.assistant_facts.push(PdxAssistantFact {
-                            seq: f.seq,
-                            summary_160: summary_160.clone(),
-                            thinking: *thinking,
-                            duration_ms: *duration_ms,
-                        });
-                        for tc in tool_calls {
-                            let summary = tc
-                                .arguments
-                                .as_deref()
-                                .map(|a| tool_summary_160(tc.name.as_deref().unwrap_or(""), a))
-                                .unwrap_or_default();
-                            if !summary.is_empty() {
-                                owner_trace.tool_summaries.push(PdxToolSummary {
-                                    call_id: tc.call_id.clone(),
-                                    summary_160: summary,
-                                });
-                            }
-                            let entry = get_or_insert_tool_call(
-                                &mut tool_calls_map,
-                                &mut tool_call_order,
-                                &tc.call_id,
-                            );
-                            entry.name = tc.name.clone();
-                            entry.arguments = tc.arguments.clone();
-                            entry.turn = turn_idx;
-                            entry.call_seq = Some(f.seq);
-                            entry.started_at = f.ts;
-                            if let (Some(ended), Some(started)) = (entry.ended_at, entry.started_at) {
-                                entry.duration_ms = Some(ended - started);
-                            }
-                        }
-                        if let Some(turn) = &mut cur_turn {
-                            turn.model_calls = turn.model_calls.saturating_add(1);
-                            turn.tool_calls = turn
-                                .tool_calls
-                                .saturating_add(u32::try_from(tool_calls.len()).unwrap_or(u32::MAX));
-                            if let Some(ft) = final_text {
-                                if ft.len() > 2048 {
-                                    turn.final_text = None;
-                                    turn.final_text_spill = Some(PdxSpillRef {
-                                        seq: f.seq,
-                                        offset: f.offset,
-                                        len: f.wire_len,
-                                    });
-                                } else {
-                                    turn.final_text = Some(ft.clone());
-                                    turn.final_text_spill = None;
-                                }
-                            }
-                        }
-                        run_progress.has_model_call = true;
-                        run_progress.last_stop_reason = stop_reason.clone();
-                        run_progress.last_has_tool_calls = !tool_calls.is_empty();
-                        run_progress.recovery_after_last_call = false;
-                    }
-                    SessionLineFact::ToolResult {
-                        call_id: Some(call_id),
-                        tool_name,
-                        is_error,
-                        output_size,
-                        ts: res_ts,
-                        ..
-                    } => {
-                        let turn_idx = cur_turn.as_ref().map(|t| t.idx);
-                        let existed = tool_calls_map.contains_key(call_id);
-                        let entry = get_or_insert_tool_call(
-                            &mut tool_calls_map,
-                            &mut tool_call_order,
-                            call_id,
-                        );
-                        if !existed {
-                            entry.turn = turn_idx;
-                        }
-                        if entry.name.is_none() {
-                            entry.name = tool_name.clone();
-                        }
-                        entry.result_seq = Some(f.seq);
-                        entry.is_error = Some(*is_error);
-                        entry.ended_at = *res_ts;
-                        entry.output_size = Some(*output_size);
-                        if let (Some(ended), Some(started)) = (entry.ended_at, entry.started_at) {
-                            entry.duration_ms = Some(ended - started);
-                        }
-                        if *is_error && let Some(turn) = &mut cur_turn {
-                            turn.tool_errors = turn.tool_errors.saturating_add(1);
-                        }
-                    }
-                    SessionLineFact::UsageSummary {
-                        requests,
-                        tokens,
-                        recorded_cost,
-                        pricing_state,
-                    }
-                    | SessionLineFact::BranchSummary {
-                        usage: Some((requests, tokens, recorded_cost, pricing_state)),
-                    } => {
-                        record_usage_event(
-                            &mut usage_events,
-                            &mut cur_turn,
-                            PdxUsageEvent {
-                                seq: f.seq,
-                                at: f.ts.or_else(fallback_at),
-                                requests: *requests,
-                                tokens: *tokens,
-                                recorded_cost: *recorded_cost,
-                                pricing_state: *pricing_state,
-                            },
-                        );
-                    }
-                    SessionLineFact::Compaction {
-                        usage,
-                        tokens_before,
-                    } => {
-                        if let Some((requests, tokens, recorded_cost, pricing_state)) = usage {
-                            record_usage_event(
-                                &mut usage_events,
-                                &mut cur_turn,
-                                PdxUsageEvent {
-                                    seq: f.seq,
-                                    at: f.ts.or_else(fallback_at),
-                                    requests: *requests,
-                                    tokens: *tokens,
-                                    recorded_cost: *recorded_cost,
-                                    pricing_state: *pricing_state,
-                                },
-                            );
-                        }
-                        owner_trace.compaction_tokens.push(PdxCompactionTokens {
-                            seq: f.seq,
-                            tokens_before: *tokens_before,
-                        });
-                        if run_progress.has_model_call {
-                            run_progress.recovery_after_last_call = true;
-                        }
-                    }
-                    SessionLineFact::ContextEdit => {
-                        if run_progress.has_model_call {
-                            run_progress.recovery_after_last_call = true;
-                        }
-                    }
-                    SessionLineFact::Timing {
-                        target_entry_id,
-                        timing_json,
-                        ..
-                    } => {
-                        if let Some((idx, _)) = timing_by_entry_id.get(target_entry_id)
-                            && *idx != u32::MAX
-                            && let Some(mc) = model_calls.get_mut(*idx as usize)
-                        {
-                            mc.timing = Some(timing_json.clone());
-                        }
-                    }
-                    SessionLineFact::SpokesmanRewrite {
-                        target_entry_id,
-                        original_text,
-                        rewritten_text,
-                        original_model,
-                        spokesman_model,
-                    } => {
-                        spokesman_rewrites.push(PdxSpokesmanRewrite {
-                            seq: f.seq,
-                            target_entry_id: target_entry_id.clone(),
-                            original_text: original_text.clone(),
-                            rewritten_text: rewritten_text.clone(),
-                            original_model: original_model.clone(),
-                            spokesman_model: spokesman_model.clone(),
-                        });
-                    }
-                    _ => {}
-                }
-
-                if let Some(turn) = &mut cur_turn {
-                    cur_turn_from_prev = false;
-                    turn.end_seq = f.seq;
-                    if let (Some(ts_val), Some(at_val)) = (f.ts, turn.at) {
-                        turn.duration_ms = turn.duration_ms.max(ts_val - at_val);
-                    }
-                }
-                entries.push(PdxEntryMeta {
-                    seq: f.seq,
-                    offset: f.offset,
-                    entry_id: f.entry_id.clone(),
-                    parent_id: f.parent_id.clone(),
-                    entry_type: f.entry_type.clone(),
-                    role: f.role.clone(),
-                    custom_type: f.custom_type.clone(),
-                    ts: f.ts,
-                    tool_call_ids: f.tool_call_ids.clone(),
-                    turn: cur_turn.as_ref().map(|t| t.idx),
-                });
-            }
+            LineFactPayload::Session(_) => reducer.push_fact(f, None),
         }
     }
 
-    let mut fold_checkpoint = fold_checkpoint;
+    let reduced = reducer.finish();
     if let PdxFoldCheckpoint::Session(ref mut cp) = fold_checkpoint {
         // Ensure slice-end checkpoint matches the exact slice boundary so subsequent slices
         // resume turn numbering and open_turn cleanly.
-        cp.open_turn = cur_turn.clone();
-        cp.turn_count = next_turn_idx;
-        cp.run_progress = run_progress;
-        cp.last_at = last_at;
-        cp.started_at = started_at;
+        reduced.turn_state.write_back_checkpoint(cp);
     }
-
-    if let Some(last_turn) = cur_turn.take()
-        && !cur_turn_from_prev
-    {
-        turns.push(last_turn);
-    }
-    let tool_calls = tool_call_order
-        .into_iter()
-        .filter_map(|id| tool_calls_map.remove(&id))
-        .collect();
 
     Ok(PdxFile {
         stream_kind,
@@ -635,14 +158,14 @@ fn build_pdx_from_facts(
         end_off,
         start_seq,
         end_seq,
-        entries,
-        turns,
-        model_calls,
-        tool_calls,
-        usage_events,
+        entries: reduced.entries,
+        turns: reduced.turns,
+        model_calls: reduced.model_calls,
+        tool_calls: reduced.tool_calls,
+        usage_events: reduced.usage_events,
         herder_events,
-        spokesman_rewrites,
-        owner_trace_summaries: owner_trace,
+        spokesman_rewrites: reduced.spokesman_rewrites,
+        owner_trace_summaries: reduced.owner_trace,
         fold_checkpoint,
     })
 }

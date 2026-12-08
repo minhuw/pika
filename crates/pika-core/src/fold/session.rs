@@ -4,9 +4,10 @@ use anyhow::anyhow;
 use serde_json::Value;
 
 use super::parse::{
-    ExtractedLine, FOLD_TEXT_INLINE_LIMIT, LineFactPayload, SessionLineFact, session_id_from_file,
-    str_field, string_field, utc_day_ms,
+    ExtractedLine, LineFactPayload, SessionLineFact, session_id_from_file, str_field, string_field,
+    utc_day_ms,
 };
+use super::reducer::{SessionTurnState, TurnSpillMode};
 use super::rollup::{
     OUTCOME_ABORTED, OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_UNKNOWN, PricedCallTuple,
     SessionDayAgg, call_outcome, compute_timing_metrics, decode_priced_calls_chunk,
@@ -17,13 +18,12 @@ use super::visibility::{
     dream_link_json, is_dream_or_dream_ancestor, is_in_session_dream, refresh_hidden_and_dream,
 };
 use crate::catalog::{self, SessionCatalogRow, SessionLinkRow, StreamToolCallRow};
-use crate::pdx::{LastLlmTiming, PdxSpillRef, PdxTurn, RunProgressState, SessionFoldCheckpoint};
+use crate::pdx::{LastLlmTiming, SessionFoldCheckpoint};
 use crate::pricing::{ESTIMATED, UNPRICED};
 use crate::redact;
 use crate::search_seam::{self, DocDraft, Retraction, SearchDoc, SearchKind};
 use crate::sql_params;
 use crate::traits::{MetaReadExt, MetaTx, ZstdCodec};
-use crate::util::cut_chars;
 use crate::{CoreError, CoreResult};
 
 fn apply_session_day_delta(
@@ -111,17 +111,15 @@ pub fn fold_session_lines(
     let mut search_docs: Vec<SearchDoc> = Vec::new();
     let mut retractions: Vec<Retraction> = Vec::new();
     let mut activity_days: BTreeSet<i64> = BTreeSet::new();
+    let mut turn_state = SessionTurnState::from_checkpoint(fold);
 
     for line in lines {
         let f = &line.facts;
         let seq = f.seq;
         let ts = f.ts;
         fold.entry_count = seq.saturating_add(1);
+        turn_state.observe_ts(ts);
         if let Some(ts_val) = ts {
-            fold.last_at = fold.last_at.max(ts_val);
-            if fold.started_at.is_none() {
-                fold.started_at = Some(ts_val);
-            }
             activity_days.insert(utc_day_ms(ts_val));
         }
 
@@ -190,7 +188,17 @@ pub fn fold_session_lines(
                 if fold.first_prompt.is_none() && first_prompt.is_some() {
                     fold.first_prompt = first_prompt.clone();
                 }
-                fold_start_turn(fold, seq, f.offset, f.wire_len, ts, user_text, None, true);
+                let _ = turn_state.start_turn(
+                    seq,
+                    f.offset,
+                    f.wire_len,
+                    ts,
+                    user_text,
+                    None,
+                    true,
+                    false,
+                    TurnSpillMode::CheckpointCompact,
+                );
             }
             SessionLineFact::Assistant {
                 entry_id,
@@ -206,13 +214,7 @@ pub fn fold_session_lines(
                 ..
             } => {
                 let tool_calls = &line.assistant_tool_calls;
-                let effective_at = at.or_else(|| {
-                    if fold.last_at != 0 {
-                        Some(fold.last_at)
-                    } else {
-                        fold.started_at
-                    }
-                });
+                let effective_at = at.or_else(|| turn_state.fallback_at());
                 for (slot, val) in fold.tokens.iter_mut().zip(*tokens) {
                     *slot += val;
                 }
@@ -225,12 +227,11 @@ pub fn fold_session_lines(
                     new_models.push(m.clone());
                 }
 
+                let turn_idx = turn_state.cur_turn_idx();
                 if let Some(eid) = entry_id {
-                    let turn_idx = fold.open_turn.as_ref().map(|t| t.idx);
                     catalog::record_session_assistant_id(tx, stream_id, eid, seq, turn_idx)?;
                 }
 
-                let turn_idx = fold.open_turn.as_ref().map(|t| t.idx);
                 let outcome = call_outcome(stop_reason.as_deref(), error_message.as_deref());
                 let (ttft_ms, rate_out, rate_el, rate_calls) = compute_timing_metrics(
                     outcome,
@@ -329,37 +330,20 @@ pub fn fold_session_lines(
                     }
                 }
 
-                if let Some(turn) = &mut fold.open_turn {
-                    turn.model_calls = turn.model_calls.saturating_add(1);
-                    turn.tool_calls = turn
-                        .tool_calls
-                        .saturating_add(u32::try_from(tool_calls.len()).unwrap_or(u32::MAX));
-                    for (slot, val) in turn.tokens.iter_mut().zip(*tokens) {
-                        *slot += val;
-                    }
-                    turn.recorded_cost += *recorded_cost;
-                    if let Some(ft) = final_text {
-                        if ft.len() > FOLD_TEXT_INLINE_LIMIT {
-                            turn.final_text = None;
-                            turn.final_text_spill = Some(PdxSpillRef {
-                                seq,
-                                offset: f.offset,
-                                len: f.wire_len,
-                            });
-                        } else {
-                            turn.final_text = Some(ft.clone());
-                            turn.final_text_spill = None;
-                        }
-                    }
-                }
-
-                fold.run_progress.has_model_call = true;
-                fold.run_progress.last_stop_reason = stop_reason.clone();
-                fold.run_progress.last_has_tool_calls = !tool_calls.is_empty();
-                fold.run_progress.recovery_after_last_call = false;
+                turn_state.apply_assistant_turn(
+                    seq,
+                    f.offset,
+                    f.wire_len,
+                    *tokens,
+                    *recorded_cost,
+                    tool_calls.len(),
+                    final_text.as_deref(),
+                    stop_reason.as_deref(),
+                    TurnSpillMode::CheckpointCompact,
+                );
 
                 if !in_dream {
-                    let doc_at = ts.unwrap_or(fold.last_at);
+                    let doc_at = ts.unwrap_or(turn_state.last_at);
                     for d in &line.doc_drafts {
                         if d.kind == SearchKind::ToolCall
                             && pre_marked_memory_parts.contains(&d.part)
@@ -378,7 +362,7 @@ pub fn fold_session_lines(
                 ..
             } => {
                 let prev = catalog::get_stream_tool_call(tx, stream_id, call_id)?;
-                let turn_idx = fold.open_turn.as_ref().map(|t| t.idx);
+                let turn_idx = turn_state.cur_turn_idx();
                 catalog::upsert_stream_tool_call_result(
                     tx,
                     stream_id,
@@ -401,8 +385,8 @@ pub fn fold_session_lines(
                         started,
                     )?;
                 }
-                if *is_error && let Some(turn) = &mut fold.open_turn {
-                    turn.tool_errors = turn.tool_errors.saturating_add(1);
+                if *is_error {
+                    turn_state.apply_tool_error();
                 }
                 if *is_nested_mem
                     && let Some(p) = &prev
@@ -426,6 +410,7 @@ pub fn fold_session_lines(
                     tx,
                     stream_id,
                     fold,
+                    &mut turn_state,
                     ts,
                     *requests,
                     *tokens,
@@ -440,6 +425,7 @@ pub fn fold_session_lines(
                         tx,
                         stream_id,
                         fold,
+                        &mut turn_state,
                         ts,
                         *req,
                         *tok,
@@ -448,9 +434,7 @@ pub fn fold_session_lines(
                         &mut activity_days,
                     )?;
                 }
-                if fold.run_progress.has_model_call {
-                    fold.run_progress.recovery_after_last_call = true;
-                }
+                turn_state.apply_recovery();
             }
             SessionLineFact::BranchSummary { usage } => {
                 if let Some((req, tok, cost, ps)) = usage {
@@ -458,6 +442,7 @@ pub fn fold_session_lines(
                         tx,
                         stream_id,
                         fold,
+                        &mut turn_state,
                         ts,
                         *req,
                         *tok,
@@ -468,9 +453,7 @@ pub fn fold_session_lines(
                 }
             }
             SessionLineFact::ContextEdit => {
-                if fold.run_progress.has_model_call {
-                    fold.run_progress.recovery_after_last_call = true;
-                }
+                turn_state.apply_recovery();
             }
             SessionLineFact::SessionInfo { name } => {
                 fold.name = name.clone();
@@ -609,37 +592,34 @@ pub fn fold_session_lines(
                 custom_type,
                 text,
             } => {
-                if *display && !fold.run_progress.is_in_progress(fold.open_turn.is_some()) {
-                    fold_start_turn(
-                        fold,
+                if *display {
+                    let _ = turn_state.start_turn(
                         seq,
                         f.offset,
                         f.wire_len,
                         ts,
                         text,
-                        custom_type.as_deref(),
+                        custom_type.clone(),
                         false,
+                        true,
+                        TurnSpillMode::CheckpointCompact,
                     );
                 }
             }
         }
 
-        if let Some(turn) = &mut fold.open_turn {
-            turn.end_seq = seq;
-            if let (Some(ts_val), Some(at_val)) = (ts, turn.at) {
-                turn.duration_ms = turn.duration_ms.max(ts_val - at_val);
-            }
-        }
+        turn_state.finish_line(seq, ts);
 
         // Index non-assistant SearchDocs (Title, User, ToolResult)
         if !in_dream && !matches!(sf, SessionLineFact::Assistant { .. }) {
-            let doc_at = ts.unwrap_or(fold.last_at);
+            let doc_at = ts.unwrap_or(turn_state.last_at);
             for d in &line.doc_drafts {
                 push_search_doc(&mut search_docs, d, sid_u32, seq, doc_at);
             }
         }
     }
 
+    turn_state.write_back_checkpoint(fold);
     fold.run_in_progress = fold.run_progress.is_in_progress(fold.open_turn.is_some());
     recompute_session_meta_fields(tx, meta_json, fold)?;
     fold.title = fold
@@ -735,59 +715,6 @@ pub fn fold_session_lines(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fold_start_turn(
-    fold: &mut SessionFoldCheckpoint,
-    seq: u32,
-    offset: u64,
-    wire_len: u32,
-    ts: Option<i64>,
-    user_text: &str,
-    custom_type: Option<&str>,
-    role_is_user: bool,
-) {
-    let idx = fold.turn_count;
-    fold.turn_count = fold.turn_count.saturating_add(1);
-    let spill = if user_text.len() > FOLD_TEXT_INLINE_LIMIT {
-        Some(PdxSpillRef {
-            seq,
-            offset,
-            len: wire_len,
-        })
-    } else {
-        None
-    };
-    let stored_text = if spill.is_some() {
-        cut_chars(user_text, FOLD_TEXT_INLINE_LIMIT).to_owned()
-    } else {
-        user_text.to_owned()
-    };
-    fold.open_turn = Some(PdxTurn {
-        idx,
-        start_seq: seq,
-        end_seq: seq,
-        user_text: stored_text,
-        user_text_spill: spill,
-        at: ts,
-        duration_ms: 0,
-        model_calls: 0,
-        tool_calls: 0,
-        tool_errors: 0,
-        tokens: [0; 4],
-        recorded_cost: 0.0,
-        final_text: None,
-        final_text_spill: None,
-        start_custom_type: custom_type.map(str::to_owned),
-    });
-    fold.run_progress = RunProgressState {
-        turn_start_is_user: role_is_user,
-        has_model_call: false,
-        last_stop_reason: None,
-        last_has_tool_calls: false,
-        recovery_after_last_call: false,
-    };
-}
-
 fn fold_set_parent(tx: &mut dyn MetaTx, fold: &mut SessionFoldCheckpoint) -> CoreResult<()> {
     let link_val: Option<Value> = fold.link.as_deref().and_then(|l| serde_json::from_str(l).ok());
     let new_parent = link_val
@@ -822,6 +749,7 @@ fn fold_add_summary_usage(
     tx: &mut dyn MetaTx,
     stream_id: i64,
     fold: &mut SessionFoldCheckpoint,
+    turn_state: &mut SessionTurnState,
     ts: Option<i64>,
     requests: i64,
     tokens: [i64; 4],
@@ -829,21 +757,12 @@ fn fold_add_summary_usage(
     pricing_state: u8,
     activity_days: &mut BTreeSet<i64>,
 ) -> CoreResult<()> {
-    let at = ts.or(if fold.last_at != 0 {
-        Some(fold.last_at)
-    } else {
-        fold.started_at
-    });
+    let at = ts.or_else(|| turn_state.fallback_at());
     for (slot, val) in fold.tokens.iter_mut().zip(tokens) {
         *slot += val;
     }
     fold.recorded_cost += cost;
-    if let Some(turn) = &mut fold.open_turn {
-        for (slot, val) in turn.tokens.iter_mut().zip(tokens) {
-            *slot += val;
-        }
-        turn.recorded_cost += cost;
-    }
+    turn_state.apply_usage_to_turn(tokens, cost);
     if let Some(at_val) = at {
         let day = utc_day_ms(at_val);
         activity_days.insert(day);

@@ -5,7 +5,10 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use pika_core::EngineConfig;
 use pika_core::catalog::{SETTING_CATALOG_REV, get_blob_setting, get_u64_setting};
-use pika_core::fold::{SUMMARY_CHARS, TITLE_CHARS, USER_TEXT_CHARS, content_text, is_memory_tool};
+use pika_core::fold::{
+    SUMMARY_CHARS, TITLE_CHARS, USER_TEXT_CHARS, extract_assistant_trace_facts, is_memory_tool,
+    tool_summary_from_json,
+};
 use pika_core::pdx::PdxAssistantFact;
 use pika_core::read_pin::{
     PublicTrace, PublicTraceChild, PublicTraceRecord, PublicTraceTurn, ReadPin, ReadScope,
@@ -23,7 +26,7 @@ use crate::platform::IsolateCaps;
 
 use super::assembly::{
     AssemblyEnv, SessionAssembly, assemble_session_data_from_pin, build_assistant_entry_targets,
-    compute_turn_cost, trace_arguments_summary,
+    compute_turn_cost,
 };
 use super::{
     ReadError, acquire_session_pin_with_priced_tx, is_row_visible_in_scope,
@@ -32,7 +35,6 @@ use super::{
 
 const TIMING_BEFORE_MS: i64 = 60_000;
 const TIMING_AFTER_MS: i64 = 1_000;
-const MAX_DURATION_MS: f64 = 7.0 * 24.0 * 3600.0 * 1000.0;
 
 pub fn accepts_gzip(header: Option<&str>) -> bool {
     let Some(raw) = header else {
@@ -231,54 +233,6 @@ fn parse_trace_timing(
         ok_time("firstTokenAt"),
         first_token,
     )
-}
-
-fn trace_assistant_facts(line: &str) -> (Option<String>, bool, Option<f64>) {
-    let Ok(v) = serde_json::from_str::<Value>(line).or_else(|_| parse_json_lenient(line)) else {
-        return (None, false, None);
-    };
-    let msg = v.get("message");
-    let mut text = None;
-    let mut thinking = false;
-    if let Some(content) = msg.and_then(|m| m.get("content")) {
-        if let Some(s) = content.as_str() {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                text = Some(trimmed.to_owned());
-            }
-        } else if let Some(arr) = content.as_array() {
-            let mut texts = Vec::new();
-            for item in arr {
-                let kind = item.get("type").and_then(Value::as_str);
-                if kind == Some("thinking") {
-                    thinking = true;
-                } else if kind == Some("text")
-                    && let Some(t) = item.get("text").and_then(Value::as_str)
-                    && !t.trim().is_empty()
-                {
-                    texts.push(t.trim().to_owned());
-                }
-            }
-            if !texts.is_empty() {
-                text = Some(texts.join("\n"));
-            }
-        }
-    }
-    if text.is_none() {
-        let ct = content_text(
-            msg.and_then(|m| m.get("content"))
-                .or_else(|| v.get("content")),
-        );
-        if !ct.trim().is_empty() {
-            text = Some(ct.trim().to_owned());
-        }
-    }
-    let duration_ms = msg
-        .and_then(|m| m.get("usage"))
-        .and_then(|u| u.get("durationMs").or_else(|| u.get("duration_ms")))
-        .and_then(Value::as_f64)
-        .filter(|&d| d.is_finite() && (0.0..=MAX_DURATION_MS).contains(&d));
-    (text, thinking, duration_ms)
 }
 
 pub fn collect_trace_plan_snapshot<M: Meta>(
@@ -488,7 +442,7 @@ fn build_trace_payload(
         } else {
             tc.arguments
                 .as_deref()
-                .map(|a| trace_arguments_summary(tc.name.as_deref().unwrap_or(""), a))
+                .map(|a| tool_summary_from_json(tc.name.as_deref().unwrap_or(""), a))
                 .unwrap_or_default()
         };
         let arguments = if redact && !is_mem {
@@ -535,7 +489,7 @@ fn build_trace_payload(
         let (text, thinking, duration_ms) = if redact {
             raw_by_seq
                 .get(&mc.seq)
-                .map(|l| trace_assistant_facts(l))
+                .map(|l| extract_assistant_trace_facts(l))
                 .unwrap_or((None, false, None))
         } else if let Some(af) = owner_facts_map.get(&mc.seq) {
             (af.summary_160.clone(), af.thinking, af.duration_ms)

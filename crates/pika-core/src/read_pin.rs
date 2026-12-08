@@ -11,8 +11,8 @@ use crate::fold::{
     USER_TEXT_CHARS, is_memory_tool, nested_memory,
 };
 use crate::pjl::{PjlFooter, PjlLine, fetch_pjl_footer, read_pjl_range};
-use crate::redact::{Scope, scrub_content, scrub_text};
-use crate::seal::tool_summary_from_value;
+use crate::redact::Scope;
+use crate::fold::tool_summary_from_value;
 use crate::traits::{Clock, Meta, MetaRead, Objects, ZstdCodec};
 use crate::util::{cut_chars, parse_json_lenient};
 use crate::{CoreError, CoreResult, EngineConfig, sql_params};
@@ -837,30 +837,11 @@ pub fn redact_entries_batch(
     Ok(items)
 }
 
-/// Exact parity with `services/pika/src/read/redaction.rs:274-284`, using non-DOM streaming
-/// scanning when `line.len() > redact::MAX_DOM_JSON_BYTES` (`2 MiB`, `RFC-007` §3.2.2).
+/// Redacts one raw JSONL line using the unified zero-DOM streaming scanner (`RFC-007` §3.2.2).
 pub fn redact_raw_line(line: &str, memory_calls: &BTreeSet<String>) -> String {
-    if line.len() > crate::redact::MAX_DOM_JSON_BYTES {
-        let mut scope = Scope::new();
-        let _ = scope.discover(line);
-        return scope
-            .scrub_line(line, memory_calls)
-            .unwrap_or_else(|_| String::new());
-    }
-    let strict = serde_json::from_str::<Value>(line);
-    let unchanged_bytes = strict.is_ok() && !line.contains(['\n', '\r']);
-    let Ok(parsed) = strict.or_else(|_| parse_json_lenient(line)) else {
-        return serde_json::to_string(scrub_text(line).as_ref())
-            .expect("a JSON string serializes");
-    };
-    let mut value = parsed.clone();
-    omit_memory(&mut value, memory_calls);
-    scrub_content(&mut value);
-    if unchanged_bytes && value == parsed {
-        line.to_owned()
-    } else {
-        serde_json::to_string(&value).expect("a JSON value serializes")
-    }
+    let mut scope = Scope::new();
+    let _ = scope.discover(line);
+    scope.scrub_line(line, memory_calls).unwrap_or_default()
 }
 
 /// Streaming single-line redaction writing directly into `out` (`<= 4 MiB` flat RAM even on
