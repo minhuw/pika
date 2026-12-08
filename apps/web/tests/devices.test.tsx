@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { AccountSessionsSection } from "../src/components/settings/AccountSessionsSection";
+import { NodesSettingsSection } from "../src/components/settings/NodesSettingsSection";
 import type { NodeSummary } from "../src/lib/types";
 import { buildPinnedJoinTicket } from "../src/nodes/AddNodeModal";
 import { CloneCheckoutDialog } from "../src/nodes/CloneCheckoutDialog";
@@ -9,7 +11,6 @@ import { NodeClientsPanel } from "../src/nodes/NodeClientsPanel";
 import { NodesClient } from "../src/nodes/client";
 import type { ClientMessage } from "../src/nodes/contract";
 import { Sha256 } from "../src/nodes/sha256";
-import { NodesPage } from "../src/pages/Devices";
 import { FakeNode, nodeCrypto, settle, socketTo } from "./support/fakeNode";
 import { browserSession, SAFARI_MAC } from "./support/fixtures";
 import { renderApp, renderWithApi } from "./support/render";
@@ -17,7 +18,7 @@ import { createFakeServer } from "./support/server";
 import { jsonResponse, pinFakeNode, reply } from "./support/workspace";
 
 const makeNode = (id: string, overrides: Partial<NodeSummary> = {}): NodeSummary =>
-	({ id, name: id, online: true, readAccess: false, legacyDeviceIds: [], host: `${id}.local`, lastSeenAt: "2026-12-01T10:00:00Z", ...overrides });
+	({ id, name: id, online: true, readAccess: false, host: `${id}.local`, lastSeenAt: "2026-12-01T10:00:00Z", ...overrides });
 const signedIn = (extra: Parameters<typeof createFakeServer>[0] = {}) => createFakeServer({ password: "hunter2", authenticated: true, ...extra });
 const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel);
 const clickSel = (sel: string, root: ParentNode = document) => fireEvent.click(q(sel, root)!);
@@ -25,7 +26,7 @@ const fillSel = (sel: string, value: string, root: ParentNode = document) => fir
 const waitEl = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => waitFor(() => { const el = q<T>(sel, root); if (!el) throw new Error(`missing ${sel}`); return el; });
 const waitCount = (sel: string, n: number) => waitFor(() => expect(document.querySelectorAll(sel)).toHaveLength(n));
 async function openAddNode(ui: ReactNode, fetchImpl: typeof fetch) {
-	renderWithApi(ui, fetchImpl, "/nodes");
+	renderWithApi(ui, fetchImpl, "/settings/nodes");
 	fireEvent.click(await screen.findByRole("button", { name: /Add Node/i }));
 	return screen.findByRole("dialog", { name: "Add Node" });
 }
@@ -33,8 +34,8 @@ async function openAddNode(ui: ReactNode, fetchImpl: typeof fetch) {
 beforeAll(() => { vi.stubGlobal("crypto", nodeCrypto); });
 afterEach(() => { vi.useRealTimers(); });
 
-describe("RFC-004 v2 Nodes Management UI (/nodes & /devices)", () => {
-	it("links Settings from the band's More menu and redirects /nodes and /devices to /settings/nodes", async () => {
+describe("RFC-004 v2 Nodes Management UI (/settings/nodes)", () => {
+	it("links Settings from the band's More menu and opens /settings/nodes directly", async () => {
 		const view = renderApp("/", createFakeServer({}).fetch);
 		const nav = await screen.findByRole("navigation", { name: "Main" });
 		await within(nav).findByRole("link", { name: "Active sessions" });
@@ -43,12 +44,12 @@ describe("RFC-004 v2 Nodes Management UI (/nodes & /devices)", () => {
 		fireEvent.click(screen.getByRole("menuitem", { name: "Settings" }));
 		await waitEl("[data-client-settings='general']");
 		view.unmount();
-		renderApp("/devices", createFakeServer({}).fetch);
+		renderApp("/settings/nodes", createFakeServer({}).fetch);
 		await waitEl("[data-client-settings='nodes']");
 	});
-	it("lists v2 nodes, drills into node detail, toggles readAccess (defaulting off), renames inline, revokes, and adopts legacy v26 devices", async () => {
+	it("lists v2 nodes, drills into node detail, toggles readAccess (defaulting off), renames inline, and revokes", async () => {
 		const server = signedIn({ nodes: [makeNode("node-alpha", { name: "Alpha Mac", readAccess: false }), makeNode("node-beta", { name: "Beta Linux", online: false, readAccess: true })] });
-		renderApp("/nodes", server.fetch);
+		renderApp("/settings/nodes", server.fetch);
 		await waitCount("[data-node]", 2);
 		clickSel("[data-open-node='node-alpha']");
 		await waitEl("[data-node-detail='node-alpha']");
@@ -58,44 +59,47 @@ describe("RFC-004 v2 Nodes Management UI (/nodes & /devices)", () => {
 		expect(server.mutations).toContainEqual(expect.objectContaining({ method: "PATCH", path: "/api/v1/nodes/node-alpha", body: { readAccess: true } }));
 		clickSel("[data-rename-node-btn='node-alpha']"); fillSel("[data-rename-node-input]", "Studio Alpha"); clickSel("[data-rename-node-save]");
 		await waitFor(() => expect(screen.getByRole("heading", { name: "Studio Alpha", level: 2 })).toBeTruthy());
-		clickSel("[data-adopt-device-btn='node-alpha']");
-		const adoptDialog = await screen.findByRole("dialog");
-		fillSel("[data-adopt-device-input]", "dev-v26-old", adoptDialog); clickSel("[data-adopt-device-submit]", adoptDialog);
-		await waitFor(() => expect(screen.getByText(/4 sessions, 2 memory scopes rebound/i)).toBeTruthy());
-		expect(q("[data-adopted-devices='dev-v26-old']")).not.toBeNull();
 		clickSel("[data-node-detail-back]");
 		fireEvent.click(await waitEl("[data-open-node='node-beta']"));
 		await waitEl("[data-node-detail='node-beta']");
 		clickSel("[data-revoke-node-btn='node-beta']"); clickSel("[data-confirm-revoke-node]");
 		await waitFor(() => expect(q("[data-node='node-beta']")).toBeNull());
 	});
-	it("mints cookie-authenticated join tickets and locally appends .sha256_hex(adminSpki)", async () => {
+	it("mints cookie-authenticated join tickets with canonical adminClient.publicKey and appends .sha256_hex(adminSpki)", async () => {
 		const spkiBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
 		const expectedHash = new Sha256().update(spkiBytes).hex();
 		expect(buildPinnedJoinTicket("pkt_abc", spkiBytes)).toBe(`pkt_abc.${expectedHash}`);
-		const dialog = await openAddNode(<NodesPage adminIdentity={{ spki: "AQIDBAUGBwg", spkiBytes, fingerprint: "ff".repeat(32) }} />, signedIn({ nodes: [] }).fetch);
+		const server = signedIn({ nodes: [] });
+		const dialog = await openAddNode(<NodesSettingsSection adminIdentity={{ spki: "AQIDBAUGBwg", spkiBytes, fingerprint: "ff".repeat(32) }} />, server.fetch);
 		fireEvent.change(within(dialog).getByLabelText("Optional node name"), { target: { value: "gpu-box" } });
 		clickSel("[data-mint-join-ticket]", dialog);
 		expect([(await waitEl("[data-pinned-join-ticket]", dialog)).textContent, q("[data-join-command]", dialog)!.textContent])
 			.toEqual([`pkt_FakeSecretTokenValueForTesting1234567890abc.${expectedHash}`, expect.stringContaining("pika-node join")]);
+		expect(server.mutations).toContainEqual(
+			expect.objectContaining({
+				method: "POST",
+				path: "/api/v1/nodes/join-tickets",
+				body: { name: "gpu-box", adminClient: expect.objectContaining({ publicKey: "AQIDBAUGBwg" }) },
+			}),
+		);
 	});
 	it("surfaces 403 cookie-only rejection when minting join ticket with Bearer pko_", async () => {
-		const dialog = await openAddNode(<NodesPage />, signedIn({ joinTicketForbidden: true }).fetch);
+		const dialog = await openAddNode(<NodesSettingsSection />, signedIn({ joinTicketForbidden: true }).fetch);
 		clickSel("[data-mint-join-ticket]", dialog);
 		expect(await within(dialog).findByText(/requires interactive browser sign-in/i)).toBeTruthy();
 	});
 	it("renders read-only notice instead of error state when /api/v1/nodes and /api/v1/auth/sessions return 403 for Bearer pko_", async () => {
 		const server = signedIn({ nodes: [], browserSessions: [] });
-		renderWithApi(<NodesPage />, (input, init) => {
+		renderWithApi(<><NodesSettingsSection /><AccountSessionsSection /></>, (input, init) => {
 			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 			return url.includes("/api/v1/nodes") || url.includes("/api/v1/auth/sessions") ? Promise.resolve(jsonResponse({ error: "forbidden" }, 403)) : server.fetch(input, init);
-		}, "/nodes");
-		await waitEl("[data-nodes-token-notice]");
+		}, "/settings/nodes");
+		await waitEl("[data-nodes-fleet-token-notice]");
 		await waitEl("[data-browser-sessions-token-notice]");
 		expect(screen.queryByText("Something went wrong")).toBeNull();
 	});
 	it("renders Linux loginctl enable-linger guidance banner when lingerStatus reports Linger=no", async () => {
-		renderWithApi(<NodesPage lingerStatus="Linger=no" />, signedIn({ nodes: [] }).fetch, "/nodes");
+		renderWithApi(<NodesSettingsSection lingerStatus="Linger=no" />, signedIn({ nodes: [] }).fetch, "/settings/nodes");
 		expect((await waitEl("[data-linger-banner]")).textContent).toContain("loginctl enable-linger");
 	});
 	it("lists browser sessions in Settings › Account & Sessions and signs out another browser", async () => {

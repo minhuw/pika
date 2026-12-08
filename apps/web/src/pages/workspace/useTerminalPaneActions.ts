@@ -593,21 +593,13 @@ export function useTerminalPaneActions(params: {
 				const nodeWs = hub.get(node);
 				const targetPlace = placeFor(node, old);
 				const found = paneTabOf(key);
-				const onNode = client.capabilities(node).has("term.restart");
-				const argv = old.argv.length === 2 && old.argv[1] === "-l" ? undefined : old.argv;
 				const release = nodeWs.holdNewTerminals();
 				try {
-					const created = onNode
-						? await client.restartTerminal(node, terminalId)
-						: await client.createTerminal(node, { cols: old.cols, rows: old.rows }, old.cwd, argv);
+					const created = await client.restartTerminal(node, terminalId);
 					nodeWs.know(created.terminalId);
 					const host = found && paneHost(found.node, found.place, found.tabId);
 					if (!(host && replacePane(host, terminalId, created.terminalId, true)) && !nodeWs.placeOf(created.terminalId))
 						nodeWs.reveal(targetPlace, created.terminalId);
-					if (!onNode) {
-						if (old.label) await client.renameTerminal(node, created.terminalId, old.label).catch(() => {});
-						await client.killTerminal(node, terminalId);
-					}
 					navigate(workspaceUrl(node, encodeURIComponent(created.terminalId)));
 				} finally {
 					release();

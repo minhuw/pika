@@ -9,7 +9,7 @@ import { copyText } from "../../lib/clipboard";
 import { BAR_BUTTON } from "../chrome/Chrome";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
-import { agentLabel, isConversationAgent, isSpeculativeAgentId, nodeHasCapability, nodeSupportsConversation, type AgentThreadState, type NodeView } from "../client";
+import { agentLabel, isConversationAgent, isSpeculativeAgentId, type AgentThreadState, type NodeView } from "../client";
 import {
 	DEFAULT_CONVERSATION_TOOLS, type AgentCommand, type AgentInfo, type AgentSignal, type AgentSlashCommand,
 	type AgentThinkingLevel, type AgentUIResponse, type ClientRole, type ConversationTools, type ServiceTier,
@@ -22,7 +22,7 @@ import { AgentLiveStreamRegion, JumpToBottomChip, UserPromptBubble } from "./Age
 import { ComposerAlertBanner, detectAutocompleteTrigger, filterSlashCommands } from "./ComposerDock";
 import { ContextTelemetryTrigger, type HudStripPopover } from "./hud/HudBezel";
 import { matchCatalogEntry, useModelCatalog } from "./hud/modelCatalogClient";
-import { thinkingToChartEffort, type AgentTelemetrySnapshot } from "./hud/types";
+import { thinkingToChartEffort } from "./hud/types";
 import { shortAgo } from "./inbox";
 import { findModelMetadata, isThinkingLevel, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
 import { ModelPickerPopover } from "./ModelPickerPopover";
@@ -55,12 +55,6 @@ export function listConversations(nodes: readonly NodeView[]): ConversationEntry
 		if (a.agent.pinned !== b.agent.pinned) return a.agent.pinned ? -1 : 1;
 		return (b.agent.updatedAt ?? b.agent.createdAt ?? 0) - (a.agent.updatedAt ?? a.agent.createdAt ?? 0) || a.agent.agentId.localeCompare(b.agent.agentId);
 	});
-}
-
-function partitionConversationNodes(nodes: readonly NodeView[]) {
-	const connectedNodes = nodes.filter((n) => n.link.kind === "ready");
-	const capableNodes = connectedNodes.filter(nodeSupportsConversation);
-	return { connectedNodes, capableNodes, legacyOnly: connectedNodes.length > 0 && capableNodes.length === 0 };
 }
 
 const NODE_BADGE_CLASS = "shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[11px] text-subtle";
@@ -154,8 +148,8 @@ export function ConversationsSidebar({
 	const { schedule: schedulePrefetch, cancel: cancelPrefetch } = useDebouncedAgentPrefetch(onPrefetchAgent);
 	const now = Date.now();
 	const conversations = useMemo(() => listConversations(nodes), [nodes]);
-	const { connectedNodes, capableNodes, legacyOnly } = useMemo(() => partitionConversationNodes(nodes), [nodes]);
-	const canSpawn = capableNodes.length > 0;
+	const connectedNodes = useMemo(() => nodes.filter((n) => n.link.kind === "ready"), [nodes]);
+	const canSpawn = connectedNodes.length > 0;
 	const multiNode = nodes.length > 1;
 
 	const needle = query.trim().toLowerCase();
@@ -277,12 +271,6 @@ export function ConversationsSidebar({
 					<span className="min-w-0 flex-1 truncate">New Conversation</span>
 				</button>
 
-				{legacyOnly && (
-					<p role="status" data-conversation-capability-notice="" className="rounded-[4px] border border-[var(--ws-line,var(--color-line))] p-2.5 text-[11px] leading-[1.45] text-muted">
-						Update <code className="font-mono text-[11px] text-ink">pika-node</code> on {connectedNodes.map((n) => n.info.name).join(", ")} to start repo-less Conversations.
-					</p>
-				)}
-
 				{connectedNodes.length === 0 && (
 					<p role="status" data-conversation-no-nodes="" className="px-1.5 py-1 text-[12px] text-subtle">
 						Connect a node to start a conversation.
@@ -355,7 +343,6 @@ export interface ConversationCanvasProps {
 	onReadEntry?: (nodeId: string, agentId: string, entryId: string) => Promise<string>;
 	onCommand: (nodeId: string, agentId: string, command: AgentCommand) => Promise<void>;
 	onPrewarm?: (nodeId: string, agentId: string) => void;
-	supportsAtomicConfig?: boolean;
 	onRespond: (nodeId: string, agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
 	onStop: (nodeId: string, agentId: string, signal?: AgentSignal) => Promise<void>;
 	onTogglePin?: (nodeId: string, agent: AgentInfo) => void;
@@ -376,13 +363,13 @@ interface DraftModelConfig {
 export function ConversationCanvas({
 	nodes, active, thread, providers = [], providersByNode, clientRole, clientRoleOf, onConnectProvider, onSpawnConversation,
 	onChangeServiceTier, onToggleTool, onUpdateTools, availableCommands, resolveCommands, mutationMeta, onAttach, onDetach,
-	onLoadMore, onReadEntry, onCommand, onPrewarm, supportsAtomicConfig, onRespond, onStop, onTogglePin, onArchive, onDelete,
+	onLoadMore, onReadEntry, onCommand, onPrewarm, onRespond, onStop, onTogglePin, onArchive, onDelete,
 	onQuickOpen, streamSource, storeOwnedOptimistic = false,
 }: ConversationCanvasProps) {
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
-	const { connectedNodes, capableNodes, legacyOnly } = useMemo(() => partitionConversationNodes(nodes), [nodes]);
+	const connectedNodes = useMemo(() => nodes.filter((n) => n.link.kind === "ready"), [nodes]);
 
-	const [draftNodeId, setDraftNodeId] = useState<string>(() => capableNodes[0]?.info.id ?? "");
+	const [draftNodeId, setDraftNodeId] = useState<string>(() => connectedNodes[0]?.info.id ?? "");
 	const [draftTools, setDraftTools] = useState<ConversationTools>(() => ({ ...DEFAULT_CONVERSATION_TOOLS }));
 	const [modelPrefs, setModelPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
 	const [draftModel, setDraftModel] = useState<DraftModelConfig>(() => ({
@@ -413,23 +400,23 @@ export function ConversationCanvas({
 	const slashListId = useId();
 
 	useEffect(() => {
-		if (capableNodes.length === 0) setDraftNodeId("");
-		else if (!capableNodes.some((n) => n.info.id === draftNodeId)) setDraftNodeId(capableNodes[0]!.info.id);
-	}, [capableNodes, draftNodeId]);
+		if (connectedNodes.length === 0) setDraftNodeId("");
+		else if (!connectedNodes.some((n) => n.info.id === draftNodeId)) setDraftNodeId(connectedNodes[0]!.info.id);
+	}, [connectedNodes, draftNodeId]);
 
 	const activeNodeId = active?.node.info.id;
 	const activeAgentId = active?.agent.agentId;
 	const isSpeculativeActive = Boolean(activeAgentId && isSpeculativeAgentId(activeAgentId));
-	const activeConnected = active ? active.node.link.kind === "ready" : capableNodes.length > 0;
+	const activeConnected = active ? active.node.link.kind === "ready" : connectedNodes.length > 0;
 	const entries = thread?.entries ?? [];
 	const { usesStoreOptimistic, visibleOptimisticPrompts, setLocalOptimisticPrompts } = useReconciledOptimisticPrompts({
 		agentId: activeAgentId, entries, storePrompts: thread?.optimisticPrompts, storeOwnedOptimistic,
 	});
 	const effectiveNodeId = active
 		? active.node.info.id
-		: capableNodes.some((n) => n.info.id === draftNodeId)
+		: connectedNodes.some((n) => n.info.id === draftNodeId)
 			? draftNodeId
-			: (capableNodes[0]?.info.id ?? "");
+			: (connectedNodes[0]?.info.id ?? "");
 	const resolvedProviders = useMemo(
 		() => (effectiveNodeId && providersByNode ? (providersByNode.get(effectiveNodeId) ?? []) : providers),
 		[effectiveNodeId, providersByNode, providers],
@@ -498,7 +485,7 @@ export function ConversationCanvas({
 		() => (slashTrigger && resolvedSlashCommands.length > 0 ? filterSlashCommands(slashTrigger.query, resolvedSlashCommands) : []),
 		[resolvedSlashCommands, slashTrigger],
 	);
-	const composerDisabled = !active && capableNodes.length === 0;
+	const composerDisabled = !active && connectedNodes.length === 0;
 	const slashOpen = Boolean(slashTrigger && slashSuggestions.length > 0 && slashTriggerKey !== dismissedTriggerKey && !composerDisabled);
 	const activeSlashIndex = slashSuggestions.length > 0 ? Math.min(autocompleteIndex, slashSuggestions.length - 1) : 0;
 
@@ -529,7 +516,6 @@ export function ConversationCanvas({
 	const runState = thread?.runState ?? active?.agent.runState ?? "idle";
 	const running = active !== undefined && isAgentRunningState(runState);
 	const interrupted = active !== undefined && (runState === "interrupted" || Boolean(thread?.hostExit));
-	const atomicConfigSupported = supportsAtomicConfig ?? nodeHasCapability(active?.node, "agent.atomic_config");
 	const cancelPrewarmTimer = usePrewarmOnDraft({
 		canPrewarm: Boolean(active && activeConnected && !isSpeculativeActive && !active.agent.archived && runState === "hibernated" && onPrewarm),
 		disabled: composerDisabled,
@@ -554,7 +540,7 @@ export function ConversationCanvas({
 		() => (currentProvider && currentModelId ? findModelMetadata(resolvedProviders, currentProvider, currentModelId) : undefined),
 		[resolvedProviders, currentProvider, currentModelId],
 	);
-	const fallbackTelemetry = (thread as (AgentThreadState & { telemetry?: AgentTelemetrySnapshot }) | undefined)?.telemetry ?? active?.agent.telemetry;
+	const fallbackTelemetry = active?.agent.telemetry;
 	const catalog = useModelCatalog(Boolean(modelPickerOpen || hudPopover !== null || fallbackTelemetry?.usage));
 	const activeCatalogModel = useMemo(
 		() => matchCatalogEntry(catalog.models, currentProvider, currentModelId),
@@ -595,7 +581,7 @@ export function ConversationCanvas({
 		if (active) {
 			applyModelSelectionCommand({
 				nextProvider, nextModelId, currentServiceTier, nextServiceTier, nextThinking,
-				supportsAtomicConfig: atomicConfigSupported, setModelPrefs, runCmd: runActiveCmd,
+				setModelPrefs, runCmd: runActiveCmd,
 			});
 			return;
 		}
@@ -749,7 +735,7 @@ export function ConversationCanvas({
 	};
 
 	const controlsDisabled = !activeConnected;
-	const canSend = Boolean(message.trim()) && (active ? activeConnected : capableNodes.length > 0 && !draftPending);
+	const canSend = Boolean(message.trim()) && (active ? activeConnected : connectedNodes.length > 0 && !draftPending);
 	const title = active ? agentLabel(active.agent) : draftPending ? draftPending.text.slice(0, 72) : "New Conversation";
 
 	return (
@@ -767,7 +753,7 @@ export function ConversationCanvas({
 				</div>
 
 				<div className="flex shrink-0 items-center gap-1.5">
-					{!active && capableNodes.length > 1 && (
+					{!active && connectedNodes.length > 1 && (
 						<label className="inline-flex items-center gap-1.5 text-[12px] text-subtle">
 							<span>Node</span>
 							<select
@@ -777,7 +763,7 @@ export function ConversationCanvas({
 								data-conversation-node-select=""
 								className="h-6 rounded-[6px] border border-line bg-page px-2 text-[12px] text-ink outline-none focus-visible:border-accent"
 							>
-								{capableNodes.map((n) => <option key={n.info.id} value={n.info.id}>{n.info.name}</option>)}
+								{connectedNodes.map((n) => <option key={n.info.id} value={n.info.id}>{n.info.name}</option>)}
 							</select>
 						</label>
 					)}
@@ -856,16 +842,6 @@ export function ConversationCanvas({
 									<p className="mt-1.5 max-w-[420px] text-[13px] leading-[1.55] text-muted">
 										General chat without a repository, git tree, or coding sandbox. Toggle Memory, Web, Browser, or MCP tools below anytime.
 									</p>
-									{legacyOnly && (
-										<div className="mt-5 w-full max-w-[460px] text-left" data-conversation-capability-callout="">
-											<Callout title="Update pika-node to enable Conversations">
-												<p className="text-[13px] leading-[1.5]">
-													Connected node{connectedNodes.length === 1 ? "" : "s"} ({connectedNodes.map((n) => n.info.name).join(", ")}) do not advertise the{" "}
-													<code className="font-mono text-[12px]">conversation</code> capability yet. Upgrade <code className="font-mono text-[12px]">pika-node</code> to create repo-less Conversations.
-												</p>
-											</Callout>
-										</div>
-									)}
 								</div>
 							)
 						) : (
@@ -974,7 +950,7 @@ export function ConversationCanvas({
 							onCompositionStart={() => { composingRef.current = true; }}
 							onCompositionEnd={() => { composingRef.current = false; }}
 							onKeyDown={handleKeyDown}
-							placeholder={!active && capableNodes.length === 0 ? "Connect an updated pika-node to start a conversation…" : running ? "Send a steering message…" : "Ask anything, or / for commands…"}
+							placeholder={!active && connectedNodes.length === 0 ? "Connect a node to start a conversation…" : running ? "Send a steering message…" : "Ask anything, or / for commands…"}
 							aria-label="Conversation message"
 							data-conversation-input=""
 							className="max-h-48 min-h-[44px] w-full resize-none bg-transparent font-reading text-[15px] leading-[1.55] text-ink outline-none placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50"
@@ -991,8 +967,6 @@ export function ConversationCanvas({
 									onOpenChange={(next) => { setModelPickerOpen(next); if (next) setHudPopover(null); }}
 									onSelect={handleSelectModel}
 									thinking={currentThinking}
-									onThinkingChange={handleSelectThinking}
-									supportsAtomicConfig={Boolean(active && atomicConfigSupported)}
 									{...(currentServiceTier ? { serviceTier: currentServiceTier } : {})}
 									onChangeServiceTier={handleSelectServiceTier}
 									canManageProviders={resolvedClientRole === "admin"}

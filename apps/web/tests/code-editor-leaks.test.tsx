@@ -211,7 +211,7 @@ function multiNodeSocket(nodes: readonly { node: FakeNode; name: string }[]): ()
 		queueMicrotask(() => {
 			(socket as { readyState: number }).readyState = 1;
 			socket.onopen?.(new Event("open"));
-			emit({ type: "welcome", serverVersion: "0.9.0", limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 } });
+			emit({ type: "welcome", serverVersion: "0.9.0", transportVersion: 2, limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 } });
 			emit({ type: "nodes", items: nodes.map((e) => ({ id: e.node.id, name: e.name, online: true })) });
 		});
 		return socket;

@@ -18,8 +18,8 @@ const RAIL = rail("mac", [REPO]);
 const MAIN = placeKey(REPO.id, DEFAULT_REPO);
 const FIX = placeKey(REPO.id, `${DEFAULT_REPO}-fix`);
 const ALL = ["checkouts", "term.rename", "pane.unread", "agent"];
-const MAC = { id: "m", name: "mac", canCheckouts: true, canAgent: true };
-const NODE01 = { id: "n", name: "node01", canCheckouts: true, canAgent: true };
+const MAC = { id: "m", name: "mac", canAgent: true };
+const NODE01 = { id: "n", name: "node01", canAgent: true };
 const noop = () => {};
 
 const placedAt = (cwd: string): Partial<TerminalInfo> =>
@@ -63,10 +63,10 @@ describe("the rail's menus as data", () => {
 	const clone = gitCheckout("b", `${DEFAULT_HOME}/src/repo`);
 	const bare = gitCheckout("c", "/srv/repo.git", { worktrees: [worktree("/srv/repo-fix", "fix")] });
 	const notes = folderCheckout("d", `${DEFAULT_HOME}/notes`);
-	const baseAgent = { nodeName: "mac", exited: false, hasPane: true, unread: false, section: "working" as const, sessionId: "s1", connected: true, canRename: true, canUnread: true };
-	const baseNode = { nodeName: "mac", connected: true, canCheckouts: true, pinned: true, foldable: false, folded: false };
-	const checkoutState = { nodeName: "mac", connected: true, canCheckouts: true, checkout: repo, configured: false };
-	const projectState = { nodeName: "mac", connected: true, canCheckouts: true, persisted: true, collapsed: false, repository: "https://github.com/me/repo", worktreeFrom: [{ checkout: repo, label: "~/repo" }] };
+	const baseAgent = { nodeName: "mac", exited: false, hasPane: true, unread: false, section: "working" as const, sessionId: "s1", connected: true };
+	const baseNode = { nodeName: "mac", connected: true, pinned: true, foldable: false, folded: false };
+	const checkoutState = { nodeName: "mac", connected: true, checkout: repo, configured: false };
+	const projectState = { nodeName: "mac", connected: true, persisted: true, collapsed: false, repository: "https://github.com/me/repo", worktreeFrom: [{ checkout: repo, label: "~/repo" }] };
 
 	it("offers a live agent focus, rename, unread, splits, copies, close and kill; an exited one restart and remove", () => {
 		expect(menuIds(agentMenu(baseAgent, agentRun))).toEqual(["focus", "rename", "mark-unread", "|", "split-right", "split-down", "|", "copy-cwd", "copy-session", "|", "close-pane", "kill"]);
@@ -115,7 +115,7 @@ describe("the rail's menus as data", () => {
 	});
 
 	it("gives a worktree card terminals, its path and branch, and removal only for a linked worktree", () => {
-		const linked = { nodeName: "mac", connected: true, canCheckouts: true, canAgent: true, linked: true, branch: "fix", prunable: false };
+		const linked = { nodeName: "mac", connected: true, canAgent: true, linked: true, branch: "fix", prunable: false };
 		expect(menuIds(worktreeMenu(linked, worktreeRun))).toEqual(["new-rpc-agent", "new-terminal", "|", "reveal", "copy-path", "copy-branch", "|", "remove-worktree"]);
 		expect(findEntry(worktreeMenu(linked, worktreeRun), "remove-worktree")).toMatchObject({ label: "Remove Worktree…", danger: true });
 		expect(menuIds(worktreeMenu({ ...linked, linked: false }, worktreeRun))).toEqual(["new-rpc-agent", "new-terminal", "|", "reveal", "copy-path", "copy-branch"]);
@@ -124,21 +124,11 @@ describe("the rail's menus as data", () => {
 		expect(menuIds(otherMenu({ nodeName: "mac", connected: true, canAgent: true, folded: false }, { newTerminal: noop, newAgent: noop, newRpcAgent: noop, fold: noop }))).toEqual(["new-rpc-agent", "new-terminal", "|", "fold"]);
 	});
 
-	it("disables what an older pika-node cannot do, saying why once", () => {
-		const { sessionId: _, ...noSession } = baseAgent;
-		const old = { ...noSession, nodeName: "node01", section: "quiet" as const, canRename: false, canUnread: false };
-		expect(findEntry(agentMenu(old, agentRun), "rename")).toMatchObject({ disabled: true, reason: "Update pika-node on node01 to use this" });
-		expect(findEntry(agentMenu(old, agentRun), "rename")).not.toHaveProperty("detail");
-		const menu = nodeMenu({ ...baseNode, nodeName: "node01", canCheckouts: false }, nodeRun);
-		expect(findEntry(menu, "add-checkout")).toMatchObject({ disabled: true, reason: "Update pika-node on node01 to use this" });
-		expect(findEntry(menu, "new-terminal")).not.toHaveProperty("disabled");
-	});
-
 	it("leaves out what a node that is not connected cannot do, and says so once", () => {
 		const offline = { ...baseAgent, nodeName: "node01", connected: false };
 		expect(menuIds(agentMenu(offline, agentRun))).toEqual(["focus", "|", "copy-cwd", "copy-session", "|", "!node01 is not connected"]);
 		expect(menuIds(projectMenu({ ...projectState, nodeName: "node01", connected: false, checkout: { ...checkoutState, connected: false } }, { ...projectRun, checkout: checkoutRun }))).toEqual(["rename", "fold", "|", "copy-path", "copy-repository", "|", "!node01 is not connected"]);
-		expect(menuIds(worktreeMenu({ nodeName: "node01", connected: false, canCheckouts: true, linked: true, branch: "fix", prunable: false }, worktreeRun))).toEqual(["copy-path", "copy-branch", "|", "!node01 is not connected"]);
+		expect(menuIds(worktreeMenu({ nodeName: "node01", connected: false, linked: true, branch: "fix", prunable: false }, worktreeRun))).toEqual(["copy-path", "copy-branch", "|", "!node01 is not connected"]);
 		expect(menuIds(nodeMenu({ ...baseNode, nodeName: "node01", connected: false }, nodeRun))).toEqual(["repair", "|", "!node01 is not connected"]);
 		for (const m of [agentMenu(offline, agentRun), nodeMenu({ ...baseNode, nodeName: "x", connected: false, foldable: true }, nodeRun), checkoutMenu({ ...checkoutState, connected: false }, checkoutRun)]) {
 			expect(menuItems(m).filter((e) => e.disabled)).toEqual([]);
@@ -222,22 +212,6 @@ describe("the rail's + menu", () => {
 		expect(menuIds(plus({}), true)).toEqual(["!No node is connected"]);
 		menuItems(plus({ unpaired: [{ id: "m", name: "mac" }] }))[0]!.run!();
 		expect(made).toEqual([["pair", "m"]]);
-	});
-
-	it("is never a list of disabled items, and gives each disabled one its own reason", () => {
-		const old = { ...MAC, canCheckouts: false };
-		const cases: [Partial<AddMenuState>, boolean, string[]][] = [
-			[{}, false, []], [{ offline: ["mac"] }, false, []], [{ unpaired: [{ id: "m", name: "mac" }] }, true, []], [{ nodes: [old] }, true, ["add-checkout"]],
-			[{ nodes: [old], current: { node: "m", place: { place: "c:/p", name: "p", checkout: gitCheckout("c", "/p") } } }, true, ["new-worktree", "add-checkout"]],
-			[{ nodes: [old, NODE01] }, true, ["m:add-checkout"]], [{ nodes: [old, NODE01], current: { node: "m" } }, true, ["add-checkout"]],
-		];
-		for (const [state, actionable, disabled] of cases) {
-			const entries = menuItems(plus(state));
-			expect(entries.some((e) => !e.disabled), JSON.stringify(state)).toBe(actionable);
-			const bad = entries.filter((e) => e.disabled);
-			expect(bad.map((e) => e.id), JSON.stringify(state)).toEqual(disabled);
-			expect(bad.map((e) => e.reason), JSON.stringify(state)).toEqual(disabled.map(() => "Update pika-node on mac to use this"));
-		}
 	});
 });
 
@@ -467,17 +441,6 @@ describe("the rail's operations", () => {
 		const multi = mountRail({ nodes: [macNode, linuxNode], railNodeOf: (id) => (id === "linux" ? linuxRail : RAIL) });
 		expectMenu(q(multi.container, "[data-project-properties]"), "data-canonical-project-menu", ["new-rpc-agent", "new-terminal", "fold", "copy-repository", "copy-path"]);
 		multi.unmount();
-	});
-
-	it("shows an older daemon's items disabled, with the reason beside the menu while highlighted", async () => {
-		const { container } = mountRail({ nodes: [node("mac", [ag("busy")])], capabilities: [] });
-		const cardMenu = openMenuFor(q(container, "[data-project-heading]"), "data-project-menu", HEADING);
-		const remove = q(cardMenu, "[data-menu-item='hide']");
-		expect(remove.getAttribute("aria-disabled")).toBe("true");
-		expect(remove.getAttribute("data-variant")).toBe("default");
-		expect(document.getElementById(remove.getAttribute("aria-describedby")!)!.textContent).toBe("Update pika-node on mac to use this");
-		pressKey(cardMenu, "Escape");
-		expect(q(openMenuFor(q(container, "[data-agent-row='agent:busy']"), "data-agent-menu", "mac\nagent:busy"), "[data-menu-item='kill']").getAttribute("data-variant")).toBe("destructive");
 	});
 });
 

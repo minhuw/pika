@@ -665,13 +665,6 @@ export function ChangesList({
 		);
 	}
 	if (view.status === "not_repo") return <p className="px-3 py-2 text-[12.5px] text-muted" data-changes-state="not_repo">This folder is not in a git work tree.</p>;
-	if (view.status === "unsupported") {
-		return (
-			<p className="px-3 py-2 text-[12.5px] text-muted" data-changes-state="unsupported">
-				This pika-node has no git.status; update it to list changes.
-			</p>
-		);
-	}
 	if (view.status === "failed") {
 		return (
 			<div className="px-3 py-2 text-[12px] text-red" data-changes-state="failed">

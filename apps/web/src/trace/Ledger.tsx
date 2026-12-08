@@ -4,9 +4,7 @@ import { FilterChip, MenuCheck } from "../components/FilterChip";
 import { ModelMark } from "../components/ModelName";
 import { PikaLink as Link } from "../components/PikaLink";
 import { Icon } from "../components/icons";
-import { ReportTag, TicketBadge } from "../components/Ticket";
 import { cx, Skeleton } from "../components/ui";
-import { backgroundLabel, reportKindLabel, TICKET_CREATE_TOOL, traceTicket, turnReports } from "../lib/tickets";
 import { costStep, formatCount, formatCost, plural, totalTokens } from "../lib/format";
 import type { TraceChild, TraceRecord, TraceTurn } from "../lib/types";
 import type { Interval } from "./axis";
@@ -14,6 +12,7 @@ import { useLoadedEntry } from "./data";
 import { LedgerHelp } from "./Help";
 import { formatBytes, formatClockTime, formatElapsed, formatFineCost, formatInstant, formatSpan, plainLine, spanBetween } from "./format";
 import {
+	backgroundLabel,
 	cacheHit,
 	childRanPast,
 	FAMILIES,
@@ -262,8 +261,7 @@ const RecordRow = memo(function RecordRow({
 	const performance = record.kind === "llm" ? callPerformance(record) : undefined;
 	const subagent = row.children.length > 0;
 	const firstChild: TraceChild | undefined = row.children[0];
-	const ticket = row.children.length === 1 ? traceTicket(firstChild) : undefined;
-	// A background child, such as a superagent ticket, keeps working after its call returned: by the latest child.
+	// A background child keeps working after its call returned: by the latest child.
 	let ranPast: number | undefined;
 	let childLast: number | undefined;
 	if (subagent && record.kind === "tool") {
@@ -275,7 +273,7 @@ const RecordRow = memo(function RecordRow({
 			}
 		}
 	}
-	const agentSummary = subagent && record.kind === "tool" && toolName(record).toLowerCase() !== TICKET_CREATE_TOOL && record.summary?.includes(":");
+	const agentSummary = subagent && record.kind === "tool" && record.summary?.includes(":");
 	const recordCostStep = record.kind === "llm" ? costStep(record.cost, "record") : 0;
 	return (
 		<div
@@ -303,7 +301,6 @@ const RecordRow = memo(function RecordRow({
 				<Rails depth={depth} />
 				{/* Only subagents, which expand inline, lead with a chevron. */}
 				{subagent && <Chevron open={row.expanded} onClick={() => onToggle(row.key)} label={row.expanded ? "Collapse subagent" : "Expand subagent"} />}
-				{ticket && <TicketBadge ticket={ticket} />}
 				{agentSummary && record.kind === "tool" && record.summary ? (
 					<>
 						<span className="shrink-0 font-medium">{record.summary.split(":")[0]}</span>
@@ -387,7 +384,6 @@ const ChildRow = memo(function ChildRow({
 }) {
 	const { child, depth } = row;
 	const tokens = totalTokens(child.tokens);
-	const ticket = traceTicket(child);
 	const childCostStep = costStep(child.cost, "session");
 	return (
 		<div
@@ -410,9 +406,8 @@ const ChildRow = memo(function ChildRow({
 			<span className="relative flex h-full min-w-0 items-center gap-1.5" style={{ paddingLeft: depth * INDENT }}>
 				<Rails depth={depth} />
 				<Chevron open={row.expanded} onClick={() => onToggle(row.key)} label={row.expanded ? "Collapse subagent" : "Expand subagent"} />
-				<TicketBadge ticket={ticket} />
 				<span className="shrink-0 font-medium">{child.agentType ?? (child.kind === "herder-step" ? "step" : "subagent")}</span>
-				<span className="min-w-0 truncate font-normal text-muted">{ticket?.title ?? child.description ?? child.title}</span>
+				<span className="min-w-0 truncate font-normal text-muted">{child.description ?? child.title}</span>
 				<span className="shrink-0 font-normal">
 					<Chip tone="muted">{formatCount(child.entryCount)} entries</Chip>
 				</span>
@@ -455,7 +450,6 @@ const TurnRow = memo(function TurnRow({
 	const tokens = totalTokens(turn.tokens);
 	const firstLine = plainLine(turn.userText);
 	const records = turn.modelCalls + turn.toolCalls;
-	const reports = turnReports(turn);
 	return (
 		<div
 			className={cx(
@@ -482,25 +476,9 @@ const TurnRow = memo(function TurnRow({
 			</span>
 			{/* The prompt takes the waterfall's column too; the strip map shows each turn's shape. */}
 			<span className="flex min-w-0 items-center gap-2" style={columns.waterfall ? { gridColumn: "span 2" } : undefined}>
-				{reports.length ? (
-					<span
-						className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden"
-						title={reports.map((report) => `#${report.ticketId} ${reportKindLabel(report.kind)} · ${report.title}`).join("\n")}
-						data-turn-reports={reports.length}
-					>
-						{reports.length > 1 && <span className="shrink-0 font-medium text-ink">{start.label}</span>}
-						{reports.map((report, i) => (
-							<span key={`${report.ticketId}:${i}`} className="flex min-w-0 shrink items-center gap-1" data-report={report.ticketId}>
-								<ReportTag report={report} />
-								<span className={cx("truncate text-ink", reports.length > 1 && "max-w-[18ch]")}>{report.title}</span>
-							</span>
-						))}
-					</span>
-				) : (
-					<span className="min-w-0 flex-1 truncate text-ink" title={turn.userText}>
-						{firstLine || <span className="text-muted italic">(empty prompt)</span>}
-					</span>
-				)}
+				<span className="min-w-0 flex-1 truncate text-ink" title={turn.userText}>
+					{firstLine || <span className="text-muted italic">(empty prompt)</span>}
+				</span>
 				<span
 					className="tnum shrink-0 text-[12px] text-muted"
 					title={`${plural(turn.modelCalls, "model call")} · ${plural(turn.toolCalls, "tool call")}`}

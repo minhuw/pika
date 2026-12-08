@@ -971,38 +971,6 @@ export function ScratchTool({ call, result }: ToolRenderProps) {
 	);
 }
 
-export function selfdriveSummary(call: ToolCall): string | undefined {
-	if (call.name.toLowerCase() === "selfdrive_next") {
-		return joinParts(argString(call, "action"), firstNonEmptyLine(argString(call, "reason"), 64));
-	}
-	return joinParts(argString(call, "id"), argString(call, "status"), firstNonEmptyLine(argString(call, "title"), 64));
-}
-
-export function SelfdriveTool({ call, result }: ToolRenderProps) {
-	const id = argString(call, "id");
-	const action = argString(call, "action");
-	const status = argString(call, "status");
-	const title = argString(call, "title");
-	const reason = argString(call, "reason", "why", "result");
-	const seconds = argNumber(call, "seconds");
-	const ok = okResult(result);
-	const output = resultText(ok).trim();
-
-	return (
-		<div className="space-y-2" data-extension-tool="selfdrive">
-			<MetaRow>
-				{id && <MetaField label="Task" value={id} mono />}
-				{action && <MetaField label="Next" value={action} mono />}
-				{status && <MetaField label="Status" value={status} mono tone={statusTone(status)} />}
-				{seconds !== undefined && <MetaField label="Wait" value={`${seconds}s`} mono tone="muted" />}
-			</MetaRow>
-			{title && <div className="text-[13px] font-medium text-ink">{title}</div>}
-			{reason && <div className="border-l border-line pl-3 text-[12px] whitespace-pre-wrap text-muted">{reason}</div>}
-			<ResultOutput result={result} ok={ok} output={output} plain />
-		</div>
-	);
-}
-
 export function swarmBoardSummary(call: ToolCall): string | undefined {
 	return joinParts(argString(call, "action"), argString(call, "id", "cardId"), firstNonEmptyLine(argString(call, "title"), 64));
 }

@@ -39,7 +39,7 @@ describe("room board", () => {
 	it("shows one board per coordinator with cards in todo, doing, blocked, and done columns", async () => {
 		const fake = server([
 			board("coord-1", "Coordinator", [
-				card("a", "todo"), card("b", "doing", { agent: "worker", agentId: "agent-7", note: "Halfway through the parser" }),
+				card("a", "todo"), card("b", "doing", { agent: "worker", workerId: "agent-7", note: "Halfway through the parser" }),
 				card("c", "blocked", { note: "Needs the API key" }), card("d", "done"), card("e", "failed"), card("f", "dropped"),
 			]),
 			board("coord-2", "Second", [card("g", "todo")]),

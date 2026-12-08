@@ -32,7 +32,8 @@ function guestServer(published = [session()], { signedIn = false } = {}) {
 }
 function settingsFetch(failPatch = false) {
 	const source = createFakeServer({ password: "password", authenticated: true });
-	let settings: PublishingSettings = { projects: [{ project: "pika", sessionCount: 2, published: false }] };
+	const pikaKey = "repo:https://github.com/org/pika";
+	let settings: PublishingSettings = { projects: [{ project: "pika", projectKey: pikaKey, sessionCount: 2, published: false }] };
 	const mutations: unknown[] = [];
 	const fetchFn: typeof fetch = async (input, init) => {
 		if (String(input) !== "/api/v1/settings/publishing") return source.fetch(input, init);
@@ -44,7 +45,7 @@ function settingsFetch(failPatch = false) {
 		}
 		return jsonResponse(settings);
 	};
-	return { fetch: fetchFn, mutations };
+	return { fetch: fetchFn, mutations, pikaKey };
 }
 
 let restore: () => void;
@@ -53,17 +54,17 @@ afterEach(() => restore());
 
 describe("project publishing", () => {
 	it("publishes and unpublishes a project from Settings and links to its public gallery", async () => {
-		const { fetch, mutations } = settingsFetch();
+		const { fetch, mutations, pikaKey } = settingsFetch();
 		renderApp("/settings/publishing", fetch);
 		expect(await screen.findByRole("heading", { name: "Publishing & Data", level: 1 })).toBeTruthy();
 		const toggle = await screen.findByRole("switch", { name: "Publish pika" });
 		expect(toggle.getAttribute("aria-checked")).toBe("false");
 		fireEvent.click(toggle);
 		await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
-		expect(hrefOf(/View public project/)).toBe("/public?project=pika");
+		expect(hrefOf(/View public project/)).toBe(`/public?projectKey=${encodeURIComponent(pikaKey)}`);
 		fireEvent.click(toggle);
 		await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
-		expect([mutations, Boolean(screen.getByText(/Publishing includes existing and future trajectories/))]).toEqual([[{ project: "pika", published: true }, { project: "pika", published: false }], true]);
+		expect([mutations, Boolean(screen.getByText(/Publishing includes existing and future trajectories/))]).toEqual([[{ projectKey: pikaKey, published: true }, { projectKey: pikaKey, published: false }], true]);
 	});
 	it("shows a failed publication without marking the project public", async () => {
 		renderApp("/settings/publishing", settingsFetch(true).fetch);

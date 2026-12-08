@@ -24,10 +24,10 @@ export const relayRoomKey = (name: string) => ["relay", "room", name.replace(/^#
 export const relayRoomBoardsKey = (name: string) => ["relay", "room", name.replace(/^#/, ""), "boards"] as const;
 
 /**
- * `on`, or why the dashboard can't show anything: `off` when the server runs with `PIKA_RELAY=off`, `unsupported`
- * when it is older than relay, `loading` and `error` while health is unknown.
+ * `on`, or why the dashboard can't show anything: `off` when the server runs with `PIKA_RELAY=off`,
+ * `loading` and `error` while health is unknown.
  */
-export type RelayAvailability = "loading" | "error" | "on" | "off" | "unsupported";
+export type RelayAvailability = "loading" | "error" | "on" | "off";
 
 /** A 404 `relay_disabled`, which every relay route answers when relay is off. */
 export function isRelayDisabled(error: unknown): boolean {
@@ -37,7 +37,6 @@ export function isRelayDisabled(error: unknown): boolean {
 export function relayAvailability(health: UseQueryResult<Health>, ...errors: unknown[]): RelayAvailability {
 	if (health.isPending) return "loading";
 	if (!health.data) return "error";
-	if (!Array.isArray(health.data.features)) return "unsupported";
 	if (!health.data.features.includes("relay")) return "off";
 	return errors.some(isRelayDisabled) ? "off" : "on";
 }

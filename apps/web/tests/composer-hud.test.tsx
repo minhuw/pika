@@ -42,7 +42,7 @@ const PROVIDERS: HarnessModelProvider[] = [
 const SAMPLE_TELEMETRY: AgentTelemetrySnapshot = {
 	tokensPerSec: 84, sparkline: [42, 65, 88, 76, 102, 84], ttftMs: 620,
 	usage: { input: 12_100, cacheRead: 54_200, cacheWrite: 6_300, thinking: 6_100, output: 3_900, totalTokens: 82_600, costUsd: 0.56, cacheSavedUsd: 0.42 },
-	contextBreakdown: { system: 20_000, cacheRead: 54_200, input: 12_100, thinking: 6_100, output: 3_900, window: 250_000 },
+	contextBreakdown: { systemPrompt: 12_000, toolDefinitions: 8_000, userMessages: 10_000, assistantText: 12_100, toolCalls: 8_200, toolResults: 40_000, thinking: 6_000, window: 250_000 },
 	turns: [
 		{ id: "t-1", turnIndex: 1, ttftMs: 480, thinkingMs: 1400, outputMs: 1100, toolMs: 400, tokensPerSec: 76, thinkingTokens: 600, outputTokens: 320, toolCount: 2, costUsd: 0.05 },
 		{
@@ -132,7 +132,7 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		expectOpenState(container, [["[data-hud-telemetry-popover]", "true"], ["[data-hud-token-popover]", "false"], ["[data-hud-cost-popover]", "false"]]);
 		expect(onCompact).not.toHaveBeenCalled();
 		expectContains(q(telemetryPopover, "[data-hud-context-breakdown]").textContent, [
-			"Context", "System", "Cached Read", "Input", "Thinking", "Output", "96.3k / 250k", "153.7k free",
+			"Context", "System prompt", "Tool definitions", "User", "Assistant", "Tool calls", "Tool results", "Thinking", "96.3k / 250k", "153.7k free",
 		]);
 
 		// Token & Cost popovers are mutually exclusive with Context.
@@ -241,7 +241,7 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		const semanticTelemetry: AgentTelemetrySnapshot = {
 			...SAMPLE_TELEMETRY,
 			contextBreakdown: {
-				system: 10_000, cacheRead: 60_000, input: 20_000, thinking: 4_000, output: 6_000, window: 200_000,
+				window: 200_000, thinking: 4_000,
 				systemPrompt: 3_600, toolDefinitions: 6_400, userMessages: 5_000, assistantText: 9_000, toolCalls: 4_000, toolResults: 68_000,
 			},
 		};
@@ -258,7 +258,7 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 			telemetry: {
 				...SAMPLE_TELEMETRY,
 				contextBreakdown: {
-					system: 2_000, cacheRead: 4_000, input: 2_000, thinking: 1_000, output: 1_000, window: 200_000,
+					window: 200_000, thinking: 1_000,
 					systemPrompt: 2_000, toolDefinitions: 0, userMessages: 3_000, assistantText: 4_000, toolCalls: 0, toolResults: 0,
 				},
 			},
@@ -398,9 +398,14 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		const onSelectChatroom = vi.fn();
 		const { container } = render(
 			<FloatingHighlightsCard
-				open onClose={noop} modeLabel="Interactive" runState="running"
+				open onClose={noop}
 				chatrooms={SAMPLE_TELEMETRY.chatrooms!} onSelectChatroom={onSelectChatroom}
-				subagentsTelemetry={{ agents: [{ id: "sub-1", name: "token-auditor", state: "done" }] }}
+				orchestrationState={{
+					version: 1, sessionId: "s-1", updatedAt: 1, swarmActive: false,
+					board: { version: 1, sessionId: "s-1", updatedAt: 1, cards: [] },
+					workers: [{ id: "sub-1", kind: "agent", role: "token-auditor", description: "Audit tokens", status: "done" }],
+					herderRuns: [], councils: [],
+				}}
 				changedFiles={[{ path: "src/auth.ts", insertions: 28, deletions: 9 }]}
 			/>,
 		);
@@ -422,7 +427,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 
 	it("separates UI-sans section headings from reading-font content rows, supports collapsing sections, and caps >4 items behind See all", () => {
 		const manyFiles = Array.from({ length: 6 }, (_, i) => ({ path: `src/file-${i + 1}.ts`, insertions: 10 + i, deletions: 2 + i }));
-		const { container } = render(<FloatingHighlightsCard open onClose={noop} modeLabel="Interactive" runState="idle" changedFiles={manyFiles} />);
+		const { container } = render(<FloatingHighlightsCard open onClose={noop} changedFiles={manyFiles} />);
 		const changesSection = q(q(container, "[data-floating-highlights]"), '[data-highlights-section="changes"]');
 		expect(q(changesSection, "h3").className).toContain("font-sans");
 		expect(changesSection.textContent).toContain("+75 -27");
@@ -448,7 +453,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 
 	it("threads optional telemetry, serviceTier, and chatrooms through WorkspaceView into ComposerDock and FloatingHighlightsCard", () => {
 		const onSelectChatroom = vi.fn();
-		const agent = hudAgent("ag-hud-1", { name: "HUD Agent", provider: "anthropic", model: "claude-fable-5-2", serviceTier: "fast", telemetry: SAMPLE_TELEMETRY });
+		const agent = hudAgent("ag-hud-1", { name: "HUD Agent", provider: "anthropic", model: "claude-fable-5-2", serviceTier: "fast", telemetry: SAMPLE_TELEMETRY as unknown as AgentInfo["telemetry"] });
 		const { container } = render(workspaceViewEl("ag-hud-1", agent, { highlightsOpen: true, onSelectChatroom, onChangeServiceTier: vi.fn() }));
 		expect(txt(container, "[data-hud-tps]")).toBe("84");
 		expect(txt(container, "[data-hud-total-tokens]")).toBe("82.6k");
@@ -508,21 +513,20 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		expect(onChangeServiceTier).toHaveBeenCalledWith("fast");
 	});
 
-	it("WorkspaceView passes live thread telemetry, view chatrooms, callbacks, and rolls back optimistic serviceTier on RPC rejection without shadowing", async () => {
+	it("WorkspaceView passes agent telemetry, view chatrooms, callbacks, and forwards serviceTier RPC rejection without shadowing", async () => {
 		const onSelectChatroom = vi.fn();
 		const onError = vi.fn();
 		const tierDeferred = createDeferred<void>();
 		const onChangeServiceTier = vi.fn(() => tierDeferred.promise);
-		const staleAgent = hudAgent("ag-shadow-1", {
+		const liveAgent = hudAgent("ag-shadow-1", {
 			name: "Shadow Guard Agent", serviceTier: "standard",
-			telemetry: { tokensPerSec: 14, chatrooms: [{ room: "stale-agent-room", unread: 0, peerCount: 1 }] },
+			telemetry: { ...SAMPLE_TELEMETRY, tokensPerSec: 96, chatrooms: [{ room: "stale-agent-room", unread: 0, peerCount: 1 }] } as unknown as AgentInfo["telemetry"],
 		});
-		const liveThread = Object.assign(makeThread({ agentId: "ag-shadow-1" }), { telemetry: { ...SAMPLE_TELEMETRY, tokensPerSec: 96 } });
 
 		const { container } = render(
-			workspaceViewEl("ag-shadow-1", staleAgent, {
+			workspaceViewEl("ag-shadow-1", liveAgent, {
 				highlightsOpen: true, chatrooms: [{ room: "live-ws-room", unread: 5, peerCount: 6 }],
-				onSelectChatroom, onChangeServiceTier, onError, agentThreads: new Map([["ag-shadow-1", liveThread]]),
+				onSelectChatroom, onChangeServiceTier, onError, agentThreads: new Map([["ag-shadow-1", makeThread({ agentId: "ag-shadow-1" })]]),
 			}),
 		);
 

@@ -15,7 +15,6 @@ import {
 	emptyThread,
 	entryMessageRole,
 	mergeThreadCommands,
-	normalizeSpeculativePath,
 	reconcileOptimisticPromptsWithEntries,
 } from "./normalize";
 import {
@@ -223,18 +222,9 @@ export function migrateStreamBucket(
 	if (snap.telemetry !== undefined || snap.contextUsage !== undefined) {
 		streamStore.setTelemetry(node, toAgentId, snap.telemetry, snap.contextUsage, { sync: true });
 	}
-	if (snap.subagentsTelemetry !== undefined) {
-		streamStore.applySubagentsTelemetry(node, toAgentId, snap.subagentsTelemetry);
+	if (snap.orchestrationState !== undefined) {
+		streamStore.applyOrchestrationState(node, toAgentId, snap.orchestrationState, { sync: true });
 	}
-	for (const [runId, payload] of Object.entries(snap.herderRuns)) {
-		streamStore.applyHerderRun(node, toAgentId, runId, payload);
-	}
-	if (snap.councils) {
-		for (const [councilId, payload] of Object.entries(snap.councils)) {
-			streamStore.applyCouncil(node, toAgentId, councilId, payload);
-		}
-	}
-	if (snap.swarmBoard !== undefined) streamStore.applySwarmBoard(node, toAgentId, snap.swarmBoard);
 	if (snap.hasProcesses) streamStore.setProcesses(node, toAgentId, [...snap.processes]);
 	streamStore.flushSync(node, toAgentId);
 	streamStore.deleteAgent(node, fromAgentId);
@@ -512,24 +502,6 @@ export function clearSpeculativeState(entry: NodeEntry, rejectError?: unknown): 
 	entry.cancelledNonces.clear();
 	entry.prewarmInFlight.clear();
 	entry.prewarmCooldownUntil.clear();
-}
-
-/**
- * N-1 daemon fallback (no `clientNonce` echoed on `agent.created`): finds a unique in-flight
- * `spawning` speculative record matching `(kind, cwd)` for a brand-new `agentId`.
- */
-export function matchSpeculativeCandidateByCwd(entry: NodeEntry, cleaned: AgentInfo): SpeculativeThreadRecord | undefined {
-	if (entry.speculativeByPendingId.size === 0 || entry.rawAgents.some((a) => a.agentId === cleaned.agentId)) return undefined;
-	const isConv = cleaned.kind === "conversation";
-	const cleanedCwd = normalizeSpeculativePath(cleaned.cwd);
-	const candidates: SpeculativeThreadRecord[] = [];
-	for (const rec of entry.speculativeByPendingId.values()) {
-		if (rec.cancelled || rec.phase !== "spawning") continue;
-		if ((rec.agent.kind === "conversation") !== isConv) continue;
-		if (!isConv && normalizeSpeculativePath(rec.agent.cwd) !== cleanedCwd) continue;
-		candidates.push(rec);
-	}
-	return candidates.length === 1 ? candidates[0] : undefined;
 }
 
 /** Queues a command submitted while a speculative `pending:<nonce>` thread is still spawning. */

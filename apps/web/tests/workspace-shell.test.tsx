@@ -80,14 +80,9 @@ describe("Workspace's frame", () => {
 		expect(q("[data-workspace-bar]")).toBeNull();
 	});
 
-	it("is the band's Workspace tab while nodes are on, and redirects legacy /deck routes", async () => {
+	it("is the band's Workspace tab while nodes are on", async () => {
 		renderApp("/", createFakeServer({ features: ["nodes"] }).fetch);
 		expect((await screen.findByRole("link", { name: "Workspace" })).getAttribute("href")).toBe("/workspace");
-	});
-
-	it("redirects legacy /deck paths to /workspace", async () => {
-		renderApp("/deck/active", createFakeServer({ features: [] }).fetch);
-		await waitFor(() => expect(q("[data-workspace-subview='active']")).not.toBeNull(), firstRender);
 	});
 });
 

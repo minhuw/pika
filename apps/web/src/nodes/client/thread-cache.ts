@@ -313,23 +313,13 @@ export function mergeStreamExtras(
 	agentId: string,
 	thread: AgentThreadState,
 	override?: {
-		swarmBoard?: Record<string, unknown> | undefined;
 		orchestrationState?: OrchestrationStateSnapshot | undefined;
 	},
 ): AgentThreadState {
 	const extras = streamStore.peekExtras(node, agentId);
-	const hasSwarmOverride = override !== undefined && "swarmBoard" in override;
 	const hasOrchOverride = override !== undefined && "orchestrationState" in override;
 	return {
 		...thread,
-		...(extras.subagentsTelemetry !== undefined ? { subagentsTelemetry: extras.subagentsTelemetry } : {}),
-		herderRuns: Object.keys(extras.herderRuns).length > 0 ? extras.herderRuns : thread.herderRuns,
-		...(extras.councils !== undefined ? { councils: extras.councils } : {}),
-		...(hasSwarmOverride
-			? { swarmBoard: override.swarmBoard }
-			: extras.swarmBoard !== undefined
-				? { swarmBoard: extras.swarmBoard }
-				: {}),
 		...(hasOrchOverride
 			? { orchestrationState: override.orchestrationState }
 			: extras.orchestrationState !== undefined

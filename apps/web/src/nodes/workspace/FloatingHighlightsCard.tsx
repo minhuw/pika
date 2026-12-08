@@ -9,7 +9,6 @@ import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../compone
 import { tip } from "../chrome/Tooltips";
 import {
 	type AgentOrchestrationCommand,
-	type AgentRunState,
 	type AgentStopTaskResult,
 	type OrchestrationStateSnapshot,
 	type OrchestrationWorktreeStatus,
@@ -18,8 +17,6 @@ import {
 } from "../contract";
 import { type AgentMutationMeta, stopTaskTargetKey } from "../optimistic-ledger";
 import { type AgentStreamTarget, useOptionalTargetAgentStream } from "./AgentStreamContext";
-import type { HarnessContextUsage } from "./ComposerDock";
-import type { DescendantSelection } from "./descendants";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { type AgentChatroomSummary, fmtRelativeTime } from "./hud/types";
 import {
@@ -48,25 +45,15 @@ export interface FloatingHighlightsChangedFile {
 export interface FloatingHighlightsCardProps {
 	open: boolean;
 	onClose: () => void;
-	/** @deprecated Mode lives in ComposerDock. */
-	modeLabel?: string;
-	/** @deprecated Status lives in top chrome strip. */
-	runState?: AgentRunState | string;
-	/** @deprecated Context usage lives in ComposerDock. */
-	contextUsage?: HarnessContextUsage;
 	orchestrationState?: OrchestrationStateSnapshot;
 	chatrooms?: readonly AgentChatroomSummary[];
 	onSelectChatroom?: (room: string) => void;
-	swarmBoard?: Record<string, unknown>;
 	swarmActive?: boolean;
 	onClearSwarmSettled?: () => void;
-	subagentsTelemetry?: Record<string, unknown>;
-	herderRuns?: Readonly<Record<string, Record<string, unknown>>>;
-	councils?: Readonly<Record<string, Record<string, unknown>>>;
 	processes?: readonly Record<string, unknown>[];
 	changedFiles?: readonly FloatingHighlightsChangedFile[];
 	onSelectChangedFile?: (path: string) => void;
-	onSelectDescendant?: (selection: OrchestrationSelection | DescendantSelection) => void;
+	onSelectDescendant?: (selection: OrchestrationSelection) => void;
 	onStopTask?: (target: StopTaskTarget) => Promise<AgentStopTaskResult>;
 	onOrchestrationCommand?: (command: AgentOrchestrationCommand) => Promise<void>;
 	mutationMeta?: AgentMutationMeta;
@@ -279,14 +266,14 @@ function stopTargetToCommand(target: StopTaskTarget): AgentOrchestrationCommand 
 	switch (target.kind) {
 		case "worker":
 			return { type: "orchestration", action: "worker_stop", workerId: target.workerId };
-		case "subagent":
-			return { type: "orchestration", action: "worker_stop", workerId: target.subagentId };
 		case "herder_launch":
 			return { type: "orchestration", action: "herder_stop", runId: target.runId, scope: "launch" };
 		case "herder_run":
 			return { type: "orchestration", action: "herder_stop", runId: target.runId, scope: "run" };
 		case "council":
 			return { type: "orchestration", action: "council_stop", councilId: target.councilId };
+		default:
+			return { type: "orchestration", action: "worker_stop", workerId: String((target as { workerId?: string }).workerId ?? "") };
 	}
 }
 
@@ -296,12 +283,8 @@ export function FloatingHighlightsCard({
 	orchestrationState: propOrchestrationState,
 	chatrooms: propChatrooms,
 	onSelectChatroom: propOnSelectChatroom,
-	swarmBoard: propSwarmBoard,
 	swarmActive = false,
 	onClearSwarmSettled,
-	subagentsTelemetry: propSubagentsTelemetry,
-	herderRuns: propHerderRuns,
-	councils: propCouncils,
 	processes: propProcesses,
 	changedFiles,
 	onSelectChangedFile,
@@ -360,13 +343,7 @@ export function FloatingHighlightsCard({
 		) : null;
 
 	const resolvedOrchState = stream?.orchestrationState ?? propOrchestrationState;
-	const orchView = parseOrchestrationView(resolvedOrchState, {
-		swarmActive,
-		swarmBoard: stream?.swarmBoard ?? propSwarmBoard,
-		subagentsTelemetry: stream?.subagentsTelemetry ?? propSubagentsTelemetry,
-		herderRuns: stream && Object.keys(stream.herderRuns).length > 0 ? stream.herderRuns : propHerderRuns,
-		councils: stream?.councils ?? propCouncils,
-	});
+	const orchView = parseOrchestrationView(resolvedOrchState, { swarmActive });
 
 	const orchFeed: OrchestrationFeedItem[] = [
 		...orchView.cards.map((card): OrchestrationFeedItem => ({ kind: "card", key: `card:${card.id}`, card })),
@@ -648,7 +625,7 @@ export function FloatingHighlightsCard({
 										if (entry.kind === "worker") {
 											const { worker } = entry;
 											const isConflict = worker.worktree?.status === "conflict";
-											const showRowStop = !worker.legacySubagent && worker.active && canStop;
+											const showRowStop = worker.active && canStop;
 											const stopTarget: StopTaskTarget = { kind: "worker", workerId: worker.id };
 											const stopping = isStoppingTarget(stopTarget);
 											return (
@@ -758,14 +735,6 @@ export function FloatingHighlightsCard({
 									})}
 								</ul>
 								{renderSeeAll("orchestration", orchFeed.length, MAX_ORCHESTRATION_PREVIEW)}
-							</div>
-						) : orchView.numericSubagentFallback ? (
-							<div className="mt-2 flex items-center justify-between gap-2 py-0.5">
-								<span className="inline-flex items-center gap-2 font-reading text-[13px] text-ink">
-									<GitFork {...ICON_PROPS} className="shrink-0 text-muted" />
-									<span>Active workers</span>
-								</span>
-								<span className="font-sans text-[12px] font-medium text-muted tnum">{orchView.numericSubagentFallback}</span>
 							</div>
 						) : (
 							<p className="mt-2 font-sans text-[12px] leading-[1.4] text-subtle" data-highlights-swarm-empty="">

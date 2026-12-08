@@ -53,9 +53,9 @@ export interface NodeSocketOptions {
 const BACKOFF_MS = [500, 1_000, 2_000, 5_000, 10_000, 30_000];
 
 /**
- * The browser socket of NODE.md §2: node presence, and channels the server pairs with nodes. It answers `ping`, closes
- * itself after 45 s without a frame, and reconnects with backoff until `dispose`. Channels never survive a reconnect:
- * each closes with `disconnected`, and its owner opens a new one.
+ * The browser socket of NODE.md §2: node presence, and channels the server pairs with nodes. It sends heartbeat pings,
+ * closes itself after 45 s without a frame, and reconnects with backoff until `dispose`. Channels never survive a
+ * reconnect: each closes with `disconnected`, and its owner opens a new one.
  */
 export class NodeSocket {
 	readonly url: string;
@@ -73,7 +73,7 @@ export class NodeSocket {
 	#deadTimer: ReturnType<typeof setTimeout> | undefined;
 	#pingTimer: ReturnType<typeof setInterval> | undefined;
 	#retryTimer: ReturnType<typeof setTimeout> | undefined;
-	#transportVersion: TransportVersion = 1;
+	#transportVersion: TransportVersion = 2;
 	#disposed = false;
 	#fatalClose: SocketCloseInfo | undefined;
 	#onVisibilityChange: (() => void) | undefined;
@@ -87,7 +87,7 @@ export class NodeSocket {
 		if (typeof document !== "undefined") {
 			this.#onVisibilityChange = () => {
 				if (document.visibilityState !== "visible" || this.#disposed) return;
-				if (this.#ws && this.#ws.readyState === OPEN && this.#status === "open" && this.#transportVersion === 2) {
+				if (this.#ws && this.#ws.readyState === OPEN && this.#status === "open") {
 					this.#ws.send('{"type":"ping"}');
 				}
 			};
@@ -269,18 +269,14 @@ export class NodeSocket {
 		switch (frame.type) {
 			case "welcome":
 				this.#attempt = 0;
-				this.#transportVersion = frame.transportVersion ?? 1;
+				this.#transportVersion = frame.transportVersion ?? 2;
 				this.#setStatus("open");
-				if (this.#transportVersion === 2) this.#startV2Ping(frame.limits.heartbeatSeconds);
-				else this.#stopPing();
+				this.#startV2Ping(frame.limits.heartbeatSeconds);
 				return;
 			case "nodes":
 				this.#nodes = frame.items;
 				this.#nodesReceived = true;
 				this.#emit();
-				return;
-			case "ping":
-				this.#send({ type: "pong" });
 				return;
 			case "pong":
 				return;

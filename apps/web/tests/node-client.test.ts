@@ -48,7 +48,7 @@ function createServer() {
 			queueMicrotask(() => {
 				(sock as { readyState: number }).readyState = 1;
 				sock.onopen?.(new Event("open"));
-				emit({ type: "welcome", serverVersion: "0.9.0", limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 } });
+				emit({ type: "welcome", serverVersion: "0.9.0", transportVersion: 2, limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 } });
 				emit({ type: "nodes", items: server.nodeList() });
 			});
 			return (server.socket = sock);
@@ -139,7 +139,7 @@ describe("Deck client", () => {
 		expect(link(c).kind).toBe("ready");
 		expect((await store.pins()).map((p) => [p.node, p.fingerprint])).toEqual([["node-1", node.identity.fingerprint]]);
 		expect(node0(c).terminals).toEqual([shell]);
-		expect(node.received.map((m) => m.type)).toEqual(["term.list"]);
+		expect(node.received.map((m) => m.type)).toEqual(["term.list", "checkouts.list"]);
 		expect(server.channels).toBe(3); // enrolment, confirmation, pinned
 	});
 
@@ -279,12 +279,6 @@ describe("Deck client", () => {
 		expect(view().error).toBeUndefined();
 	});
 
-	it("has no checkouts to list from a daemon without the capability", async () => {
-		const { node, client: c } = await setup({ pair: true });
-		expect(node0(c).checkouts).toEqual([]);
-		expect(node.received.some((m) => m.type === "checkouts.list")).toBe(false);
-	});
-
 	it("orders checkouts as the node does", () => {
 		const list = [gitCheckout("a", "/x/b", { name: "beta" }), gitCheckout("b", "/x/a", { name: "Beta" }), gitCheckout("c", "/x/c", { name: "alpha" })];
 		expect(list.sort(compareCheckouts).map((x) => x.path)).toEqual(["/x/c", "/x/a", "/x/b"]);
@@ -346,26 +340,19 @@ describe("Deck client", () => {
 		expect(link(c).kind).toBe("ready");
 	});
 
-	it("setAgentServiceTier calls agent.set_service_tier, updates cached AgentInfo, and degrades gracefully on older nodes", async () => {
+	it("setAgentServiceTier calls agent.set_service_tier, updates cached AgentInfo, and rejects on not_found", async () => {
 		const initial = makeAgent("ag-tier-1", { name: "Tier Worker", cwd: "/home/me/pika", provider: "openai", model: "gpt-5", serviceTier: "standard" });
-		const errs = { unsupported: ["unsupported", "unknown request agent.set_service_tier"], unknown_method: ["invalid", "unknown method agent.set_service_tier"], not_found: ["not_found", "no agent ag-tier-1"] } as const;
-		let mode: "ok" | keyof typeof errs = "ok";
+		let mode: "ok" | "not_found" = "ok";
 		const { node, client: c } = await setupAgent([initial], (m, fake) => {
 			if (m.type !== "agent.set_service_tier") return;
 			if (mode === "ok") reply(fake, m.id, { agent: { ...initial, serviceTier: m.serviceTier } });
-			else replyError(fake, m.id, errs[mode][0], errs[mode][1]);
+			else replyError(fake, m.id, "not_found", "no agent ag-tier-1");
 		}, ["agent", "agent.service_tier"]);
 
 		expect((await c.setAgentServiceTier("node-1", "ag-tier-1", "fast"))?.serviceTier).toBe("fast");
 		expect(agentOf(c)?.serviceTier).toBe("fast");
 		expect(node.received).toContainEqual(expect.objectContaining({ type: "agent.set_service_tier", agentId: "ag-tier-1", serviceTier: "fast" }));
 
-		for (const [m, tier] of [["unsupported", "flex"], ["unknown_method", "standard"]] as const) {
-			mode = m;
-			await expect(c.setAgentServiceTier("node-1", "ag-tier-1", tier)).resolves.toBeUndefined();
-			expect(node0(c).error).toBeUndefined();
-			expect(link(c).kind).toBe("ready");
-		}
 		mode = "not_found";
 		await expect(c.setAgentServiceTier("node-1", "ag-tier-1", "fast")).rejects.toThrow("no agent ag-tier-1");
 	});
@@ -475,7 +462,7 @@ describe("Deck client", () => {
 		expect(agentOf(c, "ag-conv-1")?.name).toBe("Benchmark Methodology Critique");
 	});
 
-	it("hydrates Swarm Board from hibernated attach entries and updates live on swarm_board and entry_appended events", async () => {
+	it("hydrates Swarm Board from hibernated attach entries and updates live on orchestration_state and entry_appended events", async () => {
 		const initial = makeAgent("ag-swarm-1", { sessionId: "sess_swarm_1", rootSessionId: "sess_swarm_1", kind: "agent", cwd: "/home/me/pika", runState: "hibernated", sessionModes: ["swarm"], leafId: "sw-1" });
 		const board = (updatedAt: number, cards: Array<Record<string, unknown>>) => ({ version: 1, sessionId: "sess_swarm_1", updatedAt, cards });
 		const { client: c, send } = await setupAgent([initial], (m, fake) => {
@@ -485,15 +472,35 @@ describe("Deck client", () => {
 
 		await c.attachAgent("node-1", "ag-swarm-1");
 		await settle();
-		expect(cardsOf(threadOf(c, "ag-swarm-1")?.swarmBoard)?.[0]?.id).toBe("c1");
-		expect(cardsOf(c.getAgentStreamSnapshot("node-1", "ag-swarm-1").swarmBoard)?.[0]?.id).toBe("c1");
+		expect(cardsOf(threadOf(c, "ag-swarm-1")?.orchestrationState?.board)?.[0]?.id).toBe("c1");
+		expect(cardsOf(c.getAgentStreamSnapshot("node-1", "ag-swarm-1").orchestrationState?.board)?.[0]?.id).toBe("c1");
 
-		await send({ type: "agent.event", agentId: "ag-swarm-1", event: { type: "swarm_board", board: board(2000, [{ id: "c1", title: "Persisted card", status: "blocked", agent: "auditor", note: "Needs decision" }, { id: "c2", title: "Live worker card", status: "doing", agent: "builder" }]) } });
-		expect(cardsOf(threadOf(c, "ag-swarm-1")?.swarmBoard)).toHaveLength(2);
-		expect(cardsOf(c.getAgentStreamSnapshot("node-1", "ag-swarm-1").swarmBoard)?.[0]?.status).toBe("blocked");
+		await send({
+			type: "agent.event",
+			agentId: "ag-swarm-1",
+			event: {
+				type: "orchestration_state",
+				agentId: "ag-swarm-1",
+				snapshot: {
+					version: 1,
+					sessionId: "sess_swarm_1",
+					updatedAt: 2000,
+					swarmActive: true,
+					board: board(2000, [
+						{ id: "c1", title: "Persisted card", status: "blocked", agent: "auditor", note: "Needs decision", updatedAt: 2000 },
+						{ id: "c2", title: "Live worker card", status: "doing", agent: "builder", updatedAt: 2000 },
+					]),
+					workers: [],
+					herderRuns: [],
+					councils: [],
+				},
+			},
+		});
+		expect(cardsOf(threadOf(c, "ag-swarm-1")?.orchestrationState?.board)).toHaveLength(2);
+		expect(cardsOf(c.getAgentStreamSnapshot("node-1", "ag-swarm-1").orchestrationState?.board)?.[0]?.status).toBe("blocked");
 
 		await send({ type: "agent.event", agentId: "ag-swarm-1", event: { type: "entry_appended", entry: { id: "sw-2", type: "custom", parentId: "sw-1", customType: "swarm-board", data: board(3000, [{ id: "c1", title: "Persisted card", status: "done" }]) } } });
-		expect(cardsOf(threadOf(c, "ag-swarm-1")?.swarmBoard)?.[0]?.status).toBe("done");
+		expect(cardsOf(threadOf(c, "ag-swarm-1")?.orchestrationState?.board)?.[0]?.status).toBe("done");
 	});
 });
 

@@ -200,8 +200,16 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		const { rerender } = render(threadView(
 			{ runState: "running" },
 			{
-				subagentsTelemetry: { children: [{ sessionId: "sub-1", agentType: "verifier", status: "running", description: "Running tests" }] },
-				herderRuns: { "run-7": { runId: "run-7", status: "running", completedSteps: 2, totalSteps: 5 } },
+				orchestrationState: {
+					version: 1,
+					sessionId: "sess-1",
+					updatedAt: 1,
+					swarmActive: false,
+					board: { version: 1, sessionId: "sess-1", updatedAt: 1, cards: [] },
+					workers: [{ id: "sub-1", kind: "agent", role: "verifier", status: "running", description: "Running tests" }],
+					herderRuns: [{ runId: "run-7", title: "run-7", status: "running", running: true, launchActive: false, completedSteps: 2, totalSteps: 5, steps: [] }],
+					councils: [],
+				},
 				processes: [{ id: "proc-1", command: "pnpm test", status: "running", pid: 4242 }],
 			},
 			{ ...changesProps, highlightsOpen: true },

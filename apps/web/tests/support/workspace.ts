@@ -115,7 +115,6 @@ export function makeThread(overrides: Partial<AgentThreadState> = {}): AgentThre
 		runState: "idle",
 		streamingMessages: [],
 		bashExecutions: [],
-		herderRuns: {},
 		processes: [],
 		loadedEntries: {},
 		notices: [],
@@ -192,6 +191,9 @@ export function makeNodeView(
 						host: opts.host ?? `${name}.local`,
 						home: opts.home ?? DEFAULT_HOME,
 						version: "0.3.0",
+						buildNumber: 2,
+						activeRuns: 0,
+						role: "admin",
 						protocolVersion: 1,
 						capabilities: opts.capabilities ?? ["agent", "checkouts", "conversation", "files"],
 						limits: {

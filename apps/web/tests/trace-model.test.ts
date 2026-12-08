@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { backgroundLabel, linkTicket, reportsFromDetails, reportTone, traceTicket, turnReports } from "../src/lib/tickets";
 import type { SessionTrace, TraceChild, TraceRecord, TraceToolRecord, TraceTurn } from "../src/lib/types";
 import {
 	axisTicks, centreWindow, clampWindow, foldGaps, GAP_MS, hitTest, isFullWindow, layoutOverview, makeScale,
@@ -10,9 +9,8 @@ import { formatClock, formatElapsed, formatFineCost, formatGap, formatPhase, for
 import { cacheHit, childRanPast, childSpan, hasProviderTiming, llmPhases, recordBadge, recordFamily, recordGlyph, recordKey, recordName, recordSummary, showsToolName, toolFamily, toolName, turnStart } from "../src/trace/kinds";
 import { currentStop, initialReplay, replayReducer, type ReplayState } from "../src/trace/replay";
 import { buildLedger, defaultTurnExpanded, NO_FILTER, rowForSeq, type LedgerInput } from "../src/trace/rows";
-import { assistantMessage, entry, header, iso, summary, toolCall, toolResultMessage, turn, userMessage } from "./support/fixtures";
+import { assistantMessage, entry, header, summary, toolCall, toolResultMessage, turn, userMessage } from "./support/fixtures";
 import { traceOf } from "./support/server";
-import { BATCH_REPORT, CALLS_RETURN, MAIN, ticketFamily } from "./support/tickets";
 
 const T = 1_800_000_000_000;
 const w = (start: number, end: number) => ({ start, end });
@@ -411,54 +409,25 @@ describe("the fake server's trace", () => {
 	});
 });
 
-describe("superagent tickets in the trace", () => {
-	const main = traceOf(ticketFamily()[0]);
-
+describe("concurrent child packing and turn start labels", () => {
 	it("packs concurrent children into separate rows, caps them, and keeps a lone child on one row", () => {
-		const packing = packChildren(main);
-		expect([packing.rows, packing.overflow, [...packing.rowOf.values()].sort()]).toEqual([3, 0, [0, 1, 2]]);
-		const items = layoutOverview(main, scaleOf(main, 1200), overviewLanes(false, packing.rows)).filter((i) => i.lane === "agents");
-		expect([new Set(items.map((i) => i.y0)).size, items.map((i) => i.childId).sort(), items.find((i) => i.childId === "tk2")!.end]).toEqual([3, ["tk1", "tk2", "tk3"], Date.parse(iso(420_000))]);
 		const kid = (id: string, start: number, end: number) => traceChild(id, { startedAt: T + start, lastAt: T + end, entryCount: 1, title: id });
+		const concurrent = trace([], [], { children: [kid("c1", 0, 200), kid("c2", 10, 420), kid("c3", 20, 300)] });
+		const packing = packChildren(concurrent);
+		expect([packing.rows, packing.overflow, [...packing.rowOf.values()].sort()]).toEqual([3, 0, [0, 1, 2]]);
+		const items = layoutOverview(concurrent, scaleOf(concurrent, 1200), overviewLanes(false, packing.rows)).filter((i) => i.lane === "agents");
+		expect([new Set(items.map((i) => i.y0)).size, items.map((i) => i.childId).sort()]).toEqual([3, ["c1", "c2", "c3"]]);
 		expect(packChildren({ records: [], children: [0, 1, 2, 3, 4, 5].map((i) => kid(`k${i}`, i, 100)) })).toMatchObject({ rows: MAX_AGENT_ROWS, overflow: 2 });
 		expect(packChildren({ records: [], children: [kid("a", 0, 10), kid("b", 10, 20)] }).rows).toBe(1);
 		expect(overviewLanes(false, 1)).toEqual(overviewLanes());
 		expect(overviewLanes(false, 1).at(-1)).toMatchObject({ y0: 68, y1: 84 });
 	});
 
-	it("treats ticket_create as an agent-spawning tool and nests its child, which ran past the call", () => {
-		const call = main.records.find((r): r is TraceToolRecord => r.kind === "tool" && r.callId === "tc2")!;
-		const kid = main.children.find((c) => c.sessionId === "tk2")!;
-		expect([toolFamily("ticket_create"), recordBadge(call), call.childSessionId, toolFamily("ticket_status"), kid.ticket, childRanPast(call, kid), backgroundLabel(childRanPast(call, kid)!)]).toEqual([
-			"agent", "TICKET", "tk2", "other", { id: 2, branch: "pi/2-add-retries", title: "Add retries" }, 420_000 - CALLS_RETURN, "background · ran 6m 57s after the call returned",
+	it("labels relay and extension turn starts and detects children running past their call", () => {
+		const call = tool(2, "Agent", T + 1000, T + 3000, { callId: "c1", childSessionId: "k1" });
+		const child = traceChild("k1", { startedAt: T + 1500, lastAt: T + 10_000 });
+		expect([childRanPast(call, child), turnStart({ index: 0, customType: "relay-message" }), turnStart({ index: 0, customType: "herder:prompt" }).label]).toEqual([
+			7000, { glyph: "relay", label: "Relay message" }, "Extension message",
 		]);
-		const key = recordKey(MAIN, call);
-		const rows = buildLedger({ trace: main, turnOverrides: new Map(), expanded: new Set([key]), childTrace: () => ({ status: "pending" }) });
-		const idx = rows.findIndex((r) => r.key === key);
-		expect(rows.slice(idx, idx + 2)).toMatchObject([{ type: "record", children: [{ sessionId: "tk2" }], expanded: true }, { type: "status", status: "loading", sessionId: "tk2", depth: 1 }]);
-	});
-
-	it("labels report turns by ticket and kind, a batch as one, and leaves relay turns alone", () => {
-		const [, single, batch, , relay] = main.turns;
-		expect([
-			turnStart(single), turnStart(batch).label, turnReports(batch).map((r) => `${r.ticketId}:${r.kind}:${reportTone(r.kind)}`),
-			turnStart(relay), turnStart({ index: 0, customType: "herder:prompt" }).label, reportTone("merge-refused"),
-			turnReports({ customType: "superagent-report", userText: BATCH_REPORT }).length,
-		]).toEqual([
-			{ glyph: "branch", label: "Ticket #1 ready" }, "2 ticket reports", ["2:question:attention", "3:merged:settled"],
-			{ glyph: "relay", label: "Relay message" }, "Extension message", "failure", 2,
-		]);
-	});
-
-	it("validates ticket data defensively", () => {
-		expect(linkTicket({ kind: "subagent", superagent: { ticketId: 4, branch: "pi/4", title: " T\n " } })).toEqual({ id: 4, branch: "pi/4", title: "T" });
-		for (const superagent of [{ ticketId: "4" }, { ticketId: 0 }, { ticketId: 1.5 }, [4], null, "x", { ticketId: 2e9 }]) expect(linkTicket({ kind: "subagent", superagent })).toBeUndefined();
-		expect([
-			linkTicket({ kind: "subagent", superagent: { ticketId: 5, branch: "b".repeat(300), title: 7 } }),
-			linkTicket({ kind: "subagent", superagent: { ticketId: 5, title: "t".repeat(300) } })?.title?.length,
-			traceTicket({ ticket: { id: -1 } as never }),
-			reportsFromDetails({ batch: [{ ticketId: 2, kind: "ready", title: "A" }, { ticketId: "x", kind: "ready" }, { ticketId: 3, kind: "BAD" }] }),
-			reportsFromDetails({ nothing: true }),
-		]).toEqual([{ id: 5 }, 200, undefined, [{ ticketId: 2, kind: "ready", title: "A" }], undefined]);
 	});
 });

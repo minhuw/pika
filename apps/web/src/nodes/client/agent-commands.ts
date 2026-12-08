@@ -24,7 +24,7 @@ import {
 } from "../optimistic-ledger";
 import type { AgentStreamStore } from "../stream-store";
 import { type AgentReducerContext, upsertAgentState } from "./agent-events";
-import { cleanAgent, decodeBase64Bytes, emptyThread, isUnsupportedRequestError, lastLoadedEntryId, messageOf } from "./normalize";
+import { cleanAgent, decodeBase64Bytes, emptyThread, lastLoadedEntryId, messageOf } from "./normalize";
 import { enqueueSpeculativePendingCommand, isSpeculativeAgentId } from "./speculative";
 import {
 	appendOptimisticPrompt,
@@ -380,12 +380,10 @@ export async function executeSetAgentServiceTier(
 		}
 		return cleaned;
 	} catch (error) {
-		const unsupported = isUnsupportedRequestError(error);
-		if (mutation && entry.ledger.rollback(lane, mutation.seq, unsupported ? undefined : messageOf(error))) {
+		if (mutation && entry.ledger.rollback(lane, mutation.seq, messageOf(error))) {
 			reprojectAgents(entry);
 			ctx.emit();
 		}
-		if (unsupported) return undefined;
 		throw error;
 	}
 }

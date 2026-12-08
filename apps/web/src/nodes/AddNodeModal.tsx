@@ -18,7 +18,6 @@ export function buildPinnedJoinTicket(rawTicket: string, adminSpkiBytes: Uint8Ar
 export interface AddNodeModalProps {
 	adminSpki?: string;
 	adminSpkiBytes?: Uint8Array;
-	adminFingerprint?: string;
 	serverUrl: string;
 	onClose: () => void;
 }
@@ -27,7 +26,7 @@ export interface AddNodeModalProps {
  * RFC-004 Phase 3 "Add Node" modal: mints cookie-authenticated `POST /api/v1/nodes/join-tickets`
  * and locally appends `.${sha256_hex(adminSpki)}` to the displayed/copied ticket string.
  */
-export function AddNodeModal({ adminSpki, adminSpkiBytes, adminFingerprint, serverUrl, onClose }: AddNodeModalProps) {
+export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: AddNodeModalProps) {
 	const api = useApi();
 	const desktop = useDesktop();
 	const desktopBridge = desktop.bridge ?? getDesktopBridge();
@@ -40,7 +39,7 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, adminFingerprint, serv
 	const { copied, copy } = useCopyFeedback();
 
 	const cleanServerUrl = serverUrl.trim().replace(/\/+$/, "");
-	const webNodesUrl = /^https?:\/\//i.test(cleanServerUrl) ? `${cleanServerUrl}/nodes` : undefined;
+	const webNodesUrl = /^https?:\/\//i.test(cleanServerUrl) ? `${cleanServerUrl}/settings/nodes` : undefined;
 
 	const mint = async () => {
 		setBusy(true);
@@ -53,9 +52,7 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, adminFingerprint, serv
 				...(adminSpki
 					? {
 							adminClient: {
-								spki: adminSpki,
 								publicKey: adminSpki,
-								...(adminFingerprint ? { fingerprint: adminFingerprint } : {}),
 								label,
 							},
 						}

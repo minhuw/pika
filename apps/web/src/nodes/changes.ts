@@ -83,8 +83,6 @@ export type ChangesSnapshot =
 	| { status: "ready"; top: string; branch?: string; groups: Record<ChangeGroup, Change[]>; count: number; truncated: boolean }
 	/** `root` is in no work tree. */
 	| { status: "not_repo" }
-	/** The node's pika-node predates `git.status`. */
-	| { status: "unsupported" }
 	| { status: "failed"; error: string };
 
 export const CHANGES_POLL_MS = 3_000;
@@ -163,7 +161,7 @@ export class ChangesStore {
 	}
 
 	#schedule(): void {
-		if (!this.#active || this.#snapshot.status === "unsupported") return;
+		if (!this.#active) return;
 		this.#timer = setTimeout(() => void this.refresh(), this.#pollMs);
 	}
 
@@ -178,9 +176,7 @@ export class ChangesStore {
 			this.#set(
 				code === "not_found"
 					? { status: "not_repo" }
-					: code === "unsupported"
-						? { status: "unsupported" }
-						: { status: "failed", error: error instanceof Error ? error.message : String(error) },
+					: { status: "failed", error: error instanceof Error ? error.message : String(error) },
 			);
 			return;
 		}

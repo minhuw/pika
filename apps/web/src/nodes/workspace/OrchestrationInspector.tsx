@@ -72,8 +72,6 @@ function selectionKey(selection: OrchestrationSelection): string {
 			return `swarm_card:${selection.card.id}`;
 		case "worker":
 			return `worker:${selection.worker.id}`;
-		case "subagent":
-			return `subagent:${selection.node.subagentId}`;
 		case "herder_run":
 			return `herder_run:${selection.run.runId}`;
 		case "herder_step":
@@ -83,11 +81,6 @@ function selectionKey(selection: OrchestrationSelection): string {
 		case "council_advisor":
 			return `council_advisor:${selection.council.councilId}:${selection.advisor.advisorId}`;
 	}
-}
-
-function legacyKindAttr(selection: OrchestrationSelection): string {
-	if (selection.kind === "worker" && selection.worker.legacySubagent) return "subagent";
-	return selection.kind;
 }
 
 interface SelectionViewModel {
@@ -137,9 +130,8 @@ function selectionDetails(selection: OrchestrationSelection): SelectionViewModel
 		}
 		case "worker": {
 			const { worker } = selection;
-			const badge = worker.legacySubagent
-				? "Subagent"
-				: worker.kind === "swarm"
+			const badge =
+				worker.kind === "swarm"
 					? "Swarm Worker"
 					: worker.kind === "herder"
 						? "Herder Worker"
@@ -163,24 +155,6 @@ function selectionDetails(selection: OrchestrationSelection): SelectionViewModel
 					["Depth", worker.depth > 0 ? String(worker.depth + 1) : undefined],
 					["Active tool", worker.activeTool],
 					["Session", worker.sessionId],
-				]),
-			};
-		}
-		case "subagent": {
-			const { node } = selection;
-			return {
-				badge: "Subagent",
-				...(node.agentType ? { rolePill: node.agentType } : {}),
-				...(node.model ? { modelPill: node.model } : {}),
-				title: node.label,
-				status: node.status,
-				...(node.sessionId ? { sessionId: node.sessionId } : {}),
-				...(node.output || node.description ? { summary: node.output ?? node.description } : {}),
-				meta: metaRows([
-					["Type", node.agentType],
-					["Depth", node.depth > 0 ? String(node.depth + 1) : undefined],
-					["Active tool", node.activeTool],
-					["Session", node.sessionId],
 				]),
 			};
 		}
@@ -267,7 +241,7 @@ interface StopButtonSpec {
 }
 
 interface StopBarConfig {
-	barKind: "worker" | "subagent" | "herder" | "council";
+	barKind: "worker" | "herder" | "council";
 	note: string;
 	noteAttr?: string;
 	buttons: StopButtonSpec[];
@@ -296,23 +270,6 @@ function getStopBarConfig(selection: OrchestrationSelection): StopBarConfig | nu
 		return null;
 	}
 	if (selection.kind === "worker" && selection.worker.active) {
-		if (selection.worker.legacySubagent) {
-			return {
-				barKind: "subagent",
-				note: "Stops this subagent and all nested child subagents.",
-				noteAttr: "data-subtree-cancel-label",
-				buttons: [
-					{
-						target: { kind: "subagent", subagentId: selection.worker.id },
-						fallbackCommand: { type: "orchestration", action: "worker_stop", workerId: selection.worker.id },
-						targetId: selection.worker.id,
-						variant: "danger",
-						busyLabel: "Stopping…",
-						idleLabel: "Stop Subagent",
-					},
-				],
-			};
-		}
 		return {
 			barKind: "worker",
 			note: "Stops this worker and all nested child workers.",
@@ -325,23 +282,6 @@ function getStopBarConfig(selection: OrchestrationSelection): StopBarConfig | nu
 					variant: "danger",
 					busyLabel: "Stopping…",
 					idleLabel: "Stop Worker",
-				},
-			],
-		};
-	}
-	if (selection.kind === "subagent" && selection.node.running) {
-		return {
-			barKind: "subagent",
-			note: "Stops this subagent and all nested child subagents.",
-			noteAttr: "data-subtree-cancel-label",
-			buttons: [
-				{
-					target: { kind: "subagent", subagentId: selection.node.subagentId },
-					fallbackCommand: { type: "orchestration", action: "worker_stop", workerId: selection.node.subagentId },
-					targetId: selection.node.subagentId,
-					variant: "danger",
-					busyLabel: "Stopping…",
-					idleLabel: "Stop Subagent",
 				},
 			],
 		};
@@ -618,7 +558,7 @@ export function OrchestrationInspector({
 			data-orchestration-inspector=""
 			data-descendant-inspector=""
 			data-orchestration-kind={selection.kind}
-			data-descendant-kind={legacyKindAttr(selection)}
+			data-descendant-kind={selection.kind}
 			data-descendant-readonly={canSteer ? "false" : "true"}
 			className="flex h-full w-full max-w-[420px] shrink-0 flex-col border-l border-line bg-[var(--ws-inset,var(--color-page))] text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))]"
 		>

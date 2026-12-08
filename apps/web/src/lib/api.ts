@@ -19,15 +19,12 @@ import type {
 import { createContext, useContext } from "react";
 import { withBase } from "./base";
 import type {
-	AdoptDeviceResult,
 	AdoptLocalCandidate,
 	AdoptLocalResult,
 	AssignAgentWorkspaceResult,
-	AuthMode,
 	BrowserSession,
 	CreateJoinTicketRequest,
 	CrossProjectChild,
-	Device,
 	Entry,
 	ExtensionUsage,
 	Facets,
@@ -39,15 +36,11 @@ import type {
 	MemoryNote,
 	MemoryRevision,
 	MemoryScopeSummary,
-	ModelRequest,
 	NodeAgentSummary,
 	NodePatchResult,
 	NodeSummary,
 	Page,
 	OnlineSession,
-	Pairing,
-	PairingApproval,
-	PublishingConflict,
 	RelayEvent,
 	RelayRoom,
 	RelayRoomBoards,
@@ -108,21 +101,6 @@ export function apiErrorCode(cause: unknown): string | undefined {
 	return typeof error === "string" ? error : undefined;
 }
 
-/** Candidate canonical `projectKey`s from a `409 ambiguous_project` error, if any. */
-export function ambiguousProjectCandidates(cause: unknown): string[] | undefined {
-	if (!(cause instanceof ApiError) || cause.status !== 409 || apiErrorCode(cause) !== "ambiguous_project") return undefined;
-	const raw = (cause.body as { candidates?: unknown }).candidates;
-	if (!Array.isArray(raw)) return undefined;
-	const list = raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
-	return list.length > 0 ? list : undefined;
-}
-
-/** The server's auth mode; servers older than 0.2 report only whether a password is required. */
-export function authModeOf(me: Me | undefined): AuthMode | undefined {
-	if (!me) return undefined;
-	return me.authMode ?? (me.passwordRequired ? "password" : "none");
-}
-
 function retryAfterOf(body: unknown, header: string | null): number | undefined {
 	const fromBody = body && typeof body === "object" && "retryAfter" in body ? (body as { retryAfter: unknown }).retryAfter : undefined;
 	const value = Number(fromBody ?? header ?? Number.NaN);
@@ -152,17 +130,14 @@ export interface VisitorOrigins {
 export interface PublishingProjectEntry {
 	project: string;
 	/** RFC-008 canonical project key (`repo:<url>` or `local:<nodeId>:<hash>`). */
-	projectKey?: string;
+	projectKey: string;
 	sessionCount: number;
 	hiddenCount?: number;
 	published: boolean;
 }
 
 export interface PublishingSettings {
-	/** `hiddenCount` counts the sessions hidden from the public view; missing from servers before deletion and hiding. */
 	projects: PublishingProjectEntry[];
-	/** RFC-008: legacy short-name publishing entries paused fail-closed on ambiguous migration. */
-	conflicts?: PublishingConflict[];
 }
 
 export interface MagpieNodeSyncView {
@@ -324,53 +299,6 @@ export interface BotWebhookSecretResponse {
 export interface ResolveBotNeedRequest {
 	status: BotNeedResolutionStatus;
 	resolution?: string;
-}
-
-function unwrapSingle<T>(raw: unknown, key: string): T {
-	if (raw && typeof raw === "object" && key in raw) {
-		const inner = (raw as Record<string, unknown>)[key];
-		if (inner && typeof inner === "object") return inner as T;
-	}
-	return raw as T;
-}
-
-function unwrapWebhookSecret(raw: unknown): BotWebhookSecretResponse {
-	const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-	if (rec.webhook && typeof rec.webhook === "object") {
-		return {
-			webhook: rec.webhook as BotWebhookRecord,
-			secret: typeof rec.secret === "string" ? rec.secret : "",
-		};
-	}
-	const { secret, ...rest } = rec;
-	return {
-		webhook: rest as unknown as BotWebhookRecord,
-		secret: typeof secret === "string" ? secret : "",
-	};
-}
-
-function unwrapMemoryUndo(raw: unknown): BotMemoryUndoResponse {
-	const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-	if (rec.bot && typeof rec.bot === "object") {
-		const bot = rec.bot as BotRecord;
-		return {
-			bot,
-			memoryMd: typeof rec.memoryMd === "string" ? rec.memoryMd : (bot.memoryMd ?? ""),
-			hasUndo: typeof rec.hasUndo === "boolean" ? rec.hasUndo : Boolean(bot.hasUndo),
-		};
-	}
-	if (typeof rec.id === "string" && typeof rec.slug === "string") {
-		const bot = rec as unknown as BotRecord;
-		return {
-			bot,
-			memoryMd: bot.memoryMd ?? "",
-			hasUndo: Boolean(bot.hasUndo),
-		};
-	}
-	return {
-		memoryMd: typeof rec.memoryMd === "string" ? rec.memoryMd : "",
-		hasUndo: Boolean(rec.hasUndo),
-	};
 }
 
 export type SearchSort = "newest" | "relevance";
@@ -539,11 +467,6 @@ export class PikaApi {
 		return this.send("nodes/join-tickets", "POST", body);
 	}
 
-	/** RFC-004 adopt a migrated `v26` legacy device ID onto a `v2` node (`POST /api/v1/nodes/:id/adopt-device`). */
-	adoptDevice(nodeId: string, legacyDeviceId: string): Promise<AdoptDeviceResult> {
-		return this.send(`nodes/${encodeURIComponent(nodeId)}/adopt-device`, "POST", { legacyDeviceId });
-	}
-
 	/** RFC-005 owner-only ephemeral ICE/TURN credentials (`POST /api/v1/rtc/ice-servers`). */
 	mintIceServers(): Promise<IceServersResponse> {
 		return this.send("rtc/ice-servers", "POST", {});
@@ -572,23 +495,8 @@ export class PikaApi {
 		return this.send("settings/magpie", "DELETE");
 	}
 
-	setPublished(project: string, published: boolean, projectKey?: string): Promise<PublishingSettings> {
-		return this.send("settings/publishing", "PATCH", projectKey ? { projectKey, published } : { project, published });
-	}
-
-	/** RFC-008: lists paused ambiguous legacy published project conflicts (`GET /api/v1/settings/publishing/conflicts`). */
-	publishingConflicts(): Promise<{ conflicts: PublishingConflict[] }> {
-		return this.request("settings/publishing/conflicts");
-	}
-
-	/** RFC-008: resolves a legacy publishing conflict by selecting canonical `projectKeys` (`POST /api/v1/settings/publishing/conflicts/:legacyName/resolve`). */
-	resolvePublishingConflict(legacyName: string, projectKeys: string[]): Promise<PublishingSettings> {
-		return this.send(`settings/publishing/conflicts/${encodeURIComponent(legacyName)}/resolve`, "POST", { projectKeys });
-	}
-
-	/** RFC-008: dismisses a legacy publishing conflict while keeping all candidates private (`DELETE /api/v1/settings/publishing/conflicts/:legacyName`). */
-	dismissPublishingConflict(legacyName: string): Promise<PublishingSettings> {
-		return this.send(`settings/publishing/conflicts/${encodeURIComponent(legacyName)}`, "DELETE");
+	setPublished(projectKey: string, published: boolean): Promise<PublishingSettings> {
+		return this.send("settings/publishing", "PATCH", { projectKey, published });
 	}
 
 	/** Counts what deleting the session (with its recorded descendants) would delete. */
@@ -606,19 +514,9 @@ export class PikaApi {
 		return this.send(`sessions/${encodeURIComponent(id)}`, "PATCH", { hidden });
 	}
 
-	/** Counts what deleting the project would delete (by legacy name). */
-	projectDeletion(project: string): Promise<Deletion> {
-		return this.request(`projects/${encodeURIComponent(project)}/deletion`);
-	}
-
 	/** RFC-008: counts what deleting a canonical `projectKey` would delete, including `crossProjectChildren` (`GET /api/v1/projects/deletion?projectKey=...`). */
 	projectDeletionByKey(projectKey: string): Promise<Deletion> {
 		return this.request("projects/deletion", { projectKey });
-	}
-
-	/** Deletes the project's sessions, their descendants, and its Herder runs, and unpublishes it (by legacy name). */
-	deleteProject(project: string): Promise<Deletion> {
-		return this.send(`projects/${encodeURIComponent(project)}`, "DELETE");
 	}
 
 	/** RFC-008: deletes a project strictly by canonical `projectKey` (`DELETE /api/v1/projects?projectKey=...`). */
@@ -676,10 +574,6 @@ export class PikaApi {
 
 	exportUrl(id: string): string {
 		return this.url(`sessions/${encodeURIComponent(id)}/export`);
-	}
-
-	modelRequest(id: string): Promise<ModelRequest> {
-		return this.request(`requests/${encodeURIComponent(id)}`);
 	}
 
 	herderRuns(cursor?: string, limit?: number): Promise<Page<RunSummary>> {
@@ -769,40 +663,6 @@ export class PikaApi {
 	/** Signs out every browser, this one included. */
 	revokeAllBrowserSessions(): Promise<unknown> {
 		return this.send(`${BROWSER_SESSIONS}/revoke-all`, "POST");
-	}
-
-	devices(): Promise<{ items: Device[] }> {
-		return this.request("devices");
-	}
-
-	/** Revokes a device's token, by id. */
-	revokeDevice(id: string): Promise<void> {
-		return this.send(`devices/${encodeURIComponent(id)}`, "DELETE");
-	}
-
-	renameDevice(id: string, name: string): Promise<{ id: string; name: string }> {
-		return this.send(`devices/${encodeURIComponent(id)}`, "PATCH", { name });
-	}
-
-	/** Grants or withdraws the device's agents' read access to every trajectory. */
-	setDeviceReadAccess(id: string, readAccess: boolean): Promise<{ id: string; name: string; readAccess: boolean }> {
-		return this.send(`devices/${encodeURIComponent(id)}`, "PATCH", { readAccess });
-	}
-
-	pairings(): Promise<{ items: Pairing[] }> {
-		return this.request("pairings");
-	}
-
-	/**
-	 * Approves a pending pairing. `continues` is the id of the existing device the machine continues (its current token
-	 * stops working), or `null` for a new device.
-	 */
-	approvePairing(code: string, body: { name: string; continues: string | null }): Promise<PairingApproval> {
-		return this.send(`pairings/${encodeURIComponent(code)}/approve`, "POST", body);
-	}
-
-	denyPairing(code: string): Promise<void> {
-		return this.send(`pairings/${encodeURIComponent(code)}/deny`, "POST");
 	}
 
 	relaySessions(): Promise<{ items: OnlineSession[] }> {
@@ -903,33 +763,23 @@ export class PikaApi {
 	// --- Pika Bots (`docs/specs/BOTS.md` §5.1) ---------------------------------------------------------------
 
 	/** Lists all Bots with open needs, automation, and webhook counts (`GET /api/v1/bots`). */
-	async bots(): Promise<{ bots: BotRecord[] }> {
-		const res = await this.request<{ bots?: BotRecord[]; items?: BotRecord[] }>("bots");
-		return { bots: Array.isArray(res?.bots) ? res.bots : Array.isArray(res?.items) ? res.items : [] };
+	bots(): Promise<{ bots: BotRecord[] }> {
+		return this.request("bots");
 	}
 
 	/** Fetches full Bot details including automations, webhooks, recent runs, and needs (`GET /api/v1/bots/:id`). */
-	async bot(id: string): Promise<BotDetailResponse> {
-		const res = await this.request<Partial<BotDetailResponse>>(`bots/${encodeURIComponent(id)}`);
-		return {
-			bot: res.bot!,
-			automations: Array.isArray(res.automations) ? res.automations : [],
-			webhooks: Array.isArray(res.webhooks) ? res.webhooks : [],
-			runs: Array.isArray(res.runs) ? res.runs : [],
-			needs: Array.isArray(res.needs) ? res.needs : [],
-		};
+	bot(id: string): Promise<BotDetailResponse> {
+		return this.request(`bots/${encodeURIComponent(id)}`);
 	}
 
 	/** Creates a new Bot (`POST /api/v1/bots`). */
 	async createBot(body: CreateBotRequest): Promise<BotRecord> {
-		const res = await this.send<unknown>("bots", "POST", body);
-		return unwrapSingle<BotRecord>(res, "bot");
+		return (await this.send<{ bot: BotRecord }>("bots", "POST", body)).bot;
 	}
 
 	/** Updates mutable Bot fields (`PATCH /api/v1/bots/:id`). */
 	async updateBot(id: string, body: UpdateBotRequest): Promise<BotRecord> {
-		const res = await this.send<unknown>(`bots/${encodeURIComponent(id)}`, "PATCH", body);
-		return unwrapSingle<BotRecord>(res, "bot");
+		return (await this.send<{ bot: BotRecord }>(`bots/${encodeURIComponent(id)}`, "PATCH", body)).bot;
 	}
 
 	/** Deletes a Bot and cascades its automations, webhooks, deliveries, runs, and needs (`DELETE /api/v1/bots/:id`). */
@@ -939,26 +789,28 @@ export class PikaApi {
 
 	/** Explicitly reassigns a Bot to another host machine (`POST /api/v1/bots/:id/move`). */
 	async moveBot(id: string, hostNodeId: string | null): Promise<BotRecord> {
-		const res = await this.send<unknown>(`bots/${encodeURIComponent(id)}/move`, "POST", { hostNodeId });
-		return unwrapSingle<BotRecord>(res, "bot");
+		return (await this.send<{ bot: BotRecord }>(`bots/${encodeURIComponent(id)}/move`, "POST", { hostNodeId })).bot;
 	}
 
 	/** Restores the previous `MEMORY.md` undo snapshot (`POST /api/v1/bots/:id/memory/undo`). */
-	async undoBotMemory(id: string): Promise<BotMemoryUndoResponse> {
-		const res = await this.send<unknown>(`bots/${encodeURIComponent(id)}/memory/undo`, "POST");
-		return unwrapMemoryUndo(res);
+	undoBotMemory(id: string): Promise<BotMemoryUndoResponse> {
+		return this.send(`bots/${encodeURIComponent(id)}/memory/undo`, "POST");
 	}
 
 	/** Creates a scheduled/triggered Bot automation (`POST /api/v1/bots/:id/automations`). */
 	async createBotAutomation(botId: string, body: CreateBotAutomationRequest): Promise<BotAutomation> {
-		const res = await this.send<unknown>(`bots/${encodeURIComponent(botId)}/automations`, "POST", body);
-		return unwrapSingle<BotAutomation>(res, "automation");
+		return (await this.send<{ automation: BotAutomation }>(`bots/${encodeURIComponent(botId)}/automations`, "POST", body)).automation;
 	}
 
 	/** Updates a Bot automation (`PATCH /api/v1/bots/:id/automations/:autoId`). */
 	async updateBotAutomation(botId: string, autoId: string, body: UpdateBotAutomationRequest): Promise<BotAutomation> {
-		const res = await this.send<unknown>(`bots/${encodeURIComponent(botId)}/automations/${encodeURIComponent(autoId)}`, "PATCH", body);
-		return unwrapSingle<BotAutomation>(res, "automation");
+		return (
+			await this.send<{ automation: BotAutomation }>(
+				`bots/${encodeURIComponent(botId)}/automations/${encodeURIComponent(autoId)}`,
+				"PATCH",
+				body,
+			)
+		).automation;
 	}
 
 	/** Deletes a Bot automation (`DELETE /api/v1/bots/:id/automations/:autoId`). */
@@ -967,15 +819,19 @@ export class PikaApi {
 	}
 
 	/** Creates a signed webhook returning the raw HMAC signing secret once (`POST /api/v1/bots/:id/webhooks`). */
-	async createBotWebhook(botId: string, body: CreateBotWebhookRequest): Promise<BotWebhookSecretResponse> {
-		const res = await this.send<unknown>(`bots/${encodeURIComponent(botId)}/webhooks`, "POST", body);
-		return unwrapWebhookSecret(res);
+	createBotWebhook(botId: string, body: CreateBotWebhookRequest): Promise<BotWebhookSecretResponse> {
+		return this.send(`bots/${encodeURIComponent(botId)}/webhooks`, "POST", body);
 	}
 
 	/** Updates a Bot webhook (`PATCH /api/v1/bots/:id/webhooks/:hookId`). */
 	async updateBotWebhook(botId: string, hookId: string, body: UpdateBotWebhookRequest): Promise<BotWebhookRecord> {
-		const res = await this.send<unknown>(`bots/${encodeURIComponent(botId)}/webhooks/${encodeURIComponent(hookId)}`, "PATCH", body);
-		return unwrapSingle<BotWebhookRecord>(res, "webhook");
+		return (
+			await this.send<{ webhook: BotWebhookRecord }>(
+				`bots/${encodeURIComponent(botId)}/webhooks/${encodeURIComponent(hookId)}`,
+				"PATCH",
+				body,
+			)
+		).webhook;
 	}
 
 	/** Deletes a Bot webhook (`DELETE /api/v1/bots/:id/webhooks/:hookId`). */
@@ -984,38 +840,34 @@ export class PikaApi {
 	}
 
 	/** Rotates a webhook's signing secret, returning the new raw secret once (`POST /api/v1/bots/:id/webhooks/:hookId/rotate`). */
-	async rotateBotWebhook(botId: string, hookId: string): Promise<BotWebhookSecretResponse> {
-		const res = await this.send<unknown>(`bots/${encodeURIComponent(botId)}/webhooks/${encodeURIComponent(hookId)}/rotate`, "POST");
-		return unwrapWebhookSecret(res);
+	rotateBotWebhook(botId: string, hookId: string): Promise<BotWebhookSecretResponse> {
+		return this.send(`bots/${encodeURIComponent(botId)}/webhooks/${encodeURIComponent(hookId)}/rotate`, "POST");
 	}
 
 	/** Lists recent deliveries for a Bot webhook (`GET /api/v1/bots/:id/webhooks/:hookId/deliveries`). */
-	async botWebhookDeliveries(botId: string, hookId: string): Promise<{ deliveries: BotWebhookDeliveryRecord[] }> {
-		const res = await this.request<{ deliveries?: BotWebhookDeliveryRecord[]; items?: BotWebhookDeliveryRecord[] }>(
-			`bots/${encodeURIComponent(botId)}/webhooks/${encodeURIComponent(hookId)}/deliveries`,
-		);
-		return { deliveries: Array.isArray(res?.deliveries) ? res.deliveries : Array.isArray(res?.items) ? res.items : [] };
+	botWebhookDeliveries(botId: string, hookId: string): Promise<{ deliveries: BotWebhookDeliveryRecord[] }> {
+		return this.request(`bots/${encodeURIComponent(botId)}/webhooks/${encodeURIComponent(hookId)}/deliveries`);
 	}
 
 	/** Lists recent runs for a Bot (`GET /api/v1/bots/:id/runs`). */
-	async botRuns(botId: string): Promise<{ runs: BotRunRecord[] }> {
-		const res = await this.request<{ runs?: BotRunRecord[]; items?: BotRunRecord[] }>(`bots/${encodeURIComponent(botId)}/runs`);
-		return { runs: Array.isArray(res?.runs) ? res.runs : Array.isArray(res?.items) ? res.items : [] };
+	botRuns(botId: string): Promise<{ runs: BotRunRecord[] }> {
+		return this.request(`bots/${encodeURIComponent(botId)}/runs`);
 	}
 
 	/** Lists `Needs you` items for a Bot (`GET /api/v1/bots/:id/needs`). */
-	async botNeeds(botId: string, status?: BotNeedStatus): Promise<{ needs: BotNeedRecord[] }> {
-		const res = await this.request<{ needs?: BotNeedRecord[]; items?: BotNeedRecord[] }>(
-			`bots/${encodeURIComponent(botId)}/needs`,
-			status ? { status } : {},
-		);
-		return { needs: Array.isArray(res?.needs) ? res.needs : Array.isArray(res?.items) ? res.items : [] };
+	botNeeds(botId: string, status?: BotNeedStatus): Promise<{ needs: BotNeedRecord[] }> {
+		return this.request(`bots/${encodeURIComponent(botId)}/needs`, status ? { status } : {});
 	}
 
 	/** Resolves or dismisses a Bot `Needs you` item (`POST /api/v1/bots/:id/needs/:needId/resolve`). */
 	async resolveBotNeed(botId: string, needId: string, body: ResolveBotNeedRequest): Promise<BotNeedRecord> {
-		const res = await this.send<unknown>(`bots/${encodeURIComponent(botId)}/needs/${encodeURIComponent(needId)}/resolve`, "POST", body);
-		return unwrapSingle<BotNeedRecord>(res, "need");
+		return (
+			await this.send<{ need: BotNeedRecord }>(
+				`bots/${encodeURIComponent(botId)}/needs/${encodeURIComponent(needId)}/resolve`,
+				"POST",
+				body,
+			)
+		).need;
 	}
 }
 

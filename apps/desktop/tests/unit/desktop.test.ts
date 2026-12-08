@@ -91,7 +91,7 @@ describe("probeServerAuthMode", () => {
 		["proxy authenticated with passwordRequired:false", { authMode: "proxy", passwordRequired: false, authenticated: true }, "proxy"],
 		["proxy unauthenticated", { authMode: "proxy", passwordRequired: false, authenticated: false }, "password"],
 		["explicit none", { authMode: "none", passwordRequired: false, authenticated: true }, "none"],
-		["legacy fallback without authMode", { passwordRequired: false, authenticated: true }, "none"],
+		["missing authMode defaults to password", { passwordRequired: false, authenticated: true }, "password"],
 		["password mode", { authMode: "password", passwordRequired: true, authenticated: false }, "password"],
 	])("classifies %s", async (_label, body, expected) => {
 		const srv = await startTestHttpServer((req, res) => {

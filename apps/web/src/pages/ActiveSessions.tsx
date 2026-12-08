@@ -286,21 +286,12 @@ function EventItem({
 export function RelayOff({ availability }: { availability: Exclude<RelayAvailability, "on" | "loading" | "error"> }) {
 	return (
 		<div className="mt-8" data-relay-off={availability}>
-			{availability === "off" ? (
-				<Callout tone="yellow" icon="alert" title="Relay is turned off on this server">
-					<div className="text-[14px]">
-						pika runs with <Code>PIKA_RELAY=off</Code>, so pi sessions don't connect to it and can't message each other.
-						Relay is on by default: remove the setting and restart pika to see the sessions running right now.
-					</div>
-				</Callout>
-			) : (
-				<Callout tone="yellow" icon="alert" title="This pika server has no relay">
-					<div className="text-[14px]">
-						The server is too old: relay needs pika 0.3.0 or newer. Update it to see the pi sessions running right now and
-						message them.
-					</div>
-				</Callout>
-			)}
+			<Callout tone="yellow" icon="alert" title="Relay is turned off on this server">
+				<div className="text-[14px]">
+					pika runs with <Code>PIKA_RELAY=off</Code>, so pi sessions don't connect to it and can't message each other.
+					Relay is on by default: remove the setting and restart pika to see the sessions running right now.
+				</div>
+			</Callout>
 		</div>
 	);
 }

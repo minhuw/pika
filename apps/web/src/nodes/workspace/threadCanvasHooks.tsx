@@ -300,13 +300,11 @@ export function applyModelSelectionCommand(opts: {
 	currentServiceTier?: ServiceTier;
 	nextServiceTier?: ServiceTier;
 	nextThinking?: AgentThinkingLevel;
-	supportsAtomicConfig: boolean;
 	setModelPrefs: Dispatch<SetStateAction<ModelPreferences>>;
 	runCmd: (command: AgentCommand) => Promise<void>;
 }) {
-	const { nextProvider, nextModelId, currentServiceTier, nextServiceTier, nextThinking, supportsAtomicConfig, setModelPrefs, runCmd } = opts;
+	const { nextProvider, nextModelId, currentServiceTier, nextServiceTier, nextThinking, setModelPrefs, runCmd } = opts;
 	const includeTier = nextServiceTier !== undefined && nextServiceTier !== (currentServiceTier ?? "standard");
-	const includeThinking = Boolean(supportsAtomicConfig && nextThinking !== undefined);
 	setModelPrefs((cur) =>
 		saveLastSelection(
 			{ provider: nextProvider, modelId: nextModelId, ...(includeTier ? { serviceTier: nextServiceTier } : {}), ...(nextThinking !== undefined ? { thinking: nextThinking } : {}) },
@@ -318,9 +316,8 @@ export function applyModelSelectionCommand(opts: {
 		provider: nextProvider,
 		modelId: nextModelId,
 		...(includeTier ? { serviceTier: nextServiceTier } : {}),
-		...(includeThinking ? { thinking: nextThinking } : {}),
+		...(nextThinking !== undefined ? { thinking: nextThinking } : {}),
 	});
-	if (!includeThinking && nextThinking !== undefined) void runCmd({ type: "set_thinking_level", level: nextThinking });
 }
 
 export function useResolvedAgentHud(opts: {
@@ -333,15 +330,12 @@ export function useResolvedAgentHud(opts: {
 	chatrooms?: HighlightsChatroomsProp;
 	onSelectChatroom?: (room: string) => void;
 }) {
-	const { active = true, agent, thread, telemetry, serviceTier, onChangeServiceTier, chatrooms, onSelectChatroom } = opts;
+	const { active = true, agent, telemetry, serviceTier, onChangeServiceTier, chatrooms, onSelectChatroom } = opts;
 	const hudCtx = useHudTelemetry();
-	type HudMeta = { telemetry?: ComposerTelemetryProp; serviceTier?: ComposerServiceTierProp };
-	const agentHud = agent as (AgentInfo & HudMeta) | undefined;
-	const threadHud = thread as (AgentThreadState & HudMeta) | undefined;
 
-	const resolvedTelemetry = active ? (telemetry ?? hudCtx?.telemetry ?? threadHud?.telemetry ?? agentHud?.telemetry) : undefined;
+	const resolvedTelemetry = active ? (telemetry ?? hudCtx?.telemetry ?? agent?.telemetry) : undefined;
 	const resolvedServiceTier = active
-		? (serviceTier ?? hudCtx?.serviceTier ?? (isServiceTier(threadHud?.serviceTier) ? threadHud.serviceTier : undefined) ?? (isServiceTier(agentHud?.serviceTier) ? agentHud.serviceTier : undefined))
+		? (serviceTier ?? hudCtx?.serviceTier ?? (isServiceTier(agent?.serviceTier) ? agent.serviceTier : undefined))
 		: undefined;
 	const resolvedOnChangeServiceTier = active ? (onChangeServiceTier ?? hudCtx?.onChangeServiceTier) : undefined;
 	const resolvedChatrooms =
@@ -375,7 +369,6 @@ export interface AgentThreadControllerOpts {
 	onCloseHighlights?: () => void;
 	onCommand: (agentId: string, command: AgentCommand) => Promise<void>;
 	onPrewarm?: (agentId: string) => void;
-	supportsAtomicConfig?: boolean;
 	telemetry?: ComposerTelemetryProp;
 	serviceTier?: ComposerServiceTierProp;
 	onChangeServiceTier?: (tier: ComposerServiceTierProp) => void | Promise<void>;
@@ -404,7 +397,6 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 		onCloseHighlights,
 		onCommand,
 		onPrewarm,
-		supportsAtomicConfig = false,
 		telemetry,
 		serviceTier,
 		onChangeServiceTier,
@@ -551,7 +543,7 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 		resolvedCommands,
 		recentFilePaths,
 		handleSelectModel: (nextProvider: string, nextModelId: string, nextServiceTier?: ServiceTier, nextThinking?: AgentThinkingLevel) =>
-			applyModelSelectionCommand({ nextProvider, nextModelId, currentServiceTier: hud.resolvedServiceTier, nextServiceTier, nextThinking, supportsAtomicConfig, setModelPrefs, runCmd }),
+			applyModelSelectionCommand({ nextProvider, nextModelId, currentServiceTier: hud.resolvedServiceTier, nextServiceTier, nextThinking, setModelPrefs, runCmd }),
 		handleSelectThinking: (level: AgentThinkingLevel) => {
 			setModelPrefs((cur) => saveLastSelection({ thinking: level }, cur));
 			void runCmd({ type: "set_thinking_level", level });

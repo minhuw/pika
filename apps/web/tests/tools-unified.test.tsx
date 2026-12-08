@@ -58,13 +58,16 @@ const REGISTRY_CASES: [string, string][] = (
 		["herder", ["herder_run", "herder_step", "herder_workflow", "herder_integrate", "herder_check", "herder_verify", "herder_deliver"]],
 		["process", ["process_start", "process_list", "process_logs", "process_stop", "process_restart", "process_wait"]],
 		["scratch", ["scratch", "scratch_create"]],
-		["selfdrive", ["selfdrive_task", "selfdrive_next"]],
 		["council", ["council"]], ["browser", ["agent_browser"]], ["desktop", ["agent_desktop"]], ["goal", ["goal_update"]], ["swarm-board", ["swarm_board"]],
 	] as const
 ).flatMap(([id, names]) => names.map((name): [string, string] => [name, id]));
 
 describe("Pika extension tool registry", () => {
 	it.each(REGISTRY_CASES)("maps %s to custom renderer %s", (toolName, expectedId) => expect(findToolRenderer(toolName).id).toBe(expectedId));
+	it("falls through retired selfdrive tools to generic rendering", () => {
+		expect(findToolRenderer("selfdrive_task").id).toBe("generic");
+		expect(findToolRenderer("selfdrive_next").id).toBe("generic");
+	});
 });
 
 describe("Unified extension tool renderers in Archive (ToolView) and Agent View (WorklogGroupView)", () => {

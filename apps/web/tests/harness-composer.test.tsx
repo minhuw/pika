@@ -55,7 +55,7 @@ const SAMPLE_FILES = [
 const SAMPLE_COMMANDS: HarnessSlashCommand[] = [
 	{ name: "compact", description: "Compact conversation history", source: "builtin" },
 	{ name: "new", description: "Start a fresh session", source: "builtin" },
-	{ name: "selfdrive", description: "Toggle autonomous selfdrive mode", source: "extension" },
+	{ name: "swarm", description: "Toggle swarm coordination mode", source: "extension" },
 	{ name: "goal", description: "Run toward an explicit goal", source: "extension" },
 	{ name: "review", description: "Audit current diff", source: "skill" },
 ];
@@ -241,14 +241,24 @@ describe("ModeStatusPill", () => {
 				sessionModes={["swarm"]}
 				onToggleSwarm={onToggleSwarm}
 				onOpenSwarmBoard={onOpenSwarmBoard}
-				swarmBoard={{
+				orchestrationState={{
 					version: 1,
+					sessionId: "sess-1",
 					updatedAt: 1_765_152_000_000,
-					cards: [
-						{ id: "c1", title: "Blocked task", status: "blocked", agent: "auditor" },
-						{ id: "c2", title: "Doing task A", status: "doing", agent: "builder-1" },
-						{ id: "c3", title: "Doing task B", status: "doing", agent: "builder-2" },
-					],
+					swarmActive: true,
+					board: {
+						version: 1,
+						sessionId: "sess-1",
+						updatedAt: 1_765_152_000_000,
+						cards: [
+							{ id: "c1", title: "Blocked task", status: "blocked", agent: "auditor", updatedAt: 1 },
+							{ id: "c2", title: "Doing task A", status: "doing", agent: "builder-1", updatedAt: 2 },
+							{ id: "c3", title: "Doing task B", status: "doing", agent: "builder-2", updatedAt: 3 },
+						],
+					},
+					workers: [],
+					herderRuns: [],
+					councils: [],
 				}}
 			/>,
 		);
@@ -301,14 +311,14 @@ describe("ComposerDock", () => {
 		const onSubmit = vi.fn();
 		render(<ComposerDock providers={SAMPLE_PROVIDERS} availableCommands={SAMPLE_COMMANDS} onSubmit={onSubmit} />);
 		const textarea = q<HTMLTextAreaElement>("[data-composer-textarea]")!;
-		fireEvent.change(textarea, { target: { value: "/se", selectionStart: 3 } });
+		fireEvent.change(textarea, { target: { value: "/sw", selectionStart: 3 } });
 
 		const popup = q("[data-composer-autocomplete='slash']")!;
-		expect(popup.textContent).toContain("/selfdrive");
-		expect(popup.textContent).toContain("Toggle autonomous selfdrive mode");
+		expect(popup.textContent).toContain("/swarm");
+		expect(popup.textContent).toContain("Toggle swarm coordination mode");
 		fireEvent.keyDown(textarea, { key: "Tab" });
 		expect(onSubmit).not.toHaveBeenCalled();
-		expect(textarea.value).toBe("/selfdrive ");
+		expect(textarea.value).toBe("/swarm ");
 		expect(q("[data-composer-autocomplete]")).toBeNull();
 	});
 

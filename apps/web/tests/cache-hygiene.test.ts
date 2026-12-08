@@ -453,10 +453,11 @@ describe("Grace-Delayed Detach, 24-Thread LRU, Hover Prefetch, & Atomic Rotation
 describe("3-Tier Instant Slash Commands", () => {
 	it("provides Tier 0 static catalogs partitioned by agent vs conversation aligned with manifest.ts", () => {
 		const agentNames = new Set(BUILTIN_AGENT_SLASH_COMMANDS.map((c) => c.name));
-		for (const required of ["compact", "new", "goal", "herder", "molt", "handoff", "agents", "ps", "scratch", "language", "memory", "relay", "workspace", "fast", "commit", "review", "verify", "simplify", "recap", "deslop", "agents-md"]) {
+		for (const required of ["compact", "new", "goal", "herder", "molt", "handoff", "agents", "ps", "scratch", "language", "memory", "relay", "fast", "commit", "review", "verify", "simplify", "recap", "deslop", "agents-md"]) {
 			expect(agentNames.has(required)).toBe(true);
 		}
 		expect(agentNames.has("selfdrive")).toBe(false);
+		expect(agentNames.has("workspace")).toBe(false);
 		const convNames = new Set(BUILTIN_CONVERSATION_SLASH_COMMANDS.map((c) => c.name));
 		for (const required of ["compact", "new", "molt", "handoff", "language"]) expect(convNames.has(required)).toBe(true);
 		for (const codingOnly of ["goal", "herder", "agents", "ps", "scratch", "commit", "review", "verify"]) expect(convNames.has(codingOnly)).toBe(false);

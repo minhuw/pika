@@ -21,10 +21,6 @@ export interface AgentStreamSnapshot {
 	readonly bashExecutions: readonly StreamingBashState[];
 	readonly telemetry?: AgentTelemetrySnapshot;
 	readonly contextUsage?: AgentContextUsage;
-	readonly subagentsTelemetry?: Record<string, unknown>;
-	readonly herderRuns: Readonly<Record<string, Record<string, unknown>>>;
-	readonly councils?: Readonly<Record<string, Record<string, unknown>>>;
-	readonly swarmBoard?: Record<string, unknown>;
 	readonly orchestrationState?: OrchestrationStateSnapshot;
 	readonly processes: readonly Record<string, unknown>[];
 	/** True once `setProcesses` has delivered an authoritative `processes_state` (including empty `[]`). */
@@ -35,7 +31,6 @@ export interface AgentStreamSnapshot {
 
 const EMPTY_MESSAGES: readonly StreamingMessageState[] = Object.freeze([]);
 const EMPTY_BASH: readonly StreamingBashState[] = Object.freeze([]);
-const EMPTY_HERDER: Readonly<Record<string, Record<string, unknown>>> = Object.freeze({});
 const EMPTY_PROCESSES: readonly Record<string, unknown>[] = Object.freeze([]);
 const EMPTY_HANDOFF_KEYS: ReadonlyMap<string, string> = new Map<string, string>();
 
@@ -43,7 +38,6 @@ const EMPTY_HANDOFF_KEYS: ReadonlyMap<string, string> = new Map<string, string>(
 export const EMPTY_AGENT_STREAM_SNAPSHOT: AgentStreamSnapshot = Object.freeze({
 	streamingMessages: EMPTY_MESSAGES,
 	bashExecutions: EMPTY_BASH,
-	herderRuns: EMPTY_HERDER,
 	processes: EMPTY_PROCESSES,
 	hasProcesses: false,
 	handoffKeys: EMPTY_HANDOFF_KEYS,
@@ -79,10 +73,6 @@ interface AgentStreamBucket {
 	bashById: Map<string, StreamingBashAccumulator>;
 	telemetry?: AgentTelemetrySnapshot;
 	contextUsage?: AgentContextUsage;
-	subagentsTelemetry?: Record<string, unknown>;
-	herderRuns: Record<string, Record<string, unknown>>;
-	councils?: Record<string, Record<string, unknown>>;
-	swarmBoard?: Record<string, unknown>;
 	orchestrationState?: OrchestrationStateSnapshot;
 	processes: Record<string, unknown>[];
 	hasProcesses: boolean;
@@ -96,10 +86,6 @@ interface AgentStreamBucket {
 
 function streamKey(node: string, agentId: string): string {
 	return `${node}\0${agentId}`;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
 function joinChunks(chunks: string[]): string {
@@ -175,7 +161,6 @@ function createBucket(node: string, agentId: string): AgentStreamBucket {
 		messageById: new Map(),
 		bashOrder: [],
 		bashById: new Map(),
-		herderRuns: {},
 		processes: [],
 		hasProcesses: false,
 		handoffKeys: new Map(),
@@ -198,12 +183,6 @@ function rebuildSnapshot(bucket: AgentStreamBucket): AgentStreamSnapshot {
 			? EMPTY_BASH
 			: Object.freeze(bucket.bashOrder.map(materializeBash))
 		: prev.bashExecutions;
-	const herderRuns = bucket.metaDirty
-		? Object.keys(bucket.herderRuns).length === 0
-			? EMPTY_HERDER
-			: Object.freeze({ ...bucket.herderRuns })
-		: prev.herderRuns;
-	const councils = bucket.metaDirty ? (bucket.councils ? Object.freeze({ ...bucket.councils }) : undefined) : prev.councils;
 	const processes = bucket.metaDirty
 		? bucket.processes.length === 0
 			? EMPTY_PROCESSES
@@ -224,10 +203,6 @@ function rebuildSnapshot(bucket: AgentStreamBucket): AgentStreamSnapshot {
 		bashExecutions,
 		...(bucket.telemetry !== undefined ? { telemetry: bucket.telemetry } : {}),
 		...(bucket.contextUsage !== undefined ? { contextUsage: bucket.contextUsage } : {}),
-		...(bucket.subagentsTelemetry !== undefined ? { subagentsTelemetry: bucket.subagentsTelemetry } : {}),
-		herderRuns,
-		...(councils !== undefined ? { councils } : {}),
-		...(bucket.swarmBoard !== undefined ? { swarmBoard: bucket.swarmBoard } : {}),
 		...(bucket.orchestrationState !== undefined ? { orchestrationState: bucket.orchestrationState } : {}),
 		processes,
 		hasProcesses: bucket.hasProcesses,
@@ -389,65 +364,6 @@ export class AgentStreamStore {
 		return null;
 	}
 
-	applySubagentsTelemetry(node: string, agentId: string, payload: Record<string, unknown>): void {
-		if (this.#disposed) return;
-		const key = streamKey(node, agentId);
-		const bucket = this.#bucket(key, node, agentId);
-
-		const hasCollection =
-			Array.isArray(payload.agents) ||
-			Array.isArray(payload.nodes) ||
-			Array.isArray(payload.children) ||
-			Array.isArray(payload.items);
-		const singleId =
-			!hasCollection && typeof payload.id === "string"
-				? payload.id
-				: !hasCollection && typeof payload.agentId === "string"
-					? payload.agentId
-					: undefined;
-
-		if (singleId) {
-			const prevList = Array.isArray(bucket.subagentsTelemetry?.agents)
-				? bucket.subagentsTelemetry.agents.filter((item): item is Record<string, unknown> => asRecord(item) !== undefined)
-				: [];
-			const idx = prevList.findIndex((item) => item.id === singleId || item.agentId === singleId);
-			const nextList = idx >= 0 ? prevList.map((item, i) => (i === idx ? { ...item, ...payload } : item)) : [...prevList, payload];
-			bucket.subagentsTelemetry = { ...bucket.subagentsTelemetry, agents: nextList };
-		} else {
-			bucket.subagentsTelemetry = payload;
-		}
-
-		bucket.metaDirty = true;
-		this.#markDirty(key);
-	}
-
-	applyHerderRun(node: string, agentId: string, runId: string, payload: Record<string, unknown>): void {
-		if (this.#disposed) return;
-		const key = streamKey(node, agentId);
-		const bucket = this.#bucket(key, node, agentId);
-		bucket.herderRuns = { ...bucket.herderRuns, [runId]: payload };
-		bucket.metaDirty = true;
-		this.#markDirty(key);
-	}
-
-	applyCouncil(node: string, agentId: string, councilId: string, payload: Record<string, unknown>): void {
-		if (this.#disposed) return;
-		const key = streamKey(node, agentId);
-		const bucket = this.#bucket(key, node, agentId);
-		bucket.councils = { ...(bucket.councils ?? {}), [councilId]: payload };
-		bucket.metaDirty = true;
-		this.#markDirty(key);
-	}
-
-	applySwarmBoard(node: string, agentId: string, board: Record<string, unknown> | undefined): void {
-		if (this.#disposed) return;
-		const key = streamKey(node, agentId);
-		const bucket = this.#bucket(key, node, agentId);
-		bucket.swarmBoard = board;
-		bucket.metaDirty = true;
-		this.#markDirty(key);
-	}
-
 	applyOrchestrationState(
 		node: string,
 		agentId: string,
@@ -602,28 +518,20 @@ export class AgentStreamStore {
 		return bucket.bashOrder.map((acc) => ({ ...materializeBash(acc) }));
 	}
 
-	/** Synchronously reads the latest ephemeral descendant/process fields for structural snapshot coherence. */
+	/** Synchronously reads the latest ephemeral orchestration/process fields for structural snapshot coherence. */
 	peekExtras(
 		node: string,
 		agentId: string,
 	): {
-		subagentsTelemetry?: Record<string, unknown>;
-		herderRuns: Record<string, Record<string, unknown>>;
-		councils?: Record<string, Record<string, unknown>>;
-		swarmBoard?: Record<string, unknown>;
 		orchestrationState?: OrchestrationStateSnapshot;
 		processes: Record<string, unknown>[];
 		hasProcesses: boolean;
 	} {
 		const bucket = this.#buckets.get(streamKey(node, agentId));
 		if (!bucket) {
-			return { herderRuns: {}, processes: [], hasProcesses: false };
+			return { processes: [], hasProcesses: false };
 		}
 		return {
-			...(bucket.subagentsTelemetry !== undefined ? { subagentsTelemetry: bucket.subagentsTelemetry } : {}),
-			herderRuns: { ...bucket.herderRuns },
-			...(bucket.councils !== undefined ? { councils: { ...bucket.councils } } : {}),
-			...(bucket.swarmBoard !== undefined ? { swarmBoard: bucket.swarmBoard } : {}),
 			...(bucket.orchestrationState !== undefined ? { orchestrationState: bucket.orchestrationState } : {}),
 			processes: [...bucket.processes],
 			hasProcesses: bucket.hasProcesses,

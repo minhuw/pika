@@ -2,10 +2,8 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { useNavigate } from "react-router";
 import { Icon } from "../components/icons";
 import { PikaLink as Link } from "../components/PikaLink";
-import { TicketBadge } from "../components/Ticket";
 import { Callout, cx, ErrorState, Pill } from "../components/ui";
-import { linkTicket } from "../lib/tickets";
-import { ApiError, useApi } from "../lib/api";
+import { useApi } from "../lib/api";
 import { costStep, formatCost, formatCount, formatDateTime, formatDuration, plural, totalTokens } from "../lib/format";
 import { useViewState } from "../lib/viewState";
 import { useFamily } from "./data";
@@ -101,7 +99,6 @@ function TreeRow({ node, lines, family, current, open, focused, register, onTogg
 				</span>
 				{kind === "subagent" && <KindBullet family="agent" />}
 				<KindPill kind={kind}>{type}</KindPill>
-				<TicketBadge ticket={linkTicket(node.session.link)} />
 				{current ? (
 					<span className="min-w-0 truncate font-medium" title={node.session.title || description}>
 						{description}
@@ -163,15 +160,6 @@ function TreeRow({ node, lines, family, current, open, focused, register, onTogg
 export function AgentTree({ sessionId }: { sessionId: string }) {
 	const { tree, family } = useFamily(sessionId);
 	if (family) return <TreeView sessionId={sessionId} family={family} />;
-	if (tree.error instanceof ApiError && tree.error.status === 404) {
-		return (
-			<div className="px-6 pt-4" data-tree-missing="">
-				<Callout title="Agent tree unavailable">
-					<div className="text-[13px]">This server does not serve session trees yet, so the agent tree view is unavailable.</div>
-				</Callout>
-			</div>
-		);
-	}
 	if (tree.isError) {
 		return (
 			<div className="px-6">

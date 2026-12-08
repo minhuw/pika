@@ -4,12 +4,12 @@ import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MessageDialog } from "../src/components/MessageDialog";
 import { ContextDrawer, loadContextAncestry } from "../src/context/ContextDrawer";
-import { detectShape, newMessageStart, normalizeRequest, reconstructContextFromAncestry, sectionsToSystemText, systemSections, type PayloadShape } from "../src/context/payload";
+import { detectShape, newMessageStart, normalizeRequest, reconstructContextFromAncestry, sectionsToSystemText, systemSections } from "../src/context/payload";
 import { PikaApi } from "../src/lib/api";
 import type { Entry, ModelRequest, RawEntry } from "../src/lib/types";
 import { assistantMessage, customMessage, entry, header, onlineSession, summary, toolCall, toolResultMessage, turn, userMessage } from "./support/fixtures";
 import { firstRender, mockLayout, renderApp, renderWithApi } from "./support/render";
-import { anthropicCachedPayloads, anthropicPayload, bedrockCachedPayloads, googlePayload, modelRequest, openAiChatPayload, openAiResponsesPayload, piContextPayload } from "./support/requests";
+import { piContextPayload } from "./support/requests";
 import { createFakeServer, type FakeSession } from "./support/server";
 
 const drawer = () => document.querySelector<HTMLElement>("[data-context-drawer]")!;
@@ -28,22 +28,6 @@ const comp = (seq: number, id: string, parentId: string, summaryText: string, fi
 	entry(seq, { type: "compaction", id, parentId, timestamp: "2026-10-20T09:00:06.000Z", summary: summaryText, firstKeptEntryId, tokensBefore: 1200, ...extra } as unknown as RawEntry);
 const ctxEdit = (seq: number, id: string, parentId: string, targetId: string, replacement: { content: string } | null) =>
 	entry(seq, { type: "context_edit", id, parentId, timestamp: `2026-10-20T09:00:03.${seq}00Z`, targetId, replacement } as unknown as RawEntry);
-
-function sessionWithRequests(): FakeSession {
-	const entries = [
-		entry(0, header("s1")), entry(1, userMessage("Fix the failing test")),
-		{ ...entry(2, assistantMessage([toolCall("toolu_1", "read", { path: "src/api.ts" })])), requestId: "r1" },
-		entry(3, toolResultMessage("toolu_1", "read", "export const base = '/';")),
-		{ ...entry(4, assistantMessage([{ type: "text", text: "The base path is fine." }], 5000)), requestId: "r2" },
-	];
-	return { detail: summary("s1"), entries, turns: [turn(0, 1, 4, { userText: "Fix the failing test", modelCalls: 2, toolCalls: 1 })] };
-}
-
-function renderDrawer(request: ModelRequest, extraRequests: ModelRequest[] = []) {
-	const server = createFakeServer({ sessions: [{ detail: summary("s1"), entries: [entry(0, header("s1"))], turns: [] }], requests: [request, ...extraRequests] });
-	renderWithApi(<ContextDrawer target={{ requestId: request.id, sessionId: "s1", seq: 5 }} onClose={() => undefined} />, server.fetch);
-	return server;
-}
 
 function renderInlineDrawer(sessionId: string, entries: Entry[], seq: number, turns = [] as FakeSession["turns"]) {
 	const server = createFakeServer({ sessions: [{ detail: summary(sessionId, { entryCount: entries.length }), entries, turns }] });
@@ -92,42 +76,11 @@ beforeEach(() => {
 afterEach(() => restore());
 
 describe("what the model saw", () => {
-	it("opens from a model call and highlights messages new since the previous request", async () => {
-		const server = createFakeServer({
-			sessions: [sessionWithRequests()],
-			requests: [modelRequest("r1", { ...anthropicPayload, messages: anthropicPayload.messages.slice(0, 1) }), modelRequest("r2", anthropicPayload)],
-		});
-		const buttons = await openTranscriptButtons("/s/s1?view=transcript", server);
-		expect(buttons).toHaveLength(2);
-		fireEvent.click(buttons[1]);
-
-		const panel = await screen.findByRole("dialog", { name: "What the model saw" });
-		expect(await within(panel).findByText("Anthropic messages")).toBeTruthy();
-		for (const t of ["payload", "anthropic-messages", "You are an expert coding assistant."]) expect(within(panel).getByText(t)).toBeTruthy();
-		expect(within(panel).queryByText("Provider")).toBeNull();
-		expect(within(panel).getAllByText("claude-sonnet-4-5").length).toBeGreaterThan(0);
-		expect(server.calls).toContain("/api/v1/requests/r2");
-
-		await waitFor(() => expect(panel.querySelector("[data-new-count]")?.getAttribute("data-new-count")).toBe("2"));
-		expect(server.calls).toContain("/api/v1/requests/r1");
-		expect(msgRows(panel).map((r) => r.hasAttribute("data-new"))).toEqual([false, true, true]);
-		expect(panel.querySelector("[data-system-sections]")?.getAttribute("data-system-sections")).toBe("3");
-		clickBtn(panel, /Project Context/);
-		expect(within(panel).getByText("Use conventional commits.")).toBeTruthy();
-		clickBtn(panel, "1 tool declaration");
-		expect(within(panel).getByText("Read the contents of a file.", { selector: "span" })).toBeTruthy();
-		expect(panel.querySelector("[data-raw-json]")).toBeNull();
-		clickBtn(panel, /Show the reconstructed request/);
-		expect(panel.querySelector("[data-raw-json] pre")?.textContent).toContain('"max_tokens": 32000');
-		fireEvent.keyDown(window, { key: "Escape" });
-		await waitFor(() => expect(document.querySelector("[data-context-drawer]")).toBeNull());
-	});
-
 	it("leaves Escape to a message composer open above it", async () => {
-		const request = modelRequest("r1", anthropicPayload);
-		const server = createFakeServer({ sessions: [{ detail: summary("s1"), entries: [entry(0, header("s1"))], turns: [] }], requests: [request] });
+		const entries = [entry(0, header("s1")), snap(1, "s-1", null, { preamble: "You are pi." }), u(2, "u-1", "s-1", "Hello", 1000), a(3, "a-1", "u-1", "Hi", 2000)];
+		const server = createFakeServer({ sessions: [{ detail: summary("s1", { entryCount: entries.length }), entries, turns: [] }] });
 		const [closeDrawer, closeDialog] = [vi.fn(), vi.fn()];
-		renderWithApi(<><ContextDrawer target={{ requestId: request.id, sessionId: "s1", seq: 5 }} onClose={closeDrawer} /><ComposerOverlay onClose={closeDialog} /></>, server.fetch);
+		renderWithApi(<><ContextDrawer target={{ sessionId: "s1", seq: 3 }} onClose={closeDrawer} /><ComposerOverlay onClose={closeDialog} /></>, server.fetch);
 		const text = within(screen.getByRole("dialog", { name: "Message Alpha" })).getByLabelText("Message text");
 		fireEvent.change(text, { target: { value: "Hello" } });
 		fireEvent.keyDown(text, { key: "Escape" });
@@ -139,99 +92,18 @@ describe("what the model saw", () => {
 		expect(closeDrawer).toHaveBeenCalledTimes(1);
 	});
 
-	const shapes: [string, ModelRequest, PayloadShape, string[]][] = [
-		["Anthropic messages", modelRequest("ra", anthropicPayload), "anthropic-messages", ["user", "assistant", "user"]],
-		["OpenAI chat completions", modelRequest("rc", openAiChatPayload, { api: "openai-completions", model: "gpt-5" }), "openai-chat", ["user", "assistant", "tool"]],
-		["OpenAI responses", modelRequest("rr", openAiResponsesPayload, { api: "openai-responses", model: "gpt-5-codex" }), "openai-responses", ["user", "assistant", "assistant", "tool"]],
-		["Google contents", modelRequest("rg", googlePayload, { api: "google-generative-ai", model: "gemini-2.5-pro" }), "google", ["user", "model", "user"]],
-	];
-
-	it.each(shapes)("renders %s payloads", async (label, request, shape, roles) => {
-		expect(detectShape(request.payload, { api: request.api })).toBe(shape);
-		renderDrawer(request);
-		const panel = drawer();
-		expect(await within(panel).findByText(label)).toBeTruthy();
-		expect(within(panel).getByText("You are an expert coding assistant.")).toBeTruthy();
-		const rows = msgRows(panel);
-		expect(rows.map((r) => r.querySelector("span")?.textContent)).toEqual(roles);
-		expect(within(rows[0]).getByText("Fix the failing test")).toBeTruthy();
-		expect(panel.querySelector("[data-block='tool-call']")?.textContent).toContain("read");
-		expect(panel.querySelector("[data-block='tool-call']")?.textContent).toContain('"path": "src/api.ts"');
-		expect(panel.querySelector("[data-block='tool-result']")?.textContent).toContain("export const base = '/';");
-		clickBtn(panel, "1 tool declaration");
-		expect(panel.querySelector("[data-tool-decl='read']")?.textContent).toContain("Read the contents of a file.");
-	});
-
-	it("marks pi context captures", async () => {
-		renderDrawer(modelRequest("rp", piContextPayload, { fidelity: "context", api: "openai-responses" }));
-		const panel = drawer();
-		expect(await within(panel).findByText("pi context")).toBeTruthy();
-		expect(within(panel).getByText("context", { selector: "span" })).toBeTruthy();
-		for (const t of ["pi context, not the provider payload", "You are an expert coding assistant."]) expect(within(panel).getByText(t)).toBeTruthy();
-		expect(msgRows(panel).map((r) => r.querySelector("span")?.textContent)).toEqual(["user", "assistant", "toolResult"]);
-	});
-
-	it("shows an incomplete notice and placeholders for missing blocks", async () => {
-		renderDrawer(modelRequest("ri", { ...anthropicPayload, messages: [anthropicPayload.messages[0], { $pika: "ab".repeat(32) }] }, { complete: false }));
-		const panel = drawer();
-		expect(await within(panel).findByText("Incomplete request")).toBeTruthy();
-		expect(within(panel).getByText("incomplete")).toBeTruthy();
-		expect(panel.querySelector("[data-block='missing']")?.textContent).toContain("abababababab");
-	});
-
-	it("shows placeholders for a missing system prompt and tool declarations", async () => {
-		renderDrawer(modelRequest("rs", { ...anthropicPayload, system: [{ $pika: "a".repeat(64) }], tools: [anthropicPayload.tools[0], { $pika: "b".repeat(64) }] }, { complete: false }));
-		const panel = drawer();
-		expect(await within(panel).findByText("Incomplete request")).toBeTruthy();
-		const system = within(panel).getByRole("heading", { name: /System prompt/ }).closest("section")!;
-		expect([system.querySelector("[data-block='missing']")?.textContent, within(system).queryByText("None")]).toEqual([expect.stringContaining("aaaaaaaaaaaa"), null]);
-		clickBtn(panel, "2 tool declarations");
-		expect(panel.querySelector("[data-tool-decl='read']")).toBeTruthy();
-		const tools = within(panel).getByRole("heading", { name: /Tools/ }).closest("section")!;
-		expect([tools.querySelector("[data-block='missing']")?.textContent, tools.querySelectorAll("[data-tool-decl]").length]).toEqual([expect.stringContaining("bbbbbbbbbbbb"), 1]);
-	});
-
-	it("shows a placeholder for long OpenAI instructions that are not uploaded yet", () => {
-		const hash = "c".repeat(64);
-		const normal = normalizeRequest({ ...openAiResponsesPayload, instructions: { $pika: hash, $type: "string" } }, { api: "openai-responses" });
-		expect([normal.system, normal.systemMissing]).toEqual([null, [hash]]);
-		expect(normal.settings).not.toHaveProperty("instructions");
-		const pi = normalizeRequest({ ...piContextPayload, systemPrompt: { $pika: hash, $type: "string" } }, { fidelity: "context" });
-		expect([pi.systemMissing, pi.system]).toEqual([[hash], expect.stringContaining("expert coding assistant")]);
-	});
-
-	it("refetches an incomplete request when the drawer opens again", async () => {
-		const r1 = modelRequest("r1", { ...anthropicPayload, messages: anthropicPayload.messages.slice(0, 1) });
-		const r2 = modelRequest("r2", { ...anthropicPayload, messages: [anthropicPayload.messages[0], { $pika: "ab".repeat(32) }] }, { complete: false });
-		const server = createFakeServer({ sessions: [sessionWithRequests()], requests: [r1, r2] });
-		await openTranscriptButtons("/s/s1?view=transcript", server);
-		const open = async () => (fireEvent.click((await screen.findAllByRole("button", { name: "Show what the model saw" }))[1]), screen.findByRole("dialog", { name: "What the model saw" }));
-		const close = async () => (fireEvent.keyDown(window, { key: "Escape" }), waitFor(() => expect(document.querySelector("[data-context-drawer]")).toBeNull()));
-		expect(await within(await open()).findByText("Incomplete request")).toBeTruthy();
-		await close();
-
-		Object.assign(r2, { payload: anthropicPayload, complete: true });
-		let panel = await open();
-		await waitFor(() => expect(within(panel).queryByText("Incomplete request")).toBeNull());
-		expect([panel.querySelector("[data-block='missing']"), server.calls.filter((c) => c === "/api/v1/requests/r2").length]).toEqual([null, 2]);
-		await close();
-		panel = await open();
-		expect(await within(panel).findByText("Anthropic messages")).toBeTruthy();
-		expect(server.calls.filter((c) => c === "/api/v1/requests/r2")).toHaveLength(2);
-	});
-
-	it("falls back to a JSON tree for unknown payloads", async () => {
-		renderDrawer(modelRequest("rx", { prompt: "hello", options: { n: 1 } }, { api: "mystery" }));
-		const panel = drawer();
-		expect(await within(panel).findByText("Unrecognized payload")).toBeTruthy();
-		expect(panel.querySelector("[data-json-tree]")?.textContent).toContain("hello");
-	});
-
-	it("virtualizes a 2,000-message request", async () => {
+	it("virtualizes a 2,000-message context", async () => {
 		restore();
 		restore = mockLayout({ viewport: 800, rowHeight: 100 });
-		renderDrawer(modelRequest("rv", { ...anthropicPayload, messages: Array.from({ length: 2000 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: `Message ${i}` })) }));
-		const panel = drawer();
+		const entries: Entry[] = [entry(0, header("rv")), snap(1, "s-0", null, { preamble: "Prompt" })];
+		let prev = "s-0";
+		for (let i = 0; i < 2000; i++) {
+			const id = `m-${i}`;
+			entries.push(i % 2 ? a(i + 2, id, prev, `Message ${i}`, (i + 2) * 100) : u(i + 2, id, prev, `Message ${i}`, (i + 2) * 100));
+			prev = id;
+		}
+		entries.push(a(2002, "m-final", prev, "Done", 300_000));
+		const { panel } = renderInlineDrawer("rv", entries, 2002);
 		expect(await within(panel).findByText("Message 0")).toBeTruthy();
 		const count = () => msgRows(panel).length;
 		expect(count()).toBeGreaterThan(0);
@@ -249,14 +121,15 @@ describe("what the model saw", () => {
 });
 
 describe("payload normalization", () => {
-	it("pulls leading system messages into the system prompt", () => {
-		const normal = normalizeRequest(openAiChatPayload, { api: "openai-completions" });
-		expect([normal.system, normal.messages.map((m) => m.role), normal.settings]).toEqual([expect.stringContaining("expert coding assistant"), ["user", "assistant", "tool"], { model: "gpt-5", stream: true }]);
-	});
-
-	it("keeps Google config settings but not the system instruction or tools", () => {
-		const normal = normalizeRequest(googlePayload, {});
-		expect([normal.tools.map((t) => t.name), normal.settings]).toEqual([["read"], { model: "gemini-2.5-pro", config: { temperature: 0.2 } }]);
+	it("normalizes pi context payloads and falls back to generic for non-context shapes", () => {
+		expect([detectShape(piContextPayload, { fidelity: "context" }), detectShape({ prompt: "hello" }, {})]).toEqual(["pi-context", "generic"]);
+		const normal = normalizeRequest(piContextPayload, { fidelity: "context" });
+		expect([normal.system, normal.tools.map((t) => t.name), normal.messages.map((m) => m.role)]).toEqual([
+			expect.stringContaining("expert coding assistant"), ["read"], ["user", "assistant", "toolResult"],
+		]);
+		const hash = "c".repeat(64);
+		const missing = normalizeRequest({ ...piContextPayload, systemPrompt: { $pika: hash, $type: "string" } }, { fidelity: "context" });
+		expect([missing.systemMissing, missing.system]).toEqual([[hash], null]);
 	});
 
 	it("splits system prompts into tag and heading sections", () => {
@@ -266,22 +139,8 @@ describe("payload normalization", () => {
 	});
 
 	it("counts new messages after the longest common prefix", () => {
-		const msgs = normalizeRequest(anthropicPayload, {}).messages;
+		const msgs = normalizeRequest(piContextPayload, { fidelity: "context" }).messages;
 		expect([newMessageStart(msgs, msgs.slice(0, 1)), newMessageStart(msgs, msgs), newMessageStart(msgs, undefined)]).toEqual([1, 3, undefined]);
-	});
-
-	it("ignores moved Anthropic cache_control markers when counting new messages", () => {
-		const { first, second, third } = anthropicCachedPayloads;
-		const msgs = (p: unknown) => normalizeRequest(p, { api: "anthropic-messages" }).messages;
-		const edited = { ...third, messages: [{ role: "user", content: "Fix the other test" }, ...third.messages.slice(1)] };
-		expect([newMessageStart(msgs(second), msgs(first)), newMessageStart(msgs(third), msgs(second)), newMessageStart(msgs(edited), msgs(second))]).toEqual([1, 3, 0]);
-	});
-
-	it("ignores moved Bedrock cachePoint elements when counting new messages", () => {
-		const { first, second } = bedrockCachedPayloads;
-		const msgs = (p: unknown) => normalizeRequest(p, { api: "bedrock-converse-stream" }).messages;
-		const edited = { ...second, messages: [{ role: "user", content: [{ text: "Fix the other test" }] }, ...second.messages.slice(1)] };
-		expect([detectShape(second, { api: "bedrock-converse-stream" }), newMessageStart(msgs(second), msgs(first)), newMessageStart(msgs(edited), msgs(first))]).toEqual(["anthropic-messages", 1, 0]);
 	});
 });
 
@@ -356,28 +215,12 @@ describe("client-side context reconstruction without requestId", () => {
 		expect(server.calls.filter((c) => c.includes("/entries")).length).toBeGreaterThanOrEqual(2);
 	});
 
-	it("supports mixed-client newMessageStart when an inline call follows a legacy requestId call", async () => {
-		const entries = [
-			entry(0, header("s-mixed")), snap(1, "e-snap", null, { preamble: "Mixed prompt" }), u(2, "e-u1", "e-snap", "First prompt", 1000),
-			{ ...a(3, "e-a1", "e-u1", [toolCall("c1", "read", { path: "x.ts" })], 2000), requestId: "req-legacy" },
-			tr(4, "e-tr1", "e-a1", "c1", "read", "ok", 3000), a(5, "e-a2", "e-tr1", "Done", 4000),
-		];
-		const legacyReq = modelRequest("req-legacy", { systemPrompt: "Mixed prompt", tools: [], messages: [{ role: "user", content: "First prompt", timestamp: Date.parse("2026-10-20T09:00:01.000Z") }] }, { fidelity: "context", api: "anthropic-messages" });
-		const server = createFakeServer({ sessions: [{ detail: summary("s-mixed", { entryCount: entries.length }), entries, turns: [turn(0, 2, 5, { userText: "First prompt", modelCalls: 2, toolCalls: 1 })] }], requests: [legacyReq] });
-		const buttons = await openTranscriptButtons("/s/s-mixed?view=transcript", server);
-		expect(buttons.map((b) => b.getAttribute("data-context-button"))).toEqual(["req-legacy", "5"]);
-		fireEvent.click(buttons[1]);
-		const panel = await screen.findByRole("dialog", { name: "What the model saw" });
-		await waitFor(() => expect(panel.querySelector("[data-new-count]")?.getAttribute("data-new-count")).toBe("2"));
-		expect(server.calls).toContain("/api/v1/requests/req-legacy");
-	});
-
 	it.each([
 		["walks previous call ancestry across compaction firstKeptEntryId when prev is in kept[] (s-comp-prev)", "s-comp-prev", false, 9, "Prompt 1", true],
 		["includes pre-firstKeptEntryId messages for prev when a snapshot sits inside kept[] (s-comp-kept)", "s-comp-kept", true, 10, "Prompt kept", false],
 	])("%s", async (_label, id, withKeptSnap, seq, expectedSystem, checkCur) => {
 		const res = await loadAncestry(id, compactedSession(id, withKeptSnap), seq);
-		expect([res.previousRequestId, res.previousReconstructed !== null]).toEqual([null, true]);
+		expect(res.previousReconstructed !== null).toBe(true);
 		const prevNorm = normCtx(res.previousReconstructed);
 		expect([prevNorm.system, prevNorm.messages.map((m) => [m.role, m.blocks[0]])]).toEqual([
 			expectedSystem, [["user", { kind: "text", text: "Turn 1" }], ["assistant", { kind: "text", text: "Reply 1" }], ["user", { kind: "text", text: "Turn 2" }]],
@@ -396,7 +239,7 @@ describe("client-side context reconstruction without requestId", () => {
 
 	it("does not cross into sibling branches after retain-none compaction when branch has no prior calls (Probe 5b)", async () => {
 		const res = await loadAncestry("s-ret-branch-none", branchedRetainNone("s-ret-branch-none"), 8);
-		expect([res.request !== null, res.previousRequestId, res.previousReconstructed]).toEqual([true, null, null]);
+		expect([res.request !== null, res.previousReconstructed]).toEqual([true, null]);
 	});
 
 	it("renders first request in this session on branched retain-none compaction with no prior branch calls (Probe 5d)", async () => {
@@ -414,7 +257,7 @@ describe("client-side context reconstruction without requestId", () => {
 			snap(7, "snapB1", "cB", { preamble: "Prompt B1" }), u(8, "uB2", "snapB1", "Branch B turn 2", 5000), a(9, "aB2", "uB2", "Branch B reply 2", 6000),
 		];
 		const res = await loadAncestry("s-ret-branch-wrong", entries, 9);
-		expect([res.previousRequestId, res.previousReconstructed?.id]).toEqual([null, "ctx:s-ret-branch-wrong:3"]);
+		expect(res.previousReconstructed?.id).toBe("ctx:s-ret-branch-wrong:3");
 		const prevNorm = normCtx(res.previousReconstructed);
 		expect([prevNorm.system, prevNorm.messages.map((m) => m.blocks[0])]).toEqual(["Prompt B0", [{ kind: "text", text: "Branch B turn 1" }]]);
 	});
@@ -425,7 +268,7 @@ describe("client-side context reconstruction without requestId", () => {
 		for (let seq = 4; seq <= 255; seq++) entries.push(u(seq, (prev = `f-${seq}`), seq === 4 ? "a-early" : `f-${seq - 1}`, `Filler ${seq}`, seq * 100));
 		entries.push(comp(256, "c-none", prev, "Long retain-none summary", "c-none", { tokensBefore: 9000 }), snap(257, "snap-late", "c-none", { preamble: "Late prompt" }), u(258, "u-late", "snap-late", "Late user", 30_000), a(259, "a-late", "u-late", "Late reply", 31_000));
 		const res = await loadAncestry("s-ret-long", entries, 259);
-		expect([res.previousRequestId, res.previousReconstructed?.id]).toEqual([null, "ctx:s-ret-long:3"]);
+		expect(res.previousReconstructed?.id).toBe("ctx:s-ret-long:3");
 		const prevNorm = normCtx(res.previousReconstructed);
 		expect([prevNorm.system, prevNorm.messages.map((m) => [m.role, m.blocks[0]])]).toEqual(["Early prompt", [["user", { kind: "text", text: "Early user" }]]]);
 	});

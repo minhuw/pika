@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { NodesSettingsSection } from "../src/components/settings/NodesSettingsSection";
 import type { PikaDesktopBridge } from "../src/lib/desktop";
 import type { NodeSummary } from "../src/lib/types";
 import { CloneCheckoutDialog, repoNameFromUrl } from "../src/nodes/CloneCheckoutDialog";
@@ -15,7 +16,6 @@ import type { WebSocketLike } from "../src/nodes/socket";
 import { AgentSpawnDialog } from "../src/nodes/workspace/AgentSpawnDialog";
 import { DraftThreadView } from "../src/nodes/workspace/DraftThreadView";
 import { nodeMenu, sidebarBackgroundMenu } from "../src/nodes/workspace/rail-menus";
-import { NodesPage } from "../src/pages/Devices";
 import { folderCheckout, gitCheckout, rail } from "./support/checkouts";
 import { FakeNode, nodeCrypto, settle } from "./support/fakeNode";
 import { renderWithApi } from "./support/render";
@@ -209,7 +209,7 @@ function socketToMany(entries: ReadonlyArray<{ node: FakeNode; name: string }>):
 	};
 }
 
-describe("Devices.tsx cloneNodeHome bug fix and folder-picker wiring", () => {
+describe("NodesSettingsSection cloneNodeHome bug fix and folder-picker wiring", () => {
 	it("passes cloneNode's own home and fs.readDir to CloneCheckoutDialog even when another node is managed (or none)", async () => {
 		const [fakeA, fakeB] = await Promise.all([FakeNode.create("node-a"), FakeNode.create("node-b")]);
 		const readDirCalls: Array<{ node: string; path: string }> = [];
@@ -242,15 +242,16 @@ describe("Devices.tsx cloneNodeHome bug fix and folder-picker wiring", () => {
 		const factory = (options: ConstructorParameters<typeof NodesClient>[0]) =>
 			(client = new NodesClient({ ...options, store, label: "admin", socket: { create: socketToMany([{ node: fakeA, name: "Alice Mac" }, { node: fakeB, name: "Beta Linux" }]) } }));
 		const nodes: NodeSummary[] = [
-			{ id: "node-a", name: "Alice Mac", online: true, readAccess: false, legacyDeviceIds: [], host: "alice.local", lastSeenAt: "2026-12-01T10:00:00Z" },
-			{ id: "node-b", name: "Beta Linux", online: true, readAccess: false, legacyDeviceIds: [], host: "beta.local", lastSeenAt: "2026-12-01T10:00:00Z" },
+			{ id: "node-a", name: "Alice Mac", online: true, readAccess: false, host: "alice.local", lastSeenAt: "2026-12-01T10:00:00Z" },
+			{ id: "node-b", name: "Beta Linux", online: true, readAccess: false, host: "beta.local", lastSeenAt: "2026-12-01T10:00:00Z" },
 		];
 		const view = renderWithApi(
-			<NodesClientFactory.Provider value={factory}><WorkspaceRuntimeProvider><NodesPage /></WorkspaceRuntimeProvider></NodesClientFactory.Provider>,
+			<NodesClientFactory.Provider value={factory}><WorkspaceRuntimeProvider><NodesSettingsSection /></WorkspaceRuntimeProvider></NodesClientFactory.Provider>,
 			createFakeServer({ password: "pw", authenticated: true, nodes }).fetch,
-			"/devices",
+			"/settings/nodes",
 		);
 		await waitFor(() => { expect(client?.channel("node-a")).toBeDefined(); expect(client?.channel("node-b")).toBeDefined(); });
+		fireEvent.click(await waitForEl("[data-open-node='node-b']"));
 		await waitForEl("[data-clone-node='node-b']");
 
 		click("[data-clone-node='node-b']");
@@ -368,7 +369,7 @@ describe("DraftThreadView & AgentSpawnDialog polish", () => {
 			return entry && typeof entry === "object" && "label" in entry ? entry.label : undefined;
 		};
 		expect(labelOf(
-			nodeMenu({ nodeName: "mac", connected: true, canCheckouts: true, pinned: true, foldable: true, folded: false }, { newTerminal: noop, addCheckout: noop, cloneCheckout: noop, copyFingerprint: noop, repair: noop, fold: noop }),
+			nodeMenu({ nodeName: "mac", connected: true, pinned: true, foldable: true, folded: false }, { newTerminal: noop, addCheckout: noop, cloneCheckout: noop, copyFingerprint: noop, repair: noop, fold: noop }),
 			"clone-checkout",
 		)).toBe("Clone or Create Repository…");
 		expect(labelOf(

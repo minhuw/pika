@@ -1,5 +1,4 @@
 import type { MutableRefObject } from "react";
-import { storageKey } from "../../lib/storage";
 import type { WorkspaceSummary } from "../../lib/types";
 import { NodeRequestError } from "../../nodes/channel";
 import type { ClientSettingsSection } from "../../nodes/chrome/ClientSettingsView";
@@ -8,7 +7,7 @@ import type { UndoNotice } from "../../nodes/chrome/RailDialogs";
 import type { NodesClient } from "../../nodes/client";
 import type { AgentImage, AgentInfo, Checkout, ServiceTier, TerminalInfo } from "../../nodes/contract";
 import type { PageCommands } from "../../nodes/keys";
-import { LAYOUT_KEY, loadLayout, type NodesLayout, saveLayout } from "../../nodes/layout";
+import { loadLayout, type NodesLayout, saveLayout } from "../../nodes/layout";
 import type { ShellDomain } from "../../nodes/workspace/majorMode";
 import { type AgentTab, closeTab, tabOfAgent } from "../../nodes/workspace/model";
 import type { RailWorktree } from "../../nodes/workspace/places";
@@ -64,22 +63,6 @@ export interface WorkspaceShellSnapshot {
 	readonly actionErrorRequestId: string | null;
 }
 
-const V2_DEFAULT_RAIL = 272;
-
-export function loadInitialWorkspaceLayout(): NodesLayout {
-	const loaded = loadLayout();
-	try {
-		const raw = globalThis.localStorage?.getItem(storageKey(LAYOUT_KEY));
-		if (raw) {
-			const parsed = JSON.parse(raw) as Record<string, unknown>;
-			if (parsed && typeof parsed === "object" && typeof parsed.rail === "number") return loaded;
-		}
-	} catch {
-		// Fall through to v2 slim sidebar default.
-	}
-	return { ...loaded, rail: V2_DEFAULT_RAIL };
-}
-
 /**
  * Zero-dependency React 19 `useSyncExternalStore`-compatible store for workspace shell UI state:
  * layout & inspector open state, active domain / Pika archive section, modals/dialogs, transient
@@ -91,7 +74,7 @@ export class WorkspaceShellStore {
 	readonly commands: MutableRefObject<PageCommands> = { current: {} };
 
 	constructor(initial: { routeView: WorkspaceRouteView; hasNodeTarget: boolean; layout?: NodesLayout }) {
-		const layout = initial.layout ?? loadInitialWorkspaceLayout();
+		const layout = initial.layout ?? loadLayout();
 		const domain: ShellDomain =
 			initial.routeView === "chatrooms"
 				? "chatrooms"
@@ -278,12 +261,10 @@ export function optionalModelFields(params: {
 }
 
 export function buildFastSpawnFields(
-	enabled: boolean,
 	nonce: string,
 	message: string,
 	options?: { images?: AgentImage[] },
 ) {
-	if (!enabled) return {};
 	return {
 		clientNonce: nonce,
 		autoAttach: true,

@@ -372,13 +372,6 @@ describe("QuickOpen", () => {
 		expect(onPick).toHaveBeenCalledWith(`${DEFAULT_HOME}/pika/src/nodes/paste.ts`);
 	});
 
-	it("says so when the node has no fs.list", async () => {
-		const { files, fs } = await connected();
-		fs.unsupported.add("fs.list");
-		render(<QuickOpen files={files} home={DEFAULT_HOME} onPick={() => {}} onClose={() => {}} />);
-		expect(await screen.findByText(/update it to use quick open/)).toBeTruthy();
-	});
-
 	it("searches threads, conversations, and files in unified Quick Switcher with scope filtering", async () => {
 		const { files, fs } = await connected();
 		fs.put(`${DEFAULT_HOME}/pika/src/orchestration/kernel.ts`, "export {};", { silent: true });

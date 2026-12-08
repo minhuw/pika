@@ -1,9 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
 import { drawGlyph, type GlyphName } from "../components/glyphs";
-import { TicketBadge } from "../components/Ticket";
 import { cx } from "../components/ui";
 import { COST_DIAMETERS, costStep, formatCost, formatCount, plural } from "../lib/format";
-import { backgroundLabel, traceTicket, turnReports } from "../lib/tickets";
 import type { SessionTrace } from "../lib/types";
 import {
 	agentRowBox,
@@ -31,7 +29,7 @@ import {
 	type Scale,
 } from "./axis";
 import { formatClockTime, formatElapsed, formatGap, formatPhase, formatSpan, formatTick, plainLine } from "./format";
-import { childRanPast, hasProviderTiming, recordDuration, recordKey, recordName, recordSpan, recordSummary, spawningCall, turnStart, type Family } from "./kinds";
+import { backgroundLabel, childRanPast, hasProviderTiming, recordDuration, recordKey, recordName, recordSpan, recordSummary, spawningCall, turnStart, type Family } from "./kinds";
 import { KindBadge, KindBullet, useElementWidth } from "./parts";
 
 const FAMILY_VARS: Record<Family | "turn" | "error" | "thinking", string> = {
@@ -654,10 +652,8 @@ function drawBase(
 		const next = branches.find((other) => other !== item && (other.agentRow ?? 0) === (item.agentRow ?? 0) && other.x0 > item.x0);
 		const room = (next ? next.x0 : scale.width) - item.x0 - r - 12;
 		if (room < 36) continue;
-		const ticket = traceTicket(child);
-		const kind = step ? `${child?.agentType || "Herder"} step` : child?.agentType || "Subagent";
-		const type = ticket ? `#${ticket.id} ${kind}` : kind;
-		const name = [type, ticket?.title ?? child?.description].filter(Boolean).join(" · ");
+		const type = step ? `${child?.agentType || "Herder"} step` : child?.agentType || "Subagent";
+		const name = [type, child?.description].filter(Boolean).join(" · ");
 		ctx.font = `500 11px ${CANVAS_FONT}`;
 		// A label names at least the agent's type, whole; a cut that leaves no description to read keeps only the type.
 		if (ctx.measureText(type).width > room) continue;
@@ -1331,7 +1327,6 @@ function OverviewTooltip({ item, x, y, width, origin, trace }: { item: OverviewI
 	const record = item.record;
 	const turn = item.turnIndex !== undefined ? trace.turns.find((candidate) => candidate.index === item.turnIndex) : undefined;
 	const child = item.childId ? trace.children.find((candidate) => candidate.sessionId === item.childId) : undefined;
-	const childTicket = child ? traceTicket(child) : undefined;
 	const ranPast = child ? childRanPast(spawningCall(trace, child), child) : undefined;
 	return (
 		<div
@@ -1368,9 +1363,7 @@ function OverviewTooltip({ item, x, y, width, origin, trace }: { item: OverviewI
 				<>
 					<div className="flex min-w-0 items-center gap-2">
 						<KindBadge family="user" glyph={turn ? turnStart(turn).glyph : undefined} label={`#${(item.turnIndex ?? 0) + 1}`} />
-						<span className="min-w-0 truncate font-medium">
-							{turn && turnReports(turn).length ? turnStart(turn).label : turn ? plainLine(turn.userText) : "Turn"}
-						</span>
+						<span className="min-w-0 truncate font-medium">{turn ? plainLine(turn.userText) : "Turn"}</span>
 					</div>
 					<div className="tnum mt-1 flex flex-wrap gap-x-3 text-muted">
 						<span>{formatClockTime(item.start)}</span>
@@ -1391,12 +1384,9 @@ function OverviewTooltip({ item, x, y, width, origin, trace }: { item: OverviewI
 							<KindBullet family="agent" />
 						)}
 						<span className="shrink-0 font-medium">{child?.kind === "herder-step" ? "Herder step" : "Subagent"}</span>
-						<TicketBadge ticket={childTicket} />
 						{child?.agentType && <span className="min-w-0 truncate text-muted">{child.agentType}</span>}
 					</div>
-					{(childTicket?.title ?? child?.description) && (
-						<div className="mt-1 line-clamp-2 text-muted">{childTicket?.title ?? child?.description}</div>
-					)}
+					{child?.description && <div className="mt-1 line-clamp-2 text-muted">{child.description}</div>}
 					<div className="tnum mt-1 text-muted">{formatSpan((item.end ?? item.start) - item.start)}</div>
 					{ranPast !== undefined && (
 						<div className="tnum text-muted" data-tooltip-ran-past="">

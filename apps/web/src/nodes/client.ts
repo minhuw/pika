@@ -34,7 +34,6 @@ import {
 	beginSpeculativeThreadState,
 	clearSpeculativeState,
 	isSpeculativeAgentId,
-	matchSpeculativeCandidateByCwd,
 	promoteSpeculativeThreadState,
 	settleSpeculativeThreadState,
 	updateSpeculativeThreadState,
@@ -148,8 +147,6 @@ export {
 	isConversationAgent,
 	liveBridge,
 	nodeHasCapability,
-	nodeSupportsBot,
-	nodeSupportsConversation,
 	paneCwd,
 	paneLabel,
 	paneSession,
@@ -548,14 +545,6 @@ export class NodesClient {
 		return link?.kind === "ready" && link.welcome.capabilities.includes(capability);
 	}
 
-	supportsConversation(node: string): boolean {
-		return this.hasCapability(node, "conversation");
-	}
-
-	supportsBot(node: string): boolean {
-		return this.hasCapability(node, "bot");
-	}
-
 	async refreshTerminals(node: string): Promise<void> {
 		const channel = this.channel(node);
 		const { terminals } = await this.#request(node, (current) => current.request("term.list", {}));
@@ -793,7 +782,6 @@ export class NodesClient {
 
 	async prewarmAgent(node: string, agentId: string): Promise<AgentPrewarmStatus | undefined> {
 		if (this.#disposed || !agentId || isSpeculativeAgentId(agentId)) return undefined;
-		if (!this.hasCapability(node, "agent.prewarm")) return undefined;
 		const channel = this.channel(node);
 		const entry = this.#entries.get(node);
 		if (!channel || !entry) return undefined;
@@ -1113,17 +1101,9 @@ export class NodesClient {
 		return normalizeAgentModelProviders(await this.#ask(node, "agent.models", {}));
 	}
 
-	// --- Pika Bots E2E RPCs (`docs/specs/BOTS.md` §6, capability-gated on `"bot"`) ---------------------------
-
-	#requireBotCapability(node: string): void {
-		if (!this.channel(node)) throw new Error("The node is not connected.");
-		if (!this.hasCapability(node, "bot")) {
-			throw new Error("This node does not support Bots yet. Update pika-node on this machine.");
-		}
-	}
+	// --- Pika Bots E2E RPCs (`docs/specs/BOTS.md` §6) --------------------------------------------------------
 
 	async listBots(node: string): Promise<BotRecord[]> {
-		if (!this.hasCapability(node, "bot")) return [];
 		const { bots } = await this.#ask(node, "bot.list", {});
 		const entry = this.#entry(node);
 		entry.bots = bots;
@@ -1132,7 +1112,6 @@ export class NodesClient {
 	}
 
 	async syncBots(node: string, botId?: string): Promise<number> {
-		if (!this.hasCapability(node, "bot")) return 0;
 		const { synced } = await this.#ask(node, "bot.sync", botId ? { botId } : {});
 		return synced;
 	}
@@ -1142,7 +1121,6 @@ export class NodesClient {
 		params: Requests["bot.chat.spawn"],
 		options?: SpawnSpeculativeOptions,
 	): Promise<SpawnAgentDetailedResult> {
-		this.#requireBotCapability(node);
 		return this.#spawnDetailed(node, "bot.chat.spawn", params, options);
 	}
 
@@ -1155,20 +1133,17 @@ export class NodesClient {
 	}
 
 	async triggerBotRun(node: string, params: Requests["bot.run.trigger"]): Promise<BotRunRecord> {
-		this.#requireBotCapability(node);
 		const { run } = await this.#ask(node, "bot.run.trigger", params);
 		this.#upsertBotRun(node, run);
 		return run;
 	}
 
 	async stopBotRun(node: string, botId: string, runId: string): Promise<boolean> {
-		this.#requireBotCapability(node);
 		const { ok } = await this.#ask(node, "bot.run.stop", { botId, runId });
 		return ok;
 	}
 
 	async listBotRuns(node: string, botId: string, limit?: number): Promise<BotRunRecord[]> {
-		if (!this.hasCapability(node, "bot")) return [];
 		const { runs } = await this.#ask(node, "bot.runs.list", { botId, ...(limit !== undefined ? { limit } : {}) });
 		const entry = this.#entry(node);
 		const next = new Map(entry.botRuns);
@@ -1179,7 +1154,6 @@ export class NodesClient {
 	}
 
 	async listBotNeeds(node: string, params: Requests["bot.needs.list"] = {}): Promise<BotNeedRecord[]> {
-		if (!this.hasCapability(node, "bot")) return [];
 		const { needs } = await this.#ask(node, "bot.needs.list", params);
 		const entry = this.#entry(node);
 		const next = new Map(entry.botNeeds);
@@ -1200,7 +1174,6 @@ export class NodesClient {
 	}
 
 	async resolveBotNeed(node: string, params: Requests["bot.needs.resolve"]): Promise<BotNeedRecord> {
-		this.#requireBotCapability(node);
 		const { need } = await this.#ask(node, "bot.needs.resolve", params);
 		this.#upsertBotNeed(node, need);
 		return need;
@@ -1221,17 +1194,14 @@ export class NodesClient {
 	}
 
 	readBotMemory(node: string, botId: string): Promise<BotMemorySnapshot> {
-		this.#requireBotCapability(node);
 		return this.#ask(node, "bot.memory.read", { botId });
 	}
 
 	writeBotMemory(node: string, params: Requests["bot.memory.write"]): Promise<BotMemorySnapshot> {
-		this.#requireBotCapability(node);
 		return this.#ask(node, "bot.memory.write", params);
 	}
 
 	undoBotMemory(node: string, botId: string): Promise<BotMemoryUndoResult> {
-		this.#requireBotCapability(node);
 		return this.#ask(node, "bot.memory.undo", { botId });
 	}
 
@@ -1324,14 +1294,6 @@ export class NodesClient {
 	// --- Checkouts & Worktrees -------------------------------------------------------------------------------
 
 	async refreshCheckouts(node: string): Promise<void> {
-		const entry = this.#entry(node);
-		if (!this.capabilities(node).has("checkouts")) {
-			entry.rawCheckouts = [];
-			entry.checkouts = [];
-			entry.checkoutsTruncated = false;
-			this.#emit();
-			return;
-		}
 		const { checkouts, truncated } = await this.#ask(node, "checkouts.list", {});
 		this.#setCheckouts(node, checkouts, truncated);
 	}
@@ -1646,13 +1608,6 @@ export class NodesClient {
 				) {
 					this.promoteSpeculativeThread(node, eventNonce, cleaned, { ...(incomingCommands ? { incomingCommands } : {}) });
 					return;
-				}
-				if (!eventNonce) {
-					const matched = matchSpeculativeCandidateByCwd(entry, cleaned);
-					if (matched) {
-						this.promoteSpeculativeThread(node, matched.nonce, cleaned, { ...(incomingCommands ? { incomingCommands } : {}) });
-						return;
-					}
 				}
 				upsertAgentState(this.#reducerCtx, node, cleaned, { ...(incomingCommands ? { incomingCommands } : {}) });
 				return;

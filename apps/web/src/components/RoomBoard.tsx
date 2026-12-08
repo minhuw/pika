@@ -30,9 +30,9 @@ function BoardCard({ card, now }: { card: SwarmCard; now: number }) {
 			</div>
 			{card.note && <p className="mt-1 line-clamp-3 text-[12.5px] leading-[18px] break-words text-muted">{card.note}</p>}
 			<div className="mt-1.5 flex min-w-0 items-center gap-2 text-[11.5px] text-subtle">
-				{(card.agent || card.agentId) && (
-					<span className="mono min-w-0 truncate !text-[11px]" title={card.agentId}>
-						{card.agent ?? card.agentId}
+				{(card.agent || card.workerId) && (
+					<span className="mono min-w-0 truncate !text-[11px]" title={card.workerId}>
+						{card.agent ?? card.workerId}
 					</span>
 				)}
 				<time className="ml-auto shrink-0 tnum" dateTime={card.updatedAt} title={formatDateTime(card.updatedAt)}>

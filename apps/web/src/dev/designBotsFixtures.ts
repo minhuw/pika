@@ -514,7 +514,6 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 		runState: "idle",
 		streamingMessages: [],
 		bashExecutions: [],
-		herderRuns: {},
 		processes: [],
 		loadedEntries: {},
 		notices: [],

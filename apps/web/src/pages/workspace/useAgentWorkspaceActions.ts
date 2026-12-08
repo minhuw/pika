@@ -61,10 +61,10 @@ export function useServerWorkspaces(params: {
 		const fetchSeq = ++workspaceFetchSeqRef.current;
 		const seqAtStart = workspaceSyncSeqRef.current;
 		try {
-			const [wsRes, agentsRes] = await Promise.all([api.workspaces().catch(() => null), api.agents({ kind: "agent" }).catch(() => null)]);
+			const [wsRes, agentsRes] = await Promise.all([api.workspaces(), api.agents({ kind: "agent" })]);
 			if (workspaceFetchSeqRef.current !== fetchSeq) return;
-			if (wsRes?.items) setWorkspaces(wsRes.items);
-			if (agentsRes?.items && workspaceSyncSeqRef.current === seqAtStart) {
+			setWorkspaces(wsRes.items);
+			if (workspaceSyncSeqRef.current === seqAtStart) {
 				setAgentWorkspaceOverrides((current) => {
 					const next = new Map<string, string | null>();
 					for (const item of agentsRes.items) {
@@ -79,7 +79,7 @@ export function useServerWorkspaces(params: {
 				});
 			}
 		} catch {
-			// Older server without `/api/v1/workspaces`: stay empty quietly.
+			// Transient network failure; keep last known workspace snapshot.
 		}
 	}, [api]);
 
@@ -495,7 +495,7 @@ export function useAgentWorkspaceActions(params: {
 					{
 						cwd,
 						...optionalModelFields(submitParams),
-						...buildFastSpawnFields(client.hasCapability(node, "agent.fast_spawn"), spec.nonce, submitParams.message, {
+						...buildFastSpawnFields(spec.nonce, submitParams.message, {
 							images: submitParams.images,
 						}),
 					},
@@ -726,7 +726,7 @@ export function useAgentWorkspaceActions(params: {
 					{
 						...optionalModelFields(input),
 						conversationTools: input.conversationTools,
-						...buildFastSpawnFields(client.hasCapability(targetNodeId, "agent.fast_spawn"), spec.nonce, input.message),
+						...buildFastSpawnFields(spec.nonce, input.message),
 					},
 					{ speculativeNonce: spec.nonce },
 				);

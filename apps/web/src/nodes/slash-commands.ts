@@ -146,11 +146,6 @@ const AGENT_ONLY_EXTENSIONS: readonly AgentSlashCommand[] = [
 		description: "Toggle swarm mode, background agents so the session keeps answering",
 		source: "extension",
 	},
-	{
-		name: "workspace",
-		description: "Deprecated alias for /scratch; use /scratch instead",
-		source: "extension",
-	},
 ];
 
 /** Coding-agent prompt templates aligned with `AGENT_PROMPTS` in `packages/agent-modules/manifest.ts`. */

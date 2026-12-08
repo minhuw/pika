@@ -559,7 +559,6 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 				<AddNodeModal
 					{...(client?.identitySpki() ? { adminSpki: client.identitySpki()! } : {})}
 					{...(client?.identitySpkiBytes() ? { adminSpkiBytes: client.identitySpkiBytes()! } : {})}
-					{...(client?.identityFingerprint() ? { adminFingerprint: client.identityFingerprint()! } : {})}
 					serverUrl={api.origin || (typeof window !== "undefined" ? window.location.origin : "https://pika.local")}
 					onClose={() => shell.setAddNodeOpen(false)}
 				/>

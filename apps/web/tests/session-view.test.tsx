@@ -5,7 +5,6 @@ import { repositoryLink } from "../src/trace/Header";
 import { assistantMessage, customMessage, entry, header, iso, summary, toolCall, toolResultMessage, turn, userMessage } from "./support/fixtures";
 import { firstRender, mockLayout, renderApp } from "./support/render";
 import { createFakeServer, type FakeSession } from "./support/server";
-import { BATCH_REPORT, ticketFamily } from "./support/tickets";
 import { jsonResponse } from "./support/workspace";
 
 function sessionFixture(): FakeSession {
@@ -31,7 +30,6 @@ function sessionFixture(): FakeSession {
 const head = (i: number) => document.querySelector<HTMLElement>(`[data-turn="${i}"]`)!;
 const turnLabel = (i: number) => head(i).querySelector<HTMLElement>("[data-turn-start]")!;
 const chipsEl = () => document.querySelector<HTMLElement>("[data-session-chips]")!;
-const findEl = (sel: string, root: ParentNode = document) => waitFor(() => { const n = root.querySelector<HTMLElement>(sel); if (!n) throw new Error(`missing ${sel}`); return n; });
 const renderSession = (path = "/s/s1", list = [sessionFixture()]) => { const server = createFakeServer({ sessions: list }); return { server, view: renderApp(path, server.fetch) }; };
 const expectContains = (el: Element, ...parts: string[]) => parts.forEach((p) => expect(el.textContent).toContain(p));
 
@@ -174,38 +172,5 @@ describe("buildTimeline", () => {
 	it("skips a displayed extension message that is the turn's prompt", () => {
 		const prompt = { type: "custom_message", id: "c1", parentId: null, timestamp: iso(1000), customType: "herder:prompt", content: "/herder: run started", display: true };
 		expect(buildTimeline([entry(1, prompt), entry(2, { ...prompt, id: "c2", content: "follow-up" })], 1).map((i) => `${i.kind}:${i.seq}`)).toEqual(["custom-message:2"]);
-	});
-});
-
-describe("superagent tickets in the transcript", () => {
-	it("renders report turns, a batched report, an in-turn report, and the ticket_create card with its ticket", async () => {
-		renderSession("/s/main?view=transcript", ticketFamily());
-		await screen.findByRole("heading", { name: "Release router" }, firstRender);
-		await waitFor(() => expect(head(4)).toBeTruthy());
-		expect([0, 1, 2, 3, 4].map((i) => turnLabel(i).textContent)).toEqual(["Prompt 1", "Ticket #1 ready", "2 ticket reports", "Prompt 4", "Relay message"]);
-		const batch = head(2).querySelector<HTMLElement>("[data-report-list]")!;
-		expect([head(1).querySelector("[data-bullet] [data-glyph]")?.getAttribute("data-glyph"), batch.dataset.reportList]).toEqual(["branch", "2"]);
-		expect([...batch.querySelectorAll("[data-report]")].map((n) => n.textContent)).toEqual(["#2 questionAdd retries", "#3 mergedBump deps"]);
-		expect(within(head(2)).queryByText(/back off exponentially/)).toBeNull();
-		expect(BATCH_REPORT).toContain("back off exponentially");
-		expect(within(head(4)).getByText(/please rebase/)).toBeTruthy();
-		fireEvent.click(head(3).querySelector<HTMLElement>("[data-work-strip]")!);
-		const inTurn = await findEl("[data-report-message]");
-		expectContains(inTurn, "Ticket #2 blocked", "Waiting on a decision.");
-		expect(inTurn.querySelector<HTMLElement>("[data-report-tag]")?.dataset.reportTone).toBe("failure");
-		fireEvent.click(head(0).querySelector<HTMLElement>("[data-work-strip]")!);
-		const tool = await waitFor(() => { const nodes = document.querySelectorAll<HTMLElement>("[data-tool='ticket']"); if (nodes.length !== 3) throw new Error("no ticket tools"); return nodes[1]; });
-		fireEvent.click(within(tool).getAllByRole("button")[0]);
-		const card = await findEl("[data-ticket-card]", tool);
-		expectContains(card, "pi/2-add-retries");
-		expect([card.querySelector("[data-ticket-badge]")?.textContent, card.querySelector("[data-ran-past]")?.textContent, within(card).getByRole("link", { name: "Open session →" }).getAttribute("href"), card.querySelector("[data-inline-toggle='tk2']") !== null]).toEqual([
-			"#2", "background · ran 6m 57s after the call returned", "/s/tk2", true,
-		]);
-	});
-	it("shows the ticket badge in a ticket session's header", async () => {
-		renderSession("/s/tk3", ticketFamily());
-		await screen.findByRole("heading", { name: "Ticket 3" }, firstRender);
-		const chip = await findEl("[data-session-chips] [data-ticket-chip] [data-ticket-badge]");
-		expect([chip.textContent, chip.getAttribute("title"), within(chipsEl()).getByRole("link", { name: /Parent session/ }).getAttribute("href")]).toEqual(["#3", "Ticket #3 · pi/3-bump-deps", "/s/main"]);
 	});
 });

@@ -112,7 +112,6 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	const signOut = useSignOut();
 	const health = useHealth();
 	const relayOn = health.data?.features?.includes("relay") ?? false;
-	const botsFeatureEnabled = health.data?.features?.includes("bots") ?? false;
 	const snapshot = useSnapshot(client);
 	const navigate = useNavigate();
 	const { pathname, search } = useLocation();
@@ -147,7 +146,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	const api = useApi();
 	const { keys, keysVersion, presentation, projects: workspaceProjects } = useWorkspaceProjects(api, snapshot);
 	const serverWorkspaces = useServerWorkspaces({ api, client, snapshot, domain, shell });
-	const botsCtrl = useBotsWorkspace({ api, client, snapshot, domain, botsFeatureEnabled });
+	const botsCtrl = useBotsWorkspace({ api, client, snapshot, domain });
 
 	const railNodes = useMemo(() => {
 		const out = new Map<string, RailNode>();
@@ -656,7 +655,6 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 							terminalCtrl={terminalCtrl}
 							serverWorkspaces={serverWorkspaces}
 							botsCtrl={botsCtrl}
-							botsFeatureEnabled={botsFeatureEnabled}
 							onSelectPikaSection={cmd.handleSelectPikaSection}
 							onRoot={(next) => setPicked({ key: rootKey, root: next })}
 							onOpenChange={(change) => ready && terminalCtrl.openChange(ready.info.id, change)}
@@ -829,7 +827,6 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 					selectMajorMode={cmd.selectMajorMode}
 					agentCtrl={agentCtrl}
 					botsCtrl={botsCtrl}
-					botsFeatureEnabled={botsFeatureEnabled}
 					sidebarShown={sidebarShown}
 					darwinDesktop={darwinDesktop}
 					surfaces={surfaces}

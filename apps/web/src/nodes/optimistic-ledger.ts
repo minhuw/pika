@@ -139,8 +139,6 @@ export function checkoutLane(checkoutId: string, field: string): string {
 
 export function stopTaskTargetKey(target: StopTaskTarget): string {
 	switch (target.kind) {
-		case "subagent":
-			return `subagent:${target.subagentId}`;
 		case "herder_launch":
 			return `herder_launch:${target.runId}`;
 		case "herder_run":
@@ -149,6 +147,8 @@ export function stopTaskTargetKey(target: StopTaskTarget): string {
 			return `council:${target.councilId}`;
 		case "worker":
 			return `worker:${target.workerId}`;
+		default:
+			return `worker:${String((target as { workerId?: string }).workerId ?? "")}`;
 	}
 }
 

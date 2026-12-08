@@ -1,6 +1,6 @@
 import { toBase64Url } from "@pika/protocol";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { ApiError, apiErrorCode, useApi } from "../../lib/api";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { getDesktopBridge, useDesktop } from "../../lib/desktop";
@@ -27,7 +27,7 @@ import { DismissibleNotice, errorMessage, SettingRow, SettingsDisclosure } from 
 import type { SettingsWorkspaceContext } from "../../pages/Settings";
 import { Icon } from "../icons";
 import { MAGPIE_SETTINGS_KEY } from "../MagpieSettingsSection";
-import { Callout, cx, Dialog, EmptyState, ErrorState, Pill, SkeletonLines, Switch } from "../ui";
+import { Callout, cx, EmptyState, ErrorState, Pill, SkeletonLines, Switch } from "../ui";
 import { Button } from "../ui-shadcn/button";
 import { Input } from "../ui-shadcn/input";
 
@@ -45,7 +45,7 @@ function webHubNodesUrl(origin: string | undefined, basePath: string | undefined
 	const cleanOrigin = origin?.trim().replace(/\/+$/, "");
 	if (!cleanOrigin || !/^https?:\/\//i.test(cleanOrigin)) return undefined;
 	const cleanBase = basePath && basePath !== "/" ? `/${basePath.replace(/^\/+|\/+$/g, "")}` : "";
-	return `${cleanOrigin}${cleanBase}/nodes`;
+	return `${cleanOrigin}${cleanBase}/settings/nodes`;
 }
 
 function nodeViewToSummary(view: NodeView): NodeSummary {
@@ -54,7 +54,6 @@ function nodeViewToSummary(view: NodeView): NodeSummary {
 		name: view.info.name,
 		online: view.info.online,
 		readAccess: false,
-		legacyDeviceIds: [],
 		...(view.info.publicKey ? { publicKey: view.info.publicKey } : {}),
 		...(view.info.host ? { host: view.info.host, lastHost: view.info.host } : {}),
 		...(view.info.connectedAt !== undefined ? { connectedAt: view.info.connectedAt } : {}),
@@ -66,79 +65,6 @@ function formatLastSeen(value: string | number | null | undefined): { relative: 
 	if (!value) return { relative: "never" };
 	const iso = typeof value === "number" ? new Date(value).toISOString() : value;
 	return { relative: formatRelative(iso), full: formatDateTime(iso) };
-}
-
-function AdoptDeviceDialog({
-	node,
-	onDone,
-	onCancel,
-}: {
-	node: NodeSummary;
-	onDone: (summary: { legacyDeviceId: string; reboundSessions: number; reboundScopes: number }) => void;
-	onCancel: () => void;
-}) {
-	const api = useApi();
-	const [legacyDeviceId, setLegacyDeviceId] = useState("");
-	const [busy, setBusy] = useState(false);
-	const [error, setError] = useState<string | null>(null);
-	const inputRef = useRef<HTMLInputElement>(null);
-
-	useEffect(() => inputRef.current?.focus(), []);
-
-	const submit = async () => {
-		const trimmed = legacyDeviceId.trim();
-		if (!trimmed || busy) return;
-		setBusy(true);
-		setError(null);
-		try {
-			const res = await api.adoptDevice(node.id, trimmed);
-			onDone({ legacyDeviceId: res.legacyDeviceId, reboundSessions: res.reboundSessions, reboundScopes: res.reboundScopes });
-		} catch (cause) {
-			setError(errorMessage(cause));
-			setBusy(false);
-		}
-	};
-
-	return (
-		<Dialog title={`Adopt legacy device · ${node.name}`} onCancel={onCancel} label="adopt-device" initialFocus={inputRef}>
-			<form
-				className="mt-3 space-y-3 text-[13px]"
-				onSubmit={(e) => {
-					e.preventDefault();
-					void submit();
-				}}
-				data-adopt-device-dialog={node.id}
-			>
-				<p className="text-[12px] text-muted">
-					Bind a migrated v26 <code className="code-chip">device_id</code> to this node so its historical sessions and{" "}
-					<code className="code-chip">local:*@device</code> memories follow <strong className="text-ink">{node.name}</strong>.
-				</p>
-				<div>
-					<label htmlFor="legacy-device-id" className="mb-1 block text-[12px] font-medium text-ink">
-						Legacy device ID
-					</label>
-					<Input
-						ref={inputRef}
-						id="legacy-device-id"
-						value={legacyDeviceId}
-						onChange={(e) => setLegacyDeviceId(e.target.value)}
-						placeholder="e.g. dev-old-laptop"
-						spellCheck={false}
-						data-adopt-device-input=""
-					/>
-				</div>
-				{error && <Callout tone="red">{error}</Callout>}
-				<div className="flex justify-end gap-2 pt-1">
-					<Button type="button" variant="outline" onClick={onCancel}>
-						Cancel
-					</Button>
-					<Button type="submit" disabled={busy || !legacyDeviceId.trim()} data-adopt-device-submit="">
-						{busy ? "Adopting…" : "Adopt device"}
-					</Button>
-				</div>
-			</form>
-		</Dialog>
-	);
 }
 
 export interface NodesSettingsSectionProps {
@@ -182,7 +108,6 @@ export function NodesSettingsSection({
 	const [addNodeOpen, setAddNodeOpen] = useState(false);
 	const [diagnosticsNode, setDiagnosticsNode] = useState<NodeSummary | null>(null);
 	const [cloneNode, setCloneNode] = useState<NodeSummary | null>(null);
-	const [adoptNode, setAdoptNode] = useState<NodeSummary | null>(null);
 	const [renaming, setRenaming] = useState(false);
 	const [renameDraft, setRenameDraft] = useState("");
 	const [renameError, setRenameError] = useState<string | null>(null);
@@ -204,7 +129,6 @@ export function NodesSettingsSection({
 			try {
 				return { items: (await api.listNodes()).items, restricted: false };
 			} catch (cause) {
-				if (cause instanceof ApiError && cause.status === 404) return { items: [], restricted: false };
 				if (cause instanceof ApiError && cause.status === 403) return { items: [], restricted: true };
 				throw cause;
 			}
@@ -340,7 +264,6 @@ export function NodesSettingsSection({
 
 	const resolvedAdminSpki = identityProp?.spki ?? client?.identitySpki() ?? localIdentity?.spki;
 	const resolvedAdminSpkiBytes = identityProp?.spkiBytes ?? client?.identitySpkiBytes() ?? localIdentity?.spkiBytes;
-	const resolvedAdminFingerprint = identityProp?.fingerprint ?? client?.identityFingerprint() ?? localIdentity?.fingerprint;
 	const serverUrl = api.origin || (typeof window !== "undefined" ? window.location.origin : "https://pika.local");
 
 	const dialogs = (
@@ -349,23 +272,8 @@ export function NodesSettingsSection({
 				<AddNodeModal
 					{...(resolvedAdminSpki ? { adminSpki: resolvedAdminSpki } : {})}
 					{...(resolvedAdminSpkiBytes ? { adminSpkiBytes: resolvedAdminSpkiBytes } : {})}
-					{...(resolvedAdminFingerprint ? { adminFingerprint: resolvedAdminFingerprint } : {})}
 					serverUrl={serverUrl}
 					onClose={() => setAddNodeOpen(false)}
-				/>
-			)}
-			{adoptNode && (
-				<AdoptDeviceDialog
-					node={adoptNode}
-					onDone={(result) => {
-						setAdoptNode(null);
-						notify(
-							"green",
-							`Adopted legacy device ${result.legacyDeviceId} on ${adoptNode.name} (${result.reboundSessions} sessions, ${result.reboundScopes} memory scopes rebound).`,
-						);
-						void queryClient.invalidateQueries({ queryKey: NODES_QUERY_KEY });
-					}}
-					onCancel={() => setAdoptNode(null)}
 				/>
 			)}
 			{diagnosticsNode && client && (
@@ -512,11 +420,6 @@ export function NodesSettingsSection({
 							</span>
 						)}
 					</div>
-					{activeNode.legacyDeviceIds.length > 0 && (
-						<div className="mt-1 text-[11px] text-subtle" data-adopted-devices={activeNode.legacyDeviceIds.join(",")}>
-							Adopted legacy devices: {activeNode.legacyDeviceIds.join(", ")}
-						</div>
-					)}
 				</div>
 
 				{notice && <DismissibleNotice tone={notice.tone} text={notice.text} onDismiss={() => setNotice(null)} className="mt-4" />}
@@ -605,33 +508,25 @@ export function NodesSettingsSection({
 								</SettingsDisclosure>
 							</div>
 
-							<SettingRow
-								stackOnMobile
-								title="Tools"
-								description="Channel diagnostics, clone a repository onto this node, or adopt a legacy device ID."
-								right={
-									<div className="flex shrink-0 flex-wrap items-center gap-1.5">
-										{activeConnected && (
-											<>
-												<Button type="button" variant="outline" onClick={() => setDiagnosticsNode(activeNode)} data-diagnostics-node={activeNode.id}>
-													<Icon name="pulse" size={13} />
-													<span>Diagnostics</span>
-												</Button>
-												<Button type="button" variant="outline" onClick={() => setCloneNode(activeNode)} data-clone-node={activeNode.id}>
-													<Icon name="branch" size={13} />
-													<span>Clone</span>
-												</Button>
-											</>
-										)}
-										{!restricted && (
-											<Button type="button" variant="outline" onClick={() => setAdoptNode(activeNode)} data-adopt-device-btn={activeNode.id}>
-												<Icon name="link" size={13} />
-												<span>Adopt</span>
+							{activeConnected && (
+								<SettingRow
+									stackOnMobile
+									title="Tools"
+									description="Channel diagnostics or clone a repository onto this node."
+									right={
+										<div className="flex shrink-0 flex-wrap items-center gap-1.5">
+											<Button type="button" variant="outline" onClick={() => setDiagnosticsNode(activeNode)} data-diagnostics-node={activeNode.id}>
+												<Icon name="pulse" size={13} />
+												<span>Diagnostics</span>
 											</Button>
-										)}
-									</div>
-								}
-							/>
+											<Button type="button" variant="outline" onClick={() => setCloneNode(activeNode)} data-clone-node={activeNode.id}>
+												<Icon name="branch" size={13} />
+												<span>Clone</span>
+											</Button>
+										</div>
+									}
+								/>
+							)}
 						</div>
 					</div>
 

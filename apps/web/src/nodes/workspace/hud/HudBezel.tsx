@@ -17,7 +17,7 @@ export const HUD_STRIP_HOVER_OPEN_DELAY_MS = 90;
 export const HUD_STRIP_UPWARD_GRACE_MS = 280;
 export const HUD_STRIP_LEAVE_CLOSE_DELAY_MS = 160;
 
-export interface HudBezelProps {
+export interface ContextTelemetryTriggerProps {
 	telemetry?: AgentTelemetrySnapshot;
 	contextUsage?: HarnessContextUsage;
 	streamTarget?: AgentStreamTarget | null;
@@ -32,15 +32,7 @@ export interface HudBezelProps {
 	onActivePopoverChange?: (next: HudStripPopover) => void;
 	suppressHover?: boolean;
 	onSelectHotspot?: (callId: string) => void;
-	open?: boolean;
-	onOpenChange?: (open: boolean) => void;
-	waterfallOpen?: boolean;
-	onToggleWaterfall?: () => void;
-	toolStatsOpen?: boolean;
-	onToggleToolStats?: () => void;
 }
-
-export type ContextTelemetryTriggerProps = HudBezelProps;
 
 const HUD_TRIGGER_BASE =
 	"inline-flex h-[22px] shrink-0 items-center rounded-[5px] px-1.5 transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
@@ -144,12 +136,6 @@ export function ContextTelemetryTrigger({
 	onActivePopoverChange,
 	suppressHover = false,
 	onSelectHotspot,
-	open: legacyOpen,
-	onOpenChange: legacyOnOpenChange,
-	waterfallOpen: legacyWaterfallOpen,
-	onToggleWaterfall: legacyOnToggleWaterfall,
-	toolStatsOpen: legacyToolStatsOpen,
-	onToggleToolStats: legacyOnToggleToolStats,
 }: ContextTelemetryTriggerProps) {
 	const stream = useOptionalTargetAgentStream(true, streamTarget);
 	const telemetry = stream?.telemetry ?? propTelemetry;
@@ -157,19 +143,7 @@ export function ContextTelemetryTrigger({
 
 	const [localActive, setLocalActive] = useState<HudStripPopover>(null);
 	const isControlledUnified = controlledActivePopover !== undefined;
-	const activePanel: HudStripPopover = isControlledUnified
-		? controlledActivePopover
-		: legacyWaterfallOpen
-			? "waterfall"
-			: legacyToolStatsOpen
-				? "tools"
-				: legacyOpen !== undefined
-					? legacyOpen
-						? localActive === "tokens" || localActive === "cost"
-							? localActive
-							: "context"
-						: null
-					: localActive;
+	const activePanel: HudStripPopover = isControlledUnified ? controlledActivePopover : localActive;
 
 	const pinnedRef = useRef(false);
 	const hoverTimers = useHoverTimers();
@@ -190,13 +164,8 @@ export function ContextTelemetryTrigger({
 				return;
 			}
 			setLocalActive(next);
-			const wantWf = next === "waterfall";
-			const wantTools = next === "tools";
-			if (wantWf !== Boolean(legacyWaterfallOpen)) legacyOnToggleWaterfall?.();
-			if (wantTools !== Boolean(legacyToolStatsOpen)) legacyOnToggleToolStats?.();
-			legacyOnOpenChange?.(next === "context" || next === "tokens" || next === "cost");
 		},
-		[isControlledUnified, legacyOnOpenChange, legacyOnToggleToolStats, legacyOnToggleWaterfall, legacyToolStatsOpen, legacyWaterfallOpen, onActivePopoverChange],
+		[isControlledUnified, onActivePopoverChange],
 	);
 
 	const closePopover = useCallback(() => {
@@ -295,36 +264,21 @@ export function ContextTelemetryTrigger({
 	const contextMap = useMemo(() => {
 		const cb = telemetry?.contextBreakdown;
 		if (cb && cb.window > 0) {
-			const hasSemantic =
-				cb.systemPrompt !== undefined ||
-				cb.toolDefinitions !== undefined ||
-				cb.userMessages !== undefined ||
-				cb.assistantText !== undefined ||
-				cb.toolCalls !== undefined ||
-				cb.toolResults !== undefined;
-			const allRows = hasSemantic
-				? [
-						{ key: "systemPrompt", label: "System prompt", val: cb.systemPrompt ?? 0, color: "var(--color-subtle)", opacity: 0.7 },
-						{ key: "toolDefinitions", label: "Tool definitions", val: cb.toolDefinitions ?? 0, color: "var(--color-yellow)", opacity: 0.95 },
-						{ key: "userMessages", label: "User", val: cb.userMessages ?? 0, color: "var(--color-blue)", opacity: 1 },
-						{ key: "assistantText", label: "Assistant", val: cb.assistantText ?? 0, color: "var(--color-ink)", opacity: 1 },
-						{ key: "toolCalls", label: "Tool calls", val: cb.toolCalls ?? 0, color: "var(--color-hud-agent)", opacity: 0.95 },
-						{ key: "toolResults", label: "Tool results", val: cb.toolResults ?? 0, color: "var(--color-green)", opacity: 0.95 },
-						{ key: "thinking", label: "Thinking", val: cb.thinking, color: "var(--color-hud-think)", opacity: 1 },
-					]
-				: [
-						{ key: "system", label: "System", val: cb.system, color: "var(--color-subtle)", opacity: 0.65 },
-						{ key: "cacheRead", label: "Cached Read", val: cb.cacheRead, color: "var(--color-green)", opacity: 0.9 },
-						{ key: "input", label: "Input", val: cb.input, color: "var(--color-blue)", opacity: 1 },
-						{ key: "thinking", label: "Thinking", val: cb.thinking, color: "var(--color-hud-think)", opacity: 1 },
-						{ key: "output", label: "Output", val: cb.output, color: "var(--color-ink)", opacity: 1 },
-					];
+			const allRows = [
+				{ key: "systemPrompt", label: "System prompt", val: cb.systemPrompt ?? 0, color: "var(--color-subtle)", opacity: 0.7 },
+				{ key: "toolDefinitions", label: "Tool definitions", val: cb.toolDefinitions ?? 0, color: "var(--color-yellow)", opacity: 0.95 },
+				{ key: "userMessages", label: "User", val: cb.userMessages ?? 0, color: "var(--color-blue)", opacity: 1 },
+				{ key: "assistantText", label: "Assistant", val: cb.assistantText ?? 0, color: "var(--color-ink)", opacity: 1 },
+				{ key: "toolCalls", label: "Tool calls", val: cb.toolCalls ?? 0, color: "var(--color-hud-agent)", opacity: 0.95 },
+				{ key: "toolResults", label: "Tool results", val: cb.toolResults ?? 0, color: "var(--color-green)", opacity: 0.95 },
+				{ key: "thinking", label: "Thinking", val: cb.thinking, color: "var(--color-hud-think)", opacity: 1 },
+			];
 			const used = allRows.reduce((sum, r) => sum + r.val, 0);
-			const rows = hasSemantic ? allRows.filter((r) => r.val > 0) : allRows;
+			const rows = allRows.filter((r) => r.val > 0);
 			const denom = Math.max(cb.window, used);
 			return {
 				hasData: true,
-				mode: hasSemantic ? ("semantic" as const) : ("legacy" as const),
+				mode: "semantic" as const,
 				pct: Math.max(0, Math.min(100, Math.round((used / cb.window) * 100))),
 				used,
 				window: cb.window,
@@ -339,18 +293,18 @@ export function ContextTelemetryTrigger({
 			const window = Math.max(1, contextUsage.contextWindow);
 			return {
 				hasData: true,
-				mode: "legacy" as const,
+				mode: "summary" as const,
 				pct,
 				used,
 				window,
 				remaining: Math.max(0, window - used),
-				rows: [{ key: "legacy", label: "Active Context", val: used, color: "var(--color-blue)", opacity: 0.85 }],
-				segments: pct > 0 ? [{ key: "legacy", width: pct, color: "var(--color-blue)", opacity: 0.85 }] : [],
+				rows: [{ key: "active", label: "Active Context", val: used, color: "var(--color-blue)", opacity: 0.85 }],
+				segments: pct > 0 ? [{ key: "active", width: pct, color: "var(--color-blue)", opacity: 0.85 }] : [],
 			};
 		}
 		return {
 			hasData: false,
-			mode: "legacy" as const,
+			mode: "summary" as const,
 			pct: 0,
 			used: 0,
 			window: 0,
@@ -739,5 +693,3 @@ export function ContextTelemetryTrigger({
 		</div>
 	);
 }
-
-export const HudBezel = ContextTelemetryTrigger;

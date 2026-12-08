@@ -4,7 +4,6 @@ import type { SessionLink, SessionTree } from "../src/lib/types";
 import { iso, summary } from "./support/fixtures";
 import { firstRender, mockLayout, renderApp, scrollMain } from "./support/render";
 import { createFakeServer, type FakeSession } from "./support/server";
-import { ticketFamily } from "./support/tickets";
 import { jsonResponse } from "./support/workspace";
 
 const session = (id: string, extra: Parameters<typeof summary>[1] = {}): FakeSession => ({ detail: summary(id, extra), turns: [], entries: [] });
@@ -125,12 +124,6 @@ describe("session list", () => {
 		fireEvent.click(within(tree).getByRole("button", { name: "Show 3 more" }));
 		expect([familyRows(tree).length, tree.querySelector("[data-family-more]")]).toEqual([15, null]);
 	});
-	it("says so when the server cannot list a family", async () => {
-		renderList(sessions, "/?children=1", { tree: false });
-		await screen.findByText("Refactor auth");
-		expect((await screen.findByText(/does not list subagents by family yet/)).closest("[data-family-missing]")).toBeTruthy();
-		expect(document.querySelector("[data-family-node]")).toBeNull();
-	});
 	it("offers to try again when a family fails to load", async () => {
 		const server = createFakeServer({ sessions });
 		let failures = 1;
@@ -217,13 +210,6 @@ describe("session list", () => {
 		const browse = screen.getByRole("navigation", { name: "Browse" });
 		expect([within(browse).getByRole("link", { name: otherLabel }).getAttribute("href"), within(browse).getByRole("link", { name: "mini" }).getAttribute("href")]).toEqual([`/?device=${OTHER_ID}`, "/?device=mini"]);
 	});
-	it("filters an older link's routed model by its bare name", async () => {
-		const server = renderList(sessions, `/?model=${encodeURIComponent("codex/gpt-5@400k")}`);
-		expect(await screen.findByText("Refactor auth")).toBeTruthy();
-		expect(server.calls).toContain("/api/v1/sessions?model=gpt-5&root=true&limit=50");
-		fireEvent.click(btn("Model: gpt-5"));
-		expect((await screen.findByRole("menuitemradio", { name: /gpt-5$/ })).getAttribute("aria-checked")).toBe("true");
-	});
 	it("shows a device filter's id until the facets name it", async () => {
 		renderList(sessions, "/?device=gone-device");
 		expect(await screen.findByRole("button", { name: "Device: gone-device" })).toBeTruthy();
@@ -255,19 +241,5 @@ describe("session list", () => {
 		scrollMain(48 * 72);
 		await waitFor(() => expect(server.calls).toContain("/api/v1/sessions?root=true&cursor=50&limit=50"));
 		expect(document.querySelectorAll("[data-session-row]").length).toBeLessThan(100);
-	});
-});
-
-describe("superagent tickets in the session list", () => {
-	it("badges the nested cards of ticket children with #N", async () => {
-		renderList(ticketFamily(), "/?children=1");
-		const tree = await family("main");
-		await waitFor(() => expect(familyIds(tree)).toEqual(expect.arrayContaining(["tk1", "tk2", "tk3"])), firstRender);
-		for (const id of [1, 2, 3]) {
-			const badge = familyRow(`tk${id}`).querySelector<HTMLElement>("[data-ticket-badge]")!;
-			expect(badge.textContent).toBe(`#${id}`);
-			expect(badge.getAttribute("title")).toContain(`pi/${id}-`);
-		}
-		expect(within(familyRow("tk3")).getByText("Bump deps")).toBeTruthy();
 	});
 });

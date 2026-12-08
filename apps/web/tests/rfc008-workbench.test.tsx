@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isManagedRoom, isProjectRoomVisible } from "../src/components/messenger/helpers";
 import { ApiError } from "../src/lib/api";
 import type { RelayRoom } from "../src/lib/types";
-import { isConversationAgent, nodeSupportsConversation } from "../src/nodes/client";
+import { isConversationAgent } from "../src/nodes/client";
 import { DEFAULT_CONVERSATION_TOOLS, type AgentInfo, type ClientRole, type NodeMessage, type StopTaskTarget } from "../src/nodes/contract";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
 import { ConversationCanvas, ConversationsSidebar, conversationKey, listConversations } from "../src/nodes/workspace/ConversationsView";
@@ -250,20 +250,9 @@ describe("RFC-008 Chatrooms Relay v2 grouping & managed room guards", () => {
 });
 
 describe("RFC-008 Alma / Cherry Studio Conversations domain", () => {
-	it("gates + New Conversation strictly on welcome.capabilities.includes('conversation') and shows legacy upgrade notice", () => {
-		const legacyNode = makeNodeView("old-box", [], { capabilities: ["agent", "checkouts"] });
-		expect(nodeSupportsConversation(legacyNode)).toBe(false);
-		const { container } = render(<ConversationsSidebar nodes={[legacyNode]} onSelect={noop} onNewConversation={noop} />);
-		expect(container.querySelector<HTMLButtonElement>("[data-new-conversation]")!.disabled).toBe(true);
-		const notice = q("[data-conversation-capability-notice]", container)!;
-		expect(notice.textContent).toContain("old-box");
-		expect(notice.textContent).toContain("pika-node");
-	});
-
 	it("renders zero code/git/worktree/Major-Mode chrome, spawns via conversation.spawn, and reads/toggles live conversationTools", async () => {
 		const convAgent = apiAgent("conv-42", { kind: "conversation", name: "Architecture Notes", pinned: true, conversationTools: { browser: false, mcp: true, memory: true, web: false } });
 		const capableNode = makeNodeView("mac", [convAgent], { capabilities: ["agent", "conversation"] });
-		expect(nodeSupportsConversation(capableNode)).toBe(true);
 		expect(isConversationAgent(convAgent)).toBe(true);
 		expect(listConversations([capableNode])).toHaveLength(1);
 
@@ -341,31 +330,47 @@ describe("RFC-008 Alma / Cherry Studio Conversations domain", () => {
 	});
 });
 
-describe("RFC-008 Read-Only Descendant Inspector & Typed Stop Controls", () => {
-	it("opens strictly read-only inspector (zero composer) for nested Subagents, Herder runs/steps, and Council deliberations/advisors with exact Stop scopes", async () => {
+describe("RFC-008 Orchestration Inspector & Typed Stop Controls", () => {
+	it("opens inspector for nested Workers, Herder runs/steps, and Council deliberations/advisors with exact Stop scopes", async () => {
 		const thread = makeThread({
 			agentId: "root-1",
 			runState: "running",
-			subagentsTelemetry: {
-				agents: [
-					{ subagentId: "sub-parent", name: "Explore auth", status: "running", agentType: "explore" },
-					{ subagentId: "sub-grandchild", parentSubagentId: "sub-parent", name: "Inspect tokens", status: "running", agentType: "explore", output: "Checking JWT validation" },
+			orchestrationState: {
+				version: 1,
+				sessionId: "sess-root-1",
+				updatedAt: 1,
+				swarmActive: false,
+				board: { version: 1, sessionId: "sess-root-1", updatedAt: 1, cards: [] },
+				workers: [
+					{ id: "sub-parent", kind: "agent", role: "explore", description: "Explore auth", status: "running" },
+					{ id: "sub-grandchild", kind: "agent", parentId: "sub-parent", role: "explore", description: "Inspect tokens", status: "running", output: "Checking JWT validation" },
+				],
+				herderRuns: [
+					{
+						runId: "run-42",
+						title: "Migrate OAuth",
+						status: "launching",
+						running: true,
+						launchActive: true,
+						completedSteps: 1,
+						totalSteps: 2,
+						steps: [
+							{ stepId: "step-1", label: "Plan schema", status: "done", running: false, role: "planner" },
+							{ stepId: "step-2", label: "Implement routes", status: "running", running: true, role: "worker" },
+						],
+					},
+				],
+				councils: [
+					{
+						councilId: "council-7",
+						title: "Storage Engine Tradeoffs",
+						status: "running",
+						running: true,
+						phase: "deliberation",
+						advisors: [{ advisorId: "adv-1", label: "Systems Advisor", status: "running", running: true, role: "systems" }],
+					},
 				],
 			},
-			herderRuns: {
-				"run-42": {
-					title: "Migrate OAuth",
-					status: "launching",
-					launchActive: true,
-					completedSteps: 1,
-					totalSteps: 2,
-					steps: [
-						{ stepId: "step-1", label: "Plan schema", status: "done", role: "planner" },
-						{ stepId: "step-2", label: "Implement routes", status: "running", role: "worker" },
-					],
-				},
-			},
-			councils: { "council-7": { title: "Storage Engine Tradeoffs", status: "running", phase: "deliberation", advisors: [{ advisorId: "adv-1", name: "Systems Advisor", status: "running", role: "systems" }] } },
 		});
 		const stopCalls: Array<{ agentId: string; target: StopTaskTarget }> = [];
 		const onStopTask = vi.fn(async (agentId: string, target: StopTaskTarget) => {
@@ -376,7 +381,7 @@ describe("RFC-008 Read-Only Descendant Inspector & Typed Stop Controls", () => {
 			<AgentThreadView node="mac" nodeName="mac" home={DEFAULT_HOME} agent={apiAgent("root-1", { runState: "running" })} thread={thread} connected highlightsOpen onAttach={noop} onDetach={noop} onCommand={asyncNoop} onRespond={asyncNoop} onStop={asyncNoop} onStopTask={onStopTask} />,
 		);
 
-		const expectReadOnly = (kind: string) => {
+		const expectInspector = (kind: string) => {
 			const el = q("[data-descendant-inspector]", container)!;
 			expect(el.getAttribute("data-descendant-kind")).toBe(kind);
 			expect(q("textarea", el)).toBeNull();
@@ -385,23 +390,23 @@ describe("RFC-008 Read-Only Descendant Inspector & Typed Stop Controls", () => {
 
 		const grandchildRow = q("[data-highlights-subagent='sub-grandchild']", container)!;
 		expect(grandchildRow.getAttribute("data-subagent-depth")).toBe("1");
-		fireEvent.click(within(grandchildRow).getByRole("button"));
-		const subInspector = expectReadOnly("subagent");
-		expect(subInspector.getAttribute("data-descendant-readonly")).toBe("true");
+		fireEvent.click(within(grandchildRow).getByRole("button", { name: /^Inspect tokens/ }));
+		const subInspector = expectInspector("worker");
 		expect(q("[data-composer-textarea]", subInspector)).toBeNull();
-		expect(q("[data-subtree-cancel-label]", subInspector)?.textContent).toContain("nested child subagents");
-		fireEvent.click(q("[data-stop-task='subagent']", subInspector)!);
-		await waitFor(() => expect(stopCalls).toContainEqual({ agentId: "root-1", target: { kind: "subagent", subagentId: "sub-grandchild" } }));
+		expect(q("[data-subtree-cancel-label]", subInspector)?.textContent).toContain("nested child");
+		fireEvent.click(q("[data-stop-task='worker']", subInspector)!);
+		await waitFor(() => expect(stopCalls).toContainEqual({ agentId: "root-1", target: { kind: "worker", workerId: "sub-grandchild" } }));
 
 		const stepRow = q("[data-highlights-herder-step='step-2']", container)!;
 		expect(q("[data-stop-task]", stepRow)).toBeNull();
 		fireEvent.click(within(stepRow).getByRole("button"));
-		const stepInspector = expectReadOnly("herder_step");
+		const stepInspector = expectInspector("herder_step");
+		expect(stepInspector.getAttribute("data-descendant-readonly")).toBe("true");
 		expect(q("[data-stop-task]", stepInspector)).toBeNull();
 		expect(q("[data-herder-step-readonly-note]", stepInspector)).not.toBeNull();
 
 		fireEvent.click(within(q("[data-highlights-herder='run-42']", container)!).getByRole("button", { name: /^Migrate OAuth/ }));
-		const runInspector = expectReadOnly("herder_run");
+		const runInspector = expectInspector("herder_run");
 		for (const kind of ["herder_launch", "herder_run"] as const) {
 			fireEvent.click(q(`[data-stop-task='${kind}']`, runInspector)!);
 			await waitFor(() => expect(stopCalls).toContainEqual({ agentId: "root-1", target: { kind, runId: "run-42" } }));
@@ -410,7 +415,7 @@ describe("RFC-008 Read-Only Descendant Inspector & Typed Stop Controls", () => {
 		const advisorRow = q("[data-highlights-council-advisor='adv-1']", container)!;
 		expect(q("[data-stop-task]", advisorRow)).toBeNull();
 		fireEvent.click(within(advisorRow).getByRole("button"));
-		expect(q("[data-stop-task]", expectReadOnly("council_advisor"))).toBeNull();
+		expect(q("[data-stop-task]", expectInspector("council_advisor"))).toBeNull();
 
 		fireEvent.click(q("[data-highlights-stop-council='council-7']", container)!);
 		await waitFor(() => expect(stopCalls).toContainEqual({ agentId: "root-1", target: { kind: "council", councilId: "council-7" } }));
@@ -421,7 +426,7 @@ describe("RFC-008 Read-Only Descendant Inspector & Typed Stop Controls", () => {
 describe("RFC-008 NodesClient wire helpers (conversation.spawn, conversation.updateTools, agent.stopTask)", () => {
 	afterEach(() => vi.unstubAllGlobals());
 
-	it("checks welcome.capabilities for 'conversation' and sends conversation.spawn, conversation.updateTools, and agent.stopTask over E2E channel", async () => {
+	it("sends conversation.spawn, conversation.updateTools, and agent.stopTask over E2E channel", async () => {
 		vi.stubGlobal("crypto", nodeCrypto);
 		const { client, rpcCalls } = await connectFakeClient({
 			nodeId: "mac",
@@ -435,12 +440,11 @@ describe("RFC-008 NodesClient wire helpers (conversation.spawn, conversation.upd
 			},
 		});
 
-		expect(client.supportsConversation("mac")).toBe(true);
 		const spawned = await client.spawnConversation("mac", { conversationTools: { browser: false, mcp: true, memory: true, web: true } });
 		expect(spawned.kind).toBe("conversation");
 		expect(spawned.conversationTools).toEqual({ browser: false, mcp: true, memory: true, web: true });
 		expect((await client.updateConversationTools("mac", "conv-rpc-1", { browser: true, mcp: true, memory: true, web: true })).conversationTools?.browser).toBe(true);
-		expect(await client.stopAgentTask("mac", "ag-root", { kind: "subagent", subagentId: "sub-9" })).toEqual({ stopped: true, scope: "subagent", abortedIds: ["sub-9"] });
+		expect(await client.stopAgentTask("mac", "ag-root", { kind: "worker", workerId: "sub-9" })).toEqual({ stopped: true, scope: "worker", abortedIds: ["sub-9"] });
 		expect(rpcCalls.map((m) => m.type)).toEqual(expect.arrayContaining(["conversation.spawn", "conversation.updateTools", "agent.stopTask"]));
 		client.dispose();
 	});
@@ -502,26 +506,23 @@ describe("RFC-008 live workspace sync, multi-node draft providers, and Conversat
 		expect(collectLiveWorkspaceIds([makeNodeView("n1", [apiAgent("ag-1", { workspaceId: "ws-2" }), apiAgent("conv-1", { kind: "conversation" })])])).toEqual(new Map([["n1\nag-1", "ws-2"]]));
 	});
 
-	it("targets the selected capable node's providers, clientRole, and ModelsPanel in multi-node Draft Conversations", async () => {
+	it("targets the selected node's providers, clientRole, and ModelsPanel in multi-node Draft Conversations", async () => {
 		const nodes = [
-			makeNodeView("node-legacy", [], { capabilities: ["terminal", "agent"], name: "Legacy Mac" }),
 			makeNodeView("node-a", [], { capabilities: ["terminal", "agent", "conversation"], name: "Studio A" }),
 			makeNodeView("node-b", [], { capabilities: ["terminal", "agent", "conversation"], name: "Studio B" }),
 		];
 		const prov = (providerId: string, name: string, modelId: string, modelName: string, reasoning = true): HarnessModelProvider[] => [{ providerId, name, configured: true, models: [{ id: modelId, name: modelName, reasoning }] }];
 		const providersByNode = new Map<string, readonly HarnessModelProvider[]>([
-			["node-legacy", prov("legacy-prov", "Legacy Provider", "legacy-1", "Legacy Model", false)],
 			["node-a", prov("prov-a", "Provider A", "model-a1", "Alpha Model")],
 			["node-b", prov("prov-b", "Provider B", "model-b1", "Beta Model")],
 		]);
-		const roles: Record<string, ClientRole> = { "node-legacy": "admin", "node-a": "member", "node-b": "admin" };
+		const roles: Record<string, ClientRole> = { "node-a": "member", "node-b": "admin" };
 		const onConnectProvider = vi.fn();
 		render(<ConversationCanvas {...canvasBase} nodes={nodes} providersByNode={providersByNode} clientRoleOf={(nodeId) => roles[nodeId]} onConnectProvider={onConnectProvider} />);
 
 		expect(q("[data-conversation-canvas]")?.getAttribute("data-conversation-node-id")).toBe("node-a");
 		fireEvent.click(q("[data-model-picker-trigger]")!);
 		await waitFor(() => expect(q("[data-model-picker-list]")?.textContent).toContain("Alpha Model"));
-		expect(q("[data-model-picker-list]")?.textContent).not.toContain("Legacy Model");
 		expect(q("[data-model-connect-provider]")).toBeNull();
 		fireEvent.click(q("[data-model-picker-trigger]")!);
 

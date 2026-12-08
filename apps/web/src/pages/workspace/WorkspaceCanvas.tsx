@@ -136,7 +136,6 @@ export interface WorkspaceMainCanvasProps {
 	selectMajorMode: (mode: MajorMode) => void;
 	agentCtrl: ReturnType<typeof useAgentWorkspaceActions>;
 	botsCtrl: BotsWorkspaceController;
-	botsFeatureEnabled: boolean;
 	sidebarShown: boolean;
 	darwinDesktop: boolean;
 	surfaces: ReturnType<typeof useSurfaceModes>;
@@ -195,7 +194,6 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		selectMajorMode,
 		agentCtrl,
 		botsCtrl,
-		botsFeatureEnabled,
 		sidebarShown,
 		darwinDesktop,
 		surfaces,
@@ -267,7 +265,6 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 					bots={botsCtrl.bots}
 					detail={botsCtrl.detail}
 					nodes={snapshot.nodes}
-					botsFeatureEnabled={botsFeatureEnabled}
 					loading={botsCtrl.loadingList || botsCtrl.loadingDetail}
 					error={botsCtrl.error}
 					onDismissError={botsCtrl.clearError}
@@ -282,7 +279,6 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 					resolveCommands={(targetNodeId, agentId) =>
 						client?.resolveCommands(targetNodeId, agentId, "bot") ?? resolveSlashCommands("bot")
 					}
-					supportsAtomicConfigOf={(targetNodeId) => Boolean(client?.hasCapability(targetNodeId, "agent.atomic_config"))}
 					storeOwnedOptimistic={Boolean(client)}
 					onConnectProvider={onConnectProvider}
 					onCreateBot={botsCtrl.handleCreateBot}
@@ -488,7 +484,6 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 								learnedCommands={client?.learnedCommands(ready.info.id, "agent") ?? ready.learnedCommands?.agent}
 								agentConnected={Boolean(client?.channel(ready.info.id))}
 								storeOwnedOptimistic={Boolean(client)}
-								supportsAtomicConfig={Boolean(client?.hasCapability(ready.info.id, "agent.atomic_config"))}
 								{...(agentActions ? { agentActions } : {})}
 								editors={editors}
 								editorSnapshot={editorSnapshot}
@@ -640,7 +635,6 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 										? { mutationMeta: ready.agentMutationMeta.get(boundAgentInfo.agentId) }
 										: {})}
 									storeOwnedOptimistic={Boolean(client)}
-									supportsAtomicConfig={Boolean(client?.hasCapability(ready.info.id, "agent.atomic_config"))}
 									surfaceChips={surfaces.activeSurfaceChips}
 									onDismissSurfaceChip={surfaces.dismissSurfaceChip}
 									onConnectProvider={(providerId) => onConnectProvider(ready.info.id, providerId)}

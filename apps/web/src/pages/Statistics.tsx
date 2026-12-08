@@ -596,15 +596,14 @@ export function StatisticsPage() {
 		// A new range or scope keeps the current numbers, dimmed, until its own arrive, so the controls never vanish.
 		placeholderData: keepPreviousData,
 	});
-	// The same range split for the chart's layers, only when asked for; an older server without it leaves the bars whole.
+	// The same range split for the chart's layers, only when asked for.
 	const usage = useQuery({
 		queryKey: ["usage", api.publicView, days, exclude, split],
 		queryFn: () => api.usage({ days: days === "all" ? "all" : Number(days), by: split === "total" ? undefined : split, excludeUnpublished: exclude }),
 		enabled: view === "usage" && split !== "total",
 		refetchInterval: 60_000,
 	});
-	// Every model in first-use order, so each keeps its colour in every range and scope (`modelOrder`). Only a new model
-	// changes it, so it is fetched rarely; without it (an older server) layers take colours in name order.
+	// Every model in first-use order, so each keeps its colour in every range and scope (`modelOrder`).
 	const order = useQuery({
 		queryKey: ["model-order", api.publicView],
 		queryFn: () => api.usage({ days: "all", by: "model", interval: "month", excludeUnpublished: false }),

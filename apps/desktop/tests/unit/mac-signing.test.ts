@@ -938,7 +938,7 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 		]);
 	});
 
-	it("defers com.pika.node LaunchAgent restart when active runs exist or live older node omits activeRuns unless forceRestartNode is true", async () => {
+	it("defers com.pika.node LaunchAgent restart when active runs exist or idle cannot be confirmed unless forceRestartNode is true", async () => {
 		await withTempDirAsync("pika-install-active-runs-", async (dir) => {
 			const homeDir = join(dir, "home");
 			const nodeHome = join(homeDir, ".pika-node");
@@ -948,15 +948,26 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 			mkdirSync(dirname(statePath), { recursive: true });
 			writeFileSync(plistPath, "<plist></plist>");
 
-			const cases: Array<{ state?: Record<string, unknown>; probe: { reachable: boolean; activeRuns?: number }; force?: boolean; expected: Record<string, unknown>; kicked: boolean }> = [
-				{ state: { version: "0.1.0", buildNumber: 1, pid: 42424, activeRuns: 2 }, probe: { reachable: false }, expected: { restarted: false, reason: "active-runs", activeRuns: 2, deferred: true, serviceTarget: "gui/501/com.pika.node" }, kicked: false },
-				{ state: { version: "0.0.9", pid: 42424 }, probe: { reachable: false }, expected: { restarted: false, reason: "active-runs-unknown", deferred: true, serviceTarget: "gui/501/com.pika.node" }, kicked: false },
+			const cases: Array<{
+				state?: string | Record<string, unknown>;
+				probe: { reachable: boolean; activeRuns?: number };
+				force?: boolean;
+				expected: Record<string, unknown>;
+				expectedLog?: RegExp;
+				kicked: boolean;
+			}> = [
+				{ state: { version: "0.3.0", buildNumber: 3, pid: 42424, activeRuns: 2 }, probe: { reachable: false }, expected: { restarted: false, reason: "active-runs", activeRuns: 2, deferred: true, serviceTarget: "gui/501/com.pika.node" }, expectedLog: /2 active agent run/, kicked: false },
+				{ state: { version: "0.3.0", buildNumber: 3, pid: 99999, activeRuns: 0 }, probe: { reachable: false }, expected: { restarted: false, reason: "unconfirmed-idle", deferred: true, serviceTarget: "gui/501/com.pika.node" }, expectedLog: /could not confirm daemon is idle/, kicked: false },
+				{ state: "{corrupt", probe: { reachable: false }, expected: { restarted: false, reason: "unconfirmed-idle", deferred: true, serviceTarget: "gui/501/com.pika.node" }, expectedLog: /could not confirm daemon is idle/, kicked: false },
+				{ probe: { reachable: true }, expected: { restarted: false, reason: "unconfirmed-idle", deferred: true, serviceTarget: "gui/501/com.pika.node" }, expectedLog: /could not confirm daemon is idle/, kicked: false },
+				{ probe: { reachable: true, activeRuns: 1 }, expected: { restarted: false, reason: "active-runs", activeRuns: 1, deferred: true, serviceTarget: "gui/501/com.pika.node" }, expectedLog: /1 active agent run/, kicked: false },
 				{ probe: { reachable: true, activeRuns: 0 }, expected: { restarted: true, serviceTarget: "gui/501/com.pika.node" }, kicked: true },
 				{ probe: { reachable: true, activeRuns: 2 }, force: true, expected: { restarted: true, serviceTarget: "gui/501/com.pika.node" }, kicked: true },
 			];
 			for (const c of cases) {
-				if (c.state) writeFileSync(statePath, JSON.stringify(c.state));
+				if (c.state !== undefined) writeFileSync(statePath, typeof c.state === "string" ? c.state : JSON.stringify(c.state));
 				const calls: Array<[string, string[]]> = [];
+				const logs: string[] = [];
 				const res = await installMac.restartLocalNodeLaunchAgent({
 					homeDir,
 					nodeHome,
@@ -964,10 +975,11 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 					forceRestartNode: c.force ?? false,
 					isPidAlive: (pid: number) => pid === 42424,
 					probeSocket: async () => c.probe,
-					execFn: (file: string, args: string[]) => (calls.push([file, args]), ""),
-					log: () => {},
+					execFn: (file: string, args: string[]) => (calls.push([file, args]), args[0] === "print" ? "state = running\n\tpid = 42424\n" : ""),
+					log: (msg: string) => logs.push(msg),
 				});
 				expect(res).toEqual(c.expected);
+				if (c.expectedLog) expect(logs.join("\n")).toMatch(c.expectedLog);
 				expect(calls).toEqual(
 					c.kicked
 						? [["launchctl", ["print", "gui/501/com.pika.node"]], ["launchctl", ["kickstart", "-k", "gui/501/com.pika.node"]]]
@@ -993,7 +1005,7 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 			);
 
 			const calls: Array<[string, string[]]> = [];
-			// 1. Live PID without confirmed idle -> defer plist write and reload!
+			// 1. Live PID without confirmed idle (unreachable socket & missing state.json) -> fail closed, defer plist write and reload!
 			expect(
 				await installMac.restartLocalNodeLaunchAgent({
 					homeDir,
@@ -1004,7 +1016,7 @@ describe("macOS local installer (scripts/install-mac.mjs)", () => {
 					execFn: (file: string, args: string[]) => (calls.push([file, args]), args[0] === "print" ? "state = running\n\tpid = 88999\n" : ""),
 					log: () => {},
 				}),
-			).toEqual({ restarted: false, reason: "active-runs-unknown", deferred: true, serviceTarget: "gui/501/com.pika.node", plistUpdateDeferred: true });
+			).toEqual({ restarted: false, reason: "unconfirmed-idle", deferred: true, serviceTarget: "gui/501/com.pika.node", plistUpdateDeferred: true });
 			expect(readFileSync(plistPath, "utf8")).toContain(staleCli);
 			expect(calls).toEqual([["launchctl", ["print", "gui/501/com.pika.node"]]]);
 

@@ -3,17 +3,16 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { Icon } from "../components/icons";
 import { useSignOut } from "../components/Layout";
-import { NodesSettingsSection } from "../components/settings/NodesSettingsSection";
-import { BUTTON, Callout, cx, Dialog, EmptyState, ErrorState, Page, PageTitle, SkeletonLines, Switch } from "../components/ui";
+import { Callout, cx, Dialog, EmptyState, ErrorState, SkeletonLines, Switch } from "../components/ui";
 import { Button } from "../components/ui-shadcn/button";
 import { Input } from "../components/ui-shadcn/input";
 import { ToggleGroup, ToggleGroupItem } from "../components/ui-shadcn/toggle-group";
-import { ambiguousProjectCandidates, ApiError, useApi } from "../lib/api";
+import { useApi } from "../lib/api";
 import { useDesktop } from "../lib/desktop";
 import { formatCount, plural } from "../lib/format";
 import { useHealth } from "../lib/relay";
 import { applyThemePreference, readThemePreference, subscribeThemePreference, type ThemePreference } from "../lib/theme";
-import type { AdoptLocalCandidate, PublishingConflict } from "../lib/types";
+import type { AdoptLocalCandidate } from "../lib/types";
 import { useWorkspaceMode } from "../lib/workspaceMode";
 import { ClientSettingsView, type ClientSettingsSection, isClientSettingsSection } from "../nodes/chrome/ClientSettingsView";
 import type { NodesClient, NodeView } from "../nodes/client";
@@ -22,7 +21,6 @@ import type { HarnessModelProvider } from "../nodes/workspace/modelPreferences";
 import { errorMessage, SettingRow, SettingsDisclosure } from "../nodes/workspace/settingsPrimitives";
 
 const PUBLISHING_KEY = ["settings", "publishing"] as const;
-const CONFLICTS_KEY = ["settings", "publishing", "conflicts"] as const;
 const ADOPT_CANDIDATES_KEY = ["projects", "adopt-candidates"] as const;
 const THEME_OPTIONS: readonly { id: ThemePreference; label: string; icon: "sun" | "moon" | "device" }[] = [
 	{ id: "light", label: "Light", icon: "sun" },
@@ -30,16 +28,7 @@ const THEME_OPTIONS: readonly { id: ThemePreference; label: string; icon: "sun" 
 	{ id: "system", label: "System", icon: "device" },
 ];
 
-async function tolerate404<T>(load: () => Promise<T>, fallback: T): Promise<T> {
-	try {
-		return await load();
-	} catch (cause) {
-		if (cause instanceof ApiError && cause.status === 404) return fallback;
-		throw cause;
-	}
-}
-
-export type SettingsTab = "all" | "models" | "nodes" | "appearance" | "publishing";
+export type SettingsTab = "models" | "nodes" | "appearance" | "publishing";
 
 export interface SettingsWorkspaceContext {
 	client?: NodesClient | null;
@@ -56,22 +45,18 @@ export interface SettingsPageProps {
 
 interface DeletingTarget {
 	project: string;
-	projectKey?: string;
+	projectKey: string;
 }
 
 function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTarget; onDone: (text: string) => void; onCancel: () => void }) {
 	const api = useApi();
 	const queryClient = useQueryClient();
-	const [resolvedKey, setResolvedKey] = useState<string | undefined>(target.projectKey);
-	const [ambiguousChoices, setAmbiguousChoices] = useState<string[] | null>(null);
 	const count = useQuery({
-		queryKey: ["deletion", "project", resolvedKey ?? target.project],
-		queryFn: () => (resolvedKey ? api.projectDeletionByKey(resolvedKey) : api.projectDeletion(target.project)),
+		queryKey: ["deletion", "project", target.projectKey],
+		queryFn: () => api.projectDeletionByKey(target.projectKey),
 		gcTime: 0,
 		retry: false,
 	});
-	const previewAmbiguous = useMemo(() => ambiguousProjectCandidates(count.error), [count.error]);
-	const candidates = ambiguousChoices ?? previewAmbiguous;
 	const [typed, setTyped] = useState("");
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | null>(null);
@@ -82,21 +67,15 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 	const crossChildren = count.data?.crossProjectChildren ?? [];
 
 	const confirm = async () => {
-		if (!matches || busy || candidates) return;
+		if (!matches || busy) return;
 		setBusy(true);
 		setError(null);
 		try {
-			const deleted = resolvedKey ? await api.deleteProjectByKey(resolvedKey) : await api.deleteProject(target.project);
+			const deleted = await api.deleteProjectByKey(target.projectKey);
 			void queryClient.invalidateQueries();
 			onDone(`Deleted ${target.project}: ${plural(deleted.deletedSessions, "session")} and ${plural(deleted.deletedHerderRuns, "Herder run")}.`);
 		} catch (cause) {
-			const conflictCandidates = ambiguousProjectCandidates(cause);
-			if (conflictCandidates) {
-				setAmbiguousChoices(conflictCandidates);
-				setError("Multiple projects share this name. Choose the exact project key to delete.");
-			} else {
-				setError(errorMessage(cause));
-			}
+			setError(errorMessage(cause));
 			setBusy(false);
 		}
 	};
@@ -109,46 +88,18 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 					void confirm();
 				}}
 			>
-				{resolvedKey && (
-					<p className="mt-1 font-mono text-[12px] text-subtle" data-deletion-project-key={resolvedKey}>
-						{resolvedKey}
-					</p>
-				)}
+				<p className="mt-1 font-mono text-[12px] text-subtle" data-deletion-project-key={target.projectKey}>
+					{target.projectKey}
+				</p>
 
-				{candidates && candidates.length > 0 ? (
-					<div className="mt-3" data-ambiguous-project-candidates="">
-						<Callout tone="yellow" title={`Multiple projects match “${target.project}”`}>
-							<p className="text-[12px] text-muted">Choose which canonical project to preview and delete:</p>
-							<ul className="mt-2 space-y-1.5">
-								{candidates.map((candidate) => (
-									<li key={candidate}>
-										<button
-											type="button"
-											onClick={() => {
-												setResolvedKey(candidate);
-												setAmbiguousChoices(null);
-												setError(null);
-											}}
-											data-ambiguous-candidate={candidate}
-											className={cx(BUTTON.secondary, "w-full justify-start font-mono text-[12px]")}
-										>
-											{candidate}
-										</button>
-									</li>
-								))}
-							</ul>
-						</Callout>
-					</div>
-				) : (
-					<p className="mt-2 text-[13px] text-muted" data-deletion-count="">
-						{count.isPending
-							? "Counting what it holds…"
-							: count.data
-								? <>This deletes {plural(count.data.deletedSessions, "session")}, with the sessions they started even when those are filed under another project, and {plural(count.data.deletedHerderRuns, "Herder run")}, and makes the project private.</>
-								: "This deletes every session of the project, the sessions they started, and its Herder runs, and makes it private."}{" "}
-						<strong className="font-medium text-ink">It cannot be undone.</strong>
-					</p>
-				)}
+				<p className="mt-2 text-[13px] text-muted" data-deletion-count="">
+					{count.isPending
+						? "Counting what it holds…"
+						: count.data
+							? <>This deletes {plural(count.data.deletedSessions, "session")}, with the sessions they started even when those are filed under another project, and {plural(count.data.deletedHerderRuns, "Herder run")}, and makes the project private.</>
+							: "This deletes every session of the project, the sessions they started, and its Herder runs, and makes it private."}{" "}
+					<strong className="font-medium text-ink">It cannot be undone.</strong>
+				</p>
 
 				{crossChildren.length > 0 && (
 					<div className="mt-3" data-cross-project-children="">
@@ -181,97 +132,12 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 					<Button type="button" variant="outline" onClick={onCancel} disabled={busy}>
 						Cancel
 					</Button>
-					<Button type="submit" variant="destructive" disabled={!matches || busy || count.isPending || Boolean(candidates?.length)}>
+					<Button type="submit" variant="destructive" disabled={!matches || busy || count.isPending}>
 						Delete project
 					</Button>
 				</div>
 			</form>
 		</Dialog>
-	);
-}
-
-function PublishingConflictCard({ conflict, onResolved }: { conflict: PublishingConflict; onResolved: (message: string) => void }) {
-	const api = useApi();
-	const queryClient = useQueryClient();
-	const [selected, setSelected] = useState<string[]>([]);
-	const [busy, setBusy] = useState(false);
-	const [error, setError] = useState<string | null>(null);
-
-	const submitResolution = async (run: () => Promise<unknown>, message: string) => {
-		setBusy(true);
-		setError(null);
-		try {
-			queryClient.setQueryData(PUBLISHING_KEY, await run());
-			void queryClient.invalidateQueries({ queryKey: CONFLICTS_KEY });
-			onResolved(message);
-		} catch (cause) {
-			setError(errorMessage(cause));
-		} finally {
-			setBusy(false);
-		}
-	};
-
-	return (
-		<div data-publishing-conflict={conflict.legacyName}>
-			<Callout tone="yellow" title={`Publishing conflict for “${conflict.legacyName}”`}>
-				<p className="text-[12px] text-muted">
-					Multiple canonical projects matched the legacy published name <code className="code-chip">{conflict.legacyName}</code>. All matching projects were held private to prevent accidental disclosure. Select which should be public:
-				</p>
-				<ul className="mt-2 space-y-1.5">
-					{conflict.candidates.map((candidate) => (
-						<li key={candidate}>
-							<label className="flex cursor-pointer items-center gap-2 text-[12px] text-ink">
-								<input
-									type="checkbox"
-									checked={selected.includes(candidate)}
-									disabled={busy}
-									onChange={() => setSelected((cur) => (cur.includes(candidate) ? cur.filter((k) => k !== candidate) : [...cur, candidate]))}
-									data-conflict-candidate={candidate}
-									className="accent-accent"
-								/>
-								<span className="break-all font-mono">{candidate}</span>
-							</label>
-						</li>
-					))}
-				</ul>
-				{error && (
-					<p role="alert" className="mt-2 text-[12px] text-red">
-						{error}
-					</p>
-				)}
-				<div className="mt-3 flex flex-wrap items-center gap-1.5">
-					<Button
-						type="button"
-						disabled={busy}
-						onClick={() =>
-							void submitResolution(
-								() => api.resolvePublishingConflict(conflict.legacyName, selected),
-								selected.length > 0
-									? `Resolved publishing conflict for “${conflict.legacyName}” (${plural(selected.length, "project")} published).`
-									: `Resolved publishing conflict for “${conflict.legacyName}” (all kept private).`,
-							)
-						}
-						data-conflict-resolve={conflict.legacyName}
-					>
-						{busy ? "Saving…" : "Save selection"}
-					</Button>
-					<Button
-						type="button"
-						variant="outline"
-						disabled={busy}
-						onClick={() =>
-							void submitResolution(
-								() => api.dismissPublishingConflict(conflict.legacyName),
-								`Kept all “${conflict.legacyName}” projects private.`,
-							)
-						}
-						data-conflict-dismiss={conflict.legacyName}
-					>
-						Keep all private
-					</Button>
-				</div>
-			</Callout>
-		</div>
 	);
 }
 
@@ -427,9 +293,6 @@ export function DirectProvidersSection({
 	);
 }
 
-/** Alias preserving existing imports while serving the upgraded fleet + drill-down Nodes UI. */
-export const NodesFleetSection = NodesSettingsSection;
-
 export function AppearanceSection({ onFeedback, hideHeading = false }: { onFeedback?: (message: string) => void; hideHeading?: boolean } = {}) {
 	const [pref, setPref] = useState<ThemePreference>(() => readThemePreference());
 
@@ -482,20 +345,14 @@ export function PublishingDataSection({
 	const queryClient = useQueryClient();
 
 	const settings = useQuery({ queryKey: PUBLISHING_KEY, queryFn: () => api.publishing() });
-	const extraConflicts = useQuery({
-		queryKey: CONFLICTS_KEY,
-		queryFn: () => tolerate404(() => api.publishingConflicts(), { conflicts: [] }),
-		enabled: settings.isSuccess && settings.data.conflicts === undefined,
-		retry: false,
-	});
 	const adoptCandidates = useQuery({
 		queryKey: ADOPT_CANDIDATES_KEY,
-		queryFn: () => tolerate404(() => api.projectAdoptCandidates(), { candidates: [] }),
+		queryFn: () => api.projectAdoptCandidates(),
 		retry: false,
 	});
 	const update = useMutation({
-		mutationFn: ({ project, projectKey, published }: { project: string; projectKey?: string; published: boolean }) =>
-			api.setPublished(project, published, projectKey),
+		mutationFn: ({ projectKey, published }: { project: string; projectKey: string; published: boolean }) =>
+			api.setPublished(projectKey, published),
 		onSuccess: (value, vars) => {
 			queryClient.setQueryData(PUBLISHING_KEY, value);
 			onFeedback?.(vars.published ? `Published ${vars.project}` : `Made ${vars.project} private`);
@@ -505,7 +362,6 @@ export function PublishingDataSection({
 	const [notice, setNotice] = useState<string | null>(null);
 	const [filter, setFilter] = useState("");
 
-	const conflicts: readonly PublishingConflict[] = settings.data?.conflicts ?? extraConflicts.data?.conflicts ?? [];
 	const nameCounts = useMemo(() => {
 		const counts = new Map<string, number>();
 		for (const item of settings.data?.projects ?? []) counts.set(item.project, (counts.get(item.project) ?? 0) + 1);
@@ -515,7 +371,7 @@ export function PublishingDataSection({
 	const filteredProjects = useMemo(() => {
 		const list = settings.data?.projects ?? [];
 		const q = filter.trim().toLowerCase();
-		return q ? list.filter((e) => `${e.project} ${e.projectKey ?? ""}`.toLowerCase().includes(q)) : list;
+		return q ? list.filter((e) => `${e.project} ${e.projectKey}`.toLowerCase().includes(q)) : list;
 	}, [filter, settings.data?.projects]);
 
 	const statsLinkCls = "inline-flex items-center gap-1 font-medium text-ink hover:underline underline-offset-2";
@@ -528,14 +384,6 @@ export function PublishingDataSection({
 
 	return (
 		<div className={className} data-publishing-data-section="">
-			{conflicts.length > 0 && (
-				<div className="mb-6 space-y-2.5" data-publishing-conflicts="">
-					{conflicts.map((conflict) => (
-						<PublishingConflictCard key={conflict.legacyName} conflict={conflict} onResolved={setNotice} />
-					))}
-				</div>
-			)}
-
 			<section aria-labelledby="publishing-title">
 				<div className="flex flex-wrap items-center justify-between gap-2">
 					<h2 id="publishing-title" className="text-[14px] font-semibold text-ink">
@@ -583,14 +431,14 @@ export function PublishingDataSection({
 						{filteredProjects.map((entry) => {
 							const { project, projectKey, sessionCount, hiddenCount = 0, published } = entry;
 							const duplicateName = (nameCounts.get(project) ?? 0) > 1;
-							const qualifiedLabel = duplicateName && projectKey ? `${project} (${projectKey})` : project;
-							const publicHref = projectKey ? `/public?projectKey=${encodeURIComponent(projectKey)}` : `/public?project=${encodeURIComponent(project)}`;
+							const qualifiedLabel = duplicateName ? `${project} (${projectKey})` : project;
+							const publicHref = `/public?projectKey=${encodeURIComponent(projectKey)}`;
 							return (
 								<li
-									key={projectKey ?? project}
+									key={projectKey}
 									className="flex items-center justify-between gap-3 border-b border-line py-2.5 text-[13px]"
 									data-publishing-project={project}
-									{...(projectKey ? { "data-publishing-project-key": projectKey } : {})}
+									data-publishing-project-key={projectKey}
 								>
 									<div className="flex min-w-0 flex-1 items-center gap-2.5">
 										<span className={cx("shrink-0", published ? "text-green" : "text-subtle")} title={published ? "Public in gallery" : "Private"}>
@@ -611,7 +459,7 @@ export function PublishingDataSection({
 													)}
 												</span>
 											</div>
-											{projectKey && (duplicateName || projectKey.startsWith("repo:") || projectKey.startsWith("local:")) && (
+											{(duplicateName || projectKey.startsWith("repo:") || projectKey.startsWith("local:")) && (
 												<div className="truncate font-mono text-[11px] text-subtle">{projectKey}</div>
 											)}
 										</div>
@@ -636,13 +484,13 @@ export function PublishingDataSection({
 											checked={published}
 											disabled={update.isPending}
 											aria-label={`Publish ${qualifiedLabel}`}
-											onCheckedChange={(next) => update.mutate({ project, ...(projectKey ? { projectKey } : {}), published: next })}
+											onCheckedChange={(next) => update.mutate({ project, projectKey, published: next })}
 										/>
 										<button
 											type="button"
 											onClick={() => {
 												setNotice(null);
-												setDeleting({ project, ...(projectKey ? { projectKey } : {}) });
+												setDeleting({ project, projectKey });
 											}}
 											title={`Delete project ${project}…`}
 											aria-label={`Delete project ${qualifiedLabel}`}
@@ -688,16 +536,6 @@ export function PublishingDataSection({
 				)}
 			</div>
 		</div>
-	);
-}
-
-/** Kept exported for legacy imports; Publishing now lives inside Settings › Publishing & Data. */
-export function ArchivePublishingPage() {
-	return (
-		<Page className="pb-24">
-			<PageTitle>Publishing</PageTitle>
-			<PublishingDataSection className="mt-5" />
-		</Page>
 	);
 }
 

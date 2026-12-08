@@ -6,7 +6,7 @@ import {
 	ACTIONS, buildKeymap, chordId, focusOf, formatChord, KEYS_EXAMPLE, KEYS_KEY, type KeyEventLike, type KeyFocus,
 	keymapFrom, matchChord, parseChord, RESERVED, resolveKey, saveKeySettings, terminalSafe,
 } from "../src/nodes/keys";
-import { KeysHelp } from "../src/nodes/KeysHelp";
+import { KeysHelpContent } from "../src/nodes/KeysHelp";
 import { railAgents } from "../src/nodes/workspace/AgentRail";
 import { flatLayout, InboxTracker, layoutInbox, nextNeeding, stepKey } from "../src/nodes/workspace/inbox";
 import { makeAgent, makeNodeView } from "./support/workspace";
@@ -156,7 +156,7 @@ describe("the shortcuts overlay", () => {
 	const change = (sel: string, value: string) => fireEvent.change(q(sel)!, { target: { value } });
 
 	it("lists every action, and shows and saves rebindings with their problems", () => {
-		render(<KeysHelp onClose={() => {}} />);
+		render(<KeysHelpContent />);
 		for (const spec of ACTIONS) expect(q(`[data-key-action='${spec.id}']`), spec.id).not.toBeNull();
 		expect(q("[data-keys-problems]")).toBeNull();
 
@@ -174,7 +174,7 @@ describe("the shortcuts overlay", () => {
 	});
 
 	it("supports inline click-to-record capture, Escape cancellation, single-row reset, and live filtering", () => {
-		render(<KeysHelp onClose={() => {}} />);
+		render(<KeysHelpContent />);
 		click("[data-record-key='pane.next']");
 		expect(q("[data-keys-recording='pane.next']")).not.toBeNull();
 		fireEvent.keyDown(window, { key: "Escape" });

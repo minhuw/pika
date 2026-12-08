@@ -213,7 +213,7 @@ export class EditorStore {
 			if (this.#diffRuns.get(key) !== run || files !== this.#files) return;
 			this.#replace(key, {
 				status: "failed",
-				error: error instanceof NodeRequestError && error.code === "unsupported" ? "This pika-node has no fs.gitShow; update it to see diffs." : messageOf(error),
+				error: messageOf(error),
 			});
 			return;
 		}

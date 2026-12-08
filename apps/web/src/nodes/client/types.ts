@@ -72,8 +72,6 @@ export interface OptimisticUserPrompt {
 	imageCount: number;
 	/** ID of the last entry present at submit time (`null` when transcript was empty). Immune to `loadMore` prepends. */
 	baselineLastEntryId: string | null;
-	/** Legacy fallback when a test constructs a prompt with entry count only. */
-	baselineEntryCount?: number;
 	waking: boolean;
 	settled: boolean;
 }
@@ -163,10 +161,6 @@ export interface AgentThreadState {
 	streamingMessages: StreamingMessageState[];
 	bashExecutions: StreamingBashState[];
 	hostExit?: AgentHostExitState;
-	subagentsTelemetry?: Record<string, unknown>;
-	herderRuns: Record<string, Record<string, unknown>>;
-	councils?: Record<string, Record<string, unknown>>;
-	swarmBoard?: Record<string, unknown>;
 	orchestrationState?: OrchestrationStateSnapshot;
 	processes: Record<string, unknown>[];
 	loadedEntries: Record<string, string>;

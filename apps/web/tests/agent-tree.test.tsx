@@ -5,7 +5,6 @@ import { LIVE_WINDOW_MS, TRACE_REFRESH_MS } from "../src/session/live";
 import { entry, header, iso, summary, turn, userMessage } from "./support/fixtures";
 import { firstRender, mockLayout, renderApp } from "./support/render";
 import { createFakeServer, treeOf, type FakeSession } from "./support/server";
-import { ticketFamily } from "./support/tickets";
 import { jsonResponse } from "./support/workspace";
 
 const fake = (detail: SessionDetail): FakeSession => ({ detail, entries: [entry(0, header(detail.id)), entry(1, userMessage(`Prompt for ${detail.id}`))], turns: [turn(0, 1, 1)] });
@@ -155,14 +154,11 @@ describe("the agent tree", () => {
 		await waitFor(() => expect(rowOf("r").hasAttribute("data-current")).toBe(true));
 	});
 
-	it.each([
-		["says when the server left part of the family out", (s: FakeSession[]) => ({ sessions: s, trees: { a1: { ...treeOf(s, "a1"), truncated: true } } }), "[data-tree-truncated]", /Only the first 2,000 sessions/, true],
-		["explains a server without session trees", (s: FakeSession[]) => ({ sessions: s, tree: false }), "[data-tree-missing]", /This server does not serve session trees yet/, false],
-	])("%s", async (_label, makeOpts, sel, text, checkRows) => {
-		open("/s/a1?view=agents", makeOpts(family()));
-		expect((await waitEl(sel)).textContent).toMatch(text);
-		if (checkRows) expect(rows()).toHaveLength(4);
-		else expect(screen.getByRole("heading", { name: "Session a1" })).toBeTruthy();
+	it("says when the server left part of the family out", async () => {
+		const s = family();
+		open("/s/a1?view=agents", { sessions: s, trees: { a1: { ...treeOf(s, "a1"), truncated: true } } });
+		expect((await waitEl("[data-tree-truncated]")).textContent).toMatch(/Only the first 2,000 sessions/);
+		expect(rows()).toHaveLength(4);
 	});
 
 	it("shows the trajectory for a session without a family", async () => {
@@ -189,16 +185,5 @@ describe("the agent tree", () => {
 		expect([within(rowOf("r")).getByText("main"), within(rowOf("a")).getByText("subagent")]).toBeTruthy();
 		expect(within(rowOf("a")).getByRole("link", { name: "Session a" }).getAttribute("href")).toBe("/public/s/a?view=agents");
 		expect([calls.includes("/api/public/v1/sessions/a1/tree"), calls.some((c) => c.startsWith("/api/v1/"))]).toEqual([true, false]);
-	});
-});
-
-describe("superagent tickets in the agent tree", () => {
-	it("lists three tickets and a ticket's grandchildren, each ticket with its #N badge and branch", async () => {
-		open("/s/main?view=agents", { sessions: ticketFamily() });
-		await waitEl("[data-agent-tree]");
-		await waitFor(() => expect(rows()).toEqual([["main", "0"], ["tk1", "1"], ["g1", "2"], ["g2", "2"], ["tk2", "1"], ["tk3", "1"]]), firstRender);
-		const badge = rowOf("tk2").querySelector<HTMLElement>("[data-ticket-badge]")!;
-		expect([badge.textContent, badge.getAttribute("title"), rowOf("g1").querySelector("[data-ticket-badge]"), rowOf("main").querySelector("[data-ticket-badge]")]).toEqual(["#2", "Ticket #2 · pi/2-add-retries", null, null]);
-		expect(within(rowOf("tk2")).getByRole("link", { name: "Add retries" })).toBeTruthy();
 	});
 });

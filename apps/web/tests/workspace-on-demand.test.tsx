@@ -2,7 +2,7 @@ import { act, render, screen } from "@testing-library/react";
 import { useEffect, useState, type ReactElement } from "react";
 import { describe, expect, it } from "vitest";
 import { onDemand } from "../src/lib/onDemand";
-import { AddCheckoutDialog, CheckoutSettingsDialog, ConfirmDialog, KeysHelp, NewWorktreeDialog, preloadOverlays, QuickOpen, RemoveWorktreeDialog, UndoToast } from "../src/nodes/chrome/OnDemand";
+import { AddCheckoutDialog, CheckoutSettingsDialog, ConfirmDialog, NewWorktreeDialog, preloadOverlays, QuickOpen, RemoveWorktreeDialog, UndoToast } from "../src/nodes/chrome/OnDemand";
 import type { NodeFiles } from "../src/nodes/files";
 import { gitCheckout } from "./support/checkouts";
 import { firstRender } from "./support/render";
@@ -20,8 +20,7 @@ const OVERLAYS: [string, () => ReactElement, () => HTMLElement | Promise<HTMLEle
 	["New worktree", () => <NewWorktreeDialog projectName="atlas" checkout={ATLAS} home={DEFAULT_HOME} onCreate={asyncNoop} onCancel={noop} />, role("dialog", "New worktree of atlas")],
 	["Remove worktree", () => <RemoveWorktreeDialog nodeName="mac" path={`${DEFAULT_HOME}/code/atlas-fix`} home={DEFAULT_HOME} branch="fix" prunable={false} liveTerminals={0} onRemove={asyncNoop} onCancel={noop} />, role("alertdialog", "Remove the worktree fix?")],
 	["worktree settings", () => <CheckoutSettingsDialog checkoutName="atlas" checkout={ATLAS} home={DEFAULT_HOME} onSave={asyncNoop} onCancel={noop} />, role("dialog", "Worktree settings of atlas")],
-	["shortcuts help", () => <KeysHelp onClose={noop} />, role("dialog", "Keyboard shortcuts")],
-	["quick open", () => <QuickOpen files={files} home={DEFAULT_HOME} onPick={noop} onClose={noop} />, role("dialog", "Open a file")],
+	["quick open", () => <QuickOpen files={files} home={DEFAULT_HOME} onPick={noop} onClose={noop} />, role("dialog", "Quick search")],
 	["undo notice", () => <UndoToast notice={{ id: 1, message: "Removed repo from Workspace", undo: noop }} onDone={noop} />, () => screen.findByText("Removed repo from Workspace", {}, firstRender)],
 ];
 
@@ -35,7 +34,7 @@ describe("Workspace's overlays, loaded on demand", () => {
 
 	it("open at once, without suspending, once preloaded", async () => {
 		await preloadOverlays();
-		for (const [, element] of OVERLAYS.slice(0, 6)) {
+		for (const [, element] of OVERLAYS.slice(0, 5)) {
 			const { unmount } = render(element());
 			expect(document.querySelector("[role=dialog], [role=alertdialog]")).not.toBeNull();
 			unmount();

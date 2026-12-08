@@ -424,14 +424,11 @@ describe("active sessions in the band", () => {
 		await expectStoppedPolling(server);
 	});
 
-	it.each([
-		["hides the item and explains on the page when the server runs with PIKA_RELAY=off", [] as string[], "Relay is turned off on this server", "PIKA_RELAY=off", true],
-		["hides the item and says the server is too old when health has no features", null, "This pika server has no relay", "too old", false],
-	])("%s", async (_, features, heading, detail, checkMoreEntries) => {
-		const server = mountActive({ features });
-		expect((await screen.findByText(heading)).closest("[data-callout]")?.textContent).toContain(detail);
+	it("hides the item and explains on the page when the server runs with PIKA_RELAY=off", async () => {
+		const server = mountActive({ features: [] });
+		expect((await screen.findByText("Relay is turned off on this server")).closest("[data-callout]")?.textContent).toContain("PIKA_RELAY=off");
 		const { items } = await expectBandRelay(await nav(), false);
-		if (checkMoreEntries) expect([items.includes("Nodes"), items.includes("Settings")]).toEqual([false, true]);
+		expect([items.includes("Nodes"), items.includes("Settings")]).toEqual([false, true]);
 		expect(relayCalls(server)).toEqual([]);
 	});
 

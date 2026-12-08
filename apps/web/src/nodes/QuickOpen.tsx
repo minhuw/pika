@@ -76,9 +76,9 @@ function rankByFields<T>(
 }
 
 /**
- * Unified Quick Switcher (and backwards-compatible file Quick Open when called with `files` only):
- * fuzzy-searches Agent threads, Conversations, and worktree files in a single keyboard-first dialog.
- * Backed by the shared SWR `FileListCache` so warm openings render at 0ms while revalidating silently.
+ * Unified Quick Switcher: fuzzy-searches Agent threads, Conversations, and worktree files in a single
+ * keyboard-first dialog. Backed by the shared SWR `FileListCache` so warm openings render at 0ms while
+ * revalidating silently.
  */
 export function QuickOpen({
 	files,
@@ -87,8 +87,8 @@ export function QuickOpen({
 	roots = [],
 	home,
 	cache = sharedFileListCache,
-	threads,
-	conversations,
+	threads = [],
+	conversations = [],
 	onPick,
 	onPickThread,
 	onPickConversation,
@@ -104,16 +104,15 @@ export function QuickOpen({
 	home: string;
 	/** Optional override for the shared SWR file list cache (primarily for tests). */
 	cache?: FileListCache;
-	/** Agent threads across connected nodes (enables unified switcher mode). */
+	/** Agent threads across connected nodes. */
 	threads?: readonly QuickOpenThreadItem[];
-	/** Repo-less conversations across connected nodes (enables unified switcher mode). */
+	/** Repo-less conversations across connected nodes. */
 	conversations?: readonly QuickOpenConversationItem[];
 	onPick?: (path: string) => void;
 	onPickThread?: (key: string) => void;
 	onPickConversation?: (key: string) => void;
 	onClose: () => void;
 }) {
-	const unified = threads !== undefined || conversations !== undefined;
 	const hasFiles = Boolean(files && onPick);
 
 	const [listing, setListing] = useState<Listing>(() => {
@@ -136,16 +135,16 @@ export function QuickOpen({
 	const showLoading = useDelayedPending(listing.status === "loading");
 
 	const availableScopes = useMemo<readonly { id: QuickOpenScope; label: string }[]>(() => {
-		if (!unified) return [];
-		const tabs: { id: QuickOpenScope; label: string }[] = [{ id: "all", label: "All" }];
-		if (threads !== undefined) tabs.push({ id: "threads", label: "Threads" });
-		if (conversations !== undefined) tabs.push({ id: "conversations", label: "Conversations" });
+		const tabs: { id: QuickOpenScope; label: string }[] = [
+			{ id: "all", label: "All" },
+			{ id: "threads", label: "Threads" },
+			{ id: "conversations", label: "Conversations" },
+		];
 		if (hasFiles) tabs.push({ id: "files", label: "Files" });
 		return tabs;
-	}, [unified, threads, conversations, hasFiles]);
+	}, [hasFiles]);
 
-	const effectiveScope: QuickOpenScope =
-		!unified ? "files" : availableScopes.some((tab) => tab.id === scope) ? scope : "all";
+	const effectiveScope: QuickOpenScope = availableScopes.some((tab) => tab.id === scope) ? scope : "all";
 
 	useEffect(() => {
 		if (!files) {
@@ -181,13 +180,11 @@ export function QuickOpen({
 			} catch (error) {
 				if (!current || hadWarmHit) return;
 				const message =
-					error instanceof NodeRequestError && error.code === "unsupported"
-						? "This pika-node has no fs.list; update it to use quick open."
-						: error instanceof NodeRequestError
-							? `${error.code}: ${error.message}`
-							: error instanceof Error
-								? error.message
-								: String(error);
+					error instanceof NodeRequestError
+						? `${error.code}: ${error.message}`
+						: error instanceof Error
+							? error.message
+							: String(error);
 				setListing({ status: "failed", ...(root ? { root } : {}), message });
 			}
 		})();
@@ -200,7 +197,7 @@ export function QuickOpen({
 	const hasQuery = query.trim().length > 0;
 
 	const matchedThreads = useMemo(() => {
-		if (!unified || !threads || (effectiveScope !== "all" && effectiveScope !== "threads")) return [];
+		if (effectiveScope !== "all" && effectiveScope !== "threads") return [];
 		const limit = effectiveScope === "threads" ? SHOWN : hasQuery ? 12 : 6;
 		return rankByFields(
 			query,
@@ -209,10 +206,10 @@ export function QuickOpen({
 			(item) => [item.subtitle, item.nodeName].filter(Boolean).join(" "),
 			limit,
 		);
-	}, [unified, threads, effectiveScope, query, hasQuery]);
+	}, [threads, effectiveScope, query, hasQuery]);
 
 	const matchedConversations = useMemo(() => {
-		if (!unified || !conversations || (effectiveScope !== "all" && effectiveScope !== "conversations")) return [];
+		if (effectiveScope !== "all" && effectiveScope !== "conversations") return [];
 		const limit = effectiveScope === "conversations" ? SHOWN : hasQuery ? 8 : 4;
 		return rankByFields(
 			query,
@@ -221,13 +218,13 @@ export function QuickOpen({
 			(item) => item.nodeName ?? "",
 			limit,
 		);
-	}, [unified, conversations, effectiveScope, query, hasQuery]);
+	}, [conversations, effectiveScope, query, hasQuery]);
 
 	const matchedFiles = useMemo(() => {
-		if (listing.status !== "ready" || (unified && effectiveScope !== "all" && effectiveScope !== "files")) return [];
-		const limit = !unified || effectiveScope === "files" ? SHOWN : hasQuery ? 25 : 15;
+		if (listing.status !== "ready" || (effectiveScope !== "all" && effectiveScope !== "files")) return [];
+		const limit = effectiveScope === "files" ? SHOWN : hasQuery ? 25 : 15;
 		return rankPaths(query, listing.paths, limit);
-	}, [listing, unified, effectiveScope, query, hasQuery]);
+	}, [listing, effectiveScope, query, hasQuery]);
 
 	const rows = useMemo<QuickOpenRow[]>(() => {
 		const out: QuickOpenRow[] = [];
@@ -268,25 +265,14 @@ export function QuickOpen({
 	};
 
 	const root = listing.status === "ready" || listing.status === "failed" ? listing.root : undefined;
-	const showSectionHeaders = unified && effectiveScope === "all";
-	const fileLoadingOnly = !unified && listing.status === "loading" && showLoading;
-	const filesSectionLoading = unified && (effectiveScope === "all" || effectiveScope === "files") && listing.status === "loading" && showLoading;
+	const showSectionHeaders = effectiveScope === "all";
+	const filesSectionLoading = (effectiveScope === "all" || effectiveScope === "files") && listing.status === "loading" && showLoading;
 	const filesSectionFailed = (effectiveScope === "all" || effectiveScope === "files") && listing.status === "failed";
 
-	const placeholder = unified
-		? hasFiles
-			? "Search threads, conversations, and files…"
-			: "Search threads and conversations…"
-		: root
-			? `Open a file in ${homePath(sanitize(root), home)}`
-			: "Open a file";
+	const placeholder = hasFiles ? "Search threads, conversations, and files…" : "Search threads and conversations…";
 
 	const emptyMessage = (() => {
 		if (rows.length > 0) return null;
-		if (!unified) {
-			if (listing.status !== "ready") return null;
-			return listing.paths.length ? "No file matches." : "No files here.";
-		}
 		if (listing.status === "loading" && effectiveScope === "files") return null;
 		if (hasQuery) return `No matches for “${query.trim()}”.`;
 		if (effectiveScope === "threads") return "No threads yet.";
@@ -345,11 +331,9 @@ export function QuickOpen({
 		const dir = slash > 0 ? sanitize(row.path.slice(0, slash)) : "";
 		return (
 			<li key={`file:${row.path}`} {...baseProps} data-path={row.path}>
-				{unified && (
-					<span className="flex w-3.5 shrink-0 items-center justify-center text-subtle">
-						<File size={12.5} {...ICON_PROPS} />
-					</span>
-				)}
+				<span className="flex w-3.5 shrink-0 items-center justify-center text-subtle">
+					<File size={12.5} {...ICON_PROPS} />
+				</span>
 				<span className="shrink-0 font-medium">{name}</span>
 				{dir && <span className="min-w-0 truncate text-[12px] text-muted">{dir}</span>}
 			</li>
@@ -392,7 +376,7 @@ export function QuickOpen({
 	return (
 		<Dialog open onOpenChange={(open) => !open && onClose()}>
 			<DialogContent
-				aria-label={unified ? "Quick search" : "Open a file"}
+				aria-label="Quick search"
 				initialFocus={input}
 				className="top-[12vh] flex max-h-[70vh] max-w-[600px] translate-y-0 flex-col overflow-hidden p-0"
 				data-quick-open=""
@@ -403,7 +387,7 @@ export function QuickOpen({
 						ref={input}
 						className="h-full min-w-0 flex-1 bg-transparent text-[14px] text-ink outline-none placeholder:text-subtle"
 						placeholder={placeholder}
-						aria-label={unified ? "Search threads, conversations, and files" : "File name"}
+						aria-label="Search threads, conversations, and files"
 						role="combobox"
 						aria-expanded="true"
 						aria-controls={listId}
@@ -469,7 +453,7 @@ export function QuickOpen({
 					</div>
 				)}
 
-				{(fileLoadingOnly || filesSectionLoading) && (
+				{filesSectionLoading && (
 					<p className="shrink-0 px-3 py-2 text-[12px] text-muted" role="status">
 						Listing files…
 					</p>
@@ -491,7 +475,7 @@ export function QuickOpen({
 
 				{listing.status === "ready" &&
 					listing.truncated &&
-					(!unified || effectiveScope === "all" || effectiveScope === "files") && (
+					(effectiveScope === "all" || effectiveScope === "files") && (
 						<p className="shrink-0 border-t border-line px-3 py-1.5 text-[12px] text-muted">
 							Only the first {listing.paths.length.toLocaleString("en")} files are searched.
 						</p>

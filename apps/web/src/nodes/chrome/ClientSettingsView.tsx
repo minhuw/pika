@@ -15,7 +15,6 @@ import { Callout, cx, Pill, SkeletonLines, Switch } from "../../components/ui";
 import { Button } from "../../components/ui-shadcn/button";
 import { Input } from "../../components/ui-shadcn/input";
 import { ToggleGroup, ToggleGroupItem } from "../../components/ui-shadcn/toggle-group";
-import { authModeOf } from "../../lib/api";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { type DesktopLocalNodePolicy, type DesktopLocalNodeStatus, type PikaDesktopBridge, useDesktop } from "../../lib/desktop";
 import { AppearanceSection, DirectProvidersSection, PublishingDataSection, type SettingsWorkspaceContext } from "../../pages/Settings";
@@ -118,7 +117,7 @@ const SECTION_HEADINGS: Readonly<Record<ClientSettingsSection, { title: string; 
 	desktop: { title: "Desktop & Local Node", subtitle: "Managed local pika-node daemon and remote desktop permissions." },
 	models: { title: "Models & Providers", subtitle: "New thread defaults, fleet-wide Magpie gateway sync, and optional per-node provider logins." },
 	nodes: { title: "Nodes", subtitle: "Machines paired to your account, permissions, authorized clients, and node tools." },
-	publishing: { title: "Publishing & Data", subtitle: "Public gallery visibility, legacy conflict resolution, and adopting local repositories." },
+	publishing: { title: "Publishing & Data", subtitle: "Public gallery visibility, project deletion, and adopting local repositories." },
 	sessions: { title: "Account & Sessions", subtitle: "Desktop server pairing and active browser sessions." },
 	about: { title: "About", subtitle: "Client runtime, server build metadata, and live transport diagnostics." },
 };
@@ -605,7 +604,7 @@ export function ClientSettingsView({
 	const desktop = useDesktop();
 	const me = useMe();
 	const hasDesktopBridge = Boolean(desktop.bridge);
-	const showSessionsSection = hasDesktopBridge || authModeOf(me.data) === "password";
+	const showSessionsSection = hasDesktopBridge || me.data?.authMode === "password";
 
 	const rootRef = useRef<HTMLDivElement>(null);
 	const searchInputRef = useRef<HTMLInputElement>(null);

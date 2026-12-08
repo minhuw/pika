@@ -174,7 +174,7 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 
 		fireEvent.click(q("[data-rail-domain='bots']")!);
 		await waitForEl("[data-bots-sidebar]");
-		expect(q("[data-bots-feature-unavailable]")).not.toBeNull();
+		expect(q("[data-bots-canvas]")).not.toBeNull();
 		expect(q("[data-workspace-bar]")).toBeNull();
 
 		fireEvent.click(q("[data-rail-domain='chatrooms']")!);
@@ -232,19 +232,26 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 	it("surfaces live Swarm Board alerts in the top strip, opens the floating Inspector from the Composer Swarm chip, sorts cards by priority, and dispatches typed board_clear RPC", async () => {
 		const ctx = await mountWiredWorkspace();
 		await act(async () => {
-			await ctx.fake.send({ type: "agent.status", agent: makeAgent({ checkoutId: ctx.repo.id, sessionModes: ["selfdrive", "swarm"] }) } as NodeMessage);
+			await ctx.fake.send({ type: "agent.status", agent: makeAgent({ checkoutId: ctx.repo.id, sessionModes: ["swarm"] }) } as NodeMessage);
 			await ctx.fake.send({
 				type: "agent.event", agentId: "ag-v2",
 				event: {
-					type: "swarm_board",
-					board: {
-						version: 1, sessionId: "sess-v2", updatedAt: 1_765_152_000_000,
-						cards: [
-							{ id: "c-done", title: "Settled task", status: "done", agent: "worker-3", updatedAt: 100 },
-							{ id: "c-todo", title: "Queued task", status: "todo", updatedAt: 200 },
-							{ id: "c-doing", title: "Active task", status: "doing", agent: "worker-2", updatedAt: 300 },
-							{ id: "c-blocked", title: "Blocked decision", status: "blocked", agent: "worker-1", note: "Waiting on API contract", updatedAt: 400 },
-						],
+					type: "orchestration_state",
+					agentId: "ag-v2",
+					snapshot: {
+						version: 1, sessionId: "sess-v2", updatedAt: 1_765_152_000_000, swarmActive: true,
+						board: {
+							version: 1, sessionId: "sess-v2", updatedAt: 1_765_152_000_000,
+							cards: [
+								{ id: "c-done", title: "Settled task", status: "done", agent: "worker-3", updatedAt: 100 },
+								{ id: "c-todo", title: "Queued task", status: "todo", updatedAt: 200 },
+								{ id: "c-doing", title: "Active task", status: "doing", agent: "worker-2", updatedAt: 300 },
+								{ id: "c-blocked", title: "Blocked decision", status: "blocked", agent: "worker-1", note: "Waiting on API contract", updatedAt: 400 },
+							],
+						},
+						workers: [],
+						herderRuns: [],
+						councils: [],
 					},
 				},
 			} as NodeMessage);

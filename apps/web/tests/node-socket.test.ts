@@ -8,7 +8,7 @@ import { pinFakeNode, reply } from "./support/workspace";
 beforeAll(() => vi.stubGlobal("crypto", nodeCrypto));
 
 const SOCKET_URL = "ws://pika.test/api/v1/node/connect";
-const WELCOME_FRAME = { type: "welcome", serverVersion: "0.9.0", limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 } };
+const WELCOME_FRAME = { type: "welcome", serverVersion: "0.9.0", transportVersion: 2, limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 16 } };
 
 class MockWebSocket implements WebSocketLike {
 	readyState = 0;
@@ -58,7 +58,7 @@ describe("NodeSocket", () => {
 		const cycles: Array<[number, string | undefined, number, (() => void)?]> = [
 			[1006, "dropped", 500, () => expect(sock.status).toBe("connecting")],
 			[1006, "dropped again", 1_000],
-			[1011, "server error", 2_000, () => { sockets[2]!.receive({ type: "ping" }); sockets[2]!.receive({ type: "welcome" }); expect(sock.status).toBe("connecting"); }],
+			[1011, "server error", 2_000, () => { sockets[2]!.receive({ type: "pong" }); sockets[2]!.receive({ type: "welcome" }); expect(sock.status).toBe("connecting"); }],
 			[1012, "restarting", 5_000],
 			[1006, undefined, 5_000],
 		];

@@ -174,10 +174,8 @@ describe("the changes store", () => {
 		await wait(60);
 		expect(statusRequests()).toBe(stopped + 2);
 	});
-	it("says when the root is in no work tree, or the node has no git.status, and stops polling the latter", async () => {
+	it("says when the root is in no work tree and stops polling when deactivated", async () => {
 		const changes = await activeChanges("/plain", "not_repo", { pollMs: 10 });
-		fs.unsupported.add("git.status");
-		await activeChanges("/repo", "unsupported", { pollMs: 10 });
 		changes.setActive(false); await settle(5);
 		const asked = statusRequests(); await wait(60);
 		expect(statusRequests()).toBe(asked);

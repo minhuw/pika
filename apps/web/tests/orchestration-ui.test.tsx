@@ -301,7 +301,6 @@ describe("NodesClient + AgentStreamStore orchestration_state & hibernated replay
 		expect(streamSnap.orchestrationState?.swarmActive).toBe(true);
 		expect(streamSnap.orchestrationState?.workers).toHaveLength(snap.workers.length);
 		expect(thread?.orchestrationState?.board?.cards).toHaveLength(4);
-		expect(thread?.swarmBoard?.cards).toHaveLength(4);
 
 		client.dispose();
 		await act(() => settle(10));

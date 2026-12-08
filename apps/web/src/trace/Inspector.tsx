@@ -5,9 +5,7 @@ import { Icon } from "../components/icons";
 import { JsonTree } from "../components/JsonTree";
 import { Markdown } from "../components/Markdown";
 import { modelTextClass } from "../components/ModelName";
-import { ReportList, TicketBadge } from "../components/Ticket";
 import { Callout, cx, ErrorState, SkeletonLines, Toggle } from "../components/ui";
-import { traceTicket, turnReports } from "../lib/tickets";
 import { ContextView } from "../context/ContextDrawer";
 import { useApi } from "../lib/api";
 import { formatCount, formatDateTime, plural, totalTokens, type CostScale } from "../lib/format";
@@ -424,17 +422,9 @@ function buildHeaderParts({
 		);
 	} else if (target.kind === "child") {
 		const { child } = target;
-		const ticket = traceTicket(child);
 		bullet = <KindBullet family="agent" size={18} />;
-		name = ticket ? (
-			<>
-				<TicketBadge ticket={ticket} className="mr-1.5" />
-				{child.agentType ?? "ticket"}
-			</>
-		) : (
-			(child.agentType ?? "subagent")
-		);
-		summary = <div className="text-[13px] text-ink/80">{ticket?.title ?? child.description ?? child.title}</div>;
+		name = child.agentType ?? "subagent";
+		summary = <div className="text-[13px] text-ink/80">{child.description ?? child.title}</div>;
 		status = <DurationStatus ms={spanBetween(child.startedAt, child.lastAt)} />;
 		tags = (
 			<Tags>
@@ -454,10 +444,8 @@ function buildHeaderParts({
 	} else {
 		const { turn } = target;
 		const start = turnStart(turn);
-		const reports = turnReports(turn);
 		bullet = <KindBullet family="user" glyph={start.glyph} size={18} />;
 		name = start.label;
-		if (reports.length) summary = <ReportList reports={reports} />;
 		status = <DurationStatus ms={turn.durationMs} />;
 		tags = (
 			<Tags>
@@ -606,11 +594,8 @@ export const Inspector = forwardRef<HTMLDivElement, InspectorProps>(function Ins
 		if (current === "raw") content = <RawTab sessionId={sessionId} entries={record.kind === "tool" ? [entry.data, resultEntry.data] : [entry.data]} />;
 		else if (current === "context" && record.kind === "llm") {
 			content = (
-				<div data-context-panel={record.requestId ?? String(record.seq)}>
-					<ContextView
-						target={{ ...(record.requestId ? { requestId: record.requestId } : {}), sessionId, seq: record.seq }}
-						scrollPane={pane}
-					/>
+				<div data-context-panel={String(record.seq)}>
+					<ContextView target={{ sessionId, seq: record.seq }} scrollPane={pane} />
 				</div>
 			);
 		} else if (record.kind === "llm") {

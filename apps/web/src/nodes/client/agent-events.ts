@@ -21,9 +21,7 @@ import {
 	hydrateOrchestrationFromEntries,
 	normalizeOrchestrationSnapshot,
 	patchOrchestrationFromEntry,
-	patchOrchestrationFromLegacyBoard,
 } from "../workspace/orchestration";
-import { latestSwarmBoardFromEntries } from "../workspace/swarm-board";
 import {
 	agentStructuralEqual,
 	applyGapSafeEntry,
@@ -159,13 +157,6 @@ export function commitAttachResult(
 			: current.speculativePhase === "attaching"
 				? "hydrating"
 				: current.speculativePhase;
-	const persistedSwarmBoard = latestSwarmBoardFromEntries(nextEntries);
-	if (persistedSwarmBoard && (sessionChanged || replaceEntries || !extras.swarmBoard)) {
-		ctx.streamStore.applySwarmBoard(node, agentId, persistedSwarmBoard);
-	} else if (sessionChanged && !persistedSwarmBoard) {
-		ctx.streamStore.applySwarmBoard(node, agentId, undefined);
-	}
-	const resolvedSwarmBoard = sessionChanged ? persistedSwarmBoard : (extras.swarmBoard ?? persistedSwarmBoard ?? current.swarmBoard);
 	const rawHasSwarmMode = rawAgent?.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm") ?? false;
 	const persistedOrch = hydrateOrchestrationFromEntries(nextEntries, nextSessionId, rawHasSwarmMode);
 	let notifyOrch: (() => void) | null = null;
@@ -201,7 +192,7 @@ export function commitAttachResult(
 			...(runState !== "interrupted" ? { hostExit: undefined } : {}),
 			...mergeThreadCommands(current, cleanedCommands),
 		},
-		{ swarmBoard: resolvedSwarmBoard, orchestrationState: resolvedOrch },
+		{ orchestrationState: resolvedOrch },
 	);
 	setThread(entry, agentId, nextThread, true);
 	reprojectAgents(entry);
@@ -410,29 +401,6 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 			});
 			return;
 		}
-		case "subagents_telemetry": {
-			const payload = asRecord(event.payload);
-			if (payload) ctx.streamStore.applySubagentsTelemetry(node, agentId, payload);
-			return;
-		}
-		case "council_state":
-		case "council_run": {
-			const payload = asRecord(event.payload) ?? asRecord(event);
-			const councilId =
-				typeof event.councilId === "string"
-					? sanitize(event.councilId)
-					: typeof payload?.councilId === "string"
-						? sanitize(payload.councilId)
-						: "";
-			if (councilId && payload) ctx.streamStore.applyCouncil(node, agentId, councilId, payload);
-			return;
-		}
-		case "herder_run": {
-			const runId = typeof event.runId === "string" ? sanitize(event.runId) : "";
-			const payload = asRecord(event.payload);
-			if (runId && payload) ctx.streamStore.applyHerderRun(node, agentId, runId, payload);
-			return;
-		}
 		case "processes_state": {
 			if (Array.isArray(event.processes)) {
 				ctx.streamStore.setProcesses(
@@ -526,8 +494,6 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 				const entries = mergeEntriesById(existing.entries, [record], false);
 				const nextOptimisticPrompts = reconcilePromptsForEntries(existing.optimisticPrompts, entries);
 				entry.agentSyncAttemptedLeaf.delete(agentId);
-				const persistedBoard = record.type === "custom" && record.customType === "swarm-board" ? asRecord(record.data) : undefined;
-				if (persistedBoard) ctx.streamStore.applySwarmBoard(node, agentId, persistedBoard);
 				const prevOrch = ctx.streamStore.peekExtras(node, agentId).orchestrationState ?? existing.orchestrationState;
 				const patchedOrch = patchOrchestrationFromEntry(prevOrch, record, entries, existing.sessionId);
 				if (patchedOrch) {
@@ -546,7 +512,6 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 					leafId: record.id,
 					resolvedApprovals: nextResolvedApprovals,
 					optimisticPrompts: nextOptimisticPrompts,
-					...(persistedBoard ? { swarmBoard: persistedBoard } : {}),
 					...(patchedOrch ? { orchestrationState: patchedOrch } : {}),
 					...(role === "assistant" ? { speculativePhase: undefined } : {}),
 					streamingMessages: clearsStreaming ? [] : ctx.streamStore.peekStreamingMessages(node, agentId),
@@ -574,32 +539,9 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 		case "orchestration_state": {
 			const normalized = normalizeOrchestrationSnapshot((event as { snapshot?: unknown }).snapshot);
 			if (normalized) {
-				const boardRecord = normalized.board as unknown as Record<string, unknown>;
-				ctx.streamStore.applySwarmBoard(node, agentId, boardRecord);
 				notifyStream = ctx.streamStore.applyOrchestrationState(node, agentId, normalized, { sync: true });
 				nextThread = mergeStreamExtras(ctx.streamStore, node, agentId, existing, {
 					orchestrationState: normalized,
-					swarmBoard: boardRecord,
-				});
-				structuralChanged = true;
-			}
-			break;
-		}
-		case "swarm_board": {
-			const hasBoardProp = "board" in event;
-			const rawBoard = (event as { board?: unknown }).board;
-			const board = hasBoardProp ? asRecord(rawBoard) : asRecord(event);
-			if (board || (hasBoardProp && rawBoard == null)) {
-				ctx.streamStore.applySwarmBoard(node, agentId, board);
-				const prevOrch = ctx.streamStore.peekExtras(node, agentId).orchestrationState ?? existing.orchestrationState;
-				const rawSwarmMode = rawAgent?.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm") ?? false;
-				const patchedOrch = patchOrchestrationFromLegacyBoard(prevOrch, board, existing.sessionId, rawSwarmMode);
-				if (patchedOrch) {
-					notifyStream = ctx.streamStore.applyOrchestrationState(node, agentId, patchedOrch, { sync: true });
-				}
-				nextThread = mergeStreamExtras(ctx.streamStore, node, agentId, existing, {
-					swarmBoard: board,
-					...(patchedOrch ? { orchestrationState: patchedOrch } : {}),
 				});
 				structuralChanged = true;
 			}

@@ -16,7 +16,6 @@ export const PIKA_NODE_BIN = resolve(REPO_ROOT, "packages/pika-node/bin/pika-nod
 export const PIKA_NODE_RUN_URL = pathToFileURL(resolve(REPO_ROOT, "packages/pika-node/src/run.ts")).href;
 export const PIKA_NODE_PATHS_URL = pathToFileURL(resolve(REPO_ROOT, "packages/pika-node/src/paths.ts")).href;
 export const MOCK_AGENT_HOST = resolve(REPO_ROOT, "packages/pika-node/tests/fixtures/mock-agent-host.mjs");
-export const FAKE_PI_RPC = resolve(REPO_ROOT, "packages/pika-node/tests/fixtures/fake-pi-rpc.mjs");
 
 export function resolvePikaBin(): string {
 	const fromEnv = process.env.PIKA_BIN ?? process.env.PIKA_E2E_BIN;
@@ -526,7 +525,7 @@ export async function startMockNodeHub(opts: {
 	const httpRoutes: Record<string, unknown> = {
 		"/api/health": { ok: true, version: "0.9.0", basePath: "/", features: ["inline_timing_v1", "relay", "nodes", "agent", "public"] },
 		"/api/v1/me": { authenticated: true, passwordRequired: false, authMode: "none" },
-		"/api/v1/nodes": { items: [{ id: nodeId, name: nodeName, readAccess: false, online: true, host: "mock.local", publicKey: nodePublicKey, legacyDeviceIds: [], createdAt: "2026-12-01T00:00:00.000Z", lastSeenAt: "2026-12-01T12:00:00.000Z" }] },
+		"/api/v1/nodes": { items: [{ id: nodeId, name: nodeName, readAccess: false, online: true, host: "mock.local", publicKey: nodePublicKey, createdAt: "2026-12-01T00:00:00.000Z", lastSeenAt: "2026-12-01T12:00:00.000Z" }] },
 		"/api/v1/telemetry": opts.telemetry ?? DEFAULT_TELEMETRY,
 		"/api/v1/statistics": { totals: { sessions: 0, turns: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0 }, byDay: [], byModel: [], byProject: [] },
 		"/api/v1/facets": { devices: [], projects: [], models: [], repositories: [] },
@@ -621,6 +620,8 @@ export async function startMockNodeHub(opts: {
 					host: "mock.local",
 					home: "/home/mock",
 					version: "0.9.0",
+					buildNumber: 2,
+					activeRuns: 0,
 					protocolVersion: 1,
 					role: "admin",
 					capabilities: ["terminal", "agent", "browser", "models", "checkouts", "diagnostics"],

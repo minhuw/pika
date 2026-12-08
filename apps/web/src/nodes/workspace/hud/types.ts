@@ -66,19 +66,15 @@ export interface AgentUsageTelemetry {
 }
 
 export interface AgentContextBreakdown {
-	system: number;
-	cacheRead: number;
-	input: number;
-	thinking: number;
-	output: number;
 	window: number;
-	/** Magpie-style semantic context-window composition (additive optional fields). */
+	/** Canonical semantic context-window composition buckets. */
 	systemPrompt?: number;
 	toolDefinitions?: number;
 	userMessages?: number;
 	assistantText?: number;
 	toolCalls?: number;
 	toolResults?: number;
+	thinking: number;
 }
 
 export interface AgentToolStatsTelemetry {

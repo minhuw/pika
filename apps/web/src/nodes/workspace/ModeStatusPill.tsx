@@ -43,7 +43,6 @@ export interface ModeStatusPillProps {
 	botPermissionMode?: BotPermissionMode;
 	onToggleSwarm?: (nextEnabled: boolean) => void;
 	orchestrationState?: OrchestrationStateSnapshot;
-	swarmBoard?: Record<string, unknown>;
 	onOpenSwarmBoard?: () => void;
 	streamTarget?: AgentStreamTarget;
 	disabled?: boolean;
@@ -55,7 +54,6 @@ export function ModeStatusPill({
 	botPermissionMode,
 	onToggleSwarm,
 	orchestrationState: propOrchestrationState,
-	swarmBoard: propSwarmBoard,
 	onOpenSwarmBoard,
 	streamTarget,
 	disabled = false,
@@ -76,16 +74,15 @@ export function ModeStatusPill({
 		() =>
 			parseOrchestrationView(stream?.orchestrationState ?? propOrchestrationState, {
 				swarmActive: normalizedModes.includes("swarm"),
-				swarmBoard: stream?.swarmBoard ?? propSwarmBoard,
 			}),
-		[normalizedModes, propOrchestrationState, propSwarmBoard, stream?.orchestrationState, stream?.swarmBoard],
+		[normalizedModes, propOrchestrationState, stream?.orchestrationState],
 	);
 
 	const isSwarm = orchView.swarmActive;
 	const summary = orchView.summary;
 	const showSwarmChip = isSwarm || summary.totalCards > 0 || summary.conflictWorkers > 0;
 	const otherModes = useMemo(
-		() => normalizedModes.filter((m) => m !== "selfdrive" && m !== "interactive" && m !== "swarm"),
+		() => normalizedModes.filter((m) => m !== "interactive" && m !== "swarm"),
 		[normalizedModes],
 	);
 

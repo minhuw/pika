@@ -135,22 +135,6 @@ export interface SessionLink {
 	agentType?: string;
 	description?: string;
 	herder?: HerderLink;
-	/** A superagent ticket's child: `{ ticketId, branch, title }`, as its creator wrote it; read it with `linkTicket`. */
-	superagent?: unknown;
-}
-
-/** A superagent ticket's metadata, validated. */
-export interface TicketInfo {
-	id: number;
-	branch?: string;
-	title?: string;
-}
-
-/** A `superagent-report` turn's report header: `#<ticketId> <kind> · <title>`. */
-export interface TraceTurnReport {
-	ticketId: number;
-	kind: string;
-	title: string;
 }
 
 export type SessionKind = "agent" | "conversation";
@@ -263,7 +247,7 @@ export interface Entry {
 export interface ModelRequest {
 	id: string;
 	sessionId: string;
-	fidelity: "payload" | "context";
+	fidelity: "context";
 	api?: string;
 	model?: string;
 	at: string;
@@ -452,8 +436,6 @@ export interface TraceTurn {
 	toolErrors: number;
 	cost: number;
 	tokens: Tokens;
-	/** For a `superagent-report` turn, every report's header, read from the whole text; older servers omit it. */
-	reports?: TraceTurnReport[];
 }
 
 /** A model call: `start` is the assistant message's timestamp, `end` its entry's. */
@@ -534,8 +516,6 @@ export interface TraceChild {
 	tokens: Tokens;
 	cost: number;
 	title: string;
-	/** A superagent ticket's metadata from its link; owner namespace only. */
-	ticket?: TicketInfo;
 }
 
 /**
@@ -570,8 +550,7 @@ export type AuthMode = "password" | "proxy" | "none";
 export interface Me {
 	authenticated: boolean;
 	passwordRequired: boolean;
-	/** Missing from servers older than 0.2. */
-	authMode?: AuthMode;
+	authMode: AuthMode;
 }
 
 /** A signed-in browser, from `GET auth/sessions`. `id` is the first 12 hex characters of the id hash. */
@@ -585,59 +564,13 @@ export interface BrowserSession {
 	current: boolean;
 }
 
-/** A device with a token, from `GET devices`. `createdAt` and `createdVia` describe its token. */
-export interface Device {
-	/** Identity; never changes. Legacy devices use their old name. */
-	id: string;
-	/** Display label; need not be unique. */
-	name: string;
-	createdAt: string;
-	createdVia: "cli" | "pairing" | (string & {});
-	lastSeenAt?: string | null;
-	lastHost?: string | null;
-	/** Whether a device key recognizes the machine when it pairs again. */
-	hasKey: boolean;
-	/** Whether pi agents holding this device's token may search and read every trajectory (scrubbed). */
-	readAccess: boolean;
-}
-
-/** The device a pending pairing was recognized as when it started. */
-export interface PairingMatch {
-	id: string;
-	name: string;
-	by: "token" | "key";
-	/** Whether that device has a token, which approving stops. */
-	active: boolean;
-}
-
-/** A pending pairing request, from `GET pairings`. */
-export interface Pairing {
-	code: string;
-	/** The requested device name. */
-	name: string;
-	host?: string | null;
-	ip?: string | null;
-	pikaVersion?: string | null;
-	requestedAt: string;
-	expiresAt: string;
-	match?: PairingMatch;
-}
-
-/** `POST pairings/:code/approve`. */
-export interface PairingApproval {
-	/** The id the token will belong to. */
-	device: string;
-	name: string;
-	continued: boolean;
-}
-
-/** `GET {base}/api/health`. `features` is missing from servers older than 0.3. */
+/** `GET {base}/api/health`. */
 export interface Health {
 	ok: boolean;
 	version: string;
 	basePath: string;
-	features?: string[];
-	/** The commit the server was built from, 7 hex digits; missing when its build did not record one, as up to 0.3.0. */
+	features: string[];
+	/** The commit the server was built from, 7 hex digits; optional for local/dev builds without git metadata. */
 	revision?: string;
 }
 
@@ -783,7 +716,7 @@ export interface SwarmCard {
 	id: string;
 	title: string;
 	status: SwarmCardStatus;
-	agentId?: string;
+	workerId?: string;
 	agent?: string;
 	note?: string;
 	createdBy: string;
@@ -893,7 +826,7 @@ export interface RawEntry {
 }
 
 // =========================================================================
-// RFC-004 v2 Nodes, Join Tickets, & Legacy Device Adoption
+// RFC-004 v2 Nodes & Join Tickets
 // =========================================================================
 
 export interface NodeSummary {
@@ -902,7 +835,6 @@ export interface NodeSummary {
 	online?: boolean;
 	readAccess: boolean;
 	publicKey?: string | null;
-	legacyDeviceIds: string[];
 	createdAt?: string;
 	lastSeenAt?: string | number | null;
 	lastHost?: string | null;
@@ -917,10 +849,8 @@ export interface NodePatchResult {
 }
 
 export interface JoinTicketAdminClient {
-	spki: string;
-	publicKey?: string;
-	fingerprint?: string;
-	label: string;
+	publicKey: string;
+	label?: string;
 }
 
 export interface CreateJoinTicketRequest {
@@ -932,14 +862,6 @@ export interface JoinTicketIssued {
 	ticket: string;
 	expiresAt: string;
 	expiresAtMs: number;
-}
-
-export interface AdoptDeviceResult {
-	nodeId: string;
-	legacyDeviceId: string;
-	legacyDeviceIds: string[];
-	reboundSessions: number;
-	reboundScopes: number;
 }
 
 // =========================================================================
@@ -1152,7 +1074,7 @@ export interface TelemetryReport {
 	series: TelemetrySeriesPoint[];
 }
 
-// RFC-008 Workspaces, Agents, Project Adoption, Publishing Conflicts, & Deletion Preview.
+// RFC-008 Workspaces, Agents, Project Adoption, & Deletion Preview.
 
 export interface WorkspaceSummary {
 	id: string;
@@ -1211,10 +1133,4 @@ export interface AdoptLocalResult {
 	reboundSessions: number;
 	reboundHerderRuns: number;
 	reboundMemoryScopes: number;
-}
-
-export interface PublishingConflict {
-	legacyName: string;
-	candidates: string[];
-	detectedAt: string;
 }

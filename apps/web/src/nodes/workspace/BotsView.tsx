@@ -26,7 +26,7 @@ import type {
 } from "../../lib/api";
 import { BAR_BUTTON, SidebarGlyph } from "../chrome/Chrome";
 import { tip } from "../chrome/Tooltips";
-import { type AgentThreadState, nodeSupportsBot, type NodeView } from "../client";
+import type { AgentThreadState, NodeView } from "../client";
 import {
 	type AgentCommand,
 	type AgentInfo,
@@ -67,7 +67,6 @@ export interface BotsSidebarProps {
 	bots: readonly BotRecord[];
 	nodes: readonly NodeView[];
 	selectedBotId?: string;
-	botsFeatureEnabled: boolean;
 	loading?: boolean;
 	darwinDesktop?: boolean;
 	onSelectBot: (botId: string) => void;
@@ -80,7 +79,6 @@ export function BotsSidebar({
 	bots,
 	nodes,
 	selectedBotId,
-	botsFeatureEnabled,
 	loading = false,
 	darwinDesktop = false,
 	onSelectBot,
@@ -130,24 +128,13 @@ export function BotsSidebar({
 			<div className="shrink-0 space-y-1.5 px-2 pb-2">
 				<button
 					type="button"
-					disabled={!botsFeatureEnabled}
 					onClick={() => setCreateOpen(true)}
 					data-new-bot=""
-					className="group flex h-[28px] w-full items-center gap-2 rounded-[6px] px-2 text-left text-[13px] font-medium text-ink transition-colors duration-[120ms] ws-nav-row disabled:cursor-not-allowed disabled:opacity-45"
+					className="group flex h-[28px] w-full items-center gap-2 rounded-[6px] px-2 text-left text-[13px] font-medium text-ink transition-colors duration-[120ms] ws-nav-row"
 				>
 					<Plus size={14} {...ICON} className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
 					<span className="min-w-0 flex-1 truncate">New bot</span>
 				</button>
-
-				{!botsFeatureEnabled && (
-					<p
-						role="status"
-						data-bots-sidebar-unavailable=""
-						className="rounded-[6px] border border-[var(--ws-line,var(--color-line))] p-2.5 text-[11px] leading-[1.45] text-muted"
-					>
-						This server does not advertise the <code className="font-mono text-[11px] text-ink">bots</code> feature yet.
-					</p>
-				)}
 			</div>
 
 			<div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3" data-bots-list="">
@@ -217,7 +204,6 @@ export interface BotsCanvasProps {
 	bots: readonly BotRecord[];
 	detail: BotDetailData | null;
 	nodes: readonly NodeView[];
-	botsFeatureEnabled: boolean;
 	loading?: boolean;
 	error?: string | null;
 	onDismissError?: () => void;
@@ -230,7 +216,6 @@ export interface BotsCanvasProps {
 	providersByNode?: ReadonlyMap<string, readonly HarnessModelProvider[]>;
 	clientRoleOf?: (nodeId: string) => ClientRole | undefined;
 	resolveCommands?: (nodeId: string, agentId: string | undefined) => readonly AgentSlashCommand[];
-	supportsAtomicConfigOf?: (nodeId: string) => boolean;
 	storeOwnedOptimistic?: boolean;
 	onConnectProvider?: (nodeId: string, providerId?: string) => void;
 	onCreateBot: (input: CreateBotRequest) => Promise<void>;
@@ -266,7 +251,6 @@ export function BotsCanvas({
 	bots,
 	detail,
 	nodes,
-	botsFeatureEnabled,
 	loading = false,
 	error,
 	onDismissError,
@@ -279,7 +263,6 @@ export function BotsCanvas({
 	providersByNode,
 	clientRoleOf,
 	resolveCommands,
-	supportsAtomicConfigOf,
 	storeOwnedOptimistic = false,
 	onConnectProvider,
 	onCreateBot,
@@ -316,8 +299,7 @@ export function BotsCanvas({
 
 	const bot = detail?.bot ?? null;
 	const hostNode = useMemo(() => (bot?.hostNodeId ? nodes.find((n) => n.info.id === bot.hostNodeId) : undefined), [bot?.hostNodeId, nodes]);
-	const hostSupportsBot = nodeSupportsBot(hostNode);
-	const hostCanRpc = Boolean(hostNode && hostNode.link.kind === "ready" && hostSupportsBot);
+	const hostCanRpc = Boolean(hostNode && hostNode.link.kind === "ready");
 	const sortedNodes = useMemo(
 		() => [...nodes].sort((a, b) => Number(b.info.online) - Number(a.info.online) || a.info.name.localeCompare(b.info.name)),
 		[nodes],
@@ -344,33 +326,6 @@ export function BotsCanvas({
 	const chatThread: AgentThreadState | undefined = chatAgent ? hostNode?.agentThreads?.get(chatAgent.agentId) : undefined;
 	const chatMutationMeta: AgentMutationMeta | undefined = chatAgent ? hostNode?.agentMutationMeta?.get(chatAgent.agentId) : undefined;
 	const hostProviders = hostNode && providersByNode ? (providersByNode.get(hostNode.info.id) ?? []) : [];
-
-	if (!botsFeatureEnabled) {
-		return (
-			<div className="flex min-h-0 flex-1 flex-col bg-[var(--ws-inset,var(--color-page))] text-ink" data-bots-canvas="">
-				<header className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3" data-bots-top-strip="">
-					{!sidebarOpen && onToggleSidebar && (
-						<button type="button" className={BAR_BUTTON} aria-label="Show sidebar" onClick={onToggleSidebar} data-toggle-rail="">
-							<SidebarGlyph open={false} />
-						</button>
-					)}
-					<span className="text-[14px] font-semibold text-ink">Bots</span>
-				</header>
-				<div className="flex min-h-0 flex-1 items-center justify-center p-8" data-bots-feature-unavailable="">
-					<div className="max-w-[420px] space-y-2 text-center">
-						<div className="flex justify-center">
-							<KubaiBotsEmptyHero size={44} />
-						</div>
-						<h2 className="text-[14px] font-semibold text-ink">Bots are not enabled on this server</h2>
-						<p className="text-[13px] leading-[1.5] text-muted">
-							Upgrade your Pika server to a build advertising the <code className="code-chip">bots</code> feature to create persistent
-							autonomous assistants.
-						</p>
-					</div>
-				</div>
-			</div>
-		);
-	}
 
 	if (!bot) {
 		return (
@@ -476,7 +431,6 @@ export function BotsCanvas({
 								<DropdownMenuLabel>Move to machine…</DropdownMenuLabel>
 								{sortedNodes.map((node) => {
 									const isCurrent = node.info.id === bot.hostNodeId;
-									const supports = nodeSupportsBot(node);
 									return (
 										<DropdownMenuItem
 											key={node.info.id}
@@ -494,7 +448,7 @@ export function BotsCanvas({
 											/>
 											<span className={cx("min-w-0 truncate", isCurrent && "font-medium")}>{node.info.name}</span>
 											<DropdownMenuHint className="ml-auto">
-												{!node.info.online ? "Offline" : node.link.kind === "ready" && !supports ? "Update node" : "Online"}
+												{!node.info.online ? "Offline" : "Online"}
 											</DropdownMenuHint>
 										</DropdownMenuItem>
 									);
@@ -569,14 +523,12 @@ export function BotsCanvas({
 					key={bot.id}
 					bot={bot}
 					hostNode={hostNode}
-					hostSupportsBot={hostSupportsBot}
 					chatAgent={chatAgent}
 					chatThread={chatThread}
 					providers={hostProviders}
 					clientRole={hostNode && clientRoleOf ? clientRoleOf(hostNode.info.id) : undefined}
 					mutationMeta={chatMutationMeta}
 					availableCommands={hostNode && resolveCommands ? resolveCommands(hostNode.info.id, chatAgent?.agentId) : undefined}
-					supportsAtomicConfig={Boolean(hostNode && supportsAtomicConfigOf?.(hostNode.info.id))}
 					storeOwnedOptimistic={storeOwnedOptimistic}
 					onConnectProvider={hostNode && onConnectProvider ? (providerId) => onConnectProvider(hostNode.info.id, providerId) : undefined}
 					onSpawnChat={(input) => (hostNode ? onSpawnBotChat(hostNode.info.id, bot.id, input) : Promise.resolve())}

@@ -1,6 +1,6 @@
 import { useQueryClient, type InfiniteData, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
-import { ApiError, useApi } from "../lib/api";
+import { useApi } from "../lib/api";
 import { isLive, TRACE_REFRESH_MS } from "../lib/liveness";
 import type { Entry, Page, SessionDetail, SessionUpdates, Turn } from "../lib/types";
 import { traceKey } from "../trace/data";
@@ -114,8 +114,8 @@ export function useLiveUpdates(sessionId: string, session: SessionDetail | undef
 					applySessionUpdates(queryClient, sessionId, update, refreshTrace);
 					since = update.lastSeq;
 				}
-			} catch (error) {
-				if (error instanceof ApiError && error.status === 404) return;
+			} catch {
+				// Transient network error; retry on the next poll tick.
 			}
 			if (!cancelled && isLive(lastAt)) timer = setTimeout(() => void tick(), LIVE_POLL_MS);
 		};

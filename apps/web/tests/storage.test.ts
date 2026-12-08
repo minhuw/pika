@@ -6,7 +6,7 @@ import { indexedDbName, readStorageBase, storageKey, storagePrefix } from "../sr
 import { initialTheme } from "../src/lib/theme";
 import { IndexedDbKeyStore } from "../src/nodes/identity";
 import { keySettings, saveKeySettings } from "../src/nodes/keys";
-import { loadLayout, saveLayout } from "../src/nodes/layout";
+import { LAYOUT_DEFAULTS, loadLayout, saveLayout } from "../src/nodes/layout";
 import { NodeWorkspaces } from "../src/nodes/workspace/store";
 
 function setMeta(name: string, content: string | null) {
@@ -32,8 +32,8 @@ describe("basePath multi-user browser storage", () => {
 			saveLayout(layout); saveKeySettings(JSON.stringify({ bindings: { quickOpen: [binding] } })); new NodeWorkspaces("n1").setActive(active);
 		};
 		const snapshot = () => [initialTheme(), inGuestView(), loadLayout().rail, keySettings().keymap.bindings.get("quickOpen")?.[0]?.key, new IndexedDbKeyStore().dbName];
-		seed("/u/alice", "dark", true, { railOpen: false, filesOpen: true, rail: 310, files: 360, sidebar: "changes", hidden: true, diffInline: true }, "Cmd+O", "other");
-		seed("/u/bob", "light", false, { railOpen: true, filesOpen: false, rail: 250, files: 280, sidebar: "files", hidden: false, diffInline: false }, "Cmd+P", "place:repo");
+		seed("/u/alice", "dark", true, { ...LAYOUT_DEFAULTS, railOpen: false, filesOpen: true, rail: 310, files: 360, sidebar: "changes", hidden: true, diffInline: true }, "Cmd+O", "other");
+		seed("/u/bob", "light", false, { ...LAYOUT_DEFAULTS, railOpen: true, filesOpen: false, rail: 250, files: 280, sidebar: "files", hidden: false, diffInline: false }, "Cmd+P", "place:repo");
 		expect([localStorage.getItem("/u/alice:pika-theme"), localStorage.getItem("/u/bob:pika-theme"), localStorage.getItem("pika-theme")]).toEqual(["dark", "light", null]);
 		expect(snapshot()).toEqual(["light", false, 250, "p", "pika-nodes:/u/bob"]);
 		setMeta("pika-storage-base", "/u/alice");

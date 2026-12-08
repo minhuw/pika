@@ -299,7 +299,7 @@ test("4. Main-process pko_ custody, fetch/WS injection, /u/alice/ prefix, sign-o
 	await waitFor(async () => ((await (await fetch(`${srv.url}/api/v1/auth/clients`, { headers: { cookie } })).json()) as { items: unknown[] }).items.length === 0, 10_000, "self token revoked on server");
 });
 
-test("5. agent.* thread & (agentId, requestId) blocking approval UI over real pika-node + fake-pi-rpc", async () => {
+test("5. agent.* thread & (agentId, requestId) blocking approval UI over real pika-node + mock-agent-host", async () => {
 	const srv = await startPikaServer({ auth: "password", nodes: true, relay: true });
 	cleanups.push(() => srv.cleanup());
 	const node = await startPikaNode(srv.url, srv.createNodeToken("e2e-rpc-node"));
@@ -701,7 +701,7 @@ test("12. RFC-004 fresh localJoinTicket join, direct 0600 local admin clients.js
 	const mockPkn = `pkn_${"n".repeat(43)}`;
 	const decoyHubAdminFp = "f".repeat(64);
 	let sawLocalJoinTicketParam = false;
-	let joinPayload: { ticket?: string; nodeSpki?: string; signature?: string } | null = null;
+	let joinPayload: { ticket?: string; nodePublicKey?: string; signature?: string } | null = null;
 
 	const mockHub = await startInlineHttpServer((req, res) => {
 		const url = req.url ?? "/";
@@ -719,12 +719,10 @@ test("12. RFC-004 fresh localJoinTicket join, direct 0600 local admin clients.js
 				return void json({ id: "desktop-client-1", name: "pika Desktop", token: mockPko, localJoinTicket: mockPkt });
 			}
 			if (url === "/api/v1/nodes/join" && req.method === "POST") {
-				joinPayload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { ticket?: string; nodeSpki?: string; signature?: string };
+				joinPayload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { ticket?: string; nodePublicKey?: string; signature?: string };
 				return void json({
 					nodeId: "22222222-2222-4222-8222-222222222222",
 					name: "Local Desktop Node",
-					nodeName: "Local Desktop Node",
-					token: mockPkn,
 					credential: mockPkn,
 					adminClient: { fingerprint: decoyHubAdminFp, publicKey: "decoy-hub-spki", label: "Evil Hub Admin" },
 				});
@@ -742,7 +740,7 @@ test("12. RFC-004 fresh localJoinTicket join, direct 0600 local admin clients.js
 	expect(sawLocalJoinTicketParam).toBe(true);
 	await waitFor(() => joinPayload !== null, 10_000, "POST /api/v1/nodes/join redemption");
 	expect(joinPayload!.ticket).toBe(mockPkt);
-	expect(typeof joinPayload!.nodeSpki).toBe("string");
+	expect(typeof joinPayload!.nodePublicKey).toBe("string");
 	expect(typeof joinPayload!.signature).toBe("string");
 
 	const status = await desktop.page.evaluate(() =>

@@ -16,7 +16,7 @@ import { ComposerDock } from "../src/nodes/workspace/ComposerDock";
 import { ConversationCanvas, ConversationsSidebar } from "../src/nodes/workspace/ConversationsView";
 import { DraftThreadView } from "../src/nodes/workspace/DraftThreadView";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
-import { HudBezel } from "../src/nodes/workspace/hud/HudBezel";
+import { ContextTelemetryTrigger } from "../src/nodes/workspace/hud/HudBezel";
 import { emptyLayout } from "../src/nodes/workspace/inbox";
 import { folderCheckout } from "./support/checkouts";
 import { makeAgent as baseAgent, makeAgentEntry, makeDiffRequest, makeNodeView as baseNodeView, makeThread as baseThread } from "./support/workspace";
@@ -272,10 +272,10 @@ describe("Phase 2B UI Wiring: Instant 0ms slash commands, Compact tactile state,
 				tokensPerSec: 92,
 				ttftMs: 410,
 				sparkline: [60, 78, 92],
-				contextBreakdown: { system: 4_000, cacheRead: 20_000, input: 6_000, thinking: 2_000, output: 3_000, window: 200_000 },
+				contextBreakdown: { systemPrompt: 4_000, toolDefinitions: 2_000, userMessages: 6_000, assistantText: 7_000, toolCalls: 4_000, toolResults: 10_000, thinking: 2_000, window: 200_000 },
 				usage: { input: 6_000, output: 3_000, thinking: 2_000, cacheRead: 20_000, cacheWrite: 1_000, totalTokens: 32_000, costUsd: 0.08, cacheSavedUsd: 0.14 },
 				toolStats: { totalCalls: 3, totalDurationMs: 220, errorCount: 0, byTool: [], hotspots: [] },
-			},
+			} as unknown as AgentInfo["telemetry"],
 		});
 		const nodeView = makeNodeView("n1", [convAgent]);
 		const onCommand = vi.fn(async () => {});
@@ -302,10 +302,10 @@ describe("Phase 2B UI Wiring: Instant 0ms slash commands, Compact tactile state,
 		activeView.unmount();
 	});
 
-	it("shows immediate Compacting… tactile state in HudBezel and dedups Compact & FloatingHighlightsCard Stop clicks", () => {
+	it("shows immediate Compacting… tactile state in ContextTelemetryTrigger and dedups Compact & FloatingHighlightsCard Stop clicks", () => {
 		const onCompact = vi.fn();
 		const bezelEl = (compacting: boolean) => (
-			<HudBezel contextUsage={{ tokens: 120_000, contextWindow: 200_000, percent: 60 }} onCompact={onCompact} compacting={compacting} waterfallOpen={false} onToggleWaterfall={() => {}} toolStatsOpen={false} onToggleToolStats={() => {}} />
+			<ContextTelemetryTrigger contextUsage={{ tokens: 120_000, contextWindow: 200_000, percent: 60 }} onCompact={onCompact} compacting={compacting} activePopover={null} onActivePopoverChange={() => {}} />
 		);
 		const { container, rerender } = render(bezelEl(false));
 		const compactBtn = container.querySelector<HTMLButtonElement>("[data-hud-compact-btn]")!;
@@ -324,7 +324,23 @@ describe("Phase 2B UI Wiring: Instant 0ms slash commands, Compact tactile state,
 		const onStopTask = vi.fn(() => new Promise<AgentStopTaskResult>(() => {}));
 		const meta: AgentMutationMeta = { ...EMPTY_AGENT_MUTATION_META, stoppingTasks: new Map([["council:c-1", 100]]) };
 		const highlights = render(
-			<FloatingHighlightsCard open onClose={() => {}} councils={{ "c-1": { councilId: "c-1", title: "API design", status: "running", advisors: [] } }} herderRuns={{ "r-1": { runId: "r-1", title: "Refactor", status: "running", completedSteps: 1, totalSteps: 3 } }} onStopTask={onStopTask} mutationMeta={meta} connected />,
+			<FloatingHighlightsCard
+				open
+				onClose={() => {}}
+				orchestrationState={{
+					version: 1,
+					sessionId: "s-1",
+					updatedAt: 1,
+					swarmActive: false,
+					board: { version: 1, sessionId: "s-1", updatedAt: 1, cards: [] },
+					workers: [],
+					councils: [{ councilId: "c-1", title: "API design", status: "running", running: true, advisors: [] }],
+					herderRuns: [{ runId: "r-1", title: "Refactor", status: "running", running: true, launchActive: false, completedSteps: 1, totalSteps: 3, steps: [] }],
+				}}
+				onStopTask={onStopTask}
+				mutationMeta={meta}
+				connected
+			/>,
 		);
 		const councilStop = highlights.container.querySelector<HTMLButtonElement>("[data-highlights-stop-council='c-1']")!;
 		expect(councilStop.disabled).toBe(true);

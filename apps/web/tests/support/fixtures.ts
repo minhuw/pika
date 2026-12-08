@@ -1,6 +1,5 @@
 // Fixtures shaped like pi session JSONL lines (session-format.md, message-types.md).
-import type { BrowserSession, Device, Entry, OnlineSession, RawEntry, RelayEvent, SessionDetail, Turn } from "../../src/lib/types";
-import type { FakePairing } from "./server";
+import type { BrowserSession, Entry, OnlineSession, RawEntry, RelayEvent, SessionDetail, Turn } from "../../src/lib/types";
 
 const T0 = Date.parse("2026-10-20T09:00:00.000Z");
 
@@ -142,27 +141,6 @@ export function turn(index: number, startSeq: number, endSeq: number, extra: Par
 		cost: 0.31,
 		tokens: { input: 1000, output: 200, cacheRead: 5000, cacheWrite: 0 },
 		finalText: `Final answer ${index + 1}`,
-		...extra,
-	};
-}
-
-/** A device with a token; its name defaults to its id, as for a device from before ids. */
-export function device(id: string, extra: Partial<Device> = {}): Device {
-	const name = extra.name ?? id;
-	return { id, name, createdAt: iso(0), createdVia: "cli", lastSeenAt: iso(3_600_000), lastHost: `${name}.lan`, hasKey: false, readAccess: true, ...extra };
-}
-
-/** A pending pairing requesting `name`, requested `agoMs` before now; it expires ten minutes after that. */
-export function pairing(code: string, name: string, agoMs = 30_000, extra: Partial<FakePairing> = {}): FakePairing {
-	const requested = Date.now() - agoMs;
-	return {
-		code,
-		name,
-		host: `${name}.local`,
-		ip: "192.168.1.20",
-		pikaVersion: "0.2.0",
-		requestedAt: new Date(requested).toISOString(),
-		expiresAt: new Date(requested + 600_000).toISOString(),
 		...extra,
 	};
 }

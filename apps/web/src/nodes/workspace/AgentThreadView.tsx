@@ -62,7 +62,6 @@ export interface AgentThreadViewProps {
 	onReadEntry?: (agentId: string, entryId: string) => Promise<string>;
 	onCommand: (agentId: string, command: AgentCommand) => Promise<void>;
 	onPrewarm?: (agentId: string) => void;
-	supportsAtomicConfig?: boolean;
 	onRespond: (agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
 	onStop: (agentId: string, signal?: AgentSignal) => Promise<void>;
 	onStopTask?: (agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
@@ -862,10 +861,6 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 export function LiveOrchestrationInspector({
 	selection,
 	fallbackOrchestrationState,
-	fallbackSwarmBoard,
-	fallbackSubagents,
-	fallbackHerderRuns,
-	fallbackCouncils,
 	swarmActive = false,
 	connected,
 	onClose,
@@ -876,10 +871,6 @@ export function LiveOrchestrationInspector({
 }: {
 	selection: OrchestrationSelection;
 	fallbackOrchestrationState?: OrchestrationStateSnapshot;
-	fallbackSwarmBoard?: Record<string, unknown>;
-	fallbackSubagents?: Record<string, unknown>;
-	fallbackHerderRuns?: Readonly<Record<string, Record<string, unknown>>>;
-	fallbackCouncils?: Readonly<Record<string, Record<string, unknown>>>;
 	swarmActive?: boolean;
 	connected: boolean;
 	onClose: () => void;
@@ -890,21 +881,11 @@ export function LiveOrchestrationInspector({
 }) {
 	const stream = useOptionalTargetAgentStream();
 	const orchestrationState = stream?.orchestrationState ?? fallbackOrchestrationState;
-	const swarmBoard = stream?.swarmBoard ?? fallbackSwarmBoard;
-	const subagentsTelemetry = stream?.subagentsTelemetry ?? fallbackSubagents;
-	const herderRuns = stream && Object.keys(stream.herderRuns).length > 0 ? stream.herderRuns : fallbackHerderRuns;
-	const councils = stream?.councils ?? fallbackCouncils;
 
 	const liveSelection = useMemo<OrchestrationSelection>(() => {
-		const view = parseOrchestrationView(orchestrationState, {
-			swarmActive,
-			swarmBoard,
-			subagentsTelemetry,
-			herderRuns,
-			councils,
-		});
+		const view = parseOrchestrationView(orchestrationState, { swarmActive });
 		return resolveLiveOrchestrationSelection(selection, view);
-	}, [councils, herderRuns, orchestrationState, selection, subagentsTelemetry, swarmActive, swarmBoard]);
+	}, [orchestrationState, selection, swarmActive]);
 
 	return (
 		<OrchestrationInspector
@@ -918,9 +899,6 @@ export function LiveOrchestrationInspector({
 		/>
 	);
 }
-
-/** @deprecated Prefer `LiveOrchestrationInspector`. */
-export const LiveDescendantInspector = LiveOrchestrationInspector;
 
 export interface AgentOverflowMenuProps {
 	agent: AgentInfo;
@@ -1043,21 +1021,15 @@ export function AgentHighlightsCard(opts: {
 	onStopTask?: (agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
 	onOrchestrationCommand?: (command: AgentOrchestrationCommand) => Promise<void>;
 	mutationMeta: AgentMutationMeta; highlightsHudProps: Partial<FloatingHighlightsCardProps>;
-	connected: boolean; modeLabel?: string; runState?: AgentRunState;
+	connected: boolean;
 }) {
 	return (
 		<FloatingHighlightsCard
 			open={opts.open}
 			onClose={opts.onClose}
-			{...(opts.modeLabel ? { modeLabel: opts.modeLabel } : {})}
-			{...(opts.runState ? { runState: opts.runState, contextUsage: opts.agent.contextUsage } : {})}
 			orchestrationState={opts.thread?.orchestrationState}
-			swarmBoard={opts.thread?.swarmBoard}
 			swarmActive={opts.swarmActive}
 			onClearSwarmSettled={opts.onClearSwarmSettled}
-			subagentsTelemetry={opts.thread?.subagentsTelemetry}
-			herderRuns={opts.thread?.herderRuns}
-			councils={opts.thread?.councils}
 			processes={opts.thread?.processes}
 			changedFiles={opts.changedFileItems}
 			onSelectChangedFile={opts.onSelectChangedFile}
@@ -1084,10 +1056,6 @@ export function AgentDescendantOverlay(opts: {
 		<LiveOrchestrationInspector
 			selection={opts.selection}
 			fallbackOrchestrationState={opts.thread?.orchestrationState}
-			fallbackSwarmBoard={opts.thread?.swarmBoard}
-			fallbackSubagents={opts.thread?.subagentsTelemetry}
-			fallbackHerderRuns={opts.thread?.herderRuns}
-			fallbackCouncils={opts.thread?.councils}
 			swarmActive={Boolean(opts.swarmActive)}
 			connected={opts.connected}
 			onClose={opts.onClose}
@@ -1108,7 +1076,7 @@ export function buildAgentLiveComposerProps(opts: {
 		sessionModes: agent?.sessionModes,
 		...(agent?.botPermissionMode ? { botPermissionMode: agent.botPermissionMode } : {}),
 		onToggleSwarm: ctrl.handleToggleSwarm,
-		orchestrationState: thread?.orchestrationState, swarmBoard: thread?.swarmBoard, onOpenSwarmBoard: compact ? undefined : ctrl.handleOpenHighlights,
+		orchestrationState: thread?.orchestrationState, onOpenSwarmBoard: compact ? undefined : ctrl.handleOpenHighlights,
 		contextUsage: agent?.contextUsage, onCompact: () => void ctrl.runCmd({ type: "compact" }), compacting: ctrl.compacting,
 		mutationMeta: ctrl.effectiveMutationMeta,
 		onAbort: () => void ctrl.runCmd({ type: "abort" }),
@@ -1142,17 +1110,6 @@ export function AgentThreadTranscriptBody({
 			if (!prevWasSpec) setInspectedDescendant(null);
 		}
 	}, [agentId]);
-
-	const modeLabel = useMemo(() => {
-		const modes = (agent.sessionModes ?? []).map((mode) => mode.trim().toLowerCase()).filter(Boolean);
-		const labels: string[] = [];
-		for (const mode of modes) {
-			if (mode === "selfdrive" || mode === "interactive") continue;
-			const pretty = mode[0]!.toUpperCase() + mode.slice(1);
-			if (!labels.includes(pretty)) labels.push(pretty);
-		}
-		return labels.length > 0 ? labels.join(" · ") : undefined;
-	}, [agent.sessionModes]);
 
 	const entries = thread?.entries ?? [];
 	const fallbackStreamingMessages = thread?.streamingMessages ?? [];
@@ -1321,7 +1278,7 @@ export function AgentThreadTranscriptBody({
 				</div>
 				{renderInspector && !compact && (
 					<AgentHighlightsCard
-						open={effectiveHighlightsOpen} onClose={handleCloseHighlights} agent={agent} thread={thread} modeLabel={modeLabel} runState={runState}
+						open={effectiveHighlightsOpen} onClose={handleCloseHighlights} agent={agent} thread={thread}
 						swarmActive={swarmActive} onClearSwarmSettled={() => void runCmd({ type: "orchestration", action: "board_clear" })}
 						changedFileItems={changedFileItems} onSelectChangedFile={onSelectChangedFile} onSelectDescendant={setInspectedDescendant}
 						onStopTask={onStopTask} onOrchestrationCommand={handleOrchestrationCommand} mutationMeta={effectiveMutationMeta} highlightsHudProps={highlightsHudProps} connected={connected}
@@ -1342,11 +1299,11 @@ export function AgentThreadTranscriptBody({
 export function AgentThreadView(props: AgentThreadViewProps) {
 	const {
 		node, nodeName, home, agent, thread, connected, clientRole, providers = [], changedFileItems,
-		onSelectChangedFile, onConnectProvider, onPrewarm, supportsAtomicConfig = false, onStopTask,
+		onSelectChangedFile, onConnectProvider, onPrewarm, onStopTask,
 		surfaceChips, onDismissSurfaceChip, streamSource, compact = false, hideHeader = false, mountKey, storeOwnedOptimistic = false,
 	} = props;
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
-	const ctrl = useAgentThreadController({ ...props, active: true, resetDraftOnSwitch: true, supportsAtomicConfig, storeOwnedOptimistic });
+	const ctrl = useAgentThreadController({ ...props, active: true, resetDraftOnSwitch: true, storeOwnedOptimistic });
 	const streamTarget = useMemo(
 		() => (resolvedStreamSource && ctrl.agentId ? { source: resolvedStreamSource, node, agentId: ctrl.agentId } : null),
 		[ctrl.agentId, node, resolvedStreamSource],
@@ -1406,7 +1363,6 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 							provider={agent.provider}
 							modelId={agent.model}
 							onSelectModel={ctrl.handleSelectModel}
-							supportsAtomicConfig={supportsAtomicConfig}
 							canManageProviders={clientRole === "admin"}
 							onConnectProvider={onConnectProvider}
 							thinking={isThinkingLevel(agent.thinking) ? agent.thinking : undefined}

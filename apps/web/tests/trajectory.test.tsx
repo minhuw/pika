@@ -9,9 +9,7 @@ import { LADDER_OPEN_KEY } from "../src/trace/Ladder";
 import { assistantMessage, entry, header, iso, summary, toolCall, toolResultMessage, turn, userMessage } from "./support/fixtures";
 import { installMatchMedia } from "./support/media";
 import { firstRender, largeSessionTest, mockLayout, renderApp } from "./support/render";
-import { anthropicPayload, modelRequest } from "./support/requests";
 import { createFakeServer, traceOf, type FakeSession } from "./support/server";
-import { ticketFamily } from "./support/tickets";
 import { entryCalls, inspector, key, manyTurns, row, rows, selected, session, slideOver } from "./support/trajectory";
 
 const q = <T extends HTMLElement = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel);
@@ -156,23 +154,7 @@ describe("trajectory ledger", () => {
 		expect(entryCalls(server.calls)).toHaveLength(4);
 	});
 
-	it("shows what the model saw in the Context tab, with the drawer's attributes", async () => {
-		const { server } = open("/s/t1", { sessions: [session()], requests: [modelRequest("r1", anthropicPayload)] });
-		click(await waitFor(() => row("[data-seq='2'][data-kind='llm']"), firstRender));
-		await waitFor(() => expect(within(inspector()).getByRole("button", { name: /Thinking/ })).toBeTruthy());
-		expect([inspector().textContent, q("[data-usage]", inspector())?.textContent]).toEqual([expect.stringContaining("npm test"), expect.stringContaining("8,000")]);
-		clickTab("Context");
-		const panel = await waitContext("r1");
-		expect([server.calls.includes("/api/v1/requests/r1"), q("[data-system-sections]", panel) !== null]).toEqual([true, true]);
-		clickBtn("1 tool declaration", panel);
-		clickBtn("Show the reconstructed request", panel);
-		expect([q("[data-tool-decl='read']", panel) !== null, q("[data-raw-json]", panel) !== null]).toEqual([true, true]);
-		expect(within(panel).getByText("Anthropic messages")).toBeTruthy();
-		click(row("[data-seq='9']"));
-		await waitFor(() => expect(inspector().textContent).toContain("No request or context snapshot was captured"));
-	});
-
-	it("reconstructs inline pi-extensions.context-snapshot in the Context tab even when requestId is absent or isError is set", async () => {
+	it("reconstructs inline pi-extensions.context-snapshot in the Context tab and reports missing snapshot when absent", async () => {
 		const entries: Entry[] = [
 			entry(0, header("t-inline")),
 			entry(1, { type: "custom", id: "snap-1", parentId: null, timestamp: "2026-10-20T09:00:00.500Z", customType: "pi-extensions.context-snapshot", data: { hash: "h-inline", sections: { preamble: "System from inline snapshot" }, tools: [{ name: "read", description: "Read file", parameters: { type: "object" } }] } } as unknown as RawEntry),
@@ -182,7 +164,11 @@ describe("trajectory ledger", () => {
 		const { server } = open("/s/t-inline", { sessions: [{ detail: summary("t-inline", { entryCount: entries.length }), entries, turns: [turn(0, 2, 3, { userText: "Inspect inline context", modelCalls: 1, toolCalls: 0 })] }] });
 		click(await waitFor(() => row("[data-seq='3'][data-kind='llm']"), firstRender));
 		clickTab("Context");
-		expectText((await waitContext("3")).textContent, ["System from inline snapshot", "Inspect inline context"]);
+		const panel = await waitContext("3");
+		expectText(panel.textContent, ["System from inline snapshot", "Inspect inline context"]);
+		clickBtn("1 tool declaration", panel);
+		clickBtn("Show the reconstructed request", panel);
+		expect([q("[data-tool-decl='read']", panel) !== null, q("[data-raw-json]", panel) !== null]).toEqual([true, true]);
 		expect(server.calls.some((c) => c.startsWith("/api/v1/requests/"))).toBe(false);
 	});
 
@@ -405,13 +391,6 @@ describe("session views", () => {
 		second.unmount();
 		renderApp("/s/t1?view=trajectory", server.fetch);
 		await waitEl("[data-trajectory]");
-	});
-
-	it("falls back to the transcript when the server has no trace route", async () => {
-		open("/s/t1", { sessions: [session()], trace: false });
-		expect(await screen.findByText("Transcript only", {}, firstRender)).toBeTruthy();
-		expect(await screen.findByText("Thanks", { selector: "[data-turn] p" })).toBeTruthy();
-		expect(q("[data-trajectory]")).toBeNull();
 	});
 
 	it.each([
@@ -640,33 +619,4 @@ describe("trajectory virtualization", () => {
 		}
 		expect([Math.max(...rowData("seq").map(Number)) > 4000, entryCalls(server.calls)]).toEqual([true, []]);
 	}, largeSessionTest);
-});
-
-describe("superagent tickets in the trajectory", () => {
-	it("nests each ticket under its ticket_create call, notes that it ran past the call, and labels report turns", async () => {
-		open("/s/main", { sessions: ticketFamily() });
-		await waitFor(() => expect(qAll("[data-ledger-row][data-kind='agent']")).toHaveLength(3), { timeout: 4000 });
-		const calls = qAll("[data-ledger-row][data-kind='agent']");
-		expect(calls.map((n) => [q("[data-badge]", n)?.textContent, q("[data-ticket-badge]", n)?.textContent])).toEqual([["TICKET", "#1"], ["TICKET", "#2"], ["TICKET", "#3"]]);
-		expect([q("[data-ticket-badge]", calls[1])?.getAttribute("title"), q("[data-ran-past]", calls[0])?.textContent, q("[data-ran-past]", calls[1])?.textContent]).toEqual([
-			"Ticket #2 · pi/2-add-retries", "background · ran 4m after the call returned", "background · ran 6m 57s after the call returned",
-		]);
-		clickBtn("Expand subagent", calls[0]);
-		await waitFor(() => expect(qAll("[data-ledger-row][data-depth='1']").length).toBeGreaterThan(0));
-		const nested = qAll("[data-ledger-row][data-depth='1']");
-		expect([nested.filter((n) => n.dataset.kind === "agent").map((n) => q("[data-badge]", n)?.textContent), nested.at(-1)?.dataset.seq]).toEqual([["AGENT", "AGENT"], "6"]);
-		const head = (i: number) => q(`[data-turn='${i}'][data-turn-head]`)!;
-		expect([q("[data-turn-reports]", head(1))?.textContent, qAll("[data-report-tag]", head(1)).map((n) => n.dataset.reportTone)]).toEqual(["#1 readyFix the parser", ["attention"]]);
-		const batch = q("[data-turn-reports]", head(2))!;
-		expect([batch.dataset.turnReports, batch.textContent, qAll("[data-report-tag]", batch).map((n) => `${n.textContent}:${n.dataset.reportTone}`)]).toEqual([
-			"2", expect.stringContaining("2 ticket reports"), ["#2 question:attention", "#3 merged:settled"],
-		]);
-		expect([q("[data-turn-reports]", head(4)), q("[data-turn-start]", head(4))?.getAttribute("title")]).toEqual([null, "relay-message"]);
-	});
-
-	it("gives concurrent tickets their own overview rows, the subagents label on the first", async () => {
-		open("/s/main", { sessions: ticketFamily() });
-		const gutter = q("[data-overview-rows]", await waitEl("[data-overview]"))!;
-		expect([qAll("span", gutter).map((n) => n.textContent), gutter.style.height]).toEqual([["Turns", "Model calls", "Tools", "Subagents"], "125px"]);
-	});
 });

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { ApiError, type MagpieSettingsResponse, type PutMagpieSettingsRequest, useApi } from "../lib/api";
+import { type MagpieSettingsResponse, type PutMagpieSettingsRequest, useApi } from "../lib/api";
 import { Icon } from "./icons";
 import { Callout, cx, ErrorState, Pill, SkeletonLines } from "./ui";
 import { Button } from "./ui-shadcn/button";
@@ -32,14 +32,7 @@ export function MagpieSettingsSection({ onSynced, onFeedback, defaultOverridesOp
 
 	const query = useQuery({
 		queryKey: MAGPIE_SETTINGS_KEY,
-		queryFn: async () => {
-			try {
-				return await api.magpieSettings();
-			} catch (cause) {
-				if (cause instanceof ApiError && cause.status === 404) return null;
-				throw cause;
-			}
-		},
+		queryFn: () => api.magpieSettings(),
 		retry: false,
 	});
 
@@ -211,7 +204,7 @@ export function MagpieSettingsSection({ onSynced, onFeedback, defaultOverridesOp
 		);
 	}
 
-	if (query.isError) {
+	if (query.isError || !data) {
 		return (
 			<section aria-labelledby="magpie-settings-title" data-magpie-settings="">
 				<h2 id="magpie-settings-title" className="text-[14px] font-semibold text-ink">
@@ -220,19 +213,6 @@ export function MagpieSettingsSection({ onSynced, onFeedback, defaultOverridesOp
 				<div className="mt-3">
 					<ErrorState error={query.error} onRetry={() => void query.refetch()} />
 				</div>
-			</section>
-		);
-	}
-
-	if (data == null) {
-		return (
-			<section aria-labelledby="magpie-settings-title" data-magpie-settings="">
-				<h2 id="magpie-settings-title" className="text-[14px] font-semibold text-ink">
-					Magpie Gateway
-				</h2>
-				<p className="mt-1 text-[12px] text-muted">
-					This server version does not support synced Magpie vault settings yet. Update the Pika server or Worker to enable multi-node sync.
-				</p>
 			</section>
 		);
 	}

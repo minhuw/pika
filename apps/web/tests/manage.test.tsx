@@ -139,15 +139,17 @@ describe("public pages", () => {
 
 describe("deleting a project", () => {
 	function settingsServer() {
-		const source = createFakeServer({ sessions: [...family(), { ...session(), detail: summary("p2", { project: "my widgets" }) }] });
-		let settings: PublishingSettings = { projects: [{ project: "my widgets", sessionCount: 1, hiddenCount: 0, published: true }, { project: "pika", sessionCount: 3, hiddenCount: 2, published: false }] };
+		const widgetsKey = "repo:https://github.com/org/my-widgets";
+		const pikaKey = "repo:https://github.com/org/pika";
+		const source = createFakeServer({ sessions: [...family().map((s) => ({ ...s, detail: { ...s.detail, projectKey: pikaKey } })), { ...session(), detail: summary("p2", { project: "my widgets", projectKey: widgetsKey }) }] });
+		let settings: PublishingSettings = { projects: [{ project: "my widgets", projectKey: widgetsKey, sessionCount: 1, hiddenCount: 0, published: true }, { project: "pika", projectKey: pikaKey, sessionCount: 3, hiddenCount: 2, published: false }] };
 		const fetchFn: typeof fetch = async (input, init) => {
 			if (String(input) === "/api/v1/settings/publishing") return jsonResponse(settings);
 			const res = await source.fetch(input, init);
 			if (init?.method === "DELETE" && res.ok) settings = { projects: settings.projects.filter((p) => p.project !== "my widgets") };
 			return res;
 		};
-		return { fetch: fetchFn, source };
+		return { fetch: fetchFn, source, widgetsKey };
 	}
 	const openProjectDialog = async (name: string, fetchImpl: typeof fetch) => {
 		renderApp("/settings/publishing", fetchImpl);
@@ -167,7 +169,8 @@ describe("deleting a project", () => {
 		fireEvent.change(input, { target: { value: "my widgets" } });
 		expect(confirm.disabled).toBe(false);
 		fireEvent.click(confirm);
-		expect([Boolean(await screen.findByText("Deleted my widgets: 1 session and 0 Herder runs.")), qDialog(), mutPairs(server.source)]).toEqual([true, null, [["DELETE", "/api/v1/projects/my%20widgets"]]]);
+		expect([Boolean(await screen.findByText("Deleted my widgets: 1 session and 0 Herder runs.")), qDialog(), mutPairs(server.source)]).toEqual([true, null, [["DELETE", "/api/v1/projects"]]]);
+		expect(server.source.calls).toContain(`/api/v1/projects?projectKey=${encodeURIComponent(server.widgetsKey)}`);
 		await waitFor(() => expect(document.querySelector('[data-publishing-project="my widgets"]')).toBeNull());
 	});
 	it("ignores Cancel, Escape, and the backdrop while the deletion runs", async () => {

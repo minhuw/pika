@@ -33,9 +33,9 @@ const callsWith = (calls: string[], part: string) => calls.filter((c) => c.inclu
 const waitWorking = () => screen.findByText("Working on it", { selector: "[data-final-answer] p" }, firstRender);
 const findEntryP = (text: string) => screen.findByText(text, { selector: "[data-entry-seq] p" });
 const waitUpdate = (calls: string[], since: number, id = "live") => waitFor(() => expect(calls).toContain(`/api/v1/sessions/${id}/updates?since=${since}`));
-function openLive({ ageMs = 10_000, updates = true } = {}) {
+function openLive({ ageMs = 10_000 } = {}) {
 	const fixture = liveSession(new Date(Date.now() - ageMs).toISOString());
-	const server = createFakeServer({ sessions: [fixture], updates });
+	const server = createFakeServer({ sessions: [fixture] });
 	renderApp("/s/live?view=transcript", server.fetch);
 	return { fixture, server };
 }
@@ -74,14 +74,6 @@ describe("live updates", () => {
 		await tick(LIVE_POLL_MS);
 		await waitFor(() => expect(entryCalls(server.calls)).toContain("/api/v1/sessions/live/entries?from=3&to=5&limit=200"));
 		expect(await findEntryP("Finished the second prompt")).toBeTruthy();
-	});
-	it("stops polling when the server has no updates route", async () => {
-		const { fixture, server } = openLive({ updates: false });
-		await waitWorking();
-		grow(fixture);
-		await tick(LIVE_POLL_MS * 3);
-		expect(callsWith(server.calls, "/updates")).toEqual(["/api/v1/sessions/live/updates?since=4"]);
-		expect([callsWith(server.calls, "/turns").length, server.calls.filter((c) => c === "/api/v1/sessions/live").length, callsWith(server.calls, "/trace").length]).toEqual([1, 1, 1]);
 	});
 	it("refetches the turns list when the update is truncated", async () => {
 		const { fixture, server } = openLive();

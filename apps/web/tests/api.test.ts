@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { ApiError, authModeOf, PikaApi } from "../src/lib/api";
+import { ApiError, PikaApi } from "../src/lib/api";
 import { normalizeBase, readBasePath, withBase } from "../src/lib/base";
-import { deviceLabel, deviceOptions, formatCountdown, isValidDeviceName, normalizePairingCode, shortUserAgent } from "../src/lib/devices";
+import { deviceLabel, deviceOptions, isValidDeviceName, shortUserAgent } from "../src/lib/devices";
 import { jsonResponse } from "./support/workspace";
 
 const okFetch = (body: unknown = { items: [] }) => vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => jsonResponse(body));
@@ -29,7 +29,7 @@ describe("PikaApi", () => {
 			[() => api.facets(), "facets"], [() => api.sessions({ device: "mini", root: true }, "c2", 50), "sessions?device=mini&root=true&cursor=c2&limit=50"],
 			[() => api.session("abc/def"), "sessions/abc%2Fdef"], [() => api.turns("abc", undefined, 100), "sessions/abc/turns?limit=100"],
 			[() => api.entries("abc", { from: 3, to: 9, limit: 200 }), "sessions/abc/entries?from=3&to=9&limit=200"],
-			[() => api.modelRequest("r1"), "requests/r1"], [() => api.herderRuns(), "herder/runs"],
+			[() => api.herderRuns(), "herder/runs"],
 			[() => api.searchSessions({ q: "hello world" }), "search?q=hello+world&group=session&prefix=true"],
 		];
 		for (const [fn] of reads) await fn();
@@ -47,16 +47,14 @@ describe("PikaApi", () => {
 		const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
 		expect([url, init.method, init.credentials, JSON.parse(String(init.body))]).toEqual(["/pika/api/v1/login", "POST", "same-origin", { password: "secret" }]);
 	});
-	it("sends state-changing device, pairing, and session calls as JSON POSTs, PATCHes, or DELETEs", async () => {
+	it("sends state-changing node and browser session calls as JSON POSTs, PATCHes, or DELETEs", async () => {
 		const fetchImpl = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 204 }));
 		const api = new PikaApi("/pika", fetchImpl as unknown as typeof fetch);
 		const cases: [() => Promise<unknown>, string, string?, unknown?][] = [
-			[() => api.me(), "me"], [() => api.devices(), "devices"], [() => api.pairings(), "pairings"], [() => api.browserSessions(), "auth/sessions"],
-			[() => api.approvePairing("K7QM-3XRP", { name: "studio", continues: null }), "pairings/K7QM-3XRP/approve", "POST", { name: "studio", continues: null }],
-			[() => api.approvePairing("K7QM-3XRP", { name: "Studio Mac", continues: "my.mac" }), "pairings/K7QM-3XRP/approve", "POST", { name: "Studio Mac", continues: "my.mac" }],
-			[() => api.denyPairing("K7QM-3XRP"), "pairings/K7QM-3XRP/deny", "POST", {}],
-			[() => api.revokeDevice("my.mac"), "devices/my.mac", "DELETE"], [() => api.revokeDevice("a/b c?"), "devices/a%2Fb%20c%3F", "DELETE"],
-			[() => api.renameDevice("4f1c2b9e-0d7a-4c3e-9b8f-2a6d5e1c0b7a", "Studio Mac"), "devices/4f1c2b9e-0d7a-4c3e-9b8f-2a6d5e1c0b7a", "PATCH", { name: "Studio Mac" }],
+			[() => api.me(), "me"], [() => api.listNodes(), "nodes"], [() => api.browserSessions(), "auth/sessions"],
+			[() => api.patchNode("n1", { name: "Studio Mac", readAccess: true }), "nodes/n1", "PATCH", { name: "Studio Mac", readAccess: true }],
+			[() => api.deleteNode("a/b c?"), "nodes/a%2Fb%20c%3F", "DELETE"],
+			[() => api.createJoinTicket({ name: "gpu-box", adminClient: { publicKey: "AQID", label: "Browser" } }), "nodes/join-tickets", "POST", { name: "gpu-box", adminClient: { publicKey: "AQID", label: "Browser" } }],
 			[() => api.deleteBrowserSession("0123456789ab"), "auth/sessions/0123456789ab", "DELETE"],
 			[() => api.revokeAllBrowserSessions(), "auth/sessions/revoke-all", "POST", {}], [() => api.logout(), "logout", "POST", {}],
 		];
@@ -72,12 +70,6 @@ describe("PikaApi", () => {
 		expect(fromBody).toBeInstanceOf(ApiError);
 		expect([fromBody, (fromHeader as ApiError).retryAfter]).toEqual([expect.objectContaining({ message: "too_many_attempts", retryAfter: 120 }), 30]);
 	});
-	it("derives the auth mode for servers that predate it", () => {
-		expect([
-			authModeOf({ authenticated: true, passwordRequired: false, authMode: "proxy" }), authModeOf({ authenticated: false, passwordRequired: true }),
-			authModeOf({ authenticated: true, passwordRequired: false }), authModeOf(undefined),
-		]).toEqual(["proxy", "password", "none", undefined]);
-	});
 	it("throws ApiError with the status and server error", async () => {
 		const error = await new PikaApi("/", (async () => jsonResponse({ error: "not found" }, 404)) as typeof fetch).session("missing").catch((e: unknown) => e);
 		expect(error).toBeInstanceOf(ApiError);
@@ -86,9 +78,6 @@ describe("PikaApi", () => {
 });
 
 describe("device helpers", () => {
-	it("matches pairing codes case-insensitively, with or without the hyphen", () => {
-		for (const code of ["k7qm-3xrp", "K7QM3XRP", " k7qm 3xrp "]) expect(normalizePairingCode(code)).toBe("K7QM3XRP");
-	});
 	it("checks device names like the server", () => {
 		for (const ok of ["mini.lan_2-a", "Minhu's MacBook Pro", "工作站 ☕", "  padded  ", "x".repeat(64), ` ${"x".repeat(64)} `, "😀".repeat(64)]) expect(isValidDeviceName(ok), JSON.stringify(ok)).toBe(true);
 		for (const bad of ["", "   ", "x".repeat(65), "😀".repeat(65), "a\tb", "a\nb", "a\u0000b", "a\u007fb", "a\u0085b", "a\u2028b", "a\u2029b", "a\ud800b"]) expect(isValidDeviceName(bad), JSON.stringify(bad)).toBe(false);
@@ -102,9 +91,6 @@ describe("device helpers", () => {
 		])).toEqual([
 			{ value: "4f1c2b9e-0d7a-4c3e-9b8f-2a6d5e1c0b7a", label: "MacBook (4f1c2b9e)" }, { value: "mini", label: "mini" }, { value: "9a8b7c6d-1111-4222-8333-444455556666", label: "MacBook (9a8b7c6d)" },
 		]);
-	});
-	it("formats countdowns as m:ss", () => {
-		expect([formatCountdown(600_000), formatCountdown(61_500), formatCountdown(-5)]).toEqual(["10:00", "1:02", "0:00"]);
 	});
 	it("shortens user agents", () => {
 		for (const [ua, expected] of [

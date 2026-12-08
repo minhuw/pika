@@ -61,7 +61,6 @@ export interface ThreadTabShellProps {
 	onReadEntry?: (agentId: string, entryId: string) => Promise<string>;
 	onCommand?: (agentId: string, command: AgentCommand) => Promise<void>;
 	onPrewarm?: (agentId: string) => void;
-	supportsAtomicConfig?: boolean;
 	onRespond?: (agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
 	onStop?: (agentId: string, signal?: AgentSignal) => Promise<void>;
 	onStopTask?: (agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
@@ -112,7 +111,6 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		onDetach = NOOP_ATTACH,
 		onCommand = NOOP_ASYNC,
 		onPrewarm,
-		supportsAtomicConfig = false,
 		onRespond = NOOP_ASYNC,
 		onStop = NOOP_ASYNC,
 		onStopTask,
@@ -128,7 +126,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
 
 	const draftController = useDraftTargetController({ ...props, nodeId: node, checkouts, providers, active: isDraft });
-	const ctrl = useAgentThreadController({ ...props, active: !isDraft, resetDraftOnSwitch: false, onCommand, supportsAtomicConfig, storeOwnedOptimistic });
+	const ctrl = useAgentThreadController({ ...props, active: !isDraft, resetDraftOnSwitch: false, onCommand, storeOwnedOptimistic });
 
 	const [rollbackNudge, setRollbackNudge] = useState(false);
 	const [draftHeaderExiting, setDraftHeaderExiting] = useState(false);
@@ -383,7 +381,6 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 								provider={isDraft ? draftController.provider : agent?.provider}
 								modelId={isDraft ? draftController.modelId : agent?.model}
 								onSelectModel={isDraft ? draftController.handleSelectModel : ctrl.handleSelectModel}
-								supportsAtomicConfig={!isDraft && supportsAtomicConfig}
 								canManageProviders={clientRole === "admin"}
 								onConnectProvider={onConnectProvider}
 								thinking={activeThinking}

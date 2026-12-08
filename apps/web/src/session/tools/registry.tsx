@@ -34,14 +34,11 @@ import {
 	relaySummary,
 	ScratchTool,
 	scratchSummary,
-	SelfdriveTool,
-	selfdriveSummary,
 	SwarmBoardTool,
 	swarmBoardSummary,
 } from "./extensions";
 import { CodemodeTool, countEditDiff, EditTool, editPairs, ReadTool, readRange, toolPath, WriteTool } from "./files";
 import { argNumber, argString, lineCount, okResult, resultText, type ToolRenderProps } from "./shared";
-import { TicketCreateTool } from "./ticket";
 import { WebTool } from "./web";
 
 export interface ToolName {
@@ -299,14 +296,6 @@ const builtins: ToolRenderer[] = [
 		Component: ScratchTool,
 	},
 	{
-		id: "selfdrive",
-		icon: "pulse",
-		match: isLocalPrefix("selfdrive_"),
-		label: (name) => (name.base.toLowerCase() === "selfdrive_next" ? "Selfdrive next" : "Selfdrive task"),
-		summary: selfdriveSummary,
-		Component: SelfdriveTool,
-	},
-	{
 		id: "swarm-board",
 		icon: "sessions",
 		match: (name) => name.server === undefined && name.base.toLowerCase() === "swarm_board",
@@ -331,14 +320,6 @@ const builtins: ToolRenderer[] = [
 		label: () => "Agent",
 		summary: (call) => argString(call, "description"),
 		Component: AgentTool,
-	},
-	{
-		id: "ticket",
-		icon: "agent",
-		match: (name) => name.server === undefined && name.base === "ticket_create",
-		label: () => "Ticket",
-		summary: (call) => argString(call, "title"),
-		Component: TicketCreateTool,
 	},
 ];
 

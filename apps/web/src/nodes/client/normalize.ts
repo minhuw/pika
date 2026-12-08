@@ -1,4 +1,4 @@
-import { type NodeChannel, NodeRequestError } from "../channel";
+import type { NodeChannel } from "../channel";
 import {
 	type AgentAttachEntry,
 	type AgentContextUsage,
@@ -104,7 +104,6 @@ export function emptyThread(agentId: string, attached: boolean, agent?: AgentInf
 		runState: agent?.runState ?? "idle",
 		streamingMessages: [],
 		bashExecutions: [],
-		herderRuns: {},
 		processes: [],
 		loadedEntries: {},
 		notices: [],
@@ -132,16 +131,6 @@ export function mergeThreadCommands(
 		...(availableCommands !== undefined ? { availableCommands } : {}),
 		...(lastKnownCommands !== undefined ? { lastKnownCommands } : {}),
 	};
-}
-
-export function isUnsupportedRequestError(error: unknown): boolean {
-	return (
-		error instanceof NodeRequestError &&
-		(error.code === "unsupported" ||
-			error.code === "unknown_method" ||
-			error.code === "not_implemented" ||
-			/unknown\s+(?:request|method)|unsupported/i.test(error.message))
-	);
 }
 
 export function hasEntryId(entries: readonly AgentAttachEntry[], id: string): boolean {
@@ -238,10 +227,6 @@ export function reconcileOptimisticPromptsWithEntries(
 		if (prompt.baselineLastEntryId !== null) {
 			const anchorIdx = entryIndexById.get(prompt.baselineLastEntryId);
 			if (anchorIdx !== undefined) return anchorIdx + 1;
-			return 0;
-		}
-		if (prompt.baselineEntryCount !== undefined && entries.length >= prompt.baselineEntryCount) {
-			return prompt.baselineEntryCount;
 		}
 		return 0;
 	};
@@ -373,10 +358,6 @@ export function cleanTerminal(info: TerminalInfo): TerminalInfo {
 	const label = sanitize(info.label).trim();
 	const { label: _raw, ...rest } = info;
 	return { ...rest, title: sanitize(info.title), cwd: sanitize(info.cwd), ...(label ? { label } : {}) };
-}
-
-export function normalizeSpeculativePath(path: string | undefined): string {
-	return !path ? "" : path.length > 1 ? path.replace(/\/+$/, "") : path;
 }
 
 function parseDiffReviewPayload(raw: unknown): DiffReviewPayload | undefined {
@@ -674,16 +655,6 @@ export function nodeHasCapability(view: Pick<NodeView, "link"> | undefined, capa
 	return view?.link.kind === "ready" && view.link.welcome.capabilities.includes(capability);
 }
 
-/** True iff `view` is connected and advertises `"conversation"` in `welcome.capabilities` (`RFC-008`). */
-export function nodeSupportsConversation(view: Pick<NodeView, "link"> | undefined): boolean {
-	return nodeHasCapability(view, "conversation");
-}
-
-/** True iff `view` is connected and advertises `"bot"` in `welcome.capabilities` (`docs/specs/BOTS.md`). */
-export function nodeSupportsBot(view: Pick<NodeView, "link"> | undefined): boolean {
-	return nodeHasCapability(view, "bot");
-}
-
 /** The node's order of checkouts: by name, case aside, then by path. */
 export function compareCheckouts(a: Checkout, b: Checkout): number {
 	const byName = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
@@ -723,7 +694,7 @@ export function homePath(path: string, home: string | undefined): string {
 
 /**
  * Where the pane is now, for paths relative to it: pi's session cwd while its bridge is connected, else the shell's
- * directory from `term.cwd` (a `cd` changes it), else, from a daemon without `term.cwd`, where the terminal started.
+ * directory from `term.cwd` (falling back to where the terminal started if `term.cwd` fails).
  */
 export async function paneCwd(request: NodeChannel["request"], terminal: TerminalInfo): Promise<string> {
 	const started = paneSession(terminal).cwd;

@@ -9,7 +9,6 @@ export interface WorkspaceSwarmCard {
 	title: string;
 	status: WorkspaceSwarmCardStatus;
 	workerId?: string;
-	agentId?: string;
 	agent?: string;
 	note?: string;
 	createdBy?: string;
@@ -53,7 +52,7 @@ function parseTimestamp(value: unknown): number | undefined {
 	return undefined;
 }
 
-/** Normalizes a raw `swarm-board` JSONL payload or live `swarm_board` event into sorted cards. */
+/** Normalizes a persisted `swarm-board` JSONL payload or `orchestration_state` board into sorted cards. */
 export function parseSwarmBoard(raw: unknown): WorkspaceSwarmBoard {
 	const rec = asRecord(raw);
 	if (!rec) return { cards: [] };
@@ -73,8 +72,7 @@ export function parseSwarmBoard(raw: unknown): WorkspaceSwarmBoard {
 		const rawStatus = typeof card.status === "string" ? card.status.trim().toLowerCase() : "todo";
 		const status: WorkspaceSwarmCardStatus = rawStatus in STATUS_PRIORITY ? (rawStatus as WorkspaceSwarmCardStatus) : "todo";
 		const agent = cleanSanitized(card.agent);
-		const workerId = cleanSanitized(card.workerId) ?? cleanSanitized(card.agentId);
-		const agentId = cleanSanitized(card.agentId);
+		const workerId = cleanSanitized(card.workerId);
 		const note = cleanSanitized(card.note);
 		const createdBy = cleanSanitized(card.createdBy);
 		const updatedBy = cleanSanitized(card.updatedBy);
@@ -86,7 +84,6 @@ export function parseSwarmBoard(raw: unknown): WorkspaceSwarmBoard {
 			status,
 			...(workerId ? { workerId } : {}),
 			...(agent ? { agent } : {}),
-			...(agentId ? { agentId } : {}),
 			...(note ? { note } : {}),
 			...(createdBy ? { createdBy } : {}),
 			...(updatedBy ? { updatedBy } : {}),

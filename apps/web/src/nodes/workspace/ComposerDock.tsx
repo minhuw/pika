@@ -311,7 +311,6 @@ export interface ComposerDockProps {
 	modelId?: string;
 	switchingModel?: boolean;
 	onSelectModel?: (provider: string, modelId: string, serviceTier?: ServiceTier, thinking?: AgentThinkingLevel) => void;
-	supportsAtomicConfig?: boolean;
 	canManageProviders?: boolean;
 	onConnectProvider?: (providerId?: string) => void;
 	thinking?: AgentThinkingLevel;
@@ -323,7 +322,6 @@ export interface ComposerDockProps {
 	botPermissionMode?: BotPermissionMode;
 	onToggleSwarm?: (nextEnabled: boolean) => void;
 	orchestrationState?: OrchestrationStateSnapshot;
-	swarmBoard?: Record<string, unknown>;
 	onOpenSwarmBoard?: () => void;
 	contextUsage?: HarnessContextUsage;
 	onCompact?: () => void;
@@ -366,7 +364,6 @@ export function ComposerDock({
 	modelId,
 	switchingModel = false,
 	onSelectModel,
-	supportsAtomicConfig = false,
 	canManageProviders = false,
 	onConnectProvider,
 	thinking,
@@ -378,7 +375,6 @@ export function ComposerDock({
 	botPermissionMode,
 	onToggleSwarm,
 	orchestrationState,
-	swarmBoard,
 	onOpenSwarmBoard,
 	contextUsage,
 	onCompact,
@@ -840,13 +836,11 @@ export function ComposerDock({
 				onOpenChange={(next) => (next ? openModelPicker(false) : closeModelPicker())}
 				onSelect={(nextProvider, nextModelId, nextServiceTier, nextThinking) => {
 					const tierToSend = nextServiceTier !== undefined && nextServiceTier !== effectiveTierForModel ? nextServiceTier : undefined;
-					if (supportsAtomicConfig && nextThinking !== undefined) onSelectModel?.(nextProvider, nextModelId, tierToSend, nextThinking);
+					if (nextThinking !== undefined) onSelectModel?.(nextProvider, nextModelId, tierToSend, nextThinking);
 					else if (tierToSend !== undefined) onSelectModel?.(nextProvider, nextModelId, tierToSend);
 					else onSelectModel?.(nextProvider, nextModelId);
 				}}
 				thinking={thinking}
-				onThinkingChange={onThinkingChange}
-				supportsAtomicConfig={supportsAtomicConfig}
 				serviceTier={effectiveTierForModel}
 				onChangeServiceTier={canChangeServiceTier ? handleChangeServiceTier : undefined}
 				renderTrigger={false}
@@ -1249,7 +1243,6 @@ export function ComposerDock({
 							botPermissionMode={botPermissionMode}
 							onToggleSwarm={onToggleSwarm}
 							orchestrationState={orchestrationState}
-							swarmBoard={swarmBoard}
 							onOpenSwarmBoard={onOpenSwarmBoard}
 							disabled={disabled}
 						/>

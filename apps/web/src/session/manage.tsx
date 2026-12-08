@@ -252,7 +252,7 @@ function DeleteSessionDialog({ session, onCancel }: { session: SessionSummary; o
 					"This deletes the session, its captured requests, and its search entries."
 				) : (
 					<>
-						This deletes {plural(sessions!, "session")}: this one and the {plural(sessions! - 1, "session")} it started (subagents, Herder steps, and tickets), with their captured requests and search entries.
+						This deletes {plural(sessions!, "session")}: this one and the {plural(sessions! - 1, "session")} it started (subagents and Herder steps), with their captured requests and search entries.
 					</>
 				)}{" "}
 				<strong className="font-medium text-ink">It cannot be undone.</strong> A pi that is still running this session keeps working, but pika discards what it uploads, and deletes the sessions it starts later as they arrive.

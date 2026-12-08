@@ -178,11 +178,9 @@ function SessionPage({ id }: { id: string }) {
 	};
 
 	const trace = useTrace(id, Boolean(session.data));
-	const traceMissing = trace.error instanceof ApiError && trace.error.status === 404;
 	// Only a session with a parent or children has a family to show; the others fall back to the trajectory.
 	const family = Boolean(session.data && (session.data.parentSessionId || session.data.childCount > 0 || session.data.children.length > 0));
-	const wanted: SessionViewMode = view === "agents" && !family ? "trajectory" : view;
-	const shown: SessionViewMode = wanted === "trajectory" && traceMissing ? "transcript" : wanted;
+	const shown: SessionViewMode = view === "agents" && !family ? "trajectory" : view;
 
 	const seqParam = params.get("seq");
 	const focusSeq = seqParam !== null && /^\d+$/.test(seqParam) ? Number(seqParam) : undefined;
@@ -334,13 +332,6 @@ function SessionPage({ id }: { id: string }) {
 					{header}
 					{trace.data && trace.data.records.length > 0 && <SessionTimeline trace={trace.data} onSelect={selectOverview} framed />}
 					<div className={cx(TRANSCRIPT_COLUMN, "mt-4")} data-transcript-body="">
-						{traceMissing && wanted === "trajectory" && (
-							<div className="mb-4">
-								<Callout title="Transcript only">
-									<div className="text-[13px]">This server does not serve session traces yet, so the trajectory view is unavailable.</div>
-								</Callout>
-							</div>
-						)}
 						<TurnList key={id} sessionId={id} showHidden={showHidden} focusSeq={focusSeq} onFocusHandled={clearFocus} />
 					</div>
 				</div>

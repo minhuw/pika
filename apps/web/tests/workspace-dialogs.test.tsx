@@ -1,7 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
-import { KeysHelp } from "../src/nodes/KeysHelp";
 import { NodeRequestError } from "../src/nodes/channel";
 import { AddCheckoutDialog, CheckoutSettingsDialog, ConfirmDialog, NewWorktreeDialog, RemoveWorktreeDialog, settingsFrom, type UndoNotice, UndoToast } from "../src/nodes/chrome/RailDialogs";
 import { gitCheckout } from "./support/checkouts";
@@ -213,16 +212,5 @@ describe("the undo notice", () => {
 			act(() => vi.advanceTimersByTime(200));
 			expect(done).toHaveBeenCalledTimes(1);
 		} finally { vi.useRealTimers(); }
-	});
-});
-
-describe("the shortcuts dialog", () => {
-	it("is named by its title, focuses Close, and closes on Escape", async () => {
-		const onClose = vi.fn();
-		render(<KeysHelp onClose={onClose} />);
-		const dialog = role("dialog", "Keyboard shortcuts");
-		await expectFocus(role("button", "Close"));
-		press(dialog, "Escape");
-		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 });

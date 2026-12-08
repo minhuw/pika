@@ -54,9 +54,6 @@ describe("RFC-008 PikaApi client methods", () => {
 			[() => api.adoptLocalProject({ fromKey: "local:mac:abc", toKey: repoKey }), { url: "/api/v1/projects/adopt-local", method: "POST", body: { fromKey: "local:mac:abc", toKey: repoKey } }],
 			[() => api.projectDeletionByKey(repoKey), { url: `/api/v1/projects/deletion?projectKey=${encKey}`, method: "GET" }],
 			[() => api.deleteProjectByKey(repoKey), { url: `/api/v1/projects?projectKey=${encKey}`, method: "DELETE" }],
-			[() => api.publishingConflicts(), { url: "/api/v1/settings/publishing/conflicts", method: "GET" }],
-			[() => api.resolvePublishingConflict("api", [repoKey]), { url: "/api/v1/settings/publishing/conflicts/api/resolve", method: "POST", body: { projectKeys: [repoKey] } }],
-			[() => api.dismissPublishingConflict("api"), { url: "/api/v1/settings/publishing/conflicts/api", method: "DELETE" }],
 			[() => api.relayRooms({ includeArchived: true }), { url: "/api/v1/relay/rooms?includeArchived=true", method: "GET" }],
 		];
 		for (const [invoke] of cases) await invoke();
@@ -98,57 +95,11 @@ describe("RFC-008 Pika Archive Sessions kind filter (Coding vs Conversations)", 
 	});
 });
 
-describe("RFC-008 Settings: publishing conflicts, Adopt Local, & crossProjectChildren delete preview", () => {
-	it("renders published_project_conflicts banner and resolves/dismisses via conflict endpoints", async () => {
-		let settings: PublishingSettings = {
-			projects: [
-				{ project: "api", projectKey: "repo:https://github.com/org-a/api", sessionCount: 4, published: false },
-				{ project: "api", projectKey: "repo:https://github.com/org-b/api", sessionCount: 2, published: false },
-			],
-			conflicts: [{ legacyName: "api", candidates: ["repo:https://github.com/org-a/api", "repo:https://github.com/org-b/api"], detectedAt: "2026-01-01T00:00:00Z" }],
-		};
-		const resolvedPayloads: unknown[] = [];
-		renderPublishing(() => settings, {
-			onRequest: (url, init) => {
-				if (url === "/api/v1/settings/publishing/conflicts/api/resolve" && init?.method === "POST") {
-					const body = JSON.parse(String(init.body));
-					resolvedPayloads.push(body);
-					settings = { projects: settings.projects.map((p) => ({ ...p, published: body.projectKeys.includes(p.projectKey) })), conflicts: [] };
-					return jsonResponse(settings);
-				}
-			},
-		});
-		const card = await waitEl("[data-publishing-conflict='api']");
-		fireEvent.click(card.querySelector<HTMLInputElement>("[data-conflict-candidate='repo:https://github.com/org-a/api']")!);
-		fireEvent.click(card.querySelector<HTMLButtonElement>("[data-conflict-resolve='api']")!);
-		await waitFor(() => expect(resolvedPayloads).toEqual([{ projectKeys: ["repo:https://github.com/org-a/api"] }]));
-		await waitFor(() => expect(document.querySelector("[data-publishing-conflict='api']")).toBeNull());
-	});
-
-	it("dismisses a publishing conflict via DELETE /api/v1/settings/publishing/conflicts/:legacyName", async () => {
-		let settings: PublishingSettings = {
-			projects: [{ project: "shared", projectKey: "repo:https://github.com/org-a/shared", sessionCount: 1, published: false }],
-			conflicts: [{ legacyName: "shared", candidates: ["repo:https://github.com/org-a/shared", "repo:https://github.com/org-b/shared"], detectedAt: "2026-01-01T00:00:00Z" }],
-		};
-		const dismissed: string[] = [];
-		renderPublishing(() => settings, {
-			onRequest: (url, init) => {
-				if (url === "/api/v1/settings/publishing/conflicts/shared" && init?.method === "DELETE") {
-					dismissed.push(url);
-					settings = { ...settings, conflicts: [] };
-					return jsonResponse(settings);
-				}
-			},
-		});
-		fireEvent.click(await waitEl<HTMLButtonElement>("[data-conflict-dismiss='shared']"));
-		await waitFor(() => expect(dismissed).toEqual(["/api/v1/settings/publishing/conflicts/shared"]));
-		await waitFor(() => expect(document.querySelector("[data-publishing-conflict='shared']")).toBeNull());
-	});
-
+describe("RFC-008 Settings: Adopt Local & crossProjectChildren delete preview", () => {
 	it("renders Adopt Local Project candidates and adopts into canonical repo key", async () => {
 		let candidates: AdoptLocalCandidate[] = [{ fromKey: "local:mac:abc123", toKey: "repo:https://github.com/acme/api", nodeId: "mac", projectRoot: "/Users/me/api", projectName: "api", sessionCount: 5, herderRunCount: 1, hasMemory: true }];
 		const adoptCalls: unknown[] = [];
-		renderPublishing(() => ({ projects: [], conflicts: [] }), {
+		renderPublishing(() => ({ projects: [] }), {
 			getCandidates: () => candidates,
 			onRequest: (url, init) => {
 				if (url === "/api/v1/projects/adopt-local" && init?.method === "POST") {
@@ -163,21 +114,16 @@ describe("RFC-008 Settings: publishing conflicts, Adopt Local, & crossProjectChi
 		expect(await screen.findByText(/rebound 5 sessions, 1 memory scope, and 1 Herder run/i)).toBeTruthy();
 	});
 
-	it("shows crossProjectChildren in DeleteProjectDialog, deletes strictly by projectKey, and handles 409 ambiguous_project", async () => {
+	it("shows crossProjectChildren in DeleteProjectDialog and deletes strictly by projectKey", async () => {
 		const deletedUrls: string[] = [];
 		const apiEnc = encodeURIComponent("repo:https://github.com/org-a/api");
-		const dupBEnc = encodeURIComponent("repo:https://github.com/org-b/legacy-dup");
 		const settings: PublishingSettings = {
-			projects: [{ project: "api", projectKey: "repo:https://github.com/org-a/api", sessionCount: 3, published: false }, { project: "legacy-dup", sessionCount: 2, published: false }],
-			conflicts: [],
+			projects: [{ project: "api", projectKey: "repo:https://github.com/org-a/api", sessionCount: 3, published: false }],
 		};
 		renderPublishing(() => settings, {
 			onRequest: (url, init) => {
 				if (url === `/api/v1/projects/deletion?projectKey=${apiEnc}`) return jsonResponse({ deletedSessions: 4, deletedHerderRuns: 1, crossProjectChildren: [{ sessionId: "child-cross-99", projectKey: "repo:https://github.com/org-a/shared-lib", projectName: "shared-lib", agentType: "explore" }] });
 				if (url === `/api/v1/projects?projectKey=${apiEnc}` && init?.method === "DELETE") { deletedUrls.push(url); return jsonResponse({ deletedSessions: 4, deletedHerderRuns: 1 }); }
-				if (url === "/api/v1/projects/legacy-dup/deletion") return jsonResponse({ error: "ambiguous_project", candidates: ["repo:https://github.com/org-a/legacy-dup", "repo:https://github.com/org-b/legacy-dup"] }, 409);
-				if (url === `/api/v1/projects/deletion?projectKey=${dupBEnc}`) return jsonResponse({ deletedSessions: 2, deletedHerderRuns: 0, crossProjectChildren: [] });
-				if (url === `/api/v1/projects?projectKey=${dupBEnc}` && init?.method === "DELETE") { deletedUrls.push(url); return jsonResponse({ deletedSessions: 2, deletedHerderRuns: 0 }); }
 			},
 		});
 
@@ -191,12 +137,5 @@ describe("RFC-008 Settings: publishing conflicts, Adopt Local, & crossProjectChi
 		expect(dialog.querySelector("[data-cross-project-child='child-cross-99']")?.textContent).toContain("shared-lib");
 		confirmDelete(dialog, "api");
 		await waitFor(() => expect(deletedUrls).toContain(`/api/v1/projects?projectKey=${apiEnc}`));
-
-		fireEvent.click(await screen.findByRole("button", { name: "Delete project legacy-dup" }));
-		const dupDialog = await screen.findByRole("dialog");
-		fireEvent.click(await waitEl<HTMLButtonElement>("[data-ambiguous-candidate='repo:https://github.com/org-b/legacy-dup']", dupDialog));
-		await waitFor(() => expect(dupDialog.querySelector("[data-deletion-count]")?.textContent).toContain("2 sessions"));
-		confirmDelete(dupDialog, "legacy-dup");
-		await waitFor(() => expect(deletedUrls).toContain(`/api/v1/projects?projectKey=${dupBEnc}`));
 	});
 });

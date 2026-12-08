@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { Icon } from "../components/icons";
 import { Callout, cx } from "../components/ui";
 import { Button } from "../components/ui-shadcn/button";
-import { Dialog, DialogClose, DialogContent, DialogTitle } from "../components/ui-shadcn/dialog";
 import { Input } from "../components/ui-shadcn/input";
 import { storageKey } from "../lib/storage";
 import {
@@ -358,29 +357,5 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 				Browser-reserved keys ({keymap.mac ? "⌘W, ⌘T, ⌘N, ⌘L" : "Ctrl+W, Ctrl+T, Ctrl+N, Ctrl+L"}) cannot be bound.
 			</p>
 		</div>
-	);
-}
-
-/**
- * Legacy modal wrapper for Workspace keyboard shortcuts (kept exported for tests/callers;
- * Workspace now navigates straight into Settings › Keyboard Shortcuts).
- */
-export function KeysHelp({ onClose }: { onClose: () => void }) {
-	const closeRef = useRef<HTMLButtonElement>(null);
-
-	return (
-		<Dialog open onOpenChange={(open) => !open && onClose()}>
-			<DialogContent initialFocus={closeRef} className="flex max-h-[min(720px,calc(100vh-48px))] max-w-[640px] flex-col p-0" data-keys-help="">
-				<div className="flex shrink-0 items-center gap-3 border-b border-line px-5 py-3">
-					<DialogTitle>Keyboard shortcuts</DialogTitle>
-					<DialogClose ref={closeRef} render={<Button variant="ghost" className="ml-auto" />}>
-						Close
-					</DialogClose>
-				</div>
-				<div className="min-h-0 overflow-y-auto px-5 pt-3 pb-4 text-[13px]">
-					<KeysHelpContent />
-				</div>
-			</DialogContent>
-		</Dialog>
 	);
 }

@@ -182,9 +182,4 @@ describe("Herder runs", () => {
 		expect(await screen.findByRole("heading", { name: "Live run" })).toBeTruthy();
 		expect(sessionHref($("[data-launch='1'] [data-step='impl-T2-1']"))).toBe("/s/s-live");
 	});
-
-	it("redirects the old /herder routes", async () => {
-		renderRuns([runDetail()], `/herder/${RUN}`);
-		expect(await screen.findByRole("heading", { name: "Add pika search" })).toBeTruthy();
-	});
 });

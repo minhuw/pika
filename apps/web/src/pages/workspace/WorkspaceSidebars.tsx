@@ -53,7 +53,6 @@ export interface WorkspaceSidebarProps {
 	terminalCtrl: ReturnType<typeof useTerminalPaneActions>;
 	serverWorkspaces: ReturnType<typeof useServerWorkspaces>;
 	botsCtrl: BotsWorkspaceController;
-	botsFeatureEnabled: boolean;
 	onSelectPikaSection: (section: PikaArchiveSection) => void;
 	onRoot: (next: string) => void;
 	onOpenChange: (change: Change) => void;
@@ -134,7 +133,6 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 						bots={props.botsCtrl.bots}
 						nodes={props.snapshot.nodes}
 						{...(props.botsCtrl.selectedBotId ? { selectedBotId: props.botsCtrl.selectedBotId } : {})}
-						botsFeatureEnabled={props.botsFeatureEnabled}
 						loading={props.botsCtrl.loadingList}
 						darwinDesktop={props.darwinDesktop}
 						onSelectBot={props.botsCtrl.setSelectedBotId}

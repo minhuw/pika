@@ -82,7 +82,6 @@ export interface UseBotsWorkspaceParams {
 	client: NodesClient | null;
 	snapshot: NodesSnapshot;
 	domain: ShellDomain;
-	botsFeatureEnabled: boolean;
 }
 
 /**
@@ -90,7 +89,7 @@ export interface UseBotsWorkspaceParams {
  * (`bot.updated`, `bot.run.updated`, `bot.need.updated`) and node RPC actions (`bot.chat.spawn`,
  * `bot.run.trigger`, `bot.run.stop`).
  */
-export function useBotsWorkspace({ api, client, snapshot, domain, botsFeatureEnabled }: UseBotsWorkspaceParams) {
+export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorkspaceParams) {
 	const [bots, setBots] = useState<BotRecord[]>([]);
 	const [selectedBotId, setSelectedBotId] = useState<string | undefined>(undefined);
 	const [activeTab, setActiveTab] = useState<BotWorkspaceTab>("overview");
@@ -105,29 +104,25 @@ export function useBotsWorkspace({ api, client, snapshot, domain, botsFeatureEna
 	const detailSeqRef = useRef(0);
 
 	const refreshBots = useCallback(async () => {
-		if (!botsFeatureEnabled) {
-			setBots([]);
-			setDetail(null);
-			return;
-		}
 		setLoadingList(true);
 		try {
 			const res = await api.bots();
-			setBots(res.bots);
+			const nextBots = Array.isArray(res?.bots) ? res.bots : [];
+			setBots(nextBots);
 			setSelectedBotId((cur) => {
-				if (cur && res.bots.some((b) => b.id === cur)) return cur;
-				return res.bots[0]?.id;
+				if (cur && nextBots.some((b) => b.id === cur)) return cur;
+				return nextBots[0]?.id;
 			});
 		} catch (failure) {
 			setError(errorMessage(failure));
 		} finally {
 			setLoadingList(false);
 		}
-	}, [api, botsFeatureEnabled]);
+	}, [api]);
 
 	const refreshBotDetail = useCallback(
 		async (botId: string) => {
-			if (!botsFeatureEnabled || !botId) {
+			if (!botId) {
 				setDetail(null);
 				return;
 			}
@@ -160,42 +155,36 @@ export function useBotsWorkspace({ api, client, snapshot, domain, botsFeatureEna
 				if (detailSeqRef.current === seq) setLoadingDetail(false);
 			}
 		},
-		[api, botsFeatureEnabled],
+		[api],
 	);
 
-	// Initial load whenever feature flag turns on, and refresh when switching into Bots domain.
+	// Initial load and refresh when switching into Bots domain.
 	useEffect(() => {
-		if (!botsFeatureEnabled) {
-			setBots([]);
-			setDetail(null);
-			setSelectedBotId(undefined);
-			return;
-		}
 		void refreshBots();
-	}, [botsFeatureEnabled, refreshBots]);
+	}, [refreshBots]);
 
 	const prevDomainRef = useRef<ShellDomain>(domain);
 	useEffect(() => {
 		const prev = prevDomainRef.current;
 		prevDomainRef.current = domain;
-		if (domain === "bots" && prev !== "bots" && botsFeatureEnabled) {
+		if (domain === "bots" && prev !== "bots") {
 			void refreshBots();
 			if (selectedBotIdRef.current) void refreshBotDetail(selectedBotIdRef.current);
 		}
-	}, [botsFeatureEnabled, domain, refreshBotDetail, refreshBots]);
+	}, [domain, refreshBotDetail, refreshBots]);
 
 	useEffect(() => {
-		if (!botsFeatureEnabled || !selectedBotId) {
+		if (!selectedBotId) {
 			setDetail(null);
 			return;
 		}
 		setDeliveriesByWebhook(new Map());
 		void refreshBotDetail(selectedBotId);
-	}, [botsFeatureEnabled, refreshBotDetail, selectedBotId]);
+	}, [refreshBotDetail, selectedBotId]);
 
 	// Subscribe to live node bot events (`bot.updated`, `bot.run.updated`, `bot.need.updated`).
 	useEffect(() => {
-		if (!client || !botsFeatureEnabled) return;
+		if (!client) return;
 		return client.onEvent((_nodeId, event) => {
 			if (event.type === "bot.updated") {
 				const incoming = event.bot;
@@ -234,7 +223,7 @@ export function useBotsWorkspace({ api, client, snapshot, domain, botsFeatureEna
 				}
 			}
 		});
-	}, [botsFeatureEnabled, client, refreshBots]);
+	}, [client, refreshBots]);
 
 	// Overlay live node runs/needs snapshots if present on the selected bot's host node.
 	const effectiveDetail = useMemo<BotDetailData | null>(() => {

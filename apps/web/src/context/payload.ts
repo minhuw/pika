@@ -1,14 +1,10 @@
-// Normalizes captured provider payloads into one shape for the "what the model saw" drawer.
+// Normalizes reconstructed pi contexts into one shape for the "what the model saw" drawer.
 
 import type { Entry, ModelRequest } from "../lib/types";
 
-export type PayloadShape = "anthropic-messages" | "openai-chat" | "openai-responses" | "google" | "pi-context" | "generic";
+export type PayloadShape = "pi-context" | "generic";
 
 export const SHAPE_LABELS: Record<PayloadShape, string> = {
-	"anthropic-messages": "Anthropic messages",
-	"openai-chat": "OpenAI chat completions",
-	"openai-responses": "OpenAI responses",
-	google: "Google contents",
 	"pi-context": "pi context",
 	generic: "Unrecognized payload",
 };
@@ -73,15 +69,6 @@ function stringify(value: unknown): string {
 	}
 }
 
-function parseArgs(value: unknown): unknown {
-	if (typeof value !== "string") return value;
-	try {
-		return JSON.parse(value);
-	} catch {
-		return value;
-	}
-}
-
 /** Text of a content value that is a string or a list of text-like parts. */
 function textOf(content: unknown): string {
 	if (typeof content === "string") return content;
@@ -133,82 +120,7 @@ function systemFields({ system, systemMissing }: SystemParts): Pick<NormalReques
 	return { system: system.length ? system.join("\n\n") : null, systemMissing };
 }
 
-// Anthropic messages ---------------------------------------------------------------------------
-
-function anthropicBlocks(content: unknown): Block[] {
-	if (typeof content === "string") return [{ kind: "text", text: content }];
-	if (!Array.isArray(content)) return content === undefined ? [] : [{ kind: "json", label: "content", value: content }];
-	return content.map((block): Block => {
-		if (!isRecord(block)) return { kind: "text", text: String(block) };
-		switch (block.type) {
-			case "text":
-				return { kind: "text", text: str(block.text) ?? "" };
-			case "thinking":
-				return { kind: "thinking", text: str(block.thinking) ?? "" };
-			case "redacted_thinking":
-				return { kind: "thinking", text: "", redacted: true };
-			case "tool_use":
-			case "server_tool_use":
-				return { kind: "tool-call", name: str(block.name) ?? "tool", id: str(block.id), args: block.input };
-			case "tool_result":
-				return { kind: "tool-result", id: str(block.tool_use_id), text: textOf(block.content), isError: block.is_error === true };
-			case "image":
-			case "document": {
-				const source = isRecord(block.source) ? block.source : {};
-				return { kind: "image", label: `${block.type}${source.media_type ? ` · ${String(source.media_type)}` : ""}` };
-			}
-			default:
-				return { kind: "json", label: String(block.type ?? "block"), value: block };
-		}
-	});
-}
-
-function normalizeAnthropic(payload: Rec): Omit<NormalRequest, "shape" | "settings"> {
-	const messages = (payload.messages as unknown[]).map((message): NormalMessage => {
-		const hash = missingRef(message);
-		if (hash) return missingMessage(hash);
-		const m = isRecord(message) ? message : {};
-		return { role: str(m.role) ?? "unknown", blocks: anthropicBlocks(m.content), raw: message };
-	});
-	const tools = Array.isArray(payload.tools)
-		? payload.tools.map((tool): ToolDeclaration => {
-				const hash = missingRef(tool);
-				if (hash) return missingTool(hash);
-				const t = isRecord(tool) ? tool : {};
-				return { name: str(t.name) ?? str(t.type) ?? "tool", description: str(t.description), parameters: t.input_schema };
-			})
-		: [];
-	const system: SystemParts = { system: [], systemMissing: [] };
-	if (payload.system !== undefined) addSystem(system, payload.system);
-	return { ...systemFields(system), tools, messages };
-}
-
-// OpenAI chat completions ----------------------------------------------------------------------
-
-function openAiParts(content: unknown): Block[] {
-	if (typeof content === "string") return content ? [{ kind: "text", text: content }] : [];
-	if (!Array.isArray(content)) return [];
-	return content.map((part): Block => {
-		if (!isRecord(part)) return { kind: "text", text: String(part) };
-		switch (part.type) {
-			case "text":
-			case "input_text":
-			case "output_text":
-				return { kind: "text", text: str(part.text) ?? "" };
-			case "refusal":
-				return { kind: "text", text: str(part.refusal) ?? "" };
-			case "image_url":
-			case "input_image":
-				return { kind: "image", label: "image" };
-			case "input_file":
-				return { kind: "image", label: `file${part.filename ? ` · ${String(part.filename)}` : ""}` };
-			default:
-				return { kind: "json", label: String(part.type ?? "part"), value: part };
-		}
-	});
-}
-
-function chatTools(tools: unknown): ToolDeclaration[] {
+function contextTools(tools: unknown): ToolDeclaration[] {
 	if (!Array.isArray(tools)) return [];
 	return tools.map((tool): ToolDeclaration => {
 		const hash = missingRef(tool);
@@ -234,125 +146,6 @@ function leadingSystem(items: unknown[], textFor: (item: Rec) => string): { part
 		index++;
 	}
 	return { parts, rest: items.slice(index) };
-}
-
-function normalizeOpenAiChat(payload: Rec): Omit<NormalRequest, "shape" | "settings"> {
-	const { parts, rest } = leadingSystem(payload.messages as unknown[], (item) => textOf(item.content));
-	const messages = rest.map((message): NormalMessage => {
-		const hash = missingRef(message);
-		if (hash) return missingMessage(hash);
-		const m = isRecord(message) ? message : {};
-		const role = str(m.role) ?? "unknown";
-		if (role === "tool") {
-			return { role, blocks: [{ kind: "tool-result", id: str(m.tool_call_id), text: textOf(m.content) }], raw: message };
-		}
-		const blocks = openAiParts(m.content);
-		if (typeof m.reasoning_content === "string" && m.reasoning_content) blocks.unshift({ kind: "thinking", text: m.reasoning_content });
-		if (Array.isArray(m.tool_calls)) {
-			for (const call of m.tool_calls) {
-				const c = isRecord(call) ? call : {};
-				const fn = isRecord(c.function) ? c.function : {};
-				blocks.push({ kind: "tool-call", name: str(fn.name) ?? "tool", id: str(c.id), args: parseArgs(fn.arguments) });
-			}
-		}
-		return { role, blocks, raw: message };
-	});
-	return { ...systemFields(parts), tools: chatTools(payload.tools), messages };
-}
-
-// OpenAI responses -----------------------------------------------------------------------------
-
-function normalizeOpenAiResponses(payload: Rec): Omit<NormalRequest, "shape" | "settings"> {
-	const { parts, rest } = leadingSystem(payload.input as unknown[], (item) => textOf(item.content));
-	if (payload.instructions !== undefined && payload.instructions !== null) {
-		const instructions: SystemParts = { system: [], systemMissing: [] };
-		addSystem(instructions, payload.instructions);
-		parts.system.unshift(...instructions.system);
-		parts.systemMissing.unshift(...instructions.systemMissing);
-	}
-	const messages = rest.map((item): NormalMessage => {
-		const hash = missingRef(item);
-		if (hash) return missingMessage(hash);
-		const i = isRecord(item) ? item : {};
-		const type = str(i.type) ?? (i.role ? "message" : "item");
-		switch (type) {
-			case "message":
-				return { role: str(i.role) ?? "unknown", blocks: openAiParts(i.content), raw: item };
-			case "function_call":
-			case "custom_tool_call":
-				return {
-					role: "assistant",
-					blocks: [{ kind: "tool-call", name: str(i.name) ?? "tool", id: str(i.call_id), args: parseArgs(i.arguments ?? i.input) }],
-					raw: item,
-				};
-			case "function_call_output":
-			case "custom_tool_call_output":
-				return { role: "tool", blocks: [{ kind: "tool-result", id: str(i.call_id), text: textOf(i.output) }], raw: item };
-			case "reasoning": {
-				const summary = Array.isArray(i.summary) ? textOf(i.summary) : "";
-				return { role: "assistant", blocks: [{ kind: "thinking", text: summary, redacted: !summary && Boolean(i.encrypted_content) }], raw: item };
-			}
-			default:
-				return { role: str(i.role) ?? type, blocks: [{ kind: "json", label: type, value: item }], raw: item };
-		}
-	});
-	return { ...systemFields(parts), tools: chatTools(payload.tools), messages };
-}
-
-// Google contents ------------------------------------------------------------------------------
-
-function googleBlocks(parts: unknown): Block[] {
-	if (!Array.isArray(parts)) return [];
-	return parts.map((part): Block => {
-		if (!isRecord(part)) return { kind: "text", text: String(part) };
-		if (typeof part.text === "string") return part.thought === true ? { kind: "thinking", text: part.text } : { kind: "text", text: part.text };
-		if (isRecord(part.functionCall)) {
-			return { kind: "tool-call", name: str(part.functionCall.name) ?? "tool", id: str(part.functionCall.id), args: part.functionCall.args };
-		}
-		if (isRecord(part.functionResponse)) {
-			const response = part.functionResponse;
-			return { kind: "tool-result", name: str(response.name), id: str(response.id), text: textOf(response.response) };
-		}
-		if (isRecord(part.inlineData) || isRecord(part.fileData)) {
-			const data = (part.inlineData ?? part.fileData) as Rec;
-			return { kind: "image", label: str(data.mimeType) ?? "inline data" };
-		}
-		return { kind: "json", label: Object.keys(part)[0] ?? "part", value: part };
-	});
-}
-
-function googleTools(tools: unknown): ToolDeclaration[] {
-	if (!Array.isArray(tools)) return [];
-	return tools.flatMap((tool): ToolDeclaration[] => {
-		const hash = missingRef(tool);
-		if (hash) return [missingTool(hash)];
-		if (!isRecord(tool)) return [];
-		if (Array.isArray(tool.functionDeclarations)) {
-			return tool.functionDeclarations.map((fn) => {
-				const f = isRecord(fn) ? fn : {};
-				return { name: str(f.name) ?? "function", description: str(f.description), parameters: f.parameters ?? f.parametersJsonSchema };
-			});
-		}
-		return [{ name: Object.keys(tool)[0] ?? "tool", parameters: tool }];
-	});
-}
-
-function normalizeGoogle(payload: Rec): Omit<NormalRequest, "shape" | "settings"> {
-	const config = isRecord(payload.config) ? payload.config : {};
-	const instruction = payload.systemInstruction ?? config.systemInstruction;
-	const messages = (payload.contents as unknown[]).map((content): NormalMessage => {
-		const hash = missingRef(content);
-		if (hash) return missingMessage(hash);
-		const c = isRecord(content) ? content : {};
-		return { role: str(c.role) ?? "user", blocks: googleBlocks(c.parts), raw: content };
-	});
-	const system: SystemParts = { system: [], systemMissing: [] };
-	if (instruction !== undefined) addSystem(system, instruction);
-	return {
-		...systemFields(system),
-		tools: googleTools(payload.tools ?? config.tools),
-		messages,
-	};
 }
 
 // pi context (fidelity "context") --------------------------------------------------------------
@@ -419,7 +212,7 @@ function normalizePiContext(payload: Rec): Omit<NormalRequest, "shape" | "settin
 		const m = isRecord(message) ? message : {};
 		return { role: str(m.role) ?? "unknown", blocks: piBlocks(m), raw: message };
 	});
-	const tools = Array.isArray(payload.tools) ? chatTools(payload.tools) : [];
+	const tools = Array.isArray(payload.tools) ? contextTools(payload.tools) : [];
 	return { ...systemFields(parts), tools, messages };
 }
 
@@ -597,59 +390,20 @@ export function reconstructContextFromAncestry(targetEntry: Entry, orderedAncest
 
 // Detection ------------------------------------------------------------------------------------
 
-function hasBlockType(messages: unknown[], types: Set<string>): boolean {
-	return messages.some(
-		(message) => isRecord(message) && Array.isArray(message.content) && message.content.some((block) => isRecord(block) && types.has(String(block.type))),
-	);
-}
-
-const ANTHROPIC_TYPES = new Set(["tool_use", "tool_result", "thinking", "redacted_thinking"]);
-
-export function detectShape(payload: unknown, hints: { fidelity?: string; api?: string } = {}): PayloadShape {
+export function detectShape(payload: unknown, _hints: { fidelity?: string; api?: string } = {}): PayloadShape {
 	if (!isRecord(payload)) return "generic";
-	const api = hints.api?.toLowerCase() ?? "";
-	if (hints.fidelity === "context") return Array.isArray(payload.messages) ? "pi-context" : "generic";
-	if (Array.isArray(payload.contents)) return "google";
-	if (Array.isArray(payload.input)) return "openai-responses";
-	if (!Array.isArray(payload.messages)) return "generic";
-	if (api.includes("anthropic")) return "anthropic-messages";
-	if (api.includes("openai") || api.includes("completions") || api.includes("chat")) return "openai-chat";
-	const messages = payload.messages;
-	if (payload.system !== undefined || hasBlockType(messages, ANTHROPIC_TYPES)) return "anthropic-messages";
-	return "openai-chat";
+	return Array.isArray(payload.messages) ? "pi-context" : "generic";
 }
 
-const SHAPE_FIELDS: Record<PayloadShape, string[]> = {
-	"anthropic-messages": ["messages", "system", "tools"],
-	"openai-chat": ["messages", "tools"],
-	"openai-responses": ["input", "instructions", "tools"],
-	google: ["contents", "systemInstruction", "tools"],
-	"pi-context": ["messages", "systemPrompt", "sections", "tools"],
-	generic: [],
-};
+const CONTEXT_FIELDS = new Set(["messages", "systemPrompt", "sections", "tools"]);
 
 export function normalizeRequest(payload: unknown, hints: { fidelity?: string; api?: string } = {}): NormalRequest {
 	const shape = detectShape(payload, hints);
 	if (shape === "generic" || !isRecord(payload)) return { shape: "generic", system: null, systemMissing: [], tools: [], messages: [], settings: {} };
-	const parts =
-		shape === "anthropic-messages"
-			? normalizeAnthropic(payload)
-			: shape === "openai-chat"
-				? normalizeOpenAiChat(payload)
-				: shape === "openai-responses"
-					? normalizeOpenAiResponses(payload)
-					: shape === "google"
-						? normalizeGoogle(payload)
-						: normalizePiContext(payload);
-	const skip = new Set(SHAPE_FIELDS[shape]);
+	const parts = normalizePiContext(payload);
 	const settings: Rec = {};
 	for (const [key, value] of Object.entries(payload)) {
-		if (skip.has(key)) continue;
-		if (shape === "google" && key === "config" && isRecord(value)) {
-			const { systemInstruction: _system, tools: _tools, ...rest } = value;
-			if (Object.keys(rest).length) settings.config = rest;
-			continue;
-		}
+		if (CONTEXT_FIELDS.has(key)) continue;
 		settings[key] = value;
 	}
 	return { shape, ...parts, settings };

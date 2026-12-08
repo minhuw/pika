@@ -1,24 +1,4 @@
-// Helpers for devices: pairing codes, device names and labels, and browser descriptions.
-
-/** Pairing codes match case-insensitively, with or without the hyphen. */
-export function normalizePairingCode(code: string): string {
-	return code.replace(/[\s-]/g, "").toUpperCase();
-}
-
-/**
- * The order pending requests show in: the deep-linked one (`wanted`, normalized) pinned first, then the others oldest
- * first, so a request that arrives later appends below instead of pushing the one the user is checking down.
- */
-export function orderPairings<T extends { code: string; requestedAt: string }>(
-	items: readonly T[],
-	wanted: string | null,
-): { pinned: T | undefined; others: T[] } {
-	const sorted = [...items].sort(
-		(a, b) => Date.parse(a.requestedAt) - Date.parse(b.requestedAt) || a.code.localeCompare(b.code),
-	);
-	const pinned = wanted === null ? undefined : sorted.find((item) => normalizePairingCode(item.code) === wanted);
-	return { pinned, others: sorted.filter((item) => item !== pinned) };
-}
+// Helpers for device names, filter labels, and browser descriptions.
 
 export const DEVICE_NAME_MAX = 64;
 
@@ -54,14 +34,6 @@ export function deviceOptions(devices: readonly { id: string; name: string }[]):
 		value: item.id,
 		label: (counts.get(item.name) ?? 0) > 1 ? `${item.name} (${item.id.slice(0, 8)})` : item.name || item.id,
 	}));
-}
-
-/** Time left as `m:ss`, never below zero. */
-export function formatCountdown(ms: number): string {
-	const total = Math.max(0, Math.ceil(ms / 1000));
-	const minutes = Math.floor(total / 60);
-	const seconds = total % 60;
-	return `${minutes}:${String(seconds).padStart(2, "0")}`;
 }
 
 const BROWSERS: [RegExp, string][] = [

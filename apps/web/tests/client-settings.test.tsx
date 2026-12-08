@@ -176,7 +176,7 @@ describe("ClientSettingsView", () => {
 		const manageBtn = document.querySelector<HTMLButtonElement>("[data-settings-manage-nodes-web]")!;
 		expect(manageBtn).not.toBeNull();
 		fireEvent.click(manageBtn);
-		expect(openExternal).toHaveBeenCalledWith("https://pika.example/nodes");
+		expect(openExternal).toHaveBeenCalledWith("https://pika.example/settings/nodes");
 	});
 
 	it("filters settings via live sidebar Search and jumps directly to the matching section", async () => {
@@ -207,7 +207,7 @@ describe("ClientSettingsView", () => {
 	});
 
 	it("steps back from Node detail to Paired Fleet on first Esc, then closes Settings on second Esc", async () => {
-		const server = createFakeServer({ password: "secret", authenticated: true, nodes: [{ id: "node-1", name: "Studio Mac", online: true, readAccess: false, legacyDeviceIds: [], host: "studio.local", lastSeenAt: "2026-12-01T10:00:00Z" }] });
+		const server = createFakeServer({ password: "secret", authenticated: true, nodes: [{ id: "node-1", name: "Studio Mac", online: true, readAccess: false, host: "studio.local", lastSeenAt: "2026-12-01T10:00:00Z" }] });
 		const onClose = vi.fn();
 		renderWithApi(<ClientSettingsView section="nodes" onSelectSection={noop} onClose={onClose} />, server.fetch, "/settings/nodes");
 		fireEvent.click(await waitEl<HTMLButtonElement>("[data-open-node='node-1']"));

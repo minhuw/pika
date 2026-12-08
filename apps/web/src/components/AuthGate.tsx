@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef } from "react";
 import { matchPath, Navigate, Outlet, useLocation, useNavigate } from "react-router";
-import { authModeOf, useApi } from "../lib/api";
+import { useApi } from "../lib/api";
 import { useDesktop } from "../lib/desktop";
 import { storageKey } from "../lib/storage";
 import type { Me } from "../lib/types";
@@ -19,7 +19,7 @@ export const SIGNED_OUT: Me = { authenticated: false, passwordRequired: true, au
 
 /** Only password mode signs browsers in; a proxy or no authentication never shows the login page. */
 export function needsLogin(me: Me | undefined): boolean {
-	return authModeOf(me) === "password" && !me?.authenticated;
+	return me?.authMode === "password" && !me.authenticated;
 }
 
 function loginPath(location: { pathname: string; search: string }): string {
@@ -118,7 +118,7 @@ export function AuthGate() {
 					return;
 				}
 				// The last known mode: pika's password form is useless when the proxy signs users in.
-				const mode = authModeOf(queryClient.getQueryData<Me>(ME_KEY));
+				const mode = queryClient.getQueryData<Me>(ME_KEY)?.authMode;
 				if (mode === "proxy" || mode === "none") return reloadForProxy();
 				queryClient.setQueryData<Me>(ME_KEY, SIGNED_OUT);
 				navigate(loginPath(locationRef.current), { replace: true });

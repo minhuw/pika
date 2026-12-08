@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientContext, QueryClientProvider } from "@tanstack/react-query";
 import { lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
+import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from "react-router";
 import { AuthGate } from "./components/AuthGate";
 import { DesktopPairing } from "./components/DesktopPairing";
 import { WORKSPACE_ROOT } from "./nodes/chrome/tokens";
@@ -57,12 +57,6 @@ function WorkspaceLoading() {
 	);
 }
 
-function LegacyDeckRedirect() {
-	const location = useLocation();
-	const nextPath = location.pathname.replace(/^\/deck(?=\/|$)/, "/workspace");
-	return <Navigate to={`${nextPath}${location.search}${location.hash}`} replace />;
-}
-
 export function createQueryClient(): QueryClient {
 	return new QueryClient({
 		defaultOptions: {
@@ -73,11 +67,6 @@ export function createQueryClient(): QueryClient {
 			},
 		},
 	});
-}
-
-function LegacyRunRedirect() {
-	const { id = "" } = useParams();
-	return <Navigate to={`/runs/${encodeURIComponent(id)}`} replace />;
 }
 
 function WorkspaceModeHealth({ onNodes }: { onNodes: (enabled: boolean) => void }) {
@@ -250,14 +239,10 @@ export function AppRoutes() {
 					<Route path="workspace/chatrooms" element={<Suspense fallback={<WorkspaceLoading />}><WorkspacePage /></Suspense>} />
 					<Route path="workspace/chatrooms/:room" element={<Suspense fallback={<WorkspaceLoading />}><WorkspacePage /></Suspense>} />
 					<Route path="workspace/:node?/:terminal?" element={<Suspense fallback={<WorkspaceLoading />}><WorkspacePage /></Suspense>} />
-					<Route path="deck/*" element={<LegacyDeckRedirect />} />
-					<Route path="deck" element={<LegacyDeckRedirect />} />
 					{/* Full-viewport unified Settings shell (shared with Workspace ClientSettingsView, no Dashboard masthead). */}
 					<Route path="settings" element={<SettingsPage />} />
 					<Route path="settings/nodes/:nodeId" element={<SettingsPage initialTab="nodes" />} />
 					<Route path="settings/:section" element={<SettingsPage />} />
-					<Route path="nodes" element={<Navigate to="/settings/nodes" replace />} />
-					<Route path="devices" element={<Navigate to="/settings/nodes" replace />} />
 					<Route element={<Layout />}>
 						<Route index element={isDesktop ? <Navigate to="/workspace" replace /> : <SessionListPage />} />
 						<Route path="sessions" element={<SessionListPage />} />
@@ -273,8 +258,6 @@ export function AppRoutes() {
 						<Route path="extensions" element={<ExtensionsPage />} />
 						<Route path="runs" element={<HerderRunsPage />} />
 						<Route path="runs/:id" element={<HerderRunPage />} />
-						<Route path="herder" element={<Navigate to="/runs" replace />} />
-						<Route path="herder/:id" element={<LegacyRunRedirect />} />
 						<Route path="active" element={<ActiveSessionsPage />} />
 						<Route path="chatrooms" element={<ChatroomsPage />} />
 						<Route path="chatrooms/:room" element={<ChatroomsPage />} />

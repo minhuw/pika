@@ -19,26 +19,32 @@ import {
 	type OrchestrationWorktreeStatus,
 } from "../contract";
 import {
-	isRunningStatus,
-	parseCouncils,
-	parseHerderRuns,
-	parseSubagentTree,
-	type DescendantSelection,
-	type SubagentTreeNode,
-} from "./descendants";
-import {
 	latestSwarmBoardFromEntries,
 	parseSwarmBoard,
 	persistedSwarmActiveFromEntries,
 	type WorkspaceSwarmCard,
 } from "./swarm-board";
 
+const RUNNING_STATUSES: ReadonlySet<string> = new Set([
+	"running",
+	"working",
+	"active",
+	"queued",
+	"waiting",
+	"waiting_input",
+	"waiting_approval",
+	"launching",
+	"deliberating",
+	"in_progress",
+]);
 const ACTIVE_WORKER_STATUSES: ReadonlySet<string> = new Set(["queued", "running", "waiting", "blocked"]);
 const FAILED_STATUSES: ReadonlySet<string> = new Set(["failed", "error"]);
 const WORKER_KIND_SET: ReadonlySet<string> = new Set(ORCHESTRATION_WORKER_KINDS);
 const WORKER_STATUS_SET: ReadonlySet<string> = new Set(ORCHESTRATION_WORKER_STATUSES);
 const WORKTREE_STATUS_SET: ReadonlySet<string> = new Set(ORCHESTRATION_WORKTREE_STATUSES);
 const CARD_STATUS_SET: ReadonlySet<string> = new Set(ORCHESTRATION_CARD_STATUSES);
+
+export const isRunningStatus = (status: string): boolean => RUNNING_STATUSES.has(status.trim().toLowerCase());
 
 const asRecord = (value: unknown): Record<string, unknown> | undefined =>
 	value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
@@ -95,8 +101,6 @@ export interface UnifiedWorkerNode extends OrchestrationWorker {
 	label: string;
 	active: boolean;
 	steerable: boolean;
-	/** True only when synthesized from a legacy `subagents_telemetry` fallback rather than canonical `orchestration_state`. */
-	legacySubagent?: boolean;
 }
 
 export interface UnifiedHerderStep {
@@ -153,7 +157,6 @@ export interface UnifiedCouncil {
 export type OrchestrationSelection =
 	| { kind: "swarm_card"; card: UnifiedSwarmCard; worker?: OrchestrationWorker }
 	| { kind: "worker"; worker: UnifiedWorkerNode }
-	| { kind: "subagent"; node: SubagentTreeNode }
 	| { kind: "herder_run"; run: UnifiedHerderRun }
 	| { kind: "herder_step"; run: UnifiedHerderRun; step: UnifiedHerderStep; worker?: OrchestrationWorker }
 	| { kind: "council"; council: UnifiedCouncil }
@@ -188,17 +191,12 @@ export interface UnifiedOrchestrationView {
 	standaloneWorkers: UnifiedWorkerNode[];
 	councils: UnifiedCouncil[];
 	allWorkers: OrchestrationWorker[];
-	numericSubagentFallback?: number;
 	summary: OrchestrationSummary;
 	hasOrchestration: boolean;
 }
 
-export interface OrchestrationFallbacks {
+export interface OrchestrationViewOptions {
 	swarmActive?: boolean;
-	swarmBoard?: Record<string, unknown>;
-	subagentsTelemetry?: Record<string, unknown>;
-	herderRuns?: Readonly<Record<string, Record<string, unknown>>>;
-	councils?: Readonly<Record<string, Record<string, unknown>>>;
 }
 
 function normalizeWorktree(raw: unknown): OrchestrationWorkerWorktree | undefined {
@@ -494,34 +492,6 @@ export function patchOrchestrationFromEntry(
 	return undefined;
 }
 
-/** Patches `board` on an existing (or new) `OrchestrationStateSnapshot` when a legacy `swarm_board` event arrives. */
-export function patchOrchestrationFromLegacyBoard(
-	current: OrchestrationStateSnapshot | undefined,
-	rawBoard: Record<string, unknown> | undefined,
-	sessionId: string,
-	fallbackSwarmActive = false,
-): OrchestrationStateSnapshot | undefined {
-	if (!rawBoard) {
-		if (!current) return undefined;
-		return { ...current, board: { version: 1, sessionId: current.sessionId, cards: [] } };
-	}
-	const board = normalizeBoard(rawBoard, current?.sessionId ?? sessionId);
-	if (current) {
-		return { ...current, board, updatedAt: board.updatedAt ?? Math.max(current.updatedAt, Date.now()) };
-	}
-	const cleanSession = cleanStr(board.sessionId) ?? cleanStr(sessionId) ?? "session";
-	return {
-		version: 1,
-		sessionId: cleanSession,
-		updatedAt: board.updatedAt ?? Date.now(),
-		swarmActive: fallbackSwarmActive,
-		board: { ...board, sessionId: cleanSession },
-		workers: [],
-		herderRuns: [],
-		councils: [],
-	};
-}
-
 function buildWorkerTree(workers: readonly OrchestrationWorker[]): UnifiedWorkerNode[] {
 	if (workers.length === 0) return [];
 	const byId = new Map<string, OrchestrationWorker>();
@@ -566,47 +536,13 @@ function buildWorkerTree(workers: readonly OrchestrationWorker[]): UnifiedWorker
 	return result;
 }
 
-function legacySubagentsToWorkerNodes(nodes: readonly SubagentTreeNode[]): UnifiedWorkerNode[] {
-	return nodes.map((node) => {
-		const lower = node.status.trim().toLowerCase();
-		const status: OrchestrationWorkerStatus = WORKER_STATUS_SET.has(lower)
-			? (lower as OrchestrationWorkerStatus)
-			: node.running
-				? "running"
-				: isFailedOrchestrationStatus(lower)
-					? "failed"
-					: "done";
-		return {
-			id: node.subagentId,
-			...(node.parentSubagentId ? { parentId: node.parentSubagentId } : {}),
-			kind: "agent",
-			role: node.agentType ?? "subagent",
-			...(node.description ? { description: node.description } : {}),
-			status,
-			...(node.model ? { model: node.model } : {}),
-			...(node.sessionId ? { sessionId: node.sessionId } : {}),
-			...(node.activeTool ? { activeTool: node.activeTool } : {}),
-			...(node.output ? { output: node.output } : {}),
-			...(node.councilId ? { councilId: node.councilId } : {}),
-			depth: node.depth,
-			label: node.label,
-			active: node.running,
-			steerable: false,
-			legacySubagent: true,
-		};
-	});
-}
-
-/**
- * Canonical unified view normalizer: combines `OrchestrationStateSnapshot` (primary source of truth)
- * with tolerant fallbacks for legacy/test fixtures (`swarmBoard`, `subagentsTelemetry`, `herderRuns`, `councils`).
- */
+/** Canonical unified view normalizer over `OrchestrationStateSnapshot`. */
 export function parseOrchestrationView(
 	snapshot: OrchestrationStateSnapshot | undefined,
-	fallbacks?: OrchestrationFallbacks,
+	options?: OrchestrationViewOptions,
 ): UnifiedOrchestrationView {
 	const normalizedSnap = snapshot ? normalizeOrchestrationSnapshot(snapshot) : undefined;
-	const swarmActive = normalizedSnap ? normalizedSnap.swarmActive : Boolean(fallbacks?.swarmActive);
+	const swarmActive = normalizedSnap ? normalizedSnap.swarmActive : Boolean(options?.swarmActive);
 
 	const workers = normalizedSnap?.workers ?? [];
 	const workersById = new Map<string, OrchestrationWorker>();
@@ -621,11 +557,7 @@ export function parseOrchestrationView(
 	const attachedWorkerIds = new Set<string>();
 
 	// 1. Swarm Cards linked to their live OrchestrationWorker
-	const boardSource =
-		normalizedSnap && (normalizedSnap.board.cards.length > 0 || !fallbacks?.swarmBoard)
-			? normalizedSnap.board
-			: fallbacks?.swarmBoard;
-	const parsedBoard = parseSwarmBoard(boardSource);
+	const parsedBoard = parseSwarmBoard(normalizedSnap?.board);
 	const cards: UnifiedSwarmCard[] = parsedBoard.cards.map((card) => {
 		const linkedWorker =
 			(card.workerId ? workersById.get(card.workerId) : undefined) ??
@@ -638,106 +570,83 @@ export function parseOrchestrationView(
 	});
 
 	// 2. Herder Runs & nested steps
-	const herderRuns: UnifiedHerderRun[] =
-		normalizedSnap && normalizedSnap.herderRuns.length > 0
-			? normalizedSnap.herderRuns.map((run) => {
-					const steps: UnifiedHerderStep[] = run.steps.map((step) => {
-						const linkedWorker =
-							(step.workerId ? workersById.get(step.workerId) : undefined) ??
-							workersByRunStep.get(`${run.runId}\0${step.stepId}`);
-						if (linkedWorker) attachedWorkerIds.add(linkedWorker.id);
-						const worktreeBranch = step.worktreeBranch ?? linkedWorker?.worktree?.branch;
-						return {
-							runId: run.runId,
-							stepId: step.stepId,
-							label: step.label,
-							status: step.status,
-							running: step.running,
-							...(step.role ? { role: step.role } : {}),
-							...(step.attempt !== undefined ? { attempt: step.attempt } : {}),
-							...(step.workerId ?? linkedWorker?.id ? { workerId: step.workerId ?? linkedWorker?.id } : {}),
-							...(step.sessionId ?? linkedWorker?.sessionId ? { sessionId: step.sessionId ?? linkedWorker?.sessionId } : {}),
-							...(step.summary ?? linkedWorker?.output ? { summary: step.summary ?? linkedWorker?.output } : {}),
-							...(worktreeBranch ? { worktreeBranch } : {}),
-							...(linkedWorker ? { worker: linkedWorker } : {}),
-						};
-					});
-					return {
-						runId: run.runId,
-						title: run.title,
-						status: run.status,
-						running: run.running || steps.some((s) => s.running),
-						launchActive: run.launchActive,
-						...(run.goal ? { goal: run.goal } : {}),
-						...(run.planSummary ? { planSummary: run.planSummary } : {}),
-						...(run.completedSteps !== undefined ? { completedSteps: run.completedSteps } : {}),
-						...(run.totalSteps !== undefined ? { totalSteps: run.totalSteps } : {}),
-						steps,
-					};
-				})
-			: parseHerderRuns(fallbacks?.herderRuns).map((run) => ({
-					...run,
-					steps: run.steps.map((step) => ({ ...step })),
-				}));
+	const herderRuns: UnifiedHerderRun[] = (normalizedSnap?.herderRuns ?? []).map((run) => {
+		const steps: UnifiedHerderStep[] = run.steps.map((step) => {
+			const linkedWorker =
+				(step.workerId ? workersById.get(step.workerId) : undefined) ??
+				workersByRunStep.get(`${run.runId}\0${step.stepId}`);
+			if (linkedWorker) attachedWorkerIds.add(linkedWorker.id);
+			const worktreeBranch = step.worktreeBranch ?? linkedWorker?.worktree?.branch;
+			return {
+				runId: run.runId,
+				stepId: step.stepId,
+				label: step.label,
+				status: step.status,
+				running: step.running,
+				...(step.role ? { role: step.role } : {}),
+				...(step.attempt !== undefined ? { attempt: step.attempt } : {}),
+				...(step.workerId ?? linkedWorker?.id ? { workerId: step.workerId ?? linkedWorker?.id } : {}),
+				...(step.sessionId ?? linkedWorker?.sessionId ? { sessionId: step.sessionId ?? linkedWorker?.sessionId } : {}),
+				...(step.summary ?? linkedWorker?.output ? { summary: step.summary ?? linkedWorker?.output } : {}),
+				...(worktreeBranch ? { worktreeBranch } : {}),
+				...(linkedWorker ? { worker: linkedWorker } : {}),
+			};
+		});
+		return {
+			runId: run.runId,
+			title: run.title,
+			status: run.status,
+			running: run.running || steps.some((s) => s.running),
+			launchActive: run.launchActive,
+			...(run.goal ? { goal: run.goal } : {}),
+			...(run.planSummary ? { planSummary: run.planSummary } : {}),
+			...(run.completedSteps !== undefined ? { completedSteps: run.completedSteps } : {}),
+			...(run.totalSteps !== undefined ? { totalSteps: run.totalSteps } : {}),
+			steps,
+		};
+	});
 
 	// 3. Councils & nested advisors
-	const councils: UnifiedCouncil[] =
-		normalizedSnap && normalizedSnap.councils.length > 0
-			? normalizedSnap.councils.map((council) => {
-					const advisors: UnifiedCouncilAdvisor[] = council.advisors.map((advisor) => {
-						const linkedWorker = advisor.workerId ? workersById.get(advisor.workerId) : undefined;
-						if (linkedWorker) attachedWorkerIds.add(linkedWorker.id);
-						return {
-							councilId: council.councilId,
-							advisorId: advisor.advisorId,
-							label: advisor.label,
-							status: advisor.status,
-							running: advisor.running,
-							...(advisor.role ? { role: advisor.role } : {}),
-							...(advisor.model ?? linkedWorker?.model ? { model: advisor.model ?? linkedWorker?.model } : {}),
-							...(advisor.workerId ?? linkedWorker?.id ? { workerId: advisor.workerId ?? linkedWorker?.id } : {}),
-							...(advisor.sessionId ?? linkedWorker?.sessionId ? { sessionId: advisor.sessionId ?? linkedWorker?.sessionId } : {}),
-							...(advisor.summary ?? linkedWorker?.output ? { summary: advisor.summary ?? linkedWorker?.output } : {}),
-							...(linkedWorker ? { worker: linkedWorker } : {}),
-						};
-					});
-					return {
-						councilId: council.councilId,
-						title: council.title,
-						status: council.status,
-						running: council.running || advisors.some((a) => a.running),
-						...(council.phase ? { phase: council.phase } : {}),
-						advisors,
-					};
-				})
-			: parseCouncils(fallbacks?.councils).map((council) => ({
-					...council,
-					advisors: council.advisors.map((advisor) => ({ ...advisor })),
-				}));
+	const councils: UnifiedCouncil[] = (normalizedSnap?.councils ?? []).map((council) => {
+		const advisors: UnifiedCouncilAdvisor[] = council.advisors.map((advisor) => {
+			const linkedWorker = advisor.workerId ? workersById.get(advisor.workerId) : undefined;
+			if (linkedWorker) attachedWorkerIds.add(linkedWorker.id);
+			return {
+				councilId: council.councilId,
+				advisorId: advisor.advisorId,
+				label: advisor.label,
+				status: advisor.status,
+				running: advisor.running,
+				...(advisor.role ? { role: advisor.role } : {}),
+				...(advisor.model ?? linkedWorker?.model ? { model: advisor.model ?? linkedWorker?.model } : {}),
+				...(advisor.workerId ?? linkedWorker?.id ? { workerId: advisor.workerId ?? linkedWorker?.id } : {}),
+				...(advisor.sessionId ?? linkedWorker?.sessionId ? { sessionId: advisor.sessionId ?? linkedWorker?.sessionId } : {}),
+				...(advisor.summary ?? linkedWorker?.output ? { summary: advisor.summary ?? linkedWorker?.output } : {}),
+				...(linkedWorker ? { worker: linkedWorker } : {}),
+			};
+		});
+		return {
+			councilId: council.councilId,
+			title: council.title,
+			status: council.status,
+			running: council.running || advisors.some((a) => a.running),
+			...(council.phase ? { phase: council.phase } : {}),
+			advisors,
+		};
+	});
 
 	// 4. Standalone Workers (not already attached to a Swarm card, Herder step, or Council advisor)
 	const herderRunIds = new Set(herderRuns.map((r) => r.runId));
 	const councilIds = new Set(councils.map((c) => c.councilId));
-	let standaloneWorkers: UnifiedWorkerNode[];
-	let numericSubagentFallback: number | undefined;
+	const unattached = workers.filter((worker) => {
+		if (attachedWorkerIds.has(worker.id)) return false;
+		if (worker.kind === "herder" && worker.runId && herderRunIds.has(worker.runId)) return false;
+		if (worker.kind === "council" && worker.councilId && councilIds.has(worker.councilId)) return false;
+		return true;
+	});
+	const standaloneWorkers = buildWorkerTree(unattached);
 
-	if (workers.length > 0) {
-		const unattached = workers.filter((worker) => {
-			if (attachedWorkerIds.has(worker.id)) return false;
-			if (worker.kind === "herder" && worker.runId && herderRunIds.has(worker.runId)) return false;
-			if (worker.kind === "council" && worker.councilId && councilIds.has(worker.councilId)) return false;
-			return true;
-		});
-		standaloneWorkers = buildWorkerTree(unattached);
-	} else {
-		const parsedLegacy = parseSubagentTree(fallbacks?.subagentsTelemetry);
-		standaloneWorkers = legacySubagentsToWorkerNodes(parsedLegacy.nodes);
-		if (standaloneWorkers.length === 0 && parsedLegacy.summaryCount && parsedLegacy.summaryCount > 0) {
-			numericSubagentFallback = parsedLegacy.summaryCount;
-		}
-	}
-
-	const allWorkers: OrchestrationWorker[] = workers.length > 0 ? workers : standaloneWorkers;
+	const allWorkers: OrchestrationWorker[] = workers;
 
 	// Summary metrics
 	let blockedCards = 0;
@@ -770,14 +679,13 @@ export function parseOrchestrationView(
 	const activeRuns = herderRuns.filter((r) => r.running).length;
 	const activeCouncils = councils.filter((c) => c.running).length;
 
-	const rawItemCount = cards.length + herderRuns.length + standaloneWorkers.length + councils.length;
-	const totalItems = rawItemCount > 0 ? rawItemCount : (numericSubagentFallback ?? 0);
-	const activeItems = activeCards + activeRuns + activeStandaloneWorkers + activeCouncils + (numericSubagentFallback ?? 0);
+	const totalItems = cards.length + herderRuns.length + standaloneWorkers.length + councils.length;
+	const activeItems = activeCards + activeRuns + activeStandaloneWorkers + activeCouncils;
 
 	const hasFailedRun = herderRuns.some((r) => isFailedOrchestrationStatus(r.status));
 	const hasFailedCouncil = councils.some((c) => isFailedOrchestrationStatus(c.status));
 	const hasAlert = blockedCards > 0 || conflictWorkers > 0 || failedCards > 0 || failedWorkers > 0 || hasFailedRun || hasFailedCouncil;
-	const hasActivity = activeCards > 0 || activeWorkers > 0 || activeRuns > 0 || activeCouncils > 0 || (numericSubagentFallback ?? 0) > 0;
+	const hasActivity = activeCards > 0 || activeWorkers > 0 || activeRuns > 0 || activeCouncils > 0;
 
 	return {
 		swarmActive,
@@ -786,7 +694,6 @@ export function parseOrchestrationView(
 		standaloneWorkers,
 		councils,
 		allWorkers,
-		...(numericSubagentFallback !== undefined ? { numericSubagentFallback } : {}),
 		summary: {
 			totalItems,
 			activeItems,
@@ -810,11 +717,6 @@ export function parseOrchestrationView(
 		},
 		hasOrchestration: swarmActive || totalItems > 0,
 	};
-}
-
-/** Converts a legacy `DescendantSelection` into a canonical `OrchestrationSelection`. */
-export function descendantToOrchestrationSelection(selection: DescendantSelection | OrchestrationSelection): OrchestrationSelection {
-	return selection;
 }
 
 /** Refreshes an open `OrchestrationSelection` against the latest live `UnifiedOrchestrationView`. */
@@ -843,27 +745,6 @@ export function resolveLiveOrchestrationSelection(
 						steerable: isSteerableWorker(fromAll),
 					},
 				};
-			}
-			return selection;
-		}
-		case "subagent": {
-			const worker = view.standaloneWorkers.find((w) => w.id === selection.node.subagentId);
-			if (worker) {
-				if (worker.legacySubagent) {
-					return {
-						kind: "subagent",
-						node: {
-							...selection.node,
-							status: worker.status,
-							running: worker.active,
-							...(worker.activeTool ? { activeTool: worker.activeTool } : {}),
-							...(worker.output ? { output: worker.output } : {}),
-							...(worker.model ? { model: worker.model } : {}),
-							...(worker.sessionId ? { sessionId: worker.sessionId } : {}),
-						},
-					};
-				}
-				return { kind: "worker", worker };
 			}
 			return selection;
 		}

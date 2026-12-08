@@ -5,7 +5,7 @@ import { useGalleryOpen, useMe } from "../components/AuthGate";
 import { PikaLogo } from "../components/icons";
 import { ServerVersion } from "../components/Layout";
 import { BUTTON, cx } from "../components/ui";
-import { ApiError, authModeOf, useApi } from "../lib/api";
+import { ApiError, useApi } from "../lib/api";
 import { normalizeBase, withBase } from "../lib/base";
 import { formatWait } from "../lib/format";
 
@@ -64,7 +64,7 @@ export function LoginPage() {
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState(false);
 	const me = useMe();
-	const mode = authModeOf(me.data);
+	const mode = me.data?.authMode;
 	const next = params.get("next");
 	const nextTarget = safeNext(next);
 	const fullPageTarget = resolveFullPageAuthNext(nextTarget, api.base);

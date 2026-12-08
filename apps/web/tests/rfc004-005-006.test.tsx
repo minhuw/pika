@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { NodesSettingsSection } from "../src/components/settings/NodesSettingsSection";
 import { PIKA_REQ_ID_RE, PikaApi } from "../src/lib/api";
 import type { TelemetryReport } from "../src/lib/types";
 import { NodeDiagnosticsModal } from "../src/nodes/NodeDiagnosticsModal";
@@ -7,7 +8,6 @@ import { BrowserTab } from "../src/nodes/panes/BrowserTab";
 import { DesktopTab, RtcTransportBadge } from "../src/nodes/panes/DesktopTab";
 import { classifyCandidateType, extractSdpDtlsSha256, RtcSession, TermInputWriter } from "../src/nodes/rtc";
 import { NodeSocket, type WebSocketLike } from "../src/nodes/socket";
-import { NodesPage } from "../src/pages/Devices";
 import { nodeCrypto, settle } from "./support/fakeNode";
 import { renderApp, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
@@ -79,7 +79,7 @@ class FakeRawSocket implements WebSocketLike {
 }
 
 describe("RFC-004 NodeSocket ?v=2 client-initiated literal ping", () => {
-	it('sends literal {"type":"ping"} every 20s on ?v=2 and replies pong to v1 server ping', () => {
+	it('sends literal {"type":"ping"} every 20s on ?v=2', () => {
 		vi.useFakeTimers();
 		const ws = new FakeRawSocket();
 		const sock = new NodeSocket("wss://pika.example.com/api/v1/node/connect?v=2", { create: () => ws });
@@ -88,8 +88,6 @@ describe("RFC-004 NodeSocket ?v=2 client-initiated literal ping", () => {
 		vi.advanceTimersByTime(20_000);
 		expect(ws.sent).toEqual(['{"type":"ping"}']);
 		ws.receive({ type: "pong" });
-		ws.receive({ type: "ping", at: 123 });
-		expect(ws.sent.at(-1)).toBe('{"type":"pong"}');
 		sock.dispose();
 	});
 });
@@ -253,7 +251,7 @@ describe("RFC-006 Statistics System & Cost view and NodeDiagnosticsModal", () =>
 	it.each([["disabled", true], ["Linger=no", true], ["enabled", false]] as const)(
 		"renders Linux loginctl enable-linger banner when lingerStatus is %s (visible=%s)",
 		(lingerStatus, visible) => {
-			const view = renderWithApi(<NodesPage lingerStatus={lingerStatus} />, createFakeServer({}).fetch, "/devices");
+			const view = renderWithApi(<NodesSettingsSection lingerStatus={lingerStatus} />, createFakeServer({}).fetch, "/settings/nodes");
 			const banner = q("[data-linger-banner]");
 			if (visible) {
 				expect(banner).not.toBeNull();

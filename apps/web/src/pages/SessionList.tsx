@@ -7,13 +7,10 @@ import { FilterChip, MenuOption, optionLabel, plainOptions, type FilterOption } 
 import { Icon, PikaLogo } from "../components/icons";
 import { useScrollRoot } from "../components/Layout";
 import { ModelMark, ModelName } from "../components/ModelName";
-import { bareModelOf } from "../lib/model";
 import { cx, EmptyState, ErrorState, Page, PageTitle, Pill, Skeleton } from "../components/ui";
-import { ApiError, useApi, type SessionFilters } from "../lib/api";
+import { useApi, type SessionFilters } from "../lib/api";
 import { deviceLabel, deviceOptions } from "../lib/devices";
 import { Badge } from "../components/ui-shadcn/badge";
-import { TicketBadge } from "../components/Ticket";
-import { linkTicket } from "../lib/tickets";
 import { formatCost, formatCount, formatDateTime, formatDuration, formatRelative, plural, totalTokens } from "../lib/format";
 import { isLive } from "../lib/liveness";
 import type { SessionSummary, Tokens } from "../lib/types";
@@ -71,8 +68,7 @@ export function filtersFromParams(params: URLSearchParams): SessionFilters {
 		project: params.get("project") ?? undefined,
 		projectKey: params.get("projectKey") ?? undefined,
 		...(kind ? { kind } : {}),
-		// Models go by their bare name; an older link may name a route.
-		model: bareModelOf(params.get("model")),
+		model: params.get("model") ?? undefined,
 		from: dayStart(params.get("from")),
 		to: dayEnd(params.get("to")),
 		// Subagents and steps show inside their session's family, never as rows of their own.
@@ -176,7 +172,6 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 					)}
 					<HiddenBadge session={session} />
 					{(tree || orphan) && <KindPill kind={kind}>{type}</KindPill>}
-					<TicketBadge ticket={linkTicket(session.link)} />
 					{orphan && (
 						<span className="flex shrink-0" data-parent-missing="">
 							<Badge variant="yellow" className="max-w-[240px] shrink-0" title="pika has no record of the session that started this one: it was not uploaded, or not yet">
@@ -292,11 +287,7 @@ function FamilyCards({ root, expanded, onExpand, full, onFull }: FamilyProps) {
 	const note = "flex min-h-7 items-center gap-2 pl-[46px] text-[12.5px] text-muted";
 	if (!family) {
 		const status =
-			tree.error instanceof ApiError && tree.error.status === 404 ? (
-				<div className={note} data-family-missing="">
-					This server does not list subagents by family yet.
-				</div>
-			) : tree.isError ? (
+			tree.isError ? (
 				<div className={note}>
 					The subagents could not be loaded.
 					<button type="button" onClick={() => void tree.refetch()} className="rounded-sm px-1 text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent">
@@ -437,7 +428,7 @@ function Filters() {
 		setParams(next, { replace: true });
 	};
 
-	const current = (key: "device" | "project" | "model") => (key === "model" ? bareModelOf(params.get(key)) : params.get(key));
+	const current = (key: "device" | "project" | "model") => params.get(key);
 	const facet = (key: "device" | "project" | "model", label: string, icon: "device" | "folder" | "model", options: FilterOption[]) => (
 		<FilterChip
 			key={key}

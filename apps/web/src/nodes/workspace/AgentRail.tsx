@@ -118,8 +118,7 @@ export function useInbox(agents: readonly RailAgent[], selected: string | undefi
 
 export const RAIL_KEY = "pika.nodes.rail";
 const RAIL_DEFAULTS: RailPrefs = { view: "project", collapsed: [], folded: [] };
-const normalizeRailView = (raw: unknown): RailView =>
-	isAgentGroupBy(raw) ? raw : raw === "projects" ? "project" : raw === "status" ? "recents" : RAIL_DEFAULTS.view;
+const normalizeRailView = (raw: unknown): RailView => (isAgentGroupBy(raw) ? raw : RAIL_DEFAULTS.view);
 
 export function loadRailPrefs(storage: Pick<Storage, "getItem"> | undefined = globalThis.localStorage): RailPrefs {
 	try {
@@ -270,8 +269,7 @@ export function AgentRail(props: AgentRailProps) {
 	const nodeName = (node: string) => nodes.find((v) => v.info.id === node)?.info.name ?? node;
 	const can = (node: string, capability: string) => ops?.can(node, capability) ?? false;
 	const connected = (node: string) => ops?.connected(node) ?? false;
-	const canCheckouts = (node: string) => can(node, "checkouts");
-	const nodeCaps = (node: string) => ({ nodeName: nodeName(node), connected: connected(node), canCheckouts: canCheckouts(node), canAgent: can(node, "agent") });
+	const nodeCaps = (node: string) => ({ nodeName: nodeName(node), connected: connected(node), canAgent: can(node, "agent") });
 	const copy = (text: string) => () => void copyText(text);
 	const fold = (key: string) => setPrefs({ folded: toggled(prefs.folded, key) });
 	const isCollapsed = (node: string, project: RailProject) => (project.serverKey && ops ? project.collapsed : prefs.folded.includes(`${node}\n${project.id}`));
@@ -297,8 +295,6 @@ export function AgentRail(props: AgentRailProps) {
 					{
 						nodeName: item.node.info.name, exited, hasPane, section, connected: connected(node),
 						unread: Boolean(agent ? item.unread : item.terminal?.status?.unread),
-						canRename: !agent && can(node, "term.rename"),
-						canUnread: !agent && can(node, "pane.unread"),
 						...opt({ sessionId: sessionId ? sanitize(sessionId) : undefined, archived: agent?.archived }),
 						...(agent ? { isRpc: true, workspaceId: currentWorkspaceId, workspaces: workspaces ?? [] } : {}),
 					},
@@ -332,7 +328,7 @@ export function AgentRail(props: AgentRailProps) {
 	};
 
 	const checkoutState = (node: string, checkout: Checkout): CheckoutMenuState => ({
-		nodeName: nodeName(node), connected: connected(node), canCheckouts: canCheckouts(node), checkout, configured: checkout.source === "configured",
+		nodeName: nodeName(node), connected: connected(node), checkout, configured: checkout.source === "configured",
 	});
 	const checkoutActions = (node: string, checkout: Checkout, renameRow: string): CheckoutMenuActions | undefined =>
 		ops && {
@@ -538,7 +534,7 @@ export function AgentRail(props: AgentRailProps) {
 				: undefined;
 			const connectedNodes = nodes
 				.filter((v) => connected(v.info.id))
-				.map((v) => ({ id: v.info.id, name: v.info.name, canCheckouts: canCheckouts(v.info.id), canAgent: can(v.info.id, "agent") }));
+				.map((v) => ({ id: v.info.id, name: v.info.name, canAgent: can(v.info.id, "agent") }));
 			const actionEntries = addMenu(
 				{
 					nodes: connectedNodes,
@@ -564,7 +560,7 @@ export function AgentRail(props: AgentRailProps) {
 		openMenu(menuBelow(button), items, "Sidebar", { "data-add-menu": "", "data-rail-options-menu": "" });
 	};
 
-	const checkoutNodes = nodes.filter((view) => connected(view.info.id) && canCheckouts(view.info.id));
+	const checkoutNodes = nodes.filter((view) => connected(view.info.id));
 
 	const onAddProjectClick = (button: HTMLElement) => {
 		if (!ops || checkoutNodes.length === 0) return;
@@ -613,21 +609,21 @@ export function AgentRail(props: AgentRailProps) {
 			const id = row?.dataset.sidebarRow;
 			if (!row || !id || !ops) return false;
 			if (row.hasAttribute("data-agent-row")) {
-				const node = agents.get(id)?.node.info.id;
-				if (!node || !can(node, "term.rename") || !connected(node)) return false;
+				const item = agents.get(id);
+				if (!item || item.agent || !connected(item.node.info.id)) return false;
 				return setRenaming(id);
 			}
 			const parsed = parseRow(id);
 			if (!parsed || parsed.kind === "place" || !connected(parsed.node)) return false;
 			if (parsed.kind === "project") {
 				const project = findProject(parsed.node, parsed.rest);
-				if (!project || (!project.serverKey && (project.checkouts.length !== 1 || !canCheckouts(parsed.node)))) return false;
-			} else if (!findCheckout(parsed.node, parsed.rest) || !canCheckouts(parsed.node)) return false;
+				if (!project || (!project.serverKey && project.checkouts.length !== 1)) return false;
+			} else if (!findCheckout(parsed.node, parsed.rest)) return false;
 			setRenaming(id);
 		},
 		remove: () => {
 			const parsed = parseRow(focusedRow()?.dataset.sidebarRow ?? "");
-			if (!ops || !parsed || !canCheckouts(parsed.node) || !connected(parsed.node)) return false;
+			if (!ops || !parsed || !connected(parsed.node)) return false;
 			if (parsed.kind === "project") {
 				const project = findProject(parsed.node, parsed.rest);
 				if (project?.checkouts.length !== 1) return false;
@@ -1280,7 +1276,7 @@ function MachineGroupView(props: ViewProps) {
 						hoverActions={
 							ops && (
 								<>
-									{online && ops.can(nodeId, "checkouts") && (
+									{online && (
 										<RailActionButton label={`Add repository on ${view.info.name}`} rowKey={row} onClick={() => ops.addCheckout(nodeId)} attrs={{ "data-machine-add-checkout": nodeId }}>
 											<FolderPlus size={12} {...RAIL_ICON} className="shrink-0" />
 										</RailActionButton>
@@ -1551,19 +1547,15 @@ function ProjectGroupView(props: ViewProps) {
 						{ready && !rail && <p className="px-2 py-1.5 text-[12px] text-subtle" role="status">Listing repositories…</p>}
 						{ready && rail && rail.projects.length === 0 && !allAgents.some((a) => a.node.info.id === nodeId) && !filter && ops && (
 							<div className="rounded-[4px] border border-[var(--ws-line,var(--color-line))] p-3 text-[12px] text-subtle" data-no-projects={nodeId}>
-								{ops.can(nodeId, "checkouts") ? (
-									<div className="space-y-1.5">
-										<p>No repositories yet.</p>
-										<div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-											<button type="button" className="font-medium text-accent hover:underline" onClick={() => ops.addCheckout(nodeId)} data-empty-add-checkout="">Add Repository…</button>
-											{ops.cloneCheckout && (
-												<button type="button" className="text-muted hover:text-ink hover:underline" onClick={() => ops.cloneCheckout!(nodeId)} data-empty-clone-checkout="">Clone or create…</button>
-											)}
-										</div>
+								<div className="space-y-1.5">
+									<p>No repositories yet.</p>
+									<div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+										<button type="button" className="font-medium text-accent hover:underline" onClick={() => ops.addCheckout(nodeId)} data-empty-add-checkout="">Add Repository…</button>
+										{ops.cloneCheckout && (
+											<button type="button" className="text-muted hover:text-ink hover:underline" onClick={() => ops.cloneCheckout!(nodeId)} data-empty-clone-checkout="">Clone or create…</button>
+										)}
 									</div>
-								) : (
-									<span data-update-node="">Update pika-node on {view.info.name} to see its repositories and worktrees.</span>
-								)}
+								</div>
 							</div>
 						)}
 						{rest.length > 0 && (
@@ -1806,7 +1798,7 @@ function CheckoutBlock(props: BlockProps & { checkout: Checkout; worktrees: read
 						<button
 							type="button" className={cx("flex h-6 w-full items-center gap-1.5 rounded-[6px] px-2 text-left text-[12px] text-subtle ws-nav-row", ops && "group-hover:pr-8 group-focus-within:pr-8")}
 							{...tip(checkout.path)} onClick={() => main && onPlace(node, main.place)}
-							onDoubleClick={() => ops?.connected(node) && ops.can(node, "checkouts") && setRenaming(row)}
+							onDoubleClick={() => ops?.connected(node) && setRenaming(row)}
 							{...(ops ? menuEvents((at) => onCheckoutMenu(node, checkout, at)) : {})}
 							data-sidebar-row={row} data-sidebar-parent={parent} data-checkout-row=""
 						>

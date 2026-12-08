@@ -189,7 +189,7 @@ describe("Direct local $PIKA_NODE_HOME/clients.json (0600) admin key bootstrap &
 		expect(after.clients.find((c) => c.fingerprint === first.fingerprint)?.label).toBe("Renamed Desktop");
 	});
 
-	it("builds PKCE authorize URL with local_join_ticket=1, parses localJoinTicket from token exchange, signs nodeSpki possession proof, and strictly ignores hub-supplied adminClient payloads", async () => {
+	it("builds PKCE authorize URL with local_join_ticket=1, parses localJoinTicket from token exchange, signs nodePublicKey possession proof, and strictly ignores hub-supplied adminClient payloads", async () => {
 		const userDataDir = makeTempDir("pika-join-ud-");
 		const nodeHome = makeTempDir("pika-join-node-");
 		const paths = resolveLocalNodePaths(nodeHome);
@@ -233,8 +233,8 @@ describe("Direct local $PIKA_NODE_HOME/clients.json (0600) admin key bootstrap &
 			if (url.endsWith("/api/v1/nodes/join") && init?.method === "POST") {
 				capturedJoinUrl = url;
 				if (++joinAttempts === 1) return jsonResp({ error: "temporarily_unavailable" }, 503);
-				const payload = JSON.parse(String(init.body ?? "{}")) as { ticket: string; nodeSpki: string; signature: string };
-				const spkiBytes = new Uint8Array(Buffer.from(payload.nodeSpki, "base64url"));
+				const payload = JSON.parse(String(init.body ?? "{}")) as { ticket: string; nodePublicKey: string; signature: string };
+				const spkiBytes = new Uint8Array(Buffer.from(payload.nodePublicKey, "base64url"));
 				const pubKey = await globalThis.crypto.subtle.importKey("spki", spkiBytes, { name: "ECDSA", namedCurve: "P-256" }, true, ["verify"]);
 				verifiedJoinSignature = await globalThis.crypto.subtle.verify(
 					{ name: "ECDSA", hash: "SHA-256" },
@@ -244,7 +244,7 @@ describe("Direct local $PIKA_NODE_HOME/clients.json (0600) admin key bootstrap &
 				);
 				return jsonResp({
 					nodeId: "node-local-1",
-					nodeName: "MacBook Pro",
+					name: "MacBook Pro",
 					credential: mintedNodeToken,
 					adminClient: { fingerprint: attackerAdminFp, publicKey: attackerAdminKey, label: "Compromised Hub Attacker" },
 				});
@@ -538,7 +538,7 @@ describe("Automatic local pika-node runtime resolution, launchd supervision, and
 		);
 	});
 
-	it("defers Desktop service reload when config changes while node has active runs or unconfirmed legacy idle state", async () => {
+	it("defers Desktop service reload when config changes while node has active runs", async () => {
 		const fakeHome = makeTempDir("pika-defer-home-");
 		const userDataDir = makeTempDir("pika-defer-ud-");
 		const resourcesDir = makeTempDir("pika-defer-res-");
@@ -575,20 +575,34 @@ describe("Automatic local pika-node runtime resolution, launchd supervision, and
 			},
 		});
 
-		writeFileSync(join(nodeHome, "run", "state.json"), JSON.stringify({ version: "0.0.9", pid: runningPid }));
+		const statePath = join(nodeHome, "run", "state.json");
 		const hasDisruptiveLaunchctl = () =>
 			calls.some((c) => c.cmd === "launchctl" && ["unload", "bootout", "kickstart"].includes(c.args[0] ?? ""));
 
-		for (const [probe, expectedReason] of [
-			[{ reachable: false }, "active-runs-unknown"],
-			[{ reachable: true, activeRuns: 1 }, "active-runs"],
-		] as const) {
+		const deferCases: Array<{
+			state?: string | Record<string, unknown>;
+			probe: { reachable: boolean; activeRuns?: number };
+			expectedReason: "active-runs" | "unconfirmed-idle";
+		}> = [
+			// Fail closed when socket is unreachable and state.json is missing, corrupt, or has a stale PID
+			{ probe: { reachable: false }, expectedReason: "unconfirmed-idle" },
+			{ state: "{not-json", probe: { reachable: false }, expectedReason: "unconfirmed-idle" },
+			{ state: { version: "0.3.0", buildNumber: 3, pid: runningPid + 999, activeRuns: 0 }, probe: { reachable: false }, expectedReason: "unconfirmed-idle" },
+			// Fail closed when welcome omits activeRuns
+			{ probe: { reachable: true }, expectedReason: "unconfirmed-idle" },
+			// Defer on active runs from matching state.json or live socket welcome
+			{ state: { version: "0.3.0", buildNumber: 3, pid: runningPid, activeRuns: 2 }, probe: { reachable: false }, expectedReason: "active-runs" },
+			{ state: { version: "0.3.0", buildNumber: 3, pid: runningPid, activeRuns: 0 }, probe: { reachable: true, activeRuns: 1 }, expectedReason: "active-runs" },
+		];
+
+		for (const c of deferCases) {
 			calls.length = 0;
-			socketProbeResult = probe;
+			if (c.state !== undefined) writeFileSync(statePath, typeof c.state === "string" ? c.state : JSON.stringify(c.state));
+			socketProbeResult = c.probe;
 			expect(await localNode.ensureRunning({ expectedServerUrl: "https://pika.example" })).toMatchObject({
 				ok: true,
 				deferredRestart: true,
-				deferredReason: expectedReason,
+				deferredReason: c.expectedReason,
 			});
 			expect(readFileSync(plistPath, "utf8")).toBe(stalePlist);
 			expect(hasDisruptiveLaunchctl()).toBe(false);

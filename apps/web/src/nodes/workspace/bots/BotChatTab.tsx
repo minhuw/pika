@@ -46,14 +46,12 @@ export interface BotChatSpawnInput {
 export interface BotChatTabProps {
 	bot: BotRecord;
 	hostNode: NodeView | undefined;
-	hostSupportsBot: boolean;
 	chatAgent: AgentInfo | undefined;
 	chatThread: AgentThreadState | undefined;
 	providers: readonly HarnessModelProvider[];
 	clientRole?: ClientRole;
 	mutationMeta?: AgentMutationMeta;
 	availableCommands?: readonly AgentSlashCommand[];
-	supportsAtomicConfig?: boolean;
 	storeOwnedOptimistic?: boolean;
 	onConnectProvider?: (providerId?: string) => void;
 	onSpawnChat: (input: BotChatSpawnInput) => Promise<void>;
@@ -112,14 +110,12 @@ export function resolveBotChatModelSelection(
 export function BotChatTab({
 	bot,
 	hostNode,
-	hostSupportsBot,
 	chatAgent,
 	chatThread,
 	providers,
 	clientRole,
 	mutationMeta,
 	availableCommands,
-	supportsAtomicConfig = false,
 	storeOwnedOptimistic = false,
 	onConnectProvider,
 	onSpawnChat,
@@ -163,21 +159,17 @@ export function BotChatTab({
 		return chatAgent.botPermissionMode ? chatAgent : { ...chatAgent, botPermissionMode: bot.permissionMode };
 	}, [bot.permissionMode, chatAgent]);
 
-	if (!hostNode || !hostOnline || !hostReady || !hostSupportsBot) {
+	if (!hostNode || !hostOnline || !hostReady) {
 		const headline = !bot.hostNodeId
 			? "No host machine assigned"
 			: !hostNode || !hostOnline
 				? `${hostNode?.info.name ?? bot.hostNodeId} is offline`
-				: !hostReady
-					? `Connecting to ${hostNode.info.name}…`
-					: `${hostNode.info.name} needs a newer pika-node`;
+				: `Connecting to ${hostNode.info.name}…`;
 		const body = !bot.hostNodeId
 			? "Assign this bot to an online machine to start direct chat and run automations."
 			: !hostNode || !hostOnline
 				? "Direct chat requires this bot's assigned host machine to be online. You can wait for it to reconnect or explicitly move the bot to another machine."
-				: !hostReady
-					? "Pair or wait for the encrypted channel to this host machine to become ready before chatting."
-					: "This machine's pika-node daemon does not advertise the `bot` capability yet. Update pika-node or move the bot to a supported machine.";
+				: "Pair or wait for the encrypted channel to this host machine to become ready before chatting.";
 
 		return (
 			<div className="flex min-h-0 flex-1 items-center justify-center p-8" data-bot-chat-offline="">
@@ -212,7 +204,6 @@ export function BotChatTab({
 					providers={providers}
 					availableCommands={availableCommands}
 					mutationMeta={mutationMeta}
-					supportsAtomicConfig={supportsAtomicConfig}
 					storeOwnedOptimistic={storeOwnedOptimistic}
 					onConnectProvider={onConnectProvider}
 					onAttach={onAttach}

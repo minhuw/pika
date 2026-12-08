@@ -337,10 +337,6 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 				? (() => {
 						const orchView = parseOrchestrationView(activeAgentThread?.orchestrationState, {
 							swarmActive: Boolean(activeAgentInfo.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm")),
-							swarmBoard: activeAgentThread?.swarmBoard,
-							subagentsTelemetry: activeAgentThread?.subagentsTelemetry,
-							herderRuns: activeAgentThread?.herderRuns,
-							councils: activeAgentThread?.councils,
 						});
 						return {
 							highlights: {

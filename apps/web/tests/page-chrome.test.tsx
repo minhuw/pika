@@ -67,7 +67,7 @@ describe("the page shell under the nodes Content-Security-Policy", () => {
 });
 
 describe("page width", () => {
-	it.each(["/settings", "/nodes", "/devices"] as const)("renders %s in the full-viewport Settings shell without the Dashboard masthead", async (path) => {
+	it.each(["/settings", "/settings/nodes"] as const)("renders %s in the full-viewport Settings shell without the Dashboard masthead", async (path) => {
 		renderApp(path, createFakeServer({}).fetch);
 		await waitFor(() => expect(document.querySelector(`[data-client-settings='${path === "/settings" ? "general" : "nodes"}']`)).not.toBeNull());
 		expect(document.querySelector("[data-sign-band]")).toBeNull();

@@ -1,4 +1,4 @@
-/** Agent rail menu data builders (omit inapplicable actions; disable with teaching reason only for older daemons). */
+/** Agent rail menu data builders (omit inapplicable actions). */
 import type { WorkspaceSummary } from "../../lib/types";
 import type { Checkout } from "../contract";
 import type { MenuEntry, MenuGlyph, MenuItem } from "../chrome/Menu";
@@ -6,7 +6,6 @@ import { actionShortcut } from "../keys";
 import type { Section } from "./inbox";
 import { makesWorktrees } from "./places";
 
-export const updateNode = (node: string): string => `Update pika-node on ${node} to use this`;
 export const notConnected = (node: string): string => `${node} is not connected`;
 
 type Item = MenuItem;
@@ -18,12 +17,10 @@ interface NodeConn {
 	connected: boolean;
 }
 interface NodeCaps extends NodeConn {
-	canCheckouts: boolean;
 	canAgent?: boolean;
 }
 
 const item = (id: string, label: string, run: () => void, options: Options = {}): Item => ({ id, label, run, ...options });
-const unless = (reason: string | undefined): Partial<Item> => (reason ? { disabled: true, reason } : {});
 const note = (text: string): MenuEntry => ({ kind: "note", text });
 const header = (label: string): MenuEntry => ({ kind: "header", label });
 const offlineNote = (connected: boolean, nodeName: string): Part => !connected && note(notConnected(nodeName));
@@ -80,8 +77,6 @@ export interface AgentMenuState extends NodeConn {
 	section: Section;
 	sessionId?: string;
 	archived?: boolean;
-	canRename: boolean;
-	canUnread: boolean;
 	isRpc?: boolean;
 	workspaceId?: string | null;
 	workspaces?: readonly WorkspaceSummary[];
@@ -124,7 +119,6 @@ export function workspaceAssignSubmenu(
 export function agentMenu(state: AgentMenuState, run: AgentMenuActions): MenuEntry[] {
 	const on = state.connected;
 	const live = !state.exited;
-	const update = updateNode(state.nodeName);
 	const copyGroup: Part[] = [
 		copyItem("copy-cwd", "Copy Working Directory", run.copyCwd),
 		state.sessionId !== undefined && copyItem("copy-session", "Copy Session ID", run.copySessionId),
@@ -152,11 +146,11 @@ export function agentMenu(state: AgentMenuState, run: AgentMenuActions): MenuEnt
 	return groups(
 		[
 			item("focus", "Focus", run.focus, { icon: "terminal" }),
-			on && item("rename", "Rename…", run.rename, { icon: "pencil", ...shortcut("rail.rename"), ...unless(state.canRename ? undefined : update) }),
+			on && item("rename", "Rename…", run.rename, { icon: "pencil", ...shortcut("rail.rename") }),
 			on &&
 				(state.unread
 					? item("mark-read", "Mark as Read", run.markRead, { icon: "check" })
-					: live && item("mark-unread", "Mark as Unread", run.markUnread, { icon: "unread", ...unless(state.canUnread ? undefined : update) })),
+					: live && item("mark-unread", "Mark as Unread", run.markUnread, { icon: "unread" })),
 		],
 		[
 			on && live && state.hasPane && item("split-right", "Split Right", () => run.split("row"), { icon: "split-right" }),
@@ -178,7 +172,6 @@ export function agentMenu(state: AgentMenuState, run: AgentMenuActions): MenuEnt
 export type WorktreeSource = Pick<Checkout, "id" | "kind" | "worktrees">;
 
 export interface CheckoutMenuState extends NodeConn {
-	canCheckouts: boolean;
 	checkout: WorktreeSource;
 	configured: boolean;
 }
@@ -194,16 +187,15 @@ export interface CheckoutMenuActions {
 
 function checkoutParts(state: CheckoutMenuState, run: CheckoutMenuActions): [Part[], Part[], Part[]] {
 	const on = state.connected;
-	const edit = unless(state.canCheckouts ? undefined : updateNode(state.nodeName));
 	return [
 		[
-			on && item("rename-checkout", `Rename on ${state.nodeName}…`, run.rename, { icon: "pencil", ...edit }),
-			on && makesWorktrees(state.checkout) && item("settings", "Worktree Settings…", run.settings, { icon: "branch", ...edit }),
+			on && item("rename-checkout", `Rename on ${state.nodeName}…`, run.rename, { icon: "pencil" }),
+			on && makesWorktrees(state.checkout) && item("settings", "Worktree Settings…", run.settings, { icon: "branch" }),
 		],
 		[revealItem(on, run.reveal), copyItem("copy-path", "Copy Path", run.copyPath)],
 		[
-			on && !state.configured && item("keep", "Keep in Workspace", run.keep, { icon: "check", ...edit }),
-			on && item("hide", "Remove from Workspace", run.hide, { danger: true, icon: "close", ...shortcut("rail.remove"), ...edit }),
+			on && !state.configured && item("keep", "Keep in Workspace", run.keep, { icon: "check" }),
+			on && item("hide", "Remove from Workspace", run.hide, { danger: true, icon: "close", ...shortcut("rail.remove") }),
 		],
 	];
 }
@@ -235,7 +227,6 @@ export interface ProjectMenuActions {
 
 export function projectMenu(state: ProjectMenuState, run: ProjectMenuActions): MenuEntry[] {
 	const on = state.connected;
-	const worktree = unless(state.canCheckouts ? undefined : updateNode(state.nodeName));
 	const from = state.worktreeFrom.filter(({ checkout }) => makesWorktrees(checkout)).map(({ checkout, label }) => ({ id: checkout.id, label }));
 	const [edit, reach, remove] = state.checkout && run.checkout ? checkoutParts(state.checkout, run.checkout) : [[], [], []];
 	return groups(
@@ -244,7 +235,6 @@ export function projectMenu(state: ProjectMenuState, run: ProjectMenuActions): M
 			shellItem(on, "Open Shell", run.newTerminal, true),
 			on &&
 				pickOrSubmenu(from, "new-worktree", "New Worktree", "branch", (c) => run.newWorktree(c.id), (c) => ({ id: c.id, label: `${c.label}…`, icon: "folder" }), {
-					...worktree,
 					singleSuffix: "…",
 				}),
 		],
@@ -292,7 +282,6 @@ export function worktreeMenu(state: WorktreeMenuState, run: WorktreeMenuActions)
 					danger: true,
 					icon: "trash",
 					...shortcut("rail.remove"),
-					...unless(state.canCheckouts ? undefined : updateNode(state.nodeName)),
 				}),
 		],
 		[offlineNote(on, state.nodeName)],
@@ -339,13 +328,12 @@ export interface NodeMenuActions {
 
 export function nodeMenu(state: NodeMenuState, run: NodeMenuActions): MenuEntry[] {
 	const on = state.connected;
-	const checkouts = unless(state.canCheckouts ? undefined : updateNode(state.nodeName));
 	return groups(
 		[
 			rpcAgentItem(on, state.canAgent, run.newRpcAgent),
 			shellItem(on, "Open Shell in Home", run.newTerminal),
-			on && item("add-checkout", "Add Repository…", run.addCheckout, { icon: "folder", ...checkouts }),
-			on && run.cloneCheckout && item("clone-checkout", "Clone or Create Repository…", run.cloneCheckout, { icon: "branch", ...checkouts }),
+			on && item("add-checkout", "Add Repository…", run.addCheckout, { icon: "folder" }),
+			on && run.cloneCheckout && item("clone-checkout", "Clone or Create Repository…", run.cloneCheckout, { icon: "branch" }),
 			on && state.canRtc && run.openDesktop && item("open-desktop", "Open DesktopTab", run.openDesktop, { icon: "node" }),
 		],
 		[
@@ -362,7 +350,6 @@ export function nodeMenu(state: NodeMenuState, run: NodeMenuActions): MenuEntry[
 export interface AddMenuNode {
 	id: string;
 	name: string;
-	canCheckouts: boolean;
 	canAgent?: boolean;
 }
 
@@ -405,7 +392,6 @@ export function addMenu(state: AddMenuState, run: AddMenuActions): MenuEntry[] {
 	const isCurrent = target !== undefined && target.id === state.current?.node;
 	const place = isCurrent ? state.current?.place : undefined;
 	const id = (node: AddMenuNode, name: string, prefix: boolean) => (prefix ? `${node.id}:${name}` : name);
-	const checkoutsOf = (node: AddMenuNode) => unless(node.canCheckouts ? undefined : updateNode(node.name));
 	const create = (node: AddMenuNode, prefix: boolean, here?: AddMenuPlace): Part[] => [
 		node.canAgent && run.newRpcAgent && item(id(node, "new-rpc-agent", prefix), "New Agent", () => run.newRpcAgent!(node.id, here?.place), { icon: "sparkle" }),
 		item(id(node, "new-terminal", prefix), "Open Shell", () => run.newTerminal(node.id, here?.place, false), {
@@ -414,10 +400,10 @@ export function addMenu(state: AddMenuState, run: AddMenuActions): MenuEntry[] {
 		}),
 		here !== undefined &&
 			makesWorktrees(here.checkout) &&
-			item(id(node, "new-worktree", prefix), "New Worktree…", () => run.newWorktree(node.id, here.checkout.id), { icon: "branch", ...checkoutsOf(node) }),
+			item(id(node, "new-worktree", prefix), "New Worktree…", () => run.newWorktree(node.id, here.checkout.id), { icon: "branch" }),
 	];
 	const addCheckout = (node: AddMenuNode, prefix: boolean) =>
-		item(id(node, "add-checkout", prefix), "Add Repository…", () => run.addCheckout(node.id), { icon: "folder", ...checkoutsOf(node) });
+		item(id(node, "add-checkout", prefix), "Add Repository…", () => run.addCheckout(node.id), { icon: "folder" });
 	const asSubmenu = (node: AddMenuNode) =>
 		item(`node:${node.id}`, node.name, () => {}, { icon: "node", submenu: groups(create(node, false), [addCheckout(node, false)]) });
 

@@ -288,8 +288,8 @@ const MESSY_TELEMETRY: AgentTelemetrySnapshot = {
 	sparkline: [44, 52, 59, 63, 61, 70, 68, 67],
 	ttftMs: 2990,
 	contextBreakdown: {
-		system: 8200, cacheRead: 7800, input: 1900, thinking: 1600, output: 900, window: 500_000,
-		systemPrompt: 3400, toolDefinitions: 4800, userMessages: 1100, assistantText: 1900, toolCalls: 800, toolResults: 6800,
+		window: 500_000,
+		systemPrompt: 3400, toolDefinitions: 4800, userMessages: 1100, assistantText: 1900, toolCalls: 800, toolResults: 6800, thinking: 1600,
 	},
 	usage: { input: 4200, output: 1420, thinking: 2180, cacheRead: 46200, cacheWrite: 1800, totalTokens: 55800, costUsd: 0.003, cacheSavedUsd: 0.041 },
 	toolStats: {
@@ -312,8 +312,8 @@ const DENSE_TELEMETRY: AgentTelemetrySnapshot = {
 	sparkline: [120, 146, 162, 174, 169, 181, 188, 184],
 	ttftMs: 720,
 	contextBreakdown: {
-		system: 18_400, cacheRead: 242_000, input: 38_600, thinking: 29_400, output: 14_600, window: 1_000_000,
-		systemPrompt: 6_200, toolDefinitions: 12_200, userMessages: 14_800, assistantText: 34_200, toolCalls: 18_600, toolResults: 227_600,
+		window: 1_000_000,
+		systemPrompt: 6_200, toolDefinitions: 12_200, userMessages: 14_800, assistantText: 34_200, toolCalls: 18_600, toolResults: 227_600, thinking: 29_400,
 	},
 	usage: { input: 52_400, output: 19_200, thinking: 36_800, cacheRead: 418_000, cacheWrite: 24_000, totalTokens: 550_400, costUsd: 0.42, cacheSavedUsd: 3.26 },
 	toolStats: {
@@ -414,7 +414,6 @@ function makeThread(agent: AgentInfo, overrides: Partial<AgentThreadState> = {})
 		runState: agent.runState,
 		streamingMessages: [],
 		bashExecutions: [],
-		herderRuns: {},
 		processes: [],
 		loadedEntries: {},
 		notices: [],
@@ -473,7 +472,7 @@ function buildScenario(preset: StudioPreset): PresetScenario {
 			thinking: "high",
 			serviceTier: "fast",
 			contextUsage: { tokens: 343_000, contextWindow: 1_000_000, percent: 34 },
-			telemetry: DENSE_TELEMETRY,
+			telemetry: DENSE_TELEMETRY as unknown as AgentInfo["telemetry"],
 			sessionModes: ["swarm"],
 			activeDescendants: 2,
 		});
@@ -650,13 +649,12 @@ function buildScenario(preset: StudioPreset): PresetScenario {
 			],
 			orchestrationState: denseOrchSnapshot,
 			processes: [{ id: "proc-1", name: "vite dev --port 5173", status: "running", pid: 48210 }],
-			swarmBoard: denseOrchSnapshot.board as unknown as Record<string, unknown>,
 		});
 		return makeScenario(checkout, agent, thread, {
 			placeLabel: "feat/graphite-v2",
 			siblingAgents: [sibling],
 			providers: FRONTIER_PROVIDERS,
-			telemetry: DENSE_TELEMETRY,
+			telemetry: DENSE_TELEMETRY as unknown as AgentInfo["telemetry"],
 			changedFileItems: DENSE_CHANGED_FILES,
 			chatrooms: DENSE_TELEMETRY.chatrooms,
 			hasInspectorActivity: true,
@@ -674,7 +672,7 @@ function buildScenario(preset: StudioPreset): PresetScenario {
 		thinking: "high",
 		serviceTier: "standard",
 		contextUsage: { tokens: 20_400, contextWindow: 500_000, percent: 4 },
-		telemetry: MESSY_TELEMETRY,
+		telemetry: MESSY_TELEMETRY as unknown as AgentInfo["telemetry"],
 	});
 	const sibling = makeAgent(checkout, "carrel-2", "upstream-1.149-rebase", {
 		createdAt: BASE_TIME - 3_600_000,
@@ -687,7 +685,7 @@ function buildScenario(preset: StudioPreset): PresetScenario {
 		placeLabel: "79c8869",
 		siblingAgents: [sibling],
 		providers: CUSTOM_GATEWAY_PROVIDERS,
-		telemetry: MESSY_TELEMETRY,
+		telemetry: MESSY_TELEMETRY as unknown as AgentInfo["telemetry"],
 		changedFileItems: CARREL_CHANGED_FILES,
 		chatrooms: MESSY_TELEMETRY.chatrooms,
 		hasInspectorActivity: false,
@@ -840,7 +838,6 @@ export function DesignPlayground() {
 				? {
 						...scenario.thread,
 						orchestrationState: effectiveOrchState,
-						swarmBoard: effectiveOrchState.board as unknown as Record<string, unknown>,
 					}
 				: scenario.thread,
 		[effectiveOrchState, scenario.thread],
@@ -849,9 +846,8 @@ export function DesignPlayground() {
 		() =>
 			parseOrchestrationView(effectiveThread.orchestrationState, {
 				swarmActive: Boolean(agentWithRequests.sessionModes?.includes("swarm")),
-				swarmBoard: effectiveThread.swarmBoard,
 			}),
-		[agentWithRequests.sessionModes, effectiveThread.orchestrationState, effectiveThread.swarmBoard],
+		[agentWithRequests.sessionModes, effectiveThread.orchestrationState],
 	);
 
 	// Sync inspector state & deterministically open the requested popover when `studioState` changes.
@@ -920,6 +916,8 @@ export function DesignPlayground() {
 					welcome: {
 						home: scenario.home,
 						role: "admin",
+						buildNumber: 2,
+						activeRuns: 0,
 						capabilities: ["agent", "agent.atomic_config", "conversation", "bot"],
 					},
 				} as unknown as NodeView["link"],
@@ -1350,8 +1348,8 @@ export function DesignPlayground() {
 
 	const handleStopTask = useCallback(
 		async (_agentId: string, target: StopTaskTarget): Promise<AgentStopTaskResult> => {
-			if (target.kind === "worker" || target.kind === "subagent") {
-				const workerId = target.kind === "worker" ? target.workerId : target.subagentId;
+			if (target.kind === "worker") {
+				const { workerId } = target;
 				updateOrch((cur) => ({
 					...cur,
 					updatedAt: Date.now(),
@@ -1367,12 +1365,15 @@ export function DesignPlayground() {
 				}));
 				return { stopped: true, scope: target.kind, abortedIds: [target.runId] };
 			}
-			updateOrch((cur) => ({
-				...cur,
-				updatedAt: Date.now(),
-				councils: cur.councils.map((c) => (c.councilId === target.councilId ? { ...c, status: "stopped", running: false } : c)),
-			}));
-			return { stopped: true, scope: target.kind, abortedIds: [target.councilId] };
+			if (target.kind === "council") {
+				updateOrch((cur) => ({
+					...cur,
+					updatedAt: Date.now(),
+					councils: cur.councils.map((c) => (c.councilId === target.councilId ? { ...c, status: "stopped", running: false } : c)),
+				}));
+				return { stopped: true, scope: target.kind, abortedIds: [target.councilId] };
+			}
+			return { stopped: false, scope: target.kind };
 		},
 		[updateOrch],
 	);
@@ -1461,7 +1462,6 @@ export function DesignPlayground() {
 									bots={botsList}
 									nodes={nodeViews}
 									{...(selectedBotId ? { selectedBotId } : {})}
-									botsFeatureEnabled
 									onSelectBot={setSelectedBotId}
 									onCreateBot={handleDemoCreateBot}
 									onCollapse={() => setSidebarOpen(false)}
@@ -1503,7 +1503,6 @@ export function DesignPlayground() {
 								bots={botsList}
 								detail={activeBotDetail}
 								nodes={nodeViews}
-								botsFeatureEnabled
 								activeTab={botTab}
 								onSelectTab={setBotTab}
 								sidebarOpen={sidebarOpen}
@@ -1511,7 +1510,6 @@ export function DesignPlayground() {
 								deliveriesByWebhook={botDeliveries}
 								providersByNode={botProvidersByNode}
 								clientRoleOf={() => "admin"}
-								supportsAtomicConfigOf={() => true}
 								onConnectProvider={noop}
 								onCreateBot={handleDemoCreateBot}
 								onUpdateBot={handleDemoUpdateBot}
@@ -1612,7 +1610,6 @@ export function DesignPlayground() {
 										onAttach={noop}
 										onDetach={noop}
 										onCommand={handleCommand}
-										supportsAtomicConfig
 										onRespond={handleRespond}
 										onStop={asyncNoop}
 										onStopTask={handleStopTask}

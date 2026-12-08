@@ -30,14 +30,10 @@ export interface NodesLayout {
 	domain: ShellDomain;
 }
 
-/** Full v2 layout or legacy v1 layout object (omitted v2 fields fall back to defaults on load). */
-export type NodesLayoutInput = Omit<NodesLayout, "highlightsOpen" | "companionOpen" | "majorMode" | "domain"> &
-	Partial<Pick<NodesLayout, "highlightsOpen" | "companionOpen" | "majorMode" | "domain">>;
-
 export const LAYOUT_KEY = "pika.nodes.layout";
 
 export const LAYOUT_DEFAULTS: NodesLayout = {
-	rail: 280,
+	rail: 272,
 	railOpen: true,
 	files: 300,
 	filesOpen: true,
@@ -86,7 +82,7 @@ export function loadLayout(storage: Pick<Storage, "getItem"> | undefined = globa
 	};
 	const sidebar = stored.sidebar === "changes" || stored.sidebar === "files" ? stored.sidebar : LAYOUT_DEFAULTS.sidebar;
 	const majorMode = isMajorMode(stored.majorMode) ? stored.majorMode : LAYOUT_DEFAULTS.majorMode;
-	const domain = stored.domain === "workspaces" ? "agents" : isShellDomain(stored.domain) ? stored.domain : LAYOUT_DEFAULTS.domain;
+	const domain = isShellDomain(stored.domain) ? stored.domain : LAYOUT_DEFAULTS.domain;
 	return {
 		rail: width("rail"),
 		railOpen: flag("railOpen"),
@@ -102,7 +98,7 @@ export function loadLayout(storage: Pick<Storage, "getItem"> | undefined = globa
 	};
 }
 
-export function saveLayout(layout: NodesLayoutInput, storage: Pick<Storage, "setItem"> | undefined = globalThis.localStorage): void {
+export function saveLayout(layout: NodesLayout, storage: Pick<Storage, "setItem"> | undefined = globalThis.localStorage): void {
 	try {
 		storage?.setItem(storageKey(LAYOUT_KEY), JSON.stringify(layout));
 	} catch {

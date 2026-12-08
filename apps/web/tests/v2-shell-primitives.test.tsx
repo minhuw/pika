@@ -260,14 +260,14 @@ function assertCardShell(card: HTMLElement) {
 describe("FloatingHighlightsCard", () => {
 	it("returns null when closed and renders a serene floating empty state when explicitly opened with nothing active", () => {
 		const onClose = vi.fn();
-		const { container, rerender } = render(<FloatingHighlightsCard open={false} onClose={onClose} modeLabel="Interactive" runState="idle" />);
+		const { container, rerender } = render(<FloatingHighlightsCard open={false} onClose={onClose} />);
 		expect(q("[data-floating-highlights]", container)).toBeNull();
 
 		rerender(
 			<FloatingHighlightsCard
-				open onClose={onClose} modeLabel="Selfdrive" runState="running"
-				contextUsage={{ tokens: 64_000, contextWindow: 200_000, percent: 32 }}
-				subagentsTelemetry={{ agents: [] }} herderRuns={{}} processes={[]} changedFiles={[]}
+				open onClose={onClose}
+				orchestrationState={{ version: 1, sessionId: "s-1", updatedAt: 1, swarmActive: false, board: { version: 1, sessionId: "s-1", updatedAt: 1, cards: [] }, workers: [], herderRuns: [], councils: [] }}
+				processes={[]} changedFiles={[]}
 			/>,
 		);
 		const card = q("[data-floating-highlights]", container)!;
@@ -281,10 +281,20 @@ describe("FloatingHighlightsCard", () => {
 		const [onClose, onSelectChangedFile] = [vi.fn(), vi.fn()];
 		const { container } = render(
 			<FloatingHighlightsCard
-				open onClose={onClose} modeLabel="Selfdrive" runState="waiting_approval"
-				contextUsage={{ tokens: 128_000, contextWindow: 200_000, percent: 64 }}
-				subagentsTelemetry={{ agents: [{ id: "sub-1", name: "verifier", state: "running" }, { id: "sub-2", name: "parser", state: "completed" }] }}
-				herderRuns={{ "run-1": { title: "Release audit", status: "running", completedSteps: 2, totalSteps: 4 } }}
+				open onClose={onClose}
+				orchestrationState={{
+					version: 1,
+					sessionId: "s-1",
+					updatedAt: 1,
+					swarmActive: false,
+					board: { version: 1, sessionId: "s-1", updatedAt: 1, cards: [] },
+					workers: [
+						{ id: "sub-1", kind: "agent", role: "verifier", status: "running" },
+						{ id: "sub-2", kind: "agent", role: "parser", status: "done" },
+					],
+					herderRuns: [{ runId: "run-1", title: "Release audit", status: "running", running: true, launchActive: false, completedSteps: 2, totalSteps: 4, steps: [] }],
+					councils: [],
+				}}
 				processes={[{ id: "p-1", name: "vitest", status: "passed" }]}
 				changedFiles={[{ path: "apps/web/src/lib/api.ts", insertions: 24, deletions: 6 }, { path: "apps/web/src/lib/auth.ts", insertions: 8 }]}
 				onSelectChangedFile={onSelectChangedFile}
@@ -314,10 +324,22 @@ describe("FloatingHighlightsCard", () => {
 		expect(card.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
 	});
 
-	it("keeps the close button accessible and supports numeric subagent summaries and deletions-only diffs", () => {
+	it("keeps the close button accessible and renders worker summaries and deletions-only diffs", () => {
 		const onClose = vi.fn();
 		const { container } = render(
-			<FloatingHighlightsCard open onClose={onClose} subagentsTelemetry={{ active: 2 }} changedFiles={[{ path: "src/removed.ts", insertions: 0, deletions: 11 }]} />,
+			<FloatingHighlightsCard
+				open onClose={onClose}
+				orchestrationState={{
+					version: 1, sessionId: "s-1", updatedAt: 1, swarmActive: false,
+					board: { version: 1, sessionId: "s-1", updatedAt: 1, cards: [] },
+					workers: [
+						{ id: "w-1", kind: "agent", role: "worker-1", description: "One", status: "running" },
+						{ id: "w-2", kind: "agent", role: "worker-2", description: "Two", status: "running" },
+					],
+					herderRuns: [], councils: [],
+				}}
+				changedFiles={[{ path: "src/removed.ts", insertions: 0, deletions: 11 }]}
+			/>,
 		);
 		expect(q('[data-highlights-section="overview"]', container)).toBeNull();
 		expect(q('[data-highlights-section="orchestration"]', container)?.textContent).toContain("2");

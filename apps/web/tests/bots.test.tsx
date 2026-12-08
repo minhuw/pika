@@ -196,7 +196,6 @@ function makeBotCanvasProps(overrides: Partial<BotsCanvasProps> = {}): BotsCanva
 		bots: [bot],
 		detail,
 		nodes: [makeNode("n1", "mac-studio"), makeNode("n2", "gpu-dev-01", { online: false })],
-		botsFeatureEnabled: true,
 		activeTab: "overview",
 		onSelectTab: vi.fn(),
 		sidebarOpen: true,
@@ -304,25 +303,7 @@ describe("PikaApi /api/v1/bots/* HTTP client", () => {
 	});
 });
 
-describe("NodesClient bot.* RPCs, capability gating & live events", () => {
-	it("degrades gracefully when host lacks 'bot' capability", async () => {
-		const { client } = await connectFakeClient({
-			nodeId: "n-old",
-			capabilities: ["agent"],
-			agents: [],
-			checkouts: [],
-		});
-
-		expect(client.supportsBot("n-old")).toBe(false);
-		expect(await client.listBots("n-old")).toEqual([]);
-		expect(await client.listBotRuns("n-old", "bot_1")).toEqual([]);
-		expect(await client.listBotNeeds("n-old", { botId: "bot_1" })).toEqual([]);
-		await expect(client.spawnBotChat("n-old", { botId: "bot_1", message: "hi" })).rejects.toThrow(/does not support Bots/i);
-
-		client.dispose();
-		await act(() => settle(10));
-	});
-
+describe("NodesClient bot.* RPCs & live events", () => {
 	it("wires bot.* RPCs, reduces bot.updated / bot.run.updated / bot.need.updated events, and excludes bot agents from AgentRail", async () => {
 		const bot = sampleBot();
 		const run = sampleRun();
@@ -377,7 +358,6 @@ describe("NodesClient bot.* RPCs, capability gating & live events", () => {
 			},
 		});
 
-		expect(client.supportsBot("n1")).toBe(true);
 		// AgentRail must not mix bot agents into coding threads
 		const snap0 = client.getSnapshot();
 		const listedRail = railAgents(snap0.nodes, () => "other", () => undefined);
@@ -432,7 +412,6 @@ describe("BotsSidebar & NewBotDialog", () => {
 				bots={bots}
 				nodes={nodes}
 				selectedBotId="b1"
-				botsFeatureEnabled
 				onSelectBot={onSelectBot}
 				onCreateBot={onCreateBot}
 			/>,
@@ -601,7 +580,6 @@ describe("BotsCanvas 4-tab workspace", () => {
 			runState: "idle",
 			streamingMessages: [],
 			bashExecutions: [],
-			herderRuns: {},
 			processes: [],
 			loadedEntries: {},
 			notices: [],

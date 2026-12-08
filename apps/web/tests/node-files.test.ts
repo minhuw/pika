@@ -190,9 +190,6 @@ describe("editor tabs", () => {
 			["diff:staged:/repo/a.ts", "HEAD → Index", "committed", "staged"],
 			["diff:worktree:/repo/new.ts", "Index → Working tree", "", "brand new"],
 		]);
-		fs.unsupported.add("fs.gitShow");
-		await store.refreshDiff("diff:worktree:/repo/a.ts");
-		expect(store.tab("diff:worktree:/repo/a.ts")).toMatchObject({ status: "failed", error: expect.stringMatching(/update it/) });
 	});
 
 	it("reveals a requested line and column, and bumps the reveal serial when reopened at the same place", async () => {

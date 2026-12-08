@@ -152,11 +152,22 @@ export function AgentSpawnDialog({
 								provider={provider}
 								modelId={model}
 								disabled={busy}
-								onSelect={(nextProvider, nextModelId, nextServiceTier) => {
+								onSelect={(nextProvider, nextModelId, nextServiceTier, nextThinking) => {
 									setProvider(nextProvider);
 									setModel(nextModelId);
 									if (nextServiceTier) setServiceTier(nextServiceTier);
-									setPrefs((cur) => saveLastSelection({ provider: nextProvider, modelId: nextModelId, ...(nextServiceTier ? { serviceTier: nextServiceTier } : {}) }, cur));
+									if (nextThinking) setThinking(nextThinking);
+									setPrefs((cur) =>
+										saveLastSelection(
+											{
+												provider: nextProvider,
+												modelId: nextModelId,
+												...(nextServiceTier ? { serviceTier: nextServiceTier } : {}),
+												...(nextThinking ? { thinking: nextThinking } : {}),
+											},
+											cur,
+										),
+									);
 								}}
 								{...(serviceTier ? { serviceTier } : {})}
 								onChangeServiceTier={(nextTier) => {

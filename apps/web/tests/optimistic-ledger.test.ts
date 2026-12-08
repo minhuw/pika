@@ -433,12 +433,12 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		await Promise.all([a1, a2]);
 		expect(client.getAgentMutationMeta("node-1", "ag-1").abortingSince).toBeUndefined();
 
-		const targetA = { kind: "subagent" as const, subagentId: "sub-1" };
+		const targetA = { kind: "worker" as const, workerId: "w-1" };
 		const targetB = { kind: "council" as const, councilId: "c-1" };
 		const s1 = client.stopAgentTask("node-1", "ag-1", targetA);
 		const s2 = client.stopAgentTask("node-1", "ag-1", targetA);
 		const s3 = client.stopAgentTask("node-1", "ag-1", targetB);
-		expect(client.getAgentMutationMeta("node-1", "ag-1").stoppingTasks.has("subagent:sub-1")).toBe(true);
+		expect(client.getAgentMutationMeta("node-1", "ag-1").stoppingTasks.has("worker:w-1")).toBe(true);
 		expect(client.getAgentMutationMeta("node-1", "ag-1").stoppingTasks.has("council:c-1")).toBe(true);
 		await settle();
 		expect(stopTaskCalls).toHaveLength(2);
@@ -732,17 +732,7 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		expect(client.resolveCommands("node-1", "ag-1", "agent").map((c) => c.name)).toEqual(expect.arrayContaining(["repo-release", "audit-pr"]));
 	});
 
-	it("handles NodesClient.prewarmAgent: N-1 0-wire no-op, dedup, 30s normal / 60s headroom cooldowns, re-hibernate reset, and silent error handling", async () => {
-		const legacyWireCalls: string[] = [];
-		const legacy = await createConnectedHarness({
-			agents: [makeAgent({ runState: "hibernated" })],
-			onMessage: (msg) => { if (msg.type === "agent.prewarm") { legacyWireCalls.push(msg.agentId); return true; } },
-		});
-		expect(legacy.client.hasCapability("node-1", "agent.prewarm")).toBe(false);
-		expect(await legacy.client.prewarmAgent("node-1", "ag-1")).toBeUndefined();
-		await settle();
-		expect(legacyWireCalls).toEqual([]);
-
+	it("handles NodesClient.prewarmAgent: dedup, 30s normal / 60s headroom cooldowns, re-hibernate reset, and silent error handling", async () => {
 		const prewarmCalls: Array<{ agentId: string; reply: (status: AgentPrewarmStatus | Error) => void }> = [];
 		const { node, client, agentOf } = await createConnectedHarness({
 			agents: [
@@ -934,34 +924,27 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 			{ providerId: "anthropic", name: "Anthropic", configured: true, models: [{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 }] },
 			{ providerId: "openai", name: "OpenAI", configured: true, models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", reasoning: true, contextWindow: 1_050_000 }] },
 		];
-		for (const atomic of [true, false]) {
-			const sentCommands: AgentCommand[] = [];
-			const view = render(
-				createElement(AgentThreadView, {
-					node: "node-1",
-					nodeName: "Mac",
-					home: "/home/me",
-					agent: makeAgent({ provider: "anthropic", model: "claude-fable-5-2", thinking: "medium", serviceTier: "standard" }),
-					connected: true,
-					providers,
-					supportsAtomicConfig: atomic,
-					...noopAgentProps,
-					onCommand: async (_id, cmd) => { sentCommands.push(cmd); },
-				}),
-			);
-			fireEvent.click(view.container.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!);
-			fireEvent.mouseEnter(document.querySelector<HTMLElement>("[data-model-row='openai/gpt-6.2-astra']")!);
-			fireEvent.change(document.querySelector<HTMLInputElement>("[data-model-picker-search]")!, { target: { value: "astra" } });
-			const highDot = document.querySelector<HTMLElement>("[data-chart-point='gpt-6.2-astra:standard:high']")!;
-			expect(highDot).not.toBeNull();
-			fireEvent.click(highDot);
-			expect(sentCommands).toEqual(
-				atomic
-					? [{ type: "set_model", provider: "openai", modelId: "gpt-6.2-astra", thinking: "high" }]
-					: [{ type: "set_model", provider: "openai", modelId: "gpt-6.2-astra" }, { type: "set_thinking_level", level: "high" }],
-			);
-			view.unmount();
-		}
+		const sentCommands: AgentCommand[] = [];
+		const view = render(
+			createElement(AgentThreadView, {
+				node: "node-1",
+				nodeName: "Mac",
+				home: "/home/me",
+				agent: makeAgent({ provider: "anthropic", model: "claude-fable-5-2", thinking: "medium", serviceTier: "standard" }),
+				connected: true,
+				providers,
+				...noopAgentProps,
+				onCommand: async (_id, cmd) => { sentCommands.push(cmd); },
+			}),
+		);
+		fireEvent.click(view.container.querySelector<HTMLButtonElement>("[data-model-picker-trigger]")!);
+		fireEvent.mouseEnter(document.querySelector<HTMLElement>("[data-model-row='openai/gpt-6.2-astra']")!);
+		fireEvent.change(document.querySelector<HTMLInputElement>("[data-model-picker-search]")!, { target: { value: "astra" } });
+		const highDot = document.querySelector<HTMLElement>("[data-chart-point='gpt-6.2-astra:standard:high']")!;
+		expect(highDot).not.toBeNull();
+		fireEvent.click(highDot);
+		expect(sentCommands).toEqual([{ type: "set_model", provider: "openai", modelId: "gpt-6.2-astra", thinking: "high" }]);
+		view.unmount();
 	});
 
 	it("renders persisted pika.approval_resolution entries (including mid-worklog ordering), preserves DOM identity via handoffKeys with 0 flicker/dedup, and renders identically across reload in Agent & Conversation views", async () => {

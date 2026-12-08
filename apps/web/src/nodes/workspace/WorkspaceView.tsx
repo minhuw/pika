@@ -39,7 +39,7 @@ import type { DraftThreadSubmitParams } from "./DraftThreadView";
 import { ThreadTabShell } from "./ThreadTabShell";
 import type { FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
 import { HudTelemetryContext } from "./hud/HudTelemetryContext";
-import { isServiceTier, type AgentChatroomSummary, type AgentTelemetrySnapshot, type ServiceTier } from "./hud/types";
+import { isServiceTier, type AgentChatroomSummary, type ServiceTier } from "./hud/types";
 import type { MajorMode } from "./majorMode";
 import type { HarnessModelProvider } from "./modelPreferences";
 import type { ReviewComment } from "./reviewComments";
@@ -123,7 +123,6 @@ export interface WorkspaceViewProps {
 	agentActions?: AgentThreadActions;
 	streamSource?: AgentStreamSource | null;
 	storeOwnedOptimistic?: boolean;
-	supportsAtomicConfig?: boolean;
 	editors: EditorStore;
 	editorSnapshot: EditorSnapshot;
 	editorKeys: readonly string[];
@@ -443,19 +442,13 @@ function EmptyCanvas({ attr, hero, maxWidth, message, action }: { attr: string; 
 	);
 }
 
-type TolerantHudCarrier = { telemetry?: AgentTelemetrySnapshot; serviceTier?: unknown };
-
 function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: WorkspaceViewProps }) {
 	const isDraft = tab.kind === "draft";
 	const agentId = !isDraft ? tab.agentId : undefined;
 	const agent = agentId ? view.agents?.get(agentId) : undefined;
 	const thread = agentId ? view.agentThreads?.get(agentId) : undefined;
-	const agentCarrier = agent as (AgentInfo & TolerantHudCarrier) | undefined;
-	const threadCarrier = thread as (AgentThreadState & TolerantHudCarrier) | undefined;
-	const telemetry = !isDraft ? (threadCarrier?.telemetry ?? agentCarrier?.telemetry) : undefined;
-	const serviceTier = !isDraft
-		? isServiceTier(threadCarrier?.serviceTier) ? threadCarrier.serviceTier : isServiceTier(agentCarrier?.serviceTier) ? agentCarrier.serviceTier : undefined
-		: undefined;
+	const telemetry = !isDraft ? agent?.telemetry : undefined;
+	const serviceTier = !isDraft && isServiceTier(agent?.serviceTier) ? agent.serviceTier : undefined;
 	const chatrooms = view.chatrooms ?? telemetry?.chatrooms;
 	const mutationMeta = agentId ? view.agentMutationMeta?.get(agentId) : undefined;
 	const availableCommands = useMemo(
@@ -508,7 +501,6 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 		onChangeServiceTier: handleChangeServiceTier,
 		availableCommands,
 		storeOwnedOptimistic: Boolean(view.storeOwnedOptimistic),
-		supportsAtomicConfig: Boolean(view.supportsAtomicConfig),
 		onAttach: (id: string) => aa?.attach(id),
 		onDetach: (id: string) => aa?.detach(id),
 		onCommand: (id: string, cmd: AgentCommand) => aa?.command(id, cmd) ?? Promise.resolve(),

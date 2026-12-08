@@ -13,10 +13,9 @@ export const ConfirmDialog = onDemand(() => overlays().then((module) => module.C
 export const NewWorktreeDialog = onDemand(() => overlays().then((module) => module.NewWorktreeDialog));
 export const RemoveWorktreeDialog = onDemand(() => overlays().then((module) => module.RemoveWorktreeDialog));
 export const UndoToast = onDemand(() => overlays().then((module) => module.UndoToast));
-export const KeysHelp = onDemand(() => overlays().then((module) => module.KeysHelp));
 export const QuickOpen = onDemand(() => overlays().then((module) => module.QuickOpen));
 
-const ALL = [AddCheckoutDialog, CheckoutSettingsDialog, ConfirmDialog, NewWorktreeDialog, RemoveWorktreeDialog, UndoToast, KeysHelp, QuickOpen];
+const ALL = [AddCheckoutDialog, CheckoutSettingsDialog, ConfirmDialog, NewWorktreeDialog, RemoveWorktreeDialog, UndoToast, QuickOpen];
 
 /** Loads the overlays' chunk, so each renders at once when it opens. */
 export const preloadOverlays = (): Promise<unknown> => Promise.all(ALL.map((component) => component.preload()));

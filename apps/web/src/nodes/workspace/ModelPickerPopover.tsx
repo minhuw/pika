@@ -113,8 +113,6 @@ export interface ModelPickerPopoverProps {
 	onOpenChange?: (open: boolean) => void;
 	onSelect: (provider: string, modelId: string, serviceTier?: ServiceTier, thinking?: AgentThinkingLevel) => void;
 	thinking?: AgentThinkingLevel;
-	onThinkingChange?: (level: AgentThinkingLevel) => void;
-	supportsAtomicConfig?: boolean;
 	serviceTier?: ServiceTier;
 	onChangeServiceTier?: (tier: ServiceTier) => void;
 	renderTrigger?: boolean;
@@ -305,8 +303,6 @@ export function ModelPickerPopover({
 	onOpenChange,
 	onSelect,
 	thinking,
-	onThinkingChange,
-	supportsAtomicConfig = false,
 	serviceTier = "standard",
 	onChangeServiceTier,
 	renderTrigger = true,
@@ -632,13 +628,9 @@ export function ModelPickerPopover({
 					)
 				: recordRecentModel(p, m, prefs),
 		);
-		if (supportsAtomicConfig && opts?.effort !== undefined) {
-			onSelect(p, m, opts.tier, opts.effort);
-		} else {
-			if (opts?.tier !== undefined) onSelect(p, m, opts.tier);
-			else onSelect(p, m);
-			if (opts?.effort) onThinkingChange?.(opts.effort);
-		}
+		if (opts?.effort !== undefined) onSelect(p, m, opts.tier, opts.effort);
+		else if (opts?.tier !== undefined) onSelect(p, m, opts.tier);
+		else onSelect(p, m);
 		closePopover(true);
 	};
 

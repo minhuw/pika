@@ -61,7 +61,6 @@ interface TokenExchangeBody {
 	name?: unknown;
 	token?: unknown;
 	localJoinTicket?: unknown;
-	local_join_ticket?: unknown;
 	error?: unknown;
 }
 
@@ -74,12 +73,7 @@ export function parseTokenExchangeResponse(
 	if (!ok || typeof body?.token !== "string" || !body.token.startsWith("pko_")) {
 		return { ok: false, error: typeof body?.error === "string" ? body.error : `Token exchange failed (${status})` };
 	}
-	const rawTicket =
-		typeof body.localJoinTicket === "string"
-			? body.localJoinTicket.trim()
-			: typeof body.local_join_ticket === "string"
-				? body.local_join_ticket.trim()
-				: "";
+	const rawTicket = typeof body.localJoinTicket === "string" ? body.localJoinTicket.trim() : "";
 	const localJoinTicket = LOCAL_JOIN_TICKET_RE.test(rawTicket) ? rawTicket : undefined;
 	return {
 		ok: true,
@@ -281,12 +275,11 @@ export async function probeServerAuthMode(origin: string, basePath: string): Pro
 		});
 		if (!resp.ok) return "unknown";
 		const data = (await resp.json().catch(() => undefined)) as
-			| { authenticated?: boolean; passwordRequired?: boolean; authMode?: string }
+			| { authenticated?: boolean; authMode?: string }
 			| undefined;
 		if (!data) return "unknown";
 		if (data.authMode === "none") return "none";
 		if (data.authMode === "proxy") return data.authenticated ? "proxy" : "password";
-		if (data.passwordRequired === false && data.authenticated === true) return "none";
 		return "password";
 	} catch {
 		return "unknown";

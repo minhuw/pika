@@ -182,9 +182,8 @@ describe("ModelCatalogChart algorithms: Pareto, Liang-Barsky collision-free labe
 describe("ModelPickerPopover interactive Model Intelligence UX", () => {
 	it("shows pricing strip with conditional Cached Write, Service Tier live multiplier, Compare-gated Pareto, and 1-click scatter selection", () => {
 		const onSelect = vi.fn();
-		const onThinkingChange = vi.fn();
 		const onChangeServiceTier = vi.fn();
-		const { popover } = openPicker({ thinking: "high", serviceTier: "standard", onSelect, onThinkingChange, onChangeServiceTier });
+		const { popover } = openPicker({ thinking: "high", serviceTier: "standard", onSelect, onChangeServiceTier });
 
 		expect(popover).not.toBeNull();
 		expect(popover.textContent).not.toContain("·");
@@ -221,9 +220,8 @@ describe("ModelPickerPopover interactive Model Intelligence UX", () => {
 		expect(tooltip.style.backdropFilter).toContain("blur(10px)");
 
 		fireEvent.click(astraHighDot);
-		expect(onSelect).toHaveBeenCalledWith("openai", "gpt-6.2-astra", "standard");
+		expect(onSelect).toHaveBeenCalledWith("openai", "gpt-6.2-astra", "standard", "high");
 		expect(onChangeServiceTier).toHaveBeenCalledTimes(1);
-		expect(onThinkingChange).toHaveBeenCalledWith("high");
 		expect(document.querySelector("[data-model-picker-popover]")).toBeNull();
 	});
 

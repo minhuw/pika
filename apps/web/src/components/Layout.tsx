@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Link, Outlet, useLocation, useMatch, useNavigate, useResolvedPath } from "react-router";
-import { authModeOf, useApi } from "../lib/api";
+import { useApi } from "../lib/api";
 import { useDesktop } from "../lib/desktop";
 import { guestPath, setGuestView } from "../lib/guestView";
 import { useShortcuts } from "../lib/keyboard";
@@ -418,7 +418,7 @@ export function useSignOut(): (() => Promise<void>) | undefined {
 			}
 		};
 	}
-	if (authModeOf(me.data) !== "password" || !me.data?.authenticated) return undefined;
+	if (me.data?.authMode !== "password" || !me.data.authenticated) return undefined;
 	return async () => {
 		setSigningOut(true);
 		try {

@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Icon } from "../components/icons";
@@ -30,7 +30,6 @@ const MAX_ANCESTRY_WINDOWS = 50;
 const WINDOW = 200;
 
 export interface ContextTarget {
-	requestId?: string;
 	sessionId: string;
 	seq: number;
 }
@@ -43,24 +42,23 @@ export function ContextDrawerProvider({ children }: { children: ReactNode }) {
 	return (
 		<ContextDrawerContext.Provider value={setTarget}>
 			{children}
-			{target && <ContextDrawer key={target.requestId ?? `${target.sessionId}:${target.seq}`} target={target} onClose={() => setTarget(null)} />}
+			{target && <ContextDrawer key={`${target.sessionId}:${target.seq}`} target={target} onClose={() => setTarget(null)} />}
 		</ContextDrawerContext.Provider>
 	);
 }
 
-/** The `ModelCallExtra` slot: a "Context" button on model calls with a captured request or reconstructible entry id. */
+/** The `ModelCallExtra` slot: a "Context" button on model calls with a reconstructible entry id. */
 export function ContextButton({ sessionId, entry }: { sessionId: string; entry: Entry }) {
 	const open = useContext(ContextDrawerContext);
-	if (!open || (!entry.requestId && !entry.id)) return null;
-	const buttonId = entry.requestId ?? String(entry.seq);
+	if (!open || !entry.id) return null;
 	return (
 		<button
 			type="button"
-			onClick={() => open({ ...(entry.requestId ? { requestId: entry.requestId } : {}), sessionId, seq: entry.seq })}
+			onClick={() => open({ sessionId, seq: entry.seq })}
 			className="flex shrink-0 items-center gap-1 rounded-sm px-1 text-[12px] text-muted hover:bg-hover hover:text-ink"
 			aria-label="Show what the model saw"
 			title="What the model saw"
-			data-context-button={buttonId}
+			data-context-button={String(entry.seq)}
 		>
 			<Icon name="eye" size={13} />
 			Context
@@ -152,7 +150,6 @@ async function walkAncestry(
 
 export interface ContextAncestryResult {
 	request: ModelRequest | null;
-	previousRequestId: string | null;
 	previousReconstructed: ModelRequest | null;
 }
 
@@ -172,7 +169,7 @@ export async function loadContextAncestry(
 	}
 	const targetEntry = cache.bySeq.get(targetSeq) ?? null;
 	if (!targetEntry) {
-		return { request: null, previousRequestId: null, previousReconstructed: null };
+		return { request: null, previousReconstructed: null };
 	}
 
 	const { orderedAncestors, sawCompaction } = await walkAncestry(api, sessionId, cache, targetEntry);
@@ -181,30 +178,25 @@ export async function loadContextAncestry(
 	// Locate the previous model call for `newMessageStart` comparison.
 	let prevIndex = -1;
 	for (let i = orderedAncestors.length - 1; i >= 0; i--) {
-		const item = orderedAncestors[i];
-		if (item.requestId || isAssistantEntry(item)) {
+		if (isAssistantEntry(orderedAncestors[i])) {
 			prevIndex = i;
 			break;
 		}
 	}
 	if (prevIndex >= 0) {
 		const prev = orderedAncestors[prevIndex];
-		if (prev.requestId) {
-			return { request, previousRequestId: prev.requestId, previousReconstructed: null };
-		}
 		const prevAncestors = orderedAncestors.slice(prevIndex + 1).some((item) => item.type === "compaction")
 			? (await walkAncestry(api, sessionId, cache, prev)).orderedAncestors
 			: orderedAncestors.slice(0, prevIndex);
 		return {
 			request,
-			previousRequestId: null,
 			previousReconstructed: reconstructContextFromAncestry(prev, prevAncestors, sessionId),
 		};
 	}
 
 	// If no compaction blocked the walk, we already reached the root and know there was no prior call.
 	if (!sawCompaction) {
-		return { request, previousRequestId: null, previousReconstructed: null };
+		return { request, previousReconstructed: null };
 	}
 
 	// Compaction happened with no post-compaction prior call: continue walking parentId backward
@@ -227,48 +219,16 @@ export async function loadContextAncestry(
 		const item = cache.byId.get(cursorId);
 		if (!item) break;
 		hintSeq = item.seq - 1;
-		if (item.requestId || isAssistantEntry(item)) {
-			if (item.requestId) {
-				return { request, previousRequestId: item.requestId, previousReconstructed: null };
-			}
+		if (isAssistantEntry(item)) {
 			const prevWalk = await walkAncestry(api, sessionId, cache, item);
 			return {
 				request,
-				previousRequestId: null,
 				previousReconstructed: reconstructContextFromAncestry(item, prevWalk.orderedAncestors, sessionId),
 			};
 		}
 		cursorId = item.parentId ?? null;
 	}
-	return { request, previousRequestId: null, previousReconstructed: null };
-}
-
-/** The nearest earlier entry in the session with a captured request, from the cache or by paging back. */
-async function previousRequestId(api: PikaApi, queryClient: QueryClient, sessionId: string, seq: number): Promise<string | null> {
-	const known = new Map<number, Entry | null>();
-	for (const [, data] of queryClient.getQueriesData<{ items: Entry[] }>({ queryKey: ["entries", sessionId] })) {
-		for (const item of data?.items ?? []) known.set(item.seq, item);
-	}
-	let windows = 0;
-	for (let s = seq - 1; s >= 0; ) {
-		if (!known.has(s)) {
-			if (windows++ >= PREVIOUS_WINDOWS) return null;
-			const from = Math.max(0, s - WINDOW + 1);
-			const page = await api.entries(sessionId, { from, to: s, limit: WINDOW });
-			for (let k = from; k <= s; k++) known.set(k, null);
-			for (const item of page.items) known.set(item.seq, item);
-			continue;
-		}
-		const item = known.get(s);
-		if (item?.requestId) return item.requestId;
-		s--;
-	}
-	return null;
-}
-
-/** The provider payload is the plain case; pi's own context is a caveat. */
-function fidelityTone(fidelity: string) {
-	return fidelity === "payload" ? "neutral" : "yellow";
+	return { request, previousReconstructed: null };
 }
 
 /** Roles are not states: the model's turns are the inverted sign, instructions are outlined, the rest neutral. */
@@ -536,7 +496,7 @@ function RequestBody({
 	return (
 		<>
 			<div className="flex flex-wrap items-center gap-2">
-				<Pill tone={fidelityTone(request.fidelity)} title="Capture fidelity">
+				<Pill tone="yellow" title="Capture fidelity">
 					{request.fidelity}
 				</Pill>
 				<Pill>{SHAPE_LABELS[normal.shape]}</Pill>
@@ -621,46 +581,18 @@ function RequestBody({
 	);
 }
 
-/** Complete requests never change; incomplete ones are refetched whenever the drawer opens again. */
-function requestStaleTime(query: Query<ModelRequest>): number {
-	return query.state.data?.complete ? Infinity : 0;
-}
-
-/** "What the model saw" for one captured request: the drawer's body, also shown in the trajectory inspector. */
+/** "What the model saw" for one call: reconstructed from pi context snapshots and ancestry. */
 export function ContextView({ target, scrollPane }: { target: ContextTarget; scrollPane: HTMLElement | null }) {
 	const api = useApi();
 	const queryClient = useQueryClient();
-	const requestId = target.requestId;
-	const legacyRequest = useQuery({
-		queryKey: ["request", requestId],
-		queryFn: () => api.modelRequest(requestId!),
-		enabled: Boolean(requestId),
-		staleTime: requestStaleTime,
-	});
-	const legacyPreviousId = useQuery({
-		queryKey: ["previous-request", target.sessionId, target.seq],
-		queryFn: () => previousRequestId(api, queryClient, target.sessionId, target.seq),
-		enabled: Boolean(requestId),
-		staleTime: Infinity,
-	});
 	const reconstructed = useQuery({
 		queryKey: ["reconstructed-context", target.sessionId, target.seq],
 		queryFn: () => loadContextAncestry(api, queryClient, target.sessionId, target.seq),
-		enabled: !requestId,
 		staleTime: Infinity,
 	});
-	const prevRequestIdToFetch = requestId ? legacyPreviousId.data : reconstructed.data?.previousRequestId;
-	const previousFetched = useQuery({
-		queryKey: ["request", prevRequestIdToFetch],
-		queryFn: () => api.modelRequest(prevRequestIdToFetch!),
-		enabled: Boolean(prevRequestIdToFetch),
-		staleTime: requestStaleTime,
-	});
 
-	const activeRequest = requestId ? legacyRequest.data : (reconstructed.data?.request ?? undefined);
-	const previousRequest = prevRequestIdToFetch
-		? previousFetched.data
-		: (!requestId ? (reconstructed.data?.previousReconstructed ?? undefined) : undefined);
+	const activeRequest = reconstructed.data?.request ?? undefined;
+	const previousRequest = reconstructed.data?.previousReconstructed ?? undefined;
 
 	const normal = useMemo(
 		() => (activeRequest ? normalizeRequest(activeRequest.payload, { fidelity: activeRequest.fidelity, api: activeRequest.api }) : undefined),
@@ -675,20 +607,13 @@ export function ContextView({ target, scrollPane }: { target: ContextTarget; scr
 		[normal, previousNormal],
 	);
 
-	if (requestId) {
-		if (legacyRequest.isPending) return <SkeletonLines lines={6} />;
-		if (legacyRequest.isError) return <ErrorState error={legacyRequest.error} onRetry={() => void legacyRequest.refetch()} />;
-	} else {
-		if (reconstructed.isPending) return <SkeletonLines lines={6} />;
-		if (reconstructed.isError) return <ErrorState error={reconstructed.error} onRetry={() => void reconstructed.refetch()} />;
-		if (reconstructed.isSuccess && reconstructed.data.request === null) {
-			return <p className="text-[14px] text-muted">No request or context snapshot was captured for this call.</p>;
-		}
+	if (reconstructed.isPending) return <SkeletonLines lines={6} />;
+	if (reconstructed.isError) return <ErrorState error={reconstructed.error} onRetry={() => void reconstructed.refetch()} />;
+	if (reconstructed.isSuccess && reconstructed.data.request === null) {
+		return <p className="text-[14px] text-muted">No request or context snapshot was captured for this call.</p>;
 	}
 	if (!normal || !activeRequest) return null;
-	const previousKnown = requestId
-		? legacyPreviousId.isSuccess && legacyPreviousId.data === null
-		: reconstructed.isSuccess && reconstructed.data.previousRequestId === null && reconstructed.data.previousReconstructed === null;
+	const previousKnown = reconstructed.isSuccess && reconstructed.data.previousReconstructed === null;
 	return (
 		<RequestBody
 			request={activeRequest}
@@ -717,7 +642,7 @@ export function ContextDrawer({ target, onClose }: { target: ContextTarget; onCl
 			className="fixed inset-y-0 right-0 z-30 flex w-[min(680px,100vw)] flex-col border-l border-line-strong bg-page shadow-float"
 			aria-label="What the model saw"
 			role="dialog"
-			data-context-drawer={target.requestId ?? String(target.seq)}
+			data-context-drawer={String(target.seq)}
 		>
 			<div className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-5">
 				<Icon name="eye" className="text-muted" />

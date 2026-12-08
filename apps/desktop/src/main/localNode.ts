@@ -16,9 +16,9 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { connect } from "node:net";
 import { homedir, hostname, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { type DaemonIdleProbeResult, probeDaemonIdleState, probeDaemonSocketIdle } from "../shared/daemonIdleProbe.mjs";
 import {
 	type DesktopPolicy,
 	type DesktopPolicyResult,
@@ -56,7 +56,6 @@ const DEFAULT_MAX_RETRIES = 3;
 const MIN_NODE_MAJOR = 22;
 const MIN_NODE_MINOR = 19;
 const POSIX_STANDARD_BINS = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/opt/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
-const ACTIVE_AGENT_RUN_STATES = new Set(["running", "waiting_input", "waiting_approval", "queued"]);
 const ECDSA_P256 = { name: "ECDSA", namedCurve: "P-256" } as const;
 const ECDSA_SIGN = { name: "ECDSA", hash: "SHA-256" } as const;
 
@@ -80,12 +79,7 @@ export interface LocalNodePaths {
 	spoolDir: string;
 }
 
-export interface DaemonIdleProbeResult {
-	running: boolean;
-	confirmedIdle: boolean;
-	activeRuns?: number;
-	reason: "not-running" | "confirmed-idle" | "active-runs" | "active-runs-unknown";
-}
+export type { DaemonIdleProbeResult };
 
 export interface StoredP256Identity {
 	version: 1;
@@ -195,7 +189,6 @@ const defaultIsPidAlive = (pid: number): boolean => {
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 const toPosInt = (v: unknown): number | undefined => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : undefined);
-const toNonNegInt = (v: unknown): number | undefined => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : undefined);
 const toBase64Url = (bytes: Uint8Array): string => Buffer.from(bytes).toString("base64url");
 const sha256Hex = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 const firstNonEmpty = (...vals: unknown[]): string =>
@@ -511,59 +504,7 @@ export function resolveLocalNodePaths(nodeHome = process.env.PIKA_NODE_HOME?.tri
 }
 
 export function probeLocalDaemonSocketIdle(socketPath: string, timeoutMs = 1_500): Promise<{ reachable: boolean; activeRuns?: number }> {
-	return new Promise((resolvePromise) => {
-		if (!existsSync(socketPath)) return resolvePromise({ reachable: false });
-		let settled = false;
-		let buffer = "";
-		let welcome: { activeRuns?: number } | undefined;
-		let waitingForAgents = false;
-		const reqId = `desktop_probe_${process.pid}_${Date.now()}`;
-		const socket = connect(socketPath);
-		const finish = (result: { reachable: boolean; activeRuns?: number }) => {
-			if (settled) return;
-			settled = true;
-			clearTimeout(timer);
-			socket.destroy();
-			resolvePromise(result);
-		};
-		const finishFromWelcome = () =>
-			finish(welcome ? { reachable: true, ...(welcome.activeRuns !== undefined ? { activeRuns: welcome.activeRuns } : {}) } : { reachable: false });
-		const timer = setTimeout(finishFromWelcome, timeoutMs);
-		timer.unref();
-		socket.setEncoding("utf8");
-		socket.once("error", () => finish({ reachable: false }));
-		socket.once("close", finishFromWelcome);
-		socket.once("connect", () => {
-			socket.write(`${JSON.stringify({ type: "hello", role: "client", version: "desktop", protocolVersion: 1 })}\n`);
-		});
-		socket.on("data", (chunk: string) => {
-			buffer += chunk;
-			for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
-				const line = buffer.slice(0, nl).trim();
-				buffer = buffer.slice(nl + 1);
-				if (!line) continue;
-				let msg: Record<string, unknown>;
-				try {
-					msg = JSON.parse(line) as Record<string, unknown>;
-				} catch {
-					continue;
-				}
-				if (msg.type === "welcome" && !welcome) {
-					const activeRuns = toNonNegInt(msg.activeRuns);
-					welcome = activeRuns !== undefined ? { activeRuns } : {};
-					if (activeRuns !== undefined) return finish({ reachable: true, activeRuns });
-					waitingForAgents = true;
-					socket.write(`${JSON.stringify({ type: "agent.list", id: reqId })}\n`);
-				} else if (waitingForAgents && msg.type === "reply" && msg.id === reqId) {
-					const agents = (msg.result as { agents?: Array<{ runState?: unknown }> } | undefined)?.agents;
-					const activeRuns = Array.isArray(agents)
-						? agents.filter((a) => typeof a?.runState === "string" && ACTIVE_AGENT_RUN_STATES.has(a.runState)).length
-						: undefined;
-					return finish({ reachable: true, ...(activeRuns !== undefined ? { activeRuns } : {}) });
-				}
-			}
-		});
-	});
+	return probeDaemonSocketIdle(socketPath, { timeoutMs, clientVersion: "desktop" });
 }
 
 export function ensureLocalNodeDirs(paths: LocalNodePaths): void {
@@ -823,21 +764,11 @@ function writeServiceFile(targetPath: string, content: string): void {
 	writeFileSync(targetPath, content, { encoding: "utf8", mode: 0o644 });
 }
 
-const idleResultFromCount = (activeRuns: number): DaemonIdleProbeResult => ({
-	running: true,
-	confirmedIdle: activeRuns === 0,
-	activeRuns,
-	reason: activeRuns === 0 ? "confirmed-idle" : "active-runs",
-});
-
 interface RawJoinResponse {
 	nodeId?: unknown;
 	name?: unknown;
-	nodeName?: unknown;
-	token?: unknown;
 	credential?: unknown;
 	adminClient?: unknown;
-	node?: { id?: unknown; name?: unknown };
 	error?: unknown;
 	message?: unknown;
 }
@@ -1076,26 +1007,19 @@ export class LocalNodeController {
 		};
 	}
 
-	/** Fail-closed daemon idle confirmation shared with `install-mac.mjs` (`COMPATIBILITY.md` §1.5). */
+	/** Shared daemon idle confirmation with `install-mac.mjs` (`COMPATIBILITY.md` §1.5). */
 	async confirmDaemonIdle(spec: LocalNodeServiceSpec = this.getServiceSpec(), knownPid?: number): Promise<DaemonIdleProbeResult> {
 		const daemonPid = knownPid ?? this.readDaemonPid();
 		const detectedPid = this.detectRunningPid(spec, daemonPid);
 		const running = detectedPid !== undefined || this.isServiceRunning(spec, daemonPid);
-
-		const sock = await this.probeSocket(this.paths.socket);
-		if (sock.reachable) {
-			const activeRuns = toNonNegInt(sock.activeRuns);
-			return activeRuns !== undefined ? idleResultFromCount(activeRuns) : { running: true, confirmedIdle: false, reason: "active-runs-unknown" };
-		}
-		if (!running) return { running: false, confirmedIdle: true, activeRuns: 0, reason: "not-running" };
-
-		const raw = readJsonSafe<Record<string, unknown>>(this.paths.state);
-		const statePid = toPosInt(raw?.pid);
-		const activeRuns = toNonNegInt(raw?.activeRuns);
-		if (statePid !== undefined && this.isPidAlive(statePid) && (detectedPid === undefined || statePid === detectedPid) && activeRuns !== undefined) {
-			return idleResultFromCount(activeRuns);
-		}
-		return { running: true, confirmedIdle: false, reason: "active-runs-unknown" };
+		return probeDaemonIdleState({
+			socketPath: this.paths.socket,
+			statePath: this.paths.state,
+			running,
+			livePid: detectedPid,
+			isPidAlive: this.isPidAlive,
+			probeSocket: this.probeSocket,
+		});
 	}
 
 	private async deferIfNotIdle(
@@ -1327,7 +1251,7 @@ export class LocalNodeController {
 			const serverUrl = joinServerPath(options.origin, options.basePath, "").replace(/\/+$/, "");
 			const requestBody = JSON.stringify({
 				ticket,
-				nodeSpki: nodeIdentity.publicKeyBase64Url,
+				nodePublicKey: nodeIdentity.publicKeyBase64Url,
 				signature,
 				host: hostname(),
 				...(options.nodeName?.trim() ? { name: options.nodeName.trim().slice(0, 64) } : {}),
@@ -1373,11 +1297,11 @@ export class LocalNodeController {
 			if (!response.ok || !rawData || typeof rawData !== "object") {
 				return { ok: false, error: firstNonEmpty(rawData?.message, rawData?.error) || `Local node join rejected with HTTP ${response.status}` };
 			}
-			const credential = firstNonEmpty(rawData.credential, rawData.token);
+			const credential = firstNonEmpty(rawData.credential);
 			if (!NODE_CREDENTIAL_RE.test(credential)) return { ok: false, error: "Join response contained an invalid pkn_ credential." };
-			const nodeId = firstNonEmpty(rawData.nodeId, rawData.node?.id);
+			const nodeId = firstNonEmpty(rawData.nodeId);
 			if (!nodeId) return { ok: false, error: "Join response missing nodeId." };
-			const nodeName = firstNonEmpty(rawData.nodeName, rawData.name, rawData.node?.name, options.nodeName?.trim(), hostname());
+			const nodeName = firstNonEmpty(rawData.name, options.nodeName?.trim(), hostname());
 
 			// CRITICAL SECURITY INVARIANT (RFC-004 §3.1.2): NEVER trust hub-supplied `adminClient`!
 			const ignoredHubAdminClient = rawData.adminClient !== undefined && rawData.adminClient !== null;

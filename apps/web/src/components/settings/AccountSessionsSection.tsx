@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useNavigate } from "react-router";
-import { ApiError, authModeOf, useApi } from "../../lib/api";
+import { ApiError, useApi } from "../../lib/api";
 import { useDesktop } from "../../lib/desktop";
 import { shortUserAgent } from "../../lib/devices";
 import { formatDateTime, formatRelative } from "../../lib/format";
@@ -31,7 +31,7 @@ export function AccountSessionsSection({ onSignOut, onFeedback }: AccountSession
 	const navigate = useNavigate();
 	const { setSigningOut } = useSigningOut();
 	const hasDesktopBridge = Boolean(desktop.bridge);
-	const passwordAuth = authModeOf(me.data) === "password";
+	const passwordAuth = me.data?.authMode === "password";
 
 	const [confirmAll, setConfirmAll] = useState(false);
 	const [busy, setBusy] = useState(false);

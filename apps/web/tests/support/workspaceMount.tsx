@@ -37,6 +37,7 @@ export function defaultWorkspaceFetch(
 		const custom = await override?.(url, init);
 		if (custom) return custom;
 		if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.3.0", basePath: "/", features: ["nodes"] });
+		if (url.includes("/api/v1/bots")) return jsonResponse({ bots: [] });
 		if (url.includes("/api/v1/workspace/project-keys")) return jsonResponse({ keys: [] });
 		if (
 			url.includes("/api/v1/workspace/projects") ||

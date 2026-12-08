@@ -1,13 +1,10 @@
 // An in-memory implementation of the read API for tests, served through a mocked fetch.
 import { withBase } from "../../src/lib/base";
-import { normalizePairingCode } from "../../src/lib/devices";
 import { bareModel, bareModelOf } from "../../src/lib/model";
 import type {
 	AuthMode,
 	SwarmBoard,
 	BrowserSession,
-	Device,
-	DeviceRef,
 	Entry,
 	Facets,
 	IceServersResponse,
@@ -15,10 +12,8 @@ import type {
 	MemoryNote,
 	MemoryRevision,
 	MemoryScopeSummary,
-	ModelRequest,
 	NodeSummary,
 	OnlineSession,
-	Pairing,
 	RelayEvent,
 	RelayRoom,
 	RelayRoomMember,
@@ -50,9 +45,6 @@ function json(status: number, body: unknown, headers: Record<string, string> = {
 function noContent(): Response {
 	return new Response(null, { status: 204 });
 }
-
-/** A pending pairing, `match` included as the server would have recognized it at start. */
-export type FakePairing = Pairing;
 
 /** The server's device name rule, written out again so the fake does not trust the code under test. */
 function validName(name: string): boolean {
@@ -141,26 +133,6 @@ function traceSummary(name: string, args: Json): string | undefined {
 	return [...summary.replace(/[\u0000-\u001f\u007f]/g, " ")].slice(0, 160).join("");
 }
 
-/** The server's ticket rule, written out again: `superagent.ticketId` an integer 1..1e9, string branch (≤255) and title (cut to 200). */
-function ticketOfLink(link: unknown): { id: number; branch?: string; title?: string } | undefined {
-	const data = isObject(link) && isObject(link.superagent) ? link.superagent : undefined;
-	const id = data?.ticketId;
-	if (typeof id !== "number" || !Number.isInteger(id) || id < 1 || id > 1_000_000_000) return undefined;
-	const text = (value: unknown) => (typeof value === "string" && value.trim() ? value.replace(/[\u0000-\u001f\u007f]/g, " ").trim() : undefined);
-	const branch = text(data?.branch);
-	const title = text(data?.title);
-	return { id, ...(branch && [...branch].length <= 255 ? { branch } : {}), ...(title ? { title: [...title].slice(0, 200).join("") } : {}) };
-}
-
-/** The server's report headers of a `superagent-report` turn: `#<id> <kind> · <title>` lines opening the text or a paragraph. */
-function reportHeaders(text: string): { ticketId: number; kind: string; title: string }[] {
-	return text
-		.split(/\n\s*\n/)
-		.map((paragraph) => /^#(\d+) ([a-z-]+)(?: · (.*))?$/.exec(paragraph.trim().split("\n")[0].trim()))
-		.filter((match): match is RegExpExecArray => match !== null && Number(match[1]) >= 1)
-		.map((match) => ({ ticketId: Number(match[1]), kind: match[2], title: (match[3] ?? "").trim() }));
-}
-
 /** `GET sessions/:id/trace`, derived from a fake session's entries, turns, and children. */
 export function traceOf(session: FakeSession): SessionTrace {
 	const turnOf = (seq: number) => session.turns.find((turn) => turn.startSeq <= seq && seq <= turn.endSeq)?.index;
@@ -236,7 +208,7 @@ export function traceOf(session: FakeSession): SessionTrace {
 				isError: resultMessage?.isError === true,
 				...(summary !== undefined ? { summary } : {}),
 				...(resultMessage ? { outputSize: output.reduce((n, block) => n + (typeof block.text === "string" ? block.text.length : 0), 0) } : {}),
-				...(child && (name === "Agent" || name === "ticket_create") ? { childSessionId: child.id } : {}),
+				...(child && name === "Agent" ? { childSessionId: child.id } : {}),
 			});
 		}
 	}
@@ -258,7 +230,6 @@ export function traceOf(session: FakeSession): SessionTrace {
 			durationMs: turn.durationMs,
 			userText: turn.userText.slice(0, 200),
 			...(turn.customType ? { customType: turn.customType } : {}),
-			...(turn.customType === "superagent-report" ? { reports: reportHeaders(turn.userText) } : {}),
 			modelCalls: turn.modelCalls,
 			toolCalls: turn.toolCalls,
 			toolErrors: turn.toolErrors,
@@ -277,7 +248,6 @@ export function traceOf(session: FakeSession): SessionTrace {
 			tokens: child.tokens,
 			cost: child.cost,
 			title: child.title,
-			...(ticketOfLink(child.link) ? { ticket: ticketOfLink(child.link) } : {}),
 		})),
 	};
 }
@@ -356,71 +326,53 @@ export function createFakeServer({
 	base = "/",
 	sessions = [],
 	facets,
-	requests = [],
 	runs = [],
 	hits = [],
 	password,
-	updates = true,
 	authMode,
 	authenticated = false,
-	devices = [],
 	nodes = [],
 	telemetry,
 	iceServers,
 	joinTicketForbidden = false,
-	retiredDevices = [],
-	pairings = [],
 	browserSessions = [],
 	loginRetryAfter = 840,
-	legacyMe = false,
-	features = ["relay"],
+	features = ["inline_timing_v1", "model_catalog", "bots", "relay"],
 	revision,
 	relay,
 	online = [],
 	relayEvents = [],
 	relayRooms = [],
 	swarmBoards = [],
-	trace = true,
 	traces,
-	tree = true,
 	trees,
 	memory = { scopes: [], notes: [], revisions: {} },
 }: {
 	base?: string;
 	sessions?: FakeSession[];
 	facets?: Facets;
-	requests?: ModelRequest[];
 	runs?: RunDetail[];
 	/** Search hits; the fake matches `q` against the snippet text and applies device/project via the sessions. */
 	hits?: SearchHit[];
 	/** Requires a login cookie for everything but `me` and `login`. */
 	password?: string;
-	/** Serves `sessions/:id/updates`; older servers answer 404. */
-	updates?: boolean;
 	/** Defaults to `password` with a password and `none` without one. */
 	authMode?: AuthMode;
 	/** Starts signed in, in password mode. */
 	authenticated?: boolean;
-	/** Devices with a token, as `GET devices` lists them. */
-	devices?: Device[];
-	/** RFC-004 v2 nodes, as `GET /api/v1/nodes` lists them. */
+	/** Nodes, as `GET /api/v1/nodes` lists them. */
 	nodes?: NodeSummary[];
-	/** RFC-006 telemetry report served by `GET /api/v1/telemetry`. */
+	/** Telemetry report served by `GET /api/v1/telemetry`. */
 	telemetry?: TelemetryReport;
-	/** RFC-005 ICE servers served by `POST /api/v1/rtc/ice-servers`. */
+	/** ICE servers served by `POST /api/v1/rtc/ice-servers`. */
 	iceServers?: IceServersResponse;
 	/** Simulate Bearer pko_ 403 rejection on `POST /api/v1/nodes/join-tickets`. */
 	joinTicketForbidden?: boolean;
-	/** Devices without a token (revoked): pairing can continue them and they can be renamed, but they are not listed. */
-	retiredDevices?: DeviceRef[];
-	pairings?: FakePairing[];
 	browserSessions?: BrowserSession[];
 	/** Seconds the login rate limit reports. */
 	loginRetryAfter?: number;
-	/** Answers `me` without `authMode`, as servers older than 0.2 do. */
-	legacyMe?: boolean;
-	/** Health's `features`; `null` leaves it out, as servers older than 0.3 do. */
-	features?: string[] | null;
+	/** Health's `features`. */
+	features?: string[];
 	/** Health's `revision`, the commit the server was built from; servers built without one leave it out. */
 	revision?: string;
 	/** Whether the relay routes answer; otherwise they say `relay_disabled`. Defaults to health listing relay. */
@@ -433,35 +385,26 @@ export function createFakeServer({
 	relayRooms?: { room: RelayRoom; messages: RelayRoomMessage[] }[];
 	/** Swarm boards of coordinator sessions; a room lists those of its members. */
 	swarmBoards?: SwarmBoard[];
-	/** Serves `sessions/:id/trace`; older servers answer 404. */
-	trace?: boolean;
 	/** Traces served as given instead of derived, by session id: malformed or partial ones. */
 	traces?: Record<string, unknown>;
-	/** Serves `sessions/:id/tree`; older servers answer 404. */
-	tree?: boolean;
 	/** Trees served as given instead of derived, by session id. */
 	trees?: Record<string, unknown>;
 	memory?: FakeMemory;
 }) {
 	const calls: string[] = [];
 	const byId = new Map(sessions.map((session) => [session.detail.id, session]));
-	const requestsById = new Map(requests.map((request) => [request.id, request]));
 	const runsById = new Map(runs.map((run) => [run.run.runId, run]));
 	const prefix = withBase(base, "api/v1/");
 	const mode: AuthMode = authMode ?? (password !== undefined ? "password" : "none");
 	const state = {
 		authenticated,
 		failedLogins: 0,
-		devices: [...devices],
-		nodes: nodes.map((item) => ({ ...item, legacyDeviceIds: [...item.legacyDeviceIds] })),
+		nodes: nodes.map((item) => ({ ...item })),
 		telemetry,
 		iceServers: iceServers ?? { iceServers: [{ urls: ["stun:stun.example.com:3478"] }], ttl: 3600, provider: "stun_only" },
 		joinTicketForbidden,
-		// A revoked device keeps its read access, which a continued pairing restores.
-		retiredDevices: [...retiredDevices] as (DeviceRef & { readAccess?: boolean })[],
-		pairings: [...pairings],
 		browserSessions: [...browserSessions],
-		relay: relay ?? features?.includes("relay") === true,
+		relay: relay ?? features.includes("relay"),
 		online: [...online],
 		relayEvents: [...relayEvents],
 		relayRooms: relayRooms.map((item) => ({ room: { ...item.room, members: [...item.room.members] }, messages: [...item.messages] })),
@@ -474,15 +417,8 @@ export function createFakeServer({
 		healthFailures: 0,
 		/** While set, web sends wait for it before they are answered. */
 		relayHold: undefined as Promise<void> | undefined,
-		/**
-		 * While set, an approved device is listed only once its machine polls, as on the real server: approvals put it in
-		 * `unpolled`, and `poll()` lists it.
-		 */
-		devicesOnPoll: false,
-		unpolled: [] as Device[],
 	};
 	let relaySent = 0;
-	let devicesCreated = 0;
 	const mutations: Mutation[] = [];
 	// Copies, so reverts change neither the caller's fixtures nor another server's.
 	const stored = {
@@ -542,7 +478,6 @@ export function createFakeServer({
 		batch.revertedAt = now;
 		return json(200, { batch });
 	};
-	const findPairing = (code: string) => state.pairings.findIndex((item) => normalizePairingCode(item.code) === normalizePairingCode(code));
 	const signOutBrowser = () => {
 		state.authenticated = false;
 		state.browserSessions = state.browserSessions.filter((item) => !item.current);
@@ -576,8 +511,8 @@ export function createFakeServer({
 				state.healthFailures -= 1;
 				return json(503, { error: "unavailable" });
 			}
-			const health = { ok: true, version: features === null ? "0.2.0" : "0.3.0", basePath: base, ...(revision ? { revision } : {}) };
-			return json(200, features === null ? health : { ...health, features });
+			const health = { ok: true, version: "0.3.0", basePath: base, features, ...(revision ? { revision } : {}) };
+			return json(200, health);
 		}
 		if (!url.pathname.startsWith(prefix)) return json(404, { error: "not found" });
 		const parts = url.pathname.slice(prefix.length).split("/").map(decodeURIComponent);
@@ -591,8 +526,7 @@ export function createFakeServer({
 		}
 
 		if (parts[0] === "me") {
-			const me = { authenticated: mode !== "password" || state.authenticated, passwordRequired: mode === "password" };
-			return json(200, legacyMe ? me : { ...me, authMode: mode });
+			return json(200, { authenticated: mode !== "password" || state.authenticated, passwordRequired: mode === "password", authMode: mode });
 		}
 		if (parts[0] === "login" && method === "POST") {
 			if (state.failedLogins >= LOGIN_FAILURES) {
@@ -641,20 +575,6 @@ export function createFakeServer({
 					expiresAtMs,
 				});
 			}
-			if (parts.length === 3 && parts[2] === "adopt-device" && method === "POST") {
-				const node = state.nodes.find((item) => item.id === parts[1]);
-				if (!node) return json(404, { error: "not_found" });
-				const legacyDeviceId = String((body as { legacyDeviceId?: string })?.legacyDeviceId ?? "").trim();
-				if (!legacyDeviceId) return json(400, { error: "invalid_device_id" });
-				if (!node.legacyDeviceIds.includes(legacyDeviceId)) node.legacyDeviceIds.push(legacyDeviceId);
-				return json(200, {
-					nodeId: node.id,
-					legacyDeviceId,
-					legacyDeviceIds: [...node.legacyDeviceIds],
-					reboundSessions: 4,
-					reboundScopes: 2,
-				});
-			}
 			if (parts.length === 2 && method === "PATCH") {
 				const node = state.nodes.find((item) => item.id === parts[1]);
 				if (!node) return json(404, { error: "not_found" });
@@ -685,78 +605,6 @@ export function createFakeServer({
 			const reqDays = Number(params.get("days") ?? 30);
 			const days: 7 | 30 | 90 = reqDays === 7 ? 7 : reqDays === 90 ? 90 : 30;
 			return json(200, { ...state.telemetry, days });
-		}
-		if (parts[0] === "devices") {
-			if (parts.length === 1 && method === "GET") return json(200, { items: byName(state.devices, (d) => d.name, (d) => d.id) });
-			if (parts.length === 2 && method === "DELETE") {
-				const revoked = state.devices.find((item) => item.id === parts[1]);
-				if (!revoked) return json(404, { error: "unknown_device" });
-				state.devices = state.devices.filter((item) => item !== revoked);
-				state.retiredDevices.push({ id: revoked.id, name: revoked.name, readAccess: revoked.readAccess });
-				return noContent();
-			}
-			if (parts.length === 2 && method === "PATCH") {
-				const request = (body ?? {}) as { name?: unknown; readAccess?: unknown };
-				const { name, readAccess } = request;
-				if ("name" in request && (typeof name !== "string" || !validName(name))) return json(400, { error: "invalid_name" });
-				if ("readAccess" in request && typeof readAccess !== "boolean") return json(400, { error: "invalid_body" });
-				if (!("name" in request) && !("readAccess" in request)) return json(400, { error: "invalid_name" });
-				const listed = state.devices.find((item) => item.id === parts[1]);
-				const target = listed ?? state.retiredDevices.find((item) => item.id === parts[1]);
-				if (!target) return json(404, { error: "unknown_device" });
-				if (typeof name === "string") target.name = name.trim();
-				if (typeof readAccess === "boolean") target.readAccess = readAccess;
-				return json(200, { id: target.id, name: target.name, readAccess: target.readAccess ?? true });
-			}
-			return json(405, { error: "method not allowed" });
-		}
-		if (parts[0] === "pairings") {
-			if (parts.length === 1 && method === "GET") {
-				const now = Date.now();
-				return json(200, { items: state.pairings.filter((item) => Date.parse(item.expiresAt) > now) });
-			}
-			if (parts.length !== 3 || method !== "POST") return json(405, { error: "method not allowed" });
-			const index = findPairing(parts[1]);
-			if (index < 0 || Date.parse(state.pairings[index].expiresAt) <= Date.now()) return json(404, { error: "unknown_pairing" });
-			const pairing = state.pairings[index];
-			if (parts[2] === "deny") {
-				state.pairings.splice(index, 1);
-				return noContent();
-			}
-			if (parts[2] === "approve") {
-				// The device then polls at once: the fake applies what that poll does on the real server.
-				const request = (body ?? {}) as { name?: string; continues?: string | null };
-				const continues = request.continues === undefined ? (pairing.match?.id ?? null) : request.continues;
-				const existing =
-					continues === null
-						? undefined
-						: (state.devices.find((d) => d.id === continues) ?? state.retiredDevices.find((d) => d.id === continues));
-				if (continues !== null && !existing) return json(404, { error: "unknown_device" });
-				const name = request.name ?? existing?.name ?? pairing.name;
-				if (!validName(name)) return json(400, { error: "invalid_name" });
-				devicesCreated += 1;
-				const id = existing?.id ?? `00000000-0000-4000-8000-${String(devicesCreated).padStart(12, "0")}`;
-				const previous = state.devices.find((d) => d.id === id);
-				const created: Device = {
-					id,
-					name: name.trim(),
-					createdAt: new Date().toISOString(),
-					createdVia: "pairing",
-					lastSeenAt: previous?.lastSeenAt ?? null,
-					lastHost: previous?.lastHost ?? null,
-					hasKey: true,
-					// A new device starts with read access; a continued one, listed or revoked, keeps its own.
-					readAccess: existing?.readAccess ?? true,
-				};
-				if (state.devicesOnPoll) state.unpolled.push(created);
-				else {
-					state.devices = state.devices.filter((d) => d.id !== id);
-					state.retiredDevices = state.retiredDevices.filter((d) => d.id !== id);
-					state.devices.push(created);
-				}
-				state.pairings.splice(index, 1);
-				return json(200, { device: id, name: name.trim(), continued: existing !== undefined });
-			}
 		}
 
 		if (parts[0] === "relay") {
@@ -1042,12 +890,19 @@ export function createFakeServer({
 			if (model) list = list.filter((s) => s.models.includes(bareModel(model)));
 			return json(200, page(list.map(withoutChildren), params, 50));
 		}
-		if (parts[0] === "projects" && parts.length >= 2) {
-			const family = descendants(sessions.filter((s) => s.detail.project === parts[1]).map((s) => s.detail.id));
+		if (parts[0] === "projects") {
+			if (parts.length === 2 && parts[1] === "adopt-candidates" && method === "GET") {
+				return json(200, { candidates: [] });
+			}
+			const projectKey = params.get("projectKey");
+			if (!projectKey) return json(400, { error: "missing_project_key" });
+			const matches = sessions.filter((s) => s.detail.projectKey === projectKey || s.detail.project === projectKey);
+			const family = descendants(matches.map((s) => s.detail.id));
 			if (family.length === 0) return json(404, { error: "not_found" });
-			const counts = { deletedSessions: family.length, deletedHerderRuns: runs.filter((r) => r.run.repo === parts[1]).length };
-			if (parts[2] === "deletion") return json(200, counts);
-			if (method === "DELETE") {
+			const matchedProject = matches[0]?.detail.project;
+			const counts = { deletedSessions: family.length, deletedHerderRuns: runs.filter((r) => r.run.repo === matchedProject).length };
+			if (parts.length === 2 && parts[1] === "deletion" && method === "GET") return json(200, counts);
+			if (parts.length === 1 && method === "DELETE") {
 				remove(family);
 				return json(200, counts);
 			}
@@ -1070,9 +925,9 @@ export function createFakeServer({
 			}
 			if (parts.length === 2) return json(200, session.detail);
 			if (parts[2] === "turns") return json(200, page(session.turns, params, 100));
-			if (parts[2] === "tree" && tree) return json(200, trees?.[session.detail.id] ?? treeOf(sessions, session.detail.id));
-			if (parts[2] === "trace" && trace) return json(200, traces?.[session.detail.id] ?? traceOf(session));
-			if (parts[2] === "updates" && updates) {
+			if (parts[2] === "tree") return json(200, trees?.[session.detail.id] ?? treeOf(sessions, session.detail.id));
+			if (parts[2] === "trace") return json(200, traces?.[session.detail.id] ?? traceOf(session));
+			if (parts[2] === "updates") {
 				const raw = params.get("since");
 				const since = raw !== null && /^-?\d+$/.test(raw) ? Number(raw) : -1;
 				const lastSeq = session.entries.reduce((max, item) => Math.max(max, item.seq), -1);
@@ -1096,10 +951,6 @@ export function createFakeServer({
 				}
 				return json(200, { items });
 			}
-		}
-		if (parts[0] === "requests") {
-			const request = requestsById.get(parts[1]);
-			return request ? json(200, request) : json(404, { error: "not found" });
 		}
 		if (parts[0] === "herder" && parts[1] === "runs") {
 			if (parts.length === 2) return json(200, page(runs.map((run) => run.run), params, 50));
@@ -1155,6 +1006,9 @@ export function createFakeServer({
 			}
 			return json(200, page(matching, params, 50));
 		}
+		if (parts[0] === "bots" && parts.length === 1 && method === "GET") {
+			return json(200, { bots: [] });
+		}
 		if (parts[0] === "settings" && parts[1] === "magpie" && parts.length === 2) {
 			return json(200, {
 				vaultConfigured: true,
@@ -1181,13 +1035,5 @@ export function createFakeServer({
 		return json(404, { error: "not found" });
 	};
 
-	/** The machines of `unpolled` approvals poll: their devices are listed from now on. */
-	const poll = () => {
-		for (const created of state.unpolled.splice(0)) {
-			state.devices = state.devices.filter((d) => d.id !== created.id);
-			state.retiredDevices = state.retiredDevices.filter((d) => d.id !== created.id);
-			state.devices.push(created);
-		}
-	};
-	return { fetch: fetchImpl as typeof fetch, calls, mutations, state, poll };
+	return { fetch: fetchImpl as typeof fetch, calls, mutations, state };
 }

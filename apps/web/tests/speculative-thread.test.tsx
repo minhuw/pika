@@ -231,50 +231,45 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 		view.unmount();
 	});
 
-	it.each([true, false])(
-		"produces zero duplicate rail rows when agent.created arrives BEFORE agent.spawn reply (includeClientNonce=%s)",
-		async (includeClientNonce) => {
-			const spawnReplyGate = createDeferred<void>();
-			const createdAgent = makeAgent({
-				agentId: includeClientNonce ? "ag-race-n" : "ag-race-n1",
-				sessionId: "sess-race",
-				rootSessionId: "sess-race",
-				name: includeClientNonce ? "Race N" : "Race N-1",
-				runState: "running",
-			});
+	it("produces zero duplicate rail rows when agent.created arrives BEFORE agent.spawn reply with clientNonce", async () => {
+		const spawnReplyGate = createDeferred<void>();
+		const createdAgent = makeAgent({
+			agentId: "ag-race-n",
+			sessionId: "sess-race",
+			rootSessionId: "sess-race",
+			name: "Race N",
+			runState: "running",
+		});
 
-			let liveClient: NodesClient | undefined;
-			const { client, agents, view } = await mountWorkspaceHarness({
-				onSpawn: (msg, node) => {
-					agents.push(createdAgent);
-					const pending = liveClient?.getSnapshot().nodes[0]?.agents?.find((a) => isSpeculativeAgentId(a.agentId));
-					const activeNonce = pending ? liveClient?.getSpeculativeNonce("n1", pending.agentId) : undefined;
-					void node.send((includeClientNonce && activeNonce
-						? { type: "agent.created", agent: createdAgent, clientNonce: activeNonce }
-						: { type: "agent.created", agent: createdAgent }) as NodeMessage);
-					void spawnReplyGate.promise.then(() => reply(node, msg.id, { agent: createdAgent }));
-				},
-			});
-			liveClient = client;
+		let liveClient: NodesClient | undefined;
+		const { client, agents, view } = await mountWorkspaceHarness({
+			onSpawn: (msg, node) => {
+				agents.push(createdAgent);
+				const pending = liveClient?.getSnapshot().nodes[0]?.agents?.find((a) => isSpeculativeAgentId(a.agentId));
+				const activeNonce = pending ? liveClient?.getSpeculativeNonce("n1", pending.agentId) : undefined;
+				void node.send({ type: "agent.created", agent: createdAgent, ...(activeNonce ? { clientNonce: activeNonce } : {}) } as NodeMessage);
+				void spawnReplyGate.promise.then(() => reply(node, msg.id, { agent: createdAgent }));
+			},
+		});
+		liveClient = client;
 
-			await openDraft();
-			const dockBefore = q("[data-composer-dock]")!;
-			sendAgentPrompt("Race order test");
+		await openDraft();
+		const dockBefore = q("[data-composer-dock]")!;
+		sendAgentPrompt("Race order test");
 
-			await waitFor(() => expect(q(`[data-agent-thread='${createdAgent.agentId}']`)).not.toBeNull());
-			expect(q("[data-composer-dock]")).toBe(dockBefore);
-			expect(qa("[data-agent-row]").length).toBe(1);
-			expect(client.getSnapshot().nodes[0]?.agents?.length).toBe(1);
-			expect(qa("[data-agent-optimistic-prompt]").length).toBe(1);
+		await waitFor(() => expect(q(`[data-agent-thread='${createdAgent.agentId}']`)).not.toBeNull());
+		expect(q("[data-composer-dock]")).toBe(dockBefore);
+		expect(qa("[data-agent-row]").length).toBe(1);
+		expect(client.getSnapshot().nodes[0]?.agents?.length).toBe(1);
+		expect(qa("[data-agent-optimistic-prompt]").length).toBe(1);
 
-			spawnReplyGate.resolve();
-			await waitFor(() => expect(client.getSnapshot().nodes[0]?.agentThreads?.get(createdAgent.agentId)?.optimisticPrompts?.[0]?.settled).toBe(true));
-			expect(qa("[data-agent-row]").length).toBe(1);
-			expect(client.getSnapshot().nodes[0]?.agents?.length).toBe(1);
-			expect(q("[data-composer-dock]")).toBe(dockBefore);
-			view.unmount();
-		},
-	);
+		spawnReplyGate.resolve();
+		await waitFor(() => expect(client.getSnapshot().nodes[0]?.agentThreads?.get(createdAgent.agentId)?.optimisticPrompts?.[0]?.settled).toBe(true));
+		expect(qa("[data-agent-row]").length).toBe(1);
+		expect(client.getSnapshot().nodes[0]?.agents?.length).toBe(1);
+		expect(q("[data-composer-dock]")).toBe(dockBefore);
+		view.unmount();
+	});
 
 	it("does NOT yank navigation when user switches tabs mid-spawn, and preserves store-owned optimistic prompts across tab switches during spawn and hibernated wake", async () => {
 		const existingAgent = makeAgent({ agentId: "ag-existing", name: "Existing Agent", runState: "idle" });
@@ -877,7 +872,7 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 		view.unmount();
 	});
 
-	it("uses 1-RTT agent.fast_spawn for ConversationCanvas and CompanionAgentPane, and falls back seamlessly on N-1 daemons or partial replies", async () => {
+	it("uses 1-RTT agent.fast_spawn for ConversationCanvas and CompanionAgentPane, and falls back cleanly on partial spawn replies", async () => {
 		seedCompanionLayout();
 		const compSpawnMsgs: Array<Extract<ClientMessage, { type: "agent.spawn" }>> = [];
 		const convSpawnMsgs: Array<Extract<ClientMessage, { type: "conversation.spawn" }>> = [];
@@ -923,34 +918,25 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 		expect(fastCommandCalls).toEqual([]);
 		fastHarness.view.unmount();
 
-		for (const advertiseCap of [false, true]) {
-			localStorage.clear();
-			const spawnReqs: Array<Extract<ClientMessage, { type: "agent.spawn" }>> = [];
-			const wireOrder: string[] = [];
-			const fbAgent = makeAgent({ agentId: advertiseCap ? "ag-partial-fb" : "ag-n1-fb", sessionId: "s-fb", rootSessionId: "s-fb", runState: "running" });
+		localStorage.clear();
+		const spawnReqs: Array<Extract<ClientMessage, { type: "agent.spawn" }>> = [];
+		const wireOrder: string[] = [];
+		const fbAgent = makeAgent({ agentId: "ag-partial-fb", sessionId: "s-fb", rootSessionId: "s-fb", runState: "running" });
 
-			const fbHarness = await mountWorkspaceHarness({
-				capabilities: advertiseCap ? ["agent.fast_spawn"] : [],
-				onSpawn: (msg, node) => { spawnReqs.push(msg); wireOrder.push("spawn"); fbHarness.agents.push(fbAgent); reply(node, msg.id, { agent: fbAgent }); },
-				onAttach: (msg, node) => { wireOrder.push("attach"); reply(node, msg.id, attachRes("running")); },
-				onCommand: (msg, node) => { wireOrder.push(`command:${msg.command.type}`); reply(node, msg.id, { response: { command: msg.command.type } }); },
-			});
+		const fbHarness = await mountWorkspaceHarness({
+			capabilities: ["agent.fast_spawn"],
+			onSpawn: (msg, node) => { spawnReqs.push(msg); wireOrder.push("spawn"); fbHarness.agents.push(fbAgent); reply(node, msg.id, { agent: fbAgent }); },
+			onAttach: (msg, node) => { wireOrder.push("attach"); reply(node, msg.id, attachRes("running")); },
+			onCommand: (msg, node) => { wireOrder.push(`command:${msg.command.type}`); reply(node, msg.id, { response: { command: msg.command.type } }); },
+		});
 
-			await openDraft();
-			sendAgentPrompt("Fallback check");
-			await waitFor(() => expect(wireOrder).toContain("command:prompt"));
-			expect(wireOrder).toEqual(["spawn", "attach", "command:prompt"]);
-			if (!advertiseCap) {
-				expect(spawnReqs[0]!.clientNonce).toBeUndefined();
-				expect(spawnReqs[0]!.autoAttach).toBeUndefined();
-				expect(spawnReqs[0]!.deferHydration).toBeUndefined();
-				expect(spawnReqs[0]!.initialPrompt).toBeUndefined();
-			} else {
-				expect(spawnReqs[0]!.autoAttach).toBe(true);
-				expect(spawnReqs[0]!.initialPrompt?.message).toBe("Fallback check");
-			}
-			fbHarness.view.unmount();
-		}
+		await openDraft();
+		sendAgentPrompt("Fallback check");
+		await waitFor(() => expect(wireOrder).toContain("command:prompt"));
+		expect(wireOrder).toEqual(["spawn", "attach", "command:prompt"]);
+		expect(spawnReqs[0]!.autoAttach).toBe(true);
+		expect(spawnReqs[0]!.initialPrompt?.message).toBe("Fallback check");
+		fbHarness.view.unmount();
 	});
 
 	it.each([false, true])(

@@ -12,7 +12,7 @@ import { type AgentModelProviderCatalog, sanitize, type TerminalInfo } from "../
 import { type EditorSnapshot, EditorStore, isDirty } from "../../nodes/editor";
 import { pruneCodeEditorModels, useChanges, usePageVisible } from "../../nodes/FilePanel";
 import { currentKeymap, focusOf, type PageCommands, resolveKey } from "../../nodes/keys";
-import { type NodesLayout, saveLayout } from "../../nodes/layout";
+import { loadLayout, type NodesLayout, saveLayout } from "../../nodes/layout";
 import type { CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
 import type { DesktopSidebarNode } from "../../nodes/workspace/DesktopModeSidebar";
 import { activeTab, type Workspace } from "../../nodes/workspace/model";
@@ -21,7 +21,7 @@ import { agentMark } from "../../nodes/workspace/status";
 import { type NodeWorkspaces, OTHER } from "../../nodes/workspace/store";
 import { preloadTerminalView } from "../../nodes/workspace/TerminalLayer";
 import { keyItemOf, ProjectKeys, WorkspaceProjects, type WorkspaceProjectsSnapshot } from "../../nodes/workspace-projects";
-import { agentWorkspaceUrl, loadInitialWorkspaceLayout, workspaceUrl } from "./store";
+import { agentWorkspaceUrl, workspaceUrl } from "./store";
 
 export const EMPTY_NODES_SNAPSHOT: NodesSnapshot = { status: "loading", nodes: [] };
 export const EMPTY_EDITORS_SNAPSHOT: EditorSnapshot = { tabs: [] };
@@ -61,7 +61,7 @@ export function useSnapshot(client: NodesClient | null): NodesSnapshot {
 
 /** The page's pane sizes and v2 shell state: live while dragging, stored when committed. */
 export function useLayout(): [NodesLayout, (change: Partial<NodesLayout>, commit?: boolean) => void] {
-	const [layout, setLayout] = useState(loadInitialWorkspaceLayout);
+	const [layout, setLayout] = useState(loadLayout);
 	const update = useCallback((change: Partial<NodesLayout>, commit = true) => {
 		setLayout((current) => {
 			const next = { ...current, ...change };

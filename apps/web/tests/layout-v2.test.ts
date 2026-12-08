@@ -20,26 +20,25 @@ const focuses: KeyFocus[] = [
 	{ terminal: true, text: false, diff: false, rail: false },
 ];
 
-describe("Workspace v2 layout persistence & migration", () => {
-	it("exposes v2 default values while keeping v1 defaults and pane bounds intact", () => {
+describe("Workspace v2 layout persistence", () => {
+	it("exposes default values and pane bounds", () => {
 		expect(LAYOUT_DEFAULTS).toEqual({
-			rail: 280, railOpen: true, files: 300, filesOpen: true, hidden: false, sidebar: "files", diffInline: false,
+			rail: 272, railOpen: true, files: 300, filesOpen: true, hidden: false, sidebar: "files", diffInline: false,
 			highlightsOpen: false, companionOpen: true, majorMode: "agent", domain: "agents",
 		});
 		expect(LAYOUT_BOUNDS).toEqual({ rail: [220, 500], files: [200, 720] });
 	});
 
-	it("migrates legacy v1 persisted blobs without losing any v1 preferences", () => {
-		const legacyV1 = { rail: 340, railOpen: false, files: 420, filesOpen: false, hidden: true, sidebar: "changes" as const, diffInline: true };
-		expect(loadStored(legacyV1)).toEqual({ ...legacyV1, highlightsOpen: false, companionOpen: true, majorMode: "agent", domain: "agents" });
-		expect(loadStored({ domain: "workspaces" }).domain).toBe("agents");
+	it("fills defaults for omitted fields when loading partial stored blobs", () => {
+		const partial = { rail: 340, railOpen: false, files: 420, filesOpen: false, hidden: true, sidebar: "changes" as const, diffInline: true };
+		expect(loadStored(partial)).toEqual({ ...partial, highlightsOpen: false, companionOpen: true, majorMode: "agent", domain: "agents" });
 	});
 
-	it("accepts v1-shaped inputs in saveLayout and fills v2 defaults on load", () => {
+	it("saves and reloads a full NodesLayout", () => {
 		const storage = memoryStorage();
-		const v1 = { rail: 260, railOpen: true, files: 310, filesOpen: false, hidden: true, sidebar: "changes" as const, diffInline: false };
-		saveLayout(v1, storage);
-		expect(loadLayout(storage)).toEqual({ ...v1, highlightsOpen: false, companionOpen: true, majorMode: "agent", domain: "agents" });
+		const layout: NodesLayout = { ...LAYOUT_DEFAULTS, rail: 260, railOpen: true, files: 310, filesOpen: false, hidden: true, sidebar: "changes", diffInline: false };
+		saveLayout(layout, storage);
+		expect(loadLayout(storage)).toEqual(layout);
 	});
 
 	it("round-trips every valid v2 majorMode, domain, and boolean toggle", () => {
