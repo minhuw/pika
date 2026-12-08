@@ -76,7 +76,6 @@ export function beginSpeculativeThreadState(
 		...(params.model ? { model: params.model } : {}),
 		...(params.thinking ? { thinking: params.thinking } : {}),
 		...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
-		...(params.selfdrive ? { sessionModes: ["selfdrive"] } : {}),
 		...(isConv ? { kind: "conversation" } : {}),
 		...(isConv && params.conversationTools ? { conversationTools: { ...params.conversationTools } } : {}),
 		runState: "running",
@@ -122,7 +121,7 @@ export function beginSpeculativeThreadState(
 		phase,
 		createdAt: now,
 		cancelled: false,
-		holdBootstrapQueue: params.holdBootstrapQueue ?? (hasInitialPrompt || Boolean(params.selfdrive)),
+		holdBootstrapQueue: params.holdBootstrapQueue ?? hasInitialPrompt,
 		...(initialPromptId ? { initialPromptId } : {}),
 		queuedCommands: [],
 	};
@@ -445,7 +444,7 @@ export function promoteSpeculativeThreadState(
 		{ sync: true },
 	);
 
-	// Migrate queued follow-up commands: hold behind the bootstrap gate until initial attach / `/selfdrive` / prompt complete.
+	// Migrate queued follow-up commands: hold behind the bootstrap gate until initial attach and prompt complete.
 	const queued = record.queuedCommands.splice(0);
 	if (record.holdBootstrapQueue) {
 		entry.bootstrapPendingAgents.add(cleaned.agentId);

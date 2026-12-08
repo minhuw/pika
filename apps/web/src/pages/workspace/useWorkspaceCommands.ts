@@ -189,6 +189,7 @@ export function useWorkspaceCommands(params: {
 				shell.setDomain(target);
 				if (target === "pika") shell.setLayout({ domain: "pika", railOpen: true });
 				else if (target === "conversations") shell.setLayout({ domain: "conversations", railOpen: true });
+				else if (target === "bots") shell.setLayout({ domain: "bots", railOpen: true });
 				else shell.setLayout({ domain: target });
 				if (routeView === "active") navigate(target === "chatrooms" ? "/workspace/chatrooms" : lastWorkspacePathRef.current);
 				return;
@@ -209,6 +210,9 @@ export function useWorkspaceCommands(params: {
 				if (routeView !== "chatrooms") navigate("/workspace/chatrooms");
 			} else if (next === "conversations") {
 				shell.setLayout({ domain: "conversations", railOpen: true });
+				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);
+			} else if (next === "bots") {
+				shell.setLayout({ domain: "bots", railOpen: true });
 				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);
 			} else {
 				shell.setLayout({ domain: "agents" });

@@ -1,3 +1,21 @@
+import type {
+	AgentThinkingLevel,
+	BotAutomation,
+	BotEventFilter,
+	BotLookAroundConfig,
+	BotMemoryUpkeepConfig,
+	BotNeedRecord,
+	BotNeedResolutionStatus,
+	BotNeedStatus,
+	BotPermissionMode,
+	BotRecord,
+	BotRunRecord,
+	BotToolsConfig,
+	BotTriggerKind,
+	BotWebhookDeliveryRecord,
+	BotWebhookProvider,
+	BotWebhookRecord,
+} from "@pika/protocol";
 import { createContext, useContext } from "react";
 import { withBase } from "./base";
 import type {
@@ -199,6 +217,160 @@ export interface WorkspaceProjectRow {
 	name: string | null;
 	collapsed: boolean;
 	updatedAt: string;
+}
+
+// --- Pika Bots HTTP API types (`docs/specs/BOTS.md` §5.1) --------------------------------------------------
+
+export interface BotDetailResponse {
+	bot: BotRecord;
+	automations: BotAutomation[];
+	webhooks: BotWebhookRecord[];
+	runs: BotRunRecord[];
+	needs: BotNeedRecord[];
+}
+
+export interface CreateBotRequest {
+	name: string;
+	slug?: string;
+	description?: string;
+	avatar?: string;
+	hostNodeId?: string | null;
+	soulMd?: string;
+	memoryMd?: string;
+	permissionMode?: BotPermissionMode;
+	defaultModel?: string | null;
+	defaultThinking?: AgentThinkingLevel | null;
+	defaultCwd?: string | null;
+	tools?: BotToolsConfig;
+	chatrooms?: string[];
+	lookAround?: BotLookAroundConfig;
+	memoryUpkeep?: BotMemoryUpkeepConfig;
+	enabled?: boolean;
+}
+
+export interface UpdateBotRequest {
+	name?: string;
+	slug?: string;
+	description?: string;
+	avatar?: string;
+	soulMd?: string;
+	memoryMd?: string;
+	permissionMode?: BotPermissionMode;
+	defaultModel?: string | null;
+	defaultThinking?: AgentThinkingLevel | null;
+	defaultCwd?: string | null;
+	tools?: BotToolsConfig;
+	chatrooms?: string[];
+	lookAround?: BotLookAroundConfig;
+	memoryUpkeep?: BotMemoryUpkeepConfig;
+	enabled?: boolean;
+}
+
+export interface BotMemoryUndoResponse {
+	bot?: BotRecord;
+	memoryMd: string;
+	hasUndo: boolean;
+}
+
+export interface CreateBotAutomationRequest {
+	name: string;
+	prompt: string;
+	triggerKind: BotTriggerKind;
+	scheduleSpec?: string;
+	timezone?: string;
+	eventFilter?: BotEventFilter;
+	permissionMode?: BotPermissionMode | null;
+	cwd?: string | null;
+	enabled?: boolean;
+	missedRunGraceMin?: number;
+	maxTurns?: number;
+}
+
+export interface UpdateBotAutomationRequest {
+	name?: string;
+	prompt?: string;
+	triggerKind?: BotTriggerKind;
+	scheduleSpec?: string;
+	timezone?: string;
+	eventFilter?: BotEventFilter;
+	permissionMode?: BotPermissionMode | null;
+	cwd?: string | null;
+	enabled?: boolean;
+	missedRunGraceMin?: number;
+	maxTurns?: number;
+}
+
+export interface CreateBotWebhookRequest {
+	name: string;
+	provider?: BotWebhookProvider;
+	automationId?: string | null;
+	eventFilter?: BotEventFilter;
+	enabled?: boolean;
+}
+
+export interface UpdateBotWebhookRequest {
+	name?: string;
+	provider?: BotWebhookProvider;
+	automationId?: string | null;
+	eventFilter?: BotEventFilter;
+	enabled?: boolean;
+}
+
+export interface BotWebhookSecretResponse {
+	webhook: BotWebhookRecord;
+	secret: string;
+}
+
+export interface ResolveBotNeedRequest {
+	status: BotNeedResolutionStatus;
+	resolution?: string;
+}
+
+function unwrapSingle<T>(raw: unknown, key: string): T {
+	if (raw && typeof raw === "object" && key in raw) {
+		const inner = (raw as Record<string, unknown>)[key];
+		if (inner && typeof inner === "object") return inner as T;
+	}
+	return raw as T;
+}
+
+function unwrapWebhookSecret(raw: unknown): BotWebhookSecretResponse {
+	const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+	if (rec.webhook && typeof rec.webhook === "object") {
+		return {
+			webhook: rec.webhook as BotWebhookRecord,
+			secret: typeof rec.secret === "string" ? rec.secret : "",
+		};
+	}
+	const { secret, ...rest } = rec;
+	return {
+		webhook: rest as unknown as BotWebhookRecord,
+		secret: typeof secret === "string" ? secret : "",
+	};
+}
+
+function unwrapMemoryUndo(raw: unknown): BotMemoryUndoResponse {
+	const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+	if (rec.bot && typeof rec.bot === "object") {
+		const bot = rec.bot as BotRecord;
+		return {
+			bot,
+			memoryMd: typeof rec.memoryMd === "string" ? rec.memoryMd : (bot.memoryMd ?? ""),
+			hasUndo: typeof rec.hasUndo === "boolean" ? rec.hasUndo : Boolean(bot.hasUndo),
+		};
+	}
+	if (typeof rec.id === "string" && typeof rec.slug === "string") {
+		const bot = rec as unknown as BotRecord;
+		return {
+			bot,
+			memoryMd: bot.memoryMd ?? "",
+			hasUndo: Boolean(bot.hasUndo),
+		};
+	}
+	return {
+		memoryMd: typeof rec.memoryMd === "string" ? rec.memoryMd : "",
+		hasUndo: Boolean(rec.hasUndo),
+	};
 }
 
 export type SearchSort = "newest" | "relevance";
@@ -726,6 +898,124 @@ export class PikaApi {
 
 	deleteWorkspaceProject(key: string): Promise<{ deleted: boolean }> {
 		return this.send(`workspace/projects/${encodeURIComponent(key)}`, "DELETE");
+	}
+
+	// --- Pika Bots (`docs/specs/BOTS.md` §5.1) ---------------------------------------------------------------
+
+	/** Lists all Bots with open needs, automation, and webhook counts (`GET /api/v1/bots`). */
+	async bots(): Promise<{ bots: BotRecord[] }> {
+		const res = await this.request<{ bots?: BotRecord[]; items?: BotRecord[] }>("bots");
+		return { bots: Array.isArray(res?.bots) ? res.bots : Array.isArray(res?.items) ? res.items : [] };
+	}
+
+	/** Fetches full Bot details including automations, webhooks, recent runs, and needs (`GET /api/v1/bots/:id`). */
+	async bot(id: string): Promise<BotDetailResponse> {
+		const res = await this.request<Partial<BotDetailResponse>>(`bots/${encodeURIComponent(id)}`);
+		return {
+			bot: res.bot!,
+			automations: Array.isArray(res.automations) ? res.automations : [],
+			webhooks: Array.isArray(res.webhooks) ? res.webhooks : [],
+			runs: Array.isArray(res.runs) ? res.runs : [],
+			needs: Array.isArray(res.needs) ? res.needs : [],
+		};
+	}
+
+	/** Creates a new Bot (`POST /api/v1/bots`). */
+	async createBot(body: CreateBotRequest): Promise<BotRecord> {
+		const res = await this.send<unknown>("bots", "POST", body);
+		return unwrapSingle<BotRecord>(res, "bot");
+	}
+
+	/** Updates mutable Bot fields (`PATCH /api/v1/bots/:id`). */
+	async updateBot(id: string, body: UpdateBotRequest): Promise<BotRecord> {
+		const res = await this.send<unknown>(`bots/${encodeURIComponent(id)}`, "PATCH", body);
+		return unwrapSingle<BotRecord>(res, "bot");
+	}
+
+	/** Deletes a Bot and cascades its automations, webhooks, deliveries, runs, and needs (`DELETE /api/v1/bots/:id`). */
+	deleteBot(id: string): Promise<void> {
+		return this.send(`bots/${encodeURIComponent(id)}`, "DELETE");
+	}
+
+	/** Explicitly reassigns a Bot to another host machine (`POST /api/v1/bots/:id/move`). */
+	async moveBot(id: string, hostNodeId: string | null): Promise<BotRecord> {
+		const res = await this.send<unknown>(`bots/${encodeURIComponent(id)}/move`, "POST", { hostNodeId });
+		return unwrapSingle<BotRecord>(res, "bot");
+	}
+
+	/** Restores the previous `MEMORY.md` undo snapshot (`POST /api/v1/bots/:id/memory/undo`). */
+	async undoBotMemory(id: string): Promise<BotMemoryUndoResponse> {
+		const res = await this.send<unknown>(`bots/${encodeURIComponent(id)}/memory/undo`, "POST");
+		return unwrapMemoryUndo(res);
+	}
+
+	/** Creates a scheduled/triggered Bot automation (`POST /api/v1/bots/:id/automations`). */
+	async createBotAutomation(botId: string, body: CreateBotAutomationRequest): Promise<BotAutomation> {
+		const res = await this.send<unknown>(`bots/${encodeURIComponent(botId)}/automations`, "POST", body);
+		return unwrapSingle<BotAutomation>(res, "automation");
+	}
+
+	/** Updates a Bot automation (`PATCH /api/v1/bots/:id/automations/:autoId`). */
+	async updateBotAutomation(botId: string, autoId: string, body: UpdateBotAutomationRequest): Promise<BotAutomation> {
+		const res = await this.send<unknown>(`bots/${encodeURIComponent(botId)}/automations/${encodeURIComponent(autoId)}`, "PATCH", body);
+		return unwrapSingle<BotAutomation>(res, "automation");
+	}
+
+	/** Deletes a Bot automation (`DELETE /api/v1/bots/:id/automations/:autoId`). */
+	deleteBotAutomation(botId: string, autoId: string): Promise<void> {
+		return this.send(`bots/${encodeURIComponent(botId)}/automations/${encodeURIComponent(autoId)}`, "DELETE");
+	}
+
+	/** Creates a signed webhook returning the raw HMAC signing secret once (`POST /api/v1/bots/:id/webhooks`). */
+	async createBotWebhook(botId: string, body: CreateBotWebhookRequest): Promise<BotWebhookSecretResponse> {
+		const res = await this.send<unknown>(`bots/${encodeURIComponent(botId)}/webhooks`, "POST", body);
+		return unwrapWebhookSecret(res);
+	}
+
+	/** Updates a Bot webhook (`PATCH /api/v1/bots/:id/webhooks/:hookId`). */
+	async updateBotWebhook(botId: string, hookId: string, body: UpdateBotWebhookRequest): Promise<BotWebhookRecord> {
+		const res = await this.send<unknown>(`bots/${encodeURIComponent(botId)}/webhooks/${encodeURIComponent(hookId)}`, "PATCH", body);
+		return unwrapSingle<BotWebhookRecord>(res, "webhook");
+	}
+
+	/** Deletes a Bot webhook (`DELETE /api/v1/bots/:id/webhooks/:hookId`). */
+	deleteBotWebhook(botId: string, hookId: string): Promise<void> {
+		return this.send(`bots/${encodeURIComponent(botId)}/webhooks/${encodeURIComponent(hookId)}`, "DELETE");
+	}
+
+	/** Rotates a webhook's signing secret, returning the new raw secret once (`POST /api/v1/bots/:id/webhooks/:hookId/rotate`). */
+	async rotateBotWebhook(botId: string, hookId: string): Promise<BotWebhookSecretResponse> {
+		const res = await this.send<unknown>(`bots/${encodeURIComponent(botId)}/webhooks/${encodeURIComponent(hookId)}/rotate`, "POST");
+		return unwrapWebhookSecret(res);
+	}
+
+	/** Lists recent deliveries for a Bot webhook (`GET /api/v1/bots/:id/webhooks/:hookId/deliveries`). */
+	async botWebhookDeliveries(botId: string, hookId: string): Promise<{ deliveries: BotWebhookDeliveryRecord[] }> {
+		const res = await this.request<{ deliveries?: BotWebhookDeliveryRecord[]; items?: BotWebhookDeliveryRecord[] }>(
+			`bots/${encodeURIComponent(botId)}/webhooks/${encodeURIComponent(hookId)}/deliveries`,
+		);
+		return { deliveries: Array.isArray(res?.deliveries) ? res.deliveries : Array.isArray(res?.items) ? res.items : [] };
+	}
+
+	/** Lists recent runs for a Bot (`GET /api/v1/bots/:id/runs`). */
+	async botRuns(botId: string): Promise<{ runs: BotRunRecord[] }> {
+		const res = await this.request<{ runs?: BotRunRecord[]; items?: BotRunRecord[] }>(`bots/${encodeURIComponent(botId)}/runs`);
+		return { runs: Array.isArray(res?.runs) ? res.runs : Array.isArray(res?.items) ? res.items : [] };
+	}
+
+	/** Lists `Needs you` items for a Bot (`GET /api/v1/bots/:id/needs`). */
+	async botNeeds(botId: string, status?: BotNeedStatus): Promise<{ needs: BotNeedRecord[] }> {
+		const res = await this.request<{ needs?: BotNeedRecord[]; items?: BotNeedRecord[] }>(
+			`bots/${encodeURIComponent(botId)}/needs`,
+			status ? { status } : {},
+		);
+		return { needs: Array.isArray(res?.needs) ? res.needs : Array.isArray(res?.items) ? res.items : [] };
+	}
+
+	/** Resolves or dismisses a Bot `Needs you` item (`POST /api/v1/bots/:id/needs/:needId/resolve`). */
+	async resolveBotNeed(botId: string, needId: string, body: ResolveBotNeedRequest): Promise<BotNeedRecord> {
+		const res = await this.send<unknown>(`bots/${encodeURIComponent(botId)}/needs/${encodeURIComponent(needId)}/resolve`, "POST", body);
+		return unwrapSingle<BotNeedRecord>(res, "need");
 	}
 }
 

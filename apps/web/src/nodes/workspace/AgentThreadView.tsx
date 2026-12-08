@@ -1105,7 +1105,9 @@ export function buildAgentLiveComposerProps(opts: {
 }): Partial<ComposerDockProps> {
 	const { agent, thread, ctrl, onPrewarm, compact } = opts;
 	return {
-		sessionModes: agent?.sessionModes, onToggleSelfdrive: ctrl.handleToggleSelfdrive, onToggleSwarm: ctrl.handleToggleSwarm,
+		sessionModes: agent?.sessionModes,
+		...(agent?.botPermissionMode ? { botPermissionMode: agent.botPermissionMode } : {}),
+		onToggleSwarm: ctrl.handleToggleSwarm,
 		orchestrationState: thread?.orchestrationState, swarmBoard: thread?.swarmBoard, onOpenSwarmBoard: compact ? undefined : ctrl.handleOpenHighlights,
 		contextUsage: agent?.contextUsage, onCompact: () => void ctrl.runCmd({ type: "compact" }), compacting: ctrl.compacting,
 		mutationMeta: ctrl.effectiveMutationMeta,
@@ -1143,13 +1145,13 @@ export function AgentThreadTranscriptBody({
 
 	const modeLabel = useMemo(() => {
 		const modes = (agent.sessionModes ?? []).map((mode) => mode.trim().toLowerCase()).filter(Boolean);
-		const labels = [modes.includes("selfdrive") ? "Selfdrive" : "Interactive"];
+		const labels: string[] = [];
 		for (const mode of modes) {
 			if (mode === "selfdrive" || mode === "interactive") continue;
 			const pretty = mode[0]!.toUpperCase() + mode.slice(1);
 			if (!labels.includes(pretty)) labels.push(pretty);
 		}
-		return labels.join(" · ");
+		return labels.length > 0 ? labels.join(" · ") : undefined;
 	}, [agent.sessionModes]);
 
 	const entries = thread?.entries ?? [];

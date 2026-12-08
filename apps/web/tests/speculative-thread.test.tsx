@@ -635,7 +635,7 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 		}
 	});
 
-	it("preserves strict wire ordering (spawn -> attach -> /selfdrive -> initial prompt -> queued follow-ups) when follow-ups are sent during spawn and post-promotion attach", async () => {
+	it("preserves strict wire ordering (spawn -> attach -> initial prompt -> queued follow-ups) when follow-ups are sent during spawn and post-promotion attach", async () => {
 		const spawnGate = createDeferred<void>();
 		const attachGate = createDeferred<void>();
 		const spawned = makeAgent({ agentId: "ag-order-1", name: "Ordered Agent", runState: "running" });
@@ -661,8 +661,7 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 		});
 
 		await openDraft();
-		fireEvent.click(q("[data-mode-pill]")!);
-		fireEvent.click(await waitForEl("[data-mode-option='selfdrive']"));
+		expect(q("[data-mode-pill]")).toBeNull();
 
 		sendAgentPrompt("Initial task");
 		await waitFor(() => expect(wireLog).toContain("agent.spawn"));
@@ -681,15 +680,14 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 		expect(wireLog.filter((item) => item.startsWith("agent.command:"))).toEqual([]);
 
 		attachGate.resolve();
-		await waitFor(() => expect(wireLog.filter((item) => item.startsWith("agent.command:")).length).toBe(4));
+		await waitFor(() => expect(wireLog.filter((item) => item.startsWith("agent.command:")).length).toBe(3));
 		expect(wireLog.filter((item) => item.startsWith("agent.command:"))).toEqual([
-			"agent.command:prompt:/selfdrive",
 			"agent.command:prompt:Initial task",
 			"agent.command:steer:Follow-up during spawn",
 			"agent.command:steer:Follow-up during attach",
 		]);
 		expect(wireLog.indexOf("agent.spawn")).toBeLessThan(wireLog.indexOf("agent.attach:ag-order-1"));
-		expect(wireLog.indexOf("agent.attach:ag-order-1")).toBeLessThan(wireLog.indexOf("agent.command:prompt:/selfdrive"));
+		expect(wireLog.indexOf("agent.attach:ag-order-1")).toBeLessThan(wireLog.indexOf("agent.command:prompt:Initial task"));
 		view.unmount();
 	});
 
@@ -804,12 +802,12 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 		view.unmount();
 	});
 
-	it("uses 1-RTT agent.fast_spawn (autoAttach + deferHydration + selfdrive + initialPrompt + clientNonce) with 0 agent.attach and 0 agent.command RPCs, and flushes queued follow-ups cleanly", async () => {
+	it("uses 1-RTT agent.fast_spawn (autoAttach + deferHydration + initialPrompt + clientNonce) with 0 agent.attach and 0 agent.command RPCs, and flushes queued follow-ups cleanly", async () => {
 		const spawnMessages: Array<Extract<ClientMessage, { type: "agent.spawn" }>> = [];
 		const attachCalls: string[] = [];
 		const commandMessages: Array<Extract<ClientMessage, { type: "agent.command" }>> = [];
 		const spawnGate = createDeferred<void>();
-		const fastAgent = makeAgent({ agentId: "ag-fast-1", name: "Fast Spawn Thread", runState: "running", sessionModes: ["selfdrive"] });
+		const fastAgent = makeAgent({ agentId: "ag-fast-1", name: "Fast Spawn Thread", runState: "running" });
 
 		const { fake, client, agents, view } = await mountWorkspaceHarness({
 			capabilities: ["agent.fast_spawn"],
@@ -838,8 +836,7 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 		const dockBefore = q("[data-composer-dock]")!;
 		const textarea = q<HTMLTextAreaElement>("[data-agent-composer]")!;
 
-		fireEvent.click(q("[data-mode-pill]")!);
-		fireEvent.click(await waitForEl("[data-mode-option='selfdrive']"));
+		expect(q("[data-mode-pill]")).toBeNull();
 		const pngFile = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], "spec.png", { type: "image/png" });
 		fireEvent.change(q<HTMLInputElement>("[data-composer-file-input]")!, { target: { files: [pngFile] } });
 		await waitFor(() => expect(q("[data-composer-image-chip='0']")).not.toBeNull());
@@ -847,7 +844,7 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 		textarea.focus();
 		sendAgentPrompt("Ship fast_spawn now");
 		await waitFor(() => expect(spawnMessages).toHaveLength(1));
-		expect(spawnMessages[0]).toMatchObject({ autoAttach: true, deferHydration: true, selfdrive: true, initialPrompt: { message: "Ship fast_spawn now" } });
+		expect(spawnMessages[0]).toMatchObject({ autoAttach: true, deferHydration: true, initialPrompt: { message: "Ship fast_spawn now" } });
 		expect(spawnMessages[0]!.clientNonce).toBeTruthy();
 		expect(spawnMessages[0]!.initialPrompt?.images).toHaveLength(1);
 

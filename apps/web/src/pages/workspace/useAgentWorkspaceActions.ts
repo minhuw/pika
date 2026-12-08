@@ -448,7 +448,6 @@ export function useAgentWorkspaceActions(params: {
 				cwd,
 				...(submitParams.checkoutId ? { checkoutId: submitParams.checkoutId } : {}),
 				...optionalModelFields(submitParams),
-				...(submitParams.selfdrive ? { selfdrive: true } : {}),
 				message: submitParams.message,
 				images: submitParams.images,
 				phase: submitParams.createWorktreeBranch && submitParams.checkoutId ? "creating_worktree" : "spawning",
@@ -498,7 +497,6 @@ export function useAgentWorkspaceActions(params: {
 						...optionalModelFields(submitParams),
 						...buildFastSpawnFields(client.hasCapability(node, "agent.fast_spawn"), spec.nonce, submitParams.message, {
 							images: submitParams.images,
-							...(submitParams.selfdrive ? { selfdrive: true } : {}),
 						}),
 					},
 					{ speculativeNonce: spec.nonce },
@@ -521,7 +519,6 @@ export function useAgentWorkspaceActions(params: {
 			await runPostSpawnBootstrap(client, node, created.agentId, spawnRes, {
 				message: submitParams.message,
 				images: submitParams.images,
-				...(submitParams.selfdrive ? { selfdrive: true } : {}),
 				initialPromptId: spec.initialPromptId,
 				attach: true,
 				onError: shell.reportActionError,

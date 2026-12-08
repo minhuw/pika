@@ -26,7 +26,7 @@ import {
 } from "../../components/ui-shadcn/dropdown-menu";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
 import { classifyImageContent } from "../../lib/safe-image";
-import { LIMITS, sanitize, type AgentImage, type AgentKind, type AgentThinkingLevel, type OrchestrationStateSnapshot } from "../contract";
+import { LIMITS, sanitize, type AgentImage, type AgentKind, type AgentThinkingLevel, type BotPermissionMode, type OrchestrationStateSnapshot } from "../contract";
 import { rankPaths } from "../fuzzy";
 import type { AgentMutationMeta } from "../optimistic-ledger";
 import { resolveSlashCommands } from "../slash-commands";
@@ -320,8 +320,7 @@ export interface ComposerDockProps {
 	onChangeServiceTier?: (tier: ServiceTier) => void | Promise<void>;
 	telemetry?: AgentTelemetrySnapshot;
 	sessionModes?: readonly string[];
-	selfdrive?: boolean;
-	onToggleSelfdrive?: (nextEnabled: boolean) => void;
+	botPermissionMode?: BotPermissionMode;
 	onToggleSwarm?: (nextEnabled: boolean) => void;
 	orchestrationState?: OrchestrationStateSnapshot;
 	swarmBoard?: Record<string, unknown>;
@@ -376,8 +375,7 @@ export function ComposerDock({
 	onChangeServiceTier: propOnChangeServiceTier,
 	telemetry: propTelemetry,
 	sessionModes,
-	selfdrive,
-	onToggleSelfdrive,
+	botPermissionMode,
 	onToggleSwarm,
 	orchestrationState,
 	swarmBoard,
@@ -737,7 +735,6 @@ export function ComposerDock({
 	const pendingLanes = mutationMeta?.pendingLanes;
 	const isModelSyncing = Boolean(switchingModel || hasPendingLane(pendingLanes, [":model", ":thinking", ":serviceTier"]));
 	const showSwitchingHairline = useDelayedPending(isModelSyncing, { showDelayMs: 350, minHoldMs: 300 });
-	const showSelfdriveHairline = useDelayedPending(hasPendingLane(pendingLanes, [":selfdrive"]), { showDelayMs: 350, minHoldMs: 300 });
 	const isCompacting = Boolean(compacting || mutationMeta?.compactingSince);
 	const isAborting = Boolean(mutationMeta?.abortingSince);
 
@@ -1249,16 +1246,12 @@ export function ComposerDock({
 
 						<ModeStatusPill
 							sessionModes={sessionModes}
-							selfdrive={selfdrive}
-							onToggleSelfdrive={onToggleSelfdrive}
+							botPermissionMode={botPermissionMode}
 							onToggleSwarm={onToggleSwarm}
 							orchestrationState={orchestrationState}
 							swarmBoard={swarmBoard}
 							onOpenSwarmBoard={onOpenSwarmBoard}
-							syncing={showSelfdriveHairline}
 							disabled={disabled}
-							side="top"
-							align="start"
 						/>
 					</div>
 

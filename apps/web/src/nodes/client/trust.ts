@@ -53,6 +53,8 @@ export function createNodeEntry(onLedgerExpire: (entry: NodeEntry) => void): Nod
 		bootstrapQueues: new Map(),
 		prewarmInFlight: new Set(),
 		prewarmCooldownUntil: new Map(),
+		botRuns: new Map(),
+		botNeeds: new Map(),
 		epoch: 0,
 		handshakeRetries: 0,
 	};
@@ -170,6 +172,9 @@ export function resetRevokedNodeEntry(
 	entry.rawCheckouts = undefined;
 	entry.checkouts = undefined;
 	entry.checkoutsTruncated = undefined;
+	entry.bots = undefined;
+	entry.botRuns = new Map();
+	entry.botNeeds = new Map();
 	entry.error = undefined;
 	entry.errorRequestId = undefined;
 }
@@ -220,6 +225,9 @@ export function buildNodesSnapshot(params: {
 				...(entry.errorRequestId ? { errorRequestId: entry.errorRequestId } : {}),
 				epoch: entry.epoch,
 				...(entry.link.kind === "ready" ? { capabilities: getCapabilities(info.id) } : {}),
+				...(entry.bots ? { bots: entry.bots } : {}),
+				...(entry.botRuns.size > 0 ? { botRuns: entry.botRuns } : {}),
+				...(entry.botNeeds.size > 0 ? { botNeeds: entry.botNeeds } : {}),
 			};
 		}),
 	};

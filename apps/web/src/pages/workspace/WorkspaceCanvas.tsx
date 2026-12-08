@@ -13,6 +13,7 @@ import { BrowserTab } from "../../nodes/panes/BrowserTab";
 import { DesktopTab } from "../../nodes/panes/DesktopTab";
 import type { Renderer } from "../../nodes/renderer";
 import { resolveSlashCommands } from "../../nodes/slash-commands";
+import { BotsCanvas } from "../../nodes/workspace/BotsView";
 import { CompanionAgentPane, type CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
 import { ConversationCanvas } from "../../nodes/workspace/ConversationsView";
 import type { FloatingHighlightsChangedFile } from "../../nodes/workspace/FloatingHighlightsCard";
@@ -25,6 +26,7 @@ import { ThreadTabShell } from "../../nodes/workspace/ThreadTabShell";
 import { WorkspaceView } from "../../nodes/workspace/WorkspaceView";
 import { ChatroomsPage } from "../Chatrooms";
 import type { useAgentWorkspaceActions } from "./useAgentWorkspaceActions";
+import type { BotsWorkspaceController } from "./useBotsWorkspace";
 import { EMPTY_MODEL_PROVIDERS } from "./useNodeWorkspaceHooks";
 import type { useSurfaceModes } from "./useSurfaceModes";
 import type { useTerminalPaneActions } from "./useTerminalPaneActions";
@@ -133,6 +135,10 @@ export interface WorkspaceMainCanvasProps {
 	companionSessions: readonly CompanionSessionOption[];
 	selectMajorMode: (mode: MajorMode) => void;
 	agentCtrl: ReturnType<typeof useAgentWorkspaceActions>;
+	botsCtrl: BotsWorkspaceController;
+	botsFeatureEnabled: boolean;
+	sidebarShown: boolean;
+	darwinDesktop: boolean;
 	surfaces: ReturnType<typeof useSurfaceModes>;
 	terminalCtrl: ReturnType<typeof useTerminalPaneActions>;
 	relayOn: boolean;
@@ -188,6 +194,10 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		companionSessions,
 		selectMajorMode,
 		agentCtrl,
+		botsCtrl,
+		botsFeatureEnabled,
+		sidebarShown,
+		darwinDesktop,
 		surfaces,
 		terminalCtrl,
 		relayOn,
@@ -246,6 +256,76 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		return (
 			<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-page text-ink" data-workspace-subview="chatrooms">
 				<ChatroomsPage baseRoute="/workspace/chatrooms" />
+			</div>
+		);
+	}
+
+	if (domain === "bots") {
+		return (
+			<div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-workspace-subview="bots">
+				<BotsCanvas
+					bots={botsCtrl.bots}
+					detail={botsCtrl.detail}
+					nodes={snapshot.nodes}
+					botsFeatureEnabled={botsFeatureEnabled}
+					loading={botsCtrl.loadingList || botsCtrl.loadingDetail}
+					error={botsCtrl.error}
+					onDismissError={botsCtrl.clearError}
+					activeTab={botsCtrl.activeTab}
+					onSelectTab={botsCtrl.setActiveTab}
+					sidebarOpen={sidebarShown}
+					onToggleSidebar={() => shell.setLayout({ railOpen: !layout.railOpen })}
+					darwinDesktop={darwinDesktop}
+					deliveriesByWebhook={botsCtrl.deliveriesByWebhook}
+					providersByNode={modelCatalogs}
+					clientRoleOf={(targetNodeId) => client?.clientRole(targetNodeId)}
+					resolveCommands={(targetNodeId, agentId) =>
+						client?.resolveCommands(targetNodeId, agentId, "bot") ?? resolveSlashCommands("bot")
+					}
+					supportsAtomicConfigOf={(targetNodeId) => Boolean(client?.hasCapability(targetNodeId, "agent.atomic_config"))}
+					storeOwnedOptimistic={Boolean(client)}
+					onConnectProvider={onConnectProvider}
+					onCreateBot={botsCtrl.handleCreateBot}
+					onUpdateBot={botsCtrl.handleUpdateBot}
+					onDeleteBot={botsCtrl.handleDeleteBot}
+					onMoveBot={botsCtrl.handleMoveBot}
+					onUndoMemory={botsCtrl.handleUndoMemory}
+					onCreateAutomation={botsCtrl.handleCreateAutomation}
+					onUpdateAutomation={botsCtrl.handleUpdateAutomation}
+					onDeleteAutomation={botsCtrl.handleDeleteAutomation}
+					onTriggerRun={botsCtrl.handleTriggerRun}
+					onStopRun={botsCtrl.handleStopRun}
+					onCreateWebhook={botsCtrl.handleCreateWebhook}
+					onUpdateWebhook={botsCtrl.handleUpdateWebhook}
+					onDeleteWebhook={botsCtrl.handleDeleteWebhook}
+					onRotateWebhook={botsCtrl.handleRotateWebhook}
+					onLoadDeliveries={botsCtrl.handleLoadDeliveries}
+					onResolveNeed={botsCtrl.handleResolveNeed}
+					onSpawnBotChat={botsCtrl.handleSpawnBotChat}
+					onAttachAgent={agentCtrl.attachAgentRef}
+					onDetachAgent={agentCtrl.detachAgentRef}
+					onLoadMoreEntries={async (targetNodeId, agentId, beforeEntryId) => {
+						await client?.loadAgentEntries(targetNodeId, agentId, beforeEntryId, 100);
+					}}
+					onReadEntry={async (targetNodeId, agentId, entryId) => (client ? client.readAgentEntry(targetNodeId, agentId, entryId) : "")}
+					onCommandAgent={async (targetNodeId, agentId, command) => {
+						await client?.commandAgent(targetNodeId, agentId, command);
+					}}
+					onPrewarmAgent={(targetNodeId, agentId) => {
+						void client?.prewarmAgent(targetNodeId, agentId);
+					}}
+					onRespondAgent={async (targetNodeId, agentId, requestId, response) => {
+						await client?.respondAgent(targetNodeId, agentId, requestId, response);
+					}}
+					onStopAgent={async (targetNodeId, agentId, signal) => {
+						await client?.stopAgent(targetNodeId, agentId, signal);
+					}}
+					onStopAgentTask={async (targetNodeId, agentId, target) => {
+						if (!client) throw new Error("Workspace is not connected.");
+						return client.stopAgentTask(targetNodeId, agentId, target);
+					}}
+					onChangeServiceTier={agentCtrl.handleChangeServiceTier}
+				/>
 			</div>
 		);
 	}

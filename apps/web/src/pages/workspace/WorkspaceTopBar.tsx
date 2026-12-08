@@ -39,6 +39,7 @@ export interface WorkspaceActivityRailProps {
 	darwinDesktop: boolean;
 	relayOn: boolean;
 	onlineSessions: number;
+	botNeeds?: number;
 	needs: number;
 	failed: number;
 	working: number;
@@ -50,6 +51,7 @@ export function WorkspaceActivityRail({
 	darwinDesktop,
 	relayOn,
 	onlineSessions,
+	botNeeds = 0,
 	needs,
 	failed,
 	working,
@@ -64,6 +66,7 @@ export function WorkspaceActivityRail({
 			darwinDesktop={darwinDesktop}
 			showChatrooms={relayOn}
 			onlineSessions={onlineSessions}
+			botNeeds={botNeeds}
 			socket={snapshot.status}
 			online={snapshot.nodes.filter((view) => view.info.online).length}
 			nodes={snapshot.nodes.length}
@@ -157,7 +160,9 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 				? "Active fleet"
 				: domain === "chatrooms"
 					? "Chatrooms"
-					: domain === "conversations"
+					: domain === "bots"
+						? "Bots"
+						: domain === "conversations"
 						? activeConversation
 							? agentLabel(activeConversation.agent)
 							: "Conversations"

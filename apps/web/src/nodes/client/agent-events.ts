@@ -14,7 +14,7 @@ import {
 	type TerminalInfo,
 } from "../contract";
 import { sharedFileListCache } from "../file-list-cache";
-import { agentLane, extractApprovalResolutionRequestId } from "../optimistic-ledger";
+import { extractApprovalResolutionRequestId } from "../optimistic-ledger";
 import { type LearnedSlashCommandsStore, sanitizeSlashCommands, slashCommandsEqual } from "../slash-commands";
 import type { AgentStreamStore } from "../stream-store";
 import {
@@ -700,7 +700,6 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 		case "extension_ui_request": {
 			const parsed = parsePendingRequests([event.request ?? event])[0];
 			if (parsed) {
-				entry.ledger.dropLane(agentLane(agentId, "selfdrive"));
 				updateRawAgent(entry, agentId, (item) => ({
 					...item,
 					runState: "waiting_approval",

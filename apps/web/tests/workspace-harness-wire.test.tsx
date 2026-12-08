@@ -115,7 +115,7 @@ describe("NodesClient GUI Harness 101 protocol wiring", () => {
 });
 
 describe("Wired AgentThreadView: header, worklog, and unified ComposerDock", () => {
-	it("renders decluttered header overflow menu, live-to-settled collapsible worklog, sticky model/thinking, selfdrive, context compact, and lazy @file + / autocomplete", async () => {
+	it("renders decluttered header overflow menu, live-to-settled collapsible worklog, sticky model/thinking, context compact, and lazy @file + / autocomplete", async () => {
 		const commands: AgentCommand[] = [];
 		const onConnectProvider = vi.fn();
 		const fakeFiles = {
@@ -132,7 +132,7 @@ describe("Wired AgentThreadView: header, worklog, and unified ComposerDock", () 
 			{ type: "message", id: "a-2", message: { role: "assistant", content: [{ type: "text", text: "Fixed the login validation check." }] } },
 		];
 		const availableCommands = [
-			{ name: "selfdrive", description: "Toggle autonomous mode", source: "extension" as const },
+			{ name: "herder", description: "Run Herder workflow", source: "extension" as const },
 			{ name: "review", description: "Review local diff", source: "skill" as const },
 		];
 		const viewOf = (runState: "running" | "idle", list: AgentAttachEntry[]) => (
@@ -144,7 +144,7 @@ describe("Wired AgentThreadView: header, worklog, and unified ComposerDock", () 
 				providers={SAMPLE_CATALOG}
 				files={fakeFiles}
 				onConnectProvider={onConnectProvider}
-				agent={makeAgent({ runState, contextUsage: { tokens: 162_000, contextWindow: 200_000, percent: 81 }, sessionModes: ["selfdrive"] })}
+				agent={makeAgent({ runState, contextUsage: { tokens: 162_000, contextWindow: 200_000, percent: 81 }, sessionModes: ["goal"] })}
 				thread={makeThread({ runState, entries: list, availableCommands })}
 				connected
 				onAttach={() => {}}
@@ -200,9 +200,8 @@ describe("Wired AgentThreadView: header, worklog, and unified ComposerDock", () 
 		await waitFor(() => expect(commands).toContainEqual({ type: "set_thinking_level", level: "high" }));
 		expect(loadModelPreferences().lastThinking).toBe("high");
 
-		fireEvent.click(q("[data-mode-pill]")!);
-		fireEvent.click(await waitForEl("[data-mode-option='interactive']"));
-		await waitFor(() => expect(commands).toContainEqual({ type: "orchestration", action: "set_selfdrive", enabled: false }));
+		expect(q("[data-mode-pill]")).toBeNull();
+		expect(q("[data-runtime-mode='goal']")?.textContent).toBe("Goal");
 
 		const contextMeter = q<HTMLButtonElement>("[data-context-usage-meter]")!;
 		expect(contextMeter.textContent).toContain("81%");
@@ -303,7 +302,7 @@ describe("Upgraded AgentSpawnDialog", () => {
 });
 
 describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers modal", () => {
-	it("opens zero-modal DraftThreadView, creates isolated worktree, spawns agent, sends /selfdrive then prompt, and refreshes models on provider login", async () => {
+	it("opens zero-modal DraftThreadView, creates isolated worktree, spawns agent, sends prompt, and refreshes models on provider login", async () => {
 		const newWorktreePath = `${HOME}/worktrees/repo-feat-auth`;
 		let catalogCalls = 0;
 		let openAiConfigured = false;
@@ -348,7 +347,7 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 					return true;
 				}
 				if (msg.type === "agent.attach") {
-					reply(node, msg.id, { entries: [], hasMoreBefore: false, resync: false, generation: 1, runState: "running", availableCommands: [{ name: "selfdrive", description: "Toggle selfdrive", source: "extension" }] });
+					reply(node, msg.id, { entries: [], hasMoreBefore: false, resync: false, generation: 1, runState: "running", availableCommands: [{ name: "herder", description: "Run Herder", source: "extension" }] });
 					return true;
 				}
 			},
@@ -373,8 +372,7 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		fireEvent.click(await waitForEl("[data-model-section='provider:openai'] [data-model-row='openai/gpt-5']"));
 		fireEvent.click(q("[data-draft-worktree-toggle]")!);
 		fireEvent.change(await waitForEl<HTMLInputElement>("[data-draft-branch-input]"), { target: { value: "feat/auth" } });
-		fireEvent.click(q("[data-mode-pill]")!);
-		fireEvent.click(await waitForEl("[data-mode-option='selfdrive']"));
+		expect(q("[data-mode-pill]")).toBeNull();
 		fireEvent.change(q<HTMLTextAreaElement>("[data-agent-composer]")!, { target: { value: "Implement OAuth callback" } });
 		fireEvent.click(q("[data-agent-send]")!);
 
@@ -388,7 +386,7 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 
 		await waitFor(() => {
 			const cmds = rpcCalls.filter((m): m is Extract<ClientMessage, { type: "agent.command" }> => m.type === "agent.command").map((m) => m.command);
-			expect(cmds).toEqual([{ type: "prompt", message: "/selfdrive" }, { type: "prompt", message: "Implement OAuth callback" }]);
+			expect(cmds).toEqual([{ type: "prompt", message: "Implement OAuth callback" }]);
 		});
 
 		const createIdx = rpcCalls.findIndex((m) => m.type === "worktree.create");

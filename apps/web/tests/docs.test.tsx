@@ -26,15 +26,15 @@ describe("public documentation", () => {
 		const view = openDocs();
 		expect([Boolean(await findH1("Reference")), document.title, screen.getByRole("table").textContent?.includes("/herder"), fetch.mock.calls.length]).toEqual([true, "Reference · Pi extensions", true, 0]);
 		fireEvent.click(screen.getByRole("button", { name: "Delegation" }));
-		expect(["/herder", "/swarm", "/agents", "/selfdrive"].every((cmd) => screen.getByRole("table").textContent?.includes(cmd))).toBe(true);
+		expect(["/herder", "/swarm", "/agents", "/council"].every((cmd) => screen.getByRole("table").textContent?.includes(cmd))).toBe(true);
 		view.unmount();
 		expect(document.title).toBe("pika");
 	});
 	it("renders canonical articles and follows relative links under a deployment basename", async () => {
-		openDocs("/pika/docs/extensions/selfdrive", "/pika");
-		expect(await findH1("Selfdrive")).toBeTruthy();
-		expect([mainLink("Orchestration").getAttribute("href"), mainLink("View source on GitHub").getAttribute("href")]).toEqual(["/pika/docs/extensions/orchestration", "https://github.com/minhuw/pi-extensions/blob/master/packages/agent-modules/selfdrive/README.md"]);
-		for (const h of docsData.pages.find((p) => p.slug === "extensions/selfdrive")!.headings) expect(document.getElementById(h.id)?.textContent).toBe(h.title);
+		openDocs("/pika/docs/guides/delegation", "/pika");
+		expect(await findH1("Delegation")).toBeTruthy();
+		expect([mainLink("Orchestration").getAttribute("href"), mainLink("View source on GitHub").getAttribute("href")]).toEqual(["/pika/docs/extensions/orchestration", "https://github.com/minhuw/pi-extensions/blob/master/docs/guides/delegation.md"]);
+		for (const h of docsData.pages.find((p) => p.slug === "guides/delegation")!.headings) expect(document.getElementById(h.id)?.textContent).toBe(h.title);
 		fireEvent.click(mainLink("Orchestration"));
 		expect(await findH1("Orchestration")).toBeTruthy();
 	});
@@ -78,15 +78,15 @@ describe("public documentation", () => {
 	});
 	it("preserves fenced code text when rendering Markdown examples", async () => {
 		const writeText = mockClipboard();
-		openDocs("/docs/extensions/selfdrive");
-		await findH1("Selfdrive");
+		openDocs("/docs/extensions/bot");
+		await findH1("Bot");
 		fireEvent.click(screen.getAllByRole("button", { name: "Copy code" })[0]);
 		await waitFor(() => expect(writeText).toHaveBeenCalled());
 		expect(writeText.mock.calls[0][0]).toBe([
-			"/selfdrive [on] [focus]   turn self-driving mode on, optionally with a focus",
-			"/selfdrive off            turn it off and show the report",
-			"/selfdrive status         on or off, since when, driver starts, tasks, and whether it is working, waiting, or done",
-			"/selfdrive report         the report so far",
+			"pnpm --filter @pika/agent-modules run test:bot",
+			"pnpm run test:gates",
+			"pnpm --filter @pika/agent-modules typecheck",
+			"pnpm run lint",
 		].join("\n"));
 	});
 	it("exposes the directory as a disclosure and retains theme preference", async () => {

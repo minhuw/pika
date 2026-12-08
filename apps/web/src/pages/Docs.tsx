@@ -18,14 +18,13 @@ const homeHeadings: DocHeading[] = [
 	{ id: "extensions", title: "Extensions", depth: 2 },
 ];
 const noHeadings: DocHeading[] = [];
-const featured = ["/commit", "/review", "/herder", "/selfdrive", "/goal", "/swarm"];
+const featured = ["/commit", "/review", "/herder", "/goal", "/swarm", "/recap"];
 const featuredDescriptions: Record<string, string> = {
 	"/commit": "Commit changes as self-contained patches",
 	"/review": "Find bugs without changing code",
 	"/simplify": "Remove dead code and simplify complex paths",
 	"/verify": "Run build and test checks before finishing",
 	"/herder": "Run a task in isolated worktrees",
-	"/selfdrive": "Keep working unattended through background subagents and Herder proposals",
 	"/goal": "Work toward an objective in the current session",
 	"/swarm": "Coordinate background subagents with a shared board",
 	"/recap": "Summarize session progress and next steps",
@@ -35,7 +34,7 @@ type CommandCategory = "featured" | "quality" | "delegation" | "automation" | "r
 const commandCategories: { id: CommandCategory; label: string; match: (cmd: DocCommand) => boolean }[] = [
 	{ id: "featured", label: "Essential", match: (cmd) => featured.includes(cmd.command) },
 	{ id: "quality", label: "Quality & Git", match: (cmd) => ["commit", "quality", "agents-md"].includes(cmd.extension) },
-	{ id: "delegation", label: "Delegation", match: (cmd) => ["orchestration", "selfdrive"].includes(cmd.extension) },
+	{ id: "delegation", label: "Delegation", match: (cmd) => ["orchestration", "bot"].includes(cmd.extension) },
 	{ id: "automation", label: "Browser & System", match: (cmd) => ["agent-browser", "agent-desktop", "processes", "scratch", "fff"].includes(cmd.extension) },
 	{ id: "runtime", label: "Runtime & Pika", match: (cmd) => ["goal", "molt", "language", "spokesman", "recap", "continue-session", "pika", "magpie-provider"].includes(cmd.extension) },
 	{ id: "writing", label: "Writing", match: (cmd) => cmd.extension === "writer" },

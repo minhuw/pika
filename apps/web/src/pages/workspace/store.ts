@@ -281,14 +281,13 @@ export function buildFastSpawnFields(
 	enabled: boolean,
 	nonce: string,
 	message: string,
-	options?: { images?: AgentImage[]; selfdrive?: boolean },
+	options?: { images?: AgentImage[] },
 ) {
 	if (!enabled) return {};
 	return {
 		clientNonce: nonce,
 		autoAttach: true,
 		deferHydration: true,
-		...(options?.selfdrive ? { selfdrive: true } : {}),
 		initialPrompt: {
 			message,
 			...(options?.images && options.images.length > 0 ? { images: options.images } : {}),
@@ -304,7 +303,6 @@ export async function runPostSpawnBootstrap(
 	options: {
 		message: string;
 		images?: AgentImage[];
-		selfdrive?: boolean;
 		initialPromptId: string | undefined;
 		attach: boolean;
 		onError?: (error: unknown) => void;
@@ -316,14 +314,6 @@ export async function runPostSpawnBootstrap(
 			await client.attachAgent(node, agentId).catch(() => {});
 		}
 		if (!spawnRes.promptAccepted) {
-			if (options.selfdrive) {
-				await client.commandAgent(
-					node,
-					agentId,
-					{ type: "prompt", message: "/selfdrive" },
-					{ skipOptimistic: true, bypassBootstrapQueue: true },
-				);
-			}
 			await client.commandAgent(
 				node,
 				agentId,

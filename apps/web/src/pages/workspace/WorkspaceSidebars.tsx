@@ -14,6 +14,7 @@ import { ChangesPanel, Explorer, type useChanges } from "../../nodes/FilePanel";
 import { LAYOUT_BOUNDS } from "../../nodes/layout";
 import { Splitter } from "../../nodes/Splitter";
 import { AgentRail, type RailAgent, type useInbox } from "../../nodes/workspace/AgentRail";
+import { BotsSidebar } from "../../nodes/workspace/BotsView";
 import { BrowserModeSidebar } from "../../nodes/workspace/BrowserModeSidebar";
 import { ConversationsSidebar } from "../../nodes/workspace/ConversationsView";
 import { DesktopModeSidebar, type DesktopSidebarNode } from "../../nodes/workspace/DesktopModeSidebar";
@@ -21,6 +22,7 @@ import { activeTab, type FileTab as FileTabSpec, type Workspace } from "../../no
 import type { RailNode } from "../../nodes/workspace/places";
 import { enrolCommand, errorMessage } from "./store";
 import type { useAgentWorkspaceActions, useServerWorkspaces } from "./useAgentWorkspaceActions";
+import type { BotsWorkspaceController } from "./useBotsWorkspace";
 import { DEFAULT_DESKTOP_DISPLAYS, type useSurfaceModes } from "./useSurfaceModes";
 import type { useTerminalPaneActions } from "./useTerminalPaneActions";
 import { useWorkspaceShell, useWorkspaceShellState } from "./WorkspaceContext";
@@ -50,6 +52,8 @@ export interface WorkspaceSidebarProps {
 	surfaces: ReturnType<typeof useSurfaceModes>;
 	terminalCtrl: ReturnType<typeof useTerminalPaneActions>;
 	serverWorkspaces: ReturnType<typeof useServerWorkspaces>;
+	botsCtrl: BotsWorkspaceController;
+	botsFeatureEnabled: boolean;
 	onSelectPikaSection: (section: PikaArchiveSection) => void;
 	onRoot: (next: string) => void;
 	onOpenChange: (change: Change) => void;
@@ -87,13 +91,15 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 						? "Pika Archive"
 						: domain === "conversations"
 							? "Conversations"
-							: isCodeSidebar
-								? "Files"
-								: isBrowserSidebar
-									? "Browser"
-									: isDesktopSidebar
-										? "Displays"
-										: "Agents"
+							: domain === "bots"
+								? "Bots"
+								: isCodeSidebar
+									? "Files"
+									: isBrowserSidebar
+										? "Browser"
+										: isDesktopSidebar
+											? "Displays"
+											: "Agents"
 				}
 				data-agent-list={isAgentSidebar ? "" : undefined}
 				data-file-panel={isCodeSidebar ? "" : undefined}
@@ -120,6 +126,19 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 						onTogglePin={props.agentCtrl.toggleConversationPin}
 						onArchive={props.agentCtrl.archiveConversation}
 						onDelete={props.agentCtrl.deleteConversation}
+						onCollapse={collapseSidebar}
+						commands={shell.commands}
+					/>
+				) : domain === "bots" ? (
+					<BotsSidebar
+						bots={props.botsCtrl.bots}
+						nodes={props.snapshot.nodes}
+						{...(props.botsCtrl.selectedBotId ? { selectedBotId: props.botsCtrl.selectedBotId } : {})}
+						botsFeatureEnabled={props.botsFeatureEnabled}
+						loading={props.botsCtrl.loadingList}
+						darwinDesktop={props.darwinDesktop}
+						onSelectBot={props.botsCtrl.setSelectedBotId}
+						onCreateBot={props.botsCtrl.handleCreateBot}
 						onCollapse={collapseSidebar}
 						commands={shell.commands}
 					/>

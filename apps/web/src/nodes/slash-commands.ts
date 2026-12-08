@@ -142,11 +142,6 @@ const AGENT_ONLY_EXTENSIONS: readonly AgentSlashCommand[] = [
 		source: "extension",
 	},
 	{
-		name: "selfdrive",
-		description: "Self-driving mode, work on likely-wanted proposals while you are away: /selfdrive [on] [focus] | off | status | report",
-		source: "extension",
-	},
-	{
 		name: "swarm",
 		description: "Toggle swarm mode, background agents so the session keeps answering",
 		source: "extension",

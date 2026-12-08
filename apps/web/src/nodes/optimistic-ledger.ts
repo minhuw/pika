@@ -66,7 +66,6 @@ export type OptimisticPatch =
 	| { readonly kind: "name"; readonly name: string | null }
 	| { readonly kind: "workspaceId"; readonly workspaceId: string | null }
 	| { readonly kind: "conversationTool"; readonly tool: keyof ConversationTools; readonly enabled: boolean }
-	| { readonly kind: "selfdrive"; readonly enabled: boolean }
 	| { readonly kind: "compact"; readonly compacting: true }
 	| { readonly kind: "abort"; readonly aborting: true }
 	| { readonly kind: "stopTask"; readonly targetKey: string }
@@ -151,29 +150,6 @@ export function stopTaskTargetKey(target: StopTaskTarget): string {
 		case "worker":
 			return `worker:${target.workerId}`;
 	}
-}
-
-export function hasSelfdriveMode(agent: Pick<AgentInfo, "sessionModes"> | undefined): boolean {
-	if (!agent?.sessionModes) return false;
-	return agent.sessionModes.some((mode) => mode.trim().toLowerCase() === "selfdrive");
-}
-
-/**
- * Detects whether a slash prompt toggles or sets selfdrive mode.
- * Returns `true`/`false` for `/selfdrive`, `/selfdrive on [...]`, `/selfdrive off`,
- * and `undefined` for informational subcommands (`/selfdrive status`, `/selfdrive report`) or other prompts.
- */
-export function parseSelfdrivePromptIntent(message: string, currentSelfdrive: boolean): boolean | undefined {
-	const trimmed = message.trim();
-	if (!/^\/selfdrive(?:\s|$)/i.test(trimmed)) return undefined;
-	const rest = trimmed.slice("/selfdrive".length).trim();
-	if (!rest) return !currentSelfdrive;
-	const firstToken = rest.split(/\s+/, 1)[0]?.toLowerCase() ?? "";
-	if (firstToken === "on") return true;
-	if (firstToken === "off") return false;
-	if (firstToken === "status" || firstToken === "report") return undefined;
-	// `/selfdrive <focus>` enables selfdrive mode with a focus directive.
-	return true;
 }
 
 /**
@@ -579,14 +555,6 @@ export function projectAgent(
 				const target = ensureNext();
 				const base = target.conversationTools ?? raw.conversationTools ?? DEFAULT_CONVERSATION_TOOLS;
 				target.conversationTools = { ...base, [patch.tool]: patch.enabled };
-				break;
-			}
-			case "selfdrive": {
-				const target = ensureNext();
-				const current = (target.sessionModes ?? raw.sessionModes ?? [])
-					.map((mode) => mode.trim())
-					.filter((mode) => mode.length > 0 && mode.toLowerCase() !== "selfdrive");
-				target.sessionModes = patch.enabled ? ["selfdrive", ...current.filter((m) => m.toLowerCase() !== "interactive")] : current;
 				break;
 			}
 			case "respond": {

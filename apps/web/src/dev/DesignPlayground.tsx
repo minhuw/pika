@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cx } from "../components/ui";
 import { PortalContainer } from "../components/ui-shadcn/portal";
+import type {
+	BotWebhookSecretResponse,
+	CreateBotAutomationRequest,
+	CreateBotRequest,
+	CreateBotWebhookRequest,
+	UpdateBotAutomationRequest,
+	UpdateBotRequest,
+	UpdateBotWebhookRequest,
+} from "../lib/api";
 import { applyThemePreference, type Theme } from "../lib/theme";
 import { ActivityRail } from "../nodes/chrome/ActivityRail";
 import { WorkspaceTopStrip } from "../nodes/chrome/Chrome";
@@ -14,6 +23,13 @@ import type {
 	AgentInfo,
 	AgentStopTaskResult,
 	AgentThinkingLevel,
+	BotAutomation,
+	BotNeedResolutionStatus,
+	BotRecord,
+	BotRunRecord,
+	BotRunTriggerKind,
+	BotWebhookDeliveryRecord,
+	BotWebhookRecord,
 	Checkout,
 	OrchestrationStateSnapshot,
 	PendingAgentUIRequest,
@@ -23,6 +39,7 @@ import type {
 } from "../nodes/contract";
 import { AgentRail, type RailAgent, useInbox } from "../nodes/workspace/AgentRail";
 import { AgentThreadView } from "../nodes/workspace/AgentThreadView";
+import { type BotDetailData, BotsCanvas, BotsSidebar, type BotWorkspaceTab } from "../nodes/workspace/BotsView";
 import type { FloatingHighlightsChangedFile } from "../nodes/workspace/FloatingHighlightsCard";
 import { MODEL_CATALOG_STORAGE_KEY, SEED_MODEL_CATALOG } from "../nodes/workspace/hud/modelCatalogClient";
 import type { AgentChatroomSummary, AgentTelemetrySnapshot } from "../nodes/workspace/hud/types";
@@ -31,6 +48,7 @@ import type { HarnessModelProvider } from "../nodes/workspace/modelPreferences";
 import { parseOrchestrationView } from "../nodes/workspace/orchestration";
 import { placeKey, railNode } from "../nodes/workspace/places";
 import { AgentStatusBadge } from "../nodes/workspace/status";
+import { buildDesignBotsFixture } from "./designBotsFixtures";
 
 type StudioPreset = "messy" | "empty" | "dense";
 type StudioState = "idle" | "model-unmatched" | "model-benchmark" | "telemetry" | "inspector";
@@ -47,6 +65,19 @@ const STATES: readonly { id: StudioState; label: string }[] = [
 	{ id: "model-benchmark", label: "Model (Benchmarks)" },
 	{ id: "telemetry", label: "Telemetry" },
 	{ id: "inspector", label: "Inspector" },
+];
+
+const STUDIO_DOMAINS: readonly { id: ShellDomain; label: string }[] = [
+	{ id: "agents", label: "Agents" },
+	{ id: "bots", label: "Bots" },
+	{ id: "fleet", label: "Fleet" },
+];
+
+const BOT_TABS: readonly { id: BotWorkspaceTab; label: string }[] = [
+	{ id: "chat", label: "Chat" },
+	{ id: "overview", label: "Overview" },
+	{ id: "automations", label: "Automations" },
+	{ id: "identity", label: "Identity" },
 ];
 
 const BASE_TIME = 1_796_649_300_000;
@@ -418,7 +449,6 @@ function buildScenario(preset: StudioPreset): PresetScenario {
 			model: "claude-sonnet-5-5",
 			thinking: "medium",
 			serviceTier: "standard",
-			sessionModes: ["interactive"],
 		});
 		return makeScenario(checkout, agent, makeThread(agent), {
 			placeLabel: "main",
@@ -444,7 +474,7 @@ function buildScenario(preset: StudioPreset): PresetScenario {
 			serviceTier: "fast",
 			contextUsage: { tokens: 343_000, contextWindow: 1_000_000, percent: 34 },
 			telemetry: DENSE_TELEMETRY,
-			sessionModes: ["interactive", "swarm"],
+			sessionModes: ["swarm"],
 			activeDescendants: 2,
 		});
 		const sibling = makeAgent(checkout, "dense-2", "visual-regression-audit", {
@@ -645,7 +675,6 @@ function buildScenario(preset: StudioPreset): PresetScenario {
 		serviceTier: "standard",
 		contextUsage: { tokens: 20_400, contextWindow: 500_000, percent: 4 },
 		telemetry: MESSY_TELEMETRY,
-		sessionModes: ["interactive"],
 	});
 	const sibling = makeAgent(checkout, "carrel-2", "upstream-1.149-rebase", {
 		createdAt: BASE_TIME - 3_600_000,
@@ -712,6 +741,9 @@ export function DesignPlayground() {
 			preset: parseOption(params.get("preset"), PRESETS, "messy"),
 			theme: (params.get("theme") === "dark" ? "dark" : "light") as Theme,
 			state: parseOption(params.get("state"), STATES, "idle"),
+			domain: parseOption(params.get("domain"), STUDIO_DOMAINS, "agents"),
+			botTab: parseOption(params.get("botTab"), BOT_TABS, "overview"),
+			botId: params.get("bot") ?? undefined,
 			showControls: params.get("controls") !== "0",
 		};
 	}, []);
@@ -719,7 +751,16 @@ export function DesignPlayground() {
 	const [preset, setPreset] = useState<StudioPreset>(initialParams.preset);
 	const [theme, setTheme] = useState<Theme>(initialParams.theme);
 	const [studioState, setStudioState] = useState<StudioState>(initialParams.state);
-	const [domain, setDomain] = useState<ShellDomain>("agents");
+	const [domain, setDomain] = useState<ShellDomain>(initialParams.domain);
+	const [botTab, setBotTab] = useState<BotWorkspaceTab>(initialParams.botTab);
+	const initialBotsFixture = useMemo(() => buildDesignBotsFixture(STUDIO_HOME), []);
+	const [botDetails, setBotDetails] = useState<Record<string, BotDetailData>>(() => initialBotsFixture.details);
+	const [selectedBotId, setSelectedBotId] = useState<string | undefined>(() =>
+		initialParams.botId && initialBotsFixture.details[initialParams.botId] ? initialParams.botId : "bot_release_shepherd",
+	);
+	const [botDeliveries, setBotDeliveries] = useState<Map<string, BotWebhookDeliveryRecord[]>>(
+		() => new Map(Object.entries(initialBotsFixture.deliveriesByWebhook)),
+	);
 	const [settingsSection, setSettingsSection] = useState<ClientSettingsSection | null>(null);
 	const [majorMode, setMajorMode] = useState<MajorMode>("agent");
 	const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -747,8 +788,12 @@ export function DesignPlayground() {
 		url.searchParams.set("preset", preset);
 		url.searchParams.set("theme", theme);
 		url.searchParams.set("state", studioState);
+		if (domain !== "agents") url.searchParams.set("domain", domain);
+		else url.searchParams.delete("domain");
+		if (domain === "bots") url.searchParams.set("botTab", botTab);
+		else url.searchParams.delete("botTab");
 		window.history.replaceState(null, "", `${url.pathname}?${url.searchParams.toString()}`);
-	}, [preset, studioState, theme]);
+	}, [botTab, domain, preset, studioState, theme]);
 
 	const scenario = useMemo(() => buildScenario(preset), [preset]);
 	const forceUnmatched = studioState === "model-unmatched" && preset !== "messy";
@@ -772,11 +817,9 @@ export function DesignPlayground() {
 	);
 
 	const [pendingRequests, setPendingRequests] = useState<PendingAgentUIRequest[]>(scenario.agent.pendingRequests);
-	const [selfdriveOverride, setSelfdriveOverride] = useState<boolean | undefined>(undefined);
 	const [orchOverride, setOrchOverride] = useState<OrchestrationStateSnapshot | undefined>(undefined);
 	useEffect(() => {
 		setPendingRequests(scenario.agent.pendingRequests);
-		setSelfdriveOverride(undefined);
 		setOrchOverride(undefined);
 	}, [scenario.agent.pendingRequests, scenario.thread.orchestrationState]);
 
@@ -784,16 +827,12 @@ export function DesignPlayground() {
 
 	const agentWithRequests = useMemo<AgentInfo>(() => {
 		let nextModes = [...(activeAgent.sessionModes ?? [])];
-		if (selfdriveOverride !== undefined) {
-			nextModes = nextModes.filter((m) => m !== "selfdrive" && m !== "interactive");
-			nextModes.unshift(selfdriveOverride ? "selfdrive" : "interactive");
-		}
 		if (effectiveOrchState !== undefined) {
 			nextModes = nextModes.filter((m) => m !== "swarm");
 			if (effectiveOrchState.swarmActive) nextModes.push("swarm");
 		}
 		return { ...activeAgent, sessionModes: nextModes, pendingRequests };
-	}, [activeAgent, effectiveOrchState, pendingRequests, selfdriveOverride]);
+	}, [activeAgent, effectiveOrchState, pendingRequests]);
 
 	const effectiveThread = useMemo<AgentThreadState>(
 		() =>
@@ -819,9 +858,9 @@ export function DesignPlayground() {
 	useEffect(() => {
 		setHighlightsOpen(studioState === "inspector");
 		setReadyState(null);
-		const markReady = () => setReadyState(`${preset}:${theme}:${studioState}`);
+		const markReady = () => setReadyState(`${domain}:${botTab}:${preset}:${theme}:${studioState}`);
 
-		if (studioState === "idle" || studioState === "inspector") {
+		if (domain !== "agents" || studioState === "idle" || studioState === "inspector") {
 			const raf = requestAnimationFrame(markReady);
 			return () => cancelAnimationFrame(raf);
 		}
@@ -864,7 +903,7 @@ export function DesignPlayground() {
 			cancelAnimationFrame(raf);
 			if (timer !== null) clearTimeout(timer);
 		};
-	}, [preset, studioState, theme]);
+	}, [botTab, domain, preset, studioState, theme]);
 
 	const place = useMemo(() => placeKey(scenario.checkout.id, scenario.checkout.path), [scenario.checkout.id, scenario.checkout.path]);
 	const builtRailNode = useMemo(
@@ -878,18 +917,334 @@ export function DesignPlayground() {
 				info: { id: scenario.nodeId, name: scenario.nodeName, online: true },
 				link: {
 					kind: "ready",
-					home: scenario.home,
-					capabilities: ["agent", "agent.atomic_config", "conversation"],
+					welcome: {
+						home: scenario.home,
+						role: "admin",
+						capabilities: ["agent", "agent.atomic_config", "conversation", "bot"],
+					},
 				} as unknown as NodeView["link"],
 				terminals: [],
 				listed: true,
-				agents: [agentWithRequests, ...scenario.siblingAgents],
+				agents: [agentWithRequests, ...scenario.siblingAgents, ...initialBotsFixture.botAgents],
 				agentsListed: true,
+				agentThreads: initialBotsFixture.botThreads,
 				checkouts: [scenario.checkout],
 				epoch: 1,
 			},
+			{
+				info: { id: "gpu-dev", name: "gpu-dev-01", host: "10.0.14.8", online: false },
+				link: { kind: "idle" },
+				terminals: [],
+				listed: false,
+				agents: [],
+				agentsListed: false,
+				checkouts: [],
+				epoch: 1,
+			},
 		],
-		[agentWithRequests, scenario.checkout, scenario.home, scenario.nodeId, scenario.nodeName, scenario.siblingAgents],
+		[
+			agentWithRequests,
+			initialBotsFixture.botAgents,
+			initialBotsFixture.botThreads,
+			scenario.checkout,
+			scenario.home,
+			scenario.nodeId,
+			scenario.nodeName,
+			scenario.siblingAgents,
+		],
+	);
+
+	const botsList = useMemo<BotRecord[]>(
+		() =>
+			Object.values(botDetails).map((entry) => ({
+				...entry.bot,
+				openNeedsCount: entry.needs.filter((n) => n.status === "open").length,
+			})),
+		[botDetails],
+	);
+	const totalDemoBotNeeds = useMemo(() => botsList.reduce((sum, item) => sum + (item.openNeedsCount ?? 0), 0), [botsList]);
+	const activeBotDetail: BotDetailData | null = selectedBotId ? (botDetails[selectedBotId] ?? null) : null;
+	const botProvidersByNode = useMemo(
+		() => new Map<string, readonly HarnessModelProvider[]>([[scenario.nodeId, FRONTIER_PROVIDERS]]),
+		[scenario.nodeId],
+	);
+
+	const handleDemoCreateBot = useCallback(async (input: CreateBotRequest) => {
+		const id = `bot_${Date.now()}`;
+		const nowIso = new Date().toISOString();
+		const bot: BotRecord = {
+			id,
+			slug: input.slug ?? input.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""),
+			name: input.name,
+			...(input.description ? { description: input.description } : {}),
+			hostNodeId: input.hostNodeId ?? null,
+			hostGeneration: 1,
+			soulMd: input.soulMd ?? `# ${input.name}\n\n${input.description ?? "Autonomous assistant."}`,
+			memoryMd: input.memoryMd ?? "",
+			hasUndo: false,
+			permissionMode: input.permissionMode ?? "propose-only",
+			enabled: input.enabled ?? true,
+			revision: 1,
+			createdAt: nowIso,
+			updatedAt: nowIso,
+			openNeedsCount: 0,
+		};
+		setBotDetails((prev) => ({ ...prev, [id]: { bot, automations: [], webhooks: [], runs: [], needs: [] } }));
+		setSelectedBotId(id);
+	}, []);
+
+	const handleDemoUpdateBot = useCallback(async (botId: string, input: UpdateBotRequest) => {
+		setBotDetails((prev) => {
+			const cur = prev[botId];
+			if (!cur) return prev;
+			const memoryChanged = input.memoryMd !== undefined && input.memoryMd !== cur.bot.memoryMd;
+			return {
+				...prev,
+				[botId]: {
+					...cur,
+					bot: {
+						...cur.bot,
+						...input,
+						hasUndo: memoryChanged ? true : cur.bot.hasUndo,
+						revision: cur.bot.revision + 1,
+						updatedAt: new Date().toISOString(),
+					},
+				},
+			};
+		});
+	}, []);
+
+	const handleDemoDeleteBot = useCallback(async (botId: string) => {
+		setBotDetails((prev) => {
+			const next = { ...prev };
+			delete next[botId];
+			const remaining = Object.keys(next);
+			setSelectedBotId((cur) => (cur === botId ? remaining[0] : cur));
+			return next;
+		});
+	}, []);
+
+	const handleDemoMoveBot = useCallback(async (botId: string, hostNodeId: string | null) => {
+		setBotDetails((prev) => {
+			const cur = prev[botId];
+			if (!cur) return prev;
+			return {
+				...prev,
+				[botId]: {
+					...cur,
+					bot: {
+						...cur.bot,
+						previousHostNodeId: cur.bot.hostNodeId ?? null,
+						hostNodeId,
+						hostGeneration: cur.bot.hostGeneration + 1,
+						hostMovedAt: new Date().toISOString(),
+						updatedAt: new Date().toISOString(),
+					},
+				},
+			};
+		});
+	}, []);
+
+	const handleDemoUndoMemory = useCallback(async (botId: string) => {
+		setBotDetails((prev) => {
+			const cur = prev[botId];
+			if (!cur) return prev;
+			return {
+				...prev,
+				[botId]: {
+					...cur,
+					bot: { ...cur.bot, hasUndo: false, updatedAt: new Date().toISOString() },
+				},
+			};
+		});
+	}, []);
+
+	const handleDemoCreateAutomation = useCallback(async (botId: string, input: CreateBotAutomationRequest) => {
+		const nowIso = new Date().toISOString();
+		const auto: BotAutomation = {
+			id: `auto_${Date.now()}`,
+			botId,
+			name: input.name,
+			prompt: input.prompt,
+			triggerKind: input.triggerKind,
+			...(input.scheduleSpec ? { scheduleSpec: input.scheduleSpec } : {}),
+			...(input.timezone ? { timezone: input.timezone } : {}),
+			permissionMode: input.permissionMode ?? null,
+			enabled: input.enabled ?? true,
+			...(input.maxTurns ? { maxTurns: input.maxTurns } : {}),
+			createdAt: nowIso,
+			updatedAt: nowIso,
+		};
+		setBotDetails((prev) => {
+			const cur = prev[botId];
+			if (!cur) return prev;
+			return { ...prev, [botId]: { ...cur, automations: [auto, ...cur.automations] } };
+		});
+	}, []);
+
+	const handleDemoUpdateAutomation = useCallback(async (botId: string, autoId: string, input: UpdateBotAutomationRequest) => {
+		setBotDetails((prev) => {
+			const cur = prev[botId];
+			if (!cur) return prev;
+			return {
+				...prev,
+				[botId]: {
+					...cur,
+					automations: cur.automations.map((a) => (a.id === autoId ? { ...a, ...input, updatedAt: new Date().toISOString() } : a)),
+				},
+			};
+		});
+	}, []);
+
+	const handleDemoDeleteAutomation = useCallback(async (botId: string, autoId: string) => {
+		setBotDetails((prev) => {
+			const cur = prev[botId];
+			if (!cur) return prev;
+			return { ...prev, [botId]: { ...cur, automations: cur.automations.filter((a) => a.id !== autoId) } };
+		});
+	}, []);
+
+	const handleDemoTriggerRun = useCallback(
+		async (botId: string, input: { automationId?: string; triggerKind?: BotRunTriggerKind; prompt?: string }) => {
+			const nowIso = new Date().toISOString();
+			setBotDetails((prev) => {
+				const cur = prev[botId];
+				if (!cur) return prev;
+				const run: BotRunRecord = {
+					id: `run_${Date.now()}`,
+					botId,
+					automationId: input.automationId ?? null,
+					hostNodeId: cur.bot.hostNodeId ?? null,
+					triggerKind: input.triggerKind ?? "cron",
+					permissionMode: cur.bot.permissionMode,
+					status: "running",
+					summary: "Manual run started from Design Studio…",
+					startedAt: nowIso,
+					finishedAt: null,
+				};
+				return { ...prev, [botId]: { ...cur, runs: [run, ...cur.runs] } };
+			});
+		},
+		[],
+	);
+
+	const handleDemoStopRun = useCallback(async (botId: string, runId: string) => {
+		setBotDetails((prev) => {
+			const cur = prev[botId];
+			if (!cur) return prev;
+			return {
+				...prev,
+				[botId]: {
+					...cur,
+					runs: cur.runs.map((r) => (r.id === runId ? { ...r, status: "stopped", finishedAt: new Date().toISOString() } : r)),
+				},
+			};
+		});
+	}, []);
+
+	const handleDemoCreateWebhook = useCallback(async (botId: string, input: CreateBotWebhookRequest): Promise<BotWebhookSecretResponse> => {
+		const id = `wh_${Date.now()}`;
+		const nowIso = new Date().toISOString();
+		const secret = `whsec_demo_${Math.random().toString(16).slice(2, 18)}`;
+		const webhook: BotWebhookRecord = {
+			id,
+			botId,
+			name: input.name,
+			provider: input.provider ?? "generic",
+			secretPreview: `whsec_••••${secret.slice(-4)}`,
+			ingestUrl: `https://pika.example.com/api/webhooks/v1/${id}`,
+			...(input.eventFilter ? { eventFilter: input.eventFilter } : {}),
+			enabled: input.enabled ?? true,
+			createdAt: nowIso,
+			updatedAt: nowIso,
+		};
+		setBotDetails((prev) => {
+			const cur = prev[botId];
+			if (!cur) return prev;
+			return { ...prev, [botId]: { ...cur, webhooks: [webhook, ...cur.webhooks] } };
+		});
+		return { webhook, secret };
+	}, []);
+
+	const handleDemoUpdateWebhook = useCallback(async (botId: string, hookId: string, input: UpdateBotWebhookRequest) => {
+		setBotDetails((prev) => {
+			const cur = prev[botId];
+			if (!cur) return prev;
+			return {
+				...prev,
+				[botId]: {
+					...cur,
+					webhooks: cur.webhooks.map((w) => (w.id === hookId ? { ...w, ...input, updatedAt: new Date().toISOString() } : w)),
+				},
+			};
+		});
+	}, []);
+
+	const handleDemoDeleteWebhook = useCallback(async (botId: string, hookId: string) => {
+		setBotDetails((prev) => {
+			const cur = prev[botId];
+			if (!cur) return prev;
+			return { ...prev, [botId]: { ...cur, webhooks: cur.webhooks.filter((w) => w.id !== hookId) } };
+		});
+	}, []);
+
+	const handleDemoRotateWebhook = useCallback(async (botId: string, hookId: string): Promise<BotWebhookSecretResponse> => {
+		const secret = `whsec_rot_${Math.random().toString(16).slice(2, 18)}`;
+		let updatedWebhook: BotWebhookRecord | undefined;
+		setBotDetails((prev) => {
+			const cur = prev[botId];
+			if (!cur) return prev;
+			return {
+				...prev,
+				[botId]: {
+					...cur,
+					webhooks: cur.webhooks.map((w) => {
+						if (w.id !== hookId) return w;
+						updatedWebhook = { ...w, secretPreview: `whsec_••••${secret.slice(-4)}`, updatedAt: new Date().toISOString() };
+						return updatedWebhook;
+					}),
+				},
+			};
+		});
+		const fallback: BotWebhookRecord = updatedWebhook ?? {
+			id: hookId,
+			botId,
+			name: "Webhook",
+			provider: "generic",
+			secretPreview: `whsec_••••${secret.slice(-4)}`,
+			enabled: true,
+			createdAt: new Date().toISOString(),
+			updatedAt: new Date().toISOString(),
+		};
+		return { webhook: fallback, secret };
+	}, []);
+
+	const handleDemoLoadDeliveries = useCallback(
+		async (_botId: string, hookId: string): Promise<readonly BotWebhookDeliveryRecord[]> => {
+			const existing = botDeliveries.get(hookId) ?? [];
+			setBotDeliveries((prev) => new Map(prev).set(hookId, existing));
+			return existing;
+		},
+		[botDeliveries],
+	);
+
+	const handleDemoResolveNeed = useCallback(
+		async (botId: string, needId: string, status: BotNeedResolutionStatus, resolution?: string) => {
+			setBotDetails((prev) => {
+				const cur = prev[botId];
+				if (!cur) return prev;
+				return {
+					...prev,
+					[botId]: {
+						...cur,
+						needs: cur.needs.map((n) =>
+							n.id === needId ? { ...n, status, resolution: resolution ?? null, resolvedAt: new Date().toISOString() } : n,
+						),
+					},
+				};
+			});
+		},
+		[],
 	);
 
 	const railAgentsList = useMemo<RailAgent[]>(() => {
@@ -942,9 +1297,7 @@ export function DesignPlayground() {
 			} else if (command.type === "set_service_tier") {
 				setModelOverride((prev) => ({ ...prev, serviceTier: command.serviceTier }));
 			} else if (command.type === "orchestration") {
-				if (command.action === "set_selfdrive") {
-					setSelfdriveOverride(command.enabled);
-				} else if (command.action === "set_swarm") {
+				if (command.action === "set_swarm") {
 					updateOrch((cur) => ({ ...cur, swarmActive: command.enabled, updatedAt: Date.now() }));
 				} else if (command.action === "board_clear") {
 					updateOrch((cur) => ({
@@ -1044,7 +1397,7 @@ export function DesignPlayground() {
 		setStudioState(next);
 	};
 
-	const isReady = readyState === `${preset}:${theme}:${studioState}`;
+	const isReady = readyState === `${domain}:${botTab}:${preset}:${theme}:${studioState}`;
 
 	return (
 		<div
@@ -1088,9 +1441,10 @@ export function DesignPlayground() {
 						onSelectDomain={(next) => setDomain((cur) => (next === "fleet" && cur === "fleet" ? "agents" : next))}
 						socket="open"
 						online={1}
-						nodes={1}
+						nodes={2}
 						working={preset === "dense" ? 1 : 0}
 						needs={pendingRequests.length}
+						botNeeds={totalDemoBotNeeds}
 						onlineSessions={2}
 						unreadChatrooms={preset === "dense"}
 						settingsOpen={Boolean(settingsSection)}
@@ -1098,27 +1452,42 @@ export function DesignPlayground() {
 					/>
 
 					{sidebarOpen && domain !== "fleet" && (
-						<aside className="flex w-[240px] min-w-[200px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))]" aria-label="Agents">
-							<AgentRail
-								nodes={nodeViews}
-								agents={railAgentsMap}
-								inbox={inbox}
-								{...(selectedKey ? { selected: selectedKey } : {})}
-								currentNode={scenario.nodeId}
-								currentPlace={place}
-								railNodeOf={() => builtRailNode}
-								homeOf={() => scenario.home}
-								onHover={setHoveringRail}
-								onAgent={noop}
-								onNode={noop}
-								onPlace={noop}
-								canClosePane={() => false}
-								onClosePane={noop}
-								onKill={noop}
-								onNewThread={noop}
-								canNewThread
-								onCollapse={() => setSidebarOpen(false)}
-							/>
+						<aside
+							className="flex w-[240px] min-w-[200px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))]"
+							aria-label={domain === "bots" ? "Bots" : "Agents"}
+						>
+							{domain === "bots" ? (
+								<BotsSidebar
+									bots={botsList}
+									nodes={nodeViews}
+									{...(selectedBotId ? { selectedBotId } : {})}
+									botsFeatureEnabled
+									onSelectBot={setSelectedBotId}
+									onCreateBot={handleDemoCreateBot}
+									onCollapse={() => setSidebarOpen(false)}
+								/>
+							) : (
+								<AgentRail
+									nodes={[nodeViews[0]!]}
+									agents={railAgentsMap}
+									inbox={inbox}
+									{...(selectedKey ? { selected: selectedKey } : {})}
+									currentNode={scenario.nodeId}
+									currentPlace={place}
+									railNodeOf={() => builtRailNode}
+									homeOf={() => scenario.home}
+									onHover={setHoveringRail}
+									onAgent={noop}
+									onNode={noop}
+									onPlace={noop}
+									canClosePane={() => false}
+									onClosePane={noop}
+									onKill={noop}
+									onNewThread={noop}
+									canNewThread
+									onCollapse={() => setSidebarOpen(false)}
+								/>
+							)}
 						</aside>
 					)}
 
@@ -1129,7 +1498,45 @@ export function DesignPlayground() {
 							sidebarOpen && domain !== "fleet" && "border-l border-[var(--ws-line,var(--color-line))]",
 						)}
 					>
-						{domain === "fleet" ? (
+						{domain === "bots" ? (
+							<BotsCanvas
+								bots={botsList}
+								detail={activeBotDetail}
+								nodes={nodeViews}
+								botsFeatureEnabled
+								activeTab={botTab}
+								onSelectTab={setBotTab}
+								sidebarOpen={sidebarOpen}
+								onToggleSidebar={() => setSidebarOpen((open) => !open)}
+								deliveriesByWebhook={botDeliveries}
+								providersByNode={botProvidersByNode}
+								clientRoleOf={() => "admin"}
+								supportsAtomicConfigOf={() => true}
+								onConnectProvider={noop}
+								onCreateBot={handleDemoCreateBot}
+								onUpdateBot={handleDemoUpdateBot}
+								onDeleteBot={handleDemoDeleteBot}
+								onMoveBot={handleDemoMoveBot}
+								onUndoMemory={handleDemoUndoMemory}
+								onCreateAutomation={handleDemoCreateAutomation}
+								onUpdateAutomation={handleDemoUpdateAutomation}
+								onDeleteAutomation={handleDemoDeleteAutomation}
+								onTriggerRun={handleDemoTriggerRun}
+								onStopRun={handleDemoStopRun}
+								onCreateWebhook={handleDemoCreateWebhook}
+								onUpdateWebhook={handleDemoUpdateWebhook}
+								onDeleteWebhook={handleDemoDeleteWebhook}
+								onRotateWebhook={handleDemoRotateWebhook}
+								onLoadDeliveries={handleDemoLoadDeliveries}
+								onResolveNeed={handleDemoResolveNeed}
+								onSpawnBotChat={asyncNoop}
+								onAttachAgent={noop}
+								onDetachAgent={noop}
+								onCommandAgent={asyncNoop}
+								onRespondAgent={asyncNoop}
+								onStopAgent={asyncNoop}
+							/>
+						) : domain === "fleet" ? (
 							<>
 								<WorkspaceTopStrip domain="fleet" majorMode={majorMode} sidebarOpen={false} title="Active fleet" />
 								<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">

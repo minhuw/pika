@@ -9,6 +9,9 @@ import type {
 	AgentRunState,
 	AgentSlashCommand,
 	AgentStopTaskResult,
+	BotNeedRecord,
+	BotRecord,
+	BotRunRecord,
 	Checkout,
 	ConversationTools,
 	NodeInfo,
@@ -87,14 +90,13 @@ export interface BeginSpeculativeThreadParams {
 	model?: string;
 	thinking?: string;
 	serviceTier?: ServiceTier;
-	selfdrive?: boolean;
 	conversationTools?: ConversationTools;
 	/** First user prompt captured at t=0ms into store-owned `optimisticPrompts`. */
 	message?: string;
 	images?: readonly AgentImage[];
 	/** Initial speculative lifecycle phase (defaults to `"spawning"`). */
 	phase?: SpeculativePhase;
-	/** Hold post-promotion follow-up commands in a FIFO queue until `releaseSpeculativeQueue` is called (defaults to `true` when `message` or `selfdrive` is set). */
+	/** Hold post-promotion follow-up commands in a FIFO queue until `releaseSpeculativeQueue` is called (defaults to `true` when `message` is set). */
 	holdBootstrapQueue?: boolean;
 }
 
@@ -111,7 +113,7 @@ export interface CommandAgentOptions {
 	optimisticPromptId?: string;
 	/** Skip creating a store-owned optimistic user bubble (e.g. internal commands). */
 	skipOptimistic?: boolean;
-	/** Send immediately during speculative bootstrap (e.g. `/selfdrive` and initial prompt) ahead of queued follow-ups. */
+	/** Send immediately during speculative bootstrap (e.g. initial prompt) ahead of queued follow-ups. */
 	bypassBootstrapQueue?: boolean;
 }
 
@@ -222,6 +224,12 @@ export interface NodeView {
 	epoch: number;
 	/** Capabilities advertised by the connected daemon (`welcome.capabilities`), when ready. */
 	capabilities?: ReadonlySet<string>;
+	/** Live Bot records synced or updated via `bot.list` / `bot.updated` on this node. */
+	bots?: readonly BotRecord[];
+	/** Live Bot runs keyed by `botId`, updated via `bot.runs.list` / `bot.run.updated` / `bot.run.trigger`. */
+	botRuns?: ReadonlyMap<string, readonly BotRunRecord[]>;
+	/** Live Bot `Needs you` items keyed by `botId`, updated via `bot.needs.list` / `bot.need.updated` / `bot.needs.resolve`. */
+	botNeeds?: ReadonlyMap<string, readonly BotNeedRecord[]>;
 }
 
 export interface NodesSnapshot {
@@ -355,7 +363,7 @@ export interface NodeEntry {
 	speculativeAliases: Map<string, string>;
 	/** Nonces cancelled mid-spawn (tab closed) so late-resolving spawns stop cleanly. */
 	cancelledNonces: Set<string>;
-	/** Promoted `realAgentId`s still awaiting initial bootstrap (`/selfdrive` + initial prompt) before queued follow-ups flush. */
+	/** Promoted `realAgentId`s still awaiting initial bootstrap (initial prompt) before queued follow-ups flush. */
 	bootstrapPendingAgents: Set<string>;
 	/** FIFO follow-up commands held per promoted `realAgentId` until `releaseSpeculativeQueue` runs. */
 	bootstrapQueues: Map<string, QueuedSpeculativeCommand[]>;
@@ -365,6 +373,12 @@ export interface NodeEntry {
 	prewarmCooldownUntil: Map<string, number>;
 	/** Cached `ReadonlySet<string>` derived from the active `welcome.capabilities` array. */
 	cachedCapabilities?: { source: readonly string[]; set: ReadonlySet<string> };
+	/** Live Bot records materialized on this node. */
+	bots?: BotRecord[];
+	/** Live Bot runs keyed by `botId`, newest first. */
+	botRuns: Map<string, BotRunRecord[]>;
+	/** Live Bot needs keyed by `botId`, newest first. */
+	botNeeds: Map<string, BotNeedRecord[]>;
 	/** Authoritative server-confirmed checkouts. */
 	rawCheckouts?: Checkout[];
 	/** Projected checkouts (`rawCheckouts` + `OptimisticLedger`). */

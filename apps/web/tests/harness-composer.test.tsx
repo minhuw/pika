@@ -61,12 +61,6 @@ const SAMPLE_COMMANDS: HarnessSlashCommand[] = [
 ];
 
 const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel);
-const waitForEl = <T extends Element = HTMLElement>(sel: string) =>
-	waitFor(() => {
-		const el = q<T>(sel);
-		if (!el) throw new Error(`${sel} missing`);
-		return el;
-	});
 
 describe("modelPreferences", () => {
 	it("formats and parses model keys including nested slashes", () => {
@@ -213,13 +207,10 @@ describe("ThinkingEffortPicker", () => {
 });
 
 describe("ModeStatusPill", () => {
-	it("toggles between Interactive and Selfdrive and displays adjacent neutral runtime mode chips", async () => {
-		const onToggle = vi.fn();
-		const { rerender } = render(<ModeStatusPill sessionModes={["goal", "herder"]} onToggleSelfdrive={onToggle} />);
+	it("omits removed Interactive/Selfdrive dropdown, displays neutral runtime mode chips, and shows botPermissionMode badge", () => {
+		const { rerender } = render(<ModeStatusPill sessionModes={["goal", "herder"]} />);
 
-		const trigger = q<HTMLButtonElement>("[data-mode-pill]")!;
-		expect(trigger.dataset.mode).toBe("interactive");
-		expect(trigger.textContent).toContain("Interactive");
+		expect(q("[data-mode-pill]")).toBeNull();
 
 		const goalChip = q("[data-runtime-mode='goal']")!;
 		const herderChip = q("[data-runtime-mode='herder']")!;
@@ -228,34 +219,26 @@ describe("ModeStatusPill", () => {
 		expect(herderChip.textContent).toBe("Herder");
 		expect(herderChip.dataset.tip).toContain("Herder workflow");
 
-		fireEvent.click(trigger);
-		fireEvent.click(await screen.findByText("Selfdrive"));
-		expect(onToggle).toHaveBeenCalledWith(true);
+		rerender(<ModeStatusPill sessionModes={[]} botPermissionMode="propose-only" />);
+		const botPill = q("[data-bot-permission-pill='propose-only']")!;
+		expect(botPill).not.toBeNull();
+		expect(botPill.textContent).toContain("Propose only");
 
-		rerender(<ModeStatusPill sessionModes={["selfdrive", "swarm"]} onToggleSelfdrive={onToggle} />);
-		expect(q("[data-mode-pill]")!.dataset.mode).toBe("selfdrive");
-		expect(q("[data-runtime-mode='swarm']")?.textContent).toBe("Swarm");
-
-		fireEvent.click(q<HTMLButtonElement>("[data-mode-pill]")!);
-		fireEvent.click(await screen.findByText("Interactive"));
-		expect(onToggle).toHaveBeenCalledWith(false);
+		rerender(<ModeStatusPill sessionModes={[]} />);
+		expect(q("[data-mode-status-bar]")).toBeNull();
 	});
 
-	it("toggles Swarm coordination mode in the dropdown and renders a clickable Swarm status chip without middle dots", async () => {
-		const onToggleSelfdrive = vi.fn();
+	it("renders a clickable Swarm status chip without middle dots and supports inline Swarm disable", () => {
 		const onToggleSwarm = vi.fn();
 		const onOpenSwarmBoard = vi.fn();
-		const { rerender } = render(<ModeStatusPill sessionModes={["interactive"]} onToggleSelfdrive={onToggleSelfdrive} onToggleSwarm={onToggleSwarm} onOpenSwarmBoard={onOpenSwarmBoard} />);
+		const { rerender } = render(<ModeStatusPill sessionModes={[]} onToggleSwarm={onToggleSwarm} onOpenSwarmBoard={onOpenSwarmBoard} />);
 
 		expect(q("[data-swarm-chip]")).toBeNull();
-		fireEvent.click(q<HTMLButtonElement>("[data-mode-pill]")!);
-		fireEvent.click(await waitForEl("[data-mode-option='swarm']"));
-		expect(onToggleSwarm).toHaveBeenCalledWith(true);
+		expect(q("[data-mode-pill]")).toBeNull();
 
 		rerender(
 			<ModeStatusPill
-				sessionModes={["interactive", "swarm"]}
-				onToggleSelfdrive={onToggleSelfdrive}
+				sessionModes={["swarm"]}
 				onToggleSwarm={onToggleSwarm}
 				onOpenSwarmBoard={onOpenSwarmBoard}
 				swarmBoard={{
@@ -278,10 +261,9 @@ describe("ModeStatusPill", () => {
 		fireEvent.click(swarmChip);
 		expect(onOpenSwarmBoard).toHaveBeenCalledTimes(1);
 
-		fireEvent.click(q<HTMLButtonElement>("[data-mode-pill]")!);
-		const swarmOptionOn = await waitForEl("[data-mode-option='swarm']");
-		expect(swarmOptionOn.dataset.selected).toBe("true");
-		fireEvent.click(swarmOptionOn);
+		const swarmOffBtn = q<HTMLButtonElement>("[data-mode-option='swarm']")!;
+		expect(swarmOffBtn).not.toBeNull();
+		fireEvent.click(swarmOffBtn);
 		expect(onToggleSwarm).toHaveBeenCalledWith(false);
 	});
 });

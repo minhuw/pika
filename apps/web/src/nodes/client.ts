@@ -99,6 +99,11 @@ import {
 	type AgentSlashCommand,
 	type AgentStopTaskResult,
 	type AgentUIResponse,
+	type BotMemorySnapshot,
+	type BotMemoryUndoResult,
+	type BotNeedRecord,
+	type BotRecord,
+	type BotRunRecord,
 	type BrowserInputEvent,
 	type Checkout,
 	type CheckoutSettings,
@@ -139,9 +144,11 @@ export {
 	cleanTerminal,
 	compareCheckouts,
 	homePath,
+	isBotAgent,
 	isConversationAgent,
 	liveBridge,
 	nodeHasCapability,
+	nodeSupportsBot,
 	nodeSupportsConversation,
 	paneCwd,
 	paneLabel,
@@ -545,6 +552,10 @@ export class NodesClient {
 		return this.hasCapability(node, "conversation");
 	}
 
+	supportsBot(node: string): boolean {
+		return this.hasCapability(node, "bot");
+	}
+
 	async refreshTerminals(node: string): Promise<void> {
 		const channel = this.channel(node);
 		const { terminals } = await this.#request(node, (current) => current.request("term.list", {}));
@@ -720,7 +731,7 @@ export class NodesClient {
 		return this.#entries.get(node)?.speculativeAliases.get(agentId) ?? agentId;
 	}
 
-	async #spawnDetailed<K extends "agent.spawn" | "conversation.spawn">(
+	async #spawnDetailed<K extends "agent.spawn" | "conversation.spawn" | "bot.chat.spawn">(
 		node: string,
 		type: K,
 		params: Requests[K],
@@ -1100,6 +1111,114 @@ export class NodesClient {
 
 	async agentModels(node: string): Promise<Results["agent.models"]> {
 		return normalizeAgentModelProviders(await this.#ask(node, "agent.models", {}));
+	}
+
+	// --- Pika Bots E2E RPCs (`docs/specs/BOTS.md` §6, capability-gated on `"bot"`) ---------------------------
+
+	#requireBotCapability(node: string): void {
+		if (!this.channel(node)) throw new Error("The node is not connected.");
+		if (!this.hasCapability(node, "bot")) {
+			throw new Error("This node does not support Bots yet. Update pika-node on this machine.");
+		}
+	}
+
+	async listBots(node: string): Promise<BotRecord[]> {
+		if (!this.hasCapability(node, "bot")) return [];
+		const { bots } = await this.#ask(node, "bot.list", {});
+		const entry = this.#entry(node);
+		entry.bots = bots;
+		this.#emit();
+		return bots;
+	}
+
+	async syncBots(node: string, botId?: string): Promise<number> {
+		if (!this.hasCapability(node, "bot")) return 0;
+		const { synced } = await this.#ask(node, "bot.sync", botId ? { botId } : {});
+		return synced;
+	}
+
+	spawnBotChatDetailed(
+		node: string,
+		params: Requests["bot.chat.spawn"],
+		options?: SpawnSpeculativeOptions,
+	): Promise<SpawnAgentDetailedResult> {
+		this.#requireBotCapability(node);
+		return this.#spawnDetailed(node, "bot.chat.spawn", params, options);
+	}
+
+	async spawnBotChat(
+		node: string,
+		params: Requests["bot.chat.spawn"],
+		options?: SpawnSpeculativeOptions,
+	): Promise<AgentInfo> {
+		return (await this.spawnBotChatDetailed(node, params, options)).agent;
+	}
+
+	async triggerBotRun(node: string, params: Requests["bot.run.trigger"]): Promise<BotRunRecord> {
+		this.#requireBotCapability(node);
+		const { run } = await this.#ask(node, "bot.run.trigger", params);
+		this.#upsertBotRun(node, run);
+		return run;
+	}
+
+	async stopBotRun(node: string, botId: string, runId: string): Promise<boolean> {
+		this.#requireBotCapability(node);
+		const { ok } = await this.#ask(node, "bot.run.stop", { botId, runId });
+		return ok;
+	}
+
+	async listBotRuns(node: string, botId: string, limit?: number): Promise<BotRunRecord[]> {
+		if (!this.hasCapability(node, "bot")) return [];
+		const { runs } = await this.#ask(node, "bot.runs.list", { botId, ...(limit !== undefined ? { limit } : {}) });
+		const entry = this.#entry(node);
+		const next = new Map(entry.botRuns);
+		next.set(botId, runs);
+		entry.botRuns = next;
+		this.#emit();
+		return runs;
+	}
+
+	async listBotNeeds(node: string, params: Requests["bot.needs.list"] = {}): Promise<BotNeedRecord[]> {
+		if (!this.hasCapability(node, "bot")) return [];
+		const { needs } = await this.#ask(node, "bot.needs.list", params);
+		const entry = this.#entry(node);
+		const next = new Map(entry.botNeeds);
+		if (params.botId) {
+			next.set(params.botId, needs);
+		} else {
+			const grouped = new Map<string, BotNeedRecord[]>();
+			for (const need of needs) {
+				const list = grouped.get(need.botId) ?? [];
+				list.push(need);
+				grouped.set(need.botId, list);
+			}
+			for (const [id, list] of grouped) next.set(id, list);
+		}
+		entry.botNeeds = next;
+		this.#emit();
+		return needs;
+	}
+
+	async resolveBotNeed(node: string, params: Requests["bot.needs.resolve"]): Promise<BotNeedRecord> {
+		this.#requireBotCapability(node);
+		const { need } = await this.#ask(node, "bot.needs.resolve", params);
+		this.#upsertBotNeed(node, need);
+		return need;
+	}
+
+	readBotMemory(node: string, botId: string): Promise<BotMemorySnapshot> {
+		this.#requireBotCapability(node);
+		return this.#ask(node, "bot.memory.read", { botId });
+	}
+
+	writeBotMemory(node: string, params: Requests["bot.memory.write"]): Promise<BotMemorySnapshot> {
+		this.#requireBotCapability(node);
+		return this.#ask(node, "bot.memory.write", params);
+	}
+
+	undoBotMemory(node: string, botId: string): Promise<BotMemoryUndoResult> {
+		this.#requireBotCapability(node);
+		return this.#ask(node, "bot.memory.undo", { botId });
 	}
 
 	// --- RFC-004 Clients, Models, Upgrade, Diagnostics -------------------------------------------------------
@@ -1539,9 +1658,52 @@ export class NodesClient {
 			case "agent.event":
 				applyAgentEvent(this.#reducerCtx, node, event.agentId, event.event);
 				return;
+			case "bot.updated":
+				this.#upsertBot(node, event.bot);
+				return;
+			case "bot.run.updated":
+				this.#upsertBotRun(node, event.run);
+				return;
+			case "bot.need.updated":
+				this.#upsertBotNeed(node, event.need);
+				return;
 			default:
 				return;
 		}
+	}
+
+	#upsertBot(node: string, bot: BotRecord): void {
+		const entry = this.#entry(node);
+		const existing = entry.bots ?? [];
+		const idx = existing.findIndex((item) => item.id === bot.id);
+		entry.bots = idx < 0 ? [...existing, bot] : existing.map((item, i) => (i === idx ? bot : item));
+		this.#emit();
+	}
+
+	#upsertBotRun(node: string, run: BotRunRecord): void {
+		const entry = this.#entry(node);
+		const prev = entry.botRuns.get(run.botId) ?? [];
+		const filtered = prev.filter((item) => item.id !== run.id);
+		const sorted = [run, ...filtered]
+			.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt) || b.id.localeCompare(a.id))
+			.slice(0, 100);
+		const next = new Map(entry.botRuns);
+		next.set(run.botId, sorted);
+		entry.botRuns = next;
+		this.#emit();
+	}
+
+	#upsertBotNeed(node: string, need: BotNeedRecord): void {
+		const entry = this.#entry(node);
+		const prev = entry.botNeeds.get(need.botId) ?? [];
+		const filtered = prev.filter((item) => item.id !== need.id);
+		const sorted = [need, ...filtered]
+			.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id.localeCompare(a.id))
+			.slice(0, 200);
+		const next = new Map(entry.botNeeds);
+		next.set(need.botId, sorted);
+		entry.botNeeds = next;
+		this.#emit();
 	}
 
 	#added(node: string, terminal: TerminalInfo): void {

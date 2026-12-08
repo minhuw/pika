@@ -36,7 +36,7 @@ describe("majorMode", () => {
 			expect(isMajorMode(mode.id)).toBe(true);
 		}
 		for (const bad of ["unknown", null, 123]) expect(isMajorMode(bad)).toBe(false);
-		for (const domain of ["agents", "conversations", "chatrooms", "pika", "fleet"]) expect(isShellDomain(domain)).toBe(true);
+		for (const domain of ["agents", "conversations", "bots", "chatrooms", "pika", "fleet"]) expect(isShellDomain(domain)).toBe(true);
 		expect(isShellDomain("dashboard")).toBe(false);
 	});
 
@@ -84,7 +84,7 @@ const railEl = (overrides: Partial<ActivityRailProps> = {}) => (
 describe("ActivityRail", () => {
 	it("renders 56px rail with macOS drag clearance, 20px domain icons, active indicator pill, and no theme toggle or Archive fleet dot", () => {
 		const onSelectDomain = vi.fn();
-		const { container, rerender } = render(railEl({ onSelectDomain, darwinDesktop: true, onlineSessions: 3, unreadChatrooms: true }));
+		const { container, rerender } = render(railEl({ onSelectDomain, darwinDesktop: true, onlineSessions: 3, unreadChatrooms: true, botNeeds: 2 }));
 
 		const rail = q("[data-activity-rail]", container)!;
 		expect(rail).not.toBeNull();
@@ -92,29 +92,35 @@ describe("ActivityRail", () => {
 		expect(q("[data-electron-drag]", rail)).not.toBeNull();
 		expect(q("[data-theme-toggle]", rail)).toBeNull();
 
-		const [agentsBtn, convBtn, chatBtn, pikaBtn, fleetBtn] = (["agents", "conversations", "chatrooms", "pika", "fleet"] as const).map(
+		const [agentsBtn, convBtn, botsBtn, chatBtn, pikaBtn, fleetBtn] = (["agents", "conversations", "bots", "chatrooms", "pika", "fleet"] as const).map(
 			(d) => q<HTMLButtonElement>(`[data-rail-domain="${d}"]`, rail)!,
 		);
 		expect(agentsBtn.getAttribute("aria-pressed")).toBe("true");
 		expect(q("[data-rail-active-pill]", agentsBtn)).not.toBeNull();
 		expect(q("svg", agentsBtn)?.getAttribute("width")).toBe("20");
 		expect(q("[data-rail-active-pill]", convBtn)).toBeNull();
-		for (const btn of [convBtn, chatBtn, pikaBtn, fleetBtn]) expect(btn.getAttribute("aria-pressed")).toBe("false");
+		for (const btn of [convBtn, botsBtn, chatBtn, pikaBtn, fleetBtn]) expect(btn.getAttribute("aria-pressed")).toBe("false");
+
+		// Verify Bots sits between Conversations and Chatrooms with a 6px yellow dot when botNeeds > 0
+		const railOrder = [...rail.querySelectorAll<HTMLElement>("[data-rail-domain]")].map((el) => el.dataset.railDomain);
+		expect(railOrder).toEqual(["agents", "conversations", "bots", "chatrooms", "pika", "fleet"]);
+		expect(q('[data-kubai-icon="bots"]', botsBtn)).not.toBeNull();
+		expect(q('[data-rail-dot="bots"]', botsBtn)).not.toBeNull();
 
 		expect(q('[data-rail-dot="chatrooms"]', chatBtn)).not.toBeNull();
 		expect(q('[data-rail-dot="pika"]', pikaBtn)).toBeNull();
 		expect(q('[data-kubai-icon="fleet"]', fleetBtn)).not.toBeNull();
-		expect([pikaBtn.textContent?.trim(), chatBtn.textContent?.trim(), fleetBtn.textContent?.trim()]).toEqual(["", "", ""]);
+		expect([botsBtn.textContent?.trim(), pikaBtn.textContent?.trim(), chatBtn.textContent?.trim(), fleetBtn.textContent?.trim()]).toEqual(["", "", "", ""]);
 
-		for (const [btn, domain] of [[convBtn, "conversations"], [chatBtn, "chatrooms"], [pikaBtn, "pika"], [fleetBtn, "fleet"]] as const) {
+		for (const [btn, domain] of [[convBtn, "conversations"], [botsBtn, "bots"], [chatBtn, "chatrooms"], [pikaBtn, "pika"], [fleetBtn, "fleet"]] as const) {
 			fireEvent.click(btn);
 			expect(onSelectDomain).toHaveBeenCalledWith(domain);
 		}
 		expect(rail.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
 
-		rerender(railEl({ domain: "fleet", darwinDesktop: false, onlineSessions: 0, unreadChatrooms: false }));
+		rerender(railEl({ domain: "fleet", darwinDesktop: false, onlineSessions: 0, unreadChatrooms: false, botNeeds: 0 }));
 		expect(q('[data-rail-domain="fleet"] [data-rail-active-pill]', container)).not.toBeNull();
-		for (const sel of ["[data-electron-drag]", '[data-rail-dot="chatrooms"]', '[data-rail-dot="pika"]']) expect(q(sel, container)).toBeNull();
+		for (const sel of ["[data-electron-drag]", '[data-rail-dot="bots"]', '[data-rail-dot="chatrooms"]', '[data-rail-dot="pika"]']) expect(q(sel, container)).toBeNull();
 	});
 
 	it("reflects socket, needs, and failed health tones on the Fleet icon status dot", () => {

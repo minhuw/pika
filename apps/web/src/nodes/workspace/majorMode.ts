@@ -3,8 +3,8 @@ import { storageKey } from "../../lib/storage";
 /** Emacs-inspired mutually exclusive Workspace v2 Major Modes (`docs/specs/DESIGN.workspace.v2.md` §3). */
 export type MajorMode = "agent" | "code" | "writing" | "browser" | "desktop";
 
-/** Top-level domains on the far-left Activity Rail (`RFC-008` §4.5, `docs/specs/DESIGN.workspace.v2.md` §2.1). */
-export type ShellDomain = "agents" | "conversations" | "chatrooms" | "pika" | "fleet";
+/** Top-level domains on the far-left Activity Rail (`RFC-008` §4.5, `docs/specs/DESIGN.workspace.v2.md` §2.1, `docs/specs/BOTS.md`). */
+export type ShellDomain = "agents" | "conversations" | "bots" | "chatrooms" | "pika" | "fleet";
 
 export interface MajorModeMeta {
 	id: MajorMode;
@@ -28,7 +28,7 @@ export const MAJOR_MODES: readonly MajorModeMeta[] = [
 ] as const;
 
 const MAJOR_MODE_SET: ReadonlySet<string> = new Set<MajorMode>(["agent", "code", "writing", "browser", "desktop"]);
-const SHELL_DOMAIN_SET: ReadonlySet<string> = new Set<ShellDomain>(["agents", "conversations", "chatrooms", "pika", "fleet"]);
+const SHELL_DOMAIN_SET: ReadonlySet<string> = new Set<ShellDomain>(["agents", "conversations", "bots", "chatrooms", "pika", "fleet"]);
 const MAJOR_MODE_BY_ID: Readonly<Record<MajorMode, MajorModeMeta>> = {
 	agent: MAJOR_MODES[0],
 	code: MAJOR_MODES[1],

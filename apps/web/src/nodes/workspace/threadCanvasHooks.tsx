@@ -556,7 +556,6 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 			setModelPrefs((cur) => saveLastSelection({ thinking: level }, cur));
 			void runCmd({ type: "set_thinking_level", level });
 		},
-		handleToggleSelfdrive: (nextEnabled: boolean) => void runCmd({ type: "orchestration", action: "set_selfdrive", enabled: nextEnabled }),
 		handleToggleSwarm: (nextEnabled: boolean) => void runCmd({ type: "orchestration", action: "set_swarm", enabled: nextEnabled }),
 		handleClearSwarmSettled: () => void runCmd({ type: "orchestration", action: "board_clear" }),
 		handleOrchestrationCommand: async (command: AgentOrchestrationCommand) => {

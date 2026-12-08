@@ -102,9 +102,11 @@ export function WorkspaceFallback() {
 								? "Active fleet"
 								: fallbackDomain === "chatrooms"
 									? "Chatrooms"
-									: fallbackDomain === "conversations"
-										? "Conversations"
-										: "Agents"
+									: fallbackDomain === "bots"
+										? "Bots"
+										: fallbackDomain === "conversations"
+											? "Conversations"
+											: "Agents"
 					}
 				/>
 			}
@@ -196,7 +198,7 @@ export function WorkspaceConnectionError({
 					majorMode={majorMode}
 					sidebarOpen={false}
 					darwinDesktop={darwinDesktop}
-					title={domain === "conversations" ? "Conversations" : "Agents"}
+					title={domain === "conversations" ? "Conversations" : domain === "bots" ? "Bots" : "Agents"}
 				/>
 			}
 			overlays={overlays}

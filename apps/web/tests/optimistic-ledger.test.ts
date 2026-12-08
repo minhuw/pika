@@ -382,11 +382,11 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		expect(agentOf("conv-1")?.conversationTools).toEqual(wantFinal);
 	});
 
-	it("handles selfdrive optimistic settling, waiting_ui immediate drop, and compact/abort/stopTask dedup", async () => {
+	it("handles compact, abort, and stopTask deduplication cleanly", async () => {
 		const commandCalls: Array<{ type: string; reply: (ok: boolean, data?: Record<string, unknown>) => void }> = [];
 		const stopTaskCalls: Array<{ key: string; reply: (ok: boolean) => void }> = [];
 
-		const { node, client, agentOf, threadOf } = await createConnectedHarness({
+		const { client, threadOf } = await createConnectedHarness({
 			agents: [makeAgent({ sessionModes: [] })],
 			onMessage: (msg, fake) => {
 				if (msg.type === "agent.attach") { attachOk(fake, msg.id); return true; }
@@ -410,25 +410,6 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		});
 
 		await client.attachAgent("node-1", "ag-1");
-
-		const pSd = client.commandAgent("node-1", "ag-1", { type: "prompt", message: "/selfdrive" });
-		expect(agentOf()?.sessionModes).toContain("selfdrive");
-		await settle();
-		commandCalls[0]!.reply(true);
-		await pSd;
-		expect(agentOf()?.sessionModes).toContain("selfdrive");
-		await node.send({ type: "agent.status", agent: makeAgent({ sessionModes: ["selfdrive"] }) });
-		await settle();
-		expect(agentOf()?.sessionModes).toContain("selfdrive");
-		expect(client.getAgentMutationMeta("node-1", "ag-1").pendingLanes.size).toBe(0);
-
-		commandCalls.length = 0;
-		const pSdUi = client.commandAgent("node-1", "ag-1", { type: "prompt", message: "/selfdrive off" });
-		expect(agentOf()?.sessionModes).not.toContain("selfdrive");
-		await settle();
-		commandCalls[0]!.reply(true, { disposition: "waiting_ui" });
-		await pSdUi;
-		expect(agentOf()?.sessionModes).toContain("selfdrive");
 
 		commandCalls.length = 0;
 		const c1 = client.commandAgent("node-1", "ag-1", { type: "compact" });

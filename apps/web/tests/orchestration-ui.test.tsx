@@ -421,42 +421,6 @@ describe("NodesClient + AgentStreamStore orchestration_state & hibernated replay
 		client.dispose();
 		await act(() => settle(10));
 	});
-
-	it("tracks optimistic selfdrive mutations for typed orchestration set_selfdrive RPC", async () => {
-		const agent = baseAgent({ agentId: "ag-sd", sessionId: "sess-sd", rootSessionId: "sess-sd", runState: "idle", sessionModes: [] });
-		const sent: AgentCommand[] = [];
-		let resolveReply: (() => void) | undefined;
-		const { fake, client } = await connectFakeClient({
-			nodeId: "n1",
-			capabilities: ["agent"],
-			agents: [agent],
-			checkouts: [],
-			attachEntries: [],
-			onMessage: (msg, node) => {
-				if (msg.type === "agent.command") {
-					sent.push(msg.command);
-					resolveReply = () => {
-						void node.send({ type: "reply", id: msg.id, result: { response: { command: "orchestration" } } });
-					};
-					return true;
-				}
-			},
-		});
-
-		const pending = client.commandAgent("n1", "ag-sd", { type: "orchestration", action: "set_selfdrive", enabled: true });
-		expect(client.getSnapshot().nodes[0]?.agents?.find((a) => a.agentId === "ag-sd")?.sessionModes).toContain("selfdrive");
-		await settle(10);
-		resolveReply?.();
-		await pending;
-		expect(sent).toContainEqual({ type: "orchestration", action: "set_selfdrive", enabled: true });
-		await fake.send({ type: "agent.status", agent: { ...agent, sessionModes: ["selfdrive"] } });
-		await settle(10);
-		expect(client.getSnapshot().nodes[0]?.agents?.find((a) => a.agentId === "ag-sd")?.sessionModes).toContain("selfdrive");
-		expect(client.getAgentMutationMeta("n1", "ag-sd").pendingLanes.size).toBe(0);
-
-		client.dispose();
-		await act(() => settle(10));
-	});
 });
 
 describe("Unified 4-section FloatingHighlightsCard, ModeStatusPill & WorkspaceTopBar", () => {
@@ -516,21 +480,19 @@ describe("Unified 4-section FloatingHighlightsCard, ModeStatusPill & WorkspaceTo
 		expect(q("[data-highlights-swarm-empty]", container)?.textContent).toContain("Swarm mode active — no tasks or workers yet.");
 	});
 
-	it("renders Swarm chip with conflict/blocked counters (zero middle dots) and dispatches typed set_swarm/set_selfdrive toggles", async () => {
+	it("renders Swarm chip with conflict/blocked counters (zero middle dots) and dispatches typed set_swarm toggle", () => {
 		const onToggleSwarm = vi.fn();
-		const onToggleSelfdrive = vi.fn();
 		const onOpenHighlights = vi.fn();
 		const { container, rerender } = render(
 			<ModeStatusPill
-				selfdrive={false}
 				sessionModes={["swarm"]}
 				orchestrationState={sampleSnapshot()}
-				onToggleSelfdrive={onToggleSelfdrive}
 				onToggleSwarm={onToggleSwarm}
 				onOpenSwarmBoard={onOpenHighlights}
 			/>,
 		);
 
+		expect(q("[data-mode-pill]", container)).toBeNull();
 		const chip = q<HTMLButtonElement>("[data-swarm-chip]", container)!;
 		expect(chip.dataset.swarmBlocked).toBe("1");
 		expect(chip.dataset.swarmConflict).toBe("1");
@@ -541,12 +503,10 @@ describe("Unified 4-section FloatingHighlightsCard, ModeStatusPill & WorkspaceTo
 		// When zero cards are blocked, chip promotes worktree conflicts directly into its visible counter
 		rerender(
 			<ModeStatusPill
-				selfdrive={false}
 				sessionModes={["swarm"]}
 				orchestrationState={sampleSnapshot({
 					board: { version: 1, sessionId: "sess-orch-1", updatedAt: 1, cards: [] },
 				})}
-				onToggleSelfdrive={onToggleSelfdrive}
 				onToggleSwarm={onToggleSwarm}
 				onOpenSwarmBoard={onOpenHighlights}
 			/>,
@@ -556,24 +516,7 @@ describe("Unified 4-section FloatingHighlightsCard, ModeStatusPill & WorkspaceTo
 		fireEvent.click(q<HTMLButtonElement>("[data-swarm-chip]", container)!);
 		expect(onOpenHighlights).toHaveBeenCalledTimes(1);
 
-		fireEvent.click(q<HTMLButtonElement>("[data-mode-pill]", container)!);
-		fireEvent.click(
-			await waitFor(() => {
-				const el = q<HTMLButtonElement>("[data-mode-option='selfdrive']");
-				if (!el) throw new Error("missing selfdrive option");
-				return el;
-			}),
-		);
-		expect(onToggleSelfdrive).toHaveBeenCalledWith(true);
-
-		fireEvent.click(q<HTMLButtonElement>("[data-mode-pill]", container)!);
-		fireEvent.click(
-			await waitFor(() => {
-				const el = q<HTMLButtonElement>("[data-mode-option='swarm']");
-				if (!el) throw new Error("missing swarm option");
-				return el;
-			}),
-		);
+		fireEvent.click(q<HTMLButtonElement>("[data-mode-option='swarm']", container)!);
 		expect(onToggleSwarm).toHaveBeenCalledWith(false);
 	});
 
@@ -800,14 +743,7 @@ describe("Interactive OrchestrationInspector (Worktree, Steer, Stop & Read-only 
 		);
 
 		// Toggle Swarm off via composer ModeStatusPill -> typed set_swarm RPC
-		fireEvent.click(q<HTMLButtonElement>("[data-mode-pill]", container)!);
-		fireEvent.click(
-			await waitFor(() => {
-				const el = q<HTMLButtonElement>("[data-mode-option='swarm']");
-				if (!el) throw new Error("Swarm option not rendered");
-				return el;
-			}),
-		);
+		fireEvent.click(q<HTMLButtonElement>("[data-mode-option='swarm']", container)!);
 		await waitFor(() => expect(commands).toContainEqual({ type: "orchestration", action: "set_swarm", enabled: false }));
 	});
 });

@@ -212,12 +212,12 @@ describe("Phase 2B UI Wiring: Instant 0ms slash commands, Compact tactile state,
 		const draftView = render(<DraftThreadView nodeId="n1" nodeName="mac" home={HOME} checkouts={[folderCheckout("c", `${HOME}/pika`, { id: "c1" })]} onSubmitDraft={async () => {}} />);
 		const draftInput = draftView.container.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
 		expect(draftInput.placeholder).toContain("/ for commands");
-		fireEvent.change(draftInput, { target: { value: "/self", selectionStart: 5 } });
+		fireEvent.change(draftInput, { target: { value: "/herd", selectionStart: 5 } });
 		const draftPopup = document.querySelector("[data-composer-autocomplete='slash']")!;
 		expect(draftPopup).not.toBeNull();
-		expect(draftPopup.textContent).toContain("/selfdrive");
+		expect(draftPopup.textContent).toContain("/herder");
 		fireEvent.keyDown(draftInput, { key: "Tab" });
-		expect(draftInput.value).toBe("/selfdrive ");
+		expect(draftInput.value).toBe("/herder ");
 		draftView.unmount();
 
 		const convAgent = makeAgent({ agentId: "conv-1", kind: "conversation", name: "Chat" });

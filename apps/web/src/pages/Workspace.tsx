@@ -26,6 +26,7 @@ import {
 	useAgentWorkspaceActions,
 	useServerWorkspaces,
 } from "./workspace/useAgentWorkspaceActions";
+import { useBotsWorkspace } from "./workspace/useBotsWorkspace";
 import {
 	buildCompanionSessions,
 	buildDesktopSidebarNodes,
@@ -111,6 +112,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	const signOut = useSignOut();
 	const health = useHealth();
 	const relayOn = health.data?.features?.includes("relay") ?? false;
+	const botsFeatureEnabled = health.data?.features?.includes("bots") ?? false;
 	const snapshot = useSnapshot(client);
 	const navigate = useNavigate();
 	const { pathname, search } = useLocation();
@@ -145,6 +147,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	const api = useApi();
 	const { keys, keysVersion, presentation, projects: workspaceProjects } = useWorkspaceProjects(api, snapshot);
 	const serverWorkspaces = useServerWorkspaces({ api, client, snapshot, domain, shell });
+	const botsCtrl = useBotsWorkspace({ api, client, snapshot, domain, botsFeatureEnabled });
 
 	const railNodes = useMemo(() => {
 		const out = new Map<string, RailNode>();
@@ -543,6 +546,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 			needs={inbox.layout.needs.length}
 			failed={inbox.layout.failed.length}
 			working={inbox.layout.working.length}
+			botNeeds={botsCtrl.totalBotNeeds}
 			onSelectDomain={cmd.handleSelectDomain}
 		/>
 	);
@@ -651,6 +655,8 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 							surfaces={surfaces}
 							terminalCtrl={terminalCtrl}
 							serverWorkspaces={serverWorkspaces}
+							botsCtrl={botsCtrl}
+							botsFeatureEnabled={botsFeatureEnabled}
 							onSelectPikaSection={cmd.handleSelectPikaSection}
 							onRoot={(next) => setPicked({ key: rootKey, root: next })}
 							onOpenChange={(change) => ready && terminalCtrl.openChange(ready.info.id, change)}
@@ -692,7 +698,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 					) : undefined
 				}
 				topStrip={
-					domain === "conversations" && sidebarShown ? undefined : (
+					domain === "bots" || (domain === "conversations" && sidebarShown) ? undefined : (
 						<WorkspaceTopBar
 							client={client}
 							darwinDesktop={darwinDesktop}
@@ -822,6 +828,10 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 					companionSessions={companionSessions}
 					selectMajorMode={cmd.selectMajorMode}
 					agentCtrl={agentCtrl}
+					botsCtrl={botsCtrl}
+					botsFeatureEnabled={botsFeatureEnabled}
+					sidebarShown={sidebarShown}
+					darwinDesktop={darwinDesktop}
 					surfaces={surfaces}
 					terminalCtrl={terminalCtrl}
 					relayOn={relayOn}

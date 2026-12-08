@@ -14,6 +14,7 @@ import {
 	type FindingsPickerPayload,
 	type HerderReviewPayload,
 	isAgentKind,
+	isBotPermissionMode,
 	isConversationTools,
 	type PaneView,
 	type PendingAgentUIRequest,
@@ -560,6 +561,8 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 		projectRoot,
 		conversationTools,
 		activeDescendants,
+		botId,
+		botPermissionMode,
 		...rest
 	} = info;
 	const name = optTrimmed(rawName);
@@ -569,6 +572,9 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 	const cleanSessionModes = parseSessionModes(sessionModes);
 	const cleanKind: AgentKind | undefined = isAgentKind(kind) ? kind : undefined;
 	const isConv = cleanKind === "conversation";
+	const isBot = cleanKind === "bot";
+	const cleanBotId = isBot ? optTrimmed(botId) : undefined;
+	const cleanBotPermissionMode = isBot && isBotPermissionMode(botPermissionMode) ? botPermissionMode : undefined;
 	const cleanActiveDescendants = nonNegFinite(activeDescendants);
 	const optStrings: Partial<AgentInfo> = {};
 	for (const [k, v] of [
@@ -608,6 +614,8 @@ export function cleanAgent(info: AgentInfo): AgentInfo {
 		...(cleanSessionModes !== undefined ? { sessionModes: cleanSessionModes } : {}),
 		...(cleanKind ? { kind: cleanKind } : {}),
 		...(isConv && isConversationTools(conversationTools) ? { conversationTools: { ...conversationTools } } : {}),
+		...(cleanBotId ? { botId: cleanBotId } : {}),
+		...(cleanBotPermissionMode ? { botPermissionMode: cleanBotPermissionMode } : {}),
 		...(cleanActiveDescendants !== undefined ? { activeDescendants: Math.floor(cleanActiveDescendants) } : {}),
 		pendingRequests: parsePendingRequests(info.pendingRequests),
 	};
@@ -656,6 +664,11 @@ export function isConversationAgent(agent: Pick<AgentInfo, "kind"> | undefined):
 	return agent?.kind === "conversation";
 }
 
+/** True iff `agent` belongs to the `Bot` domain (`docs/specs/BOTS.md`). */
+export function isBotAgent(agent: Pick<AgentInfo, "kind"> | undefined): boolean {
+	return agent?.kind === "bot";
+}
+
 /** True iff `view` is connected and advertises `capability` in `welcome.capabilities`. */
 export function nodeHasCapability(view: Pick<NodeView, "link"> | undefined, capability: string): boolean {
 	return view?.link.kind === "ready" && view.link.welcome.capabilities.includes(capability);
@@ -664,6 +677,11 @@ export function nodeHasCapability(view: Pick<NodeView, "link"> | undefined, capa
 /** True iff `view` is connected and advertises `"conversation"` in `welcome.capabilities` (`RFC-008`). */
 export function nodeSupportsConversation(view: Pick<NodeView, "link"> | undefined): boolean {
 	return nodeHasCapability(view, "conversation");
+}
+
+/** True iff `view` is connected and advertises `"bot"` in `welcome.capabilities` (`docs/specs/BOTS.md`). */
+export function nodeSupportsBot(view: Pick<NodeView, "link"> | undefined): boolean {
+	return nodeHasCapability(view, "bot");
 }
 
 /** The node's order of checkouts: by name, case aside, then by path. */
@@ -690,6 +708,7 @@ export function agentLabel(agent: AgentInfo): string {
 	const name = sanitize(agent.name).trim();
 	if (name) return name;
 	if (agent.kind === "conversation") return "New conversation";
+	if (agent.kind === "bot") return "Bot";
 	const cwd = sanitize(agent.cwd);
 	const folder = cwd.slice(cwd.lastIndexOf("/") + 1);
 	return folder || sanitize(agent.model) || agent.agentId;

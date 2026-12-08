@@ -32,7 +32,6 @@ export interface DraftThreadSubmitParams {
 	serviceTier?: ServiceTier;
 	message: string;
 	images: AgentImage[];
-	selfdrive?: boolean;
 }
 
 export interface DraftTargetControllerOptions {
@@ -150,7 +149,6 @@ export function useDraftTargetController({
 	const [modelId, setModelId] = useState<string | undefined>(() => prefs.lastModel?.modelId);
 	const [thinking, setThinking] = useState<AgentThinkingLevel>(() => prefs.lastThinking ?? "medium");
 	const [serviceTier, setServiceTier] = useState<ServiceTier | undefined>(() => prefs.lastServiceTier);
-	const [selfdrive, setSelfdrive] = useState(false);
 	const [error, setError] = useState<string>();
 	const [mentionRequested, setMentionRequested] = useState(false);
 
@@ -320,7 +318,6 @@ export function useDraftTargetController({
 			...(serviceTier ? { serviceTier } : {}),
 			message: payload.message,
 			images: payload.images,
-			...(selfdrive ? { selfdrive: true } : {}),
 		};
 		const saveCustomCwd = isCustomMode && !targetPathSet.has(normalizeDirPath(resolvedCwd)) ? resolvedCwd : undefined;
 		return { params, ...(saveCustomCwd ? { saveCustomCwd } : {}) };
@@ -342,8 +339,8 @@ export function useDraftTargetController({
 		resolvedListFolders, quickRoots, onPickNative, customPath, setCustomPath, createWorktree, setCreateWorktree,
 		branchName, setBranchName, setUseCustomPath, setSelectedTargetKey, setMentionRequested, mentionRequested,
 		menuPickerOpen, setMenuPickerOpen, menuPickerInitialPath, menuPickerNotice, setMenuPickerNotice,
-		applyPickedFolder, handleMenuBrowseFolder, prefs, setPrefs, provider, modelId, thinking, serviceTier, selfdrive,
-		setSelfdrive, handleSelectModel, handleThinkingChange, handleServiceTierChange, error, setError,
+		applyPickedFolder, handleMenuBrowseFolder, prefs, setPrefs, provider, modelId, thinking, serviceTier,
+		handleSelectModel, handleThinkingChange, handleServiceTierChange, error, setError,
 		buildSubmitParams, recordRecentCustomCwd,
 	};
 }
@@ -597,8 +594,6 @@ export function DraftThreadView(props: DraftThreadViewProps) {
 					onThinkingChange={controller.handleThinkingChange}
 					{...(controller.serviceTier ? { serviceTier: controller.serviceTier } : {})}
 					onChangeServiceTier={controller.handleServiceTierChange}
-					selfdrive={controller.selfdrive}
-					onToggleSelfdrive={controller.setSelfdrive}
 					filePaths={controller.resolvedFilePaths}
 					filePathsLoading={controller.filePathsLoading}
 					onValueChange={(nextValue) => {

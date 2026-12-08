@@ -67,7 +67,7 @@ describe("published documentation content", () => {
 	let data: DocsData;
 	beforeAll(async () => { data = await loadDocsData(); });
 	it("includes exactly the 20 agent module READMEs and eight other approved sources", () => {
-		const mods = "commit recap continue-session agents-md quality writer agent-browser agent-desktop orchestration selfdrive goal molt language spokesman session-name scratch processes fff pika magpie-provider".split(" ");
+		const mods = "commit recap continue-session agents-md quality writer agent-browser agent-desktop orchestration bot goal molt language spokesman session-name scratch processes fff pika magpie-provider".split(" ");
 		const others = "README.md crates/pika-server/README.md docs/installation.md docs/configuration.md docs/development.md docs/guides/performance.md docs/guides/delegation.md docs/guides/code-review.md".split(" ");
 		expect(data.pages.map((p) => p.source).sort()).toEqual([...others, ...mods.map((n) => `packages/agent-modules/${n}/README.md`)].sort());
 		expect([data.pages.find((p) => p.source === "packages/agent-modules/goal/README.md")?.slug, new Set(data.pages.map((p) => p.slug)).size]).toEqual(["extensions/goal", 28]);
@@ -93,7 +93,7 @@ describe("published documentation content", () => {
 			}
 		}
 		const cmds = data.commands.map((c) => c.command);
-		const expectedCmds = "/commit /review /herder /goal /handoff /memory /fast /magpie-auto-continue /agent-browser /agent-desktop /council /swarm /selfdrive /spokesman /scratch /ps /fff-health /fff-rescan /fff-mode".split(" ");
+		const expectedCmds = "/commit /review /herder /goal /handoff /memory /fast /magpie-auto-continue /agent-browser /agent-desktop /council /swarm /spokesman /scratch /ps /fff-health /fff-rescan /fff-mode".split(" ");
 		expect(cmds).toEqual(expect.arrayContaining([...registered.keys(), ...expectedCmds]));
 		expect([new Set(cmds).size, data.groups.map((g) => g.title), data.groups.find((g) => g.title === "Reference")?.items.length, data.groups.find((g) => g.title === "Guides")?.items.length, data.groups.flatMap((g) => g.items.map((i) => i.slug)).sort()])
 			.toEqual([data.commands.length, ["Getting started", "Reference", "Guides", "pika", "Development"], 20, 3, data.pages.map((p) => p.slug).sort()]);

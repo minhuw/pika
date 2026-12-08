@@ -102,6 +102,51 @@ export function KubaiConversationsIcon({ size = 20, active = false, className }:
 	);
 }
 
+/** Layered warm-Graphite automaton silhouette for the `Bots` Activity Rail domain. */
+export function KubaiBotsIcon({ size = 20, active = false, className }: KubaiRailIconProps) {
+	return (
+		<svg
+			width={size}
+			height={size}
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth={1.6}
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+			data-kubai-icon="bots"
+			className={cx("shrink-0 overflow-visible", className)}
+		>
+			{/* Recessed chassis back-plate */}
+			<rect
+				x="4.2"
+				y="7.4"
+				width="15.6"
+				height="12.2"
+				rx="3.4"
+				fill="currentColor"
+				fillOpacity={active ? 0.15 : 0.07}
+				stroke="none"
+				className="origin-center transition-transform duration-[180ms] ease-(--ease-out-expo) group-hover/rail:scale-[1.05] motion-reduce:transition-none"
+			/>
+			{/* Top signal antenna gently lifting on hover */}
+			<g className="transition-transform duration-[180ms] ease-(--ease-out-expo) group-hover/rail:-translate-y-[0.75px] motion-reduce:transition-none">
+				<path d="M12 7.4V4.5" />
+				<circle cx="12" cy="3.6" r="1.05" fill="currentColor" fillOpacity={active ? 0.35 : 0.16} />
+			</g>
+			{/* Automaton chassis outline & side lugs */}
+			<rect x="4.2" y="7.4" width="15.6" height="12.2" rx="3.4" />
+			<path d="M2.6 12.2v2.6" />
+			<path d="M21.4 12.2v2.6" />
+			{/* Optical visor eyes & steady status bar */}
+			<circle cx="9.4" cy="12.6" r="1.15" fill="currentColor" stroke="none" />
+			<circle cx="14.6" cy="12.6" r="1.15" fill="currentColor" stroke="none" />
+			<path d="M9.6 16.2h4.8" />
+		</svg>
+	);
+}
+
 /** Layered channel icon for the `Chatrooms` Activity Rail domain. */
 export function KubaiChatroomsIcon({ size = 20, active = false, className }: KubaiRailIconProps) {
 	return (
@@ -393,6 +438,57 @@ export function KubaiConversationHero({ size = 44, className }: KubaiHeroIconPro
 				strokeWidth="1.1"
 				strokeLinejoin="round"
 			/>
+		</svg>
+	);
+}
+
+/** 3-layer Graphite hero icon for the empty Bots canvas (`44px`). */
+export function KubaiBotsEmptyHero({ size = 44, className }: KubaiHeroIconProps) {
+	return (
+		<svg
+			width={size}
+			height={size}
+			viewBox="0 0 48 48"
+			fill="none"
+			aria-hidden="true"
+			data-kubai-hero="bots-empty"
+			className={cx("shrink-0 text-ink select-none", className)}
+		>
+			{/* Layer 1: tilted soft back plate */}
+			<rect
+				x="11"
+				y="11"
+				width="26"
+				height="24"
+				rx="6.5"
+				fill="currentColor"
+				fillOpacity="0.06"
+				stroke="currentColor"
+				strokeOpacity="0.16"
+				strokeWidth="1.2"
+				transform="rotate(-5 24 23)"
+			/>
+			{/* Antenna */}
+			<path d="M24 14.5V9.5" stroke="currentColor" strokeOpacity="0.48" strokeWidth="1.45" strokeLinecap="round" />
+			<circle cx="24" cy="8.2" r="2" fill="currentColor" fillOpacity="0.18" stroke="currentColor" strokeOpacity="0.52" strokeWidth="1.2" />
+			{/* Layer 2: raised foreground automaton card */}
+			<rect
+				x="10"
+				y="14.5"
+				width="28"
+				height="22.5"
+				rx="6.5"
+				fill="var(--color-raised)"
+				stroke="currentColor"
+				strokeOpacity="0.24"
+				strokeWidth="1.25"
+			/>
+			{/* Side lugs */}
+			<path d="M7.5 23.5v4.5M40.5 23.5v4.5" stroke="currentColor" strokeOpacity="0.4" strokeWidth="1.5" strokeLinecap="round" />
+			{/* Layer 3: optical eyes & calm status bar */}
+			<circle cx="19" cy="24" r="2" fill="currentColor" fillOpacity="0.78" />
+			<circle cx="29" cy="24" r="2" fill="currentColor" fillOpacity="0.78" />
+			<path d="M19.5 30.5h9" stroke="currentColor" strokeOpacity="0.5" strokeWidth="1.6" strokeLinecap="round" />
 		</svg>
 	);
 }

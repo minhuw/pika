@@ -9,6 +9,7 @@
 import {
 	KubaiAgentsIcon,
 	KubaiArchiveIcon,
+	KubaiBotsIcon,
 	KubaiChatroomsIcon,
 	KubaiConversationsIcon,
 	KubaiFleetIcon,
@@ -31,6 +32,8 @@ export interface ActivityRailProps {
 	onlineSessions?: number;
 	/** Shows a subtle 6 px activity dot on the Chatrooms icon when true. */
 	unreadChatrooms?: boolean;
+	/** Total open Bot `Needs you` count across all bots (lights a subtle 6 px yellow dot when > 0). */
+	botNeeds?: number;
 	/** Live WebSocket connection status for the Fleet indicator dot and summary. */
 	socket: "loading" | "open" | "closed" | "insecure" | "failed" | string;
 	/** Count of online nodes. */
@@ -71,6 +74,7 @@ export function ActivityRail({
 	showChatrooms = true,
 	onlineSessions = 0,
 	unreadChatrooms = false,
+	botNeeds = 0,
 	socket,
 	online,
 	nodes,
@@ -149,6 +153,27 @@ export function ActivityRail({
 					>
 						{domain === "conversations" && <ActiveRailPill />}
 						<KubaiConversationsIcon active={domain === "conversations"} />
+					</button>
+
+					<button
+						type="button"
+						aria-label={botNeeds > 0 ? `Bots (${botNeeds === 1 ? "1 needs you" : `${botNeeds} need you`})` : "Bots"}
+						aria-pressed={domain === "bots"}
+						data-rail-domain="bots"
+						data-active={domain === "bots" ? "true" : undefined}
+						onClick={() => onSelectDomain("bots")}
+						{...tip(botNeeds > 0 ? `Bots · ${botNeeds === 1 ? "1 needs you" : `${botNeeds} need you`}` : "Bots")}
+						className={cx(RAIL_DOMAIN_BUTTON, domain === "bots" && RAIL_DOMAIN_ACTIVE)}
+					>
+						{domain === "bots" && <ActiveRailPill />}
+						<KubaiBotsIcon active={domain === "bots"} />
+						{botNeeds > 0 && (
+							<span
+								className="pointer-events-none absolute top-2 right-2 size-[6px] rounded-full bg-yellow-glyph ring-2 ring-[var(--ws-shell,var(--color-sidebar))]"
+								data-rail-dot="bots"
+								aria-hidden="true"
+							/>
+						)}
 					</button>
 
 					{showChatrooms && (

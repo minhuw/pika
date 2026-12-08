@@ -69,7 +69,7 @@ describe("Workspace v2 layout persistence & migration", () => {
 
 	it("keeps exported union lists aligned with MajorMode and ShellDomain", () => {
 		const modes: readonly MajorMode[] = MAJOR_MODE_VALUES, domains: readonly ShellDomain[] = SHELL_DOMAIN_VALUES;
-		expect([modes, domains]).toEqual([["agent", "code", "writing", "browser", "desktop"], ["agents", "conversations", "chatrooms", "pika", "fleet"]]);
+		expect([modes, domains]).toEqual([["agent", "code", "writing", "browser", "desktop"], ["agents", "conversations", "bots", "chatrooms", "pika", "fleet"]]);
 	});
 });
 

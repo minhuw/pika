@@ -388,9 +388,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 								onConnectProvider={onConnectProvider}
 								thinking={activeThinking}
 								onThinkingChange={isDraft ? draftController.handleThinkingChange : ctrl.handleSelectThinking}
-								{...(isDraft
-									? { selfdrive: draftController.selfdrive, onToggleSelfdrive: draftController.setSelfdrive }
-									: buildAgentLiveComposerProps({ agent, thread, ctrl, onPrewarm, compact }))}
+								{...(isDraft ? {} : buildAgentLiveComposerProps({ agent, thread, ctrl, onPrewarm, compact }))}
 								{...(surfaceChips ? { surfaceChips } : {})}
 								{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
 								filePaths={isDraft ? draftController.resolvedFilePaths : ctrl.resolvedAgentFilePaths}

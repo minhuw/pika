@@ -17,9 +17,7 @@ import {
 import {
 	agentLane,
 	buildResolvedApprovalRecord,
-	hasSelfdriveMode,
 	type OptimisticMutation,
-	parseSelfdrivePromptIntent,
 	settleApprovalRecord,
 	settleApprovalRecordNotFound,
 	stopTaskTargetKey,
@@ -211,22 +209,6 @@ export async function executeCommandAgent(
 		track("thinking", { kind: "thinking", thinking: command.level });
 	} else if (command.type === "set_service_tier" && projectedAgent) {
 		track("serviceTier", { kind: "serviceTier", serviceTier: command.serviceTier });
-	} else if (command.type === "prompt" && projectedAgent) {
-		const selfdriveIntent = parseSelfdrivePromptIntent(command.message, hasSelfdriveMode(projectedAgent));
-		if (selfdriveIntent !== undefined) {
-			track(
-				"selfdrive",
-				{ kind: "selfdrive", enabled: selfdriveIntent },
-				{ isConfirmedBy: (raw) => hasSelfdriveMode(raw as AgentInfo) === selfdriveIntent, settleGraceMs: 1_500 },
-			);
-		}
-	} else if (command.type === "orchestration" && command.action === "set_selfdrive" && projectedAgent) {
-		const selfdriveIntent = command.enabled;
-		track(
-			"selfdrive",
-			{ kind: "selfdrive", enabled: selfdriveIntent },
-			{ isConfirmedBy: (raw) => hasSelfdriveMode(raw as AgentInfo) === selfdriveIntent, settleGraceMs: 1_500 },
-		);
 	} else if (command.type === "compact") {
 		track("compact", { kind: "compact", compacting: true });
 		startedCompact = true;
@@ -249,37 +231,32 @@ export async function executeCommandAgent(
 			const data = response.data;
 
 			for (const item of trackedLanes) {
-				if (item.kind === "selfdrive") {
-					if (data?.disposition === "waiting_ui") entry.ledger.dropLane(item.lane);
-					else entry.ledger.settle(item.lane, item.seq, 1_500);
-				} else {
-					if (entry.ledger.markConfirmed(item.lane, item.seq)) {
-						if (item.kind === "model" && command.type === "set_model") {
-							applyConfirmedAgentFields(entry, agentId, {
-								provider: typeof data?.provider === "string" ? data.provider : command.provider,
-								model: typeof data?.model === "string" ? data.model : command.modelId,
-							});
-						} else if (item.kind === "serviceTier") {
-							const confirmedTier = isServiceTier(data?.serviceTier)
-								? data.serviceTier
-								: command.type === "set_model" || command.type === "set_service_tier"
-									? command.serviceTier
-									: undefined;
-							if (confirmedTier) applyConfirmedAgentFields(entry, agentId, { serviceTier: confirmedTier });
-						} else if (item.kind === "thinking") {
-							const confirmedThinking =
-								typeof data?.thinking === "string"
-									? data.thinking
-									: command.type === "set_thinking_level"
-										? command.level
-										: command.type === "set_model"
-											? command.thinking
-											: undefined;
-							if (confirmedThinking) applyConfirmedAgentFields(entry, agentId, { thinking: confirmedThinking });
-						}
+				if (entry.ledger.markConfirmed(item.lane, item.seq)) {
+					if (item.kind === "model" && command.type === "set_model") {
+						applyConfirmedAgentFields(entry, agentId, {
+							provider: typeof data?.provider === "string" ? data.provider : command.provider,
+							model: typeof data?.model === "string" ? data.model : command.modelId,
+						});
+					} else if (item.kind === "serviceTier") {
+						const confirmedTier = isServiceTier(data?.serviceTier)
+							? data.serviceTier
+							: command.type === "set_model" || command.type === "set_service_tier"
+								? command.serviceTier
+								: undefined;
+						if (confirmedTier) applyConfirmedAgentFields(entry, agentId, { serviceTier: confirmedTier });
+					} else if (item.kind === "thinking") {
+						const confirmedThinking =
+							typeof data?.thinking === "string"
+								? data.thinking
+								: command.type === "set_thinking_level"
+									? command.level
+									: command.type === "set_model"
+										? command.thinking
+										: undefined;
+						if (confirmedThinking) applyConfirmedAgentFields(entry, agentId, { thinking: confirmedThinking });
 					}
-					entry.ledger.confirm(item.lane, item.seq);
 				}
+				entry.ledger.confirm(item.lane, item.seq);
 				changed = true;
 			}
 

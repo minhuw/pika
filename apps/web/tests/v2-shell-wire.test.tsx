@@ -172,6 +172,11 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		expect(q("[data-workspace-subview='active']")).not.toBeNull();
 		expectNone(["[data-agent-list]", "[data-pika-archive-sidebar]"]);
 
+		fireEvent.click(q("[data-rail-domain='bots']")!);
+		await waitForEl("[data-bots-sidebar]");
+		expect(q("[data-bots-feature-unavailable]")).not.toBeNull();
+		expect(q("[data-workspace-bar]")).toBeNull();
+
 		fireEvent.click(q("[data-rail-domain='chatrooms']")!);
 		await waitForEl("[data-workspace-subview='chatrooms']");
 		expectNone(["[data-agent-list]", "[data-pika-archive-sidebar]"]);
