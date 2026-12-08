@@ -58,6 +58,12 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "agent_sessions",
         "project_key_rebinds",
         "published_project_conflicts",
+        "bots",
+        "bot_automations",
+        "bot_webhooks",
+        "bot_webhook_deliveries",
+        "bot_runs",
+        "bot_needs",
         // 25 catalog/derived/rollup/search/GC tables
         "streams",
         "tail_chunks",
@@ -85,14 +91,14 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "object_intents",
         "retired_objects",
     ];
-    assert_eq!(expected.len(), 59);
+    assert_eq!(expected.len(), 65);
     for name in expected {
         assert!(tables.contains(name), "missing table {name}");
     }
     for removed in ["tokens", "devices", "pairings"] {
         assert!(!tables.contains(removed), "legacy table {removed} must be removed");
     }
-    assert_eq!(tables.len(), 59);
+    assert_eq!(tables.len(), 65);
     // Non-derived and reindex-clear manifests must be strictly disjoint.
     let non_derived_set: BTreeSet<&str> = NON_DERIVED_TABLES.iter().copied().collect();
     for derived in REINDEX_CLEAR_TABLES {
@@ -107,6 +113,12 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "agent_sessions",
         "project_key_rebinds",
         "published_project_conflicts",
+        "bots",
+        "bot_automations",
+        "bot_webhooks",
+        "bot_webhook_deliveries",
+        "bot_runs",
+        "bot_needs",
     ] {
         assert!(non_derived_set.contains(required_non_derived));
     }
@@ -141,6 +153,14 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "node_channels_token",
         "relay_online_token",
         "session_links_dream",
+        "idx_bots_host_node",
+        "idx_bot_automations_bot",
+        "idx_bot_webhooks_bot",
+        "idx_bot_webhook_deliveries_hook",
+        "idx_bot_webhook_deliveries_bot",
+        "idx_bot_webhook_deliveries_node",
+        "idx_bot_runs_bot",
+        "idx_bot_needs_bot",
     ] {
         assert!(indexes.contains(idx), "missing index {idx}");
     }
@@ -559,6 +579,168 @@ fn search_index_catalog_helpers_and_90_bind_chunking() {
         assert_eq!(delete_dead_doc_keys(tx, &doc_keys)?, 200);
         assert!(list_dead_upto(tx)?.is_empty());
         assert!(list_dead_doc(tx)?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn bots_catalog_crud_reroute_expiry_and_cascade_delete() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+
+    meta.tx(|tx| {
+        assert_eq!(get_bot_sync_rev(tx)?, 0);
+        assert_eq!(bump_bot_sync_rev(tx)?, 1);
+
+        let bot = BotRow {
+            id: "bot_1".into(),
+            slug: "gardener".into(),
+            name: "Gardener".into(),
+            description: "Keeps repo tidy".into(),
+            avatar: String::new(),
+            host_node_id: Some("node-a".into()),
+            host_generation: 1,
+            previous_host_node_id: None,
+            host_moved_at: None,
+            soul_md: "# Soul".into(),
+            memory_md: "v1".into(),
+            prev_memory_md: None,
+            permission_mode: "propose-only".into(),
+            default_model: Some("claude-sonnet".into()),
+            default_thinking: None,
+            default_cwd: None,
+            tools_json: "{}".into(),
+            chatrooms_json: "[]".into(),
+            look_around_json: "{}".into(),
+            memory_upkeep_json: "{}".into(),
+            enabled: true,
+            revision: 1,
+            created_at: "2026-12-08T00:00:00.000Z".into(),
+            updated_at: "2026-12-08T00:00:00.000Z".into(),
+        };
+        insert_bot(tx, &bot)?;
+        assert_eq!(get_bot_by_id(tx, "bot_1")?, Some(bot.clone()));
+        assert_eq!(get_bot_by_slug(tx, "gardener")?, Some(bot));
+        assert!(node_has_bots_or_pending_deliveries(tx, "node-a")?);
+        assert!(!node_has_bots_or_pending_deliveries(tx, "node-b")?);
+
+        let auto = BotAutomationRow {
+            id: "auto_1".into(),
+            bot_id: "bot_1".into(),
+            name: "Daily".into(),
+            prompt: "Inspect PRs".into(),
+            trigger_kind: "cron".into(),
+            schedule_spec: "0 9 * * *".into(),
+            timezone: "UTC".into(),
+            event_filter_json: "{}".into(),
+            permission_mode: None,
+            cwd: None,
+            enabled: true,
+            missed_run_grace_min: 60,
+            max_turns: 24,
+            last_run_at: None,
+            last_status: None,
+            created_at: "2026-12-08T00:00:00.000Z".into(),
+            updated_at: "2026-12-08T00:00:00.000Z".into(),
+        };
+        insert_bot_automation(tx, &auto)?;
+        assert_eq!(list_bot_automations_for_node(tx, "node-a", 10)?, vec![auto]);
+
+        let hook = BotWebhookRow {
+            id: "whk_1".into(),
+            bot_id: "bot_1".into(),
+            automation_id: Some("auto_1".into()),
+            name: "GH".into(),
+            provider: "github".into(),
+            secret_enc: r#"{"v":1,"alg":"aes-256-gcm","nonce":"aa","ct":"bb"}"#.into(),
+            secret_preview: "••••1234".into(),
+            event_filter_json: "{}".into(),
+            enabled: true,
+            created_at: "2026-12-08T00:00:00.000Z".into(),
+            updated_at: "2026-12-08T00:00:00.000Z".into(),
+            last_delivery_at: None,
+        };
+        insert_bot_webhook(tx, &hook)?;
+
+        let deliv = BotWebhookDeliveryRow {
+            id: "whd_1".into(),
+            webhook_id: "whk_1".into(),
+            bot_id: "bot_1".into(),
+            automation_id: Some("auto_1".into()),
+            target_node_id: Some("node-a".into()),
+            provider: "github".into(),
+            event_name: "pull_request".into(),
+            delivery_id: "d-1".into(),
+            headers_json: "{}".into(),
+            payload_json: "{}".into(),
+            status: "buffered".into(),
+            error: None,
+            received_at: "2026-12-08T00:00:00.000Z".into(),
+            expires_at: "2026-12-15T00:00:00.000Z".into(),
+            dispatched_at: None,
+            acked_at: None,
+        };
+        insert_bot_webhook_delivery(tx, &deliv)?;
+        assert_eq!(reroute_buffered_deliveries_for_bot(tx, "bot_1", Some("node-b"))?, 1);
+        assert_eq!(
+            list_pending_bot_deliveries_for_node(tx, "node-b", "2026-12-09T00:00:00.000Z", 10)?.len(),
+            1
+        );
+        assert_eq!(expire_bot_webhook_deliveries(tx, "2026-12-16T00:00:00.000Z")?, 1);
+        assert!(
+            list_pending_bot_deliveries_for_node(tx, "node-b", "2026-12-16T00:00:00.000Z", 10)?
+                .is_empty()
+        );
+
+        let run = BotRunRow {
+            id: "brun_1".into(),
+            bot_id: "bot_1".into(),
+            automation_id: Some("auto_1".into()),
+            host_node_id: Some("node-a".into()),
+            trigger_kind: "cron".into(),
+            trigger_ref: None,
+            permission_mode: "propose-only".into(),
+            status: "succeeded".into(),
+            session_id: Some("s1".into()),
+            worker_branch: None,
+            summary: Some("ok".into()),
+            error: None,
+            started_at: "2026-12-08T01:00:00.000Z".into(),
+            finished_at: Some("2026-12-08T01:01:00.000Z".into()),
+        };
+        upsert_bot_run(tx, &run)?;
+        assert_eq!(list_bot_runs(tx, "bot_1", 10)?, vec![run]);
+
+        let need = BotNeedRow {
+            id: "bneed_1".into(),
+            bot_id: "bot_1".into(),
+            run_id: Some("brun_1".into()),
+            host_node_id: Some("node-a".into()),
+            kind: "proposal".into(),
+            title: "Approve PR".into(),
+            body: "Details".into(),
+            metadata_json: "{}".into(),
+            status: "open".into(),
+            resolution: None,
+            created_at: "2026-12-08T01:01:00.000Z".into(),
+            resolved_at: None,
+        };
+        upsert_bot_need(tx, &need)?;
+
+        let counts = bot_counts_map(tx)?;
+        assert_eq!(
+            counts.get("bot_1"),
+            Some(&BotCounts { open_needs: 1, automations: 1, webhooks: 1 })
+        );
+
+        assert!(delete_bot_cascade(tx, "bot_1")?);
+        assert!(get_bot_by_id(tx, "bot_1")?.is_none());
+        assert!(list_bot_automations(tx, "bot_1", 10)?.is_empty());
+        assert!(list_bot_webhooks(tx, "bot_1", 10)?.is_empty());
+        assert!(list_bot_webhook_deliveries(tx, "whk_1", 10)?.is_empty());
+        assert!(list_bot_runs(tx, "bot_1", 10)?.is_empty());
+        assert!(list_bot_needs(tx, "bot_1", None, 10)?.is_empty());
         Ok(())
     })
     .unwrap();

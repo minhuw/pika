@@ -42,7 +42,7 @@ async fn health_base_path_routing_and_multi_user_isolation() {
     let h = json_body(&body);
     assert_eq!((&h["ok"], &h["basePath"], &h["uid"]), (&json!(true), &json!("/pika"), &json!("default")));
     let feats = h["features"].as_array().unwrap();
-    for feat in ["relay", "nodes", "agent"] {
+    for feat in ["relay", "nodes", "agent", "bots"] {
         assert!(feats.iter().any(|v| v == feat), "missing feature {feat}");
     }
 
@@ -344,4 +344,99 @@ async fn model_catalog_offline_etag_304_auth_and_local_merge() {
     assert!(ds["price"]["cacheWrite"].is_null());
 
     rt2.shutdown().await;
+}
+
+#[tokio::test]
+async fn bots_native_server_vault_webhooks_and_ws_sync() {
+    let dir = TempDir::new().unwrap();
+    let cfg = test_config(&dir);
+    assert!(cfg.vault_key.is_some(), "native ServerConfig must auto-create local vault.key");
+    let (addr, rt, server_task) = common::spawn_test_server(cfg).await;
+    let app = router(rt.app_state());
+
+    // Create two nodes
+    let (st, _, b1) = send_json(&app, Method::POST, "/api/v1/nodes", &[], &json!({ "name": "studio" })).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let n1 = json_body(&b1);
+    let (n1_id, n1_tok) = (n1["id"].as_str().unwrap().to_owned(), n1["token"].as_str().unwrap().to_owned());
+
+    let (st, _, b2) = send_json(&app, Method::POST, "/api/v1/nodes", &[], &json!({ "name": "laptop" })).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let n2 = json_body(&b2);
+    let (n2_id, n2_tok) = (n2["id"].as_str().unwrap().to_owned(), n2["token"].as_str().unwrap().to_owned());
+
+    // Connect node 1 via real WebSocket
+    let mut n1_ws = common::connect_bearer_ws(addr, "/api/node/v1/connect?v=2", &n1_tok).await;
+    common::ws_send_json(&mut n1_ws, &json!({ "type": "hello", "host": "studio.local", "version": "0.2.0" })).await;
+    assert_eq!(common::next_json(&mut n1_ws).await["type"], "welcome");
+
+    // Create Bot assigned to online node 1 -> node 1 immediately gets WS `bot_sync`
+    let (st, _, bot_bytes) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/bots",
+        &[],
+        &json!({ "name": "Native Bot", "slug": "native-bot", "hostNodeId": n1_id }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let bot_id = json_body(&bot_bytes)["bot"]["id"].as_str().unwrap().to_owned();
+    let sync_frame = common::next_json(&mut n1_ws).await;
+    assert_eq!((&sync_frame["type"], &sync_frame["botId"]), (&json!("bot_sync"), &json!(bot_id)));
+
+    // Create GitHub webhook -> returns secret once with Cache-Control: no-store
+    let (st, hdrs, wh_bytes) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/bots/{bot_id}/webhooks"),
+        &[("host", "127.0.0.1:7171")],
+        &json!({ "name": "GH", "provider": "github" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert!(hdrs.get("cache-control").unwrap().to_str().unwrap().contains("no-store"));
+    let wh_j = json_body(&wh_bytes);
+    let hook_id = wh_j["webhook"]["id"].as_str().unwrap().to_owned();
+    let secret = wh_j["secret"].as_str().unwrap().to_owned();
+
+    // Send signed webhook -> immediate WS `bot_webhook` frame to online node 1
+    let body = br#"{"action":"opened","repository":{"full_name":"minhuw/pika"}}"#;
+    let mac = pika_core::util::hmac_sha256(secret.as_bytes(), body);
+    let mac_hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+    let sig = format!("sha256={mac_hex}");
+    let (st, _, ing_bytes) = send(
+        &app,
+        Method::POST,
+        &format!("/api/webhooks/v1/{hook_id}"),
+        &[
+            ("content-type", "application/json"),
+            ("x-hub-signature-256", &sig),
+            ("x-github-event", "pull_request"),
+            ("x-github-delivery", "nat-1"),
+        ],
+        body.to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(json_body(&ing_bytes)["status"], "dispatched");
+    let wh_frame = common::next_json(&mut n1_ws).await;
+    assert_eq!((&wh_frame["type"], &wh_frame["delivery"]["eventName"]), (&json!("bot_webhook"), &json!("pull_request")));
+
+    // Node 2 cannot sync node 1's bot
+    let (st, _, n2_sync) = send(&app, Method::GET, "/api/node-sync/v1/bots", &[("authorization", &format!("Bearer {n2_tok}"))], vec![]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(json_body(&n2_sync)["bots"].as_array().unwrap().is_empty());
+
+    // Move bot to node 2 -> node 1 receives `bot_sync`, node 2 sees bot on sync
+    let (st, _, _) = send_json(&app, Method::POST, &format!("/api/v1/bots/{bot_id}/move"), &[], &json!({ "hostNodeId": n2_id })).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(common::next_json(&mut n1_ws).await["type"], "bot_sync");
+
+    let (st, _, n2_sync2) = send(&app, Method::GET, "/api/node-sync/v1/bots", &[("authorization", &format!("Bearer {n2_tok}"))], vec![]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(json_body(&n2_sync2)["bots"][0]["id"], bot_id);
+
+    drop(n1_ws);
+    server_task.abort();
+    rt.shutdown().await;
 }

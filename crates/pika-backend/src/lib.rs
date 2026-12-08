@@ -4,6 +4,7 @@
 //! and the thin native `crates/pika-server` wrapper (Axum + rusqlite + LocalObjects).
 
 pub mod auth;
+pub mod bots;
 pub mod crypto;
 pub mod handlers;
 pub mod jobs;

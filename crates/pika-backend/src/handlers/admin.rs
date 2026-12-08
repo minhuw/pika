@@ -83,7 +83,7 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
-    let mut features = vec!["inline_timing_v1", "model_catalog"];
+    let mut features = vec!["inline_timing_v1", "model_catalog", "bots"];
     for (enabled, flag) in [
         (env.worker_cfg.relay_enabled, "relay"),
         (env.worker_cfg.agent_enabled, "agent"),

@@ -36,6 +36,12 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "agent_sessions",
     "project_key_rebinds",
     "published_project_conflicts",
+    "bots",
+    "bot_automations",
+    "bot_webhooks",
+    "bot_webhook_deliveries",
+    "bot_runs",
+    "bot_needs",
 ];
 
 /// Derived projection, rollup, and search index tables rebuilt by `pika reindex`.
@@ -428,6 +434,127 @@ CREATE TABLE IF NOT EXISTS published_project_conflicts (
     candidates_json TEXT NOT NULL,
     detected_at INTEGER NOT NULL
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS bots (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    avatar TEXT NOT NULL DEFAULT '',
+    host_node_id TEXT,
+    host_generation INTEGER NOT NULL DEFAULT 1,
+    previous_host_node_id TEXT,
+    host_moved_at TEXT,
+    soul_md TEXT NOT NULL DEFAULT '',
+    memory_md TEXT NOT NULL DEFAULT '',
+    prev_memory_md TEXT,
+    permission_mode TEXT NOT NULL DEFAULT 'propose-only',
+    default_model TEXT,
+    default_thinking TEXT,
+    default_cwd TEXT,
+    tools_json TEXT NOT NULL DEFAULT '{}',
+    chatrooms_json TEXT NOT NULL DEFAULT '[]',
+    look_around_json TEXT NOT NULL DEFAULT '{}',
+    memory_upkeep_json TEXT NOT NULL DEFAULT '{}',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_bots_host_node ON bots(host_node_id);
+
+CREATE TABLE IF NOT EXISTS bot_automations (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    trigger_kind TEXT NOT NULL,
+    schedule_spec TEXT NOT NULL DEFAULT '',
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    event_filter_json TEXT NOT NULL DEFAULT '{}',
+    permission_mode TEXT,
+    cwd TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    missed_run_grace_min INTEGER NOT NULL DEFAULT 60,
+    max_turns INTEGER NOT NULL DEFAULT 24,
+    last_run_at TEXT,
+    last_status TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_bot_automations_bot ON bot_automations(bot_id, created_at);
+
+CREATE TABLE IF NOT EXISTS bot_webhooks (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    automation_id TEXT,
+    name TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'generic',
+    secret_enc TEXT NOT NULL,
+    secret_preview TEXT NOT NULL DEFAULT '',
+    event_filter_json TEXT NOT NULL DEFAULT '{}',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_delivery_at TEXT
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_bot_webhooks_bot ON bot_webhooks(bot_id, created_at);
+
+CREATE TABLE IF NOT EXISTS bot_webhook_deliveries (
+    id TEXT PRIMARY KEY,
+    webhook_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    automation_id TEXT,
+    target_node_id TEXT,
+    provider TEXT NOT NULL,
+    event_name TEXT NOT NULL DEFAULT '',
+    delivery_id TEXT NOT NULL DEFAULT '',
+    headers_json TEXT NOT NULL DEFAULT '{}',
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'buffered',
+    error TEXT,
+    received_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    dispatched_at TEXT,
+    acked_at TEXT
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_bot_webhook_deliveries_hook ON bot_webhook_deliveries(webhook_id, received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bot_webhook_deliveries_bot ON bot_webhook_deliveries(bot_id, status);
+CREATE INDEX IF NOT EXISTS idx_bot_webhook_deliveries_node ON bot_webhook_deliveries(target_node_id, status, received_at ASC);
+
+CREATE TABLE IF NOT EXISTS bot_runs (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    automation_id TEXT,
+    host_node_id TEXT,
+    trigger_kind TEXT NOT NULL,
+    trigger_ref TEXT,
+    permission_mode TEXT NOT NULL DEFAULT 'propose-only',
+    status TEXT NOT NULL DEFAULT 'queued',
+    session_id TEXT,
+    worker_branch TEXT,
+    summary TEXT,
+    error TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_bot_runs_bot ON bot_runs(bot_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS bot_needs (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    run_id TEXT,
+    host_node_id TEXT,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'open',
+    resolution TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_bot_needs_bot ON bot_needs(bot_id, status, created_at DESC);
 
 -- ============================================================================
 -- B. Catalog, Derived, Rollup, Search, & GC Tables (25 tables)

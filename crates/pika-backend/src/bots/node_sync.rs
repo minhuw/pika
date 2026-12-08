@@ -1,0 +1,532 @@
+//! Node-authenticated Bot sync operations (`/api/node-sync/v1/bots/*`, strictly bound to `Bearer pkn_`).
+
+use pika_core::catalog::{
+    BotNeedRow, BotRow, BotRunRow, ack_bot_webhook_delivery, bot_counts_for_id, bot_counts_map,
+    bump_bot_sync_rev, expire_bot_webhook_deliveries, get_bot_by_id, get_bot_need,
+    get_bot_need_by_id, get_bot_run, get_bot_run_by_id, get_bot_webhook_delivery,
+    list_bot_automations_for_node, list_bots_for_node, list_pending_bot_deliveries_for_node,
+    touch_bot_automation_run, update_bot, update_bot_need, update_bot_run, upsert_bot_need,
+    upsert_bot_run,
+};
+use pika_core::traits::{Clock, IdGen, Meta, MetaRead};
+use pika_core::util::format_iso_ms;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{
+    BotError, MAX_BOT_DOC_BYTES, MAX_BOT_NEED_BODY_BYTES, PatchField, automation_row_to_json,
+    bot_row_to_json, clean_opt_str, delivery_row_to_json, load_node_names_map, need_row_to_json,
+    run_row_to_json, validate_json_object, validate_name, validate_need_kind, validate_need_status,
+    validate_permission_mode, validate_run_status, validate_trigger_kind,
+};
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeBotMemoryRequest {
+    #[serde(alias = "memory_md")]
+    pub memory_md: String,
+    #[serde(default = "default_true", alias = "save_undo")]
+    pub save_undo: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeCreateRunRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default, alias = "automation_id")]
+    pub automation_id: Option<String>,
+    #[serde(alias = "trigger_kind")]
+    pub trigger_kind: String,
+    #[serde(default, alias = "trigger_ref")]
+    pub trigger_ref: Option<String>,
+    #[serde(default, alias = "permission_mode")]
+    pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, alias = "session_id")]
+    pub session_id: Option<String>,
+    #[serde(default, alias = "worker_branch")]
+    pub worker_branch: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default, alias = "started_at")]
+    pub started_at: Option<String>,
+    #[serde(default, alias = "finished_at")]
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodePatchRunRequest {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, alias = "session_id")]
+    pub session_id: PatchField<String>,
+    #[serde(default, alias = "worker_branch")]
+    pub worker_branch: PatchField<String>,
+    #[serde(default)]
+    pub summary: PatchField<String>,
+    #[serde(default)]
+    pub error: PatchField<String>,
+    #[serde(default, alias = "finished_at")]
+    pub finished_at: PatchField<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeCreateNeedRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default, alias = "run_id")]
+    pub run_id: Option<String>,
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub metadata: Option<Value>,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodePatchNeedRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub metadata: Option<Value>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub resolution: PatchField<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AckDeliveryRequest {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+fn require_bot_hosted_by_node(
+    r: &dyn MetaRead,
+    bot_id: &str,
+    caller_node_id: &str,
+) -> anyhow::Result<Result<BotRow, BotError>> {
+    let Some(bot) = get_bot_by_id(r, bot_id)? else {
+        return Ok(Err(BotError::new(404, "not_found")));
+    };
+    if bot.host_node_id.as_deref() != Some(caller_node_id) {
+        return Ok(Err(BotError::new(403, "forbidden")));
+    }
+    Ok(Ok(bot))
+}
+
+pub fn get_node_bots_bundle<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    caller_node_id: &str,
+) -> Result<Value, BotError> {
+    let now_iso = format_iso_ms(clock.now_ms());
+    meta.tx(|tx| {
+        expire_bot_webhook_deliveries(tx, &now_iso)?;
+        let bot_rows = list_bots_for_node(tx, caller_node_id, 500)?;
+        let counts = bot_counts_map(tx)?;
+        let node_names = load_node_names_map(tx)?;
+        let bots: Vec<Value> = bot_rows
+            .iter()
+            .map(|b| bot_row_to_json(b, counts.get(&b.id).copied().unwrap_or_default(), &node_names))
+            .collect();
+        let automations: Vec<Value> = list_bot_automations_for_node(tx, caller_node_id, 1000)?
+            .iter()
+            .map(automation_row_to_json)
+            .collect();
+        let deliveries: Vec<Value> =
+            list_pending_bot_deliveries_for_node(tx, caller_node_id, &now_iso, 200)?
+                .iter()
+                .map(delivery_row_to_json)
+                .collect();
+        Ok(json!({
+            "bots": bots,
+            "automations": automations,
+            "deliveries": deliveries,
+        }))
+    })
+    .map_err(BotError::internal)
+}
+
+pub fn update_bot_memory_from_node<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    caller_node_id: &str,
+    bot_id: &str,
+    req: NodeBotMemoryRequest,
+) -> Result<Value, BotError> {
+    if req.memory_md.len() > MAX_BOT_DOC_BYTES {
+        return Err(BotError::new(400, "memory_md_too_large"));
+    }
+    let now_iso = format_iso_ms(clock.now_ms());
+    meta.tx(|tx| -> anyhow::Result<Result<Value, BotError>> {
+        let mut bot = match require_bot_hosted_by_node(tx, bot_id, caller_node_id)? {
+            Ok(b) => b,
+            Err(e) => return Ok(Err(e)),
+        };
+        if req.save_undo && req.memory_md != bot.memory_md {
+            bot.prev_memory_md = Some(std::mem::replace(&mut bot.memory_md, req.memory_md));
+        } else {
+            bot.memory_md = req.memory_md;
+        }
+        bot.revision = bot.revision.saturating_add(1);
+        bot.updated_at = now_iso.clone();
+        update_bot(tx, &bot)?;
+        bump_bot_sync_rev(tx)?;
+        let counts = bot_counts_for_id(tx, bot_id)?;
+        let node_names = load_node_names_map(tx)?;
+        Ok(Ok(json!({
+            "bot": bot_row_to_json(&bot, counts, &node_names),
+        })))
+    })
+    .map_err(BotError::internal)?
+}
+
+pub fn create_bot_run_from_node<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    caller_node_id: &str,
+    bot_id: &str,
+    req: NodeCreateRunRequest,
+) -> Result<Value, BotError> {
+    let trigger_kind = validate_trigger_kind(&req.trigger_kind)?.to_owned();
+    let status = match req.status.as_deref() {
+        Some(s) => validate_run_status(s)?,
+        None => "queued",
+    }
+    .to_owned();
+    let explicit_perm = match req.permission_mode.as_deref() {
+        Some(p) => Some(validate_permission_mode(p)?.to_owned()),
+        None => None,
+    };
+    let explicit_id = clean_opt_str(req.id, 128, "invalid_run_id")?;
+    let automation_id = clean_opt_str(req.automation_id, 128, "invalid_automation_id")?;
+    let trigger_ref = clean_opt_str(req.trigger_ref, 256, "invalid_trigger_ref")?;
+    let session_id = clean_opt_str(req.session_id, 128, "invalid_session_id")?;
+    let worker_branch = clean_opt_str(req.worker_branch, 256, "invalid_worker_branch")?;
+    let summary = req
+        .summary
+        .map(|s| s.chars().take(16 * 1024).collect::<String>());
+    let error = req
+        .error
+        .map(|s| s.chars().take(16 * 1024).collect::<String>());
+    let started_at_opt = clean_opt_str(req.started_at, 64, "invalid_started_at")?;
+    let finished_at = clean_opt_str(req.finished_at, 64, "invalid_finished_at")?;
+
+    let now_ms = clock.now_ms();
+    let now_iso = format_iso_ms(now_ms);
+    let run_id = explicit_id.unwrap_or_else(|| format!("brun_{}", id_gen.next_ulid(now_ms)));
+
+    meta.tx(|tx| -> anyhow::Result<Result<Value, BotError>> {
+        let bot = match require_bot_hosted_by_node(tx, bot_id, caller_node_id)? {
+            Ok(b) => b,
+            Err(e) => return Ok(Err(e)),
+        };
+        if let Some(existing) = get_bot_run_by_id(tx, &run_id)?
+            && existing.bot_id != bot_id
+        {
+            return Ok(Err(BotError::new(403, "forbidden")));
+        }
+        let started_at = started_at_opt.unwrap_or_else(|| now_iso.clone());
+        let row = BotRunRow {
+            id: run_id.clone(),
+            bot_id: bot_id.to_owned(),
+            automation_id: automation_id.clone(),
+            host_node_id: Some(caller_node_id.to_owned()),
+            trigger_kind,
+            trigger_ref,
+            permission_mode: explicit_perm.unwrap_or(bot.permission_mode),
+            status: status.clone(),
+            session_id,
+            worker_branch,
+            summary,
+            error,
+            started_at: started_at.clone(),
+            finished_at,
+        };
+        upsert_bot_run(tx, &row)?;
+        if let Some(ref aid) = automation_id {
+            touch_bot_automation_run(tx, bot_id, aid, &started_at, &status, &now_iso)?;
+        }
+        Ok(Ok(json!({ "run": run_row_to_json(&row) })))
+    })
+    .map_err(BotError::internal)?
+}
+
+pub fn patch_bot_run_from_node<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    caller_node_id: &str,
+    bot_id: &str,
+    run_id: &str,
+    req: NodePatchRunRequest,
+) -> Result<Value, BotError> {
+    let next_status = match req.status.as_deref() {
+        Some(s) => Some(validate_run_status(s)?.to_owned()),
+        None => None,
+    };
+    let next_session_id = match req.session_id {
+        PatchField::Absent => None,
+        PatchField::Null => Some(None),
+        PatchField::Value(v) => Some(clean_opt_str(Some(v), 128, "invalid_session_id")?),
+    };
+    let next_worker_branch = match req.worker_branch {
+        PatchField::Absent => None,
+        PatchField::Null => Some(None),
+        PatchField::Value(v) => Some(clean_opt_str(Some(v), 256, "invalid_worker_branch")?),
+    };
+    let next_summary = match req.summary {
+        PatchField::Absent => None,
+        PatchField::Null => Some(None),
+        PatchField::Value(v) => Some(Some(v.chars().take(16 * 1024).collect::<String>())),
+    };
+    let next_error = match req.error {
+        PatchField::Absent => None,
+        PatchField::Null => Some(None),
+        PatchField::Value(v) => Some(Some(v.chars().take(16 * 1024).collect::<String>())),
+    };
+    let next_finished_at = match req.finished_at {
+        PatchField::Absent => None,
+        PatchField::Null => Some(None),
+        PatchField::Value(v) => Some(clean_opt_str(Some(v), 64, "invalid_finished_at")?),
+    };
+
+    let now_iso = format_iso_ms(clock.now_ms());
+    meta.tx(|tx| -> anyhow::Result<Result<Value, BotError>> {
+        if let Err(e) = require_bot_hosted_by_node(tx, bot_id, caller_node_id)? {
+            return Ok(Err(e));
+        }
+        let Some(mut row) = get_bot_run(tx, bot_id, run_id)? else {
+            return Ok(Err(BotError::new(404, "not_found")));
+        };
+        if let Some(ref st) = next_status {
+            row.status = st.clone();
+            if matches!(st.as_str(), "succeeded" | "failed" | "stopped")
+                && row.finished_at.is_none()
+                && next_finished_at.is_none()
+            {
+                row.finished_at = Some(now_iso.clone());
+            }
+        }
+        if let Some(sid) = next_session_id {
+            row.session_id = sid;
+        }
+        if let Some(wb) = next_worker_branch {
+            row.worker_branch = wb;
+        }
+        if let Some(sum) = next_summary {
+            row.summary = sum;
+        }
+        if let Some(err) = next_error {
+            row.error = err;
+        }
+        if let Some(fin) = next_finished_at {
+            row.finished_at = fin;
+        }
+        update_bot_run(tx, &row)?;
+        if let Some(ref aid) = row.automation_id {
+            let run_ts = row.finished_at.as_deref().unwrap_or(&row.started_at);
+            touch_bot_automation_run(tx, bot_id, aid, run_ts, &row.status, &now_iso)?;
+        }
+        Ok(Ok(json!({ "run": run_row_to_json(&row) })))
+    })
+    .map_err(BotError::internal)?
+}
+
+pub fn create_bot_need_from_node<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    caller_node_id: &str,
+    bot_id: &str,
+    req: NodeCreateNeedRequest,
+) -> Result<Value, BotError> {
+    let kind = validate_need_kind(&req.kind)?.to_owned();
+    let title = validate_name(&req.title, 256, "invalid_need_title")?;
+    let body = req.body.unwrap_or_default();
+    if body.len() > MAX_BOT_NEED_BODY_BYTES {
+        return Err(BotError::new(400, "need_body_too_large"));
+    }
+    let metadata_json = match req.metadata.as_ref() {
+        Some(v) => validate_json_object(v, "invalid_metadata")?,
+        None => "{}".to_owned(),
+    };
+    let status = match req.status.as_deref() {
+        Some(s) => validate_need_status(s)?,
+        None => "open",
+    }
+    .to_owned();
+    let explicit_id = clean_opt_str(req.id, 128, "invalid_need_id")?;
+    let run_id = clean_opt_str(req.run_id, 128, "invalid_run_id")?;
+
+    let now_ms = clock.now_ms();
+    let now_iso = format_iso_ms(now_ms);
+    let need_id = explicit_id.unwrap_or_else(|| format!("bneed_{}", id_gen.next_ulid(now_ms)));
+
+    meta.tx(|tx| -> anyhow::Result<Result<Value, BotError>> {
+        if let Err(e) = require_bot_hosted_by_node(tx, bot_id, caller_node_id)? {
+            return Ok(Err(e));
+        }
+        if let Some(existing) = get_bot_need_by_id(tx, &need_id)?
+            && existing.bot_id != bot_id
+        {
+            return Ok(Err(BotError::new(403, "forbidden")));
+        }
+        let resolved_at = if status == "open" {
+            None
+        } else {
+            Some(now_iso.clone())
+        };
+        let row = BotNeedRow {
+            id: need_id.clone(),
+            bot_id: bot_id.to_owned(),
+            run_id,
+            host_node_id: Some(caller_node_id.to_owned()),
+            kind,
+            title,
+            body,
+            metadata_json,
+            status,
+            resolution: None,
+            created_at: now_iso.clone(),
+            resolved_at,
+        };
+        upsert_bot_need(tx, &row)?;
+        Ok(Ok(json!({ "need": need_row_to_json(&row) })))
+    })
+    .map_err(BotError::internal)?
+}
+
+pub fn patch_bot_need_from_node<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    caller_node_id: &str,
+    bot_id: &str,
+    need_id: &str,
+    req: NodePatchNeedRequest,
+) -> Result<Value, BotError> {
+    let next_title = match req.title {
+        Some(t) => Some(validate_name(&t, 256, "invalid_need_title")?),
+        None => None,
+    };
+    if let Some(ref b) = req.body
+        && b.len() > MAX_BOT_NEED_BODY_BYTES
+    {
+        return Err(BotError::new(400, "need_body_too_large"));
+    }
+    let next_meta = match req.metadata.as_ref() {
+        Some(v) => Some(validate_json_object(v, "invalid_metadata")?),
+        None => None,
+    };
+    let next_status = match req.status.as_deref() {
+        Some(s) => Some(validate_need_status(s)?.to_owned()),
+        None => None,
+    };
+    let next_resolution = match req.resolution {
+        PatchField::Absent => None,
+        PatchField::Null => Some(None),
+        PatchField::Value(v) => Some(
+            Some(v.trim().chars().take(16 * 1024).collect::<String>()).filter(|s| !s.is_empty()),
+        ),
+    };
+
+    let now_iso = format_iso_ms(clock.now_ms());
+    meta.tx(|tx| -> anyhow::Result<Result<Value, BotError>> {
+        if let Err(e) = require_bot_hosted_by_node(tx, bot_id, caller_node_id)? {
+            return Ok(Err(e));
+        }
+        let Some(mut row) = get_bot_need(tx, bot_id, need_id)? else {
+            return Ok(Err(BotError::new(404, "not_found")));
+        };
+        if let Some(t) = next_title {
+            row.title = t;
+        }
+        if let Some(b) = req.body {
+            row.body = b;
+        }
+        if let Some(m) = next_meta {
+            row.metadata_json = m;
+        }
+        if let Some(st) = next_status {
+            if st == "open" {
+                row.resolved_at = None;
+            } else if row.resolved_at.is_none() {
+                row.resolved_at = Some(now_iso.clone());
+            }
+            row.status = st;
+        }
+        if let Some(res) = next_resolution {
+            row.resolution = res;
+        }
+        update_bot_need(tx, &row)?;
+        Ok(Ok(json!({ "need": need_row_to_json(&row) })))
+    })
+    .map_err(BotError::internal)?
+}
+
+pub fn ack_bot_delivery_from_node<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    caller_node_id: &str,
+    delivery_id: &str,
+    req: AckDeliveryRequest,
+) -> Result<Value, BotError> {
+    let is_failed = match req.status.as_deref().map(str::trim) {
+        None | Some("" | "acked") => false,
+        Some("failed") => true,
+        Some(_) => {
+            return Err(BotError::with_msg(
+                400,
+                "invalid_status",
+                "status must be acked or failed",
+            ));
+        }
+    };
+    let error = req
+        .error
+        .map(|s| s.trim().chars().take(16 * 1024).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .or_else(|| is_failed.then(|| "failed".to_owned()));
+    // Persist canonical `acked` status (matching `BOT_WEBHOOK_DELIVERY_STATUSES` in `@pika/protocol`),
+    // preserving any node-reported failure detail in `error`.
+    let status = "acked";
+    let now_iso = format_iso_ms(clock.now_ms());
+
+    meta.tx(|tx| -> anyhow::Result<Result<Value, BotError>> {
+        let Some(mut row) = get_bot_webhook_delivery(tx, delivery_id)? else {
+            return Ok(Err(BotError::new(404, "not_found")));
+        };
+        if row.target_node_id.as_deref() != Some(caller_node_id) {
+            return Ok(Err(BotError::new(403, "forbidden")));
+        }
+        ack_bot_webhook_delivery(tx, delivery_id, status, error.as_deref(), &now_iso)?;
+        row.status = status.to_owned();
+        row.error = error;
+        row.acked_at = Some(now_iso.clone());
+        Ok(Ok(json!({
+            "ok": true,
+            "delivery": delivery_row_to_json(&row),
+        })))
+    })
+    .map_err(BotError::internal)?
+}

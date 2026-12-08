@@ -1,6 +1,6 @@
 use pika_core::catalog::{
-    delete_node_channels_for_conn, list_pending_node_deletes, upsert_relay_online,
-    upsert_relay_remembered,
+    delete_node_channels_for_conn, get_bot_sync_rev, list_pending_node_deletes,
+    node_has_bots_or_pending_deliveries, upsert_relay_online, upsert_relay_remembered,
 };
 use pika_core::sql_params;
 use pika_core::traits::{Clock, IdGen, Meta, MetaReadExt};
@@ -477,6 +477,21 @@ fn handle_ws_hello<M: Meta>(
                     transport,
                     conn_id,
                     &json!({ "type": "settings_sync", "scope": "magpie", "revision": rev }),
+                );
+            }
+
+            // Notify node to reconcile assigned Bots and drain buffered webhook deliveries on connect.
+            if let Ok((bot_rev, has_work)) = meta.read(|r| {
+                Ok((
+                    get_bot_sync_rev(r)?,
+                    node_has_bots_or_pending_deliveries(r, nid)?,
+                ))
+            }) && (bot_rev > 0 || has_work)
+            {
+                send_json(
+                    transport,
+                    conn_id,
+                    &json!({ "type": "bot_sync", "revision": bot_rev }),
                 );
             }
 

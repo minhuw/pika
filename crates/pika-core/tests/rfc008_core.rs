@@ -52,6 +52,12 @@ fn non_derived_manifest_covers_rfc008_tables_and_is_disjoint_from_reindex_clear(
         "agent_sessions",
         "project_key_rebinds",
         "published_project_conflicts",
+        "bots",
+        "bot_automations",
+        "bot_webhooks",
+        "bot_webhook_deliveries",
+        "bot_runs",
+        "bot_needs",
     ] {
         assert!(non_derived.contains(required), "missing {required} from NON_DERIVED_TABLES");
         assert!(!derived.contains(required), "{required} must not be in REINDEX_CLEAR_TABLES");

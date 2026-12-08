@@ -18,6 +18,7 @@ macro_rules! decode_row {
     (@field $c:ident, $e:expr) => { $c.map($e)? };
 }
 
+mod bots;
 mod ddl;
 mod nodes;
 mod schema;
@@ -27,6 +28,21 @@ mod streams;
 #[cfg(test)]
 mod tests;
 
+pub use bots::{
+    BotAutomationRow, BotCounts, BotNeedRow, BotRow, BotRunRow, BotWebhookDeliveryRow,
+    BotWebhookRow, SETTING_BOT_SYNC_REV, ack_bot_webhook_delivery, bot_counts_for_id,
+    bot_counts_map, bump_bot_sync_rev, delete_bot_automation, delete_bot_cascade,
+    delete_bot_webhook, expire_bot_webhook_deliveries, get_bot_automation, get_bot_by_id,
+    get_bot_by_slug, get_bot_need, get_bot_need_by_id, get_bot_run, get_bot_run_by_id,
+    get_bot_sync_rev, get_bot_webhook, get_bot_webhook_by_id, get_bot_webhook_delivery,
+    insert_bot, insert_bot_automation, insert_bot_webhook, insert_bot_webhook_delivery,
+    list_bot_automations, list_bot_automations_for_node, list_bot_needs, list_bot_runs,
+    list_bot_webhook_deliveries, list_bot_webhooks, list_bots, list_bots_for_node,
+    list_pending_bot_deliveries_for_node, mark_bot_webhook_delivery_dispatched,
+    node_has_bots_or_pending_deliveries, reroute_buffered_deliveries_for_bot,
+    touch_bot_automation_run, touch_bot_webhook_delivery, update_bot, update_bot_automation,
+    update_bot_need, update_bot_run, update_bot_webhook, upsert_bot_need, upsert_bot_run,
+};
 pub use ddl::{
     CATALOG_RFC008_INDEXES_SQL, CATALOG_SCHEMA_SQL, NON_DERIVED_TABLES, REINDEX_CLEAR_TABLES,
 };

@@ -1,5 +1,6 @@
 mod admin;
 mod auth_routes;
+mod bot_routes;
 mod http;
 mod ingest;
 mod memory_routes;
@@ -213,6 +214,12 @@ where
     {
         return (admin::handle_node_magpie_sync_route(env, req), effects);
     }
+    if matches_route_prefix(path, "/api/node-sync/v1/bots") {
+        return (bot_routes::handle_node_bot_sync_routes(env, req, path), effects);
+    }
+    if matches_route_prefix(path, "/api/webhooks/v1") {
+        return (bot_routes::handle_webhook_ingest_route(env, req, path), effects);
+    }
     if path == "/auth/client/authorize" {
         return (auth_routes::handle_pkce_authorize_route(env, req), effects);
     }
@@ -382,6 +389,10 @@ where
     }
 
     if let Some(resp) = memory_routes::dispatch_owner_memory_routes(env, req, subpath) {
+        return resp;
+    }
+
+    if let Some(resp) = bot_routes::dispatch_owner_bot_routes(env, req, subpath) {
         return resp;
     }
 

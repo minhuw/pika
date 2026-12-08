@@ -147,6 +147,37 @@ pub fn broadcast_magpie_sync_to_nodes(transport: &dyn WsTransport, revision: u64
     }
 }
 
+/// Pushes a non-fatal `bot_sync` invalidation frame to a target node's active `NodeAgent` socket(s).
+pub fn push_bot_sync_to_node(
+    transport: &dyn WsTransport,
+    node_id: &str,
+    bot_id: Option<&str>,
+    revision: Option<i64>,
+) -> bool {
+    let mut frame = json!({ "type": "bot_sync" });
+    if let Some(bid) = bot_id {
+        frame["botId"] = json!(bid);
+    }
+    if let Some(rev) = revision {
+        frame["revision"] = json!(rev);
+    }
+    send_to_node_conns(transport, node_id, WsKind::NodeAgent, &frame.to_string())
+}
+
+/// Pushes a non-fatal `bot_webhook` delivery frame immediately to an online host node's `NodeAgent` socket.
+pub fn push_bot_webhook_to_node(
+    transport: &dyn WsTransport,
+    node_id: &str,
+    delivery: &Value,
+) -> bool {
+    let frame = json!({
+        "type": "bot_webhook",
+        "delivery": delivery,
+    })
+    .to_string();
+    send_to_node_conns(transport, node_id, WsKind::NodeAgent, &frame)
+}
+
 pub(super) fn broadcast_nodes_to_browsers_excluding<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,

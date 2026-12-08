@@ -170,7 +170,7 @@ pub use nodes::{
     authenticate_node, broadcast_magpie_sync_to_nodes, broadcast_nodes_to_browsers,
     build_node_browser_initial_frames, build_node_browser_initial_frames_with_version,
     http_node_create, http_node_delete, http_node_delete_at, http_node_rename, http_nodes_list,
-    push_pending_node_deletes,
+    push_bot_sync_to_node, push_bot_webhook_to_node, push_pending_node_deletes,
 };
 pub use relay::build_relay_node_welcome;
 pub use relay_http::{

@@ -3,7 +3,7 @@ pub use pika_backend::routing::{
     is_tail_ingest_route, parse_worker_route, resolve_worker_request,
 };
 pub use pika_backend::{
-    auth, handlers, jobs, memory, read, routing, split_rpc, telemetry_api, ui, ws_hub,
+    auth, bots, handlers, jobs, memory, read, routing, split_rpc, telemetry_api, ui, ws_hub,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -1547,7 +1547,12 @@ mod entrypoints {
             .with_headers(forward_headers)
             .with_redirect(worker::RequestRedirect::Manual);
         if !matches!(req.method(), Method::Get | Method::Head) {
-            let body = match read_req_stream_capped(&mut req, DO_MAX_CONTROL_RPC_BYTES).await {
+            let max_bytes = if resolved.rel_path.starts_with("/api/webhooks/v1/") {
+                pika_backend::bots::MAX_WEBHOOK_BODY_BYTES
+            } else {
+                DO_MAX_CONTROL_RPC_BYTES
+            };
+            let body = match read_req_stream_capped(&mut req, max_bytes).await {
                 Ok(b) => b,
                 Err(413) => return json_err(413, &req_id, "payload_too_large"),
                 Err(_) => return json_err(400, &req_id, "bad_request"),
