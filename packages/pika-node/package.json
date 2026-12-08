@@ -1,6 +1,6 @@
 {
 	"name": "@pika/node",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"private": true,
 	"description": "Pika node daemon: PTYs, headless screens, files, checkouts, and managed agent processes over end-to-end encrypted channels (docs/specs/NODE.md).",
 	"type": "module",

@@ -292,7 +292,7 @@ function writeWorkspacePackageShim({ pkgName, stagedPkgDir, shimDir, relativePac
 		`${JSON.stringify(
 			{
 				name: pkgName,
-				version: typeof rawPkg.version === "string" ? rawPkg.version : "0.1.0",
+				version: typeof rawPkg.version === "string" ? rawPkg.version : "0.2.0",
 				private: true,
 				type: "module",
 				exports: shimExports,

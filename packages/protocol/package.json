@@ -1,6 +1,6 @@
 {
 	"name": "@pika/protocol",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"private": true,
 	"description": "Zero-dependency Pika node wire protocol and WebCrypto E2E channel layer (docs/specs/NODE.md).",
 	"type": "module",

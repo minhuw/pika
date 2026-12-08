@@ -5,8 +5,8 @@ import { chmodSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-export const VERSION = "0.1.0";
-export const BUILD_NUMBER = 1;
+export const VERSION = "0.2.0";
+export const BUILD_NUMBER = 2;
 
 export interface Paths {
 	home: string;

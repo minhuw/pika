@@ -13,7 +13,7 @@ out_dir="$crate_dir/dist"
 install_dir="$HOME/Library/Application Support/Pika"
 bundle_name="PikaRtcHelper.app"
 bundle_id="dev.pika.rtc-helper"
-bundle_version="${PIKA_RTC_HELPER_VERSION:-0.1.0}"
+bundle_version="${PIKA_RTC_HELPER_VERSION:-0.2.0}"
 sign_identity="${PIKA_MACOS_SIGN_IDENTITY:-${CSC_NAME:--}}"
 no_install=0
 skip_sign=0
@@ -29,7 +29,7 @@ Options:
                            (default: crates/pika-rtc-helper/dist)
   --install-dir <dir>      Target install parent directory
                            (default: ~/Library/Application Support/Pika)
-  --version <ver>          CFBundleShortVersionString / CFBundleVersion (default: 0.1.0)
+  --version <ver>          CFBundleShortVersionString / CFBundleVersion (default: 0.2.0)
   --sign-identity <id>     codesign identity (default: $PIKA_MACOS_SIGN_IDENTITY, $CSC_NAME, or '-' for ad-hoc)
   --no-install             Build PikaRtcHelper.app in --out-dir without installing into --install-dir
   --skip-sign              Skip codesign (for non-macOS inspection only)

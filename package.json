@@ -1,6 +1,6 @@
 {
 	"name": "pika",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"private": true,
 	"description": "Standalone Pika monorepo — Rust control plane, Cloudflare Worker, local node daemon, headless agent modules, web app, and Electron desktop shell.",
 	"type": "module",

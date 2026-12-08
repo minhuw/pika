@@ -213,7 +213,7 @@ afterAll(async () => {
 describe("node link through a forwarding server", () => {
     it("connects with ?v=2, says hello with its key, and answers pings", async () => {
         expect(server.connectUrl).toBe("/api/node/v1/connect?v=2");
-        expect(server.hello).toMatchObject({ type: "hello", version: "0.1.0", protocolVersions: [1] });
+        expect(server.hello).toMatchObject({ type: "hello", version: "0.2.0", protocolVersions: [1] });
         const identity = await loadIdentity(home, false);
         expect(server.hello!.publicKey).toBe(toBase64Url(identity.spki));
         const pong = new Promise<void>(resolve => server.node!.once("message", data => { if (JSON.parse(data.toString()).type === "pong") resolve(); }));
