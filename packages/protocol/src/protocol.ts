@@ -130,7 +130,15 @@ export const SETUP_ROLE = "setup";
 export const SETUP_ENV = { worktree: "PIKA_WORKTREE_PATH", checkout: "PIKA_CHECKOUT_PATH", branch: "PIKA_WORKTREE_BRANCH" } as const;
 export const SERVICE_TIERS = ["standard", "fast", "flex"] as const;
 export const AGENT_KINDS = ["agent", "conversation"] as const;
-export const STOP_TASK_KINDS = ["subagent", "herder_launch", "herder_run", "council"] as const;
+export const STOP_TASK_KINDS = ["subagent", "herder_launch", "herder_run", "council", "worker"] as const;
+export const ORCHESTRATION_CARD_STATUSES = ["todo", "doing", "blocked", "done", "failed", "dropped"] as const;
+export const ORCHESTRATION_WORKER_KINDS = ["agent", "swarm", "herder", "council"] as const;
+export const ORCHESTRATION_WORKER_STATUSES = ["queued", "running", "waiting", "blocked", "done", "failed", "stopped"] as const;
+export const ORCHESTRATION_WORKTREE_STATUSES = ["active", "merged", "conflict", "kept", "cleaned"] as const;
+export const ORCHESTRATION_HERDER_STOP_SCOPES = ["launch", "run"] as const;
+export const ORCHESTRATION_COMMAND_ACTIONS = [
+	"set_swarm", "set_selfdrive", "board_clear", "worker_steer", "worker_stop", "herder_stop", "council_stop",
+] as const;
 /** The longest name a user may give a terminal or a checkout, in UTF-16 units. */
 export const TERMINAL_LABEL = 120;
 export const CHECKOUT_NAME = 120;
@@ -233,7 +241,7 @@ const s = {
 	openObj: <S extends Shape>(shape: S): ObjSchema<Record<string, unknown> & InferShape<S>, S> =>
 		makeObj<S, Record<string, unknown> & InferShape<S>>(shape),
 	empty: makeObj<Record<never, never>, Record<never, never>>({}),
-	disc: <Tag extends string, M extends Record<string, ObjSchema<any, any>>, F extends Schema<any> = Schema<never>>(
+	disc: <Tag extends string, M extends Record<string, Schema<any> & { readonly parseFields: ParseFields }>, F extends Schema<any> = Schema<never>>(
 		tag: Tag,
 		variants: M,
 		fallback?: F,
@@ -618,6 +626,7 @@ const stopTaskTargetSchema = s.disc("kind", {
 	herder_launch: s.exact({ runId: safeId }),
 	herder_run: s.exact({ runId: safeId }),
 	council: s.exact({ councilId: safeId }),
+	worker: s.exact({ workerId: safeId }),
 });
 export type StopTaskTarget = Infer<typeof stopTaskTargetSchema>;
 export const isStopTaskTarget = s.guard(stopTaskTargetSchema);
@@ -625,6 +634,84 @@ export const isStopTaskTarget = s.guard(stopTaskTargetSchema);
 const agentStopTaskResultSchema = s.obj({ stopped: s.bool, scope: stopTaskScope, abortedIds: s.opt(s.arr(safeId, 1_024)) });
 export type AgentStopTaskResult = Infer<typeof agentStopTaskResultSchema>;
 export const isAgentStopTaskResult = s.guard(agentStopTaskResultSchema);
+
+const orchestrationBoardCardStatusSchema = s.lit(...ORCHESTRATION_CARD_STATUSES);
+export type OrchestrationBoardCardStatus = Infer<typeof orchestrationBoardCardStatusSchema>;
+const orchestrationBoardCardSchema = s.obj({
+	id: label(128), title: nonBlankString(1_024), status: orchestrationBoardCardStatusSchema,
+	workerId: s.opt(label(160)), agent: s.opt(label(256)), note: s.opt(str(8 * KiB)),
+	createdBy: s.opt(label(256)), updatedBy: s.opt(label(256)), createdAt: s.opt(time), updatedAt: s.opt(time),
+});
+export type OrchestrationBoardCard = Infer<typeof orchestrationBoardCardSchema>;
+
+const orchestrationBoardSchema = s.obj({
+	version: s.lit(1), sessionId: s.opt(safeId), updatedAt: s.opt(time), cards: s.arr(orchestrationBoardCardSchema, 512),
+});
+export type OrchestrationBoard = Infer<typeof orchestrationBoardSchema>;
+
+const orchestrationWorktreeStatusSchema = s.lit(...ORCHESTRATION_WORKTREE_STATUSES);
+export type OrchestrationWorktreeStatus = Infer<typeof orchestrationWorktreeStatusSchema>;
+const orchestrationWorkerWorktreeSchema = s.obj({
+	path: absPath, branch: label(255), baseHead: s.opt(label(128)), status: orchestrationWorktreeStatusSchema,
+	conflictFiles: s.opt(s.arr(nonEmptyBounded(LIMITS.maxPathBytes), 512)), diffStat: s.opt(str(16 * KiB)),
+});
+export type OrchestrationWorkerWorktree = Infer<typeof orchestrationWorkerWorktreeSchema>;
+
+const orchestrationWorkerKindSchema = s.lit(...ORCHESTRATION_WORKER_KINDS);
+export type OrchestrationWorkerKind = Infer<typeof orchestrationWorkerKindSchema>;
+const orchestrationWorkerStatusSchema = s.lit(...ORCHESTRATION_WORKER_STATUSES);
+export type OrchestrationWorkerStatus = Infer<typeof orchestrationWorkerStatusSchema>;
+const orchestrationWorkerSchema = s.obj({
+	id: label(160), parentId: s.opt(label(160)), kind: orchestrationWorkerKindSchema, role: label(128),
+	description: s.opt(str(4 * KiB)), status: orchestrationWorkerStatusSchema, model: s.opt(label(256)),
+	sessionId: s.opt(safeId), sessionFile: s.opt(absPath), activeTool: s.opt(label(128)),
+	output: s.opt(str(64 * KiB)), error: s.opt(str(16 * KiB)),
+	cardId: s.opt(label(128)), runId: s.opt(safeId), stepId: s.opt(label(160)), councilId: s.opt(safeId),
+	worktree: s.opt(orchestrationWorkerWorktreeSchema),
+	startedAt: s.opt(time), updatedAt: s.opt(time), finishedAt: s.opt(time),
+});
+export type OrchestrationWorker = Infer<typeof orchestrationWorkerSchema>;
+
+const orchestrationHerderStepSchema = s.obj({
+	stepId: label(160), label: label(256), role: s.opt(label(128)), status: label(64), running: s.bool,
+	attempt: s.opt(int(0)), workerId: s.opt(label(160)), sessionId: s.opt(safeId),
+	summary: s.opt(str(8 * KiB)), worktreeBranch: s.opt(label(255)),
+});
+export type OrchestrationHerderStep = Infer<typeof orchestrationHerderStepSchema>;
+
+const orchestrationHerderRunSchema = s.obj(
+	{
+		runId: safeId, title: label(256), status: label(64), running: s.bool, launchActive: s.bool,
+		goal: s.opt(str(16 * KiB)), planSummary: s.opt(str(16 * KiB)),
+		completedSteps: s.opt(int(0)), totalSteps: s.opt(int(0)),
+		steps: s.arr(orchestrationHerderStepSchema, 256),
+	},
+	{ refine: r => r.completedSteps === undefined || r.totalSteps === undefined || r.completedSteps <= r.totalSteps },
+);
+export type OrchestrationHerderRun = Infer<typeof orchestrationHerderRunSchema>;
+
+const orchestrationCouncilAdvisorSchema = s.obj({
+	advisorId: label(160), label: label(256), role: s.opt(label(128)), model: s.opt(label(256)),
+	status: label(64), running: s.bool, workerId: s.opt(label(160)), sessionId: s.opt(safeId), summary: s.opt(str(8 * KiB)),
+});
+export type OrchestrationCouncilAdvisor = Infer<typeof orchestrationCouncilAdvisorSchema>;
+
+const orchestrationCouncilSchema = s.obj({
+	councilId: safeId, title: label(256), status: label(64), running: s.bool, phase: s.opt(label(128)),
+	advisors: s.arr(orchestrationCouncilAdvisorSchema, 64),
+});
+export type OrchestrationCouncil = Infer<typeof orchestrationCouncilSchema>;
+
+const orchestrationStateSnapshotSchema = s.obj(
+	{
+		version: s.lit(1), sessionId: safeId, updatedAt: time, swarmActive: s.bool,
+		board: orchestrationBoardSchema, workers: s.arr(orchestrationWorkerSchema, 256),
+		herderRuns: s.arr(orchestrationHerderRunSchema, 64), councils: s.arr(orchestrationCouncilSchema, 64),
+	},
+	{ refine: snap => utf8Length(JSON.stringify(snap)) <= LIMITS.maxAgentEventBytes },
+);
+export type OrchestrationStateSnapshot = Infer<typeof orchestrationStateSnapshotSchema>;
+export const isOrchestrationStateSnapshot = s.guard(orchestrationStateSnapshotSchema);
 
 const diffReviewPayload = s.obj({
 	path: str(LIMITS.maxPathBytes), before: str(512 * KiB), after: str(512 * KiB), tool: s.opt(s.lit("edit", "write")),
@@ -800,6 +887,28 @@ export type AgentPrewarmStatus = Infer<typeof agentPrewarmStatusSchema>;
 const agentPrewarmResultSchema = s.obj({ status: agentPrewarmStatusSchema, agentId: id });
 export const isAgentPrewarmResult: Check = agentPrewarmResultSchema.check;
 
+const orchestrationHerderStopScopeSchema = s.lit(...ORCHESTRATION_HERDER_STOP_SCOPES);
+export type OrchestrationHerderStopScope = Infer<typeof orchestrationHerderStopScopeSchema>;
+
+const orchestrationCommandSchema = s.disc("action", {
+	set_swarm: s.obj({ enabled: s.bool }),
+	set_selfdrive: s.obj({ enabled: s.bool }),
+	board_clear: s.empty,
+	worker_steer: s.obj({ workerId: safeId, message: nonBlankString(LIMITS.maxAgentCommandBytes) }),
+	worker_stop: s.obj({ workerId: safeId }),
+	herder_stop: s.obj({ runId: safeId, scope: s.opt(orchestrationHerderStopScopeSchema) }),
+	council_stop: s.obj({ councilId: safeId }),
+});
+export type OrchestrationCommandAction = Infer<typeof orchestrationCommandSchema>["action"];
+export type OrchestrationControlCommand =
+	| { type?: "orchestration"; action: "set_swarm"; enabled: boolean }
+	| { type?: "orchestration"; action: "set_selfdrive"; enabled: boolean }
+	| { type?: "orchestration"; action: "board_clear" }
+	| { type?: "orchestration"; action: "worker_steer"; workerId: string; message: string }
+	| { type?: "orchestration"; action: "worker_stop"; workerId: string }
+	| { type?: "orchestration"; action: "herder_stop"; runId: string; scope?: OrchestrationHerderStopScope }
+	| { type?: "orchestration"; action: "council_stop"; councilId: string };
+
 const agentMsgBase = { message: nonEmptyBounded(LIMITS.maxAgentCommandBytes), images: s.opt(s.arr(agentImageSchema, LIMITS.maxAgentImages)) };
 const agentCommandSchema = s.disc("type", {
 	prompt: s.obj({ ...agentMsgBase, streamingBehavior: s.opt(s.lit("steer", "followUp")) }),
@@ -816,8 +925,12 @@ const agentCommandSchema = s.disc("type", {
 		targetId: safeId, summarize: s.opt(s.bool), customInstructions: s.opt(str(64 * KiB)),
 		replaceInstructions: s.opt(s.bool), label: s.opt(label(256)),
 	}),
+	orchestration: orchestrationCommandSchema,
 });
 export type AgentCommand = Infer<typeof agentCommandSchema>;
+export type AgentOrchestrationCommand = Extract<AgentCommand, { type: "orchestration" }>;
+export const isAgentOrchestrationCommand = (value: unknown): value is AgentOrchestrationCommand =>
+	data(value, "type") === "orchestration" && orchestrationCommandSchema.check(value);
 
 const agentUiResponseSchema = s.union(
 	s.exact({ value: str(LIMITS.maxAgentCommandBytes) }),
@@ -843,6 +956,7 @@ const agentEventVariants = {
 	subagents_telemetry: s.obj({ agentId: id, payload: anyObj }),
 	herder_run: s.obj({ agentId: id, runId: safeId, payload: anyObj }),
 	processes_state: s.obj({ agentId: id, processes: s.arr(anyObj, 256) }),
+	orchestration_state: s.obj({ agentId: id, snapshot: orchestrationStateSnapshotSchema }),
 	extension_ui_request: s.obj({ agentId: id, request: pendingAgentUIRequest }),
 };
 export type AgentMessageUpdateEvent = Tagged<"type", "message_update", typeof agentEventVariants.message_update>;
@@ -851,6 +965,7 @@ export type AgentHostExitEvent = Tagged<"type", "host_exit", typeof agentEventVa
 export type AgentSubagentsTelemetryEvent = Tagged<"type", "subagents_telemetry", typeof agentEventVariants.subagents_telemetry>;
 export type AgentHerderRunEvent = Tagged<"type", "herder_run", typeof agentEventVariants.herder_run>;
 export type AgentProcessesStateEvent = Tagged<"type", "processes_state", typeof agentEventVariants.processes_state>;
+export type AgentOrchestrationStateEvent = Tagged<"type", "orchestration_state", typeof agentEventVariants.orchestration_state>;
 export type AgentExtensionUIRequestEvent = Tagged<"type", "extension_ui_request", typeof agentEventVariants.extension_ui_request>;
 const agentEventPayloadSchema = s.disc("type", agentEventVariants, s.openObj({ type: label(128) }));
 export type AgentEventPayload = Infer<typeof agentEventPayloadSchema>;

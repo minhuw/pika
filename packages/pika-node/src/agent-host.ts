@@ -45,6 +45,7 @@ import {
 	getCouncilHostStop,
 	getHerderHostStop,
 	getHostConfig,
+	getOrchestrationBridge,
 	getOrCreateSessionModesRegistry,
 	getOrCreateSwarmBoardsRegistry,
 	getSubagentsHostStop,
@@ -683,8 +684,24 @@ export function computeTotalActiveDescendants(sessionId: string | undefined, act
 /**
  * Routes typed `agent.stopTask` targets to the trusted host stop hooks in `@pika/agent-modules/runtime-registry`.
  */
-export async function dispatchHostStopTask(target: StopTaskTarget): Promise<AgentStopTaskResult> {
+export async function dispatchHostStopTask(target: StopTaskTarget, sessionId = ""): Promise<AgentStopTaskResult> {
 	switch (target.kind) {
+		case "worker": {
+			const bridge = getOrchestrationBridge();
+			if (bridge) {
+				const res = await bridge.stopTarget(sessionId, { kind: "worker", id: target.workerId, workerId: target.workerId });
+				return res.stopped
+					? { stopped: true, scope: "worker", abortedIds: [target.workerId] }
+					: { stopped: false, scope: "worker" };
+			}
+			const stopFn = getSubagentsHostStop();
+			if (!stopFn) return { stopped: false, scope: "worker" };
+			const rawIds = stopFn(target.workerId);
+			const abortedIds = Array.isArray(rawIds) ? rawIds.filter((id): id is string => typeof id === "string" && id.length > 0) : [];
+			return abortedIds.length > 0
+				? { stopped: true, scope: "worker", abortedIds }
+				: { stopped: false, scope: "worker" };
+		}
 		case "subagent": {
 			const stopFn = getSubagentsHostStop();
 			if (!stopFn) return { stopped: false, scope: "subagent" };
@@ -2367,7 +2384,7 @@ async function runWorkerMain(): Promise<void> {
 				return;
 			}
 			case "stop_task": {
-				void dispatchHostStopTask(msg.target).then(
+				void dispatchHostStopTask(msg.target, runtime?.session.sessionId ?? "").then(
 					(result) => {
 						if (runtime) {
 							emitStatus(effectiveRunState(runtime.session), runtime.session);

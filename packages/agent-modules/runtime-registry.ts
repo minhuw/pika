@@ -25,6 +25,7 @@ export const RUNTIME_REGISTRY_KEYS = {
 	herderHostStop: Symbol.for("pi-extensions.herder.host-stop"),
 	councilHostStop: Symbol.for("pi-extensions.council.host-stop"),
 	activeDescendants: Symbol.for("pi-extensions.active-descendants"),
+	orchestration: Symbol.for("pi-pika.orchestration"),
 } as const;
 
 export type GlobalSlotStore = Record<PropertyKey, unknown>;
@@ -910,4 +911,224 @@ export function subscribeActiveDescendants(
 	return () => {
 		reg.listeners.delete(listener);
 	};
+}
+
+// ---------------------------------------------------------------------------
+// 14. Unified Orchestration Snapshot & Host Bridge (`pi-pika.orchestration`)
+
+export const ORCHESTRATION_CARD_STATUSES = ["todo", "doing", "blocked", "done", "failed", "dropped"] as const;
+export type OrchestrationBoardCardStatus = (typeof ORCHESTRATION_CARD_STATUSES)[number];
+
+export const ORCHESTRATION_WORKER_KINDS = ["agent", "swarm", "herder", "council"] as const;
+export type OrchestrationWorkerKind = (typeof ORCHESTRATION_WORKER_KINDS)[number];
+
+export const ORCHESTRATION_WORKER_STATUSES = [
+	"queued",
+	"running",
+	"waiting",
+	"blocked",
+	"done",
+	"failed",
+	"stopped",
+] as const;
+export type OrchestrationWorkerStatus = (typeof ORCHESTRATION_WORKER_STATUSES)[number];
+
+export const ORCHESTRATION_WORKTREE_STATUSES = ["active", "merged", "conflict", "kept", "cleaned"] as const;
+export type OrchestrationWorktreeStatus = (typeof ORCHESTRATION_WORKTREE_STATUSES)[number];
+
+export const ORCHESTRATION_STOP_TARGET_KINDS = [
+	"worker",
+	"subagent",
+	"herder_launch",
+	"herder_run",
+	"council",
+] as const;
+export type OrchestrationStopTargetKind = (typeof ORCHESTRATION_STOP_TARGET_KINDS)[number];
+
+export const ORCHESTRATION_HERDER_STOP_SCOPES = ["launch", "run"] as const;
+export type OrchestrationHerderStopScope = (typeof ORCHESTRATION_HERDER_STOP_SCOPES)[number];
+
+export const ORCHESTRATION_COMMAND_ACTIONS = [
+	"set_swarm",
+	"set_selfdrive",
+	"board_clear",
+	"worker_steer",
+	"worker_stop",
+	"herder_stop",
+	"council_stop",
+] as const;
+export type OrchestrationCommandAction = (typeof ORCHESTRATION_COMMAND_ACTIONS)[number];
+
+export interface OrchestrationBoardCard {
+	id: string;
+	title: string;
+	status: OrchestrationBoardCardStatus;
+	workerId?: string;
+	agent?: string;
+	note?: string;
+	createdBy?: string;
+	updatedBy?: string;
+	createdAt?: number;
+	updatedAt?: number;
+}
+
+export interface OrchestrationBoard {
+	version: 1;
+	sessionId?: string;
+	updatedAt?: number;
+	cards: OrchestrationBoardCard[];
+}
+
+export interface OrchestrationWorkerWorktree {
+	path: string;
+	branch: string;
+	baseHead?: string;
+	status: OrchestrationWorktreeStatus;
+	conflictFiles?: string[];
+	diffStat?: string;
+}
+
+export interface OrchestrationWorker {
+	id: string;
+	parentId?: string;
+	kind: OrchestrationWorkerKind;
+	role: string;
+	description?: string;
+	status: OrchestrationWorkerStatus;
+	model?: string;
+	sessionId?: string;
+	sessionFile?: string;
+	activeTool?: string;
+	output?: string;
+	error?: string;
+	cardId?: string;
+	runId?: string;
+	stepId?: string;
+	councilId?: string;
+	worktree?: OrchestrationWorkerWorktree;
+	startedAt?: number;
+	updatedAt?: number;
+	finishedAt?: number;
+}
+
+export interface OrchestrationHerderStep {
+	stepId: string;
+	label: string;
+	role?: string;
+	status: string;
+	running: boolean;
+	attempt?: number;
+	workerId?: string;
+	sessionId?: string;
+	summary?: string;
+	worktreeBranch?: string;
+}
+
+export interface OrchestrationHerderRun {
+	runId: string;
+	title: string;
+	status: string;
+	running: boolean;
+	launchActive: boolean;
+	goal?: string;
+	planSummary?: string;
+	completedSteps?: number;
+	totalSteps?: number;
+	steps: OrchestrationHerderStep[];
+}
+
+export interface OrchestrationCouncilAdvisor {
+	advisorId: string;
+	label: string;
+	role?: string;
+	model?: string;
+	status: string;
+	running: boolean;
+	workerId?: string;
+	sessionId?: string;
+	summary?: string;
+}
+
+export interface OrchestrationCouncil {
+	councilId: string;
+	title: string;
+	status: string;
+	running: boolean;
+	phase?: string;
+	advisors: OrchestrationCouncilAdvisor[];
+}
+
+export interface OrchestrationStateSnapshot {
+	version: 1;
+	sessionId: string;
+	updatedAt: number;
+	swarmActive: boolean;
+	board: OrchestrationBoard;
+	workers: OrchestrationWorker[];
+	herderRuns: OrchestrationHerderRun[];
+	councils: OrchestrationCouncil[];
+}
+
+export type OrchestrationControlCommand =
+	| { type?: "orchestration"; action: "set_swarm"; enabled: boolean }
+	| { type?: "orchestration"; action: "set_selfdrive"; enabled: boolean }
+	| { type?: "orchestration"; action: "board_clear" }
+	| { type?: "orchestration"; action: "worker_steer"; workerId: string; message: string }
+	| { type?: "orchestration"; action: "worker_stop"; workerId: string }
+	| { type?: "orchestration"; action: "herder_stop"; runId: string; scope?: OrchestrationHerderStopScope }
+	| { type?: "orchestration"; action: "council_stop"; councilId: string };
+
+export interface OrchestrationCommandResult {
+	ok: boolean;
+	error?: string;
+	snapshot?: OrchestrationStateSnapshot;
+}
+
+export interface OrchestrationStopTarget {
+	kind: OrchestrationStopTargetKind;
+	id?: string;
+	workerId?: string;
+	subagentId?: string;
+	runId?: string;
+	councilId?: string;
+}
+
+export interface OrchestrationStopResult {
+	ok: boolean;
+	stopped: boolean;
+	alreadyStopped?: boolean;
+	error?: string;
+}
+
+export interface OrchestrationHostBridge {
+	getSnapshot(sessionId: string): OrchestrationStateSnapshot | undefined;
+	subscribe(listener: (snapshot: OrchestrationStateSnapshot) => void): () => void;
+	dispatchCommand(sessionId: string, command: OrchestrationControlCommand): Promise<OrchestrationCommandResult>;
+	stopTarget(sessionId: string, target: OrchestrationStopTarget): Promise<OrchestrationStopResult>;
+	countActive(sessionId?: string): number;
+}
+
+export function getOrchestrationBridge(
+	store: GlobalSlotStore = defaultStore(),
+): OrchestrationHostBridge | undefined {
+	const raw = store[RUNTIME_REGISTRY_KEYS.orchestration];
+	if (!raw || typeof raw !== "object") return undefined;
+	const candidate = raw as Partial<OrchestrationHostBridge>;
+	if (
+		typeof candidate.getSnapshot === "function" &&
+		typeof candidate.subscribe === "function" &&
+		typeof candidate.dispatchCommand === "function" &&
+		typeof candidate.stopTarget === "function" &&
+		typeof candidate.countActive === "function"
+	) {
+		return candidate as OrchestrationHostBridge;
+	}
+	return undefined;
+}
+
+export function setOrchestrationBridge(
+	bridge: OrchestrationHostBridge | undefined,
+	store: GlobalSlotStore = defaultStore(),
+): void {
+	setProcessSlot(RUNTIME_REGISTRY_KEYS.orchestration, bridge, store);
 }

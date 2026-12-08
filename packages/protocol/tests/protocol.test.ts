@@ -2,19 +2,23 @@ import { describe, expect, it } from "vitest";
 import {
 	AGENT_KINDS, becameDone, CAPABILITIES, DEFAULT_CONVERSATION_TOOLS, displayFingerprint, encodeLine, ERROR_CODES,
 	fromBase64Url, isAgentAttachResult, isAgentChatroomSummary, isAgentContextUsage, isAgentInfo, isAgentKind,
-	isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentPrewarmResult, isAgentSlashCommand,
-	isAgentStopTaskResult, isAgentTelemetrySnapshot, isAgentToolHotspot, isAgentToolStatEntry, isAgentTurnTelemetry,
-	isBrowserInspectBox, isBrowserInspectResult, isCheckout, isCloneUrl, isConversationTools,
-	isOversizedSessionEntryStub, isServiceTier, isStopTaskTarget, isWorktree, LIMITS, LineDecoder, LineTooLong,
-	matchFingerprint, mergeState, PROTOCOL_VERSION, PROTOCOL_VERSIONS, parseBridgeMessage, parseChannelBody,
-	parseClientMessage, parseClientToServer, parseDaemonToBridge, parseNodeMessage, parseNodeToServer,
-	parseProgramStatus, parseServerToClient, parseServerToNode, SERVICE_TIERS, SETUP_ROLE, STOP_TASK_KINDS,
-	toBase64Url, utf8Length, verifySdpSingleFingerprint,
+	isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentOrchestrationCommand,
+	isAgentPrewarmResult, isAgentSlashCommand, isAgentStopTaskResult, isAgentTelemetrySnapshot,
+	isAgentToolHotspot, isAgentToolStatEntry, isAgentTurnTelemetry, isBrowserInspectBox, isBrowserInspectResult,
+	isCheckout, isCloneUrl, isConversationTools, isOrchestrationStateSnapshot, isOversizedSessionEntryStub,
+	isServiceTier, isStopTaskTarget, isWorktree, LIMITS, LineDecoder, LineTooLong, matchFingerprint, mergeState,
+	ORCHESTRATION_CARD_STATUSES, ORCHESTRATION_COMMAND_ACTIONS, ORCHESTRATION_HERDER_STOP_SCOPES,
+	ORCHESTRATION_WORKER_KINDS, ORCHESTRATION_WORKER_STATUSES, ORCHESTRATION_WORKTREE_STATUSES,
+	PROTOCOL_VERSION, PROTOCOL_VERSIONS, parseBridgeMessage, parseChannelBody, parseClientMessage,
+	parseClientToServer, parseDaemonToBridge, parseNodeMessage, parseNodeToServer, parseProgramStatus,
+	parseServerToClient, parseServerToNode, SERVICE_TIERS, SETUP_ROLE, STOP_TASK_KINDS, toBase64Url, utf8Length,
+	verifySdpSingleFingerprint,
 	type AgentChatroomSummary, type AgentCommand, type AgentInfo, type AgentInitialPrompt, type AgentKind,
-	type AgentPrewarmStatus, type AgentSlashCommand, type AgentStopTaskResult, type AgentTelemetrySnapshot,
-	type AgentToolHotspot, type AgentToolStatEntry, type AgentTurnTelemetry, type BridgeStatus, type ClientKey,
-	type ConversationTools, type NodeEvent, type Parsed, type ProgramStatus, type Request, type Results,
-	type ServiceTier, type StopTaskTarget,
+	type AgentOrchestrationCommand, type AgentOrchestrationStateEvent, type AgentPrewarmStatus,
+	type AgentSlashCommand, type AgentStopTaskResult, type AgentTelemetrySnapshot, type AgentToolHotspot,
+	type AgentToolStatEntry, type AgentTurnTelemetry, type BridgeStatus, type ClientKey, type ConversationTools,
+	type NodeEvent, type OrchestrationControlCommand, type OrchestrationStateSnapshot, type Parsed,
+	type ProgramStatus, type Request, type Results, type ServiceTier, type StopTaskTarget,
 } from "../src/index.ts";
 
 const b64 = (length: number, fill = 7) => toBase64Url(new Uint8Array(length).fill(fill));
@@ -871,12 +875,13 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
 			withGetter({ browser: false, mcp: false, memory: true }, "web"),
 		]);
 
-		expect(STOP_TASK_KINDS).toEqual(["subagent", "herder_launch", "herder_run", "council"]);
+		expect(STOP_TASK_KINDS).toEqual(["subagent", "herder_launch", "herder_run", "council", "worker"]);
 		const validTargets: StopTaskTarget[] = [
 			{ kind: "subagent", subagentId: "subagent_1" },
 			{ kind: "herder_launch", runId: "20261204-075225-ab12" },
 			{ kind: "herder_run", runId: "20261204-075225-ab12" },
 			{ kind: "council", councilId: "council-1234abcd" },
+			{ kind: "worker", workerId: "worker_1" },
 		];
 		expectPred(isStopTaskTarget, validTargets.map(roundTrip), [
 			null, undefined, {},
@@ -885,6 +890,9 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
 			{ kind: "subagent" }, { kind: "subagent", runId: "r1" }, { kind: "subagent", subagentId: "../escape" },
 			{ kind: "subagent", subagentId: "-evil" }, { kind: "subagent", subagentId: "bad id" }, { kind: "subagent", subagentId: "" },
 			{ kind: "subagent", subagentId: "sa1", message: "direct prompt forbidden" },
+			{ kind: "worker" }, { kind: "worker", subagentId: "w1" }, { kind: "worker", workerId: "../escape" },
+			{ kind: "worker", workerId: "-evil" }, { kind: "worker", workerId: "bad id" }, { kind: "worker", workerId: "" },
+			{ kind: "worker", workerId: "w1", message: "extra field forbidden" },
 			{ kind: "herder_launch", councilId: "c1" }, { kind: "herder_run", runId: "r1", stepId: "step-1" },
 			{ kind: "council", runId: "r1" }, { kind: "council", councilId: "bad/id" },
 			withGetter({}, "kind"),
@@ -896,6 +904,7 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
 			{ stopped: true, scope: "herder_launch" },
 			{ stopped: true, scope: "herder_run", abortedIds: ["20261204-075225-ab12"] },
 			{ stopped: true, scope: "council", abortedIds: ["council-1234abcd"] },
+			{ stopped: true, scope: "worker", abortedIds: ["worker_1"] },
 		];
 		expectPred(isAgentStopTaskResult, stopResults.map(roundTrip), [
 			null, { stopped: "yes", scope: "subagent" }, { stopped: true, scope: "herder_step" },
@@ -1279,5 +1288,318 @@ describe("Phase 4 additive protocol bundle (agent.fast_spawn, agent.prewarm, age
 		expect(parseClientMessage(roundTrip({ type: "agent.command", id: "ac-2", agentId: "a1", command: thinkingOnly })).ok).toBe(true);
 		expect(parseClientMessage({ type: "agent.command", id: "ac-3", agentId: "a1", command: { type: "set_model", provider: "openai", modelId: "gpt-5", thinking: "turbo" } }))
 			.toEqual({ ok: false, reason: "invalid", type: "agent.command", id: "ac-3" });
+	});
+});
+
+describe("Unified Orchestration additive wire contract", () => {
+	const emptySnapshot: OrchestrationStateSnapshot = {
+		version: 1,
+		sessionId: "sess-orch-1",
+		updatedAt: now,
+		swarmActive: false,
+		board: { version: 1, sessionId: "sess-orch-1", updatedAt: now, cards: [] },
+		workers: [],
+		herderRuns: [],
+		councils: [],
+	};
+
+	const richSnapshot: OrchestrationStateSnapshot = {
+		version: 1,
+		sessionId: "sess-orch-1",
+		updatedAt: now,
+		swarmActive: true,
+		board: {
+			version: 1,
+			sessionId: "sess-orch-1",
+			updatedAt: now,
+			cards: [
+				{ id: "c1", title: "Design contract", status: "done", workerId: "w-1", agent: "orch-contract", createdBy: "coordinator", updatedBy: "orch-contract", createdAt: now - 10_000, updatedAt: now },
+				{ id: "c2", title: "Resolve merge conflict", status: "blocked", workerId: "w-2", note: "waiting on rebase" },
+			],
+		},
+		workers: [
+			{
+				id: "w-1",
+				kind: "swarm",
+				role: "architect",
+				description: "Implement unified contract",
+				status: "running",
+				model: "anthropic/claude-opus-4-6",
+				sessionId: "sess-w1",
+				sessionFile: "/tmp/sessions/sess-w1.jsonl",
+				activeTool: "edit",
+				output: "Updated protocol.ts",
+				cardId: "c1",
+				worktree: {
+					path: "/work/repo/.wt/w-1",
+					branch: "orch/w-1",
+					baseHead: "a".repeat(40),
+					status: "conflict",
+					conflictFiles: ["packages/protocol/src/protocol.ts"],
+					diffStat: "1 file changed, 42 insertions(+)",
+				},
+				startedAt: now - 5_000,
+				updatedAt: now,
+			},
+			{
+				id: "w-2",
+				parentId: "w-1",
+				kind: "herder",
+				role: "verifier",
+				status: "done",
+				runId: "run-1",
+				stepId: "step-1",
+				startedAt: now - 4_000,
+				updatedAt: now - 1_000,
+				finishedAt: now - 1_000,
+			},
+			{
+				id: "w-3",
+				kind: "council",
+				role: "caspar",
+				status: "failed",
+				error: "timeout",
+				councilId: "council-1",
+			},
+		],
+		herderRuns: [
+			{
+				runId: "run-1",
+				title: "Unified Orchestration",
+				status: "running",
+				running: true,
+				launchActive: true,
+				goal: "Ship Stage 1 & Stage 2",
+				planSummary: "Contract -> Kernel -> Node -> Web",
+				completedSteps: 1,
+				totalSteps: 4,
+				steps: [
+					{
+						stepId: "step-1",
+						label: "Contract foundation",
+						role: "architect",
+						status: "done",
+						running: false,
+						attempt: 1,
+						workerId: "w-2",
+						sessionId: "sess-step-1",
+						summary: "Landed contract",
+						worktreeBranch: "herder/run-1/step-1",
+					},
+				],
+			},
+		],
+		councils: [
+			{
+				councilId: "council-1",
+				title: "API Review",
+				status: "deliberating",
+				running: true,
+				phase: "round-1",
+				advisors: [
+					{
+						advisorId: "council-caspar",
+						label: "Caspar",
+						role: "security",
+						model: "magpie/gemini-4-carbon",
+						status: "running",
+						running: true,
+						workerId: "w-3",
+						sessionId: "sess-caspar",
+						summary: "Auditing bounds",
+					},
+				],
+			},
+		],
+	};
+
+	it("keeps PROTOCOL_VERSION = 1 and exposes canonical orchestration enum constants", () => {
+		expect(PROTOCOL_VERSION).toBe(1);
+		expect(PROTOCOL_VERSIONS).toEqual([1]);
+		expect(ORCHESTRATION_CARD_STATUSES).toEqual(["todo", "doing", "blocked", "done", "failed", "dropped"]);
+		expect(ORCHESTRATION_WORKER_KINDS).toEqual(["agent", "swarm", "herder", "council"]);
+		expect(ORCHESTRATION_WORKER_STATUSES).toEqual(["queued", "running", "waiting", "blocked", "done", "failed", "stopped"]);
+		expect(ORCHESTRATION_WORKTREE_STATUSES).toEqual(["active", "merged", "conflict", "kept", "cleaned"]);
+		expect(ORCHESTRATION_HERDER_STOP_SCOPES).toEqual(["launch", "run"]);
+		expect(ORCHESTRATION_COMMAND_ACTIONS).toEqual([
+			"set_swarm", "set_selfdrive", "board_clear", "worker_steer", "worker_stop", "herder_stop", "council_stop",
+		]);
+	});
+
+	it("validates every typed orchestration AgentCommand variant and rejects invalid or oversized inputs", () => {
+		const validCommands: AgentOrchestrationCommand[] = [
+			{ type: "orchestration", action: "set_swarm", enabled: true },
+			{ type: "orchestration", action: "set_swarm", enabled: false },
+			{ type: "orchestration", action: "set_selfdrive", enabled: true },
+			{ type: "orchestration", action: "set_selfdrive", enabled: false },
+			{ type: "orchestration", action: "board_clear" },
+			{ type: "orchestration", action: "worker_steer", workerId: "worker_1", message: "Focus on protocol tests" },
+			{ type: "orchestration", action: "worker_stop", workerId: "worker-1:sub" },
+			{ type: "orchestration", action: "herder_stop", runId: "20261208-run-1" },
+			{ type: "orchestration", action: "herder_stop", runId: "20261208-run-1", scope: "launch" },
+			{ type: "orchestration", action: "herder_stop", runId: "20261208-run-1", scope: "run" },
+			{ type: "orchestration", action: "council_stop", councilId: "council-abcd1234" },
+		];
+
+		// Compile-time assignability check: AgentOrchestrationCommand is assignable to both AgentCommand and OrchestrationControlCommand.
+		const asAgentCommands: AgentCommand[] = validCommands;
+		const asControlCommands: OrchestrationControlCommand[] = validCommands;
+		expect(asAgentCommands).toHaveLength(validCommands.length);
+		expect(asControlCommands).toHaveLength(validCommands.length);
+
+		for (const command of validCommands) {
+			const wireCmd = roundTrip(command);
+			expect(isAgentOrchestrationCommand(wireCmd), JSON.stringify(command)).toBe(true);
+			const req: Request<"agent.command"> = { type: "agent.command", id: "orch-1", agentId: "a1", command };
+			expect(parseClientMessage(roundTrip(req)), JSON.stringify(command)).toEqual({ ok: true, message: req });
+		}
+
+		// Tolerant reader: unknown future fields inside orchestration commands are accepted cleanly.
+		expect(
+			parseClientMessage({
+				type: "agent.command",
+				id: "orch-tol",
+				agentId: "a1",
+				command: { type: "orchestration", action: "set_swarm", enabled: true, futureOption: "v2" },
+			}).ok,
+		).toBe(true);
+
+		const invalidCommands: unknown[] = [
+			{ type: "orchestration" },
+			{ type: "orchestration", action: "unknown_action" },
+			{ type: "orchestration", action: "worker_kill", workerId: "w1" },
+			{ action: "board_clear" },
+			{ type: "orchestration", action: "set_swarm" },
+			{ type: "orchestration", action: "set_swarm", enabled: "yes" },
+			{ type: "orchestration", action: "set_swarm", enabled: 1 },
+			{ type: "orchestration", action: "set_selfdrive" },
+			{ type: "orchestration", action: "set_selfdrive", enabled: "false" },
+			{ type: "orchestration", action: "set_selfdrive", enabled: 0 },
+			{ type: "orchestration", action: "worker_steer", workerId: "w1" },
+			{ type: "orchestration", action: "worker_steer", message: "hello" },
+			{ type: "orchestration", action: "worker_steer", workerId: "", message: "hello" },
+			{ type: "orchestration", action: "worker_steer", workerId: "../escape", message: "hello" },
+			{ type: "orchestration", action: "worker_steer", workerId: "-evil", message: "hello" },
+			{ type: "orchestration", action: "worker_steer", workerId: "bad id", message: "hello" },
+			{ type: "orchestration", action: "worker_steer", workerId: "w".repeat(129), message: "hello" },
+			{ type: "orchestration", action: "worker_steer", workerId: "w1", message: "" },
+			{ type: "orchestration", action: "worker_steer", workerId: "w1", message: "   \n\t  " },
+			{ type: "orchestration", action: "worker_steer", workerId: "w1", message: "x".repeat(LIMITS.maxAgentCommandBytes + 1) },
+			{ type: "orchestration", action: "worker_stop" },
+			{ type: "orchestration", action: "worker_stop", workerId: "" },
+			{ type: "orchestration", action: "worker_stop", workerId: "../escape" },
+			{ type: "orchestration", action: "worker_stop", workerId: "-evil" },
+			{ type: "orchestration", action: "worker_stop", workerId: "bad/id" },
+			{ type: "orchestration", action: "herder_stop" },
+			{ type: "orchestration", action: "herder_stop", runId: "" },
+			{ type: "orchestration", action: "herder_stop", runId: "../escape" },
+			{ type: "orchestration", action: "herder_stop", runId: "run-1", scope: "step" },
+			{ type: "orchestration", action: "herder_stop", runId: "run-1", scope: 1 },
+			{ type: "orchestration", action: "council_stop" },
+			{ type: "orchestration", action: "council_stop", councilId: "" },
+			{ type: "orchestration", action: "council_stop", councilId: "../escape" },
+			{ type: "orchestration", action: "council_stop", councilId: "bad/id" },
+			withGetter({ type: "orchestration", action: "set_swarm" }, "enabled"),
+			withGetter({ action: "board_clear" }, "type"),
+		];
+
+		for (const command of invalidCommands) {
+			const ok = isAgentOrchestrationCommand(command);
+			expect(ok, ok ? `invalid: ${JSON.stringify(command)}` : undefined).toBe(false);
+			expect(parseClientMessage({ type: "agent.command", id: "orch-bad", agentId: "a1", command }))
+				.toEqual({ ok: false, reason: "invalid", type: "agent.command", id: "orch-bad" });
+		}
+	});
+
+	it("validates additive worker StopTaskTarget on agent.stopTask requests and replies", () => {
+		const req: Request<"agent.stopTask"> = { type: "agent.stopTask", id: "stw-1", agentId: "a1", target: { kind: "worker", workerId: "worker-42" } };
+		expect(parseClientMessage(roundTrip(req))).toEqual({ ok: true, message: req });
+		expect(parseClientMessage({ type: "agent.stopTask", id: "stw-bad", agentId: "a1", target: { kind: "worker", workerId: "../escape" } }))
+			.toEqual({ ok: false, reason: "invalid", type: "agent.stopTask", id: "stw-bad" });
+
+		const stopResult: Results["agent.stopTask"] = { stopped: true, scope: "worker", abortedIds: ["worker-42"] };
+		expect(isAgentStopTaskResult(roundTrip(stopResult))).toBe(true);
+		expect(parseNodeMessage(roundTrip({ type: "reply", id: "stw-1", result: stopResult })).ok).toBe(true);
+	});
+
+	it("validates OrchestrationStateSnapshot and agent.event orchestration_state with tolerant readers and bounds", () => {
+		const futureSnapshot = {
+			...richSnapshot,
+			futureTopField: "ok",
+			board: {
+				...richSnapshot.board,
+				futureBoardField: 1,
+				cards: [{ ...richSnapshot.board.cards[0]!, futureCardField: true }],
+			},
+			workers: [
+				{
+					...richSnapshot.workers[0]!,
+					futureWorkerField: "vNext",
+					worktree: { ...richSnapshot.workers[0]!.worktree!, futureWorktreeField: 42 },
+				},
+			],
+			herderRuns: [
+				{
+					...richSnapshot.herderRuns[0]!,
+					futureRunField: true,
+					steps: [{ ...richSnapshot.herderRuns[0]!.steps[0]!, futureStepField: "x" }],
+				},
+			],
+			councils: [
+				{
+					...richSnapshot.councils[0]!,
+					futureCouncilField: "y",
+					advisors: [{ ...richSnapshot.councils[0]!.advisors[0]!, futureAdvisorField: 3 }],
+				},
+			],
+		};
+
+		expectPred(isOrchestrationStateSnapshot, [
+			roundTrip(emptySnapshot),
+			roundTrip(richSnapshot),
+			roundTrip(futureSnapshot),
+		], [
+			null,
+			undefined,
+			{},
+			{ ...emptySnapshot, version: 2 },
+			{ ...emptySnapshot, sessionId: "../escape" },
+			{ ...emptySnapshot, updatedAt: -1 },
+			{ ...emptySnapshot, swarmActive: "yes" },
+			{ ...emptySnapshot, board: { version: 2, cards: [] } },
+			{ ...emptySnapshot, board: { version: 1, cards: [{ id: "c1", title: "x", status: "bogus" }] } },
+			{ ...emptySnapshot, board: { version: 1, cards: [{ id: "c1", title: "   ", status: "todo" }] } },
+			{ ...emptySnapshot, workers: [{ id: "w1", kind: "unknown", role: "r", status: "running" }] },
+			{ ...emptySnapshot, workers: [{ id: "w1", kind: "swarm", role: "r", status: "crashed" }] },
+			{ ...emptySnapshot, workers: [{ id: "w1", kind: "swarm", role: "r", status: "running", worktree: { path: "rel/path", branch: "b", status: "active" } }] },
+			{ ...emptySnapshot, workers: [{ id: "w1", kind: "swarm", role: "r", status: "running", worktree: { path: "/abs/path", branch: "b", status: "deleted" } }] },
+			{ ...emptySnapshot, workers: [{ id: "w1", kind: "swarm", role: "r", status: "running", sessionFile: "rel.jsonl" }] },
+			{ ...emptySnapshot, herderRuns: [{ runId: "r1", title: "T", status: "running", running: true, launchActive: false, completedSteps: 5, totalSteps: 3, steps: [] }] },
+			{ ...emptySnapshot, herderRuns: [{ runId: "../bad", title: "T", status: "running", running: true, launchActive: false, steps: [] }] },
+			{ ...emptySnapshot, councils: [{ councilId: "../bad", title: "C", status: "running", running: true, advisors: [] }] },
+			{ ...emptySnapshot, councils: [{ councilId: "c1", title: "C", status: "running", running: "yes", advisors: [] }] },
+			{
+				...emptySnapshot,
+				workers: Array.from({ length: 16 }, (_, i) => ({
+					id: `w-${i}`,
+					kind: "swarm" as const,
+					role: "worker",
+					status: "running" as const,
+					output: "x".repeat(60 * 1024),
+				})),
+			},
+			withGetter({ ...emptySnapshot }, "swarmActive"),
+		]);
+
+		const orchEvent: AgentOrchestrationStateEvent = { type: "orchestration_state", agentId: "a1", snapshot: richSnapshot };
+		const nodeMsg: NodeEvent = { type: "agent.event", agentId: "a1", generation: 1, seq: 7, event: orchEvent };
+		expect(parseNodeMessage(roundTrip(nodeMsg))).toEqual({ ok: true, message: nodeMsg });
+
+		expectParsed(parseNodeMessage, [], [
+			// Mismatched agentId must be rejected.
+			{ type: "agent.event", agentId: "a1", event: { type: "orchestration_state", agentId: "a2", snapshot: emptySnapshot } },
+			// Malformed snapshot must be rejected.
+			{ type: "agent.event", agentId: "a1", event: { type: "orchestration_state", agentId: "a1", snapshot: { ...emptySnapshot, version: 2 } } },
+		]);
 	});
 });

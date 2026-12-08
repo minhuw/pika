@@ -148,6 +148,8 @@ export function stopTaskTargetKey(target: StopTaskTarget): string {
 			return `herder_run:${target.runId}`;
 		case "council":
 			return `council:${target.councilId}`;
+		case "worker":
+			return `worker:${target.workerId}`;
 	}
 }
 
