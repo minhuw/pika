@@ -35,21 +35,24 @@ export type TimelineItem = Base &
 		| { kind: "raw"; label: string }
 	);
 
+export const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+	typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
+	return asRecord(value) !== undefined;
 }
 
 function str(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
 }
 
-export function contentText(content: unknown): string {
+export function contentText(content: unknown, separator = "\n"): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
 	return content
 		.filter((block): block is TextContent => isRecord(block) && block.type === "text" && typeof block.text === "string")
 		.map((block) => block.text)
-		.join("\n");
+		.join(separator);
 }
 
 export function contentImages(content: unknown): ImageContent[] {

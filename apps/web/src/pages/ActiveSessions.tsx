@@ -1,36 +1,26 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { Icon } from "../components/icons";
 import { ModelMark } from "../components/ModelName";
 import { useSigningOut } from "../components/Layout";
 import { MessageDialog } from "../components/MessageDialog";
 import { BUTTON, Callout, cx, EmptyState, ErrorState, Page, PageTitle, Pill, SkeletonLines } from "../components/ui";
-import { useApi } from "../lib/api";
 import { formatDateTime, formatRelative, plural } from "../lib/format";
 import { bareModelOf } from "../lib/model";
-import { LAYOUT_GUARD_MS, useNow, useSettling } from "../lib/hooks";
+import { LAYOUT_GUARD_MS, useSettling } from "../lib/hooks";
 import {
 	formatSince,
 	groupByDevice,
 	idsKey,
-	isRelayDisabled,
-	relayAvailability,
-	RELAY_EVENTS_KEY,
-	RELAY_POLL_MS,
-	RELAY_ROOMS_KEY,
-	RELAY_SESSIONS_KEY,
 	senderLabel,
 	sessionLabel,
 	shortReason,
 	targetLabel,
-	useOnlineSessions,
+	useRelayLiveFeed,
 	type RelayAvailability,
 } from "../lib/relay";
 import type { OnlineSession, RelayEvent, RelaySessionState } from "../lib/types";
 
-/** Relative times and online durations refresh this often between polls. */
-const CLOCK_MS = 10_000;
 /** Text longer than this, or than three lines, gets a Show more toggle even where nothing can be measured. */
 const LONG_TEXT = 280;
 
@@ -297,26 +287,8 @@ export function RelayOff({ availability }: { availability: Exclude<RelayAvailabi
 }
 
 export function ActiveSessionsPage({ chatroomsPath = "/chatrooms", embedded = false }: { chatroomsPath?: string; embedded?: boolean } = {}) {
-	const api = useApi();
-	const queryClient = useQueryClient();
 	const { signingOut } = useSigningOut();
-	// Polling stops while the tab is hidden (TanStack's refetchIntervalInBackground is off), and once signing out starts.
-	const { health, sessions, availability: sessionsAvailability } = useOnlineSessions(signingOut ? false : RELAY_POLL_MS);
-	const events = useQuery({
-		queryKey: RELAY_EVENTS_KEY,
-		queryFn: () => api.relayEvents(),
-		enabled: sessionsAvailability === "on",
-		staleTime: 0,
-		refetchInterval: (query) => (signingOut || isRelayDisabled(query.state.error) ? false : RELAY_POLL_MS),
-	});
-	useEffect(() => {
-		if (!signingOut) return;
-		void queryClient.cancelQueries({ queryKey: RELAY_SESSIONS_KEY });
-		void queryClient.cancelQueries({ queryKey: RELAY_EVENTS_KEY });
-		void queryClient.cancelQueries({ queryKey: RELAY_ROOMS_KEY });
-	}, [signingOut, queryClient]);
-	const availability = relayAvailability(health, sessions.error, events.error);
-	const now = useNow(true, CLOCK_MS);
+	const { health, sessions, events, availability, now } = useRelayLiveFeed({ signingOut });
 	const [messaging, setMessaging] = useState<OnlineSession | null>(null);
 	const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
 	// Rows come and go as sessions start and stop; buttons wait until the list settles before taking clicks.

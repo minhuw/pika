@@ -14,16 +14,16 @@ import {
 } from "../client";
 import {
 	sanitize, type AgentAttachEntry, type AgentCommand, type AgentImage, type AgentInfo, type AgentOrchestrationCommand, type AgentRunState,
-	type AgentSignal, type AgentStopTaskResult, type AgentUIResponse, type ClientRole, type OrchestrationStateSnapshot,
-	type OversizedSessionEntryStub, type PendingAgentUIRequest, type SessionEntryRecord, type StopTaskTarget,
+	type AgentSignal, type AgentStopTaskResult, type AgentThinkingLevel, type AgentUIResponse, type ClientRole, type OrchestrationStateSnapshot,
+	type OversizedSessionEntryStub, type PendingAgentUIRequest, type ServiceTier, type SessionEntryRecord, type StopTaskTarget,
 } from "../contract";
 import { loadFilePathsSWR } from "../file-list-cache";
 import type { NodeFiles } from "../files";
 import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta, type ResolvedApprovalRecord } from "../optimistic-ledger";
 import { AgentStreamTargetProvider, useAgentStream, useAgentStreamSource, useOptionalTargetAgentStream, type AgentStreamSource } from "./AgentStreamContext";
-import { ComposerAlertBanner, ComposerDock, type ComposerDockProps, type HarnessSlashCommand } from "./ComposerDock";
+import { ComposerAlertBanner, ComposerDock, type ComposerDockProps, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
 import { FloatingHighlightsCard, type FloatingHighlightsCardProps, type FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
-import { isThinkingLevel, type HarnessModelProvider } from "./modelPreferences";
+import { isThinkingLevel, saveLastSelection, type HarnessModelProvider } from "./modelPreferences";
 import { OrchestrationInspector } from "./OrchestrationInspector";
 import { parseOrchestrationView, resolveLiveOrchestrationSelection, type OrchestrationSelection } from "./orchestration";
 import { agentMark, StatusGlyph, WorkingRing } from "./status";
@@ -33,11 +33,33 @@ import {
 	useResolvedAgentHud, useTranscriptEntryLoaders, useTranscriptScrollSync,
 	type AgentThreadController, type ComposerServiceTierProp, type ComposerTelemetryProp, type HighlightsChatroomsProp,
 } from "./threadCanvasHooks";
+import { asRecord, contentImages, contentText } from "../../session/timeline";
 import { useDelayedPending } from "./useDelayedPending";
 import {
 	collectWorklogKeys, groupTranscriptEntries, hasVisibleTranscriptItems, StreamingBashBlock, StreamingThinkingBlock, WorklogGroupView,
 	type ApprovalResolutionItem, type AssistantProseItem, type TranscriptGroupItem,
 } from "./WorklogGroup";
+
+export interface AgentThreadDraftControls {
+	restoreDraft: (text: string) => void;
+	setError: (message: string | undefined) => void;
+	focusInput: () => void;
+}
+
+export interface AgentThreadDraftConfig {
+	content: ReactNode;
+	provider?: string;
+	modelId?: string;
+	thinking?: AgentThinkingLevel;
+	serviceTier?: ServiceTier;
+	sending?: boolean;
+	optimisticPrompt?: { id: string; text: string } | null;
+	onConsumeOptimisticPrompt?: () => void;
+	onSelectModel?: (provider: string, modelId: string, serviceTier?: ServiceTier, thinking?: AgentThinkingLevel) => void;
+	onThinkingChange?: (level: AgentThinkingLevel) => void;
+	onChangeServiceTier?: (tier: ServiceTier) => void | Promise<void>;
+	onSubmit?: (payload: ComposerSubmitPayload, controls: AgentThreadDraftControls) => void | Promise<void>;
+}
 
 export interface AgentThreadViewProps {
 	node: string;
@@ -78,7 +100,17 @@ export interface AgentThreadViewProps {
 	onSelectChatroom?: (room: string) => void;
 	streamSource?: AgentStreamSource | null;
 	availableCommands?: readonly HarnessSlashCommand[];
+	learnedCommands?: readonly HarnessSlashCommand[];
 	mutationMeta?: AgentMutationMeta;
+	surface?: "agent" | "conversation";
+	header?: ReactNode;
+	draft?: AgentThreadDraftConfig;
+	toolsBar?: ReactNode;
+	composerDisabled?: boolean;
+	composerPlaceholder?: string;
+	composerError?: string;
+	onDismissComposerError?: () => void;
+	composerClassName?: string;
 	compact?: boolean;
 	hideHeader?: boolean;
 	mountKey?: string;
@@ -89,27 +121,9 @@ export function loadFilePathsCached(files: NodeFiles, root: string, home?: strin
 	return loadFilePathsSWR(files, root, home ? { home } : undefined);
 }
 
-const asRecord = (value: unknown): Record<string, unknown> | undefined =>
-	value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 const isOversizedStub = (entry: AgentAttachEntry): entry is OversizedSessionEntryStub => "oversized" in entry && entry.oversized === true;
 const formatBytes = (size: number) =>
 	size < 1024 ? `${size} B` : size < 1024 * 1024 ? `${(size / 1024).toFixed(1)} KiB` : `${(size / (1024 * 1024)).toFixed(2)} MiB`;
-
-function extractTextFromContent(content: unknown): { text: string; images: AgentImage[] } {
-	if (typeof content === "string") return { text: content, images: [] };
-	if (!Array.isArray(content)) return { text: "", images: [] };
-	const textParts: string[] = [];
-	const images: AgentImage[] = [];
-	for (const block of content) {
-		const item = asRecord(block);
-		if (!item) continue;
-		if (item.type === "text" && typeof item.text === "string") textParts.push(item.text);
-		else if (item.type === "image" && typeof item.data === "string" && typeof item.mimeType === "string") {
-			images.push({ type: "image", data: item.data, mimeType: item.mimeType });
-		}
-	}
-	return { text: textParts.join(""), images };
-}
 
 const APPROVAL_BTN_PRESS =
 	"transition-[background-color,border-color,color,scale] duration-(--dur-press) ease-(--ease-out-cubic) active:scale-[var(--scale-press)] motion-reduce:transition-none";
@@ -604,12 +618,11 @@ export const SessionEntryView = memo(function SessionEntryView({
 	const role = typeof msg?.role === "string" ? msg.role : rec.type;
 
 	if (role === "user") {
-		const { text, images } = extractTextFromContent(msg?.content);
-		return <UserPromptBubble surfaceId={rec.id} entryId={rec.id} text={text} imageCount={images.length} optimistic={false} connected={connected} compact={compact} onFork={onFork} onNavigateTree={onNavigateTree} />;
+		return <UserPromptBubble surfaceId={rec.id} entryId={rec.id} text={contentText(msg?.content, "")} imageCount={contentImages(msg?.content).length} optimistic={false} connected={connected} compact={compact} onFork={onFork} onNavigateTree={onNavigateTree} />;
 	}
 	if (rec.type === "compaction") {
 		return (
-			<div className="flex items-center gap-3 py-1 text-[11.5px] text-subtle" data-entry-compaction={rec.id}>
+			<div className="flex items-center gap-3 py-1 text-[12px] text-subtle" data-entry-compaction={rec.id}>
 				<span className="h-px flex-1 bg-line" aria-hidden="true" />
 				<span>Context compacted</span>
 				<span className="h-px flex-1 bg-line" aria-hidden="true" />
@@ -827,8 +840,7 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 			const userRecord = !isOversizedStub(item.entry) ? (item.entry as SessionEntryRecord) : undefined;
 			const userMsg = userRecord ? asRecord(userRecord.message) : undefined;
 			if (userRecord && userMsg?.role === "user") {
-				const { text, images } = extractTextFromContent(userMsg.content);
-				nodes.push(<UserPromptBubble key={entryKey} surfaceId={entryKey} entryId={userRecord.id} text={text} imageCount={images.length} optimistic={false} surface={surface} connected={connected} compact={compact} onFork={onFork} onNavigateTree={onNavigateTree} />);
+				nodes.push(<UserPromptBubble key={entryKey} surfaceId={entryKey} entryId={userRecord.id} text={contentText(userMsg.content, "")} imageCount={contentImages(userMsg.content).length} optimistic={false} surface={surface} connected={connected} compact={compact} onFork={onFork} onNavigateTree={onNavigateTree} />);
 			} else {
 				nodes.push(<SessionEntryView key={entryKey} entry={item.entry} loadedContent={loadedEntries?.[item.entry.id]} loadingEntry={loadingEntries.has(item.entry.id)} connected={connected} compact={compact} {...(onReadEntry ? { onReadEntry } : {})} onFork={onFork} onNavigateTree={onNavigateTree} />);
 			}
@@ -995,7 +1007,7 @@ export interface AgentThreadTranscriptBodyProps
 		| "highlightsOpen" | "onCloseHighlights" | "onAttach" | "onDetach" | "onLoadMore" | "onReadEntry"
 		| "onCommand" | "onRespond" | "onStop" | "onStopTask" | "onArchive" | "onDelete" | "onOpenBrowser"
 		| "onOpenShell" | "chatrooms" | "onSelectChatroom" | "telemetry" | "streamSource" | "mutationMeta"
-		| "mountKey" | "compact" | "hideHeader"
+		| "mountKey" | "surface" | "compact" | "hideHeader"
 	> {
 	agent: AgentInfo;
 	visibleOptimisticPrompts: readonly OptimisticUserPrompt[];
@@ -1072,12 +1084,15 @@ export function buildAgentLiveComposerProps(opts: {
 	onPrewarm?: (agentId: string) => void; compact: boolean;
 }): Partial<ComposerDockProps> {
 	const { agent, thread, ctrl, onPrewarm, compact } = opts;
+	const isSpeculative = isSpeculativeAgentId(agent?.agentId);
 	return {
 		sessionModes: agent?.sessionModes,
 		...(agent?.botPermissionMode ? { botPermissionMode: agent.botPermissionMode } : {}),
 		onToggleSwarm: ctrl.handleToggleSwarm,
 		orchestrationState: thread?.orchestrationState, onOpenSwarmBoard: compact ? undefined : ctrl.handleOpenHighlights,
-		contextUsage: agent?.contextUsage, onCompact: () => void ctrl.runCmd({ type: "compact" }), compacting: ctrl.compacting,
+		contextUsage: agent?.contextUsage,
+		onCompact: !isSpeculative ? () => void ctrl.runCmd({ type: "compact" }) : undefined,
+		compacting: ctrl.compacting,
 		mutationMeta: ctrl.effectiveMutationMeta,
 		onAbort: () => void ctrl.runCmd({ type: "abort" }),
 		...(ctrl.agentId && onPrewarm ? { onPrewarm: () => onPrewarm(ctrl.agentId!) } : {}),
@@ -1089,8 +1104,9 @@ export function AgentThreadTranscriptBody({
 	node, home, agent, thread, connected, changedFileItems, onSelectChangedFile, highlightsOpen, onCloseHighlights,
 	onAttach, onDetach, onLoadMore, onReadEntry, onCommand, onRespond, onStop, onStopTask, onArchive, onDelete,
 	onOpenBrowser, onOpenShell, chatrooms, onSelectChatroom, telemetry, streamSource, mutationMeta, visibleOptimisticPrompts,
-	scrollPinTrigger = 0, mountKey, compact = false, hideHeader = false, renderInspector = true, onCommandError,
+	scrollPinTrigger = 0, mountKey, surface = "agent", compact = false, hideHeader = false, renderInspector = true, onCommandError,
 }: AgentThreadTranscriptBodyProps) {
+	const isConversation = surface === "conversation";
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
 	const agentId = agent.agentId;
 	const isSpeculative = isSpeculativeAgentId(agentId);
@@ -1206,17 +1222,32 @@ export function AgentThreadTranscriptBody({
 			)}
 
 			{interrupted && (
-				<div className="shrink-0 border-b border-line bg-red/5 px-5 py-2.5" data-agent-interrupted="">
-					<div className="mx-auto w-full max-w-[780px]">
-						<Callout tone="red" title="Agent worker exited unexpectedly (interrupted)">
-							<div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+				<div
+					className={isConversation ? "shrink-0 px-5 pb-2" : "shrink-0 border-b border-line bg-red/5 px-5 py-2.5"}
+					{...(isConversation ? { "data-conversation-interrupted": "" } : { "data-agent-interrupted": "" })}
+				>
+					<div className={cx("mx-auto w-full", isConversation ? "max-w-[760px]" : "max-w-[780px]")}>
+						<Callout tone="red" title={isConversation ? "Conversation worker exited unexpectedly" : "Agent worker exited unexpectedly (interrupted)"}>
+							<div className={cx("flex flex-wrap items-center justify-between gap-2", isConversation ? "text-[13px]" : "text-[12.5px]")}>
 								<span>
-									{thread?.hostExit
-										? `Worker exited${thread.hostExit.code !== null ? ` with code ${thread.hostExit.code}` : ""}${thread.hostExit.signal ? ` (${thread.hostExit.signal})` : ""}. `
-										: ""}
-									Pending tool calls were not auto-replayed to protect against duplicate side effects.
+									{isConversation ? (
+										"Send a message or click Continue to resume."
+									) : (
+										<>
+											{thread?.hostExit
+												? `Worker exited${thread.hostExit.code !== null ? ` with code ${thread.hostExit.code}` : ""}${thread.hostExit.signal ? ` (${thread.hostExit.signal})` : ""}. `
+												: ""}
+											Pending tool calls were not auto-replayed to protect against duplicate side effects.
+										</>
+									)}
 								</span>
-								<button type="button" disabled={!connected} onClick={() => void runCmd({ type: "prompt", message: "Continue" })} className={cx(BUTTON.primary, "h-7 px-3 text-[12px]")} data-agent-continue="">
+								<button
+									type="button"
+									disabled={!connected}
+									onClick={() => void runCmd({ type: "prompt", message: "Continue" })}
+									className={cx(BUTTON.primary, "h-7 px-3 text-[12px]")}
+									{...(!isConversation ? { "data-agent-continue": "" } : {})}
+								>
 									Continue
 								</button>
 							</div>
@@ -1231,13 +1262,22 @@ export function AgentThreadTranscriptBody({
 						ref={scrollRef}
 						className={cx(
 							"min-h-0 flex-1 overflow-y-auto select-text",
-							compact ? "px-3 py-3" : cx("py-4 pl-5 duration-[180ms] ease-(--ease-standard) motion-reduce:transition-none lg:transition-[padding-right]", effectiveHighlightsOpen ? "inspector-safe-stream" : "pr-5"),
+							isConversation
+								? "px-5 py-4"
+								: compact
+									? "px-3 py-3"
+									: cx("py-4 pl-5 duration-[180ms] ease-(--ease-standard) motion-reduce:transition-none lg:transition-[padding-right]", effectiveHighlightsOpen ? "inspector-safe-stream" : "pr-5"),
 						)}
-						data-agent-stream=""
+						{...(isConversation ? { "data-conversation-stream": "" } : { "data-agent-stream": "" })}
 					>
-						<div ref={contentRef} className={cx("mx-auto flex w-full flex-col", compact ? "gap-2" : "max-w-[780px] gap-2.5")}>
+						<div ref={contentRef} className={cx("mx-auto flex w-full flex-col", isConversation ? "max-w-[740px] gap-2.5" : compact ? "gap-2" : "max-w-[780px] gap-2.5")}>
 							{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
-								<LoadEarlierEntriesButton disabled={!connected || loadingMore} showLoading={showLoadingMore} onClick={() => void handleLoadMore()} dataAttr="data-agent-load-more" />
+								<LoadEarlierEntriesButton
+									disabled={!connected || loadingMore}
+									showLoading={showLoadingMore}
+									onClick={() => void handleLoadMore()}
+									{...(!isConversation ? { dataAttr: "data-agent-load-more" } : {})}
+								/>
 							)}
 
 							<AgentLiveStreamRegion
@@ -1245,7 +1285,7 @@ export function AgentThreadTranscriptBody({
 								streamSource={resolvedStreamSource}
 								node={node}
 								agentId={agent.agentId}
-								surface="agent"
+								surface={surface}
 								grouped={grouped}
 								hasVisibleEntries={hasVisibleEntries}
 								visibleOptimisticPrompts={visibleOptimisticPrompts}
@@ -1257,8 +1297,16 @@ export function AgentThreadTranscriptBody({
 								connected={connected}
 								compact={compact}
 								attaching={attaching}
-								emptyMessage={runState === "hibernated" ? "This session is hibernated at 0 MB RAM. Send a prompt below to wake it." : "Send a prompt below to start working with this agent."}
-								pendingWakingLabel="Waking agent…"
+								emptyMessage={
+									isConversation
+										? runState === "hibernated"
+											? "This conversation is hibernated. Send a message below to wake it."
+											: "Send a message below to begin."
+										: runState === "hibernated"
+											? "This session is hibernated at 0 MB RAM. Send a prompt below to wake it."
+											: "Send a prompt below to start working with this agent."
+								}
+								pendingWakingLabel={isConversation ? "Waking conversation…" : "Waking agent…"}
 								pendingThinkingLabel="Thinking…"
 								{...(handleReadEntryAction ? { onReadEntry: handleReadEntryAction } : {})}
 								onFork={handleForkEntry}
@@ -1276,7 +1324,7 @@ export function AgentThreadTranscriptBody({
 					</div>
 					<JumpToBottomChip visible={isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} />
 				</div>
-				{renderInspector && !compact && (
+				{renderInspector && !compact && !isConversation && (
 					<AgentHighlightsCard
 						open={effectiveHighlightsOpen} onClose={handleCloseHighlights} agent={agent} thread={thread}
 						swarmActive={swarmActive} onClearSwarmSettled={() => void runCmd({ type: "orchestration", action: "board_clear" })}
@@ -1284,7 +1332,7 @@ export function AgentThreadTranscriptBody({
 						onStopTask={onStopTask} onOrchestrationCommand={handleOrchestrationCommand} mutationMeta={effectiveMutationMeta} highlightsHudProps={highlightsHudProps} connected={connected}
 					/>
 				)}
-				{renderInspector && (
+				{renderInspector && !isConversation && (
 					<AgentDescendantOverlay
 						selection={inspectedDescendant} agentId={agent.agentId} thread={thread} swarmActive={swarmActive} connected={connected}
 						onClose={() => setInspectedDescendant(null)} onStopTask={onStopTask} onSteerWorker={handleSteerWorker}
@@ -1300,100 +1348,213 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 	const {
 		node, nodeName, home, agent, thread, connected, clientRole, providers = [], changedFileItems,
 		onSelectChangedFile, onConnectProvider, onPrewarm, onStopTask,
-		surfaceChips, onDismissSurfaceChip, streamSource, compact = false, hideHeader = false, mountKey, storeOwnedOptimistic = false,
+		surfaceChips, onDismissSurfaceChip, streamSource, surface = "agent", header, draft, toolsBar,
+		composerDisabled, composerPlaceholder, composerError, onDismissComposerError, composerClassName,
+		compact = false, hideHeader = false, mountKey, storeOwnedOptimistic = false,
 	} = props;
+	const isConversation = surface === "conversation";
+	const isDraft = !agent;
+	const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
-	const ctrl = useAgentThreadController({ ...props, active: true, resetDraftOnSwitch: true, storeOwnedOptimistic });
+	const ctrl = useAgentThreadController({
+		...props,
+		active: Boolean(agent),
+		resetDraftOnSwitch: true,
+		slashCommandKind: isConversation ? "conversation" : "agent",
+		enableFilePaths: !isConversation,
+		storeOwnedOptimistic,
+	});
 	const streamTarget = useMemo(
 		() => (resolvedStreamSource && ctrl.agentId ? { source: resolvedStreamSource, node, agentId: ctrl.agentId } : null),
 		[ctrl.agentId, node, resolvedStreamSource],
 	);
 
-	if (!agent) {
+	const draftOptimisticPrompt = draft?.optimisticPrompt;
+	const onConsumeDraftOptimisticPrompt = draft?.onConsumeOptimisticPrompt;
+	useEffect(() => {
+		if (!agent || !draftOptimisticPrompt) return;
+		onConsumeDraftOptimisticPrompt?.();
+		if (!ctrl.usesStoreOptimistic) {
+			ctrl.setLocalOptimisticPrompts((prev) =>
+				prev.some((item) => item.id === draftOptimisticPrompt.id)
+					? prev
+					: [
+							...prev,
+							{
+								id: draftOptimisticPrompt.id,
+								agentId: agent.agentId,
+								text: draftOptimisticPrompt.text,
+								imageCount: 0,
+								baselineLastEntryId: null,
+								waking: true,
+								settled: true,
+							},
+						],
+			);
+		}
+	}, [agent, ctrl.setLocalOptimisticPrompts, ctrl.usesStoreOptimistic, draftOptimisticPrompt, onConsumeDraftOptimisticPrompt]);
+
+	if (!agent && !draft) {
 		return <div className="flex flex-1 items-center justify-center p-8 text-[13px] text-subtle" data-agent-missing="">Agent session is not available on {nodeName}.</div>;
 	}
 
+	const activeError = composerError ?? ctrl.commandError;
+	const clearActiveError = () => {
+		onDismissComposerError?.();
+		ctrl.setCommandError(undefined);
+	};
+
+	const persistDraftPref = (update: Parameters<typeof saveLastSelection>[0]) => {
+		ctrl.setModelPrefs((cur) => saveLastSelection(update, cur));
+	};
+	const handleDraftSelectModel = draft?.onSelectModel
+		? (nextProvider: string, nextModelId: string, nextServiceTier?: ServiceTier, nextThinking?: AgentThinkingLevel) => {
+				persistDraftPref({
+					provider: nextProvider,
+					modelId: nextModelId,
+					...(nextServiceTier !== undefined && nextServiceTier !== (draft.serviceTier ?? "standard") ? { serviceTier: nextServiceTier } : {}),
+					...(nextThinking !== undefined ? { thinking: nextThinking } : {}),
+				});
+				draft.onSelectModel?.(nextProvider, nextModelId, nextServiceTier, nextThinking);
+			}
+		: undefined;
+	const handleDraftThinkingChange = draft?.onThinkingChange
+		? (level: AgentThinkingLevel) => {
+				persistDraftPref({ thinking: level });
+				draft.onThinkingChange?.(level);
+			}
+		: undefined;
+	const handleDraftChangeServiceTier = draft?.onChangeServiceTier
+		? (tier: ServiceTier) => {
+				persistDraftPref({ serviceTier: tier });
+				return draft.onChangeServiceTier?.(tier);
+			}
+		: undefined;
+
+	const handleSubmit = (payload: ComposerSubmitPayload) => {
+		if (!isDraft) return ctrl.submitAgentPrompt(payload);
+		if (!draft?.onSubmit) return;
+		ctrl.setDraftText("");
+		ctrl.setCommandError(undefined);
+		return draft.onSubmit(payload, {
+			restoreDraft: (text) => ctrl.setDraftText((cur) => (cur === "" ? text : cur)),
+			setError: (message) => ctrl.setCommandError(message),
+			focusInput: () => composerTextareaRef.current?.focus(),
+		});
+	};
+
+	const resolvedServiceTier = isDraft ? draft?.serviceTier : ctrl.hud.resolvedServiceTier;
+	const resolvedOnChangeServiceTier = isDraft ? handleDraftChangeServiceTier : ctrl.hud.resolvedOnChangeServiceTier;
+	const rootAttrs = isConversation
+		? { "data-conversation-canvas": "", "data-conversation-id": agent?.agentId ?? "draft", ...(node ? { "data-conversation-node-id": node } : {}) }
+		: agent
+			? { "data-agent-thread": agent.agentId, "data-agent-status": ctrl.runState, "aria-label": agentLabel(agent) }
+			: {};
+
 	return (
 		<AgentStreamTargetProvider value={streamTarget}>
-			<div className="flex min-h-0 min-w-0 flex-1 bg-[var(--ws-inset,var(--color-page))] text-ink" data-agent-thread={agent.agentId} data-agent-status={ctrl.runState} aria-label={agentLabel(agent)}>
+			<div className="flex min-h-0 min-w-0 flex-1 bg-[var(--ws-inset,var(--color-page))] text-ink" {...rootAttrs}>
 				<div className="flex min-h-0 min-w-0 flex-1 flex-col">
+					{header}
 					<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-						<AgentThreadTranscriptBody
-							{...props}
-							agent={agent}
-							home={home}
-							highlightsOpen={ctrl.effectiveHighlightsOpen}
-							onCloseHighlights={ctrl.handleCloseHighlights}
-							telemetry={ctrl.hud.resolvedTelemetry}
-							mutationMeta={ctrl.effectiveMutationMeta}
-							visibleOptimisticPrompts={ctrl.visibleOptimisticPrompts}
-							scrollPinTrigger={ctrl.scrollPinTrigger}
-							{...(mountKey ? { mountKey } : {})}
-							compact={compact}
-							hideHeader={hideHeader}
-							renderInspector={false}
-							onCommandError={ctrl.setCommandError}
-						/>
-						{!compact && (
-							<AgentHighlightsCard
-								open={ctrl.effectiveHighlightsOpen} onClose={ctrl.handleCloseHighlights} agent={agent} thread={thread}
-								swarmActive={ctrl.swarmActive} onClearSwarmSettled={ctrl.handleClearSwarmSettled}
-								changedFileItems={changedFileItems} onSelectChangedFile={onSelectChangedFile} onSelectDescendant={ctrl.setInspectedDescendant}
-								onStopTask={onStopTask} onOrchestrationCommand={ctrl.handleOrchestrationCommand} mutationMeta={ctrl.effectiveMutationMeta} highlightsHudProps={ctrl.hud.highlightsHudProps} connected={connected}
-							/>
+						{agent ? (
+							<>
+								<AgentThreadTranscriptBody
+									{...props}
+									agent={agent}
+									home={home}
+									surface={surface}
+									highlightsOpen={ctrl.effectiveHighlightsOpen}
+									onCloseHighlights={ctrl.handleCloseHighlights}
+									telemetry={ctrl.hud.resolvedTelemetry}
+									mutationMeta={ctrl.effectiveMutationMeta}
+									visibleOptimisticPrompts={ctrl.visibleOptimisticPrompts}
+									scrollPinTrigger={ctrl.scrollPinTrigger}
+									{...(mountKey ? { mountKey } : {})}
+									compact={compact}
+									hideHeader={hideHeader || Boolean(header)}
+									renderInspector={false}
+									onCommandError={ctrl.setCommandError}
+								/>
+								{!compact && !isConversation && (
+									<AgentHighlightsCard
+										open={ctrl.effectiveHighlightsOpen} onClose={ctrl.handleCloseHighlights} agent={agent} thread={thread}
+										swarmActive={ctrl.swarmActive} onClearSwarmSettled={ctrl.handleClearSwarmSettled}
+										changedFileItems={changedFileItems} onSelectChangedFile={onSelectChangedFile} onSelectDescendant={ctrl.setInspectedDescendant}
+										onStopTask={onStopTask} onOrchestrationCommand={ctrl.handleOrchestrationCommand} mutationMeta={ctrl.effectiveMutationMeta} highlightsHudProps={ctrl.hud.highlightsHudProps} connected={connected}
+									/>
+								)}
+							</>
+						) : (
+							<div
+								className="min-h-0 flex-1 overflow-y-auto px-5 py-4 select-text"
+								{...(isConversation ? { "data-conversation-stream": "" } : {})}
+							>
+								<div className={cx("mx-auto flex w-full flex-col gap-2.5", isConversation ? "max-w-[740px]" : "max-w-[780px]")}>
+									{draft?.content}
+								</div>
+							</div>
 						)}
 					</div>
 
 					<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "px-3 pt-1.5 pb-3" : "px-5 pt-2 pb-4")}>
-						{ctrl.commandError && (
-							<div className={cx("mx-auto mb-2 w-full", !compact && "max-w-[780px]")}>
+						{activeError && (
+							<div className={cx("mx-auto mb-2 w-full", isConversation ? "max-w-[760px]" : !compact && "max-w-[780px]")}>
 								<ComposerAlertBanner
-									message={ctrl.commandError}
-									onDismiss={() => ctrl.setCommandError(undefined)}
-									dataAttr={{ "data-agent-command-error": "" }}
+									message={activeError}
+									onDismiss={clearActiveError}
+									dataAttr={isConversation ? { "data-conversation-error": "" } : { "data-agent-command-error": "" }}
 								/>
 							</div>
 						)}
 						<ComposerDock
+							surface={surface}
+							textareaRef={composerTextareaRef}
 							value={ctrl.draftText}
 							onValueChange={ctrl.setDraftText}
 							images={ctrl.draftImages}
 							onImagesChange={ctrl.setDraftImages}
 							providers={providers}
-							provider={agent.provider}
-							modelId={agent.model}
-							onSelectModel={ctrl.handleSelectModel}
+							provider={isDraft ? draft?.provider : agent.provider}
+							modelId={isDraft ? draft?.modelId : agent.model}
+							onSelectModel={isDraft ? handleDraftSelectModel : ctrl.handleSelectModel}
 							canManageProviders={clientRole === "admin"}
 							onConnectProvider={onConnectProvider}
-							thinking={isThinkingLevel(agent.thinking) ? agent.thinking : undefined}
-							onThinkingChange={ctrl.handleSelectThinking}
-							{...buildAgentLiveComposerProps({ agent, thread, ctrl, onPrewarm, compact })}
+							thinking={isDraft ? draft?.thinking : isThinkingLevel(agent.thinking) ? agent.thinking : undefined}
+							onThinkingChange={isDraft ? handleDraftThinkingChange : ctrl.handleSelectThinking}
+							{...(agent ? buildAgentLiveComposerProps({ agent, thread, ctrl, onPrewarm, compact }) : {})}
 							{...(surfaceChips ? { surfaceChips } : {})}
 							{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
-							filePaths={ctrl.resolvedAgentFilePaths}
-							{...(ctrl.recentFilePaths && ctrl.recentFilePaths.length > 0 ? { recentFilePaths: ctrl.recentFilePaths } : {})}
-							filePathsLoading={ctrl.agentFilesLoading}
+							filePaths={isConversation ? [] : ctrl.resolvedAgentFilePaths}
+							{...(!isConversation && ctrl.recentFilePaths && ctrl.recentFilePaths.length > 0 ? { recentFilePaths: ctrl.recentFilePaths } : {})}
+							filePathsLoading={isConversation ? false : ctrl.agentFilesLoading}
 							availableCommands={ctrl.resolvedCommands}
-							slashCommandKind="agent"
+							slashCommandKind={isConversation ? "conversation" : "agent"}
+							showHudStrip={isConversation ? Boolean(agent) : !compact}
+							toolsBar={toolsBar}
 							running={ctrl.running}
-							disabled={!connected}
-							onSubmit={ctrl.submitAgentPrompt}
+							sending={isDraft ? Boolean(draft?.sending) : false}
+							disabled={composerDisabled ?? !connected}
+							placeholder={composerPlaceholder}
+							onSubmit={handleSubmit}
 							modelPreferences={ctrl.modelPrefs}
 							onModelPreferencesChange={ctrl.setModelPrefs}
 							compact={compact}
-							{...(ctrl.hud.resolvedTelemetry !== undefined ? { telemetry: ctrl.hud.resolvedTelemetry } : {})}
-							{...(ctrl.hud.resolvedServiceTier !== undefined ? { serviceTier: ctrl.hud.resolvedServiceTier } : {})}
-							{...(ctrl.hud.resolvedOnChangeServiceTier ? { onChangeServiceTier: ctrl.hud.resolvedOnChangeServiceTier } : {})}
-							{...(compact ? { className: "max-w-none" } : {})}
+							{...(!isDraft && ctrl.hud.resolvedTelemetry !== undefined ? { telemetry: ctrl.hud.resolvedTelemetry } : {})}
+							{...(resolvedServiceTier !== undefined ? { serviceTier: resolvedServiceTier } : {})}
+							{...(resolvedOnChangeServiceTier ? { onChangeServiceTier: resolvedOnChangeServiceTier } : {})}
+							className={composerClassName ?? (compact ? "max-w-none" : undefined)}
 						/>
 					</div>
 				</div>
 
-				<AgentDescendantOverlay
-					selection={ctrl.inspectedDescendant} agentId={agent.agentId} thread={thread} swarmActive={ctrl.swarmActive} connected={connected}
-					onClose={() => ctrl.setInspectedDescendant(null)} onStopTask={onStopTask} onSteerWorker={ctrl.handleSteerWorker}
-					onOrchestrationCommand={ctrl.handleOrchestrationCommand} mutationMeta={ctrl.effectiveMutationMeta}
-				/>
+				{!isConversation && agent && (
+					<AgentDescendantOverlay
+						selection={ctrl.inspectedDescendant} agentId={agent.agentId} thread={thread} swarmActive={ctrl.swarmActive} connected={connected}
+						onClose={() => ctrl.setInspectedDescendant(null)} onStopTask={onStopTask} onSteerWorker={ctrl.handleSteerWorker}
+						onOrchestrationCommand={ctrl.handleOrchestrationCommand} mutationMeta={ctrl.effectiveMutationMeta}
+					/>
+				)}
 			</div>
 		</AgentStreamTargetProvider>
 	);

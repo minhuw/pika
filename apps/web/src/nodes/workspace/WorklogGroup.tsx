@@ -1,4 +1,3 @@
-import { ChevronRight } from "lucide-react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CodeBlock, OutputBlock } from "../../components/code";
 import { StreamingMarkdown } from "../../components/StreamingMarkdown";
@@ -6,9 +5,12 @@ import { cx } from "../../components/ui";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui-shadcn/collapsible";
 import { formatCount } from "../../lib/format";
 import type { ImageContent, TextContent, ToolCall, ToolResultMessage } from "../../lib/types";
+import { asRecord } from "../../session/timeline";
 import { editDiffCounts, findToolRenderer, parseToolName } from "../../session/tools/registry";
-import { ToolErrorCallout } from "../../session/tools/shared";
+import { Chevron } from "../../session/tools/shared";
+import { parseEpochMs, resolveToolCallSummary, resolveToolDurationMs, TranscriptToolRow } from "../../session/transcript";
 import { formatSpan } from "../../trace/format";
+import { firstStringArg } from "../../trace/kinds";
 import {
 	sanitize, type AgentAttachEntry, type AgentImage, type OversizedSessionEntryStub,
 	type PendingAgentUIRequest, type SessionEntryRecord,
@@ -91,24 +93,11 @@ const STEP_TRIGGER_CLASS =
 	"flex min-h-[24px] w-full items-center gap-2 rounded-[4px] px-1.5 text-left text-[12px] outline-none transition-colors duration-100 hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent";
 const WORKLOG_PANEL_CLASS = "ml-[5px] border-l border-line py-1 pl-3.5";
 const THINKING_FOLLOW_THRESHOLD_PX = 24;
-
-const asRecord = (value: unknown): Record<string, unknown> | undefined =>
-	value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 const isOversizedStub = (entry: AgentAttachEntry): entry is OversizedSessionEntryStub => "oversized" in entry && entry.oversized === true;
 const finiteNonNegative = (value: unknown): number | undefined =>
 	typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 const cleanString = (value: unknown): string | undefined =>
 	typeof value === "string" ? sanitize(value).trim() || undefined : undefined;
-
-function parseEpochMs(value: unknown): number | undefined {
-	const num = finiteNonNegative(value);
-	if (num !== undefined) return num;
-	if (typeof value === "string" && value.trim()) {
-		const parsed = Date.parse(value);
-		if (Number.isFinite(parsed)) return parsed;
-	}
-	return undefined;
-}
 
 function truncateLine(text: string, max = 88): string {
 	const collapsed = (text.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "").replace(/\s+/g, " ").trim();
@@ -171,76 +160,69 @@ export function parseApprovalResolutionEntry(rec: SessionEntryRecord): ApprovalR
 	};
 }
 
-type ToolKind = "read" | "edit" | "write" | "shell" | "grep" | "find" | "web_search" | "fetch" | "browser" | "desktop" | "delegate";
-
-const TOOL_KIND_MAP: ReadonlyMap<string, ToolKind> = new Map(
+const TOOL_VERBS: ReadonlyMap<string, string> = new Map(
 	(
 		[
-			["read", ["read", "read_file", "view_file", "cat"]],
-			["edit", ["edit", "edit_file", "multi_edit", "replace_file_content", "patch"]],
-			["write", ["write", "write_file", "create_file"]],
-			["shell", ["bash", "shell", "run_command", "exec", "terminal"]],
-			["grep", ["grep", "rg", "ripgrep", "search", "grep_search", "find_in_files", "ffgrep", "multi_grep", "fff-multi-grep"]],
-			["find", ["find", "fffind", "find_files", "glob", "ls", "list_dir", "find_by_name"]],
-			["web_search", ["web_search", "search_web"]],
-			["fetch", ["fetch", "web_fetch", "read_url"]],
-			["browser", ["agent_browser", "browser"]],
-			["desktop", ["agent_desktop"]],
-			["delegate", ["subagent", "invoke_subagent", "delegate"]],
+			["Read", ["read", "read_file", "view_file", "cat"]],
+			["Edited", ["edit", "edit_file", "multi_edit", "replace_file_content", "patch"]],
+			["Wrote", ["write", "write_file", "create_file"]],
+			["Ran", ["bash", "shell", "run_command", "exec", "terminal"]],
+			["Searched", ["grep", "rg", "ripgrep", "search", "grep_search", "find_in_files", "ffgrep", "multi_grep", "fff-multi-grep"]],
+			["Found", ["find", "fffind", "find_files", "glob", "ls", "list_dir", "find_by_name"]],
+			["Searched web", ["web_search", "search_web"]],
+			["Fetched", ["fetch", "web_fetch", "read_url"]],
+			["Browser", ["agent_browser", "browser"]],
+			["Desktop", ["agent_desktop"]],
+			["Delegated", ["subagent", "invoke_subagent", "delegate"]],
 		] as const
-	).flatMap(([kind, names]) => names.map((name) => [name, kind] as const)),
+	).flatMap(([verb, names]) => names.map((name) => [name, verb] as const)),
 );
 
 /** Extracts a concise verb + 1-line target summary from a tool call name and arguments. */
 export function summarizeToolCall(rawName: string, rawArgs: unknown): { verb: string; summary: string } {
 	const name = sanitize(rawName).trim() || "tool";
 	const args = parseArgsObject(rawArgs);
+	const verb = TOOL_VERBS.get(name.toLowerCase());
 	const path = firstStringField(args, ["path", "file_path", "filePath", "file", "target", "dir", "directory"]);
-	const command = firstStringField(args, ["command", "cmd", "script"]);
 	const pattern = firstStringField(args, ["pattern", "query", "regex", "search", "text"]);
-	const url = firstStringField(args, ["url", "href"]);
 	const rawStringArg = typeof rawArgs === "string" ? sanitize(rawArgs) : "";
 
-	switch (TOOL_KIND_MAP.get(name.toLowerCase())) {
-		case "read": {
-			let target = path ?? "";
-			if (args && target) {
-				const start = typeof args.offset === "number" ? args.offset : typeof args.startLine === "number" ? args.startLine : undefined;
-				const end = typeof args.endLine === "number" ? args.endLine : start !== undefined && typeof args.limit === "number" ? start + args.limit - 1 : undefined;
-				if (start !== undefined) target += end !== undefined ? `:${start}-${end}` : `:${start}`;
-			}
-			return { verb: "Read", summary: truncateLine(target) };
+	if (verb === "Read") {
+		let target = path ?? "";
+		if (args && target) {
+			const start = typeof args.offset === "number" ? args.offset : typeof args.startLine === "number" ? args.startLine : undefined;
+			const end = typeof args.endLine === "number" ? args.endLine : start !== undefined && typeof args.limit === "number" ? start + args.limit - 1 : undefined;
+			if (start !== undefined) target += end !== undefined ? `:${start}-${end}` : `:${start}`;
 		}
-		case "edit": return { verb: "Edited", summary: truncateLine(path ?? "") };
-		case "write": return { verb: "Wrote", summary: truncateLine(path ?? "") };
-		case "shell": return { verb: "Ran", summary: truncateLine(command ?? rawStringArg) };
-		case "grep": {
-			const patterns = Array.isArray(args?.patterns) ? args.patterns.filter((p): p is string => typeof p === "string") : [];
-			const effectivePattern = pattern ?? (patterns.length > 0 ? patterns.join(" | ") : undefined);
-			const scope = path ?? firstStringField(args, ["constraints"]);
-			return { verb: "Searched", summary: truncateLine(effectivePattern ? (scope ? `${effectivePattern} in ${scope}` : effectivePattern) : (scope ?? "")) };
-		}
-		case "find": return { verb: "Found", summary: truncateLine(pattern ?? path ?? "") };
-		case "web_search": return { verb: "Searched web", summary: truncateLine(pattern ?? url ?? "") };
-		case "fetch": return { verb: "Fetched", summary: truncateLine(url ?? "") };
-		case "browser":
-		case "desktop": {
-			const argv = Array.isArray(args?.argv) ? args.argv.filter((a): a is string => typeof a === "string").join(" ") : undefined;
-			return { verb: name.toLowerCase() === "agent_desktop" ? "Desktop" : "Browser", summary: truncateLine(argv || firstStringField(args, ["action", "command", "url", "selector"]) || "") };
-		}
-		case "delegate": return { verb: "Delegated", summary: truncateLine(firstStringField(args, ["task", "prompt", "name", "agent", "role"]) ?? "") };
+		return { verb, summary: truncateLine(target) };
+	}
+	if (verb === "Searched") {
+		const patterns = Array.isArray(args?.patterns) ? args.patterns.filter((p): p is string => typeof p === "string") : [];
+		const effectivePattern = pattern ?? (patterns.length > 0 ? patterns.join(" | ") : undefined);
+		const scope = path ?? firstStringField(args, ["constraints"]);
+		return { verb, summary: truncateLine(effectivePattern ? (scope ? `${effectivePattern} in ${scope}` : effectivePattern) : (scope ?? "")) };
+	}
+	if (verb === "Browser" || verb === "Desktop") {
+		const argv = Array.isArray(args?.argv) ? args.argv.filter((a): a is string => typeof a === "string").join(" ") : undefined;
+		return { verb, summary: truncateLine(argv || firstStringField(args, ["action", "command", "url", "selector"]) || "") };
 	}
 
 	const renderer = findToolRenderer(name);
-	if (renderer.id !== "generic" && args) {
-		const toolSummary = renderer.summary?.({ type: "toolCall", id: "summary", name, arguments: args });
-		if (toolSummary) return { verb: renderer.label ? renderer.label(parseToolName(name)) : name, summary: truncateLine(toolSummary) };
+	const rendererSummary = renderer.id !== "generic" && args ? renderer.summary?.({ type: "toolCall", id: "summary", name, arguments: args }) : undefined;
+	if (!verb && rendererSummary) {
+		return { verb: renderer.label ? renderer.label(parseToolName(name)) : name, summary: truncateLine(rendererSummary) };
 	}
 
-	return {
-		verb: name,
-		summary: truncateLine(path ?? command ?? pattern ?? url ?? firstStringField(args, ["name", "id", "title", "message", "label", "room", "topic"]) ?? rawStringArg),
-	};
+	const fallback =
+		rendererSummary ??
+		(verb === "Delegated" ? firstStringField(args, ["task", "prompt", "name", "agent", "role"]) : undefined) ??
+		(verb === "Found" ? (pattern ?? path) : undefined) ??
+		path ??
+		firstStringField(args, ["command", "cmd", "script", "url", "href", "name", "id", "title", "message", "label", "room", "topic"]) ??
+		pattern ??
+		firstStringArg(args) ??
+		rawStringArg;
+	return { verb: verb ?? name, summary: truncateLine(fallback ?? "") };
 }
 
 function extractMessageContent(content: unknown) {
@@ -486,7 +468,7 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 				if (resultContent.length > 0) matched.resultContent = resultContent;
 				if (resultDetails !== undefined) matched.resultDetails = resultDetails;
 				if (resultTime !== undefined) matched.finishedAt = resultTime;
-				const dur = explicitDuration ?? (matched.startedAt !== undefined && resultTime !== undefined && resultTime >= matched.startedAt ? resultTime - matched.startedAt : undefined);
+				const dur = resolveToolDurationMs({ explicitDurationMs: explicitDuration, startedAt: matched.startedAt, finishedAt: resultTime });
 				if (dur !== undefined) matched.durationMs = dur;
 			} else {
 				wl.steps.push({
@@ -539,17 +521,6 @@ export function resolveWorklogTurnKey(block: WorklogBlock, handoffKeys?: Readonl
 	return block.id;
 }
 
-function ChevronGlyph({ open, size = 10 }: { open: boolean; size?: number }) {
-	return (
-		<ChevronRight
-			size={size}
-			strokeWidth={1.6}
-			aria-hidden="true"
-			className={cx("shrink-0 text-subtle transition-transform duration-(--dur-micro) ease-(--ease-standard) motion-reduce:transition-none", open && "rotate-90")}
-		/>
-	);
-}
-
 const stepPaneMark = (step: WorklogStep, isLive: boolean): PaneMark =>
 	step.status === "error" ? "error" : step.status === "running" ? (isLive ? "working" : "exited") : "done";
 
@@ -558,7 +529,7 @@ function stepLivePreview(step: WorklogStep): string {
 	const { call } = stepToToolRenderProps(step);
 	const renderer = findToolRenderer(call.name);
 	const label = renderer.label ? renderer.label(parseToolName(call.name)) : step.toolName || step.verb;
-	const summary = renderer.summary?.(call) ?? step.summary;
+	const summary = resolveToolCallSummary(call, step.summary);
 	return summary ? `${label} ${summary}` : label;
 }
 
@@ -635,7 +606,7 @@ function WorklogThinkingRow({ step, isLive, defaultExpanded = false }: { step: W
 				<span className="ml-auto flex shrink-0 items-center gap-2 font-mono text-[11px] text-subtle tnum">
 					{duration !== undefined && <span data-step-duration="">{formatSpan(duration)}</span>}
 					{step.thinkingTokens !== undefined && <span data-step-tokens="">{formatCount(step.thinkingTokens)} tok</span>}
-					{hasDetail && <ChevronGlyph open={open} size={9} />}
+					{hasDetail && <Chevron open={open} size={9} />}
 				</span>
 			)}
 		</>
@@ -668,31 +639,38 @@ function WorklogToolRow({ step, isLive }: { step: WorklogStep; isLive: boolean }
 	const { call, result } = useMemo(() => stepToToolRenderProps(step), [step]);
 	const renderer = useMemo(() => findToolRenderer(call.name), [call.name]);
 	const parsedName = useMemo(() => parseToolName(call.name), [call.name]);
-	const Component = renderer.Component;
 	const label = renderer.label ? renderer.label(parsedName) : step.toolName || step.verb;
 	const summary = renderer.summary?.(call) ?? step.summary;
 	const summaryTone = renderer.summaryTone?.(call) ?? "muted";
 	const metric = renderer.metric?.(call, result);
 
 	return (
-		<Collapsible open={open} onOpenChange={setOpen} data-worklog-step={step.id} data-step-kind="tool" data-step-status={step.status} data-tool={renderer.id} data-tool-name={call.name}>
-			<CollapsibleTrigger type="button" data-worklog-step-trigger={step.id} className={STEP_TRIGGER_CLASS}>
-				{(step.status === "error" || (step.status === "running" && isLive)) && <StatusGlyph mark={stepPaneMark(step, isLive)} size={11} />}
-				<span className={cx("shrink-0 font-medium", step.status === "error" ? "text-red" : "text-ink")}>{label}</span>
-				{summary && <span className={cx("min-w-0 flex-1 truncate font-mono text-[11px]", summaryTone === "blue" ? "text-blue" : "text-muted")}>{summary}</span>}
-				<span className="ml-auto flex shrink-0 items-center gap-2 font-mono text-[11px] tnum">
-					{metric}
-					{step.durationMs !== undefined && <span className="text-subtle" data-step-duration="">{formatSpan(step.durationMs)}</span>}
-					<ChevronGlyph open={open} size={9} />
-				</span>
-			</CollapsibleTrigger>
-			<CollapsiblePanel className="my-0 py-0" data-worklog-step-detail={step.id}>
-				<div className="mt-1.5 mb-2 ml-2 border-l border-line pl-3">
-					<Component call={call} result={result} />
-					{result?.isError && !renderer.handlesErrors && <div className="mt-2"><ToolErrorCallout result={result} /></div>}
-				</div>
-			</CollapsiblePanel>
-		</Collapsible>
+		<TranscriptToolRow
+			call={call}
+			result={result}
+			renderer={renderer}
+			open={open}
+			onOpenChange={setOpen}
+			summary={summary}
+			summaryClassName={cx("text-[11px]", summaryTone === "blue" ? "text-blue" : "text-muted")}
+			durationMs={step.durationMs}
+			durationClassName="text-subtle"
+			durationDataAttr
+			leading={
+				<>
+					{(step.status === "error" || (step.status === "running" && isLive)) && <StatusGlyph mark={stepPaneMark(step, isLive)} size={11} />}
+					<span className={cx("shrink-0 font-medium", step.status === "error" ? "text-red" : "text-ink")}>{label}</span>
+				</>
+			}
+			trailing={metric}
+			trailingClassName="font-mono text-[11px]"
+			triggerClassName={STEP_TRIGGER_CLASS}
+			panelClassName="mt-1.5 mb-2 ml-2 border-l border-line pl-3"
+			chevronSize={9}
+			rootAttrs={{ "data-worklog-step": step.id, "data-step-kind": "tool", "data-step-status": step.status }}
+			triggerAttrs={{ "data-worklog-step-trigger": step.id }}
+			panelAttrs={{ "data-worklog-step-detail": step.id }}
+		/>
 	);
 }
 
@@ -736,7 +714,7 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 			data-worklog-expanded={expanded ? "true" : "false"}
 		>
 			<CollapsibleTrigger type="button" data-worklog-summary="" className={SUMMARY_TRIGGER_CLASS}>
-				<ChevronGlyph open={expanded} size={10} />
+				<Chevron open={expanded} size={10} />
 				{isLive ? <StatusGlyph mark="working" size={11} /> : block.errorCount > 0 ? <StatusGlyph mark="error" size={11} /> : null}
 
 				{stats.thinkingCount > 0 && (
@@ -817,7 +795,7 @@ export const StreamingThinkingBlock = memo(function StreamingThinkingBlock({
 	return (
 		<Collapsible open={open} onOpenChange={handleOpenChange} className="space-y-1" data-thinking-block="" data-thinking-expanded={open ? "true" : "false"}>
 			<CollapsibleTrigger type="button" data-thinking-trigger="" className={SUMMARY_TRIGGER_CLASS}>
-				<ChevronGlyph open={open} size={10} />
+				<Chevron open={open} size={10} />
 				<StatusGlyph mark="working" size={11} />
 				<span className="shrink-0 font-medium text-ink tnum">{durationMs !== undefined ? `Thinking ${formatSpan(durationMs)}` : "Thinking"}</span>
 				{!open && preview && <span className="min-w-0 truncate text-[11px] text-subtle">{preview}</span>}
@@ -847,7 +825,7 @@ export const StreamingBashBlock = memo(function StreamingBashBlock({
 				data-bash-trigger=""
 				className="-mx-2 flex min-h-[28px] w-[calc(100%+16px)] items-center gap-2.5 rounded-[4px] px-2 py-1 text-left text-[12px] text-muted outline-none transition-colors duration-100 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
 			>
-				<ChevronGlyph open={open} size={10} />
+				<Chevron open={open} size={10} />
 				<StatusGlyph mark="working" size={11} />
 				<span className="shrink-0 font-medium text-ink">Bash</span>
 				<span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted">{truncateLine(command ?? "bash", 80)}</span>

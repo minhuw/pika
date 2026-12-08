@@ -4,11 +4,8 @@ import { Markdown } from "../../components/Markdown";
 import { cx, Toggle } from "../../components/ui";
 import { formatCount } from "../../lib/format";
 import type { ToolCall, ToolResultMessage } from "../../lib/types";
+import { asRecord } from "../timeline";
 import { args, argNumber, argString, okResult, PendingResult, ResultImages, resultText, type ToolRenderProps } from "./shared";
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-}
 
 function argStringList(call: ToolCall, ...names: string[]): string[] {
 	const values = args(call);

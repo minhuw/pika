@@ -2,8 +2,8 @@ import { type ReactNode, useMemo, useState } from "react";
 import { BUTTON, Callout, cx } from "../../components/ui";
 import { PortalContainer } from "../../components/ui-shadcn/portal";
 import type { IceServersResponse } from "../../lib/types";
-import { FleetCanvas, type FleetNodeItem } from "../../nodes/chrome/FleetView";
-import { PikaArchiveCanvas } from "../../nodes/chrome/PikaArchiveView";
+import { FleetCanvas, type FleetCanvasProps, type FleetNodeItem } from "../../nodes/chrome/FleetView";
+import { PikaArchiveCanvas, type PikaArchiveSection } from "../../nodes/chrome/PikaArchiveView";
 import { tip, WorkspaceTooltips } from "../../nodes/chrome/Tooltips";
 import { WORKSPACE_ROOT } from "../../nodes/chrome/tokens";
 import { type AgentThreadState, isSpeculativeAgentId, type NodesClient, type NodesSnapshot, type NodeView } from "../../nodes/client";
@@ -17,7 +17,7 @@ import { BotsCanvas } from "../../nodes/workspace/BotsView";
 import { CompanionAgentPane, type CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
 import { ConversationCanvas } from "../../nodes/workspace/ConversationsView";
 import type { FloatingHighlightsChangedFile } from "../../nodes/workspace/FloatingHighlightsCard";
-import { type MajorMode, saveSessionMajorMode } from "../../nodes/workspace/majorMode";
+import { type MajorMode, saveSessionMajorMode, type ShellDomain } from "../../nodes/workspace/majorMode";
 import { newId, tabTerminals, type Workspace, type WorkspaceTab } from "../../nodes/workspace/model";
 import { CodeTerminalDrawer } from "../../nodes/workspace/StudioBars";
 import type { SlotRegistry } from "../../nodes/workspace/slots";
@@ -32,6 +32,40 @@ import type { useSurfaceModes } from "./useSurfaceModes";
 import type { useTerminalPaneActions } from "./useTerminalPaneActions";
 import { useWorkspaceShell, useWorkspaceShellState } from "./WorkspaceContext";
 import { NodeGate } from "./WorkspaceSidebars";
+
+/** Shared non-node workspace domain canvases (`pika`, `fleet`, `chatrooms`) reused by connected & fallback shells. */
+export function renderWorkspaceSharedDomain({
+	domain,
+	pikaSection,
+	fleet,
+}: {
+	domain: ShellDomain;
+	pikaSection: PikaArchiveSection;
+	fleet: Omit<FleetCanvasProps, "chatroomsPath">;
+}): ReactNode | null {
+	if (domain === "pika") {
+		return (
+			<div className="flex min-h-0 flex-1 flex-col">
+				<PikaArchiveCanvas section={pikaSection} />
+			</div>
+		);
+	}
+	if (domain === "fleet") {
+		return (
+			<div className="flex min-h-0 flex-1 flex-col" data-workspace-subview="active">
+				<FleetCanvas {...fleet} chatroomsPath="/workspace/chatrooms" />
+			</div>
+		);
+	}
+	if (domain === "chatrooms") {
+		return (
+			<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-page text-ink" data-workspace-subview="chatrooms">
+				<ChatroomsPage baseRoute="/workspace/chatrooms" />
+			</div>
+		);
+	}
+	return null;
+}
 
 /** An empty workspace: what is missing and what to do, centred in the space it leaves. */
 export function WorkspaceEmpty({ title, children }: { title: string; children?: ReactNode }) {
@@ -219,44 +253,26 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		[snapshot.nodes],
 	);
 
-	if (domain === "pika") {
-		return (
-			<div className="flex min-h-0 flex-1 flex-col">
-				<PikaArchiveCanvas section={pikaSection} />
-			</div>
-		);
-	}
-
-	if (domain === "fleet") {
-		return (
-			<div className="flex min-h-0 flex-1 flex-col" data-workspace-subview="active">
-				<FleetCanvas
-					socket={snapshot.status}
-					online={snapshot.nodes.filter((view) => view.info.online).length}
-					nodes={snapshot.nodes.length}
-					needs={needs}
-					failed={failed}
-					working={working}
-					nodeItems={fleetNodes}
-					relayOn={relayOn}
-					chatroomsPath="/workspace/chatrooms"
-					{...(onNotify ? { onNotify } : {})}
-					{...(rendererFallback ? { renderer: rendererFallback } : {})}
-					{...(healthVersion ? { version: healthVersion } : {})}
-					{...(healthRevision ? { revision: healthRevision } : {})}
-					onManageNodes={() => shell.openClientSettings("nodes")}
-				/>
-			</div>
-		);
-	}
-
-	if (domain === "chatrooms") {
-		return (
-			<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-page text-ink" data-workspace-subview="chatrooms">
-				<ChatroomsPage baseRoute="/workspace/chatrooms" />
-			</div>
-		);
-	}
+	const sharedDomainCanvas = renderWorkspaceSharedDomain({
+		domain,
+		pikaSection,
+		fleet: {
+			socket: snapshot.status,
+			online: snapshot.nodes.filter((view) => view.info.online).length,
+			nodes: snapshot.nodes.length,
+			needs,
+			failed,
+			working,
+			nodeItems: fleetNodes,
+			relayOn,
+			...(onNotify ? { onNotify } : {}),
+			...(rendererFallback ? { renderer: rendererFallback } : {}),
+			...(healthVersion ? { version: healthVersion } : {}),
+			...(healthRevision ? { revision: healthRevision } : {}),
+			onManageNodes: () => shell.openClientSettings("nodes"),
+		},
+	});
+	if (sharedDomainCanvas) return sharedDomainCanvas;
 
 	if (domain === "bots") {
 		return (

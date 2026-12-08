@@ -1,27 +1,12 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useMemo } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import { useSigningOut } from "../components/Layout";
 import { Messenger, type ThreadSelection } from "../components/Messenger";
 import { ErrorState, Page, PageTitle, SkeletonLines } from "../components/ui";
-import { useApi } from "../lib/api";
-import { useNow } from "../lib/hooks";
-import {
-	isRelayDisabled,
-	relayAvailability,
-	RELAY_EVENTS_KEY,
-	RELAY_POLL_MS,
-	RELAY_ROOMS_KEY,
-	RELAY_SESSIONS_KEY,
-	useOnlineSessions,
-} from "../lib/relay";
+import { useRelayLiveFeed } from "../lib/relay";
 import { RelayOff } from "./ActiveSessions";
 
-const CLOCK_MS = 10_000;
-
 export function ChatroomsPage({ baseRoute = "/chatrooms" }: { baseRoute?: string } = {}) {
-	const api = useApi();
-	const queryClient = useQueryClient();
 	const navigate = useNavigate();
 	const { room: roomParam } = useParams();
 	const [searchParams] = useSearchParams();
@@ -51,25 +36,11 @@ export function ChatroomsPage({ baseRoute = "/chatrooms" }: { baseRoute?: string
 		[baseRoute, navigate],
 	);
 
-	const { health, sessions, availability: sessionsAvailability } = useOnlineSessions(signingOut ? false : RELAY_POLL_MS);
-	const events = useQuery({
-		queryKey: RELAY_EVENTS_KEY,
-		queryFn: () => api.relayEvents(),
-		enabled: sessionsAvailability === "on" && !signingOut,
-		staleTime: 0,
-		refetchInterval: (query) => (signingOut || isRelayDisabled(query.state.error) ? false : RELAY_POLL_MS),
+	const { health, sessions, events, availability, now } = useRelayLiveFeed({
+		signingOut,
+		cancelRoomQueries: true,
+		tickOnlyWhenOn: true,
 	});
-
-	useEffect(() => {
-		if (!signingOut) return;
-		void queryClient.cancelQueries({ queryKey: RELAY_SESSIONS_KEY });
-		void queryClient.cancelQueries({ queryKey: RELAY_EVENTS_KEY });
-		void queryClient.cancelQueries({ queryKey: RELAY_ROOMS_KEY });
-		void queryClient.cancelQueries({ queryKey: ["relay", "room"] });
-	}, [signingOut, queryClient]);
-
-	const availability = relayAvailability(health, sessions.error, events.error);
-	const now = useNow(availability === "on", CLOCK_MS);
 
 	if (availability === "loading") {
 		return (

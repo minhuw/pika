@@ -7,19 +7,16 @@ import { useHealth } from "../../lib/relay";
 import { ActivityRail } from "../../nodes/chrome/ActivityRail";
 import { WorkspaceTopStrip } from "../../nodes/chrome/Chrome";
 import { type ClientSettingsSection, ClientSettingsView } from "../../nodes/chrome/ClientSettingsView";
-import { FleetCanvas } from "../../nodes/chrome/FleetView";
 import {
 	getPikaArchiveSectionLabel,
-	PikaArchiveCanvas,
 	type PikaArchiveSection,
 	PikaArchiveSidebar,
 } from "../../nodes/chrome/PikaArchiveView";
 import type { NodesSnapshot } from "../../nodes/client";
 import { currentKeymap, focusOf, resolveKey } from "../../nodes/keys";
 import type { MajorMode, ShellDomain } from "../../nodes/workspace/majorMode";
-import { ChatroomsPage } from "../Chatrooms";
 import { useOpenSettingsEvent } from "./useNodeWorkspaceHooks";
-import { WorkspaceEmpty, WorkspaceFrame } from "./WorkspaceCanvas";
+import { renderWorkspaceSharedDomain, WorkspaceEmpty, WorkspaceFrame } from "./WorkspaceCanvas";
 
 /** Fallback workspace shell rendered while `/api/v1/health` is loading or when `PIKA_NODES=off`. */
 export function WorkspaceFallback() {
@@ -138,36 +135,28 @@ export function WorkspaceFallback() {
 				) : undefined
 			}
 		>
-			{fallbackDomain === "pika" ? (
-				<div className="flex min-h-0 flex-1 flex-col">
-					<PikaArchiveCanvas section={fallbackPikaSection} />
-				</div>
-			) : fallbackDomain === "fleet" ? (
-				<div className="flex min-h-0 flex-1 flex-col" data-workspace-subview="active">
-					<FleetCanvas
-						socket="loading"
-						online={0}
-						nodes={0}
-						relayOn={relayOn}
-						chatroomsPath="/workspace/chatrooms"
-						{...(health.data?.version ? { version: health.data.version } : {})}
-						{...(health.data?.revision ? { revision: health.data.revision } : {})}
-						onManageNodes={() => setFallbackSettingsSection("nodes")}
-					/>
-				</div>
-			) : fallbackDomain === "chatrooms" ? (
-				<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-page text-ink" data-workspace-subview="chatrooms">
-					<ChatroomsPage baseRoute="/workspace/chatrooms" />
-				</div>
-			) : health.isPending ? (
-				<div className="p-8 text-muted" role="status">
-					Loading…
-				</div>
-			) : (
-				<WorkspaceEmpty title="Nodes are off on this server">
-					Start pika with <code className="code-chip">PIKA_NODES=on</code> to reach terminals on your machines.
-				</WorkspaceEmpty>
-			)}
+			{renderWorkspaceSharedDomain({
+				domain: fallbackDomain,
+				pikaSection: fallbackPikaSection,
+				fleet: {
+					socket: "loading",
+					online: 0,
+					nodes: 0,
+					relayOn,
+					...(health.data?.version ? { version: health.data.version } : {}),
+					...(health.data?.revision ? { revision: health.data.revision } : {}),
+					onManageNodes: () => setFallbackSettingsSection("nodes"),
+				},
+			}) ??
+				(health.isPending ? (
+					<div className="p-8 text-muted" role="status">
+						Loading…
+					</div>
+				) : (
+					<WorkspaceEmpty title="Nodes are off on this server">
+						Start pika with <code className="code-chip">PIKA_NODES=on</code> to reach terminals on your machines.
+					</WorkspaceEmpty>
+				))}
 		</WorkspaceFrame>
 	);
 }

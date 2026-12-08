@@ -6,24 +6,16 @@ import { Callout, cx, Pill, Toggle } from "../components/ui";
 import { useApi } from "../lib/api";
 import { costStep, formatCount, formatTime } from "../lib/format";
 import { bareModelOf } from "../lib/model";
-import { useViewState } from "../lib/viewState";
-import { formatFineCost, formatSpan } from "../trace/format";
-import { firstStringArg, recordBadge, showsToolName } from "../trace/kinds";
-import { CostDot, KindBadge } from "../trace/parts";
 import type { Entry, ToolCall, ToolResultMessage } from "../lib/types";
+import { useViewState } from "../lib/viewState";
+import { formatFineCost } from "../trace/format";
+import { recordBadge, showsToolName } from "../trace/kinds";
+import { CostDot, KindBadge } from "../trace/parts";
 import { useSessionSlots, useSessionView } from "./context";
 import { contentText, type TimelineItem } from "./timeline";
 import { BashOutput, parseBashOutput } from "./tools/bash";
-import { findToolRenderer } from "./tools/registry";
-import { Chevron, ContentImages, ToolErrorCallout } from "./tools/shared";
-
-function toolDuration(result?: ToolResultMessage, resultEntry?: Entry, callEntry?: Entry): number | undefined {
-	const explicit = (result as { durationMs?: unknown } | undefined)?.durationMs;
-	if (typeof explicit === "number") return explicit;
-	const end = result?.timestamp ?? (resultEntry?.timestamp ? Date.parse(resultEntry.timestamp) : undefined);
-	const start = callEntry?.timestamp ? Date.parse(callEntry.timestamp) : undefined;
-	return end !== undefined && start !== undefined && end >= start ? end - start : undefined;
-}
+import { ContentImages, ToolErrorCallout } from "./tools/shared";
+import { parseEpochMs, resolveToolDurationMs, TranscriptToolRow } from "./transcript";
 
 /**
  * A tool call as one dense row, the ledger's, that expands to its full renderer. `defaultOpen`
@@ -45,47 +37,47 @@ export function ToolView({
 	defaultOpen?: boolean;
 	reveal?: boolean;
 }) {
-	const renderer = findToolRenderer(call.name);
 	const { sessionId } = useSessionView();
 	const [open, setOpen] = useViewState(`tool-open:${sessionId}:${call.id}`, defaultOpen);
 	useEffect(() => {
 		if (reveal) setOpen(true);
 	}, [reveal, setOpen]);
-	const Component = renderer.Component;
+
 	const error = result?.isError === true;
-	const duration = toolDuration(result, resultEntry, callEntry);
+	const duration = resolveToolDurationMs({
+		explicitDurationMs: (result as { durationMs?: unknown } | undefined)?.durationMs,
+		startedAt: parseEpochMs(callEntry?.timestamp),
+		finishedAt: parseEpochMs(result?.timestamp) ?? parseEpochMs(resultEntry?.timestamp),
+	});
 	const record = { kind: "tool" as const, seq: 0, callId: call.id, name: call.name, isError: error };
 	const badge = recordBadge(record);
-	const summary = renderer.summary?.(call) ?? firstStringArg(call.arguments);
+
 	return (
-		<div data-tool={renderer.id} data-tool-name={call.name}>
-			<button
-				type="button"
-				aria-expanded={open}
-				onClick={() => setOpen(!open)}
-				className="-mx-1.5 flex h-7 w-[calc(100%+0.75rem)] min-w-0 items-center gap-2 rounded-sm px-1.5 text-left text-[13px] hover:bg-hover"
-			>
-				<KindBadge variant="dot" record={record} label={badge} error={error} />
-				{showsToolName(record) && <span className="shrink-0 font-medium">{call.name}</span>}
-				{summary && <span className="mono min-w-0 flex-1 truncate text-[12px] text-ink/75">{summary}</span>}
-				<span className="ml-auto flex shrink-0 items-center gap-2">
-					{duration !== undefined && <span className="tnum text-[12px] text-muted">{formatSpan(duration)}</span>}
+		<TranscriptToolRow
+			call={call}
+			result={result}
+			resultEntry={resultEntry}
+			open={open}
+			onOpenChange={setOpen}
+			summaryClassName="text-[12px] text-ink/75"
+			durationMs={duration}
+			durationClassName="text-[12px] text-muted"
+			leading={
+				<>
+					<KindBadge variant="dot" record={record} label={badge} error={error} />
+					{showsToolName(record) && <span className="shrink-0 font-medium">{call.name}</span>}
+				</>
+			}
+			badges={
+				<>
 					{error && <Pill tone="red">error</Pill>}
 					{!result && <Pill>no result</Pill>}
-					<Chevron open={open} />
-				</span>
-			</button>
-			{open && (
-				<div className="mt-1.5 mb-2.5 ml-2 border-l-2 border-line pl-3.5">
-					<Component call={call} result={result} resultEntry={resultEntry} />
-					{result?.isError && !renderer.handlesErrors && (
-						<div className="mt-2">
-							<ToolErrorCallout result={result} />
-						</div>
-					)}
-				</div>
-			)}
-		</div>
+				</>
+			}
+			triggerClassName="-mx-1.5 flex h-7 w-[calc(100%+0.75rem)] min-w-0 items-center gap-2 rounded-sm px-1.5 text-left text-[13px] hover:bg-hover"
+			panelClassName="mt-1.5 mb-2.5 ml-2 border-l-2 border-line pl-3.5"
+			chevronSize={12}
+		/>
 	);
 }
 

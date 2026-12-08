@@ -1,10 +1,9 @@
-import { AppWindow, ArrowUp, Bookmark, Ellipsis, Globe, Pin, Plug, Search, Square, SquarePen } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject } from "react";
+import { AppWindow, Bookmark, Ellipsis, Globe, Pin, Plug, Search, SquarePen } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { UI_ICON_STROKE } from "../../components/icons";
 import { KubaiConversationHero } from "../../components/KubaiIcons";
-import { BUTTON, Callout, cx } from "../../components/ui";
+import { cx } from "../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
-import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
 import { copyText } from "../../lib/clipboard";
 import { BAR_BUTTON } from "../chrome/Chrome";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../chrome/Menu";
@@ -16,27 +15,16 @@ import {
 } from "../contract";
 import { actionShortcut, type PageCommands } from "../keys";
 import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta } from "../optimistic-ledger";
-import { resolveSlashCommands } from "../slash-commands";
-import { useAgentStreamSource, type AgentStreamSource } from "./AgentStreamContext";
-import { AgentLiveStreamRegion, JumpToBottomChip, UserPromptBubble } from "./AgentThreadView";
-import { ComposerAlertBanner, detectAutocompleteTrigger, filterSlashCommands } from "./ComposerDock";
-import { ContextTelemetryTrigger, type HudStripPopover } from "./hud/HudBezel";
-import { matchCatalogEntry, useModelCatalog } from "./hud/modelCatalogClient";
-import { thinkingToChartEffort } from "./hud/types";
+import type { AgentStreamSource } from "./AgentStreamContext";
+import { AgentThreadView, UserPromptBubble, type AgentThreadDraftControls } from "./AgentThreadView";
+import type { ComposerSubmitPayload } from "./ComposerDock";
 import { shortAgo } from "./inbox";
-import { findModelMetadata, isThinkingLevel, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
-import { ModelPickerPopover } from "./ModelPickerPopover";
+import { isThinkingLevel, loadModelPreferences, type HarnessModelProvider } from "./modelPreferences";
 import { SidebarSearch } from "./SidebarSearch";
 import { HOVER_ACTIONS_CLASS, SidebarHeader, useDebouncedAgentPrefetch, useSidebarSearch } from "./sidebarShared";
 import { agentMark, StatusGlyph, WorkingRing } from "./status";
-import { ThinkingEffortPicker } from "./ThinkingEffortPicker";
-import {
-	applyAutocompleteInsertion, applyModelSelectionCommand, errorMessage, handleAutocompleteMenuKeyDown, isAgentRunningState,
-	LoadEarlierEntriesButton, SlashAutocompleteOptions, useAttachLifecycle, usePrewarmOnDraft,
-	useReconciledOptimisticPrompts, useTranscriptEntryLoaders, useTranscriptScrollSync,
-} from "./threadCanvasHooks";
+import { errorMessage, isAgentRunningState } from "./threadCanvasHooks";
 import { useDelayedPending } from "./useDelayedPending";
-import { groupTranscriptEntries, hasVisibleTranscriptItems } from "./WorklogGroup";
 
 export interface ConversationEntry { key: string; node: NodeView; agent: AgentInfo }
 
@@ -58,7 +46,6 @@ export function listConversations(nodes: readonly NodeView[]): ConversationEntry
 }
 
 const NODE_BADGE_CLASS = "shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[11px] text-subtle";
-const ROUND_SUBMIT_BTN = "ml-1 inline-flex size-[28px] items-center justify-center rounded-full bg-ink text-page transition-opacity hover:opacity-85";
 
 const CONVERSATION_TOOL_ITEMS: readonly { key: keyof ConversationTools; label: string; description: string; Icon: typeof Bookmark }[] = [
 	{ key: "memory", label: "Memory", description: "Remember facts and recall across conversations", Icon: Bookmark },
@@ -366,38 +353,27 @@ export function ConversationCanvas({
 	onLoadMore, onReadEntry, onCommand, onPrewarm, onRespond, onStop, onTogglePin, onArchive, onDelete,
 	onQuickOpen, streamSource, storeOwnedOptimistic = false,
 }: ConversationCanvasProps) {
-	const resolvedStreamSource = useAgentStreamSource(streamSource);
 	const connectedNodes = useMemo(() => nodes.filter((n) => n.link.kind === "ready"), [nodes]);
 
 	const [draftNodeId, setDraftNodeId] = useState<string>(() => connectedNodes[0]?.info.id ?? "");
 	const [draftTools, setDraftTools] = useState<ConversationTools>(() => ({ ...DEFAULT_CONVERSATION_TOOLS }));
-	const [modelPrefs, setModelPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
-	const [draftModel, setDraftModel] = useState<DraftModelConfig>(() => ({
-		provider: modelPrefs.lastModel?.provider,
-		modelId: modelPrefs.lastModel?.modelId,
-		thinking: isThinkingLevel(modelPrefs.lastThinking) ? modelPrefs.lastThinking : "medium",
-		serviceTier: modelPrefs.lastServiceTier,
-	}));
-	const [message, setMessage] = useState("");
-	const [caret, setCaret] = useState(0);
-	const [autocompleteIndex, setAutocompleteIndex] = useState(0);
-	const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(null);
-	const [hudPopover, setHudPopover] = useState<HudStripPopover>(null);
-	const [modelPickerOpen, setModelPickerOpen] = useState(false);
+	const [draftModel, setDraftModel] = useState<DraftModelConfig>(() => {
+		const prefs = loadModelPreferences();
+		return {
+			provider: prefs.lastModel?.provider,
+			modelId: prefs.lastModel?.modelId,
+			thinking: isThinkingLevel(prefs.lastThinking) ? prefs.lastThinking : "medium",
+			serviceTier: prefs.lastServiceTier,
+		};
+	});
 	const [draftPending, setDraftPending] = useState<{ id: string; text: string } | null>(null);
-	const [error, setError] = useState<string>();
+	const [actionError, setActionError] = useState<string>();
 
-	const scrollRef = useRef<HTMLDivElement>(null);
-	const contentRef = useRef<HTMLDivElement>(null);
-	const composerBoxRef = useRef<HTMLDivElement>(null);
-	const textareaRef = useRef<HTMLTextAreaElement>(null);
-	const composingRef = useRef(false);
 	const configSeqRef = useRef(0);
 	const prevActiveIdRef = useRef<string | undefined>(active?.agent.agentId);
 	const draftPendingRef = useRef<{ id: string; text: string } | null>(null);
 	const draftSpawnSeqRef = useRef(0);
 	const activePendingForSeqRef = useRef<{ seq: number; pendingId: string } | null>(null);
-	const slashListId = useId();
 
 	useEffect(() => {
 		if (connectedNodes.length === 0) setDraftNodeId("");
@@ -408,15 +384,12 @@ export function ConversationCanvas({
 	const activeAgentId = active?.agent.agentId;
 	const isSpeculativeActive = Boolean(activeAgentId && isSpeculativeAgentId(activeAgentId));
 	const activeConnected = active ? active.node.link.kind === "ready" : connectedNodes.length > 0;
-	const entries = thread?.entries ?? [];
-	const { usesStoreOptimistic, visibleOptimisticPrompts, setLocalOptimisticPrompts } = useReconciledOptimisticPrompts({
-		agentId: activeAgentId, entries, storePrompts: thread?.optimisticPrompts, storeOwnedOptimistic,
-	});
 	const effectiveNodeId = active
 		? active.node.info.id
 		: connectedNodes.some((n) => n.info.id === draftNodeId)
 			? draftNodeId
 			: (connectedNodes[0]?.info.id ?? "");
+	const effectiveNode = useMemo(() => (effectiveNodeId ? nodes.find((n) => n.info.id === effectiveNodeId) : undefined), [effectiveNodeId, nodes]);
 	const resolvedProviders = useMemo(
 		() => (effectiveNodeId && providersByNode ? (providersByNode.get(effectiveNodeId) ?? []) : providers),
 		[effectiveNodeId, providersByNode, providers],
@@ -427,601 +400,301 @@ export function ConversationCanvas({
 		[onConnectProvider, effectiveNodeId],
 	);
 
-	useAttachLifecycle({ nodeId: activeNodeId, agentId: activeAgentId, connected: activeConnected, onAttach, onDetach });
-
 	useEffect(() => {
 		const prevId = prevActiveIdRef.current;
 		prevActiveIdRef.current = activeAgentId;
 		const prevWasSpec = isSpeculativeAgentId(prevId);
-		if (!prevWasSpec) setError(undefined);
-		setHudPopover(null);
+		if (!prevWasSpec) setActionError(undefined);
 		if (activeAgentId) {
 			if (prevId === undefined && isSpeculativeAgentId(activeAgentId)) {
 				activePendingForSeqRef.current = { seq: draftSpawnSeqRef.current, pendingId: activeAgentId };
 			} else if (activePendingForSeqRef.current?.pendingId !== activeAgentId) {
 				activePendingForSeqRef.current = null;
 			}
-			const pending = draftPendingRef.current;
-			if (pending) {
-				draftPendingRef.current = null;
-				setDraftPending(null);
-				if (!usesStoreOptimistic) {
-					setLocalOptimisticPrompts((prev) =>
-						prev.some((item) => item.id === pending.id)
-							? prev
-							: [...prev, { id: pending.id, agentId: activeAgentId, text: pending.text, imageCount: 0, baselineLastEntryId: null, waking: true, settled: true }],
-					);
-				}
-			}
-			if (!prevWasSpec && prevId !== undefined) setLocalOptimisticPrompts([]);
-		} else {
-			if (!prevWasSpec) activePendingForSeqRef.current = null;
-			setLocalOptimisticPrompts([]);
+		} else if (!prevWasSpec) {
+			activePendingForSeqRef.current = null;
 		}
-	}, [activeNodeId, activeAgentId, setLocalOptimisticPrompts, usesStoreOptimistic]);
+	}, [activeNodeId, activeAgentId]);
 
-	const fallbackStreamingMessages = thread?.streamingMessages ?? [];
-	const fallbackBashExecutions = thread?.bashExecutions ?? [];
-	const notices = thread?.notices ?? [];
-	const pendingRequests = useMemo(() => active?.agent.pendingRequests ?? [], [active?.agent.pendingRequests]);
-	const resolvedApprovals = useMemo(() => thread?.resolvedApprovals ?? [], [thread?.resolvedApprovals]);
-	const grouped = useMemo(() => groupTranscriptEntries(entries), [entries]);
-	const hasVisibleEntries = useMemo(() => hasVisibleTranscriptItems(grouped), [grouped]);
+	const consumeDraftPending = useCallback(() => {
+		draftPendingRef.current = null;
+		setDraftPending(null);
+	}, []);
 
-	const effectiveNode = useMemo(() => (effectiveNodeId ? nodes.find((n) => n.info.id === effectiveNodeId) : undefined), [effectiveNodeId, nodes]);
 	const effectiveMutationMeta = mutationMeta ?? (activeAgentId ? active?.node.agentMutationMeta?.get(activeAgentId) : undefined) ?? EMPTY_AGENT_MUTATION_META;
 	const resolvedSlashCommands = useMemo(() => {
 		if (availableCommands && availableCommands.length > 0) return availableCommands;
 		if (resolveCommands && effectiveNodeId) return resolveCommands(effectiveNodeId, activeAgentId);
-		return resolveSlashCommands("conversation", thread?.availableCommands ?? thread?.lastKnownCommands, effectiveNode?.learnedCommands?.conversation);
-	}, [activeAgentId, availableCommands, effectiveNode?.learnedCommands?.conversation, effectiveNodeId, resolveCommands, thread?.availableCommands, thread?.lastKnownCommands]);
-
-	const slashTrigger = useMemo(() => {
-		const detected = detectAutocompleteTrigger(message, Math.min(caret, message.length));
-		return detected?.kind === "slash" ? detected : null;
-	}, [caret, message]);
-	const slashTriggerKey = slashTrigger ? `slash:${slashTrigger.start}:${slashTrigger.query}` : null;
-	const slashSuggestions = useMemo(
-		() => (slashTrigger && resolvedSlashCommands.length > 0 ? filterSlashCommands(slashTrigger.query, resolvedSlashCommands) : []),
-		[resolvedSlashCommands, slashTrigger],
-	);
-	const composerDisabled = !active && connectedNodes.length === 0;
-	const slashOpen = Boolean(slashTrigger && slashSuggestions.length > 0 && slashTriggerKey !== dismissedTriggerKey && !composerDisabled);
-	const activeSlashIndex = slashSuggestions.length > 0 ? Math.min(autocompleteIndex, slashSuggestions.length - 1) : 0;
-
-	const applySlashAutocomplete = (index: number) => {
-		const picked = slashTrigger ? slashSuggestions[index] : undefined;
-		if (!slashTrigger || !picked) return;
-		applyAutocompleteInsertion({
-			text: message, start: slashTrigger.start, end: slashTrigger.end, insertion: `/${picked.name.replace(/^\/+/, "")} `,
-			textareaRef, setText: setMessage, setCaret, setIndex: setAutocompleteIndex, setDismissed: setDismissedTriggerKey,
-		});
-	};
-
-	const showDraftPendingStatus = useDelayedPending(Boolean(!active && draftPending), { showDelayMs: 200, minHoldMs: 300 });
-	const stableConversationKey =
-		activeNodeId && activeAgentId
-			? thread?.speculativeNonce ? `${activeNodeId}:spec:${thread.speculativeNonce}` : `${activeNodeId}:${activeAgentId}`
-			: null;
-	const anchorThreadKey = stableConversationKey
-		? thread?.speculativeNonce ? stableConversationKey : `${stableConversationKey}:${thread?.sessionId ?? active?.agent.sessionId ?? ""}`
-		: null;
-	const { isDetached, hasUnread, scrollToBottom, onContentMutate, handleStreamMutate } = useTranscriptScrollSync({
-		scrollRef, contentRef, threadKey: stableConversationKey, anchorThreadKey,
-		firstEntryId: entries[0]?.id ?? null, entryCount: entries.length,
-		itemCount: grouped.length + visibleOptimisticPrompts.length + pendingRequests.length + resolvedApprovals.length,
-		enabled: Boolean(stableConversationKey),
-	});
+		return undefined;
+	}, [activeAgentId, availableCommands, effectiveNodeId, resolveCommands]);
 
 	const runState = thread?.runState ?? active?.agent.runState ?? "idle";
 	const running = active !== undefined && isAgentRunningState(runState);
-	const interrupted = active !== undefined && (runState === "interrupted" || Boolean(thread?.hostExit));
-	const cancelPrewarmTimer = usePrewarmOnDraft({
-		canPrewarm: Boolean(active && activeConnected && !isSpeculativeActive && !active.agent.archived && runState === "hibernated" && onPrewarm),
-		disabled: composerDisabled,
-		hasDraft: message.trim().length > 0,
-		scopeKey: activeNodeId && activeAgentId ? `${activeNodeId}:${activeAgentId}` : undefined,
-		onPrewarm: onPrewarm && activeNodeId && activeAgentId ? () => onPrewarm(activeNodeId, activeAgentId) : undefined,
-	});
-	const attaching = Boolean(
-		active && activeConnected && !isSpeculativeActive && thread?.speculativePhase === undefined && runState !== "hibernated" &&
-		(thread === undefined || thread.hydrationState === "loading"),
-	);
 	const compacting = Boolean(thread?.compacting || effectiveMutationMeta.compactingSince);
-	const aborting = Boolean(effectiveMutationMeta.abortingSince);
-
-	const currentProvider = active ? active.agent.provider : draftModel.provider;
-	const currentModelId = active ? active.agent.model : draftModel.modelId;
-	const currentThinking: AgentThinkingLevel | undefined = active
-		? isThinkingLevel(active.agent.thinking) ? active.agent.thinking : undefined
-		: draftModel.thinking;
-	const currentServiceTier: ServiceTier | undefined = active ? active.agent.serviceTier : draftModel.serviceTier;
-	const currentModelMeta = useMemo(
-		() => (currentProvider && currentModelId ? findModelMetadata(resolvedProviders, currentProvider, currentModelId) : undefined),
-		[resolvedProviders, currentProvider, currentModelId],
-	);
-	const fallbackTelemetry = active?.agent.telemetry;
-	const catalog = useModelCatalog(Boolean(modelPickerOpen || hudPopover !== null || fallbackTelemetry?.usage));
-	const activeCatalogModel = useMemo(
-		() => matchCatalogEntry(catalog.models, currentProvider, currentModelId),
-		[catalog.models, currentModelId, currentProvider],
-	);
-	const effectiveServiceTier: ServiceTier = useMemo(() => {
-		const candidate = currentServiceTier ?? "standard";
-		return !activeCatalogModel || activeCatalogModel.tiers.includes(candidate) ? candidate : "standard";
-	}, [activeCatalogModel, currentServiceTier]);
-	const hudStreamTarget = useMemo(
-		() => (active && resolvedStreamSource ? { source: resolvedStreamSource, node: active.node.info.id, agentId: active.agent.agentId } : null),
-		[active, resolvedStreamSource],
-	);
 	const currentTools: ConversationTools = active ? (active.agent.conversationTools ?? DEFAULT_CONVERSATION_TOOLS) : draftTools;
+	const showDraftPendingStatus = useDelayedPending(Boolean(!active && draftPending), { showDelayMs: 200, minHoldMs: 300 });
+	const controlsDisabled = !activeConnected;
+	const composerDisabled = !active && connectedNodes.length === 0;
+	const title = active ? agentLabel(active.agent) : draftPending ? draftPending.text.slice(0, 72) : "New Conversation";
 
-	const runActiveCmd = useCallback(
-		async (command: AgentCommand) => {
-			if (!activeNodeId || !activeAgentId) return;
-			setError(undefined);
-			try { await onCommand(activeNodeId, activeAgentId, command); } catch (failure) { setError(errorMessage(failure)); }
-		},
-		[activeAgentId, activeNodeId, onCommand],
-	);
-	const handleForkEntry = useCallback((entryId: string) => void runActiveCmd({ type: "fork", entryId }), [runActiveCmd]);
-	const handleNavigateTreeEntry = useCallback((targetId: string) => void runActiveCmd({ type: "navigate_tree", targetId }), [runActiveCmd]);
-	const handleRespondApproval = useCallback(
-		(requestId: string, response: AgentUIResponse) =>
-			activeNodeId && activeAgentId ? onRespond(activeNodeId, activeAgentId, requestId, response) : Promise.resolve(),
-		[activeAgentId, activeNodeId, onRespond],
-	);
-
-	const runAsync = (promise: Promise<unknown>) => {
-		setError(undefined);
-		void promise.catch((failure) => setError(errorMessage(failure)));
+	const handleToggleTool = (key: keyof ConversationTools) => {
+		setActionError(undefined);
+		if (!active) { setDraftTools((prev) => ({ ...prev, [key]: !prev[key] })); return; }
+		if (!activeConnected) return;
+		const promise = onToggleTool
+			? onToggleTool(active.node.info.id, active.agent.agentId, key)
+			: onUpdateTools(active.node.info.id, active.agent.agentId, { ...currentTools, [key]: !currentTools[key] });
+		void promise.catch((failure) => setActionError(errorMessage(failure)));
 	};
 
-	const handleSelectModel = (nextProvider: string, nextModelId: string, nextServiceTier?: ServiceTier, nextThinking?: AgentThinkingLevel) => {
-		if (active) {
-			applyModelSelectionCommand({
-				nextProvider, nextModelId, currentServiceTier, nextServiceTier, nextThinking,
-				setModelPrefs, runCmd: runActiveCmd,
-			});
-			return;
-		}
-		const includeTier = nextServiceTier !== undefined && nextServiceTier !== (currentServiceTier ?? "standard");
-		setModelPrefs((current) =>
-			saveLastSelection({
-				provider: nextProvider, modelId: nextModelId,
-				...(includeTier ? { serviceTier: nextServiceTier } : {}),
-				...(nextThinking !== undefined ? { thinking: nextThinking } : {}),
-			}, current),
-		);
+	const handleDraftSelectModel = (nextProvider: string, nextModelId: string, nextServiceTier?: ServiceTier, nextThinking?: AgentThinkingLevel) => {
 		setDraftModel((prev) => ({
-			...prev, provider: nextProvider, modelId: nextModelId,
+			...prev,
+			provider: nextProvider,
+			modelId: nextModelId,
 			...(nextServiceTier ? { serviceTier: nextServiceTier } : {}),
 			...(nextThinking ? { thinking: nextThinking } : {}),
 		}));
 	};
 
-	const handleSelectThinking = (level: AgentThinkingLevel) => {
-		setModelPrefs((current) => saveLastSelection({ thinking: level }, current));
-		if (active) void runActiveCmd({ type: "set_thinking_level", level });
-		else setDraftModel((prev) => ({ ...prev, thinking: level }));
+	const handleDraftThinkingChange = (level: AgentThinkingLevel) => {
+		setDraftModel((prev) => ({ ...prev, thinking: level }));
 	};
 
-	const handleSelectServiceTier = (tier: ServiceTier) => {
-		setModelPrefs((current) => saveLastSelection({ serviceTier: tier }, current));
-		if (active) {
-			if (onChangeServiceTier) runAsync(Promise.resolve(onChangeServiceTier(active.node.info.id, active.agent.agentId, tier)));
-		} else {
-			setDraftModel((prev) => ({ ...prev, serviceTier: tier }));
-		}
+	const handleDraftServiceTierChange = (tier: ServiceTier) => {
+		setDraftModel((prev) => ({ ...prev, serviceTier: tier }));
 	};
 
-	const handleToggleTool = (key: keyof ConversationTools) => {
-		setError(undefined);
-		if (!active) { setDraftTools((prev) => ({ ...prev, [key]: !prev[key] })); return; }
-		if (!activeConnected) return;
-		runAsync(
-			onToggleTool
-				? onToggleTool(active.node.info.id, active.agent.agentId, key)
-				: onUpdateTools(active.node.info.id, active.agent.agentId, { ...currentTools, [key]: !currentTools[key] }),
-		);
-	};
-
-	const resetComposer = () => { setMessage(""); setCaret(0); setDismissedTriggerKey(null); };
-
-	const handleSubmit = async () => {
-		const trimmed = message.trim();
-		if (!trimmed) return;
-		cancelPrewarmTimer();
-		setError(undefined);
-		if (!active) {
-			if (draftPending || !effectiveNodeId) return;
-			const draftOptId = `cdraft-${Date.now()}-${++configSeqRef.current}`;
-			const spawnSeq = ++draftSpawnSeqRef.current;
-			activePendingForSeqRef.current = null;
-			resetComposer();
-			const nextPending = { id: draftOptId, text: trimmed };
-			draftPendingRef.current = nextPending;
-			setDraftPending(nextPending);
-			try {
-				await onSpawnConversation(effectiveNodeId, {
-					message: trimmed,
-					...(draftModel.provider ? { provider: draftModel.provider } : {}),
-					...(draftModel.modelId ? { model: draftModel.modelId } : {}),
-					...(draftModel.thinking ? { thinking: draftModel.thinking } : {}),
-					...(draftModel.serviceTier ? { serviceTier: draftModel.serviceTier } : {}),
-					conversationTools: draftTools,
-				});
-			} catch (failure) {
-				if (draftPendingRef.current?.id === draftOptId) { draftPendingRef.current = null; setDraftPending(null); }
-				const currentActive = prevActiveIdRef.current;
-				const bound = activePendingForSeqRef.current as { seq: number; pendingId: string } | null;
-				const stillOwnsView =
-					draftSpawnSeqRef.current === spawnSeq &&
-					(currentActive === undefined || (bound !== null && bound.seq === spawnSeq && currentActive === bound.pendingId));
-				if (stillOwnsView) {
-					setMessage((cur) => (cur === "" ? trimmed : cur));
-					setError(errorMessage(failure));
-					queueMicrotask(() => textareaRef.current?.focus());
-				}
+	const handleDraftSubmit = (payload: ComposerSubmitPayload, controls: AgentThreadDraftControls) => {
+		const trimmed = payload.message.trim();
+		if (!trimmed || draftPendingRef.current || !effectiveNodeId) return;
+		const draftOptId = `cdraft-${Date.now()}-${++configSeqRef.current}`;
+		const spawnSeq = ++draftSpawnSeqRef.current;
+		activePendingForSeqRef.current = null;
+		setActionError(undefined);
+		const nextPending = { id: draftOptId, text: trimmed };
+		draftPendingRef.current = nextPending;
+		setDraftPending(nextPending);
+		void onSpawnConversation(effectiveNodeId, {
+			message: trimmed,
+			...(draftModel.provider ? { provider: draftModel.provider } : {}),
+			...(draftModel.modelId ? { model: draftModel.modelId } : {}),
+			...(draftModel.thinking ? { thinking: draftModel.thinking } : {}),
+			...(draftModel.serviceTier ? { serviceTier: draftModel.serviceTier } : {}),
+			conversationTools: draftTools,
+		}).catch((failure) => {
+			if (draftPendingRef.current?.id === draftOptId) {
+				draftPendingRef.current = null;
+				setDraftPending(null);
 			}
-			return;
-		}
-
-		if (!activeConnected) return;
-		const targetAgentId = active.agent.agentId;
-		const isSlashCommand = trimmed.startsWith("/");
-		const localOptId = !usesStoreOptimistic && !isSlashCommand ? `copt-${Date.now()}-${++configSeqRef.current}` : undefined;
-		if (localOptId) {
-			setLocalOptimisticPrompts((prev) => [
-				...prev,
-				{
-					id: localOptId, agentId: targetAgentId, text: trimmed, imageCount: 0, baselineLastEntryId: entries.at(-1)?.id ?? null,
-					waking: runState === "hibernated" || runState === "interrupted" || runState === "queued" || thread?.speculativePhase !== undefined,
-					settled: false,
-				},
-			]);
-		}
-		if (!isSlashCommand) onContentMutate({ forcePin: true });
-		resetComposer();
-		try {
-			await onCommand(active.node.info.id, targetAgentId, { type: running ? "steer" : "prompt", message: trimmed });
-			if (localOptId) setLocalOptimisticPrompts((prev) => prev.map((item) => (item.id === localOptId ? { ...item, settled: true } : item)));
-		} catch (failure) {
-			if (localOptId) setLocalOptimisticPrompts((prev) => prev.filter((item) => item.id !== localOptId));
-			if (prevActiveIdRef.current === targetAgentId) {
-				setMessage((cur) => (cur === "" ? trimmed : cur));
-				setError(errorMessage(failure));
+			const currentActive = prevActiveIdRef.current;
+			const bound = activePendingForSeqRef.current;
+			const stillOwnsView =
+				draftSpawnSeqRef.current === spawnSeq &&
+				(currentActive === undefined || (bound !== null && bound.seq === spawnSeq && currentActive === bound.pendingId));
+			if (stillOwnsView) {
+				controls.restoreDraft(trimmed);
+				controls.setError(errorMessage(failure));
+				queueMicrotask(controls.focusInput);
 			}
-		}
+		});
 	};
 
-	const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-		if (
-			slashOpen &&
-			handleAutocompleteMenuKeyDown({
-				event, suggestionCount: slashSuggestions.length, activeIndex: activeSlashIndex, isSlash: true, currentText: message,
-				pickedSlashName: slashSuggestions[activeSlashIndex]?.name, composing: composingRef.current,
-				onIndexChange: setAutocompleteIndex, onDismiss: () => setDismissedTriggerKey(slashTriggerKey),
-				onApply: applySlashAutocomplete, onSubmitExactSlash: () => void handleSubmit(),
-			})
-		) return;
-		if (event.key === "Escape" && hudPopover !== null) {
-			event.preventDefault();
-			event.stopPropagation();
-			setHudPopover(null);
-			return;
-		}
-		if (event.key === "Enter" && !event.shiftKey && !composingRef.current && !event.nativeEvent.isComposing) {
-			event.preventDefault();
-			void handleSubmit();
-		}
-	};
-
-	const loadMoreForActive = useCallback(
-		(beforeId: string) => (active && onLoadMore ? onLoadMore(active.node.info.id, active.agent.agentId, beforeId) : Promise.resolve()),
-		[active, onLoadMore],
+	const boundAttach = useCallback((agentId: string) => { if (activeNodeId) onAttach(activeNodeId, agentId); }, [activeNodeId, onAttach]);
+	const boundDetach = useCallback((agentId: string) => { if (activeNodeId) onDetach(activeNodeId, agentId); }, [activeNodeId, onDetach]);
+	const boundLoadMore = useMemo(
+		() => (activeNodeId && onLoadMore ? (agentId: string, beforeEntryId: string) => onLoadMore(activeNodeId, agentId, beforeEntryId) : undefined),
+		[activeNodeId, onLoadMore],
 	);
-	const readEntryForActive = useMemo(
-		() => (activeNodeId && activeAgentId && onReadEntry ? (entryId: string) => onReadEntry(activeNodeId, activeAgentId, entryId) : undefined),
-		[activeAgentId, activeNodeId, onReadEntry],
+	const boundReadEntry = useMemo(
+		() => (activeNodeId && onReadEntry ? (agentId: string, entryId: string) => onReadEntry(activeNodeId, agentId, entryId) : undefined),
+		[activeNodeId, onReadEntry],
 	);
-	const { loadingMore, showLoadingMore, loadingEntries, handleLoadMore, handleReadEntryAction } = useTranscriptEntryLoaders({
-		firstEntryId: entries[0]?.id, onLoadMore: active && onLoadMore ? loadMoreForActive : undefined, onReadEntry: readEntryForActive, onError: setError,
-	});
+	const boundCommand = useCallback(
+		(agentId: string, command: AgentCommand) => (activeNodeId ? onCommand(activeNodeId, agentId, command) : Promise.resolve()),
+		[activeNodeId, onCommand],
+	);
+	const boundPrewarm = useMemo(
+		() => (activeNodeId && onPrewarm ? (agentId: string) => onPrewarm(activeNodeId, agentId) : undefined),
+		[activeNodeId, onPrewarm],
+	);
+	const boundRespond = useCallback(
+		(agentId: string, requestId: string, response: AgentUIResponse) => (activeNodeId ? onRespond(activeNodeId, agentId, requestId, response) : Promise.resolve()),
+		[activeNodeId, onRespond],
+	);
+	const boundStop = useCallback(
+		(agentId: string, signal?: AgentSignal) => (activeNodeId ? onStop(activeNodeId, agentId, signal) : Promise.resolve()),
+		[activeNodeId, onStop],
+	);
+	const boundChangeServiceTier = useMemo(
+		() =>
+			activeNodeId && activeAgentId && onChangeServiceTier
+				? (tier: ServiceTier) => onChangeServiceTier(activeNodeId, activeAgentId, tier)
+				: undefined,
+		[activeAgentId, activeNodeId, onChangeServiceTier],
+	);
 
-	const syncCaret = (el: HTMLTextAreaElement) => {
-		const nextCaret = el.selectionStart ?? el.value.length;
-		setCaret((cur) => (cur === nextCaret ? cur : nextCaret));
-	};
+	const header = (
+		<header className="flex h-10 shrink-0 items-center justify-between gap-2 px-5">
+			<div className="flex min-w-0 items-center gap-2">
+				{active && <StatusGlyph mark={agentMark({ ...active.agent, runState })} size={11} />}
+				<h1 className="truncate text-[14px] font-semibold text-ink" data-conversation-title="">{title}</h1>
+				{active && nodes.length > 1 && <span className={NODE_BADGE_CLASS}>{active.node.info.name}</span>}
+			</div>
 
-	const controlsDisabled = !activeConnected;
-	const canSend = Boolean(message.trim()) && (active ? activeConnected : connectedNodes.length > 0 && !draftPending);
-	const title = active ? agentLabel(active.agent) : draftPending ? draftPending.text.slice(0, 72) : "New Conversation";
-
-	return (
-		<div
-			className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--ws-inset,var(--color-page))] text-ink"
-			data-conversation-canvas=""
-			data-conversation-id={active?.agent.agentId ?? "draft"}
-			{...(effectiveNodeId ? { "data-conversation-node-id": effectiveNodeId } : {})}
-		>
-			<header className="flex h-10 shrink-0 items-center justify-between gap-2 px-5">
-				<div className="flex min-w-0 items-center gap-2">
-					{active && <StatusGlyph mark={agentMark({ ...active.agent, runState })} size={11} />}
-					<h1 className="truncate text-[14px] font-semibold text-ink" data-conversation-title="">{title}</h1>
-					{active && nodes.length > 1 && <span className={NODE_BADGE_CLASS}>{active.node.info.name}</span>}
-				</div>
-
-				<div className="flex shrink-0 items-center gap-1.5">
-					{!active && connectedNodes.length > 1 && (
-						<label className="inline-flex items-center gap-1.5 text-[12px] text-subtle">
-							<span>Node</span>
-							<select
-								value={effectiveNodeId}
-								onChange={(event) => setDraftNodeId(event.target.value)}
-								aria-label="Conversation node"
-								data-conversation-node-select=""
-								className="h-6 rounded-[6px] border border-line bg-page px-2 text-[12px] text-ink outline-none focus-visible:border-accent"
-							>
-								{connectedNodes.map((n) => <option key={n.info.id} value={n.info.id}>{n.info.name}</option>)}
-							</select>
-						</label>
-					)}
-
-					{onQuickOpen && (
-						<button
-							type="button"
-							className={BAR_BUTTON}
-							aria-label="Quick search"
-							onClick={onQuickOpen}
-							{...tip(
-								actionShortcut("quickOpen")
-									? `Search threads, conversations & files… (${actionShortcut("quickOpen")})`
-									: "Search threads, conversations & files…",
-							)}
-							data-quick-open-bar=""
+			<div className="flex shrink-0 items-center gap-1.5">
+				{!active && connectedNodes.length > 1 && (
+					<label className="inline-flex items-center gap-1.5 text-[12px] text-subtle">
+						<span>Node</span>
+						<select
+							value={effectiveNodeId}
+							onChange={(event) => setDraftNodeId(event.target.value)}
+							aria-label="Conversation node"
+							data-conversation-node-select=""
+							className="h-6 rounded-[6px] border border-line bg-page px-2 text-[12px] text-ink outline-none focus-visible:border-accent"
 						>
-							<Search size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />
-						</button>
-					)}
+							{connectedNodes.map((n) => <option key={n.info.id} value={n.info.id}>{n.info.name}</option>)}
+						</select>
+					</label>
+				)}
 
-					{active && !isSpeculativeActive && (
-						<ConversationActionsMenu
-							nodeId={active.node.info.id}
-							agent={active.agent}
-							ariaLabel="Conversation actions"
-							triggerClassName="inline-flex size-7 items-center justify-center rounded-[6px] ws-ghost"
-							triggerAttrs={{ "data-conversation-overflow": "" }}
-							menuWidthClass="min-w-[168px]"
-							connected={activeConnected}
-							running={running}
-							compacting={compacting}
-							onTogglePin={onTogglePin}
-							onCompact={() => void runActiveCmd({ type: "compact" })}
-							onArchive={onArchive}
-							onStop={() => void onStop(active.node.info.id, active.agent.agentId, "SIGTERM")}
-							onDelete={onDelete}
-						/>
-					)}
-				</div>
-			</header>
+				{onQuickOpen && (
+					<button
+						type="button"
+						className={BAR_BUTTON}
+						aria-label="Quick search"
+						onClick={onQuickOpen}
+						{...tip(
+							actionShortcut("quickOpen")
+								? `Search threads, conversations & files… (${actionShortcut("quickOpen")})`
+								: "Search threads, conversations & files…",
+						)}
+						data-quick-open-bar=""
+					>
+						<Search size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />
+					</button>
+				)}
 
-			{interrupted && (
-				<div className="shrink-0 px-5 pb-2" data-conversation-interrupted="">
-					<div className="mx-auto w-full max-w-[760px]">
-						<Callout tone="red" title="Conversation worker exited unexpectedly">
-							<div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
-								<span>Send a message or click Continue to resume.</span>
-								<button type="button" disabled={!activeConnected} onClick={() => void runActiveCmd({ type: "prompt", message: "Continue" })} className={cx(BUTTON.primary, "h-7 px-3 text-[12px]")}>
-									Continue
-								</button>
-							</div>
-						</Callout>
-					</div>
+				{active && !isSpeculativeActive && (
+					<ConversationActionsMenu
+						nodeId={active.node.info.id}
+						agent={active.agent}
+						ariaLabel="Conversation actions"
+						triggerClassName="inline-flex size-7 items-center justify-center rounded-[6px] ws-ghost"
+						triggerAttrs={{ "data-conversation-overflow": "" }}
+						menuWidthClass="min-w-[168px]"
+						connected={activeConnected}
+						running={running}
+						compacting={compacting}
+						onTogglePin={onTogglePin}
+						onCompact={() => {
+							setActionError(undefined);
+							void onCommand(active.node.info.id, active.agent.agentId, { type: "compact" }).catch((failure) => setActionError(errorMessage(failure)));
+						}}
+						onArchive={onArchive}
+						onStop={() => {
+							setActionError(undefined);
+							void onStop(active.node.info.id, active.agent.agentId, "SIGTERM").catch((failure) => setActionError(errorMessage(failure)));
+						}}
+						onDelete={onDelete}
+					/>
+				)}
+			</div>
+		</header>
+	);
+
+	const draftContent = draftPending ? (
+		<div className="flex flex-col gap-2.5" data-conversation-speculative-draft="">
+			<UserPromptBubble key={draftPending.id} surfaceId={draftPending.id} text={draftPending.text} imageCount={0} optimistic surface="conversation" connected={activeConnected} />
+			{showDraftPendingStatus && (
+				<div className="flex items-center gap-2 text-[12px] text-subtle" data-conversation-pending-status="">
+					<WorkingRing size={11} />
+					<span>Starting conversation…</span>
 				</div>
 			)}
-
-			<div className="relative flex min-h-0 flex-1 flex-col">
-				<div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-4 select-text" data-conversation-stream="">
-					<div ref={contentRef} className="mx-auto flex w-full max-w-[740px] flex-col gap-2.5">
-						{!active ? (
-							draftPending ? (
-								<div className="flex flex-col gap-2.5" data-conversation-speculative-draft="">
-									<UserPromptBubble key={draftPending.id} surfaceId={draftPending.id} text={draftPending.text} imageCount={0} optimistic surface="conversation" connected={activeConnected} />
-									{showDraftPendingStatus && (
-										<div className="flex items-center gap-2 text-[12px] text-subtle" data-conversation-pending-status="">
-											<WorkingRing size={11} />
-											<span>Starting conversation…</span>
-										</div>
-									)}
-								</div>
-							) : (
-								<div className="flex flex-col items-center justify-center py-16 text-center" data-conversation-draft-empty="">
-									<KubaiConversationHero size={48} className="mb-3" />
-									<h2 className="text-[18px] font-semibold tracking-[-0.02em] text-ink">Start a conversation</h2>
-									<p className="mt-1.5 max-w-[420px] text-[13px] leading-[1.55] text-muted">
-										General chat without a repository, git tree, or coding sandbox. Toggle Memory, Web, Browser, or MCP tools below anytime.
-									</p>
-								</div>
-							)
-						) : (
-							<>
-								{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
-									<LoadEarlierEntriesButton disabled={!activeConnected || loadingMore} showLoading={showLoadingMore} onClick={() => void handleLoadMore()} />
-								)}
-
-								<AgentLiveStreamRegion
-									key={stableConversationKey ?? `${active.node.info.id}:${active.agent.agentId}`}
-									streamSource={resolvedStreamSource}
-									node={active.node.info.id}
-									agentId={active.agent.agentId}
-									surface="conversation"
-									grouped={grouped}
-									hasVisibleEntries={hasVisibleEntries}
-									visibleOptimisticPrompts={visibleOptimisticPrompts}
-									loadedEntries={thread?.loadedEntries}
-									loadingEntries={loadingEntries}
-									fallbackStreamingMessages={fallbackStreamingMessages}
-									fallbackBashExecutions={fallbackBashExecutions}
-									running={running}
-									connected={activeConnected}
-									attaching={attaching}
-									speculativePhase={thread?.speculativePhase}
-									emptyMessage={runState === "hibernated" ? "This conversation is hibernated. Send a message below to wake it." : "Send a message below to begin."}
-									pendingWakingLabel="Waking conversation…"
-									pendingThinkingLabel="Thinking…"
-									{...(handleReadEntryAction ? { onReadEntry: handleReadEntryAction } : {})}
-									onFork={handleForkEntry}
-									onNavigateTree={handleNavigateTreeEntry}
-									onStreamMutate={handleStreamMutate}
-									pendingRequests={pendingRequests}
-									resolvedApprovals={resolvedApprovals}
-									lastRollback={effectiveMutationMeta.lastRollback}
-									onRespond={handleRespondApproval}
-								/>
-
-								{notices.map((n) => <Callout key={n.id} tone={n.tone === "error" ? "red" : undefined} title={n.title}>{n.message}</Callout>)}
-							</>
-						)}
-					</div>
-				</div>
-				{active && <JumpToBottomChip visible={isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} />}
-			</div>
-
-			<div className="shrink-0 px-5 pt-2 pb-4">
-				{error && (
-					<div className="mx-auto mb-2 w-full max-w-[760px]">
-						<ComposerAlertBanner
-							message={error}
-							onDismiss={() => setError(undefined)}
-							dataAttr={{ "data-conversation-error": "" }}
-						/>
-					</div>
-				)}
-				<div
-					ref={composerBoxRef}
-					className="surface-composer mx-auto w-full max-w-[760px] rounded-[12px] border border-line-strong bg-raised shadow-[var(--shadow-composer,var(--shadow-hud))] transition-colors duration-[120ms] focus-within:border-ink/25"
-					data-conversation-composer=""
-				>
-					<Popover open={slashOpen} modal={false}>
-						<PopoverContent anchor={composerBoxRef} side="top" align="start" sideOffset={6} initialFocus={false} finalFocus={false} className="w-[min(460px,calc(100vw-24px))] p-1" data-conversation-autocomplete="slash">
-							<div id={slashListId} role="listbox" aria-label="Slash commands" className="max-h-60 overflow-y-auto">
-								<SlashAutocompleteOptions listId={slashListId} suggestions={slashSuggestions} activeIndex={activeSlashIndex} optionRadius="rounded-[4px]" onHover={setAutocompleteIndex} onPick={applySlashAutocomplete} />
-							</div>
-						</PopoverContent>
-					</Popover>
-
-					{active && (
-						<ContextTelemetryTrigger
-							streamTarget={hudStreamTarget}
-							telemetry={fallbackTelemetry}
-							contextUsage={active.agent.contextUsage}
-							onCompact={!isSpeculativeActive ? () => void runActiveCmd({ type: "compact" }) : undefined}
-							compacting={compacting}
-							activeCatalogModel={activeCatalogModel}
-							serviceTier={effectiveServiceTier}
-							chartEffort={thinkingToChartEffort(currentThinking)}
-							running={running}
-							disabled={composerDisabled || !activeConnected}
-							activePopover={hudPopover}
-							onActivePopoverChange={(next) => { setHudPopover(next); if (next !== null) setModelPickerOpen(false); }}
-							suppressHover={modelPickerOpen || slashOpen}
-						/>
-					)}
-
-					<div className="px-3.5 pt-3 pb-2">
-						<textarea
-							ref={textareaRef}
-							rows={2}
-							value={message}
-							disabled={composerDisabled}
-							aria-autocomplete="list"
-							aria-controls={slashOpen ? slashListId : undefined}
-							aria-activedescendant={slashOpen ? `${slashListId}-${activeSlashIndex}` : undefined}
-							onChange={(event) => {
-								setMessage(event.target.value);
-								syncCaret(event.target);
-								setAutocompleteIndex((cur) => (cur === 0 ? cur : 0));
-								setDismissedTriggerKey((cur) => (cur === null ? cur : null));
-							}}
-							onClick={(event) => syncCaret(event.currentTarget)}
-							onKeyUp={(event) => { if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Escape") syncCaret(event.currentTarget); }}
-							onSelect={(event) => syncCaret(event.currentTarget)}
-							onCompositionStart={() => { composingRef.current = true; }}
-							onCompositionEnd={() => { composingRef.current = false; }}
-							onKeyDown={handleKeyDown}
-							placeholder={!active && connectedNodes.length === 0 ? "Connect a node to start a conversation…" : running ? "Send a steering message…" : "Ask anything, or / for commands…"}
-							aria-label="Conversation message"
-							data-conversation-input=""
-							className="max-h-48 min-h-[44px] w-full resize-none bg-transparent font-reading text-[15px] leading-[1.55] text-ink outline-none placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-50"
-						/>
-
-						<div className="mt-1.5 flex min-h-[34px] flex-wrap items-center justify-between gap-2 pt-1">
-							<div className="flex flex-wrap items-center gap-1">
-								<ModelPickerPopover
-									providers={resolvedProviders}
-									provider={currentProvider}
-									modelId={currentModelId}
-									disabled={controlsDisabled}
-									open={modelPickerOpen}
-									onOpenChange={(next) => { setModelPickerOpen(next); if (next) setHudPopover(null); }}
-									onSelect={handleSelectModel}
-									thinking={currentThinking}
-									{...(currentServiceTier ? { serviceTier: currentServiceTier } : {})}
-									onChangeServiceTier={handleSelectServiceTier}
-									canManageProviders={resolvedClientRole === "admin"}
-									onConnectProvider={handleConnectProvider}
-									preferences={modelPrefs}
-									onPreferencesChange={setModelPrefs}
-								/>
-								<ThinkingEffortPicker value={currentThinking} onChange={handleSelectThinking} reasoningSupported={currentModelMeta?.reasoning} disabled={controlsDisabled} />
-							</div>
-
-							<div className="flex flex-wrap items-center gap-1" role="group" aria-label="Conversation tools" data-conversation-tools="">
-								{CONVERSATION_TOOL_ITEMS.map((item) => (
-									<ConversationToolPill
-										key={item.key}
-										toolKey={item.key}
-										label={item.label}
-										description={item.description}
-										Icon={item.Icon}
-										enabled={Boolean(currentTools[item.key])}
-										syncing={Boolean(activeAgentId && effectiveMutationMeta.pendingLanes.has(`agent:${activeAgentId}:conversationTools:${item.key}`))}
-										disabled={controlsDisabled}
-										onClick={() => handleToggleTool(item.key)}
-									/>
-								))}
-
-								{running ? (
-									<button
-										type="button"
-										disabled={aborting}
-										aria-busy={aborting || undefined}
-										onClick={() => { if (!aborting) void runActiveCmd({ type: "abort" }); }}
-										aria-label={aborting ? "Stopping response" : "Stop response"}
-										data-conversation-abort=""
-										data-conversation-aborting={aborting ? "true" : undefined}
-										className={cx(ROUND_SUBMIT_BTN, "disabled:opacity-45")}
-									>
-										<Square size={10} fill="currentColor" stroke="none" aria-hidden="true" />
-									</button>
-								) : (
-									<button
-										type="button"
-										disabled={!canSend}
-										onClick={() => void handleSubmit()}
-										aria-label="Send message"
-										data-conversation-send=""
-										className={cx(ROUND_SUBMIT_BTN, "disabled:cursor-not-allowed disabled:opacity-30")}
-									>
-										<ArrowUp size={14} strokeWidth={1.85} absoluteStrokeWidth aria-hidden="true" />
-									</button>
-								)}
-							</div>
-						</div>
-					</div>
-				</div>
-			</div>
 		</div>
+	) : (
+		<div className="flex flex-col items-center justify-center py-16 text-center" data-conversation-draft-empty="">
+			<KubaiConversationHero size={48} className="mb-3" />
+			<h2 className="text-[18px] font-semibold tracking-[-0.02em] text-ink">Start a conversation</h2>
+			<p className="mt-1.5 max-w-[420px] text-[13px] leading-[1.55] text-muted">
+				General chat without a repository, git tree, or coding sandbox. Toggle Memory, Web, Browser, or MCP tools below anytime.
+			</p>
+		</div>
+	);
+
+	const toolsBar = (
+		<div className="flex flex-wrap items-center gap-1" role="group" aria-label="Conversation tools" data-conversation-tools="">
+			{CONVERSATION_TOOL_ITEMS.map((item) => (
+				<ConversationToolPill
+					key={item.key}
+					toolKey={item.key}
+					label={item.label}
+					description={item.description}
+					Icon={item.Icon}
+					enabled={Boolean(currentTools[item.key])}
+					syncing={Boolean(activeAgentId && effectiveMutationMeta.pendingLanes.has(`agent:${activeAgentId}:conversationTools:${item.key}`))}
+					disabled={controlsDisabled}
+					onClick={() => handleToggleTool(item.key)}
+				/>
+			))}
+		</div>
+	);
+
+	return (
+		<AgentThreadView
+			surface="conversation"
+			node={effectiveNodeId}
+			nodeName={effectiveNode?.info.name ?? ""}
+			home={effectiveNode?.link.kind === "ready" ? effectiveNode.link.welcome.home : "/"}
+			{...(active ? { agent: active.agent } : {})}
+			{...(thread ? { thread } : {})}
+			connected={activeConnected}
+			{...(resolvedClientRole ? { clientRole: resolvedClientRole } : {})}
+			providers={resolvedProviders}
+			{...(handleConnectProvider ? { onConnectProvider: handleConnectProvider } : {})}
+			onAttach={boundAttach}
+			onDetach={boundDetach}
+			{...(boundLoadMore ? { onLoadMore: boundLoadMore } : {})}
+			{...(boundReadEntry ? { onReadEntry: boundReadEntry } : {})}
+			onCommand={boundCommand}
+			{...(boundPrewarm ? { onPrewarm: boundPrewarm } : {})}
+			onRespond={boundRespond}
+			onStop={boundStop}
+			{...(boundChangeServiceTier ? { onChangeServiceTier: boundChangeServiceTier } : {})}
+			{...(resolvedSlashCommands ? { availableCommands: resolvedSlashCommands } : {})}
+			{...(effectiveNode?.learnedCommands?.conversation ? { learnedCommands: effectiveNode.learnedCommands.conversation } : {})}
+			mutationMeta={effectiveMutationMeta}
+			{...(streamSource !== undefined ? { streamSource } : {})}
+			storeOwnedOptimistic={storeOwnedOptimistic}
+			header={header}
+			draft={{
+				content: draftContent,
+				provider: draftModel.provider,
+				modelId: draftModel.modelId,
+				thinking: draftModel.thinking,
+				...(draftModel.serviceTier ? { serviceTier: draftModel.serviceTier } : {}),
+				sending: Boolean(!active && draftPending),
+				optimisticPrompt: draftPending,
+				onConsumeOptimisticPrompt: consumeDraftPending,
+				onSelectModel: handleDraftSelectModel,
+				onThinkingChange: handleDraftThinkingChange,
+				onChangeServiceTier: handleDraftServiceTierChange,
+				onSubmit: handleDraftSubmit,
+			}}
+			toolsBar={toolsBar}
+			composerDisabled={composerDisabled || !activeConnected}
+			composerPlaceholder={
+				!active && connectedNodes.length === 0
+					? "Connect a node to start a conversation…"
+					: running
+						? "Send a steering message…"
+						: "Ask anything, or / for commands…"
+			}
+			{...(actionError ? { composerError: actionError } : {})}
+			onDismissComposerError={() => setActionError(undefined)}
+			composerClassName="max-w-[760px]"
+			hideHeader
+		/>
 	);
 }

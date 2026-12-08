@@ -1,3 +1,4 @@
+import { asRecord } from "../../session/timeline";
 import { sanitize, type AgentAttachEntry } from "../contract";
 
 export type WorkspaceSwarmCardStatus = "todo" | "doing" | "blocked" | "done" | "failed" | "dropped";
@@ -34,9 +35,6 @@ export interface SwarmBoardSummary {
 	active: number;
 	settled: number;
 }
-
-const asRecord = (value: unknown): Record<string, unknown> | undefined =>
-	value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 
 const cleanSanitized = (value: unknown): string | undefined => {
 	const cleaned = typeof value === "string" ? sanitize(value).trim() : "";

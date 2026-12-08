@@ -14,13 +14,13 @@ import type { AssistantMessage, ContentBlock, Entry, SessionTrace, ToolResultMes
 import { SessionSlotsContext, SessionViewContext, useSessionView } from "../session/context";
 import { contentText } from "../session/timeline";
 import { findToolRenderer } from "../session/tools/registry";
-import { ResultImages, ToolErrorCallout } from "../session/tools/shared";
+import { ResultImages } from "../session/tools/shared";
+import { resolveToolCallSummary, TranscriptToolBody } from "../session/transcript";
 import { useEntry } from "./data";
 import { formatClockTime, formatElapsed, formatFineCost, formatInstant, formatSpan, spanBetween } from "./format";
 import {
 	cacheHit,
 	FAMILY_LABELS,
-	firstStringArg,
 	familyColor,
 	familyTint,
 	recordDuration,
@@ -169,7 +169,7 @@ function LlmRendered({ record, entry, onSelectCall }: { record: Extract<TraceRec
 									>
 										<KindBullet family={toolFamily(call.name)} glyph={toolGlyph(call.name)} size={15} />
 										<span className="shrink-0 font-medium text-ink">{call.name}</span>
-										<span className="mono min-w-0 truncate text-[12px] text-muted">{findToolRenderer(call.name).summary?.(call) ?? firstStringArg(call.arguments) ?? ""}</span>
+										<span className="mono min-w-0 truncate text-[12px] text-muted">{resolveToolCallSummary(call) ?? ""}</span>
 										<Icon name="external" size={12} className="ml-auto shrink-0 text-muted group-hover:text-ink" />
 									</button>
 								</li>
@@ -201,19 +201,13 @@ function ToolRendered({
 	const quiet = useMemo(() => ({ ...view, childGroups: new Map() }), [view]);
 	if (!call) return <div className="text-[13px] text-muted italic">The call’s arguments are not in this entry.</div>;
 	const renderer = findToolRenderer(call.name);
-	const Component = renderer.Component;
 	return (
 		<div data-tool={renderer.id} data-tool-name={call.name}>
 			<SessionSlotsContext.Provider value={{}}>
 				<SessionViewContext.Provider value={quiet}>
-					<Component call={call} result={result} resultEntry={resultEntry} />
+					<TranscriptToolBody call={call} result={result} resultEntry={resultEntry} renderer={renderer} />
 				</SessionViewContext.Provider>
 			</SessionSlotsContext.Provider>
-			{result?.isError && !renderer.handlesErrors && (
-				<div className="mt-2">
-					<ToolErrorCallout result={result} />
-				</div>
-			)}
 			{spawned.length > 0 && (
 				<Section title={plural(spawned.length, "subagent session")}>
 					<ChildList items={spawned} />

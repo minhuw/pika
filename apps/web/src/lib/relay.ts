@@ -1,12 +1,16 @@
 // Relay on the web: availability, the shared queries, and labels for sessions and messages (docs/RELAY.md).
-import { useQuery, type UseQueryResult } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
+import { useEffect } from "react";
 import { ApiError, useApi } from "./api";
 import { deviceLabel } from "./devices";
 import { formatDuration } from "./format";
+import { useNow } from "./hooks";
 import type { Health, OnlineSession, RelayRejection, RelaySender, RelayTarget } from "./types";
 
 /** How often the Active sessions page polls sessions and messages while visible. */
 export const RELAY_POLL_MS = 3_000;
+/** Relative times and online durations refresh this often between polls. */
+export const RELAY_CLOCK_MS = 10_000;
 /** How often the sidebar badge and the session page refresh the online sessions elsewhere. */
 export const RELAY_BADGE_POLL_MS = 15_000;
 /** How often health is asked again while it is failing, after its quick retries; it hides the sidebar item meanwhile. */
@@ -69,6 +73,35 @@ export function useOnlineSessions(pollMs: number | false) {
 		refetchInterval: (query) => (pollMs === false || isRelayDisabled(query.state.error) ? false : pollMs),
 	});
 	return { health, sessions, availability: relayAvailability(health, sessions.error) };
+}
+
+/**
+ * Shared live relay feed (online sessions + recent events + availability + relative-time clock)
+ * used by `/active`, `/chatrooms`, `/workspace/active`, and `/workspace/chatrooms`.
+ * Polling stops while the tab is hidden, when relay answers `relay_disabled`, and once signing out starts.
+ */
+export function useRelayLiveFeed(opts: { signingOut: boolean; cancelRoomQueries?: boolean; tickOnlyWhenOn?: boolean }) {
+	const { signingOut, cancelRoomQueries = false, tickOnlyWhenOn = false } = opts;
+	const api = useApi();
+	const queryClient = useQueryClient();
+	const { health, sessions, availability: sessionsAvailability } = useOnlineSessions(signingOut ? false : RELAY_POLL_MS);
+	const events = useQuery({
+		queryKey: RELAY_EVENTS_KEY,
+		queryFn: () => api.relayEvents(),
+		enabled: sessionsAvailability === "on" && !signingOut,
+		staleTime: 0,
+		refetchInterval: (query) => (signingOut || isRelayDisabled(query.state.error) ? false : RELAY_POLL_MS),
+	});
+	useEffect(() => {
+		if (!signingOut) return;
+		void queryClient.cancelQueries({ queryKey: RELAY_SESSIONS_KEY });
+		void queryClient.cancelQueries({ queryKey: RELAY_EVENTS_KEY });
+		void queryClient.cancelQueries({ queryKey: RELAY_ROOMS_KEY });
+		if (cancelRoomQueries) void queryClient.cancelQueries({ queryKey: ["relay", "room"] });
+	}, [signingOut, queryClient, cancelRoomQueries]);
+	const availability = relayAvailability(health, sessions.error, events.error);
+	const now = useNow(tickOnlyWhenOn ? availability === "on" : true, RELAY_CLOCK_MS);
+	return { health, sessions, events, availability, now };
 }
 
 const REASONS: Record<string, { short: string; long: string }> = {

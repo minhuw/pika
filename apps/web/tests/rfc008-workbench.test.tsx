@@ -9,7 +9,7 @@ import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
 import { ConversationCanvas, ConversationsSidebar, conversationKey, listConversations } from "../src/nodes/workspace/ConversationsView";
 import { CreateWorkspaceDialog, DeleteWorkspaceDialog, RenameWorkspaceDialog } from "../src/nodes/workspace/WorkspaceDialogs";
 import { basenameOfProjectKey, collectLiveWorkspaceIds, disambiguateProjectGroups, normalizeRepoProjectKey, reconcileWorkspaceOverrides } from "../src/nodes/workspace/agent-grouping";
-import type { HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
+import { loadModelPreferences, type HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
 import type { RailNode } from "../src/nodes/workspace/places";
 import { gitCheckout, rail } from "./support/checkouts";
 import { nodeCrypto, settle } from "./support/fakeNode";
@@ -535,6 +535,45 @@ describe("RFC-008 live workspace sync, multi-node draft providers, and Conversat
 		expect(connectBtn).not.toBeNull();
 		fireEvent.click(connectBtn);
 		expect(onConnectProvider).toHaveBeenCalledWith(undefined, "node-b");
+	});
+
+	it("keeps draft model and thinking preferences live-synced with ModelPickerPopover without clobbering localStorage", async () => {
+		localStorage.clear();
+		const nodes = [makeNodeView("node-a", [], { capabilities: ["terminal", "agent", "conversation"], name: "Alpha" })];
+		const providers: HarnessModelProvider[] = [
+			{
+				providerId: "anthropic",
+				name: "Anthropic",
+				configured: true,
+				models: [
+					{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", reasoning: true, contextWindow: 200_000 },
+					{ id: "claude-opus-4-6", name: "Claude Opus 4.6", reasoning: true, contextWindow: 200_000 },
+				],
+			},
+		];
+		render(<ConversationCanvas {...canvasBase} nodes={nodes} providers={providers} />);
+
+		fireEvent.click(q("[data-model-picker-trigger]")!);
+		await waitFor(() => expect(q("[data-model-option='anthropic/claude-opus-4-6']")).not.toBeNull());
+		fireEvent.click(q("[data-model-option='anthropic/claude-opus-4-6']")!);
+		expect(loadModelPreferences().lastModel).toEqual({ provider: "anthropic", modelId: "claude-opus-4-6" });
+
+		// Change thinking effort in draft mode, then favorite another model in the popover:
+		// ctrl.modelPrefs must stay live-synced so favoriting does not overwrite lastModel/lastThinking.
+		fireEvent.click(q("[data-thinking-picker]")!);
+		await waitFor(() => expect(q("[data-thinking-option='high']")).not.toBeNull());
+		fireEvent.click(q("[data-thinking-option='high']")!);
+		expect(loadModelPreferences().lastThinking).toBe("high");
+
+		fireEvent.click(q("[data-model-picker-trigger]")!);
+		await waitFor(() => expect(q("[data-model-favorite-toggle='anthropic/claude-sonnet-4-5']")).not.toBeNull());
+		fireEvent.click(q("[data-model-favorite-toggle='anthropic/claude-sonnet-4-5']")!);
+
+		const prefs = loadModelPreferences();
+		expect(prefs.lastModel).toEqual({ provider: "anthropic", modelId: "claude-opus-4-6" });
+		expect(prefs.lastThinking).toBe("high");
+		expect(prefs.favorites).toContain("anthropic/claude-sonnet-4-5");
+		expect(q("[data-model-section='recent']")?.textContent).toContain("Claude Opus 4.6");
 	});
 
 	it("routes ?resume=<sessionId> for a Conversation into the Conversations domain without opening a coding Agent tab", async () => {

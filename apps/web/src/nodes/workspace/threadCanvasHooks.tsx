@@ -24,6 +24,7 @@ import {
 	type AgentCommand,
 	type AgentImage,
 	type AgentInfo,
+	type AgentKind,
 	type AgentOrchestrationCommand,
 	type AgentRunState,
 	type AgentThinkingLevel,
@@ -376,6 +377,8 @@ export interface AgentThreadControllerOpts {
 	onSelectChatroom?: (room: string) => void;
 	availableCommands?: readonly HarnessSlashCommand[];
 	learnedCommands?: readonly HarnessSlashCommand[];
+	slashCommandKind?: AgentKind;
+	enableFilePaths?: boolean;
 	mutationMeta?: AgentMutationMeta;
 	storeOwnedOptimistic?: boolean;
 }
@@ -404,6 +407,8 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 		onSelectChatroom,
 		availableCommands,
 		learnedCommands,
+		slashCommandKind = "agent",
+		enableFilePaths = true,
 		mutationMeta,
 		storeOwnedOptimistic = false,
 	} = opts;
@@ -447,8 +452,8 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 		files,
 		root: active ? agent?.cwd : undefined,
 		home,
-		enabled: active && connected,
-		preloaded: filePaths,
+		enabled: enableFilePaths && active && connected,
+		preloaded: enableFilePaths ? filePaths : [],
 	});
 
 	const runCmd = useCallback(
@@ -472,8 +477,8 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 		() =>
 			availableCommands && availableCommands.length > 0
 				? availableCommands
-				: resolveSlashCommands("agent", active ? (thread?.availableCommands ?? thread?.lastKnownCommands) : undefined, learnedCommands),
-		[active, availableCommands, learnedCommands, thread?.availableCommands, thread?.lastKnownCommands],
+				: resolveSlashCommands(slashCommandKind, active ? (thread?.availableCommands ?? thread?.lastKnownCommands) : undefined, learnedCommands),
+		[active, availableCommands, learnedCommands, slashCommandKind, thread?.availableCommands, thread?.lastKnownCommands],
 	);
 	const recentFilePaths = useMemo(() => (active ? changedFileItems?.map((i) => i.path) : undefined), [active, changedFileItems]);
 
@@ -506,13 +511,16 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 		setDraftText("");
 		setDraftImages([]);
 		setCommandError(undefined);
-		void onCommand(agent.agentId, command)
+		const targetAgentId = agent.agentId;
+		void onCommand(targetAgentId, command)
 			.then(() => localOptId && setLocalOptimisticPrompts((prev) => prev.map((i) => (i.id === localOptId ? { ...i, settled: true } : i))))
 			.catch((failure) => {
 				if (localOptId) setLocalOptimisticPrompts((prev) => prev.filter((i) => i.id !== localOptId));
-				setDraftText((cur) => (cur === "" ? rawDraft : cur));
-				if (prevImages.length > 0) setDraftImages((cur) => (cur.length === 0 ? prevImages : cur));
-				setCommandError(errorMessage(failure));
+				if (prevAgentIdRef.current === targetAgentId) {
+					setDraftText((cur) => (cur === "" ? rawDraft : cur));
+					if (prevImages.length > 0) setDraftImages((cur) => (cur.length === 0 ? prevImages : cur));
+					setCommandError(errorMessage(failure));
+				}
 			});
 	};
 
@@ -532,6 +540,8 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 		inspectedDescendant,
 		setInspectedDescendant,
 		visibleOptimisticPrompts,
+		usesStoreOptimistic,
+		setLocalOptimisticPrompts,
 		resolvedAgentFilePaths,
 		agentFilesLoading,
 		runCmd,

@@ -1,3 +1,4 @@
+import { ChevronRight } from "lucide-react";
 import { Callout, cx } from "../../components/ui";
 import { classifyImageContent } from "../../lib/safe-image";
 import type { Entry, ToolCall, ToolResultMessage } from "../../lib/types";
@@ -45,9 +46,12 @@ export function lineCount(text: string): number {
 
 export function Chevron({ open, size = 14, className }: { open: boolean; size?: number; className?: string }) {
 	return (
-		<svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={cx("shrink-0 text-muted transition-transform duration-150", open && "rotate-90", className)}>
-			<path d="M6 4.25 9.75 8 6 11.75" />
-		</svg>
+		<ChevronRight
+			size={size}
+			strokeWidth={1.6}
+			aria-hidden="true"
+			className={cx("shrink-0 text-subtle transition-transform duration-(--dur-micro) ease-(--ease-standard) motion-reduce:transition-none", open && "rotate-90", className)}
+		/>
 	);
 }
 

@@ -11,6 +11,8 @@ import {
 	type DragEvent,
 	type KeyboardEvent as ReactKeyboardEvent,
 	type MouseEvent as ReactMouseEvent,
+	type ReactNode,
+	type RefObject,
 } from "react";
 import { Icon, UI_ICON_STROKE } from "../../components/icons";
 import { cx } from "../../components/ui";
@@ -348,6 +350,14 @@ export interface ComposerDockProps {
 	prewarmScopeKey?: string;
 	modelPreferences?: ModelPreferences;
 	onModelPreferencesChange?: (prefs: ModelPreferences) => void;
+	/** Surface identity (`"agent"` for coding threads/bots, `"conversation"` for repo-less chat). */
+	surface?: "agent" | "conversation";
+	/** Show the top integrated telemetry strip (`HudBezel`). Defaults to `!compact`. */
+	showHudStrip?: boolean;
+	/** Optional trailing toolbar slot rendered beside the send/stop button (e.g. Conversation tool toggles). */
+	toolsBar?: ReactNode;
+	/** Optional external ref synced to the composer textarea element. */
+	textareaRef?: RefObject<HTMLTextAreaElement | null>;
 	compact?: boolean;
 	className?: string;
 }
@@ -401,9 +411,19 @@ export function ComposerDock({
 	prewarmScopeKey,
 	modelPreferences,
 	onModelPreferencesChange,
+	surface = "agent",
+	showHudStrip,
+	toolsBar,
+	textareaRef: externalTextareaRef,
 	compact = false,
 	className,
 }: ComposerDockProps) {
+	const isConversation = surface === "conversation";
+	const enableImages = !isConversation;
+	const enableFileMentions = !isConversation;
+	const showModePill = !isConversation;
+	const allowDeliverySelector = !isConversation;
+	const effectiveShowHudStrip = showHudStrip ?? !compact;
 	const hudCtx = useHudTelemetry();
 	const telemetry = propTelemetry ?? hudCtx?.telemetry;
 	const effectiveServiceTier: ServiceTier = propServiceTier ?? hudCtx?.serviceTier ?? "standard";
@@ -446,6 +466,13 @@ export function ComposerDock({
 	const composingRef = useRef(false);
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
+	const setTextareaElement = useCallback(
+		(el: HTMLTextAreaElement | null) => {
+			textareaRef.current = el;
+			if (externalTextareaRef) externalTextareaRef.current = el;
+		},
+		[externalTextareaRef],
+	);
 	const composerBoxRef = useRef<HTMLDivElement>(null);
 	const dockWrapRef = useRef<HTMLDivElement>(null);
 	const lastMeasuredDraftRef = useRef("");
@@ -562,7 +589,11 @@ export function ComposerDock({
 	);
 	const chartEffort = thinkingToChartEffort(thinking);
 
-	const trigger = useMemo(() => detectAutocompleteTrigger(draft, Math.min(caret, draft.length)), [caret, draft]);
+	const trigger = useMemo(() => {
+		const detected = detectAutocompleteTrigger(draft, Math.min(caret, draft.length));
+		if (!enableFileMentions && detected?.kind === "file") return null;
+		return detected;
+	}, [caret, draft, enableFileMentions]);
 	const triggerKey = trigger ? `${trigger.kind}:${trigger.start}:${trigger.query}` : null;
 
 	const recentFilePathSet = useMemo(() => {
@@ -658,10 +689,10 @@ export function ComposerDock({
 	};
 
 	const hasTextDraft = draft.trim().length > 0;
-	const hasDraft = hasTextDraft || images.length > 0;
+	const hasDraft = hasTextDraft || (enableImages && images.length > 0);
 	const canSubmit = !disabled && !(sending || submitting) && hasDraft;
 	const showStopButton = running && !hasDraft;
-	const showDeliverySelector = running && hasTextDraft;
+	const showDeliverySelector = allowDeliverySelector && running && hasTextDraft;
 
 	const cancelPrewarmTimer = usePrewarmOnDraft({ canPrewarm, disabled, hasDraft, scopeKey: prewarmScopeKey, onPrewarm });
 
@@ -690,7 +721,10 @@ export function ComposerDock({
 		if (controlledImages === undefined) setLocalImages([]);
 		setCaret(0);
 		try {
-			await onSubmit({ message, images: attachedImages, delivery });
+			const result = onSubmit({ message, images: attachedImages, delivery });
+			if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+				await result;
+			}
 			if (controlledValue !== undefined) onValueChange?.("");
 			if (controlledImages !== undefined) onImagesChange?.([]);
 		} catch {
@@ -823,7 +857,7 @@ export function ComposerDock({
 					message={error}
 					{...(onDismissError ? { onDismiss: onDismissError } : {})}
 					className="mb-2"
-					dataAttr={{ "data-composer-error": "" }}
+					dataAttr={isConversation ? { "data-composer-error": "", "data-conversation-error": "" } : { "data-composer-error": "" }}
 				/>
 			)}
 
@@ -860,7 +894,7 @@ export function ComposerDock({
 			<div
 				ref={composerBoxRef}
 				onDragOver={(e: DragEvent<HTMLDivElement>) => {
-					if (!disabled && e.dataTransfer?.types?.includes("Files")) {
+					if (enableImages && !disabled && e.dataTransfer?.types?.includes("Files")) {
 						e.preventDefault();
 						if (!dragActive) setDragActive(true);
 					}
@@ -870,7 +904,7 @@ export function ComposerDock({
 				}}
 				onDrop={(e: DragEvent<HTMLDivElement>) => {
 					setDragActive(false);
-					if (disabled || !e.dataTransfer?.files?.length) return;
+					if (!enableImages || disabled || !e.dataTransfer?.files?.length) return;
 					const imageFiles = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith("image/"));
 					if (imageFiles.length > 0) {
 						e.preventDefault();
@@ -882,6 +916,7 @@ export function ComposerDock({
 					dragActive && "ring-2 ring-accent/40",
 				)}
 				data-composer-frame=""
+				{...(isConversation ? { "data-conversation-composer": "" } : {})}
 			>
 				<Popover open={autocompleteOpen} modal={false}>
 					<PopoverContent
@@ -893,6 +928,7 @@ export function ComposerDock({
 						finalFocus={false}
 						className="surface-popover w-[min(460px,calc(100vw-24px))] rounded-[12px] border border-menu-line bg-float p-1 shadow-[var(--shadow-popover,var(--shadow-float))]"
 						data-composer-autocomplete={trigger?.kind}
+						{...(isConversation && trigger ? { "data-conversation-autocomplete": trigger.kind } : {})}
 					>
 						<div
 							id={autocompleteListId}
@@ -958,7 +994,7 @@ export function ComposerDock({
 					</PopoverContent>
 				</Popover>
 
-				{!compact && (
+				{effectiveShowHudStrip && (
 					<ContextTelemetryTrigger
 						telemetry={telemetry}
 						contextUsage={contextUsage}
@@ -1014,7 +1050,7 @@ export function ComposerDock({
 					</div>
 				)}
 
-				{images.length > 0 && (
+				{enableImages && images.length > 0 && (
 					<div className="flex flex-wrap gap-1.5 px-3.5 pt-2.5" data-composer-images="">
 						{images.map((img, index) => {
 							const check = classifyImageContent(img);
@@ -1044,12 +1080,12 @@ export function ComposerDock({
 				)}
 
 				<textarea
-					ref={textareaRef}
+					ref={setTextareaElement}
 					value={draft}
 					rows={1}
 					disabled={disabled}
 					placeholder={computedPlaceholder}
-					aria-label="Prompt composer"
+					aria-label={isConversation ? "Conversation message" : "Prompt composer"}
 					aria-autocomplete="list"
 					aria-controls={autocompleteOpen ? autocompleteListId : undefined}
 					aria-activedescendant={autocompleteOpen ? `${autocompleteListId}-${activeSuggestionIndex}` : undefined}
@@ -1065,7 +1101,7 @@ export function ComposerDock({
 					}}
 					onSelect={(e) => syncCaret(e.currentTarget)}
 					onKeyDown={handleTextareaKeyDown}
-					onPaste={handlePaste}
+					onPaste={enableImages ? handlePaste : undefined}
 					onCompositionStart={() => {
 						composingRef.current = true;
 					}}
@@ -1073,7 +1109,7 @@ export function ComposerDock({
 						composingRef.current = false;
 					}}
 					data-composer-textarea=""
-					data-agent-composer=""
+					{...(isConversation ? { "data-conversation-input": "" } : { "data-agent-composer": "" })}
 					className={cx(
 						"block max-h-48 w-full resize-none overflow-y-auto border-0 bg-transparent font-reading text-ink outline-none [field-sizing:content] placeholder:text-subtle",
 						compact ? "min-h-[40px] px-3 pt-2.5 pb-1 text-[13px] leading-[1.5]" : "min-h-[46px] px-4 pt-3 pb-1.5 text-[15px] leading-[1.55]",
@@ -1082,30 +1118,34 @@ export function ComposerDock({
 
 				<div className="flex min-h-[38px] flex-wrap items-center justify-between gap-1.5 px-2.5 pt-1 pb-2" data-composer-controls="">
 					<div className="flex flex-wrap items-center gap-0.5">
-						<input
-							ref={fileInputRef}
-							type="file"
-							accept="image/*"
-							multiple
-							hidden
-							onChange={(e: ChangeEvent<HTMLInputElement>) => {
-								if (e.target.files) void appendImageFiles(e.target.files);
-								e.target.value = "";
-							}}
-							data-composer-file-input=""
-							data-agent-image-input=""
-						/>
-						<button
-							type="button"
-							disabled={disabled || images.length >= LIMITS.maxAgentImages}
-							onClick={() => fileInputRef.current?.click()}
-							aria-label="Attach image"
-							data-tip="Attach image"
-							data-composer-attach=""
-							className="inline-flex size-[28px] items-center justify-center rounded-[6px] text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45"
-						>
-							<Icon name="plus" size={14} />
-						</button>
+						{enableImages && (
+							<>
+								<input
+									ref={fileInputRef}
+									type="file"
+									accept="image/*"
+									multiple
+									hidden
+									onChange={(e: ChangeEvent<HTMLInputElement>) => {
+										if (e.target.files) void appendImageFiles(e.target.files);
+										e.target.value = "";
+									}}
+									data-composer-file-input=""
+									data-agent-image-input=""
+								/>
+								<button
+									type="button"
+									disabled={disabled || images.length >= LIMITS.maxAgentImages}
+									onClick={() => fileInputRef.current?.click()}
+									aria-label="Attach image"
+									data-tip="Attach image"
+									data-composer-attach=""
+									className="inline-flex size-[28px] items-center justify-center rounded-[6px] text-muted transition-colors duration-[120ms] outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-45"
+								>
+									<Icon name="plus" size={14} />
+								</button>
+							</>
+						)}
 
 						<div
 							ref={setCapsuleEl}
@@ -1238,17 +1278,20 @@ export function ComposerDock({
 								</button>
 							))}
 
-						<ModeStatusPill
-							sessionModes={sessionModes}
-							botPermissionMode={botPermissionMode}
-							onToggleSwarm={onToggleSwarm}
-							orchestrationState={orchestrationState}
-							onOpenSwarmBoard={onOpenSwarmBoard}
-							disabled={disabled}
-						/>
+						{showModePill && (
+							<ModeStatusPill
+								sessionModes={sessionModes}
+								botPermissionMode={botPermissionMode}
+								onToggleSwarm={onToggleSwarm}
+								orchestrationState={orchestrationState}
+								onOpenSwarmBoard={onOpenSwarmBoard}
+								disabled={disabled}
+							/>
+						)}
 					</div>
 
 					<div className="ml-auto flex items-center gap-1.5">
+						{toolsBar}
 						{showDeliverySelector && (
 							<DropdownMenu>
 								<DropdownMenuTrigger
@@ -1282,11 +1325,22 @@ export function ComposerDock({
 								disabled={disabled || isAborting}
 								aria-busy={isAborting || undefined}
 								onClick={() => !isAborting && onAbort?.()}
-								aria-label={isAborting ? "Stopping generation" : "Stop generation"}
+								aria-label={
+									isConversation
+										? isAborting
+											? "Stopping response"
+											: "Stop response"
+										: isAborting
+											? "Stopping generation"
+											: "Stop generation"
+								}
 								data-tip={isAborting ? "Stopping…" : "Stop"}
 								data-tip-keys={isAborting ? undefined : "Esc"}
 								data-composer-stop=""
 								data-composer-aborting={isAborting ? "true" : undefined}
+								{...(isConversation
+									? { "data-conversation-abort": "", ...(isAborting ? { "data-conversation-aborting": "true" } : {}) }
+									: {})}
 								className={cx(
 									"inline-flex h-[28px] items-center justify-center gap-1.5 rounded-full transition-[background-color,color,opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[var(--scale-press)] disabled:opacity-45 motion-reduce:transition-none",
 									isAborting ? "bg-soft px-2.5 text-[12px] font-medium text-muted" : "size-[28px] bg-ink text-page hover:opacity-85",
@@ -1300,11 +1354,11 @@ export function ComposerDock({
 								type="button"
 								disabled={!canSubmit}
 								onClick={() => void submitPrompt()}
-								aria-label={running ? (delivery === "steer" ? "Steer agent" : "Queue follow-up") : "Send prompt"}
+								aria-label={isConversation ? "Send message" : running ? (delivery === "steer" ? "Steer agent" : "Queue follow-up") : "Send prompt"}
 								data-tip={running ? (delivery === "steer" ? "Steer" : "Queue follow-up") : "Send"}
 								data-tip-keys="Enter"
 								data-composer-send=""
-								data-agent-send=""
+								{...(isConversation ? { "data-conversation-send": "" } : { "data-agent-send": "" })}
 								className={cx(
 									"inline-flex h-[28px] items-center justify-center gap-1 rounded-full bg-ink text-page transition-[opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none not-disabled:hover:opacity-85 not-disabled:active:scale-[var(--scale-press)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-25 motion-reduce:transition-none",
 									running && hasDraft ? "px-2.5 text-[12px] font-medium" : "size-[28px]",
