@@ -1365,15 +1365,12 @@ export function DesignPlayground() {
 				}));
 				return { stopped: true, scope: target.kind, abortedIds: [target.runId] };
 			}
-			if (target.kind === "council") {
-				updateOrch((cur) => ({
-					...cur,
-					updatedAt: Date.now(),
-					councils: cur.councils.map((c) => (c.councilId === target.councilId ? { ...c, status: "stopped", running: false } : c)),
-				}));
-				return { stopped: true, scope: target.kind, abortedIds: [target.councilId] };
-			}
-			return { stopped: false, scope: target.kind };
+			updateOrch((cur) => ({
+				...cur,
+				updatedAt: Date.now(),
+				councils: cur.councils.map((c) => (c.councilId === target.councilId ? { ...c, status: "stopped", running: false } : c)),
+			}));
+			return { stopped: true, scope: target.kind, abortedIds: [target.councilId] };
 		},
 		[updateOrch],
 	);

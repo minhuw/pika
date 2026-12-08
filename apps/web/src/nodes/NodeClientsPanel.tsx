@@ -159,7 +159,7 @@ export function NodeClientsPanel({ nodeId, nodeName, client, clientRole }: NodeC
 										<div className="min-w-0">
 											<div className="flex items-center gap-2">
 												<span className="font-medium text-ink">{entry.label}</span>
-												<Pill tone={entry.role === "admin" ? "accent" : "neutral"}>{entry.role ?? "member"}</Pill>
+												<Pill tone={entry.role === "admin" ? "accent" : "neutral"}>{entry.role}</Pill>
 											</div>
 											<div className="font-mono text-[11px] text-muted">{displayFingerprint(entry.fingerprint)}</div>
 										</div>

@@ -275,7 +275,7 @@ describe("Phase 2B UI Wiring: Instant 0ms slash commands, Compact tactile state,
 				contextBreakdown: { systemPrompt: 4_000, toolDefinitions: 2_000, userMessages: 6_000, assistantText: 7_000, toolCalls: 4_000, toolResults: 10_000, thinking: 2_000, window: 200_000 },
 				usage: { input: 6_000, output: 3_000, thinking: 2_000, cacheRead: 20_000, cacheWrite: 1_000, totalTokens: 32_000, costUsd: 0.08, cacheSavedUsd: 0.14 },
 				toolStats: { totalCalls: 3, totalDurationMs: 220, errorCount: 0, byTool: [], hotspots: [] },
-			} as unknown as AgentInfo["telemetry"],
+			},
 		});
 		const nodeView = makeNodeView("n1", [convAgent]);
 		const onCommand = vi.fn(async () => {});

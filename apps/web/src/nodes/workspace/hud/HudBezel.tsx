@@ -265,12 +265,12 @@ export function ContextTelemetryTrigger({
 		const cb = telemetry?.contextBreakdown;
 		if (cb && cb.window > 0) {
 			const allRows = [
-				{ key: "systemPrompt", label: "System prompt", val: cb.systemPrompt ?? 0, color: "var(--color-subtle)", opacity: 0.7 },
-				{ key: "toolDefinitions", label: "Tool definitions", val: cb.toolDefinitions ?? 0, color: "var(--color-yellow)", opacity: 0.95 },
-				{ key: "userMessages", label: "User", val: cb.userMessages ?? 0, color: "var(--color-blue)", opacity: 1 },
-				{ key: "assistantText", label: "Assistant", val: cb.assistantText ?? 0, color: "var(--color-ink)", opacity: 1 },
-				{ key: "toolCalls", label: "Tool calls", val: cb.toolCalls ?? 0, color: "var(--color-hud-agent)", opacity: 0.95 },
-				{ key: "toolResults", label: "Tool results", val: cb.toolResults ?? 0, color: "var(--color-green)", opacity: 0.95 },
+				{ key: "systemPrompt", label: "System prompt", val: cb.systemPrompt, color: "var(--color-subtle)", opacity: 0.7 },
+				{ key: "toolDefinitions", label: "Tool definitions", val: cb.toolDefinitions, color: "var(--color-yellow)", opacity: 0.95 },
+				{ key: "userMessages", label: "User", val: cb.userMessages, color: "var(--color-blue)", opacity: 1 },
+				{ key: "assistantText", label: "Assistant", val: cb.assistantText, color: "var(--color-ink)", opacity: 1 },
+				{ key: "toolCalls", label: "Tool calls", val: cb.toolCalls, color: "var(--color-hud-agent)", opacity: 0.95 },
+				{ key: "toolResults", label: "Tool results", val: cb.toolResults, color: "var(--color-green)", opacity: 0.95 },
 				{ key: "thinking", label: "Thinking", val: cb.thinking, color: "var(--color-hud-think)", opacity: 1 },
 			];
 			const used = allRows.reduce((sum, r) => sum + r.val, 0);

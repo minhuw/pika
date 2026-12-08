@@ -68,12 +68,12 @@ export interface AgentUsageTelemetry {
 export interface AgentContextBreakdown {
 	window: number;
 	/** Canonical semantic context-window composition buckets. */
-	systemPrompt?: number;
-	toolDefinitions?: number;
-	userMessages?: number;
-	assistantText?: number;
-	toolCalls?: number;
-	toolResults?: number;
+	systemPrompt: number;
+	toolDefinitions: number;
+	userMessages: number;
+	assistantText: number;
+	toolCalls: number;
+	toolResults: number;
 	thinking: number;
 }
 

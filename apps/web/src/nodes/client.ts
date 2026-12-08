@@ -414,7 +414,7 @@ export class NodesClient {
 
 	clientRole(node: string): ClientRole | undefined {
 		const link = this.#entries.get(node)?.link;
-		return link?.kind === "ready" ? (link.welcome.role ?? "member") : undefined;
+		return link?.kind === "ready" ? link.welcome.role : undefined;
 	}
 
 	channel(node: string): NodeChannel | undefined {
