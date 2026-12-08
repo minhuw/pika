@@ -363,8 +363,8 @@ export class Link {
 		// Handle hub-pushed `pending_deletes` (RFC-004 §3.3.2) and `settings_sync` before strict NodeSocket parser
 		if (raw && typeof raw === "object" && !Array.isArray(raw)) {
 			const rec = raw as Record<string, unknown>;
-			if (rec.type === "pending_deletes" || rec.type === "pending_node_deletes") {
-				this.#drainDeletes(Array.isArray(rec.sessionIds) ? rec.sessionIds : rec.sessions);
+			if (rec.type === "pending_deletes") {
+				this.#drainDeletes(rec.sessionIds);
 				return;
 			}
 			if (rec.type === "settings_sync" && rec.scope === "magpie") {
@@ -398,14 +398,9 @@ export class Link {
 				this.lastHubPongAt = Date.now();
 				this.#log(`server link: online as node ${frame.node} (${frame.nodeName})`);
 				this.#setState({ state: "online", url: this.state.url, node: frame.node, nodeName: frame.nodeName });
-				// Also drain any inline `pendingDeletes` carried on `welcome` and sync assigned Bots + buffered webhooks
-				this.#drainDeletes((raw as { pendingDeletes?: unknown })?.pendingDeletes);
 				void this.#daemon.bots.syncFromServer();
 				return;
 			}
-			case "ping":
-				this.lastHubPongAt = Date.now();
-				return this.sendRaw({ type: "pong" });
 			case "pong":
 				this.lastHubPongAt = Date.now();
 				if (this.#lastPingSentAt > 0) {

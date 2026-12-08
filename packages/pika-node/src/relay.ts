@@ -198,7 +198,7 @@ export function batchAgentSync(
 	}));
 }
 
-/** Extracts deduplicated authoritative Workspace assignment updates from server `workspace.sync` / `agent.sync` reply frames. */
+/** Extracts deduplicated authoritative Workspace assignment updates from server `workspace.sync` / `agent.sync.ok` frames. */
 export function parseWorkspaceSyncUpdates(frame: Record<string, unknown>): WorkspaceAssignmentUpdate[] {
 	const byAgent = new Map<string, WorkspaceAssignmentUpdate>();
 	const parseRecord = (rec: Record<string, unknown>) => {
@@ -212,12 +212,6 @@ export function parseWorkspaceSyncUpdates(frame: Record<string, unknown>): Works
 	if (Array.isArray(assignments)) {
 		for (const item of assignments) {
 			if (item && typeof item === "object" && !Array.isArray(item)) parseRecord(item as Record<string, unknown>);
-		}
-	} else if (assignments && typeof assignments === "object") {
-		for (const [agentId, workspaceId] of Object.entries(assignments as Record<string, unknown>)) {
-			if (agentId && (typeof workspaceId === "string" || workspaceId === null)) {
-				byAgent.set(agentId, { agentId, workspaceId });
-			}
 		}
 	}
 	return [...byAgent.values()];
@@ -497,16 +491,10 @@ export class RelayV2Client {
 	/** Processes one decoded Relay v2 frame from the hub (exported for direct unit testing too). */
 	async handleIncomingFrame(frame: Record<string, unknown>): Promise<void> {
 		if (frame.type === "pong") return;
-		if (frame.type === "ping") {
-			this.sendRaw({ type: "pong" });
-			return;
-		}
 		if (
 			frame.type === "workspace.sync" ||
 			frame.type === "agent.upsert.ok" ||
 			frame.type === "agent.sync.ok" ||
-			frame.type === "agent.sync.reply" ||
-			frame.type === "agent.sync" ||
 			frame.type === "agent.remove.ok"
 		) {
 			const updates = parseWorkspaceSyncUpdates(frame);
@@ -528,22 +516,12 @@ export class RelayV2Client {
 		}
 
 		const toSessionId = typeof frame.toSessionId === "string" ? frame.toSessionId : "";
-		const messageId =
-			typeof frame.messageId === "string" && frame.messageId
-				? frame.messageId
-				: typeof frame.id === "string" && frame.id
-					? frame.id
-					: "";
+		const messageId = typeof frame.messageId === "string" && frame.messageId ? frame.messageId : "";
 		const fromObj =
 			frame.from && typeof frame.from === "object" && !Array.isArray(frame.from)
 				? (frame.from as Record<string, unknown>)
 				: undefined;
-		const fromSessionId =
-			typeof frame.fromSessionId === "string"
-				? frame.fromSessionId
-				: typeof fromObj?.sessionId === "string"
-					? fromObj.sessionId
-					: undefined;
+		const fromSessionId = typeof fromObj?.sessionId === "string" ? fromObj.sessionId : undefined;
 		const fromName = typeof fromObj?.name === "string" ? fromObj.name : undefined;
 		const fromBotId = typeof fromObj?.botId === "string" ? fromObj.botId : undefined;
 		const roomName = typeof frame.room === "string" ? frame.room : "";
@@ -614,7 +592,7 @@ export class RelayV2Client {
 			type: "message",
 			toSessionId,
 			messageId,
-			...(typeof frame.fromSessionId === "string" ? { fromSessionId: frame.fromSessionId } : {}),
+			...(fromSessionId ? { fromSessionId } : {}),
 			...(typeof frame.room === "string" ? { room: frame.room } : {}),
 			...(typeof frame.mention === "boolean" ? { mention: frame.mention } : {}),
 			...(typeof frame.text === "string" ? { text: frame.text } : {}),

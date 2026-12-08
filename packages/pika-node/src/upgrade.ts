@@ -63,8 +63,7 @@ export interface ReleaseManifest {
 }
 
 export interface SignedReleaseEnvelope {
-	manifest?: ReleaseManifest;
-	manifestJson?: string;
+	manifestJson: string;
 	signature: string;
 }
 
@@ -173,19 +172,10 @@ export function verifyManifestSignature(manifestBytes: Buffer | string, signatur
  * contract as `apps/desktop/src/main/localNode.ts` (`resolvePikaNodeEntryFromDir`).
  */
 export function resolveRunnableReleaseEntry(rootDir: string): { entry: string; pathsModule?: string; needsNode: boolean } | null {
-	const specs: ReadonlyArray<[string[], string[], boolean]> = [
-		[["packages", "pika-node", "src", "cli.ts"], ["packages", "pika-node", "src", "paths.ts"], true],
-		[["src", "cli.ts"], ["src", "paths.ts"], true],
-		[["packages", "pika-node", "bin", "pika-node"], ["packages", "pika-node", "src", "paths.ts"], false],
-		[["bin", "pika-node"], ["src", "paths.ts"], false],
-	];
-	for (const [entrySegs, pathsSegs, needsNode] of specs) {
-		const entry = join(rootDir, ...entrySegs);
-		if (!existsSync(entry)) continue;
-		const pathsModule = join(rootDir, ...pathsSegs);
-		return { entry, ...(existsSync(pathsModule) ? { pathsModule } : {}), needsNode };
-	}
-	return null;
+	const entry = join(rootDir, "packages", "pika-node", "src", "cli.ts");
+	if (!existsSync(entry)) return null;
+	const pathsModule = join(rootDir, "packages", "pika-node", "src", "paths.ts");
+	return { entry, ...(existsSync(pathsModule) ? { pathsModule } : {}), needsNode: true };
 }
 
 function isGzipArchive(bytes: Buffer): boolean {
@@ -522,20 +512,15 @@ function parseEnvelope(raw: unknown): { manifest: ReleaseManifest; manifestBytes
 		throw new NodeError("permission_denied", "release manifest missing Ed25519 signature");
 	}
 
-	let manifestBytes: string;
+	if (typeof envelope.manifestJson !== "string") {
+		throw new NodeError("invalid", "release envelope missing manifestJson payload");
+	}
+	const manifestBytes = envelope.manifestJson;
 	let manifest: unknown;
-	if (typeof envelope.manifestJson === "string") {
-		manifestBytes = envelope.manifestJson;
-		try {
-			manifest = JSON.parse(envelope.manifestJson) as unknown;
-		} catch {
-			throw new NodeError("invalid", "release manifestJson is not valid JSON");
-		}
-	} else if (envelope.manifest && typeof envelope.manifest === "object" && !Array.isArray(envelope.manifest)) {
-		manifest = envelope.manifest;
-		manifestBytes = JSON.stringify(envelope.manifest);
-	} else {
-		throw new NodeError("invalid", "release envelope missing manifest payload");
+	try {
+		manifest = JSON.parse(envelope.manifestJson) as unknown;
+	} catch {
+		throw new NodeError("invalid", "release manifestJson is not valid JSON");
 	}
 
 	const m = manifest as Partial<ReleaseManifest>;

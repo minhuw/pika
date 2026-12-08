@@ -109,7 +109,6 @@ import {
 	AgentTelemetryTracker,
 	DEFAULT_TELEMETRY_THROTTLE_MS,
 	estimateSessionContextComposition,
-	estimateSessionSystemTokens,
 	forwardServiceTierToSession,
 	installServiceTierWrapper,
 	TelemetryBroadcaster,
@@ -117,12 +116,12 @@ import {
 	type ServiceTierSessionLike,
 	type TelemetryEventInput,
 } from "./agent-telemetry.ts";
+import type { NodeMemoryConfig, NodeRelayConfig } from "./store.ts";
 
 export {
 	AgentTelemetryTracker,
 	DEFAULT_TELEMETRY_THROTTLE_MS,
 	estimateSessionContextComposition,
-	estimateSessionSystemTokens,
 	forwardServiceTierToSession,
 	installServiceTierWrapper,
 	TelemetryBroadcaster,
@@ -156,6 +155,8 @@ export interface HostConfigPayload extends RuntimeHostConfig {
 	nodeHome: string;
 	agentDir?: string;
 	optionalModules?: string[];
+	memory?: NodeMemoryConfig;
+	relay?: NodeRelayConfig;
 }
 
 export interface WorkerInitMessage {
@@ -891,8 +892,6 @@ function toOrchestrationStopTarget(target: StopTaskTarget): { targetId: string; 
 	switch (target.kind) {
 		case "worker":
 			return { targetId: target.workerId, orchTarget: { kind: "worker", id: target.workerId, workerId: target.workerId } };
-		case "subagent":
-			return { targetId: target.subagentId, orchTarget: { kind: "subagent", id: target.subagentId, subagentId: target.subagentId } };
 		case "herder_launch":
 			return { targetId: target.runId, orchTarget: { kind: "herder_launch", id: target.runId, runId: target.runId } };
 		case "herder_run":
@@ -909,7 +908,7 @@ function classifyOrchestrationErrorCode(message: string): ErrorCode {
 const STOP_SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 /**
- * Routes all 5 typed `agent.stopTask` target kinds (`worker`, `subagent`, `herder_launch`, `herder_run`, `council`)
+ * Routes all 4 typed `agent.stopTask` target kinds (`worker`, `herder_launch`, `herder_run`, `council`)
  * exclusively through `getOrchestrationBridge().stopTarget(sessionId, target)`.
  */
 export async function dispatchHostStopTask(target: StopTaskTarget, sessionId = ""): Promise<AgentStopTaskResult> {
@@ -932,7 +931,7 @@ export async function dispatchHostStopTask(target: StopTaskTarget, sessionId = "
 	const abortedIds =
 		rawIds.length > 0
 			? rawIds
-			: target.kind === "worker" || target.kind === "subagent"
+			: target.kind === "worker"
 				? [targetId]
 				: undefined;
 	return abortedIds ? { stopped: true, scope: target.kind, abortedIds } : { stopped: true, scope: target.kind };
@@ -1348,8 +1347,8 @@ async function runWorkerMain(): Promise<void> {
 	let idleHibernateMs = IDLE_HIBERNATE_MS;
 	let promotedFromPrewarm = true;
 	let idleTimer: NodeJS.Timeout | undefined;
-	let activeOneShotProcesses = 0;
-	let activeServiceProcesses = 0;
+	const activeOneShotProcesses = 0;
+	const activeServiceProcesses = 0;
 	let isBusy = false;
 	let isReady = false;
 	let hibernating = false;
@@ -1669,7 +1668,6 @@ async function runWorkerMain(): Promise<void> {
 				return {
 					contextUsage: extractContextUsage(session),
 					contextWindow: session?.model?.contextWindow,
-					systemTokens: composition ? composition.systemPrompt + composition.toolDefinitions : estimateSessionSystemTokens(session),
 					composition,
 				};
 			},
@@ -1681,7 +1679,7 @@ async function runWorkerMain(): Promise<void> {
 		);
 
 		// 1. Strict IPC host-config injection (never ambient process.env)
-		setHostConfig({
+		const nextHostConfig: HostConfigPayload = {
 			...init.hostConfig,
 			agentDir: init.hostConfig.agentDir ?? init.agentDir,
 			sessionKind,
@@ -1695,7 +1693,8 @@ async function runWorkerMain(): Promise<void> {
 						optionalModules: undefined,
 					}
 				: {}),
-		});
+		};
+		setHostConfig(nextHostConfig);
 
 		// 1b. Native Bot Host Bridge (`Symbol.for("pi-extensions.bot-bridge")`) over Node IPC
 		currentBotPermissionMode = init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only";
@@ -1865,27 +1864,8 @@ async function runWorkerMain(): Promise<void> {
 			},
 		});
 
-		// 6. Per-session EventBus forwarding (`processes`; `pika` uploader listens on `herder:run` directly)
+		// 6. Per-session EventBus (`pika` uploader listens on `herder:run` directly)
 		const eventBus = createEventBus();
-		const onProcessesUpdate = (data: unknown) => {
-			const list = Array.isArray(data)
-				? data.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
-				: data && typeof data === "object" && Array.isArray((data as { processes?: unknown }).processes)
-					? (data as { processes: unknown[] }).processes.filter((item): item is Record<string, unknown> =>
-							Boolean(item && typeof item === "object"),
-						)
-					: [];
-			const prevOneShot = activeOneShotProcesses;
-			activeOneShotProcesses = list.filter((p) => p.kind !== "service" && p.running !== false && p.status !== "exited").length;
-			activeServiceProcesses = list.filter((p) => p.kind === "service" && p.running !== false && p.status !== "exited").length;
-			coalescer?.push({ type: "processes_state", agentId, processes: list });
-			if (isReady && runtime && prevOneShot !== activeOneShotProcesses) {
-				emitStatus(effectiveRunState(runtime.session), runtime.session);
-			}
-			resetIdleTimer();
-		};
-		eventBus.on("processes", onProcessesUpdate);
-		eventBus.on("processes:state", onProcessesUpdate);
 
 		// 7. SDK ModelRuntime, ProjectTrustStore, DefaultResourceLoader (explicit built-ins + manifest modules)
 		const authPath = join(init.agentDir, "auth.json");
@@ -2694,10 +2674,6 @@ async function runWorkerMain(): Promise<void> {
 					return;
 				}
 				case "orchestration": {
-					if (command.action === "set_selfdrive") {
-						replyErr("unsupported", "selfdrive is retired in favor of Pika Bots");
-						return;
-					}
 					ensureOrchestrationSubscription();
 					const bridge = getOrchestrationBridge();
 					if (!bridge) {

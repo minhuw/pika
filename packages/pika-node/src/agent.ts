@@ -11,7 +11,7 @@
  *   `> 256 KiB` oversized entry stubs up to `32 MiB`)
  * - `host_exit` crash isolation (invalidating `pendingRequests`, `runState: "interrupted"`, never auto-replaying)
  * - `agent.archive`, header-verified `agent.resume` (`origin_unavailable`), and recursive `agent.delete` +
- *   offline `pending_node_deletes` draining
+ *   offline `pending_deletes` draining
  */
 import { execFileSync, fork, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -78,8 +78,7 @@ import { inside, place, resolveDirectoryProjectIdentity, type Placement } from "
 import { NodeError } from "./errors.ts";
 import { FffHost } from "./fff-host.ts";
 import type { CachedModelMetadata } from "./models.ts";
-import { ensureDirs, writeAtomic, type Paths } from "./paths.ts";
-import { deriveProjectIdentity } from "./repository.ts";
+import { ensureDirs, type Paths } from "./paths.ts";
 import {
 	buildBranchOrder,
 	detectBranchModelAndContext,
@@ -95,6 +94,7 @@ import {
 	type ParsedSessionEntry,
 } from "./session-jsonl.ts";
 import { assertAllowedNodePath, DEFAULT_HOST_WORKER_MAX_OLD_SPACE_MB, type Config } from "./store.ts";
+import { extractUnknownFields, readVersionedJson, writeVersionedJson } from "./versioned-json.ts";
 
 export { readSessionEntriesFromFile, readSessionNameFromFile } from "./session-jsonl.ts";
 
@@ -319,17 +319,6 @@ const killChild = (child: ChildProcess, signal: NodeJS.Signals = "SIGKILL"): voi
 };
 
 const errMsg = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-
-function extractExtraFields(raw: unknown, knownKeys: ReadonlySet<string>): Record<string, unknown> | undefined {
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-	let extras: Record<string, unknown> | undefined;
-	for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-		if (knownKeys.has(key) || value === undefined) continue;
-		extras ??= {};
-		extras[key] = value;
-	}
-	return extras;
-}
 
 const newId = (): string => `a${randomBytes(8).toString("hex")}`;
 const defaultWorkerPath = (): string => join(dirname(fileURLToPath(import.meta.url)), "agent-host.ts");
@@ -569,20 +558,18 @@ export class AgentManager {
 		label: string,
 		setProtected: (reason: string) => void,
 	): Record<string, unknown> | undefined {
-		if (!existsSync(filePath)) return undefined;
-		try {
-			const raw = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
-			if (raw && typeof raw === "object" && !Array.isArray(raw) && raw.version !== undefined && raw.version !== 1) {
-				const reason = `unsupported schema version ${String(raw.version)} (supported: 1)`;
-				setProtected(reason);
-				this.#options.log(`refusing to load or overwrite ${filePath}: ${reason}; restore a v1 backup or upgrade pika-node`);
-				return undefined;
-			}
-			return raw && typeof raw === "object" && !Array.isArray(raw) && raw.version === 1 ? raw : undefined;
-		} catch (error) {
-			this.#options.log(`failed to load ${label} ${filePath}: ${error instanceof Error ? error.message : String(error)}`);
+		const res = readVersionedJson(filePath);
+		if (res.status === "missing") return undefined;
+		if (res.status === "unsupported_version") {
+			setProtected(res.reason);
+			this.#options.log(`refusing to load or overwrite ${filePath}: ${res.reason}; restore a v1 backup or upgrade pika-node`);
 			return undefined;
 		}
+		if (res.status === "invalid") {
+			this.#options.log(`failed to load ${label} ${filePath}: ${res.reason}`);
+			return undefined;
+		}
+		return res.data;
 	}
 
 	#loadSessionIndex(): void {
@@ -590,7 +577,8 @@ export class AgentManager {
 			this.#sessionIndexWriteProtectedReason = reason;
 		}) as { entries?: Record<string, SessionIndexEntry> } | undefined;
 		if (!raw?.entries || typeof raw.entries !== "object" || Array.isArray(raw.entries)) return;
-		this.#sessionIndexFileExtras = extractExtraFields(raw, new Set(["version", "entries"]));
+		const fileExtras = extractUnknownFields(raw, new Set(["version", "entries"]));
+		if (Object.keys(fileExtras).length > 0) this.#sessionIndexFileExtras = fileExtras;
 		for (const [sid, entry] of Object.entries(raw.entries)) {
 			if (
 				!sid ||
@@ -601,8 +589,8 @@ export class AgentManager {
 			) {
 				continue;
 			}
-			const entryExtras = extractExtraFields(entry, KNOWN_SESSION_INDEX_ENTRY_KEYS);
-			if (entryExtras) this.#sessionIndexEntryExtras.set(sid, entryExtras);
+			const entryExtras = extractUnknownFields(entry, KNOWN_SESSION_INDEX_ENTRY_KEYS);
+			if (Object.keys(entryExtras).length > 0) this.#sessionIndexEntryExtras.set(sid, entryExtras);
 			this.#sessionIndex.set(sid, {
 				agentId: entry.agentId,
 				kind: entry.kind,
@@ -611,40 +599,29 @@ export class AgentManager {
 		}
 	}
 
-	#loadCatalogFile(kind: AgentKind, filePath: string, listKey: "agents" | "conversations"): boolean {
+	#loadCatalogFile(kind: AgentKind, filePath: string, listKey: "agents" | "conversations"): void {
 		const raw = this.#loadVersionedJson(filePath, `${listKey} catalog`, (reason) => {
 			if (kind === "agent") this.#agentsWriteProtectedReason = reason;
 			else this.#conversationsWriteProtectedReason = reason;
 		});
 		const records = raw?.[listKey];
-		if (!raw || !Array.isArray(records)) return false;
-		const fileExtras = extractExtraFields(raw, new Set(["version", listKey]));
-		if (kind === "agent") this.#agentsFileExtras = fileExtras;
-		else this.#conversationsFileExtras = fileExtras;
+		if (!raw || !Array.isArray(records)) return;
+		const fileExtras = extractUnknownFields(raw, new Set(["version", listKey]));
+		const nonEmptyFileExtras = Object.keys(fileExtras).length > 0 ? fileExtras : undefined;
+		if (kind === "agent") this.#agentsFileExtras = nonEmptyFileExtras;
+		else this.#conversationsFileExtras = nonEmptyFileExtras;
 
-		let backfilledNames = false;
 		for (const rec of records as CatalogAgentRecord[]) {
 			if (this.#sessions.size >= this.maxCatalogAgents) break;
 			if (!rec || typeof rec.agentId !== "string" || typeof rec.sessionId !== "string" || typeof rec.cwd !== "string") continue;
 			if (kind === "agent" && rec.kind === "conversation") continue;
 			const resolvedKind: AgentKind = kind === "agent" && rec.kind === "bot" ? "bot" : kind;
-			const extraFields = extractExtraFields(rec, KNOWN_CATALOG_RECORD_KEYS);
+			const rawExtras = extractUnknownFields(rec, KNOWN_CATALOG_RECORD_KEYS);
+			const extraFields = Object.keys(rawExtras).length > 0 ? rawExtras : undefined;
 			const rootSessionId = rec.rootSessionId || rec.sessionId;
 			const realCwd = rec.realCwd || rec.cwd;
 			const sessionIds = normalizeSessionIds(rootSessionId, rec.sessionId, rec.sessionIds);
-			const catalogName = normalizeAgentSessionName(rec.name);
-			const resolvedName =
-				catalogName ?? (typeof rec.sessionFile === "string" && rec.sessionFile ? readSessionNameFromFile(rec.sessionFile) : undefined);
-			if (resolvedName && resolvedName !== rec.name) backfilledNames = true;
-
-			const fallbackIdentity =
-				resolvedKind === "agent" && (!rec.projectKey || !rec.projectName || !rec.projectRoot)
-					? deriveProjectIdentity({
-							nodeId: this.#nodeId(),
-							canonicalRootPath: rec.projectRoot || realCwd,
-							...(rec.projectName ? { projectName: rec.projectName } : {}),
-						})
-					: undefined;
+			const resolvedName = normalizeAgentSessionName(rec.name);
 
 			const normalized: CatalogAgentRecord = {
 				agentId: rec.agentId,
@@ -669,9 +646,9 @@ export class AgentManager {
 				...(rec.sessionFile ? { sessionFile: rec.sessionFile } : {}),
 				...(resolvedKind === "agent"
 					? {
-							projectKey: typeof rec.projectKey === "string" && rec.projectKey ? rec.projectKey : fallbackIdentity!.projectKey,
-							projectName: typeof rec.projectName === "string" && rec.projectName ? rec.projectName : fallbackIdentity!.projectName,
-							projectRoot: typeof rec.projectRoot === "string" && rec.projectRoot ? rec.projectRoot : fallbackIdentity!.projectRoot,
+							...(typeof rec.projectKey === "string" && rec.projectKey ? { projectKey: rec.projectKey } : {}),
+							...(typeof rec.projectName === "string" && rec.projectName ? { projectName: rec.projectName } : {}),
+							...(typeof rec.projectRoot === "string" && rec.projectRoot ? { projectRoot: rec.projectRoot } : {}),
 							...(typeof rec.workspaceId === "string" && rec.workspaceId ? { workspaceId: rec.workspaceId } : {}),
 						}
 					: resolvedKind === "bot"
@@ -699,13 +676,12 @@ export class AgentManager {
 				this.#setIndexEntry(sid, normalized.agentId, resolvedKind, sid === normalized.sessionId ? normalized.sessionFile : undefined);
 			}
 		}
-		return backfilledNames;
 	}
 
 	#loadCatalog(): void {
 		this.#loadSessionIndex();
-		const backfilledAgents = this.#loadCatalogFile("agent", this.#options.paths.agents, "agents");
-		const backfilledConvs = this.#loadCatalogFile("conversation", this.#options.paths.conversations, "conversations");
+		this.#loadCatalogFile("agent", this.#options.paths.agents, "agents");
+		this.#loadCatalogFile("conversation", this.#options.paths.conversations, "conversations");
 
 		// Re-link any sessionIndex entries pointing to loaded sessions
 		for (const [sid, entry] of this.#sessionIndex.entries()) {
@@ -713,27 +689,6 @@ export class AgentManager {
 			if (session && !this.#bySessionId.has(sid)) {
 				this.#bySessionId.set(sid, session);
 			}
-		}
-
-		if (backfilledAgents || backfilledConvs) {
-			this.#saveCatalog();
-		}
-	}
-
-	#persistVersionedFile(
-		filePath: string,
-		protectedReason: string | undefined,
-		payload: Record<string, unknown>,
-		label: string,
-	): void {
-		if (protectedReason) {
-			this.#options.log(`skipped persisting ${filePath}: ${protectedReason}`);
-			return;
-		}
-		try {
-			writeAtomic(filePath, `${JSON.stringify(payload, null, 2)}\n`, 0o600);
-		} catch (error) {
-			this.#options.log(`failed to persist ${label}: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
 
@@ -778,18 +733,26 @@ export class AgentManager {
 				agents.push({ ...(session.extraFields ?? {}), ...agent, kind: "agent", sessionIds });
 			}
 		}
-		this.#persistVersionedFile(
+		writeVersionedJson(
 			this.#options.paths.agents,
-			this.#agentsWriteProtectedReason,
-			{ ...(this.#agentsFileExtras ?? {}), version: 1, agents },
-			"agents catalog",
+			{ agents },
+			{
+				...(this.#agentsFileExtras ? { extras: this.#agentsFileExtras } : {}),
+				...(this.#agentsWriteProtectedReason ? { writeProtectedReason: this.#agentsWriteProtectedReason } : {}),
+				log: this.#options.log,
+				label: "agents catalog",
+			},
 		);
 		if (conversations.length > 0 || existsSync(this.#options.paths.conversations)) {
-			this.#persistVersionedFile(
+			writeVersionedJson(
 				this.#options.paths.conversations,
-				this.#conversationsWriteProtectedReason,
-				{ ...(this.#conversationsFileExtras ?? {}), version: 1, conversations },
-				"conversations catalog",
+				{ conversations },
+				{
+					...(this.#conversationsFileExtras ? { extras: this.#conversationsFileExtras } : {}),
+					...(this.#conversationsWriteProtectedReason ? { writeProtectedReason: this.#conversationsWriteProtectedReason } : {}),
+					log: this.#options.log,
+					label: "conversations catalog",
+				},
 			);
 		}
 		if (this.#sessionIndex.size > 0 || existsSync(this.#options.paths.sessionIndex)) {
@@ -797,11 +760,15 @@ export class AgentManager {
 			for (const [sid, entry] of this.#sessionIndex.entries()) {
 				entries[sid] = { ...(this.#sessionIndexEntryExtras.get(sid) ?? {}), ...entry };
 			}
-			this.#persistVersionedFile(
+			writeVersionedJson(
 				this.#options.paths.sessionIndex,
-				this.#sessionIndexWriteProtectedReason,
-				{ ...(this.#sessionIndexFileExtras ?? {}), version: 1, entries },
-				"session index",
+				{ entries },
+				{
+					...(this.#sessionIndexFileExtras ? { extras: this.#sessionIndexFileExtras } : {}),
+					...(this.#sessionIndexWriteProtectedReason ? { writeProtectedReason: this.#sessionIndexWriteProtectedReason } : {}),
+					log: this.#options.log,
+					label: "session index",
+				},
 			);
 		}
 	}
@@ -1386,6 +1353,13 @@ export class AgentManager {
 				: session.record.cwd
 			: this.#options.paths.agentSessions;
 
+		const memoryConfig =
+			cfg.memory || cfg.dreamIdleMinutes !== undefined
+				? {
+						...(cfg.dreamIdleMinutes !== undefined ? { dreamIdleMinutes: cfg.dreamIdleMinutes } : {}),
+						...(cfg.memory ?? {}),
+					}
+				: undefined;
 		const hostConfig: HostConfigPayload = {
 			...(cfg.server ? { url: cfg.server.url, token: cfg.server.credential } : { disabled: true }),
 			spoolDir: this.#options.paths.spoolDir,
@@ -1398,6 +1372,8 @@ export class AgentManager {
 				? { botPermissionMode: botMetadata?.permissionMode ?? session.record.botPermissionMode }
 				: {}),
 			...(sessionKind === "agent" && cfg.optionalModules?.length ? { optionalModules: cfg.optionalModules } : {}),
+			...(memoryConfig ? { memory: memoryConfig } : {}),
+			...(cfg.relay ? { relay: { ...cfg.relay } } : {}),
 		};
 
 		const init: WorkerInitMessage = {
@@ -2113,16 +2089,11 @@ export class AgentManager {
 		if (attached && peer) session.attachments.add(peer);
 		this.#saveCatalog();
 
-		const broadcastCreated = (info: AgentInfo, echoSelf: boolean) => {
+		const broadcastCreated = (info: AgentInfo) => {
 			this.#options.broadcast(
 				{ type: "agent.created", agent: info, ...(params.clientNonce ? { clientNonce: params.clientNonce } : {}) },
 				peer,
 			);
-			if (echoSelf && !params.clientNonce && peer && !peer.closed) {
-				setImmediate(() => {
-					if (!peer.closed) peer.send({ type: "agent.created", agent: this.#info(session) });
-				});
-			}
 			this.#notifyRelayUpsert(session, true);
 		};
 
@@ -2134,7 +2105,7 @@ export class AgentManager {
 		};
 
 		if (deferHydration) {
-			broadcastCreated(this.#info(session), true);
+			broadcastCreated(this.#info(session));
 			void this.#ensureHydrated(session, { ...hydrateOpts, queueIfFull: true, deferredHydration: true }).catch((error) => {
 				this.#reportAsyncHydrationFailure(session, error);
 			});
@@ -2151,7 +2122,7 @@ export class AgentManager {
 			await this.#ensureHydrated(session, hydrateOpts);
 		} catch (error) {
 			if (error instanceof NodeError && error.code === "busy_queued") {
-				broadcastCreated(this.#info(session), false);
+				broadcastCreated(this.#info(session));
 				throw error;
 			}
 			this.#sessions.delete(setup.agentId);
@@ -2163,7 +2134,7 @@ export class AgentManager {
 		}
 
 		const info = this.#info(session);
-		broadcastCreated(info, true);
+		broadcastCreated(info);
 		return {
 			agent: info,
 			...(params.clientNonce ? { clientNonce: params.clientNonce } : {}),
@@ -2184,7 +2155,6 @@ export class AgentManager {
 			serviceTier?: ServiceTier;
 			clientNonce?: string;
 			autoAttach?: boolean;
-			selfdrive?: boolean;
 			initialPrompt?: AgentInitialPrompt;
 			deferHydration?: boolean;
 		},
@@ -2223,7 +2193,6 @@ export class AgentManager {
 					projectRoot: project.projectRoot,
 				},
 			},
-			// Note: legacy `params.selfdrive` is intentionally accepted and ignored for N/N-1 wire tolerance (`docs/specs/BOTS.md`).
 			params,
 		);
 	}
@@ -3109,7 +3078,7 @@ export class AgentManager {
 		return { sessionId, deleted: true, deletedFiles };
 	}
 
-	/** Drains `pending_node_deletes` pushed by the hub on `NodeSocket` connect (RFC-004 §3.3.2). */
+	/** Drains `pending_deletes` pushed by the hub on `NodeSocket` connect (RFC-004 §3.3.2). */
 	async drainPendingDeletes(sessionIds: readonly string[]): Promise<{ sessionId: string; deleted: boolean; deletedFiles: number }[]> {
 		const results: { sessionId: string; deleted: boolean; deletedFiles: number }[] = [];
 		for (const sid of sessionIds) {

@@ -718,7 +718,7 @@ export function inferContextWindowFromModelId(modelId?: string): number | undefi
  */
 export function estimateBranchContextComposition(
 	entries: readonly unknown[],
-): { composition?: SessionContextComposition; systemTokens: number } {
+): { composition?: SessionContextComposition } {
 	const totals = emptyComposition();
 
 	let latestCompactionIdx = -1;
@@ -803,11 +803,7 @@ export function estimateBranchContextComposition(
 		}
 	}
 
-	const systemTokens = totals.systemPrompt + totals.toolDefinitions;
-	return {
-		...(sumComposition(totals) > 0 ? { composition: totals } : {}),
-		systemTokens,
-	};
+	return sumComposition(totals) > 0 ? { composition: totals } : {};
 }
 
 const COMPOSITION_KEYS = [
@@ -848,43 +844,6 @@ function normalizeSemanticComposition(raw: SessionContextComposition, targetTota
 		out[maxKey] = Math.max(0, out[maxKey] + diff);
 	}
 	return out;
-}
-
-/** Estimates system prompt + tool declaration tokens from a live `AgentSession` without I/O. */
-export function estimateSessionSystemTokens(session: unknown): number {
-	if (!session || typeof session !== "object") return 0;
-	const s = session as {
-		systemPrompt?: unknown;
-		agent?: { state?: { systemPrompt?: unknown; messages?: readonly unknown[] } };
-	};
-	let chars = 0;
-	if (typeof s.systemPrompt === "string") {
-		chars += s.systemPrompt.length;
-	} else if (typeof s.agent?.state?.systemPrompt === "string") {
-		chars += s.agent.state.systemPrompt.length;
-	}
-	if (chars === 0 && Array.isArray(s.agent?.state?.messages)) {
-		for (const msg of s.agent.state.messages) {
-			if (!msg || typeof msg !== "object" || (msg as { role?: unknown }).role !== "system") continue;
-			const content = (msg as { content?: unknown }).content;
-			if (typeof content === "string") {
-				chars += content.length;
-			} else if (Array.isArray(content)) {
-				for (const part of content) {
-					if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
-						chars += (part as { text: string }).text.length;
-					}
-				}
-			}
-			const sections = (msg as { sections?: Record<string, unknown> }).sections;
-			if (sections && typeof sections === "object") {
-				for (const val of Object.values(sections)) {
-					if (typeof val === "string") chars += val.length;
-				}
-			}
-		}
-	}
-	return chars > 0 ? Math.round(chars / 4) : 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -944,7 +903,6 @@ interface InternalChatroomState {
 export interface TelemetryContextInfo {
 	contextUsage?: AgentContextUsage;
 	contextWindow?: number;
-	systemTokens?: number;
 	composition?: SessionContextComposition;
 }
 
@@ -969,9 +927,6 @@ export interface TelemetryEventInput {
 		error?: unknown;
 		partial?: unknown;
 	};
-	/** Also supports projected wire-format `message_update` events. */
-	kind?: string;
-	delta?: string;
 	toolCallId?: string;
 	toolName?: string;
 	args?: unknown;
@@ -1481,21 +1436,13 @@ export class AgentTelemetryTracker {
 			return true;
 		}
 		if (type === "message" || (direction === "out" && type === "send")) {
-			const rawRoom =
-				typeof frame.room === "string"
-					? frame.room
-					: typeof frame.to === "string" && frame.to.trim().startsWith("#")
-						? frame.to
-						: undefined;
+			const rawRoom = typeof frame.room === "string" ? frame.room : undefined;
 			const room = normalizeChatroomName(rawRoom);
 			if (!room) return false;
 			const existing = this.#chatrooms.get(room) ?? { room, unread: 0, peerCount: 1 };
 			const lastPreview = cleanText(frame.text, MAX_CHATROOM_PREVIEW_CHARS);
-			const lastAt = parseTimestampMs(frame.sentAt ?? frame.at) ?? this.#now();
-			const lastSender =
-				direction === "out"
-					? "you"
-					: extractSenderLabel(frame.from) || cleanText(frame.fromSessionId, MAX_CHATROOM_SENDER_CHARS) || undefined;
+			const lastAt = parseTimestampMs(frame.sentAt) ?? this.#now();
+			const lastSender = direction === "out" ? "you" : extractSenderLabel(frame.from);
 			this.#chatrooms.set(room, {
 				...existing,
 				unread: direction === "in" ? existing.unread + 1 : 0,
@@ -1650,9 +1597,9 @@ export class AgentTelemetryTracker {
 
 	#handleMessageUpdate(event: TelemetryEventInput, now: number): boolean {
 		const ame = event.assistantMessageEvent;
-		const kind = typeof ame?.type === "string" ? ame.type : typeof event.kind === "string" ? event.kind : undefined;
+		const kind = typeof ame?.type === "string" ? ame.type : undefined;
 		if (!kind) return false;
-		const delta = typeof ame?.delta === "string" ? ame.delta : typeof event.delta === "string" ? event.delta : "";
+		const delta = typeof ame?.delta === "string" ? ame.delta : "";
 		const turn = this.#currentTurn ?? this.#startTurn(now);
 
 		switch (kind) {
@@ -2032,6 +1979,7 @@ export class AgentTelemetryTracker {
 
 	#buildContextBreakdown(inflightThinking: number, inflightOutput: number): AgentContextBreakdown | undefined {
 		const ctx = this.#contextProvider();
+		if (!ctx.composition) return undefined;
 		const window = nonNegInt(ctx.contextUsage?.contextWindow ?? ctx.contextWindow);
 		if (window <= 0) return undefined;
 
@@ -2049,103 +1997,48 @@ export class AgentTelemetryTracker {
 			this.#latestRequestUsage.input + this.#latestRequestUsage.cacheRead + this.#latestRequestUsage.cacheWrite;
 		const latestTotalTokens = latestPromptTokens + this.#latestRequestUsage.thinking + this.#latestRequestUsage.output;
 
-		let thinking: number;
-		let output: number;
-		let promptBudget: number;
+		let semantic: SessionContextComposition;
 		if (isStreamingInflight) {
 			// Anchor promptBudget to the settled pre-turn context so Turn 2+ streaming never shrinks
-			// cacheRead/input or double-counts prior-turn thinking/output.
-			promptBudget = ctx.contextUsage
+			// prior-turn context or double-counts prior-turn thinking/output.
+			const promptBudget = ctx.contextUsage
 				? nonNegInt(ctx.contextUsage.tokens)
 				: this.#latestRequestUsage.hasData
 					? latestTotalTokens
 					: 0;
-			thinking = inflightThinking;
-			output = inflightOutput;
-		} else {
-			thinking = this.#latestRequestUsage.thinking;
-			output = this.#latestRequestUsage.output;
-			const totalCtx = ctx.contextUsage ? nonNegInt(ctx.contextUsage.tokens) : latestTotalTokens;
-			promptBudget = Math.max(0, totalCtx - thinking - output);
-		}
-
-		const rawCacheRead = Math.min(promptBudget, this.#latestRequestUsage.cacheRead);
-		const rawUncachedInput = Math.max(0, promptBudget - rawCacheRead);
-		const rawSystem = nonNegInt(ctx.systemTokens);
-
-		let system = 0;
-		let cacheRead = rawCacheRead;
-		let input = rawUncachedInput;
-		if (rawSystem > 0 && promptBudget > 0) {
-			system = Math.min(rawSystem, promptBudget);
-			const fromCache = Math.min(system, cacheRead);
-			cacheRead -= fromCache;
-			const remainder = system - fromCache;
-			input = Math.max(0, input - remainder);
-		}
-
-		// When live session semantic composition is available, normalize it proportionally against
-		// the authoritative total context size so all 7 Magpie-style categories sum cleanly to used tokens
-		// while preserving exact legacy 6-field compatibility for older N-1 clients.
-		if (ctx.composition) {
-			let semantic: SessionContextComposition;
-			if (isStreamingInflight) {
-				if (promptBudget > 0) {
-					const base = normalizeSemanticComposition(ctx.composition, promptBudget);
-					semantic = {
-						...base,
-						thinking: base.thinking + inflightThinking,
-						assistantText: base.assistantText + inflightOutput,
-					};
-				} else {
-					semantic = {
-						systemPrompt: nonNegInt(ctx.composition.systemPrompt),
-						toolDefinitions: nonNegInt(ctx.composition.toolDefinitions),
-						userMessages: nonNegInt(ctx.composition.userMessages),
-						assistantText: nonNegInt(ctx.composition.assistantText) + inflightOutput,
-						toolCalls: nonNegInt(ctx.composition.toolCalls),
-						toolResults: nonNegInt(ctx.composition.toolResults),
-						thinking: nonNegInt(ctx.composition.thinking) + inflightThinking,
-					};
-				}
+			if (promptBudget > 0) {
+				const base = normalizeSemanticComposition(ctx.composition, promptBudget);
+				semantic = {
+					...base,
+					thinking: base.thinking + inflightThinking,
+					assistantText: base.assistantText + inflightOutput,
+				};
 			} else {
-				const totalUsed = promptBudget + thinking + output;
-				semantic = normalizeSemanticComposition(ctx.composition, totalUsed);
+				semantic = {
+					systemPrompt: nonNegInt(ctx.composition.systemPrompt),
+					toolDefinitions: nonNegInt(ctx.composition.toolDefinitions),
+					userMessages: nonNegInt(ctx.composition.userMessages),
+					assistantText: nonNegInt(ctx.composition.assistantText) + inflightOutput,
+					toolCalls: nonNegInt(ctx.composition.toolCalls),
+					toolResults: nonNegInt(ctx.composition.toolResults),
+					thinking: nonNegInt(ctx.composition.thinking) + inflightThinking,
+				};
 			}
-
-			const semanticTotal = sumComposition(semantic);
-
-			// Keep legacy fields consistent with `semanticTotal` so older clients also see exact totals.
-			const legacyThinking = semantic.thinking;
-			const legacyOutput = isStreamingInflight ? inflightOutput : Math.min(output, Math.max(0, semanticTotal - legacyThinking));
-			const legacyPromptBudget = Math.max(0, semanticTotal - legacyThinking - legacyOutput);
-			const legacySystem = Math.min(semantic.systemPrompt + semantic.toolDefinitions, legacyPromptBudget);
-			const legacyCacheRead = Math.min(Math.max(0, legacyPromptBudget - legacySystem), cacheRead);
-			const legacyInput = Math.max(0, legacyPromptBudget - legacySystem - legacyCacheRead);
-
-			return {
-				system: legacySystem,
-				cacheRead: legacyCacheRead,
-				input: legacyInput,
-				thinking: legacyThinking,
-				output: legacyOutput,
-				window,
-				systemPrompt: semantic.systemPrompt,
-				toolDefinitions: semantic.toolDefinitions,
-				userMessages: semantic.userMessages,
-				assistantText: semantic.assistantText,
-				toolCalls: semantic.toolCalls,
-				toolResults: semantic.toolResults,
-			};
+		} else {
+			const totalCtx = ctx.contextUsage ? nonNegInt(ctx.contextUsage.tokens) : latestTotalTokens;
+			const totalUsed = Math.max(totalCtx, this.#latestRequestUsage.thinking + this.#latestRequestUsage.output);
+			semantic = normalizeSemanticComposition(ctx.composition, totalUsed);
 		}
 
 		return {
-			system,
-			cacheRead,
-			input,
-			thinking,
-			output,
 			window,
+			systemPrompt: semantic.systemPrompt,
+			toolDefinitions: semantic.toolDefinitions,
+			userMessages: semantic.userMessages,
+			assistantText: semantic.assistantText,
+			toolCalls: semantic.toolCalls,
+			toolResults: semantic.toolResults,
+			thinking: semantic.thinking,
 		};
 	}
 
@@ -2183,7 +2076,7 @@ export class AgentTelemetryTracker {
 			name?: unknown;
 			members?: unknown;
 			representative?: unknown;
-			lastMessage?: { from?: unknown; text?: unknown; at?: unknown; sentAt?: unknown };
+			lastMessage?: { from?: unknown; text?: unknown; at?: unknown };
 			updatedAt?: unknown;
 		};
 		const room = normalizeChatroomName(rec.name);
@@ -2199,7 +2092,7 @@ export class AgentTelemetryTracker {
 		const isRep = typeof rec.representative === "string" && selfSessionId ? rec.representative === selfSessionId : undefined;
 		const lastSender = extractSenderLabel(rec.lastMessage?.from);
 		const lastPreview = cleanText(rec.lastMessage?.text, MAX_CHATROOM_PREVIEW_CHARS);
-		const lastAt = parseTimestampMs(rec.lastMessage?.at ?? rec.lastMessage?.sentAt ?? rec.updatedAt);
+		const lastAt = parseTimestampMs(rec.lastMessage?.at ?? rec.updatedAt);
 		return {
 			room,
 			unread: 0,
@@ -2213,9 +2106,8 @@ export class AgentTelemetryTracker {
 }
 
 function extractSenderLabel(raw: unknown): string | undefined {
-	if (typeof raw === "string") return cleanText(raw, MAX_CHATROOM_SENDER_CHARS) || undefined;
 	if (!raw || typeof raw !== "object") return undefined;
-	const rec = raw as { kind?: unknown; name?: unknown; title?: unknown; sessionId?: unknown; deviceName?: unknown };
+	const rec = raw as { kind?: unknown; name?: unknown; title?: unknown; sessionId?: unknown };
 	if (rec.kind === "web") return "web";
 	const label =
 		cleanText(rec.name, MAX_CHATROOM_SENDER_CHARS) ||
@@ -2361,13 +2253,12 @@ export function reconstructTelemetryFromBranchEntries(
 				}
 			: undefined;
 
-	const { composition, systemTokens } = estimateBranchContextComposition(entries);
+	const { composition } = estimateBranchContextComposition(entries);
 	const tracker = new AgentTelemetryTracker({
 		modelCostProvider: () => options.modelCost,
 		contextProvider: () => ({
 			...(contextUsage ? { contextUsage } : {}),
 			...(contextWindow !== undefined ? { contextWindow } : {}),
-			...(systemTokens > 0 ? { systemTokens } : {}),
 			...(composition ? { composition } : {}),
 		}),
 	});

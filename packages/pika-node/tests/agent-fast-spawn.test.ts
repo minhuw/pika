@@ -177,25 +177,29 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 			"conversation initial prompt agent_end",
 		);
 
-		// 3. Legacy N-1 spawn omitting deferHydration & clientNonce still blocks until ready and emits self-echo `agent.created`.
-		const legacyRes = await c1.request<Results["agent.spawn"]>("agent.spawn", {
+		// 3. Blocking spawn omitting deferHydration & clientNonce blocks until ready and broadcasts `agent.created` to observers (never self-echoing).
+		const blockingRes = await c1.request<Results["agent.spawn"]>("agent.spawn", {
 			cwd: env.workspace.dir,
-			name: "Legacy Blocking",
+			name: "Blocking Spawn",
 			provider: "pika-host-faux",
 			model: "test",
 		});
-		expect(legacyRes.agent.pid).toBeTypeOf("number");
-		expect(legacyRes.clientNonce).toBeUndefined();
-		expect(legacyRes.attached).toBeUndefined();
-		expect(legacyRes.promptAccepted).toBeUndefined();
-		await c1.inbox.waitFor(
-			(m) => m.type === "agent.created" && (m.agent as AgentInfo).agentId === legacyRes.agent.agentId,
+		expect(blockingRes.agent.pid).toBeTypeOf("number");
+		expect(blockingRes.clientNonce).toBeUndefined();
+		expect(blockingRes.attached).toBeUndefined();
+		expect(blockingRes.promptAccepted).toBeUndefined();
+		await c2.inbox.waitFor(
+			(m) => m.type === "agent.created" && (m.agent as AgentInfo).agentId === blockingRes.agent.agentId,
 			5_000,
-			"legacy self-echo agent.created",
+			"observer agent.created for blocking spawn",
 		);
+		const blockingSelfEcho = c1.inbox.messages.filter(
+			(m) => m.type === "agent.created" && (m.agent as AgentInfo).agentId === blockingRes.agent.agentId,
+		);
+		expect(blockingSelfEcho).toHaveLength(0);
 	}, 30_000);
 
-	it("accepts and ignores deprecated selfdrive flag while delivering initialPrompt in 1 RTT on real agent-host", async () => {
+	it("strips retired selfdrive field via tolerant parsing while delivering initialPrompt in 1 RTT on real agent-host", async () => {
 		const env = createEnv({
 			workerPath: REAL_WORKER,
 			injectFauxProvider: true,

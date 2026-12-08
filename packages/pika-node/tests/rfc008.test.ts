@@ -1006,16 +1006,12 @@ describe("RFC-008: Descendant-aware hibernation & capacity eviction", () => {
 });
 
 describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent.stopTask", () => {
-	it("routes all 5 agent.stopTask targets via OrchestrationHostBridge and daemon RPC without double-counting activeDescendants", async () => {
-		// Without an installed bridge, dispatchHostStopTask cleanly reports stopped: false for all 5 kinds.
+	it("routes all 4 agent.stopTask targets via OrchestrationHostBridge and daemon RPC without double-counting activeDescendants", async () => {
+		// Without an installed bridge, dispatchHostStopTask cleanly reports stopped: false for all 4 kinds.
 		setOrchestrationBridge(undefined);
 		expect(await dispatchHostStopTask({ kind: "worker", workerId: "w-none" }, "s-1")).toEqual({
 			stopped: false,
 			scope: "worker",
-		});
-		expect(await dispatchHostStopTask({ kind: "subagent", subagentId: "sub-none" }, "s-1")).toEqual({
-			stopped: false,
-			scope: "subagent",
 		});
 		expect(await dispatchHostStopTask({ kind: "herder_launch", runId: "hl-none" }, "s-1")).toEqual({
 			stopped: false,
@@ -1038,14 +1034,14 @@ describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent
 			dispatchCommand: async () => ({ ok: true }),
 			stopTarget: async (sessionId, target) => {
 				calls.push({ sessionId, target });
-				const id = target.workerId ?? target.subagentId ?? target.runId ?? target.councilId ?? target.id ?? "";
+				const id = target.workerId ?? target.runId ?? target.councilId ?? target.id ?? "";
 				if (id === "already-done") {
 					return { ok: true, stopped: false, alreadyStopped: true };
 				}
 				if (id === "missing-target") {
 					return { ok: false, stopped: false, error: `Target "${id}" not found in session "${sessionId}".` };
 				}
-				if (target.kind === "worker" || target.kind === "subagent") {
+				if (target.kind === "worker") {
 					return { ok: true, stopped: true, abortedIds: [id, `${id}-grandchild`] };
 				}
 				return { ok: true, stopped: true };
@@ -1059,10 +1055,6 @@ describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent
 			expect(wRes).toEqual({ stopped: true, scope: "worker", abortedIds: ["w-1", "w-1-grandchild"] });
 			expect(isAgentStopTaskResult(wRes)).toBe(true);
 
-			const subRes = await dispatchHostStopTask({ kind: "subagent", subagentId: "sub-1" }, "sess-1");
-			expect(subRes).toEqual({ stopped: true, scope: "subagent", abortedIds: ["sub-1", "sub-1-grandchild"] });
-			expect(isAgentStopTaskResult(subRes)).toBe(true);
-
 			const hlRes = await dispatchHostStopTask({ kind: "herder_launch", runId: "hl-7" }, "sess-1");
 			expect(hlRes).toEqual({ stopped: true, scope: "herder_launch" });
 			expect(isAgentStopTaskResult(hlRes)).toBe(true);
@@ -1075,7 +1067,7 @@ describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent
 			expect(cnRes).toEqual({ stopped: true, scope: "council" });
 			expect(isAgentStopTaskResult(cnRes)).toBe(true);
 
-			expect(calls).toHaveLength(5);
+			expect(calls).toHaveLength(4);
 			expect(calls.every((c) => c.sessionId === "sess-1")).toBe(true);
 
 			// alreadyStopped resolves cleanly as stopped: false without throwing.
@@ -1103,7 +1095,7 @@ describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent
 			setOrchestrationBridge(undefined);
 		}
 
-		// Daemon RPC routing over IPC for all 5 targets + offline hibernated worker returns stopped: false without hydrating
+		// Daemon RPC routing over IPC for all 4 targets + offline hibernated worker returns stopped: false without hydrating
 		const env = createEnv({ idleHibernateMs: 60_000 });
 		const { client } = env.connect("admin");
 		const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", { cwd: env.workspace.dir, name: "Stop RPC" });
@@ -1113,12 +1105,6 @@ describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent
 			target: { kind: "worker", workerId: "w-x" },
 		});
 		expect(r0).toEqual({ stopped: true, scope: "worker", abortedIds: ["w-x", "w-x-grandchild"] });
-
-		const r1 = await client.request<AgentStopTaskResult>("agent.stopTask", {
-			agentId: agent.agentId,
-			target: { kind: "subagent", subagentId: "sub-x" },
-		});
-		expect(r1).toEqual({ stopped: true, scope: "subagent", abortedIds: ["sub-x", "sub-x-grandchild"] });
 
 		const r2 = await client.request<AgentStopTaskResult>("agent.stopTask", {
 			agentId: agent.agentId,
@@ -1688,15 +1674,37 @@ describe("RFC-008: Review regressions (offline/online projectKey, deferred busy 
 					`${JSON.stringify({ type: "session", version: 3, id: gitSid, timestamp: new Date().toISOString(), cwd: realGitDir })}\n`,
 				);
 
-				// Pre-RFC-008 agents.json with no projectKey/projectName/projectRoot fields
+				// Offline-first agents.json seeded with `local:local:<hash>` projectKeys before link comes online
 				const baseRec = { archived: false, pinned: false, generation: 1, leafId: null, createdAt: 1, updatedAt: 1, runState: "hibernated" };
 				writeFileSync(
 					home.agents,
 					JSON.stringify({
 						version: 1,
 						agents: [
-							{ ...baseRec, agentId: "alegacy000000001", sessionId: localSid, rootSessionId: localSid, cwd: realLocalDir, realCwd: realLocalDir, sessionFile: localFile },
-							{ ...baseRec, agentId: "alegacy000000002", sessionId: gitSid, rootSessionId: gitSid, cwd: realGitDir, realCwd: realGitDir, sessionFile: gitFile },
+							{
+								...baseRec,
+								agentId: "alegacy000000001",
+								sessionId: localSid,
+								rootSessionId: localSid,
+								cwd: realLocalDir,
+								realCwd: realLocalDir,
+								sessionFile: localFile,
+								projectKey: localProjectKey("local", realLocalDir),
+								projectName: "offline-only",
+								projectRoot: realLocalDir,
+							},
+							{
+								...baseRec,
+								agentId: "alegacy000000002",
+								sessionId: gitSid,
+								rootSessionId: gitSid,
+								cwd: realGitDir,
+								realCwd: realGitDir,
+								sessionFile: gitFile,
+								projectKey: localProjectKey("local", realGitDir),
+								projectName: "git-proj",
+								projectRoot: realGitDir,
+							},
 						],
 					}),
 				);

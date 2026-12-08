@@ -213,7 +213,7 @@ describe("spawning", () => {
             TERM: "xterm-256color", COLORTERM: "truecolor", TERM_PROGRAM: "pika-node", PI_PROGRAM_STATUS: "1",
             PIKA_NODE_SOCKET: "/s", PIKA_NODE_PANE_ID: "p1", EDITOR: "vi",
         });
-        for (const name of ["PIKA_NODE_X", "PI_PROGRAM_STATUS", "ORCA_PANE", "__ETC_PROFILE_NIX_SOURCED"]) {
+        for (const name of ["PIKA_NODE_X", "PI_PROGRAM_STATUS", "__ETC_PROFILE_NIX_SOURCED"]) {
             expect(() => spawnEnv({ account, socket: "/s", paneId: "p", env: { [name]: "1" } })).toThrow(name);
         }
     });

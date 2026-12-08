@@ -37,7 +37,8 @@ const welcomeLimits = {
 
 const makeWelcome = (overrides: Record<string, unknown> = {}) => ({
 	type: "welcome", node: "n1", name: "mac", host: "mac.local", home: "/Users/u",
-	version: "0.2.0", protocolVersion: 1, capabilities: [...CAPABILITIES], limits: welcomeLimits, ...overrides,
+	version: "0.2.0", buildNumber: 2, activeRuns: 0, protocolVersion: 1, role: "admin",
+	capabilities: [...CAPABILITIES], limits: welcomeLimits, ...overrides,
 });
 
 const makeTerminal = (overrides: Record<string, unknown> = {}) => ({
@@ -429,7 +430,7 @@ describe("checkouts", () => {
 		for (const code of ["busy", "forbidden", "origin_unavailable", "busy_queued"]) expect(ERROR_CODES).toContain(code);
 	});
 
-	it("supports outer WS v2 client-initiated ping, server pong, and welcome transportVersion", () => {
+	it("supports outer WS v2 client-initiated ping, server pong, and required welcome transportVersion 2", () => {
 		const wsLimits = { heartbeatSeconds: 20, maxFrameBytes: 2_097_152, maxChannels: 64 };
 		expect(parseClientToServer({ type: "ping" })).toEqual({ ok: true, message: { type: "ping" } });
 		expect(parseNodeToServer({ type: "ping" })).toEqual({ ok: true, message: { type: "ping" } });
@@ -438,17 +439,21 @@ describe("checkouts", () => {
 		expect(parseServerToClient({ type: "welcome", serverVersion: "0.2.0", limits: wsLimits, transportVersion: 2 }))
 			.toEqual({ ok: true, message: { type: "welcome", serverVersion: "0.2.0", limits: wsLimits, transportVersion: 2 } });
 		expectParsed(parseServerToClient, [
-			{ type: "ping", at: now },
-			{ type: "welcome", serverVersion: "0.2.0", limits: wsLimits, transportVersion: 1 },
+			{ type: "welcome", serverVersion: "0.2.0", limits: wsLimits, transportVersion: 2 },
 		], [
 			{ type: "ping" },
+			{ type: "ping", at: now },
+			{ type: "welcome", serverVersion: "0.2.0", limits: wsLimits },
+			{ type: "welcome", serverVersion: "0.2.0", limits: wsLimits, transportVersion: 1 },
 			{ type: "welcome", serverVersion: "0.2.0", limits: wsLimits, transportVersion: 3 },
 		]);
 		expectParsed(parseServerToNode, [
-			{ type: "ping", at: now },
 			{ type: "welcome", node: "n1", nodeName: "mac", serverVersion: "0.2.0", limits: wsLimits, transportVersion: 2 },
 		], [
 			{ type: "ping" },
+			{ type: "ping", at: now },
+			{ type: "welcome", node: "n1", nodeName: "mac", serverVersion: "0.2.0", limits: wsLimits },
+			{ type: "welcome", node: "n1", nodeName: "mac", serverVersion: "0.2.0", limits: wsLimits, transportVersion: 1 },
 			{ type: "welcome", node: "n1", nodeName: "mac", serverVersion: "0.2.0", limits: wsLimits, transportVersion: 0 },
 		]);
 	});
@@ -470,7 +475,12 @@ describe("checkouts", () => {
 			{ type: "clients.allow", id: "c2", fingerprint: fp, label: "a\nb" },
 			{ type: "clients.remove", id: "c3", fingerprint: "bad" },
 		]);
-		expectParsed(parseNodeMessage, [makeWelcome({ role: "admin" })], [makeWelcome({ role: "superuser" })]);
+		expectParsed(parseNodeMessage, [makeWelcome({ role: "admin" }), makeWelcome({ role: "member" })], [
+			makeWelcome({ role: "superuser" }),
+			makeWelcome({ role: undefined }),
+			makeWelcome({ buildNumber: undefined }),
+			makeWelcome({ activeRuns: undefined }),
+		]);
 	});
 
 	it("validates RFC-004 agent.* client requests, oversized stubs, and daemon events", () => {
@@ -585,9 +595,8 @@ describe("checkouts", () => {
 			{ type: "agent.event", agentId: "a1", generation: 2, event: { type: "message_update", agentId: "a1", messageId: "msg-1", contentIndex: 0, kind: "text", delta: "hi" } },
 			{ type: "agent.event", agentId: "a1", event: { type: "bash_execution_update", agentId: "a1", toolCallId: "tc-1", delta: "ok\n", stream: "stdout" } },
 			{ type: "agent.event", agentId: "a1", event: { type: "host_exit", agentId: "a1", code: null, signal: "SIGKILL", lostRun: true } },
-			{ type: "agent.event", agentId: "a1", event: { type: "subagents_telemetry", agentId: "a1", payload: { status: "running", id: "w1" } } },
-			{ type: "agent.event", agentId: "a1", event: { type: "herder_run", agentId: "a1", runId: "run-1", payload: { repo: "pika", title: "Refactor" } } },
 			{ type: "agent.event", agentId: "a1", event: { type: "processes_state", agentId: "a1", processes: [{ id: "p1", kind: "service", state: "running" }] } },
+			{ type: "agent.event", agentId: "a1", event: { type: "future_agent_event", agentId: "a1", payload: { ok: true } } },
 			{ type: "agent.event", agentId: "a1", event: { type: "extension_ui_request", agentId: "a1", request: { id: "req-9", method: "diff_review", title: "AGENTS.md", payload: { path: "AGENTS.md", before: "", after: "# hi" }, createdAt: now } } },
 		], [
 			{ type: "agent.status", agent: { ...baseAgent, runState: "exited" } },
@@ -875,9 +884,8 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
 			withGetter({ browser: false, mcp: false, memory: true }, "web"),
 		]);
 
-		expect(STOP_TASK_KINDS).toEqual(["subagent", "herder_launch", "herder_run", "council", "worker"]);
+		expect(STOP_TASK_KINDS).toEqual(["herder_launch", "herder_run", "council", "worker"]);
 		const validTargets: StopTaskTarget[] = [
-			{ kind: "subagent", subagentId: "subagent_1" },
 			{ kind: "herder_launch", runId: "20261204-075225-ab12" },
 			{ kind: "herder_run", runId: "20261204-075225-ab12" },
 			{ kind: "council", councilId: "council-1234abcd" },
@@ -887,9 +895,7 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
 			null, undefined, {},
 			{ kind: "herder_step", runId: "20261204-075225-ab12" },
 			{ kind: "agent", agentId: "a1" },
-			{ kind: "subagent" }, { kind: "subagent", runId: "r1" }, { kind: "subagent", subagentId: "../escape" },
-			{ kind: "subagent", subagentId: "-evil" }, { kind: "subagent", subagentId: "bad id" }, { kind: "subagent", subagentId: "" },
-			{ kind: "subagent", subagentId: "sa1", message: "direct prompt forbidden" },
+			{ kind: "subagent", subagentId: "subagent_1" },
 			{ kind: "worker" }, { kind: "worker", subagentId: "w1" }, { kind: "worker", workerId: "../escape" },
 			{ kind: "worker", workerId: "-evil" }, { kind: "worker", workerId: "bad id" }, { kind: "worker", workerId: "" },
 			{ kind: "worker", workerId: "w1", message: "extra field forbidden" },
@@ -899,18 +905,17 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
 		]);
 
 		const stopResults: AgentStopTaskResult[] = [
-			{ stopped: true, scope: "subagent", abortedIds: ["sa-1", "grandchild-1"] },
-			{ stopped: false, scope: "subagent", abortedIds: [] },
+			{ stopped: true, scope: "worker", abortedIds: ["worker_1", "grandchild-1"] },
+			{ stopped: false, scope: "worker", abortedIds: [] },
 			{ stopped: true, scope: "herder_launch" },
 			{ stopped: true, scope: "herder_run", abortedIds: ["20261204-075225-ab12"] },
 			{ stopped: true, scope: "council", abortedIds: ["council-1234abcd"] },
-			{ stopped: true, scope: "worker", abortedIds: ["worker_1"] },
 		];
 		expectPred(isAgentStopTaskResult, stopResults.map(roundTrip), [
-			null, { stopped: "yes", scope: "subagent" }, { stopped: true, scope: "herder_step" },
-			{ stopped: true, scope: "subagent", abortedIds: ["../bad"] },
-			{ stopped: true, scope: "subagent", abortedIds: [""] },
-			{ stopped: true, scope: "subagent", abortedIds: Array.from({ length: 1_025 }, (_, i) => `sa-${i}`) },
+			null, { stopped: "yes", scope: "worker" }, { stopped: true, scope: "subagent" }, { stopped: true, scope: "herder_step" },
+			{ stopped: true, scope: "worker", abortedIds: ["../bad"] },
+			{ stopped: true, scope: "worker", abortedIds: [""] },
+			{ stopped: true, scope: "worker", abortedIds: Array.from({ length: 1_025 }, (_, i) => `w-${i}`) },
 		]);
 	});
 
@@ -925,7 +930,7 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
 			conversationTools: { browser: false, mcp: true, memory: true, web: false },
 		};
 		const stopRequests: Request<"agent.stopTask">[] = [
-			{ type: "agent.stopTask", id: "st1", agentId: "a1", target: { kind: "subagent", subagentId: "sub-1" } },
+			{ type: "agent.stopTask", id: "st1", agentId: "a1", target: { kind: "worker", workerId: "worker-1" } },
 			{ type: "agent.stopTask", id: "st2", agentId: "a1", target: { kind: "herder_launch", runId: "20261204-075225-ab12" } },
 			{ type: "agent.stopTask", id: "st3", agentId: "a1", target: { kind: "herder_run", runId: "20261204-075225-ab12" } },
 			{ type: "agent.stopTask", id: "st4", agentId: "a1", target: { kind: "council", councilId: "council-1234abcd" } },
@@ -955,10 +960,11 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
 				{ agentId: "conv1", conversationTools: { ...defaultTools, bash: true } },
 			].map(o => ({ type: "conversation.updateTools", id: "cu2", ...o })),
 			...[
-				{ target: { kind: "subagent", subagentId: "sub-1" } }, { agentId: "a1" },
-				{ agentId: "bad id", target: { kind: "subagent", subagentId: "sub-1" } },
+				{ target: { kind: "worker", workerId: "w-1" } }, { agentId: "a1" },
+				{ agentId: "bad id", target: { kind: "worker", workerId: "w-1" } },
+				{ agentId: "a1", target: { kind: "subagent", subagentId: "sub-1" } },
 				{ agentId: "a1", target: { kind: "herder_step", runId: "r1" } },
-				{ agentId: "a1", target: { kind: "subagent", subagentId: "../escape" } },
+				{ agentId: "a1", target: { kind: "worker", workerId: "../escape" } },
 				{ agentId: "a1", target: { kind: "herder_run", runId: "r1", stepId: "s1" } },
 			].map(o => ({ type: "agent.stopTask", id: "st5", ...o })),
 		]);
@@ -970,7 +976,7 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
 		};
 		const spawnResult: Results["conversation.spawn"] = { agent: conversationAgent };
 		const updateResult: Results["conversation.updateTools"] = { agent: { ...conversationAgent, conversationTools: updateTools.conversationTools } };
-		const stopResult: Results["agent.stopTask"] = { stopped: true, scope: "subagent", abortedIds: ["sub-1", "sub-1-child"] };
+		const stopResult: Results["agent.stopTask"] = { stopped: true, scope: "worker", abortedIds: ["w-1", "w-1-child"] };
 		for (const [id, result, check] of [
 			["cs2", spawnResult, (r: Record<string, unknown>) => "agent" in r && isAgentInfo(r.agent)],
 			["cu1", updateResult, (r: Record<string, unknown>) => "agent" in r && isAgentInfo(r.agent)],
@@ -1054,7 +1060,7 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
 		const newClientRequests: Request<"conversation.spawn" | "conversation.updateTools" | "agent.stopTask">[] = [
 			{ type: "conversation.spawn", id: "conv-req-1", name: "Chat", conversationTools: defaultTools },
 			{ type: "conversation.updateTools", id: "conv-req-2", agentId: "conv1", conversationTools: { ...defaultTools, web: true } },
-			{ type: "agent.stopTask", id: "stop-req-3", agentId: "a1", target: { kind: "subagent", subagentId: "sub-1" } },
+			{ type: "agent.stopTask", id: "stop-req-3", agentId: "a1", target: { kind: "worker", workerId: "worker-1" } },
 		];
 		for (const req of newClientRequests) {
 			expect(parseClientMessage(roundTrip(req)).ok, req.type).toBe(true);
@@ -1090,7 +1096,7 @@ describe("Agent HUD telemetry & Service Tier additive wire contract", () => {
 	const fullTelemetry: AgentTelemetrySnapshot = {
 		tokensPerSec: 84, sparkline: [42, 65, 88, 76, 84], ttftMs: 420,
 		usage: { input: 2400, output: 920, thinking: 1400, cacheRead: 42000, cacheWrite: 1200, totalTokens: 47920, costUsd: 0.19, cacheSavedUsd: 0.11 },
-		contextBreakdown: { system: 6000, cacheRead: 36000, input: 2400, thinking: 1400, output: 920, window: 200000, systemPrompt: 3200, toolDefinitions: 2800, userMessages: 4500, assistantText: 5200, toolCalls: 3100, toolResults: 26520 },
+		contextBreakdown: { window: 200000, systemPrompt: 3200, toolDefinitions: 2800, userMessages: 4500, assistantText: 5200, toolCalls: 3100, toolResults: 26520, thinking: 1400 },
 		turns: [fullTurn],
 		toolStats: { totalCalls: 3, errorCount: 1, totalDurationMs: 2450, byTool: [fullToolEntry], hotspots: [fullHotspot] },
 		chatrooms: [fullChatroom],
@@ -1123,17 +1129,17 @@ describe("Agent HUD telemetry & Service Tier additive wire contract", () => {
 		]);
 		expectPred(isAgentTelemetrySnapshot, [
 			roundTrip(fullTelemetry),
-			// Legacy 6-field contextBreakdown (from older N-1 pika-node peers) remains valid.
-			{ contextBreakdown: { system: 6000, cacheRead: 36000, input: 2400, thinking: 1400, output: 920, window: 200000 } },
 			{},
 			withGetter({}, "tokensPerSec"),
 		], [
 			null, "telemetry", { tokensPerSec: -1 }, { sparkline: [10, -5] },
 			{ sparkline: Array.from({ length: 65 }, () => 50) }, { ttftMs: Number.NaN },
 			{ usage: { input: -1, output: 0, thinking: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } },
-			{ contextBreakdown: { system: 0, cacheRead: 0, input: 0, thinking: 0, output: -1, window: 1000 } },
-			{ contextBreakdown: { system: 0, cacheRead: 0, input: 0, thinking: 0, output: 0, window: 1000, toolDefinitions: -5 } },
-			{ contextBreakdown: { system: 0, cacheRead: 0, input: 0, thinking: 0, output: 0, window: 1000, toolResults: 1.5 } },
+			// Legacy 6-field contextBreakdown is no longer accepted.
+			{ contextBreakdown: { system: 6000, cacheRead: 36000, input: 2400, thinking: 1400, output: 920, window: 200000 } },
+			{ contextBreakdown: { window: 1000, systemPrompt: 0, toolDefinitions: -5, userMessages: 0, assistantText: 0, toolCalls: 0, toolResults: 0, thinking: 0 } },
+			{ contextBreakdown: { window: 1000, systemPrompt: 0, toolDefinitions: 0, userMessages: 0, assistantText: 0, toolCalls: 0, toolResults: 1.5, thinking: 0 } },
+			{ contextBreakdown: { window: 1000, systemPrompt: 0, toolDefinitions: 0, userMessages: 0, assistantText: 0, toolCalls: 0, toolResults: 0, thinking: -1 } },
 			{ toolStats: { totalCalls: 1, errorCount: 0, totalDurationMs: -1, byTool: [], hotspots: [] } },
 		]);
 	});
@@ -1206,7 +1212,7 @@ describe("Phase 4 additive protocol bundle (agent.fast_spawn, agent.prewarm, age
 		const fastAgentSpawn: Request<"agent.spawn"> = {
 			type: "agent.spawn", id: "fs-1", cwd: "/work/repo", name: "Fast Thread", provider: "anthropic",
 			model: "claude-sonnet-4-5", thinking: "high", serviceTier: "fast", clientNonce: "nonce-1234",
-			autoAttach: true, selfdrive: true, initialPrompt, deferHydration: true,
+			autoAttach: true, initialPrompt, deferHydration: true,
 		};
 		const fastConvSpawn: Request<"conversation.spawn"> = {
 			type: "conversation.spawn", id: "fs-2", name: "Fast Conv",
@@ -1216,12 +1222,13 @@ describe("Phase 4 additive protocol bundle (agent.fast_spawn, agent.prewarm, age
 		for (const req of [fastAgentSpawn, fastConvSpawn, { type: "agent.spawn", id: "leg-1", cwd: "/work/repo" }, { type: "conversation.spawn", id: "leg-2" }]) {
 			expect(parseClientMessage(roundTrip(req))).toEqual({ ok: true, message: req });
 		}
-		// Unknown selfdrive on conversation.spawn is cleanly stripped (coding agent only).
+		// Retired selfdrive field is stripped cleanly on both agent.spawn and conversation.spawn.
+		expect(parseClientMessage({ ...fastAgentSpawn, selfdrive: true })).toEqual({ ok: true, message: fastAgentSpawn });
 		expect(parseClientMessage({ ...fastConvSpawn, selfdrive: true })).toEqual({ ok: true, message: fastConvSpawn });
 
 		for (const bad of [
 			...[
-				{ clientNonce: "../escape" }, { clientNonce: "" }, { autoAttach: "yes" }, { selfdrive: "yes" }, { deferHydration: 1 },
+				{ clientNonce: "../escape" }, { clientNonce: "" }, { autoAttach: "yes" }, { deferHydration: 1 },
 				{ initialPrompt: { message: "" } }, { initialPrompt: { message: "x".repeat(LIMITS.maxAgentCommandBytes + 1) } },
 				{ initialPrompt: { message: "too many images", images: Array.from({ length: LIMITS.maxAgentImages + 1 }, () => ({ type: "image", data: "YQ", mimeType: "image/png" })) } },
 				{ initialPrompt: { message: "bad image", images: [{ type: "image", data: "", mimeType: "image/png" }] } },
@@ -1422,7 +1429,7 @@ describe("Unified Orchestration additive wire contract", () => {
 		expect(ORCHESTRATION_WORKTREE_STATUSES).toEqual(["active", "merged", "conflict", "kept", "cleaned"]);
 		expect(ORCHESTRATION_HERDER_STOP_SCOPES).toEqual(["launch", "run"]);
 		expect(ORCHESTRATION_COMMAND_ACTIONS).toEqual([
-			"set_swarm", "set_selfdrive", "board_clear", "worker_steer", "worker_stop", "herder_stop", "council_stop",
+			"set_swarm", "board_clear", "worker_steer", "worker_stop", "herder_stop", "council_stop",
 		]);
 	});
 
@@ -1430,8 +1437,6 @@ describe("Unified Orchestration additive wire contract", () => {
 		const validCommands: AgentOrchestrationCommand[] = [
 			{ type: "orchestration", action: "set_swarm", enabled: true },
 			{ type: "orchestration", action: "set_swarm", enabled: false },
-			{ type: "orchestration", action: "set_selfdrive", enabled: true },
-			{ type: "orchestration", action: "set_selfdrive", enabled: false },
 			{ type: "orchestration", action: "board_clear" },
 			{ type: "orchestration", action: "worker_steer", workerId: "worker_1", message: "Focus on protocol tests" },
 			{ type: "orchestration", action: "worker_stop", workerId: "worker-1:sub" },
@@ -1472,9 +1477,8 @@ describe("Unified Orchestration additive wire contract", () => {
 			{ type: "orchestration", action: "set_swarm" },
 			{ type: "orchestration", action: "set_swarm", enabled: "yes" },
 			{ type: "orchestration", action: "set_swarm", enabled: 1 },
+			{ type: "orchestration", action: "set_selfdrive", enabled: true },
 			{ type: "orchestration", action: "set_selfdrive" },
-			{ type: "orchestration", action: "set_selfdrive", enabled: "false" },
-			{ type: "orchestration", action: "set_selfdrive", enabled: 0 },
 			{ type: "orchestration", action: "worker_steer", workerId: "w1" },
 			{ type: "orchestration", action: "worker_steer", message: "hello" },
 			{ type: "orchestration", action: "worker_steer", workerId: "", message: "hello" },

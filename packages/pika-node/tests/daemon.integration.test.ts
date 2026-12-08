@@ -22,7 +22,7 @@ beforeAll(() => {
     writeFileSync(join(project, "notes.txt"), "hello\n");
     writeFileSync(home.config, JSON.stringify({ version: 1, roots: [project] }));
     // Profile guards inherited by the daemon must never reach a PTY (a login profile may set its own again).
-    expect(cli(home, ["start"], { env: { __ETC_PROFILE_NIX_SOURCED: "1", __PIKA_TEST_GUARD: "1", ORCA_TEST: "1" } })).toMatch(/daemon started/);
+    expect(cli(home, ["start"], { env: { __ETC_PROFILE_NIX_SOURCED: "1", __PIKA_TEST_GUARD: "1" } })).toMatch(/daemon started/);
 });
 
 afterAll(() => {
@@ -216,7 +216,6 @@ describe("pika-node daemon over the unix socket", () => {
         expect(env).toContain("TERM_PROGRAM=pika-node");
         expect(env).toContain("EXTRA=yes");
         expect(env).not.toContain("__PIKA_TEST_GUARD");
-        expect(env).not.toContain("ORCA_TEST");
         // `term.restart` runs it again with the same env, as a new pane id.
         const again = (await a.request<Created>("term.restart", { terminalId: id })).terminal;
         expect(again).toMatchObject({ argv: ["env"], cols: 200, rows: 50 });

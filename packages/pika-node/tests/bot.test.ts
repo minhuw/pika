@@ -157,6 +157,7 @@ describe("Bot materialization, path validation, unknown-field round-trip, and ho
 		writeFileSync(
 			join(botDir, "bot.json"),
 			JSON.stringify({
+				version: 1,
 				id: "bot_alpha",
 				slug: "ops-bot",
 				name: "Ops Bot",
@@ -199,9 +200,25 @@ describe("Bot materialization, path validation, unknown-field round-trip, and ho
 		expect(storedBotRaw).not.toContain("ALSO-STRIPPED");
 		expect(storedBotRaw).not.toContain("RAW-SECRET-STRIPPED");
 		const storedBot = JSON.parse(storedBotRaw) as Record<string, unknown>;
+		expect(storedBot.version).toBe(1);
 		expect(storedBot.futureDiskField).toBe("preserve-me");
 		expect(storedBot.futureNested).toEqual({ level: 2 });
 		expect(storedBot.futureServerField).toBe("from-server");
+
+		// Freshly materialized bot without pre-existing bot.json also writes `"version": 1`.
+		const freshBot = makeBot({ id: "bot_fresh", slug: "fresh-bot", name: "Fresh Bot" });
+		await daemon.bots.applyServerSyncSnapshot({
+			bots: [botWithExtras, freshBot],
+			automations: [auto],
+			deliveries: [],
+		});
+		const freshStored = JSON.parse(readFileSync(join(botDirectory(home, "bot_fresh"), "bot.json"), "utf8")) as Record<string, unknown>;
+		expect(freshStored.version).toBe(1);
+		// Prune temporary fresh bot back out so subsequent assertions verify single-bot reload.
+		await daemon.bots.applyServerSyncSnapshot(
+			{ bots: [botWithExtras], automations: [auto], deliveries: [] },
+			{ pruneMissing: true },
+		);
 
 		const storedAutosRaw = readFileSync(join(botDir, "automations.json"), "utf8");
 		expect(storedAutosRaw).not.toContain("NEVER-IN-AUTOMATIONS");
@@ -722,7 +739,7 @@ describe("Signed Webhook WS dispatch, offline buffer drain, delivery ACK, and bo
 		await until(() => running.daemon.bots.list().bots.length === 0, 10_000, "bot unassigned via bot_sync");
 	}, 20_000);
 
-	it("degrades cleanly when an older N-1 server returns 404 on /api/node-sync/v1/bots", async () => {
+	it("reports HTTP 404 on /api/node-sync/v1/bots as an HTTP error when throwOnHttpError is set", async () => {
 		const home = tempHome();
 		cleanups.push(() => home.cleanup());
 		ensureDirs(home);
@@ -740,6 +757,7 @@ describe("Signed Webhook WS dispatch, offline buffer drain, delivery ACK, and bo
 
 		const res = await daemon.bots.syncFromServer();
 		expect(res).toEqual({ synced: 0 });
+		await expect(daemon.bots.syncFromServer({ throwOnHttpError: true })).rejects.toMatchObject({ code: "io" });
 		expect(formatUntrustedWebhookPrompt({
 			id: "d1",
 			webhookId: "w1",

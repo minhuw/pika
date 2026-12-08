@@ -105,16 +105,8 @@ function writeAtomic(filePath, content, mode = 0o600) {
 
 export function resolveRunnableEntry(rootDir) {
 	if (!rootDir) return null;
-	const candidates = [
-		{ entry: join(rootDir, "packages", "pika-node", "src", "cli.ts"), needsNode: true },
-		{ entry: join(rootDir, "src", "cli.ts"), needsNode: true },
-		{ entry: join(rootDir, "packages", "pika-node", "bin", "pika-node"), needsNode: false },
-		{ entry: join(rootDir, "bin", "pika-node"), needsNode: false },
-	];
-	for (const c of candidates) {
-		if (existsSync(c.entry)) return c;
-	}
-	return null;
+	const entry = join(rootDir, "packages", "pika-node", "src", "cli.ts");
+	return existsSync(entry) ? { entry, needsNode: true } : null;
 }
 
 export function probeDaemonSocketWelcome(socketPath, timeoutMs = 1_500) {
@@ -188,20 +180,13 @@ function quoteSystemdArg(arg) {
 	return `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
-function rewriteLaunchdPlistEntry(rawPlist, stableEntryPath, nodeExecPath) {
-	// Match existing cli.ts or bin/pika-node entry in ProgramArguments and point it to `runtime/current/...`.
-	const cliRe = /<string>([^<]*?(?:\/src\/cli\.ts|\/bin\/pika-node))<\/string>/;
+function rewriteLaunchdPlistEntry(rawPlist, stableEntryPath) {
+	// Match existing cli.ts entry in ProgramArguments and point it to `runtime/current/...`.
+	const cliRe = /<string>([^<]*?\/src\/cli\.ts)<\/string>/;
 	const match = cliRe.exec(rawPlist);
 	if (!match) return rawPlist;
 	const currentPath = unescapeXml(match[1]);
 	if (currentPath === stableEntryPath) return rawPlist;
-	// If original ran `bin/pika-node` directly without nodeExecPath and new entry is `.ts`, prepend nodeExecPath.
-	if (currentPath.endsWith("/bin/pika-node") && stableEntryPath.endsWith(".ts") && !rawPlist.includes(`>${escapeXml(nodeExecPath)}<`)) {
-		return rawPlist.replace(
-			cliRe,
-			`<string>${escapeXml(nodeExecPath)}</string>\n\t\t<string>${escapeXml(stableEntryPath)}</string>`,
-		);
-	}
 	return rawPlist.replace(cliRe, `<string>${escapeXml(stableEntryPath)}</string>`);
 }
 
@@ -251,7 +236,7 @@ function detectManagedOsService({
 		const printOut = execFn("launchctl", ["print", serviceTarget]);
 		if (printOut === undefined) return null;
 
-		const updatedContent = rewriteLaunchdPlistEntry(originalContent, stableEntryPath, nodeExecPath);
+		const updatedContent = rewriteLaunchdPlistEntry(originalContent, stableEntryPath);
 		return {
 			platform: "darwin",
 			configPath: plistPath,

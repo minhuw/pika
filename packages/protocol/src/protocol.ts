@@ -115,7 +115,7 @@ export type ErrorCode = typeof ERROR_CODES[number];
  * `conversation.updateTools`, `AgentInfo.kind === "conversation"`, and `AgentInfo.conversationTools`),
  * `agent.telemetry` (`AgentInfo.telemetry` live HUD snapshot and tool execution `durationMs`),
  * `agent.service_tier` (`AgentInfo.serviceTier`, `agent.set_service_tier`, and `serviceTier` on spawn/model commands),
- * `agent.fast_spawn` (1-RTT `clientNonce`, `autoAttach`, deprecated `selfdrive`, `initialPrompt`, `deferHydration` on
+ * `agent.fast_spawn` (1-RTT `clientNonce`, `autoAttach`, `initialPrompt`, `deferHydration` on
  * `agent.spawn`/`conversation.spawn`, `clientNonce` on `agent.created`, and `availableCommands` on `agent.status`),
  * `agent.prewarm` (silent headroom-guarded typing pre-warm RPC `agent.prewarm`),
  * `agent.atomic_config` (optional `thinking` on `AgentCommand.set_model`), and
@@ -148,14 +148,14 @@ export const BOT_NEED_STATUSES = ["open", "resolved", "dismissed"] as const;
 export const BOT_NEED_RESOLUTION_STATUSES = ["resolved", "dismissed"] as const;
 export const BOT_WEBHOOK_PROVIDERS = ["generic", "github"] as const;
 export const BOT_WEBHOOK_DELIVERY_STATUSES = ["buffered", "dispatched", "acked", "expired", "rejected"] as const;
-export const STOP_TASK_KINDS = ["subagent", "herder_launch", "herder_run", "council", "worker"] as const;
+export const STOP_TASK_KINDS = ["herder_launch", "herder_run", "council", "worker"] as const;
 export const ORCHESTRATION_CARD_STATUSES = ["todo", "doing", "blocked", "done", "failed", "dropped"] as const;
 export const ORCHESTRATION_WORKER_KINDS = ["agent", "swarm", "herder", "council"] as const;
 export const ORCHESTRATION_WORKER_STATUSES = ["queued", "running", "waiting", "blocked", "done", "failed", "stopped"] as const;
 export const ORCHESTRATION_WORKTREE_STATUSES = ["active", "merged", "conflict", "kept", "cleaned"] as const;
 export const ORCHESTRATION_HERDER_STOP_SCOPES = ["launch", "run"] as const;
 export const ORCHESTRATION_COMMAND_ACTIONS = [
-	"set_swarm", "set_selfdrive", "board_clear", "worker_steer", "worker_stop", "herder_stop", "council_stop",
+	"set_swarm", "board_clear", "worker_steer", "worker_stop", "herder_stop", "council_stop",
 ] as const;
 /** The longest name a user may give a terminal or a checkout, in UTF-16 units. */
 export const TERMINAL_LABEL = 120;
@@ -462,7 +462,7 @@ const cloneUrl = s.str(isCloneUrl);
 // 1–2. Routing frames (node ↔ server, client ↔ server)
 
 /** Outer WS transport version (`?v=2` client-initiated ping); decoupled from inner E2E `PROTOCOL_VERSION = 1`. */
-const transportVersion = s.lit(1, 2);
+const transportVersion = s.lit(2);
 export type TransportVersion = Infer<typeof transportVersion>;
 /** A channel body as the server sees it: an object it forwards without reading. */
 export type Body = Record<string, unknown>;
@@ -472,15 +472,14 @@ export type Limits = Infer<typeof limitsSchema>;
 
 const routeFrameSchema = s.obj({ channel: id, body: anyObj });
 const routeCloseSchema = s.obj({ channel: id, code: label(64), reason: s.opt(label(200)) });
-const pingSchema = s.obj({ at: time });
 const nodeHelloSchema = s.obj({ host: label(255), version: label(64), protocolVersions: s.arr(int(1), 16, 1), publicKey: spki });
-const nodeWelcomeSchema = s.obj({ node: id, nodeName: label(64), serverVersion: label(64), limits: limitsSchema, transportVersion: s.opt(transportVersion) });
+const nodeWelcomeSchema = s.obj({ node: id, nodeName: label(64), serverVersion: label(64), limits: limitsSchema, transportVersion });
 const routeOpenSchema = s.obj({ channel: id, client: s.obj({ session: label(64), userAgent: s.opt(label(512)), ip: s.opt(label(64)) }) });
 const nodeInfoSchema = s.obj({
 	id, name: label(64), host: s.opt(label(255)), online: s.bool, version: s.opt(label(64)),
 	publicKey: s.opt(spki), connectedAt: s.opt(time), lastSeenAt: s.opt(time),
 });
-const clientWelcomeSchema = s.obj({ serverVersion: label(64), limits: limitsSchema, transportVersion: s.opt(transportVersion) });
+const clientWelcomeSchema = s.obj({ serverVersion: label(64), limits: limitsSchema, transportVersion });
 const nodesFrameSchema = s.obj({ items: s.arr(nodeInfoSchema, 1_000) });
 const clientOpenSchema = s.obj({ ref: requestId, node: id });
 const openedSchema = s.obj({ ref: requestId, channel: id, node: id });
@@ -488,7 +487,6 @@ const refusedSchema = s.obj({ ref: requestId, code: s.lit("unknown_node", "node_
 
 export type RouteFrame = Tagged<"type", "frame", typeof routeFrameSchema>;
 export type RouteClose = Tagged<"type", "close", typeof routeCloseSchema>;
-export type Ping = Tagged<"type", "ping", typeof pingSchema>;
 /** Outer WS v2 client/node-initiated constant ping (`{"type":"ping"}`) matched by DO WebSocket auto-response. */
 export type ClientPing = Tagged<"type", "ping", typeof s.empty>;
 export type Pong = Tagged<"type", "pong", typeof s.empty>;
@@ -503,9 +501,9 @@ export type Opened = Tagged<"type", "opened", typeof openedSchema>;
 export type Refused = Tagged<"type", "refused", typeof refusedSchema>;
 
 const nodeToServerSchemas = { hello: nodeHelloSchema, frame: routeFrameSchema, close: routeCloseSchema, ping: s.empty, pong: s.empty };
-const serverToNodeSchemas = { welcome: nodeWelcomeSchema, open: routeOpenSchema, frame: routeFrameSchema, close: routeCloseSchema, ping: pingSchema, pong: s.empty };
+const serverToNodeSchemas = { welcome: nodeWelcomeSchema, open: routeOpenSchema, frame: routeFrameSchema, close: routeCloseSchema, pong: s.empty };
 const clientToServerSchemas = { open: clientOpenSchema, frame: routeFrameSchema, close: routeCloseSchema, ping: s.empty, pong: s.empty };
-const serverToClientSchemas = { welcome: clientWelcomeSchema, nodes: nodesFrameSchema, opened: openedSchema, refused: refusedSchema, frame: routeFrameSchema, close: routeCloseSchema, ping: pingSchema, pong: s.empty };
+const serverToClientSchemas = { welcome: clientWelcomeSchema, nodes: nodesFrameSchema, opened: openedSchema, refused: refusedSchema, frame: routeFrameSchema, close: routeCloseSchema, pong: s.empty };
 
 export type NodeToServer = TaggedUnion<typeof nodeToServerSchemas>;
 export type ServerToNode = TaggedUnion<typeof serverToNodeSchemas>;
@@ -541,7 +539,7 @@ export const parseChannelBody = parser<ChannelBody>(channelBodySchemas, "t");
 const clientRole = s.lit("admin", "member");
 export type ClientRole = Infer<typeof clientRole>;
 /** `clients.json` and `pending.json` on a node. */
-export interface ClientKey { fingerprint: string; publicKey: string; label: string; addedAt: number; role?: ClientRole }
+export interface ClientKey { fingerprint: string; publicKey: string; label: string; addedAt: number; role: ClientRole }
 export interface ClientsFile { version: 1; clients: ClientKey[] }
 export interface PendingClient { fingerprint: string; publicKey: string; label: string; at: number }
 
@@ -910,7 +908,6 @@ export const isBotMemoryUndoResult = s.guard(botMemoryUndoResultSchema);
 
 const stopTaskScope = s.lit(...STOP_TASK_KINDS);
 const stopTaskTargetSchema = s.disc("kind", {
-	subagent: s.exact({ subagentId: safeId }),
 	herder_launch: s.exact({ runId: safeId }),
 	herder_run: s.exact({ runId: safeId }),
 	council: s.exact({ councilId: safeId }),
@@ -1072,9 +1069,8 @@ const agentUsageTelemetrySchema = s.obj({
 export type AgentUsageTelemetry = Infer<typeof agentUsageTelemetrySchema>;
 
 const agentContextBreakdownSchema = s.obj({
-	system: int(0), cacheRead: int(0), input: int(0), thinking: int(0), output: int(0), window: int(0),
-	systemPrompt: s.opt(int(0)), toolDefinitions: s.opt(int(0)), userMessages: s.opt(int(0)),
-	assistantText: s.opt(int(0)), toolCalls: s.opt(int(0)), toolResults: s.opt(int(0)),
+	window: int(0), systemPrompt: int(0), toolDefinitions: int(0), userMessages: int(0),
+	assistantText: int(0), toolCalls: int(0), toolResults: int(0), thinking: int(0),
 });
 export type AgentContextBreakdown = Infer<typeof agentContextBreakdownSchema>;
 
@@ -1187,7 +1183,6 @@ export type OrchestrationHerderStopScope = Infer<typeof orchestrationHerderStopS
 
 const orchestrationCommandSchema = s.disc("action", {
 	set_swarm: s.obj({ enabled: s.bool }),
-	set_selfdrive: s.obj({ enabled: s.bool }),
 	board_clear: s.empty,
 	worker_steer: s.obj({ workerId: safeId, message: nonBlankString(LIMITS.maxAgentCommandBytes) }),
 	worker_stop: s.obj({ workerId: safeId }),
@@ -1197,7 +1192,6 @@ const orchestrationCommandSchema = s.disc("action", {
 export type OrchestrationCommandAction = Infer<typeof orchestrationCommandSchema>["action"];
 export type OrchestrationControlCommand =
 	| { type?: "orchestration"; action: "set_swarm"; enabled: boolean }
-	| { type?: "orchestration"; action: "set_selfdrive"; enabled: boolean }
 	| { type?: "orchestration"; action: "board_clear" }
 	| { type?: "orchestration"; action: "worker_steer"; workerId: string; message: string }
 	| { type?: "orchestration"; action: "worker_stop"; workerId: string }
@@ -1248,8 +1242,6 @@ const agentEventVariants = {
 		delta: str(LIMITS.maxAgentEventBytes), stream: s.opt(s.lit("stdout", "stderr")),
 	}),
 	host_exit: s.obj({ agentId: id, code: exitCode, signal: exitSignal, lostRun: s.bool }),
-	subagents_telemetry: s.obj({ agentId: id, payload: anyObj }),
-	herder_run: s.obj({ agentId: id, runId: safeId, payload: anyObj }),
 	processes_state: s.obj({ agentId: id, processes: s.arr(anyObj, 256) }),
 	orchestration_state: s.obj({ agentId: id, snapshot: orchestrationStateSnapshotSchema }),
 	extension_ui_request: s.obj({ agentId: id, request: pendingAgentUIRequest }),
@@ -1257,8 +1249,6 @@ const agentEventVariants = {
 export type AgentMessageUpdateEvent = Tagged<"type", "message_update", typeof agentEventVariants.message_update>;
 export type AgentBashExecutionUpdateEvent = Tagged<"type", "bash_execution_update", typeof agentEventVariants.bash_execution_update>;
 export type AgentHostExitEvent = Tagged<"type", "host_exit", typeof agentEventVariants.host_exit>;
-export type AgentSubagentsTelemetryEvent = Tagged<"type", "subagents_telemetry", typeof agentEventVariants.subagents_telemetry>;
-export type AgentHerderRunEvent = Tagged<"type", "herder_run", typeof agentEventVariants.herder_run>;
 export type AgentProcessesStateEvent = Tagged<"type", "processes_state", typeof agentEventVariants.processes_state>;
 export type AgentOrchestrationStateEvent = Tagged<"type", "orchestration_state", typeof agentEventVariants.orchestration_state>;
 export type AgentExtensionUIRequestEvent = Tagged<"type", "extension_ui_request", typeof agentEventVariants.extension_ui_request>;
@@ -1394,8 +1384,6 @@ const requestSchemas = {
 		{
 			cwd: absPath,
 			...spawnBase,
-			/** @deprecated Retired in favor of Bots (`docs/specs/BOTS.md`); retained for N/N-1 wire tolerance and ignored by newer daemons. */
-			selfdrive: s.opt(s.bool),
 		},
 		{ refine: providerRequiresModel },
 	),
@@ -1628,8 +1616,8 @@ const welcomeLimitsSchema = s.obj({
 const nodeEventSchemas = {
 	welcome: s.obj({
 		node: id, name: label(64), host: label(255), home: absPath, version: label(64),
-		buildNumber: s.opt(int(1)), activeRuns: s.opt(int(0)), protocolVersion: int(1),
-		role: s.opt(clientRole), capabilities: s.arr(label(64), 64), limits: welcomeLimitsSchema,
+		buildNumber: int(1), activeRuns: int(0), protocolVersion: int(1),
+		role: clientRole, capabilities: s.arr(label(64), 64), limits: welcomeLimitsSchema,
 	}),
 	error: s.obj({ code: label(64), message: str(4 * KiB), terminalId: s.opt(id) }),
 	"term.created": s.obj({ terminal: terminalInfoSchema }),

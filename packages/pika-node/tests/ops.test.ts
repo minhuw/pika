@@ -116,12 +116,11 @@ describe("join (RFC-004 §3.1.2)", () => {
 			return new Response(
 				JSON.stringify({
 					nodeId: "node-123",
-					nodeName: "workstation",
+					name: "workstation",
 					credential: VALID_CREDENTIAL,
 					adminClient: {
 						publicKey: adminPublicKeyB64,
 						label: "Desktop Admin",
-						fingerprint: adminHash,
 					},
 				}),
 				{ status: 200, headers: { "content-type": "application/json" } },
@@ -191,7 +190,7 @@ describe("join (RFC-004 §3.1.2)", () => {
 			new Response(
 				JSON.stringify({
 					nodeId: "node-tampered",
-					nodeName: "tampered",
+					name: "tampered",
 					credential: VALID_CREDENTIAL,
 					adminClient: {
 						publicKey: toBase64Url(attackerAdmin.spki),
@@ -224,7 +223,7 @@ describe("join (RFC-004 §3.1.2)", () => {
 			new Response(
 				JSON.stringify({
 					nodeId: "node-missing-admin",
-					nodeName: "no-admin",
+					name: "no-admin",
 					credential: VALID_CREDENTIAL,
 				}),
 				{ status: 200, headers: { "content-type": "application/json" } },
@@ -263,7 +262,7 @@ describe("join (RFC-004 §3.1.2)", () => {
 			return new Response(
 				JSON.stringify({
 					nodeId: "node-retried",
-					nodeName: "retry-host",
+					name: "retry-host",
 					credential: VALID_CREDENTIAL,
 					adminClient: {
 						publicKey: toBase64Url(adminIdentity.spki),
@@ -436,7 +435,6 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 			artifactContent?: string;
 			rawNonTarball?: boolean;
 			tamperSha?: boolean;
-			envelopeStyle?: "manifest" | "manifestJson";
 		} = {},
 	) {
 		const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -465,7 +463,7 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 		const manifestJson = JSON.stringify(manifest);
 		const sigBytes = ed25519Sign(null, Buffer.from(manifestJson, "utf8"), privateKey);
 		const signature = toBase64Url(new Uint8Array(sigBytes));
-		const envelope = options.envelopeStyle === "manifestJson" ? { manifestJson, signature } : { manifest, signature };
+		const envelope = { manifestJson, signature };
 
 		return {
 			publicKeyPem,
@@ -630,7 +628,18 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 				fetchFn: makeFixtureFetch(badShaFx),
 			}),
 		).rejects.toMatchObject({ code: "conflict" });
-		expect(existsSync(home.runtimeLink)).toBe(false);
+		// 5. Legacy `{ manifest, signature }` envelope without `manifestJson` is rejected.
+		const legacyFx = makeTestReleaseFixture({ buildNumber: 11 });
+		await expect(
+			performUpgrade({
+				paths: home,
+				config,
+				currentBuildNumber: 10,
+				releaseUrl: "https://releases.example.com/manifest.json",
+				publisherPublicKey: legacyFx.publicKeyPem,
+				fetchFn: async () => new Response(JSON.stringify({ manifest: legacyFx.manifest, signature: legacyFx.signature }), { status: 200 }),
+			}),
+		).rejects.toMatchObject({ code: "invalid" });
 	});
 
 	it("aborts without flipping symlink when active runs exceed drainTimeoutSec unless force: true", async () => {
@@ -689,7 +698,6 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 		const fx = makeTestReleaseFixture({
 			buildNumber: 7,
 			version: "0.7.0",
-			envelopeStyle: "manifestJson",
 			artifactContent: "verified-release-v0.7.0",
 		});
 		const config: Config = {
@@ -771,7 +779,7 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 		expect(afterBoot.status).toBe("up_to_date");
 
 		// 4. Failed activation rolls runtime/current back to b7-0.7.0 without advancing config.buildNumber.
-		const fx8 = makeTestReleaseFixture({ buildNumber: 8, version: "0.8.0", envelopeStyle: "manifestJson" });
+		const fx8 = makeTestReleaseFixture({ buildNumber: 8, version: "0.8.0" });
 		await expect(
 			performUpgrade({
 				paths: home,
@@ -1151,16 +1159,17 @@ process.on("SIGINT", stop);
 		}
 	}, 15_000);
 
-	it("confirmDaemonIdle queries welcome.activeRuns, falls back to legacy agent.list, and fails closed when unconfirmed", async () => {
+	it("confirmDaemonIdle queries welcome.activeRuns and fails closed when activeRuns cannot be confirmed", async () => {
 		const home = makeTempHome();
 		mkdirSync(home.run, { recursive: true });
 
-		// 1. Live legacy state.json lacking `activeRuns` and no socket -> fail closed (`unconfirmed_idle`).
-		writeFileSync(home.state, JSON.stringify({ version: "0.0.9", pid: 77777 }));
-		const legacyFailClosed = await confirmDaemonIdle(home, { isPidAlive: (pid) => pid === 77777 });
-		expect(legacyFailClosed).toMatchObject({ running: true, confirmedIdle: false, reason: "unconfirmed_idle" });
+		// 1. Live state.json lacking `activeRuns` and no socket -> fail closed (`unconfirmed_idle`).
+		writeFileSync(home.state, JSON.stringify({ version: "0.2.0", pid: 77777 }));
+		const noSocketFailClosed = await confirmDaemonIdle(home, { isPidAlive: (pid) => pid === 77777 });
+		expect(noSocketFailClosed).toMatchObject({ running: true, confirmedIdle: false, reason: "unconfirmed_idle" });
 
-		// 2. Legacy daemon socket omitting `welcome.activeRuns` -> falls back to `agent.list` over socket!
+		// 2. Socket `welcome` drives exact idle/busy confirmation (and fails closed if `activeRuns` is missing).
+		let mockActiveRuns: number | undefined;
 		const srv = createServer((socket) => {
 			socket.setEncoding("utf8");
 			let buf = "";
@@ -1169,22 +1178,16 @@ process.on("SIGINT", stop);
 				for (;;) {
 					const nl = buf.indexOf("\n");
 					if (nl < 0) break;
-					const msg = JSON.parse(buf.slice(0, nl)) as { type?: string; id?: string };
+					const msg = JSON.parse(buf.slice(0, nl)) as { type?: string };
 					buf = buf.slice(nl + 1);
 					if (msg.type === "hello") {
-						socket.write(`${JSON.stringify({ type: "welcome", version: "0.0.9", protocolVersion: 1 })}\n`);
-					} else if (msg.type === "agent.list" && msg.id) {
 						socket.write(
 							`${JSON.stringify({
-								type: "reply",
-								id: msg.id,
-								result: {
-									agents: [
-										{ agentId: "a1", runState: "running" },
-										{ agentId: "a2", runState: "queued" },
-										{ agentId: "a3", runState: "idle" },
-									],
-								},
+								type: "welcome",
+								version: "0.2.0",
+								buildNumber: 2,
+								...(mockActiveRuns !== undefined ? { activeRuns: mockActiveRuns } : {}),
+								protocolVersion: 1,
 							})}\n`,
 						);
 					}
@@ -1194,13 +1197,61 @@ process.on("SIGINT", stop);
 		await new Promise<void>((resolveListen) => srv.listen(home.socket, resolveListen));
 		cleanups.push(() => srv.close());
 
-		const legacySocketBusy = await confirmDaemonIdle(home, { isPidAlive: (pid) => pid === 77777 });
-		expect(legacySocketBusy).toMatchObject({
+		const unconfirmed = await confirmDaemonIdle(home, { isPidAlive: (pid) => pid === 77777 });
+		expect(unconfirmed).toMatchObject({
+			running: true,
+			confirmedIdle: false,
+			reason: "unconfirmed_idle",
+		});
+
+		mockActiveRuns = 2;
+		const busy = await confirmDaemonIdle(home, { isPidAlive: (pid) => pid === 77777 });
+		expect(busy).toMatchObject({
 			running: true,
 			confirmedIdle: false,
 			activeRuns: 2,
 			reason: "active_runs",
 		});
+
+		mockActiveRuns = 0;
+		const idle = await confirmDaemonIdle(home, { isPidAlive: (pid) => pid === 77777 });
+		expect(idle).toMatchObject({
+			running: true,
+			confirmedIdle: true,
+			activeRuns: 0,
+			reason: "confirmed_idle",
+		});
+	});
+
+	it("confirmDaemonIdle evaluates welcome.activeRuns, state.json fallback, and unconfirmed_idle via injected probeSocket", async () => {
+		const home = makeTempHome();
+		mkdirSync(home.run, { recursive: true });
+		writeFileSync(home.state, JSON.stringify({ version: "0.2.0", buildNumber: 2, pid: 77777 }));
+
+		const unconfirmed = await confirmDaemonIdle(home, {
+			isPidAlive: (pid) => pid === 77777,
+			probeSocket: async () => ({ reachable: true, version: "0.2.0", buildNumber: 2 }),
+		});
+		expect(unconfirmed).toMatchObject({ running: true, confirmedIdle: false, reason: "unconfirmed_idle" });
+
+		const busy = await confirmDaemonIdle(home, {
+			isPidAlive: (pid) => pid === 77777,
+			probeSocket: async () => ({ reachable: true, version: "0.2.0", buildNumber: 2, activeRuns: 2 }),
+		});
+		expect(busy).toMatchObject({ running: true, confirmedIdle: false, activeRuns: 2, reason: "active_runs" });
+
+		const idle = await confirmDaemonIdle(home, {
+			isPidAlive: (pid) => pid === 77777,
+			probeSocket: async () => ({ reachable: true, version: "0.2.0", buildNumber: 2, activeRuns: 0 }),
+		});
+		expect(idle).toMatchObject({ running: true, confirmedIdle: true, activeRuns: 0, reason: "confirmed_idle" });
+
+		writeFileSync(home.state, JSON.stringify({ version: "0.2.0", buildNumber: 2, pid: 77777, activeRuns: 0 }));
+		const stateIdle = await confirmDaemonIdle(home, {
+			isPidAlive: (pid) => pid === 77777,
+			probeSocket: async () => ({ reachable: false, error: "socket_not_found" }),
+		});
+		expect(stateIdle).toMatchObject({ running: true, confirmedIdle: true, activeRuns: 0, reason: "confirmed_idle" });
 	});
 
 	it("refuses to overwrite future-version agents.json, conversations.json, and session-index.json on real rollback write-back", async () => {

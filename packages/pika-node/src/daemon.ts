@@ -50,7 +50,6 @@ import { account, spawnCommand, spawnEnv, SpawnError, type Account } from "./spa
 import {
 	allowPending,
 	loadConfig,
-	normalizeClientRole,
 	readClients,
 	readPending,
 	removeClient,
@@ -337,7 +336,7 @@ export class Daemon {
 			buildNumber: BUILD_NUMBER,
 			activeRuns: this.agents.activeRunCount(),
 			protocolVersion: PROTOCOL_VERSION,
-			role: normalizeClientRole(peer?.role),
+			role: peer?.role ?? "member",
 			capabilities: [...CAPABILITIES],
 			limits: {
 				maxRecordBytes: LIMITS.maxRecordBytes,
@@ -409,7 +408,7 @@ export class Daemon {
 	}
 
 	#requireAdmin(peer: Peer, operation: string): void {
-		if (normalizeClientRole(peer.role) !== "admin") {
+		if ((peer.role ?? "member") !== "admin") {
 			throw new NodeError("forbidden", `${operation} requires admin role`);
 		}
 	}
@@ -424,7 +423,7 @@ export class Daemon {
 			channelId: peer.channelId,
 			clientFingerprint: peer.clientFingerprint,
 			...(peer.clientLabel ? { clientLabel: peer.clientLabel } : {}),
-			role: normalizeClientRole(peer.role),
+			role: peer.role ?? "member",
 			send: (msg) => peer.send(msg),
 		};
 	}
@@ -693,7 +692,7 @@ export class Daemon {
 						workerStderrTails: () => this.agents.workerStderrTails(),
 						lingerStatus: () => this.#lingerStatus,
 					},
-					{ includeLogs: request.includeLogs === true, role: normalizeClientRole(peer.role) },
+					{ includeLogs: request.includeLogs === true, role: peer.role ?? "member" },
 				);
 			case "node.upgrade": {
 				if (this.#upgradeInFlight) {

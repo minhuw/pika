@@ -24,10 +24,22 @@ import {
 } from "@pika/protocol/protocol";
 import { NodeError } from "./errors.ts";
 import { writeAtomic, type Paths } from "./paths.ts";
+import { extractUnknownFields, loadVersionedJsonStrict, writeVersionedJson } from "./versioned-json.ts";
 
 export interface ServerConfig {
 	url: string;
 	credential: string;
+}
+
+export interface NodeMemoryConfig {
+	autoDream?: boolean;
+	dreamIdleMinutes?: number;
+	dreamModel?: string;
+}
+
+export interface NodeRelayConfig {
+	sideAnswers?: boolean;
+	sideAnswerSeconds?: number;
 }
 
 export interface Config {
@@ -42,14 +54,16 @@ export interface Config {
 	checkoutNames?: Record<string, string>;
 	/** Checkout id -> its settings (`checkout.update`). */
 	checkoutSettings?: Record<string, CheckoutSettings>;
-	/** Explicit `pi` binary path (legacy override). */
-	piPath?: string;
 	/** Per-node desktop capability policy (`off` default). */
 	desktop?: DesktopCapability;
 	/** Per-worker V8 heap ceiling in MiB (`1536` default, RFC-007 §3.4). */
 	hostWorkerMaxOldSpaceMb?: number;
 	/** Per-project idle minutes before running read-only `dream` (`20` default, RFC-004 §3.2). */
 	dreamIdleMinutes?: number;
+	/** Optional `pika` memory settings forwarded into `RuntimeHostConfig.memory`. */
+	memory?: NodeMemoryConfig;
+	/** Optional `pika` relay settings forwarded into `RuntimeHostConfig.relay`. */
+	relay?: NodeRelayConfig;
 	/** Optional independent release manifest origin override (must never match `server.url` origin). */
 	releaseUrl?: string;
 	/** Optional Ed25519 publisher public key (PEM or base64url SPKI) for upgrade manifest verification. */
@@ -66,9 +80,7 @@ export const CREDENTIAL = /^pkn_[A-Za-z0-9_-]{43}$/;
 export const DEFAULT_HOST_WORKER_MAX_OLD_SPACE_MB = 1536;
 export const DEFAULT_DREAM_IDLE_MINUTES = 20;
 
-export function normalizeClientRole(role: unknown): ClientRole {
-	return role === "admin" ? "admin" : "member";
-}
+const isClientRole = (value: unknown): value is ClientRole => value === "admin" || value === "member";
 
 function readJson(path: string): unknown {
 	const text = readFileSync(path, "utf8");
@@ -87,10 +99,11 @@ const KNOWN_CONFIG_KEYS = new Set([
 	"hiddenCheckouts",
 	"checkoutNames",
 	"checkoutSettings",
-	"piPath",
 	"desktop",
 	"hostWorkerMaxOldSpaceMb",
 	"dreamIdleMinutes",
+	"memory",
+	"relay",
 	"releaseUrl",
 	"publisherPublicKey",
 	"buildNumber",
@@ -98,23 +111,14 @@ const KNOWN_CONFIG_KEYS = new Set([
 	"optionalModules",
 ]);
 
-// Explicitly retired pre-release spike keys that are intentionally dropped on load/save.
-const RETIRED_CONFIG_KEYS = new Set(["projects", "hiddenProjects", "projectNames"]);
-
 export function loadConfig(p: Paths): Config {
-	if (!existsSync(p.config)) return { version: 1 };
-	const parsed = readJson(p.config);
-	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${p.config}: expected { "version": 1, ... }`);
-	const raw = parsed as Record<string, unknown>;
-	if (raw.version !== 1) throw new Error(`${p.config}: expected { "version": 1, ... }`);
-	const config: Config = { version: 1 };
-	// Preserve unknown optional top-level fields added by newer builds within schema version 1 (`COMPATIBILITY.md` §1.4),
-	// while still dropping explicitly retired legacy spike keys.
-	for (const [key, value] of Object.entries(raw)) {
-		if (!KNOWN_CONFIG_KEYS.has(key) && !RETIRED_CONFIG_KEYS.has(key) && value !== undefined) {
-			(config as unknown as Record<string, unknown>)[key] = value;
-		}
-	}
+	const raw = loadVersionedJsonStrict(p.config);
+	if (!raw) return { version: 1 };
+	const config: Config = {
+		// Preserve unknown optional top-level fields added by newer builds within schema version 1 (`COMPATIBILITY.md` §1.4).
+		...extractUnknownFields(raw, KNOWN_CONFIG_KEYS),
+		version: 1,
+	};
 	if (raw.server !== undefined) {
 		const rawServer = (raw.server && typeof raw.server === "object" && !Array.isArray(raw.server) ? raw.server : {}) as Record<string, unknown>;
 		const { url, credential } = rawServer as Partial<ServerConfig>;
@@ -161,12 +165,6 @@ export function loadConfig(p: Paths): Config {
 	if (names) config.checkoutNames = names;
 	const settings = byId<CheckoutSettings>("checkoutSettings", isCheckoutSettings, "settings");
 	if (settings) config.checkoutSettings = settings;
-	const expectAbsPath = (key: "piPath" | "rtcHelperPath") => {
-		const val = raw[key];
-		if (val === undefined) return;
-		if (typeof val !== "string" || !isAbsolutePath(val)) throw new Error(`${p.config}: ${key} must be an absolute path`);
-		config[key] = val;
-	};
 	const expectIntRange = (key: "hostWorkerMaxOldSpaceMb" | "dreamIdleMinutes", min: number, max: number) => {
 		const val = raw[key];
 		if (val === undefined) return;
@@ -175,7 +173,6 @@ export function loadConfig(p: Paths): Config {
 		}
 		config[key] = val;
 	};
-	expectAbsPath("piPath");
 	if (raw.desktop !== undefined) {
 		if (raw.desktop !== "off" && raw.desktop !== "view" && raw.desktop !== "control") {
 			throw new Error(`${p.config}: desktop must be "off", "view", or "control"`);
@@ -184,6 +181,48 @@ export function loadConfig(p: Paths): Config {
 	}
 	expectIntRange("hostWorkerMaxOldSpaceMb", 256, 32_768);
 	expectIntRange("dreamIdleMinutes", 1, 1_440);
+	if (raw.memory !== undefined) {
+		if (!raw.memory || typeof raw.memory !== "object" || Array.isArray(raw.memory)) {
+			throw new Error(`${p.config}: memory must be an object`);
+		}
+		const rawMem = raw.memory as Record<string, unknown>;
+		const mem: NodeMemoryConfig = { ...rawMem };
+		if (rawMem.autoDream !== undefined) {
+			if (typeof rawMem.autoDream !== "boolean") throw new Error(`${p.config}: memory.autoDream must be a boolean`);
+			mem.autoDream = rawMem.autoDream;
+		}
+		if (rawMem.dreamIdleMinutes !== undefined) {
+			if (typeof rawMem.dreamIdleMinutes !== "number" || !Number.isFinite(rawMem.dreamIdleMinutes) || rawMem.dreamIdleMinutes < 1) {
+				throw new Error(`${p.config}: memory.dreamIdleMinutes must be a positive number`);
+			}
+			mem.dreamIdleMinutes = rawMem.dreamIdleMinutes;
+		}
+		if (rawMem.dreamModel !== undefined) {
+			if (typeof rawMem.dreamModel !== "string" || rawMem.dreamModel.trim().length === 0) {
+				throw new Error(`${p.config}: memory.dreamModel must be a non-empty string`);
+			}
+			mem.dreamModel = rawMem.dreamModel.trim();
+		}
+		config.memory = mem;
+	}
+	if (raw.relay !== undefined) {
+		if (!raw.relay || typeof raw.relay !== "object" || Array.isArray(raw.relay)) {
+			throw new Error(`${p.config}: relay must be an object`);
+		}
+		const rawRelay = raw.relay as Record<string, unknown>;
+		const relay: NodeRelayConfig = { ...rawRelay };
+		if (rawRelay.sideAnswers !== undefined) {
+			if (typeof rawRelay.sideAnswers !== "boolean") throw new Error(`${p.config}: relay.sideAnswers must be a boolean`);
+			relay.sideAnswers = rawRelay.sideAnswers;
+		}
+		if (rawRelay.sideAnswerSeconds !== undefined) {
+			if (typeof rawRelay.sideAnswerSeconds !== "number" || !Number.isFinite(rawRelay.sideAnswerSeconds) || rawRelay.sideAnswerSeconds <= 0) {
+				throw new Error(`${p.config}: relay.sideAnswerSeconds must be a positive number`);
+			}
+			relay.sideAnswerSeconds = rawRelay.sideAnswerSeconds;
+		}
+		config.relay = relay;
+	}
 	if (raw.releaseUrl !== undefined) {
 		if (typeof raw.releaseUrl !== "string" || !/^https?:\/\/[^/]+/.test(raw.releaseUrl)) {
 			throw new Error(`${p.config}: releaseUrl must be an http(s) URL`);
@@ -202,7 +241,12 @@ export function loadConfig(p: Paths): Config {
 		}
 		config.buildNumber = raw.buildNumber;
 	}
-	expectAbsPath("rtcHelperPath");
+	if (raw.rtcHelperPath !== undefined) {
+		if (typeof raw.rtcHelperPath !== "string" || !isAbsolutePath(raw.rtcHelperPath)) {
+			throw new Error(`${p.config}: rtcHelperPath must be an absolute path`);
+		}
+		config.rtcHelperPath = raw.rtcHelperPath;
+	}
 	if (raw.optionalModules !== undefined) {
 		if (!Array.isArray(raw.optionalModules)) {
 			throw new Error(`${p.config}: optionalModules must be an array of module names`);
@@ -224,7 +268,12 @@ export function loadConfig(p: Paths): Config {
 	return config;
 }
 
-export const saveConfig = (p: Paths, config: Config): void => writeAtomic(p.config, `${JSON.stringify(config, null, 2)}\n`);
+export function saveConfig(p: Paths, config: Config): void {
+	const res = writeVersionedJson(p.config, config as unknown as Record<string, unknown>, { checkDiskVersion: true });
+	if (!res.written && res.writeProtectedReason) {
+		throw new Error(`${p.config}: ${res.writeProtectedReason}`);
+	}
+}
 
 /** The configured roots, defaulting to the home directory. */
 export const roots = (config: Config): string[] => config.roots ?? [homedir()];
@@ -297,25 +346,31 @@ export function assertAllowedNodePath(targetPath: string, options: PathPolicyOpt
 // ---------------------------------------------------------------------------------------------------------------
 // Allowlist and pending enrolments
 
+const KNOWN_PENDING_FILE_KEYS = new Set(["version", "pending"]);
+
 export function readClients(p: Paths): ClientsFile {
-	if (!existsSync(p.clients)) return { version: 1, clients: [] };
-	const raw = readJson(p.clients) as ClientsFile & Record<string, unknown>;
-	if (raw?.version !== 1 || !Array.isArray(raw.clients)) throw new Error(`${p.clients}: expected { "version": 1, "clients": [...] }`);
+	const raw = loadVersionedJsonStrict(p.clients);
+	if (!raw) return { version: 1, clients: [] };
+	if (
+		!Array.isArray(raw.clients) ||
+		!raw.clients.every((row) => row && typeof row === "object" && !Array.isArray(row) && isClientRole((row as { role?: unknown }).role))
+	) {
+		throw new Error(`${p.clients}: expected { "version": 1, "clients": [...] } with explicit client roles`);
+	}
 	return {
 		...raw,
 		version: 1,
-		clients: raw.clients.map((row) => ({ ...row, role: normalizeClientRole(row.role) })),
+		clients: raw.clients as ClientKey[],
 	};
 }
 
 function readPendingFile(p: Paths, now = Date.now()): { extras: Record<string, unknown>; pending: PendingClient[] } {
-	if (!existsSync(p.pending)) return { extras: {}, pending: [] };
-	const raw = readJson(p.pending) as { version?: number; pending?: PendingClient[] } & Record<string, unknown>;
-	if (raw?.version !== 1 || !Array.isArray(raw.pending)) throw new Error(`${p.pending}: expected { "version": 1, "pending": [...] }`);
-	const { version: _v, pending: _p, ...extras } = raw;
+	const raw = loadVersionedJsonStrict(p.pending);
+	if (!raw) return { extras: {}, pending: [] };
+	if (!Array.isArray(raw.pending)) throw new Error(`${p.pending}: expected { "version": 1, "pending": [...] }`);
 	return {
-		extras,
-		pending: raw.pending.filter((entry) => now - entry.at < timing.pendingEnrolmentMs),
+		extras: extractUnknownFields(raw, KNOWN_PENDING_FILE_KEYS),
+		pending: (raw.pending as PendingClient[]).filter((entry) => now - entry.at < timing.pendingEnrolmentMs),
 	};
 }
 
@@ -323,9 +378,19 @@ export function readPending(p: Paths, now = Date.now()): PendingClient[] {
 	return readPendingFile(p, now).pending;
 }
 
-const writePending = (p: Paths, pending: PendingClient[], extras: Record<string, unknown> = {}): void =>
-	writeAtomic(p.pending, `${JSON.stringify({ ...extras, version: 1, pending }, null, 2)}\n`);
-const writeClients = (p: Paths, file: ClientsFile): void => writeAtomic(p.clients, `${JSON.stringify(file, null, 2)}\n`);
+function writePending(p: Paths, pending: PendingClient[], extras: Record<string, unknown> = {}): void {
+	const res = writeVersionedJson(p.pending, { pending }, { extras, checkDiskVersion: true });
+	if (!res.written && res.writeProtectedReason) {
+		throw new Error(`${p.pending}: ${res.writeProtectedReason}`);
+	}
+}
+
+function writeClients(p: Paths, file: ClientsFile): void {
+	const res = writeVersionedJson(p.clients, file as unknown as Record<string, unknown>, { checkDiskVersion: true });
+	if (!res.written && res.writeProtectedReason) {
+		throw new Error(`${p.clients}: ${res.writeProtectedReason}`);
+	}
+}
 
 /** Records a client that signed a valid `hs3` but is not allowed; the oldest entry goes first past the cap. */
 export function addPending(p: Paths, entry: PendingClient): void {
@@ -355,7 +420,7 @@ export function allowPending(p: Paths, prefix: string, now = Date.now(), options
 		publicKey: entry.publicKey,
 		label: options.label?.trim() || entry.label,
 		addedAt: now,
-		role: normalizeClientRole(options.role),
+		role: options.role ?? "member",
 	};
 	file.clients = [...file.clients.filter((row) => row.fingerprint !== entry.fingerprint), key];
 	writeClients(p, file);
@@ -375,7 +440,7 @@ export function upsertClient(p: Paths, entry: ClientKey): ClientKey {
 		publicKey: entry.publicKey,
 		label: entry.label,
 		addedAt: entry.addedAt,
-		role: normalizeClientRole(entry.role),
+		role: entry.role,
 	};
 	file.clients = [...file.clients.filter((row) => row.fingerprint !== entry.fingerprint), key];
 	writeClients(p, file);
@@ -424,7 +489,7 @@ export class Allowlist {
 		try {
 			const roles = new Map<string, ClientRole>();
 			for (const row of readClients(this.#p).clients) {
-				roles.set(row.fingerprint, normalizeClientRole(row.role));
+				roles.set(row.fingerprint, row.role);
 			}
 			this.#roles = roles;
 			this.error = undefined;

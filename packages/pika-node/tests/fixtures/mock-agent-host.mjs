@@ -392,17 +392,6 @@ process.on("message", (msg) => {
 			});
 			return;
 		}
-		if (target.kind === "subagent") {
-			activeDescendants = 0;
-			send({ type: "status", runState: "idle", leafId, activeDescendants });
-			send({
-				type: "stop_task_reply",
-				reqId: msg.reqId,
-				ok: true,
-				result: { stopped: true, scope: "subagent", abortedIds: [target.subagentId, `${target.subagentId}-grandchild`] },
-			});
-			return;
-		}
 		send({ type: "stop_task_reply", reqId: msg.reqId, ok: true, result: { stopped: true, scope: target.kind } });
 		return;
 	}

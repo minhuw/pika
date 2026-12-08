@@ -543,20 +543,21 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 		}
 	});
 
-	it("keeps deprecated agent.spawn selfdrive?: boolean for N/N-1 wire tolerance", () => {
-		const legacySpawnWithSelfdrive: Request<"agent.spawn"> = {
+	it("strips retired selfdrive field on agent.spawn via tolerant parsing", () => {
+		const spawnWithRetiredSelfdrive = {
 			type: "agent.spawn",
 			id: "sd-1",
 			cwd: "/work/pika",
 			selfdrive: true,
 		};
-		expect(parseClientMessage(roundTrip(legacySpawnWithSelfdrive))).toEqual({
+		expect(parseClientMessage(roundTrip(spawnWithRetiredSelfdrive))).toEqual({
 			ok: true,
-			message: legacySpawnWithSelfdrive,
+			message: {
+				type: "agent.spawn",
+				id: "sd-1",
+				cwd: "/work/pika",
+			},
 		});
-		expect(parseClientMessage({ type: "agent.spawn", id: "sd-2", cwd: "/work/pika", selfdrive: false }).ok).toBe(true);
-		expect(parseClientMessage({ type: "agent.spawn", id: "sd-bad", cwd: "/work/pika", selfdrive: "yes" }))
-			.toEqual({ ok: false, reason: "invalid", type: "agent.spawn", id: "sd-bad" });
 	});
 
 	it("validates all 11 bot.* E2E Node RPC requests and result shapes", () => {

@@ -84,6 +84,25 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 			cacheWrite: 6.25, // $6.25 / 1M cache write
 		};
 		let ctxTokens = 56_000;
+		let composition:
+			| {
+					systemPrompt: number;
+					toolDefinitions: number;
+					userMessages: number;
+					assistantText: number;
+					toolCalls: number;
+					toolResults: number;
+					thinking: number;
+			  }
+			| undefined = {
+			systemPrompt: 5_000,
+			toolDefinitions: 3_000,
+			userMessages: 10_000,
+			assistantText: 4_000,
+			toolCalls: 4_000,
+			toolResults: 29_000,
+			thinking: 1_000,
+		};
 
 		const tracker = new AgentTelemetryTracker({
 			now: () => now,
@@ -92,7 +111,7 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 			contextProvider: () => ({
 				contextUsage: { tokens: ctxTokens, contextWindow: 200_000, percent: Math.round((ctxTokens / 200_000) * 100) },
 				contextWindow: 200_000,
-				systemTokens: 8_000,
+				...(composition ? { composition } : {}),
 			}),
 		});
 
@@ -209,17 +228,27 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 			// 40k cacheRead * ($5 - $0.50)/1M = $0.18 saved!
 			cacheSavedUsd: 0.18,
 		});
-		// Context breakdown sums exactly to ctxTokens (56_000) with system carved cleanly from cacheRead prefix.
+		// Context breakdown sums exactly to ctxTokens (56_000) across the 7 canonical semantic buckets.
 		expect(snap.contextBreakdown).toEqual({
-			system: 8_000,
-			cacheRead: 32_000,
-			input: 15_760,
-			thinking: 100,
-			output: 140,
 			window: 200_000,
+			systemPrompt: 5_000,
+			toolDefinitions: 3_000,
+			userMessages: 10_000,
+			assistantText: 4_000,
+			toolCalls: 4_000,
+			toolResults: 29_000,
+			thinking: 1_000,
 		});
 		const bd = snap.contextBreakdown!;
-		expect(bd.system + bd.cacheRead + bd.input + bd.thinking + bd.output).toBe(ctxTokens);
+		expect(
+			bd.systemPrompt + bd.toolDefinitions + bd.userMessages + bd.assistantText + bd.toolCalls + bd.toolResults + bd.thinking,
+		).toBe(ctxTokens);
+
+		// When semantic composition is unavailable, contextBreakdown is omitted cleanly (no legacy fallback).
+		const savedComp = composition;
+		composition = undefined;
+		expect(tracker.snapshot()?.contextBreakdown).toBeUndefined();
+		composition = savedComp;
 
 		// Waterfall turn entry has exact timings, zero middle-dots, and tool count.
 		expect(snap.turns).toHaveLength(1);
@@ -254,7 +283,7 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 		});
 
 		// Turn 2 streaming in-flight (while ctxTokens is still Turn 1's settled 56_000):
-		// promptBudget stays anchored (zero cacheRead/input shrinkage) and Turn 1's thinking/output are never double-counted.
+		// settled prompt categories stay anchored (zero shrinkage) while in-flight thinking/assistantText grow cleanly.
 		now = 5_000;
 		tracker.onEvent({ type: "turn_start" });
 		now = 5_300;
@@ -264,12 +293,14 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 		});
 		const turn2MidA = tracker.snapshot()!.contextBreakdown!;
 		expect(turn2MidA).toEqual({
-			system: 8_000,
-			cacheRead: 32_000,
-			input: 16_000,
-			thinking: 500, // strictly Turn 2 in-flight, NOT 100 + 500
-			output: 0, // strictly Turn 2 in-flight, NOT 140 + 0
 			window: 200_000,
+			systemPrompt: 5_000,
+			toolDefinitions: 3_000,
+			userMessages: 10_000,
+			assistantText: 4_000,
+			toolCalls: 4_000,
+			toolResults: 29_000,
+			thinking: 1_500, // settled 1_000 + in-flight 500
 		});
 
 		now = 5_800;
@@ -283,15 +314,17 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 		});
 		const turn2MidB = tracker.snapshot()!.contextBreakdown!;
 		expect(turn2MidB).toEqual({
-			system: 8_000, // zero shrinkage
-			cacheRead: 32_000, // zero shrinkage
-			input: 16_000, // zero shrinkage
-			thinking: 1_200,
-			output: 400,
 			window: 200_000,
+			systemPrompt: 5_000, // zero shrinkage
+			toolDefinitions: 3_000, // zero shrinkage
+			userMessages: 10_000, // zero shrinkage
+			assistantText: 4_400, // settled 4_000 + in-flight 400
+			toolCalls: 4_000,
+			toolResults: 29_000,
+			thinking: 2_200, // settled 1_000 + in-flight 1_200
 		});
 
-		// Turn 2 settles with updated context usage -> breakdown reflects authoritative Turn 2 totals.
+		// Turn 2 settles with updated context usage -> breakdown reflects authoritative Turn 2 total (59_000).
 		ctxTokens = 59_000;
 		tracker.onEvent({
 			type: "turn_end",
@@ -308,16 +341,15 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 			},
 		});
 		const turn2Settled = tracker.snapshot()!.contextBreakdown!;
-		expect(turn2Settled).toEqual({
-			system: 8_000,
-			cacheRead: 40_000,
-			input: 9_400,
-			thinking: 1_200,
-			output: 400,
-			window: 200_000,
-		});
+		expect(turn2Settled.window).toBe(200_000);
 		expect(
-			turn2Settled.system + turn2Settled.cacheRead + turn2Settled.input + turn2Settled.thinking + turn2Settled.output,
+			turn2Settled.systemPrompt +
+				turn2Settled.toolDefinitions +
+				turn2Settled.userMessages +
+				turn2Settled.assistantText +
+				turn2Settled.toolCalls +
+				turn2Settled.toolResults +
+				turn2Settled.thinking,
 		).toBe(59_000);
 	});
 
@@ -511,7 +543,6 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 			contextProvider: () => ({
 				contextUsage: { tokens: authoritativeTokens, contextWindow: 200_000, percent: 5 },
 				contextWindow: 200_000,
-				systemTokens: raw.systemPrompt + raw.toolDefinitions,
 				composition: raw,
 			}),
 		});
@@ -524,15 +555,13 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 		expect(bd.userMessages).toBeGreaterThan(0);
 		expect(bd.assistantText).toBeGreaterThan(0);
 		expect(bd.toolCalls).toBeGreaterThan(0);
-		expect(bd.toolResults).toBeGreaterThan(bd.systemPrompt!);
+		expect(bd.toolResults).toBeGreaterThan(bd.systemPrompt);
 		expect(bd.thinking).toBeGreaterThan(0);
 
 		// All 7 semantic buckets sum EXACTLY to authoritative context usage
 		const semanticSum =
-			bd.systemPrompt! + bd.toolDefinitions! + bd.userMessages! + bd.assistantText! + bd.toolCalls! + bd.toolResults! + bd.thinking;
+			bd.systemPrompt + bd.toolDefinitions + bd.userMessages + bd.assistantText + bd.toolCalls + bd.toolResults + bd.thinking;
 		expect(semanticSum).toBe(authoritativeTokens);
-		// Legacy 6 fields ALSO sum EXACTLY to authoritative context usage for N-1 clients
-		expect(bd.system + bd.cacheRead + bd.input + bd.thinking + bd.output).toBe(authoritativeTokens);
 	});
 
 	it("tracks Relay chatrooms best-effort (rooms list, incoming unread, send/read clear, representative) and omits when empty", () => {
@@ -600,7 +629,7 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 
 		// Outbound send clears unread
 		now = 6_000;
-		tracker.ingestRelayFrame({ type: "send", to: "#release-prep", text: "Merging now" }, "out");
+		tracker.ingestRelayFrame({ type: "send", room: "release-prep", text: "Merging now" }, "out");
 		expect(tracker.snapshot()?.chatrooms?.[0]).toMatchObject({
 			room: "release-prep",
 			unread: 0,

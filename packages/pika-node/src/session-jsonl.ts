@@ -203,12 +203,7 @@ export function readSessionLinksFromFile(filePath: string): SessionLinkEdge[] {
 	scanSessionJsonl(filePath, "pi-extensions.session-link", (parsed) => {
 		const data = parsed.data as Record<string, unknown> | undefined;
 		if (parsed.type !== "custom" || parsed.customType !== "pi-extensions.session-link" || !data) return;
-		const childId =
-			typeof data.sessionId === "string"
-				? data.sessionId
-				: typeof data.childSessionId === "string"
-					? data.childSessionId
-					: undefined;
+		const childId = typeof data.sessionId === "string" ? data.sessionId : undefined;
 		if (!childId) return;
 		const childFile = typeof data.sessionFile === "string" ? data.sessionFile : undefined;
 		edges.push(childFile ? { childId, childFile } : { childId });

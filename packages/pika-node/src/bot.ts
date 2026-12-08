@@ -7,7 +7,7 @@
  *   and never persists webhook secrets on disk.
  * - Control-plane sync (`GET /api/node-sync/v1/bots`, `POST /api/node-sync/v1/bots/:id/memory`,
  *   `POST/PATCH /api/node-sync/v1/bots/:id/runs`, `POST/PATCH /api/node-sync/v1/bots/:id/needs`,
- *   `POST /api/node-sync/v1/bots/deliveries/:deliveryId/ack`) with graceful offline / N-1 404 fallback.
+ *   `POST /api/node-sync/v1/bots/deliveries/:deliveryId/ack`) with graceful offline fallback.
  * - Host reassignment cleanup: stops schedules, aborts active runs, and drops ownership when a bot is
  *   no longer assigned to this node.
  * - Webhook WS dispatch (`bot_webhook`) + offline buffer drain with `untrustedPayload: true` framing and ACK.
@@ -79,6 +79,7 @@ import { NodeError } from "./errors.ts";
 import { ensureDirs, writeAtomic, type Paths } from "./paths.ts";
 import { filterUnmanagedRooms, type RelayCatalogEntry } from "./relay.ts";
 import { assertAllowedNodePath, loadConfig, type ServerConfig } from "./store.ts";
+import { extractUnknownFields, readVersionedJson, writeVersionedJson } from "./versioned-json.ts";
 
 const SAFE_BOT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const CONTROL_RE = /[\x00-\x1f\x7f-\x9f]/g;
@@ -95,6 +96,7 @@ const DEFAULT_WEBHOOK_MAX_TURNS = 24;
 const FORBIDDEN_SECRET_KEYS = new Set(["secret", "secretEnc", "secret_enc", "webhookSecret", "webhookSecrets"]);
 
 const KNOWN_BOT_RECORD_KEYS = new Set([
+	"version",
 	"id",
 	"slug",
 	"name",
@@ -388,16 +390,6 @@ function sanitizeNeedMetadata(raw: unknown): Record<string, unknown> | undefined
 		}
 	}
 	return Object.keys(bounded).length > 0 ? bounded : undefined;
-}
-
-function extractUnknownFields(raw: unknown, knownKeys: ReadonlySet<string>): Record<string, unknown> {
-	const out: Record<string, unknown> = {};
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
-	for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-		if (knownKeys.has(key) || FORBIDDEN_SECRET_KEYS.has(key) || value === undefined) continue;
-		out[key] = value;
-	}
-	return out;
 }
 
 function stripSecretsDeep(value: unknown): unknown {
@@ -735,32 +727,27 @@ export class BotManager {
 			const botFile = join(dir, "bot.json");
 			if (!existsSync(botFile)) continue;
 			try {
-				const raw = JSON.parse(readFileSync(botFile, "utf8")) as Record<string, unknown>;
-				if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-				if (raw.version !== undefined && raw.version !== 1) {
-					this.#log(
-						`bots: refusing to load or overwrite ${botFile}: unsupported schema version ${String(raw.version)}`,
-					);
+				const loaded = readVersionedJson(botFile);
+				if (loaded.status === "missing") continue;
+				if (loaded.status === "unsupported_version") {
+					this.#log(`bots: refusing to load or overwrite ${botFile}: ${loaded.reason}`);
 					continue;
 				}
+				if (loaded.status === "invalid") {
+					this.#log(`bots: failed to load ${botFile}: ${loaded.reason}`);
+					continue;
+				}
+				const raw = loaded.data;
 				if (typeof raw.id !== "string" || raw.id !== safeId || typeof raw.slug !== "string" || typeof raw.name !== "string") {
 					continue;
 				}
 				const soulPath = join(dir, "SOUL.md");
 				const memoryPath = join(dir, "MEMORY.md");
 				const prevMemoryPath = join(dir, "prev_memory.md");
-				const soulMd = existsSync(soulPath)
-					? readFileSync(soulPath, "utf8")
-					: typeof raw.soulMd === "string"
-						? raw.soulMd
-						: "";
-				const memoryMd = existsSync(memoryPath)
-					? readFileSync(memoryPath, "utf8")
-					: typeof raw.memoryMd === "string"
-						? raw.memoryMd
-						: "";
+				const soulMd = existsSync(soulPath) ? readFileSync(soulPath, "utf8") : "";
+				const memoryMd = existsSync(memoryPath) ? readFileSync(memoryPath, "utf8") : "";
 				const hasUndo = existsSync(prevMemoryPath) || raw.hasUndo === true;
-				const extraFields = extractUnknownFields(raw, KNOWN_BOT_RECORD_KEYS);
+				const extraFields = extractUnknownFields(raw, KNOWN_BOT_RECORD_KEYS, FORBIDDEN_SECRET_KEYS);
 				const normalized = this.#normalizeBotRecord({ ...raw, soulMd, memoryMd, hasUndo });
 				const { automations, automationExtras } = this.#loadAutomationsFromDisk(dir, safeId);
 				const runs = this.#loadJsonArray<Record<string, unknown>>(join(dir, "runs.json"))
@@ -798,18 +785,14 @@ export class BotManager {
 		if (!existsSync(path)) return { automations, automationExtras };
 		try {
 			const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
-			const rawList = Array.isArray(parsed)
-				? parsed
-				: parsed && typeof parsed === "object" && Array.isArray((parsed as { automations?: unknown }).automations)
-					? (parsed as { automations: unknown[] }).automations
-					: [];
+			const rawList = Array.isArray(parsed) ? parsed : [];
 			for (const item of rawList) {
 				if (!item || typeof item !== "object" || Array.isArray(item)) continue;
 				const rec = item as Record<string, unknown>;
 				if (typeof rec.id !== "string" || !rec.id || typeof rec.name !== "string" || typeof rec.triggerKind !== "string") {
 					continue;
 				}
-				const extras = extractUnknownFields(rec, KNOWN_AUTOMATION_KEYS);
+				const extras = extractUnknownFields(rec, KNOWN_AUTOMATION_KEYS, FORBIDDEN_SECRET_KEYS);
 				if (Object.keys(extras).length > 0) automationExtras.set(rec.id, extras);
 				automations.push(this.#normalizeAutomation(rec, botId));
 			}
@@ -1027,20 +1010,12 @@ export class BotManager {
 	}
 
 	#readExistingBotJsonExtras(botFile: string): { extras: Record<string, unknown>; writeProtectedReason?: string } {
-		if (!existsSync(botFile)) return { extras: {} };
-		try {
-			const raw = JSON.parse(readFileSync(botFile, "utf8")) as Record<string, unknown>;
-			if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-				if (raw.version !== undefined && raw.version !== 1) {
-					return {
-						extras: {},
-						writeProtectedReason: `unsupported schema version ${String(raw.version)} (supported: 1)`,
-					};
-				}
-				return { extras: extractUnknownFields(raw, KNOWN_BOT_RECORD_KEYS) };
-			}
-		} catch {
-			// Ignore malformed existing file on overwrite.
+		const loaded = readVersionedJson(botFile);
+		if (loaded.status === "unsupported_version") {
+			return { extras: {}, writeProtectedReason: loaded.reason };
+		}
+		if (loaded.status === "ok") {
+			return { extras: extractUnknownFields(loaded.data, KNOWN_BOT_RECORD_KEYS, FORBIDDEN_SECRET_KEYS) };
 		}
 		return { extras: {} };
 	}
@@ -1057,21 +1032,25 @@ export class BotManager {
 		const botFile = join(dir, "bot.json");
 		const existingCheck = this.#readExistingBotJsonExtras(botFile);
 		const writeProtectedReason = state.writeProtectedReason ?? existingCheck.writeProtectedReason;
-		if (writeProtectedReason) {
-			state.writeProtectedReason = writeProtectedReason;
-			this.#log(`bots: skipped persisting ${botFile}: ${writeProtectedReason}`);
-		} else {
-			const mergedExtras: Record<string, unknown> = {
-				...existingCheck.extras,
-				...state.extraFields,
-			};
+		const mergedExtras: Record<string, unknown> = {
+			...existingCheck.extras,
+			...state.extraFields,
+		};
+		if (!writeProtectedReason) {
 			state.extraFields = mergedExtras;
-			const safeBotPayload = stripSecretsDeep({
-				...mergedExtras,
-				...state.bot,
-				...(state.previousHostNodeName ? { previousHostNodeName: state.previousHostNodeName } : {}),
-			});
-			writeAtomic(botFile, `${JSON.stringify(safeBotPayload, null, 2)}\n`, 0o600);
+		}
+		const safeBotPayload = stripSecretsDeep({
+			...mergedExtras,
+			...state.bot,
+			...(state.previousHostNodeName ? { previousHostNodeName: state.previousHostNodeName } : {}),
+		}) as Record<string, unknown>;
+		const writeRes = writeVersionedJson(botFile, safeBotPayload, {
+			...(writeProtectedReason ? { writeProtectedReason } : {}),
+			mode: 0o600,
+			log: (line) => this.#log(`bots: ${line}`),
+		});
+		if (writeRes.writeProtectedReason) {
+			state.writeProtectedReason = writeRes.writeProtectedReason;
 		}
 
 		writeAtomic(join(dir, "SOUL.md"), state.bot.soulMd ?? "", 0o600);
@@ -1205,11 +1184,6 @@ export class BotManager {
 					if (options.throwOnHttpError) throw new NodeError("io", `bot sync failed: ${message}`);
 					return { synced: this.#bots.size };
 				}
-				if (res.status === 404) {
-					// N-1 server without Bots support (`COMPATIBILITY.md` §3) — degrade cleanly without clearing state.
-					this.#log("bot sync: server does not expose /api/node-sync/v1/bots (404); skipping");
-					return { synced: this.#bots.size };
-				}
 				if (!res.ok) {
 					this.#log(`bot sync: server returned HTTP ${res.status}`);
 					if (options.throwOnHttpError) throw new NodeError("io", `bot sync HTTP ${res.status}`);
@@ -1281,7 +1255,7 @@ export class BotManager {
 			const existing = this.#bots.get(safeId);
 			const dir = botDirectory(this.#paths, safeId);
 			const existingDiskExtras = this.#readExistingBotJsonExtras(join(dir, "bot.json"));
-			const incomingExtras = extractUnknownFields(rawBot, KNOWN_BOT_RECORD_KEYS);
+			const incomingExtras = extractUnknownFields(rawBot, KNOWN_BOT_RECORD_KEYS, FORBIDDEN_SECRET_KEYS);
 			const mergedExtras: Record<string, unknown> = {
 				...existingDiskExtras.extras,
 				...(existing?.extraFields ?? {}),
@@ -1301,11 +1275,7 @@ export class BotManager {
 						? previousMemoryMd
 						: undefined;
 
-			// Merge inline `bot.automations` with top-level `automations[]` deduplicated by id
-			const rawBotAutos: Array<BotAutomation & Record<string, unknown>> = [
-				...(Array.isArray(rawBot.automations) ? (rawBot.automations as Array<BotAutomation & Record<string, unknown>>) : []),
-				...(autosByBot.get(safeId) ?? []),
-			];
+			const rawBotAutos: Array<BotAutomation & Record<string, unknown>> = autosByBot.get(safeId) ?? [];
 			const seenAutoIds = new Set<string>();
 			const automations: BotAutomation[] = [];
 			const automationExtras = new Map<string, Record<string, unknown>>();
@@ -1316,7 +1286,7 @@ export class BotManager {
 				try {
 					const normalizedAuto = this.#normalizeAutomation(rawAuto as Record<string, unknown>, safeId);
 					const prevExtras = existing?.automationExtras.get(normalizedAuto.id) ?? {};
-					const nextExtras = { ...prevExtras, ...extractUnknownFields(rawAuto, KNOWN_AUTOMATION_KEYS) };
+					const nextExtras = { ...prevExtras, ...extractUnknownFields(rawAuto, KNOWN_AUTOMATION_KEYS, FORBIDDEN_SECRET_KEYS) };
 					if (Object.keys(nextExtras).length > 0) automationExtras.set(normalizedAuto.id, nextExtras);
 					automations.push(normalizedAuto);
 				} catch {
@@ -2356,7 +2326,7 @@ export class BotManager {
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
-	// Control-plane HTTP node-sync reporters (graceful offline & 404 fallback)
+	// Control-plane HTTP node-sync reporters (graceful offline fallback)
 
 	async #nodeSyncPost(path: string, body: unknown, method: "POST" | "PATCH" = "POST"): Promise<Record<string, unknown> | undefined> {
 		const server = this.#server();
@@ -2372,7 +2342,6 @@ export class BotManager {
 				body: JSON.stringify(body),
 				signal: AbortSignal.timeout(10_000),
 			});
-			if (res.status === 404) return undefined;
 			if (!res.ok) {
 				this.#log(`bot node-sync ${method} ${path} failed HTTP ${res.status}`);
 				return undefined;
@@ -2391,7 +2360,7 @@ export class BotManager {
 		body: { memoryMd?: string; soulMd?: string; saveUndo?: boolean; clearUndo?: boolean },
 	): Promise<number | undefined> {
 		const resp = await this.#nodeSyncPost(`/api/node-sync/v1/bots/${encodeURIComponent(botId)}/memory`, body, "POST");
-		const rev = resp?.revision ?? (resp?.bot as { revision?: unknown } | undefined)?.revision;
+		const rev = (resp?.bot as { revision?: unknown } | undefined)?.revision;
 		return typeof rev === "number" && Number.isSafeInteger(rev) && rev >= 1 ? rev : undefined;
 	}
 

@@ -99,19 +99,20 @@ describe("config.json", () => {
     const id = "0123456789abcdef0123456789abcdef";
     const write = (config: object) => writeFileSync(home.config, JSON.stringify({ version: 1, ...config }));
 
-    it("reads the checkout keys and ignores the spike's project keys, dropping them on save", () => {
+    it("reads the checkout keys and preserves unknown future fields round-trip on save", () => {
         write({
             roots: ["/w"], checkouts: ["/w/a"], hiddenCheckouts: [id], checkoutNames: { [id]: "Mine" },
             checkoutSettings: { [id]: { worktreeLocation: "/trees", worktreeBase: "origin/main", setupScript: "npm ci" } },
-            projects: ["/w/old"], hiddenProjects: ["/w/older"], projectNames: { "/w/old": "Old" },
+            futureFlag: { canary: true },
         });
         const config = loadConfig(home);
-        expect(config).toEqual({
+        expect(config).toMatchObject({
             version: 1, roots: ["/w"], checkouts: ["/w/a"], hiddenCheckouts: [id], checkoutNames: { [id]: "Mine" },
             checkoutSettings: { [id]: { worktreeLocation: "/trees", worktreeBase: "origin/main", setupScript: "npm ci" } },
+            futureFlag: { canary: true },
         });
         saveConfig(home, config);
-        expect(JSON.parse(readFileSync(home.config, "utf8"))).not.toHaveProperty("projects");
+        expect(JSON.parse(readFileSync(home.config, "utf8"))).toHaveProperty("futureFlag", { canary: true });
     });
 
     it("fails loudly on malformed checkout keys", () => {

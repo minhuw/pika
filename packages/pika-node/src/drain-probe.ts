@@ -4,16 +4,13 @@
  * Used by CLI `upgrade`, `upgrade-supervisor.mjs`, Desktop `localNode.ts`, and macOS `install-mac.mjs`
  * (mirrored in zero-dep `.mjs` scripts) to:
  * 1. Read exact live `{ version, buildNumber, activeRuns }` directly from `daemon.sock` (`hello` -> `welcome`).
- * 2. Fall back to `agent.list` over `daemon.sock` when probing an older daemon whose `welcome` lacks `activeRuns`.
- * 3. Fail closed when a daemon process is alive but idle status cannot be confirmed (e.g., an older daemon whose
- *    `run/state.json` lacks `activeRuns` and whose socket cannot be queried).
+ * 2. Fall back to `run/state.json` when the socket is unreachable, and fail closed when a daemon process
+ *    is alive but idle status cannot be confirmed.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { connect } from "node:net";
 import { PROTOCOL_VERSION } from "@pika/protocol/protocol";
 import type { Paths } from "./paths.ts";
-
-const ACTIVE_RUN_STATES = new Set(["running", "waiting_input", "waiting_approval", "queued"]);
 
 export interface DaemonSocketProbeResult {
 	reachable: boolean;
@@ -47,30 +44,28 @@ function safeIntAtLeast(value: unknown, min: number): number | undefined {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= min ? value : undefined;
 }
 
-function reachableWelcomeResult(
-	welcome: { version?: string; buildNumber?: number; activeRuns?: number },
-	activeRunsOverride?: number,
-): DaemonSocketProbeResult {
-	const activeRuns = activeRunsOverride ?? welcome.activeRuns;
+function reachableWelcomeResult(welcome: {
+	version?: string;
+	buildNumber?: number;
+	activeRuns?: number;
+}): DaemonSocketProbeResult {
 	return {
 		reachable: true,
 		...(welcome.version ? { version: welcome.version } : {}),
 		...(welcome.buildNumber !== undefined ? { buildNumber: welcome.buildNumber } : {}),
-		...(activeRuns !== undefined ? { activeRuns } : {}),
+		...(welcome.activeRuns !== undefined ? { activeRuns: welcome.activeRuns } : {}),
 	};
 }
 
 /**
- * Connects to `socketPath`, sends a local client `hello`, reads `welcome` (including live `version`,
- * `buildNumber`, and `activeRuns` on current daemons), and optionally queries `agent.list` on older
- * daemons whose `welcome` does not include `activeRuns`.
+ * Connects to `socketPath`, sends a local client `hello`, and reads `welcome` (including live
+ * `version`, `buildNumber`, and `activeRuns`).
  */
 export function probeDaemonOverSocket(
 	socketPath: string,
-	options: { timeoutMs?: number; queryActiveRuns?: boolean } = {},
+	options: { timeoutMs?: number } = {},
 ): Promise<DaemonSocketProbeResult> {
 	const timeoutMs = options.timeoutMs ?? 2_000;
-	const queryActiveRuns = options.queryActiveRuns ?? true;
 
 	return new Promise((resolve) => {
 		if (!existsSync(socketPath)) {
@@ -80,9 +75,6 @@ export function probeDaemonOverSocket(
 
 		let settled = false;
 		let buffer = "";
-		let welcome: { version?: string; buildNumber?: number; activeRuns?: number } | undefined;
-		let waitingForAgents = false;
-		const reqId = `probe_${process.pid}_${Date.now()}`;
 
 		const socket = connect(socketPath);
 		const finish = (result: DaemonSocketProbeResult) => {
@@ -94,14 +86,14 @@ export function probeDaemonOverSocket(
 		};
 
 		const timer = setTimeout(() => {
-			finish(welcome ? reachableWelcomeResult(welcome) : { reachable: false, error: "timeout" });
+			finish({ reachable: false, error: "timeout" });
 		}, timeoutMs);
 		timer.unref();
 
 		socket.setEncoding("utf8");
 		socket.once("error", (err) => finish({ reachable: false, error: err.message }));
 		socket.once("close", () => {
-			finish(welcome ? reachableWelcomeResult(welcome) : { reachable: false, error: "closed_before_welcome" });
+			finish({ reachable: false, error: "closed_before_welcome" });
 		});
 		socket.once("connect", () => {
 			socket.write(`${JSON.stringify({ type: "hello", role: "client", version: "probe", protocolVersion: PROTOCOL_VERSION })}\n`);
@@ -120,29 +112,16 @@ export function probeDaemonOverSocket(
 				} catch {
 					continue;
 				}
-				if (msg.type === "welcome" && !welcome) {
+				if (msg.type === "welcome") {
 					const buildNumber = safeIntAtLeast(msg.buildNumber, 1);
 					const activeRuns = safeIntAtLeast(msg.activeRuns, 0);
-					welcome = {
-						...(typeof msg.version === "string" ? { version: msg.version } : {}),
-						...(buildNumber !== undefined ? { buildNumber } : {}),
-						...(activeRuns !== undefined ? { activeRuns } : {}),
-					};
-					if (!queryActiveRuns || welcome.activeRuns !== undefined) {
-						finish(reachableWelcomeResult(welcome));
-						return;
-					}
-					waitingForAgents = true;
-					socket.write(`${JSON.stringify({ type: "agent.list", id: reqId })}\n`);
-					continue;
-				}
-				if (waitingForAgents && msg.type === "reply" && msg.id === reqId) {
-					const result = msg.result as { agents?: Array<{ runState?: unknown }> } | undefined;
-					const activeRuns =
-						result && Array.isArray(result.agents)
-							? result.agents.filter((a) => typeof a?.runState === "string" && ACTIVE_RUN_STATES.has(a.runState)).length
-							: undefined;
-					finish(reachableWelcomeResult(welcome ?? {}, activeRuns));
+					finish(
+						reachableWelcomeResult({
+							...(typeof msg.version === "string" ? { version: msg.version } : {}),
+							...(buildNumber !== undefined ? { buildNumber } : {}),
+							...(activeRuns !== undefined ? { activeRuns } : {}),
+						}),
+					);
 					return;
 				}
 			}
@@ -182,7 +161,7 @@ function readStateFile(statePath: string): { pid?: number; version?: string; bui
 /**
  * Confirms whether a local `pika-node` daemon is idle and safe to restart automatically.
  * Fails closed (`confirmedIdle: false, reason: "unconfirmed_idle"`) whenever the daemon is alive
- * but its active run count cannot be confirmed (for example, an older daemon lacking `activeRuns`).
+ * but its active run count cannot be confirmed.
  */
 export async function confirmDaemonIdle(
 	p: Pick<Paths, "socket" | "pid" | "state">,
@@ -206,7 +185,7 @@ export async function confirmDaemonIdle(
 					? state.pid
 					: undefined;
 
-	const sock = await probeSocket(p.socket, { timeoutMs: options.timeoutMs ?? 2_000, queryActiveRuns: true });
+	const sock = await probeSocket(p.socket, { timeoutMs: options.timeoutMs ?? 2_000 });
 	if (sock.reachable) {
 		if (sock.activeRuns === undefined) {
 			return {

@@ -4,9 +4,9 @@
  */
 import { createHash } from "node:crypto";
 import { hostname } from "node:os";
-import { type ClientKey, fromBase64Url, toBase64Url } from "@pika/protocol/protocol";
+import { CAPABILITIES, type ClientKey, fromBase64Url, toBase64Url } from "@pika/protocol/protocol";
 import { NodeError } from "./errors.ts";
-import { ensureDirs, type Paths } from "./paths.ts";
+import { ensureDirs, type Paths, VERSION } from "./paths.ts";
 import { CREDENTIAL, loadConfig, loadIdentity, saveConfig, upsertClient } from "./store.ts";
 
 const JOIN_TICKET_RE = /^(pkt_[A-Za-z0-9_-]{16,128})\.([0-9a-fA-F]{64})$/;
@@ -64,17 +64,14 @@ export interface JoinResult {
 interface RawJoinAdminClient {
 	publicKey?: unknown;
 	label?: unknown;
-	fingerprint?: unknown;
 }
 
 interface RawJoinResponse {
 	nodeId?: unknown;
-	nodeName?: unknown;
+	name?: unknown;
 	credential?: unknown;
 	adminClient?: RawJoinAdminClient;
-	node?: { id?: unknown; name?: unknown };
 	error?: unknown;
-	message?: unknown;
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -127,6 +124,10 @@ export async function joinNode(options: JoinOptions): Promise<JoinResult> {
 		signature,
 		host: hostname(),
 		...(options.nodeName ? { name: options.nodeName } : {}),
+		capabilities: [...CAPABILITIES],
+		os: process.platform,
+		arch: process.arch,
+		version: VERSION,
 	});
 
 	const fetchFn = options.fetchFn ?? globalThis.fetch;
@@ -187,11 +188,7 @@ export async function joinNode(options: JoinOptions): Promise<JoinResult> {
 
 	if (!response.ok) {
 		const message =
-			typeof rawData.message === "string"
-				? rawData.message
-				: typeof rawData.error === "string"
-					? rawData.error
-					: `join request rejected with HTTP ${response.status}`;
+			typeof rawData.error === "string" ? rawData.error : `join request rejected with HTTP ${response.status}`;
 		throw new NodeError(httpErrorCode(response.status), message);
 	}
 
@@ -219,26 +216,14 @@ export async function joinNode(options: JoinOptions): Promise<JoinResult> {
 			`adminClient publicKey hash mismatch (expected ${parsed.expectedAdminHash}, got ${computedHash}); enrollment aborted`,
 		);
 	}
-	if (typeof rawAdmin.fingerprint === "string" && rawAdmin.fingerprint.toLowerCase() !== computedHash) {
-		throw new NodeError("permission_denied", "adminClient fingerprint does not match its publicKey; enrollment aborted");
-	}
 
-	const nodeId =
-		typeof rawData.nodeId === "string" && rawData.nodeId.length > 0
-			? rawData.nodeId
-			: typeof rawData.node?.id === "string" && rawData.node.id.length > 0
-				? rawData.node.id
-				: "";
+	const nodeId = typeof rawData.nodeId === "string" && rawData.nodeId.length > 0 ? rawData.nodeId : "";
 	if (!nodeId) {
 		throw new NodeError("invalid", "join response missing nodeId");
 	}
 
 	const nodeName =
-		typeof rawData.nodeName === "string" && rawData.nodeName.length > 0
-			? rawData.nodeName
-			: typeof rawData.node?.name === "string" && rawData.node.name.length > 0
-				? rawData.node.name
-				: (options.nodeName ?? hostname());
+		typeof rawData.name === "string" && rawData.name.length > 0 ? rawData.name : (options.nodeName ?? hostname());
 
 	const adminClient: ClientKey = {
 		fingerprint: computedHash,

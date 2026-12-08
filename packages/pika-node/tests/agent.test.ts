@@ -911,58 +911,6 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		home.cleanup();
 	});
 
-	it("backfills missing agent and conversation names from local JSONL session_info on catalog load without waking workers", async () => {
-		const env = createEnv({
-			beforeDaemon(home, workspace) {
-				const agentSessionFile = join(home.agentSessions, "sess_agent_bf.jsonl");
-				writeJsonl(agentSessionFile, [
-					{ type: "session", version: 3, id: "sess_agent_bf", timestamp: "2026-01-01T00:00:00.000Z", cwd: workspace.dir },
-					{ type: "session_info", id: "e1", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", name: "Fix agent-host title sync" },
-				]);
-				const convDir = join(home.conversationsDir, "sess_conv_bf");
-				mkdirSync(convDir, { recursive: true });
-				const convSessionFile = join(convDir, "sess_conv_bf.jsonl");
-				writeJsonl(convSessionFile, [
-					{ type: "session", version: 3, id: "sess_conv_bf", timestamp: "2026-01-01T00:00:00.000Z", cwd: convDir },
-					{ type: "session_info", id: "e1", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", name: "Critique infrastructure benchmark methodology" },
-				]);
-
-				const baseRec = { archived: false, pinned: false, generation: 1, leafId: "e1", createdAt: 1000, runState: "hibernated" };
-				writeFileSync(
-					home.agents,
-					JSON.stringify({
-						version: 1,
-						agents: [{ ...baseRec, agentId: "a1111111111111111", sessionId: "sess_agent_bf", rootSessionId: "sess_agent_bf", sessionIds: ["sess_agent_bf"], kind: "agent", cwd: workspace.dir, realCwd: workspace.dir, sessionFile: agentSessionFile, updatedAt: 2000 }],
-					}),
-					"utf8",
-				);
-				writeFileSync(
-					home.conversations,
-					JSON.stringify({
-						version: 1,
-						conversations: [{ ...baseRec, agentId: "a2222222222222222", sessionId: "sess_conv_bf", rootSessionId: "sess_conv_bf", sessionIds: ["sess_conv_bf"], kind: "conversation", cwd: convDir, realCwd: convDir, sessionFile: convSessionFile, updatedAt: 3000 }],
-					}),
-					"utf8",
-				);
-			},
-		});
-
-		expect(env.daemon.agents.liveCount).toBe(0);
-		const c = env.connect("admin", "backfill-peer");
-		const { agents } = await c.request<{ agents: AgentInfo[] }>("agent.list", {});
-		const ag = agents.find((item) => item.agentId === "a1111111111111111");
-		const conv = agents.find((item) => item.agentId === "a2222222222222222");
-		expect(ag?.name).toBe("Fix agent-host title sync");
-		expect(conv?.name).toBe("Critique infrastructure benchmark methodology");
-		expect(env.daemon.agents.liveCount).toBe(0);
-
-		// Backfilled names must be persisted back to disk so future loads need no scan.
-		const savedAgents = JSON.parse(readFileSync(env.home.agents, "utf8")) as { agents: Array<{ agentId: string; name?: string }> };
-		const savedConvs = JSON.parse(readFileSync(env.home.conversations, "utf8")) as { conversations: Array<{ agentId: string; name?: string }> };
-		expect(savedAgents.agents[0]?.name).toBe("Fix agent-host title sync");
-		expect(savedConvs.conversations[0]?.name).toBe("Critique infrastructure benchmark methodology");
-	});
-
 	it("propagates live model-summarized session_info names from real agent-host + session-name to AgentInfo, catalog, and wake cycles without duplicate session_info", async () => {
 		const env = createEnv({
 			workerPath: REAL_WORKER,
@@ -1196,12 +1144,12 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		});
 		await Promise.all([swarmOnSnap, swarmOnStatus]);
 
-		// 4. Retired `set_selfdrive` command returns clean `unsupported` error without disconnecting or crashing.
+		// 4. Retired `set_selfdrive` command is rejected cleanly by protocol validation without disconnecting or crashing.
 		const sdErr = await c.requestError("agent.command", {
 			agentId: "a3333333333333333",
 			command: { type: "orchestration", action: "set_selfdrive", enabled: true },
 		});
-		expect(sdErr.code).toBe("unsupported");
+		expect(sdErr.code).toBe("invalid");
 
 		// 5. Unknown worker stop via typed command returns a clean error; Conversation rejects orchestration commands cleanly.
 		const missingWorkerErr = await c.requestError("agent.command", {
