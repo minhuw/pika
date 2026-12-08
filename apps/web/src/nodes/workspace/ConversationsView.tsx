@@ -19,7 +19,7 @@ import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta } from "../optimistic
 import { resolveSlashCommands } from "../slash-commands";
 import { useAgentStreamSource, type AgentStreamSource } from "./AgentStreamContext";
 import { AgentLiveStreamRegion, JumpToBottomChip, UserPromptBubble } from "./AgentThreadView";
-import { detectAutocompleteTrigger, filterSlashCommands } from "./ComposerDock";
+import { ComposerAlertBanner, detectAutocompleteTrigger, filterSlashCommands } from "./ComposerDock";
 import { ContextTelemetryTrigger, type HudStripPopover } from "./hud/HudBezel";
 import { matchCatalogEntry, useModelCatalog } from "./hud/modelCatalogClient";
 import { thinkingToChartEffort, type AgentTelemetrySnapshot } from "./hud/types";
@@ -914,8 +914,12 @@ export function ConversationCanvas({
 
 			<div className="shrink-0 px-5 pt-2 pb-4">
 				{error && (
-					<div className="mx-auto mb-1.5 w-full max-w-[760px] px-1">
-						<p role="alert" className="text-[12px] text-red" data-conversation-error="">{error}</p>
+					<div className="mx-auto mb-2 w-full max-w-[760px]">
+						<ComposerAlertBanner
+							message={error}
+							onDismiss={() => setError(undefined)}
+							dataAttr={{ "data-conversation-error": "" }}
+						/>
 					</div>
 				)}
 				<div

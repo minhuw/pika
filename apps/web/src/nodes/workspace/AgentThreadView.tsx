@@ -21,7 +21,7 @@ import { loadFilePathsSWR } from "../file-list-cache";
 import type { NodeFiles } from "../files";
 import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta, type ResolvedApprovalRecord } from "../optimistic-ledger";
 import { AgentStreamTargetProvider, useAgentStream, useAgentStreamSource, useOptionalTargetAgentStream, type AgentStreamSource } from "./AgentStreamContext";
-import { ComposerDock, type ComposerDockProps, type HarnessChangedFileSummary, type HarnessSlashCommand } from "./ComposerDock";
+import { ComposerAlertBanner, ComposerDock, type ComposerDockProps, type HarnessSlashCommand } from "./ComposerDock";
 import { FloatingHighlightsCard, type FloatingHighlightsCardProps, type FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
 import { isThinkingLevel, type HarnessModelProvider } from "./modelPreferences";
 import { OrchestrationInspector } from "./OrchestrationInspector";
@@ -50,13 +50,11 @@ export interface AgentThreadViewProps {
 	providers?: readonly HarnessModelProvider[];
 	filePaths?: readonly string[];
 	files?: NodeFiles;
-	changedFiles?: HarnessChangedFileSummary;
 	changedFileItems?: readonly FloatingHighlightsChangedFile[];
 	onSelectChangedFile?: (path: string) => void;
 	highlightsOpen?: boolean;
 	onOpenHighlights?: () => void;
 	onCloseHighlights?: () => void;
-	onReviewChanges?: () => void;
 	onConnectProvider?: (providerId?: string) => void;
 	onAttach: (agentId: string) => void;
 	onDetach: (agentId: string) => void;
@@ -1102,16 +1100,16 @@ export function AgentDescendantOverlay(opts: {
 }
 
 export function buildAgentLiveComposerProps(opts: {
-	agent?: AgentInfo; thread?: AgentThreadState; ctrl: AgentThreadController; changedFiles?: HarnessChangedFileSummary;
-	onReviewChanges?: () => void; onPrewarm?: (agentId: string) => void; compact: boolean;
+	agent?: AgentInfo; thread?: AgentThreadState; ctrl: AgentThreadController;
+	onPrewarm?: (agentId: string) => void; compact: boolean;
 }): Partial<ComposerDockProps> {
-	const { agent, thread, ctrl, changedFiles, onReviewChanges, onPrewarm, compact } = opts;
+	const { agent, thread, ctrl, onPrewarm, compact } = opts;
 	return {
 		sessionModes: agent?.sessionModes, onToggleSelfdrive: ctrl.handleToggleSelfdrive, onToggleSwarm: ctrl.handleToggleSwarm,
 		orchestrationState: thread?.orchestrationState, swarmBoard: thread?.swarmBoard, onOpenSwarmBoard: compact ? undefined : ctrl.handleOpenHighlights,
 		contextUsage: agent?.contextUsage, onCompact: () => void ctrl.runCmd({ type: "compact" }), compacting: ctrl.compacting,
-		mutationMeta: ctrl.effectiveMutationMeta, changedFiles: compact || ctrl.effectiveHighlightsOpen ? undefined : changedFiles,
-		onReviewChanges, onAbort: () => void ctrl.runCmd({ type: "abort" }),
+		mutationMeta: ctrl.effectiveMutationMeta,
+		onAbort: () => void ctrl.runCmd({ type: "abort" }),
 		...(ctrl.agentId && onPrewarm ? { onPrewarm: () => onPrewarm(ctrl.agentId!) } : {}),
 		canPrewarm: ctrl.canPrewarm, ...(ctrl.agentId ? { prewarmScopeKey: ctrl.agentId } : {}),
 	};
@@ -1341,8 +1339,8 @@ export function AgentThreadTranscriptBody({
 
 export function AgentThreadView(props: AgentThreadViewProps) {
 	const {
-		node, nodeName, home, agent, thread, connected, clientRole, providers = [], changedFiles, changedFileItems,
-		onSelectChangedFile, onReviewChanges, onConnectProvider, onPrewarm, supportsAtomicConfig = false, onStopTask,
+		node, nodeName, home, agent, thread, connected, clientRole, providers = [], changedFileItems,
+		onSelectChangedFile, onConnectProvider, onPrewarm, supportsAtomicConfig = false, onStopTask,
 		surfaceChips, onDismissSurfaceChip, streamSource, compact = false, hideHeader = false, mountKey, storeOwnedOptimistic = false,
 	} = props;
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
@@ -1389,8 +1387,12 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 
 					<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "px-3 pt-1.5 pb-3" : "px-5 pt-2 pb-4")}>
 						{ctrl.commandError && (
-							<div className={cx("mx-auto mb-1.5 w-full px-1", !compact && "max-w-[780px]")}>
-								<p role="alert" className="text-[12px] text-red" data-agent-command-error="">{ctrl.commandError}</p>
+							<div className={cx("mx-auto mb-2 w-full", !compact && "max-w-[780px]")}>
+								<ComposerAlertBanner
+									message={ctrl.commandError}
+									onDismiss={() => ctrl.setCommandError(undefined)}
+									dataAttr={{ "data-agent-command-error": "" }}
+								/>
 							</div>
 						)}
 						<ComposerDock
@@ -1407,7 +1409,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 							onConnectProvider={onConnectProvider}
 							thinking={isThinkingLevel(agent.thinking) ? agent.thinking : undefined}
 							onThinkingChange={ctrl.handleSelectThinking}
-							{...buildAgentLiveComposerProps({ agent, thread, ctrl, changedFiles, onReviewChanges, onPrewarm, compact })}
+							{...buildAgentLiveComposerProps({ agent, thread, ctrl, onPrewarm, compact })}
 							{...(surfaceChips ? { surfaceChips } : {})}
 							{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
 							filePaths={ctrl.resolvedAgentFilePaths}

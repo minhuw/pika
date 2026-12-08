@@ -115,9 +115,8 @@ describe("NodesClient GUI Harness 101 protocol wiring", () => {
 });
 
 describe("Wired AgentThreadView: header, worklog, and unified ComposerDock", () => {
-	it("renders decluttered header overflow menu, live-to-settled collapsible worklog, sticky model/thinking, selfdrive, context compact, changes review, and lazy @file + / autocomplete", async () => {
+	it("renders decluttered header overflow menu, live-to-settled collapsible worklog, sticky model/thinking, selfdrive, context compact, and lazy @file + / autocomplete", async () => {
 		const commands: AgentCommand[] = [];
-		const onReviewChanges = vi.fn();
 		const onConnectProvider = vi.fn();
 		const fakeFiles = {
 			request: vi.fn(async (method: string) => {
@@ -144,8 +143,6 @@ describe("Wired AgentThreadView: header, worklog, and unified ComposerDock", () 
 				clientRole="admin"
 				providers={SAMPLE_CATALOG}
 				files={fakeFiles}
-				changedFiles={{ count: 3 }}
-				onReviewChanges={onReviewChanges}
 				onConnectProvider={onConnectProvider}
 				agent={makeAgent({ runState, contextUsage: { tokens: 162_000, contextWindow: 200_000, percent: 81 }, sessionModes: ["selfdrive"] })}
 				thread={makeThread({ runState, entries: list, availableCommands })}
@@ -191,9 +188,7 @@ describe("Wired AgentThreadView: header, worklog, and unified ComposerDock", () 
 		expect(settledWorklog.textContent).not.toContain("·");
 		expect(screen.getByText("Fixed the login validation check.")).toBeTruthy();
 
-		expect(q("[data-composer-diff-bar]")?.textContent).toContain("3 files changed");
-		fireEvent.click(q<HTMLButtonElement>("[data-composer-review-changes]")!);
-		expect(onReviewChanges).toHaveBeenCalledTimes(1);
+		expect(q("[data-composer-diff-bar]")).toBeNull();
 
 		fireEvent.click(q("[data-model-picker-trigger]")!);
 		fireEvent.click(await waitForEl("[data-model-row='anthropic/claude-haiku-3-5']"));

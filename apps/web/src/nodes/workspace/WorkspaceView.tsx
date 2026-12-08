@@ -33,7 +33,7 @@ import { TerminalSlotsContext, type TerminalCommand, type TerminalSlots } from "
 import type { PaneDirection, PaneTree } from "../panes/pane-tree";
 import { AgentStreamProvider, type AgentStreamSource } from "./AgentStreamContext";
 import { AgentOverflowMenu } from "./AgentThreadView";
-import type { HarnessChangedFileSummary, HarnessSlashCommand } from "./ComposerDock";
+import type { HarnessSlashCommand } from "./ComposerDock";
 import { ReviewCommentsCard } from "./DiffReviewControls";
 import type { DraftThreadSubmitParams } from "./DraftThreadView";
 import { ThreadTabShell } from "./ThreadTabShell";
@@ -102,7 +102,6 @@ export interface WorkspaceViewProps {
 	listFolders?: (dir: string) => Promise<string[]>;
 	onPickNative?: (defaultPath?: string) => Promise<string | null>;
 	modelProviders?: readonly HarnessModelProvider[];
-	changedFiles?: HarnessChangedFileSummary;
 	changedFileItems?: readonly FloatingHighlightsChangedFile[];
 	onSelectChangedFile?: (path: string) => void;
 	chatrooms?: readonly AgentChatroomSummary[];
@@ -112,7 +111,6 @@ export interface WorkspaceViewProps {
 	highlightsOpen?: boolean;
 	onOpenHighlights?: () => void;
 	onCloseHighlights?: () => void;
-	onReviewChanges?: () => void;
 	onConnectProvider?: (providerId?: string) => void;
 	onSubmitDraft?: (tabId: string, params: DraftThreadSubmitParams) => Promise<void>;
 	onOpenSpawnDialog?: () => void;
@@ -493,11 +491,11 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 	const aa = view.agentActions;
 	const {
 		node, nodeName, home, clientRole, files, onOpenSpawnDialog, changedFileItems, onSelectChangedFile,
-		highlightsOpen, onOpenHighlights, onCloseHighlights, onReviewChanges, onConnectProvider, learnedCommands,
+		highlightsOpen, onOpenHighlights, onCloseHighlights, onConnectProvider, learnedCommands,
 	} = view;
 	const threadProps = {
 		node, nodeName, home, clientRole, files, onOpenSpawnDialog, changedFileItems, onSelectChangedFile,
-		highlightsOpen, onOpenHighlights, onCloseHighlights, onReviewChanges, onConnectProvider, learnedCommands,
+		highlightsOpen, onOpenHighlights, onCloseHighlights, onConnectProvider, learnedCommands,
 		mode: (isDraft ? "draft" : "agent") as "draft" | "agent",
 		mountKey: tab.mountKey ?? tab.id,
 		connected: Boolean(view.agentConnected),
@@ -507,7 +505,6 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 		onSubmitDraft: (params: DraftThreadSubmitParams) => (view.onSubmitDraft ? view.onSubmitDraft(tab.id, params) : Promise.resolve()),
 		agent,
 		thread,
-		changedFiles: highlightsOpen ? undefined : view.changedFiles,
 		onChangeServiceTier: handleChangeServiceTier,
 		availableCommands,
 		storeOwnedOptimistic: Boolean(view.storeOwnedOptimistic),

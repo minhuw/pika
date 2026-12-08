@@ -819,11 +819,9 @@ function NodesWorkspaceContent({ onTheme, routeView }: { onTheme: () => void; ro
 					theme={theme}
 					lingerWarning={lingerWarning}
 					canAgent={canAgent}
-					changedFiles={changedFiles}
 					changedFileItems={changedFileItems}
 					onSelectChangedFile={onSelectChangedFile}
 					onSelectChatroom={cmd.handleSelectChatroom}
-					onReviewChanges={() => openCodeSidebar("changes")}
 					onConnectProvider={handleConnectProvider}
 					onRefreshChanges={() => void changes?.refresh()}
 					onLayout={onLayout}

@@ -114,11 +114,9 @@ export interface WorkspaceMainCanvasProps {
 	theme: "light" | "dark";
 	lingerWarning: boolean;
 	canAgent: boolean;
-	changedFiles: { count: number } | undefined;
 	changedFileItems: readonly FloatingHighlightsChangedFile[] | undefined;
 	onSelectChangedFile: (path: string) => void;
 	onSelectChatroom: (room: string) => void;
-	onReviewChanges: () => void;
 	onConnectProvider: (nodeId: string, providerId?: string) => void;
 	onRefreshChanges: () => void;
 	onLayout: () => void;
@@ -163,11 +161,9 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		theme,
 		lingerWarning,
 		canAgent,
-		changedFiles,
 		changedFileItems,
 		onSelectChangedFile,
 		onSelectChatroom,
-		onReviewChanges,
 		onConnectProvider,
 		onRefreshChanges,
 		onLayout,
@@ -346,12 +342,10 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 								{...(readyListFolders ? { listFolders: readyListFolders } : {})}
 								{...(readyDraftPickNative ? { onPickNative: readyDraftPickNative } : {})}
 								modelProviders={modelCatalogs.get(ready.info.id) ?? EMPTY_MODEL_PROVIDERS}
-								{...(changedFiles ? { changedFiles } : {})}
 								{...(changedFileItems ? { changedFileItems } : {})}
 								onSelectChangedFile={onSelectChangedFile}
 								onSelectChatroom={onSelectChatroom}
 								onChangeServiceTier={(agentId, tier) => agentCtrl.handleChangeServiceTier(ready.info.id, agentId, tier)}
-								onReviewChanges={onReviewChanges}
 								onConnectProvider={(providerId) => onConnectProvider(ready.info.id, providerId)}
 								onSubmitDraft={(tabId, params) => agentCtrl.submitDraftThread(ready.info.id, place!, tabId, params)}
 								onOpenSpawnDialog={() => shell.setSpawningAgent({ node: ready.info.id, place: place! })}

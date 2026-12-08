@@ -21,7 +21,6 @@ import type {
 } from "../nodes/contract";
 import { AgentRail, type RailAgent, useInbox } from "../nodes/workspace/AgentRail";
 import { AgentThreadView } from "../nodes/workspace/AgentThreadView";
-import type { HarnessChangedFileSummary } from "../nodes/workspace/ComposerDock";
 import type { FloatingHighlightsChangedFile } from "../nodes/workspace/FloatingHighlightsCard";
 import { MODEL_CATALOG_STORAGE_KEY, SEED_MODEL_CATALOG } from "../nodes/workspace/hud/modelCatalogClient";
 import type { AgentChatroomSummary, AgentTelemetrySnapshot } from "../nodes/workspace/hud/types";
@@ -326,7 +325,6 @@ interface PresetScenario {
 	thread: AgentThreadState;
 	providers: readonly HarnessModelProvider[];
 	telemetry?: AgentTelemetrySnapshot;
-	changedFiles?: HarnessChangedFileSummary;
 	changedFileItems?: readonly FloatingHighlightsChangedFile[];
 	chatrooms?: readonly AgentChatroomSummary[];
 	hasInspectorActivity: boolean;
@@ -627,7 +625,6 @@ function buildScenario(preset: StudioPreset): PresetScenario {
 			siblingAgents: [sibling],
 			providers: FRONTIER_PROVIDERS,
 			telemetry: DENSE_TELEMETRY,
-			changedFiles: { count: DENSE_CHANGED_FILES.length, added: 988, removed: 749 },
 			changedFileItems: DENSE_CHANGED_FILES,
 			chatrooms: DENSE_TELEMETRY.chatrooms,
 			hasInspectorActivity: true,
@@ -660,7 +657,6 @@ function buildScenario(preset: StudioPreset): PresetScenario {
 		siblingAgents: [sibling],
 		providers: CUSTOM_GATEWAY_PROVIDERS,
 		telemetry: MESSY_TELEMETRY,
-		changedFiles: { count: CARREL_CHANGED_FILES.length },
 		changedFileItems: CARREL_CHANGED_FILES,
 		chatrooms: MESSY_TELEMETRY.chatrooms,
 		hasInspectorActivity: false,
@@ -1174,7 +1170,6 @@ export function DesignPlayground() {
 								clientRole="admin"
 								providers={effectiveProviders}
 								filePaths={CARREL_CHANGED_FILES.map((item) => item.path)}
-								{...(scenario.changedFiles ? { changedFiles: scenario.changedFiles } : {})}
 								{...(scenario.changedFileItems ? { changedFileItems: scenario.changedFileItems } : {})}
 								onSelectChangedFile={noop}
 								highlightsOpen={highlightsOpen}
@@ -1183,7 +1178,6 @@ export function DesignPlayground() {
 									setHighlightsOpen(false);
 									if (studioState === "inspector") setStudioState("idle");
 								}}
-								onReviewChanges={openInspector}
 								onConnectProvider={noop}
 								onAttach={noop}
 								onDetach={noop}

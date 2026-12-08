@@ -195,8 +195,8 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		]);
 	});
 
-	it("renders live Subagents, Herder progress, and Processes inside docked Inspector rail and avoids duplicating Changes bar", () => {
-		const changesProps = { changedFiles: { count: 1, added: 10, removed: 2 }, changedFileItems: [{ path: "src/app.ts", insertions: 10, deletions: 2 }], onReviewChanges: () => {} };
+	it("renders live Subagents, Herder progress, and Processes inside docked Inspector rail and keeps Changes single-homed without a composer diff bar", () => {
+		const changesProps = { changedFileItems: [{ path: "src/app.ts", insertions: 10, deletions: 2 }] };
 		const { rerender } = render(threadView(
 			{ runState: "running" },
 			{
@@ -213,10 +213,12 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		for (const text of ["Orchestration", "Running tests", "running", "Processes", "run-7", "2/5", "pnpm test"]) expect(card.textContent).toContain(text);
 		expect(card.querySelector('[data-highlights-file="src/app.ts"]')).not.toBeNull();
 		expect(document.querySelector("[data-composer-review-changes]")).toBeNull();
+		expect(document.querySelector("[data-composer-diff-bar]")).toBeNull();
 
 		rerender(threadView({ runState: "running" }, {}, { ...changesProps, highlightsOpen: false }));
 		expect(document.querySelector("[data-floating-highlights]")).toBeNull();
-		expect(document.querySelector("[data-composer-review-changes]")).not.toBeNull();
+		expect(document.querySelector("[data-composer-review-changes]")).toBeNull();
+		expect(document.querySelector("[data-composer-diff-bar]")).toBeNull();
 	});
 
 	it("supports agent.command types via composer and session controls", async () => {

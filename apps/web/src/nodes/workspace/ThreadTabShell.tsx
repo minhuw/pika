@@ -16,7 +16,7 @@ import type { NodeFiles } from "../files";
 import type { AgentMutationMeta } from "../optimistic-ledger";
 import { AgentStreamTargetProvider, useAgentStreamSource, type AgentStreamSource } from "./AgentStreamContext";
 import { AgentDescendantOverlay, AgentHighlightsCard, AgentThreadTranscriptBody, buildAgentLiveComposerProps } from "./AgentThreadView";
-import { ComposerDock, type ComposerDockProps, type ComposerSubmitPayload, type HarnessChangedFileSummary, type HarnessSlashCommand } from "./ComposerDock";
+import { ComposerAlertBanner, ComposerDock, type ComposerDockProps, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
 import { DraftFolderPickerModal, DraftTargetHeader, useDraftTargetController, type DraftThreadSubmitParams } from "./DraftThreadView";
 import type { FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
 import { isThinkingLevel, type HarnessModelProvider } from "./modelPreferences";
@@ -49,13 +49,11 @@ export interface ThreadTabShellProps {
 	onSubmitDraft?: (params: DraftThreadSubmitParams) => Promise<void>;
 	agent?: AgentInfo;
 	thread?: AgentThreadState;
-	changedFiles?: HarnessChangedFileSummary;
 	changedFileItems?: readonly FloatingHighlightsChangedFile[];
 	onSelectChangedFile?: (path: string) => void;
 	highlightsOpen?: boolean;
 	onOpenHighlights?: () => void;
 	onCloseHighlights?: () => void;
-	onReviewChanges?: () => void;
 	onConnectProvider?: (providerId?: string) => void;
 	onAttach?: (agentId: string) => void;
 	onDetach?: (agentId: string) => void;
@@ -107,10 +105,8 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		onSubmitDraft,
 		agent,
 		thread,
-		changedFiles,
 		changedFileItems,
 		onSelectChangedFile,
-		onReviewChanges,
 		onConnectProvider,
 		onAttach = NOOP_ATTACH,
 		onDetach = NOOP_ATTACH,
@@ -363,10 +359,12 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 							data-thread-composer-slot={isDraft ? "draft" : "agent"}
 						>
 							{!isDraft && ctrl.commandError && (
-								<div className={cx("mx-auto mb-1.5 w-full px-1", !compact && "max-w-[780px]")}>
-									<p role="alert" className="text-[12px] text-red" data-agent-command-error="">
-										{ctrl.commandError}
-									</p>
+								<div className={cx("mx-auto mb-2 w-full", !compact && "max-w-[780px]")}>
+									<ComposerAlertBanner
+										message={ctrl.commandError}
+										onDismiss={() => ctrl.setCommandError(undefined)}
+										dataAttr={{ "data-agent-command-error": "" }}
+									/>
 								</div>
 							)}
 							<ComposerDock
@@ -392,7 +390,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 								onThinkingChange={isDraft ? draftController.handleThinkingChange : ctrl.handleSelectThinking}
 								{...(isDraft
 									? { selfdrive: draftController.selfdrive, onToggleSelfdrive: draftController.setSelfdrive }
-									: buildAgentLiveComposerProps({ agent, thread, ctrl, changedFiles, onReviewChanges, onPrewarm, compact }))}
+									: buildAgentLiveComposerProps({ agent, thread, ctrl, onPrewarm, compact }))}
 								{...(surfaceChips ? { surfaceChips } : {})}
 								{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
 								filePaths={isDraft ? draftController.resolvedFilePaths : ctrl.resolvedAgentFilePaths}
@@ -404,6 +402,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 								disabled={!connected}
 								autoFocus={isDraft && !compact}
 								error={isDraft ? draftController.error : undefined}
+								{...(isDraft ? { onDismissError: () => draftController.setError(undefined) } : {})}
 								placeholder={isDraft ? (compact ? "Ask anything…" : "Ask anything, @ to mention files, / for commands…") : undefined}
 								onSubmit={handleSubmit}
 								modelPreferences={isDraft ? draftController.prefs : ctrl.modelPrefs}

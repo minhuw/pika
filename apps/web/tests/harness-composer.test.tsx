@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { ComposerDock, detectAutocompleteTrigger, type HarnessChangedFileSummary, type HarnessSlashCommand } from "../src/nodes/workspace/ComposerDock";
+import { ComposerDock, detectAutocompleteTrigger, type HarnessSlashCommand } from "../src/nodes/workspace/ComposerDock";
 import { ModeStatusPill } from "../src/nodes/workspace/ModeStatusPill";
 import { ModelPickerPopover } from "../src/nodes/workspace/ModelPickerPopover";
 import {
@@ -330,19 +330,27 @@ describe("ComposerDock", () => {
 		expect(q("[data-composer-autocomplete]")).toBeNull();
 	});
 
-	it("renders ChangesReviewBar, ContextUsageMeter, Send/Stop/Steer transitions, and keyboard shortcuts", async () => {
-		const [onSubmit, onAbort, onReviewChanges, onCompact, onThinkingChange] = [vi.fn(async () => {}), vi.fn(), vi.fn(), vi.fn(), vi.fn()];
-		const changedFiles: HarnessChangedFileSummary = { count: 4, added: 120, removed: 18 };
+	it("renders dismissible error banner, ContextUsageMeter, Send/Stop/Steer transitions, and keyboard shortcuts", async () => {
+		const [onSubmit, onAbort, onDismissError, onCompact, onThinkingChange] = [vi.fn(async () => {}), vi.fn(), vi.fn(), vi.fn(), vi.fn()];
 		const baseProps = { providers: SAMPLE_PROVIDERS, provider: "anthropic", modelId: "claude-sonnet-4-5", thinking: "medium" as const, onSelectModel: () => {}, onThinkingChange, onSubmit, onAbort };
 
 		const { rerender } = render(
-			<ComposerDock {...baseProps} contextUsage={{ tokens: 84_000, contextWindow: 200_000, percent: 42 }} onCompact={onCompact} changedFiles={changedFiles} onReviewChanges={onReviewChanges} running={false} />,
+			<ComposerDock
+				{...baseProps}
+				contextUsage={{ tokens: 84_000, contextWindow: 200_000, percent: 42 }}
+				onCompact={onCompact}
+				error="Nothing to compact (session too small)"
+				onDismissError={onDismissError}
+				running={false}
+			/>,
 		);
 
-		const diffBar = q("[data-composer-diff-bar]")!;
-		for (const s of ["4 files changed", "+120", "-18"]) expect(diffBar.textContent).toContain(s);
-		fireEvent.click(q("[data-composer-review-changes]")!);
-		expect(onReviewChanges).toHaveBeenCalledTimes(1);
+		expect(q("[data-composer-diff-bar]")).toBeNull();
+		const alert = q("[data-composer-error]")!;
+		expect(alert.getAttribute("role")).toBe("alert");
+		expect(alert.textContent).toContain("Nothing to compact (session too small)");
+		fireEvent.click(q("[data-dismiss-alert]", alert)!);
+		expect(onDismissError).toHaveBeenCalledTimes(1);
 
 		const meter = q<HTMLButtonElement>("[data-context-usage-meter]")!;
 		expect(meter.textContent).toContain("42%");

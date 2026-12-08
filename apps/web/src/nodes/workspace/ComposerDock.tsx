@@ -74,12 +74,6 @@ export interface HarnessSlashCommand {
 	source?: "builtin" | "extension" | "prompt" | "skill";
 }
 
-export interface HarnessChangedFileSummary {
-	count: number;
-	added?: number;
-	removed?: number;
-}
-
 export type ComposerDeliveryMode = "steer" | "follow_up";
 
 export interface ComposerSubmitPayload {
@@ -204,41 +198,38 @@ function LiveCompactContextUsageMeter(props: {
 	return <ContextUsageMeter usage={usage} onCompact={props.onCompact} compacting={props.compacting} disabled={props.disabled} />;
 }
 
-/** Quiet docked diff review strip rendered directly above the composer when workspace files have changed. */
-export function ChangesReviewBar({
-	changedFiles,
-	onReviewChanges,
-	disabled = false,
+/** Restrained Graphite Flat Compact inline alert banner shown directly above a composer. */
+export function ComposerAlertBanner({
+	message,
+	onDismiss,
+	className,
+	dataAttr,
 }: {
-	changedFiles: HarnessChangedFileSummary;
-	onReviewChanges?: () => void;
-	disabled?: boolean;
+	message: string;
+	onDismiss?: () => void;
+	className?: string;
+	dataAttr?: Record<string, string>;
 }) {
-	if (changedFiles.count <= 0) return null;
-	const hasLineStats = changedFiles.added !== undefined || changedFiles.removed !== undefined;
 	return (
-		<div className="mx-1 mb-1.5 flex items-center justify-between gap-2 rounded-[8px] bg-soft px-3 py-1.5 text-[12px]" data-composer-diff-bar="">
-			<div className="flex min-w-0 items-center gap-2">
-				<Icon name="file" size={12} className="shrink-0 text-muted" />
-				<span className="truncate font-medium text-ink tnum">
-					{changedFiles.count} {changedFiles.count === 1 ? "file" : "files"} changed
-				</span>
-				{hasLineStats && (
-					<span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-subtle tnum" data-composer-diff-stats="">
-						{changedFiles.added !== undefined && <span style={{ color: "var(--color-green)" }}>+{changedFiles.added}</span>}
-						{changedFiles.removed !== undefined && <span style={{ color: "var(--color-red)" }}>-{changedFiles.removed}</span>}
-					</span>
-				)}
-			</div>
-			{onReviewChanges && (
+		<div
+			role="alert"
+			className={cx(
+				"flex items-start gap-2 rounded-[8px] border border-red/20 bg-red-soft px-3 py-2 text-[12px] leading-[1.45] text-red",
+				className,
+			)}
+			{...dataAttr}
+		>
+			<AlertCircle size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="mt-[2px] shrink-0 text-red-glyph" />
+			<span className="min-w-0 flex-1 break-words">{message}</span>
+			{onDismiss && (
 				<button
 					type="button"
-					disabled={disabled}
-					onClick={onReviewChanges}
-					className="inline-flex h-[24px] items-center rounded-[6px] px-2 text-[12px] font-medium ws-ghost disabled:opacity-45"
-					data-composer-review-changes=""
+					aria-label="Dismiss error"
+					onClick={onDismiss}
+					data-dismiss-alert=""
+					className="-mr-1 inline-flex size-5 shrink-0 items-center justify-center rounded-[4px] text-red/75 transition-colors duration-[120ms] hover:bg-red/10 hover:text-red focus-visible:outline-2 focus-visible:outline-accent"
 				>
-					Review
+					<X size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
 				</button>
 			)}
 		</div>
@@ -339,8 +330,6 @@ export interface ComposerDockProps {
 	onCompact?: () => void;
 	compacting?: boolean;
 	mutationMeta?: AgentMutationMeta;
-	changedFiles?: HarnessChangedFileSummary;
-	onReviewChanges?: () => void;
 	surfaceChips?: readonly SurfaceContextChip[];
 	onDismissSurfaceChip?: (id: string) => void;
 	filePaths?: readonly string[];
@@ -354,6 +343,7 @@ export interface ComposerDockProps {
 	placeholder?: string;
 	autoFocus?: boolean;
 	error?: string;
+	onDismissError?: () => void;
 	onSubmit: (payload: ComposerSubmitPayload) => void | Promise<void>;
 	onAbort?: () => void;
 	onPrewarm?: () => void;
@@ -396,8 +386,6 @@ export function ComposerDock({
 	onCompact,
 	compacting = false,
 	mutationMeta,
-	changedFiles,
-	onReviewChanges,
 	surfaceChips,
 	onDismissSurfaceChip,
 	filePaths = [],
@@ -411,6 +399,7 @@ export function ComposerDock({
 	placeholder,
 	autoFocus = false,
 	error,
+	onDismissError,
 	onSubmit,
 	onAbort,
 	onPrewarm,
@@ -837,13 +826,12 @@ export function ComposerDock({
 			data-composer-dock=""
 		>
 			{error && (
-				<p role="alert" className="mb-1.5 px-1 text-[12px] text-red" data-composer-error="">
-					{error}
-				</p>
-			)}
-
-			{changedFiles && changedFiles.count > 0 && (
-				<ChangesReviewBar changedFiles={changedFiles} onReviewChanges={onReviewChanges} disabled={disabled} />
+				<ComposerAlertBanner
+					message={error}
+					{...(onDismissError ? { onDismiss: onDismissError } : {})}
+					className="mb-2"
+					dataAttr={{ "data-composer-error": "" }}
+				/>
 			)}
 
 			<ModelPickerPopover
