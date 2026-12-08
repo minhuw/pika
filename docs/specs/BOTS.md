@@ -28,7 +28,7 @@ Pika models three top-level runtime kinds (`AGENT_KINDS = ["agent", "conversatio
 - It relied on a heuristic bash-string guard and a selfdrive-specific standing approval instead of structural runtime permission modes.
 - It could not receive external webhooks, survive host reassignment, or surface a cross-machine `Needs you` inbox.
 
-`packages/agent-modules/selfdrive/` is retired and replaced by `packages/agent-modules/bot/` + `AGENT_BOT_MODULES`. Per [`COMPATIBILITY.md`](../../COMPATIBILITY.md), `agent.spawn` keeps `@deprecated selfdrive?: boolean` (and `AgentCommand.orchestration` keeps `set_selfdrive`) for **N/N-1 wire tolerance**; newer daemons accept and ignore `selfdrive: true` without disconnecting older clients.
+`packages/agent-modules/selfdrive/` is retired and replaced by `packages/agent-modules/bot/` + `AGENT_BOT_MODULES`. As part of the `v0.3.0` clean-slate cutover (`COMPATIBILITY.md`), the retired `agent.spawn.selfdrive` field and `set_selfdrive` orchestration command were removed from the wire contract and daemon.
 
 ---
 
@@ -76,7 +76,7 @@ When a node syncs bots assigned to its `node_id` (`GET /api/node-sync/v1/bots`),
 
 ```text
 $PIKA_NODE_HOME/bots/<botId>/
-  bot.json           # Synced BotRecord snapshot + revision + hostGeneration (unknown fields preserved round-trip)
+  bot.json           # Versioned (version: 1 via versioned-json.ts) synced BotRecord snapshot + revision + hostGeneration (unknown fields preserved round-trip; refuses overwrite on unknown future version)
   SOUL.md            # Materialized soulMd (<= 256 KiB)
   MEMORY.md          # Materialized memoryMd (<= 256 KiB)
   prev_memory.md     # Local single-step undo snapshot (when available)

@@ -8,7 +8,7 @@ Start with the defaults, then configure the services and workflows you need. Eac
 | Response language | No configured default. | Use `/language English` for this session or `/language default English` for new sessions. |
 | Spokesman model | Off until configured (`auto` mode by default). | Use `/spokesman <model>` for this session or `/spokesman default <model>` for new sessions. |
 | Magpie models | Discovers a gateway at `http://127.0.0.1:3425` by default; needs a running gateway. | Run `/login magpie`, then `/model`. |
-| pika uploads, relay, and recall | Inactive until configured. | Run `/pika login` and pair with a server you control. |
+| pika uploads, relay, and recall | Inactive until a node is enrolled. | Enroll the machine with `pika-node join <url>` (from Settings → Nodes); set `PIKA_DISABLED=1` to disable uploads. |
 | Subagents scripted workflows | Disabled; package agent/workflow discovery is also off. | Explicitly set `workflowsEnabled: true` in `subagents.json`, then reload with no agents running. |
 | Optional runtime modules (`council`) | Disabled by default so ordinary sessions stay lean. | Add `"optionalModules": ["council"]` to `$PIKA_NODE_HOME/config.json` (or set `PIKA_OPTIONAL_MODULES=council`). |
 | Goal work | Installation starts no active goals. | Start `/goal <objective>` explicitly with an optional `--budget`. |
@@ -39,16 +39,15 @@ Start Magpie separately, then configure its URL and key through Pi:
 
 ## Session storage
 
-Run your [pika server](../crates/pika-server/README.md), then connect from each machine:
+Run your [pika server](../crates/pika-server/README.md), then enroll each machine through `pika-node`:
 
-```text
-/pika login
-/pika
+```bash
+pika-node join https://homelab.example/pika
 ```
 
-Login validates the connection and writes `<agentDir>/pika.json`, normally `~/.pi/agent/pika.json`. Include the server's base path in its URL, such as `https://homelab.example/pika`. Pairing approval happens on the server's Devices page. Uploads include file contents and command output; use a server you control.
+Generate a Join Ticket in the web UI under **Settings → Nodes** (or run `pika node create <name>` on the server and pipe the `pkn_` credential to `pika-node server <url>`). `pika-node` stores the connection in `$PIKA_NODE_HOME/config.json` and injects host configuration into managed `agent-host` workers automatically (`Symbol.for("pi-pika.host-config")`). Uploads include file contents and command output; use a server you control.
 
-The [pika module reference](../packages/agent-modules/pika/README.md#configuration) documents exclusions and environment overrides. In particular, `PIKA_URL` and `PIKA_TOKEN` override the saved login, and `PIKA_DISABLED=1` keeps uploads off. Relay and recall use the same connection.
+Use `/pika` (or `/pika status`) inside a session to inspect upload status, `/pika project` to configure repository project identity, and `PIKA_DISABLED=1` to disable uploads. See the [pika module reference](../packages/agent-modules/pika/README.md#configuration) for exclude patterns, memory dream settings, and relay side-answer settings. Relay and recall share the same node connection.
 
 ## Delegation settings
 

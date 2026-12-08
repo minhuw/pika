@@ -75,7 +75,7 @@ const commandEntries: [string, string, string][] = [
 	["fff-health", "fff", "Inspect FFF sidecar, index, and database health."],
 	["fff-rescan", "fff", "Trigger a fresh FFF file scan for the current workspace."],
 	["fff-mode", "fff", "Show or switch the FFF tool and autocomplete mode."],
-	["pika", "pika", "Log in, log out, or inspect upload status."],
+	["pika", "pika", "Inspect upload status or configure repository project identity."],
 	["relay", "pika", "Check relay status, send messages, join or leave rooms, or toggle relay for this session."],
 	["memory", "pika", "Check memory dream status, start or stop a dream, or view the memory log."],
 	["magpie-refresh", "magpie-provider", "Refresh the gateway's model catalog."],

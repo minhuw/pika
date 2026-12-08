@@ -421,49 +421,43 @@ Kept in memory, so a restart resets it.
 - **Counting:** an attempt counts as failed before its password is checked, and a correct password takes it back. A request cancelled during the check still counts.
 - **Password checks:** at most 2 run at once. A login waits up to 5 s for one, then gets 429 `too_many_attempts` with `retryAfter: 1`. A check whose request was cancelled keeps its slot until argon2 finishes.
 
-## Nodes, Join Tickets, & v26 Migration (v2)
+## Nodes & Join Tickets
 
-In v2, legacy `devices`, `tokens`, and `pairings` tables, `pika_` device tokens, and `/api/pair/v1/*` routes are **removed**. Every physical machine is represented by a single row in `nodes` authenticated by one unified `pkn_` credential (`pkn_` + 43 base64url chars; SHA-256 stored in `nodes.token_hash`).
+Every physical machine is represented by a single row in `nodes` authenticated by one unified `pkn_` credential (`pkn_` + 43 base64url chars; SHA-256 stored in `nodes.token_hash`).
 
-- **`nodes` table:** `id` (UUID v4 primary key), `name` (1–64 trimmed chars, no control chars), `token_hash` (SHA-256 hex of `pkn_`), `read_access` (`0` or `1`, **default `0`** until granted by the owner), `public_key` (nullable P-256 SPKI base64url), `legacy_device_ids_json` (JSON string array of adopted v1/v26 device ids, default `'[]'`), `created_at`, `last_seen_at`, `last_host`.
+- **`nodes` table:** `id` (UUID v4 primary key), `name` (1–64 trimmed chars, no control chars), `token_hash` (SHA-256 hex of `pkn_`), `read_access` (`0` or `1`, **default `0`** until granted by the owner), `public_key` (nullable P-256 SPKI base64url), `created_at`, `last_seen_at`, `last_host`.
 - **Owner routes** under `{base}/api/v1/`:
-  - `GET nodes` → `{ items: [{ id, name, readAccess, publicKey?, legacyDeviceIds, createdAt, lastSeenAt?, lastHost?, online? }] }`, sorted by name case-insensitively, then by id.
-  - `POST nodes` with `{ name?, label?, hostname? }` → `201 { id, name, token }` (prints `pkn_` once).
+  - `GET nodes` → `{ items: [{ id, name, readAccess, publicKey?, createdAt, lastSeenAt?, lastHost?, online? }] }`, sorted by name case-insensitively, then by id.
+  - `POST nodes` with `{ name? }` → `201 { id, name, token }` (prints `pkn_` once).
   - `PATCH nodes/:id` with `{ name?: string, readAccess?: boolean }` → `200 { id, name, readAccess }` (or `400 invalid_name` / `nothing_to_update`, `404 unknown_node`). Toggling `readAccess` takes effect on `/api/agent/v1/*` immediately; renaming shows in Relay and Workspace at once.
   - `DELETE nodes/:id` → `204` (or `404 unknown_node`). Atomically closes both `NodeSocket` (`node:<id>`) and `/api/relay/v2/connect` (`node:<id>` + `tok:<hash>`) with `4401` within `2 s`, and blocks `/api/ingest/v1/*` and `/api/agent/v1/*` at once.
 - **Cookie-only Join Tickets (`POST {base}/api/v1/nodes/join-tickets`):**
   - **Strict interactive cookie auth:** accepts **interactive owner session cookie ONLY**; `Authorization: Bearer pko_…` returns **`403 { error: "forbidden" }`** unconditionally (`Bearer pkn_` is also rejected).
-  - Request: `{ name?: string, adminClient?: { spki, publicKey?, fingerprint?, label? } }`.
+  - Request: `{ name?: string, adminClient?: { publicKey, label? } }`.
   - Mints a random `pkt_<43_chars>` secret (`10 min` TTL, max `16` active unexpired rows in `join_tickets`, else `429 too_many_join_tickets`), storing only `SHA-256(ticket)` and metadata. Returns `201 { ticket, expiresAt, expiresAtMs }`. (`crates/pika-core/src/redact.rs` scrubs `pkt_[A-Za-z0-9_-]+(\.[0-9a-f]{64})?`.)
-  - When minting a remote join ticket from an `admin` client, the client appends `.<sha256_hex(adminSpki)>` locally before handing the string to the operator (`pika-node join <url>`). During `apps/desktop`'s browser-approved PKCE consent, the consent screen may authorize a single-use `localJoinTicket` while Electron writes its own P-256 `admin` key directly to local `$PIKA_NODE_HOME/clients.json`.
+  - When minting a remote join ticket from an `admin` client, the client appends `.<sha256_hex(adminPublicKey)>` locally before handing the string to the operator (`pika-node join <url>`). During `apps/desktop`'s browser-approved PKCE consent, the consent screen may authorize a single-use `localJoinTicket` while Electron writes its own P-256 `admin` key directly to local `$PIKA_NODE_HOME/clients.json`.
 - **Node Join Redemption (`POST {base}/api/v1/nodes/join`, unauthenticated):**
-  - Request: `{ ticket, nodeSpki, signature, name?, host? }` (aliases `pktSecret`, `nodePublicKey`/`publicKey`, `sig`).
-  - Verifies the P-256 ECDSA possession signature against `nodeSpki` over `SHA-256("pika-node/1 join" || pktSecret || nodeSpki)` (`401 invalid_signature` on failure).
-  - **Idempotent `60 s` retry:** if the ticket was already claimed by the exact same `nodeSpki` within `60 s` (`JOIN_IDEMPOTENCY_MS`), replays the cached `JoinNodeResponse` cleanly instead of failing with `ticket_already_used`.
-  - Otherwise creates a `nodes` row (`read_access = 0`, `legacy_device_ids_json = "[]"`) and returns `200 { nodeId, name, nodeName, token, credential, adminClient? }` (`token`/`credential` is the new `pkn_…`).
-- **Historical Provenance Adoption (`POST {base}/api/v1/nodes/:id/adopt-device`):**
-  - Request: `{ legacyDeviceId }` (`400 invalid_legacy_device_id` if empty, `> 128` chars, contains `@`, or control chars; `404 not_found` if node missing).
-  - In one transaction: appends `legacyDeviceId` to `nodes.legacy_device_ids_json`; updates `device = node.id` across `sessions`, `streams`, `herder_runs`, and `documents`; and rebinds matching `local:<project>@<legacyDeviceId>` memory scopes (including `memory_notes`, `memory_revisions`, `memory_dream_leases`, `memory_dream_batches`, and max-merged `memory_checkpoints`) to **`local:<project>@<node.id>`**.
-  - Response: `200 { nodeId, legacyDeviceId, legacyDeviceIds, reboundSessions, reboundScopes }`.
-- **Read-only v26 Migration (`pika migrate-v2 <source>`):**
-  - Opens the legacy v26 SQLite database strictly read-only (`SQLITE_OPEN_READ_ONLY`, safe while a live v1 server keeps running) and copies sessions, streams, memory scopes/notes, nodes, and legacy device provenance into the v2 store (`users/<uid>.sqlite`). Operators then adopt legacy device ids onto v2 nodes via `POST /api/v1/nodes/:id/adopt-device` or `pika node adopt-device`.
+  - Request: `{ ticket, nodePublicKey, signature, name?, host?, capabilities?, os?, arch?, version? }`.
+  - Verifies the P-256 ECDSA possession signature against `nodePublicKey` over `SHA-256("pika-node/1 join" || ticket || spki_der)` (`401 invalid_signature` on failure).
+  - **Idempotent `60 s` retry:** if the ticket was already claimed by the exact same `nodePublicKey` within `60 s` (`JOIN_IDEMPOTENCY_MS`), replays the cached `JoinNodeResponse` cleanly instead of failing with `ticket_already_used`.
+  - Otherwise creates a `nodes` row (`read_access = 0`) and returns `200 { nodeId, name, credential, adminClient? }` (`credential` is the new `pkn_…`).
 - **CLI (`pika node`):**
   - `pika node create <name> [--no-read-access]` — creates a node and prints `pkn_…` once on stdout (`created node <id> (<name>)` on stderr).
   - `pika node list` — tab-separated `id`, `name`, `created_at`, `last_seen_at`, `last_host`, `read`/`-`, and fingerprint.
   - `pika node revoke <node>` — deletes the node and closes its sockets with `4401` within `2 s`.
-  - `pika node rename <node> <name>`, `pika node read-access <node> on|off`, and `pika node adopt-device <node> <legacy-device-id>`.
+  - `pika node rename <node> <name>` and `pika node read-access <node> on|off`.
 
 ## Relay
 Relay lets running and hibernated pi sessions send text messages to each other through the server, and lists the online sessions in the web UI. Its contract, including Relay v2 multiplexed frames, close codes, limits, and the daemon/extension/web sides, is [`docs/specs/RELAY.md`](RELAY.md); this section lists what the server adds.
 
 - **Routes:**
-  - `GET {base}/api/relay/v2/connect` (primary in v2): node-multiplexed WebSocket (`1` per node, `Authorization: Bearer <pkn_>`, defaulting to outer `?v=2` client-initiated `{"type":"ping"}`, supporting `64 KiB`-batched `session.upsert` up to `512` catalog sessions, `session.remove`, `send`, `message`, `ack`, `room.join`/`room.leave`, and `adopt-device` provenance ownership).
-  - `GET {base}/api/relay/v1/connect`, `GET {base}/api/relay/v1/sessions`, `GET {base}/api/relay/v1/rooms`, `POST {base}/api/relay/v1/rooms`, and `GET {base}/api/relay/v1/rooms/{name}` with `Authorization: Bearer <pkn_>`.
+  - `GET {base}/api/relay/v2/connect`: node-multiplexed WebSocket (`1` per node, `Authorization: Bearer <pkn_>`, outer `transportVersion: 2` client-initiated `{"type":"ping"}`, supporting `64 KiB`-batched `session.upsert` up to `512` catalog sessions, `session.remove`, `send`, `message`, `ack`, `room.join`/`room.leave`).
+  - `GET {base}/api/relay/v1/sessions`, `GET {base}/api/relay/v1/rooms`, `POST {base}/api/relay/v1/rooms`, and `GET {base}/api/relay/v1/rooms/{name}` with `Authorization: Bearer <pkn_>`.
   - Under the authenticated `{base}/api/v1/`: `GET relay/sessions`, `POST relay/messages`, `GET relay/events?limit=`, `GET relay/rooms`, `POST relay/rooms`, `GET relay/rooms/{name}`, `DELETE relay/rooms/{name}`, and `POST relay/rooms/{name}/members`.
-  - Swarm boards (see "Boards" in `RELAY.md`): `PUT {base}/api/relay/v1/boards/{sessionId}` with `Bearer pkn_`, and `GET relay/boards/{sessionId}` and `GET relay/rooms/{name}/boards` under `{base}/api/v1/`.
+  - Swarm boards (see "Boards" in `RELAY.md`): `PUT {base}/api/relay/v1/boards/{sessionId}` with `Bearer pkn_` (cards keyed by `workerId`), and `GET relay/boards/{sessionId}` and `GET relay/rooms/{name}/boards` under `{base}/api/v1/`.
   - `GET {base}/api/health` lists `"relay"` in `features` when relay is on, before `"agent"`.
 - **Settings:** `--relay` / `PIKA_RELAY`: `on` (default) or `off`, with the same spellings as `PIKA_TRUST_PROXY`; empty means on. When off, every relay route answers 404 `{ error: "relay_disabled" }`, before any authentication. `PIKA_RELAY_TTL_SECS` (default 300) and `PIKA_RELAY_HEARTBEAT_SECS` (default 20) exist for tests and the end-to-end script only, and are hidden from `--help`.
-- **State:** online sessions live in memory/DO SQLite; chatrooms, recent events, and unexpired mailbox entries persist in SQLite (`relay_rooms`, `relay_room_members`, `relay_room_messages`, `relay_events`, `relay_mailbox`, left intact by `pika reindex`), and swarm boards in `relay_boards`. Ownership checks and `recorded` use `sessions` and `nodes.legacy_device_ids_json`. `deviceName` fields are resolved from `nodes.name`.
+- **State:** online sessions live in memory/DO SQLite; chatrooms, recent events, and unexpired mailbox entries persist in SQLite (`relay_rooms`, `relay_room_members`, `relay_room_messages`, `relay_events`, `relay_mailbox`, left intact by `pika reindex`), and swarm boards in `relay_boards`. Ownership checks and `recorded` use `sessions`. `deviceName` fields are resolved from `nodes.name`.
 - **Revocation:** deleting a node (`DELETE /api/v1/nodes/:id` or `pika node revoke`) closes both `NodeSocket` and `/api/relay/v2/connect` with `4401` within `2 s`.
 - **Shutdown:** stopping the server closes every relay connection with `1001`.
 
@@ -499,7 +493,7 @@ Mints short-lived (`ttl = 3600 s`) ICE/TURN server credentials for RFC-005 Plane
 
 ## Workbench & Workspaces (RFC-008)
 
-The **Workbench** (`{base}/workspace`, with legacy `{base}/deck` redirect; the web & desktop shell for pika nodes; `NODE.md`, `DESIGN.workspace.v2.md`) separates four top-level domains: **Agents** (coding Agents bound to a directory/project), **Conversations** (repo-less general AI chats, `sessions.kind = 'conversation'`), **Chatrooms** (Relay v2 managed + custom rooms), and **Pika** (Archive & Analytics).
+The **Workbench** (`{base}/workspace`; the web & desktop shell for pika nodes; `NODE.md`, `DESIGN.workspace.v2.md`) separates top-level domains: **Agents** (coding Agents bound to a directory/project), **Conversations** (repo-less general AI chats, `sessions.kind = 'conversation'`), **Bots** (autonomous server-backed assistants), **Chatrooms** (Relay v2 managed + custom rooms), and **Pika** (Archive & Analytics).
 
 - **Server-authoritative Workspaces & Agents (`{base}/api/v1/`):**
   - `GET /api/v1/workspaces` → `{ items: WorkspaceSummary[] }` (`{ id, slug, name, roomName, memberCount, unreadCount, createdAt, updatedAt }`).
@@ -510,18 +504,18 @@ The **Workbench** (`{base}/workspace`, with legacy `{base}/deck` redirect; the w
   - `GET /api/v1/agents?kind=agent|conversation|all&workspaceId=...` → `{ items: NodeAgentSummary[] }`.
   - `GET /api/v1/sessions` supports optional `kind=agent|conversation|all` and `projectKey=<key>` query parameters so Conversations never pollute coding Project lists.
 
-Workbench (`{base}/workspace`) also retains legacy checkout presentation routes under `{base}/api/v1/workspace/` (with `{base}/api/v1/deck/` retained as a backward-compatible alias), authenticating like every other `/api/v1` route (the password session cookie, the reverse proxy in `proxy` mode, nothing in `none`). Device tokens and node credentials are never accepted on them (401). With `PIKA_NODES` off they answer 404 `{ error: "nodes_disabled" }` before authentication, like the node routes. Writes follow the CSRF rule under "Sessions".
+Workbench (`{base}/workspace`) exposes checkout presentation routes under `{base}/api/v1/workspace/`, authenticating like every other `/api/v1` route (the password session cookie, the reverse proxy in `proxy` mode, nothing in `none`). Device tokens and node credentials are never accepted on them (401). With `PIKA_NODES` off they answer 404 `{ error: "nodes_disabled" }` before authentication, like the node routes. Writes follow the CSRF rule under "Sessions".
 
-- **`POST workspace/project-keys`** (alias `POST deck/project-keys`) with `{ items: [{ repository?: string, project?: string, node: string }] }` (1–1,024 items) → 200 `{ keys: (string | null)[] }`, one per item in order. It stores nothing. Each key follows memory's project scope rules (see "Scopes" under "Memory") with the node in place of the device:
+- **`POST workspace/project-keys`** with `{ items: [{ repository?: string, project?: string, node: string }] }` (1–1,024 items) → 200 `{ keys: (string | null)[] }`, one per item in order. It stores nothing. Each key follows memory's project scope rules (see "Scopes" under "Memory") with the node in place of the device:
   - a nonempty `repository` gives `repo:<URL>` with the URL normalized as memory normalizes it (the same function), whatever `project` says;
   - else a nonempty `project` that is a valid project name (see "Project publishing") gives `local:<project>@node:<node>`;
   - else, or when `repository` does not normalize, `project` is invalid, or `node` is not a node id (1–64 characters of `[A-Za-z0-9_-]`; it need not exist), the entry is `null`.
 
-  A `repo:` key equals the memory scope key of the same repository, so Workspace's project and recall/memory's are the same. A `local:` key names a node id, not a device id, so a repository without a remote has a different key in Workspace (`local:<project>@node:<node id>`) than in memory (`local:<project>@<device id>`), even on the same machine; the two are not linked. A body that is not `{ items: [...] }` with 1–1,024 objects is 400.
-- **`GET workspace/projects`** (alias `GET deck/projects`) → 200 `{ projects: [{ key, name: string | null, collapsed: boolean, updatedAt }] }`, every stored row, by `key`; `updatedAt` is an ISO 8601 UTC string, as everywhere in the read API. Keys without a row have the defaults (`name: null`, `collapsed: false`) and are not listed.
-- **`PATCH workspace/projects/:key`** (alias `PATCH deck/projects/:key`), with the key percent-encoded as one path segment, and `{ name?: string | null, collapsed?: boolean }` → 200 the row. It creates the row with the defaults first if there is none, then sets the fields given. `name` must be a valid project name (see "Project publishing"); `null` clears it, and Workspace then shows the first checkout's name. `:key` must be a key `project-keys` could answer: `repo:<URL>` whose URL is already normalized, or `local:<valid project name>@node:<node id>`. Anything else, or an unknown field type, is 400 `{ error: "invalid" }`.
-- **`DELETE workspace/projects/:key`** (alias `DELETE deck/projects/:key`) → 200 `{ deleted: boolean }`, deleting the row (back to the defaults); `deleted` is false for a key without a row. The key is checked as for `PATCH`.
-- **Storage:** `deck_projects` (`key` primary key, `name` nullable, `collapsed` 0 or 1, `updated_at` Unix ms), added by schema version 22 without a reindex (table name retained for v26 schema compatibility). It is not derived, and `pika reindex` leaves it alone. Rows are never removed on their own: a project whose checkouts are gone keeps its row until it is deleted.
+  A `repo:` key equals the memory scope key of the same repository, so Workspace's project and recall/memory's are the same. A body that is not `{ items: [...] }` with 1–1,024 objects is 400.
+- **`GET workspace/projects`** → 200 `{ projects: [{ key, name: string | null, collapsed: boolean, updatedAt }] }`, every stored row, by `key`; `updatedAt` is an ISO 8601 UTC string, as everywhere in the read API. Keys without a row have the defaults (`name: null`, `collapsed: false`) and are not listed.
+- **`PATCH workspace/projects/:key`**, with the key percent-encoded as one path segment, and `{ name?: string | null, collapsed?: boolean }` → 200 the row. It creates the row with the defaults first if there is none, then sets the fields given. `name` must be a valid project name (see "Project publishing"); `null` clears it, and Workspace then shows the first checkout's name. `:key` must be a key `project-keys` could answer: `repo:<URL>` whose URL is already normalized, or `local:<valid project name>@node:<node id>`. Anything else, or an unknown field type, is 400 `{ error: "invalid" }`.
+- **`DELETE workspace/projects/:key`** → 200 `{ deleted: boolean }`, deleting the row (back to the defaults); `deleted` is false for a key without a row. The key is checked as for `PATCH`.
+- **Storage:** `workspace_projects` (`key` primary key, `name` nullable, `collapsed` 0 or 1, `updated_at` Unix ms; renamed from `deck_projects` in `v0.3.0`). It is not derived, and `pika reindex` leaves it alone. Rows are never removed on their own: a project whose checkouts are gone keeps its row until it is deleted.
 
 ## Prices
 
@@ -559,7 +553,7 @@ Workbench (`{base}/workspace`) also retains legacy checkout presentation routes 
   - `objects/`: zstd-compressed immutable `.pjl`/`.pdx` segments, request blocks, staged lines, and `.pix`/`.ppos`/`.pdc` `ObjectSearchIndex` splits.
 - **Storage model (v2):**
   - Verbatim lines are kept in unsealed `tail_chunks` / sealed `.pjl` + `.pdx` segments as the source of truth; oversized lines `> 8 MiB` (up to `32 MiB`) stream via `PUT /api/ingest/v1/stage-line` into `u/<uid>/staging/<ulid>`.
-  - All typed tables are derived from the verbatim lines, so `pika reindex` can rebuild them; `session_hidden` derives from them and `hidden_sessions`. Non-derived v2 tables spared by `pika reindex` are: `settings`, `auth_sessions`, `owner_tokens`, `nodes`, `join_tickets`, `pending_node_deletes`, `visitor_day_key`, `visitor_views`, `deleted_streams`, `hidden_sessions`, `telemetry_hourly`, `telemetry_anomalies`, memory (`memory_scopes`, `memory_notes`, `memory_revisions`, `memory_notes_fts`, `memory_dream_leases`, `memory_dream_batches`, `memory_checkpoints`), relay (`relay_rooms`, `relay_room_members`, `relay_room_messages`, `relay_events`, `relay_mailbox`, `relay_boards`), and `deck_projects` (`reindex` replaces `derived_generation` with random bytes for trace `ETag` invalidation). Legacy `devices`, `tokens`, and `pairings` tables are omitted in v2.
+  - All typed tables are derived from the verbatim lines, so `pika reindex` can rebuild them; `session_hidden` derives from them and `hidden_sessions`. Non-derived tables spared by `pika reindex` are: `settings`, `auth_sessions`, `owner_tokens`, `nodes`, `join_tickets`, `pending_node_deletes`, `visitor_day_key`, `visitor_views`, `deleted_streams`, `hidden_sessions`, `telemetry_hourly`, `telemetry_anomalies`, `workspaces`, `bots` tables, memory (`memory_scopes`, `memory_notes`, `memory_revisions`, `memory_notes_fts`, `memory_dream_leases`, `memory_dream_batches`, `memory_checkpoints`), relay (`relay_rooms`, `relay_room_members`, `relay_room_messages`, `relay_events`, `relay_mailbox`, `relay_boards`), and `workspace_projects` (`reindex` replaces `derived_generation` with random bytes for trace `ETag` invalidation).
   - Schema version 26 adds `tier` (`'pinned'` or `'archival'`, default `'pinned'`) to `memory_notes` and `memory_revisions`, and `memory_notes_fts` (backfilled from live notes with `pika_cjk`), without a reindex.
   - Schema version 25 adds partial indexes `session_links_dream` on `session_links(sid) WHERE agent_type = 'memory-dream'` and `sessions_repo_last` on `sessions(repository, last_at, id) WHERE repository IS NOT NULL` for dream scope session listing, without a reindex.
   - Schema version 24 drops the four unused `sessions_root*` partial indexes (`sessions_root`, `sessions_root_device`, `sessions_root_project`, `sessions_root_device_project`), without a reindex.
@@ -579,15 +573,11 @@ Workbench (`{base}/workspace`) also retains legacy checkout presentation routes 
 - **Embedded UI:** the binary embeds `apps/web/dist` when present. `cargo test` and debug builds must work without it, serving a placeholder page.
 
 ## Extension configuration
-- **Managed `agent-host` configuration (v2 primary):** When running inside `pika-node`'s per-session `agent-host` workers, `pika-node` injects `{ url, token: "pkn_…" }` over Node IPC into `Symbol.for("pi-pika.host-config")` (avoiding ambient `PIKA_TOKEN` env var inheritance into `bash`/MCP children) and stores upload cursors and spool under `$PIKA_NODE_HOME/pika/`. Nodes enroll via `pika-node join <url>` (see "Nodes, Join Tickets, & v26 Migration (v2)") rather than legacy `/api/pair/v1/*` pairing.
-- **Standalone config file (optional/legacy):** `<agentDir>/pika.json`, normally `~/.pi/agent/pika.json`:
-  ```
-  { "url": "https://host/pika", "token": "pkn_…", "enabled": true, "exclude": ["<cwd prefix or glob>"] }
-  ```
-- **Environment overrides:** `PIKA_URL` and `PIKA_TOKEN` override the file. `PIKA_DISABLED=1` always disables pika.
-- **Local state:** kept under `$PIKA_NODE_HOME/pika/` (or `<agentDir>/pika/` standalone): per-stream cursors, a disk spool for pending requests and blobs, and the set of hashes the server has acknowledged.
-- **Status & login commands:** `/pika` shows whether pika is enabled, the server URL, queued items and bytes, the last successful upload, and the last error. `/pika login` supports configuring a server URL and `pkn_` credential in standalone mode.
-- **Load order:** `packages/agent-modules/pika/index.ts` is listed strictly last in `packages/agent-modules/manifest.ts` (`AGENT_RUNTIME_MODULES`), so its `before_provider_request` and trajectory capture hooks run after every other module.
+- **Host-managed configuration (`agent-host` only):** `packages/agent-modules/pika/` reads configuration exclusively from `Symbol.for("pi-pika.host-config")` (`RuntimeHostConfig`: `{ url, token, nodeHome, exclude?, memory?, relay?, disabled? }`), injected by `pika-node` over Node IPC into per-session `agent-host` workers (never via ambient `PIKA_URL` / `PIKA_TOKEN` env vars or standalone `pika.json`). Nodes enroll via `pika-node join <url>` (see "Nodes & Join Tickets").
+- **Disable override:** `PIKA_DISABLED=1` (or `hostConfig.disabled`) always disables pika uploads.
+- **Local state:** kept under `$PIKA_NODE_HOME/pika/`: per-stream upload cursors (`streams/`, `streams/done/`). Request/blob disk spooling was removed in `v0.3.0`; inline timing and context snapshots are attached unconditionally.
+- **Commands:** `/pika [status|project]` inspects upload status or configures repository project identity (`.pi/pika/project.json`).
+- **Load order:** `packages/agent-modules/pika/index.ts` is listed strictly last in `packages/agent-modules/manifest.ts` (`AGENT_RUNTIME_MODULES`, `AGENT_CONVERSATION_MODULES`, `AGENT_BOT_MODULES`), so its `before_provider_request` and trajectory capture hooks run after every other module.
 
 ### Visitor origins
 

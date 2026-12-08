@@ -16,111 +16,29 @@ pika does not collect transport request headers or read Pi's auth and settings f
 
 ## Install
 
-pika is included in this collection and listed last in `pi.extensions`, so its `before_provider_request` handler sees the payload after the other extensions have changed it. Capture starts only after configuration. Relay, recall, and memory are included; they need no separate installation or login.
+pika is included in `@pika/agent-modules` and listed strictly last in `packages/agent-modules/manifest.ts` (`AGENT_RUNTIME_MODULES`, `AGENT_CONVERSATION_MODULES`, `AGENT_BOT_MODULES`), so its `before_provider_request` handler sees the payload after every other module has changed it. Capture starts automatically once `pika-node` is enrolled against a pika server. Relay, recall, and memory are included; they share the same node connection.
 
-1. Run the server. See the [server README](../../../crates/pika-server/README.md) for building, Docker, and the reverse proxy.
-2. Install the collection on each machine: `pi install git:github.com/minhuw/pi-extensions` (see the [root README](../../../README.md)).
-3. In pi, run `/pika login`, enter the server URL, and approve the displayed code on the server's Devices page (see [Log in](#log-in)). The current session starts uploading immediately; run `/pika` to check its status. You can also create a token with `pika token create "<name>"` and write `~/.pi/agent/pika.json` by hand, as shown below.
-
-To load only pika, including relay, recall, and memory, select its extension in `~/.pi/agent/settings.json`. Set `skills` and `prompts` to empty lists because Pi loads every resource of a type whose filter is omitted.
-
-```json
-{
-  "packages": [
-    {
-      "source": "git:github.com/minhuw/pi-extensions",
-      "extensions": ["extensions/pika/index.ts"],
-      "skills": [], "prompts": []
-    }
-  ]
-}
-```
-
-For one invocation, `pi --extension /path/to/pi-extensions/extensions/pika/index.ts` also works. Load pika after any extension that rewrites provider payloads; otherwise the recorded payload is the one before that extension's changes.
+1. Run the server (`crates/pika-server` or `workers/pika-edge`). See the [server README](../../../crates/pika-server/README.md) for building, Docker, and reverse-proxy setup.
+2. Enroll the machine with `pika-node join <url>` (using a Join Ticket from **Settings → Nodes**, or `pika node create <name>` + `pika-node server <url>`).
+3. Inside any managed session, run `/pika` to check upload status or `/pika project` to configure repository project identity.
 
 ## Configuration
 
-### Log in
+### Host-managed configuration (`pika-node`)
 
-`/pika login [url]` configures pika from inside pi, in the TUI or an RPC client:
+`packages/agent-modules/pika/` is host-configured exclusively via `Symbol.for("pi-pika.host-config")` (`RuntimeHostConfig`), injected by `pika-node` over Node IPC into each `agent-host` worker from `$PIKA_NODE_HOME/config.json`. Standalone `pika.json`, `/pika login`, `/pika logout`, and `PIKA_URL` / `PIKA_TOKEN` overrides were removed in `v0.3.0`.
 
-1. It asks for the server URL, unless you pass it as the argument: `pika server URL: the address you open the pika web UI at, e.g. https://pika.example.com or http://192.168.1.10:7171`, including any base path (`https://homelab.example/pika`). The prompt shows the saved URL, and a blank answer keeps it. The URL must start with `http://` or `https://` and have no credentials, query, or fragment; trailing `/` are dropped. A blank answer with no saved URL, or an invalid URL, shows a warning saying what is wrong and asks again; Esc cancels. An invalid URL given as the argument ends the login with that message. A plain `http://` URL to another host works, but the token then travels unencrypted, and the success message says so.
-2. It asks how the machine should log in: **Pair with the pika web UI (recommended)** or **Paste a token**.
-3. It gets a token by [pairing](#pairing) or from the [token prompt](#pasting-a-token).
-4. It sends the server an empty batch with the token and saves nothing unless the server accepts it. If the server rejects the token, has no pika ingest API at the URL (404), answers with another status or a redirect, or cannot be reached within 5 s, pika says so and leaves `pika.json` as it was. Messages never contain the token.
-5. It saves `url` and `token` to `pika.json`, written atomically with mode `0600` (readable only by you), and keeps every other field. `"enabled": false` is removed, since logging in turns uploads on. If `pika.json` is a symbolic link, for example into a dotfiles repository, the link stays and the file it points to is replaced, also with mode `0600`; a link to a missing file is refused. If `pika.json` is not a JSON object, pika refuses to touch it until you fix or remove it.
-
-The login applies at once: the current session starts uploading from its first line, or the process moves to the new server if it was already uploading. Every successful login starts uploading anew, even with the same server and token, so it also resumes uploads a 401 stopped. Child sessions in the same process follow, including those still open from before a `/pika logout`, and other pi processes pick the login up at their next session start. Cancelling any prompt changes nothing. After every successful login, pairing or pasted token, pika [binds](#device-identity) this machine's device key to the token's device in the background.
-
-#### Pairing
-
-Pairing needs no copying of tokens: you approve the machine in the web UI, where you are already logged in, and the server hands pika a new device token.
-
-1. pika asks `Name for this machine in pika (any text up to 64 characters; blank uses <suggested>)`. The suggestion is the hostname without a trailing `.local`, cut to 64 characters (`pi` if that leaves nothing usable). A name is any text of 1 to 64 characters after trimming, without control characters; spaces, punctuation, and non-ASCII letters are fine, and names need not be unique. An invalid name shows a warning and asks again; Esc cancels. pika sends the name with this machine's [device key](#device-identity), and with the saved token when it belongs to the same server, so the server can recognize a machine it already knows.
-2. pika shows an 8-character code such as `K7QM-3XRP` and the page to approve it on, `<url>/devices?pair=<code>`. In the TUI, a panel shows both with the time left and "Esc cancels"; in an RPC client, a notification shows them and the command waits.
-3. Open the page, log in if asked, check that it shows the same code, and approve it on the Devices page. When the server recognizes the machine, by its saved token or its device key, approving continues that device by default: same id and history, the name you approve, and a new token that replaces its old one. You can add it as a new device instead, or continue another existing device. Denying ends the pairing.
-4. pika asks the server for the decision every 2 s, or as often as the server says. Once you approve, it validates and saves the token exactly like a pasted one, and the login applies at once: `Logged in to <url> as <name>; saved to <file>.`, followed by ` This continues the existing device.` when it does.
-
-Codes expire after 10 minutes, and pika stops waiting after 10 minutes. A denied, expired, or cancelled pairing (Esc in the TUI) changes nothing, nor does one the server no longer knows or one that cannot reach the server; pika says which happened. One login runs per pi process: a new `/pika login` or a `/pika logout` cancels a pairing that is still waiting and says so, and so does the end of the session that started it; approving its code afterwards saves nothing. Once the server has answered an approved pairing, it has created the device, or given an existing one a new token that replaced its old one, so when pika cannot keep the token (the token fails validation, for example because a proxy blocks `/api/ingest/`, or the login was cancelled as the approval arrived), the message names that device as `<name> (<id>)` to revoke on the Devices page, or, for a continued device, suggests running `/pika login` again. The token and the pairing's secret id never appear in a message. A server older than pika 0.2 has no pairing (it answers 404); pika says so and asks for a token instead, suggesting a name such a server accepts when the chosen one has other characters. A server older than 0.4 accepts only names of letters, digits, `.`, `_`, and `-`; when a server refuses a name pika considers valid, pika says so. Such a server does not recognize machines by their key or token, and its device ids are the names.
-
-#### Pasting a token
-
-pika asks for a token from `pika token create "<name>"` on the server. In the TUI, the input shows one `•` per character, never the token; typing, editing, and pasting work as usual. RPC clients show pika's prompt as a plain text input, which pika cannot mask. The token must be entered every time: pika never reuses the saved token or `PIKA_TOKEN`.
-
-#### Device identity
-
-On the server, a device has an id, which never changes, and a name, a label you choose when pairing and can change on the Devices page. Devices paired before pika 0.4 keep their old name as their id. pika shows the name the server approved.
-
-Each agent dir has a device key: `<agentDir>/pika/device-key.json`, `{ "v": 1, "key": "<64 hex>", "machine": "<sha256 of the machine id>" }`, written atomically with mode `0600`. pika makes it the first time it needs it, and makes a new one when the file is missing, unreadable, or invalid, or when its `machine` is not this machine's [machine id](#several-pi-processes): an agent dir copied to another machine thus becomes a new device. That comparison needs the id from the OS: while pika has only the hostname fallback (when `ioreg` fails, for example), it keeps an existing key, and a file it makes then has `"machine": null`, which the next process with the OS's id fills in, keeping the key. When two processes write the file at once, both use the one that ends up on disk. The server stores only a hash of the key, and pika never shows it. `/pika logout` keeps the file; delete it to make the next pairing a new device.
-
-- **Re-pairing continues the device.** A pairing sends the key, and the saved token (from `pika.json` or `PIKA_TOKEN`) only when the saved URL (`pika.json` or `PIKA_URL`) is the server being logged in to; a token never goes to another server. The web UI then offers to continue the device it recognized, keeping its history. After the pairing, the key points at the device it was paired as.
-- **Bind.** Devices paired before 0.4, and logins with a pasted token, are recognized after pika binds the key to their token's device (`POST api/pair/v1/bind`). pika does this after every successful login and once per pi process when pika is enabled with a URL and token, in the background. A bind never moves a key that already belongs to another device, and every failure, including a 404 from a server older than 0.4, is ignored silently; it never delays or fails a session, and a bind still running when the process's last session ends is aborted before it starts a key write or a request, and the shutdown waits at most a second for it to settle (the next session binds again).
-
-`/pika logout` removes `url` and `token` from `pika.json` and keeps the other fields. This pi process stops uploading at once, for its child sessions too; whatever is still queued stays in `<agentDir>/pika/` and is sent after the next login, which also resumes the sessions that are still open. With a symbolic link, the file it points to is rewritten, as for `/pika login`.
-
-`PIKA_URL` and `PIKA_TOKEN` still take precedence over the saved login, and `PIKA_DISABLED=1` keeps pika off; `/pika login` and `/pika logout` warn when one of them is set.
-
-### `pika.json`
-
-`<agentDir>/pika.json`, normally `~/.pi/agent/pika.json`, is what `/pika login` writes. You can also write it by hand:
-
-```json
-{
-  "url": "https://homelab.example/pika",
-  "token": "pika_…",
-  "enabled": true,
-  "exclude": ["~/work/client-secret", "/home/me/scratch/*"],
-  "memory": { "autoDream": true, "dreamIdleMinutes": 20, "dreamModel": "anthropic/claude-haiku-5-5" },
-  "relay": { "sideAnswers": true, "sideAnswerSeconds": 60 }
-}
-```
-
-| Field | Default | Meaning |
+| Field (`RuntimeHostConfig`) | Default | Meaning |
 | --- | --- | --- |
-| `url` | none | The server's address, including its base path (`https://pika.example.com` or `https://homelab.example/pika`). It must be `http://` or `https://`, without a user name, password, query, or fragment; a trailing `/` is ignored. Plain `http://` works on a trusted network. |
-| `token` | none | The device token from pairing or `pika token create "<name>"`. The server maps it to the device, so the device is never sent as data. |
-| `enabled` | `true` | `false` turns pika off without removing the file. |
+| `url` | none | Server URL from `$PIKA_NODE_HOME/config.json`, including any base path (`https://pika.example.com` or `https://homelab.example/pika`). |
+| `token` | none | Unified `pkn_` node credential from `pika-node join` or `pika node create`. |
+| `nodeHome` | `$PIKA_NODE_HOME` | Root directory for per-stream cursors (`$PIKA_NODE_HOME/pika/`). |
 | `exclude` | `[]` | Working directories pika skips (below). |
-| `memory.autoDream` | `true` | `false` stops idle sessions from starting [dreams](#dreaming) on their own; `/memory dream` still works. |
-| `memory.dreamIdleMinutes` | `20` | How long a session stays idle after its last run before it asks for a dream; at least 1 and at most 35,791 (about 24.8 days, the longest timer Node.js holds), and a larger value counts as 35,791. |
-| `memory.dreamModel` | none | `<provider>/<model id>` for dreams, such as `anthropic/claude-haiku-5-5`. Unset or not found, a dream uses its session's model, and `/memory status` says so. |
+| `memory` | `{ autoDream: true, dreamIdleMinutes: 20 }` | Optional dream trigger settings (`autoDream`, `dreamIdleMinutes`, `dreamModel`). |
+| `relay` | `{ sideAnswers: true, sideAnswerSeconds: 60 }` | Optional relay side-answer settings. |
+| `disabled` | `false` | Turns pika off when `true`. |
 
-| `relay.sideAnswers` | `true` | `false` turns off [side answers](#side-answers); `/relay side on` still turns them on for one session. |
-| `relay.sideAnswerSeconds` | `60` | How long another session's message waits unread in a busy session before a side answer; any positive number. |
-
-Invalid `memory` and `relay` values fall back to their defaults. pika reads `memory` again at every idle wait and `/memory` command, and `relay` at every message, so edits apply without a restart.
-
-pika is enabled only when it has both a URL and a token. A missing file means "not configured"; an unreadable or non-object file disables pika, and `/pika` shows why.
-
-Environment variables override the file:
-
-| Variable | Effect |
-| --- | --- |
-| `PIKA_URL` | Replaces `url`. |
-| `PIKA_TOKEN` | Replaces `token`. |
-| `PIKA_DISABLED=1` | Always disables pika, whatever the file says. |
-
-The configuration is read at each session start, so hand edits apply to the next new, resumed, or reloaded session. `/pika login` and `/pika logout` also apply at once in the pi process that runs them.
+Set `PIKA_DISABLED=1` in the environment to disable pika uploads unconditionally.
 
 ### Exclude list
 
@@ -137,13 +55,13 @@ An excluded session's child sessions and Herder runs are skipped too, wherever t
 
 ### Which sessions are uploaded
 
-pika uploads sessions that start or resume while it is enabled, and the current session when `/pika login` succeeds. It does not scan older sessions for backfill. A resumed session continues from its last acknowledged byte, or from its first line if pika has not seen it before. Entries usually reach the server within a second of being written. Sessions without a session file (`--no-session`) are not captured.
+pika uploads sessions that start or resume while it is enabled. It does not scan older sessions for backfill. A resumed session continues from its last acknowledged byte, or from its first line if pika has not seen it before. Entries usually reach the server within a second of being written. Sessions without a session file (`--no-session`) are not captured.
 
 If pika is loaded twice in one session, for example from the package and again through the hook, only the last-loaded copy captures.
 
 ### Projects and repositories
 
-Each session is filed under a project: the name of the git repository holding its working directory, wherever Pi runs in it. pika asks git for the repository's common directory (`git rev-parse --git-common-dir`); for a `.git` directory the name is the folder holding it, the main checkout's folder, so a session in a subdirectory, in a linked `git worktree`, in a Herder step's worktree, or in a Subagents `isolation: "worktree"` child is filed under the same name as one at the repository's root. A bare repository is named after its directory without one trailing `.git`, a submodule after its directory under `.git/modules`. Both `/` and `\` separate folders. A name that is blank, `.` or `..`, holds a control character or path separator, or exceeds 255 bytes is no name; [`project-names.json`](../../../docs/specs/project-names.json) lists the cases, which Herder's `repo` shares. git older than 2.31, which lacks `--path-format=absolute`, is asked again without it, within the same 2 s. Outside git, or when git is missing or does not answer within 2 s, the server keeps the basename of the working directory. For older uploads without repository metadata, the server also recognizes `<repo>/.git/superagent/worktrees/<ticket>` and `<repo>/.git/herder/worktrees/<run>/<step>` (including their subdirectories) and uses `<repo>` instead of the ticket or step folder. Existing sessions in these layouts are corrected once when the updated server opens its database, without reuploading or reindexing. Other old worktree paths still need client metadata to identify their repository.
+Each session is filed under a project: the name of the git repository holding its working directory, wherever Pi runs in it. pika asks git for the repository's common directory (`git rev-parse --git-common-dir`); for a `.git` directory the name is the folder holding it, the main checkout's folder, so a session in a subdirectory, in a linked `git worktree`, in a Herder step's worktree, or in a Subagents `isolation: "worktree"` child is filed under the same name as one at the repository's root. A bare repository is named after its directory without one trailing `.git`, a submodule after its directory under `.git/modules`. Both `/` and `\` separate folders. A name that is blank, `.` or `..`, holds a control character or path separator, or exceeds 255 bytes is no name; [`project-names.json`](../../../docs/specs/project-names.json) lists the cases, which Herder's `repo` shares. git older than 2.31, which lacks `--path-format=absolute`, is asked again without it, within the same 2 s. Outside git, or when git is missing or does not answer within 2 s, the server keeps the basename of the working directory.
 
 pika also uploads the repository's web URL, which the web UI links to from the session page. It comes from the `origin` remote, or the only remote when there is no `origin`, after git's `url.<base>.insteadOf` rewriting: scp-like `git@host:path`, `ssh://`, and `git://` URLs become `https://host/path` without the port, and `https://` and `http://` URLs keep their scheme and port. Credentials (a user, password, or token before the `@`), query, fragment, a trailing `/`, and `.git` are removed. Local paths, `file://` URLs, hosts other than plain names or IPv4 addresses, and URLs with whitespace or control characters give no URL.
 
@@ -165,41 +83,20 @@ A top-level TUI session that pika uploads asks when it starts in such a reposito
 
 An answer applies at once: the session's next upload carries the new `project` and `repository`, and memory tools and dreams use them. A memory index the session already pinned stays until a new session. pika reads `project.json` at every lookup, so an answer given in one pi process applies in the others too, and hand edits apply at once; an invalid field is ignored. Sessions already uploaded and notes already saved stay under the identity they had: nothing moves to the new one. Before you give a name, make sure no other repository on this device uses it, as pika cannot check.
 
-### Delivery and the offline spool
+### Delivery and stream cursors
 
-pika never blocks or fails a turn. Its handlers only enqueue work, and errors are recorded for `/pika`. Uploads run in the background as gzip batches under 8 MiB (uncompressed). A request's new blocks may go out over several batches before the request itself. A single block or session line larger than that is sent alone, so it must fit the server's `--max-body` (32 MiB by default) and the proxy's body limit.
+pika never blocks or fails a turn. Its handlers only enqueue work, and errors are recorded for `/pika`. Uploads run in the background as gzip batches under 8 MiB (uncompressed); oversized single session lines (up to 32 MiB) stream via `PUT /api/ingest/v1/stage-line`. Inline timing and context snapshots are attached unconditionally (legacy request/blob disk spooling was removed in `v0.3.0`).
 
-Repeated messages and tool declarations are uploaded once, as content-addressed blocks: each element of a top-level array in the payload, and each top-level string over 2,048 characters, is sent by hash. pika remembers which hashes the server already has and sends only new ones.
+Network errors, timeouts (30 s per batch), and error answers other than 401, 409, and 413 are retried with exponential backoff from 0.5 s up to 60 s. A 401 stops uploading until a new session starts with updated node credentials. When the last session shuts down, pika flushes for at most 2 s, and whatever remains is resumed from the saved stream cursor on the next start.
 
-Network errors, timeouts (30 s per batch), and error answers other than 401, 409, and 413 are retried with exponential backoff from 0.5 s up to 60 s, for as long as pi runs. A 401 stops uploading until `/pika login` succeeds, also with the same token, a new session starts in the same pi process, or pi restarts. When the last session shuts down, pika flushes for at most 2 s, and whatever remains is sent the next time pi starts with pika enabled.
-
-On a 413, pika halves its batch size, down to 256 KiB. When a batch of one item still gets 413 three times, pika parks that item and goes on with the rest. A parked block or request moves to `spool/parked/` and is not retried, and requests that reference a parked block stay incomplete on the server. A parked session line stops only its own stream, because later lines depend on it. Parked files are kept for inspection and are never retried, so set the proxy's body limit and the server's `--max-body` high enough first.
-
-State lives in `<agentDir>/pika/`, normally `~/.pi/agent/pika/`:
+State lives in `$PIKA_NODE_HOME/pika/`:
 
 | Path | Contents |
 | --- | --- |
-| `streams/` | One cursor per stream: the byte length the server has acknowledged, written atomically. Session lines are read again from the session file itself, so the file is the queue. |
+| `streams/` | One cursor per open stream: the byte length the server has acknowledged, written atomically. Session lines are read again from the session file itself, so the file is the queue. |
 | `streams/done/` | Cursors of fully uploaded, closed streams. |
-| `spool/requests/` | Captured requests, until the server accepts them with none of their blocks missing. A payload is written when the provider request starts; a `fidelity: "context"` call, when its response starts. |
-| `spool/blobs/` | Block texts of spooled requests, so pika can always answer `missingBlobs`. A block is deleted once every request that references it is complete. |
-| `spool/parked/` | Items the server refused as too large. |
-| `device-key.json` | This agent dir's [device key](#device-identity). |
-| `acked.log` | A bounded set (100,000) of block hashes the server already has, and the server URL they belong to. A different URL starts an empty set. |
 
-After a crash or a lost connection nothing is lost and nothing is duplicated on the server. On the next start, pika resumes every open stream from its cursor and resends spooled requests; at worst something is sent twice, and the server ignores duplicates. A request stays held, and is not uploaded, until its assistant message arrives; an aborted or failed call is recorded with its aborted or error assistant message. A call that gets no assistant message, such as a compaction or another side request, is released without `assistant` when the next call starts or the session shuts down. If pi dies while it holds a request, another pi process or the next start uploads the request without its `assistant` link, for payload and context fidelity alike. Only a call that exposed no payload and whose response had not started yet is not recorded, for example when pi exits while the provider is still connecting. If the server reports a gap below pika's cursor, for example after it was restored from an older backup, pika rewinds the stream and resends from the server's length. If the server's copy of a stream differs from the local file, the stream stops with a conflict and `/pika` shows it.
-
-Delete `~/.pi/agent/pika/` to forget all local state, including the device key, so the next pairing makes a new device. Sessions that are resumed afterwards are uploaded again from offset 0, and the server ignores the lines it already has.
-
-### Several pi processes
-
-All pi processes on a machine share `<agentDir>/pika/`, and any of them uploads what another spooled. A request held for its assistant message records the process that holds it: its pid, a machine id, and the process start time. Another process uploads the request without waiting once that process is gone, and checks again every 5 s while it runs.
-
-- The machine id is `/etc/machine-id` (or `/var/lib/dbus/machine-id`) on Linux and `IOPlatformUUID` on macOS, so it survives hostname changes from DHCP or a VPN. Other platforms use the hostname.
-- The start time rules out a reused pid. It is the boot id and start ticks on Linux and the `ps` start time in epoch seconds on macOS and other Unix systems. Requests held by an earlier pika version, which recorded a localized start time, are checked by pid alone, within the 6-hour limit below.
-- Where pika cannot verify a holder, it uploads the request as it is 6 hours after it was captured: when the holder ran on another machine, or on Windows, which has no start time to tell a reused pid from the original process. On Windows, a request held by an exited process whose pid now belongs to another long-running process therefore waits up to 6 hours.
-
-Do not share one agentDir between machines, for example over a network file system. pika cannot tell whether a process on another machine is alive, so requests that machine held would wait 6 hours.
+After a crash or a lost connection nothing is lost and nothing is duplicated on the server. On the next start, pika resumes every open stream from its cursor; if the server reports a gap below pika's cursor (for example after restoring an older backup), pika rewinds the stream and resends from the server's length. If the server's copy of a stream differs from the local file, the stream stops with a conflict and `/pika` shows it.
 
 ### `/pika`
 
@@ -208,11 +105,11 @@ Do not share one agentDir between machines, for example over a network file syst
 - whether pika is enabled, or why not;
 - the server URL;
 - whether the current session is captured, or why not (excluded, no session file);
-- queued items and bytes;
+- queued bytes;
 - the last successful upload and the last error;
-- any stream that stopped on a conflict or an oversized line, uploads stopped by a 401, and parked items with their directory.
+- any stream that stopped on a conflict or an oversized line, or uploads stopped by a 401.
 
-When no URL and token are configured, it suggests `/pika login`. `/pika login [url]` and `/pika logout` are described under [Log in](#log-in), and `/pika project` under [Choosing a repository's identity](#choosing-a-repositorys-identity).
+`/pika project` shows or updates repository project identity (see [Choosing a repository's identity](#choosing-a-repositorys-identity)).
 
 ### Child-session hook
 
@@ -538,7 +435,7 @@ location /pika/api/relay/ {
 }
 ```
 
-Then run `/pika login https://homelab.example/pika` on each machine and pair it, or create a token with `docker exec pika pika token create laptop` and set it with the `url` in the machine's `pika.json`. The server README covers Caddy, subdomain deployments, and proxy authentication. If the proxy authenticates viewers, exempt the device endpoints (`api/ingest/`, `api/relay/`, and `api/agent/`), pairing, health, and public pages and assets, including documentation. Use the server's deployment examples for the full path rules, and keep owner pages and `api/v1/` protected.
+Then enroll each machine with `pika-node join https://homelab.example/pika` (using a Join Ticket from **Settings → Nodes**, or `docker exec pika pika node create laptop` + `pika-node server https://homelab.example/pika`). The server README covers Caddy, subdomain deployments, and proxy authentication. If the proxy authenticates viewers, exempt the node endpoints (`api/ingest/`, `api/relay/`, `api/agent/`, `api/node/`, `api/node-sync/`, `api/v1/nodes/join`), health, and public pages and assets, including documentation. Use the server's deployment examples for the full path rules, and keep owner pages and `api/v1/` protected.
 
 ## Tests
 
@@ -547,6 +444,6 @@ pnpm install --frozen-lockfile
 pnpm --filter @pika/agent-modules run test:pika
 ```
 
-`test:pika` runs offline Vitest suites against real Pi runtimes and a mock ingest server with the server's append, gap, conflict, and idempotency rules. `/pika login` and `/pika logout` run through a scripted UI, in both RPC and TUI mode, with pairing against the mock server's pairing API. One test runs a real pi TUI in `tmux` (skipped when `tmux` is not installed): it types and pastes a token, checks the captured screen never shows it, and pairs. Payload capture goes through Pi's real `openai-completions` implementation against a local mock endpoint. No live providers are used. `pnpm run test:agent-modules` includes it.
+`test:pika` runs offline Vitest suites against real Pi runtimes and a mock ingest server with the server's append, gap, conflict, and idempotency rules using host-managed `RuntimeHostConfig`. Payload capture goes through Pi's real `openai-completions` implementation against a local mock endpoint. No live providers are used. `pnpm run test:agent-modules` includes it.
 
 `test:pika` also covers relay, recall, and memory; memory's tests (`packages/agent-modules/pika/tests/memory/`) run real pi runtimes on the faux provider against a fake pika server, including dreams: the idle trigger, `/memory` and `/memory log`, staging and commits, caps, preemption, and a real dream child session. `test:relay` runs only relay's part of it: a fake relay server built on the `ws` package, real pi sessions on Pi's faux provider, the real pika extension for its credentials, and a real Subagents child that must stay offline. `test:recall` runs only recall's part, offline, against real pi runtimes on the faux provider and a fake pika server. The cross-component test against the real server is `bash scripts/e2e.sh`.

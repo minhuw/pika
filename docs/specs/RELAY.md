@@ -1,11 +1,10 @@
-# pika relay v1 / v2 (shared contract)
+# pika relay v2 (shared contract)
 
-Relay lets a running (or hibernated) pi session send text messages to any other pi session on any machine connected to the same pika server, and shows every active session on a dashboard in the web UI. It is open by default and uses pika's unified node credentials (`pkn_`) in v2 (with `/api/relay/v1/*` retained for backwards compatibility).
+Relay lets a running (or hibernated) pi session send text messages to any other pi session on any machine connected to the same pika server, and shows every active session in the web UI. It is open by default and uses pika's unified node credentials (`pkn_`) over multiplexed Relay v2 WebSockets (`/api/relay/v2/connect`) plus `/api/relay/v1/*` HTTP helper routes (`sessions`, `rooms`, `boards`). Legacy per-session `/api/relay/v1/connect` WebSockets were removed in `v0.3.0`.
 
-- **Server:** `crates/pika-backend/src/ws_hub.rs` (shared by `workers/pika-edge` and `crates/pika-server`). The server is the only route between sessions, including two sessions on the same machine.
-- **Node daemon (v2 primary):** `packages/pika-node/src/relay.ts` (`RelayV2Client`) owns **1** multiplexed `/api/relay/v2/connect` WebSocket per physical node (`Bearer pkn_`), multiplexing up to `512` catalog sessions (live or hibernated). Headless `agent-host` workers (`packages/agent-modules/pika/relay/`) open **`0` direct Relay sockets** and delegate `relay_*` tools over Node IPC.
-- **Standalone extension (v1 compatibility):** `packages/agent-modules/pika/relay/` reads credentials through `globalThis[Symbol.for("pi-extensions.pika.credentials")]`.
-- **Web:** `apps/web/`, an "Active sessions" dashboard.
+- **Server:** `crates/pika-backend/src/ws_hub/` (shared by `workers/pika-edge` and `crates/pika-server`). The server is the only route between sessions, including two sessions on the same machine.
+- **Node daemon (`RelayV2Client`):** `packages/pika-node/src/relay.ts` owns **1** multiplexed `/api/relay/v2/connect` WebSocket per physical node (`Bearer pkn_`), multiplexing up to `512` catalog sessions (live or hibernated). Headless `agent-host` workers (`packages/agent-modules/pika/relay/`) open **`0` direct Relay sockets** and delegate `relay_*` tools over Node IPC using host-config (`Symbol.for("pi-pika.host-config")`).
+- **Web:** `apps/web/`, Chatrooms & Active sessions UI.
 
 Deferred: addressing subagent and Herder child sessions directly, a same-machine shortcut, attachments, a blocking ask tool.
 
@@ -14,7 +13,7 @@ Deferred: addressing subagent and Herder child sessions directly, a same-machine
 Relay v2 replaces per-session `/api/relay/v1/connect` sockets (`<= 64`/device) with **1 multiplexed WebSocket per physical node** so up to `512` catalog sessions can hibernate at `0 MB` RAM while still waking on 1:1 messages and room `@mentions`:
 
 - **Auth & transport:** `Authorization: Bearer <pkn_ credential>`, validated against `nodes.token_hash` before the upgrade (`401` otherwise). Defaults to outer transport `protocolVersion: 2`: the node sends literal `{"type":"ping"}` every `20 s`, matched by Cloudflare Durable Object `setWebSocketAutoResponse` with literal `{"type":"pong"}` (`0` idle DO wakes). Revoking the node (`DELETE /api/v1/nodes/:id` or `pika node revoke`) closes both `NodeSocket` and `/api/relay/v2/connect` with `4401` within `2 s`.
-- **Ownership & v26 provenance:** ownership checks (`session.upsert`, `send`, room actions) accept sessions whose `sessions.device` equals the node's `id` **or** any id in `nodes.legacy_device_ids_json` (populated via `POST /api/v1/nodes/:id/adopt-device`), preventing `4403` after migrating v26 sessions.
+- **Ownership:** ownership checks (`session.upsert`, `send`, room actions) accept sessions whose `sessions.device` matches the authenticated node's `id`.
 - **Frame cap:** `64 KiB` UTF-8 JSON text frames (`4400` on invalid JSON, binary frames, or frames `> 64 KiB`).
 
 ### Node → server frames (v2)
@@ -203,11 +202,11 @@ A room may have one representative: a member session that stands for the user. T
 
 ### Boards
 
-A swarm board is the kanban board of a coordinator session: its cards and their status. The coordinator's pi process publishes it in process (see "Swarm boards" under Extension); pika uploads the full snapshot, and the web UI shows the boards of a room's members. The server keeps one board per session, the latest snapshot, in `relay_boards` (schema version 20, not derived, so `pika reindex` leaves it; deleting the session deletes it). Board routes are relay routes: `PIKA_RELAY=off` answers them 404 `relay_disabled`.
+A swarm board is the kanban board of a coordinator session: its cards and their status. `packages/agent-modules/pika/board.ts` subscribes directly to `OrchestrationHostBridge` snapshots and uploads the full snapshot to the server, and the web UI shows the boards of a room's members. The server keeps one board per session, the latest snapshot, in `relay_boards` (not derived, so `pika reindex` leaves it; deleting the session deletes it). Board routes are relay routes: `PIKA_RELAY=off` answers them 404 `relay_disabled`.
 
 ```
 Board = { version: 1, sessionId, updatedAt: number /* Unix ms */, cards: Card[] }
-Card = { id, title, status: "todo" | "doing" | "blocked" | "done" | "failed" | "dropped", agentId?, agent?, note?,
+Card = { id, title, status: "todo" | "doing" | "blocked" | "done" | "failed" | "dropped", workerId?, agent?, note?,
          createdBy, updatedBy, createdAt: number, updatedAt: number }
 ```
 
