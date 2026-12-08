@@ -271,7 +271,11 @@ test("4. Main-process pko_ custody, fetch/WS injection, /u/alice/ prefix, sign-o
 	expect(bridgeCheck.leaked).toBe(false);
 	for (const k of bridgeCheck.apiKeys) expect(k).not.toMatch(/token|secret|pko|password/i);
 
-	await desktop.page.click("[data-theme-toggle]");
+	await desktop.page.click("[data-app-menu-open]");
+	await desktop.page.waitForSelector('[data-client-settings-nav="appearance"]', { timeout: 10_000 });
+	await desktop.page.click('[data-client-settings-nav="appearance"]');
+	await desktop.page.waitForSelector('[data-settings-theme-option="dark"]', { timeout: 10_000 });
+	await desktop.page.click('[data-settings-theme-option="dark"]');
 	expect((await desktop.page.evaluate(() => Object.keys(localStorage))).some((k) => k.startsWith("/u/alice:"))).toBe(true);
 
 	expect(await desktop.page.evaluate(async (u) => (await fetch(`${u}/api/v1/sessions`)).status, srv.url)).toBe(200);
@@ -340,14 +344,12 @@ test("5. agent.* thread & (agentId, requestId) blocking approval UI over real pi
 	await desktop.page.fill("[data-agent-composer]", "TRIGGER_CONFIRM req-desktop-1");
 	await desktop.page.click("[data-agent-send]");
 
-	await desktop.page.waitForSelector('[data-agent-approvals] button:has-text("Approve")', { timeout: 15_000 });
+	await desktop.page.waitForSelector("[data-approval-approve]", { timeout: 15_000 });
 	expect(await desktop.page.locator("[data-workspace-status]").count()).toBe(0);
-	await desktop.page.waitForSelector('[data-health-trigger][data-health-tone="needs"]', { timeout: 10_000 });
-	await desktop.page.click("[data-health-trigger]");
-	await desktop.page.waitForSelector("[data-health-popover] [data-status-needs]", { timeout: 10_000 });
-	await desktop.page.click("[data-health-trigger]");
+	await desktop.page.waitForSelector('[data-fleet-trigger][data-health-tone="needs"]', { timeout: 10_000 });
+	expect(await desktop.page.locator("[data-fleet-trigger]").getAttribute("aria-label")).toContain("1 needs you");
 
-	await desktop.page.click('[data-agent-approvals] button:has-text("Approve")');
+	await desktop.page.click("[data-approval-approve]");
 	await desktop.page.waitForSelector('[data-agent-status="idle"]', { timeout: 15_000 });
 
 	await desktop.page.reload();
@@ -501,6 +503,9 @@ test("9. Live fetch exclusion hardening (//, case, trailing /, %2f) & authMode=n
 		const url = req.url ?? "/";
 		const auth = req.headers.authorization ?? null;
 		recorded.push({ url, auth });
+		if (url === "/u/alice/api/health") {
+			return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, version: "0.3.0", features: ["nodes", "relay", "agent", "bots"] }));
+		}
 		if (url === "/u/alice/api/v1/me") {
 			return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ authenticated: Boolean(auth), passwordRequired: true, authMode: "password" }));
 		}
@@ -566,7 +571,12 @@ test("9. Live fetch exclusion hardening (//, case, trailing /, %2f) & authMode=n
 
 test("10. WebSocketBridge client-initiated ws.close(1000) & addInitScript pre-port2 ws.close() fire onclose and reach readyState 3", async () => {
 	const mockHub = await startInlineHttpServer((req, res) => {
-		const body = req.url === "/u/alice/api/v1/me" ? { authenticated: true, passwordRequired: false, authMode: "none" } : { items: [] };
+		const body =
+			req.url === "/u/alice/api/health"
+				? { ok: true, version: "0.3.0", features: ["nodes", "relay", "agent", "bots"] }
+				: req.url === "/u/alice/api/v1/me"
+					? { authenticated: true, passwordRequired: false, authMode: "none" }
+					: { items: [] };
 		res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
 	});
 	const wss = new WebSocketServer({ server: mockHub.server, path: "/u/alice/api/v1/node/connect" });
@@ -932,7 +942,7 @@ test("13. RFC-004/005 mock-hub flows: ?v=2 WS, CloneCheckoutDialog, ModelsPanel,
 		"Hand Back & Continue resume prompt",
 	);
 
-	await desktop.page.goto("app://pika/devices");
+	await desktop.page.goto("app://pika/settings/nodes");
 	for (const sel of [`[data-open-node="${hub.nodeId}"]`, `[data-clone-node="${hub.nodeId}"]`]) {
 		await desktop.page.waitForSelector(sel, { timeout: 15_000 });
 		await desktop.page.click(sel);

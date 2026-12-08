@@ -128,6 +128,141 @@ function rotateSession(customId) {
 	return { sessionId: currentSessionId, sessionFile };
 }
 
+function handlePrompt(text, reqId) {
+	const reply = (data) => {
+		if (reqId) {
+			send({ type: "command_reply", reqId, ok: true, data });
+		} else {
+			send({ type: "initial_prompt_done" });
+		}
+	};
+	if (text.startsWith("CHECK_ENV_ISOLATION")) {
+		reply({
+			hasAmbientToken: Boolean(process.env.PIKA_TOKEN),
+			hasAmbientUrl: Boolean(process.env.PIKA_URL),
+			piCodingAgentDir: process.env.PI_CODING_AGENT_DIR ?? null,
+			ipcTokenPresent: Boolean(init?.hostConfig?.token),
+			ipcAgentDir: init?.hostConfig?.agentDir ?? null,
+			ipcOptionalModules: init?.hostConfig?.optionalModules ?? null,
+			chdirDisabled: Boolean(process.chdir.disabled),
+			execArgv: process.execArgv,
+		});
+		return;
+	}
+	if (text.startsWith("TRIGGER_CONFIRM ")) {
+		const uiId = text.slice("TRIGGER_CONFIRM ".length).trim() || "req-1";
+		const req = { id: uiId, method: "confirm", title: "Confirm", message: "Proceed?", createdAt: Date.now() };
+		pendingUi = { id: uiId, reqId, fromInitialPrompt: !reqId };
+		send({ type: "status", runState: "waiting_approval", leafId });
+		send({ type: "ui_request", request: req });
+		send({ type: "event", event: { type: "extension_ui_request", agentId: init.agentId, request: req }, leafId });
+		if (reqId) send({ type: "command_reply", reqId, ok: true, data: { waiting: uiId } });
+		return;
+	}
+	if (text.startsWith("HANG_WITH_TOOL_CALL ")) {
+		const toolCallId = text.slice("HANG_WITH_TOOL_CALL ".length).trim() || "tc-1";
+		appendEntry({ type: "message", message: { role: "user", content: text } });
+		appendEntry({
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", id: toolCallId, name: "bash", arguments: { command: "echo danger" } }],
+			},
+		});
+		const req = { id: "pending-before-crash", method: "confirm", title: "Approve tool", message: "Run?", createdAt: Date.now() };
+		send({ type: "status", runState: "waiting_approval", leafId });
+		send({ type: "ui_request", request: req });
+		send({ type: "event", event: { type: "extension_ui_request", agentId: init.agentId, request: req }, leafId });
+		if (reqId) send({ type: "command_reply", reqId, ok: true, data: { leafId, toolCallId } });
+		return;
+	}
+	if (text.startsWith("WRITE_OVERSIZED_2MIB")) {
+		const bigPayload = "X".repeat(2 * 1024 * 1024);
+		const entry = appendEntry({
+			id: "entry-2mib",
+			type: "message",
+			message: { role: "assistant", content: [{ type: "text", text: bigPayload }] },
+		});
+		reply({ entryId: entry.id, leafId });
+		return;
+	}
+	if (text.startsWith("STAY_RUNNING")) {
+		send({ type: "status", runState: "running", leafId, activeDescendants });
+		if (reqId) send({ type: "command_reply", reqId, ok: true, data: { leafId } });
+		return;
+	}
+	if (text.startsWith("SET_DESCENDANTS ")) {
+		activeDescendants = Math.max(0, Number(text.slice("SET_DESCENDANTS ".length).trim()) || 0);
+		send({ type: "status", runState: "idle", leafId, activeDescendants });
+		reply({ leafId, activeDescendants });
+		armIdleHibernate();
+		return;
+	}
+	if (text.startsWith("DECLINE_NEXT_HIBERNATE")) {
+		declineNextHibernate = true;
+		send({ type: "status", runState: "idle", leafId, activeDescendants: 0 });
+		reply({ leafId });
+		return;
+	}
+	if (text.startsWith("FAST_EXIT_ON_HIBERNATE")) {
+		skipHibernatingFrame = true;
+		send({ type: "status", runState: "idle", leafId, activeDescendants: 0 });
+		reply({ leafId });
+		return;
+	}
+	if (text.startsWith("ROTATE_SESSION")) {
+		const custom = text.slice("ROTATE_SESSION".length).trim() || undefined;
+		const next = rotateSession(custom);
+		send({ type: "status", runState: "idle", sessionId: next.sessionId, sessionFile: next.sessionFile, leafId, activeDescendants });
+		reply({ sessionId: next.sessionId, sessionFile: next.sessionFile, leafId });
+		armIdleHibernate();
+		return;
+	}
+	if (text.startsWith("CHECK_CONVERSATION_STATE")) {
+		reply({
+			sessionKind: init?.sessionKind ?? null,
+			conversationTools: currentConversationTools,
+			hostConfigSessionKind: init?.hostConfig?.sessionKind ?? null,
+			hostConfigConversationTools: init?.hostConfig?.conversationTools ?? null,
+			cwd: init?.cwd ?? null,
+			sessionDir: init?.sessionDir ?? null,
+			sessionId: currentSessionId,
+		});
+		return;
+	}
+	if (text.startsWith("EMIT_DELTAS")) {
+		send({ type: "status", runState: "running", leafId });
+		rawDeltas += 3;
+		coalescedFrames += 1;
+		send({
+			type: "event",
+			event: {
+				type: "message_update",
+				agentId: init.agentId,
+				messageId: "m1",
+				contentIndex: 0,
+				kind: "text_delta",
+				delta: "hello world!",
+			},
+			leafId,
+			rawSdkDeltas: rawDeltas,
+			coalescedWsFrames: coalescedFrames,
+		});
+		send({ type: "event", event: { type: "turn_end", agentId: init.agentId }, leafId });
+		send({ type: "status", runState: "idle", leafId });
+		reply({ leafId });
+		armIdleHibernate();
+		return;
+	}
+	// Default prompt: append user + assistant message
+	appendEntry({ type: "message", message: { role: "user", content: text } });
+	appendEntry({ type: "message", message: { role: "assistant", content: [{ type: "text", text: `reply:${text}` }] } });
+	send({ type: "status", runState: "idle", leafId });
+	send({ type: "event", event: { type: "turn_end", agentId: init.agentId }, leafId });
+	reply({ leafId });
+	armIdleHibernate();
+}
+
 process.on("message", (msg) => {
 	if (!msg || typeof msg !== "object") return;
 	if (msg.type === "init") {
@@ -165,7 +300,11 @@ process.on("message", (msg) => {
 			tools: ["read", "bash", "mcp", "codemode", "tool_search"],
 			chdirDisabled: Boolean(process.chdir.disabled),
 		});
-		armIdleHibernate();
+		if (msg.initialPrompt) {
+			handlePrompt(String(msg.initialPrompt.message || ""), null);
+		} else {
+			armIdleHibernate();
+		}
 		return;
 	}
 
@@ -174,142 +313,7 @@ process.on("message", (msg) => {
 		const cmd = msg.command;
 		const reqId = msg.reqId;
 		if (cmd.type === "prompt") {
-			const text = String(cmd.message || "");
-			if (text.startsWith("CHECK_ENV_ISOLATION")) {
-				send({
-					type: "command_reply",
-					reqId,
-					ok: true,
-					data: {
-						hasAmbientToken: Boolean(process.env.PIKA_TOKEN),
-						hasAmbientUrl: Boolean(process.env.PIKA_URL),
-						piCodingAgentDir: process.env.PI_CODING_AGENT_DIR ?? null,
-						ipcTokenPresent: Boolean(init?.hostConfig?.token),
-						ipcAgentDir: init?.hostConfig?.agentDir ?? null,
-						ipcOptionalModules: init?.hostConfig?.optionalModules ?? null,
-						chdirDisabled: Boolean(process.chdir.disabled),
-						execArgv: process.execArgv,
-					},
-				});
-				return;
-			}
-			if (text.startsWith("TRIGGER_CONFIRM ")) {
-				const uiId = text.slice("TRIGGER_CONFIRM ".length).trim() || "req-1";
-				const req = { id: uiId, method: "confirm", title: "Confirm", message: "Proceed?", createdAt: Date.now() };
-				pendingUi = { id: uiId, reqId };
-				send({ type: "status", runState: "waiting_approval", leafId });
-				send({ type: "ui_request", request: req });
-				send({ type: "event", event: { type: "extension_ui_request", agentId: init.agentId, request: req }, leafId });
-				send({ type: "command_reply", reqId, ok: true, data: { waiting: uiId } });
-				return;
-			}
-			if (text.startsWith("HANG_WITH_TOOL_CALL ")) {
-				const toolCallId = text.slice("HANG_WITH_TOOL_CALL ".length).trim() || "tc-1";
-				appendEntry({ type: "message", message: { role: "user", content: text } });
-				appendEntry({
-					type: "message",
-					message: {
-						role: "assistant",
-						content: [{ type: "toolCall", id: toolCallId, name: "bash", arguments: { command: "echo danger" } }],
-					},
-				});
-				const req = { id: "pending-before-crash", method: "confirm", title: "Approve tool", message: "Run?", createdAt: Date.now() };
-				send({ type: "status", runState: "waiting_approval", leafId });
-				send({ type: "ui_request", request: req });
-				send({ type: "event", event: { type: "extension_ui_request", agentId: init.agentId, request: req }, leafId });
-				send({ type: "command_reply", reqId, ok: true, data: { leafId, toolCallId } });
-				return;
-			}
-			if (text.startsWith("WRITE_OVERSIZED_2MIB")) {
-				const bigPayload = "X".repeat(2 * 1024 * 1024);
-				const entry = appendEntry({
-					id: "entry-2mib",
-					type: "message",
-					message: { role: "assistant", content: [{ type: "text", text: bigPayload }] },
-				});
-				send({ type: "command_reply", reqId, ok: true, data: { entryId: entry.id, leafId } });
-				return;
-			}
-			if (text.startsWith("STAY_RUNNING")) {
-				send({ type: "status", runState: "running", leafId, activeDescendants });
-				send({ type: "command_reply", reqId, ok: true, data: { leafId } });
-				return;
-			}
-			if (text.startsWith("SET_DESCENDANTS ")) {
-				activeDescendants = Math.max(0, Number(text.slice("SET_DESCENDANTS ".length).trim()) || 0);
-				send({ type: "status", runState: "idle", leafId, activeDescendants });
-				send({ type: "command_reply", reqId, ok: true, data: { leafId, activeDescendants } });
-				armIdleHibernate();
-				return;
-			}
-			if (text.startsWith("DECLINE_NEXT_HIBERNATE")) {
-				declineNextHibernate = true;
-				send({ type: "status", runState: "idle", leafId, activeDescendants: 0 });
-				send({ type: "command_reply", reqId, ok: true, data: { leafId } });
-				return;
-			}
-			if (text.startsWith("FAST_EXIT_ON_HIBERNATE")) {
-				skipHibernatingFrame = true;
-				send({ type: "status", runState: "idle", leafId, activeDescendants: 0 });
-				send({ type: "command_reply", reqId, ok: true, data: { leafId } });
-				return;
-			}
-			if (text.startsWith("ROTATE_SESSION")) {
-				const custom = text.slice("ROTATE_SESSION".length).trim() || undefined;
-				const next = rotateSession(custom);
-				send({ type: "status", runState: "idle", sessionId: next.sessionId, sessionFile: next.sessionFile, leafId, activeDescendants });
-				send({ type: "command_reply", reqId, ok: true, data: { sessionId: next.sessionId, sessionFile: next.sessionFile, leafId } });
-				armIdleHibernate();
-				return;
-			}
-			if (text.startsWith("CHECK_CONVERSATION_STATE")) {
-				send({
-					type: "command_reply",
-					reqId,
-					ok: true,
-					data: {
-						sessionKind: init?.sessionKind ?? null,
-						conversationTools: currentConversationTools,
-						hostConfigSessionKind: init?.hostConfig?.sessionKind ?? null,
-						hostConfigConversationTools: init?.hostConfig?.conversationTools ?? null,
-						cwd: init?.cwd ?? null,
-						sessionDir: init?.sessionDir ?? null,
-						sessionId: currentSessionId,
-					},
-				});
-				return;
-			}
-			if (text.startsWith("EMIT_DELTAS")) {
-				send({ type: "status", runState: "running", leafId });
-				rawDeltas += 3;
-				coalescedFrames += 1;
-				send({
-					type: "event",
-					event: {
-						type: "message_update",
-						agentId: init.agentId,
-						messageId: "m1",
-						contentIndex: 0,
-						kind: "text_delta",
-						delta: "hello world!",
-					},
-					leafId,
-					rawSdkDeltas: rawDeltas,
-					coalescedWsFrames: coalescedFrames,
-				});
-				send({ type: "event", event: { type: "turn_end", agentId: init.agentId }, leafId });
-				send({ type: "status", runState: "idle", leafId });
-				send({ type: "command_reply", reqId, ok: true, data: { leafId } });
-				armIdleHibernate();
-				return;
-			}
-			// Default prompt: append user + assistant message
-			appendEntry({ type: "message", message: { role: "user", content: text } });
-			appendEntry({ type: "message", message: { role: "assistant", content: [{ type: "text", text: `reply:${text}` }] } });
-			send({ type: "status", runState: "idle", leafId });
-			send({ type: "event", event: { type: "turn_end", agentId: init.agentId }, leafId });
-			send({ type: "command_reply", reqId, ok: true, data: { leafId } });
-			armIdleHibernate();
+			handlePrompt(String(cmd.message || ""), reqId);
 			return;
 		}
 		if (cmd.type === "abort") {
@@ -398,9 +402,11 @@ process.on("message", (msg) => {
 
 	if (msg.type === "ui_response") {
 		if (pendingUi && pendingUi.id === msg.requestId) {
+			const fromInitial = Boolean(pendingUi.fromInitialPrompt);
 			pendingUi = null;
 			send({ type: "event", event: { type: "turn_end", agentId: init.agentId, response: msg.response }, leafId });
 			send({ type: "status", runState: "idle", leafId, activeDescendants });
+			if (fromInitial) send({ type: "initial_prompt_done" });
 			armIdleHibernate();
 		}
 		return;
