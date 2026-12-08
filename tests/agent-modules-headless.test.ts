@@ -244,10 +244,55 @@ describe("agent-modules headless Stage-1 boundary & ratchet gates", () => {
 			"packages/agent-modules/benchmark",
 			"packages/agent-modules/autoresearch",
 			"packages/agent-modules/ui-sdk",
+			"packages/agent-modules/subagents",
+			"packages/agent-modules/delegation",
+			"packages/agent-modules/herder",
+			"packages/agent-modules/council",
 			"plugins/pika-relay",
 		]) {
 			expect(existsSync(path.join(repoRoot, deleted)), `Cut legacy path must not exist: ${deleted}`).toBe(false);
 		}
+	});
+
+	it("enforces isolation between top-level agent modules while allowing internal module imports", () => {
+		const violations: string[] = [];
+		const allowedRootFiles = new Set(["manifest.ts", "runtime-registry.ts", "orchestration-contract.ts"]);
+		for (const filePath of collectProductionFiles(modulesRoot)) {
+			const rel = path.relative(modulesRoot, filePath).replaceAll("\\", "/");
+			const segments = rel.split("/");
+			if (segments.length < 2) continue; // root contract file
+			const ownModule = segments[0]!;
+			const text = readFileSync(filePath, "utf8");
+			const sf = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true);
+			const checkSpecifier = (spec: string, pos: number) => {
+				if (!spec.startsWith(".")) return;
+				const resolved = path.resolve(path.dirname(filePath), spec);
+				const targetRel = path.relative(modulesRoot, resolved).replaceAll("\\", "/");
+				if (targetRel.startsWith("..")) return;
+				const targetSegs = targetRel.split("/");
+				if (targetSegs.length === 1 && allowedRootFiles.has(targetSegs[0]!)) return;
+				const targetModule = targetSegs[0]!;
+				if (targetModule !== ownModule) {
+					const line = sf.getLineAndCharacterOfPosition(pos).line + 1;
+					violations.push(`${rel}:${line} imports cross-module ${targetRel}`);
+				}
+			};
+			const visit = (node: ts.Node) => {
+				if (
+					(ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+					node.moduleSpecifier &&
+					ts.isStringLiteral(node.moduleSpecifier)
+				) {
+					checkSpecifier(node.moduleSpecifier.text, node.getStart(sf));
+				}
+				ts.forEachChild(node, visit);
+			};
+			visit(sf);
+		}
+		expect(
+			violations,
+			`Top-level agent modules must not import each other directly:\n${violations.join("\n")}`,
+		).toEqual([]);
 	});
 
 	it("centralizes shared Symbol.for() registry keys in packages/agent-modules/runtime-registry.ts with zero runtime imports", () => {

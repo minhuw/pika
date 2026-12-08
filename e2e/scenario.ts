@@ -15,7 +15,7 @@ export const PROVIDER = "pika-e2e-openai";
 export const LOCAL_PROVIDER = "pika-e2e-local";
 const REPO = join(import.meta.dirname, "..");
 /** The repository's agent modules in load order, pika last. */
-export const EXTENSIONS = ["packages/agent-modules/subagents/src/index.ts", "packages/agent-modules/herder/index.ts", "packages/agent-modules/pika/index.ts"].map((path) => join(REPO, path));
+export const EXTENSIONS = ["packages/agent-modules/orchestration/index.ts", "packages/agent-modules/pika/index.ts"].map((path) => join(REPO, path));
 
 /** A word that only a tool result contains, for the search check. */
 export const SEARCH_WORD = "zephyrine";
@@ -126,7 +126,7 @@ export function responder(body: Record<string, unknown>): ScriptedReply | undefi
 			]);
 		case "delegate":
 			return script([
-				{ toolCalls: [call(AGENT_CALL_ID, "Agent", { subagent_type: "worker", description: "Summarize the README", prompt: CHILD_PROMPT })] },
+				{ toolCalls: [call(AGENT_CALL_ID, "worker", { action: "spawn", role: "worker", description: "Summarize the README", prompt: CHILD_PROMPT })] },
 				"The worker reports that the project is a small demo.",
 			]);
 		case "child":
@@ -141,9 +141,9 @@ export function responder(body: Record<string, unknown>): ScriptedReply | undefi
 			if (!goalPath || !planPath) return "The Herder prompt names no goal.md.";
 			return script([
 				{ toolCalls: [call("call_goal", "write", { path: goalPath, content: GOAL })] },
-				{ toolCalls: [call("call_approve", "herder_run", { action: "approve_goal" })] },
+				{ toolCalls: [call("call_approve", "herder", { action: "plan" })] },
 				{ toolCalls: [call("call_plan", "write", { path: planPath, content: PLAN })] },
-				{ toolCalls: [call("call_step", "herder_step", { prompt: STEP_PROMPT, role: "explorer", task: "T1", label: "survey" })] },
+				{ toolCalls: [call("call_step", "herder", { action: "launch", steps: [{ id: "survey", prompt: STEP_PROMPT, role: "explorer", task: "T1", label: "survey" }], verify: false })] },
 				"The survey step finished.",
 			]);
 		}

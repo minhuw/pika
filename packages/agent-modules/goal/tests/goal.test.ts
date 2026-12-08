@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import goalExtension from "../index.ts";
-import { CompletionOutbox } from "../../subagents/src/completion-outbox.ts";
+import { CompletionOutbox } from "../../orchestration/src/outbox.ts";
 
 let sequence = 0;
 function fixture(branch: any[] = [], mode = "rpc") {

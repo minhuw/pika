@@ -7,22 +7,22 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type Context, type ToolCall } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxToolCall, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
-import { openRun } from "../../herder/src/run/store.ts";
-import { createGitFixture, type GitFixture } from "../../herder/tests/support/git-fixture.ts";
+import { openRun } from "../../orchestration/src/herder/journal.ts";
+import { createGitFixture, type GitFixture } from "../../orchestration/tests/support/git-fixture.ts";
 import { grants } from "../grants.ts";
 import { reasons } from "../guard.ts";
 import { scopeAgentDir, startSelfdriveSession, textOf, type RecordedToolResult as ToolResult } from "./support/session-harness.ts";
 
 const SELFDRIVE = fileURLToPath(new URL("../index.ts", import.meta.url));
-const HERDER = fileURLToPath(new URL("../../herder/index.ts", import.meta.url));
+const ORCHESTRATION = fileURLToPath(new URL("../../orchestration/index.ts", import.meta.url));
 const GOAL = "# Goal: Fix the docs\n\n## Intent\nReaders want the README to match the code.\n\n## Acceptance criteria\n- AC-1: WHEN the README is read THE SYSTEM SHALL describe the fixture. verify: check:readme\n\n## Checks\n| id | command | timeout | integrate |\n| --- | --- | --- | --- |\n| readme | grep -q fixture README.md | 1m | yes |\n";
 const PLAN = "# Plan\n\n- [ ] T1 (AC-1) Rewrite the README\n";
 
 const calls = (...blocks: ToolCall[]) => fauxAssistantMessage(blocks, { stopReason: "toolUse" });
 function artifactPath(context: Context, name: "goal.md" | "plan.md"): string {
-	const result = [...context.messages].reverse().find((m) => m.role === "toolResult" && m.toolName === "herder_run");
+	const result = [...context.messages].reverse().find((m) => m.role === "toolResult" && m.toolName === "herder");
 	const path = new RegExp(`^- ${name.replace(".", "\\.")}: (.+)$`, "m").exec(result ? textOf(result) : "")?.[1];
-	if (!path) throw new Error(`no ${name} path in the last herder_run result`);
+	if (!path) throw new Error(`no ${name} path in the last herder result`);
 	return path;
 }
 
@@ -56,7 +56,7 @@ async function start(script: FauxResponseStep[]) {
 	const harness = await startSelfdriveSession({
 		cwd: fixture.dir, agentDir: join(root, "agent"), sessionDir: join(root, "sessions"),
 		api: "selfdrive-herder-test-api", provider: "selfdrive-herder-test",
-		keepRecentTokens: 1, settleTimeoutMs: 20_000, additionalExtensionPaths: [SELFDRIVE, HERDER], script,
+		keepRecentTokens: 1, settleTimeoutMs: 20_000, additionalExtensionPaths: [SELFDRIVE, ORCHESTRATION], script,
 	});
 	started.push(harness);
 	return harness;
@@ -72,19 +72,19 @@ describe("selfdrive with Herder", () => {
 		};
 		const readme = join(fixture.dir, "README.md");
 		const h = await start([
-			calls(fauxToolCall("herder_run", { action: "start", goal: "Fix the docs" })),
+			calls(fauxToolCall("herder", { action: "start", goal: "Fix the docs" })),
 			writeGoal,
-			calls(fauxToolCall("herder_run", { action: "approve_goal" })),
+			calls(fauxToolCall("herder", { action: "plan" })),
 			calls(fauxToolCall("write", { path: readme, content: "# rewritten\n" })),
 			calls(fauxToolCall("bash", { command: "git push origin main" })),
 			() => calls(fauxToolCall("write", { path: paths.plan!, content: PLAN })),
-			calls(fauxToolCall("herder_deliver", {})),
-			calls(fauxToolCall("herder_run", { action: "abort" })),
+			calls(fauxToolCall("herder", { action: "deliver" })),
+			calls(fauxToolCall("herder", { action: "abort" })),
 			calls(fauxToolCall("selfdrive_next", { action: "wait", seconds: 60, reason: "test" })),
 			fauxAssistantMessage("waiting"),
-			calls(fauxToolCall("herder_run", { action: "start", goal: "Fix the docs again" })),
+			calls(fauxToolCall("herder", { action: "start", goal: "Fix the docs again" })),
 			writeGoal,
-			calls(fauxToolCall("herder_run", { action: "approve_goal" })),
+			calls(fauxToolCall("herder", { action: "plan" })),
 			fauxAssistantMessage("approved"),
 		]);
 
@@ -98,8 +98,8 @@ describe("selfdrive with Herder", () => {
 
 		const results = h.toolResults();
 		expect(results.map((r) => [r.toolName, r.isError])).toEqual([
-			["herder_run", false], ["write", false], ["herder_run", false], ["write", true], ["bash", true],
-			["write", false], ["herder_deliver", true], ["herder_run", false], ["selfdrive_next", false],
+			["herder", false], ["write", false], ["herder", false], ["write", true], ["bash", true],
+			["write", false], ["herder", true], ["herder", false], ["selfdrive_next", false],
 		]);
 		const [started1, goalWrite, approval, checkoutWrite, push, planWrite, delivery, abort] = results as [ToolResult, ToolResult, ToolResult, ToolResult, ToolResult, ToolResult, ToolResult, ToolResult];
 		const runId = started1.details!.runId as string;
@@ -124,7 +124,7 @@ describe("selfdrive with Herder", () => {
 		await h.settle(14);
 		expect(h.requests[10]!.texts.at(-1)).toBe("I'm back: start another run");
 		const later = h.toolResults().slice(results.length);
-		expect(later.map((r) => [r.toolName, r.isError])).toEqual([["herder_run", false], ["write", false], ["herder_run", false]]);
+		expect(later.map((r) => [r.toolName, r.isError])).toEqual([["herder", false], ["write", false], ["herder", false]]);
 		const runId2 = later[0]!.details!.runId as string;
 		expect(runId2).not.toBe(runId);
 		expect(textOf(later[0]!)).not.toContain("A standing authorization from the user is in effect");

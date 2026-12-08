@@ -1,17 +1,17 @@
 /**
  * Canonical standalone Pika agent-module manifest.
  *
- * - `AGENT_RUNTIME_MODULES` lists the 17 always-on runtime modules loaded by
+ * - `AGENT_RUNTIME_MODULES` lists the 15 always-on runtime modules loaded by
  *   Pi/agent-host for coding Agents in order, with `./pika/index.ts` strictly
  *   last so payload capture runs last.
  * - `AGENT_CONVERSATION_MODULES` lists the 6 base runtime modules loaded for
  *   repo-less Conversations (`kind: "conversation"`), with `./pika/index.ts`
  *   strictly last. `resolveConversationManifest()` inserts `./agent-browser/index.ts`
  *   strictly before `./pika/index.ts` iff `tools?.browser === true`.
- * - `AGENT_OPTIONAL_MODULES` lists opt-in runtime modules (currently `council`)
- *   loaded only when explicitly enabled via `$PIKA_NODE_HOME/config.json`
- *   (`optionalModules`) or `PIKA_OPTIONAL_MODULES`, always inserted before
- *   `./pika/index.ts`.
+ * - `AGENT_OPTIONAL_MODULES` lists opt-in runtime modules (currently `council`
+ *   from `./orchestration/council.ts`) loaded only when explicitly enabled via
+ *   `$PIKA_NODE_HOME/config.json` (`optionalModules`) or `PIKA_OPTIONAL_MODULES`,
+ *   always inserted before `./pika/index.ts`.
  * - `AGENT_SKILL_DIRS` lists the 5 static prompt/skill-only module directories
  *   (no runtime entry point).
  */
@@ -21,11 +21,9 @@ export const AGENT_RUNTIME_MODULES = [
 	"./molt/index.ts",
 	"./language/index.ts",
 	"./spokesman/index.ts",
-	"./delegation/index.ts",
+	"./orchestration/index.ts",
 	"./selfdrive/index.ts",
 	"./session-name/index.ts",
-	"./subagents/src/index.ts",
-	"./herder/index.ts",
 	"./agent-browser/index.ts",
 	"./agent-desktop/index.ts",
 	"./agents-md/index.ts",
@@ -59,7 +57,7 @@ export interface OptionalAgentModule {
 
 export const AGENT_OPTIONAL_MODULES = {
 	council: {
-		entry: "./council/index.ts",
+		entry: "./orchestration/council.ts",
 	},
 } as const satisfies Record<string, OptionalAgentModule>;
 
@@ -74,7 +72,7 @@ export const AGENT_SKILL_DIRS = [
 ] as const;
 
 export const AGENT_SKILLS = [
-	"./herder/skills",
+	"./orchestration/skills",
 	"./agent-browser/skills",
 	"./agent-desktop/skills",
 ] as const;

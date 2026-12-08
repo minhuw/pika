@@ -208,13 +208,13 @@ describe("spokesman extension lifecycle", () => {
 		expect(h.notes.at(-1)?.message).toContain("Rewrote the latest response with gpt-5.4.");
 	});
 
-	it("stays listed in manifest after language and before delegation, with pika strictly last", async () => {
+	it("stays listed in manifest after language and before orchestration, with pika strictly last", async () => {
 		const { AGENT_RUNTIME_MODULES } = await import("../../manifest.ts");
 		const languageIdx = AGENT_RUNTIME_MODULES.indexOf("./language/index.ts");
 		expect(AGENT_RUNTIME_MODULES.slice(languageIdx, languageIdx + 3)).toEqual([
 			"./language/index.ts",
 			"./spokesman/index.ts",
-			"./delegation/index.ts",
+			"./orchestration/index.ts",
 		]);
 		expect(AGENT_RUNTIME_MODULES.at(-1)).toBe("./pika/index.ts");
 	});

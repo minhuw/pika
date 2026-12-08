@@ -458,7 +458,7 @@ function diffCommandParity(actualCommands: Iterable<string>, documentedCommands:
 
 describe("agent-modules manifest contracts", () => {
 	it("points every manifest.ts entry at an existing path and keeps expected counts", () => {
-		expect(AGENT_RUNTIME_MODULES).toHaveLength(17);
+		expect(AGENT_RUNTIME_MODULES).toHaveLength(15);
 		expect(AGENT_CONVERSATION_MODULES).toHaveLength(6);
 		expect(Object.keys(AGENT_OPTIONAL_MODULES)).toEqual(["council"]);
 		expect(AGENT_SKILL_DIRS).toHaveLength(5);
@@ -509,13 +509,13 @@ describe("agent-modules manifest contracts", () => {
 		const defaults = resolveRuntimeManifest();
 		expect(defaults.enabledOptional).toEqual([]);
 		expect(defaults.runtimeModules).toEqual([...AGENT_RUNTIME_MODULES]);
-		expect(defaults.runtimeModules).not.toContain("./council/index.ts");
+		expect(defaults.runtimeModules).not.toContain("./orchestration/council.ts");
 		expect(defaults.runtimeModules.at(-1)).toBe("./pika/index.ts");
 
 		const withCouncil = resolveRuntimeManifest(["council", "council", "unknown-module", "  "]);
 		expect(withCouncil.enabledOptional).toEqual(["council"]);
 		expect(withCouncil.runtimeModules).toHaveLength(AGENT_RUNTIME_MODULES.length + 1);
-		expect(withCouncil.runtimeModules.at(-2)).toBe("./council/index.ts");
+		expect(withCouncil.runtimeModules.at(-2)).toBe("./orchestration/council.ts");
 		expect(withCouncil.runtimeModules.at(-1)).toBe("./pika/index.ts");
 	});
 
@@ -553,7 +553,7 @@ describe("agent-modules manifest contracts", () => {
 
 	it("accounts for every module directory with a README.md and manifest entry", () => {
 		const moduleDirs = listModuleDirs();
-		expect(moduleDirs).toHaveLength(23);
+		expect(moduleDirs).toHaveLength(20);
 
 		const missingReadmes = moduleDirs.filter((dir) => !existsSync(path.join(modulesRoot, dir, "README.md")));
 		expect(

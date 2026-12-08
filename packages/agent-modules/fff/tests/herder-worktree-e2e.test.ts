@@ -6,14 +6,14 @@ import { type FauxResponseStep, fauxAssistantMessage, fauxProvider, fauxToolCall
 import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import { ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it } from "vitest";
-import { loadRoles } from "../../herder/src/agents/roles.ts";
-import { createPiAgentRunner } from "../../herder/src/agents/session.ts";
-import { cleanupRun } from "../../herder/src/deliver/deliver.ts";
-import { baseRef, integrationRef, worktreePath } from "../../herder/src/run/paths.ts";
-import { createRun } from "../../herder/src/run/store.ts";
-import { createStepExecutor } from "../../herder/src/steps/executor.ts";
-import { openVcs } from "../../herder/src/vcs/git.ts";
-import { createGitFixture, type GitFixture } from "../../herder/tests/support/git-fixture.ts";
+import { baseRef, integrationRef } from "../../orchestration/src/herder/config.ts";
+import { cleanupRun, createHerderStepExecutor } from "../../orchestration/src/herder/engine.ts";
+import { createRun } from "../../orchestration/src/herder/journal.ts";
+import { loadRoles } from "../../orchestration/src/roles.ts";
+import { WorkerRuntime } from "../../orchestration/src/runtime.ts";
+import { openVcs } from "../../orchestration/src/vcs.ts";
+import { worktreePath } from "../../orchestration/src/worktree.ts";
+import { createGitFixture, type GitFixture } from "../../orchestration/tests/support/git-fixture.ts";
 import { SHARED_BACKEND_KEY } from "../client.ts";
 import { CHILD_SESSION_HOOKS, type ChildSessionHook } from "../index.ts";
 import { createBackendTracker, createSessionHarness, createTempDirTracker, expectOk, withGlobalOverrides } from "./support/test-helpers.ts";
@@ -124,20 +124,20 @@ it("wires fff into Herder explorer/worker worktrees via child-session-hooks, res
 			const fffHooks = () => [...((globalStore[CHILD_SESSION_HOOKS] as Set<ChildSessionHook> | undefined) ?? [])];
 			expect(fffHooks().map((h) => h.name)).toContain("fff");
 
-			const executor = createStepExecutor({
+			const workerRuntime = new WorkerRuntime();
+			const executor = createHerderStepExecutor({
 				runId: store.runId,
 				store,
 				vcs,
-				roles: loadRoles({ overrideDir: join(agentDir, "herder", "agents") }),
+				runtime: workerRuntime,
+				ownerSessionId: "parent-main",
+				repo: "fixture",
+				roles: loadRoles({ agentDir, overrideDir: join(agentDir, "herder", "agents") }),
 				checks: [],
-				runner: createPiAgentRunner({
-					modelRuntime: runtime,
-					agentDir,
-					inheritModel: () => faux.getModel("main"),
-					inheritThinking: () => "low",
-					settings: () => SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } }),
-					sessions: { dir: store.paths.sessions, runId: store.runId, repo: "fixture", parentSessionId: "parent-main" },
-				}),
+				modelRuntime: runtime,
+				agentDir,
+				settingsManager: SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } }),
+				parentCtx: { model: faux.getModel("main"), thinkingLevel: "low" } as any,
 			});
 
 			let explorersReady = 0;

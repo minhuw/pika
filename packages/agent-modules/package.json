@@ -11,13 +11,13 @@
 		"./runtime-registry": "./runtime-registry.ts"
 	},
 	"scripts": {
-		"test": "vitest run magpie-provider goal/tests molt language spokesman delegation selfdrive council pika scratch agent-browser agents-md fff processes session-name agent-desktop commit continue-session recap quality writer && pnpm run test:subagents && pnpm run test:herder",
+		"test": "vitest run magpie-provider goal/tests molt language spokesman selfdrive pika scratch agent-browser agents-md fff processes session-name agent-desktop commit continue-session recap quality writer && pnpm run test:orchestration",
 		"test:agent-browser": "vitest run agent-browser",
 		"test:agent-desktop": "vitest run agent-desktop",
 		"test:agents-md": "vitest run agents-md",
 		"test:fff": "vitest run fff",
 		"test:processes": "vitest run processes",
-		"test:council": "vitest run council",
+		"test:orchestration": "vitest run --config orchestration/vitest.config.ts",
 		"test:scratch": "vitest run scratch",
 		"test:magpie-provider": "vitest run magpie-provider",
 		"test:commit": "vitest run commit",
@@ -29,17 +29,13 @@
 		"test:goal": "vitest run goal/tests",
 		"test:molt": "vitest run molt",
 		"test:language": "vitest run language",
-		"test:delegation": "vitest run delegation",
 		"test:selfdrive": "vitest run selfdrive",
 		"test:spokesman": "vitest run spokesman",
 		"test:session-name": "vitest run session-name",
-		"test:subagents": "vitest run --config subagents/vitest.config.ts",
 		"test:pika": "vitest run pika/",
 		"test:relay": "vitest run pika/tests/relay",
 		"test:recall": "vitest run pika/tests/recall",
-		"test:herder": "vitest run --config herder/vitest.config.ts",
-		"typecheck": "tsc -p tsconfig.json && pnpm run typecheck:subagents",
-		"typecheck:subagents": "tsc -p subagents/tsconfig.json"
+		"typecheck": "tsc -p tsconfig.json"
 	},
 	"dependencies": {
 		"@ff-labs/fff-node": "0.11.0",

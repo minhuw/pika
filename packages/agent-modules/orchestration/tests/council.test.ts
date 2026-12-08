@@ -1,0 +1,151 @@
+import { describe, expect, it } from "vitest";
+import {
+	assertCouncilModelsAvailable,
+	buildRound2Prompt,
+	COUNCIL_MEMBERS,
+	COUNCIL_REPORT_MESSAGE_TYPE,
+	registerCouncil,
+	resolveCouncilMembers,
+	rotatePeersForMember,
+	scrubModelIdentity,
+} from "../src/council/index.ts";
+import { OrchestrationKernel } from "../src/kernel.ts";
+import { WorkerRuntime } from "../src/runtime.ts";
+import { createMockPiHarness } from "./support/git-fixture.ts";
+
+function fakeModelRegistry(available: string[] = Object.values(COUNCIL_MEMBERS).map((m) => m.model)) {
+	const set = new Set(available);
+	return {
+		find(provider: string, modelId: string) {
+			const key = `${provider}/${modelId}`;
+			return set.has(key) ? { provider, id: modelId } : undefined;
+		},
+		getAvailable() {
+			return [...set].map((k) => {
+				const [provider, ...rest] = k.split("/");
+				return { provider: provider!, id: rest.join("/") };
+			});
+		},
+		hasConfiguredAuth: () => true,
+	};
+}
+
+describe("Council direct WorkerRuntime deliberation", () => {
+	it("rotates peers, scrubs model identities, and rejects unknown models or model overrides", () => {
+		const specs = resolveCouncilMembers(["caspar", "melchior", "balthasar"]);
+		expect(specs).toHaveLength(3);
+		expect(() => resolveCouncilMembers(["caspar"])).toThrow(/at least 2/);
+
+		const peers = rotatePeersForMember(
+			[
+				{ member: "caspar", proposal: "P1" },
+				{ member: "melchior", proposal: "P2" },
+				{ member: "balthasar", proposal: "P3" },
+			],
+			0,
+		);
+		expect(peers.map((p) => [p.label, p.member])).toEqual([
+			["Peer A", "melchior"],
+			["Peer B", "balthasar"],
+		]);
+
+		const scrubbed = scrubModelIdentity(`I am ${COUNCIL_MEMBERS.caspar.model} (${COUNCIL_MEMBERS.caspar.role}).`);
+		expect(scrubbed).not.toContain(COUNCIL_MEMBERS.caspar.model);
+		expect(scrubbed).toContain("[redacted-advisor]");
+
+		const r2 = buildRound2Prompt({ topic: "Design X", peers: [{ label: "Peer A", text: COUNCIL_MEMBERS.melchior.model }] });
+		expect(r2).not.toContain(COUNCIL_MEMBERS.melchior.model);
+
+		expect(() => assertCouncilModelsAvailable(specs, fakeModelRegistry([COUNCIL_MEMBERS.caspar.model]))).toThrow(/unavailable/);
+	});
+
+	it("runs 2-round deliberation directly on WorkerRuntime and delivers council-report follow-up", async () => {
+		const seenPrompts: Array<{ role: string; round: number; prompt: string }> = [];
+		const counts = new Map<string, number>();
+
+		const runtime = new WorkerRuntime({
+			executor: async (ctx) => {
+				const round = (counts.get(ctx.workerId) ?? 0) + 1;
+				counts.set(ctx.workerId, round);
+				seenPrompts.push({ role: ctx.role.name, round, prompt: ctx.request.prompt });
+				return {
+					text: round === 1 ? `Proposal from ${ctx.role.name} (${ctx.request.model})` : `Revised design from ${ctx.role.name}`,
+					usage: { input: 5, output: 5 },
+				};
+			},
+		});
+		const kernel = new OrchestrationKernel(runtime);
+		const h = createMockPiHarness({ sessionId: "council-s1", modelRegistry: fakeModelRegistry() });
+		registerCouncil(h.pi, kernel);
+		await h.emitLifecycle("session_start", { reason: "startup" });
+
+		const tool = h.tools.get("council");
+		expect(tool.defaultActive).toBe(false);
+
+		// Reject explicit model override.
+		await expect(
+			tool.execute("bad", { topic: "Architecture", model: "openai/other" }, undefined, undefined, h.ctx),
+		).rejects.toThrow(/Model overrides are not permitted/);
+
+		const receipt = await tool.execute(
+			"c-1",
+			{ topic: "Unified orchestration design", rounds: 2, members: ["caspar", "melchior"] },
+			undefined,
+			undefined,
+			h.ctx,
+		);
+		expect(receipt.details.councilId).toMatch(/^council-/);
+
+		// Wait briefly for async R1 + R2 to settle and deliver report.
+		await new Promise((resolve) => setTimeout(resolve, 50));
+
+		expect(seenPrompts).toHaveLength(4); // 2 R1 + 2 R2
+		const r2Prompts = seenPrompts.filter((p) => p.round === 2);
+		for (const p of r2Prompts) {
+			expect(p.prompt).toContain("Peer A");
+			expect(p.prompt).not.toContain(COUNCIL_MEMBERS.caspar.model);
+			expect(p.prompt).not.toContain(COUNCIL_MEMBERS.melchior.model);
+		}
+
+		const reportMsg = h.sentMessages.find((m) => m.message.customType === COUNCIL_REPORT_MESSAGE_TYPE);
+		expect(reportMsg).toBeDefined();
+		expect(reportMsg!.message.content).toContain("Round 1 — Independent Proposals");
+		expect(reportMsg!.message.content).toContain("Round 2 — Cross-Examination");
+		expect(kernel.getSnapshot("council-s1")?.councils[0]?.status).toBe("completed");
+		expect(kernel.countActive("council-s1")).toBe(0);
+
+		await h.emitLifecycle("session_shutdown");
+		await runtime.disposeSession("council-s1");
+	});
+
+	it("cancels an in-flight council deliberation via OrchestrationHostBridge council_stop", async () => {
+		const runtime = new WorkerRuntime({
+			executor: async (ctx) =>
+				new Promise((resolve) => {
+					ctx.signal.addEventListener("abort", () => resolve({ text: "", aborted: true, usage: { input: 0, output: 0 } }));
+				}),
+		});
+		const kernel = new OrchestrationKernel(runtime);
+		const h = createMockPiHarness({ sessionId: "council-stop-1", modelRegistry: fakeModelRegistry() });
+		registerCouncil(h.pi, kernel);
+		await h.emitLifecycle("session_start", { reason: "startup" });
+
+		const receipt = await h.tools.get("council").execute(
+			"c-stop",
+			{ topic: "Slow question", rounds: 2, members: ["caspar", "balthasar"] },
+			undefined,
+			undefined,
+			h.ctx,
+		);
+		const councilId = receipt.details.councilId as string;
+		expect(kernel.countActive("council-stop-1")).toBe(2);
+
+		const res = await kernel.bridge.dispatchCommand("council-stop-1", { action: "council_stop", councilId });
+		expect(res.ok).toBe(true);
+		expect(kernel.countActive("council-stop-1")).toBe(0);
+		expect(kernel.getSnapshot("council-stop-1")?.councils[0]?.running).toBe(false);
+
+		await h.emitLifecycle("session_shutdown");
+		await runtime.disposeSession("council-stop-1");
+	});
+});

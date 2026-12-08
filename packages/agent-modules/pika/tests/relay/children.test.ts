@@ -11,10 +11,10 @@ import { RELAY_TOOLS, relayStatus, relaySuite, setCredentials, sleep, waitFor, w
 const s = relaySuite({ credentials: false });
 const CHILD_STATUS = "this is a child session (a subagent or Herder step); relay connects only top-level sessions";
 const relayPath = fileURLToPath(new URL("../../relay/index.ts", import.meta.url));
-const subagentsPath = fileURLToPath(new URL("../../../subagents/src/index.ts", import.meta.url));
+const orchestrationPath = fileURLToPath(new URL("../../../orchestration/index.ts", import.meta.url));
 const registered = () => [...((globalThis as Record<symbol, Set<ChildSessionHook> | undefined>)[CHILD_SESSION_HOOKS] ?? [])];
 const hookNames = () => registered().map((h) => h.name);
-const delegateCall = () => fauxAssistantMessage([fauxToolCall("Agent", { subagent_type: "worker", description: "child task", prompt: "Say done." })], { stopReason: "toolUse" });
+const delegateCall = () => fauxAssistantMessage([fauxToolCall("worker", { action: "spawn", role: "worker", description: "child task", prompt: "Say done." })], { stopReason: "toolUse" });
 async function installRelayExt() {
 	await mkdir(join(s.workspace.agentDir, "extensions"), { recursive: true });
 	await writeFile(join(s.workspace.agentDir, "extensions", "relay.ts"), `export { default } from ${JSON.stringify(relayPath)};\n`);
@@ -71,7 +71,7 @@ it("disconnects a session the child hook claims after relay already decided", as
 	expect([relayStatus(child.id), child.session.getAllTools().filter((t) => RELAY_TOOLS.includes(t.name)).map((t) => t.exposure)]).toEqual([CHILD_STATUS, ["hidden", "hidden", "hidden"]]);
 });
 
-it("keeps a real Subagents child offline while its parent is online", async () => {
+it("keeps a real orchestration worker child offline while its parent is online", async () => {
 	setCredentials(s.relay.url);
 	await installRelayExt();
 	const childIds: string[] = [];
@@ -79,18 +79,18 @@ it("keeps a real Subagents child offline while its parent is online", async () =
 	const hooks = (globalThis as Record<symbol, Set<ChildSessionHook>>)[CHILD_SESSION_HOOKS] ??= new Set();
 	hooks.add(witness);
 	try {
-		const parent = await s.online({ extensionPaths: [subagentsPath] });
-		let childStatus: string | undefined;
-		await parent.ask("delegate it", delegateCall(), () => { childStatus = relayStatus(childIds[0]!); return fauxAssistantMessage("child done"); }, "parent done");
+		const parent = await s.online({ extensionPaths: [orchestrationPath] });
+		let childMarked = false;
+		await parent.ask("delegate it", delegateCall(), () => { childMarked = shared().children.has(childIds[0]!); return fauxAssistantMessage("child done"); }, "parent done");
 		await waitReply(parent, "parent done", 20_000);
-		expect([childIds.length, childStatus, s.relay.hellos().map((h) => h.id), s.relay.upgrades.length]).toEqual([1, CHILD_STATUS, [parent.id], 1]);
+		expect([childIds.length, childMarked, relayStatus(childIds[0]!), s.relay.hellos().map((h) => h.id), s.relay.upgrades.length]).toEqual([1, true, undefined, [parent.id], 1]);
 	} finally { hooks.delete(witness); }
 }, 30_000);
 
-it("gives a real Subagents child no relay tools when pika is logged out and no hook marks it", async () => {
+it("gives a real orchestration worker child no relay tools when pika is logged out and no relay hook marks it", async () => {
 	await installRelayExt();
-	const parent = await s.open({ extensionPaths: [subagentsPath] });
-	expect(registered()).toEqual([]);
+	const parent = await s.open({ extensionPaths: [orchestrationPath] });
+	expect(hookNames()).not.toContain("relay");
 	const requests: string[] = [];
 	await parent.ask("delegate it", (ctx) => (requests.push(JSON.stringify(ctx.messages)), delegateCall()), (ctx) => (requests.push(JSON.stringify(ctx.messages)), fauxAssistantMessage("child done")), "parent done");
 	await waitReply(parent, "parent done", 20_000);
