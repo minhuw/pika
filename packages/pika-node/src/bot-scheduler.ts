@@ -349,18 +349,19 @@ export function prevCronOccurrence(
 
 const INTERVAL_TOKEN_RE = /(\d+)\s*([smhd])/gi;
 
-/** Parses an interval duration string like `30m`, `4h`, `60s`, `1d`, or `1h30m` into milliseconds. */
+/** Parses an interval duration string like `30m`, `4h`, `60s`, `1d`, `1h30m`, or `every 4h` into milliseconds. */
 export function parseIntervalMs(spec: string): number {
-	const trimmed = spec.trim();
+	const trimmed = spec.trim().replace(/^every\s+/i, "").trim();
 	if (!trimmed) throw new Error("empty interval spec");
 	let totalMs = 0;
 	let consumed = 0;
 	INTERVAL_TOKEN_RE.lastIndex = 0;
 	for (const match of trimmed.matchAll(INTERVAL_TOKEN_RE)) {
-		if (match.index !== consumed) {
+		const gap = trimmed.slice(consumed, match.index);
+		if (gap.trim().length > 0) {
 			throw new Error(`invalid interval spec "${spec}"`);
 		}
-		consumed += match[0].length;
+		consumed = (match.index ?? 0) + match[0].length;
 		const qty = Number.parseInt(match[1]!, 10);
 		const unit = match[2]!.toLowerCase();
 		if (!Number.isSafeInteger(qty) || qty <= 0) {
@@ -369,7 +370,7 @@ export function parseIntervalMs(spec: string): number {
 		const mult = unit === "s" ? 1_000 : unit === "m" ? 60_000 : unit === "h" ? 3_600_000 : 86_400_000;
 		totalMs += qty * mult;
 	}
-	if (consumed !== trimmed.length || totalMs < MIN_INTERVAL_MS || totalMs > MAX_INTERVAL_MS) {
+	if (consumed === 0 || consumed !== trimmed.length || totalMs < MIN_INTERVAL_MS || totalMs > MAX_INTERVAL_MS) {
 		throw new Error(`invalid interval spec "${spec}" (must be between 1s and 366d)`);
 	}
 	return totalMs;
@@ -571,7 +572,7 @@ export function buildScheduledJobsForBot(
 		let scheduleKind: "cron" | "interval" = "interval";
 		let scheduleSpec: string;
 		if (rawSpec) {
-			if (rawSpec.split(/\s+/).length === 5) {
+			if (!/^every\s+/i.test(rawSpec) && rawSpec.split(/\s+/).length === 5) {
 				scheduleKind = "cron";
 				scheduleSpec = rawSpec;
 			} else {

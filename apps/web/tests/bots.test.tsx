@@ -15,6 +15,10 @@ import type {
 } from "../src/nodes/contract";
 import { railAgents } from "../src/nodes/workspace/AgentRail";
 import { type BotDetailData, BotsCanvas, type BotsCanvasProps, BotsSidebar, type BotWorkspaceTab } from "../src/nodes/workspace/BotsView";
+import { parseLookAroundScheduleInput } from "../src/nodes/workspace/bots/BotAutomationsTab";
+import { resolveBotChatModelSelection } from "../src/nodes/workspace/bots/BotChatTab";
+import { saveLastSelection } from "../src/nodes/workspace/modelPreferences";
+import { mergeBotNeeds } from "../src/pages/workspace/useBotsWorkspace";
 import { nodeCrypto, settle } from "./support/fakeNode";
 import { connectFakeClient, jsonResponse, makeAgent, reply } from "./support/workspace";
 
@@ -637,5 +641,175 @@ describe("BotsCanvas 4-tab workspace", () => {
 		const offlineEl = q("[data-bot-chat-offline]")!;
 		expect(offlineEl.textContent).toContain("gpu-dev-01 is offline");
 		expect(q("[data-bot-move-cta]", offlineEl)?.textContent).toContain("Move to another machine");
+	});
+
+	it("prevents stale open live needs from overwriting server-resolved needs and syncs NodesClient cache", async () => {
+		const serverResolved = sampleNeed({
+			id: "need_1",
+			status: "resolved",
+			resolution: "Approved via HTTP",
+			resolvedAt: NOW_ISO,
+		});
+		const staleLiveOpen = sampleNeed({ id: "need_1", status: "open" });
+		const brandNewLive = sampleNeed({ id: "need_2", status: "open", createdAt: new Date(Date.now() + 5_000).toISOString() });
+
+		const merged = mergeBotNeeds([serverResolved], [staleLiveOpen, brandNewLive]);
+		expect(merged.find((n) => n.id === "need_1")?.status).toBe("resolved");
+		expect(merged.find((n) => n.id === "need_1")?.resolution).toBe("Approved via HTTP");
+		expect(merged.find((n) => n.id === "need_2")?.status).toBe("open");
+
+		// NodesClient.syncBotNeed updates cached botNeeds immediately upon HTTP resolve
+		const { client, node } = await connectFakeClient({
+			nodeId: "n1",
+			capabilities: ["terminal", "files", "status", "agent", "bot"],
+			agents: [],
+			checkouts: [],
+		});
+		await node.send({ type: "bot.need.updated", need: staleLiveOpen } as NodeMessage);
+		await settle(15);
+		expect(client.getSnapshot().nodes[0]?.botNeeds?.get("bot_1")?.[0]?.status).toBe("open");
+
+		client.syncBotNeed("n1", serverResolved);
+		expect(client.getSnapshot().nodes[0]?.botNeeds?.get("bot_1")?.[0]?.status).toBe("resolved");
+		client.dispose();
+		await act(() => settle(10));
+	});
+
+	it("parses provider/model & bare defaultModel cleanly, resets BotChatTab on bot switch, and ignores automated runs in Chat tab", async () => {
+		const providers = [
+			{
+				providerId: "anthropic",
+				name: "Anthropic",
+				configured: true,
+				models: [{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" }],
+			},
+			{
+				providerId: "openai",
+				name: "OpenAI",
+				configured: true,
+				models: [{ id: "gpt-5", name: "GPT-5" }],
+			},
+		];
+
+		// Splitting provider/model never pairs with unrelated prefs.lastModel.provider
+		expect(
+			resolveBotChatModelSelection("anthropic/claude-sonnet-4-5", providers, { provider: "openai", modelId: "gpt-5" }),
+		).toEqual({ provider: "anthropic", modelId: "claude-sonnet-4-5" });
+		// Bare model ID resolves provider from catalog
+		expect(
+			resolveBotChatModelSelection("claude-sonnet-4-5", providers, { provider: "openai", modelId: "gpt-5" }),
+		).toEqual({ provider: "anthropic", modelId: "claude-sonnet-4-5" });
+		// Unknown bare model ID does NOT inherit unrelated provider
+		expect(
+			resolveBotChatModelSelection("custom-local-model", providers, { provider: "openai", modelId: "gpt-5" }),
+		).toEqual({ modelId: "custom-local-model" });
+
+		// Switching bot mounts fresh BotChatTab via key={bot.id} with each bot's own model/thinking
+		saveLastSelection({ provider: "openai", modelId: "gpt-5", thinking: "low" }, { favorites: [], recents: [] });
+		const botA = sampleBot({ id: "bot_a", name: "Bot A", defaultModel: "anthropic/claude-sonnet-4-5", defaultThinking: "high" });
+		const botB = sampleBot({ id: "bot_b", name: "Bot B", defaultModel: "openai/gpt-5", defaultThinking: "low" });
+		const onSpawnBotChat = vi.fn().mockResolvedValue(undefined);
+		const baseProps = makeBotCanvasProps({
+			activeTab: "chat",
+			bots: [botA, botB],
+			detail: { bot: botA, automations: [], webhooks: [], runs: [], needs: [] },
+			providersByNode: new Map([["n1", providers]]),
+			onSpawnBotChat,
+		});
+		const { rerender, unmount } = render(<BotsCanvas {...baseProps} />);
+		fireEvent.change(q<HTMLTextAreaElement>("[data-composer-textarea]")!, { target: { value: "Hello A" } });
+		fireEvent.click(q("[data-composer-send]")!);
+		await waitFor(() =>
+			expect(onSpawnBotChat).toHaveBeenCalledWith(
+				"n1",
+				"bot_a",
+				expect.objectContaining({ provider: "anthropic", model: "claude-sonnet-4-5", thinking: "high" }),
+			),
+		);
+
+		rerender(
+			<BotsCanvas
+				{...baseProps}
+				detail={{ bot: botB, automations: [], webhooks: [], runs: [], needs: [] }}
+			/>,
+		);
+		fireEvent.change(q<HTMLTextAreaElement>("[data-composer-textarea]")!, { target: { value: "Hello B" } });
+		fireEvent.click(q("[data-composer-send]")!);
+		await waitFor(() =>
+			expect(onSpawnBotChat).toHaveBeenCalledWith(
+				"n1",
+				"bot_b",
+				expect.objectContaining({ provider: "openai", model: "gpt-5", thinking: "low" }),
+			),
+		);
+		unmount();
+
+		// Automated background bot runs do NOT hijack the interactive Chat tab
+		const interactiveChat = makeAgent({
+			agentId: "ag-chat",
+			kind: "bot",
+			botId: "bot_1",
+			botPermissionMode: "propose-only",
+			botTriggerKind: "chat",
+			updatedAt: 1_000,
+		});
+		const newerAutomatedRun = makeAgent({
+			agentId: "ag-look-around",
+			kind: "bot",
+			botId: "bot_1",
+			botPermissionMode: "read-only",
+			botTriggerKind: "look_around",
+			updatedAt: 9_999,
+		});
+		const autoProps = makeBotCanvasProps({
+			activeTab: "chat",
+			nodes: [makeNode("n1", "mac-studio", { agents: [interactiveChat, newerAutomatedRun] })],
+		});
+		const autoView = render(<BotsCanvas {...autoProps} />);
+		expect(q("[data-bot-chat-active='ag-chat']")).not.toBeNull();
+		expect(q("[data-bot-chat-active='ag-look-around']")).toBeNull();
+		autoView.unmount();
+	});
+
+	it("normalizes Look around interval schedules, preserves maxProposalsPerDay = 0, and validates absolute CWD in Identity tab", async () => {
+		expect(parseLookAroundScheduleInput("every 4h")).toEqual({ intervalMinutes: 240, scheduleSpec: "4h" });
+		expect(parseLookAroundScheduleInput("every 1d")).toEqual({ intervalMinutes: 1440, scheduleSpec: "1d" });
+		expect(parseLookAroundScheduleInput("every 240m")).toEqual({ intervalMinutes: 240 });
+		expect(parseLookAroundScheduleInput("0 */4 * * *")).toEqual({ scheduleSpec: "0 */4 * * *" });
+		expect("error" in parseLookAroundScheduleInput("not-a-schedule")).toBe(true);
+
+		const autoProps = makeBotCanvasProps({ activeTab: "automations" });
+		const autoView = render(<BotsCanvas {...autoProps} />);
+		fireEvent.change(q<HTMLInputElement>("[data-look-around-schedule]")!, { target: { value: "every 4h" } });
+		fireEvent.change(q<HTMLInputElement>("[data-look-around-cap]")!, { target: { value: "0" } });
+		const saveLookBtn = Array.from(document.querySelectorAll("button")).find(
+			(btn) => btn.textContent?.trim() === "Save" && btn.closest("[data-proactive-look-around]"),
+		)!;
+		fireEvent.click(saveLookBtn);
+		await waitFor(() =>
+			expect(autoProps.onUpdateBot).toHaveBeenCalledWith(
+				"bot_1",
+				expect.objectContaining({
+					lookAround: expect.objectContaining({
+						intervalMinutes: 240,
+						scheduleSpec: "4h",
+						maxProposalsPerDay: 0,
+					}),
+				}),
+			),
+		);
+		autoView.unmount();
+
+		const idProps = makeBotCanvasProps({ activeTab: "identity" });
+		render(<BotsCanvas {...idProps} />);
+		const modelInput = q<HTMLInputElement>("[data-bot-settings-model]")!;
+		const cwdInput = q<HTMLInputElement>("[data-bot-settings-cwd]")!;
+		expect(modelInput.placeholder).toContain("anthropic/");
+		expect(cwdInput.placeholder.startsWith("/")).toBe(true);
+
+		fireEvent.change(cwdInput, { target: { value: "~/relative/path" } });
+		fireEvent.click(q("[data-save-bot-settings]")!);
+		await waitFor(() => expect(q("[role='alert']")?.textContent).toContain("absolute path"));
+		expect(idProps.onUpdateBot).not.toHaveBeenCalled();
 	});
 });

@@ -1064,6 +1064,24 @@ pub fn list_bot_needs(
     }
 }
 
+pub fn list_bot_needs_for_node(
+    r: &dyn MetaRead,
+    node_id: &str,
+    limit: usize,
+) -> Result<Vec<BotNeedRow>> {
+    r.query_map(
+        "SELECT n.id, n.bot_id, n.run_id, n.host_node_id, n.kind, n.title, n.body, \
+                n.metadata_json, n.status, n.resolution, n.created_at, n.resolved_at \
+         FROM bot_needs n \
+         JOIN bots b ON b.id = n.bot_id \
+         WHERE b.host_node_id = ?1 \
+         ORDER BY CASE WHEN n.status = 'open' THEN 0 ELSE 1 END, n.created_at DESC, n.id DESC \
+         LIMIT ?2",
+        sql_params!(node_id, limit.clamp(1, 1000) as i64),
+        need_from_row,
+    )
+}
+
 pub fn update_bot_need(tx: &mut dyn MetaTx, row: &BotNeedRow) -> Result<usize> {
     assert_row_bound(
         "bot_needs",

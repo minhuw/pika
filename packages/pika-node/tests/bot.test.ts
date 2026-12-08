@@ -25,6 +25,9 @@ import {
 	isBotNeedRecord,
 	isBotRecord,
 	isBotRunRecord,
+	LIMITS,
+	parseNodeMessage,
+	utf8Length,
 	type BotAutomation,
 	type BotNeedRecord,
 	type BotRecord,
@@ -33,7 +36,10 @@ import {
 } from "@pika/protocol/protocol";
 import {
 	createBotMaxTurnsGuardExtension,
+	isBotToolAllowedByConfig,
+	resolveBotEffectiveTools,
 	resolveBotModulePaths,
+	resolveInitialModel,
 } from "../src/agent-host.ts";
 import {
 	botDirectory,
@@ -1090,5 +1096,272 @@ describe("Daemon bot.* RPCs, real agent-host BotHostBridge, machine-change aware
 		});
 		expect(legacySpawn.agent.kind).toBe("agent");
 		expect(legacySpawn.agent.sessionModes ?? []).not.toContain("selfdrive");
+	}, 45_000);
+
+	it("reconciles server-resolved needs, sanitizes malformed/oversized wire events, syncs soulMd & clearUndo, and parses every-prefixed Look around intervals", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+
+		const syncCalls: Array<{ method: string; url: string; body: Record<string, unknown> }> = [];
+		const daemon = new Daemon({
+			paths: home,
+			nodeId: () => "node-1",
+			nodeName: () => "mac-1",
+			agentOptions: {
+				workerPath: MOCK_AGENT_WORKER,
+			},
+			botOptions: {
+				getServer: () => ({ url: "http://127.0.0.1:9999", credential: `pkn_${"a".repeat(43)}` }),
+				fetchFn: (async (input, init) => {
+					const url = String(input);
+					const method = init?.method ?? "GET";
+					const body = typeof init?.body === "string" && init.body ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+					syncCalls.push({ method, url, body });
+					return new Response(JSON.stringify({ ok: true, bot: { revision: 10 } }), {
+						status: 200,
+						headers: { "content-type": "application/json" },
+					});
+				}) as typeof fetch,
+			},
+		});
+		cleanups.push(() => daemon.shutdown());
+
+		// `validate: true` asserts EVERY outbound event parses cleanly with `parseNodeMessage` (no protocol_error teardown!)
+		const { client } = connectDaemonPeer(daemon, { role: "admin", validate: true });
+		const events = client.inbox.messages;
+
+		// Finding 6: parseIntervalMs supports leading "every " and day units, and Look around builds cleanly
+		expect(parseIntervalMs("every 240m")).toBe(240 * 60_000);
+		expect(parseIntervalMs("every 4h")).toBe(4 * 3_600_000);
+		expect(parseIntervalMs("every 1d")).toBe(86_400_000);
+		expect(parseIntervalMs("every 1h 30m")).toBe(90 * 60_000);
+		const lookJobs = buildScheduledJobsForBot(
+			makeBot({
+				lookAround: { enabled: true, scheduleSpec: "every 4h", maxProposalsPerDay: 2 },
+			}),
+			[],
+			Date.parse("2026-06-15T12:00:00.000Z"),
+		);
+		const lookJob = lookJobs.find((j) => j.jobKey === LOOK_AROUND_JOB_KEY);
+		expect(lookJob?.scheduleKind).toBe("interval");
+		expect(evaluateJobSchedule(lookJob!, Date.parse("2026-06-15T16:00:00.000Z")).dueNow).toBe(true);
+
+		// Finding 2: Malformed fields + >128 automations + oversized bot payload are defensively sanitized & capped under 768 KiB
+		const oversizedAutomations: BotAutomation[] = Array.from({ length: 140 }, (_, i) => ({
+			id: `auto_${i}`,
+			botId: "bot_dirty",
+			name: `Auto ${i}`,
+			prompt: "x".repeat(8 * 1024),
+			triggerKind: "interval",
+			scheduleSpec: "1h",
+			timezone: "UTC",
+			cwd: "~/relative-should-be-dropped" as unknown as string,
+			enabled: true,
+			createdAt: "2026-06-15T12:00:00.000Z",
+			updatedAt: "2026-06-15T12:00:00.000Z",
+		}));
+		await daemon.bots.applyServerSyncSnapshot({
+			bots: [
+				makeBot({
+					id: "bot_dirty",
+					slug: "dirty-bot",
+					soulMd: "S".repeat(200 * 1024),
+					memoryMd: "M".repeat(200 * 1024),
+					defaultCwd: "~/relative/bad",
+					defaultModel: "bad model with spaces",
+					defaultThinking: "turbo" as unknown as BotRecord["defaultThinking"],
+					tools: { mcp: "nope" as unknown as boolean, web: false },
+					hasUndo: true,
+					prevMemoryMd: "Prev memory from old host",
+					openNeedsCount: 3,
+				}),
+			],
+			automations: oversizedAutomations,
+			needs: [],
+		});
+
+		const dirtyUpdated = events.filter((e) => e.type === "bot.updated" && (e.bot as BotRecord).id === "bot_dirty").at(-1);
+		expect(dirtyUpdated?.type).toBe("bot.updated");
+		if (dirtyUpdated?.type === "bot.updated") {
+			const dirtyBot = dirtyUpdated.bot as BotRecord;
+			expect(isBotRecord(dirtyBot)).toBe(true);
+			expect(parseNodeMessage(JSON.parse(JSON.stringify(dirtyUpdated))).ok).toBe(true);
+			expect(utf8Length(JSON.stringify(dirtyBot))).toBeLessThanOrEqual(LIMITS.maxAgentEventBytes);
+			expect(dirtyBot.defaultCwd).toBeUndefined();
+			expect(dirtyBot.defaultModel).toBeUndefined();
+			expect(dirtyBot.defaultThinking).toBeUndefined();
+			expect(dirtyBot.tools).toEqual({ web: false });
+			// Empty server needs[] reconciles openNeedsCount to 0 (no Math.max inflation!)
+			expect(dirtyBot.openNeedsCount).toBe(0);
+		}
+
+		// Finding 4: prevMemoryMd materialized from server sync on fresh host -> readMemory & undoMemory work cleanly
+		const readMoved = daemon.bots.readMemory({ botId: "bot_dirty" });
+		expect(readMoved.hasUndo).toBe(true);
+		const undoneMoved = await daemon.bots.undoMemory({ botId: "bot_dirty" });
+		expect(undoneMoved).toEqual({ memoryMd: "Prev memory from old host", hasUndo: false });
+		expect(
+			syncCalls.some(
+				(c) =>
+					c.method === "POST" &&
+					c.url.includes("/bots/bot_dirty/memory") &&
+					c.body.clearUndo === true &&
+					c.body.saveUndo === false,
+			),
+		).toBe(true);
+
+		// Finding 4: soulMd-only bot.memory.write syncs to server!
+		syncCalls.length = 0;
+		const soulWrite = await daemon.bots.writeMemory({ botId: "bot_dirty", soulMd: "# Fresh Soul Only" });
+		expect(soulWrite.soulMd).toBe("# Fresh Soul Only");
+		expect(
+			syncCalls.some(
+				(c) =>
+					c.method === "POST" &&
+					c.url.includes("/bots/bot_dirty/memory") &&
+					c.body.soulMd === "# Fresh Soul Only" &&
+					c.body.memoryMd === undefined,
+			),
+		).toBe(true);
+
+		// Finding 1 & Finding 2: reportNeed with unsafe workerBranch sanitizes branch; server sync resolving need updates local state, emits bot.need.updated, and lowers openNeedsCount to 0
+		const rep = await daemon.bots.reportNeedFromBridge("bot_dirty", undefined, {
+			kind: "proposal",
+			title: "Review patch",
+			body: "Details",
+			workerBranch: "-unsafe-leading-dash",
+		});
+		expect(rep.ok).toBe(true);
+		const createdNeed = daemon.bots.listNeeds({ botId: "bot_dirty" }).needs[0]!;
+		expect(createdNeed.metadata?.workerBranch).toBeUndefined();
+		expect(daemon.bots.list().bots.find((b) => b.id === "bot_dirty")?.openNeedsCount).toBe(1);
+
+		events.length = 0;
+		await daemon.bots.applyServerSyncSnapshot({
+			bots: [makeBot({ id: "bot_dirty", slug: "dirty-bot", openNeedsCount: 0 })],
+			automations: [],
+			needs: [
+				{
+					...createdNeed,
+					status: "resolved",
+					resolution: "Approved via Web",
+					resolvedAt: "2026-06-15T13:00:00.000Z",
+				},
+			],
+		});
+		expect(
+			events.some((e) => {
+				if (e.type !== "bot.need.updated") return false;
+				const need = e.need as BotNeedRecord;
+				return need.id === createdNeed.id && need.status === "resolved" && need.resolution === "Approved via Web";
+			}),
+		).toBe(true);
+		expect(daemon.bots.list().bots.find((b) => b.id === "bot_dirty")?.openNeedsCount).toBe(0);
+		expect(daemon.bots.listNeeds({ botId: "bot_dirty", status: "open" }).needs).toHaveLength(0);
+	});
+
+	it("supports bare defaultModel lookup, distinguishes botTriggerKind on chat vs automated runs, and enforces bot.tools in full-access", async () => {
+		// Unit verification for resolveInitialModel (Finding 3) & resolveBotEffectiveTools (Finding 8)
+		const fauxModelA = { provider: "anthropic", id: "claude-sonnet-4-5" } as unknown as ReturnType<
+			Parameters<typeof resolveInitialModel>[0]["getModel"]
+		>;
+		const fauxModelB = { provider: "openai", id: "gpt-5" } as unknown as ReturnType<
+			Parameters<typeof resolveInitialModel>[0]["getModel"]
+		>;
+		const fakeRuntime = {
+			getModel: (p: string, m: string) =>
+				p === "anthropic" && m === "claude-sonnet-4-5"
+					? fauxModelA
+					: p === "openai" && m === "gpt-5"
+						? fauxModelB
+						: undefined,
+			getAvailableSnapshot: () => [fauxModelA!, fauxModelB!],
+			getModels: () => [fauxModelA!, fauxModelB!],
+			hasConfiguredAuth: () => true,
+		};
+		expect(resolveInitialModel(fakeRuntime, "anthropic", "claude-sonnet-4-5")).toBe(fauxModelA);
+		expect(resolveInitialModel(fakeRuntime, undefined, "anthropic/claude-sonnet-4-5")).toBe(fauxModelA);
+		expect(resolveInitialModel(fakeRuntime, undefined, "claude-sonnet-4-5")).toBe(fauxModelA);
+		expect(resolveInitialModel(fakeRuntime, undefined, "gpt-5")).toBe(fauxModelB);
+
+		const fullDisabled = resolveBotEffectiveTools("full-access", { mcp: false, web: false, memory: false });
+		expect(fullDisabled).toEqual({ browser: false, desktop: false, mcp: false, memory: false, web: false });
+		expect(isBotToolAllowedByConfig("mcp__github__list_prs", fullDisabled, false)).toBe(false);
+		expect(isBotToolAllowedByConfig("tool_search", fullDisabled, false)).toBe(false);
+		expect(isBotToolAllowedByConfig("codemode", fullDisabled, false)).toBe(false);
+		expect(isBotToolAllowedByConfig("mcp__magpie_web_search__web_search", fullDisabled, false)).toBe(false);
+		expect(isBotToolAllowedByConfig("bot_update_memory", fullDisabled, false)).toBe(false);
+		expect(isBotToolAllowedByConfig("bot_update_memory", fullDisabled, true)).toBe(true);
+
+		// End-to-end real agent-host verification: bare defaultModel ("test-small"), botTriggerKind, and full-access tools.memory=false
+		const home = tempHome();
+		const ws = tempWorkspace();
+		cleanups.push(() => {
+			home.cleanup();
+			ws.cleanup();
+		});
+		ensureDirs(home);
+
+		const daemon = new Daemon({
+			paths: home,
+			nodeId: () => "node-full",
+			nodeName: () => "mac-full",
+			agentOptions: {
+				workerPath: REAL_AGENT_WORKER,
+				injectFauxProvider: true,
+				skipAgentModules: false,
+			},
+		});
+		cleanups.push(() => daemon.shutdown());
+
+		await daemon.bots.applyServerSyncSnapshot({
+			bots: [
+				makeBot({
+					id: "bot_full_restricted",
+					slug: "full-restricted",
+					name: "Full Restricted Bot",
+					permissionMode: "full-access",
+					defaultModel: "test-small",
+					defaultCwd: ws.dir,
+					tools: { mcp: false, web: false, memory: false },
+				}),
+			],
+			automations: [],
+		});
+
+		const { client } = connectDaemonPeer(daemon, { role: "admin", validate: true });
+
+		// Interactive chat spawn resolves bare defaultModel "test-small" and sets botTriggerKind === "chat"
+		const chatRes = await client.request<Results["bot.chat.spawn"]>("bot.chat.spawn", {
+			botId: "bot_full_restricted",
+		});
+		expect(isAgentInfo(chatRes.agent)).toBe(true);
+		expect(chatRes.agent.botTriggerKind).toBe("chat");
+		expect(chatRes.agent.model).toBe("test-small");
+
+		// In regular chat session, tools.memory === false disables bot_update_memory even in full-access!
+		const toolsTurn = await daemon.agents.runPromptToCompletion(chatRes.agent.agentId, {
+			message: "__FAUX_LIST_TOOLS__",
+		});
+		const listedTools = (JSON.parse(toolsTurn.summary!) as { tools: string[] }).tools;
+		expect(listedTools).not.toContain("bot_update_memory");
+		expect(listedTools).not.toContain("tool_search");
+		expect(listedTools).not.toContain("codemode");
+
+		// Automated run sets botTriggerKind === "memory_upkeep" (not "chat") and keeps bot_update_memory functional!
+		const upkeepRes = await client.request<Results["bot.run.trigger"]>("bot.run.trigger", {
+			botId: "bot_full_restricted",
+			triggerKind: "memory_upkeep",
+			prompt: '__FAUX_CALL_TOOL__ bot_update_memory {"memoryMd":"- Kept working during upkeep"}',
+		});
+		const upkeepDone = await daemon.bots.awaitRun(upkeepRes.run.id);
+		expect(upkeepDone?.status).toBe("succeeded");
+		const upkeepParsed = JSON.parse(upkeepDone!.summary!) as { isError: boolean };
+		expect(upkeepParsed.isError).toBe(false);
+
+		const agents = daemon.agents.list({ includeArchived: true }).agents;
+		const upkeepAgent = agents.find((a) => a.sessionId === upkeepDone?.sessionId);
+		expect(upkeepAgent?.botTriggerKind).toBe("memory_upkeep");
 	}, 45_000);
 });

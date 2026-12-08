@@ -16,10 +16,13 @@ use serde_json::{Value, json};
 use crate::ws_hub::{WsTransport, push_bot_sync_to_node};
 
 use super::{
-    BotError, MAX_BOT_DOC_BYTES, MAX_BOT_PROMPT_BYTES, PatchField, automation_row_to_json,
-    bot_row_to_json, clean_opt_str, load_node_names_map, need_row_to_json, normalize_bot_slug,
-    run_row_to_json, valid_bot_slug, validate_chatrooms, validate_json_object, validate_name,
-    validate_need_status, validate_permission_mode, validate_trigger_kind, webhook_row_to_json,
+    BotError, MAX_BOT_AUTOMATIONS, MAX_BOT_DOC_BYTES, MAX_BOT_PROMPT_BYTES, PatchField,
+    automation_row_to_json, bot_row_to_json, clean_opt_str, load_node_names_map, need_row_to_json,
+    normalize_bot_slug, run_row_to_json, truncate_utf8, valid_bot_slug, validate_abs_path_opt,
+    validate_bot_event_filter, validate_bot_look_around, validate_bot_memory_upkeep,
+    validate_bot_tools, validate_chatrooms, validate_default_model_opt,
+    validate_default_thinking_opt, validate_name, validate_need_status, validate_permission_mode,
+    validate_trigger_kind, webhook_row_to_json,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -243,11 +246,11 @@ pub fn create_bot<M: Meta>(
     }
 
     let host_node_id = clean_opt_str(req.host_node_id, 128, "invalid_host_node_id")?;
-    let default_model = clean_opt_str(req.default_model, 200, "invalid_default_model")?;
-    let default_thinking = clean_opt_str(req.default_thinking, 64, "invalid_default_thinking")?;
-    let default_cwd = clean_opt_str(req.default_cwd, 1024, "invalid_default_cwd")?;
+    let default_model = validate_default_model_opt(req.default_model)?;
+    let default_thinking = validate_default_thinking_opt(req.default_thinking)?;
+    let default_cwd = validate_abs_path_opt(req.default_cwd, "invalid_default_cwd")?;
     let tools_json = match req.tools.as_ref() {
-        Some(v) => validate_json_object(v, "invalid_tools")?,
+        Some(v) => validate_bot_tools(v)?,
         None => "{}".to_owned(),
     };
     let chatrooms_json = match req.chatrooms.as_deref() {
@@ -255,11 +258,11 @@ pub fn create_bot<M: Meta>(
         None => "[]".to_owned(),
     };
     let look_around_json = match req.look_around.as_ref() {
-        Some(v) => validate_json_object(v, "invalid_look_around")?,
+        Some(v) => validate_bot_look_around(v)?,
         None => "{}".to_owned(),
     };
     let memory_upkeep_json = match req.memory_upkeep.as_ref() {
-        Some(v) => validate_json_object(v, "invalid_memory_upkeep")?,
+        Some(v) => validate_bot_memory_upkeep(v)?,
         None => "{}".to_owned(),
     };
 
@@ -347,7 +350,7 @@ pub fn get_bot_detail<M: Meta>(
         };
         let counts = bot_counts_for_id(r, bot_id)?;
         let node_names = load_node_names_map(r)?;
-        let automations: Vec<Value> = cat_list_automations(r, bot_id, 500)?
+        let automations: Vec<Value> = cat_list_automations(r, bot_id, MAX_BOT_AUTOMATIONS)?
             .iter()
             .map(automation_row_to_json)
             .collect();
@@ -412,20 +415,20 @@ pub fn patch_bot<M: Meta>(
     let next_default_model = match req.default_model {
         PatchField::Absent => None,
         PatchField::Null => Some(None),
-        PatchField::Value(v) => Some(clean_opt_str(Some(v), 200, "invalid_default_model")?),
+        PatchField::Value(v) => Some(validate_default_model_opt(Some(v))?),
     };
     let next_default_thinking = match req.default_thinking {
         PatchField::Absent => None,
         PatchField::Null => Some(None),
-        PatchField::Value(v) => Some(clean_opt_str(Some(v), 64, "invalid_default_thinking")?),
+        PatchField::Value(v) => Some(validate_default_thinking_opt(Some(v))?),
     };
     let next_default_cwd = match req.default_cwd {
         PatchField::Absent => None,
         PatchField::Null => Some(None),
-        PatchField::Value(v) => Some(clean_opt_str(Some(v), 1024, "invalid_default_cwd")?),
+        PatchField::Value(v) => Some(validate_abs_path_opt(Some(v), "invalid_default_cwd")?),
     };
     let next_tools = match req.tools.as_ref() {
-        Some(v) => Some(validate_json_object(v, "invalid_tools")?),
+        Some(v) => Some(validate_bot_tools(v)?),
         None => None,
     };
     let next_chatrooms = match req.chatrooms.as_deref() {
@@ -433,11 +436,11 @@ pub fn patch_bot<M: Meta>(
         None => None,
     };
     let next_look_around = match req.look_around.as_ref() {
-        Some(v) => Some(validate_json_object(v, "invalid_look_around")?),
+        Some(v) => Some(validate_bot_look_around(v)?),
         None => None,
     };
     let next_memory_upkeep = match req.memory_upkeep.as_ref() {
-        Some(v) => Some(validate_json_object(v, "invalid_memory_upkeep")?),
+        Some(v) => Some(validate_bot_memory_upkeep(v)?),
         None => None,
     };
 
@@ -447,6 +450,14 @@ pub fn patch_bot<M: Meta>(
             let Some(mut bot) = get_bot_by_id(tx, bot_id)? else {
                 return Ok(Err(BotError::new(404, "not_found")));
             };
+            let existing_counts = bot_counts_for_id(tx, bot_id)?;
+            if existing_counts.automations >= MAX_BOT_AUTOMATIONS as u64 {
+                return Ok(Err(BotError::with_msg(
+                    400,
+                    "too_many_automations",
+                    "a bot may have at most 128 automations",
+                )));
+            }
             if let Some(name) = next_name {
                 bot.name = name;
             }
@@ -552,6 +563,14 @@ pub fn move_bot<M: Meta>(
             let Some(mut bot) = get_bot_by_id(tx, bot_id)? else {
                 return Ok(Err(BotError::new(404, "not_found")));
             };
+            let existing_counts = bot_counts_for_id(tx, bot_id)?;
+            if existing_counts.automations >= MAX_BOT_AUTOMATIONS as u64 {
+                return Ok(Err(BotError::with_msg(
+                    400,
+                    "too_many_automations",
+                    "a bot may have at most 128 automations",
+                )));
+            }
             let old_node = bot.host_node_id.clone();
             let mut rerouted = 0usize;
             if old_node != new_host_node_id {
@@ -606,6 +625,14 @@ pub fn undo_bot_memory<M: Meta>(
             let Some(mut bot) = get_bot_by_id(tx, bot_id)? else {
                 return Ok(Err(BotError::new(404, "not_found")));
             };
+            let existing_counts = bot_counts_for_id(tx, bot_id)?;
+            if existing_counts.automations >= MAX_BOT_AUTOMATIONS as u64 {
+                return Ok(Err(BotError::with_msg(
+                    400,
+                    "too_many_automations",
+                    "a bot may have at most 128 automations",
+                )));
+            }
             let Some(prev_mem) = bot.prev_memory_md.take() else {
                 return Ok(Err(BotError::new(409, "no_undo_available")));
             };
@@ -642,7 +669,7 @@ pub fn list_bot_automations<M: Meta>(meta: &M, bot_id: &str) -> Result<Value, Bo
         if get_bot_by_id(r, bot_id)?.is_none() {
             return Ok(Err(BotError::new(404, "not_found")));
         }
-        let items: Vec<Value> = cat_list_automations(r, bot_id, 500)?
+        let items: Vec<Value> = cat_list_automations(r, bot_id, MAX_BOT_AUTOMATIONS)?
             .iter()
             .map(automation_row_to_json)
             .collect();
@@ -679,14 +706,14 @@ pub fn create_bot_automation<M: Meta>(
         return Err(BotError::new(400, "invalid_timezone"));
     }
     let event_filter_json = match req.event_filter.as_ref() {
-        Some(v) => validate_json_object(v, "invalid_event_filter")?,
+        Some(v) => validate_bot_event_filter(v)?,
         None => "{}".to_owned(),
     };
     let permission_mode = match req.permission_mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => Some(validate_permission_mode(raw)?.to_owned()),
         None => None,
     };
-    let cwd = clean_opt_str(req.cwd, 1024, "invalid_cwd")?;
+    let cwd = validate_abs_path_opt(req.cwd, "invalid_cwd")?;
     let missed_run_grace_min = req.missed_run_grace_min.unwrap_or(60).clamp(0, 43_200);
     let max_turns = req.max_turns.unwrap_or(24).clamp(1, 500);
 
@@ -699,6 +726,14 @@ pub fn create_bot_automation<M: Meta>(
             let Some(mut bot) = get_bot_by_id(tx, bot_id)? else {
                 return Ok(Err(BotError::new(404, "not_found")));
             };
+            let existing_counts = bot_counts_for_id(tx, bot_id)?;
+            if existing_counts.automations >= MAX_BOT_AUTOMATIONS as u64 {
+                return Ok(Err(BotError::with_msg(
+                    400,
+                    "too_many_automations",
+                    "a bot may have at most 128 automations",
+                )));
+            }
             let row = BotAutomationRow {
                 id: auto_id.clone(),
                 bot_id: bot_id.to_owned(),
@@ -780,7 +815,7 @@ pub fn patch_bot_automation<M: Meta>(
         None => None,
     };
     let next_filter = match req.event_filter.as_ref() {
-        Some(v) => Some(validate_json_object(v, "invalid_event_filter")?),
+        Some(v) => Some(validate_bot_event_filter(v)?),
         None => None,
     };
     let next_perm = match req.permission_mode {
@@ -798,7 +833,7 @@ pub fn patch_bot_automation<M: Meta>(
     let next_cwd = match req.cwd {
         PatchField::Absent => None,
         PatchField::Null => Some(None),
-        PatchField::Value(raw) => Some(clean_opt_str(Some(raw), 1024, "invalid_cwd")?),
+        PatchField::Value(raw) => Some(validate_abs_path_opt(Some(raw), "invalid_cwd")?),
     };
 
     let now_iso = format_iso_ms(clock.now_ms());
@@ -807,6 +842,14 @@ pub fn patch_bot_automation<M: Meta>(
             let Some(mut bot) = get_bot_by_id(tx, bot_id)? else {
                 return Ok(Err(BotError::new(404, "not_found")));
             };
+            let existing_counts = bot_counts_for_id(tx, bot_id)?;
+            if existing_counts.automations >= MAX_BOT_AUTOMATIONS as u64 {
+                return Ok(Err(BotError::with_msg(
+                    400,
+                    "too_many_automations",
+                    "a bot may have at most 128 automations",
+                )));
+            }
             let Some(mut row) = get_bot_automation(tx, bot_id, auto_id)? else {
                 return Ok(Err(BotError::new(404, "not_found")));
             };
@@ -877,6 +920,14 @@ pub fn delete_bot_automation<M: Meta>(
             let Some(mut bot) = get_bot_by_id(tx, bot_id)? else {
                 return Ok(Err(BotError::new(404, "not_found")));
             };
+            let existing_counts = bot_counts_for_id(tx, bot_id)?;
+            if existing_counts.automations >= MAX_BOT_AUTOMATIONS as u64 {
+                return Ok(Err(BotError::with_msg(
+                    400,
+                    "too_many_automations",
+                    "a bot may have at most 128 automations",
+                )));
+            }
             if !catalog::delete_bot_automation(tx, bot_id, auto_id)? {
                 return Ok(Err(BotError::new(404, "not_found")));
             }
@@ -956,7 +1007,7 @@ pub fn resolve_bot_need<M: Meta>(
     };
     let resolution = req
         .resolution
-        .map(|s| s.trim().chars().take(16 * 1024).collect::<String>())
+        .map(|s| truncate_utf8(s.trim(), 16 * 1024))
         .filter(|s| !s.is_empty());
     let now_iso = format_iso_ms(clock.now_ms());
 

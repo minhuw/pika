@@ -21,7 +21,7 @@ use crate::ws_hub::{WsTransport, push_bot_webhook_to_node};
 
 use super::{
     BotError, MAX_WEBHOOK_BODY_BYTES, PatchField, WEBHOOK_BUFFER_TTL_MS, clean_opt_str,
-    delivery_row_to_json, validate_json_object, validate_name, validate_webhook_provider,
+    delivery_row_to_json, validate_bot_event_filter, validate_name, validate_webhook_provider,
     webhook_ingest_url, webhook_row_to_json,
 };
 
@@ -322,7 +322,7 @@ pub fn create_bot_webhook<M: Meta>(
     .to_owned();
     let automation_id = clean_opt_str(req.automation_id, 128, "invalid_automation_id")?;
     let event_filter_json = match req.event_filter.as_ref() {
-        Some(v) => validate_json_object(v, "invalid_event_filter")?,
+        Some(v) => validate_bot_event_filter(v)?,
         None => "{}".to_owned(),
     };
 
@@ -400,7 +400,7 @@ pub fn patch_bot_webhook<M: Meta>(
         PatchField::Value(v) => Some(clean_opt_str(Some(v), 128, "invalid_automation_id")?),
     };
     let next_filter = match req.event_filter.as_ref() {
-        Some(v) => Some(validate_json_object(v, "invalid_event_filter")?),
+        Some(v) => Some(validate_bot_event_filter(v)?),
         None => None,
     };
 

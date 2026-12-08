@@ -3,11 +3,12 @@ import {
 	AGENT_KINDS, BOT_NEED_KINDS, BOT_NEED_RESOLUTION_STATUSES, BOT_NEED_STATUSES, BOT_PERMISSION_MODES,
 	BOT_RUN_STATUSES, BOT_RUN_TRIGGER_KINDS, BOT_TRIGGER_KINDS, BOT_WEBHOOK_DELIVERY_STATUSES,
 	BOT_WEBHOOK_PROVIDERS, CAPABILITIES, DEFAULT_BOT_LOOK_AROUND_CONFIG, DEFAULT_BOT_MEMORY_UPKEEP_CONFIG,
-	DEFAULT_CONVERSATION_TOOLS, isAgentInfo, isAgentKind, isBotAutomation, isBotEventFilter,
-	isBotLookAroundConfig, isBotMemorySnapshot, isBotMemoryUndoResult, isBotMemoryUpkeepConfig,
+	DEFAULT_CONVERSATION_TOOLS, isAgentInfo, isAgentKind, isAgentModelId, isAgentThinkingLevel, isBotAutomation,
+	isBotEventFilter, isBotLookAroundConfig, isBotMemorySnapshot, isBotMemoryUndoResult, isBotMemoryUpkeepConfig,
 	isBotNeedKind, isBotNeedRecord, isBotNeedStatus, isBotPermissionMode, isBotRecord, isBotRunRecord,
-	isBotRunStatus, isBotRunTriggerKind, isBotToolsConfig, isBotTriggerKind, isBotWebhookDeliveryRecord,
-	isBotWebhookDeliveryStatus, isBotWebhookProvider, isBotWebhookRecord, LIMITS, PROTOCOL_VERSION,
+	isBotRunStatus, isBotRunTriggerKind, isBotSlug, isBotToolsConfig, isBotTriggerKind, isBotWebhookDeliveryRecord,
+	isBotWebhookDeliveryStatus, isBotWebhookProvider, isBotWebhookRecord, isIsoTimestamp, isSafeBranch, isSafeId,
+	LIMITS, PROTOCOL_VERSION,
 	PROTOCOL_VERSIONS, parseClientMessage, parseNodeMessage,
 	type AgentInfo, type AgentSpawnResult, type BotAutomation, type BotEventFilter, type BotLookAroundConfig,
 	type BotMemorySnapshot, type BotMemoryUndoResult, type BotMemoryUpkeepConfig, type BotNeedKind,
@@ -731,5 +732,42 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 		// Unknown future bot notification type parses cleanly as `reason: "unknown"` (never fatal).
 		expect(parseNodeMessage({ type: "bot.webhook.received", botId: bot.id }))
 			.toEqual({ ok: false, reason: "unknown", type: "bot.webhook.received" });
+	});
+
+	it("validates additive AgentInfo.botTriggerKind strictly for kind: 'bot' and exports canonical leaf guards", () => {
+		for (const triggerKind of BOT_TRIGGER_KINDS) {
+			const botAgent = makeAgent({
+				kind: "bot",
+				botId: "bot_1",
+				botPermissionMode: "propose-only",
+				botTriggerKind: triggerKind,
+			});
+			expect(isAgentInfo(roundTrip(botAgent)), triggerKind).toBe(true);
+			expect(parseNodeMessage(roundTrip({ type: "agent.created", agent: botAgent })).ok, triggerKind).toBe(true);
+		}
+		// Omitted botTriggerKind remains valid for N-1 daemons
+		expect(isAgentInfo(roundTrip(makeAgent({ kind: "bot", botId: "bot_1", botPermissionMode: "read-only" })))).toBe(true);
+
+		// Forbidden on non-bot kinds and invalid values rejected
+		expect(isAgentInfo(makeAgent({ kind: "agent", botTriggerKind: "chat" } as never))).toBe(false);
+		expect(isAgentInfo(makeAgent({ kind: "conversation", botTriggerKind: "chat" } as never))).toBe(false);
+		expect(isAgentInfo(makeAgent({ botTriggerKind: "chat" } as never))).toBe(false);
+		expect(isAgentInfo(makeAgent({ kind: "bot", botId: "bot_1", botTriggerKind: "bogus" } as never))).toBe(false);
+
+		// Canonical leaf validators used by pika-node sanitization
+		expect(isAgentModelId("anthropic/claude-sonnet-4-5")).toBe(true);
+		expect(isAgentModelId("claude-sonnet-4-5")).toBe(true);
+		expect(isAgentModelId("bad model with space")).toBe(false);
+		expect(isAgentModelId("foo/../bar")).toBe(false);
+		expect(isAgentThinkingLevel("medium")).toBe(true);
+		expect(isAgentThinkingLevel("turbo")).toBe(false);
+		expect(isSafeBranch("bot/fix-1")).toBe(true);
+		expect(isSafeBranch("-leading-dash")).toBe(false);
+		expect(isSafeId("bot_01JABC")).toBe(true);
+		expect(isSafeId("../escape")).toBe(false);
+		expect(isBotSlug("repo-gardener")).toBe(true);
+		expect(isBotSlug("Bad Slug")).toBe(false);
+		expect(isIsoTimestamp(ISO_NOW)).toBe(true);
+		expect(isIsoTimestamp("not-a-timestamp")).toBe(false);
 	});
 });

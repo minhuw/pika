@@ -46,8 +46,17 @@ pub const MAX_BOT_DOC_BYTES: usize = 256 * 1024;
 pub const MAX_BOT_PROMPT_BYTES: usize = 64 * 1024;
 /// Maximum need body length (`64 KiB`).
 pub const MAX_BOT_NEED_BODY_BYTES: usize = 64 * 1024;
+/// Maximum need metadata JSON payload length (`32 KiB`, matching `@pika/protocol`).
+pub const MAX_BOT_NEED_METADATA_BYTES: usize = 32 * 1024;
+/// Maximum structured JSON config object length (`32 KiB`).
+pub const MAX_BOT_CONFIG_JSON_BYTES: usize = 32 * 1024;
+/// Maximum path length in UTF-8 bytes (`4 KiB`, matching `LIMITS.maxPathBytes`).
+pub const MAX_BOT_PATH_BYTES: usize = 4 * 1024;
+/// Maximum automations per bot (`128`, matching `LIMITS.maxBotAutomations`).
+pub const MAX_BOT_AUTOMATIONS: usize = 128;
 
 pub const PERMISSION_MODES: &[&str] = &["read-only", "propose-only", "full-access"];
+pub const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 pub const TRIGGER_KINDS: &[&str] = &[
     "chat",
     "cron",
@@ -238,15 +247,411 @@ pub(crate) fn clean_opt_str(
     Ok(Some(trimmed.to_owned()))
 }
 
-pub(crate) fn validate_json_object(val: &Value, code: &'static str) -> Result<String, BotError> {
+pub(crate) fn truncate_utf8(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw[..end].to_owned()
+}
+
+pub(crate) fn is_valid_safe_id(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 || s.contains("..") {
+        return false;
+    }
+    bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+pub(crate) fn validate_safe_id_opt(
+    raw: Option<String>,
+    code: &'static str,
+) -> Result<Option<String>, BotError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !is_valid_safe_id(trimmed) {
+        return Err(BotError::new(400, code));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn parse_two_digits(bytes: &[u8], idx: usize) -> Option<u8> {
+    let a = *bytes.get(idx)?;
+    let b = *bytes.get(idx + 1)?;
+    if !a.is_ascii_digit() || !b.is_ascii_digit() {
+        return None;
+    }
+    Some((a - b'0') * 10 + (b - b'0'))
+}
+
+pub(crate) fn is_valid_iso_timestamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return false;
+    }
+    if !b[0..4].iter().all(u8::is_ascii_digit)
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return false;
+    }
+    let Some(month) = parse_two_digits(b, 5) else {
+        return false;
+    };
+    let Some(day) = parse_two_digits(b, 8) else {
+        return false;
+    };
+    let Some(hour) = parse_two_digits(b, 11) else {
+        return false;
+    };
+    let Some(min) = parse_two_digits(b, 14) else {
+        return false;
+    };
+    let Some(sec) = parse_two_digits(b, 17) else {
+        return false;
+    };
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 59
+    {
+        return false;
+    }
+    let mut pos = 19;
+    if b.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        let frac_len = pos - frac_start;
+        if !(1..=9).contains(&frac_len) {
+            return false;
+        }
+    }
+    match b.get(pos) {
+        Some(&b'Z') => pos + 1 == b.len(),
+        Some(&(b'+' | b'-')) => {
+            if pos + 6 != b.len() || b[pos + 3] != b':' {
+                return false;
+            }
+            let Some(oh) = parse_two_digits(b, pos + 1) else {
+                return false;
+            };
+            let Some(om) = parse_two_digits(b, pos + 4) else {
+                return false;
+            };
+            oh <= 23 && om <= 59
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn validate_iso_time_opt(
+    raw: Option<String>,
+    code: &'static str,
+) -> Result<Option<String>, BotError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !is_valid_iso_timestamp(trimmed) {
+        return Err(BotError::new(400, code));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+pub(crate) fn validate_abs_path_opt(
+    raw: Option<String>,
+    code: &'static str,
+) -> Result<Option<String>, BotError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !trimmed.starts_with('/')
+        || trimmed.len() > MAX_BOT_PATH_BYTES
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(BotError::with_msg(
+            400,
+            code,
+            "path must be an absolute path starting with '/'",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+pub(crate) fn validate_default_model_opt(raw: Option<String>) -> Result<Option<String>, BotError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let bytes = trimmed.as_bytes();
+    let first_ok = bytes
+        .first()
+        .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'~' || b == b'@');
+    let all_ok = bytes.iter().all(|&b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'~' | b'+' | b'-')
+    });
+    if !first_ok || !all_ok || bytes.len() > 256 || trimmed.contains("..") {
+        return Err(BotError::with_msg(
+            400,
+            "invalid_default_model",
+            "defaultModel must be a valid model ID or provider/model identifier",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+pub(crate) fn validate_default_thinking_opt(
+    raw: Option<String>,
+) -> Result<Option<String>, BotError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    THINKING_LEVELS
+        .iter()
+        .copied()
+        .find(|&lvl| lvl == trimmed)
+        .map(|lvl| Some(lvl.to_owned()))
+        .ok_or_else(|| {
+            BotError::with_msg(
+                400,
+                "invalid_default_thinking",
+                "defaultThinking must be one of off, minimal, low, medium, high, xhigh, or max",
+            )
+        })
+}
+
+pub(crate) fn validate_safe_branch_opt(raw: Option<String>) -> Result<Option<String>, BotError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('-')
+        || trimmed.chars().count() > 255
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(BotError::with_msg(
+            400,
+            "invalid_worker_branch",
+            "workerBranch must be a non-empty branch name not starting with '-'",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn validate_json_object_bounded(
+    val: &Value,
+    max_bytes: usize,
+    code: &'static str,
+) -> Result<String, BotError> {
     if !val.is_object() {
         return Err(BotError::new(400, code));
     }
     let raw = serde_json::to_string(val).map_err(|_| BotError::new(400, code))?;
-    if raw.len() > 64 * 1024 {
+    if raw.len() > max_bytes {
         return Err(BotError::new(400, code));
     }
     Ok(raw)
+}
+
+pub(crate) fn validate_need_metadata(val: &Value) -> Result<String, BotError> {
+    validate_json_object_bounded(val, MAX_BOT_NEED_METADATA_BYTES, "invalid_metadata")
+}
+
+fn check_label_str(val: &Value, max_chars: usize) -> bool {
+    let Some(s) = val.as_str() else {
+        return false;
+    };
+    !s.trim().is_empty() && s.chars().count() <= max_chars && !s.chars().any(char::is_control)
+}
+
+fn check_single_line_str(val: &Value, max_chars: usize) -> bool {
+    let Some(s) = val.as_str() else {
+        return false;
+    };
+    s.chars().count() <= max_chars && !s.chars().any(char::is_control)
+}
+
+fn check_label_array(val: &Value, max_items: usize, max_chars: usize) -> bool {
+    let Some(arr) = val.as_array() else {
+        return false;
+    };
+    arr.len() <= max_items && arr.iter().all(|item| check_label_str(item, max_chars))
+}
+
+pub(crate) fn validate_bot_tools(val: &Value) -> Result<String, BotError> {
+    let Some(obj) = val.as_object() else {
+        return Err(BotError::new(400, "invalid_tools"));
+    };
+    for key in ["browser", "desktop", "mcp", "memory", "web"] {
+        if let Some(v) = obj.get(key)
+            && !v.is_boolean()
+        {
+            return Err(BotError::new(400, "invalid_tools"));
+        }
+    }
+    validate_json_object_bounded(val, MAX_BOT_CONFIG_JSON_BYTES, "invalid_tools")
+}
+
+pub(crate) fn validate_bot_event_filter(val: &Value) -> Result<String, BotError> {
+    let Some(obj) = val.as_object() else {
+        return Err(BotError::new(400, "invalid_event_filter"));
+    };
+    for (key, max_chars) in [
+        ("events", 128usize),
+        ("actions", 128usize),
+        ("repos", 256usize),
+        ("rooms", 128usize),
+    ] {
+        if let Some(v) = obj.get(key)
+            && !check_label_array(v, 64, max_chars)
+        {
+            return Err(BotError::new(400, "invalid_event_filter"));
+        }
+    }
+    validate_json_object_bounded(val, MAX_BOT_CONFIG_JSON_BYTES, "invalid_event_filter")
+}
+
+pub(crate) fn validate_bot_look_around(val: &Value) -> Result<String, BotError> {
+    let Some(obj) = val.as_object() else {
+        return Err(BotError::new(400, "invalid_look_around"));
+    };
+    if let Some(v) = obj.get("enabled")
+        && !v.is_boolean()
+    {
+        return Err(BotError::new(400, "invalid_look_around"));
+    }
+    if let Some(v) = obj.get("intervalMinutes")
+        && !v.as_i64().is_some_and(|n| (1..=43_200).contains(&n))
+    {
+        return Err(BotError::new(400, "invalid_look_around"));
+    }
+    if let Some(v) = obj.get("scheduleSpec")
+        && !check_single_line_str(v, 256)
+    {
+        return Err(BotError::new(400, "invalid_look_around"));
+    }
+    if let Some(v) = obj.get("timezone")
+        && !check_label_str(v, 128)
+    {
+        return Err(BotError::new(400, "invalid_look_around"));
+    }
+    if let Some(v) = obj.get("prompt")
+        && !v.as_str().is_some_and(|s| s.len() <= 16 * 1024)
+    {
+        return Err(BotError::new(400, "invalid_look_around"));
+    }
+    if let Some(v) = obj.get("targets") {
+        let ok = v.as_array().is_some_and(|arr| {
+            arr.len() <= 64
+                && arr
+                    .iter()
+                    .all(|item| item.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= 512))
+        });
+        if !ok {
+            return Err(BotError::new(400, "invalid_look_around"));
+        }
+    }
+    if let Some(v) = obj.get("maxProposalsPerDay")
+        && !v.as_i64().is_some_and(|n| (0..=100).contains(&n))
+    {
+        return Err(BotError::new(400, "invalid_look_around"));
+    }
+    if let Some(v) = obj.get("permissionMode")
+        && !v.is_null()
+        && !v
+            .as_str()
+            .is_some_and(|s| PERMISSION_MODES.contains(&s))
+    {
+        return Err(BotError::new(400, "invalid_look_around"));
+    }
+    if let Some(v) = obj.get("lastRunAt")
+        && !v.is_null()
+        && !v.as_str().is_some_and(is_valid_iso_timestamp)
+    {
+        return Err(BotError::new(400, "invalid_look_around"));
+    }
+    validate_json_object_bounded(val, MAX_BOT_CONFIG_JSON_BYTES, "invalid_look_around")
+}
+
+pub(crate) fn validate_bot_memory_upkeep(val: &Value) -> Result<String, BotError> {
+    let Some(obj) = val.as_object() else {
+        return Err(BotError::new(400, "invalid_memory_upkeep"));
+    };
+    if let Some(v) = obj.get("enabled")
+        && !v.is_boolean()
+    {
+        return Err(BotError::new(400, "invalid_memory_upkeep"));
+    }
+    if let Some(v) = obj.get("scheduleSpec")
+        && !check_single_line_str(v, 256)
+    {
+        return Err(BotError::new(400, "invalid_memory_upkeep"));
+    }
+    if let Some(v) = obj.get("timezone")
+        && !check_label_str(v, 128)
+    {
+        return Err(BotError::new(400, "invalid_memory_upkeep"));
+    }
+    if let Some(v) = obj.get("hourUtc")
+        && !v.as_i64().is_some_and(|n| (0..=23).contains(&n))
+    {
+        return Err(BotError::new(400, "invalid_memory_upkeep"));
+    }
+    if let Some(v) = obj.get("maxMemoryBytes")
+        && !v
+            .as_i64()
+            .is_some_and(|n| (1_024..=MAX_BOT_DOC_BYTES as i64).contains(&n))
+    {
+        return Err(BotError::new(400, "invalid_memory_upkeep"));
+    }
+    if let Some(v) = obj.get("prompt")
+        && !v.as_str().is_some_and(|s| s.len() <= 16 * 1024)
+    {
+        return Err(BotError::new(400, "invalid_memory_upkeep"));
+    }
+    if let Some(v) = obj.get("lastRunAt")
+        && !v.is_null()
+        && !v.as_str().is_some_and(is_valid_iso_timestamp)
+    {
+        return Err(BotError::new(400, "invalid_memory_upkeep"));
+    }
+    validate_json_object_bounded(val, MAX_BOT_CONFIG_JSON_BYTES, "invalid_memory_upkeep")
 }
 
 pub(crate) fn validate_chatrooms(rooms: &[String]) -> Result<String, BotError> {
@@ -341,6 +746,20 @@ pub(crate) fn bot_row_to_json(
         "automationsCount": counts.automations,
         "webhooksCount": counts.webhooks,
     })
+}
+
+pub(crate) fn bot_row_to_node_sync_json(
+    row: &BotRow,
+    counts: BotCounts,
+    node_names: &BTreeMap<String, String>,
+) -> Value {
+    let mut val = bot_row_to_json(row, counts, node_names);
+    if let Some(ref prev) = row.prev_memory_md
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.insert("prevMemoryMd".to_owned(), Value::String(prev.clone()));
+    }
+    val
 }
 
 pub(crate) fn automation_row_to_json(row: &BotAutomationRow) -> Value {

@@ -26,18 +26,41 @@ import type {
 	BotUpdateMemoryResult,
 } from "@pika/agent-modules/runtime-registry";
 import {
+	isAbsolutePath,
+	isAgentModelId,
+	isAgentThinkingLevel,
+	isBotAutomation,
+	isBotEventFilter,
+	isBotLookAroundConfig,
+	isBotMemoryUpkeepConfig,
+	isBotNeedKind,
+	isBotNeedRecord,
+	isBotNeedStatus,
 	isBotPermissionMode,
+	isBotRecord,
+	isBotRunRecord,
+	isBotRunStatus,
+	isBotSlug,
+	isBotToolsConfig,
+	isBotTriggerKind,
+	isIsoTimestamp,
+	isSafeBranch,
+	isSafeId,
 	LIMITS,
 	sanitize,
 	utf8Length,
 	type AgentImage,
 	type BotAutomation,
+	type BotEventFilter,
+	type BotLookAroundConfig,
+	type BotMemoryUpkeepConfig,
 	type BotNeedRecord,
 	type BotNeedStatus,
 	type BotPermissionMode,
 	type BotRecord,
 	type BotRunRecord,
 	type BotRunTriggerKind,
+	type BotToolsConfig,
 	type BotTriggerKind,
 	type BotWebhookDeliveryRecord,
 	type NodeEvent,
@@ -63,6 +86,8 @@ const MAX_LOCAL_RUNS = 500;
 const MAX_LOCAL_NEEDS = 500;
 const MAX_SUMMARY_BYTES = 16 * 1024;
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_NEED_METADATA_BYTES = 32 * 1024;
+const MAX_BOT_WIRE_BYTES = LIMITS.maxAgentEventBytes - 4 * 1024;
 const MAX_PROCESSED_DELIVERIES = 2_000;
 const DEFAULT_CHATROOM_MAX_TURNS = 12;
 const DEFAULT_WEBHOOK_MAX_TURNS = 24;
@@ -194,6 +219,177 @@ function sanitizeLabel(raw: string, maxLen: number, fallback: string): string {
 	return cleaned.length <= maxLen ? cleaned : cleaned.slice(0, maxLen).trim() || fallback;
 }
 
+function sanitizeSingleLine(raw: unknown, maxLen: number): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const cleaned = sanitize(raw).replace(CONTROL_RE, " ").trim();
+	return cleaned.length <= maxLen ? cleaned : cleaned.slice(0, maxLen);
+}
+
+function sanitizeOptionalLabel(raw: unknown, maxLen: number): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const cleaned = sanitize(raw).replace(CONTROL_RE, " ").replace(/\s+/g, " ").trim();
+	if (!cleaned) return undefined;
+	return cleaned.length <= maxLen ? cleaned : cleaned.slice(0, maxLen).trim() || undefined;
+}
+
+function sanitizeIso(raw: unknown, fallback: string): string {
+	if (isIsoTimestamp(raw)) return raw;
+	if (typeof raw === "string") {
+		const parsed = Date.parse(raw);
+		if (Number.isFinite(parsed)) {
+			const iso = new Date(parsed).toISOString();
+			if (isIsoTimestamp(iso)) return iso;
+		}
+	}
+	return fallback;
+}
+
+function sanitizeNullableIso(raw: unknown): string | null | undefined {
+	if (raw === null) return null;
+	if (raw === undefined) return undefined;
+	if (isIsoTimestamp(raw)) return raw;
+	if (typeof raw === "string") {
+		const parsed = Date.parse(raw);
+		if (Number.isFinite(parsed)) {
+			const iso = new Date(parsed).toISOString();
+			if (isIsoTimestamp(iso)) return iso;
+		}
+	}
+	return undefined;
+}
+
+function sanitizeBotSlugValue(raw: unknown, fallbackId: string): string {
+	const cleaned = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+	if (isBotSlug(cleaned)) return cleaned;
+	const derived = fallbackId
+		.toLowerCase()
+		.replace(/[^a-z0-9_-]+/g, "-")
+		.replace(/^[^a-z0-9]+/, "")
+		.slice(0, 64);
+	return isBotSlug(derived) ? derived : "bot";
+}
+
+function sanitizeLabelList(raw: unknown, maxItems: number, maxLen: number): string[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const out: string[] = [];
+	for (const item of raw) {
+		const label = sanitizeOptionalLabel(item, maxLen);
+		if (label) {
+			out.push(label);
+			if (out.length >= maxItems) break;
+		}
+	}
+	return out;
+}
+
+function sanitizeToolsConfig(raw: unknown): BotToolsConfig | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const rec = stripSecretsDeep(raw) as Record<string, unknown>;
+	const out: BotToolsConfig = {};
+	for (const key of ["browser", "desktop", "mcp", "memory", "web"] as const) {
+		if (typeof rec[key] === "boolean") out[key] = rec[key];
+	}
+	return isBotToolsConfig(out) ? out : undefined;
+}
+
+function sanitizeEventFilterConfig(raw: unknown): BotEventFilter | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const rec = stripSecretsDeep(raw) as Record<string, unknown>;
+	const out: BotEventFilter = {};
+	const events = sanitizeLabelList(rec.events, 64, 128);
+	if (events !== undefined) out.events = events;
+	const actions = sanitizeLabelList(rec.actions, 64, 128);
+	if (actions !== undefined) out.actions = actions;
+	const repos = sanitizeLabelList(rec.repos, 64, 256);
+	if (repos !== undefined) out.repos = repos;
+	const rooms = sanitizeLabelList(rec.rooms, 64, 128);
+	if (rooms !== undefined) out.rooms = rooms;
+	return isBotEventFilter(out) ? out : undefined;
+}
+
+function sanitizeLookAroundConfig(raw: unknown): BotLookAroundConfig | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const rec = stripSecretsDeep(raw) as Record<string, unknown>;
+	const out: BotLookAroundConfig = {};
+	if (typeof rec.enabled === "boolean") out.enabled = rec.enabled;
+	if (typeof rec.intervalMinutes === "number" && Number.isSafeInteger(rec.intervalMinutes) && rec.intervalMinutes >= 1 && rec.intervalMinutes <= 43_200) {
+		out.intervalMinutes = rec.intervalMinutes;
+	}
+	const scheduleSpec = sanitizeSingleLine(rec.scheduleSpec, 256);
+	if (scheduleSpec !== undefined) out.scheduleSpec = scheduleSpec;
+	const timezone = sanitizeOptionalLabel(rec.timezone, 128);
+	if (timezone !== undefined) out.timezone = timezone;
+	if (typeof rec.prompt === "string") out.prompt = truncateUtf8(rec.prompt, 16 * 1024);
+	if (Array.isArray(rec.targets)) {
+		const targets: string[] = [];
+		for (const item of rec.targets) {
+			if (typeof item !== "string") continue;
+			const trimmed = item.trim();
+			if (!trimmed) continue;
+			targets.push(truncateUtf8(trimmed, 512));
+			if (targets.length >= 64) break;
+		}
+		out.targets = targets;
+	}
+	if (typeof rec.maxProposalsPerDay === "number" && Number.isSafeInteger(rec.maxProposalsPerDay) && rec.maxProposalsPerDay >= 0 && rec.maxProposalsPerDay <= 100) {
+		out.maxProposalsPerDay = rec.maxProposalsPerDay;
+	}
+	if (rec.permissionMode === null || isBotPermissionMode(rec.permissionMode)) {
+		out.permissionMode = rec.permissionMode;
+	}
+	const lastRunAt = sanitizeNullableIso(rec.lastRunAt);
+	if (lastRunAt !== undefined) out.lastRunAt = lastRunAt;
+	return isBotLookAroundConfig(out) ? out : undefined;
+}
+
+function sanitizeMemoryUpkeepConfig(raw: unknown): BotMemoryUpkeepConfig | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const rec = stripSecretsDeep(raw) as Record<string, unknown>;
+	const out: BotMemoryUpkeepConfig = {};
+	if (typeof rec.enabled === "boolean") out.enabled = rec.enabled;
+	const scheduleSpec = sanitizeSingleLine(rec.scheduleSpec, 256);
+	if (scheduleSpec !== undefined) out.scheduleSpec = scheduleSpec;
+	const timezone = sanitizeOptionalLabel(rec.timezone, 128);
+	if (timezone !== undefined) out.timezone = timezone;
+	if (typeof rec.hourUtc === "number" && Number.isSafeInteger(rec.hourUtc) && rec.hourUtc >= 0 && rec.hourUtc <= 23) {
+		out.hourUtc = rec.hourUtc;
+	}
+	if (
+		typeof rec.maxMemoryBytes === "number" &&
+		Number.isSafeInteger(rec.maxMemoryBytes) &&
+		rec.maxMemoryBytes >= 1_024 &&
+		rec.maxMemoryBytes <= LIMITS.maxBotMemoryBytes
+	) {
+		out.maxMemoryBytes = rec.maxMemoryBytes;
+	}
+	if (typeof rec.prompt === "string") out.prompt = truncateUtf8(rec.prompt, 16 * 1024);
+	const lastRunAt = sanitizeNullableIso(rec.lastRunAt);
+	if (lastRunAt !== undefined) out.lastRunAt = lastRunAt;
+	return isBotMemoryUpkeepConfig(out) ? out : undefined;
+}
+
+function sanitizeNeedMetadata(raw: unknown): Record<string, unknown> | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const stripped = stripSecretsDeep(raw) as Record<string, unknown>;
+	try {
+		if (utf8Length(JSON.stringify(stripped)) <= MAX_NEED_METADATA_BYTES) return stripped;
+	} catch {
+		return undefined;
+	}
+	const bounded: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(stripped)) {
+		const candidate = { ...bounded, [k]: v };
+		try {
+			if (utf8Length(JSON.stringify(candidate)) <= MAX_NEED_METADATA_BYTES) {
+				bounded[k] = v;
+			}
+		} catch {
+			// Skip unserializable entries.
+		}
+	}
+	return Object.keys(bounded).length > 0 ? bounded : undefined;
+}
+
 function extractUnknownFields(raw: unknown, knownKeys: ReadonlySet<string>): Record<string, unknown> {
 	const out: Record<string, unknown> = {};
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
@@ -283,13 +479,14 @@ function parseDefaultModel(raw?: string | null): { provider?: string; model?: st
 	if (slash > 0 && slash < trimmed.length - 1) {
 		return { provider: trimmed.slice(0, slash), model: trimmed.slice(slash + 1) };
 	}
-	return {};
+	return { model: trimmed };
 }
 
 export interface BotNodeSyncPayload {
 	bots: Array<BotRecord & Record<string, unknown>>;
 	automations?: Array<BotAutomation & Record<string, unknown>>;
 	deliveries?: BotWebhookDeliveryRecord[];
+	needs?: Array<BotNeedRecord & Record<string, unknown>>;
 }
 
 export interface BotRunExecutionRequest {
@@ -360,6 +557,8 @@ interface MaterializedBotState {
 	automationExtras: Map<string, Record<string, unknown>>;
 	runs: BotRunRecord[];
 	needs: BotNeedRecord[];
+	/** Set once server sync has delivered an authoritative `needs[]` snapshot for this bot. */
+	needsSynced?: boolean;
 }
 
 interface ActiveRunHandle {
@@ -564,8 +763,12 @@ export class BotManager {
 				const extraFields = extractUnknownFields(raw, KNOWN_BOT_RECORD_KEYS);
 				const normalized = this.#normalizeBotRecord({ ...raw, soulMd, memoryMd, hasUndo });
 				const { automations, automationExtras } = this.#loadAutomationsFromDisk(dir, safeId);
-				const runs = this.#loadJsonArray<BotRunRecord>(join(dir, "runs.json"));
-				const needs = this.#loadJsonArray<BotNeedRecord>(join(dir, "needs.json"));
+				const runs = this.#loadJsonArray<Record<string, unknown>>(join(dir, "runs.json"))
+					.map((r) => this.#normalizeRunRecord(r, safeId))
+					.filter((r): r is BotRunRecord => r !== undefined);
+				const needs = this.#loadJsonArray<Record<string, unknown>>(join(dir, "needs.json"))
+					.map((n) => this.#normalizeNeedRecord(n, safeId))
+					.filter((n): n is BotNeedRecord => n !== undefined);
 				const state: MaterializedBotState = {
 					bot: normalized,
 					extraFields,
@@ -629,8 +832,8 @@ export class BotManager {
 	#normalizeBotRecord(raw: Record<string, unknown>): BotRecord {
 		const nowIso = this.#nowIso();
 		const id = validateBotId(String(raw.id));
-		const slug = String(raw.slug).trim().toLowerCase();
-		const name = sanitizeLabel(String(raw.name), 120, slug);
+		const slug = sanitizeBotSlugValue(raw.slug, id);
+		const name = sanitizeLabel(String(raw.name ?? ""), 120, slug);
 		const permissionMode: BotPermissionMode = isBotPermissionMode(raw.permissionMode)
 			? raw.permissionMode
 			: "propose-only";
@@ -640,44 +843,52 @@ export class BotManager {
 			typeof raw.hostGeneration === "number" && Number.isSafeInteger(raw.hostGeneration) && raw.hostGeneration >= 1
 				? raw.hostGeneration
 				: 1;
-		const createdAt = typeof raw.createdAt === "string" && !Number.isNaN(Date.parse(raw.createdAt)) ? raw.createdAt : nowIso;
-		const updatedAt = typeof raw.updatedAt === "string" && !Number.isNaN(Date.parse(raw.updatedAt)) ? raw.updatedAt : nowIso;
+		const createdAt = sanitizeIso(raw.createdAt, nowIso);
+		const updatedAt = sanitizeIso(raw.updatedAt, nowIso);
+		const hostNodeId = raw.hostNodeId === null ? null : isSafeId(raw.hostNodeId) ? raw.hostNodeId : this.#nodeId();
+		const previousHostNodeId =
+			raw.previousHostNodeId === null ? null : isSafeId(raw.previousHostNodeId) ? raw.previousHostNodeId : undefined;
+		const hostMovedAt = sanitizeNullableIso(raw.hostMovedAt);
+		const description = typeof raw.description === "string" ? truncateUtf8(raw.description, 4 * 1024) : undefined;
+		const avatar = sanitizeSingleLine(raw.avatar, 512);
+		const rawDefaultModel = typeof raw.defaultModel === "string" ? raw.defaultModel.trim() : raw.defaultModel;
+		const defaultModel = rawDefaultModel === null ? null : isAgentModelId(rawDefaultModel) ? rawDefaultModel : undefined;
+		const rawDefaultThinking = typeof raw.defaultThinking === "string" ? raw.defaultThinking.trim() : raw.defaultThinking;
+		const defaultThinking =
+			rawDefaultThinking === null ? null : isAgentThinkingLevel(rawDefaultThinking) ? rawDefaultThinking : undefined;
+		const rawDefaultCwd = typeof raw.defaultCwd === "string" ? raw.defaultCwd.trim() : raw.defaultCwd;
+		const defaultCwd =
+			rawDefaultCwd === null
+				? null
+				: typeof rawDefaultCwd === "string" && isAbsolutePath(rawDefaultCwd)
+					? rawDefaultCwd
+					: undefined;
+		const tools = sanitizeToolsConfig(raw.tools);
+		const chatrooms = sanitizeLabelList(raw.chatrooms, 64, 128);
+		const lookAround = sanitizeLookAroundConfig(raw.lookAround);
+		const memoryUpkeep = sanitizeMemoryUpkeepConfig(raw.memoryUpkeep);
 
 		return {
 			id,
 			slug,
 			name,
-			...(typeof raw.description === "string" ? { description: raw.description } : {}),
-			...(typeof raw.avatar === "string" ? { avatar: raw.avatar } : {}),
-			...(typeof raw.hostNodeId === "string" || raw.hostNodeId === null
-				? { hostNodeId: raw.hostNodeId }
-				: { hostNodeId: this.#nodeId() }),
+			...(description !== undefined ? { description } : {}),
+			...(avatar !== undefined ? { avatar } : {}),
+			hostNodeId,
 			hostGeneration,
-			...(typeof raw.previousHostNodeId === "string" || raw.previousHostNodeId === null
-				? { previousHostNodeId: raw.previousHostNodeId }
-				: {}),
-			...(typeof raw.hostMovedAt === "string" || raw.hostMovedAt === null ? { hostMovedAt: raw.hostMovedAt } : {}),
+			...(previousHostNodeId !== undefined ? { previousHostNodeId } : {}),
+			...(hostMovedAt !== undefined ? { hostMovedAt } : {}),
 			soulMd: typeof raw.soulMd === "string" ? truncateUtf8(raw.soulMd, LIMITS.maxBotMemoryBytes) : "",
 			memoryMd: typeof raw.memoryMd === "string" ? truncateUtf8(raw.memoryMd, LIMITS.maxBotMemoryBytes) : "",
 			hasUndo: Boolean(raw.hasUndo),
 			permissionMode,
-			...(typeof raw.defaultModel === "string" || raw.defaultModel === null ? { defaultModel: raw.defaultModel } : {}),
-			...(typeof raw.defaultThinking === "string" || raw.defaultThinking === null
-				? { defaultThinking: raw.defaultThinking as BotRecord["defaultThinking"] }
-				: {}),
-			...(typeof raw.defaultCwd === "string" || raw.defaultCwd === null ? { defaultCwd: raw.defaultCwd } : {}),
-			...(raw.tools && typeof raw.tools === "object" && !Array.isArray(raw.tools)
-				? { tools: stripSecretsDeep(raw.tools) as BotRecord["tools"] }
-				: {}),
-			...(Array.isArray(raw.chatrooms)
-				? { chatrooms: raw.chatrooms.filter((r): r is string => typeof r === "string" && r.trim().length > 0) }
-				: {}),
-			...(raw.lookAround && typeof raw.lookAround === "object" && !Array.isArray(raw.lookAround)
-				? { lookAround: stripSecretsDeep(raw.lookAround) as BotRecord["lookAround"] }
-				: {}),
-			...(raw.memoryUpkeep && typeof raw.memoryUpkeep === "object" && !Array.isArray(raw.memoryUpkeep)
-				? { memoryUpkeep: stripSecretsDeep(raw.memoryUpkeep) as BotRecord["memoryUpkeep"] }
-				: {}),
+			...(defaultModel !== undefined ? { defaultModel } : {}),
+			...(defaultThinking !== undefined ? { defaultThinking } : {}),
+			...(defaultCwd !== undefined ? { defaultCwd } : {}),
+			...(tools !== undefined ? { tools } : {}),
+			...(chatrooms !== undefined ? { chatrooms } : {}),
+			...(lookAround !== undefined ? { lookAround } : {}),
+			...(memoryUpkeep !== undefined ? { memoryUpkeep } : {}),
 			enabled: raw.enabled !== false,
 			revision,
 			createdAt,
@@ -698,33 +909,121 @@ export class BotManager {
 
 	#normalizeAutomation(raw: Record<string, unknown>, fallbackBotId: string): BotAutomation {
 		const nowIso = this.#nowIso();
+		const triggerKind: BotTriggerKind = isBotTriggerKind(raw.triggerKind) ? raw.triggerKind : "cron";
+		const scheduleSpec = sanitizeSingleLine(raw.scheduleSpec, 256);
+		const timezone = sanitizeOptionalLabel(raw.timezone, 128) ?? "UTC";
+		const eventFilter = sanitizeEventFilterConfig(raw.eventFilter);
+		const rawCwd = typeof raw.cwd === "string" ? raw.cwd.trim() : raw.cwd;
+		const cwd = rawCwd === null ? null : typeof rawCwd === "string" && isAbsolutePath(rawCwd) ? rawCwd : undefined;
+		const lastRunAt = sanitizeNullableIso(raw.lastRunAt);
+		const lastStatus = raw.lastStatus === null ? null : isBotRunStatus(raw.lastStatus) ? raw.lastStatus : undefined;
 		return {
 			id: validateBotId(String(raw.id)),
 			botId: typeof raw.botId === "string" && raw.botId ? validateBotId(raw.botId) : fallbackBotId,
 			name: sanitizeLabel(String(raw.name ?? "Automation"), 120, "Automation"),
-			prompt: typeof raw.prompt === "string" ? raw.prompt : "",
-			triggerKind: raw.triggerKind as BotTriggerKind,
-			...(typeof raw.scheduleSpec === "string" ? { scheduleSpec: raw.scheduleSpec } : {}),
-			...(typeof raw.timezone === "string" && raw.timezone.trim() ? { timezone: raw.timezone.trim() } : { timezone: "UTC" }),
-			...(raw.eventFilter && typeof raw.eventFilter === "object" && !Array.isArray(raw.eventFilter)
-				? { eventFilter: stripSecretsDeep(raw.eventFilter) as BotAutomation["eventFilter"] }
-				: {}),
+			prompt: typeof raw.prompt === "string" ? truncateUtf8(raw.prompt, 64 * 1024) : "",
+			triggerKind,
+			...(scheduleSpec !== undefined ? { scheduleSpec } : {}),
+			timezone,
+			...(eventFilter !== undefined ? { eventFilter } : {}),
 			...(isBotPermissionMode(raw.permissionMode) || raw.permissionMode === null
 				? { permissionMode: raw.permissionMode }
 				: {}),
-			...(typeof raw.cwd === "string" || raw.cwd === null ? { cwd: raw.cwd } : {}),
+			...(cwd !== undefined ? { cwd } : {}),
 			enabled: raw.enabled !== false,
-			...(typeof raw.missedRunGraceMin === "number" && Number.isSafeInteger(raw.missedRunGraceMin)
+			...(typeof raw.missedRunGraceMin === "number" &&
+			Number.isSafeInteger(raw.missedRunGraceMin) &&
+			raw.missedRunGraceMin >= 0 &&
+			raw.missedRunGraceMin <= 43_200
 				? { missedRunGraceMin: raw.missedRunGraceMin }
 				: {}),
-			...(typeof raw.maxTurns === "number" && Number.isSafeInteger(raw.maxTurns) ? { maxTurns: raw.maxTurns } : {}),
-			...(typeof raw.lastRunAt === "string" || raw.lastRunAt === null ? { lastRunAt: raw.lastRunAt } : {}),
-			...(typeof raw.lastStatus === "string" || raw.lastStatus === null
-				? { lastStatus: raw.lastStatus as BotAutomation["lastStatus"] }
+			...(typeof raw.maxTurns === "number" &&
+			Number.isSafeInteger(raw.maxTurns) &&
+			raw.maxTurns >= 1 &&
+			raw.maxTurns <= 500
+				? { maxTurns: raw.maxTurns }
 				: {}),
-			createdAt: typeof raw.createdAt === "string" && !Number.isNaN(Date.parse(raw.createdAt)) ? raw.createdAt : nowIso,
-			updatedAt: typeof raw.updatedAt === "string" && !Number.isNaN(Date.parse(raw.updatedAt)) ? raw.updatedAt : nowIso,
+			...(lastRunAt !== undefined ? { lastRunAt } : {}),
+			...(lastStatus !== undefined ? { lastStatus } : {}),
+			createdAt: sanitizeIso(raw.createdAt, nowIso),
+			updatedAt: sanitizeIso(raw.updatedAt, nowIso),
 		};
+	}
+
+	#normalizeRunRecord(raw: Record<string, unknown>, fallbackBotId: string): BotRunRecord | undefined {
+		const nowIso = this.#nowIso();
+		const id = isSafeId(raw.id) ? raw.id : undefined;
+		const botId = isSafeId(raw.botId) ? raw.botId : isSafeId(fallbackBotId) ? fallbackBotId : undefined;
+		if (!id || !botId) return undefined;
+		const automationId = raw.automationId === null ? null : isSafeId(raw.automationId) ? raw.automationId : undefined;
+		const hostNodeId = raw.hostNodeId === null ? null : isSafeId(raw.hostNodeId) ? raw.hostNodeId : undefined;
+		const triggerKind: BotTriggerKind = isBotTriggerKind(raw.triggerKind) ? raw.triggerKind : "once";
+		const triggerRef = raw.triggerRef === null ? null : sanitizeOptionalLabel(raw.triggerRef, 256);
+		const permissionMode: BotPermissionMode = isBotPermissionMode(raw.permissionMode)
+			? raw.permissionMode
+			: "propose-only";
+		const status = isBotRunStatus(raw.status) ? raw.status : "failed";
+		const sessionId = raw.sessionId === null ? null : isSafeId(raw.sessionId) ? raw.sessionId : undefined;
+		const rawBranch = typeof raw.workerBranch === "string" ? raw.workerBranch.trim() : raw.workerBranch;
+		const workerBranch = rawBranch === null ? null : isSafeBranch(rawBranch) ? rawBranch : undefined;
+		const summary = raw.summary === null ? null : typeof raw.summary === "string" ? truncateUtf8(raw.summary, MAX_SUMMARY_BYTES) : undefined;
+		const error = raw.error === null ? null : typeof raw.error === "string" ? truncateUtf8(raw.error, MAX_SUMMARY_BYTES) : undefined;
+		const startedAt = sanitizeIso(raw.startedAt, nowIso);
+		const finishedAt = sanitizeNullableIso(raw.finishedAt);
+		const record: BotRunRecord = {
+			id,
+			botId,
+			...(automationId !== undefined ? { automationId } : {}),
+			...(hostNodeId !== undefined ? { hostNodeId } : {}),
+			triggerKind,
+			...(triggerRef !== undefined ? { triggerRef } : {}),
+			permissionMode,
+			status,
+			...(sessionId !== undefined ? { sessionId } : {}),
+			...(workerBranch !== undefined ? { workerBranch } : {}),
+			...(summary !== undefined ? { summary } : {}),
+			...(error !== undefined ? { error } : {}),
+			startedAt,
+			...(finishedAt !== undefined ? { finishedAt } : {}),
+		};
+		return isBotRunRecord(record) ? record : undefined;
+	}
+
+	#normalizeNeedRecord(raw: Record<string, unknown>, fallbackBotId: string): BotNeedRecord | undefined {
+		const nowIso = this.#nowIso();
+		const id = isSafeId(raw.id) ? raw.id : undefined;
+		const botId = isSafeId(raw.botId) ? raw.botId : isSafeId(fallbackBotId) ? fallbackBotId : undefined;
+		if (!id || !botId) return undefined;
+		const runId = raw.runId === null ? null : isSafeId(raw.runId) ? raw.runId : undefined;
+		const hostNodeId = raw.hostNodeId === null ? null : isSafeId(raw.hostNodeId) ? raw.hostNodeId : undefined;
+		const kind = isBotNeedKind(raw.kind) ? raw.kind : "suggestion";
+		const title = sanitizeLabel(String(raw.title ?? ""), 256, "Bot notification");
+		const body = typeof raw.body === "string" ? truncateUtf8(raw.body, MAX_BODY_BYTES) : undefined;
+		const metadata = sanitizeNeedMetadata(raw.metadata);
+		const status: BotNeedStatus = isBotNeedStatus(raw.status) ? raw.status : "open";
+		const resolution =
+			raw.resolution === null
+				? null
+				: typeof raw.resolution === "string"
+					? truncateUtf8(raw.resolution, MAX_SUMMARY_BYTES)
+					: undefined;
+		const createdAt = sanitizeIso(raw.createdAt, nowIso);
+		const resolvedAt = sanitizeNullableIso(raw.resolvedAt);
+		const record: BotNeedRecord = {
+			id,
+			botId,
+			...(runId !== undefined ? { runId } : {}),
+			...(hostNodeId !== undefined ? { hostNodeId } : {}),
+			kind,
+			title,
+			...(body !== undefined ? { body } : {}),
+			...(metadata !== undefined ? { metadata } : {}),
+			status,
+			...(resolution !== undefined ? { resolution } : {}),
+			createdAt,
+			...(resolvedAt !== undefined ? { resolvedAt } : {}),
+		};
+		return isBotNeedRecord(record) ? record : undefined;
 	}
 
 	#readExistingBotJsonExtras(botFile: string): { extras: Record<string, unknown>; writeProtectedReason?: string } {
@@ -811,17 +1110,64 @@ export class BotManager {
 	}
 
 	#botWireSnapshot(state: MaterializedBotState): BotRecord {
-		const openNeedsCount = state.needs.filter((n) => n.status === "open").length;
-		return {
-			...state.bot,
-			openNeedsCount: Math.max(state.bot.openNeedsCount ?? 0, openNeedsCount),
+		const localOpen = state.needs.filter((n) => n.status === "open").length;
+		const openNeedsCount = state.needsSynced || state.needs.length > 0 ? localOpen : (state.bot.openNeedsCount ?? 0);
+		const safeBase = this.#normalizeBotRecord(state.bot as unknown as Record<string, unknown>);
+		const safeAutomations = state.automations
+			.slice(0, LIMITS.maxBotAutomations)
+			.map((a) => this.#normalizeAutomation(a as unknown as Record<string, unknown>, safeBase.id))
+			.filter((a) => isBotAutomation(a));
+
+		const snapshot: BotRecord = {
+			...safeBase,
+			openNeedsCount,
 			automationsCount: state.automations.length,
-			...(state.automations.length > 0 ? { automations: state.automations.map((a) => ({ ...a })) } : {}),
+			...(safeAutomations.length > 0 ? { automations: safeAutomations } : {}),
 		};
+
+		if (utf8Length(JSON.stringify(snapshot)) > MAX_BOT_WIRE_BYTES && snapshot.automations) {
+			delete snapshot.automations;
+		}
+		if (utf8Length(JSON.stringify(snapshot)) > MAX_BOT_WIRE_BYTES) {
+			delete snapshot.memoryMd;
+			delete snapshot.soulMd;
+		}
+		return snapshot;
+	}
+
+	#runWireSnapshot(run: BotRunRecord): BotRunRecord | undefined {
+		return this.#normalizeRunRecord(run as unknown as Record<string, unknown>, run.botId);
+	}
+
+	#needWireSnapshot(need: BotNeedRecord): BotNeedRecord | undefined {
+		return this.#normalizeNeedRecord(need as unknown as Record<string, unknown>, need.botId);
 	}
 
 	#broadcastBotUpdated(state: MaterializedBotState): void {
-		this.#options.broadcast({ type: "bot.updated", bot: this.#botWireSnapshot(state) });
+		const bot = this.#botWireSnapshot(state);
+		if (!isBotRecord(bot)) {
+			this.#log(`bots: skipped broadcasting invalid bot.updated snapshot for ${state.bot.id}`);
+			return;
+		}
+		this.#options.broadcast({ type: "bot.updated", bot });
+	}
+
+	#broadcastRunUpdated(run: BotRunRecord): void {
+		const safeRun = this.#runWireSnapshot(run);
+		if (!safeRun || !isBotRunRecord(safeRun)) {
+			this.#log(`bots: skipped broadcasting invalid bot.run.updated snapshot for ${run.id}`);
+			return;
+		}
+		this.#options.broadcast({ type: "bot.run.updated", run: safeRun });
+	}
+
+	#broadcastNeedUpdated(need: BotNeedRecord): void {
+		const safeNeed = this.#needWireSnapshot(need);
+		if (!safeNeed || !isBotNeedRecord(safeNeed)) {
+			this.#log(`bots: skipped broadcasting invalid bot.need.updated snapshot for ${need.id}`);
+			return;
+		}
+		this.#options.broadcast({ type: "bot.need.updated", need: safeNeed });
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
@@ -893,6 +1239,8 @@ export class BotManager {
 		const rawBots = Array.isArray(payload?.bots) ? payload.bots : [];
 		const rawAutos = Array.isArray(payload?.automations) ? payload.automations : [];
 		const rawDeliveries = Array.isArray(payload?.deliveries) ? payload.deliveries : [];
+		const hasServerNeeds = Array.isArray(payload?.needs);
+		const rawNeeds = hasServerNeeds ? payload.needs! : [];
 
 		// Group top-level automations by botId
 		const autosByBot = new Map<string, Array<BotAutomation & Record<string, unknown>>>();
@@ -904,6 +1252,18 @@ export class BotManager {
 				autosByBot.set(auto.botId, list);
 			}
 			list.push(auto);
+		}
+
+		// Group top-level needs by botId
+		const needsByBot = new Map<string, Array<BotNeedRecord & Record<string, unknown>>>();
+		for (const need of rawNeeds) {
+			if (!need || typeof need !== "object" || typeof need.botId !== "string") continue;
+			let list = needsByBot.get(need.botId);
+			if (!list) {
+				list = [];
+				needsByBot.set(need.botId, list);
+			}
+			list.push(need);
 		}
 
 		const assignedIds = new Set<string>();
@@ -930,7 +1290,10 @@ export class BotManager {
 
 			const bot = this.#normalizeBotRecord(rawBot as Record<string, unknown>);
 			const previousMemoryMd = existing?.bot.memoryMd;
-			const serverPrevMemory = typeof rawBot.prevMemoryMd === "string" ? rawBot.prevMemoryMd : undefined;
+			const serverPrevMemory =
+				bot.hasUndo && typeof rawBot.prevMemoryMd === "string"
+					? truncateUtf8(rawBot.prevMemoryMd, LIMITS.maxBotMemoryBytes)
+					: undefined;
 			const prevMemorySnapshot =
 				serverPrevMemory !== undefined
 					? serverPrevMemory
@@ -966,6 +1329,40 @@ export class BotManager {
 					? rawBot.previousHostNodeName.trim()
 					: existing?.previousHostNodeName;
 
+			const existingNeedsRaw = existing?.needs ?? this.#loadJsonArray<BotNeedRecord>(join(dir, "needs.json"));
+			const existingNeeds: BotNeedRecord[] = [];
+			for (const rawNeed of existingNeedsRaw) {
+				const safe = this.#normalizeNeedRecord(rawNeed as unknown as Record<string, unknown>, safeId);
+				if (safe) existingNeeds.push(safe);
+			}
+
+			const changedNeeds: BotNeedRecord[] = [];
+			let reconciledNeeds: BotNeedRecord[] = existingNeeds;
+			if (hasServerNeeds) {
+				const byId = new Map<string, BotNeedRecord>();
+				for (const item of existingNeeds) byId.set(item.id, item);
+				for (const rawNeed of needsByBot.get(safeId) ?? []) {
+					const safe = this.#normalizeNeedRecord(rawNeed as Record<string, unknown>, safeId);
+					if (!safe) continue;
+					const prev = byId.get(safe.id);
+					byId.set(safe.id, safe);
+					if (
+						!prev ||
+						prev.status !== safe.status ||
+						prev.resolution !== safe.resolution ||
+						prev.resolvedAt !== safe.resolvedAt ||
+						prev.title !== safe.title ||
+						prev.body !== safe.body
+					) {
+						changedNeeds.push(safe);
+					}
+				}
+				reconciledNeeds = [...byId.values()]
+					.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id.localeCompare(a.id))
+					.slice(0, MAX_LOCAL_NEEDS);
+				bot.openNeedsCount = reconciledNeeds.filter((n) => n.status === "open").length;
+			}
+
 			const state: MaterializedBotState = {
 				bot,
 				extraFields: mergedExtras,
@@ -976,7 +1373,8 @@ export class BotManager {
 				automations,
 				automationExtras,
 				runs: existing?.runs ?? this.#loadJsonArray<BotRunRecord>(join(dir, "runs.json")),
-				needs: existing?.needs ?? this.#loadJsonArray<BotNeedRecord>(join(dir, "needs.json")),
+				needs: reconciledNeeds,
+				needsSynced: hasServerNeeds || existing?.needsSynced === true,
 			};
 
 			this.#bots.set(safeId, state);
@@ -984,7 +1382,13 @@ export class BotManager {
 				...(prevMemorySnapshot !== undefined ? { prevMemoryMd: prevMemorySnapshot } : {}),
 				removePrevMemory: bot.hasUndo === false,
 			});
+			if (hasServerNeeds) {
+				this.#persistNeeds(state);
+			}
 			this.scheduler.syncBot(state.bot, state.automations);
+			for (const need of changedNeeds) {
+				this.#broadcastNeedUpdated(need);
+			}
 			this.#broadcastBotUpdated(state);
 		}
 
@@ -1265,8 +1669,19 @@ export class BotManager {
 		const { bot } = state;
 		const { cwd, allowManagedBotWorkspace } = this.#resolveBotCwd(state);
 		const defaultModel = parseDefaultModel(bot.defaultModel);
-		const provider = params.provider ?? defaultModel.provider;
-		const model = params.model ?? defaultModel.model;
+		let provider: string | undefined;
+		let model: string | undefined;
+		if (params.provider && params.model) {
+			provider = params.provider;
+			model = params.model;
+		} else if (params.model) {
+			const parsedParam = parseDefaultModel(params.model);
+			provider = parsedParam.provider;
+			model = parsedParam.model;
+		} else {
+			provider = defaultModel.provider;
+			model = defaultModel.model;
+		}
 		const thinking = params.thinking ?? (bot.defaultThinking || undefined);
 
 		const metadata = this.#buildSessionMetadata(state, {
@@ -1277,12 +1692,14 @@ export class BotManager {
 		return await this.#agents.spawnBotSession(peer, {
 			botId: bot.id,
 			botPermissionMode: bot.permissionMode,
+			botTriggerKind: "chat",
 			botMetadata: metadata,
 			...(bot.tools ? { botTools: bot.tools } : {}),
 			cwd,
 			allowManagedBotWorkspace,
 			name: bot.name,
-			...(provider && model ? { provider, model } : {}),
+			...(provider ? { provider } : {}),
+			...(model ? { model } : {}),
 			...(thinking ? { thinking } : {}),
 			...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
 			...(params.clientNonce ? { clientNonce: params.clientNonce } : {}),
@@ -1385,7 +1802,13 @@ export class BotManager {
 	listRuns(params: { botId: string; limit?: number }): Results["bot.runs.list"] {
 		const state = this.#requireBot(params.botId);
 		const limit = Math.min(Math.max(1, params.limit ?? 50), LIMITS.maxBotPageLimit);
-		return { runs: state.runs.slice(0, limit).map((r) => ({ ...r })) };
+		const runs: BotRunRecord[] = [];
+		for (const r of state.runs) {
+			const safe = this.#runWireSnapshot(r);
+			if (safe) runs.push(safe);
+			if (runs.length >= limit) break;
+		}
+		return { runs };
 	}
 
 	listNeeds(params: { botId?: string; status?: BotNeedStatus } = {}): Results["bot.needs.list"] {
@@ -1394,7 +1817,8 @@ export class BotManager {
 		for (const state of states) {
 			for (const need of state.needs) {
 				if (params.status && need.status !== params.status) continue;
-				all.push({ ...need });
+				const safe = this.#needWireSnapshot(need);
+				if (safe) all.push(safe);
 			}
 		}
 		all.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id.localeCompare(a.id));
@@ -1424,8 +1848,8 @@ export class BotManager {
 		state.bot.updatedAt = resolvedAt;
 		this.#persistBotFiles(state);
 
-		const snapshot: BotNeedRecord = { ...need };
-		this.#options.broadcast({ type: "bot.need.updated", need: snapshot });
+		const snapshot: BotNeedRecord = this.#needWireSnapshot(need) ?? { ...need };
+		this.#broadcastNeedUpdated(snapshot);
 		this.#broadcastBotUpdated(state);
 
 		await this.#syncNeedPatch(state.bot.id, snapshot);
@@ -1440,7 +1864,7 @@ export class BotManager {
 		const prevMemoryPath = join(dir, "prev_memory.md");
 		const soulMd = existsSync(soulPath) ? readFileSync(soulPath, "utf8") : (state.bot.soulMd ?? "");
 		const memoryMd = existsSync(memoryPath) ? readFileSync(memoryPath, "utf8") : (state.bot.memoryMd ?? "");
-		const hasUndo = existsSync(prevMemoryPath) || state.bot.hasUndo === true;
+		const hasUndo = existsSync(prevMemoryPath);
 		return { soulMd, memoryMd, hasUndo };
 	}
 
@@ -1469,16 +1893,13 @@ export class BotManager {
 		state.bot.updatedAt = this.#nowIso();
 		this.#persistBotFiles(state, prevSnapshot !== undefined ? { prevMemoryMd: prevSnapshot } : {});
 
-		if (params.memoryMd !== undefined) {
-			const rev = await this.#syncMemoryToServer(state.bot.id, {
-				memoryMd: state.bot.memoryMd ?? "",
-				saveUndo: true,
-				...(params.soulMd !== undefined ? { soulMd: state.bot.soulMd } : {}),
-			});
-			if (rev !== undefined && rev > state.bot.revision) {
-				state.bot.revision = rev;
-				this.#persistBotFiles(state);
-			}
+		const rev = await this.#syncMemoryToServer(state.bot.id, {
+			...(params.memoryMd !== undefined ? { memoryMd: state.bot.memoryMd ?? "", saveUndo: true } : { saveUndo: false }),
+			...(params.soulMd !== undefined ? { soulMd: state.bot.soulMd ?? "" } : {}),
+		});
+		if (rev !== undefined && rev > state.bot.revision) {
+			state.bot.revision = rev;
+			this.#persistBotFiles(state);
 		}
 
 		this.#broadcastBotUpdated(state);
@@ -1505,6 +1926,7 @@ export class BotManager {
 		const rev = await this.#syncMemoryToServer(state.bot.id, {
 			memoryMd: restored,
 			saveUndo: false,
+			clearUndo: true,
 		});
 		if (rev !== undefined && rev > state.bot.revision) {
 			state.bot.revision = rev;
@@ -1546,27 +1968,29 @@ export class BotManager {
 
 		const title = sanitizeLabel(input.title, 256, "Bot notification");
 		const body = truncateUtf8(input.body ?? "", MAX_BODY_BYTES);
-		const metadata: Record<string, unknown> = {
-			...(input.workerBranch?.trim() ? { workerBranch: input.workerBranch.trim() } : {}),
-			...(input.url?.trim() ? { url: input.url.trim() } : {}),
+		const rawBranch = input.workerBranch?.trim();
+		const safeBranch = rawBranch && isSafeBranch(rawBranch) ? rawBranch : undefined;
+		const metadata = sanitizeNeedMetadata({
+			...(safeBranch ? { workerBranch: safeBranch } : {}),
+			...(input.url?.trim() ? { url: truncateUtf8(input.url.trim(), 2_048) } : {}),
 			...(activeRun ? { triggerKind: activeRun.triggerKind } : {}),
-		};
+		});
 
 		const need: BotNeedRecord = {
 			id: `need_${randomBytes(8).toString("hex")}`,
 			botId: state.bot.id,
-			...(effectiveRunId ? { runId: effectiveRunId } : {}),
+			...(effectiveRunId && isSafeId(effectiveRunId) ? { runId: effectiveRunId } : {}),
 			hostNodeId: this.#nodeId(),
 			kind: input.kind,
 			title,
 			body,
-			...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+			...(metadata && Object.keys(metadata).length > 0 ? { metadata } : {}),
 			status: "open",
 			createdAt: this.#nowIso(),
 		};
 
-		if (activeRun && input.workerBranch?.trim()) {
-			activeRun.workerBranch = input.workerBranch.trim();
+		if (activeRun && safeBranch) {
+			activeRun.workerBranch = safeBranch;
 		}
 
 		state.needs.unshift(need);
@@ -1577,7 +2001,7 @@ export class BotManager {
 		state.bot.updatedAt = need.createdAt;
 		this.#persistBotFiles(state);
 
-		this.#options.broadcast({ type: "bot.need.updated", need: { ...need } });
+		this.#broadcastNeedUpdated(need);
 		this.#broadcastBotUpdated(state);
 
 		await this.#syncNeedCreate(state.bot.id, need);
@@ -1720,6 +2144,7 @@ export class BotManager {
 			...(prevNode ? { previousHostNodeName: prevNode } : {}),
 			...(bot.hostMovedAt ? { hostMovedAt: bot.hostMovedAt } : {}),
 			permissionMode: opts.permissionMode,
+			...(bot.tools ? { tools: { ...bot.tools } } : {}),
 			soulMd: mem.soulMd,
 			memoryMd: mem.memoryMd,
 			triggerKind: opts.triggerKind,
@@ -1764,7 +2189,7 @@ export class BotManager {
 		state.runs.unshift(run);
 		if (state.runs.length > MAX_LOCAL_RUNS) state.runs.length = MAX_LOCAL_RUNS;
 		this.#persistRuns(state);
-		this.#options.broadcast({ type: "bot.run.updated", run: { ...run } });
+		this.#broadcastRunUpdated(run);
 
 		const controller = new AbortController();
 		if (params.externalSignal) {
@@ -1811,7 +2236,7 @@ export class BotManager {
 							handle.agentId = agentId;
 							run.sessionId = sessionId;
 							this.#persistRuns(state);
-							this.#options.broadcast({ type: "bot.run.updated", run: { ...run } });
+							this.#broadcastRunUpdated(run);
 							void this.#syncRunPatch(state.bot.id, run);
 						},
 					});
@@ -1835,9 +2260,9 @@ export class BotManager {
 
 			const finishedAt = this.#nowIso();
 			run.finishedAt = finishedAt;
-			if (result.sessionId && !run.sessionId) run.sessionId = result.sessionId;
-			const branch = result.workerBranch || handle.workerBranch;
-			if (branch) run.workerBranch = branch;
+			if (result.sessionId && !run.sessionId && isSafeId(result.sessionId)) run.sessionId = result.sessionId;
+			const rawBranch = (result.workerBranch || handle.workerBranch)?.trim();
+			if (rawBranch && isSafeBranch(rawBranch)) run.workerBranch = rawBranch;
 			if (result.aborted || controller.signal.aborted) {
 				run.status = "stopped";
 				if (result.error) run.error = truncateUtf8(result.error, MAX_SUMMARY_BYTES);
@@ -1866,9 +2291,9 @@ export class BotManager {
 				this.#persistRuns(state);
 				this.#persistBotFiles(state);
 			}
-			this.#options.broadcast({ type: "bot.run.updated", run: { ...run } });
+			this.#broadcastRunUpdated(run);
 			await this.#syncRunPatch(state.bot.id, run);
-			return { ...run };
+			return this.#runWireSnapshot(run) ?? { ...run };
 		})().finally(() => {
 			if (this.#activeRuns.get(runId) === handle) {
 				this.#activeRuns.delete(runId);
@@ -1896,15 +2321,15 @@ export class BotManager {
 		const spawned = await this.#agents.spawnBotSession(undefined, {
 			botId: state.bot.id,
 			botPermissionMode: opts.metadata.permissionMode,
+			botTriggerKind: opts.metadata.triggerKind,
 			botMetadata: opts.metadata,
 			...(state.bot.tools ? { botTools: state.bot.tools } : {}),
 			cwd: opts.cwd,
 			allowManagedBotWorkspace: opts.allowManagedBotWorkspace,
 			maxTurns: opts.maxTurns,
 			name: `${state.bot.name} (${opts.metadata.triggerKind})`.slice(0, LIMITS.maxAgentName),
-			...(defaultModel.provider && defaultModel.model
-				? { provider: defaultModel.provider, model: defaultModel.model }
-				: {}),
+			...(defaultModel.provider ? { provider: defaultModel.provider } : {}),
+			...(defaultModel.model ? { model: defaultModel.model } : {}),
 			...(state.bot.defaultThinking ? { thinking: state.bot.defaultThinking } : {}),
 		});
 
@@ -1913,7 +2338,7 @@ export class BotManager {
 		if (this.#bots.get(state.bot.id) === state) {
 			this.#persistRuns(state);
 		}
-		this.#options.broadcast({ type: "bot.run.updated", run: { ...run } });
+		this.#broadcastRunUpdated(run);
 		void this.#syncRunPatch(state.bot.id, run);
 
 		const outcome = await this.#agents.runPromptToCompletion(
@@ -1963,7 +2388,7 @@ export class BotManager {
 
 	async #syncMemoryToServer(
 		botId: string,
-		body: { memoryMd: string; saveUndo: boolean; soulMd?: string },
+		body: { memoryMd?: string; soulMd?: string; saveUndo?: boolean; clearUndo?: boolean },
 	): Promise<number | undefined> {
 		const resp = await this.#nodeSyncPost(`/api/node-sync/v1/bots/${encodeURIComponent(botId)}/memory`, body, "POST");
 		const rev = resp?.revision ?? (resp?.bot as { revision?: unknown } | undefined)?.revision;

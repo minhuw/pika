@@ -119,11 +119,14 @@ export function buildBotSystemPromptSection(metadata: BotSessionMetadata): strin
 	sections.push(["## Soul (SOUL.md)", soul || "(No custom soul instructions configured.)"].join("\n\n"));
 
 	const memory = metadata.memoryMd.trim();
+	const memoryGuidance = isBotToolEnabled(metadata, "memory")
+		? "Use `bot_update_memory` to persist durable non-secret learnings; never store secrets, tokens, or private keys in `MEMORY.md`. Use `bot_report_need` to surface approvals, proposals, suggestions, or questions to the user's Needs you inbox."
+		: "`bot_update_memory` is disabled for this session (`tools.memory = false`). Treat `MEMORY.md` above as read-only context and use `bot_report_need` to surface approvals, proposals, suggestions, or questions to the user's Needs you inbox.";
 	sections.push(
 		[
 			"## Memory (MEMORY.md)",
 			memory || "(Empty — no durable notes recorded yet.)",
-			"Use `bot_update_memory` to persist durable non-secret learnings; never store secrets, tokens, or private keys in `MEMORY.md`. Use `bot_report_need` to surface approvals, proposals, suggestions, or questions to the user's Needs you inbox.",
+			memoryGuidance,
 		].join("\n\n"),
 	);
 
@@ -513,6 +516,32 @@ const READ_ONLY_ALLOWED_ACTIONS: Readonly<Record<string, ReadonlySet<string>>> =
 	scratch: new Set(["status", "list"]),
 };
 
+const MAGPIE_WEB_SEARCH_PREFIX = "mcp__magpie_web_search__";
+const MCP_CONTROL_TOOL_NAMES = new Set([
+	"tool_search",
+	"codemode",
+	"list_mcp_resources",
+	"list_mcp_resource_templates",
+	"read_mcp_resource",
+]);
+
+/**
+ * Resolves whether a bot tool capability (`mcp`, `web`, or `memory`) is enabled for `metadata`:
+ * - `memory`: enabled unless `tools.memory === false` (always enabled during explicit `memory_upkeep`).
+ * - `mcp` / `web`: opt-in (`=== true`) in `read-only` mode, enabled unless `=== false` in `propose-only`/`full-access`.
+ */
+export function isBotToolEnabled(metadata: BotSessionMetadata, capability: "mcp" | "web" | "memory"): boolean {
+	if (capability === "memory") {
+		if (metadata.triggerKind === "memory_upkeep") return true;
+		return metadata.tools?.memory !== false;
+	}
+	const flag = capability === "mcp" ? metadata.tools?.mcp : metadata.tools?.web;
+	if (metadata.permissionMode === "read-only") {
+		return flag === true;
+	}
+	return flag !== false;
+}
+
 export interface BotToolCallEvaluationOptions {
 	readonly toolName: string;
 	readonly input: unknown;
@@ -545,6 +574,29 @@ export function evaluateBotToolCall(options: BotToolCallEvaluationOptions): BotT
 			};
 		}
 		return undefined;
+	}
+
+	// 1b. Per-bot tool capability gates (`bot.tools.mcp`, `bot.tools.web`, `bot.tools.memory`) across ALL permission modes.
+	if (toolName === "bot_update_memory" && !isBotToolEnabled(metadata, "memory")) {
+		return {
+			block: true,
+			reason: 'Blocked by bot tools configuration: "memory" is disabled for this bot (`tools.memory = false`).',
+		};
+	}
+	if (toolName.startsWith(MAGPIE_WEB_SEARCH_PREFIX) && !isBotToolEnabled(metadata, "web")) {
+		return {
+			block: true,
+			reason: 'Blocked by bot tools configuration: "web" is disabled for this bot (`tools.web = false`).',
+		};
+	}
+	const isUserMcpTool =
+		(toolName.startsWith("mcp__") && !toolName.startsWith(MAGPIE_WEB_SEARCH_PREFIX)) ||
+		MCP_CONTROL_TOOL_NAMES.has(toolName);
+	if (isUserMcpTool && !isBotToolEnabled(metadata, "mcp")) {
+		return {
+			block: true,
+			reason: 'Blocked by bot tools configuration: "mcp" is disabled for this bot (`tools.mcp = false`).',
+		};
 	}
 
 	// 2. Read-only mode: hard-blocks file edits, shell/process tools, and mutating orchestration actions.

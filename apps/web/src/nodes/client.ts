@@ -1206,6 +1206,20 @@ export class NodesClient {
 		return need;
 	}
 
+	/** Synchronizes an HTTP-authoritative need update (e.g. resolve/dismiss) into cached node snapshots. */
+	syncBotNeed(node: string | null | undefined, need: BotNeedRecord): void {
+		if (node && this.#entries.has(node)) {
+			this.#upsertBotNeed(node, need);
+			return;
+		}
+		for (const [nodeId, entry] of this.#entries.entries()) {
+			const cached = entry.botNeeds.get(need.botId);
+			if (cached?.some((item) => item.id === need.id)) {
+				this.#upsertBotNeed(nodeId, need);
+			}
+		}
+	}
+
 	readBotMemory(node: string, botId: string): Promise<BotMemorySnapshot> {
 		this.#requireBotCapability(node);
 		return this.#ask(node, "bot.memory.read", { botId });

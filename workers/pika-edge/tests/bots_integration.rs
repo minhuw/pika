@@ -875,4 +875,213 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
 
     let open_after = json_body(&h.get(&format!("/api/v1/bots/{bot_a_id}/needs?status=open")).await);
     assert!(open_after["needs"].as_array().unwrap().is_empty());
+
+    // 5. GET /api/node-sync/v1/bots includes reconciled `needs[]` (with resolved status) and `prevMemoryMd`
+    let bundle_after_resolve = json_body(&h.get_auth("/api/node-sync/v1/bots", &auth_a).await);
+    let synced_needs = bundle_after_resolve["needs"].as_array().unwrap();
+    assert_eq!(synced_needs.len(), 1);
+    assert_eq!(synced_needs[0]["id"], need_id);
+    assert_eq!(synced_needs[0]["status"], "resolved");
+    assert_eq!(synced_needs[0]["resolution"], "Merged!");
+    assert_eq!(bundle_after_resolve["bots"][0]["openNeedsCount"], 0);
+    // Earlier memory write created prev_memory_md, exposed as additive `prevMemoryMd` in node-sync bundle
+    assert_eq!(bundle_after_resolve["bots"][0]["hasUndo"], true);
+    assert!(bundle_after_resolve["bots"][0]["prevMemoryMd"].is_string());
+
+    // 6. Node-sync soulMd-only update preserves memoryMd & prevMemoryMd, and clearUndo clears hasUndo
+    let soul_only = h
+        .post_json(
+            &format!("/api/node-sync/v1/bots/{bot_a_id}/memory"),
+            vec![("authorization", &auth_a)],
+            json!({ "soulMd": "# Updated Soul From Node", "saveUndo": false }),
+        )
+        .await;
+    assert_eq!(soul_only.status, 200, "soul-only sync: {}", body_str(&soul_only));
+    let soul_bot = json_body(&soul_only)["bot"].clone();
+    assert_eq!(soul_bot["soulMd"], "# Updated Soul From Node");
+    assert_eq!(soul_bot["memoryMd"], "mem-v2");
+    assert_eq!(soul_bot["hasUndo"], true);
+
+    let clear_undo = h
+        .post_json(
+            &format!("/api/node-sync/v1/bots/{bot_a_id}/memory"),
+            vec![("authorization", &auth_a)],
+            json!({ "memoryMd": "", "saveUndo": false, "clearUndo": true }),
+        )
+        .await;
+    assert_eq!(clear_undo.status, 200, "clearUndo sync: {}", body_str(&clear_undo));
+    assert_eq!(json_body(&clear_undo)["bot"]["hasUndo"], false);
+
+    let bundle_after_undo = json_body(&h.get_auth("/api/node-sync/v1/bots", &auth_a).await);
+    assert_eq!(bundle_after_undo["bots"][0]["hasUndo"], false);
+    assert!(bundle_after_undo["bots"][0].get("prevMemoryMd").is_none());
+}
+
+// ============================================================================
+// Test 5: Protocol schema parity validation (absPath, model/thinking, safeBranch, configs, 32 KiB metadata, 128 automations)
+// ============================================================================
+
+#[tokio::test]
+async fn bots_crud_and_node_sync_enforce_protocol_schema_parity() {
+    let mut h = WorkerHarness::rfc008();
+    h.worker_cfg.vault_key = Some(TEST_VAULT_KEY.to_owned());
+
+    let (node_id, node_tok) = h.create_node("validator-node", false, None).await;
+    let node_auth = format!("Bearer {node_tok}");
+
+    // Relative defaultCwd rejected
+    let bad_cwd = h
+        .post_json(
+            "/api/v1/bots",
+            vec![],
+            json!({ "name": "Bad CWD", "defaultCwd": "~/work" }),
+        )
+        .await;
+    assert_eq!(bad_cwd.status, 400);
+    assert_eq!(json_body(&bad_cwd)["error"], "invalid_default_cwd");
+
+    // Invalid defaultModel / defaultThinking / tools / lookAround / memoryUpkeep rejected
+    let bad_model = h
+        .post_json(
+            "/api/v1/bots",
+            vec![],
+            json!({ "name": "Bad Model", "defaultModel": "not a valid model .." }),
+        )
+        .await;
+    assert_eq!(bad_model.status, 400);
+    assert_eq!(json_body(&bad_model)["error"], "invalid_default_model");
+
+    let bad_thinking = h
+        .post_json(
+            "/api/v1/bots",
+            vec![],
+            json!({ "name": "Bad Think", "defaultThinking": "turbo" }),
+        )
+        .await;
+    assert_eq!(bad_thinking.status, 400);
+    assert_eq!(json_body(&bad_thinking)["error"], "invalid_default_thinking");
+
+    let bad_tools = h
+        .post_json(
+            "/api/v1/bots",
+            vec![],
+            json!({ "name": "Bad Tools", "tools": { "mcp": "yes" } }),
+        )
+        .await;
+    assert_eq!(bad_tools.status, 400);
+    assert_eq!(json_body(&bad_tools)["error"], "invalid_tools");
+
+    let bad_look = h
+        .post_json(
+            "/api/v1/bots",
+            vec![],
+            json!({ "name": "Bad Look", "lookAround": { "maxProposalsPerDay": 200 } }),
+        )
+        .await;
+    assert_eq!(bad_look.status, 400);
+    assert_eq!(json_body(&bad_look)["error"], "invalid_look_around");
+
+    let bad_upkeep = h
+        .post_json(
+            "/api/v1/bots",
+            vec![],
+            json!({ "name": "Bad Upkeep", "memoryUpkeep": { "hourUtc": 25 } }),
+        )
+        .await;
+    assert_eq!(bad_upkeep.status, 400);
+    assert_eq!(json_body(&bad_upkeep)["error"], "invalid_memory_upkeep");
+
+    // Valid bot creation with absolute defaultCwd, provider/model, thinking, and maxProposalsPerDay = 0
+    let ok_bot = h
+        .post_json(
+            "/api/v1/bots",
+            vec![],
+            json!({
+                "name": "Valid Bot",
+                "hostNodeId": node_id,
+                "defaultCwd": "/Users/dev/pika",
+                "defaultModel": "anthropic/claude-sonnet-4-5",
+                "defaultThinking": "high",
+                "tools": { "mcp": false, "web": false, "memory": false },
+                "lookAround": { "enabled": true, "scheduleSpec": "4h", "maxProposalsPerDay": 0 }
+            }),
+        )
+        .await;
+    assert_eq!(ok_bot.status, 201, "create valid bot: {}", body_str(&ok_bot));
+    let bot_id = json_body(&ok_bot)["bot"]["id"].as_str().unwrap().to_owned();
+
+    // Automation rejects relative cwd and malformed eventFilter
+    let bad_auto_cwd = h
+        .post_json(
+            &format!("/api/v1/bots/{bot_id}/automations"),
+            vec![],
+            json!({ "name": "Bad auto", "triggerKind": "cron", "scheduleSpec": "0 9 * * *", "cwd": "~/repo" }),
+        )
+        .await;
+    assert_eq!(bad_auto_cwd.status, 400);
+    assert_eq!(json_body(&bad_auto_cwd)["error"], "invalid_cwd");
+
+    let bad_auto_filter = h
+        .post_json(
+            &format!("/api/v1/bots/{bot_id}/automations"),
+            vec![],
+            json!({ "name": "Bad filter", "triggerKind": "webhook", "eventFilter": { "events": [42] } }),
+        )
+        .await;
+    assert_eq!(bad_auto_filter.status, 400);
+    assert_eq!(json_body(&bad_auto_filter)["error"], "invalid_event_filter");
+
+    // Node-sync rejects unsafe workerBranch (leading '-') and >32 KiB need metadata
+    let bad_branch = h
+        .post_json(
+            &format!("/api/node-sync/v1/bots/{bot_id}/runs"),
+            vec![("authorization", &node_auth)],
+            json!({ "triggerKind": "cron", "workerBranch": "-leading-dash" }),
+        )
+        .await;
+    assert_eq!(bad_branch.status, 400);
+    assert_eq!(json_body(&bad_branch)["error"], "invalid_worker_branch");
+
+    let huge_meta = h
+        .post_json(
+            &format!("/api/node-sync/v1/bots/{bot_id}/needs"),
+            vec![("authorization", &node_auth)],
+            json!({
+                "kind": "proposal",
+                "title": "Too big metadata",
+                "metadata": { "blob": "x".repeat(33 * 1024) }
+            }),
+        )
+        .await;
+    assert_eq!(huge_meta.status, 400);
+    assert_eq!(json_body(&huge_meta)["error"], "invalid_metadata");
+
+    // Enforce max 128 automations per bot
+    for i in 0..128 {
+        let res = h
+            .post_json(
+                &format!("/api/v1/bots/{bot_id}/automations"),
+                vec![],
+                json!({
+                    "name": format!("Auto {i}"),
+                    "triggerKind": "interval",
+                    "scheduleSpec": "1h"
+                }),
+            )
+            .await;
+        assert_eq!(res.status, 201, "auto {i}: {}", body_str(&res));
+    }
+    let overflow = h
+        .post_json(
+            &format!("/api/v1/bots/{bot_id}/automations"),
+            vec![],
+            json!({
+                "name": "Auto 129",
+                "triggerKind": "interval",
+                "scheduleSpec": "1h"
+            }),
+        )
+        .await;
+    assert_eq!(overflow.status, 400);
+    assert_eq!(json_body(&overflow)["error"], "too_many_automations");
 }

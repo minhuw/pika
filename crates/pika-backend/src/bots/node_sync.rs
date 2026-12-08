@@ -4,7 +4,8 @@ use pika_core::catalog::{
     BotNeedRow, BotRow, BotRunRow, ack_bot_webhook_delivery, bot_counts_for_id, bot_counts_map,
     bump_bot_sync_rev, expire_bot_webhook_deliveries, get_bot_by_id, get_bot_need,
     get_bot_need_by_id, get_bot_run, get_bot_run_by_id, get_bot_webhook_delivery,
-    list_bot_automations_for_node, list_bots_for_node, list_pending_bot_deliveries_for_node,
+    list_bot_automations_for_node, list_bot_needs_for_node, list_bots_for_node,
+    list_pending_bot_deliveries_for_node,
     touch_bot_automation_run, update_bot, update_bot_need, update_bot_run, upsert_bot_need,
     upsert_bot_run,
 };
@@ -15,9 +16,11 @@ use serde_json::{Value, json};
 
 use super::{
     BotError, MAX_BOT_DOC_BYTES, MAX_BOT_NEED_BODY_BYTES, PatchField, automation_row_to_json,
-    bot_row_to_json, clean_opt_str, delivery_row_to_json, load_node_names_map, need_row_to_json,
-    run_row_to_json, validate_json_object, validate_name, validate_need_kind, validate_need_status,
-    validate_permission_mode, validate_run_status, validate_trigger_kind,
+    bot_row_to_json, bot_row_to_node_sync_json, clean_opt_str, delivery_row_to_json,
+    load_node_names_map, need_row_to_json, run_row_to_json, truncate_utf8, validate_iso_time_opt,
+    validate_name, validate_need_kind, validate_need_metadata, validate_need_status,
+    validate_permission_mode, validate_run_status, validate_safe_branch_opt, validate_safe_id_opt,
+    validate_trigger_kind,
 };
 
 fn default_true() -> bool {
@@ -27,10 +30,14 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeBotMemoryRequest {
-    #[serde(alias = "memory_md")]
-    pub memory_md: String,
+    #[serde(default, alias = "memory_md")]
+    pub memory_md: Option<String>,
+    #[serde(default, alias = "soul_md")]
+    pub soul_md: Option<String>,
     #[serde(default = "default_true", alias = "save_undo")]
     pub save_undo: bool,
+    #[serde(default, alias = "clear_undo")]
+    pub clear_undo: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -147,7 +154,13 @@ pub fn get_node_bots_bundle<M: Meta>(
         let node_names = load_node_names_map(tx)?;
         let bots: Vec<Value> = bot_rows
             .iter()
-            .map(|b| bot_row_to_json(b, counts.get(&b.id).copied().unwrap_or_default(), &node_names))
+            .map(|b| {
+                bot_row_to_node_sync_json(
+                    b,
+                    counts.get(&b.id).copied().unwrap_or_default(),
+                    &node_names,
+                )
+            })
             .collect();
         let automations: Vec<Value> = list_bot_automations_for_node(tx, caller_node_id, 1000)?
             .iter()
@@ -158,10 +171,15 @@ pub fn get_node_bots_bundle<M: Meta>(
                 .iter()
                 .map(delivery_row_to_json)
                 .collect();
+        let needs: Vec<Value> = list_bot_needs_for_node(tx, caller_node_id, 1000)?
+            .iter()
+            .map(need_row_to_json)
+            .collect();
         Ok(json!({
             "bots": bots,
             "automations": automations,
             "deliveries": deliveries,
+            "needs": needs,
         }))
     })
     .map_err(BotError::internal)
@@ -174,8 +192,18 @@ pub fn update_bot_memory_from_node<M: Meta>(
     bot_id: &str,
     req: NodeBotMemoryRequest,
 ) -> Result<Value, BotError> {
-    if req.memory_md.len() > MAX_BOT_DOC_BYTES {
+    if req.memory_md.is_none() && req.soul_md.is_none() && !req.clear_undo {
+        return Err(BotError::new(400, "invalid_memory_update"));
+    }
+    if let Some(ref mem) = req.memory_md
+        && mem.len() > MAX_BOT_DOC_BYTES
+    {
         return Err(BotError::new(400, "memory_md_too_large"));
+    }
+    if let Some(ref soul) = req.soul_md
+        && soul.len() > MAX_BOT_DOC_BYTES
+    {
+        return Err(BotError::new(400, "soul_md_too_large"));
     }
     let now_iso = format_iso_ms(clock.now_ms());
     meta.tx(|tx| -> anyhow::Result<Result<Value, BotError>> {
@@ -183,10 +211,20 @@ pub fn update_bot_memory_from_node<M: Meta>(
             Ok(b) => b,
             Err(e) => return Ok(Err(e)),
         };
-        if req.save_undo && req.memory_md != bot.memory_md {
-            bot.prev_memory_md = Some(std::mem::replace(&mut bot.memory_md, req.memory_md));
-        } else {
-            bot.memory_md = req.memory_md;
+        if let Some(soul) = req.soul_md {
+            bot.soul_md = soul;
+        }
+        if let Some(mem) = req.memory_md {
+            if req.clear_undo {
+                bot.memory_md = mem;
+                bot.prev_memory_md = None;
+            } else if req.save_undo && mem != bot.memory_md {
+                bot.prev_memory_md = Some(std::mem::replace(&mut bot.memory_md, mem));
+            } else {
+                bot.memory_md = mem;
+            }
+        } else if req.clear_undo {
+            bot.prev_memory_md = None;
         }
         bot.revision = bot.revision.saturating_add(1);
         bot.updated_at = now_iso.clone();
@@ -219,19 +257,15 @@ pub fn create_bot_run_from_node<M: Meta>(
         Some(p) => Some(validate_permission_mode(p)?.to_owned()),
         None => None,
     };
-    let explicit_id = clean_opt_str(req.id, 128, "invalid_run_id")?;
-    let automation_id = clean_opt_str(req.automation_id, 128, "invalid_automation_id")?;
+    let explicit_id = validate_safe_id_opt(req.id, "invalid_run_id")?;
+    let automation_id = validate_safe_id_opt(req.automation_id, "invalid_automation_id")?;
     let trigger_ref = clean_opt_str(req.trigger_ref, 256, "invalid_trigger_ref")?;
-    let session_id = clean_opt_str(req.session_id, 128, "invalid_session_id")?;
-    let worker_branch = clean_opt_str(req.worker_branch, 256, "invalid_worker_branch")?;
-    let summary = req
-        .summary
-        .map(|s| s.chars().take(16 * 1024).collect::<String>());
-    let error = req
-        .error
-        .map(|s| s.chars().take(16 * 1024).collect::<String>());
-    let started_at_opt = clean_opt_str(req.started_at, 64, "invalid_started_at")?;
-    let finished_at = clean_opt_str(req.finished_at, 64, "invalid_finished_at")?;
+    let session_id = validate_safe_id_opt(req.session_id, "invalid_session_id")?;
+    let worker_branch = validate_safe_branch_opt(req.worker_branch)?;
+    let summary = req.summary.map(|s| truncate_utf8(&s, 16 * 1024));
+    let error = req.error.map(|s| truncate_utf8(&s, 16 * 1024));
+    let started_at_opt = validate_iso_time_opt(req.started_at, "invalid_started_at")?;
+    let finished_at = validate_iso_time_opt(req.finished_at, "invalid_finished_at")?;
 
     let now_ms = clock.now_ms();
     let now_iso = format_iso_ms(now_ms);
@@ -288,27 +322,27 @@ pub fn patch_bot_run_from_node<M: Meta>(
     let next_session_id = match req.session_id {
         PatchField::Absent => None,
         PatchField::Null => Some(None),
-        PatchField::Value(v) => Some(clean_opt_str(Some(v), 128, "invalid_session_id")?),
+        PatchField::Value(v) => Some(validate_safe_id_opt(Some(v), "invalid_session_id")?),
     };
     let next_worker_branch = match req.worker_branch {
         PatchField::Absent => None,
         PatchField::Null => Some(None),
-        PatchField::Value(v) => Some(clean_opt_str(Some(v), 256, "invalid_worker_branch")?),
+        PatchField::Value(v) => Some(validate_safe_branch_opt(Some(v))?),
     };
     let next_summary = match req.summary {
         PatchField::Absent => None,
         PatchField::Null => Some(None),
-        PatchField::Value(v) => Some(Some(v.chars().take(16 * 1024).collect::<String>())),
+        PatchField::Value(v) => Some(Some(truncate_utf8(&v, 16 * 1024))),
     };
     let next_error = match req.error {
         PatchField::Absent => None,
         PatchField::Null => Some(None),
-        PatchField::Value(v) => Some(Some(v.chars().take(16 * 1024).collect::<String>())),
+        PatchField::Value(v) => Some(Some(truncate_utf8(&v, 16 * 1024))),
     };
     let next_finished_at = match req.finished_at {
         PatchField::Absent => None,
         PatchField::Null => Some(None),
-        PatchField::Value(v) => Some(clean_opt_str(Some(v), 64, "invalid_finished_at")?),
+        PatchField::Value(v) => Some(validate_iso_time_opt(Some(v), "invalid_finished_at")?),
     };
 
     let now_iso = format_iso_ms(clock.now_ms());
@@ -368,7 +402,7 @@ pub fn create_bot_need_from_node<M: Meta>(
         return Err(BotError::new(400, "need_body_too_large"));
     }
     let metadata_json = match req.metadata.as_ref() {
-        Some(v) => validate_json_object(v, "invalid_metadata")?,
+        Some(v) => validate_need_metadata(v)?,
         None => "{}".to_owned(),
     };
     let status = match req.status.as_deref() {
@@ -376,8 +410,8 @@ pub fn create_bot_need_from_node<M: Meta>(
         None => "open",
     }
     .to_owned();
-    let explicit_id = clean_opt_str(req.id, 128, "invalid_need_id")?;
-    let run_id = clean_opt_str(req.run_id, 128, "invalid_run_id")?;
+    let explicit_id = validate_safe_id_opt(req.id, "invalid_need_id")?;
+    let run_id = validate_safe_id_opt(req.run_id, "invalid_run_id")?;
 
     let now_ms = clock.now_ms();
     let now_iso = format_iso_ms(now_ms);
@@ -435,7 +469,7 @@ pub fn patch_bot_need_from_node<M: Meta>(
         return Err(BotError::new(400, "need_body_too_large"));
     }
     let next_meta = match req.metadata.as_ref() {
-        Some(v) => Some(validate_json_object(v, "invalid_metadata")?),
+        Some(v) => Some(validate_need_metadata(v)?),
         None => None,
     };
     let next_status = match req.status.as_deref() {
@@ -445,9 +479,9 @@ pub fn patch_bot_need_from_node<M: Meta>(
     let next_resolution = match req.resolution {
         PatchField::Absent => None,
         PatchField::Null => Some(None),
-        PatchField::Value(v) => Some(
-            Some(v.trim().chars().take(16 * 1024).collect::<String>()).filter(|s| !s.is_empty()),
-        ),
+        PatchField::Value(v) => {
+            Some(Some(truncate_utf8(v.trim(), 16 * 1024)).filter(|s| !s.is_empty()))
+        }
     };
 
     let now_iso = format_iso_ms(clock.now_ms());
@@ -504,7 +538,7 @@ pub fn ack_bot_delivery_from_node<M: Meta>(
     };
     let error = req
         .error
-        .map(|s| s.trim().chars().take(16 * 1024).collect::<String>())
+        .map(|s| truncate_utf8(s.trim(), 16 * 1024))
         .filter(|s| !s.is_empty())
         .or_else(|| is_failed.then(|| "failed".to_owned()));
     // Persist canonical `acked` status (matching `BOT_WEBHOOK_DELIVERY_STATUSES` in `@pika/protocol`),

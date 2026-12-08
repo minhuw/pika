@@ -503,6 +503,14 @@ export type BotTriggerKind = (typeof BOT_TRIGGER_KINDS)[number];
 export const BOT_NEED_KINDS = ["approval", "proposal", "suggestion", "question"] as const;
 export type BotNeedKind = (typeof BOT_NEED_KINDS)[number];
 
+export interface RuntimeBotTools {
+	browser?: boolean;
+	desktop?: boolean;
+	mcp?: boolean;
+	memory?: boolean;
+	web?: boolean;
+}
+
 export interface BotSessionMetadata {
 	botId: string;
 	name: string;
@@ -512,6 +520,7 @@ export interface BotSessionMetadata {
 	previousHostNodeName?: string;
 	hostMovedAt?: string;
 	permissionMode: BotPermissionMode;
+	tools?: RuntimeBotTools;
 	soulMd: string;
 	memoryMd: string;
 	triggerKind: BotTriggerKind;

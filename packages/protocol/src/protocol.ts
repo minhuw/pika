@@ -120,7 +120,8 @@ export type ErrorCode = typeof ERROR_CODES[number];
  * `agent.prewarm` (silent headroom-guarded typing pre-warm RPC `agent.prewarm`),
  * `agent.atomic_config` (optional `thinking` on `AgentCommand.set_model`), and
  * `bot` (Pika Bots: `bot.*` RPCs, `bot.updated`/`bot.run.updated`/`bot.need.updated` events,
- * `AgentInfo.kind === "bot"`, `AgentInfo.botId`, and `AgentInfo.botPermissionMode`; `docs/specs/BOTS.md`).
+ * `AgentInfo.kind === "bot"`, `AgentInfo.botId`, `AgentInfo.botPermissionMode`, and `AgentInfo.botTriggerKind`;
+ * `docs/specs/BOTS.md`).
  */
 export const CAPABILITIES = [
 	"terminal", "files", "status", "checkouts", "term.rename", "pane.unread", "term.restart",
@@ -342,8 +343,11 @@ const regexStr = (re: RegExp) => s.str(v => typeof v === "string" && re.test(v))
 const id = regexStr(ID);
 const requestId = regexStr(REQUEST_ID);
 const safeId = s.str(v => typeof v === "string" && SAFE_ID.test(v) && !v.includes(".."));
+export const isSafeId = s.guard(safeId);
 const botSlug = regexStr(BOT_SLUG);
+export const isBotSlug = s.guard(botSlug);
 const isoTime = s.str(v => typeof v === "string" && ISO_TIMESTAMP.test(v) && !Number.isNaN(Date.parse(v)));
+export const isIsoTimestamp = s.guard(isoTime);
 const int = (min: number, max = Number.MAX_SAFE_INTEGER) => s.num(v => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max);
 const finiteNum = s.num(v => typeof v === "number" && Number.isFinite(v));
 const nonNegNum = s.num(v => typeof v === "number" && Number.isFinite(v) && v >= 0);
@@ -403,6 +407,7 @@ const env = s.record(v => isRecord(v) && Object.keys(v).length <= LIMITS.maxEnv
 	&& Object.keys(v).every(k => /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k) && str(32 * KiB).check(data(v, k)) && !String(data(v, k)).includes("\0")));
 const agentIdent = regexStr(AGENT_IDENT);
 const agentModelId = s.str(v => typeof v === "string" && AGENT_MODEL_ID.test(v) && !v.includes(".."));
+export const isAgentModelId = s.guard(agentModelId);
 const nonEmptyBounded = (maxBytes: number) => s.str(v => typeof v === "string" && v.length > 0 && str(maxBytes).check(v));
 const nonBlankString = (maxBytes: number) => s.str(v => typeof v === "string" && v.trim().length > 0 && str(maxBytes).check(v));
 const projectKey = s.str(v => label(2_048).check(v) && !/\s/.test(v as string));
@@ -414,6 +419,7 @@ const webhookIngestUrl = s.str(v =>
 const webhookHeaders = s.record(v => isRecord(v) && Object.keys(v).length <= 64
 	&& Object.keys(v).every(k => /^[A-Za-z0-9_-]{1,128}$/.test(k) && str(4 * KiB).check(data(v, k))));
 const safeBranch = s.str(v => label(255).check(v) && !(v as string).startsWith("-"));
+export const isSafeBranch = s.guard(safeBranch);
 const slashCommandName = regexStr(SLASH_COMMAND_NAME);
 const browserTagName = regexStr(BROWSER_TAG);
 const browserClassName = s.str(v => label(128).check(v) && !/\s/.test(v as string));
@@ -637,6 +643,7 @@ const agentSignal = s.lit("SIGTERM", "SIGKILL");
 export type AgentSignal = Infer<typeof agentSignal>;
 const agentThinkingLevel = s.lit("off", "minimal", "low", "medium", "high", "xhigh", "max");
 export type AgentThinkingLevel = Infer<typeof agentThinkingLevel>;
+export const isAgentThinkingLevel = s.guard(agentThinkingLevel);
 const serviceTierSchema = s.lit(...SERVICE_TIERS);
 export type ServiceTier = Infer<typeof serviceTierSchema>;
 export const isServiceTier = s.guard(serviceTierSchema);
@@ -1125,19 +1132,21 @@ const agentInfoSchema = s.obj(
 		sessionModes: s.opt(s.arr(label(64), 64)), kind: s.opt(agentKindSchema), workspaceId: s.opt(safeId),
 		projectKey: s.opt(projectKey), projectName: s.opt(label(1_024)), projectRoot: s.opt(absPath),
 		conversationTools: s.opt(conversationToolsSchema), activeDescendants: s.opt(int(0)),
-		botId: s.opt(safeId), botPermissionMode: s.opt(botPermissionModeSchema),
+		botId: s.opt(safeId), botPermissionMode: s.opt(botPermissionModeSchema), botTriggerKind: s.opt(botTriggerKindSchema),
 	},
 	{
 		refine: info => {
 			if (utf8Length(JSON.stringify(info)) > LIMITS.maxAgentEventBytes) return false;
 			if (info.kind === "conversation") {
 				return info.workspaceId === undefined && info.projectKey === undefined && info.projectName === undefined
-					&& info.projectRoot === undefined && info.botId === undefined && info.botPermissionMode === undefined;
+					&& info.projectRoot === undefined && info.botId === undefined && info.botPermissionMode === undefined
+					&& info.botTriggerKind === undefined;
 			}
 			if (info.kind === "bot") {
 				return info.conversationTools === undefined;
 			}
-			return info.conversationTools === undefined && info.botId === undefined && info.botPermissionMode === undefined;
+			return info.conversationTools === undefined && info.botId === undefined && info.botPermissionMode === undefined
+				&& info.botTriggerKind === undefined;
 		},
 	},
 );

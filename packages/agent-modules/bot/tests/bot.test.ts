@@ -582,4 +582,104 @@ describe("bot runtime module — bot_report_need & bot_update_memory tools", () 
 			"Blocked by bot propose-only mode: could not safely parse shell command.",
 		);
 	});
+
+	it("enforces bot.tools (mcp/web/memory) across ALL permission modes including full-access while keeping memory_upkeep functional", async () => {
+		for (const permissionMode of ["read-only", "propose-only", "full-access"] as const) {
+			const cwd = makeTempDir(`pika-bot-tools-${permissionMode}-`);
+			const { bridge } = installBridge({
+				permissionMode,
+				triggerKind: "chat",
+				tools: { mcp: false, web: false, memory: false },
+			});
+			const h = createHarness({ cwd });
+			await h.emit("session_start", { reason: "startup" });
+
+			// System prompt reflects disabled memory tool
+			const startEvent = { systemPromptOptions: { sections: {} as Record<string, string> } };
+			await h.emit("before_agent_start", startEvent);
+			expect(startEvent.systemPromptOptions.sections.bot).toContain("tools.memory = false");
+
+			// MCP tools & control tools blocked in all modes
+			for (const mcpTool of [
+				"mcp__github__list_issues",
+				"tool_search",
+				"codemode",
+				"list_mcp_resources",
+				"read_mcp_resource",
+			]) {
+				const decision = (await h.emit("tool_call", { toolName: mcpTool, input: {} })) as {
+					block?: boolean;
+					reason?: string;
+				};
+				expect(decision?.block, `${permissionMode}:${mcpTool}`).toBe(true);
+				expect(decision?.reason).toMatch(/mcp/i);
+			}
+
+			// Web search tools blocked in all modes
+			for (const webTool of [
+				"mcp__magpie_web_search__web_search",
+				"mcp__magpie_web_search__web_fetch",
+			]) {
+				const decision = (await h.emit("tool_call", { toolName: webTool, input: {} })) as {
+					block?: boolean;
+					reason?: string;
+				};
+				expect(decision?.block, `${permissionMode}:${webTool}`).toBe(true);
+				expect(decision?.reason).toMatch(/web/i);
+			}
+
+			// bot_update_memory blocked at both tool_call and execute()
+			const memDecision = (await h.emit("tool_call", {
+				toolName: "bot_update_memory",
+				input: { memoryMd: "hello" },
+			})) as { block?: boolean; reason?: string };
+			expect(memDecision?.block, `${permissionMode}:memory`).toBe(true);
+			expect(memDecision?.reason).toMatch(/memory/i);
+
+			const memTool = h.tools.get("bot_update_memory")!;
+			await expect(memTool.execute("mem-disabled", { memoryMd: "hello" }, undefined, undefined, h.ctx)).rejects.toThrow(
+				/"memory" tool is disabled/,
+			);
+			expect(bridge.updateMemory).not.toHaveBeenCalled();
+
+			// Child session hook is installed even for full-access when tool restrictions apply
+			const hooks = getChildSessionHooks();
+			expect(hooks.some((hook) => hook.name === "bot-policy")).toBe(true);
+
+			await h.emit("session_shutdown", {});
+		}
+
+		// Independent toggles: mcp=true + web=false blocks web but permits user MCP in propose-only/full-access
+		const cwdSplit = makeTempDir("pika-bot-tools-split-");
+		installBridge({
+			permissionMode: "full-access",
+			triggerKind: "chat",
+			tools: { mcp: true, web: false, memory: true },
+		});
+		const hSplit = createHarness({ cwd: cwdSplit });
+		await hSplit.emit("session_start", { reason: "startup" });
+		expect(await hSplit.emit("tool_call", { toolName: "mcp__github__list_issues", input: {} })).toBeUndefined();
+		expect(
+			((await hSplit.emit("tool_call", { toolName: "mcp__magpie_web_search__web_search", input: {} })) as { block?: boolean })
+				?.block,
+		).toBe(true);
+		await hSplit.emit("session_shutdown", {});
+
+		// Explicit memory_upkeep run keeps bot_update_memory functional even if tools.memory === false
+		const cwdUpkeep = makeTempDir("pika-bot-tools-upkeep-");
+		const { memoryUpdates } = installBridge({
+			permissionMode: "full-access",
+			triggerKind: "memory_upkeep",
+			tools: { mcp: false, web: false, memory: false },
+		});
+		const hUpkeep = createHarness({ cwd: cwdUpkeep });
+		await hUpkeep.emit("session_start", { reason: "startup" });
+		expect(
+			await hUpkeep.emit("tool_call", { toolName: "bot_update_memory", input: { memoryMd: "Consolidated" } }),
+		).toBeUndefined();
+		const upkeepMemTool = hUpkeep.tools.get("bot_update_memory")!;
+		await upkeepMemTool.execute("upkeep-1", { memoryMd: "Consolidated" }, undefined, undefined, hUpkeep.ctx);
+		expect(memoryUpdates).toEqual([{ memoryMd: "Consolidated" }]);
+		await hUpkeep.emit("session_shutdown", {});
+	});
 });

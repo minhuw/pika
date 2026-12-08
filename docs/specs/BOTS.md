@@ -141,7 +141,7 @@ Canonical trigger kinds (`BotTriggerKind`): `"chat" | "cron" | "interval" | "onc
 
 ### 5.1 Owner-authenticated HTTP API (`/api/v1/bots/*`)
 
-Owner session authentication required (rejected for `Bearer pkn_` and `Bearer pko_` tokens). Secret-emitting routes set `Cache-Control: no-store`.
+Owner authentication required: accepts owner session cookies and `Bearer pko_` owner tokens (required by Desktop), while rejecting `Bearer pkn_` node tokens (`403`). Secret-emitting routes set `Cache-Control: no-store`.
 
 | Method & Path | Behavior |
 | --- | --- |
@@ -168,8 +168,8 @@ Requires `Bearer pkn_...` strictly bound to the authenticated caller's `node_id`
 
 | Method & Path | Behavior |
 | --- | --- |
-| `GET /api/node-sync/v1/bots` | Returns `{ bots, automations, deliveries }` assigned to `caller_node_id` (expiring deliveries with `expires_at < now`). |
-| `POST /api/node-sync/v1/bots/:id/memory` | `{ memoryMd, saveUndo?: boolean }` — updates `memory_md` (optionally saving `prev_memory_md`) and bumps `revision`. |
+| `GET /api/node-sync/v1/bots` | Returns `{ bots, automations, deliveries, needs }` assigned to `caller_node_id` (expiring deliveries with `expires_at < now`, including optional `prevMemoryMd` on bots when an Undo snapshot exists). |
+| `POST /api/node-sync/v1/bots/:id/memory` | `{ memoryMd?, soulMd?, saveUndo?: boolean, clearUndo?: boolean }` — updates `memory_md` and/or `soul_md` (optionally saving or clearing `prev_memory_md`) and bumps `revision`. |
 | `POST /api/node-sync/v1/bots/:id/runs` | Upserts a `BotRunRecord` (updates `bot_automations.last_run_at`/`last_status` if `automationId` is set). |
 | `PATCH /api/node-sync/v1/bots/:id/runs/:runId` | Updates run status/summary/error/branch/finish time. |
 | `POST /api/node-sync/v1/bots/:id/needs` | Inserts a `BotNeedRecord`. |
@@ -198,7 +198,8 @@ Clients gate all `bot.*` RPCs on `welcome.capabilities.includes("bot")`. Older d
 - `kind?: "agent" | "conversation" | "bot"`
 - `botId?: string` (`safeId`, permitted only when `kind === "bot"`)
 - `botPermissionMode?: BotPermissionMode` (permitted only when `kind === "bot"`)
-- Invariant: `kind === "bot"` permits `botId` and `botPermissionMode`, does not require (and forbids) `conversationTools`; `kind === "agent"` / `kind === "conversation"` / omitted `kind` forbid `botId` and `botPermissionMode`.
+- `botTriggerKind?: BotTriggerKind` (permitted only when `kind === "bot"`, distinguishing interactive `"chat"` sessions from background automated runs)
+- Invariant: `kind === "bot"` permits `botId`, `botPermissionMode`, and `botTriggerKind`, does not require (and forbids) `conversationTools`; `kind === "agent"` / `kind === "conversation"` / omitted `kind` forbid `botId`, `botPermissionMode`, and `botTriggerKind`.
 
 ### 6.2 Client → Node RPCs (`bot.*`)
 

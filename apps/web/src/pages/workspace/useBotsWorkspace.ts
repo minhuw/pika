@@ -36,6 +36,47 @@ function mergeByIdDesc<T extends { id: string }>(
 		.slice(0, cap);
 }
 
+/**
+ * Merges server-authoritative `primary` needs with live node `incoming` needs without letting a
+ * stale `"open"` live record revert a `"resolved"` or `"dismissed"` server record.
+ */
+export function mergeBotNeeds(
+	primary: readonly BotNeedRecord[],
+	incoming: readonly BotNeedRecord[],
+	cap = 200,
+): BotNeedRecord[] {
+	const map = new Map<string, BotNeedRecord>();
+	for (const item of primary) map.set(item.id, item);
+	for (const item of incoming) {
+		const existing = map.get(item.id);
+		if (!existing) {
+			map.set(item.id, item);
+			continue;
+		}
+		const existingFinal = existing.status !== "open";
+		const incomingFinal = item.status !== "open";
+		if (existingFinal && !incomingFinal) {
+			continue;
+		}
+		if (!existingFinal && incomingFinal) {
+			map.set(item.id, item);
+			continue;
+		}
+		if (existingFinal && incomingFinal) {
+			const existingResolvedMs = existing.resolvedAt ? Date.parse(existing.resolvedAt) : 0;
+			const incomingResolvedMs = item.resolvedAt ? Date.parse(item.resolvedAt) : 0;
+			if (Number.isFinite(incomingResolvedMs) && incomingResolvedMs > (Number.isFinite(existingResolvedMs) ? existingResolvedMs : 0)) {
+				map.set(item.id, item);
+			}
+			continue;
+		}
+		map.set(item.id, item);
+	}
+	return [...map.values()]
+		.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id.localeCompare(a.id))
+		.slice(0, cap);
+}
+
 export interface UseBotsWorkspaceParams {
 	api: PikaApi;
 	client: NodesClient | null;
@@ -183,7 +224,7 @@ export function useBotsWorkspace({ api, client, snapshot, domain, botsFeatureEna
 				const need = event.need;
 				setDetail((prev) => {
 					if (!prev || prev.bot.id !== need.botId) return prev;
-					const nextNeeds = mergeByIdDesc(prev.needs, [need], (item) => item.createdAt, 200);
+					const nextNeeds = mergeBotNeeds(prev.needs, [need], 200);
 					const openCount = nextNeeds.filter((item) => item.status === "open").length;
 					setBots((list) => list.map((b) => (b.id === need.botId ? { ...b, openNeedsCount: openCount } : b)));
 					return { ...prev, needs: nextNeeds };
@@ -205,7 +246,7 @@ export function useBotsWorkspace({ api, client, snapshot, domain, botsFeatureEna
 		return {
 			...detail,
 			runs: liveRuns.length > 0 ? mergeByIdDesc(detail.runs, liveRuns, (item) => item.startedAt, 100) : detail.runs,
-			needs: liveNeeds.length > 0 ? mergeByIdDesc(detail.needs, liveNeeds, (item) => item.createdAt, 200) : detail.needs,
+			needs: liveNeeds.length > 0 ? mergeBotNeeds(detail.needs, liveNeeds, 200) : detail.needs,
 		};
 	}, [detail, snapshot.nodes]);
 
@@ -378,15 +419,20 @@ export function useBotsWorkspace({ api, client, snapshot, domain, botsFeatureEna
 				status,
 				...(resolution ? { resolution } : {}),
 			});
+			const hostNodeId =
+				(detail?.bot.id === botId ? detail.bot.hostNodeId : bots.find((b) => b.id === botId)?.hostNodeId) ??
+				resolved.hostNodeId;
+			client?.syncBotNeed(hostNodeId, resolved);
 			setDetail((prev) => {
 				if (!prev || prev.bot.id !== botId) return prev;
-				const nextNeeds = prev.needs.map((n) => (n.id === needId ? resolved : n));
+				const exists = prev.needs.some((n) => n.id === needId);
+				const nextNeeds = exists ? prev.needs.map((n) => (n.id === needId ? resolved : n)) : mergeBotNeeds(prev.needs, [resolved], 200);
 				const openCount = nextNeeds.filter((n) => n.status === "open").length;
 				setBots((list) => list.map((b) => (b.id === botId ? { ...b, openNeedsCount: openCount } : b)));
 				return { ...prev, needs: nextNeeds };
 			});
 		},
-		[api],
+		[api, bots, client, detail?.bot.hostNodeId, detail?.bot.id],
 	);
 
 	const handleTriggerRun = useCallback(

@@ -68,6 +68,68 @@ function parseCommaList(raw: string): string[] {
 		.filter(Boolean);
 }
 
+const LOOK_AROUND_INTERVAL_TOKEN_RE = /(\d+)\s*([smhd])/gi;
+const MIN_LOOK_AROUND_INTERVAL_MS = 1_000;
+const MAX_LOOK_AROUND_INTERVAL_MS = 366 * 24 * 60 * 60_000;
+
+/**
+ * Parses and normalizes a `Look around` schedule input (`"every 4h"`, `"every 1d"`, `"every 240m"`,
+ * `"30m"`, `"1h30m"`, or a 5-field cron expression like `"0 *\/4 * * *"`).
+ */
+export function parseLookAroundScheduleInput(
+	raw: string,
+): { intervalMinutes?: number; scheduleSpec?: string } | { error: string } {
+	const clean = raw.trim();
+	if (!clean) {
+		return { intervalMinutes: DEFAULT_BOT_LOOK_AROUND_CONFIG.intervalMinutes };
+	}
+	if (!/^every\s+/i.test(clean) && clean.split(/\s+/).length === 5) {
+		return { scheduleSpec: clean };
+	}
+	const stripped = clean.replace(/^every\s+/i, "").trim();
+	if (!stripped) {
+		return { error: 'Enter an interval like "every 4h", "30m", "1d", or a 5-field cron expression.' };
+	}
+	let totalMs = 0;
+	let consumed = 0;
+	const tokens: Array<{ qty: number; unit: string }> = [];
+	LOOK_AROUND_INTERVAL_TOKEN_RE.lastIndex = 0;
+	for (const match of stripped.matchAll(LOOK_AROUND_INTERVAL_TOKEN_RE)) {
+		const gap = stripped.slice(consumed, match.index);
+		if (gap.trim().length > 0) {
+			return { error: 'Enter an interval like "every 4h", "30m", "1d", or a 5-field cron expression.' };
+		}
+		consumed = (match.index ?? 0) + match[0].length;
+		const qty = Number.parseInt(match[1]!, 10);
+		const unit = match[2]!.toLowerCase();
+		if (!Number.isSafeInteger(qty) || qty <= 0) {
+			return { error: "Interval duration must be a positive integer." };
+		}
+		const mult = unit === "s" ? 1_000 : unit === "m" ? 60_000 : unit === "h" ? 3_600_000 : 86_400_000;
+		totalMs += qty * mult;
+		tokens.push({ qty, unit });
+	}
+	if (
+		tokens.length === 0 ||
+		consumed !== stripped.length ||
+		totalMs < MIN_LOOK_AROUND_INTERVAL_MS ||
+		totalMs > MAX_LOOK_AROUND_INTERVAL_MS
+	) {
+		return { error: 'Enter an interval like "every 4h", "30m", "1d" (1s–366d), or a 5-field cron expression.' };
+	}
+	const normalizedSpec = tokens.map((t) => `${t.qty}${t.unit}`).join("");
+	if (totalMs % 60_000 === 0) {
+		const mins = totalMs / 60_000;
+		if (mins >= 1 && mins <= 43_200) {
+			if (tokens.length === 1 && tokens[0]!.unit === "m") {
+				return { intervalMinutes: mins };
+			}
+			return { intervalMinutes: mins, scheduleSpec: normalizedSpec };
+		}
+	}
+	return { scheduleSpec: normalizedSpec };
+}
+
 export interface BotAutomationsTabProps {
 	bot: BotRecord;
 	automations: readonly BotAutomation[];
@@ -329,18 +391,22 @@ export function BotAutomationsTab({
 	};
 
 	const handleSaveLookAround = async (nextEnabled = lookEnabled) => {
+		const parsedSchedule = parseLookAroundScheduleInput(lookSchedule);
+		if ("error" in parsedSchedule) {
+			setActionError(parsedSchedule.error);
+			return;
+		}
 		setSavingLook(true);
 		setActionError(null);
 		try {
-			const cleanSpec = lookSchedule.trim();
-			const intervalMatch = /^every\s+(\d+)\s*m$/i.exec(cleanSpec);
-			const intervalMinutes = intervalMatch ? Math.max(1, Math.min(43_200, Number(intervalMatch[1]))) : undefined;
-			const maxProposalsPerDay = Math.max(0, Math.min(100, Number.parseInt(lookCap, 10) || 3));
+			const parsedCap = Number.parseInt(lookCap, 10);
+			const maxProposalsPerDay = Number.isNaN(parsedCap) ? 3 : Math.max(0, Math.min(100, parsedCap));
 			const targets = parseCommaList(lookTargets);
 			await onUpdateBot({
 				lookAround: {
 					enabled: nextEnabled,
-					...(intervalMinutes ? { intervalMinutes } : { scheduleSpec: cleanSpec }),
+					...(parsedSchedule.intervalMinutes !== undefined ? { intervalMinutes: parsedSchedule.intervalMinutes } : {}),
+					...(parsedSchedule.scheduleSpec !== undefined ? { scheduleSpec: parsedSchedule.scheduleSpec } : {}),
 					targets,
 					maxProposalsPerDay,
 					permissionMode: "read-only",
@@ -968,7 +1034,7 @@ export function BotAutomationsTab({
 									<Input
 										value={lookSchedule}
 										onChange={(event) => setLookSchedule(event.target.value)}
-										placeholder="every 240m or 0 */4 * * *"
+										placeholder="every 4h, 240m, 1d, or 0 */4 * * *"
 										className="rounded-[6px]"
 										data-look-around-schedule=""
 									/>

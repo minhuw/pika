@@ -334,7 +334,9 @@ export function BotsCanvas({
 
 	const chatAgent = useMemo<AgentInfo | undefined>(() => {
 		if (!bot || !hostNode) return undefined;
-		const matching = (hostNode.agents ?? []).filter((a) => !a.archived && a.kind === "bot" && a.botId === bot.id);
+		const matching = (hostNode.agents ?? []).filter(
+			(a) => !a.archived && a.kind === "bot" && a.botId === bot.id && (!a.botTriggerKind || a.botTriggerKind === "chat"),
+		);
 		if (matching.length === 0) return undefined;
 		return [...matching].sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0))[0];
 	}, [bot, hostNode]);
@@ -564,6 +566,7 @@ export function BotsCanvas({
 
 			{activeTab === "chat" && (
 				<BotChatTab
+					key={bot.id}
 					bot={bot}
 					hostNode={hostNode}
 					hostSupportsBot={hostSupportsBot}

@@ -160,6 +160,11 @@ export function BotIdentityTab({ bot, onUpdateBot, onUndoMemory, onDeleteBot }: 
 			setFeedback({ tone: "error", text: "Bot name cannot be empty." });
 			return;
 		}
+		const cleanCwd = defaultCwd.trim();
+		if (cleanCwd && !cleanCwd.startsWith("/")) {
+			setFeedback({ tone: "error", text: "Working directory must be an absolute path starting with /." });
+			return;
+		}
 		setSavingSettings(true);
 		setFeedback(null);
 		try {
@@ -173,7 +178,7 @@ export function BotIdentityTab({ bot, onUpdateBot, onUndoMemory, onDeleteBot }: 
 				permissionMode,
 				defaultModel: defaultModel.trim() || null,
 				defaultThinking: defaultThinking || null,
-				defaultCwd: defaultCwd.trim() || null,
+				defaultCwd: cleanCwd || null,
 				chatrooms,
 				enabled,
 			});
@@ -386,7 +391,7 @@ export function BotIdentityTab({ bot, onUpdateBot, onUndoMemory, onDeleteBot }: 
 								<Input
 									value={defaultModel}
 									onChange={(event) => setDefaultModel(event.target.value)}
-									placeholder="e.g. claude-sonnet-4-5"
+									placeholder="e.g. anthropic/claude-sonnet-4-5"
 									className="rounded-[6px]"
 									data-bot-settings-model=""
 								/>
@@ -411,11 +416,11 @@ export function BotIdentityTab({ bot, onUpdateBot, onUndoMemory, onDeleteBot }: 
 								<Input
 									value={defaultCwd}
 									onChange={(event) => setDefaultCwd(event.target.value)}
-									placeholder="$PIKA_NODE_HOME/bots/<id>/workspace"
+									placeholder="/Users/you/repo"
 									className="rounded-[6px]"
 									data-bot-settings-cwd=""
 								/>
-								<p className="text-[12px] text-subtle">Absolute path on the host machine. Leave blank to use the bot's isolated workspace.</p>
+								<p className="text-[12px] text-subtle">Absolute path starting with / on the host machine. Leave blank to use the bot's isolated workspace.</p>
 							</div>
 						</div>
 

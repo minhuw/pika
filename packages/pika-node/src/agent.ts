@@ -29,6 +29,7 @@ import type {
 import {
 	DEFAULT_CONVERSATION_TOOLS,
 	isBotPermissionMode,
+	isBotTriggerKind,
 	isServiceTier,
 	LIMITS,
 	timing,
@@ -51,6 +52,7 @@ import {
 	type AgentUIResponse,
 	type BotPermissionMode,
 	type BotToolsConfig,
+	type BotTriggerKind,
 	type Checkout,
 	type ConversationTools,
 	type NodeEvent,
@@ -191,6 +193,7 @@ export interface CatalogAgentRecord {
 	conversationTools?: ConversationTools;
 	botId?: string;
 	botPermissionMode?: BotPermissionMode;
+	botTriggerKind?: BotTriggerKind;
 	botTools?: BotToolsConfig;
 	createdAt: number;
 	updatedAt: number;
@@ -291,7 +294,7 @@ const KNOWN_CATALOG_RECORD_KEYS = new Set([
 	"agentId", "sessionId", "rootSessionId", "sessionIds", "kind", "cwd", "realCwd", "name",
 	"archived", "pinned", "generation", "leafId", "provider", "model", "thinking", "serviceTier",
 	"contextWindow", "sessionFile", "projectKey", "projectName", "projectRoot", "workspaceId",
-	"conversationTools", "botId", "botPermissionMode", "botTools", "createdAt", "updatedAt", "runState",
+	"conversationTools", "botId", "botPermissionMode", "botTriggerKind", "botTools", "createdAt", "updatedAt", "runState",
 ]);
 const KNOWN_SESSION_INDEX_ENTRY_KEYS = new Set(["agentId", "kind", "sessionFile"]);
 
@@ -675,6 +678,7 @@ export class AgentManager {
 						? {
 								...(typeof rec.botId === "string" && rec.botId ? { botId: rec.botId } : {}),
 								...(isBotPermissionMode(rec.botPermissionMode) ? { botPermissionMode: rec.botPermissionMode } : {}),
+								...(isBotTriggerKind(rec.botTriggerKind) ? { botTriggerKind: rec.botTriggerKind } : {}),
 								...(rec.botTools && typeof rec.botTools === "object" ? { botTools: rec.botTools } : {}),
 							}
 						: { conversationTools: normalizeConversationTools(rec.conversationTools) }),
@@ -741,7 +745,17 @@ export class AgentManager {
 			const sessionIds = normalizeSessionIds(r.rootSessionId, r.sessionId, r.sessionIds);
 			r.sessionIds = sessionIds;
 			if (r.kind === "conversation") {
-				const { workspaceId: _w, projectKey: _pk, projectName: _pn, projectRoot: _pr, botId: _bid, botPermissionMode: _bpm, botTools: _bt, ...conv } = r;
+				const {
+					workspaceId: _w,
+					projectKey: _pk,
+					projectName: _pn,
+					projectRoot: _pr,
+					botId: _bid,
+					botPermissionMode: _bpm,
+					botTriggerKind: _btk,
+					botTools: _bt,
+					...conv
+				} = r;
 				conversations.push({
 					...(session.extraFields ?? {}),
 					...conv,
@@ -753,7 +767,14 @@ export class AgentManager {
 				const { conversationTools: _ct, ...botRec } = r;
 				agents.push({ ...(session.extraFields ?? {}), ...botRec, kind: "bot", sessionIds });
 			} else {
-				const { conversationTools: _ct, botId: _bid, botPermissionMode: _bpm, botTools: _bt, ...agent } = r;
+				const {
+					conversationTools: _ct,
+					botId: _bid,
+					botPermissionMode: _bpm,
+					botTriggerKind: _btk,
+					botTools: _bt,
+					...agent
+				} = r;
 				agents.push({ ...(session.extraFields ?? {}), ...agent, kind: "agent", sessionIds });
 			}
 		}
@@ -910,6 +931,7 @@ export class AgentManager {
 			...(isConversation ? { conversationTools: normalizeConversationTools(r.conversationTools) } : {}),
 			...(isBot && r.botId ? { botId: r.botId } : {}),
 			...(isBot && r.botPermissionMode ? { botPermissionMode: r.botPermissionMode } : {}),
+			...(isBot && r.botTriggerKind ? { botTriggerKind: r.botTriggerKind } : {}),
 			activeDescendants,
 		};
 	}
@@ -2212,6 +2234,7 @@ export class AgentManager {
 		params: {
 			botId: string;
 			botPermissionMode: BotPermissionMode;
+			botTriggerKind?: BotTriggerKind;
 			botMetadata: BotSessionMetadata;
 			botTools?: BotToolsConfig;
 			cwd: string;
@@ -2250,6 +2273,7 @@ export class AgentManager {
 		if (!stat.isDirectory()) throw new NodeError("not_a_directory", `${params.cwd} is not a directory`);
 
 		const realCwd = safeRealpath(params.cwd);
+		const resolvedTriggerKind = params.botTriggerKind ?? params.botMetadata.triggerKind;
 		return this.#spawnSession(
 			peer,
 			{
@@ -2262,6 +2286,7 @@ export class AgentManager {
 				extraRecord: {
 					botId: params.botId,
 					botPermissionMode: params.botPermissionMode,
+					botTriggerKind: resolvedTriggerKind,
 					...(params.botTools ? { botTools: { ...params.botTools } } : {}),
 				},
 				botMetadata: params.botMetadata,

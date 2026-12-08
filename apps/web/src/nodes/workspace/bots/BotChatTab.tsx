@@ -22,7 +22,14 @@ import {
 import type { AgentMutationMeta } from "../../optimistic-ledger";
 import { AgentThreadView } from "../AgentThreadView";
 import { ComposerDock, type ComposerSubmitPayload } from "../ComposerDock";
-import { type HarnessModelProvider, isThinkingLevel, loadModelPreferences, saveLastSelection } from "../modelPreferences";
+import {
+	type HarnessModelProvider,
+	isThinkingLevel,
+	loadModelPreferences,
+	type ModelSelection,
+	parseModelKey,
+	saveLastSelection,
+} from "../modelPreferences";
 import { BOT_PERMISSION_LABEL, errorText } from "./types";
 
 const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
@@ -64,6 +71,44 @@ export interface BotChatTabProps {
 	hasOtherOnlineNodes: boolean;
 }
 
+/** Finds the best matching provider ID for a bare model ID (preferring configured providers). */
+function lookupProviderForModelId(modelId: string, providers: readonly HarnessModelProvider[]): string | undefined {
+	const configured = providers.find((p) => p.configured && p.models.some((m) => m.id === modelId));
+	if (configured) return configured.providerId;
+	const any = providers.find((p) => p.models.some((m) => m.id === modelId));
+	return any?.providerId;
+}
+
+/**
+ * Resolves the initial `(provider, modelId)` selection for a bot's Chat tab:
+ * - Splits `"provider/model"` strings properly (never pairing them with `lastModel.provider`).
+ * - Looks up the provider for bare model IDs in `providers` (leaving `provider` unset if unknown,
+ *   never pairing a bare model ID with an unrelated `lastModel.provider`).
+ * - Falls back to `lastModel` only when `defaultModel` is unset.
+ */
+export function resolveBotChatModelSelection(
+	defaultModel: string | null | undefined,
+	providers: readonly HarnessModelProvider[],
+	lastModel: ModelSelection | undefined,
+): { provider?: string; modelId?: string } {
+	const trimmed = typeof defaultModel === "string" ? defaultModel.trim() : "";
+	if (trimmed) {
+		const parsed = parseModelKey(trimmed);
+		if (parsed) {
+			if (providers.length > 0 && !providers.some((p) => p.providerId === parsed.provider)) {
+				const exactModelProvider = lookupProviderForModelId(trimmed, providers);
+				if (exactModelProvider) {
+					return { provider: exactModelProvider, modelId: trimmed };
+				}
+			}
+			return { provider: parsed.provider, modelId: parsed.modelId };
+		}
+		const matchedProvider = lookupProviderForModelId(trimmed, providers);
+		return matchedProvider ? { provider: matchedProvider, modelId: trimmed } : { modelId: trimmed };
+	}
+	return lastModel ? { provider: lastModel.provider, modelId: lastModel.modelId } : {};
+}
+
 export function BotChatTab({
 	bot,
 	hostNode,
@@ -92,14 +137,22 @@ export function BotChatTab({
 	hasOtherOnlineNodes,
 }: BotChatTabProps) {
 	const [prefs, setPrefs] = useState(() => loadModelPreferences());
-	const [provider, setProvider] = useState<string | undefined>(() => prefs.lastModel?.provider);
-	const [modelId, setModelId] = useState<string | undefined>(() => bot.defaultModel ?? prefs.lastModel?.modelId);
+	const initialSelection = resolveBotChatModelSelection(bot.defaultModel, providers, prefs.lastModel);
+	const [provider, setProvider] = useState<string | undefined>(() => initialSelection.provider);
+	const [modelId, setModelId] = useState<string | undefined>(() => initialSelection.modelId);
 	const [thinking, setThinking] = useState<AgentThinkingLevel | undefined>(() =>
 		isThinkingLevel(bot.defaultThinking) ? bot.defaultThinking : isThinkingLevel(prefs.lastThinking) ? prefs.lastThinking : "medium",
 	);
 	const [serviceTier, setServiceTier] = useState<ServiceTier | undefined>(() => prefs.lastServiceTier);
 	const [spawning, setSpawning] = useState(false);
 	const [spawnError, setSpawnError] = useState<string | undefined>();
+
+	// If `bot.defaultModel` was a bare model ID before `providers` loaded, resolve its provider once available.
+	const effectiveProvider = useMemo(() => {
+		if (provider) return provider;
+		if (!modelId) return undefined;
+		return lookupProviderForModelId(modelId, providers);
+	}, [modelId, provider, providers]);
 
 	const hostReady = Boolean(hostNode && hostNode.link.kind === "ready");
 	const hostOnline = Boolean(hostNode?.info.online);
@@ -185,7 +238,7 @@ export function BotChatTab({
 			await onSpawnChat({
 				message: payload.message,
 				...(payload.images.length > 0 ? { images: payload.images } : {}),
-				...(provider && modelId ? { provider, model: modelId } : modelId ? { model: modelId } : {}),
+				...(effectiveProvider && modelId ? { provider: effectiveProvider, model: modelId } : modelId ? { model: modelId } : {}),
 				...(thinking ? { thinking } : {}),
 				...(serviceTier ? { serviceTier } : {}),
 			});
@@ -218,7 +271,7 @@ export function BotChatTab({
 
 				<ComposerDock
 					providers={providers}
-					provider={provider}
+					provider={effectiveProvider}
 					modelId={modelId}
 					onSelectModel={(nextProvider, nextModelId, nextTier, nextThinking) => {
 						setProvider(nextProvider);

@@ -28,6 +28,7 @@ import {
 	evaluateBotToolCall,
 	findGitRepoInfo,
 	findSecretPattern,
+	isBotToolEnabled,
 } from "./policy.ts";
 
 export {
@@ -38,6 +39,7 @@ export {
 	findGitRepoInfo,
 	findSecretPattern,
 	isAllowedProposeOnlyWritePath,
+	isBotToolEnabled,
 	resolveToolPath,
 } from "./policy.ts";
 
@@ -153,10 +155,13 @@ export default function botExtension(pi: ExtensionAPI): void {
 		}
 
 		let childHook: ChildSessionHook | undefined;
+		const hasToolRestrictions =
+			metadata.tools?.mcp === false || metadata.tools?.web === false || metadata.tools?.memory === false;
 		const shouldGuardChildren =
 			metadata.triggerKind === "memory_upkeep" ||
 			metadata.permissionMode === "read-only" ||
-			metadata.permissionMode === "propose-only";
+			metadata.permissionMode === "propose-only" ||
+			hasToolRestrictions;
 		if (shouldGuardChildren) {
 			childHook = {
 				name: CHILD_HOOK_NAME,
@@ -232,6 +237,9 @@ export default function botExtension(pi: ExtensionAPI): void {
 			if (!bridge) {
 				throw new Error("BotHostBridge is not available in this session.");
 			}
+			if (!isBotToolEnabled(bridge.metadata, "memory")) {
+				throw new Error('Refused to update MEMORY.md: "memory" tool is disabled for this bot.');
+			}
 			const title = params.title.trim();
 			const body = params.body.trim();
 			if (!title) throw new Error("bot_report_need requires a non-empty title.");
@@ -284,6 +292,9 @@ export default function botExtension(pi: ExtensionAPI): void {
 			const bridge = getBotBridge();
 			if (!bridge) {
 				throw new Error("BotHostBridge is not available in this session.");
+			}
+			if (!isBotToolEnabled(bridge.metadata, "memory")) {
+				throw new Error('Refused to update MEMORY.md: "memory" tool is disabled for this bot.');
 			}
 
 			const reason = params.reason?.trim();

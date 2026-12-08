@@ -3,8 +3,11 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    PatchField, matches_webhook_event_filter, normalize_bot_slug, valid_bot_slug,
-    verify_webhook_signature,
+    PatchField, is_valid_iso_timestamp, matches_webhook_event_filter, normalize_bot_slug,
+    truncate_utf8, valid_bot_slug, validate_abs_path_opt, validate_bot_event_filter,
+    validate_bot_look_around, validate_bot_memory_upkeep, validate_bot_tools,
+    validate_default_model_opt, validate_default_thinking_opt, validate_need_metadata,
+    validate_safe_branch_opt, verify_webhook_signature,
 };
 
 fn sign_hex(secret: &str, body: &[u8]) -> String {
@@ -118,4 +121,96 @@ fn patch_field_distinguishes_absent_null_and_value() {
 
     let set_val: Sample = serde_json::from_str(r#"{"model":"gpt-5"}"#).unwrap();
     assert_eq!(set_val.model, PatchField::Value("gpt-5".to_owned()));
+}
+
+#[test]
+fn protocol_parity_validators_match_wire_contract() {
+    // absPath
+    assert_eq!(
+        validate_abs_path_opt(Some("/Users/dev/pika".to_owned()), "invalid_cwd").unwrap(),
+        Some("/Users/dev/pika".to_owned())
+    );
+    assert_eq!(validate_abs_path_opt(Some("  ".to_owned()), "invalid_cwd").unwrap(), None);
+    assert_eq!(
+        validate_abs_path_opt(Some("~/work".to_owned()), "invalid_cwd")
+            .unwrap_err()
+            .code,
+        "invalid_cwd"
+    );
+    assert_eq!(
+        validate_abs_path_opt(Some("relative/path".to_owned()), "invalid_cwd")
+            .unwrap_err()
+            .code,
+        "invalid_cwd"
+    );
+
+    // defaultModel & defaultThinking
+    assert_eq!(
+        validate_default_model_opt(Some("anthropic/claude-sonnet-4-5".to_owned())).unwrap(),
+        Some("anthropic/claude-sonnet-4-5".to_owned())
+    );
+    assert_eq!(
+        validate_default_model_opt(Some("claude-sonnet-4-5".to_owned())).unwrap(),
+        Some("claude-sonnet-4-5".to_owned())
+    );
+    assert!(validate_default_model_opt(Some("bad model with space".to_owned())).is_err());
+    assert!(validate_default_model_opt(Some("a/../b".to_owned())).is_err());
+    assert!(validate_default_model_opt(Some("-flag".to_owned())).is_err());
+
+    assert_eq!(
+        validate_default_thinking_opt(Some("high".to_owned())).unwrap(),
+        Some("high".to_owned())
+    );
+    assert!(validate_default_thinking_opt(Some("turbo".to_owned())).is_err());
+
+    // safeBranch
+    assert_eq!(
+        validate_safe_branch_opt(Some("bot/fix-1".to_owned())).unwrap(),
+        Some("bot/fix-1".to_owned())
+    );
+    assert!(validate_safe_branch_opt(Some("-bad-branch".to_owned())).is_err());
+    assert!(validate_safe_branch_opt(Some("line1\nline2".to_owned())).is_err());
+
+    // tools / lookAround / memoryUpkeep / eventFilter / need metadata
+    assert!(validate_bot_tools(&json!({ "mcp": false, "web": true, "memory": false })).is_ok());
+    assert!(validate_bot_tools(&json!({ "mcp": "yes" })).is_err());
+
+    assert!(validate_bot_event_filter(&json!({ "events": ["push"], "repos": ["org/repo"] })).is_ok());
+    assert!(validate_bot_event_filter(&json!({ "events": [123] })).is_err());
+
+    assert!(
+        validate_bot_look_around(&json!({
+            "enabled": true,
+            "intervalMinutes": 240,
+            "scheduleSpec": "4h",
+            "maxProposalsPerDay": 0,
+            "permissionMode": "read-only"
+        }))
+        .is_ok()
+    );
+    assert!(validate_bot_look_around(&json!({ "maxProposalsPerDay": 101 })).is_err());
+    assert!(validate_bot_look_around(&json!({ "intervalMinutes": 0 })).is_err());
+
+    assert!(
+        validate_bot_memory_upkeep(&json!({
+            "enabled": true,
+            "scheduleSpec": "0 3 * * *",
+            "timezone": "UTC",
+            "hourUtc": 3,
+            "maxMemoryBytes": 65536
+        }))
+        .is_ok()
+    );
+    assert!(validate_bot_memory_upkeep(&json!({ "hourUtc": 24 })).is_err());
+
+    assert!(validate_need_metadata(&json!({ "workerBranch": "bot/fix" })).is_ok());
+    let huge_meta = json!({ "blob": "a".repeat(33 * 1024) });
+    assert_eq!(validate_need_metadata(&huge_meta).unwrap_err().code, "invalid_metadata");
+
+    // ISO timestamp + UTF-8 safe truncation
+    assert!(is_valid_iso_timestamp("2026-12-08T12:00:00Z"));
+    assert!(is_valid_iso_timestamp("2026-12-08T12:00:00.123+08:00"));
+    assert!(!is_valid_iso_timestamp("2026-13-08T12:00:00Z"));
+    assert!(!is_valid_iso_timestamp("not-a-date"));
+    assert_eq!(truncate_utf8("你好世界", 7), "你好");
 }

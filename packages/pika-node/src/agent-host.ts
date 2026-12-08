@@ -705,6 +705,140 @@ export function createConversationToolGuardExtension(
 }
 
 /**
+ * Effective Bot tool capabilities resolved for a given `permissionMode` and `bot.tools`:
+ * - `mcp` / `web`: opt-in (`=== true`) in `read-only` mode, enabled unless explicitly `false` in `propose-only`/`full-access`.
+ * - `memory`: enabled unless explicitly `false` (explicit `memory_upkeep` runs always allow `bot_update_memory`).
+ */
+export interface BotEffectiveTools {
+	browser: boolean;
+	desktop: boolean;
+	mcp: boolean;
+	memory: boolean;
+	web: boolean;
+}
+
+export function resolveBotEffectiveTools(
+	permissionMode: BotManifestPermissionMode = "propose-only",
+	tools?: BotToolsConfig,
+): BotEffectiveTools {
+	return {
+		browser: tools?.browser === true,
+		desktop: permissionMode !== "read-only" && tools?.desktop === true,
+		mcp: permissionMode === "read-only" ? tools?.mcp === true : tools?.mcp !== false,
+		memory: tools?.memory !== false,
+		web: permissionMode === "read-only" ? tools?.web === true : tools?.web !== false,
+	};
+}
+
+/** Whether `toolName` is permitted by `effective` Bot tool capabilities. */
+export function isBotToolAllowedByConfig(
+	toolName: string,
+	effective: BotEffectiveTools,
+	isMemoryUpkeep = false,
+): boolean {
+	if (isMemoryUpkeep) {
+		return toolName === "bot_update_memory";
+	}
+	if (toolName === "bot_update_memory") {
+		return effective.memory;
+	}
+	if (toolName.startsWith(MAGPIE_WEB_SEARCH_PREFIX)) {
+		return effective.web && MAGPIE_WEB_SEARCH_TOOLS.has(toolName);
+	}
+	if (
+		(toolName.startsWith("mcp__") && !toolName.startsWith(MAGPIE_WEB_SEARCH_PREFIX)) ||
+		toolName === "tool_search" ||
+		toolName === "codemode" ||
+		MCP_RESOURCE_TOOL_NAMES.has(toolName)
+	) {
+		return effective.mcp;
+	}
+	return true;
+}
+
+/**
+ * Extension factory enforcing `bot.tools` (`mcp`, `web`, `memory`) across ALL permission modes:
+ * filters disallowed active tools after async MCP discovery (`before_agent_start`, `turn_start`,
+ * `mcp_servers_change`), strips `sections.mcp_servers` when MCP is disabled, and blocks disallowed
+ * `tool_call` invocations as defense-in-depth.
+ */
+export function createBotToolGuardExtension(effective: BotEffectiveTools, isMemoryUpkeep = false): ExtensionFactory {
+	return (pi) => {
+		const syncActiveTools = () => {
+			const current = pi.getActiveTools();
+			const filtered = current.filter((name) => isBotToolAllowedByConfig(name, effective, isMemoryUpkeep));
+			if (filtered.length !== current.length) {
+				pi.setActiveTools(filtered);
+			}
+		};
+		pi.on("before_agent_start", (event) => {
+			syncActiveTools();
+			if (!effective.mcp && event.systemPromptOptions?.sections) {
+				delete event.systemPromptOptions.sections.mcp_servers;
+			}
+		});
+		pi.on("turn_start", () => {
+			syncActiveTools();
+		});
+		pi.on("mcp_servers_change", () => {
+			syncActiveTools();
+		});
+		pi.on("tool_call", (event) => {
+			if (!isBotToolAllowedByConfig(event.toolName, effective, isMemoryUpkeep)) {
+				return {
+					block: true,
+					reason: `Tool "${event.toolName}" is disabled by this Bot's tools configuration.`,
+				};
+			}
+			return undefined;
+		});
+	};
+}
+
+export interface InitialModelLookupRuntime {
+	getModel(providerId: string, modelId: string): ReturnType<ModelRuntime["getModel"]>;
+	getAvailableSnapshot(): ReturnType<ModelRuntime["getAvailableSnapshot"]>;
+	getModels(providerId?: string): ReturnType<ModelRuntime["getModels"]>;
+	hasConfiguredAuth(providerId: string): boolean;
+}
+
+/**
+ * Resolves the initial `Model` for a worker session, supporting both explicit `(provider, model)`
+ * pairs and bare `model` IDs (or `"provider/model"` strings passed without `provider`), without
+ * pairing a bare model ID with an unrelated provider.
+ */
+export function resolveInitialModel(
+	modelRuntime: InitialModelLookupRuntime,
+	provider: string | undefined,
+	model: string | undefined,
+	injectFauxProvider = false,
+): ReturnType<ModelRuntime["getModel"]> {
+	const cleanProvider = provider?.trim() || undefined;
+	const cleanModel = model?.trim() || undefined;
+	if (cleanProvider && cleanModel) {
+		const exact = modelRuntime.getModel(cleanProvider, cleanModel);
+		if (exact) return exact;
+		return injectFauxProvider ? modelRuntime.getModel("pika-host-faux", "test") : undefined;
+	}
+	if (cleanModel) {
+		const slash = cleanModel.indexOf("/");
+		if (slash > 0 && slash < cleanModel.length - 1) {
+			const splitMatch = modelRuntime.getModel(cleanModel.slice(0, slash), cleanModel.slice(slash + 1));
+			if (splitMatch) return splitMatch;
+		}
+		const availableMatch = modelRuntime.getAvailableSnapshot().find((m) => m.id === cleanModel);
+		if (availableMatch) return availableMatch;
+		const allModels = modelRuntime.getModels();
+		const configuredMatch = allModels.find((m) => m.id === cleanModel && modelRuntime.hasConfiguredAuth(m.provider));
+		if (configuredMatch) return configuredMatch;
+		const anyMatch = allModels.find((m) => m.id === cleanModel);
+		if (anyMatch) return anyMatch;
+		return injectFauxProvider ? modelRuntime.getModel("pika-host-faux", "test") : undefined;
+	}
+	return injectFauxProvider ? modelRuntime.getModel("pika-host-faux", "test") : undefined;
+}
+
+/**
  * Extension factory enforcing `maxTurns` on bounded automated Bot runs:
  * counts completed turns and blocks further tool calls + triggers abort once the budget is reached.
  */
@@ -1208,6 +1342,9 @@ async function runWorkerMain(): Promise<void> {
 	let currentConversationTools: ConversationTools = { ...DEFAULT_CONVERSATION_TOOLS };
 	let loadedConversationTools: ConversationTools = { ...DEFAULT_CONVERSATION_TOOLS };
 	let steadyIdleHibernateMs = IDLE_HIBERNATE_MS;
+	let currentBotTools: BotToolsConfig | undefined;
+	let currentBotPermissionMode: BotManifestPermissionMode = "propose-only";
+	let currentBotIsMemoryUpkeep = false;
 	let idleHibernateMs = IDLE_HIBERNATE_MS;
 	let promotedFromPrewarm = true;
 	let idleTimer: NodeJS.Timeout | undefined;
@@ -1242,6 +1379,17 @@ async function runWorkerMain(): Promise<void> {
 			session.getActiveToolNames(),
 		);
 		session.setActiveToolsByName(allowed);
+	};
+
+	const applyBotToolFilter = (session: AgentSession): void => {
+		if (sessionKind !== "bot" || currentBotIsMemoryUpkeep) return;
+		const effective = resolveBotEffectiveTools(currentBotPermissionMode, currentBotTools);
+		if (effective.mcp && effective.web && effective.memory) return;
+		const current = session.getActiveToolNames();
+		const filtered = current.filter((name) => isBotToolAllowedByConfig(name, effective, false));
+		if (filtered.length !== current.length) {
+			session.setActiveToolsByName(filtered);
+		}
 	};
 
 	const emitEvent = (event: AgentEventPayload, leafId?: string | null) => {
@@ -1550,8 +1698,15 @@ async function runWorkerMain(): Promise<void> {
 		});
 
 		// 1b. Native Bot Host Bridge (`Symbol.for("pi-extensions.bot-bridge")`) over Node IPC
+		currentBotPermissionMode = init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only";
+		currentBotIsMemoryUpkeep = init.botMetadata?.triggerKind === "memory_upkeep";
+		currentBotTools = init.botTools ?? init.botMetadata?.tools;
 		if (sessionKind === "bot" && init.botMetadata) {
-			const botMeta: BotSessionMetadata = { ...init.botMetadata };
+			const mergedTools = init.botMetadata.tools ?? init.botTools;
+			const botMeta: BotSessionMetadata = {
+				...init.botMetadata,
+				...(mergedTools ? { tools: { ...mergedTools } } : {}),
+			};
 			setBotBridge({
 				metadata: botMeta,
 				reportNeed: (input: BotReportNeedInput): Promise<BotReportNeedResult> => {
@@ -1968,14 +2123,15 @@ async function runWorkerMain(): Promise<void> {
 			} else if (isBot) {
 				const botMode = init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only";
 				const isMemoryUpkeep = init.botMetadata?.triggerKind === "memory_upkeep";
+				const effectiveBotTools = resolveBotEffectiveTools(botMode, init.botTools ?? init.botMetadata?.tools);
 				if (isMemoryUpkeep) {
 					builtinFactories = [...extraFactories];
-				} else if (botMode === "read-only") {
+				} else {
 					builtinFactories = [];
-					if (init.botTools?.mcp || init.botTools?.web) {
+					if (effectiveBotTools.mcp || effectiveBotTools.web) {
 						builtinFactories.push(
 							createMcpExtension(
-								init.botTools?.mcp
+								effectiveBotTools.mcp
 									? {}
 									: {
 											loadConfig: () => ({
@@ -1987,17 +2143,16 @@ async function runWorkerMain(): Promise<void> {
 							),
 						);
 					}
-					if (init.botTools?.mcp) {
+					if (effectiveBotTools.mcp && botMode !== "read-only") {
+						builtinFactories.push(createCodemodeExtension());
+					}
+					if (effectiveBotTools.mcp) {
 						builtinFactories.push(createToolSearchExtension());
 					}
 					builtinFactories.push(...extraFactories);
-				} else {
-					builtinFactories = [
-						createMcpExtension(),
-						createCodemodeExtension(),
-						createToolSearchExtension(),
-						...extraFactories,
-					];
+					if (!effectiveBotTools.mcp || !effectiveBotTools.web || !effectiveBotTools.memory) {
+						builtinFactories.push(createBotToolGuardExtension(effectiveBotTools, false));
+					}
 				}
 			} else {
 				builtinFactories = [
@@ -2030,20 +2185,29 @@ async function runWorkerMain(): Promise<void> {
 				},
 			});
 
-			const selectedModel =
-				init.provider && init.model
-					? modelRuntime.getModel(init.provider, init.model)
-					: init.injectFauxProvider
-						? modelRuntime.getModel("pika-host-faux", "test")
-						: undefined;
+			const selectedModel = resolveInitialModel(modelRuntime, init.provider, init.model, Boolean(init.injectFauxProvider));
 
 			// NEVER pass `tools: []` in Conversations (which strips extension tools!).
 			// Instead explicitly exclude Pi's built-in coding tools (and magpie-web-search when web === false).
-			const conversationExcludedTools = isConversation
-				? currentConversationTools.web
+			let excludedTools: string[] | undefined;
+			if (isConversation) {
+				excludedTools = currentConversationTools.web
 					? [...CONVERSATION_EXCLUDED_BUILTIN_TOOLS]
-					: [...CONVERSATION_EXCLUDED_BUILTIN_TOOLS, `${MAGPIE_WEB_SEARCH_PREFIX}*`]
-				: undefined;
+					: [...CONVERSATION_EXCLUDED_BUILTIN_TOOLS, `${MAGPIE_WEB_SEARCH_PREFIX}*`];
+			} else if (isBot) {
+				const botMode = init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only";
+				const isMemoryUpkeep = init.botMetadata?.triggerKind === "memory_upkeep";
+				if (!isMemoryUpkeep) {
+					const effectiveBotTools = resolveBotEffectiveTools(botMode, init.botTools ?? init.botMetadata?.tools);
+					const botExcluded: string[] = [];
+					if (!effectiveBotTools.web) botExcluded.push(`${MAGPIE_WEB_SEARCH_PREFIX}*`);
+					if (!effectiveBotTools.memory) botExcluded.push("bot_update_memory");
+					if (!effectiveBotTools.mcp) {
+						botExcluded.push("tool_search", "codemode", ...MCP_RESOURCE_TOOL_NAMES);
+					}
+					if (botExcluded.length > 0) excludedTools = botExcluded;
+				}
+			}
 
 			const created = await createAgentSessionFromServices({
 				services,
@@ -2052,7 +2216,7 @@ async function runWorkerMain(): Promise<void> {
 				...(selectedModel ? { model: selectedModel } : {}),
 				...(init.thinking ? { thinkingLevel: init.thinking as never } : {}),
 				...(init.readOnlyDream ? { tools: ["read", "grep", "find", "ls"] } : {}),
-				...(conversationExcludedTools ? { excludeTools: conversationExcludedTools } : {}),
+				...(excludedTools ? { excludeTools: excludedTools } : {}),
 			});
 			return { ...created, services, diagnostics: services.diagnostics };
 		};
@@ -2096,6 +2260,7 @@ async function runWorkerMain(): Promise<void> {
 			});
 			ensureOrchestrationSubscription();
 			applyConversationToolAllowlist(session);
+			applyBotToolFilter(session);
 			applyTierToSession(session, true);
 			telemetryTracker?.reset({ preserveChatrooms: true });
 			try {
