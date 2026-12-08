@@ -220,7 +220,7 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		expect(q("[data-tab-strip]")).toBeNull();
 	});
 
-	it("surfaces live Swarm Board alerts in the top strip, opens the floating Inspector from the Composer Swarm chip, sorts cards by priority, and dispatches /swarm board clear", async () => {
+	it("surfaces live Swarm Board alerts in the top strip, opens the floating Inspector from the Composer Swarm chip, sorts cards by priority, and dispatches typed board_clear RPC", async () => {
 		const ctx = await mountWiredWorkspace();
 		await act(async () => {
 			await ctx.fake.send({ type: "agent.status", agent: makeAgent({ checkoutId: ctx.repo.id, sessionModes: ["selfdrive", "swarm"] }) } as NodeMessage);
@@ -252,7 +252,7 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		expect(swarmChip.textContent).not.toContain("·");
 
 		fireEvent.click(swarmChip);
-		const swarmSection = await waitForEl("[data-floating-highlights] [data-highlights-section='swarm']");
+		const swarmSection = await waitForEl("[data-floating-highlights] [data-highlights-section='orchestration']");
 		expect(Array.from(swarmSection.querySelectorAll<HTMLElement>("[data-highlights-swarm-card]")).map((el) => el.dataset.highlightsSwarmCard)).toEqual([
 			"c-blocked", "c-doing", "c-todo", "c-done",
 		]);
@@ -261,7 +261,7 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 
 		fireEvent.click(q<HTMLButtonElement>("[data-highlights-clear-swarm]", swarmSection)!);
 		await waitFor(() =>
-			expect(ctx.rpcCalls.some((m) => m.type === "agent.command" && m.agentId === "ag-v2" && m.command.type === "prompt" && m.command.message === "/swarm board clear")).toBe(true),
+			expect(ctx.rpcCalls.some((m) => m.type === "agent.command" && m.agentId === "ag-v2" && m.command.type === "orchestration" && m.command.action === "board_clear")).toBe(true),
 		);
 	});
 });

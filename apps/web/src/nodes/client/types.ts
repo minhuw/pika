@@ -12,6 +12,7 @@ import type {
 	Checkout,
 	ConversationTools,
 	NodeInfo,
+	OrchestrationStateSnapshot,
 	Results,
 	ServiceTier,
 	TerminalInfo,
@@ -164,6 +165,7 @@ export interface AgentThreadState {
 	herderRuns: Record<string, Record<string, unknown>>;
 	councils?: Record<string, Record<string, unknown>>;
 	swarmBoard?: Record<string, unknown>;
+	orchestrationState?: OrchestrationStateSnapshot;
 	processes: Record<string, unknown>[];
 	loadedEntries: Record<string, string>;
 	notices: AgentNoticeItem[];

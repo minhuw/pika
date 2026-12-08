@@ -525,7 +525,7 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 
 		await sendEv(fake, agent, 3, { type: "processes_state", agentId: agent.agentId, processes: [] });
 		await waitFor(() => expect(container.querySelector("[data-highlights-process='proc-dev']")).toBeNull());
-		expect(container.querySelector("[data-highlights-section='tasks']")).toBeNull();
+		expect(container.querySelector("[data-highlights-section='processes']")).toBeNull();
 		expect(client.getAgentStreamSnapshot("n1", agent.agentId)).toMatchObject({ hasProcesses: true, processes: [] });
 
 		await sendEv(fake, agent, 4, { type: "entry_appended", agentId: agent.agentId, entry: makeEntry("proc-a2", "assistant", "Stopped vite dev.", "proc-a1") });

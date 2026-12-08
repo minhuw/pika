@@ -265,7 +265,7 @@ describe("FloatingHighlightsCard", () => {
 		expect(q("[data-highlights-empty]", card)).toBeNull();
 
 		const headings = [...card.querySelectorAll("h3")];
-		expect(headings.map((h) => h.textContent)).toEqual(["Subagents", "Tasks", "Changes"]);
+		expect(headings.map((h) => h.textContent)).toEqual(["Orchestration", "Processes", "Changes"]);
 		for (const h of headings) expect(h.className).not.toContain("uppercase");
 
 		expect(q('[data-highlights-subagent="sub-1"]', card)?.textContent).toContain("verifier");
@@ -289,7 +289,7 @@ describe("FloatingHighlightsCard", () => {
 			<FloatingHighlightsCard open onClose={onClose} subagentsTelemetry={{ active: 2 }} changedFiles={[{ path: "src/removed.ts", insertions: 0, deletions: 11 }]} />,
 		);
 		expect(q('[data-highlights-section="overview"]', container)).toBeNull();
-		expect(q('[data-highlights-section="subagents"]', container)?.textContent).toContain("2");
+		expect(q('[data-highlights-section="orchestration"]', container)?.textContent).toContain("2");
 		const fileText = q('[data-highlights-file="src/removed.ts"]', container)?.textContent;
 		expect(fileText).toContain("-11");
 		expect(fileText).not.toContain("+0");

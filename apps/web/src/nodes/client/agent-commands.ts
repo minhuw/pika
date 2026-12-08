@@ -220,6 +220,13 @@ export async function executeCommandAgent(
 				{ isConfirmedBy: (raw) => hasSelfdriveMode(raw as AgentInfo) === selfdriveIntent, settleGraceMs: 1_500 },
 			);
 		}
+	} else if (command.type === "orchestration" && command.action === "set_selfdrive" && projectedAgent) {
+		const selfdriveIntent = command.enabled;
+		track(
+			"selfdrive",
+			{ kind: "selfdrive", enabled: selfdriveIntent },
+			{ isConfirmedBy: (raw) => hasSelfdriveMode(raw as AgentInfo) === selfdriveIntent, settleGraceMs: 1_500 },
+		);
 	} else if (command.type === "compact") {
 		track("compact", { kind: "compact", compacting: true });
 		startedCompact = true;

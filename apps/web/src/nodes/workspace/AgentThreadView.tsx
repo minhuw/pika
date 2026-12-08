@@ -13,8 +13,8 @@ import {
 	type AgentThreadState, type OptimisticUserPrompt, type SpeculativePhase, type StreamingBashState, type StreamingMessageState,
 } from "../client";
 import {
-	sanitize, type AgentAttachEntry, type AgentCommand, type AgentImage, type AgentInfo, type AgentRunState,
-	type AgentSignal, type AgentStopTaskResult, type AgentUIResponse, type ClientRole,
+	sanitize, type AgentAttachEntry, type AgentCommand, type AgentImage, type AgentInfo, type AgentOrchestrationCommand, type AgentRunState,
+	type AgentSignal, type AgentStopTaskResult, type AgentUIResponse, type ClientRole, type OrchestrationStateSnapshot,
 	type OversizedSessionEntryStub, type PendingAgentUIRequest, type SessionEntryRecord, type StopTaskTarget,
 } from "../contract";
 import { loadFilePathsSWR } from "../file-list-cache";
@@ -22,10 +22,10 @@ import type { NodeFiles } from "../files";
 import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta, type ResolvedApprovalRecord } from "../optimistic-ledger";
 import { AgentStreamTargetProvider, useAgentStream, useAgentStreamSource, useOptionalTargetAgentStream, type AgentStreamSource } from "./AgentStreamContext";
 import { ComposerDock, type ComposerDockProps, type HarnessChangedFileSummary, type HarnessSlashCommand } from "./ComposerDock";
-import { DescendantInspector } from "./DescendantInspector";
-import { parseCouncils, parseHerderRuns, parseSubagentTree, type DescendantSelection } from "./descendants";
 import { FloatingHighlightsCard, type FloatingHighlightsCardProps, type FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
 import { isThinkingLevel, type HarnessModelProvider } from "./modelPreferences";
+import { OrchestrationInspector } from "./OrchestrationInspector";
+import { parseOrchestrationView, resolveLiveOrchestrationSelection, type OrchestrationSelection } from "./orchestration";
 import { agentMark, StatusGlyph, WorkingRing } from "./status";
 import type { SurfaceContextChip } from "./surfaceContext";
 import {
@@ -861,47 +861,68 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 	return <>{nodes}</>;
 });
 
-export function LiveDescendantInspector({
-	selection, fallbackSubagents, fallbackHerderRuns, fallbackCouncils, connected, onClose, onStopTask,
+export function LiveOrchestrationInspector({
+	selection,
+	fallbackOrchestrationState,
+	fallbackSwarmBoard,
+	fallbackSubagents,
+	fallbackHerderRuns,
+	fallbackCouncils,
+	swarmActive = false,
+	connected,
+	onClose,
+	onStopTask,
+	onSteerWorker,
+	onOrchestrationCommand,
+	mutationMeta,
 }: {
-	selection: DescendantSelection; fallbackSubagents?: Record<string, unknown>;
-	fallbackHerderRuns?: Readonly<Record<string, Record<string, unknown>>>; fallbackCouncils?: Readonly<Record<string, Record<string, unknown>>>;
-	connected: boolean; onClose: () => void; onStopTask?: (target: StopTaskTarget) => Promise<AgentStopTaskResult>;
+	selection: OrchestrationSelection;
+	fallbackOrchestrationState?: OrchestrationStateSnapshot;
+	fallbackSwarmBoard?: Record<string, unknown>;
+	fallbackSubagents?: Record<string, unknown>;
+	fallbackHerderRuns?: Readonly<Record<string, Record<string, unknown>>>;
+	fallbackCouncils?: Readonly<Record<string, Record<string, unknown>>>;
+	swarmActive?: boolean;
+	connected: boolean;
+	onClose: () => void;
+	onStopTask?: (target: StopTaskTarget) => Promise<AgentStopTaskResult>;
+	onSteerWorker?: (workerId: string, message: string) => Promise<void>;
+	onOrchestrationCommand?: (command: AgentOrchestrationCommand) => Promise<void>;
+	mutationMeta?: AgentMutationMeta;
 }) {
 	const stream = useOptionalTargetAgentStream();
+	const orchestrationState = stream?.orchestrationState ?? fallbackOrchestrationState;
+	const swarmBoard = stream?.swarmBoard ?? fallbackSwarmBoard;
 	const subagentsTelemetry = stream?.subagentsTelemetry ?? fallbackSubagents;
 	const herderRuns = stream && Object.keys(stream.herderRuns).length > 0 ? stream.herderRuns : fallbackHerderRuns;
 	const councils = stream?.councils ?? fallbackCouncils;
 
-	const liveSelection = useMemo<DescendantSelection>(() => {
-		switch (selection.kind) {
-			case "subagent": {
-				const node = parseSubagentTree(subagentsTelemetry).nodes.find((n) => n.subagentId === selection.node.subagentId);
-				return node ? { kind: "subagent", node } : selection;
-			}
-			case "herder_run": {
-				const run = parseHerderRuns(herderRuns).find((r) => r.runId === selection.run.runId);
-				return run ? { kind: "herder_run", run } : selection;
-			}
-			case "herder_step": {
-				const run = parseHerderRuns(herderRuns).find((r) => r.runId === selection.run.runId);
-				const step = run?.steps.find((s) => s.stepId === selection.step.stepId);
-				return run && step ? { kind: "herder_step", run, step } : selection;
-			}
-			case "council": {
-				const council = parseCouncils(councils).find((c) => c.councilId === selection.council.councilId);
-				return council ? { kind: "council", council } : selection;
-			}
-			case "council_advisor": {
-				const council = parseCouncils(councils).find((c) => c.councilId === selection.council.councilId);
-				const advisor = council?.advisors.find((a) => a.advisorId === selection.advisor.advisorId);
-				return council && advisor ? { kind: "council_advisor", council, advisor } : selection;
-			}
-		}
-	}, [councils, herderRuns, selection, subagentsTelemetry]);
+	const liveSelection = useMemo<OrchestrationSelection>(() => {
+		const view = parseOrchestrationView(orchestrationState, {
+			swarmActive,
+			swarmBoard,
+			subagentsTelemetry,
+			herderRuns,
+			councils,
+		});
+		return resolveLiveOrchestrationSelection(selection, view);
+	}, [councils, herderRuns, orchestrationState, selection, subagentsTelemetry, swarmActive, swarmBoard]);
 
-	return <DescendantInspector selection={liveSelection} connected={connected} onClose={onClose} {...(onStopTask ? { onStopTask } : {})} />;
+	return (
+		<OrchestrationInspector
+			selection={liveSelection}
+			connected={connected}
+			onClose={onClose}
+			{...(onStopTask ? { onStopTask } : {})}
+			{...(onSteerWorker ? { onSteerWorker } : {})}
+			{...(onOrchestrationCommand ? { onOrchestrationCommand } : {})}
+			{...(mutationMeta ? { mutationMeta } : {})}
+		/>
+	);
 }
+
+/** @deprecated Prefer `LiveOrchestrationInspector`. */
+export const LiveDescendantInspector = LiveOrchestrationInspector;
 
 export interface AgentOverflowMenuProps {
 	agent: AgentInfo;
@@ -1020,8 +1041,9 @@ const AGENT_STATUS_META: Readonly<Record<AgentRunState, { label: string; ink: st
 export function AgentHighlightsCard(opts: {
 	open: boolean; onClose: () => void; agent: AgentInfo; thread?: AgentThreadState; swarmActive: boolean;
 	onClearSwarmSettled: () => void; changedFileItems?: readonly FloatingHighlightsChangedFile[];
-	onSelectChangedFile?: (path: string) => void; onSelectDescendant: (selection: DescendantSelection) => void;
+	onSelectChangedFile?: (path: string) => void; onSelectDescendant: (selection: OrchestrationSelection) => void;
 	onStopTask?: (agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
+	onOrchestrationCommand?: (command: AgentOrchestrationCommand) => Promise<void>;
 	mutationMeta: AgentMutationMeta; highlightsHudProps: Partial<FloatingHighlightsCardProps>;
 	connected: boolean; modeLabel?: string; runState?: AgentRunState;
 }) {
@@ -1031,6 +1053,7 @@ export function AgentHighlightsCard(opts: {
 			onClose={opts.onClose}
 			{...(opts.modeLabel ? { modeLabel: opts.modeLabel } : {})}
 			{...(opts.runState ? { runState: opts.runState, contextUsage: opts.agent.contextUsage } : {})}
+			orchestrationState={opts.thread?.orchestrationState}
 			swarmBoard={opts.thread?.swarmBoard}
 			swarmActive={opts.swarmActive}
 			onClearSwarmSettled={opts.onClearSwarmSettled}
@@ -1042,6 +1065,7 @@ export function AgentHighlightsCard(opts: {
 			onSelectChangedFile={opts.onSelectChangedFile}
 			onSelectDescendant={opts.onSelectDescendant}
 			{...(opts.onStopTask ? { onStopTask: (target) => opts.onStopTask!(opts.agent.agentId, target) } : {})}
+			{...(opts.onOrchestrationCommand ? { onOrchestrationCommand: opts.onOrchestrationCommand } : {})}
 			mutationMeta={opts.mutationMeta}
 			{...opts.highlightsHudProps}
 			connected={opts.connected}
@@ -1051,19 +1075,28 @@ export function AgentHighlightsCard(opts: {
 }
 
 export function AgentDescendantOverlay(opts: {
-	selection: DescendantSelection | null; agentId: string; thread?: AgentThreadState; connected: boolean;
+	selection: OrchestrationSelection | null; agentId: string; thread?: AgentThreadState; swarmActive?: boolean; connected: boolean;
 	onClose: () => void; onStopTask?: (agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
+	onSteerWorker?: (workerId: string, message: string) => Promise<void>;
+	onOrchestrationCommand?: (command: AgentOrchestrationCommand) => Promise<void>;
+	mutationMeta?: AgentMutationMeta;
 }) {
 	if (!opts.selection) return null;
 	return (
-		<LiveDescendantInspector
+		<LiveOrchestrationInspector
 			selection={opts.selection}
+			fallbackOrchestrationState={opts.thread?.orchestrationState}
+			fallbackSwarmBoard={opts.thread?.swarmBoard}
 			fallbackSubagents={opts.thread?.subagentsTelemetry}
 			fallbackHerderRuns={opts.thread?.herderRuns}
 			fallbackCouncils={opts.thread?.councils}
+			swarmActive={Boolean(opts.swarmActive)}
 			connected={opts.connected}
 			onClose={opts.onClose}
 			{...(opts.onStopTask ? { onStopTask: (target) => opts.onStopTask!(opts.agentId, target) } : {})}
+			{...(opts.onSteerWorker ? { onSteerWorker: opts.onSteerWorker } : {})}
+			{...(opts.onOrchestrationCommand ? { onOrchestrationCommand: opts.onOrchestrationCommand } : {})}
+			{...(opts.mutationMeta ? { mutationMeta: opts.mutationMeta } : {})}
 		/>
 	);
 }
@@ -1075,7 +1108,7 @@ export function buildAgentLiveComposerProps(opts: {
 	const { agent, thread, ctrl, changedFiles, onReviewChanges, onPrewarm, compact } = opts;
 	return {
 		sessionModes: agent?.sessionModes, onToggleSelfdrive: ctrl.handleToggleSelfdrive, onToggleSwarm: ctrl.handleToggleSwarm,
-		swarmBoard: thread?.swarmBoard, onOpenSwarmBoard: compact ? undefined : ctrl.handleOpenHighlights,
+		orchestrationState: thread?.orchestrationState, swarmBoard: thread?.swarmBoard, onOpenSwarmBoard: compact ? undefined : ctrl.handleOpenHighlights,
 		contextUsage: agent?.contextUsage, onCompact: () => void ctrl.runCmd({ type: "compact" }), compacting: ctrl.compacting,
 		mutationMeta: ctrl.effectiveMutationMeta, changedFiles: compact || ctrl.effectiveHighlightsOpen ? undefined : changedFiles,
 		onReviewChanges, onAbort: () => void ctrl.runCmd({ type: "abort" }),
@@ -1097,7 +1130,7 @@ export function AgentThreadTranscriptBody({
 	useAttachLifecycle({ nodeId: node, agentId, connected, onAttach: (_n, id) => onAttach(id), onDetach: (_n, id) => onDetach(id) });
 
 	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(false);
-	const [inspectedDescendant, setInspectedDescendant] = useState<DescendantSelection | null>(null);
+	const [inspectedDescendant, setInspectedDescendant] = useState<OrchestrationSelection | null>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const contentRef = useRef<HTMLDivElement>(null);
 	const prevAgentIdRef = useRef(agentId);
@@ -1162,7 +1195,17 @@ export function AgentThreadTranscriptBody({
 	const { highlightsHudProps } = useResolvedAgentHud({ agent, thread, telemetry, chatrooms, onSelectChatroom });
 	const effectiveHighlightsOpen = highlightsOpen ?? localHighlightsOpen;
 	const handleCloseHighlights = onCloseHighlights ?? (() => setLocalHighlightsOpen(false));
-	const swarmActive = Boolean(agent.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm"));
+	const swarmActive = thread?.orchestrationState
+		? thread.orchestrationState.swarmActive
+		: Boolean(agent.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm"));
+	const handleOrchestrationCommand = useCallback(
+		(command: AgentOrchestrationCommand) => onCommand(agentId, command),
+		[agentId, onCommand],
+	);
+	const handleSteerWorker = useCallback(
+		(workerId: string, message: string) => onCommand(agentId, { type: "orchestration", action: "worker_steer", workerId, message }),
+		[agentId, onCommand],
+	);
 	const statusMeta = AGENT_STATUS_META[runState];
 
 	const clearErrAnd = <A extends unknown[]>(fn: (...args: A) => Promise<void>) => async (...args: A) => {
@@ -1279,13 +1322,17 @@ export function AgentThreadTranscriptBody({
 				{renderInspector && !compact && (
 					<AgentHighlightsCard
 						open={effectiveHighlightsOpen} onClose={handleCloseHighlights} agent={agent} thread={thread} modeLabel={modeLabel} runState={runState}
-						swarmActive={swarmActive} onClearSwarmSettled={() => void runCmd({ type: "prompt", message: "/swarm board clear" })}
+						swarmActive={swarmActive} onClearSwarmSettled={() => void runCmd({ type: "orchestration", action: "board_clear" })}
 						changedFileItems={changedFileItems} onSelectChangedFile={onSelectChangedFile} onSelectDescendant={setInspectedDescendant}
-						onStopTask={onStopTask} mutationMeta={effectiveMutationMeta} highlightsHudProps={highlightsHudProps} connected={connected}
+						onStopTask={onStopTask} onOrchestrationCommand={handleOrchestrationCommand} mutationMeta={effectiveMutationMeta} highlightsHudProps={highlightsHudProps} connected={connected}
 					/>
 				)}
 				{renderInspector && (
-					<AgentDescendantOverlay selection={inspectedDescendant} agentId={agent.agentId} thread={thread} connected={connected} onClose={() => setInspectedDescendant(null)} onStopTask={onStopTask} />
+					<AgentDescendantOverlay
+						selection={inspectedDescendant} agentId={agent.agentId} thread={thread} swarmActive={swarmActive} connected={connected}
+						onClose={() => setInspectedDescendant(null)} onStopTask={onStopTask} onSteerWorker={handleSteerWorker}
+						onOrchestrationCommand={handleOrchestrationCommand} mutationMeta={effectiveMutationMeta}
+					/>
 				)}
 			</div>
 		</>
@@ -1335,7 +1382,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 								open={ctrl.effectiveHighlightsOpen} onClose={ctrl.handleCloseHighlights} agent={agent} thread={thread}
 								swarmActive={ctrl.swarmActive} onClearSwarmSettled={ctrl.handleClearSwarmSettled}
 								changedFileItems={changedFileItems} onSelectChangedFile={onSelectChangedFile} onSelectDescendant={ctrl.setInspectedDescendant}
-								onStopTask={onStopTask} mutationMeta={ctrl.effectiveMutationMeta} highlightsHudProps={ctrl.hud.highlightsHudProps} connected={connected}
+								onStopTask={onStopTask} onOrchestrationCommand={ctrl.handleOrchestrationCommand} mutationMeta={ctrl.effectiveMutationMeta} highlightsHudProps={ctrl.hud.highlightsHudProps} connected={connected}
 							/>
 						)}
 					</div>
@@ -1382,7 +1429,11 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 					</div>
 				</div>
 
-				<AgentDescendantOverlay selection={ctrl.inspectedDescendant} agentId={agent.agentId} thread={thread} connected={connected} onClose={() => ctrl.setInspectedDescendant(null)} onStopTask={onStopTask} />
+				<AgentDescendantOverlay
+					selection={ctrl.inspectedDescendant} agentId={agent.agentId} thread={thread} swarmActive={ctrl.swarmActive} connected={connected}
+					onClose={() => ctrl.setInspectedDescendant(null)} onStopTask={onStopTask} onSteerWorker={ctrl.handleSteerWorker}
+					onOrchestrationCommand={ctrl.handleOrchestrationCommand} mutationMeta={ctrl.effectiveMutationMeta}
+				/>
 			</div>
 		</AgentStreamTargetProvider>
 	);

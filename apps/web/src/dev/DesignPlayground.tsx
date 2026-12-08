@@ -10,11 +10,14 @@ import type { AgentThreadState, NodeView } from "../nodes/client";
 import type {
 	AgentCommand,
 	AgentInfo,
+	AgentStopTaskResult,
 	AgentThinkingLevel,
 	Checkout,
+	OrchestrationStateSnapshot,
 	PendingAgentUIRequest,
 	ServiceTier,
 	SessionEntryRecord,
+	StopTaskTarget,
 } from "../nodes/contract";
 import { AgentRail, type RailAgent, useInbox } from "../nodes/workspace/AgentRail";
 import { AgentThreadView } from "../nodes/workspace/AgentThreadView";
@@ -24,9 +27,9 @@ import { MODEL_CATALOG_STORAGE_KEY, SEED_MODEL_CATALOG } from "../nodes/workspac
 import type { AgentChatroomSummary, AgentTelemetrySnapshot } from "../nodes/workspace/hud/types";
 import type { MajorMode, ShellDomain } from "../nodes/workspace/majorMode";
 import type { HarnessModelProvider } from "../nodes/workspace/modelPreferences";
+import { parseOrchestrationView } from "../nodes/workspace/orchestration";
 import { placeKey, railNode } from "../nodes/workspace/places";
 import { AgentStatusBadge } from "../nodes/workspace/status";
-import { summarizeSwarmBoard } from "../nodes/workspace/swarm-board";
 
 type StudioPreset = "messy" | "empty" | "dense";
 type StudioState = "idle" | "model-unmatched" | "model-benchmark" | "telemetry" | "inspector";
@@ -453,6 +456,157 @@ function buildScenario(preset: StudioPreset): PresetScenario {
 			model: "gpt-6.2-astra",
 			thinking: "medium",
 		});
+		const denseOrchSnapshot: OrchestrationStateSnapshot = {
+			version: 1,
+			sessionId: agent.sessionId,
+			updatedAt: BASE_TIME - 12_000,
+			swarmActive: true,
+			board: {
+				version: 1,
+				sessionId: agent.sessionId,
+				updatedAt: BASE_TIME - 18_000,
+				cards: [
+					{
+						id: "c1",
+						title: "Verify dark-theme shadow separation across popovers",
+						status: "blocked",
+						workerId: "w-auditor",
+						agent: "design-auditor",
+						note: "Merge conflict in styles.css after token cleanup; needs base decision before continuing",
+						updatedAt: BASE_TIME - 18_000,
+					},
+					{
+						id: "c2",
+						title: "Align ComposerDock vertical rhythm and Swarm chip",
+						status: "doing",
+						workerId: "w-builder",
+						agent: "ui-builder",
+						note: "Checking narrow 1100px wrapping behavior",
+						updatedAt: BASE_TIME - 45_000,
+					},
+					{
+						id: "c3",
+						title: "Run design-system-gate and visual Playwright audit",
+						status: "todo",
+						updatedAt: BASE_TIME - 90_000,
+					},
+					{
+						id: "c4",
+						title: "Remove legacy double-border shadow rings",
+						status: "done",
+						workerId: "w-verifier",
+						agent: "token-verifier",
+						updatedAt: BASE_TIME - 180_000,
+					},
+				],
+			},
+			workers: [
+				{
+					id: "w-auditor",
+					kind: "swarm",
+					role: "design-auditor",
+					description: "Audit dark-theme popover shadow contrast & border separation",
+					status: "blocked",
+					model: "claude-sonnet-5-5",
+					activeTool: "edit",
+					cardId: "c1",
+					output:
+						"Checked `.surface-popover` and `.surface-inspector` across light and dark palettes.\n\nRebase onto `feat/graphite-v2` hit two overlapping hunks in `styles.css` and `workspace.css`. Ready to resolve once you steer which shadow curve to keep.",
+					worktree: {
+						path: `${STUDIO_HOME}/Code/pika/.worktrees/swarm-shadow-audit`,
+						branch: "swarm/shadow-audit",
+						baseHead: "8fe08da",
+						status: "conflict",
+						conflictFiles: ["apps/web/src/styles.css", "apps/web/src/nodes/chrome/workspace.css"],
+						diffStat: "2 files changed, 18 insertions(+), 6 deletions(-)",
+					},
+					startedAt: BASE_TIME - 300_000,
+					updatedAt: BASE_TIME - 18_000,
+				},
+				{
+					id: "w-builder",
+					kind: "swarm",
+					role: "ui-builder",
+					description: "Refine ComposerDock toolbar rhythm and ModeStatusPill chip",
+					status: "running",
+					model: "gpt-6.2-astra",
+					activeTool: "read",
+					cardId: "c2",
+					output: "Inspecting `ModeStatusPill.tsx` flex wrapping at 1100px width — zero middle dots inside `[data-composer-frame]`.",
+					worktree: {
+						path: `${STUDIO_HOME}/Code/pika/.worktrees/swarm-composer-rhythm`,
+						branch: "swarm/composer-rhythm",
+						baseHead: "8fe08da",
+						status: "active",
+						diffStat: "1 file changed, 42 insertions(+), 14 deletions(-)",
+					},
+					startedAt: BASE_TIME - 240_000,
+					updatedAt: BASE_TIME - 15_000,
+				},
+				{
+					id: "w-verifier",
+					kind: "swarm",
+					role: "token-verifier",
+					description: "Remove legacy 0 0 0 1px shadow rings",
+					status: "done",
+					model: "claude-sonnet-5-5",
+					cardId: "c4",
+					output: "All shadow tokens verified clean against `tests/design-system-gate.test.ts`.",
+					worktree: {
+						path: `${STUDIO_HOME}/Code/pika/.worktrees/swarm-shadow-clean`,
+						branch: "swarm/shadow-clean",
+						baseHead: "8fe08da",
+						status: "merged",
+						diffStat: "2 files changed, 12 insertions(+), 19 deletions(-)",
+					},
+					startedAt: BASE_TIME - 500_000,
+					finishedAt: BASE_TIME - 180_000,
+				},
+				{
+					id: "w-explore",
+					kind: "agent",
+					role: "explorer",
+					description: "Trace keyboard focus traps across floating inspector",
+					status: "running",
+					model: "gemini-4-neon",
+					activeTool: "grep",
+					output: "Scanning `focus-visible` rings in `FloatingHighlightsCard.tsx` and `OrchestrationInspector.tsx`.",
+					startedAt: BASE_TIME - 120_000,
+					updatedAt: BASE_TIME - 12_000,
+				},
+				{
+					id: "w-explore-child",
+					parentId: "w-explore",
+					kind: "agent",
+					role: "a11y-checker",
+					description: "Verify ARIA roles on collapsible sections",
+					status: "running",
+					model: "gemini-4-neon",
+					activeTool: "read",
+					output: "Checking `aria-expanded` and `role='region'` landmarks.",
+					startedAt: BASE_TIME - 80_000,
+					updatedAt: BASE_TIME - 10_000,
+				},
+			],
+			herderRuns: [
+				{
+					runId: "run-graphite",
+					title: "Graphite Flat Compact Polish",
+					status: "running",
+					running: true,
+					launchActive: false,
+					goal: "Unify the floating Inspector, interactive worker drawer, and Graphite surface tokens.",
+					completedSteps: 2,
+					totalSteps: 3,
+					steps: [
+						{ stepId: "s1", label: "Surface tokens & shadows", role: "builder", status: "completed", running: false, worktreeBranch: "herder/s1-tokens" },
+						{ stepId: "s2", label: "Composer & adaptive picker", role: "builder", status: "completed", running: false, worktreeBranch: "herder/s2-composer" },
+						{ stepId: "s3", label: "Playwright visual verify", role: "verifier", status: "running", running: true, worktreeBranch: "herder/s3-verify", summary: "Capturing light & dark desktop views at 1280×800." },
+					],
+				},
+			],
+			councils: [],
+		};
 		const thread = makeThread(agent, {
 			entries: DENSE_ENTRIES,
 			streamingMessages: [
@@ -464,36 +618,9 @@ function buildScenario(preset: StudioPreset): PresetScenario {
 					text: "Verifying dark-theme ink contrast (`#f0efe9` on `#171715`) and responsive single-column popover clamping at `1100×760`…",
 				},
 			],
-			subagentsTelemetry: {
-				agents: [
-					{ id: "sub-1", name: "design-auditor", state: "running", role: "contrast & type scale" },
-					{ id: "sub-2", name: "token-verifier", state: "done", role: "css shadow audit" },
-				],
-			},
-			herderRuns: {
-				"run-graphite": {
-					runId: "run-graphite",
-					title: "Graphite Flat Compact Polish",
-					status: "running",
-					steps: [
-						{ stepId: "s1", title: "Surface tokens & shadows", status: "completed" },
-						{ stepId: "s2", title: "Composer & adaptive picker", status: "completed" },
-						{ stepId: "s3", title: "Playwright visual verify", status: "running" },
-					],
-				},
-			},
+			orchestrationState: denseOrchSnapshot,
 			processes: [{ id: "proc-1", name: "vite dev --port 5173", status: "running", pid: 48210 }],
-			swarmBoard: {
-				version: 1,
-				sessionId: agent.sessionId,
-				updatedAt: BASE_TIME - 18_000,
-				cards: [
-					{ id: "c1", title: "Verify dark-theme shadow separation across popovers", status: "blocked", agent: "design-auditor", note: "Waiting for approval on .surface-popover 1px border token", updatedAt: BASE_TIME - 18_000 },
-					{ id: "c2", title: "Align ComposerDock vertical rhythm and Swarm chip", status: "doing", agent: "ui-builder", note: "Checking narrow 1100px wrapping behavior", updatedAt: BASE_TIME - 45_000 },
-					{ id: "c3", title: "Run design-system-gate and visual Playwright audit", status: "todo", updatedAt: BASE_TIME - 90_000 },
-					{ id: "c4", title: "Remove legacy double-border shadow rings", status: "done", agent: "token-verifier", updatedAt: BASE_TIME - 180_000 },
-				],
-			},
+			swarmBoard: denseOrchSnapshot.board as unknown as Record<string, unknown>,
 		});
 		return makeScenario(checkout, agent, thread, {
 			placeLabel: "feat/graphite-v2",
@@ -646,32 +773,48 @@ export function DesignPlayground() {
 	);
 
 	const [pendingRequests, setPendingRequests] = useState<PendingAgentUIRequest[]>(scenario.agent.pendingRequests);
-	const [swarmOverride, setSwarmOverride] = useState<boolean | undefined>(undefined);
-	const [swarmBoardOverride, setSwarmBoardOverride] = useState<Record<string, unknown> | undefined>(undefined);
+	const [selfdriveOverride, setSelfdriveOverride] = useState<boolean | undefined>(undefined);
+	const [orchOverride, setOrchOverride] = useState<OrchestrationStateSnapshot | undefined>(undefined);
 	useEffect(() => {
 		setPendingRequests(scenario.agent.pendingRequests);
-		setSwarmOverride(undefined);
-		setSwarmBoardOverride(undefined);
-	}, [scenario.agent.pendingRequests, scenario.thread.swarmBoard]);
+		setSelfdriveOverride(undefined);
+		setOrchOverride(undefined);
+	}, [scenario.agent.pendingRequests, scenario.thread.orchestrationState]);
+
+	const effectiveOrchState = orchOverride ?? scenario.thread.orchestrationState;
 
 	const agentWithRequests = useMemo<AgentInfo>(() => {
-		const baseModes = activeAgent.sessionModes ?? [];
-		const nextModes =
-			swarmOverride === undefined
-				? baseModes
-				: swarmOverride
-					? baseModes.includes("swarm")
-						? baseModes
-						: [...baseModes, "swarm"]
-					: baseModes.filter((m) => m !== "swarm");
+		let nextModes = [...(activeAgent.sessionModes ?? [])];
+		if (selfdriveOverride !== undefined) {
+			nextModes = nextModes.filter((m) => m !== "selfdrive" && m !== "interactive");
+			nextModes.unshift(selfdriveOverride ? "selfdrive" : "interactive");
+		}
+		if (effectiveOrchState !== undefined) {
+			nextModes = nextModes.filter((m) => m !== "swarm");
+			if (effectiveOrchState.swarmActive) nextModes.push("swarm");
+		}
 		return { ...activeAgent, sessionModes: nextModes, pendingRequests };
-	}, [activeAgent, pendingRequests, swarmOverride]);
+	}, [activeAgent, effectiveOrchState, pendingRequests, selfdriveOverride]);
 
 	const effectiveThread = useMemo<AgentThreadState>(
-		() => (swarmBoardOverride !== undefined ? { ...scenario.thread, swarmBoard: swarmBoardOverride } : scenario.thread),
-		[scenario.thread, swarmBoardOverride],
+		() =>
+			effectiveOrchState
+				? {
+						...scenario.thread,
+						orchestrationState: effectiveOrchState,
+						swarmBoard: effectiveOrchState.board as unknown as Record<string, unknown>,
+					}
+				: scenario.thread,
+		[effectiveOrchState, scenario.thread],
 	);
-	const designSwarmSummary = useMemo(() => summarizeSwarmBoard(effectiveThread.swarmBoard), [effectiveThread.swarmBoard]);
+	const designOrchView = useMemo(
+		() =>
+			parseOrchestrationView(effectiveThread.orchestrationState, {
+				swarmActive: Boolean(agentWithRequests.sessionModes?.includes("swarm")),
+				swarmBoard: effectiveThread.swarmBoard,
+			}),
+		[agentWithRequests.sessionModes, effectiveThread.orchestrationState, effectiveThread.swarmBoard],
+	);
 
 	// Sync inspector state & deterministically open the requested popover when `studioState` changes.
 	useEffect(() => {
@@ -765,6 +908,26 @@ export function DesignPlayground() {
 	const selectedKey = railAgentsList[0]?.key;
 	const inbox = useInbox(railAgentsList, selectedKey, hoveringRail);
 
+	const updateOrch = useCallback(
+		(mutator: (current: OrchestrationStateSnapshot) => OrchestrationStateSnapshot) => {
+			setOrchOverride((prev) => {
+				const base: OrchestrationStateSnapshot = prev ??
+					scenario.thread.orchestrationState ?? {
+						version: 1,
+						sessionId: scenario.agent.sessionId,
+						updatedAt: Date.now(),
+						swarmActive: false,
+						board: { version: 1, sessionId: scenario.agent.sessionId, cards: [] },
+						workers: [],
+						herderRuns: [],
+						councils: [],
+					};
+				return mutator(base);
+			});
+		},
+		[scenario.agent.sessionId, scenario.thread.orchestrationState],
+	);
+
 	const handleCommand = useCallback(
 		async (_agentId: string, command: AgentCommand) => {
 			if (command.type === "set_model") {
@@ -779,23 +942,87 @@ export function DesignPlayground() {
 				setModelOverride((prev) => ({ ...prev, thinking: command.level }));
 			} else if (command.type === "set_service_tier") {
 				setModelOverride((prev) => ({ ...prev, serviceTier: command.serviceTier }));
-			} else if (command.type === "prompt") {
-				const trimmed = command.message.trim();
-				if (trimmed === "/swarm on") setSwarmOverride(true);
-				else if (trimmed === "/swarm off") setSwarmOverride(false);
-				else if (trimmed === "/swarm board clear") {
-					const currentBoard = (swarmBoardOverride ?? scenario.thread.swarmBoard) as { cards?: Array<{ status?: string }> } | undefined;
-					if (currentBoard && Array.isArray(currentBoard.cards)) {
-						setSwarmBoardOverride({
-							...currentBoard,
+			} else if (command.type === "orchestration") {
+				if (command.action === "set_selfdrive") {
+					setSelfdriveOverride(command.enabled);
+				} else if (command.action === "set_swarm") {
+					updateOrch((cur) => ({ ...cur, swarmActive: command.enabled, updatedAt: Date.now() }));
+				} else if (command.action === "board_clear") {
+					updateOrch((cur) => ({
+						...cur,
+						updatedAt: Date.now(),
+						board: {
+							...cur.board,
 							updatedAt: Date.now(),
-							cards: currentBoard.cards.filter((c) => c.status !== "done" && c.status !== "failed" && c.status !== "dropped"),
-						});
-					}
+							cards: cur.board.cards.filter((c) => c.status !== "done" && c.status !== "failed" && c.status !== "dropped"),
+						},
+					}));
+				} else if (command.action === "worker_steer") {
+					updateOrch((cur) => ({
+						...cur,
+						updatedAt: Date.now(),
+						workers: cur.workers.map((w) =>
+							w.id === command.workerId
+								? {
+										...w,
+										status: w.status === "blocked" ? "running" : w.status,
+										output: `${w.output ? `${w.output}\n\n` : ""}> **Steered:** ${command.message}`,
+										updatedAt: Date.now(),
+									}
+								: w,
+						),
+					}));
+				} else if (command.action === "worker_stop") {
+					updateOrch((cur) => ({
+						...cur,
+						updatedAt: Date.now(),
+						workers: cur.workers.map((w) => (w.id === command.workerId ? { ...w, status: "stopped", finishedAt: Date.now() } : w)),
+					}));
+				} else if (command.action === "herder_stop") {
+					updateOrch((cur) => ({
+						...cur,
+						updatedAt: Date.now(),
+						herderRuns: cur.herderRuns.map((r) => (r.runId === command.runId ? { ...r, status: "stopped", running: false, launchActive: false } : r)),
+					}));
+				} else if (command.action === "council_stop") {
+					updateOrch((cur) => ({
+						...cur,
+						updatedAt: Date.now(),
+						councils: cur.councils.map((c) => (c.councilId === command.councilId ? { ...c, status: "stopped", running: false } : c)),
+					}));
 				}
 			}
 		},
-		[scenario.thread.swarmBoard, swarmBoardOverride],
+		[updateOrch],
+	);
+
+	const handleStopTask = useCallback(
+		async (_agentId: string, target: StopTaskTarget): Promise<AgentStopTaskResult> => {
+			if (target.kind === "worker" || target.kind === "subagent") {
+				const workerId = target.kind === "worker" ? target.workerId : target.subagentId;
+				updateOrch((cur) => ({
+					...cur,
+					updatedAt: Date.now(),
+					workers: cur.workers.map((w) => (w.id === workerId || w.parentId === workerId ? { ...w, status: "stopped", finishedAt: Date.now() } : w)),
+				}));
+				return { stopped: true, scope: target.kind, abortedIds: [workerId] };
+			}
+			if (target.kind === "herder_run" || target.kind === "herder_launch") {
+				updateOrch((cur) => ({
+					...cur,
+					updatedAt: Date.now(),
+					herderRuns: cur.herderRuns.map((r) => (r.runId === target.runId ? { ...r, status: "stopped", running: false, launchActive: false } : r)),
+				}));
+				return { stopped: true, scope: target.kind, abortedIds: [target.runId] };
+			}
+			updateOrch((cur) => ({
+				...cur,
+				updatedAt: Date.now(),
+				councils: cur.councils.map((c) => (c.councilId === target.councilId ? { ...c, status: "stopped", running: false } : c)),
+			}));
+			return { stopped: true, scope: target.kind, abortedIds: [target.councilId] };
+		},
+		[updateOrch],
 	);
 
 	const handleRespond = useCallback(async (_agentId: string, requestId: string) => {
@@ -930,8 +1157,8 @@ export function DesignPlayground() {
 										return next;
 									});
 								},
-								hasActivity: scenario.hasInspectorActivity || designSwarmSummary.active > 0,
-								hasAlert: designSwarmSummary.blocked > 0,
+								hasActivity: scenario.hasInspectorActivity || designOrchView.summary.hasActivity,
+								hasAlert: designOrchView.summary.hasAlert,
 							}}
 						/>
 
@@ -964,6 +1191,7 @@ export function DesignPlayground() {
 								supportsAtomicConfig
 								onRespond={handleRespond}
 								onStop={asyncNoop}
+								onStopTask={handleStopTask}
 								{...(scenario.telemetry ? { telemetry: scenario.telemetry } : {})}
 								{...(agentWithRequests.serviceTier ? { serviceTier: agentWithRequests.serviceTier } : {})}
 								onChangeServiceTier={(nextTier) => setModelOverride((prev) => ({ ...prev, serviceTier: nextTier }))}

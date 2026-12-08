@@ -8,9 +8,13 @@ export interface WorkspaceSwarmCard {
 	id: string;
 	title: string;
 	status: WorkspaceSwarmCardStatus;
+	workerId?: string;
 	agentId?: string;
 	agent?: string;
 	note?: string;
+	createdBy?: string;
+	updatedBy?: string;
+	createdAt?: number;
 	updatedAt?: number;
 }
 
@@ -69,10 +73,26 @@ export function parseSwarmBoard(raw: unknown): WorkspaceSwarmBoard {
 		const rawStatus = typeof card.status === "string" ? card.status.trim().toLowerCase() : "todo";
 		const status: WorkspaceSwarmCardStatus = rawStatus in STATUS_PRIORITY ? (rawStatus as WorkspaceSwarmCardStatus) : "todo";
 		const agent = cleanSanitized(card.agent);
+		const workerId = cleanSanitized(card.workerId) ?? cleanSanitized(card.agentId);
 		const agentId = cleanSanitized(card.agentId);
 		const note = cleanSanitized(card.note);
+		const createdBy = cleanSanitized(card.createdBy);
+		const updatedBy = cleanSanitized(card.updatedBy);
+		const createdAt = parseTimestamp(card.createdAt);
 		const updatedAt = parseTimestamp(card.updatedAt);
-		cards.push({ id, title, status, ...(agent ? { agent } : {}), ...(agentId ? { agentId } : {}), ...(note ? { note } : {}), ...(updatedAt !== undefined ? { updatedAt } : {}) });
+		cards.push({
+			id,
+			title,
+			status,
+			...(workerId ? { workerId } : {}),
+			...(agent ? { agent } : {}),
+			...(agentId ? { agentId } : {}),
+			...(note ? { note } : {}),
+			...(createdBy ? { createdBy } : {}),
+			...(updatedBy ? { updatedBy } : {}),
+			...(createdAt !== undefined ? { createdAt } : {}),
+			...(updatedAt !== undefined ? { updatedAt } : {}),
+		});
 	}
 
 	cards.sort((a, b) => STATUS_PRIORITY[a.status] - STATUS_PRIORITY[b.status] || (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.id.localeCompare(b.id));
@@ -104,4 +124,24 @@ export function latestSwarmBoardFromEntries(entries: readonly AgentAttachEntry[]
 		}
 	}
 	return undefined;
+}
+
+/**
+ * Reads persisted branch swarm mode (`customType: "swarm"`), matching `delegation/swarm.ts` `active ?? base`.
+ * Returns `undefined` when no persisted `swarm` custom entry exists in `entries`.
+ */
+export function persistedSwarmActiveFromEntries(entries: readonly AgentAttachEntry[]): boolean | undefined {
+	let pin: boolean | undefined;
+	let active: boolean | undefined;
+	let found = false;
+	for (const entry of entries) {
+		const item = asRecord(entry);
+		if (item?.type !== "custom" || item.customType !== "swarm") continue;
+		const data = asRecord(item.data);
+		if (!data) continue;
+		found = true;
+		if (typeof data.base === "boolean") pin = data.base;
+		else if (typeof data.active === "boolean") active = data.active;
+	}
+	return found ? (active ?? pin) === true : undefined;
 }

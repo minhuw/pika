@@ -1,4 +1,4 @@
-import type { AgentContextUsage, AgentTelemetrySnapshot } from "./contract";
+import type { AgentContextUsage, AgentTelemetrySnapshot, OrchestrationStateSnapshot } from "./contract";
 
 export interface StreamingMessageState {
 	messageId: string;
@@ -25,6 +25,7 @@ export interface AgentStreamSnapshot {
 	readonly herderRuns: Readonly<Record<string, Record<string, unknown>>>;
 	readonly councils?: Readonly<Record<string, Record<string, unknown>>>;
 	readonly swarmBoard?: Record<string, unknown>;
+	readonly orchestrationState?: OrchestrationStateSnapshot;
 	readonly processes: readonly Record<string, unknown>[];
 	/** True once `setProcesses` has delivered an authoritative `processes_state` (including empty `[]`). */
 	readonly hasProcesses: boolean;
@@ -82,6 +83,7 @@ interface AgentStreamBucket {
 	herderRuns: Record<string, Record<string, unknown>>;
 	councils?: Record<string, Record<string, unknown>>;
 	swarmBoard?: Record<string, unknown>;
+	orchestrationState?: OrchestrationStateSnapshot;
 	processes: Record<string, unknown>[];
 	hasProcesses: boolean;
 	handoffKeys: Map<string, string>;
@@ -226,6 +228,7 @@ function rebuildSnapshot(bucket: AgentStreamBucket): AgentStreamSnapshot {
 		herderRuns,
 		...(councils !== undefined ? { councils } : {}),
 		...(bucket.swarmBoard !== undefined ? { swarmBoard: bucket.swarmBoard } : {}),
+		...(bucket.orchestrationState !== undefined ? { orchestrationState: bucket.orchestrationState } : {}),
 		processes,
 		hasProcesses: bucket.hasProcesses,
 		handoffKeys,
@@ -445,6 +448,30 @@ export class AgentStreamStore {
 		this.#markDirty(key);
 	}
 
+	applyOrchestrationState(
+		node: string,
+		agentId: string,
+		snapshot: OrchestrationStateSnapshot | undefined,
+		options?: { sync?: boolean },
+	): (() => void) | null {
+		if (this.#disposed) return null;
+		const key = streamKey(node, agentId);
+		const existing = this.#buckets.get(key);
+		if (!existing && snapshot === undefined) return null;
+		const bucket = existing ?? this.#bucket(key, node, agentId);
+		if (deepValueEqual(bucket.orchestrationState, snapshot)) return null;
+		bucket.orchestrationState = snapshot;
+		bucket.metaDirty = true;
+		if (options?.sync) {
+			this.#dirtyKeys.delete(key);
+			this.#cancelScheduledIfClean();
+			rebuildSnapshot(bucket);
+			return () => this.#notify(key);
+		}
+		this.#markDirty(key);
+		return null;
+	}
+
 	setProcesses(node: string, agentId: string, processes: Record<string, unknown>[]): void {
 		if (this.#disposed) return;
 		const key = streamKey(node, agentId);
@@ -584,6 +611,7 @@ export class AgentStreamStore {
 		herderRuns: Record<string, Record<string, unknown>>;
 		councils?: Record<string, Record<string, unknown>>;
 		swarmBoard?: Record<string, unknown>;
+		orchestrationState?: OrchestrationStateSnapshot;
 		processes: Record<string, unknown>[];
 		hasProcesses: boolean;
 	} {
@@ -596,6 +624,7 @@ export class AgentStreamStore {
 			herderRuns: { ...bucket.herderRuns },
 			...(bucket.councils !== undefined ? { councils: { ...bucket.councils } } : {}),
 			...(bucket.swarmBoard !== undefined ? { swarmBoard: bucket.swarmBoard } : {}),
+			...(bucket.orchestrationState !== undefined ? { orchestrationState: bucket.orchestrationState } : {}),
 			processes: [...bucket.processes],
 			hasProcesses: bucket.hasProcesses,
 		};

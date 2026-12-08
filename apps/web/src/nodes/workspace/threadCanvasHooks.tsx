@@ -24,6 +24,7 @@ import {
 	type AgentCommand,
 	type AgentImage,
 	type AgentInfo,
+	type AgentOrchestrationCommand,
 	type AgentRunState,
 	type AgentThinkingLevel,
 } from "../contract";
@@ -32,8 +33,8 @@ import type { NodeFiles } from "../files";
 import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta } from "../optimistic-ledger";
 import { resolveSlashCommands } from "../slash-commands";
 import type { ComposerDockProps, ComposerSubmitPayload, HarnessSlashCommand } from "./ComposerDock";
-import type { DescendantSelection } from "./descendants";
 import type { FloatingHighlightsCardProps } from "./FloatingHighlightsCard";
+import type { OrchestrationSelection } from "./orchestration";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { isServiceTier, type ServiceTier } from "./hud/types";
 import { loadModelPreferences, saveLastSelection, type ModelPreferences } from "./modelPreferences";
@@ -421,7 +422,7 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 	const [scrollPinTrigger, setScrollPinTrigger] = useState(0);
 	const [modelPrefs, setModelPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
 	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(false);
-	const [inspectedDescendant, setInspectedDescendant] = useState<DescendantSelection | null>(null);
+	const [inspectedDescendant, setInspectedDescendant] = useState<OrchestrationSelection | null>(null);
 	const prevAgentIdRef = useRef<string | undefined>(agentId);
 	const localOptSeqRef = useRef(0);
 
@@ -555,14 +556,24 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 			setModelPrefs((cur) => saveLastSelection({ thinking: level }, cur));
 			void runCmd({ type: "set_thinking_level", level });
 		},
-		handleToggleSelfdrive: () => void runCmd({ type: "prompt", message: "/selfdrive" }),
-		handleToggleSwarm: (nextEnabled: boolean) => void runCmd({ type: "prompt", message: nextEnabled ? "/swarm on" : "/swarm off" }),
-		handleClearSwarmSettled: () => void runCmd({ type: "prompt", message: "/swarm board clear" }),
+		handleToggleSelfdrive: (nextEnabled: boolean) => void runCmd({ type: "orchestration", action: "set_selfdrive", enabled: nextEnabled }),
+		handleToggleSwarm: (nextEnabled: boolean) => void runCmd({ type: "orchestration", action: "set_swarm", enabled: nextEnabled }),
+		handleClearSwarmSettled: () => void runCmd({ type: "orchestration", action: "board_clear" }),
+		handleOrchestrationCommand: async (command: AgentOrchestrationCommand) => {
+			if (!agentId) return;
+			await onCommand(agentId, command);
+		},
+		handleSteerWorker: async (workerId: string, message: string) => {
+			if (!agentId) return;
+			await onCommand(agentId, { type: "orchestration", action: "worker_steer", workerId, message });
+		},
 		submitAgentPrompt,
 		effectiveHighlightsOpen: highlightsOpen ?? localHighlightsOpen,
 		handleOpenHighlights: onOpenHighlights ?? (() => setLocalHighlightsOpen(true)),
 		handleCloseHighlights: onCloseHighlights ?? (() => setLocalHighlightsOpen(false)),
-		swarmActive: Boolean(agent?.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm")),
+		swarmActive: thread?.orchestrationState
+			? thread.orchestrationState.swarmActive
+			: Boolean(agent?.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm")),
 		canPrewarm: active && connected && Boolean(agent) && !isSpeculativeAgentId(agent?.agentId) && !agent?.archived && runState === "hibernated" && Boolean(onPrewarm),
 	};
 }

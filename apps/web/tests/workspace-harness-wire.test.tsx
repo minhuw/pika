@@ -207,7 +207,7 @@ describe("Wired AgentThreadView: header, worklog, and unified ComposerDock", () 
 
 		fireEvent.click(q("[data-mode-pill]")!);
 		fireEvent.click(await waitForEl("[data-mode-option='interactive']"));
-		await waitFor(() => expect(commands).toContainEqual({ type: "prompt", message: "/selfdrive" }));
+		await waitFor(() => expect(commands).toContainEqual({ type: "orchestration", action: "set_selfdrive", enabled: false }));
 
 		const contextMeter = q<HTMLButtonElement>("[data-context-usage-meter]")!;
 		expect(contextMeter.textContent).toContain("81%");

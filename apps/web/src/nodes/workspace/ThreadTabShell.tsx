@@ -339,6 +339,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 									onSelectChangedFile={onSelectChangedFile}
 									onSelectDescendant={ctrl.setInspectedDescendant}
 									onStopTask={onStopTask}
+									onOrchestrationCommand={ctrl.handleOrchestrationCommand}
 									mutationMeta={ctrl.effectiveMutationMeta}
 									highlightsHudProps={ctrl.hud.highlightsHudProps}
 									connected={connected}
@@ -420,9 +421,13 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 						selection={ctrl.inspectedDescendant}
 						agentId={agent.agentId}
 						thread={thread}
+						swarmActive={ctrl.swarmActive}
 						connected={connected}
 						onClose={() => ctrl.setInspectedDescendant(null)}
 						onStopTask={onStopTask}
+						onSteerWorker={ctrl.handleSteerWorker}
+						onOrchestrationCommand={ctrl.handleOrchestrationCommand}
+						mutationMeta={ctrl.effectiveMutationMeta}
 					/>
 				)}
 				<DraftFolderPickerModal nodeName={nodeName} home={home} controller={draftController} />

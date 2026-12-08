@@ -104,9 +104,9 @@ export interface WorkspaceTopStripProps {
 	highlights?: {
 		open: boolean;
 		onToggle: () => void;
-		/** Quiet indicator dot surfaced when active subagents, tasks, swarm cards, or processes exist while closed. */
+		/** Quiet blue indicator dot surfaced when active orchestration items or processes exist while closed. */
 		hasActivity?: boolean;
-		/** Amber indicator dot surfaced when attention is needed (e.g. blocked Swarm card) while closed. */
+		/** Amber indicator dot surfaced when attention is needed (blocked Swarm card, worktree conflict, or failed worker/run) while closed. */
 		hasAlert?: boolean;
 	};
 	/** Single `⋯` overflow menu slot on the far right. */

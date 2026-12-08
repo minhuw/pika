@@ -13,8 +13,9 @@ import {
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
 } from "../../components/ui-shadcn/dropdown-menu";
-import { useOptionalTargetAgentStream, type AgentStreamTarget } from "./AgentStreamContext";
-import { summarizeSwarmBoard } from "./swarm-board";
+import type { OrchestrationStateSnapshot } from "../contract";
+import { type AgentStreamTarget, useOptionalTargetAgentStream } from "./AgentStreamContext";
+import { parseOrchestrationView } from "./orchestration";
 
 const RUNTIME_MODE_INFO: Readonly<Record<string, { label: string; description: string }>> = {
 	goal: { label: "Goal", description: "Goal mode is active — autonomous multi-step execution toward the stated objective." },
@@ -25,10 +26,12 @@ const RUNTIME_MODE_INFO: Readonly<Record<string, { label: string; description: s
 const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 function runtimeModeMeta(mode: string): { label: string; description: string } {
-	return RUNTIME_MODE_INFO[mode] ?? {
-		label: mode.length > 0 ? mode[0]!.toUpperCase() + mode.slice(1) : mode,
-		description: `Runtime mode "${mode}" is active in this session.`,
-	};
+	return (
+		RUNTIME_MODE_INFO[mode] ?? {
+			label: mode.length > 0 ? mode[0]!.toUpperCase() + mode.slice(1) : mode,
+			description: `Runtime mode "${mode}" is active in this session.`,
+		}
+	);
 }
 
 export interface ModeStatusPillProps {
@@ -36,6 +39,7 @@ export interface ModeStatusPillProps {
 	selfdrive?: boolean;
 	onToggleSelfdrive?: (nextEnabled: boolean) => void;
 	onToggleSwarm?: (nextEnabled: boolean) => void;
+	orchestrationState?: OrchestrationStateSnapshot;
 	swarmBoard?: Record<string, unknown>;
 	onOpenSwarmBoard?: () => void;
 	streamTarget?: AgentStreamTarget;
@@ -51,6 +55,7 @@ export function ModeStatusPill({
 	selfdrive,
 	onToggleSelfdrive,
 	onToggleSwarm,
+	orchestrationState: propOrchestrationState,
 	swarmBoard: propSwarmBoard,
 	onOpenSwarmBoard,
 	streamTarget,
@@ -61,7 +66,6 @@ export function ModeStatusPill({
 	className,
 }: ModeStatusPillProps) {
 	const stream = useOptionalTargetAgentStream(true, streamTarget);
-	const swarmSummary = useMemo(() => summarizeSwarmBoard(stream?.swarmBoard ?? propSwarmBoard), [propSwarmBoard, stream?.swarmBoard]);
 
 	const normalizedModes = useMemo(() => {
 		const seen = new Set<string>();
@@ -72,44 +76,60 @@ export function ModeStatusPill({
 		return [...seen];
 	}, [sessionModes]);
 
+	const orchView = useMemo(
+		() =>
+			parseOrchestrationView(stream?.orchestrationState ?? propOrchestrationState, {
+				swarmActive: normalizedModes.includes("swarm"),
+				swarmBoard: stream?.swarmBoard ?? propSwarmBoard,
+			}),
+		[normalizedModes, propOrchestrationState, propSwarmBoard, stream?.orchestrationState, stream?.swarmBoard],
+	);
+
 	const isSelfdrive = selfdrive ?? normalizedModes.includes("selfdrive");
-	const isSwarm = normalizedModes.includes("swarm");
-	const showSwarmChip = isSwarm || swarmSummary.total > 0;
+	const isSwarm = orchView.swarmActive;
+	const summary = orchView.summary;
+	const showSwarmChip = isSwarm || summary.totalCards > 0 || summary.conflictWorkers > 0;
 	const otherModes = useMemo(
 		() => normalizedModes.filter((m) => m !== "selfdrive" && m !== "interactive" && m !== "swarm"),
 		[normalizedModes],
 	);
 
 	const modeLabel = isSelfdrive ? "Selfdrive" : "Interactive";
+	const hasSwarmAlert = summary.blockedCards > 0 || summary.conflictWorkers > 0;
 	const swarmBadgeText =
-		swarmSummary.blocked > 0
-			? `${swarmSummary.blocked} blocked`
-			: swarmSummary.doing > 0
-				? `${swarmSummary.doing} doing`
-				: swarmSummary.todo > 0
-					? `${swarmSummary.todo} todo`
-					: swarmSummary.failed > 0
-						? `${swarmSummary.failed} failed`
-						: swarmSummary.done > 0
-							? `${swarmSummary.done} done`
-							: swarmSummary.total > 0
-								? `${swarmSummary.total} settled`
-								: undefined;
+		summary.blockedCards > 0
+			? `${summary.blockedCards} blocked`
+			: summary.conflictWorkers > 0
+				? `${summary.conflictWorkers} conflict`
+				: summary.doingCards > 0
+					? `${summary.doingCards} doing`
+					: summary.todoCards > 0
+						? `${summary.todoCards} todo`
+						: summary.failedCards > 0
+							? `${summary.failedCards} failed`
+							: summary.doneCards > 0
+								? `${summary.doneCards} done`
+								: summary.totalCards > 0
+									? `${summary.totalCards} settled`
+									: undefined;
 
 	const swarmTooltip = useMemo(() => {
-		const parts = (["blocked", "doing", "todo", "settled"] as const)
-			.filter((k) => swarmSummary[k] > 0)
-			.map((k) => `${swarmSummary[k]} ${k}`);
-		const base = isSwarm ? RUNTIME_MODE_INFO.swarm!.description : "Swarm board snapshot from this session.";
+		const parts: string[] = [];
+		if (summary.blockedCards > 0) parts.push(`${summary.blockedCards} blocked`);
+		if (summary.conflictWorkers > 0) parts.push(`${summary.conflictWorkers} conflict`);
+		if (summary.doingCards > 0) parts.push(`${summary.doingCards} doing`);
+		if (summary.todoCards > 0) parts.push(`${summary.todoCards} todo`);
+		if (summary.settledCards > 0) parts.push(`${summary.settledCards} settled`);
+		const base = isSwarm ? RUNTIME_MODE_INFO.swarm!.description : "Swarm orchestration snapshot from this session.";
 		const details = parts.length > 0 ? ` (${parts.join(", ")})` : "";
-		return onOpenSwarmBoard ? `${base}${details} — click to open board` : `${base}${details}`;
-	}, [isSwarm, onOpenSwarmBoard, swarmSummary]);
+		return onOpenSwarmBoard ? `${base}${details} — click to open inspector` : `${base}${details}`;
+	}, [isSwarm, onOpenSwarmBoard, summary]);
 
 	const swarmChipBody = (
 		<>
 			<Layers size={12} {...ICON} className="shrink-0 opacity-80" />
 			<span>Swarm</span>
-			{swarmBadgeText && <span className={cx("tnum", swarmSummary.blocked > 0 ? "font-semibold" : "text-subtle")}>{swarmBadgeText}</span>}
+			{swarmBadgeText && <span className={cx("tnum", hasSwarmAlert ? "font-semibold" : "text-subtle")}>{swarmBadgeText}</span>}
 		</>
 	);
 
@@ -163,7 +183,13 @@ export function ModeStatusPill({
 									<DropdownMenuIcon>{isSwarm ? <Check size={12} {...ICON} className="shrink-0" /> : null}</DropdownMenuIcon>
 									<span className={cx("shrink-0", isSwarm && "font-medium")}>Swarm</span>
 									<DropdownMenuHint className="ml-auto">
-										{swarmSummary.blocked > 0 ? `${swarmSummary.blocked} blocked` : swarmSummary.active > 0 ? `${swarmSummary.active} active` : "Background board"}
+										{summary.blockedCards > 0
+											? `${summary.blockedCards} blocked`
+											: summary.conflictWorkers > 0
+												? `${summary.conflictWorkers} conflict`
+												: summary.activeCards > 0
+													? `${summary.activeCards} active`
+													: "Background board"}
 									</DropdownMenuHint>
 								</DropdownMenuItem>
 							</DropdownMenuGroup>
@@ -186,13 +212,14 @@ export function ModeStatusPill({
 						aria-label={swarmBadgeText ? `Swarm: ${swarmBadgeText}` : "Swarm"}
 						data-runtime-mode="swarm"
 						data-swarm-chip=""
-						data-swarm-blocked={swarmSummary.blocked > 0 ? swarmSummary.blocked : undefined}
+						data-swarm-blocked={summary.blockedCards > 0 ? summary.blockedCards : undefined}
+						data-swarm-conflict={summary.conflictWorkers > 0 ? summary.conflictWorkers : undefined}
 						data-tip={swarmTooltip}
 						className={cx(
 							"inline-flex h-[24px] items-center gap-1 rounded-[6px] px-1.5 text-[11px] font-medium transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
-							swarmSummary.blocked > 0
+							hasSwarmAlert
 								? "bg-yellow-soft text-yellow hover:opacity-85"
-								: swarmSummary.doing > 0
+								: summary.doingCards > 0
 									? "bg-[var(--ws-subtle,var(--color-soft))] text-ink hover:bg-[var(--ws-hover,var(--color-hover))]"
 									: "bg-[var(--ws-subtle,var(--color-soft))] text-muted hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
 						)}
@@ -205,11 +232,12 @@ export function ModeStatusPill({
 						aria-label={swarmBadgeText ? `Swarm: ${swarmBadgeText}` : `Swarm: ${RUNTIME_MODE_INFO.swarm!.description}`}
 						data-runtime-mode="swarm"
 						data-swarm-chip=""
-						data-swarm-blocked={swarmSummary.blocked > 0 ? swarmSummary.blocked : undefined}
+						data-swarm-blocked={summary.blockedCards > 0 ? summary.blockedCards : undefined}
+						data-swarm-conflict={summary.conflictWorkers > 0 ? summary.conflictWorkers : undefined}
 						data-tip={swarmTooltip}
 						className={cx(
 							"inline-flex h-[22px] items-center gap-1 rounded-[5px] px-1.5 text-[11px] font-medium select-none",
-							swarmSummary.blocked > 0 ? "bg-yellow-soft text-yellow" : "bg-[var(--ws-subtle,var(--color-soft))] text-muted",
+							hasSwarmAlert ? "bg-yellow-soft text-yellow" : "bg-[var(--ws-subtle,var(--color-soft))] text-muted",
 						)}
 					>
 						{swarmChipBody}

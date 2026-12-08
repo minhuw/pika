@@ -394,7 +394,7 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 });
 
 describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pass-through", () => {
-	it("renders Chatrooms section above Subagents and Changes with unread badge, last sender/preview, and click handler", () => {
+	it("renders Orchestration, Chatrooms, and Changes sections with unread badge, last sender/preview, and click handler", () => {
 		const onSelectChatroom = vi.fn();
 		const { container } = render(
 			<FloatingHighlightsCard
@@ -406,7 +406,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		);
 		const card = q(container, "[data-floating-highlights]");
 		const h3s = [...card.querySelectorAll("h3")];
-		expect(h3s.map((h) => h.textContent)).toEqual(["Chatrooms", "Subagents", "Changes"]);
+		expect(h3s.map((h) => h.textContent)).toEqual(["Orchestration", "Chatrooms", "Changes"]);
 		for (const heading of h3s) expect(heading.className).not.toContain("uppercase");
 		expect(card.textContent).not.toContain("·");
 

@@ -24,13 +24,12 @@ import type { EditorSnapshot } from "../../nodes/editor";
 import type { Renderer } from "../../nodes/renderer";
 import { InboxBadge } from "../../nodes/workspace/AgentRail";
 import { AgentOverflowMenu } from "../../nodes/workspace/AgentThreadView";
-import { parseCouncils, parseHerderRuns, parseSubagentTree } from "../../nodes/workspace/descendants";
 import type { inboxBadge } from "../../nodes/workspace/inbox";
 import type { MajorMode, ShellDomain } from "../../nodes/workspace/majorMode";
 import type { WorkspaceTab } from "../../nodes/workspace/model";
+import { parseOrchestrationView } from "../../nodes/workspace/orchestration";
 import { BrowserTopActions, BrowserTopLeft, CodeTopTabs, DesktopTopActions, DesktopTopLeft } from "../../nodes/workspace/StudioBars";
 import { AgentStatusBadge, markLabel, type PaneMark, paneMark, StatusGlyph } from "../../nodes/workspace/status";
-import { summarizeSwarmBoard } from "../../nodes/workspace/swarm-board";
 import type { useAgentWorkspaceActions } from "./useAgentWorkspaceActions";
 import type { NotificationPermissionState } from "./useNodeWorkspaceHooks";
 import type { useSurfaceModes } from "./useSurfaceModes";
@@ -364,20 +363,19 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 				: {})}
 			{...(domain === "agents" && layout.majorMode === "agent" && activeAgentInfo
 				? (() => {
-						const swarmSummary = summarizeSwarmBoard(activeAgentThread?.swarmBoard);
+						const orchView = parseOrchestrationView(activeAgentThread?.orchestrationState, {
+							swarmActive: Boolean(activeAgentInfo.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm")),
+							swarmBoard: activeAgentThread?.swarmBoard,
+							subagentsTelemetry: activeAgentThread?.subagentsTelemetry,
+							herderRuns: activeAgentThread?.herderRuns,
+							councils: activeAgentThread?.councils,
+						});
 						return {
 							highlights: {
 								open: layout.highlightsOpen,
 								onToggle: () => shell.setLayout({ highlightsOpen: !layout.highlightsOpen }),
-								hasAlert: swarmSummary.blocked > 0,
-								hasActivity: Boolean(
-									swarmSummary.active > 0 ||
-										(activeAgentThread?.processes?.length ?? 0) > 0 ||
-										parseSubagentTree(activeAgentThread?.subagentsTelemetry).nodes.some((node) => node.running) ||
-										(parseSubagentTree(activeAgentThread?.subagentsTelemetry).summaryCount ?? 0) > 0 ||
-										parseHerderRuns(activeAgentThread?.herderRuns).some((run) => run.running) ||
-										parseCouncils(activeAgentThread?.councils).some((council) => council.running),
-								),
+								hasAlert: orchView.summary.hasAlert,
+								hasActivity: orchView.summary.hasActivity || (activeAgentThread?.processes?.length ?? 0) > 0,
 							},
 						};
 					})()

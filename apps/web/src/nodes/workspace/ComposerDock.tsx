@@ -26,7 +26,7 @@ import {
 } from "../../components/ui-shadcn/dropdown-menu";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
 import { classifyImageContent } from "../../lib/safe-image";
-import { LIMITS, sanitize, type AgentImage, type AgentKind, type AgentThinkingLevel } from "../contract";
+import { LIMITS, sanitize, type AgentImage, type AgentKind, type AgentThinkingLevel, type OrchestrationStateSnapshot } from "../contract";
 import { rankPaths } from "../fuzzy";
 import type { AgentMutationMeta } from "../optimistic-ledger";
 import { resolveSlashCommands } from "../slash-commands";
@@ -332,6 +332,7 @@ export interface ComposerDockProps {
 	selfdrive?: boolean;
 	onToggleSelfdrive?: (nextEnabled: boolean) => void;
 	onToggleSwarm?: (nextEnabled: boolean) => void;
+	orchestrationState?: OrchestrationStateSnapshot;
 	swarmBoard?: Record<string, unknown>;
 	onOpenSwarmBoard?: () => void;
 	contextUsage?: HarnessContextUsage;
@@ -388,6 +389,7 @@ export function ComposerDock({
 	selfdrive,
 	onToggleSelfdrive,
 	onToggleSwarm,
+	orchestrationState,
 	swarmBoard,
 	onOpenSwarmBoard,
 	contextUsage,
@@ -1262,6 +1264,7 @@ export function ComposerDock({
 							selfdrive={selfdrive}
 							onToggleSelfdrive={onToggleSelfdrive}
 							onToggleSwarm={onToggleSwarm}
+							orchestrationState={orchestrationState}
 							swarmBoard={swarmBoard}
 							onOpenSwarmBoard={onOpenSwarmBoard}
 							syncing={showSelfdriveHairline}
