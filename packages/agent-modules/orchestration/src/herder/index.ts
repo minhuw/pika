@@ -12,7 +12,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { isOrchestrationWorkerActive, type OrchestrationHerderStopScope } from "../../../orchestration-contract.ts";
-import { hasActiveStandingGrants, setSessionMode } from "../../../runtime-registry.ts";
+import { hasActiveProposeOnlyPolicies, setSessionMode } from "../../../runtime-registry.ts";
 import type { OrchestrationKernel } from "../kernel.ts";
 import { loadRoles } from "../roles.ts";
 import { HERDER_LAUNCH_MESSAGE_TYPE, HERDER_RUN_EVENT, type OrchestrationHerderRun, type OrchestrationHerderStep } from "../types.ts";
@@ -113,15 +113,15 @@ import {
 	planTasks,
 	type RunEntry,
 	recommendedSet,
+	PROPOSE_ONLY_DELIVER_BLOCKED_MESSAGE,
+	PROPOSE_ONLY_NOTE,
+	type ProposeOnlyPolicy,
+	proposeOnlyPolicyFor,
 	renderChecklist,
 	reviewGoal,
 	runDetails,
-	STANDING_DELIVER_BLOCKED_MESSAGE,
-	STANDING_NOTE,
-	type StandingApproval,
 	severalRunsText,
-	sinceGrant,
-	standingGrant,
+	sincePolicy,
 	statusPart,
 	taskCounts,
 	toggle,
@@ -170,6 +170,9 @@ export {
 	parsePlanTasks,
 	pickFindings,
 	readLock,
+	PROPOSE_ONLY_DELIVER_BLOCKED_MESSAGE,
+	PROPOSE_ONLY_NOTE,
+	proposeOnlyPolicyFor,
 	recommendedSet,
 	refPrefix,
 	renderChecklist,
@@ -179,10 +182,7 @@ export {
 	runChecksInWorktree,
 	runHerderDag,
 	runPaths,
-	STANDING_DELIVER_BLOCKED_MESSAGE,
-	STANDING_NOTE,
-	sinceGrant,
-	standingGrant,
+	sincePolicy,
 	stepFingerprint,
 	stepId,
 	stepKey,
@@ -247,9 +247,9 @@ const runFilesBlock = (run: RunStore) =>
 
 const artifactBlock = (title: string, path: string) => `## ${title} (${path})\n\n${readTextOrEmpty(path).trim() || "(empty)"}`;
 
-function buildStartPrompt(run: RunStore, goal: string, skill: string, asked = false, standing = false): string {
-	const clarify = standing
-		? "Ask the user nothing: they are away. Settle open points from the code and write the assumptions you made into goal.md (Constraints or Out of scope)."
+function buildStartPrompt(run: RunStore, goal: string, skill: string, asked = false, proposeOnly = false): string {
+	const clarify = proposeOnly
+		? "Ask the user nothing: propose-only policy is active. Settle open points from the code and write the assumptions you made into goal.md (Constraints or Out of scope)."
 		: asked
 			? "Ask the user only what is still open, each with a recommended answer: the conversation or audit that led to this start usually answered the clarifying questions."
 			: `Then ask the user at most ${MAX_CLARIFYING_QUESTIONS} clarifying questions, only ones whose answers change the work, each with a recommended answer. Skip questions the code answers.`;
@@ -257,26 +257,26 @@ function buildStartPrompt(run: RunStore, goal: string, skill: string, asked = fa
 		`/herder: run ${run.runId} started for this goal:`,
 		goal,
 		runFilesBlock(run),
-		...(standing ? [STANDING_NOTE] : []),
+		...(proposeOnly ? [PROPOSE_ONLY_NOTE] : []),
 		[
 			"Next:",
 			`1. Read the relevant code. ${clarify}`,
 			"2. Complete goal.md (a draft skeleton is there): acceptance criteria mapped to checks, constraints, out of scope.",
-			standing
-				? '3. Call herder { action: "plan" } (or pass goalMarkdown). The standing authorization approves the goal without asking; if validation fails, fix goal.md and call it again.'
+			proposeOnly
+				? '3. Call herder { action: "plan" } (or pass goalMarkdown). The propose-only policy approves the goal without asking; if validation fails, fix goal.md and call it again.'
 				: '3. Call herder { action: "plan" } (or pass goalMarkdown). The user confirms the goal; if validation fails, fix goal.md and call it again.',
 		].join("\n"),
 		...(skill ? [`Herder instructions:\n\n${skill}`] : []),
 	].join("\n\n");
 }
 
-function buildResumePrompt(run: RunStore, state: RunState, tasks: readonly PlanTask[], skill: string, standing = false): string {
+function buildResumePrompt(run: RunStore, state: RunState, tasks: readonly PlanTask[], skill: string, proposeOnly = false): string {
 	const latest = [...state.launches.values()].at(-1);
 	const next: string[] = [];
 	if (!state.goal) {
 		next.push(
-			standing
-				? 'The goal is not approved yet: ask the user nothing (they are away), complete goal.md with the assumptions you made, and call herder { action: "plan" }.'
+			proposeOnly
+				? 'The goal is not approved yet: ask the user nothing (propose-only policy is active), complete goal.md with the assumptions you made, and call herder { action: "plan" }.'
 				: 'The goal is not approved yet: finish clarifying, complete goal.md, and call herder { action: "plan" }.',
 		);
 	} else if (latest && latest.settled?.status !== "completed") {
@@ -285,8 +285,8 @@ function buildResumePrompt(run: RunStore, state: RunState, tasks: readonly PlanT
 		);
 	} else {
 		next.push(
-			standing
-				? 'Continue from the progress below: plan the remaining tasks, launch steps with herder { action: "launch", steps: [...], verify: true }; leave the verified run parked for the user (never call herder { action: "deliver" }).'
+			proposeOnly
+				? 'Continue from the progress below: plan the remaining tasks, launch steps with herder { action: "launch", steps: [...], verify: true }; leave the verified run parked for user review (never call herder { action: "deliver" }).'
 				: 'Continue from the progress below: plan the remaining tasks, launch steps with herder { action: "launch", steps: [...], verify: true }, and deliver with herder { action: "deliver" }.',
 		);
 	}
@@ -295,7 +295,7 @@ function buildResumePrompt(run: RunStore, state: RunState, tasks: readonly PlanT
 	return [
 		`/herder resume: continue Herder run ${run.runId}${state.title ? `: ${state.title}` : ""}.`,
 		runFilesBlock(run),
-		...(standing ? [STANDING_NOTE] : []),
+		...(proposeOnly ? [PROPOSE_ONLY_NOTE] : []),
 		next.join("\n"),
 		artifactBlock("goal.md", run.paths.goal),
 		artifactBlock("plan.md", run.paths.plan),
@@ -310,7 +310,7 @@ const AUDIT_PLAYBOOKS: Record<AuditKind, string> = {
 	simplify: "simplification-playbook.md",
 };
 
-function buildAuditPrompt(kind: AuditKind, invocation: AuditInvocation, repo: string, standing = false): string {
+function buildAuditPrompt(kind: AuditKind, invocation: AuditInvocation, repo: string, proposeOnly = false): string {
 	const dir = auditSkillDir(kind);
 	const { effort, focus, lang, auto } = invocation;
 	const language =
@@ -318,8 +318,8 @@ function buildAuditPrompt(kind: AuditKind, invocation: AuditInvocation, repo: st
 			? "the user's conversation language (English by default)"
 			: lang
 				? `${lang} for the findings table, explanations, recommendation, and selection discussion`
-				: standing
-					? "--lang was given without a language and the user is away: use the user's conversation language (English by default)"
+				: proposeOnly
+					? "--lang was given without a language and propose-only policy is active: use the user's conversation language (English by default)"
 					: "--lang was given without a language: ask the user which language before auditing";
 	const skill = readSkillText(join(dir, "SKILL.md"));
 	return [
@@ -333,7 +333,7 @@ function buildAuditPrompt(kind: AuditKind, invocation: AuditInvocation, repo: st
 			`- auto: ${auto ? 'yes: take the recommended findings and every finding they depend on, transitively, without calling herder { action: "findings" }' : 'no: the user picks findings with herder { action: "findings", title, findings }'}`,
 			`Skill directory: ${dir} (read references/${AUDIT_PLAYBOOKS[kind]} there before auditing)`,
 		].join("\n"),
-		...(standing ? [STANDING_NOTE] : []),
+		...(proposeOnly ? [PROPOSE_ONLY_NOTE] : []),
 		...(skill ? [`herder-${kind} instructions:\n\n${skill}`] : []),
 	].join("\n\n");
 }
@@ -708,7 +708,7 @@ function buildFollowUpMessage(outcome: HerderDagOutcome, run: RunStore): string 
 	const next =
 		outcome.status === "completed"
 			? outcome.verification
-				? 'Check the verification verdict above; if met, deliver with herder { action: "deliver" } (or leave parked under self-driving mode).'
+				? 'Check the verification verdict above; if met, deliver with herder { action: "deliver" } (or leave parked under propose-only policy).'
 				: 'Check the step results above, then verify with herder { action: "launch", verify: true } or launch follow-up steps.'
 			: `To retry, relaunch with herder { action: "launch", steps: [...], resume: ${outcome.launch} }; finished steps and integrations are reused.`;
 	const refNote = outcome.resultRef ? `\nFull result: ${join(run.paths.dir, outcome.resultRef)}` : "";
@@ -836,10 +836,10 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		return s.vcs.vcs;
 	}
 
-	function standingOf(s: HerderSession): StandingApproval | undefined {
-		if (!hasActiveStandingGrants()) return undefined;
+	function proposeOnlyOf(s: HerderSession): ProposeOnlyPolicy | undefined {
+		if (!hasActiveProposeOnlyPolicies()) return undefined;
 		try {
-			return standingGrant(vcsOf(s).commonDir());
+			return proposeOnlyPolicyFor(vcsOf(s).commonDir());
 		} catch {
 			return undefined;
 		}
@@ -1136,7 +1136,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 			} catch (error) {
 				throw unreadableRunError(s.held.runId, error);
 			}
-			if (!isFinished(state) && !isParked(state) && !(standingOf(s) !== undefined && isBlocked(state))) {
+			if (!isFinished(state) && !isParked(state) && !(proposeOnlyOf(s) !== undefined && isBlocked(state))) {
 				throw new Error(
 					`Herder run ${s.held.runId} is unfinished in this session. Continue it with /herder resume ${s.held.runId}, abandon it with /herder abort ${s.held.runId}, or start another run in a separate session.`,
 				);
@@ -1170,7 +1170,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 			throw error;
 		}
 		const skill = readSkillText();
-		const prompt = buildStartPrompt(run, goal, skill, fromTool, standingOf(s) !== undefined);
+		const prompt = buildStartPrompt(run, goal, skill, fromTool, proposeOnlyOf(s) !== undefined);
 		return { runId: run.runId, prompt, run };
 	}
 
@@ -1525,8 +1525,8 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 	) {
 		const state = held.run.state();
 		if (isFinished(state)) throw new Error(`Herder run ${held.runId} is ${state.status}.`);
-		const grant = standingGrant(held.vcs.commonDir());
-		if (!grant && !ctx.hasUI) {
+		const policy = proposeOnlyPolicyFor(held.vcs.commonDir());
+		if (!policy && !ctx.hasUI) {
 			throw new Error("plan goal approval needs an interactive session (TUI or RPC) so the user can confirm the goal.");
 		}
 		const source = readFileSync(held.run.paths.goal, "utf8");
@@ -1556,15 +1556,15 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 			return reply(text, details);
 		};
 
-		if (grant) {
+		if (policy) {
 			const blocked = goal.checks.flatMap((spec) => {
-				const reason = blockedCheckCommand(spec.command, held.run.paths.worktrees, grant);
+				const reason = blockedCheckCommand(spec.command, held.run.paths.worktrees, policy);
 				return reason ? [{ id: spec.id, command: spec.command, reason }] : [];
 			});
 			if (blocked.length) {
 				return reply(
-					`Standing approval refused: goal.md contains check command(s) disallowed by self-driving mode:\n${blocked.map((b) => `- check ${b.id}: ${b.reason}`).join("\n")}\nRevise ## Checks in goal.md and call herder { action: "plan" } again.`,
-					{ approved: false, blocked: true, grant: grant.id, blockedChecks: blocked },
+					`Propose-only approval refused: goal.md contains check command(s) disallowed by propose-only policy:\n${blocked.map((b) => `- check ${b.id}: ${b.reason}`).join("\n")}\nRevise ## Checks in goal.md and call herder { action: "plan" } again.`,
+					{ approved: false, blocked: true, policy: policy.id, blockedChecks: blocked },
 				);
 			}
 			return finalizeApproval(
@@ -1572,12 +1572,12 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 					t: "goal.approved",
 					sha256,
 					checks: goal.checks,
-					approvedBy: "standing",
-					authorization: grant.text,
-					grant: grant.id,
+					approvedBy: "propose-only",
+					authorization: policy.text,
+					policy: policy.id,
 				},
-				`Goal approved under the user's standing authorization (self-driving mode), without asking (${goal.criteria.length} criteria, ${goal.checks.length} checks). Delivery still waits for the user: never call herder { action: "deliver" }; once verified, leave the run parked. Next: write plan.md (${held.run.paths.plan}) with task lines, then launch.`,
-				{ approved: true, sha256, checks: goal.checks, approvedBy: "standing", grant: grant.id },
+				`Goal approved under propose-only policy, without asking (${goal.criteria.length} criteria, ${goal.checks.length} checks). Delivery still waits for the user: never call herder { action: "deliver" }; once verified, leave the run parked for user review. Next: write plan.md (${held.run.paths.plan}) with task lines, then launch.`,
+				{ approved: true, sha256, checks: goal.checks, approvedBy: "propose-only", policy: policy.id },
 			);
 		}
 
@@ -1610,15 +1610,17 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		);
 	}
 
-	const standingMayAbort = (held: HeldRun, state: RunState, grant: StandingApproval): boolean =>
-		state.goal?.event.approvedBy === "standing" || sinceGrant(grant, held.run.journal.read().find((e) => e.t === "run.started")?.at);
+	const proposeOnlyMayAbort = (held: HeldRun, state: RunState, policy: ProposeOnlyPolicy): boolean =>
+		state.goal?.event.approvedBy === "propose-only" ||
+		state.goal?.event.approvedBy === "standing" ||
+		sincePolicy(policy, held.run.journal.read().find((e) => e.t === "run.started")?.at);
 
 	// -----------------------------------------------------------------------
 	// Lifecycle Hooks & Auto-Activation
 
 	const onSessionBind = (_event: unknown, ctx: ExtensionContext) => {
 		ensureSession(ctx);
-		if (hasActiveStandingGrants() || hasHerderBranchState(ctx.sessionManager?.getBranch?.())) {
+		if (hasActiveProposeOnlyPolicies() || hasHerderBranchState(ctx.sessionManager?.getBranch?.())) {
 			activateHerderTool();
 		}
 	};
@@ -1637,7 +1639,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 				activateHerderTool();
 				return undefined;
 			}
-			if (hasActiveStandingGrants() || (typeof event.message.content === "string" && HERDER_MENTION_RE.test(event.message.content))) {
+			if (hasActiveProposeOnlyPolicies() || (typeof event.message.content === "string" && HERDER_MENTION_RE.test(event.message.content))) {
 				activateHerderTool();
 				return maybeSkillLocations(ctx.sessionManager?.getBranch?.());
 			}
@@ -1688,7 +1690,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		defaultActive: false,
 		executionMode: "sequential",
 		description:
-			"Durable, verified coding run engine on WorkerRuntime. Actions: start (create a run at HEAD), plan (write goal.md/plan.md, record decisions, validate & approve goal), launch (run topological DAG steps + serial integration + optional verification, run checksOnly, or stop background launch), status (inspect run progress), deliver (atomically deliver verified run after confirmation; blocked in selfdrive), abort (stop and abandon run), findings (interactive audit findings picker).",
+			"Durable, verified coding run engine on WorkerRuntime. Actions: start (create a run at HEAD), plan (write goal.md/plan.md, record decisions, validate & approve goal), launch (run topological DAG steps + serial integration + optional verification, run checksOnly, or stop background launch), status (inspect run progress), deliver (atomically deliver verified run after confirmation; blocked under propose-only policy), abort (stop and abandon run), findings (interactive audit findings picker).",
 		promptSnippet: "Run durable, verified Herder coding runs (start, plan, launch DAG steps, status, deliver, abort, findings)",
 		parameters: HerderToolParameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -1889,8 +1891,8 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 				}
 
 				case "deliver": {
-					const grant = standingOf(s);
-					if (grant) throw new Error(STANDING_DELIVER_BLOCKED_MESSAGE);
+					const policy = proposeOnlyOf(s);
+					if (policy) throw new Error(PROPOSE_ONLY_DELIVER_BLOCKED_MESSAGE);
 					if (!ctx.hasUI) throw new Error("herder deliver needs an interactive session (TUI or RPC) so the user can confirm delivery.");
 					const held = selectHeld(s, params.runId);
 					const outcome = await executeDeliver(
@@ -1906,21 +1908,21 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 					const held = selectHeld(s, params.runId);
 					const state = held.run.state();
 					if (isFinished(state)) throw new Error(`Herder run ${held.runId} is ${state.status}.`);
-					const grant = standingGrant(held.vcs.commonDir());
-					if (grant) {
-						if (!standingMayAbort(held, state, grant)) {
+					const policy = proposeOnlyPolicyFor(held.vcs.commonDir());
+					if (policy) {
+						if (!proposeOnlyMayAbort(held, state, policy)) {
 							throw new Error(
-								`Herder run ${held.runId} predates the user's standing authorization (self-driving mode) and its goal was not approved under it, so abandoning it needs the user, who is away: leave the run as it is; they can abort it with /herder abort ${held.runId}.`,
+								`Herder run ${held.runId} predates the active propose-only policy and its goal was not approved under it, so abandoning it needs user confirmation: leave the run as it is; the user can abort it with /herder abort ${held.runId}.`,
 							);
 						}
 						const { runId, warning } = await executeAbort(
 							s,
 							held.runId,
-							`aborted under the user's standing authorization (grant ${grant.id})`,
+							`aborted under propose-only policy (${policy.id})`,
 						);
 						return reply(
-							`Abandoned Herder run ${runId} under the user's standing authorization (self-driving mode), without asking.${warning ? ` Warning: ${warning}` : ""}`,
-							{ runId, aborted: true, grant: grant.id, ...(warning ? { warning } : {}) },
+							`Abandoned Herder run ${runId} under propose-only policy, without asking.${warning ? ` Warning: ${warning}` : ""}`,
+							{ runId, aborted: true, policy: policy.id, ...(warning ? { warning } : {}) },
 						);
 					}
 					if (!ctx.hasUI) {
@@ -1972,7 +1974,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 					const findings = params.findings as Finding[] | undefined;
 					if (!title) throw new Error("herder findings requires a non-empty title.");
 					if (!findings || findings.length === 0) throw new Error("herder findings requires at least one finding.");
-					const details = await pickFindings(ctx, title, findings, { signal, standing: standingOf(s) });
+					const details = await pickFindings(ctx, title, findings, { signal, proposeOnly: proposeOnlyOf(s) });
 					return pickResult(findings.length, details);
 				}
 			}
@@ -2002,7 +2004,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		const held = holdRun(s, id, run);
 		const tasks = planTasks(held.run);
 		held.run.renderProgress(tasks);
-		sendPromptMessage(buildResumePrompt(held.run, held.run.state(), tasks, readSkillText(), standingOf(s) !== undefined), {
+		sendPromptMessage(buildResumePrompt(held.run, held.run.state(), tasks, readSkillText(), proposeOnlyOf(s) !== undefined), {
 			runId: id,
 			action: "resume",
 		});
@@ -2118,7 +2120,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 					const s = ensureSession(ctx);
 					assertStartable(s);
 					const invocation = parseAudit(args);
-					sendPromptMessage(buildAuditPrompt(kind, invocation, vcsOf(s).topLevel(), standingOf(s) !== undefined), {
+					sendPromptMessage(buildAuditPrompt(kind, invocation, vcsOf(s).topLevel(), proposeOnlyOf(s) !== undefined), {
 						action: kind,
 						invocation,
 						skillDir: auditSkillDir(kind),

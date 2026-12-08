@@ -11,7 +11,7 @@
 		"./runtime-registry": "./runtime-registry.ts"
 	},
 	"scripts": {
-		"test": "vitest run magpie-provider goal/tests molt language spokesman selfdrive pika scratch agent-browser agents-md fff processes session-name agent-desktop commit continue-session recap quality writer && pnpm run test:orchestration",
+		"test": "vitest run magpie-provider goal/tests molt language spokesman bot pika scratch agent-browser agents-md fff processes session-name agent-desktop commit continue-session recap quality writer && pnpm run test:orchestration",
 		"test:agent-browser": "vitest run agent-browser",
 		"test:agent-desktop": "vitest run agent-desktop",
 		"test:agents-md": "vitest run agents-md",
@@ -29,7 +29,7 @@
 		"test:goal": "vitest run goal/tests",
 		"test:molt": "vitest run molt",
 		"test:language": "vitest run language",
-		"test:selfdrive": "vitest run selfdrive",
+		"test:bot": "vitest run bot",
 		"test:spokesman": "vitest run spokesman",
 		"test:session-name": "vitest run session-name",
 		"test:pika": "vitest run pika/",

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { checkStandingApprovalCommands, hasActiveStandingGrants } from "../../../runtime-registry.ts";
+import { checkProposeOnlyCommands, hasActiveProposeOnlyPolicies } from "../../../runtime-registry.ts";
 import type { Vcs } from "../vcs.ts";
 import { worktreePath } from "../worktree.ts";
 import { CHECK_ERROR_LINES, CHECK_TAIL_LINES, type CheckPurpose, type CheckResult, type CheckSpec, type OutputStore } from "./config.ts";
@@ -106,7 +106,7 @@ export async function runCheck(spec: CheckSpec, options: CheckRunOptions): Promi
 	const output = new OutputCapture(options.outputLimits ?? CHECK_OUTPUT_LIMITS);
 	let outcome: Outcome = { exitCode: null, timedOut: false, aborted: false };
 
-	const blocked = hasActiveStandingGrants() ? checkStandingApprovalCommands(spec.command, options.cwd) : undefined;
+	const blocked = hasActiveProposeOnlyPolicies() ? checkProposeOnlyCommands(spec.command, options.cwd) : undefined;
 	if (blocked) {
 		output.push(Buffer.from(`${blocked}\n`));
 		outcome = { exitCode: 126, timedOut: false, aborted: false };

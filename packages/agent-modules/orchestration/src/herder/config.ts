@@ -190,8 +190,10 @@ export interface GoalApprovedEvent extends EventBase {
 	t: "goal.approved";
 	sha256: string;
 	checks: CheckSpec[];
-	approvedBy: "user" | "standing";
+	approvedBy: "user" | "propose-only" | "standing";
 	authorization?: string;
+	policy?: string;
+	/** @deprecated Legacy alias for `policy`. */
 	grant?: string;
 }
 

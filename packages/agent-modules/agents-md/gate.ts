@@ -1,15 +1,15 @@
 // agents-md's review gate: a built-in `edit` or `write` of an agent context file (AGENTS.md, CLAUDE.md, ...) in a
 // top-level interactive session waits until the user has seen its diff and the lint findings it adds, and applies only
-// on their Apply. Children (subagents, Herder steps, dreams) and sessions without a UI pass; while the user is away
-// (a selfdrive standing approval or active selfdrive session exists) the change is refused so it waits for their
-// review. `bash` is not gated.
+// on their Apply. Children (subagents, Herder steps, dreams) and sessions without a UI pass; when a propose-only
+// policy or propose-only session mode is active, the change is refused so it waits for user review in a report or
+// proposal. `bash` is not gated.
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import {
-	hasActiveStandingGrants,
+	hasActiveProposeOnlyPolicies,
 	hasAnySessionMode,
 	RUNTIME_REGISTRY_KEYS,
 } from "../runtime-registry.ts";
@@ -17,9 +17,9 @@ import { CONTEXT_FILE_NAMES, formatFinding, lintContextFile, newFindings, reposi
 import { CHOICES, DEFAULT_CONTEXT, diffPatch, hasStructuredUiBridge, hunkHeader, MAX_FINDINGS, NO_NEWLINE_MARKER, promptReviewDialog, REVIEW_CHOICES, reviewAction } from "./review-ui.ts";
 
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
-/** selfdrive publishes its grants here while the user is away; read it via runtime-registry. */
-export const STANDING_APPROVAL_KEY = RUNTIME_REGISTRY_KEYS.standingApproval;
-/** selfdrive publishes its active session mode here while the user is away; read it via runtime-registry. */
+/** Propose-only policies are published here; read via runtime-registry. */
+export const PROPOSE_ONLY_KEY = RUNTIME_REGISTRY_KEYS.proposeOnly;
+/** Active session modes (including `"propose-only"`) are published here; read via runtime-registry. */
 export const SESSION_MODES_KEY = RUNTIME_REGISTRY_KEYS.sessionModes;
 
 export { CHOICES };
@@ -33,7 +33,7 @@ export const reasons = {
 		return `The user rejected this change to ${path}${trimmed ? `: ${trimmed}` : ""}. Do not retry it unchanged.`;
 	},
 	away: (path: string) =>
-		`The user is away (self-driving mode), and changes to ${path} wait for their review. Do not make this change now; describe it in your report instead.`,
+		`Propose-only mode is active, and changes to ${path} wait for user review. Do not make this change now; describe it in your report or proposal instead.`,
 	inexact: (path: string, index: number) =>
 		`edits[${index}].oldText matches ${path} only after ignoring trailing whitespace or Unicode quotes, dashes, or spaces, and the user reviews the exact result of every change to it. Read the file and retry with its exact text.`,
 };
@@ -50,12 +50,12 @@ export function isChildSession(ctx: Pick<ExtensionContext, "mode" | "sessionMana
 	return entries.some((entry) => entry.type === "custom" && entry.customType === SESSION_LINK_TYPE);
 }
 
-/** Whether the user is away: some session of this process holds a selfdrive standing approval or active selfdrive mode. */
+/** Whether direct context-file edits should be deferred: some session holds a propose-only policy or propose-only mode. */
 export function userAway(): boolean {
-	return hasActiveStandingGrants() || hasAnySessionMode("selfdrive");
+	return hasActiveProposeOnlyPolicies() || hasAnySessionMode("propose-only");
 }
 
-// ---- Paths (as selfdrive's guard resolves them; extensions do not import each other) ----
+// ---- Paths (extensions do not import each other) ----
 
 /** The deepest existing ancestor's real path followed by the missing rest, following a dangling symlink. */
 function canonical(path: string, seen = new Set<string>()): string {
@@ -262,7 +262,7 @@ function propose(tool: "edit" | "write", input: Record<string, unknown>, file: s
 /** The gate's verdict on one tool call: undefined lets it run. */
 export async function reviewToolCall(toolName: string, input: unknown, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined> {
 	if (toolName !== "edit" && toolName !== "write") return undefined;
-	if (!ctx.hasUI || isChildSession(ctx)) return undefined;
+	if (isChildSession(ctx)) return undefined;
 	const args = (input ?? {}) as Record<string, unknown>;
 	const raw = typeof args.path === "string" ? args.path : undefined;
 	const normalized = raw?.trim() ? normalizeToolPath(raw, ctx.cwd) : undefined;
@@ -273,6 +273,7 @@ export async function reviewToolCall(toolName: string, input: unknown, ctx: Exte
 	const root = rootFor(file);
 	const path = displayPath(root, file);
 	if (userAway()) return { block: true, reason: reasons.away(path) };
+	if (!ctx.hasUI) return undefined;
 
 	const proposal = propose(toolName, args, file, path);
 	if (proposal.kind === "allow") return undefined;

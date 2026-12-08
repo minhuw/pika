@@ -4,6 +4,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import {
+	AGENT_BOT_MODULES,
+	AGENT_BOT_READ_ONLY_MODULES,
 	AGENT_CONVERSATION_MODULES,
 	AGENT_OPTIONAL_MODULES,
 	AGENT_PROMPTS,
@@ -11,6 +13,7 @@ import {
 	AGENT_SKILL_DIRS,
 	AGENT_SKILLS,
 	type OptionalAgentModule,
+	resolveBotManifest,
 	resolveConversationManifest,
 	resolveRuntimeManifest,
 } from "../packages/agent-modules/manifest.ts";
@@ -458,8 +461,10 @@ function diffCommandParity(actualCommands: Iterable<string>, documentedCommands:
 
 describe("agent-modules manifest contracts", () => {
 	it("points every manifest.ts entry at an existing path and keeps expected counts", () => {
-		expect(AGENT_RUNTIME_MODULES).toHaveLength(15);
+		expect(AGENT_RUNTIME_MODULES).toHaveLength(14);
 		expect(AGENT_CONVERSATION_MODULES).toHaveLength(6);
+		expect(AGENT_BOT_READ_ONLY_MODULES).toHaveLength(8);
+		expect(AGENT_BOT_MODULES).toHaveLength(12);
 		expect(Object.keys(AGENT_OPTIONAL_MODULES)).toEqual(["council"]);
 		expect(AGENT_SKILL_DIRS).toHaveLength(5);
 		expect(AGENT_SKILLS.length).toBeGreaterThan(0);
@@ -474,6 +479,8 @@ describe("agent-modules manifest contracts", () => {
 		const groups = [
 			["AGENT_RUNTIME_MODULES", AGENT_RUNTIME_MODULES],
 			["AGENT_CONVERSATION_MODULES", AGENT_CONVERSATION_MODULES],
+			["AGENT_BOT_READ_ONLY_MODULES", AGENT_BOT_READ_ONLY_MODULES],
+			["AGENT_BOT_MODULES", AGENT_BOT_MODULES],
 			["AGENT_OPTIONAL_MODULES", optionalEntries],
 			["AGENT_SKILL_DIRS", AGENT_SKILL_DIRS],
 			["AGENT_SKILLS", AGENT_SKILLS],
@@ -505,6 +512,7 @@ describe("agent-modules manifest contracts", () => {
 		).toBe("pika/index.ts");
 		expect(normalized).toContain("scratch/index.ts");
 		expect(normalized).not.toContain("workspace/index.ts");
+		expect(normalized).not.toContain("selfdrive/index.ts");
 
 		const defaults = resolveRuntimeManifest();
 		expect(defaults.enabledOptional).toEqual([]);
@@ -551,6 +559,58 @@ describe("agent-modules manifest contracts", () => {
 		expect(browserEnabled.prompts).toEqual([]);
 	});
 
+	it("keeps pika/index.ts strictly last in AGENT_BOT_MODULES and resolveBotManifest()", () => {
+		const normalizedBot = AGENT_BOT_MODULES.map(normalizeModuleRelative);
+		expect(normalizedBot.filter((entry) => entry === "pika/index.ts")).toHaveLength(1);
+		expect(normalizedBot.at(-1)).toBe("pika/index.ts");
+		expect(normalizedBot).toContain("bot/index.ts");
+		expect(normalizedBot).toContain("orchestration/index.ts");
+		expect(normalizedBot).toContain("scratch/index.ts");
+		expect(normalizedBot).toContain("processes/index.ts");
+		expect(normalizedBot).toContain("fff/index.ts");
+		expect(normalizedBot.indexOf("bot/index.ts")).toBeLessThan(normalizedBot.indexOf("orchestration/index.ts"));
+
+		const readOnly = resolveBotManifest({ permissionMode: "read-only" });
+		expect(readOnly.runtimeModules).toEqual([...AGENT_BOT_READ_ONLY_MODULES]);
+		expect(readOnly.runtimeModules.at(-1)).toBe("./pika/index.ts");
+		expect(readOnly.runtimeModules).toContain("./bot/index.ts");
+		expect(readOnly.runtimeModules).toContain("./fff/index.ts");
+		expect(readOnly.runtimeModules).not.toContain("./orchestration/index.ts");
+		expect(readOnly.runtimeModules).not.toContain("./processes/index.ts");
+		expect(readOnly.runtimeModules).not.toContain("./scratch/index.ts");
+		expect(readOnly.runtimeModules).not.toContain("./agent-browser/index.ts");
+		expect(readOnly.runtimeModules).not.toContain("./agent-desktop/index.ts");
+		expect(readOnly.skills).toEqual([]);
+		expect(readOnly.prompts).toEqual([]);
+
+		const readOnlyWithBrowser = resolveBotManifest({
+			permissionMode: "read-only",
+			tools: { browser: true, desktop: true },
+		});
+		expect(readOnlyWithBrowser.runtimeModules.at(-2)).toBe("./agent-browser/index.ts");
+		expect(readOnlyWithBrowser.runtimeModules.at(-1)).toBe("./pika/index.ts");
+		expect(readOnlyWithBrowser.runtimeModules).not.toContain("./agent-desktop/index.ts");
+		expect(readOnlyWithBrowser.skills).toEqual(["./agent-browser/skills"]);
+
+		const proposeOnly = resolveBotManifest({ permissionMode: "propose-only" });
+		expect(proposeOnly.runtimeModules).toEqual([...AGENT_BOT_MODULES]);
+		expect(proposeOnly.runtimeModules.at(-1)).toBe("./pika/index.ts");
+		expect(proposeOnly.skills).toEqual(["./orchestration/skills"]);
+
+		const fullWithTools = resolveBotManifest({
+			permissionMode: "full-access",
+			tools: { browser: true, desktop: true },
+		});
+		expect(fullWithTools.runtimeModules.at(-3)).toBe("./agent-browser/index.ts");
+		expect(fullWithTools.runtimeModules.at(-2)).toBe("./agent-desktop/index.ts");
+		expect(fullWithTools.runtimeModules.at(-1)).toBe("./pika/index.ts");
+		expect(fullWithTools.skills).toEqual([
+			"./orchestration/skills",
+			"./agent-browser/skills",
+			"./agent-desktop/skills",
+		]);
+	});
+
 	it("accounts for every module directory with a README.md and manifest entry", () => {
 		const moduleDirs = listModuleDirs();
 		expect(moduleDirs).toHaveLength(20);
@@ -563,6 +623,7 @@ describe("agent-modules manifest contracts", () => {
 
 		const declared = new Set([
 			...AGENT_RUNTIME_MODULES.map(moduleNameFromManifestEntry),
+			...AGENT_BOT_MODULES.map(moduleNameFromManifestEntry),
 			...Object.values(AGENT_OPTIONAL_MODULES).map((spec) => moduleNameFromManifestEntry(spec.entry)),
 			...AGENT_SKILL_DIRS.map(moduleNameFromManifestEntry),
 		]);

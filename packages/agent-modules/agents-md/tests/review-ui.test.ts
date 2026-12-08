@@ -4,7 +4,7 @@ import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { CHOICES, reasons, reviewToolCall, STANDING_APPROVAL_KEY } from "../gate.ts";
+import { CHOICES, PROPOSE_ONLY_KEY, reasons, reviewToolCall } from "../gate.ts";
 import {
 	diffStats,
 	promptReviewDialog,
@@ -85,7 +85,7 @@ describe("promptReviewDialog and reviewToolCall structured-ui bridge", () => {
 	});
 
 	afterEach(() => {
-		delete (globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY];
+		delete (globalThis as Record<symbol, unknown>)[PROPOSE_ONLY_KEY];
 		delete (globalThis as Record<symbol, unknown>)[STRUCTURED_UI_KEY];
 	});
 

@@ -1,13 +1,20 @@
 /**
  * Canonical standalone Pika agent-module manifest.
  *
- * - `AGENT_RUNTIME_MODULES` lists the 15 always-on runtime modules loaded by
+ * - `AGENT_RUNTIME_MODULES` lists the 14 always-on runtime modules loaded by
  *   Pi/agent-host for coding Agents in order, with `./pika/index.ts` strictly
  *   last so payload capture runs last.
  * - `AGENT_CONVERSATION_MODULES` lists the 6 base runtime modules loaded for
  *   repo-less Conversations (`kind: "conversation"`), with `./pika/index.ts`
  *   strictly last. `resolveConversationManifest()` inserts `./agent-browser/index.ts`
  *   strictly before `./pika/index.ts` iff `tools?.browser === true`.
+ * - `AGENT_BOT_MODULES` lists the 12 default runtime modules loaded for
+ *   `propose-only` and `full-access` Bots (`kind: "bot"`), with `./bot/index.ts`
+ *   ahead of orchestration/file modules and `./pika/index.ts` strictly last.
+ *   `resolveBotManifest()` selects the lightweight read-only profile (no
+ *   `orchestration`, `processes`, or `scratch`) for `permissionMode: "read-only"`
+ *   and inserts optional `agent-browser` / `agent-desktop` strictly before
+ *   `./pika/index.ts`.
  * - `AGENT_OPTIONAL_MODULES` lists opt-in runtime modules (currently `council`
  *   from `./orchestration/council.ts`) loaded only when explicitly enabled via
  *   `$PIKA_NODE_HOME/config.json` (`optionalModules`) or `PIKA_OPTIONAL_MODULES`,
@@ -22,7 +29,6 @@ export const AGENT_RUNTIME_MODULES = [
 	"./language/index.ts",
 	"./spokesman/index.ts",
 	"./orchestration/index.ts",
-	"./selfdrive/index.ts",
 	"./session-name/index.ts",
 	"./agent-browser/index.ts",
 	"./agent-desktop/index.ts",
@@ -42,11 +48,48 @@ export const AGENT_CONVERSATION_MODULES = [
 	"./pika/index.ts",
 ] as const;
 
+export const AGENT_BOT_READ_ONLY_MODULES = [
+	"./magpie-provider/index.ts",
+	"./molt/index.ts",
+	"./language/index.ts",
+	"./spokesman/index.ts",
+	"./bot/index.ts",
+	"./session-name/index.ts",
+	"./fff/index.ts",
+	"./pika/index.ts",
+] as const;
+
+export const AGENT_BOT_MODULES = [
+	"./magpie-provider/index.ts",
+	"./molt/index.ts",
+	"./language/index.ts",
+	"./spokesman/index.ts",
+	"./bot/index.ts",
+	"./orchestration/index.ts",
+	"./session-name/index.ts",
+	"./agents-md/index.ts",
+	"./fff/index.ts",
+	"./scratch/index.ts",
+	"./processes/index.ts",
+	"./pika/index.ts",
+] as const;
+
 export interface ConversationManifestTools {
 	browser?: boolean;
 	mcp?: boolean;
 	memory?: boolean;
 	web?: boolean;
+}
+
+export type BotManifestPermissionMode = "read-only" | "propose-only" | "full-access";
+
+export interface BotManifestTools extends ConversationManifestTools {
+	desktop?: boolean;
+}
+
+export interface ResolveBotManifestOptions {
+	permissionMode?: BotManifestPermissionMode;
+	tools?: BotManifestTools;
 }
 
 export interface OptionalAgentModule {
@@ -153,6 +196,46 @@ export function resolveConversationManifest(tools?: ConversationManifestTools): 
 			? [...coreWithoutPika, "./agent-browser/index.ts", pikaEntry]
 			: [...coreWithoutPika, pikaEntry],
 		skills: includeBrowser ? ["./agent-browser/skills"] : [],
+		prompts: [],
+	};
+}
+
+/**
+ * Resolves the effective runtime module, skill, and prompt entries for a Bot
+ * session (`kind: "bot"`), always keeping `./pika/index.ts` strictly last:
+ * - `read-only`: lightweight read/search/memory profile (no `orchestration`,
+ *   `processes`, or `scratch`), optionally adding `./agent-browser/index.ts`.
+ * - `propose-only` (default) and `full-access`: includes `orchestration`,
+ *   `agents-md`, `fff`, `scratch`, `processes`, and `bot`, optionally adding
+ *   `./agent-browser/index.ts` and `./agent-desktop/index.ts`.
+ */
+export function resolveBotManifest(options: ResolveBotManifestOptions = {}): {
+	runtimeModules: string[];
+	skills: string[];
+	prompts: string[];
+} {
+	const mode: BotManifestPermissionMode = options.permissionMode ?? "propose-only";
+	const includeBrowser = options.tools?.browser === true;
+	const includeDesktop = mode !== "read-only" && options.tools?.desktop === true;
+
+	const base = mode === "read-only" ? AGENT_BOT_READ_ONLY_MODULES : AGENT_BOT_MODULES;
+	const coreWithoutPika = base.slice(0, -1);
+	const pikaEntry = base.at(-1)!;
+	const extras: string[] = [];
+	const skills: string[] = mode === "read-only" ? [] : ["./orchestration/skills"];
+
+	if (includeBrowser) {
+		extras.push("./agent-browser/index.ts");
+		skills.push("./agent-browser/skills");
+	}
+	if (includeDesktop) {
+		extras.push("./agent-desktop/index.ts");
+		skills.push("./agent-desktop/skills");
+	}
+
+	return {
+		runtimeModules: [...coreWithoutPika, ...extras, pikaEntry],
+		skills,
 		prompts: [],
 	};
 }

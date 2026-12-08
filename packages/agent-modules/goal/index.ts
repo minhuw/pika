@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { getOrCreateSessionModesRegistry, hasSessionMode } from "../runtime-registry.ts";
 
 const SNAPSHOT = "goal-state";
 const MESSAGE = "goal-instruction";
@@ -18,14 +17,13 @@ function readGoal(ctx: ExtensionContext): Goal | undefined {
  return { ...g };
 }
 function instruction(g: Goal): string {
- return `Work toward the user's goal: ${g.objective}\nGather evidence, perform useful work, and report genuine blockers honestly. Call goal_update with completed and an honest summary only when you believe the objective is complete; this is your claim, not independent verification. Call goal_update with blocked and a reason for a real blocker, or waiting with a reason if external background work must finish. To wake on a completion, provide subagentExecutions [{id, executionId}] using the execution IDs returned by background spawn or resume (wake on any); use subagentIds only when execution IDs are unavailable, because resumed IDs are ambiguous; or provide herder {runId, launch}; without a target, the user must resume. Do not poll or sleep waiting. Existing permissions and approval requirements still apply; this goal grants no Selfdrive or Herder approval.`;
+ return `Work toward the user's goal: ${g.objective}\nGather evidence, perform useful work, and report genuine blockers honestly. Call goal_update with completed and an honest summary only when you believe the objective is complete; this is your claim, not independent verification. Call goal_update with blocked and a reason for a real blocker, or waiting with a reason if external background work must finish. To wake on a completion, provide subagentExecutions [{id, executionId}] using the execution IDs returned by background spawn or resume (wake on any); use subagentIds only when execution IDs are unavailable, because resumed IDs are ambiguous; or provide herder {runId, launch}; without a target, the user must resume. Do not poll or sleep waiting. Existing permissions and approval requirements still apply; this goal grants no Herder approval.`;
 }
 const inactive = (g: Goal) => `The goal is ${g.state}, not active. Do not continue pursuing it automatically. Respect the user's input and other extensions' instructions. Reason: ${g.reason}`;
 function tokens(value: string): number {
  if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error("Budget must be a positive whole number of tokens.");
  return Number(value);
 }
-const registry = () => getOrCreateSessionModesRegistry();
 function stable(value: unknown): string {
  return JSON.stringify(value, (_key, v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b))) : v) ?? "undefined";
 }
@@ -71,9 +69,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
  let waiting: Target | undefined;
  const seen = new Map<string, string>();
  const consumed = new Set<string>();
- let sessionId: string | undefined, sessionCtx: ExtensionContext | undefined;
  const eligible = (ctx: ExtensionContext) => ctx.mode === "tui" || ctx.mode === "rpc";
- const selfdrive = () => hasSessionMode(sessionId, "selfdrive");
  function activateTool() {
   if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
   const active = pi.getActiveTools();
@@ -92,15 +88,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
   ctx.ui.notify(`Goal ${state}: ${reason}`, state === "completed" || state === "stopped" ? "info" : "warning");
  }
  function abortOwned(ctx: ExtensionContext) { if (owned) ctx.abort(); }
- const modeListener = (id: string) => {
-  if (id === sessionId && selfdrive() && goal?.state === "active" && sessionCtx) {
-   change(sessionCtx, "paused", "Selfdrive enabled; turn it off and resume Goal explicitly");
-   abortOwned(sessionCtx);
-  }
- };
- function detach() { registry().listeners.delete(modeListener); sessionCtx = undefined; sessionId = undefined; }
  function restore(ctx: ExtensionContext) {
-  detach(); sessionCtx = ctx; sessionId = ctx.sessionManager.getSessionId(); registry().listeners.add(modeListener);
   goal = undefined; broken = false; owned = false; completedInRun = false; wake = undefined; preparing = false; inactiveSent = false; uiDepth = 0;
   lastAnswer = ""; currentAnswer = ""; repeated = 0; didWork = false; lastFailure = ""; failures = 0; lastInspections = undefined; inspections = ""; calls.clear(); waiting = undefined; seen.clear(); consumed.clear();
   try {
@@ -126,7 +114,6 @@ export default function goalExtension(pi: ExtensionAPI): void {
  }
  function activateWake(ctx: ExtensionContext, key: string): boolean {
   if (!goal || goal.state !== "waiting" || !waiting || !matches(waiting, key, seen.get(key) ?? "") || consumed.has(key)) return false;
-  if (selfdrive()) { change(ctx, "paused", "Selfdrive enabled; resume Goal after it is off"); return false; }
   if (goal.budget !== null && goal.usage >= goal.budget) { change(ctx, "budget", "soft token budget exhausted; increase it and resume"); return false; }
   consumed.add(key); seen.delete(key); wake = undefined; waiting = undefined;
   goal.state = "active"; goal.reason = "expected background work reported a result"; save(ctx); return true;
@@ -145,7 +132,6 @@ export default function goalExtension(pi: ExtensionAPI): void {
    }
    if (text === "resume") {
     if (!goal || !["paused", "blocked", "waiting", "budget"].includes(goal.state)) throw new Error("No paused, blocked, waiting, or budget-limited goal to resume.");
-    if (selfdrive()) throw new Error("Turn off Selfdrive before resuming Goal.");
     if (goal.budget !== null && goal.usage >= goal.budget) throw new Error("Budget exhausted; increase it with /goal budget <tokens> before resuming.");
     if (!ctx.isIdle() || ctx.hasPendingMessages() || uiDepth || preparing || owned) throw new Error("Wait until the agent, queued messages, and dialogs are idle before resuming.");
     goal.state = "active"; goal.reason = "resumed by user"; waiting = undefined; lastAnswer = ""; repeated = 0; didWork = false; lastFailure = ""; failures = 0; lastInspections = undefined; inspections = ""; save(ctx); activateTool(); dispatch(); return;
@@ -166,7 +152,6 @@ export default function goalExtension(pi: ExtensionAPI): void {
    } else if (/^(?:pause|resume|stop|status|help)(?:\s|$)/.test(text) || text.startsWith("--")) throw new Error(HELP);
    if (!objective) throw new Error(HELP);
    if (goal && !["completed", "stopped"].includes(goal.state)) throw new Error("A goal already exists. Stop it before starting another.");
-   if (selfdrive()) throw new Error("Turn off Selfdrive before starting Goal.");
    if (!ctx.isIdle() || ctx.hasPendingMessages() || uiDepth || preparing || owned) throw new Error("Wait until the agent, queued messages, and dialogs are idle before starting a goal.");
    seen.clear(); consumed.clear(); lastFailure = ""; failures = 0; lastInspections = undefined; inspections = "";
    goal = { version: 1, objective, state: "active", budget, usage: 0, reason: "" }; save(ctx); activateTool(); dispatch();
@@ -281,5 +266,5 @@ export default function goalExtension(pi: ExtensionAPI): void {
   uiDepth = Math.max(0, uiDepth - 1);
   if (!uiDepth && wake && ctx.isIdle() && !ctx.hasPendingMessages() && activateWake(ctx, wake)) dispatch();
  });
- pi.on("session_shutdown", (_event, ctx) => { if (!eligible(ctx)) return; if (goal?.state === "active" || goal?.state === "waiting") change(ctx, "paused", "session stopped; resume to continue"); ctx.ui.setStatus("goal", undefined); owned = false; preparing = false; waiting = undefined; seen.clear(); detach(); });
+ pi.on("session_shutdown", (_event, ctx) => { if (!eligible(ctx)) return; if (goal?.state === "active" || goal?.state === "waiting") change(ctx, "paused", "session stopped; resume to continue"); ctx.ui.setStatus("goal", undefined); owned = false; preparing = false; waiting = undefined; seen.clear(); });
 }

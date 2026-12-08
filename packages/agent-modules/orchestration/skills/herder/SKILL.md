@@ -13,8 +13,8 @@ Success is computed by the runtime from real check results and its own verifier 
 ## Run lifecycle
 
 1. **Start.** The user runs `/herder <goal>`, or call `herder { action: "start", goal }`. Herder creates the run directory (`goal.md`, `plan.md`, `notes.md`, `progress.md`, `journal.jsonl`) under `<git-common-dir>/herder/runs/<runId>/`.
-2. **Clarify.** Read the relevant code first, then ask at most 5 clarifying questions (each with a recommended answer), skipping anything the code already answers. Under standing approval, ask nothing and write assumptions into `goal.md`.
-3. **Write `goal.md` and Approve.** Write acceptance criteria mapped to self-contained checks (`verify: check:<id>` or `verify: judge — rubric: "..."`), then call `herder { action: "plan" }` (or pass `goalMarkdown` directly). Herder validates `goal.md` and requests user approval via `StructuredUiBridge` (or auto-approves under standing authorization). Once approved, `goal.md` is frozen.
+2. **Clarify.** Read the relevant code first, then ask at most 5 clarifying questions (each with a recommended answer), skipping anything the code already answers. Under a propose-only policy, ask nothing and write assumptions into `goal.md`.
+3. **Write `goal.md` and Approve.** Write acceptance criteria mapped to self-contained checks (`verify: check:<id>` or `verify: judge — rubric: "..."`), then call `herder { action: "plan" }` (or pass `goalMarkdown` directly). Herder validates `goal.md` and requests user approval via `StructuredUiBridge` (or auto-approves under a propose-only policy). Once approved, `goal.md` is frozen.
 4. **Plan & Launch.** Write `plan.md` (or pass `planMarkdown` to `herder { action: "plan" }`) with `- [ ] T1 (AC-1) ...` task lines. Then call `herder { action: "launch", steps: [...], verify: true }` with a declarative DAG of steps (`id`, `prompt`, `role`, `task`, `dependsOn`, `gate`, `integrate`, `commitMessage`).
    - Disjoint steps with no shared files run in parallel automatically; dependent steps wait on `dependsOn`.
    - Writing steps are snapshotted to `refs/herder/<runId>/steps/<key>` and integrated serially onto `refs/herder/<runId>/integration` with integration checks.
@@ -22,7 +22,7 @@ Success is computed by the runtime from real check results and its own verifier 
    - Pass `stop: true` to stop an in-flight background launch without abandoning the run.
    - Pass `checksOnly: true` to run checks at the current integration head.
 5. **Verify.** With `verify: true` (default for writing launches, or call `herder { action: "launch", verify: true }`), Herder runs every check and spawns a fresh `verifier` worker for non-trivial runs, computing `met`, `not_met`, or `blocked` and appending `## Convergence N` to `plan.md`.
-6. **Deliver.** Call `herder { action: "deliver", mode?: "series" | "branch" | "squash" | "uncommitted", curate?: boolean }` once verified `met`. Under standing approval (`selfdrive`), **never** deliver — leave the verified run parked for the user.
+6. **Deliver.** Call `herder { action: "deliver", mode?: "series" | "branch" | "squash" | "uncommitted", curate?: boolean }` once verified `met`. Under a propose-only policy, **never** deliver — leave the verified run parked for user review.
 7. **Status / Abort.** Use `herder { action: "status" }` to inspect the run and `herder { action: "abort" }` to abandon it.
 
 ## goal.md format
@@ -53,9 +53,9 @@ max_agents: 40
 max_fix_attempts: 3
 ```
 
-## Standing approval
+## Propose-only policy
 
-When a standing authorization is in effect (self-driving mode):
+When a propose-only policy is in effect:
 - Ask the user nothing; write assumptions into `goal.md` or pass `decision: { question, answer }` to `herder { action: "plan" }`.
 - `herder { action: "findings" }` selects recommended findings and their dependencies automatically; `herder { action: "plan" }` approves without dialogs.
-- Never call `herder { action: "deliver" }`; leave verified runs parked for the user.
+- Never call `herder { action: "deliver" }`; leave verified runs parked for user review.

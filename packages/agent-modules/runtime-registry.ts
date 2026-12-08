@@ -18,7 +18,8 @@ export const RUNTIME_REGISTRY_KEYS = {
 	fffBackend: Symbol.for("pi-extensions.fff.backend"),
 	sessionModes: Symbol.for("pi-extensions.session-modes"),
 	childSessionHooks: Symbol.for("pi-extensions.child-session-hooks"),
-	standingApproval: Symbol.for("pi-extensions.standing-approval"),
+	proposeOnly: Symbol.for("pi-extensions.propose-only"),
+	botBridge: Symbol.for("pi-extensions.bot-bridge"),
 	swarmBoards: Symbol.for("pi-extensions.swarm-boards"),
 	activeDescendants: Symbol.for("pi-extensions.active-descendants"),
 	orchestration: Symbol.for("pi-pika.orchestration"),
@@ -61,7 +62,7 @@ export function getOrCreateProcessSingleton<T>(
 // ---------------------------------------------------------------------------
 // 1. Host Config (`pi-pika.host-config`)
 
-export type RuntimeSessionKind = "agent" | "conversation";
+export type RuntimeSessionKind = "agent" | "conversation" | "bot";
 
 export interface RuntimeConversationTools {
 	browser: boolean;
@@ -82,6 +83,8 @@ export interface RuntimeHostConfig {
 	optionalModules?: readonly string[];
 	sessionKind?: RuntimeSessionKind;
 	conversationTools?: RuntimeConversationTools;
+	botId?: string;
+	botPermissionMode?: BotPermissionMode;
 }
 
 export function getHostConfig(store: GlobalSlotStore = defaultStore()): RuntimeHostConfig | undefined {
@@ -385,72 +388,208 @@ export function syncNamedChildSessionHook(
 }
 
 // ---------------------------------------------------------------------------
-// 9. Standing Approval (`pi-extensions.standing-approval`)
+// 9. Propose-Only Policy (`pi-extensions.propose-only`)
 
-export interface StandingApproval {
-	/** The granting session's id; also the map key. */
+export interface ProposeOnlyPolicy {
+	/** Policy or session identifier; also the registry map key. */
 	id: string;
-	/** realpath of the repository's git common dir the grant covers. */
-	commonDir: string;
-	/** realpath of the main worktree's top level (the user's checkout). */
-	toplevel: string;
-	/** One paragraph: what the user confirmed. Journaled with each approval it gives. */
+	/** Optional realpath of the repository's git common dir this policy covers (omit to apply across repos in this process). */
+	commonDir?: string;
+	/** Optional realpath of the main worktree's top level (the user's checkout). */
+	toplevel?: string;
+	/** Human-readable description of the propose-only authorization; journaled with Herder approvals. */
 	text: string;
-	/** ISO time the user granted it. */
+	/** ISO timestamp when this policy took effect. */
 	since: string;
-	/** Returns the block reason if `command` run in `cwd` violates selfdrive's command guard, or undefined when allowed. */
+	/** Returns a block reason if `command` run in `cwd` violates this policy's command guard, or undefined when allowed. */
 	checkCommand?: (command: string, cwd: string) => string | undefined;
 }
 
-export interface StandingApprovalRegistry {
-	grants: Map<string, StandingApproval>;
+export interface ProposeOnlyPolicyRegistry {
+	policies: Map<string, ProposeOnlyPolicy>;
 }
 
-export function getStandingApprovalRegistry(
+export function getProposeOnlyPolicyRegistry(
 	store: GlobalSlotStore = defaultStore(),
-): StandingApprovalRegistry | undefined {
-	const existing = store[RUNTIME_REGISTRY_KEYS.standingApproval] as StandingApprovalRegistry | undefined;
-	if (existing && typeof existing === "object" && existing.grants instanceof Map) {
+): ProposeOnlyPolicyRegistry | undefined {
+	const existing = store[RUNTIME_REGISTRY_KEYS.proposeOnly] as ProposeOnlyPolicyRegistry | undefined;
+	if (existing && typeof existing === "object" && existing.policies instanceof Map) {
 		return existing;
 	}
 	return undefined;
 }
 
-export function getOrCreateStandingApprovalRegistry(store: GlobalSlotStore = defaultStore()): StandingApprovalRegistry {
-	const existing = getStandingApprovalRegistry(store);
+export function getOrCreateProposeOnlyPolicyRegistry(
+	store: GlobalSlotStore = defaultStore(),
+): ProposeOnlyPolicyRegistry {
+	const existing = getProposeOnlyPolicyRegistry(store);
 	if (existing) return existing;
-	const created: StandingApprovalRegistry = { grants: new Map() };
-	store[RUNTIME_REGISTRY_KEYS.standingApproval] = created;
+	const created: ProposeOnlyPolicyRegistry = { policies: new Map() };
+	store[RUNTIME_REGISTRY_KEYS.proposeOnly] = created;
 	return created;
 }
 
-export function hasActiveStandingGrants(store: GlobalSlotStore = defaultStore()): boolean {
-	const registry = getStandingApprovalRegistry(store);
-	return registry !== undefined && registry.grants.size > 0;
+export function setProposeOnlyPolicy(
+	policy: ProposeOnlyPolicy,
+	store: GlobalSlotStore = defaultStore(),
+): void {
+	const registry = getOrCreateProposeOnlyPolicyRegistry(store);
+	registry.policies.set(policy.id, policy);
+}
+
+export function clearProposeOnlyPolicy(
+	id: string,
+	store: GlobalSlotStore = defaultStore(),
+): boolean {
+	const registry = getProposeOnlyPolicyRegistry(store);
+	if (!registry) return false;
+	return registry.policies.delete(id);
+}
+
+export function hasActiveProposeOnlyPolicies(store: GlobalSlotStore = defaultStore()): boolean {
+	const registry = getProposeOnlyPolicyRegistry(store);
+	return registry !== undefined && registry.policies.size > 0;
 }
 
 /**
- * Evaluates `command` in `cwd` against every active standing-approval grant exposing `checkCommand`.
+ * Evaluates `command` in `cwd` against every active propose-only policy exposing `checkCommand`.
  * Fails closed if any guard throws.
  */
-export function checkStandingApprovalCommands(
+export function checkProposeOnlyCommands(
 	command: string,
 	cwd: string,
 	store: GlobalSlotStore = defaultStore(),
 ): string | undefined {
-	const registry = getStandingApprovalRegistry(store);
-	if (!registry || registry.grants.size === 0) return undefined;
-	for (const grant of registry.grants.values()) {
-		if (!grant || typeof grant.checkCommand !== "function") continue;
+	const registry = getProposeOnlyPolicyRegistry(store);
+	if (!registry || registry.policies.size === 0) return undefined;
+	for (const policy of registry.policies.values()) {
+		if (!policy || typeof policy.checkCommand !== "function") continue;
 		try {
-			const reason = grant.checkCommand(command, cwd);
+			const reason = policy.checkCommand(command, cwd);
 			if (typeof reason === "string" && reason.length > 0) return reason;
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			return `Blocked by self-driving mode: command guard failed (${message})`;
+			return `Blocked by propose-only policy: command guard failed (${message})`;
 		}
 	}
 	return undefined;
+}
+
+/** @deprecated Use `ProposeOnlyPolicy`. */
+export type StandingApproval = ProposeOnlyPolicy;
+/** @deprecated Use `hasActiveProposeOnlyPolicies`. */
+export const hasActiveStandingGrants = hasActiveProposeOnlyPolicies;
+/** @deprecated Use `checkProposeOnlyCommands`. */
+export const checkStandingApprovalCommands = checkProposeOnlyCommands;
+
+// ---------------------------------------------------------------------------
+// 9b. Bot Host Bridge (`pi-extensions.bot-bridge`)
+
+export const BOT_PERMISSION_MODES = ["read-only", "propose-only", "full-access"] as const;
+export type BotPermissionMode = (typeof BOT_PERMISSION_MODES)[number];
+
+export const BOT_TRIGGER_KINDS = [
+	"chat",
+	"cron",
+	"interval",
+	"once",
+	"webhook",
+	"chatroom",
+	"look_around",
+	"memory_upkeep",
+] as const;
+export type BotTriggerKind = (typeof BOT_TRIGGER_KINDS)[number];
+
+export const BOT_NEED_KINDS = ["approval", "proposal", "suggestion", "question"] as const;
+export type BotNeedKind = (typeof BOT_NEED_KINDS)[number];
+
+export interface BotSessionMetadata {
+	botId: string;
+	name: string;
+	slug: string;
+	hostNodeId: string;
+	hostNodeName: string;
+	previousHostNodeName?: string;
+	hostMovedAt?: string;
+	permissionMode: BotPermissionMode;
+	soulMd: string;
+	memoryMd: string;
+	triggerKind: BotTriggerKind;
+	triggerSummary?: string;
+	untrustedPayload?: boolean;
+	runId?: string;
+	automationId?: string;
+	botDir?: string;
+}
+
+export interface BotReportNeedInput {
+	kind: BotNeedKind;
+	title: string;
+	body: string;
+	workerBranch?: string;
+	runId?: string;
+	url?: string;
+}
+
+export interface BotReportNeedResult {
+	ok: boolean;
+	needId?: string;
+	error?: string;
+}
+
+export interface BotUpdateMemoryInput {
+	memoryMd: string;
+	reason?: string;
+}
+
+export interface BotUpdateMemoryResult {
+	ok: boolean;
+	hasUndo?: boolean;
+	error?: string;
+}
+
+export interface BotHostBridge {
+	/** Bot session metadata injected by `pika-node` before session start. */
+	metadata: BotSessionMetadata;
+	/** Persists and syncs a structured `Needs you` item to the server and UI. */
+	reportNeed(input: BotReportNeedInput): Promise<BotReportNeedResult>;
+	/** Persists updated `MEMORY.md` (saving `prev_memory_md` for Undo) and syncs to the server. */
+	updateMemory(input: BotUpdateMemoryInput): Promise<BotUpdateMemoryResult>;
+}
+
+const BOT_PERMISSION_MODE_SET: ReadonlySet<string> = new Set(BOT_PERMISSION_MODES);
+const BOT_TRIGGER_KIND_SET: ReadonlySet<string> = new Set(BOT_TRIGGER_KINDS);
+
+export function getBotBridge(store: GlobalSlotStore = defaultStore()): BotHostBridge | undefined {
+	const raw = store[RUNTIME_REGISTRY_KEYS.botBridge];
+	if (!raw || typeof raw !== "object") return undefined;
+	const candidate = raw as Partial<BotHostBridge>;
+	const meta = candidate.metadata as Partial<BotSessionMetadata> | undefined;
+	if (
+		meta &&
+		typeof meta === "object" &&
+		typeof meta.botId === "string" &&
+		meta.botId.length > 0 &&
+		typeof meta.name === "string" &&
+		typeof meta.slug === "string" &&
+		typeof meta.hostNodeId === "string" &&
+		typeof meta.hostNodeName === "string" &&
+		typeof meta.permissionMode === "string" &&
+		BOT_PERMISSION_MODE_SET.has(meta.permissionMode) &&
+		typeof meta.triggerKind === "string" &&
+		BOT_TRIGGER_KIND_SET.has(meta.triggerKind) &&
+		typeof meta.soulMd === "string" &&
+		typeof meta.memoryMd === "string" &&
+		typeof candidate.reportNeed === "function" &&
+		typeof candidate.updateMemory === "function"
+	) {
+		return candidate as BotHostBridge;
+	}
+	return undefined;
+}
+
+export function setBotBridge(bridge: BotHostBridge | undefined, store: GlobalSlotStore = defaultStore()): void {
+	setProcessSlot(RUNTIME_REGISTRY_KEYS.botBridge, bridge, store);
 }
 
 // ---------------------------------------------------------------------------
@@ -817,6 +956,7 @@ export interface OrchestrationStateSnapshot {
 
 export type OrchestrationControlCommand =
 	| { type?: "orchestration"; action: "set_swarm"; enabled: boolean }
+	/** @deprecated Selfdrive is retired; kept for N/N-1 wire compatibility. */
 	| { type?: "orchestration"; action: "set_selfdrive"; enabled: boolean }
 	| { type?: "orchestration"; action: "board_clear" }
 	| { type?: "orchestration"; action: "worker_steer"; workerId: string; message: string }

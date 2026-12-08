@@ -633,7 +633,7 @@ export class OrchestrationKernel {
 					return { ok: true, snapshot: this.getSnapshot(sessionId) };
 				}
 				case "set_selfdrive":
-					return { ok: false, error: "set_selfdrive is managed by selfdrive, not orchestration." };
+					return { ok: false, error: "set_selfdrive is retired; use Pika Bots instead." };
 				case "board_clear": {
 					if (state.handlers.clearBoard) {
 						state.handlers.clearBoard();

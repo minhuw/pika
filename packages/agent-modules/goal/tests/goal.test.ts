@@ -114,13 +114,6 @@ describe("goal coordination", () => {
   h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(2); expect(h.statuses.at(-1)).toContain("active");
   await h.command("pause"); expect(h.aborted()).toBe(0);
  });
- it("respects session Selfdrive activation and requires explicit resume", async () => {
-  const h = fixture(); const registry = (globalThis as any)[Symbol.for("pi-extensions.session-modes")];
-  registry.modes.set(h.sessionId, new Set(["selfdrive"])); await h.command("objective"); expect(h.sent).toHaveLength(0);
-  registry.modes.delete(h.sessionId); await h.command("objective"); h.start(); registry.modes.set(h.sessionId, new Set(["selfdrive"])); for (const listener of registry.listeners) listener(h.sessionId);
-  expect(h.aborted()).toBe(1); expect(h.statuses.at(-1)).toContain("paused"); h.handlers.agent_settled({ aborted: true }, h.ctx); await h.command("resume"); expect(h.notifications.at(-1)).toContain("Selfdrive");
-  registry.modes.delete(h.sessionId); for (const listener of registry.listeners) listener(h.sessionId); expect(h.sent).toHaveLength(1); await h.command("resume"); expect(h.sent).toHaveLength(2);
- });
 });
 
 it("does not wake without a target, on a different launch, or after a branch change", async () => {

@@ -8,7 +8,7 @@
  */
 import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
-import { hasActiveStandingGrants } from "../../runtime-registry.ts";
+import { hasActiveProposeOnlyPolicies } from "../../runtime-registry.ts";
 import type { OrchestrationWorkerWorktree } from "./types.ts";
 import { HERDER_DIR, openVcs, type Vcs } from "./vcs.ts";
 
@@ -246,8 +246,8 @@ export interface WorkerWorktreeLease {
 export interface FinalizeWorkerWorktreeOptions {
 	/** True only when the worker finished cleanly (`status === "done"`). */
 	succeeded: boolean;
-	/** Optional override for tests (defaults to `hasActiveStandingGrants()`). */
-	standingApprovalActive?: boolean;
+	/** Optional override for tests (defaults to `hasActiveProposeOnlyPolicies()`). */
+	proposeOnlyActive?: boolean;
 }
 
 export function workerWorktreeBranch(workerId: string): string {
@@ -279,7 +279,7 @@ function cleanupWorkerWorktree(lease: WorkerWorktreeLease): void {
  * Finalizes an isolated worker worktree after the worker finishes:
  * - No changes -> deletes worktree + temp branch (`status: "cleaned"`).
  * - Worker failed / stopped / blocked -> keeps worktree + branch (`status: "kept"`).
- * - Standing approval (selfdrive) active -> never touches main checkout; keeps worktree (`status: "kept"`).
+ * - Propose-only policy active -> never touches main checkout; keeps worktree (`status: "kept"`).
  * - Conflict or dirty user-file overlap -> keeps worktree + branch intact (`status: "conflict"`, `conflictFiles`, `diffStat`).
  * - Conflict-free -> auto-lands cleanly into main worktree, deletes temp worktree + branch (`status: "merged"`, `diffStat`).
  */
@@ -324,9 +324,9 @@ export function finalizeWorkerWorktree(
 		};
 	}
 
-	// Never mutate the user's main checkout while selfdrive standing approval is active.
-	const standingActive = options.standingApprovalActive ?? hasActiveStandingGrants();
-	if (standingActive) {
+	// Never mutate the user's main checkout while a propose-only policy is active.
+	const proposeOnlyActive = options.proposeOnlyActive ?? hasActiveProposeOnlyPolicies();
+	if (proposeOnlyActive) {
 		return {
 			...baseInfo,
 			status: "kept",

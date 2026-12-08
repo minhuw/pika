@@ -1,6 +1,6 @@
 /**
  * outbox.ts — Batches background worker completion notifications for turn-boundary / idle delivery.
- * Preserves `{ id, executionId, others?: [...] }` wire compatibility with `goal` and `selfdrive`.
+ * Preserves `{ id, executionId, others?: [...] }` wire compatibility with `goal`.
  */
 import type { WorkerNotificationDetails } from "./types.ts";
 

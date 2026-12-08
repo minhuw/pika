@@ -2,11 +2,11 @@ import { realpathSync } from "node:fs";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import {
-	checkStandingApprovalCommands,
-	getStandingApprovalRegistry,
+	checkProposeOnlyCommands,
+	getProposeOnlyPolicyRegistry,
 	getStructuredUiRequest,
-	hasActiveStandingGrants,
-	type StandingApproval,
+	hasActiveProposeOnlyPolicies,
+	type ProposeOnlyPolicy,
 	type StructuredUiRequestFn,
 } from "../../../runtime-registry.ts";
 import { type PlanTask, parsePlanTasks } from "./artifacts.ts";
@@ -26,16 +26,16 @@ import {
 } from "./config.ts";
 import type { LockInfo, RunState, RunStore } from "./journal.ts";
 
-export type { StandingApproval };
+export type { ProposeOnlyPolicy };
 
 // ---------------------------------------------------------------------------
-// Standing Approval Helpers
+// Propose-Only Policy Helpers
 
-export const STANDING_DELIVER_BLOCKED_MESSAGE =
-	"Blocked by self-driving mode: delivery waits for your user; record the run as proposed (selfdrive_task with its Herder run id).";
+export const PROPOSE_ONLY_DELIVER_BLOCKED_MESSAGE =
+	"Blocked by propose-only policy: delivery waits for the user; leave the verified Herder run parked and report it as a proposal.";
 
-export const STANDING_NOTE =
-	'A standing authorization from the user is in effect for this repository (self-driving mode): follow the skill\'s Standing approval rules. Ask the user nothing (write your assumptions into goal.md or record them with herder { action: "plan", decision }), and never call herder { action: "deliver" }: leave verified runs parked for the user.';
+export const PROPOSE_ONLY_NOTE =
+	'A propose-only policy is in effect for this repository: follow the skill\'s Propose-only rules. Ask the user nothing (write your assumptions into goal.md or record them with herder { action: "plan", decision }), and never call herder { action: "deliver" }: leave verified runs parked for user review.';
 
 const real = (path: string): string => {
 	try {
@@ -45,39 +45,45 @@ const real = (path: string): string => {
 	}
 };
 
-const wellFormedGrant = (grant: unknown): grant is StandingApproval => {
-	const v = grant as Partial<StandingApproval> | null;
-	return typeof v === "object" && v !== null && [v.id, v.commonDir, v.text, v.since].every((f) => typeof f === "string" && f.length > 0);
+const wellFormedPolicy = (policy: unknown): policy is ProposeOnlyPolicy => {
+	const v = policy as Partial<ProposeOnlyPolicy> | null;
+	return typeof v === "object" && v !== null && [v.id, v.text, v.since].every((f) => typeof f === "string" && f.length > 0);
 };
 
-export function standingGrant(commonDir: string): StandingApproval | undefined {
-	if (!hasActiveStandingGrants()) return undefined;
-	const registry = getStandingApprovalRegistry();
+export function proposeOnlyPolicyFor(commonDir: string): ProposeOnlyPolicy | undefined {
+	if (!hasActiveProposeOnlyPolicies()) return undefined;
+	const registry = getProposeOnlyPolicyRegistry();
 	if (!registry) return undefined;
 	const target = real(commonDir);
-	for (const grant of registry.grants.values()) {
-		if (wellFormedGrant(grant) && real(grant.commonDir) === target) return grant;
+	let globalFallback: ProposeOnlyPolicy | undefined;
+	for (const policy of registry.policies.values()) {
+		if (!wellFormedPolicy(policy)) continue;
+		if (policy.commonDir) {
+			if (real(policy.commonDir) === target) return policy;
+		} else if (!globalFallback) {
+			globalFallback = policy;
+		}
 	}
-	return undefined;
+	return globalFallback;
 }
 
-export function sinceGrant(grant: StandingApproval, iso: string | undefined): boolean {
+export function sincePolicy(policy: ProposeOnlyPolicy, iso: string | undefined): boolean {
 	const at = iso === undefined ? Number.NaN : Date.parse(iso);
-	const since = Date.parse(grant.since);
+	const since = Date.parse(policy.since);
 	return Number.isFinite(at) && Number.isFinite(since) && at >= since;
 }
 
-export function blockedCheckCommand(command: string, cwd: string, grant?: StandingApproval): string | undefined {
-	if (grant !== undefined) {
-		if (typeof grant.checkCommand !== "function") return undefined;
+export function blockedCheckCommand(command: string, cwd: string, policy?: ProposeOnlyPolicy): string | undefined {
+	if (policy !== undefined) {
+		if (typeof policy.checkCommand !== "function") return undefined;
 		try {
-			const reason = grant.checkCommand(command, cwd);
+			const reason = policy.checkCommand(command, cwd);
 			return typeof reason === "string" && reason.length > 0 ? reason : undefined;
 		} catch (error) {
-			return `Blocked by self-driving mode: command guard failed (${errorMessage(error)})`;
+			return `Blocked by propose-only policy: command guard failed (${errorMessage(error)})`;
 		}
 	}
-	return checkStandingApprovalCommands(command, cwd);
+	return checkProposeOnlyCommands(command, cwd);
 }
 
 // ---------------------------------------------------------------------------
@@ -219,8 +225,8 @@ export interface PickDetails {
 	selected: string[];
 	note?: string;
 	cancelled: boolean;
-	via: "picker" | "editor" | "standing";
-	grant?: string;
+	via: "picker" | "editor" | "propose-only";
+	policy?: string;
 }
 
 export interface PickState {
@@ -355,11 +361,11 @@ export function pickResult(total: number, details: PickDetails) {
 			? `Selected ${details.selected.length} of ${total}: ${details.selected.map((id) => `#${id}`).join(", ")}.`
 			: `Selected none of ${total}; start no run.`;
 	const note = !details.cancelled && details.note ? `\nNote: ${details.note}` : "";
-	const standing =
-		details.via === "standing"
-			? "The user's standing authorization (self-driving mode) took the recommended findings and their dependencies, without asking. "
+	const prefix =
+		details.via === "propose-only"
+			? "Propose-only policy selected the recommended findings and their dependencies, without asking. "
 			: "";
-	return { content: [{ type: "text" as const, text: standing + summary + note }], details };
+	return { content: [{ type: "text" as const, text: prefix + summary + note }], details };
 }
 
 function unlessAborted<T>(promise: Promise<T | undefined>, signal: AbortSignal | undefined): Promise<T | undefined> {
@@ -428,15 +434,15 @@ export async function pickFindings(
 	ctx: ExtensionContext,
 	title: string,
 	findings: readonly Finding[],
-	options: { signal?: AbortSignal; standing?: StandingApproval } = {},
+	options: { signal?: AbortSignal; proposeOnly?: ProposeOnlyPolicy } = {},
 ): Promise<PickDetails> {
 	validateFindings(findings);
-	if (options.standing) {
+	if (options.proposeOnly) {
 		return {
 			selected: ordered(findings, recommendedSet(findings)),
 			cancelled: false,
-			via: "standing",
-			grant: options.standing.id,
+			via: "propose-only",
+			policy: options.proposeOnly.id,
 		};
 	}
 	const structuredRequest = getStructuredUiRequest();

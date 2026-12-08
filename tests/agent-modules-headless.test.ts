@@ -4,22 +4,30 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import {
+	AGENT_BOT_MODULES,
+	AGENT_BOT_READ_ONLY_MODULES,
 	AGENT_CONVERSATION_MODULES,
 	AGENT_RUNTIME_MODULES,
+	resolveBotManifest,
 	resolveConversationManifest,
 } from "../packages/agent-modules/manifest.ts";
 import {
+	type BotHostBridge,
 	type ChildSessionHook,
+	checkProposeOnlyCommands,
 	checkStandingApprovalCommands,
+	clearProposeOnlyPolicy,
 	type GlobalSlotStore,
+	getBotBridge,
 	getChildSessionHooks,
 	getHostConfig,
 	getOrchestrationBridge,
 	getOrCreateProcessSingleton,
+	getOrCreateProposeOnlyPolicyRegistry,
 	getOrCreateSessionModesRegistry,
-	getOrCreateStandingApprovalRegistry,
 	getOrCreateSwarmBoardsRegistry,
 	getStructuredUiRequest,
+	hasActiveProposeOnlyPolicies,
 	hasActiveStandingGrants,
 	hasAnySessionMode,
 	hasSessionMode,
@@ -33,8 +41,10 @@ import {
 	registerActiveDescendantsContributor,
 	resolveHostAgentDir,
 	resolveHostNodeHome,
+	setBotBridge,
 	setHostConfig,
 	setOrchestrationBridge,
+	setProposeOnlyPolicy,
 	setSessionMode,
 	setStructuredUiBridge,
 	subscribeActiveDescendants,
@@ -242,6 +252,7 @@ describe("agent-modules headless Stage-1 boundary & ratchet gates", () => {
 			"packages/agent-modules/delegation",
 			"packages/agent-modules/herder",
 			"packages/agent-modules/council",
+			"packages/agent-modules/selfdrive",
 			"plugins/pika-relay",
 		]) {
 			expect(existsSync(path.join(repoRoot, deleted)), `Cut legacy path must not exist: ${deleted}`).toBe(false);
@@ -344,13 +355,20 @@ describe("agent-modules headless Stage-1 boundary & ratchet gates", () => {
 		).toEqual([]);
 	});
 
-	it("hard-fails if pika/index.ts is not strictly last in AGENT_RUNTIME_MODULES or AGENT_CONVERSATION_MODULES", () => {
+	it("hard-fails if pika/index.ts is not strictly last in AGENT_RUNTIME_MODULES, AGENT_CONVERSATION_MODULES, or AGENT_BOT_MODULES", () => {
 		expect(AGENT_RUNTIME_MODULES.filter((entry) => entry === "./pika/index.ts")).toHaveLength(1);
 		expect(AGENT_RUNTIME_MODULES.at(-1)).toBe("./pika/index.ts");
 		expect(AGENT_CONVERSATION_MODULES.filter((entry) => entry === "./pika/index.ts")).toHaveLength(1);
 		expect(AGENT_CONVERSATION_MODULES.at(-1)).toBe("./pika/index.ts");
 		expect(resolveConversationManifest().runtimeModules.at(-1)).toBe("./pika/index.ts");
 		expect(resolveConversationManifest({ browser: true }).runtimeModules.at(-1)).toBe("./pika/index.ts");
+		expect(AGENT_BOT_MODULES.filter((entry) => entry === "./pika/index.ts")).toHaveLength(1);
+		expect(AGENT_BOT_MODULES.at(-1)).toBe("./pika/index.ts");
+		expect(AGENT_BOT_READ_ONLY_MODULES.filter((entry) => entry === "./pika/index.ts")).toHaveLength(1);
+		expect(AGENT_BOT_READ_ONLY_MODULES.at(-1)).toBe("./pika/index.ts");
+		expect(resolveBotManifest({ permissionMode: "read-only" }).runtimeModules.at(-1)).toBe("./pika/index.ts");
+		expect(resolveBotManifest({ permissionMode: "propose-only", tools: { browser: true, desktop: true } }).runtimeModules.at(-1)).toBe("./pika/index.ts");
+		expect(resolveBotManifest({ permissionMode: "full-access" }).runtimeModules.at(-1)).toBe("./pika/index.ts");
 	});
 
 	it("hard-fails on any process.env write or process.chdir() call in production sources", () => {
@@ -461,17 +479,17 @@ describe("runtime-registry contract", () => {
 
 		expect(setSessionMode("s1", "swarm", true, store)).toBe(true);
 		expect(setSessionMode("s1", "swarm", true, store)).toBe(false);
-		expect(setSessionMode("s1", "selfdrive", true, store)).toBe(true);
+		expect(setSessionMode("s1", "propose-only", true, store)).toBe(true);
 		expect(notified).toEqual(["s1", "s1"]);
-		expect(readSessionModes("s1", store)).toEqual(["selfdrive", "swarm"]);
+		expect(readSessionModes("s1", store)).toEqual(["propose-only", "swarm"]);
 		expect(hasSessionMode("s1", "swarm", store)).toBe(true);
-		expect(hasAnySessionMode("selfdrive", store)).toBe(true);
+		expect(hasAnySessionMode("propose-only", store)).toBe(true);
 
 		expect(setSessionMode("s1", "swarm", false, store)).toBe(true);
-		expect(readSessionModes("s1", store)).toEqual(["selfdrive"]);
-		expect(setSessionMode("s1", "selfdrive", false, store)).toBe(true);
+		expect(readSessionModes("s1", store)).toEqual(["propose-only"]);
+		expect(setSessionMode("s1", "propose-only", false, store)).toBe(true);
 		expect(readSessionModes("s1", store)).toEqual([]);
-		expect(hasAnySessionMode("selfdrive", store)).toBe(false);
+		expect(hasAnySessionMode("propose-only", store)).toBe(false);
 		expect(reg.modes.has("s1")).toBe(false);
 	});
 
@@ -497,25 +515,33 @@ describe("runtime-registry contract", () => {
 		expect(getChildSessionHooks(store)).toEqual([hookC]);
 	});
 
-	it("evaluates standing approval command guards and fails closed if a guard throws", () => {
+	it("evaluates propose-only policy command guards, fails closed on throws, and preserves deprecated aliases", () => {
 		const store: GlobalSlotStore = {};
+		expect(Symbol.keyFor(RUNTIME_REGISTRY_KEYS.proposeOnly)).toBe("pi-extensions.propose-only");
+		expect(hasActiveProposeOnlyPolicies(store)).toBe(false);
 		expect(hasActiveStandingGrants(store)).toBe(false);
+		expect(checkProposeOnlyCommands("git status", "/repo", store)).toBeUndefined();
 		expect(checkStandingApprovalCommands("git status", "/repo", store)).toBeUndefined();
 
-		const reg = getOrCreateStandingApprovalRegistry(store);
-		reg.grants.set("s1", {
-			id: "s1",
-			commonDir: "/repo/.git",
-			toplevel: "/repo",
-			text: "approved",
-			since: "2026-01-01T00:00:00Z",
-			checkCommand: (cmd) => (cmd.includes("git push") ? "No pushing in selfdrive" : undefined),
-		});
+		setProposeOnlyPolicy(
+			{
+				id: "s1",
+				commonDir: "/repo/.git",
+				toplevel: "/repo",
+				text: "propose-only",
+				since: "2026-01-01T00:00:00Z",
+				checkCommand: (cmd) => (cmd.includes("git push") ? "No pushing in propose-only" : undefined),
+			},
+			store,
+		);
+		expect(hasActiveProposeOnlyPolicies(store)).toBe(true);
 		expect(hasActiveStandingGrants(store)).toBe(true);
-		expect(checkStandingApprovalCommands("git status", "/repo", store)).toBeUndefined();
-		expect(checkStandingApprovalCommands("git push origin main", "/repo", store)).toBe("No pushing in selfdrive");
+		expect(checkProposeOnlyCommands("git status", "/repo", store)).toBeUndefined();
+		expect(checkProposeOnlyCommands("git push origin main", "/repo", store)).toBe("No pushing in propose-only");
+		expect(checkStandingApprovalCommands("git push origin main", "/repo", store)).toBe("No pushing in propose-only");
 
-		reg.grants.set("s2", {
+		const reg = getOrCreateProposeOnlyPolicyRegistry(store);
+		reg.policies.set("s2", {
 			id: "s2",
 			commonDir: "/repo/.git",
 			toplevel: "/repo",
@@ -525,7 +551,53 @@ describe("runtime-registry contract", () => {
 				throw new Error("guard exploded");
 			},
 		});
-		expect(checkStandingApprovalCommands("git status", "/repo", store)).toContain("guard exploded");
+		expect(checkProposeOnlyCommands("git status", "/repo", store)).toContain("guard exploded");
+
+		expect(clearProposeOnlyPolicy("s1", store)).toBe(true);
+		expect(clearProposeOnlyPolicy("s2", store)).toBe(true);
+		expect(clearProposeOnlyPolicy("missing", store)).toBe(false);
+		expect(hasActiveProposeOnlyPolicies(store)).toBe(false);
+	});
+
+	it("installs, validates, and clears BotHostBridge on the canonical bot-bridge slot", async () => {
+		const store: GlobalSlotStore = {};
+		expect(Symbol.keyFor(RUNTIME_REGISTRY_KEYS.botBridge)).toBe("pi-extensions.bot-bridge");
+		expect(getBotBridge(store)).toBeUndefined();
+
+		// Malformed objects missing required metadata or methods are ignored cleanly.
+		store[RUNTIME_REGISTRY_KEYS.botBridge] = { metadata: { botId: "" } };
+		expect(getBotBridge(store)).toBeUndefined();
+
+		const bridge: BotHostBridge = {
+			metadata: {
+				botId: "bot-1",
+				name: "Release Watcher",
+				slug: "release-watcher",
+				hostNodeId: "node-a",
+				hostNodeName: "Mac Studio",
+				permissionMode: "propose-only",
+				soulMd: "Watch release health.",
+				memoryMd: "Keep notes concise.",
+				triggerKind: "cron",
+			},
+			reportNeed: async () => ({ ok: true, needId: "need-1" }),
+			updateMemory: async () => ({ ok: true, hasUndo: true }),
+		};
+
+		setBotBridge(bridge, store);
+		const resolved = getBotBridge(store);
+		expect(resolved).toBe(bridge);
+		expect(await resolved?.reportNeed({ kind: "proposal", title: "Fix CI", body: "Ready" })).toEqual({
+			ok: true,
+			needId: "need-1",
+		});
+		expect(await resolved?.updateMemory({ memoryMd: "# Notes" })).toEqual({
+			ok: true,
+			hasUndo: true,
+		});
+
+		setBotBridge(undefined, store);
+		expect(getBotBridge(store)).toBeUndefined();
 	});
 
 	it("creates and reuses swarm boards and generic process singletons", () => {

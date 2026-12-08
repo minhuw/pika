@@ -19,7 +19,7 @@ it("creates the session modes registry on first read and reads what swarm mode p
 	delete global[SESSION_MODES];
 	const published: SessionModesRegistry = { modes: new Map([[ME, new Set(["swarm"])]]), listeners: new Set() };
 	global[SESSION_MODES] = published;
-	expect([sessionModes(), hasMode(ME, "swarm"), hasMode(LEAD, "swarm"), hasMode(undefined, "swarm"), hasMode(ME, "selfdrive")]).toEqual([published, true, false, false, false]);
+	expect([sessionModes(), hasMode(ME, "swarm"), hasMode(LEAD, "swarm"), hasMode(undefined, "swarm"), hasMode(ME, "propose-only")]).toEqual([published, true, false, false, false]);
 	published.modes.get(ME)!.delete("swarm");
 	expect(hasMode(ME, "swarm")).toBe(false);
 });

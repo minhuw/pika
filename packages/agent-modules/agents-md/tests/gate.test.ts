@@ -26,7 +26,7 @@ vi.mock("../lint.ts", async (importOriginal) => {
 
 import agentsMdExtension from "../index.ts";
 import {
-	applyEdits, CHOICES, isChildSession, isGatedContextFile, MAX_DIFF_LINES, reasons, reviewToolCall, SESSION_MODES_KEY, STANDING_APPROVAL_KEY, truncateDiff, unifiedDiff, userAway,
+	applyEdits, CHOICES, isChildSession, isGatedContextFile, MAX_DIFF_LINES, PROPOSE_ONLY_KEY, reasons, reviewToolCall, SESSION_MODES_KEY, truncateDiff, unifiedDiff, userAway,
 } from "../gate.ts";
 import { initGitRepo, makeTempDir } from "./support/git.ts";
 
@@ -58,7 +58,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	hooks.throwLint = false;
-	delete (globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY];
+	delete (globalThis as Record<symbol, unknown>)[PROPOSE_ONLY_KEY];
 	delete (globalThis as Record<symbol, unknown>)[SESSION_MODES_KEY];
 	rmSync(join(repo, "extensions"), { recursive: true, force: true });
 });
@@ -135,28 +135,28 @@ describe("sessions and the away state", () => {
 		expect(isChildSession({ mode: "tui", sessionManager: entries({ type: "custom", customType: "pi-extensions.session-link", data: { parentSessionId: "p" } }) })).toBe(true);
 	});
 
-	it("reads selfdrive's standing approvals without creating the registry", () => {
+	it("reads active propose-only policies without creating the registry", () => {
 		const global = globalThis as Record<symbol, unknown>;
 		expect(userAway()).toBe(false);
-		expect(STANDING_APPROVAL_KEY in global).toBe(false);
+		expect(PROPOSE_ONLY_KEY in global).toBe(false);
 		expect(SESSION_MODES_KEY in global).toBe(false);
-		global[STANDING_APPROVAL_KEY] = { grants: new Map() };
+		global[PROPOSE_ONLY_KEY] = { policies: new Map() };
 		expect(userAway()).toBe(false);
-		global[STANDING_APPROVAL_KEY] = { grants: new Map([["s", { id: "s" }]]) };
+		global[PROPOSE_ONLY_KEY] = { policies: new Map([["s", { id: "s" }]]) };
 		expect(userAway()).toBe(true);
 	});
 
-	it("reports userAway() as true when selfdrive is active in session-modes without a standing grant", () => {
+	it("reports userAway() as true when propose-only is active in session-modes without a policy entry", () => {
 		const global = globalThis as Record<symbol, unknown>;
 		expect(userAway()).toBe(false);
-		expect(STANDING_APPROVAL_KEY in global).toBe(false);
+		expect(PROPOSE_ONLY_KEY in global).toBe(false);
 		expect(SESSION_MODES_KEY in global).toBe(false);
 
 		const modes = new Map<string, Set<string>>([["s1", new Set(["swarm"])]]);
 		global[SESSION_MODES_KEY] = { modes, listeners: new Set() };
 		expect(userAway()).toBe(false);
 
-		modes.set("s2", new Set(["selfdrive"]));
+		modes.set("s2", new Set(["propose-only"]));
 		expect(userAway()).toBe(true);
 
 		modes.delete("s2");
@@ -208,20 +208,20 @@ describe("reviewToolCall", () => {
 		expect(ui.select).not.toHaveBeenCalled();
 	});
 
-	it("refuses the change without asking while the user is away", async () => {
-		(globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY] = { grants: new Map([["s", { id: "s" }]]) };
+	it("refuses the change without asking while propose-only policy is active", async () => {
+		(globalThis as Record<symbol, unknown>)[PROPOSE_ONLY_KEY] = { policies: new Map([["s", { id: "s" }]]) };
 		const { ctx, ui } = context({ answer: CHOICES.apply });
 		expect(await reviewToolCall("write", { path: "AGENTS.md", content: "x\n" }, ctx)).toEqual({
 			block: true,
-			reason: "The user is away (self-driving mode), and changes to AGENTS.md wait for their review. Do not make this change now; describe it in your report instead.",
+			reason: "Propose-only mode is active, and changes to AGENTS.md wait for user review. Do not make this change now; describe it in your report or proposal instead.",
 		});
 		expect(ui.select).not.toHaveBeenCalled();
 	});
 
-	it("refuses the change without asking when non-git selfdrive is active via session-modes only", async () => {
+	it("refuses the change without asking when propose-only is active via session-modes only", async () => {
 		const global = globalThis as Record<symbol, unknown>;
-		expect(STANDING_APPROVAL_KEY in global).toBe(false);
-		global[SESSION_MODES_KEY] = { modes: new Map([["non-git-session", new Set(["selfdrive"])]]), listeners: new Set() };
+		expect(PROPOSE_ONLY_KEY in global).toBe(false);
+		global[SESSION_MODES_KEY] = { modes: new Map([["non-git-session", new Set(["propose-only"])]]), listeners: new Set() };
 		const { ctx, ui } = context({ answer: CHOICES.apply });
 		expect(await reviewToolCall("write", { path: "AGENTS.md", content: "x\n" }, ctx)).toEqual({
 			block: true,
@@ -388,7 +388,7 @@ describe("reviewToolCall", () => {
 				expect(e.ui.select).toHaveBeenCalledTimes(1);
 			}
 
-			(globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY] = { grants: new Map([["s", { id: "s" }]]) };
+			(globalThis as Record<symbol, unknown>)[PROPOSE_ONLY_KEY] = { policies: new Map([["s", { id: "s" }]]) };
 			const away = context({ answer: CHOICES.apply });
 			expect(await reviewToolCall("write", { path: rel, content: "- Away write.\n" }, away.ctx)).toEqual({ block: true, reason: reasons.away(rel) });
 			expect(await reviewToolCall("edit", edit("- Rule 1.", "- Away edit.", rel), away.ctx)).toEqual({ block: true, reason: reasons.away(rel) });
@@ -420,7 +420,7 @@ describe("reviewToolCall", () => {
 		await checkBoth(interactive.ctx, reasons.rejected);
 		expect(interactive.ui.select).toHaveBeenCalledTimes(2);
 
-		(globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY] = { grants: new Map([["s", { id: "s" }]]) };
+		(globalThis as Record<symbol, unknown>)[PROPOSE_ONLY_KEY] = { policies: new Map([["s", { id: "s" }]]) };
 		const away = context({ answer: CHOICES.apply });
 		await checkBoth(away.ctx, reasons.away);
 		expect(away.ui.select).not.toHaveBeenCalled();
@@ -433,7 +433,7 @@ describe("reviewToolCall", () => {
 		for (const rel of paths) writeFileSync(join(repo, rel), "before\n");
 
 		for (const awayMode of [false, true]) {
-			if (awayMode) (globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY] = { grants: new Map([["s", { id: "s" }]]) };
+			if (awayMode) (globalThis as Record<symbol, unknown>)[PROPOSE_ONLY_KEY] = { policies: new Map([["s", { id: "s" }]]) };
 			const c = context({ answer: CHOICES.reject });
 			for (const rel of paths) {
 				expect(await reviewToolCall("write", { path: rel, content: "after\n" }, c.ctx), `write ${rel}`).toBeUndefined();

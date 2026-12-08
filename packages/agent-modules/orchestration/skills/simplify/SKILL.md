@@ -106,9 +106,9 @@ Surface the dependency order and the characterization tests a reduction needs fi
 
 Do not create abstractions merely to make a task look smaller. Deleting behavior based on an uncertain caller search is not mechanical.
 
-## Standing Approval
+## Propose-Only Policy
 
-When a tool result or Herder message says a standing authorization is in effect (self-driving mode), do not ask the user anything: settle open points yourself (including an unclear `--lang`) and write the assumptions you made into `goal.md`, or pass `decision` to `herder { action: "plan" }`. `herder { action: "findings" }` takes the recommended findings and their dependencies, and `herder { action: "plan" }` approves, without dialogs. Never call `herder { action: "deliver" }`; leave the verified run parked for the user.
+When a tool result or Herder message says a propose-only policy is in effect, do not ask the user anything: settle open points yourself (including an unclear `--lang`) and write the assumptions you made into `goal.md`, or pass `decision` to `herder { action: "plan" }`. `herder { action: "findings" }` takes the recommended findings and their dependencies, and `herder { action: "plan" }` approves, without dialogs. Never call `herder { action: "deliver" }`; leave the verified run parked for user review.
 
 ## Invocation Variants
 

@@ -2,7 +2,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-	getOrCreateStandingApprovalRegistry,
+	getOrCreateProposeOnlyPolicyRegistry,
 	hasSessionMode,
 	setStructuredUiBridge,
 } from "../../runtime-registry.ts";
@@ -11,7 +11,7 @@ import { baseRef, integrationRef } from "../src/herder/config.ts";
 import { createIntegrator, deliver, runHerderDag } from "../src/herder/engine.ts";
 import { openRun, registerHerder } from "../src/herder/index.ts";
 import { createRun } from "../src/herder/journal.ts";
-import { STANDING_DELIVER_BLOCKED_MESSAGE } from "../src/herder/ui.ts";
+import { PROPOSE_ONLY_DELIVER_BLOCKED_MESSAGE } from "../src/herder/ui.ts";
 import { OrchestrationKernel } from "../src/kernel.ts";
 import { loadRoles } from "../src/roles.ts";
 import { WorkerRuntime } from "../src/runtime.ts";
@@ -46,7 +46,7 @@ const SAMPLE_PLAN = `# Plan
 
 afterEach(() => {
 	setStructuredUiBridge(undefined);
-	getOrCreateStandingApprovalRegistry().grants.clear();
+	getOrCreateProposeOnlyPolicyRegistry().policies.clear();
 });
 
 describe("Herder unified engine on WorkerRuntime", () => {
@@ -157,7 +157,7 @@ describe("Herder unified engine on WorkerRuntime", () => {
 		expect(repo.worktreeCount()).toBe(1);
 	});
 
-	it("wires unified herder tool actions (start, plan via StructuredUiBridge, findings, background launch, standing deliver refusal, abort) and HostBridge", async () => {
+	it("wires unified herder tool actions (start, plan via StructuredUiBridge, findings, background launch, propose-only deliver refusal, abort) and HostBridge", async () => {
 		const repo = fixtures.create({ "README.md": "# tool test\n", "src/.keep": "" });
 		const runtime = new WorkerRuntime({
 			executor: async (ctx) => {
@@ -243,20 +243,20 @@ describe("Herder unified engine on WorkerRuntime", () => {
 		const launchMsg = h.sentMessages.find((m) => m.message.customType === HERDER_LAUNCH_MESSAGE_TYPE);
 		expect(launchMsg?.message.details).toMatchObject({ runId, launch: 1 });
 
-		// 5. Standing approval refuses deliver with exact selfdrive message
-		getOrCreateStandingApprovalRegistry().grants.set("herder-tool-1", {
+		// 5. Propose-only policy refuses deliver so verified worktrees stay parked for review
+		getOrCreateProposeOnlyPolicyRegistry().policies.set("herder-tool-1", {
 			id: "herder-tool-1",
 			commonDir: repo.commonDir,
 			toplevel: repo.dir,
-			text: "standing grant",
+			text: "bot propose-only policy",
 			since: new Date(Date.now() - 10_000).toISOString(),
 		});
 		await expect(tool.execute("d-1", { action: "deliver" }, undefined, undefined, h.ctx)).rejects.toThrow(
-			STANDING_DELIVER_BLOCKED_MESSAGE,
+			PROPOSE_ONLY_DELIVER_BLOCKED_MESSAGE,
 		);
 
 		// 6. Abort via OrchestrationHostBridge stopTarget cleans up worktrees & refs
-		getOrCreateStandingApprovalRegistry().grants.clear();
+		getOrCreateProposeOnlyPolicyRegistry().policies.clear();
 		const stopRes = await kernel.bridge.stopTarget("herder-tool-1", { kind: "herder_run", runId });
 		expect(stopRes).toEqual({ ok: true, stopped: true });
 		expect(openRun(repo.commonDir, runId).state().status).toBe("abandoned");
