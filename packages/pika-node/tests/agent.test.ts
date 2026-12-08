@@ -536,7 +536,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		const commandNames = new Set((attached.availableCommands ?? []).map((cmd) => cmd.name));
 		expect(commandNames.has("compact")).toBe(true);
 		expect(commandNames.has("new")).toBe(true);
-		expect(commandNames.has("selfdrive")).toBe(true);
+		expect(commandNames.has("selfdrive")).toBe(false);
 		expect(commandNames.has("goal")).toBe(true);
 		expect(commandNames.has("swarm")).toBe(true);
 		expect(commandNames.has("workspace")).toBe(true);
@@ -588,30 +588,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		const afterSwarmOn = await swarmOnWait;
 		expect((afterSwarmOn.agent as AgentInfo).sessionModes).toContain("swarm");
 
-		// 4. Headless `/selfdrive` command opens confirm UI without RPC timeout, publishes `selfdrive` mode on confirm, and clears on `/selfdrive off`
-		const confirmWait = nextStatus(c, agent.agentId, (a) => a.pendingRequests.some((r) => r.method === "confirm"), "selfdrive confirm request");
-		const sdReply = await c.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
-			agentId: agent.agentId,
-			command: { type: "prompt", message: "/selfdrive" },
-		});
-		expect(sdReply.response.data?.disposition).toBe("waiting_ui");
-		const confirmStatus = await confirmWait;
-		const confirmReq = (confirmStatus.agent as AgentInfo).pendingRequests.find((r) => r.method === "confirm")!;
-		const sdOnWait = nextStatus(c, agent.agentId, (a) => (a.sessionModes ?? []).includes("selfdrive"), "selfdrive mode active");
-		await c.request("agent.respond", {
-			agentId: agent.agentId,
-			requestId: confirmReq.id,
-			response: { confirmed: true },
-		});
-		const afterSelfdriveOn = await sdOnWait;
-		expect((afterSelfdriveOn.agent as AgentInfo).sessionModes).toContain("selfdrive");
-
-		const sdOffWait = nextStatus(c, agent.agentId, (a) => !(a.sessionModes ?? []).includes("selfdrive") && a.runState === "idle", "selfdrive mode off");
-		await c.request("agent.command", { agentId: agent.agentId, command: { type: "prompt", message: "/selfdrive off" } });
-		const afterSelfdriveOff = await sdOffWait;
-		expect((afterSelfdriveOff.agent as AgentInfo).sessionModes ?? []).not.toContain("selfdrive");
-
-		// 5. Normal turns update live contextUsage, then set_thinking_level + set_model + compact + new_session + /new emit live status updates
+		// 4. Normal turns update live contextUsage, then set_thinking_level + set_model + compact + new_session + /new emit live status updates
 		const turn1Wait = nextStatus(c, agent.agentId, (a) => a.runState === "idle" && (a.contextUsage?.tokens ?? 0) > 0, "contextUsage populated after turn 1", 10_000);
 		await c.request("agent.command", {
 			agentId: agent.agentId,
@@ -1219,48 +1196,12 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		});
 		await Promise.all([swarmOnSnap, swarmOnStatus]);
 
-		// 4. Typed `set_selfdrive` opens confirm dialog without RPC timeout and clears cleanly on `enabled: false`.
-		const confirmWait = nextStatus(
-			c,
-			"a3333333333333333",
-			(a) => a.pendingRequests.some((r) => r.method === "confirm"),
-			"typed set_selfdrive confirm request",
-		);
-		const sdEnableReply = await c.request<{ response: { command: string; data?: Record<string, unknown> } }>("agent.command", {
+		// 4. Retired `set_selfdrive` command returns clean `unsupported` error without disconnecting or crashing.
+		const sdErr = await c.requestError("agent.command", {
 			agentId: "a3333333333333333",
 			command: { type: "orchestration", action: "set_selfdrive", enabled: true },
 		});
-		expect(sdEnableReply.response.command).toBe("orchestration");
-		expect(sdEnableReply.response.data?.disposition).toBe("waiting_ui");
-		const confirmStatus = await confirmWait;
-		const confirmReq = (confirmStatus.agent as AgentInfo).pendingRequests.find((r) => r.method === "confirm")!;
-
-		const sdOnStatus = nextStatus(
-			c,
-			"a3333333333333333",
-			(a) => (a.sessionModes ?? []).includes("selfdrive"),
-			"selfdrive enabled via typed command",
-		);
-		await c.request("agent.respond", {
-			agentId: "a3333333333333333",
-			requestId: confirmReq.id,
-			response: { confirmed: true },
-		});
-		await sdOnStatus;
-
-		const sdOffStatus = nextStatus(
-			c,
-			"a3333333333333333",
-			(a) => !(a.sessionModes ?? []).includes("selfdrive") && a.runState === "idle",
-			"selfdrive disabled via typed command",
-		);
-		const sdDisableReply = await c.request<{ response: { command: string; data?: Record<string, unknown> } }>("agent.command", {
-			agentId: "a3333333333333333",
-			command: { type: "orchestration", action: "set_selfdrive", enabled: false },
-		});
-		expect(sdDisableReply.response.data?.action).toBe("set_selfdrive");
-		expect(sdDisableReply.response.data?.enabled).toBe(false);
-		await sdOffStatus;
+		expect(sdErr.code).toBe("unsupported");
 
 		// 5. Unknown worker stop via typed command returns a clean error; Conversation rejects orchestration commands cleanly.
 		const missingWorkerErr = await c.requestError("agent.command", {

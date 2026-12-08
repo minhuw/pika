@@ -55,15 +55,29 @@ export interface RelayIncomingMessage {
 	payload?: Record<string, unknown>;
 }
 
+export interface RelayBotRoomMessage {
+	room: string;
+	messageId: string;
+	text: string;
+	fromSessionId?: string;
+	fromName?: string;
+	fromBotId?: string;
+	toSessionId?: string;
+}
+
 export interface RelayClientOptions {
 	paths: Paths;
 	getServer: () => ServerConfig | undefined;
 	getCatalog: () => CatalogAgentRecord[];
+	/** Optional enabled Bot chatroom entries merged into `session.upsert` for `@<slug>` routing. */
+	getBotCatalog?: () => RelayCatalogEntry[];
 	/**
 	 * Wakes a hibernated (or live) session and durably commits receipt of the incoming Relay message.
 	 * MUST throw if durable receipt fails so `ack` is NOT sent and the hub retries later.
 	 */
 	deliverMessage: (message: RelayIncomingMessage) => Promise<void>;
+	/** Handles incoming chatroom messages for enabled bots subscribed to `room` (`@<slug>` mentions). */
+	handleBotRoomMessage?: (message: RelayBotRoomMessage) => Promise<boolean>;
 	/**
 	 * Applies authoritative `workspace.sync` / `agent.sync` Workspace assignments pushed by the hub (RFC-008 §4.2).
 	 */
@@ -106,10 +120,10 @@ export function sanitizeSessionUpsertFrame(frame: Record<string, unknown>): Reco
 	return { ...frame, sessions };
 }
 
-/** Converts catalog coding-Agent records to Relay v2 `session.upsert` entries (excluding Conversations and managed rooms). */
+/** Converts catalog coding-Agent records to Relay v2 `session.upsert` entries (excluding Conversations, Bots, and managed rooms). */
 export function toRelayCatalogEntries(records: readonly CatalogAgentRecord[]): RelayCatalogEntry[] {
 	return records
-		.filter((rec) => rec.kind !== "conversation")
+		.filter((rec) => rec.kind !== "conversation" && rec.kind !== "bot")
 		.slice(0, LIMITS.maxCatalogAgents)
 		.map((rec) => ({
 			sessionId: rec.sessionId,
@@ -123,7 +137,7 @@ export function toRelayCatalogEntries(records: readonly CatalogAgentRecord[]): R
 
 /** Converts a catalog record to a Relay v2 `agent.upsert` / `agent.sync` entry (RFC-008 §4.2). */
 export function toRelayAgentSyncEntry(record: CatalogAgentRecord): RelayAgentSyncEntry {
-	const kind: AgentKind = record.kind === "conversation" ? "conversation" : "agent";
+	const kind: AgentKind = record.kind === "conversation" ? "conversation" : record.kind === "bot" ? "bot" : "agent";
 	const seen = new Set<string>();
 	const sessionIds: string[] = [];
 	for (const sid of [record.rootSessionId, ...(record.sessionIds ?? []), record.sessionId]) {
@@ -460,13 +474,24 @@ export class RelayV2Client {
 		}
 	}
 
-	/** Batches all catalog coding sessions into `<= 64 KiB` `session.upsert` frames and sends them over `/api/relay/v2/connect`. */
+	/** Batches all catalog coding sessions + subscribed bots into `<= 64 KiB` `session.upsert` frames and sends them over `/api/relay/v2/connect`. */
 	syncCatalog(): void {
-		const entries = toRelayCatalogEntries(this.#options.getCatalog());
+		const entries = [...toRelayCatalogEntries(this.#options.getCatalog()), ...(this.#options.getBotCatalog?.() ?? [])];
 		const batches = batchSessionUpserts(entries, MAX_RELAY_UPSERT_BATCH_BYTES);
 		for (const batch of batches) {
 			this.sendRaw(batch);
 		}
+	}
+
+	/** Posts a chatroom reply from a bot over Relay v2. */
+	sendRoomMessage(params: { fromSessionId: string; room: string; text: string; replyTo?: string }): boolean {
+		return this.sendRaw({
+			type: "send",
+			fromSessionId: params.fromSessionId,
+			room: params.room,
+			text: params.text,
+			...(params.replyTo ? { replyTo: params.replyTo } : {}),
+		});
 	}
 
 	/** Processes one decoded Relay v2 frame from the hub (exported for direct unit testing too). */
@@ -503,7 +528,68 @@ export class RelayV2Client {
 		}
 
 		const toSessionId = typeof frame.toSessionId === "string" ? frame.toSessionId : "";
-		const messageId = typeof frame.messageId === "string" ? frame.messageId : "";
+		const messageId =
+			typeof frame.messageId === "string" && frame.messageId
+				? frame.messageId
+				: typeof frame.id === "string" && frame.id
+					? frame.id
+					: "";
+		const fromObj =
+			frame.from && typeof frame.from === "object" && !Array.isArray(frame.from)
+				? (frame.from as Record<string, unknown>)
+				: undefined;
+		const fromSessionId =
+			typeof frame.fromSessionId === "string"
+				? frame.fromSessionId
+				: typeof fromObj?.sessionId === "string"
+					? fromObj.sessionId
+					: undefined;
+		const fromName = typeof fromObj?.name === "string" ? fromObj.name : undefined;
+		const fromBotId = typeof fromObj?.botId === "string" ? fromObj.botId : undefined;
+		const roomName = typeof frame.room === "string" ? frame.room : "";
+		const textBody = typeof frame.text === "string" ? frame.text : "";
+
+		// Chatroom `@<slug>` bot trigger path (`docs/specs/BOTS.md` §4.4)
+		if (roomName && textBody && messageId && this.#options.handleBotRoomMessage) {
+			const botRoomMsg: RelayBotRoomMessage = {
+				room: roomName,
+				messageId,
+				text: textBody,
+				...(fromSessionId ? { fromSessionId } : {}),
+				...(fromName ? { fromName } : {}),
+				...(fromBotId ? { fromBotId } : {}),
+				...(toSessionId ? { toSessionId } : {}),
+			};
+			if (toSessionId.startsWith("bot_")) {
+				const dedupeKey = RelayDedupeLog.key(toSessionId, messageId);
+				if (this.#dedupe.has(toSessionId, messageId)) {
+					this.sendRaw({ type: "ack", sessionId: toSessionId, messageId });
+					return;
+				}
+				if (this.#inFlightDeliveries.has(dedupeKey)) return;
+				this.#inFlightDeliveries.add(dedupeKey);
+				try {
+					await this.#options.handleBotRoomMessage(botRoomMsg);
+					this.#dedupe.commit(toSessionId, messageId);
+					this.sendRaw({ type: "ack", sessionId: toSessionId, messageId });
+				} catch (error) {
+					this.#log(
+						`relay v2 bot delivery deferred for ${toSessionId}/${messageId}: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				} finally {
+					this.#inFlightDeliveries.delete(dedupeKey);
+				}
+				return;
+			}
+			// Non-targeted room message or message addressed to another session: also evaluate bot `@<slug>` triggers safely.
+			await this.#options.handleBotRoomMessage(botRoomMsg).catch((error) => {
+				this.#log(
+					`relay v2 bot chatroom check failed for ${roomName}/${messageId}: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			});
+			if (!toSessionId) return;
+		}
+
 		if (!toSessionId || !messageId) return;
 
 		const dedupeKey = RelayDedupeLog.key(toSessionId, messageId);

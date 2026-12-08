@@ -40,13 +40,20 @@ import {
 	type ExtensionUIContext,
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { resolveConversationManifest, resolveRuntimeManifest } from "@pika/agent-modules/manifest";
+import {
+	resolveBotManifest,
+	resolveConversationManifest,
+	resolveRuntimeManifest,
+	type BotManifestPermissionMode,
+	type BotManifestTools,
+} from "@pika/agent-modules/manifest";
 import {
 	getHostConfig,
 	getOrchestrationBridge,
 	getOrCreateSessionModesRegistry,
 	readActiveDescendants,
 	readSessionModes,
+	setBotBridge,
 	setBrowserHumanLeaseSlot,
 	setDesktopHumanLeaseSlot,
 	setFffBackendSlot,
@@ -54,6 +61,11 @@ import {
 	setRelayIpcBridge,
 	setStructuredUiBridge,
 	subscribeActiveDescendants,
+	type BotReportNeedInput,
+	type BotReportNeedResult,
+	type BotSessionMetadata,
+	type BotUpdateMemoryInput,
+	type BotUpdateMemoryResult,
 	type OrchestrationHostBridge,
 	type OrchestrationStateSnapshot,
 	type OrchestrationStopTarget,
@@ -76,6 +88,7 @@ import {
 	type AgentStopTaskResult,
 	type AgentTelemetrySnapshot,
 	type AgentUIResponse,
+	type BotToolsConfig,
 	type ConversationTools,
 	type DiffReviewPayload,
 	type ErrorCode,
@@ -155,6 +168,10 @@ export interface WorkerInitMessage {
 	sessionDir: string;
 	sessionKind?: AgentKind;
 	conversationTools?: ConversationTools;
+	botMetadata?: BotSessionMetadata;
+	botTools?: BotToolsConfig;
+	/** Maximum completed turns before aborting an automated bot run. */
+	maxTurns?: number;
 	sessionFile?: string;
 	name?: string;
 	provider?: string;
@@ -167,9 +184,7 @@ export interface WorkerInitMessage {
 	idleHibernateMs?: number;
 	/** Shorter initial idle timeout for prewarmed workers; promoted permanently to `idleHibernateMs` on first `command`. */
 	initialIdleHibernateMs?: number;
-	/** Optional initial `/selfdrive` enablement dispatched right after `bindSession()` + `ready` (coding agents only). */
-	initialSelfdrive?: boolean;
-	/** Optional initial prompt dispatched right after `bindSession()` + `ready` (and optional `initialSelfdrive`). */
+	/** Optional initial prompt dispatched right after `bindSession()` + `ready`. */
 	initialPrompt?: AgentInitialPrompt;
 	coalesceMs?: number;
 	telemetryThrottleMs?: number;
@@ -189,6 +204,8 @@ export type ParentToWorkerMessage =
 	| { type: "relay.frame"; handleId: string; frame: Record<string, unknown> }
 	| { type: "relay.close"; handleId: string; code?: number; reason?: string }
 	| { type: "relay.http_reply"; callId: string; ok: boolean; value?: unknown; error?: string }
+	| { type: "bot.report_need_reply"; callId: string; result: BotReportNeedResult }
+	| { type: "bot.update_memory_reply"; callId: string; result: BotUpdateMemoryResult }
 	| { type: "lease.browser"; sessionId: string; lease: unknown }
 	| { type: "lease.desktop"; lease: unknown }
 	| { type: "stats.query"; reqId: string }
@@ -226,6 +243,8 @@ export type WorkerToParentMessage =
 	| { type: "relay.send"; handleId: string; frame: Record<string, unknown> }
 	| { type: "relay.disconnect"; handleId: string }
 	| { type: "relay.http"; callId: string; options: Record<string, unknown> }
+	| { type: "bot.report_need"; callId: string; botId: string; runId?: string; input: BotReportNeedInput }
+	| { type: "bot.update_memory"; callId: string; botId: string; runId?: string; input: BotUpdateMemoryInput }
 	| { type: "stats.reply"; reqId: string; rssBytes: number; heapUsedBytes: number; rawSdkDeltas: number; coalescedWsFrames: number; activeOneShotProcesses: number; activeServiceProcesses: number; activeDescendants?: number }
 	| { type: "hibernating" }
 	| { type: "hibernate_declined"; reqId?: string; activeDescendants: number; reason: string }
@@ -553,6 +572,22 @@ export function resolveConversationModulePaths(tools?: Partial<ConversationTools
 	return resolveManifestPaths(resolveConversationManifest(normalizeConversationTools(tools)), "AGENT_CONVERSATION_MODULES");
 }
 
+/**
+ * Resolves the `packages/agent-modules/` paths for a Bot session (`kind: "bot"`),
+ * enforcing `./pika/index.ts` strictly last and permission-mode profile selection.
+ */
+export function resolveBotModulePaths(options: {
+	permissionMode?: BotManifestPermissionMode;
+	tools?: BotManifestTools;
+} = {}): {
+	modulesDir: string;
+	extensionPaths: string[];
+	skillPaths: string[];
+	promptPaths: string[];
+} {
+	return resolveManifestPaths(resolveBotManifest(options), "AGENT_BOT_MODULES");
+}
+
 /** Whether `toolName` is permitted for a Conversation under `tools` (RFC-008 §4.4). */
 export function isConversationToolAllowed(toolName: string, tools: ConversationTools): boolean {
 	if (CONVERSATION_EXCLUDED_BUILTIN_SET.has(toolName)) return false;
@@ -670,11 +705,38 @@ export function createConversationToolGuardExtension(
 }
 
 /**
+ * Extension factory enforcing `maxTurns` on bounded automated Bot runs:
+ * counts completed turns and blocks further tool calls + triggers abort once the budget is reached.
+ */
+export function createBotMaxTurnsGuardExtension(maxTurns: number, onLimitReached: () => void): ExtensionFactory {
+	return (pi) => {
+		let completedTurns = 0;
+		let tripped = false;
+		pi.on("turn_end", () => {
+			completedTurns++;
+			if (!tripped && completedTurns >= maxTurns) {
+				tripped = true;
+				onLimitReached();
+			}
+		});
+		pi.on("tool_call", () => {
+			if (tripped || completedTurns >= maxTurns) {
+				return {
+					block: true,
+					reason: `Bot run reached its maxTurns limit (${maxTurns}).`,
+				};
+			}
+			return undefined;
+		});
+	};
+}
+
+/**
  * Computes total live active descendants for an `agent-host` worker:
  * `Math.max(readActiveDescendants(), getOrchestrationBridge()?.countActive() ?? 0)`
  * (avoiding double-counting since `orchestration` registers an `activeDescendants` contributor,
  * while still protecting against hibernation if a bridge is installed standalone) +
- * `activeOneShotProcesses` + active autonomous modes (`selfdrive` / `goal`).
+ * `activeOneShotProcesses` + active autonomous modes (`goal`).
  */
 export function computeTotalActiveDescendants(sessionId: string | undefined, activeOneShotProcesses: number): number {
 	const registryCount = readActiveDescendants();
@@ -687,7 +749,7 @@ export function computeTotalActiveDescendants(sessionId: string | undefined, act
 	} catch {
 		bridgeCount = 0;
 	}
-	const blockingModes = readSessionModes(sessionId).filter((m) => m === "selfdrive" || m === "goal").length;
+	const blockingModes = readSessionModes(sessionId).filter((m) => m === "goal").length;
 	return Math.max(registryCount, bridgeCount) + Math.max(0, Math.floor(activeOneShotProcesses)) + blockingModes;
 }
 
@@ -1117,6 +1179,8 @@ async function runWorkerMain(): Promise<void> {
 
 	const pendingFff = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
 	const pendingRelayHttp = new Map<string, { path?: string; resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+	const pendingBotNeed = new Map<string, { resolve: (v: BotReportNeedResult) => void; timer: NodeJS.Timeout }>();
+	const pendingBotMemory = new Map<string, { resolve: (v: BotUpdateMemoryResult) => void; timer: NodeJS.Timeout }>();
 	const relayHandles = new Map<
 		string,
 		{
@@ -1289,6 +1353,17 @@ async function runWorkerMain(): Promise<void> {
 		unsubActiveDescendants?.();
 		unsubActiveDescendants = undefined;
 		if (idleTimer) clearTimeout(idleTimer);
+		for (const [callId, entry] of pendingBotNeed.entries()) {
+			clearTimeout(entry.timer);
+			entry.resolve({ ok: false, error: "worker hibernating" });
+			pendingBotNeed.delete(callId);
+		}
+		for (const [callId, entry] of pendingBotMemory.entries()) {
+			clearTimeout(entry.timer);
+			entry.resolve({ ok: false, error: "worker hibernating" });
+			pendingBotMemory.delete(callId);
+		}
+		setBotBridge(undefined);
 		telemetryBroadcaster?.cancel();
 		flushSessionEntries();
 		coalescer?.flush();
@@ -1465,7 +1540,60 @@ async function runWorkerMain(): Promise<void> {
 			...(sessionKind === "conversation"
 				? { conversationTools: { ...currentConversationTools }, optionalModules: undefined }
 				: {}),
+			...(sessionKind === "bot"
+				? {
+						botId: init.botMetadata?.botId ?? init.hostConfig.botId,
+						botPermissionMode: init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode,
+						optionalModules: undefined,
+					}
+				: {}),
 		});
+
+		// 1b. Native Bot Host Bridge (`Symbol.for("pi-extensions.bot-bridge")`) over Node IPC
+		if (sessionKind === "bot" && init.botMetadata) {
+			const botMeta: BotSessionMetadata = { ...init.botMetadata };
+			setBotBridge({
+				metadata: botMeta,
+				reportNeed: (input: BotReportNeedInput): Promise<BotReportNeedResult> => {
+					const callId = `bneed-${randomBytes(6).toString("hex")}`;
+					return new Promise<BotReportNeedResult>((resolvePromise) => {
+						const timer = setTimeout(() => {
+							pendingBotNeed.delete(callId);
+							resolvePromise({ ok: false, error: "bot_report_need timed out waiting for daemon" });
+						}, 15_000);
+						timer.unref();
+						pendingBotNeed.set(callId, { resolve: resolvePromise, timer });
+						sendToParent({
+							type: "bot.report_need",
+							callId,
+							botId: botMeta.botId,
+							...(botMeta.runId ? { runId: botMeta.runId } : {}),
+							input,
+						});
+					});
+				},
+				updateMemory: (input: BotUpdateMemoryInput): Promise<BotUpdateMemoryResult> => {
+					const callId = `bmem-${randomBytes(6).toString("hex")}`;
+					return new Promise<BotUpdateMemoryResult>((resolvePromise) => {
+						const timer = setTimeout(() => {
+							pendingBotMemory.delete(callId);
+							resolvePromise({ ok: false, error: "bot_update_memory timed out waiting for daemon" });
+						}, 15_000);
+						timer.unref();
+						pendingBotMemory.set(callId, { resolve: resolvePromise, timer });
+						sendToParent({
+							type: "bot.update_memory",
+							callId,
+							botId: botMeta.botId,
+							...(botMeta.runId ? { runId: botMeta.runId } : {}),
+							input,
+						});
+					});
+				},
+			});
+		} else {
+			setBotBridge(undefined);
+		}
 
 		// 2. Live human leases
 		if (init.browserLeases && typeof init.browserLeases === "object") {
@@ -1613,6 +1741,8 @@ async function runWorkerMain(): Promise<void> {
 		});
 		const trustStore = new ProjectTrustStore(init.agentDir);
 		const isConversation = sessionKind === "conversation";
+		const isBot = sessionKind === "bot";
+		const isAutomatedBotRun = isBot && init.botMetadata?.triggerKind !== "chat";
 		const initialProjectTrusted =
 			!isConversation && (trustStore.get(init.cwd) === true || !hasTrustRequiringProjectResources(init.cwd));
 		const settingsManager = SettingsManager.create(init.cwd, init.agentDir, {
@@ -1620,7 +1750,7 @@ async function runWorkerMain(): Promise<void> {
 		});
 		let projectTrustPromise: Promise<void> | undefined;
 		ensureProjectTrust = async (session: AgentSession): Promise<void> => {
-			if (isConversation) return;
+			if (isConversation || isAutomatedBotRun) return;
 			const targetCwd = init.cwd;
 			if (!hasTrustRequiringProjectResources(targetCwd)) return;
 			const existingTrust = trustStore.get(targetCwd);
@@ -1668,9 +1798,21 @@ async function runWorkerMain(): Promise<void> {
 			? { extensionPaths: [] as string[], skillPaths: [] as string[], promptPaths: [] as string[] }
 			: isConversation
 				? resolveConversationModulePaths(currentConversationTools)
-				: resolveAgentModulePaths(resolveEnabledOptionalModules(init.hostConfig.optionalModules));
+				: isBot
+					? resolveBotModulePaths({
+							permissionMode: init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only",
+							...(init.botTools ? { tools: init.botTools } : {}),
+						})
+					: resolveAgentModulePaths(resolveEnabledOptionalModules(init.hostConfig.optionalModules));
 
 		const extraFactories: ExtensionFactory[] = [];
+		if (isBot && typeof init.maxTurns === "number" && Number.isSafeInteger(init.maxTurns) && init.maxTurns > 0) {
+			extraFactories.push(
+				createBotMaxTurnsGuardExtension(init.maxTurns, () => {
+					void runtime?.session.abort().catch(() => {});
+				}),
+			);
+		}
 		if (init.injectFauxProvider) {
 			const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import("@earendil-works/pi-ai/providers/faux");
 			const faux = fauxProvider({
@@ -1715,7 +1857,7 @@ async function runWorkerMain(): Promise<void> {
 					signal?.addEventListener("abort", onAbort, { once: true });
 				});
 			const respond = async (
-				context: { messages: readonly unknown[] },
+				context: { systemPrompt?: string; messages: readonly unknown[] },
 				streamOptions?: { signal?: AbortSignal },
 			) => {
 				faux.appendResponses([respond]);
@@ -1744,6 +1886,22 @@ async function runWorkerMain(): Promise<void> {
 					);
 				}
 				const text = last?.role === "user" ? extractText(last.content).trim() : "";
+				if (text.startsWith("__FAUX_ECHO_SYSTEM__")) {
+					const sysParts: string[] = [];
+					if (typeof context?.systemPrompt === "string" && context.systemPrompt) sysParts.push(context.systemPrompt);
+					for (const m of messages) {
+						const rec = m as { role?: string; content?: unknown; sections?: Record<string, string> };
+						if (rec?.role !== "system") continue;
+						if (rec.sections && typeof rec.sections === "object") {
+							for (const val of Object.values(rec.sections)) {
+								if (typeof val === "string" && val) sysParts.push(val);
+							}
+						}
+						const t = extractText(rec.content);
+						if (t) sysParts.push(t);
+					}
+					return fauxAssistantMessage(sysParts.join("\n\n"));
+				}
 				if (text.startsWith("__FAUX_LIST_TOOLS__")) {
 					return fauxAssistantMessage(JSON.stringify({ tools }));
 				}
@@ -1807,6 +1965,40 @@ async function runWorkerMain(): Promise<void> {
 				builtinFactories.push(
 					createConversationToolGuardExtension(() => currentConversationTools, loadedConversationTools.mcp),
 				);
+			} else if (isBot) {
+				const botMode = init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only";
+				const isMemoryUpkeep = init.botMetadata?.triggerKind === "memory_upkeep";
+				if (isMemoryUpkeep) {
+					builtinFactories = [...extraFactories];
+				} else if (botMode === "read-only") {
+					builtinFactories = [];
+					if (init.botTools?.mcp || init.botTools?.web) {
+						builtinFactories.push(
+							createMcpExtension(
+								init.botTools?.mcp
+									? {}
+									: {
+											loadConfig: () => ({
+												servers: [],
+												errors: [],
+												autoEnableCodemode: false,
+											}),
+										},
+							),
+						);
+					}
+					if (init.botTools?.mcp) {
+						builtinFactories.push(createToolSearchExtension());
+					}
+					builtinFactories.push(...extraFactories);
+				} else {
+					builtinFactories = [
+						createMcpExtension(),
+						createCodemodeExtension(),
+						createToolSearchExtension(),
+						...extraFactories,
+					];
+				}
 			} else {
 				builtinFactories = [
 					createMcpExtension(),
@@ -2075,35 +2267,28 @@ async function runWorkerMain(): Promise<void> {
 		pushCurrentOrchestrationSnapshot(runtime.session.sessionId);
 		resetIdleTimer();
 
-		if ((init.initialSelfdrive && !isConversation) || init.initialPrompt) {
+		if (init.initialPrompt) {
 			let resolveBootstrap!: () => void;
 			initialBootstrapPromise = new Promise<void>((res) => {
 				resolveBootstrap = res;
 			});
 			void (async () => {
 				try {
-					if (init.initialSelfdrive && !isConversation) {
-						await runPromptCommand({ message: "/selfdrive" });
-					}
-					if (init.initialPrompt) {
-						let settledTurn: Promise<void> | undefined;
-						await runPromptCommand(
-							{
-								message: init.initialPrompt.message,
-								...(init.initialPrompt.images ? { images: init.initialPrompt.images } : {}),
+					let settledTurn: Promise<void> | undefined;
+					await runPromptCommand(
+						{
+							message: init.initialPrompt!.message,
+							...(init.initialPrompt!.images ? { images: init.initialPrompt!.images } : {}),
+						},
+						{
+							onTurnPromise: (turnPromise) => {
+								settledTurn = turnPromise;
 							},
-							{
-								onTurnPromise: (turnPromise) => {
-									settledTurn = turnPromise;
-								},
-							},
-						);
-						resolveBootstrap();
-						if (settledTurn) {
-							await settledTurn;
-						}
-					} else {
-						resolveBootstrap();
+						},
+					);
+					resolveBootstrap();
+					if (settledTurn) {
+						await settledTurn;
 					}
 					sendToParent({ type: "initial_prompt_done" });
 				} catch (error) {
@@ -2187,7 +2372,7 @@ async function runWorkerMain(): Promise<void> {
 				rejectAck(error instanceof Error ? error : new Error(String(error)));
 			};
 
-			// If an extension slash command (e.g. `/selfdrive`) awaits a UI dialog before returning,
+			// If an extension slash command awaits a UI dialog before returning,
 			// acknowledge the prompt RPC immediately so the caller never times out while the user decides.
 			const onUi = () => replyOk({ disposition: "waiting_ui" });
 			promptUiListeners.add(onUi);
@@ -2345,12 +2530,7 @@ async function runWorkerMain(): Promise<void> {
 				}
 				case "orchestration": {
 					if (command.action === "set_selfdrive") {
-						if (sessionKind === "conversation" || !session.extensionRunner?.getCommand?.("selfdrive")) {
-							replyErr("unsupported", "selfdrive is not available in this session");
-							return;
-						}
-						const res = await runPromptCommand({ message: command.enabled ? "/selfdrive" : "/selfdrive off" });
-						replyOk({ action: command.action, enabled: command.enabled, ...res });
+						replyErr("unsupported", "selfdrive is retired in favor of Pika Bots");
 						return;
 					}
 					ensureOrchestrationSubscription();
@@ -2524,6 +2704,22 @@ async function runWorkerMain(): Promise<void> {
 					}
 					pending.resolve(msg.value);
 				} else pending.reject(new Error(msg.error ?? "relay http call failed"));
+				return;
+			}
+			case "bot.report_need_reply": {
+				const pending = pendingBotNeed.get(msg.callId);
+				if (!pending) return;
+				pendingBotNeed.delete(msg.callId);
+				clearTimeout(pending.timer);
+				pending.resolve(msg.result);
+				return;
+			}
+			case "bot.update_memory_reply": {
+				const pending = pendingBotMemory.get(msg.callId);
+				if (!pending) return;
+				pendingBotMemory.delete(msg.callId);
+				clearTimeout(pending.timer);
+				pending.resolve(msg.result);
 				return;
 			}
 			case "lease.browser": {

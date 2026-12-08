@@ -16,6 +16,7 @@ import {
 	timing,
 	toBase64Url,
 	type Body,
+	type BotWebhookDeliveryRecord,
 	type ChannelCloseCode,
 	type ClientRole,
 	type NodeMessage,
@@ -371,6 +372,17 @@ export class Link {
 				void this.#syncMagpieRevision(rev);
 				return;
 			}
+			if (rec.type === "bot_sync") {
+				const botId = typeof rec.botId === "string" && rec.botId.length > 0 ? rec.botId : undefined;
+				void this.#daemon.bots.syncFromServer(botId ? { botId } : {});
+				return;
+			}
+			if (rec.type === "bot_webhook") {
+				if (rec.delivery && typeof rec.delivery === "object" && !Array.isArray(rec.delivery)) {
+					void this.#daemon.bots.handleWebhookDelivery(rec.delivery as BotWebhookDeliveryRecord);
+				}
+				return;
+			}
 		}
 
 		const parsed = parseServerToNode(raw);
@@ -386,8 +398,9 @@ export class Link {
 				this.lastHubPongAt = Date.now();
 				this.#log(`server link: online as node ${frame.node} (${frame.nodeName})`);
 				this.#setState({ state: "online", url: this.state.url, node: frame.node, nodeName: frame.nodeName });
-				// Also drain any inline `pendingDeletes` carried on `welcome`
+				// Also drain any inline `pendingDeletes` carried on `welcome` and sync assigned Bots + buffered webhooks
 				this.#drainDeletes((raw as { pendingDeletes?: unknown })?.pendingDeletes);
+				void this.#daemon.bots.syncFromServer();
 				return;
 			}
 			case "ping":

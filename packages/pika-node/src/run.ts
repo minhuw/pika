@@ -62,16 +62,27 @@ export async function runDaemon(
 			}
 		},
 		getCatalog: () => daemon.agents.catalogRecords(),
+		getBotCatalog: () => daemon.bots.relayCatalogEntries(),
 		deliverMessage: async (message) => {
 			const woke = await daemon.agents.wakeSession(message.toSessionId);
 			if (!woke) throw new Error(`target session ${message.toSessionId} not found on node`);
 		},
+		handleBotRoomMessage: (message) => daemon.bots.handleChatroomMessage(message),
 		onWorkspaceSync: (updates) => {
 			daemon.agents.applyWorkspaceSync(updates);
 		},
 		log,
 	});
 	daemon.agents.setRelayBridge(relay.createWorkerBridge());
+	daemon.bots.setChatroomReplySender((reply) =>
+		relay.sendRoomMessage({
+			fromSessionId: reply.fromSessionId,
+			room: reply.room,
+			text: reply.text,
+			...(reply.replyTo ? { replyTo: reply.replyTo } : {}),
+		}),
+	);
+	daemon.bots.setOnBotsChanged(() => relay.syncCatalog());
 
 	let stopped = false;
 	const writeState = () =>

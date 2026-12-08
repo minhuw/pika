@@ -195,7 +195,7 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 		);
 	}, 30_000);
 
-	it("delivers initialSelfdrive + initialPrompt in 1 RTT on real agent-host with full runtime modules", async () => {
+	it("accepts and ignores deprecated selfdrive flag while delivering initialPrompt in 1 RTT on real agent-host", async () => {
 		const env = createEnv({
 			workerPath: REAL_WORKER,
 			injectFauxProvider: true,
@@ -205,7 +205,7 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 
 		const res = await c.request<Results["agent.spawn"]>("agent.spawn", {
 			cwd: env.workspace.dir,
-			name: "Fast Selfdrive",
+			name: "Legacy Selfdrive Tolerant",
 			provider: "pika-host-faux",
 			model: "test",
 			clientNonce: "nonce-sd-1",
@@ -217,23 +217,7 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 		expect(res.attached).toBe(true);
 		expect(res.promptAccepted).toBe(true);
 
-		// `/selfdrive` inside the worker opens its confirm dialog directly on the already-attached peer.
-		const confirmStatus = await c.inbox.waitFor(
-			(m) =>
-				m.type === "agent.status" &&
-				(m.agent as AgentInfo).agentId === res.agent.agentId &&
-				(m.agent as AgentInfo).pendingRequests.some((r) => r.method === "confirm"),
-			15_000,
-			"selfdrive confirm request",
-		);
-		const confirmReq = (confirmStatus.agent as AgentInfo).pendingRequests.find((r) => r.method === "confirm")!;
-		expect(confirmReq).toBeDefined();
-
-		await c.request("agent.respond", {
-			agentId: res.agent.agentId,
-			requestId: confirmReq.id,
-			response: { confirmed: false },
-		});
+		// Deprecated `selfdrive: true` is ignored cleanly (no confirm prompt or crash), and `initialPrompt` completes normally.
 		await c.inbox.waitFor(
 			(m) =>
 				m.type === "agent.event" &&
@@ -242,6 +226,16 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 			15_000,
 			"initial prompt completed",
 		);
+		const idleStatus = await c.inbox.waitFor(
+			(m) =>
+				m.type === "agent.status" &&
+				(m.agent as AgentInfo).agentId === res.agent.agentId &&
+				(m.agent as AgentInfo).runState === "idle",
+			10_000,
+			"agent settled idle",
+		);
+		expect((idleStatus.agent as AgentInfo).pendingRequests).toEqual([]);
+		expect((idleStatus.agent as AgentInfo).sessionModes ?? []).not.toContain("selfdrive");
 	}, 30_000);
 
 	it("queues deferred fast-spawn when pool is full and emits extension_error + host_exit(lostRun: true) on async failures", async () => {

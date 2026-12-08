@@ -189,7 +189,7 @@ export function readSessionKindFromFile(filePath: string): AgentKind | undefined
 		if (
 			parsed.type === "custom" &&
 			parsed.customType === "pi-extensions.session-kind" &&
-			(data?.kind === "conversation" || data?.kind === "agent")
+			(data?.kind === "conversation" || data?.kind === "agent" || data?.kind === "bot")
 		) {
 			kind = data.kind;
 		}

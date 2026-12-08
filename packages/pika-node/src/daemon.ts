@@ -33,6 +33,7 @@ import {
 	type Worktree,
 } from "@pika/protocol/protocol";
 import { AgentManager, type AgentManagerOptions } from "./agent.ts";
+import { BotManager, type BotManagerOptions } from "./bot.ts";
 import { BrowserManager, type BrowserManagerOptions } from "./browser.ts";
 import { Checkouts, inside, place, type CheckoutList, type Placement } from "./checkouts.ts";
 import { collectDiagnostics } from "./diagnostics.ts";
@@ -125,6 +126,7 @@ export interface DaemonOptions {
 	account?: Account;
 	/** Optional overrides for tests. */
 	agentOptions?: Partial<AgentManagerOptions>;
+	botOptions?: Partial<BotManagerOptions>;
 	modelsOptions?: Partial<ModelsManagerOptions>;
 	browserOptions?: Partial<BrowserManagerOptions>;
 	rtcOptions?: Partial<RtcManagerOptions>;
@@ -171,6 +173,7 @@ export class Daemon {
 	readonly checkouts: Checkouts;
 	readonly fffHost: FffHost;
 	readonly agents: AgentManager;
+	readonly bots: BotManager;
 	readonly dream: DreamScheduler;
 	readonly models: ModelsManager;
 	readonly browser: BrowserManager;
@@ -253,6 +256,20 @@ export class Daemon {
 			resolveModelInfo: (providerId, modelId) => this.models.resolveModelInfo(providerId, modelId),
 			...options.agentOptions,
 		});
+
+		this.bots = new BotManager({
+			paths: this.paths,
+			agents: this.agents,
+			broadcast: (message) => {
+				this.#broadcast(message);
+			},
+			nodeId: () => this.#options.nodeId?.() ?? "local",
+			nodeName: () => this.#options.nodeName?.(),
+			userHome: this.account.home,
+			log: this.#log,
+			...options.botOptions,
+		});
+		this.agents.setBotBridge(this.bots.createAgentBridge());
 
 		this.rtc = new RtcManager({
 			paths: this.paths,
@@ -619,6 +636,30 @@ export class Daemon {
 				return await this.agents.spawnConversation(peer, request);
 			case "conversation.updateTools":
 				return { agent: await this.agents.updateConversationTools(request.agentId, request.conversationTools) };
+
+			// Native Pika Bots (`docs/specs/BOTS.md` §6.2)
+			case "bot.list":
+				return this.bots.list();
+			case "bot.sync":
+				return await this.bots.sync(request);
+			case "bot.chat.spawn":
+				return await this.bots.spawnChat(peer, request);
+			case "bot.run.trigger":
+				return this.bots.triggerRun(request);
+			case "bot.run.stop":
+				return this.bots.stopRun(request);
+			case "bot.runs.list":
+				return this.bots.listRuns(request);
+			case "bot.needs.list":
+				return this.bots.listNeeds(request);
+			case "bot.needs.resolve":
+				return await this.bots.resolveNeed(request);
+			case "bot.memory.read":
+				return this.bots.readMemory(request);
+			case "bot.memory.write":
+				return await this.bots.writeMemory(request);
+			case "bot.memory.undo":
+				return await this.bots.undoMemory(request);
 
 			// Models & provider auth (RFC-004 §3.3.3, admin-only)
 			case "models.status":
@@ -1274,6 +1315,7 @@ export class Daemon {
 		this.files.shutdown();
 		this.browser.dispose();
 		this.rtc.dispose();
+		const botsDone = this.bots.dispose();
 		const dreamDone = this.dream.dispose();
 		const modelsDone = this.models.dispose();
 		const ptys = [...this.#terminals.values()];
@@ -1286,7 +1328,7 @@ export class Daemon {
 			this.#terminals.delete(pty.id);
 			pty.terminal.dispose();
 		}
-		await Promise.allSettled([agentsDone, dreamDone, modelsDone, this.fffHost.dispose()]);
+		await Promise.allSettled([botsDone, agentsDone, dreamDone, modelsDone, this.fffHost.dispose()]);
 	}
 }
 
