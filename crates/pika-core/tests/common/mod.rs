@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
-use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow};
 use rusqlite::types::{Value, ValueRef};
@@ -35,14 +35,14 @@ use pika_core::{CoreResult, EngineConfig, ObjectsError};
 // ============================================================================
 
 pub struct RusqliteMeta {
-    pub conn: RefCell<Connection>,
+    pub conn: Mutex<Connection>,
 }
 
 impl RusqliteMeta {
     pub fn in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
-        Ok(Self { conn: RefCell::new(conn) })
+        Ok(Self { conn: Mutex::new(conn) })
     }
 
     pub fn in_memory_initialized() -> Result<Self> {
@@ -52,7 +52,7 @@ impl RusqliteMeta {
     }
 
     pub fn sqlite_db_bytes(&self) -> Result<usize> {
-        let conn = self.conn.borrow();
+        let conn = self.conn.lock().unwrap();
         let page_count: i64 = conn.query_row("PRAGMA page_count;", [], |r| r.get(0))?;
         let page_size: i64 = conn.query_row("PRAGMA page_size;", [], |r| r.get(0))?;
         Ok(usize::try_from(page_count * page_size)?)
@@ -153,14 +153,15 @@ impl Meta for RusqliteMeta {
     where
         F: FnOnce(&dyn MetaRead) -> Result<R>,
     {
-        f(&RusqliteRead(&self.conn.borrow()))
+        let conn = self.conn.lock().unwrap();
+        f(&RusqliteRead(&conn))
     }
 
     fn tx<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut dyn MetaTx) -> Result<R>,
     {
-        let mut conn = self.conn.borrow_mut();
+        let mut conn = self.conn.lock().unwrap();
         let mut tx = RusqliteTx(conn.transaction()?);
         let out = f(&mut tx)?;
         tx.0.commit()?;
@@ -176,63 +177,59 @@ type MultipartStore = BTreeMap<(String, String), BTreeMap<u16, Vec<u8>>>;
 
 #[derive(Default)]
 pub struct MemoryObjects {
-    pub map: RefCell<BTreeMap<String, Vec<u8>>>,
-    pub aborted: RefCell<Vec<(String, String)>>,
-    pub fail_delete_once: Cell<bool>,
-    multiparts: RefCell<MultipartStore>,
-    next_upload: Cell<u64>,
-    pub range_gets: RefCell<Vec<(String, u64, u64)>>,
-    pub head_calls: RefCell<Vec<String>>,
-    pub stream_calls: RefCell<Vec<String>>,
+    pub map: Mutex<BTreeMap<String, Vec<u8>>>,
+    pub aborted: Mutex<Vec<(String, String)>>,
+    pub fail_delete_once: AtomicBool,
+    multiparts: Mutex<MultipartStore>,
+    next_upload: AtomicU64,
+    pub range_gets: Mutex<Vec<(String, u64, u64)>>,
+    pub head_calls: Mutex<Vec<String>>,
+    pub stream_calls: Mutex<Vec<String>>,
 }
 
 impl MemoryObjects {
     pub fn clear_stats(&self) {
-        self.range_gets.borrow_mut().clear();
-        self.head_calls.borrow_mut().clear();
-        self.stream_calls.borrow_mut().clear();
+        self.range_gets.lock().unwrap().clear();
+        self.head_calls.lock().unwrap().clear();
+        self.stream_calls.lock().unwrap().clear();
     }
     pub fn total_r2_reads(&self) -> usize {
-        self.range_gets.borrow().len() + self.stream_calls.borrow().len()
+        self.range_gets.lock().unwrap().len() + self.stream_calls.lock().unwrap().len()
     }
     pub fn range_gets_ending(&self, suffix: &str) -> Vec<(String, u64, u64)> {
-        self.range_gets.borrow().iter().filter(|(k, _, _)| k.ends_with(suffix)).cloned().collect()
+        self.range_gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _, _)| k.ends_with(suffix))
+            .cloned()
+            .collect()
     }
     pub fn insert(&self, key: impl Into<String>, data: Vec<u8>) {
-        self.map.borrow_mut().insert(key.into(), data);
+        self.map.lock().unwrap().insert(key.into(), data);
     }
     pub fn get_clone(&self, key: &str) -> Vec<u8> {
-        self.map.borrow().get(key).unwrap().clone()
+        self.map.lock().unwrap().get(key).unwrap().clone()
     }
 }
 
 impl Objects for MemoryObjects {
     async fn head_size(&self, key: &str) -> ObjResult<u64> {
-        self.head_calls.borrow_mut().push(key.to_owned());
-        let map = self.map.borrow();
+        self.head_calls.lock().unwrap().push(key.to_owned());
+        let map = self.map.lock().unwrap();
         let bytes = map.get(key).ok_or_else(|| ObjectsError::NotFound(key.to_owned()))?;
         u64::try_from(bytes.len()).map_err(|_| ObjectsError::InvalidInput("object size overflow".into()))
     }
 
     async fn put(&self, key: &str, data: Vec<u8>) -> ObjResult<()> {
-        self.map.borrow_mut().insert(key.to_owned(), data);
-        Ok(())
-    }
-
-    async fn put_multipart<I: IntoIterator<Item = Vec<u8>>>(&self, key: &str, parts: I) -> ObjResult<()> {
-        let collected: Vec<Vec<u8>> = parts.into_iter().collect();
-        let sizes: Vec<usize> = collected.iter().map(Vec::len).collect();
-        validate_multipart_part_sizes(&sizes)?;
-        let combined: Vec<u8> = collected.into_iter().flatten().collect();
-        self.map.borrow_mut().insert(key.to_owned(), combined);
+        self.map.lock().unwrap().insert(key.to_owned(), data);
         Ok(())
     }
 
     async fn create_multipart(&self, key: &str) -> ObjResult<String> {
-        let seq = self.next_upload.get().wrapping_add(1);
-        self.next_upload.set(seq);
+        let seq = self.next_upload.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let uid = format!("mp-{seq}");
-        self.multiparts.borrow_mut().insert((key.to_owned(), uid.clone()), BTreeMap::new());
+        self.multiparts.lock().unwrap().insert((key.to_owned(), uid.clone()), BTreeMap::new());
         Ok(uid)
     }
 
@@ -243,7 +240,7 @@ impl Objects for MemoryObjects {
         part_number: u16,
         data: &[u8],
     ) -> ObjResult<MultipartUploadedPart> {
-        let mut uploads = self.multiparts.borrow_mut();
+        let mut uploads = self.multiparts.lock().unwrap();
         let parts = uploads
             .get_mut(&(key.to_owned(), upload_id.to_owned()))
             .ok_or_else(|| ObjectsError::NotFound(format!("{key}:{upload_id}")))?;
@@ -254,7 +251,8 @@ impl Objects for MemoryObjects {
     async fn complete_multipart(&self, key: &str, upload_id: &str, parts: &[MultipartUploadedPart]) -> ObjResult<()> {
         let stored = self
             .multiparts
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .remove(&(key.to_owned(), upload_id.to_owned()))
             .ok_or_else(|| ObjectsError::NotFound(format!("{key}:{upload_id}")))?;
         let sizes: Vec<usize> = parts.iter().map(|p| p.size).collect();
@@ -266,19 +264,19 @@ impl Objects for MemoryObjects {
                 .ok_or_else(|| ObjectsError::NotFound(format!("part {}", p.part_number)))?;
             combined.extend_from_slice(bytes);
         }
-        self.map.borrow_mut().insert(key.to_owned(), combined);
+        self.map.lock().unwrap().insert(key.to_owned(), combined);
         Ok(())
     }
 
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
-        self.multiparts.borrow_mut().remove(&(key.to_owned(), upload_id.to_owned()));
-        self.aborted.borrow_mut().push((key.to_owned(), upload_id.to_owned()));
+        self.multiparts.lock().unwrap().remove(&(key.to_owned(), upload_id.to_owned()));
+        self.aborted.lock().unwrap().push((key.to_owned(), upload_id.to_owned()));
         Ok(())
     }
 
     async fn get_range(&self, key: &str, start: u64, end_exclusive: u64) -> ObjResult<Vec<u8>> {
-        self.range_gets.borrow_mut().push((key.to_owned(), start, end_exclusive));
-        let guard = self.map.borrow();
+        self.range_gets.lock().unwrap().push((key.to_owned(), start, end_exclusive));
+        let guard = self.map.lock().unwrap();
         let bytes = guard.get(key).ok_or_else(|| ObjectsError::NotFound(key.to_owned()))?;
         let s = usize::try_from(start).map_err(|_| ObjectsError::InvalidInput("range start overflow".into()))?;
         let e = usize::try_from(end_exclusive).unwrap_or(bytes.len()).min(bytes.len());
@@ -291,9 +289,18 @@ impl Objects for MemoryObjects {
         Ok(bytes[s..e].to_vec())
     }
 
-    async fn get_stream(&self, key: &str, on_chunk: &mut impl FnMut(&[u8]) -> Result<()>) -> ObjResult<()> {
-        self.stream_calls.borrow_mut().push(key.to_owned());
-        let data = self.map.borrow().get(key).cloned().ok_or_else(|| ObjectsError::NotFound(key.to_owned()))?;
+    async fn get_stream<F>(&self, key: &str, on_chunk: &mut F) -> ObjResult<()>
+    where
+        F: FnMut(&[u8]) -> Result<()> + pika_core::traits::MaybeSend,
+    {
+        self.stream_calls.lock().unwrap().push(key.to_owned());
+        let data = self
+            .map
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .ok_or_else(|| ObjectsError::NotFound(key.to_owned()))?;
         for chunk in data.chunks(16 * 1024) {
             on_chunk(chunk).map_err(|e| ObjectsError::Transient(anyhow!(e)))?;
         }
@@ -301,13 +308,13 @@ impl Objects for MemoryObjects {
     }
 
     async fn delete_batch(&self, keys: &[String]) -> ObjResult<()> {
-        if self.fail_delete_once.replace(false) {
+        if self.fail_delete_once.swap(false, Ordering::SeqCst) {
             return Err(ObjectsError::Transient(anyhow!("injected transient delete failure")));
         }
         if keys.len() > MAX_DELETE_BATCH_KEYS {
             return Err(ObjectsError::InvalidInput("delete batch overflow".into()));
         }
-        let mut m = self.map.borrow_mut();
+        let mut m = self.map.lock().unwrap();
         for k in keys {
             m.remove(k);
         }
@@ -315,7 +322,7 @@ impl Objects for MemoryObjects {
     }
 
     async fn list_page(&self, prefix: &str, cursor: Option<&str>, limit: usize) -> ObjResult<ObjectListPage> {
-        let m = self.map.borrow();
+        let m = self.map.lock().unwrap();
         let mut keys: Vec<String> = m
             .keys()
             .filter(|k| k.starts_with(prefix) && cursor.is_none_or(|c| k.as_str() > c))
@@ -340,16 +347,16 @@ impl ZstdCodec for RealZstd {
     fn decompress(&self, frame: &[u8]) -> Result<Vec<u8>> { Ok(zstd::stream::decode_all(frame)?) }
 }
 
-pub struct ManualClock(pub Cell<i64>);
+pub struct ManualClock(pub AtomicI64);
 
 impl ManualClock {
-    pub fn new(ms: i64) -> Self { Self(Cell::new(ms)) }
-    pub fn set(&self, ms: i64) { self.0.set(ms); }
-    pub fn advance(&self, delta_ms: i64) { self.0.set(self.0.get() + delta_ms); }
+    pub fn new(ms: i64) -> Self { Self(AtomicI64::new(ms)) }
+    pub fn set(&self, ms: i64) { self.0.store(ms, Ordering::SeqCst); }
+    pub fn advance(&self, delta_ms: i64) { self.0.fetch_add(delta_ms, Ordering::SeqCst); }
 }
 
 impl Clock for ManualClock {
-    fn now_ms(&self) -> i64 { self.0.get() }
+    fn now_ms(&self) -> i64 { self.0.load(Ordering::SeqCst) }
 }
 
 pub struct SeqIdGen(AtomicU64);

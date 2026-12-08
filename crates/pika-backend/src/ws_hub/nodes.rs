@@ -501,32 +501,6 @@ pub fn http_node_create<M: Meta>(
     }))
 }
 
-pub fn http_node_rename<M: Meta>(
-    meta: &M,
-    node_id: &str,
-    name: &str,
-) -> Result<Option<String>, HubHttpError> {
-    let Some(valid) = crate::auth::validate_node_name(name) else {
-        return Err(HubHttpError::new(400, "invalid_name"));
-    };
-    let updated = meta
-        .tx(|tx| {
-            Ok(tx.execute(
-                "UPDATE nodes SET name = ?1 WHERE id = ?2",
-                sql_params!(valid, node_id),
-            )? > 0)
-        })
-        .map_err(HubHttpError::from_err)?;
-    Ok(updated.then(|| valid.to_owned()))
-}
-
-pub fn http_node_delete<M: Meta>(
-    meta: &M,
-    node_id: &str,
-) -> Result<Option<String>, HubHttpError> {
-    http_node_delete_at(meta, node_id, 0)
-}
-
 pub fn http_node_delete_at<M: Meta>(
     meta: &M,
     node_id: &str,

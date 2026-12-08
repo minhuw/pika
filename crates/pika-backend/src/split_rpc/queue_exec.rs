@@ -1,7 +1,7 @@
 //! QueueWorker R2-to-R2 job execution (`SweepGc`, `Seal`, `FlushHot`, `CompactSplits`)
 //! and in-memory `Meta` adapters running completely outside `PikaDO`.
 
-use std::cell::RefCell;
+use std::sync::Mutex;
 use std::collections::BTreeSet;
 
 use pika_core::catalog::{self, IndexSegmentRow, SearchHotRow};
@@ -171,10 +171,10 @@ struct SealQueueMeta {
     tail_chunks: Vec<(TailChunkMetaDto, Option<Vec<u8>>)>,
     prev_seg: Option<SegmentDto>,
     intents: IntentStore,
-    captured_segment: RefCell<Option<SegmentDto>>,
-    captured_retired_staged: RefCell<Vec<String>>,
-    captured_max_chunk_seq: RefCell<Option<i64>>,
-    captured_sealed: RefCell<Option<(i64, i64)>>,
+    captured_segment: Mutex<Option<SegmentDto>>,
+    captured_retired_staged: Mutex<Vec<String>>,
+    captured_max_chunk_seq: Mutex<Option<i64>>,
+    captured_sealed: Mutex<Option<(i64, i64)>>,
 }
 
 impl_in_memory_meta!(SealQueueMeta => SealQueueMetaTx);
@@ -251,7 +251,7 @@ impl MetaTx for SealQueueMetaTx<'_> {
                 &params[7],
                 &params[8],
             ) {
-                *self.parent.captured_segment.borrow_mut() = Some(SegmentDto {
+                *self.parent.captured_segment.lock().unwrap() = Some(SegmentDto {
                     stream_id: *stream_id,
                     start_off: *start_off,
                     end_off: *end_off,
@@ -267,7 +267,7 @@ impl MetaTx for SealQueueMetaTx<'_> {
         }
         if sql.contains("DELETE FROM tail_chunks") && params.len() >= 2 {
             if let SqlVal::Int(max_seq) = params[1] {
-                *self.parent.captured_max_chunk_seq.borrow_mut() = Some(max_seq);
+                *self.parent.captured_max_chunk_seq.lock().unwrap() = Some(max_seq);
             }
             return Ok(1);
         }
@@ -275,14 +275,14 @@ impl MetaTx for SealQueueMetaTx<'_> {
             if let Some(SqlVal::Text(k)) = params.first() {
                 self.parent
                     .captured_retired_staged
-                    .borrow_mut()
+                    .lock().unwrap()
                     .push(k.clone());
             }
             return Ok(1);
         }
         if sql.contains("UPDATE streams") && sql.contains("sealed_len") && params.len() >= 3 {
             if let (SqlVal::Int(sl), SqlVal::Int(ss)) = (&params[0], &params[1]) {
-                *self.parent.captured_sealed.borrow_mut() = Some((*sl, *ss));
+                *self.parent.captured_sealed.lock().unwrap() = Some((*sl, *ss));
             }
             return Ok(1);
         }
@@ -333,10 +333,10 @@ pub async fn worker_execute_seal<O: Objects>(
         tail_chunks,
         prev_seg,
         intents: IntentStore::default(),
-        captured_segment: RefCell::new(None),
-        captured_retired_staged: RefCell::new(Vec::new()),
-        captured_max_chunk_seq: RefCell::new(None),
-        captured_sealed: RefCell::new(None),
+        captured_segment: Mutex::new(None),
+        captured_retired_staged: Mutex::new(Vec::new()),
+        captured_max_chunk_seq: Mutex::new(None),
+        captured_sealed: Mutex::new(None),
     };
     let outcome = seal_stream_with_budget(
         engine_cfg,
@@ -361,15 +361,15 @@ pub async fn worker_execute_seal<O: Objects>(
         } => {
             let max_cseq = seal_meta
                 .captured_max_chunk_seq
-                .borrow()
+                .lock().unwrap()
                 .unwrap_or(i64::MIN);
             let sealed_chunk_seqs = chunk_seqs_all
                 .into_iter()
                 .filter(|&s| s <= max_cseq)
                 .collect();
-            let seg = seal_meta.captured_segment.borrow_mut().take();
+            let seg = seal_meta.captured_segment.lock().unwrap().take();
             let retired_staged_keys =
-                std::mem::take(&mut *seal_meta.captured_retired_staged.borrow_mut());
+                std::mem::take(&mut *seal_meta.captured_retired_staged.lock().unwrap());
             Ok((
                 intents,
                 Some(JobCommitRpcReq::Seal {
@@ -398,7 +398,7 @@ pub async fn worker_execute_seal<O: Objects>(
     }
 }
 
-type FlushLeaseSlot = RefCell<Option<(String, i64, i64, u64, i64)>>;
+type FlushLeaseSlot = Mutex<Option<(String, i64, i64, u64, i64)>>;
 
 struct FlushHotQueueMeta {
     start_hot_seq: i64,
@@ -406,8 +406,8 @@ struct FlushHotQueueMeta {
     rows: Vec<SearchHotRow>,
     lease: FlushLeaseSlot,
     intents: IntentStore,
-    captured_segment: RefCell<Option<IndexSegmentRowDto>>,
-    captured_max_hot_seq: RefCell<Option<i64>>,
+    captured_segment: Mutex<Option<IndexSegmentRowDto>>,
+    captured_max_hot_seq: Mutex<Option<i64>>,
 }
 
 impl_in_memory_meta!(FlushHotQueueMeta => FlushHotQueueMetaTx);
@@ -452,7 +452,7 @@ impl MetaRead for FlushHotQueueMeta {
                 .collect());
         }
         if sql.contains("FROM flush_leases") {
-            let lease = self.lease.borrow();
+            let lease = self.lease.lock().unwrap();
             if sql.contains("WHERE lease_id = ?1") {
                 if let (Some(SqlVal::Text(want)), Some((lid, s_seq, m_seq, lgen, exp))) =
                     (params.first(), lease.as_ref())
@@ -500,14 +500,14 @@ impl MetaTx for FlushHotQueueMetaTx<'_> {
                 SqlVal::Int(exp),
             ) = (&params[0], &params[1], &params[2], &params[3], &params[4])
             {
-                *self.parent.lease.borrow_mut() =
+                *self.parent.lease.lock().unwrap() =
                     Some((lid.clone(), *s_seq, *m_seq, (*lgen).max(0) as u64, *exp));
-                *self.parent.captured_max_hot_seq.borrow_mut() = Some(*m_seq);
+                *self.parent.captured_max_hot_seq.lock().unwrap() = Some(*m_seq);
             }
             return Ok(1);
         }
         if sql.contains("DELETE FROM flush_leases") && sql.contains("lease_id") {
-            *self.parent.lease.borrow_mut() = None;
+            *self.parent.lease.lock().unwrap() = None;
             return Ok(1);
         }
         if let Some(n) = self.parent.intents.try_execute(sql, params) {
@@ -516,7 +516,7 @@ impl MetaTx for FlushHotQueueMetaTx<'_> {
         if sql.contains("INTO index_segments")
             && let Some(dto) = parse_index_segment_params(params)
         {
-            *self.parent.captured_segment.borrow_mut() = Some(dto);
+            *self.parent.captured_segment.lock().unwrap() = Some(dto);
         }
         Ok(1)
     }
@@ -562,19 +562,19 @@ pub async fn worker_execute_flush_hot<O: Objects>(
         start_hot_seq,
         lease_gen,
         rows: hot_rows,
-        lease: RefCell::new(None),
+        lease: Mutex::new(None),
         intents: IntentStore::default(),
-        captured_segment: RefCell::new(None),
-        captured_max_hot_seq: RefCell::new(None),
+        captured_segment: Mutex::new(None),
+        captured_max_hot_seq: Mutex::new(None),
     };
     let built = flush_search_hot(&cfg, &flush_meta, objs, codec, clock, id_gen, uid, true).await?;
     let intents = flush_meta.intents.take_captured();
     if built.is_some()
-        && let Some(segment) = flush_meta.captured_segment.borrow_mut().take()
+        && let Some(segment) = flush_meta.captured_segment.lock().unwrap().take()
     {
         let max_hot_seq = flush_meta
             .captured_max_hot_seq
-            .borrow()
+            .lock().unwrap()
             .unwrap_or(max_seq_fallback);
         return Ok((
             intents,
@@ -595,9 +595,9 @@ struct CompactQueueMeta {
     segments: Vec<IndexSegmentRow>,
     dead_upto: Vec<(u32, u32)>,
     dead_doc: Vec<(u32, u32, u16)>,
-    lease: RefCell<Option<(String, String, u64, i64)>>,
+    lease: Mutex<Option<(String, String, u64, i64)>>,
     intents: IntentStore,
-    captured_segment: RefCell<Option<IndexSegmentRowDto>>,
+    captured_segment: Mutex<Option<IndexSegmentRowDto>>,
 }
 
 impl_in_memory_meta!(CompactQueueMeta => CompactQueueMetaTx);
@@ -679,7 +679,7 @@ impl MetaRead for CompactQueueMeta {
                 .collect());
         }
         if sql.contains("FROM flush_leases") {
-            let lease = self.lease.borrow();
+            let lease = self.lease.lock().unwrap();
             if sql.contains("WHERE lease_id = ?1")
                 && let (Some(SqlVal::Text(want)), Some((lid, ids_json, lgen, exp))) =
                     (params.first(), lease.as_ref())
@@ -716,13 +716,13 @@ impl MetaTx for CompactQueueMetaTx<'_> {
             if let (SqlVal::Text(lid), SqlVal::Text(ids_json), SqlVal::Int(lgen), SqlVal::Int(exp)) =
                 (&params[0], &params[1], &params[2], &params[3])
             {
-                *self.parent.lease.borrow_mut() =
+                *self.parent.lease.lock().unwrap() =
                     Some((lid.clone(), ids_json.clone(), (*lgen).max(0) as u64, *exp));
             }
             return Ok(1);
         }
         if sql.contains("DELETE FROM flush_leases") && sql.contains("lease_id") {
-            *self.parent.lease.borrow_mut() = None;
+            *self.parent.lease.lock().unwrap() = None;
             return Ok(1);
         }
         if let Some(n) = self.parent.intents.try_execute(sql, params) {
@@ -731,7 +731,7 @@ impl MetaTx for CompactQueueMetaTx<'_> {
         if sql.contains("INTO index_segments")
             && let Some(dto) = parse_index_segment_params(params)
         {
-            *self.parent.captured_segment.borrow_mut() = Some(dto);
+            *self.parent.captured_segment.lock().unwrap() = Some(dto);
         }
         Ok(1)
     }
@@ -778,9 +778,9 @@ pub async fn worker_execute_compact_splits<O: Objects>(
         segments: seg_rows,
         dead_upto,
         dead_doc,
-        lease: RefCell::new(None),
+        lease: Mutex::new(None),
         intents: IntentStore::default(),
-        captured_segment: RefCell::new(None),
+        captured_segment: Mutex::new(None),
     };
     let merged = merge_index_segments(
         engine_cfg,
@@ -795,7 +795,7 @@ pub async fn worker_execute_compact_splits<O: Objects>(
     .await?;
     let intents = compact_meta.intents.take_captured();
     if merged.is_some()
-        && let Some(merged_segment) = compact_meta.captured_segment.borrow_mut().take()
+        && let Some(merged_segment) = compact_meta.captured_segment.lock().unwrap().take()
     {
         return Ok((
             intents,

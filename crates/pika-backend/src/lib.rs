@@ -10,6 +10,7 @@ pub mod handlers;
 pub mod jobs;
 pub mod maintenance;
 pub mod memory;
+pub mod model_catalog;
 pub mod nodes_v2;
 pub mod platform;
 pub mod read;

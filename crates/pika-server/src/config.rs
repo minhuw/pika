@@ -115,7 +115,7 @@ pub struct ServerConfig {
 /// The price catalog `--prices` names: `off` (or `0`, `false`, `no`) for none, empty for the default.
 pub fn price_source(raw: &str) -> Option<String> {
     match raw.trim() {
-        "" => Some(crate::pricing::DEFAULT_SOURCE.into()),
+        "" => Some(crate::model_catalog::DEFAULT_PRICE_SOURCE.into()),
         off if ["off", "0", "false", "no"].contains(&off.to_ascii_lowercase().as_str()) => None,
         source => Some(source.into()),
     }
@@ -183,7 +183,7 @@ impl ServerConfig {
         let vault_key = env_non_empty("PIKA_VAULT_KEY").or_else(|| ensure_local_vault_key(&data_dir));
         let prices = match std::env::var("PIKA_PRICES") {
             Ok(raw) => price_source(&raw),
-            Err(_) => Some(crate::pricing::DEFAULT_SOURCE.into()),
+            Err(_) => Some(crate::model_catalog::DEFAULT_PRICE_SOURCE.into()),
         };
         let catalog_ttl =
             crate::model_catalog::parse_catalog_ttl_hours(env_non_empty("PIKA_CATALOG_TTL_HOURS").as_deref());

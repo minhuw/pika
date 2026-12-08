@@ -79,14 +79,33 @@ impl fmt::Display for BodyDecodeError {
 
 impl std::error::Error for BodyDecodeError {}
 
-struct BoundedCallbackWriter<F> {
+pub trait GzipChunkSink {
+    fn push_chunk(&mut self, buf: &[u8]) -> Result<(), BodyDecodeError>;
+}
+
+impl<F: FnMut(&[u8]) -> Result<(), BodyDecodeError>> GzipChunkSink for F {
+    fn push_chunk(&mut self, buf: &[u8]) -> Result<(), BodyDecodeError> {
+        (self)(buf)
+    }
+}
+
+struct VecChunkSink(Vec<u8>);
+
+impl GzipChunkSink for VecChunkSink {
+    fn push_chunk(&mut self, buf: &[u8]) -> Result<(), BodyDecodeError> {
+        self.0.extend_from_slice(buf);
+        Ok(())
+    }
+}
+
+struct BoundedSinkWriter<S> {
     max_bytes: usize,
     written: usize,
     overflowed: bool,
-    on_chunk: F,
+    sink: S,
 }
 
-impl<F: FnMut(&[u8]) -> Result<(), BodyDecodeError>> Write for BoundedCallbackWriter<F> {
+impl<S: GzipChunkSink> Write for BoundedSinkWriter<S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -99,7 +118,7 @@ impl<F: FnMut(&[u8]) -> Result<(), BodyDecodeError>> Write for BoundedCallbackWr
                 "decompressed output exceeded byte cap",
             ));
         }
-        (self.on_chunk)(buf).map_err(|e| match e {
+        self.sink.push_chunk(buf).map_err(|e| match e {
             BodyDecodeError::TooLarge { .. } => {
                 self.overflowed = true;
                 io::Error::new(io::ErrorKind::WriteZero, "output limit exceeded")
@@ -117,112 +136,20 @@ impl<F: FnMut(&[u8]) -> Result<(), BodyDecodeError>> Write for BoundedCallbackWr
 
 /// Streaming gzip decoder enforcing `max_raw_bytes` strictly byte-by-byte (`413` at
 /// `max_raw_bytes + 1 B` on gzip bombs without buffering the remaining decompressed stream).
-pub struct StreamingGzipDecoder<F: FnMut(&[u8]) -> Result<(), BodyDecodeError>> {
-    decoder: MultiGzDecoder<BoundedCallbackWriter<F>>,
+pub struct StreamingGzipDecoder<S: GzipChunkSink> {
+    decoder: MultiGzDecoder<BoundedSinkWriter<S>>,
     max_bytes: usize,
 }
 
-/// Async-friendly chunked streaming gzip decoder: each `feed_chunk` call feeds one
-/// compressed slice and immediately drains any newly decompressed bytes while strictly
-/// enforcing `max_raw_bytes` byte-by-byte (`413` at `max_raw_bytes + 1 B`).
-pub struct ChunkedGzipDecoder {
-    decoder: MultiGzDecoder<BoundedVecWriter>,
-    max_bytes: usize,
-}
-
-struct BoundedVecWriter {
-    max_bytes: usize,
-    written: usize,
-    overflowed: bool,
-    pending: Vec<u8>,
-}
-
-impl Write for BoundedVecWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let next = self.written.saturating_add(buf.len());
-        if next > self.max_bytes {
-            self.overflowed = true;
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "decompressed output exceeded byte cap",
-            ));
-        }
-        self.pending.extend_from_slice(buf);
-        self.written = next;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl ChunkedGzipDecoder {
-    pub fn new(max_bytes: usize) -> Self {
-        let sink = BoundedVecWriter {
-            max_bytes,
-            written: 0,
-            overflowed: false,
-            pending: Vec::new(),
-        };
+impl<S: GzipChunkSink> StreamingGzipDecoder<S> {
+    fn with_sink(max_bytes: usize, sink: S) -> Self {
         Self {
-            decoder: MultiGzDecoder::new(sink),
-            max_bytes,
-        }
-    }
-
-    pub fn written_bytes(&self) -> usize {
-        self.decoder.get_ref().written
-    }
-
-    pub fn feed_chunk(&mut self, compressed_chunk: &[u8]) -> Result<Vec<u8>, BodyDecodeError> {
-        if !compressed_chunk.is_empty()
-            && let Err(err) = self.decoder.write_all(compressed_chunk)
-        {
-            if self.decoder.get_ref().overflowed {
-                return Err(BodyDecodeError::TooLarge {
-                    limit_bytes: self.max_bytes,
-                });
-            }
-            return Err(BodyDecodeError::InvalidGzip(format!(
-                "invalid gzip body: {err}"
-            )));
-        }
-        Ok(std::mem::take(&mut self.decoder.get_mut().pending))
-    }
-
-    pub fn finish(self) -> Result<(usize, Vec<u8>), BodyDecodeError> {
-        let max_bytes = self.max_bytes;
-        match self.decoder.finish() {
-            Ok(sink) => Ok((sink.written, sink.pending)),
-            Err(err) => {
-                if err.kind() == io::ErrorKind::WriteZero {
-                    Err(BodyDecodeError::TooLarge {
-                        limit_bytes: max_bytes,
-                    })
-                } else {
-                    Err(BodyDecodeError::InvalidGzip(format!(
-                        "invalid gzip body: {err}"
-                    )))
-                }
-            }
-        }
-    }
-}
-
-impl<F: FnMut(&[u8]) -> Result<(), BodyDecodeError>> StreamingGzipDecoder<F> {
-    pub fn new(max_bytes: usize, on_chunk: F) -> Self {
-        let sink = BoundedCallbackWriter {
-            max_bytes,
-            written: 0,
-            overflowed: false,
-            on_chunk,
-        };
-        Self {
-            decoder: MultiGzDecoder::new(sink),
+            decoder: MultiGzDecoder::new(BoundedSinkWriter {
+                max_bytes,
+                written: 0,
+                overflowed: false,
+                sink,
+            }),
             max_bytes,
         }
     }
@@ -248,10 +175,10 @@ impl<F: FnMut(&[u8]) -> Result<(), BodyDecodeError>> StreamingGzipDecoder<F> {
         Ok(())
     }
 
-    pub fn finish(self) -> Result<(usize, F), BodyDecodeError> {
+    pub fn finish(self) -> Result<(usize, S), BodyDecodeError> {
         let max_bytes = self.max_bytes;
         match self.decoder.finish() {
-            Ok(sink) => Ok((sink.written, sink.on_chunk)),
+            Ok(writer) => Ok((writer.written, writer.sink)),
             Err(err) => {
                 if err.kind() == io::ErrorKind::WriteZero {
                     Err(BodyDecodeError::TooLarge {
@@ -264,6 +191,39 @@ impl<F: FnMut(&[u8]) -> Result<(), BodyDecodeError>> StreamingGzipDecoder<F> {
                 }
             }
         }
+    }
+}
+
+impl<F: FnMut(&[u8]) -> Result<(), BodyDecodeError>> StreamingGzipDecoder<F> {
+    pub fn new(max_bytes: usize, on_chunk: F) -> Self {
+        Self::with_sink(max_bytes, on_chunk)
+    }
+}
+
+/// Async-friendly chunked streaming gzip decoder built directly on [`StreamingGzipDecoder`]:
+/// each `feed_chunk` feeds one compressed slice and immediately drains any newly decompressed
+/// bytes while strictly enforcing `max_raw_bytes` byte-by-byte (`413` at `max_raw_bytes + 1 B`).
+pub struct ChunkedGzipDecoder(StreamingGzipDecoder<VecChunkSink>);
+
+impl ChunkedGzipDecoder {
+    pub fn new(max_bytes: usize) -> Self {
+        Self(StreamingGzipDecoder::with_sink(
+            max_bytes,
+            VecChunkSink(Vec::new()),
+        ))
+    }
+
+    pub fn written_bytes(&self) -> usize {
+        self.0.written_bytes()
+    }
+
+    pub fn feed_chunk(&mut self, compressed_chunk: &[u8]) -> Result<Vec<u8>, BodyDecodeError> {
+        self.0.feed(compressed_chunk)?;
+        Ok(std::mem::take(&mut self.0.decoder.get_mut().sink.0))
+    }
+
+    pub fn finish(self) -> Result<(usize, Vec<u8>), BodyDecodeError> {
+        self.0.finish().map(|(written, sink)| (written, sink.0))
     }
 }
 

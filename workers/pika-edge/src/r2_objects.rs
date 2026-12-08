@@ -88,63 +88,6 @@ mod wasm_impl {
             }
         }
 
-        async fn put_multipart<I>(&self, key: &str, parts: I) -> ObjResult<()>
-        where
-            I: IntoIterator<Item = Vec<u8>>,
-        {
-            let parts: Vec<Vec<u8>> = parts.into_iter().collect();
-            let sizes: Vec<usize> = parts.iter().map(Vec::len).collect();
-            validate_multipart_part_sizes(&sizes)?;
-            if parts.len() > MAX_R2_MULTIPART_PARTS {
-                return Err(ObjectsError::InvalidInput(format!(
-                    "multipart upload part count {} exceeds R2 limit ({MAX_R2_MULTIPART_PARTS})",
-                    parts.len()
-                )));
-            }
-
-            let upload = {
-                let _permit = self.r2_sem.acquire().await;
-                self.bucket
-                    .create_multipart_upload(key)
-                    .execute()
-                    .await
-                    .map_err(|e| map_worker_err("create_multipart_upload", key, e))?
-            };
-            let upload_id = upload.upload_id().await;
-
-            let mut uploaded_parts = Vec::with_capacity(parts.len());
-            for (idx, part) in parts.into_iter().enumerate() {
-                let part_number = u16::try_from(idx + 1).map_err(|_| {
-                    ObjectsError::InvalidInput("multipart part number overflow".to_owned())
-                })?;
-                let part_res = {
-                    let _permit = self.r2_sem.acquire().await;
-                    upload.upload_part(part_number, part).await
-                };
-                match part_res {
-                    Ok(uploaded) => uploaded_parts.push(uploaded),
-                    Err(err) => {
-                        let _abort_permit = self.r2_sem.acquire().await;
-                        let _ = upload.abort().await;
-                        return Err(map_worker_err("upload_part", key, err));
-                    }
-                }
-            }
-
-            let complete_res = {
-                let _permit = self.r2_sem.acquire().await;
-                upload.complete(uploaded_parts).await
-            };
-            if let Err(err) = complete_res {
-                if let Ok(resumed) = self.bucket.resume_multipart_upload(key, &upload_id) {
-                    let _abort_permit = self.r2_sem.acquire().await;
-                    let _ = resumed.abort().await;
-                }
-                return Err(map_worker_err("complete_multipart_upload", key, err));
-            }
-            Ok(())
-        }
-
         async fn create_multipart(&self, key: &str) -> ObjResult<String> {
             let _permit = self.r2_sem.acquire().await;
             let upload = self
@@ -269,11 +212,10 @@ mod wasm_impl {
             Ok(out)
         }
 
-        async fn get_stream(
-            &self,
-            key: &str,
-            on_chunk: &mut impl FnMut(&[u8]) -> Result<()>,
-        ) -> ObjResult<()> {
+        async fn get_stream<F>(&self, key: &str, on_chunk: &mut F) -> ObjResult<()>
+        where
+            F: FnMut(&[u8]) -> Result<()> + pika_core::traits::MaybeSend,
+        {
             let _permit = self.r2_sem.acquire().await;
             let obj = self
                 .bucket

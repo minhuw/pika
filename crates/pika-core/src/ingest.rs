@@ -1396,7 +1396,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::BadRequest(ref m) if m.contains("duplicate stream key")));
-        assert!(objs.map.borrow().is_empty());
+        assert!(objs.map.lock().unwrap().is_empty());
 
         let dup_docs = Batch {
             client: None,
@@ -1422,7 +1422,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::BadRequest(ref m) if m.contains("duplicate document key")));
-        assert!(objs.map.borrow().is_empty());
+        assert!(objs.map.lock().unwrap().is_empty());
         meta.read(|r| {
             assert_eq!(r.query("SELECT key FROM object_intents", &[])?.len(), 0);
             Ok(())

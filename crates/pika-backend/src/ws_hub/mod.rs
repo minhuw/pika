@@ -153,9 +153,8 @@ pub use helpers::is_reserved_room_prefix;
 pub use lifecycle::{close_conns_by_tag, on_ws_close, on_ws_message};
 pub use nodes::{
     authenticate_node, broadcast_magpie_sync_to_nodes, broadcast_nodes_to_browsers,
-    build_node_browser_initial_frames, http_node_create, http_node_delete, http_node_delete_at,
-    http_node_rename, http_nodes_list, push_bot_sync_to_node, push_bot_webhook_to_node,
-    push_pending_node_deletes,
+    build_node_browser_initial_frames, http_node_create, http_node_delete_at, http_nodes_list,
+    push_bot_sync_to_node, push_bot_webhook_to_node, push_pending_node_deletes,
 };
 pub use relay::build_relay_node_welcome;
 pub use relay_http::{

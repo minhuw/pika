@@ -12,7 +12,7 @@ use pika::ServerRuntime;
 use pika::config::{AuthMode, ServerConfig};
 use pika::runtime::{SystemClock, UlidIdGen};
 use pika_backend::auth::mint_owner_token;
-use pika_backend::ws_hub::{WS_CLOSE_UNAUTHORIZED, http_node_create, http_node_delete};
+use pika_backend::ws_hub::{WS_CLOSE_UNAUTHORIZED, http_node_create, http_node_delete_at};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::Message;
@@ -74,7 +74,7 @@ async fn node_ws_roundtrip_origin_check_and_out_of_process_revocation() {
     assert_eq!((&relayed["type"], &relayed["body"]["cipher"]), (&json!("frame"), &json!("hello-ciphertext")));
 
     // 4. Out-of-process revocation in SQLite closes node socket with 4401 and notifies browser!
-    http_node_delete(user.meta.as_ref(), &node_id).unwrap();
+    http_node_delete_at(user.meta.as_ref(), &node_id, 0).unwrap();
     let close_code = tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(Ok(msg)) = node_ws.next().await {
             if let Message::Close(Some(cf)) = msg {

@@ -8,12 +8,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use pika_backend::auth::{
-    self, MIN_PASSWORD_CHARS, clear_stored_password, patch_node, set_stored_password,
+    self, MIN_PASSWORD_CHARS, clear_stored_password, list_nodes, patch_node, set_stored_password,
     validate_node_name,
 };
 use pika_backend::platform::IsolateCaps;
 use pika_backend::read::handle_session_export;
-use pika_backend::ws_hub::{http_node_create, http_node_delete, http_node_rename};
+use pika_backend::ws_hub::{http_node_create, http_node_delete_at};
 use pika_core::catalog::get_published_projects;
 use pika_core::gc::{
     DeleteOutcome, delete_project_by_key_tx, delete_session_tx, plan_project_by_key, plan_session,
@@ -21,7 +21,7 @@ use pika_core::gc::{
 use pika_core::mem_cap::IsolateRole;
 use pika_core::read_pin::ReadScope;
 use pika_core::traits::{Clock, Meta};
-use pika_core::util::{base64_decode, format_iso_ms, sha256_hex, valid_project_key};
+use pika_core::util::{base64_decode, sha256_hex, valid_project_key};
 use pika_core::{DEFAULT_UID, EngineConfig, validate_uid};
 
 use crate::NoPassword;
@@ -73,7 +73,7 @@ enum Command {
         nodes_insecure: bool,
         #[arg(long, env = "PIKA_PUBLIC_URL")]
         public_url: Option<String>,
-        #[arg(long, env = "PIKA_PRICES", default_value = crate::pricing::DEFAULT_SOURCE)]
+        #[arg(long, env = "PIKA_PRICES", default_value = crate::model_catalog::DEFAULT_PRICE_SOURCE)]
         prices: String,
         #[arg(long, env = "PIKA_CATALOG_TTL_HOURS", hide = true)]
         catalog_ttl_hours: Option<String>,
@@ -204,47 +204,8 @@ fn resolve_named_id(
     }
 }
 
-struct NodeRow {
-    id: String,
-    name: String,
-    created_at: i64,
-    last_seen_at: Option<i64>,
-    last_host: Option<String>,
-    public_key: Option<String>,
-    read_access: bool,
-}
-
-fn list_node_rows(store: &RusqliteMeta) -> Result<Vec<NodeRow>> {
-    let mut rows = store.read(|r| {
-        let raw = r.query(
-            "SELECT id, name, created_at, last_seen_at, last_host, public_key, read_access FROM nodes LIMIT 500",
-            &[],
-        )?;
-        raw.into_iter()
-            .map(|row| {
-                Ok(NodeRow {
-                    id: row.get_str(0)?.to_owned(),
-                    name: row.get_str(1)?.to_owned(),
-                    created_at: row.get_i64(2)?,
-                    last_seen_at: row.get_opt_i64(3)?,
-                    last_host: row.get_opt_str(4)?.map(str::to_owned),
-                    public_key: row.get_opt_str(5)?.map(str::to_owned),
-                    read_access: row.get_bool(6)?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()
-    })?;
-    rows.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    Ok(rows)
-}
-
 fn resolve_node_id(store: &RusqliteMeta, selector: &str, action: &str) -> Result<String> {
-    let nodes = list_node_rows(store)?;
+    let nodes = list_nodes(store).map_err(auth_err)?;
     let pairs: Vec<(&str, &str)> = nodes.iter().map(|n| (n.id.as_str(), n.name.as_str())).collect();
     Ok(resolve_named_id("node", &pairs, selector, action)?.0)
 }
@@ -358,9 +319,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     eprintln!("created node {id} ({label})");
                 }
                 NodeAction::List => {
-                    for n in list_node_rows(&store)? {
-                        let seen = n.last_seen_at.map_or_else(|| "never".into(), format_iso_ms);
-                        let created = format_iso_ms(n.created_at);
+                    for n in list_nodes(&store).map_err(auth_err)? {
+                        let seen = n.last_seen_at.as_deref().unwrap_or("never");
+                        let created = n.created_at.as_str();
                         let host = n.last_host.as_deref().unwrap_or("-");
                         let read = if n.read_access { "read" } else { "-" };
                         let fp = n
@@ -373,7 +334,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 }
                 NodeAction::Revoke { node } => {
                     let id = resolve_node_id(&store, &node, "revoke")?;
-                    if http_node_delete(&store, &id).map_err(|e| anyhow!("{}", e.error))?.is_none() {
+                    if http_node_delete_at(&store, &id, SystemClock.now_ms())
+                        .map_err(|e| anyhow!("{}", e.error))?
+                        .is_none()
+                    {
                         bail!("no node {node:?}");
                     }
                     eprintln!("revoked {id}");
@@ -383,8 +347,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         bail!("node names use 1-64 characters, without control characters");
                     }
                     let id = resolve_node_id(&store, &node, "rename")?;
-                    match http_node_rename(&store, &id, &name).map_err(|e| anyhow!("{}", e.error))? {
-                        Some(updated) => eprintln!("renamed {id} to {updated}"),
+                    match patch_node(&store, &id, Some(&name), None).map_err(auth_err)? {
+                        Some(res) => eprintln!("renamed {id} to {}", res.name),
                         None => bail!("no node {node:?}"),
                     }
                 }

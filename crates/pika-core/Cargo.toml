@@ -5,12 +5,16 @@ edition = "2024"
 rust-version = "1.89"
 publish = false
 
+[features]
+rusqlite = ["dep:rusqlite"]
+
 [dependencies]
 anyhow = "1.0.104"
 base64ct = { version = "1.8.3", features = ["alloc"] }
 hex = "0.4.3"
 regex = "1"
 roaring = "0.11"
+rusqlite = { version = "0.41.0", features = ["bundled"], optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order", "raw_value"] }
 sha2 = "0.11.1"

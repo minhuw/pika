@@ -31,8 +31,7 @@ use crate::config::{AuthMode, ServerConfig};
 use crate::jobs::JobScheduler;
 use crate::model_catalog::ModelCatalogState;
 use crate::objects::LocalObjects;
-use crate::pricing::PriceState;
-use crate::runtime::{CorePool, RealZstd, SystemClock, UlidIdGen};
+use crate::runtime::{RealZstd, SystemClock, UlidIdGen};
 use crate::users::UserRegistry;
 use crate::{NoPassword, ServerRuntime};
 
@@ -65,10 +64,8 @@ pub struct AppState {
     pub backend_config: Arc<BackendConfig>,
     pub engine_config: EngineConfig,
     pub objects: LocalObjects,
-    pub core_pool: CorePool,
     pub users: Arc<UserRegistry>,
     pub jobs: JobScheduler,
-    pub prices: Arc<PriceState>,
     pub model_catalog: Arc<ModelCatalogState>,
 }
 
@@ -153,71 +150,48 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
         peer_ip,
     };
 
-    let worker_cfg = Arc::clone(&state.backend_config);
-    let engine_cfg = state.engine_config.clone();
-    let objects = state.objects.clone();
-    let prices = state.prices.snapshot().table;
-    let model_catalog = Arc::clone(&state.model_catalog);
+    let prices = state.model_catalog.price_snapshot().table;
     let is_catalog_req = is_model_catalog_route(&backend_req.rel_path);
-    let user_c = Arc::clone(&user);
-    let uid_c = resolved.uid.clone();
-
-    let (mut resp, effects) = match state
-        .core_pool
-        .run(move || async move {
-            let turn_client = UreqTurnClient;
-            let counters = Arc::new(pika_core::traits::QueryTagCounters::new());
-            let timed_meta = TimedMeta {
-                inner: user_c.meta.as_ref(),
-                counters: Arc::clone(&counters),
-            };
-            let started = std::time::Instant::now();
-            let ctx = HandlerContext {
-                telemetry: Some(&user_c.telemetry),
-                turn_client: &turn_client,
-                is_wasm: false,
-                db_size_bytes: user_c.meta.db_size_bytes(),
-                query_counters: Some(counters.as_ref()),
-                sql_dur_ms: Some(0.0),
-                model_catalog: Some(model_catalog.as_ref()),
-            };
-            let (mut resp, effects) = handle_http_request_with_ctx(
-                worker_cfg.as_ref(),
-                &engine_cfg,
-                &timed_meta,
-                &objects,
-                &RealZstd,
-                &SystemClock,
-                &UlidIdGen,
-                &user_c.caps,
-                prices.as_ref(),
-                user_c.ws.as_ref(),
-                Some(&EmbeddedUiAssets),
-                &ctx,
-                &uid_c,
-                &backend_req,
-            )
-            .await;
-            // Refine native `sql;dur=` on owner `/api/v1/*` responses with real measured wall time.
-            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-            for (k, v) in &mut resp.headers {
-                if k.eq_ignore_ascii_case("server-timing") && v.contains("sql;dur=0.0;") {
-                    *v = v.replacen("sql;dur=0.0;", &format!("sql;dur={elapsed_ms:.1};"), 1);
-                }
-            }
-            (resp, effects)
-        })
-        .await
-    {
-        Ok(pair) => pair,
-        Err(e) => {
-            tracing::error!("dispatch pool error: {e:#}");
-            return into_axum_response(HttpResponse::err(500, "internal_error"), is_head);
-        }
+    let turn_client = UreqTurnClient;
+    let counters = Arc::new(pika_core::traits::QueryTagCounters::new());
+    let timed_meta = pika_core::traits::CountedMeta::new(user.meta.as_ref(), Arc::clone(&counters));
+    let started = std::time::Instant::now();
+    let ctx = HandlerContext {
+        telemetry: Some(&user.telemetry),
+        turn_client: &turn_client,
+        is_wasm: false,
+        db_size_bytes: user.meta.db_size_bytes(),
+        query_counters: Some(counters.as_ref()),
+        sql_dur_ms: Some(0.0),
+        model_catalog: Some(state.model_catalog.as_ref()),
     };
+    let (mut resp, effects) = handle_http_request_with_ctx(
+        state.backend_config.as_ref(),
+        &state.engine_config,
+        &timed_meta,
+        &state.objects,
+        &RealZstd,
+        &SystemClock,
+        &UlidIdGen,
+        &user.caps,
+        prices.as_ref(),
+        user.ws.as_ref(),
+        Some(&EmbeddedUiAssets),
+        &ctx,
+        &resolved.uid,
+        &backend_req,
+    )
+    .await;
+    // Refine native `sql;dur=` on owner `/api/v1/*` responses with real measured wall time.
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    for (k, v) in &mut resp.headers {
+        if k.eq_ignore_ascii_case("server-timing") && v.contains("sql;dur=0.0;") {
+            *v = v.replacen("sql;dur=0.0;", &format!("sql;dur={elapsed_ms:.1};"), 1);
+        }
+    }
 
     if is_catalog_req && matches!(resp.status, 200 | 304) {
-        state.model_catalog.maybe_spawn_background_refresh();
+        state.model_catalog.maybe_spawn_background_refresh(state.jobs.clone());
     }
 
     state.jobs.enqueue_effects(effects);
@@ -235,27 +209,6 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
     }
 
     into_axum_response(resp, is_head)
-}
-
-struct TimedMeta<'a, M> {
-    inner: &'a M,
-    counters: Arc<pika_core::traits::QueryTagCounters>,
-}
-
-impl<M: pika_core::traits::Meta> pika_core::traits::Meta for TimedMeta<'_, M> {
-    fn read<F, R>(&self, f: F) -> anyhow::Result<R>
-    where
-        F: FnOnce(&dyn pika_core::traits::MetaRead) -> anyhow::Result<R>,
-    {
-        pika_core::traits::with_query_tag_counters(Arc::clone(&self.counters), || self.inner.read(f))
-    }
-
-    fn tx<F, R>(&self, f: F) -> anyhow::Result<R>
-    where
-        F: FnOnce(&mut dyn pika_core::traits::MetaTx) -> anyhow::Result<R>,
-    {
-        pika_core::traits::with_query_tag_counters(Arc::clone(&self.counters), || self.inner.tx(f))
-    }
 }
 
 /// Native `ureq`-backed Cloudflare Realtime TURN client (`RFC-005` §3.2).

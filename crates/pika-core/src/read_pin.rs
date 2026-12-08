@@ -1056,7 +1056,7 @@ pub fn redact_and_finish_public_trace(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
     use super::*;
     use crate::catalog::{TailChunkRow, init_schema};
@@ -1064,20 +1064,16 @@ mod tests {
     use crate::traits::test_support::{FixedClock, MemoryObjects, RealZstd, RusqliteMeta};
 
     struct SteppingClock {
-        now: Cell<i64>,
+        now: AtomicI64,
         step_after_first_call: i64,
-        calls: Cell<usize>,
+        calls: AtomicUsize,
     }
 
     impl Clock for SteppingClock {
         fn now_ms(&self) -> i64 {
-            let c = self.calls.get();
-            self.calls.set(c + 1);
-            if c >= 2 {
-                self.now.get() + self.step_after_first_call
-            } else {
-                self.now.get()
-            }
+            let c = self.calls.fetch_add(1, Ordering::SeqCst);
+            let now = self.now.load(Ordering::SeqCst);
+            if c >= 2 { now + self.step_after_first_call } else { now }
         }
     }
 
@@ -1228,9 +1224,9 @@ mod tests {
 
         // Clock is within deadline at entry & chunk 0, then jumps past pin_deadline_ms before chunk 1.
         let clock = SteppingClock {
-            now: Cell::new(1_000),
+            now: AtomicI64::new(1_000),
             step_after_first_call: cfg.pin_ttl_ms + 1,
-            calls: Cell::new(0),
+            calls: AtomicUsize::new(0),
         };
         let err = read_pinned_lines(&pin, &meta, &objs, &codec, &clock, 0, total)
             .await

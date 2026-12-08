@@ -1,6 +1,6 @@
 //! Shared zero-I/O `NoObjects` adapter, cross-domain wire DTOs, intent store, and internal helpers.
 
-use std::cell::RefCell;
+use std::sync::Mutex;
 use std::collections::BTreeMap;
 
 use pika_core::catalog::{ObjectIntentRow, SegmentRow, StreamRow, TailChunkRow};
@@ -114,13 +114,6 @@ impl Objects for NoObjects {
         Err(Self::forbidden("put"))
     }
 
-    async fn put_multipart<I>(&self, _key: &str, _parts: I) -> ObjResult<()>
-    where
-        I: IntoIterator<Item = Vec<u8>>,
-    {
-        Err(Self::forbidden("put_multipart"))
-    }
-
     async fn create_multipart(&self, _key: &str) -> ObjResult<String> {
         Err(Self::forbidden("create_multipart"))
     }
@@ -152,11 +145,10 @@ impl Objects for NoObjects {
         Err(Self::forbidden("get_range"))
     }
 
-    async fn get_stream(
-        &self,
-        _key: &str,
-        _on_chunk: &mut impl FnMut(&[u8]) -> anyhow::Result<()>,
-    ) -> ObjResult<()> {
+    async fn get_stream<F>(&self, _key: &str, _on_chunk: &mut F) -> ObjResult<()>
+    where
+        F: FnMut(&[u8]) -> anyhow::Result<()> + pika_core::traits::MaybeSend,
+    {
         Err(Self::forbidden("get_stream"))
     }
 
@@ -308,8 +300,8 @@ impl From<StreamRow> for StreamHeadDto {
 
 #[derive(Default)]
 pub(super) struct IntentStore {
-    live: RefCell<BTreeMap<String, i64>>,
-    captured: RefCell<Vec<ObjectIntentDto>>,
+    live: Mutex<BTreeMap<String, i64>>,
+    captured: Mutex<Vec<ObjectIntentDto>>,
 }
 
 impl IntentStore {
@@ -336,7 +328,7 @@ impl IntentStore {
             Some(SqlVal::Int(v)) => *v,
             _ => 0,
         };
-        let intents = self.live.borrow();
+        let intents = self.live.lock().unwrap();
         let cnt = params
             .iter()
             .skip(1)
@@ -348,8 +340,8 @@ impl IntentStore {
     }
 
     pub(super) fn insert_from_params(&self, params: &[SqlVal]) -> usize {
-        let mut map = self.live.borrow_mut();
-        let mut list = self.captured.borrow_mut();
+        let mut map = self.live.lock().unwrap();
+        let mut list = self.captured.lock().unwrap();
         for chunk in params.as_chunks::<3>().0 {
             if let (SqlVal::Text(key), up_val, SqlVal::Int(exp)) =
                 (&chunk[0], &chunk[1], &chunk[2])
@@ -370,7 +362,7 @@ impl IntentStore {
     }
 
     pub(super) fn delete_from_params(&self, params: &[SqlVal]) -> usize {
-        let mut map = self.live.borrow_mut();
+        let mut map = self.live.lock().unwrap();
         params
             .iter()
             .filter(|p| matches!(p, SqlVal::Text(k) if map.remove(k).is_some()))
@@ -378,6 +370,6 @@ impl IntentStore {
     }
 
     pub(super) fn take_captured(&self) -> Vec<ObjectIntentDto> {
-        std::mem::take(&mut *self.captured.borrow_mut())
+        std::mem::take(&mut *self.captured.lock().unwrap())
     }
 }

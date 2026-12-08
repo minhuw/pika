@@ -1062,7 +1062,7 @@ pub async fn seal_stream_with_budget(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
     use crate::catalog::init_schema;
@@ -1077,13 +1077,12 @@ mod tests {
         inner: &'a MemoryObjects,
         meta: &'a RusqliteMeta,
         stream_id: i64,
-        raced: Cell<bool>,
+        raced: AtomicBool,
     }
 
     impl Objects for RacingSealObjects<'_> {
         crate::delegate_objects_methods!(
             head_size,
-            put_multipart,
             create_multipart,
             upload_multipart_part,
             complete_multipart,
@@ -1095,8 +1094,7 @@ mod tests {
         );
         async fn put(&self, key: &str, data: Vec<u8>) -> ObjResult<()> {
             self.inner.put(key, data).await?;
-            if !self.raced.get() && key.ends_with(".pdx") {
-                self.raced.set(true);
+            if key.ends_with(".pdx") && !self.raced.swap(true, Ordering::SeqCst) {
                 // Simulate a concurrent sealer winning right before our commit tx runs.
                 let _ = self.meta.tx(|tx| {
                     let sr = catalog::get_stream_by_id(tx, self.stream_id)?.unwrap();
@@ -1167,7 +1165,7 @@ mod tests {
             inner: &objs,
             meta: &meta,
             stream_id,
-            raced: Cell::new(false),
+            raced: AtomicBool::new(false),
         };
         let outcome = seal_stream(
             &cfg,
@@ -1182,7 +1180,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(outcome, SealOutcome::RetryConcurrent);
-        assert!(racing_objs.raced.get());
+        assert!(racing_objs.raced.load(Ordering::SeqCst));
 
         // Losing sealer must insert zero segments and keep its 2 object_intents for GC expiry.
         meta.read(|r| {

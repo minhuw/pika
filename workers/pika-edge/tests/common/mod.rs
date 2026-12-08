@@ -214,20 +214,6 @@ impl Objects for MemoryTestObjects {
         Ok(())
     }
 
-    async fn put_multipart<I: IntoIterator<Item = Vec<u8>>>(&self, key: &str, parts: I) -> ObjResult<()> {
-        let parts: Vec<Vec<u8>> = parts.into_iter().collect();
-        let sizes: Vec<usize> = parts.iter().map(Vec::len).collect();
-        validate_multipart_part_sizes(&sizes)?;
-        let combined: Vec<u8> = parts.into_iter().flatten().collect();
-        let mut st = self.lock();
-        st.multipart_calls.push((key.to_owned(), sizes));
-        if std::mem::take(&mut st.fail_next_put) {
-            return Err(ObjectsError::Transient(anyhow!("injected multipart put failure")));
-        }
-        st.objects.insert(key.to_owned(), combined);
-        Ok(())
-    }
-
     async fn create_multipart(&self, _key: &str) -> ObjResult<String> {
         let mut st = self.lock();
         st.next_upload_seq += 1;
@@ -279,7 +265,10 @@ impl Objects for MemoryTestObjects {
         Ok(bytes[start as usize..end_exclusive.min(len) as usize].to_vec())
     }
 
-    async fn get_stream(&self, key: &str, on_chunk: &mut impl FnMut(&[u8]) -> Result<()>) -> ObjResult<()> {
+    async fn get_stream<F>(&self, key: &str, on_chunk: &mut F) -> ObjResult<()>
+    where
+        F: FnMut(&[u8]) -> Result<()> + pika_core::traits::MaybeSend,
+    {
         let bytes = self.lock().objects.get(key).cloned().ok_or_else(|| ObjectsError::NotFound(key.to_owned()))?;
         for chunk in bytes.chunks(16 * 1024) {
             on_chunk(chunk).map_err(ObjectsError::Transient)?;

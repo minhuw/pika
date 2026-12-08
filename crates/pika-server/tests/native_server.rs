@@ -328,6 +328,7 @@ async fn model_catalog_offline_etag_304_auth_and_local_merge() {
     let app2 = router(rt2.app_state());
 
     assert!(pika::model_catalog::ModelCatalogState::snapshot_path(dir2.path()).exists());
+    assert!(rt2.model_catalog.price_snapshot().table.get("claude-fable-5-2").is_some());
     let (st, hdrs2, body2) = send(&app2, Method::GET, "/api/v1/model-catalog", &[], vec![]).await;
     assert_eq!(st, StatusCode::OK);
     assert_ne!(hdrs2.get("etag").and_then(|v| v.to_str().ok()).unwrap(), etag);

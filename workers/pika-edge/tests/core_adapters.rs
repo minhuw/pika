@@ -320,7 +320,7 @@ async fn memory_test_objects_contract_and_guards() {
     assert_eq!(p2.keys, vec!["a/3"]);
     assert!(p2.next_cursor.is_none());
 
-    // put_multipart validation (< 5 MiB rejected, non-uniform rejected, uniform + trailing accepted)
+    // put_multipart_parts validation (< 5 MiB rejected, non-uniform rejected, uniform + trailing accepted)
     for (key, parts) in [
         ("m/small", vec![vec![1u8; 1024], vec![2u8; 1024]]),
         (
@@ -328,9 +328,13 @@ async fn memory_test_objects_contract_and_guards() {
             vec![vec![1u8; MIN_MULTIPART_PART_BYTES], vec![2u8; MIN_MULTIPART_PART_BYTES + 1], vec![3u8; 10]],
         ),
     ] {
-        assert!(matches!(objs.put_multipart(key, parts).await, Err(ObjectsError::InvalidInput(_))));
+        assert!(matches!(
+            pika_core::traits::put_multipart_parts(&objs, key, parts).await,
+            Err(ObjectsError::InvalidInput(_))
+        ));
     }
-    objs.put_multipart(
+    pika_core::traits::put_multipart_parts(
+        &objs,
         "m/ok",
         vec![vec![1u8; MIN_MULTIPART_PART_BYTES], vec![2u8; MIN_MULTIPART_PART_BYTES], vec![3u8; 42]],
     )

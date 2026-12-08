@@ -2038,12 +2038,18 @@ async fn group14_tier5_iteration7_gaps_remediation() {
         assert_eq!(del_pko.header("cache-control"), Some("no-store"));
     }
 
-    // 7. Model Catalog endpoint (`GET /api/v1/model-catalog`) & Edge R2 + isolate L1 24h cache
+    // 7. Model Catalog endpoint (`GET /api/v1/model-catalog`) & unified R2 + isolate L1 24h cache
     {
         use pika_edge::model_catalog::{
-            EdgeIsolateCatalogCache, EdgeRefreshOutcome, EdgeUpstreamFetch,
-            apply_edge_catalog_refresh, load_edge_catalog_snapshot,
+            HttpGet, HttpGetOutcome, ModelCatalogCache, RefreshOutcome,
         };
+        struct StaticHttp(HttpGetOutcome);
+        impl HttpGet for StaticHttp {
+            async fn get(&self, _url: &str, _if_none_match: Option<&str>) -> anyhow::Result<HttpGetOutcome> {
+                Ok(self.0.clone())
+            }
+        }
+
         let mut h = WorkerHarness::new(WorkerConfig { auth_mode: AuthMode::Password, password_hash: Some(pbkdf2_hash("pw123")), ..Default::default() });
         assert_eq!(h.get("/api/v1/model-catalog").await.status, 401);
         assert_eq!(h.get_auth("/api/v1/model-catalog", "Bearer pkn_node_token_denied").await.status, 403);
@@ -2065,8 +2071,10 @@ async fn group14_tier5_iteration7_gaps_remediation() {
         assert_eq!((not_mod.header("etag"), not_mod.header("cache-control")), (Some(etag.as_str()), exp_cc));
 
         let (objs, clock, ttl_secs) = (MemoryTestObjects::default(), ManualClock::new(1_800_000_000_000), 86_400);
-        let cold = load_edge_catalog_snapshot(&objs, &clock, ttl_secs).await;
-        assert!(!cold.from_r2 && cold.needs_refresh && cold.snapshot.catalog.models.len() == 9);
+        let source = Some("https://models.dev/api.json");
+        let l1 = ModelCatalogCache::new(ttl_secs);
+        let cold = l1.load_from_objects(&objs, &clock, source, ttl_secs).await;
+        assert!(!cold.from_objects && cold.needs_refresh && cold.snapshot.catalog.models.len() == 9);
 
         let upstream_body = serde_json::to_vec(&json!({
             "google": { "models": { "gemini-4-neon": {
@@ -2076,32 +2084,36 @@ async fn group14_tier5_iteration7_gaps_remediation() {
             }}}
         }))
         .unwrap();
-        let updated = apply_edge_catalog_refresh(&objs, &clock, ttl_secs, EdgeUpstreamFetch::Updated { body: upstream_body, etag: Some("\"edge-v1\"".into()) }).await.unwrap();
-        assert!(matches!(updated, EdgeRefreshOutcome::Updated(_)));
+        let updated = l1
+            .refresh_if_stale(&objs, &StaticHttp(HttpGetOutcome::Ok { body: upstream_body, etag: Some("\"edge-v1\"".into()) }), &clock, source, ttl_secs)
+            .await;
+        assert_eq!(updated, RefreshOutcome::Updated);
 
         clock.advance(3_600_000);
-        let warm = load_edge_catalog_snapshot(&objs, &clock, ttl_secs).await;
-        assert!(warm.from_r2 && !warm.needs_refresh);
+        let isolate2 = ModelCatalogCache::new(ttl_secs);
+        let warm = isolate2.load_from_objects(&objs, &clock, source, ttl_secs).await;
+        assert!(warm.from_objects && !warm.needs_refresh);
         let neon = warm.snapshot.catalog.models.iter().find(|m| m.family_id == "gemini-4-neon").unwrap();
         assert!((neon.price.input - 2.75).abs() < 1e-12);
         assert_eq!((neon.context_window, neon.context_label.as_str(), neon.released.as_str(), neon.score_by_effort.max), (2_000_000, "2M", "Dec 2026", 62.0));
 
-        let already = apply_edge_catalog_refresh(&objs, &clock, ttl_secs, EdgeUpstreamFetch::Updated { body: b"{}".to_vec(), etag: Some("\"edge-v2\"".into()) }).await.unwrap();
-        assert!(matches!(already, EdgeRefreshOutcome::AlreadyFresh(_)));
-
-        let mut l1 = EdgeIsolateCatalogCache::new();
-        l1.put(warm.snapshot.clone(), warm.fetched_at_ms, warm.upstream_etag.clone());
+        let already = isolate2
+            .refresh_if_stale(&objs, &StaticHttp(HttpGetOutcome::Ok { body: b"{}".to_vec(), etag: Some("\"edge-v2\"".into()) }), &clock, source, ttl_secs)
+            .await;
+        assert_eq!(already, RefreshOutcome::FreshCacheHit);
         assert!(l1.get_fresh(clock.now_ms(), ttl_secs).is_some());
 
         clock.advance(24 * 3_600_000);
         assert!(l1.get_fresh(clock.now_ms(), ttl_secs).is_none());
-        assert!(l1.try_begin_refresh(clock.now_ms()) && !l1.try_begin_refresh(clock.now_ms()));
+        assert!(l1.try_begin_refresh(clock.now_ms(), ttl_secs) && !l1.try_begin_refresh(clock.now_ms(), ttl_secs));
 
-        let reval = apply_edge_catalog_refresh(&objs, &clock, ttl_secs, EdgeUpstreamFetch::NotModified { etag: Some("\"edge-v1\"".into()) }).await.unwrap();
-        assert!(matches!(reval, EdgeRefreshOutcome::Revalidated(_)));
-        let after_reval = load_edge_catalog_snapshot(&objs, &clock, ttl_secs).await;
-        assert!(after_reval.from_r2 && !after_reval.needs_refresh);
-        l1.finish_refresh_ok(after_reval.snapshot, after_reval.fetched_at_ms, after_reval.upstream_etag);
+        let reval = l1
+            .refresh_if_stale(&objs, &StaticHttp(HttpGetOutcome::NotModified { etag: Some("\"edge-v1\"".into()) }), &clock, source, ttl_secs)
+            .await;
+        assert_eq!(reval, RefreshOutcome::Revalidated);
+        l1.end_refresh();
+        let after_reval = isolate2.load_from_objects(&objs, &clock, source, ttl_secs).await;
+        assert!(after_reval.from_objects && !after_reval.needs_refresh);
         assert!(l1.get_fresh(clock.now_ms(), ttl_secs).is_some());
     }
 }

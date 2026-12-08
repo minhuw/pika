@@ -41,7 +41,7 @@ mod tests {
         MIN_MULTIPART_PART_BYTES, Meta, ObjResult, Objects, put_object_bytes,
         validate_multipart_part_sizes,
     };
-    use std::cell::RefCell;
+    use std::sync::Mutex;
 
     fn test_session_row(
         id: &str,
@@ -85,7 +85,7 @@ mod tests {
     #[derive(Default)]
     struct MultipartSpyObjects {
         inner: MemoryObjects,
-        multipart_calls: RefCell<Vec<(String, Vec<usize>)>>,
+        multipart_calls: Mutex<Vec<(String, Vec<usize>)>>,
     }
 
     impl Objects for MultipartSpyObjects {
@@ -100,18 +100,6 @@ mod tests {
             delete_batch,
             list_page,
         );
-        async fn put_multipart<I>(&self, key: &str, parts: I) -> ObjResult<()>
-        where
-            I: IntoIterator<Item = Vec<u8>>,
-        {
-            let collected: Vec<Vec<u8>> = parts.into_iter().collect();
-            let sizes: Vec<usize> = collected.iter().map(Vec::len).collect();
-            validate_multipart_part_sizes(&sizes)?;
-            self.multipart_calls
-                .borrow_mut()
-                .push((key.to_owned(), sizes));
-            self.inner.put_multipart(key, collected).await
-        }
         async fn complete_multipart(
             &self,
             key: &str,
@@ -121,7 +109,8 @@ mod tests {
             let sizes: Vec<usize> = parts.iter().map(|p| p.size).collect();
             validate_multipart_part_sizes(&sizes)?;
             self.multipart_calls
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .push((key.to_owned(), sizes));
             self.inner.complete_multipart(key, upload_id, parts).await
         }
@@ -231,7 +220,7 @@ mod tests {
             .await
             .unwrap();
         {
-            let calls = objs.multipart_calls.borrow();
+            let calls = objs.multipart_calls.lock().unwrap();
             assert_eq!(calls.len(), 1);
             assert_eq!(calls[0].0, "u/default/search/big.pdc");
             let part_sizes = &calls[0].1;
@@ -401,19 +390,18 @@ mod tests {
 
     #[tokio::test]
     async fn run_search_retries_on_concurrent_merge_object_miss_when_catalog_rev_changes() {
-        use std::cell::Cell;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         struct SwapOnFirstGetObjects<'a> {
             inner: &'a MemoryObjects,
             meta: &'a RusqliteMeta,
-            swapped: Cell<bool>,
+            swapped: AtomicBool,
             old_seg_id: String,
         }
 
         impl Objects for SwapOnFirstGetObjects<'_> {
             async fn head_size(&self, key: &str) -> ObjResult<u64> {
-                if !self.swapped.get() && key.contains(&self.old_seg_id) {
-                    self.swapped.set(true);
+                if key.contains(&self.old_seg_id) && !self.swapped.swap(true, Ordering::SeqCst) {
                     // Simulate concurrent empty merge + GC that removed `old_seg_id` and bumped catalog_rev.
                     let _ = self.meta.tx(|tx| {
                         catalog::delete_index_segments(tx, std::slice::from_ref(&self.old_seg_id))?;
@@ -426,7 +414,6 @@ mod tests {
             }
             crate::delegate_objects_methods!(
                 put,
-                put_multipart,
                 create_multipart,
                 upload_multipart_part,
                 complete_multipart,
@@ -476,7 +463,7 @@ mod tests {
         let racing_objs = SwapOnFirstGetObjects {
             inner: &objs,
             meta: &meta,
-            swapped: Cell::new(false),
+            swapped: AtomicBool::new(false),
             old_seg_id: seg.id,
         };
         let res = run_search(
@@ -493,7 +480,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(racing_objs.swapped.get());
+        assert!(racing_objs.swapped.load(Ordering::SeqCst));
         match res {
             SearchResults::Entries(page) => assert!(page.items.is_empty()),
             other => panic!("unexpected {other:?}"),

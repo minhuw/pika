@@ -29,9 +29,7 @@ mod wasm_do {
     use pika_core::catalog;
     use pika_core::mem_cap::IsolateRole;
     use pika_core::pricing::PriceTable;
-    use pika_core::traits::{
-        Clock, Meta, MetaRead, MetaTx, QueryTagCounters, with_query_tag_counters,
-    };
+    use pika_core::traits::{Clock, CountedMeta, Meta, QueryTagCounters};
     use pika_core::{DEFAULT_UID, EngineConfig, validate_uid};
     use wasm_bindgen::JsValue;
     use worker::{
@@ -47,27 +45,6 @@ mod wasm_do {
     use crate::{
         HEADER_EXPLICIT_MOUNT, HEADER_INTERNAL_JOB, HEADER_PIKA_UID, INTERNAL_JOB_HEADER_VALUE,
     };
-
-    struct CountedDoMeta<'a> {
-        inner: &'a DoMeta,
-        counters: Arc<QueryTagCounters>,
-    }
-
-    impl Meta for CountedDoMeta<'_> {
-        fn read<F, R>(&self, f: F) -> anyhow::Result<R>
-        where
-            F: FnOnce(&dyn MetaRead) -> anyhow::Result<R>,
-        {
-            with_query_tag_counters(Arc::clone(&self.counters), || self.inner.read(f))
-        }
-
-        fn tx<F, R>(&self, f: F) -> anyhow::Result<R>
-        where
-            F: FnOnce(&mut dyn MetaTx) -> anyhow::Result<R>,
-        {
-            with_query_tag_counters(Arc::clone(&self.counters), || self.inner.tx(f))
-        }
-    }
 
     struct DoTurnHttpClient;
 
@@ -315,7 +292,7 @@ mod wasm_do {
             &self,
             path: &str,
             req: &mut Request,
-            meta: &CountedDoMeta<'_>,
+            meta: &CountedMeta<'_, DoMeta>,
         ) -> Result<Response> {
             let max_bytes = if path == "/__internal/commit-batch" {
                 DO_MAX_COMMIT_BATCH_BYTES
@@ -489,10 +466,7 @@ mod wasm_do {
         async fn fetch(&self, mut req: Request) -> Result<Response> {
             let start_ms = WasmClock.now_ms();
             let counters = Arc::new(QueryTagCounters::new());
-            let counted_meta = CountedDoMeta {
-                inner: &self.meta,
-                counters: Arc::clone(&counters),
-            };
+            let counted_meta = CountedMeta::new(&self.meta, Arc::clone(&counters));
 
             let header_uid = req.headers().get(HEADER_PIKA_UID)?;
             let uid = self.resolve_uid(header_uid)?;
@@ -624,10 +598,7 @@ mod wasm_do {
         async fn alarm(&self) -> Result<Response> {
             let start_ms = WasmClock.now_ms();
             let counters = Arc::new(QueryTagCounters::new());
-            let counted_meta = CountedDoMeta {
-                inner: &self.meta,
-                counters: Arc::clone(&counters),
-            };
+            let counted_meta = CountedMeta::new(&self.meta, Arc::clone(&counters));
 
             let uid = self.stored_uid()?;
             let cfg = EngineConfig::default();
@@ -691,10 +662,7 @@ mod wasm_do {
         ) -> Result<()> {
             let start_ms = WasmClock.now_ms();
             let counters = Arc::new(QueryTagCounters::new());
-            let counted_meta = CountedDoMeta {
-                inner: &self.meta,
-                counters: Arc::clone(&counters),
-            };
+            let counted_meta = CountedMeta::new(&self.meta, Arc::clone(&counters));
 
             let Ok(Some(att)) = ws.deserialize_attachment::<WsAttachment>() else {
                 let _ = ws.close(Some(WS_CLOSE_UNAUTHORIZED), Some("no_attachment"));

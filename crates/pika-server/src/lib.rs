@@ -10,7 +10,6 @@ pub mod jobs;
 pub mod meta;
 pub mod model_catalog;
 pub mod objects;
-pub mod pricing;
 pub mod runtime;
 pub mod users;
 pub mod ws;
@@ -23,8 +22,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use pika_backend::auth::BackendConfig;
 pub use pika_backend::maintenance::ReindexStats;
+use pika_backend::model_catalog::{ModelCatalogCache, RefreshOutcome};
+use pika_core::model_catalog::DEFAULT_MODEL_CATALOG_TTL_SECONDS;
 use pika_core::pricing::PriceTable;
-use pika_core::traits::Clock;
 use pika_core::{DEFAULT_UID, EngineConfig, validate_uid};
 
 use crate::config::ServerConfig;
@@ -33,14 +33,12 @@ use crate::jobs::JobScheduler;
 use crate::meta::RusqliteMeta;
 use crate::model_catalog::ModelCatalogState;
 use crate::objects::LocalObjects;
-use crate::pricing::PriceState;
-use crate::runtime::{CorePool, RealZstd, SystemClock, UlidIdGen};
+use crate::runtime::{RealZstd, SystemClock, UlidIdGen};
 use crate::users::UserRegistry;
 
 /// The commit this binary was built from, as 7 hex digits, or empty when unavailable (`build.rs`).
 pub const REVISION: &str = env!("PIKA_REVISION_SHORT");
 
-const REFRESH_AFTER_MS: i64 = 24 * 60 * 60 * 1000;
 const PRICE_CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// Returned by `pika serve` in `AuthMode::Password` when no password is configured (exit status 2).
@@ -55,16 +53,14 @@ impl fmt::Display for NoPassword {
 
 impl std::error::Error for NoPassword {}
 
-/// Top-level native runtime owning local storage, `LocalSet` pools, user registry, and job runner.
+/// Top-level native runtime owning local storage, user registry, and job runner.
 pub struct ServerRuntime {
     pub config: Arc<ServerConfig>,
     pub backend_config: Arc<BackendConfig>,
     pub engine_config: EngineConfig,
     pub objects: LocalObjects,
-    pub core_pool: CorePool,
     pub users: Arc<UserRegistry>,
     pub jobs: JobScheduler,
-    pub prices: Arc<PriceState>,
     pub model_catalog: Arc<ModelCatalogState>,
 }
 
@@ -89,27 +85,23 @@ impl ServerRuntime {
             .with_context(|| format!("creating {}", config.data_dir.display()))?;
 
         let objects = LocalObjects::new(config.data_dir.join("objects"))?;
-        let core_pool = CorePool::with_default_named("pika-core")?;
-        let job_pool = CorePool::with_default_named("pika-job")?;
         let backend_config = Arc::new(config.to_backend_config(configured_password));
         let config = Arc::new(config);
         let engine_config = EngineConfig::default();
 
-        let initial_prices = load_initial_prices(&config)?;
-        let prices = Arc::new(PriceState::new(initial_prices));
         let model_catalog = Arc::new(ModelCatalogState::open(
-            config.data_dir.clone(),
+            &config.data_dir,
+            objects.clone(),
             config.prices.clone(),
             config.catalog_ttl,
-        ));
+        )?);
         let users = Arc::new(UserRegistry::new(&config.data_dir));
         let jobs = JobScheduler::start(
             Arc::clone(&config),
             engine_config.clone(),
             Arc::clone(&users),
             objects.clone(),
-            job_pool,
-            Arc::clone(&prices),
+            Arc::clone(&model_catalog),
         );
         jobs.schedule_reprice_all();
 
@@ -118,10 +110,8 @@ impl ServerRuntime {
             backend_config,
             engine_config,
             objects,
-            core_pool,
             users,
             jobs,
-            prices,
             model_catalog,
         })
     }
@@ -132,85 +122,51 @@ impl ServerRuntime {
             backend_config: Arc::clone(&self.backend_config),
             engine_config: self.engine_config.clone(),
             objects: self.objects.clone(),
-            core_pool: self.core_pool.clone(),
             users: Arc::clone(&self.users),
             jobs: self.jobs.clone(),
-            prices: Arc::clone(&self.prices),
             model_catalog: Arc::clone(&self.model_catalog),
         }
     }
 
-    /// Starts background `prices.json` catalog refresh when `--prices` is enabled.
+    /// Starts periodic background refresh of the unified Model Catalog & derived `PriceTable`.
     pub fn start_pricing_refresh(&self) {
         let Some(source) = self.config.prices.clone() else {
             return;
         };
-        let data_dir = self.config.data_dir.clone();
-        let mut fetched_at = crate::pricing::kept_snapshot(&data_dir)
-            .filter(|(s, _, _)| *s == source)
-            .map_or(i64::MIN, |(_, at, _)| at);
-        let prices = Arc::clone(&self.prices);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         let model_catalog = Arc::clone(&self.model_catalog);
         let jobs = self.jobs.clone();
-        let _ = std::thread::Builder::new()
-            .name("pika-prices".into())
-            .spawn(move || loop {
-                let age = SystemClock.now_ms().saturating_sub(fetched_at);
-                if !(0..REFRESH_AFTER_MS).contains(&age) {
-                    match crate::pricing::fetch_and_save(&data_dir, &source) {
-                        Ok(table) => {
-                            fetched_at = SystemClock.now_ms();
-                            let count = table.len();
-                            prices.set(table);
-                            jobs.schedule_reprice_all();
-                            tracing::info!("prices: {count} model prices from {source}");
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "prices: fetching {source} failed, retrying within an hour: {e:#}"
-                            );
-                        }
-                    }
-                }
-                match model_catalog.refresh_if_stale() {
-                    crate::model_catalog::RefreshOutcome::Updated => {
-                        tracing::info!("model-catalog: refreshed merged snapshot from {source}");
-                    }
-                    crate::model_catalog::RefreshOutcome::Revalidated => {
-                        tracing::debug!("model-catalog: upstream 304 Not Modified for {source}");
-                    }
-                    crate::model_catalog::RefreshOutcome::StaleOnError(err) => {
-                        tracing::warn!(
-                            "model-catalog: fetching {source} failed, serving stale snapshot: {err}"
+        handle.spawn(async move {
+            loop {
+                match model_catalog.refresh_if_stale().await {
+                    RefreshOutcome::Updated => {
+                        let count = model_catalog.price_snapshot().table.len();
+                        jobs.schedule_reprice_all();
+                        tracing::info!(
+                            "model-catalog: refreshed snapshot ({count} prices) from {source}"
                         );
                     }
-                    crate::model_catalog::RefreshOutcome::Disabled
-                    | crate::model_catalog::RefreshOutcome::FreshCacheHit => {}
+                    RefreshOutcome::Revalidated => {
+                        tracing::debug!("model-catalog: upstream 304 Not Modified for {source}");
+                    }
+                    RefreshOutcome::StaleOnError(err) => {
+                        tracing::warn!(
+                            "model-catalog: fetching {source} failed, retrying within an hour: {err}"
+                        );
+                    }
+                    RefreshOutcome::Disabled | RefreshOutcome::FreshCacheHit => {}
                 }
-                std::thread::sleep(PRICE_CHECK_EVERY);
-            });
+                tokio::time::sleep(PRICE_CHECK_EVERY).await;
+            }
+        });
     }
 
     pub async fn shutdown(&self) {
         self.users.shutdown();
         self.jobs.shutdown().await;
     }
-}
-
-fn load_initial_prices(config: &ServerConfig) -> Result<PriceTable> {
-    let Some(source) = config.prices.as_deref() else {
-        crate::pricing::remove_snapshot(&config.data_dir)?;
-        return Ok(PriceTable::default());
-    };
-    if !source.starts_with("http://")
-        && !source.starts_with("https://")
-        && let Ok(table) = crate::pricing::fetch_and_save(&config.data_dir, source)
-    {
-        return Ok(table);
-    }
-    Ok(crate::pricing::kept_snapshot(&config.data_dir)
-        .map(|(_, _, t)| t)
-        .unwrap_or_default())
 }
 
 /// Reindexes a single local user database via `pika_backend::maintenance::reindex_user`.
@@ -228,11 +184,13 @@ pub async fn reindex_user(
     let objects = LocalObjects::new(data_dir.join("objects"))?;
     let meta = RusqliteMeta::open(&db_path)?;
     let prices = if prices_enabled {
-        crate::pricing::kept_snapshot(&data_dir)
-            .map(|(_, _, t)| t)
-            .unwrap_or_default()
+        let cache = ModelCatalogCache::new(DEFAULT_MODEL_CATALOG_TTL_SECONDS);
+        let loaded = cache
+            .load_from_objects(&objects, &SystemClock, None, DEFAULT_MODEL_CATALOG_TTL_SECONDS)
+            .await;
+        loaded.prices.table
     } else {
-        PriceTable::default()
+        Arc::new(PriceTable::default())
     };
     pika_backend::maintenance::reindex_user(
         &cfg,
@@ -241,7 +199,7 @@ pub async fn reindex_user(
         &RealZstd,
         &SystemClock,
         &UlidIdGen,
-        &prices,
+        prices.as_ref(),
         uid,
     )
     .await

@@ -767,7 +767,7 @@ async fn suite3_layout_invariance_ppos_zero_reads_early_stop_and_relevance_windo
     assert_eq!(early_page.items.len(), 5);
     assert!(early_page.next_cursor.is_some());
     assert!(
-        h.objs.range_gets.borrow().iter().all(|(k, _, _)| !k.contains(&seg1.id)),
+        h.objs.range_gets.lock().unwrap().iter().all(|(k, _, _)| !k.contains(&seg1.id)),
         "older split {} was read despite newest split {} satisfying cutoff!",
         seg1.id, seg2.id
     );
@@ -1290,7 +1290,7 @@ async fn suite3_missing_and_corrupt_index_objects_return_503() {
     ] {
         match bad {
             Some(bytes) => h.objs.insert(key.clone(), bytes.to_vec()),
-            None => { h.objs.map.borrow_mut().remove(key); }
+            None => { h.objs.map.lock().unwrap().remove(key); }
         }
         for (q, sort) in checks {
             let err = h.search(&SearchRequestParams { q: Some(q), sort, ..Default::default() }).await.unwrap_err();

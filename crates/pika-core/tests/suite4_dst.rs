@@ -16,11 +16,11 @@
 
 mod common;
 
-use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use anyhow::{Result, anyhow};
@@ -317,7 +317,7 @@ struct StorageDbSnapshot {
 /// Guarantees `4 * max_skew_ms < cfg.grace_delete_ms - cfg.pin_ttl_ms` so even
 /// 4-actor skew chains stay strictly within the grace window.
 struct SkewClock {
-    base_ms: Cell<i64>,
+    base_ms: AtomicI64,
     max_skew_ms: i64,
 }
 
@@ -338,33 +338,33 @@ impl SkewClock {
             cfg.pin_ttl_ms
         );
         Self {
-            base_ms: Cell::new(start_ms),
+            base_ms: AtomicI64::new(start_ms),
             max_skew_ms,
         }
     }
 
     fn base_ms(&self) -> i64 {
-        self.base_ms.get()
+        self.base_ms.load(Ordering::SeqCst)
     }
 
     fn advance(&self, delta_ms: i64) {
         assert!(delta_ms >= 0);
-        self.base_ms.set(self.base_ms.get() + delta_ms);
+        self.base_ms.fetch_add(delta_ms, Ordering::SeqCst);
     }
 
-    fn actor(self: &Rc<Self>, skew_ms: i64) -> ActorClock {
+    fn actor(self: &Arc<Self>, skew_ms: i64) -> ActorClock {
         assert!(
             skew_ms.abs() <= self.max_skew_ms,
             "actor skew {skew_ms} exceeds max_skew_ms {}",
             self.max_skew_ms
         );
         ActorClock {
-            clock: Rc::clone(self),
+            clock: Arc::clone(self),
             skew_ms,
         }
     }
 
-    fn random_actor(self: &Rc<Self>, rng: &mut SplitMix64) -> ActorClock {
+    fn random_actor(self: &Arc<Self>, rng: &mut SplitMix64) -> ActorClock {
         let skew = if self.max_skew_ms == 0 {
             0
         } else {
@@ -376,35 +376,34 @@ impl SkewClock {
 
 #[derive(Clone)]
 struct ActorClock {
-    clock: Rc<SkewClock>,
+    clock: Arc<SkewClock>,
     skew_ms: i64,
 }
 
 impl Clock for ActorClock {
     fn now_ms(&self) -> i64 {
-        self.clock.base_ms.get() + self.skew_ms
+        self.clock.base_ms.load(Ordering::SeqCst) + self.skew_ms
     }
 }
 
 struct SimIdGen {
-    rng: RefCell<SplitMix64>,
-    seq: Cell<u64>,
+    rng: Mutex<SplitMix64>,
+    seq: AtomicU64,
 }
 
 impl SimIdGen {
     fn new(seed: u64) -> Self {
         Self {
-            rng: RefCell::new(SplitMix64::new(seed ^ 0x1D6E_1D6E_0000_0001)),
-            seq: Cell::new(1),
+            rng: Mutex::new(SplitMix64::new(seed ^ 0x1D6E_1D6E_0000_0001)),
+            seq: AtomicU64::new(1),
         }
     }
 }
 
 impl IdGen for SimIdGen {
     fn random_u128(&self) -> u128 {
-        let s = self.seq.get();
-        self.seq.set(s + 1);
-        let lo = self.rng.borrow_mut().next_u64();
+        let s = self.seq.fetch_add(1, Ordering::SeqCst);
+        let lo = self.rng.lock().unwrap().next_u64();
         ((u128::from(s)) << 64) | u128::from(lo)
     }
 }
@@ -514,15 +513,15 @@ struct SimObjectsInner {
 }
 
 struct SimObjects {
-    meta: Rc<RusqliteMeta>,
-    inner: RefCell<SimObjectsInner>,
+    meta: Arc<RusqliteMeta>,
+    inner: Mutex<SimObjectsInner>,
 }
 
 impl SimObjects {
-    fn new(seed: u64, profile: FaultProfile, meta: Rc<RusqliteMeta>) -> Self {
+    fn new(seed: u64, profile: FaultProfile, meta: Arc<RusqliteMeta>) -> Self {
         Self {
             meta,
-            inner: RefCell::new(SimObjectsInner {
+            inner: Mutex::new(SimObjectsInner {
                 map: BTreeMap::new(),
                 multiparts: BTreeMap::new(),
                 next_multipart_id: 0,
@@ -580,67 +579,67 @@ impl SimObjects {
     }
 
     fn set_modes(&self, pause: bool, faults: bool) {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.inner.lock().unwrap();
         inner.pause_enabled = pause;
         inner.faults_enabled = faults;
     }
 
     fn with_clean_mode<R>(&self, f: impl FnOnce() -> R) -> R {
         let (prev_pause, prev_faults) = {
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = self.inner.lock().unwrap();
             let prev = (inner.pause_enabled, inner.faults_enabled);
             inner.pause_enabled = false;
             inner.faults_enabled = false;
             prev
         };
         let out = f();
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.inner.lock().unwrap();
         inner.pause_enabled = prev_pause;
         inner.faults_enabled = prev_faults;
         out
     }
 
     fn fault_counter(&self) -> u64 {
-        self.inner.borrow().fault_counter
+        self.inner.lock().unwrap().fault_counter
     }
 
     fn stats(&self) -> SimObjectsStats {
-        self.inner.borrow().stats.clone()
+        self.inner.lock().unwrap().stats.clone()
     }
 
     fn delayed_put_count(&self) -> usize {
-        self.inner.borrow().delayed_puts.len()
+        self.inner.lock().unwrap().delayed_puts.len()
     }
 
     fn contains_key(&self, key: &str) -> bool {
-        self.inner.borrow().map.contains_key(key)
+        self.inner.lock().unwrap().map.contains_key(key)
     }
 
     fn get_clone(&self, key: &str) -> Option<Vec<u8>> {
-        self.inner.borrow().map.get(key).cloned()
+        self.inner.lock().unwrap().map.get(key).cloned()
     }
 
     fn all_keys(&self) -> BTreeSet<String> {
-        self.inner.borrow().map.keys().cloned().collect()
+        self.inner.lock().unwrap().map.keys().cloned().collect()
     }
 
     fn known_late_put_orphans(&self) -> BTreeSet<String> {
-        self.inner.borrow().known_late_put_orphans.clone()
+        self.inner.lock().unwrap().known_late_put_orphans.clone()
     }
 
     fn aborted_uploads(&self) -> Vec<(String, String)> {
-        self.inner.borrow().aborted.clone()
+        self.inner.lock().unwrap().aborted.clone()
     }
 
     /// Removes an already-retired object key directly so targeted tests can exercise
     /// `ReadPin` staged->sealed fallback strictly within `pin_deadline_ms`.
     fn remove_retired_key(&self, key: &str) -> bool {
-        self.inner.borrow_mut().map.remove(key).is_some()
+        self.inner.lock().unwrap().map.remove(key).is_some()
     }
 
     async fn maybe_yield(&self) {
         let do_yield = {
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = self.inner.lock().unwrap();
             if inner.pause_enabled {
                 inner.stats.yields += 1;
                 true
@@ -655,7 +654,7 @@ impl SimObjects {
 
     async fn maybe_yield_read(&self) {
         let do_yield = {
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = self.inner.lock().unwrap();
             if inner.pause_enabled && (!inner.faults_enabled || inner.rng.chance(35, 100)) {
                 inner.stats.yields += 1;
                 true
@@ -669,7 +668,7 @@ impl SimObjects {
     }
 
     fn maybe_transient(&self, op: &str) -> ObjResult<()> {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.inner.lock().unwrap();
         if !inner.faults_enabled {
             return Ok(());
         }
@@ -685,7 +684,7 @@ impl SimObjects {
     }
 
     fn on_put_cancelled(&self, key: String, data: Vec<u8>) {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.inner.lock().unwrap();
         inner.stats.cancelled_puts += 1;
         let pct = inner.profile.cancel_stash_pct;
         if inner.faults_enabled && pct > 0 && inner.rng.chance(pct, 100) {
@@ -703,7 +702,7 @@ impl SimObjects {
     /// `known_late_put_orphan` if `object_intents` and `retired_objects` no longer cover it.
     fn deliver_one_late_put(&self, meta: &RusqliteMeta) -> Option<(String, bool, &'static str)> {
         let delayed = {
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = self.inner.lock().unwrap();
             if inner.delayed_puts.is_empty() {
                 return None;
             }
@@ -723,7 +722,7 @@ impl SimObjects {
             .read(|r| Self::is_key_covered_by_gc(r, &delayed.key))
             .expect("late-PUT GC coverage query failed");
 
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.inner.lock().unwrap();
         assert!(
             !inner.map.contains_key(&delayed.key),
             "late-completing PUT key {} already existed in SimObjects!",
@@ -755,7 +754,7 @@ impl SimObjects {
         self.maybe_yield().await;
 
         {
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = self.inner.lock().unwrap();
             if is_multipart {
                 inner.stats.put_multiparts += 1;
             } else {
@@ -789,9 +788,9 @@ impl SimObjects {
             let payload = guard.data.take().unwrap();
             inner.map.insert(key.to_owned(), payload);
         }
-        let already_missed = self.inner.borrow().gc_deleted_while_absent.contains(key);
+        let already_missed = self.inner.lock().unwrap().gc_deleted_while_absent.contains(key);
         if !self.check_put_intent_coverage(key) || already_missed {
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = self.inner.lock().unwrap();
             inner.known_late_put_orphans.insert(key.to_owned());
             inner.stats.late_put_orphans_created += 1;
         }
@@ -819,7 +818,7 @@ impl Objects for SimObjects {
     async fn head_size(&self, key: &str) -> ObjResult<u64> {
         self.maybe_yield_read().await;
         self.maybe_transient("head_size")?;
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.inner.lock().unwrap();
         inner.stats.head_sizes += 1;
         let bytes = inner
             .map
@@ -833,24 +832,10 @@ impl Objects for SimObjects {
         self.finish_put(key, data, false, "timeout-put", "PUT").await
     }
 
-    async fn put_multipart<I>(&self, key: &str, parts: I) -> ObjResult<()>
-    where
-        I: IntoIterator<Item = Vec<u8>>,
-    {
-        let collected: Vec<Vec<u8>> = parts.into_iter().collect();
-        let sizes: Vec<usize> = collected.iter().map(Vec::len).collect();
-        validate_multipart_part_sizes(&sizes)?;
-        let mut combined = Vec::with_capacity(sizes.iter().sum());
-        for part in collected {
-            combined.extend_from_slice(&part);
-        }
-        self.finish_put(key, combined, true, "timeout-multipart", "put_multipart").await
-    }
-
     async fn create_multipart(&self, key: &str) -> ObjResult<String> {
         self.maybe_yield().await;
         self.maybe_transient("create_multipart")?;
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.inner.lock().unwrap();
         inner.next_multipart_id += 1;
         let upload_id = format!("sim-mp-{}-{}", inner.next_multipart_id, key);
         inner
@@ -868,7 +853,7 @@ impl Objects for SimObjects {
     ) -> ObjResult<pika_core::traits::MultipartUploadedPart> {
         self.maybe_yield().await;
         self.maybe_transient("upload_multipart_part")?;
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.inner.lock().unwrap();
         let (stored_key, parts) = inner
             .multiparts
             .get_mut(upload_id)
@@ -895,7 +880,7 @@ impl Objects for SimObjects {
         let sizes: Vec<usize> = parts.iter().map(|p| p.size).collect();
         validate_multipart_part_sizes(&sizes)?;
         let combined = {
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = self.inner.lock().unwrap();
             let (stored_key, uploaded) = inner
                 .multiparts
                 .remove(upload_id)
@@ -921,7 +906,7 @@ impl Objects for SimObjects {
         self.maybe_yield().await;
         self.maybe_transient("abort_multipart")?;
         {
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = self.inner.lock().unwrap();
             inner.stats.aborts += 1;
             inner.multiparts.remove(upload_id);
             inner.aborted.push((key.to_owned(), upload_id.to_owned()));
@@ -933,7 +918,7 @@ impl Objects for SimObjects {
     async fn get_range(&self, key: &str, start: u64, end_exclusive: u64) -> ObjResult<Vec<u8>> {
         self.maybe_yield_read().await;
         self.maybe_transient("get_range")?;
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.inner.lock().unwrap();
         inner.stats.get_ranges += 1;
         let bytes = inner
             .map
@@ -953,15 +938,14 @@ impl Objects for SimObjects {
         Ok(bytes[s..e].to_vec())
     }
 
-    async fn get_stream(
-        &self,
-        key: &str,
-        on_chunk: &mut impl FnMut(&[u8]) -> Result<()>,
-    ) -> ObjResult<()> {
+    async fn get_stream<F>(&self, key: &str, on_chunk: &mut F) -> ObjResult<()>
+    where
+        F: FnMut(&[u8]) -> Result<()> + pika_core::traits::MaybeSend,
+    {
         self.maybe_yield().await;
         self.maybe_transient("get_stream")?;
         let bytes = {
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = self.inner.lock().unwrap();
             inner.stats.get_streams += 1;
             inner
                 .map
@@ -984,7 +968,7 @@ impl Objects for SimObjects {
         }
         self.maybe_yield().await;
         {
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = self.inner.lock().unwrap();
             inner.stats.delete_batches += 1;
             if inner.faults_enabled && !keys.is_empty() {
                 let partial_pct = inner.profile.partial_delete_pct;
@@ -1043,7 +1027,7 @@ impl Objects for SimObjects {
         self.maybe_yield_read().await;
         self.maybe_transient("list_page")?;
         let page = {
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = self.inner.lock().unwrap();
             inner.stats.list_pages += 1;
             // Use small effective page cap (<= 3) when faults/pauses active to exercise cursor pagination!
             let eff_limit = if inner.pause_enabled {
@@ -1717,13 +1701,13 @@ struct StorageCoverage {
 }
 
 struct StorageSim {
-    cfg: Rc<EngineConfig>,
-    meta: Rc<RusqliteMeta>,
-    objs: Rc<SimObjects>,
-    codec: Rc<RealZstd>,
-    clock: Rc<SkewClock>,
-    id_gen: Rc<SimIdGen>,
-    prices: Rc<PriceTable>,
+    cfg: Arc<EngineConfig>,
+    meta: Arc<RusqliteMeta>,
+    objs: Arc<SimObjects>,
+    codec: Arc<RealZstd>,
+    clock: Arc<SkewClock>,
+    id_gen: Arc<SimIdGen>,
+    prices: Arc<PriceTable>,
     do_clock: ActorClock,
     worker_clocks: Vec<ActorClock>,
     gc_clock: ActorClock,
@@ -1750,14 +1734,14 @@ impl StorageSim {
         profile: FaultProfile,
         explicit_skews: Option<[i64; 5]>,
     ) -> Self {
-        let cfg = Rc::new(dst_storage_config());
-        let meta = Rc::new(init_dst_meta().expect("init RusqliteMeta"));
+        let cfg = Arc::new(dst_storage_config());
+        let meta = Arc::new(init_dst_meta().expect("init RusqliteMeta"));
         let mut rng = SplitMix64::new(seed);
-        let objs = Rc::new(SimObjects::new(rng.next_u64(), profile, Rc::clone(&meta)));
-        let codec = Rc::new(RealZstd);
-        let clock = Rc::new(SkewClock::new(BASE_START_MS, DST_MAX_SKEW_MS, &cfg));
-        let id_gen = Rc::new(SimIdGen::new(rng.next_u64()));
-        let prices = Rc::new(PriceTable::default());
+        let objs = Arc::new(SimObjects::new(rng.next_u64(), profile, Arc::clone(&meta)));
+        let codec = Arc::new(RealZstd);
+        let clock = Arc::new(SkewClock::new(BASE_START_MS, DST_MAX_SKEW_MS, &cfg));
+        let id_gen = Arc::new(SimIdGen::new(rng.next_u64()));
+        let prices = Arc::new(PriceTable::default());
 
         let (do_clock, w1, w2, gc_clock, reader_clock) = match explicit_skews {
             Some([d, a, b, g, r]) => (
@@ -2030,11 +2014,11 @@ impl StorageSim {
 
     fn spawn_prepare(&mut self, step: usize, batch: Batch, label: &str) {
         let id = self.alloc_task_id();
-        let cfg = Rc::clone(&self.cfg);
-        let meta = Rc::clone(&self.meta);
-        let objs = Rc::clone(&self.objs);
-        let codec = Rc::clone(&self.codec);
-        let id_gen = Rc::clone(&self.id_gen);
+        let cfg = Arc::clone(&self.cfg);
+        let meta = Arc::clone(&self.meta);
+        let objs = Arc::clone(&self.objs);
+        let codec = Arc::clone(&self.codec);
+        let id_gen = Arc::clone(&self.id_gen);
         let worker_clock = self.rng.choose(&self.worker_clocks).clone();
         let batch_clone = batch.clone();
 
@@ -2085,11 +2069,11 @@ impl StorageSim {
             self.cov.dual_seal_launches += 1;
         }
         let id = self.alloc_task_id();
-        let cfg = Rc::clone(&self.cfg);
-        let meta = Rc::clone(&self.meta);
-        let objs = Rc::clone(&self.objs);
-        let codec = Rc::clone(&self.codec);
-        let id_gen = Rc::clone(&self.id_gen);
+        let cfg = Arc::clone(&self.cfg);
+        let meta = Arc::clone(&self.meta);
+        let objs = Arc::clone(&self.objs);
+        let codec = Arc::clone(&self.codec);
+        let id_gen = Arc::clone(&self.id_gen);
         let worker_clock = self.rng.choose(&self.worker_clocks).clone();
         let sid = sr.id;
         let fut = Box::pin(async move {
@@ -2117,9 +2101,9 @@ impl StorageSim {
 
     fn spawn_gc(&mut self, step: usize) {
         let id = self.alloc_task_id();
-        let cfg = Rc::clone(&self.cfg);
-        let meta = Rc::clone(&self.meta);
-        let objs = Rc::clone(&self.objs);
+        let cfg = Arc::clone(&self.cfg);
+        let meta = Arc::clone(&self.meta);
+        let objs = Arc::clone(&self.objs);
         let gc_clock = self.gc_clock.clone();
         let fut = Box::pin(async move {
             sweep_gc(&cfg, meta.as_ref(), objs.as_ref(), &gc_clock, 32).await
@@ -2202,9 +2186,9 @@ impl StorageSim {
 
     fn spawn_read_pin_pass2(&mut self, step: usize, dp: DeferredPin) {
         let id = self.alloc_task_id();
-        let meta = Rc::clone(&self.meta);
-        let objs = Rc::clone(&self.objs);
-        let codec = Rc::clone(&self.codec);
+        let meta = Arc::clone(&self.meta);
+        let objs = Arc::clone(&self.objs);
+        let codec = Arc::clone(&self.codec);
         let pin_for_fut = dp.pin.clone();
         let req_start = dp.req_start;
         let req_end = dp.req_end;
@@ -3520,13 +3504,13 @@ struct SearchCoverage {
 }
 
 struct SearchSim {
-    cfg: Rc<EngineConfig>,
-    meta: Rc<RusqliteMeta>,
-    objs: Rc<SimObjects>,
-    codec: Rc<RealZstd>,
-    clock: Rc<SkewClock>,
-    id_gen: Rc<SimIdGen>,
-    prices: Rc<PriceTable>,
+    cfg: Arc<EngineConfig>,
+    meta: Arc<RusqliteMeta>,
+    objs: Arc<SimObjects>,
+    codec: Arc<RealZstd>,
+    clock: Arc<SkewClock>,
+    id_gen: Arc<SimIdGen>,
+    prices: Arc<PriceTable>,
     do_clock: ActorClock,
     flush_clocks: Vec<ActorClock>,
     merge_clocks: Vec<ActorClock>,
@@ -3546,14 +3530,14 @@ struct SearchSim {
 
 impl SearchSim {
     fn new(test_name: &'static str, seed: u64, total_steps: usize, profile: FaultProfile) -> Self {
-        let cfg = Rc::new(dst_search_config());
-        let meta = Rc::new(init_dst_meta().expect("init RusqliteMeta"));
+        let cfg = Arc::new(dst_search_config());
+        let meta = Arc::new(init_dst_meta().expect("init RusqliteMeta"));
         let mut rng = SplitMix64::new(seed);
-        let objs = Rc::new(SimObjects::new(rng.next_u64(), profile, Rc::clone(&meta)));
-        let codec = Rc::new(RealZstd);
-        let clock = Rc::new(SkewClock::new(BASE_START_MS, DST_MAX_SKEW_MS, &cfg));
-        let id_gen = Rc::new(SimIdGen::new(rng.next_u64()));
-        let prices = Rc::new(PriceTable::default());
+        let objs = Arc::new(SimObjects::new(rng.next_u64(), profile, Arc::clone(&meta)));
+        let codec = Arc::new(RealZstd);
+        let clock = Arc::new(SkewClock::new(BASE_START_MS, DST_MAX_SKEW_MS, &cfg));
+        let id_gen = Arc::new(SimIdGen::new(rng.next_u64()));
+        let prices = Arc::new(PriceTable::default());
 
         let do_clock = clock.random_actor(&mut rng);
         let flush_w1 = clock.random_actor(&mut rng);
@@ -4132,11 +4116,11 @@ impl SearchSim {
             self.cov.dual_flush_launches += 1;
         }
         let id = self.alloc_task_id();
-        let cfg = Rc::clone(&self.cfg);
-        let meta = Rc::clone(&self.meta);
-        let objs = Rc::clone(&self.objs);
-        let codec = Rc::clone(&self.codec);
-        let id_gen = Rc::clone(&self.id_gen);
+        let cfg = Arc::clone(&self.cfg);
+        let meta = Arc::clone(&self.meta);
+        let objs = Arc::clone(&self.objs);
+        let codec = Arc::clone(&self.codec);
+        let id_gen = Arc::clone(&self.id_gen);
         let clock = self.rng.choose(&self.flush_clocks).clone();
         let fut = Box::pin(async move {
             flush_search_hot(
@@ -4172,11 +4156,11 @@ impl SearchSim {
             self.cov.dual_merge_launches += 1;
         }
         let id = self.alloc_task_id();
-        let cfg = Rc::clone(&self.cfg);
-        let meta = Rc::clone(&self.meta);
-        let objs = Rc::clone(&self.objs);
-        let codec = Rc::clone(&self.codec);
-        let id_gen = Rc::clone(&self.id_gen);
+        let cfg = Arc::clone(&self.cfg);
+        let meta = Arc::clone(&self.meta);
+        let objs = Arc::clone(&self.objs);
+        let codec = Arc::clone(&self.codec);
+        let id_gen = Arc::clone(&self.id_gen);
         let clock = self.rng.choose(&self.merge_clocks).clone();
         let ids_clone = input_ids.clone();
         let fut = Box::pin(async move {
@@ -4204,11 +4188,11 @@ impl SearchSim {
 
     fn spawn_tombstone_sweep(&mut self, step: usize) {
         let id = self.alloc_task_id();
-        let cfg = Rc::clone(&self.cfg);
-        let meta = Rc::clone(&self.meta);
-        let objs = Rc::clone(&self.objs);
-        let codec = Rc::clone(&self.codec);
-        let id_gen = Rc::clone(&self.id_gen);
+        let cfg = Arc::clone(&self.cfg);
+        let meta = Arc::clone(&self.meta);
+        let objs = Arc::clone(&self.objs);
+        let codec = Arc::clone(&self.codec);
+        let id_gen = Arc::clone(&self.id_gen);
         let clock = self.rng.choose(&self.merge_clocks).clone();
         let fut = Box::pin(async move {
             sweep_search_tombstones(
@@ -4232,9 +4216,9 @@ impl SearchSim {
 
     fn spawn_gc(&mut self, step: usize) {
         let id = self.alloc_task_id();
-        let cfg = Rc::clone(&self.cfg);
-        let meta = Rc::clone(&self.meta);
-        let objs = Rc::clone(&self.objs);
+        let cfg = Arc::clone(&self.cfg);
+        let meta = Arc::clone(&self.meta);
+        let objs = Arc::clone(&self.objs);
         let clock = self.gc_clock.clone();
         let fut = Box::pin(async move {
             sweep_gc(&cfg, meta.as_ref(), objs.as_ref(), &clock, 32).await
@@ -4257,10 +4241,10 @@ impl SearchSim {
             SearchReadScope::Owner
         };
         let id = self.alloc_task_id();
-        let cfg = Rc::clone(&self.cfg);
-        let meta = Rc::clone(&self.meta);
-        let objs = Rc::clone(&self.objs);
-        let codec = Rc::clone(&self.codec);
+        let cfg = Arc::clone(&self.cfg);
+        let meta = Arc::clone(&self.meta);
+        let objs = Arc::clone(&self.objs);
+        let codec = Arc::clone(&self.codec);
         let clock = self.search_clock.clone();
         let q_owned = q_str.to_owned();
         let started_base_ms = self.clock.base_ms();

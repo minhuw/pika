@@ -153,22 +153,6 @@ impl Objects for DiskObjects {
         fs::write(&path, &data).map_err(io_transient)
     }
 
-    async fn put_multipart<I>(&self, key: &str, parts: I) -> ObjResult<()>
-    where
-        I: IntoIterator<Item = Vec<u8>>,
-    {
-        let collected: Vec<Vec<u8>> = parts.into_iter().collect();
-        let sizes: Vec<usize> = collected.iter().map(Vec::len).collect();
-        validate_multipart_part_sizes(&sizes)?;
-        let path = self.key_path(key);
-        ensure_parent(&path)?;
-        let mut file = File::create(&path).map_err(io_transient)?;
-        for part in collected {
-            file.write_all(&part).map_err(io_transient)?;
-        }
-        Ok(())
-    }
-
     async fn create_multipart(&self, key: &str) -> ObjResult<String> {
         let id = {
             let mut n = self.next_mp_id.lock().unwrap();
@@ -278,11 +262,10 @@ impl Objects for DiskObjects {
         Ok(buf)
     }
 
-    async fn get_stream(
-        &self,
-        key: &str,
-        on_chunk: &mut impl FnMut(&[u8]) -> Result<()>,
-    ) -> ObjResult<()> {
+    async fn get_stream<F>(&self, key: &str, on_chunk: &mut F) -> ObjResult<()>
+    where
+        F: FnMut(&[u8]) -> Result<()> + pika_core::traits::MaybeSend,
+    {
         let mut f = File::open(self.key_path(key)).map_err(|e| io_open_err(key, e))?;
         let mut buf = vec![0u8; 64 * 1024];
         loop {

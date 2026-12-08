@@ -3,7 +3,6 @@
 
 mod common;
 
-use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use anyhow::Result;
@@ -426,10 +425,10 @@ async fn test_seal_rehydrate_read_pin_concurrent_seal_redaction_and_gc() {
         })
         .unwrap();
     h.objs.put("u/default/orphan", vec![1, 2, 3]).await.unwrap();
-    h.objs.fail_delete_once.set(true);
+    h.objs.fail_delete_once.store(true, std::sync::atomic::Ordering::SeqCst);
     let err = sweep_gc(&h.cfg, &h.meta, &h.objs, &h.clock, 50).await.unwrap_err();
     assert_eq!(err.http_status(), 503);
-    assert_eq!(h.objs.aborted.borrow().len(), 1);
+    assert_eq!(h.objs.aborted.lock().unwrap().len(), 1);
     assert_eq!(
         h.meta.read(|r| catalog::list_due_retired(r, h.clock.now_ms(), 10)).unwrap().len(),
         1
@@ -784,8 +783,8 @@ async fn test_read_pin_inline_gt512k_concurrent_seal_preserves_seq() {
         clock: &'a common::ManualClock,
         id_gen: &'a SeqIdGen,
         stream_id: i64,
-        sealed_once: Cell<bool>,
-        read_calls: Cell<usize>,
+        sealed_once: std::sync::atomic::AtomicBool,
+        read_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl Meta for SealOnFirstReadMeta<'_> {
@@ -793,9 +792,9 @@ async fn test_read_pin_inline_gt512k_concurrent_seal_preserves_seq() {
         where
             F: FnOnce(&dyn MetaRead) -> Result<R>,
         {
-            self.read_calls.set(self.read_calls.get() + 1);
+            self.read_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let res = self.inner.read(f)?;
-            if !self.sealed_once.replace(true) {
+            if !self.sealed_once.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                 let mut fut = std::pin::pin!(pika_core::seal::seal_stream(
                     self.cfg, "default", self.stream_id, self.inner, self.objs, self.codec, self.clock, self.id_gen,
@@ -848,15 +847,15 @@ async fn test_read_pin_inline_gt512k_concurrent_seal_preserves_seq() {
         clock: &h.clock,
         id_gen: &h.ids,
         stream_id: sr.id,
-        sealed_once: Cell::new(false),
-        read_calls: Cell::new(0),
+        sealed_once: std::sync::atomic::AtomicBool::new(false),
+        read_calls: std::sync::atomic::AtomicUsize::new(0),
     };
     let lines = read_pinned_lines(&pin, &wrapped_meta, &h.objs, &h.codec, &h.clock, 0, pin.snapshot_end_off)
         .await
         .unwrap();
     let seqs: Vec<u32> = lines.iter().map(|l| l.seq).collect();
     assert_eq!(seqs, vec![0, 1, 2, 3]);
-    assert_eq!(wrapped_meta.read_calls.get(), 2);
+    assert_eq!(wrapped_meta.read_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

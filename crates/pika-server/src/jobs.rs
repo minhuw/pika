@@ -16,18 +16,21 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::config::ServerConfig;
+use crate::model_catalog::ModelCatalogState;
 use crate::objects::LocalObjects;
-use crate::pricing::PriceState;
-use crate::runtime::{CorePool, RealZstd, SystemClock, UlidIdGen};
+use crate::runtime::{RealZstd, SystemClock, UlidIdGen};
 use crate::users::{UserHandle, UserRegistry};
 
 const SETTING_PRICE_SIG: &str = "price_table_sig";
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Ensures `uid`'s `settings.price_gen` matches the active `PriceState` signature and returns
-/// `(target_price_gen, needs_reprice)`.
-pub fn sync_user_price_gen(handle: &UserHandle, prices: &PriceState) -> Result<(u64, bool)> {
-    let snap = prices.snapshot();
+/// Ensures `uid`'s `settings.price_gen` matches the active `ModelCatalogState` price signature
+/// and returns `(target_price_gen, needs_reprice)`.
+pub fn sync_user_price_gen(
+    handle: &UserHandle,
+    model_catalog: &ModelCatalogState,
+) -> Result<(u64, bool)> {
+    let snap = model_catalog.price_snapshot();
     handle.meta.tx(|tx| {
         let cur_gen = catalog::get_u64_setting(tx, SETTING_PRICE_GEN)?.unwrap_or(0);
         let cur_sig = catalog::get_blob_setting(tx, SETTING_PRICE_SIG)?;
@@ -64,8 +67,7 @@ struct SchedulerInner {
     engine_cfg: EngineConfig,
     users: Arc<UserRegistry>,
     objects: LocalObjects,
-    job_pool: CorePool,
-    prices: Arc<PriceState>,
+    model_catalog: Arc<ModelCatalogState>,
     tx: mpsc::UnboundedSender<JobMessage>,
     alarm_wake: Notify,
     shutdown_tx: watch::Sender<bool>,
@@ -78,8 +80,7 @@ impl JobScheduler {
         engine_cfg: EngineConfig,
         users: Arc<UserRegistry>,
         objects: LocalObjects,
-        job_pool: CorePool,
-        prices: Arc<PriceState>,
+        model_catalog: Arc<ModelCatalogState>,
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -88,8 +89,7 @@ impl JobScheduler {
             engine_cfg,
             users,
             objects,
-            job_pool,
-            prices,
+            model_catalog,
             tx,
             alarm_wake: Notify::new(),
             shutdown_tx,
@@ -146,7 +146,9 @@ impl JobScheduler {
                 let Ok(user) = inner.users.get_or_open(&uid) else {
                     continue;
                 };
-                if let Ok((target_price_gen, true)) = sync_user_price_gen(&user, &inner.prices) {
+                if let Ok((target_price_gen, true)) =
+                    sync_user_price_gen(&user, &inner.model_catalog)
+                {
                     let _ = inner.tx.send(JobMessage::RepriceChunk {
                         uid,
                         target_price_gen,
@@ -187,36 +189,27 @@ async fn run_job_loop(
         let Ok(user) = inner.users.get_or_open_async(msg.uid()).await else {
             continue;
         };
-        let cfg = inner.engine_cfg.clone();
-        let objs = inner.objects.clone();
-        let prices = inner.prices.snapshot().table;
-        let msg_for_run = msg.clone();
-        let res = inner
-            .job_pool
-            .run(move || async move {
-                run_job(
-                    &cfg,
-                    user.meta.as_ref(),
-                    &objs,
-                    &RealZstd,
-                    &SystemClock,
-                    &UlidIdGen,
-                    &user.caps,
-                    prices.as_ref(),
-                    &msg_for_run,
-                )
-                .await
-            })
-            .await;
+        let prices = inner.model_catalog.price_snapshot().table;
+        let res = run_job(
+            &inner.engine_cfg,
+            user.meta.as_ref(),
+            &inner.objects,
+            &RealZstd,
+            &SystemClock,
+            &UlidIdGen,
+            &user.caps,
+            prices.as_ref(),
+            &msg,
+        )
+        .await;
 
         match res {
-            Ok(Ok(outcome)) => {
+            Ok(outcome) => {
                 if job_outcome_needs_followup_alarm(&outcome) {
                     let _ = inner.tx.send(msg);
                 }
             }
-            Ok(Err(e)) => tracing::debug!("background job {msg:?} failed: {e}"),
-            Err(e) => tracing::debug!("background job pool error: {e:#}"),
+            Err(e) => tracing::debug!("background job {msg:?} failed: {e}"),
         }
     }
 }
@@ -281,28 +274,20 @@ async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch
             let Ok(user) = inner.users.get_or_open_async(&uid).await else {
                 continue;
             };
-            let cfg = inner.engine_cfg.clone();
-            let objs = inner.objects.clone();
-            let prices = inner.prices.snapshot().table;
-            let uid_c = uid.clone();
-            let res = inner
-                .job_pool
-                .run(move || async move {
-                    run_alarm_tick(
-                        &cfg,
-                        user.meta.as_ref(),
-                        &objs,
-                        &RealZstd,
-                        &SystemClock,
-                        &UlidIdGen,
-                        &user.caps,
-                        prices.as_ref(),
-                        &uid_c,
-                    )
-                    .await
-                })
-                .await;
-            if let Ok(Err(e)) = res {
+            let prices = inner.model_catalog.price_snapshot().table;
+            if let Err(e) = run_alarm_tick(
+                &inner.engine_cfg,
+                user.meta.as_ref(),
+                &inner.objects,
+                &RealZstd,
+                &SystemClock,
+                &UlidIdGen,
+                &user.caps,
+                prices.as_ref(),
+                &uid,
+            )
+            .await
+            {
                 tracing::debug!("maintenance tick({uid}) failed: {e}");
             }
         }

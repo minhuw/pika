@@ -209,49 +209,6 @@ impl Objects for LocalObjects {
         .map_err(|e| ObjectsError::Transient(anyhow::anyhow!("put join failed: {e}")))?
     }
 
-    async fn put_multipart<I>(&self, key: &str, parts: I) -> ObjResult<()>
-    where
-        I: IntoIterator<Item = Vec<u8>>,
-    {
-        let dest = self.resolve_key(key)?;
-        let parts_vec: Vec<Vec<u8>> = parts.into_iter().collect();
-        let sizes: Vec<usize> = parts_vec.iter().map(Vec::len).collect();
-        validate_multipart_part_sizes(&sizes)?;
-
-        let root = self.root.clone();
-        let stage_dir = self.root.join(MULTIPART_DIR).join(Self::next_ulid());
-        tokio::task::spawn_blocking(move || -> ObjResult<()> {
-            std::fs::create_dir_all(&stage_dir)
-                .map_err(|e| io_err("create multipart stage dir", e))?;
-            let assembled = stage_dir.join("assembled");
-            let res: ObjResult<()> = (|| {
-                let mut file = std::fs::File::create(&assembled)
-                    .map_err(|e| io_err("create multipart assembled file", e))?;
-                for part in &parts_vec {
-                    file.write_all(part)
-                        .map_err(|e| io_err("write multipart part", e))?;
-                }
-                file.sync_all()
-                    .map_err(|e| io_err("sync multipart assembled file", e))?;
-                drop(file);
-                if let Some(parent) = dest.parent() {
-                    ensure_parent_dir(&root, parent)
-                        .map_err(|e| io_err("create multipart dest dir", e))?;
-                }
-                std::fs::rename(&assembled, &dest)
-                    .map_err(|e| io_err("rename multipart object", e))?;
-                if let Some(parent) = dest.parent() {
-                    sync_dir(parent).map_err(|e| io_err("sync multipart dest dir", e))?;
-                }
-                Ok(())
-            })();
-            let _ = std::fs::remove_dir_all(&stage_dir);
-            res
-        })
-        .await
-        .map_err(|e| ObjectsError::Transient(anyhow::anyhow!("put_multipart join failed: {e}")))?
-    }
-
     async fn create_multipart(&self, key: &str) -> ObjResult<String> {
         let _ = self.resolve_key(key)?;
         let upload_id = Self::next_ulid();
@@ -434,11 +391,10 @@ impl Objects for LocalObjects {
         .map_err(|e| ObjectsError::Transient(anyhow::anyhow!("get_range join failed: {e}")))?
     }
 
-    async fn get_stream(
-        &self,
-        key: &str,
-        on_chunk: &mut impl FnMut(&[u8]) -> Result<()>,
-    ) -> ObjResult<()> {
+    async fn get_stream<F>(&self, key: &str, on_chunk: &mut F) -> ObjResult<()>
+    where
+        F: FnMut(&[u8]) -> Result<()> + pika_core::traits::MaybeSend,
+    {
         let dest = self.resolve_key(key)?;
         let mut file = match std::fs::File::open(&dest) {
             Ok(f) => f,
@@ -569,7 +525,7 @@ fn collect_keys(root: &Path, dir: &Path, prefix: &str, out: &mut Vec<String>) ->
 
 #[cfg(test)]
 mod tests {
-    use pika_core::traits::{MIN_MULTIPART_PART_BYTES, Objects};
+    use pika_core::traits::{MIN_MULTIPART_PART_BYTES, Objects, put_multipart_parts};
 
     use super::*;
 
@@ -588,9 +544,9 @@ mod tests {
         objs.put(k1, b"updated bytes".to_vec()).await.unwrap();
         assert_eq!(objs.get_all(k1).await.unwrap(), b"updated bytes");
 
-        // Single-part and multi-part (>= 5 MiB) put_multipart.
+        // Single-part and multi-part (>= 5 MiB) multipart uploads.
         let k2 = "u/default/idx/01SPLIT.pix";
-        objs.put_multipart(k2, vec![b"single-part-data".to_vec()])
+        put_multipart_parts(&objs, k2, vec![b"single-part-data".to_vec()])
             .await
             .unwrap();
         assert_eq!(objs.get_all(k2).await.unwrap(), b"single-part-data");
@@ -598,7 +554,7 @@ mod tests {
         let k3 = "u/default/s/00000002/j/big.pjl";
         let part1 = vec![b'A'; MIN_MULTIPART_PART_BYTES];
         let part2 = b"tail-bytes".to_vec();
-        objs.put_multipart(k3, vec![part1.clone(), part2.clone()])
+        put_multipart_parts(&objs, k3, vec![part1.clone(), part2.clone()])
             .await
             .unwrap();
         assert_eq!(

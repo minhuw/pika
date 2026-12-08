@@ -3,7 +3,8 @@ pub use pika_backend::routing::{
     is_tail_ingest_route, resolve_worker_request,
 };
 pub use pika_backend::{
-    auth, bots, handlers, jobs, memory, read, routing, split_rpc, telemetry_api, ui, ws_hub,
+    auth, bots, handlers, jobs, memory, model_catalog, read, routing, split_rpc, telemetry_api, ui,
+    ws_hub,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -12,7 +13,6 @@ static ALLOC: pika_core::mem_cap::CapAlloc = pika_core::mem_cap::CapAlloc::new()
 
 pub mod do_meta;
 pub mod durable_object;
-pub mod model_catalog;
 pub mod platform;
 pub mod r2_objects;
 pub mod zstd_codec;
@@ -237,8 +237,10 @@ mod entrypoints {
     thread_local! {
         static EDGE_CAPS: IsolateCaps = IsolateCaps::for_role(IsolateRole::EdgeWorker);
         static QUEUE_CAPS: IsolateCaps = IsolateCaps::for_role(IsolateRole::QueueWorker);
-        static EDGE_CATALOG_CACHE: RefCell<crate::model_catalog::EdgeIsolateCatalogCache> =
-            RefCell::new(crate::model_catalog::EdgeIsolateCatalogCache::new());
+        static EDGE_CATALOG_CACHE: std::rc::Rc<pika_backend::model_catalog::ModelCatalogCache> =
+            std::rc::Rc::new(pika_backend::model_catalog::ModelCatalogCache::new(
+                pika_core::model_catalog::DEFAULT_MODEL_CATALOG_TTL_SECONDS,
+            ));
     }
 
     fn streamed_response(
@@ -1236,6 +1238,54 @@ mod entrypoints {
         Ok(Some(resp))
     }
 
+    struct WasmHttpGet;
+
+    impl pika_backend::model_catalog::HttpGet for WasmHttpGet {
+        async fn get(
+            &self,
+            url: &str,
+            if_none_match: Option<&str>,
+        ) -> anyhow::Result<pika_backend::model_catalog::HttpGetOutcome> {
+            let headers = Headers::new();
+            let _ = headers.set("accept", "application/json");
+            let _ = headers.set("user-agent", concat!("pika-edge/", env!("CARGO_PKG_VERSION")));
+            if let Some(etag) = if_none_match {
+                let _ = headers.set("if-none-match", etag);
+            }
+            let mut init = RequestInit::new();
+            init.with_method(Method::Get).with_headers(headers);
+            let req =
+                Request::new_with_init(url, &init).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut resp = worker::Fetch::Request(req)
+                .send()
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let status = resp.status_code();
+            let resp_etag = resp
+                .headers()
+                .get("etag")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            if status == 304 {
+                return Ok(pika_backend::model_catalog::HttpGetOutcome::NotModified {
+                    etag: resp_etag,
+                });
+            }
+            if status != 200 {
+                anyhow::bail!("upstream {url} returned HTTP {status}");
+            }
+            let body = read_worker_response_stream(&mut resp, 16 * 1024 * 1024)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("upstream {url} exceeded 16 MiB body cap"))?;
+            Ok(pika_backend::model_catalog::HttpGetOutcome::Ok {
+                body,
+                etag: resp_etag,
+            })
+        }
+    }
+
     fn edge_model_catalog_source(env: &Env) -> Option<String> {
         if let Ok(prices_var) = env.var("PIKA_PRICES") {
             let p = prices_var.to_string().trim().to_ascii_lowercase();
@@ -1261,46 +1311,6 @@ mod entrypoints {
         }
     }
 
-    async fn fetch_edge_upstream_catalog(
-        url: &str,
-        if_none_match: Option<&str>,
-    ) -> std::result::Result<crate::model_catalog::EdgeUpstreamFetch, String> {
-        let headers = Headers::new();
-        let _ = headers.set("accept", "application/json");
-        let _ = headers.set("user-agent", concat!("pika-edge/", env!("CARGO_PKG_VERSION")));
-        if let Some(etag) = if_none_match {
-            let _ = headers.set("if-none-match", etag);
-        }
-        let mut init = RequestInit::new();
-        init.with_method(Method::Get).with_headers(headers);
-        let req = Request::new_with_init(url, &init).map_err(|e| e.to_string())?;
-        let mut resp = worker::Fetch::Request(req)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        let status = resp.status_code();
-        let resp_etag = resp
-            .headers()
-            .get("etag")
-            .ok()
-            .flatten()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        if status == 304 {
-            return Ok(crate::model_catalog::EdgeUpstreamFetch::NotModified { etag: resp_etag });
-        }
-        if status != 200 {
-            return Err(format!("upstream {url} returned HTTP {status}"));
-        }
-        let body = read_worker_response_stream(&mut resp, 16 * 1024 * 1024)
-            .await
-            .ok_or_else(|| format!("upstream {url} exceeded 16 MiB body cap"))?;
-        Ok(crate::model_catalog::EdgeUpstreamFetch::Updated {
-            body,
-            etag: resp_etag,
-        })
-    }
-
     async fn handle_edge_model_catalog(
         req: &Request,
         env: &Env,
@@ -1324,15 +1334,15 @@ mod entrypoints {
         }
 
         let ttl_raw = env.var("PIKA_CATALOG_TTL_HOURS").ok().map(|v| v.to_string());
-        let ttl_seconds = crate::model_catalog::parse_edge_ttl_seconds(ttl_raw.as_deref());
+        let ttl_seconds = pika_backend::model_catalog::parse_catalog_ttl_seconds(ttl_raw.as_deref());
         let clock = WasmClock;
         let now_ms = clock.now_ms();
         let if_none_match = req.headers().get("if-none-match")?;
         let is_head = req.method() == Method::Head;
+        let cache = EDGE_CATALOG_CACHE.with(std::rc::Rc::clone);
 
         // L1: isolate memory hit (zero R2 reads, zero DO wakes, zero upstream fetches).
-        if let Some(cached) = EDGE_CATALOG_CACHE.with(|c| c.borrow().get_fresh(now_ms, ttl_seconds))
-        {
+        if let Some(cached) = cache.get_fresh(now_ms, ttl_seconds) {
             let mut resp = pika_backend::handlers::build_model_catalog_response(
                 &cached,
                 if_none_match.as_deref(),
@@ -1342,95 +1352,49 @@ mod entrypoints {
             return streamed_response(resp.status, resp.headers, resp.body);
         }
 
-        // L2: shared 24h R2 snapshot (`sys/model-catalog.json`) with L3 bundled fallback.
-        let read = if let Ok(bucket) = env.bucket("PIKA_OBJECTS") {
-            let r2_sem = EDGE_CAPS.with(|c| c.r2_fetch.clone());
-            let objs = R2Objects::new(bucket, r2_sem);
-            crate::model_catalog::load_edge_catalog_snapshot(&objs, &clock, ttl_seconds).await
-        } else {
-            let mut catalog = pika_core::model_catalog::default_model_catalog();
-            catalog.ttl_seconds = ttl_seconds;
-            crate::model_catalog::EdgeCatalogRead {
-                snapshot: pika_backend::platform::ModelCatalogSnapshot::from_catalog(catalog),
-                fetched_at_ms: i64::MIN,
-                upstream_etag: None,
-                needs_refresh: true,
-                from_r2: false,
-            }
-        };
-
         let source_url = edge_model_catalog_source(env);
 
-        if read.from_r2 {
-            EDGE_CATALOG_CACHE.with(|c| {
-                c.borrow_mut().put(
-                    read.snapshot.clone(),
-                    read.fetched_at_ms,
-                    read.upstream_etag.clone(),
-                );
-            });
-        } else if source_url.is_none() {
-            // Zero-config bundled mode: cache in isolate L1 to avoid repeated R2 misses.
-            EDGE_CATALOG_CACHE.with(|c| {
-                c.borrow_mut().put(read.snapshot.clone(), now_ms, None);
-            });
-        }
+        // L2: shared 24h R2 snapshot (`sys/model-catalog.json`) with L3 bundled fallback.
+        let (snapshot, needs_refresh) = if let Ok(bucket) = env.bucket("PIKA_OBJECTS") {
+            let r2_sem = EDGE_CAPS.with(|c| c.r2_fetch.clone());
+            let objs = R2Objects::new(bucket, r2_sem);
+            let read = cache
+                .load_from_objects(&objs, &clock, source_url.as_deref(), ttl_seconds)
+                .await;
+            if !read.from_objects && source_url.is_none() {
+                cache.cache_bundled_l1(now_ms, ttl_seconds);
+            }
+            (read.snapshot, read.needs_refresh)
+        } else {
+            if source_url.is_none() {
+                cache.cache_bundled_l1(now_ms, ttl_seconds);
+            }
+            (
+                pika_backend::model_catalog::bundled_snapshot_with_ttl(ttl_seconds),
+                true,
+            )
+        };
 
         // Optional single shared background refresh (at most once per TTL window) if explicitly
         // configured via `PIKA_MODEL_CATALOG_SOURCE`; never blocks the client request!
-        if read.needs_refresh
+        if needs_refresh
             && let Some(source_url) = source_url
             && let Ok(bucket) = env.bucket("PIKA_OBJECTS")
-            && EDGE_CATALOG_CACHE.with(|c| c.borrow_mut().try_begin_refresh(now_ms))
+            && cache.try_begin_refresh(now_ms, ttl_seconds)
         {
             let r2_sem = EDGE_CAPS.with(|c| c.r2_fetch.clone());
-            let prev_etag = read.upstream_etag.clone();
+            let bg_cache = std::rc::Rc::clone(&cache);
             ctx.wait_until(async move {
                 let objs = R2Objects::new(bucket, r2_sem);
-                let clock = WasmClock;
-                match fetch_edge_upstream_catalog(&source_url, prev_etag.as_deref()).await {
-                    Ok(fetch_outcome) => {
-                        match crate::model_catalog::apply_edge_catalog_refresh(
-                            &objs,
-                            &clock,
-                            ttl_seconds,
-                            fetch_outcome,
-                        )
-                        .await
-                        {
-                            Ok(
-                                crate::model_catalog::EdgeRefreshOutcome::AlreadyFresh(env_snap)
-                                | crate::model_catalog::EdgeRefreshOutcome::Revalidated(env_snap)
-                                | crate::model_catalog::EdgeRefreshOutcome::Updated(env_snap),
-                            ) => {
-                                let snap =
-                                    pika_backend::platform::ModelCatalogSnapshot::from_catalog(
-                                        env_snap.catalog,
-                                    );
-                                EDGE_CATALOG_CACHE.with(|c| {
-                                    c.borrow_mut().finish_refresh_ok(
-                                        snap,
-                                        env_snap.fetched_at_ms,
-                                        env_snap.upstream_etag,
-                                    );
-                                });
-                            }
-                            Err(_) => {
-                                EDGE_CATALOG_CACHE
-                                    .with(|c| c.borrow_mut().finish_refresh_err(clock.now_ms()));
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        EDGE_CATALOG_CACHE
-                            .with(|c| c.borrow_mut().finish_refresh_err(clock.now_ms()));
-                    }
-                }
+                let _ = bg_cache
+                    .refresh_if_stale(&objs, &WasmHttpGet, &WasmClock, Some(&source_url), ttl_seconds)
+                    .await;
+                bg_cache.end_refresh();
             });
         }
 
         let mut resp = pika_backend::handlers::build_model_catalog_response(
-            &read.snapshot,
+            &snapshot,
             if_none_match.as_deref(),
             is_head,
         );

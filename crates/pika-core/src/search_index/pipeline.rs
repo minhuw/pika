@@ -370,15 +370,18 @@ pub enum ProjectedHits {
     },
 }
 
-#[allow(async_fn_in_trait)]
-pub trait SearchIndex {
-    async fn collect(&self, plan: &SearchPlan, q: &ParsedQuery) -> CoreResult<CandidateWindow>;
-    async fn project(
+pub trait SearchIndex: crate::traits::MaybeSend + crate::traits::MaybeSync {
+    fn collect(
+        &self,
+        plan: &SearchPlan,
+        q: &ParsedQuery,
+    ) -> impl std::future::Future<Output = CoreResult<CandidateWindow>> + crate::traits::MaybeSend;
+    fn project(
         &self,
         plan: &SearchPlan,
         q: &ParsedQuery,
         picks: &ProjectionPlan,
-    ) -> CoreResult<ProjectedHits>;
+    ) -> impl std::future::Future<Output = CoreResult<ProjectedHits>> + crate::traits::MaybeSend;
 }
 
 // ============================================================================

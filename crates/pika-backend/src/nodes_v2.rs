@@ -635,14 +635,14 @@ pub fn cloudflare_turn_url(key_id: &str) -> String {
 
 /// Optional async hook provided by runtimes (`workers/pika-edge` or `crates/pika-server`)
 /// to call Cloudflare Realtime TURN when `PIKA_TURN_KEY_ID` + `PIKA_TURN_API_TOKEN` are configured.
-#[allow(async_fn_in_trait)]
-pub trait TurnHttpClient {
-    async fn generate_cloudflare_turn(
+pub trait TurnHttpClient: pika_core::traits::MaybeSend + pika_core::traits::MaybeSync {
+    fn generate_cloudflare_turn(
         &self,
         key_id: &str,
         api_token: &str,
         ttl_secs: u32,
-    ) -> Result<IceServersResponse, AuthError>;
+    ) -> impl std::future::Future<Output = Result<IceServersResponse, AuthError>>
+        + pika_core::traits::MaybeSend;
 }
 
 /// Default no-op TURN HTTP client (used in offline tests or when external HTTP is unavailable).

@@ -1,10 +1,35 @@
 use std::cell::{Cell, RefCell};
 use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+
+/// Marker trait equal to `Send` on native targets and unconstrained on `wasm32`, allowing
+/// native runtimes (Axum / Tokio) to await `pika-core` futures directly without a `LocalSet`
+/// pool while keeping single-threaded Cloudflare Workers (`!Send` JS handles) clean.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSend: Send {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send + ?Sized> MaybeSend for T {}
+
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSend {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSend for T {}
+
+/// Marker trait equal to `Sync` on native targets and unconstrained on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSync: Sync {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Sync + ?Sized> MaybeSync for T {}
+
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSync {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSync for T {}
 
 pub const MAX_BIND_PARAMS: usize = 90;
 pub const MIN_MULTIPART_PART_BYTES: usize = 5 * 1024 * 1024;
@@ -700,7 +725,7 @@ pub trait MetaReadExt: MetaRead {
 
 impl<R: MetaRead + ?Sized> MetaReadExt for R {}
 
-pub trait Meta {
+pub trait Meta: MaybeSend + MaybeSync {
     fn read<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&dyn MetaRead) -> Result<R>;
@@ -708,6 +733,35 @@ pub trait Meta {
     fn tx<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut dyn MetaTx) -> Result<R>;
+}
+
+/// Scoped [`Meta`] wrapper that routes every `read`/`tx` call through a [`QueryTagCounters`] sink.
+/// Shared by standalone native `pika-server` and Cloudflare `PikaDO`.
+pub struct CountedMeta<'a, M> {
+    inner: &'a M,
+    counters: Arc<QueryTagCounters>,
+}
+
+impl<'a, M> CountedMeta<'a, M> {
+    pub fn new(inner: &'a M, counters: Arc<QueryTagCounters>) -> Self {
+        Self { inner, counters }
+    }
+}
+
+impl<M: Meta> Meta for CountedMeta<'_, M> {
+    fn read<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&dyn MetaRead) -> Result<R>,
+    {
+        with_query_tag_counters(Arc::clone(&self.counters), || self.inner.read(f))
+    }
+
+    fn tx<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut dyn MetaTx) -> Result<R>,
+    {
+        with_query_tag_counters(Arc::clone(&self.counters), || self.inner.tx(f))
+    }
 }
 
 #[derive(Debug)]
@@ -791,64 +845,72 @@ pub fn validate_multipart_part_sizes(sizes: &[usize]) -> ObjResult<()> {
     Ok(())
 }
 
-#[allow(async_fn_in_trait)]
-pub trait Objects {
-    async fn head_size(&self, key: &str) -> ObjResult<u64>;
+pub trait Objects: MaybeSend + MaybeSync {
+    fn head_size(&self, key: &str) -> impl Future<Output = ObjResult<u64>> + MaybeSend;
 
-    async fn put(&self, key: &str, data: Vec<u8>) -> ObjResult<()>;
-
-    async fn put_multipart<I>(&self, key: &str, parts: I) -> ObjResult<()>
-    where
-        I: IntoIterator<Item = Vec<u8>>;
+    fn put(&self, key: &str, data: Vec<u8>) -> impl Future<Output = ObjResult<()>> + MaybeSend;
 
     /// Initiates a streaming multipart upload (`RFC-007` §3.2.1) and returns its `upload_id`.
-    async fn create_multipart(&self, key: &str) -> ObjResult<String>;
+    fn create_multipart(&self, key: &str) -> impl Future<Output = ObjResult<String>> + MaybeSend;
 
     /// Uploads a single sequential part (`part_number` is 1-based; non-trailing parts must be
     /// uniform `>= MIN_MULTIPART_PART_BYTES`) from a borrowed slab slice without extra copies.
-    async fn upload_multipart_part(
+    fn upload_multipart_part(
         &self,
         key: &str,
         upload_id: &str,
         part_number: u16,
         data: &[u8],
-    ) -> ObjResult<MultipartUploadedPart>;
+    ) -> impl Future<Output = ObjResult<MultipartUploadedPart>> + MaybeSend;
 
     /// Completes a streaming multipart upload from the ordered uploaded part receipts.
-    async fn complete_multipart(
+    fn complete_multipart(
         &self,
         key: &str,
         upload_id: &str,
         parts: &[MultipartUploadedPart],
-    ) -> ObjResult<()>;
+    ) -> impl Future<Output = ObjResult<()>> + MaybeSend;
 
-    async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()>;
-
-    async fn get_range(&self, key: &str, start: u64, end_exclusive: u64) -> ObjResult<Vec<u8>>;
-
-    async fn get_stream(
+    fn abort_multipart(
         &self,
         key: &str,
-        on_chunk: &mut impl FnMut(&[u8]) -> Result<()>,
-    ) -> ObjResult<()>;
+        upload_id: &str,
+    ) -> impl Future<Output = ObjResult<()>> + MaybeSend;
 
-    async fn delete_batch(&self, keys: &[String]) -> ObjResult<()>;
+    fn get_range(
+        &self,
+        key: &str,
+        start: u64,
+        end_exclusive: u64,
+    ) -> impl Future<Output = ObjResult<Vec<u8>>> + MaybeSend;
 
-    async fn list_page(
+    fn get_stream<F>(
+        &self,
+        key: &str,
+        on_chunk: &mut F,
+    ) -> impl Future<Output = ObjResult<()>> + MaybeSend
+    where
+        F: FnMut(&[u8]) -> Result<()> + MaybeSend;
+
+    fn delete_batch(&self, keys: &[String]) -> impl Future<Output = ObjResult<()>> + MaybeSend;
+
+    fn list_page(
         &self,
         prefix: &str,
         cursor: Option<&str>,
         limit: usize,
-    ) -> ObjResult<ObjectListPage>;
+    ) -> impl Future<Output = ObjResult<ObjectListPage>> + MaybeSend;
 
-    async fn get_all(&self, key: &str) -> ObjResult<Vec<u8>> {
-        let mut out = Vec::new();
-        self.get_stream(key, &mut |chunk| {
-            out.extend_from_slice(chunk);
-            Ok(())
-        })
-        .await?;
-        Ok(out)
+    fn get_all(&self, key: &str) -> impl Future<Output = ObjResult<Vec<u8>>> + MaybeSend {
+        async move {
+            let mut out = Vec::new();
+            self.get_stream(key, &mut |chunk| {
+                out.extend_from_slice(chunk);
+                Ok(())
+            })
+            .await?;
+            Ok(out)
+        }
     }
 }
 
@@ -859,30 +921,77 @@ pub async fn chunked_delete_batch(objs: &impl Objects, keys: &[String]) -> ObjRe
     Ok(())
 }
 
-/// Uploads `data` using single `put` when `<= MIN_MULTIPART_PART_BYTES` (5 MiB) and
-/// uniform `MIN_MULTIPART_PART_BYTES` non-trailing `put_multipart` parts otherwise.
-pub async fn put_object_bytes(objs: &impl Objects, key: &str, data: Vec<u8>) -> ObjResult<()> {
-    if data.len() <= MIN_MULTIPART_PART_BYTES {
-        objs.put(key, data).await
-    } else {
-        let parts: Vec<Vec<u8>> = data
-            .chunks(MIN_MULTIPART_PART_BYTES)
-            .map(|c| c.to_vec())
-            .collect();
-        objs.put_multipart(key, parts).await
+/// Uploads pre-sliced parts via `create_multipart` -> `upload_multipart_part` ->
+/// `complete_multipart`, validating part-size invariants upfront and aborting cleanly on error.
+pub async fn put_multipart_parts<I>(objs: &impl Objects, key: &str, parts: I) -> ObjResult<()>
+where
+    I: IntoIterator<Item = Vec<u8>>,
+{
+    let parts: Vec<Vec<u8>> = parts.into_iter().collect();
+    let sizes: Vec<usize> = parts.iter().map(Vec::len).collect();
+    validate_multipart_part_sizes(&sizes)?;
+    let upload_id = objs.create_multipart(key).await?;
+    let mut uploaded = Vec::with_capacity(parts.len());
+    for (idx, part) in parts.into_iter().enumerate() {
+        let part_number = u16::try_from(idx + 1)
+            .map_err(|_| ObjectsError::InvalidInput("multipart part number overflow".to_owned()))?;
+        match objs
+            .upload_multipart_part(key, &upload_id, part_number, &part)
+            .await
+        {
+            Ok(receipt) => uploaded.push(receipt),
+            Err(err) => {
+                let _ = objs.abort_multipart(key, &upload_id).await;
+                return Err(err);
+            }
+        }
     }
+    if let Err(err) = objs.complete_multipart(key, &upload_id, &uploaded).await {
+        let _ = objs.abort_multipart(key, &upload_id).await;
+        return Err(err);
+    }
+    Ok(())
 }
 
-pub trait ZstdCodec {
+/// Uploads `data` using single `put` when `<= MIN_MULTIPART_PART_BYTES` (5 MiB) and
+/// streaming `MIN_MULTIPART_PART_BYTES` multipart uploads otherwise.
+pub async fn put_object_bytes(objs: &impl Objects, key: &str, data: Vec<u8>) -> ObjResult<()> {
+    if data.len() <= MIN_MULTIPART_PART_BYTES {
+        return objs.put(key, data).await;
+    }
+    let upload_id = objs.create_multipart(key).await?;
+    let mut uploaded = Vec::with_capacity(data.len().div_ceil(MIN_MULTIPART_PART_BYTES));
+    for (idx, chunk) in data.chunks(MIN_MULTIPART_PART_BYTES).enumerate() {
+        let part_number = u16::try_from(idx + 1)
+            .map_err(|_| ObjectsError::InvalidInput("multipart part number overflow".to_owned()))?;
+        match objs
+            .upload_multipart_part(key, &upload_id, part_number, chunk)
+            .await
+        {
+            Ok(receipt) => uploaded.push(receipt),
+            Err(err) => {
+                let _ = objs.abort_multipart(key, &upload_id).await;
+                return Err(err);
+            }
+        }
+    }
+    if let Err(err) = objs.complete_multipart(key, &upload_id, &uploaded).await {
+        let _ = objs.abort_multipart(key, &upload_id).await;
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub trait ZstdCodec: MaybeSend + MaybeSync {
     fn compress(&self, raw: &[u8], level: i32) -> Result<Vec<u8>>;
     fn decompress(&self, frame: &[u8]) -> Result<Vec<u8>>;
 }
 
-pub trait Clock {
+pub trait Clock: MaybeSend + MaybeSync {
     fn now_ms(&self) -> i64;
 }
 
-pub trait IdGen {
+pub trait IdGen: MaybeSend + MaybeSync {
     fn random_u128(&self) -> u128;
 
     fn next_ulid(&self, now_ms: i64) -> String {
@@ -893,12 +1002,13 @@ pub trait IdGen {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use anyhow::anyhow;
-    use rusqlite::types::{Value, ValueRef};
-    use rusqlite::{Connection, Transaction};
+
+    pub use crate::rusqlite_meta::RusqliteMeta;
 
     use super::*;
 
@@ -922,229 +1032,17 @@ pub(crate) mod test_support {
         }
     }
 
-    pub struct SeqIdGen(pub std::sync::atomic::AtomicU64);
+    pub struct SeqIdGen(pub AtomicU64);
 
     impl SeqIdGen {
         pub fn new() -> Self {
-            Self(std::sync::atomic::AtomicU64::new(1))
+            Self(AtomicU64::new(1))
         }
     }
 
     impl IdGen for SeqIdGen {
         fn random_u128(&self) -> u128 {
-            u128::from(self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-        }
-    }
-
-    pub struct RusqliteMeta {
-        pub conn: RefCell<Connection>,
-    }
-
-    impl RusqliteMeta {
-        pub fn in_memory() -> Result<Self> {
-            let conn = Connection::open_in_memory()?;
-            conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-            Ok(Self {
-                conn: RefCell::new(conn),
-            })
-        }
-    }
-
-    fn to_sqlite_val(v: &SqlVal) -> Value {
-        match v {
-            SqlVal::Null => Value::Null,
-            SqlVal::Int(i) => Value::Integer(*i),
-            SqlVal::Real(f) => Value::Real(*f),
-            SqlVal::Text(s) => Value::Text(s.clone()),
-            SqlVal::Blob(b) => Value::Blob(b.clone()),
-        }
-    }
-
-    fn from_sqlite_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SqlRow> {
-        let count = row.as_ref().column_count();
-        let mut vals = Vec::with_capacity(count);
-        for i in 0..count {
-            let v = match row.get_ref(i)? {
-                ValueRef::Null => SqlVal::Null,
-                ValueRef::Integer(n) => SqlVal::Int(n),
-                ValueRef::Real(f) => SqlVal::Real(f),
-                ValueRef::Text(bytes) => {
-                    let s = std::str::from_utf8(bytes).map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            i,
-                            rusqlite::types::Type::Text,
-                            Box::new(e),
-                        )
-                    })?;
-                    SqlVal::Text(s.to_owned())
-                }
-                ValueRef::Blob(bytes) => SqlVal::Blob(bytes.to_vec()),
-            };
-            vals.push(v);
-        }
-        Ok(SqlRow(vals))
-    }
-
-    struct RusqliteRead<'a>(&'a Connection);
-
-    impl MetaRead for RusqliteRead<'_> {
-        fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> {
-            assert_bind_limit(params)?;
-            let mut stmt = self.0.prepare(sql)?;
-            let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let vm_steps = u64::try_from(
-                stmt.get_status(rusqlite::StatementStatus::VmStep),
-            )
-            .unwrap_or(0);
-            let fullscan_steps = u64::try_from(
-                stmt.get_status(rusqlite::StatementStatus::FullscanStep),
-            )
-            .unwrap_or(0);
-            record_query_row_counts(SqlRowCounts {
-                rows_read: rows.len() as u64,
-                rows_written: 0,
-                vm_steps,
-                fullscan_steps,
-            });
-            Ok(rows)
-        }
-
-        fn query_opt(&self, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> {
-            assert_bind_limit(params)?;
-            let mut stmt = self.0.prepare(sql)?;
-            let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-            let row = {
-                let mut rows =
-                    stmt.query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?;
-                match rows.next() {
-                    Some(row) => Some(row?),
-                    None => None,
-                }
-            };
-            let vm_steps = u64::try_from(
-                stmt.get_status(rusqlite::StatementStatus::VmStep),
-            )
-            .unwrap_or(0);
-            let fullscan_steps = u64::try_from(
-                stmt.get_status(rusqlite::StatementStatus::FullscanStep),
-            )
-            .unwrap_or(0);
-            record_query_row_counts(SqlRowCounts {
-                rows_read: u64::from(row.is_some()),
-                rows_written: 0,
-                vm_steps,
-                fullscan_steps,
-            });
-            Ok(row)
-        }
-    }
-
-    struct RusqliteTx<'a>(Transaction<'a>);
-
-    impl MetaRead for RusqliteTx<'_> {
-        fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>> {
-            assert_bind_limit(params)?;
-            let mut stmt = self.0.prepare(sql)?;
-            let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let vm_steps = u64::try_from(
-                stmt.get_status(rusqlite::StatementStatus::VmStep),
-            )
-            .unwrap_or(0);
-            let fullscan_steps = u64::try_from(
-                stmt.get_status(rusqlite::StatementStatus::FullscanStep),
-            )
-            .unwrap_or(0);
-            record_query_row_counts(SqlRowCounts {
-                rows_read: rows.len() as u64,
-                rows_written: 0,
-                vm_steps,
-                fullscan_steps,
-            });
-            Ok(rows)
-        }
-
-        fn query_opt(&self, sql: &str, params: &[SqlVal]) -> Result<Option<SqlRow>> {
-            assert_bind_limit(params)?;
-            let mut stmt = self.0.prepare(sql)?;
-            let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-            let row = {
-                let mut rows =
-                    stmt.query_map(rusqlite::params_from_iter(bound.iter()), from_sqlite_row)?;
-                match rows.next() {
-                    Some(row) => Some(row?),
-                    None => None,
-                }
-            };
-            let vm_steps = u64::try_from(
-                stmt.get_status(rusqlite::StatementStatus::VmStep),
-            )
-            .unwrap_or(0);
-            let fullscan_steps = u64::try_from(
-                stmt.get_status(rusqlite::StatementStatus::FullscanStep),
-            )
-            .unwrap_or(0);
-            record_query_row_counts(SqlRowCounts {
-                rows_read: u64::from(row.is_some()),
-                rows_written: 0,
-                vm_steps,
-                fullscan_steps,
-            });
-            Ok(row)
-        }
-    }
-
-    impl MetaTx for RusqliteTx<'_> {
-        fn execute(&mut self, sql: &str, params: &[SqlVal]) -> Result<usize> {
-            assert_bind_limit(params)?;
-            let mut stmt = self.0.prepare(sql)?;
-            let bound: Vec<Value> = params.iter().map(to_sqlite_val).collect();
-            let written = stmt.execute(rusqlite::params_from_iter(bound.iter()))?;
-            let vm_steps = u64::try_from(
-                stmt.get_status(rusqlite::StatementStatus::VmStep),
-            )
-            .unwrap_or(0);
-            let fullscan_steps = u64::try_from(
-                stmt.get_status(rusqlite::StatementStatus::FullscanStep),
-            )
-            .unwrap_or(0);
-            record_query_row_counts(SqlRowCounts {
-                rows_read: 0,
-                rows_written: written as u64,
-                vm_steps,
-                fullscan_steps,
-            });
-            Ok(written)
-        }
-
-        fn execute_batch(&mut self, sql: &str) -> Result<()> {
-            Ok(self.0.execute_batch(sql)?)
-        }
-    }
-
-    impl Meta for RusqliteMeta {
-        fn read<F, R>(&self, f: F) -> Result<R>
-        where
-            F: FnOnce(&dyn MetaRead) -> Result<R>,
-        {
-            let conn = self.conn.borrow();
-            f(&RusqliteRead(&conn))
-        }
-
-        fn tx<F, R>(&self, f: F) -> Result<R>
-        where
-            F: FnOnce(&mut dyn MetaTx) -> Result<R>,
-        {
-            let mut conn = self.conn.borrow_mut();
-            let mut tx = RusqliteTx(conn.transaction()?);
-            let out = f(&mut tx)?;
-            tx.0.commit()?;
-            Ok(out)
+            u128::from(self.0.fetch_add(1, Ordering::Relaxed))
         }
     }
 
@@ -1152,16 +1050,16 @@ pub(crate) mod test_support {
 
     #[derive(Default)]
     pub struct MemoryObjects {
-        pub map: RefCell<BTreeMap<String, Vec<u8>>>,
-        pub aborted: RefCell<Vec<(String, String)>>,
-        pub delete_batch_calls: RefCell<Vec<usize>>,
-        pub multiparts: RefCell<MultipartStore>,
-        pub next_upload_seq: Cell<u64>,
+        pub map: Mutex<BTreeMap<String, Vec<u8>>>,
+        pub aborted: Mutex<Vec<(String, String)>>,
+        pub delete_batch_calls: Mutex<Vec<usize>>,
+        pub multiparts: Mutex<MultipartStore>,
+        pub next_upload_seq: AtomicU64,
     }
 
     impl Objects for MemoryObjects {
         async fn head_size(&self, key: &str) -> ObjResult<u64> {
-            let map = self.map.borrow();
+            let map = self.map.lock().unwrap();
             let bytes = map
                 .get(key)
                 .ok_or_else(|| ObjectsError::NotFound(key.to_owned()))?;
@@ -1170,31 +1068,16 @@ pub(crate) mod test_support {
         }
 
         async fn put(&self, key: &str, data: Vec<u8>) -> ObjResult<()> {
-            self.map.borrow_mut().insert(key.to_owned(), data);
-            Ok(())
-        }
-
-        async fn put_multipart<I>(&self, key: &str, parts: I) -> ObjResult<()>
-        where
-            I: IntoIterator<Item = Vec<u8>>,
-        {
-            let collected: Vec<Vec<u8>> = parts.into_iter().collect();
-            let sizes: Vec<usize> = collected.iter().map(Vec::len).collect();
-            validate_multipart_part_sizes(&sizes)?;
-            let mut combined = Vec::with_capacity(sizes.iter().sum());
-            for part in collected {
-                combined.extend_from_slice(&part);
-            }
-            self.map.borrow_mut().insert(key.to_owned(), combined);
+            self.map.lock().unwrap().insert(key.to_owned(), data);
             Ok(())
         }
 
         async fn create_multipart(&self, key: &str) -> ObjResult<String> {
-            let seq = self.next_upload_seq.get().wrapping_add(1);
-            self.next_upload_seq.set(seq);
+            let seq = self.next_upload_seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             let upload_id = format!("mp-{seq}");
             self.multiparts
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .insert((key.to_owned(), upload_id.clone()), BTreeMap::new());
             Ok(upload_id)
         }
@@ -1216,7 +1099,7 @@ pub(crate) mod test_support {
                     "multipart part cannot be empty".to_owned(),
                 ));
             }
-            let mut uploads = self.multiparts.borrow_mut();
+            let mut uploads = self.multiparts.lock().unwrap();
             let parts = uploads
                 .get_mut(&(key.to_owned(), upload_id.to_owned()))
                 .ok_or_else(|| {
@@ -1238,7 +1121,8 @@ pub(crate) mod test_support {
         ) -> ObjResult<()> {
             let stored = self
                 .multiparts
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .remove(&(key.to_owned(), upload_id.to_owned()))
                 .ok_or_else(|| {
                     ObjectsError::NotFound(format!("multipart upload {key}:{upload_id}"))
@@ -1269,20 +1153,24 @@ pub(crate) mod test_support {
             for slice in ordered {
                 combined.extend_from_slice(slice);
             }
-            self.map.borrow_mut().insert(key.to_owned(), combined);
+            self.map.lock().unwrap().insert(key.to_owned(), combined);
             Ok(())
         }
 
         async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
             self.multiparts
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .remove(&(key.to_owned(), upload_id.to_owned()));
-            self.aborted.borrow_mut().push((key.to_owned(), upload_id.to_owned()));
+            self.aborted
+                .lock()
+                .unwrap()
+                .push((key.to_owned(), upload_id.to_owned()));
             Ok(())
         }
 
         async fn get_range(&self, key: &str, start: u64, end_exclusive: u64) -> ObjResult<Vec<u8>> {
-            let map = self.map.borrow();
+            let map = self.map.lock().unwrap();
             let bytes = map
                 .get(key)
                 .ok_or_else(|| ObjectsError::NotFound(key.to_owned()))?;
@@ -1298,14 +1186,14 @@ pub(crate) mod test_support {
             Ok(bytes[start..end].to_vec())
         }
 
-        async fn get_stream(
-            &self,
-            key: &str,
-            on_chunk: &mut impl FnMut(&[u8]) -> Result<()>,
-        ) -> ObjResult<()> {
+        async fn get_stream<F>(&self, key: &str, on_chunk: &mut F) -> ObjResult<()>
+        where
+            F: FnMut(&[u8]) -> Result<()> + MaybeSend,
+        {
             let bytes = self
                 .map
-                .borrow()
+                .lock()
+                .unwrap()
                 .get(key)
                 .cloned()
                 .ok_or_else(|| ObjectsError::NotFound(key.to_owned()))?;
@@ -1322,8 +1210,8 @@ pub(crate) mod test_support {
                     keys.len()
                 )));
             }
-            self.delete_batch_calls.borrow_mut().push(keys.len());
-            let mut map = self.map.borrow_mut();
+            self.delete_batch_calls.lock().unwrap().push(keys.len());
+            let mut map = self.map.lock().unwrap();
             for k in keys {
                 map.remove(k);
             }
@@ -1336,7 +1224,7 @@ pub(crate) mod test_support {
             cursor: Option<&str>,
             limit: usize,
         ) -> ObjResult<ObjectListPage> {
-            let map = self.map.borrow();
+            let map = self.map.lock().unwrap();
             let mut keys: Vec<String> = map
                 .keys()
                 .filter(|k| k.starts_with(prefix) && cursor.is_none_or(|c| k.as_str() > c))
@@ -1420,8 +1308,8 @@ mod tests {
         assert!(page1.next_cursor.is_some());
 
         chunked_delete_batch(&objs, &keys).await.unwrap();
-        assert_eq!(*objs.delete_batch_calls.borrow(), vec![1000, 5]);
-        assert!(objs.map.borrow().is_empty());
+        assert_eq!(*objs.delete_batch_calls.lock().unwrap(), vec![1000, 5]);
+        assert!(objs.map.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

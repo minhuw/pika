@@ -655,7 +655,7 @@ pub fn delete_orphans_tx(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
     use crate::catalog::init_schema;
@@ -664,14 +664,13 @@ mod tests {
 
     struct PartialFailDeleteObjects {
         inner: MemoryObjects,
-        fail_next_delete: Cell<bool>,
+        fail_next_delete: AtomicBool,
     }
 
     impl Objects for PartialFailDeleteObjects {
         crate::delegate_objects_methods!(
             head_size,
             put,
-            put_multipart,
             create_multipart,
             upload_multipart_part,
             complete_multipart,
@@ -681,10 +680,10 @@ mod tests {
             list_page,
         );
         async fn delete_batch(&self, keys: &[String]) -> ObjResult<()> {
-            if self.fail_next_delete.replace(false) {
+            if self.fail_next_delete.swap(false, Ordering::SeqCst) {
                 // Partially delete only the first key, then fail transiently.
                 if let Some(first) = keys.first() {
-                    self.inner.map.borrow_mut().remove(first);
+                    self.inner.map.lock().unwrap().remove(first);
                 }
                 return Err(ObjectsError::Transient(anyhow!("injected partial delete_batch")));
             }
@@ -699,7 +698,7 @@ mod tests {
         meta.tx(init_schema).unwrap();
         let objs = PartialFailDeleteObjects {
             inner: MemoryObjects::default(),
-            fail_next_delete: Cell::new(true),
+            fail_next_delete: AtomicBool::new(true),
         };
         let clock = FixedClock(100_000);
 
@@ -729,7 +728,7 @@ mod tests {
         // `delete_batch` for `[s1, s2]` succeeds (and multipart `up1` is aborted).
         let err = sweep_gc(&cfg, &meta, &objs, &clock, 50).await.unwrap_err();
         assert_eq!(err.http_status(), 503);
-        assert_eq!(objs.inner.aborted.borrow().len(), 1);
+        assert_eq!(objs.inner.aborted.lock().unwrap().len(), 1);
 
         // Single rows succeeded -> removed from retired_objects; failed prefix row retained!
         let remaining = meta
@@ -737,15 +736,15 @@ mod tests {
             .unwrap();
         assert_eq!(remaining.len(), 1);
         assert!(remaining[0].is_prefix);
-        assert!(objs.inner.map.borrow().contains_key("u/default/s/00000001/j/b.pjl"));
-        assert!(!objs.inner.map.borrow().contains_key("u/default/staging/s1"));
-        assert!(!objs.inner.map.borrow().contains_key("u/default/staging/s2"));
+        assert!(objs.inner.map.lock().unwrap().contains_key("u/default/s/00000001/j/b.pjl"));
+        assert!(!objs.inner.map.lock().unwrap().contains_key("u/default/staging/s1"));
+        assert!(!objs.inner.map.lock().unwrap().contains_key("u/default/staging/s2"));
 
         // Second sweep drains the remaining prefix object and clears retired_objects to 0.
         let stats = sweep_gc(&cfg, &meta, &objs, &clock, 50).await.unwrap();
         assert_eq!(stats.retired_deleted, 1);
         assert_eq!(stats.objects_deleted, 1);
-        assert!(objs.inner.map.borrow().is_empty());
+        assert!(objs.inner.map.lock().unwrap().is_empty());
         assert!(
             meta.read(|r| catalog::list_due_retired(r, clock.now_ms(), 50))
                 .unwrap()

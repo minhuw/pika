@@ -14,6 +14,8 @@ pub mod read_pin;
 pub mod redact;
 pub mod reprice;
 pub mod requests;
+#[cfg(any(test, feature = "rusqlite"))]
+pub mod rusqlite_meta;
 pub mod seal;
 pub mod search_index;
 pub mod search_seam;
@@ -274,14 +276,6 @@ macro_rules! delegate_objects_method {
             self.inner.put(key, data).await
         }
     };
-    (put_multipart) => {
-        async fn put_multipart<I>(&self, key: &str, parts: I) -> crate::traits::ObjResult<()>
-        where
-            I: IntoIterator<Item = Vec<u8>>,
-        {
-            self.inner.put_multipart(key, parts).await
-        }
-    };
     (create_multipart) => {
         async fn create_multipart(&self, key: &str) -> crate::traits::ObjResult<String> {
             self.inner.create_multipart(key).await
@@ -330,11 +324,14 @@ macro_rules! delegate_objects_method {
         }
     };
     (get_stream) => {
-        async fn get_stream(
+        async fn get_stream<F>(
             &self,
             key: &str,
-            on_chunk: &mut impl FnMut(&[u8]) -> anyhow::Result<()>,
-        ) -> crate::traits::ObjResult<()> {
+            on_chunk: &mut F,
+        ) -> crate::traits::ObjResult<()>
+        where
+            F: FnMut(&[u8]) -> anyhow::Result<()> + crate::traits::MaybeSend,
+        {
             self.inner.get_stream(key, on_chunk).await
         }
     };
