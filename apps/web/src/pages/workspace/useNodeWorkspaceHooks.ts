@@ -1,0 +1,532 @@
+import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import type { PikaApi } from "../../lib/api";
+import { type PikaDesktopBridge, useDesktop } from "../../lib/desktop";
+import { whenIdle } from "../../lib/onDemand";
+import { countedTitle, PaneAlerts, paneCounts } from "../../nodes/alerts";
+import { type Change, ChangesStore } from "../../nodes/changes";
+import { type ClientSettingsSection, isClientSettingsSection } from "../../nodes/chrome/ClientSettingsView";
+import { extractLocalNodeIdentity, type LocalDesktopNodeIdentity } from "../../nodes/chrome/folderPickerWiring";
+import { preloadOverlays } from "../../nodes/chrome/OnDemand";
+import { agentLabel, isConversationAgent, type NodesClient, type NodesSnapshot, type NodeView } from "../../nodes/client";
+import { type AgentModelProviderCatalog, sanitize, type TerminalInfo } from "../../nodes/contract";
+import { type EditorSnapshot, EditorStore, isDirty } from "../../nodes/editor";
+import { pruneCodeEditorModels, useChanges, usePageVisible } from "../../nodes/FilePanel";
+import { currentKeymap, focusOf, type PageCommands, resolveKey } from "../../nodes/keys";
+import { type NodesLayout, saveLayout } from "../../nodes/layout";
+import type { CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
+import type { DesktopSidebarNode } from "../../nodes/workspace/DesktopModeSidebar";
+import { activeTab, type Workspace } from "../../nodes/workspace/model";
+import { placeOfTerminal, placePath, placeWords, type RailNode } from "../../nodes/workspace/places";
+import { agentMark } from "../../nodes/workspace/status";
+import { type NodeWorkspaces, OTHER } from "../../nodes/workspace/store";
+import { preloadTerminalView } from "../../nodes/workspace/TerminalLayer";
+import { keyItemOf, ProjectKeys, WorkspaceProjects, type WorkspaceProjectsSnapshot } from "../../nodes/workspace-projects";
+import { agentWorkspaceUrl, loadInitialWorkspaceLayout, workspaceUrl } from "./store";
+
+export const EMPTY_NODES_SNAPSHOT: NodesSnapshot = { status: "loading", nodes: [] };
+export const EMPTY_EDITORS_SNAPSHOT: EditorSnapshot = { tabs: [] };
+export const EMPTY_MODEL_PROVIDERS: readonly AgentModelProviderCatalog[] = [];
+export const NO_PLACES: ReadonlyMap<string, unknown> = new Map();
+export const noopSubscribe = () => () => {};
+
+const EMPTY_EDITOR_KEYS: ReadonlySet<string> = new Set();
+
+export function useOpenSettingsEvent(onOpen: (section: ClientSettingsSection) => void, enabled = true) {
+	useEffect(() => {
+		if (!enabled) return;
+		const onEvent = (event: Event) => {
+			const detail = (event as CustomEvent<{ section?: unknown }>).detail;
+			onOpen(isClientSettingsSection(detail?.section) ? detail.section : "general");
+		};
+		window.addEventListener("pika:open-settings", onEvent);
+		return () => window.removeEventListener("pika:open-settings", onEvent);
+	}, [enabled, onOpen]);
+}
+
+/**
+ * Loads the chunks Deck splits off: the terminal view at once, as most places show a terminal and the node's channel
+ * takes a few round trips to open anyway; the overlays (dialogs, shortcuts help, quick open) once the browser is idle.
+ */
+export function usePreloads() {
+	useEffect(() => {
+		const ignore = () => {};
+		preloadTerminalView().catch(ignore);
+		return whenIdle(() => void preloadOverlays().catch(ignore));
+	}, []);
+}
+
+export function useSnapshot(client: NodesClient | null): NodesSnapshot {
+	return useSyncExternalStore(client?.subscribe ?? noopSubscribe, client?.getSnapshot ?? (() => EMPTY_NODES_SNAPSHOT));
+}
+
+/** The page's pane sizes and v2 shell state: live while dragging, stored when committed. */
+export function useLayout(): [NodesLayout, (change: Partial<NodesLayout>, commit?: boolean) => void] {
+	const [layout, setLayout] = useState(loadInitialWorkspaceLayout);
+	const update = useCallback((change: Partial<NodesLayout>, commit = true) => {
+		setLayout((current) => {
+			const next = { ...current, ...change };
+			if (commit) saveLayout(next);
+			return next;
+		});
+	}, []);
+	return [layout, update];
+}
+
+/** Whether any open node's editor store has an unsaved tab. */
+export function hasDirtyEditorTab(stores: Iterable<EditorStore>): boolean {
+	for (const store of stores) {
+		if (store.getSnapshot().tabs.some(isDirty)) return true;
+	}
+	return false;
+}
+
+/** Per-node `agent.models` catalog cache, loaded on node readiness and refreshed after provider login/logout. */
+export function useNodeModelCatalog(client: NodesClient | null, snapshot: NodesSnapshot) {
+	const [catalogs, setCatalogs] = useState<ReadonlyMap<string, readonly AgentModelProviderCatalog[]>>(() => new Map());
+	const loadedEpoch = useRef(new Map<string, number>());
+	const prevClient = useRef<NodesClient | null>(null);
+	const latestClient = useRef(client);
+	latestClient.current = client;
+
+	const refreshModels = useCallback(async (nodeId: string) => {
+		const activeClient = latestClient.current;
+		if (!activeClient || !activeClient.capabilities(nodeId).has("agent")) return;
+		try {
+			const res = await activeClient.agentModels(nodeId);
+			setCatalogs((current) => {
+				const next = new Map(current);
+				next.set(nodeId, res.providers);
+				return next;
+			});
+		} catch {
+			// Older daemon without `agent.models` or transient disconnect: keep existing/empty catalog quietly.
+		}
+	}, []);
+
+	useEffect(() => {
+		if (prevClient.current !== client) {
+			prevClient.current = client;
+			loadedEpoch.current.clear();
+		}
+		if (!client) return;
+		for (const view of snapshot.nodes) {
+			const nodeId = view.info.id;
+			if (view.link.kind !== "ready" || !client.capabilities(nodeId).has("agent")) {
+				if (view.link.kind !== "ready") loadedEpoch.current.delete(nodeId);
+				continue;
+			}
+			if (loadedEpoch.current.get(nodeId) === view.epoch) continue;
+			loadedEpoch.current.set(nodeId, view.epoch);
+			void refreshModels(nodeId);
+		}
+	}, [client, snapshot, refreshModels]);
+
+	return { catalogs, refreshModels };
+}
+
+/** One editor store per node, kept while the page is open: the content of every file and diff tab on that node. */
+export function useEditors(
+	client: NodesClient | null,
+	snapshot: NodesSnapshot,
+): { editorFor: (node: string) => EditorStore; hasDirty: boolean } {
+	const editors = useRef(new Map<string, EditorStore>());
+	const latestClient = useRef(client);
+	latestClient.current = client;
+	const [hasDirty, setHasDirty] = useState(false);
+	const syncDirty = useCallback(() => {
+		setHasDirty(hasDirtyEditorTab(editors.current.values()));
+	}, []);
+	const editorFor = useCallback(
+		(node: string) => {
+			let store = editors.current.get(node);
+			if (!store) {
+				store = new EditorStore();
+				// A store first asked for on a route change, with no new snapshot to run the effect below, has its files now.
+				store.setFiles(latestClient.current?.files(node));
+				store.subscribe(syncDirty);
+				editors.current.set(node, store);
+			}
+			return store;
+		},
+		[syncDirty],
+	);
+	// Each store follows its node's channel: undefined while disconnected, a new file layer on each new channel.
+	useEffect(() => {
+		for (const [node, store] of editors.current) store.setFiles(client?.files(node));
+	}, [client, snapshot]);
+	useEffect(() => {
+		const stores = editors.current;
+		return () => {
+			for (const [node, store] of stores) {
+				store.dispose();
+				pruneCodeEditorModels(node, EMPTY_EDITOR_KEYS);
+			}
+			stores.clear();
+		};
+	}, []);
+	return { editorFor, hasDirty };
+}
+
+/**
+ * Workspace's projects on the server (SPEC.md, "Deck"): each node's checkouts' project keys, asked for in batches as
+ * checkouts appear, and the owner's presentation of each project.
+ */
+export function useWorkspaceProjects(
+	api: PikaApi,
+	snapshot: NodesSnapshot,
+): { keys: ProjectKeys; keysVersion: number; presentation: WorkspaceProjects; projects: WorkspaceProjectsSnapshot } {
+	const keys = useMemo(() => new ProjectKeys(async (items) => (await api.workspaceProjectKeys(items)).keys), [api]);
+	const presentation = useMemo(
+		() =>
+			new WorkspaceProjects({
+				list: () => api.workspaceProjects(),
+				patch: (key, body) => api.patchWorkspaceProject(key, body),
+				remove: (key) => api.deleteWorkspaceProject(key),
+			}),
+		[api],
+	);
+	useEffect(() => () => keys.dispose(), [keys]);
+	useEffect(() => void presentation.load(), [presentation]);
+	const keysVersion = useSyncExternalStore(keys.subscribe, keys.getVersion);
+	const projects = useSyncExternalStore(presentation.subscribe, presentation.getSnapshot);
+	useEffect(() => {
+		keys.want(snapshot.nodes.flatMap((view) => (view.checkouts ?? []).map((checkout) => keyItemOf(view.info.id, checkout))));
+	}, [keys, snapshot]);
+	return { keys, keysVersion, presentation, projects };
+}
+
+/**
+ * The page's shortcuts (`nodes/keys.ts`): one listener on the window, ahead of the terminal and Monaco, that runs the
+ * action a key resolves to with focus where it is. Nothing runs while a dialog is open (except `mode.switcher`, which
+ * toggles its own Arc Fan overlay closed cleanly).
+ */
+export function useKeyDispatch(commands: MutableRefObject<PageCommands>) {
+	useEffect(() => {
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.defaultPrevented || event.isComposing) return;
+			const action = resolveKey(currentKeymap(), event, focusOf(event.target));
+			if (document.querySelector("[aria-modal='true']")) {
+				if (action !== "mode.switcher" || !document.querySelector("[data-mode-arc-overlay]")) return;
+			}
+			if (document.querySelector("[data-client-settings]")) {
+				if (document.querySelector("[data-keys-recording]") || action !== "settings") return;
+			}
+			const run = action && commands.current[action];
+			if (!run || run() === false) return;
+			event.preventDefault();
+			event.stopPropagation();
+		};
+		window.addEventListener("keydown", onKeyDown, true);
+		return () => window.removeEventListener("keydown", onKeyDown, true);
+	}, [commands]);
+}
+
+export const shown = (element: Element | null | undefined): element is HTMLElement =>
+	element instanceof HTMLElement && element.getClientRects().length > 0;
+
+/** Focuses the first element `selectors` names that is on screen; false when none is. */
+export function focusFirst(...selectors: string[]): boolean {
+	for (const selector of selectors) {
+		const element = [...document.querySelectorAll<HTMLElement>(selector)].find(shown);
+		if (element) {
+			element.focus();
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Focuses what `find` returns once it is on screen (a terminal placed next frame, Monaco loading), for up to 2 s;
+ * then what `fallback` returns, if anything.
+ */
+export function focusWhenShown(find: () => Element | null | undefined, fallback?: () => Element | null | undefined): () => void {
+	let tries = 0;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const step = () => {
+		const element = find();
+		if (shown(element)) element.focus();
+		else if (++tries < 40) timer = setTimeout(step, 50);
+		else {
+			const other = fallback?.();
+			if (shown(other)) other.focus();
+		}
+	};
+	const frame = requestAnimationFrame(step);
+	return () => {
+		cancelAnimationFrame(frame);
+		clearTimeout(timer);
+	};
+}
+
+export const byData = (attribute: string, value: string): HTMLElement | undefined =>
+	[...document.querySelectorAll<HTMLElement>(`[${attribute}]`)].find((element) => element.getAttribute(attribute) === value);
+
+export const FOCUS_FILES = [
+	"[data-file-panel] [data-changes] [aria-current='true']",
+	"[data-file-panel] [data-changes] button[data-change]:not(:disabled)",
+	"[data-file-panel] [data-file-tree] [aria-selected='true']",
+	"[data-file-panel] [data-file-tree] [role='treeitem']",
+	"[data-file-panel] [data-changes] button",
+	// Nothing listed (not a repository, an empty folder): the panel's switch.
+	"[data-file-panel] [data-activity][aria-pressed='true']",
+];
+
+export type NotificationPermissionState = NotificationPermission | "unsupported";
+
+/** The page's notification permission; asked for only from `request`, which a click calls. */
+export function useNotificationPermission(): [NotificationPermissionState, () => void] {
+	const supported = typeof Notification !== "undefined";
+	const [permission, setPermission] = useState<NotificationPermissionState>(supported ? Notification.permission : "unsupported");
+	const request = useCallback(() => {
+		if (supported) void Notification.requestPermission().then(setPermission);
+	}, [supported]);
+	return [permission, request];
+}
+
+/**
+ * Browser notifications for panes that start waiting or finish while the page is hidden or shows another pane; a
+ * click brings the page forward on that pane. The tab's title counts waiting and finished panes on every node.
+ */
+export function usePaneAlerts(
+	snapshot: NodesSnapshot,
+	nodeId: string | undefined,
+	terminalId: string | undefined,
+	activeAgentId: string | undefined,
+	show: (node: string, terminalId: string) => void,
+	showAgent: (node: string, agentId: string) => void,
+	working: number,
+) {
+	const desktop = useDesktop();
+	const alerts = useRef(new PaneAlerts());
+	const notifications = useRef(new Map<string, Notification>());
+	const baseTitle = useRef(document.title);
+	const showRef = useRef(show);
+	showRef.current = show;
+	const showAgentRef = useRef(showAgent);
+	showAgentRef.current = showAgent;
+
+	useEffect(() => {
+		const visible = document.visibilityState === "visible";
+		const fired = alerts.current.update(snapshot.nodes, { node: nodeId, terminalId, agentId: activeAgentId, visible });
+		const onScreen =
+			nodeId && activeAgentId ? `agent:${nodeId}:${activeAgentId}` : nodeId && terminalId ? `${nodeId}\n${terminalId}` : undefined;
+		if (visible && onScreen) {
+			if (desktop.bridge) {
+				const id =
+					activeAgentId && nodeId ? `agent:${nodeId}:${activeAgentId}` : nodeId && terminalId ? `term:${nodeId}:${terminalId}` : undefined;
+				if (id) desktop.bridge.closeNotification(id);
+			} else {
+				notifications.current.get(onScreen)?.close();
+				notifications.current.delete(onScreen);
+			}
+		}
+		if (desktop.bridge) {
+			for (const alert of fired) {
+				const id = alert.agentId ? `agent:${alert.node}:${alert.agentId}` : `term:${alert.node}:${alert.terminalId}`;
+				const route = alert.agentId
+					? agentWorkspaceUrl(alert.node, alert.agentId)
+					: workspaceUrl(alert.node, encodeURIComponent(alert.terminalId));
+				desktop.bridge.notify({ id, title: alert.title, body: alert.body, route });
+			}
+			return;
+		}
+		if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+		for (const alert of fired) {
+			const key = alert.agentId ? `agent:${alert.node}:${alert.agentId}` : `${alert.node}\n${alert.terminalId}`;
+			let notification: Notification;
+			try {
+				notification = new Notification(alert.title, { body: alert.body, tag: `pika-node:${key}` });
+			} catch (error) {
+				console.warn("pika: a notification could not be shown", error);
+				return;
+			}
+			notifications.current.get(key)?.close();
+			notifications.current.set(key, notification);
+			notification.onclick = () => {
+				window.focus();
+				if (alert.agentId) showAgentRef.current(alert.node, alert.agentId);
+				else showRef.current(alert.node, alert.terminalId);
+				notification.close();
+			};
+			notification.onclose = () => {
+				if (notifications.current.get(key) === notification) notifications.current.delete(key);
+			};
+		}
+	}, [snapshot, nodeId, terminalId, activeAgentId, desktop.bridge]);
+
+	useEffect(() => {
+		document.title = countedTitle(baseTitle.current, paneCounts(snapshot.nodes), working);
+	}, [snapshot, working]);
+
+	useEffect(() => {
+		const open = notifications.current;
+		const base = baseTitle.current;
+		return () => {
+			document.title = base;
+			for (const notification of open.values()) notification.close();
+			open.clear();
+		};
+	}, []);
+}
+
+/**
+ * The place a node shows: the one picked last while it is still listed, else the newest terminal's, else the first
+ * worktree's, else "Other".
+ */
+export function shownPlace(ws: NodeWorkspaces, view: NodeView, rail: RailNode | undefined): string {
+	if (ws.active && (ws.active === OTHER || !rail || rail.places.has(ws.active))) return ws.active;
+	const first = view.terminals[0];
+	if (first) return ws.placeOf(first.terminalId) ?? placeOfTerminal(rail?.places ?? NO_PLACES, first);
+	return rail?.places.keys().next().value ?? OTHER;
+}
+
+/** The pane that has focus in a workspace: the focused group's terminal tab's focused pane. */
+export function focusedTerminal(ws: Workspace | undefined): string | undefined {
+	const tab = ws && activeTab(ws);
+	return tab?.kind === "terminal" ? tab.focused : undefined;
+}
+
+/** The managed RPC agent that has focus in a workspace, if the active tab is an agent tab. */
+export function focusedAgent(ws: Workspace | undefined): string | undefined {
+	const tab = ws && activeTab(ws);
+	return tab?.kind === "agent" ? tab.agentId : undefined;
+}
+
+/** Reads local desktop daemon status (`lingerWarning` and local node identity) when running inside Electron. */
+export function useLocalNodeStatus(desktopBridge: PikaDesktopBridge | undefined) {
+	const [lingerWarning, setLingerWarning] = useState(false);
+	const [localNodeIdentity, setLocalNodeIdentity] = useState<LocalDesktopNodeIdentity | undefined>(undefined);
+
+	useEffect(() => {
+		const localNode = desktopBridge?.localNode;
+		if (!localNode) {
+			setLocalNodeIdentity(undefined);
+			return;
+		}
+		let cancelled = false;
+		void localNode
+			.getStatus()
+			.then((status) => {
+				if (cancelled) return;
+				const raw = status.lingerStatus?.toLowerCase() ?? "";
+				setLingerWarning(raw === "no" || raw.includes("linger=no"));
+				setLocalNodeIdentity(extractLocalNodeIdentity(status));
+			})
+			.catch(() => {});
+		return () => {
+			cancelled = true;
+		};
+	}, [desktopBridge]);
+
+	return { lingerWarning, localNodeIdentity };
+}
+
+/** Tracks git changes for the active place root and derives flattened change lists for inspector & sidebars. */
+export function usePlaceChanges({
+	readyFiles,
+	editors,
+	root,
+	domain,
+	layout,
+	editorSnapshot,
+	resolvedBoundAgentId,
+}: {
+	readyFiles: ReturnType<NodesClient["files"]> | undefined;
+	editors: EditorStore | undefined;
+	root: string;
+	domain: string;
+	layout: NodesLayout;
+	editorSnapshot: EditorSnapshot;
+	resolvedBoundAgentId: string | undefined;
+}) {
+	const changes = useMemo(
+		() => (readyFiles && editors ? new ChangesStore(readyFiles, root, { onChanged: (paths) => editors.refreshDiffs(paths) }) : undefined),
+		[readyFiles, editors, root],
+	);
+	useEffect(() => () => changes?.dispose(), [changes]);
+	const changesView = useChanges(changes);
+	const visible = usePageVisible();
+	const diffOpen = editorSnapshot.tabs.some((tab) => tab.kind === "diff");
+	const codeSidebarChanges =
+		domain === "agents" &&
+		(layout.majorMode === "code" || layout.majorMode === "writing") &&
+		layout.railOpen &&
+		layout.sidebar === "changes";
+	useEffect(
+		() => changes?.setActive(visible && (codeSidebarChanges || diffOpen || Boolean(resolvedBoundAgentId))),
+		[changes, visible, codeSidebarChanges, diffOpen, resolvedBoundAgentId],
+	);
+	const changedFiles = changesView.status === "ready" && changesView.count > 0 ? { count: changesView.count } : undefined;
+	const allChanges = useMemo(() => {
+		if (changesView.status !== "ready") return [] as Change[];
+		const seen = new Set<string>();
+		const out: Change[] = [];
+		for (const group of ["conflicts", "unstaged", "staged", "untracked"] as const) {
+			for (const item of changesView.groups[group]) {
+				if (seen.has(item.path)) continue;
+				seen.add(item.path);
+				out.push(item);
+			}
+		}
+		return out;
+	}, [changesView]);
+	const changedFileItems = useMemo(
+		() => (allChanges.length > 0 ? allChanges.map((change) => ({ path: change.path })) : undefined),
+		[allChanges],
+	);
+	return { changes, changesView, changedFiles, allChanges, changedFileItems };
+}
+
+/** Builds ordered companion agent options for the Code / Browser / Desktop companion pane switcher. */
+export function buildCompanionSessions(
+	ready: NodeView | undefined,
+	place: string | undefined,
+	placeFor: (node: string, item: Pick<TerminalInfo, "checkoutId" | "worktreePath">) => string,
+	whereOf: (node: string, targetPlace: string) => string | undefined,
+): CompanionSessionOption[] {
+	if (!ready) return [];
+	const live = (ready.agents ?? []).filter((agent) => !agent.archived && !isConversationAgent(agent));
+	const ordered = [...live].sort((a, b) => {
+		const aHere = place && placeFor(ready.info.id, a) === place ? 0 : 1;
+		const bHere = place && placeFor(ready.info.id, b) === place ? 0 : 1;
+		return aHere - bHere;
+	});
+	return ordered.map((agent) => {
+		const agentPlace = placeFor(ready.info.id, agent);
+		const detail = whereOf(ready.info.id, agentPlace);
+		const thread = ready.agentThreads?.get(agent.agentId);
+		return {
+			id: agent.agentId,
+			label: agentLabel(agent),
+			...(detail ? { detail } : {}),
+			mark: agentMark({ ...agent, runState: thread?.runState ?? agent.runState }),
+		};
+	});
+}
+
+/** Builds Desktop mode node selector items with WebRTC capability flags. */
+export function buildDesktopSidebarNodes(snapshot: NodesSnapshot, client: NodesClient | null): DesktopSidebarNode[] {
+	return snapshot.nodes.map((view) => ({
+		id: view.info.id,
+		name: view.info.name,
+		online: view.info.online,
+		rtcCapable: Boolean(client?.capabilities(view.info.id).has("rtc")),
+	}));
+}
+
+/** Computes the human-readable current worktree / place label shown in the top bar switcher. */
+export function resolvePlaceHeaderLabel(
+	place: string | undefined,
+	rail: RailNode | undefined,
+): {
+	currentPlacePath: string | undefined;
+	currentPlaceLabel: string;
+} {
+	const currentPlaceInfo = place ? rail?.places.get(place) : undefined;
+	const currentPlacePath = place ? placePath(place) : undefined;
+	const currentPlaceLabel =
+		placeWords(currentPlaceInfo) ??
+		(place === OTHER ? "Other" : currentPlacePath ? sanitize(currentPlacePath.slice(currentPlacePath.lastIndexOf("/") + 1)) : "Other");
+	return { currentPlacePath, currentPlaceLabel };
+}

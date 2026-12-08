@@ -1,0 +1,404 @@
+import { type MutableRefObject, useCallback } from "react";
+import type { NavigateFunction } from "react-router";
+import type { WorkspaceSummary } from "../../lib/types";
+import { type MenuEntry, menuBelow, type useMenu } from "../../nodes/chrome/Menu";
+import type { PikaArchiveSection } from "../../nodes/chrome/PikaArchiveView";
+import { homePath, type NodesClient, type NodeView } from "../../nodes/client";
+import { sanitize } from "../../nodes/contract";
+import { diffControlAt } from "../../nodes/FilePanel";
+import { focusNext, focusPrevious } from "../../nodes/panes/pane-tree";
+import type { useInbox } from "../../nodes/workspace/AgentRail";
+import { agentIdOfKey, flatLayout, nextNeeding, splitKey, stepKey } from "../../nodes/workspace/inbox";
+import { type MajorMode, type ShellDomain, saveSessionMajorMode } from "../../nodes/workspace/majorMode";
+import {
+	activate,
+	activeTab,
+	reopenClosed,
+	tabOfAgent,
+	tabTerminals,
+	type Workspace,
+	type WorkspaceTab,
+} from "../../nodes/workspace/model";
+import type { RailNode } from "../../nodes/workspace/places";
+import { OTHER, type WorkspaceHub } from "../../nodes/workspace/store";
+import { layerKey } from "../../nodes/workspace/TerminalLayer";
+import type { WorkspaceActions } from "../../nodes/workspace/WorkspaceView";
+import type { WorkspaceRouteView, WorkspaceShellStore } from "./store";
+import { byData, FOCUS_FILES, focusFirst, shown } from "./useNodeWorkspaceHooks";
+import type { useSurfaceModes } from "./useSurfaceModes";
+
+/**
+ * Registers global workspace keyboard commands on `shell.commands` and provides domain/mode/place
+ * navigation handlers (`selectMajorMode`, `handleSelectDomain`, `handleSelectChatroom`, `openPlaceMenu`).
+ */
+export function useWorkspaceCommands(params: {
+	shell: WorkspaceShellStore;
+	client: NodesClient | null;
+	hub: WorkspaceHub;
+	navigate: NavigateFunction;
+	routeView: WorkspaceRouteView;
+	lastWorkspacePathRef: MutableRefObject<string>;
+	prevSessionKeyRef: MutableRefObject<string | undefined>;
+	revealed: MutableRefObject<string | undefined>;
+	activeSessionKey: string | undefined;
+	domain: ShellDomain;
+	majorMode: MajorMode;
+	railOpen: boolean;
+	highlightsOpen: boolean;
+	companionOpen: boolean;
+	busy: boolean;
+	ready: NodeView | undefined;
+	readyFiles: ReturnType<NodesClient["files"]> | undefined;
+	ws: ReturnType<WorkspaceHub["get"]> | undefined;
+	rail: RailNode | undefined;
+	place: string | undefined;
+	home: string;
+	workspace: Workspace | undefined;
+	onScreen: string | undefined;
+	resolvedBoundAgentId: string | undefined;
+	selectedKey: string | undefined;
+	inbox: ReturnType<typeof useInbox>;
+	actions: WorkspaceActions | undefined;
+	placeMenu: ReturnType<typeof useMenu>;
+	surfaces: ReturnType<typeof useSurfaceModes>;
+	showPane: (node: string, terminalId: string, place?: string) => void;
+	showAgent: (node: string, agentId: string, place?: string) => void;
+	openDraftThread: (node: string, where?: string) => void;
+	newTerminal: (node: string, place: string) => void;
+	openCodeSidebar: (sidebar: "files" | "changes", saveMode?: boolean) => void;
+}) {
+	const {
+		shell,
+		client,
+		hub,
+		navigate,
+		routeView,
+		lastWorkspacePathRef,
+		prevSessionKeyRef,
+		revealed,
+		activeSessionKey,
+		domain,
+		majorMode,
+		railOpen,
+		highlightsOpen,
+		companionOpen,
+		busy,
+		ready,
+		readyFiles,
+		ws,
+		rail,
+		place,
+		home,
+		workspace,
+		onScreen,
+		resolvedBoundAgentId,
+		selectedKey,
+		inbox,
+		actions,
+		placeMenu,
+		surfaces,
+		showPane,
+		showAgent,
+		openDraftThread,
+		newTerminal,
+		openCodeSidebar,
+	} = params;
+
+	const selectMajorMode = useCallback(
+		(next: MajorMode) => {
+			if (activeSessionKey) saveSessionMajorMode(activeSessionKey, next);
+			if (domain !== "agents") {
+				shell.setDomain("agents");
+				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);
+			}
+			if (next === "code") {
+				shell.setLayout({ domain: "agents", majorMode: "code", railOpen: true });
+				if (ready && ws && place) {
+					const current = ws.layout(place);
+					const currentTab = activeTab(current);
+					if (!currentTab || currentTab.kind === "agent" || currentTab.kind === "draft") {
+						const codeTab = Object.values(current.tabs).find((tab) => tab.kind === "file" || tab.kind === "diff");
+						if (codeTab) ws.update(place, (state) => activate(state, codeTab.id), { tabId: codeTab.id });
+					}
+				}
+			} else if (next === "browser") {
+				surfaces.setBrowserPinMode(false);
+				shell.setLayout({ domain: "agents", majorMode: "browser", railOpen: true });
+			} else if (next === "desktop") {
+				surfaces.setDesktopSnapshotMode(false);
+				if (ready && !surfaces.desktopNodeId) surfaces.setDesktopNodeId(ready.info.id);
+				shell.setLayout({ domain: "agents", majorMode: "desktop", railOpen: true });
+			} else {
+				shell.setLayout({ domain: "agents", majorMode: next });
+				if (next === "agent" && ready && ws && place) {
+					const current = ws.layout(place);
+					const currentTab = activeTab(current);
+					if (!currentTab || (currentTab.kind !== "agent" && currentTab.kind !== "draft")) {
+						const rememberAgentMode = (id: string) => {
+							const key = `${ready.info.id}:${id}`;
+							saveSessionMajorMode(key, "agent");
+							prevSessionKeyRef.current = key;
+						};
+						const boundTab = resolvedBoundAgentId ? tabOfAgent(current, resolvedBoundAgentId) : undefined;
+						if (boundTab) {
+							rememberAgentMode(boundTab.agentId);
+							ws.update(place, (state) => activate(state, boundTab.id), { tabId: boundTab.id });
+						} else if (
+							resolvedBoundAgentId &&
+							(ready.agents ?? []).some((agent) => agent.agentId === resolvedBoundAgentId && !agent.archived)
+						) {
+							rememberAgentMode(resolvedBoundAgentId);
+							showAgent(ready.info.id, resolvedBoundAgentId);
+						} else {
+							const threadTab = Object.values(current.tabs).find((tab) => tab.kind === "agent" || tab.kind === "draft");
+							if (threadTab) {
+								if (threadTab.kind === "agent") rememberAgentMode(threadTab.agentId);
+								ws.update(place, (state) => activate(state, threadTab.id), { tabId: threadTab.id });
+							} else if (client?.capabilities(ready.info.id).has("agent")) {
+								openDraftThread(ready.info.id, place);
+							}
+						}
+					}
+				}
+			}
+		},
+		[
+			activeSessionKey,
+			client,
+			domain,
+			lastWorkspacePathRef,
+			navigate,
+			openDraftThread,
+			place,
+			prevSessionKeyRef,
+			ready,
+			resolvedBoundAgentId,
+			routeView,
+			shell,
+			showAgent,
+			surfaces,
+			ws,
+		],
+	);
+
+	const handleSelectDomain = useCallback(
+		(next: ShellDomain) => {
+			if (next === "agents" && domain === "agents" && majorMode !== "agent") {
+				selectMajorMode("agent");
+				return;
+			}
+			shell.setDomain(next);
+			if (next === "pika") {
+				shell.setLayout({ domain: "pika", railOpen: true });
+				if (routeView === "chatrooms") navigate(lastWorkspacePathRef.current);
+			} else if (next === "chatrooms") {
+				shell.setLayout({ domain: "chatrooms" });
+				if (routeView !== "chatrooms") navigate("/workspace/chatrooms");
+			} else if (next === "conversations") {
+				shell.setLayout({ domain: "conversations", railOpen: true });
+				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);
+			} else {
+				shell.setLayout({ domain: "agents" });
+				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);
+			}
+		},
+		[domain, lastWorkspacePathRef, majorMode, navigate, routeView, selectMajorMode, shell],
+	);
+
+	const handleSelectChatroom = useCallback(
+		(room: string) => {
+			const clean = room.trim().replace(/^#/, "");
+			if (!clean) return;
+			shell.setDomain("chatrooms");
+			shell.setLayout({ domain: "chatrooms" });
+			navigate(`/workspace/chatrooms/${encodeURIComponent(clean)}`);
+		},
+		[navigate, shell],
+	);
+
+	const handleOpenWorkspaceChatroom = useCallback(
+		(targetWs: WorkspaceSummary) => handleSelectChatroom(targetWs.roomName),
+		[handleSelectChatroom],
+	);
+
+	const handleSelectPikaSection = useCallback(
+		(next: PikaArchiveSection) => {
+			shell.setPikaSection(next);
+			if (routeView === "active" && next !== "active") navigate("/workspace", { replace: true });
+		},
+		[navigate, routeView, shell],
+	);
+
+	const openPlaceMenu = (button: HTMLElement) => {
+		if (!ready || !place) return;
+		if (placeMenu.openFor === "Worktrees") {
+			placeMenu.close();
+			return;
+		}
+		const items: MenuEntry[] = [];
+		for (const project of rail?.projects ?? []) {
+			items.push({ kind: "header", label: project.name });
+			for (const { worktrees } of project.checkouts) {
+				for (const worktree of worktrees) {
+					items.push({
+						id: `place:${worktree.place}`,
+						label: worktree.meta ? `${worktree.title} · ${worktree.meta}` : worktree.title,
+						hint: homePath(sanitize(worktree.path), home),
+						checked: worktree.place === place,
+						run: () => {
+							hub.get(ready.info.id).setActive(worktree.place);
+							revealed.current = undefined;
+						},
+					});
+				}
+			}
+		}
+		if (items.length) items.push("separator");
+		items.push({
+			id: `place:${OTHER}`,
+			label: "Other terminals",
+			checked: place === OTHER,
+			run: () => {
+				hub.get(ready.info.id).setActive(OTHER);
+				revealed.current = undefined;
+			},
+		});
+		placeMenu.open({ ...menuBelow(button), items, label: "Worktrees", attrs: { "data-place-menu": "" } });
+	};
+
+	const goKey = (key: string | undefined, explicitPlace?: string) => {
+		if (!key) return false;
+		const agentId = agentIdOfKey(key);
+		const { node, terminalId } = splitKey(key);
+		if (agentId !== undefined) showAgent(node, agentId, explicitPlace);
+		else showPane(node, terminalId, explicitPlace);
+	};
+
+	// Populate global keyboard command dispatch table.
+	const page = shell.commands.current;
+	const tabsOf = () => (workspace ? (workspace.groups[workspace.activeGroupId]?.tabOrder ?? []) : []);
+	const activeId = workspace ? activeTab(workspace)?.id : undefined;
+	const focusTabInPlace = (tabId: string) => {
+		const tab = ws!.layout(place!).tabs[tabId];
+		ws!.requestFocus(place!, tabId, tab?.kind === "terminal" ? tab.focused : undefined);
+	};
+	const stepTab = (step: 1 | -1) => {
+		const order = tabsOf();
+		if (!actions || order.length === 0) return false;
+		const at = activeId ? order.indexOf(activeId) : -1;
+		const next = order[(at + step + order.length) % order.length]!;
+		actions.activate(next);
+		focusTabInPlace(next);
+	};
+
+	page.help = () => shell.openClientSettings("shortcuts");
+	page.quickOpen = () => {
+		if (readyFiles) shell.setQuickOpen(true);
+	};
+	page["pane.next"] = () => goKey(stepKey(flatLayout(inbox.layout), selectedKey, 1));
+	page["pane.previous"] = () => goKey(stepKey(flatLayout(inbox.layout), selectedKey, -1));
+	page["pane.waiting"] = () => goKey(nextNeeding(inbox.layout, selectedKey));
+	page["agent.new"] = () => {
+		if (!ready || !client?.capabilities(ready.info.id).has("agent") || !place || busy) return false;
+		openDraftThread(ready.info.id, place);
+	};
+	page["terminal.new"] = () => (ready && place && !busy ? newTerminal(ready.info.id, place) : false);
+	page["tab.next"] = () => stepTab(1);
+	page["tab.previous"] = () => stepTab(-1);
+	for (const n of [1, 2, 3, 4, 5, 6, 7, 8, 9] as const) {
+		page[`tab.${n}`] = () => {
+			const order = tabsOf();
+			const id = n === 9 ? order.at(-1) : order[n - 1];
+			if (!id || !actions) return false;
+			actions.activate(id);
+			focusTabInPlace(id);
+		};
+	}
+	page["tab.close"] = () => (actions && activeId ? actions.close(activeId) : false);
+	page["tab.reopen"] = () => {
+		if (!ws || !place || !ready) return false;
+		const live = new Set(ready.terminals.filter((item) => !item.exited).map((item) => item.terminalId));
+		const liveAgents = new Set(
+			(ready.agents ?? []).filter((item) => item.runState !== "hibernated" && !item.archived && !item.exited).map((item) => item.agentId),
+		);
+		const usable = (tab: WorkspaceTab) =>
+			tab.kind === "draft"
+				? false
+				: tab.kind === "agent"
+					? liveAgents.has(tab.agentId) && !ws.placeOfAgent(tab.agentId)
+					: tab.kind === "browser" || tab.kind === "desktop"
+						? true
+						: tabTerminals(tab).every((id) => live.has(id) && !ws.placeOf(id));
+		ws.update(place, (current) => reopenClosed(current, usable));
+		const reopened = activeTab(ws.layout(place));
+		if (reopened) focusTabInPlace(reopened.id);
+	};
+	page["sidebar.left"] = () => shell.setLayout({ railOpen: !railOpen });
+	const withFocusedPane = (fn: (tab: Extract<WorkspaceTab, { kind: "terminal" }>, act: WorkspaceActions) => false | undefined) => {
+		const tab = workspace && activeTab(workspace);
+		if (!tab || tab.kind !== "terminal" || !actions) return false;
+		return fn(tab, actions);
+	};
+	page["split.right"] = () => withFocusedPane((tab, act) => void act.splitPane(tab.id, "row"));
+	page["split.down"] = () => withFocusedPane((tab, act) => void act.splitPane(tab.id, "column"));
+	page["split.focusNext"] = () =>
+		withFocusedPane((tab, act) => (tab.panes.type === "leaf" ? false : void act.focusPane(tab.id, focusNext(tab.panes, tab.focused))));
+	page["split.focusPrevious"] = () =>
+		withFocusedPane((tab, act) => (tab.panes.type === "leaf" ? false : void act.focusPane(tab.id, focusPrevious(tab.panes, tab.focused))));
+	page["split.close"] = () => withFocusedPane((tab, act) => void act.closePane(tab.id, tab.focused));
+	page["focus.terminal"] = () => {
+		const id = onScreen;
+		if (ready && id) {
+			const textarea = byData("data-layer-terminal", layerKey(ready.info.id, id))?.querySelector<HTMLElement>(".xterm-helper-textarea");
+			if (textarea && shown(textarea.closest("[data-layer-terminal]"))) return void textarea.focus();
+		}
+		return focusFirst("[data-layer-terminal][data-visible] .xterm-helper-textarea");
+	};
+	page["focus.files"] = () => {
+		if (!ready) return false;
+		if (focusFirst(...FOCUS_FILES)) return;
+		openCodeSidebar("files");
+		let tries = 0;
+		const retry = () => {
+			if (!focusFirst(...FOCUS_FILES.slice(0, -1)) && ++tries < 20) setTimeout(retry, 50);
+			else if (tries >= 20) focusFirst(...FOCUS_FILES);
+		};
+		setTimeout(retry, 0);
+	};
+	page["focus.editor"] = () => {
+		const group = workspace && document.querySelector(`[data-group-id="${CSS.escape(workspace.activeGroupId)}"]`);
+		const inGroup = [...(group?.querySelectorAll(".monaco-editor textarea") ?? [])].filter(shown);
+		const editor = inGroup.at(-1) ?? [...document.querySelectorAll("[data-workspace] .monaco-editor textarea")].filter(shown).at(-1);
+		if (editor) return void editor.focus();
+		return false;
+	};
+	page["diff.next"] = () => diffControlAt(document.activeElement)?.go("next") ?? false;
+	page["diff.previous"] = () => diffControlAt(document.activeElement)?.go("previous") ?? false;
+	page["files.toggle"] = () => {
+		if (!ready) return false;
+		if (domain === "agents" && majorMode === "code" && railOpen) {
+			selectMajorMode("agent");
+		} else {
+			selectMajorMode("code");
+			shell.setLayout({ sidebar: "files" });
+		}
+	};
+	page["mode.switcher"] = () => shell.setModeSwitcherOpen((open) => !open);
+	for (const mode of ["agent", "code", "writing", "browser", "desktop"] as const) {
+		page[`mode.${mode}`] = () => selectMajorMode(mode);
+	}
+	page["highlights.toggle"] = () => shell.setLayout({ highlightsOpen: !highlightsOpen });
+	page["companion.toggle"] = () => shell.setLayout({ companionOpen: !companionOpen });
+	page.settings = () => shell.toggleClientSettings("general");
+
+	return {
+		activeId,
+		goKey,
+		selectMajorMode,
+		handleSelectDomain,
+		handleSelectChatroom,
+		handleOpenWorkspaceChatroom,
+		handleSelectPikaSection,
+		openPlaceMenu,
+	};
+}

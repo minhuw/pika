@@ -1,0 +1,226 @@
+import { type Identity, type NodeInfo, sanitize, toBase64Url } from "../contract";
+import type { KeyStore, PinnedNode } from "../identity";
+import { OptimisticLedger } from "../optimistic-ledger";
+import type { LearnedSlashCommandsStore } from "../slash-commands";
+import type { NodeSocket, SocketCloseInfo } from "../socket";
+import type { LocalNodeTrustProvider, LocalTrustInfo, NodeEntry, NodesSnapshot } from "./types";
+
+/** Channel closes after which the page opens a new channel on its own; any other close waits for the user. */
+export const TRANSIENT_CLOSE_CODES: ReadonlySet<string> = new Set(["disconnected", "node_offline", "client_gone"]);
+
+const FATAL_CLOSE_MESSAGES: Readonly<Record<number, string>> = {
+	4401: "session unauthorized or revoked",
+	4429: "too many node connections",
+	4503: "nodes are unavailable on this server",
+};
+
+export function formatFatalClose(close: SocketCloseInfo | undefined): string {
+	if (!close) return "The node socket closed fatally.";
+	const reason = sanitize(close.reason).trim() || FATAL_CLOSE_MESSAGES[close.code] || "connection rejected";
+	return `Closed (${close.code}): ${reason}`;
+}
+
+export function createNodeEntry(onLedgerExpire: (entry: NodeEntry) => void): NodeEntry {
+	const created: NodeEntry = {
+		link: { kind: "idle" },
+		rawTerminals: [],
+		terminals: [],
+		rawAgents: [],
+		agents: [],
+		agentMutationMeta: new Map(),
+		ledger: new OptimisticLedger({
+			onExpire: () => onLedgerExpire(created),
+		}),
+		agentThreads: new Map(),
+		threadLru: new Set(),
+		activeAgentAttachments: new Set(),
+		graceDetachTimers: new Map(),
+		attachingAgents: new Map(),
+		prefetchingAgents: new Map(),
+		agentSyncAttemptedLeaf: new Map(),
+		toolsCoalescers: new Map(),
+		archiveCoalescers: new Map(),
+		inFlightCompact: new Map(),
+		inFlightAbort: new Map(),
+		inFlightStopTask: new Map(),
+		speculativeByPendingId: new Map(),
+		pendingByNonce: new Map(),
+		promotedByNonce: new Map(),
+		initialPromptByNonce: new Map(),
+		speculativeAliases: new Map(),
+		cancelledNonces: new Set(),
+		bootstrapPendingAgents: new Set(),
+		bootstrapQueues: new Map(),
+		prewarmInFlight: new Set(),
+		prewarmCooldownUntil: new Map(),
+		epoch: 0,
+		handshakeRetries: 0,
+	};
+	return created;
+}
+
+/**
+ * Best-effort local desktop trust bootstrap (`trustClientKey`); returns pinned node metadata when
+ * the local daemon reports a matching server URL, or `undefined` when unavailable / mismatched.
+ */
+export async function bootstrapLocalTrust(
+	localTrust: LocalNodeTrustProvider,
+	identity: Identity,
+	label: string,
+): Promise<LocalTrustInfo | undefined> {
+	try {
+		const trust = await localTrust.trustClientKey(toBase64Url(identity.spki), label);
+		const expected = localTrust.serverUrl.trim().replace(/\/+$/, "");
+		const actual = trust.serverUrl?.trim().replace(/\/+$/, "");
+		if (trust.ok && trust.nodePublicKey && trust.nodeFingerprint && (!expected || !actual || actual === expected)) {
+			return {
+				nodePublicKey: trust.nodePublicKey,
+				nodeFingerprint: trust.nodeFingerprint,
+			};
+		}
+	} catch {
+		// Best-effort local desktop trust bootstrap; remote nodes remain unaffected.
+	}
+	return undefined;
+}
+
+/** Auto-pins a locally trusted desktop node on first sight and persists the TOFU pin. */
+export function maybeAutoPinLocalNode(entry: NodeEntry, info: NodeInfo, localTrust: LocalTrustInfo | undefined, store: KeyStore): void {
+	if (!entry.pin && localTrust && info.publicKey && info.publicKey === localTrust.nodePublicKey) {
+		const pin: PinnedNode = {
+			node: info.id,
+			fingerprint: localTrust.nodeFingerprint,
+			publicKey: localTrust.nodePublicKey,
+			name: info.name,
+			pinnedAt: Date.now(),
+		};
+		entry.pin = pin;
+		void store.pin(pin).catch(() => {});
+	}
+}
+
+/** Builds a confirmed TOFU `PinnedNode` after the user verifies the node fingerprint in `confirm`. */
+export function buildConfirmedPin(node: string, entry: NodeEntry, socket: NodeSocket | undefined): PinnedNode {
+	const link = entry.link;
+	if (link.kind !== "confirm") throw new Error("There is no node key waiting for confirmation.");
+	return {
+		node,
+		fingerprint: link.nodeFingerprint,
+		publicKey: link.nodeKey,
+		name: socket?.nodes.find((item) => item.id === node)?.name ?? node,
+		pinnedAt: Date.now(),
+	};
+}
+
+/**
+ * Decides whether a pinned online node should automatically initiate a channel connection, resetting
+ * `handshakeRetries` if the node reconnected with a newer `connectedAt` after a handshake timeout.
+ */
+export function shouldAutoConnectNode(entry: NodeEntry, info: NodeInfo): boolean {
+	if (!entry.pin || !info.online) return false;
+	const link = entry.link;
+	const reconnectedAfterHandshakeTimeout =
+		link.kind === "closed" &&
+		link.code === "handshake_timeout" &&
+		info.connectedAt !== undefined &&
+		info.connectedAt !== entry.lastAttemptConnectedAt;
+	if (reconnectedAfterHandshakeTimeout) {
+		entry.handshakeRetries = 0;
+	}
+	return (
+		link.kind === "idle" ||
+		reconnectedAfterHandshakeTimeout ||
+		(link.kind === "refused" && TRANSIENT_CLOSE_CODES.has(link.code)) ||
+		(link.kind === "closed" && TRANSIENT_CLOSE_CODES.has(link.code))
+	);
+}
+
+/** Clears stale runtime state for a node omitted from an authoritative server list while retaining its TOFU pin. */
+export function resetRevokedNodeEntry(
+	entry: NodeEntry,
+	callbacks: {
+		drop: (entry: NodeEntry, code?: string) => void;
+		clearSpeculativeState: (entry: NodeEntry) => void;
+		clearStreamNode: () => void;
+	},
+): void {
+	if (
+		!entry.channel &&
+		entry.link.kind === "idle" &&
+		entry.rawTerminals.length === 0 &&
+		entry.rawAgents.length === 0 &&
+		!entry.rawCheckouts
+	) {
+		return;
+	}
+	callbacks.drop(entry, "closed");
+	entry.link = { kind: "idle" };
+	entry.rawTerminals = [];
+	entry.terminals = [];
+	entry.rawAgents = [];
+	entry.agents = [];
+	entry.agentMutationMeta = new Map();
+	entry.ledger.clear();
+	entry.agentThreads = new Map();
+	entry.threadLru.clear();
+	entry.activeAgentAttachments.clear();
+	callbacks.clearSpeculativeState(entry);
+	entry.cachedCapabilities = undefined;
+	callbacks.clearStreamNode();
+	entry.rawCheckouts = undefined;
+	entry.checkouts = undefined;
+	entry.checkoutsTruncated = undefined;
+	entry.error = undefined;
+	entry.errorRequestId = undefined;
+}
+
+export function buildNodesSnapshot(params: {
+	socket: NodeSocket | undefined;
+	status: NodesSnapshot["status"];
+	failure: string | undefined;
+	fatalClose: SocketCloseInfo | undefined;
+	identity: Identity | undefined;
+	entries: ReadonlyMap<string, NodeEntry>;
+	getEntry: (node: string) => NodeEntry;
+	getCapabilities: (node: string) => ReadonlySet<string>;
+	learnedCommands: LearnedSlashCommandsStore;
+}): NodesSnapshot {
+	const { socket, status, failure, fatalClose, identity, entries, getEntry, getCapabilities, learnedCommands } = params;
+	const authoritative = socket?.status === "open" && socket.nodesReceived;
+	const online = new Map((socket?.nodes ?? []).map((info) => [info.id, info]));
+	// Before the server's authoritative node list arrives (connecting/offline), keep pinned nodes
+	// visible as offline placeholders; once the server sends its full enrolled list (which includes
+	// both online and offline nodes), never resurrect revoked nodes as ghost entries in the sidebar.
+	if (!authoritative) {
+		for (const [id, entry] of entries) {
+			if (!online.has(id) && entry.pin) online.set(id, { id, name: entry.pin.name, online: false });
+		}
+	}
+	return {
+		status,
+		...(failure ? { failure } : {}),
+		...(fatalClose ? { fatalClose } : {}),
+		...(identity ? { fingerprint: identity.fingerprint, spki: toBase64Url(identity.spki) } : {}),
+		nodes: [...online.values()].map((info) => {
+			const entry = getEntry(info.id);
+			const learned = learnedCommands.forNode(info.id);
+			return {
+				info: { ...info, name: sanitize(info.name), ...(info.host ? { host: sanitize(info.host) } : {}) },
+				...(entry.pin ? { pin: entry.pin } : {}),
+				link: entry.link,
+				terminals: entry.terminals,
+				listed: entry.link.kind === "ready" && entry.listedBy !== undefined && entry.listedBy === entry.channel,
+				agents: entry.agents,
+				agentsListed: entry.link.kind === "ready" && entry.agentsListedBy !== undefined && entry.agentsListedBy === entry.channel,
+				agentThreads: entry.agentThreads,
+				agentMutationMeta: entry.agentMutationMeta,
+				...(learned ? { learnedCommands: learned } : {}),
+				...(entry.checkouts ? { checkouts: entry.checkouts, checkoutsTruncated: Boolean(entry.checkoutsTruncated) } : {}),
+				...(entry.error ? { error: entry.error } : {}),
+				...(entry.errorRequestId ? { errorRequestId: entry.errorRequestId } : {}),
+				epoch: entry.epoch,
+				...(entry.link.kind === "ready" ? { capabilities: getCapabilities(info.id) } : {}),
+			};
+		}),
+	};
+}
