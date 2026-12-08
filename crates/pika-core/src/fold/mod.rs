@@ -1,0 +1,42 @@
+//! Synchronous line extraction, rollup aggregation, visibility propagation, and
+//! `Meta::tx` folding for session and Herder journal streams.
+
+mod extract;
+mod herder;
+mod parse;
+mod rollup;
+mod session;
+mod state;
+mod streaming;
+mod visibility;
+
+#[cfg(test)]
+mod tests;
+
+pub use extract::{extract_line, rehydrate_line_facts_for_pdx};
+pub use herder::fold_herder_lines;
+pub use parse::{
+    COMMAND_CUSTOM_TYPE, CONTEXT_SNAPSHOT_CUSTOM_TYPE, DAY_MS, ExtractedLine, ExtractedToolCall,
+    FACTS_ARGUMENTS_INLINE_LIMIT, FACTS_MAX_LINE_BYTES, FACTS_REWRITE_INLINE_LIMIT,
+    FACTS_TOOL_ARGS_INLINE_LIMIT, FACTS_TOOL_CALL_COUNT_INLINE_LIMIT, FOLD_TEXT_INLINE_LIMIT,
+    HerderLineFact, HerderStepFact, LINK_CUSTOM_TYPE, LineFactPayload, MARK_END, MARK_START,
+    MEMORY_CALLS_TYPE, MEMORY_CUSTOM_TYPE, MEMORY_DREAM_AGENT_TYPE, MEMORY_TOOL_NAMES, ParsedUsage,
+    REPORT_TYPE, SESSION_KIND_CUSTOM_TYPE, SPOKESMAN_CUSTOM_TYPE, SUMMARY_CHARS, SessionLineFact,
+    TEXT_BYTES, TIMING_CUSTOM_TYPE, TITLE_CHARS, TOOL_CALL_BYTES, TOOL_RESULT_BYTES, TailLineFacts,
+    USER_TEXT_CHARS, content_size, content_text, decode_tail_facts, encode_tail_facts, int_field,
+    is_memory_tool, nested_memory, session_id_from_file, str_field, string_field, time_field,
+    utc_day_ms,
+};
+pub use rollup::{
+    OUTCOME_ABORTED, OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_UNKNOWN, PricedCallTuple,
+    SessionDayAgg, call_outcome, compute_timing_metrics, decode_priced_call_tuples,
+    decode_priced_calls_chunk, encode_priced_call_tuples, encode_priced_calls_chunk,
+    pack_priced_calls_chunks, plausible_timing_val,
+};
+pub use session::fold_session_lines;
+pub use state::{
+    FoldState, compute_herder_project_key, compute_herder_repo, compute_session_kind,
+    compute_session_project, compute_session_project_for_kind, compute_session_project_key,
+    compute_session_repository, refresh_stream_meta,
+};
+pub use visibility::refresh_hidden_and_dream;
