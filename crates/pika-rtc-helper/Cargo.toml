@@ -1,6 +1,6 @@
 [package]
 name = "pika-rtc-helper"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Standalone pure-Rust str0m WebRTC media and DataChannel sidecar for pika-node (RFC-005)."
 license = "MIT"

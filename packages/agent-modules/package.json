@@ -1,6 +1,6 @@
 {
 	"name": "@pika/agent-modules",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"private": true,
 	"description": "23 headless Pi agent runtime modules, skills, and prompt templates for Pika.",
 	"type": "module",

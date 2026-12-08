@@ -1,7 +1,7 @@
 {
 	"name": "@pika/desktop",
 	"private": true,
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "Hardened Electron desktop shell for Pika",
 	"type": "module",
 	"main": "./out/main/index.js",

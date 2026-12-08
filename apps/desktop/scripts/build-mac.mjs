@@ -459,8 +459,8 @@ export function formatUsage() {
 	].join("\n");
 }
 
-function renderRtcHelperPlist(version = "0.2.0") {
-	const v = String(version).replace(/[&<>"']/g, "") || "0.2.0";
+function renderRtcHelperPlist(version = "0.3.0") {
+	const v = String(version).replace(/[&<>"']/g, "") || "0.3.0";
 	return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -500,7 +500,7 @@ export function resolveRtcHelperSource(env = process.env, paths = {}) {
 	return null;
 }
 
-export function stageRtcHelperApp({ appRoot = DEFAULT_APP_ROOT, repoRoot = DEFAULT_REPO_ROOT, env = process.env, version = "0.2.0" } = {}) {
+export function stageRtcHelperApp({ appRoot = DEFAULT_APP_ROOT, repoRoot = DEFAULT_REPO_ROOT, env = process.env, version = "0.3.0" } = {}) {
 	const stageDir = resolve(appRoot, RTC_HELPER_STAGE_REL_DIR);
 	const stagedAppPath = join(stageDir, RTC_HELPER_BUNDLE_NAME);
 	const source = resolveRtcHelperSource(env, { repoRoot });
@@ -618,7 +618,7 @@ export function writeWorkspacePackageShim({ pkgName, stagedPkgDir, shimDir, rela
 
 	writeFileSync(
 		join(shimDir, "package.json"),
-		`${JSON.stringify({ name: pkgName, version: typeof rawPkg.version === "string" ? rawPkg.version : "0.2.0", private: true, type: "module", exports: shimExports }, null, 2)}\n`,
+		`${JSON.stringify({ name: pkgName, version: typeof rawPkg.version === "string" ? rawPkg.version : "0.3.0", private: true, type: "module", exports: shimExports }, null, 2)}\n`,
 		"utf8",
 	);
 	return shimExports;
