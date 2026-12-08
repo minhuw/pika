@@ -262,7 +262,7 @@ export function AgentRail(props: AgentRailProps) {
 		onNewThread, canNewThread, onAddNode, onManageNodes, onOpenActiveFleet,
 		onCreateWorkspace, onRenameWorkspace, onDeleteWorkspace, onOpenWorkspaceChatroom, onAssignAgentWorkspace,
 	} = props;
-	const { query: filter, setQuery: setFilter, open: filterOpen, setOpen: setFilterOpen, inputRef: filterField, openSearch: openFilter } = useSidebarSearch(props.commands);
+	const { query: filter, setQuery: setFilter, open: filterOpen, setOpen: setFilterOpen, inputRef: filterField } = useSidebarSearch(props.commands);
 	const { schedule: schedulePrefetch, cancel: cancelPrefetch } = useDebouncedAgentPrefetch(onPrefetchAgent);
 
 	const findProject = (node: string, id: string) => railNodeOf(node)?.projects.find((p) => p.id === id);
@@ -731,7 +731,6 @@ export function AgentRail(props: AgentRailProps) {
 		onSchedulePrefetch: schedulePrefetch, onCancelPrefetch: cancelPrefetch, isCollapsed, toggleProject, fold,
 		commitRename, renaming, setRenaming, filter: filter.trim(), onlyNeeds,
 	};
-	const filterShortcut = actionShortcut("rail.filter");
 	const newThreadShortcut = actionShortcut("agent.new");
 	const needsCount = inbox.layout.needs.length + inbox.layout.failed.length;
 	const liveFleetCount = props.activeFleetCount ?? inbox.layout.working.length;
@@ -765,11 +764,11 @@ export function AgentRail(props: AgentRailProps) {
 			/>
 
 			<SidebarSearch
-				inputRef={filterField} open={filterOpen} value={filter} onChange={setFilter} onOpen={openFilter} onClose={() => setFilterOpen(false)}
+				inputRef={filterField} open={filterOpen} value={filter} onChange={setFilter} onClose={() => setFilterOpen(false)}
 				onArrowDown={() => list.current?.querySelector<HTMLElement>("[data-sidebar-row]")?.focus()}
-				placeholder={filterShortcut ? "Search threads, projects, machines…" : "Search…"}
-				ariaLabel="Filter threads" tooltip="Search threads, projects & machines" tooltipAction="rail.filter"
-				{...opt({ shortcut: filterShortcut })} toggleAttrs={{ "data-rail-filter-toggle": "" }} inputAttrs={{ "data-rail-filter": "", "data-agent-filter": "" }}
+				placeholder="Filter threads, projects, machines…"
+				ariaLabel="Filter threads"
+				inputAttrs={{ "data-rail-filter": "", "data-agent-filter": "" }}
 			/>
 
 			{(onNewThread || onOpenActiveFleet) && (

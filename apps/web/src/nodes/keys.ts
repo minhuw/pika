@@ -72,7 +72,7 @@ export interface ActionSpec {
 export const ACTIONS: readonly ActionSpec[] = [
 	{ id: "settings", label: "Open client settings", group: "General", mac: ["Cmd+,"], other: ["Ctrl+Shift+,"], terminal: true, text: true },
 	{ id: "help", label: "Show these shortcuts", group: "General", mac: ["?", "Cmd+/"], other: ["?", "Ctrl+/"], terminal: false, text: false },
-	{ id: "quickOpen", label: "Open a file by name", group: "General", mac: ["Cmd+P"], other: ["Ctrl+Shift+P"], terminal: true, text: true },
+	{ id: "quickOpen", label: "Quick search (threads, conversations, files)", group: "General", mac: ["Cmd+K", "Cmd+P"], other: ["Ctrl+Shift+K", "Ctrl+Shift+P"], terminal: true, text: true },
 	{ id: "sidebar.left", label: "Show or hide the agent list", group: "General", mac: ["Cmd+Shift+\\"], other: ["Ctrl+Shift+Alt+B"], terminal: true, text: true },
 	{ id: "files.toggle", label: "Show or hide the explorer and changes", group: "General", mac: ["Cmd+\\"], other: ["Ctrl+Shift+\\"], terminal: true, text: true },
 	// Workspace v2 Major Modes and Minor Mode overlays:

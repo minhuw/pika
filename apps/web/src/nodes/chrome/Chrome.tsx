@@ -145,7 +145,9 @@ export function WorkspaceTopStrip({
 	const highlightsKeys = actionShortcut("highlights.toggle");
 	const companionKeys = actionShortcut("companion.toggle");
 	const renderQuickOpen =
-		showQuickOpen ?? (domain === "agents" && (majorMode === "agent" || majorMode === "code" || majorMode === "writing"));
+		showQuickOpen ??
+		((domain === "agents" && (majorMode === "agent" || majorMode === "code" || majorMode === "writing")) ||
+			domain === "conversations");
 
 	return (
 		<header
@@ -234,14 +236,14 @@ export function WorkspaceTopStrip({
 						type="button"
 						className={BAR_BUTTON}
 						disabled={!onQuickOpen}
-						aria-label="Go to file"
+						aria-label="Quick search"
 						onClick={onQuickOpen}
 						{...tip(
 							onQuickOpen
 								? quickKeys
-									? `Go to file… (${quickKeys})`
-									: "Go to file…"
-								: "Open a file once a node is connected",
+									? `Search threads, conversations & files… (${quickKeys})`
+									: "Search threads, conversations & files…"
+								: "Search unavailable until connected",
 						)}
 						data-quick-open-bar=""
 					>

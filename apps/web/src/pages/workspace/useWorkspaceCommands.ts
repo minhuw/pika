@@ -48,7 +48,6 @@ export function useWorkspaceCommands(params: {
 	companionOpen: boolean;
 	busy: boolean;
 	ready: NodeView | undefined;
-	readyFiles: ReturnType<NodesClient["files"]> | undefined;
 	ws: ReturnType<WorkspaceHub["get"]> | undefined;
 	rail: RailNode | undefined;
 	place: string | undefined;
@@ -84,7 +83,6 @@ export function useWorkspaceCommands(params: {
 		companionOpen,
 		busy,
 		ready,
-		readyFiles,
 		ws,
 		rail,
 		place,
@@ -293,7 +291,7 @@ export function useWorkspaceCommands(params: {
 
 	page.help = () => shell.openClientSettings("shortcuts");
 	page.quickOpen = () => {
-		if (readyFiles) shell.setQuickOpen(true);
+		shell.setQuickOpen(true);
 	};
 	page["pane.next"] = () => goKey(stepKey(flatLayout(inbox.layout), selectedKey, 1));
 	page["pane.previous"] = () => goKey(stepKey(flatLayout(inbox.layout), selectedKey, -1));

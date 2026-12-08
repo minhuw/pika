@@ -371,9 +371,10 @@ describe("the rail's operations", () => {
 		expectMenu(q(container, "[data-project-heading]"), "data-project-menu", ["new-worktree", "rename", "fold", "copy-repository"], HEADING);
 	});
 
-	it("hides filter by default, reveals and focuses via shortcut or toggle, filters cleanly, and collapses on Escape or empty blur", () => {
+	it("hides filter at rest with no persistent toggle, reveals and focuses via shortcut, filters cleanly, and collapses on Escape or empty blur", () => {
 		const nodes = [node("mac", [ag("alpha"), ag("beta", { runState: "waiting_approval", cwd: "/srv/data" })]), node("node01", [ag("gamma", { cwd: DEFAULT_REPO })])];
 		const { container, run } = mountRail({ nodes });
+		expect(container.querySelector("[data-rail-filter-toggle]")).toBeNull();
 		expect(container.querySelector("[data-agent-filter]")).toBeNull();
 		run("rail.filter");
 		const filter = q<HTMLInputElement>(container, "[data-agent-filter]");
@@ -391,7 +392,7 @@ describe("the rail's operations", () => {
 		expect(container.querySelector("[data-agent-filter]")).toBeNull();
 		expect(shown()).toEqual(["agent:alpha", "agent:beta", "agent:gamma"]);
 
-		fireEvent.click(q(container, "[data-rail-filter-toggle]"));
+		run("rail.find");
 		const reopened = q<HTMLInputElement>(container, "[data-agent-filter]");
 		expect(document.activeElement).toBe(reopened);
 		expect(resolve("/", reopened)).toBeUndefined();
@@ -402,7 +403,7 @@ describe("the rail's operations", () => {
 		const agent = { key: "k", node: nodes[0]!, agent: { ...nodes[0]!.agents![0]!, cwd: "/x" }, place: MAIN, where: "main · repo" };
 		expect(agentMatches(agent, "REPO")).toBe(true);
 		expect(agentMatches(agent, "MAIN ·")).toBe(true);
-		fireEvent.click(q(container, "[data-rail-filter-toggle]"));
+		run("rail.filter");
 		typeIn(q<HTMLInputElement>(container, "[data-agent-filter]"), "fix");
 		expect(container.querySelector(`[data-worktree-card='${DEFAULT_REPO}-fix']`)).not.toBeNull();
 	});

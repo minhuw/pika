@@ -314,19 +314,17 @@ describe("RFC-008 Alma / Cherry Studio Conversations domain", () => {
 		expect(onNewConversation).toHaveBeenCalledTimes(1);
 	});
 
-	it("renders the unified expandable SidebarSearch above New Conversation with shortcut, filtering, Escape close, and ArrowDown focus", () => {
+	it("keeps ConversationsSidebar clean at rest and reveals on-demand filter via rail.filter with filtering, ArrowDown focus, and Escape collapse", () => {
 		const capableNode = makeNodeView("mac", [apiAgent("conv-a", { kind: "conversation", name: "Infrastructure Benchmark Critique" }), apiAgent("conv-b", { kind: "conversation", name: "Carrel Planning Notes" })], { capabilities: ["agent", "conversation"] });
 		const commands = { current: {} as Record<string, () => void> };
 		const { container } = render(<ConversationsSidebar nodes={[capableNode]} onSelect={vi.fn()} onNewConversation={vi.fn()} commands={commands} />);
 
-		const toggle = container.querySelector<HTMLButtonElement>("[data-conversations-search-toggle]")!;
-		const newBtn = container.querySelector<HTMLButtonElement>("[data-new-conversation]")!;
-		expect(toggle).not.toBeNull();
-		expect(toggle.hasAttribute("data-rail-filter-toggle")).toBe(true);
+		expect(q("[data-conversations-search-toggle]", container)).toBeNull();
+		expect(q("[data-rail-filter-toggle]", container)).toBeNull();
 		expect(q("[data-conversations-search]", container)).toBeNull();
-		expect(toggle.compareDocumentPosition(newBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+		expect(typeof commands.current["rail.filter"]).toBe("function");
 
-		fireEvent.click(toggle);
+		act(() => commands.current["rail.filter"]!());
 		const input = container.querySelector<HTMLInputElement>("[data-conversations-search]")!;
 		expect(input).not.toBeNull();
 		expect(document.activeElement).toBe(input);
@@ -340,9 +338,6 @@ describe("RFC-008 Alma / Cherry Studio Conversations domain", () => {
 		fireEvent.keyDown(input, { key: "Escape" });
 		expect(q("[data-conversations-search]", container)).toBeNull();
 		expect(q("[data-conversation-row='conv-b']", container)).not.toBeNull();
-		expect(typeof commands.current["rail.filter"]).toBe("function");
-		fireEvent.click(container.querySelector<HTMLButtonElement>("[data-conversations-search-toggle]")!);
-		expect(q("[data-conversations-search]", container)).not.toBeNull();
 	});
 });
 

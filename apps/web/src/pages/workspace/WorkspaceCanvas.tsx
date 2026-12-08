@@ -247,6 +247,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 					onTogglePin={agentCtrl.toggleConversationPin}
 					onArchive={agentCtrl.archiveConversation}
 					onDelete={agentCtrl.deleteConversation}
+					onQuickOpen={() => shell.setQuickOpen(true)}
 					storeOwnedOptimistic={Boolean(client)}
 				/>
 			</div>

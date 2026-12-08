@@ -62,7 +62,8 @@ describe("the default keymap", () => {
 	it("keeps readline's keys in the terminal, and only takes Cmd or Ctrl+Shift chords there", () => {
 		const mac = buildKeymap(undefined, true), linux = buildKeymap(undefined, false);
 		for (const [km, ev, want] of [
-			[mac, k("p", { ...M, code: "KeyP" }), "quickOpen"], [mac, k("f", { ...M, code: "KeyF" }), "find"], [linux, k("P", { ...CS, code: "KeyP" }), "quickOpen"],
+			[mac, k("k", { ...M, code: "KeyK" }), "quickOpen"], [mac, k("p", { ...M, code: "KeyP" }), "quickOpen"], [mac, k("f", { ...M, code: "KeyF" }), "find"],
+			[linux, k("K", { ...CS, code: "KeyK" }), "quickOpen"], [linux, k("P", { ...CS, code: "KeyP" }), "quickOpen"],
 			[linux, k("p", { ...C, code: "KeyP" }), undefined], [linux, k("f", { ...C, code: "KeyF" }), undefined], [mac, k("/", { ...M, code: "Slash" }), undefined],
 			[mac, k("w", { ...C, code: "KeyW" }), undefined], [linux, k("w", { ...A, code: "KeyW" }), undefined], [mac, k("w", { ...MC, code: "KeyW" }), "tab.close"],
 			[linux, k("W", { ...CS, ...A, code: "KeyW" }), "tab.close"], [mac, k("ArrowRight", MC), "tab.next"], [mac, k("3", { ...MC, code: "Digit3" }), "tab.3"],

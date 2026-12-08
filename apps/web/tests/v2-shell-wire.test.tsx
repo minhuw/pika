@@ -118,14 +118,14 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 
 		expect(q<HTMLButtonElement>("[data-new-rpc-agent]", agentRail)?.textContent).toContain("New thread");
 
-		// Filter input hidden by default; toggle reveals & focuses it, Escape collapses it back
+		// Left sidebar stays clean at rest (zero persistent search pill); top bar owns the single Quick Search trigger
+		expect(q("[data-rail-filter-toggle]", agentRail)).toBeNull();
 		expect(q("[data-agent-filter]", agentRail)).toBeNull();
-		fireEvent.click(q("[data-rail-filter-toggle]", agentRail)!);
-		const filterInput = q<HTMLInputElement>("[data-agent-filter]", agentRail)!;
-		expect(filterInput).not.toBeNull();
-		expect(document.activeElement).toBe(filterInput);
-		fireEvent.keyDown(filterInput, { key: "Escape" });
-		expect(q("[data-agent-filter]", agentRail)).toBeNull();
+		fireEvent.click(q("[data-quick-open-bar]", topStrip)!);
+		const quickOpenDialog = await waitForEl("[data-quick-open]");
+		expect(quickOpenDialog.textContent).toContain("Refactor Shell");
+		fireEvent.keyDown(q<HTMLInputElement>("[data-quick-open-input]", quickOpenDialog)!, { key: "Escape" });
+		await waitGone("[data-quick-open]");
 
 		// Single online node hides lonely node chip; 1-worktree project flattens to 28 px rows
 		expectNone(["[data-node-strip]", "[data-node]", "[data-worktree-card]"], agentRail);

@@ -378,6 +378,56 @@ describe("QuickOpen", () => {
 		render(<QuickOpen files={files} home={DEFAULT_HOME} onPick={() => {}} onClose={() => {}} />);
 		expect(await screen.findByText(/update it to use quick open/)).toBeTruthy();
 	});
+
+	it("searches threads, conversations, and files in unified Quick Switcher with scope filtering", async () => {
+		const { files, fs } = await connected();
+		fs.put(`${DEFAULT_HOME}/pika/src/orchestration/kernel.ts`, "export {};", { silent: true });
+		const onPick = vi.fn();
+		const onPickThread = vi.fn();
+		const onPickConversation = vi.fn();
+		render(
+			<QuickOpen
+				files={files}
+				root={`${DEFAULT_HOME}/pika`}
+				home={DEFAULT_HOME}
+				threads={[
+					{ key: "node-1\nagent:ag-1", id: "ag-1", label: "Refactor Kernel", subtitle: "main · pika", mark: "working" },
+					{ key: "node-1\nagent:ag-2", id: "ag-2", label: "Fix Dark Mode", subtitle: "main · pika", mark: "idle" },
+				]}
+				conversations={[
+					{ key: "node-1\nconv-1", id: "conv-1", label: "Kernel Architecture Notes", pinned: true },
+				]}
+				onPick={onPick}
+				onPickThread={onPickThread}
+				onPickConversation={onPickConversation}
+				onClose={() => {}}
+			/>,
+		);
+		await screen.findByText("kernel.ts");
+		const input = screen.getByRole("combobox");
+		fireEvent.change(input, { target: { value: "kernel" } });
+
+		const options = screen.getAllByRole("option");
+		expect(options.map((el) => el.dataset.kind)).toEqual(["thread", "conversation", "file"]);
+
+		// Pick first match (thread)
+		fireEvent.keyDown(input, { key: "Enter" });
+		expect(onPickThread).toHaveBeenCalledWith("node-1\nagent:ag-1");
+
+		// Switch scope to Conversations and pick
+		fireEvent.click(screen.getByRole("tab", { name: "Conversations" }));
+		const convOptions = screen.getAllByRole("option");
+		expect(convOptions.map((el) => el.dataset.kind)).toEqual(["conversation"]);
+		fireEvent.keyDown(input, { key: "Enter" });
+		expect(onPickConversation).toHaveBeenCalledWith("node-1\nconv-1");
+
+		// Tab cycles to Files and picks the file
+		fireEvent.keyDown(input, { key: "Tab" });
+		const fileOptions = screen.getAllByRole("option");
+		expect(fileOptions.map((el) => el.dataset.kind)).toEqual(["file"]);
+		fireEvent.keyDown(input, { key: "Enter" });
+		expect(onPick).toHaveBeenCalledWith(`${DEFAULT_HOME}/pika/src/orchestration/kernel.ts`);
+	});
 });
 
 describe("terminal search", () => {

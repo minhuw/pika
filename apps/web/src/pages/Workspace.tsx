@@ -497,7 +497,6 @@ function NodesWorkspaceContent({ onTheme, routeView }: { onTheme: () => void; ro
 		companionOpen: layout.companionOpen,
 		busy,
 		ready,
-		readyFiles,
 		ws,
 		rail,
 		place,
@@ -715,7 +714,6 @@ function NodesWorkspaceContent({ onTheme, routeView }: { onTheme: () => void; ro
 							badge={badge}
 							onSelectMajorMode={cmd.selectMajorMode}
 							ready={ready}
-							readyFiles={readyFiles}
 							place={place}
 							home={home}
 							currentPlaceLabel={currentPlaceLabel}
@@ -768,6 +766,7 @@ function NodesWorkspaceContent({ onTheme, routeView }: { onTheme: () => void; ro
 						roots={roots}
 						home={home}
 						railNodes={railNodes}
+						agentMap={agentMap}
 						modelCatalogs={modelCatalogs}
 						viewOf={viewOf}
 						checkoutOf={checkoutOf}
@@ -776,6 +775,20 @@ function NodesWorkspaceContent({ onTheme, routeView }: { onTheme: () => void; ro
 						nodeClient={nodeClient}
 						openPlace={openPlace}
 						openEditor={terminalCtrl.openEditor}
+						onSelectThread={(key) => {
+							if (domain !== "agents") {
+								shell.setDomain("agents");
+								shell.setLayout({ domain: "agents", majorMode: "agent", railOpen: true });
+							} else if (layout.majorMode !== "agent") {
+								cmd.selectMajorMode("agent");
+							}
+							void cmd.goKey(key, agentMap.get(key)?.place);
+						}}
+						onSelectConversation={(key) => {
+							agentCtrl.setConversationDraft(false);
+							agentCtrl.setSelectedConversationKey(key);
+							if (domain !== "conversations") cmd.handleSelectDomain("conversations");
+						}}
 						newTerminal={newTerminal}
 						handleConnectProvider={handleConnectProvider}
 						refreshWorkspaces={serverWorkspaces.refreshWorkspaces}

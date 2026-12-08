@@ -116,7 +116,6 @@ export interface WorkspaceTopBarProps {
 	badge: ReturnType<typeof inboxBadge>;
 	onSelectMajorMode: (next: MajorMode) => void;
 	ready: NodeView | undefined;
-	readyFiles: ReturnType<NodesClient["files"]> | undefined;
 	place: string | undefined;
 	home: string;
 	currentPlaceLabel: string;
@@ -154,7 +153,6 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 		badge,
 		onSelectMajorMode,
 		ready,
-		readyFiles,
 		place,
 		home,
 		currentPlaceLabel,
@@ -344,7 +342,7 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 			{...(studioLeft ? { studioLeft } : {})}
 			{...(studioActions ? { studioActions } : {})}
 			{...(domain === "agents" && onScreenInfo && !activeAgentInfo ? { meta: <PaneDetail terminal={onScreenInfo} /> } : {})}
-			{...(domain === "agents" && readyFiles ? { onQuickOpen: () => shell.setQuickOpen(true) } : {})}
+			{...(domain === "agents" || domain === "conversations" ? { onQuickOpen: () => shell.setQuickOpen(true) } : {})}
 			{...(domain === "agents" && layout.majorMode === "code" && ready && place
 				? {
 						codeTerminal: {

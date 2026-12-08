@@ -1,4 +1,4 @@
-import { AppWindow, ArrowUp, Bookmark, Ellipsis, Globe, Pin, Plug, Square, SquarePen } from "lucide-react";
+import { AppWindow, ArrowUp, Bookmark, Ellipsis, Globe, Pin, Plug, Search, Square, SquarePen } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject } from "react";
 import { UI_ICON_STROKE } from "../../components/icons";
 import { KubaiConversationHero } from "../../components/KubaiIcons";
@@ -6,6 +6,7 @@ import { BUTTON, Callout, cx } from "../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
 import { copyText } from "../../lib/clipboard";
+import { BAR_BUTTON } from "../chrome/Chrome";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
 import { agentLabel, isConversationAgent, isSpeculativeAgentId, nodeHasCapability, nodeSupportsConversation, type AgentThreadState, type NodeView } from "../client";
@@ -147,9 +148,8 @@ export function ConversationsSidebar({
 	nodes, selectedKey, isDraft = false, darwinDesktop = false, onSelect, onNewConversation,
 	onPrefetchAgent, onTogglePin, onArchive, onDelete, onCollapse, commands,
 }: ConversationsSidebarProps) {
-	const { query, setQuery, open: searchOpen, setOpen: setSearchOpen, inputRef: searchField, openSearch } = useSidebarSearch(commands);
+	const { query, setQuery, open: searchOpen, setOpen: setSearchOpen, inputRef: searchField } = useSidebarSearch(commands);
 	const listRef = useRef<HTMLDivElement>(null);
-	const searchShortcut = actionShortcut("rail.filter");
 	const rowMenu = useMenu();
 	const { schedule: schedulePrefetch, cancel: cancelPrefetch } = useDebouncedAgentPrefetch(onPrefetchAgent);
 	const now = Date.now();
@@ -258,15 +258,10 @@ export function ConversationsSidebar({
 				open={searchOpen}
 				value={query}
 				onChange={setQuery}
-				onOpen={openSearch}
 				onClose={() => setSearchOpen(false)}
 				onArrowDown={() => listRef.current?.querySelector<HTMLElement>("[data-conversation-row]")?.focus()}
-				placeholder="Search conversations…"
+				placeholder="Filter conversations…"
 				ariaLabel="Search conversations"
-				tooltip="Search conversations"
-				tooltipAction="rail.filter"
-				{...(searchShortcut ? { shortcut: searchShortcut } : {})}
-				toggleAttrs={{ "data-conversations-search-toggle": "", "data-rail-filter-toggle": "" }}
 				inputAttrs={{ "data-conversations-search": "", "data-rail-filter": "" }}
 			/>
 
@@ -366,6 +361,7 @@ export interface ConversationCanvasProps {
 	onTogglePin?: (nodeId: string, agent: AgentInfo) => void;
 	onArchive?: (nodeId: string, agent: AgentInfo) => void;
 	onDelete?: (nodeId: string, agent: AgentInfo) => void;
+	onQuickOpen?: () => void;
 	streamSource?: AgentStreamSource | null;
 	storeOwnedOptimistic?: boolean;
 }
@@ -381,7 +377,7 @@ export function ConversationCanvas({
 	nodes, active, thread, providers = [], providersByNode, clientRole, clientRoleOf, onConnectProvider, onSpawnConversation,
 	onChangeServiceTier, onToggleTool, onUpdateTools, availableCommands, resolveCommands, mutationMeta, onAttach, onDetach,
 	onLoadMore, onReadEntry, onCommand, onPrewarm, supportsAtomicConfig, onRespond, onStop, onTogglePin, onArchive, onDelete,
-	streamSource, storeOwnedOptimistic = false,
+	onQuickOpen, streamSource, storeOwnedOptimistic = false,
 }: ConversationCanvasProps) {
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
 	const { connectedNodes, capableNodes, legacyOnly } = useMemo(() => partitionConversationNodes(nodes), [nodes]);
@@ -784,6 +780,23 @@ export function ConversationCanvas({
 								{capableNodes.map((n) => <option key={n.info.id} value={n.info.id}>{n.info.name}</option>)}
 							</select>
 						</label>
+					)}
+
+					{onQuickOpen && (
+						<button
+							type="button"
+							className={BAR_BUTTON}
+							aria-label="Quick search"
+							onClick={onQuickOpen}
+							{...tip(
+								actionShortcut("quickOpen")
+									? `Search threads, conversations & files… (${actionShortcut("quickOpen")})`
+									: "Search threads, conversations & files…",
+							)}
+							data-quick-open-bar=""
+						>
+							<Search size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />
+						</button>
 					)}
 
 					{active && !isSpeculativeActive && (

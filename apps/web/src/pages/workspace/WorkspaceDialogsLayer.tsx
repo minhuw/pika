@@ -1,4 +1,4 @@
-import type { Dispatch, MutableRefObject, ReactNode, SetStateAction } from "react";
+import { type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction, useMemo } from "react";
 import type { NavigateFunction } from "react-router";
 import type { PikaApi } from "../../lib/api";
 import { AddNodeModal } from "../../nodes/AddNodeModal";
@@ -16,11 +16,15 @@ import {
 } from "../../nodes/chrome/OnDemand";
 import { agentLabel, type NodesClient, type NodesSnapshot, type NodeView, paneLabel } from "../../nodes/client";
 import { type AgentModelProviderCatalog, type Checkout, sanitize, type TerminalInfo } from "../../nodes/contract";
+import type { QuickOpenConversationItem, QuickOpenThreadItem } from "../../nodes/QuickOpen";
 import type { Renderer } from "../../nodes/renderer";
+import type { RailAgent } from "../../nodes/workspace/AgentRail";
 import { AgentSpawnDialog } from "../../nodes/workspace/AgentSpawnDialog";
+import { listConversations } from "../../nodes/workspace/ConversationsView";
 import { DevLatencyHud } from "../../nodes/workspace/DevLatencyHud";
 import { addTab, agentTab, closeTab, fileTab } from "../../nodes/workspace/model";
 import { placeKey, placePath, type RailNode, worktreeCards } from "../../nodes/workspace/places";
+import { agentMark, paneMark } from "../../nodes/workspace/status";
 import { OTHER, type WorkspaceHub } from "../../nodes/workspace/store";
 import { CreateWorkspaceDialog, DeleteWorkspaceDialog, RenameWorkspaceDialog } from "../../nodes/workspace/WorkspaceDialogs";
 import { agentWorkspaceUrl, closeAgentTabInWorkspace, workspaceUrl } from "./store";
@@ -118,6 +122,7 @@ export interface WorkspaceDialogsLayerProps extends ClientSettingsOverlayProps {
 	roots: readonly { path: string; label: string }[];
 	home: string;
 	railNodes: ReadonlyMap<string, RailNode>;
+	agentMap: ReadonlyMap<string, RailAgent>;
 	modelCatalogs: ReadonlyMap<string, readonly AgentModelProviderCatalog[]>;
 	viewOf: (node: string) => NodeView | undefined;
 	checkoutOf: (node: string, checkoutId: string) => Checkout | undefined;
@@ -130,6 +135,8 @@ export interface WorkspaceDialogsLayerProps extends ClientSettingsOverlayProps {
 		tab: ReturnType<typeof fileTab>,
 		options?: { source?: string; focus?: boolean; at?: { line: number; column?: number } },
 	) => string;
+	onSelectThread: (key: string) => void;
+	onSelectConversation: (key: string) => void;
 	newTerminal: (node: string, place: string, groupId?: string, argv?: string[]) => void;
 	handleConnectProvider: (nodeId: string, providerId?: string) => void;
 	refreshWorkspaces: () => Promise<void>;
@@ -154,6 +161,7 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 		roots,
 		home,
 		railNodes,
+		agentMap,
 		modelCatalogs,
 		viewOf,
 		checkoutOf,
@@ -162,6 +170,8 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 		nodeClient,
 		openPlace,
 		openEditor,
+		onSelectThread,
+		onSelectConversation,
 		newTerminal,
 		handleConnectProvider,
 		refreshWorkspaces,
@@ -195,22 +205,74 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 		busy,
 	} = state;
 
+	const multiNode = props.snapshot.nodes.length > 1;
+	const quickOpenThreads = useMemo<QuickOpenThreadItem[]>(() => {
+		if (!quickOpen) return [];
+		const items: QuickOpenThreadItem[] = [];
+		for (const item of agentMap.values()) {
+			const updatedAt = item.agent
+				? item.agent.updatedAt ?? item.agent.createdAt ?? 0
+				: item.terminal?.createdAt ?? 0;
+			items.push({
+				key: item.key,
+				id: item.agent ? item.agent.agentId : item.terminal!.terminalId,
+				label: item.agent ? agentLabel(item.agent) : paneLabel(item.terminal!),
+				...(item.where ? { subtitle: item.where } : {}),
+				...(multiNode ? { nodeName: item.node.info.name } : {}),
+				mark: item.agent ? agentMark(item.agent) : paneMark(item.terminal!),
+				updatedAt,
+			});
+		}
+		items.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+		return items;
+	}, [quickOpen, agentMap, multiNode]);
+
+	const quickOpenConversations = useMemo<QuickOpenConversationItem[]>(() => {
+		if (!quickOpen) return [];
+		return listConversations(props.snapshot.nodes).map((entry) => ({
+			key: entry.key,
+			id: entry.agent.agentId,
+			label: agentLabel(entry.agent),
+			...(multiNode ? { nodeName: entry.node.info.name } : {}),
+			...(entry.agent.pinned ? { pinned: true } : {}),
+			updatedAt: entry.agent.updatedAt ?? entry.agent.createdAt ?? 0,
+		}));
+	}, [quickOpen, props.snapshot.nodes, multiNode]);
+
 	return (
 		<>
 			{placeMenuNode}
-			{quickOpen && ready && readyFiles && (
+			{quickOpen && (
 				<QuickOpen
-					key={ready.info.id}
-					files={readyFiles}
+					key={ready?.info.id ?? "global"}
+					{...(ready && readyFiles ? { files: readyFiles } : {})}
 					{...(onScreenInfo ? { terminal: onScreenInfo } : {})}
 					{...(place && placePath(place) ? { root: placePath(place)! } : {})}
 					roots={roots.map((item) => item.path)}
 					home={home}
+					threads={quickOpenThreads}
+					conversations={quickOpenConversations}
 					onClose={() => shell.setQuickOpen(false)}
-					onPick={(path) => {
+					onPickThread={(key) => {
 						shell.setQuickOpen(false);
-						openEditor(ready.info.id, fileTab(path), { focus: true });
+						onSelectThread(key);
 					}}
+					onPickConversation={(key) => {
+						shell.setQuickOpen(false);
+						onSelectConversation(key);
+					}}
+					{...(ready && readyFiles
+						? {
+								onPick: (path: string) => {
+									shell.setQuickOpen(false);
+									if (state.domain !== "agents") {
+										shell.setDomain("agents");
+										shell.setLayout({ domain: "agents" });
+									}
+									openEditor(ready.info.id, fileTab(path), { focus: true });
+								},
+							}
+						: {})}
 				/>
 			)}
 			{killing && (killing.agent || killing.terminal) && (
