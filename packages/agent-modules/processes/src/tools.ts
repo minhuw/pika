@@ -1,5 +1,3 @@
-// The model-facing tools. Each resolves the shared manager when it runs, tags what it starts with the calling
-// session's id, and throws on every failure so the model sees a tool error.
 import { realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
@@ -11,6 +9,7 @@ import { sharedState } from "./state.ts";
 import type { ProcessInfo, ProcessManager, StartOptions } from "./types.ts";
 
 const NOTIFIED = "You will be notified when it becomes ready, prints errors, or exits. Do not sleep or poll; continue other work or end your turn.";
+const NAME_PROP = Type.String({ minLength: 1, description: "Process name or id." });
 
 export const StartParameters = Type.Object({
 	command: Type.String({ minLength: 1, description: "Shell command line." }),
@@ -30,31 +29,27 @@ export const StartParameters = Type.Object({
 	),
 	errorPattern: Type.Optional(Type.String({ description: "Regex for output lines reported to you as errors." })),
 });
-
-export const NameParameters = Type.Object({ name: Type.String({ minLength: 1, description: "Process name or id." }) });
-
+export const NameParameters = Type.Object({ name: NAME_PROP });
 export const LogsParameters = Type.Object({
-	name: Type.String({ minLength: 1, description: "Process name or id." }),
+	name: NAME_PROP,
 	cursor: Type.Optional(Type.Integer({ minimum: 0, description: "nextCursor of an earlier read: return only newer output." })),
 	tail: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Lines from the end when no cursor is given (default 50)." })),
 	filter: Type.Optional(Type.String({ description: "Regex; only matching lines." })),
 });
-
 export const WaitParameters = Type.Object({
-	name: Type.String({ minLength: 1, description: "Process name or id." }),
+	name: NAME_PROP,
 	until: Type.Union([Type.Literal("ready"), Type.Literal("exit"), Type.Literal("match")]),
 	pattern: Type.Optional(Type.String({ description: 'Regex for "match", tested against new output only.' })),
 	timeoutSeconds: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "Default 600." })),
 });
 
-/** The real directory `raw` names relative to `cwd`; throws unless it exists inside `cwd` or the system temp dir. */
 export function resolveProcessCwd(cwd: string, raw: string | undefined): string {
-	const path = resolve(cwd, (raw ?? ".").replace(/^@/, ""));
+	const target = resolve(cwd, (raw ?? ".").replace(/^@/, ""));
 	let real: string;
 	try {
-		real = realpathSync.native(path);
+		real = realpathSync.native(target);
 	} catch (error) {
-		throw new Error(`cwd ${path} does not exist: ${(error as Error).message}`);
+		throw new Error(`cwd ${target} does not exist: ${(error as Error).message}`);
 	}
 	const inside = (root: string) => {
 		const rel = relative(realpathSync.native(root), real);
@@ -66,43 +61,33 @@ export function resolveProcessCwd(cwd: string, raw: string | undefined): string 
 }
 
 const text = (value: string) => [{ type: "text" as const, text: value }];
-
-/** A result that shows the process ready already reports it; the pending "ready" notification is dropped. */
-function reported(process: ProcessInfo): ProcessInfo {
+const reported = (process: ProcessInfo): ProcessInfo => {
 	if (process.status === "ready") sharedState().reportedReady.add(readyKey(process));
 	return process;
-}
-
-function describe(process: ProcessInfo): string {
-	const lines = [`${process.name} (${process.id}) pid ${process.pid ?? "-"}, ${process.status}`];
-	if (process.urls.length > 0) lines.push(`URLs: ${process.urls.join(" ")}`);
-	const exit = exitDescription(process);
-	if (exit) lines.push(`Exit: ${exit}`);
-	lines.push(`Log: ${process.logPath}`);
-	return lines.join("\n");
+};
+function describe(p: ProcessInfo): string {
+	const exit = exitDescription(p);
+	return [`${p.name} (${p.id}) pid ${p.pid ?? "-"}, ${p.status}`, p.urls.length ? `URLs: ${p.urls.join(" ")}` : "", exit ? `Exit: ${exit}` : "", `Log: ${p.logPath}`]
+		.filter(Boolean)
+		.join("\n");
 }
 
 export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager): void {
 	const session = (ctx: ExtensionContext) => ctx.sessionManager.getSessionId();
 
 	pi.registerTool({
-		name: "process_start",
-		label: "Process Start",
-		description:
-			'Start a long-running command (dev server, watcher) or a one-shot background job (kind "task", e.g. a build) in its own process group, with output logged. Returns at once; you are notified when it becomes ready, prints errors, or exits. Starting the same name, command, and cwd again reuses the live process.',
+		name: "process_start", label: "Process Start", parameters: StartParameters,
+		description: 'Start a long-running command (dev server, watcher) or a one-shot background job (kind "task", e.g. a build) in its own process group, with output logged. Returns at once; you are notified when it becomes ready, prints errors, or exits. Starting the same name, command, and cwd again reuses the live process.',
 		promptSnippet: "Start dev servers, watchers, and long builds in the background with notifications (process_*).",
 		promptGuidelines: [
 			"Use process_start instead of bash for anything long-running or backgrounded; do not use `&`, nohup, or setsid in bash.",
 			"After process_start or process_wait, do not sleep or poll process_logs; continue other work or end your turn until notified.",
 		],
-		parameters: StartParameters,
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		async execute(_id, params, _sig, _upd, ctx) {
 			const kind = params.kind ?? "service";
 			if (kind === "task" && params.ready) throw new Error('ready applies only to kind "service".');
 			const options: StartOptions = {
-				command: params.command,
-				cwd: resolveProcessCwd(ctx.cwd, params.cwd),
-				owner: session(ctx),
+				command: params.command, cwd: resolveProcessCwd(ctx.cwd, params.cwd), owner: session(ctx),
 				...(params.name ? { name: params.name } : {}),
 				...(params.errorPattern ? { errorPattern: params.errorPattern } : {}),
 				...(kind === "task" ? { ready: false as const } : params.ready ? { ready: params.ready } : {}),
@@ -115,10 +100,8 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager): 
 	});
 
 	pi.registerTool({
-		name: "process_list",
-		label: "Process List",
+		name: "process_list", label: "Process List", parameters: Type.Object({}),
 		description: "List managed processes with status, pid, uptime, URLs, and exit code.",
-		parameters: Type.Object({}),
 		async execute() {
 			const processes = manager().list();
 			return { content: text(processTable(processes)), details: { processes } };
@@ -126,30 +109,27 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager): 
 	});
 
 	pi.registerTool({
-		name: "process_logs",
-		label: "Process Logs",
+		name: "process_logs", label: "Process Logs", parameters: LogsParameters,
 		description: "Read a managed process's output: the tail, or with cursor only output newer than an earlier read. Optional regex filter.",
-		parameters: LogsParameters,
-		async execute(_toolCallId, params) {
+		async execute(_id, params) {
 			const read = await manager().logs(params.name, {
 				...(params.cursor !== undefined ? { cursor: params.cursor } : {}),
 				...(params.tail !== undefined ? { tail: params.tail } : {}),
 				...(params.filter ? { filter: params.filter } : {}),
 			});
-			const notes = [`nextCursor: ${read.nextCursor}`];
-			if (read.truncated) notes.push("Older output since the cursor was rotated away.");
-			if (read.more) notes.push("More output follows; read again with nextCursor.");
-			const body = read.lines.length > 0 ? read.lines.join("\n") : "(no output)";
-			return { content: text(`${body}\n\n${notes.join("\n")}`), details: read };
+			const notes = [
+				`nextCursor: ${read.nextCursor}`,
+				read.truncated ? "Older output since the cursor was rotated away." : "",
+				read.more ? "More output follows; read again with nextCursor." : "",
+			].filter(Boolean);
+			return { content: text(`${read.lines.join("\n") || "(no output)"}\n\n${notes.join("\n")}`), details: read };
 		},
 	});
 
 	pi.registerTool({
-		name: "process_stop",
-		label: "Process Stop",
+		name: "process_stop", label: "Process Stop", parameters: NameParameters,
 		description: "Stop a managed process: SIGTERM to its process group, then SIGKILL after a grace period.",
-		parameters: NameParameters,
-		async execute(_toolCallId, params) {
+		async execute(_id, params) {
 			const target = manager().get(params.name);
 			const result = await manager().stop(target.id);
 			if (result.outcome === "stuck") throw new Error(`${target.name} (${target.id}) survived SIGKILL; its process group is still alive.`);
@@ -159,24 +139,18 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager): 
 	});
 
 	pi.registerTool({
-		name: "process_restart",
-		label: "Process Restart",
+		name: "process_restart", label: "Process Restart", parameters: NameParameters,
 		description: "Stop a managed process and start it again with the same command, cwd, and options.",
-		parameters: NameParameters,
-		async execute(_toolCallId, params) {
-			const target = manager().get(params.name);
-			const process = reported(await manager().restart(target.id));
+		async execute(_id, params) {
+			const process = reported(await manager().restart(manager().get(params.name).id));
 			return { content: text(`Restarted ${process.name}.\n${describe(process)}\n${NOTIFIED}`), details: { process } };
 		},
 	});
 
 	pi.registerTool({
-		name: "process_wait",
-		label: "Process Wait",
-		description:
-			'Ask to be notified once a managed process is ready, has exited, or prints a line matching pattern ("match"). Returns immediately; the notification arrives as a message.',
-		parameters: WaitParameters,
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		name: "process_wait", label: "Process Wait", parameters: WaitParameters,
+		description: 'Ask to be notified once a managed process is ready, has exited, or prints a line matching pattern ("match"). Returns immediately; the notification arrives as a message.',
+		async execute(_id, params, _sig, _upd, ctx) {
 			if (params.until === "match" && !params.pattern) throw new Error('until "match" requires pattern.');
 			if (params.until !== "match" && params.pattern) throw new Error('pattern applies only to until "match".');
 			const target = manager().get(params.name);
@@ -185,7 +159,6 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager): 
 				...(params.pattern ? { pattern: params.pattern } : {}),
 				...(params.timeoutSeconds !== undefined ? { timeoutSeconds: params.timeoutSeconds } : {}),
 			});
-			// Registered before the next tick, when an already-met condition reports.
 			sharedState().waits.set(waitId, session(ctx));
 			return {
 				content: text(`Waiting for ${target.name} (${params.until}) as ${waitId}. You will be notified when it is done; end your turn if you have nothing else to do.`),

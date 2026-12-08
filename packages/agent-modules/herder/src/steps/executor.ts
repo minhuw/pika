@@ -1,82 +1,52 @@
-// The host side of agent(): identity, cache, adoption, and the step transaction (§6, §8).
 import { existsSync } from "node:fs";
 import { runChecks } from "../checks/runner.ts";
 import { INLINE_TEXT_LIMIT, LIMITS } from "../config.ts";
 import { stepKey, type Occurrences } from "../journal/keys.ts";
-import { integrationRef, stepRef, worktreePath } from "../run/paths.ts";
+import { stepRef, worktreePath } from "../run/paths.ts";
 import type { RunStore } from "../run/store.ts";
 import { AgentError, noFaults } from "../types.ts";
 import type {
-	AgentOptions, AgentRunner, AgentRunResult, CheckResult, CheckSpec, ErrorClass, FaultPoint, Faults, Limits, RoleDefinition,
-	StepCompletedEvent, StepResult, StepSessionInfo, Vcs,
+	AgentOptions, AgentRunner, AgentRunResult, CheckResult, CheckSpec, ErrorClass, FaultPoint, Faults, Limits,
+	RoleDefinition, StepCompletedEvent, StepResult, StepSessionInfo, Vcs,
 } from "../types.ts";
+import { combineSignals, errorMessage, requireIntegrationHead } from "../utils.ts";
 import { lookupStep, resolveIdentity, stepMessage, TRAILER_REPLY, type StepIdentity } from "./cache.ts";
 import { acquireReadOnlyWorktree, acquireWriteWorktree, resetOrRecreateWorktree } from "./worktrees.ts";
 
-/**
- * A live step for the activity board and the external-agent registry. A running attempt carries its live agent session
- * once the runner has one; `status` is set on "settled" when the step returned one.
- */
 export interface StepActivity {
 	key: string; label: string; phase?: string; task?: string; state: "running" | "settled";
-	/** Script phases are global; they need not describe every concurrent step. */
-	phaseIsGlobal?: boolean; stage?: string;
-	role?: string; prompt?: string; attempt?: number; startedAt?: number; session?: object; status?: StepResult["status"];
+	phaseIsGlobal?: boolean; stage?: string; role?: string; prompt?: string; attempt?: number;
+	startedAt?: number; session?: object; status?: StepResult["status"];
 }
-
 export interface StepDeps {
 	runId: string; store: RunStore; vcs: Vcs; runner: AgentRunner;
-	roles: ReadonlyMap<string, RoleDefinition>;
-	/** The approved goal's checks; gate ids resolve here. */
-	checks: readonly CheckSpec[];
-	limits?: Limits; faults?: Faults;
-	/** Per-run cap on live agent starts; the effective cap is also bounded by `limits.agentsPerRun`. */
-	maxAgents?: number;
-	signal?: AbortSignal;
+	roles: ReadonlyMap<string, RoleDefinition>; checks: readonly CheckSpec[];
+	limits?: Limits; faults?: Faults; maxAgents?: number; signal?: AbortSignal;
 	sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
-	/** Runs after each journaled settled event; default `store.renderProgress()`. */
-	onProgress?: () => void;
-	onActivity?: (activity: StepActivity) => void;
+	onProgress?: () => void; onActivity?: (activity: StepActivity) => void;
 }
-
-/** How a launch's calls were satisfied (§6 rule 5). */
 export interface LaunchStats { reused: number; changed: number; new: number }
-
-/** Supplied by the launch driver; direct tool calls pass none. */
 interface StepContext {
-	launch?: number;
-	occurrences?: Occurrences;
-	/** Default base (the launch's logical head); otherwise the real integration head. */
-	base?: () => string;
-	/** Default `phase` for steps that set none (the script's current `phase()`). */
-	phase?: () => string | undefined;
-	stats?: LaunchStats;
-	signal?: AbortSignal;
+	launch?: number; occurrences?: Occurrences; base?: () => string;
+	phase?: () => string | undefined; stats?: LaunchStats; signal?: AbortSignal;
 }
-
 interface StepExecutor { run(prompt: string, opts?: AgentOptions, ctx?: StepContext): Promise<StepResult> }
+interface Failure { errorClass: ErrorClass | "stopped"; message: string; transcriptRef?: string; session?: StepSessionInfo }
 
 const ADOPTED_TEXT = "Adopted from the step's commit after an interrupted run; the agent's reply was not recorded.";
 const READ_ONLY_WARNING = "The read-only step changed files; the changes were discarded.";
 const USAGE_LIMITED = "a usage limit was reached earlier in this launch; no new agents start";
 const ACTIVITY_INTERVAL_MS = 1_000;
 
-/** Wraps an exception thrown by `faults.hit`: a simulated crash propagates unchanged, never journaled or retried. */
 class Crash {
 	readonly error: unknown;
 	constructor(error: unknown) { this.error = error; }
 }
 
-interface Failure { errorClass: ErrorClass | "stopped"; message: string; transcriptRef?: string; session?: StepSessionInfo }
-
-/**
- * Journal fields naming an attempt's Pi session; none before the session exists or while its file is unwritten (Pi
- * writes it with the first message, so a prompt that fails earlier leaves none).
- */
-const sessionFields = (session: StepSessionInfo | undefined): { sessionId?: string; sessionFile?: string } => {
-	if (!session || (session.file !== undefined && !existsSync(session.file))) return {};
-	return { sessionId: session.id, ...(session.file !== undefined && { sessionFile: session.file }) };
-};
+const sessionFields = (session: StepSessionInfo | undefined): { sessionId?: string; sessionFile?: string } =>
+	!session || (session.file !== undefined && !existsSync(session.file))
+		? {}
+		: { sessionId: session.id, ...(session.file !== undefined && { sessionFile: session.file }) };
 
 const defaultSleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
 	if (signal?.aborted) return reject(signal.reason);
@@ -85,64 +55,61 @@ const defaultSleep = (ms: number, signal?: AbortSignal) => new Promise<void>((re
 	signal?.addEventListener("abort", onAbort, { once: true });
 });
 
+const stoppedResult = (key: string): StepResult => ({ status: "stopped", key, reused: false });
+const failedResult = (key: string, errorClass: ErrorClass, message: string): StepResult =>
+	({ status: "failed", key, error: { class: errorClass, message }, reused: false });
+
 export function createStepExecutor(deps: StepDeps): StepExecutor {
 	const { runId, store, vcs, runner } = deps;
-	const limits = deps.limits ?? LIMITS;
-	const faults = deps.faults ?? noFaults;
-	const sleep = deps.sleep ?? defaultSleep;
+	const limits = deps.limits ?? LIMITS, faults = deps.faults ?? noFaults, sleep = deps.sleep ?? defaultSleep;
 	const cap = Math.min(deps.maxAgents ?? Infinity, limits.agentsPerRun);
 	const inflight = new Map<string, { fingerprint: string; promise: Promise<StepResult> }>();
 	const launchIds = new WeakMap<Occurrences, Map<string, string>>();
 	const usageLimited = new Set<number>();
 
-	const hit = (point: FaultPoint, key: string) => {
-		try { faults.hit(point, key); } catch (error) { throw new Crash(error); }
-	};
-	// A broken progress view or activity sink must not turn a journaled outcome into a failure.
-	const progress = () => {
-		try { deps.onProgress ? deps.onProgress() : store.renderProgress(); } catch {}
-	};
-	const activity = (value: StepActivity) => {
-		try { deps.onActivity?.(value); } catch {}
-	};
-	const removeWorktree = (path: string) => {
-		try { vcs.removeWorktree(path); } catch {}
-	};
-	const integrationHead = () => {
-		const head = vcs.readRef(integrationRef(runId));
-		if (!head) throw new Error(`run ${runId} has no integration ref`);
-		return head;
-	};
+	const hit = (point: FaultPoint, key: string) => { try { faults.hit(point, key); } catch (error) { throw new Crash(error); } };
+	const progress = () => { try { deps.onProgress ? deps.onProgress() : store.renderProgress(); } catch {} };
+	const activity = (value: StepActivity) => { try { deps.onActivity?.(value); } catch {} };
+	const removeWorktree = (path: string) => { try { vcs.removeWorktree(path); } catch {} };
+	const storedText = (text: string) => text.length <= INLINE_TEXT_LIMIT ? { text } : { textRef: store.outputs.put(text) };
+
 	const runGates = async (gates: readonly CheckSpec[], path: string, commit: string, key: string, signal: AbortSignal, onCheck?: (id: string) => void) => {
 		const results = await runChecks(gates, { cwd: path, commit, outputs: store.outputs, signal, onCheck });
-		for (const result of results) {
-			const { id, exitCode, timedOut, durationMs, logRef, tail } = result;
+		for (const { id, exitCode, timedOut, durationMs, logRef, tail } of results) {
 			store.journal.append({ t: "check.completed", checkId: id, commit, exitCode, timedOut, durationMs, logRef, tail, purpose: "gate", key });
 		}
 		return results;
 	};
 
-	const storedText = (text: string) => text.length <= INLINE_TEXT_LIMIT ? { text } : { textRef: store.outputs.put(text) };
-	/** The reply stored with a step commit; undefined when the commit names none or it cannot be read. */
 	const readReply = (commit: string): AgentRunResult | undefined => {
 		try {
 			const ref = vcs.trailers(commit)[TRAILER_REPLY.toLowerCase()];
 			const reply = ref ? JSON.parse(store.outputs.read(ref)) as AgentRunResult : undefined;
 			return typeof reply?.text === "string" ? reply : undefined;
-		} catch {
-			return undefined;
-		}
+		} catch { return undefined; }
 	};
 
 	function fromCompletion(event: StepCompletedEvent, reused: boolean, text?: string): StepResult {
-		const result: StepResult = { status: event.status, key: event.key, reused };
 		const body = text ?? event.text ?? (event.textRef ? store.outputs.read(event.textRef) : undefined);
-		if (body !== undefined) result.text = body;
-		if (event.data !== undefined) result.data = event.data;
-		if (event.commit !== undefined) result.commit = event.commit;
-		if (event.checks !== undefined) result.checks = event.checks;
-		if (event.warning !== undefined) result.warning = event.warning;
-		return result;
+		return {
+			status: event.status, key: event.key, reused,
+			...(body !== undefined && { text: body }), ...(event.data !== undefined && { data: event.data }),
+			...(event.commit !== undefined && { commit: event.commit }), ...(event.checks !== undefined && { checks: event.checks }),
+			...(event.warning !== undefined && { warning: event.warning }),
+		};
+	}
+
+	function recordCompletion(input: {
+		key: string; fingerprint: string; status: StepCompletedEvent["status"]; text: string; reused: boolean;
+		data?: unknown; commit?: string; ref?: string; checks?: CheckResult[]; usage?: AgentRunResult["usage"];
+		warning?: string; transcriptRef?: string; session?: StepSessionInfo;
+	}): StepResult {
+		const { key, fingerprint, status, text, reused, data, commit, ref, checks, usage, warning, transcriptRef, session } = input;
+		const event = store.journal.append({
+			t: "step.completed", key, fingerprint, status, ...storedText(text), data, commit, ref, checks, usage, warning, transcriptRef, ...sessionFields(session),
+		});
+		progress();
+		return fromCompletion(event, reused, text);
 	}
 
 	async function adopt(key: string, identity: StepIdentity, commit: string, reply: AgentRunResult | undefined, signal: AbortSignal, opts: AgentOptions, ctx: StepContext): Promise<StepResult> {
@@ -154,35 +121,29 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 			let status: StepResult["status"] = "failed";
 			try {
 				checks = await runGates(identity.gates, lease.path, commit, key, signal, (id) => activity({ ...view, state: "running", stage: `gate ${id}` }));
-				status = checks.some((check) => !check.passed) ? "gate_failed" : "ok";
+				status = checks.some((c) => !c.passed) ? "gate_failed" : "ok";
 			} catch (error) {
-				if (signal.aborted) { status = "stopped"; return { status, key, reused: false }; }
+				if (signal.aborted) { status = "stopped"; return stoppedResult(key); }
 				throw error;
 			} finally {
 				activity({ ...view, state: "settled", status });
 				lease.release();
 			}
 		}
-		const status = checks?.some((check) => !check.passed) ? "gate_failed" : "ok";
-		const text = reply?.text ?? ADOPTED_TEXT;
-		const event = store.journal.append({
-			t: "step.completed", key, fingerprint: identity.fingerprint, status, ...storedText(text), data: reply?.data, commit,
-			ref: stepRef(runId, key), checks, usage: reply?.usage, transcriptRef: reply?.transcriptRef,
+		const status = checks?.some((c) => !c.passed) ? "gate_failed" : "ok";
+		return recordCompletion({
+			key, fingerprint: identity.fingerprint, status, text: reply?.text ?? ADOPTED_TEXT, reused: true,
+			data: reply?.data, commit, ref: stepRef(runId, key), checks, usage: reply?.usage, transcriptRef: reply?.transcriptRef,
 		});
-		progress();
-		return fromCompletion(event, true, text);
 	}
 
 	async function live(prompt: string, opts: AgentOptions, ctx: StepContext, identity: StepIdentity, key: string, occurrence: number, signal: AbortSignal): Promise<StepResult> {
 		const { fingerprint, role, write, base, gates } = identity;
-		const ref = stepRef(runId, key);
-		const useWriteSlot = write || gates.length > 0;
-		const label = opts.label ?? key;
-		const phase = opts.phase ?? ctx.phase?.();
-		const phaseIsGlobal = opts.phase === undefined && phase !== undefined;
+		const ref = stepRef(runId, key), useWriteSlot = write || gates.length > 0;
+		const label = opts.label ?? key, phase = opts.phase ?? ctx.phase?.(), phaseIsGlobal = opts.phase === undefined && phase !== undefined;
 		let stage: string | undefined;
 		let current: { attempt: number; startedAt: number; session?: object } | undefined;
-		/** Reports `attempt` as running, with its live session; `update` replaces the session, a new attempt starts without one. */
+
 		const running = (attempt: number, update?: { session: object | undefined }) => {
 			if (current?.attempt !== attempt) current = { attempt, startedAt: Date.now() };
 			if (update) current = { attempt, startedAt: current.startedAt, ...(update.session && { session: update.session }) };
@@ -193,76 +154,51 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 			store.journal.append({ t: "step.failed", key, fingerprint, attempt, errorClass: failure.errorClass, message: failure.message, final, transcriptRef: failure.transcriptRef, ...sessionFields(failure.session) });
 			progress();
 		};
-		/** `attempt` is the attempt that will not start; journaled only when an earlier attempt was. */
 		const stopped = (attempt: number): StepResult => {
 			if (attempt > 1) failed(attempt, { errorClass: "stopped", message: String(signal.reason ?? "stopped") }, true);
-			return { status: "stopped", key, reused: false };
+			return stoppedResult(key);
 		};
-		const classify = (error: unknown): Failure => {
-			if (signal.aborted) return { errorClass: "stopped", message: error instanceof Error ? error.message : String(signal.reason ?? "stopped") };
-			const message = error instanceof Error ? error.message : String(error);
-			if (!(error instanceof AgentError)) return { errorClass: "fatal", message };
-			return { errorClass: error.errorClass, message, transcriptRef: error.transcriptRef };
+		const failureOf = (error: unknown, session?: StepSessionInfo): Failure => {
+			if (signal.aborted) return { errorClass: "stopped", message: error instanceof Error ? error.message : String(signal.reason ?? "stopped"), session };
+			const message = errorMessage(error);
+			return error instanceof AgentError ? { errorClass: error.errorClass, message, transcriptRef: error.transcriptRef, session } : { errorClass: "fatal", message, session };
 		};
 
-		/** One attempt in a clean worktree at `base`; resolves to the step's result or the attempt's failure. */
 		async function attempt(number: number): Promise<StepResult | Failure> {
 			stage = undefined;
 			let session: StepSessionInfo | undefined;
-			const failure = (error: unknown): Failure => ({ ...classify(error), session });
 			const writeLease = useWriteSlot ? acquireWriteWorktree(vcs, runId, base) : undefined;
 			const lease = writeLease ?? acquireReadOnlyWorktree(vcs, runId, base);
 			const { path } = lease;
-			/** The agent's work is in the slot but in no step ref: keep the slot out of the pool instead of resetting it. */
 			const kept = (error: unknown, commit: string | null): Failure => {
-				const result = failure(error);
-				const where = `${path}${commit ? `, commit ${commit}` : ""}`;
+				const result = failureOf(error, session), where = `${path}${commit ? `, commit ${commit}` : ""}`;
 				try {
 					writeLease!.quarantine(`step ${key} attempt ${number}: ${result.message}${commit ? `\ncommit ${commit}` : ""}`);
 					return { ...result, message: `${result.message}; work kept at ${where} (slot quarantined)` };
 				} catch (quarantineError) {
-					const reason = quarantineError instanceof Error ? quarantineError.message : String(quarantineError);
-					return { ...result, message: `${result.message}; work left at ${where}, but the slot could not be quarantined (${reason}) and may be reset` };
+					return { ...result, message: `${result.message}; work left at ${where}, but the slot could not be quarantined (${errorMessage(quarantineError)}) and may be reset` };
 				}
 			};
 			try {
-				store.journal.append({
-					t: "step.started", key, id: identity.id, occurrence, fingerprint, attempt: number, role: role.name, write, base,
-					task: opts.task, launch: ctx.launch, label: opts.label, phase,
-				});
+				store.journal.append({ t: "step.started", key, id: identity.id, occurrence, fingerprint, attempt: number, role: role.name, write, base, task: opts.task, launch: ctx.launch, label: opts.label, phase });
 				running(number);
 				let last = 0;
-				const onEvent = () => {
-					const now = Date.now();
-					if (now - last < ACTIVITY_INTERVAL_MS) return;
-					last = now;
-					running(number);
-				};
-				let reply: AgentRunResult;
-				try {
-					reply = await runner.run({
-						role, prompt, cwd: path, schema: opts.schema, signal, onEvent, effort: opts.effort,
-						onLiveSession: (session) => running(number, { session }),
-						timeoutMs: opts.timeoutMs ?? limits.timeoutMs, stallMs: opts.stallMs ?? limits.stallMs,
-						step: { key, id: identity.id, task: opts.task, attempt: number, launch: ctx.launch },
-						onSession: (info) => { session = info; },
-					});
-				} catch (error) {
-					return failure(error);
-				}
+				const onEvent = () => { const now = Date.now(); if (now - last >= ACTIVITY_INTERVAL_MS) { last = now; running(number); } };
+				const reply = await runner.run({
+					role, prompt, cwd: path, schema: opts.schema, signal, onEvent, effort: opts.effort,
+					onLiveSession: (s) => running(number, { session: s }),
+					timeoutMs: opts.timeoutMs ?? limits.timeoutMs, stallMs: opts.stallMs ?? limits.stallMs,
+					step: { key, id: identity.id, task: opts.task, attempt: number, launch: ctx.launch },
+					onSession: (info) => { session = info; },
+				});
 				hit("after-agent", key);
-				let commit: string | null = null;
-				let warning: string | undefined;
+				let commit: string | null = null, warning: string | undefined;
 				if (write) {
 					const { text, data, usage, transcriptRef } = reply;
 					try {
 						const replyRef = store.outputs.put(JSON.stringify({ text, data, usage, transcriptRef }));
 						commit = vcs.snapshot(path, stepMessage(key, fingerprint, replyRef), base);
-						if (commit) {
-							hit("after-commit", key);
-							vcs.updateRef(ref, commit, null);
-							hit("after-ref", key);
-						}
+						if (commit) { hit("after-commit", key); vcs.updateRef(ref, commit, null); hit("after-ref", key); }
 					} catch (error) {
 						if (error instanceof Crash) throw error;
 						return kept(error, commit);
@@ -271,26 +207,18 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 					warning = READ_ONLY_WARNING;
 					if (gates.length > 0) resetOrRecreateWorktree(vcs, path, base);
 				}
-				let checks: CheckResult[] | undefined;
-				if (gates.length > 0) {
-					try {
-						checks = await runGates(gates, path, commit ?? base, key, signal, (id) => { stage = `gate ${id}`; running(number); });
-					} catch (error) {
-						if (error instanceof Crash) throw error;
-						return failure(error);
-					}
-				}
-				const status = checks?.some((check) => !check.passed) ? "gate_failed" : write && !commit ? "no_changes" : "ok";
-				const event = store.journal.append({
-					t: "step.completed", key, fingerprint, status, ...storedText(reply.text), data: reply.data, commit: commit ?? undefined,
-					ref: commit ? ref : undefined, checks, usage: reply.usage, warning, transcriptRef: reply.transcriptRef, ...sessionFields(session),
+				const checks = gates.length > 0 ? await runGates(gates, path, commit ?? base, key, signal, (id) => { stage = `gate ${id}`; running(number); }) : undefined;
+				const status = checks?.some((c) => !c.passed) ? "gate_failed" : write && !commit ? "no_changes" : "ok";
+				const result = recordCompletion({
+					key, fingerprint, status, text: reply.text, reused: false, data: reply.data,
+					commit: commit ?? undefined, ref: commit ? ref : undefined, checks, usage: reply.usage,
+					warning, transcriptRef: reply.transcriptRef, session,
 				});
-				progress();
 				hit("after-journal", key);
-				return fromCompletion(event, false, reply.text);
+				return result;
 			} catch (error) {
 				if (error instanceof Crash) throw error;
-				return failure(error);
+				return failureOf(error, session);
 			} finally {
 				lease.release();
 			}
@@ -302,23 +230,19 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 			if (signal.aborted) return stopped(number);
 			if (number === 1 && store.state().liveAgentStarts >= cap) throw new Error(`agent cap reached: this run has started ${cap} agents`);
 			if (number > 1 && ctx.launch !== undefined && usageLimited.has(ctx.launch)) {
-				const failure = { errorClass: "usage_limit", message: USAGE_LIMITED } as const;
-				failed(number, failure, true);
-				return { status: "failed", key, error: { class: failure.errorClass, message: failure.message }, reused: false };
+				failed(number, { errorClass: "usage_limit", message: USAGE_LIMITED }, true);
+				return failedResult(key, "usage_limit", USAGE_LIMITED);
 			}
 			const outcome = await attempt(number);
 			if (!("errorClass" in outcome)) return outcome;
-			if (outcome.errorClass === "stopped") {
-				failed(number, outcome, true);
-				return { status: "stopped", key, reused: false };
-			}
+			if (outcome.errorClass === "stopped") { failed(number, outcome, true); return stoppedResult(key); }
 			const backoff = outcome.errorClass === "transient" || outcome.errorClass === "rate_limit" ? limits.retryBackoffMs[retries] : undefined;
 			const restart = outcome.errorClass === "stall" && restarts < limits.stallRestarts;
 			const final = backoff === undefined && !restart;
 			failed(number, outcome, final);
 			if (final) {
 				if (outcome.errorClass === "usage_limit" && ctx.launch !== undefined) usageLimited.add(ctx.launch);
-				return { status: "failed", key, error: { class: outcome.errorClass, message: outcome.message }, reused: false };
+				return failedResult(key, outcome.errorClass, outcome.message);
 			}
 			if (backoff !== undefined) {
 				retries++;
@@ -328,31 +252,23 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 	}
 
 	async function execute(prompt: string, opts: AgentOptions, ctx: StepContext, identity: StepIdentity, key: string, occurrence: number): Promise<StepResult> {
-		const signals = [deps.signal, ctx.signal].filter((signal) => signal !== undefined);
-		const signal = signals.length > 0 ? AbortSignal.any(signals) : new AbortController().signal;
+		const signal = combineSignals(deps.signal, ctx.signal) ?? new AbortController().signal;
 		const ref = stepRef(runId, key);
 		const found = lookupStep(store.state(), vcs, ref, key, identity, opts.fresh === true);
 		const stats = ctx.stats;
-		// A process that died after journaling (or committing) never ran the attempt's cleanup; drop its slot now.
 		if (found.kind === "hit" || found.kind === "adopt") {
 			const path = worktreePath(vcs.commonDir(), runId, `step-${key}`);
 			if (existsSync(path)) removeWorktree(path);
 		}
-		if (found.kind === "hit") {
-			if (stats) stats.reused++;
-			return fromCompletion(found.completion, true);
-		}
+		if (found.kind === "hit") { if (stats) stats.reused++; return fromCompletion(found.completion, true); }
 		const reply = found.kind === "adopt" ? readReply(found.commit) : undefined;
-		// Without its reply, a schema step's adopted result would lack `data` and stay cached that way; rerun it instead.
 		if (found.kind === "adopt" && (reply || opts.schema === undefined)) {
 			if (stats) stats.reused++;
 			return adopt(key, identity, found.commit, reply, signal, opts, ctx);
 		}
 		if (stats) found.changed ? stats.changed++ : stats.new++;
-		if (ctx.launch !== undefined && usageLimited.has(ctx.launch)) {
-			return { status: "failed", key, error: { class: "usage_limit", message: USAGE_LIMITED }, reused: false };
-		}
-		if (signal.aborted) return { status: "stopped", key, reused: false };
+		if (ctx.launch !== undefined && usageLimited.has(ctx.launch)) return failedResult(key, "usage_limit", USAGE_LIMITED);
+		if (signal.aborted) return stoppedResult(key);
 		if (found.kind === "adopt" || found.staleRef) vcs.deleteRefs(ref);
 		let status: StepResult["status"] | undefined;
 		try {
@@ -360,7 +276,6 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 			status = result.status;
 			return result;
 		} finally {
-			// A step that threw without being stopped failed.
 			status ??= signal.aborted ? "stopped" : "failed";
 			activity({ key, label: opts.label ?? key, phase: opts.phase ?? ctx.phase?.(), task: opts.task, state: "settled", role: identity.role.name, status });
 		}
@@ -368,7 +283,7 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 
 	return {
 		async run(prompt, opts = {}, ctx = {}) {
-			const base = opts.base !== undefined ? vcs.resolve(opts.base) : ctx.base?.() ?? integrationHead();
+			const base = opts.base !== undefined ? vcs.resolve(opts.base) : ctx.base?.() ?? requireIntegrationHead(vcs, runId);
 			const identity = resolveIdentity(prompt, opts, deps.roles, deps.checks, base);
 			if (ctx.occurrences) {
 				let ids = launchIds.get(ctx.occurrences);
@@ -388,9 +303,9 @@ export function createStepExecutor(deps: StepDeps): StepExecutor {
 				if (ctx.stats) ctx.stats.reused++;
 				return running.promise;
 			}
-			const promise = execute(prompt, opts, ctx, identity, key, occurrence).catch((error: unknown) => {
-				throw error instanceof Crash ? error.error : error;
-			}).finally(() => inflight.delete(key));
+			const promise = execute(prompt, opts, ctx, identity, key, occurrence)
+				.catch((error: unknown) => { throw error instanceof Crash ? error.error : error; })
+				.finally(() => inflight.delete(key));
 			inflight.set(key, { fingerprint: identity.fingerprint, promise });
 			return promise;
 		},

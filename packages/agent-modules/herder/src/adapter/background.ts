@@ -1,17 +1,13 @@
 import { join } from "node:path";
 import { FOLLOWUP_RESULT_LIMIT } from "../config.ts";
+import { errorMessage, raceTimeout } from "../utils.ts";
 import type { LaunchHandle, LaunchOutcome } from "./runtime.ts";
 
 function serialize(value: unknown): string {
 	if (typeof value === "string") return value;
-	try {
-		return JSON.stringify(value, null, 2) ?? String(value);
-	} catch {
-		return String(value);
-	}
+	try { return JSON.stringify(value, null, 2) ?? String(value); } catch { return String(value); }
 }
 
-/** The single message the main session receives when a background launch settles. */
 export function followUpText(outcome: LaunchOutcome, run: { runId: string; dir: string }): string {
 	const lines = [
 		`Herder launch ${outcome.launch} of run ${run.runId} ${outcome.status}.`,
@@ -32,12 +28,8 @@ export function followUpText(outcome: LaunchOutcome, run: { runId: string; dir: 
 }
 
 const failure = (launch: number, error: unknown): LaunchOutcome =>
-	({ launch, status: "failed", error: error instanceof Error ? error.message : String(error), reused: 0, changed: 0, new: 0 });
+	({ launch, status: "failed", error: errorMessage(error), reused: 0, changed: 0, new: 0 });
 
-/**
- * A running launch. `onSettled` runs once with `silenced` true when its outcome was already reported elsewhere
- * (a stop that waited for it) or nobody should be told (abort, shutdown).
- */
 export class BackgroundLaunch {
 	readonly launch: number;
 	readonly settled: Promise<LaunchOutcome>;
@@ -59,30 +51,17 @@ export class BackgroundLaunch {
 
 	get outcome(): LaunchOutcome | undefined { return this.#outcome; }
 
-	/** Stops the launch and waits up to `waitMs` for it to settle; the outcome is then the caller's to report. */
 	async stop(reason: string, waitMs: number, silence: "always" | "if-settled"): Promise<LaunchOutcome | undefined> {
 		this.#silenced = true;
 		this.#onStop?.();
 		try { this.#handle.stop(reason); } catch {}
 		await this.wait(waitMs);
-		// Read the field, not wait()'s value: the outcome may land between the timeout and this line, already silenced.
 		if (this.#outcome) return this.#outcome;
 		if (silence === "if-settled") this.#silenced = false;
 		return undefined;
 	}
 
 	async wait(ms: number): Promise<LaunchOutcome | undefined> {
-		if (this.#outcome) return this.#outcome;
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const timeout = new Promise<undefined>((resolve) => {
-			const handle = setTimeout(resolve, ms, undefined);
-			handle.unref?.();
-			timer = handle;
-		});
-		try {
-			return await Promise.race([this.settled, timeout]);
-		} finally {
-			clearTimeout(timer);
-		}
+		return this.#outcome ?? raceTimeout(this.settled, ms, undefined);
 	}
 }

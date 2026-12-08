@@ -1,16 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { open, rename, rm, type FileHandle } from "node:fs/promises";
+import { type FileHandle, open, rename, rm } from "node:fs/promises";
 
-/**
- * Replaces `file` atomically via a unique `.tmp` sibling and rename.
- * When `mode` is set, the temp file is created and chmodded to that mode before renaming so umask
- * cannot change the final permissions. When `sync` is true, the file is fsynced before renaming.
- */
-export async function writeFileAtomic(
-	file: string,
-	data: string,
-	options?: { mode?: number; sync?: boolean },
-): Promise<void> {
+/** Replaces `file` atomically via a unique `.tmp` sibling, optional chmod (bypassing umask), and optional fsync. */
+export async function writeFileAtomic(file: string, data: string, options?: { mode?: number; sync?: boolean }): Promise<void> {
 	const mode = options?.mode;
 	const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
 	let handle: FileHandle | undefined;

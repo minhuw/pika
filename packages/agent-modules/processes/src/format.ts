@@ -1,45 +1,26 @@
 import { isLiveStatus, type ProcessInfo } from "./types.ts";
 
-/** Notifications and tool results quote at most this many trailing log lines. */
 export const TAIL_LINES = 20;
 const MAX_LINE_CHARS = 300;
 
-/** "850ms", "2.1s", "34s", "5m 03s", "2h 07m". */
 export function duration(ms: number): string {
 	if (ms < 1000) return `${Math.max(0, Math.round(ms))}ms`;
-	const seconds = ms / 1000;
-	if (seconds < 10) return `${Math.round(seconds * 10) / 10}s`;
-	if (seconds < 60) return `${Math.round(seconds)}s`;
-	const minutes = Math.floor(seconds / 60);
-	if (minutes < 60) return `${minutes}m ${String(Math.floor(seconds % 60)).padStart(2, "0")}s`;
-	return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+	const sec = ms / 1000;
+	if (sec < 10) return `${Math.round(sec * 10) / 10}s`;
+	if (sec < 60) return `${Math.round(sec)}s`;
+	const min = Math.floor(sec / 60);
+	if (min < 60) return `${min}m ${String(Math.floor(sec % 60)).padStart(2, "0")}s`;
+	return `${Math.floor(min / 60)}h ${String(min % 60).padStart(2, "0")}m`;
 }
 
-export function isLive(process: ProcessInfo): boolean {
-	return isLiveStatus(process.status);
-}
+export const isLive = (process: ProcessInfo): boolean => isLiveStatus(process.status);
+export const uptime = (process: ProcessInfo, now = Date.now()): string => duration((process.endedAt ?? now) - process.startedAt);
+export const exitDescription = (p: ProcessInfo): string => (p.signal ? `signal ${p.signal}` : p.exitCode !== undefined && p.exitCode !== null ? `code ${p.exitCode}` : "");
+export const tail = (lines: string[]): string[] => lines.slice(-TAIL_LINES).map((line) => (line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS)}…` : line));
 
-/** Run time so far, or until it ended. */
-export function uptime(process: ProcessInfo, now = Date.now()): string {
-	return duration((process.endedAt ?? now) - process.startedAt);
-}
-
-/** "code 1", "signal SIGTERM", or "" when it has not ended. */
-export function exitDescription(process: ProcessInfo): string {
-	if (process.signal) return `signal ${process.signal}`;
-	if (process.exitCode !== undefined && process.exitCode !== null) return `code ${process.exitCode}`;
-	return "";
-}
-
-/** The last `TAIL_LINES` lines, each cut to a readable length. */
-export function tail(lines: string[]): string[] {
-	return lines.slice(-TAIL_LINES).map((line) => (line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS)}…` : line));
-}
-
-/** Rows of cells as left-aligned, two-space-separated columns. */
 export function table(rows: string[][]): string {
-	const widths = rows[0]!.map((_, column) => Math.max(...rows.map((row) => row[column]!.length)));
-	return rows.map((row) => row.map((cell, column) => cell.padEnd(widths[column]!)).join("  ").trimEnd()).join("\n");
+	const widths = rows[0]!.map((_, col) => Math.max(...rows.map((row) => row[col]!.length)));
+	return rows.map((row) => row.map((cell, col) => cell.padEnd(widths[col]!)).join("  ").trimEnd()).join("\n");
 }
 
 export function processTable(processes: ProcessInfo[], now = Date.now()): string {
@@ -50,7 +31,4 @@ export function processTable(processes: ProcessInfo[], now = Date.now()): string
 	]);
 }
 
-/** The last lines of `lines` as an indented block, or "" when there are none. */
-export function quoteTail(lines: string[]): string {
-	return tail(lines).map((line) => `  ${line}`).join("\n");
-}
+export const quoteTail = (lines: string[]): string => tail(lines).map((line) => `  ${line}`).join("\n");

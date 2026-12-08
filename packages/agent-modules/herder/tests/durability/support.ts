@@ -1,4 +1,4 @@
-// The crash rig shared by the suite and its child process; it must not import Vitest.
+// Vitest-free crash rig shared by durability tests and child.ts.
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { LIMITS } from "../../src/config.ts";
@@ -11,7 +11,6 @@ import { openVcs } from "../../src/vcs/git.ts";
 import { FakeRunner, fakeRole, type FakeRule } from "../support/fake-runner.ts";
 
 export const RUN_ID = "20260101-000000-cafe";
-/** The child's exit status when it reached the planned fault. */
 export const CRASH_EXIT = 86;
 export const TASKS = ["T1", "T2"] as const;
 export type Task = (typeof TASKS)[number];
@@ -29,33 +28,24 @@ export const ARGS = {
 		{ id: "T2", prompt: "Implement T2.", owns: ["b/**"], gate: "b-present", message: "feat(T2): implement" },
 	],
 };
-export const MESSAGES = ARGS.tasks.map((task) => task.message);
+export const MESSAGES = ARGS.tasks.map((t) => t.message);
 export const stepKey = (task: Task) => keyOf(`impl-${task}`, 0);
 export const SCRIPT = readFileSync(fileURLToPath(new URL("../../templates/disjoint.js", import.meta.url)), "utf8");
 const ROLES = new Map([["worker", fakeRole("worker")]]);
 const LIMITS_FAST: Limits = { ...LIMITS, concurrentAgents: 4, retryBackoffMs: [0, 0, 0] };
 
-/** Where to crash: a step point names the step key it crashes in, an integration point the nth integration (1-based). */
 export type Fault = { point: (typeof STEP_POINTS)[number]; task: Task } | { point: (typeof INTEGRATION_POINTS)[number]; nth: 1 | 2 };
 export const describeFault = (fault: Fault) => `${fault.point} in ${"task" in fault ? stepKey(fault.task) : `integration ${fault.nth}`}`;
 
 export class FaultError extends Error {
-	constructor(point: FaultPoint, key: string) {
-		super(`injected crash at ${point} (${key})`);
-		this.name = "FaultError";
-	}
+	constructor(point: FaultPoint, key: string) { super(`injected crash at ${point} (${key})`); this.name = "FaultError"; }
 }
 
-/** The task an agent call belongs to. */
 export const taskOf = (prompt: string) => /^Implement (T\d)\./.exec(prompt)?.[1] ?? "?";
 
-/**
- * Faults that call `crash` at the planned hit, and a runner whose T2 agent waits until T1's step is journaled. The wait
- * makes a crash deterministic: T1 always completes before T2 can, and a crash in T1 always leaves T2 unfinished.
- */
 export function rig(fault: Fault | undefined, crash: (point: FaultPoint, key: string) => void): { faults: Faults; runner: FakeRunner } {
 	let release!: () => void;
-	const t1Done = new Promise<void>((resolve) => { release = resolve; });
+	const t1Done = new Promise<void>((r) => { release = r; });
 	const counts = new Map<FaultPoint, number>();
 	const faults: Faults = {
 		hit(point, key) {
@@ -73,11 +63,8 @@ export const rules = (t2After?: Promise<unknown>): FakeRule[] => [
 	{ match: "Implement T2.", files: { "b/T2.txt": "T2\n" }, ...(t2After ? { waitFor: t2After } : {}) },
 ];
 
-/** Launches the disjoint script over the run in `dir` with fresh Vcs, store, executor, and integrator, as a new process would. */
 export function launch(dir: string, runner: FakeRunner, faults: Faults, resume?: number): Promise<LaunchOutcome> {
-	const vcs = openVcs(dir);
-	const store = openRun(vcs.commonDir(), RUN_ID);
+	const vcs = openVcs(dir), store = openRun(vcs.commonDir(), RUN_ID);
 	const integrator = createIntegrator({ runId: RUN_ID, store, vcs, checks: CHECKS, faults });
-	const deps = { runId: RUN_ID, store, vcs, runner, roles: ROLES, checks: CHECKS, limits: LIMITS_FAST, faults, sleep: async () => {}, integrator };
-	return launchScript(deps, { source: SCRIPT, args: ARGS, resume }).done;
+	return launchScript({ runId: RUN_ID, store, vcs, runner, roles: ROLES, checks: CHECKS, limits: LIMITS_FAST, faults, sleep: async () => {}, integrator }, { source: SCRIPT, args: ARGS, resume }).done;
 }

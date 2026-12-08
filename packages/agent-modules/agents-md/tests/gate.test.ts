@@ -362,57 +362,39 @@ describe("reviewToolCall", () => {
 		}
 	});
 
-	it.each([
-		"agents.md",
-		"Agents.Md",
-		"Claude.MD",
-		"claude.md",
-		"agents.override.md",
-		"Agents.Override.MD",
-	])("gates mixed-case %s for both write and edit in interactive review and while away", async (name) => {
-		const dir = join("extensions", `case-${name.replaceAll(".", "-")}`);
-		const rel = join(dir, name);
-		mkdirSync(join(repo, dir), { recursive: true });
+	it.each(["agents.md", "Agents.Md", "Claude.MD", "claude.md", "agents.override.md", "Agents.Override.MD"])(
+		"gates mixed-case %s for both write and edit in interactive review and while away",
+		async (name) => {
+			const dir = join("extensions", `case-${name.replaceAll(".", "-")}`);
+			const rel = join(dir, name);
+			mkdirSync(join(repo, dir), { recursive: true });
 
-		// Interactive write creating the mixed-case context file: rejected, then approved.
-		const rejectWrite = context({ answer: CHOICES.reject });
-		expect(await reviewToolCall("write", { path: rel, content: "- Rule 1.\n" }, rejectWrite.ctx)).toEqual({
-			block: true,
-			reason: reasons.rejected(rel),
-		});
-		expect(rejectWrite.ui.select).toHaveBeenCalledTimes(1);
+			for (const [answer, expected] of [
+				[CHOICES.reject, { block: true, reason: reasons.rejected(rel) }],
+				[CHOICES.apply, undefined],
+			] as const) {
+				const w = context({ answer });
+				expect(await reviewToolCall("write", { path: rel, content: "- Rule 1.\n" }, w.ctx)).toEqual(expected);
+				expect(w.ui.select).toHaveBeenCalledTimes(1);
+			}
 
-		const applyWrite = context({ answer: CHOICES.apply });
-		expect(await reviewToolCall("write", { path: rel, content: "- Rule 1.\n" }, applyWrite.ctx)).toBeUndefined();
-		expect(applyWrite.ui.select).toHaveBeenCalledTimes(1);
+			writeFileSync(join(repo, rel), "- Rule 1.\n");
+			for (const [answer, expected] of [
+				[CHOICES.reject, { block: true, reason: reasons.rejected(rel) }],
+				[CHOICES.apply, undefined],
+			] as const) {
+				const e = context({ answer });
+				expect(await reviewToolCall("edit", edit("- Rule 1.", "- Rule 2.", rel), e.ctx)).toEqual(expected);
+				expect(e.ui.select).toHaveBeenCalledTimes(1);
+			}
 
-		// Create the mixed-case file on disk and test interactive edit: rejected, then approved.
-		writeFileSync(join(repo, rel), "- Rule 1.\n");
-
-		const rejectEdit = context({ answer: CHOICES.reject });
-		expect(await reviewToolCall("edit", edit("- Rule 1.", "- Rule 2.", rel), rejectEdit.ctx)).toEqual({
-			block: true,
-			reason: reasons.rejected(rel),
-		});
-		expect(rejectEdit.ui.select).toHaveBeenCalledTimes(1);
-
-		const applyEdit = context({ answer: CHOICES.apply });
-		expect(await reviewToolCall("edit", edit("- Rule 1.", "- Rule 2.", rel), applyEdit.ctx)).toBeUndefined();
-		expect(applyEdit.ui.select).toHaveBeenCalledTimes(1);
-
-		// Standing approval / away mode blocks both write and edit without prompting.
-		(globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY] = { grants: new Map([["s", { id: "s" }]]) };
-		const away = context({ answer: CHOICES.apply });
-		expect(await reviewToolCall("write", { path: rel, content: "- Away write.\n" }, away.ctx)).toEqual({
-			block: true,
-			reason: reasons.away(rel),
-		});
-		expect(await reviewToolCall("edit", edit("- Rule 1.", "- Away edit.", rel), away.ctx)).toEqual({
-			block: true,
-			reason: reasons.away(rel),
-		});
-		expect(away.ui.select).not.toHaveBeenCalled();
-	});
+			(globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY] = { grants: new Map([["s", { id: "s" }]]) };
+			const away = context({ answer: CHOICES.apply });
+			expect(await reviewToolCall("write", { path: rel, content: "- Away write.\n" }, away.ctx)).toEqual({ block: true, reason: reasons.away(rel) });
+			expect(await reviewToolCall("edit", edit("- Rule 1.", "- Away edit.", rel), away.ctx)).toEqual({ block: true, reason: reasons.away(rel) });
+			expect(away.ui.select).not.toHaveBeenCalled();
+		},
+	);
 
 	it("gates mixed-case symlinks in both interactive review and away mode", async () => {
 		const byName = join(repo, "extensions", "case-link-name");
@@ -423,57 +405,42 @@ describe("reviewToolCall", () => {
 		writeFileSync(join(byTarget, "agents.md"), "- Target.\n");
 		symlinkSync("agents.md", join(byTarget, "NOTES.md"));
 
+		const checkBoth = async (ctx: ExtensionContext, reasonFn: (p: string) => string) => {
+			expect(await reviewToolCall("write", { path: "extensions/case-link-name/Agents.Md", content: "x\n" }, ctx)).toEqual({
+				block: true,
+				reason: reasonFn(join("docs", "guide.md")),
+			});
+			expect(await reviewToolCall("edit", edit("- Target.", "- Changed.", "extensions/case-link-target/NOTES.md"), ctx)).toEqual({
+				block: true,
+				reason: reasonFn(join("extensions", "case-link-target", "agents.md")),
+			});
+		};
+
 		const interactive = context({ answer: CHOICES.reject });
-		expect(await reviewToolCall("write", { path: "extensions/case-link-name/Agents.Md", content: "x\n" }, interactive.ctx)).toEqual({
-			block: true,
-			reason: reasons.rejected(join("docs", "guide.md")),
-		});
-		expect(await reviewToolCall("edit", edit("- Target.", "- Changed.", "extensions/case-link-target/NOTES.md"), interactive.ctx)).toEqual({
-			block: true,
-			reason: reasons.rejected(join("extensions", "case-link-target", "agents.md")),
-		});
+		await checkBoth(interactive.ctx, reasons.rejected);
 		expect(interactive.ui.select).toHaveBeenCalledTimes(2);
 
 		(globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY] = { grants: new Map([["s", { id: "s" }]]) };
 		const away = context({ answer: CHOICES.apply });
-		expect(await reviewToolCall("write", { path: "extensions/case-link-name/Agents.Md", content: "x\n" }, away.ctx)).toEqual({
-			block: true,
-			reason: reasons.away(join("docs", "guide.md")),
-		});
-		expect(await reviewToolCall("edit", edit("- Target.", "- Changed.", "extensions/case-link-target/NOTES.md"), away.ctx)).toEqual({
-			block: true,
-			reason: reasons.away(join("extensions", "case-link-target", "agents.md")),
-		});
+		await checkBoth(away.ctx, reasons.away);
 		expect(away.ui.select).not.toHaveBeenCalled();
 	});
 
 	it("leaves non-context lookalike files unaffected in interactive review and while away", async () => {
 		const dir = join("extensions", "non-context");
 		mkdirSync(join(repo, dir, "agents.md"), { recursive: true });
-		const paths = [
-			join(dir, "my-agents.md"),
-			join(dir, "agents.md.bak"),
-			join(dir, "claude.mdx"),
-			join(dir, "AGENTS.override.txt"),
-			join(dir, "README.md"),
-			join(dir, "agents.md", "notes.txt"),
-		];
+		const paths = ["my-agents.md", "agents.md.bak", "claude.mdx", "AGENTS.override.txt", "README.md", join("agents.md", "notes.txt")].map((p) => join(dir, p));
 		for (const rel of paths) writeFileSync(join(repo, rel), "before\n");
 
-		const interactive = context({ answer: CHOICES.reject });
-		for (const rel of paths) {
-			expect(await reviewToolCall("write", { path: rel, content: "after\n" }, interactive.ctx), `write ${rel}`).toBeUndefined();
-			expect(await reviewToolCall("edit", edit("before", "after", rel), interactive.ctx), `edit ${rel}`).toBeUndefined();
+		for (const awayMode of [false, true]) {
+			if (awayMode) (globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY] = { grants: new Map([["s", { id: "s" }]]) };
+			const c = context({ answer: CHOICES.reject });
+			for (const rel of paths) {
+				expect(await reviewToolCall("write", { path: rel, content: "after\n" }, c.ctx), `write ${rel}`).toBeUndefined();
+				expect(await reviewToolCall("edit", edit("before", "after", rel), c.ctx), `edit ${rel}`).toBeUndefined();
+			}
+			expect(c.ui.select).not.toHaveBeenCalled();
 		}
-		expect(interactive.ui.select).not.toHaveBeenCalled();
-
-		(globalThis as Record<symbol, unknown>)[STANDING_APPROVAL_KEY] = { grants: new Map([["s", { id: "s" }]]) };
-		const away = context({ answer: CHOICES.reject });
-		for (const rel of paths) {
-			expect(await reviewToolCall("write", { path: rel, content: "after\n" }, away.ctx), `away write ${rel}`).toBeUndefined();
-			expect(await reviewToolCall("edit", edit("before", "after", rel), away.ctx), `away edit ${rel}`).toBeUndefined();
-		}
-		expect(away.ui.select).not.toHaveBeenCalled();
 	});
 });
 

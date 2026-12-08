@@ -1,11 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { Type } from "typebox";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
-import {
-	notifyActiveDescendantsChanged,
-	registerActiveDescendantsContributor,
-	registerCouncilHostStop,
-} from "../runtime-registry.ts";
+import { Type } from "typebox";
+import { notifyActiveDescendantsChanged, registerActiveDescendantsContributor, registerCouncilHostStop } from "../runtime-registry.ts";
 
 const COUNCIL_MEMBER_IDS = ["caspar", "melchior", "balthasar"] as const;
 export type CouncilMemberId = (typeof COUNCIL_MEMBER_IDS)[number];
@@ -19,20 +15,13 @@ interface CouncilMemberSpec {
 	label: string;
 }
 
-function defineCouncilMember(
-	id: CouncilMemberId,
-	displayName: string,
-	model: string,
-	thinking: "high" | "xhigh",
-): CouncilMemberSpec {
-	return {
-		id,
-		agentType: `council-${id}`,
-		model,
-		thinking,
-		label: `${displayName} (${model})`,
-	};
-}
+const defineCouncilMember = (id: CouncilMemberId, displayName: string, model: string, thinking: "high" | "xhigh"): CouncilMemberSpec => ({
+	id,
+	agentType: `council-${id}`,
+	model,
+	thinking,
+	label: `${displayName} (${model})`,
+});
 
 export const COUNCIL_MEMBERS: Record<CouncilMemberId, CouncilMemberSpec> = {
 	caspar: defineCouncilMember("caspar", "Caspar", "magpie/gemini-4-carbon", "high"),
@@ -43,44 +32,19 @@ export const COUNCIL_MEMBERS: Record<CouncilMemberId, CouncilMemberSpec> = {
 const COUNCIL_AGENT_TYPES = new Set<string>(Object.values(COUNCIL_MEMBERS).map((m) => m.agentType));
 
 type PeerLabel = "Peer A" | "Peer B";
-
-interface CouncilPeerMapping {
-	label: PeerLabel;
-	member: CouncilMemberId;
-	model: string;
-}
-
-interface CouncilRound1Entry {
+interface CouncilPeerMapping { label: PeerLabel; member: CouncilMemberId; model: string }
+interface CouncilRoundEntryBase {
 	member: CouncilMemberId;
 	agentType: string;
 	model: string;
 	label: string;
 	agentId: string;
-	proposal: string;
 	durationMs?: number;
 	toolUses?: number;
 }
-
-interface CouncilRound2Entry {
-	member: CouncilMemberId;
-	agentType: string;
-	model: string;
-	label: string;
-	agentId: string;
-	peers: CouncilPeerMapping[];
-	response: string;
-	durationMs?: number;
-	toolUses?: number;
-}
-
-interface CouncilMemberFailure {
-	member: CouncilMemberId;
-	agentType: string;
-	model: string;
-	round: 1 | 2;
-	error: string;
-}
-
+interface CouncilRound1Entry extends CouncilRoundEntryBase { proposal: string }
+interface CouncilRound2Entry extends CouncilRoundEntryBase { peers: CouncilPeerMapping[]; response: string }
+interface CouncilMemberFailure { member: CouncilMemberId; agentType: string; model: string; round: 1 | 2; error: string }
 interface CouncilReportInput {
 	councilId?: string;
 	topic: string;
@@ -93,19 +57,13 @@ interface CouncilReportInput {
 }
 
 const CouncilParameters = Type.Object({
-	topic: Type.String({
-		minLength: 1,
-		description: "The architectural, design, or difficult technical question for the council to deliberate.",
-	}),
+	topic: Type.String({ minLength: 1, description: "The architectural, design, or difficult technical question for the council to deliberate." }),
 	paths: Type.Optional(
-		Type.Array(Type.String({ minLength: 1 }), {
-			description: "Optional repository file or directory paths for council members to inspect first.",
-		}),
+		Type.Array(Type.String({ minLength: 1 }), { description: "Optional repository file or directory paths for council members to inspect first." }),
 	),
 	rounds: Type.Optional(
 		Type.Union([Type.Literal(1), Type.Literal(2)], {
-			description:
-				"Deliberation depth: 1 (independent proposals only) or 2 (independent proposals + anonymized peer cross-examination). Defaults to 2.",
+			description: "Deliberation depth: 1 (independent proposals only) or 2 (independent proposals + anonymized peer cross-examination). Defaults to 2.",
 		}),
 	),
 	members: Type.Optional(
@@ -123,14 +81,33 @@ export interface CouncilModelRegistry {
 	hasConfiguredAuth?(model: any): boolean;
 }
 
-export function assertCouncilModelsAvailable(
-	specs: readonly CouncilMemberSpec[],
-	modelRegistry: CouncilModelRegistry | undefined,
-): void {
+function splitModelRef(model: string): { provider: string; modelId: string } | undefined {
+	const slashIdx = model.indexOf("/");
+	if (slashIdx <= 0 || slashIdx >= model.length - 1) return undefined;
+	return { provider: model.slice(0, slashIdx), modelId: model.slice(slashIdx + 1) };
+}
+
+function requireTopic(raw: unknown): string {
+	const topic = typeof raw === "string" ? raw.trim() : "";
+	if (!topic) throw new Error("Council topic must not be empty.");
+	return topic;
+}
+
+const formatPanel = (members: readonly CouncilMemberId[]) => members.map((id) => COUNCIL_MEMBERS[id].label).join(", ");
+const formatFailureSummary = (failures: readonly CouncilMemberFailure[]) => failures.map((f) => `${f.member} (${f.error})`).join("; ");
+
+function assertMinRound1(succeeded: number, failures: readonly CouncilMemberFailure[]): void {
+	if (succeeded < 2) {
+		throw new Error(
+			`Council deliberation failed: at least 2 members must succeed in Round 1, but only ${succeeded} succeeded. Failures: ${formatFailureSummary(failures)}`,
+		);
+	}
+}
+
+export function assertCouncilModelsAvailable(specs: readonly CouncilMemberSpec[], modelRegistry: CouncilModelRegistry | undefined): void {
 	if (!modelRegistry || typeof modelRegistry.find !== "function") {
 		throw new Error("Council deliberation failed: model registry is unavailable to verify pinned council models.");
 	}
-
 	const availableKeys =
 		typeof modelRegistry.getAvailable === "function"
 			? new Set(modelRegistry.getAvailable().map((m) => `${m.provider}/${m.id}`))
@@ -138,28 +115,20 @@ export function assertCouncilModelsAvailable(
 
 	const unavailable: string[] = [];
 	for (const spec of specs) {
-		const slashIdx = spec.model.indexOf("/");
-		const provider = slashIdx > 0 ? spec.model.slice(0, slashIdx) : "";
-		const modelId = slashIdx > 0 ? spec.model.slice(slashIdx + 1) : "";
-		const found = slashIdx > 0 && modelId.length > 0 ? modelRegistry.find(provider, modelId) : undefined;
-
+		const ref = splitModelRef(spec.model);
+		const found = ref ? modelRegistry.find(ref.provider, ref.modelId) : undefined;
 		if (!found) {
 			unavailable.push(`${spec.id} (${spec.model}: model not registered)`);
 			continue;
 		}
-
-		const hasAuth =
-			typeof modelRegistry.hasConfiguredAuth === "function" ? modelRegistry.hasConfiguredAuth(found) : undefined;
-		const inAvailable = availableKeys ? availableKeys.has(`${provider}/${modelId}`) : undefined;
+		const hasAuth = typeof modelRegistry.hasConfiguredAuth === "function" ? modelRegistry.hasConfiguredAuth(found) : undefined;
+		const inAvailable = availableKeys ? availableKeys.has(`${ref!.provider}/${ref!.modelId}`) : undefined;
 		if (hasAuth === false || inAvailable === false) {
 			unavailable.push(`${spec.id} (${spec.model}: model unavailable or missing credentials)`);
 		}
 	}
-
 	if (unavailable.length > 0) {
-		throw new Error(
-			`Council deliberation failed: pinned council model(s) unavailable — ${unavailable.join("; ")}.`,
-		);
+		throw new Error(`Council deliberation failed: pinned council model(s) unavailable — ${unavailable.join("; ")}.`);
 	}
 }
 
@@ -172,22 +141,16 @@ export function resolveCouncilMembers(members?: readonly string[]): CouncilMembe
 	const resolved: CouncilMemberSpec[] = [];
 	for (const raw of rawList) {
 		const id = typeof raw === "string" ? raw.trim() : "";
-		if (!Object.prototype.hasOwnProperty.call(COUNCIL_MEMBERS, id)) {
+		if (!Object.hasOwn(COUNCIL_MEMBERS, id)) {
 			throw new Error(`Unknown council member "${String(raw)}". Valid members: caspar, melchior, balthasar.`);
 		}
 		const memberId = id as CouncilMemberId;
-		if (seen.has(memberId)) {
-			throw new Error(`Duplicate council member "${memberId}". Council members must be distinct.`);
-		}
+		if (seen.has(memberId)) throw new Error(`Duplicate council member "${memberId}". Council members must be distinct.`);
 		seen.add(memberId);
 		resolved.push(COUNCIL_MEMBERS[memberId]);
 	}
-	if (resolved.length < 2) {
-		throw new Error(`Council deliberation requires at least 2 distinct members (received ${resolved.length}).`);
-	}
-	if (resolved.length > 3) {
-		throw new Error(`Council deliberation supports at most 3 members (received ${resolved.length}).`);
-	}
+	if (resolved.length < 2) throw new Error(`Council deliberation requires at least 2 distinct members (received ${resolved.length}).`);
+	if (resolved.length > 3) throw new Error(`Council deliberation supports at most 3 members (received ${resolved.length}).`);
 	return resolved;
 }
 
@@ -204,47 +167,25 @@ export function rotatePeersForMember<T extends { member: CouncilMemberId }>(
 	const rotated: Array<T & { label: PeerLabel }> = [];
 	for (let step = 1; step < proposals.length; step++) {
 		const peerIndex = (selfIndex + step) % proposals.length;
-		const label: PeerLabel = step === 1 ? "Peer A" : "Peer B";
-		rotated.push({
-			...proposals[peerIndex]!,
-			label,
-		});
+		rotated.push({ ...proposals[peerIndex]!, label: step === 1 ? "Peer A" : "Peer B" });
 	}
 	return rotated;
 }
 
-function escapeRegExp(value: string): string {
-	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-function buildIdentityLeakPatterns(members: readonly CouncilMemberSpec[]): readonly RegExp[] {
-	const tokens = [
-		...members.map((m) => m.model),
-		...members.map((m) => m.agentType),
-		...members.flatMap((m) => {
-			const slashIdx = m.model.indexOf("/");
-			const bareModelId = slashIdx > 0 ? m.model.slice(slashIdx + 1) : "";
-			return bareModelId ? [bareModelId] : [];
-		}),
-	];
-	return tokens.map((token) => new RegExp(`\\b${escapeRegExp(token)}\\b`, "gi"));
-}
+const IDENTITY_LEAK_PATTERNS: readonly RegExp[] = Object.values(COUNCIL_MEMBERS)
+	.flatMap((m) => {
+		const ref = splitModelRef(m.model);
+		return ref ? [m.model, m.agentType, ref.modelId] : [m.model, m.agentType];
+	})
+	.map((token) => new RegExp(`\\b${escapeRegExp(token)}\\b`, "gi"));
 
-const IDENTITY_LEAK_PATTERNS: readonly RegExp[] = buildIdentityLeakPatterns(Object.values(COUNCIL_MEMBERS));
-
-function scrubModelIdentity(text: string): string {
-	let sanitized = text;
-	for (const pattern of IDENTITY_LEAK_PATTERNS) {
-		sanitized = sanitized.replace(pattern, "[redacted-advisor]");
-	}
-	return sanitized;
-}
+const scrubModelIdentity = (text: string) =>
+	IDENTITY_LEAK_PATTERNS.reduce((acc, pattern) => acc.replace(pattern, "[redacted-advisor]"), text);
 
 export function buildRound1Prompt(input: { topic: string; paths?: readonly string[] }): string {
-	const topic = typeof input.topic === "string" ? input.topic.trim() : "";
-	if (!topic) {
-		throw new Error("Council topic must not be empty.");
-	}
+	const topic = requireTopic(input.topic);
 	const paths = (input.paths ?? []).map((p) => p.trim()).filter(Boolean);
 	const pathSection =
 		paths.length > 0
@@ -283,23 +224,12 @@ export function buildRound1Prompt(input: { topic: string; paths?: readonly strin
 	].join("\n");
 }
 
-export function buildRound2Prompt(input: {
-	topic: string;
-	peers: readonly { label: string; text: string }[];
-}): string {
-	const topic = typeof input.topic === "string" ? input.topic.trim() : "";
-	if (!topic) {
-		throw new Error("Council topic must not be empty.");
-	}
+export function buildRound2Prompt(input: { topic: string; peers: readonly { label: string; text: string }[] }): string {
+	const topic = requireTopic(input.topic);
 	if (!Array.isArray(input.peers) || input.peers.length === 0) {
 		throw new Error("Round 2 requires at least one peer proposal.");
 	}
-
-	const peerBlocks = input.peers.flatMap((peer) => [
-		`## ${peer.label}`,
-		scrubModelIdentity(peer.text.trim()),
-		"",
-	]);
+	const peerBlocks = input.peers.flatMap((peer) => [`## ${peer.label}`, scrubModelIdentity(peer.text.trim()), ""]);
 
 	return [
 		"# Council Deliberation — Round 2 (Anonymized Peer Cross-Examination)",
@@ -332,73 +262,39 @@ export function buildRound2Prompt(input: {
 	].join("\n");
 }
 
-function formatCouncilReportHeader(input: {
-	title: string;
-	councilIdBullet?: string;
-	topic: string;
-	paths?: readonly string[];
-	rounds: 1 | 2;
-	members: readonly CouncilMemberId[];
-	error?: string;
-	failures: readonly CouncilMemberFailure[];
-}): string[] {
+type CouncilReportMeta = Pick<CouncilReportInput, "topic" | "paths" | "rounds" | "members" | "failures">;
+
+function formatCouncilReportHeader(
+	input: CouncilReportMeta & { title: string; councilIdBullet?: string; error?: string },
+): string[] {
 	const lines: string[] = [
 		input.title,
 		"",
 		...(input.councilIdBullet ? [`- **Council ID:** \`${input.councilIdBullet}\``] : []),
 		`- **Topic:** ${input.topic}`,
-		...(input.paths && input.paths.length > 0
-			? [`- **Paths:** ${input.paths.map((p) => `\`${p}\``).join(", ")}`]
-			: []),
+		...(input.paths?.length ? [`- **Paths:** ${input.paths.map((p) => `\`${p}\``).join(", ")}`] : []),
 		`- **Rounds:** ${input.rounds}`,
-		`- **Panel:** ${input.members.map((id) => COUNCIL_MEMBERS[id].label).join(", ")}`,
+		`- **Panel:** ${formatPanel(input.members)}`,
 		...(input.error !== undefined ? [`- **Error:** ${input.error}`] : []),
 	];
-
 	if (input.failures.length > 0) {
 		lines.push("", "## Member Failures");
-		for (const failure of input.failures) {
-			lines.push(
-				`- **${COUNCIL_MEMBERS[failure.member].label}** (Round ${failure.round}): ${failure.error}`,
-			);
-		}
+		for (const f of input.failures) lines.push(`- **${COUNCIL_MEMBERS[f.member].label}** (Round ${f.round}): ${f.error}`);
 	}
-
 	return lines;
 }
 
 export function formatCouncilReport(input: CouncilReportInput): string {
-	const lines = formatCouncilReportHeader({
-		title: "# Council Deliberation Report",
-		councilIdBullet: input.councilId,
-		topic: input.topic,
-		paths: input.paths,
-		rounds: input.rounds,
-		members: input.members,
-		failures: input.failures,
-	});
-
+	const lines = formatCouncilReportHeader({ ...input, title: "# Council Deliberation Report", councilIdBullet: input.councilId });
 	lines.push("", "## Round 1 — Independent Proposals");
-	for (const entry of input.round1) {
-		lines.push("", `### ${entry.label}`, "", entry.proposal.trim());
-	}
-
+	for (const entry of input.round1) lines.push("", `### ${entry.label}`, "", entry.proposal.trim());
 	if (input.rounds === 2 && input.round2.length > 0) {
 		lines.push("", "## Round 2 — Cross-Examination & Revised Designs");
 		for (const entry of input.round2) {
-			const mapping = entry.peers
-				.map((p) => `${p.label} = ${COUNCIL_MEMBERS[p.member].label}`)
-				.join(", ");
-			lines.push(
-				"",
-				`### ${entry.label}`,
-				`_Anonymized peer mapping: ${mapping}_`,
-				"",
-				entry.response.trim(),
-			);
+			const mapping = entry.peers.map((p) => `${p.label} = ${COUNCIL_MEMBERS[p.member].label}`).join(", ");
+			lines.push("", `### ${entry.label}`, `_Anonymized peer mapping: ${mapping}_`, "", entry.response.trim());
 		}
 	}
-
 	lines.push(
 		"",
 		"## Stake-Free Parent Synthesis Instructions",
@@ -407,16 +303,10 @@ export function formatCouncilReport(input: CouncilReportInput): string {
 		"2. **Evidence over verbosity:** Resolve disagreements using cited `file:line` codebase evidence and architectural simplicity, discounting response length or rhetorical confidence.",
 		"3. **Recommendation:** Present the synthesized design (or surface any genuine `tradeoff` fork that requires a user decision) and outline concrete next steps.",
 	);
-
 	return lines.join("\n");
 }
 
-interface RpcReply<T = unknown> {
-	success: boolean;
-	data?: T;
-	error?: string;
-}
-
+interface RpcReply<T = unknown> { success: boolean; data?: T; error?: string }
 interface LifecycleSettlePayload {
 	id: string;
 	type?: string;
@@ -428,36 +318,19 @@ interface LifecycleSettlePayload {
 	runToolUses?: number;
 	durationMs?: number;
 }
+type SettleOutcome = { event: "completed" | "failed"; data: LifecycleSettlePayload };
 
 const DEFAULT_PING_TIMEOUT_MS = 1000;
 
 function formatElapsed(ms: number): string {
-	const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-	const minutes = Math.floor(totalSeconds / 60);
-	const seconds = totalSeconds % 60;
-	if (minutes === 0) return `${seconds}s`;
-	return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+	const total = Math.max(0, Math.floor(ms / 1000));
+	const minutes = Math.floor(total / 60);
+	const seconds = total % 60;
+	return minutes === 0 ? `${seconds}s` : `${minutes}m ${String(seconds).padStart(2, "0")}s`;
 }
 
-function formatCouncilFailure(input: {
-	councilId: string;
-	topic: string;
-	paths?: readonly string[];
-	rounds: 1 | 2;
-	members: readonly CouncilMemberId[];
-	failures: readonly CouncilMemberFailure[];
-	error: string;
-}): string {
-	return formatCouncilReportHeader({
-		title: `# Council Deliberation Failed (\`${input.councilId}\`)`,
-		topic: input.topic,
-		paths: input.paths,
-		rounds: input.rounds,
-		members: input.members,
-		error: input.error,
-		failures: input.failures,
-	}).join("\n");
-}
+const formatCouncilFailure = (input: CouncilReportMeta & { councilId: string; error: string }) =>
+	formatCouncilReportHeader({ ...input, title: `# Council Deliberation Failed (\`${input.councilId}\`)` }).join("\n");
 
 interface ActiveCouncilRun {
 	councilId: string;
@@ -478,24 +351,37 @@ const COUNCIL_USAGE = [
 	"  /council status                        show active council deliberations",
 	"  /council stop [councilId]              cancel active council deliberation(s)",
 	"Pinned council members:",
-	`  - caspar: ${COUNCIL_MEMBERS.caspar.agentType} (${COUNCIL_MEMBERS.caspar.model}, thinking: ${COUNCIL_MEMBERS.caspar.thinking})`,
-	`  - melchior: ${COUNCIL_MEMBERS.melchior.agentType} (${COUNCIL_MEMBERS.melchior.model}, thinking: ${COUNCIL_MEMBERS.melchior.thinking})`,
-	`  - balthasar:  ${COUNCIL_MEMBERS.balthasar.agentType} (${COUNCIL_MEMBERS.balthasar.model}, thinking: ${COUNCIL_MEMBERS.balthasar.thinking})`,
+	...COUNCIL_MEMBER_IDS.map((id) => {
+		const m = COUNCIL_MEMBERS[id];
+		return `  - ${id}:${id === "balthasar" ? "  " : " "}${m.agentType} (${m.model}, thinking: ${m.thinking})`;
+	}),
 ].join("\n");
 
 export const COUNCIL_MENTION_RE = /\bcouncil(?:-(?:caspar|melchior|balthasar))?\b/i;
 
 function hasCouncilBranchState(branch: readonly SessionEntry[] | undefined): boolean {
-	if (!branch) return false;
-	return branch.some(
-		(entry) =>
-			(entry.type === "message" &&
-				entry.message.role === "toolResult" &&
-				entry.message.toolName === "council") ||
-			(entry.type === "custom" &&
-				entry.customType === "pi-extensions.command" &&
-				(entry.data as { command?: unknown } | undefined)?.command === "council"),
+	return Boolean(
+		branch?.some(
+			(entry) =>
+				(entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "council") ||
+				(entry.type === "custom" &&
+					entry.customType === "pi-extensions.command" &&
+					(entry.data as { command?: unknown } | undefined)?.command === "council"),
+		),
 	);
+}
+
+function parseSettledOutcome(
+	settled: SettleOutcome,
+	emptyError: string,
+): { ok: true; text: string; durationMs?: number; toolUses?: number } | { ok: false; error: string } {
+	const { status, error, durationMs, runToolUses, toolUses } = settled.data;
+	const isSuccess = settled.event === "completed" && (status === undefined || status === "completed" || status === "steered");
+	const text = typeof settled.data.result === "string" ? settled.data.result.trim() : "";
+	if (!isSuccess || !text) {
+		return { ok: false, error: error ?? (!text ? emptyError : `status ${String(status)}`) };
+	}
+	return { ok: true, text, durationMs, toolUses: runToolUses ?? toolUses };
 }
 
 export default function councilExtension(pi: ExtensionAPI): void {
@@ -505,7 +391,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 	let disposeHostStop: (() => void) | undefined;
 	let disposeActiveDescendants: (() => void) | undefined;
 
-	function ensureHostHooks(): void {
+	const ensureHostHooks = () => {
 		disposeHostStop ??= registerCouncilHostStop((councilId) => {
 			const target = activeRuns.get(councilId);
 			if (!target) return false;
@@ -513,19 +399,17 @@ export default function councilExtension(pi: ExtensionAPI): void {
 			return true;
 		});
 		disposeActiveDescendants ??= registerActiveDescendantsContributor("council", () => activeRuns.size);
-	}
+	};
 
-	function releaseHostHooks(): void {
+	const releaseHostHooks = () => {
 		disposeHostStop?.();
 		disposeHostStop = undefined;
 		disposeActiveDescendants?.();
 		disposeActiveDescendants = undefined;
-	}
+	};
 
 	function refreshStatus(overrideSetter?: (key: string, text: string | undefined) => void): void {
-		if (overrideSetter) {
-			statusSetter = overrideSetter;
-		}
+		if (overrideSetter) statusSetter = overrideSetter;
 		if (!statusSetter) return;
 		let nextText: string | undefined;
 		if (activeRuns.size === 1) {
@@ -543,12 +427,8 @@ export default function councilExtension(pi: ExtensionAPI): void {
 
 	function cancelAllActiveRuns(reason: string): string[] {
 		const runs = [...activeRuns.values()];
-		const stoppedIds: string[] = [];
-		for (const run of runs) {
-			stoppedIds.push(run.councilId);
-			run.cancel(reason);
-		}
-		return stoppedIds;
+		for (const run of runs) run.cancel(reason);
+		return runs.map((r) => r.councilId);
 	}
 
 	function activateCouncilTool(): void {
@@ -558,15 +438,9 @@ export default function councilExtension(pi: ExtensionAPI): void {
 	}
 
 	if (typeof pi.on === "function") {
-		const restoreFromBranch = (
-			_event: unknown,
-			ctx?: { sessionManager?: { getBranch?: () => SessionEntry[] } },
-		) => {
-			if (hasCouncilBranchState(ctx?.sessionManager?.getBranch?.())) {
-				activateCouncilTool();
-			}
+		const restoreFromBranch = (_event: unknown, ctx?: { sessionManager?: { getBranch?: () => SessionEntry[] } }) => {
+			if (hasCouncilBranchState(ctx?.sessionManager?.getBranch?.())) activateCouncilTool();
 		};
-
 		pi.on("session_start", (event, ctx) => {
 			ensureHostHooks();
 			restoreFromBranch(event, ctx);
@@ -580,40 +454,34 @@ export default function councilExtension(pi: ExtensionAPI): void {
 			cancelAllActiveRuns("Council deliberation cancelled: session switched.");
 		});
 		pi.on("before_agent_start", (event) => {
-			if (
-				event.messageType === "user" &&
-				typeof event.prompt === "string" &&
-				COUNCIL_MENTION_RE.test(event.prompt)
-			) {
+			if (event.messageType === "user" && typeof event.prompt === "string" && COUNCIL_MENTION_RE.test(event.prompt)) {
 				activateCouncilTool();
 			}
 		});
 	}
-	const callRpc = <T = unknown>(
-		channel: string,
-		payload: Record<string, unknown>,
-		timeoutMs?: number,
-	): Promise<RpcReply<T>> => {
+
+	const callRpc = <T = unknown>(channel: string, payload: Record<string, unknown>, timeoutMs?: number): Promise<RpcReply<T>> => {
 		const requestId = randomUUID();
-		const replyChannel = `subagents:rpc:${channel}:reply:${requestId}`;
 		return new Promise<RpcReply<T>>((resolve, reject) => {
 			let settled = false;
 			let timer: ReturnType<typeof setTimeout> | undefined;
-			const unsub = pi.events.on(replyChannel, (raw: unknown) => {
+			const finish = (cb: () => void) => {
 				if (settled) return;
 				settled = true;
 				if (timer !== undefined) clearTimeout(timer);
 				unsub?.();
-				resolve(raw as RpcReply<T>);
+				cb();
+			};
+			const unsub = pi.events.on(`subagents:rpc:${channel}:reply:${requestId}`, (raw: unknown) => {
+				finish(() => resolve(raw as RpcReply<T>));
 			});
 			if (timeoutMs !== undefined) {
 				timer = setTimeout(() => {
-					if (settled) return;
-					settled = true;
-					unsub?.();
-					reject(
-						new Error(
-							`Timed out waiting for subagents:rpc:${channel} reply. Ensure the subagents extension (RPC protocol >= 3) is active.`,
+					finish(() =>
+						reject(
+							new Error(
+								`Timed out waiting for subagents:rpc:${channel} reply. Ensure the subagents extension (RPC protocol >= 3) is active.`,
+							),
 						),
 					);
 				}, timeoutMs);
@@ -638,62 +506,39 @@ export default function councilExtension(pi: ExtensionAPI): void {
 		parameters: CouncilParameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			if ((params as Record<string, unknown>).model !== undefined) {
-				throw new Error(
-					"Model overrides are not permitted on council; members use pinned council agent definitions.",
-				);
+				throw new Error("Model overrides are not permitted on council; members use pinned council agent definitions.");
 			}
-
-			const topic = typeof params.topic === "string" ? params.topic.trim() : "";
-			if (!topic) {
-				throw new Error("Council topic must not be empty.");
-			}
+			const topic = requireTopic(params.topic);
 			const rounds: 1 | 2 = params.rounds ?? 2;
-			if (rounds !== 1 && rounds !== 2) {
-				throw new Error("Council rounds must be 1 or 2.");
-			}
+			if (rounds !== 1 && rounds !== 2) throw new Error("Council rounds must be 1 or 2.");
 			const specs = resolveCouncilMembers(params.members);
 			const paths = params.paths?.map((p) => p.trim()).filter(Boolean);
-
-			if (signal?.aborted) {
-				throw new Error("Council deliberation aborted.");
-			}
+			if (signal?.aborted) throw new Error("Council deliberation aborted.");
 
 			const pingReply = await callRpc<{ version?: number }>("ping", {}, DEFAULT_PING_TIMEOUT_MS);
-			if (signal?.aborted) {
-				throw new Error("Council deliberation aborted.");
-			}
+			if (signal?.aborted) throw new Error("Council deliberation aborted.");
 			if (!pingReply?.success || typeof pingReply.data?.version !== "number" || pingReply.data.version < 3) {
 				const reason = !pingReply?.success
-					? pingReply?.error ?? "ping failed"
+					? (pingReply?.error ?? "ping failed")
 					: `unsupported protocol version ${String(pingReply.data?.version)}`;
 				throw new Error(`Council requires pi-subagents RPC protocol >= 3 (${reason}).`);
 			}
-
 			assertCouncilModelsAvailable(specs, ctx?.modelRegistry);
 
 			const councilId = `council-${randomUUID().replace(/-/g, "").slice(0, 8)}`;
 			const memberIds = specs.map((s) => s.id);
 			const selectedAgentTypes = new Set<string>(specs.map((s) => s.agentType));
 			const shortTopic = topic.replace(/\s+/g, " ").slice(0, 60);
-			const expectedSpawnDescriptions = new Set<string>(
-				specs.map((spec) => `Council R1 (${spec.id}): ${shortTopic}`),
-			);
-			const runStatusSetter =
-				typeof ctx?.ui?.setStatus === "function" ? ctx.ui.setStatus.bind(ctx.ui) : undefined;
+			const expectedSpawnDescriptions = new Set<string>(specs.map((spec) => `Council R1 (${spec.id}): ${shortTopic}`));
+			const runStatusSetter = typeof ctx?.ui?.setStatus === "function" ? ctx.ui.setStatus.bind(ctx.ui) : undefined;
 
 			const ownedAgentIds = new Set<string>();
 			const activeAgentIds = new Set<string>();
 			const settledAgents = new Set<string>();
 			const round1StoppedIds = new Set<string>();
 			const releasedAgentIds = new Set<string>();
-			const pendingWaiters = new Map<
-				string,
-				(outcome: { event: "completed" | "failed"; data: LifecycleSettlePayload }) => void
-			>();
-			const earlySettles = new Map<
-				string,
-				{ event: "completed" | "failed"; data: LifecycleSettlePayload }
-			>();
+			const pendingWaiters = new Map<string, (outcome: SettleOutcome) => void>();
+			const earlySettles = new Map<string, SettleOutcome>();
 			const cancelWaiters = new Set<(err: Error) => void>();
 
 			let inFlightSpawns = 0;
@@ -704,101 +549,59 @@ export default function councilExtension(pi: ExtensionAPI): void {
 			let registeredInActiveRuns = false;
 
 			const isCancelledOrDone = () => cancelled || cleanedUp;
-
 			const claimAgent = (agentId: string) => {
 				ownedAgentIds.add(agentId);
-				if (!cleanedUp) {
-					globalOwnedAgentIds.add(agentId);
-				}
+				if (!cleanedUp) globalOwnedAgentIds.add(agentId);
 			};
-
+			const emitRpc = (channel: string, payload: Record<string, unknown>) =>
+				pi.events.emit(`subagents:rpc:${channel}`, { requestId: randomUUID(), ...payload });
 			const stopAgent = (agentId: string) => {
 				activeAgentIds.delete(agentId);
-				if (!inRound2) {
-					round1StoppedIds.add(agentId);
-				}
-				pi.events.emit("subagents:rpc:stop", { requestId: randomUUID(), agentId });
+				if (!inRound2) round1StoppedIds.add(agentId);
+				emitRpc("stop", { agentId });
 			};
-
 			const releaseAgent = (agentId: string, force = false) => {
 				if (!force && releasedAgentIds.has(agentId)) return;
 				releasedAgentIds.add(agentId);
-				pi.events.emit("subagents:rpc:release", { requestId: randomUUID(), agentId });
+				emitRpc("release", { agentId });
 			};
 
-			const stopActiveAgents = () => {
-				for (const agentId of [...activeAgentIds]) {
-					stopAgent(agentId);
-				}
-			};
-
-			const releaseOwnedAgents = () => {
-				for (const agentId of ownedAgentIds) {
-					releaseAgent(agentId);
-				}
-			};
-
-			let unsubStarted: (() => void) | undefined;
-			let unsubCompleted: (() => void) | undefined;
-			let unsubFailed: (() => void) | undefined;
-
+			const unsubs: Array<() => void> = [];
 			const cleanup = () => {
 				if (cleanedUp) return;
 				cleanedUp = true;
-				stopActiveAgents();
-				releaseOwnedAgents();
+				for (const agentId of [...activeAgentIds]) stopAgent(agentId);
+				for (const agentId of ownedAgentIds) releaseAgent(agentId);
 				signal?.removeEventListener("abort", onLaunchAbort);
-				unsubStarted?.();
-				unsubCompleted?.();
-				unsubFailed?.();
-				unsubStarted = undefined;
-				unsubCompleted = undefined;
-				unsubFailed = undefined;
+				for (const unsub of unsubs.splice(0)) unsub();
 				pendingWaiters.clear();
 				earlySettles.clear();
 				cancelWaiters.clear();
-				for (const agentId of ownedAgentIds) {
-					globalOwnedAgentIds.delete(agentId);
-				}
+				for (const agentId of ownedAgentIds) globalOwnedAgentIds.delete(agentId);
 				if (registeredInActiveRuns) {
 					activeRuns.delete(councilId);
 					refreshStatus();
 					notifyActiveDescendantsChanged();
 				}
 			};
-
 			const cancel = (reason: string) => {
 				if (cancelled) return;
 				cancelled = true;
 				cancelReason = reason;
 				const cancelError = new Error(reason);
-				for (const rejectWaiter of [...cancelWaiters]) {
-					rejectWaiter(cancelError);
-				}
+				for (const rejectWaiter of [...cancelWaiters]) rejectWaiter(cancelError);
 				cancelWaiters.clear();
 				cleanup();
 			};
-
-			const onLaunchAbort = () => {
-				cancel("Council deliberation aborted.");
-			};
-
+			const onLaunchAbort = () => cancel("Council deliberation aborted.");
 			const cancelPromise = new Promise<never>((_resolve, reject) => {
-				if (cancelled || signal?.aborted) {
-					reject(new Error(cancelReason));
-					return;
-				}
-				cancelWaiters.add(reject);
+				if (cancelled || signal?.aborted) reject(new Error(cancelReason));
+				else cancelWaiters.add(reject);
 			});
 			cancelPromise.catch(() => {});
-
 			signal?.addEventListener("abort", onLaunchAbort, { once: true });
 
-			const matchesInFlightSpawn = (data: {
-				id?: string;
-				type?: string;
-				description?: string;
-			}): boolean =>
+			const matchesInFlightSpawn = (data: { id?: string; type?: string; description?: string }): boolean =>
 				Boolean(data.id) &&
 				!globalOwnedAgentIds.has(data.id!) &&
 				inFlightSpawns > 0 &&
@@ -810,20 +613,13 @@ export default function councilExtension(pi: ExtensionAPI): void {
 			const handleSettle = (event: "completed" | "failed", raw: unknown) => {
 				const data = raw as LifecycleSettlePayload | undefined;
 				const agentId = data?.id;
-				if (!agentId) return;
-
-				const isKnownCouncilAgent =
-					ownedAgentIds.has(agentId) || matchesInFlightSpawn(data);
-				if (!isKnownCouncilAgent) return;
-
+				if (!agentId || (!ownedAgentIds.has(agentId) && !matchesInFlightSpawn(data))) return;
 				claimAgent(agentId);
 				activeAgentIds.delete(agentId);
 				settledAgents.add(agentId);
-
 				// Synchronously consume completion so pi-subagents never schedules a parent notification.
-				pi.events.emit("subagents:rpc:consume", { requestId: randomUUID(), agentId });
-
-				const outcome = { event, data };
+				emitRpc("consume", { agentId });
+				const outcome: SettleOutcome = { event, data };
 				const waiter = pendingWaiters.get(agentId);
 				if (waiter) {
 					pendingWaiters.delete(agentId);
@@ -833,34 +629,24 @@ export default function councilExtension(pi: ExtensionAPI): void {
 				}
 			};
 
-			unsubStarted = pi.events.on("subagents:started", (raw: unknown) => {
-				const data = raw as { id?: string; type?: string; description?: string } | undefined;
-				if (!data?.id) return;
-				if (ownedAgentIds.has(data.id) || matchesInFlightSpawn(data)) {
+			unsubs.push(
+				pi.events.on("subagents:started", (raw: unknown) => {
+					const data = raw as { id?: string; type?: string; description?: string } | undefined;
+					if (!data?.id || (!ownedAgentIds.has(data.id) && !matchesInFlightSpawn(data))) return;
 					claimAgent(data.id);
 					if (isCancelledOrDone()) {
-						if (inRound2 || !round1StoppedIds.has(data.id)) {
-							stopAgent(data.id);
-						}
+						if (inRound2 || !round1StoppedIds.has(data.id)) stopAgent(data.id);
 						releaseAgent(data.id, inRound2);
 					} else {
 						activeAgentIds.add(data.id);
 					}
-				}
-			});
-			unsubCompleted = pi.events.on("subagents:completed", (raw: unknown) =>
-				handleSettle("completed", raw),
-			);
-			unsubFailed = pi.events.on("subagents:failed", (raw: unknown) =>
-				handleSettle("failed", raw),
+				}),
+				pi.events.on("subagents:completed", (raw: unknown) => handleSettle("completed", raw)),
+				pi.events.on("subagents:failed", (raw: unknown) => handleSettle("failed", raw)),
 			);
 
-			const waitForAgentSettle = (
-				agentId: string,
-			): Promise<{ event: "completed" | "failed"; data: LifecycleSettlePayload }> => {
-				if (cancelled) {
-					return Promise.reject(new Error(cancelReason));
-				}
+			const waitForAgentSettle = (agentId: string): Promise<SettleOutcome> => {
+				if (cancelled) return Promise.reject(new Error(cancelReason));
 				const early = earlySettles.get(agentId);
 				if (early) {
 					earlySettles.delete(agentId);
@@ -880,23 +666,31 @@ export default function councilExtension(pi: ExtensionAPI): void {
 				});
 			};
 
-			const pushMemberFailure = (
-				target: CouncilMemberFailure[],
-				source: CouncilMemberSpec | Pick<CouncilRound1Entry, "member" | "agentType" | "model">,
+			const collectOutcomes = <
+				S extends CouncilMemberSpec | Pick<CouncilRound1Entry, "member" | "agentType" | "model">,
+				V,
+			>(
+				outcomes: ReadonlyArray<{ source: S; ok: true; value: V } | { source: S; ok: false; error: string }>,
+				dest: V[],
+				failDest: CouncilMemberFailure[],
 				round: 1 | 2,
-				error: string,
 			) => {
-				target.push({
-					member: "member" in source ? source.member : source.id,
-					agentType: source.agentType,
-					model: source.model,
-					round,
-					error,
-				});
+				for (const item of outcomes) {
+					if (item.ok) dest.push(item.value);
+					else {
+						failDest.push({
+							member: "member" in item.source ? item.source.member : item.source.id,
+							agentType: item.source.agentType,
+							model: item.source.model,
+							round,
+							error: item.error,
+						});
+					}
+				}
 			};
 
-			let spawned: Array<{ spec: CouncilMemberSpec; agentId: string }>;
-			let launchFailures: CouncilMemberFailure[];
+			const spawned: Array<{ spec: CouncilMemberSpec; agentId: string }> = [];
+			const launchFailures: CouncilMemberFailure[] = [];
 
 			try {
 				const round1Prompt = buildRound1Prompt({ topic, paths });
@@ -908,13 +702,12 @@ export default function councilExtension(pi: ExtensionAPI): void {
 							if (handledLateSpawn) return;
 							handledLateSpawn = true;
 							ownedAgentIds.add(agentId);
-							if (!settledAgents.has(agentId) && !round1StoppedIds.has(agentId)) {
-								stopAgent(agentId);
-							}
+							if (!settledAgents.has(agentId) && !round1StoppedIds.has(agentId)) stopAgent(agentId);
 							releaseAgent(agentId);
 						};
-
-						const spawnPromise = callRpc<{ id: string }>("spawn", {
+						// Keep observing in-flight spawns even if Promise.race rejects early
+						// on abort/failure so late-returning advisors are stopped and released.
+						const lateSpawnCleanup = callRpc<{ id: string }>("spawn", {
 							type: spec.agentType,
 							prompt: round1Prompt,
 							options: {
@@ -924,16 +717,10 @@ export default function councilExtension(pi: ExtensionAPI): void {
 								isBackground: true,
 								bypassQueue: true,
 							},
-						});
-
-						// Keep observing in-flight spawns even if Promise.race rejects early
-						// on abort/failure so late-returning advisors are stopped and released.
-						const lateSpawnCleanup = spawnPromise
+						})
 							.then((reply) => {
 								inFlightSpawns--;
-								if (isCancelledOrDone() && reply?.success && reply.data?.id) {
-									stopAndReleaseLateSpawn(reply.data.id);
-								}
+								if (isCancelledOrDone() && reply?.success && reply.data?.id) stopAndReleaseLateSpawn(reply.data.id);
 								return reply;
 							})
 							.catch((err) => {
@@ -943,15 +730,9 @@ export default function councilExtension(pi: ExtensionAPI): void {
 						lateSpawnCleanup.catch(() => {});
 
 						const spawnReply = await Promise.race([lateSpawnCleanup, cancelPromise]);
-
 						if (!spawnReply?.success || !spawnReply.data?.id) {
-							return {
-								spec,
-								ok: false as const,
-								error: spawnReply?.error ?? `Failed to spawn ${spec.agentType}`,
-							};
+							return { source: spec, ok: false as const, error: spawnReply?.error ?? `Failed to spawn ${spec.agentType}` };
 						}
-
 						const agentId = spawnReply.data.id;
 						claimAgent(agentId);
 						if (isCancelledOrDone() || signal?.aborted) {
@@ -959,15 +740,8 @@ export default function councilExtension(pi: ExtensionAPI): void {
 							cancel("Council deliberation aborted.");
 							throw new Error("Council deliberation aborted.");
 						}
-						if (!settledAgents.has(agentId)) {
-							activeAgentIds.add(agentId);
-						}
-
-						return {
-							spec,
-							ok: true as const,
-							agentId,
-						};
+						if (!settledAgents.has(agentId)) activeAgentIds.add(agentId);
+						return { source: spec, ok: true as const, value: { spec, agentId } };
 					}),
 				);
 
@@ -975,23 +749,8 @@ export default function councilExtension(pi: ExtensionAPI): void {
 					cancel("Council deliberation aborted.");
 					throw new Error("Council deliberation aborted.");
 				}
-
-				spawned = [];
-				launchFailures = [];
-				for (const outcome of spawnResults) {
-					if (outcome.ok) {
-						spawned.push({ spec: outcome.spec, agentId: outcome.agentId });
-					} else {
-						pushMemberFailure(launchFailures, outcome.spec, 1, outcome.error);
-					}
-				}
-
-				if (spawned.length < 2) {
-					const detail = launchFailures.map((f) => `${f.member} (${f.error})`).join("; ");
-					throw new Error(
-						`Council deliberation failed: at least 2 members must succeed in Round 1, but only ${spawned.length} succeeded. Failures: ${detail}`,
-					);
-				}
+				collectOutcomes(spawnResults, spawned, launchFailures, 1);
+				assertMinRound1(spawned.length, launchFailures);
 			} catch (err) {
 				cleanup();
 				throw err;
@@ -1000,9 +759,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 			// Launch succeeded: detach from tool call's AbortSignal and hand off to background orchestration.
 			signal?.removeEventListener("abort", onLaunchAbort);
 
-			const phaseSettledIds = new Set<string>(
-				spawned.filter((s) => settledAgents.has(s.agentId)).map((s) => s.agentId),
-			);
+			const phaseSettledIds = new Set<string>(spawned.filter((s) => settledAgents.has(s.agentId)).map((s) => s.agentId));
 			const activeRun: ActiveCouncilRun = {
 				councilId,
 				topic,
@@ -1026,49 +783,17 @@ export default function councilExtension(pi: ExtensionAPI): void {
 				activeRun.completedInPhase = phaseSettledIds.size;
 				if (!isCancelledOrDone()) refreshStatus();
 			};
-
-			const parseSettledOutcome = (
-				settled: { event: "completed" | "failed"; data: LifecycleSettlePayload },
-				emptyError: string,
-			):
-				| { ok: true; text: string; durationMs?: number; toolUses?: number }
-				| { ok: false; error: string } => {
-				const status = settled.data.status;
-				const isSuccessStatus =
-					settled.event === "completed" &&
-					(status === undefined || status === "completed" || status === "steered");
-				const text = typeof settled.data.result === "string" ? settled.data.result.trim() : "";
-
-				if (!isSuccessStatus || !text) {
-					return {
-						ok: false,
-						error: settled.data.error ?? (!text ? emptyError : `status ${String(status)}`),
-					};
-				}
-
-				return {
-					ok: true,
-					text,
-					durationMs: settled.data.durationMs,
-					toolUses: settled.data.runToolUses ?? settled.data.toolUses,
-				};
-			};
+			const baseMeta = { councilId, topic, paths, rounds, members: memberIds };
 
 			void (async () => {
 				const round1: CouncilRound1Entry[] = [];
 				const round2: CouncilRound2Entry[] = [];
 				const failures: CouncilMemberFailure[] = [...launchFailures];
-
 				const deliverReport = (content: string, details: Record<string, unknown>) => {
 					if (cancelled) return;
 					try {
 						pi.sendMessage?.(
-							{
-								customType: COUNCIL_REPORT_MESSAGE_TYPE,
-								content,
-								display: true,
-								details,
-							},
+							{ customType: COUNCIL_REPORT_MESSAGE_TYPE, content, display: true, details },
 							{ triggerTurn: true, deliverAs: "followUp" },
 						);
 					} catch {
@@ -1081,27 +806,17 @@ export default function councilExtension(pi: ExtensionAPI): void {
 						spawned.map(async ({ spec, agentId }) => {
 							const settled = await waitForAgentSettle(agentId);
 							recordPhaseSettle(agentId);
-
-							const parsed = parseSettledOutcome(
-								settled,
-								`${spec.agentType} returned an empty proposal`,
-							);
-							if (!parsed.ok) {
-								return {
-									spec,
-									ok: false as const,
-									error: parsed.error,
-								};
-							}
-
+							const parsed = parseSettledOutcome(settled, `${spec.agentType} returned an empty proposal`);
+							if (!parsed.ok) return { source: spec, ok: false as const, error: parsed.error };
+							const { id: member, agentType, model, label } = spec;
 							return {
-								spec,
+								source: spec,
 								ok: true as const,
-								entry: {
-									member: spec.id,
-									agentType: spec.agentType,
-									model: spec.model,
-									label: spec.label,
+								value: {
+									member,
+									agentType,
+									model,
+									label,
 									agentId,
 									proposal: parsed.text,
 									durationMs: parsed.durationMs,
@@ -1110,22 +825,9 @@ export default function councilExtension(pi: ExtensionAPI): void {
 							};
 						}),
 					);
-
 					if (cancelled) return;
-
-					for (const outcome of round1Outcomes) {
-						if (outcome.ok) {
-							round1.push(outcome.entry);
-						} else {
-							pushMemberFailure(failures, outcome.spec, 1, outcome.error);
-						}
-					}
-
-					if (round1.length < 2) {
-						const detail = failures.map((f) => `${f.member} (${f.error})`).join("; ");
-						const errorMessage = `Council deliberation failed: at least 2 members must succeed in Round 1, but only ${round1.length} succeeded. Failures: ${detail}`;
-						throw new Error(errorMessage);
-					}
+					collectOutcomes(round1Outcomes, round1, failures, 1);
+					assertMinRound1(round1.length, failures);
 
 					if (rounds === 2) {
 						inRound2 = true;
@@ -1137,101 +839,63 @@ export default function councilExtension(pi: ExtensionAPI): void {
 
 						const round2Outcomes = await Promise.all(
 							round1.map(async (r1Entry, index) => {
+								const { member, agentType, model, label, agentId } = r1Entry;
 								const rotatedPeers = rotatePeersForMember(round1, index);
 								const round2Prompt = buildRound2Prompt({
 									topic,
-									peers: rotatedPeers.map((peer) => ({
-										label: peer.label,
-										text: peer.proposal,
-									})),
+									peers: rotatedPeers.map((peer) => ({ label: peer.label, text: peer.proposal })),
 								});
 
-								earlySettles.delete(r1Entry.agentId);
-								settledAgents.delete(r1Entry.agentId);
-								const settlePromise = waitForAgentSettle(r1Entry.agentId);
-								// Suppress unhandled rejection if Promise.race rejects or send fails
+								earlySettles.delete(agentId);
+								settledAgents.delete(agentId);
+								const settlePromise = waitForAgentSettle(agentId);
 								settlePromise.catch(() => {});
 
 								let handledLateSend = false;
 								const stopAndReleaseLateSend = (reply: RpcReply<{ delivery?: string }> | undefined) => {
 									if (handledLateSend) return;
 									handledLateSend = true;
-									activeAgentIds.delete(r1Entry.agentId);
-									pendingWaiters.delete(r1Entry.agentId);
+									activeAgentIds.delete(agentId);
+									pendingWaiters.delete(agentId);
 									if (reply?.success) {
-										if (!settledAgents.has(r1Entry.agentId)) {
-											stopAgent(r1Entry.agentId);
-										}
-										// Force re-emit release so a newly resumed late Round 2 run
-										// is guaranteed to tear down on settle even if cleanup ran first.
-										releaseAgent(r1Entry.agentId, true);
-									} else {
-										releaseAgent(r1Entry.agentId);
-									}
+										if (!settledAgents.has(agentId)) stopAgent(agentId);
+										releaseAgent(agentId, true);
+									} else releaseAgent(agentId);
 								};
 
-								const sendPromise = callRpc<{ delivery?: string }>("send", {
-									agentId: r1Entry.agentId,
-									text: round2Prompt,
-								});
-								const lateSendCleanup = sendPromise.then((reply) => {
-									if (isCancelledOrDone()) {
-										stopAndReleaseLateSend(reply);
-									}
+								const lateSendCleanup = callRpc<{ delivery?: string }>("send", { agentId, text: round2Prompt }).then((reply) => {
+									if (isCancelledOrDone()) stopAndReleaseLateSend(reply);
 									return reply;
 								});
 								lateSendCleanup.catch(() => {});
 
 								const sendReply = await Promise.race([lateSendCleanup, cancelPromise]);
-
 								if (!sendReply?.success) {
-									activeAgentIds.delete(r1Entry.agentId);
-									pendingWaiters.delete(r1Entry.agentId);
-									recordPhaseSettle(r1Entry.agentId);
-									return {
-										r1Entry,
-										ok: false as const,
-										error: sendReply?.error ?? `Failed to resume ${r1Entry.agentType} for Round 2`,
-									};
+									activeAgentIds.delete(agentId);
+									pendingWaiters.delete(agentId);
+									recordPhaseSettle(agentId);
+									return { source: r1Entry, ok: false as const, error: sendReply?.error ?? `Failed to resume ${agentType} for Round 2` };
 								}
-
 								if (isCancelledOrDone()) {
 									stopAndReleaseLateSend(sendReply);
 									throw new Error(cancelReason);
 								}
-								if (!settledAgents.has(r1Entry.agentId)) {
-									activeAgentIds.add(r1Entry.agentId);
-								}
+								if (!settledAgents.has(agentId)) activeAgentIds.add(agentId);
 
 								const settled = await settlePromise;
-								recordPhaseSettle(r1Entry.agentId);
-
-								const parsed = parseSettledOutcome(
-									settled,
-									`${r1Entry.agentType} returned an empty Round 2 response`,
-								);
-								if (!parsed.ok) {
-									return {
-										r1Entry,
-										ok: false as const,
-										error: parsed.error,
-									};
-								}
-
+								recordPhaseSettle(agentId);
+								const parsed = parseSettledOutcome(settled, `${agentType} returned an empty Round 2 response`);
+								if (!parsed.ok) return { source: r1Entry, ok: false as const, error: parsed.error };
 								return {
-									r1Entry,
+									source: r1Entry,
 									ok: true as const,
-									entry: {
-										member: r1Entry.member,
-										agentType: r1Entry.agentType,
-										model: r1Entry.model,
-										label: r1Entry.label,
-										agentId: r1Entry.agentId,
-										peers: rotatedPeers.map((peer) => ({
-											label: peer.label,
-											member: peer.member,
-											model: peer.model,
-										})),
+									value: {
+										member,
+										agentType,
+										model,
+										label,
+										agentId,
+										peers: rotatedPeers.map((p) => ({ label: p.label, member: p.member, model: p.model })),
 										response: parsed.text,
 										durationMs: parsed.durationMs,
 										toolUses: parsed.toolUses,
@@ -1239,100 +903,46 @@ export default function councilExtension(pi: ExtensionAPI): void {
 								};
 							}),
 						);
-
 						if (cancelled) return;
-
-						for (const outcome of round2Outcomes) {
-							if (outcome.ok) {
-								round2.push(outcome.entry);
-							} else {
-								pushMemberFailure(failures, outcome.r1Entry, 2, outcome.error);
-							}
-						}
+						collectOutcomes(round2Outcomes, round2, failures, 2);
 					}
 
-					const report = formatCouncilReport({
-						councilId,
-						topic,
-						paths,
-						rounds,
-						members: memberIds,
-						round1,
-						round2,
-						failures,
-					});
-
+					const report = formatCouncilReport({ ...baseMeta, round1, round2, failures });
 					cleanup();
-					deliverReport(report, {
-						councilId,
-						status: "completed",
-						topic,
-						paths,
-						rounds,
-						members: memberIds,
-						round1,
-						round2,
-						failures,
-					});
+					deliverReport(report, { ...baseMeta, status: "completed", round1, round2, failures });
 				} catch (err) {
 					cleanup();
 					if (!cancelled) {
-						const errorMessage = err instanceof Error ? err.message : String(err);
-						deliverReport(
-							formatCouncilFailure({
-								councilId,
-								topic,
-								paths,
-								rounds,
-								members: memberIds,
-								failures,
-								error: errorMessage,
-							}),
-							{
-								councilId,
-								status: "failed",
-								topic,
-								paths,
-								rounds,
-								members: memberIds,
-								round1,
-								round2: [],
-								failures,
-								error: errorMessage,
-							},
-						);
+						const error = err instanceof Error ? err.message : String(err);
+						deliverReport(formatCouncilFailure({ ...baseMeta, failures, error }), {
+							...baseMeta,
+							status: "failed",
+							round1,
+							round2: [],
+							failures,
+							error,
+						});
 					}
 				} finally {
 					cleanup();
 				}
 			})();
 
-			const spawnedAgentIds = spawned.map((s) => s.agentId);
-			const panelText = memberIds.map((id) => COUNCIL_MEMBERS[id].label).join(", ");
 			const receiptLines = [
 				`Council deliberation started in the background (\`${councilId}\`).`,
 				`- **Topic:** ${shortTopic}`,
 				`- **Rounds:** ${rounds}`,
-				`- **Panel:** ${panelText}`,
-				...(launchFailures.length > 0
-					? [
-							`- **Launch failures:** ${launchFailures.map((f) => `${f.member} (${f.error})`).join("; ")}`,
-						]
-					: []),
+				`- **Panel:** ${formatPanel(memberIds)}`,
+				...(launchFailures.length > 0 ? [`- **Launch failures:** ${formatFailureSummary(launchFailures)}`] : []),
 				"",
 				"End your turn now and wait for the completion report — it will arrive automatically as a follow-up message. Do not poll, sleep, or call `council` again to wait for it.",
 			];
-
 			return {
 				content: [{ type: "text", text: receiptLines.join("\n") }],
 				details: {
-					councilId,
+					...baseMeta,
 					status: "running" as const,
-					topic,
-					paths,
-					rounds,
-					members: memberIds,
-					agentIds: spawnedAgentIds,
+					agentIds: spawned.map((s) => s.agentId),
 					...(launchFailures.length > 0 ? { failures: launchFailures } : {}),
 				},
 			};
@@ -1346,34 +956,21 @@ export default function councilExtension(pi: ExtensionAPI): void {
 			pi.appendEntry("pi-extensions.command", { command: "council", kind: "extension", extension: "council" });
 			const trimmed = (args ?? "").trim();
 			const lower = trimmed.toLowerCase();
-			if (!trimmed || lower === "help") {
+			if (!trimmed || lower === "help" || (lower === "status" && activeRuns.size === 0)) {
 				ctx.ui.notify(COUNCIL_USAGE, "info");
 				return;
 			}
-
 			if (lower === "status") {
-				if (activeRuns.size === 0) {
-					ctx.ui.notify(COUNCIL_USAGE, "info");
-					return;
-				}
 				const now = Date.now();
 				const activeLines = [...activeRuns.values()].map(
-					(run) =>
-						`  - ${run.councilId}: R${run.phase} (${run.completedInPhase}/${run.totalInPhase}), elapsed ${formatElapsed(now - run.startedAt)}, topic: ${run.shortTopic}`,
+					(r) => `  - ${r.councilId}: R${r.phase} (${r.completedInPhase}/${r.totalInPhase}), elapsed ${formatElapsed(now - r.startedAt)}, topic: ${r.shortTopic}`,
 				);
 				ctx.ui.notify(
-					[
-						`Active council deliberations (${activeRuns.size}):`,
-						...activeLines,
-						"Use `/council stop` or `/council stop <councilId>` to cancel.",
-						"",
-						COUNCIL_USAGE,
-					].join("\n"),
+					[`Active council deliberations (${activeRuns.size}):`, ...activeLines, "Use `/council stop` or `/council stop <councilId>` to cancel.", "", COUNCIL_USAGE].join("\n"),
 					"info",
 				);
 				return;
 			}
-
 			const stopMatch = /^stop(?:\s+(\S+))?$/i.exec(trimmed);
 			if (stopMatch) {
 				const targetId = stopMatch[1];
@@ -1381,9 +978,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 					const target = activeRuns.get(targetId);
 					if (!target) {
 						const activeHint =
-							activeRuns.size > 0
-								? ` Active: ${[...activeRuns.keys()].join(", ")}.`
-								: " No council deliberations are currently active.";
+							activeRuns.size > 0 ? ` Active: ${[...activeRuns.keys()].join(", ")}.` : " No council deliberations are currently active.";
 						ctx.ui.notify(`Unknown council ID "${targetId}".${activeHint}`, "warning");
 						return;
 					}
@@ -1396,13 +991,9 @@ export default function councilExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				const stoppedIds = cancelAllActiveRuns("Council deliberation stopped by user.");
-				ctx.ui.notify(
-					`Stopped ${stoppedIds.length} active council deliberation(s): ${stoppedIds.join(", ")}.`,
-					"info",
-				);
+				ctx.ui.notify(`Stopped ${stoppedIds.length} active council deliberation(s): ${stoppedIds.join(", ")}.`, "info");
 				return;
 			}
-
 			const userPrompt = [
 				"Convene the technical council on the following topic by calling the `council` tool:",
 				"",
@@ -1410,9 +1001,7 @@ export default function councilExtension(pi: ExtensionAPI): void {
 				"",
 				"Pass any relevant repository `paths` if identified. Once the `council` tool starts the deliberation in the background, end your turn and wait for the Round 1 and Round 2 report to arrive as a follow-up message; then synthesize the consensus, tradeoffs, and recommended design as a stake-free judge.",
 			].join("\n");
-
 			activateCouncilTool();
-
 			if (typeof ctx.isIdle === "function" && !ctx.isIdle()) {
 				pi.sendUserMessage(userPrompt, { deliverAs: "followUp" });
 			} else {

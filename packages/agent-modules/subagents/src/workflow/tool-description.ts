@@ -1,42 +1,4 @@
-/**
- * tool-description.ts — the model-facing description of the `SubagentWorkflow` tool.
- *
- * This is a deliberate port of Claude Code's `Workflow` tool description, not a
- * paraphrase of it. The rule the text is held to: **match Claude Code's wording
- * everywhere; deviate only in the specific clause where its sentence would be
- * false about pi, and keep that deviation minimal and in its voice.** Wording
- * parity is the point — a user who knows one tool should not have to relearn
- * the other, and the orchestration patterns below are load-bearing guidance
- * that gets used badly when compressed.
- *
- * Parts omitted because pi has no such feature: the `ultracode` opt-in, MCP
- * tools reached through `ToolSearch`, the `agent-<id>.jsonl` resume fallback,
- * and the `/config` workflow-size guideline.
- *
- * Clauses that had to deviate, each because Claude Code's is untrue here:
- *   - `schema` is pressure, not force — `toolChoice` is not plumbed through
- *     pi's `AgentSession`, so a child can decline and the call returns null.
- *   - `budget.total` is always null; pi has no token-target directive.
- *   - `parallel` propagates a fatal run error instead of folding it to null.
- *   - `model` overrides are unavailable; select a configured agent type.
- *   - `effort` inherits the agent definition's level, then the parent's.
- *   - `isolation` removes the worktree on settle, changes kept on a branch.
- * Additions with no upstream counterpart: `gate`, `resume`, `effort: "minimal"`,
- * the saved-workflow directories, and the reject-unknown-options guarantee.
- *
- * Kept out of index.ts purely for size. `{{placeholder}}` tokens are rendered by
- * the same substitution pass the Agent tool's description uses, so a
- * user-authored override can interpolate the live agent roster.
- */
-
-/**
- * Rendered with `{{typeList}}` substituted. Keep the prose accurate to what the
- * runtime actually implements — documenting a global we do not ship is worse
- * than documenting nothing, because the script only fails once it is running.
- * `workflow-tool-description.test.ts` pins the parts that can drift: the
- * `agent()` option set, the `resume` exclusions, the effort levels, the caps,
- * and that every example here uses options the runtime actually accepts.
- */
+/** Model-facing `SubagentWorkflow` tool description (rendered with `{{typeList}}` substituted). */
 export const fullWorkflowToolDescription = `Execute a workflow script that orchestrates multiple subagents deterministically. Workflows run in the background — this tool returns immediately with a task ID, and you are notified when the workflow completes. Use /agents → Workflows to watch live progress.
 
 A workflow structures work across many agents — to be comprehensive (decompose and cover in parallel), to be confident (independent perspectives and adversarial checks before committing), or to take on scale one context can't hold (migrations, audits, broad sweeps). The script is where you encode that structure: what fans out, what verifies, what synthesizes.

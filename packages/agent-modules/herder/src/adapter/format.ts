@@ -1,15 +1,15 @@
 import { INLINE_TEXT_LIMIT } from "../config.ts";
 import type { CheckResult, IntegrateResult, StepResult } from "../types.ts";
+import { shortSha } from "../utils.ts";
 import type { DeliveryOutcome, VerifyOutcome } from "./runtime.ts";
 
-const short = (sha: string | undefined) => (sha ? sha.slice(0, 12) : "—");
 const indent = (text: string) => text.split("\n").map((line) => `    ${line}`).join("\n");
 
 export function describeChecks(checks: readonly CheckResult[]): string {
 	if (!checks.length) return "No checks ran.";
-	return checks.map((check) => {
-		const outcome = check.passed ? "passed" : check.timedOut ? "timed out" : `failed (exit ${check.exitCode})`;
-		return `- ${check.id} ${outcome} at ${short(check.commit)} in ${Math.round(check.durationMs / 100) / 10}s (log ${check.logRef})${check.passed || !check.tail ? "" : `\n${indent(check.tail)}`}`;
+	return checks.map((c) => {
+		const outcome = c.passed ? "passed" : c.timedOut ? "timed out" : `failed (exit ${c.exitCode})`;
+		return `- ${c.id} ${outcome} at ${shortSha(c.commit)} in ${Math.round(c.durationMs / 100) / 10}s (log ${c.logRef})${c.passed || !c.tail ? "" : `\n${indent(c.tail)}`}`;
 	}).join("\n");
 }
 
@@ -30,19 +30,18 @@ export function describeIntegration(result: IntegrateResult): string {
 }
 
 export function describeVerification(outcome: VerifyOutcome): string {
-	const lines = [`Verdict: ${outcome.verdict} at ${short(outcome.head)}${outcome.verifierRan ? " (verifier ran)" : ""}${outcome.reason ? ` — ${outcome.reason}` : ""}`, "Checks:", describeChecks(outcome.checks)];
-	if (outcome.criteria.length) lines.push("Criteria:", ...outcome.criteria.map((criterion) => `- ${criterion.id} ${criterion.status}: ${criterion.evidence}`));
-	if (outcome.gaps.length) lines.push("Gaps (appended to plan.md):", ...outcome.gaps.map((gap) => `- ${gap.kind} [${gap.criteria.join(", ")}]: ${gap.text}`));
+	const lines = [`Verdict: ${outcome.verdict} at ${shortSha(outcome.head)}${outcome.verifierRan ? " (verifier ran)" : ""}${outcome.reason ? ` — ${outcome.reason}` : ""}`, "Checks:", describeChecks(outcome.checks)];
+	if (outcome.criteria.length) lines.push("Criteria:", ...outcome.criteria.map((c) => `- ${c.id} ${c.status}: ${c.evidence}`));
+	if (outcome.gaps.length) lines.push("Gaps (appended to plan.md):", ...outcome.gaps.map((g) => `- ${g.kind} [${g.criteria.join(", ")}]: ${g.text}`));
 	return lines.join("\n");
 }
 
 export function describeDelivery(outcome: DeliveryOutcome): string {
 	const lines = outcome.status !== "delivered"
 		? [`Delivery (${outcome.mode}) ${outcome.status}${outcome.reason ? `: ${outcome.reason}` : ""}.`]
-		: [`Delivered (${outcome.mode}) to ${outcome.target ?? "?"} at ${short(outcome.tip)}${outcome.commits ? `, ${outcome.commits.length} commit(s)` : ""}${outcome.curated ? ", curated" : ""}.`];
+		: [`Delivered (${outcome.mode}) to ${outcome.target ?? "?"} at ${shortSha(outcome.tip)}${outcome.commits ? `, ${outcome.commits.length} commit(s)` : ""}${outcome.curated ? ", curated" : ""}.`];
 	if (outcome.curation) lines.push(`Kept the original series (${outcome.curation}).`);
 	if (outcome.conflicts?.length) lines.push(`Conflicting paths: ${outcome.conflicts.join(", ")}`);
-	if (outcome.status !== "delivered") return lines.join("\n");
-	if (outcome.rebasedOnto) lines.push(`Replayed onto ${short(outcome.rebasedOnto)}; checks at the new tip:`, describeChecks(outcome.checks ?? []));
+	if (outcome.status === "delivered" && outcome.rebasedOnto) lines.push(`Replayed onto ${shortSha(outcome.rebasedOnto)}; checks at the new tip:`, describeChecks(outcome.checks ?? []));
 	return lines.join("\n");
 }

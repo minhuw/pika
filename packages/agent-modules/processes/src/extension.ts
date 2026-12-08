@@ -1,5 +1,3 @@
-// Wiring, with the manager factory passed in so tests can drive it with a fake. One manager serves the whole Node
-// process (see state.ts); each extension instance subscribes for its session between session_start and shutdown.
 import { join } from "node:path";
 import { getAgentDir, getShellConfig, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerBash } from "./bash.ts";
@@ -17,14 +15,12 @@ function startManager(create: CreateManager): ProcessManager {
 	const state = sharedState();
 	const shell = getShellConfig();
 	if (shell.commandTransport === "stdin") throw new Error(`processes: shell ${shell.shell} takes commands on stdin, which process_start does not support.`);
-	const manager = create({ stateDir: join(getAgentDir(), "processes"), shell: { shell: shell.shell, args: shell.args } });
-	state.manager = manager;
+	state.manager = create({ stateDir: join(getAgentDir(), "processes"), shell: { shell: shell.shell, args: shell.args } });
 	if (!state.exitHookInstalled) {
 		state.exitHookInstalled = true;
-		// The last resort on any exit, a crash included: no process group outlives Pi.
 		process.on("exit", () => sharedState().manager?.killAllSync());
 	}
-	return manager;
+	return state.manager;
 }
 
 export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void {
@@ -38,28 +34,17 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void
 
 	pi.on("session_start", (event, ctx) => {
 		const state = sharedState();
-		if (!state.manager) {
-			startManager(create);
-			state.root = instance;
-			state.handoff = false;
-		} else if (state.handoff && event.reason !== "startup") {
+		if (!state.manager || (state.handoff && event.reason !== "startup")) {
+			if (!state.manager) startManager(create);
 			state.root = instance;
 			state.handoff = false;
 		}
 		close?.();
-		const sessionId = ctx.sessionManager.getSessionId();
-		const notifier = createNotifier(pi, ctx, sessionId);
-		const unsubscribe = state.manager!.subscribe((processEvent) => {
-			if (processEvent.type === "changed") announceChange(pi.events);
-			else notifier.handle(processEvent);
-		});
+		const notifier = createNotifier(pi, ctx, ctx.sessionManager.getSessionId());
+		const unsub = state.manager!.subscribe((ev) => (ev.type === "changed" ? announceChange(pi.events) : notifier.handle(ev)));
 		const stopFooter = serveFooter(pi.events, () => sharedState().manager);
 		announceChange(pi.events);
-		close = () => {
-			unsubscribe();
-			stopFooter();
-			notifier.dispose();
-		};
+		close = () => { unsub(); stopFooter(); notifier.dispose(); };
 	});
 
 	pi.on("session_shutdown", async (event, ctx) => {
@@ -67,7 +52,6 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void
 		close = undefined;
 		const state = sharedState();
 		if (state.root !== instance) {
-			// A session that ends for good no longer collects the waits it registered.
 			if (event.reason === "quit" && state.manager) {
 				const sessionId = ctx.sessionManager.getSessionId();
 				for (const [waitId, owner] of state.waits) {
@@ -78,10 +62,7 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void
 			}
 			return;
 		}
-		if (event.reason !== "quit") {
-			state.handoff = true;
-			return;
-		}
+		if (event.reason !== "quit") { state.handoff = true; return; }
 		const manager = state.manager!;
 		state.manager = undefined;
 		state.root = undefined;

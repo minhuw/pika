@@ -8,10 +8,11 @@ import { isStale, readLock } from "../run/lock.ts";
 import { isRunId, runPaths } from "../run/paths.ts";
 import { createRun, listRuns, openRun, type RunStore } from "../run/store.ts";
 import type { DeliveryMode } from "../types.ts";
+import { clip, collapseSpace, lockAgeSeconds } from "../utils.ts";
 import { activateHerderTools } from "./activation.ts";
 import { describeDelivery } from "./format.ts";
 import { auditPrompt, auditSkillDir, PROMPT_TYPE, resumePrompt, skillText, startPrompt, type AuditInvocation, type AuditKind } from "./prompts.ts";
-import { busy, message, unreadableRunError, type Herder, type Held, type Session } from "./session.ts";
+import { busy, message, unreadableRunError, type Held, type Herder, type Session } from "./session.ts";
 import { describeRun, isBlocked, isFinished, isParked, otherUnfinishedLines, parkedLines, planTasks, type RunEntry } from "./status.ts";
 
 export const DELIVERY_MODES: readonly DeliveryMode[] = ["series", "branch", "squash", "uncommitted"];
@@ -36,7 +37,6 @@ type HerderCommand =
 	| { action: "clean"; runId?: string };
 
 export class UsageError extends Error {}
-
 const usage = (problem: string) => new UsageError(`${problem}\n\n${USAGE}`);
 
 function runIdArg(words: string[], name: string): string | undefined {
@@ -45,7 +45,6 @@ function runIdArg(words: string[], name: string): string | undefined {
 	return words[0];
 }
 
-/** `/herder` arguments. Subcommand words are reserved; goal text starting with one needs a leading `--`. */
 export function parseCommand(args: string): HerderCommand {
 	const text = args.trim();
 	if (!text) return { action: "help" };
@@ -59,16 +58,14 @@ export function parseCommand(args: string): HerderCommand {
 		if (first!.startsWith("-")) throw usage(`Unknown option ${first}.`);
 		return { action: "start", goal: text };
 	}
-	switch (first as typeof SUBCOMMANDS[number]) {
+	switch (first as (typeof SUBCOMMANDS)[number]) {
 		case "help":
 			if (rest.length) throw usage("/herder help takes no arguments.");
 			return { action: "help" };
 		case "status": case "resume": case "abort":
 			return { action: first as "status" | "resume" | "abort", runId: runIdArg(rest, first!) };
 		case "deliver": {
-			let mode: DeliveryMode | undefined;
-			let curate = false;
-			let runId: string | undefined;
+			let mode: DeliveryMode | undefined, curate = false, runId: string | undefined;
 			for (const word of rest) {
 				if (word === "--curate" && !curate) curate = true;
 				else if ((DELIVERY_MODES as readonly string[]).includes(word) && !mode) mode = word as DeliveryMode;
@@ -78,29 +75,16 @@ export function parseCommand(args: string): HerderCommand {
 			return { action: "deliver", ...(runId ? { runId } : {}), mode: mode ?? "series", curate };
 		}
 		case "clean":
-			if (rest.length === 1 && rest[0] === "--finished") return { action: "clean" };
-			return { action: "clean", runId: runIdArg(rest, "clean") };
+			return rest.length === 1 && rest[0] === "--finished" ? { action: "clean" } : { action: "clean", runId: runIdArg(rest, "clean") };
 	}
 }
 
-/** A one-line run title from the goal text. */
-function titleOf(goal: string): string {
-	const line = goal.split(/\r?\n/).find((part) => part.trim())?.replace(/\s+/g, " ").trim() ?? "";
-	return line.length <= 100 ? line : `${line.slice(0, 99)}…`;
-}
+const titleOf = (goal: string) => clip(collapseSpace(goal.split(/\r?\n/).find((part) => part.trim()) ?? ""), 100);
 
-/**
- * The repository's head and common directory, refusing without a commit, while this session holds an unparked
- * unfinished run (unless it is blocked under a standing authorization), or while a run's journal cannot be read.
- */
 function startable(herder: Herder, s: Session): { head: string; commonDir: string } {
 	const vcs = herder.vcs(s);
 	let head: string;
-	try {
-		head = vcs.head();
-	} catch {
-		throw new Error("Herder needs a repository with at least one commit.");
-	}
+	try { head = vcs.head(); } catch { throw new Error("Herder needs a repository with at least one commit."); }
 	const commonDir = vcs.commonDir();
 	if (s.held && busy(s.held)) throw new Error(`Run ${s.held.runId} still has a launch or tool call running in this session.`);
 	if (s.held) {
@@ -116,7 +100,11 @@ function startable(herder: Herder, s: Session): { head: string; commonDir: strin
 	return { head, commonDir };
 }
 
-/** Creates a run at HEAD for `goal`, as `/herder <goal>` and `herder_run { action: "start" }` (`fromTool`) do; returns the start prompt. */
+function sendPrompt(herder: Herder, content: string, details: Record<string, unknown>): void {
+	activateHerderTools(herder.pi);
+	herder.pi.sendMessage({ customType: PROMPT_TYPE, display: true, content, details }, { triggerTurn: true, deliverAs: "followUp" });
+}
+
 export function startRun(herder: Herder, s: Session, goal: string, fromTool = false): { runId: string; prompt: string } {
 	const { head, commonDir } = startable(herder, s);
 	const skill = skillText();
@@ -127,19 +115,11 @@ export function startRun(herder: Herder, s: Session, goal: string, fromTool = fa
 		held = herder.hold(s, run.runId, run);
 		herder.runtime(s, held).start();
 	} catch (error) {
-		// A run that never got its refs must not block the next /herder.
 		run.journal.append({ t: "run.finished", status: "failed", reason: `could not start: ${message(error)}` });
 		if (held) herder.release(s);
 		throw error;
 	}
 	return { runId: run.runId, prompt: startPrompt(run, goal, skill, fromTool, herder.standing(s) !== undefined) };
-}
-
-function start(herder: Herder, s: Session, goal: string): string {
-	const { runId, prompt } = startRun(herder, s, goal);
-	activateHerderTools(herder.pi);
-	herder.pi.sendMessage({ customType: PROMPT_TYPE, display: true, content: prompt, details: { runId, action: "start" } }, { triggerTurn: true, deliverAs: "followUp" });
-	return `Started Herder run ${runId}.`;
 }
 
 const AUDIT_EFFORTS = ["quick", "standard", "deep"] as const;
@@ -148,10 +128,8 @@ const AUDIT_WORDS: Record<AuditKind, readonly string[]> = {
 	simplify: [...AUDIT_EFFORTS, "branch", "deletion", "duplication", "abstractions", "flow", "state", "dependencies", "compat", "tooling", "--lang", "--auto"],
 };
 
-/** Words of `args`, keeping quoted phrases (`--lang "Traditional Chinese"`) together. */
-const words = (args: string) => [...args.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((match) => match[1] ?? match[2] ?? match[3]!);
+const words = (args: string) => [...args.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3]!);
 
-/** Lenient `/herder-improve` and `/herder-simplify` arguments: nothing is rejected; the skill asks about what is unclear. */
 export function parseAudit(args: string): AuditInvocation {
 	const invocation: AuditInvocation = { args: args.trim(), auto: false };
 	const focus: string[] = [];
@@ -168,15 +146,6 @@ export function parseAudit(args: string): AuditInvocation {
 	return invocation;
 }
 
-function audit(herder: Herder, s: Session, kind: AuditKind, args: string): string {
-	startable(herder, s);
-	const invocation = parseAudit(args);
-	const repo = herder.vcs(s).topLevel();
-	activateHerderTools(herder.pi);
-	herder.pi.sendMessage({ customType: PROMPT_TYPE, display: true, content: auditPrompt(kind, invocation, repo, herder.standing(s) !== undefined), details: { action: kind, invocation, skillDir: auditSkillDir(kind) } }, { triggerTurn: true, deliverAs: "followUp" });
-	return `Started the read-only /herder-${kind} audit.`;
-}
-
 function resume(herder: Herder, s: Session, runId: string | undefined): string {
 	const commonDir = herder.vcs(s).commonDir();
 	const id = runId ?? herder.implied(s);
@@ -189,31 +158,21 @@ function resume(herder: Herder, s: Session, runId: string | undefined): string {
 	const held = herder.hold(s, id, run);
 	const tasks = planTasks(held.run);
 	held.run.renderProgress(tasks);
-	activateHerderTools(herder.pi);
-	herder.pi.sendMessage({ customType: PROMPT_TYPE, display: true, content: resumePrompt(held.run, held.run.state(), tasks, skill, herder.standing(s) !== undefined), details: { runId: id, action: "resume" } }, { triggerTurn: true, deliverAs: "followUp" });
+	sendPrompt(herder, resumePrompt(held.run, held.run.state(), tasks, skill, herder.standing(s) !== undefined), { runId: id, action: "resume" });
 	return `Resumed Herder run ${id}.`;
 }
 
 function clean(herder: Herder, s: Session, runId: string | undefined): string {
-	const vcs = herder.vcs(s);
-	const commonDir = vcs.commonDir();
-	const deleted: string[] = [];
+	const vcs = herder.vcs(s), commonDir = vcs.commonDir(), deleted: string[] = [];
 	for (const id of runId ? [runId] : listRuns(commonDir)) {
 		let run: RunStore;
-		try {
-			run = openRun(commonDir, id);
-		} catch (error) {
-			if (runId) throw error;
-			continue;
-		}
-		// A run whose journal cannot be read goes only when named: nothing can resume or abort it.
+		try { run = openRun(commonDir, id); } catch (error) { if (runId) throw error; continue; }
 		let state: RunState | undefined;
 		try { state = run.state(); } catch { if (!runId) continue; }
 		if (!state) {
-			// Its lock is all that says another session still works in it.
 			const lock = readLock(run.paths.lock);
 			if (lock && lock.sessionId !== herder.lockId(s) && !isStale(lock, herder.now())) {
-				const age = Math.round((herder.now().getTime() - Date.parse(lock.heartbeatAt)) / 1000);
+				const age = lockAgeSeconds(lock.heartbeatAt, herder.now());
 				throw new Error(`Herder run ${id} is in use: run is locked by session ${lock.sessionId} (pid ${lock.pid} on ${lock.host}, heartbeat ${age}s ago). It can be deleted once that heartbeat is older than ${LOCK_STALE_MS / 60_000} minutes.`);
 			}
 		}
@@ -232,29 +191,27 @@ function clean(herder: Herder, s: Session, runId: string | undefined): string {
 	return deleted.length ? `Deleted ${deleted.length} Herder run(s): ${deleted.join(", ")}.` : "No finished Herder runs to delete.";
 }
 
-/** `/herder status` and `herder_run { action: "status" }`: the run, then parked runs and any other unfinished runs. */
 export function statusReport(herder: Herder, s: Session, runId: string | undefined, unfinished: readonly RunEntry[] = herder.unfinished(s)): string {
 	const run = herder.peek(s, runId);
 	if (!run) return "No Herder runs in this repository.";
-	const commonDir = herder.vcs(s).commonDir();
-	const sessionId = herder.lockId(s);
+	const commonDir = herder.vcs(s).commonDir(), sessionId = herder.lockId(s);
 	const text = describeRun(run, run.state(), planTasks(run), { lock: readLock(run.paths.lock), sessionId, launch: s.held?.runId === run.runId ? s.held.launch?.launch : undefined, now: herder.now() });
 	return [text, ...parkedLines(unfinished), ...otherUnfinishedLines(unfinished, run.runId, (id) => readLock(runPaths(commonDir, id).lock), sessionId)].join("\n");
+}
+
+function completeWords(prefix: string, optionsFor: (prior: string[]) => readonly string[]) {
+	const typed = prefix.trimStart().split(/\s+/);
+	const last = typed.pop() ?? "";
+	const options = optionsFor(typed);
+	if (options.includes(last)) return null;
+	const items = options.filter((item) => item.startsWith(last) && !typed.includes(item));
+	return items.length ? items.map((item) => ({ value: [...typed, item].join(" "), label: item })) : null;
 }
 
 export function registerCommands(pi: ExtensionAPI, herder: Herder): void {
 	pi.registerCommand("herder", {
 		description: "Durable, verified coding runs: /herder <goal> | status | resume | deliver [runId] [mode] [--curate] | abort | clean",
-		getArgumentCompletions: (prefix) => {
-			const words = prefix.trimStart().split(/\s+/);
-			const last = words.pop() ?? "";
-			const options: readonly string[] = !words.length ? SUBCOMMANDS : words[0] === "deliver" ? [...DELIVERY_MODES, "--curate"] : [];
-			// A word typed in full gets no menu: an open menu takes the Enter that should run the command.
-			if (options.includes(last)) return null;
-			const items = options.filter((item) => item.startsWith(last) && !words.includes(item));
-			// A completion replaces every argument, so it keeps the words before the last.
-			return items.length ? items.map((item) => ({ value: [...words, item].join(" "), label: item })) : null;
-		},
+		getArgumentCompletions: (prefix) => completeWords(prefix, (prior) => !prior.length ? SUBCOMMANDS : prior[0] === "deliver" ? [...DELIVERY_MODES, "--curate"] : []),
 		handler: async (args: string, ctx: ExtensionCommandContext) => {
 			pi.appendEntry("pi-extensions.command", { command: "herder", kind: "extension", extension: "herder" });
 			try {
@@ -262,7 +219,12 @@ export function registerCommands(pi: ExtensionAPI, herder: Herder): void {
 				if (command.action === "help") { ctx.ui.notify(USAGE, "info"); return; }
 				const s = herder.session(ctx);
 				switch (command.action) {
-					case "start": ctx.ui.notify(start(herder, s, command.goal), "info"); break;
+					case "start": {
+						const { runId, prompt } = startRun(herder, s, command.goal);
+						sendPrompt(herder, prompt, { runId, action: "start" });
+						ctx.ui.notify(`Started Herder run ${runId}.`, "info");
+						break;
+					}
 					case "status": ctx.ui.notify(statusReport(herder, s, command.runId), "info"); break;
 					case "resume": ctx.ui.notify(resume(herder, s, command.runId), "info"); break;
 					case "abort": {
@@ -272,8 +234,7 @@ export function registerCommands(pi: ExtensionAPI, herder: Herder): void {
 					}
 					case "clean": ctx.ui.notify(clean(herder, s, command.runId), "info"); break;
 					case "deliver": {
-						const held = command.runId ? herder.hold(s, command.runId) : herder.current(s);
-						const outcome = await herder.deliver(s, held, { mode: command.mode, curate: command.curate });
+						const outcome = await herder.deliver(s, herder.select(s, command.runId), { mode: command.mode, curate: command.curate });
 						ctx.ui.notify(describeDelivery(outcome), outcome.status === "delivered" ? "info" : "warning");
 						break;
 					}
@@ -290,19 +251,16 @@ export function registerCommands(pi: ExtensionAPI, herder: Herder): void {
 	for (const kind of ["improve", "simplify"] as const) {
 		pi.registerCommand(`herder-${kind}`, {
 			description: audits[kind],
-			getArgumentCompletions: (prefix) => {
-				const typed = prefix.trimStart().split(/\s+/);
-				const last = typed.pop() ?? "";
-				// A word typed in full gets no menu: an open menu takes the Enter that should run the command.
-				if (AUDIT_WORDS[kind].includes(last)) return null;
-				const items = AUDIT_WORDS[kind].filter((word) => word.startsWith(last) && !typed.includes(word));
-				return items.length ? items.map((word) => ({ value: [...typed, word].join(" "), label: word })) : null;
-			},
+			getArgumentCompletions: (prefix) => completeWords(prefix, () => AUDIT_WORDS[kind]),
 			handler: async (args: string, ctx: ExtensionCommandContext) => {
 				pi.appendEntry("pi-extensions.command", { command: `herder-${kind}`, kind: "extension", extension: "herder" });
 				try {
 					if (!ctx.hasUI) throw new Error(`/herder-${kind} needs an interactive session (TUI or RPC): the audit ends in a run you approve.`);
-					ctx.ui.notify(audit(herder, herder.session(ctx), kind, args), "info");
+					const s = herder.session(ctx);
+					startable(herder, s);
+					const invocation = parseAudit(args);
+					sendPrompt(herder, auditPrompt(kind, invocation, herder.vcs(s).topLevel(), herder.standing(s) !== undefined), { action: kind, invocation, skillDir: auditSkillDir(kind) });
+					ctx.ui.notify(`Started the read-only /herder-${kind} audit.`, "info");
 				} catch (error) {
 					ctx.ui.notify(message(error), "error");
 				}

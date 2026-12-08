@@ -4,27 +4,17 @@ export type MagpieGatewayOriginResult =
 	| { ok: false; reason: "unsafe-origin"; url: URL }
 	| { ok: false; reason: "invalid-path"; url: URL };
 
-export function parseMagpieGatewayOrigin(
-	input: string,
-	options: { allowV1: boolean },
-): MagpieGatewayOriginResult {
+export function parseMagpieGatewayOrigin(input: string, options: { allowV1: boolean }): MagpieGatewayOriginResult {
 	let url: URL;
 	try {
 		url = new URL(input);
 	} catch {
 		return { ok: false, reason: "invalid-url" };
 	}
-	if (
-		!["http:", "https:"].includes(url.protocol) ||
-		url.username ||
-		url.password ||
-		url.href.includes("?") ||
-		url.href.includes("#")
-	) {
+	if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.href.includes("?") || url.href.includes("#")) {
 		return { ok: false, reason: "unsafe-origin", url };
 	}
-	const validPath = options.allowV1 ? /^\/(?:v1\/?)?$/.test(url.pathname) : url.pathname === "/";
-	if (!validPath) {
+	if (!(options.allowV1 ? /^\/(?:v1\/?)?$/.test(url.pathname) : url.pathname === "/")) {
 		return { ok: false, reason: "invalid-path", url };
 	}
 	return { ok: true, url, origin: url.origin };

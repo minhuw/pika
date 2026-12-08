@@ -1,35 +1,11 @@
-import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { type ExtensionAPI, SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import {
-	SessionManager,
-	type ExtensionAPI,
-	type ExtensionContext,
-	type ExtensionFactory,
-	type ToolCallEventResult,
-} from "@earendil-works/pi-coding-agent";
-import { runScratchGc } from "../gc.ts";
-import scratchExtension, {
-	CHILD_SESSION_HOOKS,
-	SESSION_LINK_TYPE,
-	type ChildSessionHook,
-} from "../index.ts";
-import {
-	agentBrowserExternalPaths,
-	agentDesktopExternalPaths,
-	bashExternalWritePaths,
-	bashWritePaths,
-} from "./support/policy-helpers.ts";
-import {
-	createScratchSandbox,
-	startScratchSession,
-	type ScratchSandbox,
-} from "./support/session-harness.ts";
+import scratchExtension, { CHILD_SESSION_HOOKS, type ChildSessionHook, SESSION_LINK_TYPE } from "../index.ts";
 import {
 	allowProjectPath,
 	denyProjectPath,
@@ -42,7 +18,6 @@ import {
 	readProjectPolicy,
 	resolveCanonicalPath,
 	resolveGitCommonDirs,
-	scratchDir,
 } from "../policy.ts";
 import {
 	inspectScratchSafety,
@@ -52,1929 +27,1084 @@ import {
 	readRegistry,
 	registerProjectInIndex,
 	releaseScratch,
+	SCRATCH_LIMITS,
+	type ScratchEntry,
 	setScratchPin,
 	syncScratchDirs,
 	touchScratch,
-	SCRATCH_LIMITS,
 } from "../registry.ts";
+import { agentBrowserExternalPaths, agentDesktopExternalPaths, bashExternalWritePaths, bashWritePaths } from "./support/policy-helpers.ts";
+import {
+	assertAllowedUnprompted,
+	assertBlockedAndPrompted,
+	commitFile,
+	createBareRemote,
+	createScratchSandbox,
+	ed,
+	expectContains,
+	git,
+	initGitRepo,
+	loadToolCallHandler,
+	makeHandlerCtx,
+	pinTempHome,
+	type ScratchSandbox,
+	sc,
+	sh,
+	type ToolCallHandler,
+	w,
+} from "./support/session-harness.ts";
 
-function git(cwd: string, args: string[]): string {
-	return execFileSync("git", args, {
-		cwd,
-		encoding: "utf8",
-		stdio: ["ignore", "pipe", "pipe"],
-	}).trim();
-}
-
-function initGitRepo(dir: string): void {
-	fs.mkdirSync(dir, { recursive: true });
-	git(dir, ["init"]);
-	git(dir, ["config", "user.email", "test@example.com"]);
-	git(dir, ["config", "user.name", "Test User"]);
-}
-
-function commitFile(dir: string, relPath: string, content: string, message = `commit ${relPath}`): void {
-	const full = path.join(dir, relPath);
-	fs.mkdirSync(path.dirname(full), { recursive: true });
-	fs.writeFileSync(full, content, "utf8");
-	git(dir, ["add", relPath]);
-	git(dir, ["commit", "-m", message]);
-}
-
-let sandbox: ScratchSandbox;
-let sandboxRoot: string;
-let projectCwd: string;
-let outsideDir: string;
-let agentDir: string;
-let sessionDir: string;
-
+let sb: ScratchSandbox;
 beforeEach(async () => {
-	sandbox = await createScratchSandbox("pi-workspace-test-");
-	({ sandboxRoot, projectCwd, outsideDir, agentDir, sessionDir } = sandbox);
+	sb = await createScratchSandbox("pi-workspace-test-");
 });
+afterEach(async () => sb.cleanup());
 
-afterEach(async () => {
-	await sandbox.cleanup();
-});
+const getChildHooks = () => [...((globalThis as Record<symbol, Set<ChildSessionHook> | undefined>)[CHILD_SESSION_HOOKS] ?? [])];
+const expectBashExt = (cases: readonly [string, readonly string[]][]) => {
+	for (const [cmd, expected] of cases) expect(bashExternalWritePaths(cmd, sb.projectCwd), cmd).toEqual(expected);
+};
+const expectBashAll = (cmds: readonly string[], expected: readonly string[]) => {
+	for (const cmd of cmds) expect(bashExternalWritePaths(cmd, sb.projectCwd), cmd).toEqual(expected);
+};
+const expectTargets = (
+	fn: (argv: readonly string[], cwd: string) => string[],
+	cases: readonly (readonly [readonly string[], readonly string[]])[],
+) => {
+	for (const [argv, expected] of cases) expect(fn(argv, sb.projectCwd), JSON.stringify(argv)).toEqual(expected);
+};
+const expectSafety = async (entry: ScratchEntry, expected: Record<string, unknown>, opts?: Parameters<typeof inspectScratchSafety>[1]) =>
+	expect(await inspectScratchSafety(entry, opts)).toMatchObject(expected);
 
 describe("policy.ts — path canonicalization, access policy, and bash extraction", () => {
 	it("creates <cwd>/.pi/scratch/.gitignore with '*' without touching <cwd>/.gitignore", async () => {
-		const wsDir = await ensureScratchClosure(projectCwd);
-		expect(wsDir).toBe(scratchDir(projectCwd));
-		const gitignore = await readFile(path.join(wsDir, ".gitignore"), "utf8");
-		expect(gitignore).toBe("*\n");
-		expect(fs.existsSync(path.join(projectCwd, ".gitignore"))).toBe(false);
+		const wsDir = await ensureScratchClosure(sb.projectCwd);
+		expect(wsDir).toBe(sb.ws());
+		expect(await readFile(path.join(wsDir, ".gitignore"), "utf8")).toBe("*\n");
+		expect(fs.existsSync(path.join(sb.projectCwd, ".gitignore"))).toBe(false);
 	});
 
 	it("expands ~ and $HOME and resolves symlinks (including broken symlinks) escaping <cwd>", async () => {
-		expect(resolveCanonicalPath("~/some-test-dir")).toBe(
-			path.join(resolveCanonicalPath(os.homedir()), "some-test-dir"),
-		);
-		expect(resolveCanonicalPath("$HOME/some-test-dir")).toBe(
-			path.join(resolveCanonicalPath(os.homedir()), "some-test-dir"),
-		);
+		const homeTarget = path.join(resolveCanonicalPath(os.homedir()), "some-test-dir");
+		expect([resolveCanonicalPath("~/some-test-dir"), resolveCanonicalPath("$HOME/some-test-dir")]).toEqual([homeTarget, homeTarget]);
 
-		const symlinkPath = path.join(projectCwd, "escape-link");
-		await symlink(outsideDir, symlinkPath);
-		const resolvedViaSymlink = resolveCanonicalPath(path.join(symlinkPath, "nested", "file.txt"), projectCwd);
-		expect(resolvedViaSymlink).toBe(path.join(resolveCanonicalPath(outsideDir), "nested", "file.txt"));
-		expect(isSubpath(projectCwd, resolvedViaSymlink)).toBe(false);
-
-		const brokenSymlink = path.join(projectCwd, "broken-escape");
-		await symlink(path.join(outsideDir, "non-existent-target"), brokenSymlink);
-		const resolvedBroken = resolveCanonicalPath(path.join(brokenSymlink, "file.txt"), projectCwd);
-		expect(resolvedBroken).toBe(
-			path.join(resolveCanonicalPath(outsideDir), "non-existent-target", "file.txt"),
-		);
-		expect(isSubpath(projectCwd, resolvedBroken)).toBe(false);
+		const [link, broken] = [path.join(sb.projectCwd, "escape-link"), path.join(sb.projectCwd, "broken-escape")];
+		await Promise.all([symlink(sb.outsideDir, link), symlink(path.join(sb.outsideDir, "non-existent-target"), broken)]);
+		const viaLink = resolveCanonicalPath(path.join(link, "nested", "file.txt"), sb.projectCwd);
+		const viaBroken = resolveCanonicalPath(path.join(broken, "file.txt"), sb.projectCwd);
+		expect(viaLink).toBe(path.join(resolveCanonicalPath(sb.outsideDir), "nested", "file.txt"));
+		expect(viaBroken).toBe(path.join(resolveCanonicalPath(sb.outsideDir), "non-existent-target", "file.txt"));
+		expect([isSubpath(sb.projectCwd, viaLink), isSubpath(sb.projectCwd, viaBroken)]).toEqual([false, false]);
 	});
 
 	it("evaluates path access for <cwd>, .pi/scratch, /tmp, symlinks, and allowed paths", async () => {
-		expect(evaluatePathAccess({ targetPath: "src/index.ts", cwd: projectCwd }).allowed).toBe(true);
-		expect(
-			evaluatePathAccess({ targetPath: ".pi/scratch/exp1/repo/file.ts", cwd: projectCwd }).allowed,
-		).toBe(true);
-		expect(evaluatePathAccess({ targetPath: "/tmp/ephemeral-artifact.json", cwd: projectCwd }).allowed).toBe(
-			true,
-		);
+		for (const p of ["src/index.ts", ".pi/scratch/exp1/repo/file.ts", "/tmp/ephemeral-artifact.json"])
+			expect(evaluatePathAccess({ targetPath: p, cwd: sb.projectCwd }).allowed, p).toBe(true);
+		const denied = evaluatePathAccess({ targetPath: path.join(sb.outsideDir, "secret.txt"), cwd: sb.projectCwd });
+		expect(denied.allowed).toBe(false);
+		expect(denied.reason).toContain("outside the project working directory");
+		expect(evaluatePathAccess({ targetPath: "~/projects/leaked-clone", cwd: sb.projectCwd }).allowed).toBe(false);
 
-		const deniedSibling = evaluatePathAccess({
-			targetPath: path.join(outsideDir, "secret.txt"),
-			cwd: projectCwd,
+		const link = path.join(sb.projectCwd, "link-out");
+		await symlink(sb.outsideDir, link);
+		expect(evaluatePathAccess({ targetPath: path.join(link, "escape.txt"), cwd: sb.projectCwd }).allowed).toBe(false);
+
+		const canonicalOut = await allowProjectPath(sb.projectCwd, sb.outsideDir);
+		const policy = await readProjectPolicy(sb.projectCwd);
+		expect(policy.allowedPaths).toContain(canonicalOut);
+		const allowed = evaluatePathAccess({
+			targetPath: path.join(sb.outsideDir, "secret.txt"),
+			cwd: sb.projectCwd,
+			projectAllowed: policy.allowedPaths,
 		});
-		expect(deniedSibling.allowed).toBe(false);
-		expect(deniedSibling.reason).toContain("outside the project working directory");
-
-		const deniedHome = evaluatePathAccess({
-			targetPath: "~/projects/leaked-clone",
-			cwd: projectCwd,
-		});
-		expect(deniedHome.allowed).toBe(false);
-
-		const symlinkPath = path.join(projectCwd, "link-out");
-		await symlink(outsideDir, symlinkPath);
-		expect(
-			evaluatePathAccess({
-				targetPath: path.join(symlinkPath, "escape.txt"),
-				cwd: projectCwd,
-			}).allowed,
-		).toBe(false);
-
-		// Allow project path persists to policy.json and grants access
-		const canonicalOutside = await allowProjectPath(projectCwd, outsideDir);
-		const policy = await readProjectPolicy(projectCwd);
-		expect(policy.allowedPaths).toContain(canonicalOutside);
-		expect(
-			evaluatePathAccess({
-				targetPath: path.join(outsideDir, "secret.txt"),
-				cwd: projectCwd,
-				projectAllowed: policy.allowedPaths,
-			}).allowed,
-		).toBe(true);
-
-		// Deny project path revokes access
-		await denyProjectPath(projectCwd, outsideDir);
-		const updatedPolicy = await readProjectPolicy(projectCwd);
-		expect(updatedPolicy.allowedPaths).not.toContain(canonicalOutside);
+		expect(allowed.allowed).toBe(true);
+		await denyProjectPath(sb.projectCwd, sb.outsideDir);
+		expect((await readProjectPolicy(sb.projectCwd)).allowedPaths).not.toContain(canonicalOut);
 	});
 
 	it("validates .git file resolution without ../.. fallback and preserves linked worktree common-dir access", async () => {
-		// (a) --separate-git-dir repo: .git file has no commondir; allow only the validated gitdir, never ../..
-		const sepWork = path.join(sandboxRoot, "sep-work");
-		const sepGitDir = path.join(outsideDir, "nested", "sep-git");
-		await mkdir(path.dirname(sepGitDir), { recursive: true });
-		git(sandboxRoot, ["init", `--separate-git-dir=${sepGitDir}`, sepWork]);
+		const check = (cwd: string, targetPath: string, expected: boolean) =>
+			expect(evaluatePathAccess({ targetPath, cwd }).allowed, `${cwd} -> ${targetPath}`).toBe(expected);
 
-		const canonicalSepGit = resolveCanonicalPath(sepGitDir);
-		expect(resolveGitCommonDirs(sepWork)).toEqual([canonicalSepGit]);
-		expect(
-			evaluatePathAccess({ targetPath: path.join(sepGitDir, "refs", "heads", "main"), cwd: sepWork }).allowed,
-		).toBe(true);
-		expect(
-			evaluatePathAccess({ targetPath: path.join(outsideDir, "secret.txt"), cwd: sepWork }).allowed,
-		).toBe(false);
-		expect(
-			evaluatePathAccess({ targetPath: path.join(outsideDir, "nested", "sibling.txt"), cwd: sepWork }).allowed,
-		).toBe(false);
+		const [sepWork, sepGit] = [path.join(sb.sandboxRoot, "sep-work"), path.join(sb.outsideDir, "nested", "sep-git")];
+		await mkdir(path.dirname(sepGit), { recursive: true });
+		git(sb.sandboxRoot, ["init", `--separate-git-dir=${sepGit}`, sepWork]);
+		expect(resolveGitCommonDirs(sepWork)).toEqual([resolveCanonicalPath(sepGit)]);
+		check(sepWork, path.join(sepGit, "refs", "heads", "main"), true);
+		check(sepWork, path.join(sb.outsideDir, "secret.txt"), false);
+		check(sepWork, path.join(sb.outsideDir, "nested", "sibling.txt"), false);
 
-		// (b) Forged .git file pointing to a non-git directory is rejected (neither target nor ../.. is allowed)
-		const forgedWork = path.join(sandboxRoot, "forged-work");
-		const nonGitTarget = path.join(outsideDir, "deep", "plain-dir");
-		await mkdir(forgedWork, { recursive: true });
-		await mkdir(nonGitTarget, { recursive: true });
-		await writeFile(path.join(forgedWork, ".git"), `gitdir: ${nonGitTarget}\n`, "utf8");
-
+		const [forgedWork, nonGit] = [path.join(sb.sandboxRoot, "forged-work"), path.join(sb.outsideDir, "deep", "plain-dir")];
+		await Promise.all([mkdir(forgedWork, { recursive: true }), mkdir(nonGit, { recursive: true })]);
+		await writeFile(path.join(forgedWork, ".git"), `gitdir: ${nonGit}\n`, "utf8");
 		expect(resolveGitCommonDirs(forgedWork)).toEqual([]);
-		expect(
-			evaluatePathAccess({ targetPath: path.join(nonGitTarget, "file.txt"), cwd: forgedWork }).allowed,
-		).toBe(false);
-		expect(
-			evaluatePathAccess({ targetPath: path.join(outsideDir, "secret.txt"), cwd: forgedWork }).allowed,
-		).toBe(false);
+		check(forgedWork, path.join(nonGit, "file.txt"), false);
+		check(forgedWork, path.join(sb.outsideDir, "secret.txt"), false);
 
-		// Forged .git file pointing to a dir with HEAD + commondir pointing to a non-git ancestor is also rejected
-		const fakeWtMeta = path.join(outsideDir, "fake-meta", "wt");
-		await mkdir(fakeWtMeta, { recursive: true });
-		await writeFile(path.join(fakeWtMeta, "HEAD"), "ref: refs/heads/main\n", "utf8");
-		await writeFile(path.join(fakeWtMeta, "commondir"), "../..\n", "utf8");
-		await writeFile(path.join(forgedWork, ".git"), `gitdir: ${fakeWtMeta}\n`, "utf8");
-
+		const fakeWt = path.join(sb.outsideDir, "fake-meta", "wt");
+		await mkdir(fakeWt, { recursive: true });
+		await Promise.all([
+			writeFile(path.join(fakeWt, "HEAD"), "ref: refs/heads/main\n", "utf8"),
+			writeFile(path.join(fakeWt, "commondir"), "../..\n", "utf8"),
+			writeFile(path.join(forgedWork, ".git"), `gitdir: ${fakeWt}\n`, "utf8"),
+		]);
 		expect(resolveGitCommonDirs(forgedWork)).toEqual([]);
-		expect(
-			evaluatePathAccess({ targetPath: path.join(fakeWtMeta, "index"), cwd: forgedWork }).allowed,
-		).toBe(false);
-		expect(
-			evaluatePathAccess({ targetPath: path.join(outsideDir, "secret.txt"), cwd: forgedWork }).allowed,
-		).toBe(false);
+		check(forgedWork, path.join(fakeWt, "index"), false);
+		check(forgedWork, path.join(sb.outsideDir, "secret.txt"), false);
 
-		// Symlinked .git pointing to a non-git external directory is also rejected
-		const symlinkWork = path.join(sandboxRoot, "symlink-git-work");
+		const symlinkWork = path.join(sb.sandboxRoot, "symlink-git-work");
 		await mkdir(symlinkWork, { recursive: true });
-		await symlink(nonGitTarget, path.join(symlinkWork, ".git"));
+		await symlink(nonGit, path.join(symlinkWork, ".git"));
 		expect(resolveGitCommonDirs(symlinkWork)).toEqual([]);
-		expect(
-			evaluatePathAccess({ targetPath: path.join(nonGitTarget, "file.txt"), cwd: symlinkWork }).allowed,
-		).toBe(false);
+		check(symlinkWork, path.join(nonGit, "file.txt"), false);
 
-		// (d) Normal linked worktree with valid gitdir + commondir continues to allow git metadata access
-		const mainRepo = path.join(outsideDir, "main-repo");
+		const mainRepo = path.join(sb.outsideDir, "main-repo");
 		initGitRepo(mainRepo);
 		commitFile(mainRepo, "README.md", "hello\n");
-		const linkedWt = path.join(sandboxRoot, "linked-wt");
+		const linkedWt = path.join(sb.sandboxRoot, "linked-wt");
 		git(mainRepo, ["worktree", "add", "-b", "wt-branch", linkedWt, "HEAD"]);
-		const linkedSubdir = path.join(linkedWt, "nested", "sub");
-		await mkdir(linkedSubdir, { recursive: true });
-
-		const canonicalMainGit = resolveCanonicalPath(path.join(mainRepo, ".git"));
-		const canonicalWtGit = resolveCanonicalPath(path.join(mainRepo, ".git", "worktrees", "linked-wt"));
-		expect(resolveGitCommonDirs(linkedWt)).toEqual([canonicalWtGit, canonicalMainGit]);
-		expect(resolveGitCommonDirs(linkedSubdir)).toEqual([canonicalWtGit, canonicalMainGit]);
-		expect(
-			evaluatePathAccess({ targetPath: path.join(canonicalWtGit, "index"), cwd: linkedWt }).allowed,
-		).toBe(true);
-		expect(
-			evaluatePathAccess({ targetPath: path.join(canonicalMainGit, "refs", "heads", "wt-branch"), cwd: linkedWt }).allowed,
-		).toBe(true);
-		expect(
-			evaluatePathAccess({ targetPath: path.join(canonicalMainGit, "objects", "pack"), cwd: linkedSubdir }).allowed,
-		).toBe(true);
-		// Working tree files in the main repo outside .git remain denied
-		expect(
-			evaluatePathAccess({ targetPath: path.join(mainRepo, "README.md"), cwd: linkedWt }).allowed,
-		).toBe(false);
-		expect(
-			evaluatePathAccess({ targetPath: path.join(outsideDir, "secret.txt"), cwd: linkedWt }).allowed,
-		).toBe(false);
+		const linkedSub = path.join(linkedWt, "nested", "sub");
+		await mkdir(linkedSub, { recursive: true });
+		const mainGit = resolveCanonicalPath(path.join(mainRepo, ".git"));
+		const wtGit = resolveCanonicalPath(path.join(mainRepo, ".git", "worktrees", "linked-wt"));
+		expect(resolveGitCommonDirs(linkedWt)).toEqual([wtGit, mainGit]);
+		expect(resolveGitCommonDirs(linkedSub)).toEqual([wtGit, mainGit]);
+		check(linkedWt, path.join(wtGit, "index"), true);
+		check(linkedWt, path.join(mainGit, "refs", "heads", "wt-branch"), true);
+		check(linkedSub, path.join(mainGit, "objects", "pack"), true);
+		check(linkedWt, path.join(mainRepo, "README.md"), false);
+		check(linkedWt, path.join(sb.outsideDir, "secret.txt"), false);
 	});
 
 	it("extracts external write targets from bash commands while permitting internal and /tmp writes", () => {
-		expect(bashExternalWritePaths("mkdir -p ~/projects/new-repo", projectCwd)).toEqual([
-			resolveCanonicalPath("~/projects/new-repo", projectCwd),
+		const out = resolveCanonicalPath(sb.outsideDir);
+		const o = (...parts: string[]) => path.join(out, ...parts);
+		const d = sb.outsideDir;
+		expectBashExt([
+			["mkdir -p ~/projects/new-repo", [resolveCanonicalPath("~/projects/new-repo", sb.projectCwd)]],
+			[`git clone https://github.com/example/repo.git ${d}/repo`, [o("repo")]],
+			["git worktree add ../wt-leak HEAD", [path.join(resolveCanonicalPath(sb.sandboxRoot), "wt-leak")]],
+			[`cd ${d} && touch created.txt`, [o("created.txt")]],
+			[`echo "hello" > ${d}/out.log`, [o("out.log")]],
+			[`dd if=/dev/zero of=${d}/disk.img`, [o("disk.img")]],
+			[`tar -czf ${d}/out.tgz src`, [o("out.tgz")]],
+			[`tar cf ${d}/out.tar src`, [o("out.tar")]],
 		]);
-
-		expect(
-			bashExternalWritePaths(
-				`git clone https://github.com/example/repo.git ${outsideDir}/repo`,
-				projectCwd,
-			),
-		).toEqual([path.join(resolveCanonicalPath(outsideDir), "repo")]);
-
-		expect(
-			bashExternalWritePaths("git worktree add ../wt-leak HEAD", projectCwd),
-		).toEqual([path.join(resolveCanonicalPath(sandboxRoot), "wt-leak")]);
-
-		expect(
-			bashExternalWritePaths(`cd ${outsideDir} && touch created.txt`, projectCwd),
-		).toEqual([path.join(resolveCanonicalPath(outsideDir), "created.txt")]);
-
-		expect(
-			bashExternalWritePaths(`echo "hello" > ${outsideDir}/out.log`, projectCwd),
-		).toEqual([path.join(resolveCanonicalPath(outsideDir), "out.log")]);
-
-		// dd, tar, unzip, and npm/pnpm/yarn explicit target options are inspected without a preceding cd
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-		for (const [command, target] of [
-			[`dd if=/dev/zero of=${outsideDir}/disk.img`, path.join(canonicalOutside, "disk.img")],
-			[`tar -xzf archive.tgz -C ${outsideDir}`, canonicalOutside],
-			[`tar xf archive.tar --directory=${outsideDir}`, canonicalOutside],
-			[`tar -czf ${outsideDir}/out.tgz src`, path.join(canonicalOutside, "out.tgz")],
-			[`tar cf ${outsideDir}/out.tar src`, path.join(canonicalOutside, "out.tar")],
-			[`unzip archive.zip -d ${outsideDir}`, canonicalOutside],
-			[`npm install --prefix ${outsideDir}`, canonicalOutside],
-			[`pnpm -C ${outsideDir} install`, canonicalOutside],
-			[`yarn --cwd ${outsideDir} add left-pad`, canonicalOutside],
-		]) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual([target]);
-		}
-		// Reading an external archive or packing an external directory into the project is not a write outside
-		expect(bashExternalWritePaths(`tar -xzf ${outsideDir}/in.tgz`, projectCwd)).toEqual([]);
-		expect(bashExternalWritePaths(`tar -cf out.tar -C ${outsideDir} .`, projectCwd)).toEqual([]);
-		expect(bashExternalWritePaths("dd if=/dev/zero of=/dev/null count=1", projectCwd)).toEqual([]);
-
-		// Internal and /tmp writes produce no external targets
-		expect(
-			bashExternalWritePaths(
+		expectBashAll(
+			[
+				`tar -xzf archive.tgz -C ${d}`,
+				`tar xf archive.tar --directory=${d}`,
+				`unzip archive.zip -d ${d}`,
+				`npm install --prefix ${d}`,
+				`pnpm -C ${d} install`,
+				`yarn --cwd ${d} add left-pad`,
+			],
+			[out],
+		);
+		expectBashAll(
+			[
+				`tar -xzf ${d}/in.tgz`,
+				`tar -cf out.tar -C ${d} .`,
+				"dd if=/dev/zero of=/dev/null count=1",
 				"mkdir -p .pi/scratch/exp1 && git clone https://github.com/example/repo.git .pi/scratch/exp1/repo",
-				projectCwd,
-			),
-		).toEqual([]);
-		expect(bashExternalWritePaths("echo 'temp' > /tmp/pi-temp-test.txt", projectCwd)).toEqual([]);
-		expect(bashExternalWritePaths(`ls -la ${outsideDir} && git -C ${outsideDir} status`, projectCwd)).toEqual([]);
+				"echo 'temp' > /tmp/pi-temp-test.txt",
+				`ls -la ${d} && git -C ${d} status`,
+			],
+			[],
+		);
 	});
 
 	it("treats ssh remote commands and heredoc bodies as data unless a local shell reads them", () => {
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-		// Remote commands, remote heredoc scripts, script files written for later remote runs, and
-		// quoted or escaped `>` are not local writes.
-		for (const command of [
-			`ssh host "mkdir -p ${outsideDir}/x"`,
-			`ssh host echo hi \\> ${outsideDir}/motd`,
-			`echo ">" ${outsideDir}/x "a>${outsideDir}/y"`,
-			`ssh host <<'EOF'\nmkdir -p ${outsideDir}/x\ncd ${outsideDir}\ntouch built\nEOF`,
-			`ssh -p 2222 user@host bash -s <<EOF\nrm -rf ${outsideDir}/old\nEOF`,
-			`cat <<'EOF' | ssh host bash\necho done >> ${outsideDir}/log\nEOF`,
-			`cat > lab.sh <<'EOS'\npython3 ~/n3/summary.py "$tag" >> ${outsideDir}/results.txt\nEOS\nscp lab.sh host:`,
-			`python3 - <<-PY\n\topen("${outsideDir}/x", "w") > 0\n\tPY`,
-			`ssh host bash <<< "touch ${outsideDir}/x"`,
-		]) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual([]);
-		}
-
-		// Local writes around heredocs, local shells reading heredocs, and lines after arithmetic `<<` are still inspected.
-		for (const [command, target] of [
-			[`ssh host 'cat /etc/hosts' > ${outsideDir}/hosts`, path.join(canonicalOutside, "hosts")],
-			[`cat > ${outsideDir}/conf <<EOF\nkey=1\nEOF`, path.join(canonicalOutside, "conf")],
-			[`ssh host <<EOF\nls\nEOF\ntouch ${outsideDir}/after`, path.join(canonicalOutside, "after")],
-			[`bash <<'EOF'\nmkdir -p ${outsideDir}/x\nEOF`, path.join(canonicalOutside, "x")],
-			[`cat <<EOF | sudo sh\ntouch ${outsideDir}/y\nEOF`, path.join(canonicalOutside, "y")],
-			[`echo $((1 << 2))\ntouch ${outsideDir}/z`, path.join(canonicalOutside, "z")],
-			[`bash <<< "touch ${outsideDir}/s"`, path.join(canonicalOutside, "s")],
-			[`cat <<EOF\n$(touch ${outsideDir}/e)\nEOF`, path.join(canonicalOutside, "e")],
-		]) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual([target]);
-		}
+		const out = resolveCanonicalPath(sb.outsideDir);
+		const d = sb.outsideDir;
+		expectBashAll(
+			[
+				`ssh host "mkdir -p ${d}/x"`,
+				`ssh host echo hi \\> ${d}/motd`,
+				`echo ">" ${d}/x "a>${d}/y"`,
+				`ssh host <<'EOF'\nmkdir -p ${d}/x\ncd ${d}\ntouch built\nEOF`,
+				`ssh -p 2222 user@host bash -s <<EOF\nrm -rf ${d}/old\nEOF`,
+				`cat <<'EOF' | ssh host bash\necho done >> ${d}/log\nEOF`,
+				`cat > lab.sh <<'EOS'\npython3 ~/n3/summary.py "$tag" >> ${d}/results.txt\nEOS\nscp lab.sh host:`,
+				`python3 - <<-PY\n\topen("${d}/x", "w") > 0\n\tPY`,
+				`ssh host bash <<< "touch ${d}/x"`,
+			],
+			[],
+		);
+		expectBashExt([
+			[`ssh host 'cat /etc/hosts' > ${d}/hosts`, [path.join(out, "hosts")]],
+			[`cat > ${d}/conf <<EOF\nkey=1\nEOF`, [path.join(out, "conf")]],
+			[`ssh host <<EOF\nls\nEOF\ntouch ${d}/after`, [path.join(out, "after")]],
+			[`bash <<'EOF'\nmkdir -p ${d}/x\nEOF`, [path.join(out, "x")]],
+			[`cat <<EOF | sudo sh\ntouch ${d}/y\nEOF`, [path.join(out, "y")]],
+			[`echo $((1 << 2))\ntouch ${d}/z`, [path.join(out, "z")]],
+			[`bash <<< "touch ${d}/s"`, [path.join(out, "s")]],
+			[`cat <<EOF\n$(touch ${d}/e)\nEOF`, [path.join(out, "e")]],
+		]);
 	});
 
 	it("inspects compound commands, subshell cd scope, and redirect operators through the bash AST", () => {
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-		for (const [command, expected] of [
-			[`for a in x y; do touch ${outsideDir}/$a; done`, [path.join(canonicalOutside, "$a")]],
-			[`if true; then mkdir ${outsideDir}/d; fi`, [path.join(canonicalOutside, "d")]],
-			[`cd ${outsideDir}; for a in arm x86; do nohup make > build-$a.log 2>&1 < /dev/null & done`, [path.join(canonicalOutside, "build-$a.log")]],
-			[`(cd ${outsideDir}; touch a); touch b`, [path.join(canonicalOutside, "a")]],
-			[`{ cd ${outsideDir}; } > log; touch c`, [path.join(canonicalOutside, "c")]],
-			[`echo hi >| ${outsideDir}/f; make &> ${outsideDir}/g; make >${outsideDir}/h 2>&1`, ["f", "g", "h"].map((name) => path.join(canonicalOutside, name))],
-			// Descriptor duplication, bash pseudo-devices, and redirections inside quoted substitutions.
-			["make 2>&1 >&2 >&- > /dev/stderr", []],
-			["for p in 1 2; do (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null && echo open; done", []],
-			['n=$(for d in a b; do [ -n "$(git -C $d status 2>/dev/null)" ] && echo y; done | wc -l)', []],
-		] as const) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual(expected);
-		}
+		const out = resolveCanonicalPath(sb.outsideDir);
+		const o = (n: string) => path.join(out, n);
+		const d = sb.outsideDir;
+		expectBashExt([
+			[`for a in x y; do touch ${d}/$a; done`, [o("$a")]],
+			[`if true; then mkdir ${d}/d; fi`, [o("d")]],
+			[`cd ${d}; for a in arm x86; do nohup make > build-$a.log 2>&1 < /dev/null & done`, [o("build-$a.log")]],
+			[`(cd ${d}; touch a); touch b`, [o("a")]],
+			[`{ cd ${d}; } > log; touch c`, [o("c")]],
+			[`echo hi >| ${d}/f; make &> ${d}/g; make >${d}/h 2>&1`, ["f", "g", "h"].map(o)],
+		]);
+		expectBashAll(
+			[
+				"make 2>&1 >&2 >&- > /dev/stderr",
+				"for p in 1 2; do (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null && echo open; done",
+				'n=$(for d in a b; do [ -n "$(git -C $d status 2>/dev/null)" ] && echo y; done | wc -l)',
+			],
+			[],
+		);
 	});
 
 	it("normalizes explicit command paths and extracts target-directory and -C flags without affecting read-only commands", () => {
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-		const canonicalProject = resolveCanonicalPath(projectCwd);
-
-		// Explicit paths for mutating verbs
-		for (const [command, expected] of [
-			[`/bin/rm -rf ${outsideDir}/old`, [path.join(canonicalOutside, "old")]],
-			[`/bin/rmdir ${outsideDir}/empty`, [path.join(canonicalOutside, "empty")]],
-			[`/bin/mv local.txt ${outsideDir}/moved.txt`, [path.join(canonicalOutside, "moved.txt")]],
-			[`/usr/bin/git clone https://github.com/example/repo.git ${outsideDir}/repo`, [path.join(canonicalOutside, "repo")]],
-			[`/usr/bin/git -C${outsideDir} init`, [canonicalOutside]],
-			[`/usr/bin/cp local.txt ${outsideDir}/copied.txt`, [path.join(canonicalOutside, "copied.txt")]],
-			[`/usr/bin/ln -s local.txt ${outsideDir}/link.txt`, [path.join(canonicalOutside, "link.txt")]],
-			[`/usr/bin/install local.txt ${outsideDir}/bin/app`, [path.join(canonicalOutside, "bin", "app")]],
-			[`/usr/bin/tee ${outsideDir}/out.log`, [path.join(canonicalOutside, "out.log")]],
-			[`/bin/mkdir -p ${outsideDir}/dir`, [path.join(canonicalOutside, "dir")]],
-			[`/usr/bin/touch ${outsideDir}/file.txt`, [path.join(canonicalOutside, "file.txt")]],
-			[`/bin/dd if=/dev/zero of=${outsideDir}/disk.img`, [path.join(canonicalOutside, "disk.img")]],
-			[`/usr/bin/tar -xzf archive.tgz -C${outsideDir}`, [canonicalOutside]],
-			[`/usr/bin/unzip archive.zip -d${outsideDir}`, [canonicalOutside]],
-			[`/usr/local/bin/cargo init ${outsideDir}/crate`, [path.join(canonicalOutside, "crate")]],
-			[`/usr/local/bin/npm install --prefix ${outsideDir}`, [canonicalOutside]],
-			[`sudo /bin/rm -rf ${outsideDir}/wrapped`, [path.join(canonicalOutside, "wrapped")]],
-			[`env -u FOO /bin/mv -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`cd ${outsideDir} && /usr/bin/tar -xzf /tmp/in.tgz`, [canonicalOutside]],
-		] as const) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual(expected);
-		}
-
-		// Explicit deleting verbs keep deletes: true tagging
-		expect(inspectBashCommand("/bin/rm -rf .pi/scratch/temp-ws", projectCwd).writeTargets).toEqual([
-			{ path: path.join(canonicalProject, ".pi", "scratch", "temp-ws"), deletes: true },
+		const [out, proj] = [resolveCanonicalPath(sb.outsideDir), resolveCanonicalPath(sb.projectCwd)];
+		const o = (...parts: string[]) => path.join(out, ...parts);
+		const d = sb.outsideDir;
+		expectBashExt([
+			[`/bin/rm -rf ${d}/old`, [o("old")]],
+			[`/bin/rmdir ${d}/empty`, [o("empty")]],
+			[`/bin/mv local.txt ${d}/moved.txt`, [o("moved.txt")]],
+			[`/usr/bin/git clone https://github.com/example/repo.git ${d}/repo`, [o("repo")]],
+			[`/usr/bin/cp local.txt ${d}/copied.txt`, [o("copied.txt")]],
+			[`/usr/bin/ln -s local.txt ${d}/link.txt`, [o("link.txt")]],
+			[`/usr/bin/install local.txt ${d}/bin/app`, [o("bin", "app")]],
+			[`/usr/bin/tee ${d}/out.log`, [o("out.log")]],
+			[`/bin/mkdir -p ${d}/dir`, [o("dir")]],
+			[`/usr/bin/touch ${d}/file.txt`, [o("file.txt")]],
+			[`/bin/dd if=/dev/zero of=${d}/disk.img`, [o("disk.img")]],
+			[`/usr/local/bin/cargo init ${d}/crate`, [o("crate")]],
+			[`sudo /bin/rm -rf ${d}/wrapped`, [o("wrapped")]],
+			[`mv --target-directory=./local ${d}/src.txt`, [o("src.txt")]],
+			[`mv -t${d}/dst ${d}/src.txt`, [o("src.txt"), o("dst")]],
+			[`git -C${d} clone https://github.com/example/repo.git`, [o("repo")]],
+			[`git -C${d} worktree add wt HEAD`, [o("wt")]],
+			[`git -C${d} -Csub init`, [o("sub")]],
+			[`tar -xzf archive.tgz -C${d} -Csub`, [out, o("sub")]],
+			[`tar -czf${d}/out.tgz src`, [o("out.tgz")]],
 		]);
-		expect(inspectBashCommand("/bin/rmdir .pi/scratch/temp-ws", projectCwd).writeTargets).toEqual([
-			{ path: path.join(canonicalProject, ".pi", "scratch", "temp-ws"), deletes: true },
+		expectBashAll(
+			[
+				`/usr/bin/git -C${d} init`,
+				`/usr/bin/tar -xzf archive.tgz -C${d}`,
+				`/usr/bin/unzip archive.zip -d${d}`,
+				`/usr/local/bin/npm install --prefix ${d}`,
+				`env -u FOO /bin/mv -t${d} local.txt`,
+				`cd ${d} && /usr/bin/tar -xzf /tmp/in.tgz`,
+				...[`--target-directory=${d}`, `--target-directory ${d}`, `-t ${d}`, `-t${d}`, `-ft${d}`].map((f) => `mv ${f} local.txt`),
+				`/bin/mv --target-directory=${d} local.txt`,
+				`mv -t${d} -- -weird`,
+				...[`-t${d}`, `-t ${d}`, `--target-directory=${d}`, `--target-directory ${d}`].map((f) => `cp ${f} local.txt`),
+				`cp -rt${d} src`,
+				`/usr/bin/cp -t${d} local.txt`,
+				`ln -s -t${d} local.txt`,
+				`ln -sft${d} local.txt`,
+				`/usr/bin/ln -s -t${d} local.txt`,
+				...["install", "install -D -m0755", "install -oroot -m0755", "/usr/bin/install"].map((p) => `${p} -t${d} local.txt`),
+				`git -C${d} init`,
+				`tar -xzf archive.tgz -C${d}`,
+				`tar -C${d} -xzf archive.tgz`,
+				`tar -xC${d} -f archive.tgz`,
+				"tar -xzf archive.tgz -C../outside",
+				`tar xf archive.tar --directory ${d}`,
+			],
+			[out],
+		);
+		expectBashAll(
+			[
+				`/bin/ls -la ${d}`,
+				`/bin/cat ${d}/notes.txt`,
+				`/usr/bin/git -C${d} status`,
+				`/usr/bin/git -C ${d} diff`,
+				`git -C${d} log -1`,
+				`/usr/bin/tar -xzf ${d}/in.tgz`,
+				`/usr/bin/tar -cf out.tar -C${d} .`,
+				`tar -tzf ${d}/in.tgz`,
+				`cp -a ${d}/src ./local`,
+				`cp -t./local ${d}/src`,
+				"cp -S.txt local.txt ./dest",
+				"install -oroot -m0755 local.txt ./dest",
+				"mv local1.txt local2.txt",
+				"mv -t./local local1.txt",
+			],
+			[],
+		);
+		for (const cmd of ["/bin/rm -rf .pi/scratch/temp-ws", "/bin/rmdir .pi/scratch/temp-ws"])
+			expect(inspectBashCommand(cmd, sb.projectCwd).writeTargets).toEqual([{ path: sb.ws("temp-ws"), deletes: true }]);
+		expect(bashWritePaths("mv --target-directory=.pi/scratch/ws1 local.txt", sb.projectCwd)).toEqual([
+			path.join(proj, "local.txt"),
+			sb.ws("ws1"),
 		]);
-
-		// mv target-directory flags (all spellings)
-		for (const [command, expected] of [
-			[`mv --target-directory=${outsideDir} local.txt`, [canonicalOutside]],
-			[`mv --target-directory ${outsideDir} local.txt`, [canonicalOutside]],
-			[`mv -t ${outsideDir} local.txt`, [canonicalOutside]],
-			[`mv -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`mv -ft${outsideDir} local.txt`, [canonicalOutside]],
-			[`/bin/mv --target-directory=${outsideDir} local.txt`, [canonicalOutside]],
-			[`mv --target-directory=./local ${outsideDir}/src.txt`, [path.join(canonicalOutside, "src.txt")]],
-			[`mv -t${outsideDir}/dst ${outsideDir}/src.txt`, [path.join(canonicalOutside, "src.txt"), path.join(canonicalOutside, "dst")]],
-			[`mv -t${outsideDir} -- -weird`, [canonicalOutside]],
-		] as const) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual(expected);
-		}
-		expect(bashWritePaths("mv --target-directory=.pi/scratch/ws1 local.txt", projectCwd)).toEqual([
-			path.join(canonicalProject, "local.txt"),
-			path.join(canonicalProject, ".pi", "scratch", "ws1"),
-		]);
-
-		// cp / ln / install attached -t<dir> and existing forms
-		for (const [command, expected] of [
-			[`cp -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`cp -rt${outsideDir} src`, [canonicalOutside]],
-			[`cp -t ${outsideDir} local.txt`, [canonicalOutside]],
-			[`cp --target-directory=${outsideDir} local.txt`, [canonicalOutside]],
-			[`cp --target-directory ${outsideDir} local.txt`, [canonicalOutside]],
-			[`/usr/bin/cp -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`ln -s -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`ln -sft${outsideDir} local.txt`, [canonicalOutside]],
-			[`/usr/bin/ln -s -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`install -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`install -D -m0755 -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`install -oroot -m0755 -t${outsideDir} local.txt`, [canonicalOutside]],
-			[`/usr/bin/install -t${outsideDir} local.txt`, [canonicalOutside]],
-		] as const) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual(expected);
-		}
-
-		// git and tar attached -C<dir> and existing forms
-		for (const [command, expected] of [
-			[`git -C${outsideDir} init`, [canonicalOutside]],
-			[`git -C${outsideDir} clone https://github.com/example/repo.git`, [path.join(canonicalOutside, "repo")]],
-			[`git -C${outsideDir} worktree add wt HEAD`, [path.join(canonicalOutside, "wt")]],
-			[`git -C${outsideDir} -Csub init`, [path.join(canonicalOutside, "sub")]],
-			[`tar -xzf archive.tgz -C${outsideDir}`, [canonicalOutside]],
-			[`tar -C${outsideDir} -xzf archive.tgz`, [canonicalOutside]],
-			[`tar -xC${outsideDir} -f archive.tgz`, [canonicalOutside]],
-			[`tar -xzf archive.tgz -C../outside`, [canonicalOutside]],
-			[`tar -xzf archive.tgz -C${outsideDir} -Csub`, [canonicalOutside, path.join(canonicalOutside, "sub")]],
-			[`tar -czf${outsideDir}/out.tgz src`, [path.join(canonicalOutside, "out.tgz")]],
-			[`tar xf archive.tar --directory ${outsideDir}`, [canonicalOutside]],
-		] as const) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual(expected);
-		}
-
-		// Read-only commands and internal bare/flagged commands stay unaffected
-		for (const command of [
-			`/bin/ls -la ${outsideDir}`,
-			`/bin/cat ${outsideDir}/notes.txt`,
-			`/usr/bin/git -C${outsideDir} status`,
-			`/usr/bin/git -C ${outsideDir} diff`,
-			`git -C${outsideDir} log -1`,
-			`/usr/bin/tar -xzf ${outsideDir}/in.tgz`,
-			`/usr/bin/tar -cf out.tar -C${outsideDir} .`,
-			`tar -tzf ${outsideDir}/in.tgz`,
-			`cp -a ${outsideDir}/src ./local`,
-			`cp -t./local ${outsideDir}/src`,
-			`cp -S.txt local.txt ./dest`,
-			`install -oroot -m0755 local.txt ./dest`,
-			`mv local1.txt local2.txt`,
-			`mv -t./local local1.txt`,
-		]) {
-			expect(bashExternalWritePaths(command, projectCwd), command).toEqual([]);
-		}
 	});
 });
 
 describe("registry.ts & gc.ts — workspace lifecycle, safety classification, and garbage collection", () => {
+	async function cloneWs(remote: string, name: string, sub?: string) {
+		const { entry } = await sb.touch({ name });
+		const target = sub ? path.join(entry.path, sub) : entry.path;
+		git(sb.projectCwd, ["clone", remote, target]);
+		git(target, ["config", "user.email", "test@example.com"]);
+		git(target, ["config", "user.name", "Test User"]);
+		return entry;
+	}
+
 	it("tracks workspaces, classifies PINNED / ACTIVE / SAFE / REVIEW accurately, and runs GC", async () => {
-		// 1. Empty workspace -> SAFE
-		const { entry: emptyEntry } = await touchScratch(
-			projectCwd,
-			{ name: "empty-ws", purpose: "empty scratch" },
-			agentDir,
-		);
-		const emptyReport = await inspectScratchSafety(emptyEntry);
-		expect(emptyReport.status).toBe("SAFE");
-		expect(emptyReport.reasons).toEqual(["empty scratch directory"]);
+		const { entry: emptyEntry } = await sb.touch({ name: "empty-ws", purpose: "empty scratch" });
+		await expectSafety(emptyEntry, { status: "SAFE", reasons: ["empty scratch directory"] });
 
-		// 2. Pinned scratch -> PINNED
-		const { entry: pinnedEntry } = await touchScratch(
-			projectCwd,
-			{ name: "pinned-ws", pinned: true },
-			agentDir,
-		);
+		const { entry: pinnedEntry } = await sb.touch({ name: "pinned-ws", pinned: true });
 		await writeFile(path.join(pinnedEntry.path, "important.txt"), "keep me", "utf8");
-		const pinnedReport = await inspectScratchSafety(pinnedEntry);
-		expect(pinnedReport.status).toBe("PINNED");
-		expect(pinnedReport.reasons).toEqual(["pinned"]);
+		await expectSafety(pinnedEntry, { status: "PINNED", reasons: ["pinned"] });
 
-		// 3. Active workspace by sessionId, PID, and TTL -> ACTIVE
-		const { entry: activeSessionEntry } = await touchScratch(
-			projectCwd,
-			{ name: "active-session-ws", sessionId: "sess-live" },
-			agentDir,
-		);
-		expect(
-			(await inspectScratchSafety(activeSessionEntry, { activeSessionIds: new Set(["sess-live"]) })).status,
-		).toBe("ACTIVE");
+		const { entry: activeSess } = await sb.touch({ name: "active-session-ws", sessionId: "sess-live" });
+		await expectSafety(activeSess, { status: "ACTIVE" }, { activeSessionIds: new Set(["sess-live"]) });
 
-		// Another live process (the test runner's parent) owns it.
-		const { entry: activePidEntry } = await touchScratch(
-			projectCwd,
-			{ name: "active-pid-ws", pid: process.ppid },
-			agentDir,
-		);
-		const pidReport = await inspectScratchSafety(activePidEntry);
-		expect(pidReport.status).toBe("ACTIVE");
-		expect(pidReport.reasons[0]).toContain(`owning process (pid ${process.ppid}) is still running`);
+		const { entry: activePid } = await sb.touch({ name: "active-pid-ws", pid: process.ppid });
+		await expectSafety(activePid, { status: "ACTIVE", reasons: [`owning process (pid ${process.ppid}) is still running`] });
 
-		const { entry: ttlEntry } = await touchScratch(
-			projectCwd,
-			{ name: "ttl-ws", ttlMs: 3600_000, now: new Date(1000) },
-			agentDir,
-		);
-		const ttlReport = await inspectScratchSafety(ttlEntry, { now: 2000 });
-		expect(ttlReport.status).toBe("ACTIVE");
-		expect(ttlReport.reasons).toEqual(["within retention TTL"]);
+		const { entry: ttlEntry } = await sb.touch({ name: "ttl-ws", ttlMs: 3600_000, now: new Date(1000) });
+		await expectSafety(ttlEntry, { status: "ACTIVE", reasons: ["within retention TTL"] }, { now: 2000 });
 
-		// Releasing an active workspace makes it eligible for content inspection
-		const released = await releaseScratch(projectCwd, "active-pid-ws", undefined, agentDir);
+		const released = await releaseScratch(sb.projectCwd, "active-pid-ws", undefined, sb.agentDir);
 		expect(released?.releasedAt).toBeDefined();
-		expect((await inspectScratchSafety(released!)).status).toBe("SAFE");
+		await expectSafety(released!, { status: "SAFE" });
 
-		// 4. Non-git files -> REVIEW
-		const { entry: nonGitEntry } = await touchScratch(projectCwd, { name: "non-git-ws" }, agentDir);
+		const { entry: nonGitEntry } = await sb.touch({ name: "non-git-ws" });
 		await writeFile(path.join(nonGitEntry.path, "notes.md"), "# draft\n", "utf8");
-		const nonGitReport = await inspectScratchSafety(nonGitEntry);
-		expect(nonGitReport.status).toBe("REVIEW");
-		expect(nonGitReport.reasons).toContain("contains non-git files");
+		await expectSafety(nonGitEntry, { status: "REVIEW", reasons: expect.arrayContaining(["contains non-git files"]) });
 
-		// 5. Local git repo with no remote -> REVIEW
-		const { entry: localGitEntry } = await touchScratch(projectCwd, { name: "local-git-ws" }, agentDir);
-		initGitRepo(localGitEntry.path);
-		commitFile(localGitEntry.path, "README.md", "local only\n");
-		const localGitReport = await inspectScratchSafety(localGitEntry);
-		expect(localGitReport.status).toBe("REVIEW");
-		expect(localGitReport.reasons).toContain("local git repository with no remote");
+		const { entry: localGit } = await sb.touch({ name: "local-git-ws" });
+		initGitRepo(localGit.path);
+		commitFile(localGit.path, "README.md", "local only\n");
+		await expectSafety(localGit, { status: "REVIEW", reasons: expect.arrayContaining(["local git repository with no remote"]) });
 
-		// 6. Remote clone with all commits pushed -> SAFE, then dirty/stash/unpushed -> REVIEW
-		const bareRemote = path.join(sandboxRoot, "remote-origin.git");
-		git(sandboxRoot, ["init", "--bare", bareRemote]);
-		const seedRepo = path.join(sandboxRoot, "seed-repo");
-		initGitRepo(seedRepo);
-		commitFile(seedRepo, "README.md", "seeded remote\n");
-		git(seedRepo, ["remote", "add", "origin", bareRemote]);
-		git(seedRepo, ["push", "-u", "origin", "HEAD"]);
+		const bareRemote = createBareRemote(sb.sandboxRoot, "remote-origin");
+		const cloneEntry = await cloneWs(bareRemote, "clean-clone-ws", "repo");
+		await expectSafety(cloneEntry, { status: "SAFE", reasons: ["clean git scratch directory with all commits backed up"] });
 
-		const { entry: cloneEntry } = await touchScratch(projectCwd, { name: "clean-clone-ws" }, agentDir);
-		git(projectCwd, ["clone", bareRemote, path.join(cloneEntry.path, "repo")]);
+		const dirtyClone = await cloneWs(bareRemote, "dirty-clone-ws");
+		await writeFile(path.join(dirtyClone.path, "untracked.txt"), "dirty\n", "utf8");
+		await expectSafety(dirtyClone, { status: "REVIEW", reasons: expect.arrayContaining(["uncommitted or untracked changes"]) });
 
-		const cleanCloneReport = await inspectScratchSafety(cloneEntry);
-		expect(cleanCloneReport.status).toBe("SAFE");
-		expect(cleanCloneReport.reasons).toEqual(["clean git scratch directory with all commits backed up"]);
+		const unpushed = await cloneWs(bareRemote, "unpushed-clone-ws");
+		commitFile(unpushed.path, "new-feature.ts", "export const x = 1;\n");
+		await expectSafety(unpushed, { status: "REVIEW", reasons: expect.arrayContaining(["unpushed local commits"]) });
 
-		// Dirty clone -> REVIEW
-		const { entry: dirtyCloneEntry } = await touchScratch(projectCwd, { name: "dirty-clone-ws" }, agentDir);
-		git(projectCwd, ["clone", bareRemote, dirtyCloneEntry.path]);
-		await writeFile(path.join(dirtyCloneEntry.path, "untracked.txt"), "dirty\n", "utf8");
-		const dirtyCloneReport = await inspectScratchSafety(dirtyCloneEntry);
-		expect(dirtyCloneReport.status).toBe("REVIEW");
-		expect(dirtyCloneReport.reasons).toContain("uncommitted or untracked changes");
+		const stashed = await cloneWs(bareRemote, "stash-clone-ws");
+		await writeFile(path.join(stashed.path, "README.md"), "modified for stash\n", "utf8");
+		git(stashed.path, ["stash", "push", "-m", "wip"]);
+		await expectSafety(stashed, { status: "REVIEW", reasons: expect.arrayContaining(["git stash entries present"]) });
 
-		// Unpushed commit -> REVIEW
-		const { entry: unpushedEntry } = await touchScratch(projectCwd, { name: "unpushed-clone-ws" }, agentDir);
-		git(projectCwd, ["clone", bareRemote, unpushedEntry.path]);
-		git(unpushedEntry.path, ["config", "user.email", "test@example.com"]);
-		git(unpushedEntry.path, ["config", "user.name", "Test User"]);
-		commitFile(unpushedEntry.path, "new-feature.ts", "export const x = 1;\n");
-		const unpushedReport = await inspectScratchSafety(unpushedEntry);
-		expect(unpushedReport.status).toBe("REVIEW");
-		expect(unpushedReport.reasons).toContain("unpushed local commits");
-
-		// Stash present -> REVIEW
-		const { entry: stashEntry } = await touchScratch(projectCwd, { name: "stash-clone-ws" }, agentDir);
-		git(projectCwd, ["clone", bareRemote, stashEntry.path]);
-		git(stashEntry.path, ["config", "user.email", "test@example.com"]);
-		git(stashEntry.path, ["config", "user.name", "Test User"]);
-		await writeFile(path.join(stashEntry.path, "README.md"), "modified for stash\n", "utf8");
-		git(stashEntry.path, ["stash", "push", "-m", "wip"]);
-		const stashReport = await inspectScratchSafety(stashEntry);
-		expect(stashReport.status).toBe("REVIEW");
-		expect(stashReport.reasons).toContain("git stash entries present");
-
-		// 7. Linked git worktrees: clean worktree -> SAFE, unmerged commit -> REVIEW
-		initGitRepo(projectCwd);
-		commitFile(projectCwd, "main.ts", "console.log('main');\n");
-
-		const cleanWtPath = path.join(scratchDir(projectCwd), "clean-wt");
-		git(projectCwd, ["worktree", "add", "-b", "clean-wt-branch", cleanWtPath, "HEAD"]);
-		const syncedAfterWt = await syncScratchDirs(projectCwd, undefined, agentDir);
-		const cleanWtEntry = syncedAfterWt.find((e) => e.name === "clean-wt")!;
-		expect(cleanWtEntry).toBeDefined();
-		const cleanWtReport = await inspectScratchSafety(cleanWtEntry);
-		expect(cleanWtReport.isWorktree).toBe(true);
-		expect(cleanWtReport.worktreeMainRepo).toBe(resolveCanonicalPath(projectCwd));
-		expect(cleanWtReport.status).toBe("SAFE");
-
-		const unmergedWtPath = path.join(scratchDir(projectCwd), "unmerged-wt");
-		git(projectCwd, ["worktree", "add", "-b", "unmerged-wt-branch", unmergedWtPath, "HEAD"]);
-		git(unmergedWtPath, ["config", "user.email", "test@example.com"]);
-		git(unmergedWtPath, ["config", "user.name", "Test User"]);
-		commitFile(unmergedWtPath, "wt-only.ts", "export const wt = true;\n");
-		const unmergedWtEntry = (await syncScratchDirs(projectCwd, undefined, agentDir)).find(
-			(e) => e.name === "unmerged-wt",
-		)!;
-		const unmergedWtReport = await inspectScratchSafety(unmergedWtEntry);
-		expect(unmergedWtReport.status).toBe("REVIEW");
-		expect(unmergedWtReport.reasons).toContain("unmerged or unpushed commits in worktree");
-
-		// 8. Run GC dry-run first -> nothing deleted on disk
-		const dryGc = await runScratchGc({
-			cwd: projectCwd,
-			agentDir,
-			dryRun: true,
-			activeSessionIds: new Set(["sess-live"]),
-			now: 2000,
+		initGitRepo(sb.projectCwd);
+		commitFile(sb.projectCwd, "main.ts", "console.log('main');\n");
+		const [cleanWt, unmergedWt] = [sb.ws("clean-wt"), sb.ws("unmerged-wt")];
+		git(sb.projectCwd, ["worktree", "add", "-b", "clean-wt-branch", cleanWt, "HEAD"]);
+		git(sb.projectCwd, ["worktree", "add", "-b", "unmerged-wt-branch", unmergedWt, "HEAD"]);
+		git(unmergedWt, ["config", "user.email", "test@example.com"]);
+		git(unmergedWt, ["config", "user.name", "Test User"]);
+		commitFile(unmergedWt, "wt-only.ts", "export const wt = true;\n");
+		const synced = await syncScratchDirs(sb.projectCwd, undefined, sb.agentDir);
+		await expectSafety(synced.find((e) => e.name === "clean-wt")!, {
+			isWorktree: true,
+			worktreeMainRepo: resolveCanonicalPath(sb.projectCwd),
+			status: "SAFE",
 		});
+		await expectSafety(synced.find((e) => e.name === "unmerged-wt")!, {
+			status: "REVIEW",
+			reasons: expect.arrayContaining(["unmerged or unpushed commits in worktree"]),
+		});
+
+		const dryGc = await sb.gc({ dryRun: true, activeSessionIds: new Set(["sess-live"]), now: 2000 });
 		expect(dryGc.dryRun).toBe(true);
-		expect(dryGc.removed.map((r) => r.entry.name).sort()).toEqual(
-			["active-pid-ws", "clean-clone-ws", "clean-wt", "empty-ws"].sort(),
-		);
-		expect(fs.existsSync(emptyEntry.path)).toBe(true);
-		expect(fs.existsSync(cleanWtPath)).toBe(true);
+		expect(dryGc.removed.map((r) => r.entry.name).sort()).toEqual(["active-pid-ws", "clean-clone-ws", "clean-wt", "empty-ws"]);
+		expect([fs.existsSync(emptyEntry.path), fs.existsSync(cleanWt)]).toEqual([true, true]);
 
-		// 9. Run real GC with confirmReview callback that pins "non-git-ws", removes "dirty-clone-ws", and skips others
-		const realGc = await runScratchGc({
-			cwd: projectCwd,
-			agentDir,
+		const realGc = await sb.gc({
 			activeSessionIds: new Set(["sess-live"]),
 			now: 2000,
-			confirmReview: async (report) => {
-				if (report.entry.name === "non-git-ws") return "pin";
-				if (report.entry.name === "dirty-clone-ws") return "remove";
-				return "skip";
-			},
+			confirmReview: async (r) => (r.entry.name === "non-git-ws" ? "pin" : r.entry.name === "dirty-clone-ws" ? "remove" : "skip"),
 		});
-
-		expect(realGc.removed.map((r) => r.entry.name).sort()).toEqual(
-			["active-pid-ws", "clean-clone-ws", "clean-wt", "dirty-clone-ws", "empty-ws"].sort(),
-		);
+		expect(realGc.removed.map((r) => r.entry.name).sort()).toEqual([
+			"active-pid-ws",
+			"clean-clone-ws",
+			"clean-wt",
+			"dirty-clone-ws",
+			"empty-ws",
+		]);
 		expect(realGc.pinned.map((r) => r.entry.name)).toEqual(["non-git-ws"]);
-		expect(fs.existsSync(emptyEntry.path)).toBe(false);
-		expect(fs.existsSync(cleanWtPath)).toBe(false);
-		expect(fs.existsSync(dirtyCloneEntry.path)).toBe(false);
-		expect(fs.existsSync(nonGitEntry.path)).toBe(true);
-		// Verify git worktree metadata was cleanly removed from main repo
-		expect(git(projectCwd, ["worktree", "list"])).not.toContain("clean-wt");
-	});
+		expect([
+			fs.existsSync(emptyEntry.path),
+			fs.existsSync(cleanWt),
+			fs.existsSync(dirtyClone.path),
+			fs.existsSync(nonGitEntry.path),
+		]).toEqual([false, false, false, true]);
+		expect(git(sb.projectCwd, ["worktree", "list"])).not.toContain("clean-wt");
+	}, 15_000);
 
 	it("prunes missing project closures from <agentDir>/workspaces-index.json", async () => {
-		const ephemeralProject = path.join(sandboxRoot, "ephemeral-project");
-		await touchScratch(ephemeralProject, { name: "temp-ws" }, agentDir);
-		await touchScratch(projectCwd, { name: "keep-ws" }, agentDir);
-
-		const beforeIndex = await readProjectsIndex(agentDir);
-		expect(beforeIndex).toContain(resolveCanonicalPath(ephemeralProject));
-		expect(beforeIndex).toContain(resolveCanonicalPath(projectCwd));
-
-		await rm(ephemeralProject, { recursive: true, force: true });
-		const pruned = await pruneProjectsIndex(agentDir);
-		expect(pruned.removed).toEqual([resolveCanonicalPath(ephemeralProject)]);
-		expect(pruned.kept).toEqual([resolveCanonicalPath(projectCwd)]);
-
-		// Also verify markSessionScratchClosed and setScratchPin
-		await touchScratch(projectCwd, { name: "sess-ws", sessionId: "s-close" }, agentDir);
-		await markSessionScratchClosed(projectCwd, "s-close", new Date(5000), agentDir);
-		const reg = await readRegistry(projectCwd);
-		expect(reg.find((e) => e.name === "sess-ws")?.closedAt).toBe(new Date(5000).toISOString());
-
-		const pinned = await setScratchPin(projectCwd, "keep-ws", true, agentDir);
-		expect(pinned?.pinned).toBe(true);
-		await registerProjectInIndex(projectCwd, agentDir);
-
-		// Rejects invalid workspace names
-		await expect(touchScratch(projectCwd, { name: "../escape" }, agentDir)).rejects.toThrow(
-			/Invalid scratch name/,
-		);
-		await expect(touchScratch(projectCwd, { name: "nested/name" }, agentDir)).rejects.toThrow(
-			/Invalid scratch name/,
-		);
-		await expect(touchScratch(projectCwd, { name: ".hidden" }, agentDir)).rejects.toThrow(
-			/Invalid scratch name/,
+		const ephemeral = path.join(sb.sandboxRoot, "ephemeral-project");
+		await touchScratch(ephemeral, { name: "temp-ws" }, sb.agentDir);
+		await sb.touch({ name: "keep-ws" });
+		expect(await readProjectsIndex(sb.agentDir)).toEqual(
+			expect.arrayContaining([resolveCanonicalPath(ephemeral), resolveCanonicalPath(sb.projectCwd)]),
 		);
 
-		// Detects non-git files outside a nested git root at depth 1
-		const { entry: mixedWs } = await touchScratch(projectCwd, { name: "mixed-ws" }, agentDir);
-		const bareOrigin = path.join(sandboxRoot, "mixed-origin.git");
-		git(sandboxRoot, ["init", "--bare", bareOrigin]);
-		const seed = path.join(sandboxRoot, "mixed-seed");
-		initGitRepo(seed);
-		commitFile(seed, "index.ts", "export default 1;\n");
-		git(seed, ["remote", "add", "origin", bareOrigin]);
-		git(seed, ["push", "-u", "origin", "HEAD"]);
-		git(projectCwd, ["clone", bareOrigin, path.join(mixedWs.path, "repo")]);
+		await rm(ephemeral, { recursive: true, force: true });
+		expect(await pruneProjectsIndex(sb.agentDir)).toEqual({
+			removed: [resolveCanonicalPath(ephemeral)],
+			kept: [resolveCanonicalPath(sb.projectCwd)],
+		});
+
+		await sb.touch({ name: "sess-ws", sessionId: "s-close" });
+		await markSessionScratchClosed(sb.projectCwd, "s-close", new Date(5000), sb.agentDir);
+		expect((await readRegistry(sb.projectCwd)).find((e) => e.name === "sess-ws")?.closedAt).toBe(new Date(5000).toISOString());
+		expect((await setScratchPin(sb.projectCwd, "keep-ws", true, sb.agentDir))?.pinned).toBe(true);
+		await registerProjectInIndex(sb.projectCwd, sb.agentDir);
+
+		for (const bad of ["../escape", "nested/name", ".hidden"])
+			await expect(sb.touch({ name: bad })).rejects.toThrow(/Invalid scratch name/);
+
+		const mixedWs = await cloneWs(
+			createBareRemote(sb.sandboxRoot, "mixed-origin", { "index.ts": "export default 1;\n" }),
+			"mixed-ws",
+			"repo",
+		);
 		await writeFile(path.join(mixedWs.path, "stray.txt"), "outside git repo\n", "utf8");
-		const mixedReport = await inspectScratchSafety(mixedWs);
-		expect(mixedReport.status).toBe("REVIEW");
-		expect(mixedReport.reasons).toContain("contains files outside git repositories");
+		await expectSafety(mixedWs, { status: "REVIEW", reasons: expect.arrayContaining(["contains files outside git repositories"]) });
 	});
 
 	it("classifies git workspaces with untracked gitignored files as REVIEW and keeps clean pushed clones SAFE", async () => {
-		const bareRemote = path.join(sandboxRoot, "ignored-origin.git");
-		git(sandboxRoot, ["init", "--bare", bareRemote]);
-		const seedRepo = path.join(sandboxRoot, "ignored-seed");
-		initGitRepo(seedRepo);
-		commitFile(seedRepo, ".gitignore", ".env\noutputs/\n");
-		commitFile(seedRepo, "README.md", "tracked\n");
-		git(seedRepo, ["remote", "add", "origin", bareRemote]);
-		git(seedRepo, ["push", "-u", "origin", "HEAD"]);
+		const remote = createBareRemote(sb.sandboxRoot, "ignored-origin", { ".gitignore": ".env\noutputs/\n", "README.md": "tracked\n" });
 
-		// 1. Clean, pushed clone with a gitignored file -> REVIEW ("gitignored files present")
-		const { entry: ignoredFileWs } = await touchScratch(projectCwd, { name: "ignored-file-ws" }, agentDir);
-		git(projectCwd, ["clone", bareRemote, ignoredFileWs.path]);
-		await writeFile(path.join(ignoredFileWs.path, ".env"), "API_KEY=secret\n", "utf8");
-		const ignoredFileReport = await inspectScratchSafety(ignoredFileWs);
-		expect(ignoredFileReport.status).toBe("REVIEW");
-		expect(ignoredFileReport.reasons).toEqual(["gitignored files present"]);
+		const ignoredFile = await cloneWs(remote, "ignored-file-ws");
+		await writeFile(path.join(ignoredFile.path, ".env"), "API_KEY=secret\n", "utf8");
+		await expectSafety(ignoredFile, { status: "REVIEW", reasons: ["gitignored files present"] });
 
-		// 2. Clean, pushed clone with a gitignored directory containing local output -> REVIEW
-		const { entry: ignoredDirWs } = await touchScratch(projectCwd, { name: "ignored-dir-ws" }, agentDir);
-		git(projectCwd, ["clone", bareRemote, ignoredDirWs.path]);
-		await mkdir(path.join(ignoredDirWs.path, "outputs"), { recursive: true });
-		await writeFile(path.join(ignoredDirWs.path, "outputs", "result.json"), '{"ok":true}\n', "utf8");
-		const ignoredDirReport = await inspectScratchSafety(ignoredDirWs);
-		expect(ignoredDirReport.status).toBe("REVIEW");
-		expect(ignoredDirReport.reasons).toEqual(["gitignored files present"]);
+		const ignoredDir = await cloneWs(remote, "ignored-dir-ws");
+		await mkdir(path.join(ignoredDir.path, "outputs"), { recursive: true });
+		await writeFile(path.join(ignoredDir.path, "outputs", "result.json"), '{"ok":true}\n', "utf8");
+		await expectSafety(ignoredDir, { status: "REVIEW", reasons: ["gitignored files present"] });
 
-		// 3. Clone with both a non-ignored untracked file and a gitignored file reports both reasons
-		const { entry: bothWs } = await touchScratch(projectCwd, { name: "both-dirty-and-ignored-ws" }, agentDir);
-		git(projectCwd, ["clone", bareRemote, bothWs.path]);
-		await writeFile(path.join(bothWs.path, ".env"), "API_KEY=secret\n", "utf8");
-		await writeFile(path.join(bothWs.path, "scratch.txt"), "untracked\n", "utf8");
-		const bothReport = await inspectScratchSafety(bothWs);
-		expect(bothReport.status).toBe("REVIEW");
-		expect(bothReport.reasons).toContain("uncommitted or untracked changes");
-		expect(bothReport.reasons).toContain("gitignored files present");
-
-		// 4. Truly clean, pushed clone without ignored files -> SAFE
-		const { entry: cleanWs } = await touchScratch(projectCwd, { name: "truly-clean-ws" }, agentDir);
-		git(projectCwd, ["clone", bareRemote, cleanWs.path]);
-		const cleanReport = await inspectScratchSafety(cleanWs);
-		expect(cleanReport.status).toBe("SAFE");
-		expect(cleanReport.reasons).toEqual(["clean git scratch directory with all commits backed up"]);
-
-		// Non-interactive GC (--yes) removes only the truly clean clone and preserves ignored-file workspaces
-		const gcResult = await runScratchGc({
-			cwd: projectCwd,
-			agentDir,
-		});
-		expect(gcResult.removed.map((r) => r.entry.name)).toEqual(["truly-clean-ws"]);
-		expect(gcResult.kept.map((r) => r.entry.name).sort()).toEqual([
-			"both-dirty-and-ignored-ws",
-			"ignored-dir-ws",
-			"ignored-file-ws",
+		const bothWs = await cloneWs(remote, "both-dirty-and-ignored-ws");
+		await Promise.all([
+			writeFile(path.join(bothWs.path, ".env"), "API_KEY=secret\n", "utf8"),
+			writeFile(path.join(bothWs.path, "scratch.txt"), "untracked\n", "utf8"),
 		]);
+		await expectSafety(bothWs, {
+			status: "REVIEW",
+			reasons: expect.arrayContaining(["uncommitted or untracked changes", "gitignored files present"]),
+		});
+
+		const cleanWs = await cloneWs(remote, "truly-clean-ws");
+		await expectSafety(cleanWs, { status: "SAFE", reasons: ["clean git scratch directory with all commits backed up"] });
+
+		const gc = await sb.gc();
+		expect(gc.removed.map((r) => r.entry.name)).toEqual(["truly-clean-ws"]);
+		expect(gc.kept.map((r) => r.entry.name).sort()).toEqual(["both-dirty-and-ignored-ws", "ignored-dir-ws", "ignored-file-ws"]);
 		expect(fs.existsSync(cleanWs.path)).toBe(false);
-		expect(fs.existsSync(path.join(ignoredFileWs.path, ".env"))).toBe(true);
-		expect(fs.existsSync(path.join(ignoredDirWs.path, "outputs", "result.json"))).toBe(true);
+		expect(fs.existsSync(path.join(ignoredFile.path, ".env"))).toBe(true);
+		expect(fs.existsSync(path.join(ignoredDir.path, "outputs", "result.json"))).toBe(true);
 	});
 });
 
 describe("index.ts — Pi session integration, tool_call enforcement, child propagation, tool & /workspace command", () => {
-	function startPiSession(options?: {
-		cwd?: string;
-		mode?: "tui" | "rpc" | "print" | "json";
-		bindAsChild?: boolean;
-		sessionManager?: SessionManager;
-		selectHandler?: (title: string, opts: string[]) => Promise<string | undefined>;
-		extraFactories?: ExtensionFactory[];
-	}) {
-		return startScratchSession({
-			cwd: options?.cwd ?? projectCwd,
-			agentDir,
-			sessionDir,
-			mode: options?.mode,
-			bindAsChild: options?.bindAsChild,
-			sessionManager: options?.sessionManager,
-			selectHandler: options?.selectHandler,
-			extraFactories: options?.extraFactories,
-		});
-	}
-
 	it("AC-1 initializes .pi/scratch/.gitignore, injects the workspace system prompt section, and manages child-session hooks across sessions", async () => {
-		const h1 = await startPiSession({ mode: "rpc" });
-		const h2 = await startPiSession({ mode: "tui" });
+		const [h1, h2] = [await sb.startSession({ mode: "rpc" }), await sb.startSession({ mode: "tui" })];
 		try {
-			// .pi/scratch/.gitignore exists with * and <cwd>/.gitignore is untouched
-			const gitignore = await readFile(path.join(scratchDir(projectCwd), ".gitignore"), "utf8");
-			expect(gitignore).toBe("*\n");
-			expect(fs.existsSync(path.join(projectCwd, ".gitignore"))).toBe(false);
-
-			// Child session hook is registered (and deduplicated) while sessions are open
-			const hooks = [
-				...((globalThis as Record<symbol, Set<ChildSessionHook> | undefined>)[CHILD_SESSION_HOOKS] ?? []),
-			].filter((hook) => hook.name === "scratch");
-			expect(hooks).toHaveLength(1);
-			expect(typeof hooks[0]!.extensionFactory).toBe("function");
+			const hooks = getChildHooks().filter((h) => h.name === "scratch");
+			expect(await readFile(sb.ws(".gitignore"), "utf8")).toBe("*\n");
+			expect(fs.existsSync(path.join(sb.projectCwd, ".gitignore"))).toBe(false);
+			expect([hooks.length, typeof hooks[0]!.extensionFactory]).toEqual([1, "function"]);
 
 			await h1.session.prompt("hello rpc");
 			await h2.session.prompt("hello tui");
-			for (const sys of [h1.capturedSystems[0], h2.capturedSystems[0]]) {
-				expect(sys).toContain("<scratch>");
-				expect(sys).toContain(`${projectCwd}/.pi/scratch/<name>`);
-				expect(sys).toContain("/tmp");
-			}
-			expect(h1.errors).toEqual([]);
-			expect(h2.errors).toEqual([]);
+			for (const sys of [h1.capturedSystems[0], h2.capturedSystems[0]])
+				expectContains(sys, ["<scratch>", `${sb.projectCwd}/.pi/scratch/<name>`, "/tmp"]);
+			expect([h1.errors, h2.errors]).toEqual([[], []]);
 
-			// Touch a workspace owned by h1, then shut down h1 while h2 remains active
-			await touchScratch(
-				projectCwd,
-				{ name: "s1-ws", sessionId: h1.session.sessionId },
-				agentDir,
-			);
+			await sb.touch({ name: "s1-ws", sessionId: h1.session.sessionId });
 			await h1.dispose();
-
-			// Hook stays registered because h2 is still open, and s1-ws is marked closed
-			const hooksAfterFirstClose = [
-				...((globalThis as Record<symbol, Set<ChildSessionHook> | undefined>)[CHILD_SESSION_HOOKS] ?? []),
-			];
-			expect(hooksAfterFirstClose.some((hook) => hook.name === "scratch")).toBe(true);
-			const regAfterFirstClose = await readRegistry(projectCwd);
-			expect(regAfterFirstClose.find((e) => e.name === "s1-ws")?.closedAt).toBeDefined();
+			expect(getChildHooks().some((h) => h.name === "scratch")).toBe(true);
+			expect((await readRegistry(sb.projectCwd)).find((e) => e.name === "s1-ws")?.closedAt).toBeDefined();
 		} finally {
 			await h1.dispose().catch(() => {});
 			await h2.dispose().catch(() => {});
 		}
-
-		// Hook is removed when the last session shuts down
-		const remainingHooks = [
-			...((globalThis as Record<symbol, Set<ChildSessionHook> | undefined>)[CHILD_SESSION_HOOKS] ?? []),
-		];
-		expect(remainingHooks.some((hook) => hook.name === "scratch")).toBe(false);
+		expect(getChildHooks().some((h) => h.name === "scratch")).toBe(false);
 	});
 
 	it("AC-1 & AC-2 allows write, edit, and bash inside <cwd>, <cwd>/.pi/scratch/<name>, and /tmp without prompting or touching <cwd>/.gitignore", async () => {
-		const tmpScratchDir = await mkdtemp(path.join(resolveCanonicalPath("/tmp"), "pi-ws-allowed-tmp-"));
-		const h = await startPiSession();
+		const tmpDir = await mkdtemp(path.join(resolveCanonicalPath("/tmp"), "pi-ws-allowed-tmp-"));
 		try {
-			// Remove .pi/scratch/.gitignore before tool calls to verify touching .pi/scratch/<name> recreates it
-			await rm(path.join(scratchDir(projectCwd), ".gitignore"), { force: true });
+			await sb.withSession(async (h) => {
+				await rm(sb.ws(".gitignore"), { force: true });
+				const [cwdFile, wsFile, wsBashDir, tmpFile] = [
+					path.join(sb.projectCwd, "src", "feature.ts"),
+					sb.ws("side-exp", "notes.txt"),
+					sb.ws("bash-exp"),
+					path.join(tmpDir, "ephemeral.txt"),
+				];
+				await h.runTurns([
+					[w(cwdFile, "export const v = 1;\n"), w(wsFile, "workspace draft v1\n"), w(tmpFile, "tmp draft v1\n")],
+					[ed(cwdFile, "v = 1", "v = 2"), ed(wsFile, "draft v1", "draft v2"), ed(tmpFile, "tmp draft v1", "tmp draft v2")],
+					sh(
+						`mkdir -p "${wsBashDir}" && echo "bash-ws" > "${wsBashDir}/out.txt" && echo "// bash" >> "${cwdFile}" && echo "tmp-bash" >> "${tmpFile}"`,
+					),
+				]);
+				expect(h.ui.prompts).toEqual([]);
+				expect(await readFile(cwdFile, "utf8")).toBe("export const v = 2;\n// bash\n");
+				expect(await readFile(wsFile, "utf8")).toBe("workspace draft v2\n");
+				expect(await readFile(path.join(wsBashDir, "out.txt"), "utf8")).toBe("bash-ws\n");
+				expect(await readFile(tmpFile, "utf8")).toBe("tmp draft v2\ntmp-bash\n");
+				expect(await readFile(sb.ws(".gitignore"), "utf8")).toBe("*\n");
+				expect(fs.existsSync(path.join(sb.projectCwd, ".gitignore"))).toBe(false);
 
-			const cwdFile = path.join(projectCwd, "src", "feature.ts");
-			const wsFile = path.join(scratchDir(projectCwd), "side-exp", "notes.txt");
-			const wsBashDir = path.join(scratchDir(projectCwd), "bash-exp");
-			const tmpFile = path.join(tmpScratchDir, "ephemeral.txt");
-
-			h.faux.setResponses([
-				fauxAssistantMessage([
-					fauxToolCall("write", { path: cwdFile, content: "export const v = 1;\n" }),
-					fauxToolCall("write", { path: wsFile, content: "workspace draft v1\n" }),
-					fauxToolCall("write", { path: tmpFile, content: "tmp draft v1\n" }),
-				]),
-				fauxAssistantMessage([
-					fauxToolCall("edit", {
-						path: cwdFile,
-						edits: [{ oldText: "v = 1", newText: "v = 2" }],
-					}),
-					fauxToolCall("edit", {
-						path: wsFile,
-						edits: [{ oldText: "draft v1", newText: "draft v2" }],
-					}),
-					fauxToolCall("edit", {
-						path: tmpFile,
-						edits: [{ oldText: "tmp draft v1", newText: "tmp draft v2" }],
-					}),
-				]),
-				fauxAssistantMessage([
-					fauxToolCall("bash", {
-						command: `mkdir -p "${wsBashDir}" && echo "bash-ws" > "${wsBashDir}/out.txt" && echo "// bash" >> "${cwdFile}" && echo "tmp-bash" >> "${tmpFile}"`,
-					}),
-				]),
-				fauxAssistantMessage("all internal and tmp tool calls succeeded"),
-			]);
-
-			await h.session.prompt("run write, edit, and bash in cwd, .pi/scratch, and /tmp");
-
-			expect(h.ui.prompts).toEqual([]);
-			expect(await readFile(cwdFile, "utf8")).toBe("export const v = 2;\n// bash\n");
-			expect(await readFile(wsFile, "utf8")).toBe("workspace draft v2\n");
-			expect(await readFile(path.join(wsBashDir, "out.txt"), "utf8")).toBe("bash-ws\n");
-			expect(await readFile(tmpFile, "utf8")).toBe("tmp draft v2\ntmp-bash\n");
-
-			// .pi/scratch/.gitignore was recreated with * and <cwd>/.gitignore was never created
-			expect(await readFile(path.join(scratchDir(projectCwd), ".gitignore"), "utf8")).toBe("*\n");
-			expect(fs.existsSync(path.join(projectCwd, ".gitignore"))).toBe(false);
-
-			// Also verify an existing <cwd>/.gitignore is never modified when touching a workspace
-			await writeFile(path.join(projectCwd, ".gitignore"), "dist/\n", "utf8");
-			await rm(path.join(scratchDir(projectCwd), ".gitignore"), { force: true });
-			h.faux.setResponses([
-				fauxAssistantMessage([
-					fauxToolCall("write", {
-						path: path.join(scratchDir(projectCwd), "side-exp-2", "file.txt"),
-						content: "ok\n",
-					}),
-				]),
-				fauxAssistantMessage("done"),
-			]);
-			await h.session.prompt("touch second workspace");
-			expect(await readFile(path.join(scratchDir(projectCwd), ".gitignore"), "utf8")).toBe("*\n");
-			expect(await readFile(path.join(projectCwd, ".gitignore"), "utf8")).toBe("dist/\n");
-
-			const reg = await readRegistry(projectCwd);
-			expect(reg.map((e) => e.name).sort()).toEqual(["bash-exp", "side-exp", "side-exp-2"]);
-			expect(h.errors).toEqual([]);
+				await writeFile(path.join(sb.projectCwd, ".gitignore"), "dist/\n", "utf8");
+				await rm(sb.ws(".gitignore"), { force: true });
+				await h.runTurns([w(sb.ws("side-exp-2", "file.txt"), "ok\n")]);
+				expect(await readFile(sb.ws(".gitignore"), "utf8")).toBe("*\n");
+				expect(await readFile(path.join(sb.projectCwd, ".gitignore"), "utf8")).toBe("dist/\n");
+				expect((await readRegistry(sb.projectCwd)).map((e) => e.name).sort()).toEqual(["bash-exp", "side-exp", "side-exp-2"]);
+				expect(h.errors).toEqual([]);
+			});
 		} finally {
-			await h.dispose();
-			await rm(tmpScratchDir, { recursive: true, force: true });
+			await rm(tmpDir, { recursive: true, force: true });
 		}
 	});
 
 	it("AC-2 enforces interactive approval choices (Deny, Allow once, Allow for this session, Allow for this project) and child/non-UI blocking across write, edit, bash, and symlinks", async () => {
-		const choicesQueue: string[] = [];
-		const parent = await startPiSession({
-			selectHandler: async () => choicesQueue.shift() ?? "Deny",
-		});
-		// bash expands the `~` of the home target below, so the home directory is pinned inside the sandbox.
-		const prevHome = process.env.HOME;
-		process.env.HOME = path.join(sandboxRoot, "home");
+		const choices: string[] = [];
+		const parent = await sb.startSession({ selectHandler: async () => choices.shift() ?? "Deny" });
+		const { restore: restoreHome } = await pinTempHome(path.join(sb.sandboxRoot, "home"));
 
 		try {
-			const symlinkToOutside = path.join(projectCwd, "escape-symlink");
-			await symlink(outsideDir, symlinkToOutside);
-
-			const preExistingExternal = path.join(outsideDir, "existing.txt");
-			await writeFile(preExistingExternal, "original line\n", "utf8");
-
+			const linkOut = path.join(sb.projectCwd, "escape-symlink");
+			await symlink(sb.outsideDir, linkOut);
+			const existing = path.join(sb.outsideDir, "existing.txt");
+			await writeFile(existing, "original line\n", "utf8");
 			const homeTarget = `~/projects/pi-workspace-unapproved-${Date.now()}`;
-			const resolvedHomeTarget = resolveCanonicalPath(homeTarget, projectCwd);
 
-			// 1. Deny across write (sibling dir), edit (sibling dir), bash (~/projects/...), and symlink inside cwd pointing outside
-			choicesQueue.push("Deny", "Deny", "Deny", "Deny");
-			const deniedWriteFile = path.join(outsideDir, "denied-write.txt");
-			const deniedSymlinkFile = path.join(symlinkToOutside, "denied-symlink.txt");
-
-			parent.faux.setResponses([
-				fauxAssistantMessage([
-					fauxToolCall("write", { path: deniedWriteFile, content: "nope" }),
-					fauxToolCall("edit", {
-						path: preExistingExternal,
-						edits: [{ oldText: "original line", newText: "mutated line" }],
-					}),
-					fauxToolCall("bash", { command: `mkdir -p ${homeTarget}` }),
-					fauxToolCall("write", { path: deniedSymlinkFile, content: "symlink escape" }),
-				]),
-				fauxAssistantMessage("all four denied"),
+			// 1. Deny
+			choices.push("Deny", "Deny", "Deny", "Deny");
+			const [deniedWrite, deniedLink] = [path.join(sb.outsideDir, "denied-write.txt"), path.join(linkOut, "denied-symlink.txt")];
+			await parent.runTurns([
+				[
+					w(deniedWrite, "nope"),
+					ed(existing, "original line", "mutated line"),
+					sh(`mkdir -p ${homeTarget}`),
+					w(deniedLink, "symlink escape"),
+				],
 			]);
-			await parent.session.prompt("try unapproved external writes");
-
 			expect(parent.ui.prompts).toHaveLength(4);
-			for (const prompt of parent.ui.prompts) {
-				expect(prompt.options).toEqual([
-					"Allow once",
-					"Allow for this session",
-					"Allow for this project",
-					"Deny",
-				]);
-			}
-			expect(fs.existsSync(deniedWriteFile)).toBe(false);
-			expect(await readFile(preExistingExternal, "utf8")).toBe("original line\n");
-			expect(fs.existsSync(resolvedHomeTarget)).toBe(false);
-			expect(fs.existsSync(path.join(outsideDir, "denied-symlink.txt"))).toBe(false);
+			for (const p of parent.ui.prompts)
+				expect(p.options).toEqual(["Allow once", "Allow for this session", "Allow for this project", "Deny"]);
+			expect(fs.existsSync(deniedWrite)).toBe(false);
+			expect(await readFile(existing, "utf8")).toBe("original line\n");
+			expect(fs.existsSync(resolveCanonicalPath(homeTarget, sb.projectCwd))).toBe(false);
+			expect(fs.existsSync(path.join(sb.outsideDir, "denied-symlink.txt"))).toBe(false);
+			const errs = parent
+				.toolResults()
+				.filter((r) => r.isError)
+				.map((r) => r.text);
+			expect(errs.length).toBeGreaterThanOrEqual(4);
+			for (const t of errs) expectContains(t, ["Blocked write outside project working directory", `${sb.ws()}/<name>`, "/tmp"]);
 
-			const errorTexts = parent.toolResults().filter((r) => r.isError).map((r) => r.text);
-			expect(errorTexts.length).toBeGreaterThanOrEqual(4);
-			for (const text of errorTexts) {
-				expect(text).toContain("Blocked write outside project working directory");
-				expect(text).toContain(`${scratchDir(projectCwd)}/<name>`);
-				expect(text).toContain("/tmp");
-			}
-
-			// 2. Allow once permits that single tool call, then prompts again on the next call to the same directory
-			const onceDir = path.join(sandboxRoot, "once-outside");
+			// 2. Allow once
+			const onceDir = path.join(sb.sandboxRoot, "once-outside");
 			await mkdir(onceDir, { recursive: true });
 			const onceFile = path.join(onceDir, "once.txt");
-			choicesQueue.push("Allow once", "Deny");
+			choices.push("Allow once", "Deny");
+			const p0 = parent.ui.prompts.length;
+			await parent.runTurns([w(onceFile, "allowed once\n"), ed(onceFile, "allowed once", "second edit denied")]);
+			expect([parent.ui.prompts.length, await readFile(onceFile, "utf8")]).toEqual([p0 + 2, "allowed once\n"]);
 
-			parent.faux.setResponses([
-				fauxAssistantMessage([fauxToolCall("write", { path: onceFile, content: "allowed once\n" })]),
-				fauxAssistantMessage([
-					fauxToolCall("edit", {
-						path: onceFile,
-						edits: [{ oldText: "allowed once", newText: "second edit denied" }],
-					}),
-				]),
-				fauxAssistantMessage("allow once verified"),
-			]);
-			const promptsBeforeOnce = parent.ui.prompts.length;
-			await parent.session.prompt("test allow once");
-			expect(parent.ui.prompts.length).toBe(promptsBeforeOnce + 2);
-			expect(await readFile(onceFile, "utf8")).toBe("allowed once\n");
-
-			// 3. Allow for this session permits the approved path for the session AND child sessions without writing policy.json; sibling files prompt again
-			choicesQueue.push("Allow for this session");
-			const sessionFile = path.join(outsideDir, "session-allowed.txt");
-			const sessionBashFile = path.join(outsideDir, "session-bash.txt");
-			const sessionSymlinkFile = path.join(symlinkToOutside, "session-via-link.txt");
-			const promptsBeforeSessionAllow = parent.ui.prompts.length;
-
-			parent.faux.setResponses([
-				fauxAssistantMessage([fauxToolCall("write", { path: sessionFile, content: "v1\n" })]),
-				fauxAssistantMessage([
-					fauxToolCall("edit", {
-						path: sessionFile,
-						edits: [{ oldText: "v1", newText: "v2" }],
-					}),
-					fauxToolCall("bash", { command: `echo "from bash" > "${sessionBashFile}"` }),
-					fauxToolCall("write", { path: sessionSymlinkFile, content: "via symlink\n" }),
-				]),
-				fauxAssistantMessage("session allow verified"),
-			]);
-			await parent.session.prompt("write, edit, and bash with session allow");
-			// Prompted for the first write and not for the edit of the same path; the bash and symlink writes to sibling files in outsideDir each prompted again and were denied
-			expect(parent.ui.prompts.length).toBe(promptsBeforeSessionAllow + 3);
-			expect(await readFile(sessionFile, "utf8")).toBe("v2\n");
-			expect(fs.existsSync(sessionBashFile)).toBe(false);
-			expect(fs.existsSync(path.join(outsideDir, "session-via-link.txt"))).toBe(false);
-			expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([]);
-
-			// 4. Child session via bindAsChild AND child session via pi-extensions.session-link entry (even with UI bound)
-			// inherit the session allowlist entry for sessionFile and immediately block unapproved external write/edit/bash without prompting
-			const hooks = [
-				...((globalThis as Record<symbol, Set<ChildSessionHook> | undefined>)[CHILD_SESSION_HOOKS] ?? []),
+			// 3. Allow for this session
+			choices.push("Allow for this session");
+			const [sessFile, sessBash, sessLink] = [
+				path.join(sb.outsideDir, "session-allowed.txt"),
+				path.join(sb.outsideDir, "session-bash.txt"),
+				path.join(linkOut, "session-via-link.txt"),
 			];
-			const unapprovedChildDir = path.join(sandboxRoot, "unapproved-other");
-			await mkdir(unapprovedChildDir, { recursive: true });
-			const unapprovedExisting = path.join(unapprovedChildDir, "existing.txt");
+			const p1 = parent.ui.prompts.length;
+			await parent.runTurns([
+				w(sessFile, "v1\n"),
+				[ed(sessFile, "v1", "v2"), sh(`echo "from bash" > "${sessBash}"`), w(sessLink, "via symlink\n")],
+			]);
+			expect(parent.ui.prompts.length).toBe(p1 + 3);
+			expect(await readFile(sessFile, "utf8")).toBe("v2\n");
+			expect([fs.existsSync(sessBash), fs.existsSync(path.join(sb.outsideDir, "session-via-link.txt"))]).toEqual([false, false]);
+			expect((await readProjectPolicy(sb.projectCwd)).allowedPaths).toEqual([]);
+
+			// 4. Child sessions
+			const hooks = getChildHooks().map((h) => h.extensionFactory);
+			const unapprovedDir = path.join(sb.sandboxRoot, "unapproved-other");
+			await mkdir(unapprovedDir, { recursive: true });
+			const unapprovedExisting = path.join(unapprovedDir, "existing.txt");
 			await writeFile(unapprovedExisting, "keep\n", "utf8");
 
-			// 4a. Child session with bindAsChild: true
-			const childManager1 = SessionManager.create(projectCwd, sessionDir, {
-				parentSession: parent.session.sessionFile,
-			});
-			const child1 = await startPiSession({
-				sessionManager: childManager1,
-				bindAsChild: true,
-				extraFactories: hooks.map((h) => h.extensionFactory),
-			});
-			try {
-				const childInheritedFile = sessionFile;
-				const childBlockedWrite = path.join(unapprovedChildDir, "blocked-write.txt");
-				const childBlockedBash = path.join(unapprovedChildDir, "blocked-bash.txt");
+			await sb.withSession(
+				{
+					sessionManager: SessionManager.create(sb.projectCwd, sb.sessionDir, { parentSession: parent.session.sessionFile }),
+					binding: "child",
+					extraFactories: hooks,
+				},
+				async (child1) => {
+					const [blockedWrite, blockedBash] = [path.join(unapprovedDir, "blocked-write.txt"), path.join(unapprovedDir, "blocked-bash.txt")];
+					await child1.runTurns([
+						[w(sessFile, "child ok\n"), w(blockedWrite, "no"), ed(unapprovedExisting, "keep", "mut"), sh(`touch "${blockedBash}"`)],
+					]);
+					const c1Errs = child1.toolResults().filter((r) => r.isError);
+					expect(child1.ui.prompts).toEqual([]);
+					expect(await readFile(sessFile, "utf8")).toBe("child ok\n");
+					expect([fs.existsSync(blockedWrite), fs.existsSync(blockedBash), c1Errs.length]).toEqual([false, false, 3]);
+					expect(await readFile(unapprovedExisting, "utf8")).toBe("keep\n");
+					for (const e of c1Errs) expect(e.text).toContain(sb.ws());
+				},
+			);
 
-				child1.faux.setResponses([
-					fauxAssistantMessage([
-						fauxToolCall("write", { path: childInheritedFile, content: "child ok\n" }),
-						fauxToolCall("write", { path: childBlockedWrite, content: "child blocked" }),
-						fauxToolCall("edit", {
-							path: unapprovedExisting,
-							edits: [{ oldText: "keep", newText: "mutated" }],
-						}),
-						fauxToolCall("bash", { command: `touch "${childBlockedBash}"` }),
-					]),
-					fauxAssistantMessage("done child 1"),
-				]);
-				await child1.session.prompt("child 1 test");
-				expect(child1.ui.prompts).toEqual([]);
-				expect(await readFile(childInheritedFile, "utf8")).toBe("child ok\n");
-				expect(fs.existsSync(childBlockedWrite)).toBe(false);
-				expect(await readFile(unapprovedExisting, "utf8")).toBe("keep\n");
-				expect(fs.existsSync(childBlockedBash)).toBe(false);
-				const child1Errors = child1.toolResults().filter((r) => r.isError);
-				expect(child1Errors).toHaveLength(3);
-				for (const err of child1Errors) {
-					expect(err.text).toContain(scratchDir(projectCwd));
-				}
-			} finally {
-				await child1.dispose();
-			}
-
-			// 4b. Child session identified by pi-extensions.session-link entry (even when bound with rpc UI context)
-			const childManager2 = SessionManager.create(projectCwd, sessionDir, {
-				parentSession: parent.session.sessionFile,
-			});
-			childManager2.appendCustomEntry(SESSION_LINK_TYPE, {
+			const cm2 = SessionManager.create(sb.projectCwd, sb.sessionDir, { parentSession: parent.session.sessionFile });
+			cm2.appendCustomEntry(SESSION_LINK_TYPE, {
 				kind: "subagent",
 				parentSessionId: parent.session.sessionId,
 				parentSessionFile: parent.session.sessionFile,
 			});
-			const child2 = await startPiSession({
-				sessionManager: childManager2,
-				mode: "rpc",
-				selectHandler: async () => "Allow once",
-				extraFactories: hooks.map((h) => h.extensionFactory),
+			await sb.withSession(
+				{ sessionManager: cm2, mode: "rpc", selectHandler: async () => "Allow once", extraFactories: hooks },
+				async (child2) => {
+					const linkBlocked = path.join(unapprovedDir, "link-blocked.txt");
+					await child2.runTurns([w(linkBlocked, "no")]);
+					expect([child2.ui.prompts, fs.existsSync(linkBlocked)]).toEqual([[], false]);
+					expect(child2.toolResults().find((r) => r.isError)?.text).toContain(sb.ws());
+				},
+			);
+
+			// 5. Allow for this project
+			const projDir = path.join(sb.sandboxRoot, "project-allowed-ext");
+			await mkdir(projDir, { recursive: true });
+			const projFile = path.join(projDir, "shared.txt");
+			choices.push("Allow for this project");
+			const p2 = parent.ui.prompts.length;
+			await parent.runTurns([w(projFile, "project v1\n")]);
+			expect(parent.ui.prompts.length).toBe(p2 + 1);
+			expect((await readProjectPolicy(sb.projectCwd)).allowedPaths).toEqual([resolveCanonicalPath(projFile)]);
+
+			await sb.withSession(async (later) => {
+				const laterBash = path.join(projDir, "later-bash.txt");
+				await later.runTurns([[ed(projFile, "project v1", "project v2"), sh(`echo "later" > "${laterBash}"`)]]);
+				expect(later.prompts).toEqual([`Allow write outside project (${resolveCanonicalPath(laterBash)})?`]);
+				expect([await readFile(projFile, "utf8"), fs.existsSync(laterBash)]).toEqual(["project v2\n", false]);
 			});
-			try {
-				const linkBlockedFile = path.join(unapprovedChildDir, "link-blocked.txt");
-				child2.faux.setResponses([
-					fauxAssistantMessage([fauxToolCall("write", { path: linkBlockedFile, content: "should block" })]),
-					fauxAssistantMessage("done child 2"),
-				]);
-				await child2.session.prompt("child 2 session-link test");
-				expect(child2.ui.prompts).toEqual([]);
-				expect(fs.existsSync(linkBlockedFile)).toBe(false);
-				expect(child2.toolResults().find((r) => r.isError)?.text).toContain(scratchDir(projectCwd));
-			} finally {
-				await child2.dispose();
-			}
-
-			// 5. Allow for this project persists the approved path to policy.json and allows it in a brand-new session without prompting; a sibling file prompts again
-			const projectAllowedDir = path.join(sandboxRoot, "project-allowed-ext");
-			await mkdir(projectAllowedDir, { recursive: true });
-			const projectAllowedFile = path.join(projectAllowedDir, "shared.txt");
-			choicesQueue.push("Allow for this project");
-			const promptsBeforeProjectAllow = parent.ui.prompts.length;
-
-			parent.faux.setResponses([
-				fauxAssistantMessage([fauxToolCall("write", { path: projectAllowedFile, content: "project v1\n" })]),
-				fauxAssistantMessage("project allow saved"),
-			]);
-			await parent.session.prompt("allow for this project");
-			expect(parent.ui.prompts.length).toBe(promptsBeforeProjectAllow + 1);
-			expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([
-				resolveCanonicalPath(projectAllowedFile),
-			]);
-
-			const laterSession = await startPiSession();
-			try {
-				const laterBashFile = path.join(projectAllowedDir, "later-bash.txt");
-				laterSession.faux.setResponses([
-					fauxAssistantMessage([
-						fauxToolCall("edit", {
-							path: projectAllowedFile,
-							edits: [{ oldText: "project v1", newText: "project v2" }],
-						}),
-						fauxToolCall("bash", { command: `echo "later" > "${laterBashFile}"` }),
-					]),
-					fauxAssistantMessage("later session done"),
-				]);
-				await laterSession.session.prompt("write to project-allowed dir in new session");
-				expect(laterSession.ui.prompts.map((prompt) => prompt.title)).toEqual([
-					`Allow write outside project (${resolveCanonicalPath(laterBashFile)})?`,
-				]);
-				expect(await readFile(projectAllowedFile, "utf8")).toBe("project v2\n");
-				expect(fs.existsSync(laterBashFile)).toBe(false);
-			} finally {
-				await laterSession.dispose();
-			}
 		} finally {
 			await parent.dispose();
-			if (prevHome === undefined) {
-				delete process.env.HOME;
-			} else {
-				process.env.HOME = prevHome;
-			}
+			restoreHome();
 		}
 	});
 
 	it("AC-3 & AC-4 supports the workspace tool (create, list, pin, unpin, release) and /workspace commands (list, allow, deny, pin, unpin, gc, gc --dry-run, gc --all, and interactive REVIEW prompts)", async () => {
 		const gcChoices: string[] = [];
-		const h = await startPiSession({
-			selectHandler: async () => gcChoices.shift() ?? "Keep for now",
-		});
-
-		try {
-			// 1. Use the LLM `workspace` tool to exercise all 5 actions: create, pin, list, unpin, release
-			h.faux.setResponses([
-				fauxAssistantMessage([
-					fauxToolCall("scratch", {
-						action: "create",
-						name: "exp-alpha",
-						purpose: "benchmarking",
-						ttlHours: 1,
-					}),
-				]),
-				fauxAssistantMessage([fauxToolCall("scratch", { action: "pin", name: "exp-alpha" })]),
-				fauxAssistantMessage([fauxToolCall("scratch", { action: "list" })]),
-				fauxAssistantMessage([fauxToolCall("scratch", { action: "unpin", name: "exp-alpha" })]),
-				fauxAssistantMessage([fauxToolCall("scratch", { action: "release", name: "exp-alpha" })]),
-				fauxAssistantMessage([fauxToolCall("scratch", { action: "list" })]),
-				fauxAssistantMessage("workspace tool lifecycle complete"),
+		await sb.withSession({ selectHandler: async () => gcChoices.shift() ?? "Keep for now" }, async (h) => {
+			await h.runTurns([
+				sc("create", { name: "exp-alpha", purpose: "benchmarking", ttlHours: 1 }),
+				sc("pin", { name: "exp-alpha" }),
+				sc("list"),
+				sc("unpin", { name: "exp-alpha" }),
+				sc("release", { name: "exp-alpha" }),
+				sc("list"),
 			]);
-			await h.session.prompt("exercise workspace tool actions");
+			const outputs = h.toolResults().map((r) => r.text);
+			for (const s of [
+				'Scratch "exp-alpha" ready',
+				'Pinned scratch "exp-alpha"',
+				"- exp-alpha [PINNED] (pinned)",
+				'Unpinned scratch "exp-alpha"',
+				'Released and removed scratch "exp-alpha"',
+				"No scratch directories in",
+			])
+				expect(
+					outputs.some((t) => t.includes(s)),
+					s,
+				).toBe(true);
+			expect((await readRegistry(sb.projectCwd)).some((e) => e.name === "exp-alpha")).toBe(false);
+			expect(fs.existsSync(sb.ws("exp-alpha"))).toBe(false);
 
-			const toolOutputs = h.toolResults().map((r) => r.text);
-			expect(toolOutputs.some((t) => t.includes('Scratch "exp-alpha" ready'))).toBe(true);
-			expect(toolOutputs.some((t) => t.includes('Pinned scratch "exp-alpha"'))).toBe(true);
-			expect(toolOutputs.some((t) => t.includes("- exp-alpha [PINNED] (pinned)"))).toBe(true);
-			expect(toolOutputs.some((t) => t.includes('Unpinned scratch "exp-alpha"'))).toBe(true);
-			// Releasing the empty, now-unpinned workspace removes it.
-			expect(toolOutputs.some((t) => t.includes('Released and removed scratch "exp-alpha"'))).toBe(true);
-			expect(toolOutputs.some((t) => t.includes("No scratch directories in"))).toBe(true);
-			expect((await readRegistry(projectCwd)).some((e) => e.name === "exp-alpha")).toBe(false);
-			expect(fs.existsSync(path.join(scratchDir(projectCwd), "exp-alpha"))).toBe(false);
+			await sb.touch({ name: "exp-alpha" });
+			initGitRepo(sb.projectCwd);
+			commitFile(sb.projectCwd, "index.ts", "export const main = true;\n");
+			const wtPath = sb.ws("exp-wt");
+			git(sb.projectCwd, ["worktree", "add", "-b", "exp-wt-branch", wtPath, "HEAD"]);
 
-			// An empty workspace no session owns: SAFE for the commands below.
-			await touchScratch(projectCwd, { name: "exp-alpha" }, agentDir);
+			const { entry: dirtyPin } = await sb.touch({ name: "exp-dirty-pin", purpose: "keep via pin" });
+			await writeFile(path.join(dirtyPin.path, "draft.txt"), "unfinished work\n", "utf8");
+			const { entry: dirtyRm } = await sb.touch({ name: "exp-dirty-remove", purpose: "remove on review" });
+			await writeFile(path.join(dirtyRm.path, "scratch.txt"), "throwaway\n", "utf8");
 
-			// 2. Create two REVIEW workspaces ("exp-dirty-pin" and "exp-dirty-remove") and a linked git worktree ("exp-wt")
-			initGitRepo(projectCwd);
-			commitFile(projectCwd, "index.ts", "export const main = true;\n");
-			const wtPath = path.join(scratchDir(projectCwd), "exp-wt");
-			git(projectCwd, ["worktree", "add", "-b", "exp-wt-branch", wtPath, "HEAD"]);
-
-			const { entry: dirtyPinEntry } = await touchScratch(
-				projectCwd,
-				{ name: "exp-dirty-pin", purpose: "keep via pin" },
-				agentDir,
-			);
-			await writeFile(path.join(dirtyPinEntry.path, "draft.txt"), "unfinished work\n", "utf8");
-
-			const { entry: dirtyRemoveEntry } = await touchScratch(
-				projectCwd,
-				{ name: "exp-dirty-remove", purpose: "remove on review" },
-				agentDir,
-			);
-			await writeFile(path.join(dirtyRemoveEntry.path, "scratch.txt"), "throwaway\n", "utf8");
-
-			// 3. Test /scratch list
 			await h.session.prompt("/scratch list");
-			const listMsg = h.ui.notes.at(-1)?.message ?? "";
-			expect(listMsg).toContain("exp-alpha: SAFE");
-			expect(listMsg).toContain("exp-wt: SAFE");
-			expect(listMsg).toContain("exp-dirty-pin: REVIEW");
-			expect(listMsg).toContain("exp-dirty-remove: REVIEW");
+			expectContains(h.notes.at(-1), ["exp-alpha: SAFE", "exp-wt: SAFE", "exp-dirty-pin: REVIEW", "exp-dirty-remove: REVIEW"]);
 
-			// 4. Test /scratch allow and /scratch deny
-			await h.session.prompt(`/scratch allow ${outsideDir}`);
-			expect(h.ui.notes.at(-1)?.message).toContain("Allowed external path:");
-			expect((await readProjectPolicy(projectCwd)).allowedPaths).toContain(resolveCanonicalPath(outsideDir));
+			await h.session.prompt(`/scratch allow ${sb.outsideDir}`);
+			expect(h.notes.at(-1)).toContain("Allowed external path:");
+			expect((await readProjectPolicy(sb.projectCwd)).allowedPaths).toContain(resolveCanonicalPath(sb.outsideDir));
+			await h.session.prompt(`/scratch deny ${sb.outsideDir}`);
+			expect(h.notes.at(-1)).toContain("Denied external path:");
+			expect((await readProjectPolicy(sb.projectCwd)).allowedPaths).not.toContain(resolveCanonicalPath(sb.outsideDir));
 
-			await h.session.prompt(`/scratch deny ${outsideDir}`);
-			expect(h.ui.notes.at(-1)?.message).toContain("Denied external path:");
-			expect((await readProjectPolicy(projectCwd)).allowedPaths).not.toContain(resolveCanonicalPath(outsideDir));
-
-			// 5. Test /scratch pin and /scratch unpin
 			await h.session.prompt("/scratch pin exp-alpha");
-			expect(h.ui.notes.at(-1)?.message).toContain('Pinned scratch "exp-alpha"');
-			expect((await readRegistry(projectCwd)).find((e) => e.name === "exp-alpha")?.pinned).toBe(true);
-
+			expect(h.notes.at(-1)).toContain('Pinned scratch "exp-alpha"');
+			expect((await readRegistry(sb.projectCwd)).find((e) => e.name === "exp-alpha")?.pinned).toBe(true);
 			await h.session.prompt("/scratch unpin exp-alpha");
-			expect(h.ui.notes.at(-1)?.message).toContain('Unpinned scratch "exp-alpha"');
-			expect((await readRegistry(projectCwd)).find((e) => e.name === "exp-alpha")?.pinned).toBe(false);
+			expect(h.notes.at(-1)).toContain('Unpinned scratch "exp-alpha"');
+			expect((await readRegistry(sb.projectCwd)).find((e) => e.name === "exp-alpha")?.pinned).toBe(false);
 
-			// 6. Test /scratch gc --dry-run
 			await h.session.prompt("/scratch gc --dry-run");
-			expect(h.ui.notes.at(-1)?.message).toContain("[Dry run] Scratch GC complete");
-			expect(fs.existsSync(path.join(scratchDir(projectCwd), "exp-alpha"))).toBe(true);
-			expect(fs.existsSync(wtPath)).toBe(true);
+			expect(h.notes.at(-1)).toContain("[Dry run] Scratch GC complete");
+			expect([fs.existsSync(sb.ws("exp-alpha")), fs.existsSync(wtPath)]).toEqual([true, true]);
 
-			// 7. Test /scratch gc (interactive prompt pins exp-dirty-pin, removes exp-dirty-remove, and removes SAFE exp-alpha + exp-wt)
 			gcChoices.push("Pin permanently", "Remove anyway");
 			await h.session.prompt("/scratch gc");
-			const gcMsg = h.ui.notes.at(-1)?.message ?? "";
-			expect(gcMsg).toContain("exp-alpha");
-			expect(gcMsg).toContain("exp-wt");
-			expect(gcMsg).toContain("exp-dirty-remove");
-			expect(gcMsg).toContain("Newly pinned (1): exp-dirty-pin");
-			expect(fs.existsSync(path.join(scratchDir(projectCwd), "exp-alpha"))).toBe(false);
-			expect(fs.existsSync(wtPath)).toBe(false);
-			expect(fs.existsSync(dirtyRemoveEntry.path)).toBe(false);
-			expect(fs.existsSync(dirtyPinEntry.path)).toBe(true);
-			expect(git(projectCwd, ["worktree", "list"])).not.toContain("exp-wt");
+			expectContains(h.notes.at(-1), ["exp-alpha", "exp-wt", "exp-dirty-remove", "Newly pinned (1): exp-dirty-pin"]);
+			expect([fs.existsSync(sb.ws("exp-alpha")), fs.existsSync(wtPath), fs.existsSync(dirtyRm.path), fs.existsSync(dirtyPin.path)]).toEqual(
+				[false, false, false, true],
+			);
+			expect(git(sb.projectCwd, ["worktree", "list"])).not.toContain("exp-wt");
 
-			// 8. Test /scratch gc --all across a second project closure and a deleted project closure
-			const otherProject = path.join(sandboxRoot, "other-project");
-			const { entry: otherSafe } = await touchScratch(otherProject, { name: "other-safe" }, agentDir);
-			const deletedProject = path.join(sandboxRoot, "deleted-project");
-			await touchScratch(deletedProject, { name: "gone-ws" }, agentDir);
-			await rm(deletedProject, { recursive: true, force: true });
-
+			const { entry: otherSafe } = await touchScratch(path.join(sb.sandboxRoot, "other-project"), { name: "other-safe" }, sb.agentDir);
+			const delProj = path.join(sb.sandboxRoot, "deleted-project");
+			await touchScratch(delProj, { name: "gone-ws" }, sb.agentDir);
+			await rm(delProj, { recursive: true, force: true });
 			await h.session.prompt("/scratch gc --all --yes");
-			const gcAllMsg = h.ui.notes.at(-1)?.message ?? "";
-			expect(gcAllMsg).toContain("other-safe");
-			expect(gcAllMsg).toContain("Pruned missing projects (1)");
+			expectContains(h.notes.at(-1), ["other-safe", "Pruned missing projects (1)"]);
 			expect(fs.existsSync(otherSafe.path)).toBe(false);
 
-			// 9. Auto-records workspace in .registry.json when write or bash touches .pi/scratch/<name>/...
-			const autoFile = path.join(scratchDir(projectCwd), "auto-tracked", "hello.txt");
-			h.faux.setResponses([
-				fauxAssistantMessage([fauxToolCall("write", { path: autoFile, content: "auto tracked!" })]),
-				fauxAssistantMessage("wrote to auto-tracked"),
-			]);
-			await h.session.prompt("write into .pi/scratch/auto-tracked");
+			const autoFile = sb.ws("auto-tracked", "hello.txt");
+			await h.runTurns([w(autoFile, "auto tracked!")]);
 			expect(fs.existsSync(autoFile)).toBe(true);
-			const regAfterAuto = await readRegistry(projectCwd);
-			expect(regAfterAuto.some((e) => e.name === "auto-tracked")).toBe(true);
-		} finally {
-			await h.dispose();
-		}
+			expect((await readRegistry(sb.projectCwd)).some((e) => e.name === "auto-tracked")).toBe(true);
+		});
 	});
 
 	it("deduplicates binding to the same pi instance via WeakSet", () => {
-		let toolCount = 0;
-		let commandCount = 0;
-		const fakePi = {
-			on: () => () => {},
-			registerTool: () => {
-				toolCount++;
-			},
-			registerCommand: () => {
-				commandCount++;
-			},
-		} as any;
+		let [tools, cmds] = [0, 0];
+		const fakePi = { on: () => () => {}, registerTool: () => ++tools, registerCommand: () => ++cmds } as unknown as ExtensionAPI;
 		scratchExtension(fakePi);
 		scratchExtension(fakePi);
-		expect(toolCount).toBe(1);
-		expect(commandCount).toBe(2);
+		expect([tools, cmds]).toEqual([1, 2]);
 	});
 
 	it("AC-5 is registered in manifest before pika, wired into npm test, and documented", async () => {
 		const repoRoot = fileURLToPath(new URL("../../../../", import.meta.url));
-		const [{ AGENT_RUNTIME_MODULES }, pkgRaw, wsReadme] = await Promise.all([
+		const [{ AGENT_RUNTIME_MODULES }, pkgRaw, readme] = await Promise.all([
 			import("../../manifest.ts"),
 			readFile(path.join(repoRoot, "packages/agent-modules/package.json"), "utf8"),
 			readFile(path.join(repoRoot, "packages/agent-modules/scratch/README.md"), "utf8"),
 		]);
-
-		const pkg = JSON.parse(pkgRaw) as {
-			scripts: Record<string, string>;
-		};
+		const pkg = JSON.parse(pkgRaw) as { scripts: Record<string, string> };
 		expect(pkg.scripts["test:scratch"]).toBe("vitest run scratch");
-		const vitestTargets = pkg.scripts.test.split(" && ").find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
-		expect(vitestTargets).toEqual(expect.arrayContaining([
-			"molt",
-			"language",
-			"scratch",
-		]));
+		const vitestParts =
+			pkg.scripts.test
+				.split(" && ")
+				.find((s) => s.startsWith("vitest run "))
+				?.split(/\s+/) ?? [];
+		expect(vitestParts).toEqual(expect.arrayContaining(["molt", "language", "scratch"]));
 		expect(AGENT_RUNTIME_MODULES).toContain("./scratch/index.ts");
 		expect(AGENT_RUNTIME_MODULES.at(-1)).toBe("./pika/index.ts");
 		expect(AGENT_RUNTIME_MODULES.indexOf("./scratch/index.ts")).toBe(AGENT_RUNTIME_MODULES.indexOf("./processes/index.ts") - 1);
 		expect(AGENT_RUNTIME_MODULES.indexOf("./processes/index.ts")).toBe(AGENT_RUNTIME_MODULES.indexOf("./pika/index.ts") - 1);
-
-		for (const expected of [
+		expectContains(readme, [
 			".pi/scratch/<name>",
 			".pi/scratch/.gitignore",
 			"/tmp",
-			"Allow once",
-			"Allow for this session",
-			"Allow for this project",
-			"Deny",
 			"scratch",
-			"PINNED",
-			"ACTIVE",
-			"SAFE",
-			"REVIEW",
-			"/scratch list",
-			"/scratch gc",
-			"/scratch allow",
-			"/scratch deny",
-			"/scratch pin",
-			"/scratch unpin",
-		]) {
-			expect(wsReadme).toContain(expected);
-		}
+			...["Allow once", "Allow for this session", "Allow for this project", "Deny"],
+			...["PINNED", "ACTIVE", "SAFE", "REVIEW"],
+			...["list", "gc", "allow", "deny", "pin", "unpin"].map((c) => `/scratch ${c}`),
+		]);
 	});
 });
 
 describe("AC-10: wrapper option flags, process_start, and agent_browser external-path guards", () => {
-	type ToolCallHandler = (
-		event: { toolName: string; input: unknown },
-		ctx: ExtensionContext,
-	) => Promise<ToolCallEventResult | undefined>;
+	const asArgv = (list: string[][]) => list.map((argv) => ({ argv }));
+	const checkBlocked = (tc: ToolCallHandler, tool: string, cases: readonly [unknown, string][], opts?: { checkAllowOnce?: boolean }) =>
+		assertBlockedAndPrompted(tc, tool, sb.projectCwd, cases, opts);
+	const checkAllowed = (tc: ToolCallHandler, tool: string, inputs: readonly unknown[]) =>
+		assertAllowedUnprompted(tc, tool, sb.projectCwd, inputs);
 
-	function loadToolCallHandler(): ToolCallHandler {
-		let toolCall: ToolCallHandler | undefined;
-		scratchExtension({
-			on: (event: string, handler: ToolCallHandler) => {
-				if (event === "tool_call") toolCall = handler;
-			},
-			registerTool: () => {},
-			registerCommand: () => {},
-		} as unknown as ExtensionAPI);
-		return toolCall!;
-	}
-
-	function makeCtx(options: {
-		hasUI: boolean;
-		child?: boolean;
-		prompts: string[];
-		choice?: string | ((title: string) => string);
-	}): ExtensionContext {
-		return {
-			cwd: projectCwd,
-			mode: options.hasUI ? "rpc" : "print",
-			hasUI: options.hasUI,
-			ui: {
-				select: options.hasUI
-					? async (title: string) => {
-							options.prompts.push(title);
-							if (typeof options.choice === "function") return options.choice(title);
-							return options.choice ?? "Deny";
-						}
-					: undefined,
-			},
-			sessionManager: {
-				getSessionId: () => "ac10-session",
-				getEntries: () =>
-					options.child ? [{ type: "custom", customType: SESSION_LINK_TYPE, data: {} }] : [],
-			},
-		} as unknown as ExtensionContext;
+	async function assertToolQuota(
+		tc: ToolCallHandler,
+		toolName: string,
+		makeArgv: (i: number) => string[],
+		overArgv: string[],
+		firstName: string,
+		overName: string,
+	) {
+		const ctx = makeHandlerCtx(sb.projectCwd, { hasUI: false, sessionId: "ac10-session" });
+		for (let i = 0; i < SCRATCH_LIMITS.maxHeldPerSession; i++)
+			expect(await tc({ toolName, input: { argv: makeArgv(i) } }, ctx)).toBeUndefined();
+		expect((await readRegistry(sb.projectCwd)).some((e) => e.name === firstName)).toBe(true);
+		const over = await tc({ toolName, input: { argv: overArgv } }, ctx);
+		expect(over).toMatchObject({ block: true });
+		expect(over?.reason).toContain(overName);
 	}
 
 	it("skips wrapper option flags for env, sudo, command, nohup, nice, and timeout and tracks env -C / sudo -D", () => {
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-
-		expect(bashExternalWritePaths(`env -u FOO cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`env -i -0 -u FOO cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`env --unset=FOO VAR=1 tee ${outsideDir}/f`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "f"),
-		]);
-		expect(bashExternalWritePaths(`env -- cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`env -S "VAR=1" cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`env -S "-C ${outsideDir}" touch x`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "x"),
-		]);
-		// env -C / --chdir shifts cwd only for the wrapped command, not later commands.
-		expect(
-			bashExternalWritePaths(`env -C ${outsideDir} touch x && touch local.txt`, projectCwd),
-		).toEqual([path.join(canonicalOutside, "x")]);
-		expect(bashExternalWritePaths(`env --chdir=${outsideDir} touch x`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "x"),
-		]);
-
-		expect(bashExternalWritePaths(`sudo -u root cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`sudo -u root tee ${outsideDir}/file`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "file"),
-		]);
-		expect(bashExternalWritePaths(`sudo -g wheel -E rm ${outsideDir}/f`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "f"),
-		]);
-		expect(bashExternalWritePaths(`sudo -H -n -u root -C 3 cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`sudo -D ${outsideDir} touch x`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "x"),
-		]);
-		expect(bashExternalWritePaths(`sudo --chdir=${outsideDir} cp /tmp/a b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-
-		expect(bashExternalWritePaths(`command -p mv a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`command -- cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`command -v rm ${outsideDir}/f`, projectCwd)).toEqual([]);
-
-		expect(bashExternalWritePaths(`nohup cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`nice -n 10 cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
-		]);
-		expect(bashExternalWritePaths(`timeout -s TERM 5 cp a ${outsideDir}/b`, projectCwd)).toEqual([
-			path.join(canonicalOutside, "b"),
+		const out = resolveCanonicalPath(sb.outsideDir);
+		const o = (n: string) => path.join(out, n);
+		const d = sb.outsideDir;
+		expectBashAll(
+			[
+				`env -u FOO cp a ${d}/b`,
+				`env -i -0 -u FOO cp a ${d}/b`,
+				`env -- cp a ${d}/b`,
+				`env -S "VAR=1" cp a ${d}/b`,
+				`sudo -u root cp a ${d}/b`,
+				`sudo -H -n -u root -C 3 cp a ${d}/b`,
+				`sudo --chdir=${d} cp /tmp/a b`,
+				`command -p mv a ${d}/b`,
+				`command -- cp a ${d}/b`,
+				`nohup cp a ${d}/b`,
+				`nice -n 10 cp a ${d}/b`,
+				`timeout -s TERM 5 cp a ${d}/b`,
+			],
+			[o("b")],
+		);
+		expectBashAll(
+			[`env -S "-C ${d}" touch x`, `env -C ${d} touch x && touch local.txt`, `env --chdir=${d} touch x`, `sudo -D ${d} touch x`],
+			[o("x")],
+		);
+		expectBashExt([
+			[`env --unset=FOO VAR=1 tee ${d}/f`, [o("f")]],
+			[`sudo -u root tee ${d}/file`, [o("file")]],
+			[`sudo -g wheel -E rm ${d}/f`, [o("f")]],
+			[`command -v rm ${d}/f`, []],
 		]);
 	});
 
 	it("guards bash wrapper commands with option flags in tool_call", async () => {
-		const toolCall = loadToolCallHandler();
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-		const cases: [command: string, expectedPath: string][] = [
-			[`env -u FOO cp a ${outsideDir}/b`, path.join(canonicalOutside, "b")],
-			[`sudo -u root tee ${outsideDir}/file`, path.join(canonicalOutside, "file")],
-			[`command -p mv a ${outsideDir}/b`, path.join(canonicalOutside, "b")],
-			[`env -C ${outsideDir} touch created.txt`, path.join(canonicalOutside, "created.txt")],
-			[`sudo -D ${outsideDir} touch created2.txt`, path.join(canonicalOutside, "created2.txt")],
-		];
-
-		for (const [command, expectedPath] of cases) {
-			const headlessPrompts: string[] = [];
-			const headlessRes = await toolCall(
-				{ toolName: "bash", input: { command } },
-				makeCtx({ hasUI: false, prompts: headlessPrompts }),
-			);
-			expect(headlessRes, command).toMatchObject({ block: true });
-			expect(headlessRes?.reason, command).toContain(expectedPath);
-			expect(headlessPrompts).toEqual([]);
-
-			const uiPrompts: string[] = [];
-			const uiRes = await toolCall(
-				{ toolName: "bash", input: { command } },
-				makeCtx({ hasUI: true, prompts: uiPrompts, choice: "Deny" }),
-			);
-			expect(uiRes, command).toMatchObject({ block: true });
-			expect(uiPrompts).toEqual([`Allow write outside project (${expectedPath})?`]);
-		}
+		const out = resolveCanonicalPath(sb.outsideDir);
+		const d = sb.outsideDir;
+		await checkBlocked(loadToolCallHandler(), "bash", [
+			[{ command: `env -u FOO cp a ${d}/b` }, path.join(out, "b")],
+			[{ command: `sudo -u root tee ${d}/file` }, path.join(out, "file")],
+			[{ command: `command -p mv a ${d}/b` }, path.join(out, "b")],
+			[{ command: `env -C ${d} touch created.txt` }, path.join(out, "created.txt")],
+			[{ command: `sudo -D ${d} touch created2.txt` }, path.join(out, "created2.txt")],
+		]);
 	});
 
 	it("guards process_start external write targets and external cwd while allowing in-project and /tmp writes", async () => {
-		const toolCall = loadToolCallHandler();
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
+		const tc = loadToolCallHandler();
+		const out = resolveCanonicalPath(sb.outsideDir);
+		await checkBlocked(tc, "process_start", [
+			[{ command: `echo hi > ${sb.outsideDir}/a` }, path.join(out, "a")],
+			[{ command: `env -u FOO tee ${sb.outsideDir}/b` }, path.join(out, "b")],
+			[{ command: "echo hi > rel.txt", cwd: sb.outsideDir }, out],
+			[{ command: "node server.js", cwd: sb.outsideDir }, out],
+		]);
 
-		// Blocked / prompted external targets
-		const externalCases: [input: { command: string; cwd?: string }, expectedPath: string][] = [
-			[{ command: `echo hi > ${outsideDir}/a` }, path.join(canonicalOutside, "a")],
-			[{ command: `env -u FOO tee ${outsideDir}/b` }, path.join(canonicalOutside, "b")],
-			[{ command: "echo hi > rel.txt", cwd: outsideDir }, canonicalOutside],
-			[{ command: "node server.js", cwd: outsideDir }, canonicalOutside],
-		];
+		const [p1, p2] = [[] as string[], [] as string[]];
+		const targetFile = path.join(sb.outsideDir, "approved.log");
+		const ctx1 = makeHandlerCtx(sb.projectCwd, { hasUI: true, prompts: p1, choice: "Allow for this session", sessionId: "ac10-session" });
+		const ctx2 = makeHandlerCtx(sb.projectCwd, { hasUI: true, prompts: p2, choice: "Deny", sessionId: "ac10-session" });
+		expect(await tc({ toolName: "process_start", input: { command: `echo hi > ${targetFile}` } }, ctx1)).toBeUndefined();
+		expect(await tc({ toolName: "process_start", input: { command: `echo hi >> ${targetFile}` } }, ctx2)).toBeUndefined();
+		expect(p1).toEqual([`Allow write outside project (${resolveCanonicalPath(targetFile)})?`]);
+		expect(p2).toEqual([]);
 
-		for (const [input, expectedPath] of externalCases) {
-			const headlessPrompts: string[] = [];
-			const blocked = await toolCall(
-				{ toolName: "process_start", input },
-				makeCtx({ hasUI: false, prompts: headlessPrompts }),
-			);
-			expect(blocked, JSON.stringify(input)).toMatchObject({ block: true });
-			expect(blocked?.reason, JSON.stringify(input)).toContain(expectedPath);
-			expect(headlessPrompts).toEqual([]);
-
-			const uiPrompts: string[] = [];
-			const denied = await toolCall(
-				{ toolName: "process_start", input },
-				makeCtx({ hasUI: true, prompts: uiPrompts, choice: "Deny" }),
-			);
-			expect(denied, JSON.stringify(input)).toMatchObject({ block: true });
-			expect(uiPrompts).toEqual([`Allow write outside project (${expectedPath})?`]);
-		}
-
-		// Approving for session allows a subsequent process_start write to the same external path
-		const allowPrompts: string[] = [];
-		const targetFile = path.join(outsideDir, "approved.log");
-		const allowedFirst = await toolCall(
-			{ toolName: "process_start", input: { command: `echo hi > ${targetFile}` } },
-			makeCtx({ hasUI: true, prompts: allowPrompts, choice: "Allow for this session" }),
-		);
-		expect(allowedFirst).toBeUndefined();
-		expect(allowPrompts).toEqual([`Allow write outside project (${resolveCanonicalPath(targetFile)})?`]);
-
-		const secondPrompts: string[] = [];
-		const allowedSecond = await toolCall(
-			{ toolName: "process_start", input: { command: `echo hi >> ${targetFile}` } },
-			makeCtx({ hasUI: true, prompts: secondPrompts, choice: "Deny" }),
-		);
-		expect(allowedSecond).toBeUndefined();
-		expect(secondPrompts).toEqual([]);
-
-		// In-project and /tmp writes stay allowed without prompting
-		for (const input of [
+		await checkAllowed(tc, "process_start", [
 			{ command: "echo hi > local-output.txt" },
 			{ command: "echo hi > /tmp/process-start-ok.txt" },
 			{ command: "echo hi > ok.txt", cwd: "/tmp" },
 			{ command: "echo hi > sub.txt", cwd: "." },
-		]) {
-			const prompts: string[] = [];
-			const res = await toolCall(
-				{ toolName: "process_start", input },
-				makeCtx({ hasUI: true, prompts, choice: "Deny" }),
-			);
-			expect(res, JSON.stringify(input)).toBeUndefined();
-			expect(prompts, JSON.stringify(input)).toEqual([]);
-		}
+		]);
 	});
 
 	it("extracts and guards agent_browser external cwd and file-writing targets while allowing safe calls", async () => {
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-
-		const canonicalProject = resolveCanonicalPath(projectCwd);
-
-		// Pure helper checks
-		expect(extractAgentBrowserWriteTargets(["screenshot", `${outsideDir}/shot.png`], projectCwd)).toEqual([
-			path.join(canonicalOutside, "shot.png"),
-		]);
-		expect(
-			extractAgentBrowserWriteTargets(
-				["--session", "s1", "--headed", "--json", "--profile", "p1", "pdf", `${outsideDir}/out.pdf`],
-				projectCwd,
-			),
-		).toEqual([path.join(canonicalProject, "p1"), path.join(canonicalOutside, "out.pdf")]);
-		expect(
-			extractAgentBrowserWriteTargets(["--session=s1", "state", "save", `${outsideDir}/state.json`], projectCwd),
-		).toEqual([path.join(canonicalOutside, "state.json")]);
-		expect(
-			extractAgentBrowserWriteTargets(["trace", "start", "--screenshots", `${outsideDir}/trace.zip`], projectCwd),
-		).toEqual([path.join(canonicalOutside, "trace.zip")]);
-		expect(extractAgentBrowserWriteTargets(["trace", "stop", `${outsideDir}/trace2.zip`], projectCwd)).toEqual([
-			path.join(canonicalOutside, "trace2.zip"),
-		]);
-		expect(
-			extractAgentBrowserWriteTargets(["download", "@e3", `${outsideDir}/report.csv`], projectCwd),
-		).toEqual([path.join(canonicalOutside, "report.csv")]);
-		expect(extractAgentBrowserWriteTargets(["download", `${outsideDir}/direct.csv`], projectCwd)).toEqual([
-			path.join(canonicalOutside, "direct.csv"),
-		]);
-		expect(extractAgentBrowserWriteTargets(["screenshot"], projectCwd)).toEqual([]);
-		expect(extractAgentBrowserWriteTargets(["screenshot", "--base64"], projectCwd)).toEqual([]);
-		expect(extractAgentBrowserWriteTargets(["open", "https://example.com"], projectCwd)).toEqual([]);
-		expect(extractAgentBrowserWriteTargets(["state", "load", `${outsideDir}/state.json`], projectCwd)).toEqual([]);
-		expect(agentBrowserExternalPaths(["open", "https://example.com"], projectCwd, outsideDir)).toEqual([
-			canonicalOutside,
-		]);
-
-		// tool_call guard checks
-		const toolCall = loadToolCallHandler();
-		const externalCases: [input: { argv: string[]; cwd?: string }, expectedPath: string][] = [
-			[{ argv: ["open", "https://example.com"], cwd: outsideDir }, canonicalOutside],
-			[{ argv: ["screenshot", `${outsideDir}/shot.png`] }, path.join(canonicalOutside, "shot.png")],
-			[{ argv: ["--session", "s1", "pdf", `${outsideDir}/out.pdf`] }, path.join(canonicalOutside, "out.pdf")],
-			[{ argv: ["state", "save", `${outsideDir}/state.json`] }, path.join(canonicalOutside, "state.json")],
-			[{ argv: ["trace", "start", `${outsideDir}/trace.zip`] }, path.join(canonicalOutside, "trace.zip")],
-			[{ argv: ["trace", "stop", `${outsideDir}/trace.zip`] }, path.join(canonicalOutside, "trace.zip")],
-			[{ argv: ["download", "@e1", `${outsideDir}/dl.bin`] }, path.join(canonicalOutside, "dl.bin")],
-			[{ argv: ["screenshot", "--selector", "#main", `${outsideDir}/sel.png`] }, path.join(canonicalOutside, "sel.png")],
+		const [out, proj] = [resolveCanonicalPath(sb.outsideDir), resolveCanonicalPath(sb.projectCwd)];
+		const [d, o] = [sb.outsideDir, (n: string) => path.join(out, n)];
+		const sharedExternal: [string[], string][] = [
+			[["screenshot", `${d}/shot.png`], o("shot.png")],
+			[["--session", "s1", "pdf", `${d}/out.pdf`], o("out.pdf")],
+			[["state", "save", `${d}/state.json`], o("state.json")],
+			[["trace", "start", `${d}/trace.zip`], o("trace.zip")],
+			[["trace", "stop", `${d}/trace.zip`], o("trace.zip")],
+			[["download", "@e1", `${d}/dl.bin`], o("dl.bin")],
+			[["screenshot", "--selector", "#main", `${d}/sel.png`], o("sel.png")],
+		];
+		const safeReadOnly: string[][] = [
+			["screenshot"],
+			["screenshot", "--base64"],
+			["open", "https://example.com"],
+			["state", "load", `${d}/state.json`],
 		];
 
-		for (const [input, expectedPath] of externalCases) {
-			const headlessPrompts: string[] = [];
-			const blocked = await toolCall(
-				{ toolName: "agent_browser", input },
-				makeCtx({ hasUI: false, prompts: headlessPrompts }),
-			);
-			expect(blocked, JSON.stringify(input)).toMatchObject({ block: true });
-			expect(blocked?.reason, JSON.stringify(input)).toContain(expectedPath);
-			expect(headlessPrompts).toEqual([]);
+		expectTargets(extractAgentBrowserWriteTargets, [
+			...sharedExternal.map(([a, p]) => [a, [p]] as const),
+			[
+				["--session", "s1", "--headed", "--json", "--profile", "p1", "pdf", `${d}/out.pdf`],
+				[path.join(proj, "p1"), o("out.pdf")],
+			],
+			[["--session=s1", "state", "save", `${d}/state.json`], [o("state.json")]],
+			[["trace", "start", "--screenshots", `${d}/trace.zip`], [o("trace.zip")]],
+			[["download", `${d}/direct.csv`], [o("direct.csv")]],
+			...safeReadOnly.map((a) => [a, []] as const),
+		]);
+		expect(agentBrowserExternalPaths(["open", "https://example.com"], sb.projectCwd, d)).toEqual([out]);
 
-			const uiPrompts: string[] = [];
-			const denied = await toolCall(
-				{ toolName: "agent_browser", input },
-				makeCtx({ hasUI: true, prompts: uiPrompts, choice: "Deny" }),
-			);
-			expect(denied, JSON.stringify(input)).toMatchObject({ block: true });
-			expect(uiPrompts).toEqual([`Allow write outside project (${expectedPath})?`]);
-		}
-
-		// Safe agent_browser calls stay allowed without prompting
-		for (const input of [
-			{ argv: ["screenshot"] },
-			{ argv: ["screenshot", "--base64"] },
-			{ argv: ["open", "https://example.com"] },
-			{ argv: ["screenshot", "/tmp/shot.png"] },
-			{ argv: ["screenshot", "artifacts/shot.png"] },
-			{ argv: ["--session", "s1", "pdf", "artifacts/out.pdf"] },
-			{ argv: ["state", "load", `${outsideDir}/state.json`] },
+		const toolCall = loadToolCallHandler();
+		await checkBlocked(toolCall, "agent_browser", [
+			[{ argv: ["open", "https://example.com"], cwd: d }, out],
+			...sharedExternal.map(([argv, expected]) => [{ argv }, expected] as [unknown, string]),
+		]);
+		await checkAllowed(toolCall, "agent_browser", [
+			...asArgv([
+				...safeReadOnly,
+				["screenshot", "/tmp/shot.png"],
+				["screenshot", "artifacts/shot.png"],
+				["--session", "s1", "pdf", "artifacts/out.pdf"],
+			]),
 			{ argv: ["open", "https://example.com"], cwd: "/tmp" },
-		]) {
-			const prompts: string[] = [];
-			const res = await toolCall(
-				{ toolName: "agent_browser", input },
-				makeCtx({ hasUI: true, prompts, choice: "Deny" }),
-			);
-			expect(res, JSON.stringify(input)).toBeUndefined();
-			expect(prompts, JSON.stringify(input)).toEqual([]);
-		}
+		]);
 	});
 
 	it("extracts and guards agent_browser record restart identically to record start", async () => {
-		const canonicalProject = resolveCanonicalPath(projectCwd);
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-
-		// Pure helper checks: record start and record restart (including intervening flags)
-		expect(extractAgentBrowserWriteTargets(["record", "start", `${outsideDir}/start.webm`], projectCwd)).toEqual([
-			path.join(canonicalOutside, "start.webm"),
-		]);
-		expect(extractAgentBrowserWriteTargets(["record", "restart", `${outsideDir}/restart.webm`], projectCwd)).toEqual([
-			path.join(canonicalOutside, "restart.webm"),
-		]);
-		expect(
-			extractAgentBrowserWriteTargets(
-				["--session", "s1", "record", "restart", "--headed", `${outsideDir}/flagged.webm`],
-				projectCwd,
-			),
-		).toEqual([path.join(canonicalOutside, "flagged.webm")]);
-		expect(
-			extractAgentBrowserWriteTargets(
-				["record", "--session=s1", "restart", "--json", `${outsideDir}/mid-flags.webm`],
-				projectCwd,
-			),
-		).toEqual([path.join(canonicalOutside, "mid-flags.webm")]);
-		expect(
-			extractAgentBrowserWriteTargets(["record", "restart", "--", `${outsideDir}/after-dd.webm`], projectCwd),
-		).toEqual([path.join(canonicalOutside, "after-dd.webm")]);
-		expect(extractAgentBrowserWriteTargets(["record", "restart", "artifacts/local.webm"], projectCwd)).toEqual([
-			path.join(canonicalProject, "artifacts/local.webm"),
-		]);
-		expect(extractAgentBrowserWriteTargets(["record", "restart"], projectCwd)).toEqual([]);
-		expect(extractAgentBrowserWriteTargets(["record", "stop"], projectCwd)).toEqual([]);
-
-		// tool_call guard: external record start / restart targets are blocked in headless and prompted in UI
-		const toolCall = loadToolCallHandler();
-		const externalCases: [input: { argv: string[]; cwd?: string }, expectedPath: string][] = [
-			[{ argv: ["record", "start", `${outsideDir}/start.webm`] }, path.join(canonicalOutside, "start.webm")],
-			[{ argv: ["record", "restart", `${outsideDir}/restart.webm`] }, path.join(canonicalOutside, "restart.webm")],
-			[
-				{ argv: ["--session", "s1", "record", "restart", "--headed", `${outsideDir}/flagged.webm`] },
-				path.join(canonicalOutside, "flagged.webm"),
-			],
-			[
-				{ argv: ["record", "--session", "s1", "restart", "--", `${outsideDir}/after-dd.webm`] },
-				path.join(canonicalOutside, "after-dd.webm"),
-			],
+		const [proj, out] = [resolveCanonicalPath(sb.projectCwd), resolveCanonicalPath(sb.outsideDir)];
+		const [d, o] = [sb.outsideDir, (n: string) => path.join(out, n)];
+		const extCases: [string[], string][] = [
+			[["record", "start", `${d}/start.webm`], o("start.webm")],
+			[["record", "restart", `${d}/restart.webm`], o("restart.webm")],
+			[["--session", "s1", "record", "restart", "--headed", `${d}/flagged.webm`], o("flagged.webm")],
+			[["record", "--session", "s1", "restart", "--", `${d}/after-dd.webm`], o("after-dd.webm")],
 		];
-
-		for (const [input, expectedPath] of externalCases) {
-			const headlessPrompts: string[] = [];
-			const blocked = await toolCall(
-				{ toolName: "agent_browser", input },
-				makeCtx({ hasUI: false, prompts: headlessPrompts }),
-			);
-			expect(blocked, JSON.stringify(input)).toMatchObject({ block: true });
-			expect(blocked?.reason, JSON.stringify(input)).toContain(expectedPath);
-			expect(headlessPrompts).toEqual([]);
-
-			const uiPrompts: string[] = [];
-			const denied = await toolCall(
-				{ toolName: "agent_browser", input },
-				makeCtx({ hasUI: true, prompts: uiPrompts, choice: "Deny" }),
-			);
-			expect(denied, JSON.stringify(input)).toMatchObject({ block: true });
-			expect(uiPrompts).toEqual([`Allow write outside project (${expectedPath})?`]);
-
-			const allowPrompts: string[] = [];
-			const allowed = await toolCall(
-				{ toolName: "agent_browser", input },
-				makeCtx({ hasUI: true, prompts: allowPrompts, choice: "Allow once" }),
-			);
-			expect(allowed, JSON.stringify(input)).toBeUndefined();
-			expect(allowPrompts).toEqual([`Allow write outside project (${expectedPath})?`]);
-		}
-
-		// Workspace-local and /tmp record restart targets (and record stop) stay allowed without prompting
-		for (const input of [
-			{ argv: ["record", "restart", "artifacts/local.webm"] },
-			{ argv: ["--session", "s1", "record", "restart", "--headed", "artifacts/local.webm"] },
-			{ argv: ["record", "restart", "/tmp/demo.webm"] },
-			{ argv: ["record", "stop"] },
-		]) {
-			const prompts: string[] = [];
-			const res = await toolCall(
-				{ toolName: "agent_browser", input },
-				makeCtx({ hasUI: true, prompts, choice: "Deny" }),
-			);
-			expect(res, JSON.stringify(input)).toBeUndefined();
-			expect(prompts, JSON.stringify(input)).toEqual([]);
-		}
+		expectTargets(extractAgentBrowserWriteTargets, [
+			...extCases.map(([a, p]) => [a, [p]] as const),
+			[["record", "--session=s1", "restart", "--json", `${d}/mid-flags.webm`], [o("mid-flags.webm")]],
+			[["record", "restart", "artifacts/local.webm"], [path.join(proj, "artifacts/local.webm")]],
+			[["record", "restart"], []],
+			[["record", "stop"], []],
+		]);
+		const tc = loadToolCallHandler();
+		await checkBlocked(
+			tc,
+			"agent_browser",
+			extCases.map(([argv, p]) => [{ argv }, p]),
+			{ checkAllowOnce: true },
+		);
+		await checkAllowed(
+			tc,
+			"agent_browser",
+			asArgv([
+				["record", "restart", "artifacts/local.webm"],
+				["--session", "s1", "record", "restart", "--headed", "artifacts/local.webm"],
+				["record", "restart", "/tmp/demo.webm"],
+				["record", "stop"],
+			]),
+		);
 	});
 
 	it("extracts and guards agent_browser --profile and --download-path flags (separate and = forms)", async () => {
-		const canonicalProject = resolveCanonicalPath(projectCwd);
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-
-		// Pure helper checks: before and after subcommand, separate and = forms
-		expect(
-			extractAgentBrowserWriteTargets(["--profile", `${outsideDir}/prof`, "open", "https://example.com"], projectCwd),
-		).toEqual([path.join(canonicalOutside, "prof")]);
-		expect(
-			extractAgentBrowserWriteTargets([`--profile=${outsideDir}/prof`, "open", "https://example.com"], projectCwd),
-		).toEqual([path.join(canonicalOutside, "prof")]);
-		expect(
-			extractAgentBrowserWriteTargets(["open", "https://example.com", "--profile", `${outsideDir}/prof`], projectCwd),
-		).toEqual([path.join(canonicalOutside, "prof")]);
-		expect(
-			extractAgentBrowserWriteTargets(["open", "https://example.com", `--profile=${outsideDir}/prof`], projectCwd),
-		).toEqual([path.join(canonicalOutside, "prof")]);
-		expect(
-			extractAgentBrowserWriteTargets(
-				["--download-path", `${outsideDir}/dl`, "open", "https://example.com"],
-				projectCwd,
-			),
-		).toEqual([path.join(canonicalOutside, "dl")]);
-		expect(
-			extractAgentBrowserWriteTargets(
-				[`--download-path=${outsideDir}/dl`, "open", "https://example.com"],
-				projectCwd,
-			),
-		).toEqual([path.join(canonicalOutside, "dl")]);
-		expect(
-			extractAgentBrowserWriteTargets(
-				["open", "https://example.com", "--download-path", `${outsideDir}/dl`],
-				projectCwd,
-			),
-		).toEqual([path.join(canonicalOutside, "dl")]);
-		expect(
-			extractAgentBrowserWriteTargets(
-				["open", "https://example.com", `--download-path=${outsideDir}/dl`],
-				projectCwd,
-			),
-		).toEqual([path.join(canonicalOutside, "dl")]);
-		// Relative paths resolve against effective cwd
-		expect(
-			extractAgentBrowserWriteTargets(
-				["--profile", "my-profile", "--download-path=my-dl", "open", "https://example.com"],
-				projectCwd,
-			),
-		).toEqual([path.join(canonicalProject, "my-profile"), path.join(canonicalProject, "my-dl")]);
-		expect(
-			agentBrowserExternalPaths(
-				["--profile", "my-profile", "open", "https://example.com"],
-				projectCwd,
-				outsideDir,
-			),
-		).toEqual([canonicalOutside, path.join(canonicalOutside, "my-profile")]);
-		// Value of another global flag or tokens after `--` are not treated as write flags
-		expect(
-			extractAgentBrowserWriteTargets(["--session", "--profile", "open", "https://example.com"], projectCwd),
-		).toEqual([]);
-		expect(
-			extractAgentBrowserWriteTargets(["open", "--", "--download-path", `${outsideDir}/dl`], projectCwd),
-		).toEqual([]);
-		expect(
-			extractAgentBrowserWriteTargets(["--profile=", "--download-path=", "open", "https://example.com"], projectCwd),
-		).toEqual([]);
-
-		// tool_call guard: external --profile and --download-path are blocked / prompted
-		const toolCall = loadToolCallHandler();
-		const externalCases: [input: { argv: string[]; cwd?: string }, expectedPath: string][] = [
-			[{ argv: ["--profile", `${outsideDir}/prof`, "open", "https://example.com"] }, path.join(canonicalOutside, "prof")],
-			[{ argv: [`--profile=${outsideDir}/prof`, "open", "https://example.com"] }, path.join(canonicalOutside, "prof")],
-			[{ argv: ["open", "https://example.com", "--profile", `${outsideDir}/prof`] }, path.join(canonicalOutside, "prof")],
-			[{ argv: ["open", "https://example.com", `--profile=${outsideDir}/prof`] }, path.join(canonicalOutside, "prof")],
+		const [proj, out] = [resolveCanonicalPath(sb.projectCwd), resolveCanonicalPath(sb.outsideDir)];
+		const [d, url] = [sb.outsideDir, "https://example.com"];
+		const flagArgvs: [string[], string][] = (
 			[
-				{ argv: ["--download-path", `${outsideDir}/dl`, "open", "https://example.com"] },
-				path.join(canonicalOutside, "dl"),
-			],
+				["--profile", "prof"],
+				["--download-path", "dl"],
+			] as const
+		).flatMap(([flag, name]) => {
+			const [raw, canon] = [`${d}/${name}`, path.join(out, name)];
+			return [
+				[[flag, raw, "open", url], canon],
+				[[`${flag}=${raw}`, "open", url], canon],
+				[["open", url, flag, raw], canon],
+				[["open", url, `${flag}=${raw}`], canon],
+			] as [string[], string][];
+		});
+		expectTargets(extractAgentBrowserWriteTargets, [
+			...flagArgvs.map(([a, p]) => [a, [p]] as const),
 			[
-				{ argv: [`--download-path=${outsideDir}/dl`, "open", "https://example.com"] },
-				path.join(canonicalOutside, "dl"),
+				["--profile", "my-profile", "--download-path=my-dl", "open", url],
+				[path.join(proj, "my-profile"), path.join(proj, "my-dl")],
 			],
-			[
-				{ argv: ["open", "https://example.com", "--download-path", `${outsideDir}/dl`] },
-				path.join(canonicalOutside, "dl"),
-			],
-			[
-				{ argv: ["open", "https://example.com", `--download-path=${outsideDir}/dl`] },
-				path.join(canonicalOutside, "dl"),
-			],
-		];
+			[["--session", "--profile", "open", url], []],
+			[["open", "--", "--download-path", `${d}/dl`], []],
+			[["--profile=", "--download-path=", "open", url], []],
+		]);
+		expect(agentBrowserExternalPaths(["--profile", "my-profile", "open", url], sb.projectCwd, d)).toEqual([
+			out,
+			path.join(out, "my-profile"),
+		]);
 
-		for (const [input, expectedPath] of externalCases) {
-			const headlessPrompts: string[] = [];
-			const blocked = await toolCall(
-				{ toolName: "agent_browser", input },
-				makeCtx({ hasUI: false, prompts: headlessPrompts }),
-			);
-			expect(blocked, JSON.stringify(input)).toMatchObject({ block: true });
-			expect(blocked?.reason, JSON.stringify(input)).toContain(expectedPath);
-			expect(headlessPrompts).toEqual([]);
-
-			const uiPrompts: string[] = [];
-			const denied = await toolCall(
-				{ toolName: "agent_browser", input },
-				makeCtx({ hasUI: true, prompts: uiPrompts, choice: "Deny" }),
-			);
-			expect(denied, JSON.stringify(input)).toMatchObject({ block: true });
-			expect(uiPrompts).toEqual([`Allow write outside project (${expectedPath})?`]);
-		}
-
-		// Inside workspace or /tmp stays allowed without prompting
-		for (const input of [
-			{ argv: ["--profile", "profiles/p1", "open", "https://example.com"] },
-			{ argv: ["--profile=profiles/p2", "open", "https://example.com"] },
-			{ argv: ["--download-path", "artifacts/dl", "open", "https://example.com"] },
-			{ argv: ["--download-path=artifacts/dl2", "open", "https://example.com"] },
-			{ argv: ["--profile", "/tmp/ab-profile", "open", "https://example.com"] },
-			{ argv: ["--download-path=/tmp/ab-dl", "open", "https://example.com"] },
-		]) {
-			const prompts: string[] = [];
-			const res = await toolCall(
-				{ toolName: "agent_browser", input },
-				makeCtx({ hasUI: true, prompts, choice: "Deny" }),
-			);
-			expect(res, JSON.stringify(input)).toBeUndefined();
-			expect(prompts, JSON.stringify(input)).toEqual([]);
-		}
-
-		// Workspace auto-registration & quota enforcement through --profile / --download-path
-		const browserQuotaCtx = makeCtx({ hasUI: false, prompts: [] });
-		for (let i = 0; i < SCRATCH_LIMITS.maxHeldPerSession; i++) {
-			const res = await toolCall(
-				{
-					toolName: "agent_browser",
-					input: { argv: ["--profile", `.pi/scratch/browser-prof-${i}/data`, "open", "https://example.com"] },
-				},
-				browserQuotaCtx,
-			);
-			expect(res).toBeUndefined();
-		}
-		const reg = await readRegistry(projectCwd);
-		expect(reg.some((e) => e.name === "browser-prof-0")).toBe(true);
-
-		const overQuotaBrowser = await toolCall(
-			{
-				toolName: "agent_browser",
-				input: { argv: ["--download-path=.pi/scratch/browser-over/dl", "open", "https://example.com"] },
-			},
-			browserQuotaCtx,
+		const tc = loadToolCallHandler();
+		await checkBlocked(
+			tc,
+			"agent_browser",
+			flagArgvs.map(([argv, p]) => [{ argv }, p]),
 		);
-		expect(overQuotaBrowser).toMatchObject({ block: true });
-		expect(overQuotaBrowser?.reason).toContain("browser-over");
+		const safeFlags = [
+			["--profile", "profiles/p1"],
+			["--profile=profiles/p2"],
+			["--download-path", "artifacts/dl"],
+			["--download-path=artifacts/dl2"],
+			["--profile", "/tmp/ab-profile"],
+			["--download-path=/tmp/ab-dl"],
+		];
+		await checkAllowed(
+			tc,
+			"agent_browser",
+			safeFlags.map((f) => ({ argv: [...f, "open", url] })),
+		);
+		await assertToolQuota(
+			tc,
+			"agent_browser",
+			(i) => ["--profile", `.pi/scratch/browser-prof-${i}/data`, "open", url],
+			["--download-path=.pi/scratch/browser-over/dl", "open", url],
+			"browser-prof-0",
+			"browser-over",
+		);
 	});
 
 	it("extracts and guards agent_desktop file-writing options while leaving read-only calls unaffected", async () => {
-		const canonicalProject = resolveCanonicalPath(projectCwd);
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-		const symlinkOut = path.join(projectCwd, "escape-link");
-		await symlink(outsideDir, symlinkOut);
+		const [proj, out] = [resolveCanonicalPath(sb.projectCwd), resolveCanonicalPath(sb.outsideDir)];
+		await symlink(sb.outsideDir, path.join(sb.projectCwd, "escape-link"));
+		const [d, o] = [sb.outsideDir, (n: string) => path.join(out, n)];
+		const [shot, dbg, trc, view] = [o("shot.png"), o("dbg.html"), o("trace.jsonl"), o("viewer.html")];
 
-		// Pure helper checks: file-writing options
-		expect(extractAgentDesktopWriteTargets(["screenshot", `${outsideDir}/shot.png`], projectCwd)).toEqual([
-			path.join(canonicalOutside, "shot.png"),
+		const absArgvs: [string[], string][] = [
+			[["screenshot", `${d}/shot.png`], shot],
+			[["--screenshot", `${d}/dbg.html`, "snapshot"], dbg],
+			[[`--screenshot=${d}/dbg.html`, "click", "@s1:e1"], dbg],
+			[["click", "@s1:e1", "--screenshot", `${d}/after.html`], o("after.html")],
+			[["--trace", `${d}/trace.jsonl`, "click", "@s1:e1"], trc],
+			[[`--trace=${d}/trace.jsonl`, "snapshot"], trc],
+			[["click", "@s1:e1", "--trace", `${d}/trace.jsonl`], trc],
+			[["click", "@s1:e1", `--trace=${d}/trace.jsonl`], trc],
+			[["trace", "export", "--out", `${d}/viewer.html`], view],
+		];
+		expectTargets(extractAgentDesktopWriteTargets, [
+			...absArgvs.map(([a, p]) => [a, [p]] as const),
+			[["screenshot", "--app", "Finder", "shots/finder.png"], [path.join(proj, "shots", "finder.png")]],
+			[["screenshot", "shots/win.png", "--window-id", "42"], [path.join(proj, "shots", "win.png")]],
 		]);
-		expect(
-			extractAgentDesktopWriteTargets(["screenshot", "--app", "Finder", "shots/finder.png"], projectCwd),
-		).toEqual([path.join(canonicalProject, "shots", "finder.png")]);
-		expect(
-			extractAgentDesktopWriteTargets(["screenshot", "shots/win.png", "--window-id", "42"], projectCwd),
-		).toEqual([path.join(canonicalProject, "shots", "win.png")]);
-		expect(
-			extractAgentDesktopWriteTargets(["--screenshot", `${outsideDir}/debug.html`, "snapshot"], projectCwd),
-		).toEqual([path.join(canonicalOutside, "debug.html")]);
-		expect(
-			extractAgentDesktopWriteTargets([`--screenshot=${outsideDir}/debug.html`, "click", "@s1:e1"], projectCwd),
-		).toEqual([path.join(canonicalOutside, "debug.html")]);
-		expect(
-			extractAgentDesktopWriteTargets(["click", "@s1:e1", "--screenshot", `${outsideDir}/after.html`], projectCwd),
-		).toEqual([path.join(canonicalOutside, "after.html")]);
-		expect(
-			extractAgentDesktopWriteTargets(["--trace", `${outsideDir}/trace.jsonl`, "snapshot"], projectCwd),
-		).toEqual([path.join(canonicalOutside, "trace.jsonl")]);
-		expect(
-			extractAgentDesktopWriteTargets([`--trace=${outsideDir}/trace.jsonl`, "click", "@s1:e1"], projectCwd),
-		).toEqual([path.join(canonicalOutside, "trace.jsonl")]);
-		expect(
-			extractAgentDesktopWriteTargets(["click", "@s1:e1", "--trace", `${outsideDir}/trace.jsonl`], projectCwd),
-		).toEqual([path.join(canonicalOutside, "trace.jsonl")]);
-		expect(
-			extractAgentDesktopWriteTargets(["click", "@s1:e1", `--trace=${outsideDir}/trace.jsonl`], projectCwd),
-		).toEqual([path.join(canonicalOutside, "trace.jsonl")]);
-		expect(
-			extractAgentDesktopWriteTargets(["trace", "export", "--out", `${outsideDir}/viewer.html`], projectCwd),
-		).toEqual([path.join(canonicalOutside, "viewer.html")]);
-		expect(
-			agentDesktopExternalPaths(["trace", "export"], projectCwd, outsideDir),
-		).toEqual([canonicalOutside]);
+		const relExternal: [string[], string, string][] = [
+			[["trace", "export"], d, out],
+			[["screenshot", "shot.png"], d, shot],
+			[["screenshot", "shot.png"], `@${d}`, shot],
+			[["screenshot", "shot.png"], "escape-link", shot],
+			[["click", "@s1:e1", "--screenshot", "dbg.html"], d, dbg],
+			[["snapshot", "--trace=trace.jsonl"], d, trc],
+			[["--trace", "t.jsonl", "click", "@s1:e1"], d, o("t.jsonl")],
+			[["--screenshot=dbg.html", "snapshot"], d, dbg],
+		];
+		for (const [argv, cwd, expected] of relExternal)
+			expect(agentDesktopExternalPaths(argv, sb.projectCwd, cwd), JSON.stringify(argv)).toEqual([expected]);
 
-		// Relative write targets resolve against cwd (including @-prefixed cwd)
-		expect(
-			agentDesktopExternalPaths(["screenshot", "shot.png"], projectCwd, outsideDir),
-		).toEqual([path.join(canonicalOutside, "shot.png")]);
-		expect(
-			agentDesktopExternalPaths(["screenshot", "shot.png"], projectCwd, `@${outsideDir}`),
-		).toEqual([path.join(canonicalOutside, "shot.png")]);
-		expect(
-			agentDesktopExternalPaths(["--trace", "t.jsonl", "click", "@s1:e1"], projectCwd, outsideDir),
-		).toEqual([path.join(canonicalOutside, "t.jsonl")]);
-		expect(
-			agentDesktopExternalPaths(["--screenshot=dbg.html", "snapshot"], projectCwd, outsideDir),
-		).toEqual([path.join(canonicalOutside, "dbg.html")]);
-
-		// Read-only calls & temp-only screenshot (without positional path) produce no write targets, even with external cwd
-		for (const argv of [
+		const readOnlyArgvs: string[][] = [
 			["snapshot", "-i", "--app", "Notes"],
 			["list-windows"],
 			["get", "text", "@s1:e1"],
@@ -1985,128 +1115,58 @@ describe("AC-10: wrapper option flags, process_start, and agent_browser external
 			["trace", "show"],
 			["trace", "export", "--help"],
 			["--wait-for", "--trace", "click", "@s1:e1"],
-			["type", "@s1:e1", "--", "--trace", `${outsideDir}/not-a-flag.jsonl`],
-		]) {
-			expect(extractAgentDesktopWriteTargets(argv, projectCwd), JSON.stringify(argv)).toEqual([]);
-			expect(agentDesktopExternalPaths(argv, projectCwd, outsideDir), JSON.stringify(argv)).toEqual([]);
-		}
-
-		// tool_call guard: external write targets are blocked / prompted
-		const toolCall = loadToolCallHandler();
-		const externalCases: [input: { argv: string[]; cwd?: string }, expectedPath: string][] = [
-			[{ argv: ["screenshot", `${outsideDir}/shot.png`] }, path.join(canonicalOutside, "shot.png")],
-			[{ argv: ["screenshot", "shot.png"], cwd: outsideDir }, path.join(canonicalOutside, "shot.png")],
-			[{ argv: ["screenshot", "shot.png"], cwd: `@${outsideDir}` }, path.join(canonicalOutside, "shot.png")],
-			[{ argv: ["screenshot", "escape-link/shot.png"] }, path.join(canonicalOutside, "shot.png")],
-			[{ argv: ["screenshot", "shot.png"], cwd: "escape-link" }, path.join(canonicalOutside, "shot.png")],
-			[{ argv: ["--screenshot", `${outsideDir}/dbg.html`, "snapshot"] }, path.join(canonicalOutside, "dbg.html")],
-			[{ argv: [`--screenshot=${outsideDir}/dbg.html`, "click", "@s1:e1"] }, path.join(canonicalOutside, "dbg.html")],
-			[{ argv: ["click", "@s1:e1", "--screenshot", "dbg.html"], cwd: outsideDir }, path.join(canonicalOutside, "dbg.html")],
-			[{ argv: ["--trace", `${outsideDir}/trace.jsonl`, "click", "@s1:e1"] }, path.join(canonicalOutside, "trace.jsonl")],
-			[{ argv: [`--trace=${outsideDir}/trace.jsonl`, "snapshot"] }, path.join(canonicalOutside, "trace.jsonl")],
-			[{ argv: ["snapshot", "--trace=trace.jsonl"], cwd: outsideDir }, path.join(canonicalOutside, "trace.jsonl")],
-			[{ argv: ["trace", "export", "--out", `${outsideDir}/viewer.html`] }, path.join(canonicalOutside, "viewer.html")],
-			[{ argv: ["trace", "export"], cwd: outsideDir }, canonicalOutside],
+			["type", "@s1:e1", "--", "--trace", `${d}/not-a-flag.jsonl`],
 		];
-
-		for (const [input, expectedPath] of externalCases) {
-			const headlessPrompts: string[] = [];
-			const blocked = await toolCall(
-				{ toolName: "agent_desktop", input },
-				makeCtx({ hasUI: false, prompts: headlessPrompts }),
-			);
-			expect(blocked, JSON.stringify(input)).toMatchObject({ block: true });
-			expect(blocked?.reason, JSON.stringify(input)).toContain(expectedPath);
-			expect(headlessPrompts).toEqual([]);
-
-			const uiPrompts: string[] = [];
-			const denied = await toolCall(
-				{ toolName: "agent_desktop", input },
-				makeCtx({ hasUI: true, prompts: uiPrompts, choice: "Deny" }),
-			);
-			expect(denied, JSON.stringify(input)).toMatchObject({ block: true });
-			expect(uiPrompts).toEqual([`Allow write outside project (${expectedPath})?`]);
+		for (const argv of readOnlyArgvs) {
+			expect(extractAgentDesktopWriteTargets(argv, sb.projectCwd), JSON.stringify(argv)).toEqual([]);
+			expect(agentDesktopExternalPaths(argv, sb.projectCwd, d), JSON.stringify(argv)).toEqual([]);
 		}
 
-		// Safe file-writing calls inside workspace / /tmp AND read-only calls (even with external cwd) stay allowed without prompting
-		for (const input of [
-			{ argv: ["screenshot", "artifacts/shot.png"] },
-			{ argv: ["screenshot", "/tmp/desktop-shot.png"] },
+		const tc = loadToolCallHandler();
+		await checkBlocked(tc, "agent_desktop", [
+			...absArgvs.map(([argv, p]) => [{ argv }, p] as [unknown, string]),
+			[{ argv: ["screenshot", "escape-link/shot.png"] }, shot],
+			...relExternal.map(([argv, cwd, p]) => [{ argv, cwd }, p] as [unknown, string]),
+		]);
+		const safeDesktop = [
+			["screenshot", "artifacts/shot.png"],
+			["screenshot", "/tmp/desktop-shot.png"],
+			["--screenshot", "artifacts/dbg.html", "snapshot"],
+			["--screenshot=/tmp/dbg.html", "click", "@s1:e1"],
+			["--trace", "artifacts/trace.jsonl", "click", "@s1:e1"],
+			["--trace=/tmp/trace.jsonl", "snapshot"],
+			["snapshot", "-i", "--app", "Notes"],
+		];
+		await checkAllowed(tc, "agent_desktop", [
+			...asArgv(safeDesktop),
 			{ argv: ["screenshot", "shot.png"], cwd: "/tmp" },
-			{ argv: ["screenshot", "/tmp/desktop-shot.png"], cwd: outsideDir },
-			{ argv: ["--screenshot", "artifacts/dbg.html", "snapshot"] },
-			{ argv: ["--screenshot=/tmp/dbg.html", "click", "@s1:e1"] },
-			{ argv: ["--trace", "artifacts/trace.jsonl", "click", "@s1:e1"] },
-			{ argv: ["--trace=/tmp/trace.jsonl", "snapshot"] },
+			{ argv: ["screenshot", "/tmp/desktop-shot.png"], cwd: d },
 			{ argv: ["screenshot", "artifacts/shot.png"], cwd: "none" },
-			// Read-only calls without write flags (both default cwd and external cwd)
-			{ argv: ["snapshot", "-i", "--app", "Notes"] },
-			{ argv: ["snapshot", "-i"], cwd: outsideDir },
-			{ argv: ["list-windows"], cwd: outsideDir },
-			{ argv: ["get", "text", "@s1:e1"], cwd: outsideDir },
-			{ argv: ["status"], cwd: outsideDir },
-			{ argv: ["click", "@s1:e1"], cwd: outsideDir },
-			{ argv: ["screenshot"], cwd: outsideDir },
-			{ argv: ["screenshot", "--app", "Notes"], cwd: outsideDir },
-			{ argv: ["trace", "show"], cwd: outsideDir },
-		]) {
-			const prompts: string[] = [];
-			const res = await toolCall(
-				{ toolName: "agent_desktop", input },
-				makeCtx({ hasUI: true, prompts, choice: "Deny" }),
-			);
-			expect(res, JSON.stringify(input)).toBeUndefined();
-			expect(prompts, JSON.stringify(input)).toEqual([]);
-		}
-
-		// Workspace auto-registration & per-session quota enforcement for agent_desktop
-		const quotaCtx = makeCtx({ hasUI: false, prompts: [] });
-		for (let i = 0; i < SCRATCH_LIMITS.maxHeldPerSession; i++) {
-			const res = await toolCall(
-				{
-					toolName: "agent_desktop",
-					input: { argv: ["--trace", `.pi/scratch/desktop-ws-${i}/trace.jsonl`, "snapshot"] },
-				},
-				quotaCtx,
-			);
-			expect(res).toBeUndefined();
-		}
-		const reg = await readRegistry(projectCwd);
-		expect(reg.some((e) => e.name === "desktop-ws-0")).toBe(true);
-
-		const overQuota = await toolCall(
-			{
-				toolName: "agent_desktop",
-				input: { argv: ["screenshot", ".pi/scratch/desktop-ws-over/shot.png"] },
-			},
-			quotaCtx,
+			...readOnlyArgvs.slice(0, 8).map((argv) => ({ argv, cwd: d })),
+		]);
+		await assertToolQuota(
+			tc,
+			"agent_desktop",
+			(i) => ["--trace", `.pi/scratch/desktop-ws-${i}/trace.jsonl`, "snapshot"],
+			["screenshot", ".pi/scratch/desktop-ws-over/shot.png"],
+			"desktop-ws-0",
+			"desktop-ws-over",
 		);
-		expect(overQuota).toMatchObject({ block: true });
-		expect(overQuota?.reason).toContain("desktop-ws-over");
 	});
 
 	it('prompts only once on "Allow once" when a relative ../ cwd matches a write target in process_start or agent_browser', async () => {
 		const toolCall = loadToolCallHandler();
-		const canonicalOutside = resolveCanonicalPath(outsideDir);
-		const canonicalTmpdir = resolveCanonicalPath(os.tmpdir());
-
-		const cases: [toolName: "process_start" | "agent_browser", input: Record<string, unknown>, expectedPath: string][] = [
-			["process_start", { command: "touch .", cwd: "../outside" }, canonicalOutside],
-			["process_start", { command: "touch .", cwd: "../.." }, canonicalTmpdir],
-			["agent_browser", { argv: ["--profile", ".", "open", "https://example.com"], cwd: "../outside" }, canonicalOutside],
-			["agent_browser", { argv: ["--profile", ".", "open", "https://example.com"], cwd: "../.." }, canonicalTmpdir],
-		];
-
-		for (const [toolName, input, expectedPath] of cases) {
+		const [out, tmp] = [resolveCanonicalPath(sb.outsideDir), resolveCanonicalPath(os.tmpdir())];
+		for (const [toolName, input, expectedPath] of [
+			["process_start", { command: "touch .", cwd: "../outside" }, out],
+			["process_start", { command: "touch .", cwd: "../.." }, tmp],
+			["agent_browser", { argv: ["--profile", ".", "open", "https://example.com"], cwd: "../outside" }, out],
+			["agent_browser", { argv: ["--profile", ".", "open", "https://example.com"], cwd: "../.." }, tmp],
+		] as const) {
 			const prompts: string[] = [];
-			const res = await toolCall(
-				{ toolName, input },
-				makeCtx({ hasUI: true, prompts, choice: "Allow once" }),
-			);
-			expect(res, `${toolName} ${JSON.stringify(input)}`).toBeUndefined();
-			expect(prompts, `${toolName} ${JSON.stringify(input)}`).toEqual([
-				`Allow write outside project (${expectedPath})?`,
-			]);
+			const ctx = makeHandlerCtx(sb.projectCwd, { hasUI: true, prompts, choice: "Allow once", sessionId: "ac10-session" });
+			expect(await toolCall({ toolName, input }, ctx), `${toolName} ${JSON.stringify(input)}`).toBeUndefined();
+			expect(prompts, `${toolName} ${JSON.stringify(input)}`).toEqual([`Allow write outside project (${expectedPath})?`]);
 		}
 	});
 });

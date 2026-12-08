@@ -443,6 +443,17 @@ it("warns once per failed refresh and retries only after another step of growth"
 	expect(h.notify).toHaveBeenCalledOnce();
 });
 
+function deferredHarness() {
+	const signals: Array<AbortSignal | undefined> = [];
+	const resolvers: Array<(message: AssistantMessage) => void> = [];
+	const h = harness({
+		complete: (_model, _context, options) => new Promise((resolve) => { signals.push(options.signal); resolvers.push(resolve); }),
+	});
+	return { h, signals, resolvers };
+}
+
+const resumedEntries = (name: string, tokens: number) => [...firstRun, { type: "custom", customType: AUTO_ENTRY, data: { name, tokens } }];
+
 it("resets firstTried on session_shutdown and session_start so later sessions still auto-name", async () => {
 	const replies = [new Error("503 upstream"), "Second session title", "Third session title"];
 	const h = harness({
@@ -453,56 +464,39 @@ it("resets firstTried on session_shutdown and session_start so later sessions st
 		},
 	});
 
-	// First session fails naming, setting firstTried = true.
 	await settle(h, 1_000);
 	expect(h.name()).toBeUndefined();
 	expect(h.complete).toHaveBeenCalledTimes(1);
 
-	// Shutting down resets closure state so the next session auto-names cleanly.
-	await h.emit("session_shutdown", { reason: "quit" });
-	h.setName(undefined);
-	h.setEntries(firstRun);
-	await settle(h, 1_000);
-	expect(h.name()).toBe("Second session title");
-	expect(h.complete).toHaveBeenCalledTimes(2);
-
-	// Starting a new session directly (session_start) also resets firstTried.
-	await h.emit("session_start", { reason: "new" });
-	h.setName(undefined);
-	h.setEntries(firstRun);
-	await settle(h, 1_000);
-	expect(h.name()).toBe("Third session title");
-	expect(h.complete).toHaveBeenCalledTimes(3);
+	for (const [event, payload, expected, count] of [
+		["session_shutdown", { reason: "quit" }, "Second session title", 2],
+		["session_start", { reason: "new" }, "Third session title", 3],
+	] as const) {
+		await h.emit(event, payload);
+		h.setName(undefined);
+		h.setEntries(firstRun);
+		await settle(h, 1_000);
+		expect(h.name()).toBe(expected);
+		expect(h.complete).toHaveBeenCalledTimes(count);
+	}
 });
 
 it("aborts and clears an in-flight controller on session_shutdown and session_start", async () => {
-	const signals: Array<AbortSignal | undefined> = [];
-	const resolvers: Array<(message: AssistantMessage) => void> = [];
-	const h = harness({
-		complete: (_model, _context, options) => new Promise((resolve) => {
-			signals.push(options.signal);
-			resolvers.push(resolve);
-		}),
-	});
+	const { h, signals, resolvers } = deferredHarness();
 
-	// In-flight request aborted on session_shutdown must not block the next session.
-	await h.emit("agent_settled", { aborted: false });
-	await drain();
+	await settle(h);
 	await h.emit("session_shutdown", { reason: "quit" });
 	expect(signals[0]?.aborted).toBe(true);
 
 	h.setName(undefined);
 	h.setEntries(firstRun);
-	await h.emit("agent_settled", { aborted: false });
-	await drain();
+	await settle(h);
 	expect(h.complete).toHaveBeenCalledTimes(2);
 
-	// Settling the aborted first request must not clobber the active second request.
 	resolvers[0]!(reply("Stale first title"));
 	await drain();
 	expect(h.name()).toBeUndefined();
 
-	// In-flight request aborted on session_start must also clear controller for the new session.
 	await h.emit("session_start", { reason: "new" });
 	expect(signals[1]?.aborted).toBe(true);
 	resolvers[1]!(reply("Stale second title"));
@@ -510,8 +504,7 @@ it("aborts and clears an in-flight controller on session_shutdown and session_st
 
 	h.setName(undefined);
 	h.setEntries(firstRun);
-	await h.emit("agent_settled", { aborted: false });
-	await drain();
+	await settle(h);
 	expect(h.complete).toHaveBeenCalledTimes(3);
 	resolvers[2]!(reply("Third session title"));
 	await drain();
@@ -521,50 +514,37 @@ it("aborts and clears an in-flight controller on session_shutdown and session_st
 it("resets failedAt on session_shutdown and session_start so later sessions refresh cleanly", async () => {
 	const h = refreshing([new Error("503 upstream"), "Refreshed after shutdown", new Error("503 upstream"), "Refreshed after start"]);
 
-	// Session 1 names at 1_000 and fails refresh at 150_000, setting failedAt = 150_000.
 	await settle(h, 1_000);
 	await settle(h, 150_000);
 	expect(h.complete).toHaveBeenCalledTimes(2);
 
-	// Session 2 after session_shutdown has baseline 10_000 and usage 60_000 (< 150_000 + 50_000); it must refresh.
 	await h.emit("session_shutdown", { reason: "quit" });
 	h.setName("Resumed title");
-	h.setEntries([...firstRun, { type: "custom", customType: AUTO_ENTRY, data: { name: "Resumed title", tokens: 10_000 } }]);
+	h.setEntries(resumedEntries("Resumed title", 10_000));
 	await settle(h, 60_000);
 	expect(h.complete).toHaveBeenCalledTimes(3);
 	expect(h.name()).toBe("Refreshed after shutdown");
 
-	// Fail refresh at 160_000, then switch via session_start and verify failedAt is cleared.
 	await settle(h, 160_000);
 	expect(h.complete).toHaveBeenCalledTimes(4);
 	await h.emit("session_start", { reason: "resume" });
 	h.setName("Another resumed title");
-	h.setEntries([...firstRun, { type: "custom", customType: AUTO_ENTRY, data: { name: "Another resumed title", tokens: 10_000 } }]);
+	h.setEntries(resumedEntries("Another resumed title", 10_000));
 	await settle(h, 60_000);
 	expect(h.complete).toHaveBeenCalledTimes(5);
 	expect(h.name()).toBe("Refreshed after start");
 });
 
 it("aborts in-flight naming and refresh requests on session_tree without writing stale titles", async () => {
-	const signals: Array<AbortSignal | undefined> = [];
-	const resolvers: Array<(message: AssistantMessage) => void> = [];
-	const h = harness({
-		complete: (_model, _context, options) => new Promise((resolve) => {
-			signals.push(options.signal);
-			resolvers.push(resolve);
-		}),
-	});
+	const { h, signals, resolvers } = deferredHarness();
 
-	// In-flight initial naming aborted on session_tree must not write a stale title or block the new branch.
-	await h.emit("agent_settled", { aborted: false });
-	await drain();
+	await settle(h);
 	await h.emit("session_tree", { oldLeafId: "leaf-1", newLeafId: "leaf-2" });
 	expect(signals[0]?.aborted).toBe(true);
 
 	h.setName(undefined);
 	h.setEntries(firstRun);
-	await h.emit("agent_settled", { aborted: false });
-	await drain();
+	await settle(h);
 	expect(h.complete).toHaveBeenCalledTimes(2);
 
 	resolvers[0]!(reply("Stale branch 1 title"));
@@ -577,12 +557,8 @@ it("aborts in-flight naming and refresh requests on session_tree without writing
 	expect(h.name()).toBe("Branch 2 title");
 	expect(h.autoEntries()).toEqual([{ name: "Branch 2 title", tokens: 1_000 }]);
 
-	// In-flight refresh aborted on session_tree must not write a stale title or baseline to the new branch.
-	h.setUsage({ tokens: 51_000, contextWindow: 200_000 });
-	await h.emit("agent_settled", { aborted: false });
-	await drain();
+	await settle(h, 51_000);
 	expect(h.complete).toHaveBeenCalledTimes(3);
-
 	await h.emit("session_tree", { oldLeafId: "leaf-2", newLeafId: "leaf-3" });
 	expect(signals[2]?.aborted).toBe(true);
 	resolvers[2]!(reply("Stale refresh title"));
@@ -590,12 +566,9 @@ it("aborts in-flight naming and refresh requests on session_tree without writing
 	expect(h.name()).toBe("Branch 2 title");
 	expect(h.autoEntries()).toEqual([{ name: "Branch 2 title", tokens: 1_000 }]);
 
-	// Switching to another branch can refresh immediately afterward.
 	h.setName("Branch 3 title");
-	h.setEntries([...firstRun, { type: "custom", customType: AUTO_ENTRY, data: { name: "Branch 3 title", tokens: 10_000 } }]);
-	h.setUsage({ tokens: 60_000, contextWindow: 200_000 });
-	await h.emit("agent_settled", { aborted: false });
-	await drain();
+	h.setEntries(resumedEntries("Branch 3 title", 10_000));
+	await settle(h, 60_000);
 	expect(h.complete).toHaveBeenCalledTimes(4);
 	resolvers[3]!(reply("Refreshed branch 3 title"));
 	await drain();
@@ -604,16 +577,12 @@ it("aborts in-flight naming and refresh requests on session_tree without writing
 
 it("clears failedAt on session_tree so the new branch refreshes normally", async () => {
 	const h = refreshing([new Error("503 upstream"), "Refreshed on new branch"]);
-
-	// Branch 1 names at 1_000 and fails refresh at 150_000, setting failedAt = 150_000.
 	await settle(h, 1_000);
 	await settle(h, 150_000);
 	expect(h.complete).toHaveBeenCalledTimes(2);
-
-	// Switching branches via session_tree clears failedAt; branch 2 has baseline 10_000 and usage 60_000 (< 150_000 + 50_000).
 	await h.emit("session_tree", { oldLeafId: "leaf-1", newLeafId: "leaf-2" });
 	h.setName("Branch 2 title");
-	h.setEntries([...firstRun, { type: "custom", customType: AUTO_ENTRY, data: { name: "Branch 2 title", tokens: 10_000 } }]);
+	h.setEntries(resumedEntries("Branch 2 title", 10_000));
 	await settle(h, 60_000);
 	expect(h.complete).toHaveBeenCalledTimes(3);
 	expect(h.name()).toBe("Refreshed on new branch");

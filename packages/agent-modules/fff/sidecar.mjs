@@ -3,14 +3,8 @@ import path from "node:path";
 
 const MAX_AUX = 16;
 const DEFAULT_WAIT_TIMEOUT_MS = 15_000;
-const parsedMaxDeadHandles = Number.parseInt(
-	process.env.PI_FFF_MAX_DEAD_HANDLES ?? "",
-	10,
-);
-const MAX_DEAD_HANDLES =
-	Number.isFinite(parsedMaxDeadHandles) && parsedMaxDeadHandles >= 1
-		? parsedMaxDeadHandles
-		: 8;
+const parsedMaxDeadHandles = Number.parseInt(process.env.PI_FFF_MAX_DEAD_HANDLES ?? "", 10);
+const MAX_DEAD_HANDLES = Number.isFinite(parsedMaxDeadHandles) && parsedMaxDeadHandles >= 1 ? parsedMaxDeadHandles : 8;
 
 process.on("disconnect", () => process.exit(0));
 process.on("SIGTERM", () => process.exit(0));
@@ -19,7 +13,7 @@ const entries = new Map();
 const pending = new Map();
 
 let dbDisabled = false;
-let lastDbFallbackError = undefined;
+let lastDbFallbackError;
 let lastDbPathsKey = null;
 let lastTick = 0;
 let fileFinderPromise = null;
@@ -27,27 +21,29 @@ let deadHandleCount = 0;
 let inFlightRpcCount = 0;
 let recycleScheduled = false;
 
-function makeConfigKey(params) {
-	return JSON.stringify({
+const makeConfigKey = (params) =>
+	JSON.stringify({
 		enableHomeDirScanning: Boolean(params.enableHomeDirScanning),
 		enableFsRootScanning: Boolean(params.enableFsRootScanning),
 		followSymlinks: Boolean(params.followSymlinks),
 		frecencyDbPath: params.frecencyDbPath ?? null,
 		historyDbPath: params.historyDbPath ?? null,
 	});
-}
 
-function makeDbPathsKey(params) {
-	return JSON.stringify({
+const makeDbPathsKey = (params) =>
+	JSON.stringify({
 		frecencyDbPath: params.frecencyDbPath ?? null,
 		historyDbPath: params.historyDbPath ?? null,
 	});
+
+function resetDbFallback() {
+	dbDisabled = false;
+	lastDbFallbackError = undefined;
+	lastDbPathsKey = null;
 }
 
 function buildEnsureResult(root, created) {
-	return dbDisabled && lastDbFallbackError !== undefined
-		? { root, created, dbFallbackError: lastDbFallbackError }
-		: { root, created };
+	return dbDisabled && lastDbFallbackError !== undefined ? { root, created, dbFallbackError: lastDbFallbackError } : { root, created };
 }
 
 function nextTick() {
@@ -58,10 +54,7 @@ function nextTick() {
 
 async function loadFileFinder() {
 	if (!fileFinderPromise) {
-		fileFinderPromise = (async () => {
-			const { FileFinder } = await import("@ff-labs/fff-node");
-			return FileFinder;
-		})();
+		fileFinderPromise = import("@ff-labs/fff-node").then((mod) => mod.FileFinder);
 		fileFinderPromise.catch(() => {
 			fileFinderPromise = null;
 		});
@@ -79,10 +72,7 @@ function canonicalizeRoot(p) {
 }
 
 function coversRoot(entryRoot, target) {
-	return (
-		entryRoot === target ||
-		target.startsWith(entryRoot.endsWith(path.sep) ? entryRoot : entryRoot + path.sep)
-	);
+	return entryRoot === target || target.startsWith(entryRoot.endsWith(path.sep) ? entryRoot : entryRoot + path.sep);
 }
 
 function readGitHeadState(root) {
@@ -93,11 +83,8 @@ function readGitHeadState(root) {
 		if (stat.isDirectory()) {
 			gitdir = dotGit;
 		} else if (stat.isFile()) {
-			const content = fs.readFileSync(dotGit, "utf8");
-			const match = content.match(/^gitdir:\s*(.+)$/m);
-			if (!match || !match[1]) {
-				return null;
-			}
+			const match = fs.readFileSync(dotGit, "utf8").match(/^gitdir:\s*(.+)$/m);
+			if (!match?.[1]) return null;
 			gitdir = path.resolve(root, match[1].trim());
 		} else {
 			return null;
@@ -109,9 +96,7 @@ function readGitHeadState(root) {
 }
 
 function retireEntry(entry) {
-	if (!entry || entry.retired) {
-		return;
-	}
+	if (!entry || entry.retired) return;
 	entry.retired = true;
 	deadHandleCount++;
 }
@@ -127,26 +112,16 @@ function sweepMissingRoots() {
 
 async function refreshEntryIfHeadChanged(entry, waitTimeoutMs) {
 	while (true) {
-		if (entry.finder.isDestroyed) {
-			return;
-		}
+		if (entry.finder.isDestroyed) return;
 		const currentHead = readGitHeadState(entry.root);
-		const headChanged =
-			currentHead !== null &&
-			entry.headState !== null &&
-			currentHead !== entry.headState;
+		const headChanged = currentHead !== null && entry.headState !== null && currentHead !== entry.headState;
 
 		if (entry.refreshPromise) {
-			if (headChanged) {
-				entry.rescanRequested = true;
-			}
+			if (headChanged) entry.rescanRequested = true;
 			await entry.refreshPromise;
 			continue;
 		}
-
-		if (!headChanged && !entry.rescanRequested) {
-			return;
-		}
+		if (!headChanged && !entry.rescanRequested) return;
 
 		const previousHead = entry.headState;
 		const targetHead = currentHead !== null ? currentHead : entry.headState;
@@ -155,28 +130,26 @@ async function refreshEntryIfHeadChanged(entry, waitTimeoutMs) {
 
 		const task = (async () => {
 			const scanRes = entry.finder.scanFiles();
-			if (scanRes && scanRes.ok === false) {
-				throw new Error(scanRes.error ?? "scanFiles failed");
-			}
+			if (scanRes && scanRes.ok === false) throw new Error(scanRes.error ?? "scanFiles failed");
 			const waitRes = await entry.finder.waitForScan(waitTimeoutMs);
-			if (waitRes && waitRes.ok === false) {
-				throw new Error(waitRes.error ?? "waitForScan failed");
-			}
+			if (waitRes && waitRes.ok === false) throw new Error(waitRes.error ?? "waitForScan failed");
 		})();
 		entry.refreshPromise = task;
 		try {
 			await task;
 		} catch (err) {
-			if (entry.headState === targetHead) {
-				entry.headState = previousHead;
-			}
+			if (entry.headState === targetHead) entry.headState = previousHead;
 			throw err;
 		} finally {
-			if (entry.refreshPromise === task) {
-				entry.refreshPromise = null;
-			}
+			if (entry.refreshPromise === task) entry.refreshPromise = null;
 		}
 	}
+}
+
+async function finishEnsure(entry, created, waitTimeoutMs) {
+	await refreshEntryIfHeadChanged(entry, waitTimeoutMs);
+	entry.lastUsed = nextTick();
+	return buildEnsureResult(entry.root, created);
 }
 
 function evictAuxIfNeeded() {
@@ -184,16 +157,11 @@ function evictAuxIfNeeded() {
 		let unpinnedCount = 0;
 		let oldest = null;
 		for (const entry of entries.values()) {
-			if (!entry.pinned) {
-				unpinnedCount++;
-				if (!oldest || entry.lastUsed < oldest.lastUsed) {
-					oldest = entry;
-				}
-			}
+			if (entry.pinned) continue;
+			unpinnedCount++;
+			if (!oldest || entry.lastUsed < oldest.lastUsed) oldest = entry;
 		}
-		if (unpinnedCount <= MAX_AUX || !oldest) {
-			break;
-		}
+		if (unpinnedCount <= MAX_AUX || !oldest) break;
 		entries.delete(oldest.root);
 		retireEntry(oldest);
 	}
@@ -203,7 +171,6 @@ async function ensureEntry(params) {
 	if (!params || typeof params.basePath !== "string" || params.basePath.length === 0) {
 		throw new Error("ensure requires a non-empty basePath");
 	}
-
 	sweepMissingRoots();
 
 	const target = canonicalizeRoot(params.basePath);
@@ -219,90 +186,53 @@ async function ensureEntry(params) {
 			const inflight = pending.get(target);
 			if (inflight) {
 				if (inflight.configKey === configKey) {
-					if (isWorkspace) {
-						inflight.pinned = true;
-					}
+					if (isWorkspace) inflight.pinned = true;
 					const entry = await inflight.promise;
-					if (isWorkspace) {
-						entry.pinned = true;
-					}
-					await refreshEntryIfHeadChanged(entry, waitTimeoutMs);
-					entry.lastUsed = nextTick();
-					return buildEnsureResult(entry.root, false);
+					if (isWorkspace) entry.pinned = true;
+					return finishEnsure(entry, false, waitTimeoutMs);
 				}
 				await inflight.promise.catch(() => {});
 				continue;
 			}
-
 			const existing = entries.get(target);
 			if (existing && !existing.finder.isDestroyed) {
 				if (existing.configKey === configKey) {
-					if (isWorkspace) {
-						existing.pinned = true;
-					}
-					await refreshEntryIfHeadChanged(existing, waitTimeoutMs);
-					existing.lastUsed = nextTick();
-					return buildEnsureResult(existing.root, false);
+					if (isWorkspace) existing.pinned = true;
+					return finishEnsure(existing, false, waitTimeoutMs);
 				}
-				if (existing.dbPathsKey !== dbPathsKey) {
-					dbDisabled = false;
-					lastDbFallbackError = undefined;
-					lastDbPathsKey = null;
-				}
+				if (existing.dbPathsKey !== dbPathsKey) resetDbFallback();
 			}
 			break;
 		}
 	} else {
 		let bestEntry = null;
 		for (const entry of entries.values()) {
-			if (entry.finder.isDestroyed) continue;
-			if (coversRoot(entry.root, target)) {
-				if (!bestEntry || entry.root.length > bestEntry.root.length) {
-					bestEntry = entry;
-				}
+			if (!entry.finder.isDestroyed && coversRoot(entry.root, target) && (!bestEntry || entry.root.length > bestEntry.root.length)) {
+				bestEntry = entry;
 			}
 		}
-
 		let bestPendingRoot = null;
 		let bestPending = null;
 		for (const [pendingRoot, record] of pending.entries()) {
-			if (coversRoot(pendingRoot, target)) {
-				if (
-					(!bestEntry || pendingRoot.length > bestEntry.root.length) &&
-					(!bestPendingRoot || pendingRoot.length > bestPendingRoot.length)
-				) {
-					bestPendingRoot = pendingRoot;
-					bestPending = record;
-				}
+			if (
+				coversRoot(pendingRoot, target) &&
+				(!bestEntry || pendingRoot.length > bestEntry.root.length) &&
+				(!bestPendingRoot || pendingRoot.length > bestPendingRoot.length)
+			) {
+				bestPendingRoot = pendingRoot;
+				bestPending = record;
 			}
 		}
-
-		if (bestPending) {
-			const entry = await bestPending.promise;
-			await refreshEntryIfHeadChanged(entry, waitTimeoutMs);
-			entry.lastUsed = nextTick();
-			return buildEnsureResult(entry.root, false);
-		}
-
-		if (bestEntry) {
-			await refreshEntryIfHeadChanged(bestEntry, waitTimeoutMs);
-			bestEntry.lastUsed = nextTick();
-			return buildEnsureResult(bestEntry.root, false);
-		}
+		if (bestPending) return finishEnsure(await bestPending.promise, false, waitTimeoutMs);
+		if (bestEntry) return finishEnsure(bestEntry, false, waitTimeoutMs);
 	}
 
 	if (dbDisabled && hasDbPaths && lastDbPathsKey !== null && lastDbPathsKey !== dbPathsKey) {
-		dbDisabled = false;
-		lastDbFallbackError = undefined;
-		lastDbPathsKey = null;
+		resetDbFallback();
 	}
 
 	const priorEntry = entries.get(target);
-	const pendingRecord = {
-		promise: null,
-		pinned: isWorkspace || Boolean(priorEntry?.pinned),
-		configKey,
-	};
+	const pendingRecord = { promise: null, pinned: isWorkspace || Boolean(priorEntry?.pinned), configKey };
 	const createTask = (async () => {
 		const FileFinder = await loadFileFinder();
 		const initialHeadState = readGitHeadState(target);
@@ -315,7 +245,6 @@ async function ensureEntry(params) {
 		};
 
 		let res;
-
 		if (hasDbPaths && !dbDisabled) {
 			res = FileFinder.create({
 				...baseOptions,
@@ -334,10 +263,7 @@ async function ensureEntry(params) {
 		} else {
 			res = FileFinder.create(baseOptions);
 		}
-
-		if (!res.ok) {
-			throw new Error(res.error);
-		}
+		if (!res.ok) throw new Error(res.error);
 
 		const finder = res.value;
 		try {
@@ -359,12 +285,9 @@ async function ensureEntry(params) {
 			rescanRequested: false,
 			retired: false,
 		};
-
 		const replaced = entries.get(target);
 		entries.set(target, entry);
-		if (replaced && replaced !== entry) {
-			retireEntry(replaced);
-		}
+		if (replaced && replaced !== entry) retireEntry(replaced);
 		evictAuxIfNeeded();
 		return entry;
 	})();
@@ -377,23 +300,15 @@ async function ensureEntry(params) {
 	try {
 		entry = await createTask;
 	} finally {
-		if (pending.get(target) === pendingRecord) {
-			pending.delete(target);
-		}
+		if (pending.get(target) === pendingRecord) pending.delete(target);
 	}
-	await refreshEntryIfHeadChanged(entry, waitTimeoutMs);
-	entry.lastUsed = nextTick();
-	return buildEnsureResult(entry.root, true);
+	return finishEnsure(entry, true, waitTimeoutMs);
 }
 
 function requireEntry(root) {
-	if (typeof root !== "string" || root.length === 0) {
-		throw new Error("Missing root parameter");
-	}
+	if (typeof root !== "string" || root.length === 0) throw new Error("Missing root parameter");
 	const entry = entries.get(root) ?? entries.get(canonicalizeRoot(root));
-	if (!entry || entry.finder.isDestroyed) {
-		throw new Error(`FFF root not initialized: ${root}`);
-	}
+	if (!entry || entry.finder.isDestroyed) throw new Error(`FFF root not initialized: ${root}`);
 	entry.lastUsed = nextTick();
 	return entry;
 }
@@ -415,17 +330,7 @@ async function handleMethod(method, params = {}) {
 		case "healthCheck": {
 			sweepMissingRoots();
 			const res = requireEntry(params.root).finder.healthCheck();
-			if (res.ok) {
-				return {
-					ok: true,
-					value: {
-						...res.value,
-						pid: process.pid,
-						sharedRoots: entries.size,
-					},
-				};
-			}
-			return res;
+			return res.ok ? { ok: true, value: { ...res.value, pid: process.pid, sharedRoots: entries.size } } : res;
 		}
 		case "scanFiles": {
 			const res = requireEntry(params.root).finder.scanFiles();
@@ -437,49 +342,34 @@ async function handleMethod(method, params = {}) {
 }
 
 function sendReply(payload) {
-	if (typeof process.send === "function" && process.connected) {
-		try {
-			process.send(payload);
-		} catch {
-			// Ignore IPC write races during disconnect.
-		}
+	if (typeof process.send !== "function" || !process.connected) return;
+	try {
+		process.send(payload);
+	} catch {
+		// Ignore IPC write races during disconnect.
 	}
 }
 
+const canRecycle = () => deadHandleCount >= MAX_DEAD_HANDLES && inFlightRpcCount === 0 && pending.size === 0;
+
 function maybeScheduleRecycle() {
-	if (
-		!recycleScheduled &&
-		deadHandleCount >= MAX_DEAD_HANDLES &&
-		inFlightRpcCount === 0 &&
-		pending.size === 0
-	) {
-		recycleScheduled = true;
-		setImmediate(() => {
-			recycleScheduled = false;
-			if (
-				deadHandleCount >= MAX_DEAD_HANDLES &&
-				inFlightRpcCount === 0 &&
-				pending.size === 0
-			) {
-				process.exit(0);
-			}
-		});
-	}
+	if (recycleScheduled || !canRecycle()) return;
+	recycleScheduled = true;
+	setImmediate(() => {
+		recycleScheduled = false;
+		if (canRecycle()) process.exit(0);
+	});
 }
 
 process.on("message", (msg) => {
-	if (!msg || typeof msg !== "object" || !("id" in msg)) {
-		return;
-	}
+	if (!msg || typeof msg !== "object" || !("id" in msg)) return;
 	const { id, method, params } = msg;
 	inFlightRpcCount++;
 	void (async () => {
 		try {
-			const value = await handleMethod(method, params);
-			sendReply({ id, ok: true, value });
+			sendReply({ id, ok: true, value: await handleMethod(method, params) });
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			sendReply({ id, ok: false, error: message });
+			sendReply({ id, ok: false, error: err instanceof Error ? err.message : String(err) });
 		} finally {
 			inFlightRpcCount--;
 			maybeScheduleRecycle();

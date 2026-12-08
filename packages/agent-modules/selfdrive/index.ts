@@ -38,8 +38,6 @@ const getChildGuardState = (): ChildGuardSharedState =>
 function registerGuardOnce(pi: ExtensionAPI): void {
 	const state = getChildGuardState();
 	if (state.boundGuardApis.has(pi)) return;
-
-	// Deduplicate when a child loads selfdrive both normally and via CHILD_SESSION_HOOKS in the same loader pass.
 	let inLoadPass = true;
 	const events = pi.events;
 	if (events && typeof events.emit === "function" && typeof events.on === "function") {
@@ -47,22 +45,16 @@ function registerGuardOnce(pi: ExtensionAPI): void {
 		events.emit(GUARD_LOAD_PROBE_EVENT, probe);
 		if (probe.alreadyLoaded) return;
 		events.on(GUARD_LOAD_PROBE_EVENT, (data) => {
-			if (inLoadPass && data && typeof data === "object") {
-				(data as { alreadyLoaded: boolean }).alreadyLoaded = true;
-			}
+			if (inLoadPass && data && typeof data === "object") (data as { alreadyLoaded: boolean }).alreadyLoaded = true;
 		});
 	}
-
 	state.boundGuardApis.add(pi);
 	registerGuard(pi);
 	pi.on("session_start", () => { inLoadPass = false; });
 	pi.on("session_shutdown", () => { inLoadPass = false; });
 }
 
-const childGuardHook: ChildSessionHook = {
-	name: ENTRY,
-	extensionFactory: (childPi) => registerGuardOnce(childPi),
-};
+const childGuardHook: ChildSessionHook = { name: ENTRY, extensionFactory: (childPi) => registerGuardOnce(childPi) };
 
 function syncChildSessionHook(nextHook?: ChildSessionHook): void {
 	const state = getChildGuardState();
@@ -72,11 +64,8 @@ function syncChildSessionHook(nextHook?: ChildSessionHook): void {
 
 /** Delays, exported so tests can shorten them. */
 export const timing = {
-	/** After a run settles with nothing scheduled. */
 	continueMs: 3_000,
-	/** While the session is busy, has queued messages, or shows a dialog. */
 	busyRetryMs: 1_000,
-	/** A sent continuation that never started a run is sent again after this. */
 	startMs: 30_000,
 	statusMs: 60_000,
 	minWaitSeconds: 60,
@@ -85,7 +74,6 @@ export const timing = {
 
 /** Process effects, replaceable in tests. */
 export const runtime = {
-	/** Keeps the machine awake while self-driving (macOS only); returns what to kill when it ends. */
 	keepAwake(): { kill(): unknown } | undefined {
 		if (process.platform !== "darwin") return undefined;
 		try {
@@ -93,13 +81,10 @@ export const runtime = {
 			child.on("error", () => {});
 			child.unref();
 			return child;
-		} catch {
-			return undefined;
-		}
+		} catch { return undefined; }
 	},
 };
 
-/** The mode switch on the branch, and the marker of the driver finishing; tasks are `selfdrive-task` entries. */
 type ModeEntry = { active: true; focus?: string; since: string } | { active: false; reason: string; ended: string } | { done: string; at: string };
 type Details = { kind: "start"; focus?: string } | { kind: "continue"; run: number; elapsed: string } | { kind: "report"; lines: string[] };
 type EndReason = "off" | "returned" | "esc";
@@ -114,117 +99,79 @@ const rules = (focus?: string) => [
 	"Pacing: launch work, then end your turn. While background agents or long commands run, call selfdrive_next with action wait and a generous delay; their completion wakes you earlier. When no worthwhile actionable candidates remain and the ledger has no planned or running tasks, call selfdrive_next with action done, explaining why the remaining candidates are not actionable or worthwhile. An empty queue alone is not that explanation. Proposed tasks wait for your user and do not block completion. Otherwise you are continued after each turn.",
 ].join("\n");
 const KICKOFF = "Start now: choose evidence-based candidates within scope, record them with selfdrive_task, and delegate the next useful step.";
+const REPORT_TAIL = "start no new self-driving work and let running agents finish. They saw the report below;";
 const REPORT_PREFIX: Record<EndReason, string> = {
-	returned: "[selfdrive] Your user is back, so self-driving mode is off: start no new self-driving work and let running agents finish. They saw the report below; answer their message first and refer to the report as needed.",
-	off: "[selfdrive] Your user turned self-driving mode off: start no new self-driving work and let running agents finish. They saw the report below; refer to it as needed.",
-	esc: "[selfdrive] Your user pressed Esc, so self-driving mode is off: start no new self-driving work and let running agents finish. They saw the report below; refer to it as needed.",
+	returned: `[selfdrive] Your user is back, so self-driving mode is off: ${REPORT_TAIL} answer their message first and refer to the report as needed.`,
+	off: `[selfdrive] Your user turned self-driving mode off: ${REPORT_TAIL} refer to it as needed.`,
+	esc: `[selfdrive] Your user pressed Esc, so self-driving mode is off: ${REPORT_TAIL} refer to it as needed.`,
 };
 const confirmBody = (focus?: string) => "While you are away, this session keeps working on its own until you type again. It may: read the code, run tests and benchmarks on this machine, and run background subagents; start Herder runs and approve their goals without asking you, and run herder-improve and herder-simplify audits, taking their recommended findings. "
 	+ "It never delivers, pushes, publishes, opens pull requests or issues, uses sudo or ssh, or edits your checkout: verified Herder runs wait for you to deliver them. There is no cost or time limit. Your next message, or Esc, turns it off and shows a report.\n"
 	+ `Focus: ${focus ?? "none; it picks what you would likely want"}`;
 const grantText = (since: string, focus?: string) => `Self-driving mode, granted ${since} by the user: work unattended on proposals they would likely want; Herder goals and recommended audit findings are approved; delivery waits for the user. Focus: ${focus ?? "none"}.`;
 
-/** One run between `before_agent_start`/`agent_start` and `agent_settled`. */
-interface Run {
-	/** Started by the kickoff or a continuation, not a wake (subagent notification, relay, Herder). */
-	driver: boolean;
-	/** Called a tool other than selfdrive_*. */
-	work: boolean;
-	/** The last assistant message stopped with an error. */
-	error: boolean;
-}
+interface Run { driver: boolean; work: boolean; error: boolean }
 interface Decision { action: "continue" | "wait" | "done"; seconds?: number; reason: string }
-
 interface Runtime {
 	ctx: ExtensionContext;
 	id: string;
 	on: boolean;
 	since: string;
 	focus?: string;
-	/** Why the driver stopped; the mode stays on until the user returns. */
 	done?: string;
-	/** When the timer next tries to send a continuation. */
 	dueAt?: number;
-	/** The model's wait, for the status. */
 	waitUntil?: number;
 	timer?: ReturnType<typeof setTimeout>;
 	interval?: ReturnType<typeof setInterval>;
 	awake?: { kill(): unknown };
-	/** Open extension dialogs. */
 	uiDepth: number;
 	run?: Run;
 	decision?: Decision;
-	/** A kickoff or continuation was sent and no run has started or settled since. */
 	unstarted?: boolean;
 	idleRuns: number;
 	failedRuns: number;
-	/** A compaction happened: the next continuation repeats the rules. */
 	compacted: boolean;
 	closed: boolean;
 }
 
-/** Shared with other mode publishers and consumers in this process. */
-function publishMode(id: string, active: boolean): void {
-	setSessionMode(id, ENTRY, active);
-}
-
 const hasSessionLink = (ctx: ExtensionContext) =>
-	ctx.sessionManager?.getEntries?.().some((entry) => entry.type === "custom" && entry.customType === SESSION_LINK_TYPE) ?? false;
-
-/** Same as swarm mode: top-level TUI and RPC sessions, not children (no mode, or a session link). */
-function isEligible(ctx: ExtensionContext): boolean {
-	if (ctx.mode !== "tui" && ctx.mode !== "rpc") return false;
-	return !hasSessionLink(ctx);
-}
-
+	ctx.sessionManager?.getEntries?.().some((e) => e.type === "custom" && e.customType === SESSION_LINK_TYPE) ?? false;
+const isEligible = (ctx: ExtensionContext): boolean => (ctx.mode === "tui" || ctx.mode === "rpc") && !hasSessionLink(ctx);
 const isEntry = (entry: SessionEntry, type: string): entry is CustomEntry => entry.type === "custom" && entry.customType === type;
 const detailsOf = (entry: SessionEntry): Details | undefined => entry.type === "custom_message" && entry.customType === ENTRY ? entry.details as Details | undefined : undefined;
 
-/** The latest mode on the branch: its start, end, done marker, and the entries after its start. */
 function readMode(ctx: ExtensionContext) {
 	const branch = ctx.sessionManager.getBranch();
-	const index = branch.findLastIndex((entry) => isEntry(entry, ENTRY) && (entry.data as ModeEntry & { active?: boolean }).active === true);
+	const index = branch.findLastIndex((e) => isEntry(e, ENTRY) && (e.data as ModeEntry & { active?: boolean }).active === true);
 	if (index < 0) return undefined;
 	const start = (branch[index] as CustomEntry<{ focus?: string; since: string }>).data!;
 	const after = branch.slice(index + 1);
 	let end: { reason: string; ended: string } | undefined;
 	let done: string | undefined;
-	// The mode's entries stop at its end: what the session did after the user returned is not in the report.
 	let stop = after.length;
 	for (const [i, entry] of after.entries()) {
 		if (!isEntry(entry, ENTRY)) continue;
 		const data = entry.data as ModeEntry;
 		if ("done" in data) done ??= data.done;
-		else if (data.active === false) {
-			end = data;
-			stop = i;
-			break;
-		}
+		else if (data.active === false) { end = data; stop = i; break; }
 	}
 	after.length = stop;
-	const tasks = foldLedger(after.flatMap((entry) => isEntry(entry, TASK_ENTRY) ? [entry.data as Task] : []));
-	const runs = after.filter((entry) => ["start", "continue"].includes(detailsOf(entry)?.kind ?? "")).length;
+	const tasks = foldLedger(after.flatMap((e) => isEntry(e, TASK_ENTRY) ? [e.data as Task] : []));
+	const runs = after.filter((e) => ["start", "continue"].includes(detailsOf(e)?.kind ?? "")).length;
 	return { start, end, done, after, tasks, runs };
 }
 
-// Terminal sequences and control characters (all but tab and newline): model-written text reaches the TUI through the
-// renderer and notifications, and pi-tui's Text prints what it is given.
 const SEQUENCES = /(?:\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f])[^\x07\x1b\x80-\x9f]*(?:\x07|\x1b\\|\x9c)|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]?/g;
 const CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 const sanitize = (text: unknown): string => typeof text === "string" ? text.replace(SEQUENCES, "").replace(CONTROLS, "") : "";
-/** A ledger field or reason: one line, without terminal sequences, at most TEXT_CAP characters. */
 const cap = (text: string | undefined) => text === undefined ? undefined : sanitize(text).replace(/\s+/g, " ").trim().slice(0, TEXT_CAP) || undefined;
 const clampWait = (seconds: number | undefined) => Math.min(timing.maxWaitSeconds, Math.max(timing.minWaitSeconds, Math.round(Number.isFinite(seconds) ? seconds! : 600)));
 const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 const driverStarts = (count: number) => `${count} driver ${count === 1 ? "start" : "starts"}`;
-const brief = (text: string | undefined) => {
-	const value = cap(text);
-	return value && value.length > 100 ? `${value.slice(0, 99)}…` : value;
-};
+const brief = (text: string | undefined) => { const v = cap(text); return v && v.length > 100 ? `${v.slice(0, 99)}…` : v; };
 
-/** Current terminal tasks, ordered by their latest ledger update rather than their creation. */
 function latestOutcomes(after: readonly SessionEntry[], tasks: readonly Task[]): Task[] {
-	const remaining = new Map(tasks.filter((task) => !isOpen(task)).map((task) => [task.id, task]));
+	const remaining = new Map(tasks.filter((t) => !isOpen(t)).map((t) => [t.id, t]));
 	const latest: Task[] = [];
 	for (let i = after.length - 1; i >= 0 && latest.length < 3; i--) {
 		const entry = after[i]!;
@@ -237,10 +184,6 @@ function latestOutcomes(after: readonly SessionEntry[], tasks: readonly Task[]):
 	return latest;
 }
 
-/**
- * `/selfdrive`: while the user is away the session keeps working on proposals they would likely want, driven by
- * continuations between runs, until they type again. Herder reads the published grant to approve goals.
- */
 export default function selfdriveExtension(pi: ExtensionAPI): void {
 	registerGuardOnce(pi);
 	const instanceToken = {};
@@ -266,62 +209,43 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 		try { r.ctx.ui.setStatus(ENTRY, text); } catch {}
 	}
 
-	// --- Driver: one timer sends a continuation when the session is idle and nothing is pending.
 	function arm(r: Runtime): void {
 		if (r.timer) clearTimeout(r.timer);
 		r.timer = undefined;
 		if (r.closed || !r.on || r.done || r.dueAt === undefined) return;
-		r.timer = setTimeout(() => {
-			r.timer = undefined;
-			// A stale runtime throws: stop driving it, and leave no grant or keep-awake behind.
-			try { tick(r); } catch { close(r); }
-		}, Math.max(1, r.dueAt - Date.now()));
+		r.timer = setTimeout(() => { r.timer = undefined; try { tick(r); } catch { close(r); } }, Math.max(1, r.dueAt - Date.now()));
 		r.timer.unref?.();
 	}
+
 	function tick(r: Runtime): void {
 		if (r.closed || !r.on || r.done || r.dueAt === undefined) return;
 		const now = Date.now();
 		if (now < r.dueAt) return arm(r);
-		if (!r.ctx.isIdle() || r.ctx.hasPendingMessages() || r.uiDepth > 0) {
-			r.dueAt = now + timing.busyRetryMs;
-			return arm(r);
-		}
+		if (!r.ctx.isIdle() || r.ctx.hasPendingMessages() || r.uiDepth > 0) { r.dueAt = now + timing.busyRetryMs; return arm(r); }
 		if (r.unstarted) {
-			// The last one never started a run (it failed before the first request): a failure, not a reason to resend forever.
 			r.unstarted = false;
-			if (++r.failedRuns >= 3) {
-				markDone(r, "three continuations in a row did not start");
-				setStatus(r);
-				return;
-			}
+			if (++r.failedRuns >= 3) { markDone(r, "three continuations in a row did not start"); setStatus(r); return; }
 		}
 		const mode = readMode(r.ctx);
 		const tasks = mode?.tasks ?? [];
 		const run = (mode?.runs ?? 0) + 1;
 		const time = elapsed(now - Date.parse(r.since));
 		const open = tasks.filter(isOpen);
-		const openSummary = open.slice(0, 5).map((task) => `${cap(task.id)} ${brief(task.title)} (${task.status})${task.why ? `; why: ${brief(task.why)}` : ""}`).join(" | ") || "none";
-		const outcomes = latestOutcomes(mode?.after ?? [], tasks).map((task) => [
-			`${cap(task.id)} ${brief(task.title)} (${task.status})`,
-			task.result && `result: ${brief(task.result)}`,
-			task.needs && `needs: ${brief(task.needs)}`,
-		].filter(Boolean).join("; ")).join(" | ") || "none";
-		const proposed = tasks.filter((task) => task.status === "proposed").length;
+		const openSummary = open.slice(0, 5).map((t) => `${cap(t.id)} ${brief(t.title)} (${t.status})${t.why ? `; why: ${brief(t.why)}` : ""}`).join(" | ") || "none";
+		const outcomes = latestOutcomes(mode?.after ?? [], tasks).map((t) =>
+			[`${cap(t.id)} ${brief(t.title)} (${t.status})`, t.result && `result: ${brief(t.result)}`, t.needs && `needs: ${brief(t.needs)}`].filter(Boolean).join("; "),
+		).join(" | ") || "none";
+		const proposed = tasks.filter((t) => t.status === "proposed").length;
 		const direction = r.focus ? `Focus: ${cap(r.focus)}. Work only within this focus.` : "Direction: choose evidence-based candidates across the project; the last topic is only one source.";
 		let content = `[selfdrive] Continue self-driving: ${driverStarts(run)}, ${time} since it started; your user is still away. ${direction}\nLedger: ${countByStatus(tasks)}. Open tasks: ${openSummary}${open.length > 5 ? ` | +${open.length - 5} more` : ""}.\nLatest outcomes: ${outcomes}.${proposed ? ` ${proposed} proposed waiting for your user; these do not block completion.` : ""}\nChoose the next useful in-scope step from the ledger, outcomes, and project evidence, using the discovery guidance if needed. End your turn; call selfdrive_next to wait or finish with why remaining candidates are not actionable or worthwhile.`;
 		if (r.compacted) content += `\n\n${rules(r.focus)}`;
 		r.compacted = false;
 		r.waitUntil = undefined;
 		r.dueAt = now + timing.startMs;
-		// Set first: the run's before_agent_start may come before sendMessage returns.
 		r.unstarted = true;
 		try {
 			pi.sendMessage<Details>({ customType: ENTRY, content, display: true, details: { kind: "continue", run, elapsed: time } }, { triggerTurn: true, deliverAs: "followUp" });
-		} catch {
-			// A stale runtime throws: stop driving it.
-			close(r);
-			return;
-		}
+		} catch { close(r); return; }
 		setStatus(r);
 		arm(r);
 	}
@@ -332,17 +256,13 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 		pi.appendEntry<ModeEntry>(ENTRY, { done: r.done, at: new Date().toISOString() });
 	}
 
-	// --- Mode: engage on activation or reload; disengage on the end or a teardown.
 	function engage(r: Runtime, ctx: ExtensionContext, kickoff: boolean): boolean {
 		r.on = true;
-		publishMode(r.id, true);
+		setSessionMode(r.id, ENTRY, true);
 		const repo = repositoryOf(ctx.cwd);
 		if (repo) {
 			publishGrant({
-				id: r.id,
-				...repo,
-				text: grantText(r.since, r.focus),
-				since: r.since,
+				id: r.id, ...repo, text: grantText(r.since, r.focus), since: r.since,
 				checkCommand: (command, cwd) => bashBlockReason(command, cwd, [canonical(repo.toplevel)], [canonical(repo.commonDir)]),
 			});
 		}
@@ -360,9 +280,10 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 		arm(r);
 		return !!repo;
 	}
+
 	function disengage(r: Runtime): void {
 		r.on = false;
-		publishMode(r.id, false);
+		setSessionMode(r.id, ENTRY, false);
 		if (r.timer) clearTimeout(r.timer);
 		if (r.interval) clearInterval(r.interval);
 		r.timer = r.interval = r.dueAt = r.waitUntil = r.run = r.decision = r.unstarted = undefined;
@@ -371,11 +292,13 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 		withdrawGrant(r.id);
 		setStatus(r);
 	}
+
 	function close(r: Runtime): void {
 		disengage(r);
 		r.closed = true;
 		if (runtimes.get(r.id) === r) runtimes.delete(r.id);
 	}
+
 	function end(r: Runtime, reason: EndReason): void {
 		if (!r.on) return;
 		pi.appendEntry<ModeEntry>(ENTRY, { active: false, reason, ended: new Date().toISOString() });
@@ -384,10 +307,9 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 
 	function reportLines(r: Runtime | undefined, ctx: ExtensionContext): string[] | undefined {
 		const mode = readMode(ctx);
-		if (!mode) return undefined;
-		return buildReport({ tasks: mode.tasks, since: mode.start.since, ended: mode.end?.ended, ...costOf(mode.after as CostEntry[]), doneReason: mode.done ?? r?.done });
+		return mode && buildReport({ tasks: mode.tasks, since: mode.start.since, ended: mode.end?.ended, ...costOf(mode.after as CostEntry[]), doneReason: mode.done ?? r?.done });
 	}
-	/** The report message: appended before what comes next when idle, a steer into the running turn otherwise. */
+
 	function sendReport(r: Runtime, ctx: ExtensionContext, reason: EndReason, streaming: boolean): void {
 		const lines = reportLines(r, ctx) ?? [];
 		try {
@@ -403,13 +325,12 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 		return `Self-driving mode 🚗 is on since ${clock(Date.parse(r.since))} (${elapsed(now - Date.parse(r.since))}): ${driverStarts(mode?.runs ?? 0)}; tasks: ${countByStatus(mode?.tasks ?? [])}; ${state}.`;
 	}
 
-	function requireOn(ctx: ExtensionContext): Runtime {
+	const requireOn = (ctx: ExtensionContext): Runtime => {
 		const r = get(ctx);
 		if (!r?.on) throw new Error(OFF_ERROR);
 		return r;
-	}
+	};
 
-	// --- Tools: registered on first activation; Pi declares late tools as a mid-conversation patch.
 	function registerTools(): void {
 		if (toolsRegistered) return;
 		toolsRegistered = true;
@@ -419,7 +340,7 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 			description: "Record a task in the self-driving ledger, the report your user reads when they return. Without id: add a task (title required; ids T1, T2, …). With id: update its fields. Texts are capped at 300 characters.",
 			promptSnippet: "Record or update a self-driving ledger task (planned, running, proposed, done, failed, dropped)",
 			parameters: Type.Object({
-				id: Type.Optional(Type.String({ description: "The task to update, e.g. T3; leave out to add a task" })),
+				id: text("The task to update, e.g. T3; leave out to add a task"),
 				title: text("Short title; required for a new task"),
 				why: text("Why your user would likely want it"),
 				status: Type.Union([Type.Literal("planned"), Type.Literal("running"), Type.Literal("proposed"), Type.Literal("done"), Type.Literal("failed"), Type.Literal("dropped")]),
@@ -431,7 +352,7 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 				requireOn(ctx);
 				const tasks = readMode(ctx)?.tasks ?? [];
 				const id = params.id?.trim();
-				const existing = id ? tasks.find((task) => task.id === id) : undefined;
+				const existing = id ? tasks.find((t) => t.id === id) : undefined;
 				if (id && !existing) throw new Error(`No task ${id}; leave out id to add one.`);
 				const title = cap(params.title) ?? existing?.title;
 				if (!title) throw new Error("A new task needs a title.");
@@ -457,22 +378,21 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 				const r = requireOn(ctx);
 				if (r.done) return { content: [{ type: "text", text: `Self-driving already finished (${r.done}). End your turn now.` }], details: { action: "done" } };
 				if (params.action === "done") {
-					// A rejected decision must not leave an earlier accepted done armed for this run.
 					r.decision = undefined;
 					const open = (readMode(ctx)?.tasks ?? []).filter(isOpen);
 					if (open.length) {
-						const ids = open.slice(0, 5).map((task) => `${cap(task.id)} (${task.status})`).join(", ");
+						const ids = open.slice(0, 5).map((t) => `${cap(t.id)} (${t.status})`).join(", ");
 						throw new Error(`Cannot finish self-driving with open tasks: ${ids}${open.length > 5 ? `; +${open.length - 5} more` : ""}. Finish their work or update the ledger with their actual outcomes, then call selfdrive_next done again. Use wait while background work is running.`);
 					}
 				}
 				const seconds = params.action === "wait" ? clampWait(params.seconds) : undefined;
 				r.decision = { action: params.action, seconds, reason: cap(params.reason) ?? params.action };
-				const text = params.action === "wait"
+				const reply = params.action === "wait"
 					? `Waiting ${seconds} s after this turn. End your turn now; a background agent's completion wakes you earlier.`
 					: params.action === "done"
 						? "Self-driving stops after this turn if no open tasks remain; your user sees the report when they return. End your turn now."
 						: "A continuation follows this turn. End your turn now.";
-				return { content: [{ type: "text", text }], details: r.decision };
+				return { content: [{ type: "text", text: reply }], details: r.decision };
 			},
 		});
 	}
@@ -481,18 +401,14 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 		description: "Self-driving mode 🚗, work on likely-wanted proposals while you are away: /selfdrive [on] [focus] | off | status | report",
 		handler: async (args, ctx) => {
 			pi.appendEntry("pi-extensions.command", { command: "selfdrive", kind: "extension", extension: "selfdrive" });
-			if (!isEligible(ctx)) {
-				ctx.ui.notify("/selfdrive works only in top-level TUI and RPC sessions.", "warning");
-				return;
-			}
+			if (!isEligible(ctx)) return ctx.ui.notify("/selfdrive works only in top-level TUI and RPC sessions.", "warning");
 			const r = ensure(ctx);
 			const [word = "", ...rest] = args.trim().split(/\s+/);
 			const action = word.toLowerCase();
 			if (action === "off") {
 				if (!r.on) return ctx.ui.notify("Self-driving mode is off.", "info");
 				end(r, "off");
-				sendReport(r, ctx, "off", !ctx.isIdle());
-				return;
+				return sendReport(r, ctx, "off", !ctx.isIdle());
 			}
 			if (action === "status") return ctx.ui.notify(statusText(r, ctx), "info");
 			if (action === "report") return ctx.ui.notify(reportLines(r, ctx)?.join("\n") ?? "Self-driving mode has not run on this branch.", "info");
@@ -510,7 +426,6 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	// --- Runs: which started them, what they did, and what the driver does after them.
 	pi.on("before_agent_start", (event, ctx) => {
 		const r = get(ctx);
 		if (!r?.on) return undefined;
@@ -527,31 +442,23 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 	pi.on("message_end", (event, ctx) => {
 		const run = get(ctx)?.run;
 		if (!run || event.message.role !== "assistant") return;
-		if (event.message.content.some((block) => block.type === "toolCall" && !block.name.startsWith("selfdrive_"))) run.work = true;
+		if (event.message.content.some((b) => b.type === "toolCall" && !b.name.startsWith("selfdrive_"))) run.work = true;
 		run.error = event.message.stopReason === "error";
 	});
 	pi.on("agent_settled", (event, ctx) => {
 		const r = get(ctx);
 		if (!r?.on || r.closed) return;
 		const { run, decision } = r;
-		// A kickoff queued as a follow-up runs inside the current run, without a start of its own.
 		r.run = r.decision = r.unstarted = undefined;
-		if (event.aborted) {
-			end(r, "esc");
-			sendReport(r, ctx, "esc", false);
-			return;
-		}
+		if (event.aborted) { end(r, "esc"); sendReport(r, ctx, "esc", false); return; }
 		if (r.done) return;
 		const now = Date.now();
-		// Later calls in this run can add or reopen tasks after done was accepted.
 		if (decision?.action === "done" && !(readMode(ctx)?.tasks ?? []).some(isOpen)) markDone(r, decision.reason);
 		else if (decision?.action === "wait") r.dueAt = r.waitUntil = now + decision.seconds! * 1000;
 		else if (decision?.action === "continue" || decision?.action === "done" || !r.waitUntil || r.waitUntil <= now) {
-			r.waitUntil = undefined;
-			r.dueAt = now + timing.continueMs;
+			r.waitUntil = undefined; r.dueAt = now + timing.continueMs;
 		} else r.dueAt = r.waitUntil;
 		if (run) {
-			// Runaway guards. A wait is not idle: background work may be running.
 			r.failedRuns = run.error ? r.failedRuns + 1 : 0;
 			if (run.work) r.idleRuns = 0;
 			else if (run.driver && decision?.action !== "wait") r.idleRuns++;
@@ -561,26 +468,18 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 		setStatus(r);
 		arm(r);
 	});
-	pi.on("ui_prompt_start", (_event, ctx) => { const r = get(ctx); if (r) r.uiDepth++; });
-	pi.on("ui_prompt_end", (_event, ctx) => { const r = get(ctx); if (r) { r.uiDepth = Math.max(0, r.uiDepth - 1); arm(r); } });
-	pi.on("session_compact", (_event, ctx) => { const r = get(ctx); if (r?.on) r.compacted = true; });
-
-	// --- User return: their next message ends the mode before it is processed.
+	pi.on("ui_prompt_start", (_e, ctx) => { const r = get(ctx); if (r) r.uiDepth++; });
+	pi.on("ui_prompt_end", (_e, ctx) => { const r = get(ctx); if (r) { r.uiDepth = Math.max(0, r.uiDepth - 1); arm(r); } });
+	pi.on("session_compact", (_e, ctx) => { const r = get(ctx); if (r?.on) r.compacted = true; });
 	pi.on("input", (event, ctx) => {
 		const r = get(ctx);
 		if (!r?.on || event.source === "extension" || !event.text.trim() || !isEligible(ctx)) return undefined;
 		end(r, "returned");
-		// Idle: no options, so the report lands before their message; triggerTurn would make their prompt fail.
 		sendReport(r, ctx, "returned", event.streamingBehavior !== undefined);
 		return undefined;
 	});
-
-	// --- Lifecycle: a reload resumes; anything else ends a mode left on.
 	pi.on("session_start", (event, ctx) => {
-		if (!hasSessionLink(ctx)) {
-			getChildGuardState().openInstances.add(instanceToken);
-			syncChildSessionHook(childGuardHook);
-		}
+		if (!hasSessionLink(ctx)) { getChildGuardState().openInstances.add(instanceToken); syncChildSessionHook(childGuardHook); }
 		if (!isEligible(ctx)) return;
 		const previous = get(ctx);
 		if (previous) close(previous);
@@ -595,9 +494,9 @@ export default function selfdriveExtension(pi: ExtensionAPI): void {
 		pi.appendEntry<ModeEntry>(ENTRY, { active: false, reason: "restart", ended: new Date().toISOString() });
 		ctx.ui.notify("Self-driving mode 🚗 ended when pi restarted; /selfdrive report shows what it did.", "info");
 	});
-	const teardown = (_event: unknown, ctx: ExtensionContext) => { const r = get(ctx); if (r) close(r); };
-	pi.on("session_shutdown", (event, ctx) => {
-		teardown(event, ctx);
+	const teardown = (_e: unknown, ctx: ExtensionContext) => { const r = get(ctx); if (r) close(r); };
+	pi.on("session_shutdown", (e, ctx) => {
+		teardown(e, ctx);
 		getChildGuardState().openInstances.delete(instanceToken);
 		syncChildSessionHook();
 	});

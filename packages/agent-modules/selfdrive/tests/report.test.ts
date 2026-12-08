@@ -21,10 +21,8 @@ describe("buildReport", () => {
 			"Needs you:",
 			"  T1 Fix stale hop limit in RELAY.md · verified Herder run 20261111-0102 · /herder deliver 20261111-0102",
 			"  T3 Pick the side-answer threshold · needs: choose 30 s or 60 s",
-			"Done:",
-			"  T2 Repeat the flaky relay test 200 times · 0 failures",
-			"Failed:",
-			"  T4 Profile the footer · the profiler crashed",
+			"Done:", "  T2 Repeat the flaky relay test 200 times · 0 failures",
+			"Failed:", "  T4 Profile the footer · the profiler crashed",
 			"Not done: T5 Rewrite the parser (a broad rewrite), T6 Bump deps (needs network)",
 			"Still open: T7 Audit relay (running)",
 		]);
@@ -47,17 +45,12 @@ describe("buildReport", () => {
 		expect(report.join("\n")).not.toContain("verified");
 	});
 
-	it.each([
-		["done", "1 task"],
-		["proposed", "1 task · 1 proposal"],
-	] as const)("uses singular counts for one %s task and omits empty sections", (status, counts) => {
-		const tasks: Task[] = [{ id: "T1", title: "Check relay", status }];
-		const input = { tasks, since, ended, cost: 0, subagentCost: 0, doneReason: "no further candidates supported by the findings" };
+	it.each([["done", "1 task"], ["proposed", "1 task · 1 proposal"]] as const)("uses singular counts for one %s task and omits empty sections", (status, counts) => {
+		const input = { tasks: [{ id: "T1", title: "Check relay", status }] as Task[], since, ended, cost: 0, subagentCost: 0, doneReason: "no further candidates supported by the findings" };
 		expect(buildReport(input)).toEqual([
 			`🚗 Self-driving report · 7h42m · ${counts} · $0.00`,
 			"Stopped: no further candidates supported by the findings",
-			status === "proposed" ? "Needs you:" : "Done:",
-			"  T1 Check relay",
+			status === "proposed" ? "Needs you:" : "Done:", "  T1 Check relay",
 		]);
 	});
 
@@ -68,44 +61,29 @@ describe("buildReport", () => {
 			.toEqual(["🚗 Self-driving report · 1m · 0 tasks · $0.00"]);
 	});
 
-	it.each([
-		"three continuations in a row did nothing",
-		"three runs in a row failed",
-		"three continuations in a row did not start",
-	])("shows the recorded stop reason with a nonempty ledger: %s", (doneReason) => {
-		const tasks: Task[] = [
-			{ id: "T1", title: "Check relay", status: "done", result: "0 failures" },
-			{ id: "T2", title: "Inspect retries", status: "running" },
-		];
-		expect(buildReport({ tasks, since, ended, cost: 1, subagentCost: 0, doneReason })).toEqual([
-			"🚗 Self-driving report · 7h42m · 2 tasks · $1.00",
-			`Stopped: ${doneReason}`,
-			"Done:",
-			"  T1 Check relay · 0 failures",
-			"Still open: T2 Inspect retries (running)",
-		]);
-	});
+	it.each(["three continuations in a row did nothing", "three runs in a row failed", "three continuations in a row did not start"])(
+		"shows the recorded stop reason with a nonempty ledger: %s",
+		(doneReason) => {
+			const tasks: Task[] = [{ id: "T1", title: "Check relay", status: "done", result: "0 failures" }, { id: "T2", title: "Inspect retries", status: "running" }];
+			expect(buildReport({ tasks, since, ended, cost: 1, subagentCost: 0, doneReason })).toEqual([
+				"🚗 Self-driving report · 7h42m · 2 tasks · $1.00", `Stopped: ${doneReason}`,
+				"Done:", "  T1 Check relay · 0 failures", "Still open: T2 Inspect retries (running)",
+			]);
+		},
+	);
 });
 
 describe("ledger", () => {
 	it("folds updates per id in first-seen order and numbers new tasks", () => {
 		const tasks = foldLedger([
-			{ id: "T1", title: "a", status: "planned" },
-			{ id: "T2", title: "b", status: "planned" },
-			{ id: "T1", title: "a", status: "done", result: "ok" },
+			{ id: "T1", title: "a", status: "planned" }, { id: "T2", title: "b", status: "planned" }, { id: "T1", title: "a", status: "done", result: "ok" },
 		]);
 		expect(tasks).toEqual([{ id: "T1", title: "a", status: "done", result: "ok" }, { id: "T2", title: "b", status: "planned" }]);
-		expect(nextTaskId(tasks)).toBe("T3");
-		expect(nextTaskId([])).toBe("T1");
-		expect(countByStatus(tasks)).toBe("1 planned, 1 done");
-		expect(countByStatus([])).toBe("none");
+		expect([nextTaskId(tasks), nextTaskId([]), countByStatus(tasks), countByStatus([])]).toEqual(["T3", "T1", "1 planned, 1 done", "none"]);
 	});
 
 	it("formats durations", () => {
-		expect(elapsed(13 * 60_000 + 59_000)).toBe("13m");
-		expect(elapsed((2 * 60 + 13) * 60_000)).toBe("2h13m");
-		expect(elapsed((7 * 60 + 2) * 60_000)).toBe("7h02m");
-		expect(elapsed(-5)).toBe("0m");
+		expect([elapsed(13 * 60_000 + 59_000), elapsed((2 * 60 + 13) * 60_000), elapsed((7 * 60 + 2) * 60_000), elapsed(-5)]).toEqual(["13m", "2h13m", "7h02m", "0m"]);
 	});
 
 	it("sums assistant costs and subagent notifications", () => {

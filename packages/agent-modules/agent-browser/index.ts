@@ -90,52 +90,37 @@ export interface ParsedAgentBrowserArgv {
 	screenshotBase64: boolean;
 }
 
+export interface BrowserLeaseEntry {
+	active?: boolean;
+	sessionId?: string;
+	browserSession?: string;
+	expiresAt?: number | string;
+}
+
+export interface BrowserCdpRecord {
+	sessionId: string;
+	browserSession: string;
+	host: "127.0.0.1";
+	port: number;
+	pid?: number;
+	updatedAt: string;
+}
+
 const GLOBAL_VALUE_FLAGS = new Set([
-	"--session",
-	"-s",
-	"--session-name",
-	"--cdp",
-	"--provider",
-	"-p",
-	"--engine",
-	"--config",
-	"--namespace",
-	"--profile",
-	"--allowed-domains",
-	"--idle-timeout",
-	"--user-agent",
-	"--proxy",
-	"--proxy-bypass",
-	"--headers",
-	"--executable-path",
-	"--extensions",
-	"--args",
-	"--state",
-	"--download-path",
+	"--session", "-s", "--session-name", "--cdp", "--provider", "-p", "--engine", "--config",
+	"--namespace", "--profile", "--allowed-domains", "--idle-timeout", "--user-agent", "--proxy",
+	"--proxy-bypass", "--headers", "--executable-path", "--extensions", "--args", "--state", "--download-path",
 ]);
-
-const SCREENSHOT_VALUE_FLAGS = new Set([
-	"--selector",
-	"-S",
-	"--format",
-	"--quality",
-	"-q",
-	"--clip",
-]);
-
+const SCREENSHOT_VALUE_FLAGS = new Set(["--selector", "-S", "--format", "--quality", "-q", "--clip"]);
 const META_SUBCOMMANDS = new Set([
-	"close",
-	"skills",
-	"doctor",
-	"install",
-	"upgrade",
-	"help",
-	"--help",
-	"-h",
-	"--version",
-	"-V",
-	"version",
+	"close", "skills", "doctor", "install", "upgrade", "help", "--help", "-h", "--version", "-V", "version",
 ]);
+const IMAGE_MIME_TYPES: Record<string, string> = {
+	".jpg": "image/jpeg",
+	".jpeg": "image/jpeg",
+	".webp": "image/webp",
+	".gif": "image/gif",
+};
 
 const boundApis = new WeakSet<ExtensionAPI>();
 
@@ -157,23 +142,16 @@ export function deriveBrowserSessionId(ctx?: {
 		getSessionFile?: () => string | undefined;
 	};
 }): string {
-	const fromManager = ctx?.sessionManager?.getSessionId?.();
-	const fromCtx = ctx?.sessionId;
 	const sessionFile = ctx?.sessionManager?.getSessionFile?.();
 	const fromFile = sessionFile ? path.basename(sessionFile, path.extname(sessionFile)) : undefined;
-
-	const raw = (fromManager || fromCtx || fromFile || "").trim();
-	if (!raw) return "pi-default";
-
+	const raw = (ctx?.sessionManager?.getSessionId?.() || ctx?.sessionId || fromFile || "").trim();
 	const sanitized = raw
 		.replace(/[^a-zA-Z0-9_-]+/g, "-")
 		.replace(/-+/g, "-")
 		.replace(/^-+|-+$/g, "")
 		.slice(0, 48)
 		.replace(/-+$/g, "");
-
-	if (!sanitized) return "pi-default";
-	return `pi-${sanitized}`;
+	return sanitized ? `pi-${sanitized}` : "pi-default";
 }
 
 export function parseAgentBrowserArgv(argv: readonly string[]): ParsedAgentBrowserArgv {
@@ -186,35 +164,18 @@ export function parseAgentBrowserArgv(argv: readonly string[]): ParsedAgentBrows
 
 	for (let i = 0; i < argv.length; i++) {
 		const token = argv[i]!;
-
 		if (!endOfFlags) {
 			if (token === "--") {
 				endOfFlags = true;
 				continue;
 			}
-			if (token === "--session" || token === "-s") {
-				const next = argv[i + 1]?.trim();
-				if (next) {
-					explicitSession = next;
-				}
-				i++;
+			if (token === "--session" || token === "-s" || token.startsWith("--session=") || token.startsWith("-s=")) {
+				const rawVal = token.includes("=") ? token.slice(token.indexOf("=") + 1) : argv[++i];
+				const val = rawVal?.trim();
+				if (val) explicitSession = val;
 				continue;
 			}
-			if (token.startsWith("--session=")) {
-				const val = token.slice("--session=".length).trim();
-				if (val.length > 0) explicitSession = val;
-				continue;
-			}
-			if (token.startsWith("-s=")) {
-				const val = token.slice("-s=".length).trim();
-				if (val.length > 0) explicitSession = val;
-				continue;
-			}
-			if (GLOBAL_VALUE_FLAGS.has(token)) {
-				i++;
-				continue;
-			}
-			if (subcommand === "screenshot" && SCREENSHOT_VALUE_FLAGS.has(token)) {
+			if (GLOBAL_VALUE_FLAGS.has(token) || (subcommand === "screenshot" && SCREENSHOT_VALUE_FLAGS.has(token))) {
 				i++;
 				continue;
 			}
@@ -233,31 +194,14 @@ export function parseAgentBrowserArgv(argv: readonly string[]): ParsedAgentBrows
 				screenshotBase64 = true;
 				continue;
 			}
-			if (token.startsWith("-")) {
-				continue;
-			}
+			if (token.startsWith("-")) continue;
 		}
-
-		if (isHelp) {
-			continue;
-		}
-
-		if (subcommand === undefined) {
-			subcommand = token;
-			continue;
-		}
-
-		if (subcommand === "screenshot" && screenshotPath === undefined) {
-			screenshotPath = token;
-		}
+		if (isHelp) continue;
+		if (subcommand === undefined) subcommand = token;
+		else if (subcommand === "screenshot" && screenshotPath === undefined) screenshotPath = token;
 	}
 
-	return {
-		explicitSession,
-		subcommand,
-		screenshotPath,
-		screenshotBase64,
-	};
+	return { explicitSession, subcommand, screenshotPath, screenshotBase64 };
 }
 
 class BoundedOutput {
@@ -274,13 +218,9 @@ class BoundedOutput {
 		this.totalBytes += chunk.length;
 		const remaining = this.maxBytes - this.storedBytes;
 		if (remaining <= 0) return;
-		if (chunk.length <= remaining) {
-			this.chunks.push(chunk);
-			this.storedBytes += chunk.length;
-		} else {
-			this.chunks.push(chunk.subarray(0, remaining));
-			this.storedBytes += remaining;
-		}
+		const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+		this.chunks.push(slice);
+		this.storedBytes += slice.length;
 	}
 
 	get truncated(): boolean {
@@ -312,71 +252,34 @@ function truncateText(
 	return { text, truncated };
 }
 
-function detectImageMimeType(filePath: string): string {
-	const ext = path.extname(filePath).toLowerCase();
-	if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
-	if (ext === ".webp") return "image/webp";
-	if (ext === ".gif") return "image/gif";
-	return "image/png";
-}
+const detectImageMimeType = (filePath: string): string =>
+	IMAGE_MIME_TYPES[path.extname(filePath).toLowerCase()] ?? "image/png";
 
 export function formatBrowserStatus(activeSessions: ReadonlySet<string>): string | undefined {
 	if (activeSessions.size === 0) return undefined;
-	const list = [...activeSessions];
-	if (list.length === 1) return `browser: ${list[0]}`;
-	return `browser: ${list[0]} (+${list.length - 1})`;
+	const [first, ...rest] = activeSessions;
+	return rest.length === 0 ? `browser: ${first}` : `browser: ${first} (+${rest.length})`;
 }
 
 async function checkWorkingDirectoryError(cwd: string): Promise<string | undefined> {
 	try {
-		const st = await stat(cwd);
-		if (!st.isDirectory()) {
-			return `Working directory is not a directory: ${cwd}`;
-		}
-		return undefined;
+		return (await stat(cwd)).isDirectory() ? undefined : `Working directory is not a directory: ${cwd}`;
 	} catch (err) {
 		const code = (err as NodeJS.ErrnoException).code;
-		if (code === "ENOENT") {
-			return `Working directory does not exist: ${cwd}`;
-		}
-		if (code === "ENOTDIR") {
-			return `Working directory is not a directory: ${cwd}`;
-		}
-		const detail = err instanceof Error ? err.message : String(err);
-		return `Working directory is not accessible (${cwd}): ${detail}`;
+		if (code === "ENOENT") return `Working directory does not exist: ${cwd}`;
+		if (code === "ENOTDIR") return `Working directory is not a directory: ${cwd}`;
+		return `Working directory is not accessible (${cwd}): ${err instanceof Error ? err.message : String(err)}`;
 	}
 }
 
-export interface BrowserLeaseEntry {
-	active?: boolean;
-	sessionId?: string;
-	browserSession?: string;
-	expiresAt?: number | string;
-}
+export const resolvePikaNodeHome = (env: NodeJS.ProcessEnv = process.env): string | undefined =>
+	resolveHostNodeHome() || env.PIKA_NODE_HOME?.trim() || undefined;
 
-export interface BrowserCdpRecord {
-	sessionId: string;
-	browserSession: string;
-	host: "127.0.0.1";
-	port: number;
-	pid?: number;
-	updatedAt: string;
-}
+export const isHostedBrowserEnvironment = (env: NodeJS.ProcessEnv = process.env): boolean =>
+	resolvePikaNodeHome(env) !== undefined || getRuntimeHostConfig() !== undefined;
 
-export function resolvePikaNodeHome(env: NodeJS.ProcessEnv = process.env): string | undefined {
-	const fromHost = resolveHostNodeHome();
-	if (fromHost) return fromHost;
-	const fromEnv = env.PIKA_NODE_HOME?.trim();
-	return fromEnv || undefined;
-}
-
-export function isHostedBrowserEnvironment(env: NodeJS.ProcessEnv = process.env): boolean {
-	return resolvePikaNodeHome(env) !== undefined || getRuntimeHostConfig() !== undefined;
-}
-
-function sanitizeLeaseSegment(raw: string): string {
-	return raw.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "default";
-}
+const sanitizeLeaseSegment = (raw: string): string =>
+	raw.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "default";
 
 function parseLeaseExpiryMs(value: unknown): number | undefined {
 	if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -394,15 +297,9 @@ function isLeaseValueActive(value: unknown, nowMs: number, candidateIds: readonl
 	if (!value || typeof value !== "object") return false;
 	const record = value as BrowserLeaseEntry;
 	if (record.active === false) return false;
-	if (record.sessionId && !candidateIds.includes(record.sessionId) && record.sessionId !== "*") {
-		if (!record.browserSession || !candidateIds.includes(record.browserSession)) {
-			return false;
-		}
-	}
-	if (record.browserSession && !candidateIds.includes(record.browserSession) && record.browserSession !== "*") {
-		if (!record.sessionId || !candidateIds.includes(record.sessionId)) {
-			return false;
-		}
+	const matches = (id?: string) => Boolean(id && (id === "*" || candidateIds.includes(id)));
+	if ((record.sessionId || record.browserSession) && !matches(record.sessionId) && !matches(record.browserSession)) {
+		return false;
 	}
 	const expiresAt = parseLeaseExpiryMs(record.expiresAt);
 	if (expiresAt !== undefined && expiresAt <= nowMs) return false;
@@ -420,27 +317,20 @@ export async function isHumanBrowserLeaseActive(
 	if (typeof globalLease === "function") {
 		for (const id of candidates) {
 			try {
-				const res = (globalLease as (sessionId: string) => unknown)(id);
-				if (isLeaseValueActive(res, nowMs, candidates)) return true;
+				if (isLeaseValueActive((globalLease as (sessionId: string) => unknown)(id), nowMs, candidates)) return true;
 			} catch {
 				// Ignore malformed hook errors.
-			}
-		}
-	} else if (globalLease instanceof Map) {
-		for (const key of [...candidates, "*"]) {
-			if (globalLease.has(key) && isLeaseValueActive(globalLease.get(key), nowMs, candidates)) {
-				return true;
 			}
 		}
 	} else if (typeof globalLease === "boolean") {
 		if (globalLease) return true;
 	} else if (globalLease && typeof globalLease === "object") {
-		if (isLeaseValueActive(globalLease, nowMs, candidates)) return true;
+		const isMap = globalLease instanceof Map;
+		if (!isMap && isLeaseValueActive(globalLease, nowMs, candidates)) return true;
 		const mapObj = globalLease as Record<string, unknown>;
 		for (const key of [...candidates, "*"]) {
-			if (key in mapObj && isLeaseValueActive(mapObj[key], nowMs, candidates)) {
-				return true;
-			}
+			const hit = isMap ? globalLease.has(key) : key in mapObj;
+			if (hit && isLeaseValueActive(isMap ? globalLease.get(key) : mapObj[key], nowMs, candidates)) return true;
 		}
 	}
 
@@ -452,23 +342,17 @@ export async function isHumanBrowserLeaseActive(
 	for (const id of candidates) {
 		const clean = sanitizeLeaseSegment(id);
 		fileNames.add(`browser-${clean}.json`);
-		if (clean.startsWith("pi-")) {
-			fileNames.add(`browser-${clean.slice(3)}.json`);
-		} else {
-			fileNames.add(`browser-pi-${clean}.json`);
-		}
+		fileNames.add(`browser-${clean.startsWith("pi-") ? clean.slice(3) : `pi-${clean}`}.json`);
 	}
 
 	for (const fileName of fileNames) {
 		try {
 			const raw = await readFile(path.join(leaseDir, fileName), "utf8");
-			const parsed = JSON.parse(raw) as unknown;
-			if (isLeaseValueActive(parsed, nowMs, candidates)) return true;
+			if (isLeaseValueActive(JSON.parse(raw) as unknown, nowMs, candidates)) return true;
 		} catch {
 			// ENOENT or unreadable lease file -> not active.
 		}
 	}
-
 	return false;
 }
 
@@ -481,15 +365,11 @@ async function allocateLoopbackCdpPort(seed: string): Promise<number> {
 			server.listen(0, "127.0.0.1", () => {
 				const addr = server.address();
 				const port = addr && typeof addr === "object" ? addr.port : 0;
-				server.close(() => {
-					if (port > 0) resolve(port);
-					else reject(new Error("Failed to bind loopback port"));
-				});
+				server.close(() => (port > 0 ? resolve(port) : reject(new Error("Failed to bind loopback port"))));
 			});
 		});
 	} catch {
-		const hash = createHash("sha256").update(seed).digest();
-		return 20_000 + (hash.readUInt16BE(0) % 25_000);
+		return 20_000 + (createHash("sha256").update(seed).digest().readUInt16BE(0) % 25_000);
 	}
 }
 
@@ -504,34 +384,14 @@ async function writeBrowserCdpRecord(nodeHome: string, record: BrowserCdpRecord)
 }
 
 async function removeBrowserCdpRecord(nodeHome: string, sessionId: string): Promise<void> {
-	const filePath = path.join(nodeHome, "run", "browsers", `${sanitizeLeaseSegment(sessionId)}.json`);
-	await rm(filePath, { force: true }).catch(() => {});
+	await rm(path.join(nodeHome, "run", "browsers", `${sanitizeLeaseSegment(sessionId)}.json`), { force: true }).catch(() => {});
 }
 
-export async function runAgentBrowser(options: RunAgentBrowserOptions): Promise<AgentBrowserRunResult> {
-	const binary =
-		options.binary?.trim() ||
-		process.env.AGENT_BROWSER_BIN?.trim() ||
-		"agent-browser";
-	const normalizedCwd = options.cwd?.trim() || undefined;
-	const cwd = path.resolve(normalizedCwd ?? ".");
-
-	const parsed =
-		Array.isArray(options.argv) &&
-		options.argv.length > 0 &&
-		options.argv.every((arg) => typeof arg === "string" && arg.length > 0)
-			? parseAgentBrowserArgv(options.argv)
-			: undefined;
-	const session = parsed
-		? (parsed.explicitSession ??
-			(options.session?.trim() || undefined) ??
-			(options.env?.AGENT_BROWSER_SESSION?.trim() || undefined) ??
-			"pi-default")
-		: options.session?.trim() || "pi-default";
-
-	const makeResult = (
-		overrides: Partial<AgentBrowserRunResult> & { status: AgentBrowserRunStatus },
-	): AgentBrowserRunResult => ({
+function makeBrowserRunResult(
+	base: Pick<AgentBrowserRunResult, "binary" | "cwd" | "argv" | "session" | "subcommand">,
+	overrides: Partial<AgentBrowserRunResult> & { status: AgentBrowserRunStatus },
+): AgentBrowserRunResult {
+	return {
 		ok: false,
 		exitCode: null,
 		signal: null,
@@ -539,18 +399,37 @@ export async function runAgentBrowser(options: RunAgentBrowserOptions): Promise<
 		stderr: "",
 		stdoutTruncated: false,
 		stderrTruncated: false,
-		binary,
-		cwd,
-		argv: options.argv ?? [],
-		session,
-		...(parsed ? { subcommand: parsed.subcommand } : {}),
+		binary: base.binary,
+		cwd: base.cwd,
+		argv: base.argv,
+		session: base.session,
+		...(base.subcommand !== undefined ? { subcommand: base.subcommand } : {}),
 		...overrides,
-	});
+	};
+}
 
-	if (!parsed) {
-		const message = "argv must be a non-empty array of non-empty strings.";
-		return makeResult({ status: "error", stderr: message, message });
-	}
+export async function runAgentBrowser(options: RunAgentBrowserOptions): Promise<AgentBrowserRunResult> {
+	const binary = options.binary?.trim() || process.env.AGENT_BROWSER_BIN?.trim() || "agent-browser";
+	const cwd = path.resolve(options.cwd?.trim() || ".");
+	const parsed =
+		Array.isArray(options.argv) &&
+		options.argv.length > 0 &&
+		options.argv.every((arg) => typeof arg === "string" && arg.length > 0)
+			? parseAgentBrowserArgv(options.argv)
+			: undefined;
+	const session =
+		parsed?.explicitSession ??
+		(options.session?.trim() || undefined) ??
+		(parsed ? options.env?.AGENT_BROWSER_SESSION?.trim() || undefined : undefined) ??
+		"pi-default";
+
+	const base = { binary, cwd, argv: options.argv ?? [], session, subcommand: parsed?.subcommand };
+	const makeResult = (overrides: Partial<AgentBrowserRunResult> & { status: AgentBrowserRunStatus }) =>
+		makeBrowserRunResult(base, overrides);
+	const failWith = (status: AgentBrowserRunStatus, message: string) =>
+		makeResult({ status, stderr: message, message });
+
+	if (!parsed) return failWith("error", "argv must be a non-empty array of non-empty strings.");
 
 	let tempDir: string | undefined;
 	let tempScreenshotPath: string | undefined;
@@ -568,10 +447,7 @@ export async function runAgentBrowser(options: RunAgentBrowserOptions): Promise<
 		const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		let reason: "timeout" | "cancelled" | undefined;
 		if (options.signal?.aborted) {
-			return makeResult({
-				status: "cancelled",
-				message: "agent-browser invocation was cancelled before spawn.",
-			});
+			return makeResult({ status: "cancelled", message: "agent-browser invocation was cancelled before spawn." });
 		}
 
 		const stdoutCapture = new BoundedOutput(MAX_CAPTURE_BYTES);
@@ -580,27 +456,10 @@ export async function runAgentBrowser(options: RunAgentBrowserOptions): Promise<
 		const handleSpawnError = async (err: NodeJS.ErrnoException): Promise<AgentBrowserRunResult> => {
 			if (err.code === "ENOENT" || err.code === "ENOTDIR") {
 				const cwdError = await checkWorkingDirectoryError(cwd);
-				if (cwdError) {
-					return makeResult({
-						status: "error",
-						stderr: cwdError,
-						message: cwdError,
-					});
-				}
-				if (err.code === "ENOENT") {
-					return makeResult({
-						status: "unavailable",
-						stderr: INSTALL_HINT,
-						message: INSTALL_HINT,
-					});
-				}
+				if (cwdError) return failWith("error", cwdError);
+				if (err.code === "ENOENT") return failWith("unavailable", INSTALL_HINT);
 			}
-			const errMsg = `Failed to execute ${binary}: ${err.message}`;
-			return makeResult({
-				status: "error",
-				stderr: errMsg,
-				message: errMsg,
-			});
+			return failWith("error", `Failed to execute ${binary}: ${err.message}`);
 		};
 
 		let child: ReturnType<typeof spawn>;
@@ -610,11 +469,7 @@ export async function runAgentBrowser(options: RunAgentBrowserOptions): Promise<
 				shell: false,
 				windowsHide: true,
 				stdio: ["ignore", "pipe", "pipe"],
-				env: {
-					...process.env,
-					...options.env,
-					AGENT_BROWSER_SESSION: session,
-				},
+				env: { ...process.env, ...options.env, AGENT_BROWSER_SESSION: session },
 			});
 		} catch (err) {
 			return await handleSpawnError(err as NodeJS.ErrnoException);
@@ -631,88 +486,58 @@ export async function runAgentBrowser(options: RunAgentBrowserOptions): Promise<
 				spawnError = err;
 				resolve({ code: null, signal: null });
 			});
-			child.on("close", (code, sig) => {
-				resolve({ code, signal: sig });
-			});
-			// `close` waits for stdout and stderr, which a descendant that inherited them
-			// (such as the browser daemon) can hold open long after the child has exited.
+			child.on("close", (code, sig) => resolve({ code, signal: sig }));
+			// `close` waits for stdout/stderr, which a descendant daemon may hold open after exit.
 			child.on("exit", (code, sig) => {
 				childExited = true;
 				graceTimer = setTimeout(() => resolve({ code, signal: sig }), EXIT_STDIO_GRACE_MS);
 			});
 		});
 
-		const terminateChild = () => {
+		const tryKill = (sig: NodeJS.Signals) => {
 			try {
-				child.kill("SIGTERM");
+				child.kill(sig);
 			} catch {
 				// Ignore if already exited.
 			}
-			const killTimer = setTimeout(() => {
-				try {
-					child.kill("SIGKILL");
-				} catch {
-					// Ignore if already exited.
-				}
-			}, 500);
-			killTimer.unref?.();
+		};
+		const triggerTermination = (why: "timeout" | "cancelled") => {
+			if (reason !== undefined || childExited) return;
+			reason = why;
+			tryKill("SIGTERM");
+			setTimeout(() => tryKill("SIGKILL"), 500).unref?.();
 		};
 
-		const onAbort = () => {
-			if (reason === undefined && !childExited) {
-				reason = "cancelled";
-				terminateChild();
-			}
-		};
+		const onAbort = () => triggerTermination("cancelled");
 		options.signal?.addEventListener("abort", onAbort, { once: true });
-
-		const timer = setTimeout(() => {
-			if (reason === undefined && !childExited) {
-				reason = "timeout";
-				terminateChild();
-			}
-		}, timeoutMs);
+		const timer = setTimeout(() => triggerTermination("timeout"), timeoutMs);
 		timer.unref?.();
 
 		const exit = await exited;
 		clearTimeout(timer);
 		clearTimeout(graceTimer);
 		options.signal?.removeEventListener("abort", onAbort);
-		// Stop reading, so pipes a descendant still holds do not keep this process alive.
 		child.stdout?.destroy();
 		child.stderr?.destroy();
 
-		if (spawnError) {
-			return await handleSpawnError(spawnError);
-		}
+		if (spawnError) return await handleSpawnError(spawnError);
 
 		const stdout = truncateText(stdoutCapture.text(), MAX_RESULT_BYTES, MAX_RESULT_LINES);
 		const stderr = truncateText(stderrCapture.text(), MAX_RESULT_BYTES, MAX_RESULT_LINES);
 		const stdoutTruncated = stdoutCapture.truncated || stdout.truncated;
 		const stderrTruncated = stderrCapture.truncated || stderr.truncated;
 
-		if (reason === "timeout") {
-			const message = `agent-browser timed out after ${timeoutMs} ms.`;
+		if (reason) {
+			const message =
+				reason === "timeout"
+					? `agent-browser timed out after ${timeoutMs} ms.`
+					: "agent-browser invocation was cancelled.";
 			return makeResult({
-				status: "timeout",
+				status: reason,
 				exitCode: exit.code,
 				signal: exit.signal,
 				stdout: stdout.text,
-				stderr: stderr.text || message,
-				stdoutTruncated,
-				stderrTruncated,
-				message,
-			});
-		}
-
-		if (reason === "cancelled") {
-			const message = "agent-browser invocation was cancelled.";
-			return makeResult({
-				status: "cancelled",
-				exitCode: exit.code,
-				signal: exit.signal,
-				stdout: stdout.text,
-				stderr: stderr.text,
+				stderr: reason === "timeout" ? stderr.text || message : stderr.text,
 				stdoutTruncated,
 				stderrTruncated,
 				message,
@@ -722,15 +547,12 @@ export async function runAgentBrowser(options: RunAgentBrowserOptions): Promise<
 		let image: AgentBrowserImage | undefined;
 		if (parsed.subcommand === "screenshot" && exit.code === 0 && !parsed.screenshotBase64) {
 			const targetShotPath =
-				tempScreenshotPath ??
-				(parsed.screenshotPath ? path.resolve(cwd, parsed.screenshotPath) : undefined);
+				tempScreenshotPath ?? (parsed.screenshotPath ? path.resolve(cwd, parsed.screenshotPath) : undefined);
 			if (targetShotPath) {
 				try {
-					const st = await stat(targetShotPath);
-					if (st.isFile()) {
-						const bytes = await readFile(targetShotPath);
+					if ((await stat(targetShotPath)).isFile()) {
 						image = {
-							data: bytes.toString("base64"),
+							data: (await readFile(targetShotPath)).toString("base64"),
 							mimeType: detectImageMimeType(targetShotPath),
 							path: targetShotPath,
 						};
@@ -742,19 +564,18 @@ export async function runAgentBrowser(options: RunAgentBrowserOptions): Promise<
 		}
 
 		const ok = exit.code === 0;
-		let status: AgentBrowserRunStatus;
-		let message: string | undefined;
-		if (ok) {
-			status = stdoutTruncated || stderrTruncated ? "truncated" : "success";
-			if (status === "truncated") {
-				message = `Output exceeded ${MAX_RESULT_LINES} lines or ${Math.round(MAX_RESULT_BYTES / 1024)} KiB and was truncated.`;
-			}
-		} else {
-			status = "error";
-			message = exit.signal
+		const status: AgentBrowserRunStatus = ok
+			? stdoutTruncated || stderrTruncated
+				? "truncated"
+				: "success"
+			: "error";
+		const message = ok
+			? status === "truncated"
+				? `Output exceeded ${MAX_RESULT_LINES} lines or ${Math.round(MAX_RESULT_BYTES / 1024)} KiB and was truncated.`
+				: undefined
+			: exit.signal
 				? `agent-browser terminated by signal ${exit.signal}.`
 				: `agent-browser exited with code ${exit.code ?? "null"}.`;
-		}
 
 		return makeResult({
 			ok,
@@ -769,42 +590,29 @@ export async function runAgentBrowser(options: RunAgentBrowserOptions): Promise<
 			...(image ? { image } : {}),
 		});
 	} finally {
-		if (tempDir) {
-			await rm(tempDir, { recursive: true, force: true }).catch(() => {});
-		}
+		if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
 	}
 }
 
 function renderAgentBrowserResult(result: AgentBrowserRunResult): string {
-	if (result.status === "unavailable") {
-		return result.message ?? INSTALL_HINT;
-	}
+	if (result.status === "unavailable") return result.message ?? INSTALL_HINT;
 
 	const parts: string[] = [];
-	if (result.stdout.trim()) {
-		parts.push(result.stdout.trimEnd());
-	}
-	if (result.stderr.trim()) {
-		parts.push(result.stderr.trimEnd());
-	}
+	if (result.stdout.trim()) parts.push(result.stdout.trimEnd());
+	if (result.stderr.trim()) parts.push(result.stderr.trimEnd());
 	if (result.stdoutTruncated || result.stderrTruncated) {
-		parts.push(
-			`[Output truncated to ${MAX_RESULT_LINES} lines / ${Math.round(MAX_RESULT_BYTES / 1024)} KiB]`,
-		);
+		parts.push(`[Output truncated to ${MAX_RESULT_LINES} lines / ${Math.round(MAX_RESULT_BYTES / 1024)} KiB]`);
 	}
 	if (!result.ok && result.message && !parts.some((p) => p.includes(result.message!))) {
 		parts.push(result.message);
 	}
 	if (parts.length === 0) {
-		if (result.image) {
-			parts.push(`Captured screenshot (${result.image.mimeType}) in session ${result.session}.`);
-		} else {
-			parts.push(
-				`agent-browser ${result.argv.join(" ")} completed (session: ${result.session}, exit: ${result.exitCode ?? 0}).`,
-			);
-		}
+		parts.push(
+			result.image
+				? `Captured screenshot (${result.image.mimeType}) in session ${result.session}.`
+				: `agent-browser ${result.argv.join(" ")} completed (session: ${result.session}, exit: ${result.exitCode ?? 0}).`,
+		);
 	}
-
 	return truncateText(parts.join("\n\n"), MAX_RESULT_BYTES, MAX_RESULT_LINES).text;
 }
 
@@ -872,18 +680,14 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 
 	function getActiveSet(piKey: string): Set<string> {
 		let set = activeByPiKey.get(piKey);
-		if (!set) {
-			set = new Set<string>();
-			activeByPiKey.set(piKey, set);
-		}
+		if (!set) activeByPiKey.set(piKey, (set = new Set<string>()));
 		return set;
 	}
 
 	function setUiStatus(ctx: ExtensionContext | undefined, piKey: string): void {
 		const activeSet = activeByPiKey.get(piKey);
-		const text = activeSet ? formatBrowserStatus(activeSet) : undefined;
 		try {
-			(ctx ?? lastCtx)?.ui?.setStatus?.(AGENT_BROWSER_STATUS_KEY, text);
+			(ctx ?? lastCtx)?.ui?.setStatus?.(AGENT_BROWSER_STATUS_KEY, activeSet ? formatBrowserStatus(activeSet) : undefined);
 		} catch {
 			// Ignore UI errors in non-UI contexts.
 		}
@@ -898,20 +702,12 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 		const rawSessionId = targetCtx ? rawSessionIdOf(targetCtx) : (lastRawSessionId ?? piKey);
 		const sessionsToClose = new Set<string>(explicitTargets ?? []);
 
-		const currentSet = activeByPiKey.get(piKey);
-		if (currentSet) {
-			for (const s of currentSet) sessionsToClose.add(s);
-			currentSet.clear();
-			activeByPiKey.delete(piKey);
-		}
-
-		if (lastPiKey && lastPiKey !== piKey) {
-			const prevSet = activeByPiKey.get(lastPiKey);
-			if (prevSet) {
-				for (const s of prevSet) sessionsToClose.add(s);
-				prevSet.clear();
-				activeByPiKey.delete(lastPiKey);
-			}
+		for (const key of new Set([piKey, ...(lastPiKey ? [lastPiKey] : [])])) {
+			const set = activeByPiKey.get(key);
+			if (!set) continue;
+			for (const s of set) sessionsToClose.add(s);
+			set.clear();
+			activeByPiKey.delete(key);
 		}
 
 		try {
@@ -937,9 +733,8 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 			for (const s of closed) cdpPortsBySession.delete(s);
 		}
 		if (nodeHome) {
-			await removeBrowserCdpRecord(nodeHome, rawSessionId);
-			if (lastRawSessionId && lastRawSessionId !== rawSessionId) {
-				await removeBrowserCdpRecord(nodeHome, lastRawSessionId);
+			for (const sid of new Set([rawSessionId, ...(lastRawSessionId ? [lastRawSessionId] : [])])) {
+				await removeBrowserCdpRecord(nodeHome, sid);
 			}
 		}
 		return closed;
@@ -967,9 +762,7 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", async (_event, ctx) => {
 		await closeTrackedBrowserSessions(ctx);
 		state.openInstances.delete(instanceToken);
-		if (state.openInstances.size === 0) {
-			ensureChildSessionHook(false);
-		}
+		if (state.openInstances.size === 0) ensureChildSessionHook(false);
 	});
 
 	pi.registerTool({
@@ -988,29 +781,15 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 			lastRawSessionId = rawSessionId;
 
 			const parsed = parseAgentBrowserArgv(params.argv);
-			const requestedSession =
-				parsed.explicitSession ?? (params.session?.trim() || undefined);
-			const hosted = isHostedBrowserEnvironment();
-			if (hosted && requestedSession && requestedSession !== piKey) {
+			const requestedSession = parsed.explicitSession ?? (params.session?.trim() || undefined);
+			if (isHostedBrowserEnvironment() && requestedSession && requestedSession !== piKey) {
 				const deniedMsg = `Cross-session browser access denied: hosted session "${piKey}" cannot target "${requestedSession}".`;
 				return {
 					content: [{ type: "text", text: deniedMsg }],
-					details: {
-						ok: false,
-						status: "error" as const,
-						exitCode: null,
-						signal: null,
-						stdout: "",
-						stderr: deniedMsg,
-						stdoutTruncated: false,
-						stderrTruncated: false,
-						binary: "agent-browser",
-						cwd: ctx.cwd,
-						argv: params.argv,
-						session: piKey,
-						subcommand: parsed.subcommand,
-						message: deniedMsg,
-					},
+					details: makeBrowserRunResult(
+						{ binary: "agent-browser", cwd: ctx.cwd, argv: params.argv, session: piKey, subcommand: parsed.subcommand },
+						{ status: "error", stderr: deniedMsg, message: deniedMsg },
+					),
 				};
 			}
 
@@ -1020,41 +799,23 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 			if (await isHumanBrowserLeaseActive([rawSessionId, piKey, targetSession])) {
 				return {
 					content: [{ type: "text", text: HUMAN_TAKEOVER_PAUSED_MESSAGE }],
-					details: {
-						ok: false,
-						status: "paused" as const,
-						exitCode: null,
-						signal: null,
-						stdout: "",
-						stderr: "",
-						stdoutTruncated: false,
-						stderrTruncated: false,
-						binary: "agent-browser",
-						cwd: ctx.cwd,
-						argv: params.argv,
-						session: targetSession,
-						subcommand: parsed.subcommand,
-						message: HUMAN_TAKEOVER_PAUSED_MESSAGE,
-					},
+					details: makeBrowserRunResult(
+						{ binary: "agent-browser", cwd: ctx.cwd, argv: params.argv, session: targetSession, subcommand: parsed.subcommand },
+						{ status: "paused", message: HUMAN_TAKEOVER_PAUSED_MESSAGE },
+					),
 				};
 			}
 
 			const normalizedCwd = params.cwd?.trim() || undefined;
-			const targetCwd = normalizedCwd ? path.resolve(ctx.cwd, normalizedCwd) : ctx.cwd;
-
 			const nodeHome = resolvePikaNodeHome();
 			let cdpEnv: NodeJS.ProcessEnv | undefined;
-			let cdpPort: number | undefined;
 			if (nodeHome && parsed.subcommand !== "close") {
-				cdpPort = cdpPortsBySession.get(targetSession);
+				let cdpPort = cdpPortsBySession.get(targetSession);
 				if (cdpPort === undefined) {
 					cdpPort = await allocateLoopbackCdpPort(targetSession);
 					cdpPortsBySession.set(targetSession, cdpPort);
 				}
-				cdpEnv = {
-					AGENT_BROWSER_CDP_HOST: "127.0.0.1",
-					AGENT_BROWSER_CDP_PORT: String(cdpPort),
-				};
+				cdpEnv = { AGENT_BROWSER_CDP_HOST: "127.0.0.1", AGENT_BROWSER_CDP_PORT: String(cdpPort) };
 				await writeBrowserCdpRecord(nodeHome, {
 					sessionId: rawSessionId,
 					browserSession: targetSession,
@@ -1068,7 +829,7 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 			const result = await runAgentBrowser({
 				argv: params.argv,
 				session: targetSession,
-				cwd: targetCwd,
+				cwd: normalizedCwd ? path.resolve(ctx.cwd, normalizedCwd) : ctx.cwd,
 				timeoutMs: params.timeoutMs,
 				...(cdpEnv ? { env: cdpEnv } : {}),
 				signal,
@@ -1086,24 +847,13 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 				setUiStatus(ctx, piKey);
 			}
 
-			const text = renderAgentBrowserResult(result);
 			const content: Array<
-				| { type: "text"; text: string }
-				| { type: "image"; data: string; mimeType: string }
-			> = [{ type: "text", text }];
-
+				{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
+			> = [{ type: "text", text: renderAgentBrowserResult(result) }];
 			if (result.image) {
-				content.push({
-					type: "image",
-					data: result.image.data,
-					mimeType: result.image.mimeType,
-				});
+				content.push({ type: "image", data: result.image.data, mimeType: result.image.mimeType });
 			}
-
-			return {
-				content,
-				details: result,
-			};
+			return { content, details: result };
 		},
 	});
 
@@ -1117,19 +867,18 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 			lastPiKey = piKey;
 
 			const trimmed = args.trim();
-			const tokens = trimmed ? trimmed.split(/\s+/) : [];
-			const subcommand = (tokens[0] ?? "status").toLowerCase();
+			const subcommand = ((trimmed ? trimmed.split(/\s+/) : [])[0] ?? "status").toLowerCase();
 
 			if (!trimmed || subcommand === "status") {
 				const active = [...(activeByPiKey.get(piKey) ?? [])];
-				const statusMsg =
+				ctx.ui.notify(
 					active.length === 0
 						? `Agent Browser: idle (default session: ${piKey}, active sessions: none)`
-						: `Agent Browser: active (${active.join(", ")}; default session: ${piKey})`;
-				ctx.ui.notify(statusMsg, "info");
+						: `Agent Browser: active (${active.join(", ")}; default session: ${piKey})`,
+					"info",
+				);
 				return;
 			}
-
 			if (subcommand === "close") {
 				const active = [...(activeByPiKey.get(piKey) ?? [])];
 				const targets = active.length > 0 ? active : [piKey];
@@ -1137,14 +886,8 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 				ctx.ui.notify(`Closed agent-browser session(s): ${targets.join(", ")}`, "info");
 				return;
 			}
-
 			if (subcommand === "doctor") {
-				const result = await runAgentBrowser({
-					argv: ["doctor"],
-					session: piKey,
-					cwd: ctx.cwd,
-					timeoutMs: 30_000,
-				});
+				const result = await runAgentBrowser({ argv: ["doctor"], session: piKey, cwd: ctx.cwd, timeoutMs: 30_000 });
 				if (result.status === "unavailable") {
 					ctx.ui.notify(result.message ?? INSTALL_HINT, "warning");
 					return;
@@ -1155,7 +898,6 @@ export default function agentBrowserExtension(pi: ExtensionAPI): void {
 				ctx.ui.notify(output, result.ok ? "info" : "warning");
 				return;
 			}
-
 			ctx.ui.notify("Usage: /agent-browser [status | close | doctor]", "warning");
 		},
 	});

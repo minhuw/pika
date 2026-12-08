@@ -1,24 +1,14 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HERDER_VERSION } from "../../src/config.ts";
 import { sha256Hex } from "../../src/journal/keys.ts";
 import { fileFs, writeAtomic } from "../../src/run/files.ts";
 import { activeRun, createOutputStore, createRun, listRuns, openRun, storeFs } from "../../src/run/store.ts";
+import { useTempDirs } from "../support/git-fixture.ts";
 
-const dirs: string[] = [];
-const commonDir = () => {
-	const dir = mkdtempSync(join(tmpdir(), "herder-store-"));
-	dirs.push(dir);
-	return dir;
-};
-afterEach(() => {
-	vi.useRealTimers();
-	vi.restoreAllMocks();
-	for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-});
-
+const commonDir = useTempDirs("herder-store-");
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 const init = { title: "Do the thing", base: "b".repeat(40), repo: "/repo" };
 
 describe("run store", () => {
@@ -26,9 +16,7 @@ describe("run store", () => {
 		const common = commonDir();
 		const run = createRun(common, { ...init, runId: "20260101-000000-abcd", goal: "# Goal: x\n" });
 		expect(run.paths.dir).toBe(join(common, "herder", "runs", "20260101-000000-abcd"));
-		expect(readFileSync(run.paths.goal, "utf8")).toBe("# Goal: x\n");
-		expect(readFileSync(run.paths.plan, "utf8")).toBe("");
-		expect(readFileSync(run.paths.notes, "utf8")).toBe("");
+		expect([run.paths.goal, run.paths.plan, run.paths.notes].map((p) => readFileSync(p, "utf8"))).toEqual(["# Goal: x\n", "", ""]);
 		expect(existsSync(run.paths.scripts) && existsSync(run.paths.outputs)).toBe(true);
 		expect(run.journal.read()).toMatchObject([{ t: "run.started", runId: run.runId, title: init.title, base: init.base, runtime: HERDER_VERSION, repo: "/repo" }]);
 		expect(readFileSync(run.paths.progress, "utf8")).toContain("# Herder run 20260101-000000-abcd: Do the thing");
@@ -41,19 +29,16 @@ describe("run store", () => {
 		createRun(common, { ...init, runId: "20260304-050607-0001" });
 		mkdirSync(join(common, "herder", "runs", "20260304-050607-0002"), { recursive: true });
 		expect(() => createRun(common, { ...init, runId: "20260304-050607-0001" })).toThrow(/EEXIST/);
-
 		const candidates = ["20260304-050607-0001", "20260304-050607-0002", "20260304-050607-0003"];
 		const spy = vi.spyOn(storeFs, "newRunId").mockImplementation(() => candidates.shift() ?? "20260304-050607-0001");
 		const recovered = createRun(common, init);
 		expect(recovered.runId).toBe("20260304-050607-0003");
 		expect(spy).toHaveBeenCalledTimes(3);
 		expect(recovered.journal.read()).toMatchObject([{ t: "run.started", runId: "20260304-050607-0003" }]);
-
 		spy.mockClear();
 		spy.mockReturnValue("20260304-050607-0001");
 		expect(() => createRun(common, init)).toThrow(/EEXIST/);
 		expect(spy).toHaveBeenCalledTimes(64);
-
 		vi.restoreAllMocks();
 		vi.useFakeTimers();
 		vi.setSystemTime(new Date("2026-03-04T05:06:07Z"));
@@ -63,13 +48,10 @@ describe("run store", () => {
 	});
 
 	it("opens an existing run and fails with nothing to resume otherwise", () => {
-		const common = commonDir();
-		const created = createRun(common, init);
+		const common = commonDir(), created = createRun(common, init);
 		created.journal.append({ t: "plan.updated", sha256: "p" });
-		const opened = openRun(common, created.runId);
-		expect(opened.state()).toMatchObject({ runId: created.runId, planSha256: "p" });
-		expect(() => openRun(common, "20990101-000000-0000")).toThrow(/^nothing to resume/);
-		expect(() => openRun(common, "../../etc")).toThrow(/^nothing to resume/);
+		expect(openRun(common, created.runId).state()).toMatchObject({ runId: created.runId, planSha256: "p" });
+		for (const id of ["20990101-000000-0000", "../../etc"]) expect(() => openRun(common, id)).toThrow(/^nothing to resume/);
 		rmSync(created.paths.journal);
 		expect(() => openRun(common, created.runId)).toThrow(/^nothing to resume/);
 	});
@@ -132,25 +114,16 @@ describe("run store", () => {
 });
 
 describe("durable writes", () => {
-	const observe = () => {
-		const opened = new Map<number, string>();
-		const synced: string[] = [];
+	it("fsyncs the file and its directory for atomic writes, outputs, and scripts", () => {
+		const run = createRun(commonDir(), init);
+		const opened = new Map<number, string>(), synced: string[] = [];
 		const { openSync, fsyncSync } = fileFs;
 		vi.spyOn(fileFs, "openSync").mockImplementation(((path: string, ...rest: unknown[]) => {
 			const fd = (openSync as (...args: unknown[]) => number)(path, ...rest);
 			opened.set(fd, path);
 			return fd;
 		}) as typeof openSync);
-		vi.spyOn(fileFs, "fsyncSync").mockImplementation((fd) => {
-			synced.push(opened.get(fd as number) ?? "?");
-			fsyncSync(fd);
-		});
-		return synced;
-	};
-
-	it("fsyncs the file and its directory for atomic writes, outputs, and scripts", () => {
-		const run = createRun(commonDir(), init);
-		const synced = observe();
+		vi.spyOn(fileFs, "fsyncSync").mockImplementation((fd) => { synced.push(opened.get(fd as number) ?? "?"); fsyncSync(fd); });
 		writeAtomic(join(run.paths.dir, "x.md"), "x");
 		expect(synced).toEqual([expect.stringMatching(/x\.md\..*\.tmp$/), run.paths.dir]);
 		synced.length = 0;
@@ -164,15 +137,12 @@ describe("durable writes", () => {
 
 describe("output store", () => {
 	it("content-addresses outputs and rejects other refs", () => {
-		const dir = join(commonDir(), "outputs");
-		const outputs = createOutputStore(dir);
-		const ref = outputs.put("hello\n");
+		const dir = join(commonDir(), "outputs"), outputs = createOutputStore(dir), ref = outputs.put("hello\n");
 		expect(ref).toBe(`outputs/${sha256Hex("hello\n")}.txt`);
 		expect(outputs.put(new TextEncoder().encode("hello\n"))).toBe(ref);
 		expect(outputs.read(ref)).toBe("hello\n");
 		expect(readdirSync(dir)).toEqual([`${sha256Hex("hello\n")}.txt`]);
-		for (const bad of ["../journal.jsonl", "outputs/../lock", `outputs/${"A".repeat(64)}.txt`, `/outputs/${sha256Hex("x")}.txt`, `outputs/${sha256Hex("x")}.txt/..`]) {
+		for (const bad of ["../journal.jsonl", "outputs/../lock", `outputs/${"A".repeat(64)}.txt`, `/outputs/${sha256Hex("x")}.txt`, `outputs/${sha256Hex("x")}.txt/..`])
 			expect(() => outputs.read(bad), bad).toThrow(/invalid output ref/);
-		}
 	});
 });

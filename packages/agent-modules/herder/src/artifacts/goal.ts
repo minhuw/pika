@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { DEFAULT_CHECK_TIMEOUT_MS, DEFAULT_FIX_ATTEMPTS } from "../config.ts";
 import type { CheckSpec } from "../types.ts";
+import { collapseSpace, errorMessage } from "../utils.ts";
 import { criterionId, fences, stripBom } from "./markdown.ts";
 
 export interface Criterion { id: string; text: string; verify: { kind: "check"; checks: string[] } | { kind: "judge"; rubric: string } }
@@ -26,15 +27,11 @@ const BUDGET_KEYS: Record<string, keyof Goal["budget"]> = { max_agents: "maxAgen
 const QUOTES: Record<string, string> = { '"': '"', "'": "'", "`": "`", "\u201c": "\u201d", "\u2018": "\u2019" };
 const VERIFY_HINT = "`check:<id>[, check:<id>]` or `judge — rubric: \"…\"`";
 
-/** Parses and validates goal.md; throws `GoalError` listing every problem. */
 export function parseGoal(text: string): Goal {
-	const problems: string[] = [];
-	const structure: string[] = [];
-	const sections = new Map<Section, Line[]>();
-	const headings = new Map<Section, number>();
-	let title: Line | undefined;
-	let current: Line[] | undefined;
-	const source = stripComments(stripBom(text)).split(/\r?\n/);
+	const problems: string[] = [], structure: string[] = [];
+	const sections = new Map<Section, Line[]>(), headings = new Map<Section, number>();
+	let title: Line | undefined, current: Line[] | undefined;
+	const source = stripBom(text).replace(/<!--[\s\S]*?-->/g, (c) => c.replace(/[^\r\n]/g, "")).split(/\r?\n/);
 	const { fenced, unclosed } = fences(source);
 	if (unclosed) structure.push(`line ${unclosed.n}: code fence \`${unclosed.marker}\` is never closed`);
 	for (const [i, raw] of source.entries()) {
@@ -55,7 +52,6 @@ export function parseGoal(text: string): Goal {
 		current?.push(line);
 	}
 	const lines = (section: Section) => sections.get(section) ?? [];
-
 	if (!title) problems.push("missing title: the first heading must be `# Goal: <one line>`");
 	else if (!title.text) problems.push(`line ${title.n}: the \`# Goal:\` title is empty`);
 	problems.push(...structure);
@@ -70,27 +66,19 @@ export function parseGoal(text: string): Goal {
 	const budget = parseBudget(lines("budget"), problems);
 	if (problems.length) throw new GoalError(problems);
 	return {
-		title: title!.text,
-		intent: lines("intent").map((line) => line.text).join("\n").trim(),
-		criteria: criteria.map((entry) => entry.criterion),
-		checks,
-		constraints: listItems(lines("constraints")),
-		outOfScope: listItems(lines("outOfScope")),
-		budget,
+		title: title!.text, intent: lines("intent").map((l) => l.text).join("\n").trim(),
+		criteria: criteria.map((e) => e.criterion), checks,
+		constraints: listItems(lines("constraints")), outOfScope: listItems(lines("outOfScope")), budget,
 	};
 }
 
-/**
- * SHA-256 hex of the text with a leading BOM removed, trailing whitespace (including `\r`) removed from each line, and
- * trailing blank lines dropped. An editor adding or dropping the BOM on save does not change the goal.
- */
 export function hashGoal(text: string): string {
-	const normalized = stripBom(text).split("\n").map((line) => line.replace(/[ \t\r\f\v]+$/, "")).join("\n").replace(/\n+$/, "");
+	const normalized = stripBom(text).split("\n").map((l) => l.replace(/[ \t\r\f\v]+$/, "")).join("\n").replace(/\n+$/, "");
 	return createHash("sha256").update(normalized).digest("hex");
 }
 
 export function goalDraft(title: string): string {
-	return `# Goal: ${title.replace(/\s+/g, " ").trim()}
+	return `# Goal: ${collapseSpace(title)}
 
 ## Intent
 <!-- Up to 5 lines: why this change is wanted and for whom. -->
@@ -129,7 +117,6 @@ max_fix_attempts: ${DEFAULT_FIX_ATTEMPTS}
 `;
 }
 
-/** `30s`, `10m`, `1h`, or compounds such as `1h30m` to milliseconds. */
 export function parseDuration(text: string): number {
 	const match = /^(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?$/i.exec(text.trim());
 	const ms = match ? ((Number(match[1] ?? 0) * 60 + Number(match[2] ?? 0)) * 60 + Number(match[3] ?? 0)) * 1000 : 0;
@@ -137,45 +124,33 @@ export function parseDuration(text: string): number {
 	return ms;
 }
 
-// Blanks out HTML comments but keeps their newlines, so line numbers in problems stay accurate.
-function stripComments(text: string): string {
-	return text.replace(/<!--[\s\S]*?-->/g, (comment) => comment.replace(/[^\r\n]/g, ""));
-}
-
 function parseCriteria(lines: Line[], problems: string[]): { criterion: Criterion; n: number }[] {
 	const items: Line[] = [];
 	let open = false;
 	for (const line of lines) {
 		if (!line.text.trim() || line.fenced) { open = false; continue; }
-		const bullet = BULLET.exec(line.text);
-		const body = bullet ? bullet[2] : line.text.trim();
-		const continues = open && (!bullet || bullet[1].length > 0) && !CRITERION_START.test(body);
-		if (continues) items[items.length - 1].text += ` ${body}`;
+		const bullet = BULLET.exec(line.text), body = bullet ? bullet[2] : line.text.trim();
+		if (open && (!bullet || bullet[1].length > 0) && !CRITERION_START.test(body)) items[items.length - 1].text += ` ${body}`;
 		else if (bullet || CRITERION_START.test(body)) { items.push({ n: line.n, text: body }); open = true; }
 	}
 	if (!items.length) {
 		problems.push("no acceptance criteria: add `- AC-1: <criterion>. verify: check:<id>` lines under `## Acceptance criteria`");
 		return [];
 	}
-	const seen = new Map<string, number>();
-	const criteria: { criterion: Criterion; n: number }[] = [];
+	const seen = new Map<string, number>(), criteria: { criterion: Criterion; n: number }[] = [];
 	for (const { n, text } of items) {
 		const start = CRITERION_START.exec(text);
 		if (!start) { problems.push(`line ${n}: a criterion must start with an id such as \`AC-1:\``); continue; }
-		const id = criterionId(start[1])!;
-		const first = seen.get(id);
+		const id = criterionId(start[1])!, first = seen.get(id);
 		if (first !== undefined) { problems.push(`line ${n}: duplicate criterion id ${id} (first on line ${first})`); continue; }
 		seen.set(id, n);
-		// The last marker wins, so the criterion text itself may say "verify:".
 		const marker = [...start[2].matchAll(VERIFY)].pop();
 		if (!marker) { problems.push(`line ${n}: ${id} has no \`verify:\`; end it with \`verify: check:<id>\` or \`verify: judge — rubric: "…"\``); continue; }
-		let body = start[2].slice(0, marker.index).trim();
-		let spec = start[2].slice(marker.index + marker[0].length).trim();
+		let body = start[2].slice(0, marker.index).trim(), spec = start[2].slice(marker.index + marker[0].length).trim();
 		if (/[([]$/.test(body)) { body = body.slice(0, -1).trim(); spec = spec.replace(/[)\]]$/, "").trim(); }
-		body = body.replace(/[\s*_,;\u2014\u2013-]+$/, "");
 		const verify = parseVerify(spec);
 		if (typeof verify === "string") problems.push(`line ${n}: ${id}: ${verify}`);
-		else criteria.push({ criterion: { id, text: body, verify }, n });
+		else criteria.push({ criterion: { id, text: body.replace(/[\s*_,;\u2014\u2013-]+$/, ""), verify }, n });
 	}
 	return criteria;
 }
@@ -185,34 +160,27 @@ function parseVerify(spec: string): Criterion["verify"] | string {
 	if (judge) {
 		const rubric = /^[\s,;:(\u2014\u2013-]*rubric\s*:\s*(.*)$/i.exec(judge[1]);
 		const value = rubric ? unquote(rubric[1].trim()) : "";
-		return value ? { kind: "judge", rubric: value } : "a judge criterion needs a non-empty rubric: `verify: judge — rubric: \"<binary statement>\"`";
+		return value ? { kind: "judge", rubric: value } : 'a judge criterion needs a non-empty rubric: `verify: judge — rubric: "<binary statement>"`';
 	}
-	const tokens = spec.replace(/`/g, "").replace(/\bcheck\s*:\s*/gi, "check:").split(/[\s,;+]+/).filter((token) => token && !/^and$/i.test(token));
-	const checks = tokens.map((token) => /^check:([^\s.,;]+)[.,;]*$/i.exec(token)?.[1]);
+	const tokens = spec.replace(/`/g, "").replace(/\bcheck\s*:\s*/gi, "check:").split(/[\s,;+]+/).filter((t) => t && !/^and$/i.test(t));
+	const checks = tokens.map((t) => /^check:([^\s.,;]+)[.,;]*$/i.exec(t)?.[1]);
 	if (!checks.length || checks.some((id) => id === undefined)) return `\`verify:\` must be ${VERIFY_HINT}, got "${spec}"`;
 	return { kind: "check", checks: [...new Set(checks as string[])] };
 }
 
 function unquote(text: string): string {
-	const close = QUOTES[text[0]];
-	if (close) {
-		const end = text.lastIndexOf(close);
-		if (end > 0) return text.slice(1, end).trim();
-	}
-	return text;
+	const close = QUOTES[text[0]], end = close ? text.lastIndexOf(close) : -1;
+	return end > 0 ? text.slice(1, end).trim() : text;
 }
 
-/** `declared` also holds ids of rows with other problems, so references to them are not reported twice. */
 function parseChecks(lines: Line[], problems: string[]): { checks: CheckSpec[]; declared: Set<string> } {
-	const rows = lines.filter((line) => !line.fenced && line.text.trimStart().startsWith("|"));
-	const checks: CheckSpec[] = [];
-	const declared = new Set<string>();
+	const rows = lines.filter((l) => !l.fenced && l.text.trimStart().startsWith("|"));
+	const checks: CheckSpec[] = [], declared = new Set<string>();
 	if (!rows.length) return { checks, declared };
-	const normalize = (text: string) => splitRow(text).map((cell) => cell.toLowerCase().replace(/[^a-z]/g, "")).join("|");
+	const normalize = (t: string) => splitRow(t).map((c) => c.toLowerCase().replace(/[^a-z]/g, "")).join("|");
 	const separator = (row?: Line) => !!row && /^[\s|:-]*$/.test(row.text) && row.text.includes("-");
 	const header = normalize(rows[0].text).split("|");
-	const column = (name: string) => header.indexOf(name);
-	const [id, command, timeout, integrate] = ["id", "command", "timeout", "integrate"].map(column);
+	const [id, command, timeout, integrate] = ["id", "command", "timeout", "integrate"].map((n) => header.indexOf(n));
 	if (id < 0 || command < 0) {
 		problems.push(`line ${rows[0].n}: the Checks table header must include \`id\` and \`command\` columns (expected \`| id | command | timeout | integrate |\`)`);
 		return { checks, declared };
@@ -225,19 +193,18 @@ function parseChecks(lines: Line[], problems: string[]): { checks: CheckSpec[]; 
 			problems.push(`line ${row.n}: second table header in Checks (the table starts on line ${rows[0].n}); keep every check in one table`);
 			continue;
 		}
-		const cells = splitRow(row.text).map(stripCode);
-		const cell = (index: number) => (index < 0 ? "" : cells[index] ?? "");
-		if (cells.every((value) => !value)) continue;
+		const cells = splitRow(row.text).map((c) => /^`[^`]*`$/.test(c) ? c.slice(1, -1).trim() : c);
+		const cell = (idx: number) => (idx < 0 ? "" : cells[idx] ?? "");
+		if (cells.every((v) => !v)) continue;
 		const check = { id: cell(id), command: cell(command), timeoutMs: DEFAULT_CHECK_TIMEOUT_MS, integrate: false };
-		const before = problems.length;
-		const first = seen.get(check.id);
+		const before = problems.length, first = seen.get(check.id);
 		if (check.id) declared.add(check.id);
 		if (!CHECK_ID.test(check.id)) problems.push(`line ${row.n}: check id "${check.id}" must match /^[a-z0-9][a-z0-9-]*$/ (lowercase letters, digits, hyphens)`);
 		else if (first !== undefined) problems.push(`line ${row.n}: duplicate check id "${check.id}" (first on line ${first})`);
 		else seen.set(check.id, row.n);
 		if (!check.command) problems.push(`line ${row.n}: check ${check.id} has an empty command`);
 		if (cell(timeout)) {
-			try { check.timeoutMs = parseDuration(cell(timeout)); } catch (error) { problems.push(`line ${row.n}: check ${check.id}: ${(error as Error).message}`); }
+			try { check.timeoutMs = parseDuration(cell(timeout)); } catch (error) { problems.push(`line ${row.n}: check ${check.id}: ${errorMessage(error)}`); }
 		}
 		const flag = cell(integrate).toLowerCase();
 		if (/^(yes|y|true)$/.test(flag)) check.integrate = true;
@@ -247,11 +214,9 @@ function parseChecks(lines: Line[], problems: string[]): { checks: CheckSpec[]; 
 	return { checks, declared };
 }
 
-// Splits a Markdown table row on unescaped pipes; `\|` becomes a literal pipe inside a cell.
 function splitRow(text: string): string[] {
-	const cells: string[] = [];
+	const cells: string[] = [], row = text.trim();
 	let cell = "";
-	const row = text.trim();
 	for (let i = 0; i < row.length; i++) {
 		if (row[i] === "\\" && row[i + 1] === "|") { cell += "|"; i++; }
 		else if (row[i] === "|") { cells.push(cell); cell = ""; }
@@ -260,24 +225,17 @@ function splitRow(text: string): string[] {
 	cells.push(cell);
 	if (row.startsWith("|")) cells.shift();
 	if (row.endsWith("|") && !row.endsWith("\\|")) cells.pop();
-	return cells.map((value) => value.trim());
-}
-
-function stripCode(cell: string): string {
-	return /^`[^`]*`$/.test(cell) ? cell.slice(1, -1).trim() : cell;
+	return cells.map((v) => v.trim());
 }
 
 function parseBudget(lines: Line[], problems: string[]): Goal["budget"] {
-	const budget: Goal["budget"] = {};
-	const allowed = `allowed keys: ${Object.keys(BUDGET_KEYS).join(", ")}`;
+	const budget: Goal["budget"] = {}, allowed = `allowed keys: ${Object.keys(BUDGET_KEYS).join(", ")}`;
 	for (const line of lines) {
 		if (line.fenced || !line.text.trim()) continue;
 		const text = (BULLET.exec(line.text)?.[2] ?? line.text).replace(/[`*]/g, "").trim();
 		const entry = /^([a-z][\w -]*?)\s*[:=]\s*(.*)$/i.exec(text);
 		if (!entry) { problems.push(`line ${line.n}: budget lines must be \`<key>: <positive integer>\`, got "${text}"; ${allowed}`); continue; }
-		const name = entry[1].toLowerCase().replace(/[\s-]+/g, "_");
-		const key = Object.hasOwn(BUDGET_KEYS, name) ? BUDGET_KEYS[name] : undefined;
-		const value = entry[2].trim();
+		const name = entry[1].toLowerCase().replace(/[\s-]+/g, "_"), key = Object.hasOwn(BUDGET_KEYS, name) ? BUDGET_KEYS[name] : undefined, value = entry[2].trim();
 		if (!key) problems.push(`line ${line.n}: unknown budget key "${name}"; ${allowed}`);
 		else if (/^\d+$/.test(value) && Number(value) > 0) budget[key] = Number(value);
 		else problems.push(`line ${line.n}: budget ${name} must be a positive integer, got "${value}"`);
@@ -289,7 +247,6 @@ function listItems(lines: Line[]): string[] {
 	const items: string[] = [];
 	let open = false;
 	for (const line of lines) {
-		// Code blocks stay verbatim inside the item they follow.
 		if (line.fenced) { if (open) items[items.length - 1] += `\n${line.text}`; else { items.push(line.text); open = true; } continue; }
 		if (!line.text.trim()) { open = false; continue; }
 		const bullet = BULLET.exec(line.text);

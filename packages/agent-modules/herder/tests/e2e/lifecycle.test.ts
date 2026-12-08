@@ -1,4 +1,3 @@
-// Stop and resume in a new session, run lock ownership across sessions, abort, and clean.
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -14,133 +13,82 @@ import {
 } from "./support.ts";
 
 const fixtures = useGitFixtures();
+const lockOf = (run: { paths: { lock: string } }) => readLock(run.paths.lock)?.sessionId ?? null;
 
-/** An approved, planned run whose launch 1 has integrated T1 and holds the T2 writer in flight. */
 async function heldLaunch() {
-	const fixture = fixtures.create();
-	const before = checkout(fixture);
-	const hold = deferred();
-	const runner = new FakeRunner(rules(hold.promise));
-	const a = openSession(fixture, runner, fixtures, { sessionId: "session-a" });
+	const fixture = fixtures.create(), before = checkout(fixture), hold = deferred();
+	const runner = new FakeRunner(rules(hold.promise)), a = openSession(fixture, runner, fixtures, { sessionId: "session-a" });
 	const started = await startRun(a, fixture);
-	await approve(a, started);
-	writeFileSync(started.planPath, PLAN);
+	await approve(a, started); writeFileSync(started.planPath, PLAN);
 	await a.tool("herder_workflow", { mode: "run", script: SCRIPT, args: { attempt: 1 } });
 	await until(() => runner.callsMatching("Document the greeting").length === 1, "the T2 writer to start");
-	expect(started.run.state().tasks.get("T1")?.status).toBe("integrated");
-	expect(a.statuses.get("herder")).toBe("herder: T2 readme · phase: implement · 1/2 tasks");
+	expect([started.run.state().tasks.get("T1")?.status, a.statuses.get("herder")]).toEqual(["integrated", "herder: T2 readme · phase: implement · 1/2 tasks"]);
 	expectUntouched(fixture, before);
 	return { fixture, before, hold, runner, a, ...started };
 }
 
-/** In `session`, the main model resumes `runId` and relaunches the launch the resume prompt names. */
 async function relaunch(session: Session, runId: string, scriptPath: string) {
 	await session.command(`resume ${runId}`);
 	const prompt = session.sent.at(-1).content as string;
-	expect(prompt).toContain(`/herder resume: continue Herder run ${runId}`);
-	expect(prompt).toContain("Launch 1 stopped.");
-	expect(prompt).toContain(`herder_workflow { mode: "run", scriptPath: "${scriptPath}", args: {"attempt":1}, resume: 1 }`);
-	expect(prompt).toContain("T1"); // progress.md with the task table
+	for (const part of [`/herder resume: continue Herder run ${runId}`, "Launch 1 stopped.", `herder_workflow { mode: "run", scriptPath: "${scriptPath}", args: {"attempt":1}, resume: 1 }`, "T1"]) expect(prompt).toContain(part);
 	return launchAndWait(session, { scriptPath, args: { attempt: 1 }, resume: 1 });
 }
 
 describe("end to end: resume in a new session", () => {
 	it("stops a launch, refuses a second session while the lock is live, and resumes there after release", async () => {
-		const { fixture, before, runner, a, run, runId } = await heldLaunch();
-		const t1Head = fixture.git("rev-parse", integrationRef(runId));
-		const stopped = await a.tool("herder_workflow", { mode: "stop" });
-		expect(stopped.details).toMatchObject({ launch: 1, status: "stopped", reused: 0, new: 2 });
-		expect(followUps(a)).toEqual([]); // the stop reported the outcome itself
-		expect(run.state().launches.get(1)?.settled?.status).toBe("stopped");
-		expect(fixture.git("rev-parse", integrationRef(runId))).toBe(t1Head);
-		expect(a.snapshots.at(-1)).toEqual({ source: "herder", activities: [] });
-		expect(readLock(run.paths.lock)?.sessionId).toMatch(/^session-a#/);
-		expectRuntimeViews(run);
-		expectUntouched(fixture, before);
+		const { fixture, before, runner, a, run, runId } = await heldLaunch(), t1Head = fixture.git("rev-parse", integrationRef(runId));
+		await expect(a.tool("herder_workflow", { mode: "stop" })).resolves.toMatchObject({ details: { launch: 1, status: "stopped", reused: 0, new: 2 } });
+		expect([followUps(a), run.state().launches.get(1)?.settled?.status, fixture.git("rev-parse", integrationRef(runId)), a.snapshots.at(-1), lockOf(run)])
+			.toEqual([[], "stopped", t1Head, { source: "herder", activities: [] }, expect.stringMatching(/^session-a#/)]);
+		expectRuntimeViews(run); expectUntouched(fixture, before);
 
-		// A new Pi session: a new adapter instance with its own runner, on the same repository.
-		const runnerB = new FakeRunner(rules());
-		const b = openSession(fixture, runnerB, fixtures, { sessionId: "session-b" });
+		const runnerB = new FakeRunner(rules()), b = openSession(fixture, runnerB, fixtures, { sessionId: "session-b" });
 		await b.command(`resume ${runId}`);
-		expect(b.lastNotice()).toMatchObject({ level: "error", text: expect.stringContaining(`Herder run ${runId} is in use`) });
+		expect([b.lastNotice(), lockOf(run)]).toMatchObject([{ level: "error", text: expect.stringContaining(`Herder run ${runId} is in use`) }, expect.stringMatching(/^session-a#/)]);
 		await expect(b.tool("herder_verify", {})).rejects.toThrow(/is in use/);
-		expect(readLock(run.paths.lock)?.sessionId).toMatch(/^session-a#/);
 
-		await a.shutdown();
-		expect(readLock(run.paths.lock)).toBeNull();
-		const followUp = await relaunch(b, runId, join(run.paths.scripts, "1.js"));
-		expect(readLock(run.paths.lock)?.sessionId).toMatch(/^session-b#/);
-		expect(followUp).toContain(`Herder launch 2 of run ${runId} completed.`);
-		expect(followUp).toContain("Steps: 1 reused, 0 changed, 1 new.");
-		expect(runnerB.callsMatching("Create greeting.txt")).toEqual([]);
-		expect(runnerB.callsMatching("Document the greeting")).toHaveLength(1);
-		expect(runner.callsMatching("Create greeting.txt")).toHaveLength(1);
-		expect(run.state().launches.get(2)?.launched).toMatchObject({ resumes: 1, head: run.state().base });
-		// T1 was integrated once: the integration line has exactly one commit per task.
-		const head = fixture.git("rev-parse", integrationRef(runId));
-		expect(fixture.git("log", "--format=%s", `${run.state().base}..${head}`).split("\n")).toEqual(["Document greeting", "Add greeting"]);
-		expect(fixture.git("rev-parse", `${head}^`)).toBe(t1Head);
-		expectRuntimeViews(run);
-		expectUntouched(fixture, before);
+		await a.shutdown(); expect(lockOf(run)).toBeNull();
+		const followUp = await relaunch(b, runId, join(run.paths.scripts, "1.js")), head = fixture.git("rev-parse", integrationRef(runId));
+		expect([
+			followUp.includes(`Herder launch 2 of run ${runId} completed.`), followUp.includes("Steps: 1 reused, 0 changed, 1 new."),
+			lockOf(run), runnerB.callsMatching("Create greeting.txt"), runnerB.callsMatching("Document the greeting").length, runner.callsMatching("Create greeting.txt").length,
+			run.state().launches.get(2)?.launched, fixture.git("log", "--format=%s", `${run.state().base}..${head}`).split("\n"), fixture.git("rev-parse", `${head}^`),
+		]).toMatchObject([true, true, expect.stringMatching(/^session-b#/), [], 1, 1, { resumes: 1, head: run.state().base }, ["Document greeting", "Add greeting"], t1Head]);
+		expectRuntimeViews(run); expectUntouched(fixture, before);
 
 		await expect(b.tool("herder_verify", {})).resolves.toMatchObject({ details: { verdict: "met", head } });
 		await expect(b.tool("herder_deliver", {})).resolves.toMatchObject({ details: { status: "delivered", mode: "series" } });
-		expect(fixture.git("log", "--format=%s", `${before.head}..HEAD`).split("\n")).toEqual(["Document greeting", "Add greeting"]);
-		expect(fixture.git("rev-parse", "HEAD^{tree}")).toBe(fixture.git("rev-parse", `${head}^{tree}`));
-		expect(fixture.status()).toBe("");
+		expect([fixture.git("log", "--format=%s", `${before.head}..HEAD`).split("\n"), fixture.git("rev-parse", "HEAD^{tree}"), fixture.status(), run.state().status, b.statuses.has("herder")])
+			.toEqual([["Document greeting", "Add greeting"], fixture.git("rev-parse", `${head}^{tree}`), "", "delivered", false]);
 		expectCleanedUp(fixture, run);
-		expect(run.state().status).toBe("delivered");
-		expect(b.statuses.has("herder")).toBe(false);
 	});
 
-	it("resumes after the first session shut down mid-launch", async () => {
+	it("resumes after mid-launch shutdown and takes over a lock only once its heartbeat is stale", async () => {
 		const { fixture, before, a, run, runId } = await heldLaunch();
 		await a.shutdown();
-		expect(followUps(a)).toEqual([]);
-		expect(a.statuses.has("herder")).toBe(false);
-		expect(a.snapshots.at(-1)).toEqual({ source: "herder", activities: [] });
-		expect(readLock(run.paths.lock)).toBeNull();
-		expect(run.state().launches.get(1)?.settled?.status).toBe("stopped");
-		// The unfinished run keeps its refs for the resume; the held step's worktree is gone.
-		expect(refsOf(fixture, runId)).toContain("/integration");
-		expect(worktrees(fixture)).toEqual([`worktree ${fixture.dir}`]);
+		expect([followUps(a), a.statuses.has("herder"), a.snapshots.at(-1), lockOf(run), run.state().launches.get(1)?.settled?.status, refsOf(fixture, runId).includes("/integration"), worktrees(fixture)])
+			.toEqual([[], false, { source: "herder", activities: [] }, null, "stopped", true, [`worktree ${fixture.dir}`]]);
 		expectUntouched(fixture, before);
-
-		const runnerB = new FakeRunner(rules());
-		const b = openSession(fixture, runnerB, fixtures, { sessionId: "session-b" });
+		const runnerB = new FakeRunner(rules()), b = openSession(fixture, runnerB, fixtures, { sessionId: "session-b" });
 		const followUp = await relaunch(b, runId, join(run.paths.scripts, "1.js"));
-		expect(followUp).toContain("Steps: 1 reused, 0 changed, 1 new.");
-		expect(runnerB.callsMatching("Create greeting.txt")).toEqual([]);
+		expect([followUp.includes("Steps: 1 reused, 0 changed, 1 new."), runnerB.callsMatching("Create greeting.txt")]).toEqual([true, []]);
 		await expect(b.tool("herder_verify", {})).resolves.toMatchObject({ details: { verdict: "met" } });
 		await expect(b.tool("herder_deliver", { mode: "series" })).resolves.toMatchObject({ details: { status: "delivered" } });
 		expect(fixture.git("log", "--format=%s", `${before.head}..HEAD`).split("\n")).toEqual(["Document greeting", "Add greeting"]);
 		expectCleanedUp(fixture, run);
-	});
 
-	it("takes over a lock only once its heartbeat is stale", async () => {
-		const fixture = fixtures.create();
-		const before = checkout(fixture);
-		const runner = new FakeRunner(rules());
-		const a = openSession(fixture, runner, fixtures, { sessionId: "session-a" });
-		const started = await startRun(a, fixture);
-		await approve(a, started);
-		const { run, runId } = started;
-
-		const b = openSession(fixture, runner, fixtures, { sessionId: "session-b" });
-		await b.command(`resume ${runId}`);
-		expect(b.lastNotice()).toMatchObject({ level: "error", text: expect.stringContaining("is in use") });
-		expect(readLock(run.paths.lock)?.sessionId).toMatch(/^session-a#/);
-
-		const later = new Date(Date.now() + LOCK_STALE_MS + 60_000);
-		const c = openSession(fixture, runner, fixtures, { sessionId: "session-c", lock: { now: () => later } });
-		await c.command(`resume ${runId}`);
-		expect(c.lastNotice()).toMatchObject({ level: "info", text: `Resumed Herder run ${runId}.` });
-		expect(readLock(run.paths.lock)?.sessionId).toMatch(/^session-c#/);
-		// The first session notices on its next call and stops touching the run.
-		await expect(a.tool("herder_check", {})).rejects.toThrow(/lost run/);
-		expect(a.statuses.has("herder")).toBe(false);
-		expect(readLock(run.paths.lock)?.sessionId).toMatch(/^session-c#/);
-		expectUntouched(fixture, before);
+		const f2 = fixtures.create(), b2 = checkout(f2), r2 = new FakeRunner(rules());
+		const sA = openSession(f2, r2, fixtures, { sessionId: "session-a" }), st = await startRun(sA, f2);
+		await approve(sA, st);
+		const sB = openSession(f2, r2, fixtures, { sessionId: "session-b" });
+		await sB.command(`resume ${st.runId}`);
+		expect([sB.lastNotice(), lockOf(st.run)]).toMatchObject([{ level: "error", text: expect.stringContaining("is in use") }, expect.stringMatching(/^session-a#/)]);
+		const sC = openSession(f2, r2, fixtures, { sessionId: "session-c", lock: { now: () => new Date(Date.now() + LOCK_STALE_MS + 60_000) } });
+		await sC.command(`resume ${st.runId}`);
+		expect([sC.lastNotice(), lockOf(st.run)]).toMatchObject([{ level: "info", text: `Resumed Herder run ${st.runId}.` }, expect.stringMatching(/^session-c#/)]);
+		await expect(sA.tool("herder_check", {})).rejects.toThrow(/lost run/);
+		expect([sA.statuses.has("herder"), lockOf(st.run)]).toEqual([false, expect.stringMatching(/^session-c#/)]);
+		expectUntouched(f2, b2);
 	});
 });
 
@@ -148,38 +96,21 @@ describe("end to end: abort and clean", () => {
 	it("aborts a held launch, cleans the run, and starts a new one", async () => {
 		const { fixture, before, a, run, runId } = await heldLaunch();
 		await a.command("abort");
-		expect(a.lastNotice()).toMatchObject({ level: "info", text: `Abandoned Herder run ${runId}.` });
-		expect(run.state().status).toBe("abandoned");
-		expect(run.state().finished).toMatchObject({ status: "abandoned", reason: "aborted by the user" });
-		expect(run.state().launches.get(1)?.settled?.status).toBe("stopped");
-		expect(followUps(a)).toEqual([]);
-		expect(refsOf(fixture, runId)).toBe("");
-		expectCleanedUp(fixture, run);
-		expect(readLock(run.paths.lock)).toBeNull();
-		expect(a.statuses.has("herder")).toBe(false);
-		expect(a.snapshots.at(-1)).toEqual({ source: "herder", activities: [] });
-		expect(activeRun(fixture.commonDir)).toBeNull();
-		expectRuntimeViews(run);
-		expectUntouched(fixture, before);
-
+		expect([a.lastNotice(), run.state().status, run.state().finished, run.state().launches.get(1)?.settled?.status, followUps(a), refsOf(fixture, runId), lockOf(run), a.statuses.has("herder"), a.snapshots.at(-1), activeRun(fixture.commonDir)])
+			.toMatchObject([{ level: "info", text: `Abandoned Herder run ${runId}.` }, "abandoned", { status: "abandoned", reason: "aborted by the user" }, "stopped", [], "", null, false, { source: "herder", activities: [] }, null]);
+		expectCleanedUp(fixture, run); expectRuntimeViews(run); expectUntouched(fixture, before);
 		await a.command(`clean ${runId}`);
-		expect(a.lastNotice()).toMatchObject({ text: `Deleted 1 Herder run(s): ${runId}.` });
-		expect(existsSync(run.paths.dir)).toBe(false);
+		expect([a.lastNotice(), existsSync(run.paths.dir)]).toMatchObject([{ text: `Deleted 1 Herder run(s): ${runId}.` }, false]);
 
-		// A second run, abandoned before its goal was approved, goes with --finished.
 		const second = await startRun(a, fixture, "Second goal");
 		expect(second.runId).not.toBe(runId);
 		await a.command(`abort ${second.runId}`);
 		expect(second.run.state().status).toBe("abandoned");
 		await a.command("clean --finished");
-		expect(a.lastNotice()).toMatchObject({ text: `Deleted 1 Herder run(s): ${second.runId}.` });
-		expect(listRuns(fixture.commonDir)).toEqual([]);
+		expect([a.lastNotice(), listRuns(fixture.commonDir)]).toMatchObject([{ text: `Deleted 1 Herder run(s): ${second.runId}.` }, []]);
 		expectUntouched(fixture, before);
-
 		const third = await startRun(a, fixture, "Third goal");
-		expect(listRuns(fixture.commonDir)).toEqual([third.runId]);
-		expect(third.run.state().status).toBe("drafting");
-		expect(a.statuses.get("herder")).toBe("herder: drafting goal");
+		expect([listRuns(fixture.commonDir), third.run.state().status, a.statuses.get("herder")]).toEqual([[third.runId], "drafting", "herder: drafting goal"]);
 		expectUntouched(fixture, before);
 	});
 });

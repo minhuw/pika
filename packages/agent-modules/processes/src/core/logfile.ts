@@ -6,53 +6,47 @@ const DEFAULT_TAIL = 50;
 const MAX_TAIL = 500;
 const DEFAULT_MAX_BYTES = 32 * 1024;
 const TAIL_BLOCK = 64 * 1024;
-/** Bytes scanned backwards for a tail read before giving up on finding more lines. */
 const MAX_TAIL_SCAN = 8 * 1024 * 1024;
 
-/**
- * One process's combined output on disk: the current generation `<path>` and one
- * previous generation `<path>.1`. Offsets are absolute byte counts since the first write.
- */
+const trimNl = (buf: Buffer) => (buf.at(-1) === 10 ? buf.subarray(0, -1) : buf);
+
+function assertPosInt(value: number, field: string, raw: unknown = value): void {
+	if (!Number.isInteger(value) || value <= 0) throw new Error(`${field} must be a positive integer, got ${raw}.`);
+}
+
+export function openPrivateAppend(filePath: string): number {
+	const fd = fs.openSync(filePath, "a", 0o600);
+	try {
+		fs.fchmodSync(fd, 0o600);
+		return fd;
+	} catch (error) {
+		fs.closeSync(fd);
+		throw error;
+	}
+}
+
 export class LogFile {
 	readonly path: string;
 	private readonly maxBytes: number;
 	private fd: number | undefined;
-	/** Absolute offset of the first byte of `<path>`. */
 	private currentStart = 0;
-	/** Absolute offset of the first byte of `<path>.1`, when it exists. */
 	private previousStart: number | undefined;
 	private size = 0;
 
-	constructor(path: string, maxBytes: number) {
-		if (!Number.isInteger(maxBytes) || maxBytes <= 0) throw new Error(`maxLogBytes must be a positive integer, got ${maxBytes}.`);
-		this.path = path;
+	constructor(filePath: string, maxBytes: number) {
+		assertPosInt(maxBytes, "maxLogBytes");
+		this.path = filePath;
 		this.maxBytes = maxBytes;
 	}
 
-	get bytes(): number {
-		return this.currentStart + this.size;
-	}
-
-	/** Oldest absolute offset still on disk. */
-	get retainedStart(): number {
-		return this.previousStart ?? this.currentStart;
-	}
+	get bytes(): number { return this.currentStart + this.size; }
+	get retainedStart(): number { return this.previousStart ?? this.currentStart; }
 
 	append(data: Buffer): void {
-		let offset = 0;
-		while (offset < data.length) {
+		for (let offset = 0; offset < data.length; ) {
 			if (this.size >= this.maxBytes) this.rotate();
 			const length = Math.min(this.maxBytes - this.size, data.length - offset);
-			if (this.fd === undefined) {
-				const fd = fs.openSync(this.path, "a", 0o600);
-				try {
-					fs.fchmodSync(fd, 0o600);
-				} catch (error) {
-					fs.closeSync(fd);
-					throw error;
-				}
-				this.fd = fd;
-			}
+			this.fd ??= openPrivateAppend(this.path);
 			fs.writeSync(this.fd, data, offset, length);
 			this.size += length;
 			offset += length;
@@ -71,14 +65,10 @@ export class LogFile {
 		fs.rmSync(`${this.path}.1`, { force: true });
 	}
 
-	/**
-	 * Reads by cursor (complete lines after it, paged by maxBytes) or the tail.
-	 * `ended` means no more output will arrive, so a final unterminated line counts.
-	 */
 	read(query: LogQuery, ended: boolean): LogRead {
 		const filter = query.filter === undefined ? undefined : compilePattern(query.filter, "filter");
 		const maxBytes = query.maxBytes ?? DEFAULT_MAX_BYTES;
-		if (!Number.isInteger(maxBytes) || maxBytes <= 0) throw new Error(`maxBytes must be a positive integer, got ${maxBytes}.`);
+		assertPosInt(maxBytes, "maxBytes");
 		const keep = (lines: string[]) => (filter ? lines.filter((line) => filter.test(line)) : lines);
 		return query.cursor === undefined ? this.readTail(query.tail, maxBytes, keep, ended) : this.readFrom(query.cursor, maxBytes, keep, ended);
 	}
@@ -89,26 +79,22 @@ export class LogFile {
 		const truncated = cursor < this.retainedStart;
 		let start = Math.max(cursor, this.retainedStart);
 		if (truncated && start > 0) {
-			// Rotation can split a line; drop the fragment before the first full line.
 			const head = this.range(start, Math.min(total, start + maxBytes));
-			const newline = head.indexOf(10);
-			if (newline < 0) return { lines: [], nextCursor: start + head.length, truncated, more: start + head.length < total };
-			start += newline + 1;
+			const nl = head.indexOf(10);
+			if (nl < 0) return { lines: [], nextCursor: start + head.length, truncated, more: start + head.length < total };
+			start += nl + 1;
 		}
 		const end = Math.min(total, start + maxBytes);
 		const chunk = this.range(start, end);
 		let take = chunk.lastIndexOf(10) + 1;
-		if (end === total && ended) take = chunk.length;
-		else if (take === 0 && end < total) take = chunk.length; // one line longer than the page
-		const body = chunk.subarray(0, take);
-		const lines = displayLines(body.at(-1) === 10 ? body.subarray(0, -1) : body);
-		const nextCursor = start + take;
-		return { lines: take === 0 ? [] : keep(lines), nextCursor, truncated, more: end < total };
+		if ((end === total && ended) || (take === 0 && end < total)) take = chunk.length;
+		const lines = take === 0 ? [] : keep(displayLines(trimNl(chunk.subarray(0, take))));
+		return { lines, nextCursor: start + take, truncated, more: end < total };
 	}
 
 	private readTail(tail: number | undefined, maxBytes: number, keep: (lines: string[]) => string[], ended: boolean): LogRead {
 		const wanted = Math.min(tail ?? DEFAULT_TAIL, MAX_TAIL);
-		if (!Number.isInteger(wanted) || wanted <= 0) throw new Error(`tail must be a positive integer, got ${tail}.`);
+		assertPosInt(wanted, "tail", tail);
 		const total = this.bytes;
 		let start = total;
 		let raw: Buffer = Buffer.alloc(0);
@@ -117,28 +103,21 @@ export class LogFile {
 			const from = Math.max(this.retainedStart, start - TAIL_BLOCK);
 			raw = Buffer.concat([this.range(from, start), raw]);
 			start = from;
-			const text = raw.at(-1) === 10 ? raw.subarray(0, -1) : raw;
-			lines = displayLines(text);
-			// The first line may be cut by the block boundary unless the scan reached the start.
+			lines = displayLines(trimNl(raw));
 			if (start > this.retainedStart) lines = lines.slice(1);
-			lines = keep(lines);
-			if (lines.length >= wanted) break;
+			if ((lines = keep(lines)).length >= wanted) break;
 		}
 		lines = lines.slice(-wanted);
 		let size = 0;
 		let first = lines.length;
 		while (first > 0 && size + Buffer.byteLength(lines[first - 1]) + 1 <= maxBytes) size += Buffer.byteLength(lines[--first]) + 1;
-		const lastNewline = raw.lastIndexOf(10);
-		const nextCursor = ended ? total : lastNewline < 0 ? start : start + lastNewline + 1;
-		return { lines: lines.slice(first), nextCursor, truncated: false, more: false };
+		const lastNl = raw.lastIndexOf(10);
+		return { lines: lines.slice(first), nextCursor: ended ? total : lastNl < 0 ? start : start + lastNl + 1, truncated: false, more: false };
 	}
 
-	/** Bytes in [from, to) across both generations. */
 	private range(from: number, to: number): Buffer {
 		const parts: Buffer[] = [];
-		if (this.previousStart !== undefined && from < this.currentStart) {
-			parts.push(readSlice(`${this.path}.1`, from - this.previousStart, Math.min(to, this.currentStart) - from));
-		}
+		if (this.previousStart !== undefined && from < this.currentStart) parts.push(readSlice(`${this.path}.1`, from - this.previousStart, Math.min(to, this.currentStart) - from));
 		if (to > this.currentStart) {
 			const begin = Math.max(from, this.currentStart);
 			parts.push(readSlice(this.path, begin - this.currentStart, to - begin));
@@ -155,14 +134,14 @@ export class LogFile {
 	}
 }
 
-function readSlice(path: string, position: number, length: number): Buffer {
+function readSlice(filePath: string, position: number, length: number): Buffer {
 	const buffer = Buffer.alloc(length);
-	const fd = fs.openSync(path, "r");
+	const fd = fs.openSync(filePath, "r");
 	try {
 		const read = fs.readSync(fd, buffer, 0, length, position);
-		if (read !== length) throw new Error(`Short read from ${path}: ${read} of ${length} bytes at ${position}.`);
+		if (read !== length) throw new Error(`Short read from ${filePath}: ${read} of ${length} bytes at ${position}.`);
+		return buffer;
 	} finally {
 		fs.closeSync(fd);
 	}
-	return buffer;
 }

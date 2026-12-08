@@ -1,136 +1,90 @@
-/** Cancelling a wait must handle late child rejections and release the abort listener. */
-
 import { describe, expect, it, vi } from "vitest";
 import { abortable } from "../src/abortable.js";
 
-/**
- * Collect unhandled rejections for the duration of a block.
- *
- * Vitest installs its own handler, so `process.on` alone would not observe them —
- * `removeAllListeners` is used and the originals restored afterwards.
- */
 async function withUnhandledRejectionSpy(fn: () => Promise<void>): Promise<unknown[]> {
-  const seen: unknown[] = [];
-  const prior = process.listeners("unhandledRejection");
-  process.removeAllListeners("unhandledRejection");
-  const capture = (reason: unknown) => { seen.push(reason); };
-  process.on("unhandledRejection", capture);
-  try {
-    await fn();
-    // Unhandled rejections are reported on a later macrotask, not a microtask.
-    await new Promise((r) => setTimeout(r, 20));
-  } finally {
-    process.off("unhandledRejection", capture);
-    for (const l of prior) process.on("unhandledRejection", l as never);
-  }
-  return seen;
+	const seen: unknown[] = [];
+	const prior = process.listeners("unhandledRejection");
+	process.removeAllListeners("unhandledRejection");
+	const capture = (reason: unknown) => {
+		seen.push(reason);
+	};
+	process.on("unhandledRejection", capture);
+	try {
+		await fn();
+		await new Promise((r) => setTimeout(r, 20));
+	} finally {
+		process.off("unhandledRejection", capture);
+		for (const l of prior) process.on("unhandledRejection", l as never);
+	}
+	return seen;
 }
 
 describe("abortable", () => {
-  it("returns the original promise untouched when there is no signal", async () => {
-    const promise = Promise.resolve("value");
-    expect(abortable(promise)).toBe(promise);
-    await expect(promise).resolves.toBe("value");
-  });
+	it("passes through without signal, resolves/rejects normally, and rejects on pre- or mid-wait abort", async () => {
+		const orig = Promise.resolve("value");
+		expect(abortable(orig)).toBe(orig);
+		await expect(orig).resolves.toBe("value");
 
-  it("rejects immediately with the signal's reason when already aborted", async () => {
-    const controller = new AbortController();
-    controller.abort(new Error("gone before we started"));
-    await expect(abortable(new Promise(() => {}), controller.signal))
-      .rejects.toThrow("gone before we started");
-  });
+		const pre = new AbortController();
+		pre.abort(new Error("gone before we started"));
+		await expect(abortable(new Promise(() => {}), pre.signal)).rejects.toThrow("gone before we started");
 
-  it("resolves normally when the signal never fires", async () => {
-    const controller = new AbortController();
-    await expect(abortable(Promise.resolve(42), controller.signal)).resolves.toBe(42);
-  });
+		const live = new AbortController();
+		await expect(abortable(Promise.resolve(42), live.signal)).resolves.toBe(42);
+		await expect(abortable(Promise.reject(new Error("work failed")), live.signal)).rejects.toThrow("work failed");
 
-  it("propagates a rejection from the wrapped promise", async () => {
-    const controller = new AbortController();
-    await expect(abortable(Promise.reject(new Error("work failed")), controller.signal))
-      .rejects.toThrow("work failed");
-  });
+		const pending = abortable(new Promise(() => {}), live.signal);
+		live.abort(new Error("user pressed Esc"));
+		await expect(pending).rejects.toThrow("user pressed Esc");
+	});
 
-  it("rejects with the abort reason when the signal fires mid-wait", async () => {
-    const controller = new AbortController();
-    const pending = abortable(new Promise(() => {}), controller.signal);
-    controller.abort(new Error("user pressed Esc"));
-    await expect(pending).rejects.toThrow("user pressed Esc");
-  });
+	it("absorbs late child rejection/resolution after abort and ignores late aborts after settlement (#159)", async () => {
+		const unhandled = await withUnhandledRejectionSpy(async () => {
+			const c1 = new AbortController();
+			let failChild!: (e: unknown) => void;
+			const p1 = abortable(
+				new Promise((_r, rej) => {
+					failChild = rej;
+				}),
+				c1.signal,
+			);
+			c1.abort(new Error("stopped waiting"));
+			await expect(p1).rejects.toThrow("stopped waiting");
+			failChild(new Error("child died later"));
 
-  it("absorbs a late REJECTION of the wrapped promise after an abort", async () => {
-    // A child can fail after its caller has stopped waiting (#159).
-    const unhandled = await withUnhandledRejectionSpy(async () => {
-      const controller = new AbortController();
-      let failChild: ((e: unknown) => void) | undefined;
-      const childWork = new Promise((_resolve, reject) => { failChild = reject; });
+			const c2 = new AbortController();
+			let finishChild!: (v: string) => void;
+			const childWork = new Promise<string>((res) => {
+				finishChild = res;
+			});
+			const p2 = abortable(childWork, c2.signal);
+			c2.abort(new Error("stopped waiting"));
+			await expect(p2).rejects.toThrow("stopped waiting");
+			finishChild("child finished anyway");
+			await expect(childWork).resolves.toBe("child finished anyway");
 
-      const pending = abortable(childWork, controller.signal);
-      controller.abort(new Error("stopped waiting"));
-      await expect(pending).rejects.toThrow("stopped waiting");
+			const c3 = new AbortController();
+			await expect(abortable(Promise.resolve("done"), c3.signal)).resolves.toBe("done");
+			c3.abort(new Error("much later"));
+			await new Promise((r) => setTimeout(r, 5));
+		});
+		expect(unhandled).toEqual([]);
+	});
 
-      failChild!(new Error("child died later"));
-      await new Promise((r) => setTimeout(r, 5));
-    });
+	it("removes abort listeners on resolve, reject, and repeated waits on a shared signal", async () => {
+		const c1 = new AbortController();
+		const r1 = vi.spyOn(c1.signal, "removeEventListener");
+		await abortable(Promise.resolve("done"), c1.signal);
+		expect(r1).toHaveBeenCalledWith("abort", expect.any(Function));
 
-    expect(unhandled).toEqual([]);
-  });
+		const c2 = new AbortController();
+		const r2 = vi.spyOn(c2.signal, "removeEventListener");
+		await expect(abortable(Promise.reject(new Error("nope")), c2.signal)).rejects.toThrow();
+		expect(r2).toHaveBeenCalledWith("abort", expect.any(Function));
 
-  it("absorbs a late RESOLUTION of the wrapped promise after an abort", async () => {
-    const controller = new AbortController();
-    let finishChild: ((v: string) => void) | undefined;
-    const childWork = new Promise<string>((resolve) => { finishChild = resolve; });
-
-    const pending = abortable(childWork, controller.signal);
-    controller.abort(new Error("stopped waiting"));
-    await expect(pending).rejects.toThrow("stopped waiting");
-
-    finishChild!("child finished anyway");
-    // The child's own result is still available to whoever holds it — abortable
-    // cancelled the wait, not the work.
-    await expect(childWork).resolves.toBe("child finished anyway");
-  });
-
-  it("removes its abort listener once the promise resolves", async () => {
-    const controller = new AbortController();
-    const remove = vi.spyOn(controller.signal, "removeEventListener");
-
-    await abortable(Promise.resolve("done"), controller.signal);
-
-    expect(remove).toHaveBeenCalledWith("abort", expect.any(Function));
-  });
-
-  it("removes its abort listener once the promise rejects", async () => {
-    const controller = new AbortController();
-    const remove = vi.spyOn(controller.signal, "removeEventListener");
-
-    await expect(abortable(Promise.reject(new Error("nope")), controller.signal)).rejects.toThrow();
-
-    expect(remove).toHaveBeenCalledWith("abort", expect.any(Function));
-  });
-
-  it("a late abort after normal settlement is inert", async () => {
-    // A long-lived parent signal is aborted for unrelated reasons after this
-    // wait already finished; nothing should be re-rejected or throw.
-    const unhandled = await withUnhandledRejectionSpy(async () => {
-      const controller = new AbortController();
-      await expect(abortable(Promise.resolve("done"), controller.signal)).resolves.toBe("done");
-      controller.abort(new Error("much later"));
-      await new Promise((r) => setTimeout(r, 5));
-    });
-
-    expect(unhandled).toEqual([]);
-  });
-
-  it("does not leak a listener per wait on a shared parent signal", async () => {
-    // Many children wait on one parent signal over a session's lifetime.
-    const controller = new AbortController();
-    const remove = vi.spyOn(controller.signal, "removeEventListener");
-
-    for (let i = 0; i < 20; i++) {
-      await abortable(Promise.resolve(i), controller.signal);
-    }
-
-    expect(remove).toHaveBeenCalledTimes(20);
-  });
+		const shared = new AbortController();
+		const rShared = vi.spyOn(shared.signal, "removeEventListener");
+		for (let i = 0; i < 20; i++) await abortable(Promise.resolve(i), shared.signal);
+		expect(rShared).toHaveBeenCalledTimes(20);
+	});
 });

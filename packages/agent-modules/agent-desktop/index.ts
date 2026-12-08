@@ -24,6 +24,8 @@ export const HUMAN_TAKEOVER_PAUSED_MESSAGE =
 	"Paused: owner holds live takeover in Workspace; ask them to click Hand Back to Agent when finished";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
+const MIN_TIMEOUT_MS = 1_000;
+const MAX_TIMEOUT_MS = 600_000;
 const EXIT_STDIO_GRACE_MS = 100;
 const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
 const MAX_RESULT_BYTES = 50 * 1024;
@@ -33,29 +35,13 @@ export const INSTALL_HINT =
 	"agent-desktop binary is unavailable. Run npm ci in pi-extensions or set AGENT_DESKTOP_BIN.";
 
 export const PHYSICAL_SUBCOMMANDS: ReadonlySet<string> = new Set([
-	"double-click",
-	"triple-click",
-	"hover",
-	"drag",
-	"mouse-move",
-	"mouse-click",
-	"mouse-down",
-	"mouse-up",
-	"mouse-wheel",
-	"key-down",
-	"key-up",
+	"double-click", "triple-click", "hover", "drag",
+	"mouse-move", "mouse-click", "mouse-down", "mouse-up", "mouse-wheel",
+	"key-down", "key-up",
 ]);
 
 export const META_SUBCOMMANDS: ReadonlySet<string> = new Set([
-	"status",
-	"permissions",
-	"version",
-	"skills",
-	"help",
-	"--help",
-	"-h",
-	"--version",
-	"-V",
+	"status", "permissions", "version", "skills", "help", "--help", "-h", "--version", "-V",
 ]);
 
 export type { ChildSessionHook };
@@ -126,6 +112,11 @@ export interface ResolvedBundledAgentDesktop {
 	macosHelperPath?: string;
 }
 
+export interface DesktopLeaseEntry {
+	active?: boolean;
+	expiresAt?: number | string;
+}
+
 interface AgentDesktopPlatformEntry {
 	target: string;
 	binaryName: string;
@@ -140,68 +131,44 @@ interface AgentDesktopPlatformModule {
 }
 
 const GLOBAL_VALUE_FLAGS = new Set([
-	"--session",
-	"--agent-id",
-	"--trace",
-	"--wait-for",
-	"-w",
-	"--wait-for-gone",
-	"--wait-timeout",
-	"--screenshot",
+	"--session", "--agent-id", "--trace", "--wait-for", "-w", "--wait-for-gone", "--wait-timeout", "--screenshot",
 ]);
-
-const SCREENSHOT_VALUE_FLAGS = new Set([
-	"--app",
-	"--window-id",
-	"--screen",
-	"--format",
-	"--quality",
-]);
-
+const SCREENSHOT_VALUE_FLAGS = new Set(["--app", "--window-id", "--screen", "--format", "--quality"]);
 const HELP_OR_VERSION_SUBCOMMANDS = new Set(["--help", "-h", "--version", "-V"]);
-
-const USAGE_MESSAGE =
-	"Usage: /agent-desktop [status | close | permissions [--guide|--request] | doctor]";
+const IMAGE_MIME_TYPES: Record<string, string> = {
+	".jpg": "image/jpeg",
+	".jpeg": "image/jpeg",
+	".webp": "image/webp",
+	".gif": "image/gif",
+};
+const USAGE_MESSAGE = "Usage: /agent-desktop [status | close | permissions [--guide|--request] | doctor]";
 
 const boundApis = new WeakSet<ExtensionAPI>();
 
 function normalizeOptionalString(value: string | undefined): string | undefined {
 	if (typeof value !== "string") return undefined;
 	const trimmed = value.trim();
-	if (trimmed.length === 0 || trimmed.toLowerCase() === "none") return undefined;
-	return trimmed;
+	return trimmed.length === 0 || trimmed.toLowerCase() === "none" ? undefined : trimmed;
 }
 
 function normalizeOptionalCwd(value: string | undefined): string | undefined {
 	const normalized = normalizeOptionalString(value);
-	if (!normalized) return undefined;
-	const stripped = normalized.replace(/^@/, "").trim();
-	if (stripped.length === 0 || stripped.toLowerCase() === "none") return undefined;
-	return stripped;
+	return normalized ? normalizeOptionalString(normalized.replace(/^@/, "")) : undefined;
 }
 
-function normalizeOptionalStdin(value: string | undefined): string | undefined {
-	if (typeof value !== "string" || value.length === 0) return undefined;
-	return value;
-}
-
-const MIN_TIMEOUT_MS = 1_000;
-const MAX_TIMEOUT_MS = 600_000;
+const normalizeOptionalStdin = (value: string | undefined): string | undefined =>
+	typeof value === "string" && value.length > 0 ? value : undefined;
 
 function clampTimeoutMs(value: number): number | undefined {
 	if (!Number.isFinite(value) || value <= 0) return undefined;
 	return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.trunc(value)));
 }
 
-function normalizeTimeoutMs(value: number | undefined): number {
-	if (typeof value !== "number") return DEFAULT_TIMEOUT_MS;
-	return clampTimeoutMs(value) ?? DEFAULT_TIMEOUT_MS;
-}
+const normalizeTimeoutMs = (value: number | undefined): number =>
+	typeof value === "number" ? (clampTimeoutMs(value) ?? DEFAULT_TIMEOUT_MS) : DEFAULT_TIMEOUT_MS;
 
-function normalizeArgv(argv: readonly unknown[] | undefined): string[] {
-	if (!Array.isArray(argv)) return [];
-	return argv.filter((a): a is string => typeof a === "string" && a.trim().length > 0);
-}
+const normalizeArgv = (argv: readonly unknown[] | undefined): string[] =>
+	Array.isArray(argv) ? argv.filter((a): a is string => typeof a === "string" && a.trim().length > 0) : [];
 
 const getSharedState = (): AgentDesktopSharedState =>
 	getOrCreateProcessSingleton<AgentDesktopSharedState>(AGENT_DESKTOP_SHARED_KEY, () => ({
@@ -221,23 +188,16 @@ export function deriveDesktopSessionId(ctx?: {
 		getSessionFile?: () => string | undefined;
 	};
 }): string {
-	const fromManager = ctx?.sessionManager?.getSessionId?.();
-	const fromCtx = ctx?.sessionId;
 	const sessionFile = ctx?.sessionManager?.getSessionFile?.();
 	const fromFile = sessionFile ? path.basename(sessionFile, path.extname(sessionFile)) : undefined;
-
-	const raw = (fromManager || fromCtx || fromFile || "").trim();
-	if (!raw) return "pi-default";
-
+	const raw = (ctx?.sessionManager?.getSessionId?.() || ctx?.sessionId || fromFile || "").trim();
 	const sanitized = raw
 		.replace(/[^a-zA-Z0-9_-]+/g, "-")
 		.replace(/-+/g, "-")
 		.replace(/^-+|-+$/g, "")
 		.slice(0, 48)
 		.replace(/-+$/g, "");
-
-	if (!sanitized) return "pi-default";
-	return `pi-${sanitized}`;
+	return sanitized ? `pi-${sanitized}` : "pi-default";
 }
 
 export function parseAgentDesktopArgv(argv: readonly string[]): ParsedAgentDesktopArgv {
@@ -253,108 +213,55 @@ export function parseAgentDesktopArgv(argv: readonly string[]): ParsedAgentDeskt
 
 	for (let i = 0; i < argv.length; i++) {
 		const token = argv[i]!;
-		if (typeof token !== "string" || token.trim().length === 0) {
-			continue;
-		}
+		if (typeof token !== "string" || token.trim().length === 0) continue;
 
 		if (!endOfFlags) {
 			if (token === "--") {
 				endOfFlags = true;
 				continue;
 			}
-
 			if (token === "--headed" || token.startsWith("--headed=")) {
 				hasHeadedFlag = true;
 				continue;
 			}
-
 			if (token === "--stdin" || token === "--stdin=true") {
 				hasStdinFlag = true;
 				continue;
 			}
-
-			if (token === "--session") {
-				const next = argv[i + 1];
-				const normalized = normalizeOptionalString(next);
-				if (normalized !== undefined) {
-					explicitSession = normalized;
-				}
+			if (token === "--session" || token.startsWith("--session=")) {
+				const rawVal = token === "--session" ? argv[++i] : token.slice("--session=".length);
+				explicitSession = normalizeOptionalString(rawVal) ?? explicitSession;
+				continue;
+			}
+			if (GLOBAL_VALUE_FLAGS.has(token) || (subcommand === "screenshot" && SCREENSHOT_VALUE_FLAGS.has(token))) {
 				i++;
 				continue;
 			}
-
-			if (token.startsWith("--session=")) {
-				const val = normalizeOptionalString(token.slice("--session=".length));
-				if (val !== undefined) {
-					explicitSession = val;
-				}
-				continue;
-			}
-
-			if (GLOBAL_VALUE_FLAGS.has(token)) {
-				i++;
-				continue;
-			}
-
-			if (subcommand === "screenshot" && SCREENSHOT_VALUE_FLAGS.has(token)) {
-				i++;
-				continue;
-			}
-
 			if (token === "--help" || token === "-h") {
 				isHelp = true;
 				subcommand = token;
-				sessionAction = undefined;
-				sessionTargetId = undefined;
-				screenshotPath = undefined;
+				sessionAction = sessionTargetId = screenshotPath = undefined;
 				continue;
 			}
-
 			if (subcommand === undefined && (token === "--version" || token === "-V")) {
 				subcommand = token;
 				continue;
 			}
-
-			if (token.startsWith("-")) {
-				continue;
-			}
+			if (token.startsWith("-")) continue;
 		}
 
-		if (isHelp) {
-			continue;
-		}
-
+		if (isHelp) continue;
 		if (subcommand === undefined) {
 			subcommand = token;
-			continue;
-		}
-
-		if (subcommand === "session") {
-			if (sessionAction === undefined) {
-				sessionAction = token;
-				continue;
-			}
-			if (sessionAction === "end" && sessionTargetId === undefined) {
-				sessionTargetId = token;
-				continue;
-			}
-			continue;
-		}
-
-		if (subcommand === "screenshot" && screenshotPath === undefined) {
+		} else if (subcommand === "session") {
+			if (sessionAction === undefined) sessionAction = token;
+			else if (sessionAction === "end" && sessionTargetId === undefined) sessionTargetId = token;
+		} else if (subcommand === "screenshot" && screenshotPath === undefined) {
 			screenshotPath = token;
 		}
 	}
 
-	return {
-		explicitSession,
-		hasHeadedFlag,
-		hasStdinFlag,
-		subcommand,
-		sessionAction,
-		sessionTargetId,
-		screenshotPath,
-	};
+	return { explicitSession, hasHeadedFlag, hasStdinFlag, subcommand, sessionAction, sessionTargetId, screenshotPath };
 }
 
 class BoundedOutput {
@@ -371,13 +278,9 @@ class BoundedOutput {
 		this.totalBytes += chunk.length;
 		const remaining = this.maxBytes - this.storedBytes;
 		if (remaining <= 0) return;
-		if (chunk.length <= remaining) {
-			this.chunks.push(chunk);
-			this.storedBytes += chunk.length;
-		} else {
-			this.chunks.push(chunk.subarray(0, remaining));
-			this.storedBytes += remaining;
-		}
+		const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+		this.chunks.push(slice);
+		this.storedBytes += slice.length;
 	}
 
 	get truncated(): boolean {
@@ -409,78 +312,53 @@ function truncateText(
 	return { text, truncated };
 }
 
-function detectImageMimeType(filePath: string): string {
-	const ext = path.extname(filePath).toLowerCase();
-	if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
-	if (ext === ".webp") return "image/webp";
-	if (ext === ".gif") return "image/gif";
-	return "image/png";
-}
+const detectImageMimeType = (filePath: string): string =>
+	IMAGE_MIME_TYPES[path.extname(filePath).toLowerCase()] ?? "image/png";
 
 export function formatDesktopStatus(activeSessions: ReadonlySet<string>): string | undefined {
 	if (activeSessions.size === 0) return undefined;
-	const list = [...activeSessions];
-	if (list.length === 1) return `desktop: ${list[0]}`;
-	return `desktop: ${list[0]} (+${list.length - 1})`;
+	const [first, ...rest] = activeSessions;
+	return rest.length === 0 ? `desktop: ${first}` : `desktop: ${first} (+${rest.length})`;
 }
 
-function inspectJsonEnvelopeFailure(rawStdout: string): {
-	failed: boolean;
-	errorMessage?: string;
-} {
-	const trimmed = rawStdout.trim();
-	if (!trimmed.startsWith("{")) {
-		return { failed: false };
-	}
-	try {
-		const parsed: unknown = JSON.parse(trimmed);
-		if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-			const record = parsed as Record<string, unknown>;
-			if (record.ok === false) {
-				let errorMessage: string | undefined;
-				const errField = record.error;
-				if (typeof errField === "string" && errField.trim().length > 0) {
-					errorMessage = errField.trim();
-				} else if (errField !== null && typeof errField === "object") {
-					const msg = (errField as Record<string, unknown>).message;
-					if (typeof msg === "string" && msg.trim().length > 0) {
-						errorMessage = msg.trim();
-					}
-				}
-				if (!errorMessage && typeof record.message === "string" && record.message.trim().length > 0) {
-					errorMessage = record.message.trim();
-				}
-				return { failed: true, errorMessage };
-			}
-		}
-	} catch {
-		// Ignore non-JSON or truncated stdout; fall back to exit code.
-	}
-	return { failed: false };
-}
-
-function extractStartedSessionId(stdout: string): string | undefined {
-	const trimmed = stdout.trim();
+function parseJsonObject(raw: string): Record<string, unknown> | undefined {
+	const trimmed = raw.trim();
 	if (!trimmed.startsWith("{")) return undefined;
 	try {
 		const parsed: unknown = JSON.parse(trimmed);
-		if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-			const record = parsed as Record<string, unknown>;
-			const data = record.data;
-			if (data !== null && typeof data === "object" && !Array.isArray(data)) {
-				const rawId = (data as Record<string, unknown>).session_id;
-				const sid = normalizeOptionalString(typeof rawId === "string" ? rawId : undefined);
-				if (sid) return sid;
-			}
-			const topId = normalizeOptionalString(
-				typeof record.session_id === "string" ? record.session_id : undefined,
-			);
-			if (topId) return topId;
-		}
+		return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+			? (parsed as Record<string, unknown>)
+			: undefined;
 	} catch {
-		// Ignore non-JSON stdout.
+		return undefined;
 	}
-	return undefined;
+}
+
+function inspectJsonEnvelopeFailure(rawStdout: string): { failed: boolean; errorMessage?: string } {
+	const record = parseJsonObject(rawStdout);
+	if (record?.ok !== false) return { failed: false };
+	const errField = record.error;
+	const candidates = [
+		typeof errField === "string" ? errField : undefined,
+		errField && typeof errField === "object" ? (errField as Record<string, unknown>).message : undefined,
+		record.message,
+	];
+	const errorMessage = candidates.find((c): c is string => typeof c === "string" && c.trim().length > 0)?.trim();
+	return { failed: true, errorMessage };
+}
+
+function extractStartedSessionId(stdout: string): string | undefined {
+	const record = parseJsonObject(stdout);
+	if (!record) return undefined;
+	const data = record.data;
+	const nestedId =
+		data && typeof data === "object" && !Array.isArray(data)
+			? (data as Record<string, unknown>).session_id
+			: undefined;
+	return (
+		normalizeOptionalString(typeof nestedId === "string" ? nestedId : undefined) ??
+		normalizeOptionalString(typeof record.session_id === "string" ? record.session_id : undefined)
+	);
 }
 
 function ensurePosixExecutable(targetPath: string): void {
@@ -510,47 +388,33 @@ export function resolveBundledAgentDesktop(
 	}
 
 	const entry = platformMod.resolve(osPlatform, osArch);
-	if (!entry?.released) {
-		return undefined;
-	}
+	if (!entry?.released) return undefined;
 
 	const binDir = path.join(path.dirname(pkgPath), "bin");
-	const platformKey = `${osPlatform}-${osArch}`;
 	const binaryPath = path.join(binDir, entry.binaryName);
-	if (!existsSync(binaryPath)) {
-		return undefined;
-	}
+	if (!existsSync(binaryPath)) return undefined;
 
-	if (osPlatform !== "win32") {
-		ensurePosixExecutable(binaryPath);
-	}
+	const isPosix = osPlatform !== "win32";
+	if (isPosix) ensurePosixExecutable(binaryPath);
 
 	let macosHelperPath: string | undefined;
 	const [helperName] = platformMod.helperNames(entry);
 	if (helperName) {
 		const installedHelper = path.join(binDir, helperName);
-		const bundledHelper = path.join(binDir, `${helperName}-${platformKey}`);
-
-		if (osPlatform !== "win32") {
-			if (existsSync(installedHelper)) {
-				ensurePosixExecutable(installedHelper);
-			}
-			if (existsSync(bundledHelper)) {
-				ensurePosixExecutable(bundledHelper);
+		const bundledHelper = path.join(binDir, `${helperName}-${osPlatform}-${osArch}`);
+		if (isPosix) {
+			for (const candidate of [installedHelper, bundledHelper]) {
+				if (existsSync(candidate)) ensurePosixExecutable(candidate);
 			}
 		}
-
 		if (!existsSync(installedHelper) && existsSync(bundledHelper)) {
 			try {
 				copyFileSync(bundledHelper, installedHelper);
-				if (osPlatform !== "win32") {
-					chmodSync(installedHelper, 0o755);
-				}
+				if (isPosix) chmodSync(installedHelper, 0o755);
 			} catch {
 				// Ignore on read-only filesystems.
 			}
 		}
-
 		if (osPlatform === "darwin" && helperName === platformMod.MACOS_HELPER_NAME) {
 			macosHelperPath = existsSync(installedHelper)
 				? installedHelper
@@ -560,43 +424,22 @@ export function resolveBundledAgentDesktop(
 		}
 	}
 
-	return {
-		binary: binaryPath,
-		...(macosHelperPath ? { macosHelperPath } : {}),
-	};
+	return { binary: binaryPath, ...(macosHelperPath ? { macosHelperPath } : {}) };
 }
 
 async function checkWorkingDirectoryError(cwd: string): Promise<string | undefined> {
 	try {
-		const st = await stat(cwd);
-		if (!st.isDirectory()) {
-			return `Working directory is not a directory: ${cwd}`;
-		}
-		return undefined;
+		return (await stat(cwd)).isDirectory() ? undefined : `Working directory is not a directory: ${cwd}`;
 	} catch (err) {
 		const code = (err as NodeJS.ErrnoException).code;
-		if (code === "ENOENT") {
-			return `Working directory does not exist: ${cwd}`;
-		}
-		if (code === "ENOTDIR") {
-			return `Working directory is not a directory: ${cwd}`;
-		}
-		const detail = err instanceof Error ? err.message : String(err);
-		return `Working directory is not accessible (${cwd}): ${detail}`;
+		if (code === "ENOENT") return `Working directory does not exist: ${cwd}`;
+		if (code === "ENOTDIR") return `Working directory is not a directory: ${cwd}`;
+		return `Working directory is not accessible (${cwd}): ${err instanceof Error ? err.message : String(err)}`;
 	}
 }
 
-export interface DesktopLeaseEntry {
-	active?: boolean;
-	expiresAt?: number | string;
-}
-
-function resolvePikaNodeHome(env: NodeJS.ProcessEnv = process.env): string | undefined {
-	const fromHost = resolveHostNodeHome();
-	if (fromHost) return fromHost;
-	const fromEnv = env.PIKA_NODE_HOME?.trim();
-	return fromEnv || undefined;
-}
+const resolvePikaNodeHome = (env: NodeJS.ProcessEnv = process.env): string | undefined =>
+	resolveHostNodeHome() || env.PIKA_NODE_HOME?.trim() || undefined;
 
 function parseLeaseExpiryMs(value: unknown): number | undefined {
 	if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -636,26 +479,42 @@ export async function isHumanDesktopLeaseActive(
 
 	const nodeHome = options.nodeHome ?? resolvePikaNodeHome();
 	if (!nodeHome) return false;
-
 	try {
 		const raw = await readFile(path.join(nodeHome, "run", "leases", "desktop.json"), "utf8");
-		const parsed = JSON.parse(raw) as unknown;
-		return isDesktopLeaseValueActive(parsed, nowMs);
+		return isDesktopLeaseValueActive(JSON.parse(raw) as unknown, nowMs);
 	} catch {
 		return false;
 	}
 }
 
-export async function runAgentDesktop(
-	options: RunAgentDesktopOptions,
-): Promise<AgentDesktopRunResult> {
+function makeDesktopRunResult(
+	base: Pick<AgentDesktopRunResult, "binary" | "cwd" | "argv" | "session" | "headed" | "subcommand">,
+	overrides: Partial<AgentDesktopRunResult> & { status: AgentDesktopRunStatus },
+): AgentDesktopRunResult {
+	return {
+		ok: false,
+		exitCode: null,
+		signal: null,
+		stdout: "",
+		stderr: "",
+		stdoutTruncated: false,
+		stderrTruncated: false,
+		binary: base.binary,
+		cwd: base.cwd,
+		argv: base.argv,
+		session: base.session,
+		headed: base.headed,
+		...(base.subcommand !== undefined ? { subcommand: base.subcommand } : {}),
+		...overrides,
+	};
+}
+
+export async function runAgentDesktop(options: RunAgentDesktopOptions): Promise<AgentDesktopRunResult> {
 	const explicitBinary =
-		normalizeOptionalString(options.binary) ??
-		normalizeOptionalString(process.env.AGENT_DESKTOP_BIN);
+		normalizeOptionalString(options.binary) ?? normalizeOptionalString(process.env.AGENT_DESKTOP_BIN);
 	const bundled = explicitBinary === undefined ? resolveBundledAgentDesktop() : undefined;
 	const binary = explicitBinary ?? bundled?.binary ?? "agent-desktop";
-	const normalizedCwd = normalizeOptionalCwd(options.cwd);
-	const cwd = path.resolve(normalizedCwd ?? ".");
+	const cwd = path.resolve(normalizeOptionalCwd(options.cwd) ?? ".");
 	const headed = Boolean(options.headed);
 	const cleanedArgv = normalizeArgv(options.argv);
 	const parsed = cleanedArgv.length > 0 ? parseAgentDesktopArgv(cleanedArgv) : undefined;
@@ -665,39 +524,18 @@ export async function runAgentDesktop(
 		normalizeOptionalString(options.env?.AGENT_DESKTOP_SESSION) ??
 		"pi-default";
 
-	const makeResult = (
-		overrides: Partial<AgentDesktopRunResult> & { status: AgentDesktopRunStatus },
-	): AgentDesktopRunResult => ({
-		ok: false,
-		exitCode: null,
-		signal: null,
-		stdout: "",
-		stderr: "",
-		stdoutTruncated: false,
-		stderrTruncated: false,
-		binary,
-		cwd,
-		argv: cleanedArgv,
-		session,
-		headed,
-		...(parsed ? { subcommand: parsed.subcommand } : {}),
-		...overrides,
-	});
+	const base = { binary, cwd, argv: cleanedArgv, session, headed, subcommand: parsed?.subcommand };
+	const makeResult = (overrides: Partial<AgentDesktopRunResult> & { status: AgentDesktopRunStatus }) =>
+		makeDesktopRunResult(base, overrides);
+	const failWith = (status: AgentDesktopRunStatus, message: string) =>
+		makeResult({ status, stderr: message, message });
 
-	if (!parsed) {
-		const message = "argv must be a non-empty array of non-empty strings.";
-		return makeResult({ status: "error", stderr: message, message });
-	}
-
+	if (!parsed) return failWith("error", "argv must be a non-empty array of non-empty strings.");
 	if (parsed.hasHeadedFlag) {
-		const message =
-			"Pass headed: true instead of --headed in argv so physical cursor/keyboard delivery is explicit.";
-		return makeResult({ status: "error", stderr: message, message });
+		return failWith("error", "Pass headed: true instead of --headed in argv so physical cursor/keyboard delivery is explicit.");
 	}
-
 	if (parsed.subcommand && PHYSICAL_SUBCOMMANDS.has(parsed.subcommand) && !headed) {
-		const message = `"${parsed.subcommand}" moves the real cursor/keyboard; set headed: true when physical input is required.`;
-		return makeResult({ status: "error", stderr: message, message });
+		return failWith("error", `"${parsed.subcommand}" moves the real cursor/keyboard; set headed: true when physical input is required.`);
 	}
 
 	let tempDir: string | undefined;
@@ -707,19 +545,13 @@ export async function runAgentDesktop(
 		const timeoutMs = normalizeTimeoutMs(options.timeoutMs);
 		let reason: "timeout" | "cancelled" | undefined;
 		if (options.signal?.aborted) {
-			return makeResult({
-				status: "cancelled",
-				message: "agent-desktop invocation was cancelled before spawn.",
-			});
+			return makeResult({ status: "cancelled", message: "agent-desktop invocation was cancelled before spawn." });
 		}
 
 		const isHelpOrVersion =
 			parsed.subcommand !== undefined && HELP_OR_VERSION_SUBCOMMANDS.has(parsed.subcommand);
 
-		let finalArgv = [...cleanedArgv];
-		if (headed && !isHelpOrVersion) {
-			finalArgv = ["--headed", ...finalArgv];
-		}
+		let finalArgv = headed && !isHelpOrVersion ? ["--headed", ...cleanedArgv] : [...cleanedArgv];
 		if (parsed.subcommand === "screenshot" && !parsed.screenshotPath) {
 			tempDir = await mkdtemp(path.join(os.tmpdir(), "pi-agent-desktop-shot-"));
 			tempScreenshotPath = path.join(tempDir, "screenshot.png");
@@ -728,16 +560,10 @@ export async function runAgentDesktop(
 
 		const stdoutCapture = new BoundedOutput(MAX_CAPTURE_BYTES);
 		const stderrCapture = new BoundedOutput(MAX_CAPTURE_BYTES);
-
 		const normalizedStdin = normalizeOptionalStdin(options.stdin);
-		const usePipeStdin =
-			normalizedStdin !== undefined || (parsed.hasStdinFlag && !isHelpOrVersion);
+		const usePipeStdin = normalizedStdin !== undefined || (parsed.hasStdinFlag && !isHelpOrVersion);
 
-		const spawnEnv: NodeJS.ProcessEnv = {
-			...process.env,
-			...options.env,
-			AGENT_DESKTOP_SESSION: session,
-		};
+		const spawnEnv: NodeJS.ProcessEnv = { ...process.env, ...options.env, AGENT_DESKTOP_SESSION: session };
 		if (
 			bundled?.macosHelperPath &&
 			!options.env?.AGENT_DESKTOP_MACOS_HELPER_PATH?.trim() &&
@@ -749,27 +575,10 @@ export async function runAgentDesktop(
 		const handleSpawnError = async (err: NodeJS.ErrnoException): Promise<AgentDesktopRunResult> => {
 			if (err.code === "ENOENT" || err.code === "ENOTDIR") {
 				const cwdError = await checkWorkingDirectoryError(cwd);
-				if (cwdError) {
-					return makeResult({
-						status: "error",
-						stderr: cwdError,
-						message: cwdError,
-					});
-				}
-				if (err.code === "ENOENT") {
-					return makeResult({
-						status: "unavailable",
-						stderr: INSTALL_HINT,
-						message: INSTALL_HINT,
-					});
-				}
+				if (cwdError) return failWith("error", cwdError);
+				if (err.code === "ENOENT") return failWith("unavailable", INSTALL_HINT);
 			}
-			const errMsg = `Failed to execute ${binary}: ${err.message}`;
-			return makeResult({
-				status: "error",
-				stderr: errMsg,
-				message: errMsg,
-			});
+			return failWith("error", `Failed to execute ${binary}: ${err.message}`);
 		};
 
 		let child: ReturnType<typeof spawn>;
@@ -789,7 +598,6 @@ export async function runAgentDesktop(
 			child.stdin.on("error", () => {});
 			child.stdin.end(normalizedStdin ?? "", "utf8");
 		}
-
 		child.stdout?.on("data", (chunk: Buffer) => stdoutCapture.push(chunk));
 		child.stderr?.on("data", (chunk: Buffer) => stderrCapture.push(chunk));
 
@@ -801,61 +609,42 @@ export async function runAgentDesktop(
 				spawnError = err;
 				resolve({ code: null, signal: null });
 			});
-			child.on("close", (code, sig) => {
-				resolve({ code, signal: sig });
-			});
-			// `close` waits for stdout and stderr, which a background cursor overlay or helper
-			// that inherited them can hold open long after the CLI child has exited.
+			child.on("close", (code, sig) => resolve({ code, signal: sig }));
+			// `close` waits for stdout and stderr, which a background helper may hold open after exit.
 			child.on("exit", (code, sig) => {
 				childExited = true;
 				graceTimer = setTimeout(() => resolve({ code, signal: sig }), EXIT_STDIO_GRACE_MS);
 			});
 		});
 
-		const terminateChild = () => {
+		const tryKill = (sig: NodeJS.Signals) => {
 			try {
-				child.kill("SIGTERM");
+				child.kill(sig);
 			} catch {
 				// Ignore if already exited.
 			}
-			const killTimer = setTimeout(() => {
-				try {
-					child.kill("SIGKILL");
-				} catch {
-					// Ignore if already exited.
-				}
-			}, 500);
-			killTimer.unref?.();
+		};
+		const triggerTermination = (why: "timeout" | "cancelled") => {
+			if (reason !== undefined || childExited) return;
+			reason = why;
+			tryKill("SIGTERM");
+			setTimeout(() => tryKill("SIGKILL"), 500).unref?.();
 		};
 
-		const onAbort = () => {
-			if (reason === undefined && !childExited) {
-				reason = "cancelled";
-				terminateChild();
-			}
-		};
+		const onAbort = () => triggerTermination("cancelled");
 		options.signal?.addEventListener("abort", onAbort, { once: true });
-
-		const timer = setTimeout(() => {
-			if (reason === undefined && !childExited) {
-				reason = "timeout";
-				terminateChild();
-			}
-		}, timeoutMs);
+		const timer = setTimeout(() => triggerTermination("timeout"), timeoutMs);
 		timer.unref?.();
 
 		const exit = await exited;
 		clearTimeout(timer);
 		clearTimeout(graceTimer);
 		options.signal?.removeEventListener("abort", onAbort);
-		// Stop reading, so pipes a descendant still holds do not keep this process alive.
 		child.stdin?.destroy();
 		child.stdout?.destroy();
 		child.stderr?.destroy();
 
-		if (spawnError) {
-			return await handleSpawnError(spawnError);
-		}
+		if (spawnError) return await handleSpawnError(spawnError);
 
 		const rawStdout = stdoutCapture.text();
 		const stdout = truncateText(rawStdout, MAX_RESULT_BYTES, MAX_RESULT_LINES);
@@ -863,28 +652,17 @@ export async function runAgentDesktop(
 		const stdoutTruncated = stdoutCapture.truncated || stdout.truncated;
 		const stderrTruncated = stderrCapture.truncated || stderr.truncated;
 
-		if (reason === "timeout") {
-			const message = `agent-desktop timed out after ${timeoutMs} ms.`;
+		if (reason) {
+			const message =
+				reason === "timeout"
+					? `agent-desktop timed out after ${timeoutMs} ms.`
+					: "agent-desktop invocation was cancelled.";
 			return makeResult({
-				status: "timeout",
+				status: reason,
 				exitCode: exit.code,
 				signal: exit.signal,
 				stdout: stdout.text,
-				stderr: stderr.text || message,
-				stdoutTruncated,
-				stderrTruncated,
-				message,
-			});
-		}
-
-		if (reason === "cancelled") {
-			const message = "agent-desktop invocation was cancelled.";
-			return makeResult({
-				status: "cancelled",
-				exitCode: exit.code,
-				signal: exit.signal,
-				stdout: stdout.text,
-				stderr: stderr.text,
+				stderr: reason === "timeout" ? stderr.text || message : stderr.text,
 				stdoutTruncated,
 				stderrTruncated,
 				message,
@@ -902,17 +680,14 @@ export async function runAgentDesktop(
 			} else if (parsed.screenshotPath) {
 				const stripped = parsed.screenshotPath.replace(/^@/, "");
 				candidatePaths.push(path.resolve(cwd, stripped));
-				if (stripped !== parsed.screenshotPath) {
-					candidatePaths.push(path.resolve(cwd, parsed.screenshotPath));
-				}
+				if (stripped !== parsed.screenshotPath) candidatePaths.push(path.resolve(cwd, parsed.screenshotPath));
 			}
 			for (const targetShotPath of candidatePaths) {
 				try {
 					const st = await stat(targetShotPath);
 					if (st.isFile() && st.size > 0) {
-						const bytes = await readFile(targetShotPath);
 						image = {
-							data: bytes.toString("base64"),
+							data: (await readFile(targetShotPath)).toString("base64"),
 							mimeType: detectImageMimeType(targetShotPath),
 							path: targetShotPath,
 						};
@@ -924,20 +699,19 @@ export async function runAgentDesktop(
 			}
 		}
 
-		let status: AgentDesktopRunStatus;
-		let message: string | undefined;
-		if (ok) {
-			status = stdoutTruncated || stderrTruncated ? "truncated" : "success";
-			if (status === "truncated") {
-				message = `Output exceeded ${MAX_RESULT_LINES} lines or ${Math.round(MAX_RESULT_BYTES / 1024)} KiB and was truncated.`;
-			}
-		} else {
-			status = "error";
-			const fallbackExitMsg = exit.signal
-				? `agent-desktop terminated by signal ${exit.signal}.`
-				: `agent-desktop exited with code ${exit.code ?? "null"}.`;
-			message = envelope.errorMessage ?? fallbackExitMsg;
-		}
+		const status: AgentDesktopRunStatus = ok
+			? stdoutTruncated || stderrTruncated
+				? "truncated"
+				: "success"
+			: "error";
+		const message = ok
+			? status === "truncated"
+				? `Output exceeded ${MAX_RESULT_LINES} lines or ${Math.round(MAX_RESULT_BYTES / 1024)} KiB and was truncated.`
+				: undefined
+			: (envelope.errorMessage ??
+				(exit.signal
+					? `agent-desktop terminated by signal ${exit.signal}.`
+					: `agent-desktop exited with code ${exit.code ?? "null"}.`));
 
 		return makeResult({
 			ok,
@@ -952,42 +726,29 @@ export async function runAgentDesktop(
 			...(image ? { image } : {}),
 		});
 	} finally {
-		if (tempDir) {
-			await rm(tempDir, { recursive: true, force: true }).catch(() => {});
-		}
+		if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
 	}
 }
 
 function renderAgentDesktopResult(result: AgentDesktopRunResult): string {
-	if (result.status === "unavailable") {
-		return result.message ?? INSTALL_HINT;
-	}
+	if (result.status === "unavailable") return result.message ?? INSTALL_HINT;
 
 	const parts: string[] = [];
-	if (result.stdout.trim()) {
-		parts.push(result.stdout.trimEnd());
-	}
-	if (result.stderr.trim()) {
-		parts.push(result.stderr.trimEnd());
-	}
+	if (result.stdout.trim()) parts.push(result.stdout.trimEnd());
+	if (result.stderr.trim()) parts.push(result.stderr.trimEnd());
 	if (result.stdoutTruncated || result.stderrTruncated) {
-		parts.push(
-			`[Output truncated to ${MAX_RESULT_LINES} lines / ${Math.round(MAX_RESULT_BYTES / 1024)} KiB]`,
-		);
+		parts.push(`[Output truncated to ${MAX_RESULT_LINES} lines / ${Math.round(MAX_RESULT_BYTES / 1024)} KiB]`);
 	}
 	if (!result.ok && result.message && !parts.some((p) => p.includes(result.message!))) {
 		parts.push(result.message);
 	}
 	if (parts.length === 0) {
-		if (result.image) {
-			parts.push(`Captured screenshot (${result.image.mimeType}) in session ${result.session}.`);
-		} else {
-			parts.push(
-				`agent-desktop ${result.argv.join(" ")} completed (session: ${result.session}, exit: ${result.exitCode ?? 0}).`,
-			);
-		}
+		parts.push(
+			result.image
+				? `Captured screenshot (${result.image.mimeType}) in session ${result.session}.`
+				: `agent-desktop ${result.argv.join(" ")} completed (session: ${result.session}, exit: ${result.exitCode ?? 0}).`,
+		);
 	}
-
 	return truncateText(parts.join("\n\n"), MAX_RESULT_BYTES, MAX_RESULT_LINES).text;
 }
 
@@ -1013,8 +774,7 @@ const AgentDesktopToolParameters = Type.Object({
 	session: Type.Optional(
 		Type.String({
 			maxLength: 64,
-			description:
-				"Optional desktop session ID override; defaults to an isolated session per Pi session.",
+			description: "Optional desktop session ID override; defaults to an isolated session per Pi session.",
 		}),
 	),
 	cwd: Type.Optional(
@@ -1034,39 +794,20 @@ const AgentDesktopToolParameters = Type.Object({
 type AgentDesktopToolInput = Static<typeof AgentDesktopToolParameters>;
 
 function prepareAgentDesktopToolArguments(raw: unknown): AgentDesktopToolInput {
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-		return raw as AgentDesktopToolInput;
-	}
-	const input = raw as Record<string, unknown>;
-	const next: Record<string, unknown> = { ...input };
-
-	if (typeof next.session === "string") {
-		const norm = normalizeOptionalString(next.session);
-		if (norm === undefined) delete next.session;
-		else next.session = norm;
-	}
-	if (typeof next.cwd === "string") {
-		const norm = normalizeOptionalCwd(next.cwd);
-		if (norm === undefined) delete next.cwd;
-		else next.cwd = norm;
-	}
-	if (typeof next.stdin === "string") {
-		const norm = normalizeOptionalStdin(next.stdin);
-		if (norm === undefined) delete next.stdin;
-		else next.stdin = norm;
-	}
-	if (typeof next.timeoutMs === "number") {
-		const clamped = clampTimeoutMs(next.timeoutMs);
-		if (clamped === undefined) delete next.timeoutMs;
-		else next.timeoutMs = clamped;
-	}
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw as AgentDesktopToolInput;
+	const next: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+	const normalizeField = <T>(key: string, value: T | undefined) => {
+		if (value === undefined) delete next[key];
+		else next[key] = value;
+	};
+	if (typeof next.session === "string") normalizeField("session", normalizeOptionalString(next.session));
+	if (typeof next.cwd === "string") normalizeField("cwd", normalizeOptionalCwd(next.cwd));
+	if (typeof next.stdin === "string") normalizeField("stdin", normalizeOptionalStdin(next.stdin));
+	if (typeof next.timeoutMs === "number") normalizeField("timeoutMs", clampTimeoutMs(next.timeoutMs));
 	if (Array.isArray(next.argv)) {
 		const filtered = normalizeArgv(next.argv);
-		if (filtered.length > 0) {
-			next.argv = filtered;
-		}
+		if (filtered.length > 0) next.argv = filtered;
 	}
-
 	return next as AgentDesktopToolInput;
 }
 
@@ -1098,18 +839,14 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 
 	function getActiveSet(piKey: string): Set<string> {
 		let set = activeByPiKey.get(piKey);
-		if (!set) {
-			set = new Set<string>();
-			activeByPiKey.set(piKey, set);
-		}
+		if (!set) activeByPiKey.set(piKey, (set = new Set<string>()));
 		return set;
 	}
 
 	function setUiStatus(ctx: ExtensionContext | undefined, piKey: string): void {
 		const activeSet = activeByPiKey.get(piKey);
-		const text = activeSet ? formatDesktopStatus(activeSet) : undefined;
 		try {
-			(ctx ?? lastCtx)?.ui?.setStatus?.(AGENT_DESKTOP_STATUS_KEY, text);
+			(ctx ?? lastCtx)?.ui?.setStatus?.(AGENT_DESKTOP_STATUS_KEY, activeSet ? formatDesktopStatus(activeSet) : undefined);
 		} catch {
 			// Ignore UI errors in non-UI contexts.
 		}
@@ -1123,20 +860,12 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 		const piKey = targetCtx ? deriveDesktopSessionId(targetCtx) : (lastPiKey ?? "pi-default");
 		const sessionsToClose = new Set<string>(explicitTargets ?? []);
 
-		const currentSet = activeByPiKey.get(piKey);
-		if (currentSet) {
-			for (const s of currentSet) sessionsToClose.add(s);
-			currentSet.clear();
-			activeByPiKey.delete(piKey);
-		}
-
-		if (lastPiKey && lastPiKey !== piKey) {
-			const prevSet = activeByPiKey.get(lastPiKey);
-			if (prevSet) {
-				for (const s of prevSet) sessionsToClose.add(s);
-				prevSet.clear();
-				activeByPiKey.delete(lastPiKey);
-			}
+		for (const key of new Set([piKey, ...(lastPiKey ? [lastPiKey] : [])])) {
+			const set = activeByPiKey.get(key);
+			if (!set) continue;
+			for (const s of set) sessionsToClose.add(s);
+			set.clear();
+			activeByPiKey.delete(key);
 		}
 
 		try {
@@ -1183,9 +912,7 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", async (_event, ctx) => {
 		await closeTrackedDesktopSessions(ctx);
 		state.openInstances.delete(instanceToken);
-		if (state.openInstances.size === 0) {
-			ensureChildSessionHook(false);
-		}
+		if (state.openInstances.size === 0) ensureChildSessionHook(false);
 	});
 
 	pi.registerTool({
@@ -1204,43 +931,33 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 
 			const cleanedArgv = normalizeArgv(params.argv);
 			const parsed = parseAgentDesktopArgv(cleanedArgv);
-			const targetSession =
-				parsed.explicitSession ?? normalizeOptionalString(params.session) ?? piKey;
+			const targetSession = parsed.explicitSession ?? normalizeOptionalString(params.session) ?? piKey;
 
 			// RFC-005 full-surface Human Input Lease check (both headed: true AND headed: false, observation AND mutation).
 			if (await isHumanDesktopLeaseActive()) {
 				return {
 					content: [{ type: "text", text: HUMAN_TAKEOVER_PAUSED_MESSAGE }],
-					details: {
-						ok: false,
-						status: "paused" as const,
-						exitCode: null,
-						signal: null,
-						stdout: "",
-						stderr: "",
-						stdoutTruncated: false,
-						stderrTruncated: false,
-						binary: "agent-desktop",
-						cwd: ctx.cwd,
-						argv: cleanedArgv,
-						session: targetSession,
-						headed: Boolean(params.headed),
-						subcommand: parsed.subcommand,
-						message: HUMAN_TAKEOVER_PAUSED_MESSAGE,
-					},
+					details: makeDesktopRunResult(
+						{
+							binary: "agent-desktop",
+							cwd: ctx.cwd,
+							argv: cleanedArgv,
+							session: targetSession,
+							headed: Boolean(params.headed),
+							subcommand: parsed.subcommand,
+						},
+						{ status: "paused", message: HUMAN_TAKEOVER_PAUSED_MESSAGE },
+					),
 				};
 			}
 
 			const normalizedCwd = normalizeOptionalCwd(params.cwd);
-			const targetCwd = normalizedCwd ? path.resolve(ctx.cwd, normalizedCwd) : ctx.cwd;
-			const normalizedStdin = normalizeOptionalStdin(params.stdin);
-
 			const result = await runAgentDesktop({
 				argv: cleanedArgv,
 				headed: params.headed,
-				stdin: normalizedStdin,
+				stdin: normalizeOptionalStdin(params.stdin),
 				session: targetSession,
-				cwd: targetCwd,
+				cwd: normalizedCwd ? path.resolve(ctx.cwd, normalizedCwd) : ctx.cwd,
 				timeoutMs: params.timeoutMs,
 				signal,
 			});
@@ -1249,41 +966,26 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 				if (parsed.sessionAction === "end") {
 					const activeSet = activeByPiKey.get(piKey);
 					if (activeSet) {
-						const endedId = normalizeOptionalString(parsed.sessionTargetId) ?? result.session;
-						activeSet.delete(endedId);
+						activeSet.delete(normalizeOptionalString(parsed.sessionTargetId) ?? result.session);
 						if (activeSet.size === 0) activeByPiKey.delete(piKey);
 					}
 					setUiStatus(ctx, piKey);
 				} else if (parsed.sessionAction === "start" && result.ok) {
-					const activeSet = getActiveSet(piKey);
-					const startedId = extractStartedSessionId(result.stdout) ?? result.session;
-					activeSet.add(startedId);
+					getActiveSet(piKey).add(extractStartedSessionId(result.stdout) ?? result.session);
 					setUiStatus(ctx, piKey);
 				}
 			} else if (result.ok && parsed.subcommand && !META_SUBCOMMANDS.has(parsed.subcommand)) {
-				const activeSet = getActiveSet(piKey);
-				activeSet.add(result.session);
+				getActiveSet(piKey).add(result.session);
 				setUiStatus(ctx, piKey);
 			}
 
-			const text = renderAgentDesktopResult(result);
 			const content: Array<
-				| { type: "text"; text: string }
-				| { type: "image"; data: string; mimeType: string }
-			> = [{ type: "text", text }];
-
+				{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
+			> = [{ type: "text", text: renderAgentDesktopResult(result) }];
 			if (result.image) {
-				content.push({
-					type: "image",
-					data: result.image.data,
-					mimeType: result.image.mimeType,
-				});
+				content.push({ type: "image", data: result.image.data, mimeType: result.image.mimeType });
 			}
-
-			return {
-				content,
-				details: result,
-			};
+			return { content, details: result };
 		},
 	});
 
@@ -1292,12 +994,7 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 		piKey: string,
 		argv: readonly [string, ...string[]],
 	): Promise<void> {
-		const result = await runAgentDesktop({
-			argv,
-			session: piKey,
-			cwd: ctx.cwd,
-			timeoutMs: 30_000,
-		});
+		const result = await runAgentDesktop({ argv, session: piKey, cwd: ctx.cwd, timeoutMs: 30_000 });
 		if (result.status === "unavailable") {
 			ctx.ui.notify(result.message ?? INSTALL_HINT, "warning");
 			return;
@@ -1327,14 +1024,14 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 
 			if (!trimmed || (subcommand === "status" && tokens.length === 1)) {
 				const active = [...(activeByPiKey.get(piKey) ?? [])];
-				const statusMsg =
+				ctx.ui.notify(
 					active.length === 0
 						? `Agent Desktop: idle (default session: ${piKey}, active sessions: none)`
-						: `Agent Desktop: active (${active.join(", ")}; default session: ${piKey})`;
-				ctx.ui.notify(statusMsg, "info");
+						: `Agent Desktop: active (${active.join(", ")}; default session: ${piKey})`,
+					"info",
+				);
 				return;
 			}
-
 			if (subcommand === "close" && tokens.length === 1) {
 				const active = [...(activeByPiKey.get(piKey) ?? [])];
 				const targets = active.length > 0 ? active : [piKey];
@@ -1342,25 +1039,17 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 				ctx.ui.notify(`Closed agent-desktop session(s): ${targets.join(", ")}`, "info");
 				return;
 			}
-
 			if (subcommand === "doctor" && tokens.length === 1) {
 				await runDiagnosticCommand(ctx, piKey, ["status"]);
 				return;
 			}
-
 			if (subcommand === "permissions") {
 				const extra = tokens.slice(1);
-				if (
-					extra.length > 1 ||
-					(extra.length === 1 && extra[0] !== "--guide" && extra[0] !== "--request")
-				) {
-					ctx.ui.notify(USAGE_MESSAGE, "warning");
+				if (extra.length <= 1 && (extra.length === 0 || extra[0] === "--guide" || extra[0] === "--request")) {
+					await runDiagnosticCommand(ctx, piKey, ["permissions", ...extra]);
 					return;
 				}
-				await runDiagnosticCommand(ctx, piKey, ["permissions", ...extra]);
-				return;
 			}
-
 			ctx.ui.notify(USAGE_MESSAGE, "warning");
 		},
 	});

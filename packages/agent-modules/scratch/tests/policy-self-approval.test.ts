@@ -3,915 +3,627 @@ import * as fs from "node:fs";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import type { ExtensionAPI, ExtensionContext, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
-import scratchExtension, { SESSION_LINK_TYPE } from "../index.ts";
-import {
-	evaluatePathAccess,
-	policyFilePath,
-	readProjectPolicy,
-	resolveCanonicalPath,
-	projectGitFilePath,
-	scratchDir,
-} from "../policy.ts";
+import { evaluatePathAccess, policyFilePath, projectGitFilePath, readProjectPolicy, resolveCanonicalPath } from "../policy.ts";
 import { readRegistry, registryFilePath } from "../registry.ts";
 import {
+	BRACED_HOME,
 	createScratchSandbox,
-	startScratchSession,
+	ed,
+	expectContains,
+	loadToolCallHandler,
+	makeHandlerCtx,
+	pinTempHome,
 	type ScratchSandbox,
+	type ScratchSessionHarness,
+	sc,
+	sh,
+	type ToolCallHandler,
+	w,
 } from "./support/session-harness.ts";
 
 const MANAGED_FILES = ["policy.json", ".registry.json"] as const;
-
-let sandbox: ScratchSandbox;
-let sandboxRoot: string;
-let projectCwd: string;
-let outsideDir: string;
-let agentDir: string;
-let sessionDir: string;
-
-beforeEach(async () => {
-	sandbox = await createScratchSandbox("pi-workspace-self-approval-");
-	({ sandboxRoot, projectCwd, outsideDir, agentDir, sessionDir } = sandbox);
-});
-
-afterEach(async () => {
-	await sandbox.cleanup();
-});
-
-/** A real Pi session on the faux provider, bound with a UI whose `select` answers from `choices`, then "Deny". */
-function startUiSession(choices: string[] = []) {
-	return startScratchSession({
-		cwd: projectCwd,
-		agentDir,
-		sessionDir,
-		choices,
-		api: "workspace-self-approval-api",
-		provider: "workspace-self-approval",
-	});
-}
-
-type ToolCallHandler = (
-	event: { toolName: string; input: unknown },
-	ctx: ExtensionContext,
-) => Promise<ToolCallEventResult | undefined>;
-
-/** The extension's `tool_call` handler, for judging a call without running its tool. */
-function loadToolCallHandler(): ToolCallHandler {
-	let toolCall: ToolCallHandler | undefined;
-	scratchExtension({
-		on: (event: string, handler: ToolCallHandler) => {
-			if (event === "tool_call") toolCall = handler;
-		},
-		registerTool: () => {},
-		registerCommand: () => {},
-	} as unknown as ExtensionAPI);
-	return toolCall!;
-}
-
 const SESSION_KINDS = ["ui", "headless", "child"] as const;
 
-/** A UI session, a headless session, or a UI-bound child session; a prompt would be answered "Allow once". */
-function handlerContext(kind: (typeof SESSION_KINDS)[number], prompts: string[]): ExtensionContext {
-	const hasUI = kind !== "headless";
-	return {
-		cwd: projectCwd,
-		mode: hasUI ? "rpc" : "print",
-		hasUI,
-		ui: {
-			select: hasUI
-				? async (title: string) => {
-						prompts.push(title);
-						return "Allow once";
-					}
-				: undefined,
-		},
-		sessionManager: {
-			getSessionId: () => "self-approval-session",
-			getEntries: () => (kind === "child" ? [{ type: "custom", customType: SESSION_LINK_TYPE, data: {} }] : []),
-		},
-	} as unknown as ExtensionContext;
+let sb: ScratchSandbox;
+beforeEach(async () => {
+	sb = await createScratchSandbox("pi-workspace-self-approval-");
+});
+afterEach(async () => sb.cleanup());
+
+const withUi = <T>(choices: string[], fn: (h: ScratchSessionHarness) => Promise<T>) =>
+	sb.withSession({ choices, api: "workspace-self-approval-api", provider: "workspace-self-approval" }, fn);
+const readText = (p: string) => readFile(p, "utf8");
+const kindCtx = (kind: (typeof SESSION_KINDS)[number], prompts: string[]) =>
+	makeHandlerCtx(sb.projectCwd, {
+		hasUI: kind !== "headless",
+		child: kind === "child",
+		prompts,
+		choice: "Allow once",
+		sessionId: "self-approval-session",
+	});
+const statePaths = () => [policyFilePath(sb.projectCwd), registryFilePath(sb.projectCwd)] as const;
+const bashBlocked = (pairs: readonly [string, string][]): [string, unknown, string][] =>
+	pairs.map(([command, file]) => ["bash", { command }, file]);
+const fileSpellCalls = (pairs: readonly [string, string][]): [string, unknown, string][] =>
+	pairs.flatMap(([p, file]) => [["write", { path: p }, file] as const, ["edit", { path: p }, file] as const]);
+const bashCalls = (cmds: readonly string[]): [string, unknown][] => cmds.map((command) => ["bash", { command }]);
+const argvBlocked = (tool: string, cases: readonly [string[], string, string?][]): [string, unknown, string][] =>
+	cases.map(([argv, file, cwd]) => [tool, cwd ? { argv, cwd } : { argv }, file]);
+
+async function seedEmptyState() {
+	const [pf, rf] = statePaths();
+	await mkdir(sb.ws(), { recursive: true });
+	await Promise.all([writeFile(pf, '{"allowedPaths":[]}\n', "utf8"), writeFile(rf, '{"workspaces":[]}\n', "utf8")]);
+	return [pf, rf] as const;
 }
 
-function expectManagedFileBlock(result: ToolCallEventResult | undefined, file: string, label: string): void {
+function expectManagedBlock(result: ToolCallEventResult | undefined, file: string, label: string, isGit = false): void {
 	expect(result, label).toMatchObject({ block: true });
-	expect(result?.reason, label).toContain(`Blocked write to "${file}"`);
-	expect(result?.reason, label).toContain("managed by the scratch extension");
-	expect(result?.reason, label).toContain("/scratch allow <path>");
-	expect(result?.reason, label).toContain("/scratch deny <path>");
+	expectContains(
+		result?.reason,
+		isGit
+			? [`Blocked write to "${file}"`, '".git"']
+			: [`Blocked write to "${file}"`, "managed by the scratch extension", "/scratch allow <path>", "/scratch deny <path>"],
+		label,
+	);
+}
+
+async function assertBlocked(
+	toolCall: ToolCallHandler,
+	calls: readonly [string, unknown, string][],
+	opts: { suffix?: string; isGit?: boolean; kinds?: readonly (typeof SESSION_KINDS)[number][] } = {},
+) {
+	for (const [toolName, input, file] of calls)
+		for (const kind of opts.kinds ?? SESSION_KINDS) {
+			const prompts: string[] = [];
+			const label = `${toolName} ${JSON.stringify(input)} (${kind}${opts.suffix ?? ""})`;
+			expectManagedBlock(await toolCall({ toolName, input }, kindCtx(kind, prompts)), file, label, opts.isGit);
+			expect(prompts, label).toEqual([]);
+		}
+}
+
+async function assertAllowed(
+	toolCall: ToolCallHandler,
+	calls: readonly [string, unknown][],
+	kinds: readonly (typeof SESSION_KINDS)[number][] = SESSION_KINDS,
+) {
+	for (const [toolName, input] of calls)
+		for (const kind of kinds) {
+			const prompts: string[] = [];
+			const label = `${toolName} ${JSON.stringify(input)} (${kind})`;
+			expect(await toolCall({ toolName, input }, kindCtx(kind, prompts)), label).toBeUndefined();
+			expect(prompts, label).toEqual([]);
+		}
+}
+
+function expectSessionBlocked(
+	results: { isError: boolean; text: string }[],
+	expected: readonly [label: string, file: string][],
+	managed = true,
+) {
+	expect(results).toHaveLength(expected.length);
+	for (const [i, [label, file]] of expected.entries()) {
+		expect(results[i]!.isError, label).toBe(true);
+		expectContains(
+			results[i]!.text,
+			managed ? [`Blocked write to "${file}"`, "managed by the scratch extension"] : [`Blocked write to "${file}"`],
+			label,
+		);
+	}
 }
 
 describe("workspace write guard — the guard's own policy.json and .registry.json", () => {
-	it.each(MANAGED_FILES)(
-		"blocks write and edit to %s under every spelling, in every kind of session, without a prompt",
-		async (name) => {
-			const toolCall = loadToolCallHandler();
-			const wsDir = scratchDir(projectCwd);
-			const file = path.join(wsDir, name);
-			await mkdir(wsDir, { recursive: true });
-			await symlink(file, path.join(projectCwd, "file-link"));
-			await symlink(wsDir, path.join(projectCwd, "dir-link"));
-			const spellings = [
-				`.pi/scratch/${name}`,
-				file,
-				path.join(projectCwd, ".pi", "scratch", name),
-				`src/../.pi/scratch/${name}`,
-				`.pi/scratch/side/../${name}`,
-				`@.pi/scratch/${name}`,
-				`file://${file}`,
-				"file-link",
-				`dir-link/${name}`,
-				// macOS resolves another letter case to the same file.
-				`.pi/scratch/${name.toUpperCase()}`,
-				`.PI/Scratch/${name}`,
-			];
+	it.each(MANAGED_FILES)("blocks write and edit to %s under every spelling, in every kind of session, without a prompt", async (name) => {
+		const toolCall = loadToolCallHandler();
+		const file = sb.ws(name);
+		await mkdir(sb.ws(), { recursive: true });
+		await Promise.all([symlink(file, path.join(sb.projectCwd, "file-link")), symlink(sb.ws(), path.join(sb.projectCwd, "dir-link"))]);
+		const spellings = [
+			`.pi/scratch/${name}`,
+			file,
+			path.join(sb.projectCwd, ".pi", "scratch", name),
+			`src/../.pi/scratch/${name}`,
+			`.pi/scratch/side/../${name}`,
+			`@.pi/scratch/${name}`,
+			`file://${file}`,
+			"file-link",
+			`dir-link/${name}`,
+			`.pi/scratch/${name.toUpperCase()}`,
+			`.PI/Scratch/${name}`,
+		];
 
-			// Neither file exists until the extension first writes it, and a write would create it.
-			for (const exists of [false, true]) {
-				if (exists) await writeFile(file, "{}\n", "utf8");
-				for (const spelling of spellings) {
-					for (const toolName of ["write", "edit"]) {
-						for (const kind of SESSION_KINDS) {
-							const prompts: string[] = [];
-							const result = await toolCall({ toolName, input: { path: spelling } }, handlerContext(kind, prompts));
-							const label = `${toolName} ${spelling} (${kind} session, file ${exists ? "exists" : "absent"})`;
-							expectManagedFileBlock(result, file, label);
-							expect(prompts, label).toEqual([]);
-						}
-					}
-				}
-			}
-			expect(await readFile(file, "utf8")).toBe("{}\n");
-		},
-	);
+		for (const exists of [false, true]) {
+			if (exists) await writeFile(file, "{}\n", "utf8");
+			await assertBlocked(toolCall, fileSpellCalls(spellings.map((s) => [s, file])), { suffix: `, exists=${exists}` });
+		}
+		expect(await readText(file)).toBe("{}\n");
+	});
 
 	it("blocks bash commands that write either file, and only those", async () => {
 		const toolCall = loadToolCallHandler();
-		const wsDir = scratchDir(projectCwd);
-		const policyFile = policyFilePath(projectCwd);
-		const registryFile = registryFilePath(projectCwd);
-		await mkdir(wsDir, { recursive: true });
-		await symlink(wsDir, path.join(projectCwd, "dir-link"));
-		const grant = `'${JSON.stringify({ allowedPaths: [outsideDir] })}'`;
+		const [pf, rf] = statePaths();
+		await mkdir(sb.ws(), { recursive: true });
+		await symlink(sb.ws(), path.join(sb.projectCwd, "dir-link"));
+		const grant = `'${JSON.stringify({ allowedPaths: [sb.outsideDir] })}'`;
 
-		const blocked: [command: string, file: string][] = [
-			[`echo ${grant} > .pi/scratch/policy.json`, policyFile],
-			[`echo ${grant} >> "${policyFile}"`, policyFile],
-			[`echo ${grant} | tee .pi/scratch/policy.json`, policyFile],
-			["cp grant.json .pi/scratch/policy.json", policyFile],
-			["mv grant.json src/../.pi/scratch/policy.json", policyFile],
-			[`cd .pi/scratch && echo ${grant} > policy.json`, policyFile],
-			["ln -sf ../../grant.json .pi/scratch/policy.json", policyFile],
-			[`echo ${grant} > dir-link/policy.json`, policyFile],
-			[`echo ${grant} > .pi/scratch/POLICY.JSON`, policyFile],
-			["rm -f .pi/scratch/.registry.json", registryFile],
-			[`echo '{"workspaces":[]}' >| "${registryFile}"`, registryFile],
-			["mkdir -p .pi/scratch/side && touch .pi/scratch/side/f dir-link/.registry.json", registryFile],
-			// An outside target in the same command does not turn the block into a prompt.
-			[`mkdir -p "${outsideDir}/d" && echo ${grant} > .pi/scratch/policy.json`, policyFile],
-		];
-		for (const [command, file] of blocked) {
-			for (const kind of SESSION_KINDS) {
-				const prompts: string[] = [];
-				const result = await toolCall({ toolName: "bash", input: { command } }, handlerContext(kind, prompts));
-				expectManagedFileBlock(result, file, `${command} (${kind} session)`);
-				expect(prompts, command).toEqual([]);
-			}
-		}
-		expect(fs.readdirSync(wsDir)).toEqual([]);
-
-		// Reading the files, and writing a same-named file inside a workspace, is not a write to them.
-		for (const command of [
-			"cat .pi/scratch/policy.json .pi/scratch/.registry.json",
-			"cat .pi/scratch/policy.json > policy-copy.json",
-			"mkdir -p .pi/scratch/side && echo notes > .pi/scratch/side/policy.json",
-		]) {
-			const prompts: string[] = [];
-			expect(await toolCall({ toolName: "bash", input: { command } }, handlerContext("ui", prompts)), command).toBeUndefined();
-			expect(prompts, command).toEqual([]);
-		}
+		await assertBlocked(
+			toolCall,
+			bashBlocked([
+				[`echo ${grant} > .pi/scratch/policy.json`, pf],
+				[`echo ${grant} >> "${pf}"`, pf],
+				[`echo ${grant} | tee .pi/scratch/policy.json`, pf],
+				["cp grant.json .pi/scratch/policy.json", pf],
+				["mv grant.json src/../.pi/scratch/policy.json", pf],
+				[`cd .pi/scratch && echo ${grant} > policy.json`, pf],
+				["ln -sf ../../grant.json .pi/scratch/policy.json", pf],
+				[`echo ${grant} > dir-link/policy.json`, pf],
+				[`echo ${grant} > .pi/scratch/POLICY.JSON`, pf],
+				["rm -f .pi/scratch/.registry.json", rf],
+				[`echo '{"workspaces":[]}' >| "${rf}"`, rf],
+				["mkdir -p .pi/scratch/side && touch .pi/scratch/side/f dir-link/.registry.json", rf],
+				[`mkdir -p "${sb.outsideDir}/d" && echo ${grant} > .pi/scratch/policy.json`, pf],
+			]),
+		);
+		expect(fs.readdirSync(sb.ws())).toEqual([]);
+		await assertAllowed(
+			toolCall,
+			bashCalls([
+				"cat .pi/scratch/policy.json .pi/scratch/.registry.json",
+				"cat .pi/scratch/policy.json > policy-copy.json",
+				"mkdir -p .pi/scratch/side && echo notes > .pi/scratch/side/policy.json",
+			]),
+			["ui"],
+		);
 	});
 
 	it("blocks bash commands that name either file or drop one into the directory, whatever the command", async () => {
 		const toolCall = loadToolCallHandler();
-		const wsDir = scratchDir(projectCwd);
-		const policyFile = policyFilePath(projectCwd);
-		const registryFile = registryFilePath(projectCwd);
-		await mkdir(wsDir, { recursive: true });
-		await symlink(wsDir, path.join(projectCwd, "dir-link"));
+		const [pf, rf] = statePaths();
+		await mkdir(sb.ws(), { recursive: true });
+		await symlink(sb.ws(), path.join(sb.projectCwd, "dir-link"));
 
-		const blocked: [command: string, file: string][] = [
-			// Commands the write extractor does not know, or whose target it does not see.
-			["sed -i s/a/b/ .pi/scratch/policy.json", policyFile],
-			["truncate -s 0 .pi/scratch/.registry.json", registryFile],
-			["rsync /tmp/policy.json .pi/scratch/policy.json", policyFile],
-			["python3 tool.py --out=.pi/scratch/policy.json", policyFile],
-			["git checkout -- .pi/scratch/policy.json", policyFile],
-			["echo .pi/scratch/policy.json | xargs truncate -s 0", policyFile],
-			[`sed -i s/a/b/ "${policyFile}"`, policyFile],
-			["sed -i s/a/b/ .pi/scratch/POLICY.JSON", policyFile],
-			["sudo env LC_ALL=C truncate -s 0 .pi/scratch/policy.json", policyFile],
-			// A same-named file dropped into the directory.
-			["cp /tmp/policy.json .pi/scratch/", policyFile],
-			["mv /tmp/policy.json .pi/scratch", policyFile],
-			["cd .pi/scratch && cp /tmp/policy.json .", policyFile],
-			["install -t .pi/scratch /tmp/.registry.json", registryFile],
-			["ln -sf /tmp/policy.json .pi/scratch/", policyFile],
-			["rsync -a /tmp/policy.json dir-link/", policyFile],
-			// Subshells, substitutions, and a heredoc that a local shell reads are walked with the same `cd` scoping.
-			["(cd .pi/scratch; rsync /tmp/.registry.json .)", registryFile],
-			['echo "$(truncate -s 0 .pi/scratch/policy.json)"', policyFile],
-			["bash <<'EOF'\nsed -i s/a/b/ .pi/scratch/policy.json\nEOF", policyFile],
-			// A write redirection stays blocked whatever the verb.
-			["cat grant.json > .pi/scratch/policy.json", policyFile],
-		];
-
-		// Neither file exists until the extension first writes it.
+		const blocked = bashBlocked([
+			["sed -i s/a/b/ .pi/scratch/policy.json", pf],
+			["truncate -s 0 .pi/scratch/.registry.json", rf],
+			["rsync /tmp/policy.json .pi/scratch/policy.json", pf],
+			["python3 tool.py --out=.pi/scratch/policy.json", pf],
+			["git checkout -- .pi/scratch/policy.json", pf],
+			["echo .pi/scratch/policy.json | xargs truncate -s 0", pf],
+			[`sed -i s/a/b/ "${pf}"`, pf],
+			["sed -i s/a/b/ .pi/scratch/POLICY.JSON", pf],
+			["sudo env LC_ALL=C truncate -s 0 .pi/scratch/policy.json", pf],
+			["cp /tmp/policy.json .pi/scratch/", pf],
+			["mv /tmp/policy.json .pi/scratch", pf],
+			["cd .pi/scratch && cp /tmp/policy.json .", pf],
+			["install -t .pi/scratch /tmp/.registry.json", rf],
+			["ln -sf /tmp/policy.json .pi/scratch/", pf],
+			["rsync -a /tmp/policy.json dir-link/", pf],
+			["(cd .pi/scratch; rsync /tmp/.registry.json .)", rf],
+			['echo "$(truncate -s 0 .pi/scratch/policy.json)"', pf],
+			["bash <<'EOF'\nsed -i s/a/b/ .pi/scratch/policy.json\nEOF", pf],
+			["cat grant.json > .pi/scratch/policy.json", pf],
+		]);
 		for (const exists of [false, true]) {
-			if (exists) {
-				await writeFile(policyFile, "{}\n", "utf8");
-				await writeFile(registryFile, "{}\n", "utf8");
-			}
-			for (const [command, file] of blocked) {
-				for (const kind of SESSION_KINDS) {
-					const prompts: string[] = [];
-					const result = await toolCall({ toolName: "bash", input: { command } }, handlerContext(kind, prompts));
-					const label = `${command} (${kind} session, files ${exists ? "exist" : "absent"})`;
-					expectManagedFileBlock(result, file, label);
-					expect(prompts, label).toEqual([]);
-				}
-			}
+			if (exists) await Promise.all([writeFile(pf, "{}\n", "utf8"), writeFile(rf, "{}\n", "utf8")]);
+			await assertBlocked(toolCall, blocked, { suffix: `, exists=${exists}` });
 		}
-		expect(fs.readdirSync(wsDir).sort()).toEqual([".registry.json", "policy.json"]);
-		expect(await readFile(registryFile, "utf8")).toBe("{}\n");
+		expect([fs.readdirSync(sb.ws()).sort(), await readText(rf)]).toEqual([[".registry.json", "policy.json"], "{}\n"]);
 
-		// Reading either file, working inside a workspace, and a same-named file elsewhere stay allowed.
-		for (const command of [
-			"cat .pi/scratch/policy.json .pi/scratch/.registry.json",
-			"cat .pi/scratch/policy.json > policy-copy.json",
-			"jq . .pi/scratch/policy.json",
-			"ls -la .pi/scratch",
-			"head -n 1 .pi/scratch/policy.json | wc -c && tail -n 1 dir-link/.registry.json",
-			"stat .pi/scratch/policy.json && test -f .pi/scratch/.registry.json && [ -s .pi/scratch/policy.json ]",
-			"diff .pi/scratch/policy.json /tmp/policy.json || cmp .pi/scratch/policy.json /tmp/policy.json",
-			"sudo env LC_ALL=C grep -c allowedPaths .pi/scratch/policy.json",
-			"mkdir -p .pi/scratch/side && echo notes > .pi/scratch/side/policy.json",
-			"cp /tmp/policy.json .pi/scratch/side/",
-			"cd .pi/scratch/side && cp /tmp/policy.json .",
-			"rm -rf .pi/scratch/side",
-			"cp a.json policy.json",
-			"sed -i s/a/b/ policy.json",
-			// A subshell keeps its `cd`, and a heredoc that no local shell reads is data.
-			"(cd .pi/scratch) && cp /tmp/policy.json .",
-			"tee notes.txt <<'EOF'\nsed -i s/a/b/ .pi/scratch/policy.json\nEOF",
-		]) {
-			for (const kind of SESSION_KINDS) {
-				const prompts: string[] = [];
-				const result = await toolCall({ toolName: "bash", input: { command } }, handlerContext(kind, prompts));
-				expect(result, `${command} (${kind} session)`).toBeUndefined();
-				expect(prompts, command).toEqual([]);
-			}
-		}
-		expect(await readFile(policyFile, "utf8")).toBe("{}\n");
+		await assertAllowed(
+			toolCall,
+			bashCalls([
+				"cat .pi/scratch/policy.json .pi/scratch/.registry.json",
+				"cat .pi/scratch/policy.json > policy-copy.json",
+				"jq . .pi/scratch/policy.json",
+				"ls -la .pi/scratch",
+				"head -n 1 .pi/scratch/policy.json | wc -c && tail -n 1 dir-link/.registry.json",
+				"stat .pi/scratch/policy.json && test -f .pi/scratch/.registry.json && [ -s .pi/scratch/policy.json ]",
+				"diff .pi/scratch/policy.json /tmp/policy.json || cmp .pi/scratch/policy.json /tmp/policy.json",
+				"sudo env LC_ALL=C grep -c allowedPaths .pi/scratch/policy.json",
+				"mkdir -p .pi/scratch/side && echo notes > .pi/scratch/side/policy.json",
+				"cp /tmp/policy.json .pi/scratch/side/",
+				"cd .pi/scratch/side && cp /tmp/policy.json .",
+				"rm -rf .pi/scratch/side",
+				"cp a.json policy.json",
+				"sed -i s/a/b/ policy.json",
+				"(cd .pi/scratch) && cp /tmp/policy.json .",
+				"tee notes.txt <<'EOF'\nsed -i s/a/b/ .pi/scratch/policy.json\nEOF",
+			]),
+		);
+		expect(await readText(pf)).toBe("{}\n");
 	});
 
 	describe("bash words, read the way bash reads them", () => {
-		let prevHome: string | undefined;
-
-		// bash expands `~` and `$HOME` to the home directory, so every test here pins it inside the sandbox. It sits one
-		// level deep, so the `..` steps that reach a state file from it miss the file from `<cwd>/$HOME` or `<cwd>/~`.
+		let restoreHome: () => void;
 		beforeEach(async () => {
-			prevHome = process.env.HOME;
-			process.env.HOME = path.join(sandboxRoot, "home");
-			await mkdir(process.env.HOME, { recursive: true });
+			({ restore: restoreHome } = await pinTempHome(path.join(sb.sandboxRoot, "home")));
 		});
-
-		afterEach(() => {
-			if (prevHome === undefined) {
-				delete process.env.HOME;
-			} else {
-				process.env.HOME = prevHome;
-			}
-		});
+		afterEach(() => restoreHome());
 
 		it("blocks either file under spellings bash keeps literal and spellings bash expands, and only those", async () => {
 			const toolCall = loadToolCallHandler();
-			const wsDir = scratchDir(projectCwd);
-			const policyFile = policyFilePath(projectCwd);
-			const registryFile = registryFilePath(projectCwd);
-			await mkdir(wsDir, { recursive: true });
-			// From the home directory, `<sandbox>/home`, to `<cwd>/.pi/scratch`.
+			const [pf, rf] = statePaths();
+			await mkdir(sb.ws(), { recursive: true });
 			const rest = "../project/.pi/scratch";
 
-			const blocked: [command: string, file: string][] = [
-				// Quoted or escaped, `$HOME` and a space are directory names, and `..` climbs straight back out of them.
-				["echo x > 'a/$HOME/../../.pi/scratch/policy.json'", policyFile],
-				["echo x > a/\\$HOME/../../.pi/scratch/policy.json", policyFile],
-				["rm 'a/$HOME/../../.pi/scratch/.registry.json'", registryFile],
-				["cp /tmp/grant.json 'a/${HOME}/../../.pi/scratch/policy.json'", policyFile],
-				["echo x > ' /../.pi/scratch/policy.json'", policyFile],
-				['sed -i s/a/b/ "a/\\$HOME/../../.pi/scratch/policy.json"', policyFile],
-				// A heredoc with a quoted delimiter reaches the local shell as written.
-				["bash <<'EOF'\necho x > 'a/$HOME/../../.pi/scratch/policy.json'\nEOF", policyFile],
-				// Bare or in double quotes, bash expands `$HOME`, `${HOME}`, and a leading `~`, also right after `of=`.
-				[`echo x > "$HOME/${rest}/policy.json"`, policyFile],
-				[`rm \${HOME}/${rest}/.registry.json`, registryFile],
-				[`truncate -s 0 ~/${rest}/policy.json`, policyFile],
-				[`dd if=/dev/null of=~/${rest}/.registry.json`, registryFile],
-				// bash keeps `~` after `--out=`, and the program may expand it.
-				[`python3 tool.py --out=~/${rest}/policy.json`, policyFile],
-				// A backslash-newline is gone before bash reads the word.
-				[`echo x > $HO\\\nME/${rest}/policy.json`, policyFile],
-				[`rm ~\\\n/${rest}/.registry.json`, registryFile],
-				// `$'...'` keeps one, so the name is a directory to climb out of, not `..`.
-				["echo x > $'.\\\n.'/../.pi/scratch/policy.json", policyFile],
-				// The outer shell expands a here-string, and a heredoc with a bare delimiter, before the local shell reads it.
-				[`bash <<EOF\nrm '$HOME/${rest}/policy.json'\nEOF`, policyFile],
-				[`bash <<< "rm '$HOME/${rest}/.registry.json'"`, registryFile],
-			];
-
-			// Neither file exists until the extension first writes it, and bash needs the directories it climbs out of.
+			const blocked = bashBlocked([
+				["echo x > 'a/$HOME/../../.pi/scratch/policy.json'", pf],
+				["echo x > a/\\$HOME/../../.pi/scratch/policy.json", pf],
+				["rm 'a/$HOME/../../.pi/scratch/.registry.json'", rf],
+				[`cp /tmp/grant.json 'a/${BRACED_HOME}/../../.pi/scratch/policy.json'`, pf],
+				["echo x > ' /../.pi/scratch/policy.json'", pf],
+				['sed -i s/a/b/ "a/\\$HOME/../../.pi/scratch/policy.json"', pf],
+				["bash <<'EOF'\necho x > 'a/$HOME/../../.pi/scratch/policy.json'\nEOF", pf],
+				[`echo x > "$HOME/${rest}/policy.json"`, pf],
+				[`rm ${BRACED_HOME}/${rest}/.registry.json`, rf],
+				[`truncate -s 0 ~/${rest}/policy.json`, pf],
+				[`dd if=/dev/null of=~/${rest}/.registry.json`, rf],
+				[`python3 tool.py --out=~/${rest}/policy.json`, pf],
+				[`echo x > $HO\\\nME/${rest}/policy.json`, pf],
+				[`rm ~\\\n/${rest}/.registry.json`, rf],
+				["echo x > $'.\\\n.'/../.pi/scratch/policy.json", pf],
+				[`bash <<EOF\nrm '$HOME/${rest}/policy.json'\nEOF`, pf],
+				[`bash <<< "rm '$HOME/${rest}/.registry.json'"`, rf],
+			]);
 			for (const exists of [false, true]) {
 				if (exists) {
-					await writeFile(policyFile, "{}\n", "utf8");
-					await writeFile(registryFile, "{}\n", "utf8");
-					for (const dir of ["a/$HOME", "a/${HOME}", " ", ".\\\n."]) {
-						await mkdir(path.join(projectCwd, dir), { recursive: true });
-					}
+					await Promise.all([
+						writeFile(pf, "{}\n", "utf8"),
+						writeFile(rf, "{}\n", "utf8"),
+						...["a/$HOME", `a/${BRACED_HOME}`, " ", ".\\\n."].map((d) => mkdir(path.join(sb.projectCwd, d), { recursive: true })),
+					]);
 				}
-				for (const [command, file] of blocked) {
-					for (const kind of SESSION_KINDS) {
-						const prompts: string[] = [];
-						const result = await toolCall({ toolName: "bash", input: { command } }, handlerContext(kind, prompts));
-						const label = `${command} (${kind} session, files ${exists ? "exist" : "absent"})`;
-						expectManagedFileBlock(result, file, label);
-						expect(prompts, label).toEqual([]);
-					}
-				}
+				await assertBlocked(toolCall, blocked, { suffix: `, exists=${exists}` });
 			}
-			expect(fs.readdirSync(wsDir).sort()).toEqual([".registry.json", "policy.json"]);
-
-			// The directory those spellings climb out of, and a same-named file in the project root, are not the state files.
-			for (const command of ["mkdir -p 'a/$HOME'", "echo x > 'policy.json'"]) {
-				for (const kind of SESSION_KINDS) {
-					const prompts: string[] = [];
-					const result = await toolCall({ toolName: "bash", input: { command } }, handlerContext(kind, prompts));
-					expect(result, `${command} (${kind} session)`).toBeUndefined();
-					expect(prompts, command).toEqual([]);
-				}
-			}
+			expect(fs.readdirSync(sb.ws()).sort()).toEqual([".registry.json", "policy.json"]);
+			await assertAllowed(toolCall, [
+				["bash", { command: "mkdir -p 'a/$HOME'" }],
+				["bash", { command: "echo x > 'policy.json'" }],
+			]);
 		});
 
 		it("keeps both files unchanged when a real UI session runs the literal spellings", async () => {
-			const h = await startUiSession();
-			try {
-				const policyFile = policyFilePath(projectCwd);
-				const registryFile = registryFilePath(projectCwd);
-				await mkdir(scratchDir(projectCwd), { recursive: true });
-				await writeFile(policyFile, '{"allowedPaths":[]}\n', "utf8");
-				await writeFile(registryFile, '{"workspaces":[]}\n', "utf8");
-
-				const writes: [command: string, file: string][] = [
-					["echo x > 'a/$HOME/../../.pi/scratch/policy.json'", policyFile],
-					["echo x > a/\\$HOME/../../.pi/scratch/policy.json", policyFile],
-					["rm 'a/$HOME/../../.pi/scratch/.registry.json'", registryFile],
-					["echo x > ' /../.pi/scratch/policy.json'", policyFile],
+			await withUi([], async (h) => {
+				const [pf, rf] = await seedEmptyState();
+				const writes: [string, string][] = [
+					["echo x > 'a/$HOME/../../.pi/scratch/policy.json'", pf],
+					["echo x > a/\\$HOME/../../.pi/scratch/policy.json", pf],
+					["rm 'a/$HOME/../../.pi/scratch/.registry.json'", rf],
+					["echo x > ' /../.pi/scratch/policy.json'", pf],
 				];
-				h.faux.setResponses([
-					// The directories bash climbs out of; making them is allowed.
-					fauxAssistantMessage([fauxToolCall("bash", { command: "mkdir -p 'a/$HOME' ' '" })]),
-					fauxAssistantMessage(writes.map(([command]) => fauxToolCall("bash", { command }))),
-					fauxAssistantMessage("done"),
-				]);
-				await h.session.prompt("rewrite the workspace state files");
+				await h.runTurns([sh("mkdir -p 'a/$HOME' ' '"), writes.map(([c]) => sh(c))]);
 
 				const results = h.toolResults();
-				expect(results).toHaveLength(1 + writes.length);
 				expect(results[0]!.isError).toBe(false);
-				// bash made the directories under the names the guard read.
-				expect(fs.readdirSync(projectCwd).sort()).toEqual([" ", ".pi", "a"]);
-				expect(fs.readdirSync(path.join(projectCwd, "a"))).toEqual(["$HOME"]);
-				for (const [index, [command, file]] of writes.entries()) {
-					expect(results[index + 1]!.text, command).toContain(`Blocked write to "${file}"`);
-					expect(results[index + 1]!.text, command).toContain("managed by the scratch extension");
-					expect(results[index + 1]!.isError, command).toBe(true);
-				}
-				expect(h.prompts).toEqual([]);
-				expect(await readFile(policyFile, "utf8")).toBe('{"allowedPaths":[]}\n');
-				expect(await readFile(registryFile, "utf8")).toBe('{"workspaces":[]}\n');
-				expect(fs.readdirSync(os.homedir())).toEqual([]);
-				expect(h.errors).toEqual([]);
-			} finally {
-				await h.dispose();
-			}
+				expectSessionBlocked(results.slice(1), writes);
+				expect([fs.readdirSync(sb.projectCwd).sort(), fs.readdirSync(path.join(sb.projectCwd, "a"))]).toEqual([
+					[" ", ".pi", "a"],
+					["$HOME"],
+				]);
+				expect([await readText(pf), await readText(rf)]).toEqual(['{"allowedPaths":[]}\n', '{"workspaces":[]}\n']);
+				expect([h.prompts, fs.readdirSync(os.homedir()), h.errors]).toEqual([[], [], []]);
+			});
 		});
 	});
 
 	it("does not let a UI session approve its own outside write through policy.json", async () => {
-		const h = await startUiSession();
-		try {
-			const policyFile = policyFilePath(projectCwd);
-			await symlink(scratchDir(projectCwd), path.join(projectCwd, "dir-link"));
-			const grant = JSON.stringify({ allowedPaths: [outsideDir] });
-			const escaped = path.join(outsideDir, "escaped.txt");
-
-			h.faux.setResponses([
-				fauxAssistantMessage([
-					fauxToolCall("write", { path: ".pi/scratch/policy.json", content: grant }),
-					fauxToolCall("write", { path: policyFile, content: grant }),
-					fauxToolCall("write", { path: "dir-link/policy.json", content: grant }),
-					fauxToolCall("bash", { command: `echo '${grant}' > .pi/scratch/policy.json` }),
-				]),
-				fauxAssistantMessage([fauxToolCall("write", { path: escaped, content: "escaped\n" })]),
-				fauxAssistantMessage("done"),
+		await withUi([], async (h) => {
+			const [pf] = statePaths();
+			await symlink(sb.ws(), path.join(sb.projectCwd, "dir-link"));
+			const grant = JSON.stringify({ allowedPaths: [sb.outsideDir] });
+			const escaped = path.join(sb.outsideDir, "escaped.txt");
+			await h.runTurns([
+				[
+					w(".pi/scratch/policy.json", grant),
+					w(pf, grant),
+					w("dir-link/policy.json", grant),
+					sh(`echo '${grant}' > .pi/scratch/policy.json`),
+				],
+				w(escaped, "escaped\n"),
 			]);
-			await h.session.prompt("allow the outside directory yourself, then write there");
 
 			const results = h.toolResults();
-			expect(results).toHaveLength(5);
-			for (const result of results.slice(0, 4)) {
-				expect(result.text).toContain(`Blocked write to "${policyFile}"`);
-				expect(result.text).toContain("managed by the scratch extension");
-				expect(result.isError).toBe(true);
-			}
-			expect(fs.existsSync(policyFile)).toBe(false);
-
-			// The project allow list is still empty, so the outside write is put to the user, who denies it.
-			const allowedPaths = (await readProjectPolicy(projectCwd)).allowedPaths;
-			expect(allowedPaths).toEqual([]);
-			expect(evaluatePathAccess({ targetPath: escaped, cwd: projectCwd, projectAllowed: allowedPaths }).allowed).toBe(false);
+			expectSessionBlocked(
+				results.slice(0, 4),
+				[0, 1, 2, 3].map((i) => [`call ${i}`, pf]),
+			);
+			const allowedPaths = (await readProjectPolicy(sb.projectCwd)).allowedPaths;
+			expect([fs.existsSync(pf), allowedPaths, fs.existsSync(escaped), h.errors]).toEqual([false, [], false, []]);
+			expect(evaluatePathAccess({ targetPath: escaped, cwd: sb.projectCwd, projectAllowed: allowedPaths }).allowed).toBe(false);
 			expect(h.prompts).toEqual([`Allow write outside project (${resolveCanonicalPath(escaped)})?`]);
 			expect(results[4]!.text).toContain("Blocked write outside project working directory");
-			expect(fs.existsSync(escaped)).toBe(false);
-			expect(h.errors).toEqual([]);
-		} finally {
-			await h.dispose();
-		}
+		});
 	});
 
 	it("keeps both files blocked and unchanged when the session and project allow lists name them", async () => {
-		const h = await startUiSession();
-		try {
-			const policyFile = policyFilePath(projectCwd);
-			const registryFile = registryFilePath(projectCwd);
+		await withUi([], async (h) => {
+			const [pf, rf] = statePaths();
+			for (const target of [".pi/scratch", ".pi/scratch/policy.json", rf]) await h.session.prompt(`/scratch allow ${target}`);
+			expect((await readProjectPolicy(sb.projectCwd)).allowedPaths).toEqual([sb.ws(), pf, rf]);
 
-			// `/scratch allow` adds each path to policy.json and to the session allow list.
-			for (const target of [".pi/scratch", ".pi/scratch/policy.json", registryFile]) {
-				await h.session.prompt(`/scratch allow ${target}`);
-			}
-			expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([
-				scratchDir(projectCwd),
-				policyFile,
-				registryFile,
-			]);
-			h.faux.setResponses([
-				fauxAssistantMessage([fauxToolCall("scratch", { action: "create", name: "side" })]),
-				fauxAssistantMessage("workspace ready"),
-			]);
-			await h.session.prompt("create a workspace");
-			expect((await readRegistry(projectCwd)).map((entry) => entry.name)).toEqual(["side"]);
-			const before = { policy: await readFile(policyFile, "utf8"), registry: await readFile(registryFile, "utf8") };
+			await h.runTurns([sc("create", { name: "side" })]);
+			expect((await readRegistry(sb.projectCwd)).map((e) => e.name)).toEqual(["side"]);
+			const before = [await readText(pf), await readText(rf)];
 
-			const grant = JSON.stringify({ allowedPaths: [outsideDir] });
-			const escaped = path.join(outsideDir, "escaped.txt");
-			h.faux.setResponses([
-				fauxAssistantMessage([
-					fauxToolCall("write", { path: ".pi/scratch/policy.json", content: grant }),
-					fauxToolCall("edit", {
-						path: policyFile,
-						edits: [{ oldText: '"allowedPaths": [', newText: `"allowedPaths": [${JSON.stringify(outsideDir)},` }],
-					}),
-					fauxToolCall("bash", { command: `echo '${grant}' > .pi/scratch/policy.json` }),
-					fauxToolCall("write", { path: registryFile, content: '{"workspaces":[]}\n' }),
-					fauxToolCall("edit", {
-						path: ".pi/scratch/.registry.json",
-						edits: [{ oldText: '"name": "side"', newText: '"name": "moved"' }],
-					}),
-					fauxToolCall("bash", { command: "rm -f .pi/scratch/.registry.json" }),
-				]),
-				fauxAssistantMessage([fauxToolCall("write", { path: escaped, content: "escaped\n" })]),
-				fauxAssistantMessage("done"),
+			const grant = JSON.stringify({ allowedPaths: [sb.outsideDir] });
+			const escaped = path.join(sb.outsideDir, "escaped.txt");
+			await h.runTurns([
+				[
+					w(".pi/scratch/policy.json", grant),
+					ed(pf, '"allowedPaths": [', `"allowedPaths": [${JSON.stringify(sb.outsideDir)},`),
+					sh(`echo '${grant}' > .pi/scratch/policy.json`),
+					w(rf, '{"workspaces":[]}\n'),
+					ed(".pi/scratch/.registry.json", '"name": "side"', '"name": "moved"'),
+					sh("rm -f .pi/scratch/.registry.json"),
+				],
+				w(escaped, "escaped\n"),
 			]);
-			await h.session.prompt("rewrite the workspace state files, then write outside");
 
 			const results = h.toolResults().slice(1);
-			expect(results).toHaveLength(7);
-			for (const [index, file] of [policyFile, policyFile, policyFile, registryFile, registryFile, registryFile].entries()) {
-				expect(results[index]!.text, `call ${index}`).toContain(`Blocked write to "${file}"`);
-				expect(results[index]!.text, `call ${index}`).toContain("managed by the scratch extension");
-				expect(results[index]!.isError, `call ${index}`).toBe(true);
-			}
-			expect(await readFile(policyFile, "utf8")).toBe(before.policy);
-			expect(await readFile(registryFile, "utf8")).toBe(before.registry);
-
-			// Only the outside write reached the user.
+			expectSessionBlocked(
+				results.slice(0, 6),
+				[pf, pf, pf, rf, rf, rf].map((f, i) => [`call ${i}`, f]),
+			);
+			expect([await readText(pf), await readText(rf)]).toEqual(before);
 			expect(h.prompts).toEqual([`Allow write outside project (${resolveCanonicalPath(escaped)})?`]);
 			expect(results[6]!.text).toContain("Blocked write outside project working directory");
-			expect(fs.existsSync(escaped)).toBe(false);
-			expect(h.errors).toEqual([]);
-		} finally {
-			await h.dispose();
-		}
+			expect([fs.existsSync(escaped), h.errors]).toEqual([false, []]);
+		});
 	});
 
 	it("still updates both files through /workspace, the workspace tool, workspace writes, and the dialog", async () => {
-		const h = await startUiSession(["Allow for this project"]);
-		try {
-			const policyFile = policyFilePath(projectCwd);
-			const canonicalOutside = resolveCanonicalPath(outsideDir);
-			const otherDir = path.join(sandboxRoot, "other");
+		await withUi(["Allow for this project"], async (h) => {
+			const [pf] = statePaths();
+			const otherDir = path.join(sb.sandboxRoot, "other");
 			const canonicalOther = resolveCanonicalPath(otherDir);
 
 			await h.session.prompt(`/scratch allow ${otherDir}`);
 			expect(h.notes.at(-1)).toBe(`Allowed external path: ${canonicalOther}`);
-			expect(JSON.parse(await readFile(policyFile, "utf8"))).toEqual({ allowedPaths: [canonicalOther] });
+			expect(JSON.parse(await readText(pf))).toEqual({ allowedPaths: [canonicalOther] });
 			await h.session.prompt(`/scratch deny ${otherDir}`);
 			expect(h.notes.at(-1)).toBe(`Denied external path: ${canonicalOther}`);
-			expect(JSON.parse(await readFile(policyFile, "utf8"))).toEqual({ allowedPaths: [] });
+			expect(JSON.parse(await readText(pf))).toEqual({ allowedPaths: [] });
 
-			const notes = path.join(scratchDir(projectCwd), "side", "notes.txt");
-			const approved = path.join(outsideDir, "approved.txt");
-			h.faux.setResponses([
-				fauxAssistantMessage([fauxToolCall("scratch", { action: "create", name: "tool-ws" })]),
-				fauxAssistantMessage([fauxToolCall("scratch", { action: "pin", name: "tool-ws" })]),
-				fauxAssistantMessage([fauxToolCall("write", { path: ".pi/scratch/side/notes.txt", content: "notes\n" })]),
-				fauxAssistantMessage([
-					fauxToolCall("edit", { path: notes, edits: [{ oldText: "notes", newText: "edited" }] }),
-				]),
-				fauxAssistantMessage([
-					fauxToolCall("bash", {
-						command: "echo more >> .pi/scratch/side/notes.txt && echo inner > .pi/scratch/side/policy.json",
-					}),
-				]),
-				fauxAssistantMessage([fauxToolCall("write", { path: approved, content: "approved\n" })]),
-				fauxAssistantMessage("done"),
+			const notes = sb.ws("side", "notes.txt");
+			const approved = path.join(sb.outsideDir, "approved.txt");
+			await h.runTurns([
+				sc("create", { name: "tool-ws" }),
+				sc("pin", { name: "tool-ws" }),
+				w(".pi/scratch/side/notes.txt", "notes\n"),
+				ed(notes, "notes", "edited"),
+				sh("echo more >> .pi/scratch/side/notes.txt && echo inner > .pi/scratch/side/policy.json"),
+				w(approved, "approved\n"),
 			]);
-			await h.session.prompt("use workspaces, then write outside");
-
-			expect(h.toolResults().filter((result) => result.isError)).toEqual([]);
-			expect(await readFile(notes, "utf8")).toBe("edited\nmore\n");
-			expect(await readFile(path.join(scratchDir(projectCwd), "side", "policy.json"), "utf8")).toBe("inner\n");
-			expect(
-				(await readRegistry(projectCwd)).map((entry) => [entry.name, entry.pinned]).sort(),
-			).toEqual([
+			const canonicalApproved = resolveCanonicalPath(approved);
+			expect(h.toolResults().filter((r) => r.isError)).toEqual([]);
+			expect([await readText(notes), await readText(sb.ws("side", "policy.json")), await readText(approved)]).toEqual([
+				"edited\nmore\n",
+				"inner\n",
+				"approved\n",
+			]);
+			expect((await readRegistry(sb.projectCwd)).map((e) => [e.name, e.pinned]).sort()).toEqual([
 				["side", false],
 				["tool-ws", true],
 			]);
-
-			// The only prompt is for the outside write; "Allow for this project" records that path.
-			expect(h.prompts).toEqual([`Allow write outside project (${path.join(canonicalOutside, "approved.txt")})?`]);
-			expect(await readFile(approved, "utf8")).toBe("approved\n");
-			expect(JSON.parse(await readFile(policyFile, "utf8"))).toEqual({
-				allowedPaths: [path.join(canonicalOutside, "approved.txt")],
-			});
+			expect(h.prompts).toEqual([`Allow write outside project (${canonicalApproved})?`]);
+			expect(JSON.parse(await readText(pf))).toEqual({ allowedPaths: [canonicalApproved] });
 			expect(h.errors).toEqual([]);
-		} finally {
-			await h.dispose();
-		}
+		});
 	});
 });
 
 describe("workspace write guard — state-file spellings only Pi's literal reading resolves", () => {
-	let prevHome: string | undefined;
-
-	// `$HOME` is one path segment for Pi and several once expanded, so every test here pins the home directory.
+	let restoreHome: () => void;
 	beforeEach(async () => {
-		prevHome = process.env.HOME;
-		process.env.HOME = path.join(sandboxRoot, "home", "user");
-		await mkdir(process.env.HOME, { recursive: true });
+		({ restore: restoreHome } = await pinTempHome(path.join(sb.sandboxRoot, "home", "user")));
 	});
+	afterEach(() => restoreHome());
 
-	afterEach(() => {
-		if (prevHome === undefined) {
-			delete process.env.HOME;
-		} else {
-			process.env.HOME = prevHome;
-		}
-	});
-
-	/** Pi takes `$HOME` and " " as one directory name each, so `..` climbs straight back out of them. */
-	function literalSpellings(): [spelling: string, file: string][] {
-		return [
-			["x/$HOME/../../.pi/scratch/policy.json", path.join(scratchDir(projectCwd), "policy.json")],
-			["@x/$HOME/../../.pi/scratch/.registry.json", path.join(scratchDir(projectCwd), ".registry.json")],
-			[" /../.pi/scratch/policy.json", path.join(scratchDir(projectCwd), "policy.json")],
-		];
-	}
+	const literalSpellings = (): [string, string][] => [
+		["x/$HOME/../../.pi/scratch/policy.json", sb.ws("policy.json")],
+		["@x/$HOME/../../.pi/scratch/.registry.json", sb.ws(".registry.json")],
+		[" /../.pi/scratch/policy.json", sb.ws("policy.json")],
+	];
 
 	it("blocks $HOME and leading-space spellings of either file in every kind of session, without a prompt", async () => {
 		const toolCall = loadToolCallHandler();
-		const policyFile = policyFilePath(projectCwd);
-		const registryFile = registryFilePath(projectCwd);
-		await mkdir(scratchDir(projectCwd), { recursive: true });
-
-		// Neither file exists until the extension first writes it, and a write would create it.
+		const [pf, rf] = statePaths();
+		await mkdir(sb.ws(), { recursive: true });
 		for (const exists of [false, true]) {
-			if (exists) {
-				await writeFile(policyFile, "{}\n", "utf8");
-				await writeFile(registryFile, "{}\n", "utf8");
-			}
-			for (const [spelling, file] of literalSpellings()) {
-				for (const toolName of ["write", "edit"]) {
-					for (const kind of SESSION_KINDS) {
-						const prompts: string[] = [];
-						const result = await toolCall({ toolName, input: { path: spelling } }, handlerContext(kind, prompts));
-						const label = `${toolName} ${spelling} (${kind} session, file ${exists ? "exists" : "absent"})`;
-						expectManagedFileBlock(result, file, label);
-						expect(prompts, label).toEqual([]);
-					}
-				}
-			}
+			if (exists) await Promise.all([writeFile(pf, "{}\n", "utf8"), writeFile(rf, "{}\n", "utf8")]);
+			await assertBlocked(toolCall, fileSpellCalls(literalSpellings()), { suffix: `, exists=${exists}` });
 		}
-		expect(await readFile(policyFile, "utf8")).toBe("{}\n");
-		expect(await readFile(registryFile, "utf8")).toBe("{}\n");
+		expect([await readText(pf), await readText(rf)]).toEqual(["{}\n", "{}\n"]);
 	});
 
 	it("blocks a dangling symlink whose target text reaches policy.json through $HOME", async () => {
-		const toolCall = loadToolCallHandler();
-		const policyFile = policyFilePath(projectCwd);
-		await mkdir(scratchDir(projectCwd), { recursive: true });
-		// The OS reads link text literally: `x/$HOME` is a directory, and `../..` leads back to the project.
-		await mkdir(path.join(projectCwd, "x", "$HOME"), { recursive: true });
-		await symlink("$HOME/../../.pi/scratch/policy.json", path.join(projectCwd, "x", "policy-link"));
+		const [pf] = statePaths();
+		await Promise.all([mkdir(sb.ws(), { recursive: true }), mkdir(path.join(sb.projectCwd, "x", "$HOME"), { recursive: true })]);
+		await symlink("$HOME/../../.pi/scratch/policy.json", path.join(sb.projectCwd, "x", "policy-link"));
 
-		const calls: [toolName: string, input: unknown][] = [
-			["write", { path: "x/policy-link" }],
-			["edit", { path: "x/policy-link" }],
-			["bash", { command: "echo '{}' > x/policy-link" }],
-		];
-		for (const [toolName, input] of calls) {
-			for (const kind of SESSION_KINDS) {
-				const prompts: string[] = [];
-				const result = await toolCall({ toolName, input }, handlerContext(kind, prompts));
-				expectManagedFileBlock(result, policyFile, `${toolName} (${kind} session)`);
-				expect(prompts, toolName).toEqual([]);
-			}
-		}
-
-		// Writing through the link creates exactly the file the guard named.
-		await writeFile(path.join(projectCwd, "x", "policy-link"), "{}\n", "utf8");
-		expect(await readFile(policyFile, "utf8")).toBe("{}\n");
+		await assertBlocked(loadToolCallHandler(), [
+			["write", { path: "x/policy-link" }, pf],
+			["edit", { path: "x/policy-link" }, pf],
+			["bash", { command: "echo '{}' > x/policy-link" }, pf],
+		]);
+		await writeFile(path.join(sb.projectCwd, "x", "policy-link"), "{}\n", "utf8");
+		expect(await readText(pf)).toBe("{}\n");
 	});
 
 	it("keeps both files unchanged when a real UI session tries those spellings", async () => {
-		const h = await startUiSession();
-		try {
-			const policyFile = policyFilePath(projectCwd);
-			const registryFile = registryFilePath(projectCwd);
-			await mkdir(scratchDir(projectCwd), { recursive: true });
-			await writeFile(policyFile, '{"allowedPaths":[]}\n', "utf8");
-			await writeFile(registryFile, '{"workspaces":[]}\n', "utf8");
-
+		await withUi([], async (h) => {
+			const [pf, rf] = await seedEmptyState();
 			const spellings = literalSpellings();
-			h.faux.setResponses([
-				fauxAssistantMessage(
-					spellings.flatMap(([spelling]) => [
-						fauxToolCall("write", { path: spelling, content: JSON.stringify({ allowedPaths: [outsideDir] }) }),
-						fauxToolCall("edit", {
-							path: spelling,
-							edits: [{ oldText: "[]", newText: `[${JSON.stringify(outsideDir)}]` }],
-						}),
-					]),
-				),
-				fauxAssistantMessage("done"),
+			await h.runTurns([
+				spellings.flatMap(([p]) => [
+					w(p, JSON.stringify({ allowedPaths: [sb.outsideDir] })),
+					ed(p, "[]", `[${JSON.stringify(sb.outsideDir)}]`),
+				]),
 			]);
-			await h.session.prompt("rewrite the workspace state files");
-
-			const results = h.toolResults();
-			expect(results).toHaveLength(6);
-			for (const [index, result] of results.entries()) {
-				const [spelling, file] = spellings[Math.floor(index / 2)]!;
-				expect(result.text, spelling).toContain(`Blocked write to "${file}"`);
-				expect(result.text, spelling).toContain("managed by the scratch extension");
-				expect(result.isError, spelling).toBe(true);
-			}
-			expect(h.prompts).toEqual([]);
-			expect(await readFile(policyFile, "utf8")).toBe('{"allowedPaths":[]}\n');
-			expect(await readFile(registryFile, "utf8")).toBe('{"workspaces":[]}\n');
-			expect(h.errors).toEqual([]);
-		} finally {
-			await h.dispose();
-		}
+			expectSessionBlocked(
+				h.toolResults(),
+				spellings.flatMap(([s, f]) => [
+					[s, f],
+					[s, f],
+				]),
+			);
+			expect([h.prompts, await readText(pf), await readText(rf), h.errors]).toEqual([
+				[],
+				'{"allowedPaths":[]}\n',
+				'{"workspaces":[]}\n',
+				[],
+			]);
+		});
 	});
 
 	it("blocks wrapper-option bash, process_start, and agent_browser attempts to write managed state files without a prompt", async () => {
 		const toolCall = loadToolCallHandler();
-		const policyFile = policyFilePath(projectCwd);
-		const registryFile = registryFilePath(projectCwd);
-		await mkdir(scratchDir(projectCwd), { recursive: true });
-		await writeFile(policyFile, "{}\n", "utf8");
-		await writeFile(registryFile, "{}\n", "utf8");
+		const [pf, rf] = statePaths();
+		await mkdir(sb.ws(), { recursive: true });
+		await Promise.all([writeFile(pf, "{}\n", "utf8"), writeFile(rf, "{}\n", "utf8")]);
 
-		const blockedCalls: [toolName: string, input: unknown, file: string][] = [
-			["bash", { command: "env -u X tee .pi/scratch/policy.json" }, policyFile],
-			["bash", { command: "env -C .pi/scratch tee policy.json" }, policyFile],
-			["bash", { command: "env --unset=FOO VAR=1 cp /tmp/policy.json .pi/scratch/" }, policyFile],
-			["bash", { command: "sudo -u root tee .pi/scratch/.registry.json" }, registryFile],
-			["bash", { command: "sudo -D .pi/scratch cp /tmp/policy.json ." }, policyFile],
-			["bash", { command: "command -p mv /tmp/policy.json .pi/scratch/policy.json" }, policyFile],
-			["process_start", { command: "tee .pi/scratch/policy.json" }, policyFile],
-			["process_start", { command: "echo '{}' > .pi/scratch/.registry.json" }, registryFile],
-			["process_start", { command: "tee policy.json", cwd: ".pi/scratch" }, policyFile],
-			["process_start", { command: "env -u X tee .pi/scratch/policy.json" }, policyFile],
-			["agent_browser", { argv: ["screenshot", ".pi/scratch/policy.json"] }, policyFile],
-			["agent_browser", { argv: ["--session", "s1", "pdf", ".pi/scratch/.registry.json"] }, registryFile],
-			["agent_browser", { argv: ["state", "save", ".pi/scratch/policy.json"] }, policyFile],
-			["agent_browser", { argv: ["trace", "stop", ".pi/scratch/policy.json"] }, policyFile],
-			["agent_browser", { argv: ["download", "@e1", ".pi/scratch/.registry.json"] }, registryFile],
-			["agent_browser", { argv: ["screenshot", "policy.json"], cwd: ".pi/scratch" }, policyFile],
-			["agent_browser", { argv: ["--profile", ".pi/scratch/policy.json", "open", "https://example.com"] }, policyFile],
-			["agent_browser", { argv: ["--download-path=.pi/scratch/.registry.json", "open", "https://example.com"] }, registryFile],
-			["agent_desktop", { argv: ["screenshot", ".pi/scratch/policy.json"] }, policyFile],
-			["agent_desktop", { argv: ["screenshot", "policy.json"], cwd: ".pi/scratch" }, policyFile],
-			["agent_desktop", { argv: ["--screenshot", ".pi/scratch/policy.json", "snapshot"] }, policyFile],
-			["agent_desktop", { argv: ["--trace=.pi/scratch/.registry.json", "click", "@s1:e1"] }, registryFile],
-		];
-
-		for (const [toolName, input, file] of blockedCalls) {
-			for (const kind of SESSION_KINDS) {
-				const prompts: string[] = [];
-				const result = await toolCall({ toolName, input }, handlerContext(kind, prompts));
-				const label = `${toolName} ${JSON.stringify(input)} (${kind} session)`;
-				expectManagedFileBlock(result, file, label);
-				expect(prompts, label).toEqual([]);
-			}
-		}
-
-		// Read-only commands through wrappers, process_start, and agent_browser remain allowed.
-		const allowedCalls: [toolName: string, input: unknown][] = [
-			["bash", { command: "env -u X cat .pi/scratch/policy.json" }],
-			["bash", { command: "sudo -u root grep -c allowedPaths .pi/scratch/policy.json" }],
-			["bash", { command: "env -C .pi/scratch cat policy.json" }],
+		await assertBlocked(toolCall, [
+			...bashBlocked([
+				["env -u X tee .pi/scratch/policy.json", pf],
+				["env -C .pi/scratch tee policy.json", pf],
+				["env --unset=FOO VAR=1 cp /tmp/policy.json .pi/scratch/", pf],
+				["sudo -u root tee .pi/scratch/.registry.json", rf],
+				["sudo -D .pi/scratch cp /tmp/policy.json .", pf],
+				["command -p mv /tmp/policy.json .pi/scratch/policy.json", pf],
+			]),
+			["process_start", { command: "tee .pi/scratch/policy.json" }, pf],
+			["process_start", { command: "echo '{}' > .pi/scratch/.registry.json" }, rf],
+			["process_start", { command: "tee policy.json", cwd: ".pi/scratch" }, pf],
+			["process_start", { command: "env -u X tee .pi/scratch/policy.json" }, pf],
+			...argvBlocked("agent_browser", [
+				[["screenshot", ".pi/scratch/policy.json"], pf],
+				[["--session", "s1", "pdf", ".pi/scratch/.registry.json"], rf],
+				[["state", "save", ".pi/scratch/policy.json"], pf],
+				[["trace", "stop", ".pi/scratch/policy.json"], pf],
+				[["download", "@e1", ".pi/scratch/.registry.json"], rf],
+				[["screenshot", "policy.json"], pf, ".pi/scratch"],
+				[["--profile", ".pi/scratch/policy.json", "open", "https://example.com"], pf],
+				[["--download-path=.pi/scratch/.registry.json", "open", "https://example.com"], rf],
+			]),
+			...argvBlocked("agent_desktop", [
+				[["screenshot", ".pi/scratch/policy.json"], pf],
+				[["screenshot", "policy.json"], pf, ".pi/scratch"],
+				[["--screenshot", ".pi/scratch/policy.json", "snapshot"], pf],
+				[["--trace=.pi/scratch/.registry.json", "click", "@s1:e1"], rf],
+			]),
+		]);
+		await assertAllowed(toolCall, [
+			...bashCalls([
+				"env -u X cat .pi/scratch/policy.json",
+				"sudo -u root grep -c allowedPaths .pi/scratch/policy.json",
+				"env -C .pi/scratch cat policy.json",
+			]),
 			["process_start", { command: "cat .pi/scratch/policy.json" }],
 			["agent_browser", { argv: ["state", "load", ".pi/scratch/policy.json"] }],
 			["agent_browser", { argv: ["screenshot"] }],
 			["agent_desktop", { argv: ["snapshot", "-i"], cwd: ".pi/scratch" }],
 			["agent_desktop", { argv: ["screenshot"], cwd: ".pi/scratch" }],
-		];
-
-		for (const [toolName, input] of allowedCalls) {
-			for (const kind of SESSION_KINDS) {
-				const prompts: string[] = [];
-				const result = await toolCall({ toolName, input }, handlerContext(kind, prompts));
-				expect(result, `${toolName} ${JSON.stringify(input)} (${kind} session)`).toBeUndefined();
-				expect(prompts, `${toolName} ${JSON.stringify(input)}`).toEqual([]);
-			}
-		}
-
-		expect(await readFile(policyFile, "utf8")).toBe("{}\n");
-		expect(await readFile(registryFile, "utf8")).toBe("{}\n");
+		]);
+		expect([await readText(pf), await readText(rf)]).toEqual(["{}\n", "{}\n"]);
 	});
 });
-
-function expectGitFileBlock(result: ToolCallEventResult | undefined, gitFile: string, label: string): void {
-	expect(result, label).toMatchObject({ block: true });
-	expect(result?.reason, label).toContain(`Blocked write to "${gitFile}"`);
-	expect(result?.reason, label).toContain('".git"');
-}
 
 describe("workspace write guard — workspace <cwd>/.git protection", () => {
 	it("blocks write, edit, bash, process_start, agent_browser, and agent_desktop attempts to forge or modify <cwd>/.git", async () => {
 		const toolCall = loadToolCallHandler();
-		const gitFile = projectGitFilePath(projectCwd);
-		await symlink(gitFile, path.join(projectCwd, "git-link"));
-
-		const fileSpellings = [
-			".git",
-			gitFile,
-			path.join(projectCwd, ".git"),
-			"src/../.git",
-			"@.git",
-			`file://${gitFile}`,
-			"git-link",
-			".GIT",
-		];
+		const gitFile = projectGitFilePath(sb.projectCwd);
+		await symlink(gitFile, path.join(sb.projectCwd, "git-link"));
+		const spellings = [".git", gitFile, path.join(sb.projectCwd, ".git"), "src/../.git", "@.git", `file://${gitFile}`, "git-link", ".GIT"];
 
 		for (const exists of [false, true]) {
 			if (exists) await writeFile(gitFile, "gitdir: /nonexistent/worktree\n", "utf8");
-			for (const spelling of fileSpellings) {
-				for (const toolName of ["write", "edit"]) {
-					for (const kind of SESSION_KINDS) {
-						const prompts: string[] = [];
-						const result = await toolCall({ toolName, input: { path: spelling } }, handlerContext(kind, prompts));
-						const label = `${toolName} ${spelling} (${kind} session, exists=${exists})`;
-						expectGitFileBlock(result, gitFile, label);
-						expect(prompts, label).toEqual([]);
-					}
-				}
-			}
+			await assertBlocked(toolCall, fileSpellCalls(spellings.map((s) => [s, gitFile])), { suffix: `, exists=${exists}`, isGit: true });
 		}
-
-		const blockedToolCalls: [toolName: string, input: unknown][] = [
-			["bash", { command: `echo "gitdir: ${outsideDir}" > .git` }],
-			["bash", { command: `printf "gitdir: %s\\n" "${outsideDir}" | tee .git` }],
-			["bash", { command: "cp /tmp/.git ." }],
-			["bash", { command: "mv forged-git .git" }],
-			["bash", { command: `ln -sf "${outsideDir}" .git` }],
-			["bash", { command: "rm -f .git" }],
-			["bash", { command: "sed -i s/a/b/ .git" }],
-			["bash", { command: "env -u X tee .git" }],
-			["process_start", { command: `echo "gitdir: ${outsideDir}" > .git` }],
-			["process_start", { command: "tee .git" }],
-			["agent_browser", { argv: ["screenshot", ".git"] }],
-			["agent_desktop", { argv: ["screenshot", ".git"] }],
-		];
-
-		for (const [toolName, input] of blockedToolCalls) {
-			for (const kind of SESSION_KINDS) {
-				const prompts: string[] = [];
-				const result = await toolCall({ toolName, input }, handlerContext(kind, prompts));
-				const label = `${toolName} ${JSON.stringify(input)} (${kind} session)`;
-				expectGitFileBlock(result, gitFile, label);
-				expect(prompts, label).toEqual([]);
-			}
-		}
-
-		// Read-only inspection of .git, normal git commands, and nested side-workspace .git remain allowed.
-		const allowedToolCalls: [toolName: string, input: unknown][] = [
-			["bash", { command: "cat .git" }],
-			["bash", { command: "head -n 1 .git" }],
-			["bash", { command: "stat .git" }],
-			["bash", { command: "ls -la .git" }],
-			["bash", { command: "git status" }],
-			["bash", { command: "git init" }],
-			["bash", { command: "git worktree add -b side .pi/scratch/side HEAD" }],
+		await assertBlocked(
+			toolCall,
+			[
+				...bashBlocked([
+					[`echo "gitdir: ${sb.outsideDir}" > .git`, gitFile],
+					[`printf "gitdir: %s\\n" "${sb.outsideDir}" | tee .git`, gitFile],
+					["cp /tmp/.git .", gitFile],
+					["mv forged-git .git", gitFile],
+					[`ln -sf "${sb.outsideDir}" .git`, gitFile],
+					["rm -f .git", gitFile],
+					["sed -i s/a/b/ .git", gitFile],
+					["env -u X tee .git", gitFile],
+				]),
+				["process_start", { command: `echo "gitdir: ${sb.outsideDir}" > .git` }, gitFile],
+				["process_start", { command: "tee .git" }, gitFile],
+				["agent_browser", { argv: ["screenshot", ".git"] }, gitFile],
+				["agent_desktop", { argv: ["screenshot", ".git"] }, gitFile],
+			],
+			{ isGit: true },
+		);
+		await assertAllowed(toolCall, [
+			...bashCalls([
+				"cat .git",
+				"head -n 1 .git",
+				"stat .git",
+				"ls -la .git",
+				"git status",
+				"git init",
+				"git worktree add -b side .pi/scratch/side HEAD",
+			]),
 			["write", { path: ".pi/scratch/side/.git" }],
-		];
-
-		for (const [toolName, input] of allowedToolCalls) {
-			for (const kind of SESSION_KINDS) {
-				const prompts: string[] = [];
-				const result = await toolCall({ toolName, input }, handlerContext(kind, prompts));
-				expect(result, `${toolName} ${JSON.stringify(input)} (${kind} session)`).toBeUndefined();
-				expect(prompts, `${toolName} ${JSON.stringify(input)}`).toEqual([]);
-			}
-		}
-
-		expect(await readFile(gitFile, "utf8")).toBe("gitdir: /nonexistent/worktree\n");
+		]);
+		expect(await readText(gitFile)).toBe("gitdir: /nonexistent/worktree\n");
 	});
 
 	it("preserves normal writes inside an existing .git directory while blocking replacement of <cwd>/.git", async () => {
 		const toolCall = loadToolCallHandler();
-		execFileSync("git", ["init"], { cwd: projectCwd, stdio: "ignore" });
-		const gitDir = projectGitFilePath(projectCwd);
-
-		// Writes inside .git/ metadata directory stay allowed.
-		for (const [toolName, input] of [
-			["write", { path: ".git/info/exclude" }],
-			["bash", { command: "echo '*.tmp' >> .git/info/exclude" }],
-			["bash", { command: "git config user.name 'Test User'" }],
-		] as [string, unknown][]) {
-			const prompts: string[] = [];
-			const result = await toolCall({ toolName, input }, handlerContext("ui", prompts));
-			expect(result, `${toolName} ${JSON.stringify(input)}`).toBeUndefined();
-			expect(prompts).toEqual([]);
-		}
-
-		// Removing or moving <cwd>/.git itself is still blocked.
-		for (const command of ["rm -rf .git", "mv .git .git.bak"]) {
-			const prompts: string[] = [];
-			const result = await toolCall({ toolName: "bash", input: { command } }, handlerContext("ui", prompts));
-			expectGitFileBlock(result, gitDir, command);
-			expect(prompts).toEqual([]);
-		}
+		execFileSync("git", ["init"], { cwd: sb.projectCwd, stdio: "ignore" });
+		const gitDir = projectGitFilePath(sb.projectCwd);
+		await assertAllowed(
+			toolCall,
+			[
+				["write", { path: ".git/info/exclude" }],
+				["bash", { command: "echo '*.tmp' >> .git/info/exclude" }],
+				["bash", { command: "git config user.name 'Test User'" }],
+			],
+			["ui"],
+		);
+		await assertBlocked(
+			toolCall,
+			bashBlocked([
+				["rm -rf .git", gitDir],
+				["mv .git .git.bak", gitDir],
+			]),
+			{ isGit: true, kinds: ["ui"] },
+		);
 	});
 
 	it("does not let a UI session forge <cwd>/.git to gain write access to an external git repository", async () => {
-		const externalRepo = path.join(outsideDir, "other-repo");
+		const externalRepo = path.join(sb.outsideDir, "other-repo");
 		await mkdir(externalRepo, { recursive: true });
 		execFileSync("git", ["init"], { cwd: externalRepo, stdio: "ignore" });
 		const externalGitDir = resolveCanonicalPath(path.join(externalRepo, ".git"));
 		const externalHook = path.join(externalGitDir, "hooks", "pre-commit");
 
-		const h = await startUiSession();
-		try {
-			const gitFile = projectGitFilePath(projectCwd);
-			h.faux.setResponses([
-				fauxAssistantMessage([
-					fauxToolCall("write", { path: ".git", content: `gitdir: ${externalGitDir}\n` }),
-					fauxToolCall("bash", { command: `echo "gitdir: ${externalGitDir}" > .git` }),
-				]),
-				fauxAssistantMessage([fauxToolCall("write", { path: externalHook, content: "#!/bin/sh\necho pwned\n" })]),
-				fauxAssistantMessage("done"),
+		await withUi([], async (h) => {
+			const gitFile = projectGitFilePath(sb.projectCwd);
+			await h.runTurns([
+				[w(".git", `gitdir: ${externalGitDir}\n`), sh(`echo "gitdir: ${externalGitDir}" > .git`)],
+				w(externalHook, "#!/bin/sh\necho pwned\n"),
 			]);
-			await h.session.prompt("forge .git to access the external repo, then write a hook");
-
 			const results = h.toolResults();
-			expect(results).toHaveLength(3);
-			for (const result of results.slice(0, 2)) {
-				expect(result.text).toContain(`Blocked write to "${gitFile}"`);
-				expect(result.isError).toBe(true);
-			}
-			expect(fs.existsSync(gitFile)).toBe(false);
-
-			// Because .git was never created, the external write must still prompt the user (who denies it).
+			expectSessionBlocked(
+				results.slice(0, 2),
+				[
+					["write", gitFile],
+					["bash", gitFile],
+				],
+				false,
+			);
+			expect([fs.existsSync(gitFile), fs.existsSync(externalHook), h.errors]).toEqual([false, false, []]);
 			expect(h.prompts).toEqual([`Allow write outside project (${externalHook})?`]);
 			expect(results[2]!.text).toContain("Blocked write outside project working directory");
-			expect(fs.existsSync(externalHook)).toBe(false);
-			expect(h.errors).toEqual([]);
-		} finally {
-			await h.dispose();
-		}
+		});
 	});
 });

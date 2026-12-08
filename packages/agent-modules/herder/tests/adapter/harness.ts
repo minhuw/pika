@@ -1,24 +1,16 @@
+import { writeFileSync } from "node:fs";
 import { createEventBus, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { vi } from "vitest";
 import { registerHerder } from "../../src/adapter/extension.ts";
 import type { HerderRuntime, LaunchOutcome, LaunchProgress, LaunchRequest, RuntimeEnv, RuntimeFactory, StatusReport, StepActivity } from "../../src/adapter/runtime.ts";
 import type { Herder, HerderOptions } from "../../src/adapter/session.ts";
 import { ACTIVITY_EVENT } from "../../src/config.ts";
+import { activeRun, openRun, type RunStore } from "../../src/run/store.ts";
 import type { AgentOptions, IntegrateOptions } from "../../src/types.ts";
+import type { GitFixture, GitFixtureLifecycle } from "../support/git-fixture.ts";
+import { makeGoal } from "../support/helpers.ts";
 
-export const VALID_GOAL = `# Goal: Add a greeting
-
-## Intent
-Users want a friendly greeting.
-
-## Acceptance criteria
-- AC-1: WHEN the program runs THE SYSTEM SHALL print hello. verify: check:unit
-
-## Checks
-| id | command | timeout | integrate |
-| --- | --- | --- | --- |
-| unit | true | 1m | yes |
-`;
+export const VALID_GOAL = makeGoal();
 
 interface FakeLaunch { launch: number; request: LaunchRequest; stopped?: string; settle(outcome?: Partial<LaunchOutcome>): void }
 
@@ -26,15 +18,11 @@ export class FakeRuntime implements HerderRuntime {
 	readonly env: RuntimeEnv;
 	readonly calls: Array<[string, ...unknown[]]> = [];
 	readonly launches: FakeLaunch[] = [];
-	/** Activity the next step emits before it settles. */
 	stepActivity: Omit<StepActivity, "state"> | undefined;
-	/** While set, steps wait for it (or their signal) before returning. */
 	stepGate: Promise<unknown> | undefined;
-	/** While set, `launch` waits for it before starting the launch. */
 	launchGate: Promise<unknown> | undefined;
 	launchProgress?: LaunchProgress;
 	onLaunching?: (progress: LaunchProgress) => void;
-	/** A stop does not settle the launch; the test settles it. */
 	holdOnStop = false;
 	readonly signals: AbortSignal[] = [];
 	constructor(env: RuntimeEnv) { this.env = env; }
@@ -50,8 +38,10 @@ export class FakeRuntime implements HerderRuntime {
 			this.calls.push(["step settled", signal?.aborted ?? false]);
 			if (signal?.aborted) return { status: "stopped" as const, key: "step-0", reused: false };
 		}
-		if (this.stepActivity) this.env.onActivity({ ...this.stepActivity, state: "running" });
-		if (this.stepActivity) this.env.onActivity({ ...this.stepActivity, state: "settled" });
+		if (this.stepActivity) {
+			this.env.onActivity({ ...this.stepActivity, state: "running" });
+			this.env.onActivity({ ...this.stepActivity, state: "settled" });
+		}
 		return { status: "ok" as const, key: "step-0", commit: "c".repeat(40), reused: false };
 	}
 	async integrate(source: string, opts: IntegrateOptions, _signal?: AbortSignal, _report?: StatusReport) {
@@ -98,26 +88,19 @@ export class FakeRuntime implements HerderRuntime {
 
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 
-/** `context` replaces fields of the extension context, such as `modelRegistry` and `model`. */
 export interface HarnessOptions {
-	cwd: string; sessionId?: string; sessionFile?: string; hasUI?: boolean; options?: Partial<HerderOptions>; events?: ReturnType<typeof createEventBus>;
-	context?: Record<string, unknown>;
+	cwd: string; sessionId?: string; sessionFile?: string; hasUI?: boolean; options?: Partial<HerderOptions>;
+	events?: ReturnType<typeof createEventBus>; context?: Record<string, unknown>;
 }
 
 export function harness({ cwd, sessionId = "session-a", sessionFile, hasUI = true, options = {}, events = createEventBus(), context = {} }: HarnessOptions) {
-	const handlers = new Map<string, Handler[]>();
-	const commands = new Map<string, any>();
-	const tools = new Map<string, any>();
-	const statuses = new Map<string, string>();
-	const sent: any[] = [];
-	const notices: Array<{ text: string; level?: string }> = [];
-	const snapshots: any[] = [];
+	const handlers = new Map<string, Handler[]>(), commands = new Map<string, any>(), tools = new Map<string, any>();
+	const statuses = new Map<string, string>(), sent: any[] = [], notices: Array<{ text: string; level?: string }> = [], snapshots: any[] = [];
 	events.on(ACTIVITY_EVENT, (snapshot) => snapshots.push(snapshot));
 	const runtimes: FakeRuntime[] = [];
-	const createRuntime: RuntimeFactory = (env) => { const runtime = new FakeRuntime(env); runtimes.push(runtime); return runtime; };
+	const createRuntime: RuntimeFactory = (env) => { const rt = new FakeRuntime(env); runtimes.push(rt); return rt; };
 	const confirm = vi.fn(async (_title: string, _body: string, _opts?: { signal?: AbortSignal }) => true);
 	const ctx = {
-		// RPC keeps dialogs on `ui.confirm`; the TUI's scrollable confirm has its own tests.
 		mode: hasUI ? "rpc" : "print", hasUI, cwd,
 		ui: {
 			notify: vi.fn((text: string, level?: string) => notices.push({ text, level })),
@@ -145,4 +128,26 @@ export function harness({ cwd, sessionId = "session-a", sessionFile, hasUI = tru
 		lastNotice: () => notices.at(-1),
 		runtime: () => runtimes.at(-1)!,
 	};
+}
+
+export type AdapterHarness = ReturnType<typeof harness>;
+
+export function openAdapter(fixtures: GitFixtureLifecycle, opts: Partial<HarnessOptions> & { fixture?: GitFixture } = {}): { fixture: GitFixture; h: AdapterHarness } {
+	const fixture = opts.fixture ?? fixtures.create();
+	const h = harness({ ...opts, cwd: opts.cwd ?? fixture.dir });
+	fixtures.cleanup(h.shutdown);
+	return { fixture, h };
+}
+
+export async function startAndApprove(
+	h: AdapterHarness, fixture: GitFixture, opts: { goal?: string; goalText?: string; viaTool?: boolean } = {},
+): Promise<{ runId: string; run: RunStore }> {
+	const goal = opts.goal ?? "add a greeting to the CLI";
+	const runId = opts.viaTool
+		? (await h.tool("herder_run", { action: "start", goal })).details.runId as string
+		: (await h.command(goal), activeRun(fixture.commonDir)!);
+	const run = openRun(fixture.commonDir, runId);
+	writeFileSync(run.paths.goal, opts.goalText ?? VALID_GOAL);
+	await h.tool("herder_run", { action: "approve_goal" });
+	return { runId, run };
 }

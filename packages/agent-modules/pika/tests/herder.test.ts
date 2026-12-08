@@ -1,163 +1,101 @@
 import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { sha256 } from "../blocks.ts";
 import pikaExtension from "../index.ts";
 import { acquireUploader, currentUploader } from "../uploader.ts";
-import { MockIngest } from "./support/ingest-server.ts";
-import { readText, startSession, waitFor, Workspace } from "./support/runtime.ts";
+import { ingestSuite, readText, sleep, waitFor } from "./support/runtime.ts";
 
-let workspace: Workspace;
-let ingest: MockIngest;
-beforeEach(async () => { workspace = await Workspace.create(); ingest = await new MockIngest().start(); });
-afterEach(async () => { await ingest.stop(); await workspace.cleanup(); });
+const env = ingestSuite();
+const streamFile = (key: string) => join(env.workspace.pikaDir, "streams", `${encodeURIComponent(key)}.json`);
+const waitJournal = (run: { runId: string; journalPath: string }, extra = () => true) =>
+	waitFor(async () => env.ingest.data(`herder:${run.runId}`) === await readText(run.journalPath) && extra(), 5_000, "journal");
 
-it("uploads a Herder journal and its goal and plan, and re-uploads the goal when it changes", async () => {
-	await workspace.enable(ingest.url);
-	const runId = "20261025-200721-3af4";
-	const runDir = join(workspace.root, "herder", runId);
+async function herderRun(runId: string, opts: { dir?: string; repo?: string; title?: string; goal?: string; journal?: object } = {}) {
+	const runDir = opts.dir ?? join(env.workspace.root, "herder", runId);
 	await mkdir(runDir, { recursive: true });
-	const run = {
-		runId, runDir, journalPath: join(runDir, "journal.jsonl"), goalPath: join(runDir, "goal.md"), planPath: join(runDir, "plan.md"),
-		repo: "project", title: "Ship pika",
-	};
-	await writeFile(run.journalPath, `${JSON.stringify({ seq: 1, t: "run.started", sessionId: "parent" })}\n`);
-	await writeFile(run.goalPath, "# Goal\n\nFirst version.\n");
-	await writeFile(run.planPath, "# Plan\n");
-	let api: ExtensionAPI | undefined;
-	const h = await startSession({ workspace, extensions: [(pi) => { api = pi; }, pikaExtension] });
-	try {
-		const key = `herder:${runId}`;
-		api!.events.emit("herder:run", run);
-		await waitFor(async () => ingest.data(key) === await readText(run.journalPath) && ingest.documents.size === 2, 5_000, "journal and documents");
-		expect(ingest.streams.get(key)).toMatchObject({ kind: "herder-journal", path: run.journalPath, meta: { runId, repo: "project", title: "Ship pika" } });
-		expect(ingest.documents.get(`herder:${runId}:goal.md`)).toMatchObject({ kind: "herder-goal", runId, content: "# Goal\n\nFirst version.\n" });
-		expect(ingest.documents.get(`herder:${runId}:plan.md`)).toMatchObject({ kind: "herder-plan", runId, content: "# Plan\n" });
-
-		// A partial last line waits until it is complete; repeated events are harmless.
-		await appendFile(run.journalPath, `${JSON.stringify({ seq: 2, t: "step.started", sessionId: "child", sessionFile: "/tmp/child.jsonl" })}\n{"seq":3,`);
-		api!.events.emit("herder:run", run);
-		api!.events.emit("herder:run", run);
-		const complete = (await readText(run.journalPath)).slice(0, (await readText(run.journalPath)).lastIndexOf("\n") + 1);
-		await waitFor(() => ingest.data(key) === complete, 5_000, "complete lines");
-		await new Promise((resolve) => setTimeout(resolve, 300));
-		expect(ingest.data(key)).toBe(complete);
-
-		await appendFile(run.journalPath, `"t":"run.completed"}\n`);
-		await writeFile(run.goalPath, "# Goal\n\nSecond version.\n");
-		api!.events.emit("herder:run", run);
-		await waitFor(async () => ingest.data(key) === await readText(run.journalPath)
-			&& ingest.documents.get(`herder:${runId}:goal.md`)?.content === "# Goal\n\nSecond version.\n", 5_000, "changed goal");
-		const uploads = (name: string) => ingest.documentUploads.filter((document) => document.key === `herder:${runId}:${name}`).length;
-		expect(uploads("goal.md")).toBe(2);
-		expect(uploads("plan.md")).toBe(1);
-		expect(ingest.conflicts).toEqual([]);
-		expect(h.errors).toEqual([]);
-	} finally { await h.shutdown(); }
-}, 20_000);
-
-it("ignores Herder runs from an excluded session or with an excluded run directory", async () => {
-	const secret = join(workspace.root, "secret");
-	const runDir = join(secret, ".git", "herder", "run-1");
-	await mkdir(runDir, { recursive: true });
-	const other = join(workspace.root, "herder", "run-2");
-	await mkdir(other, { recursive: true });
-	await workspace.enable(ingest.url, { exclude: [secret] });
-	const runFor = (dir: string, runId: string) => ({
-		runId, runDir: dir, journalPath: join(dir, "journal.jsonl"), goalPath: join(dir, "goal.md"), planPath: join(dir, "plan.md"), repo: "secret", title: "Secret",
-	});
-	const excludedRun = runFor(runDir, "run-1");
-	const otherRun = runFor(other, "run-2");
-	for (const run of [excludedRun, otherRun]) {
-		await writeFile(run.journalPath, `${JSON.stringify({ seq: 1, t: "run.started" })}\n`);
-		await writeFile(run.goalPath, "# Goal\n");
-		await writeFile(run.planPath, "# Plan\n");
-	}
-	let excludedApi: ExtensionAPI | undefined;
-	let mainApi: ExtensionAPI | undefined;
-	const excluded = await startSession({ workspace, cwd: secret, extensions: [(pi) => { excludedApi = pi; }, pikaExtension] });
-	const main = await startSession({ workspace, faux: excluded.faux, extensions: [(pi) => { mainApi = pi; }, pikaExtension] });
-	try {
-		excludedApi!.events.emit("herder:run", otherRun);
-		mainApi!.events.emit("herder:run", excludedRun);
-		await new Promise((resolve) => setTimeout(resolve, 1_500));
-		expect([...ingest.streams.keys()].filter((key) => key.startsWith("herder:"))).toEqual([]);
-		expect(ingest.documents.size).toBe(0);
-		expect(excluded.errors).toEqual([]);
-		expect(main.errors).toEqual([]);
-	} finally { await main.shutdown(); await excluded.shutdown(); }
-}, 20_000);
-
-/** A Herder run under the workspace, with a journal, goal, and plan. */
-async function herderRun(runId: string) {
-	const runDir = join(workspace.root, "herder", runId);
-	await mkdir(runDir, { recursive: true });
-	const run = { runId, runDir, journalPath: join(runDir, "journal.jsonl"), goalPath: join(runDir, "goal.md"), planPath: join(runDir, "plan.md"), repo: "project", title: "Again" };
-	await writeFile(run.journalPath, `${JSON.stringify({ seq: 1, t: "run.started" })}\n`);
-	await writeFile(run.goalPath, "# Goal\n");
-	await writeFile(run.planPath, "# Plan\n");
+	const run = { runId, runDir, journalPath: join(runDir, "journal.jsonl"), goalPath: join(runDir, "goal.md"), planPath: join(runDir, "plan.md"), repo: opts.repo ?? "project", title: opts.title ?? "Again" };
+	await Promise.all([writeFile(run.journalPath, `${JSON.stringify(opts.journal ?? { seq: 1, t: "run.started" })}\n`), writeFile(run.goalPath, opts.goal ?? "# Goal\n"), writeFile(run.planPath, "# Plan\n")]);
 	return run;
 }
+async function openWithApi(opts: Parameters<typeof env.open>[0] = {}) {
+	let api!: ExtensionAPI;
+	const h = await env.open({ ...opts, extensions: [(pi) => { api = pi; }, pikaExtension] });
+	return { h, api };
+}
 
-const streamFile = (key: string) => join(workspace.pikaDir, "streams", `${encodeURIComponent(key)}.json`);
+it("uploads a Herder journal and its goal and plan, and re-uploads the goal when it changes", async () => {
+	await env.workspace.enable(env.ingest.url);
+	const run = await herderRun("20261025-200721-3af4", { title: "Ship pika", goal: "# Goal\n\nFirst version.\n", journal: { seq: 1, t: "run.started", sessionId: "parent" } });
+	const [key, { h, api }] = [`herder:${run.runId}`, await openWithApi()];
+	api.events.emit("herder:run", run);
+	await waitJournal(run, () => env.ingest.documents.size === 2);
+	expect([env.ingest.streams.get(key), env.ingest.documents.get(`${key}:goal.md`), env.ingest.documents.get(`${key}:plan.md`)]).toEqual([
+		expect.objectContaining({ kind: "herder-journal", path: run.journalPath, meta: expect.objectContaining({ runId: run.runId, repo: "project", title: "Ship pika" }) }),
+		expect.objectContaining({ kind: "herder-goal", runId: run.runId, content: "# Goal\n\nFirst version.\n" }),
+		expect.objectContaining({ kind: "herder-plan", runId: run.runId, content: "# Plan\n" }),
+	]);
+	await appendFile(run.journalPath, `${JSON.stringify({ seq: 2, t: "step.started", sessionId: "child", sessionFile: "/tmp/child.jsonl" })}\n{"seq":3,`);
+	api.events.emit("herder:run", run); api.events.emit("herder:run", run);
+	const raw = await readText(run.journalPath);
+	const complete = raw.slice(0, raw.lastIndexOf("\n") + 1);
+	await waitFor(() => env.ingest.data(key) === complete, 5_000, "complete lines");
+	await sleep(300);
+	expect(env.ingest.data(key)).toBe(complete);
+
+	await appendFile(run.journalPath, `"t":"run.completed"}\n`);
+	await writeFile(run.goalPath, "# Goal\n\nSecond version.\n");
+	api.events.emit("herder:run", run);
+	await waitJournal(run, () => env.ingest.documents.get(`${key}:goal.md`)?.content === "# Goal\n\nSecond version.\n");
+	const uploads = (name: string) => env.ingest.documentUploads.filter((d) => d.key === `${key}:${name}`).length;
+	expect([uploads("goal.md"), uploads("plan.md"), env.ingest.conflicts, h.errors]).toEqual([2, 1, [], []]);
+});
+
+it("ignores Herder runs from an excluded session or with an excluded run directory", async () => {
+	const secret = join(env.workspace.root, "secret");
+	await env.workspace.enable(env.ingest.url, { exclude: [secret] });
+	const excludedRun = await herderRun("run-1", { dir: join(secret, ".git", "herder", "run-1"), repo: "secret", title: "Secret" });
+	const otherRun = await herderRun("run-2", { repo: "secret", title: "Secret" });
+	const [excluded, main] = [await openWithApi({ cwd: secret }), await openWithApi()];
+	excluded.api.events.emit("herder:run", otherRun); main.api.events.emit("herder:run", excludedRun);
+	await sleep(1_500);
+	expect([[...env.ingest.streams.keys()].filter((k) => k.startsWith("herder:")), env.ingest.documents.size, excluded.h.errors, main.h.errors]).toEqual([[], 0, [], []]);
+});
 
 it("does not upload an acknowledged goal and plan again from a fresh uploader or a new session for the same server", async () => {
-	await workspace.enable(ingest.url);
+	await env.workspace.enable(env.ingest.url);
 	const run = await herderRun("20261026-130000-a11c");
-	const key = `herder:${run.runId}`;
-	let api: ExtensionAPI | undefined;
-	const first = await startSession({ workspace, extensions: [(pi) => { api = pi; }, pikaExtension] });
-	try {
-		api!.events.emit("herder:run", run);
-		await waitFor(async () => ingest.data(key) === await readText(run.journalPath) && ingest.documents.size === 2, 5_000, "the run");
-		await waitFor(async () => Object.keys(JSON.parse(await readText(streamFile(key))).docs ?? {}).length === 2, 5_000, "the acknowledged documents on disk");
-		expect(JSON.parse(await readText(streamFile(key))).docsUrl).toBe(ingest.url);
-
-		// A login with the same server and token starts a fresh uploader.
-		const fresh = acquireUploader(currentUploader()!.options, true);
-		await fresh.ready;
-		api!.events.emit("herder:run", run);
-		await appendFile(run.journalPath, `${JSON.stringify({ seq: 2, t: "step.started" })}\n`);
-		await waitFor(async () => ingest.data(key) === await readText(run.journalPath), 5_000, "the journal from the fresh uploader");
-	} finally { await first.shutdown(); }
-
-	const second = await startSession({ workspace, faux: first.faux, extensions: [(pi) => { api = pi; }, pikaExtension] });
-	try {
-		api!.events.emit("herder:run", run);
-		await appendFile(run.journalPath, `${JSON.stringify({ seq: 3, t: "run.completed" })}\n`);
-		await waitFor(async () => ingest.data(key) === await readText(run.journalPath), 5_000, "the journal from the new session");
-		await new Promise((resolve) => setTimeout(resolve, 500));
-		expect(ingest.documentUploads.map((document) => document.key).sort()).toEqual([`${key}:goal.md`, `${key}:plan.md`]);
-		expect(second.errors).toEqual([]);
-	} finally { await second.shutdown(); }
-}, 20_000);
+	const [key, first] = [`herder:${run.runId}`, await openWithApi()];
+	first.api.events.emit("herder:run", run);
+	await waitJournal(run, () => env.ingest.documents.size === 2);
+	await waitFor(async () => Object.keys(JSON.parse(await readText(streamFile(key))).docs ?? {}).length === 2, 5_000, "acknowledged docs");
+	expect(JSON.parse(await readText(streamFile(key))).docsUrl).toBe(env.ingest.url);
+	await acquireUploader(currentUploader()!.options, true).ready;
+	first.api.events.emit("herder:run", run);
+	await appendFile(run.journalPath, `${JSON.stringify({ seq: 2, t: "step.started" })}\n`);
+	await waitJournal(run); await first.h.shutdown();
+	const second = await openWithApi({ faux: first.h.faux });
+	second.api.events.emit("herder:run", run);
+	await appendFile(run.journalPath, `${JSON.stringify({ seq: 3, t: "run.completed" })}\n`);
+	await waitJournal(run); await sleep(500);
+	expect([env.ingest.documentUploads.map((d) => d.key).sort(), second.h.errors]).toEqual([[`${key}:goal.md`, `${key}:plan.md`], []]);
+});
 
 it("counts documents acknowledged before docsUrl existed as the server's that recorded the acknowledged hashes", async () => {
-	const other = "http://127.0.0.1:9/pika";
-	const cases = [{ ackedBy: ingest.url, uploads: 0 }, { ackedBy: other, uploads: 2 }];
-	for (const [index, { ackedBy, uploads }] of cases.entries()) {
-		await workspace.enable(ingest.url);
-		const run = await herderRun(`20261026-14000${index}-0ld${index}`);
+	for (const [i, { ackedBy, uploads }] of [{ ackedBy: env.ingest.url, uploads: 0 }, { ackedBy: "http://127.0.0.1:9/pika", uploads: 2 }].entries()) {
+		await env.workspace.enable(env.ingest.url);
+		const run = await herderRun(`20261026-14000${i}-0ld${i}`);
 		const key = `herder:${run.runId}`;
-		// State as pika 0.1 wrote it: the documents' hashes with no server of their own.
-		await mkdir(join(workspace.pikaDir, "streams"), { recursive: true });
-		await writeFile(join(workspace.pikaDir, "acked.log"), `# ${ackedBy}\n`);
+		await mkdir(join(env.workspace.pikaDir, "streams"), { recursive: true });
+		await writeFile(join(env.workspace.pikaDir, "acked.log"), `# ${ackedBy}\n`);
 		await writeFile(streamFile(key), JSON.stringify({
 			key, kind: "herder-journal", path: run.journalPath, length: 0, meta: { runId: run.runId, goalPath: run.goalPath, planPath: run.planPath },
 			docs: { [`${key}:goal.md`]: sha256("# Goal\n"), [`${key}:plan.md`]: sha256("# Plan\n") }, updatedAt: new Date().toISOString(),
 		}));
-		const before = ingest.documentUploads.length;
-		let api: ExtensionAPI | undefined;
-		const h = await startSession({ workspace, extensions: [(pi) => { api = pi; }, pikaExtension] });
-		try {
-			api!.events.emit("herder:run", run);
-			await waitFor(async () => ingest.data(key) === await readText(run.journalPath), 5_000, "the journal");
-			await new Promise((resolve) => setTimeout(resolve, 500));
-			expect(ingest.documentUploads.length - before).toBe(uploads);
-			// The upgraded state names the server that acknowledged its documents.
-			expect(JSON.parse(await readText(streamFile(key))).docsUrl).toBe(ingest.url);
-			expect(h.errors).toEqual([]);
-		} finally { await h.shutdown(); }
+		const [before, { h, api }] = [env.ingest.documentUploads.length, await openWithApi()];
+		api.events.emit("herder:run", run); await waitJournal(run); await sleep(500);
+		expect([env.ingest.documentUploads.length - before, JSON.parse(await readText(streamFile(key))).docsUrl, h.errors]).toEqual([uploads, env.ingest.url, []]);
+		await h.shutdown();
 	}
-}, 20_000);
+});

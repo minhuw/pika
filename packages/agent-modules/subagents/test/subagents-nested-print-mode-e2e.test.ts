@@ -1,524 +1,256 @@
-/**
- * subagents-nested-print-mode-e2e.test.ts — remaining real-session coverage for
- * opt-in nested delegation after #164 landed.
- *
- * `test/nested-delegation-e2e.test.ts` already pins the happy path (tool
- * admission + two-hop foreground return + background poll/transcript). This
- * file covers the production-boundary cases that suite still leaves open:
- * default-off injection, depth-cap tool stripping, background parent holds
- * while a child nests, and cross-parent ownership denial against the published
- * root manager lifecycle.
- *
- * Extracted from codesoda/pi-subagents#2 (test-only follow-up to #164) and
- * reconciled with the merged #164 frontmatter contract (`allowed_subagents`
- * opt-in; no nested tools injected at the depth cap).
- */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { type Context, getCurrentSystemPrompt, getCurrentTools, type Tool, type ToolCall } from "@earendil-works/pi-ai";
+import { type Context, fauxToolCall, getCurrentSystemPrompt, getCurrentTools, type Tool } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { registerAgents } from "../src/agent-types.js";
 import { loadCustomAgents } from "../src/custom-agents.js";
-import {
-  agentCall,
-  type FauxResponder,
-  type PrintModeRun,
-  runPrintMode,
-} from "./helpers/print-mode-runner.js";
+import { agentCall, type FauxResponder, invokedToolNames, type PrintModeRun, runPrintMode } from "./helpers/print-mode-runner.js";
+import { createTempDirs, deferred, firstUserText, isPending, sleep, toolResultTexts, writeAgentFile } from "./helpers/suite-b-fixtures.js";
 
 vi.setConfig({ testTimeout: 30_000 });
 
 const NESTED_TOOLS = ["Agent", "get_subagent_result", "steer_subagent"];
+const tools = (ctx: Context) => getCurrentTools(ctx.messages).map((t) => t.name);
+const resultsOf = (ctx: Context, name: string) => toolResultTexts(ctx).flatMap((r) => (r.name === name ? [r.text] : []));
+const lastResult = (ctx: Context, name: string) => resultsOf(ctx, name).at(-1) ?? "";
+const nestedToolsIn = (names: string[] | undefined) => (names ?? []).filter((n) => NESTED_TOOLS.includes(n));
+const spawn = (type: string, prompt: string, bg = false, desc = prompt, id?: string) =>
+	agentCall({ subagent_type: type, description: desc, prompt, run_in_background: bg }, id ? { id } : undefined);
+const delegateOnce = (ctx: Context, type: string, prompt: string, desc: string) =>
+	resultsOf(ctx, "Agent").length === 0 ? spawn(type, prompt, false, desc) : lastResult(ctx, "Agent");
+const getResult = (agent_id: string, id: string, wait?: boolean) =>
+	fauxToolCall("get_subagent_result", wait ? { agent_id, wait } : { agent_id }, { id });
 
-function userPrompt(ctx: Context): string {
-  for (const message of ctx.messages) {
-    if (message.role !== "user") continue;
-    const content = (message as { content?: unknown }).content;
-    if (typeof content === "string") return content;
-    if (Array.isArray(content)) {
-      const text = content.find(
-        (block: { type?: string; text?: string }) => block.type === "text",
-      ) as { text?: string } | undefined;
-      if (text?.text) return text.text;
-    }
-  }
-  return "";
+function extractId(text: string, label: string): string {
+	const id = text.match(/Agent ID: ([^\s]+)/)?.[1];
+	if (!id) throw new Error(`No ${label} ID in: ${text}`);
+	return id;
 }
 
-function tools(ctx: Context): string[] {
-  return getCurrentTools(ctx.messages).map((tool) => tool.name);
-}
-
-function toolResults(ctx: Context, name: string): string[] {
-  return ctx.messages.flatMap((message) => {
-    if (
-      message.role !== "toolResult" ||
-      (message as { toolName?: string }).toolName !== name
-    ) {
-      return [];
-    }
-    const content = (message as { content?: unknown }).content;
-    if (!Array.isArray(content)) return [];
-    return [
-      content
-        .map((block: { type?: string; text?: string }) =>
-          block.type === "text" ? (block.text ?? "") : "",
-        )
-        .join(""),
-    ];
-  });
-}
-
-function nestedToolsIn(toolNames: string[] | undefined): string[] {
-  return (toolNames ?? []).filter((name) => NESTED_TOOLS.includes(name));
-}
-
-async function waitForChildReady(
-  ready: Promise<void>,
-  timeoutMs: number,
-): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    await Promise.race([
-      ready,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () =>
-            reject(
-              new Error(
-                `Nested child did not enter its deferred response within ${timeoutMs}ms`,
-              ),
-            ),
-          timeoutMs,
-        );
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
-function lastToolResult(ctx: Context, name: string): string {
-  const results = toolResults(ctx, name);
-  return results[results.length - 1] ?? "";
-}
-
-function toolCall(
-  name: string,
-  args: Record<string, unknown>,
-  id: string,
-): ToolCall {
-  return { type: "toolCall", id, name, arguments: args } as ToolCall;
-}
-
-function writeAgents(cwd: string, agents: Record<string, string>): void {
-  const dir = join(cwd, ".pi", "agents");
-  mkdirSync(dir, { recursive: true });
-  for (const [name, frontmatter] of Object.entries(agents)) {
-    writeFileSync(
-      join(dir, `${name}.md`),
-      `---\ndescription: ${name}\n${frontmatter}---\n${name} agent\n`,
-    );
-  }
-}
-
-async function runWithAgents(
-  agents: Record<string, string>,
-  respond: FauxResponder,
-  options: { prompt: string; maxModelCalls?: number; hold?: boolean } = {
-    prompt: "root",
-  },
-): Promise<{ run: PrintModeRun; cwd: string }> {
-  const cwd = mkdtempSync(join(tmpdir(), "subagents-nested-e2e-"));
-  writeAgents(cwd, agents);
-  const run = await runPrintMode({
-    ...options,
-    cwd,
-    respond,
-    // Pinned faux: every case here scripts exact tool calls, so the pre-publish
-    // smoke's global `PI_E2E_LIVE=1` must not swap a real model in.
-    live: false,
-    beforeRun: () => registerAgents(loadCustomAgents(cwd)),
-  });
-  return { run, cwd };
+async function waitForChildReady(ready: Promise<void>, ms: number): Promise<void> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await Promise.race([
+			ready,
+			new Promise<never>((_, rej) => {
+				timer = setTimeout(() => rej(new Error(`Nested child did not enter its deferred response within ${ms}ms`)), ms);
+			}),
+		]);
+	} finally {
+		if (timer) clearTimeout(timer);
+	}
 }
 
 describe("PR #164 nested agents through the real print-mode boundary", () => {
-  let run: PrintModeRun | undefined;
-  let cwd: string | undefined;
+	const tmp = createTempDirs("subagents-nested-e2e-");
+	let run: PrintModeRun | undefined;
 
-  afterEach(async () => {
-    await run?.dispose();
-    run = undefined;
-    if (cwd) rmSync(cwd, { recursive: true, force: true });
-    cwd = undefined;
-  });
+	afterEach(async () => {
+		await run?.dispose();
+		run = undefined;
+		tmp.cleanup();
+	});
 
-  it("does not inject nested orchestration tools into a custom agent by default", async () => {
-    const observed = new Map<string, string[]>();
-    ({ run, cwd } = await runWithAgents(
-      { plain: "" },
-      (ctx) => {
-        const route = userPrompt(ctx);
-        if (route === "plain-child") {
-          observed.set(route, tools(ctx));
-          return "PLAIN_CHILD_RESULT";
-        }
-        if (toolResults(ctx, "Agent").length === 0) {
-          return agentCall({
-            subagent_type: "plain",
-            description: "plain child",
-            prompt: "plain-child",
-            run_in_background: false,
-          });
-        }
-        return lastToolResult(ctx, "Agent");
-      },
-      { prompt: "root-default" },
-    ));
+	async function runWithAgents(
+		agents: Record<string, string>,
+		respond: FauxResponder,
+		options: { prompt: string; maxModelCalls?: number; hold?: boolean } = { prompt: "root" },
+	): Promise<PrintModeRun> {
+		const cwd = tmp.dir();
+		for (const [name, fm] of Object.entries(agents)) writeAgentFile(cwd, name, `---\ndescription: ${name}\n${fm}---\n${name} agent\n`);
+		run = await runPrintMode({ ...options, cwd, respond, live: false, beforeRun: () => registerAgents(loadCustomAgents(cwd)) });
+		return run;
+	}
 
-    expect(run.responseText).toContain("PLAIN_CHILD_RESULT");
-    expect(observed.get("plain-child")).toBeDefined();
-    expect(nestedToolsIn(observed.get("plain-child"))).toEqual([]);
-  });
+	it("does not inject nested orchestration tools into a custom agent by default", async () => {
+		const observed = new Map<string, string[]>();
+		const res = await runWithAgents(
+			{ plain: "" },
+			(ctx) => {
+				const route = firstUserText(ctx);
+				if (route !== "plain-child") return delegateOnce(ctx, "plain", "plain-child", "plain child");
+				observed.set(route, tools(ctx));
+				return "PLAIN_CHILD_RESULT";
+			},
+			{ prompt: "root-default" },
+		);
 
-  it("lets the built-in worker delegate to recon only, and recon not at all", async () => {
-    // Upstream gives its built-in general-purpose nested tools for every type
-    // (#448); locally worker may spawn recon and nothing else.
-    const observed = new Map<string, string[]>();
-    let workerAgentTool: Tool | undefined;
-    let workerPrompt = "";
-    let workerResults: string[] = [];
-    const routes = new Set<string>();
-    ({ run, cwd } = await runWithAgents(
-      {},
-      (ctx) => {
-        const route = userPrompt(ctx);
-        routes.add(route);
-        if (route === "explore-child") {
-          observed.set(route, tools(ctx));
-          return "explore-child done";
-        }
-        if (route === "worker-child") {
-          observed.set(route, tools(ctx));
-          workerAgentTool = getCurrentTools(ctx.messages).find((tool) => tool.name === "Agent");
-          workerPrompt = getCurrentSystemPrompt(ctx.messages);
-          const attempts = toolResults(ctx, "Agent");
-          const next = ["worker", "council-caspar", "recon"][attempts.length];
-          if (next) {
-            return agentCall(
-              { subagent_type: next, description: `try ${next}`, prompt: next === "recon" ? "explore-child" : `${next}-nested`, run_in_background: false },
-              { id: `nested-${next}` },
-            );
-          }
-          workerResults = attempts;
-          return "worker-child done";
-        }
-        if (toolResults(ctx, "Agent").length === 0) {
-          return agentCall({ subagent_type: "worker", description: "worker", prompt: "worker-child", run_in_background: false });
-        }
-        return "root done";
-      },
-      { prompt: "root-builtins", maxModelCalls: 16 },
-    ));
+		expect(res.responseText).toContain("PLAIN_CHILD_RESULT");
+		expect(observed.get("plain-child")).toBeDefined();
+		expect(nestedToolsIn(observed.get("plain-child"))).toEqual([]);
+	});
 
-    expect(run.responseText).toContain("root done");
-    expect(observed.get("worker-child")).toEqual(expect.arrayContaining(NESTED_TOOLS));
-    // The nested tool advertises recon only and no model override.
-    const schema = JSON.stringify(workerAgentTool?.parameters);
-    expect(schema).toContain("Available: recon.");
-    expect(workerAgentTool?.parameters).not.toHaveProperty("properties.model");
-    expect(workerPrompt).toContain("do not re-delegate your entire assignment");
-    expect(workerResults).toHaveLength(3);
-    expect(workerResults[0]).toContain('Nested agent type "worker" is not allowed for this parent. Allowed: recon.');
-    expect(workerResults[1]).toContain('Unknown or disabled nested agent type: "council-caspar". Allowed: recon.');
-    expect(workerResults[2]).toContain("explore-child done");
-    expect(routes.has("worker-nested")).toBe(false);
-    expect(routes.has("council-caspar-nested")).toBe(false);
-    expect(observed.get("explore-child")).toBeDefined();
-    expect(nestedToolsIn(observed.get("explore-child"))).toEqual([]);
-  });
+	it("lets the built-in worker delegate to recon only, and recon not at all", async () => {
+		const observed = new Map<string, string[]>();
+		let workerAgentTool: Tool | undefined;
+		let workerPrompt = "";
+		let workerResults: string[] = [];
+		const routes = new Set<string>();
+		const res = await runWithAgents(
+			{},
+			(ctx) => {
+				const route = firstUserText(ctx);
+				routes.add(route);
+				if (route === "explore-child") {
+					observed.set(route, tools(ctx));
+					return "explore-child done";
+				}
+				if (route === "worker-child") {
+					observed.set(route, tools(ctx));
+					workerAgentTool = getCurrentTools(ctx.messages).find((t) => t.name === "Agent");
+					workerPrompt = getCurrentSystemPrompt(ctx.messages);
+					const attempts = resultsOf(ctx, "Agent");
+					const next = ["worker", "council-caspar", "recon"][attempts.length];
+					if (next) return spawn(next, next === "recon" ? "explore-child" : `${next}-nested`, false, `try ${next}`, `nested-${next}`);
+					workerResults = attempts;
+					return "worker-child done";
+				}
+				return resultsOf(ctx, "Agent").length === 0 ? spawn("worker", "worker-child", false, "worker") : "root done";
+			},
+			{ prompt: "root-builtins", maxModelCalls: 16 },
+		);
 
-  it("strips nested tools at the depth cap instead of injecting always-failing ones", async () => {
-    // Default maxSubagentDepth is 2: main(0) → level_one(1) → level_two(2).
-    // #164 injects nested tools only while depth < max, so the agent at the cap
-    // never sees Agent/get/steer even when it opts in via allowed_subagents.
-    const observed = new Map<string, string[]>();
-    ({ run, cwd } = await runWithAgents(
-      {
-        level_one: "allowed_subagents: level_two\n",
-        level_two: "allowed_subagents: level_three\n",
-        level_three: "",
-      },
-      (ctx) => {
-        const route = userPrompt(ctx);
-        observed.set(route, tools(ctx));
-        if (route === "level_three-child") return "UNEXPECTED_LEVEL_THREE";
-        if (route === "level_two-child") {
-          const nested = nestedToolsIn(tools(ctx));
-          // Cap agents must complete directly — they have no nested tools.
-          return `AT_CAP tools=${nested.length === 0 ? "none" : nested.join(",")}`;
-        }
-        if (route === "level_one-child") {
-          if (toolResults(ctx, "Agent").length === 0) {
-            return agentCall({
-              subagent_type: "level_two",
-              description: "allowed level",
-              prompt: "level_two-child",
-              run_in_background: false,
-            });
-          }
-          return lastToolResult(ctx, "Agent");
-        }
-        if (toolResults(ctx, "Agent").length === 0) {
-          return agentCall({
-            subagent_type: "level_one",
-            description: "recursive chain",
-            prompt: "level_one-child",
-            run_in_background: false,
-          });
-        }
-        return lastToolResult(ctx, "Agent");
-      },
-      { prompt: "root-depth", maxModelCalls: 24 },
-    ));
+		expect(res.responseText).toContain("root done");
+		expect(observed.get("worker-child")).toEqual(expect.arrayContaining(NESTED_TOOLS));
+		expect(JSON.stringify(workerAgentTool?.parameters)).toContain("Available: recon.");
+		expect(workerAgentTool?.parameters).not.toHaveProperty("properties.model");
+		expect(workerPrompt).toContain("do not re-delegate your entire assignment");
+		expect(workerResults).toHaveLength(3);
+		expect(workerResults[0]).toContain('Nested agent type "worker" is not allowed for this parent. Allowed: recon.');
+		expect(workerResults[1]).toContain('Unknown or disabled nested agent type: "council-caspar". Allowed: recon.');
+		expect(workerResults[2]).toContain("explore-child done");
+		expect(routes.has("worker-nested")).toBe(false);
+		expect(routes.has("council-caspar-nested")).toBe(false);
+		expect(observed.get("explore-child")).toBeDefined();
+		expect(nestedToolsIn(observed.get("explore-child"))).toEqual([]);
+	});
 
-    expect(run.responseText).toContain("AT_CAP tools=none");
-    expect(observed.get("level_one-child")).toEqual(
-      expect.arrayContaining(NESTED_TOOLS),
-    );
-    expect(nestedToolsIn(observed.get("level_two-child"))).toEqual([]);
-    expect(observed.has("level_three-child")).toBe(false);
-  });
+	it("strips nested tools at the depth cap instead of injecting always-failing ones", async () => {
+		const observed = new Map<string, string[]>();
+		const res = await runWithAgents(
+			{ level_one: "allowed_subagents: level_two\n", level_two: "allowed_subagents: level_three\n", level_three: "" },
+			(ctx) => {
+				const route = firstUserText(ctx);
+				observed.set(route, tools(ctx));
+				if (route === "level_three-child") return "UNEXPECTED_LEVEL_THREE";
+				if (route === "level_two-child") {
+					const nested = nestedToolsIn(tools(ctx));
+					return `AT_CAP tools=${nested.length === 0 ? "none" : nested.join(",")}`;
+				}
+				if (route === "level_one-child") return delegateOnce(ctx, "level_two", "level_two-child", "allowed level");
+				return delegateOnce(ctx, "level_one", "level_one-child", "recursive chain");
+			},
+			{ prompt: "root-depth", maxModelCalls: 24 },
+		);
 
-  it("holds a background child while it performs real nested delegation", async () => {
-    const calls = new Map<string, number>();
-    ({ run, cwd } = await runWithAgents(
-      {
-        background_delegator: "allowed_subagents: background_grandchild\n",
-        background_grandchild: "",
-      },
-      async (ctx) => {
-        const route = userPrompt(ctx);
-        calls.set(route, (calls.get(route) ?? 0) + 1);
-        if (route === "background-grandchild-child") {
-          await new Promise((resolve) => setTimeout(resolve, 50));
-          return "BACKGROUND_NESTED_RESULT";
-        }
-        if (route === "background-delegator-child") {
-          if (toolResults(ctx, "Agent").length === 0) {
-            return agentCall({
-              subagent_type: "background_grandchild",
-              description: "nested foreground work",
-              prompt: "background-grandchild-child",
-              run_in_background: false,
-            });
-          }
-          return lastToolResult(ctx, "Agent");
-        }
-        const agents = toolResults(ctx, "Agent");
-        if (agents.length === 0) {
-          return agentCall({
-            subagent_type: "background_delegator",
-            description: "background nested work",
-            prompt: "background-delegator-child",
-            run_in_background: true,
-          });
-        }
-        if (toolResults(ctx, "get_subagent_result").length === 0) {
-          const id = agents[0].match(/Agent ID: ([^\s]+)/)?.[1];
-          if (!id) throw new Error(`No background agent ID in: ${agents[0]}`);
-          return toolCall(
-            "get_subagent_result",
-            { agent_id: id, wait: true },
-            "get-background-result",
-          );
-        }
-        return lastToolResult(ctx, "get_subagent_result");
-      },
-      { prompt: "root-background", maxModelCalls: 24 },
-    ));
+		expect(res.responseText).toContain("AT_CAP tools=none");
+		expect(observed.get("level_one-child")).toEqual(expect.arrayContaining(NESTED_TOOLS));
+		expect(nestedToolsIn(observed.get("level_two-child"))).toEqual([]);
+		expect(observed.has("level_three-child")).toBe(false);
+	});
 
-    expect(run.responseText).toContain("BACKGROUND_NESTED_RESULT");
-    expect(calls.get("background-delegator-child")).toBe(2);
-    expect(calls.get("background-grandchild-child")).toBe(1);
-    expect(
-      run.parentSession.messages.some(
-        (message) =>
-          message.role === "assistant" &&
-          message.content.some(
-            (block) =>
-              block.type === "toolCall" && block.name === "get_subagent_result",
-          ),
-      ),
-    ).toBe(true);
-  });
+	it("holds a background child while it performs real nested delegation", async () => {
+		const calls = new Map<string, number>();
+		const res = await runWithAgents(
+			{ background_delegator: "allowed_subagents: background_grandchild\n", background_grandchild: "" },
+			async (ctx) => {
+				const route = firstUserText(ctx);
+				calls.set(route, (calls.get(route) ?? 0) + 1);
+				if (route === "background-grandchild-child") {
+					await sleep(50);
+					return "BACKGROUND_NESTED_RESULT";
+				}
+				if (route === "background-delegator-child") {
+					return delegateOnce(ctx, "background_grandchild", "background-grandchild-child", "nested foreground work");
+				}
+				const agents = resultsOf(ctx, "Agent");
+				if (agents.length === 0) return spawn("background_delegator", "background-delegator-child", true, "background nested work");
+				if (resultsOf(ctx, "get_subagent_result").length === 0) {
+					return getResult(extractId(agents[0], "background agent"), "get-background-result", true);
+				}
+				return lastResult(ctx, "get_subagent_result");
+			},
+			{ prompt: "root-background", maxModelCalls: 24 },
+		);
 
-  it("keeps nested get and steer ownership-scoped to the calling parent", async () => {
-    // #164 aborts nested children when their owner settles, so the owner must
-    // stay running while a foreign peer probes the live nested record. Spawn
-    // both owner and probe as top-level background agents (hold:false so the
-    // root can continue); the nested tools themselves enforce ownership.
-    const probeResults: { get?: string; steer?: string } = {};
-    let ownedChildBlocked = false;
-    let releaseOwnedChild = () => {};
-    let releaseOwner = () => {};
-    let ownedChildEntered!: () => void;
-    let ownerHolding!: () => void;
-    let nestedId = "";
-    const ownedChildReady = new Promise<void>((resolve) => {
-      ownedChildEntered = resolve;
-    });
-    const ownedChildRelease = new Promise<void>((resolve) => {
-      releaseOwnedChild = resolve;
-    });
-    const ownerHold = new Promise<void>((resolve) => {
-      releaseOwner = resolve;
-    });
-    const ownerHoldingReady = new Promise<void>((resolve) => {
-      ownerHolding = resolve;
-    });
-    let waitForAll: Promise<void> | undefined;
+		expect(res.responseText).toContain("BACKGROUND_NESTED_RESULT");
+		expect(calls.get("background-delegator-child")).toBe(2);
+		expect(calls.get("background-grandchild-child")).toBe(1);
+		expect(invokedToolNames(res.parentSession)).toContain("get_subagent_result");
+	});
 
-    try {
-      ({ run, cwd } = await runWithAgents(
-        {
-          owner: "allowed_subagents: owned_child\n",
-          // Unrestricted nested allowlist — still ownership-scoped at runtime.
-          probe: "allowed_subagents: all\n",
-          owned_child: "",
-        },
-        async (ctx) => {
-          const route = userPrompt(ctx);
-          if (route === "owned-child") {
-            ownedChildBlocked = true;
-            ownedChildEntered();
-            await ownedChildRelease;
-            return "OWNED_NESTED_RESULT";
-          }
-          if (route === "owner-child") {
-            const agents = toolResults(ctx, "Agent");
-            if (agents.length === 0) {
-              return agentCall({
-                subagent_type: "owned_child",
-                description: "owned nested child",
-                prompt: "owned-child",
-                run_in_background: true,
-              });
-            }
-            const id = agents[0].match(/Agent ID: ([^\s]+)/)?.[1];
-            if (!id) throw new Error(`No nested ID in: ${agents[0]}`);
-            nestedId = id;
-            ownerHolding();
-            // Stay running so #164 does not abortOwnedChildren(owned_child).
-            await ownerHold;
-            return `OWNER_NESTED_ID:${id}`;
-          }
-          if (route === "probe-child") {
-            await ownedChildReady;
-            // Wait until the owner has published the nested id.
-            await waitForChildReady(ownerHoldingReady, 5_000);
-            const id = nestedId;
-            if (!id) throw new Error("Owner never published a nested agent id");
-            const gets = toolResults(ctx, "get_subagent_result");
-            const steers = toolResults(ctx, "steer_subagent");
-            if (gets.length === 0) {
-              return toolCall(
-                "get_subagent_result",
-                { agent_id: id },
-                "foreign-get",
-              );
-            }
-            if (steers.length === 0) {
-              return toolCall(
-                "steer_subagent",
-                { agent_id: id, message: "foreign guidance" },
-                "foreign-steer",
-              );
-            }
-            probeResults.get = gets.at(-1);
-            probeResults.steer = steers.at(-1);
-            return "OWNERSHIP_PROBE_DONE";
-          }
-          const agents = toolResults(ctx, "Agent");
-          if (agents.length === 0) {
-            return agentCall({
-              subagent_type: "owner",
-              description: "nested record owner",
-              prompt: "owner-child",
-              run_in_background: true,
-            });
-          }
-          if (agents.length === 1) {
-            // Fire probe without waiting for the background owner to finish.
-            return agentCall({
-              subagent_type: "probe",
-              description: "foreign ownership probe",
-              prompt: "probe-child",
-              run_in_background: true,
-            });
-          }
-          const results = toolResults(ctx, "get_subagent_result");
-          if (results.length === 0) {
-            // Poll the probe (second background agent) for the denial outcome.
-            const probeSpawn = agents[1];
-            const probeId = probeSpawn.match(/Agent ID: ([^\s]+)/)?.[1];
-            if (!probeId) throw new Error(`No probe ID in: ${probeSpawn}`);
-            return toolCall(
-              "get_subagent_result",
-              { agent_id: probeId, wait: true },
-              "await-probe",
-            );
-          }
-          return lastToolResult(ctx, "get_subagent_result");
-        },
-        { prompt: "root-ownership", maxModelCalls: 32, hold: false },
-      ));
+	it("keeps nested get and steer ownership-scoped to the calling parent", async () => {
+		const probeResults: { get?: string; steer?: string } = {};
+		let ownedChildBlocked = false;
+		let nestedId = "";
+		const [ownedChildReady, ownedChildRelease, ownerHold, ownerHoldingReady] = Array.from({ length: 4 }, () => deferred<void>());
+		let waitForAll: Promise<void> | undefined;
 
-      await waitForChildReady(ownedChildReady, 5_000);
-      expect(ownedChildBlocked).toBe(true);
-      expect(run.manager).toBeDefined();
-      const manager = run.manager;
-      if (!manager) throw new Error("Print-mode manager was not published");
-      // Owner (and its nested child) are still live — root finished without hold.
-      expect(manager.hasRunning()).toBe(true);
-      waitForAll = manager.waitForAll();
-      let waitTimer: ReturnType<typeof setTimeout> | undefined;
-      const waitState = await Promise.race([
-        waitForAll.then(() => "settled" as const),
-        new Promise<"pending">((resolve) => {
-          waitTimer = setTimeout(() => resolve("pending"), 50);
-        }),
-      ]);
-      if (waitTimer) clearTimeout(waitTimer);
-      expect(waitState).toBe("pending");
+		try {
+			const res = await runWithAgents(
+				{ owner: "allowed_subagents: owned_child\n", probe: "allowed_subagents: all\n", owned_child: "" },
+				async (ctx) => {
+					const route = firstUserText(ctx);
+					if (route === "owned-child") {
+						ownedChildBlocked = true;
+						ownedChildReady.resolve();
+						await ownedChildRelease.promise;
+						return "OWNED_NESTED_RESULT";
+					}
+					if (route === "owner-child") {
+						const agents = resultsOf(ctx, "Agent");
+						if (agents.length === 0) return spawn("owned_child", "owned-child", true, "owned nested child");
+						nestedId = extractId(agents[0], "nested");
+						ownerHoldingReady.resolve();
+						await ownerHold.promise;
+						return `OWNER_NESTED_ID:${nestedId}`;
+					}
+					if (route === "probe-child") {
+						await ownedChildReady.promise;
+						await waitForChildReady(ownerHoldingReady.promise, 5_000);
+						if (!nestedId) throw new Error("Owner never published a nested agent id");
+						const gets = resultsOf(ctx, "get_subagent_result");
+						if (gets.length === 0) return getResult(nestedId, "foreign-get");
+						const steers = resultsOf(ctx, "steer_subagent");
+						if (steers.length === 0) {
+							return fauxToolCall("steer_subagent", { agent_id: nestedId, message: "foreign guidance" }, { id: "foreign-steer" });
+						}
+						probeResults.get = gets.at(-1);
+						probeResults.steer = steers.at(-1);
+						return "OWNERSHIP_PROBE_DONE";
+					}
+					const agents = resultsOf(ctx, "Agent");
+					if (agents.length === 0) return spawn("owner", "owner-child", true, "nested record owner");
+					if (agents.length === 1) return spawn("probe", "probe-child", true, "foreign ownership probe");
+					if (resultsOf(ctx, "get_subagent_result").length === 0) return getResult(extractId(agents[1], "probe"), "await-probe", true);
+					return lastResult(ctx, "get_subagent_result");
+				},
+				{ prompt: "root-ownership", maxModelCalls: 32, hold: false },
+			);
 
-      expect(run.responseText).toContain("OWNERSHIP_PROBE_DONE");
-      expect(probeResults.get).toBeDefined();
-      expect(probeResults.steer).toBeDefined();
-      expect(probeResults.get).toMatch(
-        /^Nested agent not found or not owned by this parent:/i,
-      );
-      expect(probeResults.steer).toMatch(
-        /^Running nested agent not found or not owned by this parent:/i,
-      );
-      expect(probeResults.get).not.toContain("OWNED_NESTED_RESULT");
-      expect(probeResults.steer).not.toContain("Steering message sent");
+			await waitForChildReady(ownedChildReady.promise, 5_000);
+			expect(ownedChildBlocked).toBe(true);
+			expect(res.manager).toBeDefined();
+			const manager = res.manager;
+			if (!manager) throw new Error("Print-mode manager was not published");
+			expect(manager.hasRunning()).toBe(true);
+			waitForAll = manager.waitForAll();
+			expect(await isPending(waitForAll, 50)).toBe(true);
 
-      releaseOwnedChild();
-      releaseOwner();
-      await expect(waitForAll).resolves.toBeUndefined();
-      expect(manager.hasRunning()).toBe(false);
-    } finally {
-      releaseOwnedChild();
-      releaseOwner();
-      if (waitForAll) {
-        await Promise.race([
-          waitForAll,
-          new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
-        ]);
-      }
-    }
-  });
+			expect(res.responseText).toContain("OWNERSHIP_PROBE_DONE");
+			expect(probeResults.get).toBeDefined();
+			expect(probeResults.steer).toBeDefined();
+			expect(probeResults.get).toMatch(/^Nested agent not found or not owned by this parent:/i);
+			expect(probeResults.steer).toMatch(/^Running nested agent not found or not owned by this parent:/i);
+			expect(probeResults.get).not.toContain("OWNED_NESTED_RESULT");
+			expect(probeResults.steer).not.toContain("Steering message sent");
+
+			ownedChildRelease.resolve();
+			ownerHold.resolve();
+			await expect(waitForAll).resolves.toBeUndefined();
+			expect(manager.hasRunning()).toBe(false);
+		} finally {
+			ownedChildRelease.resolve();
+			ownerHold.resolve();
+			if (waitForAll) await Promise.race([waitForAll, sleep(5_000)]);
+		}
+	});
 });

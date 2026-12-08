@@ -1,5 +1,4 @@
-import { execFileSync } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
@@ -7,62 +6,41 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { HOST_CONFIG_KEY } from "../../config.ts";
 import { credentialsRegistry } from "../../credentials.ts";
 import { FakeRelay, TOKEN } from "./support/relay-server.ts";
-import { Notes, relaySuite, waitFor, type Workspace } from "./support/runtime.ts";
+import { git, relaySuite, waitFor, waitOffline, waitOnline } from "./support/runtime.ts";
 
-// pika loads by path, as in the collection, and brings relay with it; relay only reads its credentials registry.
 const pikaPath = fileURLToPath(new URL("../../index.ts", import.meta.url));
-
-let workspace: Workspace;
-let relay: FakeRelay;
+const g = globalThis as Record<PropertyKey, unknown>;
 let other: FakeRelay;
-const { open } = relaySuite({
+const s = relaySuite({
 	credentials: false,
-	beforeEach: async (s) => {
-		delete (globalThis as Record<PropertyKey, unknown>)[HOST_CONFIG_KEY];
-		workspace = s.workspace;
-		relay = s.relay;
-		other = await new FakeRelay().start("/pika");
-	},
-	afterCleanup: async () => {
-		delete (globalThis as Record<PropertyKey, unknown>)[HOST_CONFIG_KEY];
-		await other?.stop();
-	},
+	beforeEach: async () => { delete g[HOST_CONFIG_KEY]; other = await new FakeRelay().start("/pika"); },
+	afterCleanup: async () => { delete g[HOST_CONFIG_KEY]; await other?.stop(); },
 });
 
 it("follows the credentials the pika extension publishes: at its session start, after host-config refresh, and after /pika logout", async () => {
-	(globalThis as Record<PropertyKey, unknown>)[HOST_CONFIG_KEY] = { url: relay.url, token: TOKEN };
+	g[HOST_CONFIG_KEY] = { url: s.relay.url, token: TOKEN };
 	other.tokens.add("other-token");
-	const notes = new Notes();
-	const h = await open({
-		noRelay: true, extensionPaths: [pikaPath], sessionManager: SessionManager.inMemory(workspace.cwd), ui: notes.context(),
-	});
-	const id = h.session.sessionId;
-	await waitFor(() => relay.online(id) !== undefined, 5_000, "the first server");
-	expect(credentialsRegistry().current?.url).toBe(relay.url);
+	const h = await s.noted({ waitOnline: false, noRelay: true, extensionPaths: [pikaPath], sessionManager: SessionManager.inMemory(s.workspace.cwd) });
+	await waitOnline(s.relay, h.id);
+	expect(credentialsRegistry().current?.url).toBe(s.relay.url);
 
-	(globalThis as Record<PropertyKey, unknown>)[HOST_CONFIG_KEY] = { url: other.url, token: "other-token" };
-	await h.session.prompt("/pika login");
-	expect(notes.messages.some((message) => message.includes(other.url))).toBe(true);
-	await waitFor(() => other.online(id) !== undefined && relay.online(id) === undefined, 5_000, "the second server");
-	expect(other.upgrades.map((upgrade) => [upgrade.path, upgrade.authorization])).toEqual([["/pika/api/relay/v1/connect", "Bearer other-token"]]);
+	g[HOST_CONFIG_KEY] = { url: other.url, token: "other-token" };
+	await h.ask("/pika login");
+	expect(h.notes.messages.some((m) => m.includes(other.url))).toBe(true);
+	await waitFor(() => other.online(h.id) !== undefined && s.relay.online(h.id) === undefined, 5_000, "second server");
+	expect(other.upgrades.map((u) => [u.path, u.authorization])).toEqual([["/pika/api/relay/v1/connect", "Bearer other-token"]]);
 
-	await h.session.prompt("/pika logout");
-	await waitFor(() => other.online(id) === undefined, 5_000, "the logout");
-	expect(credentialsRegistry().current).toBeUndefined();
-	await h.session.prompt("/relay");
-	expect(notes.last!.message.split("\n")[0]).toBe("Relay is offline: pika is not logged in or is disabled; run /pika login.");
-	expect(h.errors).toEqual([]);
+	await h.ask("/pika logout");
+	await waitOffline(other, h.id);
+	expect([credentialsRegistry().current, (await h.note()).message.split("\n")[0]]).toEqual([undefined, "Relay is offline: pika is not logged in or is disabled; run /pika login."]);
 }, 20_000);
 
 it("registers the git repository's name pika resolves, from a subdirectory of the checkout", async () => {
-	const repo = join(workspace.root, "my-repo");
-	const cwd = join(repo, "src");
+	const [repo, cwd] = [join(s.workspace.root, "my-repo"), join(s.workspace.root, "my-repo", "src")];
 	await mkdir(cwd, { recursive: true });
-	const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
-	execFileSync("git", ["-C", repo, "init", "-q"], { env });
-	await writeFile(join(workspace.agentDir, "pika.json"), JSON.stringify({ url: relay.url, token: TOKEN }));
-	const h = await open({ cwd, noRelay: true, extensionPaths: [pikaPath], sessionManager: SessionManager.inMemory(cwd) });
-	await waitFor(() => relay.online(h.session.sessionId) !== undefined, 5_000, "welcome");
-	expect(relay.hellos()).toEqual([expect.objectContaining({ cwd, project: "my-repo" })]);
-	expect(h.errors).toEqual([]);
+	git(repo, "init", "-q");
+	await s.workspace.configure({ url: s.relay.url, token: TOKEN });
+	const h = await s.open({ cwd, noRelay: true, extensionPaths: [pikaPath], sessionManager: SessionManager.inMemory(cwd) });
+	await waitOnline(s.relay, h.id);
+	expect(s.relay.hellos()).toEqual([expect.objectContaining({ cwd, project: "my-repo" })]);
 }, 20_000);

@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { LIMITS } from "../src/config.ts";
 import { AgentError } from "../src/types.ts";
 import { FakeRunner, fakeRole } from "./support/fake-runner.ts";
-import { createGitFixture, withGitFixture } from "./support/git-fixture.ts";
+import { withGitFixture } from "./support/git-fixture.ts";
 
 const request = (cwd: string, prompt: string, extra: Partial<Parameters<FakeRunner["run"]>[0]> = {}) =>
 	({ role: fakeRole(), prompt, cwd, signal: new AbortController().signal, timeoutMs: 1_000, stallMs: 50, ...extra });
@@ -30,8 +30,7 @@ describe("Herder scaffold", () => {
 	});
 
 	it("scripts edits, structured data, failures, and stalls", async () => {
-		const fixture = createGitFixture();
-		try {
+		await withGitFixture(async (fixture) => {
 			const runner = new FakeRunner([
 				{ match: "implement", files: { "out.txt": "done\n" }, text: "implemented", times: 1 },
 				{ match: "implement", fail: "rate_limit" },
@@ -47,8 +46,6 @@ describe("Herder scaffold", () => {
 			await expect(stalled).rejects.toMatchObject({ errorClass: "stall" });
 			await expect(runner.run(request(fixture.dir, "unknown"))).rejects.toMatchObject({ errorClass: "fatal" });
 			expect(runner.calls.map((call) => call.rule)).toEqual([0, 1, 2, 3, -1]);
-		} finally {
-			fixture.cleanup();
-		}
+		});
 	});
 });

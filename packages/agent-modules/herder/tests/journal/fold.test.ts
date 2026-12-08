@@ -20,18 +20,18 @@ describe("fold", () => {
 		expect(findGateFailedCommit(state, "c2")).toEqual({ commit: "c2", key: "impl2-0", id: "impl2", failedChecks: ["unit"] });
 		expect(findGateFailedCommit(state, "c1")).toBeUndefined();
 		expect(findIntegration(state, "i1")?.head).toBe("h1");
-		expect(state.integrations.map((event) => event.key)).toEqual(["i1"]);
-		expect(state.integrationFailures.map((event) => event.reason)).toEqual(["conflict"]);
+		expect(state.integrations.map((e) => e.key)).toEqual(["i1"]);
+		expect(state.integrationFailures.map((e) => e.reason)).toEqual(["conflict"]);
 		expect(state.checks).toHaveLength(1);
 		expect(state.verification?.verdict).toBe("not_met");
-		expect(state.decisions.map((event) => event.answer)).toEqual(["yes"]);
+		expect(state.decisions.map((e) => e.answer)).toEqual(["yes"]);
 		expect([...state.tasks.values()].map(({ id, status, lastStep, integratedCommit }) => ({ id, status, lastStep, integratedCommit }))).toEqual([
 			{ id: "T1", status: "integrated", lastStep: "impl1-0", integratedCommit: "h1" },
 			{ id: "T2", status: "failed", lastStep: "impl2-0", integratedCommit: undefined },
 			{ id: "T3", status: "failed", lastStep: undefined, integratedCommit: undefined },
 			{ id: "T4", status: "running", lastStep: "rev-0", integratedCommit: undefined },
 		]);
-		expect(state.history.map((event) => event.t)).toEqual([
+		expect(state.history.map((e) => e.t)).toEqual([
 			"step.completed", "step.failed", "step.completed", "check.completed", "integrate.completed", "integrate.failed", "script.settled", "decision.recorded", "verify.completed",
 		]);
 	});
@@ -56,13 +56,10 @@ describe("fold", () => {
 		const state = fold(journalOf([
 			started("impl-0", "f1", 1),
 			{ t: "step.completed", key: "impl-0", fingerprint: "f1", status: "gate_failed", commit: "c1", checks: [check("lint", false), check("unit", true)] },
-			// Same key + same fingerprint rerun (e.g. fresh: true) that fails a different gate at a second commit.
 			started("impl-0", "f1", 1),
 			{ t: "step.completed", key: "impl-0", fingerprint: "f1", status: "gate_failed", commit: "c2", checks: [check("lint", true), check("unit", false)] },
-			// Later rerun under the same key that succeeds and overwrites state.steps["impl-0"].
 			started("impl-0", "f2", 1),
 			{ t: "step.completed", key: "impl-0", fingerprint: "f2", status: "ok", commit: "c3", checks: [check("lint", true), check("unit", true)] },
-			// Another step whose gate_failed commit is later overwritten by a running/failed attempt.
 			started("other-0", "f3", 1),
 			{ t: "step.completed", key: "other-0", fingerprint: "f3", status: "gate_failed", commit: "c4", checks: [check("smoke", false)] },
 			started("other-0", "f3", 1),
@@ -81,9 +78,9 @@ describe("fold", () => {
 		const run: JournalInput = { t: "run.started", runId: "r", title: "t", base: "b0", runtime: "0.1.0", repo: "/r" };
 		expect(fold(journalOf([run]))).toMatchObject({ status: "drafting", integrationHead: "b0" });
 		expect(fold(journalOf([run, { t: "delivery.completed", mode: "series", target: "main", tip: "x", commits: ["x"] }])).status).toBe("delivered");
-		const started = fold(journalOf([run, { t: "delivery.started", mode: "branch", target: "herder/r", tip: "x", onto: "y", commits: ["x"] }]));
-		expect(started.deliveryStarted).toMatchObject({ mode: "branch", tip: "x", onto: "y" });
-		expect(started.delivery).toBeUndefined();
+		const delivering = fold(journalOf([run, { t: "delivery.started", mode: "branch", target: "herder/r", tip: "x", onto: "y", commits: ["x"] }]));
+		expect(delivering.deliveryStarted).toMatchObject({ mode: "branch", tip: "x", onto: "y" });
+		expect(delivering.delivery).toBeUndefined();
 		expect(fold(journalOf([run, { t: "run.finished", status: "abandoned", reason: "user" }]))).toMatchObject({ status: "abandoned", finished: { reason: "user" } });
 		expect(fold([]).status).toBe("drafting");
 	});
@@ -104,19 +101,17 @@ describe("fold", () => {
 	});
 
 	it("folds a journal written before session fields existed", () => {
-		const lines = [
+		const events = [
 			'{"v":1,"t":"run.started","at":"2026-01-01T00:00:00.000Z","runId":"20260101-000000-abcd","title":"old","base":"b0","runtime":"0.1.0","repo":"/repo"}',
 			'{"v":1,"t":"step.started","at":"2026-01-01T00:00:01.000Z","key":"impl-0","id":"impl","occurrence":0,"fingerprint":"f1","attempt":1,"role":"worker","write":true,"base":"b0","task":"T1","launch":1}',
 			'{"v":1,"t":"step.failed","at":"2026-01-01T00:00:02.000Z","key":"impl-0","fingerprint":"f1","attempt":1,"errorClass":"transient","message":"net","final":false}',
 			'{"v":1,"t":"step.started","at":"2026-01-01T00:00:03.000Z","key":"impl-0","id":"impl","occurrence":0,"fingerprint":"f1","attempt":2,"role":"worker","write":true,"base":"b0","task":"T1","launch":1}',
 			'{"v":1,"t":"step.completed","at":"2026-01-01T00:00:04.000Z","key":"impl-0","fingerprint":"f1","status":"ok","text":"done","commit":"c1"}',
-		];
-		const events = lines.map((line) => JSON.parse(line) as JournalEvent);
+		].map((line) => JSON.parse(line) as JournalEvent);
 		expect(events.every(isKnownEvent)).toBe(true);
-		const state = fold(events);
+		const state = fold(events), step = state.steps.get("impl-0")!;
 		expect(state).toMatchObject({ runId: "20260101-000000-abcd", title: "old", liveAgentStarts: 1 });
 		expect(state.sessionId).toBeUndefined();
-		const step = state.steps.get("impl-0")!;
 		expect(step).toMatchObject({ status: "ok", started: { attempt: 2 }, completed: { commit: "c1" } });
 		expect(step).not.toHaveProperty("sessionId");
 		expect(step).not.toHaveProperty("sessionFile");

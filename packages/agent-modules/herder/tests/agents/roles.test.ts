@@ -1,38 +1,22 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { loadRoles, parseRole, roleSha256 } from "../../src/agents/roles.ts";
 import { BUILTIN_ROLES } from "../../src/config.ts";
 import { fakeRole } from "../support/fake-runner.ts";
+import { useTempDirs } from "../support/git-fixture.ts";
 
-let dir: string;
-let builtinDir: string;
-let overrideDir: string;
-
-beforeEach(() => {
-	dir = mkdtempSync(join(tmpdir(), "herder-roles-"));
-	builtinDir = join(dir, "builtin");
-	overrideDir = join(dir, "override");
-	mkdirSync(builtinDir);
-	mkdirSync(overrideDir);
-});
-afterEach(() => rmSync(dir, { recursive: true, force: true }));
-
-function role(fields: Record<string, string>, body = "You implement one task."): string {
+const makeTemp = useTempDirs("herder-roles-");
+const role = (fields: Record<string, string>, body = "You implement one task.") => {
 	const all = { name: "worker", description: "Implements one task", write: "true", tools: "[read, edit, write, bash]", model: "inherit", thinking: "inherit", ...fields };
-	return `---\n${Object.entries(all).filter(([, value]) => value !== "").map(([key, value]) => `${key}: ${value}`).join("\n")}\n---\n${body}\n`;
-}
+	return `---\n${Object.entries(all).filter(([, v]) => v !== "").map(([k, v]) => `${k}: ${v}`).join("\n")}\n---\n${body}\n`;
+};
 
 describe("parseRole", () => {
-	it("parses inline and block tool lists and the body prompt", () => {
-		const inline = parseRole(role({}));
-		expect(inline).toMatchObject({ name: "worker", description: "Implements one task", write: true, tools: ["read", "edit", "write", "bash"], model: "inherit", thinking: "inherit", prompt: "You implement one task." });
-		const block = parseRole("---\nname: explorer\ndescription: Research\nwrite: false\ntools:\n  - read\n  - grep\nmodel: anthropic/claude-x\nthinking: high\n---\n\nExplore.\n");
-		expect(block).toMatchObject({ name: "explorer", write: false, tools: ["read", "grep"], model: "anthropic/claude-x", thinking: "high", prompt: "Explore." });
-	});
-
-	it("hashes the resolved definition, matching fakeRole's scheme and keeping inherit literal", () => {
+	it("parses inline/block tool lists, body prompt, and deterministic sha256 matching fakeRole", () => {
+		expect(parseRole(role({}))).toMatchObject({ name: "worker", description: "Implements one task", write: true, tools: ["read", "edit", "write", "bash"], model: "inherit", thinking: "inherit", prompt: "You implement one task." });
+		expect(parseRole("---\nname: explorer\ndescription: Research\nwrite: false\ntools:\n  - read\n  - grep\nmodel: anthropic/claude-x\nthinking: high\n---\n\nExplore.\n"))
+			.toMatchObject({ name: "explorer", write: false, tools: ["read", "grep"], model: "anthropic/claude-x", thinking: "high", prompt: "Explore." });
 		const parsed = parseRole(role({ tools: "[read, bash]", write: "false", name: "reviewer", description: "reviewer (test)" }, "You are the reviewer."));
 		expect(parsed.sha256).toBe(fakeRole("reviewer").sha256);
 		expect(parsed.sha256).toBe(roleSha256(parsed));
@@ -63,12 +47,15 @@ describe("parseRole", () => {
 });
 
 describe("loadRoles", () => {
-	it("lets an override replace a built-in role entirely and add new roles", () => {
-		writeFileSync(join(builtinDir, "worker.md"), role({}));
-		writeFileSync(join(builtinDir, "reviewer.md"), role({ name: "reviewer", write: "false", tools: "[read]" }, "Review."));
-		writeFileSync(join(overrideDir, "worker.md"), role({ tools: "[read, write]", model: "openai/gpt-x" }, "My worker."));
-		writeFileSync(join(overrideDir, "auditor.md"), role({ name: "auditor", write: "false", tools: "[read]" }, "Audit."));
-		writeFileSync(join(overrideDir, "notes.txt"), "ignored");
+	it("overrides built-in roles, adds new ones, reports mismatches/malformed files, and loads shipped built-ins", () => {
+		const dir = makeTemp({
+			"builtin/worker.md": role({}),
+			"builtin/reviewer.md": role({ name: "reviewer", write: "false", tools: "[read]" }, "Review."),
+			"override/worker.md": role({ tools: "[read, write]", model: "openai/gpt-x" }, "My worker."),
+			"override/auditor.md": role({ name: "auditor", write: "false", tools: "[read]" }, "Audit."),
+			"override/notes.txt": "ignored",
+		});
+		const builtinDir = join(dir, "builtin"), overrideDir = join(dir, "override");
 		const builtin = loadRoles({ builtinDir, overrideDir: join(dir, "absent") });
 		const roles = loadRoles({ builtinDir, overrideDir });
 		expect([...roles.keys()].sort()).toEqual(["auditor", "reviewer", "worker"]);
@@ -76,21 +63,16 @@ describe("loadRoles", () => {
 		expect(roles.get("worker")!.sha256).not.toBe(builtin.get("worker")!.sha256);
 		expect(roles.get("reviewer")).toEqual(builtin.get("reviewer"));
 		expect(roles.get("auditor")!.prompt).toBe("Audit.");
-	});
 
-	it("reports name mismatches and malformed files with their path", () => {
-		writeFileSync(join(builtinDir, "worker.md"), role({}));
 		writeFileSync(join(overrideDir, "helper.md"), role({ name: "other" }));
 		expect(() => loadRoles({ builtinDir, overrideDir })).toThrow(`Invalid Herder role ${join(overrideDir, "helper.md")}: name "other" does not match the file name`);
 		rmSync(join(overrideDir, "helper.md"));
 		writeFileSync(join(overrideDir, "worker.md"), role({ write: "nope" }));
 		expect(() => loadRoles({ builtinDir, overrideDir })).toThrow(join(overrideDir, "worker.md"));
-	});
 
-	it("loads the shipped built-in roles", () => {
-		const roles = loadRoles({ overrideDir: join(dir, "absent") });
-		expect([...roles.keys()].sort()).toEqual([...BUILTIN_ROLES].sort());
-		for (const name of ["worker", "tester", "resolver", "curator"]) expect(roles.get(name)!.write).toBe(true);
-		for (const name of ["verifier", "explorer"]) expect(roles.get(name)!.write).toBe(false);
+		const shipped = loadRoles({ overrideDir: join(dir, "absent") });
+		expect([...shipped.keys()].sort()).toEqual([...BUILTIN_ROLES].sort());
+		for (const name of ["worker", "tester", "resolver", "curator"]) expect(shipped.get(name)!.write).toBe(true);
+		for (const name of ["verifier", "explorer"]) expect(shipped.get(name)!.write).toBe(false);
 	});
 });

@@ -1,64 +1,37 @@
 import { execFileSync } from "node:child_process";
-import { expect } from "vitest";
+import { afterEach, beforeEach, expect } from "vitest";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import type { ExtensionContext, ExtensionFactory, ExtensionUIContext, SessionManager } from "@earendil-works/pi-coding-agent";
 import { timing } from "../../../memory/client.ts";
 import memoryExtension from "../../../memory/index.ts";
 import type { Note } from "../../../memory/format.ts";
-import {
-	callTool, recordSystem, setCredentials, startSession as startBaseSession, Workspace as BaseWorkspace, type Harness as BaseHarness, type WorkspaceOptions,
-} from "../../support/runtime.ts";
+import { FakePika, type Route } from "../../support/pika-server.ts";
+import { callTool, recordSystem, setCredentials, startSession as startBaseSession, Workspace as BaseWorkspace, type Harness as BaseHarness, type ToolResult, type WorkspaceOptions } from "../../support/runtime.ts";
 
 export { callTool, setCredentials };
-
 const DEFAULT_TIMING = { ...timing };
 export const REMOTE = "git@github.com:me/widgets.git";
 export const REPOSITORY = "https://github.com/me/widgets";
 export const PROJECT = "my-project";
+export const USER_SCOPE = { key: "user", kind: "user" as const, label: "user" };
+export const PROJECT_SCOPE = { key: `repo:${REPOSITORY}`, kind: "project" as const, label: PROJECT };
 
-/** A temp directory holding the agent dir, session dir, and project cwd (a git repository with an origin) of one test. */
 export class Workspace extends BaseWorkspace {
 	static override async create(options: WorkspaceOptions & { git?: boolean } = {}): Promise<Workspace> {
-		const workspace = await BaseWorkspace.create({
-			prefix: "pi-memory-", project: PROJECT,
-			onCleanup: () => { setCredentials(undefined); },
-			...options,
-		});
-		if (options.git !== false) {
-			execFileSync("git", ["init", "-q", workspace.cwd]);
-			execFileSync("git", ["-C", workspace.cwd, "remote", "add", "origin", REMOTE]);
-		}
+		const ws = await BaseWorkspace.create({ prefix: "pi-memory-", project: PROJECT, onCleanup: () => { setCredentials(undefined); }, ...options });
+		if (options.git !== false) { execFileSync("git", ["init", "-q", ws.cwd]); execFileSync("git", ["-C", ws.cwd, "remote", "add", "origin", REMOTE]); }
 		Object.assign(timing, DEFAULT_TIMING);
-		return workspace;
+		return ws;
 	}
 }
+export interface Harness extends BaseHarness { systems: string[]; run(prompt: string): Promise<string>; pins(): unknown[] }
+export interface MemorySessionOptions { cwd?: string; mode?: ExtensionContext["mode"]; sessionManager?: SessionManager; extensions?: ExtensionFactory[]; bindAsChild?: boolean; memory?: boolean; ui?: ExtensionUIContext; models?: string[] }
 
-export interface Harness extends BaseHarness {
-	/** The system prompt of every provider request, in order. */
-	systems: string[];
-	/** Runs one prompt the model answers with text, and returns the system prompt of its request. */
-	run(prompt: string): Promise<string>;
-	/** The session's `pika-memory` entries on the current branch. */
-	pins(): unknown[];
-}
-
-/** A real pi session runtime with memory and the faux provider. */
-export async function startSession(options: {
-	workspace: Workspace; cwd?: string; mode?: ExtensionContext["mode"]; sessionManager?: SessionManager; extensions?: ExtensionFactory[]; bindAsChild?: boolean; memory?: boolean;
-	/** The UI context the session binds with; default none. */
-	ui?: ExtensionUIContext;
-	/** The faux provider's model ids; default `test`. */
-	models?: string[];
-}): Promise<Harness> {
-	const base = await startBaseSession({
-		...options,
-		provider: "memory-test",
-		extensions: [...(options.memory === false ? [] : [memoryExtension]), ...(options.extensions ?? [])],
-	});
+export async function startSession(options: MemorySessionOptions & { workspace: Workspace }): Promise<Harness> {
+	const base = await startBaseSession({ ...options, provider: "memory-test", extensions: [...(options.memory === false ? [] : [memoryExtension]), ...(options.extensions ?? [])] });
 	const systems: string[] = [];
 	return {
-		runtime: base.runtime, faux: base.faux, errors: base.errors, systems,
-		get session() { return base.runtime.session; },
+		runtime: base.runtime, faux: base.faux, errors: base.errors, systems, get session() { return base.runtime.session; },
 		async run(prompt) {
 			const before = systems.length;
 			base.faux.appendResponses([recordSystem(systems, () => fauxAssistantMessage("ok"))]);
@@ -66,27 +39,50 @@ export async function startSession(options: {
 			expect(systems.length).toBe(before + 1);
 			return systems.at(-1)!;
 		},
-		pins: () => base.runtime.session.sessionManager.getBranch().flatMap((entry) => entry.type === "custom" && entry.customType === "pika-memory" ? [entry.data] : []),
+		pins: () => base.runtime.session.sessionManager.getBranch().flatMap((e) => e.type === "custom" && e.customType === "pika-memory" ? [e.data] : []),
 		shutdown: () => base.shutdown(),
 	};
 }
-
-/** The `memory` section of a system prompt, or undefined. */
-export function memorySection(system: string): string | undefined {
-	return /<memory>\n([\s\S]*?)\n<\/memory>/.exec(system)?.[1];
-}
+export const memorySection = (system: string): string | undefined => /<memory>\n([\s\S]*?)\n<\/memory>/.exec(system)?.[1];
 
 let counter = 0;
-/** A note as the server returns it. */
 export function note(fields: Partial<Note> = {}): Note {
 	counter++;
 	return {
-		id: `abcdef${String(counter).padStart(6, "0")}`, scope: { key: `repo:${REPOSITORY}`, kind: "project", label: PROJECT }, category: "project",
-		title: `Title ${counter}`, hook: `Hook ${counter}`, body: `Body ${counter}`, provenance: "agent", revision: 1,
-		createdAt: "2026-11-01T10:00:00Z", updatedAt: "2026-11-01T10:00:00Z", deletedAt: null, deviceId: "laptop", sessionId: "s-old",
-		...fields,
+		id: `abcdef${String(counter).padStart(6, "0")}`, scope: PROJECT_SCOPE, category: "project", title: `Title ${counter}`, hook: `Hook ${counter}`, body: `Body ${counter}`,
+		provenance: "agent", revision: 1, createdAt: "2026-11-01T10:00:00Z", updatedAt: "2026-11-01T10:00:00Z", deletedAt: null, deviceId: "laptop", sessionId: "s-old", ...fields,
 	};
 }
+export function expectHas(text: string | undefined, includes: readonly (string | RegExp)[], excludes: readonly (string | RegExp)[] = [], label?: string): void {
+	for (const p of includes) typeof p === "string" ? expect(text, label).toContain(p) : expect(text, label).toMatch(p);
+	for (const p of excludes) typeof p === "string" ? expect(text, label).not.toContain(p) : expect(text, label).not.toMatch(p);
+}
+export async function expectErr<T extends { text: string; isError: boolean }>(p: Promise<T>, text: string | RegExp): Promise<T> {
+	const r = await p;
+	expect(r.isError).toBe(true);
+	if (typeof text === "string") expect(r.text).toBe(text); else expect(r.text).toMatch(text);
+	return r;
+}
 
-export const USER_SCOPE = { key: "user", kind: "user" as const, label: "user" };
-export const PROJECT_SCOPE = { key: `repo:${REPOSITORY}`, kind: "project" as const, label: PROJECT };
+export interface MemorySuite {
+	workspace: Workspace; pika: FakePika; h: Harness;
+	start(options?: MemorySessionOptions & { workspace?: Workspace }): Promise<Harness>;
+	call(name: string, args: Parameters<typeof callTool>[2], h?: Harness): Promise<ToolResult>;
+}
+export function memorySuite(options: { session?: boolean | MemorySessionOptions; memory?: Route; beforeEach?: (env: MemorySuite) => void | Promise<void> } = {}): MemorySuite {
+	const open: Harness[] = [];
+	const env: MemorySuite = {
+		workspace: undefined as unknown as Workspace, pika: undefined as unknown as FakePika, h: undefined as unknown as Harness,
+		async start(opts = {}) { const h = await startSession({ workspace: env.workspace, ...opts }); open.push(h); return h; },
+		call: (name, args, h = env.h) => callTool(h, name, args),
+	};
+	beforeEach(async () => {
+		env.workspace = await Workspace.create(); env.pika = await new FakePika().start();
+		if (options.memory !== undefined) env.pika.routes.set("GET memory", options.memory);
+		setCredentials(env.pika.url);
+		await options.beforeEach?.(env);
+		env.h = options.session ? await env.start(options.session === true ? {} : options.session) : undefined as unknown as Harness;
+	});
+	afterEach(async () => { for (const h of open.splice(0)) await h.shutdown(); await env.pika.stop(); await env.workspace.cleanup(); });
+	return env;
+}

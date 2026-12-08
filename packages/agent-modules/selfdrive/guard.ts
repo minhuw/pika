@@ -1,7 +1,6 @@
 // selfdrive's guard: while any standing grant or active selfdrive session exists in this process, refuse the tool calls
 // that would deliver a Herder run, edit the user's checkout, push or publish, or need privileges, another machine, or
-// system settings. It runs in every session of the process (subagent and Herder children load this extension in-process
-// too). It is a heuristic that prevents accidents, not a sandbox: a determined command can get past it.
+// system settings. Runs in every session of the process; a heuristic preventing accidents, not a sandbox.
 import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -27,7 +26,7 @@ export const reasons = {
 	nesting: `${BLOCKED} shell command exceeds maximum inspection nesting depth under selfdrive standing approval.`,
 };
 
-/** Whether any session in this process has `"selfdrive"` active in the shared session-modes registry. */
+const words = (list: string): Set<string> => new Set(list.split(" "));
 const hasSelfdriveMode = (): boolean => hasAnySessionMode("selfdrive");
 
 /** Registers the `tool_call` guard that holds while any standing grant or active selfdrive session exists in this process. */
@@ -51,37 +50,25 @@ export function blockReason(toolName: string, input: unknown, cwd: string, sessi
 		const target = raw?.trim() ? resolveToolPath(raw, cwd) : undefined;
 		return target && insideCheckout(target, toplevels, commonDirs) ? reasons.checkout(`${toolName} ${target}`) : undefined;
 	}
-	if (toolName === "bash" && typeof args.command === "string" && args.command.trim()) return bashBlockReason(args.command, cwd, toplevels, commonDirs);
-	if (toolName === "process_start" && typeof args.command === "string" && args.command.trim()) {
-		// The process runs in `cwd` relative to the session's, resolved the way the processes extension resolves it.
-		const dir = typeof args.cwd === "string" ? resolve(cwd, args.cwd.replace(/^@/, "")) : cwd;
+	if ((toolName === "bash" || toolName === "process_start") && typeof args.command === "string" && args.command.trim()) {
+		const dir = toolName === "process_start" && typeof args.cwd === "string" ? resolve(cwd, args.cwd.replace(/^@/, "")) : cwd;
 		return bashBlockReason(args.command, dir, toplevels, commonDirs);
 	}
-	if (toolName === "agent_browser") {
-		const argv = Array.isArray(args.argv) ? args.argv.filter((arg): arg is string => typeof arg === "string") : [];
+	if (toolName === "agent_browser" || toolName === "agent_desktop") {
+		const isDesktop = toolName === "agent_desktop";
+		const argv = Array.isArray(args.argv) ? args.argv.filter((a): a is string => typeof a === "string" && (!isDesktop || a.trim().length > 0)) : [];
 		if (argv.length === 0) return undefined;
-		const rawCwd = typeof args.cwd === "string" && args.cwd.length > 0 ? args.cwd : undefined;
+		const rawCwd = isDesktop ? normalizeAgentDesktopCwd(args.cwd) : (typeof args.cwd === "string" && args.cwd.length > 0 ? args.cwd : undefined);
 		const dir = rawCwd ? canonical(resolve(canonical(cwd), rawCwd)) : canonical(cwd);
-		const hit = extractAgentBrowserWriteTargets(argv, dir).find((target) => insideCheckout(target, toplevels, commonDirs));
-		return hit ? reasons.checkout(`agent_browser ${hit}`) : undefined;
-	}
-	if (toolName === "agent_desktop") {
-		const argv = Array.isArray(args.argv) ? args.argv.filter((arg): arg is string => typeof arg === "string" && arg.trim().length > 0) : [];
-		if (argv.length === 0) return undefined;
-		const rawCwd = normalizeAgentDesktopCwd(args.cwd);
-		const dir = rawCwd ? canonical(resolve(canonical(cwd), rawCwd)) : canonical(cwd);
-		const hit = extractAgentDesktopWriteTargets(argv, dir).find((target) => insideCheckout(target, toplevels, commonDirs));
-		return hit ? reasons.checkout(`agent_desktop ${hit}`) : undefined;
+		const hit = extractCliWriteTargets(toolName, argv, dir).find((target) => insideCheckout(target, toplevels, commonDirs));
+		return hit ? reasons.checkout(`${toolName} ${hit}`) : undefined;
 	}
 	return undefined;
 }
 
 // ---- Paths ----
 
-/**
- * The canonical form of an absolute or `cwd`-relative path: the deepest existing ancestor's real path (true case on
- * case-insensitive file systems) followed by the missing rest, following a dangling symlink to where a write would land.
- */
+/** Canonical form of an absolute or `cwd`-relative path, following dangling symlinks to where a write would land. */
 export function canonical(path: string, seen = new Set<string>()): string {
 	const absolute = resolve(path);
 	const trailing: string[] = [];
@@ -97,9 +84,7 @@ export function canonical(path: string, seen = new Set<string>()): string {
 					const target = canonical(resolve(dirname(current), readlinkSync(current)), seen);
 					return trailing.length > 0 ? join(target, ...trailing) : target;
 				}
-			} catch {
-				// Missing: try the parent.
-			}
+			} catch {}
 		}
 		const parent = dirname(current);
 		if (parent === current) return absolute;
@@ -109,22 +94,15 @@ export function canonical(path: string, seen = new Set<string>()): string {
 }
 
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+const GITDIR_RE = /^gitdir:\s*(.+?)\s*$/m;
 
-/**
- * A `write`/`edit` path resolved the way Pi's file tools resolve it (Unicode spaces become spaces, one leading `@` is
- * dropped, `~` is expanded, a `file://` URL becomes its path), then canonicalized. Undefined when Pi could not resolve it.
- */
 function resolveToolPath(raw: string, cwd: string): string | undefined {
 	let path = raw.replace(UNICODE_SPACES, " ");
 	if (path.startsWith("@")) path = path.slice(1);
 	if (path === "~") path = homedir();
 	else if (path.startsWith("~/")) path = join(homedir(), path.slice(2));
 	else if (/^file:\/\//.test(path)) {
-		try {
-			path = fileURLToPath(path);
-		} catch {
-			return undefined;
-		}
+		try { path = fileURLToPath(path); } catch { return undefined; }
 	}
 	return canonical(resolve(canonical(cwd), path));
 }
@@ -139,17 +117,12 @@ function inWorktreeCheckout(path: string, toplevels: string[]): boolean {
 		const rel = within(toplevel, path);
 		if (rel === undefined) return false;
 		const [first, second] = rel.split(sep);
-		if (first === ".git") return false;
-		if (first === ".pi" && (second === "scratch" || second === "workspaces")) return false;
+		if (first === ".git" || (first === ".pi" && (second === "scratch" || second === "workspaces"))) return false;
 		return !inLinkedWorktree(toplevel, path);
 	});
 }
 
-/**
- * True when the canonical `path` is in a grant's checkout or its protected `.git/` internals: inside its top level
- * (outside `.pi/scratch/`, legacy `.pi/workspaces/`, and linked worktrees) or inside a protected git dir (outside `.git/herder/{worktrees,runs}`
- * and `.git/worktrees`).
- */
+/** True when canonical `path` is in a grant's checkout (outside `.pi/scratch/`, `.pi/workspaces/`, linked worktrees) or protected `.git/` internals. */
 export function insideCheckout(path: string, toplevels: string[], commonDirs: string[] = []): boolean {
 	const canonicalToplevels = [...new Set(toplevels.map((dir) => canonical(dir)))];
 	return inWorktreeCheckout(path, canonicalToplevels) || inProtectedGitDir(path, protectedGitDirsOf(canonicalToplevels, commonDirs));
@@ -158,20 +131,16 @@ export function insideCheckout(path: string, toplevels: string[], commonDirs: st
 function readGitDirPointer(dotGit: string, baseDir: string): string | undefined {
 	try {
 		if (!statSync(dotGit).isFile()) return undefined;
-		const target = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, "utf8"))?.[1];
+		const target = GITDIR_RE.exec(readFileSync(dotGit, "utf8"))?.[1];
 		return target ? canonical(resolve(baseDir, target)) : undefined;
-	} catch {
-		return undefined;
-	}
+	} catch { return undefined; }
 }
 
 function readCommonDirPointer(gitDir: string): string | undefined {
 	try {
 		const common = readFileSync(join(gitDir, "commondir"), "utf8").trim();
 		return common ? canonical(resolve(gitDir, common)) : undefined;
-	} catch {
-		return undefined;
-	}
+	} catch { return undefined; }
 }
 
 function protectedGitDirsOf(toplevels: string[], commonDirs: string[]): string[] {
@@ -192,8 +161,8 @@ function protectedGitDirsOf(toplevels: string[], commonDirs: string[]): string[]
 
 function gitCommonDirOf(dir: string): string | undefined {
 	const start = canonical(dir);
-	const fromWorktreeGitDir = readCommonDirPointer(start);
-	if (fromWorktreeGitDir) return fromWorktreeGitDir;
+	const fromWorktree = readCommonDirPointer(start);
+	if (fromWorktree) return fromWorktree;
 	for (let cur = start; ; cur = dirname(cur)) {
 		const dotGit = join(cur, ".git");
 		try {
@@ -201,12 +170,9 @@ function gitCommonDirOf(dir: string): string | undefined {
 			if (stat.isDirectory()) return canonical(dotGit);
 			if (stat.isFile()) {
 				const gitDir = readGitDirPointer(dotGit, cur);
-				if (!gitDir) return undefined;
-				return readCommonDirPointer(gitDir) ?? gitDir;
+				return gitDir ? (readCommonDirPointer(gitDir) ?? gitDir) : undefined;
 			}
-		} catch {
-			// No `.git` at this level.
-		}
+		} catch {}
 		const parent = dirname(cur);
 		if (parent === cur) return undefined;
 	}
@@ -217,34 +183,20 @@ function inProtectedGitDir(path: string, gitDirs: string[]): boolean {
 		const rel = within(gitDir, path);
 		if (rel === undefined) return false;
 		if (rel === "") return true;
-		const parts = rel.split(sep);
-		// Allow Herder's worktrees/runs under `<common-dir>/herder/{worktrees,runs}/...`
-		// and linked worktree gitdirs under `<common-dir>/worktrees/<name>`.
-		if (parts[0] === "herder" && (parts[1] === "worktrees" || parts[1] === "runs") && parts.length >= 3) return false;
-		if (parts[0] === "worktrees" && parts.length >= 2) return false;
-		return true;
+		const [first, second, third] = rel.split(sep);
+		if (first === "herder" && (second === "worktrees" || second === "runs") && third !== undefined) return false;
+		return !(first === "worktrees" && second !== undefined);
 	});
 }
 
-/** True when the nearest directory between `path` and `toplevel` (exclusive) holding a `.git` is a linked worktree. */
 function inLinkedWorktree(toplevel: string, path: string): boolean {
 	for (let dir = path; dir !== toplevel && within(toplevel, dir); dir = dirname(dir)) {
 		const dotGit = join(dir, ".git");
-		let isFile: boolean;
+		try { if (!lstatSync(dotGit).isFile()) return false; } catch { continue; }
 		try {
-			isFile = lstatSync(dotGit).isFile();
-		} catch {
-			continue;
-		}
-		// A nested repository (a `.git` directory) or a submodule (`gitdir: …/modules/…`) is part of the checkout.
-		if (!isFile) return false;
-		try {
-			// A linked worktree's `.git` file names `<common dir>/worktrees/<name>`.
-			const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, "utf8"))?.[1];
+			const gitdir = GITDIR_RE.exec(readFileSync(dotGit, "utf8"))?.[1];
 			return gitdir !== undefined && basename(dirname(resolve(dir, gitdir))) === "worktrees";
-		} catch {
-			return false;
-		}
+		} catch { return false; }
 	}
 	return false;
 }
@@ -252,40 +204,37 @@ function inLinkedWorktree(toplevel: string, path: string): boolean {
 // ---- Bash ----
 
 const MAX_NESTING_DEPTH = 8;
-const LOCAL_SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
-const WRITE_REDIRECTS = new Set([">", ">>", ">|", "&>", "&>>", "<>", ">&"]);
+const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const LOCAL_SHELLS = words("sh bash zsh dash ksh");
+const WRITE_REDIRECTS = words("> >> >| &> &>> <> >&");
 const PSEUDO_DEVICE = /^\/dev\/(?:null|stdin|stdout|stderr|tty|fd\/\d+|tcp\/.*|udp\/.*)$/;
-const PRIVILEGE = new Set(["sudo", "doas", "su", "pkexec"]);
-const SYSTEM = new Set(["ssh", "scp", "sftp", "systemctl", "launchctl", "shutdown", "reboot", "halt", "poweroff", "pmset", "crontab", "mount", "umount", "wrmsr", "nvram"]);
-const MUTATING_GIT = new Set([
-	"add", "commit", "merge", "rebase", "reset", "checkout", "switch", "restore", "stash", "cherry-pick", "revert", "am", "apply",
-	"tag", "update-ref", "clean", "rm", "mv", "pull",
-]);
-const GIT_OPTIONS_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"]);
+const PRIVILEGE = words("sudo doas su pkexec");
+const SYSTEM = words("ssh scp sftp systemctl launchctl shutdown reboot halt poweroff pmset crontab mount umount wrmsr nvram");
+const MUTATING_GIT = words("add commit merge rebase reset checkout switch restore stash cherry-pick revert am apply tag update-ref clean rm mv pull");
+const GIT_OPTIONS_WITH_VALUE = words("-C -c --git-dir --work-tree --namespace --super-prefix --config-env");
 const DANGEROUS_GIT_CONFIG_KEY = /^(?:alias|core|include|includeif)\./i;
 const DANGEROUS_GIT_CONFIG_SECTION = /^(?:alias|core|include|includeif)(?:\.|$)/i;
-const GIT_CONFIG_OPTIONS_WITH_VALUE = new Set(["-f", "--file", "--blob", "--type", "--default", "--value", "--comment"]);
-const GIT_CONFIG_READ_FLAGS = new Set(["--list", "-l", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool"]);
-const GIT_CONFIG_WRITE_FLAGS = new Set(["--add", "--replace-all", "--unset", "--unset-all"]);
-const GIT_CONFIG_SECTION_FLAGS = new Set(["--remove-section", "--rename-section"]);
+const GIT_CONFIG_OPTIONS_WITH_VALUE = words("-f --file --blob --type --default --value --comment");
+const GIT_CONFIG_READ_FLAGS = words("--list -l --get --get-all --get-regexp --get-urlmatch --get-color --get-colorbool");
+const GIT_CONFIG_WRITE_FLAGS = words("--add --replace-all --unset --unset-all");
+const GIT_CONFIG_SECTION_FLAGS = words("--remove-section --rename-section");
 const PACKAGE_INSTALLS: Record<string, Set<string>> = {
-	npm: new Set(["install", "i", "in", "add", "ci", "clean-install", "ic", "install-clean", "isntall", "remove", "rm", "r", "un", "uninstall", "unlink", "update", "up", "upgrade", "dedupe", "prune", "link", "ln"]),
-	pnpm: new Set(["install", "i", "add", "remove", "rm", "uninstall", "un", "update", "up", "upgrade", "prune", "link", "unlink"]),
-	yarn: new Set(["install", "add", "remove", "upgrade", "up", "link", "unlink"]),
+	npm: words("install i in add ci clean-install ic install-clean isntall remove rm r un uninstall unlink update up upgrade dedupe prune link ln"),
+	pnpm: words("install i add remove rm uninstall un update up upgrade prune link unlink"),
+	yarn: words("install add remove upgrade up link unlink"),
 };
 const PACKAGE_DIR_OPTIONS = ["--prefix", "-C", "--dir", "--cwd"];
-/** Mutating `gh <group> <subcommand>`; a group mapped to `except` mutates with every subcommand but those. */
 const GH_MUTATING: Record<string, Set<string> | { except: Set<string> }> = {
-	pr: new Set(["create", "merge", "close", "comment", "edit", "review", "ready", "reopen", "lock", "unlock", "update-branch"]),
-	issue: new Set(["create", "close", "comment", "edit", "reopen", "delete", "lock", "unlock", "pin", "unpin", "transfer", "develop"]),
-	release: { except: new Set(["list", "view", "download"]) },
-	repo: new Set(["create", "delete", "edit", "rename", "archive", "unarchive", "fork", "sync"]),
-	workflow: new Set(["run", "enable", "disable"]),
-	run: new Set(["rerun", "cancel", "delete"]),
-	gist: new Set(["create", "edit", "delete", "rename"]),
-	secret: new Set(["set", "delete"]),
-	variable: new Set(["set", "delete"]),
-	label: new Set(["create", "edit", "delete", "clone"]),
+	pr: words("create merge close comment edit review ready reopen lock unlock update-branch"),
+	issue: words("create close comment edit reopen delete lock unlock pin unpin transfer develop"),
+	release: { except: words("list view download") },
+	repo: words("create delete edit rename archive unarchive fork sync"),
+	workflow: words("run enable disable"),
+	run: words("rerun cancel delete"),
+	gist: words("create edit delete rename"),
+	secret: words("set delete"),
+	variable: words("set delete"),
+	label: words("create edit delete clone"),
 };
 
 const expandHome = (word: string): string => {
@@ -293,7 +242,6 @@ const expandHome = (word: string): string => {
 	const tilde = word === "~" ? home : word.startsWith("~/") ? join(home, word.slice(2)) : word;
 	return tilde.replace(/\$\{HOME\}|\$HOME(?=$|\/)/g, home);
 };
-
 const resolveFrom = (dir: string, word: string): string => canonical(resolve(dir, expandHome(word)));
 
 const positionals = (args: string[], withValue: Set<string> = new Set()): string[] => {
@@ -308,7 +256,7 @@ const positionals = (args: string[], withValue: Set<string> = new Set()): string
 	return out;
 };
 
-/** The value of the last `name value` / `name=value` (or attached short `-Xvalue`) option among `names`. */
+/** Value of the last `name value` / `name=value` / `-Xvalue` option among `names`. */
 const optionValue = (args: string[], names: string[]): string | undefined => {
 	let value: string | undefined;
 	for (let i = 0; i < args.length; i++) {
@@ -322,25 +270,24 @@ const optionValue = (args: string[], names: string[]): string | undefined => {
 	return value;
 };
 
-/**
- * Why the guard refuses a `bash` command, or undefined. A heuristic over the parsed command: always `git push`,
- * mutating `gh`, publishing, privileges, other machines, and system settings; and, in a grant's checkout (see
- * `insideCheckout`; the directory is the cwd as changed by `cd` and `git -C`), mutating git and package installs, and
- * file writes (`sed -i`, `perl -i`, redirections, `tee`, `rm`, `mv`, `cp`, `truncate`, …) whose targets are inside it.
- */
+interface ShellState {
+	cwd: string;
+	stdin: boolean;
+	stdinEnv?: Map<string, string>;
+	stdinCwd?: string;
+	vars: Map<string, string>;
+	env: Map<string, string>;
+}
+
+/** Why the guard refuses a `bash` command, or undefined. */
 export function bashBlockReason(command: string, cwd: string, toplevels: string[], commonDirs: string[] = []): string | undefined {
 	const found: string[] = [];
 	const canonicalToplevels = [...new Set(toplevels.map((dir) => canonical(dir)))];
 	const protectedGitDirs = protectedGitDirsOf(canonicalToplevels, commonDirs);
 	const inCheckout = (path: string): boolean => inWorktreeCheckout(path, canonicalToplevels) || inProtectedGitDir(path, protectedGitDirs);
 	const at = resolveFrom;
-	let effectiveCwd = canonical(cwd);
-	let shellReadsStdin = false;
-	let stdinEnv: Map<string, string> | undefined;
-	let stdinCwd: string | undefined;
-	let shellVars = new Map<string, string>();
-	let exportedEnv = new Map<string, string>();
-
+	let st: ShellState = { cwd: canonical(cwd), stdin: false, vars: new Map(), env: new Map() };
+	const snap = (): ShellState => ({ ...st, vars: new Map(st.vars), env: new Map(st.env) });
 	const writes = (what: string, targets: string[], dir: string): void => {
 		const hit = targets.map((target) => at(dir, target)).find(inCheckout);
 		if (hit) found.push(reasons.checkout(`${what} ${hit}`));
@@ -348,101 +295,67 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 
 	const findExecDirTargets = (root: string, dir: string): Array<{ execDir: string; placeholder: string }> => {
 		const resolvedRoot = at(dir, root);
-		if (isExistingFile(resolvedRoot)) {
-			return [{ execDir: dirname(resolvedRoot), placeholder: `./${basename(resolvedRoot)}` }];
-		}
-		const dirs: string[] = [resolvedRoot];
-		const seen = new Set<string>(dirs);
-		const addDir = (candidate: string): void => {
-			if (!seen.has(candidate)) {
-				seen.add(candidate);
-				dirs.push(candidate);
-			}
-		};
+		if (isExistingFile(resolvedRoot)) return [{ execDir: dirname(resolvedRoot), placeholder: `./${basename(resolvedRoot)}` }];
+		const dirs = new Set<string>([resolvedRoot]);
 		for (const protectedDir of [...canonicalToplevels, ...protectedGitDirs]) {
-			if (within(resolvedRoot, protectedDir) !== undefined) addDir(protectedDir);
+			if (within(resolvedRoot, protectedDir) !== undefined) dirs.add(protectedDir);
 		}
 		for (const candidate of [...dirs]) {
-			if (inCheckout(candidate)) addDir(join(candidate, "_"));
+			if (inCheckout(candidate)) dirs.add(join(candidate, "_"));
 		}
-		return dirs.map((execDir) => ({ execDir, placeholder: "." }));
+		return [...dirs].map((execDir) => ({ execDir, placeholder: "." }));
 	};
 
-	const inspect = (all: string[], depth: number, prefixAssignments?: Map<string, string>, baseDir: string = effectiveCwd): void => {
-		const cmdEnv = new Map<string, string>(exportedEnv);
-		if (prefixAssignments) {
-			for (const [name, value] of prefixAssignments) cmdEnv.set(name, value);
-		}
-		// Wrappers that run the rest of the line as a command.
+	const inspect = (all: string[], depth: number, prefixAssignments?: Map<string, string>, baseDir: string = st.cwd): void => {
+		const cmdEnv = new Map<string, string>(st.env);
+		if (prefixAssignments) for (const [k, v] of prefixAssignments) cmdEnv.set(k, v);
 		const unwrapped = unwrapCommandWrappers(all, cmdEnv, baseDir, depth, { unwrapXargs: true });
 		if (!unwrapped.ok) return void found.push(unwrapped.reason);
-		const words = unwrapped.words;
-		if (words[0] === undefined) return;
-		const dir = unwrapped.dir;
+		const { words: cmdWords, dir } = unwrapped;
+		if (cmdWords[0] === undefined) return;
 		depth = unwrapped.depth;
-		const verb = basename(words[0]);
-		const args = words.slice(1);
+		const verb = basename(cmdWords[0]);
+		const args = cmdWords.slice(1);
 
 		if (PRIVILEGE.has(verb) || SYSTEM.has(verb)) return void found.push(reasons.system(verb));
-		if (verb === "sysctl" && args.some((arg) => arg === "-w" || /^-\w*w/.test(arg) || (!arg.startsWith("-") && arg.includes("=")))) return void found.push(reasons.system("sysctl -w"));
+		if (verb === "sysctl" && args.some((a) => a === "-w" || /^-\w*w/.test(a) || (!a.startsWith("-") && a.includes("=")))) {
+			return void found.push(reasons.system("sysctl -w"));
+		}
 		if (verb === "rsync") {
-			const paths = positionals(args, new Set(["-e", "--rsh", "-f", "--filter", "--exclude", "--include", "-T", "--temp-dir"]));
-			if (paths.some((path) => /^[^/]+:/.test(path))) return void found.push(reasons.system("rsync to another machine"));
+			const paths = positionals(args, words("-e --rsh -f --filter --exclude --include -T --temp-dir"));
+			if (paths.some((p) => /^[^/]+:/.test(p))) return void found.push(reasons.system("rsync to another machine"));
 			return paths.length >= 2 ? writes("rsync into", [paths.at(-1)!], dir) : undefined;
 		}
-
 		if (LOCAL_SHELLS.has(verb) || verb === "eval") {
-			const script = verb === "eval" ? args.join(" ") : (() => {
-				const flag = args.findIndex((arg) => /^-[A-Za-z]*c[A-Za-z]*$/.test(arg));
-				return flag >= 0 ? args.slice(flag + 1).find((arg) => !arg.startsWith("-")) : undefined;
-			})();
+			const flag = args.findIndex((a) => /^-[A-Za-z]*c[A-Za-z]*$/.test(a));
+			const script = verb === "eval" ? args.join(" ") : (flag >= 0 ? args.slice(flag + 1).find((a) => !a.startsWith("-")) : undefined);
 			if (script) run(script, depth + 1, cmdEnv, dir);
 			return;
 		}
-
-		if (verb === "export" || ((verb === "declare" || verb === "typeset") && args.some((arg) => /^-[A-Za-z]*x[A-Za-z]*$/.test(arg)))) {
-			const unexport = verb === "export" && args.some((arg) => /^-[A-Za-z]*n[A-Za-z]*$/.test(arg));
-			let options = true;
-			for (const arg of args) {
-				if (options && arg === "--") {
-					options = false;
-					continue;
-				}
-				if (options && arg.startsWith("-")) continue;
+		if (verb === "export" || ((verb === "declare" || verb === "typeset") && args.some((a) => /^-[A-Za-z]*x[A-Za-z]*$/.test(a)))) {
+			const unexport = verb === "export" && args.some((a) => /^-[A-Za-z]*n[A-Za-z]*$/.test(a));
+			for (const arg of positionals(args)) {
 				const eq = arg.indexOf("=");
-				if (eq > 0 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(arg.slice(0, eq))) {
-					const name = arg.slice(0, eq);
+				const name = eq > 0 ? arg.slice(0, eq) : arg;
+				if (!IDENT.test(name)) continue;
+				if (eq > 0) {
 					const val = arg.slice(eq + 1);
-					shellVars.set(name, val);
-					if (unexport) exportedEnv.delete(name);
-					else exportedEnv.set(name, val);
-				} else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(arg)) {
-					if (unexport) exportedEnv.delete(arg);
-					else if (shellVars.has(arg)) exportedEnv.set(arg, shellVars.get(arg)!);
-				}
+					st.vars.set(name, val);
+					unexport ? st.env.delete(name) : st.env.set(name, val);
+				} else if (unexport) st.env.delete(name);
+				else if (st.vars.has(name)) st.env.set(name, st.vars.get(name)!);
 			}
 			return;
 		}
 		if (verb === "unset") {
-			let options = true;
-			for (const arg of args) {
-				if (options && arg === "--") {
-					options = false;
-					continue;
-				}
-				if (options && arg.startsWith("-")) continue;
-				shellVars.delete(arg);
-				exportedEnv.delete(arg);
-			}
+			for (const arg of positionals(args)) { st.vars.delete(arg); st.env.delete(arg); }
 			return;
 		}
-
 		if (verb === "cd" || verb === "pushd") {
-			const dest = args.find((arg) => !arg.startsWith("-")) ?? "~";
-			if (dest !== "-") effectiveCwd = at(effectiveCwd, dest);
+			const dest = args.find((a) => !a.startsWith("-")) ?? "~";
+			if (dest !== "-") st.cwd = at(st.cwd, dest);
 			return;
 		}
-
 		if (verb === "git") {
 			let gitCwd = dir;
 			let gitDirOpt = cmdEnv.get("GIT_DIR");
@@ -450,24 +363,14 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 			let i = 0;
 			for (; i < args.length; i++) {
 				const arg = args[i]!;
-				if (arg === "-C") gitCwd = at(gitCwd, args[++i] ?? ".");
-				else if (arg.startsWith("-C") && arg.length > 2) gitCwd = at(gitCwd, arg.slice(2));
-				else if (arg === "--work-tree") workTreeOpt = args[++i];
-				else if (arg.startsWith("--work-tree=")) workTreeOpt = arg.slice("--work-tree=".length);
-				else if (arg === "--git-dir") gitDirOpt = args[++i];
-				else if (arg.startsWith("--git-dir=")) gitDirOpt = arg.slice("--git-dir=".length);
-				else if (arg === "-c") {
-					const key = args[++i]?.split("=")[0];
-					if (key && DANGEROUS_GIT_CONFIG_KEY.test(key)) return void found.push(reasons.system(`git -c ${key}`));
-				} else if (arg.startsWith("-c") && arg.length > 2) {
-					const key = arg.slice(2).split("=")[0];
-					if (key && DANGEROUS_GIT_CONFIG_KEY.test(key)) return void found.push(reasons.system(`git -c ${key}`));
-				} else if (arg === "--config-env") {
-					const key = args[++i]?.split("=")[0];
-					if (key && DANGEROUS_GIT_CONFIG_KEY.test(key)) return void found.push(reasons.system(`git --config-env ${key}`));
-				} else if (arg.startsWith("--config-env=")) {
-					const key = arg.slice("--config-env=".length).split("=")[0];
-					if (key && DANGEROUS_GIT_CONFIG_KEY.test(key)) return void found.push(reasons.system(`git --config-env ${key}`));
+				if (arg === "-C" || (arg.startsWith("-C") && arg.length > 2)) gitCwd = at(gitCwd, arg.length > 2 ? arg.slice(2) : (args[++i] ?? "."));
+				else if (arg === "--work-tree" || arg.startsWith("--work-tree=")) workTreeOpt = arg === "--work-tree" ? args[++i] : arg.slice("--work-tree=".length);
+				else if (arg === "--git-dir" || arg.startsWith("--git-dir=")) gitDirOpt = arg === "--git-dir" ? args[++i] : arg.slice("--git-dir=".length);
+				else if (arg === "-c" || (arg.startsWith("-c") && arg.length > 2) || arg === "--config-env" || arg.startsWith("--config-env=")) {
+					const cfg = arg.startsWith("--") ? "--config-env" : "-c";
+					const raw = arg === cfg ? args[++i] : arg.slice(cfg.length + (cfg === "-c" ? 0 : 1));
+					const key = raw?.split("=")[0];
+					if (key && DANGEROUS_GIT_CONFIG_KEY.test(key)) return void found.push(reasons.system(`git ${cfg} ${key}`));
 				} else if (GIT_OPTIONS_WITH_VALUE.has(arg)) i++;
 				else if (!arg.startsWith("-")) break;
 			}
@@ -484,22 +387,9 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 						const target = at(gitCwd, explicitFile);
 						if (inCheckout(target)) return void found.push(reasons.checkout(`git config ${target}`));
 					} else if (mutation.scope !== "global" && mutation.scope !== "system") {
-						const targets: string[] = [];
-						const resolvedGitDir = gitDirOpt !== undefined ? at(gitCwd, gitDirOpt) : undefined;
-						if (resolvedGitDir !== undefined) {
-							targets.push(resolvedGitDir);
-							if (mutation.scope !== "worktree") {
-								const common = gitCommonDirOf(resolvedGitDir);
-								if (common) targets.push(common);
-							}
-						} else {
-							targets.push(gitCwd);
-							if (mutation.scope !== "worktree") {
-								const common = gitCommonDirOf(gitCwd);
-								if (common) targets.push(common);
-							}
-						}
-						const hit = targets.find(inCheckout);
+						const base = gitDirOpt !== undefined ? at(gitCwd, gitDirOpt) : gitCwd;
+						const common = mutation.scope !== "worktree" ? gitCommonDirOf(base) : undefined;
+						const hit = [base, ...(common ? [common] : [])].find(inCheckout);
 						if (hit) return void found.push(reasons.checkout(`git config in ${hit}`));
 					}
 				}
@@ -509,10 +399,11 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 			if (sub !== undefined && mutatingGit(sub, rest)) {
 				const resolvedGitDir = gitDirOpt !== undefined ? at(gitCwd, gitDirOpt) : undefined;
 				const resolvedWorkTree = workTreeOpt !== undefined ? at(gitCwd, workTreeOpt) : undefined;
-				const targets: string[] = [];
-				if (resolvedGitDir !== undefined) targets.push(resolvedGitDir);
-				if (resolvedWorkTree !== undefined) targets.push(resolvedWorkTree);
-				if (resolvedGitDir === undefined || resolvedWorkTree === undefined) targets.push(gitCwd);
+				const targets = [
+					...(resolvedGitDir !== undefined ? [resolvedGitDir] : []),
+					...(resolvedWorkTree !== undefined ? [resolvedWorkTree] : []),
+					...(resolvedGitDir === undefined || resolvedWorkTree === undefined ? [gitCwd] : []),
+				];
 				if (sub === "remote") {
 					const common = gitCommonDirOf(resolvedGitDir ?? gitCwd);
 					if (common) targets.push(common);
@@ -522,14 +413,12 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 			}
 			return;
 		}
-
 		if (verb === "gh") return void ghReason(args, dir, inCheckout, found);
-
 		if (verb === "npm" || verb === "pnpm" || verb === "yarn") {
-			const words = positionals(args, new Set([...PACKAGE_DIR_OPTIONS, "--workspace", "-w", "--filter", "--registry", "--tag", "--otp"]));
-			const sub = words[0] === "npm" && verb === "yarn" ? `npm ${words[1]}` : words[0];
+			const pos = positionals(args, new Set([...PACKAGE_DIR_OPTIONS, "--workspace", "-w", "--filter", "--registry", "--tag", "--otp"]));
+			const sub = pos[0] === "npm" && verb === "yarn" ? `npm ${pos[1]}` : pos[0];
 			if (sub === "publish" || sub === "unpublish" || sub === "npm publish") return void found.push(reasons.remote(`${verb} ${sub}`));
-			const global = args.some((arg) => arg === "-g" || arg === "--global" || arg === "--location=global") || words[0] === "global";
+			const global = args.some((a) => a === "-g" || a === "--global" || a === "--location=global") || pos[0] === "global";
 			const installs = !global && (sub === undefined ? verb === "yarn" : PACKAGE_INSTALLS[verb]!.has(sub));
 			const target = optionValue(args, PACKAGE_DIR_OPTIONS);
 			const where = target ? at(dir, target) : dir;
@@ -537,12 +426,13 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 			return;
 		}
 		if (verb === "cargo") {
-			const sub = positionals(args, new Set(["-Z", "--config", "-C"]))[0];
+			const sub = positionals(args, words("-Z --config -C"))[0];
 			if (sub === "publish" || sub === "yank" || sub === "owner") found.push(reasons.remote(`cargo ${sub}`));
 			return;
 		}
-		if ((verb === "docker" || verb === "podman") && (positionals(args).slice(0, 2).includes("push") || args.includes("--push"))) return void found.push(reasons.remote(`${verb} push`));
-
+		if ((verb === "docker" || verb === "podman") && (positionals(args).slice(0, 2).includes("push") || args.includes("--push"))) {
+			return void found.push(reasons.remote(`${verb} push`));
+		}
 		if (verb === "sed" || verb === "perl") {
 			const edit = inPlaceEdit(verb, args);
 			if (edit) writes(`${verb} -i`, edit.length > 0 ? edit : ["."], dir);
@@ -551,30 +441,21 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 		if (verb === "find") {
 			const roots = findRoots(args);
 			if (args.includes("-delete")) writes("find -delete", roots, dir);
+			const subst = (tpl: string[], exact: string, embedded: string) =>
+				tpl.map((a) => (a === "{}" ? exact : a.includes("{}") ? a.replaceAll("{}", embedded) : a));
 			for (let i = 0; i < args.length; i++) {
 				const action = args[i]!;
 				if (!["-exec", "-execdir", "-ok", "-okdir"].includes(action)) continue;
-				const isExecDir = action === "-execdir" || action === "-okdir";
-				const end = args.findIndex((arg, k) => k > i && (arg === ";" || arg === "+"));
+				const end = args.findIndex((a, k) => k > i && (a === ";" || a === "+"));
 				const template = args.slice(i + 1, end < 0 ? undefined : end);
 				for (const root of roots) {
-					if (isExecDir) {
+					if (action === "-execdir" || action === "-okdir") {
 						for (const { execDir, placeholder } of findExecDirTargets(root, dir)) {
-							inspect(
-								template.map((arg) => (arg === "{}" ? placeholder : arg.includes("{}") ? arg.replaceAll("{}", placeholder) : arg)),
-								depth,
-								cmdEnv,
-								execDir,
-							);
+							inspect(subst(template, placeholder, placeholder), depth, cmdEnv, execDir);
 						}
 					} else {
 						const embedded = isExistingFile(at(dir, root)) ? root : join(root, "_");
-						inspect(
-							template.map((arg) => (arg === "{}" ? root : arg.includes("{}") ? arg.replaceAll("{}", embedded) : arg)),
-							depth,
-							cmdEnv,
-							dir,
-						);
+						inspect(subst(template, root, embedded), depth, cmdEnv, dir);
 					}
 				}
 				if (end < 0) break;
@@ -593,136 +474,79 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 	};
 
 	const run = (script: string, depth: number, nextEnv?: Map<string, string>, nextCwd?: string): void => {
-		if (depth > MAX_NESTING_DEPTH) {
-			found.push(reasons.nesting);
-			return;
-		}
-		const savedCwd = effectiveCwd;
-		const savedStdin = shellReadsStdin;
-		const savedStdinEnv = stdinEnv;
-		const savedStdinCwd = stdinCwd;
-		const savedShellVars = new Map(shellVars);
-		const savedExported = new Map(exportedEnv);
-		if (nextCwd !== undefined) effectiveCwd = nextCwd;
-		if (nextEnv) {
-			shellVars = new Map(nextEnv);
-			exportedEnv = new Map(nextEnv);
-		}
-		shellReadsStdin = false;
-		stdinEnv = undefined;
-		stdinCwd = undefined;
-		try {
-			visit(guardRuntime.parse(script), depth);
-		} catch {
-			found.push(reasons.analysis);
-		}
-		effectiveCwd = savedCwd;
-		shellReadsStdin = savedStdin;
-		stdinEnv = savedStdinEnv;
-		stdinCwd = savedStdinCwd;
-		shellVars = savedShellVars;
-		exportedEnv = savedExported;
+		if (depth > MAX_NESTING_DEPTH) return void found.push(reasons.nesting);
+		const saved = snap();
+		st = {
+			cwd: nextCwd ?? st.cwd,
+			stdin: false,
+			vars: nextEnv ? new Map(nextEnv) : new Map(st.vars),
+			env: nextEnv ? new Map(nextEnv) : new Map(st.env),
+		};
+		try { visit(guardRuntime.parse(script), depth); } catch { found.push(reasons.analysis); }
+		st = saved;
 	};
 
 	const visit = (node: SyntaxNode, depth: number): void => {
 		const children = (): void => forEachChild(node, (child) => visit(child, depth));
 		switch (node.type) {
-			case "Script": {
+			case "Script":
 				children();
 				if (node.errors && node.errors.length > 0) found.push(reasons.analysis);
 				return;
-			}
 			case "Subshell":
 			case "CommandExpansion":
 			case "ProcessSubstitution":
 			case "ArithmeticCommandExpansion": {
-				// They keep their `cd` and env changes to themselves.
-				const savedCwd = effectiveCwd;
-				const savedVars = new Map(shellVars);
-				const savedExported = new Map(exportedEnv);
+				const saved = snap();
 				children();
-				effectiveCwd = savedCwd;
-				shellVars = savedVars;
-				exportedEnv = savedExported;
+				st.cwd = saved.cwd; st.vars = saved.vars; st.env = saved.env;
 				return;
 			}
 			case "Pipeline": {
-				// Every stage runs in its own subshell; a local shell in any stage reads the heredocs as a script.
-				const saved = {
-					cwd: effectiveCwd,
-					shellReadsStdin,
-					stdinEnv,
-					stdinCwd,
-					shellVars: new Map(shellVars),
-					exportedEnv: new Map(exportedEnv),
-				};
+				const saved = snap();
 				for (const stage of node.commands) {
-					const stageShell = shellCommandContext(stage, saved.exportedEnv, saved.cwd, depth);
-					if (stageShell) {
-						shellReadsStdin = true;
-						stdinEnv = stageShell.env;
-						stdinCwd = stageShell.cwd;
-						break;
-					}
+					const s = shellCommandContext(stage, saved.env, saved.cwd, depth);
+					if (s) { st.stdin = true; st.stdinEnv = s.env; st.stdinCwd = s.cwd; break; }
 				}
 				for (const stage of node.commands) {
-					effectiveCwd = saved.cwd;
-					shellVars = new Map(saved.shellVars);
-					exportedEnv = new Map(saved.exportedEnv);
+					st.cwd = saved.cwd; st.vars = new Map(saved.vars); st.env = new Map(saved.env);
 					visit(stage, depth);
 				}
-				effectiveCwd = saved.cwd;
-				shellReadsStdin = saved.shellReadsStdin;
-				stdinEnv = saved.stdinEnv;
-				stdinCwd = saved.stdinCwd;
-				shellVars = saved.shellVars;
-				exportedEnv = saved.exportedEnv;
+				st = saved;
 				return;
 			}
 			case "Redirected": {
-				// A compound command's redirections open before its body runs.
-				const before = effectiveCwd;
+				const before = st.cwd;
 				visit(node.command, depth);
-				const after = effectiveCwd;
-				effectiveCwd = before;
+				const after = st.cwd;
+				st.cwd = before;
 				for (const redirect of node.redirects) visit(redirect, depth);
-				effectiveCwd = after;
+				st.cwd = after;
 				return;
 			}
 			case "Redirect": {
 				const target = node.target?.value;
 				if (!target || !WRITE_REDIRECTS.has(node.operator) || PSEUDO_DEVICE.test(target)) return;
 				if (node.operator === ">&" && /^(?:\d+|-)$/.test(target)) return;
-				writes(`a redirection to`, [target], effectiveCwd);
+				writes("a redirection to", [target], st.cwd);
 				return;
 			}
 			case "HereDoc":
 			case "HereString": {
 				children();
 				const script = node.type === "HereDoc" ? node.body.text : node.target?.value;
-				if (shellReadsStdin && script) run(script, depth + 1, stdinEnv, stdinCwd);
+				if (st.stdin && script) run(script, depth + 1, st.stdinEnv, st.stdinCwd);
 				return;
 			}
 			case "Command": {
-				const savedStdin = shellReadsStdin;
-				const savedStdinEnv = stdinEnv;
-				const savedStdinCwd = stdinCwd;
-				const stageShell = shellCommandContext(node, exportedEnv, effectiveCwd, depth);
-				if (stageShell) {
-					shellReadsStdin = true;
-					stdinEnv = stageShell.env;
-					stdinCwd = stageShell.cwd;
-				}
+				const { stdin, stdinEnv, stdinCwd } = st;
+				const s = shellCommandContext(node, st.env, st.cwd, depth);
+				if (s) { st.stdin = true; st.stdinEnv = s.env; st.stdinCwd = s.cwd; }
 				children();
-				shellReadsStdin = savedStdin;
-				stdinEnv = savedStdinEnv;
-				stdinCwd = savedStdinCwd;
+				st.stdin = stdin; st.stdinEnv = stdinEnv; st.stdinCwd = stdinCwd;
 				const prefix = prefixEnv(node);
 				if (node.name === undefined) {
-					for (const [name, value] of prefix) {
-						shellVars.set(name, value);
-						if (exportedEnv.has(name)) exportedEnv.set(name, value);
-					}
+					for (const [k, v] of prefix) { st.vars.set(k, v); if (st.env.has(k)) st.env.set(k, v); }
 					return;
 				}
 				inspect(commandWords(node), depth, prefix);
@@ -737,15 +561,11 @@ export function bashBlockReason(command: string, cwd: string, toplevels: string[
 	return found[0];
 }
 
-function assignmentValue(assignment: Assignment): string {
-	return assignment.value.type === "Word" ? assignment.value.value : "";
-}
+const assignmentValue = (a: Assignment): string => (a.value.type === "Word" ? a.value.value : "");
 
 function prefixEnv(command: Command): Map<string, string> {
 	const env = new Map<string, string>();
-	for (const item of command.prefix) {
-		if (item.type === "Assignment") env.set(item.name, assignmentValue(item));
-	}
+	for (const item of command.prefix) if (item.type === "Assignment") env.set(item.name, assignmentValue(item));
 	return env;
 }
 
@@ -760,242 +580,126 @@ function commandWords(command: Command): string[] {
 }
 
 const ENV_SIMPLE_ESCAPES: Record<string, string> = {
-	"\\": "\\",
-	'"': '"',
-	"'": "'",
-	t: "\t",
-	n: "\n",
-	r: "\r",
-	f: "\f",
-	v: "\v",
-	$: "$",
-	"#": "#",
-	" ": " ",
-	"\t": "\t",
+	"\\": "\\", '"': '"', "'": "'", t: "\t", n: "\n", r: "\r", f: "\f", v: "\v", $: "$", "#": "#", " ": " ", "\t": "\t",
 };
 
-/**
- * Splits an `env -S` / `--split-string` argument into tokens following GNU/BSD `env -S` quoting, escape, and
- * `${VARNAME}` expansion rules. Returns undefined on malformed or unterminated syntax so callers fail closed.
- */
+/** Splits an `env -S` / `--split-string` argument into tokens, failing closed (undefined) on malformed syntax. */
 function splitEnvString(input: string, env: Map<string, string>): string[] | undefined {
 	const tokens: string[] = [];
 	let current = "";
 	let inToken = false;
 	let quote: "'" | '"' | null = null;
+	const flush = () => { if (inToken) { tokens.push(current); current = ""; inToken = false; } };
+	const expandVar = (pos: number): [string, number] | undefined => {
+		if (input[pos + 1] !== "{") return undefined;
+		const close = input.indexOf("}", pos + 2);
+		if (close < 0) return undefined;
+		const name = input.slice(pos + 2, close);
+		if (!IDENT.test(name)) return undefined;
+		return [env.has(name) ? env.get(name)! : `\${${name}}`, close];
+	};
 
 	for (let i = 0; i < input.length; i++) {
 		const ch = input[i]!;
 		if (quote === "'") {
-			if (ch === "'") {
-				quote = null;
-			} else if (ch === "\\") {
+			if (ch === "'") quote = null;
+			else if (ch === "\\") {
 				if (i + 1 >= input.length) return undefined;
 				const next = input[i + 1]!;
-				if (next === "'" || next === "\\") {
-					current += next;
-					i++;
-				} else {
-					current += ch;
-				}
-			} else {
-				current += ch;
-			}
-			continue;
-		}
-		if (quote === '"') {
-			if (ch === '"') {
-				quote = null;
-			} else if (ch === "\\") {
+				if (next === "'" || next === "\\") { current += next; i++; } else current += ch;
+			} else current += ch;
+		} else if (quote === '"') {
+			if (ch === '"') quote = null;
+			else if (ch === "\\") {
 				if (i + 1 >= input.length) return undefined;
 				const next = input[++i]!;
 				if (next === "_") current += " ";
 				else if (Object.hasOwn(ENV_SIMPLE_ESCAPES, next)) current += ENV_SIMPLE_ESCAPES[next]!;
 				else return undefined;
 			} else if (ch === "$") {
-				if (input[i + 1] !== "{") return undefined;
-				const close = input.indexOf("}", i + 2);
-				if (close < 0) return undefined;
-				const name = input.slice(i + 2, close);
-				if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return undefined;
-				current += env.has(name) ? env.get(name)! : `\${${name}}`;
-				i = close;
-			} else {
-				current += ch;
-			}
-			continue;
-		}
-		if (/\s/.test(ch)) {
-			if (inToken) {
-				tokens.push(current);
-				current = "";
-				inToken = false;
-			}
+				const expanded = expandVar(i);
+				if (!expanded) return undefined;
+				current += expanded[0]; i = expanded[1];
+			} else current += ch;
+		} else if (/\s/.test(ch)) {
+			flush();
 		} else if (ch === "#" && !inToken) {
 			break;
 		} else if (ch === "'" || ch === '"') {
-			quote = ch;
-			inToken = true;
+			quote = ch; inToken = true;
 		} else if (ch === "\\") {
 			if (i + 1 >= input.length) return undefined;
 			const next = input[++i]!;
 			if (next === "c") break;
-			if (next === "_") {
-				if (inToken) {
-					tokens.push(current);
-					current = "";
-					inToken = false;
-				}
-			} else if (Object.hasOwn(ENV_SIMPLE_ESCAPES, next)) {
-				current += ENV_SIMPLE_ESCAPES[next]!;
-				inToken = true;
-			} else {
-				return undefined;
-			}
+			if (next === "_") flush();
+			else if (Object.hasOwn(ENV_SIMPLE_ESCAPES, next)) { current += ENV_SIMPLE_ESCAPES[next]!; inToken = true; }
+			else return undefined;
 		} else if (ch === "$") {
-			if (input[i + 1] !== "{") return undefined;
-			const close = input.indexOf("}", i + 2);
-			if (close < 0) return undefined;
-			const name = input.slice(i + 2, close);
-			if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return undefined;
-			const value = env.has(name) ? env.get(name)! : `\${${name}}`;
-			if (value.length > 0) {
-				current += value;
-				inToken = true;
-			}
-			i = close;
+			const expanded = expandVar(i);
+			if (!expanded) return undefined;
+			if (expanded[0].length > 0) { current += expanded[0]; inToken = true; }
+			i = expanded[1];
 		} else {
-			current += ch;
-			inToken = true;
+			current += ch; inToken = true;
 		}
 	}
-
 	if (quote !== null) return undefined;
-	if (inToken) tokens.push(current);
+	flush();
 	return tokens;
 }
 
 type UnwrapEnvResult = { ok: true; words: string[]; depth: number; chdir?: string } | { ok: false; reason: string };
+const ENV_LONG_NOOP = words("--null --debug --list-signal-handling --help --version");
+const ENV_LONG_SIGNAL = words("--block-signal --default-signal --ignore-signal");
 
-/** Unwraps `env` options, `-S`/`--split-string` expansions (spliced with trailing args), and `NAME=VALUE` assignments. */
+/** Unwraps `env` options, `-S`/`--split-string` expansions, and `NAME=VALUE` assignments. */
 function unwrapEnv(allWords: string[], cmdEnv: Map<string, string>, depth: number): UnwrapEnvResult {
-	let words = allWords.slice(1);
+	let list = allWords.slice(1);
 	let options = true;
 	let currentDepth = depth;
 	let chdir: string | undefined;
-	// In GNU/BSD `env`, `-i` clears the utility's environment after option parsing while `-u` removes immediately.
 	const lookupEnv = new Map(cmdEnv);
+	const fail: UnwrapEnvResult = { ok: false, reason: reasons.analysis };
 
-	for (let i = 0; i < words.length; i++) {
-		const word = words[i]!;
+	for (let i = 0; i < list.length; i++) {
+		const word = list[i]!;
+		const splitInto = (raw: string): UnwrapEnvResult | undefined => {
+			if (currentDepth + 1 > MAX_NESTING_DEPTH) return { ok: false, reason: reasons.nesting };
+			const splitTokens = splitEnvString(raw, lookupEnv);
+			if (splitTokens === undefined) return fail;
+			currentDepth++;
+			list = [...splitTokens, ...list.slice(i + 1)];
+			i = -1;
+			return undefined;
+		};
 		if (options) {
-			if (word === "--") {
-				options = false;
+			if (word === "--") { options = false; continue; }
+			if (word === "-" || word === "--ignore-environment") { cmdEnv.clear(); continue; }
+			const eq = word.indexOf("=");
+			const longFlag = eq > 0 ? word.slice(0, eq) : word;
+			if (longFlag === "--chdir" || longFlag === "--unset" || longFlag === "--argv0" || longFlag === "--split-string") {
+				const val = eq > 0 ? word.slice(eq + 1) : list[++i];
+				if (val === undefined) return fail;
+				if (longFlag === "--chdir") chdir = val;
+				else if (longFlag === "--unset") { cmdEnv.delete(val); lookupEnv.delete(val); }
+				else if (longFlag === "--split-string") { const err = splitInto(val); if (err) return err; }
 				continue;
 			}
-			if (word === "-" || word === "--ignore-environment") {
-				cmdEnv.clear();
-				continue;
-			}
-			if (word === "--chdir") {
-				if (i + 1 >= words.length) return { ok: false, reason: reasons.analysis };
-				chdir = words[++i]!;
-				continue;
-			}
-			if (word.startsWith("--chdir=")) {
-				chdir = word.slice("--chdir=".length);
-				continue;
-			}
-			if (word === "--unset") {
-				if (i + 1 >= words.length) return { ok: false, reason: reasons.analysis };
-				const name = words[++i]!;
-				cmdEnv.delete(name);
-				lookupEnv.delete(name);
-				continue;
-			}
-			if (word.startsWith("--unset=")) {
-				const name = word.slice("--unset=".length);
-				cmdEnv.delete(name);
-				lookupEnv.delete(name);
-				continue;
-			}
-			if (word === "--argv0") {
-				if (i + 1 >= words.length) return { ok: false, reason: reasons.analysis };
-				i++;
-				continue;
-			}
-			if (word.startsWith("--argv0=")) {
-				continue;
-			}
-			if (word === "--split-string" || word.startsWith("--split-string=")) {
-				let raw: string;
-				if (word === "--split-string") {
-					if (i + 1 >= words.length) return { ok: false, reason: reasons.analysis };
-					raw = words[++i]!;
-				} else {
-					raw = word.slice("--split-string=".length);
-				}
-				if (currentDepth + 1 > MAX_NESTING_DEPTH) return { ok: false, reason: reasons.nesting };
-				const splitTokens = splitEnvString(raw, lookupEnv);
-				if (splitTokens === undefined) return { ok: false, reason: reasons.analysis };
-				currentDepth++;
-				words = [...splitTokens, ...words.slice(i + 1)];
-				i = -1;
-				continue;
-			}
-			if (
-				word === "--null"
-				|| word === "--debug"
-				|| word === "--list-signal-handling"
-				|| word === "--help"
-				|| word === "--version"
-				|| word === "--block-signal"
-				|| word.startsWith("--block-signal=")
-				|| word === "--default-signal"
-				|| word.startsWith("--default-signal=")
-				|| word === "--ignore-signal"
-				|| word.startsWith("--ignore-signal=")
-			) {
-				continue;
-			}
-			if (word.startsWith("--")) {
-				return { ok: false, reason: reasons.analysis };
-			}
+			if (ENV_LONG_NOOP.has(word) || ENV_LONG_SIGNAL.has(longFlag)) continue;
+			if (word.startsWith("--")) return fail;
 			if (word.startsWith("-") && word.length > 1) {
 				for (let k = 1; k < word.length; k++) {
-					const flag = word[k]!;
-					if (flag === "i") {
-						cmdEnv.clear();
-					} else if (flag === "0" || flag === "v") {
-						continue;
-					} else if (flag === "C") {
-						const val = k + 1 < word.length ? word.slice(k + 1) : words[++i];
-						if (val === undefined) return { ok: false, reason: reasons.analysis };
-						chdir = val;
+					const f = word[k]!;
+					if (f === "i") cmdEnv.clear();
+					else if (f === "0" || f === "v") continue;
+					else if (f === "C" || f === "u" || f === "P" || f === "a" || f === "S") {
+						const val = k + 1 < word.length ? word.slice(k + 1) : list[++i];
+						if (val === undefined) return fail;
+						if (f === "C") chdir = val;
+						else if (f === "u") { cmdEnv.delete(val); lookupEnv.delete(val); }
+						else if (f === "S") { const err = splitInto(val); if (err) return err; }
 						break;
-					} else if (flag === "u") {
-						const val = k + 1 < word.length ? word.slice(k + 1) : words[++i];
-						if (val === undefined) return { ok: false, reason: reasons.analysis };
-						cmdEnv.delete(val);
-						lookupEnv.delete(val);
-						break;
-					} else if (flag === "P" || flag === "a") {
-						const val = k + 1 < word.length ? word.slice(k + 1) : words[++i];
-						if (val === undefined) return { ok: false, reason: reasons.analysis };
-						break;
-					} else if (flag === "S") {
-						const raw = k + 1 < word.length ? word.slice(k + 1) : words[++i];
-						if (raw === undefined) return { ok: false, reason: reasons.analysis };
-						if (currentDepth + 1 > MAX_NESTING_DEPTH) return { ok: false, reason: reasons.nesting };
-						const splitTokens = splitEnvString(raw, lookupEnv);
-						if (splitTokens === undefined) return { ok: false, reason: reasons.analysis };
-						currentDepth++;
-						words = [...splitTokens, ...words.slice(i + 1)];
-						i = -1;
-						break;
-					} else {
-						return { ok: false, reason: reasons.analysis };
-					}
+					} else return fail;
 				}
 				continue;
 			}
@@ -1006,45 +710,42 @@ function unwrapEnv(allWords: string[], cmdEnv: Map<string, string>, depth: numbe
 			cmdEnv.set(word.slice(0, eq), word.slice(eq + 1));
 			continue;
 		}
-		return { ok: true, words: words.slice(i), depth: currentDepth, chdir };
+		return { ok: true, words: list.slice(i), depth: currentDepth, chdir };
 	}
-
 	return { ok: true, words: [], depth: currentDepth, chdir };
 }
 
 type UnwrapExecResult = { ok: true; words: string[] } | { ok: false; reason: string };
 
-/** Unwraps `exec` options (`-c`, `-l`, `-a <argv0>` / `-a<argv0>`, `--`), failing closed on malformed options. */
 function unwrapExec(allWords: string[], cmdEnv: Map<string, string>): UnwrapExecResult {
 	let i = 1;
 	for (; i < allWords.length; i++) {
 		const word = allWords[i]!;
-		if (word === "--") {
-			i++;
-			break;
-		}
+		if (word === "--") { i++; break; }
 		if (!word.startsWith("-") || word === "-") break;
 		if (word.startsWith("--")) return { ok: false, reason: reasons.analysis };
 		for (let k = 1; k < word.length; k++) {
-			const flag = word[k]!;
-			if (flag === "c") {
-				cmdEnv.clear();
-			} else if (flag === "l") {
-				continue;
-			} else if (flag === "a") {
+			const f = word[k]!;
+			if (f === "c") cmdEnv.clear();
+			else if (f === "l") continue;
+			else if (f === "a") {
 				if (k + 1 < word.length) break;
 				if (i + 1 >= allWords.length) return { ok: false, reason: reasons.analysis };
 				i++;
 				break;
-			} else {
-				return { ok: false, reason: reasons.analysis };
-			}
+			} else return { ok: false, reason: reasons.analysis };
 		}
 	}
 	return { ok: true, words: allWords.slice(i) };
 }
 
 type UnwrapCommandWrappersResult = { ok: true; words: string[]; dir: string; depth: number } | { ok: false; reason: string };
+const WRAPPER_VALUE_FLAGS: Record<string, Set<string>> = {
+	nice: words("-n"),
+	timeout: words("-s -k --signal --kill-after"),
+	xargs: words("-I -n -P -L -s -d -E -a"),
+	stdbuf: words("-i -o -e"),
+};
 
 function unwrapCommandWrappers(
 	initialWords: string[],
@@ -1053,100 +754,62 @@ function unwrapCommandWrappers(
 	initialDepth: number,
 	options: { unwrapXargs?: boolean; unwrapSudo?: boolean } = {},
 ): UnwrapCommandWrappersResult {
-	let words = initialWords;
+	let list = initialWords;
 	let dir = initialDir;
 	let depth = initialDepth;
 	for (;;) {
-		const verb = words[0] === undefined ? undefined : basename(words[0]);
+		const verb = list[0] === undefined ? undefined : basename(list[0]);
 		if (verb === undefined) break;
-		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]!)) {
-			const eq = words[0]!.indexOf("=");
-			env.set(words[0]!.slice(0, eq), words[0]!.slice(eq + 1));
-			words = words.slice(1);
+		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(list[0]!)) {
+			const eq = list[0]!.indexOf("=");
+			env.set(list[0]!.slice(0, eq), list[0]!.slice(eq + 1));
+			list = list.slice(1);
 		} else if (verb === "env") {
-			const unwrapped = unwrapEnv(words, env, depth);
+			const unwrapped = unwrapEnv(list, env, depth);
 			if (!unwrapped.ok) return unwrapped;
 			if (unwrapped.chdir !== undefined) dir = resolveFrom(dir, unwrapped.chdir);
-			words = unwrapped.words;
-			depth = unwrapped.depth;
+			list = unwrapped.words; depth = unwrapped.depth;
 		} else if (verb === "exec") {
-			const unwrapped = unwrapExec(words, env);
+			const unwrapped = unwrapExec(list, env);
 			if (!unwrapped.ok) return unwrapped;
-			words = unwrapped.words;
+			list = unwrapped.words;
 		} else if (verb === "command" || verb === "builtin" || verb === "nohup" || verb === "time") {
-			words = words.slice(1);
-			while (words[0]?.startsWith("-")) {
-				const opt = words[0];
-				words = words.slice(1);
-				if (opt === "--") break;
-			}
+			list = list.slice(1);
+			while (list[0]?.startsWith("-")) { const opt = list[0]; list = list.slice(1); if (opt === "--") break; }
 		} else if (verb === "nice" || verb === "timeout" || verb === "stdbuf" || (options.unwrapXargs && verb === "xargs")) {
-			const withValue =
-				verb === "nice"
-					? ["-n"]
-					: verb === "timeout"
-						? ["-s", "-k", "--signal", "--kill-after"]
-						: verb === "xargs"
-							? ["-I", "-n", "-P", "-L", "-s", "-d", "-E", "-a"]
-							: ["-i", "-o", "-e"];
+			const withValue = WRAPPER_VALUE_FLAGS[verb]!;
 			let i = 1;
-			while (i < words.length && words[i]!.startsWith("-")) i += withValue.includes(words[i]!) ? 2 : 1;
+			while (i < list.length && list[i]!.startsWith("-")) i += withValue.has(list[i]!) ? 2 : 1;
 			if (verb === "timeout") i++;
-			words = words.slice(i);
+			list = list.slice(i);
 		} else if (options.unwrapSudo && verb === "sudo") {
-			words = words.slice(1);
-		} else {
-			break;
-		}
+			list = list.slice(1);
+		} else break;
 	}
-	return { ok: true, words, dir, depth };
+	return { ok: true, words: list, dir, depth };
 }
 
-function shellCommandContext(
-	node: SyntaxNode,
-	baseEnv: Map<string, string>,
-	baseCwd: string,
-	initialDepth = 0,
-): { env: Map<string, string>; cwd: string } | undefined {
+function shellCommandContext(node: SyntaxNode, baseEnv: Map<string, string>, baseCwd: string, initialDepth = 0): { env: Map<string, string>; cwd: string } | undefined {
 	if (node.type !== "Command") return undefined;
 	const env = new Map(baseEnv);
-	for (const [name, value] of prefixEnv(node)) env.set(name, value);
+	for (const [k, v] of prefixEnv(node)) env.set(k, v);
 	const unwrapped = unwrapCommandWrappers(commandWords(node), env, baseCwd, initialDepth, { unwrapSudo: true });
 	if (!unwrapped.ok) return undefined;
 	const first = unwrapped.words[0];
 	return first !== undefined && LOCAL_SHELLS.has(basename(first)) ? { env, cwd: unwrapped.dir } : undefined;
 }
 
-function isExistingFile(path: string): boolean {
-	try {
-		return !statSync(path).isDirectory();
-	} catch {
-		return false;
-	}
-}
+const isExistingFile = (path: string): boolean => { try { return !statSync(path).isDirectory(); } catch { return false; } };
 
 function findRoots(args: string[]): string[] {
 	const roots: string[] = [];
 	let i = 0;
 	while (i < args.length) {
 		const arg = args[i]!;
-		if (arg === "--") {
-			i++;
-			break;
-		}
-		if (arg === "-D") {
-			i += 2;
-			continue;
-		}
-		if (arg === "-f" && i + 1 < args.length) {
-			roots.push(args[i + 1]!);
-			i += 2;
-			continue;
-		}
-		if (/^-[HLPEXdsx]+$/.test(arg) || /^-O\d+$/.test(arg)) {
-			i++;
-			continue;
-		}
+		if (arg === "--") { i++; break; }
+		if (arg === "-D") { i += 2; continue; }
+		if (arg === "-f" && i + 1 < args.length) { roots.push(args[i + 1]!); i += 2; continue; }
+		if (/^-[HLPEXdsx]+$/.test(arg) || /^-O\d+$/.test(arg)) { i++; continue; }
 		break;
 	}
 	for (; i < args.length; i++) {
@@ -1157,15 +820,8 @@ function findRoots(args: string[]): string[] {
 	return roots.length > 0 ? roots : ["."];
 }
 
-type ParsedGitConfig = {
-	readOnly: boolean;
-	writeFlag: boolean;
-	editFlag: boolean;
-	sectionFlag: boolean;
-	file?: string;
-	scope?: "global" | "system" | "local" | "worktree";
-	pos: string[];
-};
+type GitConfigScope = "global" | "system" | "local" | "worktree";
+type ParsedGitConfig = { readOnly: boolean; writeFlag: boolean; editFlag: boolean; sectionFlag: boolean; file?: string; scope?: GitConfigScope; pos: string[] };
 
 function parseGitConfig(rest: string[]): ParsedGitConfig {
 	let readOnly = false;
@@ -1173,32 +829,23 @@ function parseGitConfig(rest: string[]): ParsedGitConfig {
 	let editFlag = false;
 	let sectionFlag = false;
 	let file: string | undefined;
-	let scope: "global" | "system" | "local" | "worktree" | undefined;
+	let scope: GitConfigScope | undefined;
 	const pos: string[] = [];
 	let options = true;
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
-		if (options && arg === "--") {
-			options = false;
-			continue;
-		}
+		if (options && arg === "--") { options = false; continue; }
 		if (options && arg.startsWith("-") && arg !== "-") {
 			if (arg === "-f" || arg === "--file") file = rest[++i];
 			else if (arg.startsWith("--file=")) file = arg.slice("--file=".length);
 			else if (arg.startsWith("-f") && arg.length > 2) file = arg.slice(2);
-			else if (arg === "--global") scope = "global";
-			else if (arg === "--system") scope = "system";
-			else if (arg === "--local") scope = "local";
-			else if (arg === "--worktree") scope = "worktree";
+			else if (arg === "--global" || arg === "--system" || arg === "--local" || arg === "--worktree") scope = arg.slice(2) as GitConfigScope;
 			else if (arg === "-e" || arg === "--edit") editFlag = true;
 			else if (GIT_CONFIG_READ_FLAGS.has(arg)) readOnly = true;
 			else if (GIT_CONFIG_WRITE_FLAGS.has(arg)) writeFlag = true;
 			else if (GIT_CONFIG_SECTION_FLAGS.has(arg)) sectionFlag = true;
 			else if (GIT_CONFIG_OPTIONS_WITH_VALUE.has(arg)) i++;
-			else if (/^-[A-Za-z]+$/.test(arg)) {
-				if (arg.includes("e")) editFlag = true;
-				if (arg.includes("l")) readOnly = true;
-			}
+			else if (/^-[A-Za-z]+$/.test(arg)) { if (arg.includes("e")) editFlag = true; if (arg.includes("l")) readOnly = true; }
 			continue;
 		}
 		pos.push(arg);
@@ -1206,73 +853,55 @@ function parseGitConfig(rest: string[]): ParsedGitConfig {
 	return { readOnly, writeFlag, editFlag, sectionFlag, file, scope, pos };
 }
 
-function dangerousGitConfig(parsed: ParsedGitConfig): string | undefined {
-	const { readOnly, writeFlag, sectionFlag, pos } = parsed;
+function dangerousGitConfig({ readOnly, writeFlag, sectionFlag, pos }: ParsedGitConfig): string | undefined {
 	if (pos.length === 0) return undefined;
-
 	const first = pos[0]!;
 	if (!readOnly && !writeFlag && !sectionFlag) {
 		if (first === "list" || first === "get") return undefined;
-		if (first === "set" || first === "unset") {
-			const key = pos[1];
-			return key && DANGEROUS_GIT_CONFIG_KEY.test(key) ? key : undefined;
-		}
-		if (first === "remove-section" || first === "rename-section") {
-			return pos.slice(1).find((section) => DANGEROUS_GIT_CONFIG_SECTION.test(section));
-		}
+		if (first === "set" || first === "unset") return pos[1] && DANGEROUS_GIT_CONFIG_KEY.test(pos[1]) ? pos[1] : undefined;
+		if (first === "remove-section" || first === "rename-section") return pos.slice(1).find((s) => DANGEROUS_GIT_CONFIG_SECTION.test(s));
 	}
-
 	if (readOnly && !writeFlag && !sectionFlag) return undefined;
-	if (sectionFlag) return pos.find((section) => DANGEROUS_GIT_CONFIG_SECTION.test(section));
-	const key = pos[0]!;
-	if ((writeFlag || pos.length >= 2) && DANGEROUS_GIT_CONFIG_KEY.test(key)) return key;
-	return undefined;
+	if (sectionFlag) return pos.find((s) => DANGEROUS_GIT_CONFIG_SECTION.test(s));
+	return (writeFlag || pos.length >= 2) && DANGEROUS_GIT_CONFIG_KEY.test(first) ? first : undefined;
 }
 
-function gitConfigMutation(parsed: ParsedGitConfig): { file?: string; scope?: "global" | "system" | "local" | "worktree" } | undefined {
-	const { readOnly, writeFlag, editFlag, sectionFlag, file, scope, pos } = parsed;
+function gitConfigMutation({ readOnly, writeFlag, editFlag, sectionFlag, file, scope, pos }: ParsedGitConfig): { file?: string; scope?: GitConfigScope } | undefined {
 	if (writeFlag || editFlag || sectionFlag) return { file, scope };
 	if (readOnly || pos.length === 0) return undefined;
 	const first = pos[0]!;
 	if (first === "list" || first === "get") return undefined;
-	if (first === "set" || first === "unset" || first === "remove-section" || first === "rename-section" || first === "edit") {
-		return { file, scope };
-	}
-	return pos.length >= 2 ? { file, scope } : undefined;
+	if (["set", "unset", "remove-section", "rename-section", "edit"].includes(first) || pos.length >= 2) return { file, scope };
+	return undefined;
 }
 
 function mutatingGit(sub: string, rest: string[]): boolean {
-	if (sub === "branch") {
-		return rest.some((arg) => ["--delete", "--move", "--force", "--copy"].includes(arg) || (/^-[A-Za-z]+$/.test(arg) && /[dDmMfcC]/.test(arg)));
-	}
+	if (sub === "branch") return rest.some((a) => ["--delete", "--move", "--force", "--copy"].includes(a) || (/^-[A-Za-z]+$/.test(a) && /[dDmMfcC]/.test(a)));
 	if (sub === "worktree") return rest[0] === "remove" || rest[0] === "move";
-	if (sub === "symbolic-ref") return rest.includes("-d") || rest.includes("--delete") || positionals(rest, new Set(["-m"])).length >= 2;
-	if (sub === "remote") return ["add", "rename", "remove", "rm", "set-head", "set-branches", "set-url", "prune"].includes(rest[0] ?? "");
+	if (sub === "symbolic-ref") return rest.includes("-d") || rest.includes("--delete") || positionals(rest, words("-m")).length >= 2;
+	if (sub === "remote") return words("add rename remove rm set-head set-branches set-url prune").has(rest[0] ?? "");
 	if (!MUTATING_GIT.has(sub)) return false;
 	if (sub === "stash") return rest[0] !== "list" && rest[0] !== "show";
 	if (sub === "tag") {
-		const filters = ["-l", "--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"];
-		const listing = rest.some((arg) => filters.includes(arg.split("=")[0]!)) || positionals(rest).length === 0;
-		return !listing || rest.some((arg) => ["-d", "--delete", "-a", "-s", "-f", "-m", "-F"].includes(arg));
+		const filters = words("-l --list --contains --no-contains --merged --no-merged --points-at");
+		const listing = rest.some((a) => filters.has(a.split("=")[0]!)) || positionals(rest).length === 0;
+		return !listing || rest.some((a) => words("-d --delete -a -s -f -m -F").has(a));
 	}
-	if (sub === "apply") return !rest.includes("--check") && !rest.includes("--stat") && !rest.includes("--numstat") && !rest.includes("--summary");
-	if (sub === "clean" || sub === "add") return !rest.some((arg) => arg === "-n" || arg === "--dry-run" || (/^-[A-Za-z]+$/.test(arg) && arg.includes("n")));
+	if (sub === "apply") return !rest.some((a) => words("--check --stat --numstat --summary").has(a));
+	if (sub === "clean" || sub === "add") return !rest.some((a) => a === "-n" || a === "--dry-run" || (/^-[A-Za-z]+$/.test(a) && a.includes("n")));
 	return true;
 }
 
 function ghReason(args: string[], dir: string, inCheckout: (path: string) => boolean, found: string[]): void {
-	const words = positionals(args, new Set(["-R", "--repo", "--hostname", "-X", "--method", "-f", "-F", "--field", "--raw-field", "-H", "--header", "--input", "-q", "--jq", "-t", "--template", "-b", "--body", "--title", "-B", "--base", "-l", "--label", "-a", "--assignee"]));
-	const [group, sub] = words;
+	const [group, sub] = positionals(args, words("-R --repo --hostname -X --method -f -F --field --raw-field -H --header --input -q --jq -t --template -b --body --title -B --base -l --label -a --assignee"));
 	if (group === undefined) return;
 	if (group === "api") return void (ghApiMutates(args) && found.push(reasons.remote("gh api with a mutating request")));
 	if (group === "pr" && sub === "checkout" && inCheckout(dir)) return void found.push(reasons.checkout(`gh pr checkout in ${dir}`));
 	const rule = GH_MUTATING[group];
 	if (rule === undefined || sub === undefined) return;
-	const mutates = rule instanceof Set ? rule.has(sub) : !rule.except.has(sub);
-	if (mutates) found.push(reasons.remote(`gh ${group} ${sub}`));
+	if (rule instanceof Set ? rule.has(sub) : !rule.except.has(sub)) found.push(reasons.remote(`gh ${group} ${sub}`));
 }
 
-/** `gh api` sends a non-GET request: an explicit method other than GET/HEAD, or fields/input (which make it POST), unless it is a GraphQL query. */
 function ghApiMutates(args: string[]): boolean {
 	const method = optionValue(args, ["-X", "--method"]);
 	if (method !== undefined) return !["GET", "HEAD"].includes(method.toUpperCase());
@@ -1286,231 +915,97 @@ function ghApiMutates(args: string[]): boolean {
 		else if (arg === "--input" || arg.startsWith("--input=")) input = true;
 	}
 	if (!input && fields.length === 0) return false;
-	const endpoint = positionals(args, new Set(["-X", "--method", "-f", "-F", "--field", "--raw-field", "-H", "--header", "--input", "-q", "--jq", "-t", "--template", "--hostname", "--cache"]))[1];
+	const endpoint = positionals(args, words("-X --method -f -F --field --raw-field -H --header --input -q --jq -t --template --hostname --cache"))[1];
 	return input || endpoint !== "graphql" || fields.some((field) => /\bmutation\b/.test(field));
 }
 
-function isSedBackupSuffix(next: string | undefined, hasMoreArgs: boolean): boolean {
-	if (next === undefined) return false;
-	if (next === "") return true;
-	if (!hasMoreArgs) return false;
-	if (!next.startsWith(".") || next === "." || next === "..") return false;
-	return !next.includes("/") && !next.includes("\\");
-}
+const isSedBackupSuffix = (next: string | undefined, hasMoreArgs: boolean): boolean =>
+	next !== undefined && (next === "" || (hasMoreArgs && next.startsWith(".") && next !== "." && next !== ".." && !next.includes("/") && !next.includes("\\")));
 
-/** The files `sed -i` / `perl -i` edit in place (empty: unknown, such as names read from stdin), or undefined without `-i`. */
 function inPlaceEdit(verb: "sed" | "perl", args: string[]): string[] | undefined {
 	let inPlace = false;
 	let inlineScript = false;
 	const files: string[] = [];
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i]!;
-		if (arg === "--") {
-			files.push(...args.slice(i + 1));
-			break;
-		}
+		if (arg === "--") { files.push(...args.slice(i + 1)); break; }
 		if (verb === "sed" && (arg === "--in-place" || arg.startsWith("--in-place="))) inPlace = true;
-		else if (verb === "sed" && (arg === "--expression" || arg === "--file")) {
-			inlineScript = true;
-			i++;
-		} else if (verb === "sed" && (arg.startsWith("--expression=") || arg.startsWith("--file="))) {
-			inlineScript = true;
-		} else if (verb === "sed" && arg === "--line-length") {
-			i++;
-		} else if (arg.startsWith("--") || arg === "-") continue;
+		else if (verb === "sed" && (arg === "--expression" || arg === "--file")) { inlineScript = true; i++; }
+		else if (verb === "sed" && (arg.startsWith("--expression=") || arg.startsWith("--file="))) inlineScript = true;
+		else if (verb === "sed" && arg === "--line-length") i++;
+		else if (arg.startsWith("--") || arg === "-") continue;
 		else if (arg.startsWith("-")) {
 			for (let k = 1; k < arg.length; k++) {
-				const letter = arg[k]!;
-				if (letter === "i") {
+				const ch = arg[k]!;
+				if (ch === "i") {
 					inPlace = true;
-					// BSD sed takes the backup suffix as the next word (`sed -i '' …`, `sed -Ei .bak …`).
 					if (verb === "sed" && k === arg.length - 1 && isSedBackupSuffix(args[i + 1], i + 2 < args.length)) i++;
 					break;
 				}
-				if (letter === "e" || letter === "E" && verb === "perl" || verb === "sed" && letter === "f") {
+				if (ch === "e" || (ch === "E" && verb === "perl") || (verb === "sed" && ch === "f")) {
 					inlineScript = true;
 					if (k === arg.length - 1) i++;
 					break;
 				}
-				if (verb === "sed" && letter === "l" || verb === "perl" && "MmIdDxC".includes(letter)) {
+				if ((verb === "sed" && ch === "l") || (verb === "perl" && "MmIdDxC".includes(ch))) {
 					if (k === arg.length - 1 && verb === "sed") i++;
 					break;
 				}
 			}
 		} else files.push(arg);
 	}
-	if (!inPlace) return undefined;
-	return inlineScript ? files : files.slice(1);
+	return inPlace ? (inlineScript ? files : files.slice(1)) : undefined;
 }
 
-/** The paths a file-writing command writes or removes (empty: unknown, the current directory), or undefined for other commands. */
+const SIMPLE_FILE_TARGET_FLAGS: Record<string, Set<string>> = {
+	rm: new Set(), rmdir: new Set(), unlink: new Set(), tee: new Set(),
+	mkdir: words("-m --mode"),
+	touch: words("-d -t -r --date --reference"),
+	truncate: words("-s --size -r --reference"),
+};
+
 function fileTargets(verb: string, args: string[]): string[] | undefined {
-	switch (verb) {
-		case "rm":
-		case "rmdir":
-		case "unlink":
-		case "tee":
-			return positionals(args);
-		case "mv": {
-			const directory = optionValue(args, ["-t", "--target-directory"]);
-			const paths = positionals(args, new Set(["-t", "--target-directory", "-S", "--suffix"]));
-			return directory ? [...paths, directory] : paths;
-		}
-		case "mkdir":
-			return positionals(args, new Set(["-m", "--mode"]));
-		case "touch":
-			return positionals(args, new Set(["-d", "-t", "-r", "--date", "--reference"]));
-		case "truncate":
-			return positionals(args, new Set(["-s", "--size", "-r", "--reference"]));
-		case "chmod": {
-			let hasReference = false;
-			let sawMode = false;
-			let options = true;
-			const targets: string[] = [];
-			for (let i = 0; i < args.length; i++) {
-				const arg = args[i]!;
-				if (options && arg === "--") {
-					options = false;
-					continue;
-				}
-				if (options && arg === "--reference") {
-					hasReference = true;
-					i++;
-					continue;
-				}
-				if (options && arg.startsWith("--reference=")) {
-					hasReference = true;
-					continue;
-				}
-				if (options && arg.startsWith("--")) continue;
-				if (options && arg.startsWith("-") && arg.length > 1) {
-					if (!hasReference && !sawMode && /^-[rwxXstugo]+(?:,[augo]*[+-=][rwxXstugo]*)*$/.test(arg)) {
-						sawMode = true;
-						options = false;
-					}
-					continue;
-				}
-				if (!hasReference && !sawMode) {
-					sawMode = true;
-					continue;
-				}
-				targets.push(arg);
-			}
-			return targets;
-		}
-		case "cp":
-		case "ln":
-		case "install": {
-			const directory = optionValue(args, ["-t", "--target-directory"]);
-			if (directory) return [directory];
-			const paths = positionals(args, new Set(["-m", "--mode", "-o", "--owner", "-g", "--group", "-S", "--suffix"]));
-			return paths.length >= 2 ? [paths.at(-1)!] : [];
-		}
-		case "dd": {
-			const output = args.find((arg) => arg.startsWith("of="));
-			return output ? [output.slice(3)] : undefined;
-		}
-		default:
-			return undefined;
+	if (Object.hasOwn(SIMPLE_FILE_TARGET_FLAGS, verb)) return positionals(args, SIMPLE_FILE_TARGET_FLAGS[verb]);
+	if (verb === "mv") {
+		const directory = optionValue(args, ["-t", "--target-directory"]);
+		const paths = positionals(args, words("-t --target-directory -S --suffix"));
+		return directory ? [...paths, directory] : paths;
 	}
+	if (verb === "chmod") {
+		let hasRef = false;
+		let sawMode = false;
+		let options = true;
+		const targets: string[] = [];
+		for (let i = 0; i < args.length; i++) {
+			const arg = args[i]!;
+			if (options && arg === "--") { options = false; continue; }
+			if (options && (arg === "--reference" || arg.startsWith("--reference="))) {
+				hasRef = true; if (arg === "--reference") i++; continue;
+			}
+			if (options && arg.startsWith("--")) continue;
+			if (options && arg.startsWith("-") && arg.length > 1) {
+				if (!hasRef && !sawMode && /^-[rwxXstugo]+(?:,[augo]*[+-=][rwxXstugo]*)*$/.test(arg)) { sawMode = true; options = false; }
+				continue;
+			}
+			if (!hasRef && !sawMode) { sawMode = true; continue; }
+			targets.push(arg);
+		}
+		return targets;
+	}
+	if (verb === "cp" || verb === "ln" || verb === "install") {
+		const directory = optionValue(args, ["-t", "--target-directory"]);
+		if (directory) return [directory];
+		const paths = positionals(args, words("-m --mode -o --owner -g --group -S --suffix"));
+		return paths.length >= 2 ? [paths.at(-1)!] : [];
+	}
+	if (verb === "dd") {
+		const output = args.find((a) => a.startsWith("of="));
+		return output ? [output.slice(3)] : undefined;
+	}
+	return undefined;
 }
 
 // ---- Direct CLI automation tools (agent_browser, agent_desktop) ----
-
-const AGENT_BROWSER_GLOBAL_VALUE_FLAGS = new Set([
-	"--session",
-	"-s",
-	"--cdp",
-	"--provider",
-	"-p",
-	"--engine",
-	"--config",
-	"--namespace",
-	"--profile",
-	"--allowed-domains",
-	"--idle-timeout",
-	"--user-agent",
-	"--proxy",
-	"--headers",
-	"--session-name",
-	"--executable-path",
-	"--extensions",
-	"--args",
-	"--proxy-bypass",
-	"--state",
-	"--download-path",
-	"--output",
-	"-o",
-	"--out",
-]);
-
-const AGENT_BROWSER_WRITE_VALUE_FLAGS = new Set(["--profile", "--download-path", "--output", "-o", "--out"]);
-
-const AGENT_BROWSER_SCREENSHOT_VALUE_FLAGS = new Set([
-	"--selector",
-	"-S",
-	"--format",
-	"--quality",
-	"-q",
-	"--clip",
-]);
-
-const AGENT_BROWSER_PDF_VALUE_FLAGS = new Set([
-	"--format",
-	"--margin",
-	"--scale",
-	"--header-template",
-	"--footer-template",
-	"--width",
-	"--height",
-	"--page-ranges",
-]);
-
-const AGENT_DESKTOP_GLOBAL_VALUE_FLAGS = new Set([
-	"--session",
-	"-s",
-	"--agent-id",
-	"--trace",
-	"--wait-for",
-	"-w",
-	"--wait-for-gone",
-	"--wait-timeout",
-	"--screenshot",
-	"--output",
-	"-o",
-	"--out",
-]);
-
-const AGENT_DESKTOP_WRITE_VALUE_FLAGS = new Set(["--screenshot", "--trace", "--output", "-o", "--out"]);
-const AGENT_DESKTOP_TRACE_OUT_FLAGS = new Set(["--out", "--output", "-o"]);
-
-const AGENT_DESKTOP_SCREENSHOT_VALUE_FLAGS = new Set([
-	"--app",
-	"--window-id",
-	"--screen",
-	"--format",
-	"--quality",
-	"-q",
-	"--region",
-]);
-
-const AGENT_DESKTOP_TRACE_VALUE_FLAGS = new Set(["--out", "--output", "-o", "--limit"]);
-
-function extractEqualsFlagValue(token: string, flagNames: ReadonlySet<string>): string | undefined {
-	const eq = token.indexOf("=");
-	if (eq <= 0) return undefined;
-	if (!flagNames.has(token.slice(0, eq))) return undefined;
-	return token.slice(eq + 1);
-}
-
-function normalizeAgentDesktopCwd(rawCwd: unknown): string | undefined {
-	if (typeof rawCwd !== "string") return undefined;
-	const trimmed = rawCwd.trim();
-	if (trimmed.length === 0 || trimmed.toLowerCase() === "none") return undefined;
-	const stripped = trimmed.replace(/^@/, "").trim();
-	if (stripped.length === 0 || stripped.toLowerCase() === "none") return undefined;
-	return stripped;
-}
 
 type CliWriteArgvSpec = {
 	globalValueFlags: ReadonlySet<string>;
@@ -1519,192 +1014,112 @@ type CliWriteArgvSpec = {
 	extraCaptureFlags?: Readonly<Record<string, ReadonlySet<string>>>;
 };
 
-type ScannedCliWriteArgv = {
-	subcommand?: string;
-	positionals: string[];
-	rawTargets: string[];
-	captured?: string;
-	hasHelpOrVersion: boolean;
+const HELP_OR_VERSION = words("--help -h --version -V");
+const CLI_SPECS: Record<"agent_browser" | "agent_desktop", CliWriteArgvSpec> = {
+	agent_browser: {
+		globalValueFlags: words("--session -s --cdp --provider -p --engine --config --namespace --profile --allowed-domains --idle-timeout --user-agent --proxy --headers --session-name --executable-path --extensions --args --proxy-bypass --state --download-path --output -o --out"),
+		writeValueFlags: words("--profile --download-path --output -o --out"),
+		subcommandValueFlags: {
+			screenshot: words("--selector -S --format --quality -q --clip"),
+			pdf: words("--format --margin --scale --header-template --footer-template --width --height --page-ranges"),
+		},
+	},
+	agent_desktop: {
+		globalValueFlags: words("--session -s --agent-id --trace --wait-for -w --wait-for-gone --wait-timeout --screenshot --output -o --out"),
+		writeValueFlags: words("--screenshot --trace --output -o --out"),
+		subcommandValueFlags: {
+			screenshot: words("--app --window-id --screen --format --quality -q --region"),
+			trace: words("--out --output -o --limit"),
+		},
+		extraCaptureFlags: { trace: words("--out --output -o") },
+	},
 };
 
-function scanCliWriteArgv(tokens: readonly string[], spec: CliWriteArgvSpec): ScannedCliWriteArgv {
+function normalizeAgentDesktopCwd(rawCwd: unknown): string | undefined {
+	if (typeof rawCwd !== "string") return undefined;
+	const trimmed = rawCwd.trim();
+	if (!trimmed || trimmed.toLowerCase() === "none") return undefined;
+	const stripped = trimmed.replace(/^@/, "").trim();
+	return !stripped || stripped.toLowerCase() === "none" ? undefined : stripped;
+}
+
+function matchFlagValue(tokens: readonly string[], i: number, flags: ReadonlySet<string>): [boolean, string | undefined, number] {
+	const token = tokens[i]!;
+	const eq = token.indexOf("=");
+	if (eq > 0 && flags.has(token.slice(0, eq))) return [true, token.slice(eq + 1), i];
+	if (flags.has(token)) return [true, tokens[i + 1], i + 1];
+	return [false, undefined, i];
+}
+
+function scanCliWriteArgv(tokens: readonly string[], spec: CliWriteArgvSpec) {
 	const rawTargets: string[] = [];
+	const pos: string[] = [];
 	let subcommand: string | undefined;
 	let subcommandIndex = -1;
 	let afterDoubleDash = false;
 	let hasHelpOrVersion = false;
+	let captured: string | undefined;
 
 	for (let i = 0; i < tokens.length; i++) {
 		const token = tokens[i]!;
 		if (token === "--") {
 			afterDoubleDash = true;
-			if (i + 1 < tokens.length) {
-				subcommand = tokens[i + 1];
-				subcommandIndex = i + 1;
-			}
+			if (i + 1 < tokens.length) { subcommand = tokens[i + 1]; subcommandIndex = i + 1; }
 			break;
 		}
-		if (token === "--help" || token === "-h" || token === "--version" || token === "-V") {
-			hasHelpOrVersion = true;
-			continue;
-		}
-		const eqVal = extractEqualsFlagValue(token, spec.writeValueFlags);
-		if (eqVal !== undefined) {
-			if (eqVal.length > 0) rawTargets.push(eqVal);
-			continue;
-		}
-		if (spec.writeValueFlags.has(token)) {
-			const next = tokens[i + 1];
-			if (typeof next === "string" && next.length > 0) rawTargets.push(next);
-			i++;
-			continue;
-		}
-		if (spec.globalValueFlags.has(token)) {
-			i++;
-			continue;
-		}
+		if (HELP_OR_VERSION.has(token)) { hasHelpOrVersion = true; continue; }
+		const [isWrite, val, nextI] = matchFlagValue(tokens, i, spec.writeValueFlags);
+		if (isWrite) { if (val) rawTargets.push(val); i = nextI; continue; }
+		if (spec.globalValueFlags.has(token)) { i++; continue; }
 		if (token.startsWith("-")) continue;
-		subcommand = token;
-		subcommandIndex = i;
-		break;
+		subcommand = token; subcommandIndex = i; break;
 	}
-
-	const positionals: string[] = [];
-	let captured: string | undefined;
 
 	if (subcommand && !hasHelpOrVersion) {
 		const rest = tokens.slice(subcommandIndex + 1);
-		const valueFlags = Object.hasOwn(spec.subcommandValueFlags, subcommand)
-			? spec.subcommandValueFlags[subcommand]!
-			: undefined;
-		const extraFlags = spec.extraCaptureFlags && Object.hasOwn(spec.extraCaptureFlags, subcommand)
-			? spec.extraCaptureFlags[subcommand]!
-			: undefined;
-
+		const valueFlags = Object.hasOwn(spec.subcommandValueFlags, subcommand) ? spec.subcommandValueFlags[subcommand] : undefined;
+		const extraFlags = spec.extraCaptureFlags && Object.hasOwn(spec.extraCaptureFlags, subcommand) ? spec.extraCaptureFlags[subcommand] : undefined;
 		if (afterDoubleDash) {
-			positionals.push(...rest);
+			pos.push(...rest);
 		} else {
 			for (let i = 0; i < rest.length; i++) {
 				const token = rest[i]!;
-				if (token === "--") {
-					positionals.push(...rest.slice(i + 1));
-					break;
-				}
-				if (token === "--help" || token === "-h" || token === "--version" || token === "-V") {
-					hasHelpOrVersion = true;
-					continue;
-				}
+				if (token === "--") { pos.push(...rest.slice(i + 1)); break; }
+				if (HELP_OR_VERSION.has(token)) { hasHelpOrVersion = true; continue; }
 				if (extraFlags) {
-					const eqExtra = extractEqualsFlagValue(token, extraFlags);
-					if (eqExtra !== undefined) {
-						if (eqExtra.length > 0) captured = eqExtra;
-						continue;
-					}
-					if (extraFlags.has(token)) {
-						const next = rest[i + 1];
-						if (typeof next === "string" && next.length > 0) captured = next;
-						i++;
-						continue;
-					}
+					const [isExtra, val, nextI] = matchFlagValue(rest, i, extraFlags);
+					if (isExtra) { if (val) captured = val; i = nextI; continue; }
 				}
-				const eqWrite = extractEqualsFlagValue(token, spec.writeValueFlags);
-				if (eqWrite !== undefined) {
-					if (eqWrite.length > 0) rawTargets.push(eqWrite);
-					continue;
-				}
-				if (spec.writeValueFlags.has(token)) {
-					const next = rest[i + 1];
-					if (typeof next === "string" && next.length > 0) rawTargets.push(next);
-					i++;
-					continue;
-				}
-				if (spec.globalValueFlags.has(token) || valueFlags?.has(token)) {
-					i++;
-					continue;
-				}
+				const [isWrite, val, nextI] = matchFlagValue(rest, i, spec.writeValueFlags);
+				if (isWrite) { if (val) rawTargets.push(val); i = nextI; continue; }
+				if (spec.globalValueFlags.has(token) || valueFlags?.has(token)) { i++; continue; }
 				if (token.startsWith("-")) continue;
-				positionals.push(token);
+				pos.push(token);
 			}
 		}
 	}
-
-	return { subcommand, positionals, rawTargets, captured, hasHelpOrVersion };
+	return { subcommand, pos, rawTargets, captured, hasHelpOrVersion };
 }
 
-/**
- * Extracts canonical file-writing target paths from an `agent_browser` CLI `argv` array relative to `cwd`.
- * Self-contained: never imports from `extensions/workspace/` or `extensions/agent-browser/`.
- */
-function extractAgentBrowserWriteTargets(argv: readonly string[], cwd: string): string[] {
+function extractCliWriteTargets(tool: "agent_browser" | "agent_desktop", argv: readonly string[], cwd: string): string[] {
 	const baseCwd = canonical(cwd);
-	const { subcommand, positionals, rawTargets, hasHelpOrVersion } = scanCliWriteArgv(argv, {
-		globalValueFlags: AGENT_BROWSER_GLOBAL_VALUE_FLAGS,
-		writeValueFlags: AGENT_BROWSER_WRITE_VALUE_FLAGS,
-		subcommandValueFlags: {
-			screenshot: AGENT_BROWSER_SCREENSHOT_VALUE_FLAGS,
-			pdf: AGENT_BROWSER_PDF_VALUE_FLAGS,
-		},
-	});
-
+	const { subcommand, pos, rawTargets, captured, hasHelpOrVersion } = scanCliWriteArgv(argv, CLI_SPECS[tool]);
 	if (subcommand && !hasHelpOrVersion) {
-		if (subcommand === "screenshot" || subcommand === "pdf") {
-			if (positionals[0]) rawTargets.push(positionals[0]);
-		} else if (subcommand === "trace") {
-			if ((positionals[0] === "start" || positionals[0] === "stop") && positionals[1]) {
-				rawTargets.push(positionals[1]);
-			}
-		} else if (subcommand === "state") {
-			if (positionals[0] === "save" && positionals[1]) {
-				rawTargets.push(positionals[1]);
-			}
-		} else if (subcommand === "download") {
-			if (positionals.length >= 2) {
-				rawTargets.push(positionals[1]!);
-			} else if (positionals.length === 1) {
-				rawTargets.push(positionals[0]!);
-			}
-		} else if (subcommand === "record") {
-			if ((positionals[0] === "start" || positionals[0] === "restart") && positionals[1]) {
-				rawTargets.push(positionals[1]);
-			}
+		if (tool === "agent_desktop") {
+			if (subcommand === "screenshot" && pos[0]) rawTargets.push(pos[0]);
+			else if (subcommand === "trace" && pos[0] === "export") rawTargets.push(captured ?? ".");
+		} else if ((subcommand === "screenshot" || subcommand === "pdf") && pos[0]) {
+			rawTargets.push(pos[0]);
+		} else if (
+			((subcommand === "trace" && (pos[0] === "start" || pos[0] === "stop"))
+				|| (subcommand === "state" && pos[0] === "save")
+				|| (subcommand === "record" && (pos[0] === "start" || pos[0] === "restart")))
+			&& pos[1]
+		) {
+			rawTargets.push(pos[1]);
+		} else if (subcommand === "download" && pos.length > 0) {
+			rawTargets.push(pos[pos.length >= 2 ? 1 : 0]!);
 		}
 	}
-
-	return [...new Set(rawTargets.map((target) => canonical(resolve(baseCwd, target))))];
-}
-
-/**
- * Extracts canonical file-writing target paths from an `agent_desktop` CLI `argv` array relative to `cwd`.
- * Read-only subcommands and non-file-writing GUI mutations (including `headed: true`) return an empty array.
- * Self-contained: never imports from `extensions/workspace/` or `extensions/agent-desktop/`.
- */
-function extractAgentDesktopWriteTargets(argv: readonly string[], cwd: string): string[] {
-	const baseCwd = canonical(cwd);
-	const cleaned = argv.filter((arg): arg is string => typeof arg === "string" && arg.trim().length > 0);
-	const { subcommand, positionals, rawTargets, captured, hasHelpOrVersion } = scanCliWriteArgv(cleaned, {
-		globalValueFlags: AGENT_DESKTOP_GLOBAL_VALUE_FLAGS,
-		writeValueFlags: AGENT_DESKTOP_WRITE_VALUE_FLAGS,
-		subcommandValueFlags: {
-			screenshot: AGENT_DESKTOP_SCREENSHOT_VALUE_FLAGS,
-			trace: AGENT_DESKTOP_TRACE_VALUE_FLAGS,
-		},
-		extraCaptureFlags: {
-			trace: AGENT_DESKTOP_TRACE_OUT_FLAGS,
-		},
-	});
-
-	if (subcommand && !hasHelpOrVersion) {
-		if (subcommand === "screenshot") {
-			if (positionals[0]) rawTargets.push(positionals[0]);
-		} else if (subcommand === "trace" && positionals[0] === "export") {
-			if (captured) {
-				rawTargets.push(captured);
-			} else {
-				// `trace export` without `--out` writes `trace-<session>.html` in `cwd`.
-				rawTargets.push(".");
-			}
-		}
-	}
-
 	return [...new Set(rawTargets.map((target) => canonical(resolve(baseCwd, target))))];
 }

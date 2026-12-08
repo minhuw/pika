@@ -1,103 +1,37 @@
-import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
-import * as os from "node:os";
+import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { runScratchGc } from "../gc.ts";
 import { ensureScratchClosure } from "../policy.ts";
 import {
 	inspectScratchSafety,
 	readRegistry,
 	registerProjectInIndex,
 	registryFilePath,
-	touchScratch,
 	type ScratchEntry,
 	type ScratchSafetyReport,
 } from "../registry.ts";
+import { commitFile, createBareRemote, createScratchSandbox, git, initGitRepo, type ScratchSandbox } from "./support/session-harness.ts";
 
-function git(cwd: string, args: string[]): string {
-	return execFileSync("git", args, {
-		cwd,
-		encoding: "utf8",
-		stdio: ["ignore", "pipe", "pipe"],
-	}).trim();
-}
-
-function initGitRepo(dir: string): void {
-	fs.mkdirSync(dir, { recursive: true });
-	git(dir, ["init"]);
-	git(dir, ["config", "user.email", "test@example.com"]);
-	git(dir, ["config", "user.name", "Test User"]);
-}
-
-function commitFile(dir: string, relPath: string, content: string): void {
-	fs.writeFileSync(path.join(dir, relPath), content, "utf8");
-	git(dir, ["add", relPath]);
-	git(dir, ["commit", "-m", `commit ${relPath}`]);
-}
-
-let sandboxRoot: string;
-let projectCwd: string;
+let sb: ScratchSandbox;
 let otherProjectCwd: string;
-let outsideDir: string;
-let agentDir: string;
 let wsRoot: string;
-let prevAgentDir: string | undefined;
 
 beforeEach(async () => {
-	sandboxRoot = await mkdtemp(path.join(os.tmpdir(), "pi-workspace-gc-symlink-"));
-	projectCwd = path.join(sandboxRoot, "project");
-	otherProjectCwd = path.join(sandboxRoot, "other-project");
-	outsideDir = path.join(sandboxRoot, "outside");
-	agentDir = path.join(sandboxRoot, "agent");
-	await Promise.all([
-		mkdir(projectCwd, { recursive: true }),
-		mkdir(otherProjectCwd, { recursive: true }),
-		mkdir(outsideDir, { recursive: true }),
-		mkdir(agentDir, { recursive: true }),
-	]);
-	prevAgentDir = process.env.PI_CODING_AGENT_DIR;
-	process.env.PI_CODING_AGENT_DIR = agentDir;
-	wsRoot = await ensureScratchClosure(projectCwd);
+	sb = await createScratchSandbox("pi-workspace-gc-symlink-");
+	otherProjectCwd = path.join(sb.sandboxRoot, "other-project");
+	await mkdir(otherProjectCwd, { recursive: true });
+	wsRoot = await ensureScratchClosure(sb.projectCwd);
 });
+afterEach(async () => sb.cleanup());
 
-afterEach(async () => {
-	if (prevAgentDir === undefined) {
-		delete process.env.PI_CODING_AGENT_DIR;
-	} else {
-		process.env.PI_CODING_AGENT_DIR = prevAgentDir;
-	}
-	await rm(sandboxRoot, { recursive: true, force: true });
-});
-
-/** Clones a remote whose only commit is pushed into `dir`: it holds `README.md`, and a workspace like it is SAFE. */
-function cloneCleanRepo(dir: string): void {
-	const remote = path.join(sandboxRoot, "origin.git");
-	if (!fs.existsSync(remote)) {
-		git(sandboxRoot, ["init", "--bare", remote]);
-		const seed = path.join(sandboxRoot, "seed");
-		initGitRepo(seed);
-		commitFile(seed, "README.md", "seeded remote\n");
-		git(seed, ["remote", "add", "origin", remote]);
-		git(seed, ["push", "-u", "origin", "HEAD"]);
-	}
-	git(sandboxRoot, ["clone", remote, dir]);
-}
-
-function entryAt(name: string, dir: string): ScratchEntry {
+const cloneCleanRepo = (dir: string) => git(sb.sandboxRoot, ["clone", createBareRemote(sb.sandboxRoot, "origin"), dir]);
+const entryAt = (name: string, dir: string): ScratchEntry => {
 	const epoch = new Date(0).toISOString();
 	return { name, path: dir, createdAt: epoch, lastAccessedAt: epoch, pinned: false, ttlMs: 0 };
-}
-
-/** The safety state a real workspace with the contents of `dir` is in. */
-async function statusAsWorkspace(dir: string): Promise<string> {
-	return (await inspectScratchSafety(entryAt(path.basename(dir), dir))).status;
-}
-
-function paths(reports: ScratchSafetyReport[]): string[] {
-	return reports.map((report) => report.entry.path).sort();
-}
+};
+const statusAt = async (dir: string) => (await inspectScratchSafety(entryAt(path.basename(dir), dir))).status;
+const paths = (reports: ScratchSafetyReport[]) => reports.map((r) => r.entry.path).sort();
 
 const GC_MODES = [
 	{ flags: "--dry-run", dryRun: true, allProjects: false },
@@ -106,185 +40,138 @@ const GC_MODES = [
 	{ flags: "--all", dryRun: false, allProjects: true },
 ];
 
-/** `linkTo` is what the links point into: an absolute outside path, or `../..` (the project) as in `x -> ../../src`. */
-const LINK_TARGETS = [
-	{ where: "outside the project", linkTo: () => outsideDir },
-	{ where: "inside the project but outside .pi/scratch", linkTo: () => path.join("..", "..") },
-];
-
 describe("gc.ts & registry.ts — symlinked .pi/scratch/<name> entries", () => {
-	for (const { where, linkTo } of LINK_TARGETS) {
-		it.each(GC_MODES)(
-			`gc $flags keeps the targets of links to directories ${where}`,
-			async ({ dryRun, allProjects }) => {
-				// A clean clone holding a file and an empty directory: both SAFE if they were real workspaces.
-				const repoDir = path.resolve(wsRoot, linkTo(), "src");
-				const emptyDir = path.resolve(wsRoot, linkTo(), "empty");
-				cloneCleanRepo(repoDir);
-				await mkdir(emptyDir);
-				expect(await statusAsWorkspace(repoDir)).toBe("SAFE");
-				expect(await statusAsWorkspace(emptyDir)).toBe("SAFE");
+	for (const { where, linkTo } of [
+		{ where: "outside the project", linkTo: () => sb.outsideDir },
+		{ where: "inside the project but outside .pi/scratch", linkTo: () => path.join("..", "..") },
+	]) {
+		it.each(GC_MODES)(`gc $flags keeps the targets of links to directories ${where}`, async ({ dryRun, allProjects }) => {
+			const [repoDir, emptyDir] = [path.resolve(wsRoot, linkTo(), "src"), path.resolve(wsRoot, linkTo(), "empty")];
+			cloneCleanRepo(repoDir);
+			await mkdir(emptyDir);
+			expect([await statusAt(repoDir), await statusAt(emptyDir)]).toEqual(["SAFE", "SAFE"]);
 
-				const repoLink = path.join(wsRoot, "repo-link");
-				const emptyLink = path.join(wsRoot, "empty-link");
-				await symlink(path.join(linkTo(), "src"), repoLink);
-				await symlink(path.join(linkTo(), "empty"), emptyLink);
-
-				// `--all` reaches the project through the projects index, from another project.
-				await registerProjectInIndex(projectCwd, agentDir);
-				const result = await runScratchGc({
-					cwd: allProjects ? otherProjectCwd : projectCwd,
-					agentDir,
-					dryRun,
-					allProjects,
-				});
-
-				expect({
-					removed: paths(result.removed),
-					repoFile: fs.existsSync(path.join(repoDir, "README.md")),
-					emptyDir: fs.existsSync(emptyDir),
-				}).toEqual({ removed: [], repoFile: true, emptyDir: true });
-				// The links are not workspaces: they stay where they are, unregistered.
-				expect(paths(result.kept)).toEqual([]);
-				expect(fs.lstatSync(repoLink).isSymbolicLink()).toBe(true);
-				expect(fs.lstatSync(emptyLink).isSymbolicLink()).toBe(true);
-				expect(await readRegistry(projectCwd)).toEqual([]);
-			},
-		);
+			const [repoLink, emptyLink] = [path.join(wsRoot, "repo-link"), path.join(wsRoot, "empty-link")];
+			await Promise.all([symlink(path.join(linkTo(), "src"), repoLink), symlink(path.join(linkTo(), "empty"), emptyLink)]);
+			await registerProjectInIndex(sb.projectCwd, sb.agentDir);
+			const res = await sb.gc({ cwd: allProjects ? otherProjectCwd : sb.projectCwd, dryRun, allProjects });
+			expect({
+				removed: paths(res.removed),
+				kept: paths(res.kept),
+				repoFile: fs.existsSync(path.join(repoDir, "README.md")),
+				emptyDir: fs.existsSync(emptyDir),
+				links: [fs.lstatSync(repoLink).isSymbolicLink(), fs.lstatSync(emptyLink).isSymbolicLink()],
+				registry: await readRegistry(sb.projectCwd),
+			}).toEqual({ removed: [], kept: [], repoFile: true, emptyDir: true, links: [true, true], registry: [] });
+		});
 	}
 
 	it("keeps a clean linked git worktree behind a symlinked entry", async () => {
-		const mainRepo = path.join(sandboxRoot, "main-repo");
+		const mainRepo = path.join(sb.sandboxRoot, "main-repo");
 		initGitRepo(mainRepo);
 		commitFile(mainRepo, "main.ts", "console.log('main');\n");
-		const worktreeDir = path.join(outsideDir, "wt");
-		git(mainRepo, ["worktree", "add", "-b", "wt-branch", worktreeDir, "HEAD"]);
-		expect(await statusAsWorkspace(worktreeDir)).toBe("SAFE");
-		await symlink(worktreeDir, path.join(wsRoot, "wt-link"));
+		const wt = path.join(sb.outsideDir, "wt");
+		git(mainRepo, ["worktree", "add", "-b", "wt-branch", wt, "HEAD"]);
+		expect(await statusAt(wt)).toBe("SAFE");
+		await symlink(wt, path.join(wsRoot, "wt-link"));
 
 		for (const dryRun of [true, false]) {
-			const result = await runScratchGc({ cwd: projectCwd, agentDir, dryRun });
-			expect({
-				removed: paths(result.removed),
-				worktreeFile: fs.existsSync(path.join(worktreeDir, "main.ts")),
-			}).toEqual({ removed: [], worktreeFile: true });
+			const res = await sb.gc({ dryRun });
+			expect([paths(res.removed), fs.existsSync(path.join(wt, "main.ts"))]).toEqual([[], true]);
 		}
 		expect(git(mainRepo, ["worktree", "list"])).toContain("wt-branch");
 	});
 
 	it("never offers a symlinked entry for review, so 'Remove anyway' cannot reach its target", async () => {
-		const notes = path.join(outsideDir, "notes.md");
+		const notes = path.join(sb.outsideDir, "notes.md");
 		await writeFile(notes, "# keep me\n", "utf8");
-		expect(await statusAsWorkspace(outsideDir)).toBe("REVIEW");
-		await symlink(outsideDir, path.join(wsRoot, "link"));
+		expect(await statusAt(sb.outsideDir)).toBe("REVIEW");
+		await symlink(sb.outsideDir, path.join(wsRoot, "link"));
 
 		const reviewed: string[] = [];
-		const result = await runScratchGc({
-			cwd: projectCwd,
-			agentDir,
-			confirmReview: async (report) => {
-				reviewed.push(report.entry.path);
-				return "remove";
-			},
-		});
-
-		expect({ removed: paths(result.removed), reviewed, notes: fs.existsSync(notes) }).toEqual({
-			removed: [],
-			reviewed: [],
-			notes: true,
-		});
+		const res = await sb.gc({ confirmReview: async (r) => (reviewed.push(r.entry.path), "remove") });
+		expect([paths(res.removed), reviewed, fs.existsSync(notes)]).toEqual([[], [], true]);
 	});
 
 	it("does not remove a pinned workspace through a link to it", async () => {
-		const { entry: pinned } = await touchScratch(projectCwd, { name: "pinned-ws", pinned: true }, agentDir);
+		const { entry: pinned } = await sb.touch({ name: "pinned-ws", pinned: true });
 		await symlink("pinned-ws", path.join(wsRoot, "alias"));
-
-		const result = await runScratchGc({ cwd: projectCwd, agentDir });
-
-		expect({ removed: paths(result.removed), kept: paths(result.kept), pinnedDir: fs.existsSync(pinned.path) }).toEqual({
-			removed: [],
-			kept: [pinned.path],
-			pinnedDir: true,
-		});
+		const res = await sb.gc();
+		expect([paths(res.removed), paths(res.kept), fs.existsSync(pinned.path)]).toEqual([[], [pinned.path], true]);
 	});
 
 	it("does not follow a registry entry whose path was edited to point outside", async () => {
-		const repoDir = path.join(outsideDir, "src");
+		const repoDir = path.join(sb.outsideDir, "src");
 		cloneCleanRepo(repoDir);
 		const editedDir = path.join(wsRoot, "edited");
 		await symlink(repoDir, path.join(wsRoot, "link"));
 
 		for (const dryRun of [true, false]) {
-			// "edited" is a real empty workspace, "ghost" has no directory, and "link" is a symlink to the path.
 			await mkdir(editedDir, { recursive: true });
 			await writeFile(
-				registryFilePath(projectCwd),
-				JSON.stringify({ workspaces: ["edited", "ghost", "link"].map((name) => entryAt(name, repoDir)) }),
+				registryFilePath(sb.projectCwd),
+				JSON.stringify({ workspaces: ["edited", "ghost", "link"].map((n) => entryAt(n, repoDir)) }),
 				"utf8",
 			);
-
-			const result = await runScratchGc({ cwd: projectCwd, agentDir, dryRun });
-
-			expect({
-				removed: paths(result.removed),
-				repoFile: fs.existsSync(path.join(repoDir, "README.md")),
-				editedDir: fs.existsSync(editedDir),
-			}).toEqual({ removed: [editedDir], repoFile: true, editedDir: dryRun });
+			const res = await sb.gc({ dryRun });
+			expect([paths(res.removed), fs.existsSync(path.join(repoDir, "README.md")), fs.existsSync(editedDir)]).toEqual([
+				[editedDir],
+				true,
+				dryRun,
+			]);
 		}
-		expect(await readRegistry(projectCwd)).toEqual([]);
+		expect(await readRegistry(sb.projectCwd)).toEqual([]);
 	});
 
 	it("refuses to remove a workspace that became a symlink while it was under review", async () => {
-		// A plain directory and a linked git worktree, both REVIEW, each swapped for a link before "Remove anyway".
-		const { entry: plain } = await touchScratch(projectCwd, { name: "plain" }, agentDir);
+		const { entry: plain } = await sb.touch({ name: "plain" });
 		await writeFile(path.join(plain.path, "draft.md"), "draft\n", "utf8");
-		const mainRepo = path.join(sandboxRoot, "main-repo");
+		const mainRepo = path.join(sb.sandboxRoot, "main-repo");
 		initGitRepo(mainRepo);
 		commitFile(mainRepo, "main.ts", "console.log('main');\n");
-		const worktree = path.join(wsRoot, "worktree");
+		const [worktree, userWt] = [path.join(wsRoot, "worktree"), path.join(sb.outsideDir, "wt")];
 		git(mainRepo, ["worktree", "add", "-b", "ws-branch", worktree, "HEAD"]);
-		await writeFile(path.join(worktree, "untracked.txt"), "dirty\n", "utf8");
-
-		const userWorktree = path.join(outsideDir, "wt");
-		git(mainRepo, ["worktree", "add", "-b", "user-branch", userWorktree, "HEAD"]);
-		const userFile = path.join(userWorktree, "wip.txt");
-		await writeFile(userFile, "work in progress\n", "utf8");
+		git(mainRepo, ["worktree", "add", "-b", "user-branch", userWt, "HEAD"]);
+		const userFile = path.join(userWt, "wip.txt");
+		await Promise.all([
+			writeFile(path.join(worktree, "untracked.txt"), "dirty\n", "utf8"),
+			writeFile(userFile, "work in progress\n", "utf8"),
+		]);
 
 		for (const swapped of [plain.path, worktree]) {
 			await expect(
-				runScratchGc({
-					cwd: projectCwd,
-					agentDir,
-					confirmReview: async (report) => {
-						if (report.entry.path !== swapped) return "skip";
+				sb.gc({
+					confirmReview: async (r) => {
+						if (r.entry.path !== swapped) return "skip";
 						await rm(swapped, { recursive: true, force: true });
-						await symlink(userWorktree, swapped);
+						await symlink(userWt, swapped);
 						return "remove";
 					},
 				}),
 			).rejects.toThrow(/Refusing to remove/);
-			expect(fs.existsSync(userFile)).toBe(true);
-			expect(fs.lstatSync(swapped).isSymbolicLink()).toBe(true);
+			expect([fs.existsSync(userFile), fs.lstatSync(swapped).isSymbolicLink()]).toEqual([true, true]);
 		}
 		expect(git(mainRepo, ["worktree", "list"])).toContain("user-branch");
 	});
 
 	it("still removes real SAFE workspace directories next to a symlinked entry", async () => {
-		const { entry: emptyWs } = await touchScratch(projectCwd, { name: "real-empty" }, agentDir);
-		const { entry: cloneWs } = await touchScratch(projectCwd, { name: "real-clone" }, agentDir);
+		const [{ entry: emptyWs }, { entry: cloneWs }] = [await sb.touch({ name: "real-empty" }), await sb.touch({ name: "real-clone" })];
 		cloneCleanRepo(cloneWs.path);
-		await symlink(outsideDir, path.join(wsRoot, "link"));
+		await symlink(sb.outsideDir, path.join(wsRoot, "link"));
 
-		const dry = await runScratchGc({ cwd: projectCwd, agentDir, dryRun: true });
-		expect(paths(dry.removed)).toEqual([cloneWs.path, emptyWs.path]);
-		expect(fs.existsSync(emptyWs.path)).toBe(true);
-		expect(fs.existsSync(path.join(cloneWs.path, "README.md"))).toBe(true);
-
-		const real = await runScratchGc({ cwd: projectCwd, agentDir });
-		expect(paths(real.removed)).toEqual([cloneWs.path, emptyWs.path]);
-		expect(fs.existsSync(emptyWs.path)).toBe(false);
-		expect(fs.existsSync(cloneWs.path)).toBe(false);
-		expect(fs.existsSync(outsideDir)).toBe(true);
-		expect(await readRegistry(projectCwd)).toEqual([]);
+		const dry = await sb.gc({ dryRun: true });
+		expect([paths(dry.removed), fs.existsSync(emptyWs.path), fs.existsSync(path.join(cloneWs.path, "README.md"))]).toEqual([
+			[cloneWs.path, emptyWs.path],
+			true,
+			true,
+		]);
+		const real = await sb.gc();
+		expect([paths(real.removed), fs.existsSync(emptyWs.path), fs.existsSync(cloneWs.path), fs.existsSync(sb.outsideDir)]).toEqual([
+			[cloneWs.path, emptyWs.path],
+			false,
+			false,
+			true,
+		]);
+		expect(await readRegistry(sb.projectCwd)).toEqual([]);
 	});
 });

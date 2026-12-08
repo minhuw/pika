@@ -17,13 +17,10 @@ export function hasConfiguredModelScope(
 ): boolean {
 	const end = argv.indexOf("--");
 	if ((end < 0 ? argv : argv.slice(0, end)).includes("--models")) return true;
-	try { return scoped(readSettings()); }
-	catch {
-		// getSettings is unavailable during initial discovery. Read only the scope
-		// setting; do not migrate settings or make assumptions about project trust.
-		const paths = [join(agentDir, "settings.json")];
-		if (cwd) paths.push(join(cwd, ".pi", "settings.json"));
-		for (const path of paths) {
+	try {
+		return scoped(readSettings());
+	} catch {
+		for (const path of [join(agentDir, "settings.json"), ...(cwd ? [join(cwd, ".pi", "settings.json")] : [])]) {
 			try {
 				if (scoped(JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, "")))) return true;
 			} catch (error) {

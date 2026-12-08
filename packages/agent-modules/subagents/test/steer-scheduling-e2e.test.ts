@@ -1,241 +1,174 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Context } from "@earendil-works/pi-ai";
+import { type Context, fauxToolCall } from "@earendil-works/pi-ai";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { agentCall, isSubagentContext, type PrintModeRun, runPrintMode } from "./helpers/print-mode-runner.js";
+import { agentCall, isSubagentContext, type PrintModeRun, type RunPrintModeOptions, runPrintMode } from "./helpers/print-mode-runner.js";
+import { createTempDirs, deferred, sleep, writeAgentFile } from "./helpers/suite-b-fixtures.js";
 
 vi.setConfig({ testTimeout: 30_000 });
 
-const BLOCKING_TOOL_EXTENSION = fileURLToPath(
-  new URL("./fixtures/blocking-tool-ext.mjs", import.meta.url),
-);
+const BLOCKING_TOOL_EXTENSION = fileURLToPath(new URL("./fixtures/blocking-tool-ext.mjs", import.meta.url));
 const COMPLETION_MARKER = "BACKGROUND_COMPLETION_VISIBLE";
 const BLOCKING_TOOL_CONTROL = Symbol.for("pi-subagents:test:blocking-tool");
-
-/**
- * The children here only reply with the marker. The embedded worker requires a
- * tool call (`require_tool_use`), so these scheduling tests use a text-only
- * project agent that opts out, keeping their model-call counts exact.
- */
 const TEXT_CHILD = "text-child";
-function writeTextChildAgent(dir: string): void {
-  mkdirSync(join(dir, ".pi", "agents"), { recursive: true });
-  writeFileSync(
-    join(dir, ".pi", "agents", `${TEXT_CHILD}.md`),
-    `---\ndescription: "Replies with text only."\nrequire_tool_use: false\n---\nReply with the text you are asked for.\n`,
-  );
+const TEXT_CHILD_MD = '---\ndescription: "Replies with text only."\nrequire_tool_use: false\n---\nReply with the text you are asked for.\n';
+const blockingToolCall = () => fauxToolCall("blocking_tool", {}, { id: "blocking-call" });
+const bgTextChild = (description: string, prompt: string, id?: string) =>
+	agentCall({ subagent_type: TEXT_CHILD, description, prompt, run_in_background: true }, id ? { id } : undefined);
+const globals = globalThis as Record<symbol, Record<string, unknown> | undefined>;
+
+function completionTexts(context: Context): string[] {
+	return context.messages.flatMap((m) =>
+		m.role === "user" && Array.isArray(m.content)
+			? m.content.flatMap((b) => (b.type === "text" && b.text.includes(COMPLETION_MARKER) ? [b.text] : []))
+			: [],
+	);
 }
 
-function parentHasCompletion(context: Context): boolean {
-  return context.messages.some(
-    (message) =>
-      message.role === "user" &&
-      Array.isArray(message.content) &&
-      message.content.some(
-        (block) => block.type === "text" && block.text.includes(COMPLETION_MARKER),
-      ),
-  );
+async function withTimeout<T>(promise: Promise<T>, ms: number, msg: () => string): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			promise,
+			new Promise<never>((_, rej) => {
+				timer = setTimeout(() => rej(new Error(msg())), ms);
+			}),
+		]);
+	} finally {
+		if (timer) clearTimeout(timer);
+	}
 }
 
 describe("background completion steering scheduling", () => {
-  let run: PrintModeRun | undefined;
-  let cwd: string | undefined;
-  let releaseBlockedTool: (() => void) | undefined;
+	const tmp = createTempDirs("subagents-steer-scheduling-");
+	let run: PrintModeRun | undefined;
+	let releaseBlockedTool: (() => void) | undefined;
 
-  afterEach(async () => {
-    releaseBlockedTool?.();
-    releaseBlockedTool = undefined;
-    await run?.dispose();
-    run = undefined;
-    delete (globalThis as Record<symbol, unknown>)[BLOCKING_TOOL_CONTROL];
-    if (cwd) rmSync(cwd, { recursive: true, force: true });
-    cwd = undefined;
-  });
+	afterEach(async () => {
+		releaseBlockedTool?.();
+		releaseBlockedTool = undefined;
+		await run?.dispose();
+		run = undefined;
+		delete globals[BLOCKING_TOOL_CONTROL];
+		tmp.cleanup();
+	});
 
-  it("finishes a blocking tool batch, then delivers the completion before the next model call", async () => {
-    cwd = mkdtempSync(join(tmpdir(), "subagents-steer-scheduling-"));
-    writeTextChildAgent(cwd);
+	function startBlockingRun(opts: Pick<RunPrintModeOptions, "prompt" | "respond" | "onParentSession" | "beforeRun">) {
+		const cwd = tmp.dir();
+		writeAgentFile(cwd, TEXT_CHILD, TEXT_CHILD_MD);
+		return runPrintMode({ cwd, hold: false, live: false, extensionPaths: [BLOCKING_TOOL_EXTENSION], ...opts });
+	}
 
-    let enteredBlockingTool: ((signal: AbortSignal | undefined) => void) | undefined;
-    let completedBlockingTool: ((signal: AbortSignal | undefined) => void) | undefined;
-    let toolSignalAtEntry: AbortSignal | undefined;
-    let toolSignalAtCompletion: AbortSignal | undefined;
-    const blockingToolEntered = new Promise<void>((resolve) => {
-      enteredBlockingTool = (signal) => {
-        toolSignalAtEntry = signal;
-        resolve();
-      };
-    });
-    const blockingToolCompleted = new Promise<void>((resolve) => {
-      completedBlockingTool = (signal) => {
-        toolSignalAtCompletion = signal;
-        resolve();
-      };
-    });
-    const releaseBlockingTool = new Promise<void>((resolve) => {
-      releaseBlockedTool = resolve;
-    });
-    let completedAgentEvent: unknown;
-    const backgroundAgentCompleted = new Promise<void>((resolve) => {
-      completedAgentEvent = undefined;
-      (globalThis as Record<symbol, unknown>)[BLOCKING_TOOL_CONTROL] = {
-        agentCompleted: (data: unknown) => {
-          completedAgentEvent = data;
-          resolve();
-        },
-      };
-    });
+	it("finishes a blocking tool batch, then delivers the completion before the next model call", async () => {
+		const blockingToolEntered = deferred<AbortSignal | undefined>();
+		const blockingToolCompleted = deferred<AbortSignal | undefined>();
+		const releaseBlockingTool = deferred<void>();
+		const backgroundAgentCompleted = deferred<unknown>();
+		releaseBlockedTool = releaseBlockingTool.resolve;
+		globals[BLOCKING_TOOL_CONTROL] = { agentCompleted: backgroundAgentCompleted.resolve };
 
-    const firstParentCall = agentCall({
-      subagent_type: TEXT_CHILD,
-      description: "background child",
-      prompt: "Reply with the completion marker.",
-      run_in_background: true,
-    });
-    const blockingToolCall = {
-      type: "toolCall" as const,
-      id: "blocking-call",
-      name: "blocking_tool",
-      arguments: {},
-    };
+		let parentModelCalls = 0;
+		let childModelCalls = 0;
+		const completionVisibleByParentCall: boolean[] = [];
+		let currentParentSession: AgentSession | undefined;
 
-    let parentModelCalls = 0;
-    let childModelCalls = 0;
-    const completionVisibleByParentCall: boolean[] = [];
-    let currentParentSession: AgentSession | undefined;
+		const runPromise = startBlockingRun({
+			prompt: "Start a background child and keep working with a blocking tool.",
+			onParentSession: (s) => {
+				currentParentSession = s;
+			},
+			respond: async (context) => {
+				if (isSubagentContext(context)) {
+					childModelCalls++;
+					return COMPLETION_MARKER;
+				}
+				parentModelCalls++;
+				const visible = completionTexts(context).length > 0;
+				completionVisibleByParentCall.push(visible);
+				if (visible) return "parent processed the completion";
+				if (parentModelCalls === 1) return [bgTextChild("background child", "Reply with the completion marker."), blockingToolCall()];
+				return "completion was missing";
+			},
+			beforeRun: () => {
+				globals[BLOCKING_TOOL_CONTROL] = {
+					...globals[BLOCKING_TOOL_CONTROL],
+					entered: blockingToolEntered.resolve,
+					release: releaseBlockingTool.promise,
+					completed: blockingToolCompleted.resolve,
+				};
+			},
+		});
 
-    const runPromise = runPrintMode({
-      cwd,
-      hold: false,
-      // Pinned faux: the scheduling assertions count scripted model calls, so the
-      // pre-publish smoke's global `PI_E2E_LIVE=1` must not swap a real model in.
-      live: false,
-      extensionPaths: [BLOCKING_TOOL_EXTENSION],
-      prompt: "Start a background child and keep working with a blocking tool.",
-      onParentSession: (session) => {
-        currentParentSession = session;
-      },
-      respond: async (context) => {
-        const isParent = !isSubagentContext(context);
-        if (!isParent) {
-          childModelCalls++;
-          return COMPLETION_MARKER;
-        }
+		const toolSignalAtEntry = await withTimeout(
+			blockingToolEntered.promise,
+			10_000,
+			() => `blocking tool was not entered; parent=${parentModelCalls} child=${childModelCalls}`,
+		);
+		expect(parentModelCalls).toBe(1);
 
-        parentModelCalls++;
-        const completionVisible = parentHasCompletion(context);
-        completionVisibleByParentCall.push(completionVisible);
-        if (completionVisible) return "parent processed the completion";
-        if (parentModelCalls === 1) return [firstParentCall, blockingToolCall];
-        return "completion was missing";
-      },
-      beforeRun: () => {
-        const control = (globalThis as Record<symbol, Record<string, unknown>>)[BLOCKING_TOOL_CONTROL] ?? {};
-        Object.assign(control, {
-          entered: (signal: AbortSignal | undefined) => enteredBlockingTool?.(signal),
-          release: releaseBlockingTool,
-          completed: (signal: AbortSignal | undefined) => completedBlockingTool?.(signal),
-        });
-        (globalThis as Record<symbol, Record<string, unknown>>)[BLOCKING_TOOL_CONTROL] = control;
-      },
-    });
+		const completedAgentEvent = await withTimeout(
+			backgroundAgentCompleted.promise,
+			10_000,
+			() => "background completion event was not emitted",
+		);
+		expect(completedAgentEvent).toEqual(expect.objectContaining({ description: "background child" }));
+		await sleep(350);
+		expect(childModelCalls).toBe(1);
+		expect(parentModelCalls).toBe(1);
+		expect(currentParentSession?.isStreaming).toBe(true);
+		expect(currentParentSession?.messages.some((m) => m.role === "custom" && JSON.stringify(m.content).includes(COMPLETION_MARKER))).toBe(
+			false,
+		);
 
-    await Promise.race([
-      blockingToolEntered,
-      new Promise<never>((_, reject) => {
-        setTimeout(() => {
-          reject(new Error(`blocking tool was not entered; parent=${parentModelCalls} child=${childModelCalls}`));
-        }, 10_000);
-      }),
-    ]);
-    expect(parentModelCalls).toBe(1);
+		expect(toolSignalAtEntry?.aborted).toBe(false);
+		releaseBlockedTool?.();
+		releaseBlockedTool = undefined;
+		const toolSignalAtCompletion = await blockingToolCompleted.promise;
 
-    await Promise.race([
-      backgroundAgentCompleted,
-      new Promise<never>((_, reject) => {
-        setTimeout(() => reject(new Error("background completion event was not emitted")), 10_000);
-      }),
-    ]);
-    expect(completedAgentEvent).toEqual(expect.objectContaining({ description: "background child" }));
-    await new Promise((resolve) => setTimeout(resolve, 350));
-    expect(childModelCalls).toBe(1);
-    expect(parentModelCalls).toBe(1);
-    expect(currentParentSession?.isStreaming).toBe(true);
-    expect(currentParentSession?.messages.some((message) =>
-      message.role === "custom" && JSON.stringify(message.content).includes(COMPLETION_MARKER)
-    )).toBe(false);
+		run = await runPromise;
+		expect(toolSignalAtCompletion?.aborted).toBe(false);
+		expect(completionVisibleByParentCall[1]).toBe(true);
+		expect(parentModelCalls).toBeGreaterThanOrEqual(2);
+		expect(childModelCalls).toBe(1);
+	});
 
-    expect(toolSignalAtEntry?.aborted).toBe(false);
-    releaseBlockedTool?.();
-    releaseBlockedTool = undefined;
-    await blockingToolCompleted;
+	it("delivers children that finished during one tool batch together, in one message", async () => {
+		const [blockingToolEntered, releaseBlockingTool, bothChildrenCompleted] = Array.from({ length: 3 }, () => deferred<void>());
+		let completions = 0;
+		globals[BLOCKING_TOOL_CONTROL] = {
+			agentCompleted: () => {
+				if (++completions === 2) bothChildrenCompleted.resolve();
+			},
+			entered: blockingToolEntered.resolve,
+			release: releaseBlockingTool.promise,
+			completed: () => {},
+		};
+		releaseBlockedTool = releaseBlockingTool.resolve;
 
-    run = await runPromise;
+		let completionMessagesAtSecondCall: string[] | undefined;
+		let parentModelCalls = 0;
 
-    expect(toolSignalAtCompletion?.aborted).toBe(false);
-    expect(completionVisibleByParentCall[1]).toBe(true);
-    expect(parentModelCalls).toBeGreaterThanOrEqual(2);
-    expect(childModelCalls).toBe(1);
-  });
+		const runPromise = startBlockingRun({
+			prompt: "Start two background children and keep working with a blocking tool.",
+			respond: async (context) => {
+				if (isSubagentContext(context)) return COMPLETION_MARKER;
+				parentModelCalls++;
+				if (parentModelCalls === 1) {
+					return [bgTextChild("first child", "first", "agent-1"), bgTextChild("second child", "second", "agent-2"), blockingToolCall()];
+				}
+				completionMessagesAtSecondCall ??= completionTexts(context);
+				return "done";
+			},
+		});
 
-  it("delivers children that finished during one tool batch together, in one message", async () => {
-    cwd = mkdtempSync(join(tmpdir(), "subagents-steer-scheduling-"));
-    writeTextChildAgent(cwd);
+		await blockingToolEntered.promise;
+		await bothChildrenCompleted.promise;
+		releaseBlockedTool?.();
+		releaseBlockedTool = undefined;
+		run = await runPromise;
 
-    let release!: () => void;
-    let entered!: () => void;
-    const blockingToolEntered = new Promise<void>((resolve) => { entered = resolve; });
-    let completions = 0;
-    let bothCompleted!: () => void;
-    const bothChildrenCompleted = new Promise<void>((resolve) => { bothCompleted = resolve; });
-    (globalThis as Record<symbol, unknown>)[BLOCKING_TOOL_CONTROL] = {
-      agentCompleted: () => { if (++completions === 2) bothCompleted(); },
-      entered: () => entered(),
-      release: new Promise<void>((resolve) => { release = resolve; }),
-      completed: () => {},
-    };
-    releaseBlockedTool = () => release();
-
-    // What the parent's next model call sees: one entry per message carrying a completion.
-    let completionMessagesAtSecondCall: string[] | undefined;
-    let parentModelCalls = 0;
-
-    const runPromise = runPrintMode({
-      cwd,
-      hold: false,
-      live: false, // scripted on purpose: the blocking tool and the timing are the test
-      extensionPaths: [BLOCKING_TOOL_EXTENSION],
-      prompt: "Start two background children and keep working with a blocking tool.",
-      respond: async (context) => {
-        if (isSubagentContext(context)) return COMPLETION_MARKER;
-        parentModelCalls++;
-        if (parentModelCalls === 1) {
-          return [
-            agentCall({ subagent_type: TEXT_CHILD, description: "first child", prompt: "first", run_in_background: true }, { id: "agent-1" }),
-            agentCall({ subagent_type: TEXT_CHILD, description: "second child", prompt: "second", run_in_background: true }, { id: "agent-2" }),
-            { type: "toolCall" as const, id: "blocking-call", name: "blocking_tool", arguments: {} },
-          ];
-        }
-        completionMessagesAtSecondCall ??= context.messages.flatMap((message) =>
-          message.role === "user" && Array.isArray(message.content)
-            ? message.content.flatMap((block) =>
-              block.type === "text" && block.text.includes(COMPLETION_MARKER) ? [block.text] : [])
-            : []);
-        return "done";
-      },
-    });
-
-    await blockingToolEntered;
-    await bothChildrenCompleted;
-    releaseBlockedTool?.();
-    releaseBlockedTool = undefined;
-    run = await runPromise;
-
-    expect(completionMessagesAtSecondCall).toHaveLength(1);
-    expect(completionMessagesAtSecondCall?.[0]).toContain("first child");
-    expect(completionMessagesAtSecondCall?.[0]).toContain("second child");
-  });
+		expect(completionMessagesAtSecondCall).toHaveLength(1);
+		expect(completionMessagesAtSecondCall?.[0]).toContain("first child");
+		expect(completionMessagesAtSecondCall?.[0]).toContain("second child");
+	});
 });

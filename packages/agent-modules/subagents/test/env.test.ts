@@ -1,61 +1,49 @@
 import { execSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import { detectEnv } from "../src/env.js";
+import { createTempEnv } from "./helpers/suite-a-fixtures.js";
 
-/** Minimal mock of pi.exec() that shells out via child_process. */
-function mockPi(): ExtensionAPI {
-  return {
-    exec: async (command: string, args: string[], options?: { cwd?: string; timeout?: number }) => {
-      try {
-        const stdout = execSync(`${command} ${args.join(" ")}`, {
-          cwd: options?.cwd,
-          encoding: "utf-8",
-          stdio: ["pipe", "pipe", "pipe"],
-          timeout: options?.timeout,
-        });
-        return { stdout, stderr: "", code: 0, killed: false };
-      } catch (err: any) {
-        return { stdout: "", stderr: err.stderr ?? "", code: err.status ?? 1, killed: false };
-      }
-    },
-  } as unknown as ExtensionAPI;
-}
+const mockPi = (): ExtensionAPI =>
+	({
+		exec: async (command: string, args: string[], options?: { cwd?: string; timeout?: number }) => {
+			try {
+				const stdout = execSync(`${command} ${args.join(" ")}`, {
+					cwd: options?.cwd,
+					encoding: "utf-8",
+					stdio: ["pipe", "pipe", "pipe"],
+					timeout: options?.timeout,
+				});
+				return { stdout, stderr: "", code: 0, killed: false };
+			} catch (err: any) {
+				return { stdout: "", stderr: err.stderr ?? "", code: err.status ?? 1, killed: false };
+			}
+		},
+	}) as unknown as ExtensionAPI;
 
 describe("detectEnv", () => {
-  it("detects git repo in current project", async () => {
-    const env = await detectEnv(mockPi(), process.cwd());
-    expect(env.isGitRepo).toBe(true);
-    expect(env.platform).toBe(process.platform);
-  });
+	it("detects git repo, branch name, and non-git directories", async () => {
+		expect(await detectEnv(mockPi(), process.cwd())).toMatchObject({ isGitRepo: true, platform: process.platform });
 
-  it("returns branch name when on a branch", async () => {
-    // Create a temp repo on a known branch to test branch detection
-    const tmpDir = mkdtempSync(join(tmpdir(), "pi-env-branch-"));
-    try {
-      execSync("git init && git config user.email test@test.com && git config user.name Test && git checkout -b test-branch && git commit --allow-empty -m init", {
-        cwd: tmpDir, stdio: "pipe",
-      });
-      const env = await detectEnv(mockPi(), tmpDir);
-      expect(env.isGitRepo).toBe(true);
-      expect(env.branch).toBe("test-branch");
-    } finally {
-      rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
+		const repo = createTempEnv("pi-env-branch-");
+		try {
+			execSync(
+				"git init && git config user.email test@test.com && git config user.name Test && git checkout -b test-branch && git commit --allow-empty -m init",
+				{
+					cwd: repo.dir,
+					stdio: "pipe",
+				},
+			);
+			expect(await detectEnv(mockPi(), repo.dir)).toMatchObject({ isGitRepo: true, branch: "test-branch" });
+		} finally {
+			repo.restore();
+		}
 
-  it("detects non-git directory", async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), "pi-env-test-"));
-    try {
-      const env = await detectEnv(mockPi(), tmpDir);
-      expect(env.isGitRepo).toBe(false);
-      expect(env.branch).toBe("");
-      expect(env.platform).toBe(process.platform);
-    } finally {
-      rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
+		const plain = createTempEnv("pi-env-test-");
+		try {
+			expect(await detectEnv(mockPi(), plain.dir)).toMatchObject({ isGitRepo: false, branch: "", platform: process.platform });
+		} finally {
+			plain.restore();
+		}
+	});
 });

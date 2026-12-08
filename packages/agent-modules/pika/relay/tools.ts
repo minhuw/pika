@@ -1,35 +1,35 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { type OnlineSession, type RelayRoom, type RelayRoomDetail, roomLine, roomMessageLine, type SentFrame, sessionLine } from "./protocol.ts";
-import { guard, type RelayState, roomKey, SENT_SHOWN, type SendFn, statusLines } from "./state.ts";
+import { plural } from "../util.ts";
+import { type RelayRoom, type RelayRoomDetail, roomLine, roomMessageLine, type SentFrame, sessionLine } from "./protocol.ts";
+import type { RoomManager } from "./rooms.ts";
+import { guard, type RelayState, resolveRoom, roomKey, SENT_SHOWN, type SendFn, statusLines } from "./state.ts";
 
 const TOOLS = ["relay_list", "relay_send", "relay_status", "relay_room"] as const;
-// A real model kept sleeping and polling relay_status for an answer, which pi queues until its turn ends.
-const ANSWER_HINT = "Any answer arrives as a new [relay] message after your current turn ends, never during it: do not sleep or poll for it. "
-	+ "End your turn now, telling your user what you are waiting for if that helps.";
+const ANSWER_HINT = "Any answer arrives as a new [relay] message after your current turn ends, never during it: do not sleep or poll for it. End your turn now, telling your user what you are waiting for if that helps.";
 
-export interface ToolDeps {
-	onlineSessions(): Promise<OnlineSession[]>;
-	relayRooms(): Promise<RelayRoom[]>;
-	roomDetail(room: string, limit?: number, after?: number): Promise<RelayRoomDetail>;
-	learnRooms(items: RelayRoom[]): void;
-	send: SendFn;
-}
+export type ToolDeps = Pick<RoomManager, "onlineSessions" | "relayRooms" | "roomDetail" | "learnRooms"> & { send: SendFn };
+export type RelayTools = ReturnType<typeof createTools>;
 
-export interface RelayTools {
-	registerTools(): void;
-	withdrawTools(): void;
-}
+type RoomToolDetails = { rooms?: RelayRoom[]; detail?: RelayRoomDetail; sent?: SentFrame };
+const textResult = <T>(text: string, details: T) => ({ content: [{ type: "text" as const, text }], details });
 
-export function createTools(pi: ExtensionAPI, state: RelayState, deps: ToolDeps): RelayTools {
+export function createTools(pi: ExtensionAPI, state: RelayState, deps: ToolDeps) {
+	async function sendFromTool(to: string, room: string | undefined, params: { text: string; mentions?: string[]; urgent?: boolean; replyTo?: string }, signal?: AbortSignal) {
+		const { text, answer } = await deps.send(
+			to, params.text,
+			{ room, mentions: params.mentions, urgent: params.urgent, replyTo: params.replyTo, hops: state.runHops + 1, checkUnread: true },
+			signal,
+		);
+		return { text: `${text} ${ANSWER_HINT}`, answer };
+	}
+
 	function registerTools(): void {
 		if (state.toolsRegistered) return;
 		state.toolsRegistered = true;
 		pi.registerTool({
 			name: "relay_list", label: "Relay List",
-			description: "List the other pi sessions that are online on pika relay right now, on this machine and on your user's other machines. "
-				+ "Each line shows the session id (the address relay_send needs), the device, the project, the name or title, idle or busy, the model, and how long it has been online. "
-				+ "Optional filters: device matches the device name or id and project the project, exactly but ignoring case; query matches the id, name, title, or working directory, ignoring case.",
+			description: "List the other pi sessions that are online on pika relay right now, on this machine and on your user's other machines. Each line shows the session id (the address relay_send needs), the device, the project, the name or title, idle or busy, the model, and how long it has been online. Optional filters: device matches the device name or id and project the project, exactly but ignoring case; query matches the id, name, title, or working directory, ignoring case.",
 			promptSnippet: "List other running pi sessions reachable through pika relay",
 			parameters: Type.Object({
 				device: Type.Optional(Type.String({ description: "Only sessions on this device (its name or id)" })),
@@ -37,30 +37,25 @@ export function createTools(pi: ExtensionAPI, state: RelayState, deps: ToolDeps)
 				query: Type.Optional(Type.String({ description: "Text to find in the session id, name, title, or working directory" })),
 			}),
 			async execute(_id, params) {
-				const all = (await deps.onlineSessions()).filter((session) => session.id !== state.sessionId);
+				const all = (await deps.onlineSessions()).filter((s) => s.id !== state.sessionId);
 				const lower = (value: string | undefined) => value?.toLowerCase() ?? "";
 				const device = params.device?.trim() || undefined;
 				const project = params.project?.trim() || undefined;
 				const query = lower(params.query?.trim());
-				const matches = all.filter((session) =>
-					(!device || [session.deviceName, session.device].some((value) => lower(value) === lower(device)))
-					&& (!project || lower(session.project) === lower(project))
-					&& (!query || [session.id, session.name, session.title, session.cwd].some((value) => lower(value).includes(query))));
+				const matches = all.filter((s) =>
+					(!device || [s.deviceName, s.device].some((v) => lower(v) === lower(device)))
+					&& (!project || lower(s.project) === lower(project))
+					&& (!query || [s.id, s.name, s.title, s.cwd].some((v) => lower(v).includes(query))));
 				const filtered = device || project || query;
 				const text = matches.length
-					? `${matches.length} online pi session${matches.length === 1 ? "" : "s"}${filtered ? " matching" : ""}:\n${matches.map(sessionLine).join("\n")}`
+					? `${plural(matches.length, "online pi session")}${filtered ? " matching" : ""}:\n${matches.map(sessionLine).join("\n")}`
 					: `No other pi session is online${filtered && all.length ? " that matches" : ""}.`;
-				return { content: [{ type: "text", text }], details: { sessions: matches } };
+				return textResult(text, { sessions: matches });
 			},
 		});
 		pi.registerTool({
 			name: "relay_send", label: "Relay Send",
-			description: "Send a text message to another running pi session or to an explicit multi-agent chatroom through pika relay. "
-				+ "For a 1:1 message, pass `to` (a session id from relay_list). For a chatroom this session is a member of, pass `room` (or `to: \"#room\"`) and optional `mentions` (members' session ids or names, or 'all'). "
-				+ "In a chatroom, only @mentioned members receive a live notification that starts/joins a turn; all agents can read room history on demand with relay_room. "
-				+ "An answer arrives as a new [relay] message in this session only after your current turn ends, never during it, so do not sleep, poll relay_status, or call relay_list to wait for one: end your turn instead. "
-				+ "A send to a session or room whose newer message you have not read yet is refused once, so that you read that message first. "
-				+ "Messages that cannot be delivered within 5 minutes are dropped, and you get a notice.",
+			description: 'Send a text message to another running pi session or to an explicit multi-agent chatroom through pika relay. For a 1:1 message, pass `to` (a session id from relay_list). For a chatroom this session is a member of, pass `room` (or `to: "#room"`) and optional `mentions` (members\' session ids or names, or \'all\'). In a chatroom, only @mentioned members receive a live notification that starts/joins a turn; all agents can read room history on demand with relay_room. An answer arrives as a new [relay] message in this session only after your current turn ends, never during it, so do not sleep, poll relay_status, or call relay_list to wait for one: end your turn instead. A send to a session or room whose newer message you have not read yet is refused once, so that you read that message first. Messages that cannot be delivered within 5 minutes are dropped, and you get a notice.',
 			promptSnippet: "Send a text message to another running pi session or a chatroom through pika relay",
 			parameters: Type.Object({
 				to: Type.Optional(Type.String({ description: "The target pi session id (or #roomName for a chatroom)" })),
@@ -72,46 +67,28 @@ export function createTools(pi: ExtensionAPI, state: RelayState, deps: ToolDeps)
 			}),
 			async execute(_id, params, signal) {
 				const rawTo = params.to?.trim() ?? "";
-				const room = (params.room ? roomKey(params.room) : "") || (rawTo.startsWith("#") ? roomKey(rawTo) : "") || undefined;
+				const room = resolveRoom(rawTo, params.room);
 				const to = room || rawTo.startsWith("#") ? "" : rawTo;
 				if (!to && !room) throw new Error("relay_send requires either `to` (a session id) or `room` (a chatroom name).");
-				const { text, answer } = await deps.send(to, params.text, {
-					room,
-					mentions: params.mentions,
-					urgent: params.urgent,
-					replyTo: params.replyTo,
-					hops: state.runHops + 1,
-					checkUnread: true,
-				}, signal);
-				return { content: [{ type: "text", text: `${text} ${ANSWER_HINT}` }], details: answer };
+				const { text, answer } = await sendFromTool(to, room, params, signal);
+				return textResult(text, answer);
 			},
 		});
 		pi.registerTool({
 			name: "relay_status", label: "Relay Status",
-			description: "Show the delivery state (queued, delivered, expired, rejected, failed, or unknown) of the relay messages this session sent in this process, newest first, at most 50. Pass `id` for one message. "
-				+ "failed means the message never left this session; unknown means the server never confirmed it (a timeout, a dropped connection, or a cancelled send), so it may or may not have been accepted. "
-				+ "It never shows answers: those arrive as [relay] messages after your turn ends.",
+			description: "Show the delivery state (queued, delivered, expired, rejected, failed, or unknown) of the relay messages this session sent in this process, newest first, at most 50. Pass `id` for one message. failed means the message never left this session; unknown means the server never confirmed it (a timeout, a dropped connection, or a cancelled send), so it may or may not have been accepted. It never shows answers: those arrive as [relay] messages after your turn ends.",
 			parameters: Type.Object({ id: Type.Optional(Type.String({ description: "A message id from relay_send" })) }),
 			async execute(_id, params) {
 				const id = params.id?.trim() || undefined;
-				return { content: [{ type: "text", text: statusLines(state, id) }], details: { messages: state.sent.filter((record) => !id || record.id === id).slice(-SENT_SHOWN).reverse() } };
+				return textResult(statusLines(state, id), { messages: state.sent.filter((r) => !id || r.id === id).slice(-SENT_SHOWN).reverse() });
 			},
 		});
 		pi.registerTool({
 			name: "relay_room", label: "Relay Room",
-			description: "List multi-agent chatrooms, read their history, or post to one. "
-				+ "Only your user adds this session to rooms (/relay join <room>); if asked to join one, ask your user. "
-				+ "`action: \"list\"` lists active rooms and their members. "
-				+ "`action: \"history\"` reads recent messages in `room` (even those where this session was not @mentioned). "
-				+ "`action: \"send\"` posts `text` to `room` and notifies only the `@mentioned` members (via `@name`/`@sessionId` in `text` or `mentions`); "
-				+ "a send to a room this session is not a member of is refused.",
+			description: 'List multi-agent chatrooms, read their history, or post to one. Only your user adds this session to rooms (/relay join <room>); if asked to join one, ask your user. `action: "list"` lists active rooms and their members. `action: "history"` reads recent messages in `room` (even those where this session was not @mentioned). `action: "send"` posts `text` to `room` and notifies only the `@mentioned` members (via `@name`/`@sessionId` in `text` or `mentions`); a send to a room this session is not a member of is refused.',
 			promptSnippet: "List chatrooms, read room history, or post to a room this session is in",
 			parameters: Type.Object({
-				action: Type.Union([
-					Type.Literal("list"),
-					Type.Literal("history"),
-					Type.Literal("send"),
-				], { description: "Operation: list, history, or send" }),
+				action: Type.Union([Type.Literal("list"), Type.Literal("history"), Type.Literal("send")], { description: "Operation: list, history, or send" }),
 				room: Type.Optional(Type.String({ description: "Room name (e.g. 'auth-sync'); required for history and send" })),
 				text: Type.Optional(Type.String({ description: "Message text when action is 'send'" })),
 				mentions: Type.Optional(Type.Array(Type.String(), { description: "Members' session ids or names (or 'all') to notify when action is 'send'" })),
@@ -121,45 +98,26 @@ export function createTools(pi: ExtensionAPI, state: RelayState, deps: ToolDeps)
 				after: Type.Optional(Type.Integer({ minimum: 0, description: "Only return messages with seq > after in 'history'" })),
 			}),
 			async execute(_id, params, signal) {
-				type RoomToolDetails = { rooms?: RelayRoom[]; detail?: RelayRoomDetail; sent?: SentFrame };
 				if (params.action === "list") {
 					const items = await deps.relayRooms();
 					guard(() => deps.learnRooms(items));
-					const text = items.length
-						? `${items.length} active chatroom${items.length === 1 ? "" : "s"}:\n${items.map(roomLine).join("\n")}`
-						: "No active chatrooms; your user creates them with /relay join.";
-					return { content: [{ type: "text", text }], details: { rooms: items } as RoomToolDetails };
+					const text = items.length ? `${plural(items.length, "active chatroom")}:\n${items.map(roomLine).join("\n")}` : "No active chatrooms; your user creates them with /relay join.";
+					return textResult(text, { rooms: items } as RoomToolDetails);
 				}
 				const room = params.room ? roomKey(params.room) : "";
 				if (!room) throw new Error(`relay_room (${params.action}) requires a \`room\` name.`);
 				if (params.action === "history") {
-					const limit = params.limit && params.limit > 0 ? Math.min(200, params.limit) : 50;
-					const after = params.after && params.after > 0 ? params.after : 0;
-					const detail = await deps.roomDetail(room, limit, after);
-					const header = roomLine(detail.room);
-					const body = detail.messages.length
-						? detail.messages.map(roomMessageLine).join("\n")
-						: "No messages in this room yet.";
-					return {
-						content: [{ type: "text", text: `${header}\n\n${body}` }],
-						details: { detail } as RoomToolDetails,
-					};
+					const detail = await deps.roomDetail(room, params.limit && params.limit > 0 ? Math.min(200, params.limit) : 50, params.after && params.after > 0 ? params.after : 0);
+					const body = detail.messages.length ? detail.messages.map(roomMessageLine).join("\n") : "No messages in this room yet.";
+					return textResult(`${roomLine(detail.room)}\n\n${body}`, { detail } as RoomToolDetails);
 				}
 				if (!params.text) throw new Error("relay_room (send) requires `text`.");
-				const { text, answer } = await deps.send("", params.text, {
-					room,
-					mentions: params.mentions,
-					urgent: params.urgent,
-					replyTo: params.replyTo,
-					hops: state.runHops + 1,
-					checkUnread: true,
-				}, signal);
-				return { content: [{ type: "text", text: `${text} ${ANSWER_HINT}` }], details: { sent: answer } as RoomToolDetails };
+				const { text, answer } = await sendFromTool("", room, { ...params, text: params.text }, signal);
+				return textResult(text, { sent: answer } as RoomToolDetails);
 			},
 		});
 	}
 
-	/** A session the child hook claimed late keeps no relay tools. */
 	function withdrawTools(): void {
 		if (!state.toolsRegistered) return;
 		for (const name of TOOLS) {

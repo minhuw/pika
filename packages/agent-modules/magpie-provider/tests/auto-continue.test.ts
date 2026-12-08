@@ -1,473 +1,349 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { join } from "node:path";
+import { type AgentSession, type ExtensionContext, SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../catalog-pricing.ts", async (o) => ({ ...(await o<object>()), loadModelsDevPricing: async () => undefined }));
+
 import { registerMagpieAutoContinue } from "../auto-continue.ts";
+import magpie, { parseModels } from "../index.ts";
 import type { MagpieModel } from "../model-aliases.ts";
+import * as fx from "./helpers/fixtures.ts";
 
 const NOW = Date.parse("2026-11-01T12:00:00Z");
-const RESET = NOW + 60_000;
-const RETRY = RESET + 30_000;
-const model: MagpieModel = {
-	id: "gpt-test", name: "GPT", provider: "magpie", api: "openai-responses", baseUrl: "https://stale.example/v1",
-	magpieAliasTarget: "auto/gpt-test", magpieRoute: { canonicalId: "auto/gpt-test", group: true, owner: "codex" },
-	reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 10000, maxTokens: 1000,
+const [RESET, RETRY] = [NOW + 60_000, NOW + 90_000];
+const tick = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+const toRetry = (extra = 0) => tick(RETRY - NOW + extra);
+const okAuth = (baseUrl = "https://active.example/v1", apiKey = "private-key") => ({ ok: true as const, apiKey, baseUrl });
+const userIn = (text = "stop") => ({ text, source: "interactive" });
+const routeInfo = { canonicalId: "auto/gpt-test", group: true, owner: "codex" };
+const modelBase = { id: "gpt-test", name: "GPT", baseUrl: "https://stale.example/v1", contextWindow: 10000, maxTokens: 1000 };
+const model = fx.magpieModel({ ...modelBase, magpieAliasTarget: "auto/gpt-test", magpieRoute: routeInfo }) as MagpieModel;
+const msg = (o: Parameters<typeof fx.assistantMessage>[0] = {}) =>
+	fx.assistantMessage({ model: model.id, stopReason: "error", errorMessage: "429 usage_limit_reached", timestamp: Date.now(), ...o });
+const quotasJson = (at = RESET) => {
+	const windows = [{ name: "5 hours", used: 100, remaining: 0, resetsAt: new Date(at).toISOString() }];
+	return { object: "list", data: [{ provider: "codex", kind: "subscription", windows }] };
 };
-function message(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
-	return { role: "assistant", api: "openai-responses", provider: "magpie", model: model.id, content: [],
-		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-		stopReason: "error", errorMessage: "429 usage_limit_reached", timestamp: Date.now(), ...overrides };
-}
+const routeJson = (session: string, asked = "auto/gpt-test", tried = "codex/gpt-test") => {
+	const tries = [{ model: tried, done: true, status: 429, fail: "quota" }];
+	return { session, route: { asked, time: new Date(Date.now()).toISOString(), done: true, status: 429, tries } };
+};
+type SessRef = { ctx: ExtensionContext; setStatus: ReturnType<typeof vi.fn>; statuses: Map<string, string> };
+
 function harness(mode: ExtensionContext["mode"] = "tui", child = false) {
-	const session = SessionManager.inMemory();
-	session.appendMessage({ role: "user", content: "Finish the task", timestamp: NOW - 100 });
-	if (child) session.appendCustomEntry("pi-extensions.session-link", { parentSessionId: "parent" });
-	const handlers = new Map<string, (event: any, ctx: ExtensionContext) => any>();
-	const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<void> }>();
-	let idle = false;
-	let pending = false;
-	const statuses = new Map<string, string>();
-	const setStatus = vi.fn((key: string, text: string | undefined) => {
-		if (text === undefined) statuses.delete(key);
-		else statuses.set(key, text);
-	});
-	const auth = vi.fn(async () => ({ ok: true as const, apiKey: "private-key", baseUrl: "https://active.example/v1" }));
-	const notify = vi.fn();
-	const sendMessage = vi.fn();
-	const controller = new AbortController();
-	let activeSession = session;
-	const makeCtx = (targetSession: SessionManager, targetSetStatus: typeof setStatus, targetMode = mode) => ({
-		mode: targetMode, hasUI: true, model: { ...model }, sessionManager: targetSession,
-		modelRegistry: { getApiKeyAndHeaders: auth }, signal: controller.signal,
-		isIdle: () => idle, hasPendingMessages: () => pending,
-		ui: { notify, setStatus: targetSetStatus },
-	}) as unknown as ExtensionContext;
-	let activeCtx = makeCtx(session, setStatus);
-	const appendEntry = vi.fn((type: string, data: unknown) => activeSession.appendCustomEntry(type, structuredClone(data)));
-	const pi = {
-		on: (event: string, handler: any) => handlers.set(event, handler),
-		registerCommand: (name: string, command: any) => commands.set(name, command),
-		appendEntry, sendMessage,
-	} as unknown as ExtensionAPI;
-	const route = () => ({ session: activeSession.getSessionId(), route: { asked: "auto/gpt-test", time: new Date(Date.now()).toISOString(),
-		done: true, status: 429, tries: [{ model: "codex/gpt-test", done: true, status: 429, fail: "quota" }] } });
-	const fetcher = vi.fn(async (url: string | URL | Request, _init?: RequestInit) => String(url).includes("/quotas")
-		? Response.json({ object: "list", data: [{ provider: "codex", kind: "subscription", windows: [
-			{ name: "5 hours", used: 100, remaining: 0, resetsAt: new Date(RESET).toISOString() },
-		] }] }) : Response.json(route()));
-	vi.stubGlobal("fetch", fetcher);
-	registerMagpieAutoContinue(pi);
-	const emit = async (event: string, data: unknown = {}, targetCtx = activeCtx) => handlers.get(event)?.(data, targetCtx);
-	const start = async () => { idle = false; await emit("before_agent_start"); };
-	const finishMessage = async (msg = message()) => {
-		// Pi emits message_end to extensions before persisting the message.
-		await emit("message_end", { message: msg });
-		activeSession.appendMessage(msg);
+	const [auth, notify, controller] = [vi.fn(async () => okAuth()), vi.fn(), new AbortController()];
+	const st = { idle: false, pending: false } as { idle: boolean; pending: boolean; session: SessionManager } & SessRef;
+	const makeSession = (m = mode, isChild = false, prompt = "Finish the task") => {
+		const session = SessionManager.inMemory();
+		session.appendMessage({ role: "user", content: prompt, timestamp: Date.now() - 100 });
+		if (isChild) session.appendCustomEntry("pi-extensions.session-link", { parentSessionId: "parent" });
+		const statuses = new Map<string, string>();
+		const setStatus = vi.fn((k: string, t: string | undefined) => (t === undefined ? statuses.delete(k) : statuses.set(k, t)));
+		const base = { mode: m, hasUI: true, model: { ...model }, sessionManager: session, modelRegistry: { getApiKeyAndHeaders: auth } };
+		const dyn = { signal: controller.signal, isIdle: () => st.idle, hasPendingMessages: () => st.pending, ui: { notify, setStatus } };
+		const ctx = { ...base, ...dyn } as unknown as ExtensionContext;
+		return (Object.assign(st, { session, ctx, statuses, setStatus }), { session, ctx, statuses, setStatus });
 	};
-	const settled = async (aborted = false) => { idle = true; await emit("agent_settled", { aborted }); };
-	const fail = async () => { await start(); await finishMessage(); await settled(); };
-	const command = (args: string, targetCtx = activeCtx) => commands.get("magpie-auto-continue")!.handler(args, targetCtx);
-	const replaceSession = (nextMode: ExtensionContext["mode"] = mode, nextChild = false) => {
-		const nextSession = SessionManager.inMemory();
-		nextSession.appendMessage({ role: "user", content: "Next session task", timestamp: Date.now() - 100 });
-		if (nextChild) nextSession.appendCustomEntry("pi-extensions.session-link", { parentSessionId: "parent" });
-		const nextStatuses = new Map<string, string>();
-		const nextSetStatus = vi.fn((key: string, text: string | undefined) => {
-			if (text === undefined) nextStatuses.delete(key);
-			else nextStatuses.set(key, text);
-		});
-		const nextCtx = makeCtx(nextSession, nextSetStatus, nextMode);
-		activeSession = nextSession;
-		activeCtx = nextCtx;
-		return { session: nextSession, ctx: nextCtx, statuses: nextStatuses, setStatus: nextSetStatus };
+	const appendEntry = vi.fn((type: string, data: unknown) => st.session.appendCustomEntry(type, structuredClone(data)));
+	const mockPi = fx.createMockPi({ appendEntry });
+	const fetcher = fx.stubFetch(async (url: string | URL | Request) =>
+		Response.json(String(url).includes("/quotas") ? quotasJson() : routeJson(st.session.getSessionId())),
+	);
+	registerMagpieAutoContinue(mockPi.pi);
+	const emit = (event: string, data: unknown = {}, ctx = st.ctx) => mockPi.emit(event, data, ctx);
+	const start = async () => ((st.idle = false), emit("before_agent_start"));
+	const finishMsg = async (m = msg()) => (await emit("message_end", { message: m }), st.session.appendMessage(m));
+	const settled = async (aborted = false) => ((st.idle = true), emit("agent_settled", { aborted }));
+	const clearMocks = (t: { setStatus: ReturnType<typeof vi.fn> } = st) => (t.setStatus.mockClear(), appendEntry.mockClear());
+	const reload = async () => {
+		await emit("session_shutdown");
+		mockPi.handlers.clear();
+		registerMagpieAutoContinue(mockPi.pi);
+		await emit("session_start", { reason: "reload" });
 	};
-	return { session, ctx: activeCtx, auth, notify, sendMessage, statuses, setStatus, appendEntry, controller, fetcher, emit, start, finishMessage, settled, fail, command, replaceSession,
-		setIdle: (next: boolean) => { idle = next; }, setPending: (next: boolean) => { pending = next; },
-		reload: async () => { await emit("session_shutdown"); registerMagpieAutoContinue(pi); await emit("session_start", { reason: "reload" }); },
+	const startInFlight = async (once = false) => {
+		let sig: AbortSignal | undefined;
+		const { promise, resolve } = fx.deferred<Response>();
+		const impl = (_u: unknown, init?: RequestInit) => ((sig = init?.signal ?? undefined), promise);
+		once ? fetcher.mockImplementationOnce(impl) : fetcher.mockImplementation(impl);
+		await start();
+		const pending = finishMsg();
+		await tick(0);
+		expect(sig?.aborted).toBe(false);
+		return { signal: () => sig, finish: async () => (resolve(Response.json({ object: "list", data: [] })), pending) };
 	};
+	const expectDead = async (t: SessRef, evs = ["input", "session_shutdown"]) => {
+		expect([vi.getTimerCount(), t.statuses.size]).toEqual([0, 0]);
+		expect(t.setStatus).toHaveBeenCalledWith("magpie-quota", undefined);
+		clearMocks(t);
+		for (const ev of evs) await emit(ev, ev === "input" ? userIn("late") : { reason: "quit" }, t.ctx);
+		expect([t.setStatus.mock.calls.length, appendEntry.mock.calls.length]).toEqual([0, 0]);
+		await toRetry(60_000);
+		expect(mockPi.sendMessage).not.toHaveBeenCalled();
+	};
+	makeSession(mode, child);
+	const status = () => st.statuses.get("magpie-quota");
+	const fail = async () => (await start(), await finishMsg(), await settled());
+	const cmd = (args: string, ctx = st.ctx) => mockPi.commands.get("magpie-auto-continue")!.handler(args, ctx);
+	const replaceSession = (m = mode, c = false) => makeSession(m, c, "Next session task");
+	const expectClear = () => expect([mockPi.sendMessage.mock.calls.length, st.statuses.size]).toEqual([0, 0]);
+	const fns = { auth, notify, sendMessage: mockPi.sendMessage, appendEntry, fetcher, status, emit, start, finishMsg, settled, fail };
+	return { st, ...fns, cmd, replaceSession, clearMocks, expectClear, reload, startInFlight, expectDead };
 }
-beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(NOW); });
-afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+const fresh = (m?: ExtensionContext["mode"], c?: boolean) => (vi.setSystemTime(NOW), harness(m, c));
+const failed = async () => {
+	const h = fresh();
+	await h.fail();
+	return h;
+};
+const expectResumeWorks = async (h: ReturnType<typeof harness>, match: string) => {
+	expect([h.status(), h.sendMessage.mock.calls.length]).toEqual([expect.stringContaining(match), 0]);
+	await h.cmd("resume"), await tick(1);
+	expect(h.sendMessage).toHaveBeenCalledTimes(1);
+};
 
 describe("Magpie quota continuation", () => {
-	it("queries the effective gateway only after a failure, shows a countdown, and resumes exactly once after reset plus grace", async () => {
+	beforeEach(() => (vi.useFakeTimers(), vi.setSystemTime(NOW)));
+	afterEach(() => (vi.clearAllTimers(), vi.useRealTimers(), vi.unstubAllGlobals()));
+
+	it("handles countdown, resume, retries/aborts, cancellation, busy/dialog waits, auth/gateway/reload pauses, commands, and errors", async () => {
 		const h = harness();
 		await h.emit("session_start");
 		expect(h.fetcher).not.toHaveBeenCalled();
 		await h.fail();
-		expect(h.fetcher).toHaveBeenCalledTimes(2);
-		expect(h.fetcher.mock.calls.every(([url]) => String(url).startsWith("https://active.example/"))).toBe(true);
-		expect(h.statuses.get("magpie-quota")).toContain("quota awaiting · retry in 2m");
-		await vi.advanceTimersByTimeAsync(30_000);
-		expect(h.statuses.get("magpie-quota")).toContain("retry in 1m");
-		await vi.advanceTimersByTimeAsync(RETRY - NOW - 30_001);
-		expect(h.sendMessage).not.toHaveBeenCalled();
-		await vi.advanceTimersByTimeAsync(1);
-		expect(h.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-			customType: "magpie-auto-continue", content: expect.stringContaining("Check completed tool results"), display: true,
-		}), { triggerTurn: true });
-		expect(h.statuses.has("magpie-quota")).toBe(false);
-		await vi.advanceTimersByTimeAsync(7 * 24 * 60 * 60_000);
-		expect(h.sendMessage).toHaveBeenCalledTimes(1);
-		expect(h.fetcher).toHaveBeenCalledTimes(2); // no network polling while waiting
-		expect(JSON.stringify(h.session.getEntries())).not.toContain("private-key");
+		const activeOk = h.fetcher.mock.calls.every(([u]) => String(u).startsWith("https://active.example/"));
+		expect([h.fetcher.mock.calls.length, activeOk]).toEqual([2, true]);
+		expect(h.status()).toContain("quota awaiting · retry in 2m");
+		await tick(30_000), expect(h.status()).toContain("retry in 1m");
+		await toRetry(-30_001), expect(h.sendMessage).not.toHaveBeenCalled();
+		await tick(1);
+		const sent = { customType: "magpie-auto-continue", content: expect.stringContaining("Check completed tool results"), display: true };
+		expect(h.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(sent), { triggerTurn: true });
+		expect(h.st.statuses.has("magpie-quota")).toBe(false);
+		await tick(7 * 24 * 60 * 60_000);
+		expect([h.sendMessage.mock.calls.length, h.fetcher.mock.calls.length]).toEqual([1, 2]);
+		expect(JSON.stringify(h.st.session.getEntries())).not.toContain("private-key");
+
+		const hr = fresh();
+		await hr.start(), await hr.finishMsg(), await tick(10_000), await hr.finishMsg();
+		expect([hr.fetcher.mock.calls.length, hr.sendMessage.mock.calls.length]).toEqual([2, 0]);
+		await hr.settled(), await tick(RETRY - Date.now());
+		expect(hr.sendMessage).toHaveBeenCalledTimes(1);
+
+		const ha = fresh();
+		await ha.start(), await ha.finishMsg(), await ha.settled(true), await toRetry();
+		ha.expectClear();
+		for (const patch of [
+			{ stopReason: "stop" as const, errorMessage: undefined },
+			{ errorMessage: "401 invalid API key" },
+			{ provider: "other" },
+		]) {
+			const hd = fresh();
+			await hd.start(), await hd.finishMsg(), await hd.finishMsg(msg(patch)), await hd.settled(), await toRetry();
+			hd.expectClear();
+		}
+		for (const ev of ["input", "model_select", "session_before_switch", "session_before_fork", "session_tree", "session_compact"]) {
+			const hc = await failed();
+			await hc.emit(ev, userIn("new task")), await toRetry(60_000);
+			hc.expectClear();
+		}
+		for (const kind of ["busy", "pending", "dialog"] as const) {
+			const hb = await failed();
+			if (kind === "busy") hb.st.idle = false;
+			if (kind === "pending") hb.st.pending = true;
+			if (kind === "dialog") await hb.emit("ui_prompt_start");
+			await toRetry(2000);
+			expect([hb.sendMessage.mock.calls.length, hb.status()]).toEqual([0, expect.stringContaining("waiting for idle")]);
+			[hb.st.idle, hb.st.pending] = [true, false];
+			if (kind === "dialog") await hb.emit("ui_prompt_end");
+			await tick(1000), expect(hb.sendMessage).toHaveBeenCalledTimes(1);
+		}
+		const h1 = await failed();
+		h1.auth.mockResolvedValue(okAuth(undefined, "replacement-key"));
+		await toRetry(), await expectResumeWorks(h1, "credentials changed");
+		const h2 = await failed();
+		h2.auth.mockResolvedValue(okAuth("https://another.example/v1", "another-key"));
+		await toRetry(), await h2.cmd("resume"), await tick(1000);
+		expect([h2.sendMessage.mock.calls.length, h2.fetcher.mock.calls.length]).toEqual([0, 2]);
+		expect(h2.status()).toContain("gateway changed");
+		const h3 = await failed();
+		await h3.reload(), await toRetry(1000), await expectResumeWorks(h3, "quota paused");
+		const h4 = await failed();
+		await h4.cmd("cancel"), expect(h4.st.statuses.size).toBe(0);
+		await h4.fail(), expect(h4.status()).toContain("awaiting");
+		await h4.cmd("off"), await h4.reload(), h4.fetcher.mockClear();
+		await h4.fail(), expect(h4.fetcher).not.toHaveBeenCalled();
+		await h4.cmd("status"), expect(h4.notify).toHaveBeenLastCalledWith(expect.stringContaining("off"), "info");
+		await h4.cmd("on"), await h4.fail(), expect(h4.fetcher).toHaveBeenCalledTimes(2);
+		for (const kind of ["no-reset", "forbidden", "auth-error"] as const) {
+			const hf = fresh();
+			if (kind === "no-reset") hf.fetcher.mockResolvedValue(Response.json({ object: "list", data: [] }));
+			if (kind === "forbidden") hf.fetcher.mockImplementation(async () => Response.json({ message: "private-body-key" }, { status: 403 }));
+			if (kind === "auth-error") hf.auth.mockRejectedValue(new Error("private-auth-key"));
+			await hf.fail(), await toRetry();
+			expect([hf.status(), hf.sendMessage.mock.calls.length]).toEqual([expect.stringContaining("quota paused"), 0]);
+			expect(JSON.stringify(hf.notify.mock.calls)).not.toMatch(/private-(?:body|auth)-key/);
+		}
 	});
 
-	it("preserves the first useful route observation through core retries, but arms only at final settlement", async () => {
-		const h = harness();
-		await h.start(); await h.finishMessage();
-		await vi.advanceTimersByTimeAsync(10_000);
-		await h.finishMessage(); // gateway's next route may have no tries
-		expect(h.fetcher).toHaveBeenCalledTimes(2);
-		expect(h.sendMessage).not.toHaveBeenCalled();
-		await h.settled();
-		await vi.advanceTimersByTimeAsync(RETRY - Date.now());
-		expect(h.sendMessage).toHaveBeenCalledTimes(1);
-	});
-
-	it.each(["success", "different-error", "different-provider"])("discards a quota candidate when a core retry ends with %s", async outcome => {
-		const h = harness();
-		await h.start(); await h.finishMessage();
-		await h.finishMessage(message(outcome === "success" ? { stopReason: "stop", errorMessage: undefined }
-			: outcome === "different-error" ? { errorMessage: "401 invalid API key" } : { provider: "other" }));
-		await h.settled();
-		await vi.advanceTimersByTimeAsync(RETRY - NOW);
-		expect(h.sendMessage).not.toHaveBeenCalled();
-		expect(h.statuses.size).toBe(0);
-	});
-
-	it.each(["input", "model_select", "session_before_switch", "session_before_fork", "session_tree", "session_compact"])("cancels a wait on %s", async event => {
-		const h = harness(); await h.fail();
-		await h.emit(event, { text: "new task", source: "interactive" });
-		await vi.advanceTimersByTimeAsync(RETRY - NOW + 60_000);
-		expect(h.sendMessage).not.toHaveBeenCalled();
-		expect(h.statuses.size).toBe(0);
-	});
-
-	it("respects abort and never schedules an aborted quota failure", async () => {
-		const h = harness(); await h.start(); await h.finishMessage(); await h.settled(true);
-		await vi.advanceTimersByTimeAsync(RETRY - NOW);
-		expect(h.sendMessage).not.toHaveBeenCalled();
-		expect(h.statuses.size).toBe(0);
-	});
-
-	it.each(["busy", "pending", "dialog"])("waits outside Pi's queue while %s", async kind => {
-		const h = harness(); await h.fail();
-		if (kind === "busy") h.setIdle(false);
-		if (kind === "pending") h.setPending(true);
-		if (kind === "dialog") await h.emit("ui_prompt_start");
-		await vi.advanceTimersByTimeAsync(RETRY - NOW + 2000);
-		expect(h.sendMessage).not.toHaveBeenCalled();
-		expect(h.statuses.get("magpie-quota")).toContain("waiting for idle");
-		h.setIdle(true); h.setPending(false);
-		if (kind === "dialog") await h.emit("ui_prompt_end");
-		await vi.advanceTimersByTimeAsync(1000);
-		expect(h.sendMessage).toHaveBeenCalledTimes(1);
-	});
-
-	it("pauses on credential changes and requires explicit resume", async () => {
-		const h = harness(); await h.fail();
-		h.auth.mockResolvedValue({ ok: true, apiKey: "replacement-key", baseUrl: "https://active.example/v1" });
-		await vi.advanceTimersByTimeAsync(RETRY - NOW);
-		expect(h.statuses.get("magpie-quota")).toContain("credentials changed");
-		expect(h.sendMessage).not.toHaveBeenCalled();
-		await h.command("resume"); await vi.advanceTimersByTimeAsync(1);
-		expect(h.sendMessage).toHaveBeenCalledTimes(1);
-	});
-
-	it("does not send a saved credential to the old gateway or automatically follow a changed gateway", async () => {
-		const h = harness(); await h.fail();
-		h.auth.mockResolvedValue({ ok: true, apiKey: "another-key", baseUrl: "https://another.example/v1" });
-		await vi.advanceTimersByTimeAsync(RETRY - NOW);
-		await h.command("resume"); await vi.advanceTimersByTimeAsync(1000);
-		expect(h.sendMessage).not.toHaveBeenCalled();
-		expect(h.statuses.get("magpie-quota")).toContain("gateway changed");
-		expect(h.fetcher).toHaveBeenCalledTimes(2);
-	});
-
-	it("restores a wait paused after reload and allows explicit resumption", async () => {
-		const h = harness(); await h.fail(); await h.reload();
-		expect(h.statuses.get("magpie-quota")).toContain("quota paused");
-		await vi.advanceTimersByTimeAsync(RETRY - NOW + 1000);
-		expect(h.sendMessage).not.toHaveBeenCalled();
-		await h.command("resume"); await vi.advanceTimersByTimeAsync(1);
-		expect(h.sendMessage).toHaveBeenCalledTimes(1);
-	});
-
-	it("cancel stops only the current wait; off persists across reload", async () => {
-		const h = harness(); await h.fail(); await h.command("cancel");
-		expect(h.statuses.size).toBe(0);
-		await h.fail(); expect(h.statuses.get("magpie-quota")).toContain("awaiting");
-		await h.command("off"); await h.reload();
-		h.fetcher.mockClear(); await h.fail();
-		expect(h.fetcher).not.toHaveBeenCalled();
-		await h.command("status");
-		expect(h.notify).toHaveBeenLastCalledWith(expect.stringContaining("off"), "info");
-		await h.command("on"); await h.fail();
-		expect(h.fetcher).toHaveBeenCalledTimes(2);
-	});
-
-	it.each(["no-reset", "forbidden", "auth-error"])("reports %s without guessing a retry or exposing secrets", async kind => {
-		const h = harness();
-		if (kind === "no-reset") h.fetcher.mockResolvedValue(Response.json({ object: "list", data: [] }));
-		if (kind === "forbidden") h.fetcher.mockImplementation(async () => Response.json({ message: "private-body-key" }, { status: 403 }));
-		if (kind === "auth-error") h.auth.mockRejectedValue(new Error("private-auth-key"));
-		await h.fail(); await vi.advanceTimersByTimeAsync(RETRY - NOW);
-		expect(h.statuses.get("magpie-quota")).toContain("quota paused");
-		expect(h.sendMessage).not.toHaveBeenCalled();
-		expect(JSON.stringify(h.notify.mock.calls)).not.toMatch(/private-(?:body|auth)-key/);
-	});
-
-	it("drops an in-flight quota lookup after new user input", async () => {
-		const h = harness();
-		let release!: (value: Response) => void;
-		h.fetcher.mockImplementation(() => new Promise(resolve => { release = resolve; }));
-		await h.start(); const failure = h.finishMessage();
-		await vi.advanceTimersByTimeAsync(0);
-		await h.emit("input", { text: "stop", source: "interactive" });
-		release(Response.json({ object: "list", data: [] }));
-		await failure; await h.settled();
-		await vi.advanceTimersByTimeAsync(RETRY - NOW);
-		expect(h.sendMessage).not.toHaveBeenCalled();
-		expect(h.statuses.size).toBe(0);
-	});
-
-	it("rechecks model and branch after asynchronous credential resolution", async () => {
-		const h = harness(); await h.fail();
-		let release!: (value: Awaited<ReturnType<typeof h.auth>>) => void;
-		h.auth.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
-		await vi.advanceTimersByTimeAsync(RETRY - NOW);
-		await h.emit("input", { text: "stop", source: "interactive" });
-		release({ ok: true, apiKey: "private-key", baseUrl: "https://active.example/v1" });
-		await vi.advanceTimersByTimeAsync(1);
-		expect(h.sendMessage).not.toHaveBeenCalled();
-		expect(h.statuses.size).toBe(0);
-	});
-
-	it.each(["print", "json", "child"])("does not create a scheduler for %s sessions", async kind => {
-		const h = harness(kind === "child" ? "tui" : kind as "print" | "json", kind === "child");
-		await h.emit("session_start"); await h.fail();
-		expect(h.fetcher).not.toHaveBeenCalled(); expect(h.statuses.size).toBe(0);
-	});
-
-	it("does not resume when the failed assistant is no longer the latest one", async () => {
-		const h = harness(); await h.fail();
-		h.session.appendMessage(message({ stopReason: "stop", timestamp: NOW + 1 }));
-		await vi.advanceTimersByTimeAsync(RETRY - NOW);
-		expect(h.sendMessage).not.toHaveBeenCalled(); expect(h.statuses.size).toBe(0);
-	});
-
-	it("deletes the runtime entry on session_shutdown while cancelling timers, clearing status, and preserving the wait checkpoint", async () => {
-		const h = harness();
-		await h.fail();
+	it("handles in-flight races, ineligible sessions, stale assistant, invalid URLs, and runtime cleanup", async () => {
+		const h1 = harness();
+		const inf1 = await h1.startInFlight();
+		await h1.emit("input", userIn()), await inf1.finish(), await h1.settled(), await toRetry();
+		h1.expectClear();
+		const h2 = await failed();
+		const { promise, resolve } = fx.deferred<Awaited<ReturnType<typeof h2.auth>>>();
+		h2.auth.mockImplementationOnce(() => promise);
+		await toRetry(), await h2.emit("input", userIn()), resolve(okAuth()), await tick(1);
+		h2.expectClear();
+		for (const kind of ["print", "json", "child"] as const) {
+			const h = harness(kind === "child" ? "tui" : kind, kind === "child");
+			await h.emit("session_start"), await h.fail();
+			expect([h.fetcher.mock.calls.length, h.st.statuses.size]).toEqual([0, 0]);
+		}
+		const h3 = await failed();
+		h3.st.session.appendMessage(msg({ stopReason: "stop", timestamp: NOW + 1 }));
+		await toRetry(), h3.expectClear();
+		for (const badUrl of ["http://127.0.0.1:3425/?", "http://127.0.0.1:3425/#", "http://127.0.0.1:3425/v1?", "http://127.0.0.1:3425/v1#"]) {
+			const ha = fresh();
+			ha.auth.mockResolvedValue(okAuth(badUrl));
+			await ha.fail();
+			expect([ha.fetcher.mock.calls.length, ha.status()]).toEqual([0, expect.stringContaining("quota paused")]);
+			const hb = await failed();
+			hb.auth.mockResolvedValue(okAuth(badUrl));
+			await toRetry();
+			expect([hb.status(), hb.sendMessage.mock.calls.length]).toEqual([expect.stringContaining("check /login magpie"), 0]);
+		}
+		const h = await failed();
 		expect(vi.getTimerCount()).toBe(1);
-		h.setStatus.mockClear();
-		h.appendEntry.mockClear();
-
+		h.clearMocks();
 		await h.emit("session_shutdown", { reason: "quit" });
-		expect(vi.getTimerCount()).toBe(0);
-		expect(h.statuses.size).toBe(0);
-		expect(h.setStatus).toHaveBeenCalledWith("magpie-quota", undefined);
-		expect(h.appendEntry).toHaveBeenCalledWith("magpie-auto-continue", expect.objectContaining({
-			version: 1, enabled: true, wait: expect.objectContaining({ model: model.id, retryAt: RETRY }),
-		}));
-
-		// A deleted runtime must not react to subsequent events or clobber the saved checkpoint.
-		h.setStatus.mockClear();
-		h.appendEntry.mockClear();
-		await h.emit("input", { text: "late", source: "interactive" });
-		await h.emit("session_tree");
-		await h.emit("session_shutdown", { reason: "quit" });
-		expect(h.setStatus).not.toHaveBeenCalled();
-		expect(h.appendEntry).not.toHaveBeenCalled();
-		await vi.advanceTimersByTimeAsync(RETRY - NOW + 60_000);
-		expect(h.sendMessage).not.toHaveBeenCalled();
-
-		// Re-entering the same session on the same extension instance still restores the paused checkpoint.
+		const waitExp = { version: 1, enabled: true, wait: expect.objectContaining({ model: model.id, retryAt: RETRY }) };
+		expect(h.appendEntry).toHaveBeenCalledWith("magpie-auto-continue", expect.objectContaining(waitExp));
+		await h.expectDead(h.st, ["input", "session_tree", "session_shutdown"]);
 		await h.emit("session_start", { reason: "reload" });
-		expect(h.statuses.get("magpie-quota")).toContain("quota paused");
-		await h.command("resume");
-		await vi.advanceTimersByTimeAsync(1);
-		expect(h.sendMessage).toHaveBeenCalledTimes(1);
-	});
-
-	it("aborts an in-flight quota lookup and deletes the runtime entry on session_shutdown", async () => {
-		const h = harness();
-		let lookupSignal: AbortSignal | undefined;
-		let release!: (value: Response) => void;
-		h.fetcher.mockImplementation((_url, init) => {
-			lookupSignal = init?.signal ?? undefined;
-			return new Promise(resolve => { release = resolve; });
-		});
-		await h.start();
-		const pending = h.finishMessage();
-		await vi.advanceTimersByTimeAsync(0);
-		expect(lookupSignal?.aborted).toBe(false);
-
-		await h.emit("session_shutdown", { reason: "quit" });
-		expect(lookupSignal?.aborted).toBe(true);
-		expect(h.statuses.size).toBe(0);
-
-		h.setStatus.mockClear();
-		h.appendEntry.mockClear();
-		release(Response.json({ object: "list", data: [] }));
-		await pending;
-		await h.settled();
-		await h.emit("input", { text: "after shutdown", source: "interactive" });
-		expect(h.setStatus).not.toHaveBeenCalled();
-		expect(h.appendEntry).not.toHaveBeenCalled();
+		await expectResumeWorks(h, "quota paused");
+		const verifyLeave = async (leave: (hx: ReturnType<typeof harness>) => Promise<unknown>, hx = harness(), once = false) => {
+			const inf = await hx.startInFlight(once);
+			await leave(hx);
+			expect([inf.signal()?.aborted, hx.st.statuses.size]).toEqual([true, 0]);
+			hx.clearMocks();
+			await inf.finish(), await hx.settled(), await hx.emit("input", userIn("after leave"));
+			expect([hx.st.setStatus.mock.calls.length, hx.appendEntry.mock.calls.length]).toEqual([0, 0]);
+		};
+		await verifyLeave((hx) => hx.emit("session_shutdown", { reason: "quit" }));
 		expect(vi.getTimerCount()).toBe(0);
-		expect(h.sendMessage).not.toHaveBeenCalled();
-	});
-
-	it.each(["session_before_switch", "session_before_fork"] as const)(
-		"deletes the runtime entry and cancels pending timers and lookups on %s while preserving cancelled-switch recovery",
-		async event => {
-			const h = harness();
-			await h.fail();
+		for (const ev of ["session_before_switch", "session_before_fork"] as const) {
+			const pl = (id: string) => (ev === "session_before_switch" ? { reason: "new" } : { entryId: id, position: "before" });
+			const hs = await failed();
 			expect(vi.getTimerCount()).toBe(1);
-			h.setStatus.mockClear();
-			h.appendEntry.mockClear();
-
-			await h.emit(event, event === "session_before_switch" ? { reason: "new" } : { entryId: "e1", position: "before" });
-			expect(vi.getTimerCount()).toBe(0);
-			expect(h.statuses.size).toBe(0);
-			expect(h.setStatus).toHaveBeenCalledWith("magpie-quota", undefined);
-
-			// The closed session entry must be removed from runtimes rather than retained.
-			h.setStatus.mockClear();
-			h.appendEntry.mockClear();
-			await h.emit("input", { text: "late", source: "interactive" });
-			await h.emit("model_select");
-			await h.emit("session_tree");
-			await h.emit("session_shutdown", { reason: event === "session_before_switch" ? "new" : "fork" });
-			expect(h.setStatus).not.toHaveBeenCalled();
-			expect(h.appendEntry).not.toHaveBeenCalled();
-			await vi.advanceTimersByTimeAsync(RETRY - NOW + 60_000);
-			expect(h.sendMessage).not.toHaveBeenCalled();
-
-			// If the switch/fork was cancelled, the same session can re-enter cleanly via commands or the next turn.
+			hs.clearMocks();
+			await hs.emit(ev, pl("e1"));
+			await hs.expectDead(hs.st, ["input", "model_select", "session_tree", "session_shutdown"]);
 			vi.setSystemTime(NOW);
-			await h.command("status");
-			expect(h.notify).toHaveBeenLastCalledWith(expect.stringContaining("no quota wait is pending"), "info");
-			await h.fail();
-			expect(h.statuses.get("magpie-quota")).toContain("quota awaiting");
-
-			// Also verify an in-flight quota lookup is aborted and cleaned up on switch/fork.
-			let lookupSignal: AbortSignal | undefined;
-			let release!: (value: Response) => void;
-			h.fetcher.mockImplementationOnce((_url, init) => {
-				lookupSignal = init?.signal ?? undefined;
-				return new Promise(resolve => { release = resolve; });
-			});
-			await h.start();
-			const pending = h.finishMessage();
-			await vi.advanceTimersByTimeAsync(0);
-			expect(lookupSignal?.aborted).toBe(false);
-
-			await h.emit(event, event === "session_before_switch" ? { reason: "new" } : { entryId: "e2", position: "before" });
-			expect(lookupSignal?.aborted).toBe(true);
-			expect(h.statuses.size).toBe(0);
-			h.setStatus.mockClear();
-			h.appendEntry.mockClear();
-			release(Response.json({ object: "list", data: [] }));
-			await pending;
-			await h.settled();
-			await h.emit("input", { text: "after leave", source: "interactive" });
-			expect(h.setStatus).not.toHaveBeenCalled();
-			expect(h.appendEntry).not.toHaveBeenCalled();
-
-			// Cancelled switch/fork preserves persisted disabled state on re-entry.
-			await h.command("off");
-			await h.emit(event, event === "session_before_switch" ? { reason: "new" } : { entryId: "e3", position: "before" });
-			h.fetcher.mockClear();
-			await h.fail();
-			expect(h.fetcher).not.toHaveBeenCalled();
-		},
-	);
-
-	it("cancels and deletes a prior session runtime when session_start replaces it directly", async () => {
-		const h = harness();
-		const firstCtx = h.ctx;
-		const firstSetStatus = h.setStatus;
-		const firstStatuses = h.statuses;
-
-		await h.fail();
+			await hs.cmd("status"), expect(hs.notify).toHaveBeenLastCalledWith(expect.stringContaining("no quota wait is pending"), "info");
+			await hs.fail(), expect(hs.status()).toContain("quota awaiting");
+			await verifyLeave((hx) => hx.emit(ev, pl("e2")), hs, true);
+			await hs.cmd("off"), await hs.emit(ev, pl("e3")), hs.fetcher.mockClear();
+			await hs.fail(), expect(hs.fetcher).not.toHaveBeenCalled();
+		}
+		const hr = await failed();
+		const first = { ctx: hr.st.ctx, setStatus: hr.st.setStatus, statuses: hr.st.statuses };
 		expect(vi.getTimerCount()).toBe(1);
-		expect(firstStatuses.get("magpie-quota")).toContain("quota awaiting");
-
-		const second = h.replaceSession();
-		h.appendEntry.mockClear();
-		firstSetStatus.mockClear();
-
-		await h.emit("session_start", { reason: "new" }, second.ctx);
-		expect(vi.getTimerCount()).toBe(0);
-		expect(firstStatuses.size).toBe(0);
-		expect(firstSetStatus).toHaveBeenCalledWith("magpie-quota", undefined);
-		// Must not write the old session's state into the replacement session.
-		expect(h.appendEntry).not.toHaveBeenCalled();
-		expect(second.session.getEntries().some(entry => entry.type === "custom" && entry.customType === "magpie-auto-continue")).toBe(false);
-
-		// Prior session entry is gone from runtimes; advancing timers must not fire into the new session.
-		firstSetStatus.mockClear();
-		await h.emit("input", { text: "stale", source: "interactive" }, firstCtx);
-		await h.emit("session_shutdown", { reason: "new" }, firstCtx);
-		expect(firstSetStatus).not.toHaveBeenCalled();
-		expect(h.appendEntry).not.toHaveBeenCalled();
-		await vi.advanceTimersByTimeAsync(RETRY - NOW + 60_000);
-		expect(h.sendMessage).not.toHaveBeenCalled();
-
-		// Replacement session operates normally.
+		const second = hr.replaceSession();
+		hr.clearMocks(first);
+		await hr.emit("session_start", { reason: "new" }, second.ctx);
+		expect(hr.appendEntry).not.toHaveBeenCalled();
+		expect(second.session.getEntries().some((e) => e.type === "custom" && e.customType === "magpie-auto-continue")).toBe(false);
+		await hr.expectDead(first);
 		vi.setSystemTime(NOW);
-		await h.fail();
-		expect(second.statuses.get("magpie-quota")).toContain("quota awaiting");
-
-		// Replacing a session that has an in-flight lookup (even with an ineligible session) aborts and drops it.
-		let lookupSignal: AbortSignal | undefined;
-		let release!: (value: Response) => void;
-		h.fetcher.mockImplementationOnce((_url, init) => {
-			lookupSignal = init?.signal ?? undefined;
-			return new Promise(resolve => { release = resolve; });
-		});
-		await h.start();
-		const pending = h.finishMessage();
-		await vi.advanceTimersByTimeAsync(0);
-		expect(lookupSignal?.aborted).toBe(false);
-
-		const third = h.replaceSession("print");
+		await hr.fail(), expect(second.statuses.get("magpie-quota")).toContain("quota awaiting");
+		const inf = await hr.startInFlight(true);
+		const third = hr.replaceSession("print");
+		hr.clearMocks(second);
+		await hr.emit("session_start", { reason: "resume" }, third.ctx);
+		expect([inf.signal()?.aborted, second.statuses.size, hr.appendEntry.mock.calls.length]).toEqual([true, 0, 0]);
 		second.setStatus.mockClear();
-		h.appendEntry.mockClear();
-		await h.emit("session_start", { reason: "resume" }, third.ctx);
-		expect(lookupSignal?.aborted).toBe(true);
-		expect(second.statuses.size).toBe(0);
-		expect(h.appendEntry).not.toHaveBeenCalled();
-
-		second.setStatus.mockClear();
-		release(Response.json({ object: "list", data: [] }));
-		await pending;
-		await h.emit("input", { text: "stale second", source: "interactive" }, second.ctx);
+		await inf.finish(), await hr.emit("input", userIn("stale second"), second.ctx);
 		expect(second.setStatus).not.toHaveBeenCalled();
 	});
+});
 
-	it.each([
-		"http://127.0.0.1:3425/?",
-		"http://127.0.0.1:3425/#",
-		"http://127.0.0.1:3425/v1?",
-		"http://127.0.0.1:3425/v1#",
-	])("rejects gateway URLs with bare query or fragment before querying or resuming: %s", async badBaseUrl => {
-		const h = harness();
-		h.auth.mockResolvedValue({ ok: true, apiKey: "private-key", baseUrl: badBaseUrl });
-		await h.fail();
-		expect(h.fetcher).not.toHaveBeenCalled();
-		expect(h.statuses.get("magpie-quota")).toContain("quota paused");
-		expect(h.sendMessage).not.toHaveBeenCalled();
+describe("Magpie quota continuation SDK", () => {
+	const origin = "https://quota-fixture.example";
+	const row1 = { id: "auto/gpt-fixture", owned_by: "codex" };
+	const catalog = { data: [row1, { id: "codex/gpt-fixture", owned_by: "codex", native_endpoints: ["/v1/responses"] }] };
+	const temp = fx.useTempAgentDir("magpie-quota-sdk-", { MAGPIE_BASE_URL: origin, MAGPIE_API_KEY: "fixture-key" });
 
-		// Also reject invalid URLs when resuming an already-scheduled wait.
-		const h2 = harness();
-		await h2.fail();
-		h2.auth.mockResolvedValue({ ok: true, apiKey: "private-key", baseUrl: badBaseUrl });
-		await vi.advanceTimersByTimeAsync(RETRY - NOW);
-		expect(h2.statuses.get("magpie-quota")).toContain("check /login magpie");
-		expect(h2.sendMessage).not.toHaveBeenCalled();
-	});
+	it("continues a real Pi session once after core retries settle, preserving its original conversation", async () => {
+		let session: AgentSession | undefined;
+		try {
+			vi.stubEnv("PI_OFFLINE", undefined);
+			const sessionManager = SessionManager.inMemory(temp.dir);
+			const [statuses, errors, bodies] = [new Map<string, string>(), [] as string[], [] as Record<string, unknown>[]];
+			let [limited, quotaReqs, routeReqs] = [true, 0, 0];
+			const reset = Date.now() + 60_000;
+			fx.stubFetch(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+				const req = new Request(input, init);
+				const url = new URL(req.url);
+				if (url.origin !== origin) throw new Error("Unexpected network request");
+				expect(req.headers.get("authorization")).toBe("Bearer fixture-key");
+				if (url.pathname === "/v1/models") return Response.json(catalog);
+				if (url.pathname === "/v1/magpie/quotas") return (quotaReqs++, Response.json(quotasJson(reset)));
+				if (url.pathname === "/v1/magpie/route") {
+					routeReqs++;
+					expect(url.searchParams.get("session")).toBe(sessionManager.getSessionId());
+					return Response.json(routeJson(sessionManager.getSessionId(), "auto/gpt-fixture", "codex/gpt-fixture"));
+				}
+				if (url.pathname !== "/v1/responses") throw new Error("Unexpected endpoint");
+				bodies.push(JSON.parse(await req.text()));
+				const err = { error: { type: "rate_limit_error", message: "Usage limit reached" } };
+				return limited
+					? Response.json(err, { status: 429, headers: { "retry-after": "0" } })
+					: fx.sseResponse(fx.responsesSse("Task resumed.", "resp-resumed"));
+			});
+			const retry = { enabled: true, maxRetries: 1, baseDelayMs: 1, maxAgentDelayMs: 10 };
+			const setSt = (k: string, t?: string) => (t === undefined ? statuses.delete(k) : statuses.set(k, t));
+			const bindExtensions = (cur: AgentSession) => {
+				const uiContext = { ...cur.extensionRunner!.createContext().ui, setStatus: setSt, notify: () => {} };
+				return { mode: "rpc" as const, onError: (e: { error: string }) => errors.push(e.error), uiContext };
+			};
+			const o1 = { cwd: temp.dir, agentDir: temp.dir, modelsStorePath: join(temp.dir, "models-cache.json"), sessionManager };
+			const m0 = parseModels(catalog, origin).find((m) => m.id === "gpt-fixture")!;
+			const o2 = { thinkingLevel: "off" as const, noTools: "all" as const, model: m0 };
+			const settings = { defaultTools: [], compaction: { enabled: false }, retry };
+			({ session } = await fx.createMagpieTestSession({ ...o1, ...o2, settings, extensionFactories: [magpie], bindExtensions }));
+			let coreRetries = 0;
+			session.subscribe((e) => {
+				if (e.type === "auto_retry_start") coreRetries++;
+			});
+			await session.prompt("Finish the original fixture task.");
+			expect([coreRetries, quotaReqs, routeReqs]).toEqual([1, 1, 1]);
+			expect(statuses.get("magpie-quota")).toContain("quota awaiting");
+			const before = bodies.length;
+			expect(before).toBeGreaterThanOrEqual(2);
+			limited = false;
+			vi.spyOn(Date, "now").mockReturnValue(reset + 30_001);
+			const done = fx.deferred();
+			session.subscribe((e) => {
+				if (e.type === "agent_settled") done.resolve();
+			});
+			await session.prompt("/magpie-auto-continue resume");
+			await done.promise;
+			expect(session.messages.findLast((m) => m.role === "assistant")).toMatchObject({ stopReason: "stop", model: "gpt-fixture" });
+			expect([session.getLastAssistantText(), bodies.length, statuses.has("magpie-quota")]).toEqual(["Task resumed.", before + 1, false]);
+			const lastBody = JSON.stringify(bodies.at(-1));
+			expect([lastBody.includes("Finish the original fixture task."), lastBody.includes("Check completed tool results")]).toEqual([
+				true,
+				true,
+			]);
+			expect(sessionManager.getBranch().filter((e) => e.type === "custom_message" && e.customType === "magpie-auto-continue")).toHaveLength(
+				1,
+			);
+			expect(errors).toEqual([]);
+		} finally {
+			await session?.extensionRunner?.emit({ type: "session_shutdown", reason: "quit" });
+			session?.dispose();
+		}
+	}, 15_000);
 });

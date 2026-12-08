@@ -1,26 +1,23 @@
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-	notifyActiveDescendantsChanged,
-	registerActiveDescendantsContributor,
-	registerHerderHostStop,
-	type HerderHostStopTarget,
+	notifyActiveDescendantsChanged, registerActiveDescendantsContributor, registerHerderHostStop, type HerderHostStopTarget,
 } from "../../../runtime-registry.ts";
 import { createPiAgentRunner, modelRuntimeOf } from "../agents/session.ts";
 import { hashGoal } from "../artifacts/goal.ts";
 import { ACTIVITY_EVENT, ACTIVITY_REQUEST_EVENT, LOCK_HEARTBEAT_MS, LOCK_STALE_MS, RUN_EVENT, RUN_EVENT_DEBOUNCE_MS, STATUS_KEY } from "../config.ts";
+import type { RunState } from "../journal/fold.ts";
 import { acquireLock, type LockOptions, type RunLock } from "../run/lock.ts";
 import { activeRun, listRuns, openRun, unfinishedRuns, type RunStore } from "../run/store.ts";
 import { releaseRunPoolWorktrees } from "../steps/worktrees.ts";
 import type { AgentRunner, Vcs } from "../types.ts";
+import { combineSignals, errorMessage, raceTimeout, readTextOrEmpty } from "../utils.ts";
 import { openVcs, repositoryName, savedProjectName } from "../vcs/git.ts";
 import { ActivityBoard } from "./activity.ts";
 import { BackgroundLaunch, followUpText } from "./background.ts";
 import { confirmDelivery } from "./confirm.ts";
 import { StepAgents } from "./external-agents.ts";
-import type { RunState } from "../journal/fold.ts";
 import type { DeliveryOutcome, DeliveryRequest, HerderRuntime, LaunchRequest, LiveOperation, RuntimeFactory, StatusReport, StepActivity } from "./runtime.ts";
 import { hasStandingGrants, standingGrant, type StandingApproval } from "./standing.ts";
 import { isFinished, planTasks, severalRunsText, statusPart, statusText, type RunEntry } from "./status.ts";
@@ -29,25 +26,15 @@ export const FOLLOW_UP_TYPE = "herder:launch";
 
 export interface HerderOptions {
 	createRuntime: RuntimeFactory;
-	/** The step runner; default: Pi agent sessions on the main session's model runtime (tests inject a fake). */
 	runner?: (ctx: ExtensionContext, run: RunStore) => AgentRunner;
-	/** Lock clock and staleness (tests inject time). */
 	lock?: LockOptions;
 	heartbeatMs?: number;
-	/** How long a stop waits for the launch (or a tool call) to settle before reporting "stopping". */
 	stopWaitMs?: number;
-	/** How long `herder:run` waits after a journal append to coalesce further appends. */
 	runEventDelayMs?: number;
 }
 
-/** The `herder:run` payload; `repo` is the repository's name, the main checkout's folder name even from a linked worktree. */
 interface RunAnnouncement { runId: string; runDir: string; journalPath: string; goalPath: string; planPath: string; repo: string; title: string }
 
-/**
- * A run this session holds the lock for. `controller` aborts all of its work (abort, shutdown, lost lock); `ops` are the
- * direct tool calls in flight, `exclusive` those of them no check may run beside (verification, delivery, approval);
- * `closing` refuses new work once an abort or shutdown began.
- */
 export interface Held {
 	runId: string; run: RunStore; lock: RunLock; vcs: Vcs;
 	controller: AbortController; ops: Set<Promise<unknown>>; exclusive: Set<Promise<unknown>>; closing?: boolean;
@@ -55,7 +42,6 @@ export interface Held {
 	runtime?: HerderRuntime; runner?: AgentRunner;
 	launch?: BackgroundLaunch; launching?: boolean;
 	workflow?: { accepting: boolean; stopping: boolean; phase?: string; log?: string };
-	/** Stops announcing journal appends, first sending one that is still pending. */
 	unannounce?: () => void;
 }
 
@@ -65,19 +51,14 @@ export interface Session {
 	held?: Held;
 	timer?: ReturnType<typeof setInterval>;
 	status?: string;
-	/** The session's steps in the external-agent registry. */
 	agents?: StepAgents;
 }
 
-export const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+export const message = errorMessage;
 
 export const unreadableRunError = (id: string, error: unknown) =>
 	new Error(`Herder run ${id} cannot be read: ${message(error)}. Update Herder if a newer version wrote its journal; otherwise delete the run with /herder clean ${id}.`, { cause: error });
 
-/**
- * The repository's unfinished run, or null. A run whose journal cannot be read is not "no run": without a readable
- * unfinished run, the latest such run is thrown with its journal error and what to do about it.
- */
 function unfinishedRun(commonDir: string): string | null {
 	const unreadable: Error[] = [];
 	const runId = activeRun(commonDir, (id, error) => unreadable.push(unreadableRunError(id, error)));
@@ -85,21 +66,14 @@ function unfinishedRun(commonDir: string): string | null {
 	return runId;
 }
 
-/** The folded state of a run whose goal is approved, unchanged on disk, and not finished. */
 export function requireApproved(held: Held): RunState {
 	const state = held.run.state();
 	if (isFinished(state)) throw new Error(`Herder run ${held.runId} is ${state.status}.`);
 	if (!state.goal) throw new Error(`The goal of Herder run ${held.runId} is not approved yet. Complete goal.md (${held.run.paths.goal}) and call herder_run { action: "approve_goal" } first.`);
-	let text = "";
-	try { text = readFileSync(held.run.paths.goal, "utf8"); } catch {}
-	if (hashGoal(text) !== state.goal.sha256) throw new Error(`goal.md (${held.run.paths.goal}) changed after approval. Restore the approved text; a different goal needs a new run.`);
+	if (hashGoal(readTextOrEmpty(held.run.paths.goal)) !== state.goal.sha256) throw new Error(`goal.md (${held.run.paths.goal}) changed after approval. Restore the approved text; a different goal needs a new run.`);
 	return state;
 }
 
-/**
- * The repository's name, as pika files its sessions: the name saved with `/pika project`, else the one from its git
- * common dir; else the top level's basename, else that of the journaled path.
- */
 function repoName(vcs: Vcs, run: RunStore): string {
 	try {
 		const common = vcs.commonDir();
@@ -114,23 +88,12 @@ export function requireIdle(held: Held, what: string): void {
 	if (held.ops.size) throw new Error(`${what} waits until the running Herder tool call finishes.`);
 }
 
-/** Whether `promise` settles within `ms`. */
-async function within(promise: Promise<unknown>, ms: number): Promise<boolean> {
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	const timeout = new Promise<false>((resolve) => { timer = setTimeout(resolve, ms, false); timer.unref?.(); });
-	try {
-		return await Promise.race([promise.then(() => true, () => true), timeout]);
-	} finally {
-		clearTimeout(timer);
-	}
-}
+const within = (promise: Promise<unknown>, ms: number) => raceTimeout(promise.then(() => true, () => true), ms, false);
 
-/** Per-session run ownership. Nothing starts at construction: locks, timers, and git are touched on first use. */
 export class Herder {
 	readonly pi: ExtensionAPI;
 	readonly options: HerderOptions;
 	readonly board: ActivityBoard;
-	/** Part of the lock's session id: a reloaded extension in the same process and Pi session is a different owner. */
 	readonly nonce = randomBytes(4).toString("hex");
 	readonly #sessions = new Map<string, Session>();
 	#warned = false;
@@ -144,13 +107,11 @@ export class Herder {
 		pi.events.on(ACTIVITY_REQUEST_EVENT, () => this.board.publish(true));
 	}
 
-	/** Registers host stop and active-descendant contributors in the shared runtime registry (idempotent). */
 	registerHostHooks(): void {
 		this.#disposeHostStop ??= registerHerderHostStop((target) => this.hostStop(target));
 		this.#disposeActiveDescendants ??= registerActiveDescendantsContributor("herder", () => this.activeLaunchCount());
 	}
 
-	/** Releases host stop and active-descendant registrations when no sessions remain open. */
 	unregisterHostHooks(): void {
 		this.#disposeHostStop?.();
 		this.#disposeHostStop = undefined;
@@ -158,16 +119,12 @@ export class Herder {
 		this.#disposeActiveDescendants = undefined;
 	}
 
-	/** Number of currently active or starting background Herder workflow launches across open sessions. */
 	activeLaunchCount(): number {
 		let count = 0;
-		for (const s of this.#sessions.values()) {
-			if (!s.closed && s.held && (s.held.launch || s.held.launching)) count++;
-		}
+		for (const s of this.#sessions.values()) if (!s.closed && s.held && (s.held.launch || s.held.launching)) count++;
 		return count;
 	}
 
-	/** Trusted host-only stop for an active Herder launch or run (RFC-008 §4.4). */
 	async hostStop(target: HerderHostStopTarget): Promise<boolean> {
 		const heldSession = [...this.#sessions.values()].find((s) => !s.closed && s.held?.runId === target.runId);
 		if (target.kind === "herder_launch") {
@@ -176,35 +133,21 @@ export class Herder {
 			if (held.launch) {
 				await held.launch.stop("stopped by host", this.stopWaitMs, "if-settled");
 				this.settle(heldSession, held);
-				notifyActiveDescendantsChanged();
-				return true;
-			}
-			if (held.launching && held.workflow) {
+			} else if (held.launching && held.workflow) {
 				held.workflow.stopping = true;
 				held.workflow.accepting = false;
-				notifyActiveDescendantsChanged();
-				return true;
-			}
-			return false;
-		}
-		if (heldSession) {
-			await this.abort(heldSession, target.runId, "aborted by host");
+			} else return false;
 			notifyActiveDescendantsChanged();
 			return true;
 		}
-		for (const candidate of this.#sessions.values()) {
-			if (candidate.closed) continue;
-			try {
-				if (this.unfinished(candidate).some((entry) => entry.runId === target.runId)) {
-					await this.abort(candidate, target.runId, "aborted by host");
-					notifyActiveDescendantsChanged();
-					return true;
-				}
-			} catch {
-				// Repo may not match or git may be unavailable; continue checking other open sessions.
-			}
-		}
-		return false;
+		const owner = heldSession ?? [...this.#sessions.values()].find((c) => {
+			if (c.closed) return false;
+			try { return this.unfinished(c).some((entry) => entry.runId === target.runId); } catch { return false; }
+		});
+		if (!owner) return false;
+		await this.abort(owner, target.runId, "aborted by host");
+		notifyActiveDescendantsChanged();
+		return true;
 	}
 
 	get stopWaitMs(): number { return this.options.stopWaitMs ?? 10_000; }
@@ -226,7 +169,6 @@ export class Herder {
 		return s.vcs.vcs;
 	}
 
-	/** Locks the unfinished run `runId` for this session (taking over only a stale lock) and makes it the session's run. */
 	hold(s: Session, runId: string, run?: RunStore): Held {
 		if (s.held?.runId === runId) return this.#check(s, s.held);
 		if (s.held && busy(s.held)) throw new Error(`Run ${s.held.runId} still has a launch or tool call running; stop it first.`);
@@ -248,7 +190,6 @@ export class Herder {
 		return s.held;
 	}
 
-	/** Confirms the lock is still ours; a lost lock stops the run's work here. */
 	#check(s: Session, held: Held): Held {
 		try {
 			held.lock.heartbeat();
@@ -259,27 +200,34 @@ export class Herder {
 		return held;
 	}
 
-	/** The session's run: the one it holds, else the repository's only unfinished run (locked on first use). */
+	#sendFollowUp(content: string, details: Record<string, unknown>): void {
+		this.pi.sendMessage({ customType: FOLLOW_UP_TYPE, display: true, content, details }, { triggerTurn: true, deliverAs: "followUp" });
+	}
+
+	#activeHeld(s: Session): Held | undefined {
+		return s.held && !isFinished(s.held.run.state()) ? s.held : undefined;
+	}
+
+	select(s: Session, runId?: string): Held {
+		return runId ? this.hold(s, runId) : this.current(s);
+	}
+
 	current(s: Session): Held {
-		if (s.held && !isFinished(s.held.run.state())) return this.#check(s, s.held);
+		const active = this.#activeHeld(s);
+		if (active) return this.#check(s, active);
 		if (s.held && !busy(s.held)) this.release(s);
 		const runId = this.implied(s);
 		if (!runId) throw new Error("No active Herder run in this repository. The user starts one with /herder <goal> or continues one with /herder resume <runId>.");
 		return this.hold(s, runId);
 	}
 
-	/** The repository's unfinished runs, oldest first. */
 	unfinished(s: Session, onError?: (runId: string, error: Error) => void): RunEntry[] {
 		return unfinishedRuns(this.vcs(s).commonDir(), onError);
 	}
 
-	/**
-	 * The run meant when none is named: the held unfinished run, else the only unfinished run. Several unfinished runs
-	 * (parked ones waiting for delivery among them) are never resolved to the newest: that refuses, listing them. A run
-	 * whose journal cannot be read is reported when no readable unfinished run exists.
-	 */
 	implied(s: Session): string | undefined {
-		if (s.held && !isFinished(s.held.run.state())) return s.held.runId;
+		const active = this.#activeHeld(s);
+		if (active) return active.runId;
 		const unreadable: Error[] = [];
 		const runs = this.unfinished(s, (id, error) => unreadable.push(unreadableRunError(id, error)));
 		if (runs.length > 1) throw new Error(severalRunsText(runs));
@@ -288,13 +236,11 @@ export class Herder {
 		return undefined;
 	}
 
-	/** The user's standing authorization (self-driving mode) covering the session's repository, if any. */
 	standing(s: Session): StandingApproval | undefined {
 		if (!hasStandingGrants()) return undefined;
 		try { return standingGrant(this.vcs(s).commonDir()); } catch { return undefined; }
 	}
 
-	/** A run to describe, without locking: `runId`, else the held run, else the active or latest run. */
 	peek(s: Session, runId?: string): RunStore | undefined {
 		if (!runId && s.held) return s.held.run;
 		const commonDir = this.vcs(s).commonDir();
@@ -335,7 +281,6 @@ export class Herder {
 		});
 	}
 
-	/** Emits `herder:run` now and after journal appends (debounced); returns the function that stops it. */
 	#announce(held: Held): () => void {
 		let payload: RunAnnouncement | undefined;
 		let timer: ReturnType<typeof setTimeout> | undefined;
@@ -357,13 +302,9 @@ export class Herder {
 			timer = setTimeout(emit, this.options.runEventDelayMs ?? RUN_EVENT_DEBOUNCE_MS);
 			timer.unref?.();
 		});
-		return () => {
-			off();
-			if (timer) emit();
-		};
+		return () => { off(); if (timer) emit(); };
 	}
 
-	/** Each live operation owns its status independently of other calls and launches. */
 	private live(s: Session, held: Held, text: string, owner?: object): LiveOperation {
 		const token = Symbol();
 		if (!s.closed && !held.closing && s.held === held) {
@@ -381,13 +322,9 @@ export class Herder {
 		};
 	}
 
-	/**
-	 * Tracks a direct call for abort, delivery, and cleanup. The signal follows the run and the tool call;
-	 * `exclusive` also keeps checks out.
-	 */
 	op<T>(s: Session, held: Held, signal: AbortSignal | undefined, fn: (signal: AbortSignal, report: StatusReport) => T | Promise<T>, exclusive = false, label?: string): Promise<T> {
 		if (held.closing) return Promise.reject(new Error(`Herder run ${held.runId} is being stopped.`));
-		const combined = signal ? AbortSignal.any([held.controller.signal, signal]) : held.controller.signal;
+		const combined = combineSignals(held.controller.signal, signal);
 		const live = label ? this.live(s, held, label) : undefined;
 		const promise = Promise.resolve().then(() => fn(combined, live?.update ?? (() => {})));
 		held.ops.add(promise);
@@ -397,26 +334,18 @@ export class Herder {
 		return promise;
 	}
 
-	/** Starts a background launch; its outcome reaches the main session as one follow-up message. */
 	async launch(s: Session, held: Held, request: LaunchRequest): Promise<number> {
 		if (held.launch || held.launching) throw new Error(`Launch ${held.launch?.launch ?? "(starting)"} is still running. Wait for its follow-up message or stop it with herder_workflow { mode: "stop" }.`);
 		if (held.ops.size) throw new Error("A launch waits until the running Herder tool call finishes.");
 		held.launching = true;
 		notifyActiveDescendantsChanged();
-		// Allocate ownership before calling the runtime: asynchronous launch factories may emit before returning a handle.
 		const workflow = { accepting: true, stopping: false, phase: undefined as string | undefined, log: undefined as string | undefined };
 		held.workflow = workflow;
 		const active = () => workflow.accepting && !s.closed && !held.closing && s.held === held && held.workflow === workflow;
-		const clear = () => {
+		const endWorkflow = (stopping: boolean) => {
 			workflow.accepting = false;
-			for (const [token, entry] of held.live) if (entry.owner === workflow) held.live.delete(token);
-			if (held.workflow === workflow) held.workflow = undefined;
-			if (s.held === held) { this.board.clearRun(held.runId); this.refresh(s); }
-		};
-		const stop = () => {
-			workflow.accepting = false;
-			workflow.stopping = true;
-			workflow.phase = workflow.log = undefined;
+			if (stopping) { workflow.stopping = true; workflow.phase = workflow.log = undefined; }
+			else if (held.workflow === workflow) held.workflow = undefined;
 			for (const [token, entry] of held.live) if (entry.owner === workflow) held.live.delete(token);
 			if (s.held === held) { this.board.clearRun(held.runId); this.refresh(s); }
 		};
@@ -428,7 +357,6 @@ export class Herder {
 					phase: (title) => { if (active()) { workflow.phase = statusPart(title); this.refresh(s); } },
 					log: (text) => { if (active()) { workflow.log = statusPart(text); this.refresh(s); } },
 					activity: (activity) => {
-						// A stopping step must still settle its external-agent entry, without reviving footer activity.
 						if (active() || (workflow.stopping && activity.state === "settled" && held.workflow === workflow)) this.activity(s, held, activity);
 					},
 					integrate: (task) => active() ? this.live(s, held, `${task ? `${task} ` : ""}integrating`, workflow) : { update() {}, end() {} },
@@ -442,11 +370,11 @@ export class Herder {
 			});
 			const launch: BackgroundLaunch = new BackgroundLaunch(handle, (outcome, silenced) => {
 				if (held.launch === launch) held.launch = undefined;
-				clear();
+				endWorkflow(false);
 				notifyActiveDescendantsChanged();
 				if (silenced || s.closed || s.held !== held) return;
-				this.pi.sendMessage({ customType: FOLLOW_UP_TYPE, display: true, content: followUpText(outcome, { runId: held.runId, dir: held.run.paths.dir }), details: { runId: held.runId, ...outcome } }, { triggerTurn: true, deliverAs: "followUp" });
-			}, stop);
+				this.#sendFollowUp(followUpText(outcome, { runId: held.runId, dir: held.run.paths.dir }), { runId: held.runId, ...outcome });
+			}, () => endWorkflow(true));
 			held.launch = launch;
 			started = true;
 			notifyActiveDescendantsChanged();
@@ -455,7 +383,7 @@ export class Herder {
 		} finally {
 			held.launching = false;
 			notifyActiveDescendantsChanged();
-			if (!started) clear();
+			if (!started) endWorkflow(false);
 			else this.refresh(s);
 		}
 	}
@@ -474,65 +402,60 @@ export class Herder {
 		s.ctx.ui.setStatus(STATUS_KEY, text);
 	}
 
-	/** Gives up the session's run: clears the footer and releases the lock. The caller stops any launch first. */
-	release(s: Session): void {
-		const held = s.held;
+	#clearTimer(s: Session): void {
 		if (s.timer) clearInterval(s.timer);
 		s.timer = undefined;
-		s.held = undefined;
-		if (held) {
-			this.board.clearRun(held.runId);
-			s.agents?.clear();
-		}
+	}
+
+	#releaseHeld(held: Held | undefined): void {
+		if (!held) return;
+		held.unannounce?.();
+		try { releaseRunPoolWorktrees(held.vcs, held.runId); } catch {}
+		try { held.lock.release(); } catch {}
+	}
+
+	#detach(s: Session | undefined, held: Held | undefined, forceBoard = false): void {
+		if (s) { this.#clearTimer(s); s.held = undefined; }
+		if (held || forceBoard) this.board.clearRun(held?.runId, forceBoard);
+		s?.agents?.clear();
 		notifyActiveDescendantsChanged();
+	}
+
+	release(s: Session): void {
+		const held = s.held;
+		this.#detach(s, held);
 		this.refresh(s);
-		held?.unannounce?.();
-		if (held) {
-			try { releaseRunPoolWorktrees(held.vcs, held.runId); } catch {}
-		}
-		try { held?.lock.release(); } catch {}
+		this.#releaseHeld(held);
 	}
 
 	#heartbeat(s: Session): void {
-		if (s.timer) clearInterval(s.timer);
+		this.#clearTimer(s);
 		s.timer = setInterval(() => {
 			const held = s.held;
 			if (!held || s.closed) return;
-			try {
-				held.lock.heartbeat();
-			} catch (error) {
-				this.#lost(s, held, error);
-			}
+			try { held.lock.heartbeat(); } catch (error) { this.#lost(s, held, error); }
 		}, this.options.heartbeatMs ?? LOCK_HEARTBEAT_MS);
 		s.timer.unref?.();
 	}
 
-	/** Another session owns the run now: stop everything without touching its lock, and tell a model waiting on a launch. */
 	#lost(s: Session, held: Held, error: unknown): void {
 		if (s.held !== held) return;
-		s.held = undefined;
-		if (s.timer) clearInterval(s.timer);
-		s.timer = undefined;
 		held.closing = true;
 		held.controller.abort(new Error("run lock lost"));
 		const launch = held.launch;
 		void launch?.stop("run lock lost", 0, "always");
-		this.board.clearRun(held.runId);
-		s.agents?.clear();
-		notifyActiveDescendantsChanged();
+		this.#detach(s, held);
 		this.refresh(s);
 		if (s.closed) return;
 		s.ctx.ui.notify(`Herder lost run ${held.runId}: ${message(error)}`, "warning");
 		if (launch) {
-			this.pi.sendMessage({
-				customType: FOLLOW_UP_TYPE, display: true,
-				content: `Herder launch ${launch.launch} of run ${held.runId} was stopped because this session lost the run lock (${message(error)}). Do not wait for another follow-up. Tell the user; the run continues in the session that holds it, or here with /herder resume ${held.runId} once that lock is stale.`,
-				details: { runId: held.runId, launch: launch.launch, status: "stopped", error: message(error) },
-			}, { triggerTurn: true, deliverAs: "followUp" });
+			this.#sendFollowUp(
+				`Herder launch ${launch.launch} of run ${held.runId} was stopped because this session lost the run lock (${message(error)}). Do not wait for another follow-up. Tell the user; the run continues in the session that holds it, or here with /herder resume ${held.runId} once that lock is stale.`,
+				{ runId: held.runId, launch: launch.launch, status: "stopped", error: message(error) },
+			);
 		}
 	}
 
-	/** §12 delivery after the user's confirmation; a delivered run releases its lock. */
 	async deliver(s: Session, held: Held, request: DeliveryRequest, signal?: AbortSignal): Promise<DeliveryOutcome> {
 		if (!s.ctx.hasUI) throw new Error("Delivery needs an interactive session (TUI or RPC) so the user can confirm it.");
 		requireApproved(held);
@@ -549,10 +472,6 @@ export class Herder {
 		}
 	}
 
-	/**
-	 * Stops the run's launch, journals `run.finished abandoned` through the runtime, and releases the lock. Returns the
-	 * run id and a warning when the run's refs or worktrees could not be removed.
-	 */
 	async abort(s: Session, runId?: string, reason = "aborted by the user"): Promise<{ runId: string; warning?: string }> {
 		const commonDir = this.vcs(s).commonDir();
 		const id = runId ?? this.implied(s);
@@ -561,7 +480,6 @@ export class Herder {
 		const state = run.state();
 		if (isFinished(state)) throw new Error(`Herder run ${id} is already ${state.status}.`);
 		const held = this.hold(s, id, run);
-		// Abort cancels the run's work and waits for it rather than refusing: the user wants it stopped.
 		held.closing = true;
 		held.controller.abort(new Error("run aborted"));
 		if (held.launch && !(await held.launch.stop("run aborted", this.stopWaitMs, "always"))) {
@@ -574,56 +492,28 @@ export class Herder {
 			const warning = await this.runtime(s, held).abandon(reason);
 			return warning ? { runId: id, warning } : { runId: id };
 		} finally {
-			this.board.clearRun(held.runId);
-			s.agents?.clear();
 			if (s.held === held) this.release(s);
+			else { this.board.clearRun(held.runId); s.agents?.clear(); }
 		}
 	}
 
-	/** Releases a run that has finished (delivered, abandoned, failed); otherwise refreshes the footer. */
 	settle(s: Session, held: Held): void {
-		if (s.held === held && !held.launch && !held.launching && isFinished(held.run.state())) {
-			this.board.clearRun(held.runId);
-			this.release(s);
-		} else this.refresh(s);
+		if (s.held === held && !held.launch && !held.launching && isFinished(held.run.state())) this.release(s);
+		else this.refresh(s);
 	}
 
-	/**
-	 * Stops the session's launch, tool calls, and checks, and clears its footer and activity. The lock is released once all
-	 * work settled: Pi keeps the process alive across reload, new, resume, and fork, so unsettled work could still journal.
-	 * Until then the lock stays (going stale without heartbeats). Safe to call twice.
-	 */
 	async shutdown(ctx: ExtensionContext): Promise<void> {
-		const id = ctx.sessionManager.getSessionId();
-		const s = this.#sessions.get(id);
+		const id = ctx.sessionManager.getSessionId(), s = this.#sessions.get(id), held = s?.held;
 		this.#sessions.delete(id);
-		const held = s?.held;
-		if (s) {
-			s.closed = true;
-			if (s.timer) clearInterval(s.timer);
-			s.timer = undefined;
-		}
-		if (held) {
-			held.closing = true;
-			held.controller.abort(new Error("session shutdown"));
-		}
+		if (s) { s.closed = true; this.#clearTimer(s); }
+		if (held) { held.closing = true; held.controller.abort(new Error("session shutdown")); }
 		if (held?.launch) try { await held.launch.stop("session shutdown", 0, "always"); } catch {}
 		const work = held ? Promise.allSettled([...held.ops, ...(held.launch ? [held.launch.settled] : [])]) : undefined;
 		const settled = !work || await within(work, this.stopWaitMs);
 		try { ctx.ui.setStatus(STATUS_KEY, undefined); } catch {}
-		this.board.clearRun(held?.runId, true);
-		s?.agents?.clear();
-		if (s) s.held = undefined;
-		notifyActiveDescendantsChanged();
+		this.#detach(s, held, true);
 		if (this.#sessions.size === 0) this.unregisterHostHooks();
-		const release = () => {
-			held?.unannounce?.();
-			if (held) {
-				try { releaseRunPoolWorktrees(held.vcs, held.runId); } catch {}
-			}
-			try { held?.lock.release(); } catch {}
-		};
-		if (settled) release();
-		else void work.finally(release);
+		if (settled) this.#releaseHeld(held);
+		else void work.finally(() => this.#releaseHeld(held));
 	}
 }

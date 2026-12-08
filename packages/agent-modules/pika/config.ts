@@ -1,197 +1,131 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
-import {
-	getHostConfig,
-	RUNTIME_REGISTRY_KEYS,
-	type RuntimeHostConfig,
-} from "../runtime-registry.ts";
+import { getHostConfig, RUNTIME_REGISTRY_KEYS, type RuntimeHostConfig } from "../runtime-registry.ts";
+import { isRecord, omitUndefined } from "./util.ts";
 
 export const HOST_CONFIG_KEY = RUNTIME_REGISTRY_KEYS.hostConfig;
 export type PikaHostConfig = RuntimeHostConfig;
 
-export interface PikaConfig {
-	url: string;
-	token: string;
-	exclude: string[];
-	spoolDir?: string;
-}
-
+export interface PikaConfig { url: string; token: string; exclude: string[]; spoolDir?: string }
 export type ConfigResult =
 	| { enabled: true; config: PikaConfig; file: string }
-	| {
-		enabled: false; reason: string; file: string;
-		/** Validated server url, omitted when missing or invalid. */ url?: string;
-		/** No server url or token is configured anywhere. */ unconfigured?: true;
-		/** The file cannot be read or parsed; `reason` never embeds parser messages or file contents. */ unreadable?: true;
+	| { enabled: false; reason: string; file: string; url?: string; unconfigured?: true; unreadable?: true };
+export interface MemorySettings { autoDream: boolean; dreamIdleMinutes: number; dreamModel?: string }
+export interface RelaySettings { sideAnswers: boolean; sideAnswerSeconds: number }
+
+const MAX_TIMER_MS = 2 ** 31 - 1;
+export const MAX_DREAM_IDLE_MINUTES = Math.floor(MAX_TIMER_MS / 60_000);
+const MEMORY_DEFAULTS: Readonly<MemorySettings> = { autoDream: true, dreamIdleMinutes: 20 };
+const RELAY_DEFAULTS: Readonly<RelaySettings> = { sideAnswers: true, sideAnswerSeconds: 60 };
+
+const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+const strList = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.length > 0) : []);
+
+function finalizeConfig(opts: {
+	file: string; env: NodeJS.ProcessEnv; url: string; token: string; rawExclude: unknown;
+	disabledReason?: string; unconfiguredReason: string; urlSource: string; preserveRawUrl?: boolean; spoolDir?: string;
+}): ConfigResult {
+	let validUrl: string | undefined;
+	let urlError: string | undefined;
+	if (opts.url) {
+		try { validUrl = normalizeUrl(opts.url); } catch (error) { urlError = (error as Error).message; }
+	}
+	const safeUrl = validUrl ? { url: validUrl } : {};
+	if (opts.env.PIKA_DISABLED === "1") return { enabled: false, reason: "PIKA_DISABLED=1 is set", file: opts.file, ...safeUrl };
+	if (opts.disabledReason) return { enabled: false, reason: opts.disabledReason, file: opts.file, ...safeUrl };
+	if (!opts.url || !opts.token) return { enabled: false, reason: opts.unconfiguredReason, file: opts.file, ...safeUrl, unconfigured: true };
+	if (urlError !== undefined) return { enabled: false, reason: `invalid server url in ${opts.urlSource}: ${urlError}`, file: opts.file };
+	return {
+		enabled: true,
+		config: omitUndefined({ url: opts.preserveRawUrl ? opts.url.replace(/\/+$/, "") : validUrl!, token: opts.token, exclude: strList(opts.rawExclude), spoolDir: opts.spoolDir }),
+		file: opts.file,
 	};
+}
 
 export function loadConfig(agentDir: string, env: NodeJS.ProcessEnv = process.env): ConfigResult {
 	const file = join(agentDir, "pika.json");
 	const hostConfig = getHostConfig();
 	if (hostConfig !== undefined) {
-		const url = typeof hostConfig.url === "string" ? hostConfig.url.trim() : "";
-		const token = typeof hostConfig.token === "string" ? hostConfig.token.trim() : "";
-		let validUrl: string | undefined;
-		let urlError: string | undefined;
-		if (url) {
-			try {
-				validUrl = normalizeUrl(url);
-			} catch (error) {
-				urlError = (error as Error).message;
-			}
-		}
-		const safeUrl = validUrl ? { url: validUrl } : {};
-		if (env.PIKA_DISABLED === "1") return { enabled: false, reason: "PIKA_DISABLED=1 is set", file, ...safeUrl };
-		if (hostConfig.disabled === true) return { enabled: false, reason: "disabled by host-config", file, ...safeUrl };
-		if (!url || !token) {
-			return { enabled: false, reason: "no server url and token configured in host-config", file, ...safeUrl, unconfigured: true };
-		}
-		if (urlError !== undefined) {
-			return { enabled: false, reason: `invalid server url in host-config: ${urlError}`, file };
-		}
-		const exclude = Array.isArray(hostConfig.exclude)
-			? hostConfig.exclude.filter((value): value is string => typeof value === "string" && value.length > 0)
-			: [];
-		const spoolDir =
-			(typeof hostConfig.spoolDir === "string" && hostConfig.spoolDir.trim()) ||
-			(typeof hostConfig.nodeHome === "string" && hostConfig.nodeHome.trim() ? join(hostConfig.nodeHome.trim(), "pika") : undefined);
-		return {
-			enabled: true,
-			config: {
-				url: validUrl!,
-				token,
-				exclude,
-				...(spoolDir ? { spoolDir } : {}),
-			},
-			file,
-		};
+		const nodeHome = str(hostConfig.nodeHome);
+		return finalizeConfig({
+			file, env, url: str(hostConfig.url), token: str(hostConfig.token), rawExclude: hostConfig.exclude,
+			disabledReason: hostConfig.disabled === true ? "disabled by host-config" : undefined,
+			unconfiguredReason: "no server url and token configured in host-config", urlSource: "host-config",
+			spoolDir: str(hostConfig.spoolDir) || (nodeHome ? join(nodeHome, "pika") : undefined),
+		});
 	}
 
 	let raw: Record<string, unknown> = {};
 	try {
 		const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
-		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) raw = parsed as Record<string, unknown>;
+		if (isRecord(parsed)) raw = parsed;
 		else return { enabled: false, reason: `${file} is not a JSON object`, file };
 	} catch (error) {
-		if (error instanceof SyntaxError) {
-			return { enabled: false, reason: `cannot parse ${file} as JSON; fix or remove it`, file, unreadable: true };
-		}
+		if (error instanceof SyntaxError) return { enabled: false, reason: `cannot parse ${file} as JSON; fix or remove it`, file, unreadable: true };
 		const code = typeof (error as NodeJS.ErrnoException)?.code === "string" ? (error as NodeJS.ErrnoException).code : undefined;
-		if (code !== "ENOENT") {
-			return { enabled: false, reason: code ? `cannot read ${file} (${code})` : `cannot read ${file}`, file, unreadable: true };
-		}
+		if (code !== "ENOENT") return { enabled: false, reason: code ? `cannot read ${file} (${code})` : `cannot read ${file}`, file, unreadable: true };
 	}
-	const url = (env.PIKA_URL || (typeof raw.url === "string" ? raw.url : "")).trim();
-	const token = (env.PIKA_TOKEN || (typeof raw.token === "string" ? raw.token : "")).trim();
-	// Validate before returning on any disabled path so malformed URLs (credentials, query tokens, mistyped secrets) are never echoed.
-	let validUrl: string | undefined;
-	let urlError: string | undefined;
-	if (url) {
-		try {
-			validUrl = normalizeUrl(url);
-		} catch (error) {
-			urlError = (error as Error).message;
-		}
-	}
-	const safeUrl = validUrl ? { url: validUrl } : {};
-	if (env.PIKA_DISABLED === "1") return { enabled: false, reason: "PIKA_DISABLED=1 is set", file, ...safeUrl };
-	if (raw.enabled === false) return { enabled: false, reason: `"enabled" is false in ${file}`, file, ...safeUrl };
-	if (!url || !token) return { enabled: false, reason: `no server url and token configured (${file}, PIKA_URL, PIKA_TOKEN)`, file, ...safeUrl, unconfigured: true };
-	if (urlError !== undefined) {
-		return { enabled: false, reason: `invalid server url in ${env.PIKA_URL ? "PIKA_URL" : file}: ${urlError}`, file };
-	}
-	const exclude = Array.isArray(raw.exclude) ? raw.exclude.filter((value): value is string => typeof value === "string" && value.length > 0) : [];
-	return { enabled: true, config: { url: url.replace(/\/+$/, ""), token, exclude }, file };
+	return finalizeConfig({
+		file, env,
+		url: (env.PIKA_URL || (typeof raw.url === "string" ? raw.url : "")).trim(),
+		token: (env.PIKA_TOKEN || (typeof raw.token === "string" ? raw.token : "")).trim(),
+		rawExclude: raw.exclude,
+		disabledReason: raw.enabled === false ? `"enabled" is false in ${file}` : undefined,
+		unconfiguredReason: `no server url and token configured (${file}, PIKA_URL, PIKA_TOKEN)`,
+		urlSource: env.PIKA_URL ? "PIKA_URL" : file, preserveRawUrl: true,
+	});
 }
 
-/** The `memory` settings of `pika.json`, which control dreaming. */
-export interface MemorySettings {
-	/** Whether an idle top-level session starts a dream on its own. */
-	autoDream: boolean;
-	/** How long a session stays idle after its run settled before it asks for a dream. */
-	dreamIdleMinutes: number;
-	/** `<provider>/<model id>` for dreams; unset, a dream uses its session's model. */
-	dreamModel?: string;
-}
-
-const MEMORY_DEFAULTS: Readonly<MemorySettings> = { autoDream: true, dreamIdleMinutes: 20 };
-/** The longest idle wait, in whole minutes, that a timer can hold: Node fires delays past 2^31 - 1 ms at once. */
-export const MAX_DREAM_IDLE_MINUTES = Math.floor((2 ** 31 - 1) / 60_000);
-
-/** An object field of `<agentDir>/pika.json`; empty when the file, or the field, is missing or invalid. */
 function readSection(agentDir: string, key: string): Record<string, unknown> {
 	try {
 		const parsed: unknown = JSON.parse(readFileSync(join(agentDir, "pika.json"), "utf8"));
-		const value = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>)[key] : undefined;
-		if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
-	} catch { /* the defaults */ }
+		if (isRecord(parsed) && isRecord(parsed[key])) return parsed[key];
+	} catch { /* use defaults */ }
 	return {};
 }
 
-/**
- * Reads `memory` from `<agentDir>/pika.json`; a missing or unreadable file and invalid values give the defaults, and
- * `dreamIdleMinutes` past `MAX_DREAM_IDLE_MINUTES` counts as that.
- */
+const bounded = (v: unknown, min: number, exclusive: boolean, max: number, fallback: number): number =>
+	typeof v === "number" && Number.isFinite(v) && (exclusive ? v > min : v >= min) ? Math.min(v, max) : fallback;
+
 export function loadMemorySettings(agentDir: string): MemorySettings {
 	const { autoDream, dreamIdleMinutes, dreamModel } = readSection(agentDir, "memory");
-	const model = typeof dreamModel === "string" ? dreamModel.trim() : "";
+	const model = str(dreamModel);
 	const slash = model.indexOf("/");
-	return {
+	return omitUndefined({
 		autoDream: typeof autoDream === "boolean" ? autoDream : MEMORY_DEFAULTS.autoDream,
-		dreamIdleMinutes: typeof dreamIdleMinutes === "number" && Number.isFinite(dreamIdleMinutes) && dreamIdleMinutes >= 1
-			? Math.min(dreamIdleMinutes, MAX_DREAM_IDLE_MINUTES) : MEMORY_DEFAULTS.dreamIdleMinutes,
-		...(slash > 0 && slash < model.length - 1 ? { dreamModel: model } : {}),
-	};
+		dreamIdleMinutes: bounded(dreamIdleMinutes, 1, false, MAX_DREAM_IDLE_MINUTES, MEMORY_DEFAULTS.dreamIdleMinutes),
+		dreamModel: slash > 0 && slash < model.length - 1 ? model : undefined,
+	});
 }
 
-/** The `relay` settings of `pika.json`, which control side answers. */
-export interface RelaySettings {
-	/** Whether a busy session answers another session's waiting message from its conversation, beside the turn. */
-	sideAnswers: boolean;
-	/** How long such a message waits unread before that side request. */
-	sideAnswerSeconds: number;
-}
-
-const RELAY_DEFAULTS: Readonly<RelaySettings> = { sideAnswers: true, sideAnswerSeconds: 60 };
-
-/**
- * Reads `relay` from `<agentDir>/pika.json` as `loadMemorySettings` reads `memory`; any positive number of seconds is
- * valid, up to the longest delay a timer can hold.
- */
 export function loadRelaySettings(agentDir: string): RelaySettings {
 	const { sideAnswers, sideAnswerSeconds } = readSection(agentDir, "relay");
 	return {
 		sideAnswers: typeof sideAnswers === "boolean" ? sideAnswers : RELAY_DEFAULTS.sideAnswers,
-		sideAnswerSeconds: typeof sideAnswerSeconds === "number" && Number.isFinite(sideAnswerSeconds) && sideAnswerSeconds > 0
-			? Math.min(sideAnswerSeconds, (2 ** 31 - 1) / 1000) : RELAY_DEFAULTS.sideAnswerSeconds,
+		sideAnswerSeconds: bounded(sideAnswerSeconds, 0, true, MAX_TIMER_MS / 1000, RELAY_DEFAULTS.sideAnswerSeconds),
 	};
 }
 
-function expandHome(pattern: string): string {
-	return pattern === "~" ? homedir() : pattern.startsWith("~/") ? join(homedir(), pattern.slice(2)) : pattern;
-}
+const expandHome = (p: string) => (p === "~" ? homedir() : p.startsWith("~/") ? join(homedir(), p.slice(2)) : p);
 
 function globToRegExp(glob: string): RegExp {
 	let source = "";
 	for (let i = 0; i < glob.length; i++) {
-		const char = glob[i]!;
-		if (char === "*" && glob[i + 1] === "*") { source += ".*"; i++; }
-		else if (char === "*") source += "[^/\\\\]*";
-		else if (char === "?") source += "[^/\\\\]";
-		else source += char.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+		const c = glob[i]!;
+		if (c === "*" && glob[i + 1] === "*") { source += ".*"; i++; }
+		else if (c === "*") source += "[^/\\\\]*";
+		else if (c === "?") source += "[^/\\\\]";
+		else source += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
 	}
 	return new RegExp(`^${source}$`);
 }
 
-/**
- * A cwd is excluded when a pattern is a prefix directory of it, or a glob matching it or one of its
- * ancestors. Relative patterns resolve against pi's start directory, except globs starting with `**`.
- */
+/** True when `cwd` is under a plain prefix pattern or `cwd`/an ancestor matches a glob pattern. */
 export function isExcluded(cwd: string, patterns: readonly string[]): boolean {
 	const target = resolve(cwd);
-	for (const rawPattern of patterns) {
-		const pattern = expandHome(rawPattern.trim());
+	for (const raw of patterns) {
+		const pattern = expandHome(raw.trim());
 		if (!pattern) continue;
 		if (/[*?]/.test(pattern)) {
 			const regexp = globToRegExp(pattern.startsWith("**") || isAbsolute(pattern) ? pattern : resolve(pattern));
@@ -209,11 +143,7 @@ export function isExcluded(cwd: string, patterns: readonly string[]): boolean {
 	return false;
 }
 
-/**
- * The server URL as pika stores it: http(s) only, without credentials, a query, or a fragment, and
- * with the server's base path kept but no trailing slash. Messages never repeat the input, which
- * may be a mistyped token.
- */
+/** Validates and normalizes an http(s) server URL (no credentials, query, fragment, or trailing slash). */
 export function normalizeUrl(input: string): string {
 	const text = input.trim();
 	let url: URL;

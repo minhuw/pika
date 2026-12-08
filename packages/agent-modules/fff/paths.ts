@@ -2,12 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-// Resolved once per process: os.homedir() hits the env/passwd on every call.
+// Resolved once per process: os.homedir() hits env/passwd on every call.
 export const HOME_DIR: string = path.resolve(os.homedir());
-
-// fff.nvim db dir names (`frecency.db_path` / `history.db_path` in lua/fff/conf.lua).
-const NVIM_FRECENCY_DIR = "fff_nvim";
-const NVIM_HISTORY_DIR = "fff_queries";
 
 export interface DbPaths {
 	frecency: string;
@@ -37,40 +33,13 @@ export function piDataDir(): string {
 	return process.env.PI_CODING_AGENT_DIR ?? path.join(HOME_DIR, ".pi", "agent");
 }
 
-// Resolution order: explicit override > existing fff.nvim db > pi-local data dir.
-// Reusing the nvim db lets pi rank files by the frecency the user built in their editor.
-export function resolveDbPaths(
-	overrides: { frecency?: string; history?: string },
-	agentDir = piDataDir(),
-): DbPaths {
-	return {
-		frecency:
-			overrides.frecency ??
-			existingDir(nvimCacheDir(), NVIM_FRECENCY_DIR) ??
-			path.join(agentDir, "fff", "frecency"),
-		history:
-			overrides.history ??
-			existingDir(nvimDataDir(), NVIM_HISTORY_DIR) ??
-			path.join(agentDir, "fff", "history"),
-	};
-}
-
-function nvimCacheDir(): string {
-	const xdg = process.env.XDG_CACHE_HOME;
+function nvimDir(xdgEnv: string, winSubdir: string[], unixSubdir: string[]): string {
+	const xdg = process.env[xdgEnv];
 	if (xdg) return path.join(xdg, "nvim");
 	if (process.platform === "win32" && process.env.LOCALAPPDATA) {
-		return path.join(process.env.LOCALAPPDATA, "nvim-data", "cache");
+		return path.join(process.env.LOCALAPPDATA, ...winSubdir);
 	}
-	return path.join(HOME_DIR, ".cache", "nvim");
-}
-
-function nvimDataDir(): string {
-	const xdg = process.env.XDG_DATA_HOME;
-	if (xdg) return path.join(xdg, "nvim");
-	if (process.platform === "win32" && process.env.LOCALAPPDATA) {
-		return path.join(process.env.LOCALAPPDATA, "nvim-data");
-	}
-	return path.join(HOME_DIR, ".local", "share", "nvim");
+	return path.join(HOME_DIR, ...unixSubdir);
 }
 
 // LMDB environments are directories, so a stray file at the same path is not a db.
@@ -81,4 +50,18 @@ function existingDir(parent: string, name: string): string | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+// Resolution order: explicit override > existing fff.nvim db > pi-local data dir.
+export function resolveDbPaths(overrides: { frecency?: string; history?: string }, agentDir = piDataDir()): DbPaths {
+	return {
+		frecency:
+			overrides.frecency ??
+			existingDir(nvimDir("XDG_CACHE_HOME", ["nvim-data", "cache"], [".cache", "nvim"]), "fff_nvim") ??
+			path.join(agentDir, "fff", "frecency"),
+		history:
+			overrides.history ??
+			existingDir(nvimDir("XDG_DATA_HOME", ["nvim-data"], [".local", "share", "nvim"]), "fff_queries") ??
+			path.join(agentDir, "fff", "history"),
+	};
 }

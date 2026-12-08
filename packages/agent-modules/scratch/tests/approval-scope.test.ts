@@ -2,689 +2,342 @@ import * as fs from "node:fs";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import type { ExtensionAPI, ExtensionContext, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
-import scratchExtension, { SCRATCH_SHARED_KEY } from "../index.ts";
 import { evaluatePathAccess, policyFilePath, readProjectPolicy, resolveCanonicalPath } from "../policy.ts";
 import {
+	clearScratchGlobals,
 	createScratchSandbox,
-	startScratchSession,
+	ed,
+	loadToolCallHandler,
+	makeHandlerCtx,
+	pinTempHome,
+	promptTitle,
 	type ScratchSandbox,
+	type ScratchSessionHarness,
+	sh,
+	type ToolCall,
+	w,
 } from "./support/session-harness.ts";
 
-let sandbox: ScratchSandbox;
-let sandboxRoot: string;
-let projectCwd: string;
-let outsideDir: string;
-let agentDir: string;
-let sessionDir: string;
-
+let sb: ScratchSandbox;
 beforeEach(async () => {
-	sandbox = await createScratchSandbox("pi-workspace-approval-scope-");
-	({ sandboxRoot, projectCwd, outsideDir, agentDir, sessionDir } = sandbox);
+	sb = await createScratchSandbox("pi-workspace-approval-scope-");
 });
+afterEach(async () => sb.cleanup());
 
-afterEach(async () => {
-	await sandbox.cleanup();
-});
-
-/** A real Pi session on the faux provider, bound with a UI whose `select` answers from `choices`, then "Deny". */
-function startUiSession(choices: string[] = []) {
-	return startScratchSession({
-		cwd: projectCwd,
-		agentDir,
-		sessionDir,
-		choices,
-		api: "workspace-approval-scope-api",
-		provider: "workspace-approval-scope",
-	});
-}
+const withUi = <T>(choices: string[], fn: (h: ScratchSessionHarness) => Promise<T>) =>
+	sb.withSession({ choices, api: "workspace-approval-scope-api", provider: "workspace-approval-scope" }, fn);
+const readText = (p: string) => readFile(p, "utf8");
+const readPolicyJson = async () => JSON.parse(await readText(policyFilePath(sb.projectCwd)));
+const allowedPaths = async () => (await readProjectPolicy(sb.projectCwd)).allowedPaths;
 
 const TOOLS = ["write", "edit", "bash"] as const;
+const LASTING = ["Allow for this session", "Allow for this project"] as const;
+const rewrite = (tool: (typeof TOOLS)[number], file: string, from: string, to: string) =>
+	tool === "write" ? w(file, `${to}\n`) : tool === "edit" ? ed(file, from, to) : sh(`echo ${to} > "${file}"`);
 
-/** A call of `tool` that turns the content of `file` from `from` into `to`; the bash form is a redirect. */
-function rewriteCall(tool: (typeof TOOLS)[number], file: string, from: string, to: string) {
-	if (tool === "write") return fauxToolCall("write", { path: file, content: `${to}\n` });
-	if (tool === "edit") return fauxToolCall("edit", { path: file, edits: [{ oldText: from, newText: to }] });
-	return fauxToolCall("bash", { command: `echo ${to} > "${file}"` });
-}
-
-function promptTitle(target: string): string {
-	return `Allow write outside project (${resolveCanonicalPath(target)})?`;
-}
-
-/** `<outside>/a.txt` and its sibling `<outside>/b.txt`, both holding `seed`. */
-async function seedSiblings(): Promise<{ a: string; b: string }> {
-	const a = path.join(outsideDir, "a.txt");
-	const b = path.join(outsideDir, "b.txt");
+async function seedSiblings() {
+	const [a, b] = [path.join(sb.outsideDir, "a.txt"), path.join(sb.outsideDir, "b.txt")];
 	await Promise.all([writeFile(a, "seed\n", "utf8"), writeFile(b, "seed\n", "utf8")]);
 	return { a, b };
 }
 
 describe("workspace write guard — an approval covers exactly the path the prompt shows", () => {
-	it.each(TOOLS)(
-		'"Allow for this session" on a file covers that file and not its directory (%s)',
-		async (tool) => {
-			const { a, b } = await seedSiblings();
-			const h = await startUiSession(["Allow for this session"]);
-			try {
-				h.faux.setResponses([
-					fauxAssistantMessage([rewriteCall(tool, a, "seed", "one")]),
-					fauxAssistantMessage([rewriteCall(tool, a, "one", "two")]),
-					fauxAssistantMessage([rewriteCall(tool, b, "seed", "one")]),
-					fauxAssistantMessage("done"),
-				]);
-				await h.session.prompt("write a.txt twice, then b.txt");
-
-				// The second write to a.txt shows no prompt; b.txt is put to the user again, who denies it.
-				expect(h.prompts).toEqual([promptTitle(a), promptTitle(b)]);
-				expect(await readFile(a, "utf8")).toBe("two\n");
-				expect(await readFile(b, "utf8")).toBe("seed\n");
-				const results = h.toolResults();
-				expect(results.map((result) => result.isError)).toEqual([false, false, true]);
-				expect(results[2]!.text).toContain(
-					`Blocked write outside project working directory: "${resolveCanonicalPath(b)}"`,
-				);
-				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([]);
-				expect(h.errors).toEqual([]);
-			} finally {
-				await h.dispose();
-			}
-		},
-	);
+	it.each(TOOLS)('"Allow for this session" on a file covers that file and not its directory (%s)', async (tool) => {
+		const { a, b } = await seedSiblings();
+		await withUi(["Allow for this session"], async (h) => {
+			await h.runTurns([rewrite(tool, a, "seed", "one"), rewrite(tool, a, "one", "two"), rewrite(tool, b, "seed", "one")]);
+			expect(h.prompts).toEqual([promptTitle(a), promptTitle(b)]);
+			expect([await readText(a), await readText(b)]).toEqual(["two\n", "seed\n"]);
+			expect(h.toolResults().map((r) => r.isError)).toEqual([false, false, true]);
+			expect(h.toolResults()[2]!.text).toContain(`Blocked write outside project working directory: "${resolveCanonicalPath(b)}"`);
+			expect([await allowedPaths(), h.errors]).toEqual([[], []]);
+		});
+	});
 
 	it.each(TOOLS)(
 		'"Allow for this project" records the file and not its directory, and a new session prompts for a sibling (%s)',
 		async (tool) => {
 			const { a, b } = await seedSiblings();
-			const first = await startUiSession(["Allow for this project"]);
-			try {
-				first.faux.setResponses([
-					fauxAssistantMessage([rewriteCall(tool, a, "seed", "one")]),
-					fauxAssistantMessage([rewriteCall(tool, b, "seed", "one")]),
-					fauxAssistantMessage("done"),
-				]);
-				await first.session.prompt("write a.txt, then b.txt");
-
-				const allowedPaths = (await readProjectPolicy(projectCwd)).allowedPaths;
-				expect(allowedPaths).toContain(resolveCanonicalPath(a));
-				expect(allowedPaths).not.toContain(resolveCanonicalPath(outsideDir));
-				expect(JSON.parse(await readFile(policyFilePath(projectCwd), "utf8"))).toEqual({
-					allowedPaths: [resolveCanonicalPath(a)],
-				});
-				// The approving session prompts for the sibling too; the user denies it.
+			await withUi(["Allow for this project"], async (first) => {
+				await first.runTurns([rewrite(tool, a, "seed", "one"), rewrite(tool, b, "seed", "one")]);
+				const allowed = await allowedPaths();
+				expect([allowed.includes(resolveCanonicalPath(a)), allowed.includes(resolveCanonicalPath(sb.outsideDir))]).toEqual([true, false]);
+				expect(await readPolicyJson()).toEqual({ allowedPaths: [resolveCanonicalPath(a)] });
 				expect(first.prompts).toEqual([promptTitle(a), promptTitle(b)]);
-				expect(await readFile(a, "utf8")).toBe("one\n");
-				expect(await readFile(b, "utf8")).toBe("seed\n");
-				expect(first.errors).toEqual([]);
-			} finally {
-				await first.dispose();
-			}
+				expect([await readText(a), await readText(b), first.errors]).toEqual(["one\n", "seed\n", []]);
+			});
 
-			// A new Pi process: only policy.json carries the approval over.
-			delete (globalThis as Record<symbol, unknown>)[SCRATCH_SHARED_KEY];
-			const later = await startUiSession();
-			try {
-				later.faux.setResponses([
-					fauxAssistantMessage([rewriteCall(tool, a, "one", "two")]),
-					fauxAssistantMessage([rewriteCall(tool, b, "seed", "one")]),
-					fauxAssistantMessage("done"),
-				]);
-				await later.session.prompt("write a.txt, then b.txt");
+			clearScratchGlobals();
+			await withUi([], async (later) => {
+				await later.runTurns([rewrite(tool, a, "one", "two"), rewrite(tool, b, "seed", "one")]);
 				expect(later.prompts).toEqual([promptTitle(b)]);
-				expect(await readFile(a, "utf8")).toBe("two\n");
-				expect(await readFile(b, "utf8")).toBe("seed\n");
-				expect(later.errors).toEqual([]);
-			} finally {
-				await later.dispose();
-			}
+				expect([await readText(a), await readText(b), later.errors]).toEqual(["two\n", "seed\n", []]);
+			});
 		},
 	);
 
-	it.each(["Allow for this session", "Allow for this project"])(
+	it.each(LASTING)(
 		'"%s" on a bash target that is an existing outside directory allows files in it, and nothing next to it',
 		async (choice) => {
-			const dir = path.join(outsideDir, "existing-dir");
-			const sibling = path.join(outsideDir, "b.txt");
+			const [dir, sibling] = [path.join(sb.outsideDir, "existing-dir"), path.join(sb.outsideDir, "b.txt")];
 			await mkdir(dir);
-			await writeFile(path.join(projectCwd, "seed.txt"), "seed\n", "utf8");
+			await writeFile(path.join(sb.projectCwd, "seed.txt"), "seed\n", "utf8");
 
-			const h = await startUiSession([choice]);
-			try {
-				h.faux.setResponses([
-					// The copy's target is the directory, so the directory is the path the prompt shows.
-					fauxAssistantMessage([fauxToolCall("bash", { command: `cp seed.txt "${dir}"` })]),
-					fauxAssistantMessage([fauxToolCall("bash", { command: `echo bash > "${dir}/bash.txt"` })]),
-					fauxAssistantMessage([
-						fauxToolCall("write", { path: path.join(dir, "nested", "write.txt"), content: "write\n" }),
-					]),
-					fauxAssistantMessage([fauxToolCall("write", { path: sibling, content: "sibling\n" })]),
-					fauxAssistantMessage("done"),
+			await withUi([choice], async (h) => {
+				await h.runTurns([
+					sh(`cp seed.txt "${dir}"`),
+					sh(`echo bash > "${dir}/bash.txt"`),
+					w(path.join(dir, "nested", "write.txt"), "write\n"),
+					w(sibling, "sibling\n"),
 				]);
-				await h.session.prompt("copy into the outside directory, then write in it and next to it");
-
 				expect(h.prompts).toEqual([promptTitle(dir), promptTitle(sibling)]);
-				expect(await readFile(path.join(dir, "seed.txt"), "utf8")).toBe("seed\n");
-				expect(await readFile(path.join(dir, "bash.txt"), "utf8")).toBe("bash\n");
-				expect(await readFile(path.join(dir, "nested", "write.txt"), "utf8")).toBe("write\n");
-				expect(fs.existsSync(sibling)).toBe(false);
-				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual(
-					choice === "Allow for this project" ? [resolveCanonicalPath(dir)] : [],
-				);
-				expect(h.errors).toEqual([]);
-			} finally {
-				await h.dispose();
-			}
+				expect(await readText(path.join(dir, "seed.txt"))).toBe("seed\n");
+				expect(await readText(path.join(dir, "bash.txt"))).toBe("bash\n");
+				expect(await readText(path.join(dir, "nested", "write.txt"))).toBe("write\n");
+				expect([fs.existsSync(sibling), h.errors]).toEqual([false, []]);
+				expect(await allowedPaths()).toEqual(choice === "Allow for this project" ? [resolveCanonicalPath(dir)] : []);
+			});
 		},
 	);
 
 	it("matches the approved file by its real path: a symlinked spelling of it passes, of its sibling prompts", async () => {
 		const { a, b } = await seedSiblings();
-		const link = path.join(projectCwd, "link");
-		await symlink(outsideDir, link);
-		const h = await startUiSession(["Allow for this session"]);
-		try {
-			h.faux.setResponses([
-				fauxAssistantMessage([rewriteCall("write", a, "seed", "one")]),
-				fauxAssistantMessage([rewriteCall("edit", path.join(link, "a.txt"), "one", "two")]),
-				fauxAssistantMessage([rewriteCall("bash", "link/a.txt", "two", "three")]),
-				fauxAssistantMessage([rewriteCall("write", path.join(link, "b.txt"), "seed", "one")]),
-				fauxAssistantMessage("done"),
+		const link = path.join(sb.projectCwd, "link");
+		await symlink(sb.outsideDir, link);
+		await withUi(["Allow for this session"], async (h) => {
+			await h.runTurns([
+				w(a, "one\n"),
+				ed(path.join(link, "a.txt"), "one", "two"),
+				sh('echo three > "link/a.txt"'),
+				w(path.join(link, "b.txt"), "one\n"),
 			]);
-			await h.session.prompt("write a.txt, then a.txt and b.txt through the link");
-
 			expect(h.prompts).toEqual([promptTitle(a), promptTitle(b)]);
-			expect(await readFile(a, "utf8")).toBe("three\n");
-			expect(await readFile(b, "utf8")).toBe("seed\n");
-			expect(h.errors).toEqual([]);
-		} finally {
-			await h.dispose();
-		}
+			expect([await readText(a), await readText(b), h.errors]).toEqual(["three\n", "seed\n", []]);
+		});
 	});
 
 	it("leaves /scratch allow <dir> as the way to allow a directory", async () => {
-		const a = path.join(outsideDir, "a.txt");
-		const b = path.join(outsideDir, "b.txt");
-		const h = await startUiSession(["Allow for this session"]);
-		try {
-			h.faux.setResponses([
-				fauxAssistantMessage([fauxToolCall("write", { path: a, content: "a\n" })]),
-				fauxAssistantMessage([fauxToolCall("write", { path: b, content: "denied\n" })]),
-				fauxAssistantMessage("done"),
-			]);
-			await h.session.prompt("write a.txt, then b.txt");
+		const [a, b] = [path.join(sb.outsideDir, "a.txt"), path.join(sb.outsideDir, "b.txt")];
+		await withUi(["Allow for this session"], async (h) => {
+			await h.runTurns([w(a, "a\n"), w(b, "denied\n")]);
 			expect(h.prompts).toEqual([promptTitle(a), promptTitle(b)]);
-			expect(await readFile(a, "utf8")).toBe("a\n");
-			expect(fs.existsSync(b)).toBe(false);
+			expect([await readText(a), fs.existsSync(b)]).toEqual(["a\n", false]);
 
-			await h.session.prompt(`/scratch allow ${outsideDir}`);
-			expect(h.notes.at(-1)).toBe(`Allowed external path: ${resolveCanonicalPath(outsideDir)}`);
-			expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([resolveCanonicalPath(outsideDir)]);
+			await h.session.prompt(`/scratch allow ${sb.outsideDir}`);
+			expect(h.notes.at(-1)).toBe(`Allowed external path: ${resolveCanonicalPath(sb.outsideDir)}`);
+			expect(await allowedPaths()).toEqual([resolveCanonicalPath(sb.outsideDir)]);
 
-			h.faux.setResponses([
-				fauxAssistantMessage([fauxToolCall("write", { path: b, content: "b\n" })]),
-				fauxAssistantMessage([fauxToolCall("bash", { command: `echo c > "${outsideDir}/c.txt"` })]),
-				fauxAssistantMessage("done"),
-			]);
-			await h.session.prompt("write b.txt and c.txt");
+			await h.runTurns([w(b, "b\n"), sh(`echo c > "${sb.outsideDir}/c.txt"`)]);
 			expect(h.prompts).toHaveLength(2);
-			expect(await readFile(b, "utf8")).toBe("b\n");
-			expect(await readFile(path.join(outsideDir, "c.txt"), "utf8")).toBe("c\n");
-			expect(h.errors).toEqual([]);
-		} finally {
-			await h.dispose();
-		}
+			expect([await readText(b), await readText(path.join(sb.outsideDir, "c.txt")), h.errors]).toEqual(["b\n", "c\n", []]);
+		});
 	});
 });
 
-type ToolCallHandler = (
-	event: { toolName: string; input: unknown },
-	ctx: ExtensionContext,
-) => Promise<ToolCallEventResult | undefined>;
-
-/** The extension's `tool_call` handler, for judging a call without running its tool. */
-function loadToolCallHandler(): ToolCallHandler {
-	let toolCall: ToolCallHandler | undefined;
-	scratchExtension({
-		on: (event: string, handler: ToolCallHandler) => {
-			if (event === "tool_call") toolCall = handler;
-		},
-		registerTool: () => {},
-		registerCommand: () => {},
-	} as unknown as ExtensionAPI);
-	return toolCall!;
-}
-
-function handlerContext(choices: string[], prompts: string[], sessionId = "approval-scope-handler"): ExtensionContext {
-	return {
-		cwd: projectCwd,
-		mode: "rpc",
-		hasUI: true,
-		ui: {
-			select: async (title: string) => {
-				prompts.push(title);
-				return choices.shift() ?? "Deny";
-			},
-		},
-		sessionManager: { getSessionId: () => sessionId, getEntries: () => [] },
-	} as unknown as ExtensionContext;
-}
-
-const LASTING_CHOICES = ["Allow for this session", "Allow for this project"] as const;
-
 describe("workspace write guard — lasting approvals store and match the exact path shown", () => {
-	let prevHome: string | undefined;
+	let restoreHome: () => void;
 	let homeDir: string;
-	let canonicalOutside: string;
-	let canonicalHome: string;
+	let out: string;
 
 	beforeEach(async () => {
-		prevHome = process.env.HOME;
-		const rawHome = path.join(sandboxRoot, "home", "user");
-		await mkdir(rawHome, { recursive: true });
-		homeDir = resolveCanonicalPath(rawHome);
-		process.env.HOME = homeDir;
-		canonicalOutside = resolveCanonicalPath(outsideDir);
-		canonicalHome = homeDir;
+		({ homeDir, restore: restoreHome } = await pinTempHome(path.join(sb.sandboxRoot, "home", "user")));
+		out = resolveCanonicalPath(sb.outsideDir);
 	});
+	afterEach(() => restoreHome());
 
-	afterEach(() => {
-		if (prevHome === undefined) {
-			delete process.env.HOME;
-		} else {
-			process.env.HOME = prevHome;
+	async function runLasting(spec: {
+		choice: (typeof LASTING)[number];
+		exact: string;
+		denied: string;
+		firstCalls: ToolCall[];
+		firstPrompts: string[];
+		firstErrors: boolean[];
+		firstContent: string;
+		laterCalls: ToolCall[];
+		laterContent?: string;
+	}) {
+		await withUi([spec.choice], async (h) => {
+			await h.runTurns(spec.firstCalls);
+			expect(h.prompts).toEqual(spec.firstPrompts);
+			expect([await readText(spec.exact), fs.existsSync(spec.denied), h.errors]).toEqual([spec.firstContent, false, []]);
+			expect(h.toolResults().map((r) => r.isError)).toEqual(spec.firstErrors);
+		});
+
+		if (spec.choice !== "Allow for this project") {
+			expect(await allowedPaths()).toEqual([]);
+			return;
 		}
+		expect(await readPolicyJson()).toEqual({ allowedPaths: [spec.exact] });
+		expect(await allowedPaths()).toEqual([spec.exact]);
+
+		clearScratchGlobals();
+		await withUi([], async (later) => {
+			await later.runTurns(spec.laterCalls);
+			expect(later.prompts).toEqual([`Allow write outside project (${spec.denied})?`]);
+			if (spec.laterContent !== undefined) expect(await readText(spec.exact)).toBe(spec.laterContent);
+			expect([fs.existsSync(spec.denied), later.errors]).toEqual([false, []]);
+		});
+	}
+
+	it.each(LASTING)('"%s" on write to <outside>/$HOME/a.txt allows that path and prompts for the expanded reading', async (choice) => {
+		const [raw, exact, expanded] = [
+			path.join(sb.outsideDir, "$HOME", "a.txt"),
+			path.join(out, "$HOME", "a.txt"),
+			path.join(out, homeDir, "a.txt"),
+		];
+		await runLasting({
+			choice,
+			exact,
+			denied: expanded,
+			firstCalls: [w(raw, "v1\n"), w(raw, "v2\n"), ed(raw, "v2", "v3"), sh(`touch '${raw}'`), w(expanded, "expanded\n")],
+			firstPrompts: [`Allow write outside project (${exact})?`, `Allow write outside project (${expanded})?`],
+			firstErrors: [false, false, false, false, true],
+			firstContent: "v3\n",
+			laterCalls: [ed(raw, "v3", "v4"), sh(`touch '${raw}'`), w(expanded, "expanded\n")],
+			laterContent: "v4\n",
+		});
 	});
 
-	it.each(LASTING_CHOICES)(
-		'"%s" on write to <outside>/$HOME/a.txt allows that path and prompts for the expanded reading',
-		async (choice) => {
-			const rawTarget = path.join(outsideDir, "$HOME", "a.txt");
-			const exact = path.join(canonicalOutside, "$HOME", "a.txt");
-			const expanded = path.join(canonicalOutside, canonicalHome, "a.txt");
-
-			const h = await startUiSession([choice]);
-			try {
-				h.faux.setResponses([
-					fauxAssistantMessage([fauxToolCall("write", { path: rawTarget, content: "v1\n" })]),
-					fauxAssistantMessage([fauxToolCall("write", { path: rawTarget, content: "v2\n" })]),
-					fauxAssistantMessage([
-						fauxToolCall("edit", { path: rawTarget, edits: [{ oldText: "v2", newText: "v3" }] }),
-					]),
-					fauxAssistantMessage([fauxToolCall("bash", { command: `touch '${rawTarget}'` })]),
-					fauxAssistantMessage([fauxToolCall("write", { path: expanded, content: "expanded\n" })]),
-					fauxAssistantMessage("done"),
-				]);
-				await h.session.prompt("write, edit, and touch <outside>/$HOME/a.txt, then try the expanded path");
-
-				expect(h.prompts).toEqual([
-					`Allow write outside project (${exact})?`,
-					`Allow write outside project (${expanded})?`,
-				]);
-				expect(await readFile(exact, "utf8")).toBe("v3\n");
-				expect(fs.existsSync(expanded)).toBe(false);
-				expect(h.toolResults().map((r) => r.isError)).toEqual([false, false, false, false, true]);
-				expect(h.errors).toEqual([]);
-			} finally {
-				await h.dispose();
-			}
-
-			if (choice === "Allow for this project") {
-				expect(JSON.parse(await readFile(policyFilePath(projectCwd), "utf8"))).toEqual({
-					allowedPaths: [exact],
-				});
-				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([exact]);
-
-				delete (globalThis as Record<symbol, unknown>)[SCRATCH_SHARED_KEY];
-				const later = await startUiSession();
-				try {
-					later.faux.setResponses([
-						fauxAssistantMessage([
-							fauxToolCall("edit", { path: rawTarget, edits: [{ oldText: "v3", newText: "v4" }] }),
-						]),
-						fauxAssistantMessage([fauxToolCall("bash", { command: `touch '${rawTarget}'` })]),
-						fauxAssistantMessage([fauxToolCall("write", { path: expanded, content: "expanded\n" })]),
-						fauxAssistantMessage("done"),
-					]);
-					await later.session.prompt("reuse project approval in a new session");
-
-					expect(later.prompts).toEqual([`Allow write outside project (${expanded})?`]);
-					expect(await readFile(exact, "utf8")).toBe("v4\n");
-					expect(fs.existsSync(expanded)).toBe(false);
-					expect(later.errors).toEqual([]);
-				} finally {
-					await later.dispose();
-				}
-			} else {
-				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([]);
-			}
-		},
-	);
-
-	it.each(LASTING_CHOICES)(
+	it.each(LASTING)(
 		'"%s" on write to /$HOME allows /$HOME only and still prompts for ~/zzz-probe.txt and absolute home paths',
 		async (choice) => {
 			const toolCall = loadToolCallHandler();
-			const choices = [choice];
 			const prompts: string[] = [];
-			const ctx = handlerContext(choices, prompts);
-			const tildeProbe = "~/zzz-probe.txt";
-			const resolvedTildeProbe = path.join(canonicalHome, "zzz-probe.txt");
-			const absHomeProbe = path.join(canonicalHome, ".ssh", "zzz-probe");
+			const ctx = makeHandlerCtx(sb.projectCwd, { hasUI: true, prompts, choice: [choice], sessionId: "approval-scope-handler" });
+			const [tildeProbe, resolvedTilde, absHomeProbe] = [
+				"~/zzz-probe.txt",
+				path.join(homeDir, "zzz-probe.txt"),
+				path.join(homeDir, ".ssh", "zzz-probe"),
+			];
+			const probePrompts = [`Allow write outside project (${resolvedTilde})?`, `Allow write outside project (${absHomeProbe})?`];
 
-			expect(await toolCall({ toolName: "write", input: { path: "/$HOME" } }, ctx)).toBeUndefined();
-			expect(await toolCall({ toolName: "write", input: { path: "/$HOME" } }, ctx)).toBeUndefined();
-			expect(await toolCall({ toolName: "edit", input: { path: "/$HOME" } }, ctx)).toBeUndefined();
-			expect(await toolCall({ toolName: "write", input: { path: tildeProbe } }, ctx)).toMatchObject({
-				block: true,
-			});
-			expect(await toolCall({ toolName: "write", input: { path: absHomeProbe } }, ctx)).toMatchObject({
-				block: true,
-			});
+			for (const t of ["write", "write", "edit"]) expect(await toolCall({ toolName: t, input: { path: "/$HOME" } }, ctx)).toBeUndefined();
+			for (const p of [tildeProbe, absHomeProbe])
+				expect(await toolCall({ toolName: "write", input: { path: p } }, ctx)).toMatchObject({ block: true });
+			expect(prompts).toEqual(["Allow write outside project (/$HOME)?", ...probePrompts]);
 
-			expect(prompts).toEqual([
-				"Allow write outside project (/$HOME)?",
-				`Allow write outside project (${resolvedTildeProbe})?`,
-				`Allow write outside project (${absHomeProbe})?`,
-			]);
-
-			if (choice === "Allow for this project") {
-				expect(JSON.parse(await readFile(policyFilePath(projectCwd), "utf8"))).toEqual({
-					allowedPaths: ["/$HOME"],
-				});
-				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual(["/$HOME"]);
-
-				delete (globalThis as Record<symbol, unknown>)[SCRATCH_SHARED_KEY];
-				const laterPrompts: string[] = [];
-				const laterCtx = handlerContext([], laterPrompts, "later-session");
-				expect(await toolCall({ toolName: "write", input: { path: "/$HOME" } }, laterCtx)).toBeUndefined();
-				expect(await toolCall({ toolName: "write", input: { path: tildeProbe } }, laterCtx)).toMatchObject({
-					block: true,
-				});
-				expect(await toolCall({ toolName: "write", input: { path: absHomeProbe } }, laterCtx)).toMatchObject({
-					block: true,
-				});
-				expect(laterPrompts).toEqual([
-					`Allow write outside project (${resolvedTildeProbe})?`,
-					`Allow write outside project (${absHomeProbe})?`,
-				]);
-			} else {
-				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([]);
+			if (choice !== "Allow for this project") {
+				expect(await allowedPaths()).toEqual([]);
+				return;
 			}
+			expect(await readPolicyJson()).toEqual({ allowedPaths: ["/$HOME"] });
+			expect(await allowedPaths()).toEqual(["/$HOME"]);
+
+			clearScratchGlobals();
+			const laterPrompts: string[] = [];
+			const laterCtx = makeHandlerCtx(sb.projectCwd, { hasUI: true, prompts: laterPrompts, choice: [], sessionId: "later-session" });
+			expect(await toolCall({ toolName: "write", input: { path: "/$HOME" } }, laterCtx)).toBeUndefined();
+			for (const p of [tildeProbe, absHomeProbe])
+				expect(await toolCall({ toolName: "write", input: { path: p } }, laterCtx)).toMatchObject({ block: true });
+			expect(laterPrompts).toEqual(probePrompts);
 		},
 	);
 
-	it.each(LASTING_CHOICES)(
+	it.each(LASTING)(
 		'"%s" on write to <outside>/a.txt with a trailing space allows that path and prompts for <outside>/a.txt',
 		async (choice) => {
-			const rawSpaced = `${path.join(outsideDir, "a.txt")} `;
-			const exactSpaced = `${path.join(canonicalOutside, "a.txt")} `;
-			const rawTrimmed = path.join(outsideDir, "a.txt");
-			const canonicalTrimmed = path.join(canonicalOutside, "a.txt");
-
-			const h = await startUiSession([choice]);
-			try {
-				h.faux.setResponses([
-					fauxAssistantMessage([fauxToolCall("write", { path: rawSpaced, content: "v1\n" })]),
-					fauxAssistantMessage([fauxToolCall("write", { path: rawSpaced, content: "v2\n" })]),
-					fauxAssistantMessage([fauxToolCall("write", { path: rawTrimmed, content: "trimmed\n" })]),
-					fauxAssistantMessage("done"),
-				]);
-				await h.session.prompt("write trailing-space file twice, then trimmed sibling");
-
-				expect(h.prompts).toEqual([
-					`Allow write outside project (${exactSpaced})?`,
-					`Allow write outside project (${canonicalTrimmed})?`,
-				]);
-				expect(await readFile(exactSpaced, "utf8")).toBe("v2\n");
-				expect(fs.existsSync(canonicalTrimmed)).toBe(false);
-				expect(h.toolResults().map((r) => r.isError)).toEqual([false, false, true]);
-				expect(h.errors).toEqual([]);
-			} finally {
-				await h.dispose();
-			}
-
-			if (choice === "Allow for this project") {
-				expect(JSON.parse(await readFile(policyFilePath(projectCwd), "utf8"))).toEqual({
-					allowedPaths: [exactSpaced],
-				});
-				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([exactSpaced]);
-
-				delete (globalThis as Record<symbol, unknown>)[SCRATCH_SHARED_KEY];
-				const later = await startUiSession();
-				try {
-					later.faux.setResponses([
-						fauxAssistantMessage([fauxToolCall("write", { path: rawSpaced, content: "v3\n" })]),
-						fauxAssistantMessage([fauxToolCall("write", { path: rawTrimmed, content: "trimmed\n" })]),
-						fauxAssistantMessage("done"),
-					]);
-					await later.session.prompt("reuse trailing-space project approval in a new session");
-
-					expect(later.prompts).toEqual([`Allow write outside project (${canonicalTrimmed})?`]);
-					expect(await readFile(exactSpaced, "utf8")).toBe("v3\n");
-					expect(fs.existsSync(canonicalTrimmed)).toBe(false);
-					expect(later.errors).toEqual([]);
-				} finally {
-					await later.dispose();
-				}
-			} else {
-				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([]);
-			}
+			const [rawSpaced, exactSpaced, rawTrimmed, canonicalTrimmed] = [
+				`${path.join(sb.outsideDir, "a.txt")} `,
+				`${path.join(out, "a.txt")} `,
+				path.join(sb.outsideDir, "a.txt"),
+				path.join(out, "a.txt"),
+			];
+			await runLasting({
+				choice,
+				exact: exactSpaced,
+				denied: canonicalTrimmed,
+				firstCalls: [w(rawSpaced, "v1\n"), w(rawSpaced, "v2\n"), w(rawTrimmed, "trimmed\n")],
+				firstPrompts: [`Allow write outside project (${exactSpaced})?`, `Allow write outside project (${canonicalTrimmed})?`],
+				firstErrors: [false, false, true],
+				firstContent: "v2\n",
+				laterCalls: [w(rawSpaced, "v3\n"), w(rawTrimmed, "trimmed\n")],
+				laterContent: "v3\n",
+			});
 		},
 	);
 
-	it.each(LASTING_CHOICES)(
-		'"%s" on bash target touch \'<outside>/$HOME/b.txt\' stores and matches that exact path',
-		async (choice) => {
-			const literalDir = path.join(outsideDir, "$HOME");
-			await mkdir(literalDir, { recursive: true });
-			const rawTarget = path.join(literalDir, "b.txt");
-			const exact = path.join(canonicalOutside, "$HOME", "b.txt");
-			const expanded = path.join(canonicalOutside, canonicalHome, "b.txt");
-
-			const h = await startUiSession([choice]);
-			try {
-				h.faux.setResponses([
-					fauxAssistantMessage([fauxToolCall("bash", { command: `touch '${rawTarget}'` })]),
-					fauxAssistantMessage([fauxToolCall("bash", { command: `touch '${rawTarget}'` })]),
-					fauxAssistantMessage([fauxToolCall("write", { path: rawTarget, content: "v1\n" })]),
-					fauxAssistantMessage([
-						fauxToolCall("edit", { path: rawTarget, edits: [{ oldText: "v1", newText: "v2" }] }),
-					]),
-					fauxAssistantMessage([fauxToolCall("bash", { command: `touch "${rawTarget}"` })]),
-					fauxAssistantMessage([fauxToolCall("write", { path: expanded, content: "expanded\n" })]),
-					fauxAssistantMessage("done"),
-				]);
-				await h.session.prompt("approve bash touch on literal $HOME path, then reuse and test expanded path");
-
-				expect(h.prompts).toEqual([
-					`Allow write outside project (${exact})?`,
-					`Allow write outside project (${expanded})?`,
-					`Allow write outside project (${expanded})?`,
-				]);
-				expect(await readFile(exact, "utf8")).toBe("v2\n");
-				expect(fs.existsSync(expanded)).toBe(false);
-				expect(h.toolResults().map((r) => r.isError)).toEqual([false, false, false, false, true, true]);
-				expect(h.errors).toEqual([]);
-			} finally {
-				await h.dispose();
-			}
-
-			if (choice === "Allow for this project") {
-				expect(JSON.parse(await readFile(policyFilePath(projectCwd), "utf8"))).toEqual({
-					allowedPaths: [exact],
-				});
-				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([exact]);
-
-				delete (globalThis as Record<symbol, unknown>)[SCRATCH_SHARED_KEY];
-				const later = await startUiSession();
-				try {
-					later.faux.setResponses([
-						fauxAssistantMessage([fauxToolCall("bash", { command: `touch '${rawTarget}'` })]),
-						fauxAssistantMessage([fauxToolCall("write", { path: expanded, content: "expanded\n" })]),
-						fauxAssistantMessage("done"),
-					]);
-					await later.session.prompt("reuse bash project approval in a new session");
-
-					expect(later.prompts).toEqual([`Allow write outside project (${expanded})?`]);
-					expect(fs.existsSync(expanded)).toBe(false);
-					expect(later.errors).toEqual([]);
-				} finally {
-					await later.dispose();
-				}
-			} else {
-				expect((await readProjectPolicy(projectCwd)).allowedPaths).toEqual([]);
-			}
-		},
-	);
+	it.each(LASTING)("\"%s\" on bash target touch '<outside>/$HOME/b.txt' stores and matches that exact path", async (choice) => {
+		const literalDir = path.join(sb.outsideDir, "$HOME");
+		await mkdir(literalDir, { recursive: true });
+		const [raw, exact, expanded] = [path.join(literalDir, "b.txt"), path.join(out, "$HOME", "b.txt"), path.join(out, homeDir, "b.txt")];
+		await runLasting({
+			choice,
+			exact,
+			denied: expanded,
+			firstCalls: [
+				sh(`touch '${raw}'`),
+				sh(`touch '${raw}'`),
+				w(raw, "v1\n"),
+				ed(raw, "v1", "v2"),
+				sh(`touch "${raw}"`),
+				w(expanded, "expanded\n"),
+			],
+			firstPrompts: [
+				`Allow write outside project (${exact})?`,
+				`Allow write outside project (${expanded})?`,
+				`Allow write outside project (${expanded})?`,
+			],
+			firstErrors: [false, false, false, false, true, true],
+			firstContent: "v2\n",
+			laterCalls: [sh(`touch '${raw}'`), w(expanded, "expanded\n")],
+		});
+	});
 
 	it("expands ~/x and $HOME/y once in /scratch allow and /scratch deny without expanding stored session entries", async () => {
-		const rawSpaced = `${path.join(outsideDir, "keep")} `;
-		const exactSpaced = `${path.join(canonicalOutside, "keep")} `;
-		const h = await startUiSession(["Allow for this session"]);
-		try {
+		const [rawSpaced, exactSpaced] = [`${path.join(sb.outsideDir, "keep")} `, `${path.join(out, "keep")} `];
+		const [hx, hy] = [path.join(homeDir, "x"), path.join(homeDir, "y")];
+		await withUi(["Allow for this session"], async (h) => {
 			await h.session.prompt("/scratch allow ~/x");
-			expect(h.notes.at(-1)).toBe(`Allowed external path: ${path.join(canonicalHome, "x")}`);
+			expect(h.notes.at(-1)).toBe(`Allowed external path: ${hx}`);
 			await h.session.prompt("/scratch allow $HOME/y");
-			expect(h.notes.at(-1)).toBe(`Allowed external path: ${path.join(canonicalHome, "y")}`);
-			expect(JSON.parse(await readFile(policyFilePath(projectCwd), "utf8"))).toEqual({
-				allowedPaths: [path.join(canonicalHome, "x"), path.join(canonicalHome, "y")],
-			});
+			expect(h.notes.at(-1)).toBe(`Allowed external path: ${hy}`);
+			expect(await readPolicyJson()).toEqual({ allowedPaths: [hx, hy] });
 
-			// Approve `<outside>/keep ` for the session, and verify ~/x and $HOME/y allow files under them.
-			h.faux.setResponses([
-				fauxAssistantMessage([
-					fauxToolCall("write", { path: "~/x/f.txt", content: "x\n" }),
-					fauxToolCall("write", { path: path.join(homeDir, "y", "f.txt"), content: "y\n" }),
-					fauxToolCall("write", { path: rawSpaced, content: "v1\n" }),
-				]),
-				fauxAssistantMessage("done"),
-			]);
-			await h.session.prompt("write under ~/x, $HOME/y, and trailing-space session path");
+			await h.runTurns([[w("~/x/f.txt", "x\n"), w(path.join(hy, "f.txt"), "y\n"), w(rawSpaced, "v1\n")]]);
 			expect(h.prompts).toEqual([`Allow write outside project (${exactSpaced})?`]);
 
-			// `/scratch deny ~/x` removes `<home>/x`; `/scratch deny <outside>/keep` does not strip the space off `<outside>/keep `.
 			await h.session.prompt("/scratch deny ~/x");
-			expect(h.notes.at(-1)).toBe(`Denied external path: ${path.join(canonicalHome, "x")}`);
-			expect(JSON.parse(await readFile(policyFilePath(projectCwd), "utf8"))).toEqual({
-				allowedPaths: [path.join(canonicalHome, "y")],
-			});
-			await h.session.prompt(`/scratch deny ${path.join(outsideDir, "keep")}`);
+			expect(h.notes.at(-1)).toBe(`Denied external path: ${hx}`);
+			expect(await readPolicyJson()).toEqual({ allowedPaths: [hy] });
+			await h.session.prompt(`/scratch deny ${path.join(sb.outsideDir, "keep")}`);
 
-			h.faux.setResponses([
-				fauxAssistantMessage([
-					fauxToolCall("write", { path: "~/x/f2.txt", content: "blocked\n" }),
-					fauxToolCall("write", { path: path.join(homeDir, "y", "f2.txt"), content: "y2\n" }),
-					fauxToolCall("write", { path: rawSpaced, content: "v2\n" }),
-				]),
-				fauxAssistantMessage("done"),
-			]);
-			await h.session.prompt("verify ~/x denied, $HOME/y kept, and trailing-space session entry kept");
-
+			await h.runTurns([[w("~/x/f2.txt", "blocked\n"), w(path.join(hy, "f2.txt"), "y2\n"), w(rawSpaced, "v2\n")]]);
 			expect(h.prompts).toEqual([
 				`Allow write outside project (${exactSpaced})?`,
-				`Allow write outside project (${path.join(canonicalHome, "x", "f2.txt")})?`,
+				`Allow write outside project (${path.join(hx, "f2.txt")})?`,
 			]);
-			expect(fs.existsSync(path.join(canonicalHome, "x", "f2.txt"))).toBe(false);
-			expect(await readFile(path.join(canonicalHome, "y", "f2.txt"), "utf8")).toBe("y2\n");
-			expect(await readFile(exactSpaced, "utf8")).toBe("v2\n");
-			expect(h.errors).toEqual([]);
-		} finally {
-			await h.dispose();
-		}
+			expect(fs.existsSync(path.join(hx, "f2.txt"))).toBe(false);
+			expect([await readText(path.join(hy, "f2.txt")), await readText(exactSpaced), h.errors]).toEqual(["y2\n", "v2\n", []]);
+		});
 	});
 
 	it("does not expand a hand-written ~/x or $HOME/y entry in policy.json", async () => {
-		await mkdir(path.dirname(policyFilePath(projectCwd)), { recursive: true });
-		await writeFile(
-			policyFilePath(projectCwd),
-			`${JSON.stringify({ allowedPaths: ["~/x", "$HOME/y"] }, null, 2)}\n`,
-			"utf8",
-		);
-
-		const h = await startUiSession();
-		try {
-			const xFile = path.join(homeDir, "x", "f.txt");
-			const yFile = path.join(homeDir, "y", "f.txt");
-			h.faux.setResponses([
-				fauxAssistantMessage([
-					fauxToolCall("write", { path: xFile, content: "x\n" }),
-					fauxToolCall("write", { path: yFile, content: "y\n" }),
-				]),
-				fauxAssistantMessage("done"),
-			]);
-			await h.session.prompt("try writing under <home>/x and <home>/y");
-
-			expect(h.prompts).toEqual([
-				`Allow write outside project (${path.join(canonicalHome, "x", "f.txt")})?`,
-				`Allow write outside project (${path.join(canonicalHome, "y", "f.txt")})?`,
-			]);
-			expect(fs.existsSync(xFile)).toBe(false);
-			expect(fs.existsSync(yFile)).toBe(false);
+		await mkdir(path.dirname(policyFilePath(sb.projectCwd)), { recursive: true });
+		await writeFile(policyFilePath(sb.projectCwd), `${JSON.stringify({ allowedPaths: ["~/x", "$HOME/y"] }, null, 2)}\n`, "utf8");
+		await withUi([], async (h) => {
+			const [xFile, yFile] = [path.join(homeDir, "x", "f.txt"), path.join(homeDir, "y", "f.txt")];
+			await h.runTurns([[w(xFile, "x\n"), w(yFile, "y\n")]]);
+			expect(h.prompts).toEqual([`Allow write outside project (${xFile})?`, `Allow write outside project (${yFile})?`]);
+			expect([fs.existsSync(xFile), fs.existsSync(yFile), h.errors]).toEqual([false, false, []]);
 			expect(h.toolResults().map((r) => r.isError)).toEqual([true, true]);
-			expect(h.errors).toEqual([]);
-		} finally {
-			await h.dispose();
-		}
+		});
 	});
 
 	it("reads sessionAllowed and projectAllowed entries literally with or without literal", async () => {
-		const link = path.join(projectCwd, "outside-link");
-		await symlink(outsideDir, link);
-		const literalHomeEntry = path.join(canonicalOutside, "$HOME", "a.txt");
-		const expandedHomeTarget = path.join(canonicalOutside, canonicalHome, "a.txt");
-		const spacedEntry = `${path.join(canonicalOutside, "spaced.txt")} `;
-		const trimmedTarget = path.join(canonicalOutside, "spaced.txt");
-
-		for (const literal of [false, true]) {
-			for (const listName of ["sessionAllowed", "projectAllowed"] as const) {
-				expect(
-					evaluatePathAccess({
-						targetPath: literalHomeEntry,
-						cwd: projectCwd,
-						literal: true,
-						[listName]: [literalHomeEntry],
-					}).allowed,
-					`${listName} exact $HOME (literal=${literal})`,
-				).toBe(true);
-				expect(
-					evaluatePathAccess({
-						targetPath: expandedHomeTarget,
-						cwd: projectCwd,
-						literal,
-						[listName]: [literalHomeEntry],
-					}).allowed,
-					`${listName} expanded $HOME (literal=${literal})`,
-				).toBe(false);
-				expect(
-					evaluatePathAccess({
-						targetPath: trimmedTarget,
-						cwd: projectCwd,
-						literal,
-						[listName]: [spacedEntry],
-					}).allowed,
-					`${listName} trimmed vs trailing space (literal=${literal})`,
-				).toBe(false);
-				// Relative and symlinked entries still resolve against cwd and follow symlinks without ~/$HOME expansion.
-				expect(
-					evaluatePathAccess({
-						targetPath: path.join(canonicalOutside, "rel-ok.txt"),
-						cwd: projectCwd,
-						literal,
-						[listName]: ["outside-link/rel-ok.txt"],
-					}).allowed,
-					`${listName} relative symlinked entry (literal=${literal})`,
-				).toBe(true);
-				expect(
-					evaluatePathAccess({
-						targetPath: path.join(canonicalHome, "x", "f.txt"),
-						cwd: projectCwd,
-						literal,
-						[listName]: ["~/x"],
-					}).allowed,
-					`${listName} ~/x entry (literal=${literal})`,
-				).toBe(false);
-			}
-		}
+		await symlink(sb.outsideDir, path.join(sb.projectCwd, "outside-link"));
+		const matrix: [string, string, string, boolean | undefined, boolean][] = [
+			["exact $HOME", path.join(out, "$HOME", "a.txt"), path.join(out, "$HOME", "a.txt"), true, true],
+			["expanded $HOME", path.join(out, homeDir, "a.txt"), path.join(out, "$HOME", "a.txt"), undefined, false],
+			["trimmed vs trailing space", path.join(out, "spaced.txt"), `${path.join(out, "spaced.txt")} `, undefined, false],
+			["relative symlinked entry", path.join(out, "rel-ok.txt"), "outside-link/rel-ok.txt", undefined, true],
+			["~/x entry", path.join(homeDir, "x", "f.txt"), "~/x", undefined, false],
+		];
+		for (const literal of [false, true])
+			for (const listName of ["sessionAllowed", "projectAllowed"] as const)
+				for (const [label, targetPath, entry, forceLiteral, expected] of matrix)
+					expect(
+						evaluatePathAccess({ targetPath, cwd: sb.projectCwd, literal: forceLiteral ?? literal, [listName]: [entry] }).allowed,
+						`${listName} ${label} (literal=${literal})`,
+					).toBe(expected);
 	});
 });

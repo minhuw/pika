@@ -1,90 +1,68 @@
 import type { Model, Provider, StreamOptions } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import { isRecord } from "./http-stream.ts";
 
 export type MagpieApi = "openai-completions" | "openai-responses" | "anthropic-messages";
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function defaultToolStrict(tools: unknown): { tools: unknown; changed: boolean } {
-	if (!Array.isArray(tools)) return { tools, changed: false };
+function mapChanged(list: unknown, fn: (item: unknown) => unknown): unknown {
+	if (!Array.isArray(list)) return list;
 	let changed = false;
-	const next = tools.map(tool => {
-		if (!isRecord(tool)) return tool;
-		if (tool.type === "function" && tool.strict === undefined) {
-			changed = true;
-			return { ...tool, strict: false };
-		}
-		if (tool.type === "namespace") {
-			const nested = defaultToolStrict(tool.tools);
-			if (nested.changed) {
-				changed = true;
-				return { ...tool, tools: nested.tools };
-			}
-		}
-		return tool;
+	const next = list.map((x) => {
+		const y = fn(x);
+		if (y !== x) changed = true;
+		return y;
 	});
-	return changed ? { tools: next, changed: true } : { tools, changed: false };
+	return changed ? next : list;
 }
 
-/**
- * Pi omits `strict` on Responses function tools when strict schema rewriting is off, while ChatGPT/Codex
- * Responses backends hold tools without `strict` to strict-mode constrained decoding. Explicit `strict: false`
- * keeps optional arguments optional without rewriting schemas; Magpie strips `strict` if a vendor rejects it.
- */
+function defaultToolStrict(tools: unknown): unknown {
+	return mapChanged(tools, (t) => {
+		if (!isRecord(t)) return t;
+		if (t.type === "function" && t.strict === undefined) return { ...t, strict: false };
+		if (t.type === "namespace") {
+			const next = defaultToolStrict(t.tools);
+			if (next !== t.tools) return { ...t, tools: next };
+		}
+		return t;
+	});
+}
+
+/** Explicit `strict: false` keeps omitted Responses function-tool arguments optional without rewriting schemas. */
 export function withResponsesToolStrict(payload: unknown): unknown {
 	if (!isRecord(payload)) return payload;
-	const top = defaultToolStrict(payload.tools);
-	let input = payload.input;
-	let inputChanged = false;
-	if (Array.isArray(input)) {
-		const mapped = input.map(item => {
-			if (!isRecord(item) || item.type !== "additional_tools") return item;
-			const nested = defaultToolStrict(item.tools);
-			if (!nested.changed) return item;
-			inputChanged = true;
-			return { ...item, tools: nested.tools };
-		});
-		if (inputChanged) input = mapped;
-	}
-	if (!top.changed && !inputChanged) return payload;
-	return {
-		...payload,
-		...(top.changed ? { tools: top.tools } : {}),
-		...(inputChanged ? { input } : {}),
-	};
+	const tools = defaultToolStrict(payload.tools);
+	const input = mapChanged(payload.input, (item) => {
+		if (!isRecord(item) || item.type !== "additional_tools") return item;
+		const next = defaultToolStrict(item.tools);
+		return next !== item.tools ? { ...item, tools: next } : item;
+	});
+	if (tools === payload.tools && input === payload.input) return payload;
+	return { ...payload, ...(tools !== payload.tools ? { tools } : {}), ...(input !== payload.input ? { input } : {}) };
 }
 
 function wrapResponsesOptions<T extends StreamOptions | undefined>(options: T): NonNullable<T> {
 	const onPayload = options?.onPayload;
-	return {
-		...options,
-		onPayload: async (payload: unknown, model: Model<any>) => {
-			const normalized = withResponsesToolStrict(payload);
-			const next = await onPayload?.(normalized, model);
-			return next === undefined ? normalized : next;
-		},
-	} as NonNullable<T>;
+	const wrapped = async (payload: unknown, model: Model<any>) => {
+		const norm = withResponsesToolStrict(payload);
+		return (await onPayload?.(norm, model)) ?? norm;
+	};
+	return { ...options, onPayload: wrapped } as NonNullable<T>;
 }
 
 export function createMagpieStreams(): Record<MagpieApi, Pick<Provider, "stream" | "streamSimple">> {
-	// Pi's bundled extension loader exposes providers/all, but not api/*.
-	// These providers dispatch directly to the native API implementations without
-	// applying their authentication or endpoint defaults to the supplied model.
 	const providers = builtinProviders();
-	const provider = (id: string) => {
-		const result = providers.find(provider => provider.id === id);
-		if (!result) throw new Error(`Magpie requires Pi's built-in ${id} provider.`);
-		return result;
+	const get = (id: string) => {
+		const p = providers.find((x) => x.id === id);
+		if (!p) throw new Error(`Magpie requires Pi's built-in ${id} provider.`);
+		return p;
 	};
-	const responses = provider("openai");
+	const responses = get("openai");
 	return {
-		"openai-completions": provider("groq"),
+		"openai-completions": get("groq"),
 		"openai-responses": {
-			stream: (model, context, options) => responses.stream(model, context, wrapResponsesOptions(options)),
-			streamSimple: (model, context, options) => responses.streamSimple(model, context, wrapResponsesOptions(options)),
+			stream: (m, c, o) => responses.stream(m, c, wrapResponsesOptions(o)),
+			streamSimple: (m, c, o) => responses.streamSimple(m, c, wrapResponsesOptions(o)),
 		},
-		"anthropic-messages": provider("anthropic"),
+		"anthropic-messages": get("anthropic"),
 	};
 }

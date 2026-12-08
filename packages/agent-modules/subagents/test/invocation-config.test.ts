@@ -2,311 +2,198 @@ import { describe, expect, it } from "vitest";
 import { normalizeAgentToolParams, resolveAgentInvocationConfig, resolveJoinMode } from "../src/invocation-config.js";
 import type { AgentConfig } from "../src/types.js";
 
-function makeConfig(overrides: Partial<AgentConfig> = {}): AgentConfig {
-  return {
-    name: "recon",
-    description: "recon",
-    builtinToolNames: ["read"],
-    extensions: false,
-    skills: false,
-    systemPrompt: "Test agent",
-    promptMode: "replace",
-    inheritContext: false,
-    runInBackground: false,
-    isolated: false,
-    ...overrides,
-  };
-}
+const makeConfig = (o: Partial<AgentConfig> = {}): AgentConfig => ({
+	name: "recon",
+	description: "recon",
+	builtinToolNames: ["read"],
+	extensions: false,
+	skills: false,
+	systemPrompt: "Test agent",
+	promptMode: "replace",
+	inheritContext: false,
+	runInBackground: false,
+	isolated: false,
+	...o,
+});
 
 describe("resolveAgentInvocationConfig", () => {
-  it("prefers agent config over tool-call params for locked fields", () => {
-    const resolved = resolveAgentInvocationConfig(
-      makeConfig({
-        model: "provider/config-model",
-        thinking: "high",
-        maxTurns: 42,
-        inheritContext: false,
-        runInBackground: false,
-        isolated: false,
-        isolation: "worktree",
-      }),
-      {
-        model: "provider/param-model",
-        thinking: "minimal",
-        max_turns: 1,
-        inherit_context: true,
-        run_in_background: true,
-        isolated: true,
-        isolation: "worktree",
-      },
-    );
+	it("prefers locked agent config fields over params, and uses params when config is undefined", () => {
+		const cfg = makeConfig({
+			model: "provider/config-model",
+			thinking: "high",
+			maxTurns: 42,
+			inheritContext: false,
+			runInBackground: false,
+			isolated: false,
+			isolation: "worktree",
+		});
+		const params = {
+			model: "provider/param-model",
+			thinking: "minimal" as const,
+			max_turns: 1,
+			inherit_context: true,
+			run_in_background: true,
+			isolated: true,
+			isolation: "worktree" as const,
+		};
+		expect(resolveAgentInvocationConfig(cfg, params)).toMatchObject({
+			modelInput: "provider/config-model",
+			modelFromParams: false,
+			thinking: "high",
+			maxTurns: 42,
+			inheritContext: false,
+			runInBackground: false,
+			isolated: false,
+			isolation: "worktree",
+		});
+		expect(resolveAgentInvocationConfig(undefined, { ...params, max_turns: 3 })).toMatchObject({
+			modelInput: "provider/param-model",
+			modelFromParams: true,
+			thinking: "minimal",
+			maxTurns: 3,
+			inheritContext: true,
+			runInBackground: true,
+			isolated: true,
+			isolation: "worktree",
+		});
+	});
 
-    expect(resolved.modelInput).toBe("provider/config-model");
-    expect(resolved.modelFromParams).toBe(false);
-    expect(resolved.thinking).toBe("high");
-    expect(resolved.maxTurns).toBe(42);
-    expect(resolved.inheritContext).toBe(false);
-    expect(resolved.runInBackground).toBe(false);
-    expect(resolved.isolated).toBe(false);
-    expect(resolved.isolation).toBe("worktree");
-  });
+	it.each([
+		[{ inherit_context: true, run_in_background: true, isolated: true }, true],
+		[{}, false],
+	])("resolves unset config booleans from params=%j -> %s", (params, expected) => {
+		const r = resolveAgentInvocationConfig(
+			makeConfig({ inheritContext: undefined, runInBackground: undefined, isolated: undefined }),
+			params,
+		);
+		expect([r.inheritContext, r.runInBackground, r.isolated]).toEqual([expected, expected, expected]);
+	});
 
-  it("uses tool-call params when no agent config is available", () => {
-    const resolved = resolveAgentInvocationConfig(undefined, {
-      model: "provider/param-model",
-      thinking: "minimal",
-      max_turns: 3,
-      inherit_context: true,
-      run_in_background: true,
-      isolated: true,
-      isolation: "worktree",
-    });
-
-    expect(resolved.modelInput).toBe("provider/param-model");
-    expect(resolved.modelFromParams).toBe(true);
-    expect(resolved.thinking).toBe("minimal");
-    expect(resolved.maxTurns).toBe(3);
-    expect(resolved.inheritContext).toBe(true);
-    expect(resolved.runInBackground).toBe(true);
-    expect(resolved.isolated).toBe(true);
-    expect(resolved.isolation).toBe("worktree");
-  });
-
-  it("lets parent fill in booleans when config leaves them undefined", () => {
-    const resolved = resolveAgentInvocationConfig(
-      makeConfig({
-        inheritContext: undefined,
-        runInBackground: undefined,
-        isolated: undefined,
-      }),
-      {
-        inherit_context: true,
-        run_in_background: true,
-        isolated: true,
-      },
-    );
-
-    expect(resolved.inheritContext).toBe(true);
-    expect(resolved.runInBackground).toBe(true);
-    expect(resolved.isolated).toBe(true);
-  });
-
-  it("defaults booleans to false when neither config nor params set them", () => {
-    const resolved = resolveAgentInvocationConfig(
-      makeConfig({
-        inheritContext: undefined,
-        runInBackground: undefined,
-        isolated: undefined,
-      }),
-      {},
-    );
-
-    expect(resolved.inheritContext).toBe(false);
-    expect(resolved.runInBackground).toBe(false);
-    expect(resolved.isolated).toBe(false);
-  });
-
-  // "off" exists so a model that cannot bring itself to omit an optional field
-  // has a legal way to say no (#231). It is an input spelling only — the
-  // resolver collapses it to undefined so no consumer downstream grows a branch.
-  it('collapses a param isolation of "off" to undefined', () => {
-    const resolved = resolveAgentInvocationConfig(makeConfig({ isolation: undefined }), { isolation: "off" });
-    expect(resolved.isolation).toBeUndefined();
-  });
-
-  // Agent config outranks tool-call params, so "off" in frontmatter is the only
-  // way to veto a caller's worktree — before #231 no value could do this.
-  it('lets a config isolation of "off" veto a param "worktree"', () => {
-    const resolved = resolveAgentInvocationConfig(makeConfig({ isolation: "off" }), { isolation: "worktree" });
-    expect(resolved.isolation).toBeUndefined();
-  });
-
-  it('still honours a param "worktree" when the config leaves isolation unset', () => {
-    const resolved = resolveAgentInvocationConfig(makeConfig({ isolation: undefined }), { isolation: "worktree" });
-    expect(resolved.isolation).toBe("worktree");
-  });
-
-  it("drops worktree isolation when the project disallows it", () => {
-    const resolved = resolveAgentInvocationConfig(makeConfig({ isolation: "worktree" }), { isolation: "worktree" }, { worktreeAllowed: false });
-    expect(resolved.isolation).toBeUndefined();
-  });
-
-  it("keeps worktree isolation when the project allows it", () => {
-    const resolved = resolveAgentInvocationConfig(makeConfig({ isolation: "worktree" }), {}, { worktreeAllowed: true });
-    expect(resolved.isolation).toBe("worktree");
-  });
+	it.each([
+		[undefined, "off", undefined, undefined],
+		["off", "worktree", undefined, undefined],
+		[undefined, "worktree", undefined, "worktree"],
+		["worktree", "worktree", { worktreeAllowed: false }, undefined],
+		["worktree", undefined, { worktreeAllowed: true }, "worktree"],
+	] as const)("resolves isolation config=%s param=%s opts=%j -> %s", (cfgIso, paramIso, opts, expected) => {
+		const r = resolveAgentInvocationConfig(makeConfig({ isolation: cfgIso }), paramIso ? { isolation: paramIso } : {}, opts);
+		expect(r.isolation).toBe(expected);
+	});
 });
 
 describe("resolveJoinMode", () => {
-  it("returns the global default for background agents", () => {
-    expect(resolveJoinMode("smart", true)).toBe("smart");
-    expect(resolveJoinMode("async", true)).toBe("async");
-  });
-
-  it("ignores join mode for foreground agents", () => {
-    expect(resolveJoinMode("smart", false)).toBeUndefined();
-    expect(resolveJoinMode("group", false)).toBeUndefined();
-  });
+	it.each([
+		["smart", true, "smart"],
+		["async", true, "async"],
+		["smart", false, undefined],
+		["group", false, undefined],
+	] as const)("resolveJoinMode(%s, %s) -> %s", (mode, bg, expected) => expect(resolveJoinMode(mode, bg)).toBe(expected));
 });
 
 describe("resolveAgentInvocationConfig — overridden params (#182)", () => {
-  it("records the caller's values when the agent file outranks them", () => {
-    const resolved = resolveAgentInvocationConfig(
-      makeConfig({ model: "provider/config-model", thinking: "low" }),
-      { model: "provider/param-model", thinking: "max" },
-    );
+	it.each([
+		[
+			{ model: "provider/config-model", thinking: "low" as const },
+			{ model: "provider/param-model", thinking: "max" as const },
+			{ thinking: "max", model: "provider/param-model" },
+		],
+		[{ model: "provider/same", thinking: "high" as const }, { model: "provider/same", thinking: "high" as const }, undefined],
+		[{ model: "provider/config-model", thinking: "low" as const }, {}, undefined],
+		[{}, { model: "provider/param-model", thinking: "max" as const }, undefined],
+		[{ thinking: "low" as const }, { model: "provider/param-model", thinking: "max" as const }, { thinking: "max", model: undefined }],
+	])("records overridden=%j for config=%j params=%j", (cfgOverrides, params, expected) => {
+		expect(resolveAgentInvocationConfig(makeConfig(cfgOverrides), params).overridden).toEqual(expected);
+	});
 
-    expect(resolved.overridden).toEqual({ thinking: "max", model: "provider/param-model" });
-  });
-
-  it("records nothing when the caller got what they asked for", () => {
-    const resolved = resolveAgentInvocationConfig(
-      makeConfig({ model: "provider/same", thinking: "high" }),
-      { model: "provider/same", thinking: "high" },
-    );
-
-    expect(resolved.overridden).toBeUndefined();
-  });
-
-  it("records nothing when only one side named a value", () => {
-    // Config-only is the agent's own default, not an override; param-only won
-    // outright. Neither is a request that went unhonored.
-    expect(resolveAgentInvocationConfig(
-      makeConfig({ model: "provider/config-model", thinking: "low" }),
-      {},
-    ).overridden).toBeUndefined();
-
-    expect(resolveAgentInvocationConfig(
-      makeConfig(),
-      { model: "provider/param-model", thinking: "max" },
-    ).overridden).toBeUndefined();
-  });
-
-  it("records each field independently", () => {
-    const resolved = resolveAgentInvocationConfig(
-      makeConfig({ thinking: "low" }),
-      { model: "provider/param-model", thinking: "max" },
-    );
-
-    expect(resolved.overridden).toEqual({ thinking: "max", model: undefined });
-  });
-
-  it("treats blank optional strings and max_turns: 0 as omitted without recording overrides", () => {
-    const withConfig = resolveAgentInvocationConfig(
-      makeConfig({
-        model: "provider/config-model",
-        thinking: "high",
-        serviceTier: "fast",
-        maxTurns: 10,
-        isolation: "worktree",
-      }),
-      {
-        model: "  ",
-        thinking: " ",
-        service_tier: "",
-        max_turns: 0,
-        isolation: "   ",
-      },
-    );
-
-    expect(withConfig.modelInput).toBe("provider/config-model");
-    expect(withConfig.modelFromParams).toBe(false);
-    expect(withConfig.thinking).toBe("high");
-    expect(withConfig.serviceTier).toBe("fast");
-    expect(withConfig.serviceTierFromParams).toBe(false);
-    expect(withConfig.maxTurns).toBe(10);
-    expect(withConfig.isolation).toBe("worktree");
-    expect(withConfig.overridden).toBeUndefined();
-
-    const withoutConfig = resolveAgentInvocationConfig(undefined, {
-      model: "",
-      thinking: "   ",
-      service_tier: "  ",
-      max_turns: 0,
-      isolation: "",
-    });
-
-    expect(withoutConfig.modelInput).toBeUndefined();
-    expect(withoutConfig.modelFromParams).toBe(false);
-    expect(withoutConfig.thinking).toBeUndefined();
-    expect(withoutConfig.serviceTier).toBeUndefined();
-    expect(withoutConfig.serviceTierFromParams).toBe(false);
-    expect(withoutConfig.maxTurns).toBeUndefined();
-    expect(withoutConfig.isolation).toBeUndefined();
-    expect(withoutConfig.overridden).toBeUndefined();
-  });
+	it("treats blank optional strings and max_turns: 0 as omitted without recording overrides", () => {
+		const cfg = makeConfig({ model: "provider/config-model", thinking: "high", serviceTier: "fast", maxTurns: 10, isolation: "worktree" });
+		expect(
+			resolveAgentInvocationConfig(cfg, { model: "  ", thinking: " ", service_tier: "", max_turns: 0, isolation: "   " }),
+		).toMatchObject({
+			modelInput: "provider/config-model",
+			modelFromParams: false,
+			thinking: "high",
+			serviceTier: "fast",
+			serviceTierFromParams: false,
+			maxTurns: 10,
+			isolation: "worktree",
+			overridden: undefined,
+		});
+		expect(
+			resolveAgentInvocationConfig(undefined, { model: "", thinking: "   ", service_tier: "  ", max_turns: 0, isolation: "" }),
+		).toMatchObject({
+			modelInput: undefined,
+			modelFromParams: false,
+			thinking: undefined,
+			serviceTier: undefined,
+			serviceTierFromParams: false,
+			maxTurns: undefined,
+			isolation: undefined,
+			overridden: undefined,
+		});
+	});
 });
 
 describe("normalizeAgentToolParams", () => {
-  const base = { prompt: "do work", description: "do work", subagent_type: "worker" };
+	const base = { prompt: "do work", description: "do work", subagent_type: "worker" };
+	const emptyOpt = {
+		name: undefined,
+		resume: undefined,
+		thinking: undefined,
+		service_tier: undefined,
+		schedule: undefined,
+		isolation: undefined,
+		max_turns: undefined,
+		run_in_background: undefined,
+		isolated: undefined,
+		inherit_context: undefined,
+	};
 
-  it("collapses blank optional strings and max_turns: 0 to undefined", () => {
-    const result = normalizeAgentToolParams({
-      ...base,
-      name: "  ",
-      resume: "",
-      thinking: " ",
-      service_tier: "  ",
-      schedule: "\t\n",
-      isolation: "",
-      max_turns: 0,
-    });
+	it("collapses blanks/max_turns:0 and trims valid optional strings + positive max_turns", () => {
+		expect(
+			normalizeAgentToolParams({
+				...base,
+				name: "  ",
+				resume: "",
+				thinking: " ",
+				service_tier: "  ",
+				schedule: "\t\n",
+				isolation: "",
+				max_turns: 0,
+			}),
+		).toEqual({ ok: true, params: { ...base, ...emptyOpt } });
 
-    expect(result).toEqual({
-      ok: true,
-      params: {
-        ...base,
-        name: undefined,
-        resume: undefined,
-        thinking: undefined,
-        service_tier: undefined,
-        schedule: undefined,
-        isolation: undefined,
-        max_turns: undefined,
-        run_in_background: undefined,
-        isolated: undefined,
-        inherit_context: undefined,
-      },
-    });
-  });
+		expect(
+			normalizeAgentToolParams({
+				...base,
+				name: " auth-audit ",
+				resume: " agent-1 ",
+				thinking: " HIGH ",
+				service_tier: " Fast ",
+				schedule: " 5m ",
+				isolation: " worktree ",
+				max_turns: 5,
+			}),
+		).toEqual({
+			ok: true,
+			params: {
+				...base,
+				...emptyOpt,
+				name: "auth-audit",
+				resume: "agent-1",
+				thinking: "high",
+				service_tier: "fast",
+				schedule: "5m",
+				isolation: "worktree",
+				max_turns: 5,
+			},
+		});
+	});
 
-  it("trims valid optional strings and preserves positive max_turns", () => {
-    const result = normalizeAgentToolParams({
-      ...base,
-      name: " auth-audit ",
-      resume: " agent-1 ",
-      thinking: " HIGH ",
-      service_tier: " Fast ",
-      schedule: " 5m ",
-      isolation: " worktree ",
-      max_turns: 5,
-    });
-
-    expect(result).toEqual({
-      ok: true,
-      params: {
-        ...base,
-        name: "auth-audit",
-        resume: "agent-1",
-        thinking: "high",
-        service_tier: "fast",
-        schedule: "5m",
-        isolation: "worktree",
-        max_turns: 5,
-        run_in_background: undefined,
-        isolated: undefined,
-        inherit_context: undefined,
-      },
-    });
-  });
-
-  it.each([
-    ["thinking", "invalid"],
-    ["service_tier", "turbo"],
-    ["isolation", "bogus"],
-    ["max_turns", -1],
-  ])("rejects invalid %s=%j", (field, value) => {
-    const result = normalizeAgentToolParams({ ...base, [field]: value });
-    expect(result.ok).toBe(false);
-  });
+	it.each([
+		["thinking", "invalid"],
+		["service_tier", "turbo"],
+		["isolation", "bogus"],
+		["max_turns", -1],
+	])("rejects invalid %s=%j", (field, value) => expect(normalizeAgentToolParams({ ...base, [field]: value }).ok).toBe(false));
 });

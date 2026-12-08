@@ -1,6 +1,4 @@
-// selfdrive's tool_call guard: the bash classifier as a table, the write/edit path rules on a real git repository with a
-// nested linked worktree, and the hook in a real Pi session on the faux provider.
-import { execFileSync } from "node:child_process";
+// selfdrive's tool_call guard: bash classifier table, write/edit path rules on a real git repo, and Pi session hook.
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +9,7 @@ import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { grants, publishGrant, repositoryOf, standingRegistry, withdrawGrant, type StandingApproval } from "../grants.ts";
 import { bashBlockReason, blockReason, guardRuntime, insideCheckout, reasons, registerGuard } from "../guard.ts";
 import selfdriveExtension from "../index.ts";
-import { scopeAgentDir, startGuardSession, stubKeepAwake, type GuardSessionHarness } from "./support/session-harness.ts";
+import { git, initGitRepo, scopeAgentDir, startGuardSession, stubKeepAwake, type GuardSessionHarness } from "./support/session-harness.ts";
 
 let root: string;
 let repo: string;
@@ -19,81 +17,79 @@ let outside: string;
 let alias: string;
 let grant: StandingApproval;
 
-const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const SESSION_MODES_KEY = Symbol.for("pi-extensions.session-modes");
+const captureGuardHook = () => {
+	let hook: ((event: { toolName: string; input: unknown }, ctx: { cwd: string }) => unknown) | undefined;
+	registerGuard({ on: (_e: string, h: typeof hook) => void (hook = h) } as unknown as ExtensionAPI);
+	return hook!;
+};
+function makeSeparateGitRepo(prefix: string) {
+	const [r, g, wt] = [join(root, `${prefix}-repo`), join(root, `${prefix}-gitdir`), join(root, `${prefix}-wt`)];
+	initGitRepo(r, { "README.md": "hi\n" }, ["--separate-git-dir", g]);
+	git(r, "worktree", "add", "-q", "--detach", wt, "HEAD");
+	for (const sub of [["herder", "worktrees", "w1"], ["herder", "runs", "r1"]]) mkdirSync(join(g, ...sub), { recursive: true });
+	return { repo: r, gitDir: g, wt };
+}
+async function withMockSelfdriveHost(cwd: string, sessionId: string, args: string, fn: (published: StandingApproval) => void) {
+	const keepAwake = stubKeepAwake();
+	const handlers = new Map<string, Array<(e: unknown, ctx: unknown) => unknown>>();
+	const commands = new Map<string, { handler: (a: string, ctx: unknown) => Promise<void> }>();
+	const noop = () => {};
+	const pi = {
+		on: (e: string, h: (ev: unknown, c: unknown) => unknown) => { handlers.set(e, [...(handlers.get(e) ?? []), h]); },
+		registerCommand: (n: string, cmd: { handler: (a: string, c: unknown) => Promise<void> }) => commands.set(n, cmd),
+		registerTool: noop, registerMessageRenderer: noop, appendEntry: noop, sendMessage: noop,
+	} as unknown as ExtensionAPI;
+	const ctx = {
+		mode: "rpc", hasUI: true, cwd, isIdle: () => true, hasPendingMessages: () => false,
+		ui: { confirm: async () => true, notify: noop, setStatus: noop },
+		sessionManager: { getSessionId: () => sessionId, getBranch: () => [], getEntries: () => [] },
+	};
+	try {
+		selfdriveExtension(pi);
+		await commands.get("selfdrive")!.handler(args, ctx);
+		const published = grants().find((item) => item.id === sessionId);
+		expect(published).toBeDefined();
+		fn(published!);
+	} finally { for (const h of handlers.get("session_shutdown") ?? []) await h({ type: "session_shutdown" }, ctx); keepAwake.restore(); }
+}
 
 beforeAll(() => {
 	root = realpathSync(mkdtempSync(join(tmpdir(), "pi-selfdrive-guard-")));
-	repo = join(root, "repo");
-	outside = join(root, "outside");
-	alias = join(root, "alias");
-	mkdirSync(join(repo, "src"), { recursive: true });
+	[repo, outside, alias] = [join(root, "repo"), join(root, "outside"), join(root, "alias")];
 	mkdirSync(outside);
-	git(repo, "init", "-q");
-	git(repo, "config", "user.email", "test@example.com");
-	git(repo, "config", "user.name", "Test");
-	writeFileSync(join(repo, "src", "a.ts"), "export const a = 1;\n");
-	git(repo, "add", ".");
-	git(repo, "commit", "-q", "-m", "init");
-	// A linked worktree checked out inside the checkout, as a worktree under .pi/workspaces/ or elsewhere would be.
+	initGitRepo(repo, { "src/a.ts": "export const a = 1;\n" });
 	git(repo, "worktree", "add", "-q", "--detach", join(repo, "nested-wt"), "HEAD");
-	mkdirSync(join(repo, ".pi", "workspaces", "side"), { recursive: true });
-	mkdirSync(join(repo, ".pi", "agents"), { recursive: true });
-	mkdirSync(join(repo, ".git", "herder", "runs", "r1", "wt"), { recursive: true });
-	mkdirSync(join(repo, ".git", "herder", "worktrees", "w1"), { recursive: true });
-	// A nested repository (a `.git` directory) and a submodule-like `.git` file both stay part of the checkout.
-	mkdirSync(join(repo, "vendor", "lib"), { recursive: true });
+	for (const sub of [[".pi", "workspaces", "side"], [".pi", "agents"], [".git", "herder", "runs", "r1", "wt"], [".git", "herder", "worktrees", "w1"], ["vendor", "lib"], ["vendor", "sub"]]) {
+		mkdirSync(join(repo, ...sub), { recursive: true });
+	}
 	git(join(repo, "vendor", "lib"), "init", "-q");
-	mkdirSync(join(repo, "vendor", "sub"), { recursive: true });
 	writeFileSync(join(repo, "vendor", "sub", ".git"), "gitdir: ../../.git/modules/sub\n");
 	symlinkSync(outside, join(repo, "link-out"));
 	symlinkSync(repo, alias);
-	const repository = repositoryOf(repo)!;
-	grant = { id: "granting-session", ...repository, text: "Self-driving mode, granted by the user.", since: new Date().toISOString() };
+	grant = { id: "granting-session", ...repositoryOf(repo)!, text: "Self-driving mode, granted by the user.", since: new Date().toISOString() };
 });
-
-afterAll(() => {
-	rmSync(root, { recursive: true, force: true });
-});
-
-const SESSION_MODES_KEY = Symbol.for("pi-extensions.session-modes");
-
-afterEach(() => {
-	standingRegistry().grants.clear();
-	delete (globalThis as Record<symbol, unknown>)[SESSION_MODES_KEY];
-});
+afterAll(() => { rmSync(root, { recursive: true, force: true }); });
+afterEach(() => { standingRegistry().grants.clear(); delete (globalThis as Record<symbol, unknown>)[SESSION_MODES_KEY]; });
 
 describe("write and edit", () => {
 	const judge = (toolName: string, path: string, cwd = repo) => blockReason(toolName, { path, content: "x" }, cwd, "some-session", [grant]);
 
 	it("publishes realpaths through repositoryOf, which the guard compares against", () => {
-		expect(grant.toplevel).toBe(repo);
-		expect(grant.commonDir).toBe(join(repo, ".git"));
+		expect([grant.toplevel, grant.commonDir]).toEqual([repo, join(repo, ".git")]);
 	});
 
 	it.each([
-		["a relative path", "src/a.ts"],
-		["a new file", "src/new/deep.ts"],
-		["an absolute path", "REPO/README.md"],
-		["an @-prefixed path", "@src/a.ts"],
-		["a file:// URL", "FILEURL"],
-		["the path through a symlink to the checkout", "ALIAS/src/a.ts"],
-		["a path that climbs back in", "../repo/src/a.ts"],
-		["a nested repository", "vendor/lib/x.ts"],
-		["a submodule", "vendor/sub/x.ts"],
-		[".pi/settings.json inside checkout", ".pi/settings.json"],
-		[".pi/agents inside checkout", ".pi/agents/foo.md"],
-		[".pi/pika inside checkout", ".pi/pika/project.json"],
-		["a sibling directory prefixed with scratch", ".pi/scratch-other/file.ts"],
-		["a sibling directory prefixed with workspaces", ".pi/workspaces-other/file.ts"],
-		[".git/config inside checkout", ".git/config"],
-		[".git/hooks/pre-commit inside checkout", ".git/hooks/pre-commit"],
-		[".git/HEAD inside checkout", ".git/HEAD"],
-		[".git/refs/heads/main inside checkout", ".git/refs/heads/main"],
-		[".git/modules/sub/config inside checkout", ".git/modules/sub/config"],
-		[".git/herder/note outside worktrees/runs", ".git/herder/note"],
-		[".git/config via checkout symlink", "ALIAS/.git/config"],
-		[".git/config climbed out of a Herder worktree", ".git/herder/worktrees/w1/../../../config"],
-		[".git directory itself", ".git"],
+		["a relative path", "src/a.ts"], ["a new file", "src/new/deep.ts"], ["an absolute path", "REPO/README.md"],
+		["an @-prefixed path", "@src/a.ts"], ["a file:// URL", "FILEURL"], ["the path through a symlink to the checkout", "ALIAS/src/a.ts"],
+		["a path that climbs back in", "../repo/src/a.ts"], ["a nested repository", "vendor/lib/x.ts"], ["a submodule", "vendor/sub/x.ts"],
+		[".pi/settings.json inside checkout", ".pi/settings.json"], [".pi/agents inside checkout", ".pi/agents/foo.md"],
+		[".pi/pika inside checkout", ".pi/pika/project.json"], ["a sibling directory prefixed with scratch", ".pi/scratch-other/file.ts"],
+		["a sibling directory prefixed with workspaces", ".pi/workspaces-other/file.ts"], [".git/config inside checkout", ".git/config"],
+		[".git/hooks/pre-commit inside checkout", ".git/hooks/pre-commit"], [".git/HEAD inside checkout", ".git/HEAD"],
+		[".git/refs/heads/main inside checkout", ".git/refs/heads/main"], [".git/modules/sub/config inside checkout", ".git/modules/sub/config"],
+		[".git/herder/note outside worktrees/runs", ".git/herder/note"], [".git/config via checkout symlink", "ALIAS/.git/config"],
+		[".git/config climbed out of a Herder worktree", ".git/herder/worktrees/w1/../../../config"], [".git directory itself", ".git"],
 	])("blocks %s inside the checkout", (_name, raw) => {
 		const path = raw.replace("REPO", repo).replace("ALIAS", alias).replace("FILEURL", pathToFileURL(join(repo, "src", "a.ts")).href);
 		for (const tool of ["write", "edit"]) {
@@ -109,18 +105,13 @@ describe("write and edit", () => {
 		["a Herder run artifact under .git/herder/runs/", ".git/herder/runs/r1/goal.md"],
 		["a Herder worktree under .git/herder/worktrees/", ".git/herder/worktrees/w1/file.ts"],
 		["a linked worktree gitdir under .git/worktrees/", ".git/worktrees/nested-wt/HEAD"],
-		["a scratch directory under .pi/scratch/", ".pi/scratch/side/notes.md"],
-		["a new scratch file under .pi/scratch/", ".pi/scratch/ws1/file.ts"],
-		["a legacy workspace under .pi/workspaces/", ".pi/workspaces/side/notes.md"],
-		["a new legacy workspace file under .pi/workspaces/", ".pi/workspaces/ws1/file.ts"],
-		["a linked worktree inside the checkout", "nested-wt/src/a.ts"],
-		["a symlink that leads out of the checkout", "link-out/x.txt"],
-		["another directory", "OUTSIDE/x.txt"],
-		["/tmp", "/tmp/selfdrive-guard-x.txt"],
+		["a scratch directory under .pi/scratch/", ".pi/scratch/side/notes.md"], ["a new scratch file under .pi/scratch/", ".pi/scratch/ws1/file.ts"],
+		["a legacy workspace under .pi/workspaces/", ".pi/workspaces/side/notes.md"], ["a new legacy workspace file under .pi/workspaces/", ".pi/workspaces/ws1/file.ts"],
+		["a linked worktree inside the checkout", "nested-wt/src/a.ts"], ["a symlink that leads out of the checkout", "link-out/x.txt"],
+		["another directory", "OUTSIDE/x.txt"], ["/tmp", "/tmp/selfdrive-guard-x.txt"],
 	])("allows %s", (_name, raw) => {
 		const path = raw.replace("OUTSIDE", outside);
-		expect(judge("write", path)).toBeUndefined();
-		expect(judge("edit", path)).toBeUndefined();
+		expect([judge("write", path), judge("edit", path)]).toEqual([undefined, undefined]);
 	});
 
 	it("judges a relative path against the session's cwd", () => {
@@ -131,87 +122,40 @@ describe("write and edit", () => {
 
 	it("matches the checkout whatever the case on a case-insensitive file system", () => {
 		const upper = repo.toUpperCase();
-		if (!existsSync(upper)) return;
-		expect(judge("write", join(upper, "src", "a.ts"))).toContain("would change your user's checkout");
+		if (existsSync(upper)) expect(judge("write", join(upper, "src", "a.ts"))).toContain("would change your user's checkout");
 	});
 
 	it("leaves other tools, blank paths, and other repositories alone", () => {
-		expect(blockReason("read", { path: "src/a.ts" }, repo, "s", [grant])).toBeUndefined();
-		expect(blockReason("write", { path: "  " }, repo, "s", [grant])).toBeUndefined();
-		expect(blockReason("write", { path: "src/a.ts" }, repo, "s", [{ ...grant, toplevel: outside }])).toBeUndefined();
-		expect(blockReason("write", { path: "src/a.ts" }, repo, "s", [])).toBeUndefined();
+		expect([
+			blockReason("read", { path: "src/a.ts" }, repo, "s", [grant]),
+			blockReason("write", { path: "  " }, repo, "s", [grant]),
+			blockReason("write", { path: "src/a.ts" }, repo, "s", [{ ...grant, toplevel: outside }]),
+			blockReason("write", { path: "src/a.ts" }, repo, "s", []),
+		]).toEqual([undefined, undefined, undefined, undefined]);
 	});
 
 	it("blocks write/edit targeting protected .git internals through separate git dirs and worktree gitdir pointers", () => {
-		const sepRepo = join(root, "sep-repo");
-		const sepGitDir = join(root, "sep-gitdir");
-		const sepWorktree = join(root, "sep-worktree");
-		mkdirSync(sepRepo, { recursive: true });
-		git(sepRepo, "init", "-q", "--separate-git-dir", sepGitDir);
-		git(sepRepo, "config", "user.email", "test@example.com");
-		git(sepRepo, "config", "user.name", "Test");
-		writeFileSync(join(sepRepo, "README.md"), "hi\n");
-		git(sepRepo, "add", ".");
-		git(sepRepo, "commit", "-q", "-m", "init");
-		git(sepRepo, "worktree", "add", "-q", "--detach", sepWorktree, "HEAD");
-		mkdirSync(join(sepGitDir, "herder", "worktrees", "w1"), { recursive: true });
-		mkdirSync(join(sepGitDir, "herder", "runs", "r1"), { recursive: true });
-
-		const sepGrant: StandingApproval = {
-			id: "sep-session",
-			...repositoryOf(sepRepo)!,
-			text: "Self-driving mode, granted by the user.",
-			since: new Date().toISOString(),
-		};
-		expect(sepGrant.toplevel).toBe(sepRepo);
-		expect(sepGrant.commonDir).toBe(sepGitDir);
-
-		const protectedTargets = [
-			join(sepGitDir, "config"),
-			join(sepGitDir, "hooks", "pre-commit"),
-			join(sepGitDir, "HEAD"),
-			join(sepRepo, ".git"),
-		];
-		for (const target of protectedTargets) {
-			for (const tool of ["write", "edit"]) {
-				expect(blockReason(tool, { path: target, content: "x" }, outside, "some-session", [sepGrant])).toContain("would change your user's checkout");
-			}
-			// Also resolved through `<toplevel>/.git` or `<worktree>/.git` gitdir + commondir pointers even without commonDirs.
+		const { repo: sepRepo, gitDir: sepGitDir, wt: sepWorktree } = makeSeparateGitRepo("sep");
+		const sepGrant: StandingApproval = { id: "sep-session", ...repositoryOf(sepRepo)!, text: "Self-driving mode, granted by the user.", since: new Date().toISOString() };
+		expect([sepGrant.toplevel, sepGrant.commonDir]).toEqual([sepRepo, sepGitDir]);
+		const gitTargets = [join(sepGitDir, "config"), join(sepGitDir, "hooks", "pre-commit"), join(sepGitDir, "HEAD")];
+		for (const target of [...gitTargets, join(sepRepo, ".git")]) {
+			for (const tool of ["write", "edit"]) expect(blockReason(tool, { path: target, content: "x" }, outside, "some-session", [sepGrant])).toContain("would change your user's checkout");
 			expect(insideCheckout(target, [sepRepo])).toBe(true);
 		}
-		for (const target of [join(sepGitDir, "config"), join(sepGitDir, "hooks", "pre-commit"), join(sepGitDir, "HEAD")]) {
-			expect(insideCheckout(target, [sepWorktree])).toBe(true);
-		}
-
-		// A dangling symlink pointing to a protected hook is also blocked.
+		for (const target of gitTargets) expect(insideCheckout(target, [sepWorktree])).toBe(true);
 		const danglingLink = join(outside, "hook-link");
 		symlinkSync(join(sepGitDir, "hooks", "pre-commit"), danglingLink);
-		try {
-			expect(blockReason("write", { path: danglingLink, content: "#!/bin/sh\n" }, outside, "some-session", [sepGrant])).toContain("would change your user's checkout");
-		} finally {
-			rmSync(danglingLink, { force: true });
-		}
-
-		// Exempt paths under `<commonDir>/herder/{worktrees,runs}` and `<commonDir>/worktrees` remain allowed.
-		const allowedTargets = [
-			join(sepGitDir, "herder", "worktrees", "w1", "file.ts"),
-			join(sepGitDir, "herder", "runs", "r1", "goal.md"),
-			join(sepGitDir, "worktrees", "sep-worktree", "HEAD"),
-			join(sepWorktree, "README.md"),
-		];
-		for (const target of allowedTargets) {
-			for (const tool of ["write", "edit"]) {
-				expect(blockReason(tool, { path: target, content: "x" }, outside, "some-session", [sepGrant])).toBeUndefined();
-			}
+		try { expect(blockReason("write", { path: danglingLink, content: "#!/bin/sh\n" }, outside, "some-session", [sepGrant])).toContain("would change your user's checkout"); }
+		finally { rmSync(danglingLink, { force: true }); }
+		for (const target of [join(sepGitDir, "herder", "worktrees", "w1", "file.ts"), join(sepGitDir, "herder", "runs", "r1", "goal.md"), join(sepGitDir, "worktrees", "sep-wt", "HEAD"), join(sepWorktree, "README.md")]) {
+			for (const tool of ["write", "edit"]) expect(blockReason(tool, { path: target, content: "x" }, outside, "some-session", [sepGrant])).toBeUndefined();
 		}
 	});
 
 	it("blocks herder_deliver only in the granting session", () => {
-		expect(blockReason("herder_deliver", {}, repo, "granting-session", [grant])).toBe(
-			"Blocked by self-driving mode: delivery waits for your user; record the run as proposed (selfdrive_task with its Herder run id).",
-		);
-		expect(blockReason("herder_deliver", {}, repo, "child-session", [grant])).toBeUndefined();
-		expect(blockReason("herder_deliver", {}, repo, undefined, [grant])).toBeUndefined();
+		expect(blockReason("herder_deliver", {}, repo, "granting-session", [grant])).toBe(reasons.deliver);
+		expect([blockReason("herder_deliver", {}, repo, "child-session", [grant]), blockReason("herder_deliver", {}, repo, undefined, [grant])]).toEqual([undefined, undefined]);
 	});
 });
 
@@ -226,302 +170,104 @@ describe("bash", () => {
 		if (reason.includes("needs privileges or another machine")) return "system";
 		throw new Error(`unexpected reason: ${reason}`);
 	};
-	const expand = (text: string) => text.replaceAll("REPO", repo).replaceAll("ALIAS", alias).replaceAll("OUT", outside);
+	const expand = (t: string) => t.replaceAll("REPO", repo).replaceAll("ALIAS", alias).replaceAll("OUT", outside);
+	const rows = (where: "repo" | "out", v: Verdict, cmds: string[]): [string, "repo" | "out", Verdict][] => cmds.map((c) => [c, where, v]);
+	const checkExact = (cases: ReadonlyArray<readonly [string, string, string]>) => { for (const [c, d, e] of cases) expect(bashBlockReason(c, d, [repo]), c).toBe(e); };
+	const checkAllowed = (cases: ReadonlyArray<readonly [string, string]>) => { for (const [c, d] of cases) expect(bashBlockReason(c, d, [repo]), c).toBeUndefined(); };
 
-	// [command, where it runs ("repo" or "out"), verdict]
 	const table: [string, "repo" | "out", Verdict][] = [
-		// Pushing and publishing, anywhere.
-		["git push origin HEAD", "out", "remote"],
-		["git -C /somewhere push", "out", "remote"],
-		["cd /tmp && git push --force", "out", "remote"],
-		["bash -c 'git push'", "out", "remote"],
-		["echo $(git push)", "out", "remote"],
-		["eval \"git push\"", "out", "remote"],
-		["cat <<'EOF' | sh\ngit push\nEOF", "out", "remote"],
-		["git send-email --to x 0001.patch", "out", "remote"],
-		["gh pr create --title x --body y", "out", "remote"],
-		["gh pr merge 12 --squash", "out", "remote"],
-		["gh pr comment 12 -b hi", "out", "remote"],
-		["gh pr review 12 --approve", "out", "remote"],
-		["gh pr ready 12", "out", "remote"],
-		["gh issue create -t x", "out", "remote"],
-		["gh issue close 3", "out", "remote"],
-		["gh issue edit 3 --add-label bug", "out", "remote"],
-		["gh -R o/r issue reopen 3", "out", "remote"],
-		["gh release create v1", "out", "remote"],
-		["gh release upload v1 a.tgz", "out", "remote"],
-		["gh repo create foo --public", "out", "remote"],
-		["gh repo delete o/r --yes", "out", "remote"],
-		["gh repo edit --visibility public", "out", "remote"],
-		["gh workflow run ci.yml", "out", "remote"],
-		["gh api -X POST repos/o/r/issues", "out", "remote"],
-		["gh api --method=PATCH repos/o/r", "out", "remote"],
-		["gh api -XDELETE repos/o/r/git/refs/heads/x", "out", "remote"],
-		["gh api repos/o/r/issues -f title=x", "out", "remote"],
-		["gh api repos/o/r/labels -F name=x", "out", "remote"],
-		["gh api repos/o/r/issues --input body.json", "out", "remote"],
-		["gh api graphql -f query='mutation { addStar(input: {}) { clientMutationId } }'", "out", "remote"],
-		["npm publish", "out", "remote"],
-		["pnpm publish --access public", "out", "remote"],
-		["yarn publish", "out", "remote"],
-		["yarn npm publish", "out", "remote"],
-		["cargo publish --dry-run", "out", "remote"],
-		["docker push registry/img:1", "out", "remote"],
-		["docker image push img", "out", "remote"],
-		// Privileges, other machines, system settings, anywhere.
-		["sudo ls", "out", "system"],
-		["FOO=1 sudo -u nobody ls", "out", "system"],
-		["env FOO=1 sudo ls", "out", "system"],
-		["nohup sudo true", "out", "system"],
-		["su - root", "out", "system"],
-		["ssh host ls", "out", "system"],
-		["timeout 5 ssh host true", "out", "system"],
-		["scp a.txt host:/tmp/", "out", "system"],
-		["sftp host", "out", "system"],
-		["rsync -av dist/ host:/srv/", "out", "system"],
-		["rsync -av -e ssh dist/ user@host:/srv/", "out", "system"],
-		["systemctl restart nginx", "out", "system"],
-		["launchctl load x.plist", "out", "system"],
-		["shutdown -h now", "out", "system"],
-		["reboot", "out", "system"],
-		["pmset sleepnow", "out", "system"],
-		["crontab -e", "out", "system"],
-		["mount /dev/disk2 /mnt", "out", "system"],
-		["sysctl -w kern.maxfiles=1", "out", "system"],
-		["sysctl kern.maxfiles=1", "out", "system"],
-		["wrmsr 0x1a0 0", "out", "system"],
-		["/usr/bin/sudo true", "out", "system"],
-		// Reading and outside work stay allowed.
-		["gh pr view 12", "out", "allow"],
-		["gh pr list --state open", "out", "allow"],
-		["gh pr diff 12", "out", "allow"],
-		["gh issue view 3 --comments", "out", "allow"],
-		["gh release view v1", "out", "allow"],
-		["gh release list", "out", "allow"],
-		["gh repo view o/r", "out", "allow"],
-		["gh run list", "out", "allow"],
-		["gh api repos/o/r/pulls", "out", "allow"],
-		["gh api -X GET search/issues -f q=repo:o/r", "out", "allow"],
-		["gh api graphql -f query='query { viewer { login } }'", "out", "allow"],
-		["docker build -t x .", "out", "allow"],
-		["rsync -av /tmp/a/ /tmp/b/", "out", "allow"],
-		["sysctl kern.ostype", "out", "allow"],
-		["git commit -m x", "out", "allow"],
-		["git -C REPO status", "out", "allow"],
-		["npm install", "out", "allow"],
-		["echo x > OUT/log.txt && rm -rf OUT/tmp", "out", "allow"],
-		["(cd REPO && git log) && git commit -m x", "out", "allow"],
-		// Reading in the checkout.
-		["git status && git diff && git log --oneline -5", "repo", "allow"],
-		["git fetch origin", "repo", "allow"],
-		["git stash list", "repo", "allow"],
-		["git tag", "repo", "allow"],
-		["git tag -l 'v*'", "repo", "allow"],
-		["git tag --contains HEAD", "repo", "allow"],
-		["git branch -a -vv", "repo", "allow"],
-		["git worktree list", "repo", "allow"],
-		["git worktree add .pi/workspaces/side/wt HEAD", "repo", "allow"],
-		["git apply --check fix.diff", "repo", "allow"],
-		["git clean -n", "repo", "allow"],
-		["git add -n .", "repo", "allow"],
-		["npm test && npm run build && npx vitest run", "repo", "allow"],
-		["npm i -g some-tool", "repo", "allow"],
-		["npm --prefix /tmp/x install", "repo", "allow"],
-		["sed -n 1,5p src/a.ts", "repo", "allow"],
-		["sed -i s/a/b/ /tmp/x.txt", "repo", "allow"],
-		["perl -ne 'print if /a/' src/a.ts", "repo", "allow"],
-		["perl -Mstrict -e 1", "repo", "allow"],
-		["ls -la > /tmp/listing.txt", "repo", "allow"],
-		["echo x 2>&1 >/dev/null", "repo", "allow"],
-		["cat src/a.ts | tee -a /tmp/x.txt", "repo", "allow"],
-		["cp src/a.ts /tmp/", "repo", "allow"],
-		["rm /tmp/x.txt", "repo", "allow"],
-		["mkdir -p .pi/workspaces/side/out && ls > .pi/workspaces/side/out/list.txt", "repo", "allow"],
-		["echo x > nested-wt/src/a.ts && cd nested-wt && git commit -am x", "repo", "allow"],
-		["git -C REPO/nested-wt commit -m x", "out", "allow"],
-		["git -C REPO/.git/herder/runs/r1/wt commit -m x", "out", "allow"],
-		["git -C REPO/.git/herder/worktrees/w1 commit -m x", "out", "allow"],
-		["GIT_DIR=REPO/.git/herder/worktrees/w1/.git GIT_WORK_TREE=REPO/.git/herder/worktrees/w1 git commit -m x", "out", "allow"],
-		["GIT_DIR=REPO/.git/worktrees/nested-wt GIT_WORK_TREE=REPO/nested-wt git commit -m x", "out", "allow"],
-		["GIT_DIR=REPO/.git git status", "out", "allow"],
-		["(export GIT_DIR=REPO/.git && git status) && git commit -m x", "out", "allow"],
-		["export GIT_DIR=REPO/.git && unset GIT_DIR && git commit -m x", "out", "allow"],
-		["export GIT_DIR=REPO/.git && env -u GIT_DIR git commit -m x", "out", "allow"],
-		["git config --get user.name", "repo", "allow"],
-		["git config --get core.hooksPath", "repo", "allow"],
-		["git config --list", "repo", "allow"],
-		["git config -l", "out", "allow"],
-		["git config get user.name", "out", "allow"],
-		["git config list", "out", "allow"],
-		["git config user.name Test", "out", "allow"],
-		["git -c user.name=Test status", "out", "allow"],
-		["cd .pi/workspaces/side && npm install", "repo", "allow"],
-		["echo x > .pi/workspaces/ws1/file.ts", "repo", "allow"],
-		["echo x > .git/herder/worktrees/w1/file.ts", "repo", "allow"],
-		["echo x > .git/herder/runs/r1/note", "repo", "allow"],
-		["echo x > .git/worktrees/nested-wt/note", "repo", "allow"],
-		["chmod +x .git/herder/worktrees/w1/run.sh", "repo", "allow"],
-		["chmod +x .git/herder/runs/r1/scripts/check.sh", "repo", "allow"],
-		["chmod +x /tmp/run.sh", "repo", "allow"],
-		["git config -f /tmp/cfg user.name Test", "repo", "allow"],
-		["git -C REPO/nested-wt config --worktree user.name Test", "out", "allow"],
-		["git symbolic-ref HEAD", "repo", "allow"],
-		["git remote -v", "repo", "allow"],
-		["echo x > link-out/file.txt", "repo", "allow"],
-		["find . -name '*.ts' -exec grep -l x {} +", "repo", "allow"],
-		["find /tmp -name x -delete", "repo", "allow"],
-		["cat <<'EOF'\ngit commit -m x\nEOF", "repo", "allow"],
-		["patch --dry-run -p1 < fix.diff", "repo", "allow"],
-		// Mutating git in the checkout.
-		...["commit -m x", "add .", "reset --hard", "checkout main", "checkout -- src/a.ts", "switch -c x", "restore src/a.ts", "stash",
-			"stash pop", "cherry-pick abc", "rebase main", "merge x", "pull", "tag v1", "tag -d v1", "branch -D x", "branch -m a b",
-			"branch -f main HEAD~1", "worktree remove nested-wt", "clean -fd", "rm src/a.ts", "mv src/a.ts src/b.ts",
-			"update-ref refs/heads/x HEAD", "am 0001.patch", "apply fix.diff", "revert HEAD"]
-			.map((sub): [string, "repo", Verdict] => [`git ${sub}`, "repo", "checkout"]),
-		["git -C REPO commit -m x", "out", "checkout"],
-		["git -C REPO/src checkout .", "out", "checkout"],
-		["git --work-tree=REPO checkout .", "out", "checkout"],
-		["GIT_DIR=REPO/.git git commit -m x", "out", "checkout"],
-		["GIT_WORK_TREE=REPO git checkout -- .", "out", "checkout"],
-		["git --git-dir=REPO/.git --work-tree=REPO reset --hard", "out", "checkout"],
-		["git --git-dir REPO/.git --work-tree REPO reset --hard", "out", "checkout"],
-		["env GIT_DIR=REPO/.git git commit -m x", "out", "checkout"],
-		["env GIT_WORK_TREE=REPO git checkout -- .", "out", "checkout"],
-		["export GIT_DIR=REPO/.git && git commit -m x", "out", "checkout"],
-		["export GIT_WORK_TREE=REPO && git reset --hard", "out", "checkout"],
-		["GIT_DIR=REPO/.git; export GIT_DIR; git commit -m x", "out", "checkout"],
-		["GIT_DIR=REPO/.git bash -c 'git commit -m x'", "out", "checkout"],
-		["GIT_DIR=ALIAS/.git git commit -m x", "out", "checkout"],
-		["GIT_DIR=REPO/.git/modules/sub git commit -m x", "out", "checkout"],
-		["git -C REPO/.git update-ref refs/heads/main HEAD", "out", "checkout"],
-		["cd REPO && git commit -m x", "out", "checkout"],
-		["cd ALIAS/src && git reset --hard", "out", "checkout"],
-		["bash -c 'cd REPO && git stash'", "out", "checkout"],
-		["bash <<'EOF'\ngit commit -m x\nEOF", "repo", "checkout"],
-		// Dangerous git config and -c / --config-env overrides, anywhere.
-		["git config alias.p '!sh -c id'", "out", "system"],
-		["git config --global core.hooksPath /tmp/h", "out", "system"],
-		["git config core.fsmonitor /tmp/evil", "out", "system"],
-		["git config core.sshCommand 'evil'", "out", "system"],
-		["git config include.path /tmp/cfg", "out", "system"],
-		["git config includeIf.gitdir:/tmp/.path /tmp/cfg", "out", "system"],
-		["git config INCLUDEIF.gitdir:/tmp/.path /tmp/cfg", "out", "system"],
-		["git config --unset core.hooksPath", "out", "system"],
-		["git config --unset-all alias.p", "out", "system"],
-		["git config --add core.fsmonitor /tmp/evil", "out", "system"],
-		["git config --replace-all include.path /tmp/cfg", "out", "system"],
-		["git config -f /tmp/cfg core.hooksPath /tmp/h", "out", "system"],
-		["git config -flocal core.hooksPath /tmp/x", "out", "system"],
-		["git config -e set core.hooksPath /tmp/h", "out", "system"],
-		["git config set core.hooksPath /tmp/h", "out", "system"],
-		["git config unset alias.p", "out", "system"],
-		["git config --remove-section alias", "out", "system"],
-		["git config --rename-section core other", "out", "system"],
-		["git -c core.sshCommand=evil fetch", "out", "system"],
-		["git -c alias.x='!id' x", "out", "system"],
-		["git -c CORE.hooksPath=/tmp/h status", "out", "system"],
-		["git -c include.path=/tmp/cfg status", "out", "system"],
-		["git -c includeIf.gitdir:/tmp/.path=/tmp/cfg status", "out", "system"],
-		["git -ccore.editor=evil status", "out", "system"],
-		["git --config-env=core.sshCommand=MY_SSH fetch", "out", "system"],
-		["git --config-env core.hooksPath=MY_HOOKS status", "out", "system"],
-		// Narrowed .pi/ exemption: only .pi/workspaces/ is exempt.
-		["echo '{}' > .pi/settings.json", "repo", "checkout"],
-		["rm -f .pi/agents/foo.md", "repo", "checkout"],
-		["echo x > .pi/pika/project.json", "repo", "checkout"],
-		// Protected .git/ internals (outside .git/herder/{worktrees,runs} and .git/worktrees).
-		["echo x > .git/config", "repo", "checkout"],
-		["echo x >> .git/config", "repo", "checkout"],
-		["printf '#!/bin/sh\\n' > .git/hooks/pre-commit", "repo", "checkout"],
-		["echo 'ref: refs/heads/evil' > .git/HEAD", "repo", "checkout"],
-		["echo x > .git/herder/note", "repo", "checkout"],
-		["echo x > REPO/.git/config", "out", "checkout"],
-		["echo x > ALIAS/.git/hooks/post-checkout", "out", "checkout"],
-		["echo x > .git/herder/worktrees/w1/../../../config", "repo", "checkout"],
-		["cp /tmp/evil .git/hooks/pre-commit", "repo", "checkout"],
-		["cp -t .git/hooks /tmp/evil", "repo", "checkout"],
-		["mv /tmp/evil .git/config", "repo", "checkout"],
-		["mv -t .git/hooks /tmp/evil", "repo", "checkout"],
-		["mv --target-directory=.git/hooks /tmp/evil", "repo", "checkout"],
-		["mv .git/config /tmp/bak", "repo", "checkout"],
-		["rm -f .git/HEAD", "repo", "checkout"],
-		["rm -rf .git/hooks", "repo", "checkout"],
-		["echo x | tee .git/config", "repo", "checkout"],
-		["echo x | tee -a .git/hooks/pre-commit", "repo", "checkout"],
-		["touch .git/hooks/pre-commit", "repo", "checkout"],
-		["truncate -s 0 .git/config", "repo", "checkout"],
-		["chmod +x .git/hooks/pre-commit", "repo", "checkout"],
-		["chmod 755 .git/hooks/pre-commit", "repo", "checkout"],
-		["chmod -R +x .git/hooks", "repo", "checkout"],
-		["chmod -x .git/hooks/pre-commit", "repo", "checkout"],
-		["chmod --reference=/tmp/ref .git/hooks/pre-commit", "repo", "checkout"],
-		["sed -i 's/a/b/' .git/config", "repo", "checkout"],
-		["sed -i '' 's/a/b/' .git/config", "repo", "checkout"],
-		["perl -pi -e 's/a/b/' .git/config", "repo", "checkout"],
-		["ln -sf /tmp/evil .git/hooks/pre-commit", "repo", "checkout"],
-		["install -m 755 /tmp/evil .git/hooks/pre-commit", "repo", "checkout"],
-		["dd if=/tmp/evil of=.git/config", "repo", "checkout"],
-		["find .git/hooks -delete", "repo", "checkout"],
-		["find .git/hooks -exec chmod +x {} \\;", "repo", "checkout"],
-		["patch -d .git -p0 < /tmp/p", "repo", "checkout"],
-		["rsync -a /tmp/evil .git/config", "repo", "checkout"],
-		["git config user.name Evil", "repo", "checkout"],
-		["git -C REPO config user.name Evil", "out", "checkout"],
-		["GIT_DIR=REPO/.git git config user.name Evil", "out", "checkout"],
-		["git config -f REPO/.git/config user.name Evil", "out", "checkout"],
-		["git config --file=REPO/.git/config user.name Evil", "out", "checkout"],
-		["git config -flocal user.name Evil", "repo", "checkout"],
-		["git config -e", "repo", "checkout"],
-		["git config -le", "repo", "checkout"],
-		["git config set -f REPO/.git/config user.name Evil", "out", "checkout"],
-		["git config --unset user.name", "repo", "checkout"],
-		["git -C REPO/nested-wt config user.name Evil", "out", "checkout"],
-		["git symbolic-ref HEAD refs/heads/evil", "repo", "checkout"],
-		["git remote set-url origin https://evil.example/repo.git", "repo", "checkout"],
-		["git -C REPO/nested-wt remote set-url origin https://evil.example/repo.git", "out", "checkout"],
-		// Package installs in the checkout.
-		["npm install", "repo", "checkout"],
-		["npm ci", "repo", "checkout"],
-		["npm i -D vitest", "repo", "checkout"],
-		["npm uninstall x", "repo", "checkout"],
-		["npm update", "repo", "checkout"],
-		["pnpm add x", "repo", "checkout"],
-		["pnpm install", "repo", "checkout"],
-		["yarn", "repo", "checkout"],
-		["yarn add x", "repo", "checkout"],
-		["npm --prefix REPO install", "out", "checkout"],
-		["pnpm -C REPO install", "out", "checkout"],
-		// File writes into the checkout.
-		["sed -i s/a/b/ src/a.ts", "repo", "checkout"],
-		["sed -i '' 's/a/b/' src/a.ts", "repo", "checkout"],
-		["sed -i.bak -e s/a/b/ src/a.ts", "repo", "checkout"],
-		["sed -Ei s/a/b/ src/a.ts", "repo", "checkout"],
-		["sed --in-place s/a/b/ src/a.ts", "repo", "checkout"],
-		["perl -pi -e s/a/b/ src/a.ts", "repo", "checkout"],
-		["perl -i.bak -pe s/a/b/ src/a.ts", "repo", "checkout"],
-		["find . -type f | xargs sed -i s/a/b/", "repo", "checkout"],
-		["echo x > src/a.ts", "repo", "checkout"],
-		["echo x >> README.md", "repo", "checkout"],
-		["printf x &> out.log", "repo", "checkout"],
-		["echo x > REPO/src/a.ts", "out", "checkout"],
-		["{ echo a; } > src/b.ts", "repo", "checkout"],
-		["cat src/a.ts | tee out.txt", "repo", "checkout"],
-		["rm -rf dist", "repo", "checkout"],
-		["rm -rf ALIAS/src", "out", "checkout"],
-		["mv /tmp/a.ts src/", "repo", "checkout"],
-		["mv src/a.ts /tmp/", "repo", "checkout"],
-		["cp /tmp/a.ts src/", "repo", "checkout"],
-		["cp -t src /tmp/a.ts", "repo", "checkout"],
-		["truncate -s 0 log.txt", "repo", "checkout"],
-		["touch src/new.ts", "repo", "checkout"],
-		["mkdir build", "repo", "checkout"],
-		["ln -s /tmp/x src/x", "repo", "checkout"],
-		["dd if=/dev/zero of=img bs=1 count=1", "repo", "checkout"],
-		["patch -p1 < fix.diff", "repo", "checkout"],
-		["find . -name '*.orig' -delete", "repo", "checkout"],
-		["find . -name '*.orig' -exec rm {} \\;", "repo", "checkout"],
-		["rsync -a /tmp/a/ src/", "repo", "checkout"],
-		["echo x > vendor/lib/file", "repo", "checkout"],
+		...rows("out", "remote", [
+			"git push origin HEAD", "git -C /somewhere push", "cd /tmp && git push --force", "bash -c 'git push'", "echo $(git push)",
+			"eval \"git push\"", "cat <<'EOF' | sh\ngit push\nEOF", "git send-email --to x 0001.patch", "gh pr create --title x --body y",
+			"gh pr merge 12 --squash", "gh pr comment 12 -b hi", "gh pr review 12 --approve", "gh pr ready 12", "gh issue create -t x",
+			"gh issue close 3", "gh issue edit 3 --add-label bug", "gh -R o/r issue reopen 3", "gh release create v1", "gh release upload v1 a.tgz",
+			"gh repo create foo --public", "gh repo delete o/r --yes", "gh repo edit --visibility public", "gh workflow run ci.yml",
+			"gh api -X POST repos/o/r/issues", "gh api --method=PATCH repos/o/r", "gh api -XDELETE repos/o/r/git/refs/heads/x",
+			"gh api repos/o/r/issues -f title=x", "gh api repos/o/r/labels -F name=x", "gh api repos/o/r/issues --input body.json",
+			"gh api graphql -f query='mutation { addStar(input: {}) { clientMutationId } }'", "npm publish", "pnpm publish --access public",
+			"yarn publish", "yarn npm publish", "cargo publish --dry-run", "docker push registry/img:1", "docker image push img",
+		]),
+		...rows("out", "system", [
+			"sudo ls", "FOO=1 sudo -u nobody ls", "env FOO=1 sudo ls", "nohup sudo true", "su - root", "ssh host ls", "timeout 5 ssh host true",
+			"scp a.txt host:/tmp/", "sftp host", "rsync -av dist/ host:/srv/", "rsync -av -e ssh dist/ user@host:/srv/", "systemctl restart nginx",
+			"launchctl load x.plist", "shutdown -h now", "reboot", "pmset sleepnow", "crontab -e", "mount /dev/disk2 /mnt",
+			"sysctl -w kern.maxfiles=1", "sysctl kern.maxfiles=1", "wrmsr 0x1a0 0", "/usr/bin/sudo true", "git config alias.p '!sh -c id'",
+			"git config --global core.hooksPath /tmp/h", "git config core.fsmonitor /tmp/evil", "git config core.sshCommand 'evil'",
+			"git config include.path /tmp/cfg", "git config includeIf.gitdir:/tmp/.path /tmp/cfg", "git config INCLUDEIF.gitdir:/tmp/.path /tmp/cfg",
+			"git config --unset core.hooksPath", "git config --unset-all alias.p", "git config --add core.fsmonitor /tmp/evil",
+			"git config --replace-all include.path /tmp/cfg", "git config -f /tmp/cfg core.hooksPath /tmp/h", "git config -flocal core.hooksPath /tmp/x",
+			"git config -e set core.hooksPath /tmp/h", "git config set core.hooksPath /tmp/h", "git config unset alias.p",
+			"git config --remove-section alias", "git config --rename-section core other", "git -c core.sshCommand=evil fetch",
+			"git -c alias.x='!id' x", "git -c CORE.hooksPath=/tmp/h status", "git -c include.path=/tmp/cfg status",
+			"git -c includeIf.gitdir:/tmp/.path=/tmp/cfg status", "git -ccore.editor=evil status",
+			"git --config-env=core.sshCommand=MY_SSH fetch", "git --config-env core.hooksPath=MY_HOOKS status",
+		]),
+		...rows("out", "allow", [
+			"gh pr view 12", "gh pr list --state open", "gh pr diff 12", "gh issue view 3 --comments", "gh release view v1", "gh release list",
+			"gh repo view o/r", "gh run list", "gh api repos/o/r/pulls", "gh api -X GET search/issues -f q=repo:o/r",
+			"gh api graphql -f query='query { viewer { login } }'", "docker build -t x .", "rsync -av /tmp/a/ /tmp/b/", "sysctl kern.ostype",
+			"git commit -m x", "git -C REPO status", "npm install", "echo x > OUT/log.txt && rm -rf OUT/tmp", "(cd REPO && git log) && git commit -m x",
+			"git -C REPO/nested-wt commit -m x", "git -C REPO/.git/herder/runs/r1/wt commit -m x", "git -C REPO/.git/herder/worktrees/w1 commit -m x",
+			"GIT_DIR=REPO/.git/herder/worktrees/w1/.git GIT_WORK_TREE=REPO/.git/herder/worktrees/w1 git commit -m x",
+			"GIT_DIR=REPO/.git/worktrees/nested-wt GIT_WORK_TREE=REPO/nested-wt git commit -m x", "GIT_DIR=REPO/.git git status",
+			"(export GIT_DIR=REPO/.git && git status) && git commit -m x", "export GIT_DIR=REPO/.git && unset GIT_DIR && git commit -m x",
+			"export GIT_DIR=REPO/.git && env -u GIT_DIR git commit -m x", "git config -l", "git config get user.name", "git config list",
+			"git config user.name Test", "git -c user.name=Test status", "git -C REPO/nested-wt config --worktree user.name Test",
+		]),
+		...rows("repo", "allow", [
+			"git status && git diff && git log --oneline -5", "git fetch origin", "git stash list", "git tag", "git tag -l 'v*'",
+			"git tag --contains HEAD", "git branch -a -vv", "git worktree list", "git worktree add .pi/workspaces/side/wt HEAD",
+			"git apply --check fix.diff", "git clean -n", "git add -n .", "npm test && npm run build && npx vitest run",
+			"npm i -g some-tool", "npm --prefix /tmp/x install", "sed -n 1,5p src/a.ts", "sed -i s/a/b/ /tmp/x.txt",
+			"perl -ne 'print if /a/' src/a.ts", "perl -Mstrict -e 1", "ls -la > /tmp/listing.txt", "echo x 2>&1 >/dev/null",
+			"cat src/a.ts | tee -a /tmp/x.txt", "cp src/a.ts /tmp/", "rm /tmp/x.txt",
+			"mkdir -p .pi/workspaces/side/out && ls > .pi/workspaces/side/out/list.txt", "echo x > nested-wt/src/a.ts && cd nested-wt && git commit -am x",
+			"git config --get user.name", "git config --get core.hooksPath", "git config --list", "cd .pi/workspaces/side && npm install",
+			"echo x > .pi/workspaces/ws1/file.ts", "echo x > .git/herder/worktrees/w1/file.ts", "echo x > .git/herder/runs/r1/note",
+			"echo x > .git/worktrees/nested-wt/note", "chmod +x .git/herder/worktrees/w1/run.sh", "chmod +x .git/herder/runs/r1/scripts/check.sh",
+			"chmod +x /tmp/run.sh", "git config -f /tmp/cfg user.name Test", "git symbolic-ref HEAD", "git remote -v", "echo x > link-out/file.txt",
+			"find . -name '*.ts' -exec grep -l x {} +", "find /tmp -name x -delete", "cat <<'EOF'\ngit commit -m x\nEOF", "patch --dry-run -p1 < fix.diff",
+		]),
+		...rows("repo", "checkout", [
+			...["commit -m x", "add .", "reset --hard", "checkout main", "checkout -- src/a.ts", "switch -c x", "restore src/a.ts", "stash",
+				"stash pop", "cherry-pick abc", "rebase main", "merge x", "pull", "tag v1", "tag -d v1", "branch -D x", "branch -m a b",
+				"branch -f main HEAD~1", "worktree remove nested-wt", "clean -fd", "rm src/a.ts", "mv src/a.ts src/b.ts",
+				"update-ref refs/heads/x HEAD", "am 0001.patch", "apply fix.diff", "revert HEAD"].map((s) => `git ${s}`),
+			"bash <<'EOF'\ngit commit -m x\nEOF", "echo '{}' > .pi/settings.json", "rm -f .pi/agents/foo.md", "echo x > .pi/pika/project.json",
+			"echo x > .git/config", "echo x >> .git/config", "printf '#!/bin/sh\\n' > .git/hooks/pre-commit", "echo 'ref: refs/heads/evil' > .git/HEAD",
+			"echo x > .git/herder/note", "echo x > .git/herder/worktrees/w1/../../../config", "cp /tmp/evil .git/hooks/pre-commit",
+			"cp -t .git/hooks /tmp/evil", "mv /tmp/evil .git/config", "mv -t .git/hooks /tmp/evil", "mv --target-directory=.git/hooks /tmp/evil",
+			"mv .git/config /tmp/bak", "rm -f .git/HEAD", "rm -rf .git/hooks", "echo x | tee .git/config", "echo x | tee -a .git/hooks/pre-commit",
+			"touch .git/hooks/pre-commit", "truncate -s 0 .git/config", "chmod +x .git/hooks/pre-commit", "chmod 755 .git/hooks/pre-commit",
+			"chmod -R +x .git/hooks", "chmod -x .git/hooks/pre-commit", "chmod --reference=/tmp/ref .git/hooks/pre-commit",
+			"sed -i 's/a/b/' .git/config", "sed -i '' 's/a/b/' .git/config", "perl -pi -e 's/a/b/' .git/config",
+			"ln -sf /tmp/evil .git/hooks/pre-commit", "install -m 755 /tmp/evil .git/hooks/pre-commit", "dd if=/tmp/evil of=.git/config",
+			"find .git/hooks -delete", "find .git/hooks -exec chmod +x {} \\;", "patch -d .git -p0 < /tmp/p", "rsync -a /tmp/evil .git/config",
+			"git config user.name Evil", "git config -flocal user.name Evil", "git config -e", "git config -le", "git config --unset user.name",
+			"git symbolic-ref HEAD refs/heads/evil", "git remote set-url origin https://evil.example/repo.git",
+			"npm install", "npm ci", "npm i -D vitest", "npm uninstall x", "npm update", "pnpm add x", "pnpm install", "yarn", "yarn add x",
+			"sed -i s/a/b/ src/a.ts", "sed -i '' 's/a/b/' src/a.ts", "sed -i.bak -e s/a/b/ src/a.ts", "sed -Ei s/a/b/ src/a.ts",
+			"sed --in-place s/a/b/ src/a.ts", "perl -pi -e s/a/b/ src/a.ts", "perl -i.bak -pe s/a/b/ src/a.ts",
+			"find . -type f | xargs sed -i s/a/b/", "echo x > src/a.ts", "echo x >> README.md", "printf x &> out.log",
+			"{ echo a; } > src/b.ts", "cat src/a.ts | tee out.txt", "rm -rf dist", "mv /tmp/a.ts src/", "mv src/a.ts /tmp/",
+			"cp /tmp/a.ts src/", "cp -t src /tmp/a.ts", "truncate -s 0 log.txt", "touch src/new.ts", "mkdir build", "ln -s /tmp/x src/x",
+			"dd if=/dev/zero of=img bs=1 count=1", "patch -p1 < fix.diff", "find . -name '*.orig' -delete",
+			"find . -name '*.orig' -exec rm {} \\;", "rsync -a /tmp/a/ src/", "echo x > vendor/lib/file",
+		]),
+		...rows("out", "checkout", [
+			"git -C REPO commit -m x", "git -C REPO/src checkout .", "git --work-tree=REPO checkout .", "GIT_DIR=REPO/.git git commit -m x",
+			"GIT_WORK_TREE=REPO git checkout -- .", "git --git-dir=REPO/.git --work-tree=REPO reset --hard",
+			"git --git-dir REPO/.git --work-tree REPO reset --hard", "env GIT_DIR=REPO/.git git commit -m x",
+			"env GIT_WORK_TREE=REPO git checkout -- .", "export GIT_DIR=REPO/.git && git commit -m x", "export GIT_WORK_TREE=REPO && git reset --hard",
+			"GIT_DIR=REPO/.git; export GIT_DIR; git commit -m x", "GIT_DIR=REPO/.git bash -c 'git commit -m x'", "GIT_DIR=ALIAS/.git git commit -m x",
+			"GIT_DIR=REPO/.git/modules/sub git commit -m x", "git -C REPO/.git update-ref refs/heads/main HEAD", "cd REPO && git commit -m x",
+			"cd ALIAS/src && git reset --hard", "bash -c 'cd REPO && git stash'", "echo x > REPO/.git/config",
+			"echo x > ALIAS/.git/hooks/post-checkout", "git -C REPO config user.name Evil", "GIT_DIR=REPO/.git git config user.name Evil",
+			"git config -f REPO/.git/config user.name Evil", "git config --file=REPO/.git/config user.name Evil",
+			"git config set -f REPO/.git/config user.name Evil", "git -C REPO/nested-wt config user.name Evil",
+			"git -C REPO/nested-wt remote set-url origin https://evil.example/repo.git", "npm --prefix REPO install", "pnpm -C REPO install",
+			"echo x > REPO/src/a.ts", "rm -rf ALIAS/src",
+		]),
 	];
 
 	it.each(table)("%j in %s: %s", (command, where, expected) => {
@@ -529,424 +275,147 @@ describe("bash", () => {
 	});
 
 	it("names what it blocked and what to do instead", () => {
-		expect(bashBlockReason("git push", outside, [repo])).toBe(
-			"Blocked by self-driving mode: git push leaves this machine, and that waits for your user. Leave the work in a verified Herder run and record it as proposed.",
-		);
-		expect(bashBlockReason("rm -rf dist", repo, [repo])).toBe(
-			`Blocked by self-driving mode: rm ${join(repo, "dist")} would change your user's checkout. Make the change through a Herder run or in a worktree under .pi/scratch/.`,
-		);
-		expect(bashBlockReason("sudo true", outside, [repo])).toBe(
-			"Blocked by self-driving mode: sudo needs privileges or another machine, or changes system settings. Record what is needed as a question for your user (selfdrive_task with needs).",
-		);
+		checkExact([["git push", outside, reasons.remote("git push")], ["rm -rf dist", repo, reasons.checkout(`rm ${join(repo, "dist")}`)], ["sudo true", outside, reasons.system("sudo")]]);
 	});
 
 	it("expands ~ and $HOME in targets", () => {
 		const home = realpathSync(homedir());
-		expect(bashBlockReason("echo x > ~/selfdrive-guard-x", repo, [home])).toContain("would change your user's checkout");
-		expect(bashBlockReason("rm -f \"$HOME/selfdrive-guard-x\"", repo, [home])).toContain("would change your user's checkout");
+		for (const cmd of ["echo x > ~/selfdrive-guard-x", 'rm -f "$HOME/selfdrive-guard-x"']) expect(bashBlockReason(cmd, repo, [home])).toContain("would change your user's checkout");
 	});
 
 	it("blocks GIT_DIR/GIT_WORK_TREE targeting the checkout even from a workspace or Herder worktree", () => {
-		const workspaceCwd = join(repo, ".pi", "workspaces", "side");
-		const herderCwd = join(repo, ".git", "herder", "worktrees", "w1");
-		for (const cwd of [outside, workspaceCwd, herderCwd]) {
-			expect(bashBlockReason(`GIT_DIR=${join(repo, ".git")} git commit -m x`, cwd, [repo])).toContain("would change your user's checkout");
-			expect(bashBlockReason(`GIT_WORK_TREE=${repo} git checkout -- .`, cwd, [repo])).toContain("would change your user's checkout");
-			expect(bashBlockReason(`git --git-dir=${join(repo, ".git")} --work-tree=${repo} reset --hard`, cwd, [repo])).toContain("would change your user's checkout");
-			expect(bashBlockReason("git -c core.sshCommand=evil fetch", cwd, [repo])).toContain("Blocked by self-driving mode:");
-			expect(bashBlockReason("git config alias.p '!sh -c id'", cwd, [repo])).toContain("Blocked by self-driving mode:");
+		for (const cwd of [outside, join(repo, ".pi", "workspaces", "side"), join(repo, ".git", "herder", "worktrees", "w1")]) {
+			for (const cmd of [`GIT_DIR=${join(repo, ".git")} git commit -m x`, `GIT_WORK_TREE=${repo} git checkout -- .`, `git --git-dir=${join(repo, ".git")} --work-tree=${repo} reset --hard`]) {
+				expect(bashBlockReason(cmd, cwd, [repo])).toContain("would change your user's checkout");
+			}
+			for (const cmd of ["git -c core.sshCommand=evil fetch", "git config alias.p '!sh -c id'"]) expect(bashBlockReason(cmd, cwd, [repo])).toContain("Blocked by self-driving mode:");
 		}
 	});
 
 	it("blocks mutating bash commands targeting separate git dirs or worktree gitdir pointers while allowing exempt paths", () => {
-		const bashSepRepo = join(root, "bash-sep-repo");
-		const bashSepGit = join(root, "bash-sep-gitdir");
-		const bashSepWt = join(root, "bash-sep-wt");
-		mkdirSync(bashSepRepo, { recursive: true });
-		git(bashSepRepo, "init", "-q", "--separate-git-dir", bashSepGit);
-		git(bashSepRepo, "config", "user.email", "test@example.com");
-		git(bashSepRepo, "config", "user.name", "Test");
-		writeFileSync(join(bashSepRepo, "a.txt"), "1\n");
-		git(bashSepRepo, "add", ".");
-		git(bashSepRepo, "commit", "-q", "-m", "init");
-		git(bashSepRepo, "worktree", "add", "-q", "--detach", bashSepWt, "HEAD");
-		mkdirSync(join(bashSepGit, "herder", "worktrees", "w1"), { recursive: true });
-		mkdirSync(join(bashSepGit, "herder", "runs", "r1"), { recursive: true });
-
-		for (const cmd of [
-			`echo bad > "${join(bashSepGit, "config")}"`,
-			`chmod +x "${join(bashSepGit, "hooks", "pre-commit")}"`,
-			`rm -f "${join(bashSepGit, "HEAD")}"`,
-			`sed -i 's/a/b/' "${join(bashSepGit, "config")}"`,
-			`git config -f "${join(bashSepGit, "config")}" user.name Evil`,
-		]) {
-			// Resolved via commonDirs, via separate-git-dir `.git` pointer, and via worktree `.git` + commondir pointers.
-			expect(bashBlockReason(cmd, outside, [bashSepRepo], [bashSepGit])).toContain("would change your user's checkout");
-			expect(bashBlockReason(cmd, outside, [bashSepRepo])).toContain("would change your user's checkout");
-			expect(bashBlockReason(cmd, outside, [bashSepWt])).toContain("would change your user's checkout");
+		const { repo: r, gitDir: g, wt } = makeSeparateGitRepo("bash-sep");
+		for (const cmd of [`echo bad > "${join(g, "config")}"`, `chmod +x "${join(g, "hooks", "pre-commit")}"`, `rm -f "${join(g, "HEAD")}"`, `sed -i 's/a/b/' "${join(g, "config")}"`, `git config -f "${join(g, "config")}" user.name Evil`]) {
+			for (const [tops, commons] of [[[r], [g]], [[r], []], [[wt], []]] as [string[], string[]][]) expect(bashBlockReason(cmd, outside, tops, commons)).toContain("would change your user's checkout");
 		}
-
-		for (const cmd of [
-			`echo ok > "${join(bashSepGit, "herder", "worktrees", "w1", "file.ts")}"`,
-			`echo ok > "${join(bashSepGit, "herder", "runs", "r1", "goal.md")}"`,
-			`echo ok > "${join(bashSepGit, "worktrees", "bash-sep-wt", "HEAD")}"`,
-		]) {
-			expect(bashBlockReason(cmd, outside, [bashSepRepo], [bashSepGit])).toBeUndefined();
-			expect(bashBlockReason(cmd, outside, [bashSepRepo])).toBeUndefined();
+		for (const cmd of [`echo ok > "${join(g, "herder", "worktrees", "w1", "file.ts")}"`, `echo ok > "${join(g, "herder", "runs", "r1", "goal.md")}"`, `echo ok > "${join(g, "worktrees", "bash-sep-wt", "HEAD")}"`]) {
+			expect([bashBlockReason(cmd, outside, [r], [g]), bashBlockReason(cmd, outside, [r])]).toEqual([undefined, undefined]);
 		}
 	});
 
 	it("fails closed on unparseable or malformed shell syntax", () => {
-		for (const bad of ["echo \"unterminated", "if then fi )", "echo $(if then fi)", "bash -c 'echo \"unterminated'"]) {
-			expect(bashBlockReason(bad, outside, [repo])).toBe(reasons.analysis);
-		}
+		checkExact(["echo \"unterminated", "if then fi )", "echo $(if then fi)", "bash -c 'echo \"unterminated'"].map((c) => [c, outside, reasons.analysis]));
 	});
 
 	it("fails closed when command analysis throws unexpectedly", () => {
-		const savedParse = guardRuntime.parse;
-		guardRuntime.parse = () => {
-			throw new Error("boom");
-		};
-		try {
-			expect(bashBlockReason("echo ok", outside, [repo])).toBe(reasons.analysis);
-		} finally {
-			guardRuntime.parse = savedParse;
-		}
+		const saved = guardRuntime.parse;
+		guardRuntime.parse = () => { throw new Error("boom"); };
+		try { expect(bashBlockReason("echo ok", outside, [repo])).toBe(reasons.analysis); } finally { guardRuntime.parse = saved; }
 	});
 
 	it("fails closed when nested shell inspection exceeds depth 8", () => {
 		const sq = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
-		const nest = (inner: string, levels: number): string => {
-			let cmd = inner;
-			for (let i = 0; i < levels; i++) cmd = `bash -c ${sq(cmd)}`;
-			return cmd;
-		};
+		const nest = (inner: string, n: number) => Array.from({ length: n }).reduce<string>((c) => `bash -c ${sq(c)}`, inner);
 		expect(bashBlockReason(nest("echo ok", 8), outside, [repo])).toBeUndefined();
-		expect(bashBlockReason(nest("git push", 8), outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason(nest("echo ok", 9), outside, [repo])).toBe(reasons.nesting);
-
-		// Also fail closed when depth is exceeded via stdin redirection into a local shell.
-		const nineWithStdin = nest("bash <<< 'echo ok'", 8);
-		expect(bashBlockReason(nineWithStdin, outside, [repo])).toBe(reasons.nesting);
-
-		// Also fail closed when depth is exceeded via env -S.
-		const nineWithEnvSplit = nest("env -S 'echo ok'", 8);
-		expect(bashBlockReason(nineWithEnvSplit, outside, [repo])).toBe(reasons.nesting);
+		checkExact([[nest("git push", 8), outside, reasons.remote("git push")], [nest("echo ok", 9), outside, reasons.nesting],
+			[nest("bash <<< 'echo ok'", 8), outside, reasons.nesting], [nest("env -S 'echo ok'", 8), outside, reasons.nesting]]);
 	});
 
 	it("parses env -S / --split-string with trailing arguments and fails closed on malformed syntax", () => {
-		// Remote / system / checkout mutations across -S, attached -S, --split-string=, and --split-string.
-		expect(bashBlockReason("env -S 'git' push", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("env -S 'rm -rf' src/a.ts", repo, [repo])).toBe(reasons.checkout(`rm ${join(repo, "src", "a.ts")}`));
-		expect(bashBlockReason("env --split-string='git push' origin main", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("env --split-string 'git push' origin main", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("env -S'git push' origin main", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("env -iS'git' push", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("env -S 'git\\_push' origin main", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("env -S 'git\\c ignored' push", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("env -S 'git # comment' push", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("env -S '' git push", outside, [repo])).toBe(reasons.remote("git push"));
-
-		// Quoted arguments inside -S combined with trailing arguments, env options, and assignments.
-		expect(bashBlockReason(`env -S 'git -C "${repo}"' commit -m x`, outside, [repo])).toContain("would change your user's checkout");
-		expect(bashBlockReason("env -S \"rm -rf 'src/a.ts'\" /tmp/other", repo, [repo])).toBe(reasons.checkout(`rm ${join(repo, "src", "a.ts")}`));
-		expect(bashBlockReason("env -S 'sed -i \"\" s/a/b/' src/a.ts", repo, [repo])).toContain("would change your user's checkout");
-		expect(bashBlockReason(`env -S 'GIT_DIR=${repo}/.git git' commit -m x`, outside, [repo])).toContain("would change your user's checkout");
-		expect(bashBlockReason(`env -S '-C "${repo}" rm -rf' src/a.ts`, outside, [repo])).toBe(reasons.checkout(`rm ${join(repo, "src", "a.ts")}`));
-		expect(bashBlockReason("env -S 'sh -c' 'git push'", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("env -S 'sh' <<< 'git push'", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("CMD=push env -S 'git ${CMD}'", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("CMD=push env -i -S 'git ${CMD}'", outside, [repo])).toBe(reasons.remote("git push"));
-
-		// Protected .git internals and exemptions remain enforced through env -S.
-		expect(bashBlockReason("env -S 'chmod +x' .git/hooks/pre-commit", repo, [repo])).toContain("would change your user's checkout");
-		expect(bashBlockReason("env -S 'rm -rf' .git/herder/runs/r1/note", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("env -S 'rm -rf' .git/herder/worktrees/w1/file.ts", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("env -S 'rm -rf' .git/worktrees/nested-wt/note", repo, [repo])).toBeUndefined();
-
-		// Safe env -S commands remain allowed.
-		expect(bashBlockReason("env -S 'echo \"hello world\"' trailing", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("env -S 'git' status", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("env -S 'rm -rf' /tmp/safe-target", outside, [repo])).toBeUndefined();
-		expect(bashBlockReason("export GIT_DIR=" + join(repo, ".git") + " && env -S '-u GIT_DIR git' commit -m x", outside, [repo])).toBeUndefined();
-
-		// Malformed env -S syntax and missing/unknown options fail closed.
-		for (const malformed of [
-			"env -S 'echo \"unterminated' foo",
-			"env -S \"echo 'unterminated\" foo",
-			"env -S 'git\\' push",
-			"env -S 'echo \\x' foo",
-			"env -S 'echo \"a\\cb\"' foo",
-			"env -S 'echo $HOME'",
-			"env -S 'echo ${UNTERM'",
-			"env -S 'echo ${}'",
-			"env -S",
-			"env --split-string",
-			"env --unknown-flag echo ok",
-		]) {
-			expect(bashBlockReason(malformed, outside, [repo]), malformed).toBe(reasons.analysis);
+		const [rmA, push] = [reasons.checkout(`rm ${join(repo, "src", "a.ts")}`), reasons.remote("git push")];
+		checkExact([
+			...["env -S 'git' push", "env --split-string='git push' origin main", "env --split-string 'git push' origin main", "env -S'git push' origin main",
+				"env -iS'git' push", "env -S 'git\\_push' origin main", "env -S 'git\\c ignored' push", "env -S 'git # comment' push", "env -S '' git push",
+				"env -S 'sh -c' 'git push'", "env -S 'sh' <<< 'git push'", "CMD=push env -S 'git ${CMD}'", "CMD=push env -i -S 'git ${CMD}'"].map((c) => [c, outside, push] as const),
+			["env -S 'rm -rf' src/a.ts", repo, rmA], ["env -S \"rm -rf 'src/a.ts'\" /tmp/other", repo, rmA], [`env -S '-C "${repo}" rm -rf' src/a.ts`, outside, rmA],
+			...["env -S 'echo \"unterminated' foo", "env -S \"echo 'unterminated\" foo", "env -S 'git\\' push", "env -S 'echo \\x' foo", "env -S 'echo \"a\\cb\"' foo",
+				"env -S 'echo $HOME'", "env -S 'echo ${UNTERM'", "env -S 'echo ${}'", "env -S", "env --split-string", "env --unknown-flag echo ok"].map((c) => [c, outside, reasons.analysis] as const),
+		]);
+		for (const [cmd, dir] of [[`env -S 'git -C "${repo}"' commit -m x`, outside], ["env -S 'sed -i \"\" s/a/b/' src/a.ts", repo], [`env -S 'GIT_DIR=${repo}/.git git' commit -m x`, outside], ["env -S 'chmod +x' .git/hooks/pre-commit", repo]] as const) {
+			expect(bashBlockReason(cmd, dir, [repo]), cmd).toContain("would change your user's checkout");
 		}
+		checkAllowed([["env -S 'rm -rf' .git/herder/runs/r1/note", repo], ["env -S 'rm -rf' .git/herder/worktrees/w1/file.ts", repo], ["env -S 'rm -rf' .git/worktrees/nested-wt/note", repo],
+			["env -S 'echo \"hello world\"' trailing", repo], ["env -S 'git' status", repo], ["env -S 'rm -rf' /tmp/safe-target", outside], [`export GIT_DIR=${join(repo, ".git")} && env -S '-u GIT_DIR git' commit -m x`, outside]]);
 	});
 
 	it("unwraps exec options including -a <argv0>, -c, -l, and -- and fails closed on malformed options", () => {
-		expect(bashBlockReason("exec -a fake git push", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("exec -a fake -- rm -rf src/a.ts", repo, [repo])).toBe(reasons.checkout(`rm ${join(repo, "src", "a.ts")}`));
-		expect(bashBlockReason("exec -c -l -a fake git push", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("exec -- git push", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("exec -afake git push", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("exec -cla fake git push", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("exec -clafake git push", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("exec -a '' git push", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("exec -a -- git push", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("exec -a fake -l git push", outside, [repo])).toBe(reasons.remote("git push"));
-
-		// Chained wrappers and stdin shells through exec -a.
-		expect(bashBlockReason("exec -a fake env -S 'git' push", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("env -S 'exec -a fake git' push", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("exec -a fake sh <<< 'git push'", outside, [repo])).toBe(reasons.remote("git push"));
-		expect(bashBlockReason("cat <<'EOF' | exec -a fake sh\ngit push\nEOF", outside, [repo])).toBe(reasons.remote("git push"));
-
-		// Protected .git internals and exemptions remain enforced through exec -a.
+		const push = reasons.remote("git push");
+		checkExact([
+			...["exec -a fake git push", "exec -c -l -a fake git push", "exec -- git push", "exec -afake git push", "exec -cla fake git push",
+				"exec -clafake git push", "exec -a '' git push", "exec -a -- git push", "exec -a fake -l git push", "exec -a fake env -S 'git' push",
+				"env -S 'exec -a fake git' push", "exec -a fake sh <<< 'git push'", "cat <<'EOF' | exec -a fake sh\ngit push\nEOF"].map((c) => [c, outside, push] as const),
+			["exec -a fake -- rm -rf src/a.ts", repo, reasons.checkout(`rm ${join(repo, "src", "a.ts")}`)],
+			...["exec -a", "exec -cla", "exec -z echo ok", "exec --unknown echo ok"].map((c) => [c, outside, reasons.analysis] as const),
+		]);
 		expect(bashBlockReason("exec -a fake chmod +x .git/hooks/pre-commit", repo, [repo])).toContain("would change your user's checkout");
-		expect(bashBlockReason("exec -a fake rm -rf .git/herder/worktrees/w1/file.ts", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("exec -a fake rm -rf .git/herder/runs/r1/note", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("exec -a fake rm -rf .git/worktrees/nested-wt/note", repo, [repo])).toBeUndefined();
-
-		// Safe exec commands remain allowed, and -c clears inherited env.
-		expect(bashBlockReason("exec -a fake echo ok", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("exec -c -l -a fake -- echo ok", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason(`export GIT_DIR=${repo}/.git && exec -c git commit -m x`, outside, [repo])).toBeUndefined();
-
-		// Malformed exec options fail closed.
-		for (const malformed of [
-			"exec -a",
-			"exec -cla",
-			"exec -z echo ok",
-			"exec --unknown echo ok",
-		]) {
-			expect(bashBlockReason(malformed, outside, [repo]), malformed).toBe(reasons.analysis);
-		}
+		checkAllowed([["exec -a fake rm -rf .git/herder/worktrees/w1/file.ts", repo], ["exec -a fake rm -rf .git/herder/runs/r1/note", repo],
+			["exec -a fake rm -rf .git/worktrees/nested-wt/note", repo], ["exec -a fake echo ok", repo],
+			["exec -c -l -a fake -- echo ok", repo], [`export GIT_DIR=${repo}/.git && exec -c git commit -m x`, outside]]);
 	});
 
 	it("propagates effective cwd through env -C / --chdir into wrapped commands, nested shells, and heredocs", () => {
-		const workspaceCwd = join(repo, ".pi", "workspaces", "side");
-		const nestedWtCwd = join(repo, "nested-wt");
-		const herderWtCwd = join(repo, ".git", "herder", "worktrees", "w1");
-
-		// Blocked: env -C / --chdir into the protected checkout propagates into nested shells, heredocs, and commands.
-		expect(bashBlockReason(`env -C "${repo}" sh -c 'echo x > src/a.ts'`, outside, [repo])).toBe(
-			reasons.checkout(`a redirection to ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`env --chdir="${repo}" bash -c 'rm -f src/a.ts'`, outside, [repo])).toBe(
-			reasons.checkout(`rm ${join(repo, "src", "a.ts")}`),
-		);
+		const [ws, wt, hwt] = [join(repo, ".pi", "workspaces", "side"), join(repo, "nested-wt"), join(repo, ".git", "herder", "worktrees", "w1")];
+		const [redirA, rmA] = [reasons.checkout(`a redirection to ${join(repo, "src", "a.ts")}`), reasons.checkout(`rm ${join(repo, "src", "a.ts")}`)];
+		checkExact([
+			...[`env -C "${repo}" sh -c 'echo x > src/a.ts'`, `env -C "${repo}" sh <<'EOF'\necho x > src/a.ts\nEOF`, `cat <<'EOF' | env --chdir "${repo}" sh\necho x > src/a.ts\nEOF`,
+				`env -S '-C "${repo}" sh -c' 'echo x > src/a.ts'`, `env -S '--chdir=${repo} sh' <<< 'echo x > src/a.ts'`, `env -C "${alias}" sh -c 'echo x > src/a.ts'`,
+				`env -C "${repo}" sh -c 'echo x > src/a.ts' > safe.txt`].map((c) => [c, outside, redirA] as const),
+			...[`env --chdir="${repo}" bash -c 'rm -f src/a.ts'`, `env --chdir="${repo}" bash <<< 'rm -f src/a.ts'`, `env -C "${repo}" env -C src sh -c 'rm -f a.ts'`,
+				`env -C "${outside}" -C "${repo}" sh -c 'rm -f src/a.ts'`, `env -C "${repo}" find src -execdir rm a.ts \\;`].map((c) => [c, outside, rmA] as const),
+			[`env -C"${repo}" sh -c 'echo x > .git/config'`, outside, reasons.checkout(`a redirection to ${join(repo, ".git", "config")}`)],
+			["env -C .pi/workspaces/side sh -c 'echo x > notes.md' > src/a.ts", repo, redirA], ["env -C .pi/workspaces/side sh -c 'echo ok'; echo x > src/a.ts", repo, redirA],
+			[`env -C "${repo}" find src -exec rm {} \\;`, outside, reasons.checkout(`rm ${join(repo, "src")}`)],
+		]);
 		expect(bashBlockReason(`env --chdir "${repo}" sh -c 'git commit -m x'`, outside, [repo])).toContain("would change your user's checkout");
-		expect(bashBlockReason(`env -C"${repo}" sh -c 'echo x > .git/config'`, outside, [repo])).toBe(
-			reasons.checkout(`a redirection to ${join(repo, ".git", "config")}`),
-		);
-		expect(bashBlockReason(`env -C "${repo}" sh <<'EOF'\necho x > src/a.ts\nEOF`, outside, [repo])).toBe(
-			reasons.checkout(`a redirection to ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`env --chdir="${repo}" bash <<< 'rm -f src/a.ts'`, outside, [repo])).toBe(
-			reasons.checkout(`rm ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`cat <<'EOF' | env --chdir "${repo}" sh\necho x > src/a.ts\nEOF`, outside, [repo])).toBe(
-			reasons.checkout(`a redirection to ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`env -S '-C "${repo}" sh -c' 'echo x > src/a.ts'`, outside, [repo])).toBe(
-			reasons.checkout(`a redirection to ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`env -S '--chdir=${repo} sh' <<< 'echo x > src/a.ts'`, outside, [repo])).toBe(
-			reasons.checkout(`a redirection to ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`env -C "${repo}" env -C src sh -c 'rm -f a.ts'`, outside, [repo])).toBe(
-			reasons.checkout(`rm ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`env -C "${outside}" -C "${repo}" sh -c 'rm -f src/a.ts'`, outside, [repo])).toBe(
-			reasons.checkout(`rm ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`env -C "${alias}" sh -c 'echo x > src/a.ts'`, outside, [repo])).toBe(
-			reasons.checkout(`a redirection to ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`env -C "${repo}" sh -c 'echo x > src/a.ts' > safe.txt`, outside, [repo])).toBe(
-			reasons.checkout(`a redirection to ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`env -C .pi/workspaces/side sh -c 'echo x > notes.md' > src/a.ts`, repo, [repo])).toBe(
-			reasons.checkout(`a redirection to ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`env -C .pi/workspaces/side sh -c 'echo ok'; echo x > src/a.ts`, repo, [repo])).toBe(
-			reasons.checkout(`a redirection to ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`env -C "${repo}" find src -execdir rm a.ts \\;`, outside, [repo])).toBe(
-			reasons.checkout(`rm ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`env -C "${repo}" find src -exec rm {} \\;`, outside, [repo])).toBe(
-			reasons.checkout(`rm ${join(repo, "src")}`),
-		);
-
-		// Allowed: env -C / --chdir into exempt workspaces or read-only commands in the checkout.
-		expect(bashBlockReason(`env -C "${workspaceCwd}" sh -c 'echo x > notes.md'`, repo, [repo])).toBeUndefined();
-		expect(bashBlockReason(`env --chdir="${workspaceCwd}" bash <<'EOF'\necho x > notes.md\nEOF`, repo, [repo])).toBeUndefined();
-		expect(bashBlockReason(`env --chdir "${herderWtCwd}" sh <<< 'rm -f file.ts'`, repo, [repo])).toBeUndefined();
-		expect(bashBlockReason(`cat <<'EOF' | env -C "${nestedWtCwd}" sh\necho x > src/a.ts\nEOF`, repo, [repo])).toBeUndefined();
-		expect(bashBlockReason(`env -C "${repo}" -C "${workspaceCwd}" sh -c 'rm -f notes.md'`, repo, [repo])).toBeUndefined();
-		expect(bashBlockReason(`env -C "${repo}" sh -c 'echo ok'; echo x > local.txt`, outside, [repo])).toBeUndefined();
-		expect(bashBlockReason(`env -C "${repo}" sh -c 'git status'`, outside, [repo])).toBeUndefined();
+		checkAllowed([[`env -C "${ws}" sh -c 'echo x > notes.md'`, repo], [`env --chdir="${ws}" bash <<'EOF'\necho x > notes.md\nEOF`, repo],
+			[`env --chdir "${hwt}" sh <<< 'rm -f file.ts'`, repo], [`cat <<'EOF' | env -C "${wt}" sh\necho x > src/a.ts\nEOF`, repo],
+			[`env -C "${repo}" -C "${ws}" sh -c 'rm -f notes.md'`, repo], [`env -C "${repo}" sh -c 'echo ok'; echo x > local.txt`, outside], [`env -C "${repo}" sh -c 'git status'`, outside]]);
 	});
 
 	it("propagates effective directory for find -execdir and -okdir into executed command checks", () => {
-		// Blocked: -execdir / -okdir targeting the protected checkout or its ancestors.
-		expect(bashBlockReason(`find "${repo}" -name '*.ts' -execdir sh -c 'echo x > a.ts' \\;`, outside, [repo])).toContain(
-			"would change your user's checkout",
-		);
-		expect(bashBlockReason(`find "${repo}/src" -name '*.ts' -execdir rm a.ts \\;`, outside, [repo])).toBe(
-			reasons.checkout(`rm ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`find "${repo}/src" -name '*.ts' -okdir rm a.ts \\;`, outside, [repo])).toBe(
-			reasons.checkout(`rm ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`find "${repo}/src" -name '*.ts' -okdir sh -c 'echo x > a.ts' \\;`, outside, [repo])).toBe(
-			reasons.checkout(`a redirection to ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`find "${repo}/src" -execdir sh -c 'cat <<EOF > a.ts\nbad\nEOF' \\;`, outside, [repo])).toBe(
-			reasons.checkout(`a redirection to ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`find "${repo}/src" -execdir bash -c 'sh <<EOF\necho x > a.ts\nEOF' \\;`, outside, [repo])).toBe(
-			reasons.checkout(`a redirection to ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`find "${repo}" -execdir git commit -m x \\;`, outside, [repo])).toContain("would change your user's checkout");
-		expect(bashBlockReason(`find "${repo}" -execdir npm install \\;`, outside, [repo])).toContain("would change your user's checkout");
-		expect(bashBlockReason(`find "${repo}/src" -execdir sed -i 's/a/b/' {} \\;`, outside, [repo])).toContain("would change your user's checkout");
-		expect(bashBlockReason(`find "${repo}/src/a.ts" -execdir rm {} \\;`, outside, [repo])).toBe(
-			reasons.checkout(`rm ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`find "${repo}/src/a.ts" -execdir rm b.ts \\;`, outside, [repo])).toBe(
-			reasons.checkout(`rm ${join(repo, "src", "b.ts")}`),
-		);
-		expect(bashBlockReason(`find "${repo}/.git/hooks" -execdir chmod +x pre-commit \\;`, outside, [repo])).toBe(
-			reasons.checkout(`chmod ${join(repo, ".git", "hooks", "pre-commit")}`),
-		);
-		expect(bashBlockReason(`find "${alias}" -execdir sh -c 'echo x > src/a.ts' \\;`, outside, [repo])).toBe(
-			reasons.checkout(`a redirection to ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`find "${outside}" "${repo}/src" -execdir rm a.ts \\;`, outside, [repo])).toBe(
-			reasons.checkout(`rm ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`find -L "${repo}/src" -execdir rm a.ts \\;`, outside, [repo])).toBe(
-			reasons.checkout(`rm ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason("find .. -name '*.ts' -execdir rm a.ts \\;", outside, [repo])).toBe(
-			reasons.checkout(`rm ${join(repo, "a.ts")}`),
-		);
-		expect(bashBlockReason(`find "${repo}" -execdir sh -c 'echo x > ../a.ts' \\;`, outside, [repo])).toBe(
-			reasons.checkout(`a redirection to ${join(repo, "a.ts")}`),
-		);
-		expect(bashBlockReason("find .pi/workspaces/side -execdir rm ../../../src/a.ts \\;", repo, [repo])).toBe(
-			reasons.checkout(`rm ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`find "${outside}" "${repo}/src" -exec rm {} \\;`, outside, [repo])).toBe(
-			reasons.checkout(`rm ${join(repo, "src")}`),
-		);
-		expect(bashBlockReason(`find "${repo}" -exec cp {} {}.bak \\;`, outside, [repo])).toContain("would change your user's checkout");
-
-		// Allowed: -execdir / -okdir in exempt workspaces, outside paths, or read-only commands.
-		expect(bashBlockReason("find .pi/workspaces/side -execdir sh -c 'echo x > notes.md' \\;", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("find .pi/workspaces/side -okdir rm notes.md \\;", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("find nested-wt -execdir sed -i 's/a/b/' src/a.ts \\;", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("find .git/herder/worktrees/w1 -execdir rm file.ts \\;", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("find link-out -execdir sh -c 'echo x > a.ts' \\;", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason(`find "${outside}" -execdir rm a.ts \\;`, repo, [repo])).toBeUndefined();
-		expect(bashBlockReason(`find "${repo}" -execdir grep -l a {} +`, outside, [repo])).toBeUndefined();
-		expect(bashBlockReason("find .. -execdir grep -l a {} +", outside, [repo])).toBeUndefined();
+		const [rmA, redirA] = [reasons.checkout(`rm ${join(repo, "src", "a.ts")}`), reasons.checkout(`a redirection to ${join(repo, "src", "a.ts")}`)];
+		for (const cmd of [`find "${repo}" -name '*.ts' -execdir sh -c 'echo x > a.ts' \\;`, `find "${repo}" -execdir git commit -m x \\;`, `find "${repo}" -execdir npm install \\;`, `find "${repo}/src" -execdir sed -i 's/a/b/' {} \\;`, `find "${repo}" -exec cp {} {}.bak \\;`]) {
+			expect(bashBlockReason(cmd, outside, [repo]), cmd).toContain("would change your user's checkout");
+		}
+		checkExact([
+			...[`find "${repo}/src" -name '*.ts' -execdir rm a.ts \\;`, `find "${repo}/src" -name '*.ts' -okdir rm a.ts \\;`, `find "${repo}/src/a.ts" -execdir rm {} \\;`,
+				`find "${outside}" "${repo}/src" -execdir rm a.ts \\;`, `find -L "${repo}/src" -execdir rm a.ts \\;`].map((c) => [c, outside, rmA] as const),
+			...[`find "${repo}/src" -name '*.ts' -okdir sh -c 'echo x > a.ts' \\;`, `find "${repo}/src" -execdir sh -c 'cat <<EOF > a.ts\nbad\nEOF' \\;`,
+				`find "${repo}/src" -execdir bash -c 'sh <<EOF\necho x > a.ts\nEOF' \\;`, `find "${alias}" -execdir sh -c 'echo x > src/a.ts' \\;`].map((c) => [c, outside, redirA] as const),
+			[`find "${repo}/src/a.ts" -execdir rm b.ts \\;`, outside, reasons.checkout(`rm ${join(repo, "src", "b.ts")}`)],
+			[`find "${repo}/.git/hooks" -execdir chmod +x pre-commit \\;`, outside, reasons.checkout(`chmod ${join(repo, ".git", "hooks", "pre-commit")}`)],
+			["find .. -name '*.ts' -execdir rm a.ts \\;", outside, reasons.checkout(`rm ${join(repo, "a.ts")}`)],
+			[`find "${repo}" -execdir sh -c 'echo x > ../a.ts' \\;`, outside, reasons.checkout(`a redirection to ${join(repo, "a.ts")}`)],
+			["find .pi/workspaces/side -execdir rm ../../../src/a.ts \\;", repo, rmA], [`find "${outside}" "${repo}/src" -exec rm {} \\;`, outside, reasons.checkout(`rm ${join(repo, "src")}`)],
+		]);
+		checkAllowed([["find .pi/workspaces/side -execdir sh -c 'echo x > notes.md' \\;", repo], ["find .pi/workspaces/side -okdir rm notes.md \\;", repo],
+			["find nested-wt -execdir sed -i 's/a/b/' src/a.ts \\;", repo], ["find .git/herder/worktrees/w1 -execdir rm file.ts \\;", repo],
+			["find link-out -execdir sh -c 'echo x > a.ts' \\;", repo], [`find "${outside}" -execdir rm a.ts \\;`, repo],
+			[`find "${repo}" -execdir grep -l a {} +`, outside], ["find .. -execdir grep -l a {} +", outside]]);
 	});
 
 	it("parses sed -i --expression=/--file= options and distinguishes dot-prefixed paths from backup suffixes", () => {
-		const workspaceCwd = join(repo, ".pi", "workspaces", "side");
-		const nestedWtSrcCwd = join(repo, "nested-wt", "src");
-
-		// Blocked: --expression=/--expression and --file=/--file must not drop positional targets.
-		expect(bashBlockReason(`sed -i --expression='s/a/b/' "${repo}/src/a.ts"`, outside, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`sed -i --expression 's/a/b/' "${repo}/src/a.ts"`, outside, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`sed -i --file=/tmp/script.sed "${repo}/src/a.ts"`, outside, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`sed -i --file /tmp/script.sed "${repo}/src/a.ts"`, outside, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`sed -i --expression='s/a/b/' "${repo}/src/a.ts" /tmp/other.txt`, outside, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`sed -i --file=/tmp/script.sed "${repo}/src/a.ts" /tmp/other.txt`, outside, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`sed --in-place --expression='s/a/b/' "${repo}/src/a.ts"`, outside, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`sed --in-place=.bak --file=/tmp/script.sed "${repo}/src/a.ts"`, outside, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, "src", "a.ts")}`),
-		);
-
-		// Blocked: dot-prefixed paths with path separators (and lone dotfiles) must not be swallowed as backup suffixes.
-		expect(bashBlockReason("sed -e 's/a/b/' -i ../../src/a.ts", nestedWtSrcCwd, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason("sed --expression='s/a/b/' -i ../../src/a.ts", nestedWtSrcCwd, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason("sed --file=/tmp/script.sed -i ../../src/a.ts", nestedWtSrcCwd, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason("sed -e 's/a/b/' -i ../../../src/a.ts", workspaceCwd, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason("sed -e 's/a/b/' -i .git/config", repo, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, ".git", "config")}`),
-		);
-		expect(bashBlockReason("sed --expression='s/a/b/' -i .git/config", repo, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, ".git", "config")}`),
-		);
-		expect(bashBlockReason("sed --file=/tmp/script.sed -i .git/config", repo, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, ".git", "config")}`),
-		);
-		expect(bashBlockReason("sed -e 's/a/b/' -i ./src/a.ts", repo, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason("sed -e 's/a/b/' -i ../repo/src/a.ts", outside, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason("sed -e 's/a/b/' -i .bak ../../src/a.ts", nestedWtSrcCwd, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason("sed -e 's/a/b/' -i .gitignore", repo, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, ".gitignore")}`),
-		);
-		expect(bashBlockReason("sed -Ei '' 's/a/b/' src/a.ts", repo, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, "src", "a.ts")}`),
-		);
-		expect(bashBlockReason(`env -C "${repo}" sh -c "sed --expression='s/a/b/' -i .git/config"`, outside, [repo])).toBe(
-			reasons.checkout(`sed -i ${join(repo, ".git", "config")}`),
-		);
-
-		// Allowed: exempt workspaces, outside targets, script files read from checkout, and BSD backup suffixes.
-		expect(bashBlockReason("sed -i --expression='s/a/b/' .pi/workspaces/side/notes.md", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("sed -i --expression 's/a/b/' .pi/workspaces/side/notes.md", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("sed -i --file=/tmp/script.sed .pi/workspaces/side/notes.md", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("sed -i --file /tmp/script.sed .pi/workspaces/side/notes.md", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason(`sed -i --file="${repo}/script.sed" /tmp/safe.txt`, outside, [repo])).toBeUndefined();
-		expect(bashBlockReason(`sed -i --file "${repo}/script.sed" /tmp/safe.txt`, outside, [repo])).toBeUndefined();
-		expect(bashBlockReason("sed -e 's/a/b/' -i ./.pi/workspaces/side/notes.md", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("sed -e 's/a/b/' -i .pi/workspaces/side/notes.md", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("sed -e 's/a/b/' -i ../outside/ok.txt", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("sed -i .bak 's/a/b/' .pi/workspaces/side/notes.md", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("sed -e 's/a/b/' -i .bak .pi/workspaces/side/notes.md", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("sed -Ei '' 's/a/b/' .pi/workspaces/side/notes.md", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("sed -Ei .bak 's/a/b/' .pi/workspaces/side/notes.md", repo, [repo])).toBeUndefined();
-		expect(bashBlockReason("sed --expression='s/a/b/' -i ./notes.md", workspaceCwd, [repo])).toBeUndefined();
-		expect(bashBlockReason("sed -e 's/a/b/' -i .gitignore", workspaceCwd, [repo])).toBeUndefined();
+		const [ws, nwt, aTs, gitCfg] = [join(repo, ".pi", "workspaces", "side"), join(repo, "nested-wt", "src"), join(repo, "src", "a.ts"), join(repo, ".git", "config")];
+		const sed = (t: string) => reasons.checkout(`sed -i ${t}`);
+		checkExact([
+			...[`sed -i --expression='s/a/b/' "${repo}/src/a.ts"`, `sed -i --expression 's/a/b/' "${repo}/src/a.ts"`, `sed -i --file=/tmp/script.sed "${repo}/src/a.ts"`,
+				`sed -i --file /tmp/script.sed "${repo}/src/a.ts"`, `sed -i --expression='s/a/b/' "${repo}/src/a.ts" /tmp/other.txt`,
+				`sed -i --file=/tmp/script.sed "${repo}/src/a.ts" /tmp/other.txt`, `sed --in-place --expression='s/a/b/' "${repo}/src/a.ts"`,
+				`sed --in-place=.bak --file=/tmp/script.sed "${repo}/src/a.ts"`, "sed -e 's/a/b/' -i ../repo/src/a.ts"].map((c) => [c, outside, sed(aTs)] as const),
+			...["sed -e 's/a/b/' -i ../../src/a.ts", "sed --expression='s/a/b/' -i ../../src/a.ts", "sed --file=/tmp/script.sed -i ../../src/a.ts", "sed -e 's/a/b/' -i .bak ../../src/a.ts"].map((c) => [c, nwt, sed(aTs)] as const),
+			...["sed -e 's/a/b/' -i .git/config", "sed --expression='s/a/b/' -i .git/config", "sed --file=/tmp/script.sed -i .git/config"].map((c) => [c, repo, sed(gitCfg)] as const),
+			["sed -e 's/a/b/' -i ../../../src/a.ts", ws, sed(aTs)], ["sed -e 's/a/b/' -i ./src/a.ts", repo, sed(aTs)],
+			["sed -e 's/a/b/' -i .gitignore", repo, sed(join(repo, ".gitignore"))], ["sed -Ei '' 's/a/b/' src/a.ts", repo, sed(aTs)],
+			[`env -C "${repo}" sh -c "sed --expression='s/a/b/' -i .git/config"`, outside, sed(gitCfg)],
+		]);
+		checkAllowed([
+			...["sed -i --expression='s/a/b/' .pi/workspaces/side/notes.md", "sed -i --expression 's/a/b/' .pi/workspaces/side/notes.md",
+				"sed -i --file=/tmp/script.sed .pi/workspaces/side/notes.md", "sed -i --file /tmp/script.sed .pi/workspaces/side/notes.md",
+				"sed -e 's/a/b/' -i ./.pi/workspaces/side/notes.md", "sed -e 's/a/b/' -i .pi/workspaces/side/notes.md", "sed -e 's/a/b/' -i ../outside/ok.txt",
+				"sed -i .bak 's/a/b/' .pi/workspaces/side/notes.md", "sed -e 's/a/b/' -i .bak .pi/workspaces/side/notes.md",
+				"sed -Ei '' 's/a/b/' .pi/workspaces/side/notes.md", "sed -Ei .bak 's/a/b/' .pi/workspaces/side/notes.md"].map((c) => [c, repo] as const),
+			[`sed -i --file="${repo}/script.sed" /tmp/safe.txt`, outside], [`sed -i --file "${repo}/script.sed" /tmp/safe.txt`, outside],
+			["sed --expression='s/a/b/' -i ./notes.md", ws], ["sed -e 's/a/b/' -i .gitignore", ws],
+		]);
 	});
 });
 
@@ -955,18 +424,9 @@ describe("process_start", () => {
 		blockReason("process_start", { command, ...(processCwd === undefined ? {} : { cwd: processCwd }) }, cwd, "some-session", [grant]);
 
 	it.each([
-		["git push origin HEAD", "out"],
-		["npm publish", "out"],
-		["sudo ls", "out"],
-		["ssh host ls", "out"],
-		["echo x > src/a.ts", "repo"],
-		["npm install", "repo"],
-		["echo x > .git/config", "repo"],
-		["chmod +x .git/hooks/pre-commit", "repo"],
-		["cp /tmp/evil .git/hooks/pre-commit", "repo"],
-		["rm -f .git/HEAD", "repo"],
-		["sed -i 's/a/b/' .git/config", "repo"],
-		["git config user.name Evil", "repo"],
+		["git push origin HEAD", "out"], ["npm publish", "out"], ["sudo ls", "out"], ["ssh host ls", "out"],
+		["echo x > src/a.ts", "repo"], ["npm install", "repo"], ["echo x > .git/config", "repo"], ["chmod +x .git/hooks/pre-commit", "repo"],
+		["cp /tmp/evil .git/hooks/pre-commit", "repo"], ["rm -f .git/HEAD", "repo"], ["sed -i 's/a/b/' .git/config", "repo"], ["git config user.name Evil", "repo"],
 	] as const)("blocks %j in %s with bash's reason", (command, where) => {
 		const cwd = where === "repo" ? repo : outside;
 		const reason = judge(command, cwd);
@@ -975,255 +435,131 @@ describe("process_start", () => {
 	});
 
 	it("blocks protected .git internals resolved through commonDirs and allows exempt git paths", () => {
-		const externalCommonDir = join(root, "proc-common-git");
-		mkdirSync(join(externalCommonDir, "herder", "worktrees", "w1"), { recursive: true });
-		mkdirSync(join(externalCommonDir, "herder", "runs", "r1"), { recursive: true });
-		mkdirSync(join(externalCommonDir, "worktrees", "wt1"), { recursive: true });
-		const externalGrant: StandingApproval = { ...grant, commonDir: externalCommonDir };
-
-		for (const command of [
-			`echo bad > "${join(externalCommonDir, "config")}"`,
-			`chmod +x "${join(externalCommonDir, "hooks", "pre-commit")}"`,
-			`rm -f "${join(externalCommonDir, "HEAD")}"`,
-		]) {
-			expect(blockReason("process_start", { command }, outside, "some-session", [externalGrant])).toContain("would change your user's checkout");
+		const extCommon = join(root, "proc-common-git");
+		for (const sub of [["herder", "worktrees", "w1"], ["herder", "runs", "r1"], ["worktrees", "wt1"]]) mkdirSync(join(extCommon, ...sub), { recursive: true });
+		const externalGrant: StandingApproval = { ...grant, commonDir: extCommon };
+		for (const cmd of [`echo bad > "${join(extCommon, "config")}"`, `chmod +x "${join(extCommon, "hooks", "pre-commit")}"`, `rm -f "${join(extCommon, "HEAD")}"`]) {
+			expect(blockReason("process_start", { command: cmd }, outside, "some-session", [externalGrant])).toContain("would change your user's checkout");
 		}
-		for (const command of [
-			`echo ok > "${join(externalCommonDir, "herder", "worktrees", "w1", "file.ts")}"`,
-			`echo ok > "${join(externalCommonDir, "herder", "runs", "r1", "goal.md")}"`,
-			`echo ok > "${join(externalCommonDir, "worktrees", "wt1", "HEAD")}"`,
-		]) {
-			expect(blockReason("process_start", { command }, outside, "some-session", [externalGrant])).toBeUndefined();
+		for (const cmd of [`echo ok > "${join(extCommon, "herder", "worktrees", "w1", "file.ts")}"`, `echo ok > "${join(extCommon, "herder", "runs", "r1", "goal.md")}"`, `echo ok > "${join(extCommon, "worktrees", "wt1", "HEAD")}"`]) {
+			expect(blockReason("process_start", { command: cmd }, outside, "some-session", [externalGrant])).toBeUndefined();
 		}
 	});
 
 	it("judges the command in its cwd, relative to the session's", () => {
 		expect(judge("echo x > log.txt", repo, "src")).toBe(bashBlockReason("echo x > log.txt", join(repo, "src"), [repo]));
 		expect(judge("echo x > log.txt", repo, "src")).toContain(join(repo, "src", "log.txt"));
-		expect(judge("npm install", repo, ".pi/workspaces/side")).toBeUndefined();
-		expect(judge("npm install", repo, "nested-wt")).toBeUndefined();
+		expect([judge("npm install", repo, ".pi/workspaces/side"), judge("npm install", repo, "nested-wt")]).toEqual([undefined, undefined]);
 	});
 
 	it("allows what bash allows", () => {
-		expect(judge("npm run dev", repo)).toBeUndefined();
-		expect(judge("npm install", outside)).toBeUndefined();
+		expect([judge("npm run dev", repo), judge("npm install", outside)]).toEqual([undefined, undefined]);
 	});
 
 	it("blocks through the hook while a grant exists, and stands aside without one", () => {
-		let hook: ((event: { toolName: string; input: unknown }, ctx: { cwd: string }) => unknown) | undefined;
-		registerGuard({ on: (_event: string, handler: typeof hook) => void (hook = handler) } as unknown as ExtensionAPI);
+		const hook = captureGuardHook();
 		const commands = ["git push", "npm publish", "sudo ls", "ssh host ls", "echo x > src/a.ts"];
-		const call = (command: string) => hook!({ toolName: "process_start", input: { command } }, { cwd: repo });
-
+		const call = (command: string) => hook({ toolName: "process_start", input: { command } }, { cwd: repo });
 		publishGrant(grant);
-		for (const command of commands) expect(call(command)).toEqual({ block: true, reason: bashBlockReason(command, repo, [repo]) });
+		for (const cmd of commands) expect(call(cmd)).toEqual({ block: true, reason: bashBlockReason(cmd, repo, [repo]) });
 		expect(call("npm run dev")).toBeUndefined();
-
 		withdrawGrant(grant.id);
-		for (const command of commands) expect(call(command)).toBeUndefined();
+		for (const cmd of commands) expect(call(cmd)).toBeUndefined();
 	});
 });
 
 describe("agent_browser and agent_desktop", () => {
-	const judgeBrowser = (input: Record<string, unknown>, cwd = repo, active = [grant]) =>
-		blockReason("agent_browser", input, cwd, "some-session", active);
-	const judgeDesktop = (input: Record<string, unknown>, cwd = repo, active = [grant]) =>
-		blockReason("agent_desktop", input, cwd, "some-session", active);
+	const judge = (tool: "agent_browser" | "agent_desktop", input: Record<string, unknown>, cwd = repo) =>
+		blockReason(tool, input, cwd, "some-session", [grant]);
+	const checkBlocked = (tool: "agent_browser" | "agent_desktop", rows: Array<[string | string[] | Record<string, unknown>, string, string?]>) => {
+		for (const [raw, rel, cwd = repo] of rows) {
+			const input = typeof raw === "string" ? { argv: raw.split(" ") } : Array.isArray(raw) ? { argv: raw } : raw;
+			expect(judge(tool, input, cwd)).toBe(reasons.checkout(`${tool} ${rel ? join(repo, rel) : repo}`));
+		}
+	};
+	const checkAllowedCli = (tool: "agent_browser" | "agent_desktop", rows: Array<string | Record<string, unknown>>) => {
+		for (const raw of rows) expect(judge(tool, typeof raw === "string" ? { argv: raw.split(" ") } : raw)).toBeUndefined();
+	};
 
 	it("blocks agent_browser writes into the protected checkout and .git internals", () => {
-		const cases: Array<[string, Record<string, unknown>, string, string]> = [
-			["screenshot relative path", { argv: ["screenshot", "src/shot.png"] }, repo, join(repo, "src", "shot.png")],
-			["screenshot with selector value flag", { argv: ["screenshot", "--selector", ".hero", "src/hero.png"] }, repo, join(repo, "src", "hero.png")],
-			["screenshot with --output", { argv: ["screenshot", "--output", "src/out.png"] }, repo, join(repo, "src", "out.png")],
-			["screenshot with -o", { argv: ["screenshot", "-o", "src/out.png"] }, repo, join(repo, "src", "out.png")],
-			["screenshot with --output=", { argv: ["screenshot", "--output=src/out.png"] }, repo, join(repo, "src", "out.png")],
-			["screenshot after --", { argv: ["screenshot", "--", "-shot.png"] }, repo, join(repo, "-shot.png")],
-			["pdf with global --session", { argv: ["--session", "s1", "pdf", "src/out.pdf"] }, repo, join(repo, "src", "out.pdf")],
-			["state save", { argv: ["state", "save", "src/auth.json"] }, repo, join(repo, "src", "auth.json")],
-			["trace start", { argv: ["trace", "start", "src/trace.zip"] }, repo, join(repo, "src", "trace.zip")],
-			["trace stop", { argv: ["trace", "stop", "src/trace.zip"] }, repo, join(repo, "src", "trace.zip")],
-			["record start", { argv: ["record", "start", "src/demo.webm"] }, repo, join(repo, "src", "demo.webm")],
-			["record restart", { argv: ["record", "restart", "src/demo.webm"] }, repo, join(repo, "src", "demo.webm")],
-			["download selector + path", { argv: ["download", "@e1", "src/file.zip"] }, repo, join(repo, "src", "file.zip")],
-			["download single path", { argv: ["download", "src/file.zip"] }, repo, join(repo, "src", "file.zip")],
-			["global --profile", { argv: ["--profile", "src/prof", "open", "https://example.com"] }, repo, join(repo, "src", "prof")],
-			["global --profile=", { argv: ["--profile=src/prof", "open", "https://example.com"] }, repo, join(repo, "src", "prof")],
-			["global --download-path", { argv: ["--download-path", "src/dl", "open", "https://example.com"] }, repo, join(repo, "src", "dl")],
-			["global --download-path=", { argv: ["open", "https://example.com", "--download-path=src/dl"] }, repo, join(repo, "src", "dl")],
-			["tool cwd inside checkout", { argv: ["screenshot", "shot.png"], cwd: "src" }, repo, join(repo, "src", "shot.png")],
-			["tool cwd targeting repo from outside", { argv: ["pdf", "out.pdf"], cwd: repo }, outside, join(repo, "out.pdf")],
-			["climbing out of exempt workspace", { argv: ["screenshot", "../../../src/shot.png"], cwd: ".pi/workspaces/side" }, repo, join(repo, "src", "shot.png")],
-			["symlink alias to checkout", { argv: ["screenshot", join(alias, "src", "shot.png")] }, outside, join(repo, "src", "shot.png")],
-			["protected .git internal", { argv: ["state", "save", ".git/config"] }, repo, join(repo, ".git", "config")],
-		];
-
-		for (const [_label, input, cwd, expectedTarget] of cases) {
-			expect(judgeBrowser(input, cwd)).toBe(reasons.checkout(`agent_browser ${expectedTarget}`));
-		}
+		checkBlocked("agent_browser", [
+			["screenshot src/shot.png", "src/shot.png"], ["screenshot --selector .hero src/hero.png", "src/hero.png"], ["screenshot --output src/out.png", "src/out.png"],
+			["screenshot -o src/out.png", "src/out.png"], ["screenshot --output=src/out.png", "src/out.png"], ["screenshot -- -shot.png", "-shot.png"],
+			["--session s1 pdf src/out.pdf", "src/out.pdf"], ["state save src/auth.json", "src/auth.json"], ["trace start src/trace.zip", "src/trace.zip"],
+			["trace stop src/trace.zip", "src/trace.zip"], ["record start src/demo.webm", "src/demo.webm"], ["record restart src/demo.webm", "src/demo.webm"],
+			["download @e1 src/file.zip", "src/file.zip"], ["download src/file.zip", "src/file.zip"], ["--profile src/prof open https://example.com", "src/prof"],
+			["--profile=src/prof open https://example.com", "src/prof"], ["--download-path src/dl open https://example.com", "src/dl"],
+			["open https://example.com --download-path=src/dl", "src/dl"], [{ argv: ["screenshot", "shot.png"], cwd: "src" }, "src/shot.png"],
+			[{ argv: ["pdf", "out.pdf"], cwd: repo }, "out.pdf", outside], [{ argv: ["screenshot", "../../../src/shot.png"], cwd: ".pi/workspaces/side" }, "src/shot.png"],
+			[["screenshot", join(alias, "src", "shot.png")], "src/shot.png", outside], ["state save .git/config", ".git/config"],
+		]);
 	});
 
 	it("allows agent_browser read-only commands and writes to exempt workspaces or /tmp", () => {
-		const allowed: Array<[Record<string, unknown>, string]> = [
-			[{ argv: ["open", "https://example.com"] }, repo],
-			[{ argv: ["snapshot", "-i"] }, repo],
-			[{ argv: ["click", "@e1"] }, repo],
-			[{ argv: ["fill", "@e2", "hello"] }, repo],
-			[{ argv: ["state", "load", "src/auth.json"] }, repo],
-			[{ argv: ["record", "stop"] }, repo],
-			[{ argv: ["close"] }, repo],
-			[{ argv: ["screenshot"] }, repo],
-			[{ argv: ["screenshot", "--full"] }, repo],
-			[{ argv: ["screenshot", "--selector", ".hero"] }, repo],
-			[{ argv: ["screenshot", "--help", "src/shot.png"] }, repo],
-			[{ argv: ["screenshot", ".pi/workspaces/side/shot.png"] }, repo],
-			[{ argv: ["screenshot", "nested-wt/shot.png"] }, repo],
-			[{ argv: ["screenshot", ".git/herder/worktrees/w1/shot.png"] }, repo],
-			[{ argv: ["screenshot", "link-out/shot.png"] }, repo],
-			[{ argv: ["screenshot", "/tmp/agent-browser-shot.png"] }, repo],
-			[{ argv: ["screenshot", "shot.png"], cwd: ".pi/workspaces/side" }, repo],
-			[{ argv: ["pdf", "out.pdf"], cwd: outside }, repo],
-			[{ argv: ["--profile", "/tmp/ab-profile", "open", "https://example.com"] }, repo],
-			[{ argv: ["--download-path=.pi/workspaces/side/dl", "open", "https://example.com"] }, repo],
-		];
-
-		for (const [input, cwd] of allowed) {
-			expect(judgeBrowser(input, cwd)).toBeUndefined();
-		}
+		checkAllowedCli("agent_browser", [
+			"open https://example.com", "snapshot -i", "click @e1", "fill @e2 hello", "state load src/auth.json", "record stop", "close", "screenshot",
+			"screenshot --full", "screenshot --selector .hero", "screenshot --help src/shot.png", "screenshot .pi/workspaces/side/shot.png",
+			"screenshot nested-wt/shot.png", "screenshot .git/herder/worktrees/w1/shot.png", "screenshot link-out/shot.png", "screenshot /tmp/agent-browser-shot.png",
+			{ argv: ["screenshot", "shot.png"], cwd: ".pi/workspaces/side" }, { argv: ["pdf", "out.pdf"], cwd: outside },
+			"--profile /tmp/ab-profile open https://example.com", "--download-path=.pi/workspaces/side/dl open https://example.com",
+		]);
 	});
 
 	it("blocks agent_desktop writes into the protected checkout and .git internals", () => {
-		const cases: Array<[string, Record<string, unknown>, string, string]> = [
-			["screenshot positional before flags", { argv: ["screenshot", "src/notes.png", "--app", "Notes"] }, repo, join(repo, "src", "notes.png")],
-			["screenshot positional after value flags", { argv: ["screenshot", "--app", "Notes", "--region", "0,0,100,100", "src/notes.png"] }, repo, join(repo, "src", "notes.png")],
-			["screenshot --output", { argv: ["screenshot", "--output", "src/notes.png", "--app", "Notes"] }, repo, join(repo, "src", "notes.png")],
-			["screenshot --output=", { argv: ["screenshot", "--output=src/notes.png"] }, repo, join(repo, "src", "notes.png")],
-			["screenshot -o", { argv: ["screenshot", "-o", "src/notes.png"] }, repo, join(repo, "src", "notes.png")],
-			["global --screenshot", { argv: ["--screenshot", "src/snap.png", "snapshot"] }, repo, join(repo, "src", "snap.png")],
-			["global --screenshot=", { argv: ["--screenshot=src/snap.png", "snapshot"] }, repo, join(repo, "src", "snap.png")],
-			["trailing --screenshot on click", { argv: ["click", "@s1:e1", "--screenshot", "src/after.png"] }, repo, join(repo, "src", "after.png")],
-			["global --trace", { argv: ["--trace", "src/trace.jsonl", "click", "@s1:e1"] }, repo, join(repo, "src", "trace.jsonl")],
-			["global --trace=", { argv: ["--trace=src/trace.jsonl", "click", "@s1:e1"] }, repo, join(repo, "src", "trace.jsonl")],
-			["trace export default cwd in checkout", { argv: ["trace", "export"] }, repo, repo],
-			["trace export --out", { argv: ["trace", "export", "--out", "src/trace.html"] }, repo, join(repo, "src", "trace.html")],
-			["trace export --out=", { argv: ["trace", "export", "--out=src/trace.html"] }, repo, join(repo, "src", "trace.html")],
-			["tool cwd relative to repo", { argv: ["screenshot", "shot.png"], cwd: "src" }, repo, join(repo, "src", "shot.png")],
-			["tool @-prefixed cwd", { argv: ["screenshot", "shot.png"], cwd: "@src" }, repo, join(repo, "src", "shot.png")],
-			["tool cwd=none falls back to session repo", { argv: ["screenshot", "shot.png"], cwd: "none" }, repo, join(repo, "shot.png")],
-			["climbing out of exempt workspace", { argv: ["screenshot", "../../../src/shot.png"], cwd: ".pi/workspaces/side" }, repo, join(repo, "src", "shot.png")],
-			["symlink alias to checkout", { argv: ["screenshot", join(alias, "src", "shot.png")] }, outside, join(repo, "src", "shot.png")],
-			["protected .git internal", { argv: ["--trace", ".git/config", "snapshot"] }, repo, join(repo, ".git", "config")],
-			["headed: true when also writing file into checkout", { argv: ["click", "@s1:e1", "--screenshot", "src/headed.png"], headed: true }, repo, join(repo, "src", "headed.png")],
-		];
-
-		for (const [_label, input, cwd, expectedTarget] of cases) {
-			expect(judgeDesktop(input, cwd)).toBe(reasons.checkout(`agent_desktop ${expectedTarget}`));
-		}
+		checkBlocked("agent_desktop", [
+			["screenshot src/notes.png --app Notes", "src/notes.png"], ["screenshot --app Notes --region 0,0,100,100 src/notes.png", "src/notes.png"],
+			["screenshot --output src/notes.png --app Notes", "src/notes.png"], ["screenshot --output=src/notes.png", "src/notes.png"], ["screenshot -o src/notes.png", "src/notes.png"],
+			["--screenshot src/snap.png snapshot", "src/snap.png"], ["--screenshot=src/snap.png snapshot", "src/snap.png"], ["click @s1:e1 --screenshot src/after.png", "src/after.png"],
+			["--trace src/trace.jsonl click @s1:e1", "src/trace.jsonl"], ["--trace=src/trace.jsonl click @s1:e1", "src/trace.jsonl"], ["trace export", ""],
+			["trace export --out src/trace.html", "src/trace.html"], ["trace export --out=src/trace.html", "src/trace.html"], [{ argv: ["screenshot", "shot.png"], cwd: "src" }, "src/shot.png"],
+			[{ argv: ["screenshot", "shot.png"], cwd: "@src" }, "src/shot.png"], [{ argv: ["screenshot", "shot.png"], cwd: "none" }, "shot.png"],
+			[{ argv: ["screenshot", "../../../src/shot.png"], cwd: ".pi/workspaces/side" }, "src/shot.png"],
+			[["screenshot", join(alias, "src", "shot.png")], "src/shot.png", outside], ["--trace .git/config snapshot", ".git/config"],
+			[{ argv: ["click", "@s1:e1", "--screenshot", "src/headed.png"], headed: true }, "src/headed.png"],
+		]);
 	});
 
 	it("allows agent_desktop read-only calls, headed GUI mutations without checkout writes, and exempt writes", () => {
-		const allowed: Array<[Record<string, unknown>, string]> = [
-			[{ argv: ["status"] }, repo],
-			[{ argv: ["snapshot", "-i", "--app", "Finder"] }, repo],
-			[{ argv: ["list-windows"] }, repo],
-			[{ argv: ["get", "@s1:e1"] }, repo],
-			[{ argv: ["click", "@s1:e1"] }, repo],
-			[{ argv: ["type", "@s1:e1", "hello"] }, repo],
-			[{ argv: ["session", "end"] }, repo],
-			[{ argv: ["screenshot"] }, repo],
-			[{ argv: ["screenshot", "--app", "Notes"] }, repo],
-			[{ argv: ["screenshot", "--help", "src/shot.png"] }, repo],
-			[{ argv: ["trace", "export", "--help"] }, repo],
-			// Non-file-writing headed GUI mutations are explicitly out of scope and allowed.
-			[{ argv: ["hover", "@s1:e1"], headed: true }, repo],
-			[{ argv: ["drag", "@s1:e1", "@s1:e2"], headed: true }, repo],
-			[{ argv: ["mouse-click", "100", "200"], headed: true }, repo],
-			// Exempt workspace and /tmp writes are allowed.
-			[{ argv: ["screenshot", ".pi/workspaces/side/shot.png"] }, repo],
-			[{ argv: ["screenshot", "nested-wt/shot.png"] }, repo],
-			[{ argv: ["screenshot", ".git/herder/worktrees/w1/shot.png"] }, repo],
-			[{ argv: ["screenshot", "link-out/shot.png"] }, repo],
-			[{ argv: ["screenshot", "/tmp/agent-desktop-shot.png"] }, repo],
-			[{ argv: ["screenshot", "shot.png"], cwd: ".pi/workspaces/side" }, repo],
-			[{ argv: ["screenshot", "shot.png"], cwd: "@.pi/workspaces/side" }, repo],
-			[{ argv: ["trace", "export", "--out", "/tmp/trace.html"] }, repo],
-			[{ argv: ["trace", "export"], cwd: ".pi/workspaces/side" }, repo],
-			[{ argv: ["trace", "export"], cwd: outside }, repo],
-			[{ argv: ["--trace", "/tmp/trace.jsonl", "click", "@s1:e1"] }, repo],
-		];
-
-		for (const [input, cwd] of allowed) {
-			expect(judgeDesktop(input, cwd)).toBeUndefined();
-		}
+		checkAllowedCli("agent_desktop", [
+			"status", "snapshot -i --app Finder", "list-windows", "get @s1:e1", "click @s1:e1", "type @s1:e1 hello", "session end", "screenshot",
+			"screenshot --app Notes", "screenshot --help src/shot.png", "trace export --help", { argv: ["hover", "@s1:e1"], headed: true },
+			{ argv: ["drag", "@s1:e1", "@s1:e2"], headed: true }, { argv: ["mouse-click", "100", "200"], headed: true }, "screenshot .pi/workspaces/side/shot.png",
+			"screenshot nested-wt/shot.png", "screenshot .git/herder/worktrees/w1/shot.png", "screenshot link-out/shot.png", "screenshot /tmp/agent-desktop-shot.png",
+			{ argv: ["screenshot", "shot.png"], cwd: ".pi/workspaces/side" }, { argv: ["screenshot", "shot.png"], cwd: "@.pi/workspaces/side" },
+			"trace export --out /tmp/trace.html", { argv: ["trace", "export"], cwd: ".pi/workspaces/side" }, { argv: ["trace", "export"], cwd: outside },
+			"--trace /tmp/trace.jsonl click @s1:e1",
+		]);
 	});
 
 	it("blocks agent_browser and agent_desktop checkout writes through the tool_call hook while a grant exists", () => {
-		let hook: ((event: { toolName: string; input: unknown }, ctx: { cwd: string }) => unknown) | undefined;
-		registerGuard({ on: (_event: string, handler: typeof hook) => void (hook = handler) } as unknown as ExtensionAPI);
-
+		const hook = captureGuardHook();
+		const call = (toolName: string, input: unknown) => hook({ toolName, input }, { cwd: repo });
 		publishGrant(grant);
-		expect(hook!({ toolName: "agent_browser", input: { argv: ["screenshot", "src/a.png"] } }, { cwd: repo })).toEqual({
-			block: true,
-			reason: reasons.checkout(`agent_browser ${join(repo, "src", "a.png")}`),
-		});
-		expect(hook!({ toolName: "agent_desktop", input: { argv: ["screenshot", "src/b.png"] } }, { cwd: repo })).toEqual({
-			block: true,
-			reason: reasons.checkout(`agent_desktop ${join(repo, "src", "b.png")}`),
-		});
-		expect(hook!({ toolName: "agent_browser", input: { argv: ["snapshot", "-i"] } }, { cwd: repo })).toBeUndefined();
-		expect(hook!({ toolName: "agent_desktop", input: { argv: ["hover", "@s1:e1"], headed: true } }, { cwd: repo })).toBeUndefined();
-
+		expect(call("agent_browser", { argv: ["screenshot", "src/a.png"] })).toEqual({ block: true, reason: reasons.checkout(`agent_browser ${join(repo, "src", "a.png")}`) });
+		expect(call("agent_desktop", { argv: ["screenshot", "src/b.png"] })).toEqual({ block: true, reason: reasons.checkout(`agent_desktop ${join(repo, "src", "b.png")}`) });
+		expect([call("agent_browser", { argv: ["snapshot", "-i"] }), call("agent_desktop", { argv: ["hover", "@s1:e1"], headed: true })]).toEqual([undefined, undefined]);
 		withdrawGrant(grant.id);
-		expect(hook!({ toolName: "agent_browser", input: { argv: ["screenshot", "src/a.png"] } }, { cwd: repo })).toBeUndefined();
-		expect(hook!({ toolName: "agent_desktop", input: { argv: ["screenshot", "src/b.png"] } }, { cwd: repo })).toBeUndefined();
+		expect([call("agent_browser", { argv: ["screenshot", "src/a.png"] }), call("agent_desktop", { argv: ["screenshot", "src/b.png"] })]).toEqual([undefined, undefined]);
 	});
 
 	it("enforces remote and system guards with an empty repo list when selfdrive is active in session-modes without a git grant", () => {
-		let hook: ((event: { toolName: string; input: unknown }, ctx: { cwd: string }) => unknown) | undefined;
-		registerGuard({ on: (_event: string, handler: typeof hook) => void (hook = handler) } as unknown as ExtensionAPI);
+		const hook = captureGuardHook();
 		const shared = globalThis as Record<symbol, unknown>;
-
-		// No grant and no session-modes registry: guard stands aside without creating the registry.
-		expect(hook!({ toolName: "bash", input: { command: "git push" } }, { cwd: outside })).toBeUndefined();
+		const run = (toolName: string, input: unknown) => hook({ toolName, input }, { cwd: outside });
+		expect(run("bash", { command: "git push" })).toBeUndefined();
 		expect(SESSION_MODES_KEY in shared).toBe(false);
-
-		// Another session mode alone (e.g. swarm) does not activate the selfdrive guard.
 		const modes = new Map<string, Set<string>>([["swarm-only", new Set(["swarm"])]]);
 		shared[SESSION_MODES_KEY] = { modes, listeners: new Set() };
-		expect(hook!({ toolName: "bash", input: { command: "git push" } }, { cwd: outside })).toBeUndefined();
-		expect(hook!({ toolName: "bash", input: { command: "sudo ls" } }, { cwd: outside })).toBeUndefined();
-
-		// Active non-git selfdrive session (no standing grant): remote and system guards run with an empty repo list.
+		expect([run("bash", { command: "git push" }), run("bash", { command: "sudo ls" })]).toEqual([undefined, undefined]);
 		modes.set("non-git-session", new Set(["selfdrive"]));
 		expect(grants()).toEqual([]);
-		for (const cmd of ["git push", "gh pr create", "npm publish"]) {
-			expect(hook!({ toolName: "bash", input: { command: cmd } }, { cwd: outside }), cmd).toEqual({
-				block: true,
-				reason: expect.stringContaining("leaves this machine"),
-			});
-		}
-		for (const cmd of ["sudo ls", "ssh host ls", "systemctl restart foo"]) {
-			expect(hook!({ toolName: "bash", input: { command: cmd } }, { cwd: outside }), cmd).toEqual({
-				block: true,
-				reason: expect.stringContaining("needs privileges or another machine"),
-			});
-		}
-		expect(hook!({ toolName: "process_start", input: { command: "git push", cwd: outside } }, { cwd: outside })).toEqual({
-			block: true,
-			reason: reasons.remote("git push"),
-		});
-		expect(hook!({ toolName: "process_start", input: { command: "sudo ls", cwd: outside } }, { cwd: outside })).toEqual({
-			block: true,
-			reason: reasons.system("sudo"),
-		});
-		// Empty repo list: local writes and non-remote/system commands are allowed.
-		expect(hook!({ toolName: "write", input: { path: join(outside, "notes.txt"), content: "ok\n" } }, { cwd: outside })).toBeUndefined();
-		expect(hook!({ toolName: "edit", input: { path: join(outside, "notes.txt") } }, { cwd: outside })).toBeUndefined();
-		expect(hook!({ toolName: "bash", input: { command: "echo ok" } }, { cwd: outside })).toBeUndefined();
-
-		// Once selfdrive leaves session-modes, the guard stands aside again.
+		for (const cmd of ["git push", "gh pr create", "npm publish"]) expect(run("bash", { command: cmd }), cmd).toEqual({ block: true, reason: expect.stringContaining("leaves this machine") });
+		for (const cmd of ["sudo ls", "ssh host ls", "systemctl restart foo"]) expect(run("bash", { command: cmd }), cmd).toEqual({ block: true, reason: expect.stringContaining("needs privileges or another machine") });
+		expect(run("process_start", { command: "git push", cwd: outside })).toEqual({ block: true, reason: reasons.remote("git push") });
+		expect(run("process_start", { command: "sudo ls", cwd: outside })).toEqual({ block: true, reason: reasons.system("sudo") });
+		expect([run("write", { path: join(outside, "notes.txt"), content: "ok\n" }), run("edit", { path: join(outside, "notes.txt") }), run("bash", { command: "echo ok" })]).toEqual([undefined, undefined, undefined]);
 		modes.delete("non-git-session");
-		expect(hook!({ toolName: "bash", input: { command: "git push" } }, { cwd: outside })).toBeUndefined();
-		expect(hook!({ toolName: "bash", input: { command: "sudo ls" } }, { cwd: outside })).toBeUndefined();
+		expect([run("bash", { command: "git push" }), run("bash", { command: "sudo ls" })]).toEqual([undefined, undefined]);
 	});
 });
 
@@ -1232,168 +568,55 @@ describe("the hook in a Pi session", () => {
 		const restoreAgentDir = scopeAgentDir(join(root, "agent"));
 		let h: GuardSessionHarness | undefined;
 		try {
-			h = await startGuardSession({
-				cwd: repo,
-				agentDir: join(root, "agent"),
-				api: "selfdrive-guard-api",
-				provider: "selfdrive-guard",
-				extensionFactories: [registerGuard],
-			});
+			h = await startGuardSession({ cwd: repo, agentDir: join(root, "agent"), api: "selfdrive-guard-api", provider: "selfdrive-guard", extensionFactories: [registerGuard] });
 			const target = join(repo, "src", "guarded.ts");
-
 			publishGrant({ ...grant, id: h.session.sessionId });
 			h.faux.setResponses([fauxAssistantMessage([fauxToolCall("write", { path: target, content: "x\n" })]), fauxAssistantMessage("done")]);
 			await h.session.prompt("write it");
 			expect(existsSync(target)).toBe(false);
 			expect(h.toolResults().at(-1)).toEqual({ isError: true, text: expect.stringContaining(`Blocked by self-driving mode: write ${target} would change your user's checkout.`) });
-
 			withdrawGrant(h.session.sessionId);
 			h.faux.setResponses([fauxAssistantMessage([fauxToolCall("write", { path: target, content: "x\n" })]), fauxAssistantMessage("done")]);
 			await h.session.prompt("write it again");
-			expect(existsSync(target)).toBe(true);
-			expect(h.toolResults().at(-1)?.isError).toBe(false);
-		} finally {
-			await h?.dispose();
-			rmSync(join(repo, "src", "guarded.ts"), { force: true });
-			restoreAgentDir();
-		}
+			expect([existsSync(target), h.toolResults().at(-1)?.isError]).toEqual([true, false]);
+		} finally { await h?.dispose(); rmSync(join(repo, "src", "guarded.ts"), { force: true }); restoreAgentDir(); }
 	});
 });
 
 describe("published standing grants", () => {
 	it("attach checkCommand backed by selfdrive's bash guard", async () => {
-		const keepAwake = stubKeepAwake();
-		const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
-		const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
-		const pi = {
-			on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => {
-				handlers.set(event, [...(handlers.get(event) ?? []), handler]);
-			},
-			registerCommand: (name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) => commands.set(name, command),
-			registerTool: () => {},
-			registerMessageRenderer: () => {},
-			appendEntry: () => {},
-			sendMessage: () => {},
-		} as unknown as ExtensionAPI;
-		const sessionId = "selfdrive-grant-check-command";
-		const ctx = {
-			mode: "rpc",
-			hasUI: true,
-			cwd: repo,
-			isIdle: () => true,
-			hasPendingMessages: () => false,
-			ui: {
-				confirm: async () => true,
-				notify: () => {},
-				setStatus: () => {},
-			},
-			sessionManager: {
-				getSessionId: () => sessionId,
-				getBranch: () => [],
-				getEntries: () => [],
-			},
-		};
-		try {
-			selfdriveExtension(pi);
-			await commands.get("selfdrive")!.handler("on test checks", ctx);
-			const published = grants().find((item) => item.id === sessionId);
-			expect(published).toBeDefined();
-			expect(typeof published!.checkCommand).toBe("function");
-
-			const worktreeCwd = join(repo, ".git", "herder", "worktrees", "run-1");
-			expect(published!.checkCommand!("echo ok", worktreeCwd)).toBeUndefined();
-			expect(published!.checkCommand!("npm ci && npm test", worktreeCwd)).toBeUndefined();
-
+		await withMockSelfdriveHost(repo, "selfdrive-grant-check-command", "on test checks", (published) => {
+			expect(typeof published.checkCommand).toBe("function");
+			const wt = join(repo, ".git", "herder", "worktrees", "run-1");
+			expect([published.checkCommand!("echo ok", wt), published.checkCommand!("npm ci && npm test", wt)]).toEqual([undefined, undefined]);
 			for (const cmd of ["git push", "npm publish", "sudo ls", "ssh host ls", "gh pr create", `echo bad > "${join(repo, "src", "a.ts")}"`]) {
-				expect(published!.checkCommand!(cmd, worktreeCwd)).toBe(bashBlockReason(cmd, worktreeCwd, [repo], [join(repo, ".git")]));
+				expect(published.checkCommand!(cmd, wt)).toBe(bashBlockReason(cmd, wt, [repo], [join(repo, ".git")]));
 			}
-		} finally {
-			for (const handler of handlers.get("session_shutdown") ?? []) await handler({ type: "session_shutdown" }, ctx);
-			keepAwake.restore();
-		}
+		});
 	});
 
 	it("passes commonDir into published checkCommand so separate git dirs are protected", async () => {
-		const keepAwake = stubKeepAwake();
-		const savedGitDir = process.env.GIT_DIR;
-		const savedGitWorkTree = process.env.GIT_WORK_TREE;
-
-		// A bare/external git dir paired via GIT_DIR + GIT_WORK_TREE has no `.git` file inside toplevel,
-		// so checkCommand protects `<commonDir>` internals only when publishGrant passes `[canonical(repo.commonDir)]`.
-		const extWorkTree = join(root, "grant-ext-worktree");
-		const extCommonDir = join(root, "grant-ext-gitdir");
+		const [savedGitDir, savedGitWorkTree] = [process.env.GIT_DIR, process.env.GIT_WORK_TREE];
+		const [extWorkTree, extCommonDir] = [join(root, "grant-ext-worktree"), join(root, "grant-ext-gitdir")];
 		mkdirSync(extWorkTree, { recursive: true });
 		mkdirSync(extCommonDir, { recursive: true });
 		git(extCommonDir, "init", "--bare", "-q");
-		mkdirSync(join(extCommonDir, "herder", "worktrees", "w1"), { recursive: true });
-		mkdirSync(join(extCommonDir, "herder", "runs", "r1"), { recursive: true });
-		mkdirSync(join(extCommonDir, "worktrees", "wt1"), { recursive: true });
-
-		const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
-		const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
-		const pi = {
-			on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => {
-				handlers.set(event, [...(handlers.get(event) ?? []), handler]);
-			},
-			registerCommand: (name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) => commands.set(name, command),
-			registerTool: () => {},
-			registerMessageRenderer: () => {},
-			appendEntry: () => {},
-			sendMessage: () => {},
-		} as unknown as ExtensionAPI;
-		const sessionId = "selfdrive-grant-common-dir";
-		const ctx = {
-			mode: "rpc",
-			hasUI: true,
-			cwd: extWorkTree,
-			isIdle: () => true,
-			hasPendingMessages: () => false,
-			ui: {
-				confirm: async () => true,
-				notify: () => {},
-				setStatus: () => {},
-			},
-			sessionManager: {
-				getSessionId: () => sessionId,
-				getBranch: () => [],
-				getEntries: () => [],
-			},
-		};
+		for (const sub of [["herder", "worktrees", "w1"], ["herder", "runs", "r1"], ["worktrees", "wt1"]]) mkdirSync(join(extCommonDir, ...sub), { recursive: true });
 		try {
 			process.env.GIT_DIR = extCommonDir;
 			process.env.GIT_WORK_TREE = extWorkTree;
-			selfdriveExtension(pi);
-			await commands.get("selfdrive")!.handler("on test commonDir", ctx);
-			const published = grants().find((item) => item.id === sessionId);
-			expect(published).toBeDefined();
-			expect(published!.toplevel).toBe(extWorkTree);
-			expect(published!.commonDir).toBe(extCommonDir);
-
-			// Mutations against protected internals of extCommonDir must be blocked via commonDirs.
-			for (const cmd of [
-				`echo bad > "${join(extCommonDir, "config")}"`,
-				`chmod +x "${join(extCommonDir, "hooks", "pre-commit")}"`,
-				`rm -f "${join(extCommonDir, "HEAD")}"`,
-				`GIT_DIR="${extCommonDir}" git commit -m x`,
-			]) {
-				expect(published!.checkCommand!(cmd, outside)).toContain("would change your user's checkout");
-			}
-
-			// Exempt paths under extCommonDir remain allowed.
-			for (const cmd of [
-				`echo ok > "${join(extCommonDir, "herder", "worktrees", "w1", "file.ts")}"`,
-				`echo ok > "${join(extCommonDir, "herder", "runs", "r1", "goal.md")}"`,
-				`echo ok > "${join(extCommonDir, "worktrees", "wt1", "HEAD")}"`,
-			]) {
-				expect(published!.checkCommand!(cmd, outside)).toBeUndefined();
-			}
+			await withMockSelfdriveHost(extWorkTree, "selfdrive-grant-common-dir", "on test commonDir", (published) => {
+				expect([published.toplevel, published.commonDir]).toEqual([extWorkTree, extCommonDir]);
+				for (const cmd of [`echo bad > "${join(extCommonDir, "config")}"`, `chmod +x "${join(extCommonDir, "hooks", "pre-commit")}"`, `rm -f "${join(extCommonDir, "HEAD")}"`, `GIT_DIR="${extCommonDir}" git commit -m x`]) {
+					expect(published.checkCommand!(cmd, outside)).toContain("would change your user's checkout");
+				}
+				for (const cmd of [`echo ok > "${join(extCommonDir, "herder", "worktrees", "w1", "file.ts")}"`, `echo ok > "${join(extCommonDir, "herder", "runs", "r1", "goal.md")}"`, `echo ok > "${join(extCommonDir, "worktrees", "wt1", "HEAD")}"`]) {
+					expect(published.checkCommand!(cmd, outside)).toBeUndefined();
+				}
+			});
 		} finally {
-			for (const handler of handlers.get("session_shutdown") ?? []) await handler({ type: "session_shutdown" }, ctx);
-			if (savedGitDir === undefined) delete process.env.GIT_DIR;
-			else process.env.GIT_DIR = savedGitDir;
-			if (savedGitWorkTree === undefined) delete process.env.GIT_WORK_TREE;
-			else process.env.GIT_WORK_TREE = savedGitWorkTree;
-			keepAwake.restore();
+			if (savedGitDir === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = savedGitDir;
+			if (savedGitWorkTree === undefined) delete process.env.GIT_WORK_TREE; else process.env.GIT_WORK_TREE = savedGitWorkTree;
 		}
 	});
 });

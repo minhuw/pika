@@ -1,106 +1,41 @@
 /**
- * status-note.ts — Honest framing for an agent result: the parenthetical status
- * note for a non-normal outcome, and the salvaged partial output of a failure.
- *
- * Lives here rather than in an index.ts closure because both entry points need
- * it — the top-level tools and the nested delegation tools, which can't import
- * from index.ts (that is the extension entry, and it already reaches these tools
- * through agent-runner).
+ * status-note.ts — Parenthetical status notes, partial output suffixes, and worktree cleanup notes.
  */
 
 import type { AgentRecord } from "./types.js";
 
-/**
- * Explicit parenthetical note for a non-normal terminal outcome, so the parent
- * agent can't mistake partial output for a completed result. Empty string for a
- * clean completion (and any unknown/non-terminal status).
- *
- * `stopped` (a human aborted it) is deliberately distinct from `aborted` (the
- * turn limit was hit) — the parent should treat human intervention differently
- * from a budget cutoff.
- */
+const STATUS_NOTES: Record<string, string> = {
+	stopped: " (STOPPED BY THE USER before completion — output is partial; the task was NOT finished)",
+	aborted: " (aborted — hit the turn limit before completion; output may be incomplete)",
+	steered: " (wrapped up at the turn limit — output may be partial)",
+};
+
+const FOREGROUND_OUTCOME_NOTES: Record<string, string> = {
+	stopped: " (STOPPED BY THE USER — everything the agent produced is above; the task is unfinished)",
+	aborted: " (aborted at the turn limit — everything the agent produced is above; the task is unfinished)",
+	steered: " (wrapped up at the turn limit — everything the agent produced is above; the task may be unfinished)",
+};
+
 export function getStatusNote(status: string): string {
-  switch (status) {
-    case "stopped":
-      return " (STOPPED BY THE USER before completion — output is partial; the task was NOT finished)";
-    case "aborted":
-      return " (aborted — hit the turn limit before completion; output may be incomplete)";
-    case "steered":
-      return " (wrapped up at the turn limit — output may be partial)";
-    default:
-      return "";
-  }
+	return STATUS_NOTES[status] ?? "";
 }
 
-/**
- * Foreground variant of `getStatusNote`. A foreground caller is in a different
- * position from a background one, so it needs different text:
- *
- *   - It already holds the agent's ENTIRE output inline, whereas the background
- *     notification carries a 500-char preview. So only here can we truthfully
- *     say there is nothing more to fetch — which is the whole point, because
- *   - it has no agent id. The id travels in the tool result's renderer
- *     `details`, which is never serialized to the model. A parent that reads
- *     "output may be partial" as "truncated, go retrieve the rest" therefore
- *     has nothing valid to call `get_subagent_result` with, and will invent an
- *     id (#174).
- *
- * Only the lead clause varies between the three, and each variation carries
- * information: `wrapped up` vs `aborted` tells the parent whether the output is
- * a considered final answer or a fragment, and `stopped` shouts because a human
- * intervening outranks everything else in the string. Only `steered` hedges on
- * completion — it was told to wrap up and did, so it may well have finished at
- * the limit; an aborted run blew through its grace turns while still working,
- * and `stopped` can only fire on a running agent, so neither ever delivered a
- * final answer. Identical confidence gets identical wording: phrasing one fact
- * two ways invites a hunt for a distinction that isn't there.
- *
- * Every clause is a statement about state, never an instruction to act, and
- * `get_subagent_result` is never named — naming the tool we steer away from only
- * raises its salience. Two instructions were tried here and cut: "re-spawn with
- * a higher max_turns" (pushes a fresh multi-minute run to save one wasted tool
- * call) and, on `stopped`, "ask before restarting it" (restates the lead, and
- * presumes someone is present to ask — false under `pi -p`, in scheduled jobs,
- * and in any background-driven run). Nothing here can measure whether wording
- * improves parent behavior, so removing a false cue (which cannot induce new
- * behavior) and adding an instruction (which can) are not equally safe bets.
- * Don't add either back without a way to measure it.
- */
 export function getForegroundOutcomeNote(status: string): string {
-  switch (status) {
-    case "stopped":
-      return " (STOPPED BY THE USER — everything the agent produced is above; the task is unfinished)";
-    case "aborted":
-      return " (aborted at the turn limit — everything the agent produced is above; the task is unfinished)";
-    case "steered":
-      return " (wrapped up at the turn limit — everything the agent produced is above; the task may be unfinished)";
-    default:
-      return "";
-  }
+	return FOREGROUND_OUTCOME_NOTES[status] ?? "";
 }
 
-/**
- * Salvaged partial output of a failed run, as a labeled suffix for the error
- * surfaces (or "" if the run produced nothing). `record.result` is bounded to
- * the run's own turns, so this is never a stale earlier answer (#144).
- */
 export function partialOutputSuffix(record: Pick<AgentRecord, "result">): string {
-  const partial = record.result?.trim();
-  return partial ? `\n\nPartial output before the failure:\n${partial}` : "";
+	const partial = record.result?.trim();
+	return partial ? `\n\nPartial output before the failure:\n${partial}` : "";
 }
 
-/**
- * Model-visible note describing a cleanup result, or "" when there is nothing
- * to report (no changes). `repo` names the repository the branch lives in when
- * it differs from the parent session's.
- */
 export function worktreeResultNote(result: NonNullable<AgentRecord["worktreeResult"]>, repo?: string): string {
-  if (result.error !== undefined) {
-    return `Worktree preservation failed: ${result.error}; work kept at \`${result.path}\`.`;
-  }
-  if (result.hasChanges && result.branch) {
-    const repoNote = repo !== undefined ? ` in \`${repo}\`` : "";
-    return `Changes saved to branch \`${result.branch}\`${repoNote}. Merge with: \`git merge ${result.branch}\`${repo !== undefined ? ` (run in \`${repo}\`)` : ""}`;
-  }
-  return "";
+	if (result.error !== undefined) {
+		return `Worktree preservation failed: ${result.error}; work kept at \`${result.path}\`.`;
+	}
+	if (result.hasChanges && result.branch) {
+		const repoNote = repo !== undefined ? ` in \`${repo}\`` : "";
+		return `Changes saved to branch \`${result.branch}\`${repoNote}. Merge with: \`git merge ${result.branch}\`${repo !== undefined ? ` (run in \`${repo}\`)` : ""}`;
+	}
+	return "";
 }

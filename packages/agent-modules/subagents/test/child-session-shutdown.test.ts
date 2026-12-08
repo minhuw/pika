@@ -1,353 +1,240 @@
-/**
- * #242 — `runAgent` calls `session.bindExtensions()` so `session_start` fires and
- * extensions can set up per-session state, but nothing ever closed that lifecycle:
- * both eviction (`removeRecord`) and quit (`dispose`) called `session.dispose()`,
- * which in pi only calls `ExtensionRunner.invalidate()` — it does NOT emit
- * `session_shutdown`. So anything an extension armed in `session_start` (timers, fs
- * watchers, sockets) leaked once per spawn, and its next tick threw `assertActive()`
- * from a bare `Timeout._onTimeout` — an uncaughtException that killed interactive pi.
- *
- * pi emits the event itself in `AgentSessionRuntime.dispose()` before disposing; these
- * tests pin that we do the same, that quit actually waits for the handlers, and that a
- * hung handler can't strand the user at a dead terminal.
- */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentManager } from "../src/agent-manager.js";
 
 vi.mock("../src/agent-runner.js", async () => ({
-  ...await vi.importActual<typeof import("../src/agent-runner.js")>("../src/agent-runner.js"),
-  runAgent: vi.fn(),
-  resumeAgent: vi.fn(),
+	...(await vi.importActual<typeof import("../src/agent-runner.js")>("../src/agent-runner.js")),
+	runAgent: vi.fn(),
+	resumeAgent: vi.fn(),
 }));
 
 vi.mock("../src/worktree.js", () => ({
-  createWorktree: vi.fn(),
-  cleanupWorktree: vi.fn(() => ({ hasChanges: false })),
-  pruneWorktrees: vi.fn(async () => {}),
-  isWorktreeIsolationEnabled: vi.fn(() => true),
+	createWorktree: vi.fn(),
+	cleanupWorktree: vi.fn(() => ({ hasChanges: false })),
+	pruneWorktrees: vi.fn(async () => {}),
+	isWorktreeIsolationEnabled: vi.fn(() => true),
 }));
 
 import { runAgent } from "../src/agent-runner.js";
 import { pruneWorktrees } from "../src/worktree.js";
+import { bgSpawn, makeRunResult, mockPi, mockResolvedRun } from "./helpers/suite-a-fixtures.js";
 
-const mockPi = {} as any;
-const mockCtx = { cwd: "/tmp" } as any;
-
-/** A child session as `runAgent` leaves it: extensions bound, so a runner with handlers. */
 function boundSession(emit: (...args: any[]) => any = vi.fn(async () => {})) {
-  return {
-    dispose: vi.fn(),
-    extensionRunner: {
-      hasHandlers: vi.fn((event: string) => event === "session_shutdown"),
-      emit: vi.fn(emit),
-    },
-  } as any;
+	return {
+		dispose: vi.fn(),
+		extensionRunner: { hasHandlers: vi.fn((event: string) => event === "session_shutdown"), emit: vi.fn(emit) },
+	} as any;
 }
 
-/** Spawn one background agent that resolves with `session`, and wait for it to complete. */
-async function spawnCompleted(manager: AgentManager, session: any) {
-  vi.mocked(runAgent).mockResolvedValue({
-    responseText: "done",
-    session,
-    aborted: false,
-    steered: false,
-  } as any);
-  const id = manager.spawn(mockPi, mockCtx, "worker", "test", {
-    description: "test",
-    isBackground: true,
-  });
-  await manager.getRecord(id)!.promise;
-  return id;
+function persistedSession(sessionFile = "/tmp/persisted-child.jsonl", emit: (...args: any[]) => any = vi.fn(async () => {})) {
+	return {
+		...boundSession(emit),
+		messages: [
+			{ role: "user", content: "task" },
+			{ role: "assistant", content: [{ type: "text", text: "done" }] },
+		],
+		sessionManager: { getSessionFile: () => sessionFile },
+		getSessionStats: () => ({ tokens: { input: 100, output: 50, cacheWrite: 0 }, contextUsage: { percent: 37.4 } }),
+	} as any;
+}
+
+async function spawnCompleted(
+	manager: AgentManager,
+	session: any,
+	opts: { notifyCreated?: boolean; spawnOpts?: Record<string, unknown> } = {},
+) {
+	if (opts.notifyCreated) {
+		vi.mocked(runAgent).mockImplementation(async (_c, _t, _p, runOpts: any) => {
+			runOpts.onSessionCreated?.(session);
+			return makeRunResult({ session });
+		});
+	} else {
+		mockResolvedRun(runAgent, { session });
+	}
+	const id = bgSpawn(manager, "test", opts.spawnOpts);
+	await manager.getRecord(id)!.promise;
+	return id;
+}
+
+async function assertDisposeAwaitsRelease(manager: AgentManager, session: any, release: () => void, beforeCheck?: () => Promise<void>) {
+	const disposed = manager.dispose();
+	let settled = false;
+	void disposed.then(() => {
+		settled = true;
+	});
+	await beforeCheck?.();
+	for (let i = 0; i < 5; i++) await Promise.resolve();
+	expect(settled).toBe(false);
+	expect(session.dispose).not.toHaveBeenCalled();
+	release();
+	await disposed;
+	expect(settled).toBe(true);
+	expect(session.dispose).toHaveBeenCalledOnce();
 }
 
 describe("child session shutdown (#242)", () => {
-  let manager: AgentManager;
+	let manager: AgentManager;
 
-  afterEach(async () => {
-    await manager?.dispose();
-    vi.useRealTimers();
-    vi.clearAllMocks();
-  });
+	afterEach(async () => {
+		await manager?.dispose();
+		vi.useRealTimers();
+		vi.clearAllMocks();
+	});
 
-  it("emits session_shutdown before disposing an evicted session", async () => {
-    manager = new AgentManager();
-    const session = boundSession();
-    await spawnCompleted(manager, session);
+	it("emits session_shutdown before disposing evicted session, and skips emit when unhandled", async () => {
+		manager = new AgentManager();
+		const s1 = boundSession();
+		await spawnCompleted(manager, s1);
+		manager.clearCompleted();
+		await vi.waitFor(() => expect(s1.dispose).toHaveBeenCalled());
+		expect(s1.extensionRunner.emit).toHaveBeenCalledWith({ type: "session_shutdown", reason: "quit" });
+		expect(s1.extensionRunner.emit.mock.invocationCallOrder[0]).toBeLessThan(s1.dispose.mock.invocationCallOrder[0]);
 
-    manager.clearCompleted();
-    await vi.waitFor(() => expect(session.dispose).toHaveBeenCalled());
+		const s2 = boundSession();
+		s2.extensionRunner.hasHandlers = vi.fn(() => false);
+		await spawnCompleted(manager, s2);
+		manager.clearCompleted();
+		await vi.waitFor(() => expect(s2.dispose).toHaveBeenCalled());
+		expect(s2.extensionRunner.emit).not.toHaveBeenCalled();
+	});
 
-    expect(session.extensionRunner.emit).toHaveBeenCalledWith({
-      type: "session_shutdown",
-      reason: "quit",
-    });
-    // Order is the whole point: after `dispose()` the runner is invalidated and
-    // every `ctx` getter throws, so a handler emitted afterwards is useless.
-    expect(session.extensionRunner.emit.mock.invocationCallOrder[0])
-      .toBeLessThan(session.dispose.mock.invocationCallOrder[0]);
-  });
+	it("quit awaits shutdown handlers and times out hung handlers without blocking pruneWorktrees", async () => {
+		manager = new AgentManager();
+		let release!: () => void;
+		const s1 = boundSession(
+			() =>
+				new Promise<void>((r) => {
+					release = r;
+				}),
+		);
+		await spawnCompleted(manager, s1);
+		await assertDisposeAwaitsRelease(manager, s1, () => release());
 
-  it("quit waits for the child's shutdown handlers to finish", async () => {
-    manager = new AgentManager();
-    let releaseHandler!: () => void;
-    const session = boundSession(() => new Promise<void>(r => { releaseHandler = r; }));
-    await spawnCompleted(manager, session);
+		manager = new AgentManager();
+		const hung = boundSession(() => new Promise<void>(() => {}));
+		await spawnCompleted(manager, hung);
+		vi.useFakeTimers();
+		const disposed = manager.dispose(mockPi);
+		await vi.advanceTimersByTimeAsync(5_000);
+		await disposed;
+		expect(hung.dispose).toHaveBeenCalledOnce();
+		expect(pruneWorktrees).toHaveBeenCalled();
+	});
 
-    const disposed = manager.dispose();
-    let settled = false;
-    void disposed.then(() => { settled = true; });
-    // Several microtask turns: enough for a fire-and-forget implementation to have
-    // resolved, not enough for a correctly awaited one.
-    for (let i = 0; i < 5; i++) await Promise.resolve();
+	it("degrades on stubbed sessions without throwing unhandled rejections", async () => {
+		const rejections: unknown[] = [];
+		const onRejection = (err: unknown) => rejections.push(err);
+		process.on("unhandledRejection", onRejection);
+		try {
+			manager = new AgentManager();
+			const noRunner = { dispose: vi.fn() } as any;
+			await spawnCompleted(manager, noRunner);
+			manager.clearCompleted();
+			await vi.waitFor(() => expect(noRunner.dispose).toHaveBeenCalled());
 
-    expect(settled).toBe(false);
-    expect(session.dispose).not.toHaveBeenCalled();
+			await spawnCompleted(manager, {} as any);
+			manager.clearCompleted();
+			await expect(manager.dispose()).resolves.toBeUndefined();
+			await new Promise((r) => setImmediate(r));
+			expect(rejections).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onRejection);
+		}
+	});
 
-    releaseHandler();
-    await disposed;
-    expect(settled).toBe(true);
-    expect(session.dispose).toHaveBeenCalledOnce();
-  });
+	describe("immediate teardown for persisted child sessions", () => {
+		it("detaches and tears down persisted sessions on completion and on error, snapshotting contextPercent and messageCount", async () => {
+			let seen: { session: unknown; contextPercent?: number; messageCount?: number } | undefined;
+			manager = new AgentManager((rec) => {
+				seen = { session: rec.session, contextPercent: rec.contextPercent, messageCount: rec.messageCount };
+			});
+			const s1 = persistedSession("/tmp/child-a.jsonl");
+			const id1 = await spawnCompleted(manager, s1, { notifyCreated: true });
+			const rec1 = manager.getRecord(id1)!;
+			expect(seen).toEqual({ session: undefined, contextPercent: 37.4, messageCount: 2 });
+			expect(rec1).toMatchObject({ session: undefined, sessionFile: "/tmp/child-a.jsonl", contextPercent: 37.4, messageCount: 2 });
+			await vi.waitFor(() => expect(s1.dispose).toHaveBeenCalledOnce());
+			expect(s1.extensionRunner.emit).toHaveBeenCalledWith({ type: "session_shutdown", reason: "quit" });
+			expect(s1.extensionRunner.emit.mock.invocationCallOrder[0]).toBeLessThan(s1.dispose.mock.invocationCallOrder[0]);
+			await manager.dispose();
 
-  it("quit is not hostage to a handler that never resolves", async () => {
-    manager = new AgentManager();
-    const session = boundSession(() => new Promise<void>(() => {}));
-    await spawnCompleted(manager, session);
+			let seenOnErr: unknown = "unset";
+			manager = new AgentManager((rec) => {
+				seenOnErr = rec.session;
+			});
+			const s2 = persistedSession("/tmp/child-err.jsonl");
+			vi.mocked(runAgent).mockImplementation(async (_c, _t, _p, opts: any) => {
+				opts.onSessionCreated?.(s2);
+				throw new Error("provider crashed");
+			});
+			const id2 = bgSpawn(manager, "test");
+			await manager.getRecord(id2)!.promise;
+			expect(seenOnErr).toBeUndefined();
+			expect(manager.getRecord(id2)).toMatchObject({ session: undefined, contextPercent: 37.4 });
+			await vi.waitFor(() => expect(s2.dispose).toHaveBeenCalledOnce());
+		});
 
-    vi.useFakeTimers();
-    // `pi` is what reaches `pruneWorktrees` now that it shells out through
-    // `pi.exec`; without it dispose skips the prune and proves nothing here.
-    const disposed = manager.dispose(mockPi);
-    // Past the internal ceiling. Without it the TUI is already torn down and the
-    // user is left at a dead terminal with only Ctrl-C.
-    await vi.advanceTimersByTimeAsync(5_000);
-    await disposed;
+		it("keeps retain: true sessions attached until dispose and awaits in-flight persisted shutdowns", async () => {
+			manager = new AgentManager();
+			const retained = persistedSession("/tmp/retained.jsonl");
+			const id1 = await spawnCompleted(manager, retained, { notifyCreated: true, spawnOpts: { retain: true } });
+			expect(manager.getRecord(id1)!.session).toBe(retained);
+			expect(retained.dispose).not.toHaveBeenCalled();
+			await manager.dispose();
+			expect(retained.dispose).toHaveBeenCalledOnce();
 
-    expect(session.dispose).toHaveBeenCalledOnce();
-    // Teardown continues past the timeout rather than unwinding.
-    expect(pruneWorktrees).toHaveBeenCalled();
-  });
+			manager = new AgentManager();
+			let release!: () => void;
+			const inFlight = persistedSession(
+				"/tmp/in-flight.jsonl",
+				() =>
+					new Promise<void>((r) => {
+						release = r;
+					}),
+			);
+			const id2 = await spawnCompleted(manager, inFlight, { notifyCreated: true });
+			expect(manager.getRecord(id2)!.session).toBeUndefined();
+			await assertDisposeAwaitsRelease(manager, inFlight, () => release());
+		});
 
-  it("skips the emit when no extension handles session_shutdown", async () => {
-    manager = new AgentManager();
-    const session = boundSession();
-    session.extensionRunner.hasHandlers = vi.fn(() => false);
-    await spawnCompleted(manager, session);
+		it("deduplicates shutdown and awaits completion when dispose() aborts a running persisted agent", async () => {
+			manager = new AgentManager();
+			let release!: () => void;
+			const session = persistedSession(
+				"/tmp/running-disposed.jsonl",
+				() =>
+					new Promise<void>((r) => {
+						release = r;
+					}),
+			);
+			let sessionCreated!: () => void;
+			const ready = new Promise<void>((r) => {
+				sessionCreated = r;
+			});
 
-    manager.clearCompleted();
-    await vi.waitFor(() => expect(session.dispose).toHaveBeenCalled());
+			vi.mocked(runAgent).mockImplementation(async (_c, _t, _p, opts: any) => {
+				opts.onSessionCreated?.(session);
+				sessionCreated();
+				await new Promise<void>((resolve) => {
+					if (opts.signal?.aborted) resolve();
+					else opts.signal?.addEventListener("abort", () => resolve(), { once: true });
+				});
+				return makeRunResult({ responseText: "", session, aborted: true });
+			});
 
-    expect(session.extensionRunner.emit).not.toHaveBeenCalled();
-  });
-
-  it("degrades on a stubbed session instead of throwing", async () => {
-    const rejections: unknown[] = [];
-    const onRejection = (err: unknown) => rejections.push(err);
-    process.on("unhandledRejection", onRejection);
-    try {
-      manager = new AgentManager();
-      // No extensionRunner at all — an older pi, or a partial `onSessionCreated` stub.
-      const noRunner = { dispose: vi.fn() } as any;
-      await spawnCompleted(manager, noRunner);
-      manager.clearCompleted();
-      await vi.waitFor(() => expect(noRunner.dispose).toHaveBeenCalled());
-
-      // Nothing at all — not even dispose.
-      const empty = {} as any;
-      await spawnCompleted(manager, empty);
-      manager.clearCompleted();
-      await expect(manager.dispose()).resolves.toBeUndefined();
-
-      await new Promise(r => setImmediate(r));
-      expect(rejections).toEqual([]);
-    } finally {
-      process.off("unhandledRejection", onRejection);
-    }
-  });
-
-  describe("immediate teardown for persisted child sessions", () => {
-    function persistedSession(
-      sessionFile = "/tmp/persisted-child.jsonl",
-      emit: (...args: any[]) => any = vi.fn(async () => {}),
-    ) {
-      return {
-        ...boundSession(emit),
-        messages: [
-          { role: "user", content: "task" },
-          { role: "assistant", content: [{ type: "text", text: "done" }] },
-        ],
-        sessionManager: { getSessionFile: () => sessionFile },
-        getSessionStats: () => ({
-          tokens: { input: 100, output: 50, cacheWrite: 0 },
-          contextUsage: { percent: 37.4 },
-        }),
-      } as any;
-    }
-
-    it("immediately detaches and tears down a persisted session on completion, snapshotting contextPercent and messageCount", async () => {
-      let seenInOnComplete: { session: unknown; contextPercent?: number; messageCount?: number } | undefined;
-      manager = new AgentManager((rec) => {
-        seenInOnComplete = {
-          session: rec.session,
-          contextPercent: rec.contextPercent,
-          messageCount: rec.messageCount,
-        };
-      });
-      const session = persistedSession("/tmp/child-a.jsonl");
-      vi.mocked(runAgent).mockImplementation(async (_ctx, _type, _prompt, opts: any) => {
-        opts.onSessionCreated?.(session);
-        return { responseText: "done", session, aborted: false, steered: false };
-      });
-
-      const id = manager.spawn(mockPi, mockCtx, "worker", "test", {
-        description: "test",
-        isBackground: true,
-      });
-      await manager.getRecord(id)!.promise;
-
-      const record = manager.getRecord(id)!;
-      // Detached before onComplete and before record.promise resolves.
-      expect(seenInOnComplete).toEqual({
-        session: undefined,
-        contextPercent: 37.4,
-        messageCount: 2,
-      });
-      expect(record.session).toBeUndefined();
-      expect(record.sessionFile).toBe("/tmp/child-a.jsonl");
-      expect(record.contextPercent).toBe(37.4);
-      expect(record.messageCount).toBe(2);
-
-      await vi.waitFor(() => expect(session.dispose).toHaveBeenCalledOnce());
-      expect(session.extensionRunner.emit).toHaveBeenCalledWith({
-        type: "session_shutdown",
-        reason: "quit",
-      });
-      expect(session.extensionRunner.emit.mock.invocationCallOrder[0])
-        .toBeLessThan(session.dispose.mock.invocationCallOrder[0]);
-    });
-
-    it("also tears down a persisted session immediately when runAgent rejects after session creation", async () => {
-      let seenSessionAtErrorComplete: unknown = "unset";
-      manager = new AgentManager((rec) => {
-        seenSessionAtErrorComplete = rec.session;
-      });
-      const session = persistedSession("/tmp/child-err.jsonl");
-      vi.mocked(runAgent).mockImplementation(async (_ctx, _type, _prompt, opts: any) => {
-        opts.onSessionCreated?.(session);
-        throw new Error("provider crashed");
-      });
-
-      const id = manager.spawn(mockPi, mockCtx, "worker", "test", {
-        description: "test",
-        isBackground: true,
-      });
-      await manager.getRecord(id)!.promise;
-
-      expect(seenSessionAtErrorComplete).toBeUndefined();
-      expect(manager.getRecord(id)!.session).toBeUndefined();
-      expect(manager.getRecord(id)!.contextPercent).toBe(37.4);
-      await vi.waitFor(() => expect(session.dispose).toHaveBeenCalledOnce());
-    });
-
-    it("keeps retain: true sessions attached until eviction/dispose", async () => {
-      manager = new AgentManager();
-      const session = persistedSession("/tmp/retained.jsonl");
-      vi.mocked(runAgent).mockImplementation(async (_ctx, _type, _prompt, opts: any) => {
-        opts.onSessionCreated?.(session);
-        return { responseText: "done", session, aborted: false, steered: false };
-      });
-
-      const id = manager.spawn(mockPi, mockCtx, "worker", "test", {
-        description: "test",
-        isBackground: true,
-        retain: true,
-      });
-      await manager.getRecord(id)!.promise;
-
-      expect(manager.getRecord(id)!.session).toBe(session);
-      expect(session.dispose).not.toHaveBeenCalled();
-
-      await manager.dispose();
-      expect(session.dispose).toHaveBeenCalledOnce();
-    });
-
-    it("dispose() awaits in-flight shutdown handlers of just-completed persisted children", async () => {
-      manager = new AgentManager();
-      let releaseHandler!: () => void;
-      const session = persistedSession(
-        "/tmp/in-flight.jsonl",
-        () => new Promise<void>((r) => { releaseHandler = r; }),
-      );
-      vi.mocked(runAgent).mockImplementation(async (_ctx, _type, _prompt, opts: any) => {
-        opts.onSessionCreated?.(session);
-        return { responseText: "done", session, aborted: false, steered: false };
-      });
-
-      const id = manager.spawn(mockPi, mockCtx, "worker", "test", {
-        description: "test",
-        isBackground: true,
-      });
-      await manager.getRecord(id)!.promise;
-      expect(manager.getRecord(id)!.session).toBeUndefined();
-
-      const disposed = manager.dispose();
-      let settled = false;
-      void disposed.then(() => { settled = true; });
-      for (let i = 0; i < 5; i++) await Promise.resolve();
-
-      expect(settled).toBe(false);
-      expect(session.dispose).not.toHaveBeenCalled();
-
-      releaseHandler();
-      await disposed;
-      expect(settled).toBe(true);
-      expect(session.dispose).toHaveBeenCalledOnce();
-    });
-
-    it("deduplicates shutdown and awaits completion when dispose() aborts a running persisted agent", async () => {
-      manager = new AgentManager();
-      let releaseHandler!: () => void;
-      const session = persistedSession(
-        "/tmp/running-disposed.jsonl",
-        () => new Promise<void>((r) => { releaseHandler = r; }),
-      );
-      let sessionCreated!: () => void;
-      const ready = new Promise<void>((r) => { sessionCreated = r; });
-
-      vi.mocked(runAgent).mockImplementation(async (_ctx, _type, _prompt, opts: any) => {
-        opts.onSessionCreated?.(session);
-        sessionCreated();
-        await new Promise<void>((resolve) => {
-          if (opts.signal?.aborted) resolve();
-          else opts.signal?.addEventListener("abort", () => resolve(), { once: true });
-        });
-        return { responseText: "", session, aborted: true, steered: false };
-      });
-
-      const id = manager.spawn(mockPi, mockCtx, "worker", "test", {
-        description: "test",
-        isBackground: true,
-      });
-      const runPromise = manager.getRecord(id)!.promise!;
-      await ready;
-
-      const disposed = manager.dispose();
-      let disposeSettled = false;
-      void disposed.then(() => { disposeSettled = true; });
-      // Allow the aborted run's settle path (`releaseCompletedSession`) to race
-      // against `dispose()`'s own scheduled shutdown on the same `session`.
-      await runPromise;
-      for (let i = 0; i < 5; i++) await Promise.resolve();
-
-      expect(disposeSettled).toBe(false);
-      expect(session.extensionRunner.emit).toHaveBeenCalledOnce();
-      expect(session.dispose).not.toHaveBeenCalled();
-
-      releaseHandler();
-      await disposed;
-      expect(disposeSettled).toBe(true);
-      expect(session.extensionRunner.emit).toHaveBeenCalledOnce();
-      expect(session.dispose).toHaveBeenCalledOnce();
-    });
-  });
+			const id = bgSpawn(manager, "test");
+			const runPromise = manager.getRecord(id)!.promise!;
+			await ready;
+			await assertDisposeAwaitsRelease(
+				manager,
+				session,
+				() => release(),
+				async () => {
+					await runPromise;
+					for (let i = 0; i < 5; i++) await Promise.resolve();
+					expect(session.extensionRunner.emit).toHaveBeenCalledOnce();
+				},
+			);
+			expect(session.extensionRunner.emit).toHaveBeenCalledOnce();
+		});
+	});
 });

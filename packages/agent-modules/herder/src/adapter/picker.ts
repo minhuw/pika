@@ -1,14 +1,15 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { getStructuredUiRequest, RUNTIME_REGISTRY_KEYS, type StructuredUiRequestFn } from "../../../runtime-registry.ts";
+import { collapseSpace } from "../utils.ts";
 import type { StandingApproval } from "./standing.ts";
 
 export const STRUCTURED_UI_KEY = RUNTIME_REGISTRY_KEYS.structuredUi;
 
 const optional = (description: string) => Type.Optional(Type.String({ description }));
 const FindingSchema = Type.Object({
-	id: Type.String({ minLength: 1, pattern: "^\\S+$", description: "The finding's number in the table you posted, e.g. \"1\"" }),
-	title: Type.String({ description: "Short imperative title, e.g. \"Delete the unused v1 plan parser\"" }),
+	id: Type.String({ minLength: 1, pattern: "^\\S+$", description: 'The finding\'s number in the table you posted, e.g. "1"' }),
+	title: Type.String({ description: 'Short imperative title, e.g. "Delete the unused v1 plan parser"' }),
 	kind: optional("Category, e.g. deletion, duplicate, abstraction, compat"),
 	effort: optional("Effort, e.g. S, M, L"),
 	risk: optional("Risk, e.g. low, med, high"),
@@ -19,22 +20,14 @@ const FindingSchema = Type.Object({
 	dependsOn: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Ids of findings this one needs; selecting it selects them too" })),
 });
 export const PickParameters = Type.Object({
-	title: Type.String({ minLength: 1, description: "Header, e.g. \"Simplify · standard · src/\"" }),
+	title: Type.String({ minLength: 1, description: 'Header, e.g. "Simplify · standard · src/"' }),
 	findings: Type.Array(FindingSchema, { minItems: 1, maxItems: 99, description: "The findings in table order" }),
 });
 export type Finding = Static<typeof FindingSchema>;
-/** `via: "standing"`: the user's standing authorization (self-driving mode) took the recommended set without asking. */
 export interface PickDetails { selected: string[]; note?: string; cancelled: boolean; via: "picker" | "editor" | "standing"; grant?: string }
-/** Picker state shared across interactions. */
 export interface PickState { title: string; findings: readonly Finding[]; selected: Set<string>; note?: string; cursor: number; offset: number }
 export type PickerAction = "confirm" | "cancel" | "note";
-
-export interface FindingsPickerPayload {
-	title: string;
-	findings: readonly Finding[];
-	recommendedIds: string[];
-}
-
+export interface FindingsPickerPayload { title: string; findings: readonly Finding[]; recommendedIds: string[] }
 export const VISIBLE_ROWS = 12;
 
 export function validateFindings(findings: readonly Finding[]): void {
@@ -52,77 +45,65 @@ export function validateFindings(findings: readonly Finding[]): void {
 	}
 }
 
-/** `id` and everything it depends on ("needs"), or everything that depends on it ("neededBy"), transitively. */
 export function closure(findings: readonly Finding[], id: string, direction: "needs" | "neededBy"): Set<string> {
 	const next = (current: string) => direction === "needs"
-		? findings.find((finding) => finding.id === current)?.dependsOn ?? []
-		: findings.filter((finding) => finding.dependsOn?.includes(current)).map((finding) => finding.id);
-	const seen = new Set<string>([id]);
-	const queue = [id];
+		? findings.find((f) => f.id === current)?.dependsOn ?? []
+		: findings.filter((f) => f.dependsOn?.includes(current)).map((f) => f.id);
+	const seen = new Set<string>([id]), queue = [id];
 	while (queue.length) for (const other of next(queue.shift()!)) if (!seen.has(other)) { seen.add(other); queue.push(other); }
 	return seen;
 }
 
-const ordered = (findings: readonly Finding[], ids: ReadonlySet<string>) => findings.map((finding) => finding.id).filter((id) => ids.has(id));
+const ordered = (findings: readonly Finding[], ids: ReadonlySet<string>) => findings.map((f) => f.id).filter((id) => ids.has(id));
 
-export function recommendedSet(findings: readonly Finding[]): Set<string> {
+function expandNeeded(findings: readonly Finding[], ids: Iterable<unknown>): Set<string> {
+	const known = new Set(findings.map((f) => f.id));
 	const selected = new Set<string>();
-	for (const finding of findings) if (finding.recommended) for (const id of closure(findings, finding.id, "needs")) selected.add(id);
+	for (const id of ids) if (typeof id === "string" && known.has(id)) for (const dep of closure(findings, id, "needs")) selected.add(dep);
 	return selected;
 }
 
-/** Toggles `id`: checking pulls in what it needs, unchecking drops what needs it. Reports the other findings that changed. */
+export const recommendedSet = (findings: readonly Finding[]): Set<string> =>
+	expandNeeded(findings, findings.filter((f) => f.recommended).map((f) => f.id));
+
 export function toggle(findings: readonly Finding[], selected: ReadonlySet<string>, id: string): { selected: Set<string>; added: string[]; removed: string[] } {
-	const next = new Set(selected);
-	const checking = !selected.has(id);
-	for (const other of closure(findings, id, checking ? "needs" : "neededBy")) {
-		if (checking) next.add(other);
-		else next.delete(other);
-	}
-	const changed = (from: ReadonlySet<string>, to: ReadonlySet<string>) => ordered(findings, to).filter((other) => other !== id && !from.has(other));
-	return { selected: next, added: changed(selected, next), removed: changed(next, selected) };
+	const next = new Set(selected), checking = !selected.has(id);
+	for (const other of closure(findings, id, checking ? "needs" : "neededBy")) checking ? next.add(other) : next.delete(other);
+	const diff = (from: ReadonlySet<string>, to: ReadonlySet<string>) => ordered(findings, to).filter((other) => other !== id && !from.has(other));
+	return { selected: next, added: diff(selected, next), removed: diff(next, selected) };
 }
 
 export const initialState = (title: string, findings: readonly Finding[]): PickState => ({ title, findings, selected: recommendedSet(findings), cursor: 0, offset: 0 });
 
-/** Single-line fields with every whitespace run, newlines included, collapsed to one space. */
-const flat = (text: string) => text.replace(/\s+/g, " ").trim();
-const needs = (finding: Finding) => finding.dependsOn?.length ? ` (needs ${finding.dependsOn.map(flat).join(", ")})` : "";
-const meta = (finding: Finding) => [finding.kind, finding.effort, finding.risk, finding.confidence].map((cell) => cell && flat(cell));
-
 export function renderChecklist(title: string, findings: readonly Finding[], selected: ReadonlySet<string>, note?: string): string {
-	const row = (finding: Finding) => {
-		const cells = meta(finding).filter(Boolean).join(" · ");
-		return `[${selected.has(finding.id) ? "x" : " "}] ${flat(finding.id)}  ${flat(finding.title)}${needs(finding)}${cells ? ` — ${cells}` : ""}`;
+	const row = (f: Finding) => {
+		const needs = f.dependsOn?.length ? ` (needs ${f.dependsOn.map(collapseSpace).join(", ")})` : "";
+		const cells = [f.kind, f.effort, f.risk, f.confidence].map((c) => c && collapseSpace(c)).filter(Boolean).join(" · ");
+		return `[${selected.has(f.id) ? "x" : " "}] ${collapseSpace(f.id)}  ${collapseSpace(f.title)}${needs}${cells ? ` — ${cells}` : ""}`;
 	};
-	return [`# ${flat(title)}`, "# Mark the findings to resolve with [x]; leave [ ] to skip. A line starting with \"note:\" adds a note.", ...findings.map(row), `note:${note ? ` ${flat(note)}` : ""}`].join("\n");
+	return [`# ${collapseSpace(title)}`, '# Mark the findings to resolve with [x]; leave [ ] to skip. A line starting with "note:" adds a note.', ...findings.map(row), `note:${note ? ` ${collapseSpace(note)}` : ""}`].join("\n");
 }
 
-/** Reads an edited checklist; unknown ids are ignored and checked findings pull in what they need. */
 export function parseChecklist(text: string, findings: readonly Finding[]): { selected: string[]; note?: string } {
-	const known = new Set(findings.map((finding) => finding.id));
-	const selected = new Set<string>();
-	const notes: string[] = [];
+	const checked: string[] = [], notes: string[] = [];
 	for (const line of text.split(/\r?\n/)) {
 		const row = /^\s*\[([ xX])\]\s*(\S+)/.exec(line);
-		if (row && row[1] !== " " && known.has(row[2]!)) for (const id of closure(findings, row[2]!, "needs")) selected.add(id);
+		if (row && row[1] !== " ") checked.push(row[2]!);
 		const note = /^\s*note:(.*)$/i.exec(line)?.[1]?.trim();
 		if (note) notes.push(note);
 	}
-	return { selected: ordered(findings, selected), ...(notes.length ? { note: notes.join(" ") } : {}) };
+	return { selected: ordered(findings, expandNeeded(findings, checked)), ...(notes.length ? { note: notes.join(" ") } : {}) };
 }
 
 export function pickResult(total: number, details: PickDetails) {
-	const ids = details.selected.map((id) => `#${id}`).join(", ");
 	const summary = details.cancelled ? "The user cancelled the selection; start no run."
-		: details.selected.length ? `Selected ${details.selected.length} of ${total}: ${ids}.`
+		: details.selected.length ? `Selected ${details.selected.length} of ${total}: ${details.selected.map((id) => `#${id}`).join(", ")}.`
 		: `Selected none of ${total}; start no run.`;
 	const note = !details.cancelled && details.note ? `\nNote: ${details.note}` : "";
 	const standing = details.via === "standing" ? "The user's standing authorization (self-driving mode) took the recommended findings and their dependencies, without asking. " : "";
 	return { content: [{ type: "text" as const, text: standing + summary + note }], details };
 }
 
-/** `promise`, or undefined once `signal` aborts: `ctx.ui.editor` takes no signal, so an abort must not wait for it. */
 function unlessAborted<T>(promise: Promise<T | undefined>, signal: AbortSignal | undefined): Promise<T | undefined> {
 	if (!signal) return promise;
 	let onAbort = () => {};
@@ -134,57 +115,33 @@ function unlessAborted<T>(promise: Promise<T | undefined>, signal: AbortSignal |
 	return Promise.race([promise, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
 }
 
+const cancelled = (via: "picker" | "editor" = "picker"): PickDetails => ({ selected: [], cancelled: true, via });
+
 function normalizeStructuredPickResponse(raw: unknown, findings: readonly Finding[]): PickDetails {
-	const cancelled: PickDetails = { selected: [], cancelled: true, via: "picker" };
-	if (!raw || typeof raw !== "object") return cancelled;
-	const record = raw as { cancelled?: unknown; selected?: unknown; selectedIds?: unknown; note?: unknown };
-	if (record.cancelled === true) return cancelled;
-	const rawSelected = Array.isArray(record.selected)
-		? record.selected
-		: Array.isArray(record.selectedIds)
-			? record.selectedIds
-			: undefined;
-	if (!rawSelected) return cancelled;
-	const known = new Set(findings.map((finding) => finding.id));
-	const selected = new Set<string>();
-	for (const id of rawSelected) {
-		if (typeof id === "string" && known.has(id)) {
-			for (const dep of closure(findings, id, "needs")) selected.add(dep);
-		}
-	}
-	const note = typeof record.note === "string" && record.note.trim() ? record.note.trim() : undefined;
-	return { selected: ordered(findings, selected), ...(note ? { note } : {}), cancelled: false, via: "picker" };
+	if (!raw || typeof raw !== "object") return cancelled();
+	const r = raw as { cancelled?: unknown; selected?: unknown; selectedIds?: unknown; note?: unknown };
+	const rawSelected = r.cancelled === true ? undefined : Array.isArray(r.selected) ? r.selected : Array.isArray(r.selectedIds) ? r.selectedIds : undefined;
+	if (!rawSelected) return cancelled();
+	const note = typeof r.note === "string" && r.note.trim() ? r.note.trim() : undefined;
+	return { selected: ordered(findings, expandNeeded(findings, rawSelected)), ...(note ? { note } : {}), cancelled: false, via: "picker" };
 }
 
-async function pickViaStructuredUi(
-	request: StructuredUiRequestFn,
-	title: string,
-	findings: readonly Finding[],
-	signal: AbortSignal | undefined,
-): Promise<PickDetails> {
-	const cancelled: PickDetails = { selected: [], cancelled: true, via: "picker" };
-	if (signal?.aborted) return cancelled;
-	const payload: FindingsPickerPayload = {
-		title,
-		findings,
-		recommendedIds: ordered(findings, recommendedSet(findings)),
-	};
+async function pickViaStructuredUi(request: StructuredUiRequestFn, title: string, findings: readonly Finding[], signal: AbortSignal | undefined): Promise<PickDetails> {
+	if (signal?.aborted) return cancelled();
 	try {
+		const payload: FindingsPickerPayload = { title, findings, recommendedIds: ordered(findings, recommendedSet(findings)) };
 		const response = await request("findings_picker", payload, { signal });
-		if (signal?.aborted) return cancelled;
-		return normalizeStructuredPickResponse(response, findings);
+		return signal?.aborted ? cancelled() : normalizeStructuredPickResponse(response, findings);
 	} catch {
-		return cancelled;
+		return cancelled();
 	}
 }
 
 async function pickInEditor(ctx: ExtensionContext, title: string, findings: readonly Finding[], signal: AbortSignal | undefined): Promise<PickDetails> {
 	const edited = signal?.aborted ? undefined : await unlessAborted(ctx.ui.editor(title, renderChecklist(title, findings, recommendedSet(findings))), signal);
-	if (edited === undefined || signal?.aborted) return { selected: [], cancelled: true, via: "editor" };
-	return { ...parseChecklist(edited, findings), cancelled: false, via: "editor" };
+	return edited === undefined || signal?.aborted ? cancelled("editor") : { ...parseChecklist(edited, findings), cancelled: false, via: "editor" };
 }
 
-/** `standing` finds the user's standing authorization for the session's repository; with one, nobody is asked. */
 export function registerPickerTool(pi: ExtensionAPI, standing: (ctx: ExtensionContext) => StandingApproval | undefined = () => undefined): void {
 	pi.registerTool({
 		name: "herder_pick_findings", label: "Herder Pick Findings", defaultActive: false, executionMode: "sequential",

@@ -1,206 +1,106 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type ModelRegistryRef, readEnabledModels, resolveEnabledModels } from "../src/enabled-models.js";
+import { createTempEnv, writeFiles } from "./helpers/suite-a-fixtures.js";
 
-/** Mock models matching typical registry shape. */
 const MODELS = [
-  { id: "gemma-4-31b-it", name: "Gemma 4 31B", provider: "google" },
-  { id: "claude-opus-4-6", name: "Claude Opus 4.6", provider: "anthropic" },
-  { id: "claude-opus-4-5", name: "Claude Opus 4.5", provider: "anthropic" },
-  { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", provider: "anthropic" },
-  { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", provider: "anthropic" },
+	{ id: "gemma-4-31b-it", name: "Gemma 4 31B", provider: "google" },
+	{ id: "claude-opus-4-6", name: "Claude Opus 4.6", provider: "anthropic" },
+	{ id: "claude-opus-4-5", name: "Claude Opus 4.5", provider: "anthropic" },
+	{ id: "claude-haiku-4-5", name: "Claude Haiku 4.5", provider: "anthropic" },
+	{ id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", provider: "anthropic" },
 ];
 
-function makeRegistry(models = MODELS, available?: typeof MODELS): ModelRegistryRef {
-  return {
-    getAll() { return models; },
-    getAvailable: available ? () => available : undefined,
-  };
-}
+const makeRegistry = (models = MODELS, available?: typeof MODELS): ModelRegistryRef => ({
+	getAll: () => models,
+	getAvailable: available ? () => available : undefined,
+});
 
 describe("readEnabledModels", () => {
-  let agentDir: string;
-  let projectDir: string;
-  let originalEnv: string | undefined;
+	let env: ReturnType<typeof createTempEnv>;
+	let agentDir: string;
+	let originalEnv: string | undefined;
 
-  const projectFile = () => join(projectDir, ".pi", "settings.json");
-  const globalFile = () => join(agentDir, "settings.json");
+	beforeEach(() => {
+		env = createTempEnv("pi-em-project-");
+		agentDir = env.makeExtraDir("pi-em-global-");
+		originalEnv = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+	});
 
-  beforeEach(() => {
-    agentDir = mkdtempSync(join(tmpdir(), "pi-em-global-"));
-    projectDir = mkdtempSync(join(tmpdir(), "pi-em-project-"));
-    originalEnv = process.env.PI_CODING_AGENT_DIR;
-    process.env.PI_CODING_AGENT_DIR = agentDir;
-  });
+	afterEach(() => {
+		if (originalEnv == null) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = originalEnv;
+		env.restore();
+	});
 
-  afterEach(() => {
-    if (originalEnv == null) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = originalEnv;
-    rmSync(agentDir, { recursive: true, force: true });
-    rmSync(projectDir, { recursive: true, force: true });
-  });
-
-  function writeProject(obj: unknown) {
-    mkdirSync(join(projectDir, ".pi"), { recursive: true });
-    writeFileSync(projectFile(), JSON.stringify(obj));
-  }
-
-  it("returns undefined when both settings files are missing", () => {
-    expect(readEnabledModels(projectDir)).toBeUndefined();
-  });
-
-  it("returns undefined when field absent from both files", () => {
-    writeFileSync(globalFile(), JSON.stringify({ defaultProvider: "openai" }));
-    expect(readEnabledModels(projectDir)).toBeUndefined();
-  });
-
-  it("returns enabledModels from global when project file absent", () => {
-    writeFileSync(globalFile(), JSON.stringify({
-      enabledModels: ["anthropic/claude-sonnet-4-6", "google/gemma-4-31b-it"],
-    }));
-    expect(readEnabledModels(projectDir)).toEqual([
-      "anthropic/claude-sonnet-4-6",
-      "google/gemma-4-31b-it",
-    ]);
-  });
-
-  it("returns enabledModels from project when global file absent", () => {
-    writeProject({ enabledModels: ["anthropic/claude-haiku-4-5"] });
-    expect(readEnabledModels(projectDir)).toEqual(["anthropic/claude-haiku-4-5"]);
-  });
-
-  it("project overrides global (array replaces wholly, mirrors pi's deep-merge)", () => {
-    writeFileSync(globalFile(), JSON.stringify({
-      enabledModels: ["anthropic/claude-sonnet-4-6", "anthropic/claude-opus-4-6"],
-    }));
-    writeProject({ enabledModels: ["anthropic/claude-haiku-4-5"] });
-    // Project replaces wholly — globals NOT merged in
-    expect(readEnabledModels(projectDir)).toEqual(["anthropic/claude-haiku-4-5"]);
-  });
-
-  it("falls back to global when project file has no enabledModels field", () => {
-    writeFileSync(globalFile(), JSON.stringify({
-      enabledModels: ["anthropic/claude-sonnet-4-6"],
-    }));
-    writeProject({ defaultProvider: "anthropic" }); // project exists but no enabledModels
-    expect(readEnabledModels(projectDir)).toEqual(["anthropic/claude-sonnet-4-6"]);
-  });
-
-  it("returns undefined when global JSON is corrupt (try/catch swallow)", () => {
-    writeFileSync(globalFile(), "not json {{{");
-    expect(readEnabledModels(projectDir)).toBeUndefined();
-  });
-
-  it("returns undefined when enabledModels is not an array (global)", () => {
-    writeFileSync(globalFile(), JSON.stringify({ enabledModels: "anthropic/claude-sonnet-4-6" }));
-    expect(readEnabledModels(projectDir)).toBeUndefined();
-  });
-
-  it("returns undefined when enabledModels is not an array (project)", () => {
-    writeProject({ enabledModels: "anthropic/claude-haiku-4-5" });
-    // Project's non-array enabledModels is invalid → falls back to global; global empty → undefined
-    expect(readEnabledModels(projectDir)).toBeUndefined();
-  });
+	it.each([
+		["both files missing", undefined, undefined, undefined],
+		["field absent", JSON.stringify({ defaultProvider: "openai" }), undefined, undefined],
+		[
+			"global only",
+			JSON.stringify({ enabledModels: ["anthropic/claude-sonnet-4-6", "google/gemma-4-31b-it"] }),
+			undefined,
+			["anthropic/claude-sonnet-4-6", "google/gemma-4-31b-it"],
+		],
+		["project only", undefined, JSON.stringify({ enabledModels: ["anthropic/claude-haiku-4-5"] }), ["anthropic/claude-haiku-4-5"]],
+		[
+			"project wholly overrides global",
+			JSON.stringify({ enabledModels: ["anthropic/claude-sonnet-4-6", "anthropic/claude-opus-4-6"] }),
+			JSON.stringify({ enabledModels: ["anthropic/claude-haiku-4-5"] }),
+			["anthropic/claude-haiku-4-5"],
+		],
+		[
+			"falls back to global when project lacks enabledModels",
+			JSON.stringify({ enabledModels: ["anthropic/claude-sonnet-4-6"] }),
+			JSON.stringify({ defaultProvider: "anthropic" }),
+			["anthropic/claude-sonnet-4-6"],
+		],
+		["corrupt global JSON", "not json {{{", undefined, undefined],
+		["non-array global enabledModels", JSON.stringify({ enabledModels: "anthropic/claude-sonnet-4-6" }), undefined, undefined],
+		["non-array project enabledModels", undefined, JSON.stringify({ enabledModels: "anthropic/claude-haiku-4-5" }), undefined],
+	] as const)("%s", (_label, globalRaw, projectRaw, expected) => {
+		if (globalRaw !== undefined) writeFileSync(join(agentDir, "settings.json"), globalRaw);
+		if (projectRaw !== undefined) writeFiles(env.dir, { ".pi/settings.json": projectRaw });
+		expect(readEnabledModels(env.dir)).toEqual(expected);
+	});
 });
 
 describe("resolveEnabledModels", () => {
-  it("returns undefined for empty patterns", () => {
-    expect(resolveEnabledModels([], makeRegistry())).toBeUndefined();
-    expect(resolveEnabledModels(undefined, makeRegistry())).toBeUndefined();
-  });
-
-  it("returns undefined when no matches", () => {
-    expect(resolveEnabledModels(["nonexistent/foo"], makeRegistry())).toBeUndefined();
-  });
-
-  it("skips empty string patterns", () => {
-    const result = resolveEnabledModels(["", "anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-6"], makeRegistry());
-    // Empty string should not match — only exact patterns should match
-    expect(result!.size).toBe(2);
-  });
-
-  it("skips whitespace-only patterns", () => {
-    const result = resolveEnabledModels(["  ", "google/gemma-4-31b-it"], makeRegistry());
-    expect(result).toEqual(new Set(["google/gemma-4-31b-it"]));
-  });
-
-  it("returns undefined when getAvailable returns empty array", () => {
-    const result = resolveEnabledModels(
-      ["anthropic/claude-haiku-4-5"],
-      makeRegistry(MODELS, []),
-    );
-    expect(result).toBeUndefined();
-  });
-
-  it("deduplicates duplicate patterns", () => {
-    const result = resolveEnabledModels(
-      ["anthropic/claude-haiku-4-5", "anthropic/claude-haiku-4-5"],
-      makeRegistry(),
-    );
-    expect(result!.size).toBe(1); // duplicate resolves to one entry
-  });
-
-  describe("exact provider/modelId", () => {
-    it("resolves exact match (key stored lowercase)", () => {
-      const result = resolveEnabledModels(["google/gemma-4-31b-it"], makeRegistry());
-      expect(result).toEqual(new Set(["google/gemma-4-31b-it"]));
-    });
-
-    it("resolves model id with colon (part of id, not split)", () => {
-      const result = resolveEnabledModels(
-        ["anthropic/claude-opus-4-6"],
-        makeRegistry(),
-      );
-      expect(result).toEqual(new Set(["anthropic/claude-opus-4-6"]));
-    });
-
-    it("is case-insensitive", () => {
-      const result = resolveEnabledModels(["GOOGLE/GEMMA-4-31B-IT"], makeRegistry());
-      expect(result).toEqual(new Set(["google/gemma-4-31b-it"]));
-    });
-  });
-
-  describe("no bare modelId or fuzzy matching", () => {
-    it("returns undefined for bare id (pi always writes provider/modelId)", () => {
-      const result = resolveEnabledModels(["gemma-4-31b-it"], makeRegistry());
-      expect(result).toBeUndefined();
-    });
-
-    it("returns undefined for bare substring patterns", () => {
-      const result = resolveEnabledModels(["Opus"], makeRegistry());
-      expect(result).toBeUndefined();
-    });
-  });
-
-
-
-  describe("mixed patterns", () => {
-    it("combines multiple exact provider/modelId in one call", () => {
-      const result = resolveEnabledModels(
-        ["google/gemma-4-31b-it", "anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-6"],
-        makeRegistry(),
-      );
-      expect(result!.has("google/gemma-4-31b-it".toLowerCase())).toBe(true);
-      expect(result!.has("anthropic/claude-haiku-4-5".toLowerCase())).toBe(true);
-      expect(result!.has("anthropic/claude-sonnet-4-6".toLowerCase())).toBe(true);
-      expect(result!.has("google/gemini-2.5-pro".toLowerCase())).toBe(false);
-      expect(result!.has("anthropic/claude-opus-4-6".toLowerCase())).toBe(false);
-    });
-  });
-
-  describe("getAvailable filtering", () => {
-    it("resolves only against available models when getAvailable present", () => {
-      const available = [MODELS[0], MODELS[3]]; // google + haiku only
-      const result = resolveEnabledModels(
-        ["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-6", "google/gemma-4-31b-it"],
-        makeRegistry(MODELS, available),
-      );
-      // haiku and google are available; sonnet is not
-      expect(result!.has("anthropic/claude-haiku-4-5".toLowerCase())).toBe(true);
-      expect(result!.has("anthropic/claude-sonnet-4-6".toLowerCase())).toBe(false); // not available
-      expect(result!.has("google/gemma-4-31b-it".toLowerCase())).toBe(true);
-    });
-  });
+	it.each([
+		["empty array", [], undefined, undefined],
+		["undefined patterns", undefined, undefined, undefined],
+		["no matches", ["nonexistent/foo"], undefined, undefined],
+		["bare modelId rejected", ["gemma-4-31b-it"], undefined, undefined],
+		["bare substring rejected", ["Opus"], undefined, undefined],
+		["empty available list", ["anthropic/claude-haiku-4-5"], [], undefined],
+		[
+			"skips empty strings",
+			["", "anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-6"],
+			undefined,
+			["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-6"],
+		],
+		["skips whitespace-only", ["  ", "google/gemma-4-31b-it"], undefined, ["google/gemma-4-31b-it"]],
+		["deduplicates duplicates", ["anthropic/claude-haiku-4-5", "anthropic/claude-haiku-4-5"], undefined, ["anthropic/claude-haiku-4-5"]],
+		["exact match", ["google/gemma-4-31b-it"], undefined, ["google/gemma-4-31b-it"]],
+		["anthropic opus exact match", ["anthropic/claude-opus-4-6"], undefined, ["anthropic/claude-opus-4-6"]],
+		["case-insensitive match", ["GOOGLE/GEMMA-4-31B-IT"], undefined, ["google/gemma-4-31b-it"]],
+		[
+			"mixed exact patterns",
+			["google/gemma-4-31b-it", "anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-6"],
+			undefined,
+			["google/gemma-4-31b-it", "anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-6"],
+		],
+		[
+			"filters against getAvailable",
+			["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-6", "google/gemma-4-31b-it"],
+			[MODELS[0], MODELS[3]],
+			["anthropic/claude-haiku-4-5", "google/gemma-4-31b-it"],
+		],
+	] as const)("%s", (_label, patterns, available, expected) => {
+		const res = resolveEnabledModels(patterns as string[] | undefined, makeRegistry(MODELS, available as typeof MODELS | undefined));
+		if (expected === undefined) expect(res).toBeUndefined();
+		else expect(res).toEqual(new Set(expected));
+	});
 });

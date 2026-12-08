@@ -1,175 +1,89 @@
-/**
- * cost-display.test.ts — what `showCost` puts on each surface, and what it must
- * never put there.
- *
- * Two rules run through all of it. A cost is shown only when there is one to
- * show: a model pi has no rates for reports 0, and printing `$0.00` beside its
- * tokens would claim the run was measured and free. And each surface punctuates
- * its own — the stats line joins with `·`, the foreground result with `,`, the
- * `get_subagent_result` header with `|` — which is why the cost travels as a
- * number and is formatted at the end, not baked into the token string.
- */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../src/agent-runner.js", async () => {
-  const actual = await vi.importActual<typeof import("../src/agent-runner.js")>("../src/agent-runner.js");
-  return { ...actual, runAgent: vi.fn() };
-});
+vi.mock("../src/agent-runner.js", async () => ({
+	...(await vi.importActual<typeof import("../src/agent-runner.js")>("../src/agent-runner.js")),
+	runAgent: vi.fn(),
+}));
 
 import { runAgent } from "../src/agent-runner.js";
 import { registerAgents } from "../src/agent-types.js";
 import subagentsExtension from "../src/index.js";
-import { ctx, flush, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
+import { type BootedExtension, bootExtension, ctx, execAgent, flush, makeRunResult, textOf } from "./helpers/suite-a-fixtures.js";
 
 const COST = 0.0123;
 
-/** One foreground run that spends `cost` on a single assistant message. */
 function runSpending(cost: number) {
-  vi.mocked(runAgent).mockImplementation(async (_c: any, _t: any, _p: any, opts: any) => {
-    opts.onAssistantUsage?.({ input: 1000, output: 200, cacheWrite: 0, cost });
-    return { responseText: "done", session: { dispose: vi.fn() } as any, aborted: false, steered: false };
-  });
+	vi.mocked(runAgent).mockImplementation(async (_c: any, _t: any, _p: any, opts: any) => {
+		opts.onAssistantUsage?.({ input: 1000, output: 200, cacheWrite: 0, cost });
+		return makeRunResult();
+	});
 }
 
-const spawn = (tools: Map<string, any>) =>
-  tools.get("Agent").execute(
-    "tc-1",
-    { prompt: "go", description: "spend", subagent_type: "worker", run_in_background: false },
-    undefined, undefined, ctx(),
-  );
+async function notificationText(pi: any): Promise<string> {
+	for (let i = 0; i < 60 && pi.sendMessage.mock.calls.length === 0; i++) await new Promise((r) => setTimeout(r, 25));
+	return pi.sendMessage.mock.calls.at(-1)?.[0]?.content ?? "";
+}
 
 describe("cost display", () => {
-  let hermetic: Hermetic;
+	let booted: BootedExtension | undefined;
 
-  function boot(settings: Record<string, unknown>) {
-    hermetic = hermeticDir({ settings });
-    const { pi, tools, lifecycle } = makePi();
-    subagentsExtension(pi);
-    return { pi, tools, lifecycle };
-  }
+	const boot = (settings: Record<string, unknown>) => {
+		booted = bootExtension(subagentsExtension, { settings });
+		return booted;
+	};
 
-  beforeEach(() => {
-    vi.mocked(runAgent).mockReset();
-  });
+	const spawn = (tools: Map<string, any>, run_in_background: boolean) =>
+		execAgent(tools, { prompt: "go", description: "spend", subagent_type: "worker", run_in_background });
 
-  afterEach(() => {
-    delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
-  delete (globalThis as any)[Symbol.for("pi-subagents:host")];
-    registerAgents(new Map());
-    hermetic?.restore();
-  });
+	beforeEach(() => {
+		vi.mocked(runAgent).mockReset();
+	});
 
-  describe("the foreground result the orchestrator reads", () => {
-    it("names the cost in the stats it already reports", async () => {
-      const { tools } = boot({ showCost: true });
-      runSpending(COST);
+	afterEach(async () => {
+		await booted?.shutdown();
+		booted = undefined;
+		registerAgents(new Map());
+	});
 
-      const text = textOf(await spawn(tools));
+	it.each([
+		["enabled & priced", true, COST, /1\.2k token, ~\$0\.0123/, true],
+		["disabled", false, COST, undefined, false],
+		["enabled & unpriced", true, 0, /1\.2k token/, false],
+	] as const)("foreground result (%s)", async (_label, showCost, cost, pattern, hasDollar) => {
+		const { tools } = boot({ showCost });
+		runSpending(cost);
+		const text = textOf(await spawn(tools, false));
+		if (pattern) expect(text).toMatch(pattern);
+		if (hasDollar) expect(text).toContain("~$0.0123");
+		else expect(text).not.toContain("$");
+	});
 
-      expect(text).toContain("~$0.0123");
-      // Comma-joined with the rest, not glued to the token count with the "·"
-      // that the widget uses — the separator belongs to the surface.
-      expect(text).toMatch(/1\.2k token, ~\$0\.0123/);
-    });
+	it.each([
+		["priced", COST, true],
+		["unpriced", 0, false],
+	] as const)("get_subagent_result (%s)", async (_label, cost, hasCost) => {
+		const { tools } = boot({ showCost: true });
+		runSpending(cost);
+		await spawn(tools, false);
+		await flush();
+		const text = textOf(await tools.get("get_subagent_result").execute("tc-2", { agent_id: "worker" }, undefined, undefined, ctx()));
+		if (hasCost) expect(text).toContain("Cost: ~$0.0123");
+		else expect(text).not.toContain("Cost:");
+	});
 
-    it("says nothing when the setting is off", async () => {
-      const { tools } = boot({ showCost: false });
-      runSpending(COST);
-
-      expect(textOf(await spawn(tools))).not.toContain("$");
-    });
-
-    it("says nothing for a model with no pricing data", async () => {
-      const { tools } = boot({ showCost: true });
-      runSpending(0);
-
-      const text = textOf(await spawn(tools));
-      expect(text).toContain("1.2k token");   // tokens are still exact
-      expect(text).not.toContain("$");
-    });
-  });
-
-  describe("get_subagent_result", () => {
-    it("reports the cost as its own labelled field", async () => {
-      const { tools } = boot({ showCost: true });
-      runSpending(COST);
-      await spawn(tools);
-      await flush();
-
-      // The agent above ran in the foreground; look it up by the handle its
-      // type gets, which is how the orchestrator would reach it.
-      const text = textOf(await tools.get("get_subagent_result").execute(
-        "tc-2", { agent_id: "worker" }, undefined, undefined, ctx(),
-      ));
-
-      // Pipe-separated `Label: value` fields, matching its neighbours.
-      expect(text).toContain("Cost: ~$0.0123");
-    });
-
-    it("omits the field entirely when unpriced", async () => {
-      const { tools } = boot({ showCost: true });
-      runSpending(0);
-      await spawn(tools);
-      await flush();
-
-      const text = textOf(await tools.get("get_subagent_result").execute(
-        "tc-2", { agent_id: "worker" }, undefined, undefined, ctx(),
-      ));
-
-      expect(text).not.toContain("Cost:");
-    });
-  });
-
-  describe("the background completion notification the model reads", () => {
-    /**
-     * The <task-notification> text sent into the parent conversation. Held
-     * behind a 200ms nudge debounce (plus batch finalization), so this polls
-     * rather than waiting a fixed beat.
-     */
-    async function notificationText(pi: any): Promise<string> {
-      for (let i = 0; i < 60 && pi.sendMessage.mock.calls.length === 0; i++) {
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      return pi.sendMessage.mock.calls.at(-1)?.[0]?.content ?? "";
-    }
-
-    const spawnBackground = (tools: Map<string, any>) =>
-      tools.get("Agent").execute(
-        "tc-1",
-        { prompt: "go", description: "spend", subagent_type: "worker", run_in_background: true },
-        undefined, undefined, ctx(),
-      );
-
-    it("includes the cost in the usage block when enabled", async () => {
-      const { pi, tools } = boot({ showCost: true, defaultJoinMode: "async" });
-      runSpending(COST);
-
-      await spawnBackground(tools);
-
-      expect(await notificationText(pi)).toContain("<estimated_cost_usd>0.0123</estimated_cost_usd>");
-    });
-
-    it("omits it when disabled — this is LLM context, not a display", async () => {
-      // A figure the orchestrator was not asked to track is one it may start
-      // reporting unprompted, so the setting gates the context too, not just
-      // what a human sees.
-      const { pi, tools } = boot({ showCost: false, defaultJoinMode: "async" });
-      runSpending(COST);
-
-      await spawnBackground(tools);
-
-      const text = await notificationText(pi);
-      expect(text).toContain("<total_tokens>");
-      expect(text).not.toContain("estimated_cost_usd");
-    });
-
-    it("omits it for a model with no pricing data", async () => {
-      const { pi, tools } = boot({ showCost: true, defaultJoinMode: "async" });
-      runSpending(0);
-
-      await spawnBackground(tools);
-
-      expect(await notificationText(pi)).not.toContain("estimated_cost_usd");
-    });
-  });
+	it.each([
+		["enabled & priced", true, COST, true],
+		["disabled", false, COST, false],
+		["enabled & unpriced", true, 0, false],
+	] as const)("background completion notification (%s)", async (_label, showCost, cost, hasCost) => {
+		const { pi, tools } = boot({ showCost, defaultJoinMode: "async" });
+		runSpending(cost);
+		await spawn(tools, true);
+		const text = await notificationText(pi);
+		if (hasCost) expect(text).toContain("<estimated_cost_usd>0.0123</estimated_cost_usd>");
+		else {
+			if (!showCost) expect(text).toContain("<total_tokens>");
+			expect(text).not.toContain("estimated_cost_usd");
+		}
+	});
 });

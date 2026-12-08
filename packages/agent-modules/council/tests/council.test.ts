@@ -2,121 +2,106 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { type AssistantMessage, getCurrentSystemPrompt, getCurrentTools, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { type FauxResponseFactory, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import {
+	type AgentSession, createAgentSession, DefaultResourceLoader, type ExtensionAPI, type ExtensionContext,
+	ModelRuntime, SessionManager, SettingsManager,
+} from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-	getActiveDescendantsRegistry,
-	getCouncilHostStop,
-	readActiveDescendantsBySource,
-	setCouncilHostStop,
-	subscribeActiveDescendants,
+	getActiveDescendantsRegistry, getCouncilHostStop, readActiveDescendantsBySource, setCouncilHostStop, subscribeActiveDescendants,
 } from "../../runtime-registry.ts";
-import {
-	getCurrentSystemPrompt,
-	getCurrentTools,
-	InMemoryCredentialStore,
-	type AssistantMessage,
-} from "@earendil-works/pi-ai";
-import {
-	fauxAssistantMessage,
-	fauxProvider,
-	fauxToolCall,
-	type FauxResponseFactory,
-} from "@earendil-works/pi-ai/providers/faux";
-import {
-	createAgentSession,
-	DefaultResourceLoader,
-	ModelRuntime,
-	SessionManager,
-	SettingsManager,
-	type AgentSession,
-	type ExtensionAPI,
-	type ExtensionContext,
-} from "@earendil-works/pi-coding-agent";
-import {
-	parseAgentDefinition,
-	parseAgentFrontmatter,
-} from "../../subagents/src/agent-definitions.ts";
+import { parseAgentDefinition, parseAgentFrontmatter } from "../../subagents/src/agent-definitions.ts";
 import councilExtension, {
-	assertCouncilModelsAvailable,
-	buildRound1Prompt,
-	buildRound2Prompt,
-	COUNCIL_MEMBERS,
-	COUNCIL_MENTION_RE,
-	COUNCIL_REPORT_MESSAGE_TYPE,
-	formatCouncilReport,
-	resolveCouncilMembers,
+	assertCouncilModelsAvailable, buildRound1Prompt, buildRound2Prompt, COUNCIL_MEMBERS, COUNCIL_MENTION_RE,
+	COUNCIL_REPORT_MESSAGE_TYPE, type CouncilMemberId, type CouncilModelRegistry, formatCouncilReport, resolveCouncilMembers,
 	rotatePeersForMember,
-	type CouncilMemberId,
-	type CouncilModelRegistry,
 } from "../index.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../../..");
 const agentsDir = path.resolve(__dirname, "../agents");
+const DEFAULT_COUNCIL_MODELS = Object.values(COUNCIL_MEMBERS).map((m) => m.model);
 
-function createDispatchingBus() {
-	const handlers = new Map<string, Array<(data: unknown) => void>>();
-	const emitted: Array<{ channel: string; data: unknown }> = [];
+const sortedIds = (items: ReadonlyArray<{ id: string } | { agentId: string }>) =>
+	items.map((x) => ("agentId" in x ? x.agentId : x.id)).sort();
+const expectContainsAll = (text: string, parts: readonly string[]) => {
+	for (const part of parts) expect(text).toContain(part);
+};
+const makeCmdCtx = (isIdle = true) => {
+	const notify = vi.fn();
+	return { notify, ctx: { ui: { notify }, isIdle: () => isIdle } as unknown as ExtensionContext };
+};
+
+interface EventBus {
+	on(channel: string, handler: (data: any) => void): () => void;
+	emit(channel: string, data: unknown): void;
+}
+function createDispatchingBus(): EventBus {
+	const handlers = new Map<string, Array<(data: any) => void>>();
 	return {
-		emitted,
-		on(channel: string, handler: (data: unknown) => void) {
-			const list = handlers.get(channel) ?? [];
-			list.push(handler);
-			handlers.set(channel, list);
-			return () => {
-				const current = handlers.get(channel) ?? [];
-				handlers.set(
-					channel,
-					current.filter((h) => h !== handler),
-				);
-			};
+		on(channel, handler) {
+			handlers.set(channel, [...(handlers.get(channel) ?? []), handler]);
+			return () => handlers.set(channel, (handlers.get(channel) ?? []).filter((h) => h !== handler));
 		},
-		emit(channel: string, data: unknown) {
-			emitted.push({ channel, data });
-			for (const handler of [...(handlers.get(channel) ?? [])]) {
-				handler(data);
-			}
+		emit(channel, data) {
+			for (const handler of [...(handlers.get(channel) ?? [])]) handler(data);
 		},
 	};
 }
 
-const DEFAULT_COUNCIL_MODELS = Object.values(COUNCIL_MEMBERS).map((m) => m.model);
+function wireSimpleRpcAcks(
+	bus: EventBus,
+	opts: { pingVersion?: number | null; onAck?: (channel: "consume" | "stop" | "release", raw: any) => void } = {},
+) {
+	const reply = (channel: string, requestId: string, body: Record<string, unknown>) =>
+		bus.emit(`subagents:rpc:${channel}:reply:${requestId}`, body);
+	if (opts.pingVersion !== null) {
+		bus.on("subagents:rpc:ping", (raw) => reply("ping", raw.requestId, { success: true, data: { version: opts.pingVersion ?? 3 } }));
+	}
+	for (const channel of ["consume", "stop", "release"] as const) {
+		bus.on(`subagents:rpc:${channel}`, (raw) => {
+			opts.onAck?.(channel, raw);
+			reply(channel, raw.requestId, { success: true });
+		});
+	}
+	return reply;
+}
 
+type SettleSpec = { event: "completed" | "failed"; result?: string; error?: string; status?: string };
+type SpawnReq = { id: string; type: string; prompt: string; options: Record<string, unknown> };
+type AgentRpcLog = { requestId: string; agentId: string };
 interface HarnessOptions {
 	minimalPi?: boolean;
 	pingVersion?: number | null;
 	availableModels?: readonly string[] | null;
 	unauthenticatedModels?: readonly string[];
-	/** Optional custom spawn reply (e.g. to simulate Round 1 spawn RPC failures). */
-	spawnHandler?: (req: {
-		id: string;
-		type: string;
-		prompt: string;
-		options: Record<string, unknown>;
-	}) => { success: boolean; error?: string } | undefined;
-	round1Handler?: (req: {
-		id: string;
-		type: string;
-		prompt: string;
-		options: Record<string, unknown>;
-	}) => { event: "completed" | "failed"; result?: string; error?: string; status?: string } | "hang";
-	round2Handler?: (req: {
-		agentId: string;
-		type: string;
-		text: string;
-	}) =>
-		| {
-				rpcError?: string;
-				event?: "completed" | "failed";
-				result?: string;
-				error?: string;
-				status?: string;
-		  }
-		| "hang";
-	/** Return true to hold the spawn RPC reply until manually resolved via `deferredSpawns`. */
+	spawnHandler?: (req: SpawnReq) => { success: boolean; error?: string } | undefined;
+	round1Handler?: (req: SpawnReq) => SettleSpec | "hang";
+	round2Handler?: (req: { agentId: string; type: string; text: string }) => (Partial<SettleSpec> & { rpcError?: string }) | "hang";
 	deferSpawn?: (req: { id: string; type: string }) => boolean;
-	/** Return true to hold the send RPC reply until manually resolved via `deferredSends`. */
 	deferSend?: (req: { agentId: string; type: string }) => boolean;
+}
+
+const failMatching = (pred: (type: string) => boolean, err: (type: string) => string, ok = (t: string) => `Proposal from ${t}`) =>
+	({ type }: { type: string }): SettleSpec =>
+		pred(type)
+			? { event: "failed", status: "error", error: err(type) }
+			: { event: "completed", status: "completed", result: ok(type) };
+
+function buildModelRegistry(availableModels: readonly string[], unauthenticatedModels: readonly string[]): CouncilModelRegistry {
+	const unauthSet = new Set(unauthenticatedModels);
+	const registered = new Map<string, { provider: string; id: string }>();
+	for (const fullId of [...availableModels, ...unauthenticatedModels]) {
+		const slash = fullId.indexOf("/");
+		if (slash > 0 && slash < fullId.length - 1) registered.set(fullId, { provider: fullId.slice(0, slash), id: fullId.slice(slash + 1) });
+	}
+	return {
+		find: (provider, id) => registered.get(`${provider}/${id}`),
+		getAvailable: () => [...registered.values()].filter((m) => !unauthSet.has(`${m.provider}/${m.id}`)),
+		hasConfiguredAuth: (m: { provider: string; id: string }) => registered.has(`${m.provider}/${m.id}`) && !unauthSet.has(`${m.provider}/${m.id}`),
+	};
 }
 
 function bootCouncilHarness(opts: HarnessOptions = {}) {
@@ -125,438 +110,179 @@ function bootCouncilHarness(opts: HarnessOptions = {}) {
 	const commands = new Map<string, any>();
 	const sendUserMessage = vi.fn();
 	const sentMessages: Array<{ message: any; options: any }> = [];
-	const sendMessage = vi.fn((message: any, options?: any) => {
-		sentMessages.push({ message, options });
-	});
 	const setStatus = vi.fn();
-
-	const spawns: Array<{
-		requestId: string;
-		id: string;
-		type: string;
-		prompt: string;
-		options: Record<string, unknown>;
-	}> = [];
-	const sends: Array<{
-		requestId: string;
-		agentId: string;
-		type: string;
-		text: string;
-	}> = [];
-	const stops: Array<{ requestId: string; agentId: string }> = [];
-	const releases: Array<{ requestId: string; agentId: string }> = [];
-	const deferredSpawns: Array<{
-		id: string;
-		type: string;
-		requestId: string;
-		resolve: (reply?: { success: boolean; data?: { id: string }; error?: string }) => void;
-	}> = [];
-	const deferredSends: Array<{
-		agentId: string;
-		type: string;
-		requestId: string;
-		resolve: (reply?: { success: boolean; data?: { delivery: string }; error?: string }) => void;
-	}> = [];
-	const consumes: Array<{
-		requestId: string;
-		agentId: string;
-		settledSynchronously: boolean;
-	}> = [];
-
+	const spawns: Array<SpawnReq & { requestId: string }> = [];
+	const sends: Array<AgentRpcLog & { type: string; text: string }> = [];
+	const stops: AgentRpcLog[] = [];
+	const releases: AgentRpcLog[] = [];
+	const consumes: Array<AgentRpcLog & { settledSynchronously: boolean }> = [];
+	const deferredSpawns: Array<{ id: string; type: string; requestId: string; resolve: (r?: { success: boolean; data?: { id: string }; error?: string }) => void }> = [];
+	const deferredSends: Array<AgentRpcLog & { type: string; resolve: (r?: { success: boolean; data?: { delivery: string }; error?: string }) => void }> = [];
 	const agentTypesById = new Map<string, string>();
 	let currentlySettlingAgentId: string | undefined;
 	let agentSeq = 0;
 
-	const settleAgent = (
-		agentId: string,
-		outcome: {
-			event: "completed" | "failed";
-			result?: string;
-			error?: string;
-			status?: string;
-			toolUses?: number;
-			runToolUses?: number;
-			durationMs?: number;
-		},
-	) => {
-		const type = agentTypesById.get(agentId) ?? "unknown";
+	const settleAgent = (agentId: string, outcome: SettleSpec & { toolUses?: number; runToolUses?: number; durationMs?: number }) => {
 		currentlySettlingAgentId = agentId;
 		try {
 			bus.emit(`subagents:${outcome.event}`, {
-				id: agentId,
-				type,
+				id: agentId, type: agentTypesById.get(agentId) ?? "unknown",
 				status: outcome.status ?? (outcome.event === "completed" ? "completed" : "error"),
-				result: outcome.result,
-				error: outcome.error,
-				toolUses: outcome.toolUses ?? 2,
-				runToolUses: outcome.runToolUses ?? 1,
-				durationMs: outcome.durationMs ?? 100,
+				result: outcome.result, error: outcome.error,
+				toolUses: outcome.toolUses ?? 2, runToolUses: outcome.runToolUses ?? 1, durationMs: outcome.durationMs ?? 100,
 			});
 		} finally {
 			currentlySettlingAgentId = undefined;
 		}
 	};
 
-	if (opts.pingVersion !== null) {
-		bus.on("subagents:rpc:ping", (raw: any) => {
-			bus.emit(`subagents:rpc:ping:reply:${raw.requestId}`, {
-				success: true,
-				data: { version: opts.pingVersion ?? 3 },
-			});
-		});
-	}
-
-	bus.on("subagents:rpc:consume", (raw: any) => {
-		consumes.push({
-			requestId: raw.requestId,
-			agentId: raw.agentId,
-			settledSynchronously: currentlySettlingAgentId === raw.agentId,
-		});
-		bus.emit(`subagents:rpc:consume:reply:${raw.requestId}`, { success: true });
+	const replyRpc = wireSimpleRpcAcks(bus, {
+		pingVersion: opts.pingVersion,
+		onAck: (ch, raw) => {
+			if (ch === "consume") consumes.push({ requestId: raw.requestId, agentId: raw.agentId, settledSynchronously: currentlySettlingAgentId === raw.agentId });
+			else (ch === "stop" ? stops : releases).push({ requestId: raw.requestId, agentId: raw.agentId });
+		},
 	});
 
-	bus.on("subagents:rpc:stop", (raw: any) => {
-		stops.push({ requestId: raw.requestId, agentId: raw.agentId });
-		bus.emit(`subagents:rpc:stop:reply:${raw.requestId}`, { success: true });
-	});
-
-	bus.on("subagents:rpc:release", (raw: any) => {
-		releases.push({ requestId: raw.requestId, agentId: raw.agentId });
-		bus.emit(`subagents:rpc:release:reply:${raw.requestId}`, { success: true });
-	});
-
-	bus.on("subagents:rpc:spawn", (raw: any) => {
+	bus.on("subagents:rpc:spawn", (raw) => {
 		const id = `council-agent-${++agentSeq}`;
+		const options = raw.options ?? {};
 		agentTypesById.set(id, raw.type);
-		spawns.push({
-			requestId: raw.requestId,
-			id,
-			type: raw.type,
-			prompt: raw.prompt,
-			options: raw.options ?? {},
-		});
-
-		const customSpawn = opts.spawnHandler?.({
-			id,
-			type: raw.type,
-			prompt: raw.prompt,
-			options: raw.options ?? {},
-		});
+		spawns.push({ requestId: raw.requestId, id, type: raw.type, prompt: raw.prompt, options });
+		const customSpawn = opts.spawnHandler?.({ id, type: raw.type, prompt: raw.prompt, options });
 		if (customSpawn && !customSpawn.success) {
-			bus.emit(`subagents:rpc:spawn:reply:${raw.requestId}`, {
-				success: false,
-				error: customSpawn.error ?? `Failed to spawn ${raw.type}`,
-			});
-			return;
+			return replyRpc("spawn", raw.requestId, { success: false, error: customSpawn.error ?? `Failed to spawn ${raw.type}` });
 		}
-
 		if (opts.deferSpawn?.({ id, type: raw.type })) {
 			deferredSpawns.push({
-				id,
-				type: raw.type,
-				requestId: raw.requestId,
+				id, type: raw.type, requestId: raw.requestId,
 				resolve: (reply = { success: true, data: { id } }) => {
-					if (reply.success && reply.data?.id) {
-						bus.emit("subagents:started", {
-							id: reply.data.id,
-							type: raw.type,
-							description: raw.options?.description ?? "",
-						});
-					}
-					bus.emit(`subagents:rpc:spawn:reply:${raw.requestId}`, reply);
+					if (reply.success && reply.data?.id) bus.emit("subagents:started", { id: reply.data.id, type: raw.type, description: options.description ?? "" });
+					replyRpc("spawn", raw.requestId, reply);
 				},
 			});
 			return;
 		}
-
-		bus.emit("subagents:started", {
-			id,
-			type: raw.type,
-			description: raw.options?.description ?? "",
-		});
-		bus.emit(`subagents:rpc:spawn:reply:${raw.requestId}`, {
-			success: true,
-			data: { id },
-		});
-
+		bus.emit("subagents:started", { id, type: raw.type, description: options.description ?? "" });
+		replyRpc("spawn", raw.requestId, { success: true, data: { id } });
 		const outcome = opts.round1Handler
-			? opts.round1Handler({ id, type: raw.type, prompt: raw.prompt, options: raw.options ?? {} })
-			: {
-					event: "completed" as const,
-					status: "completed",
-					result: `### 1. Proposed Design / API Contract\nProposal from ${raw.type} citing \`src/index.ts:10\`.\n\n### 2. Key Tradeoffs & Assumptions\nTradeoffs for ${raw.type}.\n\n### 3. Edge Cases & Failure Modes\nEdge cases for ${raw.type}.`,
-				};
-
-		if (outcome === "hang") return;
-
-		queueMicrotask(() => {
-			currentlySettlingAgentId = id;
-			try {
-				bus.emit(`subagents:${outcome.event}`, {
-					id,
-					type: raw.type,
-					description: raw.options?.description ?? "",
-					status: outcome.status ?? (outcome.event === "completed" ? "completed" : "error"),
-					result: outcome.result,
-					error: outcome.error,
-					toolUses: 2,
-					runToolUses: 2,
-					durationMs: 120,
-				});
-			} finally {
-				currentlySettlingAgentId = undefined;
-			}
-		});
+			? opts.round1Handler({ id, type: raw.type, prompt: raw.prompt, options })
+			: { event: "completed" as const, status: "completed", result: `### 1. Proposed Design / API Contract\nProposal from ${raw.type} citing \`src/index.ts:10\`.\n\n### 2. Key Tradeoffs & Assumptions\nTradeoffs for ${raw.type}.\n\n### 3. Edge Cases & Failure Modes\nEdge cases for ${raw.type}.` };
+		if (outcome !== "hang") queueMicrotask(() => settleAgent(id, { ...outcome, toolUses: 2, runToolUses: 2, durationMs: 120 }));
 	});
 
-	bus.on("subagents:rpc:send", (raw: any) => {
+	bus.on("subagents:rpc:send", (raw) => {
 		const type = agentTypesById.get(raw.agentId) ?? "unknown";
-		sends.push({
-			requestId: raw.requestId,
-			agentId: raw.agentId,
-			type,
-			text: raw.text,
-		});
-
+		sends.push({ requestId: raw.requestId, agentId: raw.agentId, type, text: raw.text });
 		if (opts.deferSend?.({ agentId: raw.agentId, type })) {
-			deferredSends.push({
-				agentId: raw.agentId,
-				type,
-				requestId: raw.requestId,
-				resolve: (reply = { success: true, data: { delivery: "resumed" } }) => {
-					bus.emit(`subagents:rpc:send:reply:${raw.requestId}`, reply);
-				},
-			});
+			deferredSends.push({ agentId: raw.agentId, type, requestId: raw.requestId, resolve: (reply = { success: true, data: { delivery: "resumed" } }) => replyRpc("send", raw.requestId, reply) });
 			return;
 		}
-
 		const outcome = opts.round2Handler
 			? opts.round2Handler({ agentId: raw.agentId, type, text: raw.text })
-			: {
-					event: "completed" as const,
-					status: "completed",
-					result: `### 1. Adopt\nAdopt boundary checks from Peer A.\n\n### 2. Critique\nPeer B misses retry backoff at \`src/retry.ts:42\`.\n\n### 3. Revised Design & Verdict\n- **Stance:** \`converged\`\n- **Revised Design:** Unified design from ${type}.`,
-				};
-
-		if (outcome !== "hang" && outcome.rpcError) {
-			bus.emit(`subagents:rpc:send:reply:${raw.requestId}`, {
-				success: false,
-				error: outcome.rpcError,
-			});
-			return;
-		}
-
-		bus.emit(`subagents:rpc:send:reply:${raw.requestId}`, {
-			success: true,
-			data: { delivery: "resumed" },
-		});
-
-		if (outcome === "hang") return;
-
-		queueMicrotask(() => {
-			const event = outcome.event ?? "completed";
-			currentlySettlingAgentId = raw.agentId;
-			try {
-				bus.emit(`subagents:${event}`, {
-					id: raw.agentId,
-					type,
-					status: outcome.status ?? (event === "completed" ? "completed" : "error"),
-					result: outcome.result,
-					error: outcome.error,
-					toolUses: 3,
-					runToolUses: 1,
-					durationMs: 95,
-				});
-			} finally {
-				currentlySettlingAgentId = undefined;
-			}
-		});
+			: { event: "completed" as const, status: "completed", result: `### 1. Adopt\nAdopt boundary checks from Peer A.\n\n### 2. Critique\nPeer B misses retry backoff at \`src/retry.ts:42\`.\n\n### 3. Revised Design & Verdict\n- **Stance:** \`converged\`\n- **Revised Design:** Unified design from ${type}.` };
+		if (outcome !== "hang" && outcome.rpcError) return replyRpc("send", raw.requestId, { success: false, error: outcome.rpcError });
+		replyRpc("send", raw.requestId, { success: true, data: { delivery: "resumed" } });
+		if (outcome !== "hang") queueMicrotask(() => settleAgent(raw.agentId, { ...outcome, event: outcome.event ?? "completed", toolUses: 3, runToolUses: 1, durationMs: 95 }));
 	});
 
 	let activeTools = ["bash"];
 	const eventHandlers = new Map<string, Array<(...args: any[]) => unknown>>();
-	const getActiveTools = vi.fn(() => [...activeTools]);
-	const setActiveTools = vi.fn((next: string[]) => {
-		activeTools = [...next];
-	});
-	const on = vi.fn((event: string, handler: (...args: any[]) => unknown) => {
-		const list = eventHandlers.get(event) ?? [];
-		list.push(handler);
-		eventHandlers.set(event, list);
-	});
-	const emitPiEvent = async (event: string, payload?: unknown, eventCtx?: unknown) => {
-		for (const handler of [...(eventHandlers.get(event) ?? [])]) {
-			await handler(payload, eventCtx);
-		}
+	const setActiveTools = vi.fn((next: string[]) => { activeTools = [...next]; });
+	const basePi = {
+		events: bus, registerTool: vi.fn((t: any) => tools.set(t.name, t)),
+		registerCommand: vi.fn((name: string, cmd: any) => commands.set(name, cmd)), appendEntry: vi.fn(), sendUserMessage,
 	};
+	councilExtension((opts.minimalPi
+		? basePi
+		: {
+				...basePi,
+				on: vi.fn((ev: string, fn: (...args: any[]) => unknown) => eventHandlers.set(ev, [...(eventHandlers.get(ev) ?? []), fn])),
+				getActiveTools: vi.fn(() => [...activeTools]),
+				setActiveTools,
+				sendMessage: vi.fn((message: any, options?: any) => sentMessages.push({ message, options })),
+			}) as unknown as ExtensionAPI);
 
-	const pi = (
-		opts.minimalPi
-			? {
-					events: bus,
-					registerTool: vi.fn((tool: any) => tools.set(tool.name, tool)),
-					registerCommand: vi.fn((name: string, cmd: any) => commands.set(name, cmd)),
-					appendEntry: vi.fn(),
-					sendUserMessage,
-				}
-			: {
-					events: bus,
-					on,
-					getActiveTools,
-					setActiveTools,
-					registerTool: vi.fn((tool: any) => tools.set(tool.name, tool)),
-					registerCommand: vi.fn((name: string, cmd: any) => commands.set(name, cmd)),
-					appendEntry: vi.fn(),
-					sendUserMessage,
-					sendMessage,
-				}
-	) as unknown as ExtensionAPI;
-
-	councilExtension(pi);
-
-	let ctx: ExtensionContext;
-	if (opts.availableModels === null) {
-		ctx = { ui: { setStatus } } as unknown as ExtensionContext;
-	} else {
-		const registeredKeys = opts.availableModels ?? DEFAULT_COUNCIL_MODELS;
-		const unauthSet = new Set(opts.unauthenticatedModels ?? []);
-		const registeredMap = new Map<string, { provider: string; id: string }>();
-		for (const fullId of [...registeredKeys, ...(opts.unauthenticatedModels ?? [])]) {
-			const slashIdx = fullId.indexOf("/");
-			if (slashIdx > 0 && slashIdx < fullId.length - 1) {
-				const provider = fullId.slice(0, slashIdx);
-				const id = fullId.slice(slashIdx + 1);
-				registeredMap.set(`${provider}/${id}`, { provider, id });
-			}
-		}
-		const modelRegistry: CouncilModelRegistry = {
-			find(provider: string, id: string) {
-				return registeredMap.get(`${provider}/${id}`);
-			},
-			getAvailable() {
-				return [...registeredMap.values()].filter((m) => !unauthSet.has(`${m.provider}/${m.id}`));
-			},
-			hasConfiguredAuth(model: { provider: string; id: string }) {
-				const key = `${model.provider}/${model.id}`;
-				return registeredMap.has(key) && !unauthSet.has(key);
-			},
-		};
-		ctx = { modelRegistry, ui: { setStatus } } as unknown as ExtensionContext;
-	}
-
+	const ctx = (opts.availableModels === null
+		? { ui: { setStatus } }
+		: { modelRegistry: buildModelRegistry(opts.availableModels ?? DEFAULT_COUNCIL_MODELS, opts.unauthenticatedModels ?? []), ui: { setStatus } }
+	) as unknown as ExtensionContext;
+	const tool = tools.get("council")!;
 	return {
-		pi,
-		bus,
-		ctx,
-		tool: tools.get("council")!,
-		command: commands.get("council")!,
-		spawns,
-		sends,
-		stops,
-		releases,
-		deferredSpawns,
-		deferredSends,
-		consumes,
-		sendUserMessage,
-		sendMessage,
-		sentMessages,
-		setStatus,
-		settleAgent,
-		emitPiEvent,
-		on,
-		getActiveTools,
-		setActiveTools,
-		get activeTools() {
-			return [...activeTools];
+		tool, command: commands.get("council")!,
+		exec: (params: Record<string, unknown>, extra?: { id?: string; signal?: AbortSignal; ctx?: ExtensionContext }) =>
+			tool.execute(extra?.id ?? "tc-council", params, extra?.signal, undefined, extra?.ctx ?? ctx),
+		emitPiEvent: async (event: string, payload?: unknown, eventCtx?: unknown) => {
+			for (const fn of [...(eventHandlers.get(event) ?? [])]) await fn(payload ?? { type: event }, eventCtx);
 		},
+		spawns, sends, stops, releases, deferredSpawns, deferredSends, consumes,
+		sendUserMessage, sentMessages, setStatus, settleAgent, setActiveTools,
+		get activeTools() { return [...activeTools]; },
 	};
 }
 
-describe("council agent definitions in extensions/council/agents/", () => {
-	it.each(
-		Object.values(COUNCIL_MEMBERS).map((m) => [m.agentType, m.model, m.thinking] as const),
-	)("validates %s frontmatter and read-only deliberation sections", async (name, model, thinking) => {
-		const filePath = path.join(agentsDir, `${name}.md`);
-		const raw = await readFile(filePath, "utf8");
-		const { frontmatter, body } = parseAgentFrontmatter<Record<string, unknown>>(raw);
-		const parsed = parseAgentDefinition(frontmatter, body, {
-			filename: name,
-			sourcePath: filePath,
-			source: "project",
-		});
+type CouncilHarness = ReturnType<typeof bootCouncilHarness>;
 
-		expect(parsed).toBeDefined();
-		expect(parsed?.name).toBe(name);
-		expect(parsed?.model).toBe(model);
-		expect(parsed?.thinking).toBe(thinking);
-		expect(parsed?.modelVisible).toBe(false);
-		expect(parsed?.isolation).toBe("off");
-		expect(parsed?.builtinToolNames).toEqual(["read", "bash", "grep", "find", "ls"]);
-		expect(parsed?.requireToolUse).toBeUndefined();
-		expect(body).toContain("Round 1");
-		expect(body).toContain("Round 2");
-		expect(body).toContain("### 1. Adopt");
-		expect(body).toContain("### 2. Critique");
-		expect(body).toContain("### 3. Revised Design & Verdict");
-	});
+async function waitForReport(h: CouncilHarness) {
+	await vi.waitFor(() => expect(h.sentMessages).toHaveLength(1));
+	return h.sentMessages[0]!;
+}
+
+function expectFollowUpReport(
+	delivered: { message: any; options: any },
+	expected: { details: Record<string, unknown>; r1Len: number; r2Len: number; display?: boolean },
+) {
+	expect(delivered.message.customType).toBe(COUNCIL_REPORT_MESSAGE_TYPE);
+	if (expected.display !== undefined) expect(delivered.message.display).toBe(expected.display);
+	expect(delivered.options).toEqual({ triggerTurn: true, deliverAs: "followUp" });
+	expect(delivered.message.details).toMatchObject(expected.details);
+	expect(delivered.message.details.round1).toHaveLength(expected.r1Len);
+	expect(delivered.message.details.round2).toHaveLength(expected.r2Len);
+}
+
+function expectStoppedAndReleased(h: CouncilHarness, expected: string[]) {
+	expect(sortedIds(h.stops)).toEqual(expected);
+	expect(sortedIds(h.releases)).toEqual(expected);
+}
+
+describe("council agent definitions in extensions/council/agents/", () => {
+	it.each(Object.values(COUNCIL_MEMBERS).map((m) => [m.agentType, m.model, m.thinking] as const))(
+		"validates %s frontmatter and read-only deliberation sections",
+		async (name, model, thinking) => {
+			const filePath = path.join(agentsDir, `${name}.md`);
+			const { frontmatter, body } = parseAgentFrontmatter<Record<string, unknown>>(await readFile(filePath, "utf8"));
+			const parsed = parseAgentDefinition(frontmatter, body, { filename: name, sourcePath: filePath, source: "project" });
+			expect(parsed).toMatchObject({
+				name, model, thinking, modelVisible: false, isolation: "off", builtinToolNames: ["read", "bash", "grep", "find", "ls"],
+			});
+			expect(parsed?.requireToolUse).toBeUndefined();
+			expectContainsAll(body, ["Round 1", "Round 2", "### 1. Adopt", "### 2. Critique", "### 3. Revised Design & Verdict"]);
+		},
+	);
 });
 
 describe("pure council helpers", () => {
 	it("resolveCouncilMembers defaults to caspar, melchior, balthasar and rejects invalid inputs", () => {
 		expect(resolveCouncilMembers().map((m) => m.id)).toEqual(["caspar", "melchior", "balthasar"]);
 		expect(resolveCouncilMembers(["balthasar", "caspar"]).map((m) => m.id)).toEqual(["balthasar", "caspar"]);
-
-		expect(() => resolveCouncilMembers(["caspar"])).toThrow(/at least 2 distinct members/i);
-		expect(() => resolveCouncilMembers([])).toThrow(/at least 2 distinct members/i);
-		expect(() => resolveCouncilMembers(["caspar", "caspar"])).toThrow(/Duplicate council member "caspar"/i);
-		expect(() => resolveCouncilMembers(["caspar", "unknown"])).toThrow(/Unknown council member "unknown"/i);
+		for (const [input, pattern] of [
+			[["caspar"], /at least 2 distinct members/i],
+			[[], /at least 2 distinct members/i],
+			[["caspar", "caspar"], /Duplicate council member "caspar"/i],
+			[["caspar", "unknown"], /Unknown council member "unknown"/i],
+		] as const) expect(() => resolveCouncilMembers(input)).toThrow(pattern);
 	});
 
 	it("assertCouncilModelsAvailable validates registered models and optional auth/availability hooks", () => {
 		const allSpecs = resolveCouncilMembers();
-		expect(() => assertCouncilModelsAvailable(allSpecs, undefined)).toThrow(
-			/model registry is unavailable/i,
-		);
-		expect(() => assertCouncilModelsAvailable(allSpecs, {} as CouncilModelRegistry)).toThrow(
-			/model registry is unavailable/i,
-		);
-
-		// Registry with find() only (no getAvailable / hasConfiguredAuth) succeeds when all models are found
-		const findOnlyRegistry: CouncilModelRegistry = {
-			find(provider, id) {
-				return { provider, id };
-			},
-		};
-		expect(() => assertCouncilModelsAvailable(allSpecs, findOnlyRegistry)).not.toThrow();
-
-		// hasConfiguredAuth returning false fails even without getAvailable()
-		const noAuthMelchior: CouncilModelRegistry = {
-			find(provider, id) {
-				return { provider, id };
-			},
-			hasConfiguredAuth(model) {
-				return model.id !== "gpt-6.2-astra";
-			},
-		};
-		expect(() => assertCouncilModelsAvailable(allSpecs, noAuthMelchior)).toThrow(
-			/melchior \(magpie\/gpt-6\.2-astra: model unavailable or missing credentials\)/i,
-		);
-
-		// getAvailable() omitting a model fails even when hasConfiguredAuth is omitted
-		const missingFromAvailable: CouncilModelRegistry = {
-			find(provider, id) {
-				return { provider, id };
-			},
-			getAvailable() {
-				return [
-					{ provider: "magpie", id: "gemini-4-carbon" },
-					{ provider: "magpie", id: "gpt-6.2-astra" },
-				];
-			},
-		};
-		expect(() => assertCouncilModelsAvailable(allSpecs, missingFromAvailable)).toThrow(
-			/balthasar \(magpie\/claude-fable-5-2: model unavailable or missing credentials\)/i,
-		);
+		const findAll = (provider: string, id: string) => ({ provider, id });
+		expect(() => assertCouncilModelsAvailable(allSpecs, { find: findAll })).not.toThrow();
+		for (const [registry, pattern] of [
+			[undefined, /model registry is unavailable/i],
+			[{} as CouncilModelRegistry, /model registry is unavailable/i],
+			[{ find: findAll, hasConfiguredAuth: (m: { id: string }) => m.id !== "gpt-6.2-astra" }, /melchior \(magpie\/gpt-6\.2-astra: model unavailable or missing credentials\)/i],
+			[{ find: findAll, getAvailable: () => [{ provider: "magpie", id: "gemini-4-carbon" }, { provider: "magpie", id: "gpt-6.2-astra" }] }, /balthasar \(magpie\/claude-fable-5-2: model unavailable or missing credentials\)/i],
+		] as const) expect(() => assertCouncilModelsAvailable(allSpecs, registry)).toThrow(pattern);
 	});
 
 	it("rotatePeersForMember counterbalances Peer A and Peer B positions across 3 members and 2 members", () => {
@@ -565,106 +291,56 @@ describe("pure council helpers", () => {
 			{ member: "melchior", proposal: "Melchior proposal" },
 			{ member: "balthasar", proposal: "Balthasar proposal" },
 		];
-
-		// selfIndex = 0 (caspar) -> Peer A = melchior, Peer B = balthasar
-		expect(rotatePeersForMember(proposals, 0)).toEqual([
-			{ label: "Peer A", member: "melchior", proposal: "Melchior proposal" },
-			{ label: "Peer B", member: "balthasar", proposal: "Balthasar proposal" },
-		]);
-
-		// selfIndex = 1 (melchior) -> Peer A = balthasar, Peer B = caspar
-		expect(rotatePeersForMember(proposals, 1)).toEqual([
-			{ label: "Peer A", member: "balthasar", proposal: "Balthasar proposal" },
-			{ label: "Peer B", member: "caspar", proposal: "Caspar proposal" },
-		]);
-
-		// selfIndex = 2 (balthasar) -> Peer A = caspar, Peer B = melchior
-		expect(rotatePeersForMember(proposals, 2)).toEqual([
-			{ label: "Peer A", member: "caspar", proposal: "Caspar proposal" },
-			{ label: "Peer B", member: "melchior", proposal: "Melchior proposal" },
-		]);
-
-		// 2-member panel
-		const pair = proposals.slice(0, 2);
-		expect(rotatePeersForMember(pair, 0)).toEqual([
-			{ label: "Peer A", member: "melchior", proposal: "Melchior proposal" },
-		]);
-		expect(rotatePeersForMember(pair, 1)).toEqual([
-			{ label: "Peer A", member: "caspar", proposal: "Caspar proposal" },
-		]);
+		const [c, m, b] = proposals;
+		for (const [idx, expected] of [
+			[0, [{ label: "Peer A", ...m! }, { label: "Peer B", ...b! }]],
+			[1, [{ label: "Peer A", ...b! }, { label: "Peer B", ...c! }]],
+			[2, [{ label: "Peer A", ...c! }, { label: "Peer B", ...m! }]],
+		] as const) expect(rotatePeersForMember(proposals, idx)).toEqual(expected);
+		expect(rotatePeersForMember(proposals.slice(0, 2), 0)).toEqual([{ label: "Peer A", ...m! }]);
+		expect(rotatePeersForMember(proposals.slice(0, 2), 1)).toEqual([{ label: "Peer A", ...c! }]);
 	});
 
 	it("buildRound1Prompt and buildRound2Prompt include required rubrics and scrub leaked advisor identities", () => {
-		const r1 = buildRound1Prompt({
-			topic: "Design the event journal",
-			paths: ["src/journal.ts", "src/types.ts"],
-		});
-		expect(r1).toContain("Design the event journal");
-		expect(r1).toContain("`src/journal.ts`");
-		expect(r1).toContain("`src/types.ts`");
-		expect(r1).toContain("### 1. Proposed Design / API Contract");
-		expect(r1).toContain("### 2. Key Tradeoffs & Assumptions");
-		expect(r1).toContain("### 3. Edge Cases & Failure Modes");
-
+		expectContainsAll(buildRound1Prompt({ topic: "Design the event journal", paths: ["src/journal.ts", "src/types.ts"] }), [
+			"Design the event journal", "`src/journal.ts`", "`src/types.ts`",
+			"### 1. Proposed Design / API Contract", "### 2. Key Tradeoffs & Assumptions", "### 3. Edge Cases & Failure Modes",
+		]);
 		const r2 = buildRound2Prompt({
 			topic: "Design the event journal",
 			peers: [
-				{
-					label: "Peer A",
-					text: "Proposal from council-melchior on magpie/gpt-6.2-astra: append-only log at `src/journal.ts:12`.",
-				},
-				{
-					label: "Peer B",
-					text: "Proposal from council-balthasar on magpie/claude-fable-5-2: WAL snapshots at `src/journal.ts:88`.",
-				},
+				{ label: "Peer A", text: "Proposal from council-melchior on magpie/gpt-6.2-astra: append-only log at `src/journal.ts:12`." },
+				{ label: "Peer B", text: "Proposal from council-balthasar on magpie/claude-fable-5-2: WAL snapshots at `src/journal.ts:88`." },
 			],
 		});
-		expect(r2).toContain("## Peer A");
-		expect(r2).toContain("## Peer B");
-		expect(r2).toContain("Evaluation Rubric (Bias & Verbosity Normalization)");
-		expect(r2).toContain("Ignore response length, formatting polish, and rhetorical confidence");
-		expect(r2).toContain("Do not herd toward majority opinion");
-		expect(r2).toContain("### 1. Adopt");
-		expect(r2).toContain("### 2. Critique");
-		expect(r2).toContain("### 3. Revised Design & Verdict");
-		expect(r2).toContain("`converged`");
-		expect(r2).toContain("`tradeoff`");
+		expectContainsAll(r2, [
+			"## Peer A", "## Peer B", "Evaluation Rubric (Bias & Verbosity Normalization)",
+			"Ignore response length, formatting polish, and rhetorical confidence", "Do not herd toward majority opinion",
+			"### 1. Adopt", "### 2. Critique", "### 3. Revised Design & Verdict", "`converged`", "`tradeoff`",
+		]);
 		expect(r2).not.toMatch(/caspar|melchior|balthasar|gemini|gpt|claude/i);
 	});
 
 	it("matches regex-special characters in pinned model IDs literally when scrubbing Round 2 peer text", () => {
 		const melchiorModel = COUNCIL_MEMBERS.melchior.model;
-		const bareMelchiorModel = melchiorModel.slice(melchiorModel.indexOf("/") + 1);
-		const wildcardFull = melchiorModel.replace(".", "x");
-		const wildcardBare = bareMelchiorModel.replace(".", "x");
-
+		const bare = melchiorModel.slice(melchiorModel.indexOf("/") + 1);
+		const [wildcardFull, wildcardBare] = [melchiorModel.replace(".", "x"), bare.replace(".", "x")];
 		expect(wildcardFull).not.toBe(melchiorModel);
-		expect(wildcardBare).not.toBe(bareMelchiorModel);
-
+		expect(wildcardBare).not.toBe(bare);
 		const r2 = buildRound2Prompt({
 			topic: "Check regex escaping",
-			peers: [
-				{
-					label: "Peer A",
-					text: `Keep ${wildcardBare} and ${wildcardFull}, redact ${melchiorModel} and ${bareMelchiorModel}.`,
-				},
-			],
+			peers: [{ label: "Peer A", text: `Keep ${wildcardBare} and ${wildcardFull}, redact ${melchiorModel} and ${bare}.` }],
 		});
-
-		expect(r2).toContain(
-			`Keep ${wildcardBare} and ${wildcardFull}, redact [redacted-advisor] and [redacted-advisor].`,
-		);
+		expect(r2).toContain(`Keep ${wildcardBare} and ${wildcardFull}, redact [redacted-advisor] and [redacted-advisor].`);
 		expect(r2).not.toContain(melchiorModel);
-		expect(r2).not.toContain(bareMelchiorModel);
+		expect(r2).not.toContain(bare);
 	});
 
 	it("derives member labels and council tool description from COUNCIL_MEMBERS", () => {
-		expect(COUNCIL_MEMBERS.caspar.label).toBe(`Caspar (${COUNCIL_MEMBERS.caspar.model})`);
-		expect(COUNCIL_MEMBERS.melchior.label).toBe(`Melchior (${COUNCIL_MEMBERS.melchior.model})`);
-		expect(COUNCIL_MEMBERS.balthasar.label).toBe(`Balthasar (${COUNCIL_MEMBERS.balthasar.model})`);
-
-		const harness = bootCouncilHarness();
-		expect(harness.tool.description).toContain(
+		for (const [id, name] of [["caspar", "Caspar"], ["melchior", "Melchior"], ["balthasar", "Balthasar"]] as const) {
+			expect(COUNCIL_MEMBERS[id].label).toBe(`${name} (${COUNCIL_MEMBERS[id].model})`);
+		}
+		expect(bootCouncilHarness().tool.description).toContain(
 			`(Caspar on ${COUNCIL_MEMBERS.caspar.model}, Melchior on ${COUNCIL_MEMBERS.melchior.model}, Balthasar on ${COUNCIL_MEMBERS.balthasar.model})`,
 		);
 	});
@@ -672,60 +348,33 @@ describe("pure council helpers", () => {
 
 describe("council tool execution and RPC deliberation", () => {
 	it("returns immediately while advisors run in the background, updates footer status, and delivers the completed report via followUp sendMessage", async () => {
-		const harness = bootCouncilHarness({
-			round1Handler: () => "hang",
-			round2Handler: () => "hang",
-		});
-
-		const receipt = await harness.tool.execute(
-			"tc-council-async",
-			{
-				topic: "Design async background deliberation",
-				paths: ["extensions/council/index.ts"],
-			},
-			undefined,
-			undefined,
-			harness.ctx,
-		);
-
+		const harness = bootCouncilHarness({ round1Handler: () => "hang", round2Handler: () => "hang" });
+		const receipt = await harness.exec({ topic: "Design async background deliberation", paths: ["extensions/council/index.ts"] });
 		expect(harness.spawns).toHaveLength(3);
 		expect(harness.sentMessages).toHaveLength(0);
-		expect(receipt.details.status).toBe("running");
+		expect(receipt.details).toMatchObject({ status: "running", agentIds: harness.spawns.map((s) => s.id) });
 		expect(receipt.details.councilId).toMatch(/^council-[0-9a-f]{8}$/);
-		expect(receipt.details.agentIds).toEqual(harness.spawns.map((s) => s.id));
-		const receiptText = receipt.content[0].text as string;
-		expect(receiptText).toContain(receipt.details.councilId);
-		expect(receiptText).toContain("End your turn now");
-		expect(receiptText).toMatch(/do not poll/i);
+		expectContainsAll(receipt.content[0].text as string, [receipt.details.councilId, "End your turn now"]);
+		expect(receipt.content[0].text).toMatch(/do not poll/i);
 		expect(harness.setStatus).toHaveBeenCalledWith("council", "council R1 (0/3)");
 
-		// Settle Round 1 advisors one by one and confirm progress updates
 		const [a1, a2, a3] = harness.spawns.map((s) => s.id);
-		harness.settleAgent(a1!, { event: "completed", result: "Proposal from caspar" });
-		await vi.waitFor(() => expect(harness.setStatus).toHaveBeenCalledWith("council", "council R1 (1/3)"));
-		harness.settleAgent(a2!, { event: "completed", result: "Proposal from melchior" });
-		await vi.waitFor(() => expect(harness.setStatus).toHaveBeenCalledWith("council", "council R1 (2/3)"));
-		harness.settleAgent(a3!, { event: "completed", result: "Proposal from balthasar" });
-
+		const settleOk = (id: string, result: string) => harness.settleAgent(id, { event: "completed", result });
+		const settleStatus = async (id: string, result: string, status: string) => {
+			settleOk(id, result);
+			await vi.waitFor(() => expect(harness.setStatus).toHaveBeenCalledWith("council", status));
+		};
+		await settleStatus(a1!, "Proposal from caspar", "council R1 (1/3)");
+		await settleStatus(a2!, "Proposal from melchior", "council R1 (2/3)");
+		settleOk(a3!, "Proposal from balthasar");
 		await vi.waitFor(() => expect(harness.sends).toHaveLength(3));
 		expect(harness.setStatus).toHaveBeenCalledWith("council", "council R2 (0/3)");
 		expect(harness.sentMessages).toHaveLength(0);
-
-		// Settle Round 2 advisors
-		harness.settleAgent(a1!, { event: "completed", result: "R2 from caspar" });
-		await vi.waitFor(() => expect(harness.setStatus).toHaveBeenCalledWith("council", "council R2 (1/3)"));
-		harness.settleAgent(a2!, { event: "completed", result: "R2 from melchior" });
-		harness.settleAgent(a3!, { event: "completed", result: "R2 from balthasar" });
-
-		await vi.waitFor(() => expect(harness.sentMessages).toHaveLength(1));
-		const delivered = harness.sentMessages[0]!;
-		expect(delivered.message.customType).toBe(COUNCIL_REPORT_MESSAGE_TYPE);
-		expect(delivered.message.display).toBe(true);
-		expect(delivered.options).toEqual({ triggerTurn: true, deliverAs: "followUp" });
-		expect(delivered.message.details.councilId).toBe(receipt.details.councilId);
-		expect(delivered.message.details.status).toBe("completed");
-		expect(delivered.message.details.round1).toHaveLength(3);
-		expect(delivered.message.details.round2).toHaveLength(3);
+		await settleStatus(a1!, "R2 from caspar", "council R2 (1/3)");
+		settleOk(a2!, "R2 from melchior");
+		settleOk(a3!, "R2 from balthasar");
+		const delivered = await waitForReport(harness);
+		expectFollowUpReport(delivered, { details: { councilId: receipt.details.councilId, status: "completed" }, r1Len: 3, r2Len: 3, display: true });
 		expect(delivered.message.content).toContain("# Council Deliberation Report");
 		expect(harness.setStatus).toHaveBeenLastCalledWith("council", undefined);
 	});
@@ -734,663 +383,218 @@ describe("council tool execution and RPC deliberation", () => {
 		const harness = bootCouncilHarness({
 			round1Handler: ({ type }) => {
 				const tag = type.replace("council-", "").toUpperCase();
-				return {
-					event: "completed",
-					status: "completed",
-					result: `R1_PROPOSAL_${tag}_CONTENT citing \`src/${tag.toLowerCase()}.ts:1\``,
-				};
+				return { event: "completed", status: "completed", result: `R1_PROPOSAL_${tag}_CONTENT citing \`src/${tag.toLowerCase()}.ts:1\`` };
 			},
 		});
-
-		const receipt = await harness.tool.execute(
-			"tc-council-1",
-			{
-				topic: "Evaluate state machine transition guards",
-				paths: ["src/state.ts"],
-			},
-			undefined,
-			undefined,
-			harness.ctx,
-		);
-
+		const receipt = await harness.exec({ topic: "Evaluate state machine transition guards", paths: ["src/state.ts"] });
 		expect(receipt.details.status).toBe("running");
 		expect(receipt.details.councilId).toMatch(/^council-[0-9a-f]{8}$/);
-		expect(harness.spawns).toHaveLength(3);
-		expect(harness.spawns.map((s) => s.type)).toEqual([
-			"council-caspar",
-			"council-melchior",
-			"council-balthasar",
-		]);
+		expect(harness.spawns.map((s) => s.type)).toEqual(["council-caspar", "council-melchior", "council-balthasar"]);
 		for (const spawn of harness.spawns) {
-			expect(spawn.options.notifyParent).toBe(false);
-			expect(spawn.options.retain).toBe(true);
-			expect(spawn.options.isBackground).toBe(true);
-			expect(spawn.options.bypassQueue).toBe(true);
+			expect(spawn.options).toMatchObject({ notifyParent: false, retain: true, isBackground: true, bypassQueue: true });
 			expect(spawn.options.model).toBeUndefined();
 			expect(spawn.prompt).toContain("`src/state.ts`");
 		}
-
-		await vi.waitFor(() => expect(harness.sentMessages).toHaveLength(1));
-
+		const delivered = await waitForReport(harness);
 		expect(harness.sends).toHaveLength(3);
 		const sendByType = new Map(harness.sends.map((s) => [s.type, s.text]));
-
-		// caspar (index 0) gets Peer A = melchior, Peer B = balthasar
-		const casparR2 = sendByType.get("council-caspar")!;
-		expect(casparR2.indexOf("## Peer A")).toBeLessThan(casparR2.indexOf("R1_PROPOSAL_MELCHIOR_CONTENT"));
-		expect(casparR2.indexOf("R1_PROPOSAL_MELCHIOR_CONTENT")).toBeLessThan(casparR2.indexOf("## Peer B"));
-		expect(casparR2.indexOf("## Peer B")).toBeLessThan(casparR2.indexOf("R1_PROPOSAL_BALTHASAR_CONTENT"));
-		expect(casparR2).not.toContain("R1_PROPOSAL_CASPAR_CONTENT");
-
-		// melchior (index 1) gets Peer A = balthasar, Peer B = caspar
-		const melchiorR2 = sendByType.get("council-melchior")!;
-		expect(melchiorR2.indexOf("## Peer A")).toBeLessThan(melchiorR2.indexOf("R1_PROPOSAL_BALTHASAR_CONTENT"));
-		expect(melchiorR2.indexOf("R1_PROPOSAL_BALTHASAR_CONTENT")).toBeLessThan(melchiorR2.indexOf("## Peer B"));
-		expect(melchiorR2.indexOf("## Peer B")).toBeLessThan(melchiorR2.indexOf("R1_PROPOSAL_CASPAR_CONTENT"));
-		expect(melchiorR2).not.toContain("R1_PROPOSAL_MELCHIOR_CONTENT");
-
-		// balthasar (index 2) gets Peer A = caspar, Peer B = melchior
-		const balthasarR2 = sendByType.get("council-balthasar")!;
-		expect(balthasarR2.indexOf("## Peer A")).toBeLessThan(balthasarR2.indexOf("R1_PROPOSAL_CASPAR_CONTENT"));
-		expect(balthasarR2.indexOf("R1_PROPOSAL_CASPAR_CONTENT")).toBeLessThan(balthasarR2.indexOf("## Peer B"));
-		expect(balthasarR2.indexOf("## Peer B")).toBeLessThan(balthasarR2.indexOf("R1_PROPOSAL_MELCHIOR_CONTENT"));
-		expect(balthasarR2).not.toContain("R1_PROPOSAL_BALTHASAR_CONTENT");
-
-		// Ensure no model or advisor brand names leaked into any Round 2 prompt
-		for (const send of harness.sends) {
-			const strippedPlaceholder = send.text
-				.replaceAll("R1_PROPOSAL_CASPAR_CONTENT", "P0")
-				.replaceAll("R1_PROPOSAL_MELCHIOR_CONTENT", "P1")
-				.replaceAll("R1_PROPOSAL_BALTHASAR_CONTENT", "P2")
-				.replaceAll("src/caspar.ts", "src/p0.ts")
-				.replaceAll("src/melchior.ts", "src/p1.ts")
-				.replaceAll("src/balthasar.ts", "src/p2.ts");
-			expect(strippedPlaceholder).not.toMatch(/caspar|melchior|balthasar|gemini|gpt|claude/i);
+		for (const [type, peerA, peerB, self] of [
+			["council-caspar", "MELCHIOR", "BALTHASAR", "CASPAR"],
+			["council-melchior", "BALTHASAR", "CASPAR", "MELCHIOR"],
+			["council-balthasar", "CASPAR", "MELCHIOR", "BALTHASAR"],
+		] as const) {
+			const text = sendByType.get(type)!;
+			const [iA, iPA, iB, iPB] = ["## Peer A", `R1_PROPOSAL_${peerA}_CONTENT`, "## Peer B", `R1_PROPOSAL_${peerB}_CONTENT`].map((s) => text.indexOf(s));
+			expect(iA).toBeLessThan(iPA!);
+			expect(iPA).toBeLessThan(iB!);
+			expect(iB).toBeLessThan(iPB!);
+			expect(text).not.toContain(`R1_PROPOSAL_${self}_CONTENT`);
 		}
-
-		// 3 settles in Round 1 + 3 settles in Round 2 = 6 synchronous consumes
+		for (const send of harness.sends) {
+			expect(send.text.replace(/R1_PROPOSAL_(CASPAR|MELCHIOR|BALTHASAR)_CONTENT|src\/(caspar|melchior|balthasar)\.ts/g, "P")).not.toMatch(/caspar|melchior|balthasar|gemini|gpt|claude/i);
+		}
 		expect(harness.consumes).toHaveLength(6);
 		expect(harness.consumes.every((c) => c.settledSynchronously)).toBe(true);
-
-		const delivered = harness.sentMessages[0]!;
-		expect(delivered.message.customType).toBe(COUNCIL_REPORT_MESSAGE_TYPE);
-		expect(delivered.options).toEqual({ triggerTurn: true, deliverAs: "followUp" });
-		const text = delivered.message.content as string;
-		expect(text).toContain("# Council Deliberation Report");
-		expect(text).toContain("## Round 1 — Independent Proposals");
-		expect(text).toContain("## Round 2 — Cross-Examination & Revised Designs");
-		expect(text).toContain("## Stake-Free Parent Synthesis Instructions");
-		expect(text).toContain(COUNCIL_MEMBERS.caspar.label);
-		expect(text).toContain(COUNCIL_MEMBERS.melchior.label);
-		expect(text).toContain(COUNCIL_MEMBERS.balthasar.label);
-		expect(delivered.message.details.councilId).toBe(receipt.details.councilId);
-		expect(delivered.message.details.status).toBe("completed");
-		expect(delivered.message.details.round1).toHaveLength(3);
-		expect(delivered.message.details.round2).toHaveLength(3);
-		expect(delivered.message.details.failures).toEqual([]);
+		expectFollowUpReport(delivered, { details: { councilId: receipt.details.councilId, status: "completed", failures: [] }, r1Len: 3, r2Len: 3 });
+		expectContainsAll(delivered.message.content, [
+			"# Council Deliberation Report", "## Round 1 — Independent Proposals",
+			"## Round 2 — Cross-Examination & Revised Designs", "## Stake-Free Parent Synthesis Instructions",
+			COUNCIL_MEMBERS.caspar.label, COUNCIL_MEMBERS.melchior.label, COUNCIL_MEMBERS.balthasar.label,
+		]);
 	});
 
 	it("supports rounds: 1 without sending Round 2 or retaining sessions", async () => {
 		const harness = bootCouncilHarness();
-		const receipt = await harness.tool.execute(
-			"tc-council-r1",
-			{
-				topic: "Single-round design check",
-				rounds: 1,
-				members: ["caspar", "balthasar"],
-			},
-			undefined,
-			undefined,
-			harness.ctx,
-		);
-
-		expect(receipt.details.status).toBe("running");
-		expect(harness.spawns).toHaveLength(2);
+		expect((await harness.exec({ topic: "Single-round design check", rounds: 1, members: ["caspar", "balthasar"] })).details.status).toBe("running");
 		expect(harness.spawns.map((s) => s.type)).toEqual(["council-caspar", "council-balthasar"]);
-		for (const spawn of harness.spawns) {
-			expect(spawn.options.retain).toBe(false);
-			expect(spawn.options.notifyParent).toBe(false);
-		}
-		await vi.waitFor(() => expect(harness.sentMessages).toHaveLength(1));
+		for (const spawn of harness.spawns) expect(spawn.options).toMatchObject({ retain: false, notifyParent: false });
+		const delivered = await waitForReport(harness);
 		expect(harness.sends).toHaveLength(0);
 		expect(harness.consumes).toHaveLength(2);
-		const details = harness.sentMessages[0]!.message.details;
-		expect(details.status).toBe("completed");
-		expect(details.round1).toHaveLength(2);
-		expect(details.round2).toHaveLength(0);
+		expectFollowUpReport(delivered, { details: { status: "completed" }, r1Len: 2, r2Len: 0 });
 	});
 
 	it("rejects raw model overrides, invalid member lists, empty topics, and missing RPC v3 support", async () => {
 		const harness = bootCouncilHarness();
-
-		await expect(
-			harness.tool.execute(
-				"tc-err-model",
-				{ topic: "Valid topic", model: "openai/gpt-5" } as any,
-				undefined,
-				undefined,
-				harness.ctx,
-			),
-		).rejects.toThrow("Model overrides are not permitted on council; members use pinned council agent definitions.");
-
-		await expect(
-			harness.tool.execute(
-				"tc-err-topic",
-				{ topic: "   " },
-				undefined,
-				undefined,
-				harness.ctx,
-			),
-		).rejects.toThrow(/Council topic must not be empty/i);
-
-		await expect(
-			harness.tool.execute(
-				"tc-err-members-1",
-				{ topic: "Valid topic", members: ["caspar"] as any },
-				undefined,
-				undefined,
-				harness.ctx,
-			),
-		).rejects.toThrow(/at least 2 distinct members/i);
-
-		await expect(
-			harness.tool.execute(
-				"tc-err-members-dup",
-				{ topic: "Valid topic", members: ["melchior", "melchior"] as any },
-				undefined,
-				undefined,
-				harness.ctx,
-			),
-		).rejects.toThrow(/Duplicate council member/i);
-
-		const oldProtocolHarness = bootCouncilHarness({ pingVersion: 2 });
-		await expect(
-			oldProtocolHarness.tool.execute(
-				"tc-err-v2",
-				{ topic: "Valid topic" },
-				undefined,
-				undefined,
-				oldProtocolHarness.ctx,
-			),
-		).rejects.toThrow(/RPC protocol >= 3/i);
+		for (const [params, err] of [
+			[{ topic: "Valid topic", model: "openai/gpt-5" }, "Model overrides are not permitted on council; members use pinned council agent definitions."],
+			[{ topic: "   " }, /Council topic must not be empty/i],
+			[{ topic: "Valid topic", members: ["caspar"] }, /at least 2 distinct members/i],
+			[{ topic: "Valid topic", members: ["melchior", "melchior"] }, /Duplicate council member/i],
+		] as const) await expect(harness.exec(params as Record<string, unknown>)).rejects.toThrow(err);
+		await expect(bootCouncilHarness({ pingVersion: 2 }).exec({ topic: "Valid topic" })).rejects.toThrow(/RPC protocol >= 3/i);
 	});
 
 	it("fails fast before spawning any subagent when any selected pinned model is unavailable, and allows an available 2-member subset", async () => {
-		// 1 of 3 pinned models unregistered (melchior / magpie/gpt-6.2-astra missing)
-		const missingMelchiorHarness = bootCouncilHarness({
-			availableModels: ["magpie/gemini-4-carbon", "magpie/claude-fable-5-2"],
-		});
-		await expect(
-			missingMelchiorHarness.tool.execute(
-				"tc-unregistered-1",
-				{ topic: "Preflight unregistered model check" },
-				undefined,
-				undefined,
-				missingMelchiorHarness.ctx,
-			),
-		).rejects.toThrow(/pinned council model\(s\) unavailable.*melchior.*magpie\/gpt-6\.2-astra/i);
-		expect(missingMelchiorHarness.spawns).toHaveLength(0);
-
-		// Explicit 2-member subset whose pinned models ARE available succeeds even when unselected 3rd is unavailable
-		const subsetReceipt = await missingMelchiorHarness.tool.execute(
-			"tc-subset-ok",
-			{
-				topic: "Two-member subset with available models",
-				members: ["caspar", "balthasar"],
-			},
-			undefined,
-			undefined,
-			missingMelchiorHarness.ctx,
-		);
-		expect(subsetReceipt.details.status).toBe("running");
-		expect(missingMelchiorHarness.spawns).toHaveLength(2);
-		expect(missingMelchiorHarness.spawns.map((s) => s.type)).toEqual([
-			"council-caspar",
-			"council-balthasar",
-		]);
-		await vi.waitFor(() => expect(missingMelchiorHarness.sentMessages).toHaveLength(1));
-		expect(missingMelchiorHarness.sentMessages[0]!.message.details.round1).toHaveLength(2);
-		expect(missingMelchiorHarness.sentMessages[0]!.message.details.round2).toHaveLength(2);
-
-		// 1 of 3 pinned models registered in find() but missing credentials
-		const unauthMelchiorHarness = bootCouncilHarness({
-			unauthenticatedModels: ["magpie/gpt-6.2-astra"],
-		});
-		await expect(
-			unauthMelchiorHarness.tool.execute(
-				"tc-unauth-1",
-				{ topic: "Preflight unauthenticated model check" },
-				undefined,
-				undefined,
-				unauthMelchiorHarness.ctx,
-			),
-		).rejects.toThrow(
-			/pinned council model\(s\) unavailable.*melchior \(magpie\/gpt-6\.2-astra: model unavailable or missing credentials\)/i,
-		);
-		expect(unauthMelchiorHarness.spawns).toHaveLength(0);
-
-		// All 3 pinned models unavailable -> lists every unavailable selected member in one error
-		const noneAvailableHarness = bootCouncilHarness({
-			availableModels: ["magpie/gemini-4-carbon"],
-			unauthenticatedModels: ["magpie/gemini-4-carbon"],
-		});
-		let allFailedMessage = "";
-		try {
-			await noneAvailableHarness.tool.execute(
-				"tc-all-unavailable",
-				{ topic: "All models unavailable check" },
-				undefined,
-				undefined,
-				noneAvailableHarness.ctx,
-			);
-		} catch (err) {
-			allFailedMessage = err instanceof Error ? err.message : String(err);
+		const missingMelchior = bootCouncilHarness({ availableModels: ["magpie/gemini-4-carbon", "magpie/claude-fable-5-2"] });
+		await expect(missingMelchior.exec({ topic: "Preflight unregistered model check" })).rejects.toThrow(/pinned council model\(s\) unavailable.*melchior.*magpie\/gpt-6\.2-astra/i);
+		expect(missingMelchior.spawns).toHaveLength(0);
+		expect((await missingMelchior.exec({ topic: "Two-member subset with available models", members: ["caspar", "balthasar"] })).details.status).toBe("running");
+		expect(missingMelchior.spawns.map((s) => s.type)).toEqual(["council-caspar", "council-balthasar"]);
+		expectFollowUpReport(await waitForReport(missingMelchior), { details: { status: "completed" }, r1Len: 2, r2Len: 2 });
+		for (const [opts, pattern, extra] of [
+			[{ unauthenticatedModels: ["magpie/gpt-6.2-astra"] }, /pinned council model\(s\) unavailable.*melchior \(magpie\/gpt-6\.2-astra: model unavailable or missing credentials\)/i],
+			[{ availableModels: null }, /model registry is unavailable/i, { ctx: {} as ExtensionContext }],
+		] as const) {
+			const h = bootCouncilHarness(opts);
+			await expect(h.exec({ topic: "Preflight check" }, extra)).rejects.toThrow(pattern);
+			expect(h.spawns).toHaveLength(0);
 		}
-		expect(allFailedMessage).toMatch(/pinned council model\(s\) unavailable/i);
-		expect(allFailedMessage).toContain("caspar (magpie/gemini-4-carbon: model unavailable or missing credentials)");
-		expect(allFailedMessage).toContain("melchior (magpie/gpt-6.2-astra: model not registered)");
-		expect(allFailedMessage).toContain("balthasar (magpie/claude-fable-5-2: model not registered)");
-		expect(noneAvailableHarness.spawns).toHaveLength(0);
-
-		// Missing ctx.modelRegistry ({} as ExtensionContext)
-		const missingRegistryHarness = bootCouncilHarness({ availableModels: null });
-		await expect(
-			missingRegistryHarness.tool.execute(
-				"tc-no-registry",
-				{ topic: "Missing model registry check" },
-				undefined,
-				undefined,
-				{} as ExtensionContext,
-			),
-		).rejects.toThrow(/model registry is unavailable/i);
-		expect(missingRegistryHarness.spawns).toHaveLength(0);
+		const noneAvail = bootCouncilHarness({ availableModels: ["magpie/gemini-4-carbon"], unauthenticatedModels: ["magpie/gemini-4-carbon"] });
+		const allFailedMsg = await noneAvail.exec({ topic: "All models unavailable check" }).then(() => "", (e: unknown) => (e instanceof Error ? e.message : String(e)));
+		expect(allFailedMsg).toMatch(/pinned council model\(s\) unavailable/i);
+		expectContainsAll(allFailedMsg, [
+			"caspar (magpie/gemini-4-carbon: model unavailable or missing credentials)",
+			"melchior (magpie/gpt-6.2-astra: model not registered)",
+			"balthasar (magpie/claude-fable-5-2: model not registered)",
+		]);
+		expect(noneAvail.spawns).toHaveLength(0);
 	});
 
 	it("throws immediately without sending a follow-up message when fewer than 2 Round 1 spawns succeed", async () => {
 		const harness = bootCouncilHarness({
-			spawnHandler: ({ type }) => {
-				if (type !== "council-caspar") {
-					return { success: false, error: `${type} spawn rejected` };
-				}
-				return undefined;
-			},
+			spawnHandler: ({ type }) => (type !== "council-caspar" ? { success: false, error: `${type} spawn rejected` } : undefined),
 			round1Handler: () => "hang",
 		});
-
-		await expect(
-			harness.tool.execute(
-				"tc-launch-fail",
-				{ topic: "Launch failure threshold check" },
-				undefined,
-				undefined,
-				harness.ctx,
-			),
-		).rejects.toThrow(/at least 2 members must succeed in Round 1, but only 1 succeeded/i);
-
-		const casparId = harness.spawns.find((s) => s.type === "council-caspar")!.id;
-		expect(harness.stops.map((s) => s.agentId)).toEqual([casparId]);
-		expect(harness.releases.map((r) => r.agentId)).toEqual([casparId]);
+		await expect(harness.exec({ topic: "Launch failure threshold check" })).rejects.toThrow(/at least 2 members must succeed in Round 1, but only 1 succeeded/i);
+		expectStoppedAndReleased(harness, [harness.spawns.find((s) => s.type === "council-caspar")!.id]);
 		expect(harness.sentMessages).toHaveLength(0);
 	});
 
 	it("completes deliberation when 1 of 3 members fails in Round 1 or Round 2, and delivers a failure follow-up when 2 of 3 fail in Round 1", async () => {
-		const r1PartialHarness = bootCouncilHarness({
-			round1Handler: ({ type }) => {
-				if (type === "council-melchior") {
-					return { event: "failed", status: "error", error: "Gateway timeout on melchior" };
-				}
-				return {
-					event: "completed",
-					status: "completed",
-					result: `Proposal from ${type}`,
-				};
-			},
-		});
-
-		const r1PartialReceipt = await r1PartialHarness.tool.execute(
-			"tc-partial-r1",
-			{ topic: "Resilience check" },
-			undefined,
-			undefined,
-			r1PartialHarness.ctx,
-		);
-		expect(r1PartialReceipt.details.status).toBe("running");
-
-		await vi.waitFor(() => expect(r1PartialHarness.sentMessages).toHaveLength(1));
-		const r1Delivered = r1PartialHarness.sentMessages[0]!;
-		expect(r1Delivered.message.details.status).toBe("completed");
-		expect(r1Delivered.message.details.round1).toHaveLength(2);
-		expect(r1Delivered.message.details.round2).toHaveLength(2);
-		expect(r1Delivered.message.details.failures).toEqual([
+		for (const s of [
 			{
-				member: "melchior",
-				agentType: "council-melchior",
-				model: "magpie/gpt-6.2-astra",
-				round: 1,
-				error: "Gateway timeout on melchior",
+				topic: "Resilience check", opts: { round1Handler: failMatching((t) => t === "council-melchior", () => "Gateway timeout on melchior") },
+				failure: { member: "melchior", agentType: "council-melchior", model: "magpie/gpt-6.2-astra", round: 1, error: "Gateway timeout on melchior" },
+				r1Len: 2, r2Len: 2, parts: ["## Member Failures", "Gateway timeout on melchior"],
 			},
-		]);
-		expect(r1Delivered.message.content).toContain("## Member Failures");
-		expect(r1Delivered.message.content).toContain("Gateway timeout on melchior");
-
-		const r2PartialHarness = bootCouncilHarness({
-			round2Handler: ({ type }) => {
-				if (type === "council-balthasar") {
-					return { event: "failed", status: "error", error: "Balthasar R2 rate limit" };
-				}
-				return {
-					event: "completed",
-					status: "completed",
-					result: `R2 revision from ${type}`,
-				};
-			},
-		});
-
-		const r2PartialReceipt = await r2PartialHarness.tool.execute(
-			"tc-partial-r2",
-			{ topic: "R2 partial failure check" },
-			undefined,
-			undefined,
-			r2PartialHarness.ctx,
-		);
-		expect(r2PartialReceipt.details.status).toBe("running");
-
-		await vi.waitFor(() => expect(r2PartialHarness.sentMessages).toHaveLength(1));
-		const r2Delivered = r2PartialHarness.sentMessages[0]!;
-		expect(r2Delivered.message.details.status).toBe("completed");
-		expect(r2Delivered.message.details.round1).toHaveLength(3);
-		expect(r2Delivered.message.details.round2).toHaveLength(2);
-		expect(r2Delivered.message.details.failures).toEqual([
 			{
-				member: "balthasar",
-				agentType: "council-balthasar",
-				model: "magpie/claude-fable-5-2",
-				round: 2,
-				error: "Balthasar R2 rate limit",
+				topic: "R2 partial failure check", opts: { round2Handler: failMatching((t) => t === "council-balthasar", () => "Balthasar R2 rate limit", (t) => `R2 revision from ${t}`) },
+				failure: { member: "balthasar", agentType: "council-balthasar", model: "magpie/claude-fable-5-2", round: 2, error: "Balthasar R2 rate limit" },
+				r1Len: 3, r2Len: 2, parts: [],
 			},
-		]);
-
-		const r1TwoFailedHarness = bootCouncilHarness({
-			round1Handler: ({ type }) => {
-				if (type !== "council-caspar") {
-					return { event: "failed", status: "error", error: `${type} unavailable` };
-				}
-				return { event: "completed", status: "completed", result: "Caspar proposal" };
-			},
-		});
-
-		const r1TwoFailedReceipt = await r1TwoFailedHarness.tool.execute(
-			"tc-two-failed",
-			{ topic: "Majority failure check" },
-			undefined,
-			undefined,
-			r1TwoFailedHarness.ctx,
-		);
-		expect(r1TwoFailedReceipt.details.status).toBe("running");
-
-		await vi.waitFor(() => expect(r1TwoFailedHarness.sentMessages).toHaveLength(1));
-		const failedDelivered = r1TwoFailedHarness.sentMessages[0]!;
-		expect(failedDelivered.message.customType).toBe(COUNCIL_REPORT_MESSAGE_TYPE);
-		expect(failedDelivered.options).toEqual({ triggerTurn: true, deliverAs: "followUp" });
-		expect(failedDelivered.message.details.status).toBe("failed");
-		expect(failedDelivered.message.details.councilId).toBe(r1TwoFailedReceipt.details.councilId);
+		]) {
+			const h = bootCouncilHarness(s.opts);
+			expect((await h.exec({ topic: s.topic })).details.status).toBe("running");
+			const delivered = await waitForReport(h);
+			expectFollowUpReport(delivered, { details: { status: "completed", failures: [s.failure] }, r1Len: s.r1Len, r2Len: s.r2Len });
+			expectContainsAll(delivered.message.content, s.parts);
+		}
+		const r1TwoFailed = bootCouncilHarness({ round1Handler: failMatching((t) => t !== "council-caspar", (t) => `${t} unavailable`, () => "Caspar proposal") });
+		const failedReceipt = await r1TwoFailed.exec({ topic: "Majority failure check" });
+		expect(failedReceipt.details.status).toBe("running");
+		const failedDelivered = await waitForReport(r1TwoFailed);
+		expectFollowUpReport(failedDelivered, { details: { status: "failed", councilId: failedReceipt.details.councilId, round2: [] }, r1Len: 1, r2Len: 0 });
 		expect(failedDelivered.message.details.error).toMatch(/at least 2 members must succeed in Round 1/i);
-		expect(failedDelivered.message.details.round1).toHaveLength(1);
-		expect(failedDelivered.message.details.round2).toEqual([]);
 		expect(failedDelivered.message.details.failures).toHaveLength(2);
 		expect(failedDelivered.message.content).toContain("at least 2 members must succeed in Round 1");
 	});
 
-	it("releases retained sessions across normal 2-round completion, Round 1 failure, and Round 2 failure", async () => {
-		const mockCtx = {
-			modelRegistry: {
-				find: (provider: string, id: string) => ({ provider, id }),
-			},
-		} as unknown as ExtensionContext;
-
-		// 1. Normal 2-round completion
-		const normalHarness = bootCouncilHarness();
-		await normalHarness.tool.execute(
-			"tc-rel-normal",
-			{ topic: "Normal 2-round release check" },
-			undefined,
-			undefined,
-			mockCtx,
-		);
-		await vi.waitFor(() => expect(normalHarness.sentMessages).toHaveLength(1));
-		expect(normalHarness.releases.map((r) => r.agentId).sort()).toEqual(
-			normalHarness.spawns.map((s) => s.id).sort(),
-		);
-
-		// 2. Round 1 fatal failure (< 2 succeeded)
-		const r1FailHarness = bootCouncilHarness({
-			round1Handler: ({ type }) => {
-				if (type !== "council-caspar") {
-					return { event: "failed", status: "error", error: `${type} failed` };
-				}
-				return { event: "completed", status: "completed", result: "Caspar proposal" };
-			},
-		});
-		await r1FailHarness.tool.execute(
-			"tc-rel-r1-fail",
-			{ topic: "Round 1 failure release check" },
-			undefined,
-			undefined,
-			mockCtx,
-		);
-		await vi.waitFor(() => expect(r1FailHarness.sentMessages).toHaveLength(1));
-		expect(r1FailHarness.sentMessages[0]!.message.details.status).toBe("failed");
-		expect(r1FailHarness.releases.map((r) => r.agentId).sort()).toEqual(
-			r1FailHarness.spawns.map((s) => s.id).sort(),
-		);
-
-		// 3. Round 2 failure (send RPC error + failed settle)
-		const r2FailHarness = bootCouncilHarness({
-			round2Handler: ({ type }) => {
-				if (type === "council-melchior") return { rpcError: "session unavailable" };
-				if (type === "council-balthasar") {
-					return { event: "failed", status: "error", error: "provider error" };
-				}
-				return { event: "completed", status: "completed", result: "Caspar R2" };
-			},
-		});
-		await r2FailHarness.tool.execute(
-			"tc-rel-r2-fail",
-			{ topic: "Round 2 failure release check" },
-			undefined,
-			undefined,
-			mockCtx,
-		);
-		await vi.waitFor(() => expect(r2FailHarness.sentMessages).toHaveLength(1));
-		expect(r2FailHarness.releases.map((r) => r.agentId).sort()).toEqual(
-			r2FailHarness.spawns.map((s) => s.id).sort(),
-		);
+	it.each<[string, HarnessOptions, string?]>([
+		["Normal 2-round release check", {}],
+		["Round 1 failure release check", { round1Handler: failMatching((t) => t !== "council-caspar", (t) => `${t} failed`, () => "Caspar proposal") }, "failed"],
+		["Round 2 failure release check", {
+			round2Handler: ({ type }) =>
+				type === "council-melchior" ? { rpcError: "session unavailable" }
+					: type === "council-balthasar" ? { event: "failed", status: "error", error: "provider error" }
+						: { event: "completed", status: "completed", result: "Caspar R2" },
+		}],
+	])("releases retained sessions across %s", async (topic, opts, expectedStatus) => {
+		const h = bootCouncilHarness(opts);
+		await h.exec({ topic });
+		const delivered = await waitForReport(h);
+		if (expectedStatus) expect(delivered.message.details.status).toBe(expectedStatus);
+		expect(sortedIds(h.releases)).toEqual(sortedIds(h.spawns));
 	});
 
-	it("stops and releases late-returning advisor agents when aborted while spawn RPC is still in-flight without sending follow-up", async () => {
-		const harness = bootCouncilHarness({
-			deferSpawn: ({ type }) => type === "council-balthasar",
-			round1Handler: () => "hang",
-		});
-
-		const mockCtx = {
-			modelRegistry: {
-				find: (provider: string, id: string) => ({ provider, id }),
-			},
-		} as unknown as ExtensionContext;
-
+	it.each([
+		{
+			label: "one spawn RPC is still in-flight",
+			opts: { deferSpawn: ({ type }: { type: string }) => type === "council-balthasar", round1Handler: () => "hang" as const },
+			params: { topic: "Abort while balthasar spawn is in flight" }, expectedSpawns: 3, expectedDeferred: 1,
+		},
+		{
+			label: "all spawn RPCs are still in-flight",
+			opts: { deferSpawn: () => true },
+			params: { topic: "Abort while all spawns are in flight", members: ["caspar", "melchior"] }, expectedSpawns: 2, expectedDeferred: 2,
+		},
+	])("stops and releases late-returning advisor agents when aborted while $label without sending follow-up", async ({ opts, params, expectedSpawns, expectedDeferred }) => {
+		const harness = bootCouncilHarness(opts);
 		const controller = new AbortController();
-		const promise = harness.tool.execute(
-			"tc-abort-inflight-spawn",
-			{ topic: "Abort while balthasar spawn is in flight" },
-			controller.signal,
-			undefined,
-			mockCtx,
-		);
-
-		await vi.waitFor(() => expect(harness.spawns).toHaveLength(3));
-		expect(harness.deferredSpawns).toHaveLength(1);
-		const lateSpawn = harness.deferredSpawns[0]!;
-
+		const promise = harness.exec(params, { signal: controller.signal });
+		await vi.waitFor(() => expect(harness.spawns).toHaveLength(expectedSpawns));
+		expect(harness.deferredSpawns).toHaveLength(expectedDeferred);
+		const deferredIds = new Set(harness.deferredSpawns.map((d) => d.id));
 		controller.abort();
 		await expect(promise).rejects.toThrow(/aborted/i);
-
-		// Already-spawned advisors were stopped and released before the late spawn replied.
-		const earlyIds = harness.spawns
-			.filter((s) => s.id !== lateSpawn.id)
-			.map((s) => s.id)
-			.sort();
-		expect(harness.stops.map((s) => s.agentId).sort()).toEqual(earlyIds);
-		expect(harness.releases.map((r) => r.agentId).sort()).toEqual(earlyIds);
-
-		// Now the late spawn RPC resolves after cancellation and cleanup.
-		lateSpawn.resolve();
-		await vi.waitFor(() => expect(harness.stops.map((s) => s.agentId)).toContain(lateSpawn.id));
-		await vi.waitFor(() => expect(harness.releases.map((r) => r.agentId)).toContain(lateSpawn.id));
-
-		const allIds = harness.spawns.map((s) => s.id).sort();
-		expect(harness.stops.map((s) => s.agentId).sort()).toEqual(allIds);
-		expect(harness.releases.map((r) => r.agentId).sort()).toEqual(allIds);
-		expect(harness.sentMessages).toHaveLength(0);
-	});
-
-	it("stops and releases all advisors when aborted while all spawn RPCs are still in-flight without sending follow-up", async () => {
-		const harness = bootCouncilHarness({
-			deferSpawn: () => true,
-		});
-
-		const mockCtx = {
-			modelRegistry: {
-				find: (provider: string, id: string) => ({ provider, id }),
-			},
-		} as unknown as ExtensionContext;
-
-		const controller = new AbortController();
-		const promise = harness.tool.execute(
-			"tc-abort-all-inflight-spawns",
-			{ topic: "Abort while all spawns are in flight", members: ["caspar", "melchior"] },
-			controller.signal,
-			undefined,
-			mockCtx,
-		);
-
-		await vi.waitFor(() => expect(harness.deferredSpawns).toHaveLength(2));
-		controller.abort();
-		await expect(promise).rejects.toThrow(/aborted/i);
-		expect(harness.stops).toHaveLength(0);
-
-		for (const deferred of harness.deferredSpawns) {
-			deferred.resolve();
-		}
-
-		const allIds = harness.spawns.map((s) => s.id).sort();
-		await vi.waitFor(() => expect(harness.stops.map((s) => s.agentId).sort()).toEqual(allIds));
-		await vi.waitFor(() => expect(harness.releases.map((r) => r.agentId).sort()).toEqual(allIds));
+		expectStoppedAndReleased(harness, sortedIds(harness.spawns.filter((s) => !deferredIds.has(s.id))));
+		for (const deferred of harness.deferredSpawns) deferred.resolve();
+		const allIds = sortedIds(harness.spawns);
+		await vi.waitFor(() => expect(sortedIds(harness.stops)).toEqual(allIds));
+		await vi.waitFor(() => expect(sortedIds(harness.releases)).toEqual(allIds));
 		expect(harness.sentMessages).toHaveLength(0);
 	});
 
 	it("stops and releases late-returning advisor agents when cancelled via /council stop while Round 2 send RPC is in-flight", async () => {
-		const harness = bootCouncilHarness({
-			deferSend: ({ type }) => type === "council-melchior",
-			round2Handler: () => "hang",
-		});
-
-		const receipt = await harness.tool.execute(
-			"tc-cancel-inflight-send",
-			{ topic: "Cancel while Round 2 send is in flight", members: ["caspar", "melchior"] },
-			undefined,
-			undefined,
-			harness.ctx,
-		);
-		expect(receipt.details.status).toBe("running");
-
+		const harness = bootCouncilHarness({ deferSend: ({ type }) => type === "council-melchior", round2Handler: () => "hang" });
+		expect((await harness.exec({ topic: "Cancel while Round 2 send is in flight", members: ["caspar", "melchior"] })).details.status).toBe("running");
 		await vi.waitFor(() => expect(harness.sends).toHaveLength(2));
 		expect(harness.deferredSends).toHaveLength(1);
 		const lateSend = harness.deferredSends[0]!;
 		const earlyR2Id = harness.sends.find((s) => s.agentId !== lateSend.agentId)!.agentId;
-
-		const notify = vi.fn();
-		await harness.command.handler("stop", { ui: { notify }, isIdle: () => true } as unknown as ExtensionContext);
-
-		// Early Round 2 advisor was stopped immediately; all owned agents released.
-		expect(harness.stops.map((s) => s.agentId)).toEqual([earlyR2Id]);
-		expect(new Set(harness.releases.map((r) => r.agentId))).toEqual(
-			new Set(harness.spawns.map((s) => s.id)),
-		);
+		await harness.command.handler("stop", makeCmdCtx().ctx);
+		expect(sortedIds(harness.stops)).toEqual([earlyR2Id]);
+		expect(new Set(harness.releases.map((r) => r.agentId))).toEqual(new Set(harness.spawns.map((s) => s.id)));
 		expect(harness.setStatus).toHaveBeenLastCalledWith("council", undefined);
-
-		// Late Round 2 send resolves after cancellation/cleanup: must immediately stop and re-release.
-		const releasesBeforeLateSend = harness.releases.filter((r) => r.agentId === lateSend.agentId).length;
+		const releasesBefore = harness.releases.filter((r) => r.agentId === lateSend.agentId).length;
 		lateSend.resolve({ success: true, data: { delivery: "resumed" } });
-
 		await vi.waitFor(() => expect(harness.stops.map((s) => s.agentId)).toContain(lateSend.agentId));
-		await vi.waitFor(() =>
-			expect(harness.releases.filter((r) => r.agentId === lateSend.agentId).length).toBeGreaterThan(
-				releasesBeforeLateSend,
-			),
-		);
+		await vi.waitFor(() => expect(harness.releases.filter((r) => r.agentId === lateSend.agentId).length).toBeGreaterThan(releasesBefore));
 		expect(harness.sentMessages).toHaveLength(0);
 	});
 
 	it("supports /council status while running, /council stop by ID and all, and isolates concurrent council runs", async () => {
-		const harness = bootCouncilHarness({
-			round1Handler: () => "hang",
-			round2Handler: () => "hang",
-		});
-
-		const run1 = await harness.tool.execute(
-			"tc-concurrent-1",
-			{ topic: "First concurrent topic", rounds: 1, members: ["caspar", "melchior"] },
-			undefined,
-			undefined,
-			harness.ctx,
-		);
+		const harness = bootCouncilHarness({ round1Handler: () => "hang", round2Handler: () => "hang" });
+		const run1 = await harness.exec({ topic: "First concurrent topic", rounds: 1, members: ["caspar", "melchior"] });
 		expect(harness.setStatus).toHaveBeenLastCalledWith("council", "council R1 (0/2)");
-
-		const run2 = await harness.tool.execute(
-			"tc-concurrent-2",
-			{ topic: "Second concurrent topic", rounds: 1, members: ["caspar", "balthasar"] },
-			undefined,
-			undefined,
-			harness.ctx,
-		);
+		const run2 = await harness.exec({ topic: "Second concurrent topic", rounds: 1, members: ["caspar", "balthasar"] });
 		expect(harness.setStatus).toHaveBeenLastCalledWith("council", "council ×2");
-
-		const notify = vi.fn();
-		const cmdCtx = { ui: { notify }, isIdle: () => true } as unknown as ExtensionContext;
-
-		// /council status reports both active runs without activating the council tool
+		const { notify, ctx: cmdCtx } = makeCmdCtx();
 		await harness.command.handler("status", cmdCtx);
 		expect(harness.activeTools).toEqual(["bash"]);
-		const statusMsg = notify.mock.calls[0]![0] as string;
-		expect(statusMsg).toContain(run1.details.councilId);
-		expect(statusMsg).toContain(run2.details.councilId);
-		expect(statusMsg).toContain("First concurrent topic");
-		expect(statusMsg).toContain("Second concurrent topic");
-		expect(statusMsg).toContain("/council stop");
-
-		// Unknown ID warns without cancelling either run
+		expectContainsAll(notify.mock.calls[0]![0] as string, [
+			run1.details.councilId, run2.details.councilId, "First concurrent topic", "Second concurrent topic", "/council stop",
+		]);
 		await harness.command.handler("stop council-00000000", cmdCtx);
 		expect(notify.mock.calls[1]![1]).toBe("warning");
 		expect(harness.stops).toHaveLength(0);
-
-		// Stop only run1 by ID
 		await harness.command.handler(`stop ${run1.details.councilId}`, cmdCtx);
 		expect(harness.activeTools).toEqual(["bash"]);
-		expect(harness.stops.map((s) => s.agentId).sort()).toEqual([...run1.details.agentIds].sort());
-		expect(harness.releases.map((r) => r.agentId).sort()).toEqual([...run1.details.agentIds].sort());
+		expectStoppedAndReleased(harness, [...run1.details.agentIds].sort());
 		expect(harness.setStatus).toHaveBeenLastCalledWith("council", "council R1 (0/2)");
-
-		// Settle run2's advisors -> run2 completes cleanly without cross-contamination
-		for (const agentId of run2.details.agentIds as string[]) {
-			harness.settleAgent(agentId, { event: "completed", result: `Proposal from ${agentId}` });
-		}
-		await vi.waitFor(() => expect(harness.sentMessages).toHaveLength(1));
-		expect(harness.sentMessages[0]!.message.details.councilId).toBe(run2.details.councilId);
-		expect(harness.sentMessages[0]!.message.details.status).toBe("completed");
+		for (const agentId of run2.details.agentIds as string[]) harness.settleAgent(agentId, { event: "completed", result: `Proposal from ${agentId}` });
+		expect((await waitForReport(harness)).message.details).toMatchObject({ councilId: run2.details.councilId, status: "completed" });
 		expect(harness.setStatus).toHaveBeenLastCalledWith("council", undefined);
-
-		// Stopping when no runs are active notifies cleanly without activating council
 		await harness.command.handler("stop", cmdCtx);
 		expect(notify.mock.calls.at(-1)![0]).toMatch(/No active council deliberations/i);
 		expect(harness.activeTools).toEqual(["bash"]);
@@ -1399,25 +603,11 @@ describe("council tool execution and RPC deliberation", () => {
 	it.each(["session_shutdown", "session_before_switch"] as const)(
 		"cancels active background council runs cleanly on %s without sending a follow-up report",
 		async (lifecycleEvent) => {
-			const harness = bootCouncilHarness({
-				round1Handler: () => "hang",
-			});
-
-			const receipt = await harness.tool.execute(
-				`tc-${lifecycleEvent}`,
-				{ topic: `Lifecycle cancel on ${lifecycleEvent}` },
-				undefined,
-				undefined,
-				harness.ctx,
-			);
-			expect(receipt.details.status).toBe("running");
+			const harness = bootCouncilHarness({ round1Handler: () => "hang" });
+			expect((await harness.exec({ topic: `Lifecycle cancel on ${lifecycleEvent}` })).details.status).toBe("running");
 			expect(harness.setStatus).toHaveBeenLastCalledWith("council", "council R1 (0/3)");
-
-			await harness.emitPiEvent(lifecycleEvent, { type: lifecycleEvent });
-
-			const expectedIds = harness.spawns.map((s) => s.id).sort();
-			expect(harness.stops.map((s) => s.agentId).sort()).toEqual(expectedIds);
-			expect(harness.releases.map((r) => r.agentId).sort()).toEqual(expectedIds);
+			await harness.emitPiEvent(lifecycleEvent);
+			expectStoppedAndReleased(harness, sortedIds(harness.spawns));
 			expect(harness.setStatus).toHaveBeenLastCalledWith("council", undefined);
 			expect(harness.sentMessages).toHaveLength(0);
 		},
@@ -1425,86 +615,58 @@ describe("council tool execution and RPC deliberation", () => {
 });
 
 describe("council runtime-registry host hooks (RFC-008)", () => {
-	beforeEach(() => {
+	const resetHostHooks = () => {
 		setCouncilHostStop(undefined);
 		getActiveDescendantsRegistry()?.contributors.delete("council");
-	});
-	afterEach(() => {
-		setCouncilHostStop(undefined);
-		getActiveDescendantsRegistry()?.contributors.delete("council");
-	});
+	};
+	const expectHostHooksCleared = () => {
+		expect(getCouncilHostStop()).toBeUndefined();
+		expect(readActiveDescendantsBySource().council).toBeUndefined();
+	};
+	beforeEach(resetHostHooks);
+	afterEach(resetHostHooks);
 
 	it("publishes active deliberations to activeDescendants and stops a deliberation via councilHostStop", async () => {
-		const harness = bootCouncilHarness({
-			round1Handler: () => "hang",
-		});
+		const harness = bootCouncilHarness({ round1Handler: () => "hang" });
 		const totals: number[] = [];
 		const unsub = subscribeActiveDescendants((total) => totals.push(total));
 		try {
-			await harness.emitPiEvent("session_start", { type: "session_start" });
+			await harness.emitPiEvent("session_start");
 			expect(readActiveDescendantsBySource().council).toBe(0);
 			const hostStop = getCouncilHostStop();
 			expect(hostStop).toBeTypeOf("function");
 			expect(await hostStop!("council-missing")).toBe(false);
-
-			const receipt = await harness.tool.execute(
-				"tc-host-stop",
-				{ topic: "Stop via host hook" },
-				undefined,
-				undefined,
-				harness.ctx,
-			);
-			const councilId = receipt.details.councilId as string;
+			const councilId = (await harness.exec({ topic: "Stop via host hook" }, { id: "tc-host-stop" })).details.councilId as string;
 			expect(readActiveDescendantsBySource().council).toBe(1);
 			expect(totals).toContain(1);
-
 			expect(await hostStop!(councilId)).toBe(true);
 			expect(readActiveDescendantsBySource().council).toBe(0);
 			expect(await hostStop!(councilId)).toBe(false);
-
-			const expectedIds = harness.spawns.map((s) => s.id).sort();
-			expect(harness.stops.map((s) => s.agentId).sort()).toEqual(expectedIds);
-
-			await harness.emitPiEvent("session_shutdown", { type: "session_shutdown" });
-			expect(getCouncilHostStop()).toBeUndefined();
-			expect(readActiveDescendantsBySource().council).toBeUndefined();
+			expect(sortedIds(harness.stops)).toEqual(sortedIds(harness.spawns));
+			await harness.emitPiEvent("session_shutdown");
+			expectHostHooksCleared();
 		} finally {
 			unsub();
 		}
 	});
 
 	it("preserves root activeDescendants and councilHostStop when an in-process child Council activates and shuts down", async () => {
-		const rootHarness = bootCouncilHarness({ round1Handler: () => "hang" });
-		const childHarness = bootCouncilHarness({ round1Handler: () => "hang" });
+		const [rootHarness, childHarness] = [bootCouncilHarness({ round1Handler: () => "hang" }), bootCouncilHarness({ round1Handler: () => "hang" })];
 		try {
-			await rootHarness.emitPiEvent("session_start", { type: "session_start" });
-			const receipt = await rootHarness.tool.execute(
-				"tc-root-child-isolation",
-				{ topic: "Survive child activation" },
-				undefined,
-				undefined,
-				rootHarness.ctx,
-			);
-			const councilId = receipt.details.councilId as string;
+			await rootHarness.emitPiEvent("session_start");
+			const councilId = (await rootHarness.exec({ topic: "Survive child activation" }, { id: "tc-root-child-isolation" })).details.councilId as string;
 			expect(readActiveDescendantsBySource().council).toBe(1);
-
-			// Child subagent activates Council in-process and shuts down.
-			await childHarness.emitPiEvent("session_start", { type: "session_start" });
+			await childHarness.emitPiEvent("session_start");
 			expect(readActiveDescendantsBySource().council).toBe(1);
 			expect(getCouncilHostStop()).toBeTypeOf("function");
-
-			await childHarness.emitPiEvent("session_shutdown", { type: "session_shutdown" });
+			await childHarness.emitPiEvent("session_shutdown");
 			expect(readActiveDescendantsBySource().council).toBe(1);
-
-			const hostStop = getCouncilHostStop();
-			expect(hostStop).toBeTypeOf("function");
-			expect(await hostStop!(councilId)).toBe(true);
+			expect(await getCouncilHostStop()!(councilId)).toBe(true);
 			expect(readActiveDescendantsBySource().council).toBe(0);
 		} finally {
-			await rootHarness.emitPiEvent("session_shutdown", { type: "session_shutdown" });
+			await rootHarness.emitPiEvent("session_shutdown");
 		}
-		expect(getCouncilHostStop()).toBeUndefined();
-		expect(readActiveDescendantsBySource().council).toBeUndefined();
+		expectHostHooksCleared();
 	});
 });
 
@@ -1512,129 +674,70 @@ describe("/council command and package contracts", () => {
 	it("registers council with defaultActive: false, tolerates minimal mock pi objects, notifies usage without activating on empty/help/status, and activates before sending topic prompts", async () => {
 		const minimalHarness = bootCouncilHarness({ minimalPi: true });
 		expect(minimalHarness.tool.defaultActive).toBe(false);
-		await minimalHarness.command.handler("Topic on minimal mock pi", {
-			ui: { notify: vi.fn() },
-			isIdle: () => true,
-		} as unknown as ExtensionContext);
+		await minimalHarness.command.handler("Topic on minimal mock pi", makeCmdCtx().ctx);
 		expect(minimalHarness.sendUserMessage).toHaveBeenCalledTimes(1);
 
 		const harness = bootCouncilHarness();
 		expect(harness.tool.defaultActive).toBe(false);
 		expect(harness.activeTools).toEqual(["bash"]);
-		const notify = vi.fn();
-		const ctx = {
-			ui: { notify },
-			isIdle: () => true,
-		} as unknown as ExtensionContext;
-
-		await harness.command.handler("", ctx);
-		expect(notify).toHaveBeenCalledTimes(1);
-		expect(notify.mock.calls[0][0]).toContain("/council <topic or design question>");
-		expect(notify.mock.calls[0][0]).toContain("magpie/gemini-4-carbon");
-		expect(notify.mock.calls[0][0]).toContain("magpie/gpt-6.2-astra");
-		expect(notify.mock.calls[0][0]).toContain("magpie/claude-fable-5-2");
-		expect(harness.sendUserMessage).not.toHaveBeenCalled();
-		expect(harness.activeTools).toEqual(["bash"]);
-
-		await harness.command.handler("help", ctx);
-		await harness.command.handler("status", ctx);
+		const { notify, ctx } = makeCmdCtx();
+		for (const arg of ["", "help", "status"]) await harness.command.handler(arg, ctx);
 		expect(notify).toHaveBeenCalledTimes(3);
+		expectContainsAll(notify.mock.calls[0]![0], [
+			"/council <topic or design question>", "magpie/gemini-4-carbon", "magpie/gpt-6.2-astra", "magpie/claude-fable-5-2",
+		]);
+		expect(harness.sendUserMessage).not.toHaveBeenCalled();
 		expect(harness.activeTools).toEqual(["bash"]);
 
 		await harness.command.handler("Design the distributed lock lease renewal protocol", ctx);
 		expect(harness.activeTools).toEqual(["bash", "council"]);
 		expect(harness.setActiveTools).toHaveBeenCalledTimes(1);
 		expect(harness.sendUserMessage).toHaveBeenCalledTimes(1);
-		expect(harness.sendUserMessage.mock.calls[0][0]).toContain("`council` tool");
-		expect(harness.sendUserMessage.mock.calls[0][0]).toContain(
-			"Design the distributed lock lease renewal protocol",
-		);
-		expect(harness.sendUserMessage.mock.calls[0][0]).toContain("stake-free judge");
+		expectContainsAll(harness.sendUserMessage.mock.calls[0]![0], ["`council` tool", "Design the distributed lock lease renewal protocol", "stake-free judge"]);
 
-		const busyCtx = {
-			ui: { notify },
-			isIdle: () => false,
-		} as unknown as ExtensionContext;
-		await harness.command.handler("Follow-up council topic", busyCtx);
+		await harness.command.handler("Follow-up council topic", makeCmdCtx(false).ctx);
 		expect(harness.setActiveTools).toHaveBeenCalledTimes(1);
 		expect(harness.sendUserMessage).toHaveBeenCalledTimes(2);
-		expect(harness.sendUserMessage.mock.calls[1][1]).toEqual({ deliverAs: "followUp" });
+		expect(harness.sendUserMessage.mock.calls[1]![1]).toEqual({ deliverAs: "followUp" });
 	});
 
 	it("matches explicit council mentions via COUNCIL_MENTION_RE without false positives", () => {
-		expect(COUNCIL_MENTION_RE.test("Convene the council on lock leases")).toBe(true);
-		expect(COUNCIL_MENTION_RE.test("Inspect @extensions/council/ before changing prompts")).toBe(true);
-		expect(COUNCIL_MENTION_RE.test("Ask council-caspar and council-melchior")).toBe(true);
-		expect(COUNCIL_MENTION_RE.test("Check COUNCIL-BALTHASAR config")).toBe(true);
-
-		expect(COUNCIL_MENTION_RE.test("Compare SQLite WAL vs rollback journal tradeoffs")).toBe(false);
-		expect(COUNCIL_MENTION_RE.test("Reconcile councilor notes")).toBe(false);
+		for (const s of [
+			"Convene the council on lock leases", "Inspect @extensions/council/ before changing prompts",
+			"Ask council-caspar and council-melchior", "Check COUNCIL-BALTHASAR config",
+		]) expect(COUNCIL_MENTION_RE.test(s)).toBe(true);
+		for (const s of ["Compare SQLite WAL vs rollback journal tradeoffs", "Reconcile councilor notes"]) expect(COUNCIL_MENTION_RE.test(s)).toBe(false);
 	});
 
 	it("registers council as an opt-in module resolved after subagents and before pika, wires test:council, and documents council", async () => {
-		const [{ AGENT_OPTIONAL_MODULES, AGENT_PROMPTS, AGENT_RUNTIME_MODULES, resolveRuntimeManifest }, pkgRaw, councilReadme, configMd, delegationMd] = await Promise.all([
-			import("../../manifest.ts"),
-			readFile(path.join(repoRoot, "packages/agent-modules/package.json"), "utf8"),
-			readFile(path.join(repoRoot, "packages/agent-modules/council/README.md"), "utf8"),
-			readFile(path.join(repoRoot, "docs/configuration.md"), "utf8"),
-			readFile(path.join(repoRoot, "docs/guides/delegation.md"), "utf8"),
-		]);
-
-		const pkg = JSON.parse(pkgRaw) as {
-			scripts: Record<string, string>;
-		};
-
+		const readRepo = (rel: string) => readFile(path.join(repoRoot, rel), "utf8");
+		const [{ AGENT_OPTIONAL_MODULES, AGENT_PROMPTS, AGENT_RUNTIME_MODULES, resolveRuntimeManifest }, pkgRaw, councilReadme, configMd, delegationMd] =
+			await Promise.all([
+				import("../../manifest.ts"), readRepo("packages/agent-modules/package.json"),
+				readRepo("packages/agent-modules/council/README.md"), readRepo("docs/configuration.md"), readRepo("docs/guides/delegation.md"),
+			]);
+		const pkg = JSON.parse(pkgRaw) as { scripts: Record<string, string> };
 		expect(pkg.scripts["test:council"]).toBe("vitest run council");
 		const testSteps = pkg.scripts.test.split(" && ");
 		expect(testSteps).toContain("pnpm run test:subagents");
-		const vitestTargets = testSteps.find((step) => step.startsWith("vitest run "))?.split(/\s+/) ?? [];
-		expect(vitestTargets).toEqual(
-			expect.arrayContaining([
-				"council",
-				"molt",
-				"language",
-				"spokesman",
-			]),
-		);
-
+		expect(testSteps.find((s) => s.startsWith("vitest run "))?.split(/\s+/) ?? []).toEqual(expect.arrayContaining(["council", "molt", "language", "spokesman"]));
 		expect(AGENT_RUNTIME_MODULES).not.toContain("./council/index.ts");
 		expect(AGENT_OPTIONAL_MODULES.council.entry).toBe("./council/index.ts");
-		const scratchIdx = AGENT_RUNTIME_MODULES.indexOf("./scratch/index.ts");
-		const processesIdx = AGENT_RUNTIME_MODULES.indexOf("./processes/index.ts");
-		const pikaIdx = AGENT_RUNTIME_MODULES.indexOf("./pika/index.ts");
-		expect(scratchIdx).toBe(processesIdx - 1);
-		expect(processesIdx).toBe(pikaIdx - 1);
-		expect(AGENT_RUNTIME_MODULES.at(-1)).toBe("./pika/index.ts");
-
-		const withCouncil = resolveRuntimeManifest(["council"]);
-		const subagentsIdx = withCouncil.runtimeModules.indexOf("./subagents/src/index.ts");
-		const councilIdx = withCouncil.runtimeModules.indexOf("./council/index.ts");
-		const resolvedPikaIdx = withCouncil.runtimeModules.indexOf("./pika/index.ts");
+		const [scratchIdx, processesIdx, pikaIdx] = (["./scratch/index.ts", "./processes/index.ts", "./pika/index.ts"] as const).map((m) => AGENT_RUNTIME_MODULES.indexOf(m));
+		expect([scratchIdx, processesIdx, AGENT_RUNTIME_MODULES.at(-1)]).toEqual([processesIdx! - 1, pikaIdx! - 1, "./pika/index.ts"]);
+		const { runtimeModules } = resolveRuntimeManifest(["council"]);
+		const [subagentsIdx, councilIdx, resolvedPikaIdx] = ["./subagents/src/index.ts", "./council/index.ts", "./pika/index.ts"].map((m) => runtimeModules.indexOf(m));
 		expect(subagentsIdx).toBeGreaterThanOrEqual(0);
-		expect(councilIdx).toBeGreaterThan(subagentsIdx);
-		expect(councilIdx).toBeLessThan(resolvedPikaIdx);
-		expect(withCouncil.runtimeModules.at(-1)).toBe("./pika/index.ts");
+		expect(councilIdx).toBeGreaterThan(subagentsIdx!);
+		expect(councilIdx).toBeLessThan(resolvedPikaIdx!);
+		expect(runtimeModules.at(-1)).toBe("./pika/index.ts");
 		expect(AGENT_PROMPTS.some((p) => p.includes("council"))).toBe(false);
-
-		expect(councilReadme).toContain("council-caspar");
-		expect(councilReadme).toContain("council-melchior");
-		expect(councilReadme).toContain("council-balthasar");
-		expect(councilReadme).toContain("rotatePeersForMember");
-		expect(councilReadme).toContain("defaultActive: false");
-
+		expectContainsAll(councilReadme, ["council-caspar", "council-melchior", "council-balthasar", "rotatePeersForMember", "defaultActive: false"]);
 		expect(configMd).toContain("[Council](../packages/agent-modules/council/README.md)");
 		expect(delegationMd).toContain("[Council](../../packages/agent-modules/council/README.md)");
-
-		// formatCouncilReport smoke test
-		const formatted = formatCouncilReport({
-			topic: "Test topic",
-			rounds: 1,
-			members: ["caspar", "melchior"],
-			round1: [],
-			round2: [],
-			failures: [],
-		});
-		expect(formatted).toContain("Stake-Free Parent Synthesis Instructions");
+		expect(formatCouncilReport({ topic: "Test topic", rounds: 1, members: ["caspar", "melchior"], round1: [], round2: [], failures: [] })).toContain(
+			"Stake-Free Parent Synthesis Instructions",
+		);
 	});
 });
 
@@ -1644,484 +747,242 @@ function extractPromptSection(systemPrompt: string, tag: "tools" | "rules"): str
 	return match![1]!;
 }
 
-async function createCouncilAgentSession(
-	options: {
-		sessionManager?: SessionManager;
-		magpieModels?: Array<{ id: string }>;
-		deferComplete?: boolean;
-	} = {},
-) {
+type SessionHarnessOptions = { sessionManager?: SessionManager; magpieModels?: Array<{ id: string }>; deferComplete?: boolean };
+interface SessionHandle {
+	session: AgentSession;
+	faux: ReturnType<typeof fauxProvider>;
+	errors: unknown[];
+	runPrompt: (text: string) => Promise<void>;
+	waitForNextSettled: () => Promise<void>;
+	completeAllAdvisors: () => void;
+	readonly spawnCount: number;
+	readonly pendingCompletionCount: number;
+}
+
+async function withCouncilSession<T>(options: SessionHarnessOptions, fn: (h: SessionHandle) => Promise<T>): Promise<T> {
 	const directory = await mkdtemp(path.join(tmpdir(), "pi-council-runtime-"));
 	let session: AgentSession | undefined;
-	const cleanup = async () => {
-		try {
-			if (session) {
-				await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-				session.dispose();
-			}
-		} finally {
-			await rm(directory, { recursive: true, force: true });
-		}
-	};
-
 	try {
-		const runtime = await ModelRuntime.create({
-			credentials: new InMemoryCredentialStore(),
-			modelsPath: null,
-			refreshOnCreate: false,
-		});
-		const faux = fauxProvider({
-			api: "council-runtime-api",
-			provider: "council-runtime",
-			models: [{ id: "test" }],
-		});
-		const magpieModels = options.magpieModels ?? [
-			{ id: "gemini-4-carbon" },
-			{ id: "gpt-6.2-astra" },
-			{ id: "claude-fable-5-2" },
-		];
-		const magpieFaux =
-			magpieModels.length > 0
-				? fauxProvider({
-						api: "council-magpie-api",
-						provider: "magpie",
-						models: magpieModels,
-					})
-				: undefined;
+		const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false });
+		const faux = fauxProvider({ api: "council-runtime-api", provider: "council-runtime", models: [{ id: "test" }] });
+		const magpieModels = options.magpieModels ?? [{ id: "gemini-4-carbon" }, { id: "gpt-6.2-astra" }, { id: "claude-fable-5-2" }];
+		const magpieFaux = magpieModels.length > 0 ? fauxProvider({ api: "council-magpie-api", provider: "magpie", models: magpieModels }) : undefined;
 		let spawnSeq = 0;
 		const pendingCompletions: Array<() => void> = [];
 		const resources = new DefaultResourceLoader({
-			cwd: directory,
-			agentDir: directory,
-			noExtensions: true,
-			noSkills: true,
-			noPromptTemplates: true,
-			noThemes: true,
-			noContextFiles: true,
-			extensionFactories: [
-				(pi) => {
-					pi.registerProvider(faux.provider);
-					if (magpieFaux) {
-						pi.registerProvider(magpieFaux.provider);
-					}
-					pi.events.on("subagents:rpc:ping", (raw: any) => {
-						pi.events.emit(`subagents:rpc:ping:reply:${raw.requestId}`, {
-							success: true,
-							data: { version: 3 },
-						});
+			cwd: directory, agentDir: directory, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+			extensionFactories: [(pi) => {
+				pi.registerProvider(faux.provider);
+				if (magpieFaux) pi.registerProvider(magpieFaux.provider);
+				const reply = wireSimpleRpcAcks(pi.events as unknown as EventBus);
+				pi.events.on("subagents:rpc:spawn", (raw: any) => {
+					const id = `runtime-council-${++spawnSeq}`;
+					pi.events.emit("subagents:started", { id, type: raw.type });
+					reply("spawn", raw.requestId, { success: true, data: { id } });
+					const emitCompleted = () => pi.events.emit("subagents:completed", {
+						id, type: raw.type, status: "completed", result: `Proposal from ${raw.type} citing \`src/retry.ts:1\`.`,
+						toolUses: 1, runToolUses: 1, durationMs: 25,
 					});
-					pi.events.on("subagents:rpc:consume", (raw: any) => {
-						pi.events.emit(`subagents:rpc:consume:reply:${raw.requestId}`, { success: true });
-					});
-					pi.events.on("subagents:rpc:release", (raw: any) => {
-						pi.events.emit(`subagents:rpc:release:reply:${raw.requestId}`, { success: true });
-					});
-					pi.events.on("subagents:rpc:stop", (raw: any) => {
-						pi.events.emit(`subagents:rpc:stop:reply:${raw.requestId}`, { success: true });
-					});
-					pi.events.on("subagents:rpc:spawn", (raw: any) => {
-						const id = `runtime-council-${++spawnSeq}`;
-						pi.events.emit("subagents:started", { id, type: raw.type });
-						pi.events.emit(`subagents:rpc:spawn:reply:${raw.requestId}`, {
-							success: true,
-							data: { id },
-						});
-						const emitCompleted = () => {
-							pi.events.emit("subagents:completed", {
-								id,
-								type: raw.type,
-								status: "completed",
-								result: `Proposal from ${raw.type} citing \`src/retry.ts:1\`.`,
-								toolUses: 1,
-								runToolUses: 1,
-								durationMs: 25,
-							});
-						};
-						if (options.deferComplete) {
-							pendingCompletions.push(emitCompleted);
-						} else {
-							queueMicrotask(emitCompleted);
-						}
-					});
-					councilExtension(pi);
-				},
-			],
+					if (options.deferComplete) pendingCompletions.push(emitCompleted);
+					else queueMicrotask(emitCompleted);
+				});
+				councilExtension(pi);
+			}],
 		});
 		await resources.reload();
 		expect(resources.getExtensions().errors).toEqual([]);
-
 		({ session } = await createAgentSession({
-			cwd: directory,
-			agentDir: directory,
-			modelRuntime: runtime,
-			model: faux.getModel("test")!,
-			resourceLoader: resources,
+			cwd: directory, agentDir: directory, modelRuntime: runtime, model: faux.getModel("test")!, resourceLoader: resources,
 			sessionManager: options.sessionManager ?? SessionManager.inMemory(directory),
 			settingsManager: SettingsManager.inMemory({ defaultTools: ["bash"], retry: { enabled: false } }),
 		}));
-
 		const errors: unknown[] = [];
-		await session.bindExtensions({
-			mode: "rpc",
-			onError: (err) => {
-				errors.push(err);
-			},
-		});
+		await session.bindExtensions({ mode: "rpc", onError: (err) => errors.push(err) });
 		await runtime.refresh({ allowNetwork: false });
-
 		const current = session;
-		const waitForNextSettled = () =>
-			new Promise<void>((resolve) => {
-				const unsubscribe = current.subscribe((event) => {
-					if (event.type === "agent_settled") {
-						unsubscribe();
-						resolve();
-					}
-				});
-			});
-
-		const runPrompt = async (text: string) => {
-			const settled = waitForNextSettled();
-			await current.prompt(text);
-			await settled;
-		};
-
-		const completeAllAdvisors = () => {
-			const callbacks = pendingCompletions.splice(0, pendingCompletions.length);
-			for (const cb of callbacks) cb();
-		};
-
-		return {
-			directory,
-			session: current,
-			faux,
-			errors,
-			get spawnCount() {
-				return spawnSeq;
-			},
-			get pendingCompletionCount() {
-				return pendingCompletions.length;
-			},
-			runPrompt,
-			waitForNextSettled,
-			completeAllAdvisors,
-			cleanup,
-		};
-	} catch (error) {
-		await cleanup();
-		throw error;
+		const waitForNextSettled = () => new Promise<void>((resolve) => {
+			const unsub = current.subscribe((e) => { if (e.type === "agent_settled") { unsub(); resolve(); } });
+		});
+		const runPrompt = async (text: string) => { const settled = waitForNextSettled(); await current.prompt(text); await settled; };
+		return await fn({
+			session: current, faux, errors, runPrompt, waitForNextSettled,
+			completeAllAdvisors: () => { for (const cb of pendingCompletions.splice(0)) cb(); },
+			get spawnCount() { return spawnSeq; },
+			get pendingCompletionCount() { return pendingCompletions.length; },
+		});
+	} finally {
+		try {
+			if (session) { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); session.dispose(); }
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
 	}
 }
 
+const extractTextBlocks = (content: unknown): string =>
+	typeof content === "string"
+		? content
+		: (content as Array<{ type?: string; text?: string }>).filter((b) => b.type === "text" && typeof b.text === "string").map((b) => b.text!).join("\n");
+
+function expectSingleCouncilToolResult(session: AgentSession, isError: boolean): string {
+	const results = session.sessionManager
+		.getBranch()
+		.flatMap((e) => (e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "council" ? [e.message] : []));
+	expect(results).toHaveLength(1);
+	expect(results[0]!.isError).toBe(isError);
+	return extractTextBlocks(results[0]!.content);
+}
+
+const expectCouncilActive = (session: AgentSession, active: boolean) =>
+	expect(session.getActiveToolNames()).toEqual(active ? expect.arrayContaining(["bash", "council"]) : ["bash"]);
+const councilToolCallMsg = (args: Parameters<typeof fauxToolCall>[1]) => fauxAssistantMessage([fauxToolCall("council", args)]);
+
+function createRequestInspector() {
+	const requests: Array<{ tools: string[]; systemPrompt: string }> = [];
+	const inspect = (message: AssistantMessage): FauxResponseFactory => (ctx) => {
+		requests.push({ tools: getCurrentTools(ctx.messages).map((t) => t.name), systemPrompt: getCurrentSystemPrompt(ctx.messages) });
+		return message;
+	};
+	return { requests, inspect };
+}
+
 describe("council tool activation in real AgentSession + fauxProvider", () => {
-	it("omits council from active tools, tool schemas, <tools>, and <rules> on startup and ordinary architecture prompts", async () => {
-		const h = await createCouncilAgentSession();
-		const requests: Array<{ tools: string[]; systemPrompt: string }> = [];
-		const inspect = (message: AssistantMessage): FauxResponseFactory => (context) => {
-			requests.push({
-				tools: getCurrentTools(context.messages).map((tool) => tool.name),
-				systemPrompt: getCurrentSystemPrompt(context.messages),
-			});
-			return message;
-		};
-
-		try {
-			expect(h.session.getActiveToolNames()).toEqual(["bash"]);
-			expect(h.session.getActiveToolNames()).not.toContain("council");
-
+	it("omits council from active tools, tool schemas, <tools>, and <rules> on startup and ordinary architecture prompts", () =>
+		withCouncilSession({}, async (h) => {
+			const { requests, inspect } = createRequestInspector();
+			expectCouncilActive(h.session, false);
 			h.faux.setResponses([inspect(fauxAssistantMessage("SQLite WAL favors concurrent readers."))]);
 			await h.runPrompt("Compare SQLite WAL vs rollback journal tradeoffs");
-
 			expect(requests).toHaveLength(1);
 			expect(requests[0]!.tools).toEqual(["bash"]);
-			expect(requests[0]!.tools).not.toContain("council");
 			expect(extractPromptSection(requests[0]!.systemPrompt, "tools")).not.toContain("council");
 			expect(extractPromptSection(requests[0]!.systemPrompt, "rules")).not.toContain("council");
-			expect(h.session.getActiveToolNames()).toEqual(["bash"]);
-
-			await h.session.prompt("/council");
-			await h.session.prompt("/council help");
-			await h.session.prompt("/council status");
-			expect(h.session.getActiveToolNames()).toEqual(["bash"]);
+			expectCouncilActive(h.session, false);
+			for (const cmd of ["/council", "/council help", "/council status"]) await h.session.prompt(cmd);
+			expectCouncilActive(h.session, false);
 			expect(h.faux.state.callCount).toBe(1);
 			expect(h.errors).toEqual([]);
-		} finally {
-			await h.cleanup();
-		}
-	}, 15_000);
+		}), 15_000);
 
 	it.each([
-		{
-			label: "/council <topic>",
-			input: "/council Design the retry contract",
-			callTool: true,
-		},
-		{
-			label: "explicit council mention",
-			input: "Convene the council on lock leases",
-			callTool: false,
-		},
-	])("activates council (tool schema, <tools>, and <rules>) before Turn 1 on $label", async ({ input, callTool }) => {
-		const h = await createCouncilAgentSession();
-		const requests: Array<{ tools: string[]; systemPrompt: string }> = [];
-		const inspect = (message: AssistantMessage): FauxResponseFactory => (context) => {
-			requests.push({
-				tools: getCurrentTools(context.messages).map((tool) => tool.name),
-				systemPrompt: getCurrentSystemPrompt(context.messages),
-			});
-			return message;
-		};
-
-		try {
-			expect(h.session.getActiveToolNames()).toEqual(["bash"]);
-
-			if (callTool) {
-				h.faux.setResponses([
-					inspect(
-						fauxAssistantMessage([
-							fauxToolCall("council", {
-								topic: "Design the retry contract",
-								rounds: 1,
-								members: ["caspar", "melchior"],
-							}),
-						]),
-					),
-					inspect(fauxAssistantMessage("Council launched in the background; waiting for the report.")),
-					inspect(fauxAssistantMessage("Synthesized retry contract.")),
-				]);
-			} else {
-				h.faux.setResponses([inspect(fauxAssistantMessage("Ready to convene council advisors."))]);
-			}
-
+		{ label: "/council <topic>", input: "/council Design the retry contract", callTool: true },
+		{ label: "explicit council mention", input: "Convene the council on lock leases", callTool: false },
+	])("activates council (tool schema, <tools>, and <rules>) before Turn 1 on $label", ({ input, callTool }) =>
+		withCouncilSession({}, async (h) => {
+			const { requests, inspect } = createRequestInspector();
+			expectCouncilActive(h.session, false);
+			h.faux.setResponses(
+				callTool
+					? [
+							inspect(councilToolCallMsg({ topic: "Design the retry contract", rounds: 1, members: ["caspar", "melchior"] })),
+							inspect(fauxAssistantMessage("Council launched in the background; waiting for the report.")),
+							inspect(fauxAssistantMessage("Synthesized retry contract.")),
+						]
+					: [inspect(fauxAssistantMessage("Ready to convene council advisors."))],
+			);
 			await h.runPrompt(input);
-
-			expect(h.session.getActiveToolNames()).toEqual(expect.arrayContaining(["bash", "council"]));
-			expect(requests.length).toBeGreaterThanOrEqual(1);
+			expectCouncilActive(h.session, true);
 			const turn1 = requests[0]!;
 			expect(turn1.tools).toEqual(expect.arrayContaining(["bash", "council"]));
-			expect(extractPromptSection(turn1.systemPrompt, "tools")).toContain(
-				"- council: Convene the 3-model read-only technical council",
-			);
-			const rules = extractPromptSection(turn1.systemPrompt, "rules");
-			expect(rules).toContain("Use `council` when the user invokes `/council`");
-			expect(rules).toContain("Never pass a `model` override to `council`");
+			expect(extractPromptSection(turn1.systemPrompt, "tools")).toContain("- council: Convene the 3-model read-only technical council");
+			expectContainsAll(extractPromptSection(turn1.systemPrompt, "rules"), [
+				"Use `council` when the user invokes `/council`", "Never pass a `model` override to `council`",
+			]);
 			expect(h.errors).toEqual([]);
-		} finally {
-			await h.cleanup();
-		}
-	}, 15_000);
+		}), 15_000);
 
 	it("deactivates and re-activates council across navigateTree between pre-council and post-council leaves and restores on session_start", async () => {
 		const dirForManager = await mkdtemp(path.join(tmpdir(), "pi-council-session-store-"));
-		const manager = SessionManager.create(dirForManager, dirForManager);
-		const h = await createCouncilAgentSession({ sessionManager: manager });
-		let resumed: Awaited<ReturnType<typeof createCouncilAgentSession>> | undefined;
-
 		try {
-			h.faux.setResponses([fauxAssistantMessage("Ordinary architecture answer.")]);
-			await h.runPrompt("Compare SQLite WAL vs rollback journal tradeoffs");
-			const preCouncilLeafId = h.session.sessionManager.getLeafId()!;
-			expect(h.session.getActiveToolNames()).toEqual(["bash"]);
-
-			h.faux.setResponses([
-				fauxAssistantMessage([
-					fauxToolCall("council", {
-						topic: "Design the retry contract",
-						rounds: 1,
-						members: ["caspar", "melchior"],
-					}),
-				]),
-				fauxAssistantMessage("Council started in the background; waiting for report."),
-				fauxAssistantMessage("Synthesized retry design."),
-			]);
-			await h.runPrompt("Convene the council on lock leases");
-			const postCouncilLeafId = h.session.sessionManager.getLeafId()!;
-			expect(h.session.getActiveToolNames()).toEqual(expect.arrayContaining(["bash", "council"]));
-
-			// Navigating back to the pre-council leaf deactivates council.
-			await h.session.navigateTree(preCouncilLeafId);
-			expect(h.session.getActiveToolNames()).toEqual(["bash"]);
-			expect(h.session.getActiveToolNames()).not.toContain("council");
-
-			// Navigating forward to the post-council leaf re-activates council.
-			await h.session.navigateTree(postCouncilLeafId);
-			expect(h.session.getActiveToolNames()).toEqual(expect.arrayContaining(["bash", "council"]));
-
-			// Even if manually cleared before reload or navigated across branches, branch state restores council.
-			const sessionFile = manager.getSessionFile()!;
-			expect(sessionFile).toBeTruthy();
-			resumed = await createCouncilAgentSession({
-				sessionManager: SessionManager.open(sessionFile, dirForManager),
+			const manager = SessionManager.create(dirForManager, dirForManager);
+			await withCouncilSession({ sessionManager: manager }, async (h) => {
+				h.faux.setResponses([fauxAssistantMessage("Ordinary architecture answer.")]);
+				await h.runPrompt("Compare SQLite WAL vs rollback journal tradeoffs");
+				const preLeaf = h.session.sessionManager.getLeafId()!;
+				expectCouncilActive(h.session, false);
+				h.faux.setResponses([
+					councilToolCallMsg({ topic: "Design the retry contract", rounds: 1, members: ["caspar", "melchior"] }),
+					fauxAssistantMessage("Council started in the background; waiting for report."),
+					fauxAssistantMessage("Synthesized retry design."),
+				]);
+				await h.runPrompt("Convene the council on lock leases");
+				const postLeaf = h.session.sessionManager.getLeafId()!;
+				expectCouncilActive(h.session, true);
+				const checkTreeToggle = async (s: AgentSession) => {
+					await s.navigateTree(preLeaf);
+					expectCouncilActive(s, false);
+					await s.navigateTree(postLeaf);
+					expectCouncilActive(s, true);
+				};
+				await checkTreeToggle(h.session);
+				const sessionFile = manager.getSessionFile()!;
+				expect(sessionFile).toBeTruthy();
+				await withCouncilSession({ sessionManager: SessionManager.open(sessionFile, dirForManager) }, async (resumed) => {
+					expectCouncilActive(resumed.session, true);
+					resumed.session.setActiveToolsByName(["bash"]);
+					expectCouncilActive(resumed.session, false);
+					await resumed.session.reload();
+					expectCouncilActive(resumed.session, true);
+					await checkTreeToggle(resumed.session);
+					expect(resumed.errors).toEqual([]);
+				});
+				const cmdMgr = SessionManager.inMemory(dirForManager);
+				cmdMgr.appendCustomEntry("pi-extensions.command", { command: "council", kind: "extension", extension: "council" });
+				await withCouncilSession({ sessionManager: cmdMgr }, async (fromCmd) => {
+					expectCouncilActive(fromCmd.session, true);
+					expect(fromCmd.errors).toEqual([]);
+				});
+				expect(h.errors).toEqual([]);
 			});
-			expect(resumed.session.getActiveToolNames()).toEqual(expect.arrayContaining(["bash", "council"]));
-			resumed.session.setActiveToolsByName(["bash"]);
-			expect(resumed.session.getActiveToolNames()).toEqual(["bash"]);
-			await resumed.session.reload();
-			expect(resumed.session.getActiveToolNames()).toEqual(expect.arrayContaining(["bash", "council"]));
-
-			await resumed.session.navigateTree(preCouncilLeafId);
-			expect(resumed.session.getActiveToolNames()).toEqual(["bash"]);
-			await resumed.session.navigateTree(postCouncilLeafId);
-			expect(resumed.session.getActiveToolNames()).toEqual(expect.arrayContaining(["bash", "council"]));
-
-			// Also verify session_start + session_tree restoration when branch only has pi-extensions.command
-			// (no SystemMessage tool patch yet).
-			const commandBranchManager = SessionManager.inMemory(dirForManager);
-			commandBranchManager.appendCustomEntry("pi-extensions.command", {
-				command: "council",
-				kind: "extension",
-				extension: "council",
-			});
-			const fromCommandEntry = await createCouncilAgentSession({
-				sessionManager: commandBranchManager,
-			});
-			try {
-				expect(fromCommandEntry.session.getActiveToolNames()).toEqual(
-					expect.arrayContaining(["bash", "council"]),
-				);
-				expect(fromCommandEntry.errors).toEqual([]);
-			} finally {
-				await fromCommandEntry.cleanup();
-			}
-
-			expect(h.errors).toEqual([]);
-			expect(resumed.errors).toEqual([]);
 		} finally {
-			try {
-				if (resumed) await resumed.cleanup();
-				await h.cleanup();
-			} finally {
-				await rm(dirForManager, { recursive: true, force: true });
-			}
+			await rm(dirForManager, { recursive: true, force: true });
 		}
 	}, 20_000);
 
-	it("returns immediate async receipt on Turn 1 and automatically triggers Turn 2 synthesis via council-report follow-up message", async () => {
-		const h = await createCouncilAgentSession({ deferComplete: true });
-		const seenCustomReports: string[] = [];
-
-		try {
+	it("returns immediate async receipt on Turn 1 and automatically triggers Turn 2 synthesis via council-report follow-up message", () =>
+		withCouncilSession({ deferComplete: true }, async (h) => {
+			const seenCustomReports: string[] = [];
 			h.faux.setResponses([
-				fauxAssistantMessage([
-					fauxToolCall("council", {
-						topic: "Design async council handoff",
-						rounds: 1,
-						members: ["caspar", "melchior"],
-					}),
-				]),
+				councilToolCallMsg({ topic: "Design async council handoff", rounds: 1, members: ["caspar", "melchior"] }),
 				fauxAssistantMessage("Council launched in the background; ending turn while advisors run."),
 				(context) => {
 					for (const msg of context.messages) {
 						if (msg.role === "user") {
-							const text =
-								typeof msg.content === "string"
-									? msg.content
-									: msg.content
-											.filter((b): b is { type: "text"; text: string } => b.type === "text")
-											.map((b) => b.text)
-											.join("\n");
-							if (text.includes("# Council Deliberation Report")) {
-								seenCustomReports.push(text);
-							}
+							const text = extractTextBlocks(msg.content);
+							if (text.includes("# Council Deliberation Report")) seenCustomReports.push(text);
 						}
 					}
 					return fauxAssistantMessage("Synthesized async council report.");
 				},
 			]);
-
-			// Turn 1 settles immediately with the launch receipt while advisors are still pending
 			await h.runPrompt("/council Design async council handoff");
 			expect(h.spawnCount).toBe(2);
 			expect(h.pendingCompletionCount).toBe(2);
 			expect(h.faux.state.callCount).toBe(2);
-
-			const toolResults = h.session.sessionManager
-				.getBranch()
-				.filter(
-					(entry): entry is Extract<typeof entry, { type: "message" }> =>
-						entry.type === "message" &&
-						entry.message.role === "toolResult" &&
-						entry.message.toolName === "council",
-				);
-			expect(toolResults).toHaveLength(1);
-			const receiptMsg = toolResults[0]!.message;
-			if (receiptMsg.role === "toolResult") {
-				expect(receiptMsg.isError).toBe(false);
-				const receiptText = receiptMsg.content
-					.filter((b): b is { type: "text"; text: string } => b.type === "text")
-					.map((b) => b.text)
-					.join("\n");
-				expect(receiptText).toContain("Council deliberation started in the background");
-				expect(receiptText).toMatch(/End your turn now/i);
-			}
-
-			// Now complete advisors -> council-report follow-up triggers Turn 2 automatically
+			const receiptText = expectSingleCouncilToolResult(h.session, false);
+			expect(receiptText).toContain("Council deliberation started in the background");
+			expect(receiptText).toMatch(/End your turn now/i);
 			const turn2Settled = h.waitForNextSettled();
 			h.completeAllAdvisors();
 			await turn2Settled;
-
 			expect(h.faux.state.callCount).toBe(3);
 			expect(seenCustomReports).toHaveLength(1);
-			expect(seenCustomReports[0]).toContain("# Council Deliberation Report");
-			expect(seenCustomReports[0]).toContain("Proposal from council-caspar");
-			expect(seenCustomReports[0]).toContain("Proposal from council-melchior");
-
-			const customReports = h.session.sessionManager
-				.getBranch()
-				.filter(
-					(entry): entry is Extract<typeof entry, { type: "custom_message" }> =>
-						entry.type === "custom_message" &&
-						entry.customType === COUNCIL_REPORT_MESSAGE_TYPE,
-				);
-			expect(customReports).toHaveLength(1);
+			expectContainsAll(seenCustomReports[0]!, ["# Council Deliberation Report", "Proposal from council-caspar", "Proposal from council-melchior"]);
+			expect(h.session.sessionManager.getBranch().filter((e) => e.type === "custom_message" && e.customType === COUNCIL_REPORT_MESSAGE_TYPE)).toHaveLength(1);
 			expect(h.errors).toEqual([]);
-		} finally {
-			await h.cleanup();
-		}
-	}, 15_000);
+		}), 15_000);
 
-	it("fails fast with isError toolResult and zero subagent spawns when a selected pinned model is missing from ModelRegistry", async () => {
-		const h = await createCouncilAgentSession({
-			magpieModels: [{ id: "gemini-4-carbon" }, { id: "claude-fable-5-2" }],
-		});
-
-		try {
+	it("fails fast with isError toolResult and zero subagent spawns when a selected pinned model is missing from ModelRegistry", () =>
+		withCouncilSession({ magpieModels: [{ id: "gemini-4-carbon" }, { id: "claude-fable-5-2" }] }, async (h) => {
 			h.faux.setResponses([
-				fauxAssistantMessage([
-					fauxToolCall("council", {
-						topic: "Design lock leases",
-					}),
-				]),
+				councilToolCallMsg({ topic: "Design lock leases" }),
 				fauxAssistantMessage("Council could not convene because magpie/gpt-6.2-astra is unavailable."),
 			]);
-
 			await h.runPrompt("Convene the council on lock leases");
-
 			expect(h.spawnCount).toBe(0);
 			expect(h.errors).toEqual([]);
-
-			const toolResults = h.session.sessionManager
-				.getBranch()
-				.filter(
-					(entry): entry is Extract<typeof entry, { type: "message" }> =>
-						entry.type === "message" &&
-						entry.message.role === "toolResult" &&
-						entry.message.toolName === "council",
-				);
-			expect(toolResults).toHaveLength(1);
-			const toolResultMsg = toolResults[0]!.message;
-			expect(toolResultMsg.role).toBe("toolResult");
-			if (toolResultMsg.role === "toolResult") {
-				expect(toolResultMsg.isError).toBe(true);
-				const resultText = toolResultMsg.content
-					.filter((block): block is { type: "text"; text: string } => block.type === "text")
-					.map((block) => block.text)
-					.join("\n");
-				expect(resultText).toMatch(/pinned council model\(s\) unavailable/i);
-				expect(resultText).toContain("magpie/gpt-6.2-astra");
-			}
-		} finally {
-			await h.cleanup();
-		}
-	}, 15_000);
+			const resultText = expectSingleCouncilToolResult(h.session, true);
+			expect(resultText).toMatch(/pinned council model\(s\) unavailable/i);
+			expect(resultText).toContain("magpie/gpt-6.2-astra");
+		}), 15_000);
 });

@@ -1,581 +1,65 @@
-import { exceedsContentLength, readBoundedBytes } from "../http-stream.ts";
 import { createHash } from "node:crypto";
-import {
-	buildSessionContext,
-	convertToLlm,
-	type SessionEntry,
-	type ToolInfo,
-} from "@earendil-works/pi-coding-agent";
 import { calculateCost, type Message, type Model, type Usage } from "@earendil-works/pi-ai";
+import { buildSessionContext, convertToLlm, type SessionEntry, type ToolInfo } from "@earendil-works/pi-coding-agent";
 import { parseMagpieGatewayOrigin } from "../gateway-url.ts";
+import { abortable, isRecord as isJsonObject, readBoundedBytes, streamBoundedResponse } from "../http-stream.ts";
 import { markMagpieUsage } from "../pricing.ts";
 
 // Keep the persisted discriminator so existing v1/v2 sessions remain replayable.
 export const NATIVE_COMPACTION_KIND = "cliproxyapi-openai-native-compaction";
-const LEGACY_NATIVE_COMPACTION_VERSION = 1;
+const LEGACY_VERSION = 1;
 export const NATIVE_COMPACTION_VERSION = 2;
-const OPAQUE_COMPACTION_TYPES = new Set(["compaction", "compaction_summary"]);
-const REMOTE_COMPACTION_V2_RETAINED_TOKEN_BUDGET = 64_000;
-const REMOTE_COMPACTION_V2_MAX_AGENT_MESSAGE_TOKENS = 10_000;
-const MAX_REMOTE_RETRIES = 2;
 export const MAX_RETRY_DELAY_MS = 30_000;
 export const DEFAULT_REMOTE_COMPACTION_TIMEOUT_MS = 120_000;
 export const MAX_ERROR_PREFIX_BYTES = 16 * 1024;
 export const MAX_COMPACT_RESPONSE_BYTES = 32 * 1024 * 1024;
 
+const OPAQUE_TYPES = new Set(["compaction", "compaction_summary"]);
+const STREAM_ERROR_TYPES = new Set(["error", "response.failed", "response.incomplete", "response.error"]);
+const RETAINED_TOKEN_BUDGET = 64_000;
+const MAX_AGENT_MESSAGE_TOKENS = 10_000;
+const MAX_REMOTE_RETRIES = 2;
+
 type JsonObject = Record<string, unknown>;
 export type ResponseItem = JsonObject & { type?: string };
-
+type VersionInfo =
+	| { version: typeof LEGACY_VERSION; endpoint: "responses/compact" }
+	| { version: typeof NATIVE_COMPACTION_VERSION; endpoint: "responses" };
 export type NativeCompactionDetails = {
 	kind: typeof NATIVE_COMPACTION_KIND;
 	modelKey: string;
 	replacementHistory: ResponseItem[];
-} &
-	(
-		| { version: typeof LEGACY_NATIVE_COMPACTION_VERSION; endpoint: "responses/compact" }
-		| { version: typeof NATIVE_COMPACTION_VERSION; endpoint: "responses" }
-	);
-
-type NativeCheckpoint = {
-	entryIndex: number;
-	entryId: string;
-	details: NativeCompactionDetails;
-};
-
+} & VersionInfo;
+type NativeCheckpoint = { entryIndex: number; entryId: string; details: NativeCompactionDetails };
 export type CheckpointLookup =
 	| { status: "none" }
 	| { status: "invalid"; entryIndex: number; entryId: string }
 	| { status: "valid"; checkpoint: NativeCheckpoint };
+type CompactResponse = { output: ResponseItem[]; usage?: unknown };
+type RemoteCompactionResult = { replacementHistory: ResponseItem[]; usage?: Usage };
+type HeaderMap = Record<string, string | null | undefined>;
+type RemoteCompactionOpts = { signal?: AbortSignal; fetchImpl?: typeof fetch; timeoutMs?: number };
+type RemoteCompactionParams = { url: string; headers: Headers; body: JsonObject; model: Model<any> } & RemoteCompactionOpts;
+type BranchInput = { branch: SessionEntry[]; model: Model<any>; tools: ToolInfo[]; excludeLastAssistantError?: boolean };
 
-interface CompactResponse {
-	output: ResponseItem[];
-	usage?: unknown;
-}
-
-interface RemoteCompactionResult {
-	replacementHistory: ResponseItem[];
-	usage?: Usage;
-}
-
-function isJsonObject(value: unknown): value is JsonObject {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function clone<T>(value: T): T {
-	return structuredClone(value);
-}
-
-function normalizeResponseInputItem(item: ResponseItem): ResponseItem {
-	const normalized = clone(item);
-	// Compaction rejects output-only status on replayed message and reasoning
-	// items, even though ordinary Responses turns may accept it.
-	if (normalized.type === "message" || normalized.type === "reasoning") {
-		delete normalized.status;
-	}
-	return normalized;
-}
-
-export function modelKey(model: Pick<Model<any>, "provider" | "api" | "id">): string {
-	return `${model.provider}:${model.api}:${model.id}`;
-}
-
-function isResponseItem(value: unknown): value is ResponseItem {
-	if (!isJsonObject(value)) return false;
-	return (
-		typeof value.type === "string" ||
-		(typeof value.role === "string" && (typeof value.content === "string" || Array.isArray(value.content)))
-	);
-}
-
-function isOpaqueCompactionItem(value: unknown): value is ResponseItem {
-	return (
-		isResponseItem(value) &&
-		typeof value.type === "string" &&
-		OPAQUE_COMPACTION_TYPES.has(value.type) &&
-		typeof value.encrypted_content === "string" &&
-		value.encrypted_content.length > 0
-	);
-}
-
-function validateReplacementHistory(value: unknown): ResponseItem[] {
-	if (!Array.isArray(value) || value.length === 0 || !value.every(isResponseItem)) {
-		throw new Error("Native Responses returned an invalid or empty compacted output window.");
-	}
-	const opaqueItems = value.filter(isOpaqueCompactionItem);
-	if (opaqueItems.length !== 1) {
-		throw new Error(
-			`Native Responses returned ${opaqueItems.length} opaque compaction items; expected exactly one.`,
-		);
-	}
-	return value.map(clone);
-}
-
-export function parseCompactResponse(value: unknown): CompactResponse {
-	if (!isJsonObject(value)) throw new Error("Native Responses returned a non-object compact response.");
-	if (value.error || (value.status !== undefined && value.status !== "completed")) {
-		throw new Error("Native Responses returned an unsuccessful compact response.");
-	}
-	return {
-		output: validateReplacementHistory(value.output),
-		usage: value.usage,
-	};
-}
-
-function approximateInputTokens(value: unknown): number {
-	if (typeof value === "string") {
-		return value.startsWith("data:image/") ? 1024 : Math.ceil(value.length / 4);
-	}
-	if (Array.isArray(value)) return value.reduce<number>((total, entry) => total + approximateInputTokens(entry), 0);
-	if (!isJsonObject(value)) return 0;
-	return Object.values(value).reduce<number>((total, entry) => total + approximateInputTokens(entry), 0);
-}
-
-function userContentPartTokens(part: unknown): number {
-	if (!isJsonObject(part)) return 0;
-	if (typeof part.text === "string") return Math.ceil(part.text.length / 4);
-	if (typeof part.image_url === "string" || typeof part.data === "string") return 1024;
-	return approximateInputTokens(part);
-}
-
-function userMessageTokens(item: ResponseItem): number {
-	if (typeof item.content === "string") return Math.ceil(item.content.length / 4);
-	if (!Array.isArray(item.content)) return 0;
-	return item.content.reduce<number>((total, part) => total + userContentPartTokens(part), 0);
-}
-
-function truncateTextToTokenBudget(text: string, maxTokens: number): string {
-	return text.slice(0, Math.max(0, maxTokens) * 4);
-}
-
-function truncateRetainedUserItem(item: ResponseItem, maxTokens: number): ResponseItem | undefined {
-	const truncated = clone(item);
-	if (typeof truncated.content === "string") {
-		truncated.content = truncateTextToTokenBudget(truncated.content, maxTokens);
-		return truncated.content ? truncated : undefined;
-	}
-	if (!Array.isArray(truncated.content)) return undefined;
-
-	let remaining = maxTokens;
-	const content: unknown[] = [];
-	for (const part of truncated.content) {
-		if (remaining <= 0) continue;
-		const tokens = userContentPartTokens(part);
-		if (!isJsonObject(part) || typeof part.text !== "string") {
-			if (tokens <= remaining) {
-				content.push(part);
-				remaining -= tokens;
-			}
-			continue;
-		}
-		if (tokens <= remaining) {
-			content.push(part);
-			remaining -= tokens;
-			continue;
-		}
-		const text = truncateTextToTokenBudget(part.text, remaining);
-		if (text) content.push({ ...part, text });
-		remaining = 0;
-	}
-	truncated.content = content;
-	return content.length > 0 ? truncated : undefined;
-}
-
-function isRetainedRemoteCompactionV2Item(item: ResponseItem): boolean {
-	if (item.role === "user") return true;
-	if (item.type !== "agent_message") return false;
-	if (approximateInputTokens(item) > REMOTE_COMPACTION_V2_MAX_AGENT_MESSAGE_TOKENS) return false;
-	const content = Array.isArray(item.content) ? item.content : [];
-	const first = content[0];
-	return !(
-		isJsonObject(first) &&
-		typeof first.text === "string" &&
-		first.text.startsWith("Message Type: FINAL_ANSWER\n")
-	);
-}
-
-export function buildRemoteCompactionV2ReplacementHistory(
-	input: ResponseItem[],
-	output: ResponseItem[],
-): ResponseItem[] {
-	const canonicalOutput = validateReplacementHistory(output);
-	const compactionItem = canonicalOutput.find(isOpaqueCompactionItem)!;
-	const retainedReversed: ResponseItem[] = [];
-	let remaining = REMOTE_COMPACTION_V2_RETAINED_TOKEN_BUDGET;
-	for (let index = input.length - 1; index >= 0 && remaining > 0; index--) {
-		const item = input[index];
-		if (!item || !isRetainedRemoteCompactionV2Item(item)) continue;
-		const tokens = Math.max(1, item.role === "user" ? userMessageTokens(item) : approximateInputTokens(item));
-		if (tokens <= remaining) {
-			retainedReversed.push(clone(item));
-			remaining -= tokens;
-			continue;
-		}
-		if (item.role === "user") {
-			const truncated = truncateRetainedUserItem(item, remaining);
-			if (truncated) retainedReversed.push(truncated);
-			remaining = 0;
-		}
-	}
-	retainedReversed.reverse();
-	return [...retainedReversed, clone(compactionItem)];
-}
-
-function parseNativeCompactionDetails(value: unknown): NativeCompactionDetails | undefined {
-	if (!isJsonObject(value) || value.kind !== NATIVE_COMPACTION_KIND || typeof value.modelKey !== "string") {
-		return undefined;
-	}
-	try {
-		const common: Pick<NativeCompactionDetails, "kind" | "modelKey" | "replacementHistory"> = {
-			kind: NATIVE_COMPACTION_KIND,
-			modelKey: value.modelKey,
-			replacementHistory: validateReplacementHistory(value.replacementHistory),
-		};
-		if (value.version === LEGACY_NATIVE_COMPACTION_VERSION && value.endpoint === "responses/compact") {
-			return { ...common, version: LEGACY_NATIVE_COMPACTION_VERSION, endpoint: "responses/compact" };
-		}
-		if (value.version === NATIVE_COMPACTION_VERSION && value.endpoint === "responses") {
-			return { ...common, version: NATIVE_COMPACTION_VERSION, endpoint: "responses" };
-		}
-		return undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-export function findNativeCheckpoint(branch: SessionEntry[]): CheckpointLookup {
-	for (let index = branch.length - 1; index >= 0; index--) {
-		const entry = branch[index];
-		if (!entry) continue;
-
-		let rawDetails: unknown;
-		if (entry.type === "compaction") {
-			if (!isJsonObject(entry.details) || entry.details.kind !== NATIVE_COMPACTION_KIND) {
-				return { status: "none" };
-			}
-			rawDetails = entry.details;
-		} else if (entry.type === "custom" && entry.customType === NATIVE_COMPACTION_KIND) {
-			rawDetails = entry.data;
-		} else {
-			continue;
-		}
-
-		const details = parseNativeCompactionDetails(rawDetails);
-		if (!details) return { status: "invalid", entryIndex: index, entryId: entry.id };
-		return {
-			status: "valid",
-			checkpoint: { entryIndex: index, entryId: entry.id, details },
-		};
-	}
-	return { status: "none" };
-}
-
-function shortHash(value: string): string {
-	return createHash("sha256").update(value).digest("hex").slice(0, 16);
-}
-
-function normalizedItemId(value: string | undefined): string | undefined {
-	if (!value) return undefined;
-	const sanitized = value.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64).replace(/_+$/, "");
-	return sanitized.startsWith("fc_") ? sanitized : `fc_${sanitized}`.slice(0, 64);
-}
-
-function textSignature(value: unknown): { id?: string; phase?: "commentary" | "final_answer" } {
-	if (typeof value !== "string" || !value) return {};
-	try {
-		const parsed: unknown = JSON.parse(value);
-		if (!isJsonObject(parsed)) return {};
-		return {
-			id: typeof parsed.id === "string" ? parsed.id : undefined,
-			phase: parsed.phase === "commentary" || parsed.phase === "final_answer" ? parsed.phase : undefined,
-		};
-	} catch {
-		return { id: value };
-	}
-}
-
-function contentToUserParts(content: unknown): unknown[] {
-	if (typeof content === "string") return content ? [{ type: "input_text", text: content }] : [];
-	if (!Array.isArray(content)) return [];
-	const parts: unknown[] = [];
-	for (const part of content) {
-		if (!isJsonObject(part)) continue;
-		if (part.type === "text" && typeof part.text === "string") {
-			parts.push({ type: "input_text", text: part.text });
-		} else if (part.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string") {
-			parts.push({
-				type: "input_image",
-				detail: "auto",
-				image_url: `data:${part.mimeType};base64,${part.data}`,
-			});
-		}
-	}
-	return parts;
-}
-
-function toolResultOutput(message: JsonObject, model: Model<any>): unknown {
-	const content = Array.isArray(message.content) ? message.content : [];
-	const text = content
-		.flatMap((part) => (isJsonObject(part) && part.type === "text" && typeof part.text === "string" ? [part.text] : []))
-		.join("\n");
-	const images = content.filter((part) => isJsonObject(part) && part.type === "image");
-	if (images.length === 0 || !model.input.includes("image")) {
-		return text || (images.length > 0 ? "(see attached image)" : "(no tool output)");
-	}
-	return [
-		...(text ? [{ type: "input_text", text }] : []),
-		...images.flatMap((part) =>
-			typeof part.data === "string" && typeof part.mimeType === "string"
-				? [{ type: "input_image", detail: "auto", image_url: `data:${part.mimeType};base64,${part.data}` }]
-				: [],
-		),
-	];
-}
-
-function responseTool(tool: ToolInfo, deferLoading = false): JsonObject {
-	return {
-		type: "function",
-		name: tool.name,
-		description: tool.description,
-		parameters: tool.parameters as unknown,
-		strict: null,
-		...(deferLoading ? { defer_loading: true } : {}),
-	};
-}
-
-function messagesToResponseItems(model: Model<any>, messages: Message[], tools: ToolInfo[]): ResponseItem[] {
-	const items: ResponseItem[] = [];
-	const toolsByName = new Map(tools.map((tool) => [tool.name, tool]));
-	const pendingToolCalls = new Map<string, string>();
-	const flushOrphanedToolCalls = () => {
-		for (const callId of pendingToolCalls.values()) {
-			items.push({ type: "function_call_output", call_id: callId, output: "No result provided" });
-		}
-		pendingToolCalls.clear();
-	};
-	let messageIndex = 0;
-
-	for (const message of messages as unknown as JsonObject[]) {
-		if (message.role === "user") {
-			flushOrphanedToolCalls();
-			const content = contentToUserParts(message.content);
-			if (content.length > 0) items.push({ role: "user", content });
-		} else if (message.role === "assistant" && Array.isArray(message.content)) {
-			flushOrphanedToolCalls();
-			if (message.stopReason === "error" || message.stopReason === "aborted") {
-				messageIndex++;
-				continue;
-			}
-			let textIndex = 0;
-			for (const block of message.content) {
-				if (!isJsonObject(block)) continue;
-				if (block.type === "thinking" && typeof block.thinkingSignature === "string") {
-					try {
-						const reasoning: unknown = JSON.parse(block.thinkingSignature);
-						if (isJsonObject(reasoning) && reasoning.type === "reasoning") {
-							items.push(normalizeResponseInputItem(reasoning));
-						}
-					} catch {
-						// A missing/legacy reasoning signature cannot be replayed.
-					}
-					continue;
-				}
-				if (block.type === "text" && typeof block.text === "string") {
-					const signature = textSignature(block.textSignature);
-					const fallbackId = textIndex === 0 ? `msg_pi_${messageIndex}` : `msg_pi_${messageIndex}_${textIndex}`;
-					textIndex++;
-					const rawId = signature.id || fallbackId;
-					const id = rawId.length <= 64 ? rawId : `msg_${shortHash(rawId)}`;
-					items.push({
-						type: "message",
-						role: "assistant",
-						id,
-						content: [{ type: "output_text", text: block.text, annotations: [] }],
-						...(signature.phase ? { phase: signature.phase } : {}),
-					});
-					continue;
-				}
-				if (block.type === "toolCall" && typeof block.id === "string") {
-					const [callId = "", rawItemId] = block.id.split("|");
-					pendingToolCalls.set(block.id, callId);
-					items.push({
-						type: "function_call",
-						call_id: callId,
-						...(normalizedItemId(rawItemId) ? { id: normalizedItemId(rawItemId) } : {}),
-						name: String(block.name ?? ""),
-						arguments: JSON.stringify(block.arguments ?? {}),
-					});
-				}
-			}
-		} else if (message.role === "toolResult" && typeof message.toolCallId === "string") {
-			const [callId] = message.toolCallId.split("|");
-			pendingToolCalls.delete(message.toolCallId);
-			items.push({ type: "function_call_output", call_id: callId, output: toolResultOutput(message, model) });
-
-			const addedTools = Array.isArray(message.addedToolNames)
-				? message.addedToolNames.flatMap((name) =>
-					typeof name === "string" && toolsByName.has(name) ? [toolsByName.get(name)!] : [],
-				)
-				: [];
-			if (addedTools.length > 0) {
-				const searchCallId = `pi_tool_load_${shortHash(`${message.toolCallId}:${addedTools.map((tool) => tool.name).join(",")}`)}`;
-				items.push({
-					type: "tool_search_call",
-					call_id: searchCallId,
-					execution: "client",
-					status: "completed",
-					arguments: { query: addedTools.map((tool) => tool.name).join(" "), limit: addedTools.length },
-				});
-				items.push({
-					type: "tool_search_output",
-					call_id: searchCallId,
-					execution: "client",
-					status: "completed",
-					tools: addedTools.map((tool) => responseTool(tool, true)),
-				});
-			}
-		}
-		messageIndex++;
-	}
-	flushOrphanedToolCalls();
-	return items;
-}
-
-export function effectiveInputForBranch(params: {
-	branch: SessionEntry[];
-	model: Model<any>;
-	tools: ToolInfo[];
-	excludeLastAssistantError?: boolean;
-}): ResponseItem[] {
-	let branch = params.branch;
-	if (params.excludeLastAssistantError) {
-		const lastAssistantIndex = branch.findLastIndex(
-			(entry) => entry.type === "message" && entry.message.role === "assistant",
-		);
-		if (lastAssistantIndex >= 0) {
-			const excluded = branch[lastAssistantIndex]!;
-			branch = branch
-				.filter((_entry, index) => index !== lastAssistantIndex)
-				.map((entry) => entry.parentId === excluded.id ? { ...entry, parentId: excluded.parentId } : entry);
-		}
-	}
-
-	const checkpoint = findNativeCheckpoint(branch);
-	if (checkpoint.status === "invalid") {
-		throw new Error("The latest native Responses compaction checkpoint is malformed.");
-	}
-	if (checkpoint.status === "valid") {
-		if (checkpoint.checkpoint.details.modelKey !== modelKey(params.model)) {
-			throw new Error("The latest native compaction checkpoint belongs to a different model.");
-		}
-		const tail = branch.slice(checkpoint.checkpoint.entryIndex + 1);
-		// Project only the tail: Pi stops at its missing checkpoint parent and applies context edits.
-		const { messages } = buildSessionContext(tail);
-		return [
-			...checkpoint.checkpoint.details.replacementHistory.map(normalizeResponseInputItem),
-			...messagesToResponseItems(params.model, convertToLlm(messages), params.tools),
-		];
-	}
-
-	const context = buildSessionContext(branch);
-	return messagesToResponseItems(params.model, convertToLlm(context.messages), params.tools);
-}
-
-export function resolveCompactUrl(baseUrl: string | undefined): string {
-	const trimmed = baseUrl?.trim();
-	if (!trimmed) throw new Error("The native Responses model has no base URL.");
-	const parsed = parseMagpieGatewayOrigin(trimmed, { allowV1: true });
-	if (!parsed.ok) {
-		if (parsed.reason === "invalid-url") {
-			throw new Error("The native Responses model has an invalid base URL.");
-		}
-		if (parsed.reason === "unsafe-origin") {
-			throw new Error("The native Responses model base URL must be an HTTP(S) origin or /v1 URL without credentials, query, or fragment.");
-		}
-		if (/\/responses\/compact\/?$/.test(parsed.url.pathname)) {
-			throw new Error("The legacy /responses/compact endpoint is unsafe with native Responses; use the Magpie gateway origin or /v1 base URL.");
-		}
-		throw new Error("The native Responses model base URL must be an HTTP(S) origin, optionally ending in /v1.");
-	}
-	return `${parsed.origin}/v1/responses`;
-}
-
-export function buildCompactHeaders(params: {
-	apiKey: string;
-	headers?: Record<string, string | null | undefined>;
-	sessionId: string;
-}): Headers {
-	const headers = new Headers();
-	for (const [name, value] of Object.entries(params.headers ?? {})) {
-		if (typeof value === "string") headers.set(name, value);
-	}
-	headers.set("authorization", `Bearer ${params.apiKey}`);
-	headers.set("accept", "text/event-stream, application/json");
-	headers.set("content-type", "application/json");
-	headers.set("originator", "pi");
-	headers.set("user-agent", "pi-native-responses-compaction");
-	headers.set("x-codex-beta-features", "remote_compaction_v2");
-	headers.set("session-id", params.sessionId);
-	headers.set("x-client-request-id", params.sessionId);
-	// A gateway key is not necessarily a ChatGPT JWT, so never synthesize chatgpt-account-id.
-	headers.delete("chatgpt-account-id");
-	return headers;
-}
-
-export function buildCompactRequestBody(model: Model<any>, input: ResponseItem[]): JsonObject {
-	return {
-		model: model.id,
-		stream: true,
-		instructions: "",
-		input: [...input.map(normalizeResponseInputItem), { type: "compaction_trigger" }],
-	};
-}
-
-function isAuthUnavailableMessage(value: string): boolean {
-	return /auth_unavailable|no auth available/i.test(value);
-}
-
-export function shouldFallbackToBuiltinCompaction(params: {
-	checkpoint: CheckpointLookup;
-	fallbackToBuiltin: boolean;
-}): boolean {
-	return params.fallbackToBuiltin && params.checkpoint.status === "none";
-}
-
-function parseRetryDelay(response: Response): number | undefined {
-	const retryAfterMs = response.headers.get("retry-after-ms")?.trim();
-	const milliseconds = Number(retryAfterMs);
-	if (retryAfterMs && Number.isFinite(milliseconds) && milliseconds >= 0) {
-		return Math.min(milliseconds, MAX_RETRY_DELAY_MS);
-	}
-	const retryAfter = response.headers.get("retry-after")?.trim();
-	if (!retryAfter) return undefined;
-	const seconds = Number(retryAfter);
-	if (Number.isFinite(seconds) && seconds >= 0) {
-		return Math.min(seconds * 1000, MAX_RETRY_DELAY_MS);
-	}
-	const date = Date.parse(retryAfter);
-	return Number.isFinite(date) ? Math.min(Math.max(0, date - Date.now()), MAX_RETRY_DELAY_MS) : undefined;
-}
-
-function isRetryableStatus(status: number): boolean {
-	return status === 408 || status === 409 || status === 429 || status >= 500;
-}
-
+const HTTP_STATUS_CODES = {
+	400: "bad_request",
+	401: "unauthorized",
+	403: "forbidden",
+	404: "not_found",
+	408: "request_timeout",
+	409: "conflict",
+	413: "payload_too_large",
+	422: "unprocessable_entity",
+	429: "rate_limited",
+	500: "internal_server_error",
+	502: "bad_gateway",
+	503: "service_unavailable",
+	504: "gateway_timeout",
+} as const;
 export type RemoteCompactionErrorCode =
+	| (typeof HTTP_STATUS_CODES)[keyof typeof HTTP_STATUS_CODES]
 	| "auth_unavailable"
-	| "bad_request"
-	| "unauthorized"
-	| "forbidden"
-	| "not_found"
-	| "request_timeout"
-	| "conflict"
-	| "payload_too_large"
-	| "unprocessable_entity"
-	| "rate_limited"
-	| "internal_server_error"
-	| "bad_gateway"
-	| "service_unavailable"
-	| "gateway_timeout"
 	| "client_error"
 	| "server_error"
 	| "upstream_error"
@@ -586,252 +70,406 @@ export class RemoteCompactionError extends Error {
 	readonly code: RemoteCompactionErrorCode;
 	readonly status?: number;
 	readonly retryable: boolean;
-
-	constructor(params: {
-		code: RemoteCompactionErrorCode;
-		message: string;
-		status?: number;
-		retryable: boolean;
-	}) {
-		super(params.message);
+	constructor(p: { code: RemoteCompactionErrorCode; message: string; status?: number; retryable: boolean }) {
+		super(p.message);
 		this.name = "RemoteCompactionError";
-		this.code = params.code;
-		this.status = params.status;
-		this.retryable = params.retryable;
+		this.code = p.code;
+		this.status = p.status;
+		this.retryable = p.retryable;
 	}
 }
 
-function httpStatusErrorCode(status: number | undefined): RemoteCompactionErrorCode {
-	switch (status) {
-		case 400: return "bad_request";
-		case 401: return "unauthorized";
-		case 403: return "forbidden";
-		case 404: return "not_found";
-		case 408: return "request_timeout";
-		case 409: return "conflict";
-		case 413: return "payload_too_large";
-		case 422: return "unprocessable_entity";
-		case 429: return "rate_limited";
-		case 500: return "internal_server_error";
-		case 502: return "bad_gateway";
-		case 503: return "service_unavailable";
-		case 504: return "gateway_timeout";
-		default:
-			if (status !== undefined && status >= 400 && status < 500) return "client_error";
-			if (status !== undefined && status >= 500 && status < 600) return "server_error";
-			return "upstream_error";
+const clone = <T>(v: T): T => structuredClone(v);
+const shortHash = (v: string) => createHash("sha256").update(v).digest("hex").slice(0, 16);
+const abortError = (s?: AbortSignal) => (s?.reason instanceof Error ? s.reason : new Error("Compaction aborted"));
+const isAuthUnavailable = (v: string) => /auth_unavailable|no auth available/i.test(v);
+const waitForAbort = <T>(p: Promise<T>, s?: AbortSignal, onLate?: (v: T) => void) =>
+	!s || s.aborted ? p : abortable(p, s, abortError, onLate);
+const truncateText = (text: string, maxTokens: number) => text.slice(0, Math.max(0, maxTokens) * 4);
+const toInputImage = (p: JsonObject): unknown[] =>
+	typeof p.data === "string" && typeof p.mimeType === "string"
+		? [{ type: "input_image", detail: "auto", image_url: `data:${p.mimeType};base64,${p.data}` }]
+		: [];
+const parseJson = (raw: string, errorMessage?: string): unknown => {
+	try {
+		return JSON.parse(raw);
+	} catch {
+		if (errorMessage) throw new Error(errorMessage);
+		return undefined;
 	}
-}
+};
+const normalizeItem = (item: ResponseItem): ResponseItem => {
+	const out = clone(item);
+	if (out.type === "message" || out.type === "reasoning") delete out.status;
+	return out;
+};
+export const modelKey = (m: Pick<Model<any>, "provider" | "api" | "id">): string => `${m.provider}:${m.api}:${m.id}`;
 
-function responseTooLargeError(): RemoteCompactionError {
-	return new RemoteCompactionError({
-		code: "response_too_large",
-		retryable: false,
-		message: "Native Responses compaction failed: response_too_large",
-	});
-}
+const isResponseItem = (v: unknown): v is ResponseItem =>
+	isJsonObject(v) &&
+	(typeof v.type === "string" || (typeof v.role === "string" && (typeof v.content === "string" || Array.isArray(v.content))));
+const isOpaqueCompactionItem = (v: unknown): v is ResponseItem =>
+	isJsonObject(v) && OPAQUE_TYPES.has(v.type as string) && typeof v.encrypted_content === "string" && v.encrypted_content.length > 0;
 
-function isAuthUnavailableStreamEvent(message: JsonObject): boolean {
-	const candidates: unknown[] = [message.message, message.code, message.error];
-	if (isJsonObject(message.error)) {
-		candidates.push(message.error.message, message.error.code, message.error.type);
-	}
-	if (isJsonObject(message.response)) {
-		candidates.push(message.response.error);
-		if (isJsonObject(message.response.error)) {
-			candidates.push(
-				message.response.error.message,
-				message.response.error.code,
-				message.response.error.type,
-			);
+function validateReplacementHistory(value: unknown): ResponseItem[] {
+	if (!Array.isArray(value) || !value.length || !value.every(isResponseItem))
+		throw new Error("Native Responses returned an invalid or empty compacted output window.");
+	const opaque = value.filter(isOpaqueCompactionItem);
+	if (opaque.length !== 1) throw new Error(`Native Responses returned ${opaque.length} opaque compaction items; expected exactly one.`);
+	return value.map(clone);
+}
+export function parseCompactResponse(value: unknown): CompactResponse {
+	if (!isJsonObject(value)) throw new Error("Native Responses returned a non-object compact response.");
+	if (value.error || (value.status !== undefined && value.status !== "completed"))
+		throw new Error("Native Responses returned an unsuccessful compact response.");
+	return { output: validateReplacementHistory(value.output), usage: value.usage };
+}
+function approximateInputTokens(value: unknown): number {
+	if (typeof value === "string") return value.startsWith("data:image/") ? 1024 : Math.ceil(value.length / 4);
+	if (Array.isArray(value)) return value.reduce<number>((sum, e) => sum + approximateInputTokens(e), 0);
+	return isJsonObject(value) ? Object.values(value).reduce<number>((sum, e) => sum + approximateInputTokens(e), 0) : 0;
+}
+function partTokens(part: unknown): number {
+	if (!isJsonObject(part)) return 0;
+	if (typeof part.text === "string") return Math.ceil(part.text.length / 4);
+	return typeof part.image_url === "string" || typeof part.data === "string" ? 1024 : approximateInputTokens(part);
+}
+const itemTokens = (item: ResponseItem, isUser: boolean) => {
+	const c = item.content;
+	const userTok = typeof c === "string" ? Math.ceil(c.length / 4) : Array.isArray(c) ? c.reduce<number>((s, p) => s + partTokens(p), 0) : 0;
+	return Math.max(1, isUser ? userTok : approximateInputTokens(item));
+};
+function truncateUserItem(item: ResponseItem, maxTokens: number): ResponseItem | undefined {
+	const copy = clone(item);
+	if (typeof copy.content === "string") return (copy.content = truncateText(copy.content, maxTokens)) ? copy : undefined;
+	if (!Array.isArray(copy.content)) return undefined;
+	let remaining = maxTokens;
+	const content: unknown[] = [];
+	for (const part of copy.content) {
+		if (remaining <= 0) break;
+		const tokens = partTokens(part);
+		if (tokens <= remaining) {
+			content.push(part);
+			remaining -= tokens;
+		} else if (isJsonObject(part) && typeof part.text === "string") {
+			const text = truncateText(part.text, remaining);
+			if (text) content.push({ ...part, text });
+			remaining = 0;
 		}
 	}
-	return candidates.some(
-		(value) => typeof value === "string" && isAuthUnavailableMessage(value.slice(0, MAX_ERROR_PREFIX_BYTES)),
+	return content.length ? ((copy.content = content), copy) : undefined;
+}
+export function buildRemoteCompactionV2ReplacementHistory(input: ResponseItem[], output: ResponseItem[]): ResponseItem[] {
+	const compactionItem = validateReplacementHistory(output).find(isOpaqueCompactionItem)!;
+	const retained: ResponseItem[] = [];
+	let remaining = RETAINED_TOKEN_BUDGET;
+	for (let i = input.length - 1; i >= 0 && remaining > 0; i--) {
+		const item = input[i];
+		if (!item) continue;
+		const isUser = item.role === "user";
+		if (!isUser) {
+			const first = Array.isArray(item.content) ? item.content[0] : undefined;
+			if (item.type !== "agent_message" || approximateInputTokens(item) > MAX_AGENT_MESSAGE_TOKENS) continue;
+			if (isJsonObject(first) && typeof first.text === "string" && first.text.startsWith("Message Type: FINAL_ANSWER\n")) continue;
+		}
+		const tokens = itemTokens(item, isUser);
+		if (tokens <= remaining) {
+			retained.push(clone(item));
+			remaining -= tokens;
+		} else if (isUser) {
+			const trunc = truncateUserItem(item, remaining);
+			if (trunc) retained.push(trunc);
+			remaining = 0;
+		}
+	}
+	return [...retained.reverse(), clone(compactionItem)];
+}
+function parseDetails(value: unknown): NativeCompactionDetails | undefined {
+	if (!isJsonObject(value) || value.kind !== NATIVE_COMPACTION_KIND || typeof value.modelKey !== "string") return undefined;
+	const v1 = value.version === LEGACY_VERSION && value.endpoint === "responses/compact";
+	if (!v1 && !(value.version === NATIVE_COMPACTION_VERSION && value.endpoint === "responses")) return undefined;
+	try {
+		const base = {
+			kind: NATIVE_COMPACTION_KIND as typeof NATIVE_COMPACTION_KIND,
+			modelKey: value.modelKey,
+			replacementHistory: validateReplacementHistory(value.replacementHistory),
+		};
+		return v1
+			? { ...base, version: LEGACY_VERSION, endpoint: "responses/compact" }
+			: { ...base, version: NATIVE_COMPACTION_VERSION, endpoint: "responses" };
+	} catch {
+		return undefined;
+	}
+}
+export function findNativeCheckpoint(branch: SessionEntry[]): CheckpointLookup {
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const e = branch[i];
+		if (!e) continue;
+		if (e.type === "compaction" && (!isJsonObject(e.details) || e.details.kind !== NATIVE_COMPACTION_KIND)) return { status: "none" };
+		const raw = e.type === "compaction" ? e.details : e.type === "custom" && e.customType === NATIVE_COMPACTION_KIND ? e.data : undefined;
+		if (raw === undefined) continue;
+		const details = parseDetails(raw);
+		return details
+			? { status: "valid", checkpoint: { entryIndex: i, entryId: e.id, details } }
+			: { status: "invalid", entryIndex: i, entryId: e.id };
+	}
+	return { status: "none" };
+}
+function normalizedItemId(value: string | undefined): string | undefined {
+	if (!value) return undefined;
+	const s = value
+		.replace(/[^a-zA-Z0-9_-]/g, "_")
+		.slice(0, 64)
+		.replace(/_+$/, "");
+	return s.startsWith("fc_") ? s : `fc_${s}`.slice(0, 64);
+}
+function textSignature(value: unknown): { id?: string; phase?: "commentary" | "final_answer" } {
+	if (typeof value !== "string" || !value) return {};
+	const p = parseJson(value);
+	if (p === undefined) return { id: value };
+	if (!isJsonObject(p)) return {};
+	const phase = p.phase === "commentary" || p.phase === "final_answer" ? p.phase : undefined;
+	return { id: typeof p.id === "string" ? p.id : undefined, phase };
+}
+function contentToUserParts(content: unknown): unknown[] {
+	if (typeof content === "string") return content ? [{ type: "input_text", text: content }] : [];
+	if (!Array.isArray(content)) return [];
+	const parts: unknown[] = [];
+	for (const p of content) {
+		if (!isJsonObject(p)) continue;
+		if (p.type === "text" && typeof p.text === "string") parts.push({ type: "input_text", text: p.text });
+		else if (p.type === "image") parts.push(...toInputImage(p));
+	}
+	return parts;
+}
+function toolResultOutput(message: JsonObject, model: Model<any>): unknown {
+	const content = Array.isArray(message.content) ? message.content : [];
+	const text = content.flatMap((p) => (isJsonObject(p) && p.type === "text" && typeof p.text === "string" ? [p.text] : [])).join("\n");
+	const images = content.filter((p): p is JsonObject => isJsonObject(p) && p.type === "image");
+	if (!images.length || !model.input.includes("image")) return text || (images.length ? "(see attached image)" : "(no tool output)");
+	return [...(text ? [{ type: "input_text", text }] : []), ...images.flatMap(toInputImage)];
+}
+const toSearchTool = ({ name, description, parameters }: ToolInfo) => ({
+	type: "function",
+	name,
+	description,
+	parameters: parameters as unknown,
+	strict: null,
+	defer_loading: true,
+});
+
+function messagesToResponseItems(model: Model<any>, messages: Message[], tools: ToolInfo[]): ResponseItem[] {
+	const items: ResponseItem[] = [];
+	const toolsByName = new Map(tools.map((t) => [t.name, t]));
+	const pending = new Map<string, string>();
+	const flushOrphaned = () => {
+		for (const call_id of pending.values()) items.push({ type: "function_call_output", call_id, output: "No result provided" });
+		pending.clear();
+	};
+	for (const [mi, msg] of (messages as unknown as JsonObject[]).entries()) {
+		if (msg.role === "user") {
+			flushOrphaned();
+			const content = contentToUserParts(msg.content);
+			if (content.length) items.push({ role: "user", content });
+		} else if (msg.role === "assistant" && Array.isArray(msg.content)) {
+			flushOrphaned();
+			if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
+			let ti = 0;
+			for (const b of msg.content) {
+				if (!isJsonObject(b)) continue;
+				if (b.type === "thinking" && typeof b.thinkingSignature === "string") {
+					const r = parseJson(b.thinkingSignature);
+					if (isJsonObject(r) && r.type === "reasoning") items.push(normalizeItem(r));
+				} else if (b.type === "text" && typeof b.text === "string") {
+					const sig = textSignature(b.textSignature);
+					const rawId = sig.id || (ti === 0 ? `msg_pi_${mi}` : `msg_pi_${mi}_${ti}`);
+					ti++;
+					const id = rawId.length <= 64 ? rawId : `msg_${shortHash(rawId)}`;
+					const content = [{ type: "output_text", text: b.text, annotations: [] }];
+					items.push({ type: "message", role: "assistant", id, content, ...(sig.phase ? { phase: sig.phase } : {}) });
+				} else if (b.type === "toolCall" && typeof b.id === "string") {
+					const [call_id = "", rawItemId] = b.id.split("|");
+					const id = normalizedItemId(rawItemId);
+					pending.set(b.id, call_id);
+					const name = String(b.name ?? "");
+					items.push({ type: "function_call", call_id, ...(id ? { id } : {}), name, arguments: JSON.stringify(b.arguments ?? {}) });
+				}
+			}
+		} else if (msg.role === "toolResult" && typeof msg.toolCallId === "string") {
+			const [call_id] = msg.toolCallId.split("|");
+			pending.delete(msg.toolCallId);
+			items.push({ type: "function_call_output", call_id, output: toolResultOutput(msg, model) });
+			const added = Array.isArray(msg.addedToolNames)
+				? msg.addedToolNames.flatMap((n) => (typeof n === "string" && toolsByName.has(n) ? [toolsByName.get(n)!] : []))
+				: [];
+			if (added.length) {
+				const names = added.map((t) => t.name);
+				const meta = {
+					call_id: `pi_tool_load_${shortHash(`${msg.toolCallId}:${names.join(",")}`)}`,
+					execution: "client",
+					status: "completed",
+				};
+				items.push(
+					{ type: "tool_search_call", ...meta, arguments: { query: names.join(" "), limit: added.length } },
+					{ type: "tool_search_output", ...meta, tools: added.map(toSearchTool) },
+				);
+			}
+		}
+	}
+	flushOrphaned();
+	return items;
+}
+export function effectiveInputForBranch({ branch: raw, model, tools, excludeLastAssistantError }: BranchInput): ResponseItem[] {
+	let branch = raw;
+	if (excludeLastAssistantError) {
+		const idx = branch.findLastIndex((e) => e.type === "message" && e.message.role === "assistant");
+		if (idx >= 0) {
+			const ex = branch[idx]!;
+			branch = branch.filter((_, i) => i !== idx).map((e) => (e.parentId === ex.id ? { ...e, parentId: ex.parentId } : e));
+		}
+	}
+	const cp = findNativeCheckpoint(branch);
+	if (cp.status === "invalid") throw new Error("The latest native Responses compaction checkpoint is malformed.");
+	if (cp.status === "valid" && cp.checkpoint.details.modelKey !== modelKey(model))
+		throw new Error("The latest native compaction checkpoint belongs to a different model.");
+	const prefix = cp.status === "valid" ? cp.checkpoint.details.replacementHistory.map(normalizeItem) : [];
+	const slice = cp.status === "valid" ? branch.slice(cp.checkpoint.entryIndex + 1) : branch;
+	return [...prefix, ...messagesToResponseItems(model, convertToLlm(buildSessionContext(slice).messages), tools)];
+}
+export function resolveCompactUrl(baseUrl: string | undefined): string {
+	const trimmed = baseUrl?.trim();
+	if (!trimmed) throw new Error("The native Responses model has no base URL.");
+	const parsed = parseMagpieGatewayOrigin(trimmed, { allowV1: true });
+	if (!parsed.ok) {
+		if (parsed.reason === "invalid-url") throw new Error("The native Responses model has an invalid base URL.");
+		if (parsed.reason === "unsafe-origin")
+			throw new Error("The native Responses model base URL must be an HTTP(S) origin or /v1 URL without credentials, query, or fragment.");
+		throw new Error(
+			/\/responses\/compact\/?$/.test(parsed.url.pathname)
+				? "The legacy /responses/compact endpoint is unsafe with native Responses; use the Magpie gateway origin or /v1 base URL."
+				: "The native Responses model base URL must be an HTTP(S) origin, optionally ending in /v1.",
+		);
+	}
+	return `${parsed.origin}/v1/responses`;
+}
+export function buildCompactHeaders(p: { apiKey: string; headers?: HeaderMap; sessionId: string }): Headers {
+	const h = new Headers();
+	for (const [k, v] of Object.entries(p.headers ?? {})) if (typeof v === "string") h.set(k, v);
+	h.set("authorization", `Bearer ${p.apiKey}`);
+	h.set("accept", "text/event-stream, application/json");
+	h.set("content-type", "application/json");
+	h.set("originator", "pi");
+	h.set("user-agent", "pi-native-responses-compaction");
+	h.set("x-codex-beta-features", "remote_compaction_v2");
+	h.set("session-id", p.sessionId);
+	h.set("x-client-request-id", p.sessionId);
+	h.delete("chatgpt-account-id");
+	return h;
+}
+export const buildCompactRequestBody = (model: Model<any>, input: ResponseItem[]): JsonObject => ({
+	model: model.id,
+	stream: true,
+	instructions: "",
+	input: [...input.map(normalizeItem), { type: "compaction_trigger" }],
+});
+export const shouldFallbackToBuiltinCompaction = (p: { checkpoint: CheckpointLookup; fallbackToBuiltin: boolean }): boolean =>
+	p.fallbackToBuiltin && p.checkpoint.status === "none";
+
+function parseRetryDelay(response: Response): number | undefined {
+	const cap = (ms: number) => Math.min(Math.max(0, ms), MAX_RETRY_DELAY_MS);
+	const ms = response.headers.get("retry-after-ms")?.trim();
+	if (ms && Number.isFinite(+ms) && +ms >= 0) return cap(+ms);
+	const after = response.headers.get("retry-after")?.trim();
+	if (!after) return undefined;
+	const secs = Number(after);
+	if (Number.isFinite(secs) && secs >= 0) return cap(secs * 1000);
+	const date = Date.parse(after);
+	return Number.isFinite(date) ? cap(date - Date.now()) : undefined;
+}
+const httpStatusErrorCode = (s?: number): RemoteCompactionErrorCode =>
+	s === undefined
+		? "upstream_error"
+		: ((HTTP_STATUS_CODES as Record<number, RemoteCompactionErrorCode>)[s] ??
+			(s >= 400 && s < 500 ? "client_error" : s >= 500 && s < 600 ? "server_error" : "upstream_error"));
+const remoteErr = (code: RemoteCompactionErrorCode, retryable: boolean, message: string, status?: number) =>
+	new RemoteCompactionError({ code, retryable, message, status });
+const responseTooLargeError = () => remoteErr("response_too_large", false, "Native Responses compaction failed: response_too_large");
+
+function isAuthUnavailableStreamEvent(msg: JsonObject): boolean {
+	const fields = (o: unknown) => (isJsonObject(o) ? [o.message, o.code, o.type] : []);
+	const resp = isJsonObject(msg.response) ? msg.response : undefined;
+	return [msg.message, msg.code, msg.error, ...fields(msg.error), resp?.error, ...fields(resp?.error)].some(
+		(v) => typeof v === "string" && isAuthUnavailable(v.slice(0, MAX_ERROR_PREFIX_BYTES)),
 	);
 }
-
-
-function abortError(signal?: AbortSignal): Error {
-	return signal?.reason instanceof Error ? signal.reason : new Error("Compaction aborted");
-}
-
 async function delay(ms: number, signal?: AbortSignal): Promise<void> {
 	if (signal?.aborted) throw abortError(signal);
 	if (ms <= 0) return;
-	await new Promise<void>((resolve, reject) => {
-		const cleanup = () => signal?.removeEventListener("abort", onAbort);
-		const timer = setTimeout(() => {
-			cleanup();
-			resolve();
-		}, ms);
-		const onAbort = () => {
-			clearTimeout(timer);
-			cleanup();
-			reject(abortError(signal));
-		};
-		signal?.addEventListener("abort", onAbort, { once: true });
-	});
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const wait = new Promise<void>((r) => void (timer = setTimeout(r, ms)));
+		await (signal ? abortable(wait, signal, abortError) : wait);
+	} finally {
+		clearTimeout(timer);
+	}
 }
-
-function waitForAbort<T>(promise: Promise<T>, signal?: AbortSignal, onLateResolve?: (value: T) => void): Promise<T> {
-	if (!signal || signal.aborted) return promise;
-	return new Promise<T>((resolve, reject) => {
-		let settled = false;
-		const cleanup = () => signal.removeEventListener("abort", onAbort);
-		const onAbort = () => {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			reject(abortError(signal));
-		};
-		signal.addEventListener("abort", onAbort, { once: true });
-		promise.then(
-			(value) => {
-				if (settled) {
-					onLateResolve?.(value);
-					return;
-				}
-				settled = true;
-				cleanup();
-				resolve(value);
-			},
-			(error) => {
-				if (settled) return;
-				settled = true;
-				cleanup();
-				reject(error);
-			},
-		);
-	});
-}
-
 export function usageFromResponse(model: Model<any>, value: unknown): Usage | undefined {
 	if (!isJsonObject(value)) return undefined;
-	const inputTokens = typeof value.input_tokens === "number" ? value.input_tokens : 0;
-	const outputTokens = typeof value.output_tokens === "number" ? value.output_tokens : 0;
-	const details = isJsonObject(value.input_tokens_details) ? value.input_tokens_details : undefined;
-	const cacheRead = typeof details?.cached_tokens === "number" ? details.cached_tokens : 0;
-	const cacheWrite = typeof details?.cache_write_tokens === "number" ? details.cache_write_tokens : 0;
-	const usage: Usage = {
-		input: Math.max(0, inputTokens - cacheRead - cacheWrite),
-		output: outputTokens,
-		cacheRead,
-		cacheWrite,
-		totalTokens: typeof value.total_tokens === "number" ? value.total_tokens : inputTokens + outputTokens,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	};
+	const n = (v: unknown) => (typeof v === "number" ? v : 0);
+	const [inTok, outTok] = [n(value.input_tokens), n(value.output_tokens)];
+	const det = isJsonObject(value.input_tokens_details) ? value.input_tokens_details : undefined;
+	const [cacheRead, cacheWrite] = [n(det?.cached_tokens), n(det?.cache_write_tokens)];
+	const totalTokens = typeof value.total_tokens === "number" ? value.total_tokens : inTok + outTok;
+	const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+	const usage: Usage = { input: Math.max(0, inTok - cacheRead - cacheWrite), output: outTok, cacheRead, cacheWrite, totalTokens, cost };
 	calculateCost(model, usage);
-	// Preserve optional pricing provenance supplied by the provider's catalog.
 	const pricing = (model.cost as { magpiePricing?: unknown }).magpiePricing;
 	return pricing === "estimate" || pricing === "unavailable" ? markMagpieUsage(usage, pricing) : usage;
 }
-
-async function readBoundedErrorPrefix(
-	response: Response,
-	maxBytes: number,
-	signal?: AbortSignal,
-): Promise<string> {
-	const bytes = await readBoundedBytes(response, {
-		maxBytes,
-		signal,
-		overflow: "truncate",
-		makeAbortError: abortError,
-		awaitCancel: true,
-	});
+async function readBoundedUtf8(res: Response, maxBytes: number, overflow: "truncate" | "reject", signal?: AbortSignal): Promise<string> {
+	const onTooLarge = overflow === "reject" ? responseTooLargeError : undefined;
+	const bytes = await readBoundedBytes(res, { maxBytes, signal, overflow, onTooLarge, makeAbortError: abortError, awaitCancel: true });
 	return new TextDecoder().decode(bytes);
 }
-
-async function readBoundedText(
-	response: Response,
-	maxBytes: number,
-	signal?: AbortSignal,
-): Promise<string> {
-	const bytes = await readBoundedBytes(response, {
-		maxBytes,
-		signal,
-		overflow: "reject",
-		onTooLarge: responseTooLargeError,
-		makeAbortError: abortError,
-		awaitCancel: true,
-	});
-	return new TextDecoder().decode(bytes);
+function parseSseFrame(eventName: string, payload: string): CompactResponse | undefined {
+	if (!payload) return undefined;
+	if (payload === "[DONE]") throw new Error("Native Responses stream ended without response.completed.");
+	const msg = parseJson(payload, "Native Responses returned an invalid JSON stream event.");
+	if (!isJsonObject(msg)) throw new Error("Native Responses returned a non-object stream event.");
+	if (eventName && msg.type !== undefined && eventName !== msg.type)
+		throw new Error("Native Responses returned conflicting stream event types.");
+	const type = msg.type ?? eventName;
+	if (typeof type === "string" && STREAM_ERROR_TYPES.has(type)) {
+		const authUnavailable = isAuthUnavailableStreamEvent(msg);
+		const code: RemoteCompactionErrorCode = authUnavailable ? "auth_unavailable" : "upstream_stream_error";
+		throw remoteErr(code, !authUnavailable, `Native Responses compaction stream failed (${type}): ${code}`);
+	}
+	return type === "response.completed" ? parseCompactResponse(msg.response) : undefined;
 }
-
 async function readCompactResponse(response: Response, signal?: AbortSignal): Promise<CompactResponse> {
 	if (response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "text/event-stream") {
-		const text = await readBoundedText(response, MAX_COMPACT_RESPONSE_BYTES, signal);
-		let value: unknown;
-		try {
-			value = JSON.parse(text);
-		} catch {
-			throw new Error("Native Responses returned invalid JSON.");
-		}
-		return parseCompactResponse(value);
+		const text = await readBoundedUtf8(response, MAX_COMPACT_RESPONSE_BYTES, "reject", signal);
+		return parseCompactResponse(parseJson(text, "Native Responses returned invalid JSON."));
 	}
-	if (signal?.aborted) {
-		await response.body?.cancel(signal.reason).catch(() => {});
-		throw abortError(signal);
-	}
-	if (exceedsContentLength(response, MAX_COMPACT_RESPONSE_BYTES)) {
-		await response.body?.cancel().catch(() => {});
-		throw responseTooLargeError();
-	}
-	if (!response.body) throw new Error("Native Responses returned an empty event stream.");
-	const reader = response.body.getReader();
 	const decoder = new TextDecoder();
-	let totalBytes = 0;
-	let buffer = "";
-	let event = "";
+	let [buffer, event] = ["", ""];
 	let data: string[] = [];
-	const onAbort = () => { void reader.cancel(signal?.reason).catch(() => {}); };
-	signal?.addEventListener("abort", onAbort, { once: true });
-	try {
-		while (true) {
-			if (signal?.aborted) throw abortError(signal);
-			const { value, done } = await waitForAbort(reader.read(), signal);
-			if (signal?.aborted) throw abortError(signal);
-			if (value && value.byteLength > 0) {
-				totalBytes += value.byteLength;
-				if (totalBytes > MAX_COMPACT_RESPONSE_BYTES) {
-					throw responseTooLargeError();
-				}
-			}
+	const onMissingBody = () => new Error("Native Responses returned an empty event stream.");
+	const baseOpts = { maxBytes: MAX_COMPACT_RESPONSE_BYTES, signal, awaitCancel: true, onTooLarge: responseTooLargeError };
+	const completed = await streamBoundedResponse<CompactResponse>(
+		response,
+		{ ...baseOpts, onMissingBody, makeAbortError: abortError },
+		(value, done) => {
 			buffer += decoder.decode(value, { stream: !done });
-			let newline: number;
-			while ((newline = buffer.search(/[\r\n]/)) !== -1) {
-				// A CR at a chunk boundary may be the first half of CRLF.
-				if (!done && buffer[newline] === "\r" && newline === buffer.length - 1) break;
-				const line = buffer.slice(0, newline);
-				buffer = buffer.slice(newline + (buffer.slice(newline, newline + 2) === "\r\n" ? 2 : 1));
+			let nl: number;
+			while ((nl = buffer.search(/[\r\n]/)) !== -1) {
+				if (!done && buffer[nl] === "\r" && nl === buffer.length - 1) break;
+				const line = buffer.slice(0, nl);
+				buffer = buffer.slice(nl + (buffer.slice(nl, nl + 2) === "\r\n" ? 2 : 1));
 				if (line === "") {
-					const eventName = event;
-					const payload = data.join("\n");
-					event = "";
-					data = [];
-					if (!payload) continue;
-					if (payload === "[DONE]") throw new Error("Native Responses stream ended without response.completed.");
-					let message: unknown;
-					try {
-						message = JSON.parse(payload);
-					} catch {
-						throw new Error("Native Responses returned an invalid JSON stream event.");
-					}
-					if (!isJsonObject(message)) throw new Error("Native Responses returned a non-object stream event.");
-					if (eventName && message.type !== undefined && eventName !== message.type) {
-						throw new Error("Native Responses returned conflicting stream event types.");
-					}
-					const type = message.type ?? eventName;
-					if (type === "error" || type === "response.failed" || type === "response.incomplete" || type === "response.error") {
-						const authUnavailable = isAuthUnavailableStreamEvent(message);
-						const code: RemoteCompactionErrorCode = authUnavailable ? "auth_unavailable" : "upstream_stream_error";
-						throw new RemoteCompactionError({
-							code,
-							retryable: !authUnavailable,
-							message: `Native Responses compaction stream failed (${type}): ${code}`,
-						});
-					}
-					if (type === "response.completed") return parseCompactResponse(message.response);
+					const parsed = parseSseFrame(event, data.join("\n"));
+					[event, data] = ["", []];
+					if (parsed) return { stop: true, value: parsed };
 					continue;
 				}
 				const colon = line.indexOf(":");
@@ -840,110 +478,50 @@ async function readCompactResponse(response: Response, signal?: AbortSignal): Pr
 				if (field === "data") data.push(content);
 				else if (field === "event") event = content;
 			}
-			if (done) throw new Error("Native Responses stream ended without response.completed.");
-		}
-	} finally {
-		signal?.removeEventListener("abort", onAbort);
-		await reader.cancel().catch(() => {});
-		reader.releaseLock();
-	}
+			return undefined;
+		},
+	);
+	if (!completed) throw new Error("Native Responses stream ended without response.completed.");
+	return completed;
 }
-
-export async function callRemoteCompaction(params: {
-	url: string;
-	headers: Headers;
-	body: JsonObject;
-	model: Model<any>;
-	signal?: AbortSignal;
-	fetchImpl?: typeof fetch;
-	timeoutMs?: number;
-}): Promise<RemoteCompactionResult> {
-	const fetchImpl = params.fetchImpl ?? fetch;
-	const timeoutMs = params.timeoutMs ?? DEFAULT_REMOTE_COMPACTION_TIMEOUT_MS;
-	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-		throw new RangeError(`Invalid remote compaction timeoutMs: ${String(timeoutMs)}`);
-	}
-	let lastError: unknown;
-	for (let attempt = 0; attempt <= MAX_REMOTE_RETRIES; attempt++) {
+export async function callRemoteCompaction(params: RemoteCompactionParams): Promise<RemoteCompactionResult> {
+	const { url, headers, body, model, signal, fetchImpl = fetch, timeoutMs = DEFAULT_REMOTE_COMPACTION_TIMEOUT_MS } = params;
+	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new RangeError(`Invalid remote compaction timeoutMs: ${String(timeoutMs)}`);
+	for (let attempt = 0; ; attempt++) {
+		let retryAfterMs: number | undefined;
 		try {
-			let retryAfterMs: number | undefined;
-			let retryError: Error | undefined;
-			const timeoutController = new AbortController();
-			const attemptSignal = params.signal
-				? AbortSignal.any([params.signal, timeoutController.signal])
-				: timeoutController.signal;
-			const timer = attemptSignal.aborted
-				? undefined
-				: setTimeout(() => {
-					timeoutController.abort(new Error(`Native Responses compaction timed out after ${timeoutMs}ms.`));
-				}, timeoutMs);
+			const timeout = new AbortController();
+			const attemptSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+			const onTimeout = () => timeout.abort(new Error(`Native Responses compaction timed out after ${timeoutMs}ms.`));
+			const timer = attemptSignal.aborted ? undefined : setTimeout(onTimeout, timeoutMs);
 			try {
-				const response = await waitForAbort(
-					fetchImpl(params.url, {
-						method: "POST",
-						redirect: "error",
-						headers: params.headers,
-						body: JSON.stringify(params.body),
-						signal: attemptSignal,
-					}),
-					attemptSignal,
-					(lateResponse) => {
-						void lateResponse.body?.cancel().catch(() => {});
-					},
-				);
+				const init: RequestInit = { method: "POST", redirect: "error", headers, body: JSON.stringify(body), signal: attemptSignal };
+				const response = await waitForAbort(fetchImpl(url, init), attemptSignal, (late) => void late.body?.cancel().catch(() => {}));
 				if (!response.ok) {
-					const errorPrefix = await readBoundedErrorPrefix(
-						response,
-						MAX_ERROR_PREFIX_BYTES,
-						attemptSignal,
-					).catch((error) => {
-						if (attemptSignal.aborted) throw error;
+					const prefix = await readBoundedUtf8(response, MAX_ERROR_PREFIX_BYTES, "truncate", attemptSignal).catch((e) => {
+						if (attemptSignal.aborted) throw e;
 						return "";
 					});
 					const status = Number.isInteger(response.status) ? response.status : undefined;
-					const authUnavailable = isAuthUnavailableMessage(errorPrefix);
-					const code: RemoteCompactionErrorCode = authUnavailable
-						? "auth_unavailable"
-						: httpStatusErrorCode(status);
-					const retryable = status !== undefined && isRetryableStatus(status) && !authUnavailable;
-					const error = new RemoteCompactionError({
-						code,
-						status,
-						retryable,
-						message: `Native Responses compaction failed (${status ?? "unknown"}): ${code}`,
-					});
-					// auth_unavailable is a routing/auth-selection miss. Repeating the same bound request will not recover.
-					if (!retryable) {
-						throw error;
-					}
-					retryError = error;
-					if (attempt === MAX_REMOTE_RETRIES) throw retryError;
-					retryAfterMs = parseRetryDelay(response);
-				} else {
-					const parsed = await readCompactResponse(response, attemptSignal);
-					attemptSignal.throwIfAborted();
-					const input = Array.isArray(params.body.input)
-						? (params.body.input as unknown[]).filter(isResponseItem).filter((item) => item.type !== "compaction_trigger")
-						: [];
-					return {
-						replacementHistory: buildRemoteCompactionV2ReplacementHistory(input, parsed.output),
-						usage: usageFromResponse(params.model, parsed.usage),
-					};
+					const authUnavailable = isAuthUnavailable(prefix);
+					const code: RemoteCompactionErrorCode = authUnavailable ? "auth_unavailable" : httpStatusErrorCode(status);
+					const retryable = Boolean(status && (status === 408 || status === 409 || status === 429 || status >= 500) && !authUnavailable);
+					if (retryable) retryAfterMs = parseRetryDelay(response);
+					throw remoteErr(code, retryable, `Native Responses compaction failed (${status ?? "unknown"}): ${code}`, status);
 				}
+				const parsed = await readCompactResponse(response, attemptSignal);
+				attemptSignal.throwIfAborted();
+				const input = Array.isArray(body.input)
+					? (body.input as unknown[]).filter((i): i is ResponseItem => isResponseItem(i) && i.type !== "compaction_trigger")
+					: [];
+				const replacementHistory = buildRemoteCompactionV2ReplacementHistory(input, parsed.output);
+				return { replacementHistory, usage: usageFromResponse(model, parsed.usage) };
 			} finally {
 				if (timer !== undefined) clearTimeout(timer);
 			}
-			if (retryError) {
-				lastError = retryError;
-				await delay(retryAfterMs ?? Math.min(1000 * 2 ** attempt, MAX_RETRY_DELAY_MS), params.signal);
-				continue;
-			}
 		} catch (error) {
-			if (params.signal?.aborted || (error instanceof RemoteCompactionError && !error.retryable)) throw error;
-			lastError = error;
-			if (attempt === MAX_REMOTE_RETRIES) throw error;
-			await delay(Math.min(1000 * 2 ** attempt, MAX_RETRY_DELAY_MS), params.signal);
+			if (signal?.aborted || (error instanceof RemoteCompactionError && !error.retryable) || attempt === MAX_REMOTE_RETRIES) throw error;
+			await delay(retryAfterMs ?? Math.min(1000 * 2 ** attempt, MAX_RETRY_DELAY_MS), signal);
 		}
 	}
-	throw lastError instanceof Error ? lastError : new Error("Native Responses compaction failed.");
 }

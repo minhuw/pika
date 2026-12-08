@@ -1,1060 +1,459 @@
-import { describe, expect, it, vi } from "vitest";
 import type { Model } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
-import {
-	isEligibleModel,
-	type MagpieCompactionConfig,
-} from "../lifecycle.ts";
-import {
-	buildCompactHeaders,
-	buildCompactRequestBody,
-	buildRemoteCompactionV2ReplacementHistory,
-	callRemoteCompaction,
-	DEFAULT_REMOTE_COMPACTION_TIMEOUT_MS,
-	effectiveInputForBranch,
-	findNativeCheckpoint,
-	MAX_COMPACT_RESPONSE_BYTES,
-	MAX_ERROR_PREFIX_BYTES,
-	MAX_RETRY_DELAY_MS,
-	modelKey,
-	NATIVE_COMPACTION_KIND,
-	NATIVE_COMPACTION_VERSION,
-	parseCompactResponse,
-	RemoteCompactionError,
-	resolveCompactUrl,
-	shouldFallbackToBuiltinCompaction,
-} from "../native-compaction.ts";
+import { type ExtensionContext, SessionManager } from "@earendil-works/pi-coding-agent";
+import { afterEach, expect, it, vi } from "vitest";
+import * as fx from "../../tests/helpers/fixtures.ts";
+import { isEligibleModel, type MagpieCompactionConfig, registerNativeCompaction } from "../lifecycle.ts";
+import * as nc from "../native-compaction.ts";
 
-const model = {
-	id: "codex/gpt-6-luna",
-	name: "GPT-6 Luna",
-	api: "openai-responses",
-	provider: "magpie",
-	baseUrl: "http://127.0.0.1:3425/v1",
-	reasoning: true,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 372000,
-	maxTokens: 16384,
-} as Model<any>;
-
-const config: MagpieCompactionConfig = {
-	enabled: true,
-	models: [model.id],
-	fallbackToBuiltin: true,
+const model = fx.magpieModel();
+const cfg: MagpieCompactionConfig = { enabled: true, models: [model.id], fallbackToBuiltin: true };
+const uIn = (text: string) => ({ role: "user", content: [{ type: "input_text", text }] });
+const op = (encrypted_content = "opaque") => ({ type: "compaction", encrypted_content });
+const frame = (v: unknown) => `data: ${JSON.stringify(v)}\n\n`;
+const [sseHdr, jsonHdr] = [{ "content-type": "text/event-stream" }, { "content-type": "application/json" }];
+const detailsOf = (m: Model<any>, h: unknown[], version = nc.NATIVE_COMPACTION_VERSION, endpoint = "responses") => {
+	return { kind: nc.NATIVE_COMPACTION_KIND, version, endpoint, modelKey: nc.modelKey(m), replacementHistory: h };
 };
+const headers0 = nc.buildCompactHeaders({ apiKey: "synthetic-gateway-key", sessionId: "session" });
+const baseReq = { url: "https://gateway.example/v1/responses", headers: headers0, body: nc.buildCompactRequestBody(model, []), model };
+const compact = (o: Partial<Parameters<typeof nc.callRemoteCompaction>[0]>) => nc.callRemoteCompaction({ ...baseReq, ...o });
+const mkFetch = (fn: typeof fetch) => vi.fn<typeof fetch>(fn);
+const tick = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+const sseRes = (text: string, leaveOpen = false) => {
+	const cancel = vi.fn();
+	const start = (c: ReadableStreamDefaultController<Uint8Array>) => {
+		for (const b of new TextEncoder().encode(text)) c.enqueue(Uint8Array.of(b));
+		if (!leaveOpen) c.close();
+	};
+	const body = new ReadableStream<Uint8Array>({ start, cancel });
+	return { response: new Response(body, { headers: { "content-type": "text/event-stream; charset=utf-8" } }), body, cancel };
+};
+const expectClosed = (s: { body: ReadableStream; cancel: ReturnType<typeof vi.fn> }, f?: ReturnType<typeof vi.fn>) => (
+	f && expect(f).toHaveBeenCalledOnce(), expect([s.cancel.mock.calls.length, s.body.locked]).toEqual([1, false])
+);
 
-describe("compact endpoint transport", () => {
-	it("derives the Magpie /v1/responses endpoint from an origin or /v1 base URL", () => {
-		expect(resolveCompactUrl("https://gateway.example")).toBe("https://gateway.example/v1/responses");
-		expect(resolveCompactUrl("https://gateway.example/")).toBe("https://gateway.example/v1/responses");
-		expect(resolveCompactUrl("https://gateway.example/v1")).toBe("https://gateway.example/v1/responses");
-		expect(resolveCompactUrl("https://gateway.example/v1/")).toBe("https://gateway.example/v1/responses");
-		expect(resolveCompactUrl("http://127.0.0.1:3425/v1")).toBe("http://127.0.0.1:3425/v1/responses");
-	});
-
-	it.each([
-		"https://gateway.example/v1/responses/compact",
-		"https://gateway.example/responses/compact/",
-	])("rejects legacy compact endpoint %s", (legacyUrl) => {
-		expect(() => resolveCompactUrl(legacyUrl)).toThrow(/legacy \/responses\/compact endpoint is unsafe/);
-	});
-
-	it.each([
+it("derives /v1/responses, rejects legacy/invalid URLs, builds headers, and normalizes request items", () => {
+	for (const u of ["https://gateway.example", "https://gateway.example/", "https://gateway.example/v1", "https://gateway.example/v1/"])
+		expect(nc.resolveCompactUrl(u)).toBe("https://gateway.example/v1/responses");
+	expect(nc.resolveCompactUrl("http://127.0.0.1:3425/v1")).toBe("http://127.0.0.1:3425/v1/responses");
+	for (const u of ["https://gateway.example/v1/responses/compact", "https://gateway.example/responses/compact/"])
+		expect(() => nc.resolveCompactUrl(u)).toThrow(/legacy \/responses\/compact endpoint is unsafe/);
+	const badU = [
 		undefined,
-		"",
-		"   ",
-		"not-a-url",
-		"ftp://gateway.example/v1",
-		"https://user:pass@gateway.example/v1",
-		"https://gateway.example/v1?x=1",
-		"https://gateway.example/v1#frag",
-		"http://127.0.0.1:3425/?",
-		"http://127.0.0.1:3425/#",
-		"https://gateway.example/v1?",
-		"https://gateway.example/v1#",
-		"https://gateway.example/v1/responses",
-		"https://gateway.example/v2",
-	])("fails closed on invalid base URL %j", (invalidUrl) => {
-		expect(() => resolveCompactUrl(invalidUrl)).toThrow();
-	});
-
-	it("uses a plain gateway bearer key without a ChatGPT account header", () => {
-		const headers = buildCompactHeaders({
-			apiKey: "plain-gateway-key",
-			headers: { "chatgpt-account-id": "must-be-removed", "x-extra": "kept" },
-			sessionId: "session-1",
-		});
-		expect(headers.get("authorization")).toBe("Bearer plain-gateway-key");
-		expect(headers.get("chatgpt-account-id")).toBeNull();
-		expect(headers.get("x-extra")).toBe("kept");
-		expect(headers.get("accept")).toBe("text/event-stream, application/json");
-		expect(headers.get("x-codex-beta-features")).toBe("remote_compaction_v2");
-	});
-
-	it("appends the documented compaction_trigger to canonical input", () => {
-		const input = [{ role: "user", content: [{ type: "input_text", text: "hello" }] }];
-		expect(buildCompactRequestBody(model, input)).toEqual({
-			model: model.id,
-			stream: true,
-			instructions: "",
-			input: [...input, { type: "compaction_trigger" }],
-		});
-	});
-
-	it("removes output-only status from replayed messages and reasoning", () => {
-		const input = [
-			{ type: "reasoning", id: "rs_1", status: "completed", summary: [], encrypted_content: "opaque" },
-			{
-				type: "message",
-				role: "assistant",
-				id: "msg_1",
-				status: "completed",
-				content: [{ type: "output_text", text: "hello", annotations: [] }],
-			},
-			{
-				type: "tool_search_output",
-				call_id: "search_1",
-				execution: "client",
-				status: "completed",
-				tools: [],
-			},
-		];
-
-		expect(buildCompactRequestBody(model, input)).toEqual({
-			model: model.id,
-			stream: true,
-			instructions: "",
-			input: [
-				{ type: "reasoning", id: "rs_1", summary: [], encrypted_content: "opaque" },
-				{
-					type: "message",
-					role: "assistant",
-					id: "msg_1",
-					content: [{ type: "output_text", text: "hello", annotations: [] }],
-				},
-				{
-					type: "tool_search_output",
-					call_id: "search_1",
-					execution: "client",
-					status: "completed",
-					tools: [],
-				},
-				{ type: "compaction_trigger" },
-			],
-		});
-		expect(input[0]).toHaveProperty("status", "completed");
-	});
+		..."|   |not-a-url|ftp://gateway.example/v1|https://user:pass@gateway.example/v1|http://127.0.0.1:3425/?|http://127.0.0.1:3425/#".split(
+			"|",
+		),
+	];
+	for (const u of [...badU, ..."v1?x=1|v1#frag|v1?|v1#|v1/responses|v2".split("|").map((s) => `https://gateway.example/${s}`)])
+		expect(() => nc.resolveCompactUrl(u)).toThrow();
+	const hdrIn = { "chatgpt-account-id": "drop", "x-extra": "kept" };
+	const h = nc.buildCompactHeaders({ apiKey: "plain-gateway-key", headers: hdrIn, sessionId: "s1" });
+	const got = ["authorization", "chatgpt-account-id", "x-extra", "accept", "x-codex-beta-features"].map((k) => h.get(k));
+	expect(got).toEqual(["Bearer plain-gateway-key", null, "kept", "text/event-stream, application/json", "remote_compaction_v2"]);
+	const [u, trig] = [[uIn("hello")], { type: "compaction_trigger" }];
+	expect(nc.buildCompactRequestBody(model, u)).toEqual({ model: model.id, stream: true, instructions: "", input: [...u, trig] });
+	const msg = { type: "message", role: "assistant", id: "msg_1", content: [{ type: "output_text", text: "hello", annotations: [] }] };
+	const search = { type: "tool_search_output", call_id: "search_1", execution: "client", status: "completed", tools: [] };
+	const rs = { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "opaque" };
+	const inp = [{ ...rs, status: "completed" }, { ...msg, status: "completed" }, search];
+	expect(nc.buildCompactRequestBody(model, inp).input).toEqual([rs, msg, search, trig]);
+	expect(inp[0]).toHaveProperty("status", "completed");
 });
 
-describe.each(["compaction", "custom"] as const)("%s checkpoint context edits", (checkpointType) => {
-	function sessionWithCheckpoint() {
-		const session = SessionManager.inMemory();
-		const beforeId = session.appendMessage({ role: "user", content: "pre-checkpoint history", timestamp: 0 });
-		const replacementHistory = [
-			{ role: "user", content: [{ type: "input_text", text: "retained canonical input" }] },
-			{ type: "compaction", encrypted_content: "opaque" },
-		];
-		const details = {
-			kind: NATIVE_COMPACTION_KIND,
-			version: NATIVE_COMPACTION_VERSION,
-			endpoint: "responses",
-			modelKey: modelKey(model),
-			replacementHistory,
+it.each(["compaction", "custom"] as const)(
+	"preserves %s checkpoints with tails, omissions, edits, errors, and length recovery",
+	(cpType) => {
+		const mk = () => {
+			const session = SessionManager.inMemory();
+			const addU = (content: string, timestamp = 1) => session.appendMessage({ role: "user", content, timestamp });
+			const beforeId = addU("pre-checkpoint history", 0);
+			const history = [uIn("retained canonical input"), op()];
+			const d = detailsOf(model, history);
+			cpType === "compaction"
+				? session.appendCompaction("native marker", beforeId, 100, d)
+				: session.appendCustomEntry(nc.NATIVE_COMPACTION_KIND, d);
+			const check = (expected: unknown[], excludeLastAssistantError?: boolean) => {
+				const branch = session.getBranch();
+				const orig = structuredClone(branch);
+				expect(nc.effectiveInputForBranch({ branch, model, tools: [], excludeLastAssistantError })).toEqual(expected);
+				expect(branch).toEqual(orig);
+			};
+			return { session, addU, beforeId, history, check };
 		};
-		if (checkpointType === "compaction") {
-			// A full-branch projection would incorrectly restore this retained raw entry.
-			session.appendCompaction("native marker", beforeId, 100, details);
-		} else {
-			session.appendCustomEntry(NATIVE_COMPACTION_KIND, details);
+		const s1 = mk();
+		s1.check(s1.history), s1.addU("tail"), s1.check([...s1.history, uIn("tail")]);
+		const s2 = mk();
+		s2.session.appendContextEdit(s2.addU("omit me"), null), s2.check(s2.history);
+		const s3 = mk();
+		const tid = s3.addU("original tail");
+		for (const edit of [{ content: "first replacement" }, null, { content: "latest replacement" }]) s3.session.appendContextEdit(tid, edit);
+		s3.session.appendContextEdit(s3.beforeId, { content: "must not reappear" });
+		s3.check([...s3.history, uIn("latest replacement")]);
+		for (const following of ["metadata", "context edit"] as const) {
+			const s = mk();
+			const id = s.addU("important tail");
+			s.session.appendMessage(fauxAssistantMessage("failed response", { stopReason: "error" }));
+			following === "metadata" ? s.session.appendCustomEntry("metadata", {}) : s.session.appendContextEdit(id, { content: "edited tail" });
+			s.check([...s.history, uIn(following === "metadata" ? "important tail" : "edited tail")], true);
 		}
-		return { session, beforeId, replacementHistory };
+		for (const excludeErr of [false, true]) {
+			const s = mk();
+			s.addU("retry this request");
+			const call = { type: "toolCall" as const, id: "truncated-call", name: "read", arguments: { path: "abandoned.txt" } };
+			const aId = s.session.appendMessage(fauxAssistantMessage(call, { stopReason: "length" }));
+			const content = [{ type: "text" as const, text: "abandoned" }];
+			const toolRes = { role: "toolResult" as const, toolCallId: "truncated-call", toolName: "read", content, isError: true, timestamp: 2 };
+			s.session.appendContextEdit(aId, null), s.session.appendContextEdit(s.session.appendMessage(toolRes), null);
+			s.check([...s.history, uIn("retry this request")], excludeErr);
+		}
+	},
+);
+
+it("enforces eligibility, replays checkpoints, validates v2 budgets/legacy v1, and parses JSON/SSE responses", async () => {
+	const foreign = fx.magpieModel({ provider: "other", id: "gpt-6-luna" });
+	const [sealed, sealedUp] = [op("sealed-✓"), op("upstream-sealed-checkpoint")];
+	const doneRes = { status: "completed", output: [sealed], usage: { input_tokens: 10, output_tokens: 5 } };
+	const doneEvt = { type: "response.completed", response: doneRes };
+	expect([isEligibleModel(model, cfg), isEligibleModel(model, { ...cfg, enabled: false })]).toEqual([true, false]);
+	for (const m of [{ ...model, api: "openai-completions" as const }, { ...model, id: "group/fast" }, foreign])
+		expect(isEligibleModel(m, cfg)).toBe(false);
+	const [input, trig] = [[uIn("remember this")], { type: "compaction_trigger" }];
+	const url0 = nc.resolveCompactUrl(model.baseUrl);
+	const hdr0 = nc.buildCompactHeaders({ apiKey: "magpie-pi", sessionId: "test-session" });
+	const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+		const reqMeta = [url, init?.redirect, new Headers(init?.headers).get("authorization")];
+		expect(reqMeta).toEqual(["http://127.0.0.1:3425/v1/responses", "error", "Bearer magpie-pi"]);
+		expect(JSON.parse(String(init?.body))).toEqual({ model: model.id, stream: true, instructions: "", input: [...input, trig] });
+		return Response.json({ output: [sealedUp] });
+	}) as typeof fetch;
+	const body0 = nc.buildCompactRequestBody(model, input);
+	const remote = await nc.callRemoteCompaction({ url: url0, headers: hdr0, body: body0, model, fetchImpl });
+	expect(remote.replacementHistory).toEqual([...input, sealedUp]);
+	const sess = SessionManager.inMemory();
+	const fid = sess.appendMessage({ role: "user", content: "remember this", timestamp: 0 });
+	sess.appendCompaction("native marker", fid, 100, detailsOf(model, remote.replacementHistory));
+	sess.appendMessage({ role: "user", content: "continue", timestamp: 1 });
+	expect(nc.effectiveInputForBranch({ branch: sess.getBranch(), model, tools: [] })).toEqual([...input, sealedUp, uIn("continue")]);
+	expect(() => nc.effectiveInputForBranch({ branch: sess.getBranch(), model: foreign, tools: [] })).toThrow();
+	const usage = { input_tokens: 10, output_tokens: 5, total_tokens: 15 };
+	for (const type of ["compaction", "compaction_summary"]) {
+		const val = { object: "response.compaction", output: [uIn("hello"), { id: "cmp_1", type, encrypted_content: "opaque" }], usage };
+		const p = nc.parseCompactResponse(val);
+		expect(p.output).toEqual(val.output);
+		expect(p.output).not.toBe(val.output);
 	}
-
-	it("preserves the checkpoint with no tail", () => {
-		const { session, replacementHistory } = sessionWithCheckpoint();
-		expect(effectiveInputForBranch({ branch: session.getBranch(), model, tools: [] })).toEqual(replacementHistory);
+	const badO1 = [{ type: "message", role: "user", content: "hello" }];
+	const badO2 = [{ type: "compaction_summary", encrypted_content: "one" }, op("two")];
+	for (const output of [badO1, badO2]) expect(() => nc.parseCompactResponse({ output })).toThrow("expected exactly one");
+	const aMsg = { type: "message", role: "assistant", content: [{ type: "output_text", text: "drop" }] };
+	const fc = { type: "function_call", call_id: "c1", name: "bash", arguments: "{}" };
+	const fco = { type: "function_call_output", call_id: "c1", output: "drop" };
+	const mix = [uIn("keep first"), { type: "reasoning", encrypted_content: "old" }, aMsg, fc, fco, uIn("keep last")];
+	const out = [op()];
+	expect(nc.buildRemoteCompactionV2ReplacementHistory(mix, out)).toEqual([mix[0], mix[5], out[0]]);
+	const trunc = nc.buildRemoteCompactionV2ReplacementHistory([uIn("older"), uIn("x".repeat(300_000))], out);
+	const tLen = ((trunc[0]?.content as Array<{ text: string }> | undefined)?.[0]?.text ?? "").length;
+	expect([trunc.length, tLen, trunc[1]]).toEqual([2, 256_000, out[0]]);
+	const imgs = Array.from({ length: 65 }, (_, i) => ({ type: "input_image", image_url: `data:image/png;base64,i-${i}` }));
+	const imgRes = nc.buildRemoteCompactionV2ReplacementHistory([{ role: "user", content: imgs }], out);
+	expect([(imgRes[0]?.content as unknown[] | undefined)?.length, imgRes[1]]).toEqual([62, out[0]]);
+	expect(nc.shouldFallbackToBuiltinCompaction({ checkpoint: { status: "none" }, fallbackToBuiltin: true })).toBe(true);
+	expect(nc.shouldFallbackToBuiltinCompaction({ checkpoint: { status: "none" }, fallbackToBuiltin: false })).toBe(false);
+	const v1 = { ...detailsOf(model, out, 1, "responses/compact"), modelKey: "cliproxyapi:cliproxyapi-codex-responses:gpt-6-luna" };
+	const cpA = { type: "compaction", id: "cmp_1", parentId: null, timestamp: new Date().toISOString(), summary: "m" };
+	const cp = nc.findNativeCheckpoint([
+		{ ...cpA, firstKeptEntryId: "m1", tokensBefore: 100, details: v1 } as Parameters<typeof nc.findNativeCheckpoint>[0][number],
+	]);
+	expect([cp.status, nc.shouldFallbackToBuiltinCompaction({ checkpoint: cp, fallbackToBuiltin: true })]).toEqual(["valid", false]);
+	const [keep, keepBody] = [[uIn("keep me")], nc.buildCompactRequestBody(model, [uIn("keep me")])];
+	const keepRes = await compact({ body: keepBody, fetchImpl: async () => Response.json({ output: out, usage }) });
+	expect(keepRes.replacementHistory).toEqual([keep[0], out[0]]);
+	const errObj = { error: { message: "auth_unavailable: no auth available", type: "server_error", code: "internal_server_error" } };
+	const fAuth = mkFetch(async () => new Response(JSON.stringify(errObj), { status: 503 }));
+	await expect(compact({ fetchImpl: fAuth })).rejects.toThrow(/auth_unavailable/);
+	expect(fAuth).toHaveBeenCalledOnce();
+	const fGate = mkFetch(async (_u, init) => {
+		if (JSON.parse(String(init?.body)).stream !== true) return new Response("stream only", { status: 400 });
+		expect(new Headers(init?.headers).get("accept")).toContain("text/event-stream");
+		return sseRes(frame({ type: "response.output_item.done", item: sealed }) + frame(doneEvt)).response;
 	});
-
-	it("appends an unchanged tail despite its missing checkpoint parent in the projection", () => {
-		const { session, replacementHistory } = sessionWithCheckpoint();
-		session.appendMessage({ role: "user", content: "tail", timestamp: 1 });
-		expect(effectiveInputForBranch({ branch: session.getBranch(), model, tools: [] })).toEqual([
-			...replacementHistory,
-			{ role: "user", content: [{ type: "input_text", text: "tail" }] },
-		]);
-	});
-
-	it.each(["metadata", "context edit"])("preserves tail connectivity when an excluded error precedes %s", (following) => {
-		const { session, replacementHistory } = sessionWithCheckpoint();
-		const targetId = session.appendMessage({ role: "user", content: "important tail", timestamp: 1 });
-		session.appendMessage(fauxAssistantMessage("failed response", { stopReason: "error" }));
-		if (following === "metadata") session.appendCustomEntry("metadata", {});
-		else session.appendContextEdit(targetId, { content: "edited tail" });
-		const branch = session.getBranch();
-		const original = structuredClone(branch);
-		expect(effectiveInputForBranch({ branch, model, tools: [], excludeLastAssistantError: true })).toEqual([
-			...replacementHistory,
-			{ role: "user", content: [{ type: "input_text", text: following === "metadata" ? "important tail" : "edited tail" }] },
-		]);
-		expect(branch).toEqual(original);
-	});
-
-	it("omits an edited tail message without changing the checkpoint or raw history", () => {
-		const { session, replacementHistory } = sessionWithCheckpoint();
-		const targetId = session.appendMessage({ role: "user", content: "omit me", timestamp: 1 });
-		session.appendContextEdit(targetId, null);
-		const branch = session.getBranch();
-		const original = structuredClone(branch);
-		expect(effectiveInputForBranch({ branch, model, tools: [] })).toEqual(replacementHistory);
-		expect(branch).toEqual(original);
-	});
-
-	it.each([false, true])("does not replay an omitted length-recovery tool call or result (exclude error: %s)", (excludeLastAssistantError) => {
-		const { session, replacementHistory } = sessionWithCheckpoint();
-		session.appendMessage({ role: "user", content: "retry this request", timestamp: 1 });
-		const assistantId = session.appendMessage(fauxAssistantMessage({
-			type: "toolCall", id: "truncated-call", name: "read", arguments: { path: "abandoned.txt" },
-		}, { stopReason: "length" }));
-		const resultId = session.appendMessage({
-			role: "toolResult", toolCallId: "truncated-call", toolName: "read",
-			content: [{ type: "text", text: "abandoned result" }], isError: true, timestamp: 2,
-		});
-		// Pi 1.4 recovery omits both sides of the abandoned attempt from model context.
-		session.appendContextEdit(assistantId, null);
-		session.appendContextEdit(resultId, null);
-		const branch = session.getBranch();
-		const original = structuredClone(branch);
-		expect(effectiveInputForBranch({ branch, model, tools: [], excludeLastAssistantError })).toEqual([
-			...replacementHistory,
-			{ role: "user", content: [{ type: "input_text", text: "retry this request" }] },
-		]);
-		expect(branch).toEqual(original);
-	});
-
-	it("uses the latest tail replacement without resurrecting edited pre-checkpoint entries", () => {
-		const { session, beforeId, replacementHistory } = sessionWithCheckpoint();
-		const targetId = session.appendMessage({ role: "user", content: "original tail", timestamp: 1 });
-		session.appendContextEdit(targetId, { content: "first replacement" });
-		session.appendContextEdit(targetId, null);
-		session.appendContextEdit(targetId, { content: "latest replacement" });
-		session.appendContextEdit(beforeId, { content: "must not reappear" });
-		expect(effectiveInputForBranch({ branch: session.getBranch(), model, tools: [] })).toEqual([
-			...replacementHistory,
-			{ role: "user", content: [{ type: "input_text", text: "latest replacement" }] },
-		]);
-	});
-});
-
-describe("Magpie eligibility and replay", () => {
-	const foreignModel = {
-		...model,
-		provider: "other",
-		api: "openai-responses",
-		id: "gpt-6-luna",
-	};
-
-	it("requires Magpie provider, openai-responses API, and an exact allowlisted model", () => {
-		expect(isEligibleModel(model, config)).toBe(true);
-		expect(isEligibleModel(model, { ...config, enabled: false })).toBe(false);
-		expect(isEligibleModel({ ...model, api: "openai-completions" }, config)).toBe(false);
-		expect(isEligibleModel({ ...model, id: "group/fast" }, config)).toBe(false);
-		expect(isEligibleModel(foreignModel, config)).toBe(false);
-	});
-
-	it("uses the inline JSON contract and replays its checkpoint only on the same model", async () => {
-		const input = [{ role: "user", content: [{ type: "input_text", text: "remember this" }] }];
-		const opaque = { type: "compaction", encrypted_content: "upstream-sealed-checkpoint" };
-		const remote = await callRemoteCompaction({
-			url: resolveCompactUrl(model.baseUrl),
-			headers: buildCompactHeaders({ apiKey: "magpie-pi", sessionId: "test-session" }),
-			body: buildCompactRequestBody(model, input),
-			model,
-			fetchImpl: (async (url, init) => {
-				expect(url).toBe("http://127.0.0.1:3425/v1/responses");
-				expect(init?.redirect).toBe("error");
-				expect(new Headers(init?.headers).get("authorization")).toBe("Bearer magpie-pi");
-				expect(JSON.parse(String(init?.body))).toEqual({
-					model: model.id,
-					stream: true,
-					instructions: "",
-					input: [...input, { type: "compaction_trigger" }],
-				});
-				return Response.json({ output: [opaque] });
-			}) as typeof fetch,
-		});
-		expect(remote.replacementHistory).toEqual([...input, opaque]);
-		const session = SessionManager.inMemory();
-		const firstId = session.appendMessage({ role: "user", content: "remember this", timestamp: 0 });
-		session.appendCompaction("native marker", firstId, 100, {
-			kind: NATIVE_COMPACTION_KIND,
-			version: NATIVE_COMPACTION_VERSION,
-			endpoint: "responses",
-			modelKey: modelKey(model),
-			replacementHistory: remote.replacementHistory,
-		});
-		session.appendMessage({ role: "user", content: "continue", timestamp: 1 });
-		const branch = session.getBranch();
-		expect(effectiveInputForBranch({ branch, model, tools: [] })).toEqual([
-			...input, opaque, { role: "user", content: [{ type: "input_text", text: "continue" }] },
-		]);
-		expect(() => effectiveInputForBranch({ branch, model: foreignModel, tools: [] })).toThrow();
-	});
-});
-
-describe("canonical compacted output", () => {
-	it.each(["compaction", "compaction_summary"])("accepts the %s opaque item spelling", (type) => {
-		const value = {
-			object: "response.compaction",
-			output: [
-				{ id: "msg_1", type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] },
-				{ id: "cmp_1", type, encrypted_content: "opaque" },
-			],
-			usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
-		};
-		const parsed = parseCompactResponse(value);
-		expect(parsed.output).toEqual(value.output);
-		expect(parsed.output).not.toBe(value.output);
-	});
-
-	it("reconstructs the v2 window from retained user context plus the opaque item", () => {
-		const input = [
-			{ role: "user", content: [{ type: "input_text", text: "keep the original task" }] },
-			{ type: "reasoning", encrypted_content: "old-reasoning" },
-			{ type: "message", role: "assistant", content: [{ type: "output_text", text: "drop me" }] },
-			{ type: "function_call", call_id: "call_1", name: "bash", arguments: "{}" },
-			{ type: "function_call_output", call_id: "call_1", output: "drop me too" },
-			{ role: "user", content: [{ type: "input_text", text: "keep the latest instruction" }] },
-		];
-		const output = [{ type: "compaction", encrypted_content: "opaque" }];
-		expect(buildRemoteCompactionV2ReplacementHistory(input, output)).toEqual([
-			input[0],
-			input[5],
-			output[0],
-		]);
-	});
-
-	it("truncates an oversized newest user message instead of keeping older context", () => {
-		const oversized = "x".repeat(300_000);
-		const output = [{ type: "compaction", encrypted_content: "opaque" }];
-		const replacement = buildRemoteCompactionV2ReplacementHistory(
-			[
-				{ role: "user", content: [{ type: "input_text", text: "older task" }] },
-				{ role: "user", content: [{ type: "input_text", text: oversized }] },
-			],
-			output,
-		);
-		expect(replacement).toHaveLength(2);
-		expect(replacement[0]?.role).toBe("user");
-		expect(((replacement[0]?.content as Array<{ text: string }> | undefined)?.[0]?.text ?? "").length).toBe(256_000);
-		expect(replacement[1]).toEqual(output[0]);
-	});
-
-	it("charges retained images against the v2 budget", () => {
-		const images = Array.from({ length: 65 }, (_, index) => ({
-			type: "input_image",
-			image_url: `data:image/png;base64,image-${index}`,
-		}));
-		const output = [{ type: "compaction", encrypted_content: "opaque" }];
-		const replacement = buildRemoteCompactionV2ReplacementHistory(
-			[{ role: "user", content: images }],
-			output,
-		);
-		expect(replacement).toHaveLength(2);
-		expect((replacement[0]?.content as unknown[] | undefined)?.length).toBe(62);
-		expect(replacement[1]).toEqual(output[0]);
-	});
-
-	it("falls back to built-in compaction when native compact has not started", () => {
-		expect(
-			shouldFallbackToBuiltinCompaction({
-				checkpoint: { status: "none" },
-				fallbackToBuiltin: true,
-			}),
-		).toBe(true);
-		expect(
-			shouldFallbackToBuiltinCompaction({
-				checkpoint: { status: "none" },
-				fallbackToBuiltin: false,
-			}),
-		).toBe(false);
-	});
-
-	it("keeps legacy dedicated-endpoint checkpoints readable", () => {
-		const checkpoint = findNativeCheckpoint([
-			{
-				type: "compaction",
-				id: "cmp_1",
-				parentId: null,
-				timestamp: new Date().toISOString(),
-				summary: "marker",
-				firstKeptEntryId: "message_1",
-				tokensBefore: 100,
-				details: {
-					kind: "cliproxyapi-openai-native-compaction",
-					version: 1,
-					modelKey: "cliproxyapi:cliproxyapi-codex-responses:gpt-6-luna",
-					endpoint: "responses/compact",
-					replacementHistory: [{ type: "compaction", encrypted_content: "opaque" }],
-				},
-			} as any,
-		]);
-		expect(checkpoint.status).toBe("valid");
-		expect(
-			shouldFallbackToBuiltinCompaction({
-				checkpoint,
-				fallbackToBuiltin: true,
-			}),
-		).toBe(false);
-	});
-
-	it("returns the reconstructed v2 replacement history", async () => {
-		const fetchImpl: typeof fetch = async () =>
-			new Response(
-				JSON.stringify({
-					output: [{ type: "compaction", encrypted_content: "opaque" }],
-					usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
-				}),
-				{ status: 200, headers: { "content-type": "application/json" } },
-			);
-		const input = [{ role: "user", content: [{ type: "input_text", text: "keep me" }] }];
-		const result = await callRemoteCompaction({
-			url: "https://gateway.example/v1/responses",
-			headers: new Headers(),
-			body: buildCompactRequestBody(model, input),
-			model,
-			fetchImpl,
-		});
-		expect(result.replacementHistory).toEqual([
-			input[0],
-			{ type: "compaction", encrypted_content: "opaque" },
-		]);
-	});
-
-	it("does not retry an auth_unavailable compact response", async () => {
-		let calls = 0;
-		const fetchImpl: typeof fetch = async () => {
-			calls += 1;
-			return new Response(
-				JSON.stringify({
-					error: {
-						message: "auth_unavailable: no auth available (providers=codex,openai-compatible-minimax router, model=gpt-6-luna)",
-						type: "server_error",
-						code: "internal_server_error",
-					},
-				}),
-				{ status: 503, statusText: "Service Unavailable" },
-			);
-		};
-
-		await expect(
-			callRemoteCompaction({
-				url: "https://gateway.example/v1/responses",
-				headers: new Headers(),
-				body: { model: model.id, input: [] },
-				model,
-				fetchImpl,
-			}),
-		).rejects.toThrow(/auth_unavailable/);
-		expect(calls).toBe(1);
-	});
-
-	it.each([
-		["429 without retry headers", 429, {}, [1000, 2000]],
-		["503 with Retry-After: 2", 503, { "retry-after": "2" }, [2000, 2000]],
-	] as const)("waits before retrying %s", async (_name, status, headers, waits) => {
-		vi.useFakeTimers();
-		const fetchImpl = vi.fn<typeof fetch>(async () => new Response("overloaded", { status, headers }));
-		try {
-			const assertion = expect(
-				callRemoteCompaction({
-					url: "https://gateway.example/v1/responses",
-					headers: new Headers(),
-					body: { model: model.id, input: [] },
-					model,
-					fetchImpl,
-				}),
-			).rejects.toThrow(`(${status})`);
-			await vi.advanceTimersByTimeAsync(0);
-			for (const [index, wait] of waits.entries()) {
-				await vi.advanceTimersByTimeAsync(wait - 1);
-				expect(fetchImpl).toHaveBeenCalledTimes(index + 1);
-				await vi.advanceTimersByTimeAsync(1);
-				expect(fetchImpl).toHaveBeenCalledTimes(index + 2);
-			}
-			await assertion;
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("rejects output without exactly one encrypted opaque item", () => {
-		expect(() => parseCompactResponse({ output: [{ type: "message", role: "user", content: "hello" }] })).toThrow(
-			"expected exactly one",
-		);
-		expect(() =>
-			parseCompactResponse({
-				output: [
-					{ type: "compaction_summary", encrypted_content: "one" },
-					{ type: "compaction", encrypted_content: "two" },
-				],
-			}),
-		).toThrow("expected exactly one");
-	});
-});
-
-describe("streamed remote compaction", () => {
-	const opaque = { type: "compaction", encrypted_content: "sealed-✓" };
-	const completed = { type: "response.completed", response: {
-		status: "completed", output: [opaque], usage: { input_tokens: 10, output_tokens: 5 },
-	} };
-	const frame = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
-	const request = {
-		url: "http://magpie.example/v1/responses",
-		headers: buildCompactHeaders({ apiKey: "gateway-key", sessionId: "session" }),
-		body: buildCompactRequestBody({ ...model, id: "codex/gpt-6.1-sol" }, []),
-		model,
-	};
-	function streamResponse(text: string, leaveOpen = false) {
-		const cancel = vi.fn();
-		const body = new ReadableStream<Uint8Array>({
-			start(controller) {
-				// Split even CRLF and multibyte UTF-8 characters across reads.
-				for (const byte of new TextEncoder().encode(text)) controller.enqueue(Uint8Array.of(byte));
-				if (!leaveOpen) controller.close();
-			},
-			cancel,
-		});
-		return { response: new Response(body, { headers: { "content-type": "text/event-stream; charset=utf-8" } }), body, cancel };
+	const e400 = "Native Responses compaction failed (400): bad_request";
+	await expect(compact({ body: { ...baseReq.body, stream: false }, fetchImpl: fGate })).rejects.toThrow(e400);
+	expect(fGate).toHaveBeenCalledTimes(1);
+	const res = await compact({ fetchImpl: fGate });
+	expect([res.replacementHistory, fGate.mock.calls.length]).toEqual([[sealed], 2]);
+	expect(res.usage).toMatchObject({ input: 10, output: 5, totalTokens: 15 });
+	for (const nl of ["\n", "\r\n", "\r"]) {
+		const l1 = [": heartbeat", "id: ignored", "event: response.completed", 'data: {"type":"response.completed",'];
+		const s = sseRes(`${[...l1, `data: "response":${JSON.stringify(doneRes)}}`, "", ""].join(nl)}: still open\n`, true);
+		await expect(compact({ fetchImpl: async () => s.response })).resolves.toMatchObject({ replacementHistory: [sealed] });
+		expectClosed(s);
 	}
-
-	it("passes Magpie's stream-only Codex native relay gate and consumes completed output", async () => {
-		const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
-			if (JSON.parse(String(init?.body)).stream !== true) {
-				return new Response("Codex doesn't serve gpt-6.1-sol on the Responses API, so Codex's native compaction can't be asked of it", { status: 400 });
-			}
-			expect(new Headers(init?.headers).get("accept")).toContain("text/event-stream");
-			return streamResponse(frame({ type: "response.output_item.done", item: opaque }) + frame(completed)).response;
-		});
-		await expect(callRemoteCompaction({ ...request, body: { ...request.body, stream: false }, fetchImpl }))
-			.rejects.toThrow("Native Responses compaction failed (400): bad_request");
-		expect(fetchImpl).toHaveBeenCalledTimes(1);
-		const result = await callRemoteCompaction({ ...request, fetchImpl });
-		expect(result.replacementHistory).toEqual([opaque]);
-		expect(result.usage).toMatchObject({ input: 10, output: 5, totalTokens: 15 });
-		expect(fetchImpl).toHaveBeenCalledTimes(2);
-	});
-
-	it.each(["\n", "\r\n", "\r"])("decodes split multiline frames with %j and cancels after completion", async (newline) => {
-		const text = [": heartbeat", "id: ignored", "event: response.completed",
-			'data: {"type":"response.completed",', `data: "response":${JSON.stringify(completed.response)}}`, "", ""].join(newline);
-		// An extra comment resolves the last CR without closing the stream.
-		const { response, body, cancel } = streamResponse(text + ": still open\n", true);
-		await expect(callRemoteCompaction({ ...request, fetchImpl: async () => response }))
-			.resolves.toMatchObject({ replacementHistory: [opaque] });
-		expect(cancel).toHaveBeenCalledOnce();
-		expect(body.locked).toBe(false);
-	});
-
-	it.each([
-		["partial output only", frame({ type: "response.output_item.done", item: opaque })],
-		["DONE without completion", "data: [DONE]\n\n"],
-		["malformed JSON", "data: {bad}\n\n"],
-		["non-object", "data: null\n\n"],
-		["unterminated frame", frame(completed).trimEnd()],
-		["failed", frame({ type: "response.failed", response: completed.response })],
-		["incomplete", frame({ type: "response.incomplete", response: completed.response })],
-		["error", frame({ type: "error", message: "upstream error" })],
-		["response error", frame({ type: "response.error", error: { message: "upstream error" } })],
-		["failed completed status", frame({ ...completed, response: { ...completed.response, status: "failed" } })],
-		["completed response error", frame({ ...completed, response: { ...completed.response, error: { message: "failed" } } })],
-		["missing opaque item", frame({ ...completed, response: { output: [] } })],
-		["conflicting event type", `event: response.failed\n${frame(completed)}`],
-	])("fails closed for %s, preserving bounded retries and releasing readers", async (_name, text) => {
-		vi.useFakeTimers();
-		const bodies: ReadableStream[] = [];
-		const fetchImpl = vi.fn<typeof fetch>(async () => {
-			const { response, body } = streamResponse(text);
-			bodies.push(body);
-			return response;
-		});
-		try {
-			const assertion = expect(callRemoteCompaction({ ...request, fetchImpl })).rejects.toThrow();
-			await vi.runAllTimersAsync();
-			await assertion;
-			expect(fetchImpl).toHaveBeenCalledTimes(3);
-			expect(bodies.every((body) => !body.locked)).toBe(true);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("cancels an open malformed stream on every failed attempt", async () => {
-		vi.useFakeTimers();
-		const streams: ReturnType<typeof streamResponse>[] = [];
-		try {
-			const assertion = expect(callRemoteCompaction({ ...request, fetchImpl: async () => {
-				const stream = streamResponse("data: {bad}\n\n", true);
-				streams.push(stream);
-				return stream.response;
-			} })).rejects.toThrow();
-			await vi.runAllTimersAsync();
-			await assertion;
-			expect(streams).toHaveLength(3);
-			for (const { body, cancel } of streams) {
-				expect(cancel).toHaveBeenCalledOnce();
-				expect(body.locked).toBe(false);
-			}
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("cleans up a stream when already aborted", async () => {
-		const reason = new Error("already cancelled");
-		const { response, body, cancel } = streamResponse("", true);
-		const fetchImpl = vi.fn<typeof fetch>(async () => response);
-		await expect(callRemoteCompaction({ ...request, signal: AbortSignal.abort(reason), fetchImpl })).rejects.toBe(reason);
-		expect(fetchImpl).toHaveBeenCalledOnce();
-		expect(cancel).toHaveBeenCalledOnce();
-		expect(body.locked).toBe(false);
-	});
-
-	it("propagates abort during a pending read without retrying and cancels the stream", async () => {
-		const controller = new AbortController();
-		const reason = new Error("cancel compaction");
-		const cancel = vi.fn();
-		let attemptSignal: AbortSignal | null | undefined;
-		const body = new ReadableStream<Uint8Array>({
-			pull() { controller.abort(reason); },
-			cancel,
-		}, { highWaterMark: 0 });
-		const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
-			attemptSignal = init?.signal;
-			expect(attemptSignal).toBeInstanceOf(AbortSignal);
-			expect(attemptSignal?.aborted).toBe(false);
-			return new Response(body, { headers: { "content-type": "text/event-stream" } });
-		});
-		await expect(callRemoteCompaction({ ...request, signal: controller.signal, fetchImpl })).rejects.toBe(reason);
-		expect(attemptSignal?.aborted).toBe(true);
-		expect(attemptSignal?.reason).toBe(reason);
-		expect(fetchImpl).toHaveBeenCalledOnce();
-		expect(cancel).toHaveBeenCalledOnce();
-		expect(body.locked).toBe(false);
-	});
-
-	it.each([
-		["pre-aborted signal with Retry-After: 60", { "retry-after": "60" }],
-		["pre-aborted signal with Retry-After: 0", { "retry-after": "0" }],
-	] as const)("rejects immediately in retry backoff on %s without scheduling a timer", async (_name, headers) => {
-		vi.useFakeTimers();
-		const reason = new Error("already aborted before backoff");
-		const fetchImpl = vi.fn<typeof fetch>(async () => new Response("overloaded", { status: 503, headers }));
-		try {
-			await expect(
-				callRemoteCompaction({ ...request, signal: AbortSignal.abort(reason), fetchImpl }),
-			).rejects.toBe(reason);
-			expect(fetchImpl).toHaveBeenCalledOnce();
-			expect(vi.getTimerCount()).toBe(0);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("rejects immediately in retry backoff when signal aborts before delay starts", async () => {
-		vi.useFakeTimers();
-		const controller = new AbortController();
-		const fetchImpl = vi.fn<typeof fetch>(async () => {
-			controller.abort("non-error reason");
-			return new Response("overloaded", { status: 503, headers: { "retry-after": "30" } });
-		});
-		try {
-			await expect(
-				callRemoteCompaction({ ...request, signal: controller.signal, fetchImpl }),
-			).rejects.toThrow("Compaction aborted");
-			expect(fetchImpl).toHaveBeenCalledOnce();
-			expect(vi.getTimerCount()).toBe(0);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it.each([
-		["extreme retry-after-ms", { "retry-after-ms": "999999999" }],
-		["extreme numeric retry-after", { "retry-after": "86400" }],
-		["far-future HTTP-date retry-after", { "retry-after": "Wed, 21 Oct 2099 07:28:00 GMT" }],
-	] as const)("caps retry delay to MAX_RETRY_DELAY_MS for %s", async (_name, headers) => {
-		vi.useFakeTimers();
-		const fetchImpl = vi.fn<typeof fetch>(async () => new Response("rate limited", { status: 429, headers }));
-		try {
-			const assertion = expect(callRemoteCompaction({ ...request, fetchImpl })).rejects.toThrow("(429)");
-			await vi.advanceTimersByTimeAsync(0);
-			for (const attempt of [1, 2]) {
-				await vi.advanceTimersByTimeAsync(MAX_RETRY_DELAY_MS - 1);
-				expect(fetchImpl).toHaveBeenCalledTimes(attempt);
-				await vi.advanceTimersByTimeAsync(1);
-				expect(fetchImpl).toHaveBeenCalledTimes(attempt + 1);
-			}
-			await assertion;
-			expect(vi.getTimerCount()).toBe(0);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("enforces per-attempt timeout on a stalled fetch and retries until the retry limit", async () => {
-		vi.useFakeTimers();
-		const timeoutMs = 250;
-		const signals: (AbortSignal | null | undefined)[] = [];
-		const fetchImpl = vi.fn<typeof fetch>((_url, init) => {
-			signals.push(init?.signal);
-			return new Promise<Response>(() => {});
-		});
-		try {
-			expect(DEFAULT_REMOTE_COMPACTION_TIMEOUT_MS).toBeGreaterThan(0);
-			const assertion = expect(
-				callRemoteCompaction({ ...request, fetchImpl, timeoutMs }),
-			).rejects.toThrow(`timed out after ${timeoutMs}ms`);
-			await vi.advanceTimersByTimeAsync(0);
-			expect(fetchImpl).toHaveBeenCalledTimes(1);
-			// Attempt 0 timeout + 1000ms backoff
-			await vi.advanceTimersByTimeAsync(timeoutMs - 1);
-			expect(signals[0]?.aborted).toBe(false);
-			await vi.advanceTimersByTimeAsync(1);
-			expect(signals[0]?.aborted).toBe(true);
-			await vi.advanceTimersByTimeAsync(999);
-			expect(fetchImpl).toHaveBeenCalledTimes(1);
-			await vi.advanceTimersByTimeAsync(1);
-			expect(fetchImpl).toHaveBeenCalledTimes(2);
-			// Attempt 1 timeout + 2000ms backoff + attempt 2 timeout
-			await vi.advanceTimersByTimeAsync(timeoutMs + 2000 + timeoutMs);
-			await assertion;
-			expect(fetchImpl).toHaveBeenCalledTimes(3);
-			expect(signals.every((signal) => signal?.aborted)).toBe(true);
-			expect(vi.getTimerCount()).toBe(0);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("enforces per-attempt timeout on a stalled SSE stream, cleans up readers, and retries until limit", async () => {
-		vi.useFakeTimers();
-		const timeoutMs = 250;
-		const streams: ReturnType<typeof streamResponse>[] = [];
-		const fetchImpl = vi.fn<typeof fetch>(async () => {
-			const stream = streamResponse(": heartbeat\n\n", true);
-			streams.push(stream);
-			return stream.response;
-		});
-		try {
-			const assertion = expect(
-				callRemoteCompaction({ ...request, fetchImpl, timeoutMs }),
-			).rejects.toThrow(`timed out after ${timeoutMs}ms`);
-			await vi.runAllTimersAsync();
-			await assertion;
-			expect(fetchImpl).toHaveBeenCalledTimes(3);
-			expect(streams).toHaveLength(3);
-			for (const { body, cancel } of streams) {
-				expect(cancel).toHaveBeenCalledOnce();
-				expect(body.locked).toBe(false);
-			}
-			expect(vi.getTimerCount()).toBe(0);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("propagates caller abort during a stalled fetch and stops retries immediately", async () => {
-		vi.useFakeTimers();
-		const controller = new AbortController();
-		const reason = new Error("caller aborted stalled fetch");
-		let attemptSignal: AbortSignal | null | undefined;
-		const fetchImpl = vi.fn<typeof fetch>((_url, init) => {
-			attemptSignal = init?.signal;
-			return new Promise<Response>(() => {});
-		});
-		try {
-			const assertion = expect(
-				callRemoteCompaction({ ...request, signal: controller.signal, fetchImpl, timeoutMs: 5_000 }),
-			).rejects.toBe(reason);
-			await vi.advanceTimersByTimeAsync(100);
-			expect(attemptSignal).toBeInstanceOf(AbortSignal);
-			expect(attemptSignal?.aborted).toBe(false);
-			controller.abort(reason);
-			await assertion;
-			expect(attemptSignal?.aborted).toBe(true);
-			expect(attemptSignal?.reason).toBe(reason);
-			expect(fetchImpl).toHaveBeenCalledOnce();
-			expect(vi.getTimerCount()).toBe(0);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("stops retries immediately when caller aborts during post-timeout backoff", async () => {
-		vi.useFakeTimers();
-		const controller = new AbortController();
-		const reason = new Error("caller aborted during backoff");
-		const fetchImpl = vi.fn<typeof fetch>(() => new Promise<Response>(() => {}));
-		try {
-			const assertion = expect(
-				callRemoteCompaction({ ...request, signal: controller.signal, fetchImpl, timeoutMs: 250 }),
-			).rejects.toBe(reason);
-			await vi.advanceTimersByTimeAsync(250 + 500);
-			expect(fetchImpl).toHaveBeenCalledOnce();
-			controller.abort(reason);
-			await assertion;
-			expect(fetchImpl).toHaveBeenCalledOnce();
-			expect(vi.getTimerCount()).toBe(0);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
 });
 
-describe("bounded and sanitized upstream compaction responses", () => {
-	const request = {
-		url: "https://gateway.example/v1/responses",
-		headers: buildCompactHeaders({ apiKey: "synthetic-gateway-key", sessionId: "session-bounds" }),
-		body: buildCompactRequestBody(model, []),
-		model,
+it("fails closed on malformed SSE, caps retries, honors aborts/timeouts, sanitizes errors, and bounds response sizes", async () => {
+	const sealed = op("sealed-✓");
+	const doneRes = { status: "completed", output: [sealed], usage: { input_tokens: 10, output_tokens: 5 } };
+	const doneEvt = { type: "response.completed", response: doneRes };
+	const fr = (type: string, extra: Record<string, unknown> = {}) => frame({ type, ...extra });
+	const pushSse = (arr: ReturnType<typeof sseRes>[], t: string, open = false) => {
+		const s = sseRes(t, open);
+		return (arr.push(s), s.response);
 	};
-
-	it("sanitizes non-2xx HTTP error bodies and statusText without echoing sensitive tokens", async () => {
-		const secretBodyToken = "synthetic-body-token-9f8e7d";
-		const secretStatusToken = "synthetic-status-token-1a2b3c";
-		const fetchImpl = vi.fn<typeof fetch>(async () =>
-			new Response(
-				JSON.stringify({ error: { message: `Bearer ${secretBodyToken} rejected by upstream` } }),
-				{ status: 401, statusText: secretStatusToken },
-			),
-		);
-
-		let caught: unknown;
-		try {
-			await callRemoteCompaction({ ...request, fetchImpl });
-		} catch (error) {
-			caught = error;
+	const bf1 = [fr("response.output_item.done", { item: sealed }), "data: [DONE]\n\n", "data: {bad}\n\n", "data: null\n\n"];
+	const bf2 = [frame(doneEvt).trimEnd(), fr("response.failed", { response: doneRes }), fr("response.incomplete", { response: doneRes })];
+	const bf3 = [fr("error", { message: "upstream error" }), fr("response.error", { error: { message: "upstream error" } })];
+	const bf4 = [
+		fr("response.completed", { response: { ...doneRes, status: "failed" } }),
+		fr("response.completed", { response: { output: [] } }),
+	];
+	const bf5 = [
+		fr("response.completed", { response: { ...doneRes, error: { message: "failed" } } }),
+		`event: response.failed\n${frame(doneEvt)}`,
+	];
+	const badFrames = [...bf1, ...bf2, ...bf3, ...bf4, ...bf5];
+	const maxD = nc.MAX_RETRY_DELAY_MS;
+	const checkBackoff = async (status: number, headers: Record<string, string>, waits: number[]) => {
+		const f = mkFetch(async () => new Response("overloaded", { status, headers }));
+		const p = expect(compact({ fetchImpl: f })).rejects.toThrow(`(${status})`);
+		await tick(0);
+		for (const [i, w] of waits.entries())
+			await tick(w - 1), expect(f).toHaveBeenCalledTimes(i + 1), await tick(1), expect(f).toHaveBeenCalledTimes(i + 2);
+		await p, expect(vi.getTimerCount()).toBe(0);
+	};
+	await fx.withFakeTimers(async () => {
+		for (const text of badFrames) {
+			const [streams, open] = [[] as ReturnType<typeof sseRes>[], text === "data: {bad}\n\n"];
+			const f = mkFetch(async () => pushSse(streams, text, open));
+			const p = expect(compact({ fetchImpl: f })).rejects.toThrow();
+			await vi.runAllTimersAsync(), await p, expect(f).toHaveBeenCalledTimes(3);
+			for (const s of streams) expect(s.body.locked).toBe(false), open && expect(s.cancel).toHaveBeenCalledOnce();
 		}
-		expect(caught).toBeInstanceOf(RemoteCompactionError);
-		const message = (caught as Error).message;
-		expect(message).toBe("Native Responses compaction failed (401): unauthorized");
-		expect(message).not.toContain(secretBodyToken);
-		expect(message).not.toContain(secretStatusToken);
-		expect(fetchImpl).toHaveBeenCalledOnce();
-	});
-
-	it("sanitizes SSE error events and invalid JSON responses without echoing upstream tokens", async () => {
-		const sseSecret = "synthetic-sse-token-4d5e6f";
-		const invalidJsonSecret = "synthetic-json-token-7a8b9c";
-
-		const authSseFetch = vi.fn<typeof fetch>(async () =>
-			new Response(
-				`data: ${JSON.stringify({ type: "error", error: { message: `auth_unavailable for ${sseSecret}` } })}\n\n`,
-				{ status: 200, headers: { "content-type": "text/event-stream" } },
-			),
-		);
-		let authErr: unknown;
-		try {
-			await callRemoteCompaction({ ...request, fetchImpl: authSseFetch });
-		} catch (error) {
-			authErr = error;
+		await checkBackoff(429, {}, [1000, 2000]);
+		await checkBackoff(503, { "retry-after": "2" }, [2000, 2000]);
+		await checkBackoff(429, { "retry-after-ms": "999999999" }, [maxD, maxD]);
+		await checkBackoff(429, { "retry-after": "86400" }, [maxD, maxD]);
+		await checkBackoff(429, { "retry-after": "Wed, 21 Oct 2099 07:28:00 GMT" }, [maxD, maxD]);
+		for (const headers of [{ "retry-after": "60" }, { "retry-after": "0" }]) {
+			const reason = new Error("pre-aborted");
+			const f = mkFetch(async () => new Response("overloaded", { status: 503, headers }));
+			await expect(compact({ signal: AbortSignal.abort(reason), fetchImpl: f })).rejects.toBe(reason);
+			expect([f.mock.calls.length, vi.getTimerCount()]).toEqual([1, 0]);
 		}
-		expect(authErr).toBeInstanceOf(RemoteCompactionError);
-		expect((authErr as Error).message).toBe("Native Responses compaction stream failed (error): auth_unavailable");
-		expect((authErr as Error).message).not.toContain(sseSecret);
-		expect(authSseFetch).toHaveBeenCalledOnce();
-
-		vi.useFakeTimers();
-		try {
-			const invalidJsonFetch = vi.fn<typeof fetch>(async () =>
-				new Response(`Bearer ${invalidJsonSecret}`, {
-					status: 200,
-					headers: { "content-type": "application/json" },
-				}),
-			);
-			const jsonPromise = callRemoteCompaction({ ...request, fetchImpl: invalidJsonFetch }).catch((error) => error);
-			await vi.runAllTimersAsync();
-			const jsonErr = await jsonPromise;
-			expect(jsonErr).toBeInstanceOf(Error);
-			expect((jsonErr as Error).message).toBe("Native Responses returned invalid JSON.");
-			expect((jsonErr as Error).message).not.toContain(invalidJsonSecret);
-		} finally {
-			vi.useRealTimers();
+		const c3 = new AbortController();
+		const res503a = new Response("overloaded", { status: 503, headers: { "retry-after": "30" } });
+		const f3 = mkFetch(async () => (c3.abort("non-error reason"), res503a));
+		await expect(compact({ signal: c3.signal, fetchImpl: f3 })).rejects.toThrow("Compaction aborted");
+		expect([f3.mock.calls.length, vi.getTimerCount(), nc.DEFAULT_REMOTE_COMPACTION_TIMEOUT_MS > 0]).toEqual([1, 0, true]);
+		const sigs: (AbortSignal | null | undefined)[] = [];
+		const stall = mkFetch((_u, init) => (sigs.push(init?.signal), new Promise<Response>(() => {})));
+		const a1 = expect(compact({ fetchImpl: stall, timeoutMs: 250 })).rejects.toThrow("timed out after 250ms");
+		await tick(249), expect(sigs[0]?.aborted).toBe(false), await tick(1), expect(sigs[0]?.aborted).toBe(true);
+		await tick(999), expect(stall).toHaveBeenCalledTimes(1), await tick(1), expect(stall).toHaveBeenCalledTimes(2);
+		await tick(250 + 2000 + 250), await a1;
+		expect([stall.mock.calls.length, sigs.every((s) => s?.aborted), vi.getTimerCount()]).toEqual([3, true, 0]);
+		const streams: ReturnType<typeof sseRes>[] = [];
+		const sseStall = mkFetch(async () => pushSse(streams, ": heartbeat\n\n", true));
+		const a2 = expect(compact({ fetchImpl: sseStall, timeoutMs: 250 })).rejects.toThrow("timed out after 250ms");
+		await vi.runAllTimersAsync(), await a2;
+		expect([sseStall.mock.calls.length, vi.getTimerCount()]).toEqual([3, 0]);
+		for (const s of streams) expectClosed(s);
+		for (const [timeoutMs, adv] of [
+			[5_000, 100],
+			[250, 750],
+		] as const) {
+			const [c, reason] = [new AbortController(), new Error("caller aborted")];
+			let lastSig: AbortSignal | null | undefined;
+			const f = mkFetch((_u, init) => ((lastSig = init?.signal), new Promise<Response>(() => {})));
+			const p = expect(compact({ signal: c.signal, fetchImpl: f, timeoutMs })).rejects.toBe(reason);
+			await tick(adv), c.abort(reason), await p;
+			expect([lastSig?.aborted, f.mock.calls.length, vi.getTimerCount()]).toEqual([true, 1, 0]);
 		}
+		const badJsonF = mkFetch(async () => new Response("Bearer json-7a8b9c", { status: 200, headers: jsonHdr }));
+		const pJson = fx.catchError(compact({ fetchImpl: badJsonF }));
+		await vi.runAllTimersAsync();
+		const eJson = await pJson;
+		expect([eJson.message, eJson.message.includes("json-7a8b9c")]).toEqual(["Native Responses returned invalid JSON.", false]);
 	});
-
-	it("classifies auth_unavailable from a bounded error prefix and cancels oversized error streams at the cap", async () => {
-		const secretToken = "synthetic-prefix-secret-001";
-		const chunkSize = 4 * 1024;
-		const prefixBytes = new TextEncoder().encode(`auth_unavailable: token=${secretToken} `);
-		const fillerChunk = new Uint8Array(chunkSize).fill(0x78);
-		let chunksPulled = 0;
-		const cancel = vi.fn();
-		const body = new ReadableStream<Uint8Array>({
-			pull(controller) {
-				chunksPulled += 1;
-				if (chunksPulled === 1) {
-					controller.enqueue(prefixBytes);
-				} else {
-					controller.enqueue(fillerChunk);
-				}
-			},
-			cancel,
-		});
-		const fetchImpl = vi.fn<typeof fetch>(async () =>
-			new Response(body, { status: 503, statusText: "Service Unavailable" }),
-		);
-
-		let caught: unknown;
-		try {
-			await callRemoteCompaction({ ...request, fetchImpl });
-		} catch (error) {
-			caught = error;
-		}
-		expect(caught).toBeInstanceOf(RemoteCompactionError);
-		expect((caught as RemoteCompactionError).code).toBe("auth_unavailable");
-		expect((caught as RemoteCompactionError).status).toBe(503);
-		expect((caught as Error).message).toBe("Native Responses compaction failed (503): auth_unavailable");
-		expect((caught as Error).message).not.toContain(secretToken);
-		expect(fetchImpl).toHaveBeenCalledOnce();
-		expect(cancel).toHaveBeenCalledOnce();
-		expect(body.locked).toBe(false);
-		expect(chunksPulled * chunkSize).toBeLessThanOrEqual(MAX_ERROR_PREFIX_BYTES + chunkSize * 2);
+	const [r1, s1] = [new Error("already cancelled"), sseRes("", true)];
+	const f1 = mkFetch(async () => s1.response);
+	await expect(compact({ signal: AbortSignal.abort(r1), fetchImpl: f1 })).rejects.toBe(r1);
+	expectClosed(s1, f1);
+	const [ctrl, r2] = [new AbortController(), new Error("cancel compaction")];
+	let sig: AbortSignal | null | undefined;
+	const p2 = fx.pullStream(() => ctrl.abort(r2), { highWaterMark: 0 });
+	const f2 = mkFetch(async (_u, init) => {
+		sig = init?.signal;
+		expect([sig instanceof AbortSignal, sig?.aborted]).toEqual([true, false]);
+		return new Response(p2.body, { headers: sseHdr });
 	});
+	await expect(compact({ signal: ctrl.signal, fetchImpl: f2 })).rejects.toBe(r2);
+	expect([sig?.aborted, sig?.reason]).toEqual([true, r2]);
+	expectClosed(p2, f2);
+	const checkErr = async (resp: Response, msg: string, secret: RegExp) => {
+		const f = mkFetch(async () => resp);
+		const err = await fx.catchError(compact({ fetchImpl: f }));
+		expect(err).toBeInstanceOf(nc.RemoteCompactionError);
+		expect([err.message, f.mock.calls.length, secret.test(err.message)]).toEqual([msg, 1, false]);
+	};
+	const b401 = JSON.stringify({ error: { message: "Bearer body-9f8e7d" } });
+	const m401 = "Native Responses compaction failed (401): unauthorized";
+	await checkErr(new Response(b401, { status: 401, statusText: "status-1a2b3c" }), m401, /body-9f8e7d|status-1a2b3c/);
+	const sseE = frame({ type: "error", error: { message: "auth_unavailable for sse-4d5e6f" } });
+	const mSse = "Native Responses compaction stream failed (error): auth_unavailable";
+	await checkErr(new Response(sseE, { status: 200, headers: sseHdr }), mSse, /sse-4d5e6f/);
+	const [sz, pre, fill] = [
+		4096,
+		new TextEncoder().encode("auth_unavailable: token=synthetic-prefix-secret-001 "),
+		new Uint8Array(4096).fill(0x61),
+	];
+	for (const [status, code, inPrefix] of [
+		[503, "auth_unavailable", true],
+		[400, "bad_request", false],
+	] as const) {
+		const chunkOf = (n: number) => (inPrefix ? (n === 1 ? pre : fill) : n * sz > nc.MAX_ERROR_PREFIX_BYTES + sz * 2 ? pre : fill);
+		const s = fx.pullStream((c, n) => c.enqueue(chunkOf(n)));
+		const f = mkFetch(async () => new Response(s.body, { status }));
+		const err = (await fx.catchError(compact({ fetchImpl: f }))) as nc.RemoteCompactionError;
+		expect(err).toBeInstanceOf(nc.RemoteCompactionError);
+		expect([err.code, err.status, err.message]).toEqual([code, status, `Native Responses compaction failed (${status}): ${code}`]);
+		expect(err.message).not.toContain("synthetic-prefix-secret-001");
+		expectClosed(s, f);
+		expect(s.pulls() * sz).toBeLessThanOrEqual(nc.MAX_ERROR_PREFIX_BYTES + sz * 2);
+	}
+	const bigLen = String(nc.MAX_COMPACT_RESPONSE_BYTES + 1);
+	const sizeCases = [
+		["application/json", new Uint8Array(1024), new Uint8Array(1024 * 1024).fill(0x20)],
+		["text/event-stream", new TextEncoder().encode(": heartbeat\n\n"), new TextEncoder().encode(`: ${"x".repeat(1024 * 1024 - 4)}\n\n`)],
+	] as const;
+	const checkTooLarge = async (s: ReturnType<typeof fx.pullStream>, headers: Record<string, string>) => {
+		const f = mkFetch(async () => new Response(s.body, { status: 200, headers }));
+		await expect(compact({ fetchImpl: f })).rejects.toThrow("Native Responses compaction failed: response_too_large");
+		expectClosed(s, f);
+	};
+	for (const [ct, head, chunk] of sizeCases) {
+		const [hs, ss] = [fx.pullStream((c) => c.enqueue(head)), fx.pullStream((c) => c.enqueue(chunk))];
+		await checkTooLarge(hs, { "content-type": ct, "content-length": bigLen });
+		await checkTooLarge(ss, { "content-type": ct });
+		expect(ss.pulls() * chunk.byteLength).toBeLessThanOrEqual(nc.MAX_COMPACT_RESPONSE_BYTES + chunk.byteLength * 2);
+	}
+});
 
-	it("stops reading oversized non-2xx error responses at MAX_ERROR_PREFIX_BYTES without reading past the cap", async () => {
-		const chunkSize = 4 * 1024;
-		const fillerChunk = new Uint8Array(chunkSize).fill(0x61);
-		let chunksPulled = 0;
-		const cancel = vi.fn();
-		const body = new ReadableStream<Uint8Array>({
-			pull(controller) {
-				chunksPulled += 1;
-				// Place auth_unavailable well past MAX_ERROR_PREFIX_BYTES to verify it is never read.
-				if (chunksPulled * chunkSize > MAX_ERROR_PREFIX_BYTES + chunkSize * 2) {
-					controller.enqueue(new TextEncoder().encode("auth_unavailable"));
-				} else {
-					controller.enqueue(fillerChunk);
-				}
-			},
-			cancel,
+afterEach(() => vi.unstubAllGlobals());
+
+it("runs Magpie-owned lifecycle: replay, alias, optouts, fail-closed, config/auth errors, command, and sanitized UI notices", async () => {
+	const lm = (provider = "magpie", id = "test-model") =>
+		fx.magpieModel({ provider, id, name: "Test", baseUrl: "https://gateway.example/v1", contextWindow: 100000, maxTokens: 1000 });
+	const sealed = op("sealed");
+	const reg = (overrides: Partial<MagpieCompactionConfig> = {}, broken = false) => {
+		const c: MagpieCompactionConfig = { enabled: true, models: ["test-model"], fallbackToBuiltin: true, ...overrides };
+		const { pi, commands, emit } = fx.createMockPi();
+		registerNativeCompaction(pi, () => {
+			if (broken) throw new Error("bad config");
+			return c;
 		});
-		const fetchImpl = vi.fn<typeof fetch>(async () => new Response(body, { status: 400 }));
-
-		let caught: unknown;
-		try {
-			await callRemoteCompaction({ ...request, fetchImpl });
-		} catch (error) {
-			caught = error;
-		}
-		expect(caught).toBeInstanceOf(RemoteCompactionError);
-		expect((caught as RemoteCompactionError).code).toBe("bad_request");
-		expect((caught as Error).message).toBe("Native Responses compaction failed (400): bad_request");
-		expect(fetchImpl).toHaveBeenCalledOnce();
-		expect(cancel).toHaveBeenCalledOnce();
-		expect(body.locked).toBe(false);
-		expect(chunksPulled * chunkSize).toBeLessThanOrEqual(MAX_ERROR_PREFIX_BYTES + chunkSize);
-	});
-
-	it("rejects oversized JSON responses via Content-Length and streaming cap and cancels the stream", async () => {
-		const headerCancel = vi.fn();
-		const headerBody = new ReadableStream<Uint8Array>({
-			pull(controller) {
-				controller.enqueue(new Uint8Array(1024));
-			},
-			cancel: headerCancel,
-		});
-		const headerFetch = vi.fn<typeof fetch>(async () =>
-			new Response(headerBody, {
-				status: 200,
-				headers: {
-					"content-type": "application/json",
-					"content-length": String(MAX_COMPACT_RESPONSE_BYTES + 1),
-				},
-			}),
-		);
-		await expect(callRemoteCompaction({ ...request, fetchImpl: headerFetch })).rejects.toThrow(
-			"Native Responses compaction failed: response_too_large",
-		);
-		expect(headerFetch).toHaveBeenCalledOnce();
-		expect(headerCancel).toHaveBeenCalledOnce();
-		expect(headerBody.locked).toBe(false);
-
-		const chunk = new Uint8Array(1024 * 1024).fill(0x20);
-		let chunksPulled = 0;
-		const streamCancel = vi.fn();
-		const streamBody = new ReadableStream<Uint8Array>({
-			pull(controller) {
-				chunksPulled += 1;
-				controller.enqueue(chunk);
-			},
-			cancel: streamCancel,
-		});
-		const streamFetch = vi.fn<typeof fetch>(async () =>
-			new Response(streamBody, {
-				status: 200,
-				headers: { "content-type": "application/json" },
-			}),
-		);
-		await expect(callRemoteCompaction({ ...request, fetchImpl: streamFetch })).rejects.toThrow(
-			"Native Responses compaction failed: response_too_large",
-		);
-		expect(streamFetch).toHaveBeenCalledOnce();
-		expect(streamCancel).toHaveBeenCalledOnce();
-		expect(streamBody.locked).toBe(false);
-		expect(chunksPulled * chunk.byteLength).toBeLessThanOrEqual(MAX_COMPACT_RESPONSE_BYTES + chunk.byteLength * 2);
-	});
-
-	it("rejects oversized SSE streams at MAX_COMPACT_RESPONSE_BYTES and cancels the stream cleanly", async () => {
-		const headerCancel = vi.fn();
-		const headerBody = new ReadableStream<Uint8Array>({
-			pull(controller) {
-				controller.enqueue(new TextEncoder().encode(": heartbeat\n\n"));
-			},
-			cancel: headerCancel,
-		});
-		const headerFetch = vi.fn<typeof fetch>(async () =>
-			new Response(headerBody, {
-				status: 200,
-				headers: {
-					"content-type": "text/event-stream",
-					"content-length": String(MAX_COMPACT_RESPONSE_BYTES + 1),
-				},
-			}),
-		);
-		await expect(callRemoteCompaction({ ...request, fetchImpl: headerFetch })).rejects.toThrow(
-			"Native Responses compaction failed: response_too_large",
-		);
-		expect(headerFetch).toHaveBeenCalledOnce();
-		expect(headerCancel).toHaveBeenCalledOnce();
-		expect(headerBody.locked).toBe(false);
-
-		const sseChunk = new TextEncoder().encode(`: ${"x".repeat(1024 * 1024 - 4)}\n\n`);
-		let chunksPulled = 0;
-		const streamCancel = vi.fn();
-		const streamBody = new ReadableStream<Uint8Array>({
-			pull(controller) {
-				chunksPulled += 1;
-				controller.enqueue(sseChunk);
-			},
-			cancel: streamCancel,
-		});
-		const streamFetch = vi.fn<typeof fetch>(async () =>
-			new Response(streamBody, {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			}),
-		);
-		await expect(callRemoteCompaction({ ...request, fetchImpl: streamFetch })).rejects.toThrow(
-			"Native Responses compaction failed: response_too_large",
-		);
-		expect(streamFetch).toHaveBeenCalledOnce();
-		expect(streamCancel).toHaveBeenCalledOnce();
-		expect(streamBody.locked).toBe(false);
-		expect(chunksPulled * sseChunk.byteLength).toBeLessThanOrEqual(
-			MAX_COMPACT_RESPONSE_BYTES + sseChunk.byteLength * 2,
-		);
-	});
+		return { emit, commands };
+	};
+	const fix = (current: string | Model<any> = "magpie", checkpoint?: string | Model<any>, malformed = false) => {
+		const [cur, cp] = [typeof current === "string" ? lm(current) : current, typeof checkpoint === "string" ? lm(checkpoint) : checkpoint];
+		const session = SessionManager.inMemory();
+		const fid = session.appendMessage({ role: "user", content: "task", timestamp: 0 });
+		if (cp) session.appendCompaction("marker", fid, 100, detailsOf(cp, malformed ? [] : [sealed]));
+		const [abort, notify, auth] = [vi.fn(), vi.fn(), vi.fn(async () => ({ ok: true, apiKey: "secret", headers: {} }))];
+		const base = { model: cur, sessionManager: session, abort, hasUI: true, ui: { notify } };
+		const ctx = { ...base, modelRegistry: { getApiKeyAndHeaders: auth } } as unknown as ExtensionContext;
+		const prep = { firstKeptEntryId: fid, tokensBefore: 100 };
+		const evBase = { type: "session_before_compact", branchEntries: session.getBranch(), reason: "manual", willRetry: false };
+		const event = { ...evBase, preparation: prep, signal: new AbortController().signal };
+		const payload = { model: cur.id, input: ["stale"], messages: ["stale"], previous_response_id: "stale" };
+		const before = (emit: ReturnType<typeof reg>["emit"]) => emit("before_provider_request", { payload }, ctx) as Promise<any>;
+		const runC = (emit: ReturnType<typeof reg>["emit"]) => emit("session_before_compact", event, ctx) as Promise<any>;
+		const context = (emit: ReturnType<typeof reg>["emit"]) =>
+			emit("context", { messages: [{ role: "compactionSummary" }, { role: "user" }] }, ctx);
+		return { ctx, event, abort, notify, auth, before, compact: runC, context };
+	};
+	const { emit } = reg();
+	const [f, fOk] = [fix("magpie", "magpie"), fx.stubJson({ output: [sealed] })];
+	expect(await f.before(emit)).toEqual({ model: "test-model", input: [sealed] });
+	expect(await f.context(emit)).toEqual({ messages: [{ role: "user" }] });
+	const res = await f.compact(emit);
+	const gotOk = [res.compaction.details.modelKey, fOk.mock.calls[0]?.[0], f.abort.mock.calls.length];
+	expect(gotOk).toEqual([nc.modelKey(lm("magpie")), "https://gateway.example/v1/responses", 0]);
+	expect(res.compaction.summary).toContain("Magpie");
+	const other = fix("other");
+	fOk.mockClear();
+	const gotOther = [await other.before(emit), await other.context(emit), await other.compact(emit), fOk.mock.calls.length];
+	expect(gotOther).toEqual([undefined, undefined, undefined, 0]);
+	const target = lm("magpie", "auto/gpt-6-astra");
+	const alias = { ...target, id: "gpt-6-astra", magpieAliasTarget: target.id };
+	const [fa, ea] = [fix(alias, target), reg({ models: [target.id] }).emit];
+	expect(await fa.before(ea)).toEqual({ model: alias.id, input: [sealed] });
+	const ac = await fa.compact(ea);
+	const gotAlias = [ac.compaction.details.modelKey, JSON.parse(String(fOk.mock.calls[0]?.[1]?.body)).model, fa.abort.mock.calls.length];
+	expect(gotAlias).toEqual([nc.modelKey(target), target.id, 0]);
+	for (const opt of [{ enabled: false }, { models: [] }]) {
+		const [e, fo] = [reg(opt).emit, fix("magpie", "magpie")];
+		const gotOpt = [(await fo.before(e)).input, await fo.compact(e), fo.auth.mock.calls.length, await fix("magpie").compact(e)];
+		expect(gotOpt).toEqual([[sealed], { cancel: true }, 0, undefined]);
+	}
+	const checkBad = async (cur: string, cp: string, bad: boolean) => {
+		const fm = fix(cur, cp, bad);
+		expect(await fm.before(emit)).toEqual({ model: "test-model", input: [] });
+		expect([fm.abort.mock.calls.length, await fm.compact(emit), fm.auth.mock.calls.length]).toEqual([1, { cancel: true }, 0]);
+	};
+	await checkBad("magpie", "other", false);
+	await checkBad("other", "magpie", false);
+	await checkBad("magpie", "magpie", true);
+	await checkBad("third-party", "removed-provider", false);
+	await checkBad("third-party", "removed-provider", true);
+	await checkBad("removed-provider", "removed-provider", true);
+	const [broken, bf] = [reg({}, true), fix("magpie")];
+	expect([await bf.compact(broken.emit), bf.auth.mock.calls.length]).toEqual([{ cancel: true }, 0]);
+	await expect(broken.commands.get("magpie-native-compaction")!.handler("", bf.ctx)).resolves.toBeUndefined();
+	expect(bf.notify).toHaveBeenLastCalledWith("Magpie native compaction configuration failed: bad config", "error");
+	const checkFb = async (cp: string | undefined, fallbackToBuiltin: boolean, expected: unknown) => {
+		const fFb = fix("magpie", cp);
+		fFb.auth.mockRejectedValue(new Error("authentication failed"));
+		expect(await fFb.compact(reg({ fallbackToBuiltin }).emit)).toEqual(expected);
+	};
+	await checkFb(undefined, true, undefined);
+	await checkFb(undefined, false, { cancel: true });
+	await checkFb("magpie", true, { cancel: true });
+	const af = fix("magpie");
+	(af.event.signal = AbortSignal.abort()), af.auth.mockRejectedValue(new Error("aborted"));
+	expect(await af.compact(reg().emit)).toEqual({ cancel: true });
+	const [cf, cmd] = [fix("magpie"), reg().commands.get("magpie-native-compaction")!];
+	await cmd.handler("unexpected", cf.ctx), expect(cf.notify).toHaveBeenLastCalledWith("Usage: /magpie-native-compaction", "error");
+	await cmd.handler("", cf.ctx),
+		expect(cf.notify).toHaveBeenLastCalledWith(expect.stringContaining("Enabled for magpie/test-model"), "info");
+	const body503 = JSON.stringify({ error: { message: "auth_unavailable: secret=synthetic-lifecycle-secret" } });
+	const sseBody = frame({ type: "error", error: { message: "auth_unavailable: synthetic-lifecycle-secret" } });
+	const over = fx.pullStream((c) => c.enqueue(new Uint8Array(1024)));
+	const overHdr = { ...jsonHdr, "content-length": String(nc.MAX_COMPACT_RESPONSE_BYTES + 1) };
+	const failPfx = "Magpie native compaction failed";
+	const checkUi = async (fb: boolean, resFn: () => Response, out: unknown, msg: string, level: string) => {
+		const [mock, fxCase] = [fx.stubFetch(async () => resFn()), fix("magpie")];
+		expect([await fxCase.compact(reg({ fallbackToBuiltin: fb }).emit), mock.mock.calls.length]).toEqual([out, 1]);
+		expect(fxCase.notify).toHaveBeenCalledWith(msg, level);
+		expect(String(fxCase.notify.mock.calls[0]?.[0])).not.toMatch(/synthetic-(?:lifecycle|status)-secret/);
+	};
+	const res503 = () => new Response(body503, { status: 503, statusText: "synthetic-status-secret" });
+	await checkUi(true, res503, undefined, `${failPfx}; falling back to Pi's built-in summarizer. HTTP 503 (auth_unavailable).`, "warning");
+	await checkUi(false, res503, { cancel: true }, `${failPfx}: HTTP 503 (auth_unavailable).`, "error");
+	await checkUi(
+		false,
+		() => new Response(sseBody, { status: 200, headers: sseHdr }),
+		{ cancel: true },
+		`${failPfx}: auth_unavailable.`,
+		"error",
+	);
+	await checkUi(
+		false,
+		() => new Response(over.body, { status: 200, headers: overHdr }),
+		{ cancel: true },
+		`${failPfx}: response_too_large.`,
+		"error",
+	);
+	expectClosed(over);
 });

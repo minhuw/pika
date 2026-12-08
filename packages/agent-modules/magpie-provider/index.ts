@@ -1,131 +1,119 @@
-import {
-	type Model,
-	type ApiKeyCredential,
-	type Provider,
-	type ThinkingLevelMap,
-} from "@earendil-works/pi-ai";
-import { getAgentDir, readStoredCredential, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ApiKeyCredential, Model, Provider, ThinkingLevelMap } from "@earendil-works/pi-ai";
+import { type ExtensionAPI, getAgentDir, readStoredCredential } from "@earendil-works/pi-coding-agent";
 import { registerMagpieAutoContinue } from "./auto-continue.ts";
+import { emptyMagpieCatalog, type MagpieCatalogs, sharedMagpieCatalogs } from "./catalog.ts";
 import { loadModelsDevPricing } from "./catalog-pricing.ts";
-import { emptyMagpieCatalog, sharedMagpieCatalogs, type MagpieCatalogs } from "./catalog.ts";
 import { registerMagpieCompaction } from "./compaction.ts";
 import { registerMagpieFast } from "./fast.ts";
 import { parseMagpieGatewayOrigin } from "./gateway-url.ts";
-import { addMagpieModelAliases, assertMagpieAliasRoute, magpieRequestContext, resolveMagpieAlias, type MagpieModel } from "./model-aliases.ts";
+import { isRecord as object } from "./http-stream.ts";
+import { MAGPIE_SEARCH_SERVER, type MagpieSearchConnection, magpieSearchConfig } from "./mcp.ts";
+import * as aliases from "./model-aliases.ts";
 import { magpieModelName } from "./model-identity.ts";
-import { assertNativeCatalog } from "./models-config.ts";
 import { selectMagpiePickerModels } from "./model-picker.ts";
+import { assertNativeCatalog } from "./models-config.ts";
 import { hasConfiguredModelScope } from "./picker-scope.ts";
-import { MAGPIE_SEARCH_SERVER, magpieSearchConfig, type MagpieSearchConnection } from "./mcp.ts";
+import { createMagpiePricingResolver, type MagpiePricing, withMagpiePricing } from "./pricing.ts";
 import { createMagpieStreams, type MagpieApi } from "./streams.ts";
-import { createMagpiePricingResolver, withMagpiePricing, type MagpiePricing } from "./pricing.ts";
 
 export const DISCOVERY_TIMEOUT_MS = 3000;
-interface Config { origin: string; apiKey?: string }
+type Config = { origin: string; apiKey?: string };
+type ApiKeyAuth = NonNullable<Provider<MagpieApi>["auth"]["apiKey"]>;
 
-function isLoopbackHost(hostname: string): boolean {
-	return hostname === "localhost" || hostname === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(hostname);
-}
-
-export function isPlainRemote(origin: string): boolean {
-	const url = new URL(origin);
-	return url.protocol === "http:" && !isLoopbackHost(url.hostname);
-}
+const CLAUDE_VER_RE =
+	/(?:^|[^a-z0-9])(?:claude-)?(?:opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:[-.](\d{1,2}))?(?:[^0-9]|$)|claude-(\d+)(?:[-.](\d))?-(?:opus|sonnet|haiku)/;
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const isLoopbackHost = (host: string) => host === "localhost" || host === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(host);
+export const isPlainRemote = (origin: string) => {
+	const u = new URL(origin);
+	return u.protocol === "http:" && !isLoopbackHost(u.hostname);
+};
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+const limit = (v: unknown, fallback: number) => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : fallback);
 
 export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
 	const parsed = parseMagpieGatewayOrigin(env.MAGPIE_BASE_URL ?? "http://127.0.0.1:3425", { allowV1: true });
-	if (!parsed.ok) {
-		throw new Error(parsed.reason === "invalid-url"
-			? "MAGPIE_BASE_URL must be an HTTP(S) gateway origin."
-			: "MAGPIE_BASE_URL must be an HTTP(S) origin, optionally ending in /v1, without credentials, query, or fragment.");
-	}
-	const loopback = isLoopbackHost(parsed.url.hostname);
-	const apiKey = env.MAGPIE_API_KEY?.trim() || (loopback ? "magpie-pi" : undefined);
-	return { origin: parsed.origin, apiKey };
+	if (!parsed.ok)
+		throw new Error(
+			parsed.reason === "invalid-url"
+				? "MAGPIE_BASE_URL must be an HTTP(S) gateway origin."
+				: "MAGPIE_BASE_URL must be an HTTP(S) origin, optionally ending in /v1, without credentials, query, or fragment.",
+		);
+	return { origin: parsed.origin, apiKey: env.MAGPIE_API_KEY?.trim() || (isLoopbackHost(parsed.url.hostname) ? "magpie-pi" : undefined) };
 }
 
-function object(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-function strings(value: unknown): string[] {
-	return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
-}
-function limit(value: unknown, fallback: number): number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : fallback;
+function parseEntry(
+	entry: Record<string, unknown> & { id: string },
+	origin: string,
+	resolvePricing: ReturnType<typeof createMagpiePricingResolver>,
+): Model<MagpieApi> | undefined {
+	const mod = object(entry.modalities) ? entry.modalities : {};
+	const output = strings(mod.output);
+	if (output.length && !output.includes("text") && output.some((v) => v === "image" || v === "audio")) return undefined;
+	const ep = strings(entry.native_endpoints);
+	const rawTiers = Array.isArray(entry.service_tiers) ? entry.service_tiers : [];
+	const tiers = [...new Set(rawTiers.flatMap((t) => (typeof t === "string" ? [t] : object(t) && typeof t.id === "string" ? [t.id] : [])))];
+	const api: MagpieApi = ep.includes("/v1/responses")
+		? "openai-responses"
+		: ep.includes("/v1/messages")
+			? "anthropic-messages"
+			: "openai-completions";
+	const rawEfforts = Array.isArray(entry.supported_reasoning_levels)
+		? entry.supported_reasoning_levels.flatMap((v) => (object(v) && typeof v.effort === "string" ? [v.effort] : []))
+		: [];
+	const efforts = rawEfforts.length ? rawEfforts : strings(entry.reasoning_levels);
+	const ver = entry.id.toLowerCase().match(CLAUDE_VER_RE);
+	const claude = /(?:^|[/.:-])claude-/i.test(entry.id) || ver !== null;
+	const [major, minor] = [Number(ver?.[3] ?? ver?.[1]), Number(ver?.[4] ?? ver?.[2] ?? 0)];
+	const adaptive = api === "anthropic-messages" && ver !== null && (major > 4 || (major === 4 && minor >= 6));
+	const thinkingLevelMap = efforts.length
+		? (Object.fromEntries(
+				THINKING_LEVELS.map((l) => [l, efforts.includes(l === "off" ? "none" : l) ? (l === "off" ? "none" : l) : null]),
+			) as ThinkingLevelMap)
+		: undefined;
+	if (api === "anthropic-messages" && claude && thinkingLevelMap?.off === null) delete thinkingLevelMap.off;
+	const contextWindow = limit(entry.context_window, 32768);
+	const maxTokens = Math.min(contextWindow, limit(entry.max_output_tokens, 4096));
+	const cost = resolvePricing(entry.id);
+	const name = typeof entry.display_name === "string" && entry.display_name.trim() ? entry.display_name : entry.id;
+	const baseUrl = api === "anthropic-messages" ? origin : `${origin}/v1`;
+	const input = strings(mod.input).includes("image") ? ["text", "image"] : ["text"];
+	const compat =
+		api !== "openai-responses" ? { sendSessionAffinityHeaders: true, ...(adaptive ? { forceAdaptiveThinking: true } : {}) } : undefined;
+	const base = { magpiePricing: cost.magpiePricing, id: entry.id, name, provider: "magpie" as const, api, baseUrl };
+	const caps = { reasoning: entry.reasoning === true || efforts.length > 0, input, contextWindow, maxTokens, cost };
+	const extra = {
+		...(tiers.length ? { magpieServiceTiers: tiers } : {}),
+		...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+		...(compat ? { compat } : {}),
+	};
+	return { ...base, ...caps, ...extra } as Model<MagpieApi>;
 }
 
-export function parseModels(value: unknown, origin: string, resolvePricing = createMagpiePricingResolver()): MagpieModel[] {
+export function parseModels(value: unknown, origin: string, resolvePricing = createMagpiePricingResolver()): aliases.MagpieModel[] {
 	if (!object(value) || !Array.isArray(value.data)) throw new Error("Magpie returned an invalid model catalog.");
 	const models: Model<MagpieApi>[] = [];
 	const seen = new Set<string>();
 	for (const entry of value.data) {
 		if (!object(entry) || typeof entry.id !== "string" || !entry.id.trim() || seen.has(entry.id)) continue;
-		const modalities = object(entry.modalities) ? entry.modalities : {};
-		const output = strings(modalities.output);
-		if (output.length && !output.includes("text") && output.some(v => v === "image" || v === "audio")) continue;
-		const endpoints = strings(entry.native_endpoints);
-		const serviceTiers = Array.isArray(entry.service_tiers) ? entry.service_tiers.flatMap(tier =>
-			typeof tier === "string" ? [tier] : object(tier) && typeof tier.id === "string" ? [tier.id] : [],
-		) : [];
-		const api = endpoints.includes("/v1/responses") ? "openai-responses" :
-			endpoints.includes("/v1/messages") ? "anthropic-messages" : "openai-completions";
-		const efforts = Array.isArray(entry.supported_reasoning_levels)
-			? entry.supported_reasoning_levels.flatMap(v => object(v) && typeof v.effort === "string" ? [v.effort] : []) : [];
-		if (!efforts.length) efforts.push(...strings(entry.reasoning_levels));
-		// Match Magpie's gateway/anthropic.go Claude version recognition, not all Messages models.
-		const version = entry.id.toLowerCase().match(/(?:^|[^a-z0-9])(?:claude-)?(?:opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:[-.](\d{1,2}))?(?:[^0-9]|$)|claude-(\d+)(?:[-.](\d))?-(?:opus|sonnet|haiku)/);
-		const claude = /(?:^|[/.:-])claude-/i.test(entry.id) || version !== null;
-		const major = Number(version?.[3] ?? version?.[1]);
-		const minor = Number(version?.[4] ?? version?.[2] ?? 0);
-		const adaptive = api === "anthropic-messages" && version !== null && (major > 4 || major === 4 && minor >= 6);
-		let thinkingLevelMap: ThinkingLevelMap | undefined;
-		if (efforts.length) {
-			thinkingLevelMap = {};
-			for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const) {
-				const effort = level === "off" ? "none" : level;
-				thinkingLevelMap[level] = efforts.includes(effort) ? effort : null;
-			}
-			if (api === "anthropic-messages" && claude && thinkingLevelMap.off === null) delete thinkingLevelMap.off;
-		}
-		const contextWindow = limit(entry.context_window, 32768);
-		const cost = resolvePricing(entry.id);
-		models.push({
-			magpiePricing: cost.magpiePricing,
-			id: entry.id, name: typeof entry.display_name === "string" && entry.display_name.trim() ? entry.display_name : entry.id,
-			provider: "magpie", api, baseUrl: api === "anthropic-messages" ? origin : `${origin}/v1`,
-			...(serviceTiers.length ? { magpieServiceTiers: [...new Set(serviceTiers)] } : {}),
-			reasoning: entry.reasoning === true || efforts.length > 0,
-			...(thinkingLevelMap ? { thinkingLevelMap } : {}),
-			...(api !== "openai-responses" ? { compat: {
-				sendSessionAffinityHeaders: true,
-				...(adaptive ? { forceAdaptiveThinking: true } : {}),
-			} } : {}),
-			input: strings(modalities.input).includes("image") ? ["text", "image"] : ["text"],
-			contextWindow, maxTokens: Math.min(contextWindow, limit(entry.max_output_tokens, 4096)),
-			cost,
-		} as Model<MagpieApi>);
+		const parsed = parseEntry(entry as Record<string, unknown> & { id: string }, origin, resolvePricing);
+		if (!parsed) continue;
+		models.push(parsed);
 		seen.add(entry.id);
 	}
 	if (!models.length) throw new Error("Magpie returned no usable chat models; keeping the previous catalog.");
-	const routed = addMagpieModelAliases(models, value.data);
-	const advertisedEndpoints = new Set(value.data.flatMap(entry => object(entry) && strings(entry.native_endpoints).length ? [entry.id] : []));
+	const routed = aliases.addMagpieModelAliases(models, value.data);
+	const advertised = new Set(value.data.flatMap((e) => (object(e) && strings(e.native_endpoints).length ? [e.id] : [])));
 	const concreteApis = new Map<string, Set<MagpieApi>>();
-	for (const model of routed) {
-		if (model.magpieRoute?.group || model.magpieAliasTarget) continue;
-		const name = magpieModelName(model.id);
-		if (!name) continue;
-		const apis = concreteApis.get(name) ?? new Set<MagpieApi>();
-		apis.add(model.api);
-		concreteApis.set(name, apis);
+	for (const m of routed) {
+		const name = !m.magpieRoute?.group && !m.magpieAliasTarget ? magpieModelName(m.id) : undefined;
+		if (name) (concreteApis.get(name) ?? concreteApis.set(name, new Set()).get(name)!).add(m.api);
 	}
-	return routed.map(model => {
-		// Groups omit native_endpoints because members can use different protocols.
-		// Choose the client wire from unanimous same-name concrete routes, without
-		// changing the group target or borrowing its members' limits/capabilities.
-		const apis = concreteApis.get(magpieModelName(model.id) ?? "");
-		if (!model.magpieRoute?.group || advertisedEndpoints.has(model.magpieAliasTarget ?? model.id) ||
-			apis?.size !== 1 || !apis.has("openai-responses")) return model;
-		return { ...model, api: "openai-responses" as const, compat: undefined };
+	return routed.map((m) => {
+		const apis = concreteApis.get(magpieModelName(m.id) ?? "");
+		return m.magpieRoute?.group && !advertised.has(m.magpieAliasTarget ?? m.id) && apis?.size === 1 && apis.has("openai-responses")
+			? { ...m, api: "openai-responses" as const, compat: undefined }
+			: m;
 	});
 }
 
@@ -133,18 +121,15 @@ export async function discoverModels(config: Config, signal?: AbortSignal, allow
 	assertNativeCatalog();
 	if (!config.apiKey) throw new Error("MAGPIE_API_KEY is required for a non-loopback gateway.");
 	const bounded = AbortSignal.any([AbortSignal.timeout(DISCOVERY_TIMEOUT_MS), ...(signal ? [signal] : [])]);
-	let response: Response;
 	let body: unknown;
 	try {
 		bounded.throwIfAborted();
-		response = await fetch(`${config.origin}/v1/models`, {
-			headers: { Authorization: `Bearer ${config.apiKey}` }, signal: bounded, redirect: "error",
-		});
-		if (!response.ok) throw new Error(`HTTP ${response.status}`);
-		body = await response.json();
+		const init: RequestInit = { headers: { Authorization: `Bearer ${config.apiKey}` }, signal: bounded, redirect: "error" };
+		const res = await fetch(`${config.origin}/v1/models`, init);
+		if (!res.ok) throw new Error(`HTTP ${res.status}`);
+		body = await res.json();
 		bounded.throwIfAborted();
 	} catch {
-		// Never expose fetch errors or response bodies: either can contain credentials.
 		if (bounded.aborted) throw new Error(signal?.aborted ? "Magpie discovery cancelled." : "Magpie discovery timed out.");
 		throw new Error("Magpie model discovery failed; check gateway availability, credentials, and /v1/models response.");
 	}
@@ -155,7 +140,7 @@ export async function discoverModels(config: Config, signal?: AbortSignal, allow
 	signal?.throwIfAborted();
 	if (!catalogPricing) return models;
 	const bundled = createMagpiePricingResolver();
-	return parseModels(body, config.origin, id => catalogPricing(id) ?? bundled(id));
+	return parseModels(body, config.origin, (id) => catalogPricing(id) ?? bundled(id));
 }
 
 export function createMagpieProvider(
@@ -165,171 +150,156 @@ export function createMagpieProvider(
 	preserveScope: () => boolean = () => false,
 	catalogs?: MagpieCatalogs,
 ): Provider<MagpieApi> {
-	// Keep raw ambient values separate from saved credentials and loopback defaults.
 	const ambient = { MAGPIE_BASE_URL: env.MAGPIE_BASE_URL, MAGPIE_API_KEY: env.MAGPIE_API_KEY };
-	const connection = (credential?: ApiKeyCredential) => readConfig({
-		MAGPIE_BASE_URL: credential?.env?.MAGPIE_BASE_URL ?? ambient.MAGPIE_BASE_URL,
-		MAGPIE_API_KEY: credential?.key ?? ambient.MAGPIE_API_KEY,
-	});
+	const connection = (cred?: ApiKeyCredential) =>
+		readConfig({
+			MAGPIE_BASE_URL: cred?.env?.MAGPIE_BASE_URL ?? ambient.MAGPIE_BASE_URL,
+			MAGPIE_API_KEY: cred?.key ?? ambient.MAGPIE_API_KEY,
+		});
 	let current = connection();
 	let storedIdentity: string | undefined;
 	let catalog = catalogs?.(current.origin, current.apiKey, storedIdentity) ?? emptyMagpieCatalog();
 	let epoch = 0;
-	const adoptCatalog = (config: Config, identity: string | undefined) => {
-		current = config;
-		storedIdentity = identity;
-		catalog = catalogs?.(config.origin, config.apiKey, identity) ?? emptyMagpieCatalog();
+	const adoptCatalog = (config: Config, identity: string | undefined, publishSearch: boolean) => {
+		[current, storedIdentity, catalog] = [config, identity, catalogs?.(config.origin, config.apiKey, identity) ?? emptyMagpieCatalog()];
 		epoch++;
-	};
-	const requestModel = (selected: Model<MagpieApi>) => {
-		const model = resolveMagpieAlias(selected);
-		return model.api === "anthropic-messages"
-			? { ...model, baseUrl: model.baseUrl.replace(/\/v1\/?$/, "") } : model;
+		if (publishSearch)
+			publishConnection?.(identity !== undefined && config.apiKey ? { origin: config.origin, apiKey: config.apiKey } : undefined);
 	};
 	const apis = createMagpieStreams();
-	return {
-		id: "magpie", name: "Magpie",
-		auth: { apiKey: {
-			name: "Magpie API key",
-			async login(interaction) {
-				assertNativeCatalog();
-				const { signal } = interaction;
-				const check = () => { if (signal.aborted) throw new Error("Magpie login cancelled."); };
-				check();
-				const url = await interaction.prompt({ type: "text", message: `Gateway URL (blank uses ${current.origin})`, placeholder: current.origin, signal });
-				check();
-				const origin = readConfig({ MAGPIE_BASE_URL: url.trim() || current.origin }).origin;
-				if (isPlainRemote(origin)) {
-					interaction.notify({
-						type: "info",
-						message: `Warning: ${origin} uses plain HTTP to a non-loopback host, so the API key will travel unencrypted. Use HTTPS for remote gateways.`,
-					});
-				}
-				const key = await interaction.prompt({ type: "secret", message: "Gateway API key (blank uses magpie-pi on loopback only)", signal });
-				check();
-				const config = readConfig({ MAGPIE_BASE_URL: origin, MAGPIE_API_KEY: key });
-				interaction.notify({ type: "progress", message: "Validating Magpie connection…" });
-				await discoverModels(config, signal, true);
-				check();
-				return { type: "api_key", key: config.apiKey, env: { MAGPIE_BASE_URL: origin } };
-			},
-			async resolve({ credential, ctx, signal }) {
-				assertNativeCatalog();
-				signal.throwIfAborted();
-				const config = readConfig({
-					MAGPIE_BASE_URL: credential?.env?.MAGPIE_BASE_URL ?? ambient.MAGPIE_BASE_URL ?? await ctx.env("MAGPIE_BASE_URL"),
-					MAGPIE_API_KEY: credential?.key ?? ambient.MAGPIE_API_KEY ?? await ctx.env("MAGPIE_API_KEY"),
-				});
-				signal.throwIfAborted();
-				if (!config.apiKey) return undefined;
-				return { auth: { apiKey: config.apiKey, baseUrl: `${config.origin}/v1` },
-					env: { MAGPIE_BASE_URL: config.origin }, source: "Magpie API key" };
-			},
-		} },
-		getModels: () => catalog.models,
-		filterModels: models => selectMagpiePickerModels(models, preserveScope()),
-		filterAllModels: models => selectMagpiePickerModels(models, preserveScope()),
-		async refreshModels(context) {
-			assertNativeCatalog();
-			const config = connection(context.credential?.type === "api_key" ? context.credential : undefined);
-			context.signal.throwIfAborted();
-			if (!context.allowNetwork) {
-				const credential = context.credential?.type === "api_key" ? context.credential : undefined;
-				const identity = credential ? JSON.stringify([credential.key, credential.env?.MAGPIE_BASE_URL]) : undefined;
-				// Native Models runs this raw-credential phase before resolved network auth.
-				// Only this phase can establish/remove stored provenance: ambient auth must
-				// never enable MCP, and must not clear a retained effective-key catalog.
-				if (identity !== storedIdentity) {
-					await context.publish({ update: () => {
-						adoptCatalog(config, identity);
-						publishConnection?.(credential && config.apiKey ? { origin: config.origin, apiKey: config.apiKey } : undefined);
-					} });
-				}
-				return;
-			}
-			if (config.origin !== current.origin || config.apiKey !== current.apiKey) {
-				const before = epoch;
-				let adopted = false;
-				const accepted = await context.publish({ update: () => {
-					if (epoch !== before) return;
-					adoptCatalog(config, storedIdentity);
-					adopted = true;
-					if (storedIdentity !== undefined) publishConnection?.(config.apiKey ? { origin: config.origin, apiKey: config.apiKey } : undefined);
-				} });
-				if (!accepted || !adopted) return;
-			}
-			if (!config.apiKey) return;
-			const pending = catalog;
+	const run = <K extends "stream" | "streamSimple">(
+		method: K,
+		model: Model<MagpieApi>,
+		context: Parameters<Provider<MagpieApi>[K]>[1],
+		options?: Parameters<Provider<MagpieApi>[K]>[2],
+	) => {
+		aliases.assertMagpieAliasRoute(model, catalog.models, context.messages);
+		const resolved = aliases.resolveMagpieAlias(model);
+		const reqModel = resolved.api === "anthropic-messages" ? { ...resolved, baseUrl: resolved.baseUrl.replace(/\/v1\/?$/, "") } : resolved;
+		const stream = apis[model.api][method](reqModel, aliases.magpieRequestContext(context), options as never);
+		return withMagpiePricing(stream, model, recordPricing);
+	};
+	const login: NonNullable<ApiKeyAuth["login"]> = async (interaction) => {
+		assertNativeCatalog();
+		const { signal } = interaction;
+		const check = () => {
+			if (signal.aborted) throw new Error("Magpie login cancelled.");
+		};
+		const ask = async (type: "text" | "secret", message: string, placeholder?: string) => {
+			check();
+			const ans = await interaction.prompt({ type, message, ...(placeholder ? { placeholder } : {}), signal });
+			check();
+			return ans;
+		};
+		const url = await ask("text", `Gateway URL (blank uses ${current.origin})`, current.origin);
+		const origin = readConfig({ MAGPIE_BASE_URL: url.trim() || current.origin }).origin;
+		if (isPlainRemote(origin)) {
+			const message = `Warning: ${origin} uses plain HTTP to a non-loopback host, so the API key will travel unencrypted. Use HTTPS for remote gateways.`;
+			interaction.notify({ type: "info", message });
+		}
+		const key = await ask("secret", "Gateway API key (blank uses magpie-pi on loopback only)");
+		const config = readConfig({ MAGPIE_BASE_URL: origin, MAGPIE_API_KEY: key });
+		interaction.notify({ type: "progress", message: "Validating Magpie connection…" });
+		await discoverModels(config, signal, true);
+		check();
+		return { type: "api_key", key: config.apiKey, env: { MAGPIE_BASE_URL: origin } };
+	};
+	const resolve: NonNullable<ApiKeyAuth["resolve"]> = async ({ credential, ctx, signal }) => {
+		assertNativeCatalog();
+		signal.throwIfAborted();
+		const config = readConfig({
+			MAGPIE_BASE_URL: credential?.env?.MAGPIE_BASE_URL ?? ambient.MAGPIE_BASE_URL ?? (await ctx.env("MAGPIE_BASE_URL")),
+			MAGPIE_API_KEY: credential?.key ?? ambient.MAGPIE_API_KEY ?? (await ctx.env("MAGPIE_API_KEY")),
+		});
+		signal.throwIfAborted();
+		if (!config.apiKey) return undefined;
+		const auth = { apiKey: config.apiKey, baseUrl: `${config.origin}/v1` };
+		return { auth, env: { MAGPIE_BASE_URL: config.origin }, source: "Magpie API key" };
+	};
+	const refreshModels: NonNullable<Provider<MagpieApi>["refreshModels"]> = async (context) => {
+		assertNativeCatalog();
+		const credential = context.credential?.type === "api_key" ? context.credential : undefined;
+		const config = connection(credential);
+		context.signal.throwIfAborted();
+		if (!context.allowNetwork) {
+			const identity = credential ? JSON.stringify([credential.key, credential.env?.MAGPIE_BASE_URL]) : undefined;
+			if (identity !== storedIdentity) await context.publish({ update: () => adoptCatalog(config, identity, true) });
+			return;
+		}
+		if (config.origin !== current.origin || config.apiKey !== current.apiKey) {
 			const before = epoch;
-			const generation = ++pending.generation;
-			const next = await discoverModels(config, context.signal);
-			context.signal.throwIfAborted();
-			await context.publish({ update: () => {
-				// Bootstrap publishers are outside Pi's refresh generation checks.
-				// A later discovery or credential change must supersede this result.
-				if (context.signal.aborted || epoch !== before || catalog !== pending || pending.generation !== generation) return;
-				pending.models = next;
-			} });
-		},
-		stream: (model, context, options) => {
-			assertMagpieAliasRoute(model, catalog.models, context.messages);
-			return withMagpiePricing(apis[model.api].stream(requestModel(model), magpieRequestContext(context), options), model, recordPricing);
-		},
-		streamSimple: (model, context, options) => {
-			assertMagpieAliasRoute(model, catalog.models, context.messages);
-			return withMagpiePricing(apis[model.api].streamSimple(requestModel(model), magpieRequestContext(context), options), model, recordPricing);
-		},
+			let adopted = false;
+			const ok = await context.publish({
+				update: () => {
+					if (epoch !== before) return;
+					adoptCatalog(config, storedIdentity, storedIdentity !== undefined);
+					adopted = true;
+				},
+			});
+			if (!ok || !adopted) return;
+		}
+		if (!config.apiKey) return;
+		const [pending, before, generation] = [catalog, epoch, ++catalog.generation];
+		const next = await discoverModels(config, context.signal);
+		context.signal.throwIfAborted();
+		await context.publish({
+			update: () => {
+				if (!context.signal.aborted && epoch === before && catalog === pending && pending.generation === generation) pending.models = next;
+			},
+		});
+	};
+	const filter = (models: Model<MagpieApi>[]) => selectMagpiePickerModels(models, preserveScope());
+	return {
+		id: "magpie",
+		name: "Magpie",
+		auth: { apiKey: { name: "Magpie API key", login, resolve } },
+		getModels: () => catalog.models,
+		filterModels: filter,
+		filterAllModels: filter,
+		refreshModels,
+		stream: (m, c, o) => run("stream", m, c, o),
+		streamSimple: (m, c, o) => run("streamSimple", m, c, o),
 	};
 }
 
 export default async function magpie(pi: ExtensionAPI): Promise<void> {
 	assertNativeCatalog();
 	const preserveScope = () => hasConfiguredModelScope(() => pi.getSettings());
-	const provider = createMagpieProvider(process.env, connection => {
-		if (connection) pi.registerMcpServer(MAGPIE_SEARCH_SERVER, magpieSearchConfig(connection));
-		else pi.unregisterMcpServer(MAGPIE_SEARCH_SERVER);
-	}, pricing => {
-		// Pi's split-summary usage merger drops extension fields. Keep provenance
-		// on the session branch as well, without counting the usage twice.
-		pi.appendEntry("magpie-pricing", { pricing });
-	}, preserveScope, sharedMagpieCatalogs(getAgentDir()));
+	const onConn = (c: MagpieSearchConnection | undefined) =>
+		c ? pi.registerMcpServer(MAGPIE_SEARCH_SERVER, magpieSearchConfig(c)) : pi.unregisterMcpServer(MAGPIE_SEARCH_SERVER);
+	const record = (pricing: MagpiePricing) => pi.appendEntry("magpie-pricing", { pricing });
+	const provider = createMagpieProvider(process.env, onConn, record, preserveScope, sharedMagpieCatalogs(getAgentDir()));
 	const credential = readStoredCredential("magpie");
-	// Validate saved configuration outside the best-effort network refresh.
-	if (credential?.type === "api_key") readConfig({ ...process.env, ...credential.env, MAGPIE_API_KEY: credential.key ?? process.env.MAGPIE_API_KEY });
+	if (credential?.type === "api_key")
+		readConfig({ ...process.env, ...credential.env, MAGPIE_API_KEY: credential.key ?? process.env.MAGPIE_API_KEY });
 	try {
-		// Match Pi's CLI flag semantics; --offline normalizes PI_OFFLINE to "1" before loading.
 		const offline = ["1", "true", "yes"].includes(process.env.PI_OFFLINE?.toLowerCase() ?? "");
-		const context = { credential, allowNetwork: false, signal: new AbortController().signal,
-			publish: async ({ update }: { update?: () => void }) => { update?.(); return true; } };
-		await provider.refreshModels!(context);
-		if (!offline) await provider.refreshModels!({ ...context, allowNetwork: true });
+		const publish = async ({ update }: { update?: () => void }) => (update?.(), true);
+		const ctx = { credential, allowNetwork: false, signal: new AbortController().signal, publish };
+		await provider.refreshModels!(ctx);
+		if (!offline) await provider.refreshModels!({ ...ctx, allowNetwork: true });
 	} catch {
-		// Optional gateway may be stopped. /model retries and reports discovery errors.
+		/* Optional gateway may be stopped. /model retries and reports discovery errors. */
 	}
 	pi.registerProvider(provider);
-	pi.registerCommand("magpie-refresh", {
-		description: "Refresh Magpie's model list immediately",
-		async handler(_args, ctx) {
-			pi.appendEntry("pi-extensions.command", { command: "magpie-refresh", kind: "extension", extension: "magpie-provider" });
-			try {
-				const result = await ctx.modelRegistry.refresh({
-					providers: ["magpie"], allowNetwork: true, force: true, signal: ctx.signal,
-				});
-				if (result.aborted) {
-					ctx.ui.notify("Magpie model refresh cancelled.", "warning");
-					return;
-				}
-				if (result.errors.has("magpie")) throw new Error("Magpie refresh failed");
-				const count = selectMagpiePickerModels(ctx.modelRegistry.getAll().filter(model => model.provider === "magpie"), preserveScope()).length;
-				ctx.ui.notify(count
-					? `Magpie model list refreshed: ${count} model${count === 1 ? "" : "s"}.`
-					: "No Magpie models available. Configure the gateway with /login magpie, then retry /magpie-refresh.",
-					count ? "info" : "warning");
-			} catch {
-				ctx.ui.notify("Magpie model refresh failed; check gateway availability, /login magpie credentials, and models.json configuration.", "error");
-			}
-		},
-	});
+	const handleRefresh: Parameters<ExtensionAPI["registerCommand"]>[1]["handler"] = async (_args, ctx) => {
+		pi.appendEntry("pi-extensions.command", { command: "magpie-refresh", kind: "extension", extension: "magpie-provider" });
+		try {
+			const res = await ctx.modelRegistry.refresh({ providers: ["magpie"], allowNetwork: true, force: true, signal: ctx.signal });
+			if (res.aborted) return ctx.ui.notify("Magpie model refresh cancelled.", "warning");
+			if (res.errors.has("magpie")) throw new Error("Magpie refresh failed");
+			const models = ctx.modelRegistry.getAll().filter((m) => m.provider === "magpie");
+			const count = selectMagpiePickerModels(models, preserveScope()).length;
+			const msg = count
+				? `Magpie model list refreshed: ${count} model${count === 1 ? "" : "s"}.`
+				: "No Magpie models available. Configure the gateway with /login magpie, then retry /magpie-refresh.";
+			ctx.ui.notify(msg, count ? "info" : "warning");
+		} catch {
+			const err = "Magpie model refresh failed; check gateway availability, /login magpie credentials, and models.json configuration.";
+			ctx.ui.notify(err, "error");
+		}
+	};
+	pi.registerCommand("magpie-refresh", { description: "Refresh Magpie's model list immediately", handler: handleRefresh });
 	registerMagpieCompaction(pi);
 	registerMagpieFast(pi);
 	registerMagpieAutoContinue(pi);

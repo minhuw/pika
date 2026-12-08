@@ -1,23 +1,12 @@
 import { createHash } from "node:crypto";
+import { isRecord } from "./util.ts";
 
 const LONG_STRING = 2048;
 
-export interface SplitPayload {
-	skeleton: unknown;
-	/** Every referenced hash, in order of first appearance. */
-	blocks: string[];
-	/** Block text by hash. */
-	data: Map<string, string>;
-}
+export interface SplitPayload { skeleton: unknown; blocks: string[]; data: Map<string, string> }
+export const sha256 = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
 
-export function sha256(text: string): string {
-	return createHash("sha256").update(text, "utf8").digest("hex");
-}
-
-/**
- * Splits a JSON-round-tripped payload: each element of a top-level array becomes a block, and so
- * does each top-level string longer than 2048 characters. Everything else stays in the skeleton.
- */
+/** Splits top-level array elements and top-level strings over 2048 chars into content-addressed blocks. */
 export function splitPayload(payload: unknown): SplitPayload {
 	const blocks: string[] = [];
 	const data = new Map<string, string>();
@@ -26,12 +15,10 @@ export function splitPayload(payload: unknown): SplitPayload {
 		if (!data.has(hash)) { data.set(hash, text); blocks.push(hash); }
 		return hash;
 	};
-	if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-		return { skeleton: payload ?? null, blocks, data };
-	}
+	if (!isRecord(payload)) return { skeleton: payload ?? null, blocks, data };
 	const skeleton: Record<string, unknown> = {};
-	for (const [key, value] of Object.entries(payload as Record<string, unknown>)) {
-		if (Array.isArray(value)) skeleton[key] = value.map((element) => ({ $pika: add(JSON.stringify(element)) }));
+	for (const [key, value] of Object.entries(payload)) {
+		if (Array.isArray(value)) skeleton[key] = value.map((el) => ({ $pika: add(JSON.stringify(el)) }));
 		else if (typeof value === "string" && value.length > LONG_STRING) skeleton[key] = { $pika: add(value), $type: "string" };
 		else skeleton[key] = value;
 	}

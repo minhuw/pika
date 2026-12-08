@@ -1,157 +1,239 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { createModelsDevPricingResolver, loadModelsDevPricing, MODELS_DEV_URL, modelsDevPrices, PRICING_MAX_BYTES, PRICING_TTL_MS } from "../catalog-pricing.ts";
-import { priceCatalog } from "./helpers/price-catalog.ts";
+import { calculateCost } from "@earendil-works/pi-ai";
+import { expect, it, vi } from "vitest";
+import * as cp from "../catalog-pricing.ts";
+import { createMagpieProvider, discoverModels, readConfig } from "../index.ts";
+import * as fx from "./helpers/fixtures.ts";
+
+const pm = (id: string, name: string, cost: Record<string, unknown>) => ({ id, name, cost });
+const pro = { input: 2, output: 10, cache_read: 0.2, cache_write: 2 };
+const priceCatalog = () => {
+	const m1 = pm("kimi-k3.1-pro", "Kimi K3.1 Pro", { ...pro });
+	const m2 = pm("kimi-k3.1-pro-highspeed", "Kimi K3.1 Pro Highspeed", { ...pro, input: 4, output: 20, cache_write: 4 });
+	const p1 = pm("k3.1-pro", "Kimi K3.1 Pro", { input: 0, output: 0 });
+	const p2 = pm("k3.1-pro-highspeed", "Kimi K3.1 Pro Highspeed", { input: 0, output: 0 });
+	return {
+		moonshotai: { models: { "kimi-k3.1-pro": m1, "kimi-k3.1-pro-highspeed": m2 } },
+		"coding-plan": { models: { "k3.1-pro": p1, "k3.1-pro-highspeed": p2 } },
+		reseller: { models: { "kimi-k3.1-pro": pm("kimi-k3.1-pro", "Kimi K3.1 Pro", { input: 3.75, output: 18.75 }) } },
+		another: { models: { "kimi-k3.1-pro": pm("kimi-k3.1-pro", "Kimi K3.1 Pro", { ...pro }) } },
+		newlab: { models: { unfamiliar: pm("unfamiliar", "Unfamiliar", { input: 7, output: 9 }) } },
+	};
+};
 
 const regular = { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2, magpiePricing: "estimate" };
-let directory: string;
-beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), "magpie-prices-")); });
-afterEach(async () => { vi.unstubAllGlobals(); vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true }); });
-function http(value: unknown = priceCatalog()) {
-	const fetch = vi.fn(async () => Response.json(value));
-	vi.stubGlobal("fetch", fetch);
-	return fetch;
-}
-async function cache(stale = false) {
-	await writeFile(join(directory, "magpie-prices.json"), JSON.stringify({ version: 2, fetchedAt: Date.now() - (stale ? PRICING_TTL_MS + 1000 : 1000), prices: modelsDevPrices(priceCatalog()) }));
-}
-it("matches model names and display-name aliases regardless of route prefixes or provider metadata", () => {
-	const resolve = createModelsDevPricingResolver(priceCatalog());
-	for (const prefix of ["", "anthropic/", "codex/", "unknown/nested/group/"]) {
-		for (const name of ["kimi-k3.1-pro", "k3.1-pro", "k3.1-pro@500k"]) expect(resolve(prefix + name)).toEqual(regular);
-		for (const name of ["kimi-k3.1-pro-highspeed", "k3.1-pro-highspeed"]) {
-			expect(resolve(prefix + name)).toEqual({ ...regular, input: 4, output: 20, cacheWrite: 4 });
-		}
+const temp = fx.useTempAgentDir("magpie-prices-");
+const cachePath = () => join(temp.dir, "magpie-prices.json");
+const load = (dir = temp.dir, sig?: AbortSignal) => cp.loadModelsDevPricing(sig, dir);
+const writeCache = (stale = false) => {
+	const fetchedAt = Date.now() - (stale ? cp.PRICING_TTL_MS + 1000 : 1000);
+	return writeFile(cachePath(), JSON.stringify({ version: 2, fetchedAt, prices: cp.modelsDevPrices(priceCatalog()) }));
+};
+
+it("resolves aliases, tiers, legacy context_over_200k, invalid costs, ties, and renamed providers", () => {
+	const resolve = cp.createModelsDevPricingResolver(priceCatalog());
+	for (const p of ["", "anthropic/", "codex/", "unknown/nested/group/"]) {
+		for (const n of ["kimi-k3.1-pro", "k3.1-pro", "k3.1-pro@500k"]) expect(resolve(p + n)).toEqual(regular);
+		for (const n of ["kimi-k3.1-pro-highspeed", "k3.1-pro-highspeed"])
+			expect(resolve(p + n)).toEqual({ ...regular, input: 4, output: 20, cacheWrite: 4 });
 	}
 	expect(resolve("unfamiliar")).toMatchObject({ input: 7, output: 9, cacheRead: 0, cacheWrite: 0 });
-	for (const name of ["Kimi-k3.1-pro", "k3.1", "k3.1-pro-fast", "k3.1-pro-20260101", "k3.1-pro "]) expect(resolve(name)).toBeUndefined();
-	const cost = resolve("k3.1-pro")!; cost.input = 99;
+	for (const n of ["Kimi-k3.1-pro", "k3.1", "k3.1-pro-fast", "k3.1-pro-20260101", "k3.1-pro "]) expect(resolve(n)).toBeUndefined();
+	const copy = resolve("k3.1-pro")!;
+	copy.input = 99;
 	expect(resolve("k3.1-pro")).toEqual(regular);
-});
-it("prefers an exact @ catalog price over its base and copies context tiers", () => {
-	const tiered = { input: 2, output: 10, cache_read: 0.2, cache_write: 2,
-		tiers: [{ input: 4, output: 20, cache_read: 0.4, cache_write: 5, tier: { type: "context", size: 200000 } }] };
-	const resolve = createModelsDevPricingResolver({
-		lab: { models: {
-			"grok-4.7": { id: "grok-4.7", name: "Grok 4.7", cost: tiered },
-			priced: { id: "priced", name: "Priced base", cost: { input: 1, output: 1 } },
-			"priced@500k": { id: "priced@500k", name: "Priced parameter", cost: { input: 9, output: 9, cache_read: 1, cache_write: 1 } },
-		} },
-		tieA: { models: { "tied@500k": { id: "tied@500k", name: "Tied parameter", cost: { input: 1, output: 1 } } } },
-		tieB: { models: { "tied@500k": { id: "tied@500k", name: "Tied parameter", cost: { input: 2, output: 2 } } } },
-		base: { models: { tied: { id: "tied", name: "Tied base", cost: { input: 3, output: 3 } } } },
-	});
+
+	const tiered = { ...pro, tiers: [{ input: 4, output: 20, cache_read: 0.4, cache_write: 5, tier: { type: "context", size: 200000 } }] };
+	const p500 = pm("priced@500k", "Priced parameter", { input: 9, output: 9, cache_read: 1, cache_write: 1 });
+	const labM = {
+		"grok-4.7": pm("grok-4.7", "Grok 4.7", tiered),
+		priced: pm("priced", "Priced base", { input: 1, output: 1 }),
+		"priced@500k": p500,
+	};
+	const tieA = { models: { "tied@500k": pm("tied@500k", "Tied parameter", { input: 1, output: 1 }) } };
+	const tieB = { models: { "tied@500k": pm("tied@500k", "Tied parameter", { input: 2, output: 2 }) } };
+	const base = { models: { tied: pm("tied", "Tied base", { input: 3, output: 3 }) } };
+	const r2 = cp.createModelsDevPricingResolver({ lab: { models: labM }, tieA, tieB, base });
 	const tiers = [{ input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5, inputTokensAbove: 200000 }];
-	const fallback = resolve("lab/grok-4.7@500k")!;
-	expect(fallback).toEqual({ input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2, magpiePricing: "estimate", tiers });
-	fallback.tiers![0].input = 999;
-	fallback.tiers!.push({ ...fallback.tiers![0], inputTokensAbove: 900000 });
-	expect(resolve("grok-4.7")!.tiers).toEqual(tiers);
-	expect(resolve("vendor/priced@500k")).toEqual({ input: 9, output: 9, cacheRead: 1, cacheWrite: 1, magpiePricing: "estimate" });
-	expect(resolve("priced")).toEqual({ input: 1, output: 1, cacheRead: 0, cacheWrite: 0, magpiePricing: "estimate" });
-	expect(resolve("tied@500k")).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, magpiePricing: "unavailable" });
-	expect(resolve("tied")).toEqual({ input: 3, output: 3, cacheRead: 0, cacheWrite: 0, magpiePricing: "estimate" });
-});
-it("preserves explicit thresholds, authoritative tiers, and legacy context rates", () => {
-	const value: any = priceCatalog();
-	delete value.another; delete value.reseller;
-	const cost = value.moonshotai.models["kimi-k3.1-pro"].cost;
-	cost.tiers = [{ input: 5, output: 25, tier: { type: "context", size: 272000 } }];
-	cost.context_over_200k = { input: 99, output: 99 };
-	expect(createModelsDevPricingResolver(value)("k3.1-pro")?.tiers).toEqual([{ input: 5, output: 25, cacheRead: 0, cacheWrite: 0, inputTokensAbove: 272000 }]);
-	delete cost.tiers;
-	expect(createModelsDevPricingResolver(value)("k3.1-pro")?.tiers?.[0].inputTokensAbove).toBe(200000);
-});
-it.each([
-	{ input: -1, output: 1 }, { input: NaN, output: 1 }, { input: 1, output: Infinity }, { input: "2", output: 1 },
-	{ input: 1, output: 1, cache_read: -1 }, { input: 1, output: 1, cache_write: null },
-	{ input: 1, output: 1, tiers: [{ input: 1, output: 1, tier: { type: "time", size: 100 } }] },
-	{ input: 1, output: 1, tiers: [{ input: 1, output: 1, tier: { type: "context", size: 0 } }] },
-	{ input: 1, output: 1, tiers: [{ input: 1, output: 1, tier: { type: "context", size: 1.2 } }] },
-	{ input: 1, output: 1, tiers: [{ input: 1, output: 1, cache_read: Infinity, tier: { type: "context", size: 100 } }] },
-	{ input: 1, output: 1, tiers: [{ input: 1, output: 1, tier: { type: "context", size: 100 } }, { input: 2, output: 2, tier: { type: "context", size: 100 } }] },
-	{ input: 1, output: 1, context_over_200k: { input: 2 } },
-])("leaves invalid prices and unsupported tiers unavailable: %j", cost => {
-	const value: any = priceCatalog();
-	delete value.another; delete value.reseller;
-	value.moonshotai.models["kimi-k3.1-pro"].cost = cost;
-	expect(createModelsDevPricingResolver(value)("k3.1-pro")?.magpiePricing).toBe("unavailable");
-});
-it("chooses the most common paid rates, leaving ties unavailable regardless of catalog order", () => {
-	const a = { models: { duplicate: { id: "duplicate", name: "Duplicate", cost: { input: 1, output: 2 } } } };
-	const b = structuredClone(a); b.models.duplicate.cost.input = 2;
-	const c = structuredClone(b);
-	const plan = structuredClone(a); plan.models.duplicate.cost = { input: 0, output: 0 };
-	for (const value of [{ a, b }, { b, a }]) {
-		expect(createModelsDevPricingResolver(value)("duplicate")?.magpiePricing).toBe("unavailable");
-	}
-	for (const value of [{ a, b, c, plan }, { plan, c, b, a }]) {
-		expect(createModelsDevPricingResolver(value)("duplicate")).toMatchObject({ input: 2, output: 2, magpiePricing: "estimate" });
-	}
-	expect(createModelsDevPricingResolver({ plan })("duplicate")).toMatchObject({ input: 0, output: 0, magpiePricing: "estimate" });
-});
-it("uses only names even when providers are renamed and canonical metadata is absent or misleading", () => {
-	const value: any = priceCatalog();
-	value.moonshotai.models["kimi-k3.1-pro-highspeed"].canonical_model_id = "irrelevant/regular";
-	value["coding-plan"].models["k3.1-pro"].canonical_model_id = { malformed: true };
-	const renamed = Object.fromEntries(Object.values(value).map((data, i) => [`unknown-${i}`, data]));
-	expect(modelsDevPrices(renamed)).toEqual(modelsDevPrices(priceCatalog()));
-});
-it("fetches without gateway credentials, persists only prices atomically, and reuses fresh disk cache", async () => {
-	const fetch = http();
-	expect((await loadModelsDevPricing(undefined, directory))!("x/k3.1-pro")).toEqual(regular);
-	expect(fetch).toHaveBeenCalledExactlyOnceWith(MODELS_DEV_URL, { signal: expect.any(AbortSignal), redirect: "error", credentials: "omit" });
-	const saved = JSON.parse(await readFile(join(directory, "magpie-prices.json"), "utf8"));
-	expect(saved).toEqual({ version: 2, fetchedAt: expect.any(Number), prices: modelsDevPrices(priceCatalog()) });
-	expect(await readdir(directory)).toEqual(["magpie-prices.json"]);
-	expect((await loadModelsDevPricing(undefined, directory))!("k3.1-pro")).toEqual(regular);
-	expect(fetch).toHaveBeenCalledOnce();
-});
-it.each(["network", "http", "json", "validation", "empty", "header-cap", "body-cap"])("uses stale validated cache after %s failure", async mode => {
-	await cache(true);
-	vi.stubGlobal("fetch", vi.fn(async () => {
-		if (mode === "network") throw new Error("offline");
-		if (mode === "http") return new Response(null, { status: 503 });
-		if (mode === "json") return new Response("{");
-		if (mode === "validation") return Response.json({ providers: {} });
-		if (mode === "empty") return Response.json({});
-		if (mode === "header-cap") return new Response("{}", { headers: { "content-length": String(PRICING_MAX_BYTES + 1) } });
-		return new Response(new Uint8Array(PRICING_MAX_BYTES + 1));
-	}));
-	const original = await readFile(join(directory, "magpie-prices.json"), "utf8");
-	expect((await loadModelsDevPricing(undefined, directory))!("k3.1-pro")).toEqual(regular);
-	expect(await readFile(join(directory, "magpie-prices.json"), "utf8")).toBe(original);
-});
-it.each(["{", '{"version":2,"fetchedAt":1,"prices":{"bad":{"input":-1}}}', '{"version":1,"fetchedAt":1,"prices":{}}'])("ignores corrupt cache %s and replaces it", async content => {
-	await writeFile(join(directory, "magpie-prices.json"), content); http();
-	expect((await loadModelsDevPricing(undefined, directory))!("k3.1-pro")).toEqual(regular);
-	expect(JSON.parse(await readFile(join(directory, "magpie-prices.json"), "utf8")).version).toBe(2);
-});
-it.each(["headers", "body"])("bounds a stalled %s request and retains stale pricing", async mode => {
-	await cache(true);
-	vi.stubGlobal("fetch", vi.fn(() => mode === "headers" ? new Promise(() => {}) : Promise.resolve(new Response(new ReadableStream({ start() {} })))));
-	expect((await loadModelsDevPricing(undefined, directory))!("k3.1-pro")).toEqual(regular);
-}, 5000);
-it("returns no source without usable cache when offline, and tolerates unwritable persistence", async () => {
-	vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("offline"); }));
-	expect(await loadModelsDevPricing(undefined, directory)).toBeUndefined();
-	const file = join(directory, "not-a-directory"); await writeFile(file, "fixture"); http();
-	expect((await loadModelsDevPricing(undefined, file))!("k3.1-pro")).toEqual(regular);
-});
-it("honors pre-existing and in-flight caller cancellation without writing a snapshot", async () => {
-	const controller = new AbortController(); const fetch = http(); controller.abort();
-	await expect(loadModelsDevPricing(controller.signal, directory)).rejects.toThrow(); expect(fetch).not.toHaveBeenCalled();
-	const active = new AbortController();
-	vi.stubGlobal("fetch", vi.fn(async () => { active.abort(); return Response.json(priceCatalog()); }));
-	await expect(loadModelsDevPricing(active.signal, directory)).rejects.toThrow();
-	expect(await readdir(directory)).toEqual([]);
+	const fb = r2("lab/grok-4.7@500k")!;
+	expect(fb).toEqual({ ...regular, tiers });
+	fb.tiers![0].input = 999;
+	fb.tiers!.push({ ...fb.tiers![0], inputTokensAbove: 900000 });
+	expect(r2("grok-4.7")!.tiers).toEqual(tiers);
+	expect(r2("vendor/priced@500k")).toEqual({ input: 9, output: 9, cacheRead: 1, cacheWrite: 1, magpiePricing: "estimate" });
+	expect(r2("priced")).toEqual({ input: 1, output: 1, cacheRead: 0, cacheWrite: 0, magpiePricing: "estimate" });
+	expect(r2("tied@500k")).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, magpiePricing: "unavailable" });
+	expect(r2("tied")).toEqual({ input: 3, output: 3, cacheRead: 0, cacheWrite: 0, magpiePricing: "estimate" });
+
+	const single = () => {
+		const v: any = priceCatalog();
+		delete v.another, delete v.reseller;
+		return v;
+	};
+	const v1 = single();
+	const c1 = v1.moonshotai.models["kimi-k3.1-pro"].cost;
+	c1.tiers = [{ input: 5, output: 25, tier: { type: "context", size: 272000 } }];
+	c1.context_over_200k = { input: 99, output: 99 };
+	expect(cp.createModelsDevPricingResolver(v1)("k3.1-pro")?.tiers).toEqual([
+		{ input: 5, output: 25, cacheRead: 0, cacheWrite: 0, inputTokensAbove: 272000 },
+	]);
+	delete c1.tiers;
+	expect(cp.createModelsDevPricingResolver(v1)("k3.1-pro")?.tiers?.[0].inputTokensAbove).toBe(200000);
+
+	const badTier = (t: unknown) => ({ input: 1, output: 1, tiers: [t] });
+	const ctxTier = (size: number, ex: Record<string, unknown> = {}) => ({ input: 1, output: 1, ...ex, tier: { type: "context", size } });
+	const checkBadCost = (cost: unknown) => {
+		const v = single();
+		v.moonshotai.models["kimi-k3.1-pro"].cost = cost;
+		expect(cp.createModelsDevPricingResolver(v)("k3.1-pro")?.magpiePricing).toBe("unavailable");
+	};
+	for (const c of [
+		{ input: -1, output: 1 },
+		{ input: NaN, output: 1 },
+		{ input: 1, output: Infinity },
+		{ input: "2", output: 1 },
+	])
+		checkBadCost(c);
+	for (const c of [{ cache_read: -1 }, { cache_write: null }, { context_over_200k: { input: 2 } }])
+		checkBadCost({ input: 1, output: 1, ...c });
+	checkBadCost(badTier({ input: 1, output: 1, tier: { type: "time", size: 100 } }));
+	for (const s of [0, 1.2]) checkBadCost(badTier(ctxTier(s)));
+	checkBadCost(badTier(ctxTier(100, { cache_read: Infinity })));
+	checkBadCost({ input: 1, output: 1, tiers: [ctxTier(100), ctxTier(100, { input: 2, output: 2 })] });
+
+	const mkDup = (input: number, output: number) => ({ models: { duplicate: pm("duplicate", "Duplicate", { input, output }) } });
+	const [a, b, plan] = [mkDup(1, 2), mkDup(2, 2), mkDup(0, 0)];
+	for (const v of [
+		{ a, b },
+		{ b, a },
+	])
+		expect(cp.createModelsDevPricingResolver(v)("duplicate")?.magpiePricing).toBe("unavailable");
+	for (const v of [
+		{ a, b, c: structuredClone(b), plan },
+		{ plan, c: structuredClone(b), b, a },
+	])
+		expect(cp.createModelsDevPricingResolver(v)("duplicate")).toMatchObject({ input: 2, output: 2, magpiePricing: "estimate" });
+	expect(cp.createModelsDevPricingResolver({ plan })("duplicate")).toMatchObject({ input: 0, output: 0, magpiePricing: "estimate" });
+
+	const v2: any = priceCatalog();
+	v2.moonshotai.models["kimi-k3.1-pro-highspeed"].canonical_model_id = "irrelevant/regular";
+	v2["coding-plan"].models["k3.1-pro"].canonical_model_id = { malformed: true };
+	const renamed = Object.fromEntries(Object.values(v2).map((d, i) => [`unknown-${i}`, d]));
+	expect(cp.modelsDevPrices(renamed)).toEqual(cp.modelsDevPrices(priceCatalog()));
 });
 
-it("cleans up the temporary snapshot when atomic rename fails", async () => {
-	await mkdir(join(directory, "magpie-prices.json")); http();
-	expect((await loadModelsDevPricing(undefined, directory))!("k3.1-pro")).toEqual(regular);
-	expect(await readdir(directory)).toEqual(["magpie-prices.json"]);
-	expect(await readdir(join(directory, "magpie-prices.json"))).toEqual([]);
+it("caches atomically, recovers from corrupt/unwritable/rename/stale errors, and honors cancellation", async () => {
+	const f = fx.stubJson(priceCatalog());
+	expect((await load())!("x/k3.1-pro")).toEqual(regular);
+	expect(f).toHaveBeenCalledExactlyOnceWith(cp.MODELS_DEV_URL, { signal: expect.any(AbortSignal), redirect: "error", credentials: "omit" });
+	const expSnap = { version: 2, fetchedAt: expect.any(Number), prices: cp.modelsDevPrices(priceCatalog()) };
+	expect(JSON.parse(await readFile(cachePath(), "utf8"))).toEqual(expSnap);
+	expect([await readdir(temp.dir), (await load())!("k3.1-pro"), f.mock.calls.length]).toEqual([["magpie-prices.json"], regular, 1]);
+
+	for (const bad of ["{", '{"version":2,"fetchedAt":1,"prices":{"bad":{"input":-1}}}', '{"version":1,"fetchedAt":1,"prices":{}}']) {
+		await writeFile(cachePath(), bad), fx.stubJson(priceCatalog());
+		expect([(await load())!("k3.1-pro"), JSON.parse(await readFile(cachePath(), "utf8")).version]).toEqual([regular, 2]);
+	}
+	const notDir = join(temp.dir, "not-a-directory");
+	await writeFile(notDir, "fixture"), fx.stubReject();
+	expect(await load(join(temp.dir, "missing-dir"))).toBeUndefined();
+	fx.stubJson(priceCatalog()), expect((await load(notDir))!("k3.1-pro")).toEqual(regular);
+
+	const renameDir = join(temp.dir, "rename-fail");
+	await mkdir(join(renameDir, "magpie-prices.json"), { recursive: true }), fx.stubJson(priceCatalog());
+	expect((await load(renameDir))!("k3.1-pro")).toEqual(regular);
+	expect([await readdir(renameDir), await readdir(join(renameDir, "magpie-prices.json"))]).toEqual([["magpie-prices.json"], []]);
+
+	for (const mode of ["network", "http", "json", "validation", "empty", "header-cap", "body-cap"] as const) {
+		await writeCache(true);
+		fx.stubFetch(async () => {
+			if (mode === "network") throw new Error("offline");
+			if (mode === "http") return new Response(null, { status: 503 });
+			if (mode === "json") return new Response("{");
+			if (mode === "validation") return Response.json({ providers: {} });
+			if (mode === "empty") return Response.json({});
+			if (mode === "header-cap") return new Response("{}", { headers: { "content-length": String(cp.PRICING_MAX_BYTES + 1) } });
+			return new Response(new Uint8Array(cp.PRICING_MAX_BYTES + 1));
+		});
+		const orig = await readFile(cachePath(), "utf8");
+		expect([(await load())!("k3.1-pro"), await readFile(cachePath(), "utf8")]).toEqual([regular, orig]);
+	}
+
+	await rm(cachePath(), { force: true });
+	const [c1, c2, f1] = [new AbortController(), new AbortController(), fx.stubJson(priceCatalog())];
+	c1.abort(), await expect(load(temp.dir, c1.signal)).rejects.toThrow(), expect(f1).not.toHaveBeenCalled();
+	fx.stubFetch(async () => (c2.abort(), Response.json(priceCatalog())));
+	await expect(load(temp.dir, c2.signal)).rejects.toThrow();
+	expect(await readdir(temp.dir)).toEqual(["not-a-directory", "rename-fail"]);
+});
+
+it.each(["headers", "body"])(
+	"bounds stalled %s request and retains stale pricing",
+	async (mode) => {
+		await writeCache(true);
+		fx.stubFetch(() => (mode === "headers" ? new Promise(() => {}) : Promise.resolve(new Response(new ReadableStream({ start() {} })))));
+		expect((await load())!("k3.1-pro")).toEqual(regular);
+	},
+	5000,
+);
+
+it("integrates live pricing, fallback, ties, login/offline skips, separate timeouts, and cancellation", async () => {
+	const config = readConfig({ MAGPIE_BASE_URL: "https://gateway.example", MAGPIE_API_KEY: "secret-gateway-key" });
+	const gw = () => ({ data: [{ id: "wrong/nested/k3.1-pro", owned_by: "anthropic", native_endpoints: ["/v1/responses"] }] });
+	const calls: string[] = [];
+	fx.stubFetch(async (url: string, init: RequestInit) => {
+		calls.push(url);
+		if (url === `${config.origin}/v1/models`) {
+			expect(init.headers).toEqual({ Authorization: "Bearer secret-gateway-key" });
+			return Response.json(gw());
+		}
+		expect([url, init.headers, init.credentials]).toEqual([cp.MODELS_DEV_URL, undefined, "omit"]);
+		return Response.json(priceCatalog());
+	});
+	const [model] = await discoverModels(config);
+	expect(model).toMatchObject({ id: "wrong/nested/k3.1-pro", api: "openai-responses", provider: "magpie", cost: regular });
+	const usage = fx.emptyUsage({ input: 1000, output: 100, cacheRead: 500, cacheWrite: 100, totalTokens: 1700 });
+	expect(calculateCost(model, usage).total).toBeCloseTo(0.0033);
+	await discoverModels(config);
+	expect(calls).toEqual([`${config.origin}/v1/models`, cp.MODELS_DEV_URL, `${config.origin}/v1/models`]);
+
+	await rm(cachePath(), { force: true });
+	const data = { data: [{ id: "gpt-4.1" }, { id: "new-model" }] };
+	fx.stubFetch(async (u: string) => (u === cp.MODELS_DEV_URL ? new Response(null, { status: 503 }) : Response.json(data)));
+	let models = await discoverModels(config);
+	expect([models[0].cost.input > 0, models[1].cost]).toEqual([true, expect.objectContaining({ magpiePricing: "unavailable" })]);
+	const tA = { models: { "gpt-4.1": pm("gpt-4.1", "A", { input: 1, output: 2 }) } };
+	const tB = { models: { "gpt-4.1": pm("gpt-4.1", "A", { input: 3, output: 4 }) } };
+	fx.stubFetch(async (u: string) => Response.json(u === cp.MODELS_DEV_URL ? { a: tA, b: tB } : data));
+	models = await discoverModels(config);
+	expect(models[0].cost).toMatchObject({ magpiePricing: "unavailable" });
+
+	const f = fx.stubJson({ data: [] });
+	await expect(discoverModels(config)).rejects.toThrow("no usable"), expect(f).toHaveBeenCalledOnce(), f.mockClear();
+	expect([await discoverModels(config, undefined, true), f.mock.calls.length]).toEqual([[], 1]);
+	f.mockImplementation(async () => Response.json(gw())), f.mockClear();
+	await discoverModels(config, undefined, true), expect(f).toHaveBeenCalledOnce(), f.mockClear();
+	const prov = createMagpieProvider({ MAGPIE_BASE_URL: config.origin, MAGPIE_API_KEY: config.apiKey });
+	await fx.ref(prov, { allowNetwork: false }), expect(f).not.toHaveBeenCalled();
+
+	await rm(cachePath(), { force: true });
+	const c = new AbortController();
+	fx.stubFetch(async (u: string) => (u === cp.MODELS_DEV_URL && c.abort(), Response.json(u === cp.MODELS_DEV_URL ? priceCatalog() : gw())));
+	await expect(fx.ref(prov, { signal: c.signal })).rejects.toThrow(), expect(prov.getModels()).toEqual([]);
+
+	await rm(cachePath(), { force: true });
+	const timers: AbortController[] = [];
+	const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+		const t = new AbortController();
+		return (timers.push(t), t.signal);
+	});
+	let gwSig: AbortSignal | undefined;
+	fx.stubFetch(async (u: string, init: RequestInit) => {
+		if (u !== cp.MODELS_DEV_URL) return ((gwSig = init.signal as AbortSignal), Response.json(gw()));
+		timers[0].abort();
+		expect([gwSig?.aborted, init.signal?.aborted, init.signal !== gwSig]).toEqual([true, false, true]);
+		return Response.json(priceCatalog());
+	});
+	expect([(await discoverModels(config))[0].cost.input, timeout.mock.calls]).toEqual([2, [[3000], [3000]]]);
 });

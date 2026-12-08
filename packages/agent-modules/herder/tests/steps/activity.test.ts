@@ -1,56 +1,44 @@
 import { describe, expect, it } from "vitest";
 import type { StepActivity } from "../../src/steps/executor.ts";
-import { withRun } from "./harness.ts";
+import { type Harness, withRun } from "./harness.ts";
+
+const track = (h: Harness, extra: Parameters<Harness["executor"]>[0] = {}) => {
+	const activities: StepActivity[] = [];
+	return { activities, executor: h.executor({ ...extra, onActivity: (a) => activities.push(a) }) };
+};
 
 describe("step activity", () => {
-	it("carries role, prompt, attempt, start time, and the live session, and settles with the status", () => withRun(async (h) => {
-		const activities: StepActivity[] = [];
-		const live = { id: "session" };
-		h.runner.add({ match: "add the feature", files: { "feature.txt": "feature\n" }, text: "added", edit: (_cwd, request) => request.onLiveSession?.(live) });
-		const result = await h.executor({ onActivity: (activity) => activities.push(activity) }).run("add the feature", { task: "T1", label: "impl" });
-		expect(result.status).toBe("ok");
-		const running = activities.filter((activity) => activity.state === "running");
-		expect(running[0]).toMatchObject({ key: result.key, label: "impl", task: "T1", role: "worker", prompt: "add the feature", attempt: 1, startedAt: expect.any(Number) });
-		expect(running[0]!.session).toBeUndefined();
+	it("tracks live sessions, retries, gate checks (adopted and live), and settled statuses", () => withRun(async (h) => {
+		const live = { id: "session" }, t1 = track(h);
+		h.runner.add(
+			{ match: "add the feature", files: { "feature.txt": "feature\n" }, text: "added", edit: (_c, r) => r.onLiveSession?.(live) },
+			{ match: "flaky", fail: "transient", times: 1, edit: (_c, r) => r.onLiveSession?.({}) }, { match: "flaky", text: "done" },
+			{ match: "broken", fail: "fatal" }, { match: "gated", files: { "feature.txt": "feature\n" }, text: "added" },
+		);
+		const r = await t1.executor.run("add the feature", { task: "T1", label: "impl" }), running = t1.activities.filter((a) => a.state === "running");
+		expect([r.status, running[0]!.session, running.at(-1)!.session]).toEqual(["ok", undefined, live]);
+		expect(running[0]).toMatchObject({ key: r.key, label: "impl", task: "T1", role: "worker", prompt: "add the feature", attempt: 1, startedAt: expect.any(Number) });
 		expect(running.at(-1)).toMatchObject({ attempt: 1, startedAt: running[0]!.startedAt });
-		expect(running.at(-1)!.session).toBe(live);
-		expect(activities.at(-1)).toEqual({ key: result.key, label: "impl", task: "T1", state: "settled", role: "worker", status: "ok" });
-	}));
+		expect(t1.activities.at(-1)).toEqual({ key: r.key, label: "impl", task: "T1", state: "settled", role: "worker", status: "ok" });
 
-	it("a retry starts without the failed attempt's session", () => withRun(async (h) => {
-		const activities: StepActivity[] = [];
-		h.runner.add({ match: "flaky", fail: "transient", times: 1, edit: (_cwd, request) => request.onLiveSession?.({}) });
-		h.runner.add({ match: "flaky", text: "done" });
-		const result = await h.executor({ onActivity: (activity) => activities.push(activity) }).run("flaky", { write: false });
-		expect(result.status).toBe("ok");
-		const second = activities.filter((activity) => activity.state === "running" && activity.attempt === 2);
-		expect(second.length).toBeGreaterThan(0);
-		expect(second.every((activity) => activity.session === undefined)).toBe(true);
-		const first = activities.find((activity) => activity.attempt === 1)!;
-		expect(second[0]!.startedAt).toBeGreaterThanOrEqual(first.startedAt!);
-	}));
+		const t2 = track(h);
+		expect((await t2.executor.run("flaky", { write: false })).status).toBe("ok");
+		const second = t2.activities.filter((a) => a.state === "running" && a.attempt === 2);
+		expect([second.length > 0, second.every((a) => a.session === undefined), second[0]!.startedAt! >= t2.activities.find((a) => a.attempt === 1)!.startedAt!]).toEqual([true, true, true]);
 
-	it("reports gate checks for live and adopted steps, then settles each activity", () => withRun(async (h) => {
-		h.runner.add({ match: "gated", files: { "feature.txt": "feature\n" }, text: "added" });
-		const activities: StepActivity[] = [];
+		const t3 = track(h);
+		expect((await t3.executor.run("broken", { write: false })).status).toBe("failed");
+		expect(t3.activities.at(-1)).toMatchObject({ state: "settled", status: "failed" });
+
 		const opts = { task: "T1", label: "implement", gate: "has-feature" };
-		await expect(h.executor({ faults: { hit: (point) => { if (point === "after-ref") throw new Error("crash"); } } }).run("gated", opts)).rejects.toThrow("crash");
-		const adopted = await h.executor({ store: h.reopen(), onActivity: (activity) => activities.push(activity) }).run("gated", opts);
-		expect(adopted).toMatchObject({ status: "ok", reused: true });
-		expect(activities).toEqual(expect.arrayContaining([expect.objectContaining({ task: "T1", label: "implement", state: "running", stage: "gate has-feature" })]));
-		expect(activities.at(-1)).toMatchObject({ state: "settled", status: "ok" });
-		activities.length = 0;
-		const result = await h.executor({ onActivity: (activity) => activities.push(activity) }).run("gated again", opts);
-		expect(result.status).toBe("ok");
-		expect(activities).toEqual(expect.arrayContaining([expect.objectContaining({ state: "running", stage: "gate has-feature", attempt: 1 })]));
-		expect(activities.at(-1)).toMatchObject({ state: "settled", status: "ok" });
-	}));
-
-	it("settles a failed step with its status", () => withRun(async (h) => {
-		const activities: StepActivity[] = [];
-		h.runner.add({ match: "broken", fail: "fatal" });
-		const result = await h.executor({ onActivity: (activity) => activities.push(activity) }).run("broken", { write: false });
-		expect(result.status).toBe("failed");
-		expect(activities.at(-1)).toMatchObject({ state: "settled", status: "failed" });
+		await expect(h.executor({ faults: { hit: (p) => { if (p === "after-ref") throw new Error("crash"); } } }).run("gated", opts)).rejects.toThrow("crash");
+		const adopted = track(h, { store: h.reopen() });
+		expect(await adopted.executor.run("gated", opts)).toMatchObject({ status: "ok", reused: true });
+		expect(adopted.activities).toEqual(expect.arrayContaining([expect.objectContaining({ task: "T1", label: "implement", state: "running", stage: "gate has-feature" })]));
+		expect(adopted.activities.at(-1)).toMatchObject({ state: "settled", status: "ok" });
+		const liveGate = track(h);
+		expect((await liveGate.executor.run("gated again", opts)).status).toBe("ok");
+		expect(liveGate.activities).toEqual(expect.arrayContaining([expect.objectContaining({ state: "running", stage: "gate has-feature", attempt: 1 })]));
+		expect(liveGate.activities.at(-1)).toMatchObject({ state: "settled", status: "ok" });
 	}));
 });

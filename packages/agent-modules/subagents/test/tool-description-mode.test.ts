@@ -1,464 +1,227 @@
-// End-to-end test for `toolDescriptionMode` (#91): settings file → sanitize →
-// applier → registration-time description pick. Instantiates the real extension
-// with a mock pi (same pattern as print-mode.test.ts) inside a temp cwd, then
-// inspects the registered Agent tool's description.
-
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setDefaultsDisabled } from "../src/agent-types.js";
 import subagentsExtension from "../src/index.js";
-import { setWorktreeIsolationEnabled } from "../src/worktree.js";
 import { DEFAULT_AGENT_NAMES } from "../src/types.js";
+import { setWorktreeIsolationEnabled } from "../src/worktree.js";
+import { type Hermetic, hermeticDir, makePi, writeAgentFile } from "./helpers/suite-b-fixtures.js";
 
 const EXAMPLE_TEMPLATE = fileURLToPath(new URL("../examples/agent-tool-description.md", import.meta.url));
-
-function makePi() {
-  const tools = new Map<string, any>();
-  const handlers = new Map<string, any>();
-
-  return {
-    pi: {
-      registerMessageRenderer: vi.fn(),
-      registerTool: vi.fn((tool: any) => {
-        tools.set(tool.name, tool);
-      }),
-      registerCommand: vi.fn(),
-      registerEntryRenderer: vi.fn(),
-      registerFlag: vi.fn(),
-      getFlag: vi.fn(),
-      on: vi.fn((event: string, handler: any) => {
-        handlers.set(event, handler);
-      }),
-      events: {
-        emit: vi.fn(),
-        on: vi.fn(() => vi.fn()),
-      },
-      appendEntry: vi.fn(),
-      sendMessage: vi.fn(),
-    } as any,
-    tools,
-    handlers,
-  };
-}
+const writeTpl = (dir: string, content: string) => writeFileSync(join(dir, ".pi", "agent-tool-description.md"), content);
 
 describe("toolDescriptionMode", () => {
-  let tmpDir: string;
-  let hermeticAgentDir: string;
-  let prevCwd: string;
-  let prevAgentDir: string | undefined;
-  let prevHome: string | undefined;
-  let shutdown: (() => Promise<void>) | undefined;
+	let env: Hermetic | undefined;
+	const shutdowns: Array<() => Promise<void>> = [];
 
-  function setup(settings?: Record<string, unknown>, beforeInstantiate?: () => void) {
-    tmpDir = mkdtempSync(join(tmpdir(), "pi-tooldesc-"));
-    // Isolate global settings (getAgentDir / ~/.pi) so the dev's real
-    // subagents.json can't leak into the "default is full" assertion.
-    hermeticAgentDir = mkdtempSync(join(tmpdir(), "pi-tooldesc-agentdir-"));
-    prevAgentDir = process.env.PI_CODING_AGENT_DIR;
-    prevHome = process.env.HOME;
-    process.env.PI_CODING_AGENT_DIR = hermeticAgentDir;
-    process.env.HOME = hermeticAgentDir;
-    prevCwd = process.cwd();
-    mkdirSync(join(tmpDir, ".pi"), { recursive: true });
-    if (settings) {
-      writeFileSync(join(tmpDir, ".pi", "subagents.json"), JSON.stringify(settings));
-    }
-    beforeInstantiate?.();
-    process.chdir(tmpDir);
+	function setup(settings?: Record<string, unknown>, beforeBoot?: (dir: string, agentDir: string) => void) {
+		env?.restore();
+		setWorktreeIsolationEnabled(true);
+		setDefaultsDisabled(false);
+		env = hermeticDir({ settings });
+		beforeBoot?.(env.dir, process.env.PI_CODING_AGENT_DIR!);
+		const { pi, tools, lifecycle } = makePi();
+		subagentsExtension(pi);
+		shutdowns.push(async () => lifecycle.get("session_shutdown")?.({}, { hasUI: false, ui: {} } as any));
+		return tools;
+	}
 
-    const { pi, tools, handlers } = makePi();
-    subagentsExtension(pi);
-    shutdown = async () => {
-      await handlers.get("session_shutdown")?.({}, { hasUI: false, ui: {} } as any);
-    };
-    return tools;
-  }
+	afterEach(async () => {
+		for (const fn of shutdowns.splice(0)) await fn();
+		setWorktreeIsolationEnabled(true);
+		setDefaultsDisabled(false);
+		env?.restore();
+		env = undefined;
+	});
 
-  afterEach(async () => {
-    await shutdown?.();
-    shutdown = undefined;
-    // applySettings only applies keys that are PRESENT, so a subagents.json
-    // without `worktreeIsolation` leaves the module singleton wherever the
-    // previous test left it. Reset it so each setup()'s settings decide, and
-    // so the "default" assertions below really test the default.
-    setWorktreeIsolationEnabled(true);
-    setDefaultsDisabled(false);
-    process.chdir(prevCwd);
-    if (prevAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
-    if (prevHome == null) delete process.env.HOME;
-    else process.env.HOME = prevHome;
-    rmSync(tmpDir, { recursive: true, force: true });
-    rmSync(hermeticAgentDir, { recursive: true, force: true });
-  });
+	it("defaults to full, drops invalid modes, and includes all full contracts & strategy descriptions", () => {
+		const tool = setup().get("Agent");
+		const desc: string = tool.description;
+		expect(desc).toContain("## Usage notes");
+		expect(desc).toContain("## Writing the prompt");
+		expect(desc).toContain('"thorough"');
+		const visible = `${desc}\n${JSON.stringify(tool.parameters)}`;
+		for (const c of [
+			"run_in_background",
+			"resume",
+			"steer_subagent",
+			"worktree",
+			".pi/agents/",
+			"self-contained",
+			"model",
+			"thinking",
+			"inherit_context",
+		]) {
+			expect(visible).toContain(c);
+		}
+		for (const name of ["run_in_background", "thinking", "inherit_context"]) {
+			expect(tool.parameters?.properties?.[name]?.description?.length ?? 0).toBeGreaterThan(40);
+		}
+		expect(setup({ toolDescriptionMode: "tiny" }).get("Agent").description).toContain("## Usage notes");
+	});
 
-  it("defaults to the full description", () => {
-    const tools = setup();
-    const desc: string = tools.get("Agent").description;
-    expect(desc).toContain("## Usage notes");
-    expect(desc).toContain("## Writing the prompt");
-    // Full agent descriptions are embedded (a late recon sentence survives).
-    expect(desc).toContain('"thorough"');
-  });
+	it("compact mode swaps in the short description with one-line type list and all load-bearing contracts", () => {
+		const desc: string = setup({ toolDescriptionMode: "compact" }).get("Agent").description;
+		expect(desc).toContain("Launch an autonomous agent");
+		expect(desc).not.toContain("## Usage notes");
+		expect(desc).not.toContain("## Writing the prompt");
+		for (const name of DEFAULT_AGENT_NAMES) expect(desc).toContain(`- ${name}:`);
+		expect(desc).toContain("- recon: Fast read-only codebase reconnaissance. (Tools:");
+		expect(desc).not.toContain('"thorough"');
+		expect(desc.length).toBeLessThan(1600);
+		for (const c of ["run_in_background", "resume", "steer_subagent", 'isolation: "worktree"', ".pi/agents/", "self-contained"]) {
+			expect(desc).toContain(c);
+		}
+	});
 
-  it("compact mode swaps in the short description with one-line type list", () => {
-    const tools = setup({ toolDescriptionMode: "compact" });
-    const desc: string = tools.get("Agent").description;
-    expect(desc).toContain("Launch an autonomous agent");
-    expect(desc).not.toContain("## Usage notes");
-    expect(desc).not.toContain("## Writing the prompt");
-    // Type list keeps every agent but only the first sentence of each description.
-    for (const name of DEFAULT_AGENT_NAMES) expect(desc).toContain(`- ${name}:`);
-    expect(desc).toContain("- recon: Fast read-only codebase reconnaissance. (Tools:");
-    expect(desc).not.toContain('"thorough"');
-    // The point of the feature: materially smaller than the full version.
-    expect(desc.length).toBeLessThan(1600);
-  });
+	it.each(["full", "compact", "custom"])("enforces configured-type-or-inherit guidance in %s mode", (mode) => {
+		const tools = setup({ toolDescriptionMode: mode, workflowsEnabled: true }, (dir) => {
+			if (mode === "custom") writeTpl(dir, "My custom delegation guidance.");
+		});
+		expect(tools.has("list_subagent_models")).toBe(false);
+		const agent = tools.get("Agent");
+		expect(agent.parameters.properties).not.toHaveProperty("model");
+		for (const p of [
+			"Select an existing agent type",
+			"configured model is authoritative",
+			"inherit the current parent model",
+			"Model overrides are unavailable",
+		]) {
+			expect(agent.description).toContain(p);
+		}
+		expect(tools.get("SubagentWorkflow").description).not.toContain("model?: string");
+		expect(tools.get("SubagentWorkflow").description).toContain("Model overrides are unavailable");
+		if (mode === "compact") expect(agent.description.length).toBeLessThan(1600);
+	});
 
-  it("invalid mode in the settings file is dropped — full description", () => {
-    const tools = setup({ toolDescriptionMode: "tiny" });
-    const desc: string = tools.get("Agent").description;
-    expect(desc).toContain("## Usage notes");
-  });
+	it("custom mode renders project/global templates, substitutes all placeholders, and warns when missing", () => {
+		const projDesc: string = setup({ toolDescriptionMode: "custom" }, (dir) => {
+			writeTpl(dir, "My agents:\n{{typeList}}\n\nGlobal dir: {{agentDir}}\nUnknown: {{nope}}\nCost: $& stays literal");
+		}).get("Agent").description;
+		expect(projDesc).toContain("My agents:");
+		expect(projDesc).toContain("- worker:");
+		expect(projDesc).toContain(`Global dir: ${process.env.PI_CODING_AGENT_DIR}`);
+		expect(projDesc).toContain("Unknown: {{nope}}");
+		expect(projDesc).toContain("Cost: $& stays literal");
+		expect(projDesc).not.toContain("## Usage notes");
 
-  it("compact keeps every load-bearing contract — fails when a behavior change forgets compact", () => {
-    const tools = setup({ toolDescriptionMode: "compact" });
-    const desc: string = tools.get("Agent").description;
-    // One keyword per behavioral contract the orchestrator must know about.
-    // If you change one of these behaviors, update BOTH descriptions.
-    for (const contract of [
-      "run_in_background",
-      "resume",
-      "steer_subagent",
-      'isolation: "worktree"',
-      ".pi/agents/",
-      "self-contained",
-    ]) {
-      expect(desc).toContain(contract);
-    }
-  });
+		const globDesc: string = setup({ toolDescriptionMode: "custom" }, (_dir, agentDir) => {
+			writeFileSync(join(agentDir, "agent-tool-description.md"), "GLOBAL CUSTOM\n{{compactTypeList}}");
+		}).get("Agent").description;
+		expect(globDesc).toContain("GLOBAL CUSTOM");
+		expect(globDesc).toContain("- recon: Fast read-only codebase reconnaissance. (Tools:");
 
-  // The compact test above pins the prose alone, which is right for compact —
-  // it is the only place that mode states these. `full` is different: several
-  // contracts are stated twice, in the description AND in the param schema, so
-  // pinning prose alone would block a legitimate move of one into the other
-  // while missing the failure that actually matters — a contract that ends up
-  // in neither. Asserting over description + schema is the invariant that
-  // survives either choice. The second test then keeps the schema half honest,
-  // so "it's also in the schema" can never degrade to an empty stub.
-  it("full states every load-bearing contract in the description or the schema", () => {
-    const tool = setup().get("Agent");
-    const visible = `${tool.description}\n${JSON.stringify(tool.parameters)}`;
-    for (const contract of [
-      "run_in_background",
-      "resume",
-      "steer_subagent",
-      "worktree",
-      ".pi/agents/",
-      "self-contained",
-      "model",
-      "thinking",
-      "inherit_context",
-    ]) {
-      expect(visible).toContain(contract);
-    }
-  });
+		const allDesc: string = setup({ toolDescriptionMode: "custom" }, (dir) => {
+			writeTpl(dir, "A {{typeList}} B {{compactTypeList}} C {{agentDir}} D {{scheduleGuideline}} E {{isolationGuideline}} F");
+		}).get("Agent").description;
+		expect(allDesc).not.toContain("{{");
+		expect(allDesc).not.toContain("}}");
 
-  it.each(["full", "compact", "custom"])("enforces configured-type-or-inherit guidance in %s mode", mode => {
-    const tools = setup({ toolDescriptionMode: mode, workflowsEnabled: true }, () => {
-      if (mode === "custom") {
-        writeFileSync(join(tmpDir, ".pi", "agent-tool-description.md"), "My custom delegation guidance.");
-      }
-    });
-    expect(tools.has("list_subagent_models")).toBe(false);
-    const agent = tools.get("Agent");
-    expect(agent.parameters.properties).not.toHaveProperty("model");
-    expect(agent.description).toContain("Select an existing agent type");
-    expect(agent.description).toContain("configured model is authoritative");
-    expect(agent.description).toContain("inherit the current parent model");
-    expect(agent.description).toContain("Model overrides are unavailable");
-    expect(tools.get("SubagentWorkflow").description).not.toContain("model?: string");
-    expect(tools.get("SubagentWorkflow").description).toContain("Model overrides are unavailable");
-    if (mode === "compact") expect(agent.description.length).toBeLessThan(1600);
-  });
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			expect(setup({ toolDescriptionMode: "custom" }).get("Agent").description).toContain("## Usage notes");
+			expect(warn).toHaveBeenCalledWith(expect.stringContaining("no agent-tool-description.md found"));
+		} finally {
+			warn.mockRestore();
+		}
+	});
 
-  it("every strategy param carries a real description of its own", () => {
-    const props = setup().get("Agent").parameters?.properties ?? {};
-    for (const name of ["run_in_background", "thinking", "inherit_context"]) {
-      // Long enough to be an explanation the model can act on, not a bare label.
-      expect(props[name]?.description?.length ?? 0).toBeGreaterThan(40);
-    }
-  });
+	it.each([
+		["scheduleGuideline on", {}, "{{scheduleGuideline}}", "RULES:\n- Use `schedule` only when", undefined],
+		["scheduleGuideline off", { schedulingEnabled: false }, "{{scheduleGuideline}}", "RULES:\nEND", "schedule"],
+		["isolationGuideline on", {}, "{{isolationGuideline}}", 'RULES:\n- Use isolation: "worktree"', undefined],
+		["isolationGuideline off", { worktreeIsolation: false }, "{{isolationGuideline}}", "RULES:\nEND", "isolation"],
+	] as const)("%s", (_label, extra, token, expected, forbidden) => {
+		const desc: string = setup({ toolDescriptionMode: "custom", ...extra }, (dir) => writeTpl(dir, `RULES:${token}\nEND`)).get(
+			"Agent",
+		).description;
+		expect(desc).toContain(expected);
+		if (forbidden) expect(desc).not.toContain(forbidden);
+	});
 
-  it("custom mode renders the project template with placeholders substituted", () => {
-    const tools = setup({ toolDescriptionMode: "custom" }, () => {
-      writeFileSync(
-        join(tmpDir, ".pi", "agent-tool-description.md"),
-        "My agents:\n{{typeList}}\n\nGlobal dir: {{agentDir}}\nUnknown: {{nope}}\nCost: $& stays literal",
-      );
-    });
-    const desc: string = tools.get("Agent").description;
-    expect(desc).toContain("My agents:");
-    expect(desc).toContain("- worker:"); // {{typeList}} expanded
-    expect(desc).toContain(`Global dir: ${hermeticAgentDir}`); // {{agentDir}} expanded
-    expect(desc).toContain("Unknown: {{nope}}"); // unknown placeholder left verbatim
-    expect(desc).toContain("Cost: $& stays literal"); // no $-pattern expansion
-    expect(desc).not.toContain("## Usage notes");
-  });
+	it("the shipped example template renders byte-identical to the full description", async () => {
+		const tools = setup({ toolDescriptionMode: "custom" }, (dir) => writeTpl(dir, readFileSync(EXAMPLE_TEMPLATE, "utf-8")));
+		writeFileSync(join(env!.dir, ".pi", "subagents.json"), JSON.stringify({ toolDescriptionMode: "full" }));
+		const second = makePi();
+		subagentsExtension(second.pi);
+		try {
+			expect(tools.get("Agent").description).toBe(second.tools.get("Agent").description);
+		} finally {
+			await second.lifecycle.get("session_shutdown")?.({}, { hasUI: false, ui: {} } as any);
+		}
+	});
 
-  it("custom mode falls back to the global file when no project file exists", () => {
-    const tools = setup({ toolDescriptionMode: "custom" }, () => {
-      writeFileSync(join(hermeticAgentDir, "agent-tool-description.md"), "GLOBAL CUSTOM\n{{compactTypeList}}");
-    });
-    const desc: string = tools.get("Agent").description;
-    expect(desc).toContain("GLOBAL CUSTOM");
-    expect(desc).toContain("- recon: Fast read-only codebase reconnaissance. (Tools:");
-  });
+	describe("exploration guideline names recon only when it can be spawned", () => {
+		const exploreLine = (tools: Map<string, any>) =>
+			(tools.get("Agent").promptGuidelines as string[]).find((g) => g.startsWith("For broad codebase exploration"));
 
-  it("{{scheduleGuideline}} expands to the schedule bullet when scheduling is on (default)", () => {
-    const tools = setup({ toolDescriptionMode: "custom" }, () => {
-      writeFileSync(join(tmpDir, ".pi", "agent-tool-description.md"), "RULES:{{scheduleGuideline}}\nEND");
-    });
-    const desc: string = tools.get("Agent").description;
-    // The expansion carries its own leading "\n- " bullet.
-    expect(desc).toContain("RULES:\n- Use `schedule` only when");
-  });
+		it.each([
+			["default suggests recon", undefined, false, true],
+			["disableDefaultAgents drops recon", { disableDefaultAgents: true }, false, false],
+			["disabled recon.md drops recon", undefined, true, false],
+		] as const)("%s", (_label, settings, disableFile, expectsRecon) => {
+			const line = exploreLine(
+				setup(settings, (dir) => disableFile && writeAgentFile(dir, "recon", "---\ndescription: off\nenabled: false\n---\nbody")),
+			);
+			expect(line).toBeDefined();
+			expect(line!.includes("recon")).toBe(expectsRecon);
+		});
+	});
 
-  it("{{scheduleGuideline}} expands to the empty string when scheduling is disabled", () => {
-    const tools = setup({ toolDescriptionMode: "custom", schedulingEnabled: false }, () => {
-      writeFileSync(join(tmpDir, ".pi", "agent-tool-description.md"), "RULES:{{scheduleGuideline}}\nEND");
-    });
-    const desc: string = tools.get("Agent").description;
-    expect(desc).toContain("RULES:\nEND");
-    expect(desc).not.toContain("schedule");
-  });
+	describe("schedulingEnabled and worktreeIsolation gating", () => {
+		const props = (tools: Map<string, any>) => Object.keys(tools.get("Agent").parameters?.properties ?? {});
 
-  it("{{isolationGuideline}} expands to the isolation bullet when worktrees are on (default)", () => {
-    const tools = setup({ toolDescriptionMode: "custom" }, () => {
-      writeFileSync(join(tmpDir, ".pi", "agent-tool-description.md"), "RULES:{{isolationGuideline}}\nEND");
-    });
-    const desc: string = tools.get("Agent").description;
-    expect(desc).toContain('RULES:\n- Use isolation: "worktree"');
-  });
+		it("gates schedule parameter", () => {
+			expect(props(setup())).toContain("schedule");
+			const names = props(setup({ schedulingEnabled: false }));
+			expect(names).not.toContain("schedule");
+			expect(names).toEqual(expect.arrayContaining(["prompt", "description", "subagent_type"]));
+		});
 
-  it("{{isolationGuideline}} expands to the empty string when worktree isolation is disabled", () => {
-    const tools = setup({ toolDescriptionMode: "custom", worktreeIsolation: false }, () => {
-      writeFileSync(join(tmpDir, ".pi", "agent-tool-description.md"), "RULES:{{isolationGuideline}}\nEND");
-    });
-    const desc: string = tools.get("Agent").description;
-    expect(desc).toContain("RULES:\nEND");
-    expect(desc).not.toContain("isolation");
-  });
+		it("gates isolation parameter and prose in full and compact modes", () => {
+			const def = setup();
+			expect(props(def)).toContain("isolation");
+			expect(def.get("Agent").description).toContain('Use isolation: "worktree"');
 
-  it("every documented placeholder is replaced — no {{ }} residue", () => {
-    const tools = setup({ toolDescriptionMode: "custom" }, () => {
-      writeFileSync(
-        join(tmpDir, ".pi", "agent-tool-description.md"),
-        "A {{typeList}} B {{compactTypeList}} C {{agentDir}} D {{scheduleGuideline}} E {{isolationGuideline}} F",
-      );
-    });
-    const desc: string = tools.get("Agent").description;
-    expect(desc).not.toContain("{{");
-    expect(desc).not.toContain("}}");
-  });
+			const off = setup({ worktreeIsolation: false });
+			const names = props(off);
+			expect(names).not.toContain("isolation");
+			expect(off.get("Agent").description).not.toContain("isolation");
+			expect(names).toEqual(expect.arrayContaining(["prompt", "description", "subagent_type", "schedule"]));
 
-  it("the shipped example template renders byte-identical to the full description", async () => {
-    // Guards examples/agent-tool-description.md against going stale: it must
-    // reproduce the full description exactly. If you edit one, edit the other.
-    const example = readFileSync(EXAMPLE_TEMPLATE, "utf-8");
-    const tools = setup({ toolDescriptionMode: "custom" }, () => {
-      writeFileSync(join(tmpDir, ".pi", "agent-tool-description.md"), example);
-    });
-    const customDesc: string = tools.get("Agent").description;
+			expect(setup({ toolDescriptionMode: "compact" }).get("Agent").description).toContain('isolation: "worktree"');
+			const compactOff = setup({ toolDescriptionMode: "compact", worktreeIsolation: false }).get("Agent").description;
+			expect(compactOff).not.toContain("isolation");
+			expect(compactOff).toContain("resume continues a previous agent by ID");
+		});
+	});
 
-    // Second instance in the same hermetic cwd, flipped to full mode.
-    writeFileSync(join(tmpDir, ".pi", "subagents.json"), JSON.stringify({ toolDescriptionMode: "full" }));
-    const second = makePi();
-    subagentsExtension(second.pi);
-    try {
-      expect(customDesc).toBe(second.tools.get("Agent").description);
-    } finally {
-      await second.handlers.get("session_shutdown")?.({}, { hasUI: false, ui: {} } as any);
-    }
-  });
-
-  it("custom mode without a file falls back to the full description with a warning", () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      const tools = setup({ toolDescriptionMode: "custom" });
-      const desc: string = tools.get("Agent").description;
-      expect(desc).toContain("## Usage notes");
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining("no agent-tool-description.md found"));
-    } finally {
-      warn.mockRestore();
-    }
-  });
-
-  // README:87 promises that disabling scheduling "removes `schedule` from the
-  // `Agent` tool spec (no LLM-context cost)". Only the {{scheduleGuideline}}
-  // TEXT expansion was tested — nothing asserted the schema itself, so the
-  // parameter could keep costing tokens (and stay callable) while the prose
-  // claimed otherwise.
-  // #330: the exploration guideline named the built-in exploration role even
-  // when it could not be spawned. Claude Code adds its version of the line only
-  // when that role is available, so the example follows availability.
-  describe("the exploration guideline names recon only when it can be spawned", () => {
-    const exploreLine = (tools: Map<string, any>) =>
-      (tools.get("Agent").promptGuidelines as string[]).find((g) => g.startsWith("For broad codebase exploration"));
-
-    it("suggests recon by default", () => {
-      expect(exploreLine(setup())).toContain("recon");
-    });
-
-    it("drops the example when the built-in agents are disabled", () => {
-      const line = exploreLine(setup({ disableDefaultAgents: true }));
-      expect(line).toBeDefined();
-      expect(line).not.toContain("recon");
-    });
-
-    it("drops the example when an agent file disables recon", () => {
-      const line = exploreLine(
-        setup(undefined, () => {
-          mkdirSync(join(tmpDir, ".pi", "agents"), { recursive: true });
-          writeFileSync(join(tmpDir, ".pi", "agents", "recon.md"), "---\ndescription: off\nenabled: false\n---\nbody");
-        }),
-      );
-      expect(line).toBeDefined();
-      expect(line).not.toContain("recon");
-    });
-  });
-
-  describe("schedulingEnabled gates the schedule parameter", () => {
-    const props = (tools: Map<string, any>) =>
-      Object.keys(tools.get("Agent").parameters?.properties ?? {});
-
-    it("advertises `schedule` by default", () => {
-      expect(props(setup())).toContain("schedule");
-    });
-
-    it("removes `schedule` from the tool schema when scheduling is disabled", () => {
-      const names = props(setup({ schedulingEnabled: false }));
-      expect(names).not.toContain("schedule");
-      // The rest of the parameter surface is untouched — this gates one field,
-      // not the tool.
-      expect(names).toEqual(expect.arrayContaining(["prompt", "description", "subagent_type"]));
-    });
-  });
-
-  // The schema half of `worktreeIsolation: false` shipped without the prose
-  // half: `isolationParam` dropped the field while both descriptions kept
-  // telling the model to pass it. Nothing rejects the undeclared key (TypeBox
-  // sets no additionalProperties: false) and, by design, nothing notes the
-  // downgrade on the result — so the model had every reason to report a
-  // `pi-agent-*` branch that was never created. Schema and prose have to move
-  // together, which is why both are asserted here.
-  describe("worktreeIsolation gates the isolation parameter and its prose", () => {
-    const props = (tools: Map<string, any>) =>
-      Object.keys(tools.get("Agent").parameters?.properties ?? {});
-
-    it("advertises `isolation` in schema and prose by default", () => {
-      const tools = setup();
-      expect(props(tools)).toContain("isolation");
-      expect(tools.get("Agent").description).toContain('Use isolation: "worktree"');
-    });
-
-    it("drops both when worktree isolation is disabled", () => {
-      const tools = setup({ worktreeIsolation: false });
-      const names = props(tools);
-      expect(names).not.toContain("isolation");
-      expect(tools.get("Agent").description).not.toContain("isolation");
-      // One field, not the tool — and the neighbouring gate is unaffected.
-      expect(names).toEqual(expect.arrayContaining(["prompt", "description", "subagent_type", "schedule"]));
-    });
-
-    it("drops the compact description's bullet too", () => {
-      const enabled = setup({ toolDescriptionMode: "compact" });
-      expect(enabled.get("Agent").description).toContain('isolation: "worktree"');
-    });
-
-    it("compact mode says nothing about isolation when disabled", () => {
-      const tools = setup({ toolDescriptionMode: "compact", worktreeIsolation: false });
-      expect(tools.get("Agent").description).not.toContain("isolation");
-      // The bullet above it survives — the gate trims a suffix, not the list.
-      expect(tools.get("Agent").description).toContain("resume continues a previous agent by ID");
-    });
-  });
-
-  // The tool description is the only thing the orchestrator LLM knows about an
-  // agent's capabilities before spawning it. `tools: none` and an `ext:`-only
-  // `tools:` both parse to zero built-ins (custom-agents.ts parseToolsField),
-  // and test/fixtures/.pi/agents/tools-none.md pins that the *runtime* really
-  // does drop every built-in. So the description must not claim otherwise —
-  // an agent advertised as having `bash` that cannot run `bash` gets routed
-  // work it can only fail at.
-  describe("tool scope suffix reflects the real built-in set", () => {
-    function withAgent(name: string, frontmatter: string, settings?: Record<string, unknown>) {
-      const extra = frontmatter ? `${frontmatter}\n` : "";
-      return setup(settings, () => {
-        mkdirSync(join(tmpDir, ".pi", "agents"), { recursive: true });
-        writeFileSync(
-          join(tmpDir, ".pi", "agents", `${name}.md`),
-          `---\ndescription: ${name} agent.\n${extra}---\n\nBody.\n`,
-        );
-      });
-    }
-
-    it("`tools: none` never claims the full built-in set", () => {
-      const tools = withAgent("quiet", "tools: none");
-      const desc: string = tools.get("Agent").description;
-      expect(desc).not.toContain("- quiet: quiet agent. (Tools: *)");
-    });
-
-    it("`tools: none` says none only when the agent can call nothing at all", () => {
-      // extensions: false and isolated: true both leave the agent with zero
-      // built-ins AND zero extension tools — the one case "none" is true.
-      for (const fm of ["tools: none\nextensions: false", "tools: none\nisolated: true"]) {
-        const tools = withAgent("silent", fm);
-        expect(tools.get("Agent").description).toContain("- silent: silent agent. (Tools: none)");
-      }
-    });
-
-    it("`tools: none` with extensions loaded is not described as having no tools", () => {
-      // Zero built-ins is not zero tools: test/fixtures/.pi/agents/tools-none.md
-      // pins that such an agent still surfaces alpha_read, alpha_write, beta_tool.
-      // Saying "none" understates it and routes work away from the only agent
-      // that could do it — the mirror of the bug this suffix used to have.
-      const tools = withAgent("probe", 'tools: none\nextensions: "./ext-alpha.mjs"');
-      const desc: string = tools.get("Agent").description;
-      expect(desc).toContain("- probe: probe agent. (Tools: no built-ins, extension tools only)");
-      expect(desc).not.toContain("- probe: probe agent. (Tools: *)");
-      expect(desc).not.toContain("- probe: probe agent. (Tools: none)");
-    });
-
-    it("an ext:-only `tools:` is described by what it actually has", () => {
-      const tools = withAgent("extonly", 'tools: "ext:probe.mjs"');
-      const desc: string = tools.get("Agent").description;
-      expect(desc).toContain("- extonly: extonly agent. (Tools: no built-ins, extension tools only)");
-      expect(desc).not.toContain("- extonly: extonly agent. (Tools: *)");
-    });
-
-    it("compact mode shares the suffix builder and must not diverge", () => {
-      const tools = withAgent("quiet", "tools: none\nextensions: false", { toolDescriptionMode: "compact" });
-      const desc: string = tools.get("Agent").description;
-      expect(desc).toContain("- quiet: quiet agent. (Tools: none)");
-      expect(desc).not.toContain("- quiet: quiet agent. (Tools: *)");
-    });
-
-    it("an omitted `tools:` still renders as * — absent means all built-ins", () => {
-      // Guards the fix from over-correcting: undefined (inherit everything,
-      // as the shipped defaults do) is not the same as [] (explicitly zero).
-      const tools = withAgent("broad", "");
-      const desc: string = tools.get("Agent").description;
-      expect(desc).toContain("- broad: broad agent. (Tools: *)");
-    });
-
-    it("a narrowed `tools:` still lists the names it actually has", () => {
-      const tools = withAgent("narrow", "tools: read, grep");
-      const desc: string = tools.get("Agent").description;
-      expect(desc).toContain("- narrow: narrow agent. (Tools: read, grep)");
-    });
-  });
+	describe("tool scope suffix reflects the real built-in set", () => {
+		it.each([
+			["tools: none never claims *", "quiet", "tools: none", undefined, [], ["*"]],
+			["tools: none + extensions: false", "silent", "tools: none\nextensions: false", undefined, ["none"], []],
+			["tools: none + isolated: true", "silent", "tools: none\nisolated: true", undefined, ["none"], []],
+			[
+				"tools: none with extensions",
+				"probe",
+				'tools: none\nextensions: "./ext-alpha.mjs"',
+				undefined,
+				["no built-ins, extension tools only"],
+				["*", "none"],
+			],
+			["ext:-only tools", "extonly", 'tools: "ext:probe.mjs"', undefined, ["no built-ins, extension tools only"], ["*"]],
+			["compact shares suffix builder", "quiet", "tools: none\nextensions: false", { toolDescriptionMode: "compact" }, ["none"], ["*"]],
+			["omitted tools renders *", "broad", "", undefined, ["*"], []],
+			["narrowed tools lists names", "narrow", "tools: read, grep", undefined, ["read, grep"], []],
+		] as const)("%s", (_label, name, fm, settings, has, lacks) => {
+			const tools = setup(settings, (dir) =>
+				writeAgentFile(dir, name, `---\ndescription: ${name} agent.\n${fm ? `${fm}\n` : ""}---\n\nBody.\n`),
+			);
+			const desc: string = tools.get("Agent").description;
+			const fmt = (s: string) => `- ${name}: ${name} agent. (Tools: ${s})`;
+			for (const s of has) expect(desc).toContain(fmt(s));
+			for (const s of lacks) expect(desc).not.toContain(fmt(s));
+		});
+	});
 });

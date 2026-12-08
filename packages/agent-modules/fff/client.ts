@@ -2,11 +2,6 @@ import { type ChildProcess, fork } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-	getFffBackendSlot,
-	RUNTIME_REGISTRY_KEYS,
-	setFffBackendSlot,
-} from "../runtime-registry.ts";
 import type {
 	GrepOptions,
 	GrepResult,
@@ -18,6 +13,7 @@ import type {
 	SearchOptions,
 	SearchResult,
 } from "@ff-labs/fff-node";
+import { getFffBackendSlot, RUNTIME_REGISTRY_KEYS, setFffBackendSlot } from "../runtime-registry.ts";
 
 export const SCAN_TIMEOUT_MS = 15_000;
 
@@ -44,29 +40,10 @@ export type FffHealth = HealthCheck & { pid?: number; sharedRoots?: number };
 export interface FffBackend {
 	ensureRoot(options: EnsureRootOptions, signal?: AbortSignal): Promise<EnsureRootResult>;
 	getScanProgress(root: string, signal?: AbortSignal): Promise<Result<ScanProgress>>;
-	grep(
-		root: string,
-		query: string,
-		options?: GrepOptions,
-		signal?: AbortSignal,
-	): Promise<Result<GrepResult>>;
-	multiGrep(
-		root: string,
-		options: MultiGrepOptions,
-		signal?: AbortSignal,
-	): Promise<Result<GrepResult>>;
-	fileSearch(
-		root: string,
-		query: string,
-		options?: SearchOptions,
-		signal?: AbortSignal,
-	): Promise<Result<SearchResult>>;
-	mixedSearch(
-		root: string,
-		query: string,
-		options?: SearchOptions,
-		signal?: AbortSignal,
-	): Promise<Result<MixedSearchResult>>;
+	grep(root: string, query: string, options?: GrepOptions, signal?: AbortSignal): Promise<Result<GrepResult>>;
+	multiGrep(root: string, options: MultiGrepOptions, signal?: AbortSignal): Promise<Result<GrepResult>>;
+	fileSearch(root: string, query: string, options?: SearchOptions, signal?: AbortSignal): Promise<Result<SearchResult>>;
+	mixedSearch(root: string, query: string, options?: SearchOptions, signal?: AbortSignal): Promise<Result<MixedSearchResult>>;
 	healthCheck(root: string, signal?: AbortSignal): Promise<Result<FffHealth>>;
 	scanFiles(root: string, signal?: AbortSignal): Promise<Result<boolean>>;
 	getPid(): number | undefined;
@@ -80,19 +57,12 @@ export interface SidecarBackendOptions {
 	env?: NodeJS.ProcessEnv;
 }
 
-interface IpcSuccessMessage {
+interface IpcReplyMessage {
 	id: number;
-	ok: true;
-	value: unknown;
-}
-
-interface IpcErrorMessage {
-	id: number;
-	ok: false;
+	ok: boolean;
+	value?: unknown;
 	error?: string;
 }
-
-type IpcReplyMessage = IpcSuccessMessage | IpcErrorMessage;
 
 interface ChildSession {
 	proc: ChildProcess;
@@ -113,6 +83,7 @@ interface PendingRequest {
 const DEFAULT_ENSURE_TIMEOUT_MS = 25_000;
 const DEFAULT_CALL_TIMEOUT_MS = 15_000;
 const DEFAULT_SIDECAR_PATH = fileURLToPath(new URL("./sidecar.mjs", import.meta.url));
+const UNEXPECTED_EXIT_RE = /FFF sidecar exited unexpectedly/;
 
 export class SidecarFffBackend implements FffBackend {
 	private readonly sidecarPath: string;
@@ -133,27 +104,15 @@ export class SidecarFffBackend implements FffBackend {
 
 	async ensureRoot(options: EnsureRootOptions, signal?: AbortSignal): Promise<EnsureRootResult> {
 		this.pruneRememberedRoots(options.basePath);
+		const send = () =>
+			this.sendRequest<EnsureRootResult>("ensure", options as unknown as Record<string, unknown>, this.ensureTimeoutMs, signal);
 
 		let response: { value: EnsureRootResult; session: ChildSession };
 		try {
-			response = await this.sendRequest<EnsureRootResult>(
-				"ensure",
-				options as unknown as Record<string, unknown>,
-				this.ensureTimeoutMs,
-				signal,
-			);
+			response = await send();
 		} catch (err) {
-			if (
-				!signal?.aborted &&
-				err instanceof Error &&
-				/FFF sidecar exited unexpectedly/.test(err.message)
-			) {
-				response = await this.sendRequest<EnsureRootResult>(
-					"ensure",
-					options as unknown as Record<string, unknown>,
-					this.ensureTimeoutMs,
-					signal,
-				);
+			if (!signal?.aborted && err instanceof Error && UNEXPECTED_EXIT_RE.test(err.message)) {
+				response = await send();
 			} else {
 				throw err;
 			}
@@ -166,158 +125,87 @@ export class SidecarFffBackend implements FffBackend {
 		this.rememberedRoots.set(value.root, {
 			...previous,
 			...options,
-			kind:
-				previous?.kind === "workspace" || options.kind === "workspace" ? "workspace" : "aux",
+			kind: previous?.kind === "workspace" || options.kind === "workspace" ? "workspace" : "aux",
 			frecencyDbPath: options.frecencyDbPath ?? previous?.frecencyDbPath,
 			historyDbPath: options.historyDbPath ?? previous?.historyDbPath,
 			basePath: value.root,
 			exact: true,
 		});
-
 		return value;
 	}
 
 	getScanProgress(root: string, signal?: AbortSignal): Promise<Result<ScanProgress>> {
-		return this.callWithRoot<Result<ScanProgress>>("scanProgress", root, { root }, signal);
+		return this.callWithRoot("scanProgress", root, { root }, signal);
 	}
 
-	grep(
-		root: string,
-		query: string,
-		options?: GrepOptions,
-		signal?: AbortSignal,
-	): Promise<Result<GrepResult>> {
-		return this.callWithRoot<Result<GrepResult>>(
-			"grep",
-			root,
-			{ root, query, options },
-			signal,
-		);
+	grep(root: string, query: string, options?: GrepOptions, signal?: AbortSignal): Promise<Result<GrepResult>> {
+		return this.callWithRoot("grep", root, { root, query, options }, signal);
 	}
 
-	multiGrep(
-		root: string,
-		options: MultiGrepOptions,
-		signal?: AbortSignal,
-	): Promise<Result<GrepResult>> {
-		return this.callWithRoot<Result<GrepResult>>("multiGrep", root, { root, options }, signal);
+	multiGrep(root: string, options: MultiGrepOptions, signal?: AbortSignal): Promise<Result<GrepResult>> {
+		return this.callWithRoot("multiGrep", root, { root, options }, signal);
 	}
 
-	fileSearch(
-		root: string,
-		query: string,
-		options?: SearchOptions,
-		signal?: AbortSignal,
-	): Promise<Result<SearchResult>> {
-		return this.callWithRoot<Result<SearchResult>>(
-			"fileSearch",
-			root,
-			{ root, query, options },
-			signal,
-		);
+	fileSearch(root: string, query: string, options?: SearchOptions, signal?: AbortSignal): Promise<Result<SearchResult>> {
+		return this.callWithRoot("fileSearch", root, { root, query, options }, signal);
 	}
 
-	mixedSearch(
-		root: string,
-		query: string,
-		options?: SearchOptions,
-		signal?: AbortSignal,
-	): Promise<Result<MixedSearchResult>> {
-		return this.callWithRoot<Result<MixedSearchResult>>(
-			"mixedSearch",
-			root,
-			{ root, query, options },
-			signal,
-		);
+	mixedSearch(root: string, query: string, options?: SearchOptions, signal?: AbortSignal): Promise<Result<MixedSearchResult>> {
+		return this.callWithRoot("mixedSearch", root, { root, query, options }, signal);
 	}
 
 	healthCheck(root: string, signal?: AbortSignal): Promise<Result<FffHealth>> {
-		return this.callWithRoot<Result<FffHealth>>("healthCheck", root, { root }, signal);
+		return this.callWithRoot("healthCheck", root, { root }, signal);
 	}
 
 	scanFiles(root: string, signal?: AbortSignal): Promise<Result<boolean>> {
-		return this.callWithRoot<Result<boolean>>("scanFiles", root, { root }, signal);
+		return this.callWithRoot("scanFiles", root, { root }, signal);
 	}
 
 	getPid(): number | undefined {
-		if (!this.child || this.child.closed) {
-			return undefined;
-		}
-		return this.child.proc.pid;
+		return !this.child || this.child.closed ? undefined : this.child.proc.pid;
 	}
 
 	async dispose(): Promise<void> {
-		if (this.child) {
-			this.teardownChild(this.child, new Error("FFF sidecar disposed"), true);
-		}
+		const error = new Error("FFF sidecar disposed");
+		if (this.child) this.teardownChild(this.child, error, true);
 		if (this.pending.size > 0) {
 			const remaining = Array.from(this.pending.values());
 			this.pending.clear();
-			for (const req of remaining) {
-				req.cleanupAbort?.();
-				req.reject(new Error("FFF sidecar disposed"));
-			}
+			rejectPending(remaining, error);
 		}
 	}
 
 	private pruneRememberedRoots(preservePath?: string): void {
 		const preservedResolved = preservePath ? path.resolve(preservePath) : undefined;
 		for (const rememberedPath of this.rememberedRoots.keys()) {
-			if (
-				rememberedPath === preservePath ||
-				(preservedResolved !== undefined && path.resolve(rememberedPath) === preservedResolved)
-			) {
+			if (rememberedPath === preservePath || (preservedResolved !== undefined && path.resolve(rememberedPath) === preservedResolved)) {
 				continue;
 			}
-			if (!fs.existsSync(rememberedPath)) {
-				this.rememberedRoots.delete(rememberedPath);
-			}
+			if (!fs.existsSync(rememberedPath)) this.rememberedRoots.delete(rememberedPath);
 		}
 	}
 
-	private async callWithRoot<T>(
-		method: string,
-		root: string,
-		params: Record<string, unknown>,
-		signal?: AbortSignal,
-	): Promise<T> {
-		if (signal?.aborted) {
-			throw new Error("Operation aborted");
-		}
+	private async callWithRoot<T>(method: string, root: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+		if (signal?.aborted) throw new Error("Operation aborted");
 
 		const session = this.getOrSpawnChild();
 		if (!session.ensuredRoots.has(root)) {
 			this.pruneRememberedRoots();
 			const remembered = this.rememberedRoots.get(root);
-			if (remembered) {
-				await this.ensureRoot(remembered, signal);
-			}
+			if (remembered) await this.ensureRoot(remembered, signal);
 		}
 
 		try {
-			const { value } = await this.sendRequest<T>(method, params, this.callTimeoutMs, signal);
-			return value;
+			return (await this.sendRequest<T>(method, params, this.callTimeoutMs, signal)).value;
 		} catch (err) {
-			if (
-				!signal?.aborted &&
-				err instanceof Error &&
-				(err.message.includes("FFF root not initialized:") ||
-					/FFF sidecar exited unexpectedly/.test(err.message))
-			) {
+			const uninitialized = err instanceof Error && err.message.includes("FFF root not initialized:");
+			if (!signal?.aborted && err instanceof Error && (uninitialized || UNEXPECTED_EXIT_RE.test(err.message))) {
 				this.pruneRememberedRoots();
 				const remembered = this.rememberedRoots.get(root);
-				if (remembered) {
-					await this.ensureRoot(remembered, signal);
-				} else if (err.message.includes("FFF root not initialized:")) {
-					throw err;
-				}
-				const { value } = await this.sendRequest<T>(
-					method,
-					params,
-					this.callTimeoutMs,
-					signal,
-				);
-				return value;
+				if (remembered) await this.ensureRoot(remembered, signal);
+				else if (uninitialized) throw err;
+				return (await this.sendRequest<T>(method, params, this.callTimeoutMs, signal)).value;
 			}
 			throw err;
 		}
@@ -325,20 +213,13 @@ export class SidecarFffBackend implements FffBackend {
 
 	private getOrSpawnChild(): ChildSession {
 		if (this.child) {
-			const proc = this.child.proc;
-			if (
-				!this.child.closed &&
-				proc.exitCode === null &&
-				proc.signalCode === null &&
-				proc.connected
-			) {
+			const { proc } = this.child;
+			if (!this.child.closed && proc.exitCode === null && proc.signalCode === null && proc.connected) {
 				return this.child;
 			}
 			this.teardownChild(
 				this.child,
-				new Error(
-					`FFF sidecar exited unexpectedly (${proc.exitCode ?? proc.signalCode ?? "disconnected"})`,
-				),
+				new Error(`FFF sidecar exited unexpectedly (${proc.exitCode ?? proc.signalCode ?? "disconnected"})`),
 				true,
 			);
 		}
@@ -351,36 +232,23 @@ export class SidecarFffBackend implements FffBackend {
 
 		const session: ChildSession = {
 			proc,
-			ensuredRoots: new Set<string>(),
-			watchdogs: new Map<number, ReturnType<typeof setTimeout>>(),
+			ensuredRoots: new Set(),
+			watchdogs: new Map(),
 			closed: false,
-			onProcessExit: () => {
-				killChildProcess(proc, "SIGKILL");
-			},
+			onProcessExit: () => killChildProcess(proc, "SIGKILL"),
 		};
 
 		process.once("exit", session.onProcessExit);
-
-		proc.on("message", (raw: unknown) => {
-			this.handleMessage(session, raw);
-		});
-
+		proc.on("message", (raw: unknown) => this.handleMessage(session, raw));
 		proc.on("error", (err: Error) => {
-			if (session.closed) return;
-			this.teardownChild(
-				session,
-				new Error(`FFF sidecar exited unexpectedly (${err.message || "error"})`),
-				true,
-			);
+			if (!session.closed) {
+				this.teardownChild(session, new Error(`FFF sidecar exited unexpectedly (${err.message || "error"})`), true);
+			}
 		});
-
 		proc.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
-			if (session.closed) return;
-			this.teardownChild(
-				session,
-				new Error(`FFF sidecar exited unexpectedly (${code ?? signal ?? "unknown"})`),
-				false,
-			);
+			if (!session.closed) {
+				this.teardownChild(session, new Error(`FFF sidecar exited unexpectedly (${code ?? signal ?? "unknown"})`), false);
+			}
 		});
 
 		this.child = session;
@@ -394,9 +262,7 @@ export class SidecarFffBackend implements FffBackend {
 		timeoutMs: number,
 		signal?: AbortSignal,
 	): Promise<{ value: T; session: ChildSession }> {
-		if (signal?.aborted) {
-			return Promise.reject(new Error("Operation aborted"));
-		}
+		if (signal?.aborted) return Promise.reject(new Error("Operation aborted"));
 
 		const session = this.getOrSpawnChild();
 		const id = this.nextId++;
@@ -404,12 +270,9 @@ export class SidecarFffBackend implements FffBackend {
 		return new Promise<{ value: T; session: ChildSession }>((resolve, reject) => {
 			const watchdog = setTimeout(() => {
 				session.watchdogs.delete(id);
-				if (session.closed) return;
-				this.teardownChild(
-					session,
-					new Error(`FFF sidecar timed out after ${timeoutMs}ms and was restarted`),
-					true,
-				);
+				if (!session.closed) {
+					this.teardownChild(session, new Error(`FFF sidecar timed out after ${timeoutMs}ms and was restarted`), true);
+				}
 			}, timeoutMs);
 			watchdog.unref();
 			session.watchdogs.set(id, watchdog);
@@ -417,56 +280,40 @@ export class SidecarFffBackend implements FffBackend {
 			let cleanupAbort: (() => void) | undefined;
 			if (signal) {
 				const onAbort = () => {
-					const active = this.pending.get(id);
-					if (!active) return;
-					this.pending.delete(id);
+					if (!this.pending.delete(id)) return;
 					clearTimeout(watchdog);
 					session.watchdogs.delete(id);
 					cleanupAbort?.();
 					this.syncRefState(session);
 					reject(new Error("Operation aborted"));
 				};
-				cleanupAbort = () => {
-					signal.removeEventListener("abort", onAbort);
-				};
+				cleanupAbort = () => signal.removeEventListener("abort", onAbort);
 				signal.addEventListener("abort", onAbort, { once: true });
 			}
 
-			const request: PendingRequest = {
+			this.pending.set(id, {
 				id,
 				session,
 				resolve: (val: unknown) => resolve({ value: val as T, session }),
 				reject,
 				cleanupAbort,
-			};
-
-			this.pending.set(id, request);
+			});
 			this.syncRefState(session);
 
 			try {
-				if (!session.proc.connected || typeof session.proc.send !== "function") {
-					throw new Error("disconnected");
-				}
+				if (!session.proc.connected || typeof session.proc.send !== "function") throw new Error("disconnected");
 				session.proc.send({ id, method, params });
 			} catch (err) {
 				const reason = err instanceof Error ? err.message : String(err);
-				this.teardownChild(
-					session,
-					new Error(`FFF sidecar exited unexpectedly (${reason || "send_failed"})`),
-					true,
-				);
+				this.teardownChild(session, new Error(`FFF sidecar exited unexpectedly (${reason || "send_failed"})`), true);
 			}
 		});
 	}
 
 	private handleMessage(session: ChildSession, raw: unknown): void {
-		if (!raw || typeof raw !== "object" || !("id" in raw)) {
-			return;
-		}
+		if (!raw || typeof raw !== "object" || !("id" in raw)) return;
 		const msg = raw as IpcReplyMessage;
-		if (typeof msg.id !== "number") {
-			return;
-		}
+		if (typeof msg.id !== "number") return;
 
 		const watchdog = session.watchdogs.get(msg.id);
 		if (watchdog) {
@@ -475,40 +322,25 @@ export class SidecarFffBackend implements FffBackend {
 		}
 
 		const req = this.pending.get(msg.id);
-		if (!req || req.session !== session) {
-			return;
-		}
+		if (!req || req.session !== session) return;
 
 		this.pending.delete(msg.id);
 		req.cleanupAbort?.();
 		this.syncRefState(session);
 
-		if (msg.ok) {
-			req.resolve(msg.value);
-		} else {
-			req.reject(new Error(typeof msg.error === "string" ? msg.error : "FFF sidecar error"));
-		}
+		if (msg.ok) req.resolve(msg.value);
+		else req.reject(new Error(typeof msg.error === "string" ? msg.error : "FFF sidecar error"));
 	}
 
 	private teardownChild(session: ChildSession, error: Error, killProcess: boolean): void {
-		if (session.closed) {
-			return;
-		}
+		if (session.closed) return;
 		session.closed = true;
 		process.removeListener("exit", session.onProcessExit);
 
-		for (const timer of session.watchdogs.values()) {
-			clearTimeout(timer);
-		}
+		for (const timer of session.watchdogs.values()) clearTimeout(timer);
 		session.watchdogs.clear();
-
-		if (this.child === session) {
-			this.child = null;
-		}
-
-		if (killProcess) {
-			killChildProcess(session.proc, "SIGKILL");
-		}
+		if (this.child === session) this.child = null;
+		if (killProcess) killChildProcess(session.proc, "SIGKILL");
 
 		const toReject: PendingRequest[] = [];
 		for (const [id, req] of this.pending.entries()) {
@@ -517,22 +349,12 @@ export class SidecarFffBackend implements FffBackend {
 				toReject.push(req);
 			}
 		}
-
-		for (const req of toReject) {
-			req.cleanupAbort?.();
-			req.reject(error);
-		}
+		rejectPending(toReject, error);
 	}
 
 	private syncRefState(session: ChildSession): void {
-		if (session.closed) {
-			return;
-		}
-		const channel = (
-			session.proc as unknown as {
-				channel?: { unref?: () => void; ref?: () => void };
-			}
-		).channel;
+		if (session.closed) return;
+		const channel = (session.proc as unknown as { channel?: { unref?: () => void; ref?: () => void } }).channel;
 		if (this.pending.size === 0) {
 			session.proc.unref();
 			channel?.unref?.();
@@ -540,6 +362,13 @@ export class SidecarFffBackend implements FffBackend {
 			session.proc.ref();
 			channel?.ref?.();
 		}
+	}
+}
+
+function rejectPending(requests: PendingRequest[], error: Error): void {
+	for (const req of requests) {
+		req.cleanupAbort?.();
+		req.reject(error);
 	}
 }
 
@@ -552,11 +381,7 @@ function killChildProcess(child: ChildProcess, signal: NodeJS.Signals): void {
 }
 
 export interface FffIpcTransport {
-	call<T = unknown>(
-		method: string,
-		params: Record<string, unknown>,
-		signal?: AbortSignal,
-	): Promise<T>;
+	call<T = unknown>(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<T>;
 	getPid?: () => number | undefined;
 	dispose?: () => Promise<void>;
 }
@@ -567,37 +392,15 @@ export interface FffIpcTransport {
  */
 export function createIpcFffBackend(transport: FffIpcTransport): FffBackend {
 	return {
-		ensureRoot(options, signal) {
-			return transport.call<EnsureRootResult>(
-				"ensure",
-				options as unknown as Record<string, unknown>,
-				signal,
-			);
-		},
-		getScanProgress(root, signal) {
-			return transport.call<Result<ScanProgress>>("scanProgress", { root }, signal);
-		},
-		grep(root, query, options, signal) {
-			return transport.call<Result<GrepResult>>("grep", { root, query, options }, signal);
-		},
-		multiGrep(root, options, signal) {
-			return transport.call<Result<GrepResult>>("multiGrep", { root, options }, signal);
-		},
-		fileSearch(root, query, options, signal) {
-			return transport.call<Result<SearchResult>>("fileSearch", { root, query, options }, signal);
-		},
-		mixedSearch(root, query, options, signal) {
-			return transport.call<Result<MixedSearchResult>>("mixedSearch", { root, query, options }, signal);
-		},
-		healthCheck(root, signal) {
-			return transport.call<Result<FffHealth>>("healthCheck", { root }, signal);
-		},
-		scanFiles(root, signal) {
-			return transport.call<Result<boolean>>("scanFiles", { root }, signal);
-		},
-		getPid() {
-			return transport.getPid?.();
-		},
+		ensureRoot: (options, signal) => transport.call("ensure", options as unknown as Record<string, unknown>, signal),
+		getScanProgress: (root, signal) => transport.call("scanProgress", { root }, signal),
+		grep: (root, query, options, signal) => transport.call("grep", { root, query, options }, signal),
+		multiGrep: (root, options, signal) => transport.call("multiGrep", { root, options }, signal),
+		fileSearch: (root, query, options, signal) => transport.call("fileSearch", { root, query, options }, signal),
+		mixedSearch: (root, query, options, signal) => transport.call("mixedSearch", { root, query, options }, signal),
+		healthCheck: (root, signal) => transport.call("healthCheck", { root }, signal),
+		scanFiles: (root, signal) => transport.call("scanFiles", { root }, signal),
+		getPid: () => transport.getPid?.(),
 		async dispose() {
 			await transport.dispose?.();
 		},
@@ -606,37 +409,23 @@ export function createIpcFffBackend(transport: FffIpcTransport): FffBackend {
 
 export const SHARED_BACKEND_KEY = RUNTIME_REGISTRY_KEYS.fffBackend;
 
-function isFffBackend(value: unknown): value is FffBackend {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		typeof (value as FffBackend).ensureRoot === "function" &&
-		typeof (value as FffBackend).grep === "function" &&
-		typeof (value as FffBackend).fileSearch === "function"
-	);
-}
+const isFffBackend = (value: unknown): value is FffBackend =>
+	typeof value === "object" &&
+	value !== null &&
+	typeof (value as FffBackend).ensureRoot === "function" &&
+	typeof (value as FffBackend).grep === "function" &&
+	typeof (value as FffBackend).fileSearch === "function";
 
-function isFffIpcTransport(value: unknown): value is FffIpcTransport {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		typeof (value as FffIpcTransport).call === "function"
-	);
-}
+const isFffIpcTransport = (value: unknown): value is FffIpcTransport =>
+	typeof value === "object" && value !== null && typeof (value as FffIpcTransport).call === "function";
 
 export function setSharedFffBackend(backend: FffBackend | FffIpcTransport | undefined): void {
-	if (backend === undefined) {
-		setFffBackendSlot(undefined);
-	} else {
-		setFffBackendSlot(isFffBackend(backend) ? backend : createIpcFffBackend(backend));
-	}
+	setFffBackendSlot(backend === undefined ? undefined : isFffBackend(backend) ? backend : createIpcFffBackend(backend));
 }
 
 export function getSharedFffBackend(): FffBackend {
 	const existing = getFffBackendSlot();
-	if (isFffBackend(existing)) {
-		return existing;
-	}
+	if (isFffBackend(existing)) return existing;
 	if (isFffIpcTransport(existing)) {
 		const adapted = createIpcFffBackend(existing);
 		setFffBackendSlot(adapted);

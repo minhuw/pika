@@ -1,569 +1,275 @@
-/**
- * The three additions that are not in Claude Code's Workflow tool: `gate`,
- * `resume`, and unawaited-launch detection. All three are optional and additive,
- * so a Claude Code script runs here unchanged — these tests exist to keep it that
- * way as much as to check the features.
- */
-
 import { describe, expect, it } from "vitest";
 import type { WorkflowAgentEntry, WorkflowEntry } from "../src/workflow/progress.js";
+import type { WorkflowHost, WorkflowSpawnResult } from "../src/workflow/runtime.js";
 import {
-  type RunWorkflowOptions,
-  runWorkflow,
-  type WorkflowGateResult,
-  type WorkflowHost,
-  type WorkflowRunResult,
-  type WorkflowSpawnRequest,
-  type WorkflowSpawnResult,
-} from "../src/workflow/runtime.js";
+	agentEntries,
+	deferred,
+	runWorkflowBody as run,
+	type StubWorkflowHostOptions,
+	sleep,
+	stubWorkflowHost,
+} from "./helpers/suite-b-fixtures.js";
 
-const HEAD = 'export const meta = { name: "probe", description: "a test workflow" };\n';
+const stubHost = (opts?: Exclude<StubWorkflowHostOptions, (...args: any[]) => any>) => stubWorkflowHost({ includeOptional: true, ...opts });
 
-const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
-
-interface GateCall {
-  command: string;
-  agentId: string;
-  cwd?: string;
-}
-
-interface ResumeCall {
-  agentId: string;
-  prompt: string;
-}
-
-interface Stub {
-  host: WorkflowHost;
-  calls: WorkflowSpawnRequest[];
-  gateCalls: GateCall[];
-  resumeCalls: ResumeCall[];
-  aborted: string[];
-}
-
-/**
- * Like the stub in workflow-runtime.test.ts, plus the two optional host methods.
- * Both are recorded rather than simulated: the point of the seam is that the
- * runtime's behaviour is decided here, not inside an agent manager.
- */
-function stubHost(options?: {
-  reply?: (request: WorkflowSpawnRequest) => Promise<WorkflowSpawnResult> | WorkflowSpawnResult;
-  gate?: (command: string) => Promise<WorkflowGateResult> | WorkflowGateResult;
-  resume?: (call: ResumeCall) => Promise<WorkflowSpawnResult> | WorkflowSpawnResult;
-}): Stub {
-  const calls: WorkflowSpawnRequest[] = [];
-  const gateCalls: GateCall[] = [];
-  const resumeCalls: ResumeCall[] = [];
-  const aborted: string[] = [];
-  return {
-    calls,
-    gateCalls,
-    resumeCalls,
-    aborted,
-    host: {
-      async spawnAgent(request) {
-        calls.push(request);
-        return options?.reply ? await options.reply(request) : { ok: true, text: `ok:${request.prompt}` };
-      },
-      abortAgent(agentId) {
-        aborted.push(agentId);
-      },
-      async runGate(command, gateOptions) {
-        gateCalls.push({ command, agentId: gateOptions.agentId, cwd: gateOptions.cwd });
-        return options?.gate ? await options.gate(command) : { ok: true, output: "" };
-      },
-      async resumeAgent(agentId, prompt) {
-        resumeCalls.push({ agentId, prompt });
-        return options?.resume
-          ? await options.resume({ agentId, prompt })
-          : { ok: true, text: `resumed:${prompt}` };
-      },
-    },
-  };
-}
-
-function run(body: string, options: Omit<RunWorkflowOptions, "script">): Promise<WorkflowRunResult> {
-  return runWorkflow({ script: HEAD + body, ...options });
-}
-
-const agentEntries = (progress: readonly WorkflowEntry[]): WorkflowAgentEntry[] =>
-  progress.filter((entry): entry is WorkflowAgentEntry => entry.type === "workflow_agent");
-
-/** The last entry written for an index — the log is append-only, last write wins. */
 const latest = (progress: readonly WorkflowEntry[], index: number): WorkflowAgentEntry | undefined =>
-  agentEntries(progress).filter(entry => entry.index === index).at(-1);
+	agentEntries(progress)
+		.filter((e) => e.index === index)
+		.at(-1);
 
 describe("gate", () => {
-  it("turns a failing gate into a failed agent, with the command output as the error", async () => {
-    const { host, gateCalls } = stubHost({
-      gate: () => ({ ok: false, output: "FAIL src/auth.test.ts\n1 failing" }),
-    });
+	it("maps failing/passing/silent/host-verdict gates and preserves accounting", async () => {
+		const fail = stubHost({ gate: () => ({ ok: false, output: "FAIL src/auth.test.ts\n1 failing" }) });
+		const rFail = await run('return await agent("fix the auth test", { gate: "npm test" });', { host: fail.host });
+		expect(rFail).toMatchObject({ status: "completed", value: null });
+		const eFail = latest(rFail.progress, 0);
+		expect(eFail).toMatchObject({ state: "error", error: "FAIL src/auth.test.ts\n1 failing" });
+		expect(eFail?.skipped).toBeUndefined();
+		expect(fail.gateCalls).toEqual([{ command: "npm test", agentId: "wf-agent-0", cwd: undefined }]);
 
-    const result = await run('return await agent("fix the auth test", { gate: "npm test" });', {
-      host,
-    });
+		const pass = stubHost({ gate: () => ({ ok: true, output: "42 passing" }) });
+		const rPass = await run('return await agent("fix it", { gate: "npm test" });', { host: pass.host });
+		expect(rPass).toMatchObject({ status: "completed", value: "ok:fix it" });
+		const ePass = latest(rPass.progress, 0);
+		expect(ePass?.state).toBe("done");
+		expect(ePass?.error).toBeUndefined();
+		expect(pass.gateCalls).toHaveLength(1);
 
-    expect(result.status).toBe("completed");
-    // Not a new state and not a new entry type: a gated agent whose command
-    // fails is a failed agent, so every renderer already knows what to do.
-    const entry = latest(result.progress, 0);
-    expect(entry?.state).toBe("error");
-    expect(entry?.error).toBe("FAIL src/auth.test.ts\n1 failing");
-    expect(entry?.skipped).toBeUndefined();
-    // ...and the script sees the same null a dead agent produces.
-    expect(result.value).toBeNull();
-    expect(gateCalls).toEqual([{ command: "npm test", agentId: "wf-agent-0", cwd: undefined }]);
-  });
+		const acct = stubHost({
+			reply: () => ({ ok: true, text: "done", tokens: 1234, toolCalls: 7 }),
+			gate: () => ({ ok: false, output: "boom" }),
+		});
+		const rAcct = await run('return await agent("x", { gate: "npm test" });', { host: acct.host });
+		const eAcct = latest(rAcct.progress, 0);
+		expect(eAcct).toMatchObject({ tokens: 1234, toolCalls: 7 });
+		expect(eAcct?.resultPreview).toBeUndefined();
 
-  it("leaves a passing gate's agent done, with its value intact", async () => {
-    const { host, gateCalls } = stubHost({ gate: () => ({ ok: true, output: "42 passing" }) });
+		const silent = stubHost({ gate: () => ({ ok: false, output: "   " }) });
+		const rSilent = await run('return await agent("x", { gate: "npm run lint" });', { host: silent.host });
+		expect(latest(rSilent.progress, 0)?.error).toBe("Gate command failed: npm run lint");
+	});
 
-    const result = await run('return await agent("fix it", { gate: "npm test" });', { host });
+	it("skips gate on failed or skipped agents and propagates worktree cwd", async () => {
+		const dead = stubHost({ reply: () => ({ ok: false, error: "child exploded" }) });
+		const rDead = await run('return await agent("x", { gate: "npm test" });', { host: dead.host });
+		expect(dead.gateCalls).toEqual([]);
+		expect(latest(rDead.progress, 0)?.error).toBe("child exploded");
+		expect(rDead.value).toBeNull();
 
-    expect(result.status).toBe("completed");
-    expect(result.value).toBe("ok:fix it");
-    const entry = latest(result.progress, 0);
-    expect(entry?.state).toBe("done");
-    expect(entry?.error).toBeUndefined();
-    expect(gateCalls).toHaveLength(1);
-  });
+		const skip = stubHost({ reply: () => ({ ok: false, skipped: true, error: "Skipped by user." }) });
+		const rSkip = await run('return await agent("x", { gate: "npm test" });', { host: skip.host });
+		expect(skip.gateCalls).toEqual([]);
+		expect(latest(rSkip.progress, 0)).toMatchObject({ state: "error", skipped: true });
 
-  it("keeps the agent's own accounting when the gate rejects the work", async () => {
-    const { host } = stubHost({
-      reply: () => ({ ok: true, text: "done", tokens: 1234, toolCalls: 7 }),
-      gate: () => ({ ok: false, output: "boom" }),
-    });
+		const wt = stubHost({
+			reply: (req) => (req.isolation === "worktree" ? { ok: true, text: "done", cwd: "/tmp/wt-review" } : { ok: true, text: "done" }),
+		});
+		await run(
+			'await agent("in a worktree", { gate: "npm test", isolation: "worktree" });\nawait agent("in the main tree", { gate: "npm test" });\nreturn null;',
+			{
+				host: wt.host,
+				concurrency: 1,
+			},
+		);
+		expect(wt.gateCalls).toEqual([
+			{ command: "npm test", agentId: "wf-agent-0", cwd: "/tmp/wt-review" },
+			{ command: "npm test", agentId: "wf-agent-1", cwd: undefined },
+		]);
+	});
 
-    const result = await run('return await agent("x", { gate: "npm test" });', { host });
-    const entry = latest(result.progress, 0);
-    expect(entry?.tokens).toBe(1234);
-    expect(entry?.toolCalls).toBe(7);
-    expect(entry?.resultPreview).toBeUndefined();
-  });
+	it("accepts host-returned gate verdicts without re-running, omits gate when ungated, and rejects invalid/unsupported gates", async () => {
+		const hFail = stubHost({ reply: () => ({ ok: true, text: "done", gate: { ok: false, output: "1 failing" } }) });
+		const rFail = await run('return await agent("x", { gate: "npm test", isolation: "worktree" });', { host: hFail.host });
+		expect(hFail.calls[0].gate).toBe("npm test");
+		expect(hFail.gateCalls).toEqual([]);
+		expect(rFail.value).toBeNull();
+		expect(latest(rFail.progress, 0)?.error).toBe("1 failing");
 
-  it("names the command when a failing gate says nothing", async () => {
-    const { host } = stubHost({ gate: () => ({ ok: false, output: "   " }) });
-    const result = await run('return await agent("x", { gate: "npm run lint" });', { host });
-    expect(latest(result.progress, 0)?.error).toBe("Gate command failed: npm run lint");
-  });
+		const hPass = stubHost({ reply: () => ({ ok: true, text: "42", gate: { ok: true, output: "3 passing" } }) });
+		const rPass = await run('return await agent("x", { gate: "npm test", isolation: "worktree" });', { host: hPass.host });
+		expect(rPass.value).toBe("42");
+		expect(latest(rPass.progress, 0)?.state).toBe("done");
+		expect(hPass.gateCalls).toEqual([]);
 
-  it("does not run for an agent that already failed", async () => {
-    const { host, gateCalls } = stubHost({ reply: () => ({ ok: false, error: "child exploded" }) });
+		const hSilent = stubHost({ reply: () => ({ ok: true, text: "done", gate: { ok: false, output: "  " } }) });
+		const rSilent = await run('return await agent("x", { gate: "npm test" });', { host: hSilent.host });
+		expect(latest(rSilent.progress, 0)?.error).toBe("Gate command failed: npm test");
 
-    const result = await run('return await agent("x", { gate: "npm test" });', { host });
+		const ungated = stubHost();
+		await run('return await agent("x");', { host: ungated.host });
+		expect(ungated.calls[0].gate).toBeUndefined();
 
-    // Gating a dead agent verifies nothing and can only overwrite the real
-    // reason it died with a stale test failure.
-    expect(gateCalls).toEqual([]);
-    expect(latest(result.progress, 0)?.error).toBe("child exploded");
-    expect(result.value).toBeNull();
-  });
+		const empty = stubHost();
+		const rEmpty = await run('return await agent("x", { gate: "  " });', { host: empty.host });
+		expect(rEmpty.status).toBe("failed");
+		expect(rEmpty.error).toContain("agent() opts.gate requires a non-empty string.");
+		expect(empty.calls).toEqual([]);
 
-  it("does not run for an agent the user skipped", async () => {
-    const { host, gateCalls } = stubHost({
-      reply: () => ({ ok: false, skipped: true, error: "Skipped by user." }),
-    });
-
-    const result = await run('return await agent("x", { gate: "npm test" });', { host });
-
-    expect(gateCalls).toEqual([]);
-    const entry = latest(result.progress, 0);
-    expect(entry?.state).toBe("error");
-    expect(entry?.skipped).toBe(true);
-  });
-
-  it("runs inside the child's worktree when it has one", async () => {
-    const { host, gateCalls } = stubHost({
-      reply: request =>
-        request.isolation === "worktree"
-          ? { ok: true, text: "done", cwd: "/tmp/wt-review" }
-          : { ok: true, text: "done" },
-    });
-
-    await run(
-      [
-        'await agent("in a worktree", { gate: "npm test", isolation: "worktree" });',
-        'await agent("in the main tree", { gate: "npm test" });',
-        "return null;",
-      ].join("\n"),
-      { host, concurrency: 1 },
-    );
-
-    // Gating the main tree for a worktree child would verify code that child
-    // never touched — the cwd round-trip is the whole point of carrying it back.
-    expect(gateCalls).toEqual([
-      { command: "npm test", agentId: "wf-agent-0", cwd: "/tmp/wt-review" },
-      { command: "npm test", agentId: "wf-agent-1", cwd: undefined },
-    ]);
-  });
-
-  it("offers the command to the host, and shapes the verdict a host that ran it reports", async () => {
-    // A host that can reach inside the child's settle runs the gate there —
-    // inside a worktree that no longer exists by the time the result gets here.
-    // The pass/fail decision and the error shaping still happen in one place:
-    // this one. What must NOT happen is a second execution.
-    const { host, gateCalls, calls } = stubHost({
-      reply: () => ({ ok: true, text: "done", gate: { ok: false, output: "1 failing" } }),
-    });
-
-    const result = await run(
-      'return await agent("x", { gate: "npm test", isolation: "worktree" });',
-      { host },
-    );
-
-    expect(calls[0].gate).toBe("npm test");
-    expect(gateCalls).toEqual([]);
-    expect(result.value).toBeNull();
-    expect(latest(result.progress, 0)?.error).toBe("1 failing");
-  });
-
-  it("keeps an agent done when the host's own gate run passed", async () => {
-    const { host, gateCalls } = stubHost({
-      reply: () => ({ ok: true, text: "42", gate: { ok: true, output: "3 passing" } }),
-    });
-
-    const result = await run(
-      'return await agent("x", { gate: "npm test", isolation: "worktree" });',
-      { host },
-    );
-
-    expect(result.value).toBe("42");
-    expect(latest(result.progress, 0)?.state).toBe("done");
-    expect(gateCalls).toEqual([]);
-  });
-
-  it("names the command when a gate the host ran fails silently", async () => {
-    const { host } = stubHost({
-      reply: () => ({ ok: true, text: "done", gate: { ok: false, output: "  " } }),
-    });
-
-    const result = await run('return await agent("x", { gate: "npm test" });', { host });
-
-    expect(latest(result.progress, 0)?.error).toBe("Gate command failed: npm test");
-  });
-
-  it("offers nothing to the host for an ungated agent", async () => {
-    const { host, calls } = stubHost();
-    await run('return await agent("x");', { host });
-    expect(calls[0].gate).toBeUndefined();
-  });
-
-  it("rejects an empty gate command", async () => {
-    const { host, calls } = stubHost();
-    const result = await run('return await agent("x", { gate: "  " });', { host });
-    expect(result.status).toBe("failed");
-    expect(result.error).toContain("agent() opts.gate requires a non-empty string.");
-    expect(calls).toEqual([]);
-  });
-
-  it("fails the run rather than skipping the gate when the host cannot run one", async () => {
-    // A gate that quietly does not run would mark unverified work as verified,
-    // which is worse than not offering gates at all.
-    const { host } = stubHost();
-    const gateless: WorkflowHost = { spawnAgent: host.spawnAgent, abortAgent: host.abortAgent };
-    const result = await run('return await agent("x", { gate: "npm test" });', { host: gateless });
-    expect(result.status).toBe("failed");
-    expect(result.error).toBe("This workflow host cannot run gate commands.");
-  });
+		const gateless: WorkflowHost = { spawnAgent: empty.host.spawnAgent, abortAgent: empty.host.abortAgent };
+		const rNoGate = await run('return await agent("x", { gate: "npm test" });', { host: gateless });
+		expect(rNoGate).toMatchObject({ status: "failed", error: "This workflow host cannot run gate commands." });
+	});
 });
 
 describe("resume", () => {
-  it("continues the child that ran under the label, and still reports progress", async () => {
-    const { host, calls, resumeCalls } = stubHost();
+	it("continues a labeled child (including gate-rejected), reports progress, and respects semaphore", async () => {
+		const { host, calls, resumeCalls } = stubHost();
+		const r1 = await run(
+			'const first = await agent("write the parser", { label: "impl", agentType: "recon" });\nconst second = await agent("now handle escapes", { resume: "impl" });\nreturn [first, second];',
+			{ host },
+		);
+		expect(r1).toMatchObject({ status: "completed", value: ["ok:write the parser", "resumed:now handle escapes"] });
+		expect(calls).toHaveLength(1);
+		expect(resumeCalls).toEqual([{ agentId: "wf-agent-0", prompt: "now handle escapes" }]);
+		const eRes = latest(r1.progress, 1);
+		expect(eRes).toMatchObject({
+			state: "done",
+			agentId: "wf-agent-0",
+			agentType: "recon",
+			label: "impl",
+			promptPreview: "now handle escapes",
+		});
+		expect(eRes?.model).toBeUndefined();
+		expect(agentEntries(r1.progress).filter((e) => e.index === 1)).toHaveLength(3);
 
-    const result = await run(
-      [
-        'const first = await agent("write the parser", { label: "impl", agentType: "recon" });',
-        'const second = await agent("now handle escapes", { resume: "impl" });',
-        "return [first, second];",
-      ].join("\n"),
-      { host },
-    );
+		let active = 0;
+		let peak = 0;
+		const occupy = async (): Promise<WorkflowSpawnResult> => {
+			peak = Math.max(peak, ++active);
+			await sleep(15);
+			active--;
+			return { ok: true, text: "done" };
+		};
+		const rSem = await run(
+			'await agent("seed", { label: "impl" });\nawait parallel([() => agent("more", { resume: "impl" }), () => agent("fresh one")]);\nreturn null;',
+			{ host: stubHost({ reply: occupy, resume: occupy }).host, concurrency: 1 },
+		);
+		expect(rSem.status).toBe("completed");
+		expect(peak).toBe(1);
 
-    expect(result.status).toBe("completed");
-    expect(result.value).toEqual(["ok:write the parser", "resumed:now handle escapes"]);
-    // One spawn, one resume — the second call did not pay for a fresh context.
-    expect(calls).toHaveLength(1);
-    expect(resumeCalls).toEqual([{ agentId: "wf-agent-0", prompt: "now handle escapes" }]);
+		const gated = stubHost({ gate: () => ({ ok: false, output: "1 failing" }) });
+		const rGate = await run(
+			'const first = await agent("fix it", { label: "impl", gate: "npm test" });\nconst second = await agent("still failing, try again", { resume: "impl" });\nreturn [first, second];',
+			{ host: gated.host },
+		);
+		expect(rGate.value).toEqual([null, "resumed:still failing, try again"]);
+		expect(gated.resumeCalls).toHaveLength(1);
+	});
 
-    const second = latest(result.progress, 1);
-    expect(second?.state).toBe("done");
-    // Same child, so the same agent id — which is also what makes abort reach it.
-    expect(second?.agentId).toBe("wf-agent-0");
-    // The revived child keeps the contract it was started with, and the row
-    // says so rather than falling back to worker.
-    expect(second?.agentType).toBe("recon");
-    expect(second?.model).toBeUndefined();
-    expect(second?.label).toBe("impl");
-    expect(second?.promptPreview).toBe("now handle escapes");
-    // It went through the same start → done lifecycle as any other agent.
-    expect(agentEntries(result.progress).filter(entry => entry.index === 1)).toHaveLength(3);
-  });
+	it("reports unknown/missing/failed resume targets and unsupported hosts", async () => {
+		const unknown = await run(
+			'await agent("a", { label: "scan" });\nawait agent("b", { label: "impl" });\nawait agent("c", { resume: "implement" });\nreturn null;',
+			{ host: stubHost().host },
+		);
+		expect(unknown.status).toBe("failed");
+		expect(unknown.error).toContain('the label "implement"');
+		expect(unknown.error).toContain('Known labels: "scan", "impl".');
 
-  it("holds a semaphore slot like any other agent", async () => {
-    let active = 0;
-    let peak = 0;
-    const occupy = async () => {
-      active++;
-      peak = Math.max(peak, active);
-      await sleep(15);
-      active--;
-      return { ok: true, text: "done" } as WorkflowSpawnResult;
-    };
-    const { host } = stubHost({ reply: occupy, resume: occupy });
+		const none = await run('return await agent("c", { resume: "impl" });', { host: stubHost().host });
+		expect(none.status).toBe("failed");
+		expect(none.error).toContain("No agent has completed yet.");
 
-    const result = await run(
-      [
-        'await agent("seed", { label: "impl" });',
-        "await parallel([",
-        '  () => agent("more", { resume: "impl" }),',
-        '  () => agent("fresh one"),',
-        "]);",
-        "return null;",
-      ].join("\n"),
-      { host, concurrency: 1 },
-    );
+		const failedTarget = await run('await agent("a", { label: "impl" });\nawait agent("b", { resume: "impl" });\nreturn null;', {
+			host: stubHost({ reply: () => ({ ok: false, error: "child exploded" }) }).host,
+		});
+		expect(failedTarget.status).toBe("failed");
+		expect(failedTarget.error).toContain("No agent has completed yet.");
 
-    expect(result.status).toBe("completed");
-    expect(peak).toBe(1);
-  });
+		const base = stubHost().host;
+		const resumeless: WorkflowHost = { spawnAgent: base.spawnAgent, abortAgent: base.abortAgent, runGate: base.runGate };
+		const noRes = await run('await agent("a", { label: "impl" });\nawait agent("b", { resume: "impl" });\nreturn null;', {
+			host: resumeless,
+		});
+		expect(noRes).toMatchObject({ status: "failed", error: "This workflow host cannot resume agents." });
+	});
 
-  it("resumes a child whose gate rejected its work", async () => {
-    // The loop gate exists for: run it, the tests fail, hand the child the
-    // failure instead of starting over.
-    const { host, resumeCalls } = stubHost({ gate: () => ({ ok: false, output: "1 failing" }) });
-
-    const result = await run(
-      [
-        'const first = await agent("fix it", { label: "impl", gate: "npm test" });',
-        'const second = await agent("still failing, try again", { resume: "impl" });',
-        "return [first, second];",
-      ].join("\n"),
-      { host },
-    );
-
-    expect(result.value).toEqual([null, "resumed:still failing, try again"]);
-    expect(resumeCalls).toHaveLength(1);
-  });
-
-  it("names the label and lists the known ones when it does not exist", async () => {
-    const { host } = stubHost();
-    const result = await run(
-      [
-        'await agent("a", { label: "scan" });',
-        'await agent("b", { label: "impl" });',
-        'await agent("c", { resume: "implement" });',
-        "return null;",
-      ].join("\n"),
-      { host },
-    );
-
-    expect(result.status).toBe("failed");
-    expect(result.error).toContain('the label "implement"');
-    expect(result.error).toContain('Known labels: "scan", "impl".');
-  });
-
-  it("says so when nothing has completed yet", async () => {
-    const { host } = stubHost();
-    const result = await run('return await agent("c", { resume: "impl" });', { host });
-    expect(result.status).toBe("failed");
-    expect(result.error).toContain("No agent has completed yet.");
-  });
-
-  it("does not offer a failed child as a resume target", async () => {
-    const { host } = stubHost({ reply: () => ({ ok: false, error: "child exploded" }) });
-    const result = await run(
-      ['await agent("a", { label: "impl" });', 'await agent("b", { resume: "impl" });', "return null;"].join(
-        "\n",
-      ),
-      { host },
-    );
-    expect(result.status).toBe("failed");
-    expect(result.error).toContain("No agent has completed yet.");
-  });
-
-  it("fails the run rather than starting a fresh child when the host cannot resume", async () => {
-    const { host } = stubHost();
-    const resumeless: WorkflowHost = {
-      spawnAgent: host.spawnAgent,
-      abortAgent: host.abortAgent,
-      runGate: host.runGate,
-    };
-    const result = await run(
-      ['await agent("a", { label: "impl" });', 'await agent("b", { resume: "impl" });', "return null;"].join(
-        "\n",
-      ),
-      { host: resumeless },
-    );
-    expect(result.status).toBe("failed");
-    expect(result.error).toBe("This workflow host cannot resume agents.");
-  });
-
-  describe("guardrails", () => {
-    const rejected: [string, string, string][] = [
-      [
-        "gate",
-        'await agent("a", { label: "impl" });\nawait agent("b", { resume: "impl", gate: "npm test" });',
-        "agent() opts.gate cannot be combined with opts.resume.",
-      ],
-      [
-        "agentType",
-        'await agent("b", { resume: "impl", agentType: "recon" });',
-        "agent() opts.resume and opts.agentType are mutually exclusive",
-      ],
-      [
-        "model",
-        'await agent("b", { resume: "impl", model: "haiku" });',
-        "Model overrides are unavailable",
-      ],
-      [
-        "isolation",
-        'await agent("b", { resume: "impl", isolation: "worktree" });',
-        "agent() opts.resume and opts.isolation are mutually exclusive",
-      ],
-      [
-        "effort",
-        'await agent("b", { resume: "impl", effort: "high" });',
-        "agent() opts.resume and opts.effort are mutually exclusive",
-      ],
-    ];
-
-    for (const [name, body, expected] of rejected) {
-      it(`rejects resume combined with ${name}`, async () => {
-        const { host, resumeCalls } = stubHost();
-        const result = await run(`${body}\nreturn null;`, { host });
-        expect(result.status).toBe("failed");
-        expect(result.error).toContain(expected);
-        expect(resumeCalls).toEqual([]);
-      });
-    }
-
-    it("rejects an empty resume label", async () => {
-      const { host } = stubHost();
-      const result = await run('return await agent("b", { resume: "" });', { host });
-      expect(result.status).toBe("failed");
-      expect(result.error).toContain("agent() opts.resume requires a non-empty string.");
-    });
-
-    it("rejects a resume with no follow-up task", async () => {
-      // Enforced by agent()'s own prompt check rather than a resume-specific
-      // one: a resume with nothing to do is just an agent call with no prompt.
-      const { host, resumeCalls } = stubHost();
-      const result = await run(
-        ['await agent("a", { label: "impl" });', 'await agent("   ", { resume: "impl" });', "return null;"].join(
-          "\n",
-        ),
-        { host },
-      );
-      expect(result.status).toBe("failed");
-      expect(result.error).toContain("agent(prompt) requires a non-empty string.");
-      expect(resumeCalls).toEqual([]);
-    });
-  });
+	describe("guardrails", () => {
+		it.each([
+			[
+				"gate",
+				'await agent("a", { label: "impl" });\nawait agent("b", { resume: "impl", gate: "npm test" });',
+				"agent() opts.gate cannot be combined with opts.resume.",
+			],
+			[
+				"agentType",
+				'await agent("b", { resume: "impl", agentType: "recon" });',
+				"agent() opts.resume and opts.agentType are mutually exclusive",
+			],
+			["model", 'await agent("b", { resume: "impl", model: "haiku" });', "Model overrides are unavailable"],
+			[
+				"isolation",
+				'await agent("b", { resume: "impl", isolation: "worktree" });',
+				"agent() opts.resume and opts.isolation are mutually exclusive",
+			],
+			["effort", 'await agent("b", { resume: "impl", effort: "high" });', "agent() opts.resume and opts.effort are mutually exclusive"],
+			["empty label", 'await agent("b", { resume: "" });', "agent() opts.resume requires a non-empty string."],
+			[
+				"blank prompt",
+				'await agent("a", { label: "impl" });\nawait agent("   ", { resume: "impl" });',
+				"agent(prompt) requires a non-empty string.",
+			],
+		])("rejects invalid resume (%s)", async (_name, body, expected) => {
+			const { host, resumeCalls } = stubHost();
+			const result = await run(`${body}\nreturn null;`, { host });
+			expect(result.status).toBe("failed");
+			expect(result.error).toContain(expected);
+			expect(resumeCalls).toEqual([]);
+		});
+	});
 });
 
 describe("unawaited launches", () => {
-  it("fails the run and aborts the child when a launch is dropped", async () => {
-    const { host, aborted } = stubHost({ reply: () => new Promise<WorkflowSpawnResult>(() => {}) });
+	it("fails and aborts dropped launches in call order", async () => {
+		const hang = () => new Promise<WorkflowSpawnResult>(() => {});
+		const one = stubHost({ reply: hang });
+		const r1 = await run('agent("scan the repo", { label: "scan" });\nreturn "done";', { host: one.host });
+		expect(r1).toMatchObject({
+			status: "failed",
+			error: "workflow script completed with unawaited agent launch(es): 'scan'. Await or return each launch.",
+		});
+		expect(r1.value).toBeUndefined();
+		expect(one.aborted).toEqual(["wf-agent-0"]);
 
-    const result = await run(
-      ['agent("scan the repo", { label: "scan" });', 'return "done";'].join("\n"),
-      { host },
-    );
+		const two = await run('agent("a", { label: "label-a" });\nagent("b", { label: "label-b" });\nreturn null;', {
+			host: stubHost({ reply: hang }).host,
+			concurrency: 4,
+		});
+		expect(two.error).toBe("workflow script completed with unawaited agent launch(es): 'label-a', 'label-b'. Await or return each launch.");
+	});
 
-    // Nobody is waiting for that agent's answer, so finishing "successfully"
-    // would hand back a result assembled from work that was thrown away.
-    expect(result.status).toBe("failed");
-    expect(result.error).toBe(
-      "workflow script completed with unawaited agent launch(es): 'scan'. Await or return each launch.",
-    );
-    expect(result.value).toBeUndefined();
-    // Failing fast rather than draining: a hung child that ignores the abort
-    // cannot wedge the run's completion forever.
-    expect(aborted).toEqual(["wf-agent-0"]);
-  });
+	it("allows awaited, already-settled, and user-aborted runs", async () => {
+		const slow = stubHost({
+			reply: async (req) => {
+				if (req.prompt === "slow") await sleep(40);
+				return { ok: true, text: `ok:${req.prompt}` };
+			},
+		});
+		const awaited = await run(
+			'const held = agent("slow");\nconst values = await parallel([() => agent("p1"), () => agent("p2")]);\nconst out = await pipeline(["x"], async (item) => await agent("s1:" + item));\nreturn [await held, values, out];',
+			{ host: slow.host, concurrency: 4 },
+		);
+		expect(awaited).toMatchObject({ status: "completed", value: ["ok:slow", ["ok:p1", "ok:p2"], ["ok:s1:x"]] });
 
-  it("lists every dropped launch, in call order", async () => {
-    const { host } = stubHost({ reply: () => new Promise<WorkflowSpawnResult>(() => {}) });
-    const result = await run(
-      [
-        'agent("a", { label: "label-a" });',
-        'agent("b", { label: "label-b" });',
-        "return null;",
-      ].join("\n"),
-      { host, concurrency: 4 },
-    );
-    expect(result.error).toBe(
-      "workflow script completed with unawaited agent launch(es): 'label-a', 'label-b'. Await or return each launch.",
-    );
-  });
+		const settled = await run('agent("fire and forget");\nawait agent("awaited");\nreturn "done";', {
+			host: stubHost().host,
+			concurrency: 4,
+		});
+		expect(settled).toMatchObject({ status: "completed", value: "done" });
 
-  it("does not fire for a script that awaits everything", async () => {
-    const { host } = stubHost({
-      reply: async request => {
-        if (request.prompt === "slow") await sleep(40);
-        return { ok: true, text: `ok:${request.prompt}` };
-      },
-    });
-
-    const result = await run(
-      [
-        'const held = agent("slow");',
-        'const values = await parallel([() => agent("p1"), () => agent("p2")]);',
-        'const out = await pipeline(["x"], async (item) => await agent("s1:" + item));',
-        "return [await held, values, out];",
-      ].join("\n"),
-      { host, concurrency: 4 },
-    );
-
-    expect(result.status).toBe("completed");
-    expect(result.value).toEqual([
-      "ok:slow",
-      ["ok:p1", "ok:p2"],
-      ["ok:s1:x"],
-    ]);
-  });
-
-  it("does not fire for a launch that settled before the script returned", async () => {
-    // The host cannot tell a discarded-but-finished launch from a fire-and-
-    // forget log line, and guessing would fail honest scripts.
-    const { host } = stubHost();
-    const result = await run(
-      ['agent("fire and forget");', 'await agent("awaited");', 'return "done";'].join("\n"),
-      { host, concurrency: 4 },
-    );
-    expect(result.status).toBe("completed");
-    expect(result.value).toBe("done");
-  });
-
-  it("does not report unawaited launches when the run was aborted", async () => {
-    // A killed run has in-flight agents by definition; calling that a script
-    // bug would blame the user for pressing stop.
-    const controller = new AbortController();
-    const { host } = stubHost({ reply: () => new Promise<WorkflowSpawnResult>(() => {}) });
-
-    let started = () => {};
-    const running = new Promise<void>(resolve => {
-      started = resolve;
-    });
-
-    const promise = run(
-      ['agent("dropped", { label: "drop" });', 'await agent("blocks forever");', "return null;"].join("\n"),
-      {
-        host,
-        concurrency: 4,
-        signal: controller.signal,
-        onProgress(entries) {
-          if (entries.some(entry => entry.type === "workflow_agent" && entry.startedAt != null)) started();
-        },
-      },
-    );
-
-    await running;
-    controller.abort();
-    const result = await promise;
-
-    expect(result.status).toBe("killed");
-    expect(result.error).toBe("Workflow aborted.");
-    expect(result.error).not.toContain("unawaited");
-  });
+		const controller = new AbortController();
+		const running = deferred();
+		const abortedPromise = run('agent("dropped", { label: "drop" });\nawait agent("blocks forever");\nreturn null;', {
+			host: stubHost({ reply: () => new Promise<WorkflowSpawnResult>(() => {}) }).host,
+			concurrency: 4,
+			signal: controller.signal,
+			onProgress: (entries) => {
+				if (entries.some((e) => e.type === "workflow_agent" && e.startedAt != null)) running.resolve();
+			},
+		});
+		await running.promise;
+		controller.abort();
+		const aborted = await abortedPromise;
+		expect(aborted).toMatchObject({ status: "killed", error: "Workflow aborted." });
+		expect(aborted.error).not.toContain("unawaited");
+	});
 });

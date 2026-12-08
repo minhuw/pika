@@ -13,13 +13,13 @@ import {
 	readRegistryState,
 	recordScratchSweep,
 	releaseScratch,
+	type ScratchEntry,
+	type ScratchSafetyReport,
+	type ScratchSafetyStatus,
 	setScratchPin,
 	syncScratchDirs,
 	withRegistryLock,
 	writeRegistry,
-	type ScratchEntry,
-	type ScratchSafetyReport,
-	type ScratchSafetyStatus,
 } from "./registry.ts";
 
 const execFileAsync = promisify(execFile);
@@ -43,15 +43,29 @@ export interface GcResult {
 	dryRun: boolean;
 }
 
-/**
- * Garbage collection removes only an entry directly under `<cwd>/.pi/scratch/` or legacy `<cwd>/.pi/workspaces/`
- * that is not a symbolic link, so a symlinked, stale, or hand-edited registry path cannot redirect removal elsewhere.
- */
+/** Removes only direct, non-symlink entries under `<cwd>/.pi/scratch/` or legacy `<cwd>/.pi/workspaces/`. */
 function isRemovableScratchPath(projectCwd: string, entryPath: string): boolean {
-	const canonicalRoot = resolveCanonicalPath(scratchDir(projectCwd));
-	const legacyRoot = resolveCanonicalPath(legacyWorkspacesDir(projectCwd));
 	const parent = path.dirname(entryPath);
-	return (parent === canonicalRoot || parent === legacyRoot) && resolveCanonicalPath(entryPath) === entryPath;
+	return (
+		(parent === resolveCanonicalPath(scratchDir(projectCwd)) || parent === resolveCanonicalPath(legacyWorkspacesDir(projectCwd))) &&
+		resolveCanonicalPath(entryPath) === entryPath
+	);
+}
+
+async function tryGit(repoDir: string, args: string[]): Promise<void> {
+	try {
+		await execFileAsync("git", ["-C", repoDir, ...args], { encoding: "utf8" });
+	} catch {
+		// Best-effort git worktree operation; callers handle fallback.
+	}
+}
+
+async function removePathsFromRegistry(projectCwd: string, removedPaths: ReadonlySet<string>, agentDir?: string): Promise<void> {
+	await withRegistryLock(projectCwd, async () => {
+		const remaining = (await readRegistry(projectCwd)).filter((item) => !removedPaths.has(item.path));
+		await writeRegistry(projectCwd, remaining, agentDir);
+		await pruneLegacyRegistryPaths(projectCwd, removedPaths);
+	});
 }
 
 export async function removeScratchDirectory(projectCwd: string, report: ScratchSafetyReport): Promise<void> {
@@ -60,30 +74,12 @@ export async function removeScratchDirectory(projectCwd: string, report: Scratch
 			`Refusing to remove "${report.entry.path}": it is not a scratch directory in ${scratchDir(projectCwd)} or ${legacyWorkspacesDir(projectCwd)}.`,
 		);
 	}
-
 	if (report.isWorktree && report.worktreeMainRepo) {
-		try {
-			await execFileAsync(
-				"git",
-				["-C", report.worktreeMainRepo, "worktree", "remove", "--force", report.entry.path],
-				{ encoding: "utf8" },
-			);
-		} catch {
-			// Fall back to recursive directory removal + git worktree prune below.
-		}
-		if (fs.existsSync(report.entry.path)) {
-			await rm(report.entry.path, { recursive: true, force: true });
-		}
-		try {
-			await execFileAsync("git", ["-C", report.worktreeMainRepo, "worktree", "prune"], {
-				encoding: "utf8",
-			});
-		} catch {
-			// Ignore prune errors if main repo is gone.
-		}
+		await tryGit(report.worktreeMainRepo, ["worktree", "remove", "--force", report.entry.path]);
+		if (fs.existsSync(report.entry.path)) await rm(report.entry.path, { recursive: true, force: true });
+		await tryGit(report.worktreeMainRepo, ["worktree", "prune"]);
 		return;
 	}
-
 	await rm(report.entry.path, { recursive: true, force: true });
 }
 
@@ -98,20 +94,12 @@ export async function runScratchGc(options: GcOptions): Promise<GcResult> {
 	if (options.allProjects) {
 		const pruned = await pruneProjectsIndex(options.agentDir);
 		prunedProjects = pruned.removed;
-		for (const keptProject of pruned.kept) {
-			projectCwds.add(resolveCanonicalPath(keptProject));
-		}
+		for (const keptProject of pruned.kept) projectCwds.add(resolveCanonicalPath(keptProject));
 	}
 
 	for (const projectCwd of projectCwds) {
-		if (!hasAnyScratchRoot(projectCwd)) {
-			continue;
-		}
-		const entries = await syncScratchDirs(
-			projectCwd,
-			options.now !== undefined ? new Date(options.now) : undefined,
-			options.agentDir,
-		);
+		if (!hasAnyScratchRoot(projectCwd)) continue;
+		const entries = await syncScratchDirs(projectCwd, options.now !== undefined ? new Date(options.now) : undefined, options.agentDir);
 		const removedPaths = new Set<string>();
 
 		for (const entry of entries) {
@@ -121,12 +109,10 @@ export async function runScratchGc(options: GcOptions): Promise<GcResult> {
 				checkPid: options.checkPid,
 			});
 
-			// A path that removal refuses is never reported as removed or offered for removal.
 			if (!isRemovableScratchPath(projectCwd, entry.path)) {
 				kept.push(report);
 				continue;
 			}
-
 			if (report.status === "SAFE") {
 				if (!dryRun) {
 					await removeScratchDirectory(projectCwd, report);
@@ -135,54 +121,34 @@ export async function runScratchGc(options: GcOptions): Promise<GcResult> {
 				removed.push(report);
 				continue;
 			}
-
-			if (report.status === "REVIEW") {
-				if (!dryRun && options.confirmReview) {
-					const decision = await options.confirmReview(report);
-					if (decision === "remove") {
-						await removeScratchDirectory(projectCwd, report);
-						removedPaths.add(entry.path);
-						removed.push(report);
-						continue;
-					}
-					if (decision === "pin") {
-						const updatedEntry = await setScratchPin(projectCwd, entry.name, true, options.agentDir, entry.path);
-						const pinnedReport: ScratchSafetyReport = {
-							...report,
-							entry: updatedEntry ?? { ...entry, pinned: true },
-							status: "PINNED",
-							reasons: ["pinned"],
-						};
-						pinned.push(pinnedReport);
-						kept.push(pinnedReport);
-						continue;
-					}
+			if (report.status === "REVIEW" && !dryRun && options.confirmReview) {
+				const decision = await options.confirmReview(report);
+				if (decision === "remove") {
+					await removeScratchDirectory(projectCwd, report);
+					removedPaths.add(entry.path);
+					removed.push(report);
+					continue;
 				}
-				kept.push(report);
-				continue;
+				if (decision === "pin") {
+					const updatedEntry = await setScratchPin(projectCwd, entry.name, true, options.agentDir, entry.path);
+					const pinnedReport: ScratchSafetyReport = {
+						...report,
+						entry: updatedEntry ?? { ...entry, pinned: true },
+						status: "PINNED",
+						reasons: ["pinned"],
+					};
+					pinned.push(pinnedReport);
+					kept.push(pinnedReport);
+					continue;
+				}
 			}
-
-			// PINNED or ACTIVE
 			kept.push(report);
 		}
 
-		if (!dryRun && removedPaths.size > 0) {
-			await withRegistryLock(projectCwd, async () => {
-				const current = await readRegistry(projectCwd);
-				const remaining = current.filter((item) => !removedPaths.has(item.path));
-				await writeRegistry(projectCwd, remaining, options.agentDir);
-				await pruneLegacyRegistryPaths(projectCwd, removedPaths);
-			});
-		}
+		if (!dryRun && removedPaths.size > 0) await removePathsFromRegistry(projectCwd, removedPaths, options.agentDir);
 	}
 
-	return {
-		removed,
-		kept,
-		pinned,
-		prunedProjects,
-		dryRun,
-	};
+	return { removed, kept, pinned, prunedProjects, dryRun };
 }
 
 export interface ReleaseOutcome {
@@ -191,7 +157,7 @@ export interface ReleaseOutcome {
 	removed: boolean;
 }
 
-/** Marks `name` released, then removes it when it is SAFE; otherwise keeps it and reports why. */
+/** Marks `name` released, then removes it when SAFE; otherwise keeps it and reports why. */
 export async function releaseAndCollectScratch(options: {
 	cwd: string;
 	name: string;
@@ -207,11 +173,7 @@ export async function releaseAndCollectScratch(options: {
 		options.name,
 		options.now !== undefined ? new Date(options.now) : undefined,
 		options.agentDir,
-		{
-			sessionId: options.sessionId,
-			activeSessionIds: options.activeSessionIds,
-			checkPid: options.checkPid,
-		},
+		{ sessionId: options.sessionId, activeSessionIds: options.activeSessionIds, checkPid: options.checkPid },
 	);
 	if (!entry) return undefined;
 	const report = await inspectScratchSafety(entry, {
@@ -219,31 +181,27 @@ export async function releaseAndCollectScratch(options: {
 		now: options.now,
 		checkPid: options.checkPid,
 	});
-	if (report.status !== "SAFE") {
-		return { entry, report, removed: false };
-	}
+	if (report.status !== "SAFE") return { entry, report, removed: false };
+
 	await removeScratchDirectory(projectCwd, report);
-	await withRegistryLock(projectCwd, async () => {
-		const removedPaths = new Set([entry.path]);
-		const remaining = (await readRegistry(projectCwd)).filter((item) => !removedPaths.has(item.path));
-		await writeRegistry(projectCwd, remaining, options.agentDir);
-		await pruneLegacyRegistryPaths(projectCwd, removedPaths);
-	});
+	await removePathsFromRegistry(projectCwd, new Set([entry.path]), options.agentDir);
 	return { entry, report, removed: true };
 }
 
 export type GcStatusCounts = Record<ScratchSafetyStatus, number>;
 
-/** Status counts and freed bytes of a GC run; `pinned` repeats entries of `kept`, so it is not counted again. */
 export function summarizeGc(result: GcResult): { counts: GcStatusCounts; bytesFreed: number; reviewBytes: number } {
 	const counts: GcStatusCounts = { PINNED: 0, ACTIVE: 0, SAFE: 0, REVIEW: 0 };
-	for (const report of [...result.removed, ...result.kept]) {
+	let bytesFreed = 0;
+	let reviewBytes = 0;
+	for (const report of result.removed) {
 		counts[report.status] += 1;
+		bytesFreed += report.sizeBytes;
 	}
-	const bytesFreed = result.removed.reduce((sum, report) => sum + report.sizeBytes, 0);
-	const reviewBytes = result.kept
-		.filter((report) => report.status === "REVIEW")
-		.reduce((sum, report) => sum + report.sizeBytes, 0);
+	for (const report of result.kept) {
+		counts[report.status] += 1;
+		if (report.status === "REVIEW") reviewBytes += report.sizeBytes;
+	}
 	return { counts, bytesFreed, reviewBytes };
 }
 
@@ -252,10 +210,6 @@ export interface ScheduledSweepOutcome {
 	durationMs: number;
 }
 
-/**
- * The automatic sweep: at most once per `intervalMs` per project, removes SAFE scratch directories and never REVIEW ones.
- * Returns undefined when the project was swept within the interval. The stamp is written only after a sweep succeeds.
- */
 export async function runScheduledSweep(options: {
 	cwd: string;
 	intervalMs: number;
@@ -267,9 +221,7 @@ export async function runScheduledSweep(options: {
 	const now = options.now ?? Date.now();
 	const { lastSweepAt } = await readRegistryState(projectCwd);
 	const last = lastSweepAt !== undefined ? Date.parse(lastSweepAt) : Number.NaN;
-	if (Number.isFinite(last) && now - last < options.intervalMs) {
-		return undefined;
-	}
+	if (Number.isFinite(last) && now - last < options.intervalMs) return undefined;
 	const started = Date.now();
 	const result = await runScratchGc({
 		cwd: projectCwd,

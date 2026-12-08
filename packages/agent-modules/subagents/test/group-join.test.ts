@@ -1,181 +1,103 @@
-/**
- * group-join.test.ts — Behavior of GroupJoinManager's state machine and timers.
- *
- * Uses fake timers to assert deterministic timeout behavior without flakiness.
- * The class itself is exercised directly with real records — no mocks beyond
- * a spy on the delivery callback.
- */
-
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GroupJoinManager } from "../src/group-join.js";
 import type { AgentRecord } from "../src/types.js";
-
-function makeRecord(id: string, overrides: Partial<AgentRecord> = {}): AgentRecord {
-  return {
-    id,
-    type: "worker",
-    description: "test",
-    status: "completed",
-    turnCount: 0,
-    activeTools: [],
-    responseText: "",
-    toolUses: 0,
-    startedAt: 0,
-    lifetimeUsage: { input: 0, output: 0, cacheWrite: 0 },
-    ownUsage: { input: 0, output: 0, cacheWrite: 0 },
-    compactionCount: 0,
-    ...overrides,
-  };
-}
+import { makeAgentRecord } from "./helpers/suite-a-fixtures.js";
 
 describe("GroupJoinManager", () => {
-  beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
 
-  it("returns 'pass' for unregistered agents and never invokes the callback", () => {
-    const deliver = vi.fn();
-    const mgr = new GroupJoinManager(deliver);
-    expect(mgr.onAgentComplete(makeRecord("a"))).toBe("pass");
-    expect(deliver).not.toHaveBeenCalled();
-    expect(mgr.isGrouped("a")).toBe(false);
-  });
+	afterEach(() => {
+		vi.useRealTimers();
+	});
 
-  it("holds the first completion and arms the join timeout", () => {
-    const deliver = vi.fn();
-    const mgr = new GroupJoinManager(deliver, 30_000);
-    mgr.registerGroup("g", ["a", "b"]);
+	it("passes unregistered agents, holds until complete, delivers partial=false, and ignores late completions", () => {
+		const deliver = vi.fn();
+		const mgr = new GroupJoinManager(deliver, 30_000);
+		expect(mgr.onAgentComplete(makeAgentRecord("u"))).toBe("pass");
+		expect(deliver).not.toHaveBeenCalled();
+		expect(mgr.isGrouped("u")).toBe(false);
 
-    expect(mgr.isGrouped("a")).toBe(true);
-    expect(mgr.onAgentComplete(makeRecord("a"))).toBe("held");
+		mgr.registerGroup("g", ["a", "b"]);
+		expect(mgr.isGrouped("a")).toBe(true);
+		expect(mgr.onAgentComplete(makeAgentRecord("a", { result: "A" }))).toBe("held");
+		vi.advanceTimersByTime(29_999);
+		expect(deliver).not.toHaveBeenCalled();
 
-    vi.advanceTimersByTime(29_999);
-    expect(deliver).not.toHaveBeenCalled();
-  });
+		expect(mgr.onAgentComplete(makeAgentRecord("b", { result: "B" }))).toBe("delivered");
+		expect(deliver).toHaveBeenCalledTimes(1);
+		expect(deliver.mock.calls[0][0].map((r: AgentRecord) => r.id).sort()).toEqual(["a", "b"]);
+		expect(deliver.mock.calls[0][1]).toBe(false);
+		expect([mgr.isGrouped("a"), mgr.isGrouped("b")]).toEqual([false, false]);
 
-  it("delivers all records (partial=false) when the final completion arrives in time", () => {
-    const deliver = vi.fn();
-    const mgr = new GroupJoinManager(deliver);
-    mgr.registerGroup("g", ["a", "b"]);
+		expect(mgr.onAgentComplete(makeAgentRecord("a"))).toBe("pass");
+		expect(deliver).toHaveBeenCalledTimes(1);
+	});
 
-    mgr.onAgentComplete(makeRecord("a", { result: "A" }));
-    expect(mgr.onAgentComplete(makeRecord("b", { result: "B" }))).toBe("delivered");
+	it("delivers partial=true on timeout, uses 15s straggler timeout, and delivers complete straggler batch with partial=false", () => {
+		const d1 = vi.fn();
+		const m1 = new GroupJoinManager(d1, 30_000);
+		m1.registerGroup("g", ["a", "b", "c"]);
+		m1.onAgentComplete(makeAgentRecord("a"));
+		vi.advanceTimersByTime(30_000);
+		expect(d1).toHaveBeenCalledTimes(1);
+		expect(d1.mock.calls[0][0].map((r: AgentRecord) => r.id)).toEqual(["a"]);
+		expect(d1.mock.calls[0][1]).toBe(true);
+		expect([m1.isGrouped("a"), m1.isGrouped("b"), m1.isGrouped("c")]).toEqual([false, true, true]);
 
-    expect(deliver).toHaveBeenCalledTimes(1);
-    const [records, partial] = deliver.mock.calls[0];
-    expect(records.map((r: AgentRecord) => r.id).sort()).toEqual(["a", "b"]);
-    expect(partial).toBe(false);
+		m1.onAgentComplete(makeAgentRecord("b"));
+		vi.advanceTimersByTime(14_999);
+		expect(d1).toHaveBeenCalledTimes(1);
+		vi.advanceTimersByTime(1);
+		expect(d1).toHaveBeenCalledTimes(2);
+		expect(d1.mock.calls[1][0].map((r: AgentRecord) => r.id)).toEqual(["b"]);
+		expect(d1.mock.calls[1][1]).toBe(true);
+		expect(m1.isGrouped("c")).toBe(true);
 
-    // Group is cleaned up — no future deliveries can fire from these ids
-    expect(mgr.isGrouped("a")).toBe(false);
-    expect(mgr.isGrouped("b")).toBe(false);
-  });
+		const d2 = vi.fn();
+		const m2 = new GroupJoinManager(d2, 30_000);
+		m2.registerGroup("g", ["a", "b", "c"]);
+		m2.onAgentComplete(makeAgentRecord("a"));
+		vi.advanceTimersByTime(30_000);
+		expect(d2).toHaveBeenCalledTimes(1);
+		m2.onAgentComplete(makeAgentRecord("b"));
+		expect(m2.onAgentComplete(makeAgentRecord("c"))).toBe("delivered");
+		expect(d2).toHaveBeenCalledTimes(2);
+		expect(d2.mock.calls[1][0].map((r: AgentRecord) => r.id).sort()).toEqual(["b", "c"]);
+		expect(d2.mock.calls[1][1]).toBe(false);
+	});
 
-  it("delivers partial=true on timeout and re-arms the group for stragglers", () => {
-    const deliver = vi.fn();
-    const mgr = new GroupJoinManager(deliver, 30_000);
-    mgr.registerGroup("g", ["a", "b", "c"]);
+	it("scopes by executionId, snapshots captured data before timeout, and clears timers on dispose()", () => {
+		const d1 = vi.fn();
+		const m1 = new GroupJoinManager(d1);
+		m1.registerGroup("g", [
+			{ id: "a", executionId: "one" },
+			{ id: "b", executionId: "b1" },
+		]);
+		expect(m1.onAgentComplete(makeAgentRecord("a", { executionId: "one" }))).toBe("held");
+		expect(m1.onAgentComplete(makeAgentRecord("a", { executionId: "one" }))).toBe("held");
+		expect(m1.onAgentComplete(makeAgentRecord("a", { executionId: "two" }))).toBe("pass");
+		m1.onAgentComplete(makeAgentRecord("b", { executionId: "b1" }));
+		expect(d1.mock.calls[0][0].map((r: AgentRecord) => r.executionId)).toEqual(["one", "b1"]);
 
-    mgr.onAgentComplete(makeRecord("a"));
-    vi.advanceTimersByTime(30_000);
+		const d2 = vi.fn();
+		const m2 = new GroupJoinManager(d2, 30_000, (r) => ({ id: r.id, executionId: r.executionId, result: r.result }));
+		m2.registerGroup("g", ["a", "b"]);
+		const rec = makeAgentRecord("a", { result: "first" });
+		m2.onAgentComplete(rec);
+		rec.executionId = "new-run";
+		rec.result = "second";
+		vi.advanceTimersByTime(30_000);
+		expect(d2).toHaveBeenCalledExactlyOnceWith([{ id: "a", executionId: undefined, result: "first" }], true);
 
-    expect(deliver).toHaveBeenCalledTimes(1);
-    const [records, partial] = deliver.mock.calls[0];
-    expect(records.map((r: AgentRecord) => r.id)).toEqual(["a"]);
-    expect(partial).toBe(true);
-
-    // 'a' was delivered and is dropped from the group; 'b' and 'c' remain as stragglers
-    expect(mgr.isGrouped("a")).toBe(false);
-    expect(mgr.isGrouped("b")).toBe(true);
-    expect(mgr.isGrouped("c")).toBe(true);
-  });
-
-  it("does not add a later execution to an earlier group", () => {
-    const deliver = vi.fn();
-    const mgr = new GroupJoinManager(deliver);
-    mgr.registerGroup("g", [{ id: "a", executionId: "one" }, { id: "b", executionId: "b1" }]);
-    expect(mgr.onAgentComplete(makeRecord("a", { executionId: "one" }))).toBe("held");
-    expect(mgr.onAgentComplete(makeRecord("a", { executionId: "one" }))).toBe("held");
-    expect(mgr.onAgentComplete(makeRecord("a", { executionId: "two" }))).toBe("pass");
-    mgr.onAgentComplete(makeRecord("b", { executionId: "b1" }));
-    expect(deliver.mock.calls[0][0].map((r: AgentRecord) => r.executionId)).toEqual(["one", "b1"]);
-  });
-
-  it("retains captured data through a partial timeout, including an old record without an execution ID", () => {
-    const deliver = vi.fn();
-    const mgr = new GroupJoinManager(deliver, 30_000, (record) => ({ id: record.id, executionId: record.executionId, result: record.result }));
-    mgr.registerGroup("g", ["a", "b"]);
-    const record = makeRecord("a", { result: "first" });
-    mgr.onAgentComplete(record);
-    record.executionId = "new-run";
-    record.result = "second";
-    vi.advanceTimersByTime(30_000);
-    expect(deliver).toHaveBeenCalledExactlyOnceWith([{ id: "a", executionId: undefined, result: "first" }], true);
-  });
-
-  it("uses the shorter straggler timeout (15s) regardless of the configured group timeout", () => {
-    const deliver = vi.fn();
-    const mgr = new GroupJoinManager(deliver, 30_000);
-    mgr.registerGroup("g", ["a", "b", "c"]);
-
-    // First batch: 'a' alone, partial-delivered after 30s
-    mgr.onAgentComplete(makeRecord("a"));
-    vi.advanceTimersByTime(30_000);
-    expect(deliver).toHaveBeenCalledTimes(1);
-
-    // Straggler 'b' arrives — fires at 15s, not 30s
-    mgr.onAgentComplete(makeRecord("b"));
-    vi.advanceTimersByTime(14_999);
-    expect(deliver).toHaveBeenCalledTimes(1);
-    vi.advanceTimersByTime(1);
-    expect(deliver).toHaveBeenCalledTimes(2);
-
-    expect(deliver.mock.calls[1][0].map((r: AgentRecord) => r.id)).toEqual(["b"]);
-    expect(deliver.mock.calls[1][1]).toBe(true);
-    expect(mgr.isGrouped("c")).toBe(true); // 'c' is the remaining straggler now
-  });
-
-  it("delivers stragglers as a complete batch (partial=false) when all complete before their timeout", () => {
-    const deliver = vi.fn();
-    const mgr = new GroupJoinManager(deliver, 30_000);
-    mgr.registerGroup("g", ["a", "b", "c"]);
-
-    mgr.onAgentComplete(makeRecord("a"));
-    vi.advanceTimersByTime(30_000); // partial: 'a'
-    expect(deliver).toHaveBeenCalledTimes(1);
-
-    mgr.onAgentComplete(makeRecord("b"));
-    expect(mgr.onAgentComplete(makeRecord("c"))).toBe("delivered");
-
-    expect(deliver).toHaveBeenCalledTimes(2);
-    expect(deliver.mock.calls[1][0].map((r: AgentRecord) => r.id).sort()).toEqual(["b", "c"]);
-    expect(deliver.mock.calls[1][1]).toBe(false);
-  });
-
-  it("returns 'pass' for late completions arriving after a group is already delivered", () => {
-    const deliver = vi.fn();
-    const mgr = new GroupJoinManager(deliver);
-    mgr.registerGroup("g", ["a", "b"]);
-
-    mgr.onAgentComplete(makeRecord("a"));
-    mgr.onAgentComplete(makeRecord("b")); // full delivery
-    expect(deliver).toHaveBeenCalledTimes(1);
-
-    // A duplicate/late completion must not trigger a second delivery
-    expect(mgr.onAgentComplete(makeRecord("a"))).toBe("pass");
-    expect(deliver).toHaveBeenCalledTimes(1);
-  });
-
-  it("dispose() clears pending timers so a partial delivery never fires post-dispose", () => {
-    const deliver = vi.fn();
-    const mgr = new GroupJoinManager(deliver, 30_000);
-    mgr.registerGroup("g", ["a", "b"]);
-
-    mgr.onAgentComplete(makeRecord("a")); // arms 30s timeout
-    mgr.dispose();
-
-    vi.advanceTimersByTime(60_000);
-    expect(deliver).not.toHaveBeenCalled();
-    expect(mgr.isGrouped("a")).toBe(false);
-    expect(mgr.isGrouped("b")).toBe(false);
-  });
+		const d3 = vi.fn();
+		const m3 = new GroupJoinManager(d3, 30_000);
+		m3.registerGroup("g", ["a", "b"]);
+		m3.onAgentComplete(makeAgentRecord("a"));
+		m3.dispose();
+		vi.advanceTimersByTime(60_000);
+		expect(d3).not.toHaveBeenCalled();
+		expect([m3.isGrouped("a"), m3.isGrouped("b")]).toEqual([false, false]);
+	});
 });

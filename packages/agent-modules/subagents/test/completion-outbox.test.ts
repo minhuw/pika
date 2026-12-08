@@ -2,186 +2,170 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompletionOutbox, NOTIFICATION_HOLD_MS, type OutboxItem, type OutboxMessage } from "../src/completion-outbox.js";
 import type { NotificationDetails } from "../src/types.js";
 
-function details(id: string, others?: NotificationDetails[]): NotificationDetails {
-  return {
-    id, type: "worker", displayName: "Worker", description: `task ${id}`, status: "completed", toolUses: 0, turnCount: 1,
-    totalTokens: 0, durationMs: 1, resultPreview: "", ...(others ? { others } : {}),
-  };
-}
-
+const details = (id: string, others?: NotificationDetails[]): NotificationDetails => ({
+	id,
+	type: "worker",
+	displayName: "Worker",
+	description: `task ${id}`,
+	status: "completed",
+	toolUses: 0,
+	turnCount: 1,
+	totalTokens: 0,
+	durationMs: 1,
+	resultPreview: "",
+	...(others ? { others } : {}),
+});
 const message = (id: string) => ({ content: `<done ${id}>`, details: details(id) });
 const item = (id: string): OutboxItem => ({ ids: [id], build: () => message(id) });
+const execItem = (id: string, executionId: string, content = executionId): OutboxItem => ({
+	ids: [id],
+	executionIds: [executionId],
+	build: () => ({ content, details: { ...details(id), executionId } }),
+});
 
 describe("CompletionOutbox", () => {
-  let running: boolean;
-  let send: ReturnType<typeof vi.fn<(message: OutboxMessage) => void>>;
-  let outbox: CompletionOutbox;
+	let running: boolean;
+	let send: ReturnType<typeof vi.fn<(message: OutboxMessage) => void>>;
+	let outbox: CompletionOutbox;
+	const advance = (ms = NOTIFICATION_HOLD_MS) => vi.advanceTimersByTime(ms);
 
-  beforeEach(() => {
-    vi.useFakeTimers();
-    running = false;
-    send = vi.fn<(message: OutboxMessage) => void>();
-    outbox = new CompletionOutbox(send, () => running);
-  });
+	beforeEach(() => {
+		vi.useFakeTimers();
+		running = false;
+		send = vi.fn<(message: OutboxMessage) => void>();
+		outbox = new CompletionOutbox(send, () => running);
+	});
 
-  afterEach(() => {
-    outbox.dispose();
-    vi.useRealTimers();
-  });
+	afterEach(() => {
+		outbox.dispose();
+		vi.useRealTimers();
+	});
 
-  describe("idle parent", () => {
-    it("sends after the hold, triggering a turn", () => {
-      outbox.add(item("a"));
-      vi.advanceTimersByTime(NOTIFICATION_HOLD_MS - 1);
-      expect(send).not.toHaveBeenCalled();
+	it("idle parent: holds for NOTIFICATION_HOLD_MS, folds arrivals inside hold, and drops on dispose", () => {
+		outbox.add(item("a"));
+		advance(NOTIFICATION_HOLD_MS - 1);
+		expect(send).not.toHaveBeenCalled();
+		advance(1);
+		expect(send).toHaveBeenCalledExactlyOnceWith(message("a"));
 
-      vi.advanceTimersByTime(1);
-      expect(send).toHaveBeenCalledExactlyOnceWith({ content: "<done a>", details: details("a") });
-    });
+		send.mockClear();
+		outbox.add(item("a"));
+		advance(150);
+		outbox.add(item("b"));
+		advance(NOTIFICATION_HOLD_MS - 150);
+		expect(send).toHaveBeenCalledOnce();
+		expect(send.mock.calls[0][0].content).toBe("2 background tasks finished.\n\n<done a>\n\n<done b>");
 
-    it("folds a completion inside the hold into the same message, without pushing the first back", () => {
-      outbox.add(item("a"));
-      vi.advanceTimersByTime(150);
-      outbox.add(item("b"));
-      vi.advanceTimersByTime(NOTIFICATION_HOLD_MS - 150);
+		send.mockClear();
+		outbox.add(item("c"));
+		outbox.dispose();
+		advance();
+		expect(send).not.toHaveBeenCalled();
+	});
 
-      expect(send).toHaveBeenCalledOnce();
-      expect(send.mock.calls[0][0].content).toBe("2 background tasks finished.\n\n<done a>\n\n<done b>");
-    });
-  });
+	it("busy parent: holds until turnEnd(toolUse), retries after error, and waits for agentEnd after abort or post-turn", () => {
+		running = true;
+		outbox.add(item("a"));
+		outbox.add(item("b"));
+		advance(60_000);
+		expect(send).not.toHaveBeenCalled();
+		outbox.onTurnEnd("toolUse");
+		expect(send).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ details: expect.objectContaining({ id: "a", others: [details("b")] }) }),
+		);
 
-  describe("busy parent", () => {
-    beforeEach(() => { running = true; });
+		for (const mode of ["aborted", "error", "post-turn"] as const) {
+			send.mockClear();
+			outbox.add(item("a"));
+			if (mode === "aborted") {
+				outbox.onTurnEnd("aborted");
+				expect(send).not.toHaveBeenCalled();
+				outbox.onAgentEnd();
+				advance();
+			} else if (mode === "error") {
+				outbox.onTurnEnd("error");
+				expect(send).not.toHaveBeenCalled();
+				outbox.onTurnEnd("stop");
+			} else {
+				outbox.onAgentEnd();
+				advance();
+			}
+			expect(send).toHaveBeenCalledOnce();
+		}
+	});
 
-    it("holds everything until the turn ends, then sends it as one message", () => {
-      outbox.add(item("a"));
-      outbox.add(item("b"));
-      vi.advanceTimersByTime(60_000);
-      expect(send).not.toHaveBeenCalled();
+	it("cancel drops single/partial/all members, and flattens grouped details", () => {
+		outbox.add(item("a"));
+		outbox.add(item("b"));
+		outbox.cancel("a");
+		advance();
+		expect(send).toHaveBeenCalledExactlyOnceWith(message("b"));
 
-      outbox.onTurnEnd("toolUse");
-      expect(send).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          details: expect.objectContaining({ id: "a", others: [details("b")] }),
-        }),
-      );
-    });
+		send.mockClear();
+		const buildPartial = vi.fn((ids: readonly string[]) => ({ content: ids.join(","), details: details(ids[0]) }));
+		outbox.add({ ids: ["a", "b"], build: buildPartial });
+		outbox.cancel("a");
+		advance();
+		expect(buildPartial).toHaveBeenCalledExactlyOnceWith(["b"], [undefined]);
+		expect(send).toHaveBeenCalledExactlyOnceWith({ content: "b", details: details("b") });
 
-    it("holds an aborted turn's completions until the run has ended, then sends them", () => {
-      outbox.add(item("a"));
-      outbox.onTurnEnd("aborted");
-      expect(send).not.toHaveBeenCalled();
+		send.mockClear();
+		const buildAllRead = vi.fn(() => message("a"));
+		outbox.add({ ids: ["a", "b"], build: buildAllRead });
+		outbox.cancel("a");
+		outbox.cancel("b");
+		advance();
+		expect(buildAllRead).not.toHaveBeenCalled();
+		expect(send).not.toHaveBeenCalled();
 
-      outbox.onAgentEnd();
-      vi.advanceTimersByTime(NOTIFICATION_HOLD_MS);
-      expect(send).toHaveBeenCalledOnce();
-    });
+		outbox.add({ ids: ["a", "b"], build: () => ({ content: "<group>", details: details("a", [details("b")]) }) });
+		outbox.add(item("c"));
+		advance();
+		expect(send.mock.calls[0][0].details).toEqual({ ...details("a"), others: [details("b"), details("c")] });
+	});
 
-    it("keeps completions through a failed turn, which pi may retry", () => {
-      outbox.add(item("a"));
-      outbox.onTurnEnd("error");
-      expect(send).not.toHaveBeenCalled();
+	it("replaces pending by id, tracks/deduplicates executionIds, cancels legacy entries, and survives throwing send", () => {
+		outbox.add(item("a"));
+		outbox.add({ ids: ["a"], build: () => ({ content: "<done a again>", details: details("a") }) });
+		advance();
+		expect(send).toHaveBeenCalledExactlyOnceWith({ content: "<done a again>", details: details("a") });
 
-      outbox.onTurnEnd("stop");
-      expect(send).toHaveBeenCalledOnce();
-    });
+		send.mockClear();
+		const repeated = { ids: ["a"], build: () => ({ content: "same", details: { ...details("a"), executionId: "run-a" } }) };
+		outbox.add(repeated);
+		outbox.onTurnEnd("stop");
+		outbox.add(repeated);
+		outbox.add({ ids: ["b"], build: () => ({ content: "b", details: { ...details("b"), executionId: "run-b" } }) });
+		outbox.onTurnEnd("stop");
+		expect([
+			send.mock.calls[0][0].details.executionId,
+			send.mock.calls[1][0].details.executionId,
+			send.mock.calls[1][0].details.others![0].executionId,
+		]).toEqual(["run-a", "run-a", "run-b"]);
 
-    it("sends what landed after the run's last turn once the run ends", () => {
-      outbox.add(item("a"));
-      outbox.onAgentEnd();
-      vi.advanceTimersByTime(NOTIFICATION_HOLD_MS);
-      expect(send).toHaveBeenCalledOnce();
-    });
-  });
+		send.mockClear();
+		outbox.add(execItem("a", "one"));
+		outbox.add(execItem("a", "two"));
+		outbox.add(execItem("a", "one"));
+		outbox.cancel("a", "two");
+		outbox.onTurnEnd("stop");
+		expect(send).toHaveBeenCalledExactlyOnceWith({ content: "one", details: { ...details("a"), executionId: "one" } });
+		outbox.add(execItem("a", "one"));
+		outbox.onTurnEnd("stop");
+		expect(send).toHaveBeenCalledTimes(2);
 
-  describe("cancel — the result was read before the send", () => {
-    it("drops that agent's notification", () => {
-      outbox.add(item("a"));
-      outbox.add(item("b"));
-      outbox.cancel("a");
-      vi.advanceTimersByTime(NOTIFICATION_HOLD_MS);
-      expect(send).toHaveBeenCalledExactlyOnceWith(message("b"));
-    });
+		send.mockClear();
+		outbox.add(item("a"));
+		outbox.add({ ids: ["a"], executionIds: ["new"], build: () => message("new") });
+		outbox.add(item("a"));
+		outbox.cancel("a", "new");
+		outbox.onTurnEnd("stop");
+		expect(send).not.toHaveBeenCalled();
 
-    it("builds a group's notification from the members still unread", () => {
-      const build = vi.fn((ids: readonly string[]) => ({ content: ids.join(","), details: details(ids[0]) }));
-      outbox.add({ ids: ["a", "b"], build });
-      outbox.cancel("a");
-      vi.advanceTimersByTime(NOTIFICATION_HOLD_MS);
-      expect(build).toHaveBeenCalledExactlyOnceWith(["b"], [undefined]);
-      expect(send).toHaveBeenCalledExactlyOnceWith({ content: "b", details: details("b") });
-    });
-
-    it("sends nothing once every member was read", () => {
-      const build = vi.fn(() => message("a"));
-      outbox.add({ ids: ["a", "b"], build });
-      outbox.cancel("a");
-      outbox.cancel("b");
-      vi.advanceTimersByTime(NOTIFICATION_HOLD_MS);
-      expect(build).not.toHaveBeenCalled();
-      expect(send).not.toHaveBeenCalled();
-    });
-  });
-
-  it("replaces an agent's pending notification with its newer completion", () => {
-    outbox.add(item("a"));
-    outbox.add({ ids: ["a"], build: () => ({ content: "<done a again>", details: details("a") }) });
-    vi.advanceTimersByTime(NOTIFICATION_HOLD_MS);
-    expect(send).toHaveBeenCalledExactlyOnceWith({ content: "<done a again>", details: details("a") });
-  });
-
-  it("preserves execution IDs when the same completion is delivered again and grouped", () => {
-    const completion = { content: "same", details: { ...details("a"), executionId: "run-a" } };
-    const repeated = { ids: ["a"], build: () => completion };
-    outbox.add(repeated);
-    outbox.onTurnEnd("stop");
-    outbox.add(repeated);
-    outbox.add({ ids: ["b"], build: () => ({ content: "b", details: { ...details("b"), executionId: "run-b" } }) });
-    outbox.onTurnEnd("stop");
-    expect(send.mock.calls[0][0].details.executionId).toBe("run-a");
-    expect(send.mock.calls[1][0].details.executionId).toBe("run-a");
-    expect(send.mock.calls[1][0].details.others![0].executionId).toBe("run-b");
-  });
-
-  it("keeps distinct executions, deduplicates pending pairs, and cancels only the consumed execution", () => {
-    const run = (executionId: string) => ({ ids: ["a"], executionIds: [executionId], build: () => ({ content: executionId, details: { ...details("a"), executionId } }) });
-    outbox.add(run("one"));
-    outbox.add(run("two"));
-    outbox.add(run("one"));
-    outbox.cancel("a", "two");
-    outbox.onTurnEnd("stop");
-    expect(send).toHaveBeenCalledExactlyOnceWith({ content: "one", details: { ...details("a"), executionId: "one" } });
-    outbox.add(run("one")); // redelivery after a send is still permitted
-    outbox.onTurnEnd("stop");
-    expect(send).toHaveBeenCalledTimes(2);
-  });
-
-  it("replaces legacy entries by agent ID and cancels a legacy entry on consumption", () => {
-    outbox.add(item("a"));
-    outbox.add({ ids: ["a"], executionIds: ["new"], build: () => message("new") });
-    outbox.add(item("a"));
-    outbox.cancel("a", "new");
-    outbox.onTurnEnd("stop");
-    expect(send).not.toHaveBeenCalled();
-  });
-
-  it("flattens a group's agents into one list of details", () => {
-    outbox.add({ ids: ["a", "b"], build: () => ({ content: "<group>", details: details("a", [details("b")]) }) });
-    outbox.add(item("c"));
-    vi.advanceTimersByTime(NOTIFICATION_HOLD_MS);
-    expect(send.mock.calls[0][0].details).toEqual({ ...details("a"), others: [details("b"), details("c")] });
-  });
-
-  it("survives a send that throws on a stale context", () => {
-    send.mockImplementation(() => { throw new Error("stale extension context"); });
-    outbox.add(item("a"));
-    expect(() => vi.advanceTimersByTime(NOTIFICATION_HOLD_MS)).not.toThrow();
-  });
-
-  it("dispose drops pending completions and their timer", () => {
-    outbox.add(item("a"));
-    outbox.dispose();
-    vi.advanceTimersByTime(NOTIFICATION_HOLD_MS);
-    expect(send).not.toHaveBeenCalled();
-  });
+		send.mockImplementation(() => {
+			throw new Error("stale extension context");
+		});
+		outbox.add(item("a"));
+		expect(() => advance()).not.toThrow();
+	});
 });

@@ -1,21 +1,4 @@
-/**
- * workflow-tool.test.ts — the seams that bind the workflow engine to the rest of
- * the extension.
- *
- * The engine itself is covered by workflow-runtime/-progress/-meta/-render; what
- * is untested until here is everything *around* it: the adapter that turns a
- * `WorkflowSpawnRequest` into a real `AgentManager` spawn, the `SubagentWorkflow` tool's
- * input contract, and the CLI flag's ordering — read from `session_start`, never
- * at activation, because the host applies flag values only after every extension
- * has already loaded.
- *
- * The host tests drive a stub manager rather than the real one. That is not to
- * avoid work: `spawnAndWait` needs a model, a session and a repo, and none of
- * those are what these assertions are about — the mapping is.
- */
-
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -27,1468 +10,656 @@ import { isScopeModelsEnabled, setScopeModelsEnabled } from "../src/model-scope.
 import type { AgentRecord } from "../src/types.js";
 import { createWorkflowHost } from "../src/workflow/host.js";
 import { compileJsonSchema } from "../src/workflow/json-schema.js";
-import type { WorkflowSpawnRequest } from "../src/workflow/runtime.js";
 import * as workflowTasks from "../src/workflow/task.js";
-import { ctx, flush, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
-
-/* ------------------------------------------------------------------------- *
- * Fixtures
- * ------------------------------------------------------------------------- */
-
-/** A settled record, in the shape `toSpawnResult` reads. */
-function record(overrides: Partial<AgentRecord> = {}): AgentRecord {
-  return {
-    id: "agent-1",
-    type: "worker",
-    description: "a child",
-    status: "completed",
-    result: "the answer",
-    toolUses: 0,
-    startedAt: 0,
-    lifetimeUsage: { input: 0, output: 0, cacheWrite: 0 },
-    compactionCount: 0,
-    ...overrides,
-  } as AgentRecord;
-}
-
-interface StubManager {
-  manager: AgentManager;
-  spawnAndWait: ReturnType<typeof vi.fn>;
-  abort: ReturnType<typeof vi.fn>;
-  resume: ReturnType<typeof vi.fn>;
-}
-
-/** A manager that spawns nothing; `settle` decides what each spawn produces. */
-function stubManager(
-  settle: (type: string, prompt: string, options: any) => Promise<AgentRecord> | AgentRecord = () => record(),
-): StubManager {
-  const abort = vi.fn();
-  const records = new Map<string, AgentRecord>();
-  const resume = vi.fn(async () => record({ id: "agent-1", result: "resumed" }));
-  const spawnAndWait = vi.fn(
-    async (_pi: any, _ctx: any, type: string, prompt: string, options: any, onSpawned?: (id: string) => void) => {
-      const settled = await settle(type, prompt, options);
-      records.set(settled.id, settled);
-      onSpawned?.(settled.id);
-      return { id: settled.id, record: settled };
-    },
-  );
-  const getRecord = (id: string) => records.get(id);
-  return { manager: { spawnAndWait, abort, resume, getRecord } as unknown as AgentManager, spawnAndWait, abort, resume };
-}
-
-const request = (overrides: Partial<WorkflowSpawnRequest> = {}): WorkflowSpawnRequest => ({
-  agentId: "wf-agent-0",
-  index: 0,
-  prompt: "do the thing",
-  label: "step",
-  agentType: "worker",
-  ...overrides,
-});
-
-const execResult = (overrides: Partial<{ stdout: string; stderr: string; code: number; killed: boolean }> = {}) => ({
-  stdout: "",
-  stderr: "",
-  code: 0,
-  killed: false,
-  ...overrides,
-});
-
-/* ------------------------------------------------------------------------- *
- * The host adapter
- * ------------------------------------------------------------------------- */
-
-describe("createWorkflowHost — spawn mapping", () => {
-  beforeEach(() => {
-    // The host resolves agent types through the process-wide registry, the same
-    // one the Agent tool uses. Seed it with the shipped defaults.
-    registerAgents(new Map());
-  });
-
-  it("spawns through the manager and maps a completed record onto the script's result", async () => {
-    const stub = stubManager(() =>
-      record({ result: "the answer", toolUses: 3, lifetimeUsage: { input: 100, output: 20, cacheWrite: 5 } }),
-    );
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager });
-
-    const result = await host.spawnAgent(request({ label: "review:bugs" }));
-
-    expect(result).toMatchObject({ ok: true, text: "the answer", tokens: 125, toolCalls: 3 });
-    // `tokens` is the lifetime total (100 + 20 + 5); `outputTokens` feeds the
-    // script's `budget.spent()` and must be output alone, as Claude Code's
-    // budget is. Billing a fan-out's re-sent input would swamp it.
-    expect(result.outputTokens).toBe(20);
-    const [, , type, prompt, options] = stub.spawnAndWait.mock.calls[0];
-    expect(type).toBe("worker");
-    expect(prompt).toBe("do the thing");
-    // The label is the child's display description, so the fleet list and the
-    // workflow tree name the same agent the same way.
-    expect(options.description).toBe("review:bugs");
-  });
-
-  it("passes isolation and the run's abort signal down to the spawn", async () => {
-    const stub = stubManager();
-    const controller = new AbortController();
-    const host = createWorkflowHost({
-      pi: {} as any,
-      ctx: ctx(),
-      manager: stub.manager,
-      signal: controller.signal,
-      rootSessionId: "root-1",
-    });
-
-    await host.spawnAgent(request({ isolation: "worktree" }));
-
-    const options = stub.spawnAndWait.mock.calls[0][4];
-    expect(options.isolation).toBe("worktree");
-    expect(options.signal).toBe(controller.signal);
-    expect(options.rootSessionId).toBe("root-1");
-  });
-
-  it("routes an unknown agent type through the same dispatch the Agent tool uses", async () => {
-    // Not a second resolution path: `resolveSpawnType` owns the fallback policy,
-    // so an unknown type falls back here exactly as it does for a tool call…
-    const stub = stubManager();
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager });
-
-    const fellBack = await host.spawnAgent(request({ agentType: "no-such-agent" }));
-    expect(fellBack.ok).toBe(true);
-    expect(stub.spawnAndWait.mock.calls[0][2]).toBe("worker");
-
-    // …and fails closed here too when the project configured strict dispatch.
-    setFallbackSubagent(NO_FALLBACK);
-    try {
-      const strict = stubManager();
-      const strictHost = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: strict.manager });
-      const rejected = await strictHost.spawnAgent(request({ agentType: "no-such-agent" }));
-      expect(rejected.ok).toBe(false);
-      expect(rejected.error).toMatch(/no-such-agent/);
-      expect(strict.spawnAndWait).not.toHaveBeenCalled();
-    } finally {
-      setFallbackSubagent(undefined);
-    }
-  });
-
-  it.each(["not-a-model", "anthropic/very-expensive", undefined, null])("rejects raw model %s before host side effects", async model => {
-    const stub = stubManager();
-    const context = ctx();
-    const host = createWorkflowHost({ pi: {} as any, ctx: context, manager: stub.manager });
-
-    const result = await host.spawnAgent(request({ model } as any));
-
-    expect(result.ok).toBe(false);
-    expect(result.error).toMatch(/Model overrides are unavailable/);
-    expect(stub.spawnAndWait).not.toHaveBeenCalled();
-    expect(stub.resume).not.toHaveBeenCalled();
-    expect(context.modelRegistry.find).not.toHaveBeenCalled();
-  });
-
-  it("resolves the configured agent model through the session's registry", async () => {
-    registerAgents(new Map([["pinned", { name: "pinned", model: "haiku" } as any]]));
-    const stub = stubManager();
-    const model = { id: "claude-haiku-4-5", name: "Haiku", provider: "anthropic" };
-    const host = createWorkflowHost({
-      pi: {} as any,
-      ctx: ctx({
-        modelRegistry: {
-          find: vi.fn(() => model),
-          getAvailable: vi.fn(() => [model]),
-        },
-      }),
-      manager: stub.manager,
-    });
-
-    await host.spawnAgent(request({ agentType: "pinned" }));
-
-    expect(stub.spawnAndWait.mock.calls[0][4].model).toBe(model);
-  });
-
-  it("inherits the exact current parent model when the type has no configured model", async () => {
-    const stub = stubManager();
-    const model = { provider: "parent", id: "custom", cost: { input: 7 } };
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx({ model }), manager: stub.manager });
-    const result = await host.spawnAgent(request());
-    expect(result.ok).toBe(true);
-    expect(stub.spawnAndWait.mock.calls[0][4].model).toBe(model);
-  });
-
-  it("stamps its children with the run id and keeps them out of the pool", async () => {
-    // Ownership, not decoration: the stamp is what removes a workflow's agents
-    // from the fleet list, the widget and the `/agents` menus, and what keeps
-    // one fan-out from filling the session's concurrency pool.
-    const stub = stubManager();
-    const host = createWorkflowHost({
-      pi: {} as any,
-      ctx: ctx(),
-      manager: stub.manager,
-      workflowId: "wf_run1",
-    });
-
-    await host.spawnAgent(request({}));
-
-    // The stamp alone: `AgentManager` reads it to keep the child out of the
-    // pool (covered in agent-manager.test.ts), so no second opt-out is passed.
-    const options = stub.spawnAndWait.mock.calls[0][4];
-    expect(options.workflowId).toBe("wf_run1");
-    expect(options.bypassQueue).toBeUndefined();
-  });
-
-  it("forwards a compiled schema and prefers the structured payload", async () => {
-    // `result` is prose and picks up the worktree branch note on the way out;
-    // the caller asked for a schema and must get the payload, not the prose.
-    const compilation = compileJsonSchema({ type: "object", properties: { a: { type: "string" } } });
-    if (!compilation.ok) throw new Error(compilation.message);
-    const stub = stubManager(() =>
-      record({ result: "here you go", structuredJson: '{"a":"x"}' }),
-    );
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager });
-
-    const result = await host.spawnAgent(request({ schema: compilation.compiled }));
-
-    expect(stub.spawnAndWait.mock.calls[0][4].structuredOutput).toBe(compilation.compiled);
-    expect(result).toMatchObject({ ok: true, text: '{"a":"x"}' });
-  });
-
-  it("falls back to the prose when no schema was asked for", async () => {
-    const stub = stubManager(() => record({ result: "here you go" }));
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager });
-
-    const result = await host.spawnAgent(request({}));
-
-    expect(stub.spawnAndWait.mock.calls[0][4].structuredOutput).toBeUndefined();
-    expect(result).toMatchObject({ ok: true, text: "here you go" });
-  });
-
-  it("leaves the stamp off when no run id was injected", async () => {
-    // The runtime tests drive the host without one; an undefined stamp must not
-    // become the string "undefined" and quietly group unrelated agents.
-    const stub = stubManager();
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager });
-
-    await host.spawnAgent(request({}));
-
-    expect(stub.spawnAndWait.mock.calls[0][4].workflowId).toBeUndefined();
-  });
-
-  it("maps opts.effort onto the spawn's thinking level", async () => {
-    const stub = stubManager();
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager });
-
-    await host.spawnAgent(request({ effort: "high" }));
-
-    expect(stub.spawnAndWait.mock.calls[0][4].thinkingLevel).toBe("high");
-  });
-
-  it("leaves thinkingLevel unset when no effort was asked for", async () => {
-    // The agent definition's `thinking` resolves it downstream; sending
-    // `undefined` explicitly would be the same, but sending a default would not.
-    const stub = stubManager();
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager });
-
-    await host.spawnAgent(request({}));
-
-    expect(stub.spawnAndWait.mock.calls[0][4].thinkingLevel).toBeUndefined();
-  });
-
-  it("surfaces a strict worktree-isolation failure as a failed agent, not a rejection", async () => {
-    const stub = stubManager(() => {
-      throw new Error('Cannot run with isolation: "worktree" — not a git repo');
-    });
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager });
-
-    // `await` rather than `rejects`: a startup failure must land in the script
-    // as a null, so the rest of a fan-out keeps going.
-    const result = await host.spawnAgent(request({ isolation: "worktree" }));
-
-    expect(result.ok).toBe(false);
-    expect(result.error).toMatch(/isolation: "worktree"/);
-  });
-
-  it("maps an errored record onto an error, and a stopped one onto skipped", async () => {
-    const failing = stubManager(() => record({ status: "error", error: "boom" }));
-    const stopped = stubManager(() => record({ status: "stopped" }));
-
-    const failed = await createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: failing.manager })
-      .spawnAgent(request());
-    const skipped = await createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stopped.manager })
-      .spawnAgent(request());
-
-    expect(failed).toMatchObject({ ok: false, error: "boom" });
-    expect(failed.skipped).toBeUndefined();
-    expect(skipped).toMatchObject({ ok: false, skipped: true });
-  });
-});
-
-/* ------------------------------------------------------------------------- *
- * scopeModels on the workflow spawn path
- * ------------------------------------------------------------------------- */
-
-/** Configured and inherited models preserve the user's scopeModels policy. */
-describe("createWorkflowHost — scopeModels", () => {
-  const ALLOWED = { id: "allowed-model", name: "Allowed", provider: "anthropic" };
-  const BLOCKED = { id: "blocked-model", name: "Blocked", provider: "anthropic" };
-  const MODELS = [ALLOWED, BLOCKED];
-  const modelRegistry = {
-    find: (provider: string, id: string) => MODELS.find(m => m.provider === provider && m.id === id) ?? null,
-    getAll: () => MODELS,
-    getAvailable: () => MODELS,
-  };
-
-  let projectDir: string;
-  let agentDir: string;
-  let prevAgentDir: string | undefined;
-  let prevEnabled: boolean;
-  let notify: ReturnType<typeof vi.fn>;
-
-  /** A session ctx whose cwd is where the allowlist was written. */
-  const scopedCtx = (overrides: Record<string, unknown> = {}) =>
-    ctx({
-      cwd: projectDir,
-      modelRegistry,
-      ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify, addAutocompleteProvider: vi.fn() },
-      ...overrides,
-    });
-
-  beforeEach(() => {
-    // `resolveEnabledModels` memoizes on the patterns plus the mtime/size of
-    // both settings files, so one case's allowlist would otherwise be served to
-    // the next — a fresh project dir per test is what invalidates it. Same
-    // harness as test/cross-extension-rpc.test.ts.
-    projectDir = mkdtempSync(join(tmpdir(), "wf-scope-project-"));
-    agentDir = mkdtempSync(join(tmpdir(), "wf-scope-global-"));
-    prevAgentDir = process.env.PI_CODING_AGENT_DIR;
-    process.env.PI_CODING_AGENT_DIR = agentDir;
-    prevEnabled = isScopeModelsEnabled();
-    mkdirSync(join(projectDir, ".pi"), { recursive: true });
-    writeFileSync(
-      join(projectDir, ".pi", "settings.json"),
-      JSON.stringify({ enabledModels: ["anthropic/allowed-model"] }),
-    );
-    notify = vi.fn();
-    // "pinned" stands in for a user-authored agent file with `model:` in its
-    // frontmatter; the defaults come along, so "worker" still resolves.
-    registerAgents(new Map([["pinned", {
-      name: "pinned",
-      displayName: "Pinned",
-      description: "an agent whose file pins a model",
-      extensions: false,
-      skills: false,
-      model: "anthropic/blocked-model",
-      systemPrompt: "pinned",
-      promptMode: "replace",
-    } as any]]));
-  });
-
-  afterEach(() => {
-    setScopeModelsEnabled(prevEnabled); // module-global — restore for other suites
-    if (prevAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
-    rmSync(projectDir, { recursive: true, force: true });
-    rmSync(agentDir, { recursive: true, force: true });
-    registerAgents(new Map());
-  });
-
-  it("refuses script model requests even when the requested model is in scope", async () => {
-    setScopeModelsEnabled(true);
-    const stub = stubManager();
-    const host = createWorkflowHost({ pi: {} as any, ctx: scopedCtx(), manager: stub.manager });
-
-    const blocked = await host.spawnAgent(request({ model: "anthropic/blocked-model" }));
-
-    // `{ok: false}` rather than a throw: the runtime turns this into `null` for
-    // the script, so one refused model does not take the run's siblings down.
-    expect(blocked.ok).toBe(false);
-    expect(blocked.error).toMatch(/Model overrides are unavailable/);
-    expect(stub.spawnAndWait).not.toHaveBeenCalled();
-    expect(notify).not.toHaveBeenCalled();
-
-    const inScope = await host.spawnAgent(request({ model: "anthropic/allowed-model" }));
-    expect(inScope.ok).toBe(false);
-    expect(inScope.error).toMatch(/Model overrides are unavailable/);
-    expect(stub.spawnAndWait).not.toHaveBeenCalled();
-  });
-
-  it("warns but still spawns when the agent file pinned the out-of-scope model", async () => {
-    // User-authored config, not a choice the script made — the model folds into
-    // `modelInput`, so keying `callerSupplied` off it would wrongly hard-error.
-    setScopeModelsEnabled(true);
-    const stub = stubManager();
-    const host = createWorkflowHost({ pi: {} as any, ctx: scopedCtx(), manager: stub.manager });
-
-    const result = await host.spawnAgent(request({ agentType: "pinned" }));
-
-    expect(result.ok).toBe(true);
-    expect(stub.spawnAndWait).toHaveBeenCalledTimes(1);
-    expect(stub.spawnAndWait.mock.calls[0][4].model).toBe(BLOCKED);
-    expect(notify).toHaveBeenCalledWith(expect.stringContaining("out-of-scope model"), "warning");
-  });
-
-  it("warns but still spawns on an inherited parent model", async () => {
-    setScopeModelsEnabled(true);
-    const stub = stubManager();
-    const host = createWorkflowHost({
-      pi: {} as any,
-      ctx: scopedCtx({ model: BLOCKED }),
-      manager: stub.manager,
-    });
-
-    const result = await host.spawnAgent(request());
-
-    expect(result.ok).toBe(true);
-    expect(stub.spawnAndWait.mock.calls[0][4].model).toBe(BLOCKED);
-    expect(notify).toHaveBeenCalledWith(
-      expect.stringContaining("anthropic/blocked-model"),
-      "warning",
-    );
-  });
-
-  it("toasts a repeated warning once, not once per child of a fan-out", async () => {
-    setScopeModelsEnabled(true);
-    const stub = stubManager();
-    const host = createWorkflowHost({ pi: {} as any, ctx: scopedCtx(), manager: stub.manager });
-
-    for (let i = 0; i < 3; i++) {
-      const spawned = await host.spawnAgent(request({ agentId: `wf-agent-${i}`, agentType: "pinned" }));
-      expect(spawned.ok).toBe(true);
-    }
-
-    expect(stub.spawnAndWait).toHaveBeenCalledTimes(3);
-    expect(notify).toHaveBeenCalledTimes(1);
-  });
-
-  it("rejects script model overrides when scopeModels is off while preserving configured spawns", async () => {
-    setScopeModelsEnabled(false);
-    const stub = stubManager();
-    const host = createWorkflowHost({ pi: {} as any, ctx: scopedCtx(), manager: stub.manager });
-
-    const named = await host.spawnAgent(request({ model: "anthropic/blocked-model" }));
-    const pinnedAgent = await host.spawnAgent(request({ agentId: "wf-agent-1", agentType: "pinned" }));
-
-    expect(named.ok).toBe(false);
-    expect(named.error).toMatch(/Model overrides are unavailable/);
-    expect(pinnedAgent.ok).toBe(true);
-    expect(stub.spawnAndWait).toHaveBeenCalledTimes(1);
-    expect(stub.spawnAndWait.mock.calls[0][4].model).toBe(BLOCKED);
-    expect(notify).not.toHaveBeenCalled();
-  });
-});
-
-describe("createWorkflowHost — worktree cwd propagation", () => {
-  let worktree: string;
-
-  beforeEach(() => {
-    registerAgents(new Map());
-    worktree = mkdtempSync(join(tmpdir(), "wf-worktree-"));
-  });
-
-  afterEach(() => {
-    rmSync(worktree, { recursive: true, force: true });
-  });
-
-  it("reports the directory the child ran in, so a gate verifies that tree", async () => {
-    const stub = stubManager(() =>
-      record({ worktree: { path: worktree, branch: "b", baseSha: "sha", workPath: worktree } }),
-    );
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager });
-
-    const result = await host.spawnAgent(request({ isolation: "worktree" }));
-
-    expect(result.cwd).toBe(worktree);
-  });
-
-  it("reports no cwd once the worktree has been torn down", async () => {
-    // The manager commits the child's changes to a branch and REMOVES the copy
-    // before spawnAndWait resolves. Handing that path to a gate would fail every
-    // gated worktree agent with a spawn error instead of a test result.
-    const gone = join(worktree, "already-removed");
-    expect(existsSync(gone)).toBe(false);
-    const stub = stubManager(() =>
-      record({ worktree: { path: gone, branch: "b", baseSha: "sha", workPath: gone } }),
-    );
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager });
-
-    const result = await host.spawnAgent(request({ isolation: "worktree" }));
-
-    expect(result.cwd).toBeUndefined();
-  });
-
-  it("reports no cwd for a child that never had a worktree", async () => {
-    const stub = stubManager();
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager });
-
-    expect((await host.spawnAgent(request())).cwd).toBeUndefined();
-  });
-});
-
-describe("createWorkflowHost — abort, resume and gate", () => {
-  beforeEach(() => {
-    registerAgents(new Map());
-  });
-
-  it("aborts the manager record the runtime's agent id stands for", async () => {
-    const stub = stubManager(() => record({ id: "manager-id-7" }));
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager });
-
-    await host.spawnAgent(request({ agentId: "wf-agent-3" }));
-    host.abortAgent("wf-agent-3");
-
-    expect(stub.abort).toHaveBeenCalledWith("manager-id-7");
-  });
-
-  it("does not abort anything for an agent that never started", () => {
-    const stub = stubManager();
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager });
-
-    host.abortAgent("wf-agent-0");
-
-    expect(stub.abort).not.toHaveBeenCalled();
-  });
-
-  it("resumes the same manager record, long after that agent settled", async () => {
-    const stub = stubManager(() => record({ id: "manager-id-7" }));
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager });
-
-    await host.spawnAgent(request({ agentId: "wf-agent-0" }));
-    const resumed = await host.resumeAgent?.("wf-agent-0", "and now this");
-
-    expect(stub.resume).toHaveBeenCalledWith("manager-id-7", "and now this", undefined, {
-      onToolActivity: expect.any(Function),
-      onAssistantUsage: expect.any(Function),
-    });
-    expect(resumed).toMatchObject({ ok: true, text: "resumed" });
-  });
-
-  describe("live counters (#298)", () => {
-    /**
-     * A manager whose one child keeps a live record while it runs: `during`
-     * mutates it and fires the manager's hooks, as `runAgent` would, before the
-     * spawn settles. `resume` does the same for the continuation.
-     */
-    function liveManager(during: (child: AgentRecord, options: any) => void) {
-      const child = record({ id: "child-1" });
-      const spawnAndWait = vi.fn(async (_pi: any, _ctx: any, _t: string, _p: string, options: any, onSpawned?: (id: string) => void) => {
-        onSpawned?.(child.id);
-        during(child, options);
-        return { id: child.id, record: child };
-      });
-      const resume = vi.fn(async (_id: string, _prompt: string, _signal: unknown, options: any) => {
-        during(child, options);
-        return child;
-      });
-      const getRecord = (id: string) => (id === child.id ? child : undefined);
-      return { spawnAndWait, resume, getRecord, abort: vi.fn() } as unknown as AgentManager;
-    }
-
-    it("reports a running child's completed tools and finalized usage before it settles", async () => {
-      const snapshots: unknown[] = [];
-      const manager = liveManager((child, options) => {
-        options.onToolActivity({ type: "start", toolName: "read" });
-        child.toolUses = 1;
-        options.onToolActivity({ type: "end", toolName: "read" });
-        child.lifetimeUsage = { input: 100, output: 20, cacheWrite: 0 };
-        options.onAssistantUsage({ input: 100, output: 20, cacheWrite: 0 });
-      });
-      const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager });
-
-      const result = await host.spawnAgent(request({ onProgress: info => snapshots.push(info) }));
-
-      // A tool start is not a completed tool call, so it reports nothing.
-      expect(snapshots).toEqual([
-        { tokens: 0, outputTokens: 0, toolCalls: 0 },
-        { tokens: 0, outputTokens: 0, toolCalls: 1 },
-        { tokens: 120, outputTokens: 20, toolCalls: 1 },
-      ]);
-      expect(result).toMatchObject({ tokens: 120, outputTokens: 20, toolCalls: 1 });
-    });
-
-    it("counts only the continuation on a resumed row, live and settled", async () => {
-      const snapshots: unknown[] = [];
-      let resuming = false;
-      const manager = liveManager((child, options) => {
-        if (!resuming) {
-          child.toolUses = 4;
-          child.lifetimeUsage = { input: 400, output: 40, cacheWrite: 0 };
-          return;
-        }
-        child.toolUses = 5;
-        child.lifetimeUsage = { input: 430, output: 45, cacheWrite: 0 };
-        options.onAssistantUsage({ input: 30, output: 5, cacheWrite: 0 });
-      });
-      const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager });
-
-      await host.spawnAgent(request({ agentId: "wf-agent-0" }));
-      resuming = true;
-      const resumed = await host.resumeAgent?.("wf-agent-0", "more", undefined, info => snapshots.push(info));
-
-      expect(snapshots).toEqual([{ tokens: 35, outputTokens: 5, toolCalls: 1 }]);
-      expect(resumed).toMatchObject({ tokens: 35, outputTokens: 5, toolCalls: 1 });
-    });
-  });
-
-  it("refuses to resume an agent the run never spawned", async () => {
-    const stub = stubManager();
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager });
-
-    const resumed = await host.resumeAgent?.("wf-agent-9", "continue");
-
-    expect(resumed?.ok).toBe(false);
-    expect(stub.resume).not.toHaveBeenCalled();
-  });
-
-  it("asks the manager for a pre-cleanup hook only when the agent is gated", async () => {
-    // The hook is how a gate reaches the child's worktree before it is deleted
-    // (see workflow-gate-worktree.test.ts). An ungated agent must not acquire
-    // one: nothing would run in it, and the manager's settle path is shared
-    // with every other spawn.
-    const stub = stubManager();
-    const host = createWorkflowHost({ pi: {} as any, ctx: ctx(), manager: stub.manager });
-
-    await host.spawnAgent(request({ isolation: "worktree" }));
-    expect(stub.spawnAndWait.mock.calls[0][4].onBeforeWorktreeCleanup).toBeUndefined();
-
-    await host.spawnAgent(request({ isolation: "worktree", gate: "npm test" }));
-    expect(stub.spawnAndWait.mock.calls[1][4].onBeforeWorktreeCleanup).toBeInstanceOf(Function);
-  });
-
-  it("runs a gate through pi.exec in the child's own tree", async () => {
-    const exec = vi.fn(async (_cmd: string, _args?: string[], _opts?: Record<string, unknown>) =>
-      execResult({ stdout: "3 passing" }));
-    const host = createWorkflowHost({
-      pi: { exec } as any,
-      ctx: ctx({ cwd: "/session" }),
-      manager: stubManager().manager,
-    });
-
-    const gate = await host.runGate?.("npm test", { agentId: "wf-agent-0", cwd: "/worktree" });
-
-    expect(gate).toEqual({ ok: true, output: "3 passing" });
-    expect(exec.mock.calls[0][2]).toMatchObject({ cwd: "/worktree" });
-  });
-
-  it("falls back to the session's cwd when the child had no tree of its own", async () => {
-    const exec = vi.fn(async (_cmd: string, _args?: string[], _opts?: Record<string, unknown>) => execResult());
-    const host = createWorkflowHost({
-      pi: { exec } as any,
-      ctx: ctx({ cwd: "/session" }),
-      manager: stubManager().manager,
-    });
-
-    await host.runGate?.("npm test", { agentId: "wf-agent-0" });
-
-    expect(exec.mock.calls[0][2]).toMatchObject({ cwd: "/session" });
-  });
-
-  it("fails a gate on a non-zero exit and surfaces its output", async () => {
-    const exec = vi.fn(async () => execResult({ code: 1, stderr: "1 failing" }));
-    const host = createWorkflowHost({ pi: { exec } as any, ctx: ctx(), manager: stubManager().manager });
-
-    expect(await host.runGate?.("npm test", { agentId: "wf-agent-0" })).toEqual({ ok: false, output: "1 failing" });
-  });
-
-  it("fails a gate that was killed, which pi.exec reports with exit code 0", async () => {
-    const exec = vi.fn(async () => execResult({ killed: true, code: 0 }));
-    const host = createWorkflowHost({ pi: { exec } as any, ctx: ctx(), manager: stubManager().manager });
-
-    const gate = await host.runGate?.("sleep 999", { agentId: "wf-agent-0" });
-
-    expect(gate?.ok).toBe(false);
-    expect(gate?.output).toMatch(/timed out/);
-  });
-});
-
-/* ------------------------------------------------------------------------- *
- * Tool registration
- * ------------------------------------------------------------------------- */
-
-describe("Workflow tool registration", () => {
-  it("excludes itself from subagents, so a workflow cannot recurse into itself", () => {
-    // The exclusion list is derived from this object; a Workflow tool missing
-    // here is a Workflow tool every spawned child inherits.
-    expect(Object.values(SUBAGENT_TOOL_NAMES)).toContain("SubagentWorkflow");
-    expect(SUBAGENT_TOOL_NAMES.WORKFLOW).toBe("SubagentWorkflow");
-  });
-});
-
-/* ------------------------------------------------------------------------- *
- * The tool's input contract
- * ------------------------------------------------------------------------- */
+import {
+	createTempDirs,
+	ctx,
+	execResult,
+	flush,
+	type Hermetic,
+	hermeticDir,
+	makeModelRegistry,
+	makePi,
+	makeAgentRecord as record,
+	makeWorkflowRequest as request,
+	saveEnv,
+	sleep,
+	stubWorkflowManager as stubManager,
+	textOf,
+	writeFiles,
+} from "./helpers/suite-b-fixtures.js";
+
+const uiCtx = (dir: string, overrides: Record<string, unknown> = {}) =>
+	ctx({
+		hasUI: true,
+		cwd: dir,
+		ui: {
+			setStatus: vi.fn(),
+			setWidget: vi.fn(),
+			notify: vi.fn(),
+			addAutocompleteProvider: vi.fn(),
+			onTerminalInput: vi.fn(() => vi.fn()),
+		},
+		...overrides,
+	});
+const makeHost = (manager: AgentManager, ctxOverrides?: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+	createWorkflowHost({ pi: {} as any, ctx: ctx(ctxOverrides), manager, ...extra });
 
 const inlineScript = 'export const meta = { name: "from-inline", description: "inline source" };\n';
 const fileScript = 'export const meta = { name: "from-file", description: "file source" };\n';
 
-describe("SubagentWorkflow tool — script vs scriptPath vs name", () => {
-  let hermetic: Hermetic;
-  let booted: ReturnType<typeof makePi>;
-  let tools: Map<string, any>;
+describe("createWorkflowHost — spawn mapping", () => {
+	beforeEach(() => registerAgents(new Map()));
 
-  beforeEach(() => {
-    // Hermetic dir first — settings and agent files are read at boot.
-    hermetic = hermeticDir({ settings: { fleetView: true, schedulingEnabled: false, workflowsEnabled: true } });
-    booted = makePi();
-    subagentsExtension(booted.pi);
-    tools = booted.tools;
-  });
+	it("maps records, options, models, schemas, unknown types, and failure states", async () => {
+		const s1 = stubManager(() => record({ result: "the answer", toolUses: 3, lifetimeUsage: { input: 100, output: 20, cacheWrite: 5 } }));
+		expect(await makeHost(s1.manager).spawnAgent(request({ label: "review:bugs" }))).toMatchObject({
+			ok: true,
+			text: "the answer",
+			tokens: 125,
+			outputTokens: 20,
+			toolCalls: 3,
+		});
+		const [, , type, prompt, opts1] = s1.spawnAndWait.mock.calls[0];
+		expect([type, prompt, opts1.description, opts1.workflowId, opts1.thinkingLevel]).toEqual([
+			"worker",
+			"do the thing",
+			"review:bugs",
+			undefined,
+			undefined,
+		]);
 
-  afterEach(async () => {
-    // Let any detached run settle before the temp dir disappears under it.
-    await flush();
-    hermetic.restore();
-    vi.restoreAllMocks();
-  });
+		const s2 = stubManager();
+		const controller = new AbortController();
+		await makeHost(s2.manager, undefined, { signal: controller.signal, rootSessionId: "root-1", workflowId: "wf_run1" }).spawnAgent(
+			request({ isolation: "worktree", effort: "high" }),
+		);
+		expect(s2.spawnAndWait.mock.calls[0][4]).toMatchObject({
+			isolation: "worktree",
+			signal: controller.signal,
+			rootSessionId: "root-1",
+			workflowId: "wf_run1",
+			thinkingLevel: "high",
+		});
+		expect(s2.spawnAndWait.mock.calls[0][4].bypassQueue).toBeUndefined();
 
-  const workflowCtx = () => ctx({ cwd: hermetic.dir });
+		const fallback = stubManager();
+		expect((await makeHost(fallback.manager).spawnAgent(request({ agentType: "no-such-agent" }))).ok).toBe(true);
+		expect(fallback.spawnAndWait.mock.calls[0][2]).toBe("worker");
+		setFallbackSubagent(NO_FALLBACK);
+		try {
+			const strict = stubManager();
+			const rejected = await makeHost(strict.manager).spawnAgent(request({ agentType: "no-such-agent" }));
+			expect(rejected.ok).toBe(false);
+			expect(rejected.error).toMatch(/no-such-agent/);
+			expect(strict.spawnAndWait).not.toHaveBeenCalled();
+		} finally {
+			setFallbackSubagent(undefined);
+		}
 
-  it("runs the inline script when only `script` is given, and persists it", async () => {
-    const result = await tools.get("SubagentWorkflow").execute("tc-1", { script: inlineScript }, undefined, undefined, workflowCtx());
+		registerAgents(new Map([["pinned", { name: "pinned", model: "haiku" } as any]]));
+		const haiku = { id: "claude-haiku-4-5", name: "Haiku", provider: "anthropic" };
+		const sModel = stubManager();
+		await makeHost(sModel.manager, { modelRegistry: { find: vi.fn(() => haiku), getAvailable: vi.fn(() => [haiku]) } }).spawnAgent(
+			request({ agentType: "pinned" }),
+		);
+		expect(sModel.spawnAndWait.mock.calls[0][4].model).toBe(haiku);
 
-    const text = textOf(result);
-    expect(text).toMatch(/Workflow "from-inline" started/);
-    const scriptLine = text.split("\n").find((line: string) => line.startsWith("Script: "));
-    expect(scriptLine, "the persisted script path is what makes iteration edit-then-rerun").toBeTruthy();
-    expect(existsSync(scriptLine!.slice("Script: ".length))).toBe(true);
-  });
+		const parentModel = { provider: "parent", id: "custom", cost: { input: 7 } };
+		const sParent = stubManager();
+		expect((await makeHost(sParent.manager, { model: parentModel }).spawnAgent(request())).ok).toBe(true);
+		expect(sParent.spawnAndWait.mock.calls[0][4].model).toBe(parentModel);
 
-  it("prefers scriptPath over script when both are given", async () => {
-    const path = join(hermetic.dir, "wf.js");
-    writeFileSync(path, fileScript);
+		const compiled = compileJsonSchema({ type: "object", properties: { a: { type: "string" } } });
+		if (!compiled.ok) throw new Error(compiled.message);
+		const sSchema = stubManager(() => record({ result: "here you go", structuredJson: '{"a":"x"}' }));
+		expect(await makeHost(sSchema.manager).spawnAgent(request({ schema: compiled.compiled }))).toMatchObject({
+			ok: true,
+			text: '{"a":"x"}',
+		});
+		expect(sSchema.spawnAndWait.mock.calls[0][4].structuredOutput).toBe(compiled.compiled);
 
-    const result = await tools.get("SubagentWorkflow").execute(
-      "tc-2",
-      { script: inlineScript, scriptPath: path },
-      undefined, undefined, workflowCtx(),
-    );
+		const sProse = stubManager(() => record({ result: "here you go" }));
+		expect(await makeHost(sProse.manager).spawnAgent(request())).toMatchObject({ ok: true, text: "here you go" });
+		expect(sProse.spawnAndWait.mock.calls[0][4].structuredOutput).toBeUndefined();
 
-    expect(textOf(result)).toMatch(/Workflow "from-file" started/);
-    expect(textOf(result)).not.toMatch(/from-inline/);
-  });
+		const sThrow = stubManager(() => {
+			throw new Error('Cannot run with isolation: "worktree" — not a git repo');
+		});
+		const rThrow = await makeHost(sThrow.manager).spawnAgent(request({ isolation: "worktree" }));
+		expect(rThrow.ok).toBe(false);
+		expect(rThrow.error).toMatch(/isolation: "worktree"/);
 
-  it("resolves a relative scriptPath against the project directory", async () => {
-    mkdirSync(join(hermetic.dir, "flows"), { recursive: true });
-    writeFileSync(join(hermetic.dir, "flows", "wf.js"), fileScript);
+		const failed = await makeHost(stubManager(() => record({ status: "error", error: "boom" })).manager).spawnAgent(request());
+		expect(failed).toMatchObject({ ok: false, error: "boom" });
+		expect(failed.skipped).toBeUndefined();
+		expect(await makeHost(stubManager(() => record({ status: "stopped" })).manager).spawnAgent(request())).toMatchObject({
+			ok: false,
+			skipped: true,
+		});
+	});
 
-    const result = await tools.get("SubagentWorkflow").execute(
-      "tc-3",
-      { scriptPath: join("flows", "wf.js") },
-      undefined, undefined, workflowCtx(),
-    );
-
-    expect(textOf(result)).toMatch(/Workflow "from-file" started/);
-  });
-
-  it("reports a missing scriptPath instead of silently falling back to `script`", async () => {
-    const result = await tools.get("SubagentWorkflow").execute(
-      "tc-4",
-      { script: inlineScript, scriptPath: join(hermetic.dir, "nope.js") },
-      undefined, undefined, workflowCtx(),
-    );
-
-    expect(textOf(result)).toMatch(/Could not read workflow script/);
-    expect(textOf(result)).not.toMatch(/started/);
-  });
-
-  it("asks for one of the three when none is given", async () => {
-    const result = await tools.get("SubagentWorkflow").execute("tc-5", {}, undefined, undefined, workflowCtx());
-
-    expect(textOf(result)).toMatch(/Provide `script`.*`scriptPath`.*or `name`/s);
-  });
-
-  it("runs a saved workflow by name from .pi/workflows", async () => {
-    mkdirSync(join(hermetic.dir, ".pi", "workflows"), { recursive: true });
-    writeFileSync(join(hermetic.dir, ".pi", "workflows", "nightly.js"), fileScript);
-
-    const result = await tools.get("SubagentWorkflow").execute(
-      "tc-name-1",
-      { name: "nightly" },
-      undefined, undefined, workflowCtx(),
-    );
-
-    const text = textOf(result);
-    expect(text).toMatch(/Workflow "from-file" started/);
-    // Reported as its own file, so editing and re-running works on a saved one.
-    expect(text).toContain(join(".pi", "workflows", "nightly.js"));
-  });
-
-  it("lets script and scriptPath both outrank name", async () => {
-    mkdirSync(join(hermetic.dir, ".pi", "workflows"), { recursive: true });
-    writeFileSync(join(hermetic.dir, ".pi", "workflows", "nightly.js"), fileScript);
-
-    const viaScript = await tools.get("SubagentWorkflow").execute(
-      "tc-name-2",
-      { script: inlineScript, name: "nightly" },
-      undefined, undefined, workflowCtx(),
-    );
-    expect(textOf(viaScript)).toMatch(/Workflow "from-inline" started/);
-  });
-
-  it("names the saved workflows it does have when the name is unknown", async () => {
-    mkdirSync(join(hermetic.dir, ".pi", "workflows"), { recursive: true });
-    writeFileSync(join(hermetic.dir, ".pi", "workflows", "nightly.js"), fileScript);
-
-    const result = await tools.get("SubagentWorkflow").execute(
-      "tc-name-3",
-      { name: "nightlyy" },
-      undefined, undefined, workflowCtx(),
-    );
-
-    const text = textOf(result);
-    expect(text).toMatch(/No saved workflow named "nightlyy"/);
-    expect(text).toMatch(/Available: nightly\./);
-    expect(text).not.toMatch(/started/);
-  });
-
-  it("falls back to the user's agent dir, and lets the project shadow it", async () => {
-    const globalDir = join(process.env.PI_CODING_AGENT_DIR!, "workflows");
-    mkdirSync(globalDir, { recursive: true });
-    writeFileSync(join(globalDir, "shared.js"), fileScript);
-
-    const fromGlobal = await tools.get("SubagentWorkflow").execute(
-      "tc-name-6",
-      { name: "shared" },
-      undefined, undefined, workflowCtx(),
-    );
-    expect(textOf(fromGlobal)).toMatch(/Workflow "from-file" started/);
-
-    // Same name in the project wins — .pi stays the project authority.
-    mkdirSync(join(hermetic.dir, ".pi", "workflows"), { recursive: true });
-    writeFileSync(join(hermetic.dir, ".pi", "workflows", "shared.js"), inlineScript);
-
-    const fromProject = await tools.get("SubagentWorkflow").execute(
-      "tc-name-7",
-      { name: "shared" },
-      undefined, undefined, workflowCtx(),
-    );
-    expect(textOf(fromProject)).toMatch(/Workflow "from-inline" started/);
-  });
-
-  it("refuses a file in the folder that is not a workflow", async () => {
-    // These are ordinary directories — a build artifact or a scratch script can
-    // sit next to the workflows, and naming one must not run it.
-    mkdirSync(join(hermetic.dir, ".pi", "workflows"), { recursive: true });
-    writeFileSync(join(hermetic.dir, ".pi", "workflows", "utils.js"), "module.exports = { helper: 1 };\n");
-
-    const result = await tools.get("SubagentWorkflow").execute(
-      "tc-shape-1",
-      { name: "utils" },
-      undefined, undefined, workflowCtx(),
-    );
-
-    const text = textOf(result);
-    expect(text).toMatch(/is not a workflow script/);
-    expect(text).toMatch(/Nothing was run/);
-    expect(text).not.toMatch(/started/);
-  });
-
-  it("leaves non-workflow files out of the listing entirely", async () => {
-    // Offering `utils.js` as a runnable workflow is what invites trying it.
-    mkdirSync(join(hermetic.dir, ".pi", "workflows"), { recursive: true });
-    writeFileSync(join(hermetic.dir, ".pi", "workflows", "utils.js"), "const x = 1;\n");
-    writeFileSync(join(hermetic.dir, ".pi", "workflows", "nightly.js"), fileScript);
-
-    const result = await tools.get("SubagentWorkflow").execute(
-      "tc-shape-2",
-      { name: "nope" },
-      undefined, undefined, workflowCtx(),
-    );
-
-    const text = textOf(result);
-    expect(text).toMatch(/Available: nightly\./);
-    expect(text).not.toMatch(/utils/);
-  });
-
-  it("does not shadow a real workflow with a same-named non-workflow deeper down", async () => {
-    // The project file wins the lookup, so the report is about the file that
-    // was actually found — reaching past it to a lower root would run a
-    // different script than the one the name resolves to.
-    const globalDir = join(process.env.PI_CODING_AGENT_DIR!, "workflows");
-    mkdirSync(globalDir, { recursive: true });
-    writeFileSync(join(globalDir, "shared.js"), fileScript);
-    mkdirSync(join(hermetic.dir, ".pi", "workflows"), { recursive: true });
-    writeFileSync(join(hermetic.dir, ".pi", "workflows", "shared.js"), "// not a workflow\n");
-
-    const result = await tools.get("SubagentWorkflow").execute(
-      "tc-shape-3",
-      { name: "shared" },
-      undefined, undefined, workflowCtx(),
-    );
-
-    expect(textOf(result)).toMatch(/is not a workflow script/);
-    expect(textOf(result)).not.toMatch(/started/);
-  });
-
-  it("refuses to read a name out of its directories", async () => {
-    writeFileSync(join(hermetic.dir, "escaped.js"), fileScript);
-
-    const result = await tools.get("SubagentWorkflow").execute(
-      "tc-name-4",
-      { name: "../escaped" },
-      undefined, undefined, workflowCtx(),
-    );
-
-    expect(textOf(result)).toMatch(/is not a usable workflow name/);
-    expect(textOf(result)).not.toMatch(/started/);
-  });
-
-  it("refuses a run id this session never issued", async () => {
-    const result = await tools.get("SubagentWorkflow").execute(
-      "tc-resume-1",
-      { script: inlineScript, resumeFromRunId: "wf_deadbeef1234" },
-      undefined, undefined, workflowCtx(),
-    );
-
-    // An unknown id is an error, not a cold start: a caller that asked to
-    // resume is expecting not to pay, and silently paying hides that.
-    expect(textOf(result)).toMatch(/No workflow run "wf_deadbeef1234" in this session/);
-    expect(textOf(result)).not.toMatch(/started/);
-  });
-
-  it("refuses to resume a run that is still going", async () => {
-    const started = await tools.get("SubagentWorkflow").execute(
-      "tc-resume-2",
-      { script: inlineScript },
-      undefined, undefined, workflowCtx(),
-    );
-    const runId = (started.details as { taskId: string }).taskId;
-
-    const result = await tools.get("SubagentWorkflow").execute(
-      "tc-resume-3",
-      { script: inlineScript, resumeFromRunId: runId },
-      undefined, undefined, workflowCtx(),
-    );
-
-    expect(textOf(result)).toMatch(/is still running/);
-  });
-
-  it("accepts a settled run and says plainly that there was nothing to replay", async () => {
-    const started = await tools.get("SubagentWorkflow").execute(
-      "tc-resume-4",
-      { script: inlineScript },
-      undefined, undefined, workflowCtx(),
-    );
-    const runId = (started.details as { taskId: string }).taskId;
-
-    // The run is detached: it has to actually settle before it can be resumed,
-    // and the worker thread takes a moment to start, compile and finish.
-    let result: any;
-    for (let attempt = 0; attempt < 100; attempt++) {
-      await flush();
-      result = await tools.get("SubagentWorkflow").execute(
-        `tc-resume-5-${attempt}`,
-        { script: inlineScript, resumeFromRunId: runId },
-        undefined, undefined, workflowCtx(),
-      );
-      if (!/is still running/.test(textOf(result))) break;
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-
-    // That script spawns no agents, so its journal is empty. Saying so beats
-    // reporting a resume that silently replayed nothing.
-    expect(textOf(result)).toMatch(new RegExp(`Nothing to replay from ${runId}`));
-    expect(textOf(result)).toMatch(/started in the background/);
-  });
-
-  it("ignores title and description rather than rejecting them", async () => {
-    // Claude Code accepts both and ignores them; a schema rejection here would
-    // cost a turn to re-emit a script that was already correct.
-    const result = await tools.get("SubagentWorkflow").execute(
-      "tc-name-5",
-      { script: inlineScript, title: "Nightly Audit", description: "does the thing" },
-      undefined, undefined, workflowCtx(),
-    );
-
-    expect(textOf(result)).toMatch(/Workflow "from-inline" started/);
-  });
-
-  it("reports a bad `meta` up front rather than as a background run that failed", async () => {
-    const result = await tools.get("SubagentWorkflow").execute(
-      "tc-6",
-      { script: "const x = 1;\n" },
-      undefined, undefined, workflowCtx(),
-    );
-
-    expect(textOf(result)).toMatch(/must begin with .export const meta/);
-    expect(textOf(result)).not.toMatch(/started/);
-  });
-
-  it("actually runs the script in the background and notifies through the agent channel", async () => {
-    const script = `${inlineScript}log("scanned 3 files");\nreturn "done here";\n`;
-    const result = await tools.get("SubagentWorkflow").execute("tc-run", { script }, undefined, undefined, workflowCtx());
-    const taskId = /Task ID: (\S+)/.exec(textOf(result))?.[1];
-    expect(taskId).toBeTruthy();
-
-    // The tool returned before the run finished — the completion has to arrive
-    // on its own, through the same channel a background agent uses.
-    await vi.waitFor(
-      () =>
-        expect(
-          booted.pi.sendMessage.mock.calls.some((c: any[]) => String(c[0]?.content).includes(taskId!)),
-        ).toBe(true),
-      { timeout: 10_000 },
-    );
-
-    const sent = booted.pi.sendMessage.mock.calls.find((c: any[]) => String(c[0]?.content).includes(taskId!))!;
-    expect(sent[0].customType).toBe("subagent-notification");
-    expect(sent[1]).toMatchObject({ deliverAs: "steer", triggerTurn: true });
-    expect(String(sent[0].content)).toContain("<result>done here</result>");
-  });
-
-  /** Wait for the completion notification a background run sends for `taskId`. */
-  async function awaitNotification(taskId: string) {
-    await vi.waitFor(
-      () =>
-        expect(
-          booted.pi.sendMessage.mock.calls.some((c: any[]) => String(c[0]?.content).includes(taskId)),
-        ).toBe(true),
-      { timeout: 10_000 },
-    );
-    return booted.pi.sendMessage.mock.calls.find((c: any[]) => String(c[0]?.content).includes(taskId))!;
-  }
-
-  const startedTaskId = (result: unknown) => /Task ID: (\S+)/.exec(textOf(result))![1];
-
-  it("kills a still-running workflow (and its worker thread) on session shutdown", async () => {
-    // A never-returning script: only the run's own abort signal can stop it, so
-    // abortAll() over the agent records would leave the worker spinning.
-    const complete = vi.spyOn(workflowTasks, "completeWorkflowTask");
-    const result = await tools.get("SubagentWorkflow").execute(
-      "tc-shutdown",
-      { script: `${inlineScript}await new Promise(() => {});\n` },
-      undefined, undefined, workflowCtx(),
-    );
-
-    await booted.lifecycle.get("session_shutdown")?.({}, workflowCtx());
-
-    const taskId = startedTaskId(result);
-    await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(
-      expect.objectContaining({ id: taskId, status: "killed" }),
-      expect.objectContaining({ status: "killed" }),
-    ));
-    expect(booted.pi.sendMessage.mock.calls.some((call: any[]) => String(call[0]?.content).includes(taskId))).toBe(false);
-  });
-
-  it("reports a script that threw, rather than a run that quietly ended", async () => {
-    const result = await tools.get("SubagentWorkflow").execute(
-      "tc-throw",
-      { script: `${inlineScript}throw new Error("script blew up");\n` },
-      undefined, undefined, workflowCtx(),
-    );
-
-    const sent = await awaitNotification(startedTaskId(result));
-    expect(String(sent[0].content)).toContain("<status>Error:");
-    expect(sent[0].details).toMatchObject({ status: "error" });
-    // The reason has to be the *result* too, not only the status line — that is
-    // what the collapsed notification row shows.
-    expect(String(sent[0].details.resultPreview)).toContain("script blew up");
-  });
-
-  it("reports a run that could not start at all", async () => {
-    // A control character is rejected before the worker is created, so this
-    // never reaches the run's own error path.
-    const result = await tools.get("SubagentWorkflow").execute(
-      "tc-bad",
-      { script: `${inlineScript}const x = "\u0007";\n` },
-      undefined, undefined, workflowCtx(),
-    );
-
-    const sent = await awaitNotification(startedTaskId(result));
-    expect(String(sent[0].content)).toContain("control characters");
-    expect(sent[0].details).toMatchObject({ status: "error" });
-  });
+	it.each(["not-a-model", "anthropic/very-expensive", undefined, null])("rejects raw model %s before host side effects", async (model) => {
+		const stub = stubManager();
+		const context = ctx();
+		const res = await createWorkflowHost({ pi: {} as any, ctx: context, manager: stub.manager }).spawnAgent(request({ model } as any));
+		expect(res.ok).toBe(false);
+		expect(res.error).toMatch(/Model overrides are unavailable/);
+		expect(stub.spawnAndWait).not.toHaveBeenCalled();
+		expect(stub.resume).not.toHaveBeenCalled();
+		expect(context.modelRegistry.find).not.toHaveBeenCalled();
+	});
 });
 
-/* ------------------------------------------------------------------------- *
- * The CLI flag
- * ------------------------------------------------------------------------- */
+describe("createWorkflowHost — scopeModels, worktree cwd, abort/resume/gate & live counters", () => {
+	const ALLOWED = { id: "allowed-model", name: "Allowed", provider: "anthropic" };
+	const BLOCKED = { id: "blocked-model", name: "Blocked", provider: "anthropic" };
+	const modelRegistry = makeModelRegistry([ALLOWED, BLOCKED]);
+	const tmp = createTempDirs("wf-tool-");
+	let projectDir: string;
+	let restoreEnv: () => void;
+	let prevEnabled: boolean;
+	let notify: ReturnType<typeof vi.fn>;
 
-describe("--subagents-workflow-file", () => {
-  let hermetic: Hermetic;
+	const scopedCtx = (overrides: Record<string, unknown> = {}) =>
+		ctx({
+			cwd: projectDir,
+			modelRegistry,
+			ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify, addAutocompleteProvider: vi.fn() },
+			...overrides,
+		});
 
-  beforeEach(() => {
-    hermetic = hermeticDir({ settings: { fleetView: true, schedulingEnabled: false, workflowsEnabled: true } });
-  });
+	beforeEach(() => {
+		projectDir = tmp.dir("wf-scope-project-");
+		const agentDir = tmp.dir("wf-scope-global-");
+		restoreEnv = saveEnv(["PI_CODING_AGENT_DIR"]);
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		prevEnabled = isScopeModelsEnabled();
+		writeFiles(projectDir, { ".pi/settings.json": JSON.stringify({ enabledModels: ["anthropic/allowed-model"] }) });
+		notify = vi.fn();
+		registerAgents(
+			new Map([
+				[
+					"pinned",
+					{
+						name: "pinned",
+						displayName: "Pinned",
+						description: "pinned",
+						extensions: false,
+						skills: false,
+						model: "anthropic/blocked-model",
+						systemPrompt: "pinned",
+						promptMode: "replace",
+					} as any,
+				],
+			]),
+		);
+	});
 
-  afterEach(async () => {
-    await flush();
-    hermetic.restore();
-    vi.restoreAllMocks();
-  });
+	afterEach(() => {
+		setScopeModelsEnabled(prevEnabled);
+		restoreEnv();
+		tmp.cleanup();
+		registerAgents(new Map());
+	});
 
-  const uiCtx = (overrides: Record<string, unknown> = {}) =>
-    ctx({
-      hasUI: true,
-      cwd: hermetic.dir,
-      ui: {
-        setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn(),
-        addAutocompleteProvider: vi.fn(), onTerminalInput: vi.fn(() => vi.fn()),
-      },
-      ...overrides,
-    });
+	it("enforces scopeModels policy across script overrides, pinned agents, inherited models, and toggle-off", async () => {
+		setScopeModelsEnabled(true);
+		const sRef = stubManager();
+		const hRef = createWorkflowHost({ pi: {} as any, ctx: scopedCtx(), manager: sRef.manager });
+		for (const model of ["anthropic/blocked-model", "anthropic/allowed-model"]) {
+			const res = await hRef.spawnAgent(request({ model }));
+			expect(res.ok).toBe(false);
+			expect(res.error).toMatch(/Model overrides are unavailable/);
+		}
+		expect(sRef.spawnAndWait).not.toHaveBeenCalled();
+		expect(notify).not.toHaveBeenCalled();
 
-  it("registers the flag at activation but does not read it there", () => {
-    const booted = makePi({ [WORKFLOW_FILE_FLAG]: "ignored-at-activation.js" });
-    subagentsExtension(booted.pi);
+		const sPin = stubManager();
+		const hPin = createWorkflowHost({ pi: {} as any, ctx: scopedCtx(), manager: sPin.manager });
+		for (let i = 0; i < 3; i++) expect((await hPin.spawnAgent(request({ agentId: `wf-agent-${i}`, agentType: "pinned" }))).ok).toBe(true);
+		expect(sPin.spawnAndWait).toHaveBeenCalledTimes(3);
+		expect(sPin.spawnAndWait.mock.calls[0][4].model).toBe(BLOCKED);
+		expect(notify).toHaveBeenCalledTimes(1);
+		expect(notify).toHaveBeenCalledWith(expect.stringContaining("out-of-scope model"), "warning");
 
-    expect(booted.registeredFlags.get(WORKFLOW_FILE_FLAG)).toMatchObject({ type: "string" });
-    // The host applies CLI values only AFTER every extension factory has run, so
-    // reading here would see the registered default and never the real value.
-    expect(booted.pi.getFlag).not.toHaveBeenCalled();
-  });
+		notify.mockClear();
+		const sInh = stubManager();
+		expect(
+			(await createWorkflowHost({ pi: {} as any, ctx: scopedCtx({ model: BLOCKED }), manager: sInh.manager }).spawnAgent(request())).ok,
+		).toBe(true);
+		expect(sInh.spawnAndWait.mock.calls[0][4].model).toBe(BLOCKED);
+		expect(notify).toHaveBeenCalledWith(expect.stringContaining("anthropic/blocked-model"), "warning");
 
-  it("reads the flag from session_start", async () => {
-    const path = join(hermetic.dir, "flow.js");
-    writeFileSync(path, fileScript);
-    const booted = makePi({ [WORKFLOW_FILE_FLAG]: path });
-    subagentsExtension(booted.pi);
+		notify.mockClear();
+		setScopeModelsEnabled(false);
+		const sOff = stubManager();
+		const hOff = createWorkflowHost({ pi: {} as any, ctx: scopedCtx(), manager: sOff.manager });
+		const named = await hOff.spawnAgent(request({ model: "anthropic/blocked-model" }));
+		expect(named.ok).toBe(false);
+		expect(named.error).toMatch(/Model overrides are unavailable/);
+		expect((await hOff.spawnAgent(request({ agentId: "wf-agent-1", agentType: "pinned" }))).ok).toBe(true);
+		expect(sOff.spawnAndWait).toHaveBeenCalledTimes(1);
+		expect(sOff.spawnAndWait.mock.calls[0][4].model).toBe(BLOCKED);
+		expect(notify).not.toHaveBeenCalled();
+	});
 
-    await booted.lifecycle.get("session_start")?.({}, uiCtx());
+	it("propagates existing worktree cwd and omits removed or absent worktree cwd", async () => {
+		const wt = tmp.dir("wf-worktree-");
+		expect(
+			(
+				await makeHost(stubManager(() => record({ worktree: { path: wt, branch: "b", baseSha: "sha", workPath: wt } })).manager).spawnAgent(
+					request({ isolation: "worktree" }),
+				)
+			).cwd,
+		).toBe(wt);
 
-    expect(booted.pi.getFlag).toHaveBeenCalledWith(WORKFLOW_FILE_FLAG);
-  });
+		const gone = join(wt, "already-removed");
+		expect(existsSync(gone)).toBe(false);
+		expect(
+			(
+				await makeHost(
+					stubManager(() => record({ worktree: { path: gone, branch: "b", baseSha: "sha", workPath: gone } })).manager,
+				).spawnAgent(request({ isolation: "worktree" }))
+			).cwd,
+		).toBeUndefined();
+		expect((await makeHost(stubManager().manager).spawnAgent(request())).cwd).toBeUndefined();
+	});
 
-  it("explains the `=` form when the flag arrives bare as boolean true", async () => {
-    const booted = makePi({ [WORKFLOW_FILE_FLAG]: true });
-    subagentsExtension(booted.pi);
-    const context = uiCtx();
+	it("handles abort, resume, pre-cleanup gate hook, gate execution, and live counters (#298)", async () => {
+		const stub = stubManager(() => record({ id: "manager-id-7" }));
+		const host = makeHost(stub.manager);
+		host.abortAgent("wf-agent-0");
+		expect(stub.abort).not.toHaveBeenCalled();
+		expect((await host.resumeAgent?.("wf-agent-9", "continue"))?.ok).toBe(false);
+		expect(stub.resume).not.toHaveBeenCalled();
 
-    await booted.lifecycle.get("session_start")?.({}, context);
+		await host.spawnAgent(request({ agentId: "wf-agent-3", isolation: "worktree" }));
+		expect(stub.spawnAndWait.mock.calls[0][4].onBeforeWorktreeCleanup).toBeUndefined();
+		host.abortAgent("wf-agent-3");
+		expect(stub.abort).toHaveBeenCalledWith("manager-id-7");
+		expect(await host.resumeAgent?.("wf-agent-3", "and now this")).toMatchObject({ ok: true, text: "resumed" });
+		expect(stub.resume).toHaveBeenCalledWith("manager-id-7", "and now this", undefined, {
+			onToolActivity: expect.any(Function),
+			onAssistantUsage: expect.any(Function),
+		});
 
-    const notices = context.ui.notify.mock.calls.map((c: any[]) => String(c[0]));
-    expect(notices.some((m: string) => m.includes(`--${WORKFLOW_FILE_FLAG}=<path>`))).toBe(true);
-    expect(booted.pi.appendEntry).not.toHaveBeenCalledWith(WORKFLOW_ENTRY_TYPE, expect.anything());
-  });
+		await host.spawnAgent(request({ isolation: "worktree", gate: "npm test" }));
+		expect(stub.spawnAndWait.mock.calls[1][4].onBeforeWorktreeCleanup).toBeInstanceOf(Function);
 
-  it("does nothing at all when the flag was not passed", async () => {
-    const booted = makePi();
-    subagentsExtension(booted.pi);
-    const context = uiCtx();
+		const exec1 = vi.fn(async (_c: string, _a?: string[], _o?: Record<string, unknown>) => execResult({ stdout: "3 passing" }));
+		const hGate = createWorkflowHost({ pi: { exec: exec1 } as any, ctx: ctx({ cwd: "/session" }), manager: stubManager().manager });
+		expect(await hGate.runGate?.("npm test", { agentId: "wf-agent-0", cwd: "/worktree" })).toEqual({ ok: true, output: "3 passing" });
+		expect(exec1.mock.calls[0][2]).toMatchObject({ cwd: "/worktree" });
+		await hGate.runGate?.("npm test", { agentId: "wf-agent-0" });
+		expect(exec1.mock.calls[1][2]).toMatchObject({ cwd: "/session" });
 
-    await booted.lifecycle.get("session_start")?.({}, context);
-    await flush();
+		const failGate = await createWorkflowHost({
+			pi: { exec: vi.fn(async () => execResult({ code: 1, stderr: "1 failing" })) } as any,
+			ctx: ctx(),
+			manager: stubManager().manager,
+		}).runGate?.("npm test", { agentId: "wf-agent-0" });
+		expect(failGate).toEqual({ ok: false, output: "1 failing" });
 
-    expect(context.ui.notify).not.toHaveBeenCalled();
-    expect(booted.pi.appendEntry).not.toHaveBeenCalledWith(WORKFLOW_ENTRY_TYPE, expect.anything());
-  });
+		const killedGate = await createWorkflowHost({
+			pi: { exec: vi.fn(async () => execResult({ killed: true, code: 0 })) } as any,
+			ctx: ctx(),
+			manager: stubManager().manager,
+		}).runGate?.("sleep 999", { agentId: "wf-agent-0" });
+		expect(killedGate?.ok).toBe(false);
+		expect(killedGate?.output).toMatch(/timed out/);
 
-  it("reports a script it cannot read without starting a run", async () => {
-    const booted = makePi({ [WORKFLOW_FILE_FLAG]: join(hermetic.dir, "absent.js") });
-    subagentsExtension(booted.pi);
-    const context = uiCtx();
+		const liveManager = (during: (child: AgentRecord, opts: any) => void) => {
+			const child = record({ id: "child-1" });
+			return {
+				spawnAndWait: vi.fn(async (_pi: any, _c: any, _t: string, _p: string, opts: any, onSpawned?: (id: string) => void) => {
+					onSpawned?.(child.id);
+					during(child, opts);
+					return { id: child.id, record: child };
+				}),
+				resume: vi.fn(async (_id: string, _p: string, _s: unknown, opts: any) => {
+					during(child, opts);
+					return child;
+				}),
+				getRecord: (id: string) => (id === child.id ? child : undefined),
+				abort: vi.fn(),
+			} as unknown as AgentManager;
+		};
 
-    await booted.lifecycle.get("session_start")?.({}, context);
-    await flush();
+		const s1: unknown[] = [];
+		const r1 = await makeHost(
+			liveManager((child, opts) => {
+				opts.onToolActivity({ type: "start", toolName: "read" });
+				child.toolUses = 1;
+				opts.onToolActivity({ type: "end", toolName: "read" });
+				child.lifetimeUsage = { input: 100, output: 20, cacheWrite: 0 };
+				opts.onAssistantUsage({ input: 100, output: 20, cacheWrite: 0 });
+			}),
+		).spawnAgent(request({ onProgress: (info) => s1.push(info) }));
+		expect(s1).toEqual([
+			{ tokens: 0, outputTokens: 0, toolCalls: 0 },
+			{ tokens: 0, outputTokens: 0, toolCalls: 1 },
+			{ tokens: 120, outputTokens: 20, toolCalls: 1 },
+		]);
+		expect(r1).toMatchObject({ tokens: 120, outputTokens: 20, toolCalls: 1 });
 
-    expect(context.ui.notify.mock.calls.some((c: any[]) => /Could not read/.test(String(c[0])))).toBe(true);
-    expect(booted.pi.appendEntry).not.toHaveBeenCalledWith(WORKFLOW_ENTRY_TYPE, expect.anything());
-  });
-
-  it("renders the finished run as a session entry and hands it to the model as next-turn context", async () => {
-    const path = join(hermetic.dir, "flow.js");
-    writeFileSync(path, `${fileScript}log("scanned");\nreturn "all clear";\n`);
-    const booted = makePi({ [WORKFLOW_FILE_FLAG]: path });
-    subagentsExtension(booted.pi);
-
-    await booted.lifecycle.get("session_start")?.({}, uiCtx());
-    await vi.waitFor(
-      () => expect(booted.pi.appendEntry).toHaveBeenCalledWith(WORKFLOW_ENTRY_TYPE, expect.anything()),
-      { timeout: 10_000 },
-    );
-
-    const [, data] = booted.pi.appendEntry.mock.calls.find((c: any[]) => c[0] === WORKFLOW_ENTRY_TYPE)!;
-    expect(data).toMatchObject({ name: "from-file", status: "completed" });
-    // The card is rebuilt from this log, so the entry has to carry it.
-    expect(data.progress).toContainEqual({ type: "workflow_log", message: "scanned" });
-
-    // nextTurn, not followUp: a flag-launched run puts its result in context
-    // without forcing a turn the user never asked for.
-    const sent = booted.pi.sendMessage.mock.calls.find((c: any[]) => c[0]?.customType === "workflow-result");
-    expect(sent, "the run's outcome must reach the model").toBeTruthy();
-    expect(sent![1]).toMatchObject({ deliverAs: "nextTurn" });
-    expect(String(sent![0].content)).toContain("<result>all clear</result>");
-  });
+		const s2: unknown[] = [];
+		let resuming = false;
+		const h2 = makeHost(
+			liveManager((child, opts) => {
+				if (!resuming) {
+					child.toolUses = 4;
+					child.lifetimeUsage = { input: 400, output: 40, cacheWrite: 0 };
+					return;
+				}
+				child.toolUses = 5;
+				child.lifetimeUsage = { input: 430, output: 45, cacheWrite: 0 };
+				opts.onAssistantUsage({ input: 30, output: 5, cacheWrite: 0 });
+			}),
+		);
+		await h2.spawnAgent(request({ agentId: "wf-agent-0" }));
+		resuming = true;
+		expect(await h2.resumeAgent?.("wf-agent-0", "more", undefined, (info) => s2.push(info))).toMatchObject({
+			tokens: 35,
+			outputTokens: 5,
+			toolCalls: 1,
+		});
+		expect(s2).toEqual([{ tokens: 35, outputTokens: 5, toolCalls: 1 }]);
+	});
 });
 
-/* ------------------------------------------------------------------------- *
- * The master switch
- * ------------------------------------------------------------------------- */
+describe("SubagentWorkflow tool, CLI flag, switch & collisions", () => {
+	let hermetic: Hermetic;
 
-describe("workflowsEnabled — the master switch", () => {
-  let hermetic: Hermetic;
+	afterEach(async () => {
+		await flush();
+		hermetic?.restore();
+		vi.restoreAllMocks();
+	});
 
-  afterEach(async () => {
-    await flush();
-    hermetic.restore();
-    vi.restoreAllMocks();
-  });
+	const boot = (
+		settings: Record<string, unknown> = { fleetView: true, schedulingEnabled: false, workflowsEnabled: true },
+		flags: Record<string, string | boolean> = {},
+	) => {
+		hermetic?.restore();
+		hermetic = hermeticDir({ settings });
+		const booted = makePi(flags);
+		subagentsExtension(booted.pi);
+		return booted;
+	};
+	const execTool = (booted: ReturnType<typeof makePi>, params: Record<string, unknown>, id = "tc-1") =>
+		booted.tools.get("SubagentWorkflow").execute(id, params, undefined, undefined, ctx({ cwd: hermetic.dir }));
+	const startedTaskId = (result: unknown) => /Task ID: (\S+)/.exec(textOf(result))![1];
+	const warnings = (context: any): string[] =>
+		context.ui.notify.mock.calls.filter((c: any[]) => c[1] === "warning").map((c: any[]) => String(c[0]));
+	const foreign = (name: string, source = "other-ext") => ({
+		name,
+		description: "some other extension's workflow tool",
+		sourceInfo: { source, path: `/x/${source}.ts` },
+	});
 
-  /** A context with the UI surface `session_start` touches on the way through. */
-  const switchCtx = () =>
-    ctx({
-      hasUI: true,
-      cwd: hermetic.dir,
-      ui: {
-        setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn(),
-        addAutocompleteProvider: vi.fn(), onTerminalInput: vi.fn(() => vi.fn()),
-      },
-    });
+	it("excludes SubagentWorkflow from subagents and resolves script/scriptPath/name/global/shadow", async () => {
+		expect(Object.values(SUBAGENT_TOOL_NAMES)).toContain("SubagentWorkflow");
+		expect(SUBAGENT_TOOL_NAMES.WORKFLOW).toBe("SubagentWorkflow");
 
-  /** Boot the extension against a project whose settings say `settings`. */
-  const boot = (settings: Record<string, unknown>, flags: Record<string, string | boolean> = {}) => {
-    hermetic = hermeticDir({ settings });
-    const booted = makePi(flags);
-    subagentsExtension(booted.pi);
-    return booted;
-  };
+		const booted = boot();
+		const inlineText = textOf(await execTool(booted, { script: inlineScript }));
+		expect(inlineText).toMatch(/Workflow "from-inline" started/);
+		const scriptLine = inlineText.split("\n").find((l: string) => l.startsWith("Script: "));
+		expect(scriptLine && existsSync(scriptLine.slice("Script: ".length))).toBe(true);
 
-  // Claude Code's Workflow tool carries no guideline choosing it over Agent;
-  // its description's explicit opt-in rule decides. A pi-only line ("Use Agent
-  // for ... a handful you can name up front") routed "use 10 agents to explore
-  // this folder" to SubagentWorkflow instead of 10 parallel Agent calls.
-  it("adds no guideline that picks SubagentWorkflow over Agent", () => {
-    const guidelines: string[] = boot({ workflowsEnabled: true }).tools.get("SubagentWorkflow").promptGuidelines;
+		writeFiles(hermetic.dir, { "wf.js": fileScript, "flows/wf.js": fileScript, ".pi/workflows/nightly.js": fileScript });
+		const absText = textOf(await execTool(booted, { script: inlineScript, scriptPath: join(hermetic.dir, "wf.js") }, "tc-2"));
+		expect(absText).toMatch(/Workflow "from-file" started/);
+		expect(absText).not.toMatch(/from-inline/);
+		expect(textOf(await execTool(booted, { scriptPath: join("flows", "wf.js") }, "tc-3"))).toMatch(/Workflow "from-file" started/);
 
-    expect(guidelines.filter((g) => /\bAgent\b|handful|number of agents/i.test(g))).toEqual([]);
-  });
+		const namedText = textOf(await execTool(booted, { name: "nightly" }, "tc-n1"));
+		expect(namedText).toMatch(/Workflow "from-file" started/);
+		expect(namedText).toContain(join(".pi", "workflows", "nightly.js"));
+		expect(textOf(await execTool(booted, { script: inlineScript, name: "nightly" }, "tc-n2"))).toMatch(/Workflow "from-inline" started/);
+		expect(
+			textOf(await execTool(booted, { script: inlineScript, title: "Nightly Audit", description: "does the thing" }, "tc-n5")),
+		).toMatch(/Workflow "from-inline" started/);
 
-  it("is off with no setting while direct agent tools remain available", () => {
-    const booted = boot({});
+		const globalDir = join(process.env.PI_CODING_AGENT_DIR!, "workflows");
+		mkdirSync(globalDir, { recursive: true });
+		writeFileSync(join(globalDir, "shared.js"), fileScript);
+		expect(textOf(await execTool(booted, { name: "shared" }, "tc-n6"))).toMatch(/Workflow "from-file" started/);
 
-    expect(booted.tools.has("SubagentWorkflow")).toBe(false);
-    expect(booted.tools.has("Agent")).toBe(true);
-    expect(booted.tools.has("get_subagent_result")).toBe(true);
-    expect(booted.tools.has("steer_subagent")).toBe(true);
-  });
+		writeFiles(hermetic.dir, { ".pi/workflows/shared.js": inlineScript });
+		expect(textOf(await execTool(booted, { name: "shared" }, "tc-n7"))).toMatch(/Workflow "from-inline" started/);
 
-  it("stays off when the setting says so explicitly", () => {
-    // Not registered at all: the model is never told the feature exists. The
-    // switch buys zero tool-spec tokens, which a refusing tool would not.
-    expect(boot({ workflowsEnabled: false }).tools.has("SubagentWorkflow")).toBe(false);
-  });
+		writeFiles(hermetic.dir, { ".pi/workflows/shared.js": "// not a workflow\n" });
+		const badShadow = textOf(await execTool(booted, { name: "shared" }, "tc-s3"));
+		expect(badShadow).toMatch(/is not a workflow script/);
+		expect(badShadow).not.toMatch(/started/);
+	});
 
-  it("registers the tool once the setting turns it on", () => {
-    expect(boot({ workflowsEnabled: true }).tools.has("SubagentWorkflow")).toBe(true);
-  });
+	it.each([
+		["missing scriptPath", (d: string) => ({ script: inlineScript, scriptPath: join(d, "nope.js") }), [/Could not read workflow script/]],
+		["none given", () => ({}), [/Provide `script`.*`scriptPath`.*or `name`/s]],
+		["unknown name lists valid only", () => ({ name: "nightlyy" }), [/No saved workflow named "nightlyy"/, /Available: nightly\./]],
+		["non-workflow file refused", () => ({ name: "utils" }), [/is not a workflow script/, /Nothing was run/]],
+		["path traversal refused", () => ({ name: "../escaped" }), [/is not a usable workflow name/]],
+		[
+			"unknown resumeFromRunId",
+			() => ({ script: inlineScript, resumeFromRunId: "wf_deadbeef1234" }),
+			[/No workflow run "wf_deadbeef1234" in this session/],
+		],
+		["missing meta block", () => ({ script: "const x = 1;\n" }), [/must begin with .export const meta/]],
+	])("rejects invalid invocation: %s", async (name, paramsFn, matches) => {
+		const booted = boot();
+		writeFiles(hermetic.dir, {
+			".pi/workflows/nightly.js": fileScript,
+			".pi/workflows/utils.js": "module.exports = { helper: 1 };\n",
+			"escaped.js": fileScript,
+		});
+		const text = textOf(await execTool(booted, paramsFn(hermetic.dir)));
+		for (const m of matches) expect(text).toMatch(m);
+		expect(text).not.toMatch(/started/);
+		if (name === "unknown name lists valid only") expect(text).not.toMatch(/utils/);
+	});
 
-  it.each([{}, { workflowsEnabled: false }])("refuses the startup flag while off (%j)", async settings => {
-    // A startup flag cannot bypass the disabled default or explicit setting.
-    const booted = boot(settings);
-    const path = join(hermetic.dir, "flow.js");
-    writeFileSync(path, fileScript);
-    booted.pi.getFlag.mockReturnValue(path);
-    const context = switchCtx();
+	it("handles resumeFromRunId states, background notifications, errors, and session_shutdown kill", async () => {
+		const booted = boot();
+		const awaitNotification = async (taskId: string) => {
+			await vi.waitFor(
+				() => expect(booted.pi.sendMessage.mock.calls.some((c: any[]) => String(c[0]?.content).includes(taskId))).toBe(true),
+				{
+					timeout: 10_000,
+				},
+			);
+			return booted.pi.sendMessage.mock.calls.find((c: any[]) => String(c[0]?.content).includes(taskId))!;
+		};
 
-    await booted.lifecycle.get("session_start")?.({}, context);
+		const started = await execTool(booted, { script: inlineScript }, "tc-r0");
+		const runId = (started.details as { taskId: string }).taskId;
+		expect(textOf(await execTool(booted, { script: inlineScript, resumeFromRunId: runId }, "tc-r1"))).toMatch(/is still running/);
 
-    const notices = context.ui.notify.mock.calls.map((c: any[]) => String(c[0]));
-    expect(notices.some((m: string) => /workflows are off/i.test(m))).toBe(true);
-    expect(booted.pi.appendEntry).not.toHaveBeenCalledWith(WORKFLOW_ENTRY_TYPE, expect.anything());
-  });
+		let resumed: any;
+		for (let i = 0; i < 100; i++) {
+			await flush();
+			resumed = await execTool(booted, { script: inlineScript, resumeFromRunId: runId }, `tc-r2-${i}`);
+			if (!/is still running/.test(textOf(resumed))) break;
+			await sleep(20);
+		}
+		expect(textOf(resumed)).toMatch(new RegExp(`Nothing to replay from ${runId}`));
+		expect(textOf(resumed)).toMatch(/started in the background/);
 
-});
+		const okSent = await awaitNotification(
+			startedTaskId(await execTool(booted, { script: `${inlineScript}log("scanned 3 files");\nreturn "done here";\n` }, "tc-run")),
+		);
+		expect(okSent[0].customType).toBe("subagent-notification");
+		expect(okSent[1]).toMatchObject({ deliverAs: "steer", triggerTurn: true });
+		expect(String(okSent[0].content)).toContain("<result>done here</result>");
 
-/* ------------------------------------------------------------------------- *
- * Name collisions with other extensions
- * ------------------------------------------------------------------------- */
+		const throwSent = await awaitNotification(
+			startedTaskId(await execTool(booted, { script: `${inlineScript}throw new Error("script blew up");\n` }, "tc-throw")),
+		);
+		expect(String(throwSent[0].content)).toContain("<status>Error:");
+		expect(throwSent[0].details).toMatchObject({ status: "error" });
+		expect(String(throwSent[0].details.resultPreview)).toContain("script blew up");
 
-describe("collisions with another extension", () => {
-  let hermetic: Hermetic;
+		const badSent = await awaitNotification(
+			startedTaskId(await execTool(booted, { script: `${inlineScript}const x = "\u0007";\n` }, "tc-bad")),
+		);
+		expect(String(badSent[0].content)).toContain("control characters");
+		expect(badSent[0].details).toMatchObject({ status: "error" });
 
-  afterEach(async () => {
-    await flush();
-    hermetic.restore();
-    vi.restoreAllMocks();
-  });
+		const complete = vi.spyOn(workflowTasks, "completeWorkflowTask");
+		const hangId = startedTaskId(await execTool(booted, { script: `${inlineScript}await new Promise(() => {});\n` }, "tc-shutdown"));
+		await booted.lifecycle.get("session_shutdown")?.({}, ctx({ cwd: hermetic.dir }));
+		await vi.waitFor(() =>
+			expect(complete).toHaveBeenCalledWith(
+				expect.objectContaining({ id: hangId, status: "killed" }),
+				expect.objectContaining({ status: "killed" }),
+			),
+		);
+		expect(booted.pi.sendMessage.mock.calls.some((c: any[]) => String(c[0]?.content).includes(hangId))).toBe(false);
+	});
 
-  const boot = (settings: Record<string, unknown> = { workflowsEnabled: true }) => {
-    hermetic = hermeticDir({ settings });
-    const booted = makePi();
-    subagentsExtension(booted.pi);
-    return booted;
-  };
+	it("handles --subagents-workflow-file flag lifecycle, errors, and nextTurn output", async () => {
+		const bAct = boot(undefined, { [WORKFLOW_FILE_FLAG]: "ignored-at-activation.js" });
+		expect(bAct.registeredFlags.get(WORKFLOW_FILE_FLAG)).toMatchObject({ type: "string" });
+		expect(bAct.pi.getFlag).not.toHaveBeenCalled();
 
-  const uiContext = () =>
-    ctx({
-      hasUI: true,
-      cwd: hermetic.dir,
-      ui: {
-        setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn(),
-        addAutocompleteProvider: vi.fn(), onTerminalInput: vi.fn(() => vi.fn()),
-      },
-    });
+		for (const [flags, expectMatch] of [
+			[{ [WORKFLOW_FILE_FLAG]: true }, new RegExp(`--${WORKFLOW_FILE_FLAG}=<path>`)],
+			[{}, null],
+			[{ [WORKFLOW_FILE_FLAG]: "absent.js" }, /Could not read/],
+		] as const) {
+			const b = boot(undefined, flags as Record<string, string | boolean>);
+			const c = uiCtx(hermetic.dir);
+			await b.lifecycle.get("session_start")?.({}, c);
+			await flush();
+			if (expectMatch) expect(c.ui.notify.mock.calls.some((call: any[]) => expectMatch.test(String(call[0])))).toBe(true);
+			else expect(c.ui.notify).not.toHaveBeenCalled();
+			expect(b.pi.appendEntry).not.toHaveBeenCalledWith(WORKFLOW_ENTRY_TYPE, expect.anything());
+		}
 
-  const warnings = (context: any): string[] =>
-    context.ui.notify.mock.calls.filter((c: any[]) => c[1] === "warning").map((c: any[]) => String(c[0]));
+		const bRun = boot(undefined, { [WORKFLOW_FILE_FLAG]: "flow.js" });
+		writeFileSync(join(hermetic.dir, "flow.js"), `${fileScript}log("scanned");\nreturn "all clear";\n`);
+		await bRun.lifecycle.get("session_start")?.({}, uiCtx(hermetic.dir));
+		expect(bRun.pi.getFlag).toHaveBeenCalledWith(WORKFLOW_FILE_FLAG);
+		await vi.waitFor(() => expect(bRun.pi.appendEntry).toHaveBeenCalledWith(WORKFLOW_ENTRY_TYPE, expect.anything()), { timeout: 10_000 });
+		const [, data] = bRun.pi.appendEntry.mock.calls.find((c: any[]) => c[0] === WORKFLOW_ENTRY_TYPE)!;
+		expect(data).toMatchObject({ name: "from-file", status: "completed" });
+		expect(data.progress).toContainEqual({ type: "workflow_log", message: "scanned" });
+		const sent = bRun.pi.sendMessage.mock.calls.find((c: any[]) => c[0]?.customType === "workflow-result");
+		expect(sent?.[1]).toMatchObject({ deliverAs: "nextTurn" });
+		expect(String(sent?.[0].content)).toContain("<result>all clear</result>");
+	});
 
-  it("warns when another extension already owns the tool name", async () => {
-    // Pi keeps the FIRST registration per tool name, across extensions. Ours
-    // never reaches the registry, and nothing in pi says so.
-    const booted = boot();
-    booted.pi.getAllTools.mockReturnValue([
-      {
-        name: "SubagentWorkflow",
-        description: "some other extension's workflow tool",
-        sourceInfo: { source: "other-ext", path: "/x/other.ts" },
-      },
-    ]);
-    const context = uiContext();
+	it("governs workflowsEnabled switch, collisions, and settings persistence", async () => {
+		const def = boot({});
+		expect([
+			def.tools.has("SubagentWorkflow"),
+			def.tools.has("Agent"),
+			def.tools.has("get_subagent_result"),
+			def.tools.has("steer_subagent"),
+		]).toEqual([false, true, true, true]);
+		expect(boot({ workflowsEnabled: false }).tools.has("SubagentWorkflow")).toBe(false);
+		const on = boot({ workflowsEnabled: true });
+		expect(on.tools.has("SubagentWorkflow")).toBe(true);
+		expect(
+			(on.tools.get("SubagentWorkflow").promptGuidelines as string[]).filter((g) => /\bAgent\b|handful|number of agents/i.test(g)),
+		).toEqual([]);
 
-    await booted.lifecycle.get("session_start")?.({}, context);
+		for (const settings of [{}, { workflowsEnabled: false }]) {
+			const b = boot(settings);
+			const path = join(hermetic.dir, "flow.js");
+			writeFileSync(path, fileScript);
+			b.pi.getFlag.mockReturnValue(path);
+			const c = uiCtx(hermetic.dir);
+			await b.lifecycle.get("session_start")?.({}, c);
+			expect(c.ui.notify.mock.calls.some((call: any[]) => /workflows are off/i.test(String(call[0])))).toBe(true);
+			expect(b.pi.appendEntry).not.toHaveBeenCalledWith(WORKFLOW_ENTRY_TYPE, expect.anything());
+		}
 
-    expect(warnings(context).some(m => /already registers a "SubagentWorkflow" tool/.test(m))).toBe(true);
-    expect(warnings(context).some(m => /other-ext/.test(m))).toBe(true);
-  });
+		const startWith = async (settings: Record<string, unknown>, tools: unknown[] | (() => never)) => {
+			const b = boot(settings);
+			if (typeof tools === "function") b.pi.getAllTools.mockImplementation(tools);
+			else b.pi.getAllTools.mockReturnValue(tools);
+			const c = uiCtx(hermetic.dir);
+			await b.lifecycle.get("session_start")?.({}, c);
+			return { b, c };
+		};
 
-  it("stays quiet when the registered tool is our own", async () => {
-    const booted = boot();
-    const ours = booted.tools.get("SubagentWorkflow");
-    booted.pi.getAllTools.mockReturnValue([
-      { name: "SubagentWorkflow", description: ours.description, sourceInfo: { source: "pi-subagents" } },
-    ]);
-    const context = uiContext();
+		const col = await startWith({ workflowsEnabled: true }, [foreign("SubagentWorkflow")]);
+		expect(warnings(col.c).some((m) => /already registers a "SubagentWorkflow" tool/.test(m))).toBe(true);
+		expect(warnings(col.c).some((m) => /other-ext/.test(m))).toBe(true);
 
-    await booted.lifecycle.get("session_start")?.({}, context);
+		const ownBoot = boot({ workflowsEnabled: true });
+		ownBoot.pi.getAllTools.mockReturnValue([
+			{ name: "SubagentWorkflow", description: ownBoot.tools.get("SubagentWorkflow").description, sourceInfo: { source: "pi-subagents" } },
+		]);
+		const ownCtx = uiCtx(hermetic.dir);
+		await ownBoot.lifecycle.get("session_start")?.({}, ownCtx);
+		expect(warnings(ownCtx).filter((m) => /SubagentWorkflow/.test(m))).toEqual([]);
 
-    expect(warnings(context).filter(m => /SubagentWorkflow/.test(m))).toEqual([]);
-  });
+		expect(
+			warnings((await startWith({ workflowsEnabled: false }, [foreign("SubagentWorkflow")])).c).filter((m) => /SubagentWorkflow/.test(m)),
+		).toEqual([]);
+		expect(
+			warnings(
+				(
+					await startWith({ workflowsEnabled: true }, () => {
+						throw new Error("Extension runtime not initialized.");
+					})
+				).c,
+			),
+		).toEqual([]);
 
-  it("does not check the tool name while workflows are off", async () => {
-    // Nothing of ours is registered, so another extension owning the name is
-    // simply not our business to complain about.
-    const booted = boot({ workflowsEnabled: false });
-    booted.pi.getAllTools.mockReturnValue([
-      { name: "SubagentWorkflow", description: "someone else's", sourceInfo: { source: "other-ext" } },
-    ]);
-    const context = uiContext();
+		for (const name of ["Workflow", "workflow", "SubagentWorkflow"]) {
+			const { b, c } = await startWith({}, [foreign(name)]);
+			expect(b.tools.has("SubagentWorkflow")).toBe(false);
+			expect(b.pi.setActiveTools).not.toHaveBeenCalled();
+			expect(b.pi.getActiveTools()).toContain("Agent");
+			expect(warnings(c)).toEqual([]);
+		}
 
-    await booted.lifecycle.get("session_start")?.({}, context);
+		for (const foreignList of [
+			[foreign("Workflow")],
+			[foreign("list_workflows"), foreign("github_workflow_run"), foreign("WorkflowTemplate")],
+		]) {
+			const { b, c } = await startWith({ workflowsEnabled: true }, foreignList);
+			expect(b.pi.setActiveTools).not.toHaveBeenCalled();
+			expect(b.pi.getActiveTools()).toContain("SubagentWorkflow");
+			expect(warnings(c)).toEqual([]);
+		}
 
-    expect(warnings(context).filter(m => /SubagentWorkflow/.test(m))).toEqual([]);
-  });
+		const saveUnrelated = async (b: ReturnType<typeof boot>) => {
+			initTheme(undefined, false);
+			let taken = false;
+			await b.commands.get("agents").handler(
+				"",
+				ctx({
+					cwd: hermetic.dir,
+					ui: {
+						notify: vi.fn(),
+						select: vi.fn(async (title: string, options: string[]) =>
+							title === "Agents" && !taken ? ((taken = true), options.find((o) => o === "Settings")) : undefined,
+						),
+						custom: vi.fn(async (factory: any) => {
+							const built = factory(
+								{ requestRender: () => {} },
+								{ fg: (_c: string, text: string) => text },
+								{ matches: (data: string, id: string) => id === "tui.select.down" && data === "\x1b[B", getKeys: () => [] },
+								() => {},
+							);
+							built.handleInput("\x1b[B");
+							built.handleInput(" ");
+						}),
+						input: vi.fn(async () => undefined),
+					},
+				}),
+			);
+			return JSON.parse(readFileSync(join(hermetic.dir, ".pi", "subagents.json"), "utf-8"));
+		};
 
-  it("survives a host where the listing methods are unavailable", async () => {
-    // print mode and RPC mode do not bind them; a diagnostic must not be the
-    // thing that takes the session down.
-    const booted = boot();
-    booted.pi.getAllTools.mockImplementation(() => {
-      throw new Error("Extension runtime not initialized.");
-    });
-    const context = uiContext();
-
-    await expect(booted.lifecycle.get("session_start")?.({}, context)).resolves.not.toThrow();
-    expect(warnings(context)).toEqual([]);
-  });
-
-  /** Boot without an explicit opt-in; workflows remain disabled. */
-  const bootDefault = () => boot({});
-
-  const foreign = (name: string, source = "other-ext") => ({
-    name,
-    description: "some other extension's workflow tool",
-    sourceInfo: { source, path: `/x/${source}.ts` },
-  });
-
-  it.each(["Workflow", "workflow", "SubagentWorkflow"])(
-    "leaves another extension's %s tool alone while disabled by default", async name => {
-      const booted = bootDefault();
-      expect(booted.tools.has("SubagentWorkflow")).toBe(false);
-      booted.pi.getAllTools.mockReturnValue([foreign(name)]);
-      const context = uiContext();
-
-      await booted.lifecycle.get("session_start")?.({}, context);
-
-      expect(booted.pi.setActiveTools).not.toHaveBeenCalled();
-      expect(booted.pi.getActiveTools()).toContain("Agent");
-      expect(warnings(context)).toEqual([]);
-    },
-  );
-
-  it("keeps ours when the setting pins workflows on", async () => {
-    // A default yields to what else is loaded. A choice does not.
-    const booted = boot({ workflowsEnabled: true });
-    booted.pi.getAllTools.mockReturnValue([foreign("Workflow")]);
-    const context = uiContext();
-
-    await booted.lifecycle.get("session_start")?.({}, context);
-
-    expect(booted.pi.setActiveTools).not.toHaveBeenCalled();
-    expect(booted.pi.getActiveTools()).toContain("SubagentWorkflow");
-    expect(warnings(context).filter(m => /disabled for this session/.test(m))).toEqual([]);
-  });
-
-  /**
-   * Drive `/agents → Settings` far enough to write the settings file.
-   *
-   * Any change writes the WHOLE snapshot, so which row is toggled does not
-   * matter — row 0 is `Max background concurrency`, whose single-value list re-applies the
-   * value it already had. What matters is that the file gets written at all.
-   */
-  async function changeAnUnrelatedSetting(booted: ReturnType<typeof boot>) {
-    // The settings list asks for a real theme, which only the TUI normally sets up.
-    initTheme(undefined, false);
-    let built: any;
-    // Take the Settings entry exactly once: the agents menu re-opens after a
-    // submenu closes, so answering it every time never terminates.
-    let taken = false;
-    const context = ctx({
-      cwd: hermetic.dir,
-      ui: {
-        notify: vi.fn(),
-        select: vi.fn(async (title: string, options: string[]) => {
-          if (title !== "Agents" || taken) return undefined;
-          taken = true;
-          return options.find(o => o === "Settings");
-        }),
-        custom: vi.fn(async (factory: any) => {
-          // pi always hands the page a theme and a keybindings manager.
-          const theme = { fg: (_color: string, text: string) => text };
-          const kb = { matches: (data: string, id: string) => id === "tui.select.down" && data === "\x1b[B", getKeys: () => [] };
-          built = factory({ requestRender: () => {} }, theme, kb, () => {});
-          // Down from the filter onto row 0, then Space re-applies its value.
-          built.handleInput("\x1b[B");
-          built.handleInput(" ");
-          return undefined;
-        }),
-        input: vi.fn(async () => undefined),
-      },
-    });
-    await booted.commands.get("agents").handler("", context);
-    return context;
-  }
-
-  const savedSettings = () =>
-    JSON.parse(readFileSync(join(hermetic.dir, ".pi", "subagents.json"), "utf-8"));
-
-  it("does not persist the disabled default as an explicit setting", async () => {
-    const booted = bootDefault();
-    booted.pi.getAllTools.mockReturnValue([foreign("Workflow")]);
-    await booted.lifecycle.get("session_start")?.({}, uiContext());
-
-    await changeAnUnrelatedSetting(booted);
-
-    expect(savedSettings()).not.toHaveProperty("workflowsEnabled");
-  });
-
-  it("still persists the setting when the user pinned it", async () => {
-    const booted = boot({ workflowsEnabled: false });
-
-    await changeAnUnrelatedSetting(booted);
-
-    expect(savedSettings().workflowsEnabled).toBe(false);
-  });
-
-  it("ignores tool names that merely contain the word", async () => {
-    // A substring test would turn any CI integration into a silent shutdown of
-    // this feature — the kind of bug nobody can see from the outside.
-    const booted = boot({ workflowsEnabled: true });
-    booted.pi.getAllTools.mockReturnValue([
-      foreign("list_workflows"),
-      foreign("github_workflow_run"),
-      foreign("WorkflowTemplate"),
-    ]);
-    const context = uiContext();
-
-    await booted.lifecycle.get("session_start")?.({}, context);
-
-    expect(booted.pi.setActiveTools).not.toHaveBeenCalled();
-    expect(booted.pi.getActiveTools()).toContain("SubagentWorkflow");
-    expect(warnings(context)).toEqual([]);
-  });
+		const { b: bDef } = await startWith({}, [foreign("Workflow")]);
+		expect(await saveUnrelated(bDef)).not.toHaveProperty("workflowsEnabled");
+		expect((await saveUnrelated(boot({ workflowsEnabled: false }))).workflowsEnabled).toBe(false);
+	});
 });

@@ -105,27 +105,33 @@ export function isMainModelEnabled(
 	return mainModels.some((pattern) => matchesModelPattern(pattern, model));
 }
 
+function splitProviderSpec(spec: string): [string, string] | undefined {
+	const slash = spec.indexOf("/");
+	if (slash <= 0) return undefined;
+	const provider = spec.slice(0, slash).trim();
+	const id = spec.slice(slash + 1).trim();
+	return provider && id ? [provider, id] : undefined;
+}
+
 export function resolveSpokesmanModel(spec: string, ctx: ExtensionContext): Model<Api> | undefined {
 	const trimmed = spec.trim();
 	if (!trimmed) return undefined;
 	const registry = ctx.modelRegistry;
-	const scoped = (ctx.scopedModels ?? []).map((entry) => entry.model);
-	const available = typeof registry?.getAvailable === "function" ? registry.getAvailable() : [];
-	const all = typeof registry?.getAll === "function" ? registry.getAll() : [];
-	const candidates = [...scoped, ...available, ...all];
+	const candidates = [
+		...(ctx.scopedModels ?? []).map((entry) => entry.model),
+		...(typeof registry?.getAvailable === "function" ? registry.getAvailable() : []),
+		...(typeof registry?.getAll === "function" ? registry.getAll() : []),
+	];
 
-	const slash = trimmed.indexOf("/");
-	if (slash > 0) {
-		const provider = trimmed.slice(0, slash).trim();
-		const id = trimmed.slice(slash + 1).trim();
-		if (provider && id) {
-			const exact = typeof registry?.find === "function" ? registry.find(provider, id) : undefined;
-			if (exact) return exact;
-			const found = candidates.find(
-				(m) => m.provider.toLowerCase() === provider.toLowerCase() && m.id.toLowerCase() === id.toLowerCase(),
-			);
-			if (found) return found;
-		}
+	const split = splitProviderSpec(trimmed);
+	if (split) {
+		const [provider, id] = split;
+		const exact = typeof registry?.find === "function" ? registry.find(provider, id) : undefined;
+		if (exact) return exact;
+		const found = candidates.find(
+			(m) => m.provider.toLowerCase() === provider.toLowerCase() && m.id.toLowerCase() === id.toLowerCase(),
+		);
+		if (found) return found;
 	}
 	const lower = trimmed.toLowerCase();
 	return (
@@ -150,12 +156,8 @@ export function isSameAsMainModel(
 	}
 	const trimmed = activeSpec.trim().toLowerCase();
 	const targetId = main.id.toLowerCase();
-	const slash = trimmed.indexOf("/");
-	if (slash > 0) {
-		const provider = trimmed.slice(0, slash).trim();
-		const id = trimmed.slice(slash + 1).trim();
-		if (provider && id === targetId && (!main.provider || provider === main.provider.toLowerCase())) return true;
-	}
+	const split = splitProviderSpec(trimmed);
+	if (split && split[1] === targetId && (!main.provider || split[0] === main.provider.toLowerCase())) return true;
 	return trimmed === targetId;
 }
 
@@ -373,22 +375,19 @@ async function callModel(
 		messages: [{ role: "user", content: prompt.userPrompt, timestamp: Date.now() }],
 	};
 	const registry = ctx.modelRegistry;
+	const finalize = (finalMsg: AssistantMessage, fallback = "") => {
+		if (finalMsg.stopReason === "error" || finalMsg.stopReason === "aborted") return undefined;
+		const text = extractText(finalMsg.content).trim() || fallback.trim();
+		return text ? { text, usage: finalMsg.usage, provider: finalMsg.provider } : undefined;
+	};
 	if (typeof registry?.streamSimple === "function") {
 		const stream = registry.streamSimple(model, context, { signal: ctx.signal });
 		let streamed = "";
-		for await (const event of stream) {
-			if (event.type === "text_delta") streamed += event.delta;
-		}
-		const finalMsg = await stream.result();
-		if (finalMsg.stopReason === "error" || finalMsg.stopReason === "aborted") return undefined;
-		const text = extractText(finalMsg.content).trim() || streamed.trim();
-		return text ? { text, usage: finalMsg.usage, provider: finalMsg.provider } : undefined;
+		for await (const event of stream) if (event.type === "text_delta") streamed += event.delta;
+		return finalize(await stream.result(), streamed);
 	}
 	if (typeof registry?.complete === "function") {
-		const finalMsg = await registry.complete(model, context, { signal: ctx.signal });
-		if (finalMsg.stopReason === "error" || finalMsg.stopReason === "aborted") return undefined;
-		const text = extractText(finalMsg.content).trim();
-		return text ? { text, usage: finalMsg.usage, provider: finalMsg.provider } : undefined;
+		return finalize(await registry.complete(model, context, { signal: ctx.signal }));
 	}
 	return undefined;
 }
@@ -396,6 +395,18 @@ async function callModel(
 export default function spokesmanExtension(pi: ExtensionAPI): void {
 	const warnedModels = new Set<string>();
 	let pendingRewrite: Omit<SpokesmanRewriteData, "targetEntryId"> | undefined;
+
+	const warnOnce = (ctx: ExtensionContext, key: string, message: string, manual?: boolean) => {
+		if (manual || !warnedModels.has(key)) {
+			warnedModels.add(key);
+			ctx.ui.notify(`${message}${manual ? "" : " Skipping rewrite."}`, "warning");
+		}
+	};
+
+	const activeSpecOf = (ctx: ExtensionContext, configured: SpokesmanConfig): string | undefined => {
+		const override = readSessionOverride(ctx);
+		return override === null ? undefined : (override ?? configured.default);
+	};
 
 	async function performRewrite(options: {
 		ctx: ExtensionContext;
@@ -409,18 +420,11 @@ export default function spokesmanExtension(pi: ExtensionAPI): void {
 		const { ctx, activeSpec, originalText, originalModelId, originalProvider, targetEntryId, manual } = options;
 		const model = resolveSpokesmanModel(activeSpec, ctx);
 		if (!model) {
-			if (manual || !warnedModels.has(activeSpec)) {
-				warnedModels.add(activeSpec);
-				ctx.ui.notify(`Spokesman model "${activeSpec}" was not found.${manual ? "" : " Skipping rewrite."}`, "warning");
-			}
+			warnOnce(ctx, activeSpec, `Spokesman model "${activeSpec}" was not found.`, manual);
 			return undefined;
 		}
 		if (typeof ctx.modelRegistry?.hasConfiguredAuth === "function" && !ctx.modelRegistry.hasConfiguredAuth(model)) {
-			const key = `auth:${model.provider}/${model.id}`;
-			if (manual || !warnedModels.has(key)) {
-				warnedModels.add(key);
-				ctx.ui.notify(`No credentials configured for spokesman model "${model.provider}/${model.id}".${manual ? "" : " Skipping rewrite."}`, "warning");
-			}
+			warnOnce(ctx, `auth:${model.provider}/${model.id}`, `No credentials configured for spokesman model "${model.provider}/${model.id}".`, manual);
 			return undefined;
 		}
 		if (isSameAsMainModel(activeSpec, ctx, { id: originalModelId, provider: originalProvider })) {
@@ -462,9 +466,7 @@ export default function spokesmanExtension(pi: ExtensionAPI): void {
 				},
 			};
 		} catch (error) {
-			if (manual) {
-				ctx.ui.notify(`Spokesman rewrite failed: ${error instanceof Error ? error.message : String(error)}`, "error");
-			}
+			if (manual) ctx.ui.notify(`Spokesman rewrite failed: ${error instanceof Error ? error.message : String(error)}`, "error");
 			return undefined;
 		}
 	}
@@ -472,9 +474,7 @@ export default function spokesmanExtension(pi: ExtensionAPI): void {
 	pi.on("message_end", async (event, ctx) => {
 		if (!isEligible(ctx) || event.message.role !== "assistant") return undefined;
 		const msg = event.message;
-		if (msg.stopReason !== "stop" || !Array.isArray(msg.content) || msg.content.some((p) => p.type === "toolCall")) {
-			return undefined;
-		}
+		if (msg.stopReason !== "stop" || !Array.isArray(msg.content) || msg.content.some((p) => p.type === "toolCall")) return undefined;
 		const rawText = extractText(msg.content).trim();
 		if (!rawText || hasMarker(rawText)) return undefined;
 
@@ -486,9 +486,7 @@ export default function spokesmanExtension(pi: ExtensionAPI): void {
 
 		const originalModelId = msg.model || ctx.model?.id || "assistant";
 		const originalProvider = msg.provider || ctx.model?.provider;
-		if (!isMainModelEnabled(configured.mainModels, { id: msg.model || ctx.model?.id, provider: originalProvider })) {
-			return undefined;
-		}
+		if (!isMainModelEnabled(configured.mainModels, { id: msg.model || ctx.model?.id, provider: originalProvider })) return undefined;
 
 		const rewrite = await performRewrite({ ctx, activeSpec, originalText: rawText, originalModelId, originalProvider });
 		if (!rewrite) return undefined;
@@ -589,8 +587,7 @@ export default function spokesmanExtension(pi: ExtensionAPI): void {
 			};
 
 			if (!raw || raw.toLowerCase() === "status") {
-				const override = readSessionOverride(ctx);
-				const active = override === null ? undefined : (override ?? configured.default);
+				const active = activeSpecOf(ctx, configured);
 				const rewrites = new Set(
 					ctx.sessionManager.getBranch()
 						.filter((e): e is CustomEntry<SpokesmanRewriteData> => e.type === "custom" && e.customType === SPOKESMAN_REWRITE_ENTRY)
@@ -655,8 +652,7 @@ export default function spokesmanExtension(pi: ExtensionAPI): void {
 
 			const rewriteMatch = /^(?:rewrite|now)(?:\s+([\s\S]+))?$/i.exec(raw);
 			if (rewriteMatch) {
-				const override = readSessionOverride(ctx);
-				const activeSpec = rewriteMatch[1]?.trim() || (override === null ? undefined : (override ?? configured.default));
+				const activeSpec = rewriteMatch[1]?.trim() || activeSpecOf(ctx, configured);
 				if (!activeSpec) {
 					ctx.ui.notify("No spokesman model is active. Configure one with /spokesman <model> first.", "warning");
 					return;

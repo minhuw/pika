@@ -18,90 +18,52 @@ export interface FffConfig {
 	followSymlinks?: boolean;
 }
 
-const CONFIG_KEYS = new Set<keyof FffConfig>([
-	"$schema",
-	"mode",
-	"frecencyDbPath",
-	"historyDbPath",
-	"enableFsRootScanning",
-	"enableHomeDirScanning",
-	"warnOnHomeDirScan",
-	"followSymlinks",
-]);
+const STRING_KEYS = ["$schema", "frecencyDbPath", "historyDbPath"] as const;
+const BOOLEAN_KEYS = ["enableFsRootScanning", "enableHomeDirScanning", "warnOnHomeDirScan", "followSymlinks"] as const;
+const CONFIG_KEYS = new Set<string>(["mode", ...STRING_KEYS, ...BOOLEAN_KEYS]);
 
 export function loadConfig(agentDir = piDataDir()): FffConfig {
 	const configPath = join(agentDir, CONFIG_FILE_NAME);
-	let contents: string;
+	const invalid = (reason: string) => new Error(`Invalid pi-fff config at ${configPath}: ${reason}`);
+	const errMsg = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+	let contents: string;
 	try {
 		contents = readFileSync(configPath, "utf8");
 	} catch (error: unknown) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-		throw new Error(`Could not read pi-fff config at ${configPath}: ${errorMessage(error)}`);
+		throw new Error(`Could not read pi-fff config at ${configPath}: ${errMsg(error)}`);
 	}
 
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(contents);
 	} catch (error: unknown) {
-		throw invalidConfig(configPath, `not valid JSON (${errorMessage(error)})`);
+		throw invalid(`not valid JSON (${errMsg(error)})`);
 	}
 
-	if (!isRecord(parsed)) {
-		throw invalidConfig(configPath, "expected a JSON object");
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		throw invalid("expected a JSON object");
 	}
+	const record = parsed as Record<string, unknown>;
 
-	for (const key of Object.keys(parsed)) {
-		if (!CONFIG_KEYS.has(key as keyof FffConfig)) {
-			throw invalidConfig(configPath, `unknown option "${key}"`);
+	for (const key of Object.keys(record)) {
+		if (!CONFIG_KEYS.has(key)) throw invalid(`unknown option "${key}"`);
+	}
+	if (record.mode !== undefined && !VALID_MODES.includes(record.mode as FffMode)) {
+		throw invalid(`"mode" must be one of ${VALID_MODES.join(", ")}`);
+	}
+	for (const key of STRING_KEYS) {
+		const value = record[key];
+		if (value !== undefined && (typeof value !== "string" || value.length === 0)) {
+			throw invalid(`"${key}" must be a non-empty string`);
+		}
+	}
+	for (const key of BOOLEAN_KEYS) {
+		if (record[key] !== undefined && typeof record[key] !== "boolean") {
+			throw invalid(`"${key}" must be a boolean`);
 		}
 	}
 
-	if (parsed.mode !== undefined && !VALID_MODES.includes(parsed.mode as FffMode)) {
-		throw invalidConfig(configPath, `"mode" must be one of ${VALID_MODES.join(", ")}`);
-	}
-
-	validateString(configPath, parsed, "$schema");
-	validateString(configPath, parsed, "frecencyDbPath");
-	validateString(configPath, parsed, "historyDbPath");
-	validateBoolean(configPath, parsed, "enableFsRootScanning");
-	validateBoolean(configPath, parsed, "enableHomeDirScanning");
-	validateBoolean(configPath, parsed, "warnOnHomeDirScan");
-	validateBoolean(configPath, parsed, "followSymlinks");
-
-	return parsed as FffConfig;
-}
-
-function invalidConfig(configPath: string, reason: string): Error {
-	return new Error(`Invalid pi-fff config at ${configPath}: ${reason}`);
-}
-
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function validateString(
-	configPath: string,
-	config: Record<string, unknown>,
-	key: "$schema" | "frecencyDbPath" | "historyDbPath",
-): void {
-	const value = config[key];
-	if (value !== undefined && (typeof value !== "string" || value.length === 0)) {
-		throw invalidConfig(configPath, `"${key}" must be a non-empty string`);
-	}
-}
-
-function validateBoolean(
-	configPath: string,
-	config: Record<string, unknown>,
-	key: "enableFsRootScanning" | "enableHomeDirScanning" | "warnOnHomeDirScan" | "followSymlinks",
-): void {
-	const value = config[key];
-	if (value !== undefined && typeof value !== "boolean") {
-		throw invalidConfig(configPath, `"${key}" must be a boolean`);
-	}
+	return record as FffConfig;
 }

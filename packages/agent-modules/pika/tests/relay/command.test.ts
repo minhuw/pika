@@ -1,102 +1,71 @@
 import { expect, it } from "vitest";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
-import type { FakeRelay } from "./support/relay-server.ts";
-import { Notes, relaySuite, setCredentials, sleep, texts, waitFor } from "./support/runtime.ts";
+import { relaySuite, setCredentials, setReplies, sleep, texts, waitOffline, waitOnline, waitReply } from "./support/runtime.ts";
 
-let relay: FakeRelay;
-const { open, online } = relaySuite({ beforeEach: (s) => { relay = s.relay; } });
+const s = relaySuite();
 
 it("/relay shows the connection, the server, this session, and the other online sessions", async () => {
-	const notes = new Notes();
-	const a = await online(notes);
-	const b = await online();
-	await a.session.prompt("/relay");
-	const lines = notes.last!.message.split("\n");
-	expect(lines.slice(0, 4)).toEqual(["Relay is online as device laptop.", `Server: ${relay.url}`, `This session: ${a.session.sessionId}`, "Online sessions:"]);
-	expect(lines[4]).toMatch(new RegExp(`^  ${b.session.sessionId} · laptop · project project · untitled · idle · relay-test/test · online \\d+s$`));
-	expect(lines).toHaveLength(5);
+	const [a, b] = [await s.noted(), await s.online()];
+	const lines = (await a.note()).message.split("\n");
+	expect([lines.length, lines.slice(0, 4), lines[4]]).toEqual([
+		5, ["Relay is online as device laptop.", `Server: ${s.relay.url}`, `This session: ${a.id}`, "Online sessions:"],
+		expect.stringMatching(new RegExp(`^  ${b.id} · laptop · project project · untitled · idle · relay-test/test · online \\d+s$`)),
+	]);
 	await b.shutdown();
-	await waitFor(() => relay.online(b.session.sessionId) === undefined, 5_000, "b offline");
-	await a.session.prompt("/relay status");
-	expect(notes.last!.message.split("\n").at(-1)).toBe("No other pi session is online.");
+	await waitOffline(s.relay, b.id);
+	expect((await a.note("/relay status")).message.split("\n").at(-1)).toBe("No other pi session is online.");
 });
 
 it("/relay shows the device name, and the id when an older server sends no name", async () => {
-	relay.device = "7f9c2ba4-e88f-4a1b-9a3c-0d2f6e1b5c47";
-	relay.deviceName = "Work laptop";
-	const notes = new Notes();
-	const a = await online(notes);
-	const b = await online();
-	await a.session.prompt("/relay");
-	const lines = notes.last!.message.split("\n");
-	expect(lines[0]).toBe("Relay is online as device Work laptop.");
-	expect(lines[4]).toMatch(new RegExp(`^  ${b.session.sessionId} · Work laptop · project`));
-
-	relay.deviceName = undefined;
-	const olderNotes = new Notes();
-	const older = await online(olderNotes);
-	await older.session.prompt("/relay");
-	expect(olderNotes.last!.message.split("\n")[0]).toBe("Relay is online as device 7f9c2ba4-e88f-4a1b-9a3c-0d2f6e1b5c47.");
+	s.relay.device = "7f9c2ba4-e88f-4a1b-9a3c-0d2f6e1b5c47";
+	s.relay.deviceName = "Work laptop";
+	const [a, b] = [await s.noted(), await s.online()];
+	const lines = (await a.note()).message.split("\n");
+	expect([lines[0], lines[4]]).toEqual(["Relay is online as device Work laptop.", expect.stringMatching(new RegExp(`^  ${b.id} · Work laptop · project`))]);
+	s.relay.deviceName = undefined;
+	expect((await (await s.noted()).note()).message.split("\n")[0]).toBe("Relay is online as device 7f9c2ba4-e88f-4a1b-9a3c-0d2f6e1b5c47.");
 });
 
 it("/relay send sends as the user and reports the outcome", async () => {
-	const notes = new Notes();
-	const a = await online(notes);
-	const b = await online();
-	b.faux.setResponses([fauxAssistantMessage("received")]);
-	await a.session.prompt(`/relay send ${b.session.sessionId} Please   look at\nthe logs`);
-	expect(notes.last).toEqual({ type: "info", message: `Delivered message msg-1 to pi session ${b.session.sessionId} on laptop.` });
-	expect(relay.frames(a.session.sessionId, "send")).toEqual([expect.objectContaining({ to: b.session.sessionId, text: "Please   look at\nthe logs", hops: 1 })]);
-	await waitFor(() => texts(b.session, "assistant").includes("received"), 5_000, "b's turn");
-
-	await a.session.prompt("/relay send nobody hi");
-	expect(notes.last).toEqual({ type: "error", message: "relay rejected the message (unknown_session): no online or recorded pi session has that id; call relay_list for the online sessions." });
-	await a.session.prompt("/relay send onlyanid");
-	expect(notes.last).toEqual({ type: "error", message: "Usage: /relay send <sessionId> <text>" });
-	// The user's commands are not model turns.
-	expect(texts(a.session, "assistant")).toEqual([]);
+	const [a, b] = [await s.noted(), await s.online()];
+	setReplies(b, "received");
+	expect([await a.note(`/relay send ${b.id} Please   look at\nthe logs`), s.relay.frames(a.id, "send")]).toEqual([
+		{ type: "info", message: `Delivered message msg-1 to pi session ${b.id} on laptop.` },
+		[expect.objectContaining({ to: b.id, text: "Please   look at\nthe logs", hops: 1 })],
+	]);
+	await waitReply(b, "received");
+	expect([await a.note("/relay send nobody hi"), await a.note("/relay send onlyanid"), texts(a.session, "assistant")]).toEqual([
+		{ type: "error", message: "relay rejected the message (unknown_session): no online or recorded pi session has that id; call relay_list for the online sessions." },
+		{ type: "error", message: "Usage: /relay send <sessionId> <text>" }, [],
+	]);
 });
 
 it("/relay off disconnects for the session's lifetime and /relay on reconnects", async () => {
-	const notes = new Notes();
-	const a = await online(notes);
-	const id = a.session.sessionId;
-	await a.session.prompt("/relay off");
-	expect(notes.last).toEqual({ type: "info", message: "Relay is off for this session: it is offline and receives no messages. /relay on reconnects it." });
-	await waitFor(() => relay.online(id) === undefined, 5_000, "the disconnect");
-	// New credentials do not override /relay off.
-	setCredentials(relay.url, { token: "relay-test-token" });
-	relay.tokens.add("another");
-	setCredentials(relay.url, { token: "another" });
+	const a = await s.noted();
+	expect(await a.note("/relay off")).toEqual({ type: "info", message: "Relay is off for this session: it is offline and receives no messages. /relay on reconnects it." });
+	await waitOffline(s.relay, a.id);
+	setCredentials(s.relay.url, { token: "relay-test-token" });
+	s.relay.tokens.add("another");
+	setCredentials(s.relay.url, { token: "another" });
 	await sleep(300);
-	expect(relay.upgrades).toHaveLength(1);
-	await a.session.prompt("/relay");
-	expect(notes.last!.message).toBe(`Relay is offline: relay is off for this session (/relay off); /relay on reconnects it.\nServer: ${relay.url}\nThis session: ${id}`);
-
-	await a.session.prompt("/relay on");
-	expect(notes.last).toEqual({ type: "info", message: "Relay is on for this session; /relay shows the connection." });
-	await waitFor(() => relay.online(id) !== undefined, 5_000, "the reconnect");
-	expect(relay.upgrades.at(-1)!.authorization).toBe("Bearer another");
-	// /relay on while online keeps the connection.
-	await a.session.prompt("/relay on");
+	expect([s.relay.upgrades.length, (await a.note()).message, await a.note("/relay on")]).toEqual([
+		1, `Relay is offline: relay is off for this session (/relay off); /relay on reconnects it.\nServer: ${s.relay.url}\nThis session: ${a.id}`,
+		{ type: "info", message: "Relay is on for this session; /relay shows the connection." },
+	]);
+	await waitOnline(s.relay, a.id);
+	await a.ask("/relay on");
 	await sleep(200);
-	expect(relay.upgrades).toHaveLength(2);
+	expect([s.relay.upgrades.at(-1)!.authorization, s.relay.upgrades.length]).toEqual(["Bearer another", 2]);
 });
 
 it("/relay on says why a session stays offline, and unknown subcommands show the usage", async () => {
-	const notes = new Notes();
 	setCredentials(undefined);
-	const h = await open({ ui: notes.context() });
-	await h.session.prompt("/relay on");
-	expect(notes.last).toEqual({ type: "warning", message: "Relay stays offline: pika is not logged in or is disabled; run /pika login." });
-	for (const text of ["/relay bogus", "/relay off now", "/relay status now", "/relay log now", "/relay represent", "/relay represent a b"]) {
-		await h.session.prompt(text);
-		expect(notes.last).toEqual({ type: "error", message: "Usage: /relay [status|send <sessionId> <text>|rooms|join <room> [topic]|leave <room>|represent <room>|represent off [<room>]|log|side [on|off]|off|on]" });
-	}
-	const command = h.session.extensionRunner.getCommand("relay")!;
-	expect(await command.getArgumentCompletions!("o")).toEqual([{ value: "off", label: "off" }, { value: "on", label: "on" }]);
-	expect(await command.getArgumentCompletions!("l")).toEqual([{ value: "leave", label: "leave" }, { value: "log", label: "log" }]);
-	expect((await command.getArgumentCompletions!(""))!.map((item) => item.value)).toEqual(["status", "send", "join", "leave", "represent", "rooms", "log", "side", "off", "on"]);
-	// A subcommand typed in full gets no menu, so Enter runs it.
-	expect(await command.getArgumentCompletions!("off")).toBeNull();
+	const h = await s.noted({ waitOnline: false });
+	expect(await h.note("/relay on")).toEqual({ type: "warning", message: "Relay stays offline: pika is not logged in or is disabled; run /pika login." });
+	const usage = { type: "error", message: "Usage: /relay [status|send <sessionId> <text>|rooms|join <room> [topic]|leave <room>|represent <room>|represent off [<room>]|log|side [on|off]|off|on]" };
+	for (const text of ["/relay bogus", "/relay off now", "/relay status now", "/relay log now", "/relay represent", "/relay represent a b"]) expect(await h.note(text)).toEqual(usage);
+	const cmd = h.session.extensionRunner.getCommand("relay")!;
+	expect([await cmd.getArgumentCompletions!("o"), await cmd.getArgumentCompletions!("l"), (await cmd.getArgumentCompletions!(""))!.map((i) => i.value), await cmd.getArgumentCompletions!("off")]).toEqual([
+		[{ value: "off", label: "off" }, { value: "on", label: "on" }], [{ value: "leave", label: "leave" }, { value: "log", label: "log" }],
+		["status", "send", "join", "leave", "represent", "rooms", "log", "side", "off", "on"], null,
+	]);
 });

@@ -1,313 +1,159 @@
-import { nextManager } from "./helpers/manager-probe.js";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { nextManager } from "./helpers/manager-probe.js";
 
-vi.mock("../src/agent-runner.js", async () => {
-  const actual = await vi.importActual<typeof import("../src/agent-runner.js")>("../src/agent-runner.js");
-  return { ...actual, runAgent: vi.fn(), resumeAgent: vi.fn() };
-});
+vi.mock("../src/agent-runner.js", async (o) => ({ ...(await o<object>()), runAgent: vi.fn(), resumeAgent: vi.fn() }));
 
 import { getAgentConversation, resumeAgent, runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
 import { getRecordConversation, getRecordMessages, openViewerSession } from "../src/session-transcript.js";
-import type { AgentRecord } from "../src/types.js";
 import { createWorkflowHost } from "../src/workflow/host.js";
-import { ctx, flush, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
+import * as fx from "./helpers/suite-b-fixtures.js";
 
-const MANAGER_KEY = Symbol.for("pi-subagents:manager");
-const HOST_KEY = Symbol.for("pi-subagents:host");
-
+const temps = fx.createTempDirs("pi-session-reopen-resume-");
+const FINAL_TEXT = "It exports the default subagents extension factory.";
 let tempDir: string;
-let hermetic: Hermetic | undefined;
+let hermetic: fx.Hermetic | undefined;
 let booted: Map<string, any> | undefined;
 
 beforeEach(() => {
-  tempDir = mkdtempSync(join(tmpdir(), "pi-session-reopen-resume-"));
-  vi.mocked(runAgent).mockReset();
-  vi.mocked(resumeAgent).mockReset();
+	tempDir = temps.dir();
+	vi.mocked(runAgent).mockReset();
+	vi.mocked(resumeAgent).mockReset();
 });
-
 afterEach(async () => {
-  await booted?.get("session_shutdown")?.();
-  delete (globalThis as any)[MANAGER_KEY];
-  delete (globalThis as any)[HOST_KEY];
-  booted = undefined;
-  hermetic?.restore();
-  hermetic = undefined;
-  rmSync(tempDir, { recursive: true, force: true });
+	await booted?.get("session_shutdown")?.();
+	fx.clearSubagentGlobals();
+	booted = undefined;
+	hermetic?.restore();
+	hermetic = undefined;
+	temps.cleanup();
 });
 
-/** Write a real SessionManager JSONL file with user, assistant+toolCall, toolResult, and final assistant turns. */
-function writeRealSessionFile(dir: string): { sessionFile: string; messages: any[] } {
-  const sm = SessionManager.create(dir, dir);
-  sm.appendMessage({
-    role: "user",
-    content: "Inspect src/index.ts and summarize exports",
-    timestamp: 1000,
-  } as any);
-  sm.appendMessage({
-    role: "assistant",
-    content: [
-      { type: "text", text: "Reading the file first." },
-      { type: "toolCall", id: "call-1", name: "read", arguments: { path: "src/index.ts" } },
-    ],
-    api: "anthropic-messages",
-    provider: "anthropic",
-    model: "claude-sonnet-4-6",
-    usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-    stopReason: "toolUse",
-    timestamp: 1001,
-  } as any);
-  sm.appendMessage({
-    role: "toolResult",
-    toolCallId: "call-1",
-    toolName: "read",
-    content: [{ type: "text", text: "export default function subagentsExtension(pi) { /* ... */ }" }],
-    isError: false,
-    timestamp: 1002,
-  } as any);
-  sm.appendMessage({
-    role: "assistant",
-    content: [{ type: "text", text: "It exports the default subagents extension factory." }],
-    api: "anthropic-messages",
-    provider: "anthropic",
-    model: "claude-sonnet-4-6",
-    usage: { input: 20, output: 15, cacheRead: 0, cacheWrite: 0, totalTokens: 35, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-    stopReason: "stop",
-    timestamp: 1003,
-  } as any);
-
-  const sessionFile = sm.getSessionFile()!;
-  const messages = sm.buildSessionContext().messages;
-  return { sessionFile, messages };
+function writeRealSessionFile(dir: string) {
+	const sm = SessionManager.create(dir, dir);
+	const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+	const meta = { role: "assistant", api: "anthropic-messages", provider: "anthropic", model: "claude-sonnet-4-6" };
+	const asst = (content: unknown, input: number, output: number, stopReason: string, timestamp: number) => {
+		const usage = { input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output, cost: zero };
+		return { ...meta, content, usage, stopReason, timestamp } as any;
+	};
+	sm.appendMessage({ role: "user", content: "Inspect src/index.ts and summarize exports", timestamp: 1000 } as any);
+	const call = { type: "toolCall", id: "call-1", name: "read", arguments: { path: "src/index.ts" } };
+	sm.appendMessage(asst([{ type: "text", text: "Reading the file first." }, call], 10, 10, "toolUse", 1001));
+	const tRes = { role: "toolResult", toolCallId: "call-1", toolName: "read", isError: false, timestamp: 1002 };
+	const tContent = [{ type: "text", text: "export default function subagentsExtension(pi) { /* ... */ }" }];
+	sm.appendMessage({ ...tRes, content: tContent } as any);
+	sm.appendMessage(asst([{ type: "text", text: FINAL_TEXT }], 20, 15, "stop", 1003));
+	return { sessionFile: sm.getSessionFile()!, messages: sm.buildSessionContext().messages };
 }
 
 describe("session-transcript on-demand reader", () => {
-  it("reads and formats messages from a real SessionManager file identically to getAgentConversation", () => {
-    const { sessionFile, messages } = writeRealSessionFile(tempDir);
-    const liveFormatted = getAgentConversation({ messages } as any);
-
-    const sessionlessRecord: Pick<AgentRecord, "session" | "sessionFile"> = {
-      session: undefined,
-      sessionFile,
-    };
-
-    expect(getRecordMessages(sessionlessRecord)).toEqual(messages);
-    expect(getRecordConversation(sessionlessRecord)).toBe(liveFormatted);
-    expect(liveFormatted).toContain("[User]: Inspect src/index.ts and summarize exports");
-    expect(liveFormatted).toContain("[Assistant]: Reading the file first.");
-    expect(liveFormatted).toContain("Tool: read");
-    expect(liveFormatted).toContain("[Tool Result (read)]: export default function subagentsExtension");
-    expect(liveFormatted).toContain("[Assistant]: It exports the default subagents extension factory.");
-  });
-
-  it("provides a read-only viewer session that renders in ConversationViewer and FleetList after session teardown", () => {
-    const { sessionFile } = writeRealSessionFile(tempDir);
-    const record: AgentRecord = {
-      id: "done-1",
-      type: "recon",
-      description: "Summarize exports",
-      status: "completed",
-      toolUses: 1,
-      turnCount: 2,
-      responseText: "It exports the default subagents extension factory.",
-      result: "It exports the default subagents extension factory.",
-      startedAt: Date.now() - 1000,
-      completedAt: Date.now(),
-      session: undefined,
-      sessionFile,
-      contextPercent: 42,
-      messageCount: 4,
-      activeTools: [],
-      lifetimeUsage: { input: 30, output: 25, cacheWrite: 0, cost: 0 },
-      ownUsage: { input: 30, output: 25, cacheWrite: 0, cost: 0 },
-      compactionCount: 0,
-    };
-
-    const viewerSession = openViewerSession(record);
-    expect(viewerSession).toBeDefined();
-    expect(viewerSession!.messages).toHaveLength(4);
-  });
+	it("reads/formats messages identically to getAgentConversation and provides a read-only viewer session", () => {
+		const { sessionFile, messages } = writeRealSessionFile(tempDir);
+		const live = getAgentConversation({ messages } as any);
+		const rec = { session: undefined, sessionFile };
+		expect(getRecordMessages(rec)).toEqual(messages);
+		expect(getRecordConversation(rec)).toBe(live);
+		const parts = [
+			"[User]: Inspect src/index.ts and summarize exports",
+			"[Assistant]: Reading the file first.",
+			"Tool: read",
+			"[Tool Result (read)]: export default function subagentsExtension",
+			`[Assistant]: ${FINAL_TEXT}`,
+		];
+		for (const s of parts) expect(live).toContain(s);
+		const usage = { input: 30, output: 25, cacheWrite: 0, cost: 0 };
+		const r1 = { id: "done-1", type: "recon", description: "Summarize exports", toolUses: 1, turnCount: 2, contextPercent: 42 };
+		const r2 = { messageCount: 4, responseText: FINAL_TEXT, result: FINAL_TEXT, startedAt: Date.now() - 1000, completedAt: Date.now() };
+		const viewer = openViewerSession(
+			fx.makeAgentRecord({ ...r1, ...r2, session: undefined, sessionFile, activeTools: [], lifetimeUsage: usage, ownUsage: usage }),
+		);
+		expect(viewer?.messages).toHaveLength(4);
+	});
 });
 
 describe("extension end-to-end wiring with immediate session teardown", () => {
-  it("preserves verbose conversation, contextPercent, output-file anchoring, Agent({ resume }), @handle, and workflow resume", async () => {
-    hermetic = hermeticDir({
-      settings: { schedulingEnabled: false, outputTranscript: true, defaultJoinMode: "async" },
-    });
-    const { sessionFile, messages } = writeRealSessionFile(tempDir);
+	it("preserves verbose conversation, contextPercent, output-file anchoring, Agent({ resume }), @handle, and workflow resume", async () => {
+		hermetic = fx.hermeticDir({ settings: { schedulingEnabled: false, outputTranscript: true, defaultJoinMode: "async" } });
+		const { sessionFile, messages } = writeRealSessionFile(tempDir);
+		const { pi, tools, lifecycle } = fx.makePi();
+		const getManager = nextManager();
+		subagentsExtension(pi);
+		booted = lifecycle;
+		const manager = getManager()!;
+		const context = fx.ctx();
 
-    const { pi, tools, lifecycle } = makePi();
-    const getManager = nextManager();
-    subagentsExtension(pi);
-    booted = lifecycle;
-    const manager = getManager()!;
-    const context = ctx();
+		const makeSession = (over: Record<string, unknown> = {}) => {
+			const stats = () => ({ tokens: { input: 30, output: 25, cacheWrite: 0 }, contextUsage: { percent: 33.6 } });
+			const runner = { hasHandlers: vi.fn((ev: string) => ev === "session_shutdown"), emit: vi.fn(async () => {}) };
+			const sm = { getSessionFile: () => sessionFile };
+			const s1 = { dispose: vi.fn(), steer: vi.fn(async () => {}), subscribe: vi.fn(() => () => {}), sessionId: "s-child-1", messages };
+			return { ...s1, sessionManager: sm, getSessionStats: stats, extensionRunner: runner, ...over } as any;
+		};
+		const mockRunOnce = (session: any, responseText: string, onCreated?: () => void) =>
+			vi.mocked(runAgent).mockImplementationOnce(async (_c, _t, _p, opts: any) => {
+				opts.onSessionCreated?.(session);
+				onCreated?.();
+				return { responseText, session, aborted: false, steered: false };
+			});
+		const exec = (name: string, params: Record<string, unknown>) => tools.get(name).execute("tc", params, undefined, undefined, context);
 
-    const firstSession = {
-      dispose: vi.fn(),
-      steer: vi.fn(async () => {}),
-      subscribe: vi.fn(() => () => {}),
-      sessionId: "s-child-1",
-      messages,
-      sessionManager: { getSessionFile: () => sessionFile },
-      getSessionStats: () => ({
-        tokens: { input: 30, output: 25, cacheWrite: 0 },
-        contextUsage: { percent: 33.6 },
-      }),
-      extensionRunner: {
-        hasHandlers: vi.fn((ev: string) => ev === "session_shutdown"),
-        emit: vi.fn(async () => {}),
-      },
-    } as any;
+		const first = makeSession();
+		mockRunOnce(first, FINAL_TEXT);
+		const bgParams = { prompt: "Inspect src/index.ts", description: "Inspect exports", subagent_type: "recon", run_in_background: true };
+		const id = /Agent ID: (\S+)/.exec(fx.textOf(await exec("Agent", bgParams)))![1];
+		await fx.flush();
+		const record = manager.getRecord(id)!;
+		expect([record.session, record.contextPercent, record.messageCount]).toEqual([undefined, 33.6, 4]);
+		await vi.waitFor(() => expect(first.dispose).toHaveBeenCalledOnce());
 
-    vi.mocked(runAgent).mockImplementationOnce(async (_ctx, _type, _prompt, opts: any) => {
-      opts.onSessionCreated?.(firstSession);
-      return {
-        responseText: "It exports the default subagents extension factory.",
-        session: firstSession,
-        aborted: false,
-        steered: false,
-      };
-    });
+		const verbose = fx.textOf(await exec("get_subagent_result", { agent_id: id, verbose: true }));
+		const v1 = ["Context: 34%", "--- Agent Conversation ---", "[User]: Inspect src/index.ts and summarize exports"];
+		for (const s of [...v1, "[Tool Result (read)]: export default function subagentsExtension"]) expect(verbose).toContain(s);
 
-    // 1. Background spawn completes → session immediately torn down, contextPercent & messageCount snapshotted.
-    const spawnRes = await tools.get("Agent").execute(
-      "tc-1",
-      { prompt: "Inspect src/index.ts", description: "Inspect exports", subagent_type: "recon", run_in_background: true },
-      undefined,
-      undefined,
-      context,
-    );
-    const id = /Agent ID: (\S+)/.exec(textOf(spawnRes))![1];
-    await flush();
+		const secondStats = () => ({ tokens: { input: 60, output: 40, cacheWrite: 0 }, contextUsage: { percent: 51.2 } });
+		const second = makeSession({ getSessionStats: secondStats });
+		mockRunOnce(second, "Follow-up answer from reopened session.");
+		const fg1 = { prompt: "Check named exports too", description: "Follow up", subagent_type: "recon" };
+		expect(fx.textOf(await exec("Agent", { ...fg1, resume: id, run_in_background: false }))).toContain(
+			"Follow-up answer from reopened session.",
+		);
+		expect([record.id, record.session, record.contextPercent]).toEqual([id, undefined, 51.2]);
+		await vi.waitFor(() => expect(second.dispose).toHaveBeenCalledOnce());
 
-    const record = manager.getRecord(id)!;
-    expect(record.session).toBeUndefined();
-    expect(record.contextPercent).toBe(33.6);
-    expect(record.messageCount).toBe(4);
-    await vi.waitFor(() => expect(firstSession.dispose).toHaveBeenCalledOnce());
+		const listeners: ((ev: any) => void)[] = [];
+		const thirdMessages = [...messages];
+		const third = makeSession({ messages: thirdMessages, subscribe: vi.fn((fn: (ev: any) => void) => (listeners.push(fn), () => {})) });
+		mockRunOnce(third, "Handled via @recon!", () => {
+			const m1 = { role: "user", content: "One more @handle question" };
+			const m2 = { role: "assistant", content: [{ type: "text", text: "Handled via @recon!" }] };
+			for (const msg of [m1, m2]) {
+				thirdMessages.push(msg as any);
+				for (const fn of listeners) fn({ type: "message_end", message: msg });
+			}
+		});
+		const uiCtx = fx.ctx();
+		const inputEv = { type: "input", text: "@recon One more @handle question", source: "interactive" };
+		expect(await lifecycle.get("input")(inputEv, uiCtx)).toEqual({ action: "handled" });
+		expect(uiCtx.ui.notify).toHaveBeenCalledWith("Resuming @recon", "info");
+		await record.promise;
+		await vi.waitFor(() => expect(third.dispose).toHaveBeenCalledOnce());
+		expect(record.session).toBeUndefined();
+		const transcript = readFileSync(record.outputFile!, "utf-8");
+		expect(transcript).toContain("One more @handle question");
+		expect(transcript).toContain("Handled via @recon!");
+		expect(transcript).not.toContain("Inspect src/index.ts and summarize exports");
 
-    // 2. get_subagent_result({ verbose: true }) still shows Context: 34% and full conversation read from disk.
-    const verboseRes = await tools.get("get_subagent_result").execute(
-      "tc-read",
-      { agent_id: id, verbose: true },
-      undefined,
-      undefined,
-      context,
-    );
-    const verboseText = textOf(verboseRes);
-    expect(verboseText).toContain("Context: 34%");
-    expect(verboseText).toContain("--- Agent Conversation ---");
-    expect(verboseText).toContain("[User]: Inspect src/index.ts and summarize exports");
-    expect(verboseText).toContain("[Tool Result (read)]: export default function subagentsExtension");
-
-    // 3. Foreground Agent({ resume }) reopens sessionFile under same id and tears down again.
-    const secondSession = {
-      ...firstSession,
-      dispose: vi.fn(),
-      getSessionStats: () => ({
-        tokens: { input: 60, output: 40, cacheWrite: 0 },
-        contextUsage: { percent: 51.2 },
-      }),
-    };
-    vi.mocked(runAgent).mockImplementationOnce(async (_ctx, _type, _prompt, opts: any) => {
-      opts.onSessionCreated?.(secondSession);
-      return {
-        responseText: "Follow-up answer from reopened session.",
-        session: secondSession,
-        aborted: false,
-        steered: false,
-      };
-    });
-
-    const fgResumeRes = await tools.get("Agent").execute(
-      "tc-resume-fg",
-      { prompt: "Check named exports too", description: "Follow up", subagent_type: "recon", resume: id, run_in_background: false },
-      undefined,
-      undefined,
-      context,
-    );
-    expect(textOf(fgResumeRes)).toContain("Follow-up answer from reopened session.");
-    expect(record.id).toBe(id);
-    expect(record.session).toBeUndefined();
-    expect(record.contextPercent).toBe(51.2);
-    await vi.waitFor(() => expect(secondSession.dispose).toHaveBeenCalledOnce());
-
-    // 4. @handle mention resumes the still-in-memory (but sessionless) record in background, streaming new turns to outputFile.
-    const listeners: ((ev: any) => void)[] = [];
-    const thirdMessages = [...messages];
-    const thirdSession = {
-      ...firstSession,
-      dispose: vi.fn(),
-      messages: thirdMessages,
-      subscribe: vi.fn((fn: (ev: any) => void) => {
-        listeners.push(fn);
-        return () => {};
-      }),
-    };
-    vi.mocked(runAgent).mockImplementationOnce(async (_ctx, _type, _prompt, opts: any) => {
-      opts.onSessionCreated?.(thirdSession);
-      const userMsg = { role: "user", content: "One more @handle question" };
-      thirdMessages.push(userMsg);
-      for (const fn of listeners) fn({ type: "message_end", message: userMsg });
-      const assistantMsg = { role: "assistant", content: [{ type: "text", text: "Handled via @recon!" }] };
-      thirdMessages.push(assistantMsg);
-      for (const fn of listeners) fn({ type: "message_end", message: assistantMsg });
-      return {
-        responseText: "Handled via @recon!",
-        session: thirdSession,
-        aborted: false,
-        steered: false,
-      };
-    });
-
-    const uiCtx = ctx();
-    const mentionRes = await lifecycle.get("input")(
-      { type: "input", text: "@recon One more @handle question", source: "interactive" },
-      uiCtx,
-    );
-    expect(mentionRes).toEqual({ action: "handled" });
-    expect(uiCtx.ui.notify).toHaveBeenCalledWith("Resuming @recon", "info");
-    await record.promise;
-    await vi.waitFor(() => expect(thirdSession.dispose).toHaveBeenCalledOnce());
-    expect(record.session).toBeUndefined();
-
-    const transcriptContent = readFileSync(record.outputFile!, "utf-8");
-    expect(transcriptContent).toContain("One more @handle question");
-    expect(transcriptContent).toContain("Handled via @recon!");
-    // Prior messages before the anchor were NOT re-emitted into the .output stream.
-    expect(transcriptContent).not.toContain("Inspect src/index.ts and summarize exports");
-
-    // 5. Workflow host resumes an owned workflow child whose session was torn down while record is still in manager.
-    const wfSession1 = { ...firstSession, dispose: vi.fn() };
-    const wfSession2 = { ...firstSession, dispose: vi.fn() };
-    vi.mocked(runAgent)
-      .mockImplementationOnce(async (_ctx, _type, _prompt, opts: any) => {
-        opts.onSessionCreated?.(wfSession1);
-        return { responseText: "wf step 1", session: wfSession1, aborted: false, steered: false };
-      })
-      .mockImplementationOnce(async (_ctx, _type, _prompt, opts: any) => {
-        opts.onSessionCreated?.(wfSession2);
-        return { responseText: "wf step 2", session: wfSession2, aborted: false, steered: false };
-      });
-
-    const wfHost = createWorkflowHost({ pi, ctx: context, manager, workflowId: "wf_reopen" });
-    const wfSpawn = await wfHost.spawnAgent({
-      agentId: "step-1",
-      index: 0,
-      prompt: "do step 1",
-      label: "worker",
-      agentType: "worker",
-    });
-    expect(wfSpawn).toMatchObject({ ok: true, text: "wf step 1" });
-    await vi.waitFor(() => expect(wfSession1.dispose).toHaveBeenCalledOnce());
-
-    const wfResumed = await wfHost.resumeAgent?.("step-1", "do step 2");
-    expect(wfResumed).toMatchObject({ ok: true, text: "wf step 2" });
-    await vi.waitFor(() => expect(wfSession2.dispose).toHaveBeenCalledOnce());
-  });
+		const [wf1, wf2] = [makeSession(), makeSession()];
+		mockRunOnce(wf1, "wf step 1");
+		mockRunOnce(wf2, "wf step 2");
+		const wfHost = createWorkflowHost({ pi, ctx: context, manager, workflowId: "wf_reopen" });
+		const wfReq = { agentId: "step-1", index: 0, prompt: "do step 1", label: "worker", agentType: "worker" };
+		expect(await wfHost.spawnAgent(wfReq)).toMatchObject({ ok: true, text: "wf step 1" });
+		await vi.waitFor(() => expect(wf1.dispose).toHaveBeenCalledOnce());
+		expect(await wfHost.resumeAgent?.("step-1", "do step 2")).toMatchObject({ ok: true, text: "wf step 2" });
+		await vi.waitFor(() => expect(wf2.dispose).toHaveBeenCalledOnce());
+	});
 });

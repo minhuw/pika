@@ -1,370 +1,228 @@
-// sendToBackground — handing a LIVE blocking run to the background without
-// restarting it (ctrl+b at the prompt, `b` in the conversation viewer).
-//
-// The invariant under test is that nothing about the run changes except who
-// answers for it: same session, same promise, same abort controller, same
-// in-flight turn. What DOES change is accounting — the run stops being charged
-// to whatever pool a blocking spawn occupies and starts being charged to the
-// background one — and ownership: the tool call that armed the parent-abort
-// listener no longer owns the agent, so its Esc must not reach it.
-//
-// Releasing the blocked caller is the Agent tool's job (it races its own
-// wake-up against `spawnAndWait`), so here `spawnAndWait` keeps waiting until
-// the run really settles — and then settles it as a background run.
-//
-// The dangerous failures here are counter leaks, not wrong text: a slot
-// released twice or never silently lifts or permanently lowers a concurrency
-// limit. Those are asserted directly.
-
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentManager, type OnAgentComplete } from "../src/agent-manager.js";
 
 vi.mock("../src/agent-runner.js", async () => ({
-  ...await vi.importActual<typeof import("../src/agent-runner.js")>("../src/agent-runner.js"),
-  runAgent: vi.fn(),
-  resumeAgent: vi.fn(),
+	...(await vi.importActual<typeof import("../src/agent-runner.js")>("../src/agent-runner.js")),
+	runAgent: vi.fn(),
+	resumeAgent: vi.fn(),
 }));
 
 vi.mock("../src/worktree.js", () => ({
-  createWorktree: vi.fn(),
-  cleanupWorktree: vi.fn(async () => ({ hasChanges: false })),
-  pruneWorktrees: vi.fn(async () => {}),
-  isWorktreeIsolationEnabled: vi.fn(() => true),
+	createWorktree: vi.fn(),
+	cleanupWorktree: vi.fn(async () => ({ hasChanges: false })),
+	pruneWorktrees: vi.fn(async () => {}),
+	isWorktreeIsolationEnabled: vi.fn(() => true),
 }));
 
 import { resumeAgent, runAgent } from "../src/agent-runner.js";
-
-const mockPi = {} as any;
-const mockCtx = { cwd: "/tmp" } as any;
-const mockSession = () => ({ dispose: vi.fn() }) as any;
-
-/** Runs that settle only when their returned resolver is called, keyed by prompt. */
-function controllableRuns() {
-  const resolvers = new Map<string, (aborted?: boolean) => void>();
-  vi.mocked(runAgent).mockClear();
-  vi.mocked(runAgent).mockImplementation((_ctx: any, _type: any, prompt: any, options: any) =>
-    new Promise<any>(resolve => {
-      const session = mockSession();
-      options.onSessionCreated?.(session);
-      resolvers.set(prompt as string, (aborted = false) => resolve({
-        responseText: `${prompt}-result`,
-        session,
-        aborted,
-        steered: false,
-      }));
-    }),
-  );
-  return { resolvers };
-}
-
-/** Let queued microtasks (gate resolution, settle handlers) run. */
-const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
-
-const fg = (manager: AgentManager, prompt: string, options: any = {}) =>
-  manager.spawnAndWait(mockPi, mockCtx, "worker", prompt, {
-    description: prompt,
-    ...options,
-  });
-
-const bg = (manager: AgentManager, prompt: string, options: any = {}) =>
-  manager.spawn(mockPi, mockCtx, "worker", prompt, {
-    description: prompt,
-    isBackground: true,
-    ...options,
-  });
-
-const recordFor = (manager: AgentManager, prompt: string) =>
-  manager.listAgents().find(a => a.description === prompt)!;
+import { bgSpawn, fgSpawn, flushTick, mockCtx, mockPi, mockSession, recordFor, setupControllableRuns } from "./helpers/suite-a-fixtures.js";
 
 describe("AgentManager.sendToBackground", () => {
-  let manager: AgentManager;
-  let onComplete: ReturnType<typeof vi.fn<OnAgentComplete>>;
+	let manager: AgentManager;
+	let onComplete: ReturnType<typeof vi.fn<OnAgentComplete>>;
 
-  beforeEach(() => {
-    vi.mocked(runAgent).mockClear();
-    vi.mocked(resumeAgent).mockClear();
-    onComplete = vi.fn<OnAgentComplete>();
-  });
+	const init = (bgLimit?: number, fgLimit?: number) => {
+		const runs = setupControllableRuns(runAgent, { clear: true, onSessionCreated: true });
+		manager = new AgentManager(onComplete, bgLimit);
+		if (fgLimit != null) manager.setMaxConcurrentForeground(fgLimit);
+		return runs;
+	};
 
-  afterEach(async () => {
-    await manager?.dispose();
-  });
+	beforeEach(() => {
+		vi.mocked(runAgent).mockClear();
+		vi.mocked(resumeAgent).mockClear();
+		onComplete = vi.fn<OnAgentComplete>();
+	});
 
-  it("keeps the same run going and settles it as a background run", async () => {
-    const { resolvers } = controllableRuns();
-    manager = new AgentManager(onComplete);
+	afterEach(async () => {
+		await manager?.dispose();
+	});
 
-    const waiting = fg(manager, "live");
-    await flush();
+	it("keeps the same run going and settles it as a background run with resultConsumed=false", async () => {
+		const { settle } = init();
+		const waiting = fgSpawn(manager, "live");
+		await flushTick();
+		const record = recordFor(manager, "live");
+		const { promise, session, abortController } = record;
 
-    const record = recordFor(manager, "live");
-    const { promise, session, abortController } = record;
+		expect(manager.sendToBackground(record.id)).toBe(true);
+		expect(record).toMatchObject({ status: "running", promise, session, abortController, isBackground: true, blocking: false });
+		expect(abortController?.signal.aborted).toBe(false);
+		expect(onComplete).not.toHaveBeenCalled();
 
-    expect(manager.sendToBackground(record.id)).toBe(true);
-    // Nothing about the RUN changed — only who answers for it.
-    expect(record.status).toBe("running");
-    expect(record.promise).toBe(promise);
-    expect(record.session).toBe(session);
-    expect(record.abortController).toBe(abortController);
-    expect(abortController?.signal.aborted).toBe(false);
-    expect(record.isBackground).toBe(true);
-    expect(record.blocking).toBe(false);
-    expect(onComplete).not.toHaveBeenCalled();
+		settle("live");
+		await waiting;
+		expect(record).toMatchObject({ status: "completed", result: "live-result", resultConsumed: false });
+		expect(onComplete).toHaveBeenCalledTimes(1);
+	});
 
-    resolvers.get("live")!();
-    await waiting;
-    expect(record.status).toBe("completed");
-    expect(record.result).toBe("live-result");
-    // resultConsumed false = the completion notification is NOT suppressed, so
-    // the handed-off run reports like any other background agent.
-    expect(record.resultConsumed).toBe(false);
-    expect(onComplete).toHaveBeenCalledTimes(1);
-  });
+	it.each([false, true])("detaches parent Esc after handoff (wasQueued=%s)", async (wasQueued) => {
+		const { settle } = init(undefined, wasQueued ? 1 : undefined);
+		const parent = new AbortController();
+		let holderWait: Promise<any> | undefined;
+		if (wasQueued) {
+			holderWait = fgSpawn(manager, "holder");
+			await flushTick();
+		}
+		const target = fgSpawn(manager, "target", { signal: parent.signal });
+		await flushTick();
+		if (wasQueued) {
+			expect(recordFor(manager, "target").status).toBe("queued");
+			settle("holder");
+			await holderWait;
+			await flushTick();
+		}
+		const record = recordFor(manager, "target");
+		expect(record.status).toBe("running");
+		expect(manager.sendToBackground(record.id)).toBe(true);
 
-  it("takes the parent's Esc off a run it no longer owns", async () => {
-    const { resolvers } = controllableRuns();
-    manager = new AgentManager(onComplete);
-    const parent = new AbortController();
+		parent.abort();
+		expect(record.status).toBe("running");
+		expect(record.abortController?.signal.aborted).toBe(false);
+		settle("target");
+		await target;
+	});
 
-    const waiting = fg(manager, "live", { signal: parent.signal });
-    await flush();
-    const record = recordFor(manager, "live");
+	it("leaves a parent Esc BEFORE handoff as a normal foreground stop", async () => {
+		vi.mocked(runAgent).mockImplementation(
+			(_c: any, _t: any, _p: any, options: any) =>
+				new Promise<any>((resolve) => {
+					options.onSessionCreated?.(mockSession());
+					options.signal.addEventListener("abort", () =>
+						resolve({ responseText: "partial", session: mockSession(), aborted: true, steered: false }),
+					);
+				}),
+		);
+		manager = new AgentManager(onComplete);
+		const parent = new AbortController();
+		const waiting = fgSpawn(manager, "stopped", { signal: parent.signal });
+		await flushTick();
+		const record = recordFor(manager, "stopped");
 
-    expect(manager.sendToBackground(record.id)).toBe(true);
-    parent.abort();
-    expect(record.status).toBe("running");
-    expect(record.abortController?.signal.aborted).toBe(false);
+		parent.abort();
+		expect(manager.sendToBackground(record.id)).toBe(false);
+		await waiting;
+		expect(record).toMatchObject({ status: "stopped", isBackground: false, resultConsumed: true });
+		expect(onComplete).toHaveBeenCalledTimes(1);
+	});
 
-    resolvers.get("live")!();
-    await waiting;
-  });
+	it("is single-use, balances counters on racing settle, and refuses foreground resumes", async () => {
+		const runs1 = init(1);
+		const wait1 = fgSpawn(manager, "live");
+		await flushTick();
+		const rec1 = recordFor(manager, "live");
+		expect(manager.sendToBackground(rec1.id)).toBe(true);
+		expect(manager.sendToBackground(rec1.id)).toBe(false);
+		runs1.settle("live");
+		await wait1;
+		expect(manager.sendToBackground(rec1.id)).toBe(false);
+		bgSpawn(manager, "after1");
+		await flushTick();
+		expect(recordFor(manager, "after1").status).toBe("running");
+		await manager.dispose();
 
-  it("also takes off the listener armed while it was QUEUED", async () => {
-    // A blocking spawn that waited for a foreground slot armed a parent
-    // listener at enqueue, and another at start. Leaving the first behind lets
-    // the caller's Esc kill a handed-off run.
-    const { resolvers } = controllableRuns();
-    manager = new AgentManager(onComplete);
-    manager.setMaxConcurrentForeground(1);
-    const parent = new AbortController();
+		const runs2 = init(1);
+		const wait2 = fgSpawn(manager, "reusable");
+		await flushTick();
+		const rec2 = recordFor(manager, "reusable");
+		runs2.settle("reusable");
+		await wait2;
+		expect(rec2.status).toBe("completed");
+		let finishResume!: () => void;
+		vi.mocked(resumeAgent).mockImplementation(
+			() =>
+				new Promise<any>((resolve) => {
+					finishResume = () => resolve({ text: "resumed" });
+				}),
+		);
+		const resuming = manager.resume(rec2.id, "keep going");
+		await flushTick();
+		expect(rec2).toMatchObject({ status: "running", isBackground: false });
+		expect(manager.sendToBackground(rec2.id)).toBe(false);
+		finishResume();
+		await resuming;
+		bgSpawn(manager, "after2");
+		await flushTick();
+		expect(recordFor(manager, "after2").status).toBe("running");
+		await manager.dispose();
 
-    const first = fg(manager, "holder");
-    await flush();
-    const queued = fg(manager, "queued", { signal: parent.signal });
-    await flush();
-    expect(recordFor(manager, "queued").status).toBe("queued");
+		onComplete.mockClear();
+		const runs3 = init(1);
+		const wait3 = fgSpawn(manager, "racing");
+		await flushTick();
+		const rec3 = recordFor(manager, "racing");
+		runs3.settle("racing");
+		expect(manager.sendToBackground(rec3.id)).toBe(true);
+		await wait3;
+		await flushTick();
+		expect(rec3).toMatchObject({ status: "completed", resultConsumed: false });
+		expect(onComplete).toHaveBeenCalledTimes(1);
+		bgSpawn(manager, "after3");
+		await flushTick();
+		expect(recordFor(manager, "after3").status).toBe("running");
+	});
 
-    resolvers.get("holder")!();
-    await first;
-    await flush();
+	it("refuses nested, workflow, detached, background, unknown, and queued blocking runs", async () => {
+		const runs1 = init();
+		const ownerWait = fgSpawn(manager, "owner");
+		await flushTick();
+		const owner = recordFor(manager, "owner");
+		const childWait = fgSpawn(manager, "child", { parentAgentId: owner.id });
+		const workflowWait = fgSpawn(manager, "workflow-child", { workflowId: "wf-1" });
+		manager.spawn(mockPi, mockCtx, "worker", "detached", { description: "detached", isBackground: false });
+		const background = bgSpawn(manager, "background");
+		await flushTick();
 
-    const record = recordFor(manager, "queued");
-    expect(record.status).toBe("running");
-    expect(manager.sendToBackground(record.id)).toBe(true);
+		for (const p of ["child", "workflow-child", "detached", "background"]) {
+			expect(recordFor(manager, p).status).toBe("running");
+			expect(manager.sendToBackground(recordFor(manager, p).id)).toBe(false);
+		}
+		expect(manager.getRecord(background)?.isBackground).toBe(true);
+		expect(manager.sendToBackground("no-such-agent")).toBe(false);
+		expect(manager.sendToBackground(owner.id)).toBe(true);
+		for (const p of ["owner", "child", "workflow-child", "detached", "background"]) runs1.settle(p);
+		await Promise.all([ownerWait, childWait, workflowWait]);
+		await manager.dispose();
 
-    parent.abort();
-    expect(record.status).toBe("running");
-    expect(record.abortController?.signal.aborted).toBe(false);
+		const runs2 = init(undefined, 1);
+		const first = fgSpawn(manager, "holder");
+		const queued = fgSpawn(manager, "queued");
+		await flushTick();
+		expect(manager.sendToBackground(recordFor(manager, "queued").id)).toBe(false);
+		runs2.settle("holder");
+		await first;
+		await flushTick();
+		runs2.settle("queued");
+		await queued;
+	});
 
-    resolvers.get("queued")!();
-    await queued;
-  });
+	it("moves the slot from the foreground pool to the background pool", async () => {
+		const { settle } = init(1, 1);
+		const handedOff = fgSpawn(manager, "handoff");
+		await flushTick();
+		const record = recordFor(manager, "handoff");
+		const blockedFg = fgSpawn(manager, "next-blocking");
+		bgSpawn(manager, "next-bg");
+		await flushTick();
+		expect([recordFor(manager, "next-blocking").status, recordFor(manager, "next-bg").status]).toEqual(["queued", "running"]);
+		const laterBg = bgSpawn(manager, "later-bg");
+		await flushTick();
+		expect(manager.getRecord(laterBg)?.status).toBe("queued");
 
-  it("leaves a parent Esc BEFORE the handoff as a normal foreground stop", async () => {
-    vi.mocked(runAgent).mockImplementation((_ctx: any, _type: any, _prompt: any, options: any) =>
-      new Promise<any>(resolve => {
-        options.onSessionCreated?.(mockSession());
-        options.signal.addEventListener("abort", () => resolve({
-          responseText: "partial", session: mockSession(), aborted: true, steered: false,
-        }));
-      }),
-    );
-    manager = new AgentManager(onComplete);
-    const parent = new AbortController();
+		expect(manager.sendToBackground(record.id)).toBe(true);
+		await flushTick();
+		expect(recordFor(manager, "next-blocking").status).toBe("running");
 
-    const waiting = fg(manager, "stopped", { signal: parent.signal });
-    await flush();
-    const record = recordFor(manager, "stopped");
+		settle("next-bg");
+		await flushTick();
+		expect(manager.getRecord(laterBg)?.status).toBe("queued");
 
-    parent.abort();
-    expect(manager.sendToBackground(record.id)).toBe(false);
+		settle("handoff");
+		await handedOff;
+		await flushTick();
+		expect(manager.getRecord(laterBg)?.status).toBe("running");
 
-    await waiting;
-    expect(record.status).toBe("stopped");
-    expect(record.isBackground).toBe(false);
-    // Inline surface consumed the result, so the callback skips notifying.
-    expect(record.resultConsumed).toBe(true);
-    expect(onComplete).toHaveBeenCalledTimes(1);
-  });
-
-  it("is single-use", async () => {
-    const { resolvers } = controllableRuns();
-    manager = new AgentManager(onComplete, 1);
-    const waiting = fg(manager, "live");
-    await flush();
-    const record = recordFor(manager, "live");
-
-    expect(manager.sendToBackground(record.id)).toBe(true);
-    expect(manager.sendToBackground(record.id)).toBe(false);
-    resolvers.get("live")!();
-    await waiting;
-    expect(manager.sendToBackground(record.id)).toBe(false);
-
-    // One background slot taken, one released: the pool (limit 1) is free.
-    bg(manager, "after");
-    await flush();
-    expect(recordFor(manager, "after").status).toBe("running");
-  });
-
-  it("refuses a foreground RESUME, which charged no slot to move", async () => {
-    // A resumed foreground agent is "running" with `isBackground: false` and
-    // still holds its spawn's settled promise, but resume() takes no pool slot
-    // — so moving "its" slot would underflow the foreground count and charge a
-    // background slot nothing releases.
-    const { resolvers } = controllableRuns();
-    manager = new AgentManager(onComplete, 1);
-
-    const waiting = fg(manager, "reusable");
-    await flush();
-    const record = recordFor(manager, "reusable");
-    resolvers.get("reusable")!();
-    await waiting;
-    expect(record.status).toBe("completed");
-
-    let finishResume!: () => void;
-    vi.mocked(resumeAgent).mockImplementation(() =>
-      new Promise<any>(resolve => { finishResume = () => resolve({ text: "resumed" }); }),
-    );
-    const resuming = manager.resume(record.id, "keep going");
-    await flush();
-
-    expect(record.status).toBe("running");
-    expect(record.isBackground).toBe(false);
-    expect(manager.sendToBackground(record.id)).toBe(false);
-
-    finishResume();
-    await resuming;
-
-    // The background pool is untouched, so a background spawn still starts.
-    bg(manager, "after");
-    await flush();
-    expect(recordFor(manager, "after").status).toBe("running");
-  });
-
-  it("refuses runs that do not report to the session, or block nobody", async () => {
-    const { resolvers } = controllableRuns();
-    manager = new AgentManager(onComplete);
-
-    const ownerWait = fg(manager, "owner");
-    await flush();
-    const owner = recordFor(manager, "owner");
-
-    // Nested children report only through their owner — never to the session.
-    const childWait = fg(manager, "child", { parentAgentId: owner.id });
-    // A workflow's agents report to the script that spawned them.
-    const workflowWait = fg(manager, "workflow-child", { workflowId: "wf-1" });
-    // Detached `isBackground: false` (RPC / @handle / registry): nobody blocks on it.
-    manager.spawn(mockPi, mockCtx, "worker", "detached", {
-      description: "detached",
-      isBackground: false,
-    });
-    const background = bg(manager, "background");
-    await flush();
-
-    for (const prompt of ["child", "workflow-child", "detached", "background"]) {
-      expect(recordFor(manager, prompt).status).toBe("running");
-      expect(manager.sendToBackground(recordFor(manager, prompt).id)).toBe(false);
-    }
-    expect(manager.getRecord(background)?.isBackground).toBe(true);
-    expect(manager.sendToBackground("no-such-agent")).toBe(false);
-
-    expect(manager.sendToBackground(owner.id)).toBe(true);
-    for (const prompt of ["owner", "child", "workflow-child", "detached", "background"]) resolvers.get(prompt)!();
-    await Promise.all([ownerWait, childWait, workflowWait]);
-  });
-
-  it("refuses a blocking spawn still waiting in the queue", async () => {
-    const { resolvers } = controllableRuns();
-    manager = new AgentManager(onComplete);
-    manager.setMaxConcurrentForeground(1);
-
-    const first = fg(manager, "holder");
-    const queued = fg(manager, "queued");
-    await flush();
-    expect(manager.sendToBackground(recordFor(manager, "queued").id)).toBe(false);
-
-    resolvers.get("holder")!();
-    await first;
-    await flush();
-    resolvers.get("queued")!();
-    await queued;
-  });
-
-  it("moves the run from the foreground pool to the background pool", async () => {
-    const { resolvers } = controllableRuns();
-    manager = new AgentManager(onComplete, 1);
-    manager.setMaxConcurrentForeground(1);
-
-    const handedOff = fg(manager, "handoff");
-    await flush();
-    const record = recordFor(manager, "handoff");
-
-    // Both pools are now full: this run holds the only foreground slot, and a
-    // background spawn behind it must wait for the only background slot.
-    const blockedFg = fg(manager, "next-blocking");
-    bg(manager, "next-bg");
-    await flush();
-    expect(recordFor(manager, "next-blocking").status).toBe("queued");
-    expect(recordFor(manager, "next-bg").status).toBe("running");
-    const laterBg = bg(manager, "later-bg");
-    await flush();
-    expect(manager.getRecord(laterBg)?.status).toBe("queued");
-
-    expect(manager.sendToBackground(record.id)).toBe(true);
-    await flush();
-
-    // Foreground slot released — the queued blocking spawn drains immediately.
-    expect(recordFor(manager, "next-blocking").status).toBe("running");
-    // ...and a background slot taken (over the limit), so `later-bg` still
-    // cannot start once the background agent that was running finishes.
-    resolvers.get("next-bg")!();
-    await flush();
-    expect(manager.getRecord(laterBg)?.status).toBe("queued");
-
-    // Only when the handed-off run itself completes does that slot come back.
-    resolvers.get("handoff")!();
-    await handedOff;
-    await flush();
-    expect(manager.getRecord(laterBg)?.status).toBe("running");
-
-    resolvers.get("next-blocking")!();
-    await blockedFg;
-  });
-
-  it("balances the counters when the run settles during the handoff", async () => {
-    // The run resolves, then the handoff lands before the settle handler does.
-    // Releasing what was never re-charged (or re-charging what was released)
-    // shows up as a stuck queue on the very next spawn.
-    const { resolvers } = controllableRuns();
-    manager = new AgentManager(onComplete, 1);
-
-    const waiting = fg(manager, "racing");
-    await flush();
-    const record = recordFor(manager, "racing");
-
-    resolvers.get("racing")!();               // resolved, settle handler pending
-    expect(manager.sendToBackground(record.id)).toBe(true);
-    await waiting;
-    await flush();
-
-    expect(record.status).toBe("completed");
-    expect(record.resultConsumed).toBe(false);
-    expect(onComplete).toHaveBeenCalledTimes(1);
-
-    // The background pool (limit 1) is free again — proof the slot taken by the
-    // handoff was released exactly once.
-    bg(manager, "after");
-    await flush();
-    expect(recordFor(manager, "after").status).toBe("running");
-  });
+		settle("next-blocking");
+		await blockedFg;
+	});
 });

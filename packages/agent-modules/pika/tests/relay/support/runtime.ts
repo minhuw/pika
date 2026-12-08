@@ -1,224 +1,126 @@
-import { afterEach, beforeEach } from "vitest";
-import type { FauxProviderHandle } from "@earendil-works/pi-ai/providers/faux";
-import type { AgentSession, ExtensionAPI, ExtensionContext, ExtensionFactory, ExtensionUIContext, SessionManager } from "@earendil-works/pi-coding-agent";
-import relayExtension from "../../../relay/index.ts";
-import { timing } from "../../../relay/protocol.ts";
+import { afterEach, beforeEach, expect } from "vitest";
+import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, type FauxProviderHandle, type FauxResponseFactory, type fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import type { AgentSession, ExtensionAPI, ExtensionContext, ExtensionFactory, ExtensionUIContext, SessionEntry, SessionManager } from "@earendil-works/pi-coding-agent";
 import { credentialsRegistry } from "../../../credentials.ts";
+import relayExtension from "../../../relay/index.ts";
 import { sessionModes } from "../../../relay/modes.ts";
+import { MESSAGE_TYPE, timing } from "../../../relay/protocol.ts";
 import { shared } from "../../../relay/shared.ts";
-import {
-	queueToolCall, RecordingUI, setCredentials as setBaseCredentials, startSession as startBaseSession, waitFor, Workspace as BaseWorkspace,
-	type CredentialsOptions, type Harness as BaseHarness,
-} from "../../support/runtime.ts";
-import { FakeRelay, TOKEN } from "./relay-server.ts";
+import { git, queueToolCall, RecordingUI, recordSystem, setCredentials as setBaseCredentials, sleep, startSession as startBaseSession, waitFor, Workspace as BaseWorkspace, type CredentialsOptions, type Harness as BaseHarness } from "../../support/runtime.ts";
+import { FakeRelay, type PushedMessage, TOKEN } from "./relay-server.ts";
 
-export { queueToolCall, RecordingUI as Notes, waitFor };
-
+export { git, queueToolCall, RecordingUI as Notes, recordSystem, sleep, waitFor };
 const DEFAULT_TIMING = { ...timing };
+export const PEER = { kind: "session" as const, sessionId: "peer", device: "desktop", name: "Peer" };
+export const STEER = { deliverAs: "steer", triggerTurn: true };
+export const FOLLOW_UP = { deliverAs: "followUp", triggerTurn: true };
+export const RELAY_TOOLS = ["relay_list", "relay_send", "relay_status"];
+export type ReplySpec = string | AssistantMessage | FauxResponseFactory;
+export type ToolArgs = Parameters<typeof fauxToolCall>[1];
+export const replyMsg = (x: ReplySpec) => typeof x === "string" ? fauxAssistantMessage(x) : x;
 
-/** A temp directory holding the agent dir, session dir, and project cwd of one test. */
 export class Workspace extends BaseWorkspace {
 	static override async create(): Promise<Workspace> {
-		const workspace = await BaseWorkspace.create({
-			prefix: "pi-relay-", project: "project", clearEnv: ["PI_RELAY_DISABLED"],
-			onCleanup: () => {
-				setCredentials(undefined);
-				credentialsRegistry().listeners.clear();
-				sessionModes().modes.clear();
-				sessionModes().listeners.clear();
-			},
-		});
+		const ws = await BaseWorkspace.create({ prefix: "pi-relay-", project: "project", clearEnv: ["PI_RELAY_DISABLED"], onCleanup: () => { setCredentials(undefined); credentialsRegistry().listeners.clear(); sessionModes().modes.clear(); sessionModes().listeners.clear(); } });
 		Object.assign(timing, DEFAULT_TIMING);
-		return workspace;
+		return ws;
 	}
 }
-
-/** Publishes credentials as pika would, telling every listener. */
-export const setCredentials = (url: string | undefined, options: CredentialsOptions = {}): void =>
-	setBaseCredentials(url, { token: TOKEN, ...options });
-
-/** Publishes a session's modes as swarm mode would, telling every listener. */
+export const setCredentials = (url: string | undefined, options: CredentialsOptions = {}): void => setBaseCredentials(url, { token: TOKEN, ...options });
 export function setModes(sessionId: string, ...modes: string[]): void {
-	const registry = sessionModes();
-	if (modes.length) registry.modes.set(sessionId, new Set(modes));
-	else registry.modes.delete(sessionId);
-	for (const listener of [...registry.listeners]) listener(sessionId);
+	const r = sessionModes();
+	if (modes.length) r.modes.set(sessionId, new Set(modes)); else r.modes.delete(sessionId);
+	for (const l of [...r.listeners]) l(sessionId);
 }
 
 export interface Sent { message: { customType: string; content: unknown; display?: boolean; details?: unknown }; options: unknown }
-
 export interface SessionOptions {
-	workspace: Workspace;
-	/** Extension factories loaded after relay. */
-	extensions?: ExtensionFactory[];
-	/** Extension factories loaded before relay, as swarm mode is. */
-	extensionsBefore?: ExtensionFactory[];
-	/** Leave relay out, for example when it loads by path instead. */
-	noRelay?: boolean;
-	extensionPaths?: string[];
-	sessionManager?: SessionManager;
-	cwd?: string;
-	faux?: FauxProviderHandle;
-	mode?: ExtensionContext["mode"];
-	ui?: ExtensionUIContext;
-	/** Makes relay's `pi.sendMessage` throw while it returns true, as a stale runtime would. */
-	failSend?: () => boolean;
-	/** How many recent tokens `session.compact()` keeps; 1 compacts away everything before the last turn. */
-	keepRecentTokens?: number;
+	workspace: Workspace; extensions?: ExtensionFactory[]; extensionsBefore?: ExtensionFactory[]; noRelay?: boolean; extensionPaths?: string[];
+	sessionManager?: SessionManager; cwd?: string; faux?: FauxProviderHandle; mode?: ExtensionContext["mode"]; ui?: ExtensionUIContext; failSend?: () => boolean; keepRecentTokens?: number;
+}
+export interface Harness extends BaseHarness { sent: Sent[]; readonly id: string; ask(prompt: string, ...replies: ReplySpec[]): Promise<void> }
+export interface NotedHarness extends Harness { notes: RecordingUI; note(cmd?: string): Promise<NonNullable<RecordingUI["last"]>> }
+export type OpenOptions = Partial<Omit<SessionOptions, "workspace">> & { workspace?: Workspace };
+export interface RelaySuiteOptions { base?: string; credentials?: boolean; beforeEach?: (env: { workspace: Workspace; relay: FakeRelay }) => void | Promise<void>; beforeCleanup?: () => void | Promise<void>; afterCleanup?: () => void | Promise<void> }
+export interface RelaySuite {
+	readonly workspace: Workspace; readonly relay: FakeRelay;
+	open(options?: OpenOptions | RecordingUI): Promise<Harness>; online(options?: OpenOptions | RecordingUI): Promise<Harness>;
+	noted(options?: OpenOptions & { waitOnline?: boolean }): Promise<NotedHarness>; track<T extends Harness>(harness: T): T;
+	welcomed(id: string): FakeRelay["connections"]; pushReply(h: Harness, msg: PushedMessage, reply: string): Promise<string>;
 }
 
-export interface Harness extends BaseHarness {
-	/** Every `pi.sendMessage` relay made, with its options. */
-	sent: Sent[];
-}
-
-/** Wraps `pi` so the test sees every `sendMessage` relay makes, and can make it fail. */
-function spying(pi: ExtensionAPI, sent: Sent[], fail?: () => boolean): ExtensionAPI {
-	return new Proxy(pi, {
-		get(target, name, receiver) {
-			if (name === "sendMessage") {
-				return (message: Sent["message"], options?: unknown) => {
-					if (fail?.()) throw new Error("sendMessage failed");
-					sent.push({ message, options });
-					return target.sendMessage(message as never, options as never);
-				};
-			}
-			const value = Reflect.get(target, name, receiver);
-			return typeof value === "function" ? value.bind(target) : value;
-		},
-	});
-}
-
-/** A real pi session runtime with relay, the faux provider, and session replacement wired as in pi. */
+const spying = (pi: ExtensionAPI, sent: Sent[], fail?: () => boolean): ExtensionAPI => new Proxy(pi, {
+	get(target, name, receiver) {
+		if (name === "sendMessage") return (message: Sent["message"], options?: unknown) => { if (fail?.()) throw new Error("sendMessage failed"); sent.push({ message, options }); return target.sendMessage(message as never, options as never); };
+		const v = Reflect.get(target, name, receiver);
+		return typeof v === "function" ? v.bind(target) : v;
+	},
+});
 export async function startSession(options: SessionOptions): Promise<Harness> {
 	const sent: Sent[] = [];
-	const base = await startBaseSession({
-		...options,
-		provider: "relay-test",
-		models: ["test", "other"],
-		extensions: [
-			...(options.extensionsBefore ?? []),
-			...(options.noRelay ? [] : [(pi: ExtensionAPI) => relayExtension(spying(pi, sent, options.failSend))]),
-			...(options.extensions ?? []),
-		],
-	});
-	return {
-		runtime: base.runtime, faux: base.faux, errors: base.errors, sent,
-		get session() { return base.runtime.session; },
-		shutdown: () => base.shutdown(),
-	};
+	const base = await startBaseSession({ ...options, provider: "relay-test", models: ["test", "other"], extensions: [...(options.extensionsBefore ?? []), ...(options.noRelay ? [] : [(pi: ExtensionAPI) => relayExtension(spying(pi, sent, options.failSend))]), ...(options.extensions ?? [])] });
+	return { runtime: base.runtime, faux: base.faux, errors: base.errors, sent, get session() { return base.runtime.session; }, get id() { return base.runtime.session.sessionId; }, ask: (prompt, ...replies) => { if (replies.length) base.faux.setResponses(replies.map(replyMsg)); return base.runtime.session.prompt(prompt); }, shutdown: () => base.shutdown() };
 }
 
-/** What a session's relay instance says of itself: "online", or why it is offline. */
-export const relayStatus = (sessionId: string): string | undefined =>
-	[...shared().members.values()].find((member) => member.sessionId === sessionId)?.member.status();
+export const relayStatus = (sessionId: string): string | undefined => [...shared().members.values()].find((m) => m.sessionId === sessionId)?.member.status();
+export const waitOnline = (server: { online(id: string): unknown }, id: string) => waitFor(() => server.online(id) !== undefined && relayStatus(id) === "online", 5_000, `${id} online`);
+export const waitOffline = (server: { online(id: string): unknown }, id: string) => waitFor(() => server.online(id) === undefined, 5_000, `${id} offline`);
 
-/** Waits until the server welcomed the session and the session processed the welcome. */
-export async function waitOnline(server: { online(id: string): unknown }, sessionId: string): Promise<void> {
-	await waitFor(() => server.online(sessionId) !== undefined && relayStatus(sessionId) === "online", 5_000, `${sessionId} online`);
-}
-
-export type OpenOptions = Partial<Omit<SessionOptions, "workspace">> & { workspace?: Workspace };
-
-export interface RelaySuiteOptions {
-	/** Base path passed to `relay.start(base)`; default `""`. */
-	base?: string;
-	/** Publish `setCredentials(relay.url)` in `beforeEach`; default `true`. */
-	credentials?: boolean;
-	/** Runs at the end of `beforeEach`, after `workspace`, `relay`, and optional credentials are ready. */
-	beforeEach?: (env: { workspace: Workspace; relay: FakeRelay }) => void | Promise<void>;
-	/** Runs at the start of `afterEach`, before harnesses shut down and `relay`/`workspace` stop. */
-	beforeCleanup?: () => void | Promise<void>;
-	/** Runs at the end of `afterEach`, after harnesses shut down and `relay`/`workspace` stop. */
-	afterCleanup?: () => void | Promise<void>;
-}
-
-export interface RelaySuite {
-	readonly workspace: Workspace;
-	readonly relay: FakeRelay;
-	/** Starts a tracked session in the current test's workspace. */
-	open(options?: OpenOptions | RecordingUI): Promise<Harness>;
-	/** Starts a tracked session and waits until the fake relay welcomes it. */
-	online(options?: OpenOptions | RecordingUI): Promise<Harness>;
-	/** Registers a harness created outside `open()`/`online()` so `afterEach` shuts it down. */
-	track<T extends Harness>(harness: T): T;
-}
-
-/** Registers `beforeEach`/`afterEach` for a workspace, fake relay, and tracked session harnesses. */
 export function relaySuite(options: RelaySuiteOptions = {}): RelaySuite {
-	let workspace: Workspace | undefined;
-	let relay: FakeRelay | undefined;
+	let workspace: Workspace | undefined; let relay: FakeRelay | undefined;
 	const tracked = new Set<Harness>();
-
-	const currentWorkspace = () => {
-		if (!workspace) throw new Error("relaySuite used outside a test");
-		return workspace;
+	const need = <T>(v: T | undefined): T => { if (!v) throw new Error("relaySuite used outside a test"); return v; };
+	const track = <T extends Harness>(h: T): T => (tracked.add(h), h);
+	const open = async (opts?: OpenOptions | RecordingUI) => track(await startSession({ workspace: need(workspace), ...(opts instanceof RecordingUI ? { ui: opts.context() } : opts) }));
+	const online = async (opts?: OpenOptions | RecordingUI) => { const h = await open(opts); await waitOnline(need(relay), h.id); return h; };
+	const noted = async (opts: OpenOptions & { waitOnline?: boolean } = {}): Promise<NotedHarness> => {
+		const notes = new RecordingUI();
+		const h = await (opts.waitOnline === false ? open : online)({ ...opts, ui: notes.context() });
+		return Object.assign(h, { notes, note: async (cmd = "/relay") => { await h.session.prompt(cmd); return notes.last!; } });
 	};
-	const currentRelay = () => {
-		if (!relay) throw new Error("relaySuite used outside a test");
-		return relay;
-	};
-
-	const track = <T extends Harness>(harness: T): T => {
-		tracked.add(harness);
-		return harness;
-	};
-	const toSessionOptions = (sessionOptions?: OpenOptions | RecordingUI): OpenOptions =>
-		sessionOptions instanceof RecordingUI ? { ui: sessionOptions.context() } : (sessionOptions ?? {});
-	const open = async (sessionOptions?: OpenOptions | RecordingUI): Promise<Harness> =>
-		track(await startSession({ workspace: currentWorkspace(), ...toSessionOptions(sessionOptions) }));
-	const online = async (sessionOptions?: OpenOptions | RecordingUI): Promise<Harness> => {
-		const h = await open(sessionOptions);
-		await waitOnline(currentRelay(), h.session.sessionId);
-		return h;
-	};
-
-	beforeEach(async () => {
-		workspace = await Workspace.create();
-		relay = await new FakeRelay().start(options.base);
-		if (options.credentials !== false) setCredentials(relay.url);
-		await options.beforeEach?.({ workspace, relay });
-	});
-
+	beforeEach(async () => { workspace = await Workspace.create(); relay = await new FakeRelay().start(options.base); if (options.credentials !== false) setCredentials(relay.url); await options.beforeEach?.({ workspace, relay }); });
 	afterEach(async () => {
-		try {
-			await options.beforeCleanup?.();
-			const toClose = [...tracked];
-			tracked.clear();
-			for (const h of toClose) await h.shutdown();
-		} finally {
-			const current = relay;
-			const dir = workspace;
-			relay = undefined;
-			workspace = undefined;
-			try {
-				await current?.stop();
-			} finally {
-				try {
-					await dir?.cleanup();
-				} finally {
-					await options.afterCleanup?.();
-				}
-			}
-		}
+		const [r, w, list] = [relay, workspace, [...tracked]];
+		tracked.clear();
+		try { await options.beforeCleanup?.(); for (const h of list) await h.shutdown(); }
+		finally { relay = workspace = undefined; try { await r?.stop(); } finally { try { await w?.cleanup(); } finally { await options.afterCleanup?.(); } } }
+		for (const h of list) expect(h.errors).toEqual([]);
 	});
-
 	return {
-		get workspace() { return currentWorkspace(); },
-		get relay() { return currentRelay(); },
-		open,
-		online,
-		track,
+		get workspace() { return need(workspace); }, get relay() { return need(relay); }, open, online, noted, track,
+		welcomed: (id) => need(relay).connections.filter((c) => c.hello?.id === id && c.welcomed),
+		pushReply: async (h, msg, reply) => { setReplies(h, reply); const id = await need(relay).pushAck(h.id, msg); await waitReply(h, reply); return id; },
 	};
 }
 
-export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+export const setReplies = (h: Harness, ...items: ReplySpec[]) => h.faux.setResponses(items.map(replyMsg));
+export const appendReplies = (h: Harness, ...items: ReplySpec[]) => h.faux.appendResponses(items.map(replyMsg));
+export const textOf = (message: unknown): string => { const c = (message as { content?: unknown } | undefined)?.content; return typeof c === "string" ? c : Array.isArray(c) ? c.map((p: { type?: string; text?: string }) => (p.type === undefined || p.type === "text") ? p.text ?? "" : "").join("") : ""; };
+export const texts = (session: AgentSession, role: string): string[] => session.messages.filter((m) => m.role === role).map(textOf);
+export const waitReply = (h: Harness, text: string, timeoutMs = 5_000) => waitFor(() => texts(h.session, "assistant").includes(text), timeoutMs, text);
+export const sentOf = (h: Harness, customType: string) => h.sent.filter((s) => s.message.customType === customType);
+export const relayMsgs = (h: Harness) => h.session.messages.filter((m) => m.role === "custom" && (m as { customType?: string }).customType === MESSAGE_TYPE);
+export const customEntries = (h: Harness, customType: string) => h.session.sessionManager.getEntries().filter((e) => e.type === "custom" && e.customType === customType);
+export const branchCustom = (h: Harness, type: "custom" | "custom_message", customType: string) => h.session.sessionManager.getBranch().filter((e) => e.type === type && e.customType === customType);
+export const toolResults = (h: Harness, tool: string) => h.session.messages.filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => { const r = m as { content: { text?: string }[]; isError: boolean }; return { text: r.content.map((p) => p.text ?? "").join(""), isError: r.isError }; });
+export async function runTool(h: Harness, name: string, args: ToolArgs, prompt = name, after = "done") { queueToolCall(h, name, args, after); await h.session.prompt(prompt); return toolResults(h, name).at(-1)!; }
+export const statusLines = (h: Harness) => toolResults(h, "relay_status").at(-1)!.text.split("\n").map((l) => l.replace(/, sent \d+s ago/, ""));
 
-/** The text of every message of a role in the session, in order. */
-export function texts(session: AgentSession, role: string): string[] {
-	return session.messages.filter((message) => message.role === role).map((message) => {
-		const content = (message as { content?: unknown }).content;
-		if (typeof content === "string") return content;
-		return Array.isArray(content) ? content.map((part: { type?: string; text?: string }) => part.type === "text" ? part.text ?? "" : "").join("") : "";
-	});
+export function gate(reply: AssistantMessage | string = "first answer", onCall?: (ctx: { messages: Message[] }, opts?: Record<string, unknown>) => void) {
+	let release!: () => void; let started!: () => void;
+	const [released, begun] = [new Promise<void>((r) => { release = r; }), new Promise<void>((r) => { started = r; })];
+	return { step: (async (ctx, opts) => { onCall?.(ctx, opts as Record<string, unknown> | undefined); started(); await released; return replyMsg(reply) as AssistantMessage; }) as FauxResponseFactory, release, started: begun };
 }
+export async function busyTurn(h: Harness, first: AssistantMessage | string, rest: ReplySpec[] = [], promptText = "work on something", onCall?: (ctx: { messages: Message[] }, opts?: Record<string, unknown>) => void) {
+	const g = gate(first, onCall);
+	const prompt = h.ask(promptText, g.step, ...rest);
+	await g.started;
+	return { ...g, prompt, finish: async (waitForReply?: string) => { g.release(); await prompt; if (waitForReply) await waitReply(h, waitForReply); } };
+}
+let fakeEntryId = 0;
+export const fakeEntries = {
+	user: (text = "hi"): SessionEntry => ({ type: "message", id: `e${++fakeEntryId}`, parentId: null, timestamp: "", message: { role: "user", content: text, timestamp: 0 } }) as SessionEntry,
+	customMsg: (customType: string, details: unknown): SessionEntry => ({ type: "custom_message", id: `e${++fakeEntryId}`, parentId: null, timestamp: "", customType, content: "", display: false, details }) as SessionEntry,
+	compaction: (firstKeptEntryId: string): SessionEntry => ({ type: "compaction", id: `e${++fakeEntryId}`, parentId: null, timestamp: "", summary: "s", firstKeptEntryId, tokensBefore: 1 }) as SessionEntry,
+};

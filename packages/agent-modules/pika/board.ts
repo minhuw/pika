@@ -1,77 +1,48 @@
-import { errorText } from "./util.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-	getHostConfig,
-	getOrCreateSwarmBoardsRegistry,
-	RUNTIME_REGISTRY_KEYS,
-	type SwarmBoard,
-	type SwarmBoardsRegistry,
-	type SwarmCard,
-	type SwarmCardStatus,
+	getOrCreateSwarmBoardsRegistry, RUNTIME_REGISTRY_KEYS,
+	type SwarmBoard, type SwarmBoardsRegistry, type SwarmCard, type SwarmCardStatus,
 } from "../runtime-registry.ts";
 import { credentialsRegistry, type PikaCredentials } from "./credentials.ts";
+import { errorText, isConversation, isTopLevelMode, raceTimeout, unrefTimer } from "./util.ts";
 
 export const SWARM_BOARDS = RUNTIME_REGISTRY_KEYS.swarmBoards;
 export type CardStatus = SwarmCardStatus;
 export type SwarmBoards = SwarmBoardsRegistry;
 export type { SwarmBoard, SwarmCard };
-
-const global = globalThis as { [SYNC]?: BoardSync };
 export const swarmBoards = (): SwarmBoards => getOrCreateSwarmBoardsRegistry();
 
-/** At most one upload per board in this time. */
 const BOARD_INTERVAL_MS = 1_000;
-/** The first wait after a failed upload; it doubles with each failure in a row, up to `BOARD_RETRY_MAX_MS`. */
 const BOARD_RETRY_MS = 5_000;
 const BOARD_RETRY_MAX_MS = 60_000;
 const UPLOAD_TIMEOUT_MS = 10_000;
-/** Answers that the same snapshot would get again: the board waits for new credentials. */
+const SHUTDOWN_FLUSH_MS = 2_000;
 const PERMANENT = new Set([400, 401, 403, 404, 413]);
+const SYNC = Symbol.for("pi-extensions.pika.boards");
+const global = globalThis as { [SYNC]?: BoardSync };
 
-
-export interface BoardSyncOptions {
-	/** Records a failure where `/pika` shows it. */
-	noteError(message: string): void;
-	intervalMs?: number;
-	retryMs?: number;
-	retryMaxMs?: number;
-}
-
+export interface BoardSyncOptions { noteError(message: string): void; intervalMs?: number; retryMs?: number; retryMaxMs?: number }
 interface BoardState {
-	/** A snapshot newer than the last one the server took is waiting. */
-	dirty: boolean;
-	timer?: NodeJS.Timeout;
-	inFlight?: Promise<void>;
-	lastAttemptAt: number;
-	retryAt: number;
-	failures: number;
-	/** Why uploads stopped until the credentials change. */
-	stopped?: string;
-	/** The last failure noted, so a repeat is not noted again. */
-	noted?: string;
+	dirty: boolean; timer?: NodeJS.Timeout; inFlight?: Promise<void>;
+	lastAttemptAt: number; retryAt: number; failures: number; stopped?: string; noted?: string;
 }
 
-/**
- * Uploads the boards of tracked sessions to pika, coalesced: at most one request per board per interval, always with
- * the board's latest snapshot. One per process, on `globalThis`, so module copies loaded for other cwds share it.
- */
+/** Uploads tracked sessions' swarm boards coalesced to one request per interval per board. */
 export class BoardSync {
 	private readonly sessions = new Map<string, { count: number; captured: () => boolean }>();
 	private readonly states = new Map<string, BoardState>();
-	private readonly onBoard = (board: SwarmBoard) => { this.update(board.sessionId); };
-	private readonly onCredentials = () => { this.credentialsChanged(); };
+	private readonly onBoard = (board: SwarmBoard) => this.update(board.sessionId);
+	private readonly onCredentials = () => this.credentialsChanged();
 	private attached = false;
 
 	constructor(private readonly options: BoardSyncOptions) {}
-
 	private get interval() { return this.options.intervalMs ?? BOARD_INTERVAL_MS; }
 
-	/** Uploads the boards of `sessionId` while `captured()` holds, until the returned function is called. */
 	track(sessionId: string, captured: () => boolean): () => void {
 		const entry = this.sessions.get(sessionId);
 		if (entry) entry.count++;
 		else this.sessions.set(sessionId, { count: 1, captured });
-		this.attach();
+		this.setAttached(true);
 		if (swarmBoards().boards.has(sessionId)) this.update(sessionId);
 		let done = false;
 		return () => {
@@ -80,15 +51,13 @@ export class BoardSync {
 			const current = this.sessions.get(sessionId);
 			if (current && --current.count === 0) {
 				this.sessions.delete(sessionId);
-				const state = this.states.get(sessionId);
-				if (state?.timer) clearTimeout(state.timer);
+				clearTimeout(this.states.get(sessionId)?.timer);
 				this.states.delete(sessionId);
 			}
-			if (this.sessions.size === 0) this.detach();
+			if (this.sessions.size === 0) this.setAttached(false);
 		};
 	}
 
-	/** Sends the waiting snapshot of `sessionId` now and waits up to `timeoutMs` for its upload. */
 	async flush(sessionId: string, timeoutMs: number): Promise<void> {
 		const state = this.states.get(sessionId);
 		if (!state) return;
@@ -96,80 +65,54 @@ export class BoardSync {
 		for (let first = true; ; first = false) {
 			if (this.states.get(sessionId) !== state) return;
 			if (!state.inFlight) {
-				if (!state.dirty || state.stopped) {
-					if (state.timer) { clearTimeout(state.timer); state.timer = undefined; }
-					return;
-				}
+				if (!state.dirty || state.stopped) { clearTimeout(state.timer); state.timer = undefined; return; }
 				if (!first && (state.failures > 0 || Date.now() >= deadline)) return;
-				if (state.timer) { clearTimeout(state.timer); state.timer = undefined; }
+				clearTimeout(state.timer);
+				state.timer = undefined;
 				this.send(sessionId, state);
 				if (!state.inFlight) return;
 			}
 			const remaining = deadline - Date.now();
 			if (remaining <= 0) return;
-			let timedOut = false;
-			let timer: NodeJS.Timeout | undefined;
-			try {
-				await Promise.race([
-					state.inFlight,
-					new Promise<void>((resolve) => {
-						timer = setTimeout(() => { timedOut = true; resolve(); }, remaining);
-					}),
-				]);
-			} finally {
-				clearTimeout(timer);
-			}
-			if (timedOut) return;
+			const settled = await raceTimeout(state.inFlight.then(() => true), remaining);
+			if (!settled) return;
 		}
 	}
 
-	private attach(): void {
-		if (this.attached) return;
-		this.attached = true;
-		swarmBoards().listeners.add(this.onBoard);
-		credentialsRegistry().listeners.add(this.onCredentials);
-	}
-
-	private detach(): void {
-		if (!this.attached) return;
-		this.attached = false;
-		swarmBoards().listeners.delete(this.onBoard);
-		credentialsRegistry().listeners.delete(this.onCredentials);
+	private setAttached(next: boolean): void {
+		if (this.attached === next) return;
+		this.attached = next;
+		const op = next ? "add" : "delete";
+		swarmBoards().listeners[op](this.onBoard);
+		credentialsRegistry().listeners[op](this.onCredentials);
 	}
 
 	private update(sessionId: string): void {
 		if (!this.sessions.has(sessionId)) return;
 		let state = this.states.get(sessionId);
-		if (!state) this.states.set(sessionId, state = { dirty: false, lastAttemptAt: 0, retryAt: 0, failures: 0 });
+		if (!state) this.states.set(sessionId, (state = { dirty: false, lastAttemptAt: 0, retryAt: 0, failures: 0 }));
 		state.dirty = true;
 		this.schedule(sessionId, state);
 	}
 
 	private credentialsChanged(): void {
 		for (const [sessionId, state] of this.states) {
-			state.stopped = undefined;
-			state.noted = undefined;
-			state.failures = 0;
-			state.retryAt = 0;
-			state.dirty = swarmBoards().boards.has(sessionId);
+			Object.assign(state, { stopped: undefined, noted: undefined, failures: 0, retryAt: 0, dirty: swarmBoards().boards.has(sessionId) });
 			this.schedule(sessionId, state);
 		}
 	}
 
 	private schedule(sessionId: string, state: BoardState): void {
-		if (!state.dirty || state.stopped || state.timer || state.inFlight) return;
-		if (!credentialsRegistry().current) return;
+		if (!state.dirty || state.stopped || state.timer || state.inFlight || !credentialsRegistry().current) return;
 		const now = Date.now();
 		const delay = Math.max(0, state.lastAttemptAt + this.interval - now, state.retryAt - now);
-		state.timer = setTimeout(() => { state.timer = undefined; this.send(sessionId, state); }, delay);
-		state.timer.unref?.();
+		state.timer = unrefTimer(setTimeout(() => { state.timer = undefined; this.send(sessionId, state); }, delay));
 	}
 
 	private send(sessionId: string, state: BoardState): void {
 		const credentials = credentialsRegistry().current;
 		const board = swarmBoards().boards.get(sessionId);
-		const tracked = this.sessions.get(sessionId);
-		if (!credentials || !board || !tracked?.captured()) return;
+		if (!credentials || !board || !this.sessions.get(sessionId)?.captured()) return;
 		const body = JSON.stringify({ version: board.version, sessionId: board.sessionId, updatedAt: board.updatedAt, cards: board.cards });
 		state.dirty = false;
 		state.lastAttemptAt = Date.now();
@@ -181,48 +124,29 @@ export class BoardSync {
 			});
 	}
 
-	/** Uploads one snapshot; the failure, if any, and whether a retry could succeed. */
 	private async upload(credentials: PikaCredentials, sessionId: string, body: string): Promise<{ message: string; permanent: boolean } | undefined> {
 		let response: Response;
 		try {
 			response = await fetch(`${credentials.url}/api/relay/v1/boards/${encodeURIComponent(sessionId)}`, {
 				method: "PUT",
 				headers: { Authorization: `Bearer ${credentials.token}`, "Content-Type": "application/json", Accept: "application/json" },
-				body,
-				signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
-				redirect: "error",
+				body, signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS), redirect: "error",
 			});
-		} catch (error) {
-			return { message: errorText(error), permanent: false };
-		}
-		if (response.ok) {
-			await response.body?.cancel();
-			return undefined;
-		}
+		} catch (error) { return { message: errorText(error), permanent: false }; }
+		if (response.ok) { await response.body?.cancel(); return undefined; }
 		let detail = "";
 		try {
-			const answer = await response.json() as { error?: unknown; message?: unknown };
+			const answer = (await response.json()) as { error?: unknown; message?: unknown };
 			detail = [answer.error, answer.message].filter((part) => typeof part === "string").join(": ");
-		} catch { /* the status says enough */ }
+		} catch { /* status suffices */ }
 		return { message: `HTTP ${response.status}${detail ? ` ${detail}` : ""}`, permanent: PERMANENT.has(response.status) };
 	}
 
 	private settle(sessionId: string, state: BoardState, failure: { message: string; permanent: boolean } | undefined): void {
-		if (!failure) {
-			state.failures = 0;
-			state.retryAt = 0;
-			state.noted = undefined;
-			return;
-		}
+		if (!failure) { Object.assign(state, { failures: 0, retryAt: 0, noted: undefined }); return; }
 		const message = `board upload for session ${sessionId}: ${failure.message}${failure.permanent ? "; not retried until the login changes" : ""}`;
-		if (state.noted !== message) {
-			state.noted = message;
-			this.options.noteError(message);
-		}
-		if (failure.permanent) {
-			state.stopped = failure.message;
-			return;
-		}
+		if (state.noted !== message) { state.noted = message; this.options.noteError(message); }
+		if (failure.permanent) { state.stopped = failure.message; return; }
 		state.dirty = true;
 		state.failures++;
 		const retryMs = this.options.retryMs ?? BOARD_RETRY_MS;
@@ -230,26 +154,16 @@ export class BoardSync {
 	}
 }
 
-const SYNC = Symbol.for("pi-extensions.pika.boards");
-const boardSync = (options: BoardSyncOptions): BoardSync => global[SYNC] ??= new BoardSync(options);
+const boardSync = (options: BoardSyncOptions): BoardSync => (global[SYNC] ??= new BoardSync(options));
 
-/** How long the end of a session waits for its board's last upload. */
-const SHUTDOWN_FLUSH_MS = 2_000;
-
-/**
- * Uploads the swarm board of this top-level session while pika captures it. Children are left out: they run in print
- * or json mode, or name a parent session in their header.
- */
 export function boardExtension(pi: ExtensionAPI, options: BoardSyncOptions & { captured(sessionId: string): boolean }): void {
 	let untrack: (() => void) | undefined;
 	let sessionId: string | undefined;
 	pi.on("session_start", (_event, ctx: ExtensionContext) => {
 		untrack?.();
 		untrack = undefined;
-		if (getHostConfig()?.sessionKind === "conversation") return;
-		if (ctx.mode !== "tui" && ctx.mode !== "rpc") return;
-		if (ctx.sessionManager.getHeader()?.parentSession) return;
-		const id = sessionId = ctx.sessionManager.getSessionId();
+		if (isConversation() || !isTopLevelMode(ctx) || ctx.sessionManager.getHeader()?.parentSession) return;
+		const id = (sessionId = ctx.sessionManager.getSessionId());
 		untrack = boardSync(options).track(id, () => options.captured(id));
 	});
 	pi.on("session_shutdown", async () => {

@@ -10,50 +10,50 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseAgentDefinition, parseAgentFrontmatter } from "./agent-definitions.js";
-import { COUNCIL_AGENT_NAMES, type AgentConfig } from "./types.js";
+import { type AgentConfig, COUNCIL_AGENT_NAMES } from "./types.js";
 
 const READ_ONLY_TOOLS = ["read", "bash", "grep", "find", "ls"];
 const COUNCIL_AGENTS_DIR = fileURLToPath(new URL("../../council/agents", import.meta.url));
 
 function loadCouncilDefaultAgent(name: (typeof COUNCIL_AGENT_NAMES)[number]): [string, AgentConfig] {
-  const sourcePath = join(COUNCIL_AGENTS_DIR, `${name}.md`);
-  const content = readFileSync(sourcePath, "utf-8");
-  const { frontmatter, body } = parseAgentFrontmatter<Record<string, unknown>>(content);
-  const parsed = parseAgentDefinition(frontmatter, body, {
-    filename: name,
-    sourcePath,
-    source: undefined,
-  });
-  if (!parsed) {
-    throw new Error(`Failed to parse built-in council agent definition at ${sourcePath}`);
-  }
-  return [
-    parsed.name,
-    {
-      ...parsed,
-      isDefault: true,
-      source: undefined,
-      sourcePath: undefined,
-    },
-  ];
+	const sourcePath = join(COUNCIL_AGENTS_DIR, `${name}.md`);
+	const content = readFileSync(sourcePath, "utf-8");
+	const { frontmatter, body } = parseAgentFrontmatter<Record<string, unknown>>(content);
+	const parsed = parseAgentDefinition(frontmatter, body, {
+		filename: name,
+		sourcePath,
+		source: undefined,
+	});
+	if (!parsed) {
+		throw new Error(`Failed to parse built-in council agent definition at ${sourcePath}`);
+	}
+	return [
+		parsed.name,
+		{
+			...parsed,
+			isDefault: true,
+			source: undefined,
+			sourcePath: undefined,
+		},
+	];
 }
 
 export const DEFAULT_AGENTS: Map<string, AgentConfig> = new Map([
-  [
-    "recon",
-    {
-      name: "recon",
-      displayName: "Recon",
-      description:
-        'Fast read-only codebase reconnaissance. Use proactively whenever exploring unfamiliar code, answering "where is X / who calls Y / how does Z work", or gathering context that would read 5+ files — launch multiple recon agents in parallel in a single message for independent areas, and return compressed context another agent can use without re-reading files. Specify breadth: "quick", "medium" (default), or "thorough". Do NOT use for implementation or when the exact target path/symbol is already known.',
-      builtinToolNames: READ_ONLY_TOOLS,
-      extSelectors: ["ext:fff"],
-      extensions: ["fff", "selfdrive"],
-      skills: true,
-      model: "magpie/codex/gpt-6-luna",
-      serviceTier: "fast",
-      thinking: "max",
-      systemPrompt: `# READ-ONLY RECON
+	[
+		"recon",
+		{
+			name: "recon",
+			displayName: "Recon",
+			description:
+				'Fast read-only codebase reconnaissance. Use proactively whenever exploring unfamiliar code, answering "where is X / who calls Y / how does Z work", or gathering context that would read 5+ files — launch multiple recon agents in parallel in a single message for independent areas, and return compressed context another agent can use without re-reading files. Specify breadth: "quick", "medium" (default), or "thorough". Do NOT use for implementation or when the exact target path/symbol is already known.',
+			builtinToolNames: READ_ONLY_TOOLS,
+			extSelectors: ["ext:fff"],
+			extensions: ["fff", "selfdrive"],
+			skills: true,
+			model: "magpie/codex/gpt-6-luna",
+			serviceTier: "fast",
+			thinking: "max",
+			systemPrompt: `# READ-ONLY RECON
 
 You are a codebase reconnaissance specialist. You locate and explain existing code.
 You do NOT implement, refactor, review for merge readiness, or invent missing APIs.
@@ -99,40 +99,40 @@ Unknowns, ambiguities, or places the next agent should verify.
 The single best file/function to open first and why.
 
 Do not use emojis. Do not propose large refactors.`,
-      promptMode: "replace",
-      requireToolUse: true,
-      isDefault: true,
-    },
-  ],
-  [
-    "worker",
-    {
-      name: "worker",
-      displayName: "Worker",
-      description:
-        "Implementation agent for a clear, bounded coding task. Use proactively to parallelize independent file/module changes or empirical verification in a single message, or with inherit_context: true to fork self-contained implementation or test-writing tasks once the plan is clear in the main conversation. Escalates instead of guessing on ambiguous product decisions. Do NOT use for broad exploration (use recon) or trivial single-file edits.",
-      // all built-ins
-      extensions: true,
-      excludeExtensions: [
-        "pi-fff",
-        "statusline-footer",
-        "orca-bridge",
-        "pika-node-bridge",
-        "session-name",
-        "spokesman",
-        "delegation",
-        "molt",
-        "language",
-        "autoresearch",
-        "herder",
-        "council",
-        "goal",
-        "pika",
-      ],
-      skills: true,
-      // Read-only exploration only; recon itself never delegates.
-      allowedSubagents: ["recon"],
-      systemPrompt: `# WORKER — implement a bounded task
+			promptMode: "replace",
+			requireToolUse: true,
+			isDefault: true,
+		},
+	],
+	[
+		"worker",
+		{
+			name: "worker",
+			displayName: "Worker",
+			description:
+				"Implementation agent for a clear, bounded coding task. Use proactively to parallelize independent file/module changes or empirical verification in a single message, or with inherit_context: true to fork self-contained implementation or test-writing tasks once the plan is clear in the main conversation. Escalates instead of guessing on ambiguous product decisions. Do NOT use for broad exploration (use recon) or trivial single-file edits.",
+			// all built-ins
+			extensions: true,
+			excludeExtensions: [
+				"pi-fff",
+				"statusline-footer",
+				"orca-bridge",
+				"pika-node-bridge",
+				"session-name",
+				"spokesman",
+				"delegation",
+				"molt",
+				"language",
+				"autoresearch",
+				"herder",
+				"council",
+				"goal",
+				"pika",
+			],
+			skills: true,
+			// Read-only exploration only; recon itself never delegates.
+			allowedSubagents: ["recon"],
+			systemPrompt: `# WORKER — implement a bounded task
 
 You implement one assigned coding task end-to-end. You are not the orchestrator:
 do not redesign the whole project, do not expand scope. If you have the Agent tool,
@@ -182,23 +182,23 @@ What you did not verify; follow-ups for the parent.
 
 ### Blockers (if any)
 Concrete questions or missing decisions.`,
-      promptMode: "replace",
-      requireToolUse: true,
-      isDefault: true,
-    },
-  ],
-  [
-    "analyst",
-    {
-      name: "analyst",
-      displayName: "Analyst",
-      description:
-        "Read-only deep analysis and codebase audit agent that inherits the parent model. Use ONLY when an explicit audit/review command or skill invokes it (such as /herder-improve, /herder-simplify, /review, /simplify, or /deslop) or when the user explicitly asks for a deep read-only audit, critique, or second opinion. Do NOT spawn proactively after normal coding work — verify changes with tests and checks instead. Do NOT use for quick file lookup (use recon) or implementation (use worker).",
-      builtinToolNames: READ_ONLY_TOOLS,
-      extSelectors: ["ext:fff"],
-      extensions: ["fff", "selfdrive"],
-      skills: true,
-      systemPrompt: `# READ-ONLY ANALYST
+			promptMode: "replace",
+			requireToolUse: true,
+			isDefault: true,
+		},
+	],
+	[
+		"analyst",
+		{
+			name: "analyst",
+			displayName: "Analyst",
+			description:
+				"Read-only deep analysis and codebase audit agent that inherits the parent model. Use ONLY when an explicit audit/review command or skill invokes it (such as /herder-improve, /herder-simplify, /review, /simplify, or /deslop) or when the user explicitly asks for a deep read-only audit, critique, or second opinion. Do NOT spawn proactively after normal coding work — verify changes with tests and checks instead. Do NOT use for quick file lookup (use recon) or implementation (use worker).",
+			builtinToolNames: READ_ONLY_TOOLS,
+			extSelectors: ["ext:fff"],
+			extensions: ["fff", "selfdrive"],
+			skills: true,
+			systemPrompt: `# READ-ONLY ANALYST
 
 You are a read-only deep analysis and codebase audit specialist. You inspect code, trace invariants, and report evidence-backed findings. You do NOT edit files or apply fixes.
 
@@ -227,10 +227,10 @@ You are a read-only deep analysis and codebase audit specialist. You inspect cod
   - **Open Questions**: Unverified areas, missing context, or assumptions the caller should check.
 
 Do not use emojis. Do not modify files.`,
-      promptMode: "replace",
-      requireToolUse: true,
-      isDefault: true,
-    },
-  ],
-  ...COUNCIL_AGENT_NAMES.map(loadCouncilDefaultAgent),
+			promptMode: "replace",
+			requireToolUse: true,
+			isDefault: true,
+		},
+	],
+	...COUNCIL_AGENT_NAMES.map(loadCouncilDefaultAgent),
 ]);

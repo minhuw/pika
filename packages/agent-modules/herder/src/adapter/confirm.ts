@@ -2,10 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getStructuredUiRequest, RUNTIME_REGISTRY_KEYS } from "../../../runtime-registry.ts";
 
 export const STRUCTURED_UI_KEY = RUNTIME_REGISTRY_KEYS.structuredUi;
-
-/** A deliberate yes or no, or undefined when the dialog closed without an answer (dismissed or aborted). */
 export type Answer = boolean | undefined;
-
 export type GoalChoice = "approve" | "reject" | "reject_note";
 export type GoalReviewOutcome = { choice: "approve" | "reject"; note?: string } | undefined;
 
@@ -18,41 +15,32 @@ export interface HerderReviewPayload {
 	footerNote?: string;
 }
 
+const boolToken = (value: unknown): Answer =>
+	typeof value === "boolean" ? value : value === "approve" || value === "yes" ? true : value === "reject" || value === "no" ? false : undefined;
+
 function normalizeBooleanAnswer(raw: unknown): Answer {
-	if (typeof raw === "boolean") return raw;
-	if (raw === "approve" || raw === "yes") return true;
-	if (raw === "reject" || raw === "no") return false;
-	if (raw && typeof raw === "object") {
-		const record = raw as { approved?: unknown; confirmed?: unknown; decision?: unknown; choice?: unknown; action?: unknown };
-		if (typeof record.approved === "boolean") return record.approved;
-		if (typeof record.confirmed === "boolean") return record.confirmed;
-		const token = record.decision ?? record.choice ?? record.action;
-		if (typeof token === "boolean") return token;
-		if (token === "approve" || token === "yes") return true;
-		if (token === "reject" || token === "no") return false;
-	}
-	return undefined;
+	const direct = boolToken(raw);
+	if (direct !== undefined) return direct;
+	if (!raw || typeof raw !== "object") return undefined;
+	const r = raw as { approved?: unknown; confirmed?: unknown; decision?: unknown; choice?: unknown; action?: unknown };
+	return typeof r.approved === "boolean" ? r.approved : typeof r.confirmed === "boolean" ? r.confirmed : boolToken(r.decision ?? r.choice ?? r.action);
 }
 
 function normalizeGoalChoice(raw: unknown): { choice: GoalChoice; note?: string } | undefined {
 	if (raw === true || raw === "approve") return { choice: "approve" };
 	if (raw === false || raw === "reject") return { choice: "reject" };
 	if (raw === "reject_note") return { choice: "reject_note" };
-	if (raw && typeof raw === "object") {
-		const record = raw as { decision?: unknown; choice?: unknown; action?: unknown; approved?: unknown; note?: unknown };
-		const note = typeof record.note === "string" ? record.note : undefined;
-		const token = record.decision ?? record.choice ?? record.action;
-		if (token === "approve" || record.approved === true) return { choice: "approve" };
-		if (token === "reject_note") return { choice: "reject_note", ...(note !== undefined ? { note } : {}) };
-		if (token === "reject" || record.approved === false) return { choice: "reject", ...(note !== undefined ? { note } : {}) };
-	}
+	if (!raw || typeof raw !== "object") return undefined;
+	const r = raw as { decision?: unknown; choice?: unknown; action?: unknown; approved?: unknown; note?: unknown };
+	const note = typeof r.note === "string" ? { note: r.note } : {};
+	const token = r.decision ?? r.choice ?? r.action;
+	if (token === "approve" || r.approved === true) return { choice: "approve" };
+	if (token === "reject_note") return { choice: "reject_note", ...note };
+	if (token === "reject" || r.approved === false) return { choice: "reject", ...note };
 	return undefined;
 }
 
-async function requestHerderReview(
-	payload: HerderReviewPayload,
-	signal: AbortSignal | undefined,
-): Promise<{ handled: boolean; value?: unknown }> {
+async function requestHerderReview(payload: HerderReviewPayload, signal: AbortSignal | undefined): Promise<{ handled: boolean; value?: unknown }> {
 	const request = getStructuredUiRequest();
 	if (!request) return { handled: false };
 	if (signal?.aborted) return { handled: true, value: undefined };
@@ -64,38 +52,25 @@ async function requestHerderReview(
 	}
 }
 
-/**
- * Confirmation prompt: routes through `Symbol.for("pi-pika.structured-ui")` (`herder_review`) when present,
- * falling back cleanly to headless `ctx.ui.confirm`.
- */
-export async function confirmLong(ctx: ExtensionContext, title: string, body: string, signal?: AbortSignal): Promise<Answer> {
+async function confirmReview(ctx: ExtensionContext, payload: HerderReviewPayload, fallbackBody: string, signal?: AbortSignal): Promise<Answer> {
 	if (signal?.aborted) return undefined;
-	const structured = await requestHerderReview({ variant: "confirm", title, body }, signal);
-	if (structured.handled) return normalizeBooleanAnswer(structured.value);
-	return ctx.ui.confirm(title, body, { signal });
+	const structured = await requestHerderReview(payload, signal);
+	return structured.handled ? normalizeBooleanAnswer(structured.value) : ctx.ui.confirm(payload.title, fallbackBody, { signal });
 }
 
-/**
- * Confirms delivery: routes through `Symbol.for("pi-pika.structured-ui")` (`herder_review`) when present,
- * falling back cleanly to headless `ctx.ui.confirm`.
- */
-export async function confirmDelivery(ctx: ExtensionContext, title: string, summary: string, signal?: AbortSignal): Promise<Answer> {
-	if (signal?.aborted) return undefined;
-	const structured = await requestHerderReview({ variant: "delivery", title, summary }, signal);
-	if (structured.handled) return normalizeBooleanAnswer(structured.value);
-	return ctx.ui.confirm(title, summary, { signal });
-}
+export const confirmLong = (ctx: ExtensionContext, title: string, body: string, signal?: AbortSignal): Promise<Answer> =>
+	confirmReview(ctx, { variant: "confirm", title, body }, body, signal);
 
-/**
- * Reviews `goal.md`: routes through `Symbol.for("pi-pika.structured-ui")` (`herder_review`) when present,
- * falling back cleanly to headless `ctx.ui.confirm`.
- */
+export const confirmDelivery = (ctx: ExtensionContext, title: string, summary: string, signal?: AbortSignal): Promise<Answer> =>
+	confirmReview(ctx, { variant: "delivery", title, summary }, summary, signal);
+
+const rejectWith = (note?: string): GoalReviewOutcome => {
+	const trimmed = note?.trim();
+	return trimmed ? { choice: "reject", note: trimmed } : { choice: "reject" };
+};
+
 export async function reviewGoal(
-	ctx: ExtensionContext,
-	title: string,
-	goalMarkdown: string,
-	footerNote = "The goal is frozen once approved.",
-	signal?: AbortSignal,
+	ctx: ExtensionContext, title: string, goalMarkdown: string, footerNote = "The goal is frozen once approved.", signal?: AbortSignal,
 ): Promise<GoalReviewOutcome> {
 	if (signal?.aborted) return undefined;
 	const structured = await requestHerderReview({ variant: "goal", title, goalMarkdown, footerNote }, signal);
@@ -103,24 +78,13 @@ export async function reviewGoal(
 		const normalized = normalizeGoalChoice(structured.value);
 		if (!normalized) return undefined;
 		if (normalized.choice === "approve") return { choice: "approve" };
-		if (normalized.choice === "reject") {
-			const trimmed = normalized.note?.trim();
-			return trimmed ? { choice: "reject", note: trimmed } : { choice: "reject" };
-		}
-		if (normalized.note !== undefined) {
-			const trimmed = normalized.note.trim();
-			return trimmed ? { choice: "reject", note: trimmed } : { choice: "reject" };
-		}
+		if (normalized.choice === "reject" || normalized.note !== undefined) return rejectWith(normalized.note);
 		const rawNote = typeof ctx.ui.input === "function"
 			? await ctx.ui.input("What should change in goal.md?", "a note for the agent", { signal })
 			: undefined;
-		if (signal?.aborted) return undefined;
-		const note = rawNote?.trim();
-		return note ? { choice: "reject", note } : { choice: "reject" };
+		return signal?.aborted ? undefined : rejectWith(rawNote);
 	}
-
 	const body = footerNote ? `${goalMarkdown.trim()}\n\n${footerNote}` : goalMarkdown.trim();
 	const confirmed = await ctx.ui.confirm(title, body, { signal });
-	if (signal?.aborted) return undefined;
-	return { choice: confirmed ? "approve" : "reject" };
+	return signal?.aborted ? undefined : { choice: confirmed ? "approve" : "reject" };
 }

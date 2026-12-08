@@ -3,21 +3,19 @@ import { describe, expect, it } from "vitest";
 import { stepKey } from "../../src/journal/keys.ts";
 import { baseRef, herderRoot, integrationRef, isRunId, newRunId, refPrefix, runPaths, stepRef, worktreePath } from "../../src/run/paths.ts";
 
-const common = "/repo/.git";
-const runId = "20260102-030405-0a1b";
+const common = "/repo/.git", runId = "20260102-030405-0a1b";
 
 describe("paths", () => {
 	it("generates UTC run ids", () => {
 		const id = newRunId(new Date(Date.UTC(2026, 0, 2, 3, 4, 5)));
 		expect(id).toMatch(/^20260102-030405-[0-9a-f]{4}$/);
-		expect(isRunId(id)).toBe(true);
-		expect(isRunId(newRunId())).toBe(true);
+		expect(isRunId(id) && isRunId(newRunId())).toBe(true);
 		for (const bad of ["", "20260102-030405-0A1B", "20260102-030405-0a1", "../20260102-030405-0a1b", "20260102-030405-0a1b/x"]) expect(isRunId(bad), bad).toBe(false);
 	});
 
-	it("lays out the run under <common>/herder", () => {
-		expect(herderRoot(common)).toBe("/repo/.git/herder");
+	it("lays out the run under <common>/herder and names refs under refs/herder/<runId>", () => {
 		const dir = "/repo/.git/herder/runs/20260102-030405-0a1b";
+		expect(herderRoot(common)).toBe("/repo/.git/herder");
 		expect(runPaths(common, runId)).toEqual({
 			root: "/repo/.git/herder", dir,
 			goal: join(dir, "goal.md"), plan: join(dir, "plan.md"), progress: join(dir, "progress.md"), notes: join(dir, "notes.md"),
@@ -26,9 +24,6 @@ describe("paths", () => {
 		});
 		expect(worktreePath(common, runId, "integration")).toBe("/repo/.git/herder/worktrees/20260102-030405-0a1b/integration");
 		expect(worktreePath(common, runId, stepKey("../x", 0))).toMatch(/^\/repo\/\.git\/herder\/worktrees\/20260102-030405-0a1b\/[^/]+$/);
-	});
-
-	it("names refs under refs/herder/<runId>", () => {
 		expect(refPrefix(runId)).toBe("refs/herder/20260102-030405-0a1b");
 		expect(baseRef(runId)).toBe("refs/herder/20260102-030405-0a1b/base");
 		expect(integrationRef(runId)).toBe("refs/herder/20260102-030405-0a1b/integration");

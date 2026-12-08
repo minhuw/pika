@@ -1,33 +1,11 @@
-/**
- * wait-worktree-startup.test.ts — get_subagent_result(wait: true) during async
- * worktree startup (both top-level and nested).
- *
- * When an isolated subagent enters `startAgent()`, `record.status` flips to
- * `"running"` and `record.startGate` is cleared BEFORE `await createWorktree()`,
- * while `record.promise` is only attached AFTER `createWorktree()` resolves.
- * Calling `get_subagent_result(wait: true)` in that window must wait through
- * startup and then await completion (or report startup failure / respect caller
- * abort cleanly) rather than returning prematurely with "running".
- */
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { rootManager } from "./helpers/manager-probe.js";
+import { nextManager } from "./helpers/manager-probe.js";
 
-vi.mock("../src/agent-runner.js", async () => {
-  const actual = await vi.importActual<typeof import("../src/agent-runner.js")>("../src/agent-runner.js");
-  return { ...actual, runAgent: vi.fn() };
-});
-
-vi.mock("../src/worktree.js", async () => {
-  const actual = await vi.importActual<typeof import("../src/worktree.js")>("../src/worktree.js");
-  return {
-    ...actual,
-    createWorktree: vi.fn(),
-    cleanupWorktree: vi.fn(async () => ({ hasChanges: false })),
-    isWorktreeIsolationEnabled: vi.fn(() => true),
-  };
+vi.mock("../src/agent-runner.js", async (o) => ({ ...(await o<object>()), runAgent: vi.fn() }));
+vi.mock("../src/worktree.js", async (o) => {
+	const m1 = { createWorktree: vi.fn(), cleanupWorktree: vi.fn(async () => ({ hasChanges: false })) };
+	return { ...(await o<object>()), ...m1, isWorktreeIsolationEnabled: vi.fn(() => true) };
 });
 
 import { AgentManager } from "../src/agent-manager.js";
@@ -35,526 +13,220 @@ import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
 import { createNestedSubagentTools } from "../src/nested-tools.js";
 import { cleanupWorktree, createWorktree, type WorktreeInfo } from "../src/worktree.js";
+import * as fx from "./helpers/suite-b-fixtures.js";
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-const flush = async () => {
-  await new Promise((r) => setImmediate(r));
-  await new Promise((r) => setImmediate(r));
-};
-
-const textOf = (r: any): string => r.content[0].text;
-
-function makePi() {
-  const tools = new Map<string, any>();
-  const lifecycle = new Map<string, any>();
-  const pi = {
-    registerMessageRenderer: vi.fn(),
-    registerTool: vi.fn((t: any) => tools.set(t.name, t)),
-    registerCommand: vi.fn(),
-    registerEntryRenderer: vi.fn(),
-    registerFlag: vi.fn(),
-    getFlag: vi.fn(),
-    on: vi.fn((event: string, handler: any) => lifecycle.set(event, handler)),
-    events: {
-      emit: vi.fn(),
-      on: vi.fn(() => vi.fn()),
-    },
-    appendEntry: vi.fn(),
-    sendMessage: vi.fn(),
-  } as any;
-  return { pi, tools, lifecycle };
-}
-
-function makeCtx(cwd: string) {
-  return {
-    hasUI: false,
-    ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn() },
-    cwd,
-    model: undefined,
-    modelRegistry: { find: vi.fn(), getAvailable: vi.fn(() => []), getAll: vi.fn(() => []) },
-    sessionManager: { getSessionId: vi.fn(() => "s-wt"), getBranch: vi.fn(() => []) },
-    getSystemPrompt: vi.fn(() => "parent"),
-  } as any;
-}
-
-function fakeWorktree(baseDir: string, id: string): WorktreeInfo {
-  const path = join(baseDir, `wt-${id}`);
-  return { path, workPath: path, branch: `pi-agent-${id}`, baseSha: "abc1234" };
-}
-
-async function isPending(p: Promise<unknown>): Promise<boolean> {
-  const sentinel = Symbol("pending");
-  const winner = await Promise.race([
-    p.then(() => "resolved", () => "rejected"),
-    new Promise((r) => setTimeout(() => r(sentinel), 25)),
-  ]);
-  return winner === sentinel;
-}
-
+type WtGate = ReturnType<typeof fx.deferred<WorktreeInfo | undefined>>;
+type RunHandle = { prompt: string; signal?: AbortSignal; resolve: (text?: string) => void };
+const temps = fx.createTempDirs("wait-wt-startup-");
 let tempDir: string;
+let teardown: (() => Promise<void>) | undefined;
+
+const makeCtx = (cwd: string) => {
+	const sessionManager = { getSessionId: vi.fn(() => "s-wt"), getBranch: vi.fn(() => []) };
+	return fx.ctx({ cwd, modelRegistry: fx.makeModelRegistry([]), sessionManager });
+};
+const fakeWt = (id: string): WorktreeInfo => {
+	const path = join(tempDir, `wt-${id}`);
+	return { path, workPath: path, branch: `pi-agent-${id}`, baseSha: "abc1234" };
+};
+const exec = (tool: any, params: Record<string, unknown>, c: any, signal?: AbortSignal) => tool.execute("tc", params, signal, undefined, c);
+const waitTool = (tool: any, id: string, c: any, signal?: AbortSignal) => exec(tool, { agent_id: id, wait: true }, c, signal);
+const expectStatus = (res: any, status: string, part: string) => {
+	const text = fx.textOf(res);
+	expect(text).toContain(`Status: ${status}`);
+	expect(text).toContain(part);
+	expect(text).not.toContain("still running");
+};
+function mockRuns() {
+	const handles: RunHandle[] = [];
+	const ok = (text = "DONE") => ({ responseText: text, session: { dispose: vi.fn() } as any, aborted: false, steered: false });
+	const impl = (_c: any, _t: any, prompt: string, opts: any) =>
+		new Promise((res) => void handles.push({ prompt, signal: opts.signal, resolve: (t) => res(ok(t)) })) as any;
+	vi.mocked(runAgent).mockImplementation(impl);
+	return handles;
+}
+async function abortWait(tool: any, id: string, c: any) {
+	const ac = new AbortController();
+	const rm = vi.spyOn(ac.signal, "removeEventListener");
+	const onErr = (e: unknown) => (e instanceof Error ? e.name : String(e));
+	const outcome = waitTool(tool, id, c, ac.signal).then(() => "resolved", onErr);
+	ac.abort();
+	expect(await Promise.race([outcome, new Promise<string>((r) => setTimeout(() => r("timed-out"), 100))])).toBe("AbortError");
+	expect(rm).toHaveBeenCalledTimes(1);
+}
 
 beforeEach(() => {
-  tempDir = mkdtempSync(join(tmpdir(), "wait-wt-startup-"));
-  vi.mocked(runAgent).mockReset();
-  vi.mocked(createWorktree).mockReset();
-  vi.mocked(cleanupWorktree).mockReset();
-  vi.mocked(cleanupWorktree).mockResolvedValue({ hasChanges: false });
+	tempDir = temps.dir();
+	vi.mocked(runAgent).mockReset();
+	vi.mocked(createWorktree).mockReset();
+	vi.mocked(cleanupWorktree).mockReset();
+	vi.mocked(cleanupWorktree).mockResolvedValue({ hasChanges: false });
 });
-
-afterEach(() => {
-  rmSync(tempDir, { recursive: true, force: true });
+afterEach(async () => {
+	await teardown?.();
+	teardown = undefined;
+	temps.cleanup();
 });
 
 describe("top-level get_subagent_result(wait: true) during async worktree startup", () => {
-  /**
-   * Queue a worktree-isolated background agent behind saturated background
-   * slots, then finish one filler so `drainQueue()` begins `createWorktree()`
-   * while `record.promise` is still undefined.
-   */
-  async function enterQueuedWorktreeStartup(wtGate: ReturnType<typeof deferred<WorktreeInfo | undefined>>) {
-    const { pi, tools, lifecycle } = makePi();
-    subagentsExtension(pi);
-    const manager = rootManager()!;
-    const c = makeCtx(tempDir);
+	function bootTop(wtGate: WtGate) {
+		const { pi, tools, lifecycle } = fx.makePi();
+		const getManager = nextManager();
+		subagentsExtension(pi);
+		teardown = () => lifecycle.get("session_shutdown")?.();
+		const manager = getManager()!;
+		const c = makeCtx(tempDir);
+		const runs = mockRuns();
+		vi.mocked(createWorktree).mockImplementationOnce(() => wtGate.promise);
+		return { tools, manager, c, runs, getRes: tools.get("get_subagent_result") };
+	}
 
-    const runResolvers: Array<{ prompt: string; signal?: AbortSignal; resolve: (text?: string) => void }> = [];
-    vi.mocked(runAgent).mockImplementation(
-      (_ctx, _type, prompt, options) =>
-        new Promise((resolve) => {
-          runResolvers.push({
-            prompt,
-            signal: options.signal,
-            resolve: (text = "DONE") =>
-              resolve({
-                responseText: text,
-                session: { dispose: vi.fn() } as any,
-                aborted: false,
-                steered: false,
-              }),
-          });
-        }) as any,
-    );
+	async function setupQueued(wtGate: WtGate, prompt = "wt-task", releaseSlot = true) {
+		const env = bootTop(wtGate);
+		for (let i = 0; i < env.manager.getMaxConcurrent(); i++) {
+			const p = { prompt: `fill-${i}`, description: `fill ${i}`, subagent_type: "worker", run_in_background: true };
+			await exec(env.tools.get("Agent"), p, env.c);
+		}
+		const wtParams = { prompt, description: "wt task", subagent_type: "worker", run_in_background: true, isolation: "worktree" };
+		const spawnRes = await exec(env.tools.get("Agent"), wtParams, env.c);
+		expect(fx.textOf(spawnRes)).toContain("queued in background");
+		const wtId = /Agent ID: (\S+)/.exec(fx.textOf(spawnRes))![1];
+		const record = env.manager.getRecord(wtId)!;
+		if (releaseSlot) {
+			env.runs.shift()!.resolve("filler-done");
+			await fx.flush();
+			expect(createWorktree).toHaveBeenCalledTimes(1);
+			expect([record.status, record.startGate, record.promise]).toEqual(["running", undefined, undefined]);
+		} else expect(record.status).toBe("queued");
+		return { ...env, wtId, record };
+	}
 
-    vi.mocked(createWorktree).mockImplementationOnce(() => wtGate.promise);
+	it.each([
+		["running startup", "wt-task", true, "WORKTREE-TOP-RESULT"],
+		["queued state", "queued-wt-task", false, "QUEUED-WT-RESULT"],
+	])("waits from %s through delayed worktree startup and completion", async (_label, prompt, releaseSlot, payload) => {
+		const wtGate = fx.deferred<WorktreeInfo | undefined>();
+		const { c, wtId, record, runs, getRes } = await setupQueued(wtGate, prompt, releaseSlot);
+		const waitPromise = waitTool(getRes, wtId, c);
+		if (!releaseSlot) {
+			runs.shift()!.resolve("filler-done");
+			await fx.flush();
+			expect([record.status, record.promise]).toEqual(["running", undefined]);
+		}
+		expect(await fx.isPending(waitPromise)).toBe(true);
+		wtGate.resolve(fakeWt(wtId));
+		await fx.flush();
+		expect(record.promise).toBeDefined();
+		expect(await fx.isPending(waitPromise)).toBe(true);
+		const wtRun = runs.find((r) => r.prompt === prompt)!;
+		expect(wtRun).toBeDefined();
+		wtRun.resolve(payload);
+		expectStatus(await waitPromise, "completed", payload);
+	});
 
-    // Fill the background pool with non-worktree agents.
-    const limit = manager.getMaxConcurrent();
-    for (let i = 0; i < limit; i++) {
-      await tools.get("Agent").execute(
-        `tc-fill-${i}`,
-        { prompt: `fill-${i}`, description: `fill ${i}`, subagent_type: "worker", run_in_background: true },
-        undefined,
-        undefined,
-        c,
-      );
-    }
+	it("settles cleanly with error status when queued or immediate worktree startup fails", async () => {
+		const g1 = fx.deferred<WorktreeInfo | undefined>();
+		const q = await setupQueued(g1);
+		const w1 = waitTool(q.getRes, q.wtId, q.c);
+		expect(await fx.isPending(w1)).toBe(true);
+		g1.resolve(undefined);
+		expectStatus(await w1, "error", 'Cannot run with isolation: "worktree"');
+		await teardown?.();
 
-    // Queue the worktree-isolated agent.
-    const spawnRes = await tools.get("Agent").execute(
-      "tc-wt",
-      {
-        prompt: "wt-task",
-        description: "worktree task",
-        subagent_type: "worker",
-        run_in_background: true,
-        isolation: "worktree",
-      },
-      undefined,
-      undefined,
-      c,
-    );
-    expect(textOf(spawnRes)).toContain("queued in background");
-    const wtId = /Agent ID: (\S+)/.exec(textOf(spawnRes))![1];
+		const g2 = fx.deferred<WorktreeInfo | undefined>();
+		const imm = bootTop(g2);
+		const p = { prompt: "immediate-wt", description: "wt", subagent_type: "worker", run_in_background: true, isolation: "worktree" };
+		const spawnPromise = exec(imm.tools.get("Agent"), p, imm.c);
+		await fx.flush();
+		const [record] = imm.manager.listAgents();
+		expect([record?.status, record.promise]).toEqual(["running", undefined]);
+		const w2 = waitTool(imm.getRes, record.id, imm.c);
+		expect(await fx.isPending(w2)).toBe(true);
+		g2.resolve(undefined);
+		await expect(spawnPromise).rejects.toThrow('Cannot run with isolation: "worktree"');
+		expectStatus(await w2, "error", 'Cannot run with isolation: "worktree"');
+	});
 
-    // Free one slot so drainQueue() launches the worktree agent into createWorktree().
-    runResolvers.shift()!.resolve("filler-done");
-    await flush();
-
-    const record = manager.getRecord(wtId)!;
-    expect(createWorktree).toHaveBeenCalledTimes(1);
-    expect(record.status).toBe("running");
-    expect(record.startGate).toBeUndefined();
-    expect(record.promise).toBeUndefined();
-
-    return { pi, tools, lifecycle, manager, c, wtId, record, runResolvers };
-  }
-
-  it("waits through delayed worktree startup and run completion before returning", async () => {
-    const wtGate = deferred<WorktreeInfo | undefined>();
-    const { tools, lifecycle, c, wtId, record, runResolvers } = await enterQueuedWorktreeStartup(wtGate);
-
-    const waitPromise = tools
-      .get("get_subagent_result")
-      .execute("tc-wait", { agent_id: wtId, wait: true }, undefined, undefined, c);
-
-    // Must not return prematurely while createWorktree is still pending.
-    expect(await isPending(waitPromise)).toBe(true);
-
-    // Finish worktree creation — runAgent starts, but has not completed yet.
-    wtGate.resolve(fakeWorktree(tempDir, wtId));
-    await flush();
-    expect(record.promise).toBeDefined();
-    expect(await isPending(waitPromise)).toBe(true);
-
-    // Complete the run and assert we receive the final payload.
-    const wtRun = runResolvers.find((r) => r.prompt === "wt-task")!;
-    expect(wtRun).toBeDefined();
-    wtRun.resolve("WORKTREE-TOP-RESULT");
-
-    const result = await waitPromise;
-    expect(textOf(result)).toContain("Status: completed");
-    expect(textOf(result)).toContain("WORKTREE-TOP-RESULT");
-    expect(textOf(result)).not.toContain("still running");
-
-    await lifecycle.get("session_shutdown")?.();
-  });
-
-  it("waits from queued state through delayed worktree startup and run completion", async () => {
-    const { pi, tools, lifecycle } = makePi();
-    subagentsExtension(pi);
-    const manager = rootManager()!;
-    const c = makeCtx(tempDir);
-
-    const wtGate = deferred<WorktreeInfo | undefined>();
-    const runResolvers: Array<{ prompt: string; resolve: (text?: string) => void }> = [];
-    vi.mocked(runAgent).mockImplementation(
-      (_ctx, _type, prompt) =>
-        new Promise((resolve) => {
-          runResolvers.push({
-            prompt,
-            resolve: (text = "DONE") =>
-              resolve({
-                responseText: text,
-                session: { dispose: vi.fn() } as any,
-                aborted: false,
-                steered: false,
-              }),
-          });
-        }) as any,
-    );
-    vi.mocked(createWorktree).mockImplementationOnce(() => wtGate.promise);
-
-    const limit = manager.getMaxConcurrent();
-    for (let i = 0; i < limit; i++) {
-      await tools.get("Agent").execute(
-        `tc-q-fill-${i}`,
-        { prompt: `q-fill-${i}`, description: `fill ${i}`, subagent_type: "worker", run_in_background: true },
-        undefined,
-        undefined,
-        c,
-      );
-    }
-
-    const spawnRes = await tools.get("Agent").execute(
-      "tc-q-wt",
-      {
-        prompt: "queued-wt-task",
-        description: "queued worktree task",
-        subagent_type: "worker",
-        run_in_background: true,
-        isolation: "worktree",
-      },
-      undefined,
-      undefined,
-      c,
-    );
-    const wtId = /Agent ID: (\S+)/.exec(textOf(spawnRes))![1];
-    const record = manager.getRecord(wtId)!;
-    expect(record.status).toBe("queued");
-
-    // Start waiting while still queued.
-    const waitPromise = tools
-      .get("get_subagent_result")
-      .execute("tc-wait-from-queued", { agent_id: wtId, wait: true }, undefined, undefined, c);
-
-    // Free a slot — agent enters delayed worktree startup.
-    runResolvers.shift()!.resolve("filler-done");
-    await flush();
-    expect(record.status).toBe("running");
-    expect(record.promise).toBeUndefined();
-    expect(await isPending(waitPromise)).toBe(true);
-
-    // Finish worktree creation, then finish the run.
-    wtGate.resolve(fakeWorktree(tempDir, wtId));
-    await flush();
-    expect(record.promise).toBeDefined();
-    expect(await isPending(waitPromise)).toBe(true);
-
-    runResolvers.find((r) => r.prompt === "queued-wt-task")!.resolve("QUEUED-WT-RESULT");
-    const result = await waitPromise;
-    expect(textOf(result)).toContain("Status: completed");
-    expect(textOf(result)).toContain("QUEUED-WT-RESULT");
-    expect(textOf(result)).not.toContain("still running");
-
-    await lifecycle.get("session_shutdown")?.();
-  });
-
-  it("settles cleanly with error status when queued worktree startup fails", async () => {
-    const wtGate = deferred<WorktreeInfo | undefined>();
-    const { tools, lifecycle, c, wtId } = await enterQueuedWorktreeStartup(wtGate);
-
-    const waitPromise = tools
-      .get("get_subagent_result")
-      .execute("tc-wait-fail", { agent_id: wtId, wait: true }, undefined, undefined, c);
-
-    expect(await isPending(waitPromise)).toBe(true);
-
-    // Simulate createWorktree failure.
-    wtGate.resolve(undefined);
-
-    const result = await waitPromise;
-    expect(textOf(result)).toContain("Status: error");
-    expect(textOf(result)).toContain('Cannot run with isolation: "worktree"');
-    expect(textOf(result)).not.toContain("still running");
-
-    await lifecycle.get("session_shutdown")?.();
-  });
-
-  it("settles cleanly with error status when immediate worktree startup fails", async () => {
-    const { pi, tools, lifecycle } = makePi();
-    subagentsExtension(pi);
-    const manager = rootManager()!;
-    const c = makeCtx(tempDir);
-
-    const wtGate = deferred<WorktreeInfo | undefined>();
-    vi.mocked(createWorktree).mockImplementationOnce(() => wtGate.promise);
-
-    // Launch an immediate background worktree agent without awaiting startup yet.
-    const spawnPromise = tools.get("Agent").execute(
-      "tc-immediate-wt",
-      {
-        prompt: "immediate-wt-task",
-        description: "immediate worktree task",
-        subagent_type: "worker",
-        run_in_background: true,
-        isolation: "worktree",
-      },
-      undefined,
-      undefined,
-      c,
-    );
-    await flush();
-
-    const [record] = manager.listAgents();
-    expect(record).toBeDefined();
-    expect(record.status).toBe("running");
-    expect(record.promise).toBeUndefined();
-
-    const waitPromise = tools
-      .get("get_subagent_result")
-      .execute("tc-wait-immediate-fail", { agent_id: record.id, wait: true }, undefined, undefined, c);
-
-    expect(await isPending(waitPromise)).toBe(true);
-
-    wtGate.resolve(undefined);
-
-    await expect(spawnPromise).rejects.toThrow('Cannot run with isolation: "worktree"');
-    const result = await waitPromise;
-    expect(textOf(result)).toContain("Status: error");
-    expect(textOf(result)).toContain('Cannot run with isolation: "worktree"');
-    expect(textOf(result)).not.toContain("still running");
-
-    await lifecycle.get("session_shutdown")?.();
-  });
-
-  it("respects caller abort during worktree startup wait without aborting the child", async () => {
-    const wtGate = deferred<WorktreeInfo | undefined>();
-    const { tools, lifecycle, c, wtId, runResolvers } = await enterQueuedWorktreeStartup(wtGate);
-
-    const controller = new AbortController();
-    const removeListener = vi.spyOn(controller.signal, "removeEventListener");
-    const waitOutcome = tools
-      .get("get_subagent_result")
-      .execute("tc-wait-abort", { agent_id: wtId, wait: true }, controller.signal, undefined, c)
-      .then(
-        () => "resolved",
-        (err: unknown) => (err instanceof Error ? err.name : String(err)),
-      );
-
-    controller.abort();
-    const outcome = await Promise.race([
-      waitOutcome,
-      new Promise<string>((r) => setTimeout(() => r("timed-out"), 100)),
-    ]);
-
-    expect(outcome).toBe("AbortError");
-    expect(removeListener).toHaveBeenCalledTimes(1);
-
-    // Child continues starting and completes unaffected.
-    wtGate.resolve(fakeWorktree(tempDir, wtId));
-    await flush();
-    const wtRun = runResolvers.find((r) => r.prompt === "wt-task")!;
-    expect(wtRun).toBeDefined();
-    expect(wtRun.signal?.aborted).toBe(false);
-    wtRun.resolve("AFTER-ABORT-RESULT");
-    await flush();
-
-    const completed = await tools
-      .get("get_subagent_result")
-      .execute("tc-fetch-after", { agent_id: wtId }, undefined, undefined, c);
-    expect(textOf(completed)).toContain("Status: completed");
-    expect(textOf(completed)).toContain("AFTER-ABORT-RESULT");
-
-    await lifecycle.get("session_shutdown")?.();
-  });
+	it("respects caller abort during worktree startup wait without aborting the child", async () => {
+		const wtGate = fx.deferred<WorktreeInfo | undefined>();
+		const { c, wtId, runs, getRes } = await setupQueued(wtGate);
+		await abortWait(getRes, wtId, c);
+		wtGate.resolve(fakeWt(wtId));
+		await fx.flush();
+		const wtRun = runs.find((r) => r.prompt === "wt-task")!;
+		expect(wtRun?.signal?.aborted).toBe(false);
+		wtRun.resolve("AFTER-ABORT-RESULT");
+		await fx.flush();
+		expectStatus(await exec(getRes, { agent_id: wtId }, c), "completed", "AFTER-ABORT-RESULT");
+	});
 });
 
 describe("nested get_subagent_result(wait: true) during async worktree startup", () => {
-  function setupNested(wtGate: ReturnType<typeof deferred<WorktreeInfo | undefined>>) {
-    const manager = new AgentManager(undefined, 10);
-    const pi = { events: { emit: vi.fn(), on: vi.fn(() => vi.fn()) } } as any;
-    const c = makeCtx(tempDir);
+	function setupNested(wtGate: WtGate) {
+		const manager = new AgentManager(undefined, 10);
+		teardown = () => manager.dispose();
+		const pi = { events: { emit: vi.fn(), on: vi.fn(() => vi.fn()) } } as any;
+		const c = makeCtx(tempDir);
+		const runs = mockRuns();
+		vi.mocked(createWorktree).mockImplementationOnce(() => wtGate.promise);
+		const s1 = { description: "nested wt", isBackground: true, isolation: "worktree" as const };
+		const id = manager.spawn(pi, c, "worker", "nested-wt-task", { ...s1, parentAgentId: "parent-1", depth: 2, maxSubagentDepth: 3 });
+		const record = manager.getRecord(id)!;
+		expect([record.status, record.promise]).toEqual(["running", undefined]);
+		const t1 = { manager, pi, parentAgentId: "parent-1", depth: 1, maxSubagentDepth: 3 };
+		const [, getResult] = createNestedSubagentTools({ ...t1, allowedSubagents: "all", configCwd: tempDir });
+		return { manager, c, id, record, getResult: getResult as any, run: () => runs[0] };
+	}
 
-    let resolveRun: ((text?: string) => void) | undefined;
-    let childSignal: AbortSignal | undefined;
-    vi.mocked(runAgent).mockImplementation(
-      (_ctx, _type, _prompt, options) =>
-        new Promise((resolve) => {
-          childSignal = options.signal;
-          resolveRun = (text = "WORKTREE-NESTED-RESULT") =>
-            resolve({
-              responseText: text,
-              session: { dispose: vi.fn() } as any,
-              aborted: false,
-              steered: false,
-            });
-        }) as any,
-    );
-    vi.mocked(createWorktree).mockImplementationOnce(() => wtGate.promise);
+	it("waits through delayed worktree startup and run completion before returning", async () => {
+		const wtGate = fx.deferred<WorktreeInfo | undefined>();
+		const { c, id, record, getResult, run } = setupNested(wtGate);
+		const waitPromise = waitTool(getResult, id, c);
+		expect(await fx.isPending(waitPromise)).toBe(true);
+		wtGate.resolve(fakeWt(id));
+		await fx.flush();
+		expect(record.promise).toBeDefined();
+		expect(await fx.isPending(waitPromise)).toBe(true);
+		run()?.resolve("WORKTREE-NESTED-RESULT");
+		const res = await waitPromise;
+		expect([res.isError, fx.textOf(res)]).toEqual([false, "WORKTREE-NESTED-RESULT"]);
+	});
 
-    const id = manager.spawn(pi, c, "worker", "nested-wt-task", {
-      description: "nested worktree child",
-      isBackground: true,
-      isolation: "worktree",
-      parentAgentId: "parent-1",
-      depth: 2,
-      maxSubagentDepth: 3,
-    });
+	it("settles as error on startup failure and as stopped when child is aborted during startup", async () => {
+		const g1 = fx.deferred<WorktreeInfo | undefined>();
+		const s1 = setupNested(g1);
+		const w1 = waitTool(s1.getResult, s1.id, s1.c);
+		expect(await fx.isPending(w1)).toBe(true);
+		g1.resolve(undefined);
+		const r1 = await w1;
+		expect(r1.isError).toBe(true);
+		expect(fx.textOf(r1)).toContain("Agent failed:");
+		expect(fx.textOf(r1)).toContain('Cannot run with isolation: "worktree"');
+		await teardown?.();
 
-    const record = manager.getRecord(id)!;
-    expect(record.status).toBe("running");
-    expect(record.promise).toBeUndefined();
+		const g2 = fx.deferred<WorktreeInfo | undefined>();
+		const s2 = setupNested(g2);
+		const w2 = waitTool(s2.getResult, s2.id, s2.c);
+		expect(await fx.isPending(w2)).toBe(true);
+		expect(s2.manager.abort(s2.id)).toBe(true);
+		g2.resolve(fakeWt(s2.id));
+		const r2 = await w2;
+		expect(r2.isError).toBe(false);
+		expect(fx.textOf(r2)).toContain("STOPPED BY THE USER");
+		expect(fx.textOf(r2)).not.toContain("is running");
+		expect(cleanupWorktree).toHaveBeenCalledTimes(1);
+	});
 
-    const [, getResult] = createNestedSubagentTools({
-      manager,
-      pi,
-      parentAgentId: "parent-1",
-      depth: 1,
-      maxSubagentDepth: 3,
-      allowedSubagents: "all",
-      configCwd: tempDir,
-    });
-
-    return {
-      manager,
-      c,
-      id,
-      record,
-      getResult: getResult as any,
-      getResolveRun: () => resolveRun,
-      getChildSignal: () => childSignal,
-    };
-  }
-
-  it("waits through delayed worktree startup and run completion before returning", async () => {
-    const wtGate = deferred<WorktreeInfo | undefined>();
-    const { manager, c, id, record, getResult, getResolveRun } = setupNested(wtGate);
-
-    const waitPromise = getResult.execute("call-wait", { agent_id: id, wait: true }, undefined, undefined, c);
-    expect(await isPending(waitPromise)).toBe(true);
-
-    wtGate.resolve(fakeWorktree(tempDir, id));
-    await flush();
-    expect(record.promise).toBeDefined();
-    expect(await isPending(waitPromise)).toBe(true);
-
-    getResolveRun()?.("WORKTREE-NESTED-RESULT");
-    const result = await waitPromise;
-    expect(result.isError).toBe(false);
-    expect(textOf(result)).toBe("WORKTREE-NESTED-RESULT");
-
-    await manager.dispose();
-  });
-
-  it("settles cleanly with error result when nested worktree startup fails", async () => {
-    const wtGate = deferred<WorktreeInfo | undefined>();
-    const { manager, c, id, getResult } = setupNested(wtGate);
-
-    const waitPromise = getResult.execute("call-wait-fail", { agent_id: id, wait: true }, undefined, undefined, c);
-    expect(await isPending(waitPromise)).toBe(true);
-
-    wtGate.resolve(undefined);
-
-    const result = await waitPromise;
-    expect(result.isError).toBe(true);
-    expect(textOf(result)).toContain("Agent failed:");
-    expect(textOf(result)).toContain('Cannot run with isolation: "worktree"');
-
-    await manager.dispose();
-  });
-
-  it("settles cleanly as stopped when the child is aborted during worktree startup", async () => {
-    const wtGate = deferred<WorktreeInfo | undefined>();
-    const { manager, c, id, getResult } = setupNested(wtGate);
-
-    const waitPromise = getResult.execute("call-wait-stopped", { agent_id: id, wait: true }, undefined, undefined, c);
-    expect(await isPending(waitPromise)).toBe(true);
-
-    // Abort the child itself while worktree creation is in flight.
-    expect(manager.abort(id)).toBe(true);
-    wtGate.resolve(fakeWorktree(tempDir, id));
-
-    const result = await waitPromise;
-    expect(result.isError).toBe(false);
-    expect(textOf(result)).toContain("STOPPED BY THE USER");
-    expect(textOf(result)).not.toContain("is running");
-    expect(cleanupWorktree).toHaveBeenCalledTimes(1);
-
-    await manager.dispose();
-  });
-
-  it("respects caller abort during nested worktree startup wait without aborting the child", async () => {
-    const wtGate = deferred<WorktreeInfo | undefined>();
-    const { manager, c, id, getResult, getResolveRun, getChildSignal } = setupNested(wtGate);
-
-    const controller = new AbortController();
-    const removeListener = vi.spyOn(controller.signal, "removeEventListener");
-    const waitOutcome = getResult
-      .execute("call-wait-abort", { agent_id: id, wait: true }, controller.signal, undefined, c)
-      .then(
-        () => "resolved",
-        (err: unknown) => (err instanceof Error ? err.name : String(err)),
-      );
-
-    controller.abort();
-    const outcome = await Promise.race([
-      waitOutcome,
-      new Promise<string>((r) => setTimeout(() => r("timed-out"), 100)),
-    ]);
-
-    expect(outcome).toBe("AbortError");
-    expect(removeListener).toHaveBeenCalledTimes(1);
-
-    // Child continues starting and completes unaffected.
-    wtGate.resolve(fakeWorktree(tempDir, id));
-    await flush();
-    expect(getChildSignal()?.aborted).toBe(false);
-    getResolveRun()?.("NESTED-AFTER-ABORT");
-    await flush();
-
-    const completed = await getResult.execute("call-fetch-after", { agent_id: id }, undefined, undefined, c);
-    expect(completed.isError).toBe(false);
-    expect(textOf(completed)).toBe("NESTED-AFTER-ABORT");
-
-    await manager.dispose();
-  });
+	it("respects caller abort during nested worktree startup wait without aborting the child", async () => {
+		const wtGate = fx.deferred<WorktreeInfo | undefined>();
+		const { c, id, getResult, run } = setupNested(wtGate);
+		await abortWait(getResult, id, c);
+		wtGate.resolve(fakeWt(id));
+		await fx.flush();
+		expect(run()?.signal?.aborted).toBe(false);
+		run()?.resolve("NESTED-AFTER-ABORT");
+		await fx.flush();
+		const completed = await exec(getResult, { agent_id: id }, c);
+		expect([completed.isError, fx.textOf(completed)]).toEqual([false, "NESTED-AFTER-ABORT"]);
+	});
 });

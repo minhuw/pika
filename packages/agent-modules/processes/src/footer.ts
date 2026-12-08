@@ -1,29 +1,21 @@
-// Answers statusline-footer's process protocol (the one @aliou/pi-processes defined): it emits REQUEST_LIST with a
-// synchronous `reply` and refreshes on CHANGED. Statuses are mapped onto that protocol's vocabulary.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { ProcessInfo, ProcessManager } from "./types.ts";
+import type { ProcessInfo, ProcessManager, ProcessStatus } from "./types.ts";
 
 export const CHANGED = "processes:changed";
 export const REQUEST_LIST = "processes:request:list";
 
 export type FooterStatus = "running" | "terminating" | "exited" | "killed";
 
-export function footerProcess(process: ProcessInfo): Omit<ProcessInfo, "status"> & { status: FooterStatus; success: boolean } {
-	switch (process.status) {
-		case "starting":
-		case "running":
-		case "ready":
-			return { ...process, status: "running", success: false };
-		case "stopping":
-			return { ...process, status: "terminating", success: false };
-		case "exited":
-			return { ...process, status: "exited", success: process.exitCode === 0 };
-		case "stopped":
-			return { ...process, status: "killed", success: false };
-	}
-}
+const STATUS_MAP: Record<ProcessStatus, FooterStatus> = {
+	starting: "running", running: "running", ready: "running", stopping: "terminating", exited: "exited", stopped: "killed",
+};
 
-/** Serves list requests from `manager()` until the returned function is called. */
+export const footerProcess = (process: ProcessInfo): Omit<ProcessInfo, "status"> & { status: FooterStatus; success: boolean } => ({
+	...process,
+	status: STATUS_MAP[process.status],
+	success: process.status === "exited" && process.exitCode === 0,
+});
+
 export function serveFooter(events: ExtensionAPI["events"], manager: () => ProcessManager | undefined): () => void {
 	return events.on(REQUEST_LIST, (data) => {
 		const { reply } = data as { reply?: unknown };
@@ -32,6 +24,4 @@ export function serveFooter(events: ExtensionAPI["events"], manager: () => Proce
 	});
 }
 
-export function announceChange(events: ExtensionAPI["events"]): void {
-	events.emit(CHANGED, {});
-}
+export const announceChange = (events: ExtensionAPI["events"]): void => events.emit(CHANGED, {});

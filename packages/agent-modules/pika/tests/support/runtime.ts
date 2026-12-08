@@ -1,8 +1,8 @@
-import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, vi } from "vitest";
+import { afterEach, beforeEach, expect, vi } from "vitest";
 import { getCurrentSystemPrompt, InMemoryCredentialStore, type Model } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxProviderHandle, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import {
@@ -11,42 +11,31 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { isExcluded } from "../../config.ts";
 import { type CredentialsRegistry, credentialsRegistry } from "../../credentials.ts";
-import { TOKEN as INGEST_TOKEN } from "./ingest-server.ts";
+import { MockIngest, TOKEN as INGEST_TOKEN } from "./ingest-server.ts";
 import { TOKEN as PIKA_TOKEN } from "./pika-server.ts";
+import { MockProvider } from "./provider-server.ts";
 
-// Real pi sessions load slowly on a cold, busy worker; every suite runtime imports this module.
 vi.setConfig({ testTimeout: 20_000, hookTimeout: 20_000 });
 
 export const OPENAI_PROVIDER = "pika-mock-openai";
+export const openAiModel = (baseUrl: string): Model<"openai-completions"> => ({
+	id: "mock-model", name: "Mock model", api: "openai-completions", provider: OPENAI_PROVIDER, baseUrl,
+	reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128_000, maxTokens: 4096,
+}) as Model<"openai-completions">;
 
-export function openAiModel(baseUrl: string): Model<"openai-completions"> {
-	return {
-		id: "mock-model", name: "Mock model", api: "openai-completions", provider: OPENAI_PROVIDER, baseUrl,
-		reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128_000, maxTokens: 4096,
-	} as Model<"openai-completions">;
-}
+export interface WorkspaceOptions { prefix?: string; project?: string; clearEnv?: readonly string[]; onCleanup?: () => void }
 
-export interface WorkspaceOptions {
-	prefix?: string;
-	project?: string;
-	clearEnv?: readonly string[];
-	onCleanup?: () => void;
-}
-
-/** A temp directory holding the agent dir, session dir, and project cwd of one test. */
+/** Temp directory holding the agent dir, session dir, and project cwd of one test. */
 export class Workspace {
 	readonly project: string;
 	private readonly onCleanup?: () => void;
-	protected constructor(readonly root: string, project: string, onCleanup?: () => void) {
-		this.project = project;
-		this.onCleanup = onCleanup;
-	}
+	protected constructor(readonly root: string, project: string, onCleanup?: () => void) { this.project = project; this.onCleanup = onCleanup; }
 	static async create(options: WorkspaceOptions = {}): Promise<Workspace> {
-		const workspace = new Workspace(await mkdtemp(join(tmpdir(), options.prefix ?? "pi-pika-")), options.project ?? "project", options.onCleanup);
-		for (const dir of [workspace.agentDir, workspace.sessionDir, workspace.cwd]) await mkdir(dir, { recursive: true });
+		const ws = new Workspace(await mkdtemp(join(tmpdir(), options.prefix ?? "pi-pika-")), options.project ?? "project", options.onCleanup);
+		for (const dir of [ws.agentDir, ws.sessionDir, ws.cwd]) await mkdir(dir, { recursive: true });
 		for (const name of ["PIKA_URL", "PIKA_TOKEN", "PIKA_DISABLED", ...(options.clearEnv ?? [])]) delete process.env[name];
-		process.env.PI_CODING_AGENT_DIR = workspace.agentDir;
-		return workspace;
+		process.env.PI_CODING_AGENT_DIR = ws.agentDir;
+		return ws;
 	}
 	get agentDir() { return join(this.root, "agent"); }
 	get sessionDir() { return join(this.root, "sessions"); }
@@ -56,72 +45,31 @@ export class Workspace {
 		if (config === undefined) await rm(join(this.agentDir, "pika.json"), { force: true });
 		else await writeFile(join(this.agentDir, "pika.json"), JSON.stringify(config));
 	}
-	async enable(url: string, extra: Record<string, unknown> = {}): Promise<void> {
-		await this.configure({ url, token: INGEST_TOKEN, ...extra });
-	}
-	async cleanup(): Promise<void> {
-		this.onCleanup?.();
-		await rm(this.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-	}
+	enable(url: string, extra: Record<string, unknown> = {}): Promise<void> { return this.configure({ url, token: INGEST_TOKEN, ...extra }); }
+	async cleanup(): Promise<void> { this.onCleanup?.(); await rm(this.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 }
 
 export interface CredentialsOptions {
-	token?: string;
-	excluded?: boolean | ((cwd: string) => boolean);
-	exclude?: readonly string[];
-	repository?: CredentialsRegistry["repository"];
+	token?: string; excluded?: boolean | ((cwd: string) => boolean); exclude?: readonly string[]; repository?: CredentialsRegistry["repository"];
 }
 
-/** Publishes credentials as pika would, notifying every listener. */
 export function setCredentials(url: string | undefined, options: CredentialsOptions = {}): void {
 	const registry = credentialsRegistry();
-	const excluded = options.excluded;
+	const { excluded } = options;
 	const checkExcluded: (cwd: string) => boolean = typeof excluded === "function"
-		? excluded
-		: options.exclude
-			? (cwd) => isExcluded(cwd, options.exclude!)
-			: () => excluded ?? false;
+		? excluded : options.exclude ? (cwd) => isExcluded(cwd, options.exclude!) : () => excluded ?? false;
 	registry.current = url === undefined ? undefined : { url, token: options.token ?? PIKA_TOKEN, isExcluded: checkExcluded };
 	if (options.repository !== undefined) registry.repository = options.repository;
 	for (const listener of [...registry.listeners]) listener();
 }
 
 export interface SessionOptions {
-	workspace: Workspace;
-	/** Extension factories in load order. */
-	extensions?: ExtensionFactory[];
-	/** Extensions loaded by path before the factories, as Pi loads packages. */
-	extensionPaths?: string[];
-	sessionManager?: SessionManager;
-	cwd?: string;
-	/** Serve the model through a real OpenAI-compatible API implementation at this base URL. */
-	openAiBaseUrl?: string;
-	faux?: FauxProviderHandle;
-	/** Provider name for the default faux provider; default `"pika-test"`. */
-	provider?: string;
-	/** API id for the default faux provider; default `${provider}-api`. */
-	api?: string;
-	/** Model ids for the default faux provider; default `["test"]`. */
-	models?: string[];
-	tools?: string[];
-	/** How many recent tokens `session.compact()` keeps; 1 compacts away everything before the last turn. */
-	keepRecentTokens?: number;
-	/** Bind this UI, so `ctx.hasUI` is true; without it the session has no UI. */
-	ui?: ExtensionUIContext;
-	mode?: ExtensionContext["mode"];
-	/** Bind with empty options, as a child session does. */
-	bindAsChild?: boolean;
+	workspace: Workspace; extensions?: ExtensionFactory[]; extensionPaths?: string[]; sessionManager?: SessionManager; cwd?: string;
+	openAiBaseUrl?: string; faux?: FauxProviderHandle; provider?: string; api?: string; models?: string[]; tools?: string[];
+	keepRecentTokens?: number; ui?: ExtensionUIContext; mode?: ExtensionContext["mode"]; bindAsChild?: boolean;
 }
+export interface Harness { runtime: AgentSessionRuntime; readonly session: AgentSession; faux: FauxProviderHandle; errors: unknown[]; shutdown(): Promise<void> }
 
-export interface Harness {
-	runtime: AgentSessionRuntime;
-	readonly session: AgentSession;
-	faux: FauxProviderHandle;
-	errors: unknown[];
-	shutdown(): Promise<void>;
-}
-
-/** A real pi session runtime with the faux provider (or mock OpenAI endpoint) and session replacement wired as in pi. */
 export async function startSession(options: SessionOptions): Promise<Harness> {
 	const cwd = options.cwd ?? options.workspace.cwd;
 	const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false });
@@ -130,8 +78,7 @@ export async function startSession(options: SessionOptions): Promise<Harness> {
 	const faux = options.faux ?? fauxProvider({ api: options.api ?? `${provider}-api`, provider, models });
 	const baseUrl = options.openAiBaseUrl;
 	const settingsManager = SettingsManager.inMemory({
-		defaultTools: options.tools ?? [],
-		retry: { enabled: false },
+		defaultTools: options.tools ?? [], retry: { enabled: false },
 		compaction: { enabled: false, ...(options.keepRecentTokens !== undefined ? { keepRecentTokens: options.keepRecentTokens } : {}) },
 	});
 	const createRuntime: CreateAgentSessionRuntimeFactory = async ({ cwd: runtimeCwd, agentDir, sessionManager, sessionStartEvent }) => {
@@ -150,10 +97,7 @@ export async function startSession(options: SessionOptions): Promise<Harness> {
 			},
 		});
 		expect(services.resourceLoader.getExtensions().errors).toEqual([]);
-		const created = await createAgentSessionFromServices({
-			services, sessionManager, sessionStartEvent,
-			model: baseUrl ? openAiModel(baseUrl) : (faux.getModel(models[0].id) ?? faux.getModel()),
-		});
+		const created = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, model: baseUrl ? openAiModel(baseUrl) : (faux.getModel(models[0].id) ?? faux.getModel()) });
 		return { ...created, services, diagnostics: services.diagnostics };
 	};
 	const runtime = await createAgentSessionRuntime(createRuntime, {
@@ -161,16 +105,10 @@ export async function startSession(options: SessionOptions): Promise<Harness> {
 	});
 	const errors: unknown[] = [];
 	const bind = () => runtime.session.bindExtensions(options.bindAsChild ? {} : {
-		mode: options.mode ?? "rpc",
-		...(options.ui ? { uiContext: options.ui } : {}),
-		onError: (error) => { errors.push(error); },
+		mode: options.mode ?? "rpc", ...(options.ui ? { uiContext: options.ui } : {}), onError: (error) => { errors.push(error); },
 		commandContextActions: {
-			waitForIdle: () => runtime.session.waitForIdle(),
-			newSession: (newOptions) => runtime.newSession(newOptions),
-			fork: (entryId, forkOptions) => runtime.fork(entryId, forkOptions),
-			navigateTree: (targetId, treeOptions) => runtime.session.navigateTree(targetId, treeOptions),
-			switchSession: (sessionPath, switchOptions) => runtime.switchSession(sessionPath, switchOptions),
-			reload: () => runtime.session.reload(),
+			waitForIdle: () => runtime.session.waitForIdle(), newSession: (o) => runtime.newSession(o), fork: (id, o) => runtime.fork(id, o),
+			navigateTree: (id, o) => runtime.session.navigateTree(id, o), switchSession: (p, o) => runtime.switchSession(p, o), reload: () => runtime.session.reload(),
 		},
 	});
 	runtime.setRebindSession(bind);
@@ -179,47 +117,30 @@ export async function startSession(options: SessionOptions): Promise<Harness> {
 	return {
 		runtime, faux, errors,
 		get session() { return runtime.session; },
-		async shutdown() {
-			if (closed) return;
-			closed = true;
-			await runtime.dispose();
-		},
+		async shutdown() { if (closed) return; closed = true; await runtime.dispose(); },
 	};
 }
 
 export { RecordingUI } from "./ui.ts";
-
-export interface ToolCallHarness {
-	readonly session: AgentSession;
-	faux: FauxProviderHandle;
-	systems?: string[];
-}
-
+export interface ToolCallHarness { readonly session: AgentSession; faux: FauxProviderHandle; systems?: string[] }
 export interface ToolResult { text: string; isError: boolean; details: unknown }
 
-/** Wraps a faux assistant reply so each provider request records its current system prompt. */
-export function recordSystem(systems: string[], answer: () => ReturnType<typeof fauxAssistantMessage>): FauxResponseFactory {
-	return ({ messages }) => {
-		systems.push(getCurrentSystemPrompt(messages));
-		return answer();
-	};
-}
+export const recordSystem = (systems: string[], answer: () => ReturnType<typeof fauxAssistantMessage>): FauxResponseFactory =>
+	({ messages }) => { systems.push(getCurrentSystemPrompt(messages)); return answer(); };
 
-/** Queues one tool call followed by `after` on the faux provider, recording system prompts when `h.systems` is present. */
 export function queueToolCall(h: Pick<ToolCallHarness, "faux" | "systems">, name: string, args: Parameters<typeof fauxToolCall>[1], after = "done"): void {
 	const first = () => fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
 	const second = () => fauxAssistantMessage(after);
 	h.faux.appendResponses(h.systems ? [recordSystem(h.systems, first), recordSystem(h.systems, second)] : [first(), second()]);
 }
 
-/** Makes the model call one tool in its next turn, then answer `after`, and runs that turn. */
 export async function callTool(h: ToolCallHarness, name: string, args: Parameters<typeof fauxToolCall>[1], after = "done"): Promise<ToolResult> {
 	queueToolCall(h, name, args, after);
 	await h.session.prompt(`call ${name}`);
-	const result = h.session.messages.filter((message) => message.role === "toolResult" && message.toolName === name).at(-1) as
+	const result = h.session.messages.filter((m) => m.role === "toolResult" && m.toolName === name).at(-1) as
 		{ content: { type: string; text?: string }[]; isError: boolean; details: unknown } | undefined;
 	if (!result) throw new Error(`${name} was not called`);
-	return { text: result.content.map((part) => part.text ?? "").join(""), isError: result.isError, details: result.details };
+	return { text: result.content.map((p) => p.text ?? "").join(""), isError: result.isError, details: result.details };
 }
 
 export async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 5_000, label = "condition", intervalMs = 10): Promise<number> {
@@ -227,15 +148,69 @@ export async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs
 	for (;;) {
 		if (await check()) return Date.now() - started;
 		if (Date.now() - started > timeoutMs) throw new Error(`timed out after ${timeoutMs} ms waiting for ${label}`);
-		await new Promise((resolve) => setTimeout(resolve, intervalMs));
+		await sleep(intervalMs);
 	}
 }
 
-/** The pid of a process that has already exited. */
-export function exitedPid(): number {
-	return spawnSync(process.execPath, ["-e", ""]).pid!;
+export const exitedPid = (): number => spawnSync(process.execPath, ["-e", ""]).pid!;
+export const readText = (path: string): Promise<string> => readFile(path, "utf8");
+export const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+export const jsonlEntries = async (file: string): Promise<Record<string, any>[]> =>
+	(await readText(file)).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, any>);
+export const spooledNames = async (dir: string): Promise<string[]> =>
+	(await readdir(dir).catch(() => [])).filter((name) => !name.endsWith(".tmp"));
+
+export function git(cwd: string, ...args: string[]): string {
+	const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
+	return execFileSync("git", ["-C", cwd, "-c", "user.name=pika", "-c", "user.email=pika@example.com", "-c", "init.defaultBranch=main", ...args], { env, encoding: "utf8" });
 }
 
-export async function readText(path: string): Promise<string> {
-	return readFile(path, "utf8");
+export async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => T | Promise<T>): Promise<T> {
+	const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+	for (const [k, v] of Object.entries(vars)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+	try { return await fn(); } finally {
+		for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+	}
+}
+
+export interface IngestSuite {
+	workspace: Workspace; ingest: MockIngest;
+	open(options?: Partial<Omit<SessionOptions, "workspace">> & { workspace?: Workspace }): Promise<Harness>;
+	provider(): Promise<MockProvider>;
+	track<T extends { shutdown(): Promise<void> } | { stop(): Promise<void> }>(resource: T): T;
+	tempDir(prefix?: string): Promise<string>;
+	waitUploaded(h: Harness, timeoutMs?: number, label?: string): Promise<string>;
+}
+
+/** Registers beforeEach/afterEach for Workspace + MockIngest and auto-cleans tracked sessions, providers, uploaders, and temp dirs. */
+export function ingestSuite(options: { beforeEach?: () => void | Promise<void>; afterEach?: () => void | Promise<void>; restoreMocks?: boolean } = {}): IngestSuite {
+	const cleanups: (() => Promise<void>)[] = [];
+	const env: IngestSuite = {
+		workspace: undefined as unknown as Workspace, ingest: undefined as unknown as MockIngest,
+		open: async (opts = {}) => env.track(await startSession({ workspace: env.workspace, ...opts })),
+		provider: async () => env.track(await new MockProvider().start()),
+		track<T extends { shutdown(): Promise<void> } | { stop(): Promise<void> }>(resource: T): T {
+			cleanups.push(() => ("shutdown" in resource ? resource.shutdown() : resource.stop()));
+			return resource;
+		},
+		async tempDir(prefix = "pika-test-") {
+			const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)));
+			cleanups.push(() => rm(dir, { recursive: true, force: true }));
+			return dir;
+		},
+		async waitUploaded(h: Harness, timeoutMs = 5_000, label = "upload") {
+			const key = `session:${h.session.sessionId}`;
+			await waitFor(async () => env.ingest.data(key) === await readText(h.session.sessionFile!), timeoutMs, label);
+			return key;
+		},
+	};
+	beforeEach(async () => { await options.beforeEach?.(); env.workspace = await Workspace.create(); env.ingest = await new MockIngest().start(); });
+	afterEach(async () => {
+		try {
+			if (options.restoreMocks) vi.restoreAllMocks();
+			for (const close of cleanups.splice(0).reverse()) await close();
+			await options.afterEach?.();
+		} finally { await env.ingest.stop(); await env.workspace.cleanup(); }
+	});
+	return env;
 }
