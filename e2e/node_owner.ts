@@ -74,7 +74,6 @@ function openWs(url: string, headers: Record<string, string> = {}): Promise<WsPr
 		});
 		ws.on("message", (raw) => {
 			const msg = JSON.parse(raw.toString("utf8")) as ServerToClient;
-			if (msg.type === "ping") ws.send(JSON.stringify({ type: "pong" }));
 			messages.push(msg);
 		});
 		ws.once("open", () => {

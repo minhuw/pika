@@ -234,6 +234,27 @@ fn handle_ws_hello<M: Meta>(
             att.last_seen_ms = now;
             transport.update_attachment(conn_id, &att);
 
+            // Snapshot initial sync state before sending `welcome` so post-welcome client
+            // requests cannot race ahead of hello's DB reads on multi-threaded native servers.
+            let pending_deletes: Vec<String> = meta
+                .read(|r| list_pending_node_deletes(r, nid, 500))
+                .ok()
+                .map(|pending| pending.into_iter().map(|p| p.root_session_id).collect())
+                .unwrap_or_default();
+            let magpie_rev = crate::vault::current_magpie_revision(meta)
+                .ok()
+                .filter(|&r| r > 0);
+            let bot_sync_rev = meta
+                .read(|r| {
+                    Ok((
+                        get_bot_sync_rev(r)?,
+                        node_has_bots_or_pending_deliveries(r, nid)?,
+                    ))
+                })
+                .ok()
+                .filter(|&(rev, has_work)| rev > 0 || has_work)
+                .map(|(rev, _)| rev);
+
             send_json(
                 transport,
                 conn_id,
@@ -252,22 +273,16 @@ fn handle_ws_hello<M: Meta>(
             );
 
             // RFC-004 §3.3.2: drain queued offline deletes for this node on connect.
-            if let Ok(pending) = meta.read(|r| list_pending_node_deletes(r, nid, 500))
-                && !pending.is_empty()
-            {
-                let session_ids: Vec<String> =
-                    pending.into_iter().map(|p| p.root_session_id).collect();
+            if !pending_deletes.is_empty() {
                 send_json(
                     transport,
                     conn_id,
-                    &json!({ "type": "pending_deletes", "sessionIds": session_ids }),
+                    &json!({ "type": "pending_deletes", "sessionIds": pending_deletes }),
                 );
             }
 
             // Notify node of current encrypted Magpie settings revision so offline/new nodes auto-sync.
-            if let Ok(rev) = crate::vault::current_magpie_revision(meta)
-                && rev > 0
-            {
+            if let Some(rev) = magpie_rev {
                 send_json(
                     transport,
                     conn_id,
@@ -276,13 +291,7 @@ fn handle_ws_hello<M: Meta>(
             }
 
             // Notify node to reconcile assigned Bots and drain buffered webhook deliveries on connect.
-            if let Ok((bot_rev, has_work)) = meta.read(|r| {
-                Ok((
-                    get_bot_sync_rev(r)?,
-                    node_has_bots_or_pending_deliveries(r, nid)?,
-                ))
-            }) && (bot_rev > 0 || has_work)
-            {
+            if let Some(bot_rev) = bot_sync_rev {
                 send_json(
                     transport,
                     conn_id,

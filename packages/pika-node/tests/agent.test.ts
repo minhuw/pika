@@ -539,14 +539,15 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		expect(commandNames.has("selfdrive")).toBe(false);
 		expect(commandNames.has("goal")).toBe(true);
 		expect(commandNames.has("swarm")).toBe(true);
-		expect(commandNames.has("workspace")).toBe(true);
+		expect(commandNames.has("scratch")).toBe(true);
+		expect(commandNames.has("workspace")).toBe(false);
 		expect(commandNames.has("council")).toBe(false);
 		expect(commandNames.has("benchmark")).toBe(false);
 		expect(commandNames.has("autoresearch")).toBe(false);
 		expect(commandNames.has("soul")).toBe(false);
 		expect((attached.availableCommands ?? []).every((cmd) => !cmd.name.startsWith("/"))).toBe(true);
 
-		// 2. Non-turn extension slash commands (`/goal status`, `/workspace`) execute cleanly without getting stuck running
+		// 2. Non-turn extension slash commands (`/goal status`, `/scratch`) execute cleanly without getting stuck running
 		const goalReply = await c.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
 			agentId: agent.agentId,
 			command: { type: "prompt", message: "/goal status" },
@@ -562,19 +563,19 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 			"/goal status notify",
 		);
 
-		const wsReply = await c.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
+		const scratchReply = await c.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
 			agentId: agent.agentId,
-			command: { type: "prompt", message: "/workspace" },
+			command: { type: "prompt", message: "/scratch" },
 		});
-		expect(wsReply.response.data?.disposition).toBe("handled");
+		expect(scratchReply.response.data?.disposition).toBe("handled");
 		await c.inbox.waitFor(
 			(m) =>
 				m.type === "agent.event" &&
 				m.agentId === agent.agentId &&
 				(m.event as Record<string, unknown>).type === "notify" &&
-				String((m.event as Record<string, unknown>).message).toLowerCase().includes("workspace"),
+				String((m.event as Record<string, unknown>).message).toLowerCase().includes("scratch"),
 			5_000,
-			"/workspace notify",
+			"/scratch notify",
 		);
 
 		// 3. Live sessionModes updates via /swarm off -> /swarm on
