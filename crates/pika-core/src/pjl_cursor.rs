@@ -12,10 +12,10 @@ use crate::pjl::{
     FrameDirEntry, PjlFooter, PjlLine, fetch_pjl_footer, plan_pjl_frames,
 };
 use crate::read_pin::{
-    InlineChunkSnap, ReadPin, check_pin_deadline, load_sealed_fallback, load_segment_footer,
-    map_object_miss, snapshot_inline_chunk,
+    InlineChunkSnap, ReadPin, ReadPinMeta, check_pin_deadline, load_sealed_fallback,
+    load_segment_footer, map_object_miss, snapshot_inline_chunk,
 };
-use crate::traits::{Clock, Meta, Objects, ZstdCodec};
+use crate::traits::{Clock, Objects, ZstdCodec};
 use crate::util::sha256_128;
 use crate::{CoreError, CoreResult};
 
@@ -414,7 +414,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_segments<F>(
-    meta: &impl Meta,
+    meta: &impl ReadPinMeta,
     objs: &impl Objects,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
@@ -478,7 +478,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_pinned_lines<F>(
     pin: &ReadPin,
-    meta: &impl Meta,
+    meta: &impl ReadPinMeta,
     objs: &impl Objects,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,

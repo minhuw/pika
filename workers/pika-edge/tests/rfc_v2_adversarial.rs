@@ -16,19 +16,21 @@ use pika_backend::read::{
     EntriesQuery, handle_session_entries_with_pin, handle_session_trace_with_plan,
 };
 use pika_backend::split_rpc::{
-    AuthOwnerReq, CommitBatchRpc, CommitBatchRpcResp, IngestHeadsMeta, IngestHeadsReq,
-    JobBeginRpcResp, JobCommitRpcReq, NoObjects, ReadPinRpcReq, ReadTailChunkReq,
-    RegisterIntentsReq, SearchPlanRpcReq, SessionReadPlanReq, TailChunkCacheMeta,
-    do_acquire_read_pin, do_auth_owner, do_commit_batch, do_ingest_heads, do_job_begin,
-    do_job_commit, do_read_tail_chunk, do_register_intents, do_search_plan, do_session_read_plan,
-    worker_execute_compact_search, worker_execute_flush_hot, worker_execute_seal,
-    worker_execute_sweep_gc, worker_stream_session_ndjson,
+    AuthOwnerReq, CommitBatchRpc, CommitBatchRpcResp, IngestHeadsReq, JobBeginRpcResp,
+    JobCommitRpcReq, LocalSplitSearchCatalog, NoObjects, ReadPinRpcReq, ReadTailChunkReq,
+    RegisterIntentsReq, SessionReadPlanReq, do_acquire_read_pin, do_auth_owner, do_commit_batch,
+    do_ingest_heads, do_job_begin, do_job_commit, do_read_tail_chunk, do_register_intents,
+    do_session_read_plan, worker_execute_compact_splits, worker_execute_flush_hot,
+    worker_execute_seal, worker_execute_search, worker_execute_sweep_gc, worker_prepare_ingest,
+    worker_stream_session_ndjson,
 };
 use pika_backend::telemetry_api::resolve_req_id;
 use pika_backend::ws_hub::{WS_CLOSE_UNAUTHORIZED, has_pending_hello_sockets, on_alarm_ws};
-use pika_core::ingest::{Batch, PrepareOutcome, StreamBatch, prepare_batch};
+use pika_core::ingest::{Batch, PrepareOutcome, StreamBatch};
 use pika_core::mem_cap::{IsolateRole, MemOpClass};
-use pika_core::read_pin::ReadScope;
+use pika_core::read_pin::{PreloadedTailChunks, ReadScope};
+use pika_core::search_index::ReadScope as SearchScope;
+use pika_core::search_index::pipeline::SearchRequestParams;
 use pika_core::traits::{Clock, Meta, Objects, SqlVal};
 use pika_core::util::base64url_encode;
 use serde_json::{Value, json};
@@ -260,7 +262,7 @@ async fn adversarial_poison_job_half_split_and_3_strike_quarantine() {
     assert!(matches!(begin_job_attempt(&h.meta, now, &job).unwrap(), JobAttemptDecision::Quarantined { .. }));
     assert_eq!(h.query_i64("SELECT COUNT(*) FROM telemetry_anomalies WHERE kind = 'job_quarantined'", &[]), 1);
     assert!(matches!(
-        do_job_begin(&h.engine_cfg, &h.meta, &h.codec, &h.clock, &h.prices, &job).unwrap(),
+        do_job_begin(&h.engine_cfg, &h.meta, &h.codec, &h.clock, &h.id_gen, &h.prices, &job).unwrap(),
         JobBeginRpcResp::Quarantined { .. }
     ));
 }
@@ -536,40 +538,42 @@ async fn adversarial_zero_bulk_io_do_split_rpc_pipeline() {
     let no_objs = NoObjects;
     let uid = "default";
 
-    // 1. Worker fetches compact heads from PikaDO (<= 1 MiB)
-    let heads = do_ingest_heads(&h.meta, &IngestHeadsReq { stream_keys: vec!["session:split-s1".into()], doc_keys: vec![] }).unwrap();
-    let heads_meta = IngestHeadsMeta::from_response(heads);
-
-    // 2. Worker runs prepare_batch outside PikaDO using MemoryTestObjects
     let l0 = session_hdr("split-s1", "2026-06-01T00:00:00Z", "/tmp/splitproj");
     let l1 = user_msg("m1", "2026-06-01T00:00:01Z", "needle_split_rpc");
-    let pb = match prepare_batch(
+    let batch = Batch {
+        client: None,
+        streams: vec![StreamBatch {
+            key: "session:split-s1".into(),
+            kind: "session".into(),
+            offset: 0,
+            lines: vec![l0, l1],
+            path: None,
+            meta: None,
+        }],
+        documents: vec![],
+    };
+
+    // 1. Worker fetches compact IngestPlan from PikaDO (<= 1 MiB, zero R2 I/O)
+    let plan = do_ingest_heads(&h.meta, &IngestHeadsReq::from_batch(&batch)).unwrap();
+
+    // 2. Worker runs sans-I/O execute_ingest outside PikaDO using MemoryTestObjects
+    let (outcome, intents) = worker_prepare_ingest(
         &h.engine_cfg,
         uid,
-        &heads_meta,
+        &plan,
         &h.objs,
         &h.codec,
         &h.clock,
         &h.id_gen,
-        &Batch {
-            client: None,
-            streams: vec![StreamBatch {
-                key: "session:split-s1".into(),
-                kind: "session".into(),
-                offset: 0,
-                lines: vec![l0, l1],
-                path: None,
-                meta: None,
-            }],
-            documents: vec![],
-        },
+        &batch,
     )
     .await
-    .unwrap()
-    {
+    .unwrap();
+    let pb = match outcome {
         PrepareOutcome::Prepared(p) => p,
         other => panic!("expected PrepareOutcome::Prepared, got {other:?}"),
     };
+    do_register_intents(&h.meta, RegisterIntentsReq { intents }).unwrap();
 
     // 3. PikaDO commits compact CommitPlan with NoObjects (ZERO R2 access inside DO)
     let rpc_body = serde_json::to_vec(&CommitBatchRpc::from_prepared(
@@ -592,41 +596,40 @@ async fn adversarial_zero_bulk_io_do_split_rpc_pipeline() {
         &ReadPinRpcReq { stream_key: "session:split-s1".into(), scope: ReadScope::Owner },
     )
     .unwrap()
-    .pin
-    .into_pin()
-    .unwrap();
-    let tail_cache = TailChunkCacheMeta { chunks: std::collections::HashMap::new() };
+    .pin;
+    let tail_cache = PreloadedTailChunks::default();
     let mut streamed_bytes = Vec::new();
     worker_stream_session_ndjson(&pin, &tail_cache, &h.objs, &h.codec, &h.clock, &h.sems, None, &mut streamed_bytes)
         .await
         .unwrap();
     assert!(String::from_utf8(streamed_bytes).unwrap().contains("needle_split_rpc"));
 
-    // 5. Worker fetches compact SearchPlan from PikaDO & executes search outside DO
-    let search_plan = do_search_plan(
+    // 5. Worker runs REAL RFC-003 ObjectSearchIndex 5-stage pipeline over split RPCs
+    let search_cat = LocalSplitSearchCatalog {
+        engine_cfg: &h.engine_cfg,
+        meta: &h.meta,
+        clock: &h.clock,
+        uid,
+    };
+    let (search_val, _, _) = worker_execute_search(
         &h.engine_cfg,
-        &h.meta,
+        &search_cat,
+        &h.objs,
+        &h.codec,
         &h.clock,
-        &SearchPlanRpcReq {
-            uid: uid.into(),
-            scope: ReadScope::Owner,
-            q: Some("needle_split_rpc".into()),
-            prefix: None,
-            sort: None,
-            group: None,
-            exclude: None,
-            device: None,
-            project: None,
-            project_key: None,
+        &h.sems,
+        ReadScope::Owner,
+        &SearchRequestParams {
+            q: Some("needle_split_rpc"),
             limit: Some(10),
-            cursor: None,
+            scope: SearchScope::Owner,
+            ..Default::default()
         },
     )
+    .await
     .unwrap();
-    if let Some(plan) = search_plan {
-        let (search_val, _, _) = worker_execute_compact_search(&plan, &h.objs, &h.codec, &h.clock, &h.sems).await.unwrap();
-        assert!(search_val.is_object());
-    }
+    assert_eq!(search_val["items"].as_array().unwrap().len(), 1);
+    assert_eq!(search_val["items"][0]["sessionId"], "split-s1");
 
     // 6. QueueWorker SweepGc split RPC: DO job-begin -> Worker R2 delete -> DO job-commit
     h.objs.put("u/default/gc-test.bin", b"orphan".to_vec()).await.unwrap();
@@ -634,7 +637,7 @@ async fn adversarial_zero_bulk_io_do_split_rpc_pipeline() {
         .tx(|tx| pika_core::catalog::insert_retired_object(tx, "u/default/gc-test.bin", None, false, h.clock.now_ms() - 1000))
         .unwrap();
     let gc_job = JobMessage::SweepGc { uid: uid.into(), req_id: Some("req_gc_split1".into()) };
-    match do_job_begin(&h.engine_cfg, &h.meta, &h.codec, &h.clock, &h.prices, &gc_job).unwrap() {
+    match do_job_begin(&h.engine_cfg, &h.meta, &h.codec, &h.clock, &h.id_gen, &h.prices, &gc_job).unwrap() {
         JobBeginRpcResp::SweepGc { expired_intents, due, .. } => {
             let (stats, succeeded_retired_ids) = worker_execute_sweep_gc(&h.objs, &h.sems, expired_intents, due).await.unwrap();
             assert_eq!(stats.objects_deleted, 1);
@@ -743,23 +746,22 @@ async fn adversarial_queue_worker_seal_flush_hot_and_owner_edge_reads() {
 
     // 2. Run QueueWorker split-RPC Seal (DO job-begin -> QueueWorker R2 seal -> DO job-commit)
     let seal_job = JobMessage::Seal { uid: uid.into(), stream_id, req_id: Some("req_qseal_01".into()) };
-    match do_job_begin(&h.engine_cfg, &h.meta, &h.codec, &h.clock, &h.prices, &seal_job).unwrap() {
-        JobBeginRpcResp::Seal { halved, stream: Some(sr), tail_chunks, prev_seg, .. } => {
-            let mut tc_pairs = Vec::new();
-            for tc in tail_chunks {
-                let inline = if tc.inline_present && tc.staged_object.is_none() {
-                    do_read_tail_chunk(&h.meta, &ReadTailChunkReq { stream_id: tc.stream_id, start_off: tc.start_off as u64 })
-                        .unwrap()
-                        .and_then(|r| r.inline_bytes_b64)
-                        .and_then(|b| pika_core::util::base64_decode(&b))
-                } else {
-                    None
-                };
-                tc_pairs.push((tc, inline));
+    match do_job_begin(&h.engine_cfg, &h.meta, &h.codec, &h.clock, &h.id_gen, &h.prices, &seal_job).unwrap() {
+        JobBeginRpcResp::Seal { mut plan, .. } => {
+            for tc in &mut plan.slice_chunks {
+                if tc.staged_object.is_none() && tc.inline_bytes.is_none() {
+                    tc.inline_bytes = do_read_tail_chunk(
+                        &h.meta,
+                        &ReadTailChunkReq { stream_id: tc.stream_id, start_off: tc.start_off as u64 },
+                    )
+                    .unwrap()
+                    .and_then(|r| r.inline_bytes_b64)
+                    .and_then(|b| pika_core::util::base64_decode(&b));
+                }
             }
             let qcaps = IsolateCaps::for_role(IsolateRole::QueueWorker);
             let (intents, commit_opt) = worker_execute_seal(
-                &h.engine_cfg, uid, sr, tc_pairs, prev_seg, &h.objs, &h.codec, &h.clock, &h.id_gen, &qcaps, halved,
+                &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, &qcaps,
             )
             .await
             .unwrap();
@@ -773,13 +775,12 @@ async fn adversarial_queue_worker_seal_flush_hot_and_owner_edge_reads() {
 
     // 3. Run QueueWorker split-RPC FlushHot
     let flush_job = JobMessage::FlushHot { uid: uid.into(), force_all: true, req_id: Some("req_qflush_01".into()) };
-    match do_job_begin(&h.engine_cfg, &h.meta, &h.codec, &h.clock, &h.prices, &flush_job).unwrap() {
-        JobBeginRpcResp::FlushHot { start_hot_seq, lease_gen, max_docs, rows, has_more, .. } => {
-            assert!(!rows.is_empty());
+    match do_job_begin(&h.engine_cfg, &h.meta, &h.codec, &h.clock, &h.id_gen, &h.prices, &flush_job).unwrap() {
+        JobBeginRpcResp::FlushHot { plan, .. } => {
+            assert!(!plan.rows.is_empty());
             let qcaps = IsolateCaps::for_role(IsolateRole::QueueWorker);
             let (intents, commit_opt) = worker_execute_flush_hot(
-                &h.engine_cfg, uid, start_hot_seq, lease_gen, max_docs, rows, has_more,
-                &h.objs, &h.codec, &h.clock, &h.id_gen, &qcaps,
+                &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, &qcaps,
             )
             .await
             .unwrap();
@@ -807,7 +808,7 @@ async fn adversarial_queue_worker_seal_flush_hot_and_owner_edge_reads() {
     .unwrap();
     assert!(!plan_resp.pin.segments.is_empty(), "ReadPin must point to sealed R2 segment");
     let trace_plan = plan_resp.into_trace_plan().unwrap();
-    let empty_tail_cache = TailChunkCacheMeta { chunks: std::collections::HashMap::new() };
+    let empty_tail_cache = PreloadedTailChunks::default();
 
     let entries = handle_session_entries_with_pin(
         &h.engine_cfg, &trace_plan.pin, &empty_tail_cache, &h.objs, &h.codec, &h.clock, &h.sems,
@@ -825,4 +826,275 @@ async fn adversarial_queue_worker_seal_flush_hot_and_owner_edge_reads() {
     .unwrap();
     assert_eq!(tr.status, 200);
     assert!(String::from_utf8(tr.body).unwrap().contains("edge_r2_sealed_token"));
+}
+
+// =========================================================================
+// 14. Sans-I/O Split-RPC Regressions: Real Edge ObjectSearchIndex (BM25, .ppos
+//     Phrases, group=session, cur: Cursors, .pdc Sibling Redaction) & Big-Endian
+//     FlushHot + CompactSplits + PreloadedTailChunks Inline Reads
+// =========================================================================
+
+#[tokio::test]
+async fn adversarial_split_rpc_real_object_search_compact_and_preloaded_tail() {
+    let mut h = WorkerHarness::adv_none();
+    h.engine_cfg.fan_in = 2;
+    let uid = "default";
+    let (_nid, pkn) = h.create_node("edge-search-node", true, None).await;
+    let auth = format!("Bearer {pkn}");
+    let qcaps = IsolateCaps::for_role(IsolateRole::QueueWorker);
+
+    // Helper: run FlushHot via split RPCs (exercises real big-endian u64 catalog settings!)
+    async fn flush_via_rpc(h: &WorkerHarness, uid: &str, qcaps: &IsolateCaps) {
+        let job = JobMessage::FlushHot { uid: uid.into(), force_all: true, req_id: None };
+        match do_job_begin(&h.engine_cfg, &h.meta, &h.codec, &h.clock, &h.id_gen, &h.prices, &job).unwrap() {
+            JobBeginRpcResp::FlushHot { plan, .. } => {
+                let (intents, commit) = worker_execute_flush_hot(
+                    &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, qcaps,
+                )
+                .await
+                .unwrap();
+                do_register_intents(&h.meta, RegisterIntentsReq { intents }).unwrap();
+                assert!(do_job_commit(&h.engine_cfg, &h.meta, &h.clock, commit.unwrap()).unwrap().committed);
+            }
+            other => panic!("expected FlushHot plan, got {other:?}"),
+        }
+    }
+
+    // 1. Ingest Session A ("alpha beta" exact phrase, high BM25 term density) -> Flush split 1
+    let a0 = session_hdr("sess-a", "2026-06-01T00:00:00Z", "/work/s");
+    let a1 = user_msg("ma1", "2026-06-01T00:00:01Z", "alpha beta quantum alpha beta");
+    assert_eq!(
+        h.ingest_batch(&auth, json!({"streams":[{"key":"session:sess-a","kind":"session","offset":0,"lines":[a0,a1]}]})).await.status,
+        200
+    );
+    flush_via_rpc(&h, uid, &qcaps).await;
+    // Verify non-zero flushed_hot_seq persisted in big-endian (not corrupted by LE bug!)
+    let flushed_1 = h
+        .meta
+        .read(|r| pika_core::catalog::get_u64_setting(r, pika_core::catalog::SETTING_FLUSHED_HOT_SEQ))
+        .unwrap()
+        .unwrap();
+    assert!((1..100).contains(&flushed_1), "flushed_hot_seq corrupted: {flushed_1}");
+
+    // 2. Ingest Session B (reversed words "beta alpha" + a second doc with "alpha beta") -> Flush split 2
+    let b0 = session_hdr("sess-b", "2026-06-01T00:01:00Z", "/work/s");
+    let b1 = user_msg("mb1", "2026-06-01T00:01:01Z", "beta alpha reversed order only");
+    let b2 = user_msg("mb2", "2026-06-01T00:01:02Z", "alpha beta later match");
+    assert_eq!(
+        h.ingest_batch(&auth, json!({"streams":[{"key":"session:sess-b","kind":"session","offset":0,"lines":[b0,b1,b2]}]})).await.status,
+        200
+    );
+    flush_via_rpc(&h, uid, &qcaps).await;
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM index_segments", &[]), 2);
+
+    // 3. Verify CompactSplits via split RPC merges the 2 splits cleanly into 1
+    let compact_job = JobMessage::CompactSplits { uid: uid.into(), req_id: None };
+    match do_job_begin(&h.engine_cfg, &h.meta, &h.codec, &h.clock, &h.id_gen, &h.prices, &compact_job).unwrap() {
+        JobBeginRpcResp::CompactSplits { plan, .. } => {
+            assert_eq!(plan.inputs.len(), 2);
+            let (intents, commit) = worker_execute_compact_splits(
+                &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, &qcaps,
+            )
+            .await
+            .unwrap();
+            assert_eq!(intents.len(), 3);
+            do_register_intents(&h.meta, RegisterIntentsReq { intents }).unwrap();
+            assert!(do_job_commit(&h.engine_cfg, &h.meta, &h.clock, commit.unwrap()).unwrap().committed);
+        }
+        other => panic!("expected CompactSplits plan, got {other:?}"),
+    }
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM index_segments", &[]), 1);
+
+    let search_cat = LocalSplitSearchCatalog {
+        engine_cfg: &h.engine_cfg,
+        meta: &h.meta,
+        clock: &h.clock,
+        uid,
+    };
+
+    // 4a. Exact .ppos phrase query `"alpha beta"` MUST exclude reversed `"beta alpha"` (mb1)!
+    let (phrase_res, _, _) = worker_execute_search(
+        &h.engine_cfg,
+        &search_cat,
+        &h.objs,
+        &h.codec,
+        &h.clock,
+        &h.sems,
+        ReadScope::Owner,
+        &SearchRequestParams {
+            q: Some("\"alpha beta\""),
+            sort: Some("newest"),
+            limit: Some(1),
+            scope: SearchScope::Owner,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(phrase_res["items"].as_array().unwrap().len(), 1);
+    assert_eq!(phrase_res["items"][0]["entryId"], "mb2");
+    let next_cursor = phrase_res["nextCursor"].as_str().expect("v2 cur: cursor");
+    assert!(next_cursor.starts_with("cur:"), "expected cur: cursor, got {next_cursor}");
+
+    // 4b. Follow `cur:` pagination cursor to page 2 -> MUST yield ma1 (skipping mb1!) and no cursor
+    let (page2, _, _) = worker_execute_search(
+        &h.engine_cfg,
+        &search_cat,
+        &h.objs,
+        &h.codec,
+        &h.clock,
+        &h.sems,
+        ReadScope::Owner,
+        &SearchRequestParams {
+            q: Some("\"alpha beta\""),
+            sort: Some("newest"),
+            limit: Some(10),
+            cursor: Some(next_cursor),
+            scope: SearchScope::Owner,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page2["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page2["items"][0]["entryId"], "ma1");
+    assert!(page2["nextCursor"].is_null());
+
+    // 4c. Multi-term BM25 (`sort=relevance`) ranks higher-TF doc ma1 above mb2
+    let (rel_res, _, _) = worker_execute_search(
+        &h.engine_cfg,
+        &search_cat,
+        &h.objs,
+        &h.codec,
+        &h.clock,
+        &h.sems,
+        ReadScope::Owner,
+        &SearchRequestParams {
+            q: Some("alpha beta"),
+            sort: Some("relevance"),
+            limit: Some(10),
+            scope: SearchScope::Owner,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rel_res["items"][0]["entryId"], "ma1");
+
+    // 4d. `group=session` with `exclude=sess-b` returns ONLY sess-a
+    let (grp_res, _, _) = worker_execute_search(
+        &h.engine_cfg,
+        &search_cat,
+        &h.objs,
+        &h.codec,
+        &h.clock,
+        &h.sems,
+        ReadScope::Owner,
+        &SearchRequestParams {
+            q: Some("\"alpha beta\""),
+            group: Some("session"),
+            exclude: Some("sess-b"),
+            scope: SearchScope::Owner,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let grp_items = grp_res["items"].as_array().unwrap();
+    assert_eq!(grp_items.len(), 1);
+    assert_eq!(grp_items[0]["sessionId"], "sess-a");
+
+    // 5. Stale rules_ver `.pdc` sibling-scope query-time scrubbing over split RPC!
+    // Force stale rules_ver=1 on a split containing an assistant message with a secret + echo
+    // in sibling parts (part 0 defines API key, part 1 echoes a cut/raw piece).
+    let secret_tok = "sk-proj-splitRpcStaleRulesVerSecret9876543210";
+    let s0 = session_hdr("sess-stale", "2026-06-01T00:02:00Z", "/work/s");
+    let s1 = json!({
+        "type": "message",
+        "id": "ms1",
+        "timestamp": "2026-06-01T00:02:01Z",
+        "message": {
+            "role": "assistant",
+            "content": [
+                { "type": "text", "text": format!("configured stale_probe_needle with {secret_tok}") },
+                { "type": "toolCall", "id": "tc1", "name": "bash", "arguments": { "cmd": "echo stale_probe_needle" } }
+            ]
+        }
+    })
+    .to_string();
+    assert_eq!(
+        h.ingest_batch(&auth, json!({"streams":[{"key":"session:sess-stale","kind":"session","offset":0,"lines":[s0,s1]}]})).await.status,
+        200
+    );
+    // Simulate legacy split written with older rules_ver=1 containing unredacted secret text in .pdc.
+    h.meta
+        .tx(|tx| {
+            tx.execute(
+                "UPDATE search_hot SET rules_ver = 1, text = ?1 WHERE text LIKE '%stale_probe_needle%'",
+                &[SqlVal::Text(format!("stale_probe_needle raw {secret_tok}"))],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    flush_via_rpc(&h, uid, &qcaps).await;
+    let search_cat = LocalSplitSearchCatalog {
+        engine_cfg: &h.engine_cfg,
+        meta: &h.meta,
+        clock: &h.clock,
+        uid,
+    };
+    let (stale_res, _, _) = worker_execute_search(
+        &h.engine_cfg,
+        &search_cat,
+        &h.objs,
+        &h.codec,
+        &h.clock,
+        &h.sems,
+        ReadScope::Owner,
+        &SearchRequestParams {
+            q: Some("stale_probe_needle"),
+            scope: SearchScope::Owner,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let stale_json = serde_json::to_string(&stale_res).unwrap();
+    assert!(stale_json.contains("stale_probe_needle"));
+    assert!(
+        !stale_json.contains(secret_tok),
+        "stale rules_ver split MUST scrub secret via .pdc sibling-scope at query time: {stale_json}"
+    );
+
+    // 6. PreloadedTailChunks inline tail read when `pin.inline_tail` is stripped (previously broken
+    //    with the 1-column TailChunkCacheMeta!)
+    let mut pin = do_acquire_read_pin(
+        &h.engine_cfg,
+        &h.meta,
+        &h.clock,
+        &ReadPinRpcReq { stream_key: "session:sess-stale".into(), scope: ReadScope::Owner },
+    )
+    .unwrap()
+    .pin;
+    pin.inline_tail = None;
+    let mut preloaded = std::collections::HashMap::new();
+    for tc in &pin.tail_chunks {
+        let resp = do_read_tail_chunk(
+            &h.meta,
+            &ReadTailChunkReq { stream_id: pin.stream_id, start_off: tc.start_off },
+        )
+        .unwrap()
+        .unwrap();
+        let bytes = pika_core::util::base64_decode(resp.inline_bytes_b64.as_deref().unwrap()).unwrap();
+        preloaded.insert((pin.stream_id, tc.start_off), bytes);
+    }
+    let tail_cache = PreloadedTailChunks::new(preloaded);
+    let entries = handle_session_entries_with_pin(
+        &h.engine_cfg, &pin, &tail_cache, &h.objs, &h.codec, &h.clock, &h.sems,
+        ReadScope::Owner, EntriesQuery::default(), None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(entries["items"].as_array().unwrap().len(), 2);
+    assert_eq!(entries["items"][1]["seq"], 1);
 }

@@ -20,7 +20,7 @@ use crate::platform::{
 
 use super::DispatchEnv;
 use super::http::{
-    DispatchEffects, HttpRequest, HttpResponse, ParseResult, conflict_gap_resp, map_auth_err,
+    DispatchEffects, HttpRequest, HttpResponse, conflict_gap_resp, map_auth_err,
     map_body_decode_err, mem_pool_busy_response, ok_json, or_ret, stage_failed_resp,
 };
 
@@ -36,29 +36,29 @@ pub struct StagedLineRef {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct IngestStreamWire {
-    key: String,
-    kind: String,
-    offset: u64,
+pub struct IngestStreamWire {
+    pub key: String,
+    pub kind: String,
+    pub offset: u64,
     #[serde(default)]
-    lines: Vec<String>,
+    pub lines: Vec<String>,
     #[serde(default)]
-    staged_lines: Vec<StagedLineRef>,
+    pub staged_lines: Vec<StagedLineRef>,
     #[serde(default)]
-    path: Option<String>,
+    pub path: Option<String>,
     #[serde(default)]
-    meta: Option<Value>,
+    pub meta: Option<Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct IngestBatchWire {
+pub struct IngestBatchWire {
     #[serde(default)]
-    client: Option<Value>,
+    pub client: Option<Value>,
     #[serde(default)]
-    streams: Vec<IngestStreamWire>,
+    pub streams: Vec<IngestStreamWire>,
     #[serde(default)]
-    documents: Vec<DocumentBatch>,
+    pub documents: Vec<DocumentBatch>,
 }
 
 fn is_gzip_encoded(req: &HttpRequest) -> bool {
@@ -193,11 +193,11 @@ where
     .with_no_store()
 }
 
-async fn resolve_staged_batch<O: Objects>(
+pub async fn resolve_staged_batch<O: Objects>(
     objs: &O,
     uid: &str,
     wire_batch: IngestBatchWire,
-) -> ParseResult<(Batch, bool)> {
+) -> Result<(Batch, bool), Box<HttpResponse>> {
     // Resolve any `stagedLines` uploaded via `PUT /api/ingest/v1/stage-line`.
     let staging_prefix = format!("u/{uid}/staging/");
     let mut has_staged_lines = false;

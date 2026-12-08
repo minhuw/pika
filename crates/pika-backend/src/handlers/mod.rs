@@ -24,9 +24,11 @@ use crate::ws_hub::WsTransport;
 
 pub use http::{
     DispatchEffects, HandlerContext, HttpRequest, HttpResponse, MODEL_CATALOG_CACHE_CONTROL,
-    WsAcceptPlan, build_model_catalog_response, mem_pool_busy_response,
+    WsAcceptPlan, build_model_catalog_response, mem_pool_busy_response, pct_decode,
 };
-pub use ingest::{MAX_REPREPARE_ATTEMPTS, StagedLineRef};
+pub use ingest::{
+    IngestBatchWire, IngestStreamWire, MAX_REPREPARE_ATTEMPTS, StagedLineRef, resolve_staged_batch,
+};
 
 use http::{
     check_csrf, client_ip, map_auth_err, matches_route_prefix, normalize_path, strip_api_prefix,

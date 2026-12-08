@@ -151,6 +151,82 @@ pub fn base64url_encode(data: &[u8]) -> String {
     base64ct::Base64UrlUnpadded::encode_string(data)
 }
 
+/// Compact base64url `serde` adapters so internal sans-I/O plan/outcome structs serialize
+/// directly to small JSON RPC payloads without per-crate `*Dto` wrappers.
+pub mod serde_b64 {
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    use super::{base64_decode, base64url_encode};
+
+    pub mod vec {
+        use super::*;
+        pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_str(&base64url_encode(bytes))
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+            let raw = String::deserialize(d)?;
+            base64_decode(&raw).ok_or_else(|| de::Error::custom("invalid base64url bytes"))
+        }
+    }
+
+    pub mod opt_vec {
+        use super::*;
+        pub fn serialize<S: Serializer>(
+            bytes: &Option<Vec<u8>>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            match bytes {
+                Some(b) => s.serialize_some(&base64url_encode(b)),
+                None => s.serialize_none(),
+            }
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+            let opt = Option::<String>::deserialize(d)?;
+            opt.map(|raw| {
+                base64_decode(&raw).ok_or_else(|| de::Error::custom("invalid base64url bytes"))
+            })
+            .transpose()
+        }
+    }
+
+    pub mod array {
+        use super::*;
+        pub fn serialize<const N: usize, S: Serializer>(
+            bytes: &[u8; N],
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            s.serialize_str(&base64url_encode(bytes))
+        }
+        pub fn deserialize<'de, const N: usize, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<[u8; N], D::Error> {
+            let raw = String::deserialize(d)?;
+            let v =
+                base64_decode(&raw).ok_or_else(|| de::Error::custom("invalid base64url bytes"))?;
+            v.try_into()
+                .map_err(|_| de::Error::custom(format!("expected {N} bytes")))
+        }
+    }
+
+    pub mod roaring_bitmap {
+        use super::*;
+        use roaring::RoaringBitmap;
+
+        pub fn serialize<S: Serializer>(bm: &RoaringBitmap, s: S) -> Result<S::Ok, S::Error> {
+            let mut buf = Vec::with_capacity(bm.serialized_size());
+            bm.serialize_into(&mut buf)
+                .map_err(serde::ser::Error::custom)?;
+            s.serialize_str(&base64url_encode(&buf))
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<RoaringBitmap, D::Error> {
+            let raw = String::deserialize(d)?;
+            let buf =
+                base64_decode(&raw).ok_or_else(|| de::Error::custom("invalid base64url bitmap"))?;
+            RoaringBitmap::deserialize_from(&buf[..]).map_err(de::Error::custom)
+        }
+    }
+}
+
 /// Decodes standard or URL-safe base64, with or without padding; ASCII whitespace is skipped.
 pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() / 4 * 3);

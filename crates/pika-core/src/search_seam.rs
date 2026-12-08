@@ -1,4 +1,5 @@
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::catalog::{
     SETTING_TOMBSTONE_GEN, assert_row_bound, bump_u64_setting, chunk_params, tuple_placeholders,
@@ -6,7 +7,8 @@ use crate::catalog::{
 use crate::sql_params;
 use crate::traits::{MetaTx, SqlVal, assert_bind_limit};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DocKey {
     pub at_ms: i64,
     pub sid: u32,
@@ -44,7 +46,7 @@ impl DocKey {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum SearchKind {
     User = 0,
@@ -85,7 +87,8 @@ impl SearchKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DocDraft {
     pub part: u16,
     pub call_id: Option<String>,

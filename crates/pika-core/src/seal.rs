@@ -1,7 +1,7 @@
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{self, ObjectIntentRow, SegmentRow};
+use crate::catalog::{self, ObjectIntentRow, SegmentRow, TailChunkRow};
 use crate::fold::{
     FoldState, LineFactPayload, SessionReducer, TailLineFacts, decode_tail_facts,
     rehydrate_line_facts_for_pdx,
@@ -13,8 +13,8 @@ use crate::pdx::{
 };
 use crate::pjl::{LineIndexEntry, StreamingPjlWriter, decode_line_index};
 use crate::pjl_cursor::PjlFrameCursor;
-use crate::traits::{Clock, IdGen, Meta, Objects, ZstdCodec};
-use crate::util::sha256_128;
+use crate::traits::{Clock, IdGen, Meta, MetaRead, MetaTx, Objects, ZstdCodec};
+use crate::util::{serde_b64, sha256_128};
 use crate::{
     CoreError, CoreResult, EngineConfig, ObjectsError, StreamBucket, segment_pdx_key,
     segment_pjl_key, validate_uid,
@@ -77,25 +77,6 @@ fn split_inline_lines<'a>(
         ));
     }
     Ok(out)
-}
-
-fn record_upload_intent(
-    meta: &impl Meta,
-    key: &str,
-    upload_id: &str,
-    expires_at: i64,
-) -> CoreResult<()> {
-    meta.tx(|tx| {
-        catalog::insert_object_intents(
-            tx,
-            &[ObjectIntentRow {
-                key: key.to_owned(),
-                upload_id: Some(upload_id.to_owned()),
-                expires_at,
-            }],
-        )
-    })?;
-    Ok(())
 }
 
 fn rehydrate_if_needed(
@@ -200,96 +181,62 @@ pub async fn seal_stream(
     .await
 }
 
-/// Bounded incremental `seal_stream` with explicit slice byte & line limits (used directly by
-/// half-split retry paths when `attempt_count == 2`, `RFC-007` §3.1.3).
-#[allow(clippy::too_many_arguments)]
-pub async fn seal_stream_with_budget(
-    cfg: &EngineConfig,
-    uid: &str,
+/// Stage-1 sans-I/O seal plan produced by [`plan_seal`] from `MetaRead`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SealPlan {
+    pub stream_id: i64,
+    pub stream_kind: PdxStreamKind,
+    pub expected_sealed_len: i64,
+    pub expected_sealed_seq: i64,
+    #[serde(with = "serde_b64::vec")]
+    pub fold_bytes: Vec<u8>,
+    pub slice_chunks: Vec<TailChunkRow>,
+    pub prev_sidecar: Option<String>,
+    pub snap_has_more: bool,
+}
+
+/// Stage-2 sans-I/O seal execution outcome produced by [`execute_seal`] from `Objects`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SealExecution {
+    pub stream_id: i64,
+    pub expected_sealed_len: i64,
+    pub expected_sealed_seq: i64,
+    pub snap_has_more: bool,
+    pub slice_max_chunk_seq: i64,
+    pub segment: SegmentRow,
+    pub retired_staged: Vec<String>,
+}
+
+/// Stage 1 (`plan_seal`, pure `MetaRead`, zero `Objects`):
+/// selects a bounded slice of `tail_chunks` (halved automatically when `attempt_count >= 2`)
+/// and snapshots stream fold state + immediately preceding sidecar key.
+/// When `include_inline_bytes` is `false`, `inline_bytes` is stripped from `slice_chunks` so
+/// split-RPC callers can stay within the DO RPC payload cap and fetch inline chunks separately.
+pub fn plan_seal(
+    r: &dyn MetaRead,
     stream_id: i64,
-    meta: &impl Meta,
-    objs: &impl Objects,
-    codec: &dyn ZstdCodec,
-    clock: &dyn Clock,
-    id_gen: &dyn IdGen,
     max_slice_bytes: usize,
     max_slice_lines: usize,
-) -> CoreResult<SealOutcome> {
-    validate_uid(uid).map_err(|e| CoreError::BadRequest(e.to_string()))?;
-
-    // 1. Snapshot stream + tail_chunks (+ immediately preceding segment if any) in Meta::read.
-    let snap = meta.read(|r| {
-        let Some(sr) = catalog::get_stream_by_id(r, stream_id)? else {
-            return Ok(None);
-        };
-        if sr.quarantined_at.is_some() {
-            return Ok(None);
-        }
-        let chunks = catalog::list_tail_chunks(r, stream_id)?;
-        if chunks.is_empty() {
-            return Ok(None);
-        }
-        let prev_seg = if sr.sealed_len > 0 {
-            catalog::list_segments_covering(r, stream_id, sr.sealed_len - 1, sr.sealed_len)?
-                .into_iter()
-                .last()
-        } else {
-            None
-        };
-        Ok(Some((sr, chunks, prev_seg)))
-    })?;
-
-    let Some((sr, chunks, prev_seg)) = snap else {
-        return Ok(SealOutcome::NothingToSeal);
+    max_chunks: usize,
+    include_inline_bytes: bool,
+) -> CoreResult<Option<SealPlan>> {
+    let Some(sr) = catalog::get_stream_by_id(r, stream_id)? else {
+        return Ok(None);
     };
-
-    // Apply half-split automatically if durable attempt_count >= 2 (RFC-007 §3.1.3).
-    let (eff_max_bytes, eff_max_lines) = if sr.attempt_count >= 2 {
-        ((max_slice_bytes / 2).max(1), (max_slice_lines / 2).max(1))
-    } else {
-        (max_slice_bytes.max(1), max_slice_lines.max(1))
-    };
-
-    // Select a bounded contiguous prefix of tail_chunks (always >= 1 chunk so a single oversized
-    // <= 32 MiB line chunk seals without deadlocking).
-    let mut slice_len = 0usize;
-    let mut acc_bytes = 0usize;
-    let mut acc_lines = 0usize;
-    for tc in &chunks {
-        let tc_bytes = usize::try_from(tc.end_off.saturating_sub(tc.start_off)).unwrap_or(usize::MAX);
-        let tc_lines = tc.line_index.len() / 20;
-        if slice_len > 0
-            && (acc_bytes.saturating_add(tc_bytes) > eff_max_bytes
-                || acc_lines.saturating_add(tc_lines) > eff_max_lines)
-        {
-            break;
-        }
-        slice_len += 1;
-        acc_bytes = acc_bytes.saturating_add(tc_bytes);
-        acc_lines = acc_lines.saturating_add(tc_lines);
+    if sr.quarantined_at.is_some() {
+        return Ok(None);
     }
-    let slice_chunks = &chunks[..slice_len];
-    let snap_has_more = slice_len < chunks.len();
-
-    let prev_checkpoint = if let Some(pseg) = &prev_seg {
-        let size = match objs.head_size(&pseg.sidecar).await {
-            Ok(s) => s,
-            Err(ObjectsError::NotFound(_)) => return Ok(SealOutcome::RetryConcurrent),
-            Err(e) => return Err(CoreError::from(e)),
-        };
-        let hdr_read_end = size.min((PDX_HEADER_LEN + 16 * PDX_DIR_ENTRY_LEN) as u64);
-        let hdr_bytes = match objs.get_range(&pseg.sidecar, 0, hdr_read_end).await {
-            Ok(b) => b,
-            Err(ObjectsError::NotFound(_)) => return Ok(SealOutcome::RetryConcurrent),
-            Err(e) => return Err(CoreError::from(e)),
-        };
-        let header = decode_pdx_header(&hdr_bytes)?;
-        match read_pdx_section(codec, objs, &pseg.sidecar, &header, SectionTag::FoldCheckpoint).await {
-            Ok(Some(PdxSection::FoldCheckpoint(cp))) => Some(cp),
-            Ok(_) => None,
-            Err(CoreError::NotFound(_)) => return Ok(SealOutcome::RetryConcurrent),
-            Err(e) => return Err(e),
-        }
+    let all_chunks = catalog::list_tail_chunks(r, stream_id)?;
+    if all_chunks.is_empty() {
+        return Ok(None);
+    }
+    let prev_sidecar = if sr.sealed_len > 0 {
+        catalog::list_segments_covering(r, stream_id, sr.sealed_len - 1, sr.sealed_len)?
+            .into_iter()
+            .last()
+            .map(|s| s.sidecar)
     } else {
         None
     };
@@ -303,51 +250,138 @@ pub async fn seal_stream_with_budget(
             )));
         }
     };
-    let bucket = match stream_kind {
+    let Some(fold_bytes) = sr.fold else {
+        return Err(CoreError::Internal(anyhow!("missing streams.fold on seal")));
+    };
+
+    // Apply half-split automatically if durable attempt_count >= 2 (RFC-007 §3.1.3).
+    let (eff_max_bytes, eff_max_lines) = if sr.attempt_count >= 2 {
+        ((max_slice_bytes / 2).max(1), (max_slice_lines / 2).max(1))
+    } else {
+        (max_slice_bytes.max(1), max_slice_lines.max(1))
+    };
+    let eff_max_chunks = max_chunks.max(1);
+
+    // Select a bounded contiguous prefix of tail_chunks (always >= 1 chunk so a single oversized
+    // <= 32 MiB line chunk seals without deadlocking).
+    let mut slice_len = 0usize;
+    let mut acc_bytes = 0usize;
+    let mut acc_lines = 0usize;
+    for tc in &all_chunks {
+        let tc_bytes =
+            usize::try_from(tc.end_off.saturating_sub(tc.start_off)).unwrap_or(usize::MAX);
+        let tc_lines = tc.line_index.len() / 20;
+        if slice_len > 0
+            && (slice_len >= eff_max_chunks
+                || acc_bytes.saturating_add(tc_bytes) > eff_max_bytes
+                || acc_lines.saturating_add(tc_lines) > eff_max_lines)
+        {
+            break;
+        }
+        slice_len += 1;
+        acc_bytes = acc_bytes.saturating_add(tc_bytes);
+        acc_lines = acc_lines.saturating_add(tc_lines);
+    }
+    let snap_has_more = slice_len < all_chunks.len();
+    let mut slice_chunks: Vec<TailChunkRow> = all_chunks.into_iter().take(slice_len).collect();
+    if !include_inline_bytes {
+        for tc in &mut slice_chunks {
+            tc.inline_bytes = None;
+        }
+    }
+
+    Ok(Some(SealPlan {
+        stream_id,
+        stream_kind,
+        expected_sealed_len: sr.sealed_len,
+        expected_sealed_seq: sr.sealed_seq,
+        fold_bytes,
+        slice_chunks,
+        prev_sidecar,
+        snap_has_more,
+    }))
+}
+
+/// Stage 2 (`execute_seal`, pure `Objects` + CPU, zero `Meta`):
+/// streams `.pjl` + `.pdx` through [`BufferedObjectWriter`] in flat RAM, reporting every
+/// `ObjectIntentRow` (initial keys + multipart upload IDs) through `on_intent`.
+/// Returns `Ok(None)` when a concurrent sealer/GC removed a required input object (`RetryConcurrent`).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_seal<O, F>(
+    cfg: &EngineConfig,
+    uid: &str,
+    plan: &SealPlan,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    on_intent: &mut F,
+) -> CoreResult<Option<SealExecution>>
+where
+    O: Objects,
+    F: FnMut(ObjectIntentRow) -> CoreResult<()>,
+{
+    validate_uid(uid).map_err(|e| CoreError::BadRequest(e.to_string()))?;
+    if plan.slice_chunks.is_empty() {
+        return Ok(None);
+    }
+
+    let prev_checkpoint = if let Some(ref sidecar) = plan.prev_sidecar {
+        let size = match objs.head_size(sidecar).await {
+            Ok(s) => s,
+            Err(ObjectsError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(CoreError::from(e)),
+        };
+        let hdr_read_end = size.min((PDX_HEADER_LEN + 16 * PDX_DIR_ENTRY_LEN) as u64);
+        let hdr_bytes = match objs.get_range(sidecar, 0, hdr_read_end).await {
+            Ok(b) => b,
+            Err(ObjectsError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(CoreError::from(e)),
+        };
+        let header = decode_pdx_header(&hdr_bytes)?;
+        match read_pdx_section(codec, objs, sidecar, &header, SectionTag::FoldCheckpoint).await {
+            Ok(Some(PdxSection::FoldCheckpoint(cp))) => Some(cp),
+            Ok(_) => None,
+            Err(CoreError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
+
+    let bucket = match plan.stream_kind {
         PdxStreamKind::Session => StreamBucket::Session,
         PdxStreamKind::HerderJournal => StreamBucket::Herder,
     };
-    let sid_u32 = u32::try_from(sr.id)
-        .map_err(|_| CoreError::Internal(anyhow!("stream id {} exceeds u32", sr.id)))?;
-    let expected_sealed_len = sr.sealed_len;
-    let expected_sealed_len_u64 = u64::try_from(expected_sealed_len)?;
-    let expected_sealed_seq = sr.sealed_seq;
-    let expected_sealed_seq_u32 = u32::try_from(expected_sealed_seq)?;
-    let slice_max_chunk_seq = slice_chunks.last().unwrap().chunk_seq;
+    let sid_u32 = u32::try_from(plan.stream_id)
+        .map_err(|_| CoreError::Internal(anyhow!("stream id {} exceeds u32", plan.stream_id)))?;
+    let expected_sealed_len_u64 = u64::try_from(plan.expected_sealed_len)?;
+    let expected_sealed_seq_u32 = u32::try_from(plan.expected_sealed_seq)?;
+    let slice_max_chunk_seq = plan.slice_chunks.last().unwrap().chunk_seq;
+    let fold_cp = FoldState::decode(&plan.fold_bytes)?.to_checkpoint();
 
-    let fold_cp = match &sr.fold {
-        Some(b) => FoldState::decode(b)?.to_checkpoint(),
-        None => return Err(CoreError::Internal(anyhow!("missing streams.fold on seal"))),
-    };
-
-    // 2. Register object_intents (+2 h) in Meta::tx BEFORE streaming uploads so any crash mid-seal
-    //    leaves intents (including multipart upload_id) for GC cleanup.
     let now_ms = clock.now_ms();
     let ulid = id_gen.next_ulid(now_ms);
     let pjl_key = segment_pjl_key(uid, bucket, sid_u32, expected_sealed_len_u64, &ulid);
     let pdx_key = segment_pdx_key(uid, bucket, sid_u32, expected_sealed_len_u64, &ulid);
     let expires_at = now_ms + cfg.intent_ttl_ms;
 
-    meta.tx(|tx| {
-        catalog::insert_object_intents(
-            tx,
-            &[
-                ObjectIntentRow {
-                    key: pjl_key.clone(),
-                    upload_id: None,
-                    expires_at,
-                },
-                ObjectIntentRow {
-                    key: pdx_key.clone(),
-                    upload_id: None,
-                    expires_at,
-                },
-            ],
-        )
+    on_intent(ObjectIntentRow {
+        key: pjl_key.clone(),
+        upload_id: None,
+        expires_at,
+    })?;
+    on_intent(ObjectIntentRow {
+        key: pdx_key.clone(),
+        upload_id: None,
+        expires_at,
     })?;
 
-    // 3. Stream raw lines chunk-by-chunk (and single-frame via PjlFrameCursor for staged chunks)
-    //    directly into StreamingPjlWriter -> BufferedObjectWriter (5 MiB reusable slab).
+    let acc_lines: usize = plan
+        .slice_chunks
+        .iter()
+        .map(|tc| tc.line_index.len() / 20)
+        .sum();
     let pool = SlabPool::global();
     let mut pjl_writer = StreamingPjlWriter::new(
         BufferedObjectWriter::new(pjl_key.clone(), pool),
@@ -355,7 +389,11 @@ pub async fn seal_stream_with_budget(
         expected_sealed_seq_u32,
     );
     let mut on_pjl_upload_id = |upload_id: &str| -> CoreResult<()> {
-        record_upload_intent(meta, &pjl_key, upload_id, expires_at)
+        on_intent(ObjectIntentRow {
+            key: pjl_key.clone(),
+            upload_id: Some(upload_id.to_owned()),
+            expires_at,
+        })
     };
 
     let mut all_facts: Vec<TailLineFacts> = Vec::with_capacity(acc_lines);
@@ -364,7 +402,7 @@ pub async fn seal_stream_with_budget(
     let mut total_sealed_lines = 0usize;
 
     let stream_res: CoreResult<bool> = async {
-        for tc in slice_chunks {
+        for tc in &plan.slice_chunks {
             let tc_start = u64::try_from(tc.start_off)?;
             let tc_end = u64::try_from(tc.end_off)?;
             if tc_start != cur_off || tc_end < tc_start {
@@ -397,7 +435,7 @@ pub async fn seal_stream_with_budget(
                     .into_iter()
                     .zip(tc_facts.iter_mut())
                 {
-                    rehydrate_if_needed(stream_kind, raw, fact, cfg)?;
+                    rehydrate_if_needed(plan.stream_kind, raw, fact, cfg)?;
                     pjl_writer
                         .push_line(objs, codec, raw, &mut on_pjl_upload_id)
                         .await?;
@@ -428,7 +466,12 @@ pub async fn seal_stream_with_budget(
                                 "staged object {stg_key} checksum mismatch"
                             )));
                         }
-                        rehydrate_if_needed(stream_kind, raw, &mut tc_facts[line_in_chunk], cfg)?;
+                        rehydrate_if_needed(
+                            plan.stream_kind,
+                            raw,
+                            &mut tc_facts[line_in_chunk],
+                            cfg,
+                        )?;
                         pjl_writer
                             .push_line(objs, codec, raw, &mut on_pjl_upload_id)
                             .await?;
@@ -460,7 +503,7 @@ pub async fn seal_stream_with_budget(
         Ok(false) => {}
         Ok(true) => {
             let _ = pjl_writer.abort(objs).await;
-            return Ok(SealOutcome::RetryConcurrent);
+            return Ok(None);
         }
         Err(e) => {
             let _ = pjl_writer.abort(objs).await;
@@ -473,16 +516,14 @@ pub async fn seal_stream_with_budget(
         .checked_add(u32::try_from(total_sealed_lines)?)
         .ok_or_else(|| CoreError::PayloadTooLarge("sealed end_seq overflow".to_owned()))?;
 
-    // Finish .pjl upload (releases 5 MiB slab back to pool before .pdx write).
     let (pjl_bytes, written_end_off, written_lines) = pjl_writer
         .finish(objs, codec, &mut on_pjl_upload_id)
         .await?;
     debug_assert_eq!(written_end_off, end_off_u64);
     debug_assert_eq!(written_lines as usize, total_sealed_lines);
 
-    // 4. Encode and upload .pdx via BufferedObjectWriter (reusing the same 5 MiB slab).
     let pdx_file = build_pdx_from_facts(
-        stream_kind,
+        plan.stream_kind,
         expected_sealed_len_u64,
         end_off_u64,
         expected_sealed_seq_u32,
@@ -497,7 +538,11 @@ pub async fn seal_stream_with_budget(
 
     let mut pdx_writer = BufferedObjectWriter::new(pdx_key.clone(), pool);
     let mut on_pdx_upload_id = |upload_id: &str| -> CoreResult<()> {
-        record_upload_intent(meta, &pdx_key, upload_id, expires_at)
+        on_intent(ObjectIntentRow {
+            key: pdx_key.clone(),
+            upload_id: Some(upload_id.to_owned()),
+            expires_at,
+        })
     };
     pdx_writer
         .write(objs, &pdx_raw, &mut on_pdx_upload_id)
@@ -505,82 +550,149 @@ pub async fn seal_stream_with_budget(
     drop(pdx_raw);
     let pdx_bytes = pdx_writer.finish(objs).await?;
 
-    // 5. Commit segment slice atomically in Meta::tx.
-    let commit_now = clock.now_ms();
     let end_off_i64 = i64::try_from(end_off_u64)?;
     let end_seq_i64 = i64::from(end_seq_u32);
-    let outcome = meta.tx(|tx| {
-        let Some(cur_sr) = catalog::get_stream_by_id(tx, stream_id)? else {
-            return Ok(SealOutcome::RetryConcurrent);
-        };
-        if cur_sr.sealed_len != expected_sealed_len
-            || cur_sr.sealed_seq != expected_sealed_seq
-            || cur_sr.length < end_off_i64
-            || cur_sr.line_count < end_seq_i64
+    Ok(Some(SealExecution {
+        stream_id: plan.stream_id,
+        expected_sealed_len: plan.expected_sealed_len,
+        expected_sealed_seq: plan.expected_sealed_seq,
+        snap_has_more: plan.snap_has_more,
+        slice_max_chunk_seq,
+        segment: SegmentRow {
+            stream_id: plan.stream_id,
+            start_off: plan.expected_sealed_len,
+            end_off: end_off_i64,
+            start_seq: plan.expected_sealed_seq,
+            end_seq: end_seq_i64,
+            object: pjl_key,
+            sidecar: pdx_key,
+            pjl_bytes,
+            pdx_bytes,
+        },
+        retired_staged,
+    }))
+}
+
+/// Stage 3 (`commit_seal_tx`, pure `MetaTx`, zero `Objects`):
+/// CAS-verifies stream head & tail slice, consumes intents, inserts segment, deletes sealed
+/// tail chunks, retires staged objects, updates `streams`, and bumps `catalog_rev`.
+pub fn commit_seal_tx(
+    tx: &mut dyn MetaTx,
+    cfg: &EngineConfig,
+    exec: &SealExecution,
+    commit_now: i64,
+) -> CoreResult<SealOutcome> {
+    let Some(cur_sr) = catalog::get_stream_by_id(tx, exec.stream_id)? else {
+        return Ok(SealOutcome::RetryConcurrent);
+    };
+    let end_off_i64 = exec.segment.end_off;
+    let end_seq_i64 = exec.segment.end_seq;
+    if cur_sr.sealed_len != exec.expected_sealed_len
+        || cur_sr.sealed_seq != exec.expected_sealed_seq
+        || cur_sr.length < end_off_i64
+        || cur_sr.line_count < end_seq_i64
+    {
+        return Ok(SealOutcome::RetryConcurrent);
+    }
+    // For full-tail seals, preserve exact race semantics if a concurrent ingest appended more
+    // tail_chunks before commit (matching existing Stateright/DST invariants); for bounded
+    // multi-slice seals, verify the slice prefix itself is still intact.
+    let cur_max_seq = catalog::max_tail_chunk_seq(tx, exec.stream_id)?;
+    if !exec.snap_has_more {
+        if cur_sr.length != end_off_i64
+            || cur_sr.line_count != end_seq_i64
+            || cur_max_seq != Some(exec.slice_max_chunk_seq)
         {
             return Ok(SealOutcome::RetryConcurrent);
         }
-        // For full-tail seals, preserve exact race semantics if a concurrent ingest appended more
-        // tail_chunks before commit (matching existing Stateright/DST invariants); for bounded
-        // multi-slice seals, verify the slice prefix itself is still intact.
-        let cur_max_seq = catalog::max_tail_chunk_seq(tx, stream_id)?;
-        if !snap_has_more {
-            if cur_sr.length != end_off_i64
-                || cur_sr.line_count != end_seq_i64
-                || cur_max_seq != Some(slice_max_chunk_seq)
-            {
-                return Ok(SealOutcome::RetryConcurrent);
-            }
-        } else if cur_max_seq.is_none_or(|m| m < slice_max_chunk_seq) {
-            return Ok(SealOutcome::RetryConcurrent);
-        }
+    } else if cur_max_seq.is_none_or(|m| m < exec.slice_max_chunk_seq) {
+        return Ok(SealOutcome::RetryConcurrent);
+    }
 
-        let keys = vec![pjl_key.clone(), pdx_key.clone()];
-        if !catalog::consume_unexpired_intents(tx, &keys, commit_now)? {
-            return Ok(SealOutcome::RetryConcurrent);
-        }
+    let keys = vec![exec.segment.object.clone(), exec.segment.sidecar.clone()];
+    if !catalog::consume_unexpired_intents(tx, &keys, commit_now)? {
+        return Ok(SealOutcome::RetryConcurrent);
+    }
 
-        catalog::insert_segment(
-            tx,
-            &SegmentRow {
+    catalog::insert_segment(tx, &exec.segment)?;
+    catalog::delete_tail_chunks_upto(tx, exec.stream_id, exec.slice_max_chunk_seq)?;
+
+    let delete_after = commit_now + cfg.grace_delete_ms;
+    for stg in &exec.retired_staged {
+        catalog::insert_retired_object(tx, stg, None, false, delete_after)?;
+    }
+
+    let new_fold_off = cur_sr.fold_off.max(end_off_i64);
+    catalog::update_stream_seal(
+        tx,
+        exec.stream_id,
+        end_off_i64,
+        end_seq_i64,
+        None,
+        new_fold_off,
+    )?;
+    catalog::reset_stream_seal_attempt(tx, exec.stream_id)?;
+    catalog::bump_catalog_rev(tx)?;
+
+    let has_more = cur_sr.length > end_off_i64;
+    Ok(SealOutcome::Sealed {
+        pjl_key: exec.segment.object.clone(),
+        pdx_key: exec.segment.sidecar.clone(),
+        start_off: u64::try_from(exec.segment.start_off)?,
+        end_off: u64::try_from(exec.segment.end_off)?,
+        start_seq: u32::try_from(exec.segment.start_seq)?,
+        end_seq: u32::try_from(exec.segment.end_seq)?,
+        pjl_bytes: exec.segment.pjl_bytes,
+        pdx_bytes: exec.segment.pdx_bytes,
+        has_more,
+    })
+}
+
+/// Bounded incremental `seal_stream` with explicit slice byte & line limits (used directly by
+/// half-split retry paths when `attempt_count == 2`, `RFC-007` §3.1.3).
+#[allow(clippy::too_many_arguments)]
+pub async fn seal_stream_with_budget(
+    cfg: &EngineConfig,
+    uid: &str,
+    stream_id: i64,
+    meta: &impl Meta,
+    objs: &impl Objects,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    max_slice_bytes: usize,
+    max_slice_lines: usize,
+) -> CoreResult<SealOutcome> {
+    validate_uid(uid).map_err(|e| CoreError::BadRequest(e.to_string()))?;
+
+    let Some(plan) = meta
+        .read(|r| {
+            Ok(plan_seal(
+                r,
                 stream_id,
-                start_off: expected_sealed_len,
-                end_off: end_off_i64,
-                start_seq: expected_sealed_seq,
-                end_seq: end_seq_i64,
-                object: pjl_key.clone(),
-                sidecar: pdx_key.clone(),
-                pjl_bytes,
-                pdx_bytes,
-            },
-        )?;
-        catalog::delete_tail_chunks_upto(tx, stream_id, slice_max_chunk_seq)?;
-
-        let delete_after = commit_now + cfg.grace_delete_ms;
-        for stg in &retired_staged {
-            catalog::insert_retired_object(tx, stg, None, false, delete_after)?;
-        }
-
-        let new_fold_off = cur_sr.fold_off.max(end_off_i64);
-        catalog::update_stream_seal(tx, stream_id, end_off_i64, end_seq_i64, None, new_fold_off)?;
-        catalog::reset_stream_seal_attempt(tx, stream_id)?;
-        catalog::bump_catalog_rev(tx)?;
-
-        let has_more = cur_sr.length > end_off_i64;
-        Ok(SealOutcome::Sealed {
-            pjl_key: pjl_key.clone(),
-            pdx_key: pdx_key.clone(),
-            start_off: expected_sealed_len_u64,
-            end_off: end_off_u64,
-            start_seq: expected_sealed_seq_u32,
-            end_seq: end_seq_u32,
-            pjl_bytes,
-            pdx_bytes,
-            has_more,
+                max_slice_bytes,
+                max_slice_lines,
+                usize::MAX,
+                true,
+            )?)
         })
-    })?;
+        .map_err(|e| e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal))?
+    else {
+        return Ok(SealOutcome::NothingToSeal);
+    };
 
-    Ok(outcome)
+    let mut on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
+        meta.tx(|tx| catalog::insert_object_intents(tx, &[row]))?;
+        Ok(())
+    };
+    let Some(exec) = execute_seal(cfg, uid, &plan, objs, codec, clock, id_gen, &mut on_intent).await?
+    else {
+        return Ok(SealOutcome::RetryConcurrent);
+    };
+
+    let commit_now = clock.now_ms();
+    meta.tx(|tx| Ok(commit_seal_tx(tx, cfg, &exec, commit_now)?))
+        .map_err(|e| e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal))
 }
 
 #[cfg(test)]

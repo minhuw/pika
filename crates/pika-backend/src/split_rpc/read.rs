@@ -7,12 +7,9 @@ use pika_core::catalog;
 use pika_core::gc;
 use pika_core::mem_cap::MemOpClass;
 use pika_core::pjl::PjlFooter;
-use pika_core::read_pin::{PinnedTailChunk, ReadPin, ReadScope, acquire_read_pin};
+use pika_core::read_pin::{ReadPin, ReadPinMeta, ReadScope, acquire_read_pin};
 use pika_core::sql_params;
-use pika_core::traits::{
-    Clock, Meta, MetaRead, MetaReadExt, MetaTx, Objects, QueryTag, SqlReadTagExt, SqlRow, SqlVal,
-    ZstdCodec,
-};
+use pika_core::traits::{Clock, Meta, MetaRead, MetaReadExt, Objects, QueryTag, SqlReadTagExt, ZstdCodec};
 use pika_core::util::base64url_encode;
 use pika_core::{CoreError, CoreResult, EngineConfig};
 use serde::{Deserialize, Serialize};
@@ -25,81 +22,7 @@ use crate::read::{
 };
 
 use super::DO_MAX_TAIL_CHUNK_RPC_BYTES;
-use super::common::{
-    SegmentDto, decode_b64_bytes, downcast_core_err, exceeds_plan_rpc_cap, impl_bi_from,
-};
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PinnedTailChunkDto {
-    pub start_off: u64,
-    pub end_off: u64,
-    pub staged_object: Option<String>,
-}
-
-impl_bi_from!(PinnedTailChunk, PinnedTailChunkDto { start_off, end_off, staged_object });
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReadPinDto {
-    pub sid: u32,
-    pub stream_id: i64,
-    pub stream_key: String,
-    pub scope: ReadScope,
-    pub pin_deadline_ms: i64,
-    pub sealed_len: u64,
-    pub sealed_seq: u32,
-    pub snapshot_end_off: u64,
-    pub segments: Vec<SegmentDto>,
-    pub inline_tail_b64: Option<String>,
-    pub tail_chunks: Vec<PinnedTailChunkDto>,
-    pub memory_calls: Vec<String>,
-}
-
-impl ReadPinDto {
-    pub fn from_pin(pin: ReadPin) -> Self {
-        let inline_tail_b64 = pin
-            .inline_tail
-            .filter(|b| b.len() <= DO_MAX_TAIL_CHUNK_RPC_BYTES)
-            .map(|b| base64url_encode(&b));
-        Self {
-            sid: pin.sid,
-            stream_id: pin.stream_id,
-            stream_key: pin.stream_key,
-            scope: pin.scope,
-            pin_deadline_ms: pin.pin_deadline_ms,
-            sealed_len: pin.sealed_len,
-            sealed_seq: pin.sealed_seq,
-            snapshot_end_off: pin.snapshot_end_off,
-            segments: pin.segments.into_iter().map(Into::into).collect(),
-            inline_tail_b64,
-            tail_chunks: pin.tail_chunks.into_iter().map(Into::into).collect(),
-            memory_calls: pin.memory_calls.into_iter().collect(),
-        }
-    }
-
-    pub fn into_pin(self) -> CoreResult<ReadPin> {
-        let inline_tail = self
-            .inline_tail_b64
-            .as_deref()
-            .map(|b| decode_b64_bytes(b, "invalid ReadPin inline_tail b64"))
-            .transpose()?;
-        Ok(ReadPin {
-            sid: self.sid,
-            stream_id: self.stream_id,
-            stream_key: self.stream_key,
-            scope: self.scope,
-            pin_deadline_ms: self.pin_deadline_ms,
-            sealed_len: self.sealed_len,
-            sealed_seq: self.sealed_seq,
-            snapshot_end_off: self.snapshot_end_off,
-            segments: self.segments.into_iter().map(Into::into).collect(),
-            inline_tail,
-            tail_chunks: self.tail_chunks.into_iter().map(Into::into).collect(),
-            memory_calls: self.memory_calls.into_iter().collect(),
-        })
-    }
-}
+use super::common::{decode_b64_bytes, downcast_core_err, exceeds_plan_rpc_cap};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,7 +34,7 @@ pub struct ReadPinRpcReq {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadPinRpcResp {
-    pub pin: ReadPinDto,
+    pub pin: ReadPin,
     pub device_name: Option<String>,
 }
 
@@ -122,7 +45,7 @@ pub fn do_acquire_read_pin<M: Meta>(
     req: &ReadPinRpcReq,
 ) -> CoreResult<ReadPinRpcResp> {
     let now_ms = clock.now_ms();
-    let (pin, device_name) = meta
+    let (mut pin, device_name) = meta
         .read(|r| {
             let rt = r.tagged(QueryTag::TraceMeta);
             let pin = acquire_read_pin(&rt, engine_cfg, &req.stream_key, req.scope, now_ms)?;
@@ -139,12 +62,16 @@ pub fn do_acquire_read_pin<M: Meta>(
         })
         .map_err(downcast_core_err)?;
 
-    let mut resp = ReadPinRpcResp {
-        pin: ReadPinDto::from_pin(pin),
-        device_name,
-    };
+    if pin
+        .inline_tail
+        .as_ref()
+        .is_some_and(|b| b.len() > DO_MAX_TAIL_CHUNK_RPC_BYTES)
+    {
+        pin.inline_tail = None;
+    }
+    let mut resp = ReadPinRpcResp { pin, device_name };
     if exceeds_plan_rpc_cap(&resp) {
-        resp.pin.inline_tail_b64 = None;
+        resp.pin.inline_tail = None;
     }
     Ok(resp)
 }
@@ -169,7 +96,7 @@ pub struct UpdatesSummaryDto {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionReadPlanResp {
-    pub pin: ReadPinDto,
+    pub pin: ReadPin,
     pub priced_chunks_b64: Vec<(i64, String)>,
     pub started_at: Option<i64>,
     pub last_at: Option<i64>,
@@ -184,14 +111,13 @@ pub struct SessionReadPlanResp {
 
 impl SessionReadPlanResp {
     pub fn into_trace_plan(self) -> CoreResult<TracePlanSnapshot> {
-        let pin = self.pin.into_pin()?;
         let mut priced_chunks = Vec::with_capacity(self.priced_chunks_b64.len());
         for (idx, b64) in self.priced_chunks_b64 {
             let bytes = decode_b64_bytes(&b64, "invalid priced_chunk b64")?;
             priced_chunks.push((idx, bytes));
         }
         Ok(TracePlanSnapshot {
-            pin,
+            pin: self.pin,
             priced_chunks,
             started_at: self.started_at,
             last_at: self.last_at,
@@ -214,7 +140,15 @@ pub fn do_session_read_plan<M: Meta>(
     clock: &dyn Clock,
     req: &SessionReadPlanReq,
 ) -> Result<SessionReadPlanResp, ReadError> {
-    let snap = collect_trace_plan_snapshot(engine_cfg, meta, clock, &req.session_id, req.scope)?;
+    let mut snap = collect_trace_plan_snapshot(engine_cfg, meta, clock, &req.session_id, req.scope)?;
+    if snap
+        .pin
+        .inline_tail
+        .as_ref()
+        .is_some_and(|b| b.len() > DO_MAX_TAIL_CHUNK_RPC_BYTES)
+    {
+        snap.pin.inline_tail = None;
+    }
     let updates_summary = if req.include_updates_summary {
         let (last_seq, last_at, summary) =
             load_session_summary_for_updates(meta, &req.session_id, req.scope)?;
@@ -229,7 +163,7 @@ pub fn do_session_read_plan<M: Meta>(
         None
     };
     let mut resp = SessionReadPlanResp {
-        pin: ReadPinDto::from_pin(snap.pin),
+        pin: snap.pin,
         priced_chunks_b64: snap
             .priced_chunks
             .into_iter()
@@ -245,7 +179,7 @@ pub fn do_session_read_plan<M: Meta>(
         updates_summary,
     };
     if exceeds_plan_rpc_cap(&resp) {
-        resp.pin.inline_tail_b64 = None;
+        resp.pin.inline_tail = None;
     }
     Ok(resp)
 }
@@ -310,51 +244,12 @@ pub fn do_read_tail_chunk<M: Meta>(
     .map_err(downcast_core_err)
 }
 
-/// Minimal in-memory `Meta` adapter for `EdgeWorker` streaming reads (`stream_pinned_lines` /
-/// `stream_two_pass_redacted_session`) backed by pre-fetched `<= 384 KiB` inline tail chunks.
-pub struct TailChunkCacheMeta {
-    pub chunks: HashMap<(i64, i64), Vec<u8>>,
-}
-
-impl Meta for TailChunkCacheMeta {
-    fn read<F, R>(&self, f: F) -> anyhow::Result<R>
-    where
-        F: FnOnce(&dyn MetaRead) -> anyhow::Result<R>,
-    {
-        f(self)
-    }
-
-    fn tx<F, R>(&self, _f: F) -> anyhow::Result<R>
-    where
-        F: FnOnce(&mut dyn MetaTx) -> anyhow::Result<R>,
-    {
-        Err(anyhow!("TailChunkCacheMeta is read-only"))
-    }
-}
-
-impl MetaRead for TailChunkCacheMeta {
-    fn query(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Vec<SqlRow>> {
-        if sql.contains("tail_chunks")
-            && params.len() >= 2
-            && let (SqlVal::Int(stream_id), SqlVal::Int(start_off)) = (&params[0], &params[1])
-            && let Some(bytes) = self.chunks.get(&(*stream_id, *start_off))
-        {
-            return Ok(vec![SqlRow(vec![SqlVal::Blob(bytes.clone())])]);
-        }
-        Ok(Vec::new())
-    }
-
-    fn query_opt(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Option<SqlRow>> {
-        Ok(self.query(sql, params)?.into_iter().next())
-    }
-}
-
 /// Streams a pinned session's verbatim (Owner/Agent) or two-pass redacted (Public) NDJSON lines
 /// directly in `EdgeWorker` using `PjlFrameCursor` without materializing `Vec<PjlLine>`.
 #[allow(clippy::too_many_arguments)]
-pub async fn worker_stream_session_ndjson<O: Objects, Z: ZstdCodec, W: std::io::Write>(
+pub async fn worker_stream_session_ndjson<M: ReadPinMeta, O: Objects, Z: ZstdCodec, W: std::io::Write>(
     pin: &ReadPin,
-    tail_cache: &TailChunkCacheMeta,
+    tail_cache: &M,
     objs: &O,
     codec: &Z,
     clock: &dyn Clock,

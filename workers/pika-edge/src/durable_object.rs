@@ -4,7 +4,6 @@ pub use pika_backend::maintenance::*;
 mod wasm_do {
     use std::sync::Arc;
 
-    use futures_util::StreamExt;
     use pika_backend::auth::{
         AuthError, IceServersResponse, TurnHttpClient, cloudflare_turn_url,
         parse_cloudflare_turn_response,
@@ -16,10 +15,10 @@ mod wasm_do {
     };
     use pika_backend::split_rpc::{
         AuthNodeReq, AuthOwnerReq, IngestHeadsReq, JobCommitRpcReq, NoObjects, ReadPinRpcReq,
-        ReadTailChunkReq, RegisterIntentsReq, SearchPlanRpcReq, SessionReadPlanReq,
-        do_acquire_read_pin, do_auth_node, do_auth_owner, do_commit_batch, do_ingest_heads,
-        do_job_begin, do_job_commit, do_read_tail_chunk, do_register_intents, do_search_plan,
-        do_session_read_plan,
+        ReadTailChunkReq, RegisterIntentsReq, SearchPlanRpcReq, SearchResolveRpcReq,
+        SessionReadPlanReq, do_acquire_read_pin, do_auth_node, do_auth_owner, do_commit_batch,
+        do_ingest_heads, do_job_begin, do_job_commit, do_read_tail_chunk, do_register_intents,
+        do_search_plan, do_search_resolve, do_session_read_plan,
     };
     use pika_backend::telemetry_api::TelemetryState;
     use pika_backend::ws_hub::{
@@ -40,7 +39,9 @@ mod wasm_do {
 
     use super::{SETTING_WORKER_UID, plan_alarm_jobs, validate_js_date_ms};
     use crate::do_meta::DoMeta;
-    use crate::platform::{WasmClock, WasmIdGen};
+    use crate::platform::{
+        WasmClock, WasmIdGen, read_request_bounded, read_response_bounded, streamed_response,
+    };
     use crate::zstd_codec::StructuredZstdCodec;
     use crate::{
         HEADER_EXPLICIT_MOUNT, HEADER_INTERNAL_JOB, HEADER_PIKA_UID, INTERNAL_JOB_HEADER_VALUE,
@@ -75,61 +76,6 @@ mod wasm_do {
                 .map_err(|_| err())?;
             parse_cloudflare_turn_response(&body)
         }
-    }
-
-    async fn read_request_bounded(req: &mut Request, max_bytes: usize) -> std::result::Result<Vec<u8>, u16> {
-        let Ok(mut stream) = req.stream() else {
-            return Ok(Vec::new());
-        };
-        let mut buf = Vec::new();
-        while let Some(chunk_res) = stream.next().await {
-            let Ok(chunk) = chunk_res else {
-                return Err(400);
-            };
-            if buf.len().saturating_add(chunk.len()) > max_bytes {
-                return Err(413);
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        Ok(buf)
-    }
-
-    async fn read_response_bounded(resp: &mut Response, max_bytes: usize) -> Result<Vec<u8>> {
-        let mut stream = resp.stream()?;
-        let mut buf = Vec::new();
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res?;
-            if buf.len().saturating_add(chunk.len()) > max_bytes {
-                return Err(worker::Error::RustError("response exceeded byte cap".into()));
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        Ok(buf)
-    }
-
-    fn streamed_response(
-        status: u16,
-        headers: Vec<(String, String)>,
-        body: Vec<u8>,
-    ) -> Result<Response> {
-        let mut resp = if crate::is_null_body_response(status, body.len()) {
-            Response::empty()?.with_status(status)
-        } else {
-            let stream =
-                futures_util::stream::once(async move { Ok::<Vec<u8>, worker::Error>(body) });
-            Response::from_stream(stream)?.with_status(status)
-        };
-        {
-            let h = resp.headers_mut();
-            for (k, v) in headers {
-                if k.eq_ignore_ascii_case("set-cookie") {
-                    let _ = h.append(&k, &v);
-                } else {
-                    let _ = h.set(&k, &v);
-                }
-            }
-        }
-        Ok(resp)
     }
 
     fn json_response(status: u16, value: &impl pika_backend::serde::Serialize) -> Result<Response> {
@@ -366,9 +312,22 @@ mod wasm_do {
                     let parsed: SearchPlanRpcReq = parse_rpc!(&body);
                     core_rpc(do_search_plan(&engine_cfg, meta, &clock, &parsed))
                 }
+                "/__internal/search-resolve" => {
+                    let parsed: SearchResolveRpcReq = parse_rpc!(&body);
+                    core_rpc(do_search_resolve(meta, &parsed))
+                }
                 "/__internal/job-begin" => {
                     let job: JobMessage = parse_rpc!(&body);
-                    core_rpc(do_job_begin(&engine_cfg, meta, &codec, &clock, &prices, &job))
+                    let id_gen = WasmIdGen::default();
+                    core_rpc(do_job_begin(
+                        &engine_cfg,
+                        meta,
+                        &codec,
+                        &clock,
+                        &id_gen,
+                        &prices,
+                        &job,
+                    ))
                 }
                 "/__internal/job-commit" => {
                     let commit_req: JobCommitRpcReq = parse_rpc!(&body);

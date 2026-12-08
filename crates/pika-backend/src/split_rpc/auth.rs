@@ -3,13 +3,12 @@
 use std::collections::HashMap;
 
 use pika_core::catalog::{self, ObjectIntentRow};
+use pika_core::read_pin::ReadScope;
 use pika_core::traits::{Clock, Meta, QueryTag, SqlTxTagExt};
 use pika_core::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{AuthError, WorkerConfig, authenticate_node_pkn, authenticate_owner};
-
-use super::common::ObjectIntentDto;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,48 +87,98 @@ pub fn do_auth_owner<M: Meta>(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisterIntentsReq {
-    pub intents: Vec<ObjectIntentDto>,
+    pub intents: Vec<ObjectIntentRow>,
 }
 
 pub fn do_register_intents<M: Meta>(meta: &M, req: RegisterIntentsReq) -> CoreResult<()> {
     if req.intents.is_empty() {
         return Ok(());
     }
-    let rows: Vec<ObjectIntentRow> = req.intents.into_iter().map(Into::into).collect();
     meta.tx(|tx| {
         let mut t = tx.tagged_tx(QueryTag::IngestCommit);
-        catalog::insert_object_intents(&mut t, &rows)
+        catalog::insert_object_intents(&mut t, &req.intents)
     })
     .map_err(CoreError::Internal)
 }
 
+/// Parsed bulk R2 read route handled directly in `EdgeWorker` (outside `PikaDO`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkReadRoute<'a> {
+    Search,
+    Export(&'a str),
+    Entries(&'a str),
+    EntryRaw(&'a str, i64),
+    EntryImage(&'a str, i64, usize),
+    Updates(&'a str),
+    Turns(&'a str),
+    Trace(&'a str),
+}
+
+/// Classifies a bulk read path (`/api/v1`, `/api/public/v1`, `/api/agent/v1`).
+/// Returns `Err("bad_request")` for syntactically invalid numeric path parameters (e.g. non-integer seq).
+pub fn parse_bulk_read_route(
+    rel_path: &str,
+) -> Result<Option<(ReadScope, BulkReadRoute<'_>)>, &'static str> {
+    let (scope, sub) = if let Some(s) = rel_path.strip_prefix("/api/v1") {
+        (ReadScope::Owner, s)
+    } else if let Some(s) = rel_path.strip_prefix("/api/public/v1") {
+        (ReadScope::Public, s)
+    } else if let Some(s) = rel_path.strip_prefix("/api/agent/v1") {
+        (ReadScope::Agent, s)
+    } else {
+        return Ok(None);
+    };
+
+    if sub == "/search" {
+        return Ok(Some((scope, BulkReadRoute::Search)));
+    }
+    let Some(rest) = sub.strip_prefix("/sessions/") else {
+        return Ok(None);
+    };
+    let mut segs = rest.splitn(2, '/');
+    let sid_raw = segs.next().unwrap_or("");
+    if sid_raw.is_empty() {
+        return Ok(None);
+    }
+    let route = match segs.next() {
+        Some("export") => Some(BulkReadRoute::Export(sid_raw)),
+        Some("entries") => Some(BulkReadRoute::Entries(sid_raw)),
+        Some("updates") if scope != ReadScope::Agent => Some(BulkReadRoute::Updates(sid_raw)),
+        Some("turns") if scope != ReadScope::Agent => Some(BulkReadRoute::Turns(sid_raw)),
+        Some("trace") if scope != ReadScope::Agent => Some(BulkReadRoute::Trace(sid_raw)),
+        Some(entry_sub) if entry_sub.starts_with("entries/") && scope != ReadScope::Agent => {
+            let parts: Vec<&str> = entry_sub
+                .strip_prefix("entries/")
+                .unwrap_or("")
+                .split('/')
+                .collect();
+            if parts.len() == 2 && parts[1] == "raw" {
+                let seq = parts[0].parse::<i64>().map_err(|_| "bad_request")?;
+                Some(BulkReadRoute::EntryRaw(sid_raw, seq))
+            } else if parts.len() == 3 && parts[1] == "image" {
+                let seq = parts[0].parse::<i64>().map_err(|_| "bad_request")?;
+                let idx = parts[2].parse::<usize>().map_err(|_| "bad_request")?;
+                Some(BulkReadRoute::EntryImage(sid_raw, seq, idx))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    Ok(route.map(|r| (scope, r)))
+}
+
 /// Checks whether a request targets a bulk read route handled via streaming R2 in `EdgeWorker`.
 pub fn is_bulk_read_subpath(rel_path: &str) -> bool {
+    if matches!(parse_bulk_read_route(rel_path), Ok(Some(_)) | Err(_)) {
+        return true;
+    }
     let sub = rel_path
         .strip_prefix("/api/v1")
         .or_else(|| rel_path.strip_prefix("/api/public/v1"))
         .or_else(|| rel_path.strip_prefix("/api/agent/v1"));
-    let Some(sub) = sub else {
-        return false;
-    };
-    if sub == "/search" {
-        return true;
-    }
-    if let Some(rest) = sub.strip_prefix("/sessions/") {
-        let mut segs = rest.splitn(2, '/');
-        let sid = segs.next().unwrap_or("");
-        if sid.is_empty() {
-            return false;
-        }
-        return matches!(
-            segs.next(),
-            Some("entries" | "updates" | "turns" | "trace" | "export")
-        ) || rest.contains("/entries/");
-    }
-    if let Some(run_id) = sub.strip_prefix("/herder/runs/") {
-        return !run_id.is_empty() && !run_id.contains('/');
-    }
-    false
+    sub.and_then(|s| s.strip_prefix("/herder/runs/"))
+        .is_some_and(|run_id| !run_id.is_empty() && !run_id.contains('/'))
 }
 
 /// Checks whether a request targets a bulk ingest route handled directly in `EdgeWorker`.

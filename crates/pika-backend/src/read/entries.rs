@@ -4,7 +4,7 @@ use pika_core::fold::{LineFactPayload, SessionLineFact, extract_line};
 use pika_core::pdx::{PdxStreamKind, decode_pdx};
 use pika_core::pjl_cursor::stream_pinned_lines;
 use pika_core::read_pin::{
-    ReadPin, ReadScope, omit_memory, redact_entries_batch, redact_raw_line,
+    ReadPin, ReadPinMeta, ReadScope, omit_memory, redact_entries_batch, redact_raw_line,
     stream_two_pass_redacted_session,
 };
 use pika_core::traits::{Clock, Meta, Objects, ZstdCodec};
@@ -113,7 +113,7 @@ pub async fn handle_session_entries<M: Meta, O: Objects>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn handle_session_entries_with_pin<M: Meta, O: Objects>(
+pub async fn handle_session_entries_with_pin<M: ReadPinMeta, O: Objects>(
     cfg: &EngineConfig,
     pin: &ReadPin,
     meta: &M,
@@ -286,7 +286,7 @@ pub async fn handle_session_raw<M: Meta, O: Objects>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn handle_session_raw_with_pin<M: Meta, O: Objects>(
+pub async fn handle_session_raw_with_pin<M: ReadPinMeta, O: Objects>(
     pin: &ReadPin,
     meta: &M,
     objs: &O,
@@ -375,7 +375,7 @@ pub async fn handle_session_image<M: Meta, O: Objects>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn handle_session_image_with_pin<M: Meta, O: Objects>(
+pub async fn handle_session_image_with_pin<M: ReadPinMeta, O: Objects>(
     pin: &ReadPin,
     meta: &M,
     objs: &O,

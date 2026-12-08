@@ -5,7 +5,7 @@ use pika_core::fold::{
     LineFactPayload, SessionLineFact, content_text, extract_line, rehydrate_line_facts_for_pdx,
 };
 use pika_core::pdx::{PdxEntryMeta, PdxSpokesmanRewrite, PdxStreamKind, PdxTurn};
-use pika_core::read_pin::{ReadPin, ReadScope};
+use pika_core::read_pin::{ReadPin, ReadPinMeta, ReadScope};
 use pika_core::redact::Scope;
 use pika_core::traits::{Clock, Meta, Objects, ZstdCodec};
 use pika_core::util::{format_iso_ms, parse_json_lenient};
@@ -350,7 +350,7 @@ pub async fn handle_session_turns<M: Meta, O: Objects>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn handle_session_updates_with_pin<M: Meta, O: Objects>(
+pub async fn handle_session_updates_with_pin<M: ReadPinMeta, O: Objects>(
     cfg: &EngineConfig,
     pin: ReadPin,
     priced_chunks: &[(i64, Vec<u8>)],
@@ -390,7 +390,7 @@ pub async fn handle_session_updates_with_pin<M: Meta, O: Objects>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn handle_session_turns_with_pin<M: Meta, O: Objects>(
+pub async fn handle_session_turns_with_pin<M: ReadPinMeta, O: Objects>(
     cfg: &EngineConfig,
     pin: ReadPin,
     priced_chunks: &[(i64, Vec<u8>)],

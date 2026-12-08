@@ -1,15 +1,20 @@
-//! QueueWorker job coordination DO RPCs (`/__internal/job-begin` and `/__internal/job-commit`).
+//! QueueWorker job coordination DO RPCs (`/__internal/job-begin` and `/__internal/job-commit`)
+//! delegating directly to native 3-stage sans-I/O `pika-core` planners & committers.
 
-use pika_core::catalog::{self, IndexSegmentRow, RetiredObjectRow, SearchHotRow, SegmentRow};
+use pika_core::catalog::{self, RetiredObjectRow};
 use pika_core::gc;
 use pika_core::pricing::PriceTable;
-use pika_core::search_index::ops::{plan_size_tiered_merges, purge_eligible_tombstones};
-use pika_core::sql_params;
-use pika_core::traits::{
-    Clock, Meta, MetaReadExt, MetaTx, QueryTag, SqlReadTagExt, SqlTxTagExt, ZstdCodec,
+use pika_core::seal::{
+    MAX_SEAL_SLICE_BYTES, MAX_SEAL_SLICE_LINES, SealExecution, SealOutcome, SealPlan,
+    commit_seal_tx, plan_seal,
 };
-use pika_core::util::base64url_encode;
-use pika_core::{CoreError, CoreResult, EngineConfig, index_triplet_keys};
+use pika_core::search_index::ops::{
+    CompactSplitsOutcome, CompactSplitsPlan, FlushHotOutcome, FlushHotPlan,
+    commit_compact_splits_tx, commit_flush_hot_tx, plan_compact_splits_tx, plan_flush_hot_tx,
+    plan_size_tiered_merges, purge_eligible_tombstones,
+};
+use pika_core::traits::{Clock, IdGen, Meta, MetaTx, QueryTag, SqlReadTagExt, SqlTxTagExt, ZstdCodec};
+use pika_core::{CoreError, CoreResult, EngineConfig, sql_params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -18,117 +23,7 @@ use crate::jobs::{
 };
 
 use super::DO_MAX_SQL_LIMIT;
-use super::common::{
-    SegmentDto, StreamHeadDto, TailChunkMetaDto, decode_b64_array, decode_b64_bytes,
-    downcast_core_err, impl_bi_from,
-};
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RetiredObjectDto {
-    pub id: i64,
-    pub key_or_prefix: String,
-    pub upload_id: Option<String>,
-    pub is_prefix: bool,
-    pub delete_after: i64,
-}
-
-impl From<RetiredObjectRow> for RetiredObjectDto {
-    fn from(r: RetiredObjectRow) -> Self {
-        Self {
-            id: r.id,
-            key_or_prefix: r.key_or_prefix,
-            upload_id: r.upload_id,
-            is_prefix: r.is_prefix,
-            delete_after: r.delete_after,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IndexSegmentRowDto {
-    pub id: String,
-    pub byte_size: u64,
-    pub pix_bytes: u64,
-    pub ppos_bytes: u64,
-    pub pdc_bytes: u64,
-    pub min_key_b64: String,
-    pub max_key_b64: String,
-    pub docs: u32,
-    pub tokens: u64,
-    pub sid_bitmap_b64: String,
-    pub rules_ver: u32,
-    pub built_gen: u64,
-}
-
-impl From<IndexSegmentRow> for IndexSegmentRowDto {
-    fn from(r: IndexSegmentRow) -> Self {
-        Self {
-            id: r.id,
-            byte_size: r.byte_size,
-            pix_bytes: r.pix_bytes,
-            ppos_bytes: r.ppos_bytes,
-            pdc_bytes: r.pdc_bytes,
-            min_key_b64: base64url_encode(&r.min_key),
-            max_key_b64: base64url_encode(&r.max_key),
-            docs: r.docs,
-            tokens: r.tokens,
-            sid_bitmap_b64: base64url_encode(&r.sid_bitmap),
-            rules_ver: r.rules_ver,
-            built_gen: r.built_gen,
-        }
-    }
-}
-
-impl IndexSegmentRowDto {
-    pub fn into_row(self) -> CoreResult<IndexSegmentRow> {
-        Ok(IndexSegmentRow {
-            id: self.id,
-            byte_size: self.byte_size,
-            pix_bytes: self.pix_bytes,
-            ppos_bytes: self.ppos_bytes,
-            pdc_bytes: self.pdc_bytes,
-            min_key: decode_b64_array(
-                &self.min_key_b64,
-                "invalid index_segment min_key_b64",
-                "invalid index_segment min_key len",
-            )?,
-            max_key: decode_b64_array(
-                &self.max_key_b64,
-                "invalid index_segment max_key_b64",
-                "invalid index_segment max_key len",
-            )?,
-            docs: self.docs,
-            tokens: self.tokens,
-            sid_bitmap: decode_b64_bytes(
-                &self.sid_bitmap_b64,
-                "invalid index_segment sid_bitmap_b64",
-            )?,
-            rules_ver: self.rules_ver,
-            built_gen: self.built_gen,
-        })
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SearchHotRowDto {
-    pub hot_seq: i64,
-    pub sid: u32,
-    pub seq: u32,
-    pub part: u16,
-    pub at_ms: i64,
-    pub kind: u8,
-    pub entry_id: Option<String>,
-    pub rules_ver: u32,
-    pub text_xxh3: u64,
-    pub text: String,
-}
-
-impl_bi_from!(SearchHotRow, SearchHotRowDto {
-    hot_seq, sid, seq, part, at_ms, kind, entry_id, rules_ver, text_xxh3, text,
-});
+use super::common::downcast_core_err;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -136,57 +31,45 @@ impl_bi_from!(SearchHotRow, SearchHotRowDto {
 pub enum JobBeginRpcResp {
     /// Attempt >= 3: target quarantined in `PikaDO` + `telemetry_anomalies(job_quarantined)` recorded.
     Quarantined { target: String, attempts: i64 },
-    /// Pure-SQLite job (`RepriceChunk` or no-op `FlushHot`/`CompactSplits`) completed inside `PikaDO`.
+    /// Pure-SQLite job (`RepriceChunk` or no-op `Seal`/`FlushHot`/`CompactSplits`) completed inside `PikaDO`.
     CompletedInDo { has_more: bool, summary: Value },
     /// `SweepGc` work plan for `QueueWorker` R2 cleanup.
     SweepGc {
         attempt: i64,
         halved: bool,
         expired_intents: usize,
-        due: Vec<RetiredObjectDto>,
+        due: Vec<RetiredObjectRow>,
     },
-    /// `Seal` work plan for `QueueWorker` R2-to-R2 streaming seal.
+    /// `Seal` Stage-1 plan (`inline_bytes` stripped; QueueWorker hydrates inline chunks via `/__internal/read-tail-chunk`).
     Seal {
         attempt: i64,
         halved: bool,
-        stream: Option<StreamHeadDto>,
-        tail_chunks: Vec<TailChunkMetaDto>,
-        prev_seg: Option<SegmentDto>,
+        plan: SealPlan,
     },
-    /// `FlushHot` work plan for `QueueWorker` R2 `.pix/.ppos/.pdc` build.
+    /// `FlushHot` Stage-1 plan (with `'flush'` lease acquired in `PikaDO`).
     FlushHot {
         attempt: i64,
         halved: bool,
-        catalog_rev: u64,
-        start_hot_seq: i64,
-        lease_gen: u64,
-        max_docs: usize,
-        rows: Vec<SearchHotRowDto>,
-        has_more: bool,
+        plan: FlushHotPlan,
     },
-    /// `CompactSplits` work plan for `QueueWorker` R2 split merge.
+    /// `CompactSplits` Stage-1 plan (with `'merge'` lease acquired in `PikaDO`).
     CompactSplits {
         attempt: i64,
         halved: bool,
-        catalog_rev: u64,
-        lease_gen: u64,
-        max_fan_in: usize,
-        merge_input_ids: Vec<String>,
-        segments: Vec<IndexSegmentRowDto>,
-        dead_upto: Vec<(u32, u32)>,
-        dead_doc: Vec<(u32, u32, u16)>,
-        has_more_groups: bool,
+        plan: CompactSplitsPlan,
     },
 }
 
 /// Executes `POST /__internal/job-begin` inside `PikaDO` (ZERO R2 I/O!).
 /// Atomically increments durable `attempt_count` before `QueueWorker` touches R2,
 /// halving budgets on attempt 2 and quarantining + recording `job_quarantined` on attempt 3.
+#[allow(clippy::too_many_arguments)]
 pub fn do_job_begin<M: Meta>(
     engine_cfg: &EngineConfig,
     meta: &M,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
+    id_gen: &dyn IdGen,
     prices: &PriceTable,
     job: &JobMessage,
 ) -> CoreResult<JobBeginRpcResp> {
@@ -244,15 +127,12 @@ pub fn do_job_begin<M: Meta>(
                         Ok(expired)
                     })
                     .map_err(CoreError::Internal)?;
-                let due: Vec<RetiredObjectDto> = meta
+                let due = meta
                     .read(|r| {
                         let rt = r.tagged(QueryTag::GcSweep);
                         catalog::list_due_retired(&rt, now_ms, batch_limit)
                     })
-                    .map_err(CoreError::Internal)?
-                    .into_iter()
-                    .map(Into::into)
-                    .collect();
+                    .map_err(CoreError::Internal)?;
                 Ok(JobBeginRpcResp::SweepGc {
                     attempt,
                     halved,
@@ -262,40 +142,34 @@ pub fn do_job_begin<M: Meta>(
             }
             JobMessage::Seal { stream_id, .. } => {
                 let sid = *stream_id;
-                let snap = meta
+                let plan_opt = meta
                     .read(|r| {
                         let rt = r.tagged(QueryTag::IngestCommit);
-                        let Some(sr) = catalog::get_stream_by_id(&rt, sid)? else {
-                            return Ok((None, Vec::new(), None));
-                        };
-                        let tcs: Vec<TailChunkMetaDto> = catalog::list_tail_chunks(&rt, sid)?
-                            .into_iter()
-                            .take(DO_MAX_SQL_LIMIT)
-                            .map(Into::into)
-                            .collect();
-                        let prev = if sr.sealed_len > 0 {
-                            catalog::list_segments_covering(
-                                &rt,
-                                sid,
-                                sr.sealed_len - 1,
-                                sr.sealed_len,
-                            )?
-                            .into_iter()
-                            .last()
-                            .map(Into::into)
-                        } else {
-                            None
-                        };
-                        Ok((Some(StreamHeadDto::from(sr)), tcs, prev))
+                        // `plan_seal` automatically applies half-split when `streams.attempt_count >= 2`.
+                        Ok(plan_seal(
+                            &rt,
+                            sid,
+                            MAX_SEAL_SLICE_BYTES,
+                            MAX_SEAL_SLICE_LINES,
+                            DO_MAX_SQL_LIMIT,
+                            false,
+                        )?)
                     })
-                    .map_err(CoreError::Internal)?;
-                Ok(JobBeginRpcResp::Seal {
-                    attempt,
-                    halved,
-                    stream: snap.0,
-                    tail_chunks: snap.1,
-                    prev_seg: snap.2,
-                })
+                    .map_err(downcast_core_err)?;
+                match plan_opt {
+                    Some(plan) => Ok(JobBeginRpcResp::Seal {
+                        attempt,
+                        halved,
+                        plan,
+                    }),
+                    None => {
+                        let _ = complete_job_attempt(meta, job);
+                        Ok(JobBeginRpcResp::CompletedInDo {
+                            has_more: false,
+                            summary: json!({ "sealed": false }),
+                        })
+                    }
+                }
             }
             JobMessage::FlushHot { force_all, .. } => {
                 let max_docs = if halved {
@@ -309,55 +183,42 @@ pub fn do_job_begin<M: Meta>(
                 } else {
                     engine_cfg.flush_hot_bytes.min(512 * 1024)
                 };
-                let (catalog_rev, start_hot_seq, lease_gen, rows, has_more) = meta
-                    .read(|r| {
-                        let rt = r.tagged(QueryTag::SearchFlush);
-                        let rev = catalog::get_u64_setting(&rt, catalog::SETTING_CATALOG_REV)?
-                            .unwrap_or(0);
-                        let start_seq = i64::try_from(
-                            catalog::get_u64_setting(&rt, catalog::SETTING_FLUSHED_HOT_SEQ)?
-                                .unwrap_or(0),
-                        )
-                        .unwrap_or(0);
-                        let lgen = catalog::get_u64_setting(&rt, catalog::SETTING_TOMBSTONE_GEN)?
-                            .unwrap_or(0);
-                        let hot_rows =
-                            catalog::list_search_hot_after(&rt, start_seq, byte_budget, max_docs)?;
-                        let last_seq = hot_rows.last().map(|r| r.hot_seq).unwrap_or(start_seq);
-                        let more = !hot_rows.is_empty()
-                            && rt.exists(
-                                "SELECT 1 FROM search_hot WHERE hot_seq > ?1 LIMIT 1",
-                                sql_params!(last_seq),
+                let plan_opt = meta
+                    .tx(|tx| {
+                        let mut t = tx.tagged_tx(QueryTag::SearchFlush);
+                        // On retry after a crashed QueueWorker attempt, release any dead `'flush'` lease
+                        // so attempt 2's half-split retry can immediately run.
+                        if attempt >= 2 {
+                            t.execute(
+                                "DELETE FROM flush_leases WHERE kind = 'flush'",
+                                sql_params!(),
                             )?;
-                        Ok((
-                            rev,
-                            start_seq,
-                            lgen,
-                            hot_rows
-                                .into_iter()
-                                .map(SearchHotRowDto::from)
-                                .collect::<Vec<_>>(),
-                            more,
-                        ))
+                        }
+                        Ok(plan_flush_hot_tx(
+                            &mut t,
+                            engine_cfg,
+                            now_ms,
+                            id_gen,
+                            *force_all,
+                            Some(max_docs),
+                            Some(byte_budget),
+                        )?)
                     })
-                    .map_err(CoreError::Internal)?;
-                if rows.is_empty() {
-                    let _ = complete_job_attempt(meta, job);
-                    return Ok(JobBeginRpcResp::CompletedInDo {
-                        has_more: false,
-                        summary: json!({ "flushedDocs": 0 }),
-                    });
+                    .map_err(downcast_core_err)?;
+                match plan_opt {
+                    Some(plan) => Ok(JobBeginRpcResp::FlushHot {
+                        attempt,
+                        halved,
+                        plan,
+                    }),
+                    None => {
+                        let _ = complete_job_attempt(meta, job);
+                        Ok(JobBeginRpcResp::CompletedInDo {
+                            has_more: false,
+                            summary: json!({ "flushedDocs": 0 }),
+                        })
+                    }
                 }
-                Ok(JobBeginRpcResp::FlushHot {
-                    attempt,
-                    halved,
-                    catalog_rev,
-                    start_hot_seq,
-                    lease_gen,
-                    max_docs,
-                    rows,
-                    has_more,
-                })
             }
             JobMessage::CompactSplits { .. } => {
                 let max_fan_in = if halved {
@@ -367,71 +228,56 @@ pub fn do_job_begin<M: Meta>(
                 };
                 let mut effective_cfg = engine_cfg.clone();
                 effective_cfg.fan_in = max_fan_in;
-                let (
-                    catalog_rev,
-                    lease_gen,
-                    merge_input_ids,
-                    segments,
-                    dead_upto,
-                    dead_doc,
-                    has_more_groups,
-                ) = meta
-                    .read(|r| {
-                        let rt = r.tagged(QueryTag::SearchFlush);
-                        let rev = catalog::get_u64_setting(&rt, catalog::SETTING_CATALOG_REV)?
-                            .unwrap_or(0);
-                        let lgen = catalog::get_u64_setting(&rt, catalog::SETTING_TOMBSTONE_GEN)?
-                            .unwrap_or(0);
-                        let groups = plan_size_tiered_merges(&effective_cfg, &rt, now_ms)
-                            .map_err(anyhow::Error::new)?;
+
+                let plan_opt = meta
+                    .tx(|tx| {
+                        let mut t = tx.tagged_tx(QueryTag::SearchFlush);
+                        if attempt >= 2 {
+                            t.execute(
+                                "DELETE FROM flush_leases WHERE kind = 'merge'",
+                                sql_params!(),
+                            )?;
+                        }
+                        let groups = plan_size_tiered_merges(&effective_cfg, &t, now_ms)?;
                         let merge_ids: Vec<String> = groups
                             .first()
                             .map(|g| g.iter().take(max_fan_in).cloned().collect())
                             .unwrap_or_default();
-                        let has_more = groups.len() > 1;
-                        let segs: Vec<IndexSegmentRowDto> = catalog::list_index_segments(&rt)?
-                            .into_iter()
-                            .take(DO_MAX_SQL_LIMIT)
-                            .map(Into::into)
-                            .collect();
-                        let du: Vec<(u32, u32)> = catalog::list_dead_upto(&rt)?
-                            .into_iter()
-                            .take(DO_MAX_SQL_LIMIT)
-                            .map(|d| (d.sid, d.upto_seq))
-                            .collect();
-                        let dd: Vec<(u32, u32, u16)> = catalog::list_dead_doc(&rt)?
-                            .into_iter()
-                            .take(DO_MAX_SQL_LIMIT)
-                            .map(|d| (d.sid, d.seq, d.part))
-                            .collect();
-                        Ok((rev, lgen, merge_ids, segs, du, dd, has_more))
+                        if merge_ids.is_empty() {
+                            return Ok(None);
+                        }
+                        let has_more_groups = groups.len() > 1;
+                        Ok(plan_compact_splits_tx(
+                            &mut t,
+                            &effective_cfg,
+                            now_ms,
+                            id_gen,
+                            &merge_ids,
+                            has_more_groups,
+                            DO_MAX_SQL_LIMIT,
+                        )?)
                     })
-                    .map_err(CoreError::Internal)?;
-                if merge_input_ids.is_empty() {
-                    let purged = meta
-                        .tx(|tx| {
-                            let mut t = tx.tagged_tx(QueryTag::SearchFlush);
-                            purge_eligible_tombstones(&mut t, now_ms).map_err(anyhow::Error::new)
+                    .map_err(downcast_core_err)?;
+                match plan_opt {
+                    Some(plan) => Ok(JobBeginRpcResp::CompactSplits {
+                        attempt,
+                        halved,
+                        plan,
+                    }),
+                    None => {
+                        let purged = meta
+                            .tx(|tx| {
+                                let mut t = tx.tagged_tx(QueryTag::SearchFlush);
+                                Ok(purge_eligible_tombstones(&mut t, now_ms)?)
+                            })
+                            .map_err(downcast_core_err)?;
+                        let _ = complete_job_attempt(meta, job);
+                        Ok(JobBeginRpcResp::CompletedInDo {
+                            has_more: false,
+                            summary: json!({ "mergesRun": 0, "purgedTombstones": purged }),
                         })
-                        .map_err(CoreError::Internal)?;
-                    let _ = complete_job_attempt(meta, job);
-                    return Ok(JobBeginRpcResp::CompletedInDo {
-                        has_more: false,
-                        summary: json!({ "mergesRun": 0, "purgedTombstones": purged }),
-                    });
+                    }
                 }
-                Ok(JobBeginRpcResp::CompactSplits {
-                    attempt,
-                    halved,
-                    catalog_rev,
-                    lease_gen,
-                    max_fan_in,
-                    merge_input_ids,
-                    segments,
-                    dead_upto,
-                    dead_doc,
-                    has_more_groups,
-                })
             }
         },
     }
@@ -439,6 +285,7 @@ pub fn do_job_begin<M: Meta>(
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum JobCommitRpcReq {
     SweepGc {
         uid: String,
@@ -446,26 +293,15 @@ pub enum JobCommitRpcReq {
     },
     Seal {
         uid: String,
-        stream_id: i64,
-        segment: Option<SegmentDto>,
-        sealed_len: i64,
-        sealed_seq: i64,
-        sealed_chunk_seqs: Vec<i64>,
-        retired_staged_keys: Vec<String>,
-        has_more: bool,
+        exec: SealExecution,
     },
     FlushHot {
         uid: String,
-        start_hot_seq: i64,
-        max_hot_seq: i64,
-        segment: IndexSegmentRowDto,
-        has_more: bool,
+        outcome: FlushHotOutcome,
     },
     CompactSplits {
         uid: String,
-        input_ids: Vec<String>,
-        merged_segment: IndexSegmentRowDto,
-        has_more: bool,
+        outcome: CompactSplitsOutcome,
     },
     CompleteOnly {
         job: JobMessage,
@@ -501,7 +337,8 @@ impl JobCommitRpcResp {
     }
 }
 
-/// Executes `POST /__internal/job-commit` inside `PikaDO` (ZERO R2 I/O!).
+/// Executes `POST /__internal/job-commit` inside `PikaDO` (ZERO R2 I/O!), delegating directly
+/// to native Stage-3 committers (`commit_seal_tx`, `commit_flush_hot_tx`, `commit_compact_splits_tx`).
 pub fn do_job_commit<M: Meta>(
     engine_cfg: &EngineConfig,
     meta: &M,
@@ -537,143 +374,91 @@ pub fn do_job_commit<M: Meta>(
                 .unwrap_or(false);
             Ok(JobCommitRpcResp::with_followup(true, remaining, now_ms))
         }
-        JobCommitRpcReq::Seal {
-            uid,
-            stream_id,
-            segment,
-            sealed_len,
-            sealed_seq,
-            sealed_chunk_seqs,
-            retired_staged_keys,
-            has_more,
-        } => {
-            let delete_after = now_ms.saturating_add(engine_cfg.pin_ttl_ms);
-            meta.tx(|tx| {
-                let mut t = tx.tagged_tx(QueryTag::IngestCommit);
-                if let Some(ref seg_dto) = segment {
-                    let seg: SegmentRow = seg_dto.clone().into();
-                    catalog::insert_segment(&mut t, &seg)?;
-                    for k in [&seg.object, &seg.sidecar] {
-                        t.execute("DELETE FROM object_intents WHERE key = ?1", sql_params!(k))?;
-                    }
+        JobCommitRpcReq::Seal { uid, exec } => {
+            let stream_id = exec.stream_id;
+            let outcome = meta
+                .tx(|tx| {
+                    let mut t = tx.tagged_tx(QueryTag::IngestCommit);
+                    Ok(commit_seal_tx(&mut t, engine_cfg, &exec, now_ms)?)
+                })
+                .map_err(downcast_core_err)?;
+            match outcome {
+                SealOutcome::Sealed { has_more, .. } => {
+                    let _ = complete_job_attempt(
+                        meta,
+                        &JobMessage::Seal {
+                            uid,
+                            stream_id,
+                            req_id: None,
+                        },
+                    );
+                    Ok(JobCommitRpcResp::with_followup(true, has_more, now_ms))
                 }
-                for chunk_seq in &sealed_chunk_seqs {
-                    t.execute(
-                        "DELETE FROM tail_chunks WHERE stream_id = ?1 AND chunk_seq = ?2",
-                        sql_params!(stream_id, *chunk_seq),
-                    )?;
+                SealOutcome::NothingToSeal => {
+                    let _ = complete_job_attempt(
+                        meta,
+                        &JobMessage::Seal {
+                            uid,
+                            stream_id,
+                            req_id: None,
+                        },
+                    );
+                    Ok(JobCommitRpcResp::done())
                 }
-                for key in &retired_staged_keys {
-                    catalog::insert_retired_object(&mut t, key, None, false, delete_after)?;
+                SealOutcome::RetryConcurrent => {
+                    Ok(JobCommitRpcResp::with_followup(false, true, now_ms))
                 }
-                t.execute(
-                    "UPDATE streams
-                     SET sealed_len = MAX(sealed_len, ?2),
-                         sealed_seq = MAX(sealed_seq, ?3),
-                         attempt_count = 0
-                     WHERE id = ?1",
-                    sql_params!(stream_id, sealed_len, sealed_seq),
-                )?;
-                Ok(())
-            })
-            .map_err(CoreError::Internal)?;
-            let _ = complete_job_attempt(
-                meta,
-                &JobMessage::Seal {
-                    uid,
-                    stream_id,
-                    req_id: None,
-                },
-            );
-            Ok(JobCommitRpcResp::with_followup(true, has_more, now_ms))
+            }
         }
-        JobCommitRpcReq::FlushHot {
-            uid,
-            start_hot_seq,
-            max_hot_seq,
-            segment,
-            has_more,
-        } => {
-            let seg_row = segment.into_row()?;
-            let (pix_k, ppos_k, pdc_k) = index_triplet_keys(&uid, &seg_row.id);
-            let committed = meta
+        JobCommitRpcReq::FlushHot { uid, outcome } => {
+            let has_more = outcome.has_more;
+            let commit_res = meta
                 .tx(|tx| {
                     let mut t = tx.tagged_tx(QueryTag::SearchFlush);
-                    let cur_flushed =
-                        catalog::get_u64_setting(&t, catalog::SETTING_FLUSHED_HOT_SEQ)?
-                            .unwrap_or(0);
-                    if cur_flushed != u64::try_from(start_hot_seq).unwrap_or(u64::MAX) {
-                        return Ok(false);
-                    }
-                    let _ = catalog::consume_unexpired_intents(
-                        &mut t,
-                        &[pix_k.clone(), ppos_k.clone(), pdc_k.clone()],
-                        now_ms,
-                    );
-                    catalog::set_u64_setting(
-                        &mut t,
-                        catalog::SETTING_FLUSHED_HOT_SEQ,
-                        u64::try_from(max_hot_seq).unwrap_or(0),
-                    )?;
-                    catalog::insert_index_segment(&mut t, &seg_row)?;
-                    catalog::delete_search_hot_upto(&mut t, max_hot_seq)?;
-                    catalog::bump_catalog_rev(&mut t)?;
-                    let _ = purge_eligible_tombstones(&mut t, now_ms);
-                    Ok(true)
+                    Ok(commit_flush_hot_tx(&mut t, &uid, &outcome, now_ms)?)
                 })
-                .map_err(CoreError::Internal)?;
-            if committed {
-                let _ = complete_job_attempt(
-                    meta,
-                    &JobMessage::FlushHot {
-                        uid,
-                        force_all: false,
-                        req_id: None,
-                    },
-                );
+                .map_err(downcast_core_err);
+            match commit_res {
+                Ok(_) => {
+                    let _ = complete_job_attempt(
+                        meta,
+                        &JobMessage::FlushHot {
+                            uid,
+                            force_all: false,
+                            req_id: None,
+                        },
+                    );
+                    Ok(JobCommitRpcResp::with_followup(true, has_more, now_ms))
+                }
+                Err(CoreError::Conflict(_)) => {
+                    Ok(JobCommitRpcResp::with_followup(false, has_more, now_ms))
+                }
+                Err(e) => Err(e),
             }
-            Ok(JobCommitRpcResp::with_followup(committed, has_more, now_ms))
         }
-        JobCommitRpcReq::CompactSplits {
-            uid,
-            input_ids,
-            merged_segment,
-            has_more,
-        } => {
-            let seg_row = merged_segment.into_row()?;
-            let (out_pix, out_ppos, out_pdc) = index_triplet_keys(&uid, &seg_row.id);
-            let delete_after = now_ms.saturating_add(engine_cfg.grace_delete_ms);
-            let committed = meta
+        JobCommitRpcReq::CompactSplits { uid, outcome } => {
+            let has_more = outcome.has_more_groups;
+            let commit_res = meta
                 .tx(|tx| {
                     let mut t = tx.tagged_tx(QueryTag::SearchFlush);
-                    if catalog::count_index_segments_by_ids(&t, &input_ids)? != input_ids.len() {
-                        return Ok(false);
-                    }
-                    let _ = catalog::consume_unexpired_intents(
-                        &mut t,
-                        &[out_pix.clone(), out_ppos.clone(), out_pdc.clone()],
-                        now_ms,
-                    );
-                    catalog::delete_index_segments(&mut t, &input_ids)?;
-                    catalog::insert_index_segment(&mut t, &seg_row)?;
-                    for old_id in &input_ids {
-                        let (pix_k, ppos_k, pdc_k) = index_triplet_keys(&uid, old_id);
-                        for k in [pix_k, ppos_k, pdc_k] {
-                            catalog::insert_retired_object(&mut t, &k, None, false, delete_after)?;
-                        }
-                    }
-                    catalog::bump_catalog_rev(&mut t)?;
-                    let _ = purge_eligible_tombstones(&mut t, now_ms);
-                    Ok(true)
+                    Ok(commit_compact_splits_tx(
+                        &mut t, engine_cfg, &uid, &outcome, now_ms,
+                    )?)
                 })
-                .map_err(CoreError::Internal)?;
-            if committed {
-                let _ = complete_job_attempt(
-                    meta,
-                    &JobMessage::CompactSplits { uid, req_id: None },
-                );
+                .map_err(downcast_core_err);
+            match commit_res {
+                Ok(_) => {
+                    let _ = complete_job_attempt(
+                        meta,
+                        &JobMessage::CompactSplits { uid, req_id: None },
+                    );
+                    Ok(JobCommitRpcResp::with_followup(true, has_more, now_ms))
+                }
+                Err(CoreError::Conflict(_)) => {
+                    Ok(JobCommitRpcResp::with_followup(false, has_more, now_ms))
+                }
+                Err(e) => Err(e),
             }
-            Ok(JobCommitRpcResp::with_followup(committed, has_more, now_ms))
         }
         JobCommitRpcReq::CompleteOnly { job } => {
             complete_job_attempt(meta, &job)?;

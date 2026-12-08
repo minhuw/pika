@@ -10,7 +10,7 @@ use pika_core::pdx::{
     PdxToolCall, PdxTurn, PdxUsageEvent, decode_pdx,
 };
 use pika_core::pjl_cursor::stream_pinned_lines;
-use pika_core::read_pin::{ReadPin, ReadScope};
+use pika_core::read_pin::{ReadPin, ReadPinMeta, ReadScope};
 use pika_core::traits::{Clock, Meta, Objects, ZstdCodec};
 
 use crate::platform::IsolateCaps;
@@ -89,7 +89,7 @@ fn collect_turn_spills(turn: &PdxTurn, spilled_seqs: &mut HashSet<u32>) {
     }
 }
 
-pub(super) async fn assemble_session_data_from_pin<M: Meta, O: Objects>(
+pub(super) async fn assemble_session_data_from_pin<M: ReadPinMeta, O: Objects>(
     env: &AssemblyEnv<'_, M, O>,
     pin: ReadPin,
     priced_chunks: &[(i64, Vec<u8>)],

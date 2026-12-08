@@ -4,7 +4,7 @@ use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::catalog::{self, DocumentCatalogRow, ObjectIntentRow, TailChunkRow, TailLineInput};
+use crate::catalog::{self, DocumentCatalogRow, ObjectIntentRow, SegmentRow, TailChunkRow, TailLineInput};
 use crate::fold::{
     self, ExtractedLine, FoldState, TailLineFacts, encode_tail_facts, extract_line,
     fold_herder_lines, fold_session_lines,
@@ -17,8 +17,10 @@ use crate::pjl::{
 };
 use crate::pricing::PriceTable;
 use crate::reprice;
-use crate::traits::{Clock, IdGen, Meta, MetaReadExt, MetaTx, Objects, ZstdCodec, put_object_bytes};
-use crate::util::sha256_hex;
+use crate::traits::{
+    Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, Objects, ZstdCodec, put_object_bytes,
+};
+use crate::util::{serde_b64, sha256_hex};
 use crate::{CoreError, CoreResult, EngineConfig, overflow_key, sql_params, staging_key, validate_uid};
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -71,17 +73,20 @@ pub struct BatchResponse {
     pub missing_blobs: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VerifiedSealedOverlap {
     pub stream_key: String,
     pub sealed_len: u64,
     pub segment_objects: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreparedChunk {
     pub start_off: u64,
     pub end_off: u64,
+    #[serde(default, with = "serde_b64::opt_vec")]
     pub inline_bytes: Option<Vec<u8>>,
     pub staged_object: Option<String>,
     pub staged_bytes: u64,
@@ -89,7 +94,8 @@ pub struct PreparedChunk {
     pub line_facts: Vec<TailLineFacts>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreparedStream {
     pub key: String,
     pub stream_kind: PdxStreamKind,
@@ -103,7 +109,8 @@ pub struct PreparedStream {
     pub chunks: Vec<PreparedChunk>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreparedDocument {
     pub key: String,
     pub kind: String,
@@ -114,13 +121,63 @@ pub struct PreparedDocument {
     pub sha256: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreparedBatch {
     pub streams: Vec<PreparedStream>,
     pub documents: Vec<PreparedDocument>,
     pub verified_overlaps: Vec<VerifiedSealedOverlap>,
     pub staged_intent_keys: Vec<String>,
     pub tool_call_part_overflows: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestHeadQuery {
+    pub key: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default = "default_true")]
+    pub has_lines: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamHeadPlan {
+    pub id: i64,
+    pub kind: String,
+    pub length: i64,
+    pub sealed_len: i64,
+    pub line_count: i64,
+    pub sealed_seq: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TailChunkLineIndex {
+    pub start_off: i64,
+    #[serde(with = "serde_b64::vec")]
+    pub line_index: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestStreamPlan {
+    pub stream: Option<StreamHeadPlan>,
+    pub covering_segments: Vec<SegmentRow>,
+    pub tail_chunks: Vec<TailChunkLineIndex>,
+}
+
+/// Sans-I/O Stage-1 snapshot produced by [`plan_ingest`] / [`plan_ingest_queries`] from `MetaRead`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestPlan {
+    pub deleted_keys: BTreeSet<String>,
+    pub streams: BTreeMap<String, IngestStreamPlan>,
 }
 
 #[derive(Clone, Debug)]
@@ -193,20 +250,11 @@ fn is_overlap_covered(prepared: &PreparedBatch, stream_key: &str, sealed_len: u6
         .any(|v| v.stream_key == stream_key && v.sealed_len == sealed_len)
 }
 
-/// Phase 1 (`prepare_batch`): validates limits/syntax, runs CPU-only `extract_line`, checks
-/// `deleted_streams`, verifies sealed overlaps via `.pjl` Range reads, registers `object_intents`,
-/// and uploads oversized staging/overflow objects outside `Meta::tx`.
-#[allow(clippy::too_many_arguments)]
-pub async fn prepare_batch(
+fn validate_batch_syntax(
     cfg: &EngineConfig,
     uid: &str,
-    meta: &impl Meta,
-    objs: &impl Objects,
-    codec: &dyn ZstdCodec,
-    clock: &dyn Clock,
-    id_gen: &dyn IdGen,
     batch: &Batch,
-) -> CoreResult<PrepareOutcome> {
+) -> CoreResult<Vec<(PdxStreamKind, String)>> {
     validate_uid(uid).map_err(|e| CoreError::BadRequest(e.to_string()))?;
 
     let mut total_lines = 0usize;
@@ -283,80 +331,137 @@ pub async fn prepare_batch(
             )));
         }
     }
+    Ok(parsed_kinds)
+}
 
-    // Collect keys for tombstone & stream head lookup in one Meta::read snapshot.
-    let mut check_keys: Vec<String> = batch.streams.iter().map(|s| s.key.clone()).collect();
-    for d in &batch.documents {
-        if let Some(run) = document_run(d) {
-            check_keys.push(gc::herder_stream_key(&run));
+/// Stage 1 (`plan_ingest_queries`, pure `MetaRead`, zero `Objects`):
+/// snapshots stream heads, covering segments, unsealed tail chunk line indexes, and
+/// `deleted_streams` tombstones for the requested stream/document keys.
+pub fn plan_ingest_queries(
+    r: &dyn MetaRead,
+    stream_queries: &[IngestHeadQuery],
+    doc_herder_keys: &[String],
+    max_rows: usize,
+) -> CoreResult<IngestPlan> {
+    let mut check_keys: Vec<String> = stream_queries
+        .iter()
+        .take(max_rows)
+        .map(|q| q.key.clone())
+        .collect();
+    check_keys.extend(doc_herder_keys.iter().take(max_rows).cloned());
+
+    let deleted_keys = catalog::filter_deleted_streams(r, &check_keys)?;
+    let mut streams = BTreeMap::new();
+    for q in stream_queries.iter().take(max_rows) {
+        if deleted_keys.contains(&q.key) || streams.contains_key(&q.key) {
+            continue;
         }
-    }
-
-    struct StreamHeadSnap {
-        row: Option<catalog::StreamRow>,
-        covering_segments: Vec<catalog::SegmentRow>,
-        tail_chunks: Vec<TailChunkRow>,
-    }
-
-    let (dead_keys, head_snaps) = meta.read(|r| {
-        let dead = catalog::filter_deleted_streams(r, &check_keys)?;
-        let mut snaps = Vec::with_capacity(batch.streams.len());
-        for s in &batch.streams {
-            if dead.contains(&s.key) {
-                snaps.push(StreamHeadSnap {
-                    row: None,
-                    covering_segments: Vec::new(),
-                    tail_chunks: Vec::new(),
-                });
-                continue;
-            }
-            let row = catalog::get_stream_by_key(r, &s.key)?;
-            let (covering_segments, tail_chunks) = match &row {
-                Some(sr) => {
-                    let sealed_len_u64 = u64::try_from(sr.sealed_len).unwrap_or(0);
-                    let cur_len_u64 = u64::try_from(sr.length).unwrap_or(0);
-                    let segs = if s.offset < sealed_len_u64 {
-                        catalog::list_segments_covering(r, sr.id, 0, sr.sealed_len)?
-                    } else {
-                        Vec::new()
-                    };
-                    let tcs = if !s.lines.is_empty()
-                        && s.offset < cur_len_u64
-                        && s.offset >= sealed_len_u64
-                    {
-                        catalog::list_tail_chunks_range(r, sr.id, sr.sealed_len, sr.length)?
-                    } else {
-                        Vec::new()
-                    };
-                    (segs, tcs)
+        let row = catalog::get_stream_by_key(r, &q.key)?;
+        let snap = match row {
+            Some(sr) => {
+                let sealed_len_u64 = u64::try_from(sr.sealed_len).unwrap_or(0);
+                let cur_len_u64 = u64::try_from(sr.length).unwrap_or(0);
+                let covering_segments = if q.offset < sealed_len_u64 {
+                    catalog::list_segments_covering(r, sr.id, 0, sr.sealed_len)?
+                        .into_iter()
+                        .take(max_rows)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let tail_chunks = if q.has_lines
+                    && q.offset < cur_len_u64
+                    && q.offset >= sealed_len_u64
+                {
+                    catalog::list_tail_chunks_range(r, sr.id, sr.sealed_len, sr.length)?
+                        .into_iter()
+                        .take(max_rows)
+                        .map(|tc| TailChunkLineIndex {
+                            start_off: tc.start_off,
+                            line_index: tc.line_index,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                IngestStreamPlan {
+                    stream: Some(StreamHeadPlan {
+                        id: sr.id,
+                        kind: sr.kind,
+                        length: sr.length,
+                        sealed_len: sr.sealed_len,
+                        line_count: sr.line_count,
+                        sealed_seq: sr.sealed_seq,
+                    }),
+                    covering_segments,
+                    tail_chunks,
                 }
-                None => (Vec::new(), Vec::new()),
-            };
-            snaps.push(StreamHeadSnap {
-                row,
-                covering_segments,
-                tail_chunks,
-            });
-        }
-        Ok((dead, snaps))
-    })?;
+            }
+            None => IngestStreamPlan::default(),
+        };
+        streams.insert(q.key.clone(), snap);
+    }
+    Ok(IngestPlan {
+        deleted_keys,
+        streams,
+    })
+}
+
+/// Stage 1 (`plan_ingest`, pure `MetaRead`, zero `Objects`) for an in-memory [`Batch`].
+pub fn plan_ingest(r: &dyn MetaRead, batch: &Batch) -> CoreResult<IngestPlan> {
+    let stream_queries: Vec<IngestHeadQuery> = batch
+        .streams
+        .iter()
+        .map(|s| IngestHeadQuery {
+            key: s.key.clone(),
+            offset: s.offset,
+            has_lines: !s.lines.is_empty(),
+        })
+        .collect();
+    let doc_herder_keys: Vec<String> = batch
+        .documents
+        .iter()
+        .filter_map(document_run)
+        .map(|run| gc::herder_stream_key(&run))
+        .collect();
+    plan_ingest_queries(r, &stream_queries, &doc_herder_keys, usize::MAX)
+}
+
+/// Stage 2 (`execute_ingest`, pure `Objects` + CPU, zero `Meta`):
+/// validates syntax/limits, verifies sealed overlaps via `.pjl` Range reads, runs CPU-only
+/// `extract_line`, emits `ObjectIntentRow`s through `on_intents` BEFORE uploading staged/overflow
+/// objects, and returns [`PrepareOutcome`].
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_ingest<O, F>(
+    cfg: &EngineConfig,
+    uid: &str,
+    plan: &IngestPlan,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    batch: &Batch,
+    on_intents: &mut F,
+) -> CoreResult<PrepareOutcome>
+where
+    O: Objects,
+    F: FnMut(&[ObjectIntentRow]) -> CoreResult<()>,
+{
+    let parsed_kinds = validate_batch_syntax(cfg, uid, batch)?;
+    let empty_snap = IngestStreamPlan::default();
 
     // Validate kinds, early gaps, and Range-verify any sealed overlaps, while recording the
     // true `start_seq` at `s.offset` for every stream (so staged `.pjl` footers carry exact seqs).
     let mut verified_overlaps: Vec<VerifiedSealedOverlap> = Vec::new();
     let mut stream_start_seqs: Vec<u32> = Vec::with_capacity(batch.streams.len());
-    for ((s, (stream_kind, _)), snap) in batch
-        .streams
-        .iter()
-        .zip(parsed_kinds.iter())
-        .zip(head_snaps.iter())
-    {
-        if dead_keys.contains(&s.key) {
+    for (s, (stream_kind, _)) in batch.streams.iter().zip(parsed_kinds.iter()) {
+        if plan.deleted_keys.contains(&s.key) {
             stream_start_seqs.push(0);
             continue;
         }
         let _ = stream_kind;
-        match &snap.row {
+        let snap = plan.streams.get(&s.key).unwrap_or(&empty_snap);
+        match &snap.stream {
             None => {
                 if s.offset > 0 {
                     return Ok(PrepareOutcome::Gap {
@@ -455,7 +560,7 @@ pub async fn prepare_batch(
     // Compute total non-deleted stream wire bytes for batch staging threshold.
     let mut total_stream_wire_bytes = 0usize;
     for s in &batch.streams {
-        if dead_keys.contains(&s.key) {
+        if plan.deleted_keys.contains(&s.key) {
             continue;
         }
         for l in &s.lines {
@@ -472,14 +577,13 @@ pub async fn prepare_batch(
     let mut total_overflows = 0u64;
 
     let mut prepared_streams = Vec::with_capacity(batch.streams.len());
-    for (((s, (stream_kind, name)), _snap), base_seq) in batch
+    for ((s, (stream_kind, name)), base_seq) in batch
         .streams
         .iter()
         .zip(parsed_kinds)
-        .zip(head_snaps.iter())
         .zip(stream_start_seqs)
     {
-        if dead_keys.contains(&s.key) {
+        if plan.deleted_keys.contains(&s.key) {
             let wire_total: u64 = s.lines.iter().map(|l| l.len() as u64 + 1).sum();
             prepared_streams.push(PreparedStream {
                 key: s.key.clone(),
@@ -613,7 +717,7 @@ pub async fn prepare_batch(
         let run_id = document_run(d);
         let dead = run_id
             .as_deref()
-            .is_some_and(|r| dead_keys.contains(&gc::herder_stream_key(r)));
+            .is_some_and(|r| plan.deleted_keys.contains(&gc::herder_stream_key(r)));
         let sha = d
             .sha256
             .clone()
@@ -652,7 +756,7 @@ pub async fn prepare_batch(
     }
 
     if !pending_intents.is_empty() {
-        meta.tx(|tx| catalog::insert_object_intents(tx, &pending_intents))?;
+        on_intents(&pending_intents)?;
         for (key, data) in pending_uploads {
             put_object_bytes(objs, &key, data).await?;
         }
@@ -665,6 +769,41 @@ pub async fn prepare_batch(
         staged_intent_keys,
         tool_call_part_overflows: total_overflows,
     }))
+}
+
+/// Phase 1 (`prepare_batch`): native convenience wrapper combining [`plan_ingest`] +
+/// [`execute_ingest`] + `object_intents` registration outside `Meta::tx`.
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_batch(
+    cfg: &EngineConfig,
+    uid: &str,
+    meta: &impl Meta,
+    objs: &impl Objects,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    batch: &Batch,
+) -> CoreResult<PrepareOutcome> {
+    let _ = validate_batch_syntax(cfg, uid, batch)?;
+    let plan = meta
+        .read(|r| Ok(plan_ingest(r, batch)?))
+        .map_err(|e| e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal))?;
+    let mut record_intents = |intents: &[ObjectIntentRow]| -> CoreResult<()> {
+        meta.tx(|tx| catalog::insert_object_intents(tx, intents))?;
+        Ok(())
+    };
+    execute_ingest(
+        cfg,
+        uid,
+        &plan,
+        objs,
+        codec,
+        clock,
+        id_gen,
+        batch,
+        &mut record_intents,
+    )
+    .await
 }
 
 fn verify_tail_overlap(

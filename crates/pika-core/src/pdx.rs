@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 use crate::pricing::{ESTIMATED, RECORDED, UNPRICED};
 use crate::traits::{Objects, ZstdCodec};
 use crate::{CoreError, CoreResult};
@@ -12,7 +14,7 @@ pub const PRICING_STATE_RECORDED: u8 = RECORDED as u8;
 pub const PRICING_STATE_ESTIMATED: u8 = ESTIMATED as u8;
 pub const PRICING_STATE_UNPRICED: u8 = UNPRICED as u8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum PdxStreamKind {
     Session = 0,

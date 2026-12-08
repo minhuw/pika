@@ -1,9 +1,10 @@
 use anyhow::anyhow;
+use serde::{Deserialize, Serialize};
 
 use crate::catalog::SegmentRow;
 use crate::object_writer::BufferedObjectWriter;
 use crate::traits::{Objects, ZstdCodec};
-use crate::util::sha256_128;
+use crate::util::{serde_b64, sha256_128};
 use crate::{CoreError, CoreResult};
 
 pub const PJL_FRAME_TARGET_BYTES: usize = 256 * 1024;
@@ -18,9 +19,11 @@ pub const PJL_TRAILER_LEN: usize = 12;
 pub const PJL_ZSTD_LEVEL: i32 = 3;
 pub const PJL_DEFAULT_TAIL_READ_BYTES: u64 = 64 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LineIndexEntry {
     pub line_len: u32,
+    #[serde(with = "serde_b64::array")]
     pub sha256_128: [u8; 16],
 }
 

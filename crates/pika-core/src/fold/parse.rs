@@ -334,7 +334,8 @@ pub struct TailLineFacts {
     pub payload: LineFactPayload,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExtractedLine {
     pub facts: TailLineFacts,
     pub assistant_tool_calls: Vec<ExtractedToolCall>,

@@ -15,7 +15,7 @@ use crate::redact::{self, Scope};
 use crate::search_seam::{DocKey, SearchKind};
 use crate::tokenizer::{ParsedQuery, QueryToken, Token, parsed_query_matches_tokens, tokenize};
 use crate::traits::{Clock, MetaRead, Objects, SqlVal, ZstdCodec, assert_bind_limit};
-use crate::util::{base64_decode, base64url_encode, escape_html, format_iso_ms};
+use crate::util::{base64_decode, base64url_encode, escape_html, format_iso_ms, serde_b64};
 use crate::{CoreError, CoreResult, EngineConfig, index_triplet_keys, sql_params};
 
 use super::codec::{
@@ -101,7 +101,8 @@ pub struct SearchRequestParams<'a> {
     pub exclude_hidden: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchRequest {
     pub q: Option<String>,
     pub prefix: bool,
@@ -233,7 +234,30 @@ pub enum SearchResults {
 // Pipeline Data Structures
 // ============================================================================
 
-#[derive(Clone, Debug)]
+mod serde_kv_map {
+    use std::collections::HashMap;
+    use std::hash::Hash;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<K: Serialize, V: Serialize, S: Serializer>(
+        map: &HashMap<K, V>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let pairs: Vec<(&K, &V)> = map.iter().collect();
+        pairs.serialize(s)
+    }
+
+    pub fn deserialize<'de, K: Deserialize<'de> + Eq + Hash, V: Deserialize<'de>, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<HashMap<K, V>, D::Error> {
+        let pairs: Vec<(K, V)> = Vec::deserialize(d)?;
+        Ok(pairs.into_iter().collect())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HotDocEntry {
     pub key: DocKey,
     pub kind: SearchKind,
@@ -242,19 +266,23 @@ pub struct HotDocEntry {
     pub text: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchPlan {
     pub uid: String,
     pub req: SearchRequest,
     pub now_ms: i64,
     pub catalog_rev: u64,
+    #[serde(with = "serde_b64::roaring_bitmap")]
     pub allowed_sids: RoaringBitmap,
+    #[serde(default, with = "serde_kv_map")]
     pub dead_upto: HashMap<u32, u32>,
     pub dead_docs: BTreeSet<(u32, u32, u16)>,
     pub active_segments: Vec<IndexSegmentInfo>,
     pub hot_docs: Vec<HotDocEntry>,
     /// Sibling `search_hot` parts for `(sid, seq)` entries in `hot_docs` with
     /// `rules_ver < redact::RULES_VERSION` whose other parts had `key >= cursor_key`.
+    #[serde(default, with = "serde_kv_map")]
     pub hot_siblings: HashMap<(u32, u32), Vec<HotDocEntry>>,
     pub total_corpus_docs: u64,
     pub total_corpus_tokens: u64,
@@ -304,7 +332,8 @@ pub struct CandidateWindow {
     pub last_checked_key: Option<DocKey>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionMeta {
     pub sid: u32,
     pub id: String,
@@ -312,6 +341,171 @@ pub struct SessionMeta {
     pub project: Option<String>,
     pub last_at: i64,
     pub entry_count: i64,
+}
+
+/// Compact candidate descriptor sent from `EdgeWorker` to `PikaDO` for Stage-3 group/session
+/// resolution (zero hot-doc text or split handles over the wire).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateKeyRank {
+    pub idx: usize,
+    pub key: DocKey,
+    pub rank: f64,
+}
+
+/// Stage-3 sans-I/O input for [`resolve_groups_compact`] (runs inside `PikaDO` with zero R2 I/O).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveGroupsInput {
+    pub req: SearchRequest,
+    pub now_ms: i64,
+    pub catalog_rev: u64,
+    pub has_stale_rules_ver: bool,
+    pub candidates: Vec<CandidateKeyRank>,
+    pub exhausted_early: bool,
+    pub last_checked_key: Option<DocKey>,
+}
+
+impl ResolveGroupsInput {
+    pub fn from_plan_window(plan: &SearchPlan, window: &CandidateWindow) -> Self {
+        Self {
+            req: plan.req.clone(),
+            now_ms: plan.now_ms,
+            catalog_rev: plan.catalog_rev,
+            has_stale_rules_ver: plan.has_stale_rules_ver,
+            candidates: window
+                .candidates
+                .iter()
+                .enumerate()
+                .map(|(idx, c)| CandidateKeyRank {
+                    idx,
+                    key: c.key,
+                    rank: c.rank,
+                })
+                .collect(),
+            exhausted_early: window.exhausted_early,
+            last_checked_key: window.last_checked_key,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactResolvedGroup {
+    pub root_sid: u32,
+    pub newest: DocKey,
+    pub best_rank: f64,
+    pub member_indices: Vec<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CompactProjectionPlan {
+    Entries {
+        limit: usize,
+        candidate_indices: Vec<usize>,
+        exhausted_early: bool,
+        last_checked_key: Option<DocKey>,
+    },
+    Sessions {
+        limit: usize,
+        groups: Vec<CompactResolvedGroup>,
+    },
+}
+
+/// Stage-3 sans-I/O output returned by [`resolve_groups_compact`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveGroupsOutput {
+    #[serde(default, with = "serde_kv_map")]
+    pub session_meta: HashMap<u32, SessionMeta>,
+    pub picks: CompactProjectionPlan,
+}
+
+impl ResolveGroupsOutput {
+    pub fn materialize(self, window: &CandidateWindow) -> CoreResult<(GroupResolution, ProjectionPlan)> {
+        let get_cand = |idx: usize| -> CoreResult<Candidate> {
+            window.candidates.get(idx).cloned().ok_or_else(|| {
+                CoreError::BadRequest(format!("resolve_groups candidate index {idx} out of bounds"))
+            })
+        };
+        match self.picks {
+            CompactProjectionPlan::Entries {
+                limit,
+                candidate_indices,
+                exhausted_early,
+                last_checked_key,
+            } => {
+                let mut candidates = Vec::with_capacity(candidate_indices.len());
+                for idx in candidate_indices {
+                    candidates.push(get_cand(idx)?);
+                }
+                Ok((
+                    GroupResolution {
+                        groups: Vec::new(),
+                        session_meta: self.session_meta,
+                    },
+                    ProjectionPlan::Entries {
+                        limit,
+                        candidates,
+                        exhausted_early,
+                        last_checked_key,
+                    },
+                ))
+            }
+            CompactProjectionPlan::Sessions { limit, groups } => {
+                let mut resolved_groups = Vec::with_capacity(groups.len());
+                for g in groups {
+                    let mut members = Vec::with_capacity(g.member_indices.len());
+                    for idx in g.member_indices {
+                        members.push(get_cand(idx)?);
+                    }
+                    resolved_groups.push(ResolvedGroup {
+                        root_sid: g.root_sid,
+                        newest: g.newest,
+                        best_rank: g.best_rank,
+                        members,
+                    });
+                }
+                Ok((
+                    GroupResolution {
+                        groups: resolved_groups.clone(),
+                        session_meta: self.session_meta,
+                    },
+                    ProjectionPlan::Sessions {
+                        limit,
+                        groups: resolved_groups,
+                    },
+                ))
+            }
+        }
+    }
+}
+
+/// Async metadata catalog seam for [`run_search_with_catalog`].
+/// Implemented natively over `&M` (`Meta`) and on Cloudflare `EdgeWorker` via DO RPCs so both
+/// runtimes execute the exact same `RFC-003` `ObjectSearchIndex` pipeline.
+pub trait SearchCatalog: crate::traits::MaybeSend + crate::traits::MaybeSync {
+    fn begin_search(
+        &self,
+        req: &SearchRequest,
+        q: &ParsedQuery,
+    ) -> impl std::future::Future<Output = CoreResult<SearchPlan>> + crate::traits::MaybeSend;
+
+    fn resolve_groups(
+        &self,
+        input: &ResolveGroupsInput,
+    ) -> impl std::future::Future<Output = CoreResult<ResolveGroupsOutput>> + crate::traits::MaybeSend;
+
+    fn load_session_metas(
+        &self,
+        sids: &BTreeSet<u32>,
+    ) -> impl std::future::Future<Output = CoreResult<HashMap<u32, SessionMeta>>>
+    + crate::traits::MaybeSend;
+
+    fn current_catalog_rev(
+        &self,
+    ) -> impl std::future::Future<Output = CoreResult<u64>> + crate::traits::MaybeSend;
 }
 
 #[derive(Clone, Debug)]
@@ -2170,7 +2364,10 @@ fn root_of(
     Ok(root)
 }
 
-fn load_session_metas(r: &dyn MetaRead, sids: &BTreeSet<u32>) -> CoreResult<HashMap<u32, SessionMeta>> {
+pub fn load_session_metas(
+    r: &dyn MetaRead,
+    sids: &BTreeSet<u32>,
+) -> CoreResult<HashMap<u32, SessionMeta>> {
     let mut out = HashMap::with_capacity(sids.len());
     if sids.is_empty() {
         return Ok(out);
@@ -2201,19 +2398,20 @@ fn load_session_metas(r: &dyn MetaRead, sids: &BTreeSet<u32>) -> CoreResult<Hash
     Ok(out)
 }
 
-pub fn resolve_groups(
+/// Pure `MetaRead` Stage-3 group/session resolution accepting compact [`ResolveGroupsInput`].
+/// Used directly by both native [`resolve_groups`] and `PikaDO` `/__internal/search-resolve`.
+pub fn resolve_groups_compact(
     r: &dyn MetaRead,
-    plan: &SearchPlan,
-    window: &CandidateWindow,
-) -> CoreResult<(GroupResolution, ProjectionPlan)> {
+    input: &ResolveGroupsInput,
+) -> CoreResult<ResolveGroupsOutput> {
     let current_rev = catalog::get_u64_setting(r, SETTING_CATALOG_REV)?.unwrap_or(0);
-    if current_rev != plan.catalog_rev {
+    if current_rev != input.catalog_rev {
         return Err(CoreError::Conflict("catalog_rev changed".into()));
     }
 
-    if plan.req.group == GroupMode::Entry {
-        let mut sorted = window.candidates.clone();
-        if plan.req.sort == SortOrder::Relevance {
+    if input.req.group == GroupMode::Entry {
+        let mut sorted = input.candidates.clone();
+        if input.req.sort == SortOrder::Relevance {
             sorted.sort_by(|a, b| {
                 a.rank
                     .total_cmp(&b.rank)
@@ -2222,46 +2420,49 @@ pub fn resolve_groups(
         } else {
             sorted.sort_by_key(|a| std::cmp::Reverse(a.key.to_be_bytes()));
         }
-        if !plan.has_stale_rules_ver {
-            let keep_n = if plan.req.sort == SortOrder::Relevance {
-                plan.req.limit
+        if !input.has_stale_rules_ver {
+            let keep_n = if input.req.sort == SortOrder::Relevance {
+                input.req.limit
             } else {
-                plan.req.limit + 1
+                input.req.limit + 1
             };
             sorted.truncate(keep_n);
         }
         let sids: BTreeSet<u32> = sorted.iter().map(|c| c.key.sid).collect();
         let session_meta = load_session_metas(r, &sids)?;
-        let res = GroupResolution {
-            groups: Vec::new(),
+        return Ok(ResolveGroupsOutput {
             session_meta,
-        };
-        let picks = ProjectionPlan::Entries {
-            limit: plan.req.limit,
-            candidates: sorted,
-            exhausted_early: window.exhausted_early,
-            last_checked_key: window.last_checked_key,
-        };
-        return Ok((res, picks));
+            picks: CompactProjectionPlan::Entries {
+                limit: input.req.limit,
+                candidate_indices: sorted.into_iter().map(|c| c.idx).collect(),
+                exhausted_early: input.exhausted_early,
+                last_checked_key: input.last_checked_key,
+            },
+        });
     }
 
-    let published = if plan.req.scope == ReadScope::Public {
+    let published = if input.req.scope == ReadScope::Public {
         Some(catalog::get_published_projects(r)?)
     } else {
         None
     };
-    let filter_hidden = plan.req.exclude_hidden || published.is_some();
-    let unique_sids: BTreeSet<u32> = window.candidates.iter().map(|c| c.key.sid).collect();
+    let filter_hidden = input.req.exclude_hidden || published.is_some();
+    let unique_sids: BTreeSet<u32> = input.candidates.iter().map(|c| c.key.sid).collect();
     let parent_map = preload_parents(r, &unique_sids, published.as_ref(), filter_hidden)?;
     let mut roots: HashMap<u32, u32> = HashMap::with_capacity(unique_sids.len());
     let mut group_idx: HashMap<u32, usize> = HashMap::new();
-    let mut groups: Vec<ResolvedGroup> = Vec::new();
+    struct TempGroup<'a> {
+        root_sid: u32,
+        newest: DocKey,
+        best_rank: f64,
+        members: Vec<&'a CandidateKeyRank>,
+    }
+    let mut groups: Vec<TempGroup<'_>> = Vec::new();
 
-    // window.candidates is newest first (DocKey descending).
-    for cand in &window.candidates {
+    for cand in &input.candidates {
         let root_sid = root_of_preloaded(cand.key.sid, &parent_map, &mut roots);
         let idx = *group_idx.entry(root_sid).or_insert_with(|| {
-            groups.push(ResolvedGroup {
+            groups.push(TempGroup {
                 root_sid,
                 newest: cand.key,
                 best_rank: cand.rank,
@@ -2274,10 +2475,10 @@ pub fn resolve_groups(
             g.newest = cand.key;
         }
         g.best_rank = g.best_rank.min(cand.rank);
-        g.members.push(cand.clone());
+        g.members.push(cand);
     }
 
-    if let Some(exclude_id) = &plan.req.exclude {
+    if let Some(exclude_id) = &input.req.exclude {
         let hidden = if filter_hidden { HIDDEN_FILTER_SQL } else { "" };
         let sql = format!(
             "SELECT s.sid, s.project, s.project_key FROM sessions s WHERE s.id = ?1{hidden}"
@@ -2297,9 +2498,9 @@ pub fn resolve_groups(
         }
     }
 
-    if plan.req.sort == SortOrder::Relevance {
-        let now_secs = plan.now_ms.div_euclid(1000);
-        let group_score = |g: &ResolvedGroup| {
+    if input.req.sort == SortOrder::Relevance {
+        let now_secs = input.now_ms.div_euclid(1000);
+        let group_score = |g: &TempGroup<'_>| {
             let newest_secs = g.newest.at_ms.div_euclid(1000);
             let age_secs = (now_secs - newest_secs).max(0) as f64;
             g.best_rank / (1.0 + age_secs / RECENCY_SECS)
@@ -2320,14 +2521,14 @@ pub fn resolve_groups(
         groups.sort_by_key(|a| std::cmp::Reverse(a.newest.to_be_bytes()));
     }
 
-    if !plan.has_stale_rules_ver {
-        groups.truncate(plan.req.limit);
+    if !input.has_stale_rules_ver {
+        groups.truncate(input.req.limit);
     }
 
     let mut needed_sids: BTreeSet<u32> = BTreeSet::new();
     for g in &groups {
         needed_sids.insert(g.root_sid);
-        let members_iter = if plan.has_stale_rules_ver {
+        let members_iter = if input.has_stale_rules_ver {
             &g.members[..]
         } else {
             &g.members[..g.members.len().min(GROUP_HITS)]
@@ -2337,15 +2538,31 @@ pub fn resolve_groups(
         }
     }
     let session_meta = load_session_metas(r, &needed_sids)?;
-    let res = GroupResolution {
-        groups: groups.clone(),
+    let compact_groups = groups
+        .into_iter()
+        .map(|g| CompactResolvedGroup {
+            root_sid: g.root_sid,
+            newest: g.newest,
+            best_rank: g.best_rank,
+            member_indices: g.members.into_iter().map(|m| m.idx).collect(),
+        })
+        .collect();
+    Ok(ResolveGroupsOutput {
         session_meta,
-    };
-    let picks = ProjectionPlan::Sessions {
-        limit: plan.req.limit,
-        groups,
-    };
-    Ok((res, picks))
+        picks: CompactProjectionPlan::Sessions {
+            limit: input.req.limit,
+            groups: compact_groups,
+        },
+    })
+}
+
+pub fn resolve_groups(
+    r: &dyn MetaRead,
+    plan: &SearchPlan,
+    window: &CandidateWindow,
+) -> CoreResult<(GroupResolution, ProjectionPlan)> {
+    let input = ResolveGroupsInput::from_plan_window(plan, window);
+    resolve_groups_compact(r, &input)?.materialize(window)
 }
 
 // ============================================================================
@@ -2651,33 +2868,72 @@ fn downcast_core_err(e: anyhow::Error) -> CoreError {
     e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal)
 }
 
-fn should_retry_missing_index_obj<M: crate::traits::Meta>(
-    meta: &M,
+async fn should_retry_missing_index_obj<C: SearchCatalog>(
+    catalog: &C,
     plan_rev: u64,
     attempts: usize,
     err: &CoreError,
 ) -> bool {
     attempts < 4
         && matches!(err, CoreError::ServiceUnavailable(msg) if msg.starts_with("search index object missing:"))
-        && meta
-            .read(|r| catalog::get_u64_setting(r, SETTING_CATALOG_REV))
+        && catalog
+            .current_catalog_rev()
+            .await
             .ok()
-            .flatten()
             .is_some_and(|cur| cur != plan_rev)
 }
 
-/// Convenience end-to-end search runner implementing:
-/// - Single `catalog_rev` retry from `begin_search` (`RFC-001` §1.2.4)
+struct MetaSearchCatalog<'a, M: crate::traits::Meta> {
+    cfg: &'a EngineConfig,
+    meta: &'a M,
+    clock: &'a dyn Clock,
+    uid: &'a str,
+}
+
+impl<M: crate::traits::Meta> SearchCatalog for MetaSearchCatalog<'_, M> {
+    async fn begin_search(&self, req: &SearchRequest, q: &ParsedQuery) -> CoreResult<SearchPlan> {
+        self.meta
+            .read(|r| Ok(begin_search(r, self.cfg, self.clock, self.uid, req, Some(q))?))
+            .map_err(downcast_core_err)
+    }
+
+    async fn resolve_groups(&self, input: &ResolveGroupsInput) -> CoreResult<ResolveGroupsOutput> {
+        self.meta
+            .read(|r| Ok(resolve_groups_compact(r, input)?))
+            .map_err(downcast_core_err)
+    }
+
+    async fn load_session_metas(
+        &self,
+        sids: &BTreeSet<u32>,
+    ) -> CoreResult<HashMap<u32, SessionMeta>> {
+        self.meta
+            .read(|r| Ok(load_session_metas(r, sids)?))
+            .map_err(downcast_core_err)
+    }
+
+    async fn current_catalog_rev(&self) -> CoreResult<u64> {
+        self.meta
+            .read(|r| Ok(catalog::get_u64_setting(r, SETTING_CATALOG_REV)?.unwrap_or(0)))
+            .map_err(downcast_core_err)
+    }
+}
+
+/// End-to-end 5-stage `ObjectSearchIndex` pipeline parameterized over [`SearchCatalog`],
+/// returning `(SearchResults, r2_collect_ms, r2_project_ms)`.
+/// Runs identically on native `pika-server` and split-RPC Cloudflare `EdgeWorker`:
+/// - `catalog_rev` retry from `begin_search` (`RFC-001` §1.2.4)
 /// - `sort=newest` stale-`rules_ver` `.pdc` drop backfill loop bounded by `cfg.max_pdc_fetches`
-pub async fn run_search<M: crate::traits::Meta, O: Objects, Z: ZstdCodec>(
+/// - Full multi-term BM25, `.ppos` phrases, `group=session`, `cur:` cursors, `.pdc` sibling redaction.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_search_with_catalog<C: SearchCatalog, O: Objects, Z: ZstdCodec>(
     cfg: &EngineConfig,
-    meta: &M,
+    catalog: &C,
     objs: &O,
     codec: &Z,
     clock: &dyn Clock,
-    uid: &str,
     params: &SearchRequestParams<'_>,
-) -> CoreResult<SearchResults> {
+) -> CoreResult<(SearchResults, f64, f64)> {
     let base_req = parse_search_request(params)?;
     let parsed_q = base_req
         .q
@@ -2685,7 +2941,7 @@ pub async fn run_search<M: crate::traits::Meta, O: Objects, Z: ZstdCodec>(
         .and_then(|q| crate::tokenizer::parse_search_query(q, base_req.prefix));
 
     let Some(q) = parsed_q else {
-        return Ok(match base_req.group {
+        let empty = match base_req.group {
             GroupMode::Entry => SearchResults::Entries(SearchPage {
                 items: Vec::new(),
                 next_cursor: None,
@@ -2694,10 +2950,13 @@ pub async fn run_search<M: crate::traits::Meta, O: Objects, Z: ZstdCodec>(
                 items: Vec::new(),
                 next_cursor: None,
             }),
-        });
+        };
+        return Ok((empty, 0.0, 0.0));
     };
 
     let idx = ObjectSearchIndex::new(objs, codec);
+    let mut r2_collect_ms = 0.0f64;
+    let mut r2_project_ms = 0.0f64;
 
     let mut attempts = 0;
     'retry: loop {
@@ -2709,32 +2968,36 @@ pub async fn run_search<M: crate::traits::Meta, O: Objects, Z: ZstdCodec>(
         let mut total_pdc_fetches = 0usize;
 
         let res = 'backfill: loop {
-            let mut plan = meta
-                .read(|r| Ok(begin_search(r, cfg, clock, uid, &req, Some(&q))?))
-                .map_err(downcast_core_err)?;
+            let mut plan = catalog.begin_search(&req, &q).await?;
             plan.max_pdc_fetches = cfg.max_pdc_fetches.saturating_sub(total_pdc_fetches);
+            let t0 = clock.now_ms();
             let window = match idx.collect(&plan, &q).await {
-                Ok(w) => w,
-                Err(e) if should_retry_missing_index_obj(meta, plan.catalog_rev, attempts, &e) => {
+                Ok(w) => {
+                    r2_collect_ms += clock.now_ms().saturating_sub(t0) as f64;
+                    w
+                }
+                Err(e) if should_retry_missing_index_obj(catalog, plan.catalog_rev, attempts, &e).await => {
                     continue 'retry;
                 }
                 Err(e) => return Err(e),
             };
-            let (groups, mut picks) = match meta
-                .read(|r| Ok(resolve_groups(r, &plan, &window)?))
-                .map_err(downcast_core_err)
-            {
-                Ok(v) => v,
+            let resolve_in = ResolveGroupsInput::from_plan_window(&plan, &window);
+            let (groups, mut picks) = match catalog.resolve_groups(&resolve_in).await {
+                Ok(out) => out.materialize(&window)?,
                 Err(CoreError::Conflict(_)) if attempts < 4 => continue 'retry,
                 Err(e) => return Err(e),
             };
             if let ProjectionPlan::Entries { ref mut limit, .. } = picks {
                 *limit = base_req.limit.saturating_sub(acc_entries.len());
             }
+            let t1 = clock.now_ms();
             let (projected, round_fetches) = match idx.project_with_fetches(&plan, &q, &picks).await
             {
-                Ok(v) => v,
-                Err(e) if should_retry_missing_index_obj(meta, plan.catalog_rev, attempts, &e) => {
+                Ok(v) => {
+                    r2_project_ms += clock.now_ms().saturating_sub(t1) as f64;
+                    v
+                }
+                Err(e) if should_retry_missing_index_obj(catalog, plan.catalog_rev, attempts, &e).await => {
                     continue 'retry;
                 }
                 Err(e) => return Err(e),
@@ -2761,16 +3024,13 @@ pub async fn run_search<M: crate::traits::Meta, O: Objects, Z: ZstdCodec>(
                         continue 'backfill;
                     }
                     let mut final_groups = last_groups.unwrap_or(groups);
-                    // Ensure session_meta covers all accumulated hits.
                     let missing_sids: BTreeSet<u32> = acc_entries
                         .iter()
                         .map(|e| e.sid)
                         .filter(|s| !final_groups.session_meta.contains_key(s))
                         .collect();
                     if !missing_sids.is_empty() {
-                        let extra = meta
-                            .read(|r| Ok(load_session_metas(r, &missing_sids)?))
-                            .map_err(downcast_core_err)?;
+                        let extra = catalog.load_session_metas(&missing_sids).await?;
                         final_groups.session_meta.extend(extra);
                     }
                     let final_has_more = has_more || acc_entries.len() > base_req.limit;
@@ -2795,6 +3055,26 @@ pub async fn run_search<M: crate::traits::Meta, O: Objects, Z: ZstdCodec>(
                 }
             }
         };
-        return Ok(res);
+        return Ok((res, r2_collect_ms, r2_project_ms));
     }
+}
+
+/// Convenience end-to-end native search runner over `&M` (`Meta`).
+pub async fn run_search<M: crate::traits::Meta, O: Objects, Z: ZstdCodec>(
+    cfg: &EngineConfig,
+    meta: &M,
+    objs: &O,
+    codec: &Z,
+    clock: &dyn Clock,
+    uid: &str,
+    params: &SearchRequestParams<'_>,
+) -> CoreResult<SearchResults> {
+    let cat = MetaSearchCatalog {
+        cfg,
+        meta,
+        clock,
+        uid,
+    };
+    let (res, _, _) = run_search_with_catalog(cfg, &cat, objs, codec, clock, params).await?;
+    Ok(res)
 }

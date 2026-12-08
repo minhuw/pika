@@ -11,8 +11,8 @@ use pika_core::fold::{
 };
 use pika_core::pdx::PdxAssistantFact;
 use pika_core::read_pin::{
-    PublicTrace, PublicTraceChild, PublicTraceRecord, PublicTraceTurn, ReadPin, ReadScope,
-    redact_and_finish_public_trace,
+    PublicTrace, PublicTraceChild, PublicTraceRecord, PublicTraceTurn, ReadPin, ReadPinMeta,
+    ReadScope, redact_and_finish_public_trace,
 };
 use pika_core::requests::{FIRST_TOKEN_KINDS, MAX_TIME_MS};
 use pika_core::traits::{Clock, Meta, Objects, SqlVal, ZstdCodec};
@@ -745,7 +745,7 @@ pub async fn handle_session_trace<M: Meta, O: Objects>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn handle_session_trace_with_plan<M: Meta, O: Objects>(
+pub async fn handle_session_trace_with_plan<M: ReadPinMeta, O: Objects>(
     cfg: &EngineConfig,
     plan: TracePlanSnapshot,
     meta: &M,

@@ -6,6 +6,8 @@
 
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 /// One emitted token with its folded UTF-8 bytes, 0-based `token_pos`, and source byte range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
@@ -135,13 +137,13 @@ pub fn tokenize_terms(text: &str) -> Vec<Vec<u8>> {
 // Query Parser (`read/search.rs` + RFC-003 §4.1 post-tokenization `*` rule)
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryToken {
     pub term: Vec<u8>,
     pub is_prefix: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryClause {
     pub tokens: Vec<QueryToken>,
     /// True for non-whitespace input segments that produce 0 tokens (e.g., `"("`, `"*"`, `"\"---\""`),
@@ -149,7 +151,7 @@ pub struct QueryClause {
     pub is_unsatisfiable: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedQuery {
     pub clauses: Vec<QueryClause>,
 }

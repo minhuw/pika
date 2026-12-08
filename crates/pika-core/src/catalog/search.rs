@@ -4,16 +4,19 @@
 use std::collections::BTreeSet;
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 
 use crate::sql_params;
 use crate::traits::{MetaRead, MetaReadExt, MetaTx, SqlRow, SqlVal, assert_bind_limit};
+use crate::util::serde_b64;
 
 use super::{
     PoisonJobAction, assert_row_bound, blob_fixed, chunk_params, dedup_strs, delete_in_chunks,
     placeholders, record_poison_attempt,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchHotRow {
     pub hot_seq: i64,
     pub sid: u32,
@@ -118,17 +121,21 @@ pub fn delete_search_hot_upto(tx: &mut dyn MetaTx, max_hot_seq: i64) -> Result<u
     tx.execute("DELETE FROM search_hot WHERE hot_seq <= ?1", sql_params!(max_hot_seq))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct IndexSegmentRow {
     pub id: String,
     pub byte_size: u64,
     pub pix_bytes: u64,
     pub ppos_bytes: u64,
     pub pdc_bytes: u64,
+    #[serde(with = "serde_b64::array")]
     pub min_key: [u8; 18],
+    #[serde(with = "serde_b64::array")]
     pub max_key: [u8; 18],
     pub docs: u32,
     pub tokens: u64,
+    #[serde(with = "serde_b64::vec")]
     pub sid_bitmap: Vec<u8>,
     pub rules_ver: u32,
     pub built_gen: u64,

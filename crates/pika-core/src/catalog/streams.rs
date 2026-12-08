@@ -4,9 +4,11 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::sql_params;
 use crate::traits::{MetaRead, MetaReadExt, MetaTx, SqlRow, SqlVal, assert_bind_limit};
+use crate::util::serde_b64;
 
 use super::{
     PoisonJobAction, TAIL_CHUNK_SPLIT_THRESHOLD, assert_fold_bound, assert_row_bound,
@@ -285,16 +287,20 @@ pub fn update_stream_head(
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TailChunkRow {
     pub stream_id: i64,
     pub chunk_seq: i64,
     pub start_off: i64,
     pub end_off: i64,
+    #[serde(default, with = "serde_b64::opt_vec")]
     pub inline_bytes: Option<Vec<u8>>,
     pub staged_object: Option<String>,
     pub staged_bytes: u64,
+    #[serde(with = "serde_b64::vec")]
     pub line_index: Vec<u8>,
+    #[serde(default, with = "serde_b64::vec")]
     pub facts: Vec<u8>,
 }
 
@@ -351,7 +357,8 @@ pub fn delete_tail_chunks_upto(
     )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SegmentRow {
     pub stream_id: i64,
     pub start_off: i64,
@@ -399,7 +406,8 @@ pub fn list_segments(r: &dyn MetaRead, stream_id: i64) -> Result<Vec<SegmentRow>
     )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ObjectIntentRow {
     pub key: String,
     pub upload_id: Option<String>,
@@ -500,7 +508,8 @@ pub fn expire_intents_to_retired(
     Ok(count)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RetiredObjectRow {
     pub id: i64,
     pub key_or_prefix: String,

@@ -474,7 +474,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-pub(super) fn pct_decode(seg: &str) -> String {
+pub fn pct_decode(seg: &str) -> String {
     let bytes = seg.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

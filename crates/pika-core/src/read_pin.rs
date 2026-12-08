@@ -13,8 +13,8 @@ use crate::fold::{
 use crate::pjl::{PjlFooter, PjlLine, fetch_pjl_footer, read_pjl_range};
 use crate::redact::Scope;
 use crate::fold::tool_summary_from_value;
-use crate::traits::{Clock, Meta, MetaRead, Objects, ZstdCodec};
-use crate::util::{cut_chars, parse_json_lenient};
+use crate::traits::{Clock, MaybeSend, MaybeSync, Meta, MetaRead, Objects, ZstdCodec};
+use crate::util::{cut_chars, parse_json_lenient, serde_b64};
 use crate::{CoreError, CoreResult, EngineConfig, sql_params};
 
 pub const OMITTED_RESULT: &str = "[memory tool result omitted]";
@@ -30,14 +30,18 @@ pub enum ReadScope {
     Agent,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PinnedTailChunk {
     pub start_off: u64,
     pub end_off: u64,
+    #[serde(default)]
+    pub start_seq: u32,
     pub staged_object: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReadPin {
     pub sid: u32,
     pub stream_id: i64,
@@ -48,6 +52,7 @@ pub struct ReadPin {
     pub sealed_seq: u32,
     pub snapshot_end_off: u64,
     pub segments: Vec<SegmentRow>,
+    #[serde(default, with = "serde_b64::opt_vec")]
     pub inline_tail: Option<Vec<u8>>,
     pub tail_chunks: Vec<PinnedTailChunk>,
     pub memory_calls: BTreeSet<String>,
@@ -182,12 +187,16 @@ pub fn acquire_read_pin(
         None
     };
 
+    let mut cur_seq = sealed_seq;
     let tail_chunks = tail_rows
         .into_iter()
         .map(|tc| {
+            let chunk_start_seq = cur_seq;
+            cur_seq = cur_seq.saturating_add(u32::try_from(tc.line_index.len() / 20).unwrap_or(0));
             Ok(PinnedTailChunk {
                 start_off: u64::try_from(tc.start_off)?,
                 end_off: u64::try_from(tc.end_off)?,
+                start_seq: chunk_start_seq,
                 staged_object: tc.staged_object,
             })
         })
@@ -241,16 +250,170 @@ fn parse_inline_tail_lines(
     Ok(out)
 }
 
-pub(crate) async fn map_object_miss(meta: &impl Meta, stream_key: &str, msg: String) -> CoreError {
-    match meta.read(|r| catalog::is_stream_deleted(r, stream_key)) {
+pub enum InlineChunkSnap {
+    Inline { bytes: Vec<u8>, prior_lines: u32 },
+    Deleted,
+    MissingStream,
+    Sealed(Vec<SegmentRow>),
+}
+
+/// Narrow read-side metadata seam required while streaming a [`ReadPin`] over `Objects`.
+/// Implemented automatically for every [`Meta`] (native) and for [`PreloadedTailChunks`]
+/// (split-RPC `EdgeWorker`, with zero SQLite/SQL-sniffing).
+pub trait ReadPinMeta: MaybeSend + MaybeSync {
+    fn is_stream_deleted(&self, stream_key: &str) -> CoreResult<bool>;
+    fn load_sealed_fallback(
+        &self,
+        pin: &ReadPin,
+        c_start: u64,
+        c_end: u64,
+    ) -> CoreResult<Vec<SegmentRow>>;
+    fn snapshot_inline_chunk(
+        &self,
+        pin: &ReadPin,
+        chunk: &PinnedTailChunk,
+        c_start: u64,
+        c_end: u64,
+    ) -> CoreResult<InlineChunkSnap>;
+}
+
+impl<M: Meta> ReadPinMeta for M {
+    fn is_stream_deleted(&self, stream_key: &str) -> CoreResult<bool> {
+        Ok(self.read(|r| catalog::is_stream_deleted(r, stream_key))?)
+    }
+
+    fn load_sealed_fallback(
+        &self,
+        pin: &ReadPin,
+        c_start: u64,
+        c_end: u64,
+    ) -> CoreResult<Vec<SegmentRow>> {
+        self.read(|r| {
+            if catalog::is_stream_deleted(r, &pin.stream_key)? {
+                return Ok(Err(CoreError::NotFound(format!(
+                    "stream {} deleted",
+                    pin.stream_key
+                ))));
+            }
+            let segs = catalog::list_segments_covering(
+                r,
+                pin.stream_id,
+                i64::try_from(c_start)?,
+                i64::try_from(c_end)?,
+            )?;
+            Ok(Ok(segs))
+        })?
+    }
+
+    fn snapshot_inline_chunk(
+        &self,
+        pin: &ReadPin,
+        chunk: &PinnedTailChunk,
+        c_start: u64,
+        c_end: u64,
+    ) -> CoreResult<InlineChunkSnap> {
+        Ok(self.read(|r| {
+            if catalog::is_stream_deleted(r, &pin.stream_key)? {
+                return Ok(InlineChunkSnap::Deleted);
+            }
+            let rows = catalog::list_tail_chunks_range(
+                r,
+                pin.stream_id,
+                i64::try_from(chunk.start_off)?,
+                i64::try_from(chunk.end_off)?,
+            )?;
+            let tc_opt = rows.into_iter().find(|tc| {
+                u64::try_from(tc.start_off).ok() == Some(chunk.start_off)
+                    && u64::try_from(tc.end_off).ok() == Some(chunk.end_off)
+                    && tc.inline_bytes.is_some()
+            });
+            if let Some(tc) = tc_opt {
+                let Some(sr) = catalog::get_stream_by_id(r, pin.stream_id)? else {
+                    return Ok(InlineChunkSnap::MissingStream);
+                };
+                let earlier =
+                    catalog::list_tail_chunks_range(r, pin.stream_id, sr.sealed_len, tc.start_off)?;
+                let mut count = u32::try_from(sr.sealed_seq).unwrap_or(0);
+                for e in earlier {
+                    count =
+                        count.saturating_add(u32::try_from(e.line_index.len() / 20).unwrap_or(0));
+                }
+                Ok(InlineChunkSnap::Inline {
+                    bytes: tc.inline_bytes.unwrap(),
+                    prior_lines: count,
+                })
+            } else {
+                let segs = catalog::list_segments_covering(
+                    r,
+                    pin.stream_id,
+                    i64::try_from(c_start)?,
+                    i64::try_from(c_end)?,
+                )?;
+                Ok(InlineChunkSnap::Sealed(segs))
+            }
+        })?)
+    }
+}
+
+/// Pure in-memory [`ReadPinMeta`] backed by pre-fetched inline tail chunks keyed by
+/// `(stream_id, start_off)` — used by split-RPC `EdgeWorker` reads with zero SQL.
+#[derive(Clone, Debug, Default)]
+pub struct PreloadedTailChunks {
+    pub chunks: HashMap<(i64, u64), Vec<u8>>,
+}
+
+impl PreloadedTailChunks {
+    pub fn new(chunks: HashMap<(i64, u64), Vec<u8>>) -> Self {
+        Self { chunks }
+    }
+}
+
+impl ReadPinMeta for PreloadedTailChunks {
+    fn is_stream_deleted(&self, _stream_key: &str) -> CoreResult<bool> {
+        Ok(false)
+    }
+
+    fn load_sealed_fallback(
+        &self,
+        _pin: &ReadPin,
+        _c_start: u64,
+        _c_end: u64,
+    ) -> CoreResult<Vec<SegmentRow>> {
+        Ok(Vec::new())
+    }
+
+    fn snapshot_inline_chunk(
+        &self,
+        pin: &ReadPin,
+        chunk: &PinnedTailChunk,
+        _c_start: u64,
+        _c_end: u64,
+    ) -> CoreResult<InlineChunkSnap> {
+        if let Some(bytes) = self.chunks.get(&(pin.stream_id, chunk.start_off)) {
+            Ok(InlineChunkSnap::Inline {
+                bytes: bytes.clone(),
+                prior_lines: chunk.start_seq,
+            })
+        } else {
+            Ok(InlineChunkSnap::Sealed(Vec::new()))
+        }
+    }
+}
+
+pub(crate) async fn map_object_miss(
+    meta: &impl ReadPinMeta,
+    stream_key: &str,
+    msg: String,
+) -> CoreError {
+    match meta.is_stream_deleted(stream_key) {
         Ok(true) => CoreError::NotFound(format!("stream {stream_key} deleted")),
         Ok(false) => CoreError::ServiceUnavailable(format!("object missing: {msg}")),
-        Err(e) => CoreError::Internal(e),
+        Err(e) => e,
     }
 }
 
 pub(crate) async fn load_segment_footer<'a>(
-    meta: &impl Meta,
+    meta: &impl ReadPinMeta,
     objs: &impl Objects,
     stream_key: &str,
     seg_object: &str,
@@ -272,86 +435,27 @@ pub(crate) async fn load_segment_footer<'a>(
 }
 
 pub(crate) fn load_sealed_fallback(
-    meta: &impl Meta,
+    meta: &impl ReadPinMeta,
     pin: &ReadPin,
     c_start: u64,
     c_end: u64,
 ) -> CoreResult<Vec<SegmentRow>> {
-    meta.read(|r| {
-        if catalog::is_stream_deleted(r, &pin.stream_key)? {
-            return Ok(Err(CoreError::NotFound(format!(
-                "stream {} deleted",
-                pin.stream_key
-            ))));
-        }
-        let segs = catalog::list_segments_covering(
-            r,
-            pin.stream_id,
-            i64::try_from(c_start)?,
-            i64::try_from(c_end)?,
-        )?;
-        Ok(Ok(segs))
-    })?
-}
-
-pub(crate) enum InlineChunkSnap {
-    Inline { bytes: Vec<u8>, prior_lines: u32 },
-    Deleted,
-    MissingStream,
-    Sealed(Vec<SegmentRow>),
+    meta.load_sealed_fallback(pin, c_start, c_end)
 }
 
 pub(crate) fn snapshot_inline_chunk(
-    meta: &impl Meta,
+    meta: &impl ReadPinMeta,
     pin: &ReadPin,
     chunk: &PinnedTailChunk,
     c_start: u64,
     c_end: u64,
 ) -> CoreResult<InlineChunkSnap> {
-    Ok(meta.read(|r| {
-        if catalog::is_stream_deleted(r, &pin.stream_key)? {
-            return Ok(InlineChunkSnap::Deleted);
-        }
-        let rows = catalog::list_tail_chunks_range(
-            r,
-            pin.stream_id,
-            i64::try_from(chunk.start_off)?,
-            i64::try_from(chunk.end_off)?,
-        )?;
-        let tc_opt = rows.into_iter().find(|tc| {
-            u64::try_from(tc.start_off).ok() == Some(chunk.start_off)
-                && u64::try_from(tc.end_off).ok() == Some(chunk.end_off)
-                && tc.inline_bytes.is_some()
-        });
-        if let Some(tc) = tc_opt {
-            let Some(sr) = catalog::get_stream_by_id(r, pin.stream_id)? else {
-                return Ok(InlineChunkSnap::MissingStream);
-            };
-            let earlier =
-                catalog::list_tail_chunks_range(r, pin.stream_id, sr.sealed_len, tc.start_off)?;
-            let mut count = u32::try_from(sr.sealed_seq).unwrap_or(0);
-            for e in earlier {
-                count = count.saturating_add(u32::try_from(e.line_index.len() / 20).unwrap_or(0));
-            }
-            Ok(InlineChunkSnap::Inline {
-                bytes: tc.inline_bytes.unwrap(),
-                prior_lines: count,
-            })
-        } else {
-            let segs = catalog::list_segments_covering(
-                r,
-                pin.stream_id,
-                i64::try_from(c_start)?,
-                i64::try_from(c_end)?,
-            )?;
-            Ok(InlineChunkSnap::Sealed(segs))
-        }
-    })?)
+    meta.snapshot_inline_chunk(pin, chunk, c_start, c_end)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn read_from_segments(
-    meta: &impl Meta,
+    meta: &impl ReadPinMeta,
     objs: &impl Objects,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
@@ -399,7 +503,7 @@ async fn read_from_segments(
 /// - Maps any object `NotFound` via `deleted_streams`: `404` if tombstoned, else `503` (never truncated).
 pub async fn read_pinned_lines(
     pin: &ReadPin,
-    meta: &impl Meta,
+    meta: &impl ReadPinMeta,
     objs: &impl Objects,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
@@ -422,7 +526,7 @@ pub async fn read_pinned_lines(
 #[allow(clippy::too_many_arguments)]
 pub async fn read_pinned_lines_with_footers(
     pin: &ReadPin,
-    meta: &impl Meta,
+    meta: &impl ReadPinMeta,
     objs: &impl Objects,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
@@ -863,7 +967,7 @@ pub fn redact_raw_line_streaming<W: std::io::Write>(
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_two_pass_redacted_session<W, F>(
     pin: &ReadPin,
-    meta: &impl Meta,
+    meta: &impl ReadPinMeta,
     objs: &impl Objects,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
