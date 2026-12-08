@@ -1,0 +1,635 @@
+//! Derived session projections, tool/priced-call tables, session links, Herder runs/steps,
+//! documents, and daily activity/tool/command rollups.
+
+use std::collections::BTreeSet;
+
+use anyhow::Result;
+
+use crate::sql_params;
+use crate::traits::{MetaRead, MetaReadExt, MetaTx, assert_bind_limit};
+
+use super::{assert_priced_calls_bound, assert_row_bound, chunk_params, tuple_placeholders};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionCatalogRow {
+    pub sid: i64,
+    pub id: String,
+    pub device: String,
+    pub kind: String,
+    pub project: Option<String>,
+    pub project_key: Option<String>,
+    pub cwd: Option<String>,
+    pub name: Option<String>,
+    pub title: Option<String>,
+    pub first_prompt: Option<String>,
+    pub version: Option<i64>,
+    pub header_parent: Option<String>,
+    pub started_at: Option<i64>,
+    pub last_at: i64,
+    pub entry_count: i64,
+    pub turn_count: i64,
+    pub models_json: String,
+    pub input: i64,
+    pub output: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub cost: f64,
+    pub parent_session_id: Option<String>,
+    pub link: Option<String>,
+    pub is_child_link: bool,
+    pub child_count: i64,
+    pub herder_run_id: Option<String>,
+    pub repository: Option<String>,
+    pub price_gen: i64,
+}
+
+macro_rules! session_upsert_sql {
+    ($cost_expr:literal) => {
+        concat!(
+            "INSERT INTO sessions (
+                sid, id, device, kind, project, project_key, cwd, name, title, first_prompt, version, header_parent,
+                started_at, last_at, entry_count, turn_count, models, input, output, cache_read, cache_write,
+                cost, parent_session_id, link, is_child_link, child_count, herder_run_id, repository, price_gen
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
+                ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29
+             )
+             ON CONFLICT(sid) DO UPDATE SET
+                kind = excluded.kind, project = excluded.project, project_key = excluded.project_key,
+                cwd = excluded.cwd, name = excluded.name, title = excluded.title,
+                first_prompt = excluded.first_prompt, version = excluded.version,
+                header_parent = excluded.header_parent, started_at = excluded.started_at,
+                last_at = excluded.last_at, entry_count = excluded.entry_count,
+                turn_count = excluded.turn_count, models = excluded.models,
+                input = excluded.input, output = excluded.output,
+                cache_read = excluded.cache_read, cache_write = excluded.cache_write,
+                cost = ",
+            $cost_expr,
+            ", parent_session_id = excluded.parent_session_id, link = excluded.link,
+                is_child_link = excluded.is_child_link, child_count = excluded.child_count,
+                herder_run_id = excluded.herder_run_id, repository = excluded.repository,
+                price_gen = excluded.price_gen"
+        )
+    };
+}
+
+fn upsert_session_inner(
+    tx: &mut dyn MetaTx,
+    s: &SessionCatalogRow,
+    cost_delta: Option<f64>,
+) -> Result<()> {
+    let kind = if s.kind == "conversation" {
+        "conversation"
+    } else {
+        "agent"
+    };
+    let mut params = sql_params!(
+        s.sid,
+        &s.id,
+        &s.device,
+        kind,
+        s.project.as_deref(),
+        s.project_key.as_deref(),
+        s.cwd.as_deref(),
+        s.name.as_deref(),
+        s.title.as_deref(),
+        s.first_prompt.as_deref(),
+        s.version,
+        s.header_parent.as_deref(),
+        s.started_at,
+        s.last_at,
+        s.entry_count,
+        s.turn_count,
+        &s.models_json,
+        s.input,
+        s.output,
+        s.cache_read,
+        s.cache_write,
+        s.cost,
+        s.parent_session_id.as_deref(),
+        s.link.as_deref(),
+        s.is_child_link,
+        s.child_count,
+        s.herder_run_id.as_deref(),
+        s.repository.as_deref(),
+        s.price_gen,
+    )
+    .to_vec();
+    let sql = match cost_delta {
+        Some(delta) => {
+            params.push(delta.into());
+            session_upsert_sql!("MAX(0.0, sessions.cost + ?30)")
+        }
+        None => session_upsert_sql!("excluded.cost"),
+    };
+    tx.execute(sql, &params)?;
+    Ok(())
+}
+
+pub fn upsert_session(tx: &mut dyn MetaTx, s: &SessionCatalogRow) -> Result<()> {
+    upsert_session_inner(tx, s, None)
+}
+
+/// Upserts a session row while adding only `recorded_cost_delta` to `sessions.cost` on conflict,
+/// preserving previously repriced `ESTIMATED` call costs across multi-batch ingests.
+pub fn upsert_session_with_cost_delta(
+    tx: &mut dyn MetaTx,
+    s: &SessionCatalogRow,
+    recorded_cost_delta: f64,
+) -> Result<()> {
+    upsert_session_inner(tx, s, Some(recorded_cost_delta))
+}
+
+pub fn count_children_of_session(r: &dyn MetaRead, parent_id: &str) -> Result<i64> {
+    r.query_count(
+        "SELECT COUNT(*) FROM sessions WHERE parent_session_id = ?1",
+        sql_params!(parent_id),
+    )
+}
+
+pub fn adjust_session_child_count(tx: &mut dyn MetaTx, parent_id: &str, delta: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE sessions SET child_count = MAX(0, child_count + ?2) WHERE id = ?1",
+        sql_params!(parent_id, delta),
+    )?;
+    Ok(())
+}
+
+pub fn recompute_session_child_count(tx: &mut dyn MetaTx, parent_id: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE sessions SET child_count = (SELECT COUNT(*) FROM sessions WHERE parent_session_id = ?1) WHERE id = ?1",
+        sql_params!(parent_id),
+    )?;
+    Ok(())
+}
+
+pub fn insert_session_models(tx: &mut dyn MetaTx, sid: i64, models: &[String]) -> Result<()> {
+    for chunk in chunk_params(models, 0, 2) {
+        let sql = format!(
+            "INSERT OR IGNORE INTO session_models (model, sid) VALUES {}",
+            tuple_placeholders(1, chunk.len(), 2)
+        );
+        let mut params = Vec::with_capacity(chunk.len() * 2);
+        for m in chunk {
+            params.push(m.into());
+            params.push(sid.into());
+        }
+        assert_bind_limit(&params)?;
+        tx.execute(&sql, &params)?;
+    }
+    Ok(())
+}
+
+/// Inserts `(sid, entry_id) -> (seq, turn_idx)`. If `entry_id` was already seen for `sid`,
+/// marks `seq = NULL, turn_idx = NULL` (ambiguous duplicate entry_id).
+pub fn record_session_assistant_id(
+    tx: &mut dyn MetaTx,
+    sid: i64,
+    entry_id: &str,
+    seq: u32,
+    turn_idx: Option<u32>,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO session_assistant_ids (sid, entry_id, seq, turn_idx)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(sid, entry_id) DO UPDATE SET seq = NULL, turn_idx = NULL",
+        sql_params!(sid, entry_id, seq, turn_idx),
+    )?;
+    Ok(())
+}
+
+pub fn get_session_assistant_id(
+    r: &dyn MetaRead,
+    sid: i64,
+    entry_id: &str,
+) -> Result<Option<(Option<u32>, Option<u32>)>> {
+    r.query_opt_map(
+        "SELECT seq, turn_idx FROM session_assistant_ids WHERE sid = ?1 AND entry_id = ?2",
+        sql_params!(sid, entry_id),
+        |row| Ok((row.col(0)?, row.col(1)?)),
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamToolCallRow {
+    pub sid: i64,
+    pub call_id: String,
+    pub call_seq: Option<u32>,
+    pub turn_idx: Option<u32>,
+    pub name: Option<String>,
+    pub started_at: Option<i64>,
+    pub part: Option<u16>,
+    pub is_memory: bool,
+}
+
+pub fn upsert_stream_tool_call_assistant(
+    tx: &mut dyn MetaTx,
+    row: &StreamToolCallRow,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO stream_tool_calls (sid, call_id, call_seq, turn_idx, name, started_at, part, is_memory)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(sid, call_id) DO UPDATE SET
+            call_seq = excluded.call_seq,
+            turn_idx = excluded.turn_idx,
+            name = excluded.name,
+            started_at = excluded.started_at,
+            part = excluded.part,
+            is_memory = MAX(stream_tool_calls.is_memory, excluded.is_memory)",
+        sql_params!(
+            row.sid,
+            &row.call_id,
+            row.call_seq,
+            row.turn_idx,
+            row.name.as_deref(),
+            row.started_at,
+            row.part,
+            row.is_memory,
+        ),
+    )?;
+    Ok(())
+}
+
+pub fn upsert_stream_tool_call_result(
+    tx: &mut dyn MetaTx,
+    sid: i64,
+    call_id: &str,
+    turn_idx: Option<u32>,
+    name: Option<&str>,
+    is_memory: bool,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO stream_tool_calls (sid, call_id, call_seq, turn_idx, name, started_at, part, is_memory)
+         VALUES (?1, ?2, NULL, ?3, ?4, NULL, NULL, ?5)
+         ON CONFLICT(sid, call_id) DO UPDATE SET
+            is_memory = MAX(stream_tool_calls.is_memory, excluded.is_memory)",
+        sql_params!(sid, call_id, turn_idx, name, is_memory),
+    )?;
+    Ok(())
+}
+
+pub fn get_stream_tool_call(
+    r: &dyn MetaRead,
+    sid: i64,
+    call_id: &str,
+) -> Result<Option<StreamToolCallRow>> {
+    r.query_opt_map(
+        "SELECT sid, call_id, call_seq, turn_idx, name, started_at, part, is_memory
+         FROM stream_tool_calls WHERE sid = ?1 AND call_id = ?2",
+        sql_params!(sid, call_id),
+        |row| decode_row!(row => StreamToolCallRow {
+            sid, call_id, call_seq, turn_idx, name, started_at, part, is_memory,
+        }),
+    )
+}
+
+pub fn list_memory_call_ids(r: &dyn MetaRead, sid: i64) -> Result<BTreeSet<String>> {
+    Ok(r.query_col::<String>(
+        "SELECT call_id FROM stream_tool_calls WHERE sid = ?1 AND is_memory = 1",
+        sql_params!(sid),
+    )?
+    .into_iter()
+    .collect())
+}
+
+pub fn upsert_session_priced_calls_chunk(
+    tx: &mut dyn MetaTx,
+    sid: i64,
+    chunk_idx: i64,
+    calls_zst: &[u8],
+) -> Result<()> {
+    assert_priced_calls_bound(calls_zst)?;
+    tx.execute(
+        "INSERT INTO session_priced_calls (sid, chunk_idx, calls_zst)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(sid, chunk_idx) DO UPDATE SET calls_zst = excluded.calls_zst",
+        sql_params!(sid, chunk_idx, calls_zst),
+    )?;
+    Ok(())
+}
+
+pub fn list_session_priced_calls(r: &dyn MetaRead, sid: i64) -> Result<Vec<(i64, Vec<u8>)>> {
+    r.query_map(
+        "SELECT chunk_idx, calls_zst FROM session_priced_calls WHERE sid = ?1 ORDER BY chunk_idx ASC",
+        sql_params!(sid),
+        |row| Ok((row.col(0)?, row.col(1)?)),
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionLinkRow {
+    pub sid: i64,
+    pub source: String,
+    pub seq: Option<i64>,
+    pub kind: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub parent_session_file: Option<String>,
+    pub parent_tool_call_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub parent_agent_id: Option<String>,
+    pub workflow_id: Option<String>,
+    pub agent_type: Option<String>,
+    pub description: Option<String>,
+    pub herder_run_id: Option<String>,
+    pub herder_step_key: Option<String>,
+    pub herder_step_id: Option<String>,
+    pub herder_role: Option<String>,
+    pub herder_attempt: Option<i64>,
+    pub herder_launch: Option<i64>,
+    pub data: Option<String>,
+}
+
+pub fn upsert_session_link(tx: &mut dyn MetaTx, l: &SessionLinkRow) -> Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO session_links (
+            sid, source, seq, kind, parent_session_id, parent_session_file, parent_tool_call_id,
+            agent_id, parent_agent_id, workflow_id, agent_type, description,
+            herder_run_id, herder_step_key, herder_step_id, herder_role, herder_attempt, herder_launch, data
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19
+         )",
+        sql_params!(
+            l.sid,
+            &l.source,
+            l.seq,
+            l.kind.as_deref(),
+            l.parent_session_id.as_deref(),
+            l.parent_session_file.as_deref(),
+            l.parent_tool_call_id.as_deref(),
+            l.agent_id.as_deref(),
+            l.parent_agent_id.as_deref(),
+            l.workflow_id.as_deref(),
+            l.agent_type.as_deref(),
+            l.description.as_deref(),
+            l.herder_run_id.as_deref(),
+            l.herder_step_key.as_deref(),
+            l.herder_step_id.as_deref(),
+            l.herder_role.as_deref(),
+            l.herder_attempt,
+            l.herder_launch,
+            l.data.as_deref(),
+        ),
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HerderRunCatalogRow {
+    pub rid: i64,
+    pub run_id: String,
+    pub device: String,
+    pub repo: Option<String>,
+    pub project_key: Option<String>,
+    pub repo_path: Option<String>,
+    pub title: Option<String>,
+    pub base: Option<String>,
+    pub session_id: Option<String>,
+    pub status: String,
+    pub verdict: Option<String>,
+    pub goal_sha256: Option<String>,
+    pub plan_sha256: Option<String>,
+    pub goal_approved: bool,
+    pub delivered: bool,
+    pub finished_status: Option<String>,
+    pub started_at: Option<i64>,
+    pub last_at: i64,
+    pub event_count: i64,
+    pub step_count: i64,
+}
+
+pub fn upsert_herder_run(tx: &mut dyn MetaTx, r: &HerderRunCatalogRow) -> Result<()> {
+    tx.execute(
+        "INSERT INTO herder_runs (
+            rid, run_id, device, repo, project_key, repo_path, title, base, session_id, status,
+            verdict, goal_sha256, plan_sha256, goal_approved, delivered, finished_status,
+            started_at, last_at, event_count, step_count
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
+         )
+         ON CONFLICT(rid) DO UPDATE SET
+            repo = excluded.repo, project_key = excluded.project_key, repo_path = excluded.repo_path,
+            title = excluded.title, base = excluded.base, session_id = excluded.session_id,
+            status = excluded.status, verdict = excluded.verdict, goal_sha256 = excluded.goal_sha256,
+            plan_sha256 = excluded.plan_sha256, goal_approved = excluded.goal_approved,
+            delivered = excluded.delivered, finished_status = excluded.finished_status,
+            started_at = excluded.started_at, last_at = excluded.last_at,
+            event_count = excluded.event_count, step_count = excluded.step_count",
+        sql_params!(
+            r.rid,
+            &r.run_id,
+            &r.device,
+            r.repo.as_deref(),
+            r.project_key.as_deref(),
+            r.repo_path.as_deref(),
+            r.title.as_deref(),
+            r.base.as_deref(),
+            r.session_id.as_deref(),
+            &r.status,
+            r.verdict.as_deref(),
+            r.goal_sha256.as_deref(),
+            r.plan_sha256.as_deref(),
+            r.goal_approved,
+            r.delivered,
+            r.finished_status.as_deref(),
+            r.started_at,
+            r.last_at,
+            r.event_count,
+            r.step_count,
+        ),
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HerderStepCatalogRow {
+    pub rid: i64,
+    pub key: String,
+    pub id: Option<String>,
+    pub task: Option<String>,
+    pub role: Option<String>,
+    pub label: Option<String>,
+    pub phase: Option<String>,
+    pub status: String,
+    pub attempts: i64,
+    pub launch: Option<i64>,
+    pub session_id: Option<String>,
+    pub session_file: Option<String>,
+    pub commit_sha: Option<String>,
+    pub error: Option<String>,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub first_seq: i64,
+}
+
+pub fn upsert_herder_step(tx: &mut dyn MetaTx, s: &HerderStepCatalogRow) -> Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO herder_steps (
+            rid, key, id, task, role, label, phase, status, attempts, launch,
+            session_id, session_file, commit_sha, error, started_at, ended_at, first_seq
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
+         )",
+        sql_params!(
+            s.rid,
+            &s.key,
+            s.id.as_deref(),
+            s.task.as_deref(),
+            s.role.as_deref(),
+            s.label.as_deref(),
+            s.phase.as_deref(),
+            &s.status,
+            s.attempts,
+            s.launch,
+            s.session_id.as_deref(),
+            s.session_file.as_deref(),
+            s.commit_sha.as_deref(),
+            s.error.as_deref(),
+            s.started_at,
+            s.ended_at,
+            s.first_seq,
+        ),
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentCatalogRow {
+    pub key: String,
+    pub kind: String,
+    pub run_id: Option<String>,
+    pub device: String,
+    pub inline_content: Option<String>,
+    pub object_key: Option<String>,
+    pub object_bytes: u64,
+    pub sha256: String,
+    pub updated_at: i64,
+}
+
+/// Upserts a document iff `sha256` differs. Returns any previously stored `object_key`
+/// that was replaced and should be scheduled for retirement.
+pub fn upsert_document(tx: &mut dyn MetaTx, d: &DocumentCatalogRow) -> Result<Option<String>> {
+    let approx = d.key.len()
+        + d.kind.len()
+        + d.run_id.as_deref().map_or(0, str::len)
+        + d.device.len()
+        + d.inline_content.as_deref().map_or(0, str::len)
+        + d.object_key.as_deref().map_or(0, str::len)
+        + d.sha256.len()
+        + 64;
+    assert_row_bound("documents", approx)?;
+
+    let old_object = match tx.query_opt(
+        "SELECT sha256, object_key FROM documents WHERE key = ?1",
+        sql_params!(&d.key),
+    )? {
+        Some(row) => {
+            if row.get_str(0)? == d.sha256 {
+                return Ok(None);
+            }
+            row.get_opt_str(1)?
+                .filter(|prev| Some(*prev) != d.object_key.as_deref())
+                .map(str::to_owned)
+        }
+        None => None,
+    };
+
+    tx.execute(
+        "INSERT INTO documents (key, kind, run_id, device, inline_content, object_key, object_bytes, sha256, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(key) DO UPDATE SET
+            kind = excluded.kind, run_id = excluded.run_id, device = excluded.device,
+            inline_content = excluded.inline_content, object_key = excluded.object_key,
+            object_bytes = excluded.object_bytes, sha256 = excluded.sha256,
+            updated_at = excluded.updated_at
+         WHERE documents.sha256 != excluded.sha256",
+        sql_params!(
+            &d.key,
+            &d.kind,
+            d.run_id.as_deref(),
+            &d.device,
+            d.inline_content.as_deref(),
+            d.object_key.as_deref(),
+            i64::try_from(d.object_bytes)?,
+            &d.sha256,
+            d.updated_at,
+        ),
+    )?;
+    Ok(old_object)
+}
+
+pub fn get_session_day_agg(
+    r: &dyn MetaRead,
+    day: i64,
+    sid: i64,
+    bucket_kind: i64,
+    model: &str,
+) -> Result<Option<Vec<u8>>> {
+    r.query_scalar(
+        "SELECT agg FROM session_day WHERE day = ?1 AND sid = ?2 AND bucket_kind = ?3 AND model = ?4",
+        sql_params!(day, sid, bucket_kind, model),
+    )
+}
+
+pub fn upsert_session_day_agg(
+    tx: &mut dyn MetaTx,
+    day: i64,
+    sid: i64,
+    bucket_kind: i64,
+    model: &str,
+    agg: &[u8],
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO session_day (day, sid, bucket_kind, model, agg)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(day, sid, bucket_kind, model) DO UPDATE SET agg = excluded.agg",
+        sql_params!(day, sid, bucket_kind, model, agg),
+    )?;
+    Ok(())
+}
+
+pub fn insert_session_activity_day(tx: &mut dyn MetaTx, day: i64, sid: i64) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO session_activity_day (day, sid) VALUES (?1, ?2)",
+        sql_params!(day, sid),
+    )?;
+    Ok(())
+}
+
+pub fn upsert_tool_day(
+    tx: &mut dyn MetaTx,
+    day: i64,
+    sid: i64,
+    name: &str,
+    calls_delta: i64,
+    errors_delta: i64,
+    last_at: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO tool_day (day, sid, name, calls, errors, last_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(day, sid, name) DO UPDATE SET
+            calls = tool_day.calls + excluded.calls,
+            errors = tool_day.errors + excluded.errors,
+            last_at = MAX(tool_day.last_at, excluded.last_at)",
+        sql_params!(day, sid, name, calls_delta, errors_delta, last_at),
+    )?;
+    Ok(())
+}
+
+pub fn insert_session_command(
+    tx: &mut dyn MetaTx,
+    ts: i64,
+    sid: i64,
+    seq: i64,
+    command: &str,
+    kind: &str,
+    extension: Option<&str>,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO session_commands (ts, sid, seq, command, kind, extension)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        sql_params!(ts, sid, seq, command, kind, extension),
+    )?;
+    Ok(())
+}
