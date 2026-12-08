@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { getRelayIpcBridgeSlot, RUNTIME_REGISTRY_KEYS, type RuntimeRelayIpcHandle } from "../../runtime-registry.ts";
 import { errorText, isRecord, omitUndefined, parseJsonObject, unrefTimer } from "../util.ts";
 import {
-	BASE_REJECTIONS, CLOSE_REASONS, type HelloSession, type MessageFrame, type PeerFrame, type PeersFrame, type RoomFrame, type SentFrame, type StatusFrame, TERMINAL_CLOSES, timing, type Welcome,
+	BASE_REJECTIONS, CLOSE_REASONS, type HelloSession, type MessageFrame, type RoomFrame, type SentFrame, type StatusFrame, TERMINAL_CLOSES, timing, type Welcome,
 } from "./protocol.ts";
 
 export interface Credentials { url: string; token: string }
@@ -41,8 +41,6 @@ export interface ConnectionEvents {
 	onMessage(frame: MessageFrame): void;
 	onStatus(frame: StatusFrame): void;
 	onRoom?(frame: RoomFrame): void;
-	onPeer?(frame: PeerFrame): void;
-	onPeers?(frame: PeersFrame): void;
 	onChange(state: ConnectionState): void;
 	onUnsupported?(reason: string): void;
 }
@@ -209,8 +207,6 @@ export class RelayConnection {
 			case "message": if (typeof frame.id === "string" && typeof frame.text === "string" && isRecord(frame.from)) safeCall(() => this.events.onMessage(frame as unknown as MessageFrame)); return;
 			case "status": if (typeof frame.id === "string") safeCall(() => this.events.onStatus(frame as unknown as StatusFrame)); return;
 			case "room": if (typeof frame.room === "string") safeCall(() => this.events.onRoom?.(frame as unknown as RoomFrame)); return;
-			case "peer": if ((frame.action === "joined" || frame.action === "left") && isRecord(frame.peer)) safeCall(() => this.events.onPeer?.(frame as unknown as PeerFrame)); return;
-			case "peers": if (Array.isArray(frame.items)) safeCall(() => this.events.onPeers?.(frame as unknown as PeersFrame)); return;
 			case "sent": if (typeof frame.clientId === "string") this.pending.get(frame.clientId)?.resolve(frame as unknown as SentFrame); return;
 		}
 	}

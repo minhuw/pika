@@ -39,7 +39,7 @@ describe("memoryLogItems & formatMemoryLog", () => {
 			{ kind: "call", at: "2026-11-10T09:05:00.000Z", tool: "memory_save", id: "c2", args: SAVE_ARGS, result: { text: "refused", isError: true } },
 			{ kind: "call", at: "2026-11-10T09:05:00.000Z", tool: "memory_forget", id: "c4", args: {} },
 			{ kind: "dream", at: "2026-11-10T09:12:00.000Z", dream: DREAM },
-			{ kind: "dream", at: "2026-11-10T09:14:00.000Z", dream: { leaseId: "", mode: "", outcome: "failed", reason: "", startedAt: "", endedAt: "", sessions: ["s-1"], batches: 0, notesChanged: 0, discarded: 0, uncertain: 0, turns: 0, tokens: 0, model: "", changes: [{ noteId: "n-9", revision: 0, action: "save", created: false, title: "Kept" }] } as unknown as DreamRecord },
+			{ kind: "dream", at: "2026-11-10T09:14:00.000Z", dream: { leaseId: "", mode: "", outcome: "failed", reason: "", startedAt: "", endedAt: "", sessions: ["s-1"], batches: 0, notesChanged: 0, discarded: 0, uncertain: 0, turns: 0, tokens: 0, model: "", changes: [{ noteId: "n-9", revision: 0, action: "save", created: false }] } as unknown as DreamRecord },
 		]);
 		expectHas(formatMemoryLog(items), ["session start: 3 notes", 'memory_read "npm" -> 1 note', "memory_save Pitfall (project) -> error: refused", "dream completed: 2 notes changed"]);
 	});
@@ -61,7 +61,7 @@ describe("in a session", () => {
 	const dreams = (entries: readonly SessionEntry[]) => entries.flatMap((e) => e.type === "custom" && e.customType === DREAM_ENTRY ? [e.data as DreamRecord] : []);
 
 	it("/memory log reports empty branches, lists branch activity, and is offered in completions and usage", async () => {
-		env.pika.routes.set("POST memory/notes", { body: { note: note({ id: "n-1", title: "Pitfall", hook: "run npm ci first" }), index: INDEX, indexBytes: INDEX.length, indexLines: 7 } });
+		env.pika.routes.set("POST memory/notes", { body: { note: note({ id: "n-1", title: "Pitfall", hook: "run npm ci first" }), index: INDEX, indexBytes: INDEX.length, indexLines: 7, scopeIndexBytes: INDEX.length, scopeIndexLines: 7 } });
 		env.pika.routes.set("POST memory/notes/abc/forget", { status: 409, body: { error: "revision_conflict", note: note({ id: "abc", revision: 4 }) } });
 		const h = await env.start();
 		await env.cmd("log", h); expect(env.lastNote).toEqual({ message: "No memory activity on this branch.", type: "info" });

@@ -238,7 +238,7 @@ export function findGitRepoInfo(dir: string): GitRepoInfo | undefined {
 function isInScratchPath(canonicalTarget: string): boolean {
 	const segments = canonicalTarget.split(sep);
 	for (let i = 0; i < segments.length - 1; i++) {
-		if (segments[i] === ".pi" && (segments[i + 1] === "scratch" || segments[i + 1] === "workspaces")) {
+		if (segments[i] === ".pi" && segments[i + 1] === "scratch") {
 			return true;
 		}
 	}
@@ -284,7 +284,7 @@ export interface ProposeOnlyPathContext {
  * in `propose-only` mode:
  * - `<gitCommonDir>/herder/worktrees/` (Herder & isolated worker worktrees)
  * - `<gitCommonDir>/herder/runs/` (Herder `goal.md` / `plan.md` / `notes.md` artifacts)
- * - `.../.pi/scratch/` or `.../.pi/workspaces/`
+ * - `.../.pi/scratch/`
  * - A linked git worktree separate from the bot's starting checkout
  * - Any explicit `extraAllowedWriteRoots`
  */
@@ -501,11 +501,6 @@ const READ_ONLY_BLOCKED_TOOLS = new Set([
 	"process_start",
 	"process_restart",
 	"process_stop",
-	"herder_start",
-	"herder_plan",
-	"herder_launch",
-	"herder_deliver",
-	"herder_abort",
 	"agent_desktop",
 ]);
 
@@ -622,7 +617,7 @@ export function evaluateBotToolCall(options: BotToolCallEvaluationOptions): BotT
 
 	// 3. Propose-only mode: edits stay inside isolated worktrees/.pi/scratch/, no delivery/push/merge/sudo.
 	if (metadata.permissionMode === "propose-only") {
-		if (toolName === "herder_deliver" || (toolName === "herder" && args.action === "deliver")) {
+		if (toolName === "herder" && args.action === "deliver") {
 			return {
 				block: true,
 				reason:

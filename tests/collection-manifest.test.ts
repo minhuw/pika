@@ -693,22 +693,7 @@ describe("agent-modules manifest contracts", () => {
 			`Duplicate commands in DOC_COMMANDS (apps/web/docs/sources.ts): ${docDuplicates.join(", ")}`,
 		).toEqual([]);
 
-		// Hidden compatibility aliases intentionally excluded from public DOC_COMMANDS.
-		const hiddenCompatAliases = new Map<string, string>([["/workspace", "scratch"]]);
-		for (const [alias, expectedExtension] of hiddenCompatAliases) {
-			const matches = allDiscovered.filter((item) => item.command === alias);
-			expect(
-				matches.map((item) => item.extension),
-				`Expected hidden compatibility alias ${alias} to be registered under packages/agent-modules/${expectedExtension}`,
-			).toEqual([expectedExtension]);
-			expect(
-				seenDocCommands.has(alias),
-				`Hidden compatibility alias ${alias} must not be published in public DOC_COMMANDS`,
-			).toBe(false);
-		}
-
-		const publicDiscovered = allDiscovered.filter((item) => !hiddenCompatAliases.has(item.command));
-		const discoveredNames = [...new Set(publicDiscovered.map((item) => item.command))].sort();
+		const discoveredNames = [...new Set(allDiscovered.map((item) => item.command))].sort();
 		const documentedNames = mod.DOC_COMMANDS.map((item) => item.command).sort();
 		const { missingFromDocs: missingCmds, staleInDocs } = diffCommandParity(discoveredNames, documentedNames);
 
@@ -724,7 +709,7 @@ describe("agent-modules manifest contracts", () => {
 
 		const documentedByCommand = new Map(mod.DOC_COMMANDS.map((entry) => [entry.command, entry.extension]));
 		const extensionMismatches: string[] = [];
-		for (const item of publicDiscovered) {
+		for (const item of allDiscovered) {
 			if (!item.extension) continue;
 			const docExtension = documentedByCommand.get(item.command);
 			if (docExtension !== item.extension) {

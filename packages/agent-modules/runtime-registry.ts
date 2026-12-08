@@ -20,7 +20,6 @@ export const RUNTIME_REGISTRY_KEYS = {
 	childSessionHooks: Symbol.for("pi-extensions.child-session-hooks"),
 	proposeOnly: Symbol.for("pi-extensions.propose-only"),
 	botBridge: Symbol.for("pi-extensions.bot-bridge"),
-	swarmBoards: Symbol.for("pi-extensions.swarm-boards"),
 	activeDescendants: Symbol.for("pi-extensions.active-descendants"),
 	orchestration: Symbol.for("pi-pika.orchestration"),
 } as const;
@@ -71,6 +70,17 @@ export interface RuntimeConversationTools {
 	web: boolean;
 }
 
+export interface RuntimeHostMemoryConfig {
+	autoDream?: boolean;
+	dreamIdleMinutes?: number;
+	dreamModel?: string;
+}
+
+export interface RuntimeHostRelayConfig {
+	sideAnswers?: boolean;
+	sideAnswerSeconds?: number;
+}
+
 export interface RuntimeHostConfig {
 	url?: string;
 	token?: string;
@@ -78,13 +88,14 @@ export interface RuntimeHostConfig {
 	disabled?: boolean;
 	spoolDir?: string;
 	nodeHome?: string;
-	pikaNodeHome?: string;
 	agentDir?: string;
 	optionalModules?: readonly string[];
 	sessionKind?: RuntimeSessionKind;
 	conversationTools?: RuntimeConversationTools;
 	botId?: string;
 	botPermissionMode?: BotPermissionMode;
+	memory?: RuntimeHostMemoryConfig;
+	relay?: RuntimeHostRelayConfig;
 }
 
 export function getHostConfig(store: GlobalSlotStore = defaultStore()): RuntimeHostConfig | undefined {
@@ -99,11 +110,7 @@ export function setHostConfig(config: RuntimeHostConfig | undefined, store: Glob
 
 export function resolveHostNodeHome(store: GlobalSlotStore = defaultStore()): string | undefined {
 	const cfg = getHostConfig(store);
-	if (!cfg) return undefined;
-	const raw =
-		(typeof cfg.nodeHome === "string" && cfg.nodeHome.trim()) ||
-		(typeof cfg.pikaNodeHome === "string" && cfg.pikaNodeHome.trim()) ||
-		"";
+	const raw = typeof cfg?.nodeHome === "string" ? cfg.nodeHome.trim() : "";
 	return raw || undefined;
 }
 
@@ -122,15 +129,12 @@ export type StructuredUiRequestFn = (
 	options?: { signal?: AbortSignal },
 ) => Promise<unknown>;
 
-export type StructuredUiBridge =
-	| StructuredUiRequestFn
-	| {
-			request: StructuredUiRequestFn;
-	  };
+export interface StructuredUiBridge {
+	request: StructuredUiRequestFn;
+}
 
 export function getStructuredUiRequest(store: GlobalSlotStore = defaultStore()): StructuredUiRequestFn | undefined {
 	const raw = store[RUNTIME_REGISTRY_KEYS.structuredUi] as StructuredUiBridge | undefined;
-	if (typeof raw === "function") return raw;
 	if (raw && typeof raw === "object" && typeof raw.request === "function") {
 		return raw.request.bind(raw);
 	}
@@ -258,20 +262,11 @@ export function readSessionModes(
 	store: GlobalSlotStore = defaultStore(),
 ): string[] {
 	if (!sessionId) return [];
-	const reg = store[RUNTIME_REGISTRY_KEYS.sessionModes] as
-		| { modes?: unknown; get?: (id: string) => unknown }
-		| undefined;
-	if (!reg || typeof reg !== "object") return [];
-	const raw =
-		reg.modes instanceof Map
-			? reg.modes.get(sessionId)
-			: typeof reg.get === "function"
-				? reg.get(sessionId)
-				: undefined;
-	if (!raw) return [];
-	const items = raw instanceof Set ? [...raw] : Array.isArray(raw) ? raw : [];
+	const reg = getSessionModesRegistry(store);
+	const raw = reg?.modes.get(sessionId);
+	if (!(raw instanceof Set)) return [];
 	const unique = new Set<string>();
-	for (const item of items) {
+	for (const item of raw) {
 		if (typeof item !== "string") continue;
 		const trimmed = item.trim();
 		if (trimmed.length > 0 && trimmed.length <= 64 && !/[\x00-\x1f\x7f-\x9f]/.test(trimmed)) {
@@ -475,13 +470,6 @@ export function checkProposeOnlyCommands(
 	return undefined;
 }
 
-/** @deprecated Use `ProposeOnlyPolicy`. */
-export type StandingApproval = ProposeOnlyPolicy;
-/** @deprecated Use `hasActiveProposeOnlyPolicies`. */
-export const hasActiveStandingGrants = hasActiveProposeOnlyPolicies;
-/** @deprecated Use `checkProposeOnlyCommands`. */
-export const checkStandingApprovalCommands = checkProposeOnlyCommands;
-
 // ---------------------------------------------------------------------------
 // 9b. Bot Host Bridge (`pi-extensions.bot-bridge`)
 
@@ -602,63 +590,11 @@ export function setBotBridge(bridge: BotHostBridge | undefined, store: GlobalSlo
 }
 
 // ---------------------------------------------------------------------------
-// 10. Swarm Boards (`pi-extensions.swarm-boards`)
-
-export type SwarmCardStatus = "todo" | "doing" | "blocked" | "done" | "failed" | "dropped";
-
-export interface SwarmCard {
-	id: string;
-	title: string;
-	status: SwarmCardStatus;
-	agentId?: string;
-	agent?: string;
-	note?: string;
-	createdBy: string;
-	updatedBy: string;
-	createdAt: number;
-	updatedAt: number;
-}
-
-export interface SwarmBoard {
-	version: 1;
-	sessionId: string;
-	updatedAt: number;
-	cards: SwarmCard[];
-	nextId?: number;
-}
-
-export interface SwarmCoordinatorInstance {
-	isActive(): boolean;
-}
-
-export interface SwarmBoardsRegistry {
-	version: 1;
-	boards: Map<string, SwarmBoard>;
-	listeners: Set<(board: SwarmBoard) => void>;
-	/** Not part of the wire contract: each subagent session's coordinator session. */
-	members?: Map<string, string>;
-	/** Not part of the wire contract: open coordinator instances for child-hook sync. */
-	coordinators?: Set<SwarmCoordinatorInstance>;
-}
-
-export function getOrCreateSwarmBoardsRegistry(store: GlobalSlotStore = defaultStore()): SwarmBoardsRegistry {
-	const existing = store[RUNTIME_REGISTRY_KEYS.swarmBoards] as SwarmBoardsRegistry | undefined;
-	if (existing && typeof existing === "object" && existing.boards instanceof Map && existing.listeners instanceof Set) {
-		return existing;
-	}
-	const created: SwarmBoardsRegistry = { version: 1, boards: new Map(), listeners: new Set() };
-	store[RUNTIME_REGISTRY_KEYS.swarmBoards] = created;
-	return created;
-}
-
-// ---------------------------------------------------------------------------
-// 11. Active Descendants (`pi-extensions.active-descendants`)
+// 10. Active Descendants (`pi-extensions.active-descendants`)
 
 export type ActiveDescendantsContributor = () => number;
 
-export type ActiveDescendantsSourceEntry =
-	| Map<symbol, ActiveDescendantsContributor>
-	| ActiveDescendantsContributor;
+export type ActiveDescendantsSourceEntry = Map<symbol, ActiveDescendantsContributor>;
 
 export interface ActiveDescendantsRegistry {
 	contributors: Map<string, ActiveDescendantsSourceEntry>;
@@ -696,27 +632,17 @@ function normalizeDescendantCount(raw: unknown): number {
 }
 
 function evaluateDescendantEntry(entry: ActiveDescendantsSourceEntry): number | undefined {
-	if (entry instanceof Map) {
-		if (entry.size === 0) return undefined;
-		let sum = 0;
-		for (const fn of entry.values()) {
-			if (typeof fn !== "function") continue;
-			try {
-				sum += normalizeDescendantCount(fn());
-			} catch {
-				// Broken contributor degrades to 0 without affecting sibling registrations.
-			}
-		}
-		return sum;
-	}
-	if (typeof entry === "function") {
+	if (!(entry instanceof Map) || entry.size === 0) return undefined;
+	let sum = 0;
+	for (const fn of entry.values()) {
+		if (typeof fn !== "function") continue;
 		try {
-			return normalizeDescendantCount(entry());
+			sum += normalizeDescendantCount(fn());
 		} catch {
-			return 0;
+			// Broken contributor degrades to 0 without affecting sibling registrations.
 		}
 	}
-	return undefined;
+	return sum;
 }
 
 /** Reads per-source active descendant counts (summing concurrent activations per source); throwing or invalid contributors degrade to 0. */
@@ -775,9 +701,6 @@ export function registerActiveDescendantsContributor(
 		bucket = existing;
 	} else {
 		bucket = new Map<symbol, ActiveDescendantsContributor>();
-		if (typeof existing === "function") {
-			bucket.set(Symbol("legacy"), existing);
-		}
 		reg.contributors.set(source, bucket);
 	}
 	const token = Symbol(source);
@@ -832,7 +755,6 @@ export type OrchestrationWorktreeStatus = (typeof ORCHESTRATION_WORKTREE_STATUSE
 
 export const ORCHESTRATION_STOP_TARGET_KINDS = [
 	"worker",
-	"subagent",
 	"herder_launch",
 	"herder_run",
 	"council",
@@ -844,7 +766,6 @@ export type OrchestrationHerderStopScope = (typeof ORCHESTRATION_HERDER_STOP_SCO
 
 export const ORCHESTRATION_COMMAND_ACTIONS = [
 	"set_swarm",
-	"set_selfdrive",
 	"board_clear",
 	"worker_steer",
 	"worker_stop",
@@ -965,8 +886,6 @@ export interface OrchestrationStateSnapshot {
 
 export type OrchestrationControlCommand =
 	| { type?: "orchestration"; action: "set_swarm"; enabled: boolean }
-	/** @deprecated Selfdrive is retired; kept for N/N-1 wire compatibility. */
-	| { type?: "orchestration"; action: "set_selfdrive"; enabled: boolean }
 	| { type?: "orchestration"; action: "board_clear" }
 	| { type?: "orchestration"; action: "worker_steer"; workerId: string; message: string }
 	| { type?: "orchestration"; action: "worker_stop"; workerId: string }
@@ -983,7 +902,6 @@ export interface OrchestrationStopTarget {
 	kind: OrchestrationStopTargetKind;
 	id?: string;
 	workerId?: string;
-	subagentId?: string;
 	runId?: string;
 	councilId?: string;
 }

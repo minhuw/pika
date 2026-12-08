@@ -189,7 +189,6 @@ export interface NodeSummary {
 	online?: boolean;
 	host?: string;
 	publicKey?: string;
-	legacyDeviceIds: string[];
 	createdAt: string;
 	lastSeenAt?: string | number;
 	lastHost?: string;

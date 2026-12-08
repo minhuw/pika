@@ -71,7 +71,7 @@ export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage">, ctx: Pick<
 	return {
 		handle(event) {
 			if (event.type === "changed" || event.process.attached) return;
-			const { userStops, requested, waits } = sharedState();
+			const { userStops, waits } = sharedState();
 			if (event.type === "wait_done") {
 				if (waits.get(event.waitId) !== sessionId) return;
 				waits.delete(event.waitId);
@@ -83,7 +83,7 @@ export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage">, ctx: Pick<
 				return;
 			}
 			if (event.type === "exit" && event.requested) {
-				if ((userStops.get(event.process.id) ?? 0) > 0 || requested?.get(event.process.id)?.by === "user") {
+				if ((userStops.get(event.process.id) ?? 0) > 0) {
 					queue(event, `${label(event.process)} stopped by the user${event.process.signal ? ` (${exitDescription(event.process)})` : ""}`, false);
 				}
 				return;

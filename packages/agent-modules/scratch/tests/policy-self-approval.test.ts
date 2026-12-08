@@ -55,7 +55,7 @@ const argvBlocked = (tool: string, cases: readonly [string[], string, string?][]
 async function seedEmptyState() {
 	const [pf, rf] = statePaths();
 	await mkdir(sb.ws(), { recursive: true });
-	await Promise.all([writeFile(pf, '{"allowedPaths":[]}\n', "utf8"), writeFile(rf, '{"workspaces":[]}\n', "utf8")]);
+	await Promise.all([writeFile(pf, '{"allowedPaths":[]}\n', "utf8"), writeFile(rf, '{"scratch":[]}\n', "utf8")]);
 	return [pf, rf] as const;
 }
 
@@ -161,7 +161,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 				[`echo ${grant} > dir-link/policy.json`, pf],
 				[`echo ${grant} > .pi/scratch/POLICY.JSON`, pf],
 				["rm -f .pi/scratch/.registry.json", rf],
-				[`echo '{"workspaces":[]}' >| "${rf}"`, rf],
+				[`echo '{"scratch":[]}' >| "${rf}"`, rf],
 				["mkdir -p .pi/scratch/side && touch .pi/scratch/side/f dir-link/.registry.json", rf],
 				[`mkdir -p "${sb.outsideDir}/d" && echo ${grant} > .pi/scratch/policy.json`, pf],
 			]),
@@ -302,7 +302,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 					[" ", ".pi", "a"],
 					["$HOME"],
 				]);
-				expect([await readText(pf), await readText(rf)]).toEqual(['{"allowedPaths":[]}\n', '{"workspaces":[]}\n']);
+				expect([await readText(pf), await readText(rf)]).toEqual(['{"allowedPaths":[]}\n', '{"scratch":[]}\n']);
 				expect([h.prompts, fs.readdirSync(os.homedir()), h.errors]).toEqual([[], [], []]);
 			});
 		});
@@ -354,7 +354,7 @@ describe("workspace write guard — the guard's own policy.json and .registry.js
 					w(".pi/scratch/policy.json", grant),
 					ed(pf, '"allowedPaths": [', `"allowedPaths": [${JSON.stringify(sb.outsideDir)},`),
 					sh(`echo '${grant}' > .pi/scratch/policy.json`),
-					w(rf, '{"workspaces":[]}\n'),
+					w(rf, '{"scratch":[]}\n'),
 					ed(".pi/scratch/.registry.json", '"name": "side"', '"name": "moved"'),
 					sh("rm -f .pi/scratch/.registry.json"),
 				],
@@ -472,7 +472,7 @@ describe("workspace write guard — state-file spellings only Pi's literal readi
 			expect([h.prompts, await readText(pf), await readText(rf), h.errors]).toEqual([
 				[],
 				'{"allowedPaths":[]}\n',
-				'{"workspaces":[]}\n',
+				'{"scratch":[]}\n',
 				[],
 			]);
 		});

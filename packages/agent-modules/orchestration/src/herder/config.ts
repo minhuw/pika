@@ -27,7 +27,7 @@ export const LOCK_HEARTBEAT_MS = 30_000;
 export const VERIFIER_DIFF_LINES = 80;
 
 export const DEFAULT_ROLE = "worker";
-export const HERDER_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const HERDER_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
 export const BUILTIN_ROLES = ["worker", "tester", "verifier", "resolver", "curator", "explorer"] as const;
 export const CHECK_TAIL_LINES = 40;
 export const CHECK_ERROR_LINES = 20;
@@ -190,11 +190,9 @@ export interface GoalApprovedEvent extends EventBase {
 	t: "goal.approved";
 	sha256: string;
 	checks: CheckSpec[];
-	approvedBy: "user" | "propose-only" | "standing";
+	approvedBy: "user" | "propose-only";
 	authorization?: string;
 	policy?: string;
-	/** @deprecated Legacy alias for `policy`. */
-	grant?: string;
 }
 
 export interface PlanUpdatedEvent extends EventBase {
@@ -601,7 +599,6 @@ export function gateFailedError(key: string, failedChecks: readonly string[] = [
 export function normalizeThinkingEffort(effort: string | undefined): ThinkingLevel | undefined {
 	if (!effort) return undefined;
 	const lower = effort.trim().toLowerCase();
-	if (lower === "max") return "xhigh";
 	if (lower === "off" || lower === "minimal" || lower === "low" || lower === "medium" || lower === "high" || lower === "xhigh") {
 		return lower;
 	}

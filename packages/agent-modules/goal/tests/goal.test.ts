@@ -85,14 +85,14 @@ describe("goal coordination", () => {
  });
  it("wakes on grouped matching notifications, ignoring unrelated messages and duplicates", async () => {
   const h = fixture(); await h.command("objective"); h.start();
-  await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentIds: ["expected"] }, undefined, undefined, h.ctx);
+  await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentExecutions: [{ id: "expected", executionId: "e1" }] }, undefined, undefined, h.ctx);
   h.boundary(); h.handlers.agent_settled({ aborted: false }, h.ctx);
-  h.handlers.before_agent_start({ messageType: "custom", message: { customType: "subagent-notification", details: { id: "other" } } }, h.ctx);
+  h.handlers.before_agent_start({ messageType: "custom", message: { customType: "subagent-notification", details: { id: "other", executionId: "e0" } } }, h.ctx);
   expect(h.statuses.at(-1)).toContain("waiting");
-  const result = h.handlers.before_agent_start({ messageType: "custom", message: { customType: "subagent-notification", details: { id: "other", others: [{ id: "expected" }] } } }, h.ctx);
+  const result = h.handlers.before_agent_start({ messageType: "custom", message: { customType: "subagent-notification", details: { id: "other", executionId: "e0", others: [{ id: "expected", executionId: "e1" }] } } }, h.ctx);
   expect(result.message.content).toContain("objective"); expect(h.statuses.at(-1)).toContain("active");
-  await h.tools.goal_update.execute("", { state: "waiting", reason: "again", subagentIds: ["expected"] }, undefined, undefined, h.ctx);
-  h.handlers.message_start({ message: { role: "custom", customType: "subagent-notification", details: { id: "expected" } } }, h.ctx);
+  await h.tools.goal_update.execute("", { state: "waiting", reason: "again", subagentExecutions: [{ id: "expected", executionId: "e1" }] }, undefined, undefined, h.ctx);
+  h.handlers.message_start({ message: { role: "custom", customType: "subagent-notification", details: { id: "expected", executionId: "e1" } } }, h.ctx);
   expect(h.statuses.at(-1)).toContain("waiting");
  });
  it("handles early completion once and matches Herder launch during a run", async () => {
@@ -147,56 +147,56 @@ describe("review regressions", () => {
   h.handlers.before_agent_start({ messageType: "user" }, h.ctx); h.handlers.agent_settled({ aborted: true }, h.ctx); expect(h.branch.at(-1).data).toMatchObject({ state: "completed", reason: "done" });
  });
  it("keeps a completion received before an owned waiting run settles", async () => {
-  const h = fixture(); await h.command("objective"); h.start(); await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentIds: ["a"] }, undefined, undefined, h.ctx);
-  h.handlers.message_start({ message: { role: "custom", customType: "subagent-notification", details: { id: "a" } } }, h.ctx);
+  const h = fixture(); await h.command("objective"); h.start(); await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentExecutions: [{ id: "a", executionId: "e1" }] }, undefined, undefined, h.ctx);
+  h.handlers.message_start({ message: { role: "custom", customType: "subagent-notification", details: { id: "a", executionId: "e1" } } }, h.ctx);
   const entry = { type: "custom", customType: "other" }; const result = h.boundary({ continue: true, entries: [entry], context: { pendingMessages: [{ role: "custom" }], canContinue: true } });
   expect(result.entries[0]).toEqual(entry); expect(result.continue).not.toBe(false); expect(h.statuses.at(-1)).toContain("waiting");
   h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(2); expect(h.statuses.at(-1)).toContain("active");
  });
  it.each(["pause", "stop", "human", "branch"])("cancels a pending wake on %s", async action => {
-  const h = fixture(); await h.command("objective"); h.start(); await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentIds: ["a"] }, undefined, undefined, h.ctx); h.handlers.agent_settled({ aborted: false }, h.ctx);
-  h.handlers.before_agent_start({ messageType: "user" }, h.ctx); h.handlers.message_start({ message: { role: "custom", customType: "subagent-notification", details: { id: "a" } } }, h.ctx);
+  const h = fixture(); await h.command("objective"); h.start(); await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentExecutions: [{ id: "a", executionId: "e1" }] }, undefined, undefined, h.ctx); h.handlers.agent_settled({ aborted: false }, h.ctx);
+  h.handlers.before_agent_start({ messageType: "user" }, h.ctx); h.handlers.message_start({ message: { role: "custom", customType: "subagent-notification", details: { id: "a", executionId: "e1" } } }, h.ctx);
   if (action === "human") h.handlers.message_start({ message: { role: "user" } }, h.ctx); else if (action === "branch") h.handlers.session_tree({}, h.ctx); else await h.command(action);
   h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(1); expect(h.aborted()).toBe(0);
  });
  it("consumes only one grouped early completion and deduplicates repeats", async () => {
   const h = fixture(); await h.command("objective"); h.start();
-  const msg = { role: "custom", customType: "subagent-notification", details: { id: "a", others: [{ id: "b" }] } };
+  const msg = { role: "custom", customType: "subagent-notification", details: { id: "a", executionId: "ea", others: [{ id: "b", executionId: "eb" }] } };
   h.handlers.message_start({ message: msg }, h.ctx);
-  const update = (ids: string[]) => h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentIds: ids }, undefined, undefined, h.ctx);
-  expect((await update(["a", "b"])).content[0].text).toContain("already arrived");
-  expect((await update(["b"])).content[0].text).toContain("already arrived");
-  h.handlers.message_start({ message: msg }, h.ctx); await update(["b"]); expect(h.statuses.at(-1)).toContain("waiting");
+  const update = (executions: { id: string; executionId: string }[]) => h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentExecutions: executions }, undefined, undefined, h.ctx);
+  expect((await update([{ id: "a", executionId: "ea" }, { id: "b", executionId: "eb" }])).content[0].text).toContain("already arrived");
+  expect((await update([{ id: "b", executionId: "eb" }])).content[0].text).toContain("already arrived");
+  h.handlers.message_start({ message: msg }, h.ctx); await update([{ id: "b", executionId: "eb" }]); expect(h.statuses.at(-1)).toContain("waiting");
  });
 });
 
 describe("resumed completion and start boundary regressions", () => {
  it("distinguishes resumed same-ID completions while deduplicating grouped and early delivery", async () => {
   const h = fixture(); await h.command("objective"); h.start();
-  const update = (ids: string[]) => h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentIds: ids }, undefined, undefined, h.ctx);
-  const first = { id: "a", status: "completed", durationMs: 100, totalTokens: 200, resultPreview: "first" };
-  const second = { ...first, durationMs: 150, totalTokens: 400, resultPreview: "second" };
-  const other = { ...first, id: "b" };
+  const update = (executions: { id: string; executionId: string }[]) => h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentExecutions: executions }, undefined, undefined, h.ctx);
+  const first = { id: "a", executionId: "exec-1", status: "completed", durationMs: 100, totalTokens: 200, resultPreview: "first" };
+  const second = { ...first, executionId: "exec-2", durationMs: 150, totalTokens: 400, resultPreview: "second" };
+  const other = { ...first, id: "b", executionId: "exec-b" };
   const msg = (details: any) => ({ role: "custom", customType: "subagent-notification", details });
   h.handlers.message_start({ message: msg({ ...first, others: [other] }) }, h.ctx);
-  expect((await update(["a", "b"])).content[0].text).toContain("already arrived");
-  expect((await update(["b"])).content[0].text).toContain("already arrived");
-  h.handlers.message_start({ message: msg(first) }, h.ctx); await update(["a"]); expect(h.statuses.at(-1)).toContain("waiting");
+  expect((await update([{ id: "a", executionId: "exec-1" }, { id: "b", executionId: "exec-b" }])).content[0].text).toContain("already arrived");
+  expect((await update([{ id: "b", executionId: "exec-b" }])).content[0].text).toContain("already arrived");
+  h.handlers.message_start({ message: msg(first) }, h.ctx); await update([{ id: "a", executionId: "exec-2" }]); expect(h.statuses.at(-1)).toContain("waiting");
   h.handlers.message_start({ message: msg(second) }, h.ctx); h.handlers.agent_settled({ aborted: false }, h.ctx);
   expect(h.sent).toHaveLength(2); h.start();
-  h.handlers.message_start({ message: msg(second) }, h.ctx); await update(["a"]); expect(h.statuses.at(-1)).toContain("waiting");
+  h.handlers.message_start({ message: msg(second) }, h.ctx); await update([{ id: "a", executionId: "exec-2" }]); expect(h.statuses.at(-1)).toContain("waiting");
  });
  it("defers an idle notification turn when a dialog is open and wakes after it closes", async () => {
-  const h = fixture(); await h.command("objective"); h.start(); await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentIds: ["a"] }, undefined, undefined, h.ctx); h.handlers.agent_settled({ aborted: false }, h.ctx);
+  const h = fixture(); await h.command("objective"); h.start(); await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentExecutions: [{ id: "a", executionId: "e1" }] }, undefined, undefined, h.ctx); h.handlers.agent_settled({ aborted: false }, h.ctx);
   h.handlers.ui_prompt_start({}, h.ctx);
-  const result = h.handlers.before_agent_start({ messageType: "custom", message: { customType: "subagent-notification", details: { id: "a", durationMs: 10 } } }, h.ctx);
+  const result = h.handlers.before_agent_start({ messageType: "custom", message: { customType: "subagent-notification", details: { id: "a", executionId: "e1", durationMs: 10 } } }, h.ctx);
   expect(result).toBeUndefined(); h.handlers.message_end({ message: { role: "assistant", content: [], usage: { input: 50 } } }, h.ctx); expect(h.branch.at(-1).data.usage).toBe(0);
   h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(1); expect(h.statuses.at(-1)).toContain("waiting");
   h.handlers.ui_prompt_end({}, h.ctx); expect(h.sent).toHaveLength(2);
  });
  it("prioritizes queued human input over a notification at turn start", async () => {
-  const h = fixture(); await h.command("objective"); h.start(); await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentIds: ["a"] }, undefined, undefined, h.ctx); h.handlers.agent_settled({ aborted: false }, h.ctx);
-  h.setPending(true); expect(h.handlers.before_agent_start({ messageType: "custom", message: { customType: "subagent-notification", details: { id: "a", durationMs: 10 } } }, h.ctx)).toBeUndefined();
+  const h = fixture(); await h.command("objective"); h.start(); await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentExecutions: [{ id: "a", executionId: "e1" }] }, undefined, undefined, h.ctx); h.handlers.agent_settled({ aborted: false }, h.ctx);
+  h.setPending(true); expect(h.handlers.before_agent_start({ messageType: "custom", message: { customType: "subagent-notification", details: { id: "a", executionId: "e1", durationMs: 10 } } }, h.ctx)).toBeUndefined();
   h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(1);
   h.setPending(false); h.handlers.before_agent_start({ messageType: "user" }, h.ctx); h.handlers.message_start({ message: { role: "user" } }, h.ctx); h.handlers.agent_settled({ aborted: false }, h.ctx);
   expect(h.sent).toHaveLength(1); expect(h.statuses.at(-1)).toContain("paused");
@@ -227,12 +227,12 @@ it("detects repeated failed commands interleaved with git status --porcelain", a
 describe("Subagents execution identities", () => {
  it("wakes successive waits for identical results from distinct executions and ignores redelivery", async () => {
   const h = fixture(); await h.command("objective"); h.start();
-  const update = () => h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentIds: ["a"] }, undefined, undefined, h.ctx);
+  const update = (executionId: string) => h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentExecutions: [{ id: "a", executionId }] }, undefined, undefined, h.ctx);
   const deliver = (executionId: string, preview = "same") => h.handlers.message_start({ message: { role: "custom", customType: "subagent-notification", details: { id: "a", executionId, resultPreview: preview } } }, h.ctx);
-  deliver("first"); expect((await update()).content[0].text).toContain("already arrived");
-  deliver("first", "changed metadata"); await update(); expect(h.statuses.at(-1)).toContain("waiting");
+  deliver("first"); expect((await update("first")).content[0].text).toContain("already arrived");
+  deliver("first", "changed metadata"); await update("second"); expect(h.statuses.at(-1)).toContain("waiting");
   deliver("second"); h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(2); h.start();
-  deliver("second"); await update(); expect(h.statuses.at(-1)).toContain("waiting");
+  deliver("second"); await update("third"); expect(h.statuses.at(-1)).toContain("waiting");
   deliver("third"); h.handlers.agent_settled({ aborted: false }, h.ctx); expect(h.sent).toHaveLength(3);
  });
  it("consumes grouped early completions independently through the real Subagents outbox", async () => {
@@ -243,11 +243,11 @@ describe("Subagents execution identities", () => {
   try {
    add("a", "exec-a"); add("b", "exec-b"); outbox.onTurnEnd("stop");
    expect(delivered[0].details).toMatchObject({ id: "a", executionId: "exec-a", others: [{ id: "b", executionId: "exec-b" }] });
-   const update = (ids: string[]) => h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentIds: ids }, undefined, undefined, h.ctx);
-   expect((await update(["a", "b"])).content[0].text).toContain("already arrived");
-   expect((await update(["b"])).content[0].text).toContain("already arrived");
+   const update = (executions: { id: string; executionId: string }[]) => h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentExecutions: executions }, undefined, undefined, h.ctx);
+   expect((await update([{ id: "a", executionId: "exec-a" }, { id: "b", executionId: "exec-b" }])).content[0].text).toContain("already arrived");
+   expect((await update([{ id: "b", executionId: "exec-b" }])).content[0].text).toContain("already arrived");
    h.handlers.message_start({ message: { role: "custom", customType: "subagent-notification", details: delivered[0].details } }, h.ctx);
-   await update(["b"]); expect(h.statuses.at(-1)).toContain("waiting");
+   await update([{ id: "b", executionId: "exec-b" }]); expect(h.statuses.at(-1)).toContain("waiting");
   } finally { outbox.dispose(); }
  });
 });
@@ -279,7 +279,7 @@ describe("exact Subagents waits", () => {
   const h = fixture(); await h.command("objective"); h.start();
   const execute = (params: any) => h.tools.goal_update.execute("", params, undefined, undefined, h.ctx);
   const pairs = [{ id: "a", executionId: "one" }];
-  await expect(execute({ state: "waiting", reason: "x", subagentIds: ["a"], subagentExecutions: pairs })).rejects.toThrow(/one wake target/);
+  await expect(execute({ state: "waiting", reason: "x", subagentExecutions: pairs, herder: { runId: "r", launch: 1 } })).rejects.toThrow(/one wake target/);
   await expect(execute({ state: "completed", reason: "x", subagentExecutions: pairs })).rejects.toThrow(/one wake target/);
  });
 });
@@ -344,10 +344,10 @@ describe("goal_update tool gating", () => {
   await h.commands.goal.handler("finish work", h.ctx);
   expect(h.active()).toEqual(["bash", "goal_update"]);
   h.handlers.before_agent_start({ messageType: "custom", message: h.sent.at(-1) }, h.ctx);
-  await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentIds: ["w1"] }, undefined, undefined, h.ctx);
+  await h.tools.goal_update.execute("", { state: "waiting", reason: "waiting", subagentExecutions: [{ id: "w1", executionId: "e1" }] }, undefined, undefined, h.ctx);
   h.handlers.agent_settled({ aborted: false }, h.ctx);
   h.resetActive();
-  const woken = h.handlers.before_agent_start({ messageType: "custom", message: { customType: "subagent-notification", details: { id: "w1" } } }, h.ctx);
+  const woken = h.handlers.before_agent_start({ messageType: "custom", message: { customType: "subagent-notification", details: { id: "w1", executionId: "e1" } } }, h.ctx);
   expect(woken?.message.content).toContain("finish work");
   expect(h.active()).toEqual(["bash", "goal_update"]);
 

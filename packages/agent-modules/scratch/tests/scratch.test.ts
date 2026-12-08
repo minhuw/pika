@@ -449,7 +449,7 @@ describe("registry.ts & gc.ts — workspace lifecycle, safety classification, an
 		expect(git(sb.projectCwd, ["worktree", "list"])).not.toContain("clean-wt");
 	}, 15_000);
 
-	it("prunes missing project closures from <agentDir>/workspaces-index.json", async () => {
+	it("prunes missing project closures from <agentDir>/scratch-index.json", async () => {
 		const ephemeral = path.join(sb.sandboxRoot, "ephemeral-project");
 		await touchScratch(ephemeral, { name: "temp-ws" }, sb.agentDir);
 		await sb.touch({ name: "keep-ws" });
@@ -795,7 +795,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 		const fakePi = { on: () => () => {}, registerTool: () => ++tools, registerCommand: () => ++cmds } as unknown as ExtensionAPI;
 		scratchExtension(fakePi);
 		scratchExtension(fakePi);
-		expect([tools, cmds]).toEqual([1, 2]);
+		expect([tools, cmds]).toEqual([1, 1]);
 	});
 
 	it("AC-5 is registered in manifest before pika, wired into npm test, and documented", async () => {

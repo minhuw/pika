@@ -14,8 +14,6 @@ The collection loads this extension automatically; use `/reload` after installin
 /scratch unpin <name>                      unpin a scratch directory
 ```
 
-> **Transition compatibility:** Existing `<cwd>/.pi/workspaces/policy.json` files are read automatically and migrated to `<cwd>/.pi/scratch/policy.json` on write; existing `<cwd>/.pi/workspaces/*` directories appear in `/scratch list` and `/scratch gc`; `/workspace` remains available as a hidden deprecated compatibility alias pointing to `/scratch`.
-
 ## Project-closure model and `/tmp`
 
 When a session starts or runs a prompt, the extension ensures `<cwd>/.pi/scratch/` exists with a local `<cwd>/.pi/scratch/.gitignore` containing `*`. Every side scratch directory under `<cwd>/.pi/scratch/<name>` is ignored by Git automatically without creating or modifying `<cwd>/.gitignore`.
@@ -58,7 +56,7 @@ When a tool call targets an unapproved path outside `<cwd>` and `/tmp`:
 
 ### Guard state files
 
-`<cwd>/.pi/scratch/policy.json` (the project allowlist) and `<cwd>/.pi/scratch/.registry.json` (the scratch registry that `/scratch gc` reads), along with legacy `<cwd>/.pi/workspaces/policy.json` and `<cwd>/.pi/workspaces/.registry.json`, are written only by the extension: `/scratch allow`, `/scratch deny`, `/scratch pin`, `/scratch unpin`, `/scratch gc`, the `scratch` tool, automatic scratch registration, and the `Allow for this project` choice.
+`<cwd>/.pi/scratch/policy.json` (the project allowlist) and `<cwd>/.pi/scratch/.registry.json` (the scratch registry that `/scratch gc` reads) are written only by the extension: `/scratch allow`, `/scratch deny`, `/scratch pin`, `/scratch unpin`, `/scratch gc`, the `scratch` tool, automatic scratch registration, and the `Allow for this project` choice.
 
 A `write`, `edit`, `bash`, `process_start`, `agent_browser`, or `agent_desktop` call whose target resolves to any of these files is blocked without a prompt in interactive, non-interactive, and child sessions, so the model cannot approve its own external writes. The target is compared by canonical path, ignoring letter case (macOS resolves `POLICY.JSON` to the same file), so a relative, absolute, `..`, or symlinked spelling is caught. No session or project allowlist entry unblocks these files, including an entry for `<cwd>/.pi/scratch` or for the file itself. The block reason says that the file is managed by the scratch extension and that the user changes it with `/scratch allow <path>` or `/scratch deny <path>`. Other writes under `<cwd>/.pi/scratch/`, such as scratch directories and their contents, stay allowed.
 
@@ -129,7 +127,7 @@ The limits are `SCRATCH_LIMITS` in `registry.ts`: `maxHeldPerSession` 3, `sweepI
 
 ## Safety states and garbage collection
 
-Scratch inspection classifies each `<cwd>/.pi/scratch/<name>` (and legacy `<cwd>/.pi/workspaces/<name>`) directory into one of four states before garbage collection:
+Scratch inspection classifies each `<cwd>/.pi/scratch/<name>` directory into one of four states before garbage collection:
 
 | State | Meaning | GC behavior |
 | --- | --- | --- |
@@ -140,12 +138,12 @@ Scratch inspection classifies each `<cwd>/.pi/scratch/<name>` (and legacy `<cwd>
 
 When removing a scratch directory that is a linked `git worktree`, garbage collection runs `git worktree remove --force` and `git worktree prune` against the main repository so Git's worktree metadata stays clean.
 
-A symbolic link under `<cwd>/.pi/scratch/` or `<cwd>/.pi/workspaces/` is not a scratch directory, whether it points outside the project, elsewhere inside it, or at another scratch directory. `/scratch list` and `/scratch gc` skip it, a registry entry for it is dropped, and garbage collection removes neither the link nor its target. Garbage collection removes only an entry directly under `<cwd>/.pi/scratch/` or `<cwd>/.pi/workspaces/` that is not a symbolic link: a `path` in `.registry.json` cannot redirect it anywhere else, and `/scratch gc` fails with an error when a scratch directory turns into a link while its review prompt is open.
+A symbolic link under `<cwd>/.pi/scratch/` is not a scratch directory, whether it points outside the project, elsewhere inside it, or at another scratch directory. `/scratch list` and `/scratch gc` skip it, a registry entry for it is dropped, and garbage collection removes neither the link nor its target. Garbage collection removes only an entry directly under `<cwd>/.pi/scratch/` that is not a symbolic link: a `path` in `.registry.json` cannot redirect it anywhere else, and `/scratch gc` fails with an error when a scratch directory turns into a link while its review prompt is open.
 
 ## `/scratch` subcommands
 
-- `/scratch` or `/scratch list` — synchronize `<cwd>/.pi/scratch/` (and any legacy `<cwd>/.pi/workspaces/*`) with `.registry.json` and display each scratch directory's safety state (`PINNED`, `ACTIVE`, `SAFE`, `REVIEW`), reasons, byte size, purpose, and path, along with any allowed external paths.
-- `/scratch gc [--dry-run | --yes | --all]` — garbage-collect scratch directories (including legacy `<cwd>/.pi/workspaces/*`):
+- `/scratch` or `/scratch list` — synchronize `<cwd>/.pi/scratch/` with `.registry.json` and display each scratch directory's safety state (`PINNED`, `ACTIVE`, `SAFE`, `REVIEW`), reasons, byte size, purpose, and path, along with any allowed external paths.
+- `/scratch gc [--dry-run | --yes | --all]` — garbage-collect scratch directories:
   - `--dry-run` reports which scratch directories would be removed or kept without deleting anything.
   - `--yes` skips interactive review prompts (removing `SAFE` directories and keeping `REVIEW`, `ACTIVE`, and `PINNED` directories).
   - `--all` runs garbage collection across every project closure listed in `<agentDir>/scratch-index.json` and prunes entries whose project directories no longer exist.
@@ -161,4 +159,4 @@ pnpm --filter @pika/agent-modules run test:scratch
 pnpm run typecheck
 ```
 
-The offline Vitest suite covers path canonicalization, symlink escape detection, bash write target extraction, `.pi/scratch` closure and registry persistence, legacy `.pi/workspaces/` read/migrate/gc compatibility and the deprecated `/workspace` alias, `PINNED` / `ACTIVE` / `SAFE` / `REVIEW` safety classification, pid leases, ownership, the per-session quota, deletions that never register, release removal, sweep gating, telemetry entries, linked `git worktree` cleanup, symlinked `.pi/scratch/<name>` entries that garbage collection must not follow, and real Pi session runs on the faux provider.
+The offline Vitest suite covers path canonicalization, symlink escape detection, bash write target extraction, `.pi/scratch` closure and registry persistence, `PINNED` / `ACTIVE` / `SAFE` / `REVIEW` safety classification, pid leases, ownership, the per-session quota, deletions that never register, release removal, sweep gating, telemetry entries, linked `git worktree` cleanup, symlinked `.pi/scratch/<name>` entries that garbage collection must not follow, and real Pi session runs on the faux provider.

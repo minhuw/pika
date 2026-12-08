@@ -95,16 +95,8 @@ export function scratchDir(cwd: string): string {
 	return path.join(resolveCanonicalPath(cwd), ".pi", "scratch");
 }
 
-export function legacyWorkspacesDir(cwd: string): string {
-	return path.join(resolveCanonicalPath(cwd), ".pi", "workspaces");
-}
-
 export function policyFilePath(cwd: string): string {
 	return path.join(scratchDir(cwd), "policy.json");
-}
-
-export function legacyPolicyFilePath(cwd: string): string {
-	return path.join(legacyWorkspacesDir(cwd), "policy.json");
 }
 
 export function projectGitFilePath(cwd: string): string {
@@ -167,17 +159,15 @@ async function parsePolicyFile(file: string, cwd: string): Promise<ProjectPolicy
 	return { allowedPaths, defaultTtlMs };
 }
 
-/** Reads `<cwd>/.pi/scratch/policy.json`, falling back to legacy `<cwd>/.pi/workspaces/policy.json`. */
+/** Reads `<cwd>/.pi/scratch/policy.json`. */
 export async function readProjectPolicy(cwd: string): Promise<ProjectPolicy> {
-	for (const file of [policyFilePath(cwd), legacyPolicyFilePath(cwd)]) {
-		if (!fs.existsSync(file)) continue;
-		try {
-			return await parsePolicyFile(file, cwd);
-		} catch {
-			return { ...EMPTY_POLICY, allowedPaths: [] };
-		}
+	const file = policyFilePath(cwd);
+	if (!fs.existsSync(file)) return { ...EMPTY_POLICY, allowedPaths: [] };
+	try {
+		return await parsePolicyFile(file, cwd);
+	} catch {
+		return { ...EMPTY_POLICY, allowedPaths: [] };
 	}
-	return { ...EMPTY_POLICY, allowedPaths: [] };
 }
 
 async function updateProjectPolicy(

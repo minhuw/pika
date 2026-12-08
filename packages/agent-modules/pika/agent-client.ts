@@ -1,4 +1,3 @@
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { loadConfig } from "./config.ts";
 import { credentialsRegistry, type PikaCredentials } from "./credentials.ts";
 import { errorText, isRecord, omitUndefined } from "./util.ts";
@@ -22,13 +21,13 @@ export interface AuthErrorOptions { readAction: string; includeAdvice?: boolean 
 /** Strips userinfo from every URL in `text` so fetch errors never echo credentials. */
 export const withoutCredentials = (text: string) => text.replace(/\b([a-z][a-z\d+.-]*:\/\/)[^\s/?#]*@/gi, "$1");
 const credentialsInUrlMessage = (feature: string) =>
-	`pika's server URL contains a user name or password, which pika never sends, so ${feature} is off. Ask the user to remove them from PIKA_URL or the url in pika.json.`;
+	`pika's server URL contains a user name or password, which pika never sends, so ${feature} is off. Remove credentials from the configured server URL.`;
 
 function disabledCause(): string | undefined {
 	try {
-		const config = loadConfig(getAgentDir());
-		if (!config.enabled && !config.unconfigured) return withoutCredentials(config.unreadable ? `pika cannot read ${config.file}` : config.reason);
-	} catch { /* not logged in */ }
+		const config = loadConfig();
+		if (!config.enabled && !config.unconfigured) return withoutCredentials(config.reason);
+	} catch { /* unconfigured */ }
 	return undefined;
 }
 
@@ -47,7 +46,7 @@ export function requireCredentials(cwd: string, feature: string): PikaCredential
 	const check = checkCredentials(cwd);
 	if (check.ok) return check.credentials;
 	if (check.kind === "disabled") throw new Error(`${feature} is off because pika is disabled: ${check.cause}. Tell the user; /pika shows why.`);
-	if (check.kind === "unconfigured") throw new Error(`${feature} needs the pika extension logged in to a pika server, and it is not. Ask the user to run /pika login.`);
+	if (check.kind === "unconfigured") throw new Error(`${feature} needs pika-node connected to a pika server, and it is not configured.`);
 	if (check.kind === "excluded") throw new Error(`pika's exclude list covers this session's working directory (${cwd}), so ${feature} is off in this session.`);
 	throw new Error(credentialsInUrlMessage(feature));
 }
@@ -105,7 +104,7 @@ export function formatTransportError(failure: AgentTransportFailure, feature: st
 export function mapAuthHttpError(failure: AgentHttpFailure, options: AuthErrorOptions): string | undefined {
 	const advice = options.includeAdvice ?? true;
 	if (failure.status === 401) {
-		return `the pika server at ${failure.url} rejected this device's token (HTTP 401).${advice ? " Ask the user to run /pika login to pair this device again." : ""}`;
+		return `the pika server at ${failure.url} rejected this device's token (HTTP 401).${advice ? " Ask the user to reconnect this node to the pika server." : ""}`;
 	}
 	if (failure.status === 403 && failure.code === "read_access_denied") {
 		return advice

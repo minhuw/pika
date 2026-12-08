@@ -29,8 +29,8 @@ const stagedResult = (run: DreamRun, position: number, summary: string): AgentTo
 	details: { position, staged: run.staged.length },
 });
 
-export function dreamTools(run: DreamRun, options: { supportsTiers?: boolean } = {}): ToolDefinition[] {
-	return [recallSearchTool(), recallReadTool(), memoryReadTool({ recordUse: false }), dreamSaveTool(run, options), dreamForgetTool(run), dreamCommitTool(run)];
+export function dreamTools(run: DreamRun): ToolDefinition[] {
+	return [recallSearchTool(), recallReadTool(), memoryReadTool({ recordUse: false }), dreamSaveTool(run), dreamForgetTool(run), dreamCommitTool(run)];
 }
 
 function refusal(run: DreamRun): string | undefined {
@@ -39,7 +39,7 @@ function refusal(run: DreamRun): string | undefined {
 	return undefined;
 }
 
-function dreamSaveTool(run: DreamRun, options: { supportsTiers?: boolean } = {}) {
+function dreamSaveTool(run: DreamRun) {
 	return defineTool({
 		name: "dream_save", label: "Dream Save",
 		description: "Stage a note to create or update in the user's memory; dream_commit writes the staged changes. "
@@ -53,9 +53,6 @@ function dreamSaveTool(run: DreamRun, options: { supportsTiers?: boolean } = {})
 		async execute(_id, params): Promise<AgentToolResult<StageDetails>> {
 			const refused = refusal(run);
 			if (refused) return stageFail(run, refused);
-			if (options.supportsTiers === false && params.tier === "archival") {
-				return stageFail(run, 'This pika server does not support tier "archival". Keep the note pinned or forget it instead.');
-			}
 			if (!params.sources.length || params.sources.length > MAX_SOURCES) return stageFail(run, `dream_save needs 1 to ${MAX_SOURCES} sources.`);
 			const long = bodyTooLong(params.body, "Nothing was staged.");
 			if (long) return stageFail(run, long);

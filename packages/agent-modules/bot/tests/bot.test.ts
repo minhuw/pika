@@ -238,7 +238,6 @@ describe("bot runtime module — read-only permission mode", () => {
 			["herder", { action: "launch", steps: [] }],
 			["herder", { action: "deliver" }],
 			["herder", { action: "merge" }],
-			["herder_deliver", {}],
 			["worker", { action: "spawn", role: "worker", prompt: "do work" }],
 			["board", { action: "add", title: "card" }],
 		];
@@ -320,9 +319,6 @@ describe("bot runtime module — propose-only permission mode", () => {
 		expect(
 			((await h.emit("tool_call", { toolName: "herder", input: { action: "deliver" } })) as { block?: boolean })?.block,
 		).toBe(true);
-		expect(((await h.emit("tool_call", { toolName: "herder_deliver", input: {} })) as { block?: boolean })?.block).toBe(
-			true,
-		);
 		expect(await h.emit("tool_call", { toolName: "herder", input: { action: "launch", steps: [] } })).toBeUndefined();
 
 		// Shell guard blocks git push, git merge, sudo, doas, wrapped/nested variants; allows local commands.

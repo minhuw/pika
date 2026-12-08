@@ -16,7 +16,7 @@ export const WorkerToolParameters = Type.Object({
 		Type.Literal("resume"),
 		Type.Literal("stop"),
 	]),
-	role: Type.Optional(Type.String({ description: 'spawn: worker role name (default "worker", e.g. worker, explorer, recon, analyst, verifier, tester).' })),
+	role: Type.Optional(Type.String({ description: 'spawn: worker role name (default "worker", e.g. worker, explorer, analyst, verifier, tester).' })),
 	prompt: Type.Optional(Type.String({ description: "spawn/resume: task instructions for the worker." })),
 	description: Type.Optional(Type.String({ description: "spawn: short human-readable task description." })),
 	background: Type.Optional(Type.Boolean({ description: "spawn/resume: run in background and return immediately with workerId + executionId (default false)." })),

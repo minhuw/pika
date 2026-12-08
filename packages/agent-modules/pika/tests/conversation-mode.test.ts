@@ -12,7 +12,7 @@ import {
 import { git, ingestSuite } from "./support/runtime.ts";
 
 const USER_INDEX = "# User memory\n## user\n- Name — call me Alex [user11111111]\n";
-const IDX_META = { index: USER_INDEX, indexBytes: Buffer.byteLength(USER_INDEX), indexLines: 3 };
+const IDX_META = { index: USER_INDEX, indexBytes: Buffer.byteLength(USER_INDEX), indexLines: 3, scopeIndexBytes: Buffer.byteLength(USER_INDEX), scopeIndexLines: 3 };
 const kindEntries = (sm: SessionManager) => sm.getEntries().filter((e) => e.type === "custom" && e.customType === SESSION_KIND_TYPE);
 const noRepoFields = (obj: Record<string, unknown>) => expect([obj.project, obj.repository]).toEqual([undefined, undefined]);
 const convHost = (url: string, token: string, memory: boolean, extra: Record<string, unknown> = {}) =>
@@ -60,7 +60,7 @@ describe("pika Conversation mode (RFC-008)", () => {
 				: { body: { scopes: [USER_SCOPE, PROJECT_SCOPE], notes: [userNote, projectNote], index: USER_INDEX } });
 			pika.routes.set("GET memory/search", () => ({ body: { scopes: [USER_SCOPE, PROJECT_SCOPE], notes: [userNote, projectNote], total: 2, mode: "fts" } }));
 			pika.routes.set("POST memory/notes", (req) => { saveBodies.push(req.body as Record<string, unknown>); return { body: { note: userNote, ...IDX_META } }; });
-			pika.routes.set("POST memory/notes/user11111111/forget", (req) => { forgetBodies.push(req.body as Record<string, unknown>); return { body: { note: { ...userNote, revision: 2 }, index: "", indexBytes: 0, indexLines: 0 } }; });
+			pika.routes.set("POST memory/notes/user11111111/forget", (req) => { forgetBodies.push(req.body as Record<string, unknown>); return { body: { note: { ...userNote, revision: 2 }, index: "", indexBytes: 0, indexLines: 0, scopeIndexBytes: 0, scopeIndexLines: 0 } }; });
 
 			const h = await openMemory(true);
 			expect(h.session.getActiveToolNames()).toEqual(expect.arrayContaining(["memory_read", "memory_save", "memory_forget"]));

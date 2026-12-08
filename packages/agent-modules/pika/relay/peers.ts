@@ -1,6 +1,6 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isRecord, omitUndefined } from "../util.ts";
-import { cut, displayName, headerField, type OnlineSession, type PeerFrame, type PeerMember, type RelayRoom } from "./protocol.ts";
+import { cut, displayName, headerField, type OnlineSession, type RelayRoom } from "./protocol.ts";
 import { visibleEntries } from "./roles.ts";
 
 export const PEERS_TYPE = "relay-peers";
@@ -49,30 +49,11 @@ export function peerLabel(sessionId: string, info?: PeerSummary): string {
 	return `pi session ${headerField(sessionId)}${name ? ` ("${name}")` : ""}`;
 }
 
-export const roomsHaveCwd = (rooms: ReadonlyMap<string, RelayRoom>): boolean =>
-	[...rooms.values()].some((r) => Array.isArray(r.members) && r.members.some((m) => typeof m.cwd === "string" && m.cwd.trim().length > 0));
-
 export const sameCwdPeersFromRooms = (rooms: ReadonlyMap<string, RelayRoom>, self: PeerIdentity): Map<string, ActivePeer> =>
 	collectSameCwdPeers([...rooms.values()].flatMap((r) => (Array.isArray(r.members) ? r.members : [])).filter((m) => m.online && m.state !== "offline"), self);
 
 export const sameCwdPeersFromSessions = (sessions: readonly OnlineSession[], self: PeerIdentity): Map<string, ActivePeer> =>
 	collectSameCwdPeers(sessions.map((s) => ({ ...s, sessionId: s.id })), self);
-
-export const sameCwdPeersFromFrame = (items: readonly PeerMember[], self: PeerIdentity): Map<string, ActivePeer> =>
-	collectSameCwdPeers(items, self);
-
-export function applyPeerFrame(current: ReadonlyMap<string, ActivePeer> | undefined, frame: PeerFrame, self: PeerIdentity): Map<string, ActivePeer> {
-	const next = new Map(current ?? []);
-	const { peer } = frame;
-	if (!peer || typeof peer.sessionId !== "string" || !peer.sessionId || peer.sessionId === self.sessionId) return next;
-	if (frame.action === "left") {
-		if (!peer.device || !peer.cwd || sameLocation(peer.device, peer.cwd, self)) next.delete(peer.sessionId);
-		return next;
-	}
-	const myCwd = normalizePeerCwd(self.cwd);
-	if (self.device && myCwd && sameLocation(peer.device, peer.cwd, self)) next.set(peer.sessionId, makeActivePeer(peer.sessionId, self, myCwd, peer));
-	return next;
-}
 
 export function toldPeers(branch: readonly SessionEntry[], self: { device: string; cwd: string }): Map<string, PeerSummary> {
 	const targetCwd = normalizePeerCwd(self.cwd);

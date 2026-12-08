@@ -28,7 +28,7 @@ describe("a fresh top-level session", () => {
 	it("keeps the same section bytes after memory_save changes the server's index, a reload, and a reopen", async () => {
 		const h = await env.start(); const first = await h.run("one"); const section = memorySection(first);
 		expect(section).toBe(sectionText(INDEX));
-		env.pika.routes.set("POST memory/notes", () => { index = CHANGED; return { body: { note: note(), index: CHANGED, indexBytes: Buffer.byteLength(CHANGED), indexLines: 7 } }; });
+		env.pika.routes.set("POST memory/notes", () => { index = CHANGED; return { body: { note: note(), index: CHANGED, indexBytes: Buffer.byteLength(CHANGED), indexLines: 7, scopeIndexBytes: Buffer.byteLength(CHANGED), scopeIndexLines: 7 } }; });
 		const saved = await callTool(h, "memory_save", { expectedRevision: 0, scope: "project", category: "project", title: "New", hook: "a later note", body: "" });
 		expect(saved.isError).toBe(false); expectHas(saved.text, ["stays unchanged until a new session", CHANGED]);
 		expect(await h.run("after save")).toBe(first);
@@ -80,7 +80,7 @@ describe("a fresh top-level session", () => {
 
 describe("no section", () => {
 	it.each([
-		["logged out", () => { setCredentials(undefined); }, /logged in/, false],
+		["unconfigured", () => { setCredentials(undefined); }, /not configured/, false],
 		["excluded", () => { setCredentials(env.pika.url, { excluded: true }); }, /exclude list/, false],
 		["read access off", () => { env.pika.readAccess = false; }, /HTTP 403/, false],
 		["a server error", () => { env.pika.routes.set("GET memory", { status: 500, body: { error: "internal" } }); }, /HTTP 500/, false],

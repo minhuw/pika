@@ -41,9 +41,9 @@ function credentialsProblem(cwd: string): string | undefined {
 	const c = checkCredentials(cwd);
 	if (c.ok) return undefined;
 	return c.kind === "disabled" ? `pika is disabled: ${c.cause}`
-		: c.kind === "unconfigured" ? "pika is not logged in to a server; run /pika login"
+		: c.kind === "unconfigured" ? "pika is not connected to a server"
 		: c.kind === "excluded" ? `pika's exclude list covers ${cwd}`
-		: "pika's server URL contains a user name or password; remove them from PIKA_URL or the url in pika.json";
+		: "pika's server URL contains a user name or password; remove them from the configured server URL";
 }
 
 type Model = NonNullable<ExtensionContext["model"]>;
@@ -84,7 +84,7 @@ export default function dreamExtension(pi: ExtensionAPI): void {
 	function arm(ctx: ExtensionContext): void {
 		cancelIdle();
 		if (isConversation()) return;
-		const settings = loadMemorySettings(getAgentDir());
+		const settings = loadMemorySettings();
 		if (!settings.autoDream) return;
 		waiting = true;
 		settledCtx = ctx;
@@ -101,7 +101,7 @@ export default function dreamExtension(pi: ExtensionAPI): void {
 		waiting = false;
 		try {
 			if (isConversation() || !ctx.isIdle() || ctx.hasPendingMessages() || uiDepth > 0) return;
-			if (!isTopLevel(ctx) || !loadMemorySettings(getAgentDir()).autoDream || !ctx.sessionManager.getSessionFile() || credentialsProblem(cwdOf(ctx))) return;
+			if (!isTopLevel(ctx) || !loadMemorySettings().autoDream || !ctx.sessionManager.getSessionFile() || credentialsProblem(cwdOf(ctx))) return;
 		} catch { return; }
 		void begin(ctx, "auto").catch(() => {});
 	}
@@ -129,7 +129,7 @@ export default function dreamExtension(pi: ExtensionAPI): void {
 		if (problem) return { text: problem };
 		const { url, token } = credentialsRegistry().current!;
 		const server: LeaseServer = { url, token };
-		const { model } = pickModel(ctx, loadMemorySettings(getAgentDir()));
+		const { model } = pickModel(ctx, loadMemorySettings());
 		if (!model) return { text: "this session has no model to dream with; select one, or set memory.dreamModel" };
 		const starting: Starting = { owner: self };
 		state.starting = starting;
@@ -155,7 +155,6 @@ export default function dreamExtension(pi: ExtensionAPI): void {
 			const view = await send<MemoryView>(server, "GET", `memory?${new URLSearchParams({ ...repository })}`, { timeoutMs: INDEX_TIMEOUT_MS }).catch(() => undefined);
 			const index = typeof view?.index === "string" ? view.index : null;
 			const notes = Array.isArray(view?.notes) ? view.notes : [];
-			const supportsTiers = view?.tiers === true;
 			if ((why = cancelled())) return release(why);
 			const ui = ctx.hasUI ? { setStatus: (t: string | undefined) => ctx.ui.setStatus(STATUS_KEY, t), notify: (t: string, k: "info" | "warning" | "error") => ctx.ui.notify(t, k) } : undefined;
 			const run = new DreamRun(omitUndefined({
@@ -163,8 +162,8 @@ export default function dreamExtension(pi: ExtensionAPI): void {
 				agentDir: getAgentDir(), model, thinkingLevel: ctx.thinkingLevel ?? pi.getThinkingLevel() ?? undefined,
 				modelRuntime: modelRuntimeOf(ctx.modelRegistry), ui,
 				spawn: (options: SpawnOptions) => dreamRuntime.spawn(options),
-				tools: (current: DreamRun) => dreamTools(current, { supportsTiers }),
-				kickoff: (current: DreamRun) => kickoffText(current, index, notes, { supportsTiers }),
+				tools: (current: DreamRun) => dreamTools(current),
+				kickoff: (current: DreamRun) => kickoffText(current, index, notes),
 				onEnd: (ended: DreamRun) => {
 					const now = shared();
 					if (now.running === ended) now.running = undefined;
@@ -182,7 +181,7 @@ export default function dreamExtension(pi: ExtensionAPI): void {
 	}
 
 	function statusText(ctx: ExtensionContext): string {
-		const settings = loadMemorySettings(getAgentDir());
+		const settings = loadMemorySettings();
 		const { model, note } = pickModel(ctx, settings);
 		const problem = isConversation() ? CONVERSATION_NO_DREAM : credentialsProblem(cwdOf(ctx));
 		return [

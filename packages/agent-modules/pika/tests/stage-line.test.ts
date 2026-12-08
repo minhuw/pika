@@ -9,7 +9,7 @@ import { MAX_STAGED_LINE_BYTES, measureNextLine, STAGE_LINE_THRESHOLD_BYTES, typ
 type BatchBody = { streams?: { key: string; offset: number; lines: string[]; stagedLines?: { stagedKey: string; rawBytes: number; sha256: string }[] }[] };
 const parseBatch = (body: Buffer) => JSON.parse(gunzipSync(body).toString("utf8")) as BatchBody;
 const ackStreams = (p: BatchBody) => ({
-	status: 200, text: JSON.stringify({ missingBlobs: [], streams: Object.fromEntries((p.streams ?? []).map((s) => [s.key, {
+	status: 200, text: JSON.stringify({ streams: Object.fromEntries((p.streams ?? []).map((s) => [s.key, {
 		length: s.offset + (s.lines ?? []).reduce((n, l) => n + Buffer.byteLength(l, "utf8") + 1, 0) + (s.stagedLines ?? []).reduce((n, l) => n + l.rawBytes + 1, 0),
 	}])) }),
 });
@@ -25,7 +25,6 @@ describe("Uploader RFC-007 stage-line streaming path", () => {
 		const transport: UploaderTransport = {
 			stageLine: async () => ({ status: 200, text: "{}" }),
 			postBatch: async (_u, _t, body) => ackStreams(parseBatch(body)),
-			fetchHealth: async () => ({ status: 200, ok: true, json: async () => ({ features: [] }) }),
 			...opts.transport,
 		};
 		const uploader = new Uploader({ url: "https://pika.example", token: "test-token", dir: join(dir, `spool-${name}`), ...opts, transport });
@@ -69,7 +68,7 @@ describe("Uploader RFC-007 stage-line streaming path", () => {
 		const hugeLine = "z".repeat(4096); let stageAttempts = 0;
 		const huge = await drainStream("huge.jsonl", `${hugeLine}\n`, "sess:huge", {
 			stageLineThresholdBytes: 512, maxStagedLineBytes: 2048,
-			transport: { stageLine: async () => { stageAttempts++; return { status: 200, text: "{}" }; }, postBatch: async () => ({ status: 200, text: JSON.stringify({ streams: {}, missingBlobs: [] }) }) },
+			transport: { stageLine: async () => { stageAttempts++; return { status: 200, text: "{}" }; }, postBatch: async () => ({ status: 200, text: JSON.stringify({ streams: {} }) }) },
 		});
 		expect([(await measureNextLine(huge.file, 0, Buffer.byteLength(hugeLine) + 1, 2048)).kind, stageAttempts, huge.uploader.status().stoppedStreams])
 			.toEqual(["too_large", 0, [expect.objectContaining({ key: "sess:huge", reason: expect.stringContaining("exceeds") })]]);

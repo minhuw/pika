@@ -135,18 +135,11 @@ it("keeps a run's first page within the budget, cutting long step labels and cou
 	expect(result.text).toContain("\n## Journal\n[#0 · 2026-10-21 10:00 UTC] plan updated\n");
 });
 
-it("tells an unknown run from a server without Herder runs and names step runs in recall_read", async () => {
-	env.pika.routes.set("herder/runs", { body: { items: [], nextCursor: null } });
+it("reports unknown Herder runs directly and names step runs in recall_read", async () => {
 	expect(await env.call("recall_herder", { runId: "nope" })).toMatchObject({ isError: true, text: "no recorded Herder run has id nope; list runs with recall_herder()." });
-	expect(env.pika.requestsTo("herder/runs")).toHaveLength(1);
-	env.pika.routes.delete("herder/runs");
-	const old = "the pika server's agent read API has no Herder runs (HTTP 404): it needs a newer pika. Ask the user to upgrade the server.";
-	expect(await env.call("recall_herder", { runId: "nope" })).toMatchObject({ isError: true, text: old });
-	expect(await env.call("recall_herder", {})).toMatchObject({ isError: true, text: old });
-	env.pika.features = ["relay"];
-	expect(await env.call("recall_herder", {})).toMatchObject({ isError: true, text: `the pika server at ${env.pika.url} has no agent read API (HTTP 404): it needs a newer pika. Ask the user to upgrade the server.` });
+	expect(env.pika.requestsTo("herder/runs")).toHaveLength(0);
+	expect(await env.call("recall_herder", {})).toMatchObject({ isError: true, text: "the pika server has no Herder runs route (HTTP 404)." });
 
-	env.pika.features = ["relay", "agent"];
 	env.pika.routes.set("sessions/step-s2", { body: { id: "step-s2", title: "Implement T1", herderRunId: RUN, parentSessionId: "orch-1", children: [] } });
 	env.pika.routes.set("sessions/step-s2/trace", { body: { turns: [], records: [], children: [] } });
 	env.pika.routes.set("sessions/step-s2/turns", { body: { items: [], nextCursor: null } });

@@ -36,14 +36,6 @@ describe("staging and committing", () => {
 		expect(env.commits()[0]!.body).toMatchObject({ changes: expected });
 		await env.finish(child);
 	});
-	it("rejects dream_save tier: archival before staging and omits archival kickoff guidance on a v25 server without tiers: true", async () => {
-		const child = await dream(env, { memory: { body: { scopes: [], notes: [], index: "" } } });
-		expect(child.prompts[0]).not.toContain("archival");
-		const msg = 'This pika server does not support tier "archival". Keep the note pinned or forget it instead.';
-		expect(await expectErr(child.save({ tier: "archival" }), msg)).toMatchObject({ details: { staged: 0, error: msg } });
-		expect(currentDream()!.staged).toEqual([]);
-		expect([(await child.save()).isError, currentDream()!.staged.length]).toEqual([false, 1]);
-	});
 	it("a revision conflict returns the conflicting note to the model and discards the staged changes", async () => {
 		const stored = note({ id: "cccccccccccc", revision: 5, title: "Stored title", body: "Stored body" });
 		env.serve({ commit: { status: 409, body: { error: "revision_conflict", note: stored, change: 1 } } });

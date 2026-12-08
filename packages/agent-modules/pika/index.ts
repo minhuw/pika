@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, VERSION } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext, getAgentDir, VERSION } from "@earendil-works/pi-coding-agent";
 import {
 	type ChildSessionHook, getHostConfig, getOrCreateChildSessionHooks, getOrCreateProcessSingleton, RUNTIME_REGISTRY_KEYS, type RuntimeSessionKind,
 } from "../runtime-registry.ts";
@@ -22,25 +22,22 @@ export const SESSION_KIND_TYPE = "pi-extensions.session-kind";
 export type { ChildSessionHook };
 
 const SHUTDOWN_FLUSH_MS = 2_000;
-const USAGE = "Usage: /pika [status|login [url]|logout|project]";
-const SUBCOMMANDS = ["status", "login", "logout", "project"];
+const USAGE = "Usage: /pika [status|project]";
+const SUBCOMMANDS = ["status", "project"];
 const SHARED = Symbol.for("pi-extensions.pika");
 
 interface Shared {
-	members: Map<object, () => void>;
-	detached: Map<object, () => void>;
+	members: Set<object>;
 	hook?: ChildSessionHook;
 	captures: Map<string, SessionCapture>;
 	excluded: Set<string>;
-	open: Set<object>;
 }
 
 const shared = (): Shared =>
 	getOrCreateProcessSingleton<Shared>(SHARED, () => ({
-		members: new Map(), detached: new Map(), captures: new Map(), excluded: new Set(), open: new Set(),
+		members: new Set(), captures: new Map(), excluded: new Set(),
 	}));
 const hooks = (): Set<ChildSessionHook> => getOrCreateChildSessionHooks();
-const modelInfo = (ctx: ExtensionContext) => (ctx.model ? { provider: ctx.model.provider, api: ctx.model.api, model: ctx.model.id } : {});
 
 export function sessionKindOf(ctx?: ExtensionContext): RuntimeSessionKind {
 	const configured = getHostConfig()?.sessionKind;
@@ -84,7 +81,7 @@ export default function pikaExtension(pi: ExtensionAPI): void {
 
 export interface Capture { refresh(ctx: ExtensionContext): Promise<void> }
 
-/** Uploads every session entry and model request; the only part child sessions get through the hook. */
+/** Uploads every session entry with inline timing + context snapshots; the only part child sessions get through the hook. */
 export function captureExtension(pi: ExtensionAPI): Capture {
 	const self = {};
 	let config: ConfigResult | undefined;
@@ -92,8 +89,6 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 	let sessionId: string | undefined;
 	let skipped: string | undefined;
 	let excludedKeys: string[] = [];
-	let attachedCtx: ExtensionContext | undefined;
-	let ended = false;
 
 	const guard = (fn: () => void) => { try { fn(); } catch (error) { currentUploader()?.noteError(`capture: ${errorText(error)}`); } };
 	const owned = (ctx: ExtensionContext): SessionCapture | undefined => {
@@ -113,7 +108,7 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 		const uploader = acquireUploader(uploaderOptions());
 		if (!joined) {
 			joined = true;
-			state.members.set(self, detach);
+			state.members.add(self);
 			hooks().add((state.hook ??= { name: "pika", extensionFactory: (child) => { captureExtension(child); } }));
 		}
 		return uploader;
@@ -130,26 +125,6 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 		if (!uploader) return;
 		await uploader.drain(SHUTDOWN_FLUSH_MS);
 		if (shared().members.size === 0) await releaseUploader(uploader);
-	}
-
-	function detach(): void {
-		joined = false;
-		sessionId = skipped = undefined;
-		const ctx = attachedCtx;
-		if (ctx) shared().detached.set(self, () => guard(() => attach(ctx)));
-	}
-
-	async function stopProcess(): Promise<void> {
-		const state = shared();
-		for (const stop of state.members.values()) stop();
-		state.members.clear();
-		const openings = [...state.captures.values()].map((c) => c.opened).filter((p): p is Promise<void> => Boolean(p));
-		for (const c of state.captures.values()) c.settle();
-		state.captures.clear();
-		if (state.hook) hooks().delete(state.hook);
-		if (openings.length) await Promise.allSettled(openings);
-		const uploader = currentUploader();
-		if (uploader) await releaseUploader(uploader);
 	}
 
 	function exclusion(ctx: ExtensionContext): string | undefined {
@@ -184,7 +159,7 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 		const existing = captures.get(id);
 		if (existing) { existing.owner = self; return; }
 		const key = `session:${id}`;
-		const capture = new SessionCapture(id, key, currentUploader, self, (snapshot) => pi.appendEntry("pi-extensions.context-snapshot", snapshot));
+		const capture = new SessionCapture(id, key, self, (snapshot) => pi.appendEntry("pi-extensions.context-snapshot", snapshot));
 		capture.seedSnapshotHash(latestSnapshotHash(ctx));
 		captures.set(id, capture);
 		const isConv = sessionKindOf(ctx) === "conversation";
@@ -213,11 +188,9 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 	}
 
 	function attach(ctx: ExtensionContext): void {
-		config = loadConfig(getAgentDir());
+		config = loadConfig();
 		publishCredentials(config);
 		if (!config.enabled) return;
-		attachedCtx = ctx;
-		shared().detached.delete(self);
 		sessionId = ctx.sessionManager.getSessionId();
 		skipped = exclusion(ctx);
 		if (skipped) {
@@ -231,18 +204,15 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 	}
 
 	pi.on("session_start", (_event, ctx) => {
-		ended = false;
-		shared().open.add(self);
 		guard(() => { stampSessionKind(ctx); attach(ctx); });
 	});
-	pi.on("context_with_system", (event, ctx) => { withOwned(ctx, (c) => c.onContext(event.messages, modelInfo(ctx))); return undefined; });
-	pi.on("before_provider_request", (event, ctx) => { withOwned(ctx, (c) => c.onPayload(event.payload, modelInfo(ctx))); return undefined; });
+	pi.on("context_with_system", (event, ctx) => { withOwned(ctx, (c) => c.onContext(event.messages)); return undefined; });
+	pi.on("before_provider_request", (_event, ctx) => { withOwned(ctx, (c) => c.onPayload()); return undefined; });
 	pi.on("after_provider_response", (_event, ctx) => withOwned(ctx, (c) => c.onResponse()));
 	// Hot path per streamed token: skip `guard` closure.
 	pi.on("message_update", (event, ctx) => {
 		try { owned(ctx)?.onUpdate(event.message, event.assistantMessageEvent.type); } catch (e) { currentUploader()?.noteError(`capture: ${errorText(e)}`); }
 	});
-	pi.on("message_start", (event, ctx) => withOwned(ctx, (c) => { if (isAssistant(event.message)) c.onAssistantStart(event.message); }));
 	pi.on("message_end", (event, ctx) => withOwned(ctx, (c) => { if (isAssistant(event.message)) c.onAssistant(event.message); currentUploader()?.poke(); }));
 
 	const poke = (_event: unknown, ctx: ExtensionContext) => withOwned(ctx, () => currentUploader()?.poke());
@@ -258,15 +228,11 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 	pi.on("session_info_changed", poke);
 
 	pi.on("session_shutdown", async (_event, ctx) => {
-		ended = true;
-		shared().open.delete(self);
 		const opening = owned(ctx)?.opened;
 		if (opening) await opening;
 		guard(() => {
 			for (const key of excludedKeys) shared().excluded.delete(key);
 			excludedKeys = [];
-			shared().detached.delete(self);
-			attachedCtx = undefined;
 			const capture = owned(ctx);
 			if (!capture) return;
 			shared().captures.delete(capture.sessionId);
@@ -283,35 +249,13 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 		currentUploader()?.herderRun(payload);
 	}));
 
-	async function loginCommand(ctx: ExtensionCommandContext): Promise<void> {
-		if (ended) return;
-		config = loadConfig(getAgentDir());
-		publishCredentials(config);
-		if (config.enabled) {
-			if (currentUploader()) acquireUploader(uploaderOptions(), true);
-			if (!joined && !ended) attach(ctx);
-			ctx.ui.notify(`pika credentials are provided by pika-node host config (${config.config.url}).`, "info");
-			return;
-		}
-		ctx.ui.notify('pika login is managed by pika-node (run `pika-node join <PIKA_URL>` or configure Symbol.for("pi-pika.host-config")).', "info");
-	}
-
-	async function logoutCommand(ctx: ExtensionCommandContext): Promise<void> {
-		await stopProcess();
-		config = { enabled: false, reason: "logged out in this process", file: loadConfig(getAgentDir()).file };
-		guard(() => publishCredentials(config!));
-		ctx.ui.notify("Stopped pika uploads in this process. To revoke node credentials permanently, remove the node in Workspace or pika-node.", "info");
-	}
-
 	pi.registerCommand("pika", {
-		description: "Show pika upload status, or manage pika node session state",
+		description: "Show pika upload status or configure repository project identity",
 		getArgumentCompletions: (prefix) => completeSubcommand(SUBCOMMANDS, prefix),
 		handler: async (args, ctx) => {
 			pi.appendEntry("pi-extensions.command", { command: "pika", kind: "extension", extension: "pika" });
 			const [command = "status", ...rest] = args.trim().split(/\s+/).filter(Boolean);
-			if (command === "status" && !rest.length) ctx.ui.notify(statusText(config ?? loadConfig(getAgentDir()), joined, sessionId, skipped), "info");
-			else if (command === "login" && rest.length <= 1) await loginCommand(ctx);
-			else if (command === "logout" && !rest.length) await logoutCommand(ctx);
+			if (command === "status" && !rest.length) ctx.ui.notify(statusText(config ?? loadConfig(), joined, sessionId, skipped), "info");
 			else if (command === "project" && !rest.length) await projectCommand(ctx, refresh);
 			else ctx.ui.notify(USAGE, "error");
 		},
@@ -323,7 +267,7 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 const bytes = (v: number): string => (v < 1024 ? `${v} B` : v < 1024 * 1024 ? `${(v / 1024).toFixed(1)} KiB` : `${(v / 1024 / 1024).toFixed(1)} MiB`);
 
 export function statusText(config: ConfigResult, joined: boolean, sessionId: string | undefined, skipped: string | undefined): string {
-	if (!config.enabled) return `pika is disabled: ${config.reason}.${config.unconfigured ? " Run /pika login to set it up." : ""}`;
+	if (!config.enabled) return `pika is disabled: ${config.reason}.`;
 	const status = currentUploader()?.status();
 	const lines = [
 		`pika is enabled${joined ? "" : " (not started in this session)"}.`,

@@ -106,5 +106,5 @@ it("stops when the server refuses the upgrade for the token", async () => {
 	await waitFor(() => s.relay.sessionRequests.length === 1, 5_000, "token check");
 	const attempts = s.relay.upgrades.length;
 	await sleep(600);
-	expect([s.relay.upgrades.length, s.relay.sessionRequests.length, await statusLine(h)]).toEqual([attempts, 1, "Relay is offline: the server rejected this device's token (HTTP 401); run /pika login again; /relay on retries."]);
+	expect([s.relay.upgrades.length, s.relay.sessionRequests.length, await statusLine(h)]).toEqual([attempts, 1, "Relay is offline: the server rejected this device's token (HTTP 401); /relay on retries."]);
 });

@@ -13,7 +13,7 @@ const BEFORE = 4;
 const AFTER = 8;
 const TURN_PAGE = 100;
 const TURN_PAGES = 50;
-const NO_RUNS = "the pika server's agent read API has no Herder runs (HTTP 404): it needs a newer pika. Ask the user to upgrade the server.";
+const NO_RUNS = "the pika server has no Herder runs route (HTTP 404).";
 
 export interface SearchDetails { query: string; project?: string; sort: "relevance" | "newest"; limit: number; sessionIds: string[] }
 export interface ReadDetails { sessionId: string; seq?: number; turns?: number[]; next?: { fromTurn?: number; seq?: number } }
@@ -145,11 +145,7 @@ function recallHerderTool() {
 			const runId = params.runId?.trim();
 			if (runId) {
 				const missing = `no recorded Herder run has id ${runId}; list runs with recall_herder().`;
-				let detail: RunDetail;
-				try { detail = await get<RunDetail>(cwd, `herder/runs/${encodeURIComponent(runId)}`, { signal, missing }); } catch (error) {
-					if (error instanceof Error && error.message === missing) await get(cwd, "herder/runs?limit=1", { signal, missing: NO_RUNS });
-					throw error;
-				}
+				const detail = await get<RunDetail>(cwd, `herder/runs/${encodeURIComponent(runId)}`, { signal, missing });
 				const { text, shown, next } = formatRun({ detail, fromEvent: Math.max(0, Math.trunc(params.fromEvent ?? 0)) });
 				return { content: [{ type: "text", text }], details: omitUndefined<RunDetails>({ runId, events: shown, next: next !== undefined ? { fromEvent: next } : undefined }) };
 			}

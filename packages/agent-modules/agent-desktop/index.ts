@@ -32,7 +32,7 @@ const MAX_RESULT_BYTES = 50 * 1024;
 export const MAX_RESULT_LINES = 2000;
 
 export const INSTALL_HINT =
-	"agent-desktop binary is unavailable. Run npm ci in pi-extensions or set AGENT_DESKTOP_BIN.";
+	"agent-desktop binary is unavailable. Run pnpm install in the workspace or set AGENT_DESKTOP_BIN.";
 
 export const PHYSICAL_SUBCOMMANDS: ReadonlySet<string> = new Set([
 	"double-click", "triple-click", "hover", "drag",

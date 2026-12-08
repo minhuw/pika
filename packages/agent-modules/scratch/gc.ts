@@ -3,11 +3,10 @@ import * as fs from "node:fs";
 import { rm } from "node:fs/promises";
 import * as path from "node:path";
 import { promisify } from "node:util";
-import { legacyWorkspacesDir, resolveCanonicalPath, scratchDir } from "./policy.ts";
+import { resolveCanonicalPath, scratchDir } from "./policy.ts";
 import {
-	hasAnyScratchRoot,
+	hasScratchRoot,
 	inspectScratchSafety,
-	pruneLegacyRegistryPaths,
 	pruneProjectsIndex,
 	readRegistry,
 	readRegistryState,
@@ -43,11 +42,10 @@ export interface GcResult {
 	dryRun: boolean;
 }
 
-/** Removes only direct, non-symlink entries under `<cwd>/.pi/scratch/` or legacy `<cwd>/.pi/workspaces/`. */
+/** Removes only direct, non-symlink entries under `<cwd>/.pi/scratch/`. */
 function isRemovableScratchPath(projectCwd: string, entryPath: string): boolean {
-	const parent = path.dirname(entryPath);
 	return (
-		(parent === resolveCanonicalPath(scratchDir(projectCwd)) || parent === resolveCanonicalPath(legacyWorkspacesDir(projectCwd))) &&
+		path.dirname(entryPath) === resolveCanonicalPath(scratchDir(projectCwd)) &&
 		resolveCanonicalPath(entryPath) === entryPath
 	);
 }
@@ -64,14 +62,13 @@ async function removePathsFromRegistry(projectCwd: string, removedPaths: Readonl
 	await withRegistryLock(projectCwd, async () => {
 		const remaining = (await readRegistry(projectCwd)).filter((item) => !removedPaths.has(item.path));
 		await writeRegistry(projectCwd, remaining, agentDir);
-		await pruneLegacyRegistryPaths(projectCwd, removedPaths);
 	});
 }
 
 export async function removeScratchDirectory(projectCwd: string, report: ScratchSafetyReport): Promise<void> {
 	if (!isRemovableScratchPath(projectCwd, report.entry.path)) {
 		throw new Error(
-			`Refusing to remove "${report.entry.path}": it is not a scratch directory in ${scratchDir(projectCwd)} or ${legacyWorkspacesDir(projectCwd)}.`,
+			`Refusing to remove "${report.entry.path}": it is not a scratch directory in ${scratchDir(projectCwd)}.`,
 		);
 	}
 	if (report.isWorktree && report.worktreeMainRepo) {
@@ -98,7 +95,7 @@ export async function runScratchGc(options: GcOptions): Promise<GcResult> {
 	}
 
 	for (const projectCwd of projectCwds) {
-		if (!hasAnyScratchRoot(projectCwd)) continue;
+		if (!hasScratchRoot(projectCwd)) continue;
 		const entries = await syncScratchDirs(projectCwd, options.now !== undefined ? new Date(options.now) : undefined, options.agentDir);
 		const removedPaths = new Set<string>();
 

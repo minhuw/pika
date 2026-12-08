@@ -9,7 +9,6 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
 	ensureScratchClosure,
 	isSubpath,
-	legacyWorkspacesDir,
 	readProjectPolicy,
 	resolveCanonicalPath,
 	scratchDir,
@@ -37,7 +36,6 @@ export interface ScratchEntry {
 	releasedAt?: string;
 	pinned: boolean;
 	ttlMs: number;
-	legacy?: boolean;
 }
 
 export type ScratchSafetyStatus = "PINNED" | "ACTIVE" | "SAFE" | "REVIEW";
@@ -125,11 +123,9 @@ export class ScratchQuotaError extends Error {
 }
 
 export const registryFilePath = (cwd: string): string => path.join(scratchDir(cwd), ".registry.json");
-export const legacyRegistryFilePath = (cwd: string): string => path.join(legacyWorkspacesDir(cwd), ".registry.json");
 export const registryLockFilePath = (cwd: string): string => path.join(scratchDir(cwd), ".registry.lock");
-export const hasAnyScratchRoot = (cwd: string): boolean => fs.existsSync(scratchDir(cwd)) || fs.existsSync(legacyWorkspacesDir(cwd));
+export const hasScratchRoot = (cwd: string): boolean => fs.existsSync(scratchDir(cwd));
 export const projectsIndexFilePath = (agentDir?: string): string => path.join(agentDir ?? getAgentDir(), "scratch-index.json");
-export const legacyProjectsIndexFilePath = (agentDir?: string): string => path.join(agentDir ?? getAgentDir(), "workspaces-index.json");
 
 const DEFAULT_LOCK_STALE_MS = 30_000;
 const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
@@ -168,10 +164,6 @@ async function safeReaddir(dirPath: string): Promise<fs.Dirent[]> {
 function parseRegistryLockContent(raw: string): RegistryLockPayload | null {
 	const trimmed = raw.trim();
 	if (!trimmed) return null;
-	if (/^\d+$/.test(trimmed)) {
-		const pid = Number.parseInt(trimmed, 10);
-		return Number.isInteger(pid) && pid > 0 ? { pid } : null;
-	}
 	try {
 		const parsed = JSON.parse(trimmed) as { pid?: unknown; token?: unknown; ts?: unknown };
 		if (!parsed || typeof parsed !== "object" || typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) {
@@ -372,21 +364,16 @@ export function validateScratchName(name: string): string {
 	return trimmed;
 }
 
-async function readIndexFile(indexFile: string): Promise<string[]> {
+export async function readProjectsIndex(agentDir?: string): Promise<string[]> {
+	const indexFile = projectsIndexFilePath(agentDir);
+	if (!fs.existsSync(indexFile)) return [];
 	try {
-		const raw = JSON.parse(await readFile(indexFile, "utf8")) as { projects?: unknown } | unknown[] | null;
-		const list = Array.isArray(raw) ? raw : Array.isArray(raw?.projects) ? raw.projects : [];
+		const raw = JSON.parse(await readFile(indexFile, "utf8")) as { projects?: unknown } | null;
+		const list = raw && typeof raw === "object" && !Array.isArray(raw) && Array.isArray(raw.projects) ? raw.projects : [];
 		return [...new Set(list.filter((item): item is string => typeof item === "string" && item.trim().length > 0))];
 	} catch {
 		return [];
 	}
-}
-
-export async function readProjectsIndex(agentDir?: string): Promise<string[]> {
-	for (const file of [projectsIndexFilePath(agentDir), legacyProjectsIndexFilePath(agentDir)]) {
-		if (fs.existsSync(file)) return readIndexFile(file);
-	}
-	return [];
 }
 
 export async function registerProjectInIndex(cwd: string, agentDir?: string): Promise<string[]> {
@@ -399,10 +386,7 @@ export async function pruneProjectsIndex(agentDir?: string): Promise<{ kept: str
 	const kept: string[] = [];
 	const removed: string[] = [];
 	for (const projectPath of await readProjectsIndex(agentDir)) {
-		if (
-			fs.existsSync(projectPath) &&
-			(fs.existsSync(path.join(projectPath, ".pi", "scratch")) || fs.existsSync(path.join(projectPath, ".pi", "workspaces")))
-		) {
+		if (fs.existsSync(projectPath) && fs.existsSync(path.join(projectPath, ".pi", "scratch"))) {
 			kept.push(resolveCanonicalPath(projectPath));
 		} else {
 			removed.push(projectPath);
@@ -413,21 +397,12 @@ export async function pruneProjectsIndex(agentDir?: string): Promise<{ kept: str
 	return { kept: uniqueKept, removed };
 }
 
-async function parseRegistryFile(file: string, cwd: string, defaultRoot: string, forceLegacy = false): Promise<RegistryState> {
+async function parseRegistryFile(file: string, cwd: string, defaultRoot: string): Promise<RegistryState> {
 	try {
-		const raw = JSON.parse(await readFile(file, "utf8")) as
-			| { scratch?: unknown; workspaces?: unknown; lastSweepAt?: unknown }
-			| unknown[]
-			| null;
-		const list = Array.isArray(raw)
-			? raw
-			: Array.isArray(raw?.scratch)
-				? raw.scratch
-				: Array.isArray(raw?.workspaces)
-					? raw.workspaces
-					: [];
-		const lastSweepAt = !Array.isArray(raw) && typeof raw?.lastSweepAt === "string" ? raw.lastSweepAt : undefined;
-		const legacyRoot = resolveCanonicalPath(legacyWorkspacesDir(cwd));
+		const raw = JSON.parse(await readFile(file, "utf8")) as { scratch?: unknown; lastSweepAt?: unknown } | null;
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { entries: [] };
+		const list = Array.isArray(raw.scratch) ? raw.scratch : [];
+		const lastSweepAt = typeof raw.lastSweepAt === "string" ? raw.lastSweepAt : undefined;
 		const entries: ScratchEntry[] = [];
 		for (const item of list) {
 			if (!item || typeof item !== "object") continue;
@@ -436,7 +411,6 @@ async function parseRegistryFile(file: string, cwd: string, defaultRoot: string,
 			const name = r.name.trim();
 			const entryPath = typeof r.path === "string" && r.path.trim() ? resolveCanonicalPath(r.path, cwd) : path.join(defaultRoot, name);
 			const createdAt = typeof r.createdAt === "string" ? r.createdAt : new Date(0).toISOString();
-			const isLegacy = forceLegacy || r.legacy === true || path.dirname(entryPath) === legacyRoot;
 			entries.push({
 				name,
 				path: entryPath,
@@ -450,7 +424,6 @@ async function parseRegistryFile(file: string, cwd: string, defaultRoot: string,
 				...(typeof r.releasedAt === "string" ? { releasedAt: r.releasedAt } : {}),
 				pinned: r.pinned === true,
 				ttlMs: typeof r.ttlMs === "number" && Number.isFinite(r.ttlMs) && r.ttlMs >= 0 ? r.ttlMs : 0,
-				...(isLegacy ? { legacy: true } : {}),
 			});
 		}
 		return { entries, ...(lastSweepAt ? { lastSweepAt } : {}) };
@@ -466,8 +439,6 @@ export async function readRegistry(cwd: string): Promise<ScratchEntry[]> {
 export async function readRegistryState(cwd: string): Promise<RegistryState> {
 	const canonicalFile = registryFilePath(cwd);
 	if (fs.existsSync(canonicalFile)) return parseRegistryFile(canonicalFile, cwd, scratchDir(cwd));
-	const legacyFile = legacyRegistryFilePath(cwd);
-	if (fs.existsSync(legacyFile)) return parseRegistryFile(legacyFile, cwd, legacyWorkspacesDir(cwd), true);
 	return { entries: [] };
 }
 
@@ -480,21 +451,6 @@ async function writeRegistryUnlocked(cwd: string, entries: ScratchEntry[], agent
 
 export async function writeRegistry(cwd: string, entries: ScratchEntry[], agentDir?: string): Promise<void> {
 	return withRegistryLock(cwd, () => writeRegistryUnlocked(cwd, entries, agentDir));
-}
-
-export async function pruneLegacyRegistryPaths(cwd: string, removedPaths: ReadonlySet<string>): Promise<void> {
-	if (removedPaths.size === 0) return;
-	const legacyFile = legacyRegistryFilePath(cwd);
-	if (!fs.existsSync(legacyFile)) return;
-	try {
-		const { entries, lastSweepAt } = await parseRegistryFile(legacyFile, cwd, legacyWorkspacesDir(cwd), true);
-		const remaining = entries.filter((entry) => !removedPaths.has(entry.path));
-		if (remaining.length !== entries.length) {
-			writeJsonAtomicSync(legacyFile, { ...(lastSweepAt ? { lastSweepAt } : {}), workspaces: remaining });
-		}
-	} catch {
-		// Best-effort cleanup of legacy metadata.
-	}
 }
 
 export async function recordScratchSweep(cwd: string, at: Date): Promise<void> {
@@ -530,7 +486,7 @@ export function assertScratchQuota(
 	if (options?.pinned) return;
 	const held = heldScratchNames(entries, sessionId);
 	const requested = [...new Set(names)].filter((name) => {
-		const existing = entries.find((entry) => entry.name === name && !entry.legacy);
+		const existing = entries.find((entry) => entry.name === name);
 		if (held.includes(name) || existing?.pinned) return false;
 		return !(existing && hasLiveOtherOwner(existing, sessionId, options?.activeSessionIds));
 	});
@@ -550,13 +506,13 @@ export async function touchScratch(cwd: string, input: CreateOrTouchScratchInput
 				activeSessionIds: input.activeSessionIds,
 			});
 		}
-		const wasHeld = sessionId !== undefined && entries.some((entry) => entry.name === name && !entry.legacy && isHeldBy(entry, sessionId));
+		const wasHeld = sessionId !== undefined && entries.some((entry) => entry.name === name && isHeldBy(entry, sessionId));
 		const dirPath = path.join(await ensureScratchClosure(cwd), name);
 		await mkdir(dirPath, { recursive: true });
 
 		const policy = await readProjectPolicy(cwd);
 		const nowIso = (input.now ?? new Date()).toISOString();
-		const existingIndex = entries.findIndex((entry) => entry.name === name && !entry.legacy);
+		const existingIndex = entries.findIndex((entry) => entry.name === name);
 		const prev = existingIndex >= 0 ? entries[existingIndex]! : undefined;
 		const ownedByOther = prev !== undefined && sessionId !== undefined && hasLiveOtherOwner(prev, sessionId, input.activeSessionIds);
 
@@ -580,7 +536,6 @@ export async function touchScratch(cwd: string, input: CreateOrTouchScratchInput
 			};
 			delete updatedEntry.closedAt;
 			delete updatedEntry.releasedAt;
-			delete updatedEntry.legacy;
 			if (existingIndex >= 0) entries[existingIndex] = updatedEntry;
 			else entries.push(updatedEntry);
 		}
@@ -597,72 +552,46 @@ export async function touchScratch(cwd: string, input: CreateOrTouchScratchInput
 }
 
 function findEntryByName(entries: readonly ScratchEntry[], name: string): ScratchEntry | undefined {
-	return entries.find((entry) => entry.name === name && !entry.legacy) ?? entries.find((entry) => entry.name === name);
+	return entries.find((entry) => entry.name === name);
 }
 
 async function syncScratchDirsUnlocked(cwd: string, now?: Date, agentDir?: string): Promise<ScratchEntry[]> {
-	if (!hasAnyScratchRoot(cwd)) return [];
+	if (!hasScratchRoot(cwd)) return [];
 
 	const canonicalRoot = scratchDir(cwd);
-	const legacyRoot = legacyWorkspacesDir(cwd);
 	const policy = await readProjectPolicy(cwd);
 	const byPath = new Map<string, ScratchEntry>((await readRegistry(cwd)).map((entry) => [resolveCanonicalPath(entry.path), entry]));
-
-	const legacyRegFile = legacyRegistryFilePath(cwd);
-	if (fs.existsSync(legacyRegFile)) {
-		const legacyState = await parseRegistryFile(legacyRegFile, cwd, legacyRoot, true);
-		for (const entry of legacyState.entries) {
-			const key = resolveCanonicalPath(entry.path);
-			if (!byPath.has(key)) byPath.set(key, { ...entry, legacy: true });
-		}
-	}
 
 	const onDiskPaths = new Set<string>();
 	const nowIso = (now ?? new Date()).toISOString();
 	let changed = false;
 
-	for (const { dir, legacy } of [
-		{ dir: canonicalRoot, legacy: false },
-		{ dir: legacyRoot, legacy: true },
-	]) {
-		if (!fs.existsSync(dir)) continue;
-		for (const dirent of await readdir(dir, { withFileTypes: true })) {
-			if (dirent.name.startsWith(".") || dirent.name === "policy.json" || !dirent.isDirectory()) continue;
-			const fullPath = path.join(dir, dirent.name);
-			const canonicalFull = resolveCanonicalPath(fullPath);
-			onDiskPaths.add(canonicalFull);
+	for (const dirent of await readdir(canonicalRoot, { withFileTypes: true })) {
+		if (dirent.name.startsWith(".") || dirent.name === "policy.json" || !dirent.isDirectory()) continue;
+		const fullPath = path.join(canonicalRoot, dirent.name);
+		const canonicalFull = resolveCanonicalPath(fullPath);
+		onDiskPaths.add(canonicalFull);
 
-			const existing = byPath.get(canonicalFull);
-			if (!existing) {
-				let createdIso = nowIso;
-				try {
-					createdIso = (await lstat(fullPath)).birthtime.toISOString();
-				} catch {
-					// Use nowIso fallback.
-				}
-				byPath.set(canonicalFull, {
-					name: dirent.name,
-					path: canonicalFull,
-					createdAt: createdIso,
-					lastAccessedAt: nowIso,
-					pinned: false,
-					ttlMs: policy.defaultTtlMs,
-					...(legacy ? { legacy: true } : {}),
-				});
-				changed = true;
-			} else {
-				if (existing.path !== canonicalFull) {
-					existing.path = canonicalFull;
-					changed = true;
-				}
-				if (legacy && !existing.legacy) {
-					existing.legacy = true;
-					changed = true;
-				} else if (!legacy && existing.legacy) {
-					delete existing.legacy;
-					changed = true;
-				}
+		const existing = byPath.get(canonicalFull);
+		if (!existing) {
+			let createdIso = nowIso;
+			try {
+				createdIso = (await lstat(fullPath)).birthtime.toISOString();
+			} catch {
+				// Use nowIso fallback.
 			}
+			byPath.set(canonicalFull, {
+				name: dirent.name,
+				path: canonicalFull,
+				createdAt: createdIso,
+				lastAccessedAt: nowIso,
+				pinned: false,
+				ttlMs: policy.defaultTtlMs,
+			});
+			changed = true;
+		} else if (existing.path !== canonicalFull) {
+			existing.path = canonicalFull;
+			changed = true;
 		}
 	}
 
@@ -679,7 +608,7 @@ async function syncScratchDirsUnlocked(cwd: string, now?: Date, agentDir?: strin
 }
 
 export async function syncScratchDirs(cwd: string, now?: Date, agentDir?: string): Promise<ScratchEntry[]> {
-	if (!hasAnyScratchRoot(cwd)) return [];
+	if (!hasScratchRoot(cwd)) return [];
 	return withRegistryLock(cwd, () => syncScratchDirsUnlocked(cwd, now, agentDir));
 }
 
@@ -702,7 +631,7 @@ export async function releaseScratch(
 	agentDir?: string,
 	options?: ReleaseScratchOptions,
 ): Promise<ScratchEntry | undefined> {
-	if (!hasAnyScratchRoot(cwd)) return undefined;
+	if (!hasScratchRoot(cwd)) return undefined;
 	return withRegistryLock(cwd, async () => {
 		const entries = await syncScratchDirsUnlocked(cwd, now, agentDir);
 		const target = findEntryByName(entries, name);
@@ -726,7 +655,7 @@ export async function setScratchPin(
 	agentDir?: string,
 	entryPath?: string,
 ): Promise<ScratchEntry | undefined> {
-	if (!hasAnyScratchRoot(cwd)) return undefined;
+	if (!hasScratchRoot(cwd)) return undefined;
 	return withRegistryLock(cwd, async () => {
 		const entries = await syncScratchDirsUnlocked(cwd, undefined, agentDir);
 		const target = entryPath ? entries.find((entry) => entry.path === resolveCanonicalPath(entryPath)) : findEntryByName(entries, name);
@@ -739,7 +668,7 @@ export async function setScratchPin(
 }
 
 export async function markSessionScratchClosed(cwd: string, sessionId: string, now?: Date, agentDir?: string): Promise<void> {
-	if (!hasAnyScratchRoot(cwd)) return;
+	if (!hasScratchRoot(cwd)) return;
 	await withRegistryLock(cwd, async () => {
 		if (!fs.existsSync(registryFilePath(cwd))) return;
 		const entries = await readRegistry(cwd);

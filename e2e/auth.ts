@@ -2,13 +2,12 @@
 // - Mint a single-use cookie-only `pkt_` join ticket via the Nodes page's Add Node modal (`POST /api/v1/nodes/join-tickets`).
 // - Redeem the ticket via `POST /api/v1/nodes/join` with an ECDSA P-256 possession signature (`SHA-256("pika-node/1 join" || pkt || spki)`),
 //   verifying 60 s idempotent retry, bad-signature 401 rejection, and legacy `pika_` ingest 401 rejection.
-// - Upload a real Pi session under the joined `pkn_` credential, rename the node on `/devices`, toggle `Agents can read`
+// - Upload a real Pi session under the joined `pkn_` credential, rename the node on `/settings/nodes`, toggle `Agents can read`
 //   (verifying `/api/agent/v1/sessions` flips from 403 -> 200 -> 403), revoke the node (`DELETE /api/v1/nodes/:id`),
 //   verify browser sessions (`Sign out` / `Sign out everywhere`), and finish with the login rate limit.
 import { createHash } from "node:crypto";
-import { chmodSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { hostname } from "node:os";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
+import { setHostConfig } from "@pika/agent-modules/runtime-registry";
 import { generateIdentity, toBase64Url } from "@pika/protocol";
 import { allEntries, nodes, type ReadApi, type SessionSummary } from "./api.ts";
 import type { Ui } from "./browser.ts";
@@ -28,6 +27,8 @@ export interface NewMachine {
 	ui: ScriptedUI;
 	/** Tokens and keys that must never appear in anything pika showed. */
 	secrets: string[];
+	/** Restarts the in-process Pi session so extensions pick up updated host-config. */
+	restart(): Promise<void>;
 }
 
 export interface AuthTargets {
@@ -47,14 +48,12 @@ export interface JoinedNode {
 	sessionId: string;
 }
 
-const configFile = (machine: NewMachine) => join(machine.agentDir, "pika.json");
-
-/** Computes the ECDSA P-256 possession signature over `SHA-256("pika-node/1 join" || pktSecret || nodeSpki)`. */
-async function signJoinTicket(privateKey: CryptoKey, pktSecret: string, nodeSpki: Uint8Array): Promise<string> {
+/** Computes the ECDSA P-256 possession signature over `SHA-256("pika-node/1 join" || pktSecret || nodePublicKey)`. */
+async function signJoinTicket(privateKey: CryptoKey, pktSecret: string, nodePublicKey: Uint8Array): Promise<string> {
 	const digest = createHash("sha256")
 		.update(JOIN_SIGN_PREFIX, "utf8")
 		.update(pktSecret, "utf8")
-		.update(nodeSpki)
+		.update(nodePublicKey)
 		.digest();
 	const sig = await globalThis.crypto.subtle.sign(
 		{ name: "ECDSA", hash: "SHA-256" },
@@ -94,7 +93,7 @@ async function uploads(machine: NewMachine, t: AuthTargets, prompt: string, id: 
 /**
  * Mints a v2 `pkt_` join ticket from the Nodes page's Add Node modal, redeems it via `POST /api/v1/nodes/join`
  * with a P-256 possession signature, verifies idempotent retry + bad-signature rejection + legacy `pika_` 401
- * rejection, saves `pika.json` (`0600`), and verifies session upload attribution and `/devices` row rendering.
+ * rejection, injects host-config for the joined `pkn_` credential, and verifies session upload attribution and `/settings/nodes` row rendering.
  */
 export async function checkNodeJoinFlow(browser: Ui, machine: NewMachine, t: AuthTargets): Promise<JoinedNode> {
 	// Legacy v1 `pika_` bearer tokens are unconditionally rejected with 401 on ingest.
@@ -107,7 +106,7 @@ export async function checkNodeJoinFlow(browser: Ui, machine: NewMachine, t: Aut
 	await legacyIngest.text();
 
 	// Open the v2 Nodes page and mint a join ticket via the Add Node modal.
-	await browser.go("/devices");
+	await browser.go("/settings/nodes");
 	await browser.click("[data-add-node-btn]");
 	await browser.visible("[data-add-node-modal]");
 	await browser.page.type("#add-node-name", t.device);
@@ -122,16 +121,15 @@ export async function checkNodeJoinFlow(browser: Ui, machine: NewMachine, t: Aut
 
 	// Redeem with an invalid signature first -> 401.
 	const identity = await generateIdentity();
-	const nodeSpki = toBase64Url(identity.spki);
+	const nodePublicKey = toBase64Url(identity.spki);
 	const badSig = await fetch(`${t.url}/api/v1/nodes/join`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({
 			ticket: pktSecret,
-			nodeSpki,
+			nodePublicKey,
 			signature: toBase64Url(new Uint8Array(64)),
 			name: t.device,
-			host: hostname(),
 		}),
 	});
 	checkEqual(badSig.status, 401, "POST /api/v1/nodes/join with invalid signature returns 401");
@@ -141,10 +139,9 @@ export async function checkNodeJoinFlow(browser: Ui, machine: NewMachine, t: Aut
 	const signature = await signJoinTicket(identity.privateKey, pktSecret, identity.spki);
 	const joinPayload = JSON.stringify({
 		ticket: pktSecret,
-		nodeSpki,
+		nodePublicKey,
 		signature,
 		name: t.device,
-		host: hostname(),
 	});
 	const joinRes = await fetch(`${t.url}/api/v1/nodes/join`, {
 		method: "POST",
@@ -155,25 +152,22 @@ export async function checkNodeJoinFlow(browser: Ui, machine: NewMachine, t: Aut
 	const joined = (await joinRes.json()) as {
 		nodeId: string;
 		name: string;
-		nodeName: string;
-		token: string;
 		credential: string;
 	};
 	check(UUID.test(joined.nodeId), `joined nodeId ${joined.nodeId} is not a UUID v4`);
 	checkEqual(joined.name, t.device, "joined node name");
-	checkMatches(joined.token, PKN_PATTERN, "joined node pkn_ token");
-	checkEqual(joined.credential, joined.token, "joined credential matches token");
-	machine.secrets.push(pktSecret, joined.token);
+	checkMatches(joined.credential, PKN_PATTERN, "joined node pkn_ credential");
+	machine.secrets.push(pktSecret, joined.credential);
 
-	// 60 s idempotent retry with identical (ticket, nodeSpki) returns the exact same nodeId & token.
+	// 60 s idempotent retry with identical (ticket, nodePublicKey) returns the exact same nodeId & credential.
 	const retryRes = await fetch(`${t.url}/api/v1/nodes/join`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: joinPayload,
 	});
 	checkEqual(retryRes.status, 200, "idempotent retry of POST /api/v1/nodes/join");
-	const retried = (await retryRes.json()) as { nodeId: string; token: string };
-	checkEqual({ nodeId: retried.nodeId, token: retried.token }, { nodeId: joined.nodeId, token: joined.token }, "idempotent join response");
+	const retried = (await retryRes.json()) as { nodeId: string; credential: string };
+	checkEqual({ nodeId: retried.nodeId, credential: retried.credential }, { nodeId: joined.nodeId, credential: joined.credential }, "idempotent join response");
 
 	// A second keypair trying to reuse the claimed ticket is rejected with 401.
 	const otherId = await generateIdentity();
@@ -183,19 +177,16 @@ export async function checkNodeJoinFlow(browser: Ui, machine: NewMachine, t: Aut
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({
 			ticket: pktSecret,
-			nodeSpki: toBase64Url(otherId.spki),
+			nodePublicKey: toBase64Url(otherId.spki),
 			signature: otherSig,
 		}),
 	});
 	checkEqual(replayRes.status, 401, "reusing claimed join ticket with a different keypair returns 401");
 	await replayRes.text();
 
-	// Write owner-only pika.json and attach the running Pi session via `/pika login`.
-	const file = configFile(machine);
-	writeFileSync(file, `${JSON.stringify({ url: t.url, token: joined.token, enabled: true })}\n`, { mode: 0o600 });
-	chmodSync(file, 0o600);
-	checkEqual(statSync(file).mode & 0o777, 0o600, "the mode of pika.json after node join");
-	await machine.pi.session.prompt("/pika login");
+	// Inject host-config for the joined credential and restart Pi so pika attaches with it.
+	setHostConfig({ url: t.url, token: joined.credential });
+	await machine.restart();
 
 	const summary = await uploads(machine, t, PROMPTS.paired, joined.nodeId);
 	checkEqual(summary.deviceName, t.device, "the node name of the joined machine's session");
@@ -206,8 +197,8 @@ export async function checkNodeJoinFlow(browser: Ui, machine: NewMachine, t: Aut
 		`the joined node ${joined.nodeId}`,
 	);
 
-	// Reload `/devices` and confirm the joined node row renders with its label and short ID.
-	await browser.go("/devices");
+	// Reload `/settings/nodes` and confirm the joined node row renders with its label and short ID.
+	await browser.go("/settings/nodes");
 	const row = `[data-node="${joined.nodeId}"]`;
 	await browser.visible(row);
 	checkEqual(await browser.textOf(`${row} [data-node-label]`), t.device, "the joined node's row label");
@@ -215,12 +206,12 @@ export async function checkNodeJoinFlow(browser: Ui, machine: NewMachine, t: Aut
 	noSecrets(machine);
 	browser.noProblems("while enrolling a v2 node via join ticket");
 	log(`join: minted pkt_ in Add Node modal, joined ${joined.nodeId} (${t.device}), verified idempotent retry and upload`);
-	return { id: joined.nodeId, token: joined.token, sessionId: summary.id };
+	return { id: joined.nodeId, token: joined.credential, sessionId: summary.id };
 }
 
 /** Renaming the node on the Nodes page changes its name everywhere it is shown, while keeping its id. */
 export async function checkRename(browser: Ui, t: AuthTargets, joined: JoinedNode): Promise<void> {
-	await browser.go("/devices");
+	await browser.go("/settings/nodes");
 	const row = `[data-node="${joined.id}"]`;
 	const dialog = "[data-dialog=rename-node]";
 	const open = async () => {
@@ -258,11 +249,11 @@ export async function checkRename(browser: Ui, t: AuthTargets, joined: JoinedNod
 }
 
 /**
- * Verifies default-off `Agents can read` toggle on `/devices`, confirms `/api/agent/v1/sessions` flips
+ * Verifies default-off `Agents can read` toggle on `/settings/nodes`, confirms `/api/agent/v1/sessions` flips
  * 403 -> 200 -> 403, then revokes the node and verifies `pkn_` ingest immediately returns 401 and `/pika` halts.
  */
 export async function checkNodes(browser: Ui, machine: NewMachine, t: AuthTargets, joined: JoinedNode): Promise<void> {
-	await browser.go("/devices");
+	await browser.go("/settings/nodes");
 	const row = `[data-node="${joined.id}"]`;
 	await browser.visible(row);
 	await browser.visible(`${row} [data-read-access="off"]`);
@@ -337,7 +328,7 @@ async function onLoginPage(browser: Ui, label: string): Promise<void> {
  * signing out everywhere retires every session, the driver's included. The browser ends on the login page.
  */
 export async function checkBrowserSessions(browser: Ui, t: AuthTargets): Promise<void> {
-	await browser.go("/devices");
+	await browser.go("/settings/nodes");
 	const first = await browserCookie(browser, t);
 	type Item = { id: string; userAgent?: string; ip?: string; current: boolean };
 	const listed = (await (await fetch(`${t.url}/api/v1/auth/sessions`, { headers: { cookie: first } })).json()) as { items: Item[] };
@@ -354,18 +345,18 @@ export async function checkBrowserSessions(browser: Ui, t: AuthTargets): Promise
 	check(!remaining.some((item) => item.id === current[0]!.id), "auth/sessions still lists the signed-out browser");
 	log("sessions: signing out retires the browser's cookie");
 
-	// A signed-out browser that opens /devices signs in and lands back on /devices.
-	await browser.go("/devices");
-	await onLoginPage(browser, "opening /devices signed out");
-	checkEqual(new URL(browser.page.url()).searchParams.get("next"), "/devices", "the login page's next path");
+	// A signed-out browser that opens /settings/nodes signs in and lands back on /settings/nodes.
+	await browser.go("/settings/nodes");
+	await onLoginPage(browser, "opening /settings/nodes signed out");
+	checkEqual(new URL(browser.page.url()).searchParams.get("next"), "/settings/nodes", "the login page's next path");
 	await browser.page.type("#pika-password", t.password);
 	await browser.click("button[type=submit]");
 	await browser.visible("[data-add-node-btn]");
 	const landed = new URL(browser.page.url());
-	check(landed.pathname.endsWith("/devices"), `signing in from /devices lands at ${browser.page.url()}`);
+	check(landed.pathname.endsWith("/settings/nodes"), `signing in from /settings/nodes lands at ${browser.page.url()}`);
 	const second = await browserCookie(browser, t);
 	check(second !== first, "signing in again reused the retired session");
-	log("sessions: opening /devices signed out returns there after signing in");
+	log("sessions: opening /settings/nodes signed out returns there after signing in");
 
 	await browser.click("button::-p-text(Sign out everywhere)");
 	await browser.click("[role=dialog] button::-p-text(Sign out everywhere)");

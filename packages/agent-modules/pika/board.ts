@@ -1,16 +1,18 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-	getOrCreateSwarmBoardsRegistry, RUNTIME_REGISTRY_KEYS,
-	type SwarmBoard, type SwarmBoardsRegistry, type SwarmCard, type SwarmCardStatus,
-} from "../runtime-registry.ts";
+	getOrchestrationBridge,
+	type OrchestrationBoard,
+	type OrchestrationBoardCard,
+	type OrchestrationBoardCardStatus,
+	type OrchestrationHostBridge,
+	type OrchestrationStateSnapshot,
+} from "../orchestration-contract.ts";
 import { credentialsRegistry, type PikaCredentials } from "./credentials.ts";
 import { errorText, isConversation, isTopLevelMode, raceTimeout, unrefTimer } from "./util.ts";
 
-export const SWARM_BOARDS = RUNTIME_REGISTRY_KEYS.swarmBoards;
-export type CardStatus = SwarmCardStatus;
-export type SwarmBoards = SwarmBoardsRegistry;
-export type { SwarmBoard, SwarmCard };
-export const swarmBoards = (): SwarmBoards => getOrCreateSwarmBoardsRegistry();
+export type CardStatus = OrchestrationBoardCardStatus;
+export type SwarmBoard = OrchestrationBoard;
+export type SwarmCard = OrchestrationBoardCard;
 
 const BOARD_INTERVAL_MS = 1_000;
 const BOARD_RETRY_MS = 5_000;
@@ -23,17 +25,39 @@ const global = globalThis as { [SYNC]?: BoardSync };
 
 export interface BoardSyncOptions { noteError(message: string): void; intervalMs?: number; retryMs?: number; retryMaxMs?: number }
 interface BoardState {
-	dirty: boolean; timer?: NodeJS.Timeout; inFlight?: Promise<void>;
+	dirty: boolean; lastDigest?: string; timer?: NodeJS.Timeout; inFlight?: Promise<void>;
 	lastAttemptAt: number; retryAt: number; failures: number; stopped?: string; noted?: string;
 }
 
-/** Uploads tracked sessions' swarm boards coalesced to one request per interval per board. */
+const boardDigest = (board: OrchestrationBoard): string => JSON.stringify({ updatedAt: board.updatedAt ?? 0, cards: board.cards });
+
+function serializeBoard(sessionId: string, snapshot: OrchestrationStateSnapshot): string {
+	const { board } = snapshot;
+	const updatedAt = board.updatedAt ?? snapshot.updatedAt;
+	const cards = board.cards.map((c) => ({
+		id: c.id,
+		title: c.title,
+		status: c.status,
+		...(c.workerId ? { workerId: c.workerId } : {}),
+		...(c.agent ? { agent: c.agent } : {}),
+		...(c.note ? { note: c.note } : {}),
+		createdBy: c.createdBy ?? "coordinator",
+		updatedBy: c.updatedBy ?? "coordinator",
+		createdAt: c.createdAt ?? updatedAt,
+		updatedAt: c.updatedAt ?? updatedAt,
+	}));
+	return JSON.stringify({ version: board.version, sessionId: board.sessionId ?? sessionId, updatedAt, cards });
+}
+
+/** Uploads tracked sessions' swarm boards from `OrchestrationHostBridge`, coalesced to one PUT per interval per board. */
 export class BoardSync {
 	private readonly sessions = new Map<string, { count: number; captured: () => boolean }>();
 	private readonly states = new Map<string, BoardState>();
-	private readonly onBoard = (board: SwarmBoard) => this.update(board.sessionId);
+	private readonly onSnapshot = (snapshot: OrchestrationStateSnapshot) => this.handleSnapshot(snapshot);
 	private readonly onCredentials = () => this.credentialsChanged();
 	private attached = false;
+	private subscribedBridge?: OrchestrationHostBridge;
+	private unsubBridge?: () => void;
 
 	constructor(private readonly options: BoardSyncOptions) {}
 	private get interval() { return this.options.intervalMs ?? BOARD_INTERVAL_MS; }
@@ -43,7 +67,8 @@ export class BoardSync {
 		if (entry) entry.count++;
 		else this.sessions.set(sessionId, { count: 1, captured });
 		this.setAttached(true);
-		if (swarmBoards().boards.has(sessionId)) this.update(sessionId);
+		const snap = getOrchestrationBridge()?.getSnapshot(sessionId);
+		if (snap) this.handleSnapshot(snap);
 		let done = false;
 		return () => {
 			if (done) return;
@@ -79,25 +104,45 @@ export class BoardSync {
 		}
 	}
 
+	private syncBridgeSubscription(attach: boolean): void {
+		const bridge = attach ? getOrchestrationBridge() : undefined;
+		if (bridge === this.subscribedBridge) return;
+		this.unsubBridge?.();
+		this.unsubBridge = undefined;
+		this.subscribedBridge = undefined;
+		if (bridge) {
+			this.subscribedBridge = bridge;
+			this.unsubBridge = bridge.subscribe(this.onSnapshot);
+		}
+	}
+
 	private setAttached(next: boolean): void {
+		this.syncBridgeSubscription(next);
 		if (this.attached === next) return;
 		this.attached = next;
 		const op = next ? "add" : "delete";
-		swarmBoards().listeners[op](this.onBoard);
 		credentialsRegistry().listeners[op](this.onCredentials);
 	}
 
-	private update(sessionId: string): void {
+	private handleSnapshot(snapshot: OrchestrationStateSnapshot): void {
+		const { sessionId } = snapshot;
 		if (!this.sessions.has(sessionId)) return;
-		let state = this.states.get(sessionId);
+		const existing = this.states.get(sessionId);
+		if (!snapshot.swarmActive && snapshot.board.cards.length === 0 && !existing) return;
+		const digest = boardDigest(snapshot.board);
+		if (existing?.lastDigest === digest) return;
+		let state = existing;
 		if (!state) this.states.set(sessionId, (state = { dirty: false, lastAttemptAt: 0, retryAt: 0, failures: 0 }));
+		state.lastDigest = digest;
 		state.dirty = true;
 		this.schedule(sessionId, state);
 	}
 
 	private credentialsChanged(): void {
+		const bridge = getOrchestrationBridge();
 		for (const [sessionId, state] of this.states) {
-			Object.assign(state, { stopped: undefined, noted: undefined, failures: 0, retryAt: 0, dirty: swarmBoards().boards.has(sessionId) });
+			const snap = bridge?.getSnapshot(sessionId);
+			Object.assign(state, { stopped: undefined, noted: undefined, failures: 0, retryAt: 0, dirty: snap !== undefined });
 			this.schedule(sessionId, state);
 		}
 	}
@@ -111,9 +156,9 @@ export class BoardSync {
 
 	private send(sessionId: string, state: BoardState): void {
 		const credentials = credentialsRegistry().current;
-		const board = swarmBoards().boards.get(sessionId);
-		if (!credentials || !board || !this.sessions.get(sessionId)?.captured()) return;
-		const body = JSON.stringify({ version: board.version, sessionId: board.sessionId, updatedAt: board.updatedAt, cards: board.cards });
+		const snapshot = getOrchestrationBridge()?.getSnapshot(sessionId);
+		if (!credentials || !snapshot || !this.sessions.get(sessionId)?.captured()) return;
+		const body = serializeBoard(sessionId, snapshot);
 		state.dirty = false;
 		state.lastAttemptAt = Date.now();
 		state.inFlight = this.upload(credentials, sessionId, body)
@@ -144,7 +189,7 @@ export class BoardSync {
 
 	private settle(sessionId: string, state: BoardState, failure: { message: string; permanent: boolean } | undefined): void {
 		if (!failure) { Object.assign(state, { failures: 0, retryAt: 0, noted: undefined }); return; }
-		const message = `board upload for session ${sessionId}: ${failure.message}${failure.permanent ? "; not retried until the login changes" : ""}`;
+		const message = `board upload for session ${sessionId}: ${failure.message}${failure.permanent ? "; not retried until credentials change" : ""}`;
 		if (state.noted !== message) { state.noted = message; this.options.noteError(message); }
 		if (failure.permanent) { state.stopped = failure.message; return; }
 		state.dirty = true;

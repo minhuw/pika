@@ -1,10 +1,9 @@
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { Type } from "typebox";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { type RuntimeHostConfig, setHostConfig } from "../../../runtime-registry.ts";
 import { loadRelaySettings } from "../../config.ts";
 import type { RelayConnection } from "../../relay/connection.ts";
 import { createMessaging } from "../../relay/messaging.ts";
@@ -125,7 +124,7 @@ it("answers in the room, mentioning the sender", async () => {
 	]);
 });
 
-it("follows relay.sideAnswers in pika.json, which /relay side on|off overrides for the session", async () => {
+it("follows relay.sideAnswers in host config, which /relay side on|off overrides for the session", async () => {
 	await settings({ sideAnswers: false, sideAnswerSeconds: 0.05 });
 	const h = await s.noted();
 	expect((await h.note("/relay side")).message).toBe("Side answers are off.");
@@ -133,7 +132,7 @@ it("follows relay.sideAnswers in pika.json, which /relay side on|off overrides f
 	s.relay.push(h.id, { from: PEER, text: "first question" });
 	await sleep(300);
 	await first.finish("after the first");
-	expect([sideRequests(), (await h.note("/relay side on")).message]).toEqual([[], "Side answers are on: while this session is busy, another session's message that stays unread for 0.05 s is answered beside the turn. This holds for this session; relay.sideAnswers in pika.json sets the default."]);
+	expect([sideRequests(), (await h.note("/relay side on")).message]).toEqual([[], "Side answers are on: while this session is busy, another session's message that stays unread for 0.05 s is answered beside the turn. This holds for this session; relay.sideAnswers in host config sets the default."]);
 	const second = await busyTurn(h, "second answer", [reply("Second answer."), reply("after the note"), reply("after the second")], "more work", rec);
 	const message = s.relay.push(h.id, { from: PEER, text: "second question" });
 	await waitFor(noted(h), 5_000, "side answer");
@@ -226,11 +225,17 @@ describe("answerSide post-send guards", () => {
 
 it.each([["NO_REPLY", { kind: "none" }], ["  NO_REPLY\n", { kind: "none" }], ["DEFER: needs the user", { kind: "defer", reason: "needs the user" }], ["DEFER", { kind: "defer", reason: "" }], ["", { kind: "defer", reason: "" }], ["The build is green.", { kind: "answer", text: "The build is green." }]])("parseSide(%j)", (text, outcome) => { expect(parseSide(text)).toEqual(outcome); });
 
-it("loadRelaySettings defaults to side answers after 60 s, and reads valid values", async () => {
-	const dir = s.workspace.agentDir;
-	const write = (v: unknown) => writeFile(join(dir, "pika.json"), typeof v === "string" ? v : JSON.stringify(v));
-	expect(loadRelaySettings(dir)).toEqual({ sideAnswers: true, sideAnswerSeconds: 60 });
-	for (const [val, expected] of [["{ not json", { sideAnswers: true, sideAnswerSeconds: 60 }], [{ relay: { sideAnswers: false, sideAnswerSeconds: 0.5 } }, { sideAnswers: false, sideAnswerSeconds: 0.5 }], [{ relay: { sideAnswers: "no", sideAnswerSeconds: 0 } }, { sideAnswers: true, sideAnswerSeconds: 60 }]] as const) { await write(val); expect(loadRelaySettings(dir)).toEqual(expected); }
-	await write({ relay: { sideAnswerSeconds: 1e12 } });
-	expect(loadRelaySettings(dir).sideAnswerSeconds * 1000).toBeLessThanOrEqual(2 ** 31 - 1);
+it("loadRelaySettings defaults to side answers after 60 s, and reads valid values from host-config", () => {
+	setHostConfig(undefined);
+	expect(loadRelaySettings()).toEqual({ sideAnswers: true, sideAnswerSeconds: 60 });
+	for (const [val, expected] of [
+		[{}, { sideAnswers: true, sideAnswerSeconds: 60 }],
+		[{ relay: { sideAnswers: false, sideAnswerSeconds: 0.5 } }, { sideAnswers: false, sideAnswerSeconds: 0.5 }],
+		[{ relay: { sideAnswers: "no", sideAnswerSeconds: 0 } }, { sideAnswers: true, sideAnswerSeconds: 60 }],
+	] as const) {
+		setHostConfig(val as unknown as RuntimeHostConfig);
+		expect(loadRelaySettings()).toEqual(expected);
+	}
+	setHostConfig({ relay: { sideAnswerSeconds: 1e12 } });
+	expect(loadRelaySettings().sideAnswerSeconds * 1000).toBeLessThanOrEqual(2 ** 31 - 1);
 });

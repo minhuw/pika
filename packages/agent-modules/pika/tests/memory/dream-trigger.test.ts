@@ -89,8 +89,8 @@ describe("/memory", () => {
 		env.serve({ lease: { status: 409, body: { error: "dream_busy", expiresAt: "2026-11-08T10:15:00Z" } } });
 		await env.cmd("dream", h); expect(env.lastNote).toEqual({ message: "pika memory: no dream: another dream holds this project's lease until 2026-11-08T10:15:00Z.", type: "warning" });
 		setCredentials(undefined);
-		await env.cmd("dream", h); expect(env.lastMsg).toBe("pika memory: no dream: pika is not logged in to a server; run /pika login.");
-		await env.cmd("status", h); expect(env.lastMsg).toContain("This session cannot dream: pika is not logged in to a server; run /pika login.");
+		await env.cmd("dream", h); expect(env.lastMsg).toBe("pika memory: no dream: pika is not connected to a server.");
+		await env.cmd("status", h); expect(env.lastMsg).toContain("This session cannot dream: pika is not connected to a server.");
 		process.env.PIKA_DISABLED = "1";
 		try { await env.cmd("dream", h); expect(env.lastMsg).toBe("pika memory: no dream: pika is disabled: PIKA_DISABLED=1 is set."); }
 		finally { delete process.env.PIKA_DISABLED; }

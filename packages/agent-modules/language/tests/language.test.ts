@@ -3,7 +3,6 @@ import { access, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import languageExtension from "../index.ts";
 import {
 	afterPrompt, capture, createLanguageSessionRuntime, createLanguageTestEnv, expectSamePrefix, expectUntouched,
 	LANGUAGE_EXTENSION_PATH, languageMessages, RESET_TO_USER, resetMessage, section, switchMessage, textOf, type Captured, type Message,
@@ -917,24 +916,6 @@ describe("control characters in a name", () => {
 	it.each([["/language    \tEnglish"], ["/language English\n   "], ["/language English\r\n   "], ["/language    English\t   "], ["/language   default   \tEnglish"], ["/language default English\n   "], ["/language default \t English"], ["/language default\tEnglish\t"], [`/language ${"x".repeat(40)}\n`], [`/language default ${"x".repeat(40)}\n`], ["/language default reset\n"]])("AC-13 finds a control character behind spaces in %j", async (command) => {
 		const h = await start({ defaultLang: "Italiano" }); h.notes.length = 0; await h.command(command);
 		expect([h.notes.map((n) => n.type), h.entries(), await readCfg()]).toEqual([["warning"], [], { default: "Italiano" }]);
-	});
-});
-
-describe("a Pi without session projections", () => {
-	const withoutProjection = (pi: ExtensionAPI, hidden: { count: number }): ExtensionAPI => {
-		const bound = <T extends object>(t: T, k: string | symbol) => { const v = Reflect.get(t, k) as unknown; return typeof v === "function" ? v.bind(t) : v; };
-		const hide = (ctx: ExtensionContext) => new Proxy(ctx, { get: (t, k) => k !== "sessionManager" ? bound(t, k) : new Proxy(t.sessionManager, { get: (m, n) => n !== "buildSessionProjection" ? bound(m, n) : (hidden.count++, undefined) }) });
-		return new Proxy(pi, { get: (t, k) => k !== "on" ? bound(t, k) : (e: string, fn: (ev: unknown, c: ExtensionContext) => unknown) => t.on(e as never, ((p: unknown, c: ExtensionContext) => fn(p, hide(c))) as never) });
-	};
-	it("sends the switch message to every run, and the reset once", async () => {
-		const hidden = { count: 0 };
-		const h = await start({ defaultLang: "English", extension: false, register: (pi) => { languageExtension(withoutProjection(pi, hidden)); } });
-		await h.run("one"); await h.command("/language Deutsch"); await h.expectAfter("two", [switchMessage("Deutsch")]);
-		const third = await h.expectAfter("three", [switchMessage("Deutsch")]);
-		expect(languageMessages(third)).toEqual([switchMessage("Deutsch"), switchMessage("Deutsch")]);
-		expect(hidden.count).toBeGreaterThanOrEqual(2);
-		await h.command("/language reset"); await h.expectAfter("four", [resetMessage("English")]); await h.expectAfter("five", []);
-		expect(third.system).toContain(section("English")); expect(h.errors).toEqual([]);
 	});
 });
 

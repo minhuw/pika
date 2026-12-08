@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	getChildSessionHooks,
-	getOrCreateSwarmBoardsRegistry,
 	hasSessionMode,
 } from "../../runtime-registry.ts";
 import { OrchestrationKernel } from "../src/kernel.ts";
@@ -30,7 +29,7 @@ afterEach(() => {
 });
 
 describe("Swarm mode, board, coach & WorkerRuntime direct integration", () => {
-	it("pins swarm base on first run, publishes session mode, mirrors legacy swarmBoards, and links workers directly", async () => {
+	it("pins swarm base on first run, publishes session mode and kernel snapshot, and links workers directly", async () => {
 		const dir = makeTempDir();
 		const resolvers = new Map<string, (text: string) => void>();
 		const runtime = new WorkerRuntime({
@@ -77,10 +76,10 @@ describe("Swarm mode, board, coach & WorkerRuntime direct integration", () => {
 			workerId: wid,
 			agent: "worker",
 		});
-		// Legacy mirror for pika/board.ts BoardSync stays synchronized with `agentId`.
-		expect(getOrCreateSwarmBoardsRegistry().boards.get("swarm-s1")?.cards[0]).toMatchObject({
+		// Kernel snapshot stays synchronized with canonical `workerId`.
+		expect(kernel.getSnapshot("swarm-s1")?.board.cards[0]).toMatchObject({
 			id: "c1",
-			agentId: wid,
+			workerId: wid,
 			status: "doing",
 		});
 

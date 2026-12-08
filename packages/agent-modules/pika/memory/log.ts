@@ -9,7 +9,7 @@ export type MemoryTool = "memory_read" | "memory_save" | "memory_forget";
 const TOOLS: ReadonlySet<string> = new Set<MemoryTool>(["memory_read", "memory_save", "memory_forget"]);
 
 export interface CallResult { text: string; isError: boolean; details?: unknown }
-export type DreamItem = Omit<DreamRecord, "changes"> & { changes: (DreamRecord["changes"][number] & { title?: string })[] };
+export type DreamItem = DreamRecord;
 export type MemoryLogItem =
 	| { kind: "pin"; at: string; pin: MemoryPin }
 	| { kind: "call"; at: string; tool: MemoryTool; id: string; args: Record<string, unknown>; result?: CallResult }
@@ -36,9 +36,9 @@ function readDream(data: unknown): DreamItem | undefined {
 		uncertain: count(data.uncertain), turns: count(data.turns), tokens: count(data.tokens),
 		childSessionId: optStr(data.childSessionId), model: text(data.model),
 		changes: Array.isArray(data.changes)
-			? data.changes.filter(isRecord).map((c) => omitUndefined({
+			? data.changes.filter(isRecord).map((c) => ({
 				noteId: text(c.noteId), revision: count(c.revision),
-				action: c.action === "forget" ? ("forget" as const) : ("save" as const), created: c.created === true, title: optStr(c.title),
+				action: c.action === "forget" ? ("forget" as const) : ("save" as const), created: c.created === true,
 			}))
 			: [],
 	});

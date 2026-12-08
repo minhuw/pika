@@ -110,7 +110,7 @@ describe("gc.ts & registry.ts — symlinked .pi/scratch/<name> entries", () => {
 			await mkdir(editedDir, { recursive: true });
 			await writeFile(
 				registryFilePath(sb.projectCwd),
-				JSON.stringify({ workspaces: ["edited", "ghost", "link"].map((n) => entryAt(n, repoDir)) }),
+				JSON.stringify({ scratch: ["edited", "ghost", "link"].map((n) => entryAt(n, repoDir)) }),
 				"utf8",
 			);
 			const res = await sb.gc({ dryRun });

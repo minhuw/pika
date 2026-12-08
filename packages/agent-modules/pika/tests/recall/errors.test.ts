@@ -1,18 +1,17 @@
-import { rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { setHostConfig } from "../../../runtime-registry.ts";
 import { get, timing } from "../../recall/client.ts";
 import { FakePika } from "../support/pika-server.ts";
 import { recallSuite, setCredentials, waitFor, withEnv } from "./support/runtime.ts";
 
 const env = recallSuite();
 const ALL_TOOLS = [["recall_search", { query: "x" }], ["recall_read", { sessionId: "s-1" }], ["recall_herder", {}]] as const;
-const NO_CREDS = "recall needs the pika extension logged in to a pika server, and it is not. Ask the user to run /pika login.";
+const NO_CREDS = "recall needs pika-node connected to a pika server, and it is not configured.";
 
-it("without credentials, both tools fail and ask for /pika login", async () => {
+it("without credentials, tools fail clearly without sending HTTP requests", async () => {
 	setCredentials(undefined);
 	for (const [name, args] of ALL_TOOLS) expect(await env.call(name, args)).toMatchObject({ isError: true, text: NO_CREDS });
 	expect(env.pika.requests).toEqual([]);
@@ -38,8 +37,8 @@ it("refuses recall tools when cwd matches pika's exclude list with zero HTTP req
 });
 
 it.each([
-	["a rejected token to /pika login", () => setCredentials(env.pika.url, { token: "revoked" }), "recall_search", { query: "x" },
-		() => `the pika server at ${env.pika.url} rejected this device's token (HTTP 401). Ask the user to run /pika login to pair this device again.`,
+	["a rejected token", () => setCredentials(env.pika.url, { token: "revoked" }), "recall_search", { query: "x" },
+		() => `the pika server at ${env.pika.url} rejected this device's token (HTTP 401). Ask the user to reconnect this node to the pika server.`,
 		() => expect(env.pika.requests[0]!.authorization).toBe("Bearer revoked")],
 	["a device without read access to how to grant it", () => { env.pika.readAccess = false; }, "recall_read", { sessionId: "s-1" },
 		() => `this device may not read trajectories from the pika server (HTTP 403 read_access_denied). Ask the user to grant it read access: turn on "Agents can read" for this device on ${env.pika.url}/devices, or run \`pika token read-access <device> on\` on the server.`,
@@ -52,12 +51,8 @@ it.each([
 	extra?.();
 });
 
-it("tells a server without the agent API from an unknown session", async () => {
-	env.pika.features = ["relay"];
-	const old = `the pika server at ${env.pika.url} has no agent read API (HTTP 404): it needs a newer pika. Ask the user to upgrade the server.`;
-	expect(await env.call("recall_search", { query: "x" })).toMatchObject({ isError: true, text: old });
-	expect(await env.call("recall_read", { sessionId: "s-1", seq: 3 })).toMatchObject({ isError: true, text: old });
-	env.pika.features = ["relay", "agent"];
+it("maps 404 directly to the missing message without probing /api/health", async () => {
+	expect(await env.call("recall_search", { query: "x" })).toMatchObject({ isError: true, text: "the pika server has no search route (HTTP 404)." });
 	expect(await env.call("recall_read", { sessionId: "nope" })).toMatchObject({ isError: true, text: "no recorded session has id nope; use the full sessionId or find it with recall_search." });
 });
 
@@ -90,7 +85,7 @@ it("reports unreachable, timed-out, and aborted requests", async () => {
 
 it("refuses credentialed URLs, scrubs transport errors, and names why pika is disabled", async () => {
 	setCredentials(env.pika.url.replace("http://", "http://alice:secret@"));
-	const urlCreds = "pika's server URL contains a user name or password, which pika never sends, so recall is off. Ask the user to remove them from PIKA_URL or the url in pika.json.";
+	const urlCreds = "pika's server URL contains a user name or password, which pika never sends, so recall is off. Remove credentials from the configured server URL.";
 	for (const [name, args] of ALL_TOOLS) {
 		const res = await env.call(name, args);
 		expect(res).toMatchObject({ isError: true, text: urlCreds });
@@ -110,12 +105,11 @@ it("refuses credentialed URLs, scrubs transport errors, and names why pika is di
 	await withEnv({ PIKA_DISABLED: "1" }, async () => {
 		expect(await env.call("recall_search", { query: "x" })).toMatchObject({ isError: true, text: "recall is off because pika is disabled: PIKA_DISABLED=1 is set. Tell the user; /pika shows why." });
 	});
-	const file = join(env.workspace.agentDir, "pika.json");
-	await writeFile(file, JSON.stringify({ url: "https://alice:secret@pika.example", token: "pika_secret_token" }));
+	setHostConfig({ url: "https://alice:secret@pika.example", token: "pika_secret_token" });
 	const creds = await env.call("recall_search", { query: "x" });
-	expect(creds).toMatchObject({ isError: true, text: `recall is off because pika is disabled: invalid server url in ${file}: the server URL must not contain credentials. Tell the user; /pika shows why.` });
+	expect(creds).toMatchObject({ isError: true, text: "recall is off because pika is disabled: invalid server url in host-config: the server URL must not contain credentials. Tell the user; /pika shows why." });
 	expect(creds.text).not.toMatch(/alice|secret/);
-	await rm(file);
+	setHostConfig(undefined);
 	expect(await env.call("recall_search", { query: "x" })).toMatchObject({ isError: true, text: NO_CREDS });
 	expect(env.pika.requests).toEqual([]);
 });

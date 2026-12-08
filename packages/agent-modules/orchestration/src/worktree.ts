@@ -195,10 +195,6 @@ export function healRunWorktrees(vcs: Vcs, runId: string): void {
 		} catch {
 			continue;
 		}
-		if (slot.startsWith("step-")) {
-			safeRemove(vcs, path);
-			continue;
-		}
 		if (!POOL_SLOT.test(slot) || isQuarantined(path)) continue;
 		try {
 			const head = vcs.worktreeHead(path);

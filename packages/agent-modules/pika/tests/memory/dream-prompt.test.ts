@@ -22,11 +22,8 @@ describe("the task message", () => {
 		expect(kickoffText(run(), null)).toContain("(it could not be read; use memory_read)");
 		expectHas(kickoffText(run(), ""), ["take the sessions one or two at a time, oldest first", "then dream_commit, naming the one or two sessions, before you read the next ones. Commit them even when nothing was worth keeping, so they count as done."]);
 	});
-	it("asks the prune step to demote cold reference notes to archival (never pitfalls/behavioral rules), omits archival guidance when supportsTiers is false, and moves misplaced user-scope notes", () => {
+	it("asks the prune step to demote cold reference notes to archival (never pitfalls/behavioral rules) and moves misplaced user-scope notes", () => {
 		expectHas(kickoffText(run(), ""), ['demote cold but still-useful reference or background notes from tier "pinned" to tier "archival" (with dream_save) instead of deleting them', "never demote active pitfalls, standing behavioral rules, or constraints that must fire proactively", "move a user-scope note that needs this project's context to be understood into the project scope (save it there, forget the user-scope one)"]);
-		expectHas(kickoffText(run(), "", [], { supportsTiers: false }), ["move a user-scope note that needs this project's context to be understood into the project scope (save it there, forget the user-scope one); and commit."], ["archival"]);
-		const stale = note({ title: "Stale", createdAt: daysAgo(200), updatedAt: daysAgo(200), lastUsedAt: null });
-		expectHas(kickoffText(run(), "", [stale], { supportsTiers: false }), ["The notes listed as unused are candidates to forget:"], ["archival"]);
 	});
 	it("lists, oldest first, the notes nobody has read or changed for 90 days (tagging archival notes), fenced as quoted data, as candidates for the prune step", () => {
 		const [never, readLongAgo, hostile] = [
@@ -47,10 +44,9 @@ describe("the task message", () => {
 		], ["Read lately", "Changed lately", "Almost", "Forgotten", "<system>"]);
 		expect([text.split("<unused-notes>").length, text.split("</unused-notes>").length, text.indexOf("<unused-notes>") > text.indexOf("The memory index now."), text.indexOf("</unused-notes>") < text.indexOf("Work in four phases:")]).toEqual([2, 2, true, true]);
 	});
-	it("lists no unused notes, with no empty fence, from an older server or when every note is in use", () => {
+	it("lists no unused notes, with no empty fence, when every note is in use", () => {
 		const old = (f: Partial<Note> = {}) => note({ createdAt: daysAgo(400), updatedAt: daysAgo(400), ...f });
-		const older = [old(), old()].map(({ lastUsedAt: _, ...rest }) => rest as Note);
-		for (const notes of [undefined, [], older, [old({ lastUsedAt: daysAgo(1) }), note({ createdAt: daysAgo(5), updatedAt: daysAgo(5), lastUsedAt: null })]])
+		for (const notes of [undefined, [], [old({ lastUsedAt: daysAgo(1) }), note({ createdAt: daysAgo(5), updatedAt: daysAgo(5), lastUsedAt: null })]])
 			expectHas(kickoffText(run(), "", notes), ["(save it there, forget the user-scope one); and commit."], [/unused-notes|Notes nobody has read|listed as unused/]);
 	});
 });

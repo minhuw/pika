@@ -15,7 +15,6 @@ import {
 	type BotHostBridge,
 	type ChildSessionHook,
 	checkProposeOnlyCommands,
-	checkStandingApprovalCommands,
 	clearProposeOnlyPolicy,
 	type GlobalSlotStore,
 	getBotBridge,
@@ -25,10 +24,8 @@ import {
 	getOrCreateProcessSingleton,
 	getOrCreateProposeOnlyPolicyRegistry,
 	getOrCreateSessionModesRegistry,
-	getOrCreateSwarmBoardsRegistry,
 	getStructuredUiRequest,
 	hasActiveProposeOnlyPolicies,
-	hasActiveStandingGrants,
 	hasAnySessionMode,
 	hasSessionMode,
 	notifyActiveDescendantsChanged,
@@ -416,6 +413,8 @@ describe("runtime-registry contract", () => {
 				optionalModules: ["council"],
 				sessionKind: "conversation",
 				conversationTools: { browser: true, mcp: false, memory: true, web: false },
+				memory: { autoDream: false, dreamIdleMinutes: 10, dreamModel: "anthropic/claude-haiku-4-5" },
+				relay: { sideAnswers: false, sideAnswerSeconds: 45 },
 			},
 			store,
 		);
@@ -427,26 +426,25 @@ describe("runtime-registry contract", () => {
 			memory: true,
 			web: false,
 		});
+		expect(getHostConfig(store)?.memory).toEqual({
+			autoDream: false,
+			dreamIdleMinutes: 10,
+			dreamModel: "anthropic/claude-haiku-4-5",
+		});
+		expect(getHostConfig(store)?.relay).toEqual({
+			sideAnswers: false,
+			sideAnswerSeconds: 45,
+		});
 		expect(resolveHostNodeHome(store)).toBe("/tmp/pika-node");
 		expect(resolveHostAgentDir(store)).toBe("/tmp/pika-node/agent");
-
-		setHostConfig({ pikaNodeHome: "/tmp/fallback-home" }, store);
-		expect(resolveHostNodeHome(store)).toBe("/tmp/fallback-home");
-		expect(resolveHostAgentDir(store)).toBeUndefined();
 
 		setHostConfig(undefined, store);
 		expect(getHostConfig(store)).toBeUndefined();
 	});
 
-	it("supports function and object structured UI bridges", async () => {
+	it("supports object structured UI bridges", async () => {
 		const store: GlobalSlotStore = {};
 		expect(getStructuredUiRequest(store)).toBeUndefined();
-
-		setStructuredUiBridge(async (kind, payload) => ({ kind, payload }), store);
-		expect(await getStructuredUiRequest(store)?.("confirm", { ok: true })).toEqual({
-			kind: "confirm",
-			payload: { ok: true },
-		});
 
 		const objBridge = {
 			prefix: "obj",
@@ -515,13 +513,11 @@ describe("runtime-registry contract", () => {
 		expect(getChildSessionHooks(store)).toEqual([hookC]);
 	});
 
-	it("evaluates propose-only policy command guards, fails closed on throws, and preserves deprecated aliases", () => {
+	it("evaluates propose-only policy command guards and fails closed on throws", () => {
 		const store: GlobalSlotStore = {};
 		expect(Symbol.keyFor(RUNTIME_REGISTRY_KEYS.proposeOnly)).toBe("pi-extensions.propose-only");
 		expect(hasActiveProposeOnlyPolicies(store)).toBe(false);
-		expect(hasActiveStandingGrants(store)).toBe(false);
 		expect(checkProposeOnlyCommands("git status", "/repo", store)).toBeUndefined();
-		expect(checkStandingApprovalCommands("git status", "/repo", store)).toBeUndefined();
 
 		setProposeOnlyPolicy(
 			{
@@ -535,10 +531,8 @@ describe("runtime-registry contract", () => {
 			store,
 		);
 		expect(hasActiveProposeOnlyPolicies(store)).toBe(true);
-		expect(hasActiveStandingGrants(store)).toBe(true);
 		expect(checkProposeOnlyCommands("git status", "/repo", store)).toBeUndefined();
 		expect(checkProposeOnlyCommands("git push origin main", "/repo", store)).toBe("No pushing in propose-only");
-		expect(checkStandingApprovalCommands("git push origin main", "/repo", store)).toBe("No pushing in propose-only");
 
 		const reg = getOrCreateProposeOnlyPolicyRegistry(store);
 		reg.policies.set("s2", {
@@ -600,13 +594,8 @@ describe("runtime-registry contract", () => {
 		expect(getBotBridge(store)).toBeUndefined();
 	});
 
-	it("creates and reuses swarm boards and generic process singletons", () => {
+	it("creates and reuses generic process singletons", () => {
 		const store: GlobalSlotStore = {};
-		const boards1 = getOrCreateSwarmBoardsRegistry(store);
-		const boards2 = getOrCreateSwarmBoardsRegistry(store);
-		expect(boards1).toBe(boards2);
-		expect(boards1.version).toBe(1);
-
 		const key = Symbol("test-singleton");
 		let calls = 0;
 		const a = getOrCreateProcessSingleton(key, () => ({ id: ++calls }), store);
@@ -623,7 +612,7 @@ describe("runtime-registry contract", () => {
 		expect("subagentsHostStop" in RUNTIME_REGISTRY_KEYS).toBe(false);
 		expect("herderHostStop" in RUNTIME_REGISTRY_KEYS).toBe(false);
 		expect("councilHostStop" in RUNTIME_REGISTRY_KEYS).toBe(false);
-		expect("swarmBoards" in RUNTIME_REGISTRY_KEYS).toBe(true);
+		expect("swarmBoards" in RUNTIME_REGISTRY_KEYS).toBe(false);
 
 		// Malformed objects missing required bridge methods are ignored cleanly.
 		store[RUNTIME_REGISTRY_KEYS.orchestration] = { getSnapshot: () => undefined };
@@ -648,11 +637,11 @@ describe("runtime-registry contract", () => {
 					listeners.delete(listener);
 				};
 			},
-			dispatchCommand: async (_sid, cmd) => ({ ok: cmd.action !== "set_selfdrive", snapshot }),
+			dispatchCommand: async (_sid, _cmd) => ({ ok: true, snapshot }),
 			stopTarget: async (_sid, target) => ({
 				ok: true,
 				stopped: true,
-				abortedIds: [target.workerId ?? target.subagentId ?? target.runId ?? target.councilId ?? "id"],
+				abortedIds: [target.workerId ?? target.runId ?? target.councilId ?? "id"],
 			}),
 			countActive: () => 2,
 		};

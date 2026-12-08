@@ -7,12 +7,12 @@ import { registerRelayCommand } from "./commands.ts";
 import { type ConnectionState, RelayConnection } from "./connection.ts";
 import { createMessaging } from "./messaging.ts";
 import { sessionModes } from "./modes.ts";
-import { type ActivePeer, applyPeerFrame, PEERS_TYPE, type PeerIdentity, peerUpdate, sameCwdPeersFromFrame } from "./peers.ts";
+import { PEERS_TYPE, peerUpdate } from "./peers.ts";
 import { cut, type HelloSession, MESSAGE_TYPE, RECEIVED_TYPE, RELAY_VERSION, timing } from "./protocol.ts";
 import { ROLE_TYPE, roleUpdate } from "./roles.ts";
 import { createRoomManager } from "./rooms.ts";
 import { join, leave, shared, syncHook } from "./shared.ts";
-import { blocked, createRelayState, cwdOf, describe, guard, offlineReason, selfPeer, supportedMode } from "./state.ts";
+import { blocked, createRelayState, cwdOf, describe, guard, offlineReason, supportedMode } from "./state.ts";
 import { createTools } from "./tools.ts";
 
 export type { RelayMessageDetails, RelayNoticeDetails } from "./state.ts";
@@ -91,13 +91,6 @@ export default function relayExtension(pi: ExtensionAPI): void {
 		evaluate();
 	}
 
-	function updatePeers(next: (self: PeerIdentity) => Map<string, ActivePeer>): void {
-		const self = selfPeer(state);
-		if (!self) return;
-		state.peers = next(self);
-		state.peerSource = "frames";
-	}
-
 	function onChange(connState: ConnectionState): void {
 		if (connState.kind !== "online") return;
 		if (typeof connState.welcome.device === "string" && connState.welcome.device) state.device = connState.welcome.device;
@@ -134,8 +127,6 @@ export default function relayExtension(pi: ExtensionAPI): void {
 				onMessage: guarded(messaging.receive),
 				onStatus: guarded(messaging.status),
 				onRoom: guarded(rooms.roomChanged),
-				onPeer: guarded((frame) => updatePeers((self) => applyPeerFrame(state.peers, frame, self))),
-				onPeers: guarded((frame) => updatePeers((self) => sameCwdPeersFromFrame(frame.items, self))),
 				onChange: guarded(onChange),
 				onUnsupported: guarded(onUnsupported),
 			});
@@ -159,7 +150,6 @@ export default function relayExtension(pi: ExtensionAPI): void {
 		state.roomsGeneration++;
 		state.device = undefined;
 		state.peers = undefined;
-		state.peerSource = undefined;
 		clearSideState();
 		state.transcript.clear();
 		state.running.clear();

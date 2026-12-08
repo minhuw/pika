@@ -138,7 +138,7 @@ async function mintLoopbackPkce(baseUrl: string, cookie: string, clientName: str
 		const postRes = await fetch(authUrl, {
 			method: "POST",
 			headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
-			body: new URLSearchParams({ approve: "1", _csrf: csrf }).toString(),
+			body: new URLSearchParams({ approve: "1", csrf_token: csrf }).toString(),
 			redirect: "manual",
 		});
 		checkEqual(postRes.status, 302, "POST /auth/client/authorize redirects to loopback");

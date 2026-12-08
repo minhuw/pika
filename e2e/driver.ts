@@ -1,9 +1,10 @@
 // pika end to end: real Pi runtime (Subagents, Herder, pika) uploading to the real pika binary across an outage
 // and restart, Step 0a inline_timing_v1 + deduplicated context snapshots, Chrome viewer + trajectory + ContextDrawer,
 // two-node Relay v2, RFC-002/004/006 owner auth + encrypted pika-node agent.* RPC, and join-tickets/nodes/sessions/rate-limit.
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { setHostConfig } from "@pika/agent-modules/runtime-registry";
 import { allEntries, ReadApi, type Entry, type RunDetail, type SessionDetail, type Turn } from "./api.ts";
 import { checkBrowserSessions, checkLoginRateLimit, checkNodeJoinFlow, checkNodes, checkRename, type NewMachine } from "./auth.ts";
 import { checkViewer, openBrowser, type Ui } from "./browser.ts";
@@ -80,10 +81,10 @@ async function main(): Promise<void> {
 	const cwd = join(root, "demo");
 	for (const dir of [agentDir, sessionDir, cwd]) mkdirSync(dir, { recursive: true });
 
-	const restoreEnv = saveEnv(["PI_CODING_AGENT_DIR", "HOME", "PIKA_URL", "PIKA_TOKEN", "PIKA_DISABLED"]);
+	const restoreEnv = saveEnv(["PI_CODING_AGENT_DIR", "HOME", "PIKA_DISABLED"]);
 	process.env.PI_CODING_AGENT_DIR = agentDir;
-	for (const name of ["PIKA_URL", "PIKA_TOKEN", "PIKA_DISABLED"]) delete process.env[name];
-	writeFileSync(join(agentDir, "pika.json"), JSON.stringify({ url: server.url, token: env("PIKA_E2E_TOKEN_LAPTOP"), enabled: true }));
+	delete process.env.PIKA_DISABLED;
+	setHostConfig({ url: server.url, token: env("PIKA_E2E_TOKEN_LAPTOP") });
 
 	createProject(cwd);
 	const provider = await new MockProvider().start();
@@ -102,18 +103,6 @@ async function main(): Promise<void> {
 	let pi: Pi | undefined;
 	try {
 		pi = await startPi({ cwd, agentDir, sessionDir, provider, local });
-		// Wait for the fresh agentDir's uploader to finish its initial /api/health probe before call #1.
-		const serverInfoPath = join(agentDir, "pika", "server.json");
-		await waitFor(() => {
-			if (!existsSync(serverInfoPath)) return false;
-			try {
-				const info = JSON.parse(readFileSync(serverInfoPath, "utf8")) as { features?: unknown };
-				return Array.isArray(info.features) && info.features.includes("inline_timing_v1");
-			} catch {
-				return false;
-			}
-		}, 10_000, "pika uploader to discover inline_timing_v1");
-		await sleep(25);
 		const mainId = pi.session.sessionId;
 		log(`main session ${mainId} (inline_timing_v1=true)`);
 		for (const prompt of [PROMPTS.inspect, PROMPTS.delegate, PROMPTS.herder]) {
@@ -242,13 +231,14 @@ async function main(): Promise<void> {
 	} finally {
 		watcher.stop();
 		await pi?.shutdown();
+		setHostConfig(undefined);
 		await provider.stop();
 		restoreEnv();
 	}
 }
 
 /**
- * A second machine, with its own agent dir and no `pika.json`, joins via a cookie-minted `pkt_` ticket
+ * A second machine, with its own agent dir and no host-config, joins via a cookie-minted `pkt_` ticket
  * from the Nodes page's Add Node modal; the browser renames it, toggles read access, revokes it, and signs out;
  * the login rate limit comes last, since every client here is 127.0.0.1.
  */
@@ -269,13 +259,19 @@ async function checkAuth(
 	const sessions = join(options.machineRoot, "sessions");
 	for (const dir of [agent, sessions]) mkdirSync(dir, { recursive: true });
 	process.env.PI_CODING_AGENT_DIR = agent;
+	setHostConfig(undefined);
 	const ui = new ScriptedUI();
 	const { notify, input, select } = ui.context();
+	const openPi = () => startPi({ cwd: options.cwd, agentDir: agent, sessionDir: sessions, provider: options.provider, local: options.local, dialogs: { notify, input, select } });
 	const machine: NewMachine = {
 		agentDir: agent,
 		ui,
 		secrets: [env("PIKA_E2E_TOKEN_LAPTOP"), env("PIKA_E2E_TOKEN_DESKTOP")],
-		pi: await startPi({ cwd: options.cwd, agentDir: agent, sessionDir: sessions, provider: options.provider, local: options.local, dialogs: { notify, input, select } }),
+		pi: await openPi(),
+		async restart() {
+			await machine.pi.shutdown();
+			machine.pi = await openPi();
+		},
 	};
 	const t = { url: options.serverUrl, password: options.password, api: options.api, device: PAIRED_DEVICE, renamed: RENAMED_DEVICE };
 	try {
@@ -286,6 +282,7 @@ async function checkAuth(
 		checkEqual(machine.pi.errors, [], "extension errors on the joined machine");
 	} finally {
 		await machine.pi.shutdown();
+		setHostConfig(undefined);
 		process.env.PI_CODING_AGENT_DIR = options.agentDir;
 	}
 	await checkBrowserSessions(browser, t);

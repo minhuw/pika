@@ -596,12 +596,34 @@ async function startSelfCheckServer(tokens: Record<string, string>): Promise<{
 			return;
 		}
 
+		if (method === "GET" && path === "/api/v1/settings/publishing") {
+			const counts = new Map<string, number>();
+			for (const s of sessions.values()) counts.set(s.project, (counts.get(s.project) ?? 0) + 1);
+			sendJson(res, 200, {
+				projects: [...counts.entries()].map(([project, sessionCount]) => ({
+					project,
+					projectKey: `repo:https://example.test/${project}`,
+					sessionCount,
+					hiddenCount: 0,
+					published: publishedProjects.has(project),
+				})),
+			});
+			return;
+		}
+
 		if (method === "PATCH" && path === "/api/v1/settings/publishing") {
 			const raw = await readReqBody(req);
-			const body = JSON.parse(raw.toString("utf8")) as { project: string; published: boolean };
-			if (body.published) publishedProjects.add(body.project);
-			else publishedProjects.delete(body.project);
-			sendJson(res, 200, { projects: [...publishedProjects].map((p) => ({ project: p, published: true })) });
+			const body = JSON.parse(raw.toString("utf8")) as { projectKey: string; published: boolean };
+			const project = body.projectKey.replace(/^repo:https:\/\/example\.test\//, "");
+			if (body.published) publishedProjects.add(project);
+			else publishedProjects.delete(project);
+			sendJson(res, 200, {
+				projects: [...publishedProjects].map((p) => ({
+					project: p,
+					projectKey: `repo:https://example.test/${p}`,
+					published: true,
+				})),
+			});
 			return;
 		}
 

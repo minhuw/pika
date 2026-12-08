@@ -5,9 +5,8 @@ import { parseMagpieGatewayOrigin } from "../gateway-url.ts";
 import { abortable, isRecord as isJsonObject, readBoundedBytes, streamBoundedResponse } from "../http-stream.ts";
 import { markMagpieUsage } from "../pricing.ts";
 
-// Keep the persisted discriminator so existing v1/v2 sessions remain replayable.
+// Keep the persisted discriminator so v2 sessions remain replayable.
 export const NATIVE_COMPACTION_KIND = "cliproxyapi-openai-native-compaction";
-const LEGACY_VERSION = 1;
 export const NATIVE_COMPACTION_VERSION = 2;
 export const MAX_RETRY_DELAY_MS = 30_000;
 export const DEFAULT_REMOTE_COMPACTION_TIMEOUT_MS = 120_000;
@@ -22,14 +21,13 @@ const MAX_REMOTE_RETRIES = 2;
 
 type JsonObject = Record<string, unknown>;
 export type ResponseItem = JsonObject & { type?: string };
-type VersionInfo =
-	| { version: typeof LEGACY_VERSION; endpoint: "responses/compact" }
-	| { version: typeof NATIVE_COMPACTION_VERSION; endpoint: "responses" };
 export type NativeCompactionDetails = {
 	kind: typeof NATIVE_COMPACTION_KIND;
+	version: typeof NATIVE_COMPACTION_VERSION;
+	endpoint: "responses";
 	modelKey: string;
 	replacementHistory: ResponseItem[];
-} & VersionInfo;
+};
 type NativeCheckpoint = { entryIndex: number; entryId: string; details: NativeCompactionDetails };
 export type CheckpointLookup =
 	| { status: "none" }
@@ -185,18 +183,23 @@ export function buildRemoteCompactionV2ReplacementHistory(input: ResponseItem[],
 	return [...retained.reverse(), clone(compactionItem)];
 }
 function parseDetails(value: unknown): NativeCompactionDetails | undefined {
-	if (!isJsonObject(value) || value.kind !== NATIVE_COMPACTION_KIND || typeof value.modelKey !== "string") return undefined;
-	const v1 = value.version === LEGACY_VERSION && value.endpoint === "responses/compact";
-	if (!v1 && !(value.version === NATIVE_COMPACTION_VERSION && value.endpoint === "responses")) return undefined;
+	if (
+		!isJsonObject(value) ||
+		value.kind !== NATIVE_COMPACTION_KIND ||
+		value.version !== NATIVE_COMPACTION_VERSION ||
+		value.endpoint !== "responses" ||
+		typeof value.modelKey !== "string"
+	) {
+		return undefined;
+	}
 	try {
-		const base = {
-			kind: NATIVE_COMPACTION_KIND as typeof NATIVE_COMPACTION_KIND,
+		return {
+			kind: NATIVE_COMPACTION_KIND,
+			version: NATIVE_COMPACTION_VERSION,
+			endpoint: "responses",
 			modelKey: value.modelKey,
 			replacementHistory: validateReplacementHistory(value.replacementHistory),
 		};
-		return v1
-			? { ...base, version: LEGACY_VERSION, endpoint: "responses/compact" }
-			: { ...base, version: NATIVE_COMPACTION_VERSION, endpoint: "responses" };
 	} catch {
 		return undefined;
 	}
@@ -344,11 +347,7 @@ export function resolveCompactUrl(baseUrl: string | undefined): string {
 		if (parsed.reason === "invalid-url") throw new Error("The native Responses model has an invalid base URL.");
 		if (parsed.reason === "unsafe-origin")
 			throw new Error("The native Responses model base URL must be an HTTP(S) origin or /v1 URL without credentials, query, or fragment.");
-		throw new Error(
-			/\/responses\/compact\/?$/.test(parsed.url.pathname)
-				? "The legacy /responses/compact endpoint is unsafe with native Responses; use the Magpie gateway origin or /v1 base URL."
-				: "The native Responses model base URL must be an HTTP(S) origin, optionally ending in /v1.",
-		);
+		throw new Error("The native Responses model base URL must be an HTTP(S) origin, optionally ending in /v1.");
 	}
 	return `${parsed.origin}/v1/responses`;
 }

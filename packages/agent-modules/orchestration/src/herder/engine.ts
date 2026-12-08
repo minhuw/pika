@@ -334,11 +334,6 @@ export function createHerderStepExecutor(deps: HerderStepExecutorDeps): HerderSt
 			deps.onStepUpdate?.(update);
 		} catch {}
 	};
-	const safeRemove = (path: string) => {
-		try {
-			vcs.removeWorktree(path);
-		} catch {}
-	};
 	const storedText = (text: string) => (text.length <= INLINE_TEXT_LIMIT ? { text } : { textRef: store.outputs.put(text) });
 
 	const runGates = async (
@@ -800,10 +795,6 @@ export function createHerderStepExecutor(deps: HerderStepExecutorDeps): HerderSt
 		const label = opts.label ?? key;
 		const phase = opts.phase ?? ctx.phase?.();
 
-		if (found.kind === "hit" || found.kind === "adopt") {
-			const legacyPath = worktreePath(vcs.commonDir(), runId, `step-${key}`);
-			if (existsSync(legacyPath)) safeRemove(legacyPath);
-		}
 		if (found.kind === "hit") {
 			if (stats) stats.reused++;
 			const res = fromCompletion(found.completion, true);

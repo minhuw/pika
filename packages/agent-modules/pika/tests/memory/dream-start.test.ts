@@ -18,7 +18,7 @@ it("input while the repository is resolved sends no lease request", async () => 
 it("/memory status and /memory dream catch URL-embedded credentials in pre-flight", async () => {
 	setCredentials(env.pika.url.replace("http://", "http://alice:secret@"));
 	const entered = gate.entered;
-	const expected = "pika's server URL contains a user name or password; remove them from PIKA_URL or the url in pika.json";
+	const expected = "pika's server URL contains a user name or password; remove them from the configured server URL";
 	await env.cmd("status"); expectHas(env.lastMsg, [`This session cannot dream: ${expected}.`], [/alice|secret/]);
 	await env.cmd("dream");
 	expect([env.lastNote, gate.entered, env.leases(), env.spawner.children]).toEqual([{ message: `pika memory: no dream: ${expected}.`, type: "warning" }, entered, [], []]);

@@ -173,10 +173,12 @@ describe("Herder unified engine on WorkerRuntime", () => {
 		await h.emitLifecycle("session_start", { reason: "startup" });
 
 		const reviewKinds: string[] = [];
-		setStructuredUiBridge(async (kind, payload: any) => {
-			reviewKinds.push(`${kind}:${payload?.variant ?? "picker"}`);
-			if (kind === "findings_picker") return { selected: ["1"], note: "focus on #1" };
-			return { choice: "approve", approved: true };
+		setStructuredUiBridge({
+			request: async (kind, payload: any) => {
+				reviewKinds.push(`${kind}:${payload?.variant ?? "picker"}`);
+				if (kind === "findings_picker") return { selected: ["1"], note: "focus on #1" };
+				return { choice: "approve", approved: true };
+			},
 		});
 
 		const tool = h.tools.get("herder");

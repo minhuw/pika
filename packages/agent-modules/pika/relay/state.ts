@@ -1,4 +1,4 @@
-import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { loadRelaySettings } from "../config.ts";
 import { credentialsRegistry } from "../credentials.ts";
 import { cwdOf, foldSpaces, isConversation, isTopLevelMode, omitUndefined } from "../util.ts";
@@ -50,7 +50,6 @@ export interface RelayState {
 	rooms?: Map<string, RelayRoom>;
 	roomsGeneration: number;
 	peers?: Map<string, ActivePeer>;
-	peerSource?: "rooms" | "sessions" | "frames";
 }
 
 export function createRelayState(): RelayState {
@@ -82,7 +81,7 @@ export const waiting = (state: RelayState, peer: string): boolean =>
 	[...state.unread.values()].some((entry) => entry.peer === peer && !entry.soon);
 
 export const sideSettings = (state: RelayState): { on: boolean; afterMs: number } => {
-	const settings = loadRelaySettings(getAgentDir());
+	const settings = loadRelaySettings();
 	return { on: state.sideOverride ?? settings.sideAnswers, afterMs: settings.sideAnswerSeconds * 1000 };
 };
 
@@ -127,7 +126,7 @@ export function blocked(state: RelayState, starting = false): string | undefined
 	if (!state.decided && !starting) return "the session is still starting";
 	if (state.off) return "relay is off for this session (/relay off); /relay on reconnects it";
 	const current = credentialsRegistry().current;
-	if (!current) return "pika is not logged in or is disabled; run /pika login";
+	if (!current) return "pika is not configured or is disabled";
 	const cwd = cwdOf(state.ctx);
 	if (current.isExcluded(cwd)) return `${cwd} is excluded by pika's exclude list`;
 	return undefined;

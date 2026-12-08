@@ -1,5 +1,5 @@
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, vi } from "vitest";
@@ -9,6 +9,7 @@ import {
 	createAgentSessionFromServices, createAgentSessionRuntime, createAgentSessionServices, ModelRuntime, SessionManager, SettingsManager,
 	type AgentSession, type AgentSessionRuntime, type CreateAgentSessionRuntimeFactory, type ExtensionContext, type ExtensionFactory, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
+import { type RuntimeHostConfig, setHostConfig } from "../../../runtime-registry.ts";
 import { isExcluded } from "../../config.ts";
 import { type CredentialsRegistry, credentialsRegistry } from "../../credentials.ts";
 import { MockIngest, TOKEN as INGEST_TOKEN } from "./ingest-server.ts";
@@ -33,7 +34,8 @@ export class Workspace {
 	static async create(options: WorkspaceOptions = {}): Promise<Workspace> {
 		const ws = new Workspace(await mkdtemp(join(tmpdir(), options.prefix ?? "pi-pika-")), options.project ?? "project", options.onCleanup);
 		for (const dir of [ws.agentDir, ws.sessionDir, ws.cwd]) await mkdir(dir, { recursive: true });
-		for (const name of ["PIKA_URL", "PIKA_TOKEN", "PIKA_DISABLED", ...(options.clearEnv ?? [])]) delete process.env[name];
+		for (const name of ["PIKA_DISABLED", ...(options.clearEnv ?? [])]) delete process.env[name];
+		setHostConfig(undefined);
 		process.env.PI_CODING_AGENT_DIR = ws.agentDir;
 		return ws;
 	}
@@ -41,12 +43,17 @@ export class Workspace {
 	get sessionDir() { return join(this.root, "sessions"); }
 	get cwd() { return join(this.root, this.project); }
 	get pikaDir() { return join(this.agentDir, "pika"); }
-	async configure(config: Record<string, unknown> | undefined): Promise<void> {
-		if (config === undefined) await rm(join(this.agentDir, "pika.json"), { force: true });
-		else await writeFile(join(this.agentDir, "pika.json"), JSON.stringify(config));
+	async configure(config: RuntimeHostConfig | undefined): Promise<void> {
+		setHostConfig(config);
 	}
-	enable(url: string, extra: Record<string, unknown> = {}): Promise<void> { return this.configure({ url, token: INGEST_TOKEN, ...extra }); }
-	async cleanup(): Promise<void> { this.onCleanup?.(); await rm(this.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
+	enable(url: string, extra: Partial<RuntimeHostConfig> = {}): Promise<void> {
+		return this.configure({ url, token: INGEST_TOKEN, ...extra });
+	}
+	async cleanup(): Promise<void> {
+		setHostConfig(undefined);
+		this.onCleanup?.();
+		await rm(this.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	}
 }
 
 export interface CredentialsOptions {
@@ -152,7 +159,6 @@ export async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs
 	}
 }
 
-export const exitedPid = (): number => spawnSync(process.execPath, ["-e", ""]).pid!;
 export const readText = (path: string): Promise<string> => readFile(path, "utf8");
 export const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 export const jsonlEntries = async (file: string): Promise<Record<string, any>[]> =>

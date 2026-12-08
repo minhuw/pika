@@ -31,7 +31,7 @@ export function registerRelayCommand(pi: ExtensionAPI, state: RelayState, deps: 
 		const connState = state.connection?.state;
 		const lines = [
 			reason ? `Relay is offline: ${reason}.` : `Relay is online${connState?.kind === "online" ? ` as device ${deviceLabel(connState.welcome)}` : ""}.`,
-			`Server: ${current ? current.url : "none (pika is not logged in)"}`,
+			`Server: ${current ? current.url : "none (pika is not configured)"}`,
 			`This session: ${state.sessionId ?? context.sessionManager.getSessionId()}`,
 		];
 		if (!reason) {
@@ -104,7 +104,7 @@ export function registerRelayCommand(pi: ExtensionAPI, state: RelayState, deps: 
 				const line = side.on
 					? `Side answers are on: while this session is busy, another session's message that stays unread for ${side.afterMs / 1000} s is answered beside the turn.`
 					: "Side answers are off.";
-				context.ui.notify(`${line}${rest[0] ? " This holds for this session; relay.sideAnswers in pika.json sets the default." : ""}`, "info");
+				context.ui.notify(`${line}${rest[0] ? " This holds for this session; relay.sideAnswers in host config sets the default." : ""}`, "info");
 			} else if (command === "off" && !rest.length) {
 				state.off = true;
 				guard(() => deps.evaluate());

@@ -71,7 +71,7 @@ it("stays offline with PI_RELAY_DISABLED=1, in an excluded cwd, and without cred
 	const unconfigured = await s.noted({ waitOnline: false });
 	await sleep(300);
 	const text = (await unconfigured.note()).message;
-	expect([text, text, text, s.relay.upgrades]).toEqual([expect.stringMatching(/^Relay is offline: pika is not logged in or is disabled; run \/pika login\./), expect.stringContaining("Server: none (pika is not logged in)"), expect.stringContaining(`This session: ${unconfigured.id}`), []]);
+	expect([text, text, text, s.relay.upgrades]).toEqual([expect.stringMatching(/^Relay is offline: pika is not configured or is disabled\./), expect.stringContaining("Server: none (pika is not configured)"), expect.stringContaining(`This session: ${unconfigured.id}`), []]);
 });
 
 it("stays offline with an unsupported server and notifies once per process", async () => {

@@ -871,21 +871,20 @@ export interface RunStore {
 	state(): RunState;
 	renderProgress(tasks?: readonly ProgressPlanTask[]): void;
 	writeLaunchSpec(spec: unknown): { launch: number; path: string };
-	writeScript(source: string): { launch: number; path: string };
 }
 
 function createStore(runId: string, paths: RunPaths): RunStore {
 	const journal = new Journal(paths.journal);
-	const allocateLaunchFile = (ext: "json" | "js", content: string): { launch: number; path: string } => {
+	const allocateLaunchFile = (content: string): { launch: number; path: string } => {
 		mkdirSync(paths.scripts, { recursive: true });
 		let launch = 1;
 		for (const name of readdirSync(paths.scripts)) {
-			const m = /^(\d+)\.(?:json|js)$/.exec(name);
+			const m = /^(\d+)\.json$/.exec(name);
 			if (m) launch = Math.max(launch, Number(m[1]) + 1);
 		}
 		for (const n of self.state().launches.keys()) launch = Math.max(launch, n + 1);
 		for (; ; launch++) {
-			const path = join(paths.scripts, `${launch}.${ext}`);
+			const path = join(paths.scripts, `${launch}.json`);
 			try {
 				writeSynced(path, content, "wx");
 				return { launch, path };
@@ -905,10 +904,7 @@ function createStore(runId: string, paths: RunPaths): RunStore {
 			writeAtomic(paths.progress, renderProgress(self.state(), tasks));
 		},
 		writeLaunchSpec(spec) {
-			return allocateLaunchFile("json", `${JSON.stringify(spec, null, 2)}\n`);
-		},
-		writeScript(source) {
-			return allocateLaunchFile("js", source);
+			return allocateLaunchFile(`${JSON.stringify(spec, null, 2)}\n`);
 		},
 	};
 	return self;

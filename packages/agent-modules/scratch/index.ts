@@ -18,7 +18,6 @@ import {
 	extractAgentDesktopWriteTargets,
 	extractScratchNameFromPath,
 	inspectBashCommand,
-	legacyPolicyFilePath,
 	normalizeAgentDesktopCwd,
 	normalizeFileToolPath,
 	policyFilePath,
@@ -32,7 +31,6 @@ import {
 	assertScratchQuota,
 	heldScratchNames,
 	inspectScratchSafety,
-	legacyRegistryFilePath,
 	markSessionScratchClosed,
 	readRegistry,
 	registryFilePath,
@@ -146,7 +144,7 @@ function addSessionAllowedPath(ctx: ExtensionContext, allowedPath: string): void
 }
 
 function managedStateFiles(cwd: string): string[] {
-	return [policyFilePath(cwd), registryFilePath(cwd), legacyPolicyFilePath(cwd), legacyRegistryFilePath(cwd), projectGitFilePath(cwd)];
+	return [policyFilePath(cwd), registryFilePath(cwd), projectGitFilePath(cwd)];
 }
 
 function findManagedStateFile(targetPaths: string[], cwd: string): string | undefined {
@@ -589,7 +587,7 @@ export default function scratchExtension(pi: ExtensionAPI): void {
 			}
 			const lines = reports.map(
 				(r) =>
-					`- ${r.entry.name}${r.entry.legacy ? " (legacy)" : ""} [${r.status}] (${r.reasons.join(", ")}) — ${r.entry.path}${r.entry.purpose ? ` (${r.entry.purpose})` : ""}`,
+					`- ${r.entry.name} [${r.status}] (${r.reasons.join(", ")}) — ${r.entry.path}${r.entry.purpose ? ` (${r.entry.purpose})` : ""}`,
 			);
 			return textToolResult(`Scratch directories in ${scratchDir(ctx.cwd)}:\n${lines.join("\n")}`, {
 				action: "list",
@@ -598,8 +596,8 @@ export default function scratchExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	async function handleScratchCommand(args: string, ctx: ExtensionCommandContext, commandName: "scratch" | "workspace"): Promise<void> {
-		pi.appendEntry("pi-extensions.command", { command: commandName, kind: "extension", extension: "scratch" });
+	async function handleScratchCommand(args: string, ctx: ExtensionCommandContext): Promise<void> {
+		pi.appendEntry("pi-extensions.command", { command: "scratch", kind: "extension", extension: "scratch" });
 		const trimmed = args.trim();
 		const tokens = trimmed ? trimmed.split(/\s+/) : [];
 		const subcommand = (tokens[0] ?? "list").toLowerCase();
@@ -615,7 +613,7 @@ export default function scratchExtension(pi: ExtensionAPI): void {
 							`Scratch directories in ${scratchDir(ctx.cwd)}:`,
 							...reports.map(
 								(r) =>
-									`  ${r.entry.name}${r.entry.legacy ? " [legacy]" : ""}: ${r.status} (${r.reasons.join(", ")}, ${formatBytes(r.sizeBytes)})${r.entry.purpose ? ` — ${r.entry.purpose}` : ""} [${r.entry.path}]`,
+									`  ${r.entry.name}: ${r.status} (${r.reasons.join(", ")}, ${formatBytes(r.sizeBytes)})${r.entry.purpose ? ` — ${r.entry.purpose}` : ""} [${r.entry.path}]`,
 							),
 						];
 			const allowedCombined = [...new Set([...policy.allowedPaths, ...getEffectiveSessionAllowedPaths(ctx)])];
@@ -707,15 +705,6 @@ export default function scratchExtension(pi: ExtensionAPI): void {
 	pi.registerCommand("scratch", {
 		description:
 			"Manage project scratch directories and external path permissions: /scratch [list | gc [--dry-run] [--yes] [--all] | allow <path> | deny <path> | pin <name> | unpin <name>]",
-		handler: (args, ctx) => handleScratchCommand(args, ctx, "scratch"),
-	});
-
-	// Hidden transition-compatibility alias for one release cycle (RFC-008 §4.4).
-	pi.registerCommand("workspace", {
-		description: "Deprecated alias for /scratch; use /scratch instead",
-		handler: async (args, ctx) => {
-			ctx.ui.notify("Deprecated: /workspace has been renamed to /scratch. Use /scratch instead.", "warning");
-			await handleScratchCommand(args, ctx, "workspace");
-		},
+		handler: (args, ctx) => handleScratchCommand(args, ctx),
 	});
 }

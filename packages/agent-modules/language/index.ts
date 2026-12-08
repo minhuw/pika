@@ -160,12 +160,9 @@ function readBranch(ctx: ExtensionContext): LanguageState {
  * The text of the latest switch or reset message the model can see. Pi's projection is the context of the next request:
  * the current branch, with the entries before the latest compaction's kept boundary replaced by its summary and with
  * context edits applied. A message on another branch, or one that a compaction or an edit dropped, is not in it.
- * Pi 1.3 and 1.4 have no projection; there nothing counts as visible, so every run gets the message, as it did before.
  */
 function visibleStateText(ctx: ExtensionContext): string | undefined {
-	const manager: Partial<Pick<ExtensionContext["sessionManager"], "buildSessionProjection">> = ctx.sessionManager;
-	if (typeof manager.buildSessionProjection !== "function") return undefined;
-	for (const message of manager.buildSessionProjection().messages.toReversed()) {
+	for (const message of ctx.sessionManager.buildSessionProjection().messages.toReversed()) {
 		if (message.role === "custom" && message.customType === ENTRY && typeof message.content === "string" && isStateText(message.content)) return message.content;
 	}
 	return undefined;

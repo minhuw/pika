@@ -51,9 +51,6 @@ export interface RoomMember extends Target { cwd?: string; model?: string; state
 export interface RoomMessage extends BaseMessage { seq: number; room: string; mentions: string[]; notified: Target[]; at: string | number }
 export interface RelayRoom { name: string; topic?: string; createdAt: string | number; updatedAt: string | number; messageCount: number; members: RoomMember[]; lastMessage?: RoomMessage; representative?: string }
 export interface RoomFrame { type: "room"; room: string; representative?: string; at: string | number }
-export interface PeerMember extends Target { device: string; cwd: string; state?: SessionState }
-export interface PeerFrame { type: "peer"; action: "joined" | "left"; peer: PeerMember; at?: string | number }
-export interface PeersFrame { type: "peers"; items: PeerMember[]; at?: string | number }
 export interface RelayRoomDetail { room: RelayRoom; messages: RoomMessage[] }
 
 export function wsUrl(base: string, path: string): string {

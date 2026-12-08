@@ -3,10 +3,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, createWriteStream, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import type { RuntimeHostConfig } from "@pika/agent-modules/runtime-registry";
 import { check, sleep, waitFor } from "./util.ts";
 
 const CLI = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "bundle", "cli.js");
+const HOST_CONFIG_PRELOAD_URL = pathToFileURL(join(import.meta.dirname, "host-config-preload.mjs")).href;
 
 export interface SessionEntry {
 	type: string;
@@ -32,7 +34,7 @@ export interface RpcPiOptions {
 	/** Names the process in logs. */
 	label: string;
 	cwd: string;
-	/** The isolated agent dir, holding `models.json` and `pika.json`. */
+	/** The isolated agent dir, holding `models.json` and `settings.json`. */
 	agentDir: string;
 	sessionDir: string;
 	/** Absolute paths of the extensions to load, and nothing else. */
@@ -44,13 +46,15 @@ export interface RpcPiOptions {
 	/** Each process's pid is appended here, so the script's trap stops it on any exit. */
 	pidFile: string;
 	logFile: string;
+	/** Optional host-injected Pika runtime config (loaded via `--import host-config-preload.mjs`). */
+	hostConfig?: RuntimeHostConfig;
 	/** Override the Pi CLI script (e.g. `FAUX_PI_RPC_PATH` for deterministic offline RPC). */
 	cliPath?: string;
 	/** Extra Node/CLI flags placed before `cliPath`. */
 	cliArgs?: string[];
 	/** Extra environment variables for the child process. */
 	env?: Record<string, string>;
-	/** When true, keep `PIKA_*` / `PI_RELAY_DISABLED` from parent env. */
+	/** When true, keep `PIKA_DISABLED` / `PI_RELAY_DISABLED` from parent env. */
 	inheritPikaEnv?: boolean;
 }
 
@@ -77,19 +81,23 @@ export class RpcPi {
 	}
 
 	async start(): Promise<void> {
-		const { cwd, agentDir, sessionDir, extensions, provider, model, name, pidFile, logFile, cliPath, cliArgs, env: extraEnv, inheritPikaEnv } = this.options;
+		const { cwd, agentDir, sessionDir, extensions, provider, model, name, pidFile, logFile, hostConfig, cliPath, cliArgs, env: extraEnv, inheritPikaEnv } = this.options;
 		for (const dir of [cwd, agentDir, sessionDir]) mkdirSync(dir, { recursive: true });
 		const targetCli = cliPath ?? CLI;
+		const preloadArgs = hostConfig ? ["--import", HOST_CONFIG_PRELOAD_URL] : [];
 		const prefixArgs = cliArgs ?? [];
 		const args = [
+			...preloadArgs,
 			...prefixArgs,
 			targetCli, "--mode", "rpc", "--provider", provider, "--model", model, "--name", name, "--session-dir", sessionDir,
 			"--no-extensions", ...extensions.flatMap((path) => ["-e", path]),
 			"--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-mcp", "--offline",
 		];
 		const env: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1", ...extraEnv };
+		if (hostConfig) env.PIKA_E2E_HOST_CONFIG = JSON.stringify(hostConfig);
+		else delete env.PIKA_E2E_HOST_CONFIG;
 		if (!inheritPikaEnv) {
-			for (const key of ["PIKA_URL", "PIKA_TOKEN", "PIKA_DISABLED", "PI_RELAY_DISABLED"]) delete env[key];
+			for (const key of ["PIKA_DISABLED", "PI_RELAY_DISABLED"]) delete env[key];
 		}
 		const child = spawn(process.execPath, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
 		this.child = child;
@@ -208,10 +216,10 @@ export class RpcPi {
 	}
 }
 
-/** An agent dir with a provider for the mock endpoint and pika logged in as one device. */
+/** An agent dir with a provider for the mock endpoint (pass Pika credentials via `RpcPiOptions.hostConfig`). */
 export function agentDirFor(
 	agentDir: string,
-	options: { provider: string; model: string; baseUrl: string; pikaUrl: string; token: string; extraConfig?: Record<string, unknown> },
+	options: { provider: string; model: string; baseUrl: string },
 ): void {
 	mkdirSync(agentDir, { recursive: true });
 	writeFileSync(join(agentDir, "models.json"), JSON.stringify({
@@ -223,5 +231,4 @@ export function agentDirFor(
 		},
 	}, null, "\t"));
 	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ retry: { enabled: false } }));
-	writeFileSync(join(agentDir, "pika.json"), JSON.stringify({ url: options.pikaUrl, token: options.token, enabled: true, ...options.extraConfig }), { mode: 0o600 });
 }

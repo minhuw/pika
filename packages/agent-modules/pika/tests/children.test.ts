@@ -5,7 +5,7 @@ import { expect, it } from "vitest";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import pikaExtension, { captureExtension, CHILD_SESSION_HOOKS, SESSION_LINK_TYPE, type ChildSessionHook } from "../index.ts";
-import { ingestSuite, readText, sleep, waitFor } from "./support/runtime.ts";
+import { ingestSuite, jsonlEntries, readText, sleep } from "./support/runtime.ts";
 
 const env = ingestSuite();
 const registered = () => [...((globalThis as Record<symbol, Set<ChildSessionHook> | undefined>)[CHILD_SESSION_HOOKS] ?? [])];
@@ -22,7 +22,7 @@ async function openExcludedAndMain() {
 	return { excluded, main };
 }
 
-it("registers a child-session hook whose factory captures the child as its own stream, link entry included", async () => {
+it("registers a child-session hook whose factory captures the child as its own stream, link entry and inline timing included", async () => {
 	await env.workspace.enable(env.ingest.url);
 	expect(registered()).toEqual([]);
 	const main = await env.open({ extensions: [pikaExtension] });
@@ -35,9 +35,14 @@ it("registers a child-session hook whose factory captures the child as its own s
 	main.faux.appendResponses([fauxAssistantMessage("child")]); await child.session.prompt("child prompt");
 	const key = await env.waitUploaded(child, 5_000, "child upload");
 	const linkLine = env.ingest.data(key)!.trim().split("\n").find((l) => l.includes("pi-extensions.session-link"))!;
-	await waitFor(() => env.ingest.sessionRequests(child.session.sessionId).length === 1, 5_000, "child request");
-	expect([JSON.parse(linkLine), (await readText(child.session.sessionFile!)).split("\n").includes(linkLine), child.errors])
-		.toEqual([expect.objectContaining({ type: "custom", customType: "pi-extensions.session-link", data: link }), true, []]);
+	const entries = await jsonlEntries(child.session.sessionFile!);
+	expect([
+		JSON.parse(linkLine),
+		(await readText(child.session.sessionFile!)).split("\n").includes(linkLine),
+		entries.filter((e) => e.customType === "pi-extensions.timing").length,
+		entries.filter((e) => e.customType === "pi-extensions.context-snapshot").length,
+		child.errors,
+	]).toEqual([expect.objectContaining({ type: "custom", customType: "pi-extensions.session-link", data: link }), true, 1, 1, []]);
 	await child.shutdown();
 	expect(hookNames()).toEqual(["pika", "relay"]);
 	await env.waitUploaded(main, 5_000, "parent upload");
@@ -51,12 +56,14 @@ it("captures once, with the last-loaded instance, when pika loads twice into one
 	const h = await env.open({ extensions: [pikaExtension, modify, captureExtension], openAiBaseUrl: provider.baseUrl });
 	await h.session.prompt("one"); await h.session.prompt("two");
 	await env.waitUploaded(h);
-	await waitFor(() => env.ingest.sessionRequests(h.session.sessionId).length >= 2, 5_000, "requests");
-	await sleep(500);
-	const requests = env.ingest.sessionRequests(h.session.sessionId);
-	expect(requests.map((r) => r.seq)).toEqual([1, 2]);
-	for (const [i, r] of requests.entries()) expect(env.ingest.payload(r.id)).toEqual(JSON.parse(provider.bodies[i]!));
-	expect([env.ingest.payload(requests[0]!.id), env.ingest.conflicts, h.errors]).toEqual([expect.objectContaining({ metadata: { between: true } }), [], []]);
+	await sleep(300);
+	const entries = await jsonlEntries(h.session.sessionFile!);
+	expect([
+		entries.filter((e) => e.customType === "pi-extensions.timing").length,
+		entries.filter((e) => e.customType === "pi-extensions.context-snapshot").length,
+		env.ingest.conflicts,
+		h.errors,
+	]).toEqual([2, 1, [], []]);
 	await h.shutdown();
 	expect(registered()).toEqual([]);
 });
@@ -70,9 +77,9 @@ it("captures once when one module copy loads by path and another arrives through
 	expect([loaded.filter((p) => p === path || p.startsWith("<inline:")).length, loaded.includes(path)]).toEqual([3, true]);
 	main.faux.setResponses([fauxAssistantMessage("child")]); await child.session.prompt("child prompt");
 	await env.waitUploaded(child, 5_000, "child upload");
-	await waitFor(() => env.ingest.sessionRequests(child.session.sessionId).length === 1, 5_000, "child request");
-	await sleep(500);
-	expect([env.ingest.sessionRequests(child.session.sessionId).length, child.errors]).toEqual([1, []]);
+	await sleep(300);
+	const entries = await jsonlEntries(child.session.sessionFile!);
+	expect([entries.filter((e) => e.customType === "pi-extensions.timing").length, child.errors]).toEqual([1, []]);
 	await child.shutdown(); await main.shutdown();
 	expect(registered()).toEqual([]);
 });
@@ -103,5 +110,5 @@ it.each([
 	excluded.faux.setResponses([fauxAssistantMessage("main"), fauxAssistantMessage("step")]);
 	await main.session.prompt("main prompt"); await step.session.prompt("step prompt");
 	await env.waitUploaded(main, 5_000, "main upload"); await sleep(1_200);
-	expect([env.ingest.streams.has(`session:${step.session.sessionId}`), env.ingest.sessionRequests(step.session.sessionId), step.errors]).toEqual([false, [], []]);
+	expect([env.ingest.streams.has(`session:${step.session.sessionId}`), step.errors]).toEqual([false, []]);
 });

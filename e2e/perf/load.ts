@@ -624,18 +624,35 @@ export async function runLoad(options: LoadOptions): Promise<LoadStats> {
 		await stabilize(options.baseUrl, options.dataDir, Math.min(settleMs, 60_000));
 	}
 
-	const pubBody = Buffer.from(
-		JSON.stringify({ project: plan.publishedProject, published: true }),
-		"utf8",
-	);
-	const pubRes = await httpRequest(
-		`${options.baseUrl.replace(/\/+$/, "")}/api/v1/settings/publishing`,
-		"PATCH",
-		{ "Content-Type": "application/json", "Content-Length": String(pubBody.length) },
-		pubBody,
-	);
-	if (pubRes.status < 200 || pubRes.status >= 300) {
-		throw new Error(`PATCH /api/v1/settings/publishing failed: HTTP ${pubRes.status} ${pubRes.body.toString("utf8")}`);
+	const base = options.baseUrl.replace(/\/+$/, "");
+	const listPubRes = await httpRequest(`${base}/api/v1/settings/publishing`, "GET", { Accept: "application/json" });
+	if (listPubRes.status < 200 || listPubRes.status >= 300) {
+		throw new Error(`GET /api/v1/settings/publishing failed: HTTP ${listPubRes.status} ${listPubRes.body.toString("utf8")}`);
+	}
+	const listedPub = JSON.parse(listPubRes.body.toString("utf8")) as {
+		projects?: Array<{ project?: string; projectKey?: string }>;
+	};
+	const publishKeys = [
+		...new Set(
+			(listedPub.projects ?? [])
+				.filter((p) => p.project === plan.publishedProject && typeof p.projectKey === "string" && p.projectKey.length > 0)
+				.map((p) => p.projectKey!),
+		),
+	];
+	if (publishKeys.length === 0) {
+		throw new Error(`GET /api/v1/settings/publishing had no projectKey for ${plan.publishedProject}`);
+	}
+	for (const projectKey of publishKeys) {
+		const pubBody = Buffer.from(JSON.stringify({ projectKey, published: true }), "utf8");
+		const pubRes = await httpRequest(
+			`${base}/api/v1/settings/publishing`,
+			"PATCH",
+			{ "Content-Type": "application/json", "Content-Length": String(pubBody.length) },
+			pubBody,
+		);
+		if (pubRes.status < 200 || pubRes.status >= 300) {
+			throw new Error(`PATCH /api/v1/settings/publishing failed for ${projectKey}: HTTP ${pubRes.status} ${pubRes.body.toString("utf8")}`);
+		}
 	}
 
 	for (const a of agents) a.destroy();

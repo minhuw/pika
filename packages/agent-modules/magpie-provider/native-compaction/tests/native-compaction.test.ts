@@ -38,7 +38,7 @@ it("derives /v1/responses, rejects legacy/invalid URLs, builds headers, and norm
 		expect(nc.resolveCompactUrl(u)).toBe("https://gateway.example/v1/responses");
 	expect(nc.resolveCompactUrl("http://127.0.0.1:3425/v1")).toBe("http://127.0.0.1:3425/v1/responses");
 	for (const u of ["https://gateway.example/v1/responses/compact", "https://gateway.example/responses/compact/"])
-		expect(() => nc.resolveCompactUrl(u)).toThrow(/legacy \/responses\/compact endpoint is unsafe/);
+		expect(() => nc.resolveCompactUrl(u)).toThrow(/origin, optionally ending in \/v1/);
 	const badU = [
 		undefined,
 		..."|   |not-a-url|ftp://gateway.example/v1|https://user:pass@gateway.example/v1|http://127.0.0.1:3425/?|http://127.0.0.1:3425/#".split(
@@ -165,7 +165,7 @@ it("enforces eligibility, replays checkpoints, validates v2 budgets/legacy v1, a
 	const cp = nc.findNativeCheckpoint([
 		{ ...cpA, firstKeptEntryId: "m1", tokensBefore: 100, details: v1 } as Parameters<typeof nc.findNativeCheckpoint>[0][number],
 	]);
-	expect([cp.status, nc.shouldFallbackToBuiltinCompaction({ checkpoint: cp, fallbackToBuiltin: true })]).toEqual(["valid", false]);
+	expect([cp.status, nc.shouldFallbackToBuiltinCompaction({ checkpoint: cp, fallbackToBuiltin: true })]).toEqual(["invalid", false]);
 	const [keep, keepBody] = [[uIn("keep me")], nc.buildCompactRequestBody(model, [uIn("keep me")])];
 	const keepRes = await compact({ body: keepBody, fetchImpl: async () => Response.json({ output: out, usage }) });
 	expect(keepRes.replacementHistory).toEqual([keep[0], out[0]]);

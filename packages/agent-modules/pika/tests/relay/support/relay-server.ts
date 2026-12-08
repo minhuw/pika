@@ -105,7 +105,7 @@ export class FakeRelay {
 		this.upgrades.push({ at: Date.now(), authorization, path: `${this.base}/api/relay/v1/connect` });
 		if (!this.tokens.has(options.credentials.token)) {
 			this.sessionRequests.push({ authorization });
-			queueMicrotask(() => options.onState?.({ kind: "stopped", reason: "the server rejected this device's token (HTTP 401); run /pika login again" }));
+			queueMicrotask(() => options.onState?.({ kind: "stopped", reason: "the server rejected this device's token (HTTP 401)" }));
 			return NOOP_HANDLE;
 		}
 		let closed = false; let paused = false; let deferred: { code: number; reason: string; notify: boolean } | undefined;

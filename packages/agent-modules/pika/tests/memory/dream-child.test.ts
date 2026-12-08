@@ -48,6 +48,7 @@ it("lists the notes unused for 90 days in the task message, and the dream's own 
 	const stale = note({ title: "Stale pitfall", createdAt: "2025-01-01T10:00:00Z", updatedAt: "2025-01-02T10:00:00Z", lastUsedAt: null });
 	const fresh = note({ title: "Fresh pitfall", createdAt: "2025-01-01T10:00:00Z", updatedAt: "2025-01-02T10:00:00Z", lastUsedAt: new Date().toISOString() });
 	env.pika.routes.set("GET memory", { body: { scopes: [USER_SCOPE, PROJECT_SCOPE], notes: [stale, fresh], index: INDEX } });
+	env.pika.routes.set("GET memory/search", { body: { scopes: [USER_SCOPE, PROJECT_SCOPE], notes: [stale, fresh], mode: "lexical", total: 2 } });
 	env.pika.routes.set("POST memory/used", (req) => ({ body: { used: (req.body as { ids: string[] }).ids.length } }));
 	const h = await env.start(); const seen: SeenTurn[] = []; const reads: { isError: boolean; details: unknown }[] = [];
 	await env.realDream([

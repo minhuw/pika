@@ -2,7 +2,7 @@ import { credentialsRegistry } from "../credentials.ts";
 import { omitUndefined, unrefTimer } from "../util.ts";
 import { relayHttpFetch } from "./connection.ts";
 import { hasMode } from "./modes.ts";
-import { roomsHaveCwd, sameCwdPeersFromRooms, sameCwdPeersFromSessions } from "./peers.ts";
+import { sameCwdPeersFromRooms, sameCwdPeersFromSessions } from "./peers.ts";
 import { headerField, type OnlineSession, type RelayRoom, type RelayRoomDetail, type RoomFrame, timing } from "./protocol.ts";
 import { representativeLabel, roleStatus } from "./roles.ts";
 import { blocked, errorText, guard, isMember, type RelayState, represented, ROLE_STATUS, roomKey, ROOMS_STATUS, selfPeer, SWARM } from "./state.ts";
@@ -27,10 +27,7 @@ export function createRoomManager(state: RelayState) {
 	async function onlineSessions(): Promise<OnlineSession[]> {
 		const items = await fetchItems<OnlineSession>("/api/relay/v1/sessions");
 		const self = selfPeer(state);
-		if (self) {
-			state.peers = sameCwdPeersFromSessions(items, self);
-			if (state.peerSource !== "frames") state.peerSource = "sessions";
-		}
+		if (self) state.peers = sameCwdPeersFromSessions(items, self);
 		return items;
 	}
 
@@ -63,10 +60,8 @@ export function createRoomManager(state: RelayState) {
 
 	function syncPeersFromRooms(): void {
 		const self = selfPeer(state);
-		if (state.peerSource === "frames" || !state.rooms || !self) return;
-		if (!roomsHaveCwd(state.rooms) && state.peerSource !== "rooms") return;
+		if (!state.rooms || !self) return;
 		state.peers = sameCwdPeersFromRooms(state.rooms, self);
-		state.peerSource = "rooms";
 	}
 
 	function learnRooms(items: RelayRoom[]): void {

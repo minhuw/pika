@@ -199,7 +199,7 @@ export interface Pi {
  */
 export async function startPi(options: {
 	cwd: string; agentDir: string; sessionDir: string; provider: Pick<MockProvider, "baseUrl">; local: FauxProviderHandle; sessionFile?: string;
-	/** Answers to pika's prompts, for `/pika login`. */
+	/** Answers to extension prompts, if any. */
 	dialogs?: ScriptedDialogs;
 	extensions?: string[];
 	extraExtensionFactories?: NonNullable<ConstructorParameters<typeof DefaultResourceLoader>[0]>["extensionFactories"];

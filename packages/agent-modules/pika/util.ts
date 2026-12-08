@@ -1,7 +1,10 @@
+import { createHash } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getHostConfig } from "../runtime-registry.ts";
 
 export const SESSION_LINK_TYPE = "pi-extensions.session-link";
+
+export const sha256 = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
 
 /** Human-readable error message from any thrown value. */
 export const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));

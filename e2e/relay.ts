@@ -3,7 +3,7 @@
 // exchange client-initiated `{"type":"ping"}` -> `{"type":"pong"}`, upsert sessions via `session.upsert`,
 // exchange 1:1 messages + `ack` receipts + bounded hop chains without a server chain limit, test offline
 // `session.remove` + mailbox TTL expiry + browser route `POST /api/v1/relay/messages`, rename Node A on
-// `/devices`, send from `/active` dashboard in Chrome, and verify revoking Node B closes its `/api/relay/v2/connect`
+// `/settings/nodes`, send from `/active` dashboard in Chrome, and verify revoking Node B closes its `/api/relay/v2/connect`
 // WebSocket with close code 4401 within 2 seconds.
 import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
@@ -381,8 +381,8 @@ export async function checkRelay(browser: Ui, t: RelayTargets): Promise<void> {
 		connB.send({ type: "ack", sessionId: sidB, messageId: sent.body.id, id: sent.body.id });
 		log(`relay v2: browser route message ${sent.body.id} delivered and acked`);
 
-		// 8. Renaming Node A on `/devices` updates relay sessions & `/active` dashboard; Message -> Send reaches B.
-		await browser.go("/devices");
+		// 8. Renaming Node A on `/settings/nodes` updates relay sessions & `/active` dashboard; Message -> Send reaches B.
+		await browser.go("/settings/nodes");
 		await browser.click(`[data-node="${ma.deviceId}"] button[aria-label^="Rename"]`);
 		await browser.visible("[data-dialog=rename-node] input");
 		await browser.page.$eval("[data-dialog=rename-node] input", (input) => input.select());
@@ -437,8 +437,8 @@ export async function checkRelay(browser: Ui, t: RelayTargets): Promise<void> {
 		await browser.visible(`[data-relay-event="${uiMsgId}"][data-status="delivered"]`);
 		log(`relay v2: Message -> Send on /active delivered ${uiMsgId} to B`);
 
-		// 9. Revoking Node B on `/devices` closes its `/api/relay/v2/connect` socket with 4401 within 2 seconds.
-		await browser.go("/devices");
+		// 9. Revoking Node B on `/settings/nodes` closes its `/api/relay/v2/connect` socket with 4401 within 2 seconds.
+		await browser.go("/settings/nodes");
 		const tRevoke = Date.now();
 		await browser.click(`[data-node="${mb.deviceId}"] button[aria-label^="Revoke"]`);
 		await browser.click("[role=dialog] button::-p-text(Revoke)");

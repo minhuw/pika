@@ -2,7 +2,6 @@ import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { sha256 } from "../blocks.ts";
 import pikaExtension from "../index.ts";
 import { acquireUploader, currentUploader } from "../uploader.ts";
 import { ingestSuite, readText, sleep, waitFor } from "./support/runtime.ts";
@@ -80,22 +79,4 @@ it("does not upload an acknowledged goal and plan again from a fresh uploader or
 	await appendFile(run.journalPath, `${JSON.stringify({ seq: 3, t: "run.completed" })}\n`);
 	await waitJournal(run); await sleep(500);
 	expect([env.ingest.documentUploads.map((d) => d.key).sort(), second.h.errors]).toEqual([[`${key}:goal.md`, `${key}:plan.md`], []]);
-});
-
-it("counts documents acknowledged before docsUrl existed as the server's that recorded the acknowledged hashes", async () => {
-	for (const [i, { ackedBy, uploads }] of [{ ackedBy: env.ingest.url, uploads: 0 }, { ackedBy: "http://127.0.0.1:9/pika", uploads: 2 }].entries()) {
-		await env.workspace.enable(env.ingest.url);
-		const run = await herderRun(`20261026-14000${i}-0ld${i}`);
-		const key = `herder:${run.runId}`;
-		await mkdir(join(env.workspace.pikaDir, "streams"), { recursive: true });
-		await writeFile(join(env.workspace.pikaDir, "acked.log"), `# ${ackedBy}\n`);
-		await writeFile(streamFile(key), JSON.stringify({
-			key, kind: "herder-journal", path: run.journalPath, length: 0, meta: { runId: run.runId, goalPath: run.goalPath, planPath: run.planPath },
-			docs: { [`${key}:goal.md`]: sha256("# Goal\n"), [`${key}:plan.md`]: sha256("# Plan\n") }, updatedAt: new Date().toISOString(),
-		}));
-		const [before, { h, api }] = [env.ingest.documentUploads.length, await openWithApi()];
-		api.events.emit("herder:run", run); await waitJournal(run); await sleep(500);
-		expect([env.ingest.documentUploads.length - before, JSON.parse(await readText(streamFile(key))).docsUrl, h.errors]).toEqual([uploads, env.ingest.url, []]);
-		await h.shutdown();
-	}
 });

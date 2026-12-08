@@ -3,8 +3,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerProcesses } from "../../src/extension.ts";
 import { CHANGED } from "../../src/footer.ts";
-import { COALESCE_MS } from "../../src/notify.ts";
-import { MANAGER_KEY, sharedState, withUserStop } from "../../src/state.ts";
+import { sharedState } from "../../src/state.ts";
 import type { ManagerOptions } from "../../src/types.ts";
 import { createBus, createCtx, createPi, FakeManager, info, resetShared, withFakeTimers } from "./fakes.ts";
 
@@ -39,31 +38,6 @@ describe("manager lifecycle", () => {
 		await fire(pi, "shutdown", "quit", "after-fork");
 		expect([created[0]!.shutdowns, sharedState().manager, exitHooks.length]).toEqual([1, undefined, 1]);
 	});
-	it("reuses the pre-1a875da state and attributes requested exits across reload", async () =>
-		withFakeTimers(async () => {
-			const [manager, user, agent] = [new FakeManager(), { by: "user" as const, session: "session-a" }, { by: "agent" as const, session: "session-a" }];
-			const [requested, waits, reportedReady] = [new Map<string, { by: "user" | "agent"; session: string }>([["p_1", user]]), new Map([["w_1", "session-a"]]), new Set(["p_1:3100"])];
-			const legacy = { manager, root: Symbol("old root"), handoff: true, exitHookInstalled: true, requested, waits, reportedReady };
-			(globalThis as Record<symbol, unknown>)[MANAGER_KEY] = legacy;
-			const pi = instance();
-			await fire(pi, "start", "reload", "session-a");
-			const exit = () => manager.emit({ type: "exit", requested: true, tail: [], process: info({ status: "stopped" }) });
-			exit();
-			vi.advanceTimersByTime(COALESCE_MS);
-			expect(pi.sent).toEqual([expect.objectContaining({ message: expect.objectContaining({ content: "[process dev] stopped by the user" }), options: { deliverAs: "steer", triggerTurn: false } })]);
-			const state = sharedState();
-			expect([state, state.manager, created.length, exitHooks.length, state.waits, waits.get("w_1"), state.reportedReady, reportedReady.has("p_1:3100"), requested.get("p_1")]).toEqual([legacy, manager, 0, 0, waits, "session-a", reportedReady, true, user]);
-			requested.delete("p_1"); exit();
-			requested.set("p_1", agent); exit();
-			vi.advanceTimersByTime(COALESCE_MS);
-			expect(pi.sent).toHaveLength(1);
-			await withUserStop("p_1", async () => { exit(); expect(requested.get("p_1")).toBe(agent); requested.delete("p_1"); expect(legacy.requested.get("p_1")?.by).toBe("user"); });
-			vi.advanceTimersByTime(COALESCE_MS);
-			expect([pi.sent.length, pi.sent[1]!.options.triggerTurn, legacy.requested.get("p_1")]).toEqual([2, false, undefined]);
-			await fire(pi, "shutdown", "quit", "session-a");
-			expect(manager.shutdowns).toBe(1);
-		}),
-	);
 	it("a child session's quit neither stops the manager nor the parent's subscription", async () => {
 		const [parent, child, opts] = [instance(), instance(), { mode: "print", hasUI: false }];
 		await fire(parent, "start", "startup", "parent");

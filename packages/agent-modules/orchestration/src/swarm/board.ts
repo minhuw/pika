@@ -4,19 +4,15 @@
  * - Coordinator: `list | add | update | drop | prune`; `drop` stops the linked worker directly via `WorkerRuntime.stop`.
  * - Child worker: restricted `board` tool registered via `syncNamedChildSessionHook("swarm-board", ...)` ONLY when
  *   parent Swarm mode or board is active; allows `list`, `add` (todo only), and `update` (own card, doing/blocked + note).
- * - Persists `customType: "swarm-board"` for hibernated replay and mirrors to `getOrCreateSwarmBoardsRegistry()`
- *   so `pika/board.ts` continues uploading boards to the relay server without changes.
+ * - Persists `customType: "swarm-board"` for hibernated replay and publishes canonical board snapshots through
+ *   `OrchestrationKernel` (`OrchestrationHostBridge`) for host UI and relay board sync.
  */
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
 	getOrCreateSessionModesRegistry,
-	getOrCreateSwarmBoardsRegistry,
 	getSessionModesRegistry,
 	syncNamedChildSessionHook,
-	type SwarmBoard as LegacySwarmBoard,
-	type SwarmCard as LegacySwarmCard,
-	type SwarmCoordinatorInstance,
 } from "../../../runtime-registry.ts";
 import type { OrchestrationKernel } from "../kernel.ts";
 import {
@@ -75,34 +71,15 @@ interface BoardParams {
 	includeSettled?: boolean;
 }
 
+interface SwarmCoordinatorInstance {
+	isActive(): boolean;
+}
+
 const boards = new Map<string, StoredBoard>();
 const boardListeners = new Set<(board: StoredBoard) => void>();
+const members = new Map<string, string>();
+const coordinators = new Set<SwarmCoordinatorInstance>();
 let boundKernel: OrchestrationKernel | undefined;
-
-const members = () => (getOrCreateSwarmBoardsRegistry().members ??= new Map());
-const coordinators = () => (getOrCreateSwarmBoardsRegistry().coordinators ??= new Set());
-
-function toLegacyBoard(board: StoredBoard): LegacySwarmBoard {
-	const cards: LegacySwarmCard[] = board.cards.map((c) => ({
-		id: c.id,
-		title: c.title,
-		status: c.status,
-		...(c.workerId ? { agentId: c.workerId } : {}),
-		...(c.agent ? { agent: c.agent } : {}),
-		...(c.note ? { note: c.note } : {}),
-		createdBy: c.createdBy ?? COORDINATOR,
-		updatedBy: c.updatedBy ?? COORDINATOR,
-		createdAt: c.createdAt ?? board.updatedAt,
-		updatedAt: c.updatedAt ?? board.updatedAt,
-	}));
-	return {
-		version: 1,
-		sessionId: board.sessionId,
-		updatedAt: board.updatedAt,
-		cards,
-		nextId: board.nextId,
-	};
-}
 
 function normalizeRestoredCards(rawCards: unknown, fallbackNow: number): OrchestrationBoardCard[] {
 	if (!Array.isArray(rawCards)) return [];
@@ -116,12 +93,7 @@ function normalizeRestoredCards(rawCards: unknown, fallbackNow: number): Orchest
 			? (r.status as OrchestrationBoardCardStatus)
 			: "todo";
 		if (!id || !title) continue;
-		const workerId =
-			typeof r.workerId === "string" && r.workerId.trim()
-				? r.workerId.trim()
-				: typeof r.agentId === "string" && r.agentId.trim()
-					? r.agentId.trim()
-					: undefined;
+		const workerId = typeof r.workerId === "string" && r.workerId.trim() ? r.workerId.trim() : undefined;
 		out.push({
 			id,
 			title,
@@ -152,20 +124,7 @@ export function subscribeBoards(listener: (board: StoredBoard) => void): () => v
 function publish(board: StoredBoard): void {
 	boards.set(board.sessionId, board);
 	boundKernel?.setBoard(board.sessionId, board);
-
-	// Mirror into legacy `swarmBoards` slot so `pika/board.ts` BoardSync uploads seamlessly.
-	const legacyRegistry = getOrCreateSwarmBoardsRegistry();
-	const legacy = toLegacyBoard(board);
-	legacyRegistry.boards.set(board.sessionId, legacy);
 	syncChildHook();
-	for (const listener of [...legacyRegistry.listeners]) {
-		try {
-			const res: unknown = listener(legacy);
-			if (res instanceof Promise) res.catch(() => {});
-		} catch {
-			// Listener errors never break board mutations.
-		}
-	}
 	for (const listener of [...boardListeners]) {
 		try {
 			listener(board);
@@ -319,9 +278,9 @@ function childRole(ctx: ExtensionContext): ChildRole | undefined {
 	if (link?.kind !== "subagent" || !link.agentId || !link.parentSessionId) return undefined;
 	const sessionId = ctx.sessionManager.getSessionId();
 	const parent = link.parentSessionId;
-	const boardId = members().get(sessionId) ?? (boards.has(parent) ? parent : members().get(parent));
+	const boardId = members.get(sessionId) ?? (boards.has(parent) ? parent : members.get(parent));
 	if (!boardId || !boards.has(boardId)) return undefined;
-	members().set(sessionId, boardId);
+	members.set(sessionId, boardId);
 	return { boardId, workerId: link.agentId, link };
 }
 
@@ -427,8 +386,7 @@ function childAction({ boardId, workerId, link }: ChildRole, params: BoardParams
 			const board = boards.get(boardId);
 			return result(`Your card: ${ownCard(boardId, workerId)?.id ?? "none yet"}.\n${listText(board, params.includeSettled)}`, board);
 		}
-		case "update":
-		case "note": {
+		case "update": {
 			const targetId = trimOpt(params.id);
 			const status = trimOpt(params.status);
 			if (status !== undefined && status !== "doing" && status !== "blocked") {
@@ -570,7 +528,7 @@ const childExtension: ExtensionFactory = (pi) => {
 const childHookEntry = { name: HOOK_NAME, extensionFactory: childExtension };
 
 function syncChildHook(): void {
-	const active = boards.size > 0 || [...coordinators()].some((instance) => instance.isActive());
+	const active = boards.size > 0 || [...coordinators].some((instance) => instance.isActive());
 	syncNamedChildSessionHook(HOOK_NAME, childHookEntry, active);
 }
 
@@ -584,10 +542,8 @@ function resumeCard(card: OrchestrationBoardCard, now: number): void {
 export function clearSwarmBoardsForTests(): void {
 	boards.clear();
 	boardListeners.clear();
-	const reg = getOrCreateSwarmBoardsRegistry();
-	reg.boards.clear();
-	reg.members?.clear();
-	reg.coordinators?.clear();
+	members.clear();
+	coordinators.clear();
 	syncChildHook();
 }
 
@@ -627,7 +583,7 @@ export function registerSwarmBoard(
 		timer = undefined;
 	};
 	const detachCoordinator = () => {
-		coordinators().delete(instance);
+		coordinators.delete(instance);
 		getSessionModesRegistry()?.listeners.delete(onModeChange);
 	};
 
@@ -730,7 +686,6 @@ export function registerSwarmBoard(
 		const id = ctx.sessionManager.getSessionId();
 		if (sessionId !== undefined && sessionId !== id) {
 			boards.delete(sessionId);
-			getOrCreateSwarmBoardsRegistry().boards.delete(sessionId);
 		}
 		sessionId = id;
 		kernel.ensureSession(id);
@@ -740,7 +695,7 @@ export function registerSwarmBoard(
 				flush();
 			},
 		});
-		coordinators().add(instance);
+		coordinators.add(instance);
 		getOrCreateSessionModesRegistry().listeners.add(onModeChange);
 		const savedEntry = lastCustomEntry(ctx.sessionManager.getBranch(), ENTRY_TYPE);
 		const saved = savedEntry?.data as { cards?: unknown; nextId?: number } | undefined;
@@ -788,9 +743,8 @@ export function registerSwarmBoard(
 		if (sessionId !== undefined) {
 			flush();
 			boards.delete(sessionId);
-			getOrCreateSwarmBoardsRegistry().boards.delete(sessionId);
-			for (const [child, boardId] of members()) {
-				if (boardId === sessionId) members().delete(child);
+			for (const [child, boardId] of members) {
+				if (boardId === sessionId) members.delete(child);
 			}
 		}
 		detachCoordinator();

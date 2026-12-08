@@ -135,9 +135,9 @@ describe("promptReviewDialog and reviewToolCall structured-ui bridge", () => {
 		expect(payload.stats).toEqual({ added: 1, removed: 1, hunks: 1 });
 		expect(applyCase.select).not.toHaveBeenCalled();
 
-		// 2. Reject with inline note via function bridge
-		const fnBridge = vi.fn(async () => ({ action: "note", note: "Keep tests rule" }));
-		(globalThis as Record<symbol, unknown>)[STRUCTURED_UI_KEY] = fnBridge;
+		// 2. Reject with inline note via object bridge
+		const noteRequest = vi.fn(async () => ({ action: "note", note: "Keep tests rule" }));
+		(globalThis as Record<symbol, unknown>)[STRUCTURED_UI_KEY] = { request: noteRequest };
 		const noteCase = makeCtx();
 		await expect(reviewToolCall("edit", editArgs, noteCase.ctx)).resolves.toEqual({
 			block: true,

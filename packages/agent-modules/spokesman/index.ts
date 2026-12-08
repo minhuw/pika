@@ -34,7 +34,7 @@ export interface SpokesmanRewriteData {
 	originalModel: string;
 	spokesmanModel: string;
 	spokesmanProvider: string;
-	mode?: "always" | "auto";
+	mode?: "always";
 	signals?: string[];
 	usage?: Usage;
 	provider?: string;
@@ -47,7 +47,7 @@ export const SPOKESMAN_REWRITE_ENTRY = "spokesman-rewrite";
 export const HIDDEN_ORIGINAL_MARKER = "<!-- spokesman:rewritten -->\n";
 
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
-const RESERVED_SUBCOMMANDS = new Set(["off", "default", "status", "rewrite", "now", "for"]);
+const RESERVED_SUBCOMMANDS = new Set(["off", "default", "status", "rewrite", "for"]);
 const INVALID_MODEL_WARNING =
 	'Invalid spokesman model name. Provide a model id like "openai/gpt-5.4" or "claude-haiku-4-5".';
 
@@ -650,7 +650,7 @@ export default function spokesmanExtension(pi: ExtensionAPI): void {
 				return;
 			}
 
-			const rewriteMatch = /^(?:rewrite|now)(?:\s+([\s\S]+))?$/i.exec(raw);
+			const rewriteMatch = /^rewrite(?:\s+([\s\S]+))?$/i.exec(raw);
 			if (rewriteMatch) {
 				const activeSpec = rewriteMatch[1]?.trim() || activeSpecOf(ctx, configured);
 				if (!activeSpec) {

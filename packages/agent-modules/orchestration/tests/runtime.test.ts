@@ -20,7 +20,7 @@ afterEach(() => {
 });
 
 describe("roles & per-role model overrides", () => {
-	it("loads built-in roles, aliases recon -> explorer, and layers project .agents/*.md overrides", () => {
+	it("loads built-in roles and layers project .agents/*.md overrides", () => {
 		const agentDir = makeTempDir("orch-agent-");
 		const projectDir = makeTempDir("orch-proj-");
 		mkdirSync(join(projectDir, ".agents"), { recursive: true });
@@ -48,7 +48,7 @@ describe("roles & per-role model overrides", () => {
 		expect(roles.has("council-caspar")).toBe(true);
 		expect(roles.has("council-melchior")).toBe(true);
 		expect(roles.has("council-balthasar")).toBe(true);
-		expect(resolveRole(roles, "recon")?.name).toBe("explorer");
+		expect(resolveRole(roles, "recon")).toBeUndefined();
 
 		const spec = resolveRole(roles, "specialist");
 		expect(spec).toMatchObject({

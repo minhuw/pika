@@ -11,11 +11,6 @@ export const WRITE_TOOLS = ["read", "edit", "write", "bash", "grep", "find", "ls
 const VALID_TOOLS = new Set<string>(WRITE_TOOLS);
 const COUNCIL_ROLE_NAMES = new Set<string>(["council-caspar", "council-melchior", "council-balthasar"]);
 
-/** Built-in aliases when no custom role of that name overrides it. */
-const ROLE_ALIASES: Readonly<Record<string, string>> = {
-	recon: "explorer",
-};
-
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
 
 function parseList(raw: string): string[] {
@@ -72,8 +67,8 @@ export function parseRoleMarkdown(content: string, filename: string, sourcePath?
 		throw new Error(`Invalid thinking level ${JSON.stringify(thinking)} in role ${name}.`);
 	}
 	const modelVisible = parseBool(meta.get("model_visible")) ?? !COUNCIL_ROLE_NAMES.has(name);
-	const rawSubroles = meta.get("allowed_subroles") ?? meta.get("allowed_roles");
-	const allowedSubroles = rawSubroles ? parseList(rawSubroles) : name === "worker" ? ["explorer", "recon"] : undefined;
+	const rawSubroles = meta.get("allowed_subroles");
+	const allowedSubroles = rawSubroles ? parseList(rawSubroles) : name === "worker" ? ["explorer"] : undefined;
 	const prompt = match[2]!.trim();
 
 	return {
@@ -111,7 +106,7 @@ export interface LoadRolesOptions {
 
 /**
  * Loads built-in roles from `orchestration/agents/`, then layers user overrides
- * (`<agentDir>/agents/`, `<agentDir>/herder/agents/`) and project overrides
+ * (`<agentDir>/agents/`) and project overrides
  * (`<cwd>/.agents/`, `<cwd>/.pi/agents/`).
  */
 export function loadRoles(options: LoadRolesOptions = {}): Map<string, RoleDefinition> {
@@ -120,7 +115,6 @@ export function loadRoles(options: LoadRolesOptions = {}): Map<string, RoleDefin
 
 	const agentDir = options.agentDir ?? getAgentDir();
 	if (agentDir) {
-		loadDirInto(join(agentDir, "herder", "agents"), roles);
 		loadDirInto(join(agentDir, "agents"), roles);
 	}
 	if (options.overrideDir) {
@@ -134,11 +128,7 @@ export function loadRoles(options: LoadRolesOptions = {}): Map<string, RoleDefin
 }
 
 export function resolveRole(roles: ReadonlyMap<string, RoleDefinition>, name: string): RoleDefinition | undefined {
-	const key = name.trim().toLowerCase();
-	const direct = roles.get(key);
-	if (direct) return direct;
-	const aliased = ROLE_ALIASES[key];
-	return aliased ? roles.get(aliased) : undefined;
+	return roles.get(name.trim().toLowerCase());
 }
 
 export function allowedToolsForRole(write: boolean, tools: readonly string[]): string[] {

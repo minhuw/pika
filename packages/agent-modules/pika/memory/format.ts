@@ -13,10 +13,10 @@ export interface Note {
 }
 export interface MemoryView {
 	scopes?: Scope[]; notes?: Note[]; index?: string; indexBytes?: number; indexLines?: number;
-	tiers?: boolean; archivalCount?: number; archivalCounts?: { user?: number; project?: number };
+	archivalCount?: number; archivalCounts?: { user?: number; project?: number };
 }
 export interface MemorySearchView { scopes?: Scope[]; notes?: Note[]; mode?: SearchMode; total?: number }
-export interface WriteAnswer { note: Note; index: string; indexBytes: number; indexLines: number; scopeIndexBytes?: number; scopeIndexLines?: number }
+export interface WriteAnswer { note: Note; index: string; indexBytes: number; indexLines: number; scopeIndexBytes: number; scopeIndexLines: number }
 export interface FullAnswer { budget?: "per_scope"; indexBytes?: number; indexLines?: number; limitBytes?: number; limitLines?: number; project?: Scope | null }
 
 export const LIMIT_BYTES = 8192;
@@ -84,9 +84,7 @@ export function formatRead(notes: Note[], options: { total: number; scopes: Scop
 }
 
 const indexLine = (answer: WriteAnswer) =>
-	typeof answer.scopeIndexBytes === "number" && typeof answer.scopeIndexLines === "number"
-		? `${scopeName(answer.note.scope)} index: ${answer.scopeIndexBytes} of ${LIMIT_BYTES} bytes, ${answer.scopeIndexLines} of ${LIMIT_LINES} lines`
-		: `${answer.indexBytes} bytes, ${answer.indexLines} lines; limit ${LIMIT_BYTES} bytes and ${LIMIT_LINES} lines per scope`;
+	`${scopeName(answer.note.scope)} index: ${answer.scopeIndexBytes} of ${LIMIT_BYTES} bytes, ${answer.scopeIndexLines} of ${LIMIT_LINES} lines`;
 
 export function formatWrite(answer: WriteAnswer, action: "created" | "updated" | "forgot"): string {
 	const { note } = answer;
@@ -108,17 +106,16 @@ export function formatConflict(note: Note | undefined, expected: number, tool: "
 }
 
 export function formatFull(answer: FullAnswer): string {
-	const perScope = answer.budget === "per_scope";
-	const userOverflow = perScope && answer.project === null;
+	const userOverflow = answer.project === null;
 	const which = userOverflow
 		? "the user scope's memory index alone"
 		: answer.project?.label
-			? (perScope ? `project ${answer.project.label}'s memory index alone` : `the user and project ${answer.project.label} memory index`)
+			? `project ${answer.project.label}'s memory index alone`
 			: "the memory index";
 	const advice = userOverflow
 		? 'Do not downgrade a user-wide rule into the project scope to work around a full user scope; either merge/shorten/forget user-scope notes, demote cold reference notes to tier: "archival", or tell the user.'
 		: "Merge related notes into one, shorten titles and hooks, or memory_forget notes that are no longer useful, then save again.";
 	return `memory_full: with this note ${which} would be ${answer.indexBytes ?? "?"} bytes and ${answer.indexLines ?? "?"} lines, `
-		+ `over its ${perScope ? "independent limit" : "limit"} of ${answer.limitBytes ?? LIMIT_BYTES} bytes and ${answer.limitLines ?? LIMIT_LINES} lines. `
-		+ `Nothing was saved. ${advice}${perScope ? ` ${ARCHIVAL_HINT}` : ""}`;
+		+ `over its independent limit of ${answer.limitBytes ?? LIMIT_BYTES} bytes and ${answer.limitLines ?? LIMIT_LINES} lines. `
+		+ `Nothing was saved. ${advice} ${ARCHIVAL_HINT}`;
 }

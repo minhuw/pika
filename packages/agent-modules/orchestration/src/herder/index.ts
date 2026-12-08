@@ -506,7 +506,6 @@ const DagStepSchema = Type.Object({
 				Type.Literal("medium"),
 				Type.Literal("high"),
 				Type.Literal("xhigh"),
-				Type.Literal("max"),
 			],
 			{ description: "Thinking level override" },
 		),
@@ -789,7 +788,6 @@ function hasHerderBranchState(branch: readonly SessionEntry[] | undefined): bool
 			if ((e.type === "custom" || e.type === "custom_message") && ACTIVE_BRANCH_TYPES.has(e.customType)) return true;
 			if (e.type === "custom" && e.customType === "pi-extensions.command") {
 				const data = e.data as { extension?: unknown; command?: unknown } | undefined;
-				if (data?.extension === "herder") return true;
 				if (
 					data?.extension === "orchestration" &&
 					typeof data.command === "string" &&
@@ -798,12 +796,7 @@ function hasHerderBranchState(branch: readonly SessionEntry[] | undefined): bool
 					return true;
 				}
 			}
-			return (
-				e.type === "message" &&
-				e.message.role === "toolResult" &&
-				typeof e.message.toolName === "string" &&
-				(e.message.toolName === "herder" || e.message.toolName.startsWith("herder_"))
-			);
+			return e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "herder";
 		}),
 	);
 }
@@ -1612,7 +1605,6 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 
 	const proposeOnlyMayAbort = (held: HeldRun, state: RunState, policy: ProposeOnlyPolicy): boolean =>
 		state.goal?.event.approvedBy === "propose-only" ||
-		state.goal?.event.approvedBy === "standing" ||
 		sincePolicy(policy, held.run.journal.read().find((e) => e.t === "run.started")?.at);
 
 	// -----------------------------------------------------------------------

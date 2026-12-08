@@ -3,30 +3,21 @@ import type { ProcessManager } from "./types.ts";
 
 export const MANAGER_KEY = Symbol.for("pi-extensions.processes.manager");
 
-type LegacyStop = { by: "agent" | "user" };
-
 export interface SharedState {
 	manager: ProcessManager | undefined;
 	root: symbol | undefined;
 	handoff: boolean;
 	exitHookInstalled: boolean;
 	userStops: Map<string, number>;
-	requested?: Map<string, LegacyStop>;
 	waits: Map<string, string>;
 	reportedReady: Set<string>;
 }
 
 export function sharedState(): SharedState {
-	type LegacyState = Omit<SharedState, "userStops" | "requested"> & { requested: Map<string, LegacyStop> };
-	const state = getOrCreateProcessSingleton<SharedState | LegacyState>(MANAGER_KEY, (): SharedState => ({
+	return getOrCreateProcessSingleton<SharedState>(MANAGER_KEY, () => ({
 		manager: undefined, root: undefined, handoff: false, exitHookInstalled: false,
 		userStops: new Map(), waits: new Map(), reportedReady: new Set(),
 	}));
-	if ("userStops" in state) return state;
-	const userStops = new Map<string, number>();
-	const legacyGet = state.requested.get.bind(state.requested);
-	state.requested.get = (id) => legacyGet(id) ?? (userStops.has(id) ? { by: "user" } : undefined);
-	return Object.assign(state, { userStops });
 }
 
 export function requireManager(): ProcessManager {

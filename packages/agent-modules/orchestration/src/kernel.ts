@@ -632,8 +632,6 @@ export class OrchestrationKernel {
 					}
 					return { ok: true, snapshot: this.getSnapshot(sessionId) };
 				}
-				case "set_selfdrive":
-					return { ok: false, error: "set_selfdrive is retired; use Pika Bots instead." };
 				case "board_clear": {
 					if (state.handlers.clearBoard) {
 						state.handlers.clearBoard();
@@ -696,8 +694,7 @@ export class OrchestrationKernel {
 
 		try {
 			switch (target.kind) {
-				case "worker":
-				case "subagent": {
+				case "worker": {
 					const rec = this.runtime.getRecord(targetId);
 					if (!rec || rec.ownerSessionId !== sessionId) {
 						return { ok: false, stopped: false, error: `Worker "${targetId}" not found in session "${sessionId}".` };

@@ -152,8 +152,6 @@ export function resolveOrchestrationStopTargetId(target: OrchestrationStopTarget
 	switch (target.kind) {
 		case "worker":
 			return cleanNonEmpty(target.id) ?? cleanNonEmpty(target.workerId);
-		case "subagent":
-			return cleanNonEmpty(target.subagentId) ?? cleanNonEmpty(target.id);
 		case "herder_launch":
 		case "herder_run":
 			return cleanNonEmpty(target.runId) ?? cleanNonEmpty(target.id);

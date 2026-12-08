@@ -55,7 +55,7 @@ describe("spokesman rewrites in the context of a compacted session", () => {
 			originalModel: MAIN_MODEL,
 			spokesmanModel: "gpt-5.4",
 			spokesmanProvider: PROVIDER,
-			mode: "auto",
+			mode: "always",
 			signals: ["manual"],
 			timestamp: (clock += 1000),
 		};
