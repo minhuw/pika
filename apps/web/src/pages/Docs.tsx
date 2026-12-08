@@ -35,7 +35,7 @@ type CommandCategory = "featured" | "quality" | "delegation" | "automation" | "r
 const commandCategories: { id: CommandCategory; label: string; match: (cmd: DocCommand) => boolean }[] = [
 	{ id: "featured", label: "Essential", match: (cmd) => featured.includes(cmd.command) },
 	{ id: "quality", label: "Quality & Git", match: (cmd) => ["commit", "quality", "agents-md"].includes(cmd.extension) },
-	{ id: "delegation", label: "Delegation", match: (cmd) => ["herder", "subagents", "delegation", "selfdrive", "council"].includes(cmd.extension) },
+	{ id: "delegation", label: "Delegation", match: (cmd) => ["orchestration", "selfdrive"].includes(cmd.extension) },
 	{ id: "automation", label: "Browser & System", match: (cmd) => ["agent-browser", "agent-desktop", "processes", "scratch", "fff"].includes(cmd.extension) },
 	{ id: "runtime", label: "Runtime & Pika", match: (cmd) => ["goal", "molt", "language", "spokesman", "recap", "continue-session", "pika", "magpie-provider"].includes(cmd.extension) },
 	{ id: "writing", label: "Writing", match: (cmd) => cmd.extension === "writer" },
@@ -151,7 +151,7 @@ function SearchPage() {
 		{!query.trim() ? <><h2>Browse documentation</h2><BrowseLinks /><PageList pages={guides} /></> : results.length ? <ul className="docs-search-results">{results.map((result) => {
 			const kindLabel = result.kind === "command" ? "Command" : result.kind === "heading" ? "Section" : "Reference";
 			const contextLabel = result.context && result.context !== kindLabel ? `${kindLabel} · ${result.context}` : kindLabel;
-			return <li key={`${result.kind}:${result.href}`}>
+			return <li key={`${result.kind}:${result.href}:${result.title}`}>
 				<Link to={result.href}><span className="docs-result-title">{result.title}</span><span className="docs-result-context">{contextLabel}</span><span className="docs-result-description">{result.description}</span></Link>
 			</li>;
 		})}</ul> : <div className="docs-empty"><h2>No results</h2><p>Try a shorter phrase, an extension name, or a command such as <code>/review</code>.</p><BrowseLinks /></div>}

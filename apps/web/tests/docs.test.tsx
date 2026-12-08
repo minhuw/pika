@@ -25,26 +25,34 @@ describe("public documentation", () => {
 		document.title = "pika";
 		const view = openDocs();
 		expect([Boolean(await findH1("Reference")), document.title, screen.getByRole("table").textContent?.includes("/herder"), fetch.mock.calls.length]).toEqual([true, "Reference · Pi extensions", true, 0]);
+		fireEvent.click(screen.getByRole("button", { name: "Delegation" }));
+		expect(["/herder", "/swarm", "/agents", "/selfdrive"].every((cmd) => screen.getByRole("table").textContent?.includes(cmd))).toBe(true);
 		view.unmount();
 		expect(document.title).toBe("pika");
 	});
 	it("renders canonical articles and follows relative links under a deployment basename", async () => {
 		openDocs("/pika/docs/extensions/selfdrive", "/pika");
 		expect(await findH1("Selfdrive")).toBeTruthy();
-		expect([mainLink("Subagents").getAttribute("href"), mainLink("View source on GitHub").getAttribute("href")]).toEqual(["/pika/docs/extensions/subagents", "https://github.com/minhuw/pi-extensions/blob/master/packages/agent-modules/selfdrive/README.md"]);
+		expect([mainLink("Orchestration").getAttribute("href"), mainLink("View source on GitHub").getAttribute("href")]).toEqual(["/pika/docs/extensions/orchestration", "https://github.com/minhuw/pi-extensions/blob/master/packages/agent-modules/selfdrive/README.md"]);
 		for (const h of docsData.pages.find((p) => p.slug === "extensions/selfdrive")!.headings) expect(document.getElementById(h.id)?.textContent).toBe(h.title);
-		fireEvent.click(mainLink("Subagents"));
-		expect(await findH1("Subagents (vendored)")).toBeTruthy();
+		fireEvent.click(mainLink("Orchestration"));
+		expect(await findH1("Orchestration")).toBeTruthy();
 	});
 	it("keeps the query in the URL and supports a useful empty result", async () => {
-		openDocs("/docs/search?q=%2Fherder");
-		const input = (await screen.findByLabelText("Search documentation content")) as HTMLInputElement;
-		const first = within(within(screen.getByRole("main")).getByRole("list")).getAllByRole("link")[0];
-		expect([input.value, first.textContent?.includes("/herder"), first.getAttribute("href")]).toEqual(["/herder", true, "/docs/extensions/herder"]);
-		fireEvent.change(input, { target: { value: "not-a-real-docs-term-923" } });
-		expect([Boolean(await screen.findByRole("heading", { name: "No results" })), loc()]).toEqual([true, "/docs/search?q=not-a-real-docs-term-923"]);
-		fireEvent.change(input, { target: { value: "" } });
-		expect([Boolean(await screen.findByRole("heading", { name: "Browse documentation" })), loc()]).toEqual([true, "/docs/search"]);
+		const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			openDocs("/docs/search?q=%2Fherder");
+			const input = (await screen.findByLabelText("Search documentation content")) as HTMLInputElement;
+			const links = within(within(screen.getByRole("main")).getByRole("list")).getAllByRole("link");
+			const first = links[0];
+			expect([input.value, first.textContent?.includes("/herder"), first.getAttribute("href"), links.length >= 3, consoleError.mock.calls.length]).toEqual(["/herder", true, "/docs/extensions/orchestration", true, 0]);
+			fireEvent.change(input, { target: { value: "not-a-real-docs-term-923" } });
+			expect([Boolean(await screen.findByRole("heading", { name: "No results" })), loc()]).toEqual([true, "/docs/search?q=not-a-real-docs-term-923"]);
+			fireEvent.change(input, { target: { value: "" } });
+			expect([Boolean(await screen.findByRole("heading", { name: "Browse documentation" })), loc()]).toEqual([true, "/docs/search"]);
+		} finally {
+			consoleError.mockRestore();
+		}
 	});
 	it("submits masthead search and leaves ordinary input typing alone", async () => {
 		openDocs();
@@ -99,7 +107,7 @@ describe("public documentation", () => {
 
 describe("documentation search", () => {
 	it("ranks exact commands first, finds sections, and requires every query term", () => {
-		expect([searchDocs(docsData, "/herder")[0], searchDocs(docsData, "Run lifecycle").some((r) => r.href === "/docs/extensions/herder#run-lifecycle"), searchDocs(docsData, "herder not-a-real-docs-term-923"), searchDocs(docsData, "   ")])
+		expect([searchDocs(docsData, "/herder")[0], searchDocs(docsData, "Slash Commands").some((r) => r.href === "/docs/extensions/orchestration#slash-commands"), searchDocs(docsData, "herder not-a-real-docs-term-923"), searchDocs(docsData, "   ")])
 			.toEqual([expect.objectContaining({ title: "/herder", kind: "command" }), true, [], []]);
 	});
 	it("does not emit every chapter when only the page title matched", () => {

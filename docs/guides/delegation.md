@@ -4,7 +4,7 @@ Choose delegation by the task’s scope and how long its state needs to last. An
 
 ## Hand off one task
 
-[Subagents](../../packages/agent-modules/subagents/README.md) exposes the `Agent` tool and a fleet you can inspect with `/agents`. Ask the main session to use a named role and specify what it should return:
+[Orchestration](../../packages/agent-modules/orchestration/README.md) exposes the `Agent` tool and a fleet you can inspect with `/agents`. Ask the main session to use a named role and specify what it should return:
 
 | Role | Suitable task | Example request |
 | --- | --- | --- |
@@ -14,7 +14,7 @@ Choose delegation by the task’s scope and how long its state needs to last. An
 
 Give each agent a goal, relevant paths, permission to make specific changes, and the evidence it must return. Foreground execution is the default. Custom definitions may override the embedded roles and their models; read-only role instructions are not an operating-system sandbox.
 
-For difficult architectural, design, or tradeoff questions where a single advisor (`expert`) has been retired, convene the three-model [Council](../../packages/agent-modules/council/README.md) via `/council <topic>` or the `council` tool (`caspar` on `magpie/gemini-4-carbon`, `melchior` on `magpie/gpt-6.2-astra`, and `balthasar` on `magpie/claude-fable-5-2`). Council runs an independent proposal round in parallel followed by an anonymized, position-counterbalanced cross-examination round before the main session synthesizes the result.
+For difficult architectural, design, or tradeoff questions where a single advisor (`expert`) has been retired, convene the three-model [Council](../../packages/agent-modules/orchestration/README.md) via `/council <topic>` or the `council` tool (`caspar` on `magpie/gemini-4-carbon`, `melchior` on `magpie/gpt-6.2-astra`, and `balthasar` on `magpie/claude-fable-5-2`). Council runs an independent proposal round in parallel followed by an anonymized, position-counterbalanced cross-examination round before the main session synthesizes the result.
 
 For a small implementation, verify the worker's changes with tests and checks; use `analyst` only when you explicitly want an independent read-only audit or review. Wait for the writer before auditing or testing its result. Keep the main session responsible for resolving findings and checking the final change.
 
@@ -30,11 +30,11 @@ then a worker add support for trailing whitespace, then an analyst inspect
 that change. Run the parser tests after the writer finishes.
 ```
 
-Workflow children share the run's working directory and current files by default. Keep writing scopes disjoint or use a child's `isolation: "worktree"` option when writers would conflict. The [Subagents reference](../../packages/agent-modules/subagents/README.md#workflows) describes the current reliability limits. Some validation failures return error text without an error flag, and reloads lose the in-memory run records needed for resume. Read the returned text and check actual outputs and test results before accepting a workflow result.
+Workflow children share the run's working directory and current files by default. Keep writing scopes disjoint or use a child's `isolation: "worktree"` option when writers would conflict. The [Orchestration reference](../../packages/agent-modules/orchestration/README.md) describes the current reliability limits. Some validation failures return error text without an error flag, and reloads lose the in-memory run records needed for resume. Read the returned text and check actual outputs and test results before accepting a workflow result.
 
 ## Keep a run across sessions
 
-Choose [Herder](../../packages/agent-modules/herder/README.md) when you need to resume work across sessions and keep implementation isolated until delivery:
+Choose [Herder](../../packages/agent-modules/orchestration/README.md) when you need to resume work across sessions and keep implementation isolated until delivery:
 
 ```text
 /herder add a --json flag to the export command
@@ -48,6 +48,6 @@ Herder needs Git 2.38+, a repository with a commit, and an interactive TUI or RP
 /herder deliver
 ```
 
-The journal survives process exits and session changes. Verification runs the goal's checks, with an independent verifier for non-trivial runs, and the runtime determines whether the goal is met. Delivery still requires your confirmation before changes reach your checkout or a delivery branch. See the [delivery modes](../../packages/agent-modules/herder/README.md#delivery) for a commit series, branch, squash, or uncommitted changes.
+The journal survives process exits and session changes. Verification runs the goal's checks, with an independent verifier for non-trivial runs, and the runtime determines whether the goal is met. Delivery still requires your confirmation before changes reach your checkout or a delivery branch. See the [Herder tools](../../packages/agent-modules/orchestration/README.md#tools) for a commit series, branch, squash, or uncommitted changes.
 
 Ordinary Agent calls and Subagents workflows do not become Herder runs automatically. Choose Herder at the start when its approval, isolation, recovery, and delivery rules are part of the work you want.

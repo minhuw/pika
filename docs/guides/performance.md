@@ -1,6 +1,6 @@
 # Performance work
 
-Use [Goal](../../packages/agent-modules/goal/README.md) for bounded performance investigations inside a session, and [Herder](../../packages/agent-modules/herder/README.md) when an optimization needs isolated worktrees, checks, and confirmed delivery.
+Use [Goal](../../packages/agent-modules/goal/README.md) for bounded performance investigations inside a session, and [Herder](../../packages/agent-modules/orchestration/README.md) when an optimization needs isolated worktrees, checks, and confirmed delivery.
 
 | Need | Start with | Expected result |
 | --- | --- | --- |
@@ -29,7 +29,7 @@ When comparing a baseline against an optimization, define the workload before ed
 
 ## Verified delivery
 
-When the investigation turns into a multi-file change that should pass full test and latency gates before landing on your checkout, start a [Herder](../../packages/agent-modules/herder/README.md) run:
+When the investigation turns into a multi-file change that should pass full test and latency gates before landing on your checkout, start a [Herder](../../packages/agent-modules/orchestration/README.md) run:
 
 ```text
 /herder optimize incremental indexing while keeping test and latency checks green

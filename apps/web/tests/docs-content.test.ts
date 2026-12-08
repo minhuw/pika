@@ -40,8 +40,8 @@ describe("documentation links", () => {
 	const source = "packages/agent-modules/pika/README.md";
 	it.each([
 		["../../../crates/pika-server/README.md?view=full#configuration", "/docs/pika?view=full#configuration"],
-		["../../../README.md#install", "/docs/overview#install"], ["../herder/README.md#audits", "/docs/extensions/herder#audits"],
-		["../herder/", "/docs/extensions/herder"], ["../herder", "/docs/extensions/herder"],
+		["../../../README.md#install", "/docs/overview#install"], ["../orchestration/README.md#architecture", "/docs/extensions/orchestration#architecture"],
+		["../orchestration/", "/docs/extensions/orchestration"], ["../orchestration", "/docs/extensions/orchestration"],
 		["/docs/guides/code-review.md", "/docs/guides/code-review"], ["../../../docs/%69nstallation.md#install", "/docs/installation#install"],
 		["#log-in", "#log-in"], ["?view=full#log-in", "/docs/extensions/pika?view=full#log-in"],
 		["https://example.com/README.md?q=1#x", "https://example.com/README.md?q=1#x"], ["http://example.com", "http://example.com"],
@@ -53,9 +53,9 @@ describe("documentation links", () => {
 	);
 	it("leaves basename application to React Router", async () => {
 		const { MemoryRouter, Link } = await import("react-router");
-		const destination = resolveDocHref("../herder/README.md", source, destinations);
-		const html = renderToStaticMarkup(createElement(MemoryRouter, { basename: "/research/pika", initialEntries: ["/research/pika/docs"] }, createElement(Link, { to: destination }, "Herder")));
-		expect([destination, html.includes('href="/research/pika/docs/extensions/herder"')]).toEqual(["/docs/extensions/herder", true]);
+		const destination = resolveDocHref("../orchestration/README.md", source, destinations);
+		const html = renderToStaticMarkup(createElement(MemoryRouter, { basename: "/research/pika", initialEntries: ["/research/pika/docs"] }, createElement(Link, { to: destination }, "Orchestration")));
+		expect([destination, html.includes('href="/research/pika/docs/extensions/orchestration"')]).toEqual(["/docs/extensions/orchestration", true]);
 	});
 	it("links sources and relative images to the public repository", () => {
 		expect([sourceHref(source), resolveDocImage("../../../assets/pika-icon.png?raw=1#x", source), resolveDocImage("https://example.com/pi.png", source), resolveDocImage("mailto:hello@example.com", source)])
@@ -66,11 +66,11 @@ describe("documentation links", () => {
 describe("published documentation content", () => {
 	let data: DocsData;
 	beforeAll(async () => { data = await loadDocsData(); });
-	it("includes exactly the 23 agent module READMEs and eight other approved sources", () => {
-		const mods = "commit recap continue-session agents-md quality writer agent-browser agent-desktop subagents council delegation selfdrive herder goal molt language spokesman session-name scratch processes fff pika magpie-provider".split(" ");
+	it("includes exactly the 20 agent module READMEs and eight other approved sources", () => {
+		const mods = "commit recap continue-session agents-md quality writer agent-browser agent-desktop orchestration selfdrive goal molt language spokesman session-name scratch processes fff pika magpie-provider".split(" ");
 		const others = "README.md crates/pika-server/README.md docs/installation.md docs/configuration.md docs/development.md docs/guides/performance.md docs/guides/delegation.md docs/guides/code-review.md".split(" ");
 		expect(data.pages.map((p) => p.source).sort()).toEqual([...others, ...mods.map((n) => `packages/agent-modules/${n}/README.md`)].sort());
-		expect([data.pages.find((p) => p.source === "packages/agent-modules/goal/README.md")?.slug, new Set(data.pages.map((p) => p.slug)).size]).toEqual(["extensions/goal", 31]);
+		expect([data.pages.find((p) => p.source === "packages/agent-modules/goal/README.md")?.slug, new Set(data.pages.map((p) => p.slug)).size]).toEqual(["extensions/goal", 28]);
 		for (const page of data.pages) { expect(Boolean(page.slug && page.title && page.description && page.searchText.includes(page.title))).toBe(true); }
 	});
 	it("includes every packages/agent-modules/*/README.md present in the repository", async () => {
@@ -96,7 +96,7 @@ describe("published documentation content", () => {
 		const expectedCmds = "/commit /review /herder /goal /handoff /memory /fast /magpie-auto-continue /agent-browser /agent-desktop /council /swarm /selfdrive /spokesman /scratch /ps /fff-health /fff-rescan /fff-mode".split(" ");
 		expect(cmds).toEqual(expect.arrayContaining([...registered.keys(), ...expectedCmds]));
 		expect([new Set(cmds).size, data.groups.map((g) => g.title), data.groups.find((g) => g.title === "Reference")?.items.length, data.groups.find((g) => g.title === "Guides")?.items.length, data.groups.flatMap((g) => g.items.map((i) => i.slug)).sort()])
-			.toEqual([data.commands.length, ["Getting started", "Reference", "Guides", "pika", "Development"], 23, 3, data.pages.map((p) => p.slug).sort()]);
+			.toEqual([data.commands.length, ["Getting started", "Reference", "Guides", "pika", "Development"], 20, 3, data.pages.map((p) => p.slug).sort()]);
 		for (const command of data.commands) {
 			const [slug, hash] = command.slug.split("#");
 			const page = data.pages.find((p) => p.slug === slug);

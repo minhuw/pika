@@ -1,6 +1,6 @@
 # Selfdrive
 
-Use `/selfdrive` to turn on self-driving mode 🚗 in a top-level TUI or RPC session before you leave it (to sleep, to travel). While you are away the session keeps working on its own on things you would likely want, as proposals you accept or discard when you come back. It acts as an orchestrator: background [Subagents](../subagents/README.md) and [Herder](../herder/README.md) runs do the work, and the session keeps only their summaries.
+Use `/selfdrive` to turn on self-driving mode 🚗 in a top-level TUI or RPC session before you leave it (to sleep, to travel). While you are away the session keeps working on its own on things you would likely want, as proposals you accept or discard when you come back. It acts as an orchestrator: background workers and Herder runs from [Orchestration](../orchestration/README.md) do the work, and the session keeps only their summaries.
 
 The collection loads this extension automatically; use `/reload` after installing or updating it.
 
