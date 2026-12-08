@@ -927,6 +927,7 @@ async fn bots_crud_and_node_sync_enforce_protocol_schema_parity() {
     h.worker_cfg.vault_key = Some(TEST_VAULT_KEY.to_owned());
 
     let (node_id, node_tok) = h.create_node("validator-node", false, None).await;
+    let (node_id_2, _node_tok_2) = h.create_node("validator-node-2", false, None).await;
     let node_auth = format!("Bearer {node_tok}");
 
     // Relative defaultCwd rejected
@@ -999,6 +1000,7 @@ async fn bots_crud_and_node_sync_enforce_protocol_schema_parity() {
             json!({
                 "name": "Valid Bot",
                 "hostNodeId": node_id,
+                "memoryMd": "Initial memory.",
                 "defaultCwd": "/Users/dev/pika",
                 "defaultModel": "anthropic/claude-sonnet-4-5",
                 "defaultThinking": "high",
@@ -1057,6 +1059,7 @@ async fn bots_crud_and_node_sync_enforce_protocol_schema_parity() {
     assert_eq!(json_body(&huge_meta)["error"], "invalid_metadata");
 
     // Enforce max 128 automations per bot
+    let mut first_auto_id = String::new();
     for i in 0..128 {
         let res = h
             .post_json(
@@ -1070,6 +1073,12 @@ async fn bots_crud_and_node_sync_enforce_protocol_schema_parity() {
             )
             .await;
         assert_eq!(res.status, 201, "auto {i}: {}", body_str(&res));
+        if i == 0 {
+            first_auto_id = json_body(&res)["automation"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        }
     }
     let overflow = h
         .post_json(
@@ -1084,4 +1093,78 @@ async fn bots_crud_and_node_sync_enforce_protocol_schema_parity() {
         .await;
     assert_eq!(overflow.status, 400);
     assert_eq!(json_body(&overflow)["error"], "too_many_automations");
+
+    // At 128 automations, non-create mutations MUST still succeed (no deadlock):
+    // 1. PATCH /api/v1/bots/:id (also sets memoryMd so undo becomes available)
+    let patch_at_cap = h
+        .patch_json(
+            &format!("/api/v1/bots/{bot_id}"),
+            vec![],
+            json!({ "name": "Valid Bot Updated", "memoryMd": "Updated memory at cap." }),
+        )
+        .await;
+    assert_eq!(patch_at_cap.status, 200, "patch bot at cap: {}", body_str(&patch_at_cap));
+    assert_eq!(json_body(&patch_at_cap)["bot"]["name"], "Valid Bot Updated");
+    assert_eq!(json_body(&patch_at_cap)["bot"]["hasUndo"], true);
+
+    // 2. PATCH /api/v1/bots/:id/automations/:autoId
+    let patch_auto_at_cap = h
+        .patch_json(
+            &format!("/api/v1/bots/{bot_id}/automations/{first_auto_id}"),
+            vec![],
+            json!({ "enabled": false, "name": "Auto 0 Updated" }),
+        )
+        .await;
+    assert_eq!(
+        patch_auto_at_cap.status,
+        200,
+        "patch automation at cap: {}",
+        body_str(&patch_auto_at_cap)
+    );
+    assert_eq!(json_body(&patch_auto_at_cap)["automation"]["enabled"], false);
+    assert_eq!(json_body(&patch_auto_at_cap)["automation"]["name"], "Auto 0 Updated");
+
+    // 3. POST /api/v1/bots/:id/move
+    let move_at_cap = h
+        .post_json(
+            &format!("/api/v1/bots/{bot_id}/move"),
+            vec![],
+            json!({ "hostNodeId": node_id_2 }),
+        )
+        .await;
+    assert_eq!(move_at_cap.status, 200, "move bot at cap: {}", body_str(&move_at_cap));
+    assert_eq!(json_body(&move_at_cap)["bot"]["hostNodeId"], node_id_2);
+
+    // 4. POST /api/v1/bots/:id/memory/undo
+    let undo_at_cap = h
+        .post_json(&format!("/api/v1/bots/{bot_id}/memory/undo"), vec![], json!({}))
+        .await;
+    assert_eq!(undo_at_cap.status, 200, "undo memory at cap: {}", body_str(&undo_at_cap));
+    assert_eq!(json_body(&undo_at_cap)["memoryMd"], "Initial memory.");
+    assert_eq!(json_body(&undo_at_cap)["hasUndo"], false);
+
+    // 5. DELETE /api/v1/bots/:id/automations/:autoId
+    let delete_auto_at_cap = h
+        .delete(&format!("/api/v1/bots/{bot_id}/automations/{first_auto_id}"))
+        .await;
+    assert_eq!(
+        delete_auto_at_cap.status,
+        200,
+        "delete automation at cap: {}",
+        body_str(&delete_auto_at_cap)
+    );
+
+    // After deleting one automation (now 127), creating one more succeeds (back to 128)
+    let recreated = h
+        .post_json(
+            &format!("/api/v1/bots/{bot_id}/automations"),
+            vec![],
+            json!({
+                "name": "Auto 128 Replacement",
+                "triggerKind": "interval",
+                "scheduleSpec": "1h"
+            }),
+        )
+        .await;
+    assert_eq!(recreated.status, 201, "recreate auto after delete: {}", body_str(&recreated));
 }

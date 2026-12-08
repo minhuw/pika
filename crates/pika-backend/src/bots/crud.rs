@@ -450,14 +450,6 @@ pub fn patch_bot<M: Meta>(
             let Some(mut bot) = get_bot_by_id(tx, bot_id)? else {
                 return Ok(Err(BotError::new(404, "not_found")));
             };
-            let existing_counts = bot_counts_for_id(tx, bot_id)?;
-            if existing_counts.automations >= MAX_BOT_AUTOMATIONS as u64 {
-                return Ok(Err(BotError::with_msg(
-                    400,
-                    "too_many_automations",
-                    "a bot may have at most 128 automations",
-                )));
-            }
             if let Some(name) = next_name {
                 bot.name = name;
             }
@@ -563,14 +555,6 @@ pub fn move_bot<M: Meta>(
             let Some(mut bot) = get_bot_by_id(tx, bot_id)? else {
                 return Ok(Err(BotError::new(404, "not_found")));
             };
-            let existing_counts = bot_counts_for_id(tx, bot_id)?;
-            if existing_counts.automations >= MAX_BOT_AUTOMATIONS as u64 {
-                return Ok(Err(BotError::with_msg(
-                    400,
-                    "too_many_automations",
-                    "a bot may have at most 128 automations",
-                )));
-            }
             let old_node = bot.host_node_id.clone();
             let mut rerouted = 0usize;
             if old_node != new_host_node_id {
@@ -625,14 +609,6 @@ pub fn undo_bot_memory<M: Meta>(
             let Some(mut bot) = get_bot_by_id(tx, bot_id)? else {
                 return Ok(Err(BotError::new(404, "not_found")));
             };
-            let existing_counts = bot_counts_for_id(tx, bot_id)?;
-            if existing_counts.automations >= MAX_BOT_AUTOMATIONS as u64 {
-                return Ok(Err(BotError::with_msg(
-                    400,
-                    "too_many_automations",
-                    "a bot may have at most 128 automations",
-                )));
-            }
             let Some(prev_mem) = bot.prev_memory_md.take() else {
                 return Ok(Err(BotError::new(409, "no_undo_available")));
             };
@@ -842,14 +818,6 @@ pub fn patch_bot_automation<M: Meta>(
             let Some(mut bot) = get_bot_by_id(tx, bot_id)? else {
                 return Ok(Err(BotError::new(404, "not_found")));
             };
-            let existing_counts = bot_counts_for_id(tx, bot_id)?;
-            if existing_counts.automations >= MAX_BOT_AUTOMATIONS as u64 {
-                return Ok(Err(BotError::with_msg(
-                    400,
-                    "too_many_automations",
-                    "a bot may have at most 128 automations",
-                )));
-            }
             let Some(mut row) = get_bot_automation(tx, bot_id, auto_id)? else {
                 return Ok(Err(BotError::new(404, "not_found")));
             };
@@ -920,14 +888,6 @@ pub fn delete_bot_automation<M: Meta>(
             let Some(mut bot) = get_bot_by_id(tx, bot_id)? else {
                 return Ok(Err(BotError::new(404, "not_found")));
             };
-            let existing_counts = bot_counts_for_id(tx, bot_id)?;
-            if existing_counts.automations >= MAX_BOT_AUTOMATIONS as u64 {
-                return Ok(Err(BotError::with_msg(
-                    400,
-                    "too_many_automations",
-                    "a bot may have at most 128 automations",
-                )));
-            }
             if !catalog::delete_bot_automation(tx, bot_id, auto_id)? {
                 return Ok(Err(BotError::new(404, "not_found")));
             }

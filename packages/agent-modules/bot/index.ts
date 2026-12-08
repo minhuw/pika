@@ -237,9 +237,6 @@ export default function botExtension(pi: ExtensionAPI): void {
 			if (!bridge) {
 				throw new Error("BotHostBridge is not available in this session.");
 			}
-			if (!isBotToolEnabled(bridge.metadata, "memory")) {
-				throw new Error('Refused to update MEMORY.md: "memory" tool is disabled for this bot.');
-			}
 			const title = params.title.trim();
 			const body = params.body.trim();
 			if (!title) throw new Error("bot_report_need requires a non-empty title.");

@@ -586,7 +586,7 @@ describe("bot runtime module — bot_report_need & bot_update_memory tools", () 
 	it("enforces bot.tools (mcp/web/memory) across ALL permission modes including full-access while keeping memory_upkeep functional", async () => {
 		for (const permissionMode of ["read-only", "propose-only", "full-access"] as const) {
 			const cwd = makeTempDir(`pika-bot-tools-${permissionMode}-`);
-			const { bridge } = installBridge({
+			const { bridge, reportedNeeds } = installBridge({
 				permissionMode,
 				triggerKind: "chat",
 				tools: { mcp: false, web: false, memory: false },
@@ -641,6 +641,26 @@ describe("bot runtime module — bot_report_need & bot_update_memory tools", () 
 				/"memory" tool is disabled/,
 			);
 			expect(bridge.updateMemory).not.toHaveBeenCalled();
+
+			// bot_report_need MUST remain allowed at both tool_call and execute() when tools.memory === false
+			expect(
+				await h.emit("tool_call", {
+					toolName: "bot_report_need",
+					input: { kind: "question", title: "Need review", body: "Please check this." },
+				}),
+				`${permissionMode}:bot_report_need`,
+			).toBeUndefined();
+			const needTool = h.tools.get("bot_report_need")!;
+			const needRes = (await needTool.execute(
+				"need-allowed",
+				{ kind: "question", title: "Need review", body: "Please check this." },
+				undefined,
+				undefined,
+				h.ctx,
+			)) as { details: Record<string, unknown> };
+			expect(needRes.details).toMatchObject({ ok: true, needId: "need-1", kind: "question" });
+			expect(reportedNeeds).toEqual([{ kind: "question", title: "Need review", body: "Please check this." }]);
+			expect(bridge.reportNeed).toHaveBeenCalledTimes(1);
 
 			// Child session hook is installed even for full-access when tool restrictions apply
 			const hooks = getChildSessionHooks();
