@@ -1,6 +1,6 @@
 /**
  * One PTY with its headless screen. The headless emulator is the PTY's only query answerer (its `onData` goes
- * back to the PTY), parses OSC 7501, and is serialized for snapshots. Output is cut into numbered chunks
+ * back to the PTY) and is serialized for snapshots. Output is cut into numbered chunks
  * (`seqIn`); `seqApplied` advances in the headless write callback, and a snapshot is taken inside the callback
  * of the chunk it covers, so `outputSequence` is exact.
  */
@@ -12,7 +12,7 @@ import type { Terminal as HeadlessTerminal } from "@xterm/headless";
 import type { SerializeAddon as Serializer } from "@xterm/addon-serialize";
 import type { IPty } from "node-pty";
 import { LogFile } from "./logfile.ts";
-import { LIMITS, parseProgramStatus, type ProgramStatus, type Signal, type Snapshot } from "@pika/protocol/protocol";
+import { LIMITS, type Signal, type Snapshot } from "@pika/protocol/protocol";
 import { checkInternals, serializeScreen } from "./snapshot.ts";
 import { applyWidths } from "./widths.ts";
 
@@ -61,7 +61,6 @@ const LOG_BYTES = 8 * 1024 * 1024;
 export interface TerminalHooks {
     output(seq: number, data: string): void;
     title(title: string): void;
-    program(status: ProgramStatus | "clear"): void;
     exit(code: number | null, signal: string | null): void;
 }
 
@@ -128,11 +127,6 @@ export class Terminal {
         this.#serializer = new SerializeAddon();
         this.#screen.loadAddon(this.#serializer);
         checkInternals(this.#screen);
-        this.#screen.parser.registerOscHandler(7501, payload => {
-            const status = parseProgramStatus(payload, Date.now());
-            if (status) this.#hooks.program(status);
-            return true;
-        });
         this.#screen.onTitleChange(title => {
             this.title = title;
             this.#hooks.title(title);
@@ -154,13 +148,6 @@ export class Terminal {
             this.#log.close();
             this.#hooks.exit(this.exited.code, this.exited.signal);
         });
-    }
-
-    /** The PTY's foreground process name (node-pty's `process`). */
-    get foreground(): string | undefined {
-        if (this.exited) return undefined;
-        try { return this.#pty.process; }
-        catch { return undefined; }
     }
 
     #flush(): void {

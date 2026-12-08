@@ -6,12 +6,11 @@ import { accessSync, chmodSync, constants, existsSync, statSync } from "node:fs"
 import { createRequire } from "node:module";
 import { userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { PANE_ENV, PROGRAM_STATUS_ENV, SOCKET_ENV } from "@pika/protocol/protocol";
 
 export class SpawnError extends Error {}
 
 /** Names a client's `env` may not set; `__*` guards such as `__ETC_PROFILE_NIX_SOURCED` never reach a PTY. */
-export const reservedEnv = (name: string): boolean => name.startsWith("PIKA_NODE_") || name === PROGRAM_STATUS_ENV || name.startsWith("__");
+export const reservedEnv = (name: string): boolean => name.startsWith("PIKA_NODE_") || name.startsWith("__");
 
 export interface Account { home: string; user: string; shell: string }
 
@@ -21,7 +20,7 @@ export function account(): Account {
     return { home: info.homedir, user: info.username, shell: info.shell };
 }
 
-export function spawnEnv(options: { account: Account; socket: string; paneId: string; env?: Record<string, string>; lang?: string | undefined }): Record<string, string> {
+export function spawnEnv(options: { account: Account; env?: Record<string, string>; lang?: string | undefined }): Record<string, string> {
     const { home, user, shell } = options.account;
     const env: Record<string, string> = {
         HOME: home,
@@ -33,9 +32,6 @@ export function spawnEnv(options: { account: Account; socket: string; paneId: st
         TERM: "xterm-256color",
         COLORTERM: "truecolor",
         TERM_PROGRAM: "pika-node",
-        [PROGRAM_STATUS_ENV]: "1",
-        [SOCKET_ENV]: options.socket,
-        [PANE_ENV]: options.paneId,
     };
     for (const [name, value] of Object.entries(options.env ?? {})) {
         if (reservedEnv(name)) throw new SpawnError(`env may not set ${name}`);

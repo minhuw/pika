@@ -1,7 +1,6 @@
 import { createRequire } from "node:module";
 import { afterAll, describe, expect, it } from "vitest";
 import { Daemon, type Peer } from "../src/daemon.ts";
-import { Pane } from "../src/pane.ts";
 import { ensureDirs } from "../src/paths.ts";
 import { LIMITS, utf8Length, type NodeMessage, type Snapshot, type TerminalInfo } from "@pika/protocol/protocol";
 import { restoreSuffix, serializeScreen } from "../src/snapshot.ts";
@@ -165,56 +164,16 @@ describe("output chunks", () => {
     });
 });
 
-describe("pane status", () => {
-    const at = 1;
-    it("sets unread when work ends and on error, and clears on seen", () => {
-        const pane = new Pane();
-        expect(pane.view()).toBeNull();
-        expect(pane.setProgram({ state: "working", app: "pi", at }, "node")).toBe(true);
-        expect(pane.view()).toMatchObject({ state: "busy", unread: false });
-        pane.setProgram({ state: "blocked", app: "pi", kind: "permission", at }, "node");
-        expect(pane.view()?.state).toBe("waiting");
-        pane.setProgram({ state: "done", app: "pi", at }, "node");
-        expect(pane.view()).toMatchObject({ state: "idle", unread: true });
-        expect(pane.seen()).toBe(true);
-        expect(pane.view()?.unread).toBe(false);
-        pane.setProgram({ state: "error", app: "pi", at }, "node");
-        expect(pane.view()?.unread).toBe(true);
-    });
-
-    it("clears a program status when the foreground process changes", () => {
-        const pane = new Pane();
-        pane.setProgram({ state: "working", app: "pi", at }, "node");
-        expect(pane.foreground("node")).toBe(false);
-        expect(pane.foreground("bash")).toBe(true);
-        expect(pane.view()).toBeNull();
-    });
-
-    it("keeps a pane busy while bridge activities run, and waiting wins", () => {
-        const pane = new Pane();
-        pane.setProgram({ state: "idle", app: "pi", at }, "node");
-        pane.setBridge({ state: "idle", activities: [{ source: "subagents", id: "1", label: "recon" }], activityCount: 1, updatedAt: at });
-        expect(pane.view()).toMatchObject({ state: "busy", bridgeConnected: true });
-        pane.setBridge({ state: "waiting", activities: [], activityCount: 0, updatedAt: at });
-        expect(pane.view()?.state).toBe("waiting");
-        pane.bridgeClosed();
-        expect(pane.view()).toMatchObject({ state: "idle", bridgeConnected: false, bridge: { state: "waiting" } });
-        pane.exit();
-        expect(pane.view()).toBeNull();
-    });
-});
-
 describe("spawning", () => {
     const account = { home: "/home/u", user: "u", shell: "/bin/bash" };
     it("builds a clean environment and refuses reserved names", () => {
-        const env = spawnEnv({ account, socket: "/s", paneId: "p1", env: { EDITOR: "vi" }, lang: undefined });
+        const env = spawnEnv({ account, env: { EDITOR: "vi" }, lang: undefined });
         expect(env).toEqual({
             HOME: "/home/u", USER: "u", LOGNAME: "u", SHELL: "/bin/bash", PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LANG: "C.UTF-8",
-            TERM: "xterm-256color", COLORTERM: "truecolor", TERM_PROGRAM: "pika-node", PI_PROGRAM_STATUS: "1",
-            PIKA_NODE_SOCKET: "/s", PIKA_NODE_PANE_ID: "p1", EDITOR: "vi",
+            TERM: "xterm-256color", COLORTERM: "truecolor", TERM_PROGRAM: "pika-node", EDITOR: "vi",
         });
-        for (const name of ["PIKA_NODE_X", "PI_PROGRAM_STATUS", "__ETC_PROFILE_NIX_SOURCED"]) {
-            expect(() => spawnEnv({ account, socket: "/s", paneId: "p", env: { [name]: "1" } })).toThrow(name);
+        for (const name of ["PIKA_NODE_X", "__ETC_PROFILE_NIX_SOURCED"]) {
+            expect(() => spawnEnv({ account, env: { [name]: "1" } })).toThrow(name);
         }
     });
 

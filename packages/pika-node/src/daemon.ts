@@ -8,7 +8,7 @@
 import { randomBytes } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { hostname } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	CAPABILITIES,
@@ -19,12 +19,12 @@ import {
 	SETUP_ROLE,
 	timing,
 	utf8Length,
-	type BridgeStatus,
 	type Checkout,
 	type ClientRole,
 	type NodeEvent,
 	type NodeMessage,
 	type Notice,
+	type PaneView,
 	type Request,
 	type Requests,
 	type Snapshot,
@@ -35,14 +35,13 @@ import {
 import { AgentManager, type AgentManagerOptions } from "./agent.ts";
 import { BotManager, type BotManagerOptions } from "./bot.ts";
 import { BrowserManager, type BrowserManagerOptions } from "./browser.ts";
-import { Checkouts, inside, place, type CheckoutList, type Placement } from "./checkouts.ts";
+import { Checkouts, place, type CheckoutList, type Placement } from "./checkouts.ts";
 import { collectDiagnostics } from "./diagnostics.ts";
 import { DreamScheduler } from "./dream.ts";
 import { asNodeError, NodeError } from "./errors.ts";
 import { FffHost } from "./fff-host.ts";
 import { Files } from "./files.ts";
 import { ModelsManager, type ModelsManagerOptions } from "./models.ts";
-import { Pane } from "./pane.ts";
 import { BUILD_NUMBER, VERSION, type Paths } from "./paths.ts";
 import { RtcManager, type RtcManagerOptions, type RtcPeer } from "./rtc.ts";
 import { checkLinuxLinger, detectServicePlatform, type LingerStatus } from "./service.ts";
@@ -53,7 +52,6 @@ import {
 	readClients,
 	readPending,
 	removeClient,
-	roots,
 	saveConfig,
 	type Config,
 } from "./store.ts";
@@ -98,7 +96,7 @@ interface Attachment {
 interface Pty {
 	id: string;
 	terminal: Terminal;
-	pane: Pane;
+	unread: boolean;
 	deduper: TerminalInputDeduper;
 	cwd: string;
 	realCwd: string;
@@ -110,7 +108,6 @@ interface Pty {
 	createdAt: number;
 	owner: Peer | undefined;
 	attachments: Map<Peer, Attachment>;
-	bridge: object | undefined;
 	label: string | undefined;
 }
 
@@ -184,7 +181,7 @@ export class Daemon {
 	#log: (line: string) => void;
 	#startedAt = Date.now();
 	#pumpTimer: NodeJS.Timeout | undefined;
-	#foregroundTimer: NodeJS.Timeout;
+	#cwdTimer: NodeJS.Timeout;
 	#pongCheckTimer: NodeJS.Timeout;
 	#cwdPoll: Promise<void> | undefined;
 	#lingerStatus: LingerStatus;
@@ -299,11 +296,10 @@ export class Daemon {
 		});
 
 		this.checkouts.poke();
-		this.#foregroundTimer = setInterval(() => {
-			this.#pollForeground();
+		this.#cwdTimer = setInterval(() => {
 			this.#pollCwds().catch((error: Error) => this.#log(`cwd poll failed: ${error.message}`));
 		}, timing.foregroundPollMs);
-		this.#foregroundTimer.unref();
+		this.#cwdTimer.unref();
 
 		this.#pongCheckTimer = setInterval(() => {
 			this.rtc.checkHubPongStaleness();
@@ -870,13 +866,19 @@ export class Daemon {
 			}
 			case "pane.seen": {
 				const pty = this.#terminal(notice.terminalId);
-				if (pty.pane.seen()) this.#paneChanged(pty);
+				if (pty.unread) {
+					pty.unread = false;
+					this.#broadcast({ type: "pane.status", terminalId: pty.id, status: null });
+				}
 				return;
 			}
 			case "pane.unread": {
 				const pty = this.#terminal(notice.terminalId);
 				if (pty.terminal.exited) throw new NodeError("exited", "the terminal has exited");
-				if (pty.pane.markUnread()) this.#paneChanged(pty);
+				if (!pty.unread) {
+					pty.unread = true;
+					this.#broadcast({ type: "pane.status", terminalId: pty.id, status: this.#paneStatus(pty) });
+				}
 				return;
 			}
 			case "browser.ack": {
@@ -908,8 +910,12 @@ export class Daemon {
 		return pty;
 	}
 
+	#paneStatus(pty: Pty): PaneView | null {
+		return !pty.terminal.exited && pty.unread ? { state: "idle", bridgeConnected: false, unread: true } : null;
+	}
+
 	#info(pty: Pty): TerminalInfo {
-		const status = pty.pane.view();
+		const status = this.#paneStatus(pty);
 		return {
 			terminalId: pty.id,
 			title: pty.terminal.title,
@@ -946,13 +952,12 @@ export class Daemon {
 		const id = newId();
 		let env;
 		try {
-			env = spawnEnv({ account: this.account, socket: this.paths.socket, paneId: id, env: params.env, lang: process.env.LANG });
+			env = spawnEnv({ account: this.account, env: params.env, lang: process.env.LANG });
 		} catch (error) {
 			if (error instanceof SpawnError) throw new NodeError("invalid", error.message);
 			throw error;
 		}
 		const { file, args } = spawnCommand(this.account.shell, params.argv);
-		const pane = new Pane();
 		const deduper = new TerminalInputDeduper();
 		let pty: Pty | undefined;
 		const terminal = new Terminal({
@@ -970,13 +975,13 @@ export class Daemon {
 				title: (title) => {
 					if (pty) this.#broadcast({ type: "term.title", terminalId: id, title }, pty);
 				},
-				program: (status) => {
-					if (pty && pty.pane.setProgram(status, pty.terminal.foreground)) this.#paneChanged(pty);
-				},
 				exit: (code, signal) => {
 					if (!pty) return;
 					this.#broadcast({ type: "term.exit", terminalId: id, code, signal }, pty);
-					if (pty.pane.exit()) this.#paneChanged(pty);
+					if (pty.unread) {
+						pty.unread = false;
+						this.#broadcast({ type: "pane.status", terminalId: id, status: null });
+					}
 					this.onTerminalsChanged();
 					this.checkouts.poke();
 				},
@@ -991,7 +996,7 @@ export class Daemon {
 		pty = {
 			id,
 			terminal,
-			pane,
+			unread: false,
 			deduper,
 			cwd,
 			realCwd,
@@ -1003,7 +1008,6 @@ export class Daemon {
 			createdAt: Date.now(),
 			owner,
 			attachments: new Map(),
-			bridge: undefined,
 			label: undefined,
 		};
 		this.#terminals.set(id, pty);
@@ -1127,18 +1131,7 @@ export class Daemon {
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
-	// Pane status & Checkouts
-
-	#paneChanged(pty: Pty): void {
-		this.#broadcast({ type: "pane.status", terminalId: pty.id, status: pty.pane.view() });
-	}
-
-	#pollForeground(): void {
-		for (const pty of this.#terminals.values()) {
-			if (pty.terminal.exited || !pty.pane.program) continue;
-			if (pty.pane.foreground(pty.terminal.foreground)) this.#paneChanged(pty);
-		}
-	}
+	// Checkouts
 
 	#checkoutsScanned(list: CheckoutList, changed: boolean): void {
 		setImmediate(() => {
@@ -1228,86 +1221,8 @@ export class Daemon {
 		if (left) throw new NodeError("busy", `${count(left)} did not exit after SIGHUP and still ${use(left)} ${worktree.path}`);
 	}
 
-	// -----------------------------------------------------------------------------------------------------------
-	// Bridge (§5)
-
-	bridgeHello(paneId: string, token: object): void {
-		const pty = this.#terminals.get(paneId);
-		if (!pty || pty.terminal.exited) throw new NodeError("not_found", `no live terminal ${paneId}`);
-		pty.bridge = token;
-	}
-
-	#bridgePane(paneId: string, token: object): Pty | undefined {
-		const pty = this.#terminals.get(paneId);
-		return pty && pty.bridge === token ? pty : undefined;
-	}
-
-	bridgeStatus(paneId: string, token: object, status: BridgeStatus): void {
-		const pty = this.#bridgePane(paneId, token);
-		if (pty && !pty.terminal.exited && pty.pane.setBridge(status)) this.#paneChanged(pty);
-	}
-
-	bridgeClosed(paneId: string, token: object): void {
-		const pty = this.#bridgePane(paneId, token);
-		if (!pty) return;
-		pty.bridge = undefined;
-		if (pty.pane.bridgeClosed()) this.#paneChanged(pty);
-	}
-
-	bridgeRequest(
-		paneId: string,
-		token: object,
-		request: { type: "open"; path: string; line?: number; column?: number } | { type: "diff"; path: string; staged?: boolean },
-	): number {
-		if (!this.#bridgePane(paneId, token)) throw new NodeError("not_found", "this bridge connection was replaced");
-		const resolved = this.contain(request.path, request.type === "diff");
-		if (request.type === "open") {
-			let stat;
-			try {
-				stat = statSync(resolved);
-			} catch {
-				throw new NodeError("not_found", `no file ${request.path}`);
-			}
-			if (stat.isDirectory()) throw new NodeError("is_a_directory", `${request.path} is a directory`);
-			if (!stat.isFile()) throw new NodeError("not_found", `${request.path} is not a regular file`);
-			return this.#broadcast({
-				type: "pane.open",
-				terminalId: paneId,
-				path: resolved,
-				...(request.line ? { line: request.line } : {}),
-				...(request.column ? { column: request.column } : {}),
-			});
-		}
-		return this.#broadcast({ type: "pane.diff", terminalId: paneId, path: resolved, staged: request.staged === true });
-	}
-
-	contain(path: string, allowMissing: boolean): string {
-		let resolved: string;
-		try {
-			resolved = realpathSync(path);
-		} catch {
-			if (!allowMissing) throw new NodeError("not_found", `no file ${path}`);
-			try {
-				resolved = join(realpathSync(dirname(path)), basename(path));
-			} catch {
-				throw new NodeError("not_found", `no directory ${dirname(path)}`);
-			}
-		}
-		const contained = roots(this.config()).some((root) => {
-			let real: string;
-			try {
-				real = realpathSync(root);
-			} catch {
-				return false;
-			}
-			return inside(resolved, real);
-		});
-		if (!contained) throw new NodeError("outside_roots", `${path} is outside the configured roots`);
-		return resolved;
-	}
-
 	async shutdown(): Promise<void> {
-		clearInterval(this.#foregroundTimer);
+		clearInterval(this.#cwdTimer);
 		clearInterval(this.#pongCheckTimer);
 		this.checkouts.dispose();
 		if (this.#pumpTimer) clearTimeout(this.#pumpTimer);

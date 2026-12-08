@@ -1,24 +1,24 @@
 import { describe, expect, it } from "vitest";
 import {
-	AGENT_KINDS, becameDone, CAPABILITIES, DEFAULT_CONVERSATION_TOOLS, displayFingerprint, encodeLine, ERROR_CODES,
+	AGENT_KINDS, CAPABILITIES, DEFAULT_CONVERSATION_TOOLS, displayFingerprint, encodeLine, ERROR_CODES,
 	fromBase64Url, isAgentAttachResult, isAgentChatroomSummary, isAgentContextUsage, isAgentInfo, isAgentKind,
 	isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentOrchestrationCommand,
 	isAgentPrewarmResult, isAgentSlashCommand, isAgentStopTaskResult, isAgentTelemetrySnapshot,
 	isAgentToolHotspot, isAgentToolStatEntry, isAgentTurnTelemetry, isBrowserInspectBox, isBrowserInspectResult,
 	isCheckout, isCloneUrl, isConversationTools, isOrchestrationStateSnapshot, isOversizedSessionEntryStub,
-	isServiceTier, isStopTaskTarget, isWorktree, LIMITS, LineDecoder, LineTooLong, matchFingerprint, mergeState,
+	isServiceTier, isStopTaskTarget, isWorktree, LIMITS, LineDecoder, LineTooLong, matchFingerprint,
 	ORCHESTRATION_CARD_STATUSES, ORCHESTRATION_COMMAND_ACTIONS, ORCHESTRATION_HERDER_STOP_SCOPES,
 	ORCHESTRATION_WORKER_KINDS, ORCHESTRATION_WORKER_STATUSES, ORCHESTRATION_WORKTREE_STATUSES,
-	PROTOCOL_VERSION, PROTOCOL_VERSIONS, parseBridgeMessage, parseChannelBody, parseClientMessage,
-	parseClientToServer, parseDaemonToBridge, parseNodeMessage, parseNodeToServer, parseProgramStatus,
+	PROTOCOL_VERSION, PROTOCOL_VERSIONS, parseChannelBody, parseClientMessage,
+	parseClientToServer, parseNodeMessage, parseNodeToServer, parseSocketHello,
 	parseServerToClient, parseServerToNode, SERVICE_TIERS, SETUP_ROLE, STOP_TASK_KINDS, toBase64Url, utf8Length,
 	verifySdpSingleFingerprint,
 	type AgentChatroomSummary, type AgentCommand, type AgentInfo, type AgentInitialPrompt, type AgentKind,
 	type AgentOrchestrationCommand, type AgentOrchestrationStateEvent, type AgentPrewarmStatus,
 	type AgentSlashCommand, type AgentStopTaskResult, type AgentTelemetrySnapshot, type AgentToolHotspot,
-	type AgentToolStatEntry, type AgentTurnTelemetry, type BridgeStatus, type ClientKey, type ConversationTools,
+	type AgentToolStatEntry, type AgentTurnTelemetry, type ClientKey, type ConversationTools,
 	type NodeEvent, type OrchestrationControlCommand, type OrchestrationStateSnapshot, type Parsed,
-	type ProgramStatus, type Request, type Results, type ServiceTier, type StopTaskTarget,
+	type Request, type Results, type ServiceTier, type StopTaskTarget,
 } from "../src/index.ts";
 
 const b64 = (length: number, fill = 7) => toBase64Url(new Uint8Array(length).fill(fill));
@@ -48,10 +48,6 @@ const makeTerminal = (overrides: Record<string, unknown> = {}) => ({
 const makeAgent = (overrides: Partial<AgentInfo> = {}): AgentInfo => ({
 	agentId: "a1", sessionId: "sess-1", rootSessionId: "sess-1", cwd: "/work/repo", runState: "idle",
 	archived: false, pinned: false, generation: 1, leafId: "e1", pendingRequests: [], ...overrides,
-});
-
-const bridge = (overrides: Partial<BridgeStatus> = {}): BridgeStatus => ({
-	state: "idle", activities: [], activityCount: 0, updatedAt: now, ...overrides,
 });
 
 const withGetter = (base: Record<string, unknown>, key: string) => {
@@ -219,69 +215,17 @@ describe("inner messages", () => {
 	});
 });
 
-describe("bridge socket", () => {
-	it("requires a pane and pid from a bridge but not from attach", () => {
-		expectParsed(parseBridgeMessage, [
-			{ type: "hello", role: "bridge", paneId: "t1", pid: 42, version: "0.1.0", protocolVersion: 1 },
-			{ type: "hello", role: "client", version: "0.1.0", protocolVersion: 1 },
+describe("local daemon socket hello", () => {
+	it("accepts role: client and rejects removed role: bridge hellos", () => {
+		expectParsed(parseSocketHello, [
+			{ type: "hello", role: "client", version: "0.3.0", protocolVersion: 1 },
 		], [
-			{ type: "hello", role: "bridge", version: "0.1.0", protocolVersion: 1 },
+			{ type: "hello", role: "bridge", paneId: "t1", pid: 42, version: "0.3.0", protocolVersion: 1 },
+			{ type: "hello", role: "bridge", version: "0.3.0", protocolVersion: 1 },
+			{ type: "hello", role: "client", version: "", protocolVersion: 1 },
+			{ type: "hello", role: "client", version: "0.3.0", protocolVersion: 0 },
+			{ type: "status", status: { state: "idle", activities: [], activityCount: 0, updatedAt: now } },
 		]);
-	});
-
-	it("validates statuses like the Orca activity protocol", () => {
-		const activity = { source: "subagents", id: "a1", label: "Reviewing", state: "running", progress: { completed: 1, total: 3 } };
-		expectParsed(parseBridgeMessage, [
-			{ type: "status", status: bridge({ activities: [activity as never], activityCount: 1, session: { id: "s1", cwd: "/home/u" } }) },
-			// An older bridge's `title` is an unknown field now, not a reason to drop its status.
-			{ type: "status", status: { ...bridge(), title: "old" } },
-			{ type: "open", id: "o1", path: "/home/u/a.ts", line: 3 },
-		], [
-			{ type: "status", status: bridge({ activities: [activity, activity] as never, activityCount: 2 }) },
-			{ type: "status", status: bridge({ activities: [activity as never], activityCount: 0 }) },
-			{ type: "status", status: bridge({ activities: [{ ...activity, progress: { completed: 4, total: 3 } }] as never, activityCount: 1 }) },
-			{ type: "diff", id: "d1", path: "a.ts" },
-		]);
-		expect(parseDaemonToBridge({ type: "reply", id: "o1", result: { delivered: 2 } }).ok).toBe(true);
-	});
-});
-
-describe("pane status", () => {
-	const msg = toBase64Url(new TextEncoder().encode("Allow\x1b[31m rm -rf?\nyes"));
-
-	it.each([
-		[`state=blocked:app=pi:kind=permission:msg=${msg}`, { state: "blocked", app: "pi", kind: "permission", message: "Allow rm -rf? yes", at: now }],
-		["state=working:app=pi", { state: "working", app: "pi", at: now }],
-		["state=clear:app=pi", "clear"],
-		["?", undefined],
-		["state=dancing:app=pi", undefined],
-		["state=idle", undefined],
-		["state=idle:state=busy:app=pi", undefined],
-		// Standard padded base64 is accepted too; an unknown kind is dropped.
-		[`state=blocked:app=pi:kind=other:msg=${btoa("ok?")}`, { state: "blocked", app: "pi", message: "ok?", at: now }],
-	])("parses OSC 7501 payload %s", (payload, expected) => {
-		expect(parseProgramStatus(payload, now)).toEqual(expected);
-	});
-
-	const program = (state: ProgramStatus["state"]): ProgramStatus => ({ state, app: "pi", at: now });
-	it("merges program and bridge status", () => {
-		const cases: Array<[ProgramStatus | undefined, BridgeStatus | undefined, ReturnType<typeof mergeState>]> = [
-			[undefined, undefined, "idle"],
-			[program("working"), undefined, "busy"],
-			[program("blocked"), bridge({ state: "busy" }), "waiting"],
-			// The program status is authoritative for the root agent...
-			[program("done"), bridge({ state: "busy" }), "idle"],
-			// ...but background activities keep the pane busy, and a bridge dialog still makes it wait.
-			[program("done"), bridge({ activities: [{ source: "s", id: "1", label: "x" }], activityCount: 1 }), "busy"],
-			[program("working"), bridge({ state: "waiting" }), "waiting"],
-			[program("idle"), bridge({ activities: [{ source: "s", id: "1", label: "x", state: "waiting" }], activityCount: 1 }), "waiting"],
-			[undefined, bridge({ state: "busy" }), "busy"],
-		];
-		for (const [p, b, expected] of cases) expect(mergeState(p, b)).toBe(expected);
-		expect(becameDone("busy", "idle")).toBe(true);
-		expect(becameDone("waiting", "idle")).toBe(true);
-		expect(becameDone("idle", "idle")).toBe(false);
-		expect(becameDone("busy", "waiting")).toBe(false);
 	});
 });
 

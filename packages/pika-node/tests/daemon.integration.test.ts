@@ -1,7 +1,7 @@
 /**
  * The real daemon process (`pika-node start` with a temporary PIKA_NODE_HOME) driven over its unix socket by
  * inner-protocol clients, as `pika-node attach` does: shared output, reattach from a snapshot, exactly one query
- * answerer, OSC 7501 pane status, the size owner, the bridge, and the spawn environment.
+ * answerer, live terminal cwd tracking, the size owner, and the spawn environment.
  */
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
@@ -124,38 +124,12 @@ describe("pika-node daemon over the unix socket", () => {
         b.close();
     }, 60_000);
 
-    it("derives pane status from OSC 7501, with unread and foreground clearing", async () => {
+    it("tracks live terminal cwd across cd while keeping initial cwd on term.list", async () => {
         const a = await socketClient(home);
-        const b = await socketClient(home);
         const { terminal } = await a.request<Created>("term.create", { cols: 80, rows: 24, argv: ["bash", "--noprofile", "--norc"] });
         const id = terminal.terminalId;
         await a.request("term.attach", { terminalId: id });
         await settle(a.inbox, id);
-        const status = (state: string, extra: (s: Record<string, unknown>) => boolean = () => true) =>
-            (m: Record<string, unknown>) => m.type === "pane.status" && m.terminalId === id && (m.status as { state?: string } | null)?.state === state && extra(m.status as Record<string, unknown>);
-        a.send({ type: "term.input", terminalId: id, data: `${node} ${fixture("status.mjs")}\r` });
-        await until(() => outputAfter(a.inbox, id).includes("status fixture ready"), 15_000, "fixture start");
-
-        a.send({ type: "term.input", terminalId: id, data: "working\r" });
-        // Pane status goes to every client, attached or not.
-        await b.inbox.waitFor(status("busy", s => (s.program as { state: string }).state === "working"));
-        a.send({ type: "term.input", terminalId: id, data: "blocked Allow rm -rf?\r" });
-        const blocked = await b.inbox.waitFor(status("waiting"));
-        expect(blocked.status).toMatchObject({ program: { state: "blocked", app: "pi", kind: "question", message: "Allow rm -rf?" }, bridgeConnected: false, unread: false });
-        a.send({ type: "term.input", terminalId: id, data: "idle\r" });
-        const done = await b.inbox.waitFor(status("idle", s => s.unread === true));
-        expect(done.status).toMatchObject({ program: { state: "idle" } });
-        expect((await a.request<{ terminals: TerminalInfo[] }>("term.list")).terminals.find(t => t.terminalId === id)?.status?.unread).toBe(true);
-        b.send({ type: "pane.seen", terminalId: id });
-        await a.inbox.waitFor(status("idle", s => s.unread === false));
-
-        // The program leaves while `working`: the shell is back in front and the status clears.
-        const busyAgain = a.inbox.next(status("busy"));
-        a.send({ type: "term.input", terminalId: id, data: "working\r" });
-        await busyAgain;
-        const cleared = a.inbox.next(m => m.type === "pane.status" && m.terminalId === id && m.status === null, 10_000, "stale status cleared");
-        a.send({ type: "term.input", terminalId: id, data: "exit\r" });
-        await cleared;
 
         // The shell's directory now, after a `cd`; the terminal's info keeps where it started.
         expect((await a.request<{ cwd: string }>("term.cwd", { terminalId: id })).cwd).toBe(terminal.cwd);
@@ -165,8 +139,7 @@ describe("pika-node daemon over the unix socket", () => {
 
         await a.request("term.kill", { terminalId: id, signal: "SIGKILL" });
         a.close();
-        b.close();
-    }, 60_000);
+    }, 30_000);
 
     it("lets one size owner resize, and tells the others the size", async () => {
         const a = await socketClient(home);
@@ -209,13 +182,13 @@ describe("pika-node daemon over the unix socket", () => {
         const id = terminal.terminalId;
         await a.inbox.waitFor(m => m.type === "term.exit" && m.terminalId === id);
         const env = (await a.request<Attached>("term.attach", { terminalId: id })).snapshot.data;
-        expect(env).toContain("PI_PROGRAM_STATUS=1");
-        expect(env).toContain(`PIKA_NODE_PANE_ID=${id}`);
-        expect(env).toContain(`PIKA_NODE_SOCKET=${home.socket}`);
         expect(env).toContain("TERM=xterm-256color");
         expect(env).toContain("TERM_PROGRAM=pika-node");
         expect(env).toContain("EXTRA=yes");
         expect(env).not.toContain("__PIKA_TEST_GUARD");
+        expect(env).not.toContain("PI_PROGRAM_STATUS=");
+        expect(env).not.toContain("PIKA_NODE_SOCKET=");
+        expect(env).not.toContain("PIKA_NODE_PANE_ID=");
         // `term.restart` runs it again with the same env, as a new pane id.
         const again = (await a.request<Created>("term.restart", { terminalId: id })).terminal;
         expect(again).toMatchObject({ argv: ["env"], cols: 200, rows: 50 });
@@ -223,7 +196,6 @@ describe("pika-node daemon over the unix socket", () => {
         await a.inbox.waitFor(m => m.type === "term.exit" && m.terminalId === again.terminalId);
         const rerun = (await a.request<Attached>("term.attach", { terminalId: again.terminalId })).snapshot.data;
         expect(rerun).toContain("EXTRA=yes");
-        expect(rerun).toContain(`PIKA_NODE_PANE_ID=${again.terminalId}`);
         expect((await a.inbox.waitFor(m => m.type === "term.removed" && m.terminalId === id)).replacedBy).toBe(again.terminalId);
         await a.request("term.kill", { terminalId: again.terminalId });
         const refused = await a.requestError("term.create", { cols: 80, rows: 24, env: { PIKA_NODE_PANE_ID: "x" } });
@@ -231,62 +203,16 @@ describe("pika-node daemon over the unix socket", () => {
         a.close();
     }, 30_000);
 
-    it("serves the bridge socket: status merge, replacement, and contained open/diff", async () => {
-        const a = await socketClient(home);
-        const { terminal } = await a.request<Created>("term.create", { cols: 80, rows: 24, argv: ["bash", "--noprofile", "--norc"] });
-        const id = terminal.terminalId;
-        const bridge = async () => {
-            const socket = connect(home.socket);
-            await new Promise<void>(resolve => socket.once("connect", resolve));
-            const inbox = new Inbox();
-            const decoder = new LineDecoder();
-            socket.setEncoding("utf8");
-            socket.on("data", (chunk: string) => { for (const line of decoder.push(chunk)) inbox.push(JSON.parse(line)); });
-            const send = (message: object) => socket.write(encodeLine(message));
-            send({ type: "hello", role: "bridge", paneId: id, pid: process.pid, version: "test", protocolVersion: PROTOCOL_VERSION });
-            await inbox.waitFor(m => m.type === "welcome");
-            return { socket, inbox, send };
-        };
-        const first = await bridge();
-        const activity = { source: "subagents", id: "a1", label: "recon", kind: "agent", state: "running" };
-        first.send({ type: "status", status: { state: "idle", activities: [activity], activityCount: 1, session: { id: "s1", cwd: project }, updatedAt: Date.now() } });
-        const busy = await a.inbox.waitFor(m => m.type === "pane.status" && m.terminalId === id && (m.status as { state: string } | null)?.state === "busy");
-        expect(busy.status).toMatchObject({ bridgeConnected: true, bridge: { activityCount: 1, session: { id: "s1" } } });
-
-        const realProject = realpathSync(project);
-        const opened = a.inbox.next(m => m.type === "pane.open" && m.terminalId === id);
-        first.send({ type: "open", id: "o1", path: join(project, "notes.txt"), line: 3 });
-        expect((await first.inbox.waitFor(m => m.type === "reply" && m.id === "o1")).result).toEqual({ delivered: expect.any(Number) });
-        expect((await opened).path).toBe(join(realProject, "notes.txt"));
-        first.send({ type: "open", id: "o2", path: "/etc/hosts" });
-        expect((await first.inbox.waitFor(m => m.type === "reply" && m.id === "o2")).error).toMatchObject({ code: "outside_roots" });
-        first.send({ type: "open", id: "o3", path: project });
-        expect((await first.inbox.waitFor(m => m.type === "reply" && m.id === "o3")).error).toMatchObject({ code: "is_a_directory" });
-        const diffed = a.inbox.next(m => m.type === "pane.diff" && m.terminalId === id);
-        first.send({ type: "diff", id: "d1", path: join(project, "deleted.ts"), staged: true });
-        expect((await first.inbox.waitFor(m => m.type === "reply" && m.id === "d1")).result).toBeDefined();
-        expect(await diffed).toMatchObject({ path: join(realProject, "deleted.ts"), staged: true });
-
-        // A newer bridge replaces the first; the first's close no longer marks the pane disconnected.
-        const second = await bridge();
-        second.send({ type: "status", status: { state: "waiting", activities: [], activityCount: 0, updatedAt: Date.now() } });
-        await a.inbox.waitFor(m => m.type === "pane.status" && m.terminalId === id && (m.status as { state: string } | null)?.state === "waiting");
-        first.socket.destroy();
-        second.socket.destroy();
-        await a.inbox.waitFor(m => m.type === "pane.status" && m.terminalId === id && (m.status as { bridgeConnected: boolean } | null)?.bridgeConnected === false);
-
-        // An unknown pane is refused.
+    it("rejects removed role: bridge hellos on the daemon unix socket", async () => {
         const stray = connect(home.socket);
-        const strayInbox: string[] = [];
+        const chunks: string[] = [];
         stray.setEncoding("utf8");
-        stray.on("data", (chunk: string) => strayInbox.push(chunk));
+        stray.on("data", (chunk: string) => chunks.push(chunk));
         await new Promise<void>(resolve => stray.once("connect", resolve));
-        stray.write(encodeLine({ type: "hello", role: "bridge", paneId: "nope", pid: 1, version: "test", protocolVersion: PROTOCOL_VERSION }));
+        stray.write(encodeLine({ type: "hello", role: "bridge", paneId: "t1", pid: process.pid, version: "test", protocolVersion: PROTOCOL_VERSION }));
         await new Promise<void>(resolve => stray.once("close", resolve));
-        expect(JSON.parse(strayInbox.join(""))).toMatchObject({ type: "reply", id: "hello", error: { code: "not_found" } });
-        await a.request("term.kill", { terminalId: id, signal: "SIGKILL" });
-        a.close();
-    }, 30_000);
+        expect(chunks.join("")).toBe("");
+    }, 10_000);
 
     it("shares names, unread marks, and checkout edits with every client", async () => {
         const a = await socketClient(home);

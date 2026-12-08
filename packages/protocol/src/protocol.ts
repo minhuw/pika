@@ -1,10 +1,10 @@
 /**
  * The pika nodes v1 wire contract (`docs/specs/NODE.md`): routing frames between nodes, browsers, and
- * the server; end-to-end channel bodies; inner messages; and the bridge socket. No imports, no I/O: the daemon,
- * the web UI, and tests share this file, and the bridge copies its socket subset.
+ * the server; end-to-end channel bodies; inner messages; and the local daemon attach socket. No imports,
+ * no I/O: the daemon, the web UI, and tests share this file.
  */
 
-/** The end-to-end and inner protocol version (`hs1.v`, `welcome.protocolVersion`, bridge `hello`). */
+/** The end-to-end and inner protocol version (`hs1.v`, `welcome.protocolVersion`, local socket `hello`). */
 export const PROTOCOL_VERSION = 1;
 export const PROTOCOL_VERSIONS: readonly number[] = [1];
 
@@ -80,7 +80,6 @@ export const timing = {
 	pendingEnrolmentMs: 10 * 60_000,
 	outputFlushMs: 16,
 	watchCoalesceMs: 100,
-	bridgeStatusMs: 100,
 	uploadIdleMs: 60_000,
 	foregroundPollMs: 2_000,
 	agentExitedTtlMs: 60 * 60_000,
@@ -160,9 +159,6 @@ export const ORCHESTRATION_COMMAND_ACTIONS = [
 /** The longest name a user may give a terminal or a checkout, in UTF-16 units. */
 export const TERMINAL_LABEL = 120;
 export const CHECKOUT_NAME = 120;
-export const SOCKET_ENV = "PIKA_NODE_SOCKET";
-export const PANE_ENV = "PIKA_NODE_PANE_ID";
-export const PROGRAM_STATUS_ENV = "PI_PROGRAM_STATUS";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Schema combinator DSL (single source of truth for exported TS types + runtime validators)
@@ -562,6 +558,9 @@ export type Activity = Infer<typeof activitySchema>;
 const paneSessionSchema = s.obj({ id: label(160), name: s.opt(label(240)), cwd: absPath, file: s.opt(absPath) });
 export type PaneSession = Infer<typeof paneSessionSchema>;
 
+// Legacy pane/bridge status schemas kept temporarily for `apps/web` Wave 1 type/test compatibility
+// (`apps/web/src/nodes/client/normalize.ts`, `agent-events.ts`, `workspace/inbox.ts`, `AgentRail.tsx`, `paste.ts`);
+// `pika-node` no longer accepts `role: "bridge"` or parses OSC 7501.
 const bridgeStatusSchema = s.obj(
 	{
 		state: paneState, activities: s.arr(activitySchema, LIMITS.maxActivities),
@@ -570,7 +569,6 @@ const bridgeStatusSchema = s.obj(
 	{ refine: st => new Set(st.activities.map(r => `${r.source}:${r.id}`)).size === st.activities.length && st.activityCount >= st.activities.length },
 );
 export type BridgeStatus = Infer<typeof bridgeStatusSchema>;
-export const isBridgeStatus: Check = bridgeStatusSchema.check;
 
 const programStatusSchema = s.obj({
 	state: programState, app: label(64), kind: s.opt(s.lit("question", "permission", "auth")), message: s.opt(label(240)), at: time,
@@ -1682,83 +1680,11 @@ export const parseNodeMessage = parser<NodeMessage>({
 });
 
 // ---------------------------------------------------------------------------------------------------------------
-// 5–6. Bridge socket (NDJSON) and `pika-node attach`
+// 5–6. Local daemon socket (NDJSON, `pika-node attach` & idle probe)
 
-const socketHelloSchema = s.disc("role", {
-	bridge: s.obj({ paneId: id, pid: int(1), version: label(64), protocolVersion: int(1) }),
-	client: s.obj({ version: label(64), protocolVersion: int(1) }),
-});
-const bridgeMessageSchemas = {
-	hello: socketHelloSchema,
-	status: s.obj({ status: bridgeStatusSchema }),
-	open: s.obj({ id: requestId, path: absPath, line: s.opt(int(1)), column: s.opt(int(1)) }),
-	diff: s.obj({ id: requestId, path: absPath, staged: s.opt(s.bool) }),
-};
+const socketHelloSchema = s.obj({ role: s.lit("client"), version: label(64), protocolVersion: int(1) });
 export type SocketHello = Tagged<"type", "hello", typeof socketHelloSchema>;
-export type BridgeMessage = TaggedUnion<typeof bridgeMessageSchemas>;
-export const parseBridgeMessage = parser<BridgeMessage>(bridgeMessageSchemas);
-
-export type DaemonToBridge =
-	| { type: "welcome"; version: string; protocolVersion: number }
-	| { type: "reply"; id: string; result: { delivered: number }; error?: undefined }
-	| { type: "reply"; id: string; error: { code: string; message?: string }; result?: undefined };
-
-export const parseDaemonToBridge = parser<DaemonToBridge>({
-	welcome: s.obj({ version: label(64), protocolVersion: int(1) }),
-	reply: s.obj(
-		{ id: requestId, result: s.opt(s.obj({ delivered: int(0) })), error: s.opt(s.obj({ code: label(64), message: s.opt(str(4 * KiB)) })) },
-		{ refine: m => (m.result === undefined) !== (m.error === undefined) },
-	),
-});
-
-// ---------------------------------------------------------------------------------------------------------------
-// Pane status
-
-const PROGRAM_STATES = new Set(["idle", "working", "blocked", "done", "error", "clear"]);
-const PROGRAM_KINDS = new Set(["question", "permission", "auth"]);
-
-/**
- * The payload of an OSC 7501 sequence after `7501;`, e.g. `state=blocked:app=pi:kind=question:msg=<base64>`.
- * `clear` drops the program status; undefined means the payload is not a status (the `?` query, or malformed).
- */
-export function parseProgramStatus(payload: string, at: number): ProgramStatus | "clear" | undefined {
-	if (payload.length > 4 * KiB) return undefined;
-	const pairs = new Map<string, string>();
-	for (const part of payload.split(":")) {
-		const eq = part.indexOf("=");
-		if (eq <= 0) return undefined;
-		const key = part.slice(0, eq);
-		if (pairs.has(key)) return undefined;
-		pairs.set(key, part.slice(eq + 1));
-	}
-	const state = pairs.get("state");
-	const app = pairs.get("app");
-	if (!state || !PROGRAM_STATES.has(state) || !app || !label(64).check(app)) return undefined;
-	if (state === "clear") return "clear";
-	const status: ProgramStatus = { state: state as ProgramState, app, at };
-	const kind = pairs.get("kind");
-	if (kind !== undefined && PROGRAM_KINDS.has(kind)) status.kind = kind as ProgramStatus["kind"];
-	const msg = pairs.get("msg");
-	if (msg !== undefined) {
-		const message = decodeBase64Text(msg);
-		const clean = message === undefined ? "" : sanitize(message).replace(/\s+/g, " ").trim().slice(0, 240);
-		if (clean) status.message = clean;
-	}
-	return status;
-}
-
-/** The merged pane state (NODE.md, "Pane status"): program status first, bridge activities keep it busy, waiting wins. */
-export function mergeState(program: ProgramStatus | undefined, bridge: BridgeStatus | undefined): PaneState {
-	const root: PaneState = program
-		? program.state === "blocked" ? "waiting" : program.state === "working" ? "busy" : "idle"
-		: bridge?.state ?? "idle";
-	if (root === "waiting" || bridge?.state === "waiting" || bridge?.activities.some(row => row.state === "waiting")) return "waiting";
-	if (root === "busy" || (bridge?.activityCount ?? 0) > 0) return "busy";
-	return "idle";
-}
-
-/** Whether a state change sets the daemon's unread ("done") flag. */
-export const becameDone = (previous: PaneState, next: PaneState): boolean => previous !== "idle" && next === "idle";
+export const parseSocketHello = parser<SocketHello>({ hello: socketHelloSchema });
 
 // ---------------------------------------------------------------------------------------------------------------
 // Encoding helpers
@@ -1787,15 +1713,6 @@ export function toBase64Url(bytes: Uint8Array): string {
 
 /** Decodes unpadded base64url; undefined for any other alphabet, padding, a bad length, or non-zero trailing bits. */
 export function fromBase64Url(text: string): Uint8Array<ArrayBuffer> | undefined {
-	return decode64(text, DECODE);
-}
-
-const DECODE_STD = new Int16Array(128).fill(-1);
-for (let i = 0; i < 62; i++) DECODE_STD[ALPHABET.charCodeAt(i)] = i;
-DECODE_STD["+".charCodeAt(0)] = 62;
-DECODE_STD["/".charCodeAt(0)] = 63;
-
-function decode64(text: string, table: Int16Array): Uint8Array<ArrayBuffer> | undefined {
 	if (text.length % 4 === 1) return undefined;
 	const out = new Uint8Array(Math.floor(text.length * 3 / 4));
 	let bits = 0;
@@ -1803,7 +1720,7 @@ function decode64(text: string, table: Int16Array): Uint8Array<ArrayBuffer> | un
 	let o = 0;
 	for (let i = 0; i < text.length; i++) {
 		const code = text.charCodeAt(i);
-		const digit = code < 128 ? table[code]! : -1;
+		const digit = code < 128 ? DECODE[code]! : -1;
 		if (digit < 0) return undefined;
 		value = (value << 6) | digit;
 		bits += 6;
@@ -1814,14 +1731,6 @@ function decode64(text: string, table: Int16Array): Uint8Array<ArrayBuffer> | un
 	}
 	if (bits > 0 && (value & ((1 << bits) - 1)) !== 0) return undefined;
 	return out;
-}
-
-/** Standard or URL-safe base64, padded or not, as UTF-8 text (OSC 7501 `msg`); undefined when malformed. */
-function decodeBase64Text(text: string): string | undefined {
-	const bytes = decode64(text.replace(/=+$/, ""), text.includes("-") || text.includes("_") ? DECODE : DECODE_STD);
-	if (!bytes) return undefined;
-	try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
-	catch { return undefined; }
 }
 
 // ---------------------------------------------------------------------------------------------------------------

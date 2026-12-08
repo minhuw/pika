@@ -42,9 +42,9 @@ Node ≥ 22.19 runs the TypeScript directly (no build step). `$PIKA_NODE_HOME` (
 - `src/browser.ts`: ownership-verified loopback CDP `Page.startScreencast` (`<= 256 KiB` frames, multi-viewer non-blocking ack) and full-surface `Human Browser Lease`.
 - `src/rtc.ts`: parent-channel-bound `rtc.*` manager (`0 s` revocation fence, single-fingerprint DTLS pinning, `pika-term/1`, `Human Input Lease`) supervising `crates/pika-rtc-helper`.
 - `src/join.ts`, `src/service.ts`, `src/upgrade.ts`, `src/diagnostics.ts`: `pkt_` SHA-256-pinned enrollment, OS service installation (`launchd`/`systemd --user` + `Linger` check/`schtasks`), Ed25519 monotonic upgrades, and `admin`-redacted `<= 64 KiB` diagnostics.
-- `src/terminal.ts` & `src/snapshot.ts`: auxiliary PTY + headless `@xterm/headless` screen (sole query answerer, OSC 7501, seq/snapshot).
+- `src/terminal.ts` & `src/snapshot.ts`: auxiliary PTY + headless `@xterm/headless` screen (sole query answerer, seq/snapshot).
 - `src/link.ts`: `?v=2` WebSocket to the server (client-initiated `{"type":"ping"}`) and E2E `crypto.ts` channels; `src/protocol.ts` & `src/crypto.ts`: re-exports of `@pika/protocol`.
-- `src/socket.ts`: unix socket (bridge and `attach` clients); `src/files.ts`: files (denying `$PIKA_NODE_HOME` except `uploads/`, and `~/.pi/agent`); `src/checkouts.ts` & `src/repository.ts`: checkouts, hardened `checkout.clone`/`create`, and worktrees; `src/store.ts`: config, identity, allowlist (`role`), pending enrolments.
+- `src/socket.ts`: unix socket (`attach` and local probe clients); `src/files.ts`: files (denying `$PIKA_NODE_HOME` except `uploads/`, and `~/.pi/agent`); `src/checkouts.ts` & `src/repository.ts`: checkouts, hardened `checkout.clone`/`create`, and worktrees; `src/store.ts`: config, identity, allowlist (`role`), pending enrolments.
 
 ## Tests
 
