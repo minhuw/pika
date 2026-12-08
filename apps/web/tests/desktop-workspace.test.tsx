@@ -146,8 +146,11 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 
 		fireEvent.click(q("[data-rail-domain='pika']")!);
 		await waitEl("[data-pika-archive-sidebar]");
-		fireEvent.click(q("[data-pika-section='active']")!);
-		await waitEl("[data-workspace-subview='active']");
+		expect(q("[data-pika-section='active']")).toBeNull();
+
+		fireEvent.click(q("[data-rail-domain='fleet']")!);
+		await waitEl("[data-fleet-canvas]");
+		expect(q("[data-workspace-subview='active']")).not.toBeNull();
 
 		fireEvent.click(q("[data-rail-domain='chatrooms']")!);
 		await waitLoc("/workspace/chatrooms");

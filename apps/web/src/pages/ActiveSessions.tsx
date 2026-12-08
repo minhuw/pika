@@ -400,7 +400,7 @@ export function ActiveSessionsPage({ chatroomsPath = "/chatrooms", embedded = fa
 	const content = (
 		<>
 			<div className="flex flex-wrap items-center justify-between gap-3">
-				<PageTitle>Active sessions</PageTitle>
+				{embedded ? <h2 className="text-[16px] font-semibold tracking-[-0.015em] text-ink">Active sessions</h2> : <PageTitle>Active sessions</PageTitle>}
 				{availability === "on" && (
 					<Link to={chatroomsPath} className={BUTTON.secondary}>
 						<Icon name="message" size={14} />
@@ -415,6 +415,6 @@ export function ActiveSessionsPage({ chatroomsPath = "/chatrooms", embedded = fa
 			{messaging && <MessageDialog session={messaging} onClose={() => setMessaging(null)} />}
 		</>
 	);
-	if (embedded) return <div className="mx-auto w-full max-w-[1120px] px-6 py-6 pb-24">{content}</div>;
+	if (embedded) return <div data-fleet-sessions="">{content}</div>;
 	return <Page className="pb-24">{content}</Page>;
 }

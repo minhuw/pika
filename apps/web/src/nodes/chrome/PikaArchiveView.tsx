@@ -1,17 +1,17 @@
 /**
- * Embedded Pika Archive / Dashboard domain inside the unified Workspace v2 shell
+ * Embedded Pika Archive domain inside the unified Workspace v2 shell
  * (`docs/specs/DESIGN.workspace.v2.md` §1.1, §2.1–§2.2).
  *
- * Keeps the user inside the inset desktop canvas while switching between read & analytics views:
- * Sessions, Active fleet, Herder runs, Memory, Statistics (including owner-only Visitors),
- * Extensions, and Search. Configuration surfaces (Nodes, Publishing, Models) live in Settings.
+ * Keeps the user inside the inset desktop canvas while browsing historical & analytics views:
+ * Sessions, Herder runs, Memory, Statistics (including owner-only Visitors), Extensions,
+ * and Search. Live fleet telemetry lives in the dedicated `Fleet` domain (`FleetView.tsx`),
+ * and configuration surfaces (Appearance, Nodes, Publishing, Models) live in Settings.
  */
 
 import { lazy, Suspense, useState } from "react";
 import { Icon, type IconName } from "../../components/icons";
 import { ScrollRootContext } from "../../components/Layout";
 import { cx, Skeleton, SkeletonLines } from "../../components/ui";
-import { ActiveSessionsPage } from "../../pages/ActiveSessions";
 import { ExtensionsPage } from "../../pages/Extensions";
 import { HerderRunsPage } from "../../pages/HerderRuns";
 import { MemoryPage } from "../../pages/Memory";
@@ -23,7 +23,6 @@ const StatisticsPage = lazy(() => import("../../pages/Statistics").then((module)
 
 export type PikaArchiveSection =
 	| "sessions"
-	| "active"
 	| "herder"
 	| "memory"
 	| "statistics"
@@ -35,12 +34,10 @@ export interface PikaArchiveSectionMeta {
 	label: string;
 	icon: IconName;
 	group: "archive";
-	relayOnly?: boolean;
 }
 
 export const PIKA_ARCHIVE_SECTIONS: readonly PikaArchiveSectionMeta[] = [
 	{ id: "sessions", label: "Sessions", icon: "sessions", group: "archive" },
-	{ id: "active", label: "Active fleet", icon: "pulse", group: "archive", relayOnly: true },
 	{ id: "herder", label: "Herder runs", icon: "herder", group: "archive" },
 	{ id: "memory", label: "Memory", icon: "memory", group: "archive" },
 	{ id: "statistics", label: "Statistics", icon: "statistics", group: "archive" },
@@ -84,10 +81,6 @@ function SidebarCollapseGlyph() {
 export interface PikaArchiveSidebarProps {
 	section: PikaArchiveSection;
 	onSelectSection: (section: PikaArchiveSection) => void;
-	/** Online fleet sessions count shown as plain tabular-nums text beside "Active fleet". */
-	onlineSessions?: number;
-	/** Whether to include the relay-backed "Active fleet" section (defaults to `true`). */
-	showActive?: boolean;
 	/** Enables macOS `hiddenInset` drag region and left traffic-light clearance in the 40 px top header. */
 	darwinDesktop?: boolean;
 	/** Optional sidebar collapse button callback in the top row. */
@@ -98,17 +91,12 @@ export interface PikaArchiveSidebarProps {
 export function PikaArchiveSidebar({
 	section,
 	onSelectSection,
-	onlineSessions = 0,
-	showActive = true,
 	darwinDesktop = false,
 	onCollapse,
 	className,
 }: PikaArchiveSidebarProps) {
-	const visibleSections = PIKA_ARCHIVE_SECTIONS.filter((item) => showActive || !item.relayOnly);
-
 	const renderRow = (item: PikaArchiveSectionMeta) => {
 		const active = section === item.id;
-		const showOnlineCount = item.id === "active" && onlineSessions > 0;
 		return (
 			<button
 				key={item.id}
@@ -124,11 +112,6 @@ export function PikaArchiveSidebar({
 			>
 				<Icon name={item.icon} size={14} className={cx("shrink-0", active ? "text-ink" : "opacity-65")} />
 				<span className="min-w-0 flex-1 truncate">{item.label}</span>
-				{showOnlineCount && (
-					<span className="ml-auto shrink-0 text-[11px] text-subtle tnum" data-archive-online-count="">
-						{onlineSessions}
-					</span>
-				)}
 			</button>
 		);
 	};
@@ -140,7 +123,7 @@ export function PikaArchiveSidebar({
 				data-rail-header=""
 				{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 			>
-				<span className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink">Pika Archive</span>
+				<span className="truncate text-[14px] font-semibold tracking-[-0.015em] text-ink">Pika Archive</span>
 				{onCollapse && (
 					<button
 						type="button"
@@ -155,7 +138,7 @@ export function PikaArchiveSidebar({
 			</div>
 
 			<nav className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pt-0.5 pb-3" aria-label="Pika Archive sections">
-				<div className="space-y-0.5 py-1 ws-card">{visibleSections.map(renderRow)}</div>
+				<div className="space-y-0.5 py-1 ws-card">{PIKA_ARCHIVE_SECTIONS.map(renderRow)}</div>
 			</nav>
 		</div>
 	);
@@ -174,16 +157,10 @@ function ArchiveSectionLoading() {
 
 export interface PikaArchiveCanvasProps {
 	section: PikaArchiveSection;
-	/** Route target used by `ActiveSessionsPage` for its Chatrooms link (defaults to `"/workspace/chatrooms"`). */
-	chatroomsPath?: string;
 	className?: string;
 }
 
-export function PikaArchiveCanvas({
-	section,
-	chatroomsPath = "/workspace/chatrooms",
-	className,
-}: PikaArchiveCanvasProps) {
+export function PikaArchiveCanvas({ section, className }: PikaArchiveCanvasProps) {
 	const [scrollRoot, setScrollRoot] = useState<HTMLDivElement | null>(null);
 
 	return (
@@ -196,8 +173,6 @@ export function PikaArchiveCanvas({
 			<ScrollRootContext.Provider value={scrollRoot}>
 				{section === "sessions" ? (
 					<SessionListPage />
-				) : section === "active" ? (
-					<ActiveSessionsPage chatroomsPath={chatroomsPath} embedded />
 				) : section === "herder" ? (
 					<HerderRunsPage />
 				) : section === "memory" ? (

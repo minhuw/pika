@@ -166,6 +166,45 @@ export function KubaiArchiveIcon({ size = 20, active = false, className }: Kubai
 	);
 }
 
+/** Layered telemetry pulse icon for the `Active fleet` Activity Rail operational domain. */
+export function KubaiFleetIcon({ size = 20, active = false, className }: KubaiRailIconProps) {
+	return (
+		<svg
+			width={size}
+			height={size}
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth={1.6}
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+			data-kubai-icon="fleet"
+			className={cx("shrink-0 overflow-visible", className)}
+		>
+			{/* Recessed telemetry frame back-plate */}
+			<rect
+				x="3.2"
+				y="4.2"
+				width="17.6"
+				height="15.6"
+				rx="4"
+				fill="currentColor"
+				fillOpacity={active ? 0.14 : 0.06}
+				stroke="none"
+				className="origin-center transition-transform duration-[180ms] ease-(--ease-out-expo) group-hover/rail:scale-[1.04] motion-reduce:transition-none"
+			/>
+			{/* Crisp outer telemetry frame */}
+			<rect x="3.2" y="4.2" width="17.6" height="15.6" rx="4" />
+			{/* Live pulse waveform */}
+			<path
+				d="M6.3 12.2h2.4l1.8-3.6 2.8 6.6 1.8-3h2.6"
+				className="origin-center transition-transform duration-[180ms] ease-(--ease-out-expo) group-hover/rail:scale-[1.05] motion-reduce:transition-none"
+			/>
+		</svg>
+	);
+}
+
 /** Layered precision gear for the `Settings` Activity Rail utility button. */
 export function KubaiSettingsIcon({ size = 18, active = false, className }: KubaiRailIconProps) {
 	return (

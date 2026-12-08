@@ -1,6 +1,6 @@
 import {
 	Bell, BookMarked, ChevronDown, ChevronRight, Ellipsis, Folder, FolderPlus, GitBranch, Layers,
-	LayoutGrid, MessageSquare, Monitor, Plus, SquarePen, Trash2, X,
+	MessageSquare, Monitor, Plus, SquarePen, Trash2, X,
 } from "lucide-react";
 import {
 	useCallback, useEffect, useMemo, useRef, useState,
@@ -176,9 +176,6 @@ export interface AgentRailProps {
 	canNewThread?: boolean;
 	onAddNode?: () => void;
 	onManageNodes?: () => void;
-	activeFleetCount?: number;
-	activeFleetLabel?: string;
-	onOpenActiveFleet?: () => void;
 	onCollapse?: () => void;
 	workspaces?: readonly WorkspaceSummary[];
 	agentWorkspaceOverrides?: ReadonlyMap<string, string | null>;
@@ -259,7 +256,7 @@ export function AgentRail(props: AgentRailProps) {
 	const {
 		nodes, agents, inbox, ops, railNodeOf, homeOf, workspaces, agentWorkspaceOverrides,
 		onAgent, onNode, canClosePane, onClosePane, onKill, onPrefetchAgent,
-		onNewThread, canNewThread, onAddNode, onManageNodes, onOpenActiveFleet,
+		onNewThread, canNewThread, onAddNode, onManageNodes,
 		onCreateWorkspace, onRenameWorkspace, onDeleteWorkspace, onOpenWorkspaceChatroom, onAssignAgentWorkspace,
 	} = props;
 	const { query: filter, setQuery: setFilter, open: filterOpen, setOpen: setFilterOpen, inputRef: filterField } = useSidebarSearch(props.commands);
@@ -733,7 +730,6 @@ export function AgentRail(props: AgentRailProps) {
 	};
 	const newThreadShortcut = actionShortcut("agent.new");
 	const needsCount = inbox.layout.needs.length + inbox.layout.failed.length;
-	const liveFleetCount = props.activeFleetCount ?? inbox.layout.working.length;
 	const canAddProject = Boolean(ops && checkoutNodes.length > 0);
 	const quickAddLabel =
 		prefs.view === "workspace" && onCreateWorkspace ? "New Workspace" :
@@ -771,27 +767,13 @@ export function AgentRail(props: AgentRailProps) {
 				inputAttrs={{ "data-rail-filter": "", "data-agent-filter": "" }}
 			/>
 
-			{(onNewThread || onOpenActiveFleet) && (
+			{onNewThread && (
 				<div className="shrink-0 space-y-0.5 px-2 pb-2">
-					{onNewThread && (
-						<button type="button" disabled={canNewThread === false} onClick={onNewThread} {...tip("New thread", "agent.new")} data-new-rpc-agent="" className={cx(QUICK_NAV_BTN, "text-ink disabled:opacity-45")}>
-							<SquarePen size={14} {...RAIL_ICON} className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
-							<span className="min-w-0 flex-1 truncate">New thread</span>
-							{newThreadShortcut && <span className="shrink-0 font-mono text-[11px] text-subtle">{newThreadShortcut}</span>}
-						</button>
-					)}
-					{onOpenActiveFleet && (
-						<button type="button" onClick={onOpenActiveFleet} {...tip("Open live agent overview")} data-open-active-fleet="" className={cx(QUICK_NAV_BTN, "text-muted hover:text-ink")}>
-							<LayoutGrid size={14} {...RAIL_ICON} className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
-							<span className="min-w-0 flex-1 truncate">{props.activeFleetLabel ?? "Active fleet"}</span>
-							{liveFleetCount > 0 && (
-								<span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium text-muted tnum" data-active-fleet-count="">
-									<span className="size-[6.5px] rounded-full bg-green-glyph" aria-hidden="true" />
-									{liveFleetCount}
-								</span>
-							)}
-						</button>
-					)}
+					<button type="button" disabled={canNewThread === false} onClick={onNewThread} {...tip("New thread", "agent.new")} data-new-rpc-agent="" className={cx(QUICK_NAV_BTN, "text-ink disabled:opacity-45")}>
+						<SquarePen size={14} {...RAIL_ICON} className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
+						<span className="min-w-0 flex-1 truncate">New thread</span>
+						{newThreadShortcut && <span className="shrink-0 font-mono text-[11px] text-subtle">{newThreadShortcut}</span>}
+					</button>
 				</div>
 			)}
 

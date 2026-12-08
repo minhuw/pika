@@ -3,7 +3,7 @@ import { storageKey } from "../lib/storage";
 export const MAJOR_MODE_VALUES = ["agent", "code", "writing", "browser", "desktop"] as const;
 export type MajorMode = (typeof MAJOR_MODE_VALUES)[number];
 
-export const SHELL_DOMAIN_VALUES = ["agents", "conversations", "chatrooms", "pika"] as const;
+export const SHELL_DOMAIN_VALUES = ["agents", "conversations", "chatrooms", "pika", "fleet"] as const;
 export type ShellDomain = (typeof SHELL_DOMAIN_VALUES)[number];
 
 /** Workspace's pane sizes and v2 shell state, kept per browser. */

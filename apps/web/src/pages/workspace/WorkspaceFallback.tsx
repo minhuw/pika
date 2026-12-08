@@ -4,10 +4,10 @@ import { useSignOut } from "../../components/Layout";
 import { Callout } from "../../components/ui";
 import { useDesktop } from "../../lib/desktop";
 import { useHealth } from "../../lib/relay";
-import { useTheme } from "../../lib/theme";
 import { ActivityRail } from "../../nodes/chrome/ActivityRail";
 import { WorkspaceTopStrip } from "../../nodes/chrome/Chrome";
 import { type ClientSettingsSection, ClientSettingsView } from "../../nodes/chrome/ClientSettingsView";
+import { FleetCanvas } from "../../nodes/chrome/FleetView";
 import {
 	getPikaArchiveSectionLabel,
 	PikaArchiveCanvas,
@@ -27,7 +27,6 @@ export function WorkspaceFallback() {
 	const desktop = useDesktop();
 	const navigate = useNavigate();
 	const signOut = useSignOut();
-	const { theme, toggle } = useTheme();
 	const [fallbackDomain, setFallbackDomain] = useState<ShellDomain>("agents");
 	const [fallbackPikaSection, setFallbackPikaSection] = useState<PikaArchiveSection>("sessions");
 	const [fallbackSidebarOpen, setFallbackSidebarOpen] = useState(true);
@@ -65,7 +64,7 @@ export function WorkspaceFallback() {
 				<ActivityRail
 					domain={fallbackDomain}
 					onSelectDomain={(next) => {
-						setFallbackDomain(next);
+						setFallbackDomain((current) => (next === "fleet" && current === "fleet" ? "agents" : next));
 						if (next === "pika") setFallbackSidebarOpen(true);
 					}}
 					darwinDesktop={darwinDesktop}
@@ -73,10 +72,6 @@ export function WorkspaceFallback() {
 					socket="loading"
 					online={0}
 					nodes={0}
-					{...(health.data?.version ? { version: health.data.version } : {})}
-					{...(health.data?.revision ? { revision: health.data.revision } : {})}
-					theme={theme}
-					onTheme={toggle}
 					settingsOpen={Boolean(fallbackSettingsSection)}
 					onSettings={() => setFallbackSettingsSection((current) => (current ? null : "general"))}
 				/>
@@ -87,7 +82,6 @@ export function WorkspaceFallback() {
 						<PikaArchiveSidebar
 							section={fallbackPikaSection}
 							onSelectSection={setFallbackPikaSection}
-							showActive={relayOn}
 							darwinDesktop={darwinDesktop}
 							onCollapse={() => setFallbackSidebarOpen(false)}
 						/>
@@ -104,11 +98,13 @@ export function WorkspaceFallback() {
 					title={
 						fallbackDomain === "pika"
 							? getPikaArchiveSectionLabel(fallbackPikaSection)
-							: fallbackDomain === "chatrooms"
-								? "Chatrooms"
-								: fallbackDomain === "conversations"
-									? "Conversations"
-									: "Agents"
+							: fallbackDomain === "fleet"
+								? "Active fleet"
+								: fallbackDomain === "chatrooms"
+									? "Chatrooms"
+									: fallbackDomain === "conversations"
+										? "Conversations"
+										: "Agents"
 					}
 				/>
 			}
@@ -141,8 +137,21 @@ export function WorkspaceFallback() {
 			}
 		>
 			{fallbackDomain === "pika" ? (
-				<div className="flex min-h-0 flex-1 flex-col" data-workspace-subview={fallbackPikaSection === "active" ? "active" : undefined}>
-					<PikaArchiveCanvas section={fallbackPikaSection} chatroomsPath="/workspace/chatrooms" />
+				<div className="flex min-h-0 flex-1 flex-col">
+					<PikaArchiveCanvas section={fallbackPikaSection} />
+				</div>
+			) : fallbackDomain === "fleet" ? (
+				<div className="flex min-h-0 flex-1 flex-col" data-workspace-subview="active">
+					<FleetCanvas
+						socket="loading"
+						online={0}
+						nodes={0}
+						relayOn={relayOn}
+						chatroomsPath="/workspace/chatrooms"
+						{...(health.data?.version ? { version: health.data.version } : {})}
+						{...(health.data?.revision ? { revision: health.data.revision } : {})}
+						onManageNodes={() => setFallbackSettingsSection("nodes")}
+					/>
 				</div>
 			) : fallbackDomain === "chatrooms" ? (
 				<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-page text-ink" data-workspace-subview="chatrooms">

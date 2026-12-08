@@ -96,11 +96,11 @@ export class WorkspaceShellStore {
 			initial.routeView === "chatrooms"
 				? "chatrooms"
 				: initial.routeView === "active"
-					? "pika"
+					? "fleet"
 					: initial.hasNodeTarget
 						? "agents"
 						: layout.domain;
-		const pikaSection: PikaArchiveSection = initial.routeView === "active" ? "active" : "sessions";
+		const pikaSection: PikaArchiveSection = "sessions";
 
 		this.#snapshot = {
 			layout,

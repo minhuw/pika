@@ -12,7 +12,7 @@ import { ambiguousProjectCandidates, ApiError, useApi } from "../lib/api";
 import { useDesktop } from "../lib/desktop";
 import { formatCount, plural } from "../lib/format";
 import { useHealth } from "../lib/relay";
-import { applyThemePreference, readThemePreference, type ThemePreference } from "../lib/theme";
+import { applyThemePreference, readThemePreference, subscribeThemePreference, type ThemePreference } from "../lib/theme";
 import type { AdoptLocalCandidate, PublishingConflict } from "../lib/types";
 import { useWorkspaceMode } from "../lib/workspaceMode";
 import { ClientSettingsView, type ClientSettingsSection, isClientSettingsSection } from "../nodes/chrome/ClientSettingsView";
@@ -430,8 +430,10 @@ export function DirectProvidersSection({
 /** Alias preserving existing imports while serving the upgraded fleet + drill-down Nodes UI. */
 export const NodesFleetSection = NodesSettingsSection;
 
-export function AppearanceSection({ onFeedback }: { onFeedback?: (message: string) => void } = {}) {
+export function AppearanceSection({ onFeedback, hideHeading = false }: { onFeedback?: (message: string) => void; hideHeading?: boolean } = {}) {
 	const [pref, setPref] = useState<ThemePreference>(() => readThemePreference());
+
+	useEffect(() => subscribeThemePreference(() => setPref(readThemePreference())), []);
 
 	const choose = (next: ThemePreference) => {
 		setPref(next);
@@ -440,11 +442,13 @@ export function AppearanceSection({ onFeedback }: { onFeedback?: (message: strin
 	};
 
 	return (
-		<section aria-labelledby="appearance-title" data-appearance-section="">
-			<h2 id="appearance-title" className="text-[14px] font-semibold text-ink">
-				Appearance
-			</h2>
-			<div className="mt-3 border-t border-line">
+		<section aria-labelledby={hideHeading ? undefined : "appearance-title"} aria-label={hideHeading ? "Appearance" : undefined} data-appearance-section="">
+			{!hideHeading && (
+				<h2 id="appearance-title" className="text-[14px] font-semibold text-ink">
+					Appearance
+				</h2>
+			)}
+			<div className={hideHeading ? undefined : "mt-3 border-t border-line"}>
 				<SettingRow
 					stackOnMobile
 					title="Color theme"
@@ -699,7 +703,6 @@ export function ArchivePublishingPage() {
 
 function resolveInitialSection(routeSection: string | undefined, initialTab: SettingsTab | ClientSettingsSection | undefined): ClientSettingsSection {
 	if (routeSection && isClientSettingsSection(routeSection)) return routeSection;
-	if (routeSection === "appearance") return "general";
 	if (initialTab && isClientSettingsSection(initialTab)) return initialTab;
 	return "general";
 }

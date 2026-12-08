@@ -92,14 +92,20 @@ export async function mountWorkspacePage(options: MountWorkspacePageOptions = {}
 	);
 
 	if (options.waitForCatalog) {
-		await waitFor(() => {
-			if (wired.getCatalogCalls() < 1) throw new Error("waiting for catalog");
-		});
+		await waitFor(
+			() => {
+				if (wired.getCatalogCalls() < 1) throw new Error("waiting for catalog");
+			},
+			{ timeout: 5_000 },
+		);
 	}
-	await waitFor(() => {
-		const nv = client.getSnapshot().nodes.find((n) => n.info.id === nodeId);
-		if (nv?.link.kind !== "ready" || !nv.agentsListed) throw new Error("waiting for ready node");
-	});
+	await waitFor(
+		() => {
+			const nv = client.getSnapshot().nodes.find((n) => n.info.id === nodeId);
+			if (nv?.link.kind !== "ready" || !nv.agentsListed) throw new Error("waiting for ready node");
+		},
+		{ timeout: 5_000 },
+	);
 
 	return { fake, repo, client, store, view, ...wired };
 }

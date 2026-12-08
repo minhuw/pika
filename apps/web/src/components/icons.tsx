@@ -40,6 +40,7 @@ import {
 	MessageSquare,
 	Monitor,
 	Moon,
+	Palette,
 	PanelLeft,
 	Pencil,
 	PencilLine,
@@ -170,6 +171,7 @@ export const Icons = {
 	square: fromLucide(Square),
 	checkCircle: fromLucide(CircleCheck),
 	arrowRight: fromLucide(ArrowRight),
+	appearance: fromLucide(Palette),
 };
 
 export type IconName = keyof typeof Icons;

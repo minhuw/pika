@@ -73,8 +73,17 @@ describe("ClientSettingsView", () => {
 
 		fireEvent.click(q("[data-app-menu-open]")!);
 		await waitFor(() => expect(q("[data-client-settings='general']")).not.toBeNull());
+		expect(q("[data-appearance-section]")).toBeNull();
 		expect(q("[data-rail-domain='agents']")?.getAttribute("data-active")).toBe("true");
 		expect(q("[data-pika-archive-sidebar]")).toBeNull();
+
+		fireEvent.click(q("[data-client-settings-nav='appearance']")!);
+		await waitFor(() => expect(q("[data-client-settings-panel='appearance']")).not.toBeNull());
+		expect(q("[data-appearance-section]")).not.toBeNull();
+		fireEvent.click(q("[data-settings-theme-option='dark']")!);
+		expect(document.documentElement.dataset.theme).toBe("dark");
+		fireEvent.click(q("[data-settings-theme-option='light']")!);
+		expect(document.documentElement.dataset.theme).toBe("light");
 
 		fireEvent.click(q("[data-client-settings-nav='models']")!);
 		await waitFor(() => expect(q("[data-client-settings-panel='models']")).not.toBeNull());
@@ -143,7 +152,7 @@ describe("ClientSettingsView", () => {
 
 	it("hides Desktop & Local Node nav item on web clients without a Desktop bridge", () => {
 		renderWithApi(<ClientSettingsView section="general" onSelectSection={noop} onClose={noop} />, createFakeServer({ features: ["nodes"] }).fetch, "/workspace");
-		for (const nav of ["general", "models", "nodes", "shortcuts", "about"]) expect(q(`[data-client-settings-nav='${nav}']`)).not.toBeNull();
+		for (const nav of ["general", "appearance", "models", "nodes", "shortcuts", "about"]) expect(q(`[data-client-settings-nav='${nav}']`)).not.toBeNull();
 		expect(q("[data-client-settings-nav='desktop']")).toBeNull();
 	});
 
@@ -176,6 +185,10 @@ describe("ClientSettingsView", () => {
 		const searchInput = document.querySelector<HTMLInputElement>("[data-settings-search]")!;
 		fireEvent.keyDown(window, { key: "/" });
 		expect(document.activeElement).toBe(searchInput);
+		fireEvent.change(searchInput, { target: { value: "theme" } });
+		fireEvent.click(await waitEl<HTMLButtonElement>("[data-settings-search-hit='theme']"));
+		expect(onSelectSection).toHaveBeenCalledWith("appearance");
+		expect(searchInput.value).toBe("");
 		fireEvent.change(searchInput, { target: { value: "magpie" } });
 		fireEvent.click(await waitEl<HTMLButtonElement>("[data-settings-search-hit='magpie']"));
 		expect(onSelectSection).toHaveBeenCalledWith("models");

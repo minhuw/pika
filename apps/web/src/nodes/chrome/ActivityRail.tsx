@@ -1,35 +1,24 @@
 /**
  * Far-left 56 px Activity Rail for Pika Workbench (`RFC-008` §4.5, `docs/specs/DESIGN.workspace.v2.md` §2.1).
  *
- * Holds the four pure top-level domains at the top (`agents`, `conversations`, `chatrooms`, `pika` Archive) with
- * crisp 20 px icons and a 3 px active indicator pill, plus the compact utility cluster at the bottom (connection &
- * node health popover, light/dark toggle, and the application menu).
+ * Holds the four top-level work & archive domains at the top (`agents`, `conversations`, `chatrooms`,
+ * `pika` Archive) with crisp 20 px Kubai icons and a 3 px active indicator pill, plus the calm two-icon
+ * operational cluster at the bottom (`fleet` live status & overview, and `Settings`).
  */
 
-import { Moon, Sun } from "lucide-react";
-import { useRef, useState } from "react";
-import { UI_ICON_STROKE } from "../../components/icons";
 import {
 	KubaiAgentsIcon,
 	KubaiArchiveIcon,
 	KubaiChatroomsIcon,
 	KubaiConversationsIcon,
+	KubaiFleetIcon,
 	KubaiSettingsIcon,
 } from "../../components/KubaiIcons";
 import { cx } from "../../components/ui";
-import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
-import type { Theme } from "../../lib/theme";
 import { actionShortcut } from "../keys";
-import type { Renderer } from "../renderer";
 import type { ShellDomain } from "../workspace/majorMode";
+import { connectionLabel, resolveFleetHealthTone } from "./FleetView";
 import { tip } from "./Tooltips";
-
-export interface ActivityRailNodeItem {
-	id: string;
-	name: string;
-	detail?: string;
-	online?: boolean;
-}
 
 export interface ActivityRailProps {
 	domain: ShellDomain;
@@ -38,11 +27,11 @@ export interface ActivityRailProps {
 	darwinDesktop?: boolean;
 	/** Whether to show the Chatrooms domain button (defaults to `true`). */
 	showChatrooms?: boolean;
-	/** Count of currently online fleet sessions; shows a subtle 5 px dot on the Pika Archive icon when > 0. */
+	/** Count of currently online relay sessions surfaced in the Fleet tooltip & label. */
 	onlineSessions?: number;
-	/** Shows a subtle 5 px activity dot on the Chatrooms icon when true. */
+	/** Shows a subtle 6 px activity dot on the Chatrooms icon when true. */
 	unreadChatrooms?: boolean;
-	/** Live WebSocket connection status for the health indicator and popover. */
+	/** Live WebSocket connection status for the Fleet indicator dot and summary. */
 	socket: "loading" | "open" | "closed" | "insecure" | "failed" | string;
 	/** Count of online nodes. */
 	online: number;
@@ -54,109 +43,22 @@ export interface ActivityRailProps {
 	failed?: number;
 	/** Currently working agents or panes. */
 	working?: number;
-	/** Optional list of individual nodes to display inside the health popover. */
-	nodeItems?: readonly ActivityRailNodeItem[];
-	/** Shown inside the health popover while notifications have not been enabled. */
-	onNotify?: () => void;
-	/** Terminal fallback renderer notice when WebGL is unavailable or lost. */
-	renderer?: Renderer;
-	/** Server build version displayed inside the health popover. */
-	version?: string;
-	/** Optional server git revision shown in the version tooltip. */
-	revision?: string;
-	theme: Theme;
-	onTheme: () => void;
 	onSettings?: () => void;
 	/** Highlights the bottom-left Settings gear button while Client Settings is open. */
 	settingsOpen?: boolean;
 	className?: string;
 }
 
-const DOM_RENDERER: Partial<Record<Renderer, string>> = {
-	"no-webgl": "WebGL is unavailable here, so terminals draw with the DOM renderer, which is slower for heavy output.",
-	"webgl-failed": "WebGL failed to start, so this terminal draws with the DOM renderer, which is slower for heavy output.",
-	"context-lost": "The WebGL context was lost, so this terminal draws with the DOM renderer until it shows again.",
-};
-
 const RAIL_DOMAIN_BUTTON =
 	"group/rail relative flex size-10 items-center justify-center rounded-[6px] text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
 
 const RAIL_DOMAIN_ACTIVE = "bg-[var(--ws-active,var(--color-hover))] text-ink";
-
-const RAIL_UTILITY_BUTTON =
-	"group/rail relative flex size-9 items-center justify-center rounded-[6px] text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
 
 function ActiveRailPill() {
 	return (
 		<span
 			className="pointer-events-none absolute top-2 bottom-2 -left-[8px] w-[3px] rounded-r-full bg-ink"
 			data-rail-active-pill=""
-			aria-hidden="true"
-		/>
-	);
-}
-
-function SunGlyph() {
-	return (
-		<Sun
-			size={18}
-			strokeWidth={UI_ICON_STROKE}
-			absoluteStrokeWidth
-			aria-hidden="true"
-			className="shrink-0 origin-center transition-transform duration-[220ms] ease-(--ease-out-expo) group-hover/rail:rotate-45 motion-reduce:transition-none"
-		/>
-	);
-}
-
-function MoonGlyph() {
-	return (
-		<Moon
-			size={18}
-			strokeWidth={UI_ICON_STROKE}
-			absoluteStrokeWidth
-			aria-hidden="true"
-			className="shrink-0 origin-center transition-transform duration-[220ms] ease-(--ease-out-expo) group-hover/rail:-rotate-12 motion-reduce:transition-none"
-		/>
-	);
-}
-
-function SettingsGlyph({ size = 18, active = false }: { size?: number; active?: boolean }) {
-	return <KubaiSettingsIcon size={size} active={active} />;
-}
-
-function connectionLabel(socket: string): string {
-	if (socket === "open") return "Connected";
-	if (socket === "closed") return "Reconnecting…";
-	if (socket === "failed" || socket === "insecure") return "Disconnected";
-	return "Connecting…";
-}
-
-type HealthTone = "connected" | "reconnecting" | "needs" | "failed";
-
-function resolveHealthTone(socket: string, needs: number, failed: number): HealthTone {
-	if (socket !== "open") return "reconnecting";
-	if (failed > 0) return "failed";
-	if (needs > 0) return "needs";
-	return "connected";
-}
-
-function HealthDot({ tone, allNodesOffline, halo = false }: { tone: HealthTone; allNodesOffline: boolean; halo?: boolean }) {
-	return (
-		<span
-			className={cx(
-				"block shrink-0 rounded-full transition-colors duration-[140ms]",
-				halo ? "size-[8px]" : "size-[7px]",
-				tone === "reconnecting"
-					? "border-[1.5px] border-dashed border-subtle"
-					: tone === "failed"
-						? cx("bg-red-glyph", halo && "ring-[3px] ring-red-soft")
-						: tone === "needs"
-							? cx("bg-yellow-glyph", halo && "ring-[3px] ring-yellow-soft")
-							: allNodesOffline
-								? "bg-muted"
-								: cx("bg-green-glyph", halo && "ring-[3px] ring-green-soft"),
-			)}
-			data-health-dot={tone}
 			aria-hidden="true"
 		/>
 	);
@@ -175,25 +77,14 @@ export function ActivityRail({
 	needs = 0,
 	failed = 0,
 	working = 0,
-	nodeItems,
-	onNotify,
-	renderer,
-	version,
-	revision,
-	theme,
-	onTheme,
 	onSettings,
 	settingsOpen = false,
 	className,
 }: ActivityRailProps) {
-	const [healthOpen, setHealthOpen] = useState(false);
-	const healthTriggerRef = useRef<HTMLButtonElement>(null);
-
 	const connected = socket === "open";
-	const healthTone = resolveHealthTone(socket, needs, failed);
+	const healthTone = resolveFleetHealthTone(socket, needs, failed);
 	const statusText = connectionLabel(socket);
 	const allNodesOffline = connected && nodes > 0 && online === 0;
-	const rendererNote = renderer ? DOM_RENDERER[renderer] : undefined;
 	const settingsShortcut = actionShortcut("settings");
 
 	const nodesText =
@@ -203,9 +94,10 @@ export function ActivityRail({
 				? `${nodes} ${nodes === 1 ? "node" : "nodes"} online`
 				: `${online} of ${nodes} nodes online`;
 
-	const healthSummary = [
+	const fleetSummary = [
 		statusText,
 		connected && nodes > 0 ? nodesText : undefined,
+		onlineSessions > 0 ? `${onlineSessions} active` : working > 0 ? `${working} working` : undefined,
 		needs > 0 ? (needs === 1 ? "1 needs you" : `${needs} need you`) : undefined,
 		failed > 0 ? `${failed} failed` : undefined,
 	]
@@ -284,190 +176,66 @@ export function ActivityRail({
 
 					<button
 						type="button"
-						aria-label={onlineSessions > 0 ? `Pika Archive (${onlineSessions} online)` : "Pika Archive"}
+						aria-label="Pika Archive"
 						aria-pressed={domain === "pika"}
 						data-rail-domain="pika"
 						data-active={domain === "pika" ? "true" : undefined}
 						onClick={() => onSelectDomain("pika")}
-						{...tip(onlineSessions > 0 ? `Pika Archive · ${onlineSessions} online` : "Pika Archive")}
+						{...tip("Pika Archive")}
 						className={cx(RAIL_DOMAIN_BUTTON, domain === "pika" && RAIL_DOMAIN_ACTIVE)}
 					>
 						{domain === "pika" && <ActiveRailPill />}
 						<KubaiArchiveIcon active={domain === "pika"} />
-						{onlineSessions > 0 && (
-							<span
-								className="pointer-events-none absolute top-2 right-2 size-[6px] rounded-full bg-green-glyph ring-2 ring-[var(--ws-shell,var(--color-sidebar))]"
-								data-rail-dot="pika"
-								aria-hidden="true"
-							/>
-						)}
 					</button>
 				</nav>
 
-			<div className="flex flex-col items-center gap-1.5">
-				<button
-					ref={healthTriggerRef}
-					type="button"
-					aria-label={`Connection and node health: ${healthSummary}`}
-					aria-haspopup="dialog"
-					aria-expanded={healthOpen}
-					data-health-trigger=""
-					data-socket-status={socket}
-					data-health-tone={healthTone}
-					data-active={healthOpen ? "true" : undefined}
-					onClick={() => setHealthOpen((prev) => !prev)}
-					{...tip(healthSummary)}
-					className={cx(RAIL_UTILITY_BUTTON, healthOpen && RAIL_DOMAIN_ACTIVE)}
-				>
-					<HealthDot tone={healthTone} allNodesOffline={allNodesOffline} halo />
-				</button>
-
-				{healthOpen && (
-					<Popover
-						open
-						modal={false}
-						onOpenChange={(next, details) => {
-							if (next) return;
-							if (details.reason === "outside-press" && healthTriggerRef.current?.contains(details.event.target as Node)) return;
-							setHealthOpen(false);
-						}}
+				<div className="flex flex-col items-center gap-1.5">
+					<button
+						type="button"
+						aria-label={`Active fleet: ${fleetSummary}`}
+						aria-pressed={domain === "fleet"}
+						data-rail-domain="fleet"
+						data-fleet-trigger=""
+						data-socket-status={socket}
+						data-health-tone={healthTone}
+						data-active={domain === "fleet" ? "true" : undefined}
+						onClick={() => onSelectDomain("fleet")}
+						{...tip(`Active fleet · ${fleetSummary}`)}
+						className={cx(RAIL_DOMAIN_BUTTON, domain === "fleet" && RAIL_DOMAIN_ACTIVE)}
 					>
-						<PopoverContent
-							anchor={healthTriggerRef.current}
-							side="right"
-							align="end"
-							sideOffset={8}
-							initialFocus={false}
-							finalFocus={false}
-							aria-label="Connection and node health"
-							data-health-popover=""
-							className="w-[240px] rounded-[6px] border border-menu-line bg-float p-3.5 text-[12px] text-ink shadow-[var(--ws-float-shadow,var(--shadow-float))]"
-						>
-							<div className="flex items-center justify-between gap-2">
-								<span className="inline-flex items-center gap-2 font-medium text-ink" role="status">
-									<HealthDot tone={healthTone} allNodesOffline={allNodesOffline} />
-									{statusText}
-								</span>
-								{version && (
-									<span
-										className="font-mono text-[11px] text-subtle"
-										data-selectable=""
-										data-server-version=""
-										{...tip(revision ? `Built from commit ${revision}` : `pika ${version}`)}
-									>
-										pika {version}
-									</span>
-								)}
-							</div>
-
-							<div className="mt-2.5 space-y-1.5 border-t border-line pt-2.5 tnum">
-								<div className="flex items-center justify-between gap-2">
-									<span className="text-muted">Nodes</span>
-									<span className="text-ink" data-status-nodes="">
-										{connected ? nodesText : "Waiting for connection"}
-									</span>
-								</div>
-
-								{nodeItems && nodeItems.length > 0 && (
-									<ul className="space-y-1 pt-1">
-										{nodeItems.map((node) => (
-											<li key={node.id} className="flex items-center justify-between gap-2 text-[12px]">
-												<span className="inline-flex min-w-0 items-center gap-1.5 text-ink">
-													<span
-														className={cx(
-															"size-[5px] shrink-0 rounded-full",
-															node.online === false ? "bg-subtle" : "bg-green-glyph",
-														)}
-														aria-hidden="true"
-													/>
-													<span className="truncate">{node.name}</span>
-												</span>
-												{node.detail && <span className="shrink-0 text-[11px] text-subtle">{node.detail}</span>}
-											</li>
-										))}
-									</ul>
-								)}
-
-								{needs > 0 && (
-									<div className="flex items-center justify-between gap-2">
-										<span className="text-muted">Attention</span>
-										<span className="font-medium text-yellow" data-status-needs="">
-											{needs === 1 ? "1 needs you" : `${needs} need you`}
-										</span>
-									</div>
-								)}
-
-								{failed > 0 && (
-									<div className="flex items-center justify-between gap-2">
-										<span className="text-muted">Errors</span>
-										<span className="font-medium text-red" data-status-failed="">
-											{failed} failed
-										</span>
-									</div>
-								)}
-
-								{working > 0 && (
-									<div className="flex items-center justify-between gap-2">
-										<span className="text-muted">Working</span>
-										<span className="text-ink" data-status-working="">
-											{working} working
-										</span>
-									</div>
-								)}
-							</div>
-
-							{(rendererNote || onNotify) && (
-								<div className="mt-2.5 space-y-1.5 border-t border-line pt-2.5">
-									{renderer && rendererNote && (
-										<div className="space-y-0.5 text-[12px]" data-renderer={renderer} {...tip(rendererNote)}>
-											<div className="font-medium text-ink">DOM renderer</div>
-											<p className="text-[11px] leading-4 text-subtle">{rendererNote}</p>
-										</div>
-									)}
-
-									{onNotify && (
-										<button
-											type="button"
-											onClick={() => {
-												onNotify();
-												setHealthOpen(false);
-											}}
-											data-notify-enable=""
-											className="flex h-7 w-full items-center justify-center rounded-[6px] bg-[var(--ws-subtle,var(--color-soft))] px-2.5 text-[12px] font-medium text-ink transition-colors duration-[140ms] hover:bg-[var(--ws-hover,var(--color-hover))]"
-										>
-											Turn on notifications
-										</button>
-									)}
-								</div>
+						{domain === "fleet" && <ActiveRailPill />}
+						<KubaiFleetIcon active={domain === "fleet"} />
+						<span
+							className={cx(
+								"pointer-events-none absolute top-2 right-2 size-[6px] rounded-full ring-2 ring-[var(--ws-shell,var(--color-sidebar))] transition-colors duration-[140ms]",
+								healthTone === "reconnecting"
+									? "border-[1.5px] border-dashed border-subtle bg-[var(--ws-shell,var(--color-sidebar))]"
+									: healthTone === "failed"
+										? "bg-red-glyph"
+										: healthTone === "needs"
+											? "bg-yellow-glyph"
+											: allNodesOffline
+												? "bg-muted"
+												: "bg-green-glyph",
 							)}
-						</PopoverContent>
-					</Popover>
-				)}
+							data-health-dot={healthTone}
+							aria-hidden="true"
+						/>
+					</button>
 
-				<button
-					type="button"
-					aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-					data-theme-toggle=""
-					onClick={onTheme}
-					{...tip(theme === "dark" ? "Light theme" : "Dark theme")}
-					className={RAIL_UTILITY_BUTTON}
-				>
-					{theme === "dark" ? <SunGlyph /> : <MoonGlyph />}
-				</button>
-
-				<button
-					type="button"
-					aria-label="Settings"
-					aria-pressed={Boolean(settingsOpen)}
-					data-app-menu-open=""
-					data-settings-open={settingsOpen ? "true" : undefined}
-					onClick={() => onSettings?.()}
-					{...tip(settingsShortcut ? `Settings (${settingsShortcut})` : "Settings")}
-					className={cx(RAIL_UTILITY_BUTTON, settingsOpen && RAIL_DOMAIN_ACTIVE)}
-				>
-					<SettingsGlyph size={18} active={Boolean(settingsOpen)} />
-				</button>
-			</div>
+					<button
+						type="button"
+						aria-label="Settings"
+						aria-pressed={Boolean(settingsOpen)}
+						data-app-menu-open=""
+						data-settings-open={settingsOpen ? "true" : undefined}
+						onClick={() => onSettings?.()}
+						{...tip(settingsShortcut ? `Settings (${settingsShortcut})` : "Settings")}
+						className={cx(RAIL_DOMAIN_BUTTON, settingsOpen && RAIL_DOMAIN_ACTIVE)}
+					>
+						<KubaiSettingsIcon size={19} active={Boolean(settingsOpen)} />
+					</button>
+				</div>
 			</div>
 		</aside>
 	);

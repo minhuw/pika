@@ -71,7 +71,7 @@ export function WorkspacePage() {
 
 function WorkspacePageInner() {
 	const health = useHealth();
-	const { toggle } = useTheme();
+	useTheme();
 	const { pathname } = useLocation();
 	const routeView: WorkspaceRouteView =
 		pathname === "/workspace/active"
@@ -81,10 +81,10 @@ function WorkspacePageInner() {
 				: "workspace";
 	const isFallback = routeView === "workspace" && (health.isPending || !health.data?.features?.includes("nodes"));
 	if (isFallback) return <WorkspaceFallback />;
-	return <NodesWorkspace onTheme={toggle} routeView={routeView} />;
+	return <NodesWorkspace routeView={routeView} />;
 }
 
-function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView: WorkspaceRouteView }) {
+function NodesWorkspace({ routeView }: { routeView: WorkspaceRouteView }) {
 	const { node: nodeId, terminal: routeTerminal } = useParams();
 	const [searchParams] = useSearchParams();
 	const resumeSessionId = searchParams.get("resume");
@@ -93,12 +93,12 @@ function NodesWorkspace({ onTheme, routeView }: { onTheme: () => void; routeView
 	);
 	return (
 		<WorkspaceShellProvider store={shellStore}>
-			<NodesWorkspaceContent onTheme={onTheme} routeView={routeView} />
+			<NodesWorkspaceContent routeView={routeView} />
 		</WorkspaceShellProvider>
 	);
 }
 
-function NodesWorkspaceContent({ onTheme, routeView }: { onTheme: () => void; routeView: WorkspaceRouteView }) {
+function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView }) {
 	const shell = useWorkspaceShell();
 	const { layout, domain, codeTermOpen, busy } = useWorkspaceShellState();
 	const { client, ensureClient, hub, recentTerminals } = useWorkspaceRuntime();
@@ -128,7 +128,7 @@ function NodesWorkspaceContent({ onTheme, routeView }: { onTheme: () => void; ro
 		const prev = prevRouteViewRef.current;
 		prevRouteViewRef.current = routeView;
 		if (routeView === "chatrooms") shell.setDomain("chatrooms");
-		else if (routeView === "active") shell.patch({ domain: "pika", pikaSection: "active" });
+		else if (routeView === "active") shell.setDomain("fleet");
 		else if (prev !== "workspace") shell.setDomain("agents");
 	}, [routeView, shell]);
 	useEffect(() => {
@@ -136,7 +136,7 @@ function NodesWorkspaceContent({ onTheme, routeView }: { onTheme: () => void; ro
 	}, [resumeSessionId, shell]);
 
 	const placeMenu = useMenu();
-	const onlineRelaySessions = useOnlineSessions(relayOn && (domain === "agents" || domain === "pika") ? RELAY_BADGE_POLL_MS : false);
+	const onlineRelaySessions = useOnlineSessions(relayOn && domain !== "chatrooms" ? RELAY_BADGE_POLL_MS : false);
 	const onlineSessions = onlineRelaySessions.sessions.data?.items.length ?? 0;
 	const { editorFor, hasDirty } = useEditors(client, snapshot);
 	const hubVersion = useSyncExternalStore(hub.subscribe, hub.getVersion);
@@ -543,13 +543,6 @@ function NodesWorkspaceContent({ onTheme, routeView }: { onTheme: () => void; ro
 			needs={inbox.layout.needs.length}
 			failed={inbox.layout.failed.length}
 			working={inbox.layout.working.length}
-			permission={permission}
-			requestPermission={requestPermission}
-			rendererFallback={rendererFallback}
-			healthVersion={health.data?.version}
-			healthRevision={health.data?.revision}
-			theme={theme}
-			onTheme={onTheme}
 			onSelectDomain={cmd.handleSelectDomain}
 		/>
 	);
@@ -610,7 +603,7 @@ function NodesWorkspaceContent({ onTheme, routeView }: { onTheme: () => void; ro
 	const activeAgentRunning = isAgentRunning(activeAgentRunState);
 	const canAgent = Boolean(ready && client?.capabilities(ready.info.id).has("agent"));
 	const canRtc = Boolean(ready && client?.capabilities(ready.info.id).has("rtc"));
-	const sidebarShown = domain !== "chatrooms" && layout.railOpen;
+	const sidebarShown = domain !== "chatrooms" && domain !== "fleet" && layout.railOpen;
 
 	const singleGroupTabs: readonly WorkspaceTab[] = (() => {
 		if (!workspace) return [];
@@ -637,8 +630,6 @@ function NodesWorkspaceContent({ onTheme, routeView }: { onTheme: () => void; ro
 							client={client}
 							snapshot={snapshot}
 							darwinDesktop={darwinDesktop}
-							relayOn={relayOn}
-							onlineSessions={onlineSessions}
 							ready={ready}
 							readyFiles={readyFiles}
 							editors={editors}
@@ -695,11 +686,6 @@ function NodesWorkspaceContent({ onTheme, routeView }: { onTheme: () => void; ro
 								if (!agent.terminal) return;
 								if (confirm) shell.setKilling({ node: agent.node.info.id, terminal: agent.terminal });
 								else void shell.runOptimistic(() => client!.killTerminal(agent.node.info.id, agent.terminal!.terminalId));
-							}}
-							onOpenActiveFleet={() => {
-								shell.patch({ domain: "pika", pikaSection: relayOn ? "active" : "sessions" });
-								shell.setLayout({ domain: "pika", railOpen: true });
-								if (routeView === "chatrooms" || routeView === "active") navigate("/workspace");
 							}}
 							onOpenWorkspaceChatroom={cmd.handleOpenWorkspaceChatroom}
 						/>
@@ -838,6 +824,14 @@ function NodesWorkspaceContent({ onTheme, routeView }: { onTheme: () => void; ro
 					agentCtrl={agentCtrl}
 					surfaces={surfaces}
 					terminalCtrl={terminalCtrl}
+					relayOn={relayOn}
+					needs={inbox.layout.needs.length}
+					failed={inbox.layout.failed.length}
+					working={inbox.layout.working.length}
+					{...(permission === "default" && snapshot.nodes.length > 0 ? { onNotify: requestPermission } : {})}
+					rendererFallback={rendererFallback}
+					healthVersion={health.data?.version}
+					healthRevision={health.data?.revision}
 				/>
 			</WorkspaceFrame>
 		</AgentStreamProvider>

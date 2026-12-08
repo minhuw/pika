@@ -1,7 +1,8 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useMemo, useState } from "react";
 import { BUTTON, Callout, cx } from "../../components/ui";
 import { PortalContainer } from "../../components/ui-shadcn/portal";
 import type { IceServersResponse } from "../../lib/types";
+import { FleetCanvas, type FleetNodeItem } from "../../nodes/chrome/FleetView";
 import { PikaArchiveCanvas } from "../../nodes/chrome/PikaArchiveView";
 import { tip, WorkspaceTooltips } from "../../nodes/chrome/Tooltips";
 import { WORKSPACE_ROOT } from "../../nodes/chrome/tokens";
@@ -10,6 +11,7 @@ import type { AgentInfo, AgentModelProviderCatalog, TerminalInfo } from "../../n
 import type { EditorSnapshot, EditorStore } from "../../nodes/editor";
 import { BrowserTab } from "../../nodes/panes/BrowserTab";
 import { DesktopTab } from "../../nodes/panes/DesktopTab";
+import type { Renderer } from "../../nodes/renderer";
 import { resolveSlashCommands } from "../../nodes/slash-commands";
 import { CompanionAgentPane, type CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
 import { ConversationCanvas } from "../../nodes/workspace/ConversationsView";
@@ -133,6 +135,14 @@ export interface WorkspaceMainCanvasProps {
 	agentCtrl: ReturnType<typeof useAgentWorkspaceActions>;
 	surfaces: ReturnType<typeof useSurfaceModes>;
 	terminalCtrl: ReturnType<typeof useTerminalPaneActions>;
+	relayOn: boolean;
+	needs: number;
+	failed: number;
+	working: number;
+	onNotify?: () => void;
+	rendererFallback: Renderer | undefined;
+	healthVersion: string | undefined;
+	healthRevision: string | undefined;
 }
 
 /** Active canvas surface across Pika Archive, Chatrooms, Conversations, and Agents studio modes. */
@@ -180,12 +190,54 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		agentCtrl,
 		surfaces,
 		terminalCtrl,
+		relayOn,
+		needs,
+		failed,
+		working,
+		onNotify,
+		rendererFallback,
+		healthVersion,
+		healthRevision,
 	} = props;
+
+	const fleetNodes: readonly FleetNodeItem[] = useMemo(
+		() =>
+			snapshot.nodes.map((view) => ({
+				id: view.info.id,
+				name: view.info.name,
+				online: view.info.online,
+				...(view.info.host ? { detail: view.info.host } : {}),
+			})),
+		[snapshot.nodes],
+	);
 
 	if (domain === "pika") {
 		return (
-			<div className="flex min-h-0 flex-1 flex-col" data-workspace-subview={pikaSection === "active" ? "active" : undefined}>
-				<PikaArchiveCanvas section={pikaSection} chatroomsPath="/workspace/chatrooms" />
+			<div className="flex min-h-0 flex-1 flex-col">
+				<PikaArchiveCanvas section={pikaSection} />
+			</div>
+		);
+	}
+
+	if (domain === "fleet") {
+		return (
+			<div className="flex min-h-0 flex-1 flex-col" data-workspace-subview="active">
+				<FleetCanvas
+					socket={snapshot.status}
+					online={snapshot.nodes.filter((view) => view.info.online).length}
+					nodes={snapshot.nodes.length}
+					needs={needs}
+					failed={failed}
+					working={working}
+					nodeItems={fleetNodes}
+					relayOn={relayOn}
+					chatroomsPath="/workspace/chatrooms"
+					{...(onNotify ? { onNotify } : {})}
+					{...(rendererFallback ? { renderer: rendererFallback } : {})}
+					{...(healthVersion ? { version: healthVersion } : {})}
+					{...(healthRevision ? { revision: healthRevision } : {})}
+					onManageNodes={() => shell.openClientSettings("nodes")}
+				/>
 			</div>
 		);
 	}

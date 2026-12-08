@@ -1,4 +1,4 @@
-import { type MutableRefObject, useCallback } from "react";
+import { type MutableRefObject, useCallback, useRef } from "react";
 import type { NavigateFunction } from "react-router";
 import type { WorkspaceSummary } from "../../lib/types";
 import { type MenuEntry, menuBelow, type useMenu } from "../../nodes/chrome/Menu";
@@ -179,16 +179,31 @@ export function useWorkspaceCommands(params: {
 		],
 	);
 
+	const lastNonFleetDomainRef = useRef<Exclude<ShellDomain, "fleet">>(domain === "fleet" ? "agents" : domain);
+	if (domain !== "fleet") lastNonFleetDomainRef.current = domain;
+
 	const handleSelectDomain = useCallback(
 		(next: ShellDomain) => {
+			if (next === "fleet" && domain === "fleet") {
+				const target = lastNonFleetDomainRef.current;
+				shell.setDomain(target);
+				if (target === "pika") shell.setLayout({ domain: "pika", railOpen: true });
+				else if (target === "conversations") shell.setLayout({ domain: "conversations", railOpen: true });
+				else shell.setLayout({ domain: target });
+				if (routeView === "active") navigate(target === "chatrooms" ? "/workspace/chatrooms" : lastWorkspacePathRef.current);
+				return;
+			}
 			if (next === "agents" && domain === "agents" && majorMode !== "agent") {
 				selectMajorMode("agent");
 				return;
 			}
 			shell.setDomain(next);
-			if (next === "pika") {
-				shell.setLayout({ domain: "pika", railOpen: true });
+			if (next === "fleet") {
+				shell.setLayout({ domain: "fleet" });
 				if (routeView === "chatrooms") navigate(lastWorkspacePathRef.current);
+			} else if (next === "pika") {
+				shell.setLayout({ domain: "pika", railOpen: true });
+				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);
 			} else if (next === "chatrooms") {
 				shell.setLayout({ domain: "chatrooms" });
 				if (routeView !== "chatrooms") navigate("/workspace/chatrooms");
@@ -222,9 +237,8 @@ export function useWorkspaceCommands(params: {
 	const handleSelectPikaSection = useCallback(
 		(next: PikaArchiveSection) => {
 			shell.setPikaSection(next);
-			if (routeView === "active" && next !== "active") navigate("/workspace", { replace: true });
 		},
-		[navigate, routeView, shell],
+		[shell],
 	);
 
 	const openPlaceMenu = (button: HTMLElement) => {

@@ -1,8 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { storageKey } from "../src/lib/storage";
 import { ActivityRail, type ActivityRailProps } from "../src/nodes/chrome/ActivityRail";
 import { WorkspaceTopStrip } from "../src/nodes/chrome/Chrome";
+import { FleetCanvas } from "../src/nodes/chrome/FleetView";
 import { getPikaArchiveSectionLabel, isPikaArchiveSection, PIKA_ARCHIVE_SECTIONS, PikaArchiveCanvas, PikaArchiveSidebar, type PikaArchiveSection } from "../src/nodes/chrome/PikaArchiveView";
 import type { AgentRunState } from "../src/nodes/contract";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
@@ -35,7 +36,7 @@ describe("majorMode", () => {
 			expect(isMajorMode(mode.id)).toBe(true);
 		}
 		for (const bad of ["unknown", null, 123]) expect(isMajorMode(bad)).toBe(false);
-		for (const domain of ["agents", "conversations", "chatrooms", "pika"]) expect(isShellDomain(domain)).toBe(true);
+		for (const domain of ["agents", "conversations", "chatrooms", "pika", "fleet"]) expect(isShellDomain(domain)).toBe(true);
 		expect(isShellDomain("dashboard")).toBe(false);
 	});
 
@@ -77,11 +78,11 @@ describe("majorMode", () => {
 });
 
 const railEl = (overrides: Partial<ActivityRailProps> = {}) => (
-	<ActivityRail domain="agents" onSelectDomain={vi.fn()} socket="open" online={2} nodes={2} theme="light" onTheme={vi.fn()} {...overrides} />
+	<ActivityRail domain="agents" onSelectDomain={vi.fn()} socket="open" online={2} nodes={2} {...overrides} />
 );
 
 describe("ActivityRail", () => {
-	it("renders 56px rail with macOS drag clearance, 20px domain icons, active indicator pill, and subtle activity dots without pill badges", () => {
+	it("renders 56px rail with macOS drag clearance, 20px domain icons, active indicator pill, and no theme toggle or Archive fleet dot", () => {
 		const onSelectDomain = vi.fn();
 		const { container, rerender } = render(railEl({ onSelectDomain, darwinDesktop: true, onlineSessions: 3, unreadChatrooms: true }));
 
@@ -89,94 +90,124 @@ describe("ActivityRail", () => {
 		expect(rail).not.toBeNull();
 		expect(rail.className).toContain("w-[56px]");
 		expect(q("[data-electron-drag]", rail)).not.toBeNull();
+		expect(q("[data-theme-toggle]", rail)).toBeNull();
 
-		const [agentsBtn, convBtn, chatBtn, pikaBtn] = (["agents", "conversations", "chatrooms", "pika"] as const).map(
+		const [agentsBtn, convBtn, chatBtn, pikaBtn, fleetBtn] = (["agents", "conversations", "chatrooms", "pika", "fleet"] as const).map(
 			(d) => q<HTMLButtonElement>(`[data-rail-domain="${d}"]`, rail)!,
 		);
 		expect(agentsBtn.getAttribute("aria-pressed")).toBe("true");
 		expect(q("[data-rail-active-pill]", agentsBtn)).not.toBeNull();
 		expect(q("svg", agentsBtn)?.getAttribute("width")).toBe("20");
 		expect(q("[data-rail-active-pill]", convBtn)).toBeNull();
-		for (const btn of [convBtn, chatBtn, pikaBtn]) expect(btn.getAttribute("aria-pressed")).toBe("false");
+		for (const btn of [convBtn, chatBtn, pikaBtn, fleetBtn]) expect(btn.getAttribute("aria-pressed")).toBe("false");
 
 		expect(q('[data-rail-dot="chatrooms"]', chatBtn)).not.toBeNull();
-		expect(q('[data-rail-dot="pika"]', pikaBtn)).not.toBeNull();
-		expect([pikaBtn.textContent?.trim(), chatBtn.textContent?.trim()]).toEqual(["", ""]);
+		expect(q('[data-rail-dot="pika"]', pikaBtn)).toBeNull();
+		expect(q('[data-kubai-icon="fleet"]', fleetBtn)).not.toBeNull();
+		expect([pikaBtn.textContent?.trim(), chatBtn.textContent?.trim(), fleetBtn.textContent?.trim()]).toEqual(["", "", ""]);
 
-		for (const [btn, domain] of [[convBtn, "conversations"], [chatBtn, "chatrooms"], [pikaBtn, "pika"]] as const) {
+		for (const [btn, domain] of [[convBtn, "conversations"], [chatBtn, "chatrooms"], [pikaBtn, "pika"], [fleetBtn, "fleet"]] as const) {
 			fireEvent.click(btn);
 			expect(onSelectDomain).toHaveBeenCalledWith(domain);
 		}
 		expect(rail.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
 
-		rerender(railEl({ darwinDesktop: false, onlineSessions: 0, unreadChatrooms: false }));
+		rerender(railEl({ domain: "fleet", darwinDesktop: false, onlineSessions: 0, unreadChatrooms: false }));
+		expect(q('[data-rail-domain="fleet"] [data-rail-active-pill]', container)).not.toBeNull();
 		for (const sel of ["[data-electron-drag]", '[data-rail-dot="chatrooms"]', '[data-rail-dot="pika"]']) expect(q(sel, container)).toBeNull();
 	});
 
-	it("reflects socket, needs, and failed health tones on the status dot and opens the health popover", async () => {
-		const onNotify = vi.fn();
-		const { rerender } = render(railEl({
-			online: 1, needs: 1, failed: 0, working: 3, renderer: "no-webgl", version: "0.4.2", revision: "abc1234", onNotify,
-			nodeItems: [{ id: "n1", name: "mac-mini", detail: "Local", online: true }, { id: "n2", name: "gpu-box", detail: "Offline", online: false }],
-		}));
+	it("reflects socket, needs, and failed health tones on the Fleet icon status dot", () => {
+		const { rerender } = render(railEl({ online: 1, needs: 1, failed: 0, working: 3, onlineSessions: 2 }));
 
-		const trigger = q<HTMLButtonElement>("[data-health-trigger]")!;
+		const trigger = q<HTMLButtonElement>("[data-fleet-trigger]")!;
 		expect([trigger.dataset.socketStatus, trigger.dataset.healthTone]).toEqual(["open", "needs"]);
-
-		fireEvent.click(trigger);
-		const popover = await waitFor(() => { const el = q("[data-health-popover]"); if (!el) throw new Error("popover missing"); return el; });
-		expect(popover.textContent).toContain("Connected");
-		expect(popover.textContent).toContain("mac-mini");
-		expect(popover.textContent).not.toMatch(FORBIDDEN_GLYPHS);
-		expect(q("[data-status-nodes]", popover)?.textContent).toBe("1 of 2 nodes online");
-		expect(q("[data-status-needs]", popover)?.textContent).toBe("1 needs you");
-		expect(q("[data-status-working]", popover)?.textContent).toBe("3 working");
-		expect(q('[data-renderer="no-webgl"]', popover)?.textContent).toContain("DOM renderer");
-		expect(q("[data-server-version]", popover)?.textContent).toBe("pika 0.4.2");
-
-		fireEvent.click(q<HTMLButtonElement>("[data-notify-enable]", popover)!);
-		expect(onNotify).toHaveBeenCalledTimes(1);
-		await waitFor(() => expect(q("[data-health-popover]")).toBeNull());
+		expect(trigger.getAttribute("aria-label")).toContain("1 of 2 nodes online");
+		expect(trigger.getAttribute("aria-label")).toContain("2 active");
 
 		rerender(railEl({ needs: 2, failed: 1 }));
-		expect(q("[data-health-trigger]")?.dataset.healthTone).toBe("failed");
+		expect(q("[data-fleet-trigger]")?.dataset.healthTone).toBe("failed");
 
 		rerender(railEl({ socket: "closed", online: 0, needs: 1, failed: 1 }));
-		const reconnecting = q("[data-health-trigger]")!;
+		const reconnecting = q("[data-fleet-trigger]")!;
 		expect([reconnecting.dataset.socketStatus, reconnecting.dataset.healthTone]).toEqual(["closed", "reconnecting"]);
 		expect(q('[data-health-dot="reconnecting"]', reconnecting)?.className).toContain("border-dashed");
 	});
 
-	it("toggles theme and opens Settings directly from the bottom rail button", () => {
-		const [onTheme, onSettings] = [vi.fn(), vi.fn()];
-		const { rerender } = render(railEl({ theme: "light", onTheme, onSettings, settingsOpen: false }));
-
-		const themeBtn = q<HTMLButtonElement>("[data-theme-toggle]")!;
-		expect(themeBtn.getAttribute("aria-label")).toBe("Switch to dark theme");
-		fireEvent.click(themeBtn);
-		expect(onTheme).toHaveBeenCalledTimes(1);
+	it("opens Settings directly from the bottom rail button", () => {
+		const onSettings = vi.fn();
+		const { rerender } = render(railEl({ onSettings, settingsOpen: false }));
 
 		const settingsBtn = q<HTMLButtonElement>("[data-app-menu-open]")!;
 		expect([settingsBtn.getAttribute("aria-pressed"), settingsBtn.dataset.settingsOpen]).toEqual(["false", undefined]);
 		fireEvent.click(settingsBtn);
 		expect(onSettings).toHaveBeenCalledTimes(1);
 
-		rerender(railEl({ theme: "dark", onTheme, onSettings, settingsOpen: true }));
-		expect(q("[data-theme-toggle]")?.getAttribute("aria-label")).toBe("Switch to light theme");
+		rerender(railEl({ onSettings, settingsOpen: true }));
 		const openBtn = q<HTMLButtonElement>("[data-app-menu-open]")!;
 		expect([openBtn.getAttribute("aria-pressed"), openBtn.dataset.settingsOpen]).toEqual(["true", "true"]);
 	});
 });
 
+describe("FleetCanvas", () => {
+	it("renders unified live fleet health, paired nodes, renderer notice, and live relay sessions", async () => {
+		const server = createFakeServer({ features: ["relay", "nodes"] });
+		const [onNotify, onManageNodes] = [vi.fn(), vi.fn()];
+		renderWithApi(
+			<FleetCanvas
+				socket="open"
+				online={1}
+				nodes={2}
+				needs={1}
+				failed={0}
+				working={3}
+				renderer="no-webgl"
+				version="0.4.2"
+				revision="abc1234"
+				onNotify={onNotify}
+				onManageNodes={onManageNodes}
+				nodeItems={[
+					{ id: "n1", name: "mac-mini", detail: "local", online: true },
+					{ id: "n2", name: "gpu-box", detail: "gpu.local", online: false },
+				]}
+				chatroomsPath="/workspace/chatrooms"
+			/>,
+			server.fetch,
+			"/workspace",
+		);
+
+		const canvas = q("[data-fleet-canvas]")!;
+		expect(canvas).not.toBeNull();
+		expect(canvas.hasAttribute("data-scroll-root")).toBe(true);
+		expect(canvas.textContent).toContain("Connected");
+		expect(canvas.textContent).toContain("mac-mini");
+		expect(canvas.textContent).toContain("gpu-box");
+		expect(canvas.textContent).not.toMatch(FORBIDDEN_GLYPHS);
+		expect(q("[data-status-nodes]", canvas)?.textContent).toBe("1 of 2 nodes online");
+		expect(q("[data-status-needs]", canvas)?.textContent).toBe("1 needs you");
+		expect(q("[data-status-working]", canvas)?.textContent).toBe("3 working");
+		expect(q('[data-renderer="no-webgl"]', canvas)?.textContent).toContain("DOM renderer");
+		expect(q("[data-server-version]", canvas)?.textContent).toBe("pika 0.4.2");
+
+		fireEvent.click(q<HTMLButtonElement>("[data-notify-enable]", canvas)!);
+		expect(onNotify).toHaveBeenCalledTimes(1);
+		fireEvent.click(q<HTMLButtonElement>("[data-fleet-manage-nodes]", canvas)!);
+		expect(onManageNodes).toHaveBeenCalledTimes(1);
+
+		await screen.findByRole("heading", { level: 2, name: /^Active sessions$/i }, firstRender);
+		expect((await screen.findByRole("link", { name: /Chatrooms/i })).getAttribute("href")).toBe("/workspace/chatrooms");
+	});
+});
+
 describe("PikaArchiveView", () => {
-	it("renders PikaArchiveSidebar with all 7 read/analytics sections and plain tabular online count beside Active fleet", () => {
-		expect(PIKA_ARCHIVE_SECTIONS.map((s) => s.id)).toEqual(["sessions", "active", "herder", "memory", "statistics", "extensions", "search"]);
+	it("renders PikaArchiveSidebar with all 6 pure archive sections and excludes live Active fleet", () => {
+		expect(PIKA_ARCHIVE_SECTIONS.map((s) => s.id)).toEqual(["sessions", "herder", "memory", "statistics", "extensions", "search"]);
 		for (const ok of ["sessions", "search"]) expect(isPikaArchiveSection(ok)).toBe(true);
-		for (const bad of ["devices", "publishing", "settings", "unknown"]) expect(isPikaArchiveSection(bad)).toBe(false);
-		expect([getPikaArchiveSectionLabel("active"), getPikaArchiveSectionLabel("search")]).toEqual(["Active fleet", "Search"]);
+		for (const bad of ["active", "devices", "publishing", "settings", "unknown"]) expect(isPikaArchiveSection(bad)).toBe(false);
+		expect([getPikaArchiveSectionLabel("sessions"), getPikaArchiveSectionLabel("search")]).toEqual(["Sessions", "Search"]);
 
 		const [onSelectSection, onCollapse] = [vi.fn(), vi.fn()];
-		const { container, rerender } = render(<PikaArchiveSidebar section="sessions" onSelectSection={onSelectSection} onlineSessions={4} onCollapse={onCollapse} />);
+		const { container, rerender } = render(<PikaArchiveSidebar section="sessions" onSelectSection={onSelectSection} onCollapse={onCollapse} />);
 
 		const sidebar = q("[data-pika-archive-sidebar]", container)!;
 		expect(sidebar).not.toBeNull();
@@ -184,36 +215,30 @@ describe("PikaArchiveView", () => {
 
 		const sessionsBtn = q<HTMLButtonElement>('[data-pika-section="sessions"]', sidebar)!;
 		expect([sessionsBtn.getAttribute("aria-current"), sessionsBtn.dataset.active]).toEqual(["page", "true"]);
+		for (const hidden of ["active", "settings", "devices", "publishing"]) expect(q(`[data-pika-section="${hidden}"]`, container)).toBeNull();
 
-		const activeBtn = q<HTMLButtonElement>('[data-pika-section="active"]', sidebar)!;
-		const countEl = q("[data-archive-online-count]", activeBtn)!;
-		expect(countEl.textContent).toBe("4");
-		expect(countEl.className).toContain("tnum");
-
-		fireEvent.click(activeBtn);
-		expect(onSelectSection).toHaveBeenCalledWith("active");
+		fireEvent.click(q<HTMLButtonElement>('[data-pika-section="memory"]', sidebar)!);
+		expect(onSelectSection).toHaveBeenCalledWith("memory");
 		fireEvent.click(screen.getByRole("button", { name: "Hide sidebar" }));
 		expect(onCollapse).toHaveBeenCalledTimes(1);
 
-		rerender(<PikaArchiveSidebar section="search" onSelectSection={onSelectSection} onlineSessions={0} showActive={false} />);
-		for (const hidden of ["active", "settings", "devices", "publishing"]) expect(q(`[data-pika-section="${hidden}"]`, container)).toBeNull();
+		rerender(<PikaArchiveSidebar section="search" onSelectSection={onSelectSection} />);
 		expect(q('[data-pika-section="search"]', container)?.getAttribute("aria-current")).toBe("page");
 	});
 
-	it("renders embedded dashboard pages cleanly inside PikaArchiveCanvas with ScrollRootContext", async () => {
+	it("renders embedded archive pages cleanly inside PikaArchiveCanvas with ScrollRootContext", async () => {
 		const server = createFakeServer({ features: ["relay", "nodes"] });
 		const cases: readonly [PikaArchiveSection, RegExp][] = [
-			["sessions", /^Sessions$/i], ["active", /^Active sessions$/i], ["herder", /^Herder runs$/i],
+			["sessions", /^Sessions$/i], ["herder", /^Herder runs$/i],
 			["memory", /^Memory$/i], ["statistics", /^Statistics$/i], ["extensions", /^Extensions$/i], ["search", /^Search$/i],
 		];
 
 		for (const [section, heading] of cases) {
-			const { unmount } = renderWithApi(<PikaArchiveCanvas section={section} chatroomsPath="/workspace/chatrooms" />, server.fetch, "/workspace");
+			const { unmount } = renderWithApi(<PikaArchiveCanvas section={section} />, server.fetch, "/workspace");
 			const canvas = q(`[data-pika-archive-canvas="${section}"]`);
 			expect(canvas).not.toBeNull();
 			expect(canvas?.hasAttribute("data-scroll-root")).toBe(true);
 			await screen.findByRole("heading", { level: 1, name: heading }, firstRender);
-			if (section === "active") expect((await screen.findByRole("link", { name: /Chatrooms/i })).getAttribute("href")).toBe("/workspace/chatrooms");
 			unmount();
 		}
 	}, 15_000);

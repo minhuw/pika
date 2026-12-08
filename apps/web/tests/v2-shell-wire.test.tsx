@@ -110,7 +110,7 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		expect(railHeader.querySelectorAll("button")).toHaveLength(2);
 		const groupBar = q("[data-group-by-bar]", agentRail)!;
 		expectAll(["[data-group-by-trigger]", "[data-rail-needs-filter]", "[data-rail-add-project]", "[data-rail-add-machine]", "[data-rail-quick-add]"], groupBar);
-		expect(q("[data-open-active-fleet]", agentRail)).not.toBeNull();
+		expect(q("[data-open-active-fleet]", agentRail)).toBeNull();
 
 		fireEvent.click(q("[data-rail-add-machine]", groupBar)!);
 		fireEvent.click(within(await waitForEl("[data-add-node-modal]")).getByRole("button", { name: "Cancel" }));
@@ -149,24 +149,28 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		fireEvent.click(q("[data-menu-item='view-project']", await waitForEl("[data-rail-options-menu]"))!);
 		expect(q("[data-rail-list]", agentRail)?.getAttribute("data-rail-list")).toBe("project");
 
-		fireEvent.click(q("[data-health-trigger]")!);
-		const healthPopover = await waitForEl("[data-health-popover]");
-		expect(healthPopover.textContent).toContain("pika 0.4.0");
-		expect(q("[data-status-nodes]", healthPopover)?.textContent).toContain("1 node online");
+		fireEvent.click(q("[data-fleet-trigger]")!);
+		const fleetCanvas = await waitForEl("[data-fleet-canvas]");
+		expect(fleetCanvas.textContent).toContain("pika 0.4.0");
+		expect(q("[data-status-nodes]", fleetCanvas)?.textContent).toContain("1 node online");
 		expect(FORBIDDEN_SLOP_RE.test(document.body.textContent ?? "")).toBe(false);
+		fireEvent.click(q("[data-fleet-trigger]")!);
+		await waitForEl("[data-agent-thread='ag-v2']");
 	});
 
-	it("switches ActivityRail domains cleanly between Workspaces, embedded Pika Archive, and Chatrooms", async () => {
+	it("switches ActivityRail domains cleanly between Agents, Pika Archive, Fleet, and Chatrooms", async () => {
 		await mountWiredWorkspace();
 		fireEvent.click(q("[data-rail-domain='pika']")!);
 		await waitForEl("[data-pika-archive-sidebar]");
 		expect(q("[data-pika-archive-canvas='sessions']")).not.toBeNull();
+		expect(q("[data-pika-section='active']")).toBeNull();
 		expect(q("[data-workspace-bar]")?.getAttribute("data-borderless")).toBe("false");
 		expect(q("[data-sign-band]")).toBeNull();
 
-		fireEvent.click(q("[data-pika-section='active']")!);
-		await waitForEl("[data-pika-archive-canvas='active']");
+		fireEvent.click(q("[data-rail-domain='fleet']")!);
+		await waitForEl("[data-fleet-canvas]");
 		expect(q("[data-workspace-subview='active']")).not.toBeNull();
+		expectNone(["[data-agent-list]", "[data-pika-archive-sidebar]"]);
 
 		fireEvent.click(q("[data-rail-domain='chatrooms']")!);
 		await waitForEl("[data-workspace-subview='chatrooms']");

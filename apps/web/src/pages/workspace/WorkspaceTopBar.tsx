@@ -1,4 +1,4 @@
-import { type ReactNode, useMemo } from "react";
+import type { ReactNode } from "react";
 import { ModelMark } from "../../components/ModelName";
 import { cx } from "../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
@@ -21,7 +21,6 @@ import {
 } from "../../nodes/client";
 import { type AgentInfo, sanitize, type TerminalInfo } from "../../nodes/contract";
 import type { EditorSnapshot } from "../../nodes/editor";
-import type { Renderer } from "../../nodes/renderer";
 import { InboxBadge } from "../../nodes/workspace/AgentRail";
 import { AgentOverflowMenu } from "../../nodes/workspace/AgentThreadView";
 import type { inboxBadge } from "../../nodes/workspace/inbox";
@@ -31,7 +30,6 @@ import { parseOrchestrationView } from "../../nodes/workspace/orchestration";
 import { BrowserTopActions, BrowserTopLeft, CodeTopTabs, DesktopTopActions, DesktopTopLeft } from "../../nodes/workspace/StudioBars";
 import { AgentStatusBadge, markLabel, type PaneMark, paneMark, StatusGlyph } from "../../nodes/workspace/status";
 import type { useAgentWorkspaceActions } from "./useAgentWorkspaceActions";
-import type { NotificationPermissionState } from "./useNodeWorkspaceHooks";
 import type { useSurfaceModes } from "./useSurfaceModes";
 import type { useTerminalPaneActions } from "./useTerminalPaneActions";
 import { useWorkspaceShell, useWorkspaceShellState } from "./WorkspaceContext";
@@ -44,13 +42,6 @@ export interface WorkspaceActivityRailProps {
 	needs: number;
 	failed: number;
 	working: number;
-	permission: NotificationPermissionState;
-	requestPermission: () => void;
-	rendererFallback: Renderer | undefined;
-	healthVersion: string | undefined;
-	healthRevision: string | undefined;
-	theme: "light" | "dark";
-	onTheme: () => void;
 	onSelectDomain: (next: ShellDomain) => void;
 }
 
@@ -62,27 +53,10 @@ export function WorkspaceActivityRail({
 	needs,
 	failed,
 	working,
-	permission,
-	requestPermission,
-	rendererFallback,
-	healthVersion,
-	healthRevision,
-	theme,
-	onTheme,
 	onSelectDomain,
 }: WorkspaceActivityRailProps) {
 	const shell = useWorkspaceShell();
 	const { domain, clientSettingsSection } = useWorkspaceShellState();
-	const nodeHealthItems = useMemo(
-		() =>
-			snapshot.nodes.map((view) => ({
-				id: view.info.id,
-				name: view.info.name,
-				online: view.info.online,
-				...(view.info.host ? { detail: view.info.host } : {}),
-			})),
-		[snapshot.nodes],
-	);
 	return (
 		<ActivityRail
 			domain={domain}
@@ -96,13 +70,6 @@ export function WorkspaceActivityRail({
 			needs={needs}
 			failed={failed}
 			working={working}
-			nodeItems={nodeHealthItems}
-			{...(permission === "default" && snapshot.nodes.length > 0 ? { onNotify: requestPermission } : {})}
-			{...(rendererFallback ? { renderer: rendererFallback } : {})}
-			{...(healthVersion ? { version: healthVersion } : {})}
-			{...(healthRevision ? { revision: healthRevision } : {})}
-			theme={theme}
-			onTheme={onTheme}
 			settingsOpen={Boolean(clientSettingsSection)}
 			onSettings={() => shell.toggleClientSettings("general")}
 		/>
@@ -186,27 +153,29 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 	const stripTitle =
 		domain === "pika"
 			? getPikaArchiveSectionLabel(pikaSection)
-			: domain === "chatrooms"
-				? "Chatrooms"
-				: domain === "conversations"
-					? activeConversation
-						? agentLabel(activeConversation.agent)
-						: "Conversations"
-					: activeAgentInfo
-						? agentLabel(activeAgentInfo)
-						: activeWorkspaceTab?.kind === "draft"
-							? "New thread"
-							: activeWorkspaceTab?.kind === "file" || activeWorkspaceTab?.kind === "diff"
-								? sanitize(activeWorkspaceTab.path.split("/").pop() ?? activeWorkspaceTab.path)
-								: activeWorkspaceTab?.kind === "browser"
-									? "Browser"
-									: activeWorkspaceTab?.kind === "desktop"
-										? "Desktop"
-										: onScreenInfo
-											? paneLabel(onScreenInfo)
-											: ready
-												? ready.info.name
-												: "Agents";
+			: domain === "fleet"
+				? "Active fleet"
+				: domain === "chatrooms"
+					? "Chatrooms"
+					: domain === "conversations"
+						? activeConversation
+							? agentLabel(activeConversation.agent)
+							: "Conversations"
+						: activeAgentInfo
+							? agentLabel(activeAgentInfo)
+							: activeWorkspaceTab?.kind === "draft"
+								? "New thread"
+								: activeWorkspaceTab?.kind === "file" || activeWorkspaceTab?.kind === "diff"
+									? sanitize(activeWorkspaceTab.path.split("/").pop() ?? activeWorkspaceTab.path)
+									: activeWorkspaceTab?.kind === "browser"
+										? "Browser"
+										: activeWorkspaceTab?.kind === "desktop"
+											? "Desktop"
+											: onScreenInfo
+												? paneLabel(onScreenInfo)
+												: ready
+													? ready.info.name
+													: "Agents";
 
 	const stripStatusBadge =
 		domain === "agents" ? (

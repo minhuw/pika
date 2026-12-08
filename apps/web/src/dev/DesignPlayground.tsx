@@ -4,6 +4,8 @@ import { PortalContainer } from "../components/ui-shadcn/portal";
 import { applyThemePreference, type Theme } from "../lib/theme";
 import { ActivityRail } from "../nodes/chrome/ActivityRail";
 import { WorkspaceTopStrip } from "../nodes/chrome/Chrome";
+import { type ClientSettingsSection, ClientSettingsView } from "../nodes/chrome/ClientSettingsView";
+import { FleetCanvas } from "../nodes/chrome/FleetView";
 import { WorkspaceTooltips } from "../nodes/chrome/Tooltips";
 import { WORKSPACE_ROOT } from "../nodes/chrome/tokens";
 import type { AgentThreadState, NodeView } from "../nodes/client";
@@ -718,6 +720,7 @@ export function DesignPlayground() {
 	const [theme, setTheme] = useState<Theme>(initialParams.theme);
 	const [studioState, setStudioState] = useState<StudioState>(initialParams.state);
 	const [domain, setDomain] = useState<ShellDomain>("agents");
+	const [settingsSection, setSettingsSection] = useState<ClientSettingsSection | null>(null);
 	const [majorMode, setMajorMode] = useState<MajorMode>("agent");
 	const [sidebarOpen, setSidebarOpen] = useState(true);
 	const [highlightsOpen, setHighlightsOpen] = useState(initialParams.state === "inspector");
@@ -1082,7 +1085,7 @@ export function DesignPlayground() {
 				<PortalContainer.Provider value={rootEl}>
 					<ActivityRail
 						domain={domain}
-						onSelectDomain={setDomain}
+						onSelectDomain={(next) => setDomain((cur) => (next === "fleet" && cur === "fleet" ? "agents" : next))}
 						socket="open"
 						online={1}
 						nodes={1}
@@ -1090,12 +1093,11 @@ export function DesignPlayground() {
 						needs={pendingRequests.length}
 						onlineSessions={2}
 						unreadChatrooms={preset === "dense"}
-						nodeItems={[{ id: scenario.nodeId, name: scenario.nodeName, detail: "local", online: true }]}
-						theme={theme}
-						onTheme={toggleTheme}
+						settingsOpen={Boolean(settingsSection)}
+						onSettings={() => setSettingsSection((cur) => (cur ? null : "appearance"))}
 					/>
 
-					{sidebarOpen && (
+					{sidebarOpen && domain !== "fleet" && (
 						<aside className="flex w-[240px] min-w-[200px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))]" aria-label="Agents">
 							<AgentRail
 								nodes={nodeViews}
@@ -1115,8 +1117,6 @@ export function DesignPlayground() {
 								onKill={noop}
 								onNewThread={noop}
 								canNewThread
-								activeFleetCount={2}
-								onOpenActiveFleet={noop}
 								onCollapse={() => setSidebarOpen(false)}
 							/>
 						</aside>
@@ -1126,75 +1126,111 @@ export function DesignPlayground() {
 						ref={stageRef}
 						className={cx(
 							"ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
-							sidebarOpen && "border-l border-[var(--ws-line,var(--color-line))]",
+							sidebarOpen && domain !== "fleet" && "border-l border-[var(--ws-line,var(--color-line))]",
 						)}
 					>
-						<WorkspaceTopStrip
-							domain="agents"
-							majorMode={majorMode}
-							onSelectMajorMode={setMajorMode}
-							sidebarOpen={sidebarOpen}
-							onToggleSidebar={() => setSidebarOpen((open) => !open)}
-							title={scenario.title}
-							statusBadge={<AgentStatusBadge agent={agentWithRequests} runState={agentWithRequests.runState} />}
-							place={{
-								label: scenario.placeLabel,
-								detail: scenario.placeDetail,
-								title: `${scenario.checkout.path}: switch worktree`,
-								onOpen: noop,
-							}}
-							onQuickOpen={noop}
-							highlights={{
-								open: highlightsOpen,
-								onToggle: () => {
-									setHighlightsOpen((open) => {
-										const next = !open;
-										setStudioState(next ? "inspector" : "idle");
-										return next;
-									});
-								},
-								hasActivity: scenario.hasInspectorActivity || designOrchView.summary.hasActivity,
-								hasAlert: designOrchView.summary.hasAlert,
-							}}
-						/>
+						{domain === "fleet" ? (
+							<>
+								<WorkspaceTopStrip domain="fleet" majorMode={majorMode} sidebarOpen={false} title="Active fleet" />
+								<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+									<FleetCanvas
+										socket="open"
+										online={1}
+										nodes={2}
+										working={preset === "dense" ? 2 : 1}
+										needs={pendingRequests.length}
+										version="0.2.0"
+										revision="b1f66f5"
+										relayOn={false}
+										nodeItems={[
+											{ id: scenario.nodeId, name: scenario.nodeName, detail: "local", online: true },
+											{ id: "gpu-dev", name: "gpu-dev-01", detail: "10.0.14.8", online: false },
+										]}
+										onManageNodes={() => setSettingsSection("nodes")}
+									/>
+								</div>
+							</>
+						) : (
+							<>
+								<WorkspaceTopStrip
+									domain="agents"
+									majorMode={majorMode}
+									onSelectMajorMode={setMajorMode}
+									sidebarOpen={sidebarOpen}
+									onToggleSidebar={() => setSidebarOpen((open) => !open)}
+									title={scenario.title}
+									statusBadge={<AgentStatusBadge agent={agentWithRequests} runState={agentWithRequests.runState} />}
+									place={{
+										label: scenario.placeLabel,
+										detail: scenario.placeDetail,
+										title: `${scenario.checkout.path}: switch worktree`,
+										onOpen: noop,
+									}}
+									onQuickOpen={noop}
+									highlights={{
+										open: highlightsOpen,
+										onToggle: () => {
+											setHighlightsOpen((open) => {
+												const next = !open;
+												setStudioState(next ? "inspector" : "idle");
+												return next;
+											});
+										},
+										hasActivity: scenario.hasInspectorActivity || designOrchView.summary.hasActivity,
+										hasAlert: designOrchView.summary.hasAlert,
+									}}
+								/>
 
-						<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-							<AgentThreadView
-								key={`${preset}:${studioState === "model-benchmark" || studioState === "model-unmatched" ? studioState : "base"}`}
-								node={scenario.nodeId}
-								nodeName={scenario.nodeName}
-								home={scenario.home}
-								agent={agentWithRequests}
-								thread={effectiveThread}
-								connected
-								clientRole="admin"
-								providers={effectiveProviders}
-								filePaths={CARREL_CHANGED_FILES.map((item) => item.path)}
-								{...(scenario.changedFileItems ? { changedFileItems: scenario.changedFileItems } : {})}
-								onSelectChangedFile={noop}
-								highlightsOpen={highlightsOpen}
-								onOpenHighlights={openInspector}
-								onCloseHighlights={() => {
-									setHighlightsOpen(false);
-									if (studioState === "inspector") setStudioState("idle");
-								}}
-								onConnectProvider={noop}
-								onAttach={noop}
-								onDetach={noop}
-								onCommand={handleCommand}
-								supportsAtomicConfig
-								onRespond={handleRespond}
-								onStop={asyncNoop}
-								onStopTask={handleStopTask}
-								{...(scenario.telemetry ? { telemetry: scenario.telemetry } : {})}
-								{...(agentWithRequests.serviceTier ? { serviceTier: agentWithRequests.serviceTier } : {})}
-								onChangeServiceTier={(nextTier) => setModelOverride((prev) => ({ ...prev, serviceTier: nextTier }))}
-								{...(scenario.chatrooms ? { chatrooms: scenario.chatrooms } : {})}
-								onSelectChatroom={noop}
-								hideHeader
-							/>
-						</div>
+								<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+									<AgentThreadView
+										key={`${preset}:${studioState === "model-benchmark" || studioState === "model-unmatched" ? studioState : "base"}`}
+										node={scenario.nodeId}
+										nodeName={scenario.nodeName}
+										home={scenario.home}
+										agent={agentWithRequests}
+										thread={effectiveThread}
+										connected
+										clientRole="admin"
+										providers={effectiveProviders}
+										filePaths={CARREL_CHANGED_FILES.map((item) => item.path)}
+										{...(scenario.changedFileItems ? { changedFileItems: scenario.changedFileItems } : {})}
+										onSelectChangedFile={noop}
+										highlightsOpen={highlightsOpen}
+										onOpenHighlights={openInspector}
+										onCloseHighlights={() => {
+											setHighlightsOpen(false);
+											if (studioState === "inspector") setStudioState("idle");
+										}}
+										onConnectProvider={noop}
+										onAttach={noop}
+										onDetach={noop}
+										onCommand={handleCommand}
+										supportsAtomicConfig
+										onRespond={handleRespond}
+										onStop={asyncNoop}
+										onStopTask={handleStopTask}
+										{...(scenario.telemetry ? { telemetry: scenario.telemetry } : {})}
+										{...(agentWithRequests.serviceTier ? { serviceTier: agentWithRequests.serviceTier } : {})}
+										onChangeServiceTier={(nextTier) => setModelOverride((prev) => ({ ...prev, serviceTier: nextTier }))}
+										{...(scenario.chatrooms ? { chatrooms: scenario.chatrooms } : {})}
+										onSelectChatroom={noop}
+										hideHeader
+									/>
+								</div>
+							</>
+						)}
 					</div>
+					{settingsSection && (
+						<ClientSettingsView
+							section={settingsSection}
+							onSelectSection={setSettingsSection}
+							onClose={() => setSettingsSection(null)}
+							socket="open"
+							onlineNodes={1}
+							totalNodes={2}
+							version="0.2.0"
+						/>
+					)}
 					<WorkspaceTooltips root={rootEl} />
 				</PortalContainer.Provider>
 			</div>

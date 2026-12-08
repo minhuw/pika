@@ -65,7 +65,7 @@ describe("SettingsPage & MagpieSettingsSection", () => {
 
 		fireEvent.click(screen.getByRole("button", { name: "Clear & Disconnect" }));
 		await waitFor(() => expect([deletedCount, urlInput.value]).toEqual([1, ""]));
-		fireEvent.click(document.querySelector("[data-client-settings-nav='general']")!);
+		fireEvent.click(document.querySelector("[data-client-settings-nav='appearance']")!);
 		fireEvent.click(await screen.findByRole("radio", { name: "Dark" }));
 		expect([document.documentElement.dataset.theme, localStorage.getItem(THEME_STORAGE_KEY)]).toEqual(["dark", "dark"]);
 	});

@@ -24,20 +24,33 @@ export function readThemePreference(): ThemePreference {
 	return storedTheme() ?? "system";
 }
 
+const themeListeners = new Set<() => void>();
+
+function notifyThemeListeners(): void {
+	for (const listener of [...themeListeners]) listener();
+}
+
+export function subscribeThemePreference(listener: () => void): () => void {
+	themeListeners.add(listener);
+	return () => themeListeners.delete(listener);
+}
+
 /** Persists a Light / Dark / System theme preference and immediately updates `<html data-theme>`. */
 export function applyThemePreference(pref: ThemePreference): Theme {
 	if (pref === "system") {
 		removeLocal(THEME_STORAGE_KEY);
 		const resolved = systemTheme();
 		if (typeof document !== "undefined") document.documentElement.dataset.theme = resolved;
+		notifyThemeListeners();
 		return resolved;
 	}
 	writeLocal(THEME_STORAGE_KEY, pref);
 	if (typeof document !== "undefined") document.documentElement.dataset.theme = pref;
+	notifyThemeListeners();
 	return pref;
 }
 
-/** Applies the theme to `<html data-theme>`; follows the system until the user picks one. */
+/** Applies the theme to `<html data-theme>`; follows the system whenever no explicit preference is stored. */
 export function useTheme(): { theme: Theme; toggle: () => void } {
 	const [theme, setTheme] = useState<Theme>(initialTheme);
 
@@ -46,21 +59,23 @@ export function useTheme(): { theme: Theme; toggle: () => void } {
 	}, [theme]);
 
 	useEffect(() => {
-		if (storedTheme() || typeof window.matchMedia !== "function") return;
+		const sync = () => setTheme(initialTheme());
+		const unsubscribe = subscribeThemePreference(sync);
+		if (typeof window.matchMedia !== "function") return unsubscribe;
 		const media = window.matchMedia("(prefers-color-scheme: dark)");
 		const onChange = () => {
 			if (!storedTheme()) setTheme(media.matches ? "dark" : "light");
 		};
 		media.addEventListener?.("change", onChange);
-		return () => media.removeEventListener?.("change", onChange);
+		return () => {
+			unsubscribe();
+			media.removeEventListener?.("change", onChange);
+		};
 	}, []);
 
 	const toggle = useCallback(() => {
-		setTheme((current) => {
-			const next: Theme = current === "dark" ? "light" : "dark";
-			writeLocal(THEME_STORAGE_KEY, next);
-			return next;
-		});
+		const next: Theme = initialTheme() === "dark" ? "light" : "dark";
+		applyThemePreference(next);
 	}, []);
 
 	return { theme, toggle };

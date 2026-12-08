@@ -29,8 +29,6 @@ export interface WorkspaceSidebarProps {
 	client: NodesClient | null;
 	snapshot: NodesSnapshot;
 	darwinDesktop: boolean;
-	relayOn: boolean;
-	onlineSessions: number;
 	ready: NodeView | undefined;
 	readyFiles: ReturnType<NodesClient["files"]> | undefined;
 	editors: EditorStore | undefined;
@@ -65,7 +63,6 @@ export interface WorkspaceSidebarProps {
 	onSelectPlace: (node: string, place: string) => void;
 	onClosePane: (key: string) => void;
 	onKillAgentOrTerminal: (key: string, confirm: boolean) => void;
-	onOpenActiveFleet: () => void;
 	onOpenWorkspaceChatroom: (workspace: WorkspaceSummary) => void;
 }
 
@@ -105,8 +102,6 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 					<PikaArchiveSidebar
 						section={pikaSection}
 						onSelectSection={props.onSelectPikaSection}
-						onlineSessions={props.onlineSessions}
-						showActive={props.relayOn}
 						darwinDesktop={props.darwinDesktop}
 						onCollapse={collapseSidebar}
 					/>
@@ -205,9 +200,6 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 							: {})}
 						onAddNode={() => shell.setAddNodeOpen(true)}
 						onManageNodes={() => shell.openClientSettings("nodes")}
-						activeFleetCount={Math.max(props.inbox.layout.working.length, props.onlineSessions)}
-						activeFleetLabel={props.relayOn ? "Active fleet" : "Sessions"}
-						onOpenActiveFleet={props.onOpenActiveFleet}
 						onCollapse={collapseSidebar}
 						workspaces={props.serverWorkspaces.workspaces}
 						agentWorkspaceOverrides={props.serverWorkspaces.agentWorkspaceOverrides}

@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { THEME_STORAGE_KEY, useAppliedTheme, useTheme } from "../src/lib/theme";
+import { applyThemePreference, THEME_STORAGE_KEY, useAppliedTheme, useTheme } from "../src/lib/theme";
 import { installMatchMedia } from "./support/media";
 import { renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
@@ -36,5 +36,37 @@ describe("theme", () => {
 		expect(screen.getByTestId("applied").textContent).toBe("light");
 		await act(async () => toggle());
 		expect(screen.getByTestId("applied").textContent).toBe("dark");
+	});
+	it("resumes following OS prefers-color-scheme changes after switching back to System", async () => {
+		const listeners = new Set<() => void>();
+		const media = {
+			matches: false,
+			media: "(prefers-color-scheme: dark)",
+			onchange: null,
+			addEventListener: (_: string, fn: () => void) => listeners.add(fn),
+			removeEventListener: (_: string, fn: () => void) => listeners.delete(fn),
+			addListener: () => {},
+			removeListener: () => {},
+			dispatchEvent: () => true,
+		};
+		const prev = Object.getOwnPropertyDescriptor(window, "matchMedia");
+		Object.defineProperty(window, "matchMedia", { configurable: true, writable: true, value: () => media });
+		try {
+			localStorage.setItem(THEME_STORAGE_KEY, "dark");
+			render(<><Toggler onToggle={() => {}} /><Reader /></>);
+			expect(screen.getByTestId("applied").textContent).toBe("dark");
+
+			await act(async () => { applyThemePreference("system"); });
+			expect([localStorage.getItem(THEME_STORAGE_KEY), screen.getByTestId("applied").textContent]).toEqual([null, "light"]);
+
+			await act(async () => {
+				media.matches = true;
+				for (const fn of listeners) fn();
+			});
+			expect([document.documentElement.dataset.theme, screen.getByTestId("applied").textContent]).toEqual(["dark", "dark"]);
+		} finally {
+			if (prev) Object.defineProperty(window, "matchMedia", prev);
+			else delete (window as { matchMedia?: unknown }).matchMedia;
+		}
 	});
 });
