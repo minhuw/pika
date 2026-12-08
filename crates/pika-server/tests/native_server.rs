@@ -171,6 +171,7 @@ async fn gzip_ingest_read_search_memory_publishing_and_body_limit() {
     let rt = ServerRuntime::open(cfg).unwrap();
     let user = rt.users.get_or_open("default").unwrap();
     let node = http_node_create(user.meta.as_ref(), &pika::runtime::SystemClock, &UlidIdGen, "laptop", None).unwrap();
+    let node_id = node["id"].as_str().unwrap().to_owned();
     let node_token = node["token"].as_str().unwrap().to_owned();
     assert!(node_token.starts_with("pkn_"), "{node_token}");
 
@@ -229,8 +230,9 @@ async fn gzip_ingest_read_search_memory_publishing_and_body_limit() {
     assert_eq!(st, StatusCode::OK);
     assert!(json_body(&body)["items"].as_array().unwrap().is_empty());
 
+    let demo_key = pika_core::util::local_project_key(&node_id, "/Users/dev/demo-project");
     assert_eq!(
-        send_json(&app, Method::PATCH, "/api/v1/settings/publishing", &[], &json!({ "project": "demo-project", "published": true })).await.0,
+        send_json(&app, Method::PATCH, "/api/v1/settings/publishing", &[], &json!({ "projectKey": demo_key, "published": true })).await.0,
         StatusCode::OK
     );
 

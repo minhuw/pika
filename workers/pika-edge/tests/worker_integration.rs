@@ -203,7 +203,7 @@ async fn group2_auth_rate_limits_pkce_owner_tokens_csrf_and_403_boundaries() {
     }
 
     let consent = h
-        .get_cookie(&format!("/auth/client/authorize?redirect_uri={good_redir}&code_challenge={challenge}&code_challenge_method=S256&state=st1&name=MyCLI"), &cookie)
+        .get_cookie(&format!("/auth/client/authorize?redirect_uri={good_redir}&code_challenge={challenge}&code_challenge_method=S256&state=st1&client_name=MyCLI"), &cookie)
         .await;
     assert_eq!(consent.status, 200);
     let csp = consent.header("content-security-policy").expect("CSP on GET /auth/client/authorize");
@@ -214,8 +214,8 @@ async fn group2_auth_rate_limits_pkce_owner_tokens_csrf_and_403_boundaries() {
 
     // Missing or tampered CSRF token -> 403 csrf_failed
     for body in [
-        json!({"redirect_uri": good_redir, "code_challenge": challenge, "code_challenge_method": "S256", "state": "st1", "name": "MyCLI"}),
-        json!({"csrf_token": "0.deadbeef", "redirect_uri": good_redir, "code_challenge": challenge, "code_challenge_method": "S256", "state": "st1", "name": "MyCLI"}),
+        json!({"redirect_uri": good_redir, "code_challenge": challenge, "code_challenge_method": "S256", "state": "st1", "client_name": "MyCLI"}),
+        json!({"csrf_token": "0.deadbeef", "redirect_uri": good_redir, "code_challenge": challenge, "code_challenge_method": "S256", "state": "st1", "client_name": "MyCLI"}),
     ] {
         let r = h.post_json("/auth/client/authorize", cookie_origin_hdrs(&cookie), body).await;
         assert_eq!(r.status, 403);
@@ -242,7 +242,7 @@ async fn group2_auth_rate_limits_pkce_owner_tokens_csrf_and_403_boundaries() {
             "/auth/client/authorize",
             "POST",
             form_hdrs,
-            format!("csrf_token={}&redirect_uri={}&code_challenge={}&code_challenge_method=S256&state=st1&name=MyCLI&approve=0", url_enc(&csrf_token), url_enc(good_redir), challenge)
+            format!("csrf_token={}&redirect_uri={}&code_challenge={}&code_challenge_method=S256&state=st1&client_name=MyCLI&approve=0", url_enc(&csrf_token), url_enc(good_redir), challenge)
                 .into_bytes(),
         )
         .await;
@@ -255,7 +255,7 @@ async fn group2_auth_rate_limits_pkce_owner_tokens_csrf_and_403_boundaries() {
         .post_json(
             "/auth/client/authorize",
             cookie_origin_hdrs(&cookie),
-            json!({"csrf_token": csrf_token, "redirect_uri": good_redir, "code_challenge": challenge, "code_challenge_method": "S256", "state": "st1", "name": "MyCLI", "approve": true}),
+            json!({"csrf_token": csrf_token, "redirect_uri": good_redir, "code_challenge": challenge, "code_challenge_method": "S256", "state": "st1", "client_name": "MyCLI", "approve": true}),
         )
         .await;
     assert_eq!(ok_post.status, 302);
@@ -313,7 +313,7 @@ async fn group2_auth_rate_limits_pkce_owner_tokens_csrf_and_403_boundaries() {
 async fn group3_ingest_read_pin_trace_etag_public_agent_and_search_busy() {
     let mut h = WorkerHarness::none_auth();
     let (_no_read_id, dev_no_read_tok) = h.create_node("writer-only", false, None).await;
-    let (_ro_id, dev_tok) = h.create_node("agent-reader", true, None).await;
+    let (ro_id, dev_tok) = h.create_node("agent-reader", true, None).await;
     let (auth_dev, auth_no_read) = (format!("Bearer {dev_tok}"), format!("Bearer {dev_no_read_tok}"));
 
     for p in ["/api/agent/v1/unknown-route", "/api/agent/v1/requests/req1", "/api/v1/requests/req1"] {
@@ -376,9 +376,10 @@ async fn group3_ingest_read_pin_trace_etag_public_agent_and_search_busy() {
 
     // Public: unpublished 404 -> publish -> 200 no-store, CORS, scrubbed secrets
     assert_eq!(h.get("/api/public/v1/sessions/sess-g3/entries").await.status, 404);
-    let pub_patch = h.patch_json("/api/v1/settings/publishing", vec![], json!({"project": "proj", "published": true})).await;
+    let g3_key = pika_core::util::local_project_key(&ro_id, "/tmp/proj");
+    let pub_patch = h.patch_json("/api/v1/settings/publishing", vec![], json!({"projectKey": g3_key, "published": true})).await;
     assert_eq!(pub_patch.status, 200);
-    assert!(json_body(&pub_patch)["projects"].as_array().unwrap().iter().any(|p| p["project"] == "proj" && p["published"] == true));
+    assert!(json_body(&pub_patch)["projects"].as_array().unwrap().iter().any(|p| p["projectKey"] == g3_key && p["published"] == true));
 
     let pub_opt = h.call("/api/public/v1/statistics", "OPTIONS", vec![], vec![]).await;
     assert_eq!(pub_opt.status, 204);
@@ -664,7 +665,7 @@ async fn group5_ws_hibernation_mailbox_node_origin_and_revocation_teardown() {
     assert!(h.ws.closed_state(&browser_cid).is_none());
 
     // Create Node + connect NodeAgent WS -> canonical NODE.md hello + welcome + nodes broadcast
-    let node_res = h.post_json("/api/v1/nodes", vec![], json!({"label": "macbook"})).await;
+    let node_res = h.post_json("/api/v1/nodes", vec![], json!({"name": "macbook"})).await;
     let node_j = json_body(&node_res);
     let (node_id, node_auth) = (node_j["id"].as_str().unwrap().to_owned(), format!("Bearer {}", node_j["token"].as_str().unwrap()));
     let agent_cid = h.ws_connect("/api/node/v1/connect", &node_auth).await;
@@ -800,7 +801,7 @@ async fn group7_remediation_item_coverage() {
     h.meta
         .tx(|tx| {
             tx.execute(
-                "INSERT INTO sessions (sid, id, device, project, last_at, entry_count) VALUES (10, 's-old', 'd1', 'pubproj', ?1, 2), (11, 's-new', 'd1', 'privproj', ?2, 2)",
+                "INSERT INTO sessions (sid, id, device, project, project_key, last_at, entry_count) VALUES (10, 's-old', 'd1', 'pubproj', 'repo:https://github.com/org/pubproj', ?1, 2), (11, 's-new', 'd1', 'privproj', 'repo:https://github.com/org/privproj', ?2, 2)",
                 &[SqlVal::Int(day_2026_01_10), SqlVal::Int(day_2026_06_01)],
             )?;
             tx.execute(
@@ -818,7 +819,7 @@ async fn group7_remediation_item_coverage() {
                 "INSERT INTO session_day (day, sid, bucket_kind, model, agg) VALUES (?1, 10, 1, 'claude-sonnet-4', ?2), (?3, 11, 1, 'gpt-5', ?4)",
                 &[SqlVal::Int(day_2026_01_10), SqlVal::Blob(agg_old.encode()), SqlVal::Int(day_2026_06_01), SqlVal::Blob(agg_new.encode())],
             )?;
-            pika_core::catalog::set_published_projects(tx, &std::collections::BTreeSet::from(["pubproj".to_owned()]))?;
+            pika_core::catalog::set_published_projects(tx, &std::collections::BTreeSet::from(["repo:https://github.com/org/pubproj".to_owned()]))?;
             Ok(())
         })
         .unwrap();
@@ -837,8 +838,10 @@ async fn group7_remediation_item_coverage() {
     assert!(uj["periods"].as_array().unwrap().len() >= 5);
 
     // 3. Trace array message.content + Herder ReadPin & Agent scrubbing
-    let (_nid, dev_tok) = h.create_node("herder-dev", true, None).await;
+    let (nid, dev_tok) = h.create_node("herder-dev", true, None).await;
     let auth_dev = format!("Bearer {dev_tok}");
+    let arr_key = pika_core::util::local_project_key(&nid, "/w/pubproj");
+    assert_eq!(h.patch_json("/api/v1/settings/publishing", vec![], json!({"projectKey": arr_key, "published": true})).await.status, 200);
 
     assert_eq!(
         h.ingest_batch(
@@ -953,9 +956,10 @@ async fn verify_r4_search(h: &mut WorkerHarness, auth_hdr: &str) {
 #[tokio::test]
 async fn group8_r4_visibility_search_and_image_header_regressions() {
     let mut h = WorkerHarness::none_auth();
-    let (_nid, dev_tok) = h.create_node("r4-dev", true, None).await;
+    let (nid, dev_tok) = h.create_node("r4-dev", true, None).await;
     let auth_dev = format!("Bearer {dev_tok}");
-    assert_eq!(h.patch_json("/api/v1/settings/publishing", vec![], json!({"project": "pubproj", "published": true})).await.status, 200);
+    let pub_key = pika_core::util::local_project_key(&nid, "/w/pubproj");
+    assert_eq!(h.patch_json("/api/v1/settings/publishing", vec![], json!({"projectKey": pub_key, "published": true})).await.status, 200);
 
     let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
     let mut stream_list = vec![session_stream(
@@ -1047,9 +1051,10 @@ async fn group8_r4_visibility_search_and_image_header_regressions() {
 #[tokio::test]
 async fn group9_search_stale_rules_ver_max_pdc_fetches_returns_503() {
     let mut h = WorkerHarness::none_auth();
-    let (_nid, dev_tok) = h.create_node("r5-dev", true, None).await;
+    let (nid, dev_tok) = h.create_node("r5-dev", true, None).await;
     let auth_dev = format!("Bearer {dev_tok}");
-    assert_eq!(h.patch_json("/api/v1/settings/publishing", vec![], json!({"project": "pubproj", "published": true})).await.status, 200);
+    let pub_key = pika_core::util::local_project_key(&nid, "/w/pubproj");
+    assert_eq!(h.patch_json("/api/v1/settings/publishing", vec![], json!({"projectKey": pub_key, "published": true})).await.status, 200);
 
     let streams = json!({
         "streams": [
@@ -1195,7 +1200,7 @@ async fn group10_g2_g3_worker_parity_and_adversarial_regressions() {
         "/api/public/v1/statistics?excludeUnpublished=maybe",
         "/api/public/v1/usage?excludeUnpublished=yes",
         "/api/v1/statistics?excludeUnpublished=invalid",
-        "/api/v1/usage?exclude_unpublished=notabool",
+        "/api/v1/usage?excludeUnpublished=notabool",
     ] {
         let resp = h.get(bad_path).await;
         assert_eq!(resp.status, 400, "expected 400 for {bad_path}");
@@ -1298,7 +1303,7 @@ async fn group11_tier5_worker_adversarial_regressions() {
         assert!(deny_json.header("location").is_none());
     }
 
-    let approve_form = h.call(&auth_path, "POST", form_hdrs, format!("approve=1&_csrf={}", url_enc(&csrf)).into_bytes()).await;
+    let approve_form = h.call(&auth_path, "POST", form_hdrs, format!("approve=1&csrf_token={}", url_enc(&csrf)).into_bytes()).await;
     assert_eq!(approve_form.status, 302);
     let code = extract_code_from_location(&approve_form);
 
@@ -1554,10 +1559,10 @@ async fn group12_spec_contract_parity_regressions() {
     assert!(pkt_secret.starts_with("pkt_") && jt_json["expiresAt"].as_str().unwrap().ends_with('Z'));
 
     let (spki_b64, _, sig_b64) = sign_node_join(&[7u8; 32], &[11u8; 32], &pkt_secret);
-    let join_resp = h.post_json("/api/v1/nodes/join", vec![], json!({"ticket": pkt_secret, "name": "Work MBP", "host": "mbp.local", "nodeSpki": spki_b64, "signature": sig_b64})).await;
+    let join_resp = h.post_json("/api/v1/nodes/join", vec![], json!({"ticket": pkt_secret, "name": "Work MBP", "host": "mbp.local", "nodePublicKey": spki_b64, "signature": sig_b64})).await;
     assert_eq!(join_resp.status, 200, "join failed: {}", body_str(&join_resp));
     let join_j = json_body(&join_resp);
-    let (dev_id, dev_tok) = (join_j["nodeId"].as_str().unwrap().to_owned(), join_j["token"].as_str().unwrap().to_owned());
+    let (dev_id, dev_tok) = (join_j["nodeId"].as_str().unwrap().to_owned(), join_j["credential"].as_str().unwrap().to_owned());
     assert!(dev_tok.starts_with("pkn_"));
     let dev_auth = format!("Bearer {dev_tok}");
 
@@ -1678,7 +1683,7 @@ async fn group12_spec_contract_parity_regressions() {
     assert_eq!(h.delete_hdrs(&format!("/api/v1/nodes/{node_id}"), ck()).await.status, 204);
 
     let pkeys = h
-        .post_json("/api/v1/deck/project-keys", ck(), json!({"items": [
+        .post_json("/api/v1/workspace/project-keys", ck(), json!({"items": [
             {"repository": "https://GitHub.com/org/my-repo.git/", "project": "x", "node": node_id},
             {"project": "proj-parity", "node": node_id},
             {"repository": "git@github.com:org/my-repo.git", "project": "x", "node": node_id}
@@ -1686,17 +1691,18 @@ async fn group12_spec_contract_parity_regressions() {
         .await;
     assert_eq!(pkeys.status, 200);
     assert_eq!(json_body(&pkeys)["keys"], json!(["repo:https://github.com/org/my-repo", format!("local:proj-parity@node:{node_id}"), null]));
+    assert_eq!(h.get_cookie("/api/v1/deck/projects", &cookie).await.status, 404);
 
-    let dp_path = "/api/v1/deck/projects/repo%3Ahttps%3A%2F%2Fgithub.com%2Forg%2Fmy-repo";
+    let dp_path = "/api/v1/workspace/projects/repo%3Ahttps%3A%2F%2Fgithub.com%2Forg%2Fmy-repo";
     let patch_dp = h.patch_json(dp_path, ck(), json!({"name": "proj-parity", "collapsed": false})).await;
     assert_eq!(patch_dp.status, 200);
     assert_eq!(json_body(&patch_dp)["key"], "repo:https://github.com/org/my-repo");
     assert!(json_body(&patch_dp)["updatedAt"].as_str().unwrap().ends_with('Z'));
-    assert_eq!(json_body(&h.get_cookie("/api/v1/deck/projects", &cookie).await)["projects"][0]["key"], "repo:https://github.com/org/my-repo");
+    assert_eq!(json_body(&h.get_cookie("/api/v1/workspace/projects", &cookie).await)["projects"][0]["key"], "repo:https://github.com/org/my-repo");
     assert_eq!(json_body(&h.patch_json(dp_path, ck(), json!({"collapsed": true})).await)["collapsed"], true);
     assert_eq!(json_body(&h.delete_hdrs(dp_path, ck()).await), json!({ "deleted": true }));
 
-    let bad_dp = h.patch_json("/api/v1/deck/projects/bad-key", ck(), json!({"collapsed": true})).await;
+    let bad_dp = h.patch_json("/api/v1/workspace/projects/bad-key", ck(), json!({"collapsed": true})).await;
     assert_eq!(bad_dp.status, 400);
     assert_eq!(json_body(&bad_dp)["error"], "invalid");
 
@@ -1705,15 +1711,17 @@ async fn group12_spec_contract_parity_regressions() {
     assert_eq!(json_body(&h.get_cookie("/api/v1/sessions/sess-p12/deletion", &cookie).await), json!({"deletedSessions": 1, "deletedHerderRuns": 0}));
     assert_eq!(json_body(&h.delete_hdrs("/api/v1/sessions/sess-p12", ck()).await), json!({"deletedSessions": 1, "deletedHerderRuns": 0}));
 
-    let (_d2_id, d2_tok) = h.create_node("d2", false, Some(&cookie)).await;
+    let (d2_id, d2_tok) = h.create_node("d2", false, Some(&cookie)).await;
     assert_eq!(h.ingest_simple(&format!("Bearer {d2_tok}"), "sess-p13", "/tmp/proj-parity", "2026-01-01T00:00:00Z", "proj del", None).await.status, 200);
-    assert_eq!(json_body(&h.get_cookie("/api/v1/projects/proj-parity/deletion", &cookie).await), json!({"deletedSessions": 1, "deletedHerderRuns": 0, "crossProjectChildren": []}));
-    assert_eq!(json_body(&h.delete_hdrs("/api/v1/projects/proj-parity", ck()).await), json!({"deletedSessions": 1, "deletedHerderRuns": 0}));
-    assert_eq!(h.get_cookie("/api/v1/projects/proj-parity/deletion", &cookie).await.status, 404);
+    let parity_key = pika_core::util::local_project_key(&d2_id, "/tmp/proj-parity");
+    let parity_qs = format!("projectKey={}", url_enc(&parity_key));
+    assert_eq!(json_body(&h.get_cookie(&format!("/api/v1/projects/deletion?{parity_qs}"), &cookie).await), json!({"deletedSessions": 1, "deletedHerderRuns": 0, "crossProjectChildren": []}));
+    assert_eq!(json_body(&h.delete_hdrs(&format!("/api/v1/projects?{parity_qs}"), ck()).await), json!({"deletedSessions": 1, "deletedHerderRuns": 0}));
+    assert_eq!(h.get_cookie(&format!("/api/v1/projects/deletion?{parity_qs}"), &cookie).await.status, 404);
 
     // Disabled flags return 404 nodes_disabled / relay_disabled
     let mut h_dis = WorkerHarness::new(WorkerConfig { auth_mode: AuthMode::None, nodes_enabled: false, relay_enabled: false, ..Default::default() });
-    for (path, err) in [("/api/v1/nodes", "nodes_disabled"), ("/api/v1/deck/projects", "nodes_disabled"), ("/api/v1/relay/sessions", "relay_disabled")] {
+    for (path, err) in [("/api/v1/nodes", "nodes_disabled"), ("/api/v1/workspace/projects", "nodes_disabled"), ("/api/v1/relay/sessions", "relay_disabled")] {
         let r = h_dis.get(path).await;
         assert_eq!(r.status, 404);
         assert_eq!(json_body(&r)["error"], err);
@@ -1732,7 +1740,7 @@ async fn group13_tier5_iteration6_gaps_remediation() {
     let cookie = h.login_cookie("secret123456").await;
     let ck = || vec![("cookie", cookie.as_str())];
 
-    let (_d1_id, d1_tok) = h.create_node("dev-one", true, Some(&cookie)).await;
+    let (d1_id, d1_tok) = h.create_node("dev-one", true, Some(&cookie)).await;
     let (_d2_id, d2_tok) = h.create_node("dev-two", true, Some(&cookie)).await;
     let (d1_auth, d2_auth) = (format!("Bearer {d1_tok}"), format!("Bearer {d2_tok}"));
     let (_pko_id, pko_tok) = h.mint_pko("desktop", Some(&cookie)).await;
@@ -1901,20 +1909,21 @@ async fn group13_tier5_iteration6_gaps_remediation() {
     assert_eq!(countries[1], json!({"country": "US", "views": 6, "dailyVisitors": 2}));
     assert_eq!(vis_j["projects"], json!([{"project": "proj-a", "views": 5, "dailyVisitors": 1}]));
 
-    // Gap 4: DELETE /api/v1/projects/:name scrubs user-scope batch_id & sources
+    // Gap 4: DELETE /api/v1/projects?projectKey=... scrubs user-scope batch_id & sources
     assert_eq!(h.ingest_simple(&d1_auth, "s_proj", "/tmp/proj-a", "2026-01-01T00:00:00Z", "hi", None).await.status, 200);
+    let proj_a_key = pika_core::util::local_project_key(&d1_id, "/tmp/proj-a");
     h.meta
         .tx(|tx| {
             tx.execute("INSERT OR IGNORE INTO memory_scopes (key, kind, label, created_at, updated_at) VALUES ('user', 'user', '', 1000, 1000)", &[])?;
-            tx.execute("INSERT INTO memory_scopes (key, kind, label, created_at, updated_at) VALUES ('local:proj-a@dev1', 'project', 'proj-a', 1000, 1000)", &[])?;
-            tx.execute("INSERT INTO memory_dream_batches (id, lease_id, scope_key, mode, at, device_id, session_id, dream_session_id, summary, sessions, changes) VALUES ('batch_proj_a', 'lease_proj_a', 'local:proj-a@dev1', 'manual', 1000, 'dev1', NULL, NULL, NULL, '[\"s_proj\"]', '[]')", &[])?;
+            tx.execute("INSERT INTO memory_scopes (key, kind, label, created_at, updated_at) VALUES (?1, 'project', 'proj-a', 1000, 1000)", &[SqlVal::Text(proj_a_key.clone())])?;
+            tx.execute("INSERT INTO memory_dream_batches (id, lease_id, scope_key, mode, at, device_id, session_id, dream_session_id, summary, sessions, changes) VALUES ('batch_proj_a', 'lease_proj_a', ?1, 'manual', 1000, 'dev1', NULL, NULL, NULL, '[\"s_proj\"]', '[]')", &[SqlVal::Text(proj_a_key.clone())])?;
             tx.execute("INSERT INTO memory_notes (id, scope_key, category, title, hook, body, provenance, revision, created_at, updated_at, sources, tier) VALUES ('n_user', 'user', 'fact', 't', 'h', 'b', 'dream', 1, 1000, 1000, '[{\"sessionId\":\"s_proj\",\"seq\":1}]', 'pinned')", &[])?;
             tx.execute("INSERT INTO memory_revisions (note_id, revision, action, category, title, hook, body, at, provenance, sources, batch_id, tier) VALUES ('n_user', 1, 'create', 'fact', 't', 'h', 'b', 1000, 'dream', '[{\"sessionId\":\"s_proj\",\"seq\":1}]', 'batch_proj_a', 'pinned')", &[])?;
             Ok(())
         })
         .unwrap();
 
-    assert_eq!(h.delete_hdrs("/api/v1/projects/proj-a", ck()).await.status, 200);
+    assert_eq!(h.delete_hdrs(&format!("/api/v1/projects?projectKey={}", url_enc(&proj_a_key)), ck()).await.status, 200);
     let rev0 = &json_body(&h.get_cookie("/api/v1/memory/notes/n_user/revisions", &cookie).await)["revisions"][0];
     assert!(rev0["batchId"].is_null());
     assert_eq!((&rev0["sources"], &rev0["provenance"]), (&json!([]), &json!("dream")));

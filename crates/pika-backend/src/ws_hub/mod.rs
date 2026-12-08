@@ -34,8 +34,6 @@ pub const WS_CLOSE_GONE: u16 = 4410;
 pub const WS_CLOSE_RATE_LIMITED: u16 = 4429;
 
 pub const WS_HELLO_TIMEOUT_MS: i64 = ws_state::HELLO_TIMEOUT_MS;
-pub const WS_HEARTBEAT_INTERVAL_MS: i64 = ws_state::HEARTBEAT_MS;
-pub const WS_DEAD_PEER_MS: i64 = ws_state::DEAD_AFTER_MS;
 pub const MAILBOX_TTL_MS: i64 = ws_state::RELAY_TTL_MS;
 pub const ATTACHMENT_MAX_BYTES: usize = 2048;
 
@@ -53,15 +51,10 @@ pub const RELAY_MAX_CATALOG_SESSIONS: usize = 512;
 pub const NODE_MAX_CHANNELS: usize = 16;
 pub const LAST_SEEN_REFRESH_MS: i64 = 10_000;
 
-fn default_transport_version() -> u8 {
-    1
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WsKind {
     RelayNode,
-    RelayBrowser,
     NodeAgent,
     NodeBrowser,
 }
@@ -70,7 +63,6 @@ impl WsKind {
     pub fn kind_tag(self) -> &'static str {
         match self {
             Self::RelayNode => "kind:relay_node",
-            Self::RelayBrowser => "kind:relay_browser",
             Self::NodeAgent => "kind:node_agent",
             Self::NodeBrowser => "kind:node_browser",
         }
@@ -84,8 +76,6 @@ pub struct WsAttachment {
     pub accepted_at_ms: i64,
     pub last_seen_ms: i64,
     pub hello_done: bool,
-    #[serde(default = "default_transport_version")]
-    pub transport_version: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,9 +108,6 @@ impl WsAttachment {
         }
         if let Some(ref nid) = self.node_id {
             out.push(format!("node:{nid}"));
-        }
-        if let Some(ref sid) = self.session_id {
-            out.push(format!("sess:{sid}"));
         }
         out
     }
@@ -156,7 +143,7 @@ impl HubHttpError {
 }
 
 pub use agents::http_agents_list;
-pub use alarms::{has_v1_or_pending_sockets, on_alarm_ws, on_alarm_ws_with_intervals};
+pub use alarms::{has_pending_hello_sockets, on_alarm_ws};
 pub use boards::{
     BoardPutError, http_relay_board_detail, http_relay_put_board, http_relay_room_boards,
 };
@@ -168,9 +155,9 @@ pub use helpers::is_reserved_room_prefix;
 pub use lifecycle::{close_conns_by_tag, on_ws_close, on_ws_message};
 pub use nodes::{
     authenticate_node, broadcast_magpie_sync_to_nodes, broadcast_nodes_to_browsers,
-    build_node_browser_initial_frames, build_node_browser_initial_frames_with_version,
-    http_node_create, http_node_delete, http_node_delete_at, http_node_rename, http_nodes_list,
-    push_bot_sync_to_node, push_bot_webhook_to_node, push_pending_node_deletes,
+    build_node_browser_initial_frames, http_node_create, http_node_delete, http_node_delete_at,
+    http_node_rename, http_nodes_list, push_bot_sync_to_node, push_bot_webhook_to_node,
+    push_pending_node_deletes,
 };
 pub use relay::build_relay_node_welcome;
 pub use relay_http::{

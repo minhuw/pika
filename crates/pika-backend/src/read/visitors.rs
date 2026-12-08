@@ -199,13 +199,8 @@ pub fn handle_record_visitor_view<M: Meta>(
                     let proj = r.get_opt_str(1).ok().flatten().map(str::to_owned);
                     let pkey = r.get_opt_str(2).ok().flatten().map(str::to_owned);
                     let hidden = is_session_hidden_tx(tx, sid, session_id).ok()?;
-                    (!hidden
-                        && catalog::is_session_published(
-                            &published,
-                            pkey.as_deref(),
-                            proj.as_deref(),
-                        ))
-                    .then(|| proj.or(pkey).unwrap_or_default())
+                    (!hidden && catalog::is_session_published(&published, pkey.as_deref()))
+                        .then(|| proj.or(pkey).unwrap_or_default())
                 }),
         };
         let Some(project) = project else {

@@ -4,17 +4,16 @@ use serde_json::{Value, json};
 
 use crate::auth::{
     AuthMode, CreateJoinTicketRequest, JoinNodeRequest, OwnerPrincipal, RTC_ICE_TTL_SECS,
-    TurnHttpClient, adopt_device, authenticate_node_pkn, authenticate_owner,
-    build_coturn_ice_servers, build_stun_only_ice_servers, check_and_record_rtc_ice_rate_limit,
-    create_join_ticket, is_same_origin_or_public, parse_bearer_token, patch_node,
-    redeem_join_ticket,
+    TurnHttpClient, authenticate_node_pkn, authenticate_owner, build_coturn_ice_servers,
+    build_stun_only_ice_servers, check_and_record_rtc_ice_rate_limit, create_join_ticket,
+    is_same_origin_or_public, parse_bearer_token, patch_node, redeem_join_ticket,
 };
 use crate::read::parse_bool_param;
 use crate::ws_hub::{
     AssignAgentWorkspaceInput, CreateRelayRoomInput, DeckProjectInput, PostRelayMessageInput,
-    RoomMemberActionInput, WS_CLOSE_UNAUTHORIZED, WS_HEARTBEAT_INTERVAL_MS, WS_HELLO_TIMEOUT_MS,
-    WorkspaceCreateInput, WorkspacePatchInput, WsAttachment, WsKind, broadcast_nodes_to_browsers,
-    build_node_browser_initial_frames_with_version, build_relay_node_welcome, close_conns_by_tag,
+    RoomMemberActionInput, WS_CLOSE_UNAUTHORIZED, WS_HELLO_TIMEOUT_MS, WorkspaceCreateInput,
+    WorkspacePatchInput, WsAttachment, WsKind, broadcast_nodes_to_browsers,
+    build_node_browser_initial_frames, build_relay_node_welcome, close_conns_by_tag,
     http_agents_list, http_deck_project_create, http_deck_project_delete, http_deck_project_keys,
     http_deck_project_patch, http_deck_projects_list, http_node_create, http_node_delete_at,
     http_nodes_list, http_relay_board_detail, http_relay_events, http_relay_post_message,
@@ -28,16 +27,10 @@ use super::DispatchEnv;
 use super::http::{
     DispatchEffects, HttpRequest, HttpResponse, has_ws_upgrade, is_https, is_single_segment,
     map_auth_err, map_hub_err, map_read_err, ok_json, or_ret, or_ret_some, parse_json_body,
-    parse_json_or_default, pct_decode, qp_any, resp_hub, resp_hub_opt,
+    parse_json_or_default, pct_decode, resp_hub, resp_hub_opt,
 };
 
-fn new_ws_attachment(
-    conn_id: String,
-    kind: WsKind,
-    now: i64,
-    hello_done: bool,
-    transport_version: u8,
-) -> WsAttachment {
+fn new_ws_attachment(conn_id: String, kind: WsKind, now: i64, hello_done: bool) -> WsAttachment {
     WsAttachment {
         conn_id,
         kind,
@@ -51,19 +44,6 @@ fn new_ws_attachment(
         owner_token_hash: None,
         owner_token_id: None,
         owner_session_hash: None,
-        transport_version,
-    }
-}
-
-fn parse_transport_version(req: &HttpRequest, default_version: u8) -> u8 {
-    match req
-        .query_params()
-        .get("v")
-        .and_then(|s| s.trim().parse::<u8>().ok())
-    {
-        Some(v) if v >= 2 => 2,
-        Some(1) => 1,
-        _ => default_version,
     }
 }
 
@@ -89,7 +69,7 @@ where
 pub(super) fn handle_relay_v2_ws_connect<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
     req: &HttpRequest,
-    effects: &mut DispatchEffects,
+    _effects: &mut DispatchEffects,
 ) -> HttpResponse
 where
     M: Meta,
@@ -103,28 +83,10 @@ where
         return HttpResponse::err(426, "upgrade_required");
     }
     let now = env.clock.now_ms();
-    // RFC-006 §5.1: `/api/relay/v2/connect` defaults to v2 client-initiated ping/pong.
-    let transport_version = parse_transport_version(req, 2);
-    let mut att = new_ws_attachment(
-        env.id_gen.next_ulid(now),
-        WsKind::RelayNode,
-        now,
-        true,
-        transport_version,
-    );
+    let mut att = new_ws_attachment(env.id_gen.next_ulid(now), WsKind::RelayNode, now, true);
     att.node_id = Some(node.node_id.clone());
     att.token_hash = Some(node.token_hash);
-    if transport_version < 2 {
-        effects.push_alarm(now + WS_HEARTBEAT_INTERVAL_MS);
-    }
-    HttpResponse::ws_accept(
-        att,
-        vec![build_relay_node_welcome(
-            &node.node_id,
-            &node.name,
-            transport_version,
-        )],
-    )
+    HttpResponse::ws_accept(att, vec![build_relay_node_welcome(&node.node_id, &node.name)])
 }
 
 pub(super) fn handle_node_agent_ws_connect<M, O, Z, T>(
@@ -141,22 +103,13 @@ where
     if !env.worker_cfg.nodes_enabled {
         return HttpResponse::err(404, "nodes_disabled");
     }
-    let auth_header = req
-        .header("authorization")
-        .map(str::to_owned)
-        .or_else(|| req.header("x-pika-node-token").map(|t| format!("Bearer {t}")));
-    let node = or_ret!(authenticate_node_pkn(env.meta, auth_header.as_deref()).map_err(map_auth_err));
+    let node =
+        or_ret!(authenticate_node_pkn(env.meta, req.header("authorization")).map_err(map_auth_err));
     if !has_ws_upgrade(req) {
         return HttpResponse::err(426, "upgrade_required");
     }
     let now = env.clock.now_ms();
-    let mut att = new_ws_attachment(
-        env.id_gen.next_ulid(now),
-        WsKind::NodeAgent,
-        now,
-        false,
-        parse_transport_version(req, 1),
-    );
+    let mut att = new_ws_attachment(env.id_gen.next_ulid(now), WsKind::NodeAgent, now, false);
     att.node_id = Some(node.node_id);
     att.token_hash = Some(node.token_hash);
     effects.push_alarm(now + WS_HELLO_TIMEOUT_MS);
@@ -166,7 +119,7 @@ where
 pub(super) fn handle_node_browser_ws_connect<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
     req: &HttpRequest,
-    effects: &mut DispatchEffects,
+    _effects: &mut DispatchEffects,
 ) -> HttpResponse
 where
     M: Meta,
@@ -222,14 +175,7 @@ where
         return HttpResponse::err(426, "upgrade_required");
     }
     let now = env.clock.now_ms();
-    let transport_version = parse_transport_version(req, 1);
-    let mut att = new_ws_attachment(
-        env.id_gen.next_ulid(now),
-        WsKind::NodeBrowser,
-        now,
-        true,
-        transport_version,
-    );
+    let mut att = new_ws_attachment(env.id_gen.next_ulid(now), WsKind::NodeBrowser, now, true);
     match principal {
         OwnerPrincipal::OwnerToken { id, token_hash, .. } => {
             att.owner_token_hash = Some(token_hash);
@@ -238,12 +184,7 @@ where
         OwnerPrincipal::Cookie { session_hash } => att.owner_session_hash = Some(session_hash),
         _ => {}
     }
-    // RFC-006 §5.1: Only arm `alarm_ws` for legacy v1 sockets; `?v=2` sockets use CF auto-response.
-    if transport_version < 2 {
-        effects.push_alarm(now + WS_HEARTBEAT_INTERVAL_MS);
-    }
-    let initial_frames =
-        build_node_browser_initial_frames_with_version(env.meta, env.ws_transport, transport_version);
+    let initial_frames = build_node_browser_initial_frames(env.meta, env.ws_transport);
     HttpResponse::ws_accept(att, initial_frames)
 }
 
@@ -297,15 +238,10 @@ where
             #[serde(default)]
             name: Option<String>,
             #[serde(default)]
-            label: Option<String>,
-            #[serde(default)]
             hostname: Option<String>,
         }
         let body: CreateNodeBody = or_ret_some!(parse_json_or_default(req));
-        let label = body
-            .name
-            .or(body.label)
-            .unwrap_or_else(|| "Node".to_owned());
+        let label = body.name.unwrap_or_else(|| "Node".to_owned());
         return Some(
             http_node_create(env.meta, env.clock, env.id_gen, &label, body.hostname.as_deref())
                 .map_or_else(map_hub_err, |v| HttpResponse::json(201, &v).with_no_store()),
@@ -320,29 +256,6 @@ where
                 .with_no_store(),
         );
     }
-    if req.method == "POST"
-        && let Some(nid_raw) = subpath
-            .strip_prefix("/nodes/")
-            .and_then(|r| r.strip_suffix("/adopt-device"))
-        && is_single_segment(nid_raw)
-    {
-        let nid = pct_decode(nid_raw);
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct AdoptDeviceBody {
-            #[serde(alias = "legacy_device_id")]
-            legacy_device_id: String,
-        }
-        let body: AdoptDeviceBody = or_ret_some!(parse_json_body(req));
-        return Some(
-            adopt_device(env.meta, &nid, &body.legacy_device_id)
-                .map_or_else(map_auth_err, |res| {
-                    broadcast_nodes_to_browsers(env.meta, env.ws_transport);
-                    ok_json(&res)
-                })
-                .with_no_store(),
-        );
-    }
     if req.method == "PATCH" && subpath.starts_with("/nodes/") {
         let nid = pct_decode(subpath.strip_prefix("/nodes/").unwrap_or(""));
         #[derive(Deserialize)]
@@ -350,7 +263,7 @@ where
         struct PatchNodeBody {
             #[serde(default)]
             name: Option<String>,
-            #[serde(default, alias = "read_access")]
+            #[serde(default)]
             read_access: Option<bool>,
         }
         let body: PatchNodeBody = or_ret_some!(parse_json_body(req));
@@ -497,7 +410,7 @@ where
         }
         ("GET", "/relay/rooms") => {
             let qp = req.query_params();
-            let include_archived = match qp_any(&qp, &["includeArchived", "include_archived"]) {
+            let include_archived = match qp.get("includeArchived").map(String::as_str) {
                 None | Some("") => false,
                 Some(raw) => {
                     or_ret_some!(parse_bool_param("includeArchived", raw).map_err(map_read_err))
@@ -561,28 +474,20 @@ where
             Some(resp_hub(http_agents_list(
                 env.meta,
                 qp.get("kind").map(String::as_str),
-                qp_any(&qp, &["workspaceId", "workspace_id"]),
+                qp.get("workspaceId").map(String::as_str),
             )))
         }
-        ("POST", "/workspace/project-keys" | "/deck/project-keys") => {
+        ("POST", "/workspace/project-keys") => {
             let body: Value = or_ret_some!(parse_json_body(req));
             Some(resp_hub(http_deck_project_keys(&body)))
         }
-        ("GET", "/workspace/projects" | "/deck/projects") => {
-            Some(resp_hub(http_deck_projects_list(env.meta)))
-        }
-        ("POST", "/workspace/projects" | "/deck/projects") => {
+        ("GET", "/workspace/projects") => Some(resp_hub(http_deck_projects_list(env.meta))),
+        ("POST", "/workspace/projects") => {
             let body: DeckProjectInput = or_ret_some!(parse_json_body(req));
             Some(resp_hub(http_deck_project_create(env.meta, env.clock, body)))
         }
-        ("PATCH" | "DELETE", s)
-            if s.starts_with("/workspace/projects/") || s.starts_with("/deck/projects/") =>
-        {
-            let key = pct_decode(
-                s.strip_prefix("/workspace/projects/")
-                    .or_else(|| s.strip_prefix("/deck/projects/"))
-                    .unwrap_or(""),
-            );
+        ("PATCH" | "DELETE", s) if s.starts_with("/workspace/projects/") => {
+            let key = pct_decode(s.strip_prefix("/workspace/projects/").unwrap_or(""));
             Some(if req.method == "PATCH" {
                 let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
                     return Some(HttpResponse::err(400, "invalid"));

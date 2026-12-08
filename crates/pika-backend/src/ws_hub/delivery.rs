@@ -117,7 +117,7 @@ pub(super) fn handle_relay_ack<M: Meta>(
         };
         let from_val: Value = serde_json::from_str(r.get_str(0)?).unwrap_or(Value::Null);
         let to_val: Value = serde_json::from_str(r.get_str(1)?).unwrap_or(Value::Null);
-        let sender_conns = if let Some(s_sid) = val_str(&from_val, &["sessionId", "session_id"]) {
+        let sender_conns = if let Some(s_sid) = val_str(&from_val, &["sessionId"]) {
             tx.query_col::<String>(
                 "SELECT conn_id FROM relay_online WHERE session_id = ?1 LIMIT 64",
                 sql_params!(s_sid),

@@ -30,7 +30,8 @@ use common::{RealZstd, RusqliteMeta, assistant_line, session_batch, session_link
 use pika_core::catalog::{self, ObjectIntentRow};
 use pika_core::fold::{extract_line, refresh_hidden_and_dream};
 use pika_core::gc::{
-    DeleteOutcome, GcStats, delete_orphans_tx, delete_project_tx, delete_session_tx, sweep_gc,
+    DeleteOutcome, GcStats, delete_orphans_tx, delete_project_by_key_tx, delete_session_tx,
+    sweep_gc,
 };
 use pika_core::ingest::{
     Batch, CommitOutcome, DocumentBatch, PrepareOutcome, PreparedBatch, StreamBatch,
@@ -1778,10 +1779,10 @@ impl StorageSim {
         let mut oracle = StorageOracle::default();
         // Publish `proj-a` so `ReadScope::Public` is exercised alongside `ReadScope::Owner`.
         let mut pub_set = BTreeSet::new();
-        pub_set.insert("proj-a".to_owned());
+        pub_set.insert("repo:https://github.com/org/proj-a".to_owned());
         meta.tx(|tx| catalog::set_published_projects(tx, &pub_set))
             .unwrap();
-        oracle.published_projects = pub_set;
+        oracle.published_projects = BTreeSet::from(["proj-a".to_owned()]);
 
         Self {
             cfg,
@@ -1862,7 +1863,8 @@ impl StorageSim {
                     let ts = self.next_ts();
                     let payload = self.make_payload(20, 140);
                     let line = make_herder_line("run.started", &run_id, &proj, &payload, ts);
-                    streams.push(mk_sb(key.clone(), "herder-journal", 0, vec![line], Some(json!({"repo": proj}))));
+                    let pk = format!("repo:https://github.com/org/{proj}");
+                    streams.push(mk_sb(key.clone(), "herder-journal", 0, vec![line], Some(json!({"repo": proj, "projectKey": pk}))));
                     desc.push(format!("new({key})"));
                 } else {
                     let name = format!("s{}", self.next_session_num);
@@ -1894,7 +1896,8 @@ impl StorageSim {
                         self.make_payload(180, 300) // staged (> 240B)
                     };
                     let u1 = make_user_line(&format!("u-{}", self.next_line_num), &body, ts1);
-                    streams.push(mk_sb(key.clone(), "session", 0, vec![hdr, u1], Some(json!({"project": proj}))));
+                    let pk = format!("repo:https://github.com/org/{proj}");
+                    streams.push(mk_sb(key.clone(), "session", 0, vec![hdr, u1], Some(json!({"project": proj, "projectKey": pk}))));
                     desc.push(format!("new({key},p={parent:?})"));
                 }
             } else if !dead_keys.is_empty() && self.rng.chance(1, 10) {
@@ -2654,10 +2657,11 @@ impl StorageSim {
                 }
             } else {
                 let proj = (*self.rng.choose(&STORAGE_PROJECTS)).to_owned();
+                let pk = format!("repo:https://github.com/org/{proj}");
                 let now_ms = self.do_clock.now_ms();
                 let out: Option<DeleteOutcome> = self
                     .meta
-                    .tx(|tx| Ok(delete_project_tx(tx, &self.cfg, UID, &proj, now_ms)?))
+                    .tx(|tx| Ok(delete_project_by_key_tx(tx, &self.cfg, UID, &pk, now_ms)?))
                     .unwrap();
                 let (exp_s, exp_h, was_pub) = self.oracle.delete_project(&proj);
                 let expected_some = exp_s > 0 || exp_h > 0 || was_pub;
@@ -3561,10 +3565,10 @@ impl SearchSim {
 
         let mut oracle = SearchOracle::default();
         let mut pub_set = BTreeSet::new();
-        pub_set.insert("proj-pub".to_owned());
+        pub_set.insert("repo:https://github.com/org/proj-pub".to_owned());
         meta.tx(|tx| catalog::set_published_projects(tx, &pub_set))
             .unwrap();
-        oracle.published_projects = pub_set;
+        oracle.published_projects = BTreeSet::from(["proj-pub".to_owned()]);
 
         Self {
             cfg,
@@ -3630,7 +3634,7 @@ impl SearchSim {
                 offset: s.next_off,
                 lines: lines.clone(),
                 path: None,
-                meta: Some(json!({"project": s.project})),
+                meta: Some(json!({"project": s.project, "projectKey": format!("repo:https://github.com/org/{}", s.project)})),
             }],
             documents: vec![],
         };
@@ -4649,9 +4653,10 @@ impl SearchSim {
                 self.trace.record(step, format!("delete_session({sid})"));
             } else {
                 let proj = (*self.rng.choose(&SEARCH_PROJECTS)).to_owned();
+                let pk = format!("repo:https://github.com/org/{proj}");
                 let _ = self
                     .meta
-                    .tx(|tx| Ok(delete_project_tx(tx, &self.cfg, UID, &proj, now_ms)?))
+                    .tx(|tx| Ok(delete_project_by_key_tx(tx, &self.cfg, UID, &pk, now_ms)?))
                     .unwrap();
                 self.oracle.delete_project(&proj);
                 self.cov.sessions_deleted += 1;
@@ -5111,7 +5116,7 @@ fn dst_storage_targeted_races_and_late_puts() {
     let hdr = make_session_header("s0", "proj-a", None, sim.next_ts());
     let b0 = Batch {
         client: None,
-        streams: vec![mk_sb("session:s0".into(), "session", 0, vec![hdr], Some(json!({"project": "proj-a"})))],
+        streams: vec![mk_sb("session:s0".into(), "session", 0, vec![hdr], Some(json!({"project": "proj-a", "projectKey": "repo:https://github.com/org/proj-a"})))],
         documents: vec![DocumentBatch {
             key: "doc:ovf".into(), kind: "md".into(), run_id: None, content: "X".repeat(220), sha256: None,
         }],

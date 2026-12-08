@@ -589,7 +589,9 @@ pub fn seed_session(
         tx,
         &catalog::SessionCatalogRow {
             sid: i64::from(sid), id: id.to_owned(), device: "dev-1".into(), kind: "agent".into(),
-            project: project.map(str::to_owned), project_key: None, cwd: Some("/repo".into()),
+            project: project.map(str::to_owned),
+            project_key: project.map(|p| format!("repo:https://github.com/org/{p}")),
+            cwd: Some("/repo".into()),
             name: None, title: title.map(str::to_owned), first_prompt: None, version: Some(3),
             header_parent: None, started_at: Some(last_at.saturating_sub(1_000)), last_at,
             entry_count, turn_count: 1, models_json: "[]".into(), input: 0, output: 0,

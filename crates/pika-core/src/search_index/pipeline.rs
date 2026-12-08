@@ -426,10 +426,9 @@ pub fn begin_search(
         assert_bind_limit(&params)?;
         for row in r.query(&sql, &params)? {
             let sid = row.get_u32(0)?;
-            let proj = row.get_opt_str(1)?;
             let project_key = row.get_opt_str(2)?;
             if let Some(pub_set) = &published
-                && !catalog::is_session_published(pub_set, project_key, proj)
+                && !catalog::is_session_published(pub_set, project_key)
             {
                 continue;
             }
@@ -2075,11 +2074,7 @@ fn preload_parents(
                 let child_sid = row.get_u32(0)?;
                 let up_sid = row.get_u32(1)?;
                 let visible = match published {
-                    Some(pub_set) => catalog::is_session_published(
-                        pub_set,
-                        row.get_opt_str(3)?,
-                        row.get_opt_str(2)?,
-                    ),
+                    Some(pub_set) => catalog::is_session_published(pub_set, row.get_opt_str(3)?),
                     None => true,
                 };
                 if visible {
@@ -2154,7 +2149,7 @@ fn root_of(
         };
         let up_sid = row.get_u32(0)?;
         if let Some(pub_set) = published
-            && !catalog::is_session_published(pub_set, row.get_opt_str(2)?, row.get_opt_str(1)?)
+            && !catalog::is_session_published(pub_set, row.get_opt_str(2)?)
         {
             break current;
         }
@@ -2288,11 +2283,7 @@ pub fn resolve_groups(
         if let Some(row) = row {
             let ex_sid = row.get_u32(0)?;
             let allowed_ex = match &published {
-                Some(pub_set) => catalog::is_session_published(
-                    pub_set,
-                    row.get_opt_str(2)?,
-                    row.get_opt_str(1)?,
-                ),
+                Some(pub_set) => catalog::is_session_published(pub_set, row.get_opt_str(2)?),
                 None => true,
             };
             if allowed_ex {

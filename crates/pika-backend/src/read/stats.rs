@@ -100,10 +100,9 @@ fn oldest_rollup_day(
             let Some(day) = r.get_opt_i64(0)? else {
                 continue;
             };
-            let proj = r.get_opt_str(1)?;
             let pkey = r.get_opt_str(2)?;
             let hidden = r.get_bool(3)?;
-            let visible = !hidden && catalog::is_session_published(published, pkey, proj);
+            let visible = !hidden && catalog::is_session_published(published, pkey);
             if exclude_unpublished && !visible {
                 continue;
             }
@@ -292,8 +291,7 @@ pub fn handle_statistics<M: Meta>(
             let pkey = r.get_opt_str(3)?;
             let kind = r.get_opt_str(4)?.unwrap_or("agent");
             let hidden = r.get_bool(5)?;
-            let visible =
-                !hidden && catalog::is_session_published(&published, pkey, project.as_deref());
+            let visible = !hidden && catalog::is_session_published(&published, pkey);
             if exclude_unpublished && !visible {
                 continue;
             }
@@ -339,8 +337,7 @@ pub fn handle_statistics<M: Meta>(
             let pkey = r.get_opt_str(6)?;
             let kind = r.get_opt_str(7)?.unwrap_or("agent");
             let hidden = r.get_bool(8)?;
-            let visible =
-                !hidden && catalog::is_session_published(&published, pkey, project.as_deref());
+            let visible = !hidden && catalog::is_session_published(&published, pkey);
             if exclude_unpublished && !visible {
                 continue;
             }
@@ -564,8 +561,7 @@ pub fn handle_usage<M: Meta>(
             let project = r.get_opt_str(4)?.map(str::to_owned);
             let pkey = r.get_opt_str(5)?;
             let hidden = r.get_bool(6)?;
-            let visible =
-                !hidden && catalog::is_session_published(&published, pkey, project.as_deref());
+            let visible = !hidden && catalog::is_session_published(&published, pkey);
             if exclude_unpublished && !visible {
                 continue;
             }

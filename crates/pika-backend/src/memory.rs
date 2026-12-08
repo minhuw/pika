@@ -556,36 +556,7 @@ fn request_scopes(
 ) -> anyhow::Result<Vec<MemoryScope>> {
     let mut out = vec![stored_scope(r, MemoryScope::user())?];
     if let Some(p) = project {
-        let orig_label = p.label.clone();
-        let stored = stored_scope(r, p)?;
-        let primary_key = stored.key.clone();
-        // RFC-008 §4.1.2: preserve read compat for pre-existing `local:<name>@<device>` scopes
-        // when querying via canonical `local:<node_id>:<sha256_16(root)>`.
-        let legacy_device = primary_key
-            .strip_prefix("local:")
-            .and_then(|rest| rest.rsplit_once(':'))
-            .filter(|(_, h)| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(|(dev, _)| dev.to_owned());
-        out.push(stored);
-        if let Some(dev) = legacy_device
-            && !orig_label.is_empty()
-            && !dev.is_empty()
-        {
-            let legacy_key = format!("local:{orig_label}@{dev}");
-            let legacy_resolved = catalog::resolve_project_key_rebind(r, &legacy_key)?;
-            if legacy_resolved != primary_key
-                && let Some(row) = r.query_opt(
-                    "SELECT label FROM memory_scopes WHERE key = ?1",
-                    &[SqlVal::Text(legacy_resolved.clone())],
-                )?
-            {
-                out.push(MemoryScope {
-                    key: legacy_resolved,
-                    kind: "project".to_owned(),
-                    label: row.get_str(0)?.to_owned(),
-                });
-            }
-        }
+        out.push(stored_scope(r, p)?);
     }
     Ok(out)
 }

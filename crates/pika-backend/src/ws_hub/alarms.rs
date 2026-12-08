@@ -1,57 +1,33 @@
 use pika_core::sql_params;
 use pika_core::traits::{Meta, MetaReadExt};
-use serde_json::json;
 
-use super::helpers::{delete_conn_ephemeral_tx, send_json};
+use super::helpers::delete_conn_ephemeral_tx;
 use super::nodes::broadcast_nodes_to_browsers;
 use super::{
-    WS_CLOSE_GOING_AWAY, WS_CLOSE_HELLO_TIMEOUT, WS_CLOSE_UNAUTHORIZED, WS_DEAD_PEER_MS,
-    WS_HEARTBEAT_INTERVAL_MS, WS_HELLO_TIMEOUT_MS, WsKind, WsTransport,
+    WS_CLOSE_HELLO_TIMEOUT, WS_CLOSE_UNAUTHORIZED, WS_HELLO_TIMEOUT_MS, WsKind, WsTransport,
 };
 
-/// Returns `true` iff any active socket uses legacy v1 server-ping or has not finished `hello`.
-/// When `false` (all sockets are `?v=2` using client-initiated ping + `setWebSocketAutoResponse`),
-/// `PikaDO` avoids arming `alarm_ws` so idle sockets cause `0` DO wakes (`RFC-006` §3.2.A).
-pub fn has_v1_or_pending_sockets(transport: &dyn WsTransport) -> bool {
-    transport
-        .list_conns()
-        .into_iter()
-        .any(|(_, att)| !att.hello_done || att.transport_version < 2)
+/// Returns `true` iff any active socket has not yet finished `hello`.
+/// All sockets use v2 client-initiated ping + `setWebSocketAutoResponse`, so once `hello`
+/// completes `PikaDO` avoids arming `alarm_ws` and idle sockets cause `0` DO wakes.
+pub fn has_pending_hello_sockets(transport: &dyn WsTransport) -> bool {
+    transport.list_conns().into_iter().any(|(_, att)| !att.hello_done)
 }
 
-/// Alarm-driven WS liveness sweep:
-/// - 10s hello timeout -> 4408
-/// - 45s dead-peer -> 1001
-/// - 20s heartbeat -> send {"type":"ping","at":...}
+/// Alarm-driven WS sweep:
+/// - Evicts pending-hello sockets after `WS_HELLO_TIMEOUT_MS` (`4408`).
+/// - Closes sockets whose credential was revoked out-of-process (`4401`).
+/// - Returns `Some(now_ms + WS_HELLO_TIMEOUT_MS)` only while pending-hello sockets remain.
 pub fn on_alarm_ws<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,
     now_ms: i64,
-) -> anyhow::Result<Option<i64>> {
-    on_alarm_ws_with_intervals(
-        meta,
-        transport,
-        now_ms,
-        WS_HEARTBEAT_INTERVAL_MS,
-        WS_DEAD_PEER_MS,
-    )
-}
-
-/// Like `on_alarm_ws`, with configurable heartbeat and dead-peer intervals and out-of-process
-/// credential revocation checks (closing sockets with `4401` when a CLI revoke removed their token/node).
-pub fn on_alarm_ws_with_intervals<M: Meta>(
-    meta: &M,
-    transport: &dyn WsTransport,
-    now_ms: i64,
-    heartbeat_ms: i64,
-    dead_after_ms: i64,
 ) -> anyhow::Result<Option<i64>> {
     let conns = transport.list_conns();
     if conns.is_empty() {
         return Ok(None);
     }
     let mut has_pending_hello = false;
-    let mut v1_alive_count = 0usize;
     let mut node_agent_closed = false;
 
     for (cid, att) in conns {
@@ -68,7 +44,6 @@ pub fn on_alarm_ws_with_intervals<M: Meta>(
                 );
             } else {
                 has_pending_hello = true;
-                v1_alive_count += 1;
             }
             continue;
         }
@@ -80,7 +55,7 @@ pub fn on_alarm_ws_with_intervals<M: Meta>(
                     .read(|r| r.exists("SELECT 1 FROM nodes WHERE token_hash = ?1", sql_params!(h)))
                     .unwrap_or(true)
             }),
-            WsKind::NodeBrowser | WsKind::RelayBrowser => {
+            WsKind::NodeBrowser => {
                 if let Some(h) = att.owner_token_hash.as_deref() {
                     !meta
                         .read(|r| {
@@ -114,34 +89,6 @@ pub fn on_alarm_ws_with_intervals<M: Meta>(
                 "revoked",
                 &mut node_agent_closed,
             );
-            continue;
-        }
-
-        // RFC-006 §3.2.A: `?v=2` sockets use client-initiated `{"type":"ping"}` matched by
-        // `setWebSocketAutoResponse` so idle sockets cause 0 DO wakes and do NOT arm `alarm_ws`.
-        if att.transport_version >= 2 {
-            continue;
-        }
-
-        if now_ms - att.last_seen_ms >= dead_after_ms {
-            close_alarm_conn(
-                meta,
-                transport,
-                &cid,
-                att.kind,
-                WS_CLOSE_GOING_AWAY,
-                "heartbeat_timeout",
-                &mut node_agent_closed,
-            );
-            continue;
-        }
-        v1_alive_count += 1;
-        if now_ms - att.last_seen_ms >= heartbeat_ms {
-            send_json(
-                transport,
-                &cid,
-                &json!({ "type": "ping", "at": now_ms, "ts": now_ms }),
-            );
         }
     }
 
@@ -149,13 +96,7 @@ pub fn on_alarm_ws_with_intervals<M: Meta>(
         broadcast_nodes_to_browsers(meta, transport);
     }
 
-    if v1_alive_count == 0 {
-        Ok(None)
-    } else if has_pending_hello {
-        Ok(Some(now_ms + WS_HELLO_TIMEOUT_MS.min(heartbeat_ms)))
-    } else {
-        Ok(Some(now_ms + heartbeat_ms))
-    }
+    Ok(has_pending_hello.then_some(now_ms + WS_HELLO_TIMEOUT_MS))
 }
 
 fn close_alarm_conn<M: Meta>(

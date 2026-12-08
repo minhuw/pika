@@ -713,16 +713,10 @@ impl BinDecode for SessionFoldCheckpoint {
         let run_in_progress = BinDecode::decode(r)?;
         let run_progress = BinDecode::decode(r)?;
         let last_llm_timing = BinDecode::decode(r)?;
-        let (kind, project_key, is_child_link, entry_kind) = if r.remaining() > 0 {
-            (
-                BinDecode::decode(r)?,
-                BinDecode::decode(r)?,
-                BinDecode::decode(r)?,
-                BinDecode::decode(r)?,
-            )
-        } else {
-            ("agent".to_owned(), None, link.is_some(), None)
-        };
+        let kind = BinDecode::decode(r)?;
+        let project_key = BinDecode::decode(r)?;
+        let is_child_link = BinDecode::decode(r)?;
+        let entry_kind = BinDecode::decode(r)?;
         Ok(Self {
             session_id,
             device,
@@ -804,11 +798,7 @@ impl BinDecode for HerderFoldCheckpoint {
         let event_count = BinDecode::decode(r)?;
         let step_count = BinDecode::decode(r)?;
         let open_steps = BinDecode::decode(r)?;
-        let project_key = if r.remaining() > 0 {
-            BinDecode::decode(r)?
-        } else {
-            None
-        };
+        let project_key = BinDecode::decode(r)?;
         Ok(Self {
             run_id,
             device,

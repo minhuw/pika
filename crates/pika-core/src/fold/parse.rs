@@ -24,7 +24,6 @@ pub const SESSION_KIND_CUSTOM_TYPE: &str = "pi-extensions.session-kind";
 pub const TIMING_CUSTOM_TYPE: &str = "pi-extensions.timing";
 pub const COMMAND_CUSTOM_TYPE: &str = "pi-extensions.command";
 pub const SPOKESMAN_CUSTOM_TYPE: &str = "spokesman-rewrite";
-pub const REPORT_TYPE: &str = "superagent-report";
 
 pub const TITLE_CHARS: usize = 120;
 pub const USER_TEXT_CHARS: usize = 65_536;

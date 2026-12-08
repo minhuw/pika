@@ -71,7 +71,6 @@ fn query_tree_node_by_id(
         r.get_i64(SUMMARY_AFTER_IDX + 1)?,
         r.get_str(0)?,
         r.get_opt_str(20)?,
-        r.get_opt_str(2)?,
         scope,
     )? {
         return Ok(None);
@@ -114,7 +113,6 @@ impl TreeWalker<'_> {
                 r.get_i64(SUMMARY_AFTER_IDX + 1)?,
                 r.get_str(0)?,
                 r.get_opt_str(20)?,
-                r.get_opt_str(2)?,
                 self.scope,
             )? {
                 continue;
@@ -229,9 +227,8 @@ pub fn handle_tree<M: Meta>(
             let c_sid = r.get_i64(1)?;
             let c_id = r.get_str(2)?.to_owned();
             let kind = r.get_opt_str(3)?.map(str::to_owned);
-            let c_proj = r.get_opt_str(4)?;
             let c_pkey = r.get_opt_str(5)?;
-            if !is_row_visible_in_scope(tx, &published, c_sid, &c_id, c_pkey, c_proj, scope)? {
+            if !is_row_visible_in_scope(tx, &published, c_sid, &c_id, c_pkey, scope)? {
                 continue;
             }
             children_map.entry(p).or_default().push(json!({
@@ -249,7 +246,7 @@ pub fn handle_tree<M: Meta>(
             let ext_id = r.get_str(1)?.to_owned();
             let proj = r.get_opt_str(2)?;
             let pkey = r.get_opt_str(3)?;
-            if !is_row_visible_in_scope(tx, &published, sid, &ext_id, pkey, proj, scope)? {
+            if !is_row_visible_in_scope(tx, &published, sid, &ext_id, pkey, scope)? {
                 continue;
             }
             roots.push(json!({

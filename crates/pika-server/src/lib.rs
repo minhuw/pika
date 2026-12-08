@@ -8,7 +8,6 @@ pub mod config;
 pub mod http;
 pub mod jobs;
 pub mod meta;
-pub mod migrate;
 pub mod model_catalog;
 pub mod objects;
 pub mod pricing;

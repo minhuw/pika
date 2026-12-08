@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 
 use pika_core::catalog::{
-    delete_node_channels_for_conn, delete_relay_online, get_blob_setting, get_ws_rate_limit,
-    upsert_ws_rate_limit,
+    delete_node_channels_for_conn, delete_relay_online, get_ws_rate_limit, upsert_ws_rate_limit,
 };
 use pika_core::sql_params;
 use pika_core::traits::{IdGen, Meta, MetaRead, MetaReadExt, MetaTx};
@@ -112,10 +111,7 @@ pub(super) fn send_sent_rejected(
 
 pub(super) fn broadcast_relay_conns(transport: &dyn WsTransport, exclude_conn: &str, frame: &str) {
     for (cid, other) in transport.list_conns() {
-        if cid != exclude_conn
-            && matches!(other.kind, WsKind::RelayNode | WsKind::RelayBrowser)
-            && other.hello_done
-        {
+        if cid != exclude_conn && other.kind == WsKind::RelayNode && other.hello_done {
             transport.send_text(&cid, frame);
         }
     }
@@ -243,22 +239,10 @@ pub(super) fn delete_conn_ephemeral_tx(
 
 pub(super) fn load_device_names(tx: &dyn MetaRead) -> anyhow::Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
-    if let Some(blob) = get_blob_setting(tx, "legacy_device_names")?
-        && let Ok(legacy_map) = serde_json::from_slice::<BTreeMap<String, String>>(&blob)
-    {
-        map.extend(legacy_map);
-    }
-    let rows = tx.query(
-        "SELECT id, name, legacy_device_ids_json FROM nodes LIMIT 500",
-        &[],
-    )?;
+    let rows = tx.query("SELECT id, name FROM nodes LIMIT 500", &[])?;
     for r in rows {
         let id = r.get_str(0)?.to_owned();
         let name = r.get_str(1)?.to_owned();
-        let legacy: Vec<String> = serde_json::from_str(r.get_str(2)?).unwrap_or_default();
-        for lid in legacy {
-            map.insert(lid, name.clone());
-        }
         map.insert(id, name);
     }
     Ok(map)

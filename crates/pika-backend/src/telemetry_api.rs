@@ -259,15 +259,15 @@ pub struct TailWorkerEntrypoint {
     pub entry: String,
     #[serde(default)]
     pub invocations: u64,
-    #[serde(default, alias = "cpuTimeMs")]
+    #[serde(default)]
     pub cpu_time_ms: f64,
-    #[serde(default, alias = "wallTimeMs")]
+    #[serde(default)]
     pub wall_time_ms: f64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct TailWorkerAnomaly {
-    #[serde(default, alias = "atMs")]
+    #[serde(default)]
     pub at_ms: Option<i64>,
     #[serde(default)]
     pub kind: Option<String>,
@@ -275,66 +275,35 @@ pub struct TailWorkerAnomaly {
     pub entry: Option<String>,
     #[serde(default)]
     pub uid: Option<String>,
-    #[serde(default, alias = "reqId")]
+    #[serde(default)]
     pub req_id: Option<String>,
-    #[serde(default, alias = "cfRay")]
+    #[serde(default)]
     pub cf_ray: Option<String>,
     #[serde(default)]
     pub outcome: Option<String>,
-    #[serde(default, alias = "cpuMs")]
+    #[serde(default)]
     pub cpu_ms: Option<f64>,
-    #[serde(default, alias = "wallMs")]
+    #[serde(default)]
     pub wall_ms: Option<f64>,
-    #[serde(default, alias = "exceptionName")]
+    #[serde(default)]
     pub exception_name: Option<String>,
 }
 
+/// Exact `workers/pika-tail` `TailIngestBatch` wire format (`RFC-006` §3.3).
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TailIngestItem {
-    #[serde(default, alias = "cpu_time_ms", alias = "cpuTime")]
-    pub cpu_time_ms: u64,
-    #[serde(default, alias = "wall_time_ms", alias = "wallTime")]
-    pub wall_time_ms: u64,
+pub struct TailWorkerBatch {
     #[serde(default)]
-    pub outcome: Option<String>,
+    pub version: Option<u32>,
     #[serde(default)]
-    pub entry: Option<String>,
-    #[serde(default, alias = "req_id")]
-    pub req_id: Option<String>,
-    #[serde(default, alias = "cf_ray")]
-    pub cf_ray: Option<String>,
-    #[serde(default, alias = "is_queue")]
-    pub is_queue: bool,
+    pub at_ms: Option<i64>,
     #[serde(default)]
-    pub status: Option<u16>,
+    pub tail_invocations: u64,
     #[serde(default)]
-    pub code: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(untagged)]
-pub enum TailIngestPayload {
-    /// Exact `workers/pika-tail` `TailIngestBatch` wire format (`RFC-006` §3.3).
-    /// Must appear before `Single` (whose fields all have `#[serde(default)]`).
-    TailWorkerBatch {
-        #[serde(default)]
-        version: Option<u32>,
-        #[serde(default, alias = "atMs")]
-        at_ms: Option<i64>,
-        #[serde(default, alias = "tailInvocations")]
-        tail_invocations: u64,
-        #[serde(default, alias = "eventsProcessed")]
-        events_processed: u64,
-        entrypoints: Vec<TailWorkerEntrypoint>,
-        #[serde(default)]
-        anomalies: Vec<TailWorkerAnomaly>,
-    },
-    Batch {
-        #[serde(alias = "summaries")]
-        events: Vec<TailIngestItem>,
-    },
-    Single(TailIngestItem),
+    pub events_processed: u64,
+    #[serde(default)]
+    pub entrypoints: Vec<TailWorkerEntrypoint>,
+    #[serde(default)]
+    pub anomalies: Vec<TailWorkerAnomaly>,
 }
 
 fn classify_tail_anomaly(kind_or_outcome: &str) -> Option<AnomalyKind> {
@@ -361,123 +330,63 @@ pub fn handle_tail_ingest<M: Meta>(
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
     telemetry: &TelemetryState,
-    payload: TailIngestPayload,
+    payload: TailWorkerBatch,
 ) -> CoreResult<Value> {
     let now_ms = clock.now_ms();
     let mut worker_cpu_add = 0u64;
     let mut queue_cpu_add = 0u64;
     let mut anomalies_recorded = 0usize;
-    let ingested_count: usize;
 
-    match payload {
-        TailIngestPayload::TailWorkerBatch {
-            entrypoints,
-            anomalies,
-            events_processed,
-            ..
-        } => {
-            ingested_count = (events_processed as usize).max(entrypoints.len() + anomalies.len());
-            for ep in &entrypoints {
-                let cpu_ms = if ep.cpu_time_ms.is_finite() && ep.cpu_time_ms > 0.0 {
-                    ep.cpu_time_ms.round() as u64
-                } else {
-                    0
-                };
-                let entry_lower = ep.entry.to_ascii_lowercase();
-                if entry_lower.contains("queue") || entry_lower.contains("pika-jobs") {
-                    queue_cpu_add = queue_cpu_add.saturating_add(cpu_ms);
-                } else {
-                    worker_cpu_add = worker_cpu_add.saturating_add(cpu_ms);
-                }
-            }
-            for an in &anomalies {
-                let kind = an
-                    .kind
-                    .as_deref()
-                    .and_then(classify_tail_anomaly)
-                    .or_else(|| an.outcome.as_deref().and_then(classify_tail_anomaly));
-                let Some(kind) = kind else {
-                    continue;
-                };
-                let raw_entry = an.entry.as_deref().unwrap_or("pika-edge");
-                let entry = validate_anomaly_entry(raw_entry).unwrap_or("pika-edge");
-                let ts = an.at_ms.unwrap_or(now_ms);
-                let cpu_ms = an
-                    .cpu_ms
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .map(|v| v.round() as u64);
-                let wall_ms = an
-                    .wall_ms
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .map(|v| v.round() as u64);
-                let detail = AnomalyDetail {
-                    req_id: an.req_id.clone(),
-                    cf_ray: an.cf_ray.clone(),
-                    wall_ms,
-                    cpu_ms,
-                    code: an.exception_name.clone().or_else(|| an.outcome.clone()),
-                    ..Default::default()
-                };
-                if telemetry.record_anomaly(meta, ts, kind, entry, detail)? {
-                    anomalies_recorded += 1;
-                }
-            }
+    let TailWorkerBatch {
+        entrypoints,
+        anomalies,
+        events_processed,
+        ..
+    } = payload;
+    let ingested_count = (events_processed as usize).max(entrypoints.len() + anomalies.len());
+    for ep in &entrypoints {
+        let cpu_ms = if ep.cpu_time_ms.is_finite() && ep.cpu_time_ms > 0.0 {
+            ep.cpu_time_ms.round() as u64
+        } else {
+            0
+        };
+        let entry_lower = ep.entry.to_ascii_lowercase();
+        if entry_lower.contains("queue") || entry_lower.contains("pika-jobs") {
+            queue_cpu_add = queue_cpu_add.saturating_add(cpu_ms);
+        } else {
+            worker_cpu_add = worker_cpu_add.saturating_add(cpu_ms);
         }
-        TailIngestPayload::Batch { events } => {
-            ingested_count = events.len();
-            for item in &events {
-                if item.is_queue {
-                    queue_cpu_add = queue_cpu_add.saturating_add(item.cpu_time_ms);
-                } else {
-                    worker_cpu_add = worker_cpu_add.saturating_add(item.cpu_time_ms);
-                }
-                if let Some(kind) = item.outcome.as_deref().and_then(classify_tail_anomaly) {
-                    let entry = item
-                        .entry
-                        .as_deref()
-                        .and_then(|e| validate_anomaly_entry(e).ok())
-                        .unwrap_or(if item.is_queue { "pika-jobs" } else { "pika-edge" });
-                    let detail = AnomalyDetail {
-                        req_id: item.req_id.clone(),
-                        cf_ray: item.cf_ray.clone(),
-                        status: item.status,
-                        wall_ms: (item.wall_time_ms > 0).then_some(item.wall_time_ms),
-                        cpu_ms: (item.cpu_time_ms > 0).then_some(item.cpu_time_ms),
-                        code: item.code.clone().or_else(|| item.outcome.clone()),
-                        ..Default::default()
-                    };
-                    if telemetry.record_anomaly(meta, now_ms, kind, entry, detail)? {
-                        anomalies_recorded += 1;
-                    }
-                }
-            }
-        }
-        TailIngestPayload::Single(item) => {
-            ingested_count = 1;
-            if item.is_queue {
-                queue_cpu_add = queue_cpu_add.saturating_add(item.cpu_time_ms);
-            } else {
-                worker_cpu_add = worker_cpu_add.saturating_add(item.cpu_time_ms);
-            }
-            if let Some(kind) = item.outcome.as_deref().and_then(classify_tail_anomaly) {
-                let entry = item
-                    .entry
-                    .as_deref()
-                    .and_then(|e| validate_anomaly_entry(e).ok())
-                    .unwrap_or(if item.is_queue { "pika-jobs" } else { "pika-edge" });
-                let detail = AnomalyDetail {
-                    req_id: item.req_id.clone(),
-                    cf_ray: item.cf_ray.clone(),
-                    status: item.status,
-                    wall_ms: (item.wall_time_ms > 0).then_some(item.wall_time_ms),
-                    cpu_ms: (item.cpu_time_ms > 0).then_some(item.cpu_time_ms),
-                    code: item.code.clone().or_else(|| item.outcome.clone()),
-                    ..Default::default()
-                };
-                if telemetry.record_anomaly(meta, now_ms, kind, entry, detail)? {
-                    anomalies_recorded += 1;
-                }
-            }
+    }
+    for an in &anomalies {
+        let kind = an
+            .kind
+            .as_deref()
+            .and_then(classify_tail_anomaly)
+            .or_else(|| an.outcome.as_deref().and_then(classify_tail_anomaly));
+        let Some(kind) = kind else {
+            continue;
+        };
+        let raw_entry = an.entry.as_deref().unwrap_or("pika-edge");
+        let entry = validate_anomaly_entry(raw_entry).unwrap_or("pika-edge");
+        let ts = an.at_ms.unwrap_or(now_ms);
+        let cpu_ms = an
+            .cpu_ms
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.round() as u64);
+        let wall_ms = an
+            .wall_ms
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.round() as u64);
+        let detail = AnomalyDetail {
+            req_id: an.req_id.clone(),
+            cf_ray: an.cf_ray.clone(),
+            wall_ms,
+            cpu_ms,
+            code: an.exception_name.clone().or_else(|| an.outcome.clone()),
+            ..Default::default()
+        };
+        if telemetry.record_anomaly(meta, ts, kind, entry, detail)? {
+            anomalies_recorded += 1;
         }
     }
 

@@ -19,12 +19,13 @@ use crate::read::{
 use super::DispatchEnv;
 use super::http::{
     DispatchEffects, HttpRequest, HttpResponse, ParseResult, client_ip, is_single_segment,
-    map_read_err, ok_json, or_ret_some, parse_json_body, parse_opt_any, pct_decode, qp_any,
-    resp_read, strip_api_prefix,
+    map_read_err, ok_json, or_ret_some, parse_json_body, parse_opt_any, pct_decode, resp_read,
+    strip_api_prefix,
 };
 
 fn parse_exclude_unpublished(q: &BTreeMap<String, String>) -> ParseResult<bool> {
-    Ok(qp_any(q, &["excludeUnpublished", "exclude_unpublished"])
+    Ok(q.get("excludeUnpublished")
+        .map(String::as_str)
         .filter(|v| !v.is_empty())
         .map(|v| parse_bool_param("excludeUnpublished", v))
         .transpose()
@@ -40,11 +41,13 @@ fn parse_session_list_query(req: &HttpRequest) -> ParseResult<SessionListQuery> 
         .transpose()
         .map_err(|e| Box::new(map_read_err(e)))?
         .unwrap_or(false);
-    let from = qp_any(&q, &["from", "since"])
+    let from = q
+        .get("from")
         .map(|s| parse_time_str("from", s))
         .transpose()
         .map_err(|e| Box::new(map_read_err(e)))?;
-    let to = qp_any(&q, &["to", "until"])
+    let to = q
+        .get("to")
         .map(|s| parse_time_str("to", s))
         .transpose()
         .map_err(|e| Box::new(map_read_err(e)))?;
@@ -52,7 +55,7 @@ fn parse_session_list_query(req: &HttpRequest) -> ParseResult<SessionListQuery> 
         root,
         kind: q.get("kind").cloned(),
         project: q.get("project").cloned(),
-        project_key: qp_any(&q, &["projectKey", "project_key"]).map(str::to_owned),
+        project_key: q.get("projectKey").cloned(),
         repository: q.get("repository").cloned(),
         model: q.get("model").cloned(),
         device: q.get("device").cloned(),
@@ -69,14 +72,14 @@ fn parse_entries_query(
     default_omit_memory: bool,
 ) -> ParseResult<EntriesQuery> {
     let q = req.query_params();
-    let omit_memory = match qp_any(&q, &["omit_memory", "omitMemory"]) {
+    let omit_memory = match q.get("omit_memory").map(String::as_str) {
         None => default_omit_memory,
         Some(v) => parse_bool_param("omit_memory", v).map_err(|e| Box::new(map_read_err(e)))?,
     };
     Ok(EntriesQuery {
         from: parse_opt_any(&q, &["from"])?,
         to: parse_opt_any(&q, &["to"])?,
-        after: parse_opt_any(&q, &["after", "offset"])?,
+        after: parse_opt_any(&q, &["after"])?,
         limit: parse_opt_any(&q, &["limit"])?.unwrap_or(200),
         omit_memory,
     })
@@ -242,7 +245,8 @@ where
         }
         Some("updates") if scope != ReadScope::Agent => {
             let qp = req.query_params();
-            let since_seq = qp_any(&qp, &["since", "since_seq", "after"])
+            let since_seq = qp
+                .get("since")
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(-1);
             Some(resp_read(
@@ -402,7 +406,7 @@ where
                 exclude: qp.get("exclude").cloned(),
                 device: qp.get("device").cloned(),
                 project: qp.get("project").cloned(),
-                project_key: qp_any(&qp, &["projectKey", "project_key"]).map(str::to_owned),
+                project_key: qp.get("projectKey").cloned(),
                 limit: or_ret_some!(parse_opt_any(&qp, &["limit"])),
                 cursor: qp.get("cursor").cloned(),
             };

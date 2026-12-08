@@ -20,8 +20,7 @@ use crate::ws_hub::{WS_CLOSE_UNAUTHORIZED, WsTransport, close_conns_by_tag};
 use super::DispatchEnv;
 use super::http::{
     HttpRequest, HttpResponse, check_csrf, clear_cookie_hdr, client_ip, is_https, map_auth_err,
-    ok_json, or_ret, or_ret_some, parse_json_body, parse_json_or_default, pct_decode, qp_any,
-    redirect_302,
+    ok_json, or_ret, or_ret_some, parse_json_body, parse_json_or_default, pct_decode, redirect_302,
 };
 
 pub(super) fn handle_pkce_token_exchange_route<M, O, Z, T>(
@@ -343,7 +342,7 @@ where
         let params = or_ret!(
             parse_authorize_params(&param_map).map_err(|e| map_auth_err(e).with_no_store())
         );
-        let csrf_submitted = qp_any(&param_map, &["csrf_token", "_csrf", "csrf"]);
+        let csrf_submitted = param_map.get("csrf_token").map(String::as_str);
         if let Err(e) = verify_authorize_csrf_token(
             env.meta,
             env.clock,
@@ -478,14 +477,9 @@ where
         struct MintBody {
             #[serde(default)]
             name: Option<String>,
-            #[serde(default)]
-            label: Option<String>,
         }
         let body: MintBody = or_ret_some!(parse_json_or_default(req));
-        let label = body
-            .name
-            .or(body.label)
-            .unwrap_or_else(|| "Owner Token".to_owned());
+        let label = body.name.unwrap_or_else(|| "Owner Token".to_owned());
         return Some(mint_owner_token(env.meta, env.clock, env.id_gen, &label).map_or_else(
             map_auth_err,
             |issued| HttpResponse::json(201, &issued).with_no_store(),

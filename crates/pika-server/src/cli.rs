@@ -8,23 +8,20 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use pika_backend::auth::{
-    self, MIN_PASSWORD_CHARS, adopt_device, clear_stored_password, patch_node,
-    set_stored_password, validate_node_name,
+    self, MIN_PASSWORD_CHARS, clear_stored_password, patch_node, set_stored_password,
+    validate_node_name,
 };
 use pika_backend::platform::IsolateCaps;
 use pika_backend::read::handle_session_export;
 use pika_backend::ws_hub::{http_node_create, http_node_delete, http_node_rename};
 use pika_core::catalog::get_published_projects;
 use pika_core::gc::{
-    DeleteOutcome, delete_project_by_name_or_key_tx, delete_session_tx,
-    plan_project_by_name_or_key, plan_session,
+    DeleteOutcome, delete_project_by_key_tx, delete_session_tx, plan_project_by_key, plan_session,
 };
 use pika_core::mem_cap::IsolateRole;
 use pika_core::read_pin::ReadScope;
 use pika_core::traits::{Clock, Meta};
-use pika_core::util::{
-    base64_decode, format_iso_ms, sha256_hex, valid_project, valid_project_key,
-};
+use pika_core::util::{base64_decode, format_iso_ms, sha256_hex, valid_project_key};
 use pika_core::{DEFAULT_UID, EngineConfig, validate_uid};
 
 use crate::NoPassword;
@@ -90,11 +87,6 @@ enum Command {
         #[command(subcommand)]
         action: NodeAction,
     },
-    /// Migrate a legacy v26 SQLite database read-only into the v2 store.
-    MigrateV2 {
-        /// Path to the source v26 SQLite database (opened strictly read-only).
-        source: PathBuf,
-    },
     /// Manage the stored login password.
     Password {
         #[command(subcommand)]
@@ -136,7 +128,6 @@ enum NodeAction {
     Revoke { node: String },
     Rename { node: String, name: String },
     ReadAccess { node: String, access: Switch },
-    AdoptDevice { node: String, legacy_device_id: String },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -348,19 +339,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 .build()?
                 .block_on(crate::http::serve(config))?;
         }
-        Command::MigrateV2 { source } => {
-            let (uid, store) = open_user_meta(&cli.data_dir, cli_user.as_deref())?;
-            let stats = crate::migrate::migrate_v2_db(&source, &store)?;
-            eprintln!(
-                "migrated into user {uid}: {} sessions, {} streams, {} memory scopes, {} memory notes, {} nodes, {} legacy devices",
-                stats.sessions,
-                stats.streams,
-                stats.memory_scopes,
-                stats.memory_notes,
-                stats.nodes,
-                stats.legacy_devices
-            );
-        }
         Command::Node { action } => {
             let (_, store) = open_user_meta(&cli.data_dir, cli_user.as_deref())?;
             match action {
@@ -422,17 +400,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         ),
                         None => bail!("no node {node:?}"),
                     }
-                }
-                NodeAction::AdoptDevice { node, legacy_device_id } => {
-                    let id = resolve_node_id(&store, &node, "adopt-device")?;
-                    let res = adopt_device(&store, &id, &legacy_device_id).map_err(auth_err)?;
-                    eprintln!(
-                        "adopted {} onto {} (rebound {} sessions, {} memory scopes)",
-                        res.legacy_device_id,
-                        res.node_id,
-                        res.rebound_sessions,
-                        res.rebound_scopes
-                    );
                 }
             }
         }
@@ -536,32 +503,14 @@ fn delete_target(store: &RusqliteMeta, uid: &str, what: DeleteAction) -> Result<
             )
         }
         DeleteAction::Project { name, yes } => {
-            if !(valid_project(&name) || valid_project_key(&name)) {
-                bail!("{name:?} is not a valid project name or project key");
+            if !valid_project_key(&name) {
+                bail!("{name:?} is not a valid canonical project key");
             }
-            let preview = store.read(|r| {
-                match plan_project_by_name_or_key(r, &name)? {
-                    Err(candidates) => Ok(Err(candidates)),
-                    Ok((resolved_key, plan)) => {
-                        let published = get_published_projects(r)?;
-                        let selected = published.contains(&name)
-                            || resolved_key.as_ref().is_some_and(|k| published.contains(k));
-                        Ok(Ok((plan, selected)))
-                    }
-                }
+            let (plan, selected) = store.read(|r| {
+                let plan = plan_project_by_key(r, &name)?;
+                let published = get_published_projects(r)?;
+                Ok((plan, published.contains(&name)))
             })?;
-            let (plan, selected) = match preview {
-                Ok(v) => v,
-                Err(candidates) => {
-                    eprintln!(
-                        "pika: ambiguous project {name:?} matches multiple project keys; re-run with an explicit project key:"
-                    );
-                    for c in candidates {
-                        eprintln!("  {c}");
-                    }
-                    return Ok(ExitCode::FAILURE);
-                }
-            };
             if plan.is_empty() && !selected {
                 eprintln!("pika: no project {name:?}");
                 return Ok(ExitCode::FAILURE);
@@ -590,13 +539,7 @@ fn delete_target(store: &RusqliteMeta, uid: &str, what: DeleteAction) -> Result<
                 yes,
                 desc,
                 Box::new(move || {
-                    store.tx(|tx| match delete_project_by_name_or_key_tx(tx, &cfg, uid, &name, now)? {
-                        Ok(out) => Ok(out),
-                        Err(candidates) => bail!(
-                            "ambiguous project {name:?}: {}",
-                            candidates.join(", ")
-                        ),
-                    })
+                    store.tx(|tx| Ok(delete_project_by_key_tx(tx, &cfg, uid, &name, now)?))
                 }),
             )
         }

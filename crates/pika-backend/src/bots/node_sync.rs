@@ -30,13 +30,13 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeBotMemoryRequest {
-    #[serde(default, alias = "memory_md")]
+    #[serde(default)]
     pub memory_md: Option<String>,
-    #[serde(default, alias = "soul_md")]
+    #[serde(default)]
     pub soul_md: Option<String>,
-    #[serde(default = "default_true", alias = "save_undo")]
+    #[serde(default = "default_true")]
     pub save_undo: bool,
-    #[serde(default, alias = "clear_undo")]
+    #[serde(default)]
     pub clear_undo: bool,
 }
 
@@ -45,27 +45,26 @@ pub struct NodeBotMemoryRequest {
 pub struct NodeCreateRunRequest {
     #[serde(default)]
     pub id: Option<String>,
-    #[serde(default, alias = "automation_id")]
+    #[serde(default)]
     pub automation_id: Option<String>,
-    #[serde(alias = "trigger_kind")]
     pub trigger_kind: String,
-    #[serde(default, alias = "trigger_ref")]
+    #[serde(default)]
     pub trigger_ref: Option<String>,
-    #[serde(default, alias = "permission_mode")]
+    #[serde(default)]
     pub permission_mode: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
-    #[serde(default, alias = "session_id")]
+    #[serde(default)]
     pub session_id: Option<String>,
-    #[serde(default, alias = "worker_branch")]
+    #[serde(default)]
     pub worker_branch: Option<String>,
     #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
-    #[serde(default, alias = "started_at")]
+    #[serde(default)]
     pub started_at: Option<String>,
-    #[serde(default, alias = "finished_at")]
+    #[serde(default)]
     pub finished_at: Option<String>,
 }
 
@@ -74,15 +73,15 @@ pub struct NodeCreateRunRequest {
 pub struct NodePatchRunRequest {
     #[serde(default)]
     pub status: Option<String>,
-    #[serde(default, alias = "session_id")]
+    #[serde(default)]
     pub session_id: PatchField<String>,
-    #[serde(default, alias = "worker_branch")]
+    #[serde(default)]
     pub worker_branch: PatchField<String>,
     #[serde(default)]
     pub summary: PatchField<String>,
     #[serde(default)]
     pub error: PatchField<String>,
-    #[serde(default, alias = "finished_at")]
+    #[serde(default)]
     pub finished_at: PatchField<String>,
 }
 
@@ -91,7 +90,7 @@ pub struct NodePatchRunRequest {
 pub struct NodeCreateNeedRequest {
     #[serde(default)]
     pub id: Option<String>,
-    #[serde(default, alias = "run_id")]
+    #[serde(default)]
     pub run_id: Option<String>,
     pub kind: String,
     pub title: String,

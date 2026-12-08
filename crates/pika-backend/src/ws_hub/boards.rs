@@ -175,7 +175,7 @@ pub fn http_relay_put_board<M: Meta>(
             )));
         }
         let title = parse_str(card, "title", &at)?;
-        let agent_id = parse_opt(card, "agentId", &at)?;
+        let worker_id = parse_opt(card, "workerId", &at)?;
         let agent = parse_opt(card, "agent", &at)?;
         let note = parse_opt(card, "note", &at)?;
         let created_by = parse_id(card, "createdBy", &at)?;
@@ -186,8 +186,8 @@ pub fn http_relay_put_board<M: Meta>(
         norm.insert("id".into(), json!(card_id));
         norm.insert("title".into(), json!(title));
         norm.insert("status".into(), json!(status));
-        if let Some(v) = agent_id {
-            norm.insert("agentId".into(), json!(v));
+        if let Some(v) = worker_id {
+            norm.insert("workerId".into(), json!(v));
         }
         if let Some(v) = agent {
             norm.insert("agent".into(), json!(v));

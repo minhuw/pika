@@ -45,7 +45,7 @@ fn build_nodes_list_json<M: Meta>(
     }
     let mut items = meta.read(|tx| {
         let rows = tx.query(
-            "SELECT id, name, last_host, public_key, last_seen_at, read_access, legacy_device_ids_json FROM nodes LIMIT 500",
+            "SELECT id, name, last_host, public_key, last_seen_at, read_access FROM nodes LIMIT 500",
             &[],
         )?;
         let mut out = Vec::with_capacity(rows.len());
@@ -56,8 +56,6 @@ fn build_nodes_list_json<M: Meta>(
             let public_key = r.get_opt_str(3)?.map(str::to_owned);
             let last_seen_at = r.get_opt_i64(4)?;
             let read_access = r.get_bool(5)?;
-            let legacy_device_ids: Vec<String> =
-                serde_json::from_str(r.get_str(6)?).unwrap_or_default();
             let connected_at = online_by_node.get(&id).copied();
             let online = connected_at.is_some();
             let mut obj = json!({
@@ -65,7 +63,6 @@ fn build_nodes_list_json<M: Meta>(
                 "name": name,
                 "online": online,
                 "readAccess": read_access,
-                "legacyDeviceIds": legacy_device_ids,
             });
             set_opt(&mut obj, "host", host);
             set_opt(&mut obj, "publicKey", public_key);
@@ -86,18 +83,10 @@ pub fn build_node_browser_initial_frames<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,
 ) -> Vec<String> {
-    build_node_browser_initial_frames_with_version(meta, transport, 1)
-}
-
-pub fn build_node_browser_initial_frames_with_version<M: Meta>(
-    meta: &M,
-    transport: &dyn WsTransport,
-    transport_version: u8,
-) -> Vec<String> {
     let welcome = json!({
         "type": "welcome",
         "serverVersion": env!("CARGO_PKG_VERSION"),
-        "transportVersion": transport_version,
+        "transportVersion": 2,
         "limits": {
             "heartbeatSeconds": 20,
             "maxFrameBytes": NODE_MAX_FRAME_BYTES,
@@ -427,14 +416,14 @@ pub(super) fn handle_node_ws_frame<M: Meta>(
             meta.tx(|tx| delete_node_channel(tx, channel_id))?;
             transport.send_text(&target, &val.to_string());
         }
-        "pending_deletes_ack" | "pending_delete_ack" => {
+        "pending_deletes_ack" => {
             if att.kind != WsKind::NodeAgent {
                 return Ok(());
             }
             let Some(ref node_id) = att.node_id else {
                 return Ok(());
             };
-            let sids = val_str_list(val, "sessionIds", &["sessionId"]);
+            let sids = val_str_list(val, "sessionIds", &[]);
             if !sids.is_empty() {
                 meta.tx(|tx| {
                     for sid in &sids {

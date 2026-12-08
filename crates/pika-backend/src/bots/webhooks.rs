@@ -41,9 +41,9 @@ pub struct CreateWebhookRequest {
     pub name: String,
     #[serde(default)]
     pub provider: Option<String>,
-    #[serde(default, alias = "automation_id")]
+    #[serde(default)]
     pub automation_id: Option<String>,
-    #[serde(default, alias = "event_filter")]
+    #[serde(default)]
     pub event_filter: Option<Value>,
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -56,9 +56,9 @@ pub struct PatchWebhookRequest {
     pub name: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
-    #[serde(default, alias = "automation_id")]
+    #[serde(default)]
     pub automation_id: PatchField<String>,
-    #[serde(default, alias = "event_filter")]
+    #[serde(default)]
     pub event_filter: Option<Value>,
     #[serde(default)]
     pub enabled: Option<bool>,

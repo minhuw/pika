@@ -12,9 +12,7 @@ use common::{
 };
 use pika_core::catalog::{self, NON_DERIVED_TABLES, REINDEX_CLEAR_TABLES};
 use pika_core::gc::{
-    ARCHIVED_PROJECT_ROOM_TTL_MS, ProjectNameResolution, delete_project_by_key_tx,
-    delete_project_by_name_or_key_tx, plan_project_by_key, plan_project_by_name_or_key,
-    resolve_project_name, sweep_gc,
+    ARCHIVED_PROJECT_ROOM_TTL_MS, delete_project_by_key_tx, plan_project_by_key, sweep_gc,
 };
 use pika_core::memory_search::load_memory_search_inputs_with_key;
 use pika_core::traits::{Clock, Meta, SqlVal};
@@ -51,7 +49,7 @@ fn non_derived_manifest_covers_rfc008_tables_and_is_disjoint_from_reindex_clear(
         "node_agents",
         "agent_sessions",
         "project_key_rebinds",
-        "published_project_conflicts",
+        "workspace_projects",
         "bots",
         "bot_automations",
         "bot_webhooks",
@@ -149,25 +147,9 @@ async fn same_node_local_dirs_get_distinct_project_keys_and_isolated_delete() {
                 assert_eq!(row.get_opt_str(1)?, Some("api"));
                 assert_eq!(row.get_opt_str(2)?, Some(key.as_str()));
             }
-            match resolve_project_name(tx, "api")? {
-                ProjectNameResolution::Ambiguous(cands) => {
-                    assert_eq!(cands.len(), 2);
-                    assert!(cands.contains(&expected_key_a));
-                    assert!(cands.contains(&expected_key_b));
-                }
-                other => panic!("expected Ambiguous, got {other:?}"),
-            }
-            assert!(plan_project_by_name_or_key(tx, "api")?.is_err());
             Ok(())
         })
         .unwrap();
-
-    assert!(
-        h.meta
-            .tx(|tx| Ok(delete_project_by_name_or_key_tx(tx, &h.cfg, "u1", "api", h.clock.now_ms())?))
-            .unwrap()
-            .is_err()
-    );
 
     let outcome = h
         .meta
@@ -376,7 +358,7 @@ async fn conversation_skips_cwd_basename_fallback_and_persists_through_pdx() {
 }
 
 #[tokio::test]
-async fn legacy_published_projects_migration_auto_migrates_unique_and_fails_closed_on_ambiguous() {
+async fn published_projects_match_canonical_project_key_only() {
     let h = rfc_harness();
     let prices = empty_prices();
 
@@ -393,58 +375,41 @@ async fn legacy_published_projects_migration_auto_migrates_unique_and_fails_clos
                 vec![hdr_line("s-api-b", "/work/b/api", None, TS0), user_msg("m2", "b")],
                 Some(json!({ "repository": "https://github.com/org-b/api.git" })),
             ),
-            sbatch(
-                "s-solo",
-                vec![hdr_line("s-solo", "/work/solo", None, TS0), user_msg("m3", "solo")],
-                Some(json!({ "repository": "https://github.com/org-a/solo.git" })),
-            ),
         ],
     )
     .await;
 
     h.meta
         .tx(|tx| {
-            let legacy: BTreeSet<String> = ["api".to_owned(), "solo".to_owned()].into_iter().collect();
-            catalog::set_published_projects(tx, &legacy)
+            let published: BTreeSet<String> = [
+                "repo:https://github.com/org-a/api".to_owned(),
+                "api".to_owned(),
+            ]
+            .into_iter()
+            .collect();
+            catalog::set_published_projects(tx, &published)
         })
-        .unwrap();
-    h.meta
-        .tx(|tx| catalog::init_schema_at(tx, Some(h.clock.now_ms())))
         .unwrap();
 
     h.meta
         .read(|tx| {
             let published = catalog::get_published_projects(tx)?;
-            assert!(published.contains("repo:https://github.com/org-a/solo"));
-            for absent in [
-                "solo",
-                "api",
-                "repo:https://github.com/org-a/api",
-                "repo:https://github.com/org-b/api",
-            ] {
-                assert!(!published.contains(absent));
-            }
-            assert!(catalog::is_session_published(&published, Some("repo:https://github.com/org-a/solo"), Some("solo")));
-            assert!(!catalog::is_session_published(&published, Some("repo:https://github.com/org-a/api"), Some("api")));
-            assert!(!catalog::is_session_published(&published, Some("repo:https://github.com/org-b/api"), Some("api")));
-
-            let conflicts = catalog::list_published_project_conflicts(tx)?;
-            assert_eq!(conflicts.len(), 1);
-            assert_eq!(conflicts[0].legacy_name, "api");
-            assert_eq!(
-                conflicts[0].candidates,
-                vec![
-                    "repo:https://github.com/org-a/api".to_owned(),
-                    "repo:https://github.com/org-b/api".to_owned(),
-                ]
-            );
+            assert!(catalog::is_session_published(
+                &published,
+                Some("repo:https://github.com/org-a/api"),
+            ));
+            assert!(!catalog::is_session_published(
+                &published,
+                Some("repo:https://github.com/org-b/api"),
+            ));
+            assert!(!catalog::is_session_published(&published, None));
             Ok(())
         })
         .unwrap();
 }
 
 #[tokio::test]
-async fn project_key_rebinds_apply_on_ingest_and_memory_search_preserves_legacy_compat() {
+async fn project_key_rebinds_apply_on_ingest_and_memory_search() {
     let h = rfc_harness();
     let prices = empty_prices();
     let local_key = util::local_project_key("node-1", "/work/my-app");
@@ -453,25 +418,15 @@ async fn project_key_rebinds_apply_on_ingest_and_memory_search_preserves_legacy_
     h.meta
         .tx(|tx| {
             catalog::upsert_project_key_rebind(tx, &local_key, repo_key, h.clock.now_ms())?;
-            for (scope, label, note_id, title, body) in [
-                (repo_key, "my-app", "n-repo", "Repo Note", "migrated repo memory"),
-                ("local:legacy-proj@node-1", "legacy-proj", "n-legacy", "Legacy Note", "pre-rfc008 memory"),
-            ] {
-                tx.execute(
-                    "INSERT INTO memory_scopes (key, kind, label, created_at, updated_at) VALUES (?1, 'project', ?2, 1, 1)",
-                    &[SqlVal::Text(scope.into()), SqlVal::Text(label.into())],
-                )?;
-                tx.execute(
-                    "INSERT INTO memory_notes (id, scope_key, category, title, hook, body, provenance, revision, created_at, updated_at, sources, device_id) \
-                     VALUES (?1, ?2, 'fact', ?3, 'h', ?4, 'agent', 1, 1, 1, '[]', 'node-1')",
-                    &[
-                        SqlVal::Text(note_id.into()),
-                        SqlVal::Text(scope.into()),
-                        SqlVal::Text(title.into()),
-                        SqlVal::Text(body.into()),
-                    ],
-                )?;
-            }
+            tx.execute(
+                "INSERT INTO memory_scopes (key, kind, label, created_at, updated_at) VALUES (?1, 'project', 'my-app', 1, 1)",
+                &[SqlVal::Text(repo_key.into())],
+            )?;
+            tx.execute(
+                "INSERT INTO memory_notes (id, scope_key, category, title, hook, body, provenance, revision, created_at, updated_at, sources, device_id) \
+                 VALUES ('n-repo', ?1, 'fact', 'Repo Note', 'h', 'migrated repo memory', 'agent', 1, 1, 1, '[]', 'node-1')",
+                &[SqlVal::Text(repo_key.into())],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -493,20 +448,15 @@ async fn project_key_rebinds_apply_on_ingest_and_memory_search_preserves_legacy_
                 .unwrap();
             assert_eq!(row.get_opt_str(0)?, Some(repo_key));
 
-            for (proj, root, expected_note) in [
-                ("my-app", "/work/my-app", "n-repo"),
-                ("legacy-proj", "/work/legacy-proj", "n-legacy"),
-            ] {
-                let (_scopes, notes) = load_memory_search_inputs_with_key(
-                    tx,
-                    "node-1",
-                    None,
-                    Some(proj),
-                    None,
-                    Some(root),
-                )?;
-                assert!(notes.iter().any(|n| n.id == expected_note));
-            }
+            let (_scopes, notes) = load_memory_search_inputs_with_key(
+                tx,
+                "node-1",
+                None,
+                Some("my-app"),
+                None,
+                Some("/work/my-app"),
+            )?;
+            assert!(notes.iter().any(|n| n.id == "n-repo"));
             Ok(())
         })
         .unwrap();

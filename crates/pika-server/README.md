@@ -41,12 +41,10 @@ pika node list
 pika node revoke <node>
 pika node rename <node> <name>
 pika node read-access <node> on|off
-pika node adopt-device <node> <legacy-device-id>
-pika migrate-v2 <source-v26-sqlite>
 pika reindex
 pika export <sessionId>
 pika delete session <sessionId> [--yes]
-pika delete project <name> [--yes]
+pika delete project <projectKey> [--yes]
 ```
 
 | Command | What it does |
@@ -59,16 +57,14 @@ pika delete project <name> [--yes]
 | `node revoke <node>` | Deletes a node and its `pkn_` credential and prints `revoked <id>`. A running server closes both its `NodeSocket` and `/api/relay/v2/connect` socket with `4401` within 2 seconds, and blocks `/api/ingest/v1/*` and `/api/agent/v1/*` at once. |
 | `node rename <node> <name>` | Renames a node and prints `renamed <id> to <name>`. |
 | `node read-access <node> on\|off` | Turns agent read access (`/api/agent/v1/*`) on or off for a node and prints `read access on for <name> (<id>)` or `read access off for <name> (<id>)`. |
-| `node adopt-device <node> <legacy-device-id>` | Appends `<legacy-device-id>` to `nodes.legacy_device_ids_json` and rebinds matching migrated `sessions`, `streams`, `herder_runs`, `documents`, and `local:<project>@<legacy-device-id>` memory scopes to `<node.id>`. |
-| `migrate-v2 <source>` | Opens a legacy v26 SQLite database strictly read-only (`SQLITE_OPEN_READ_ONLY`) and migrates sessions, streams, memory scopes/notes, nodes, and legacy device provenance into the v2 store while the v1 server stays live. |
 | `reindex` | Rebuilds every derived table (sessions, entries, turns, model and tool calls, links, Herder runs, search index) from the stored verbatim lines. |
 | `export <sessionId>` | Writes a session's JSONL to stdout, byte-identical to the original file. |
 | `delete session <sessionId>` | Deletes a session and every session it started (subagents, Herder steps, tickets), for good; see [Deleting and hiding](#deleting-and-hiding). Says what it will delete and asks `Delete? [y/N]` on a terminal; `--yes` (`-y`) skips the question. Without a terminal and without `--yes` it refuses. Prints the counts afterwards. |
-| `delete project <name>` | Deletes every session of a project, the sessions they started, and the project's Herder runs, and unpublishes it, asking as `delete session` does. |
+| `delete project <projectKey>` | Deletes every session of a canonical `projectKey` (`repo:<url>` or `local:<nodeId>:<hash>`), the sessions they started, and the project's Herder runs, and unpublishes it, asking as `delete session` does. |
 
 `<node>` is a node id, or a name that exactly one node has; when several share it, the command fails and lists their ids, so use one of those.
 
-Every command opens the data directory and creates it if needed. Use the same `--data-dir` or `PIKA_DATA_DIR` as the server when running administrative commands. `password`, `node`, `migrate-v2`, `reindex`, `export`, and `delete` can run while the server is running; a new stored password, revoked credentials, and deletions apply at once.
+Every command opens the data directory and creates it if needed. Use the same `--data-dir` or `PIKA_DATA_DIR` as the server when running administrative commands. `password`, `node`, `reindex`, `export`, and `delete` can run while the server is running; a new stored password, revoked credentials, and deletions apply at once.
 
 | Flag | Environment variable | Default | Meaning |
 | --- | --- | --- | --- |
@@ -100,11 +96,11 @@ Every route is under the base path:
 
 - `GET api/health` returns `{ "ok": true, "version", "basePath", "features", "revision" }`, without authentication. `features` lists `"relay"` when relay is on, `"agent"` always, and `"nodes"` when nodes are on; `revision` is the commit the server was built from, which the published images record and a plain `cargo build` leaves out (set `PIKA_REVISION` to record one).
 - `POST api/ingest/v1/batch` (`<= 8 MiB` raw body cap) and `PUT api/ingest/v1/stage-line` (`> 8 MiB` up to `32 MiB` single line) take uploads from nodes with `Authorization: Bearer <pkn_ credential>`.
-- `POST api/v1/nodes/join` redeems a short-lived `pkt_` join ticket with a P-256 possession signature (no prior bearer token required; returns `{ nodeId, name, token: "pkn_…", adminClient? }`). Legacy `/api/pair/v1/*` routes and `devices`/`tokens`/`pairings` tables are removed in v2.
-- `GET api/relay/v2/connect` (node-multiplexed WebSocket, 1 per node, `Authorization: Bearer <pkn_>`) and `GET api/relay/v1/*` are the relay's node routes.
-- `GET api/node/v1/connect` (WebSocket, supporting `?v=2` client-initiated ping) is the `pika-node` daemons' route, with `Authorization: Bearer <pkn_ credential>` (see [Nodes](#nodes)).
+- `POST api/v1/nodes/join` redeems a short-lived `pkt_` join ticket with a P-256 possession signature (no prior bearer token required; returns `{ nodeId, name, credential: "pkn_…", adminClient? }`).
+- `GET api/relay/v2/connect` (node-multiplexed WebSocket, 1 per node, `Authorization: Bearer <pkn_>`) is the relay's node WebSocket route.
+- `GET api/node/v1/connect` (WebSocket, transport v2 client-initiated ping) is the `pika-node` daemons' route, with `Authorization: Bearer <pkn_ credential>` (see [Nodes](#nodes)).
 - `api/agent/v1/*` is the read and memory API for pi agents on nodes with `read_access` enabled, with `Authorization: Bearer <pkn_ credential>` and credentials scrubbed (see [Agent read access](#agent-read-access)).
-- `api/v1/*` is the owner read and management API (`cookie` or `Bearer pko_`): sessions, search, statistics, `GET api/v1/telemetry?days=7|30|90`, `POST api/v1/rtc/ice-servers` (`30/h`), login/sessions (`auth/sessions`), node CRUD (`GET/POST/PATCH/DELETE api/v1/nodes`, `POST api/v1/nodes/:id/adopt-device`), cookie-only `POST api/v1/nodes/join-tickets` (`Bearer pko_` returns `403`), the relay dashboard (`relay/sessions`, `relay/messages`, `relay/events`), the browser's node socket (`node/connect`), and Workspace projects (`workspace/project-keys`, `workspace/projects`, plus legacy `deck/*` aliases). Owner `/api/v1/*` responses carry `X-Pika-Req-Id` and `Server-Timing`.
+- `api/v1/*` is the owner read and management API (`cookie` or `Bearer pko_`): sessions, search, statistics, `GET api/v1/telemetry?days=7|30|90`, `POST api/v1/rtc/ice-servers` (`30/h`), login/sessions (`auth/sessions`), node CRUD (`GET/POST/PATCH/DELETE api/v1/nodes`), cookie-only `POST api/v1/nodes/join-tickets` (`Bearer pko_` returns `403`), the relay dashboard (`relay/sessions`, `relay/messages`, `relay/events`), the browser's node socket (`node/connect`), and Workspace projects (`workspace/project-keys`, `workspace/projects`). Owner `/api/v1/*` responses carry `X-Pika-Req-Id` and `Server-Timing`.
 - `POST /__internal/tail-ingest` ingests batched CPU-ms and fatal-outcome summaries from `workers/pika-tail` (`X-Pika-Tail-Secret`).
 - `api/public/v1/*` provides anonymous read access to published projects only (see [Publishing projects](#publishing-projects)), plus anonymous usage aggregates that any site may query (see [Usage API for other sites](#usage-api-for-other-sites)). `Server-Timing` is stripped on `/public/*`.
 - `docs` and `docs/*` serve the public documentation without a pika login.
@@ -145,7 +141,7 @@ The protocol and the read API are specified in [`docs/specs/SPEC.md`](../../docs
 - **`Secure` cookies:** with the default `--cookie-secure auto`, the cookie is `Secure` when a trusted proxy (`PIKA_TRUST_PROXY=1`) reports `X-Forwarded-Proto: https`. Set `PIKA_COOKIE_SECURE=always` if the proxy does not send that header; `never` is for plain-HTTP setups.
 - **Rate limits:** after 5 failed logins from one client address in 15 minutes, that address gets `429 Too Many Requests` with `Retry-After` until the oldest failure is 15 minutes old; a successful login clears its count. After 100 failed logins in an hour from all addresses together, every login is refused until the hour frees up. Join tickets allow at most 16 active unexpired tickets (10 min TTL each), and `POST /api/v1/rtc/ice-servers` is limited to 30 mints/hour. An IPv6 client counts by its /64. Behind a reverse proxy, set `PIKA_TRUST_PROXY=1`, or every client shares the proxy's address and its limits.
 - **If logins are blocked:** because of the global limit, anyone who can reach the login page can block new logins for up to an hour by sending wrong passwords from many addresses. Browsers that are already logged in keep working, and nodes keep uploading. To get back in, use a browser that is still logged in, or restart pika (`docker restart pika`, or stop and start `pika serve`), which clears every limit. Then block the offending addresses at the reverse proxy, or put an authenticating proxy in front with `PIKA_AUTH=proxy` if it keeps happening.
-- **Nodes:** each physical machine has one `nodes` row with an immutable UUID `id`, an editable `name` (up to 64 characters), a single SHA-256-hashed `pkn_` credential, `read_access` (default `0` / off until granted by the owner), `public_key` (P-256 SPKI), and `legacy_device_ids_json` (for adopted v1/v26 provenance). Deleting a node (`DELETE /api/v1/nodes/:id` or `pika node revoke`) atomically closes its `NodeSocket` and `/api/relay/v2/connect` socket with `4401` within 2 seconds and immediately blocks `/api/ingest/v1/*` and `/api/agent/v1/*`.
+- **Nodes:** each physical machine has one `nodes` row with an immutable UUID `id`, an editable `name` (up to 64 characters), a single SHA-256-hashed `pkn_` credential, `read_access` (default `0` / off until granted by the owner), and `public_key` (P-256 SPKI). Deleting a node (`DELETE /api/v1/nodes/:id` or `pika node revoke`) atomically closes its `NodeSocket` and `/api/relay/v2/connect` socket with `4401` within 2 seconds and immediately blocks `/api/ingest/v1/*` and `/api/agent/v1/*`.
 
 ### Usage statistics and performance
 
@@ -256,11 +252,10 @@ Nodes let you run headless `AgentSession` SDK workers, inspect `BrowserTab` / `D
 
 - **Off by default:** start the server with `PIKA_NODES=on`. Health then lists `"nodes"`, the band shows the Workspace tab, and every UI response carries a strict `Content-Security-Policy`.
 - **Unified `pkn_` credentials:** `pika-node join <url>` (using a cookie-minted `pkt_` ticket from `POST /api/v1/nodes/join-tickets`) or `pika node create <name>` provisions one unified `pkn_…` credential per physical machine, used across `/api/node/v1/connect`, `/api/ingest/v1/*`, `/api/agent/v1/*` (when `read_access == 1`), and `/api/relay/v2/connect`. `pika node revoke` or `DELETE /api/v1/nodes/:id` cuts off all routes and closes both WebSockets with `4401` within 2 seconds.
-- **Migrating v1 provenance:** after running `pika migrate-v2 <legacy-v26-sqlite>`, bind historical `local:<project>@<legacyDeviceId>` memory scopes and session ownership onto a v2 node via `POST /api/v1/nodes/:id/adopt-device` or `pika node adopt-device <node> <legacy-device-id>`.
 - **The browser:** its node socket needs your login session (or `Bearer pko_` in Electron) and an `Origin` equal to pika's own. Behind a TLS proxy, run with `PIKA_TRUST_PROXY=1` or set `PIKA_PUBLIC_URL`, so that pika knows its HTTPS origin. Signing out closes the socket.
 - **Limits:** 32 online nodes, 64 open channels per node, 16 per browser tab, 30 channel opens a minute per tab, and 4 tabs per login session.
 - **Behind a proxy:** `/api/node/` must stay open to daemons and needs WebSocket upgrades, like `/api/relay/` (see [Reverse proxy](#reverse-proxy)). The browser's socket is under `api/v1/` and stays behind the proxy's login.
-- **Projects:** daemons report checkouts (clones and their worktrees), never projects. Workspace groups them into projects by a key the server computes with memory's rules (`POST api/v1/workspace/project-keys`, with legacy `api/v1/deck/project-keys` alias): checkouts of one repository URL, on any node, are one project with the same key as its memory scope; a checkout without a remote is its own project per node (`local:<name>@node:<node id>`). The project names and collapsed states you set in Workspace are stored on the server (`api/v1/workspace/projects`, backed by the `deck_projects` SQLite table for schema compatibility), so every browser shows them; `pika reindex` leaves them alone.
+- **Projects:** daemons report checkouts (clones and their worktrees), never projects. Workspace groups them into projects by a key the server computes with memory's rules (`POST api/v1/workspace/project-keys`): checkouts of one repository URL, on any node, are one project with the same key as its memory scope; a checkout without a remote is its own project per node (`local:<name>@node:<node id>`). The project names and collapsed states you set in Workspace are stored on the server (`api/v1/workspace/projects`, backed by the `workspace_projects` SQLite table), so every browser shows them; `pika reindex` leaves them alone.
 
 ### Upgrading from v1 (`pika-v1` / schema v26)
 

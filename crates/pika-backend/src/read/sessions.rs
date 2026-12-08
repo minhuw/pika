@@ -247,15 +247,7 @@ fn visible_child_count_tx(
         "SELECT sid, id, project, project_key FROM sessions WHERE parent_session_id = ?1",
         sql_params!(parent_id),
     )? {
-        if is_row_visible_in_scope(
-            tx,
-            published,
-            r.get_i64(0)?,
-            r.get_str(1)?,
-            r.get_opt_str(3)?,
-            r.get_opt_str(2)?,
-            scope,
-        )? {
+        if is_row_visible_in_scope(tx, published, r.get_i64(0)?, r.get_str(1)?, r.get_opt_str(3)?, scope)? {
             count += 1;
         }
     }
@@ -269,40 +261,21 @@ fn push_public_project_filter(
     alias: &str,
     published: &BTreeSet<String>,
 ) {
-    let mut canonical: Vec<&String> = Vec::new();
-    let mut legacy: Vec<&String> = Vec::new();
-    for entry in published {
-        if util::is_canonical_project_key(entry) {
-            canonical.push(entry);
-        } else {
-            legacy.push(entry);
-        }
-    }
-    let mut parts: Vec<String> = Vec::new();
-    if !canonical.is_empty() {
-        parts.push(format!(
-            "{alias}.project_key IN ({})",
-            placeholders(*idx, canonical.len())
-        ));
-        for k in canonical {
-            params.push(SqlVal::Text(k.clone()));
-            *idx += 1;
-        }
-    }
-    if !legacy.is_empty() {
-        parts.push(format!(
-            "{alias}.project IN ({})",
-            placeholders(*idx, legacy.len())
-        ));
-        for p in legacy {
-            params.push(SqlVal::Text(p.clone()));
-            *idx += 1;
-        }
-    }
-    if parts.is_empty() {
+    let canonical: Vec<&String> = published
+        .iter()
+        .filter(|entry| util::is_canonical_project_key(entry))
+        .collect();
+    if canonical.is_empty() {
         sql.push_str(" AND 1=0");
-    } else {
-        sql.push_str(&format!(" AND ({})", parts.join(" OR ")));
+        return;
+    }
+    sql.push_str(&format!(
+        " AND {alias}.project_key IN ({})",
+        placeholders(*idx, canonical.len())
+    ));
+    for k in canonical {
+        params.push(SqlVal::Text(k.clone()));
+        *idx += 1;
     }
 }
 
@@ -316,21 +289,13 @@ fn is_session_id_visible_in_scope(
         return Ok(true);
     }
     let Some(row) = tx.query_opt(
-        "SELECT sid, project, project_key FROM sessions WHERE id = ?1",
+        "SELECT sid, project_key FROM sessions WHERE id = ?1",
         sql_params!(ext_id),
     )?
     else {
         return Ok(false);
     };
-    is_row_visible_in_scope(
-        tx,
-        published,
-        row.get_i64(0)?,
-        ext_id,
-        row.get_opt_str(2)?,
-        row.get_opt_str(1)?,
-        scope,
-    )
+    is_row_visible_in_scope(tx, published, row.get_i64(0)?, ext_id, row.get_opt_str(1)?, scope)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -516,15 +481,7 @@ pub fn handle_get_session<M: Meta>(
         let sid = row.get_i64(SUMMARY_AFTER_IDX)?;
         let ext_id = row.get_str(0)?.to_owned();
         let published = load_published_projects_tx(tx)?;
-        if !is_row_visible_in_scope(
-            tx,
-            &published,
-            sid,
-            &ext_id,
-            row.get_opt_str(20)?,
-            row.get_opt_str(2)?,
-            scope,
-        )? {
+        if !is_row_visible_in_scope(tx, &published, sid, &ext_id, row.get_opt_str(20)?, scope)? {
             return Ok(None);
         }
         let names = load_device_names_tx(tx)?;
@@ -548,7 +505,6 @@ pub fn handle_get_session<M: Meta>(
                 c_sid,
                 &c_sum.id,
                 c_sum.project_key.as_deref(),
-                Some(c_sum.project.as_str()).filter(|p| !p.is_empty()),
                 scope,
             )? {
                 continue;
@@ -622,7 +578,7 @@ pub fn handle_facets<M: Meta>(meta: &M, scope: ReadScope) -> Result<Value, ReadE
             let pkey = r.get_opt_str(3)?;
             if scope != ReadScope::Owner
                 && (is_session_hidden_tx(tx, sid, ext_id)?
-                    || !is_session_visible_in_scope(&published, pkey, proj, scope))
+                    || !is_session_visible_in_scope(&published, pkey, scope))
             {
                 continue;
             }

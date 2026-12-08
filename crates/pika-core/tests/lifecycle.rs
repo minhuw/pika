@@ -15,7 +15,7 @@ use common::{
 };
 use pika_core::catalog::{self, ObjectIntentRow};
 use pika_core::fold::{FoldState, SessionDayAgg, extract_line, refresh_hidden_and_dream};
-use pika_core::gc::{delete_project_tx, delete_session_tx, sweep_gc};
+use pika_core::gc::{delete_project_by_key_tx, delete_session_tx, sweep_gc};
 use pika_core::ingest::{Batch, CommitOutcome, DocumentBatch, PrepareOutcome, commit_batch};
 use pika_core::read_pin::{
     PublicTrace, PublicTraceChild, PublicTraceRecord, PublicTraceTurn, ReadScope, acquire_read_pin,
@@ -35,7 +35,7 @@ fn hdr(id: &str, cwd: &str, parent: Option<&str>) -> String {
 }
 
 fn proj_meta(name: &str) -> Option<JsonVal> {
-    Some(json!({"project": name}))
+    Some(json!({"project": name, "projectKey": format!("repo:https://github.com/org/{name}")}))
 }
 
 fn custom_msg(id: Option<&str>, custom_type: &str, display: bool, ts: &str, content: &str) -> String {
@@ -319,7 +319,12 @@ async fn test_seal_rehydrate_read_pin_concurrent_seal_redaction_and_gc() {
     let prices = empty_prices();
 
     h.meta
-        .tx(|tx| catalog::set_published_projects(tx, &BTreeSet::from(["proj-pub".into()])))
+        .tx(|tx| {
+            catalog::set_published_projects(
+                tx,
+                &BTreeSet::from(["repo:https://github.com/org/proj-pub".into()]),
+            )
+        })
         .unwrap();
 
     let huge_arg = "Q".repeat(130_000);
@@ -373,7 +378,6 @@ async fn test_seal_rehydrate_read_pin_concurrent_seal_redaction_and_gc() {
         turns: vec![PublicTraceTurn {
             custom_type: None,
             user_text: "A".repeat(400),
-            reports: None,
         }],
         records: vec![
             PublicTraceRecord::Llm {
@@ -515,7 +519,7 @@ async fn test_dream_cycle_unlink_grace_delete_and_resumable_reprice() {
             >= 1
     );
 
-    // 3. Grace DELETE `s-child` + `delete_project_tx("proj-a")` + sweep_gc
+    // 3. Grace DELETE `s-child` + `delete_project_by_key_tx("repo:https://github.com/org/proj-a")` + sweep_gc
     let del_child = h
         .meta
         .tx(|tx| Ok(delete_session_tx(tx, &h.cfg, "default", "s-child", h.clock.now_ms())?))
@@ -527,7 +531,15 @@ async fn test_dream_cycle_unlink_grace_delete_and_resumable_reprice() {
 
     let del_proj = h
         .meta
-        .tx(|tx| Ok(delete_project_tx(tx, &h.cfg, "default", "proj-a", h.clock.now_ms())?))
+        .tx(|tx| {
+            Ok(delete_project_by_key_tx(
+                tx,
+                &h.cfg,
+                "default",
+                "repo:https://github.com/org/proj-a",
+                h.clock.now_ms(),
+            )?)
+        })
         .unwrap()
         .unwrap();
     assert_eq!(del_proj.deleted_sessions, 1);
@@ -854,7 +866,10 @@ async fn test_pre_flagged_hidden_session_applied_on_initial_create() {
 
     h.meta
         .tx(|tx| {
-            catalog::set_published_projects(tx, &BTreeSet::from(["proj".into()]))?;
+            catalog::set_published_projects(
+                tx,
+                &BTreeSet::from(["repo:https://github.com/org/proj".into()]),
+            )?;
             tx.execute("INSERT INTO hidden_sessions (id, hidden_at) VALUES ('s-prehidden', 1000)", &[])?;
             Ok(())
         })
@@ -1116,23 +1131,23 @@ fn delete_project_scrubs_user_scope_batch_id_and_sources() {
 
     meta.tx(|tx| {
         tx.execute_batch(
-            "INSERT INTO sessions (sid, id, project, device, started_at, last_at) VALUES \
-               (1, 's-proj-a', 'proj-a', 'dev1', 1000, 1000), \
-               (2, 's-proj-b', 'proj-b', 'dev1', 1000, 1000); \
+            "INSERT INTO sessions (sid, id, project, project_key, device, started_at, last_at) VALUES \
+               (1, 's-proj-a', 'proj-a', 'repo:https://github.com/org/proj-a', 'dev1', 1000, 1000), \
+               (2, 's-proj-b', 'proj-b', 'repo:https://github.com/org/proj-b', 'dev1', 1000, 1000); \
              INSERT INTO memory_scopes (key, kind, label, created_at, updated_at) VALUES \
                ('user', 'user', '', 1000, 1000), \
-               ('local:proj-a@dev1', 'project', 'proj-a', 1000, 1000), \
-               ('local:proj-b@dev1', 'project', 'proj-b', 1000, 1000); \
+               ('repo:https://github.com/org/proj-a', 'project', 'proj-a', 1000, 1000), \
+               ('repo:https://github.com/org/proj-b', 'project', 'proj-b', 1000, 1000); \
              INSERT INTO memory_dream_leases (id, scope_key, mode, device_id, session_id, granted_at, expires_at, released_at, outcome, sessions) \
-               VALUES ('lease-a', 'local:proj-a@dev1', 'manual', 'dev1', NULL, 1000, 2000, 1500, 'completed', '[\"s-proj-a\"]'); \
+               VALUES ('lease-a', 'repo:https://github.com/org/proj-a', 'manual', 'dev1', NULL, 1000, 2000, 1500, 'completed', '[\"s-proj-a\"]'); \
              INSERT INTO memory_dream_batches (id, lease_id, scope_key, mode, at, device_id, session_id, dream_session_id, summary, sessions, changes) VALUES \
-               ('batch-a', 'lease-a', 'local:proj-a@dev1', 'manual', 1200, 'dev1', NULL, NULL, NULL, '[\"s-proj-a\"]', '[]'), \
-               ('batch-b', 'lease-b', 'local:proj-b@dev1', 'manual', 1200, 'dev1', NULL, NULL, NULL, '[\"s-proj-b\"]', '[]'); \
+               ('batch-a', 'lease-a', 'repo:https://github.com/org/proj-a', 'manual', 1200, 'dev1', NULL, NULL, NULL, '[\"s-proj-a\"]', '[]'), \
+               ('batch-b', 'lease-b', 'repo:https://github.com/org/proj-b', 'manual', 1200, 'dev1', NULL, NULL, NULL, '[\"s-proj-b\"]', '[]'); \
              INSERT INTO memory_notes (id, scope_key, category, title, hook, body, provenance, revision, created_at, updated_at, sources, tier) VALUES \
                ('n-user-a', 'user', 'fact', 't1', 'h1', 'b1', 'dream', 1, 1200, 1200, '[{\"sessionId\":\"s-proj-a\",\"seq\":1}]', 'pinned'), \
                ('n-user-a2', 'user', 'fact', 't2', 'h2', 'b2', 'agent', 2, 1200, 1300, '[]', 'pinned'), \
                ('n-user-b', 'user', 'fact', 'tb', 'hb', 'bb', 'dream', 1, 1200, 1200, '[{\"sessionId\":\"s-proj-b\",\"seq\":1}]', 'pinned'), \
-               ('n-proj-a', 'local:proj-a@dev1', 'project', 'tp', 'hp', 'bp', 'dream', 1, 1200, 1200, '[{\"sessionId\":\"s-proj-a\",\"seq\":1}]', 'pinned'); \
+               ('n-proj-a', 'repo:https://github.com/org/proj-a', 'project', 'tp', 'hp', 'bp', 'dream', 1, 1200, 1200, '[{\"sessionId\":\"s-proj-a\",\"seq\":1}]', 'pinned'); \
              INSERT INTO memory_revisions (note_id, revision, action, category, title, hook, body, at, provenance, sources, batch_id, tier) VALUES \
                ('n-user-a', 1, 'create', 'fact', 't1', 'h1', 'b1', 1200, 'dream', '[{\"sessionId\":\"s-proj-a\",\"seq\":1}]', 'batch-a', 'pinned'), \
                ('n-user-a2', 1, 'create', 'fact', 't2', 'h2', 'b2', 1200, 'dream', '[{\"sessionId\":\"s-proj-a\",\"seq\":2}]', 'batch-a', 'pinned'), \
@@ -1143,10 +1158,20 @@ fn delete_project_scrubs_user_scope_batch_id_and_sources() {
     })
     .unwrap();
 
-    assert!(meta.tx(|tx| Ok(delete_project_tx(tx, &cfg, "default", "proj-a", 5000)?)).unwrap().is_some());
+    assert!(
+        meta.tx(|tx| Ok(delete_project_by_key_tx(
+            tx,
+            &cfg,
+            "default",
+            "repo:https://github.com/org/proj-a",
+            5000
+        )?))
+        .unwrap()
+        .is_some()
+    );
 
     for sql in [
-        "SELECT COUNT(*) FROM memory_scopes WHERE key = 'local:proj-a@dev1'",
+        "SELECT COUNT(*) FROM memory_scopes WHERE key = 'repo:https://github.com/org/proj-a'",
         "SELECT COUNT(*) FROM memory_dream_batches WHERE id = 'batch-a'",
         "SELECT COUNT(*) FROM memory_notes WHERE id = 'n-proj-a'",
     ] {

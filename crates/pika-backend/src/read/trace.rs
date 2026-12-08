@@ -324,9 +324,8 @@ pub fn collect_trace_plan_snapshot<M: Meta>(
         for r in child_rows {
             let c_sid = r.get_i64(0)?;
             let c_id = r.get_str(1)?.to_owned();
-            let c_proj = r.get_opt_str(2)?;
             let c_pkey = r.get_opt_str(17)?;
-            if !is_row_visible_in_scope(tx, &published, c_sid, &c_id, c_pkey, c_proj, scope)? {
+            if !is_row_visible_in_scope(tx, &published, c_sid, &c_id, c_pkey, scope)? {
                 continue;
             }
             let c_ec = r.get_i64(9)?;
@@ -463,7 +462,6 @@ fn build_trace_payload(
         .map(|t| PublicTraceTurn {
             user_text: t.user_text.clone(),
             custom_type: t.start_custom_type.clone(),
-            reports: None,
         })
         .collect();
 
@@ -674,7 +672,6 @@ fn build_trace_payload(
             });
             set_opt(&mut obj, "at", pt.at);
             set_opt(&mut obj, "customType", pt.start_custom_type.as_deref());
-            set_opt(&mut obj, "reports", pub_t.reports);
             obj
         })
         .collect();
@@ -748,12 +745,6 @@ fn build_trace_payload(
             set_opt(&mut obj, "description", desc);
             set_opt(&mut obj, "startedAt", c.started_at);
             set_opt(&mut obj, "lastAt", c.last_at);
-            if !redact
-                && let Some(data) = c.data
-                && let Some(sa) = data.get("superagent")
-            {
-                obj["ticket"] = sa.clone();
-            }
             obj
         })
         .collect();

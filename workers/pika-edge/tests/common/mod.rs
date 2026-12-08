@@ -35,6 +35,7 @@ use pika_edge::{RouteError, resolve_worker_request};
 use rusqlite::types::{Value as SqliteValue, ValueRef};
 use rusqlite::{Connection, Transaction};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 // =========================================================================
 // SQLite Meta Adapter
@@ -814,8 +815,9 @@ pub fn sign_node_join(priv_k: &[u8; 32], nonce_k: &[u8; 32], ticket: &str) -> (S
     let mut msg = Vec::new();
     msg.extend_from_slice(b"pika-node/1 join");
     msg.extend_from_slice(ticket.as_bytes());
-    msg.extend_from_slice(spki_b64.as_bytes());
-    let (_, sig_bytes) = test_p256_keypair_and_sign(priv_k, nonce_k, &msg);
+    msg.extend_from_slice(&spki_bytes);
+    let prehash: [u8; 32] = Sha256::digest(&msg).into();
+    let (_, sig_bytes) = test_p256_keypair_and_sign(priv_k, nonce_k, &prehash);
     let sig_b64 = base64url_encode(&sig_bytes);
     (spki_b64, sig_bytes, sig_b64)
 }

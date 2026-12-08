@@ -21,7 +21,7 @@ use rusqlite::{Connection, ffi};
 use common::{CoreHarness, RusqliteMeta, make_search_doc, seed_session};
 use pika_core::catalog::{self, list_dead_doc, list_dead_upto, list_index_segments};
 use pika_core::fold::extract_line;
-use pika_core::gc::{delete_project_tx, delete_session_tx};
+use pika_core::gc::{delete_project_by_key_tx, delete_session_tx};
 use pika_core::memory_search::{
     MemoryNote, MemoryScope, MemorySearchQuery, load_memory_search_inputs, search_memory,
     search_memory_in_ram,
@@ -535,7 +535,15 @@ async fn suite3_unlimited_match_set_parity_vs_sqlite_fts5_oracle() {
             seed_session(tx, 1, "s1", Some("alpha-proj"), Some("Alpha Title"), None, 20_000, 10)?;
             seed_session(tx, 2, "s2", Some("beta-proj"), Some("Beta Title"), None, 30_000, 10)?;
             seed_session(tx, 3, "s3", Some("priv-proj"), Some("Hidden Title"), None, 40_000, 10)?;
-            catalog::set_published_projects(tx, &["alpha-proj".into(), "beta-proj".into()].into_iter().collect())?;
+            catalog::set_published_projects(
+                tx,
+                &[
+                    "repo:https://github.com/org/alpha-proj".into(),
+                    "repo:https://github.com/org/beta-proj".into(),
+                ]
+                .into_iter()
+                .collect(),
+            )?;
             tx.execute("INSERT OR REPLACE INTO session_hidden (sid) VALUES (?1)", &[SqlVal::Int(3)])?;
             Ok(())
         })
@@ -815,7 +823,10 @@ async fn suite3_group_session_visibility_stopped_root_of_exclude_and_400_validat
     let h = s3_harness();
     h.meta
         .tx(|tx| {
-            catalog::set_published_projects(tx, &["pub".to_owned()].into_iter().collect())?;
+            catalog::set_published_projects(
+                tx,
+                &["repo:https://github.com/org/pub".to_owned()].into_iter().collect(),
+            )?;
             seed_session(tx, 1, "R", Some("pub"), Some("Root"), None, 10_000, 2)?;
             seed_session(tx, 2, "C", Some("priv"), Some("Child"), Some("R"), 20_000, 2)?;
             seed_session(tx, 3, "G", Some("pub"), Some("Grandchild"), Some("C"), 30_000, 5)?;
@@ -942,7 +953,13 @@ async fn suite3_tombstone_purge_to_zero_rows_with_zero_r2_reads_and_sla() {
     h.meta
         .tx(|tx| {
             seed_session(tx, 4, "s4", Some("gone-proj"), None, None, 10_000, 1)?;
-            delete_project_tx(tx, &h.cfg, "default", "gone-proj", at_22h)?;
+            delete_project_by_key_tx(
+                tx,
+                &h.cfg,
+                "default",
+                "repo:https://github.com/org/gone-proj",
+                at_22h,
+            )?;
             let segs = list_index_segments(tx)?;
             assert!(segs.iter().all(|s| !roaring::RoaringBitmap::deserialize_from(&s.sid_bitmap[..]).unwrap().contains(4)));
             assert!(purge_eligible_tombstones(tx, at_22h)? >= 1);
@@ -965,7 +982,10 @@ async fn suite3_stale_rules_ver_pdc_sibling_scope_scrubbing_and_503() {
 
     h.meta
         .tx(|tx| {
-            catalog::set_published_projects(tx, &["p".to_owned()].into_iter().collect())?;
+            catalog::set_published_projects(
+                tx,
+                &["repo:https://github.com/org/p".to_owned()].into_iter().collect(),
+            )?;
             seed_session(tx, 1, "s1", Some("p"), Some("Title"), None, 20_000, 10)?;
             let mut docs = vec![
                 stale_doc(20_000, 1, 1, 0, SearchKind::ToolCall, Some("e1"), &format!("part0 prefix {secret} matchme")),
@@ -1074,7 +1094,10 @@ async fn suite3_hot_stale_rules_ver_cursor_sibling_scope_no_leak() {
 
     h.meta
         .tx(|tx| {
-            catalog::set_published_projects(tx, &["p".to_owned()].into_iter().collect())?;
+            catalog::set_published_projects(
+                tx,
+                &["repo:https://github.com/org/p".to_owned()].into_iter().collect(),
+            )?;
             seed_session(tx, 1, "s1", Some("p"), Some("Hot Cursor"), None, 90_000, 10)?;
             add_search_docs(
                 tx,

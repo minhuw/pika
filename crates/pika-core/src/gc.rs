@@ -9,7 +9,6 @@ use crate::traits::{
     Clock, MAX_DELETE_BATCH_KEYS, Meta, MetaRead, MetaReadExt, MetaTx, Objects, SqlVal,
     assert_bind_limit, chunked_delete_batch,
 };
-use crate::util;
 use crate::{
     CoreError, CoreResult, EngineConfig, ObjectsError, StreamBucket, sql_params, stream_prefix,
 };
@@ -50,14 +49,6 @@ pub struct DeletePlan {
     pub herder_runs: BTreeSet<String>,
     pub memory_scopes: Vec<String>,
     pub cross_project_children: Vec<CrossProjectChild>,
-}
-
-/// Resolution result for a legacy short project name against canonical `project_key`s.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProjectNameResolution {
-    UniqueKey(String),
-    Ambiguous(Vec<String>),
-    LegacyOnly,
 }
 
 impl DeletePlan {
@@ -241,32 +232,6 @@ pub fn plan_session(r: &dyn MetaRead, id: &str) -> CoreResult<Option<DeletePlan>
     }))
 }
 
-/// Resolves a project identifier (either a canonical `project_key` or a legacy short name)
-/// against distinct canonical `project_key`s present in the catalog.
-pub fn resolve_project_name(r: &dyn MetaRead, name: &str) -> CoreResult<ProjectNameResolution> {
-    if util::is_canonical_project_key(name) {
-        return Ok(ProjectNameResolution::UniqueKey(name.to_owned()));
-    }
-    let mut keys: BTreeSet<String> = catalog::distinct_project_keys_for_name(r, name)?
-        .into_iter()
-        .collect();
-    for key in r.query_col::<String>(
-        "SELECT DISTINCT key FROM memory_scopes WHERE kind = 'project' AND label = ?1",
-        sql_params![name],
-    )? {
-        if util::is_canonical_project_key(&key) {
-            keys.insert(key);
-        }
-    }
-    match keys.len() {
-        0 => Ok(ProjectNameResolution::LegacyOnly),
-        1 => Ok(ProjectNameResolution::UniqueKey(
-            keys.into_iter().next().unwrap(),
-        )),
-        _ => Ok(ProjectNameResolution::Ambiguous(keys.into_iter().collect())),
-    }
-}
-
 fn collect_cross_project_children(
     r: &dyn MetaRead,
     target_project_key: &str,
@@ -379,77 +344,6 @@ pub fn plan_project_by_key(r: &dyn MetaRead, project_key: &str) -> CoreResult<De
         memory_scopes,
         cross_project_children,
     })
-}
-
-fn plan_legacy_project_only(r: &dyn MetaRead, project_name: &str) -> CoreResult<DeletePlan> {
-    let mut roots = r.query_col::<String>(
-        &format!(
-            "SELECT s.id FROM sessions s WHERE s.project = ?1 AND s.project_key IS NULL{ROOT_SESSION_FILTER}"
-        ),
-        sql_params![project_name],
-    )?;
-    let herder_runs: BTreeSet<String> = r
-        .query_col::<String>(
-            "SELECT run_id FROM herder_runs WHERE repo = ?1 AND project_key IS NULL",
-            sql_params![project_name],
-        )?
-        .into_iter()
-        .collect();
-    append_herder_step_sessions(r, &herder_runs, &mut roots)?;
-    let memory_scopes = r
-        .query_col::<String>(
-            "SELECT key FROM memory_scopes WHERE kind = 'project' AND label = ?1",
-            sql_params![project_name],
-        )?
-        .into_iter()
-        .filter(|k| !util::is_canonical_project_key(k))
-        .collect();
-
-    Ok(DeletePlan {
-        sessions: with_descendants(r, roots)?,
-        herder_runs,
-        memory_scopes,
-        cross_project_children: Vec::new(),
-    })
-}
-
-/// Plans deletion for either a canonical `project_key` or a legacy short project name.
-/// Returns `Ok(Err(candidates))` when a legacy short name resolves to `> 1` distinct `project_key`s.
-#[allow(clippy::type_complexity)]
-pub fn plan_project_by_name_or_key(
-    r: &dyn MetaRead,
-    target: &str,
-) -> CoreResult<Result<(Option<String>, DeletePlan), Vec<String>>> {
-    match resolve_project_name(r, target)? {
-        ProjectNameResolution::Ambiguous(candidates) => Ok(Err(candidates)),
-        ProjectNameResolution::UniqueKey(key) => {
-            let mut plan = plan_project_by_key(r, &key)?;
-            if target != key {
-                // Legacy short-name caller that resolved uniquely: also include any unkeyed legacy
-                // rows / legacy `local:<name>@<device>` scopes with the same label.
-                let legacy = plan_legacy_project_only(r, target)?;
-                plan.sessions.extend(legacy.sessions);
-                plan.herder_runs.extend(legacy.herder_runs);
-                for scope in legacy.memory_scopes {
-                    if !plan.memory_scopes.contains(&scope) {
-                        plan.memory_scopes.push(scope);
-                    }
-                }
-            }
-            Ok(Ok((Some(key), plan)))
-        }
-        ProjectNameResolution::LegacyOnly => Ok(Ok((None, plan_legacy_project_only(r, target)?))),
-    }
-}
-
-pub fn plan_project(r: &dyn MetaRead, project_name: &str) -> CoreResult<DeletePlan> {
-    match plan_project_by_name_or_key(r, project_name)? {
-        Ok((_, plan)) => Ok(plan),
-        Err(candidates) => Err(CoreError::Conflict(format!(
-            "ambiguous_project: {}",
-            candidates.join(", ")
-        ))),
-    }
 }
 
 fn delete_memory_scopes(tx: &mut dyn MetaTx, scope_keys: &[String]) -> CoreResult<()> {
@@ -696,19 +590,16 @@ pub fn delete_session_tx(
     Ok(Some(apply_delete_plan(tx, cfg, uid, &plan, now_ms)?))
 }
 
-fn apply_project_delete_tx(
+pub fn delete_project_by_key_tx(
     tx: &mut dyn MetaTx,
     cfg: &EngineConfig,
     uid: &str,
-    plan: &DeletePlan,
-    unpublish_keys: &[&str],
+    project_key: &str,
     now_ms: i64,
 ) -> CoreResult<Option<DeleteOutcome>> {
+    let plan = plan_project_by_key(tx, project_key)?;
     let mut published = catalog::get_published_projects(tx)?;
-    let mut was_published = false;
-    for key in unpublish_keys {
-        was_published |= published.remove(*key);
-    }
+    let was_published = published.remove(project_key);
     if was_published {
         catalog::set_published_projects(tx, &published)?;
     }
@@ -723,52 +614,7 @@ fn apply_project_delete_tx(
             close_session_ids: Vec::new(),
         }));
     }
-    Ok(Some(apply_delete_plan(tx, cfg, uid, plan, now_ms)?))
-}
-
-pub fn delete_project_by_key_tx(
-    tx: &mut dyn MetaTx,
-    cfg: &EngineConfig,
-    uid: &str,
-    project_key: &str,
-    now_ms: i64,
-) -> CoreResult<Option<DeleteOutcome>> {
-    let plan = plan_project_by_key(tx, project_key)?;
-    apply_project_delete_tx(tx, cfg, uid, &plan, &[project_key], now_ms)
-}
-
-pub fn delete_project_by_name_or_key_tx(
-    tx: &mut dyn MetaTx,
-    cfg: &EngineConfig,
-    uid: &str,
-    target: &str,
-    now_ms: i64,
-) -> CoreResult<Result<Option<DeleteOutcome>, Vec<String>>> {
-    let (resolved_key, plan) = match plan_project_by_name_or_key(tx, target)? {
-        Ok(v) => v,
-        Err(candidates) => return Ok(Err(candidates)),
-    };
-    let mut keys = vec![target];
-    if let Some(ref k) = resolved_key {
-        keys.push(k.as_str());
-    }
-    Ok(Ok(apply_project_delete_tx(tx, cfg, uid, &plan, &keys, now_ms)?))
-}
-
-pub fn delete_project_tx(
-    tx: &mut dyn MetaTx,
-    cfg: &EngineConfig,
-    uid: &str,
-    project_name: &str,
-    now_ms: i64,
-) -> CoreResult<Option<DeleteOutcome>> {
-    match delete_project_by_name_or_key_tx(tx, cfg, uid, project_name, now_ms)? {
-        Ok(outcome) => Ok(outcome),
-        Err(candidates) => Err(CoreError::Conflict(format!(
-            "ambiguous_project: {}",
-            candidates.join(", ")
-        ))),
-    }
+    Ok(Some(apply_delete_plan(tx, cfg, uid, &plan, now_ms)?))
 }
 
 pub fn delete_orphans_tx(
@@ -908,14 +754,15 @@ mod tests {
     }
 
     #[test]
-    fn delete_project_tx_empty_published_project_bumps_catalog_rev() {
+    fn delete_project_by_key_tx_empty_published_project_bumps_catalog_rev() {
         let cfg = EngineConfig::default();
         let meta = RusqliteMeta::in_memory().unwrap();
         meta.tx(init_schema).unwrap();
 
+        let key = "repo:https://github.com/org/empty-proj";
         meta.tx(|tx| {
             let mut published = BTreeSet::new();
-            published.insert("empty-proj".to_owned());
+            published.insert(key.to_owned());
             catalog::set_published_projects(tx, &published)
         })
         .unwrap();
@@ -926,7 +773,7 @@ mod tests {
             .unwrap_or(0);
 
         let outcome = meta
-            .tx(|tx| Ok(delete_project_tx(tx, &cfg, "default", "empty-proj", 10_000)?))
+            .tx(|tx| Ok(delete_project_by_key_tx(tx, &cfg, "default", key, 10_000)?))
             .unwrap();
         assert!(outcome.is_some());
 
@@ -939,7 +786,7 @@ mod tests {
             !meta
                 .read(catalog::get_published_projects)
                 .unwrap()
-                .contains("empty-proj")
+                .contains(key)
         );
     }
 }

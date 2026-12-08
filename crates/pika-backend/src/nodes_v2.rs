@@ -1,5 +1,5 @@
 //! RFC-004 Phase 1 unified `pkn_` node lifecycle, cookie-only `pkt_` join tickets,
-//! `adopt-device` provenance rebinding, and RFC-005 Phase 2 owner-only TURN/ICE issuance.
+//! and RFC-005 Phase 2 owner-only TURN/ICE issuance.
 
 use std::collections::BTreeMap;
 
@@ -87,7 +87,7 @@ fn base64_std_encode(bytes: &[u8]) -> String {
 }
 
 // =========================================================================
-// Unified Node CRUD & Legacy Device Adoption (RFC-004 §3.1)
+// Unified Node CRUD (RFC-004 §3.1)
 // =========================================================================
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,7 +98,6 @@ pub struct NodeSummary {
     pub read_access: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
-    pub legacy_device_ids: Vec<String>,
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<String>,
@@ -110,7 +109,7 @@ pub fn list_nodes<M: Meta>(meta: &M) -> Result<Vec<NodeSummary>, AuthError> {
     let mut nodes = meta
         .read(|r| {
             let rows = r.query(
-                "SELECT id, name, read_access, public_key, legacy_device_ids_json, created_at, last_seen_at, last_host
+                "SELECT id, name, read_access, public_key, created_at, last_seen_at, last_host
                  FROM nodes
                  ORDER BY name ASC, id ASC
                  LIMIT 500",
@@ -118,17 +117,14 @@ pub fn list_nodes<M: Meta>(meta: &M) -> Result<Vec<NodeSummary>, AuthError> {
             )?;
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
-                let legacy_device_ids: Vec<String> =
-                    serde_json::from_str(row.get_str(4)?).unwrap_or_default();
                 out.push(NodeSummary {
                     id: row.get_str(0)?.to_owned(),
                     name: row.get_str(1)?.to_owned(),
                     read_access: row.get_bool(2)?,
                     public_key: row.get_opt_str(3)?.map(str::to_owned),
-                    legacy_device_ids,
-                    created_at: format_iso_ms(row.get_i64(5)?),
-                    last_seen_at: row.get_opt_i64(6)?.map(format_iso_ms),
-                    last_host: row.get_opt_str(7)?.map(str::to_owned),
+                    created_at: format_iso_ms(row.get_i64(4)?),
+                    last_seen_at: row.get_opt_i64(5)?.map(format_iso_ms),
+                    last_host: row.get_opt_str(6)?.map(str::to_owned),
                 });
             }
             Ok(out)
@@ -189,188 +185,6 @@ pub fn patch_node<M: Meta>(
     .map_err(|_| AuthError::new(500, "internal_error"))
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AdoptDeviceResult {
-    pub node_id: String,
-    pub legacy_device_id: String,
-    pub legacy_device_ids: Vec<String>,
-    pub rebound_sessions: usize,
-    pub rebound_scopes: usize,
-}
-
-pub fn adopt_device<M: Meta>(
-    meta: &M,
-    node_id: &str,
-    raw_legacy_device_id: &str,
-) -> Result<AdoptDeviceResult, AuthError> {
-    let legacy_id = raw_legacy_device_id.trim();
-    if legacy_id.is_empty()
-        || legacy_id.len() > 128
-        || legacy_id.contains('@')
-        || legacy_id.chars().any(|c| c.is_control())
-    {
-        return Err(AuthError::new(400, "invalid_legacy_device_id"));
-    }
-    let nid = node_id.to_owned();
-    let lid = legacy_id.to_owned();
-    let res = meta
-        .tx(|tx| {
-            let Some(node) = get_node_by_id(tx, &nid)? else {
-                return Ok(None);
-            };
-            let mut legacy_ids: Vec<String> =
-                serde_json::from_str(&node.legacy_device_ids_json).unwrap_or_default();
-            if !legacy_ids.iter().any(|x| x == &lid) {
-                legacy_ids.push(lid.clone());
-            }
-            let updated_json = serde_json::to_string(&legacy_ids)?;
-            tx.execute(
-                "UPDATE nodes SET legacy_device_ids_json = ?1 WHERE id = ?2",
-                &[SqlVal::Text(updated_json), SqlVal::Text(nid.clone())],
-            )?;
-
-            // Rebind historical sessions, streams, herder runs, and documents to `node.id`.
-            let rebound_sessions = tx.execute(
-                "UPDATE sessions SET device = ?1 WHERE device = ?2",
-                &[SqlVal::Text(nid.clone()), SqlVal::Text(lid.clone())],
-            )?;
-            let _ = tx.execute(
-                "UPDATE streams SET device = ?1 WHERE device = ?2",
-                &[SqlVal::Text(nid.clone()), SqlVal::Text(lid.clone())],
-            )?;
-            let _ = tx.execute(
-                "UPDATE herder_runs SET device = ?1 WHERE device = ?2",
-                &[SqlVal::Text(nid.clone()), SqlVal::Text(lid.clone())],
-            )?;
-            let _ = tx.execute(
-                "UPDATE documents SET device = ?1 WHERE device = ?2",
-                &[SqlVal::Text(nid.clone()), SqlVal::Text(lid.clone())],
-            )?;
-
-            // Rebind `local:<project>@<legacyDeviceId>` memory scopes -> `local:<project>@<node.id>`.
-            let suffix = format!("@{lid}");
-            let scope_rows = tx.query(
-                "SELECT key, kind, label, created_at, updated_at
-                 FROM memory_scopes
-                 WHERE kind = 'local' AND key LIKE 'local:%@%'
-                 LIMIT 500",
-                &[],
-            )?;
-            let mut rebound_scopes = 0usize;
-            for row in scope_rows {
-                let old_key = row.get_str(0)?.to_owned();
-                let Some(prefix) = old_key.strip_suffix(&suffix) else {
-                    continue;
-                };
-                if !prefix.starts_with("local:") {
-                    continue;
-                }
-                let new_key = format!("{prefix}@{nid}");
-                if new_key == old_key {
-                    continue;
-                }
-                let kind = row.get_str(1)?.to_owned();
-                let label = row.get_str(2)?.to_owned();
-                let created_at = row.get_i64(3)?;
-                let updated_at = row.get_i64(4)?;
-
-                tx.execute(
-                    "INSERT OR IGNORE INTO memory_scopes (key, kind, label, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    &[
-                        SqlVal::Text(new_key.clone()),
-                        SqlVal::Text(kind),
-                        SqlVal::Text(label),
-                        SqlVal::Int(created_at),
-                        SqlVal::Int(updated_at),
-                    ],
-                )?;
-
-                tx.execute(
-                    "UPDATE memory_notes
-                     SET scope_key = ?1,
-                         device_id = CASE WHEN device_id = ?2 THEN ?3 ELSE device_id END
-                     WHERE scope_key = ?4",
-                    &[
-                        SqlVal::Text(new_key.clone()),
-                        SqlVal::Text(lid.clone()),
-                        SqlVal::Text(nid.clone()),
-                        SqlVal::Text(old_key.clone()),
-                    ],
-                )?;
-                tx.execute(
-                    "UPDATE memory_revisions SET device_id = ?1 WHERE device_id = ?2",
-                    &[SqlVal::Text(nid.clone()), SqlVal::Text(lid.clone())],
-                )?;
-                tx.execute(
-                    "UPDATE memory_dream_leases
-                     SET scope_key = ?1,
-                         device_id = CASE WHEN device_id = ?2 THEN ?3 ELSE device_id END
-                     WHERE scope_key = ?4",
-                    &[
-                        SqlVal::Text(new_key.clone()),
-                        SqlVal::Text(lid.clone()),
-                        SqlVal::Text(nid.clone()),
-                        SqlVal::Text(old_key.clone()),
-                    ],
-                )?;
-                tx.execute(
-                    "UPDATE memory_dream_batches
-                     SET scope_key = ?1,
-                         device_id = CASE WHEN device_id = ?2 THEN ?3 ELSE device_id END
-                     WHERE scope_key = ?4",
-                    &[
-                        SqlVal::Text(new_key.clone()),
-                        SqlVal::Text(lid.clone()),
-                        SqlVal::Text(nid.clone()),
-                        SqlVal::Text(old_key.clone()),
-                    ],
-                )?;
-
-                // Merge checkpoints preserving highest seq per session_id.
-                let cps = tx.query(
-                    "SELECT session_id, seq FROM memory_checkpoints WHERE scope_key = ?1 LIMIT 500",
-                    &[SqlVal::Text(old_key.clone())],
-                )?;
-                for cp in cps {
-                    let sid = cp.get_str(0)?.to_owned();
-                    let seq = cp.get_i64(1)?;
-                    tx.execute(
-                        "INSERT INTO memory_checkpoints (scope_key, session_id, seq)
-                         VALUES (?1, ?2, ?3)
-                         ON CONFLICT(scope_key, session_id) DO UPDATE SET seq = MAX(seq, excluded.seq)",
-                        &[
-                            SqlVal::Text(new_key.clone()),
-                            SqlVal::Text(sid),
-                            SqlVal::Int(seq),
-                        ],
-                    )?;
-                }
-                tx.execute(
-                    "DELETE FROM memory_checkpoints WHERE scope_key = ?1",
-                    &[SqlVal::Text(old_key.clone())],
-                )?;
-                tx.execute(
-                    "DELETE FROM memory_scopes WHERE key = ?1",
-                    &[SqlVal::Text(old_key)],
-                )?;
-                rebound_scopes += 1;
-            }
-
-            Ok(Some(AdoptDeviceResult {
-                node_id: nid,
-                legacy_device_id: lid,
-                legacy_device_ids: legacy_ids,
-                rebound_sessions,
-                rebound_scopes,
-            }))
-        })
-        .map_err(|_| AuthError::new(500, "internal_error"))?;
-
-    res.ok_or_else(|| AuthError::new(404, "not_found"))
-}
-
 // =========================================================================
 // Cookie-Minted Join Tickets (`pkt_`) & `POST /api/v1/nodes/join`
 // =========================================================================
@@ -378,10 +192,7 @@ pub fn adopt_device<M: Meta>(
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct JoinTicketAdminClient {
-    #[serde(default)]
-    pub spki: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub public_key: Option<String>,
+    pub public_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
     #[serde(default)]
@@ -435,20 +246,16 @@ pub fn create_join_ticket<M: Meta>(
         _ => None,
     };
     let clean_admin = if let Some(mut ac) = req.admin_client {
-        let raw_spki = if !ac.spki.trim().is_empty() {
-            ac.spki.trim().to_owned()
-        } else if let Some(pk) = ac.public_key.as_deref().filter(|s| !s.trim().is_empty()) {
-            pk.trim().to_owned()
-        } else {
+        let raw_spki = ac.public_key.trim();
+        if raw_spki.is_empty() {
             return Err(AuthError::new(400, "invalid_admin_client"));
-        };
-        let spki_bytes = base64_decode(&raw_spki)
+        }
+        let spki_bytes = base64_decode(raw_spki)
             .ok_or_else(|| AuthError::new(400, "invalid_admin_client"))?;
         if spki_bytes.len() != 91 && spki_bytes.len() != 65 {
             return Err(AuthError::new(400, "invalid_admin_client"));
         }
-        ac.spki = base64url_encode(&spki_bytes);
-        ac.public_key = Some(ac.spki.clone());
+        ac.public_key = base64url_encode(&spki_bytes);
         if ac.fingerprint.as_deref().is_none_or(|f| f.trim().is_empty()) {
             ac.fingerprint = Some(sha256_hex(&spki_bytes));
         }
@@ -526,11 +333,8 @@ pub fn create_join_ticket<M: Meta>(
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JoinNodeRequest {
-    #[serde(alias = "pktSecret")]
     pub ticket: String,
-    #[serde(alias = "nodePublicKey", alias = "publicKey")]
-    pub node_spki: String,
-    #[serde(alias = "sig")]
+    pub node_public_key: String,
     pub signature: String,
     #[serde(default)]
     pub name: Option<String>,
@@ -543,55 +347,29 @@ pub struct JoinNodeRequest {
 pub struct JoinNodeResponse {
     pub node_id: String,
     pub name: String,
-    #[serde(default)]
-    pub node_name: String,
-    pub token: String,
-    #[serde(default)]
     pub credential: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_client: Option<JoinTicketAdminClient>,
 }
 
-/// Verifies `signature` against `spki_der` over `SHA-256("pika-node/1 join" || pktSecret || nodeSpki)`.
-/// Supports both WebCrypto single-hash (`subtle.sign({ECDSA, SHA-256}, raw)`) and pre-hashed callers,
-/// and both raw DER bytes and base64url-encoded `nodeSpki` concatenation.
+/// Verifies `signature` against `spki_der` over `SHA-256("pika-node/1 join" || ticket || spki_der)`.
 pub fn verify_join_possession_signature(
     spki_der: &[u8],
-    node_spki_str: &str,
     pkt_secret: &str,
     sig_bytes: &[u8],
 ) -> bool {
     const DOMAIN: &[u8] = b"pika-node/1 join";
-
-    // Variant 1: raw SPKI bytes concatenation
-    let mut raw_bytes_msg = Vec::with_capacity(DOMAIN.len() + pkt_secret.len() + spki_der.len());
-    raw_bytes_msg.extend_from_slice(DOMAIN);
-    raw_bytes_msg.extend_from_slice(pkt_secret.as_bytes());
-    raw_bytes_msg.extend_from_slice(spki_der);
-    if verify_p256_spki_sha256(spki_der, &raw_bytes_msg, sig_bytes) {
-        return true;
-    }
-    let prehash_bytes: [u8; 32] = Sha256::digest(&raw_bytes_msg).into();
-    if verify_p256_spki_sha256(spki_der, &prehash_bytes, sig_bytes) {
-        return true;
-    }
-
-    // Variant 2: UTF-8 base64url `nodeSpki` string concatenation
-    let mut raw_str_msg =
-        Vec::with_capacity(DOMAIN.len() + pkt_secret.len() + node_spki_str.len());
-    raw_str_msg.extend_from_slice(DOMAIN);
-    raw_str_msg.extend_from_slice(pkt_secret.as_bytes());
-    raw_str_msg.extend_from_slice(node_spki_str.as_bytes());
-    if verify_p256_spki_sha256(spki_der, &raw_str_msg, sig_bytes) {
-        return true;
-    }
-    let prehash_str: [u8; 32] = Sha256::digest(&raw_str_msg).into();
-    verify_p256_spki_sha256(spki_der, &prehash_str, sig_bytes)
+    let mut msg = Vec::with_capacity(DOMAIN.len() + pkt_secret.len() + spki_der.len());
+    msg.extend_from_slice(DOMAIN);
+    msg.extend_from_slice(pkt_secret.as_bytes());
+    msg.extend_from_slice(spki_der);
+    let prehash: [u8; 32] = Sha256::digest(&msg).into();
+    verify_p256_spki_sha256(spki_der, &prehash, sig_bytes)
 }
 
 /// Redeems a `pkt_<43_chars>` join ticket (`POST /api/v1/nodes/join`, RFC-004 §3.1.2):
-/// - Verifies P-256 ECDSA possession signature over `SHA-256("pika-node/1 join" || pktSecret || nodeSpki)`
-/// - Provides 60 s idempotent retry for identical `(pktSecret, nodeSpki)`
+/// - Verifies P-256 ECDSA possession signature over `SHA-256("pika-node/1 join" || ticket || spki_der)`
+/// - Provides 60 s idempotent retry for identical `(ticket, nodePublicKey)`
 /// - Mints a unified `pkn_` credential + `nodeId` + optional `adminClient`
 pub fn redeem_join_ticket<M: Meta>(
     meta: &M,
@@ -603,12 +381,12 @@ pub fn redeem_join_ticket<M: Meta>(
     if !is_valid_join_ticket_secret(ticket) {
         return Err(AuthError::new(400, "invalid_ticket"));
     }
-    let node_spki_str = req.node_spki.trim();
-    let spki_der = base64_decode(node_spki_str).ok_or_else(|| AuthError::new(400, "invalid_spki"))?;
+    let spki_der = base64_decode(req.node_public_key.trim())
+        .ok_or_else(|| AuthError::new(400, "invalid_spki"))?;
     let sig_bytes =
         base64_decode(req.signature.trim()).ok_or_else(|| AuthError::new(400, "invalid_signature"))?;
 
-    if !verify_join_possession_signature(&spki_der, node_spki_str, ticket, &sig_bytes) {
+    if !verify_join_possession_signature(&spki_der, ticket, &sig_bytes) {
         return Err(AuthError::new(401, "invalid_signature"));
     }
 
@@ -665,11 +443,8 @@ pub fn redeem_join_ticket<M: Meta>(
                 .or_else(|| req_host.clone())
                 .unwrap_or_else(|| "Node".to_owned());
             let admin_client = stored_meta.and_then(|m| m.admin_client).map(|mut ac| {
-                if ac.public_key.is_none() {
-                    ac.public_key = Some(ac.spki.clone());
-                }
                 if ac.fingerprint.is_none()
-                    && let Some(raw) = base64_decode(ac.spki.trim())
+                    && let Some(raw) = base64_decode(ac.public_key.trim())
                 {
                     ac.fingerprint = Some(sha256_hex(&raw));
                 }
@@ -684,7 +459,6 @@ pub fn redeem_join_ticket<M: Meta>(
                     token_hash: new_pkn_hash.clone(),
                     read_access: false,
                     public_key: Some(canonical_spki.clone()),
-                    legacy_device_ids_json: "[]".to_owned(),
                     created_at: now,
                     last_seen_at: None,
                     last_host: req_host.clone(),
@@ -693,9 +467,7 @@ pub fn redeem_join_ticket<M: Meta>(
 
             let resp = JoinNodeResponse {
                 node_id: new_node_id.clone(),
-                name: final_name.clone(),
-                node_name: final_name,
-                token: new_pkn.clone(),
+                name: final_name,
                 credential: new_pkn,
                 admin_client,
             };

@@ -6,48 +6,80 @@ use pika_core::traits::{IdGen, Meta, MetaReadExt};
 use pika_core::ws_state::{OfflineOwnerRow, RelayOnlineRow};
 use serde_json::{Value, json};
 
+use super::agents::{
+    list_agent_rooms_tx, reconcile_node_agent_tx, reconcile_project_room_tx, remove_node_agent_tx,
+};
 use super::delivery::{
     RejectedRelayEvent, RelayMessageSpec, RoomDeliveryTarget, RoomSendOutcome,
     deliver_direct_message, deliver_room_message, extract_mentions, handle_relay_ack,
     load_mailbox_rows_tx, record_rejected_relay_event, send_mailbox_item,
 };
 use super::helpers::{
-    broadcast_relay_conns, consume_ws_rate_limit, extract_raw_host, is_managed_room_kind,
-    is_reserved_room_prefix, load_device_names, normalize_room_name, room_target_val, send_json,
-    send_sent_rejected, send_unsupported_msg, set_opt, val_bool, val_str, val_str_cap,
-    val_str_list, valid_room_name, valid_session_id,
+    broadcast_relay_conns, consume_ws_rate_limit, extract_raw_host, load_device_names,
+    normalize_room_name, room_target_val, send_json, send_sent_rejected, send_unsupported_msg,
+    set_opt, val_bool, val_str, val_str_cap, val_str_list, valid_room_name, valid_session_id,
 };
 use super::nodes::update_node_hello_tx;
 use super::rooms::{
     RoomMemberUpsert, build_room_summary_from_row_tx, room_kind_tx, upsert_room_member_tx,
 };
-use super::agents::{
-    list_agent_rooms_tx, reconcile_node_agent_tx, reconcile_project_room_tx, remove_node_agent_tx,
-};
 use super::{
     MAILBOX_TTL_MS, RELAY_DEVICE_RATE_PER_MIN, RELAY_MAX_CATALOG_SESSIONS, RELAY_MAX_FRAME_BYTES,
-    RELAY_SESSION_RATE_PER_MIN, WS_CLOSE_RATE_LIMITED, WS_CLOSE_UNAUTHORIZED, WsAttachment, WsKind,
+    RELAY_SESSION_RATE_PER_MIN, WS_CLOSE_RATE_LIMITED, WS_CLOSE_UNAUTHORIZED, WsAttachment,
     WsTransport,
 };
 
-pub fn build_relay_node_welcome(node_id: &str, node_name: &str, transport_version: u8) -> String {
+pub fn build_relay_node_welcome(node_id: &str, node_name: &str) -> String {
     json!({
         "type": "welcome",
         "nodeId": node_id,
         "nodeName": node_name,
         "serverVersion": env!("CARGO_PKG_VERSION"),
-        "transportVersion": transport_version,
+        "transportVersion": 2,
         "maxSessions": RELAY_MAX_CATALOG_SESSIONS,
         "maxFrameBytes": RELAY_MAX_FRAME_BYTES,
     })
     .to_string()
 }
 
+fn check_relay_rate_limits<M: Meta>(
+    meta: &M,
+    transport: &dyn WsTransport,
+    conn_id: &str,
+    node_id: &str,
+    session_id: Option<&str>,
+    now: i64,
+) -> anyhow::Result<bool> {
+    if let Some(sid) = session_id
+        && !consume_ws_rate_limit(
+            meta,
+            &format!("relay_sess:{sid}"),
+            now,
+            RELAY_SESSION_RATE_PER_MIN,
+        )?
+    {
+        transport.close_conn(conn_id, WS_CLOSE_RATE_LIMITED, "session_rate_limited");
+        return Ok(false);
+    }
+    if !consume_ws_rate_limit(
+        meta,
+        &format!("relay_dev:{node_id}"),
+        now,
+        RELAY_DEVICE_RATE_PER_MIN,
+    )? {
+        transport.close_conn(conn_id, WS_CLOSE_RATE_LIMITED, "device_rate_limited");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// Handles multiplexed Relay v2 frames on `/api/relay/v2/connect` (`Bearer pkn_`, `RFC-004` §3.2.4):
 /// - `hello` (optional idempotent metadata update)
 /// - `session.upsert` (batched `<= 64 KiB` frames, up to `512` catalog sessions per node)
 /// - `session.remove` (single or batched session removal)
-/// - `send` (1:1 `toSessionId` AND room `@mentions`)
+/// - `agent.upsert` / `agent.remove` / `agent.sync`
+/// - `send` (1:1 `toSessionId`/`to` AND room `@mentions`)
+/// - `state` / `board_update`
 /// - `ack` (`{ sessionId, messageId }`: removes from `relay_mailbox` strictly after durable receipt)
 /// - `room.join` / `room.leave`
 pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
@@ -73,17 +105,14 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
                 transport.close_conn(&att.conn_id, WS_CLOSE_UNAUTHORIZED, "node_revoked");
                 return Ok(());
             };
-            transport.send_text(
-                &att.conn_id,
-                &build_relay_node_welcome(node_id, &node_name, att.transport_version),
-            );
+            transport.send_text(&att.conn_id, &build_relay_node_welcome(node_id, &node_name));
         }
         "session.upsert" => {
             let entries: Vec<&Value> = if let Some(arr) =
                 val.get("sessions").and_then(Value::as_array)
             {
                 arr.iter().collect()
-            } else if val.get("sessionId").is_some() || val.get("session_id").is_some() {
+            } else if val.get("sessionId").is_some() {
                 vec![val]
             } else {
                 send_json(
@@ -100,15 +129,13 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
 
             let (upserted_count, total_count, pending_msgs, rejected_limit) = meta.tx(|tx| {
                 let Some(node_row) = tx.query_opt(
-                    "SELECT name, legacy_device_ids_json, COALESCE(last_host, 'localhost') FROM nodes WHERE id = ?1",
+                    "SELECT name, COALESCE(last_host, 'localhost') FROM nodes WHERE id = ?1",
                     sql_params!(&nid),
                 )?
                 else {
                     return Ok((0usize, 0usize, Vec::new(), Some("node_revoked")));
                 };
-                let legacy_ids: Vec<String> =
-                    serde_json::from_str(node_row.get_str(1)?).unwrap_or_default();
-                let default_host = node_row.get_str(2)?.to_owned();
+                let default_host = node_row.get_str(1)?.to_owned();
 
                 let mut existing_sids: HashSet<String> = tx
                     .query_col::<String>(
@@ -120,8 +147,8 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
 
                 let mut upserted_sids = Vec::with_capacity(entries.len());
                 for item in &entries {
-                    let Some(sid) = val_str(item, &["sessionId", "session_id", "id"])
-                        .filter(|s| valid_session_id(s))
+                    let Some(sid) =
+                        val_str(item, &["sessionId"]).filter(|s| valid_session_id(s))
                     else {
                         continue;
                     };
@@ -137,18 +164,17 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
                         ));
                     }
 
-                    // Verify ownership (node_id OR adopted legacy_device_ids).
+                    // Verify ownership by canonical `node_id`.
                     if let Some(owner_dev) = tx.query_scalar::<String>(
                         "SELECT device FROM sessions WHERE id = ?1",
                         sql_params!(sid),
                     )? && !owner_dev.is_empty()
                         && owner_dev != nid
-                        && !legacy_ids.iter().any(|l| l == &owner_dev)
                     {
                         continue;
                     }
 
-                    let name = val_str_cap(item, &["name", "label"], 200);
+                    let name = val_str_cap(item, &["name"], 200);
                     let title = val_str_cap(item, &["title"], 200);
                     let cwd = val_str_cap(item, &["cwd"], 1024).unwrap_or_default();
                     let project = val_str_cap(item, &["project"], 255).unwrap_or_default();
@@ -196,8 +222,7 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
                     )?;
 
                     // Optional custom-room memberships carried on session.upsert.
-                    // RFC-008 §4.2.1: silently ignore/strip managed rooms (`kind IN ('workspace', 'project')`)
-                    // so stale node caches or old clients can NEVER re-add moved agents into managed rooms.
+                    // RFC-008 §4.2.1: silently ignore/strip managed rooms (`kind IN ('workspace', 'project')`).
                     if let Some(rooms) = item.get("rooms").and_then(Value::as_array) {
                         for r_val in rooms {
                             if let Some(raw_r) = r_val.as_str() {
@@ -264,7 +289,7 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
             }
         }
         "session.remove" => {
-            let sids = val_str_list(val, "sessionIds", &["sessionId", "session_id"]);
+            let sids = val_str_list(val, "sessionIds", &["sessionId"]);
             let cid = att.conn_id.clone();
             let nid = node_id.clone();
             let removed = meta.tx(|tx| {
@@ -299,7 +324,7 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
             let Some(msg_id) = val_str(val, &["messageId", "id"]) else {
                 return Ok(());
             };
-            let session_id = val_str(val, &["sessionId", "session_id"]);
+            let session_id = val_str(val, &["sessionId", "fromSessionId"]);
             handle_relay_ack(meta, transport, msg_id, session_id, now, true)?;
         }
         "agent.upsert" => {
@@ -339,7 +364,7 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
             send_json(transport, &att.conn_id, &resp);
         }
         "agent.remove" => {
-            let removed = if let Some(aid) = val_str(val, &["agentId", "agent_id"]) {
+            let removed = if let Some(aid) = val_str(val, &["agentId"]) {
                 meta.tx(|tx| remove_node_agent_tx(tx, node_id, aid, now))?
             } else {
                 false
@@ -356,7 +381,7 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let prune_missing = val_bool(val, &["pruneMissing", "prune_missing"]).unwrap_or(false);
+            let prune_missing = val_bool(val, &["pruneMissing"]).unwrap_or(false);
             if agents_arr.len() > RELAY_MAX_CATALOG_SESSIONS {
                 send_json(
                     transport,
@@ -427,7 +452,7 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
             let rname =
                 normalize_room_name(val.get("room").and_then(Value::as_str).unwrap_or(""))
                     .to_owned();
-            let sid = val_str(val, &["sessionId", "session_id"]).unwrap_or("");
+            let sid = val_str(val, &["sessionId"]).unwrap_or("");
             let valid = if msg_type == "room.join" {
                 valid_room_name(&rname) && valid_session_id(sid)
             } else {
@@ -460,64 +485,12 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
                 })?;
             }
         }
-        "send" | "board_update" | "state" => {
-            let keys: &[&str] = if msg_type == "send" {
-                &["fromSessionId", "from_session_id"]
-            } else {
-                &["sessionId", "session_id"]
-            };
-            let mut virtual_att = att.clone();
-            virtual_att.device_id = Some(node_id.clone());
-            virtual_att.session_id = val_str(val, keys).map(str::to_owned);
-            return handle_relay_ws_frame(meta, transport, id_gen, &virtual_att, msg_type, val, now);
-        }
-        _ => send_unsupported_msg(transport, &att.conn_id, msg_type),
-    }
-    Ok(())
-}
-
-pub(super) fn handle_relay_ws_frame<M: Meta>(
-    meta: &M,
-    transport: &dyn WsTransport,
-    id_gen: &dyn IdGen,
-    att: &WsAttachment,
-    msg_type: &str,
-    val: &Value,
-    now: i64,
-) -> anyhow::Result<()> {
-    if let Some(ref sid) = att.session_id
-        && !consume_ws_rate_limit(
-            meta,
-            &format!("relay_sess:{sid}"),
-            now,
-            RELAY_SESSION_RATE_PER_MIN,
-        )?
-    {
-        transport.close_conn(&att.conn_id, WS_CLOSE_RATE_LIMITED, "session_rate_limited");
-        return Ok(());
-    }
-    if let Some(ref did) = att.device_id
-        && !consume_ws_rate_limit(
-            meta,
-            &format!("relay_dev:{did}"),
-            now,
-            RELAY_DEVICE_RATE_PER_MIN,
-        )?
-    {
-        transport.close_conn(&att.conn_id, WS_CLOSE_RATE_LIMITED, "device_rate_limited");
-        return Ok(());
-    }
-
-    match msg_type {
-        "ack" => {
-            let Some(msg_id) = val.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
-            else {
-                return Ok(());
-            };
-            handle_relay_ack(meta, transport, msg_id, att.session_id.as_deref(), now, false)?;
-        }
         "state" => {
-            let Some(ref sid) = att.session_id else {
+            let session_id = val_str(val, &["sessionId", "fromSessionId"]);
+            if !check_relay_rate_limits(meta, transport, &att.conn_id, node_id, session_id, now)? {
+                return Ok(());
+            }
+            let Some(sid) = session_id else {
                 return Ok(());
             };
             let busy_upd = val.get("state").and_then(Value::as_str).map(|s| s == "busy");
@@ -540,360 +513,330 @@ pub(super) fn handle_relay_ws_frame<M: Meta>(
                 Ok(())
             })?;
         }
-        "send" | "relay" | "message" => {
-            let client_id = val.get("clientId").and_then(Value::as_str).map(str::to_owned);
-            let target_sid = ["toSessionId", "to", "to_session_id", "target_session_id"]
-                .iter()
-                .find_map(|k| val.get(*k).and_then(Value::as_str))
-                .map(str::to_owned);
-            let room_name = ["room", "room_id"]
-                .iter()
-                .find_map(|k| val.get(*k).and_then(Value::as_str))
-                .map(str::to_owned);
-            let urgent = val.get("urgent").and_then(Value::as_bool).unwrap_or(false);
-            let reply_to = val.get("replyTo").and_then(Value::as_str).map(str::to_owned);
-            let hops = val.get("hops").and_then(Value::as_i64).unwrap_or(1);
-            let payload_val = val.get("payload").cloned().unwrap_or_else(|| val.clone());
-            let text_str = val
-                .get("text")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| payload_val.to_string());
-
-            let sender_meta = meta.read(|tx| {
-                let dev_id = att.device_id.clone().unwrap_or_else(|| "web".to_owned());
-                let dev_name = tx
-                    .query_scalar::<String>(
-                        "SELECT name FROM nodes WHERE id = ?1",
-                        sql_params!(&dev_id),
-                    )?
-                    .unwrap_or_else(|| dev_id.clone());
-                let online_row = if let Some(ref sid) = att.session_id {
-                    tx.query_opt(
-                        "SELECT name, title, project FROM relay_online WHERE session_id = ?1",
-                        sql_params!(sid),
-                    )?
-                    .map(|r| {
-                        (
-                            r.get_opt_str(0).ok().flatten().map(str::to_owned),
-                            r.get_opt_str(1).ok().flatten().map(str::to_owned),
-                            r.get_opt_str(2).ok().flatten().map(str::to_owned),
-                        )
-                    })
-                } else {
-                    None
-                };
-                Ok((dev_id, dev_name, online_row))
-            })?;
-
-            let from_val = if let Some(ref sid) = att.session_id {
-                let mut f = json!({
-                    "kind": "session",
-                    "sessionId": sid,
-                    "device": sender_meta.0,
-                    "deviceName": sender_meta.1,
-                });
-                if let Some((n, t, p)) = sender_meta.2 {
-                    set_opt(&mut f, "name", n);
-                    set_opt(&mut f, "title", t);
-                    set_opt(&mut f, "project", p.filter(|s| !s.is_empty()));
-                }
-                f
-            } else {
-                json!({ "kind": "web" })
-            };
-            let from_json = from_val.to_string();
-
-            let reject_to_json = if let Some(ref rname_raw) = room_name {
-                room_target_val(normalize_room_name(rname_raw)).to_string()
-            } else if let Some(ref t) = target_sid {
-                json!({ "sessionId": t }).to_string()
-            } else {
-                "{}".to_owned()
-            };
-            let reject_room_opt = room_name
-                .as_deref()
-                .map(normalize_room_name)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-
-            if text_str.len() > 32 * 1024 {
-                record_rejected_relay_event(
-                    meta,
-                    id_gen,
-                    now,
-                    &RejectedRelayEvent {
-                        from_json: &from_json,
-                        to_json: &reject_to_json,
-                        room: reject_room_opt.as_deref(),
-                        reason: "too_large",
-                        urgent,
-                        reply_to: reply_to.as_deref(),
-                        hops,
-                        text: &text_str,
-                    },
-                )?;
-                send_sent_rejected(transport, &att.conn_id, client_id.as_deref(), "too_large");
+        "send" => {
+            let from_session_id = val_str(val, &["fromSessionId"]);
+            if !check_relay_rate_limits(
+                meta,
+                transport,
+                &att.conn_id,
+                node_id,
+                from_session_id,
+                now,
+            )? {
                 return Ok(());
             }
-
-            if let Some(ref t) = target_sid
-                && att.session_id.as_deref() == Some(t.as_str())
-            {
-                record_rejected_relay_event(
-                    meta,
-                    id_gen,
-                    now,
-                    &RejectedRelayEvent {
-                        from_json: &from_json,
-                        to_json: &reject_to_json,
-                        room: None,
-                        reason: "self",
-                        urgent,
-                        reply_to: reply_to.as_deref(),
-                        hops,
-                        text: &text_str,
-                    },
-                )?;
-                send_sent_rejected(transport, &att.conn_id, client_id.as_deref(), "self");
-                return Ok(());
-            }
-
-            if let Some(ref rname_raw) = room_name {
-                let rname = normalize_room_name(rname_raw).to_owned();
-                let room_to_val = room_target_val(&rname);
-                let room_to_json = room_to_val.to_string();
-                if !valid_room_name(&rname) {
-                    record_rejected_relay_event(
-                        meta,
-                        id_gen,
-                        now,
-                        &RejectedRelayEvent {
-                            from_json: &from_json,
-                            to_json: &room_to_json,
-                            room: (!rname.is_empty()).then_some(rname.as_str()),
-                            reason: "invalid",
-                            urgent,
-                            reply_to: reply_to.as_deref(),
-                            hops,
-                            text: &text_str,
-                        },
-                    )?;
-                    send_sent_rejected(transport, &att.conn_id, client_id.as_deref(), "invalid");
-                    return Ok(());
-                }
-
-                let msg_id = id_gen.next_ulid(now);
-                let explicit_mentions: Vec<String> = val
-                    .get("mentions")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(|s| {
-                                s.trim()
-                                    .strip_prefix('@')
-                                    .unwrap_or_else(|| s.trim())
-                                    .to_owned()
-                            })
-                            .filter(|s| !s.is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut tokens = Vec::new();
-                for token in explicit_mentions
-                    .into_iter()
-                    .chain(extract_mentions(&text_str))
-                {
-                    if !tokens
-                        .iter()
-                        .any(|t: &String| t.eq_ignore_ascii_case(&token))
-                    {
-                        tokens.push(token);
-                    }
-                }
-
-                let spec = RelayMessageSpec {
-                    msg_id: &msg_id,
-                    from_val: &from_val,
-                    from_json: &from_json,
-                    text: &text_str,
-                    urgent,
-                    reply_to: reply_to.as_deref(),
-                    hops,
-                    now,
-                };
-                let target = RoomDeliveryTarget {
-                    room: &rname,
-                    to_json: &room_to_json,
-                    sender_sid: att.session_id.as_deref(),
-                    record_reject_events: true,
-                    tokens: &tokens,
-                };
-                match deliver_room_message(meta, transport, id_gen, &target, &spec)? {
-                    RoomSendOutcome::UnknownRoom => {
-                        send_sent_rejected(
-                            transport,
-                            &att.conn_id,
-                            client_id.as_deref(),
-                            "unknown_room",
-                        );
-                    }
-                    RoomSendOutcome::NotMember => {
-                        send_sent_rejected(
-                            transport,
-                            &att.conn_id,
-                            client_id.as_deref(),
-                            "not_member",
-                        );
-                    }
-                    RoomSendOutcome::RoomArchived => {
-                        send_sent_rejected(
-                            transport,
-                            &att.conn_id,
-                            client_id.as_deref(),
-                            "room_archived",
-                        );
-                    }
-                    RoomSendOutcome::Delivered {
-                        notified,
-                        unmatched,
-                    } => {
-                        if let Some(ref cid) = client_id {
-                            let mut sent_frame = json!({
-                                "type": "sent",
-                                "clientId": cid,
-                                "id": msg_id,
-                                "status": "delivered",
-                                "room": rname,
-                                "to": room_to_val,
-                                "notified": notified,
-                            });
-                            if !unmatched.is_empty() {
-                                sent_frame["unmatched"] = json!(unmatched);
-                            }
-                            send_json(transport, &att.conn_id, &sent_frame);
-                        }
-                    }
-                }
-                return Ok(());
-            }
-
-            if let Some(target) = target_sid {
-                let msg_id = id_gen.next_ulid(now);
-                let to_val = json!({ "sessionId": target });
-                let to_json = to_val.to_string();
-                let spec = RelayMessageSpec {
-                    msg_id: &msg_id,
-                    from_val: &from_val,
-                    from_json: &from_json,
-                    text: &text_str,
-                    urgent,
-                    reply_to: reply_to.as_deref(),
-                    hops,
-                    now,
-                };
-                deliver_direct_message(
-                    meta,
-                    transport,
-                    &target,
-                    &to_json,
-                    (att.kind != WsKind::RelayNode).then_some(att.conn_id.as_str()),
-                    val.get("payload").map(|_| &payload_val),
-                    &spec,
-                )?;
-                if let Some(ref cid) = client_id {
-                    send_json(
-                        transport,
-                        &att.conn_id,
-                        &json!({
-                            "type": "sent",
-                            "clientId": cid,
-                            "id": msg_id,
-                            "status": "queued",
-                            "to": to_val,
-                        }),
-                    );
-                }
-            } else {
-                let out_frame = json!({
-                    "type": "message",
-                    "from_session_id": att.session_id,
-                    "from": from_val,
-                    "text": text_str,
-                    "payload": payload_val,
-                    "ts": now,
-                    "sentAt": now,
-                })
-                .to_string();
-                broadcast_relay_conns(transport, &att.conn_id, &out_frame);
-            }
+            handle_relay_v2_send(
+                meta,
+                transport,
+                id_gen,
+                &att.conn_id,
+                node_id,
+                from_session_id,
+                val,
+                now,
+            )?;
         }
         "board_update" => {
-            let sid_key = att
-                .session_id
-                .clone()
-                .or_else(|| {
-                    val.get("session_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| "default".to_owned());
-            let dev_name = att.device_id.clone().unwrap_or_else(|| "owner".to_owned());
+            let session_id = val_str(val, &["sessionId", "fromSessionId"]);
+            if !check_relay_rate_limits(meta, transport, &att.conn_id, node_id, session_id, now)? {
+                return Ok(());
+            }
+            let sid_key = session_id.unwrap_or("default");
             let data = val.get("cards").or_else(|| val.get("data")).unwrap_or(val);
             let cards_json = data.to_string();
             meta.tx(|tx| {
                 tx.execute(
                     "INSERT INTO relay_boards (session_id, device, updated_at, received_at, cards_json) VALUES (?1, ?2, ?3, ?3, ?4) ON CONFLICT(session_id) DO UPDATE SET cards_json = excluded.cards_json, updated_at = excluded.updated_at, received_at = excluded.received_at",
-                    sql_params!(&sid_key, &dev_name, now, &cards_json),
+                    sql_params!(sid_key, node_id, now, &cards_json),
                 )?;
                 Ok(())
             })?;
             let bcast = json!({
                 "type": "board_update",
-                "from_session_id": att.session_id,
+                "fromSessionId": session_id,
                 "data": data,
                 "ts": now,
             })
             .to_string();
             broadcast_relay_conns(transport, &att.conn_id, &bcast);
         }
-        "room.join" | "room.leave" | "room.create" | "room.delete" | "room_join" | "room_leave"
-        | "room_create" | "room_delete" => {
-            let raw_room = val
-                .get("room")
-                .or_else(|| val.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let rname = normalize_room_name(raw_room).to_owned();
-            let room_kind = if !rname.is_empty() {
-                meta.read(|tx| room_kind_tx(tx, &rname))?
-            } else {
-                None
-            };
-            if room_kind.as_deref().is_some_and(is_managed_room_kind) {
-                send_json(
-                    transport,
-                    &att.conn_id,
-                    &json!({ "type": "error", "code": "managed_room", "room": rname }),
-                );
-            } else if room_kind.is_none()
-                && is_reserved_room_prefix(&rname)
-                && matches!(
-                    msg_type,
-                    "room.join" | "room.create" | "room_join" | "room_create"
+        _ => send_unsupported_msg(transport, &att.conn_id, msg_type),
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_relay_v2_send<M: Meta>(
+    meta: &M,
+    transport: &dyn WsTransport,
+    id_gen: &dyn IdGen,
+    conn_id: &str,
+    node_id: &str,
+    from_session_id: Option<&str>,
+    val: &Value,
+    now: i64,
+) -> anyhow::Result<()> {
+    let client_id = val.get("clientId").and_then(Value::as_str).map(str::to_owned);
+    let target_sid = val_str(val, &["toSessionId", "to"]).map(str::to_owned);
+    let room_name = val_str(val, &["room"]).map(str::to_owned);
+    let urgent = val.get("urgent").and_then(Value::as_bool).unwrap_or(false);
+    let reply_to = val.get("replyTo").and_then(Value::as_str).map(str::to_owned);
+    let hops = val.get("hops").and_then(Value::as_i64).unwrap_or(1);
+    let payload_val = val.get("payload").cloned().unwrap_or_else(|| val.clone());
+    let text_str = val
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| payload_val.to_string());
+
+    let sender_meta = meta.read(|tx| {
+        let dev_name = tx
+            .query_scalar::<String>("SELECT name FROM nodes WHERE id = ?1", sql_params!(node_id))?
+            .unwrap_or_else(|| node_id.to_owned());
+        let online_row = if let Some(sid) = from_session_id {
+            tx.query_opt(
+                "SELECT name, title, project FROM relay_online WHERE session_id = ?1",
+                sql_params!(sid),
+            )?
+            .map(|r| {
+                (
+                    r.get_opt_str(0).ok().flatten().map(str::to_owned),
+                    r.get_opt_str(1).ok().flatten().map(str::to_owned),
+                    r.get_opt_str(2).ok().flatten().map(str::to_owned),
                 )
+            })
+        } else {
+            None
+        };
+        Ok((dev_name, online_row))
+    })?;
+
+    let from_val = if let Some(sid) = from_session_id {
+        let mut f = json!({
+            "kind": "session",
+            "sessionId": sid,
+            "device": node_id,
+            "deviceName": sender_meta.0,
+        });
+        if let Some((n, t, p)) = sender_meta.1 {
+            set_opt(&mut f, "name", n);
+            set_opt(&mut f, "title", t);
+            set_opt(&mut f, "project", p.filter(|s| !s.is_empty()));
+        }
+        f
+    } else {
+        json!({ "kind": "web" })
+    };
+    let from_json = from_val.to_string();
+
+    let reject_to_json = if let Some(ref rname_raw) = room_name {
+        room_target_val(normalize_room_name(rname_raw)).to_string()
+    } else if let Some(ref t) = target_sid {
+        json!({ "sessionId": t }).to_string()
+    } else {
+        "{}".to_owned()
+    };
+    let reject_room_opt = room_name
+        .as_deref()
+        .map(normalize_room_name)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if text_str.len() > 32 * 1024 {
+        record_rejected_relay_event(
+            meta,
+            id_gen,
+            now,
+            &RejectedRelayEvent {
+                from_json: &from_json,
+                to_json: &reject_to_json,
+                room: reject_room_opt.as_deref(),
+                reason: "too_large",
+                urgent,
+                reply_to: reply_to.as_deref(),
+                hops,
+                text: &text_str,
+            },
+        )?;
+        send_sent_rejected(transport, conn_id, client_id.as_deref(), "too_large");
+        return Ok(());
+    }
+
+    if let Some(ref t) = target_sid
+        && from_session_id == Some(t.as_str())
+    {
+        record_rejected_relay_event(
+            meta,
+            id_gen,
+            now,
+            &RejectedRelayEvent {
+                from_json: &from_json,
+                to_json: &reject_to_json,
+                room: None,
+                reason: "self",
+                urgent,
+                reply_to: reply_to.as_deref(),
+                hops,
+                text: &text_str,
+            },
+        )?;
+        send_sent_rejected(transport, conn_id, client_id.as_deref(), "self");
+        return Ok(());
+    }
+
+    if let Some(ref rname_raw) = room_name {
+        let rname = normalize_room_name(rname_raw).to_owned();
+        let room_to_val = room_target_val(&rname);
+        let room_to_json = room_to_val.to_string();
+        if !valid_room_name(&rname) {
+            record_rejected_relay_event(
+                meta,
+                id_gen,
+                now,
+                &RejectedRelayEvent {
+                    from_json: &from_json,
+                    to_json: &room_to_json,
+                    room: (!rname.is_empty()).then_some(rname.as_str()),
+                    reason: "invalid",
+                    urgent,
+                    reply_to: reply_to.as_deref(),
+                    hops,
+                    text: &text_str,
+                },
+            )?;
+            send_sent_rejected(transport, conn_id, client_id.as_deref(), "invalid");
+            return Ok(());
+        }
+
+        let msg_id = id_gen.next_ulid(now);
+        let explicit_mentions: Vec<String> = val
+            .get("mentions")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| {
+                        s.trim()
+                            .strip_prefix('@')
+                            .unwrap_or_else(|| s.trim())
+                            .to_owned()
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut tokens = Vec::new();
+        for token in explicit_mentions
+            .into_iter()
+            .chain(extract_mentions(&text_str))
+        {
+            if !tokens
+                .iter()
+                .any(|t: &String| t.eq_ignore_ascii_case(&token))
             {
-                send_json(
-                    transport,
-                    &att.conn_id,
-                    &json!({ "type": "error", "code": "reserved_room_prefix", "room": rname }),
-                );
-            } else {
-                send_unsupported_msg(transport, &att.conn_id, msg_type);
+                tokens.push(token);
             }
         }
-        _ => send_unsupported_msg(transport, &att.conn_id, msg_type),
+
+        let spec = RelayMessageSpec {
+            msg_id: &msg_id,
+            from_val: &from_val,
+            from_json: &from_json,
+            text: &text_str,
+            urgent,
+            reply_to: reply_to.as_deref(),
+            hops,
+            now,
+        };
+        let target = RoomDeliveryTarget {
+            room: &rname,
+            to_json: &room_to_json,
+            sender_sid: from_session_id,
+            record_reject_events: true,
+            tokens: &tokens,
+        };
+        match deliver_room_message(meta, transport, id_gen, &target, &spec)? {
+            RoomSendOutcome::UnknownRoom => {
+                send_sent_rejected(transport, conn_id, client_id.as_deref(), "unknown_room");
+            }
+            RoomSendOutcome::NotMember => {
+                send_sent_rejected(transport, conn_id, client_id.as_deref(), "not_member");
+            }
+            RoomSendOutcome::RoomArchived => {
+                send_sent_rejected(transport, conn_id, client_id.as_deref(), "room_archived");
+            }
+            RoomSendOutcome::Delivered {
+                notified,
+                unmatched,
+            } => {
+                if let Some(ref cid) = client_id {
+                    let mut sent_frame = json!({
+                        "type": "sent",
+                        "clientId": cid,
+                        "id": msg_id,
+                        "status": "delivered",
+                        "room": rname,
+                        "to": room_to_val,
+                        "notified": notified,
+                    });
+                    if !unmatched.is_empty() {
+                        sent_frame["unmatched"] = json!(unmatched);
+                    }
+                    send_json(transport, conn_id, &sent_frame);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(target) = target_sid {
+        let msg_id = id_gen.next_ulid(now);
+        let to_val = json!({ "sessionId": target });
+        let to_json = to_val.to_string();
+        let spec = RelayMessageSpec {
+            msg_id: &msg_id,
+            from_val: &from_val,
+            from_json: &from_json,
+            text: &text_str,
+            urgent,
+            reply_to: reply_to.as_deref(),
+            hops,
+            now,
+        };
+        deliver_direct_message(
+            meta,
+            transport,
+            &target,
+            &to_json,
+            None,
+            val.get("payload").map(|_| &payload_val),
+            &spec,
+        )?;
+        if let Some(ref cid) = client_id {
+            send_json(
+                transport,
+                conn_id,
+                &json!({
+                    "type": "sent",
+                    "clientId": cid,
+                    "id": msg_id,
+                    "status": "queued",
+                    "to": to_val,
+                }),
+            );
+        }
+    } else {
+        let out_frame = json!({
+            "type": "message",
+            "fromSessionId": from_session_id,
+            "from": from_val,
+            "text": text_str,
+            "payload": payload_val,
+            "ts": now,
+            "sentAt": now,
+        })
+        .to_string();
+        broadcast_relay_conns(transport, conn_id, &out_frame);
     }
     Ok(())
 }

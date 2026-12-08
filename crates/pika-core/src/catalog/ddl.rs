@@ -21,7 +21,7 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "relay_events",
     "relay_mailbox",
     "relay_boards",
-    "deck_projects",
+    "workspace_projects",
     "visitor_day_key",
     "visitor_views",
     "owner_tokens",
@@ -35,7 +35,6 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "node_agents",
     "agent_sessions",
     "project_key_rebinds",
-    "published_project_conflicts",
     "bots",
     "bot_automations",
     "bot_webhooks",
@@ -93,7 +92,6 @@ CREATE TABLE IF NOT EXISTS nodes (
     token_hash TEXT NOT NULL UNIQUE,
     read_access INTEGER NOT NULL DEFAULT 0,
     public_key TEXT,
-    legacy_device_ids_json TEXT NOT NULL DEFAULT '[]',
     created_at INTEGER NOT NULL,
     last_seen_at INTEGER,
     last_host TEXT
@@ -297,7 +295,7 @@ CREATE TABLE IF NOT EXISTS relay_boards (
     cards_json TEXT NOT NULL
 ) WITHOUT ROWID;
 
-CREATE TABLE IF NOT EXISTS deck_projects (
+CREATE TABLE IF NOT EXISTS workspace_projects (
     key TEXT PRIMARY KEY,
     name TEXT,
     collapsed INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1)),
@@ -427,12 +425,6 @@ CREATE TABLE IF NOT EXISTS project_key_rebinds (
     from_key TEXT PRIMARY KEY,
     to_key TEXT NOT NULL,
     rebound_at INTEGER NOT NULL
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS published_project_conflicts (
-    legacy_name TEXT PRIMARY KEY,
-    candidates_json TEXT NOT NULL,
-    detected_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS bots (
@@ -869,9 +861,7 @@ CREATE TABLE IF NOT EXISTS retired_objects (
     delete_after INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS retired_objects_due ON retired_objects(delete_after, id);
-"#;
 
-pub const CATALOG_RFC008_INDEXES_SQL: &str = r#"
 CREATE UNIQUE INDEX IF NOT EXISTS idx_relay_rooms_workspace ON relay_rooms (workspace_id) WHERE workspace_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_relay_rooms_project ON relay_rooms (project_key) WHERE project_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_relay_rooms_kind_archived ON relay_rooms (kind, archived_at);

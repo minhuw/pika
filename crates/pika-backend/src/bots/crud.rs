@@ -35,27 +35,27 @@ pub struct CreateBotRequest {
     pub description: Option<String>,
     #[serde(default)]
     pub avatar: Option<String>,
-    #[serde(default, alias = "host_node_id")]
+    #[serde(default)]
     pub host_node_id: Option<String>,
-    #[serde(default, alias = "soul_md")]
+    #[serde(default)]
     pub soul_md: Option<String>,
-    #[serde(default, alias = "memory_md")]
+    #[serde(default)]
     pub memory_md: Option<String>,
-    #[serde(default, alias = "permission_mode")]
+    #[serde(default)]
     pub permission_mode: Option<String>,
-    #[serde(default, alias = "default_model")]
+    #[serde(default)]
     pub default_model: Option<String>,
-    #[serde(default, alias = "default_thinking")]
+    #[serde(default)]
     pub default_thinking: Option<String>,
-    #[serde(default, alias = "default_cwd")]
+    #[serde(default)]
     pub default_cwd: Option<String>,
     #[serde(default)]
     pub tools: Option<Value>,
     #[serde(default)]
     pub chatrooms: Option<Vec<String>>,
-    #[serde(default, alias = "look_around")]
+    #[serde(default)]
     pub look_around: Option<Value>,
-    #[serde(default, alias = "memory_upkeep")]
+    #[serde(default)]
     pub memory_upkeep: Option<Value>,
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -70,25 +70,25 @@ pub struct PatchBotRequest {
     pub description: Option<String>,
     #[serde(default)]
     pub avatar: Option<String>,
-    #[serde(default, alias = "soul_md")]
+    #[serde(default)]
     pub soul_md: Option<String>,
-    #[serde(default, alias = "memory_md")]
+    #[serde(default)]
     pub memory_md: Option<String>,
-    #[serde(default, alias = "permission_mode")]
+    #[serde(default)]
     pub permission_mode: Option<String>,
-    #[serde(default, alias = "default_model")]
+    #[serde(default)]
     pub default_model: PatchField<String>,
-    #[serde(default, alias = "default_thinking")]
+    #[serde(default)]
     pub default_thinking: PatchField<String>,
-    #[serde(default, alias = "default_cwd")]
+    #[serde(default)]
     pub default_cwd: PatchField<String>,
     #[serde(default)]
     pub tools: Option<Value>,
     #[serde(default)]
     pub chatrooms: Option<Vec<String>>,
-    #[serde(default, alias = "look_around")]
+    #[serde(default)]
     pub look_around: Option<Value>,
-    #[serde(default, alias = "memory_upkeep")]
+    #[serde(default)]
     pub memory_upkeep: Option<Value>,
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -97,7 +97,7 @@ pub struct PatchBotRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MoveBotRequest {
-    #[serde(default, alias = "host_node_id")]
+    #[serde(default)]
     pub host_node_id: Option<String>,
 }
 
@@ -107,23 +107,22 @@ pub struct CreateAutomationRequest {
     pub name: String,
     #[serde(default)]
     pub prompt: String,
-    #[serde(alias = "trigger_kind")]
     pub trigger_kind: String,
-    #[serde(default, alias = "schedule_spec")]
+    #[serde(default)]
     pub schedule_spec: Option<String>,
     #[serde(default)]
     pub timezone: Option<String>,
-    #[serde(default, alias = "event_filter")]
+    #[serde(default)]
     pub event_filter: Option<Value>,
-    #[serde(default, alias = "permission_mode")]
+    #[serde(default)]
     pub permission_mode: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
-    #[serde(default, alias = "missed_run_grace_min")]
+    #[serde(default)]
     pub missed_run_grace_min: Option<i64>,
-    #[serde(default, alias = "max_turns")]
+    #[serde(default)]
     pub max_turns: Option<i64>,
 }
 
@@ -134,23 +133,23 @@ pub struct PatchAutomationRequest {
     pub name: Option<String>,
     #[serde(default)]
     pub prompt: Option<String>,
-    #[serde(default, alias = "trigger_kind")]
+    #[serde(default)]
     pub trigger_kind: Option<String>,
-    #[serde(default, alias = "schedule_spec")]
+    #[serde(default)]
     pub schedule_spec: Option<String>,
     #[serde(default)]
     pub timezone: Option<String>,
-    #[serde(default, alias = "event_filter")]
+    #[serde(default)]
     pub event_filter: Option<Value>,
-    #[serde(default, alias = "permission_mode")]
+    #[serde(default)]
     pub permission_mode: PatchField<String>,
     #[serde(default)]
     pub cwd: PatchField<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
-    #[serde(default, alias = "missed_run_grace_min")]
+    #[serde(default)]
     pub missed_run_grace_min: Option<i64>,
-    #[serde(default, alias = "max_turns")]
+    #[serde(default)]
     pub max_turns: Option<i64>,
 }
 

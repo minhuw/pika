@@ -16,7 +16,7 @@ use crate::ui::user_mount_base;
 use super::DispatchEnv;
 use super::http::{
     DispatchEffects, HttpRequest, HttpResponse, bad_request_msg, is_single_segment, map_auth_err,
-    or_ret, or_ret_some, parse_memory_json, pct_decode, qp_any, resp_mem, strip_api_prefix,
+    or_ret, or_ret_some, parse_memory_json, pct_decode, resp_mem, strip_api_prefix,
 };
 use super::read_routes::dispatch_read_routes;
 
@@ -121,10 +121,10 @@ where
             resp_mem(handle_view_memory_with_key(
                 env.meta,
                 &node.node_id,
-                qp_any(&qp, &["projectKey", "project_key"]),
+                qp.get("projectKey").map(String::as_str),
                 qp.get("project").map(String::as_str),
                 qp.get("repository").map(String::as_str),
-                qp_any(&qp, &["projectRoot", "project_root"]),
+                qp.get("projectRoot").map(String::as_str),
                 mode,
             ))
         }
@@ -145,10 +145,10 @@ where
                 qp.get("scope").map(String::as_str),
                 qp.get("category").map(String::as_str),
                 qp.get("tier").map(String::as_str),
-                qp_any(&qp, &["projectKey", "project_key"]),
+                qp.get("projectKey").map(String::as_str),
                 qp.get("repository").map(String::as_str),
                 qp.get("project").map(String::as_str),
-                qp_any(&qp, &["projectRoot", "project_root"]),
+                qp.get("projectRoot").map(String::as_str),
                 limit,
             ))
         }

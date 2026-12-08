@@ -845,7 +845,7 @@ pub async fn reindex_user<M: Meta, O: Objects>(
 
         // Clear strictly the derived tables listed in `catalog::REINDEX_CLEAR_TABLES`;
         // non-derived tables (`workspaces`, `node_agents`, `agent_sessions`,
-        // `project_key_rebinds`, `published_project_conflicts`, `relay_*`, `memory_*`, etc.)
+        // `project_key_rebinds`, `workspace_projects`, `relay_*`, `memory_*`, etc.)
         // are NEVER cleared by `pika reindex`.
         for table in catalog::REINDEX_CLEAR_TABLES {
             tx.execute(&format!("DELETE FROM {table}"), &[])?;

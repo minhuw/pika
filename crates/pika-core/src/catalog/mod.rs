@@ -44,9 +44,7 @@ pub use bots::{
     touch_bot_automation_run, touch_bot_webhook_delivery, update_bot, update_bot_automation,
     update_bot_need, update_bot_run, update_bot_webhook, upsert_bot_need, upsert_bot_run,
 };
-pub use ddl::{
-    CATALOG_RFC008_INDEXES_SQL, CATALOG_SCHEMA_SQL, NON_DERIVED_TABLES, REINDEX_CLEAR_TABLES,
-};
+pub use ddl::{CATALOG_SCHEMA_SQL, NON_DERIVED_TABLES, REINDEX_CLEAR_TABLES};
 pub use nodes::{
     JoinTicketRow, NodeRow, OwnerTokenRow, PendingNodeDeleteRow, channels_for_owner_token,
     claim_join_ticket, delete_node_channel, delete_node_channels_for_conn, delete_owner_token,
@@ -59,15 +57,11 @@ pub use nodes::{
     upsert_relay_online, upsert_relay_remembered, upsert_ws_rate_limit,
 };
 pub use schema::{
-    PublishedMigrationReport, PublishedProjectConflictRow, SETTING_CATALOG_REV,
-    SETTING_DERIVED_GENERATION, SETTING_FLUSHED_HOT_SEQ, SETTING_PRICE_GEN,
-    SETTING_PUBLISHED_PROJECTS, SETTING_TOMBSTONE_GEN, bump_catalog_rev,
-    bump_derived_generation, bump_u64_setting, delete_published_project_conflict,
-    distinct_project_keys_for_name, get_blob_setting, get_published_project_conflict,
-    get_published_projects, get_u64_setting, init_schema, init_schema_at,
-    is_session_published, list_published_project_conflicts, migrate_published_projects_tx,
-    resolve_project_key_rebind, set_blob_setting, set_published_projects, set_u64_setting,
-    upgrade_rfc008_data_tx, upsert_project_key_rebind, upsert_published_project_conflict,
+    SETTING_CATALOG_REV, SETTING_DERIVED_GENERATION, SETTING_FLUSHED_HOT_SEQ, SETTING_PRICE_GEN,
+    SETTING_PUBLISHED_PROJECTS, SETTING_TOMBSTONE_GEN, bump_catalog_rev, bump_derived_generation,
+    bump_u64_setting, get_blob_setting, get_published_projects, get_u64_setting, init_schema,
+    is_session_published, resolve_project_key_rebind, set_blob_setting, set_published_projects,
+    set_u64_setting, upsert_project_key_rebind,
 };
 pub use search::{
     DeadDocRow, DeadUptoRow, FlushLeaseRow, IndexSegmentRow, SearchHotRow,

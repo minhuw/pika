@@ -198,32 +198,20 @@ pub fn bare_model(id: &str) -> &str {
     if name.is_empty() { id } else { name }
 }
 
-/// The repository visible in a managed worktree path, for uploads that predate client-side Git discovery.
-pub fn worktree_project(path: &str) -> Option<&str> {
+/// If `path` is inside a managed `.git/herder/worktrees/<name>` worktree,
+/// returns the main checkout root path prefix before `/.git/herder/worktrees/`.
+pub fn worktree_root(path: &str) -> Option<&str> {
     let parts: Vec<_> = path.split(['/', '\\']).filter(|part| !part.is_empty()).collect();
     if parts.iter().any(|part| matches!(*part, "." | "..")) {
         return None;
     }
-    parts.windows(5).rev().find_map(|parts| {
-        (parts[1] == ".git"
-            && matches!(parts[2], "superagent" | "herder")
-            && parts[3] == "worktrees"
-            && valid_project(parts[0]))
-        .then_some(parts[0])
-    })
-}
-
-/// If `path` is inside a managed `.git/(superagent|herder)/worktrees/<name>` worktree,
-/// returns the main checkout root path prefix before `/.git/...`.
-pub fn worktree_root(path: &str) -> Option<&str> {
-    worktree_project(path)?;
-    // Locate the rightmost `/.git/(superagent|herder)/worktrees/` (or Windows backslash equivalent).
-    for marker in [
-        "/.git/superagent/worktrees/",
-        "/.git/herder/worktrees/",
-        "\\.git\\superagent\\worktrees\\",
-        "\\.git\\herder\\worktrees\\",
-    ] {
+    let has_valid_herder_worktree = parts.windows(5).rev().any(|w| {
+        w[1] == ".git" && w[2] == "herder" && w[3] == "worktrees" && valid_project(w[0])
+    });
+    if !has_valid_herder_worktree {
+        return None;
+    }
+    for marker in ["/.git/herder/worktrees/", "\\.git\\herder\\worktrees\\"] {
         if let Some(pos) = path.rfind(marker)
             && pos > 0
         {
@@ -306,16 +294,6 @@ pub fn is_canonical_local_project_key(key: &str) -> bool {
         && !node_id.chars().any(|c| c.is_control() || c.is_whitespace() || c == ':')
         && hash.len() == 16
         && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-pub fn is_legacy_local_project_key(key: &str) -> bool {
-    let Some(rest) = key.strip_prefix("local:") else {
-        return false;
-    };
-    let Some((proj, dev)) = rest.rsplit_once('@') else {
-        return false;
-    };
-    valid_project(proj) && !dev.is_empty() && dev.len() <= 128 && !dev.chars().any(char::is_control)
 }
 
 pub fn is_canonical_project_key(key: &str) -> bool {
@@ -442,28 +420,26 @@ mod tests {
     }
 
     #[test]
-    fn managed_worktree_paths_identify_the_repository() {
-        for (path, project) in [
-            ("/home/me/thesis/.git/superagent/worktrees/2-fix-fig-2-1-colours-to-current-fig-1-2", "thesis"),
-            ("/home/me/thesis/.git/superagent/worktrees/2-fix/src/figures/", "thesis"),
-            ("/home/me/widgets/.git/herder/worktrees/run-1/step-1/src", "widgets"),
-            (r"C:\code\my repo\.git\superagent\worktrees\2-fix\src", "my repo"),
-            ("/code/仓库/.git/superagent/worktrees/task", "仓库"),
-            ("/code/outer/.git/superagent/worktrees/task/inner/.git/herder/worktrees/run/step", "inner"),
+    fn managed_herder_worktree_roots() {
+        for (path, root) in [
+            ("/home/me/widgets/.git/herder/worktrees/run-1/step-1/src", "/home/me/widgets"),
+            (r"C:\code\my repo\.git\herder\worktrees\run-1\src", r"C:\code\my repo"),
+            ("/code/仓库/.git/herder/worktrees/task", "/code/仓库"),
+            ("/code/outer/.git/herder/worktrees/task/inner/.git/herder/worktrees/run/step", "/code/outer/.git/herder/worktrees/task/inner"),
         ] {
-            assert_eq!(worktree_project(path), Some(project), "{path}");
+            assert_eq!(worktree_root(path), Some(root), "{path}");
         }
         for path in [
             "/code/widgets-feature/src",
             "/tmp/pi-agent-abcd",
-            "/code/widgets/superagent/worktrees/task",
+            "/code/widgets/herder/worktrees/task",
             "/code/widgets/.git/unknown/worktrees/task",
-            "/code/widgets/.git/superagent/worktrees",
+            "/code/widgets/.git/herder/worktrees",
             "/code/widgets/.git/modules/sub",
-            "/.git/superagent/worktrees/task",
-            "/code/widgets/.git/superagent/worktrees/task/../../other",
+            "/.git/herder/worktrees/task",
+            "/code/widgets/.git/herder/worktrees/task/../../other",
         ] {
-            assert_eq!(worktree_project(path), None, "{path}");
+            assert_eq!(worktree_root(path), None, "{path}");
         }
     }
 

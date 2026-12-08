@@ -179,7 +179,7 @@ pub async fn drive_socket(
                         let text = text.to_string();
                         let max_bytes = match kind {
                             WsKind::NodeAgent | WsKind::NodeBrowser => NODE_MAX_FRAME_BYTES,
-                            WsKind::RelayNode | WsKind::RelayBrowser => RELAY_MAX_FRAME_BYTES,
+                            WsKind::RelayNode => RELAY_MAX_FRAME_BYTES,
                         };
                         if text.len() > max_bytes {
                             user.ws.close_conn(&conn_id, WS_CLOSE_BAD_FRAME, "frame_too_large");

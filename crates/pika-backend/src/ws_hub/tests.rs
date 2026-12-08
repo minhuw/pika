@@ -177,7 +177,6 @@ fn make_att(conn_id: &str, kind: WsKind) -> WsAttachment {
         accepted_at_ms: 1,
         last_seen_ms: 1,
         hello_done: true,
-        transport_version: 2,
         device_id: None,
         node_id: None,
         session_id: None,

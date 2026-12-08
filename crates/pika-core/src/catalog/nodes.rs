@@ -279,31 +279,29 @@ pub struct NodeRow {
     pub token_hash: String,
     pub read_access: bool,
     pub public_key: Option<String>,
-    pub legacy_device_ids_json: String,
     pub created_at: i64,
     pub last_seen_at: Option<i64>,
     pub last_host: Option<String>,
 }
 
 const NODE_COLS: &str =
-    "id, name, token_hash, read_access, public_key, legacy_device_ids_json, created_at, last_seen_at, last_host";
+    "id, name, token_hash, read_access, public_key, created_at, last_seen_at, last_host";
 
 fn node_from_row(r: &SqlRow) -> Result<NodeRow> {
     decode_row!(r => NodeRow {
-        id, name, token_hash, read_access, public_key, legacy_device_ids_json, created_at, last_seen_at, last_host,
+        id, name, token_hash, read_access, public_key, created_at, last_seen_at, last_host,
     })
 }
 
 pub fn insert_node(tx: &mut dyn MetaTx, node: &NodeRow) -> Result<()> {
     tx.execute(
-        &format!("INSERT INTO nodes ({NODE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
+        &format!("INSERT INTO nodes ({NODE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
         sql_params!(
             &node.id,
             &node.name,
             &node.token_hash,
             node.read_access,
             node.public_key.as_deref(),
-            &node.legacy_device_ids_json,
             node.created_at,
             node.last_seen_at,
             node.last_host.as_deref(),

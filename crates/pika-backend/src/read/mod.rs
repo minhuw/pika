@@ -35,10 +35,8 @@ pub use herder::{
 };
 pub use publishing::{
     AdoptLocalCandidate, AdoptLocalProjectRequest, AdoptLocalProjectResponse,
-    PatchPublishingRequest, Publishing, PublishingConflict, PublishingProject,
-    ResolvePublishingConflictRequest, handle_adopt_local_project,
-    handle_dismiss_publishing_conflict, handle_get_publishing, handle_get_publishing_conflicts,
-    handle_list_adopt_candidates, handle_patch_publishing, handle_resolve_publishing_conflict,
+    PatchPublishingRequest, Publishing, PublishingProject, handle_adopt_local_project,
+    handle_get_publishing, handle_list_adopt_candidates, handle_patch_publishing,
 };
 pub use search::{SearchQuery, handle_search};
 pub use sessions::{
@@ -104,17 +102,6 @@ impl ReadError {
             busy_search: false,
             body: Some(Box::new(body)),
         }
-    }
-
-    pub fn ambiguous_project(candidates: Vec<String>) -> Self {
-        Self::with_body(
-            409,
-            "ambiguous_project",
-            json!({
-                "error": "ambiguous_project",
-                "candidates": candidates,
-            }),
-        )
     }
 
     pub fn not_found() -> Self {
@@ -201,28 +188,15 @@ pub fn load_published_projects_tx(tx: &dyn MetaRead) -> anyhow::Result<BTreeSet<
     get_published_projects(tx)
 }
 
-pub fn is_project_visible_in_scope(
-    published: &BTreeSet<String>,
-    project: Option<&str>,
-    scope: ReadScope,
-) -> bool {
-    if scope != ReadScope::Public {
-        return true;
-    }
-    let proj = project.unwrap_or("");
-    !proj.is_empty() && published.contains(proj)
-}
-
 pub fn is_session_visible_in_scope(
     published: &BTreeSet<String>,
     project_key: Option<&str>,
-    project: Option<&str>,
     scope: ReadScope,
 ) -> bool {
     if scope != ReadScope::Public {
         return true;
     }
-    catalog::is_session_published(published, project_key, project)
+    catalog::is_session_published(published, project_key)
 }
 
 fn is_session_hidden_tx(tx: &dyn MetaRead, sid: i64, ext_id: &str) -> anyhow::Result<bool> {
@@ -238,14 +212,13 @@ fn is_row_visible_in_scope(
     sid: i64,
     ext_id: &str,
     project_key: Option<&str>,
-    project: Option<&str>,
     scope: ReadScope,
 ) -> anyhow::Result<bool> {
     if scope == ReadScope::Owner {
         return Ok(true);
     }
     Ok(!is_session_hidden_tx(tx, sid, ext_id)?
-        && is_session_visible_in_scope(published, project_key, project, scope))
+        && is_session_visible_in_scope(published, project_key, scope))
 }
 
 fn verify_session_visible_tx(
@@ -269,16 +242,8 @@ fn verify_session_visible_tx(
     );
     if scope != ReadScope::Owner {
         let published = load_published_projects_tx(tx).map_err(ReadError::from_err)?;
-        if !is_row_visible_in_scope(
-            tx,
-            &published,
-            sid,
-            &ext_id,
-            pkey.as_deref(),
-            proj.as_deref(),
-            scope,
-        )
-        .map_err(ReadError::from_err)?
+        if !is_row_visible_in_scope(tx, &published, sid, &ext_id, pkey.as_deref(), scope)
+            .map_err(ReadError::from_err)?
         {
             return Err(ReadError::not_found());
         }
@@ -344,21 +309,9 @@ fn acquire_session_pin_with_priced_tx(
 
 fn load_device_names_tx(tx: &dyn MetaRead) -> anyhow::Result<HashMap<String, String>> {
     let mut map = HashMap::new();
-    if let Some(blob) = catalog::get_blob_setting(tx, "legacy_device_names")?
-        && let Ok(legacy_map) = serde_json::from_slice::<HashMap<String, String>>(&blob)
-    {
-        map.extend(legacy_map);
-    }
-    for r in tx.query(
-        "SELECT id, name, legacy_device_ids_json FROM nodes LIMIT 500",
-        &[],
-    )? {
+    for r in tx.query("SELECT id, name FROM nodes LIMIT 500", &[])? {
         let id = r.get_str(0)?.to_owned();
         let name = r.get_str(1)?.to_owned();
-        let legacy: Vec<String> = serde_json::from_str(r.get_str(2)?).unwrap_or_default();
-        for lid in legacy {
-            map.insert(lid, name.clone());
-        }
         map.insert(id, name);
     }
     Ok(map)

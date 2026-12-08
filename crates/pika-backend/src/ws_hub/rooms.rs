@@ -400,7 +400,6 @@ where
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateRelayRoomInput {
-    #[serde(alias = "room")]
     pub name: String,
     #[serde(default, deserialize_with = "deserialize_present_opt_str")]
     pub topic: Option<Option<String>>,
@@ -898,11 +897,7 @@ pub fn http_relay_device_room_action<M: Meta>(
             .map(|o| o.map(str::to_owned))
             .map_err(|()| HubHttpError::new(400, "invalid"))
     };
-    let Some(room) = obj
-        .get("room")
-        .or_else(|| obj.get("name"))
-        .and_then(Value::as_str)
-    else {
+    let Some(room) = obj.get("room").and_then(Value::as_str) else {
         return Err(HubHttpError::new(400, "invalid"));
     };
     let Some(session_id) = obj.get("sessionId").and_then(Value::as_str) else {

@@ -25,7 +25,7 @@ use pika_backend::split_rpc::{
     worker_execute_sweep_gc, worker_stream_session_ndjson,
 };
 use pika_backend::telemetry_api::resolve_req_id;
-use pika_backend::ws_hub::{WS_CLOSE_UNAUTHORIZED, has_v1_or_pending_sockets, on_alarm_ws};
+use pika_backend::ws_hub::{WS_CLOSE_UNAUTHORIZED, has_pending_hello_sockets, on_alarm_ws};
 use pika_core::ingest::{Batch, PrepareOutcome, StreamBatch, prepare_batch};
 use pika_core::mem_cap::{IsolateRole, MemOpClass};
 use pika_core::read_pin::ReadScope;
@@ -102,7 +102,7 @@ async fn adversarial_telemetry_24h_flush_budget_and_ram_folding() {
 #[tokio::test]
 async fn adversarial_zero_post_delete_project_residue() {
     let mut h = WorkerHarness::adv_none();
-    let (_nid, pkn) = h.create_node("proj-node", true, None).await;
+    let (nid, pkn) = h.create_node("proj-node", true, None).await;
     let auth = format!("Bearer {pkn}");
 
     for (sid, proj) in [("s-alpha", "alpha"), ("s-beta", "beta")] {
@@ -116,8 +116,10 @@ async fn adversarial_zero_post_delete_project_residue() {
     assert!(top_before.iter().any(|p| p["project"] == "alpha"), "expected alpha before delete: {top_before:?}");
     assert!(top_before.iter().any(|p| p["project"] == "beta"), "expected beta before delete: {top_before:?}");
 
-    // DELETE project alpha -> must vanish completely from telemetry topProjects (0 residue)
-    assert_eq!(h.delete("/api/v1/projects/alpha").await.status, 200);
+    // DELETE project alpha by canonical projectKey -> must vanish completely from telemetry topProjects (0 residue)
+    let alpha_key = pika_core::util::local_project_key(&nid, "/work/alpha");
+    let enc_alpha = url::form_urlencoded::byte_serialize(alpha_key.as_bytes()).collect::<String>();
+    assert_eq!(h.delete(&format!("/api/v1/projects?projectKey={enc_alpha}")).await.status, 200);
     let top_after = json_body(&h.get("/api/v1/telemetry?days=7").await)["topProjects"].as_array().unwrap().clone();
     assert!(!top_after.iter().any(|p| p["project"] == "alpha"), "post-DELETE residue for alpha: {top_after:?}");
     assert!(top_after.iter().any(|p| p["project"] == "beta"));
@@ -301,20 +303,20 @@ async fn adversarial_join_tickets_pko_403_p256_verify_and_idempotency() {
         .post_json(
             "/api/v1/nodes/join",
             vec![],
-            json!({ "ticket": first_ticket, "name": "my-node", "nodeSpki": spki_b64, "signature": base64url_encode(&bad_sig) }),
+            json!({ "ticket": first_ticket, "name": "my-node", "nodePublicKey": spki_b64, "signature": base64url_encode(&bad_sig) }),
         )
         .await;
     assert!(bad_join.status == 401 || bad_join.status == 403);
 
     // Valid join succeeds and mints pkn_ + nodeId
     let join_payload = json!({
-        "ticket": first_ticket, "name": "my-node", "host": "my-node.local", "nodeSpki": spki_b64, "signature": sig_b64,
+        "ticket": first_ticket, "name": "my-node", "host": "my-node.local", "nodePublicKey": spki_b64, "signature": sig_b64,
     });
     let ok_join = h.post_json("/api/v1/nodes/join", vec![], join_payload.clone()).await;
     assert_eq!(ok_join.status, 200);
     let j1 = json_body(&ok_join);
     let node_id = j1["nodeId"].as_str().unwrap().to_owned();
-    assert!(j1["token"].as_str().unwrap().starts_with("pkn_"));
+    assert!(j1["credential"].as_str().unwrap().starts_with("pkn_"));
 
     // Idempotent retry within 60 s returns the SAME nodeId
     h.clock.advance(20_000);
@@ -322,13 +324,13 @@ async fn adversarial_join_tickets_pko_403_p256_verify_and_idempotency() {
     assert_eq!(retry_join.status, 200);
     assert_eq!(json_body(&retry_join)["nodeId"], node_id);
 
-    // Different nodeSpki on the same redeemed ticket MUST fail
+    // Different nodePublicKey on the same redeemed ticket MUST fail
     let (other_spki_b64, _, other_sig_b64) = sign_node_join(&[15u8; 32], &[17u8; 32], &first_ticket);
     let hijack_join = h
         .post_json(
             "/api/v1/nodes/join",
             vec![],
-            json!({ "ticket": first_ticket, "name": "hijack", "nodeSpki": other_spki_b64, "signature": other_sig_b64 }),
+            json!({ "ticket": first_ticket, "name": "hijack", "nodePublicKey": other_spki_b64, "signature": other_sig_b64 }),
         )
         .await;
     assert_eq!(hijack_join.status, 401);
@@ -428,53 +430,17 @@ async fn adversarial_relay_v2_120_session_batching_mentions_and_atomic_delete() 
 }
 
 // =========================================================================
-// 9. RFC-004: POST /api/v1/nodes/:id/adopt-device
+// 9. Removed legacy `POST /api/v1/nodes/:id/adopt-device` returns 404
 // =========================================================================
 
 #[tokio::test]
-async fn adversarial_adopt_device_rebinds_sessions_and_local_memory_scopes() {
+async fn adversarial_legacy_adopt_device_route_removed() {
     let mut h = WorkerHarness::adv_none();
     let (node_id, _pkn) = h.create_node("workstation", true, None).await;
-    let now = h.clock.now_ms();
-
-    h.meta
-        .tx(|tx| {
-            tx.execute(
-                "INSERT INTO streams (key, kind, device, length, sealed_len, line_count, sealed_seq)
-                 VALUES ('session:s-leg', 'session', 'legacy-dev-1', 100, 0, 1, 0)",
-                &[],
-            )?;
-            tx.execute(
-                "INSERT INTO sessions (id, project, cwd, device, started_at, last_at, title, entry_count, turn_count)
-                 VALUES ('s-leg', 'proj-a', '/work/proj-a', 'legacy-dev-1', ?1, ?1, 'Legacy Session', 2, 1)",
-                &[SqlVal::Int(now)],
-            )?;
-            tx.execute(
-                "INSERT INTO memory_scopes (key, kind, label, created_at, updated_at)
-                 VALUES ('local:proj-a@legacy-dev-1', 'local', 'proj-a', ?1, ?1)",
-                &[SqlVal::Int(now)],
-            )?;
-            tx.execute(
-                "INSERT INTO memory_notes (id, scope_key, category, title, hook, body, provenance, revision, created_at, updated_at, device_id)
-                 VALUES ('note-1', 'local:proj-a@legacy-dev-1', 'feedback', 'Rule', 'Rule', 'Body', 'agent', 1, ?1, ?1, 'legacy-dev-1')",
-                &[SqlVal::Int(now)],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-
-    let adopt = h.post_json(&format!("/api/v1/nodes/{node_id}/adopt-device"), vec![], json!({ "legacyDeviceId": "legacy-dev-1" })).await;
-    assert_eq!(adopt.status, 200);
-    let aj = json_body(&adopt);
-    assert_eq!(aj["nodeId"], node_id);
-    assert_eq!(aj["legacyDeviceId"], "legacy-dev-1");
-    assert_eq!((&aj["reboundSessions"], &aj["reboundScopes"]), (&json!(1), &json!(1)));
-
-    let target_scope = format!("local:proj-a@{node_id}");
-    assert!(h.query_opt_str("SELECT legacy_device_ids_json FROM nodes WHERE id = ?1", &[SqlVal::Text(node_id.clone())]).unwrap().contains("legacy-dev-1"));
-    assert_eq!(h.query_opt_str("SELECT device FROM sessions WHERE id = 's-leg'", &[]), Some(node_id));
-    assert_eq!(h.query_i64("SELECT COUNT(*) FROM memory_scopes WHERE key = ?1", &[SqlVal::Text(target_scope.clone())]), 1);
-    assert_eq!(h.query_opt_str("SELECT scope_key FROM memory_notes WHERE id = 'note-1'", &[]), Some(target_scope));
+    let adopt = h
+        .post_json(&format!("/api/v1/nodes/{node_id}/adopt-device"), vec![], json!({ "legacyDeviceId": "legacy-dev-1" }))
+        .await;
+    assert_eq!(adopt.status, 404);
 }
 
 // =========================================================================
@@ -501,8 +467,8 @@ async fn adversarial_ws_v2_zero_wakes_server_timing_req_id_and_tail_ingest() {
     let rcid = h.ws_connect("/api/relay/v2/connect", &auth).await;
     assert!(h.ws.take_inbox(&rcid).iter().any(|f| f.contains(r#""transportVersion":2"#)));
 
-    // Idle ?v=2 sockets MUST NOT require `alarm_ws` (0 DO wakes)
-    assert!(!has_v1_or_pending_sockets(&h.ws));
+    // Idle sockets with hello done MUST NOT require `alarm_ws` (0 DO wakes)
+    assert!(!has_pending_hello_sockets(&h.ws));
     assert_eq!(on_alarm_ws(&h.meta, &h.ws, h.clock.now_ms()).unwrap(), None);
 
     // X-Pika-Req-Id validation
@@ -531,17 +497,25 @@ async fn adversarial_ws_v2_zero_wakes_server_timing_req_id_and_tail_ingest() {
     assert_eq!(pub_resp.status, 200);
     assert!(pub_resp.header("server-timing").is_none(), "Server-Timing leaked on /public");
 
-    // /__internal/tail-ingest rejects bad secret & records OOM/CPU anomalies
+    // /__internal/tail-ingest rejects bad secret & records OOM/CPU anomalies (canonical TailWorkerBatch)
     assert_eq!(h.post_json("/__internal/tail-ingest", vec![("x-pika-tail-secret", "wrong")], json!({})).await.status, 403);
+    let now_ms = h.clock.now_ms();
     let ok_tail = h
         .post_json(
             "/__internal/tail-ingest",
             vec![("x-pika-tail-secret", "tail-secret-999")],
             json!({
-                "events": [{
-                    "reqId": "req_oom_9876", "entry": "/api/ingest/v1/batch",
-                    "outcome": "exceededMemory", "cpuTimeMs": 48, "wallTimeMs": 220
-                }]
+                "version": 1,
+                "at_ms": now_ms,
+                "tail_invocations": 1,
+                "events_processed": 1,
+                "entrypoints": [{ "entry": "pika-edge", "invocations": 1, "cpu_time_ms": 48.0, "wall_time_ms": 220.0 }],
+                "anomalies": [{
+                    "at_ms": now_ms, "kind": "oom_128mb", "entry": "/api/ingest/v1/batch",
+                    "uid": "default", "req_id": "req_oom_9876", "outcome": "exceededMemory",
+                    "cpu_ms": 48.0, "wall_ms": 220.0
+                }],
+                "by_uid": { "default": 1 }
             }),
         )
         .await;
@@ -714,11 +688,11 @@ async fn adversarial_pika_node_join_and_pika_tail_batch_interop() {
         .await;
     assert_eq!(join_resp.status, 200);
     let jj = json_body(&join_resp);
-    assert_eq!(jj["credential"], jj["token"]);
     assert!(jj["credential"].as_str().unwrap().starts_with("pkn_"));
-    assert_eq!((&jj["nodeName"], &jj["name"]), (&json!("Interop Mac"), &json!("Interop Mac")));
-    assert_eq!((&jj["adminClient"]["publicKey"], &jj["adminClient"]["spki"]), (&json!(admin_spki_b64), &json!(admin_spki_b64)));
+    assert_eq!(jj["name"], "Interop Mac");
+    assert_eq!(jj["adminClient"]["publicKey"], admin_spki_b64);
     assert_eq!(jj["adminClient"]["fingerprint"].as_str().unwrap().len(), 64);
+    assert!(jj.get("token").is_none() && jj.get("nodeName").is_none() && jj["adminClient"].get("spki").is_none());
 
     // 3. POST exact `workers/pika-tail/src/index.ts` `TailIngestBatch` JSON shape
     let now_ms = h.clock.now_ms();

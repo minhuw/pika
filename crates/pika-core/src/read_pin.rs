@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 
 use crate::catalog::{self, SegmentRow};
 use crate::fold::{
-    CONTEXT_SNAPSHOT_CUSTOM_TYPE, MEMORY_CUSTOM_TYPE, REPORT_TYPE, SUMMARY_CHARS, TITLE_CHARS,
+    CONTEXT_SNAPSHOT_CUSTOM_TYPE, MEMORY_CUSTOM_TYPE, SUMMARY_CHARS, TITLE_CHARS,
     USER_TEXT_CHARS, is_memory_tool, nested_memory,
 };
 use crate::pjl::{PjlFooter, PjlLine, fetch_pjl_footer, read_pjl_range};
@@ -22,9 +22,6 @@ pub const OMITTED_SECTION: &str = "[memory omitted]";
 pub const MAX_STRING_CHARS: usize = 65_536;
 pub const PUBLIC_USER_TEXT_CHARS: usize = 200;
 pub const PUBLIC_SUMMARY_CHARS: usize = SUMMARY_CHARS;
-pub const MAX_REPORTS: usize = 50;
-pub const TICKET_ID_MAX: i64 = 1_000_000_000;
-pub const TICKET_TITLE_CHARS: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReadScope {
@@ -118,15 +115,12 @@ pub fn acquire_read_pin(
     if scope == ReadScope::Public && sr.kind == "session" {
         let published = catalog::get_published_projects(r)?;
         let row = r.query_opt(
-            "SELECT project, project_key, EXISTS(SELECT 1 FROM session_hidden WHERE sid = ?1)
+            "SELECT project_key, EXISTS(SELECT 1 FROM session_hidden WHERE sid = ?1)
              FROM sessions WHERE sid = ?1",
             sql_params![sr.id],
         )?;
         let visible = match row {
-            Some(r) => {
-                !r.get_bool(2)?
-                    && catalog::is_session_published(&published, r.get_opt_str(1)?, r.get_opt_str(0)?)
-            }
+            Some(r) => !r.get_bool(1)? && catalog::is_session_published(&published, r.get_opt_str(0)?),
             None => false,
         };
         if !visible {
@@ -944,19 +938,10 @@ where
     Ok(emitted)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TurnReport {
-    pub ticket_id: i64,
-    pub kind: String,
-    pub title: String,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct PublicTraceTurn {
     pub user_text: String,
     pub custom_type: Option<String>,
-    pub reports: Option<Vec<TurnReport>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -994,59 +979,8 @@ fn cut_to_trace(s: &mut String, max: usize) {
     s.truncate(len);
 }
 
-pub fn reports_of(text: &str) -> Vec<TurnReport> {
-    let mut reports = Vec::new();
-    let mut starts = true;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            starts = true;
-            continue;
-        }
-        if std::mem::take(&mut starts) {
-            let Some(rest) = line.strip_prefix('#') else {
-                continue;
-            };
-            let Some((id, rest)) = rest.split_once(' ') else {
-                continue;
-            };
-            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            let Some(ticket_id) = id
-                .parse::<i64>()
-                .ok()
-                .filter(|id| (1..=TICKET_ID_MAX).contains(id))
-            else {
-                continue;
-            };
-            let (kind, title) = rest
-                .split_once(" · ")
-                .map_or((rest.trim_end_matches(" ·"), ""), |(k, t)| (k, t));
-            let valid = |c: char| c.is_ascii_lowercase() || c == '-';
-            if kind.is_empty()
-                || kind.chars().count() > 32
-                || !kind.chars().all(valid)
-            {
-                continue;
-            }
-            let mut title = one_line_trace(title);
-            cut_to_trace(&mut title, TICKET_TITLE_CHARS);
-            reports.push(TurnReport {
-                ticket_id,
-                kind: kind.to_owned(),
-                title,
-            });
-            if reports.len() == MAX_REPORTS {
-                break;
-            }
-        }
-    }
-    reports
-}
-
 /// Scrubs a public/agent `PublicTrace` in one `redact::Scope` (clearing memory tool arguments so
-/// their summary stays empty), then runs `finish_public` (`one_line`, `tool_summary`, `reports_of`,
+/// their summary stays empty), then runs `finish_public` (`one_line`, `tool_summary`,
 /// `200`-char `user_text`, and `160`-char summaries).
 pub fn redact_and_finish_public_trace(
     trace: &mut PublicTrace,
@@ -1116,9 +1050,6 @@ pub fn redact_and_finish_public_trace(
         }
     }
     for t in &mut trace.turns {
-        if t.custom_type.as_deref() == Some(REPORT_TYPE) {
-            t.reports = Some(reports_of(&t.user_text));
-        }
         cut_to_trace(&mut t.user_text, PUBLIC_USER_TEXT_CHARS);
     }
 }

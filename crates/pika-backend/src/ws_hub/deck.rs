@@ -45,7 +45,7 @@ pub struct DeckProjectInput {
 pub fn http_deck_projects_list<M: Meta>(meta: &M) -> Result<Value, HubHttpError> {
     meta.read(|tx| {
         let rows = tx.query(
-            "SELECT key, name, collapsed, updated_at FROM deck_projects ORDER BY key ASC",
+            "SELECT key, name, collapsed, updated_at FROM workspace_projects ORDER BY key ASC",
             &[],
         )?;
         let projects: Vec<Value> = rows
@@ -111,7 +111,7 @@ pub fn http_deck_project_create<M: Meta>(
     let now = clock.now_ms();
     meta.tx(|tx| {
         tx.execute(
-            "INSERT INTO deck_projects (key, name, collapsed, updated_at) VALUES (?1, ?2, ?3, ?4) \
+            "INSERT INTO workspace_projects (key, name, collapsed, updated_at) VALUES (?1, ?2, ?3, ?4) \
              ON CONFLICT(key) DO UPDATE SET name = excluded.name, collapsed = excluded.collapsed, updated_at = excluded.updated_at",
             sql_params!(&key, name.as_deref(), i64::from(input.collapsed), now),
         )?;
@@ -152,28 +152,28 @@ pub fn http_deck_project_patch<M: Meta>(
     let now = clock.now_ms();
     meta.tx(|tx| {
         tx.execute(
-            "INSERT INTO deck_projects (key, name, collapsed, updated_at) VALUES (?1, NULL, 0, ?2) \
+            "INSERT INTO workspace_projects (key, name, collapsed, updated_at) VALUES (?1, NULL, 0, ?2) \
              ON CONFLICT(key) DO UPDATE SET updated_at = excluded.updated_at",
             sql_params!(key, now),
         )?;
         if let Some(ref name_val) = name_upd {
             tx.execute(
-                "UPDATE deck_projects SET name = ?1 WHERE key = ?2",
+                "UPDATE workspace_projects SET name = ?1 WHERE key = ?2",
                 sql_params!(name_val.as_deref(), key),
             )?;
         }
         if let Some(c) = collapsed_upd {
             tx.execute(
-                "UPDATE deck_projects SET collapsed = ?1 WHERE key = ?2",
+                "UPDATE workspace_projects SET collapsed = ?1 WHERE key = ?2",
                 sql_params!(i64::from(c), key),
             )?;
         }
         let row = tx
             .query_opt(
-                "SELECT key, name, collapsed, updated_at FROM deck_projects WHERE key = ?1",
+                "SELECT key, name, collapsed, updated_at FROM workspace_projects WHERE key = ?1",
                 sql_params!(key),
             )?
-            .ok_or_else(|| anyhow::anyhow!("missing deck_projects row after upsert"))?;
+            .ok_or_else(|| anyhow::anyhow!("missing workspace_projects row after upsert"))?;
         Ok(json!({
             "key": row.get_str(0)?,
             "name": row.get_opt_str(1)?,
@@ -191,7 +191,7 @@ pub fn http_deck_project_delete<M: Meta>(meta: &M, key: &str) -> Result<bool, Hu
     let n = meta
         .tx(|tx| {
             tx.execute(
-                "DELETE FROM deck_projects WHERE key = ?1",
+                "DELETE FROM workspace_projects WHERE key = ?1",
                 sql_params!(key),
             )
         })

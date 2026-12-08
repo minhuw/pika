@@ -20,7 +20,6 @@ use pika_core::traits::{Clock, Meta, SqlVal};
 use pika_core::util;
 use pika_edge::durable_object::plan_alarm_jobs;
 use pika_edge::jobs::JobMessage;
-use pika_edge::ws_hub::{WsAttachment, WsKind};
 use serde_json::{Value, json};
 
 async fn run_reindex(h: &WorkerHarness) -> ReindexStats {
@@ -134,19 +133,13 @@ async fn rfc008_reindex_preserves_non_derived_tables_reapplies_rebinds_and_keeps
     h.meta
         .tx(|tx| {
             catalog::upsert_project_key_rebind(tx, &local_key, repo_key, h.clock.now_ms())?;
-            catalog::upsert_published_project_conflict(
-                tx,
-                "api",
-                &["repo:https://github.com/a/api".into(), "repo:https://github.com/b/api".into()],
-                h.clock.now_ms(),
-            )?;
             Ok(())
         })
         .unwrap();
 
     assert_eq!(run_reindex(&h).await.streams, 2);
 
-    // Verify all 5 RFC-008 non-derived tables survived AND derived rows were rebuilt accurately
+    // Verify RFC-008 non-derived tables survived AND derived rows were rebuilt accurately
     h.meta
         .read(|tx| {
             assert!(tx.query_opt("SELECT 1 FROM workspaces WHERE id = ?1", &[SqlVal::Text(ws_id.clone())])?.is_some());
@@ -166,7 +159,6 @@ async fn rfc008_reindex_preserves_non_derived_tables_reapplies_rebinds_and_keeps
                 .get_i64(0)?;
             assert_eq!(linked_cnt, 2);
             assert_eq!(catalog::resolve_project_key_rebind(tx, &local_key)?, repo_key);
-            assert_eq!(catalog::list_published_project_conflicts(tx)?.len(), 1);
 
             let s1 = tx.query_opt("SELECT kind, project_key FROM sessions WHERE id = 'S1'", &[])?.unwrap();
             assert_eq!((s1.get_str(0)?, s1.get_opt_str(1)?), ("agent", Some(repo_key)));
@@ -290,53 +282,35 @@ async fn rfc008_sessions_filters_ambiguous_delete_and_publishing_conflicts() {
     let by_key = json_body(&h.get(&format!("/api/v1/sessions?projectKey={encoded_key_a}")).await);
     assert_eq!(item_ids(&by_key), vec!["s-a"]);
 
-    // 2. Ambiguous publishing PATCH returns `409 ambiguous_project` with candidates
-    let ambig_patch = h
-        .patch_json("/api/v1/settings/publishing", vec![], json!({ "project": "api", "published": true }))
-        .await;
-    assert_eq!(ambig_patch.status, 409);
-    let ap_body = json_body(&ambig_patch);
-    assert_eq!(ap_body["error"], "ambiguous_project");
-    assert_eq!(ap_body["candidates"].as_array().unwrap().len(), 2);
-
-    // 3. Legacy `published_projects = ["api"]` upgrade fails closed -> resolve publishes `key_a`
-    h.meta
-        .tx(|tx| {
-            catalog::set_published_projects(tx, &BTreeSet::from(["api".to_owned()]))?;
-            catalog::init_schema_at(tx, Some(h.clock.now_ms()))?;
-            Ok(())
-        })
-        .unwrap();
+    // 2. Canonical publishing PATCH publishes `key_a` only; non-canonical/legacy payloads fail closed
     assert_eq!(
-        json_body(&h.get("/api/public/v1/sessions").await)["items"].as_array().unwrap().len(),
-        0,
-        "ambiguous legacy publishing must fail closed"
+        h.patch_json("/api/v1/settings/publishing", vec![], json!({ "projectKey": "api", "published": true }))
+            .await
+            .status,
+        400
     );
-    let conflicts = json_body(&h.get("/api/v1/settings/publishing/conflicts").await);
-    assert_eq!(conflicts["conflicts"].as_array().unwrap().len(), 1);
-    assert_eq!(conflicts["conflicts"][0]["legacyName"], "api");
-
     assert_eq!(
-        h.post_json("/api/v1/settings/publishing/conflicts/api/resolve", vec![], json!({ "projectKeys": [key_a] }))
+        h.patch_json("/api/v1/settings/publishing", vec![], json!({ "project": "api", "published": true }))
+            .await
+            .status,
+        400
+    );
+    assert_eq!(
+        h.patch_json("/api/v1/settings/publishing", vec![], json!({ "projectKey": key_a, "published": true }))
             .await
             .status,
         200
     );
-    assert!(json_body(&h.get("/api/v1/settings/publishing/conflicts").await)["conflicts"].as_array().unwrap().is_empty());
     assert_eq!(item_ids(&json_body(&h.get("/api/public/v1/sessions").await)), vec!["s-a"]);
 
-    // Conflict dismiss endpoint (`DELETE /api/v1/settings/publishing/conflicts/:name`)
-    h.meta
-        .tx(|tx| catalog::upsert_published_project_conflict(tx, "dup", &[key_a.into(), key_b.into()], h.clock.now_ms()))
-        .unwrap();
-    assert_eq!(h.delete("/api/v1/settings/publishing/conflicts/dup").await.status, 200);
-    assert_eq!(h.delete("/api/v1/settings/publishing/conflicts/dup").await.status, 404);
-
-    // 4. Legacy short-name delete preview & delete fail closed with `409 ambiguous_project`
-    for (method, path) in [("GET", "/api/v1/projects/api/deletion"), ("DELETE", "/api/v1/projects/api")] {
+    // 3. Removed legacy publishing conflicts & short-name project delete routes return 404
+    for (method, path) in [
+        ("GET", "/api/v1/settings/publishing/conflicts"),
+        ("GET", "/api/v1/projects/api/deletion"),
+        ("DELETE", "/api/v1/projects/api"),
+    ] {
         let resp = h.call(path, method, vec![], vec![]).await;
-        assert_eq!(resp.status, 409, "{method} {path}");
-        assert_eq!(json_body(&resp)["error"], "ambiguous_project");
+        assert_eq!(resp.status, 404, "{method} {path}");
     }
 
     // 5. Canonical `projectKey` delete preview lists `crossProjectChildren` & excludes plain `/fork`
@@ -545,29 +519,6 @@ async fn rfc008_workspaces_legacy_collision_atomic_move_rotation_and_all_ingress
     let unrep_ok = h.post_json(&ws2_mem_path, vec![], json!({ "action": "unrepresent", "sessionId": "S4" })).await;
     assert_eq!(unrep_ok.status, 200);
     assert!(json_body(&unrep_ok)["room"]["representative"].is_null());
-
-    // 4. Relay v1 WS room mutation frames on managed & reserved-prefix rooms
-    let v1_cid = h.ws.accept(
-        WsAttachment {
-            conn_id: "v1-conn-1".into(),
-            kind: WsKind::RelayBrowser,
-            accepted_at_ms: h.clock.now_ms(),
-            last_seen_ms: h.clock.now_ms(),
-            hello_done: true,
-            device_id: Some(node_id.clone()),
-            node_id: Some(node_id.clone()),
-            session_id: Some("S4".into()),
-            token_hash: None,
-            owner_token_hash: None,
-            owner_token_id: None,
-            owner_session_hash: None,
-            transport_version: 1,
-        },
-        vec!["relay".into(), "sess:S4".into()],
-    );
-    for (room, code) in [(ws1_room.as_str(), "managed_room"), ("ws-v1-new", "reserved_room_prefix")] {
-        assert!(h.send_ws(&v1_cid, json!({ "type": "room_join", "room": room })).iter().any(|f| f["code"] == code));
-    }
 
     // Delete `ws2` -> clears `node_agents.workspace_id`, deletes room, pushes `workspace.sync { workspaceId: null }`
     assert_eq!(h.delete(&format!("/api/v1/workspaces/{ws2_id}")).await.status, 204);

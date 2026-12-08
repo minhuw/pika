@@ -24,7 +24,7 @@ mod wasm_do {
     use pika_backend::telemetry_api::TelemetryState;
     use pika_backend::ws_hub::{
         NODE_MAX_FRAME_BYTES, RELAY_MAX_FRAME_BYTES, WS_CLOSE_BAD_FRAME, WS_CLOSE_UNAUTHORIZED,
-        WsAttachment, WsKind, WsTransport, has_v1_or_pending_sockets,
+        WsAttachment, WsKind, WsTransport, has_pending_hello_sockets,
     };
     use pika_core::catalog;
     use pika_core::mem_cap::IsolateRole;
@@ -635,9 +635,9 @@ mod wasm_do {
             let ws_transport = WasmWsTransport { state: &self.state };
 
             let now_ms = clock.now_ms();
-            // RFC-006 §5.1: Only run/arm WS alarm when legacy v1 or pending-hello sockets exist;
-            // idle `?v=2` sockets never re-arm `alarm_ws` (0 DO wakes).
-            let next_ws_ms = if has_v1_or_pending_sockets(&ws_transport) {
+            // Only run/arm WS alarm while pending-hello sockets exist; once `hello` completes
+            // all sockets use v2 client-initiated ping + `setWebSocketAutoResponse` (0 DO wakes).
+            let next_ws_ms = if has_pending_hello_sockets(&ws_transport) {
                 crate::ws_hub::on_alarm_ws(&counted_meta, &ws_transport, now_ms)
                     .map_err(|e| worker::Error::RustError(format!("ws alarm failed: {e}")))?
             } else {
@@ -703,7 +703,7 @@ mod wasm_do {
             };
             let trigger = match att.kind {
                 WsKind::NodeAgent => "ws_node",
-                WsKind::RelayNode | WsKind::RelayBrowser => "ws_relay",
+                WsKind::RelayNode => "ws_relay",
                 WsKind::NodeBrowser => "ws_client",
             };
             let text = match message {
@@ -716,7 +716,7 @@ mod wasm_do {
             };
             let max_frame = match att.kind {
                 WsKind::NodeAgent | WsKind::NodeBrowser => NODE_MAX_FRAME_BYTES,
-                WsKind::RelayNode | WsKind::RelayBrowser => RELAY_MAX_FRAME_BYTES,
+                WsKind::RelayNode => RELAY_MAX_FRAME_BYTES,
             };
             if text.len() > max_frame {
                 let _ = ws.close(Some(WS_CLOSE_BAD_FRAME), Some("frame_too_large"));

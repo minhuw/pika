@@ -211,7 +211,6 @@ pub struct NodePrincipal {
     pub token_hash: String,
     pub read_access: bool,
     pub public_key: Option<String>,
-    pub legacy_device_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -650,15 +649,12 @@ pub fn authenticate_node_pkn<M: Meta>(
     let Some(node) = row else {
         return Err(AuthError::new(401, "unauthorized"));
     };
-    let legacy_device_ids: Vec<String> =
-        serde_json::from_str(&node.legacy_device_ids_json).unwrap_or_default();
     Ok(NodePrincipal {
         node_id: node.id,
         name: node.name,
         token_hash: node.token_hash,
         read_access: node.read_access,
         public_key: node.public_key,
-        legacy_device_ids,
     })
 }
 
@@ -1065,8 +1061,7 @@ pub fn parse_authorize_params(params: &BTreeMap<String, String>) -> Result<PkceA
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
     let client_name = params
-        .get("name")
-        .or_else(|| params.get("client_name"))
+        .get("client_name")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or("CLI Client")
@@ -1076,7 +1071,6 @@ pub fn parse_authorize_params(params: &BTreeMap<String, String>) -> Result<PkceA
 
     let local_join_ticket = params
         .get("local_join_ticket")
-        .or_else(|| params.get("localJoinTicket"))
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
     Ok(PkceAuthorizeParams {
@@ -1220,7 +1214,7 @@ pub fn render_pkce_authorize_html(
     let challenge = escape_html(&params.code_challenge);
     let method = escape_html(&params.code_challenge_method);
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="csrf-token" content="{csrf}"><title>Authorize Client — pika</title><style>body{{font-family:system-ui,-apple-system,sans-serif;max-width:34rem;margin:3.5rem auto;padding:0 1.25rem;color:#1f2328;line-height:1.5}}.card{{border:1px solid #d0d7de;border-radius:10px;padding:1.5rem;background:#fff}}.warn{{background:#fff8c5;border:1px solid #d4a72c;border-radius:8px;padding:.85rem 1rem;margin:1rem 0;font-size:.92rem}}code{{background:#f6f8fa;padding:.15rem .35rem;border-radius:4px;word-break:break-all}}.actions{{display:flex;gap:.75rem;margin-top:1rem}}button{{background:#1f2328;color:#fff;border:0;border-radius:6px;padding:.65rem 1.2rem;font-size:.95rem;cursor:pointer}}button.deny{{background:#f6f8fa;color:#24292f;border:1px solid #d0d7de}}</style></head><body><div class="card"><h1>Authorize {name}</h1><p>User: {user}</p><p><strong>{name}</strong> is requesting access to your pika account and will redirect back to <code>{redirect}</code>.</p><div class="warn"><strong>Full owner access:</strong> Approving grants this client full owner-equivalent access to read and delete sessions, read memory, post in relay rooms, and open channels to connected nodes.</div><form method="POST" action="{action_esc}"><input type="hidden" name="csrf_token" value="{csrf}"><input type="hidden" name="response_type" value="code"><input type="hidden" name="redirect_uri" value="{redirect}"><input type="hidden" name="code_challenge" value="{challenge}"><input type="hidden" name="code_challenge_method" value="{method}"><input type="hidden" name="name" value="{name}"><input type="hidden" name="client_name" value="{name}">{state_input}{local_ticket_input}<div class="actions"><button type="submit" name="approve" value="1">Approve Full Owner Access</button><button type="submit" class="deny" name="approve" value="0">Deny</button></div></form></div></body></html>"#
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="csrf-token" content="{csrf}"><title>Authorize Client — pika</title><style>body{{font-family:system-ui,-apple-system,sans-serif;max-width:34rem;margin:3.5rem auto;padding:0 1.25rem;color:#1f2328;line-height:1.5}}.card{{border:1px solid #d0d7de;border-radius:10px;padding:1.5rem;background:#fff}}.warn{{background:#fff8c5;border:1px solid #d4a72c;border-radius:8px;padding:.85rem 1rem;margin:1rem 0;font-size:.92rem}}code{{background:#f6f8fa;padding:.15rem .35rem;border-radius:4px;word-break:break-all}}.actions{{display:flex;gap:.75rem;margin-top:1rem}}button{{background:#1f2328;color:#fff;border:0;border-radius:6px;padding:.65rem 1.2rem;font-size:.95rem;cursor:pointer}}button.deny{{background:#f6f8fa;color:#24292f;border:1px solid #d0d7de}}</style></head><body><div class="card"><h1>Authorize {name}</h1><p>User: {user}</p><p><strong>{name}</strong> is requesting access to your pika account and will redirect back to <code>{redirect}</code>.</p><div class="warn"><strong>Full owner access:</strong> Approving grants this client full owner-equivalent access to read and delete sessions, read memory, post in relay rooms, and open channels to connected nodes.</div><form method="POST" action="{action_esc}"><input type="hidden" name="csrf_token" value="{csrf}"><input type="hidden" name="response_type" value="code"><input type="hidden" name="redirect_uri" value="{redirect}"><input type="hidden" name="code_challenge" value="{challenge}"><input type="hidden" name="code_challenge_method" value="{method}"><input type="hidden" name="client_name" value="{name}">{state_input}{local_ticket_input}<div class="actions"><button type="submit" name="approve" value="1">Approve Full Owner Access</button><button type="submit" class="deny" name="approve" value="0">Deny</button></div></form></div></body></html>"#
     )
 }
 

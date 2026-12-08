@@ -275,24 +275,16 @@ pub(super) fn reconcile_node_agent_tx(
     item: &Value,
     now_ms: i64,
 ) -> anyhow::Result<Option<ReconciledAgent>> {
-    let Some(agent_id) = val_str(item, &["agentId", "agent_id"]).filter(|s| s.len() <= 128) else {
+    let Some(agent_id) = val_str(item, &["agentId"]).filter(|s| s.len() <= 128) else {
         return Ok(None);
     };
-    if val_bool(item, &["isChildLink", "is_child_link"]).unwrap_or(false) {
+    if val_bool(item, &["isChildLink"]).unwrap_or(false) {
         return Ok(None);
     }
 
-    let current_session_id = val_str(
-        item,
-        &[
-            "currentSessionId",
-            "current_session_id",
-            "sessionId",
-            "session_id",
-        ],
-    )
-    .filter(|s| valid_session_id(s))
-    .map(str::to_owned);
+    let current_session_id = val_str(item, &["currentSessionId"])
+        .filter(|s| valid_session_id(s))
+        .map(str::to_owned);
 
     // Owned child sessions (`sessions.is_child_link = 1`) are NEVER inserted into `node_agents`.
     if let Some(ref cur_sid) = current_session_id
@@ -317,11 +309,10 @@ pub(super) fn reconcile_node_agent_tx(
     let (project_key, project_name, project_root, cwd) = if kind == "conversation" {
         (None, None, None, None)
     } else {
-        let raw_root =
-            val_str(item, &["projectRoot", "project_root"]).map(util::canonicalize_project_root);
+        let raw_root = val_str(item, &["projectRoot"]).map(util::canonicalize_project_root);
         let raw_cwd = val_str_cap(item, &["cwd"], 1024);
-        let raw_pname = val_str_cap(item, &["projectName", "project_name", "project"], 255);
-        let raw_pk = val_str(item, &["projectKey", "project_key"])
+        let raw_pname = val_str_cap(item, &["projectName"], 255);
+        let raw_pk = val_str(item, &["projectKey"])
             .filter(|s| util::valid_project_key(s))
             .map(str::to_owned)
             .or_else(|| {
@@ -388,7 +379,6 @@ pub(super) fn reconcile_node_agent_tx(
     // Idempotently backfill full `sessionIds[]` + `currentSessionId` into `agent_sessions`.
     let mut all_sids: BTreeSet<String> = item
         .get("sessionIds")
-        .or_else(|| item.get("session_ids"))
         .and_then(Value::as_array)
         .into_iter()
         .flatten()

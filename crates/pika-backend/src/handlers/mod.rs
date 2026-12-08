@@ -286,8 +286,7 @@ where
             return (map_auth_err(e), effects);
         }
         if (matches_route_prefix(path, "/api/v1/nodes")
-            || matches_route_prefix(path, "/api/v1/workspace")
-            || matches_route_prefix(path, "/api/v1/deck"))
+            || matches_route_prefix(path, "/api/v1/workspace"))
             && !env.worker_cfg.nodes_enabled
         {
             return (HttpResponse::err(404, "nodes_disabled"), effects);

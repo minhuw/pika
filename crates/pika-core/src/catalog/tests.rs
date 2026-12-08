@@ -43,7 +43,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "relay_events",
         "relay_mailbox",
         "relay_boards",
-        "deck_projects",
+        "workspace_projects",
         "visitor_day_key",
         "visitor_views",
         "owner_tokens",
@@ -57,7 +57,6 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "node_agents",
         "agent_sessions",
         "project_key_rebinds",
-        "published_project_conflicts",
         "bots",
         "bot_automations",
         "bot_webhooks",
@@ -91,14 +90,14 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "object_intents",
         "retired_objects",
     ];
-    assert_eq!(expected.len(), 65);
+    assert_eq!(expected.len(), 64);
     for name in expected {
         assert!(tables.contains(name), "missing table {name}");
     }
-    for removed in ["tokens", "devices", "pairings"] {
+    for removed in ["tokens", "devices", "pairings", "published_project_conflicts", "deck_projects"] {
         assert!(!tables.contains(removed), "legacy table {removed} must be removed");
     }
-    assert_eq!(tables.len(), 65);
+    assert_eq!(tables.len(), 64);
     // Non-derived and reindex-clear manifests must be strictly disjoint.
     let non_derived_set: BTreeSet<&str> = NON_DERIVED_TABLES.iter().copied().collect();
     for derived in REINDEX_CLEAR_TABLES {
@@ -112,7 +111,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "node_agents",
         "agent_sessions",
         "project_key_rebinds",
-        "published_project_conflicts",
+        "workspace_projects",
         "bots",
         "bot_automations",
         "bot_webhooks",
@@ -296,7 +295,6 @@ fn catalog_crud_roundtrips() {
             token_hash: "nth1".into(),
             read_access: false,
             public_key: Some("spki1".into()),
-            legacy_device_ids_json: "[]".into(),
             created_at: 100,
             last_seen_at: None,
             last_host: None,

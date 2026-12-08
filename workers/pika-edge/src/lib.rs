@@ -1176,8 +1176,6 @@ mod entrypoints {
             BulkRoute::Updates(_) => {
                 let since_seq = qp
                     .get("since")
-                    .or_else(|| qp.get("since_seq"))
-                    .or_else(|| qp.get("after"))
                     .and_then(|s| s.trim().parse().ok())
                     .unwrap_or(-1);
                 let Some(us) = updates_summary else {

@@ -21,7 +21,7 @@ pub use parse::{
     FACTS_TOOL_ARGS_INLINE_LIMIT, FACTS_TOOL_CALL_COUNT_INLINE_LIMIT, FOLD_TEXT_INLINE_LIMIT,
     HerderLineFact, HerderStepFact, LINK_CUSTOM_TYPE, LineFactPayload, MARK_END, MARK_START,
     MEMORY_CALLS_TYPE, MEMORY_CUSTOM_TYPE, MEMORY_DREAM_AGENT_TYPE, MEMORY_TOOL_NAMES, ParsedUsage,
-    REPORT_TYPE, SESSION_KIND_CUSTOM_TYPE, SPOKESMAN_CUSTOM_TYPE, SUMMARY_CHARS, SessionLineFact,
+    SESSION_KIND_CUSTOM_TYPE, SPOKESMAN_CUSTOM_TYPE, SUMMARY_CHARS, SessionLineFact,
     TEXT_BYTES, TIMING_CUSTOM_TYPE, TITLE_CHARS, TOOL_CALL_BYTES, TOOL_RESULT_BYTES, TailLineFacts,
     USER_TEXT_CHARS, content_size, content_text, decode_tail_facts, encode_tail_facts, int_field,
     is_memory_tool, nested_memory, session_id_from_file, str_field, string_field, time_field,

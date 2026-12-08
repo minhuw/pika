@@ -10,7 +10,7 @@ use crate::sql_params;
 use crate::traits::{MetaRead, MetaTx};
 use crate::util::{
     basename, canonicalize_project_root, cut_chars, is_canonical_project_key, local_project_key,
-    repo_project_key, valid_project, valid_repository, worktree_project,
+    repo_project_key, valid_project, valid_repository,
 };
 
 // ============================================================================
@@ -170,10 +170,7 @@ fn compute_project_key_common(
     fallback_root: Option<&str>,
     fallback_name: Option<&str>,
 ) -> Option<String> {
-    if let Some(pk) = str_field(meta, "projectKey")
-        .or_else(|| str_field(meta, "project_key"))
-        .filter(|k| is_canonical_project_key(k))
-    {
+    if let Some(pk) = str_field(meta, "projectKey").filter(|k| is_canonical_project_key(k)) {
         return Some(pk.to_owned());
     }
     if let Some(rk) = repo_key {
@@ -183,7 +180,6 @@ fn compute_project_key_common(
         return None;
     }
     if let Some(r) = str_field(meta, "projectRoot")
-        .or_else(|| str_field(meta, "project_root"))
         .or(fallback_root)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -236,7 +232,6 @@ pub fn compute_session_project_for_kind(
                 .and_then(|h| str_field(h, "repo"))
                 .map(basename)
         })
-        .or_else(|| cwd.and_then(worktree_project))
         .or_else(|| cwd.map(basename))
         .map(str::to_owned)
 }

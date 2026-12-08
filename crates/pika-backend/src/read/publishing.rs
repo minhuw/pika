@@ -1,28 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pika_core::catalog::{self, get_published_projects, set_published_projects};
-use pika_core::gc::{ProjectNameResolution, resolve_project_name};
 use pika_core::sql_params;
 use pika_core::traits::{Clock, Meta, MetaRead, MetaReadExt};
-use pika_core::util::{self, format_iso_ms};
+use pika_core::util;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{ReadError, bad_read};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PublishingConflict {
-    pub legacy_name: String,
-    pub candidates: Vec<String>,
-    pub detected_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Publishing {
     pub projects: Vec<PublishingProject>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub conflicts: Vec<PublishingConflict>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,70 +33,44 @@ fn display_name_for_project_key(key: &str) -> String {
     }
 }
 
-fn load_publishing_conflicts_tx(tx: &dyn MetaRead) -> anyhow::Result<Vec<PublishingConflict>> {
-    Ok(catalog::list_published_project_conflicts(tx)?
-        .into_iter()
-        .map(|c| PublishingConflict {
-            legacy_name: c.legacy_name,
-            candidates: c.candidates,
-            detected_at: format_iso_ms(c.detected_at),
-        })
-        .collect())
-}
-
 fn build_publishing_tx(tx: &dyn MetaRead) -> anyhow::Result<Publishing> {
     let selected = get_published_projects(tx)?;
-    // Group by canonical `project_key` when present, else fall back to legacy `project` name.
-    // Conversations (`project IS NULL AND project_key IS NULL`) are excluded.
-    let mut entries: BTreeMap<String, (String, Option<String>, i64, i64)> = BTreeMap::new();
+    // Group strictly by canonical `project_key`. Conversations (`project_key IS NULL`) are excluded.
+    let mut entries: BTreeMap<String, (String, i64, i64)> = BTreeMap::new();
     for r in tx.query(
-        "SELECT COALESCE(NULLIF(project_key, ''), project) AS grp,
+        "SELECT project_key,
                 MAX(COALESCE(NULLIF(project, ''), project_key)) AS label,
-                MAX(NULLIF(project_key, '')) AS pkey,
                 COUNT(*) AS total_cnt,
                 SUM(CASE WHEN EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = sessions.sid) THEN 1 ELSE 0 END) AS hidden_cnt
          FROM sessions
-         WHERE (project_key IS NOT NULL AND project_key <> '')
-            OR (project IS NOT NULL AND project <> '')
-         GROUP BY grp",
+         WHERE project_key IS NOT NULL AND project_key <> ''
+         GROUP BY project_key",
         &[],
     )? {
-        let grp = r.get_str(0)?.to_owned();
+        let pkey = r.get_str(0)?.to_owned();
         let label = r
             .get_opt_str(1)?
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| display_name_for_project_key(&grp));
-        let pkey = r.get_opt_str(2)?.map(str::to_owned);
-        let session_count = r.get_i64(3)?;
-        let hidden_count = r.get_i64(4)?;
-        entries.insert(grp, (label, pkey, session_count, hidden_count));
+            .unwrap_or_else(|| display_name_for_project_key(&pkey));
+        let session_count = r.get_i64(2)?;
+        let hidden_count = r.get_i64(3)?;
+        entries.insert(pkey, (label, session_count, hidden_count));
     }
     for sel in &selected {
-        if entries.contains_key(sel) {
+        if entries.contains_key(sel) || !util::is_canonical_project_key(sel) {
             continue;
         }
-        if util::is_canonical_project_key(sel) {
-            entries.insert(
-                sel.clone(),
-                (display_name_for_project_key(sel), Some(sel.clone()), 0, 0),
-            );
-        } else {
-            entries.insert(sel.clone(), (sel.clone(), None, 0, 0));
-        }
+        entries.insert(sel.clone(), (display_name_for_project_key(sel), 0, 0));
     }
 
     let mut projects: Vec<PublishingProject> = entries
-        .into_values()
-        .map(|(project, project_key, session_count, hidden_count)| {
-            let published = catalog::is_session_published(
-                &selected,
-                project_key.as_deref(),
-                Some(project.as_str()),
-            );
+        .into_iter()
+        .map(|(pkey, (project, session_count, hidden_count))| {
+            let published = catalog::is_session_published(&selected, Some(pkey.as_str()));
             PublishingProject {
                 project,
-                project_key,
+                project_key: Some(pkey),
                 session_count,
                 hidden_count,
                 published,
@@ -120,12 +83,7 @@ fn build_publishing_tx(tx: &dyn MetaRead) -> anyhow::Result<Publishing> {
             .then_with(|| a.project_key.cmp(&b.project_key))
     });
 
-    let conflicts = load_publishing_conflicts_tx(tx)?;
-
-    Ok(Publishing {
-        projects,
-        conflicts,
-    })
+    Ok(Publishing { projects })
 }
 
 pub fn handle_get_publishing<M: Meta>(meta: &M) -> Result<Publishing, ReadError> {
@@ -135,10 +93,7 @@ pub fn handle_get_publishing<M: Meta>(meta: &M) -> Result<Publishing, ReadError>
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchPublishingRequest {
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub project_key: Option<String>,
+    pub project_key: String,
     pub published: bool,
 }
 
@@ -146,122 +101,23 @@ pub fn handle_patch_publishing<M: Meta>(
     meta: &M,
     req: PatchPublishingRequest,
 ) -> Result<Publishing, ReadError> {
-    let explicit_key = req.project_key.as_deref().map(str::trim);
-    let legacy_project = req.project.as_deref();
-    if let Some(pk) = explicit_key {
-        if !util::valid_project_key(pk) {
-            return Err(bad_read("invalid projectKey"));
-        }
-    } else if let Some(p) = legacy_project {
-        if p.trim().is_empty() || p != p.trim() || p.chars().any(char::is_control) {
-            return Err(bad_read("invalid project name"));
-        }
-    } else {
-        return Err(bad_read("projectKey or project is required"));
+    let target_key = req.project_key.trim().to_owned();
+    if !util::valid_project_key(&target_key) {
+        return Err(bad_read("invalid projectKey"));
     }
 
-    let res: Result<Publishing, ReadError> = meta
-        .tx(|tx| {
-            let target_key = if let Some(pk) = explicit_key {
-                pk.to_owned()
-            } else {
-                let p = legacy_project.unwrap();
-                match resolve_project_name(tx, p)? {
-                    ProjectNameResolution::Ambiguous(candidates) => {
-                        return Ok(Err(ReadError::ambiguous_project(candidates)));
-                    }
-                    ProjectNameResolution::UniqueKey(k) => k,
-                    ProjectNameResolution::LegacyOnly => p.to_owned(),
-                }
-            };
-            let mut set = get_published_projects(tx)?;
-            if req.published {
-                set.insert(target_key);
-                if let Some(p) = legacy_project
-                    && !util::is_canonical_project_key(p)
-                    && set.iter().any(|k| util::is_canonical_project_key(k))
-                {
-                    // Clean up legacy short name when canonical key is stored for a unique match.
-                    if let ProjectNameResolution::UniqueKey(_) = resolve_project_name(tx, p)? {
-                        set.remove(p);
-                    }
-                }
-            } else {
-                set.remove(&target_key);
-                if let Some(p) = legacy_project {
-                    set.remove(p);
-                }
-            }
-            set_published_projects(tx, &set)?;
-            catalog::bump_catalog_rev(tx)?;
-            Ok(Ok(build_publishing_tx(tx)?))
-        })
-        .map_err(ReadError::from_err)?;
-    res
-}
-
-pub fn handle_get_publishing_conflicts<M: Meta>(meta: &M) -> Result<Value, ReadError> {
-    meta.read(|tx| {
-        let conflicts = load_publishing_conflicts_tx(tx)?;
-        Ok(json!({ "conflicts": conflicts }))
+    meta.tx(|tx| {
+        let mut set = get_published_projects(tx)?;
+        if req.published {
+            set.insert(target_key.clone());
+        } else {
+            set.remove(&target_key);
+        }
+        set_published_projects(tx, &set)?;
+        catalog::bump_catalog_rev(tx)?;
+        build_publishing_tx(tx)
     })
     .map_err(ReadError::from_err)
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ResolvePublishingConflictRequest {
-    #[serde(default)]
-    pub project_keys: Vec<String>,
-}
-
-pub fn handle_resolve_publishing_conflict<M: Meta>(
-    meta: &M,
-    legacy_name: &str,
-    req: ResolvePublishingConflictRequest,
-) -> Result<Publishing, ReadError> {
-    if legacy_name.is_empty() {
-        return Err(bad_read("legacyName is required"));
-    }
-    for pk in &req.project_keys {
-        if !util::valid_project_key(pk) {
-            return Err(bad_read(format!("invalid projectKey: {pk}")));
-        }
-    }
-    let res: Result<Publishing, ReadError> = meta
-        .tx(|tx| {
-            let deleted = catalog::delete_published_project_conflict(tx, legacy_name)?;
-            if deleted == 0 {
-                return Ok(Err(ReadError::not_found()));
-            }
-            let mut set = get_published_projects(tx)?;
-            set.remove(legacy_name);
-            for pk in &req.project_keys {
-                set.insert(pk.clone());
-            }
-            set_published_projects(tx, &set)?;
-            catalog::bump_catalog_rev(tx)?;
-            Ok(Ok(build_publishing_tx(tx)?))
-        })
-        .map_err(ReadError::from_err)?;
-    res
-}
-
-pub fn handle_dismiss_publishing_conflict<M: Meta>(
-    meta: &M,
-    legacy_name: &str,
-) -> Result<Publishing, ReadError> {
-    let res: Result<Publishing, ReadError> = meta
-        .tx(|tx| {
-            let deleted = catalog::delete_published_project_conflict(tx, legacy_name)?;
-            if deleted == 0 {
-                return Ok(Err(ReadError::not_found()));
-            }
-            catalog::bump_catalog_rev(tx)?;
-            Ok(Ok(build_publishing_tx(tx)?))
-        })
-        .map_err(ReadError::from_err)?;
-    res
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -281,9 +137,9 @@ pub struct AdoptLocalProjectResponse {
     pub rebound_memory_scopes: u64,
 }
 
-/// Atomically rebinds a local project key (`local:<nodeId>:<sha256_16(root)>` or legacy
-/// `local:<name>@<device>`) to a canonical repository key (`repo:<normalized-url>`), persisting
-/// `project_key_rebinds` so future ingest and `pika reindex` remain consistent (RFC-008 §4.1.2).
+/// Atomically rebinds a canonical local project key (`local:<nodeId>:<sha256_16(root)>`) to a
+/// canonical repository key (`repo:<normalized-url>`), persisting `project_key_rebinds` so future
+/// ingest and `pika reindex` remain consistent (RFC-008 §4.1.2).
 pub fn handle_adopt_local_project<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
@@ -291,10 +147,8 @@ pub fn handle_adopt_local_project<M: Meta>(
 ) -> Result<AdoptLocalProjectResponse, ReadError> {
     let from_key = req.from_key.trim().to_owned();
     let to_key = req.to_key.trim().to_owned();
-    if !(util::is_canonical_local_project_key(&from_key)
-        || util::is_legacy_local_project_key(&from_key))
-    {
-        return Err(bad_read("fromKey must be a local project key"));
+    if !util::is_canonical_local_project_key(&from_key) {
+        return Err(bad_read("fromKey must be a canonical local:<nodeId>:<hash> project key"));
     }
     if !util::is_canonical_repo_project_key(&to_key) {
         return Err(bad_read("toKey must be a canonical repo:<url> project key"));
@@ -310,20 +164,10 @@ pub fn handle_adopt_local_project<M: Meta>(
             sql_params!(&from_key, &to_key, now_ms),
         )?;
 
-        let mut rebound_sessions = tx.execute(
+        let rebound_sessions = tx.execute(
             "UPDATE sessions SET project_key = ?2 WHERE project_key = ?1",
             sql_params!(&from_key, &to_key),
         )? as u64;
-        if let Some((legacy_proj, legacy_dev)) = from_key
-            .strip_prefix("local:")
-            .and_then(|rest| rest.rsplit_once('@'))
-        {
-            rebound_sessions += tx.execute(
-                "UPDATE sessions SET project_key = ?3
-                 WHERE device = ?1 AND project = ?2 AND (project_key IS NULL OR project_key = '')",
-                sql_params!(legacy_dev, legacy_proj, &to_key),
-            )? as u64;
-        }
 
         let rebound_herder_runs = tx.execute(
             "UPDATE herder_runs SET project_key = ?2 WHERE project_key = ?1",

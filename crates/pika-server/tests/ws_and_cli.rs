@@ -120,7 +120,7 @@ async fn relay_ws_delivers_queued_message() {
     let welcome = next_json(&mut ws).await;
     assert_eq!((&welcome["type"], &welcome["transportVersion"]), (&json!("welcome"), &json!(2)));
 
-    ws_send_json(&mut ws, &json!({ "type": "session.upsert", "sessions": [{ "id": "relay-sess-1", "name": "worker" }] })).await;
+    ws_send_json(&mut ws, &json!({ "type": "session.upsert", "sessions": [{ "sessionId": "relay-sess-1", "name": "worker" }] })).await;
     assert_eq!(next_json(&mut ws).await["type"], "session.upsert.ok");
 
     let url = format!("http://{addr}/api/v1/relay/messages");
@@ -190,8 +190,10 @@ fn cli_binary_contracts() {
     let clear_out = pika_cli_ok(bin, data, &["password", "clear"]);
     assert!(String::from_utf8_lossy(&clear_out.stderr).contains("stored password removed"));
 
-    // Legacy `pika token` CLI is hard-removed in RFC-004 v2.
+    // Legacy `pika token`, `pika migrate-v2`, and `pika node adopt-device` CLIs are removed.
     assert!(!pika_cli(bin, data, &["token", "list"]).status.success());
+    assert!(!pika_cli(bin, data, &["migrate-v2"]).status.success());
+    assert!(!pika_cli(bin, data, &["node", "adopt-device", "n1", "old"]).status.success());
 
     // node create / list / rename / read-access / revoke
     let ntok = String::from_utf8_lossy(&pika_cli_ok(bin, data, &["node", "create", "build-box"]).stdout)
@@ -293,11 +295,11 @@ async fn cli_rfc008_ambiguous_project_delete_and_reindex_preserves_identity() {
     drop(user);
     rt.shutdown().await;
 
-    // 1. Legacy short-name delete fails closed listing both candidate keys.
+    // 1. Non-canonical short-name delete fails closed requiring a canonical project key.
     let ambig = pika_cli(bin, data, &["delete", "project", "api", "--yes"]);
-    assert!(!ambig.status.success(), "ambiguous delete must fail closed");
+    assert!(!ambig.status.success(), "short-name delete must fail closed");
     let ambig_err = String::from_utf8_lossy(&ambig.stderr);
-    assert!(ambig_err.contains(&key_a) && ambig_err.contains(&key_b), "stderr: {ambig_err}");
+    assert!(ambig_err.contains("canonical project key"), "stderr: {ambig_err}");
 
     // 2. Canonical `project_key` delete + 3. `pika reindex` preserves non-derived RFC-008 tables.
     pika_cli_ok(bin, data, &["delete", "project", &key_a, "--yes"]);

@@ -11,8 +11,8 @@ use crate::catalog;
 use crate::tokenizer::{split_search_phrases, tokenize_terms};
 use crate::traits::{MetaRead, MetaReadExt};
 use crate::util::{
-    basename, format_iso_ms, is_canonical_project_key, is_legacy_local_project_key,
-    local_project_key, valid_project, valid_project_key,
+    basename, format_iso_ms, is_canonical_project_key, local_project_key, valid_project,
+    valid_project_key,
 };
 pub use crate::util::{normalize_repository, repository_label};
 use crate::{CoreError, CoreResult, sql_params};
@@ -130,18 +130,13 @@ pub fn project_scope_with_key(
         return Err(CoreError::BadRequest("invalid project".to_owned()));
     }
     if let Some(pk) = project_key {
-        if !valid_project_key(pk) && !is_legacy_local_project_key(pk) {
+        if !valid_project_key(pk) {
             return Err(CoreError::BadRequest("invalid projectKey".to_owned()));
         }
         let label = project
             .map(str::to_owned)
             .or_else(|| pk.strip_prefix("repo:").map(repository_label))
             .or_else(|| project_root.map(|r| basename(r).to_owned()))
-            .or_else(|| {
-                pk.strip_prefix("local:")
-                    .and_then(|rest| rest.rsplit_once('@'))
-                    .map(|(p, _)| p.to_owned())
-            })
             .unwrap_or_else(|| pk.to_owned());
         return Ok(Some(MemoryScope {
             key: pk.to_owned(),
@@ -283,31 +278,10 @@ pub fn load_memory_search_inputs_with_key(
     let mut scopes = Vec::with_capacity(2);
     scopes.push(stored_scope(r, MemoryScope::user())?);
     if let Some(mut p) = proj {
-        let orig_label = p.label.clone();
-        if is_canonical_project_key(&p.key) || is_legacy_local_project_key(&p.key) {
-            let resolved = catalog::resolve_project_key_rebind(r, &p.key)?;
-            p.key = resolved;
+        if is_canonical_project_key(&p.key) {
+            p.key = catalog::resolve_project_key_rebind(r, &p.key)?;
         }
-        let primary_key = p.key.clone();
-        let is_canonical_local = crate::util::is_canonical_local_project_key(&primary_key);
         scopes.push(stored_scope(r, p)?);
-        // RFC-008 §4.1.2: preserve read compat for pre-existing `local:<name>@<device>` memory scopes.
-        if is_canonical_local && !orig_label.is_empty() && !device.is_empty() {
-            let legacy_key = format!("local:{orig_label}@{device}");
-            let legacy_resolved = catalog::resolve_project_key_rebind(r, &legacy_key)?;
-            if legacy_resolved != primary_key
-                && let Some(label) = r.query_scalar::<String>(
-                    "SELECT label FROM memory_scopes WHERE key = ?1",
-                    sql_params![legacy_resolved.as_str()],
-                )?
-            {
-                scopes.push(MemoryScope {
-                    key: legacy_resolved,
-                    kind: "project".to_owned(),
-                    label,
-                });
-            }
-        }
     }
 
     let sql = format!(
