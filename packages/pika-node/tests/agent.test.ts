@@ -18,10 +18,12 @@ import {
 	isAgentAttachResult,
 	isAgentInfo,
 	isAgentSlashCommand,
+	isOrchestrationStateSnapshot,
 	LIMITS,
 	type AgentAttachEntry,
 	type AgentInfo,
 	type AgentSlashCommand,
+	type OrchestrationStateSnapshot,
 	type OversizedSessionEntryStub,
 } from "@pika/protocol/protocol";
 import { readSessionNameFromFile } from "../src/agent.ts";
@@ -103,11 +105,11 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 			expect(builtins.some((name) => name.includes("tool_search"))).toBe(true);
 
 			const resolved = resolveAgentModulePaths();
-			expect(resolved.extensionPaths.some((p) => p.endsWith(join("council", "index.ts")))).toBe(false);
+			expect(resolved.extensionPaths.some((p) => p.endsWith(join("orchestration", "council.ts")))).toBe(false);
 			expect(resolved.extensionPaths.at(-1)?.endsWith(join("pika", "index.ts"))).toBe(true);
 
 			const resolvedWithCouncil = resolveAgentModulePaths(["council"]);
-			expect(resolvedWithCouncil.extensionPaths.at(-2)?.endsWith(join("council", "index.ts"))).toBe(true);
+			expect(resolvedWithCouncil.extensionPaths.at(-2)?.endsWith(join("orchestration", "council.ts"))).toBe(true);
 			expect(resolvedWithCouncil.extensionPaths.at(-1)?.endsWith(join("pika", "index.ts"))).toBe(true);
 
 			expect(resolveEnabledOptionalModules(["council", "  "], { PIKA_OPTIONAL_MODULES: "council, extra " })).toEqual([
@@ -1054,7 +1056,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		expect(afterWakeList.agents.find((a) => a.agentId === agent.agentId)?.name).toBe(updated.name);
 	}, 35_000);
 
-	it("restores persisted swarm mode on hibernated attach at 0 live workers and emits live swarm_board updates across /swarm board clear and hibernation", async () => {
+	it("restores persisted swarm mode on hibernated attach at 0 live workers and emits live orchestration_state updates across typed orchestration commands and hibernation", async () => {
 		const env = createEnv({
 			workerPath: REAL_WORKER,
 			skipAgentModules: false,
@@ -1145,32 +1147,167 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		expect(env.daemon.agents.liveCount).toBe(0);
 		expect(attachedOff.agent.sessionModes ?? []).not.toContain("swarm");
 
-		// 2. Wake the active swarm session via `/swarm board clear` -> real `agent-host` emits live `swarm_board` with settled `c2` removed.
-		const prunedBoardEvent = c.inbox.next(
+		// 2. Wake the active swarm session via typed `board_clear` -> real `agent-host` emits canonical `orchestration_state` with settled `c2` removed.
+		const prunedSnapshotEvent = c.inbox.next(
 			(m) => {
 				if (m.type !== "agent.event" || m.agentId !== "a3333333333333333") return false;
-				const ev = m.event as { type?: string; board?: { cards?: Array<{ id?: string }> } };
-				return ev.type === "swarm_board" && Array.isArray(ev.board?.cards) && ev.board.cards.length === 1 && ev.board.cards[0]?.id === "c1";
+				const ev = m.event as { type?: string; snapshot?: OrchestrationStateSnapshot };
+				return (
+					ev.type === "orchestration_state" &&
+					ev.snapshot?.swarmActive === true &&
+					ev.snapshot.board.cards.length === 1 &&
+					ev.snapshot.board.cards[0]?.id === "c1"
+				);
 			},
 			15_000,
-			"live swarm_board event after /swarm board clear",
+			"live orchestration_state after typed board_clear",
 		);
 
+		const clearReply = await c.request<{ response: { command: string; data?: Record<string, unknown> } }>("agent.command", {
+			agentId: "a3333333333333333",
+			command: { type: "orchestration", action: "board_clear" },
+		});
+		expect(clearReply.response.command).toBe("orchestration");
+		expect(clearReply.response.data?.action).toBe("board_clear");
+
+		const snapMsg = await prunedSnapshotEvent;
+		const snapPayload = (snapMsg.event as { snapshot: OrchestrationStateSnapshot }).snapshot;
+		expect(isOrchestrationStateSnapshot(snapPayload)).toBe(true);
+		expect(snapPayload.board.cards).toHaveLength(1);
+		expect(snapPayload.board.cards[0]?.status).toBe("blocked");
+
+		// 3. Typed `set_swarm` toggles swarmActive on `orchestration_state` and updates `sessionModes`.
+		const swarmOffSnap = c.inbox.next(
+			(m) => {
+				if (m.type !== "agent.event" || m.agentId !== "a3333333333333333") return false;
+				const ev = m.event as { type?: string; snapshot?: OrchestrationStateSnapshot };
+				return ev.type === "orchestration_state" && ev.snapshot?.swarmActive === false;
+			},
+			10_000,
+			"orchestration_state swarmActive=false",
+		);
+		const swarmOffStatus = nextStatus(
+			c,
+			"a3333333333333333",
+			(a) => !(a.sessionModes ?? []).includes("swarm"),
+			"sessionModes cleared swarm",
+		);
 		await c.request("agent.command", {
 			agentId: "a3333333333333333",
-			command: { type: "prompt", message: "/swarm board clear" },
+			command: { type: "orchestration", action: "set_swarm", enabled: false },
 		});
+		await Promise.all([swarmOffSnap, swarmOffStatus]);
 
-		const boardMsg = await prunedBoardEvent;
-		const boardPayload = (boardMsg.event as { board: { cards: Array<{ id: string; status: string }> } }).board;
-		expect(boardPayload.cards).toHaveLength(1);
-		expect(boardPayload.cards[0]?.status).toBe("blocked");
+		const swarmOnSnap = c.inbox.next(
+			(m) => {
+				if (m.type !== "agent.event" || m.agentId !== "a3333333333333333") return false;
+				const ev = m.event as { type?: string; snapshot?: OrchestrationStateSnapshot };
+				return ev.type === "orchestration_state" && ev.snapshot?.swarmActive === true;
+			},
+			10_000,
+			"orchestration_state swarmActive=true",
+		);
+		const swarmOnStatus = nextStatus(
+			c,
+			"a3333333333333333",
+			(a) => (a.sessionModes ?? []).includes("swarm"),
+			"sessionModes restored swarm",
+		);
+		await c.request("agent.command", {
+			agentId: "a3333333333333333",
+			command: { type: "orchestration", action: "set_swarm", enabled: true },
+		});
+		await Promise.all([swarmOnSnap, swarmOnStatus]);
 
-		// 3. Clean hibernation preserves persistent `"swarm"` in `sessionModes`.
+		// 4. Typed `set_selfdrive` opens confirm dialog without RPC timeout and clears cleanly on `enabled: false`.
+		const confirmWait = nextStatus(
+			c,
+			"a3333333333333333",
+			(a) => a.pendingRequests.some((r) => r.method === "confirm"),
+			"typed set_selfdrive confirm request",
+		);
+		const sdEnableReply = await c.request<{ response: { command: string; data?: Record<string, unknown> } }>("agent.command", {
+			agentId: "a3333333333333333",
+			command: { type: "orchestration", action: "set_selfdrive", enabled: true },
+		});
+		expect(sdEnableReply.response.command).toBe("orchestration");
+		expect(sdEnableReply.response.data?.disposition).toBe("waiting_ui");
+		const confirmStatus = await confirmWait;
+		const confirmReq = (confirmStatus.agent as AgentInfo).pendingRequests.find((r) => r.method === "confirm")!;
+
+		const sdOnStatus = nextStatus(
+			c,
+			"a3333333333333333",
+			(a) => (a.sessionModes ?? []).includes("selfdrive"),
+			"selfdrive enabled via typed command",
+		);
+		await c.request("agent.respond", {
+			agentId: "a3333333333333333",
+			requestId: confirmReq.id,
+			response: { confirmed: true },
+		});
+		await sdOnStatus;
+
+		const sdOffStatus = nextStatus(
+			c,
+			"a3333333333333333",
+			(a) => !(a.sessionModes ?? []).includes("selfdrive") && a.runState === "idle",
+			"selfdrive disabled via typed command",
+		);
+		const sdDisableReply = await c.request<{ response: { command: string; data?: Record<string, unknown> } }>("agent.command", {
+			agentId: "a3333333333333333",
+			command: { type: "orchestration", action: "set_selfdrive", enabled: false },
+		});
+		expect(sdDisableReply.response.data?.action).toBe("set_selfdrive");
+		expect(sdDisableReply.response.data?.enabled).toBe(false);
+		await sdOffStatus;
+
+		// 5. Unknown worker stop via typed command returns a clean error; Conversation rejects orchestration commands cleanly.
+		const missingWorkerErr = await c.requestError("agent.command", {
+			agentId: "a3333333333333333",
+			command: { type: "orchestration", action: "worker_stop", workerId: "w-does-not-exist" },
+		});
+		expect(missingWorkerErr.code).toBe("not_found");
+
+		const { agent: conv } = await c.request<{ agent: AgentInfo }>("conversation.spawn", {
+			name: "No Orchestration Conv",
+		});
+		const convErr = await c.requestError("agent.command", {
+			agentId: conv.agentId,
+			command: { type: "orchestration", action: "set_swarm", enabled: true },
+		});
+		expect(convErr.code).toBe("unsupported");
+
+		// 6. Session rebind (`new_session`) on `a4444444444444444` emits a fresh `orchestration_state` for the new sessionId.
+		const reboundSnapWait = c.inbox.next(
+			(m) => {
+				if (m.type !== "agent.event" || m.agentId !== "a4444444444444444") return false;
+				const ev = m.event as { type?: string; snapshot?: OrchestrationStateSnapshot };
+				return ev.type === "orchestration_state" && ev.snapshot?.sessionId !== "sess_swarm_off";
+			},
+			15_000,
+			"orchestration_state emitted on new_session rebind",
+		);
+		await c.request("agent.command", {
+			agentId: "a4444444444444444",
+			command: { type: "new_session" },
+		});
+		const reboundSnapMsg = await reboundSnapWait;
+		expect(isOrchestrationStateSnapshot((reboundSnapMsg.event as { snapshot: OrchestrationStateSnapshot }).snapshot)).toBe(true);
+
+		// Verify zero legacy UI events (`swarm_board`, `subagents_telemetry`, `herder_run`, `council_state`) were emitted.
+		const legacyEvents = c.inbox.messages.filter((m) => {
+			if (m.type !== "agent.event") return false;
+			const t = (m.event as { type?: string }).type;
+			return t === "swarm_board" || t === "subagents_telemetry" || t === "herder_run" || t === "council_state";
+		});
+		expect(legacyEvents).toEqual([]);
+
+		// 7. Clean hibernation preserves persistent `"swarm"` in `sessionModes`.
 		await until(() => env.daemon.agents.liveCount === 0, 10_000, "swarm agent hibernated cleanly");
 		const afterHibernate = await c.request<{ agents: AgentInfo[] }>("agent.list", {});
 		const hibernatedSwarm = afterHibernate.agents.find((a) => a.agentId === "a3333333333333333");
 		expect(hibernatedSwarm?.runState).toBe("hibernated");
 		expect(hibernatedSwarm?.sessionModes).toEqual(["swarm"]);
-	}, 35_000);
+	}, 45_000);
 });

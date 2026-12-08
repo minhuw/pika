@@ -216,7 +216,7 @@ export function readSessionLinksFromFile(filePath: string): SessionLinkEdge[] {
 	return edges;
 }
 
-/** Reads persisted branch swarm mode (`customType: "swarm"`), matching `delegation/swarm.ts` `active ?? base`. */
+/** Reads persisted branch swarm mode (`customType: "swarm"`), matching `orchestration/src/swarm/mode.ts` `active ?? base`. */
 export function readPersistedSwarmModeFromBranch(branch: readonly ParsedSessionEntry[]): boolean {
 	let pin: boolean | undefined;
 	let active: boolean | undefined;

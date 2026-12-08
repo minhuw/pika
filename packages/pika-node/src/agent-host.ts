@@ -42,13 +42,9 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { resolveConversationManifest, resolveRuntimeManifest } from "@pika/agent-modules/manifest";
 import {
-	getCouncilHostStop,
-	getHerderHostStop,
 	getHostConfig,
 	getOrchestrationBridge,
 	getOrCreateSessionModesRegistry,
-	getOrCreateSwarmBoardsRegistry,
-	getSubagentsHostStop,
 	readActiveDescendants,
 	readSessionModes,
 	setBrowserHumanLeaseSlot,
@@ -58,9 +54,11 @@ import {
 	setRelayIpcBridge,
 	setStructuredUiBridge,
 	subscribeActiveDescendants,
+	type OrchestrationHostBridge,
+	type OrchestrationStateSnapshot,
+	type OrchestrationStopTarget,
 	type RuntimeHostConfig,
 	type SessionModesRegistry,
-	type SwarmBoard,
 } from "@pika/agent-modules/runtime-registry";
 import {
 	DEFAULT_CONVERSATION_TOOLS,
@@ -80,6 +78,7 @@ import {
 	type AgentUIResponse,
 	type ConversationTools,
 	type DiffReviewPayload,
+	type ErrorCode,
 	type FindingsPickerPayload,
 	type HerderReviewPayload,
 	type PendingAgentUIRequest,
@@ -672,57 +671,75 @@ export function createConversationToolGuardExtension(
 
 /**
  * Computes total live active descendants for an `agent-host` worker:
- * `readActiveDescendants()` (subagents all depths + herder launches + council runs) +
+ * `Math.max(readActiveDescendants(), getOrchestrationBridge()?.countActive() ?? 0)`
+ * (avoiding double-counting since `orchestration` registers an `activeDescendants` contributor,
+ * while still protecting against hibernation if a bridge is installed standalone) +
  * `activeOneShotProcesses` + active autonomous modes (`selfdrive` / `goal`).
  */
 export function computeTotalActiveDescendants(sessionId: string | undefined, activeOneShotProcesses: number): number {
 	const registryCount = readActiveDescendants();
+	let bridgeCount = 0;
+	try {
+		const raw = getOrchestrationBridge()?.countActive();
+		if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+			bridgeCount = Math.floor(raw);
+		}
+	} catch {
+		bridgeCount = 0;
+	}
 	const blockingModes = readSessionModes(sessionId).filter((m) => m === "selfdrive" || m === "goal").length;
-	return registryCount + Math.max(0, Math.floor(activeOneShotProcesses)) + blockingModes;
+	return Math.max(registryCount, bridgeCount) + Math.max(0, Math.floor(activeOneShotProcesses)) + blockingModes;
 }
 
+function toOrchestrationStopTarget(target: StopTaskTarget): { targetId: string; orchTarget: OrchestrationStopTarget } {
+	switch (target.kind) {
+		case "worker":
+			return { targetId: target.workerId, orchTarget: { kind: "worker", id: target.workerId, workerId: target.workerId } };
+		case "subagent":
+			return { targetId: target.subagentId, orchTarget: { kind: "subagent", id: target.subagentId, subagentId: target.subagentId } };
+		case "herder_launch":
+			return { targetId: target.runId, orchTarget: { kind: "herder_launch", id: target.runId, runId: target.runId } };
+		case "herder_run":
+			return { targetId: target.runId, orchTarget: { kind: "herder_run", id: target.runId, runId: target.runId } };
+		case "council":
+			return { targetId: target.councilId, orchTarget: { kind: "council", id: target.councilId, councilId: target.councilId } };
+	}
+}
+
+function classifyOrchestrationErrorCode(message: string): ErrorCode {
+	return /not found|does not belong|unknown orchestration session|no active/i.test(message) ? "not_found" : "io";
+}
+
+const STOP_SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
 /**
- * Routes typed `agent.stopTask` targets to the trusted host stop hooks in `@pika/agent-modules/runtime-registry`.
+ * Routes all 5 typed `agent.stopTask` target kinds (`worker`, `subagent`, `herder_launch`, `herder_run`, `council`)
+ * exclusively through `getOrchestrationBridge().stopTarget(sessionId, target)`.
  */
 export async function dispatchHostStopTask(target: StopTaskTarget, sessionId = ""): Promise<AgentStopTaskResult> {
-	switch (target.kind) {
-		case "worker": {
-			const bridge = getOrchestrationBridge();
-			if (bridge) {
-				const res = await bridge.stopTarget(sessionId, { kind: "worker", id: target.workerId, workerId: target.workerId });
-				return res.stopped
-					? { stopped: true, scope: "worker", abortedIds: [target.workerId] }
-					: { stopped: false, scope: "worker" };
-			}
-			const stopFn = getSubagentsHostStop();
-			if (!stopFn) return { stopped: false, scope: "worker" };
-			const rawIds = stopFn(target.workerId);
-			const abortedIds = Array.isArray(rawIds) ? rawIds.filter((id): id is string => typeof id === "string" && id.length > 0) : [];
-			return abortedIds.length > 0
-				? { stopped: true, scope: "worker", abortedIds }
-				: { stopped: false, scope: "worker" };
-		}
-		case "subagent": {
-			const stopFn = getSubagentsHostStop();
-			if (!stopFn) return { stopped: false, scope: "subagent" };
-			const rawIds = stopFn(target.subagentId);
-			const abortedIds = Array.isArray(rawIds) ? rawIds.filter((id): id is string => typeof id === "string" && id.length > 0) : [];
-			return abortedIds.length > 0
-				? { stopped: true, scope: "subagent", abortedIds }
-				: { stopped: false, scope: "subagent" };
-		}
-		case "herder_launch":
-		case "herder_run": {
-			const stopFn = getHerderHostStop();
-			const stopped = stopFn ? Boolean(await stopFn({ kind: target.kind, runId: target.runId })) : false;
-			return { stopped, scope: target.kind };
-		}
-		case "council": {
-			const stopFn = getCouncilHostStop();
-			const stopped = stopFn ? Boolean(await stopFn(target.councilId)) : false;
-			return { stopped, scope: "council" };
-		}
+	const bridge = getOrchestrationBridge();
+	if (!bridge) return { stopped: false, scope: target.kind };
+	const { targetId, orchTarget } = toOrchestrationStopTarget(target);
+	const res = await bridge.stopTarget(sessionId, orchTarget);
+	if (!res.ok) {
+		if (res.alreadyStopped) return { stopped: false, scope: target.kind };
+		throw new Error(res.error ?? `Failed to stop ${target.kind} "${targetId}"`);
 	}
+	if (!res.stopped) {
+		return { stopped: false, scope: target.kind };
+	}
+	const rawIds = Array.isArray(res.abortedIds)
+		? res.abortedIds
+				.filter((id): id is string => typeof id === "string" && STOP_SAFE_ID_RE.test(id) && !id.includes(".."))
+				.slice(0, 1_024)
+		: [];
+	const abortedIds =
+		rawIds.length > 0
+			? rawIds
+			: target.kind === "worker" || target.kind === "subagent"
+				? [targetId]
+				: undefined;
+	return abortedIds ? { stopped: true, scope: target.kind, abortedIds } : { stopped: true, scope: target.kind };
 }
 
 /**
@@ -1137,6 +1154,10 @@ async function runWorkerMain(): Promise<void> {
 	let hibernating = false;
 	let lastRunState = "idle";
 	let unsubActiveDescendants: (() => void) | undefined;
+	let subscribedOrchestrationBridge: OrchestrationHostBridge | undefined;
+	let unsubOrchestration: (() => void) | undefined;
+	let emittedOrchestrationSeq = 0;
+	let lastReportedActiveDescendants = 0;
 	let flushSessionEntries: () => void = () => {};
 	let seedSessionEntries: () => void = () => {};
 	let ensureProjectTrust: (session: AgentSession) => Promise<void> = async () => {};
@@ -1145,7 +1166,6 @@ async function runWorkerMain(): Promise<void> {
 	const browserLeases = new Map<string, unknown>();
 	const promptUiListeners = new Set<() => void>();
 	const modesRegistry = getOrCreateSessionModesRegistry();
-	const swarmBoardsRegistry = getOrCreateSwarmBoardsRegistry();
 
 	const computeActiveDescendants = (): number =>
 		computeTotalActiveDescendants(runtime?.session.sessionId, activeOneShotProcesses);
@@ -1175,6 +1195,8 @@ async function runWorkerMain(): Promise<void> {
 	const sessionSnapshotFields = (session?: AgentSession) => {
 		const contextUsage = extractContextUsage(session);
 		const telemetry = telemetryTracker?.snapshot();
+		const activeDescendants = computeTotalActiveDescendants(session?.sessionId ?? runtime?.session.sessionId, activeOneShotProcesses);
+		lastReportedActiveDescendants = activeDescendants;
 		return {
 			leafId: session?.sessionManager.getLeafId() ?? null,
 			...(session?.sessionFile ? { sessionFile: session.sessionFile } : {}),
@@ -1185,7 +1207,7 @@ async function runWorkerMain(): Promise<void> {
 			contextUsage: contextUsage ?? null,
 			...(telemetry ? { telemetry } : {}),
 			sessionModes: readSessionModes(session?.sessionId),
-			activeDescendants: computeTotalActiveDescendants(session?.sessionId ?? runtime?.session.sessionId, activeOneShotProcesses),
+			activeDescendants,
 		};
 	};
 
@@ -1208,34 +1230,39 @@ async function runWorkerMain(): Promise<void> {
 		resetIdleTimer();
 	};
 
-	const emitSwarmBoardSnapshot = (board: SwarmBoard) => {
-		emitEvent({
-			type: "swarm_board",
+	const emitOrchestrationSnapshot = (snapshot: OrchestrationStateSnapshot) => {
+		emittedOrchestrationSeq++;
+		coalescer?.push({
+			type: "orchestration_state",
 			agentId,
-			board: {
-				version: board.version,
-				sessionId: board.sessionId,
-				updatedAt: board.updatedAt,
-				cards: board.cards.map((card) => ({
-					id: card.id,
-					title: card.title,
-					status: card.status,
-					...(card.agentId ? { agentId: card.agentId } : {}),
-					...(card.agent ? { agent: card.agent } : {}),
-					...(card.note ? { note: card.note } : {}),
-					createdBy: card.createdBy,
-					updatedBy: card.updatedBy,
-					createdAt: card.createdAt,
-					updatedAt: card.updatedAt,
-				})),
-			},
+			snapshot,
 		});
 	};
 
-	const onSwarmBoardChanged = (board: SwarmBoard) => {
-		if (!isReady || !runtime || board.sessionId !== runtime.session.sessionId) return;
-		emitSwarmBoardSnapshot(board);
+	const pushCurrentOrchestrationSnapshot = (sessionId: string | undefined) => {
+		if (!sessionId) return;
+		const snapshot = getOrchestrationBridge()?.getSnapshot(sessionId);
+		if (snapshot) emitOrchestrationSnapshot(snapshot);
+	};
+
+	const onOrchestrationChanged = (snapshot: OrchestrationStateSnapshot) => {
+		if (!isReady || !runtime || snapshot.sessionId !== runtime.session.sessionId) return;
+		emitOrchestrationSnapshot(snapshot);
+		if (computeActiveDescendants() !== lastReportedActiveDescendants) {
+			emitStatus(effectiveRunState(runtime.session), runtime.session);
+		}
 		resetIdleTimer();
+	};
+
+	const ensureOrchestrationSubscription = () => {
+		const bridge = getOrchestrationBridge();
+		if (bridge === subscribedOrchestrationBridge) return;
+		unsubOrchestration?.();
+		unsubOrchestration = undefined;
+		subscribedOrchestrationBridge = bridge;
+		if (bridge) {
+			unsubOrchestration = bridge.subscribe(onOrchestrationChanged);
+		}
 	};
 
 	const onActiveDescendantsChanged = () => {
@@ -1256,7 +1283,9 @@ async function runWorkerMain(): Promise<void> {
 		if (hibernating) return;
 		hibernating = true;
 		modesRegistry.listeners.delete(onSessionModesChanged);
-		swarmBoardsRegistry.listeners.delete(onSwarmBoardChanged);
+		unsubOrchestration?.();
+		unsubOrchestration = undefined;
+		subscribedOrchestrationBridge = undefined;
 		unsubActiveDescendants?.();
 		unsubActiveDescendants = undefined;
 		if (idleTimer) clearTimeout(idleTimer);
@@ -1553,17 +1582,8 @@ async function runWorkerMain(): Promise<void> {
 			},
 		});
 
-		// 6. Per-session EventBus forwarding (`subagents:telemetry`, `herder:run`, `processes`)
+		// 6. Per-session EventBus forwarding (`processes`; `pika` uploader listens on `herder:run` directly)
 		const eventBus = createEventBus();
-		eventBus.on("subagents:telemetry", (data) => {
-			const payload = data && typeof data === "object" ? (data as Record<string, unknown>) : { value: data };
-			coalescer?.push({ type: "subagents_telemetry", agentId, payload });
-		});
-		eventBus.on("herder:run", (data) => {
-			const payload = data && typeof data === "object" ? (data as Record<string, unknown>) : { value: data };
-			const runId = typeof payload.runId === "string" && payload.runId ? payload.runId : "run";
-			coalescer?.push({ type: "herder_run", agentId, runId, payload });
-		});
 		const onProcessesUpdate = (data: unknown) => {
 			const list = Array.isArray(data)
 				? data.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
@@ -1609,10 +1629,12 @@ async function runWorkerMain(): Promise<void> {
 				settingsManager.setProjectTrusted(true);
 				try {
 					await session.reload();
+					ensureOrchestrationSubscription();
 					applyTierToSession(session, true);
 					emitStatus(lastRunState, session, {
 						availableCommands: collectAvailableCommands(session),
 					});
+					pushCurrentOrchestrationSnapshot(session.sessionId);
 				} catch (error) {
 					process.stderr.write(
 						`agent-host trust reload error: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`,
@@ -1864,6 +1886,7 @@ async function runWorkerMain(): Promise<void> {
 		const bindSession = async (session: AgentSession): Promise<void> => {
 			flushSessionEntries();
 			unsubSession?.();
+			ensureOrchestrationSubscription();
 			await session.bindExtensions({
 				mode: "rpc",
 				uiContext,
@@ -1879,6 +1902,7 @@ async function runWorkerMain(): Promise<void> {
 					reload: () => session.reload(),
 				},
 			});
+			ensureOrchestrationSubscription();
 			applyConversationToolAllowlist(session);
 			applyTierToSession(session, true);
 			telemetryTracker?.reset({ preserveChatrooms: true });
@@ -2019,13 +2043,11 @@ async function runWorkerMain(): Promise<void> {
 				emitStatus(effectiveRunState(session), session, {
 					availableCommands: collectAvailableCommands(session),
 				});
-				const reboundBoard = swarmBoardsRegistry.boards.get(session.sessionId);
-				if (reboundBoard) emitSwarmBoardSnapshot(reboundBoard);
+				pushCurrentOrchestrationSnapshot(session.sessionId);
 			}
 		};
 
 		modesRegistry.listeners.add(onSessionModesChanged);
-		swarmBoardsRegistry.listeners.add(onSwarmBoardChanged);
 		unsubActiveDescendants = subscribeActiveDescendants(onActiveDescendantsChanged);
 		runtime.setRebindSession(bindSession);
 		await bindSession(runtime.session);
@@ -2050,8 +2072,7 @@ async function runWorkerMain(): Promise<void> {
 			tools: activeTools,
 			chdirDisabled: Boolean((process.chdir as unknown as { disabled?: boolean }).disabled),
 		});
-		const initialBoard = swarmBoardsRegistry.boards.get(runtime.session.sessionId);
-		if (initialBoard) emitSwarmBoardSnapshot(initialBoard);
+		pushCurrentOrchestrationSnapshot(runtime.session.sessionId);
 		resetIdleTimer();
 
 		if ((init.initialSelfdrive && !isConversation) || init.initialPrompt) {
@@ -2220,7 +2241,7 @@ async function runWorkerMain(): Promise<void> {
 	const executeCommand = async (reqId: string, command: AgentCommand): Promise<void> => {
 		const replyOk = (data?: Record<string, unknown>) =>
 			sendToParent({ type: "command_reply", reqId, ok: true, ...(data ? { data } : {}) });
-		const replyErr = (code: "io" | "not_found", message: string) =>
+		const replyErr = (code: ErrorCode, message: string) =>
 			sendToParent({ type: "command_reply", reqId, ok: false, code, message });
 		if (!runtime) {
 			replyErr("io", "worker not initialized");
@@ -2322,6 +2343,43 @@ async function runWorkerMain(): Promise<void> {
 					replyOk({ cancelled: res.cancelled, aborted: res.aborted ?? false, leafId: session.sessionManager.getLeafId() });
 					return;
 				}
+				case "orchestration": {
+					if (command.action === "set_selfdrive") {
+						if (sessionKind === "conversation" || !session.extensionRunner?.getCommand?.("selfdrive")) {
+							replyErr("unsupported", "selfdrive is not available in this session");
+							return;
+						}
+						const res = await runPromptCommand({ message: command.enabled ? "/selfdrive" : "/selfdrive off" });
+						replyOk({ action: command.action, enabled: command.enabled, ...res });
+						return;
+					}
+					ensureOrchestrationSubscription();
+					const bridge = getOrchestrationBridge();
+					if (!bridge) {
+						replyErr("unsupported", "orchestration bridge is not available in this session");
+						return;
+					}
+					const seqBefore = emittedOrchestrationSeq;
+					const result = await bridge.dispatchCommand(session.sessionId, command);
+					if (!result.ok) {
+						const msg = result.error ?? `orchestration command ${command.action} failed`;
+						replyErr(classifyOrchestrationErrorCode(msg), msg);
+						return;
+					}
+					flushSessionEntries();
+					const snapshot = result.snapshot ?? bridge.getSnapshot(session.sessionId);
+					if (snapshot && emittedOrchestrationSeq === seqBefore) {
+						emitOrchestrationSnapshot(snapshot);
+					}
+					emitStatus(effectiveRunState(session), session);
+					resetIdleTimer();
+					replyOk({
+						action: command.action,
+						...(snapshot ? { updatedAt: snapshot.updatedAt, swarmActive: snapshot.swarmActive } : {}),
+						leafId: session.sessionManager.getLeafId(),
+					});
+					return;
+				}
 			}
 		} catch (error) {
 			replyErr("io", error instanceof Error ? error.message : String(error));
@@ -2384,21 +2442,26 @@ async function runWorkerMain(): Promise<void> {
 				return;
 			}
 			case "stop_task": {
+				const seqBefore = emittedOrchestrationSeq;
 				void dispatchHostStopTask(msg.target, runtime?.session.sessionId ?? "").then(
 					(result) => {
 						if (runtime) {
+							if (emittedOrchestrationSeq === seqBefore) {
+								pushCurrentOrchestrationSnapshot(runtime.session.sessionId);
+							}
 							emitStatus(effectiveRunState(runtime.session), runtime.session);
 							resetIdleTimer();
 						}
 						sendToParent({ type: "stop_task_reply", reqId: msg.reqId, ok: true, result });
 					},
 					(error) => {
+						const message = error instanceof Error ? error.message : String(error);
 						sendToParent({
 							type: "stop_task_reply",
 							reqId: msg.reqId,
 							ok: false,
-							code: "io",
-							message: error instanceof Error ? error.message : String(error),
+							code: classifyOrchestrationErrorCode(message),
+							message,
 						});
 					},
 				);

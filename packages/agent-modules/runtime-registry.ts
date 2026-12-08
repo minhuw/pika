@@ -7,7 +7,7 @@
  * `Symbol.for(...)` keys on `globalThis` (so multi-cwd reloads and tests
  * interacting directly with those symbols remain 100% compatible).
  */
-import type { AgentSession, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 
 export const RUNTIME_REGISTRY_KEYS = {
 	hostConfig: Symbol.for("pi-pika.host-config"),
@@ -20,10 +20,6 @@ export const RUNTIME_REGISTRY_KEYS = {
 	childSessionHooks: Symbol.for("pi-extensions.child-session-hooks"),
 	standingApproval: Symbol.for("pi-extensions.standing-approval"),
 	swarmBoards: Symbol.for("pi-extensions.swarm-boards"),
-	externalAgents: Symbol.for("pi-extensions.external-agents"),
-	subagentsHostStop: Symbol.for("pi-extensions.subagents.host-stop"),
-	herderHostStop: Symbol.for("pi-extensions.herder.host-stop"),
-	councilHostStop: Symbol.for("pi-extensions.council.host-stop"),
 	activeDescendants: Symbol.for("pi-extensions.active-descendants"),
 	orchestration: Symbol.for("pi-pika.orchestration"),
 } as const;
@@ -508,257 +504,7 @@ export function getOrCreateSwarmBoardsRegistry(store: GlobalSlotStore = defaultS
 }
 
 // ---------------------------------------------------------------------------
-// 11. External Agents (`pi-extensions.external-agents`)
-
-export interface ExternalAgent {
-	/** Unique across sources, e.g. `herder:<runId>:<stepKey>:<attempt>@<attemptStartMs>`. */
-	id: string;
-	source: string;
-	/** The Pi session that started it; other sessions do not show it. */
-	ownerSessionId?: string;
-	/** Heading the agent is listed under, e.g. `Herder <runId> · launch 2`. */
-	group?: string;
-	name: string;
-	role: string;
-	/** The first line of the agent's prompt. */
-	description?: string;
-	model?: string;
-	thinking?: string;
-	status: "running" | "completed" | "failed" | "stopped";
-	startedAt: number;
-	completedAt?: number;
-	/** The live session while the agent runs; removed once it is disposed. */
-	session?: AgentSession;
-	/** A persisted transcript, when the source keeps one. */
-	sessionFile?: string;
-}
-
-export interface ExternalAgentRegistry {
-	readonly agents: Map<string, ExternalAgent>;
-	readonly listeners: Set<(id: string) => void>;
-}
-
-export function getOrCreateExternalAgentsRegistry(store: GlobalSlotStore = defaultStore()): ExternalAgentRegistry {
-	const existing = store[RUNTIME_REGISTRY_KEYS.externalAgents] as ExternalAgentRegistry | undefined;
-	if (existing && typeof existing === "object" && existing.agents instanceof Map && existing.listeners instanceof Set) {
-		return existing;
-	}
-	const created: ExternalAgentRegistry = { agents: new Map(), listeners: new Set() };
-	store[RUNTIME_REGISTRY_KEYS.externalAgents] = created;
-	return created;
-}
-
-// ---------------------------------------------------------------------------
-// 12. Trusted Host Stop Hooks (`subagentsHostStop`, `herderHostStop`, `councilHostStop`)
-
-const CHAINED_STOP_HANDLERS = Symbol.for("pi-extensions.runtime-registry.chained-stop-handlers");
-
-interface ChainedStopMeta<TFn> {
-	handlers: Map<symbol, TFn>;
-	directFallback?: TFn;
-}
-
-type ChainedStopFn<TFn> = TFn & {
-	[CHAINED_STOP_HANDLERS]?: ChainedStopMeta<TFn>;
-};
-
-function isPromiseLike<T>(value: unknown): value is PromiseLike<T> {
-	return (
-		value instanceof Promise ||
-		(value !== null && typeof value === "object" && typeof (value as PromiseLike<T>).then === "function")
-	);
-}
-
-function invokeBooleanStopChain<TArg>(
-	meta: ChainedStopMeta<(arg: TArg) => Promise<boolean> | boolean>,
-	arg: TArg,
-): Promise<boolean> | boolean {
-	const handlers: Array<(arg: TArg) => Promise<boolean> | boolean> = [
-		...(meta.directFallback ? [meta.directFallback] : []),
-		...meta.handlers.values(),
-	];
-	const step = (index: number): Promise<boolean> | boolean => {
-		for (let i = index; i < handlers.length; i++) {
-			const result = handlers[i]!(arg);
-			if (isPromiseLike<boolean>(result)) {
-				return Promise.resolve(result).then((matched) => (matched ? true : step(i + 1)));
-			}
-			if (result === true) return true;
-		}
-		return false;
-	};
-	return step(0);
-}
-
-function registerChainedBooleanStop<TArg>(
-	key: symbol,
-	handler: (arg: TArg) => Promise<boolean> | boolean,
-	store: GlobalSlotStore,
-): () => void {
-	type StopFn = (arg: TArg) => Promise<boolean> | boolean;
-	const existing = store[key] as ChainedStopFn<StopFn> | undefined;
-	let dispatch: ChainedStopFn<StopFn>;
-	let meta: ChainedStopMeta<StopFn>;
-	if (typeof existing === "function" && existing[CHAINED_STOP_HANDLERS]) {
-		dispatch = existing;
-		meta = existing[CHAINED_STOP_HANDLERS];
-	} else {
-		meta = {
-			handlers: new Map<symbol, StopFn>(),
-			...(typeof existing === "function" ? { directFallback: existing } : {}),
-		};
-		dispatch = ((arg: TArg) => invokeBooleanStopChain(meta, arg)) as ChainedStopFn<StopFn>;
-		dispatch[CHAINED_STOP_HANDLERS] = meta;
-		store[key] = dispatch;
-	}
-	const token = Symbol("stop");
-	meta.handlers.set(token, handler);
-	let disposed = false;
-	return () => {
-		if (disposed) return;
-		disposed = true;
-		meta.handlers.delete(token);
-		if (meta.handlers.size === 0 && store[key] === dispatch) {
-			if (meta.directFallback) {
-				store[key] = meta.directFallback;
-			} else {
-				delete store[key];
-			}
-		}
-	};
-}
-
-/** Host-only trusted stop for a subagent and its full `parentAgentId` subtree (bypasses `isTopLevelAgent`). */
-export type SubagentsHostStopFn = (subagentId: string) => string[];
-
-export function getSubagentsHostStop(store: GlobalSlotStore = defaultStore()): SubagentsHostStopFn | undefined {
-	const raw = store[RUNTIME_REGISTRY_KEYS.subagentsHostStop];
-	return typeof raw === "function" ? (raw as SubagentsHostStopFn) : undefined;
-}
-
-export function setSubagentsHostStop(
-	handler: SubagentsHostStopFn | undefined,
-	store: GlobalSlotStore = defaultStore(),
-): void {
-	setProcessSlot(RUNTIME_REGISTRY_KEYS.subagentsHostStop, handler, store);
-}
-
-/**
- * Registers `handler` as a host subagent stop hook without clobbering concurrent activations,
- * returning an idempotent disposer that removes only its own registration.
- */
-export function registerSubagentsHostStop(
-	handler: SubagentsHostStopFn,
-	store: GlobalSlotStore = defaultStore(),
-): () => void {
-	const key = RUNTIME_REGISTRY_KEYS.subagentsHostStop;
-	const existing = store[key] as ChainedStopFn<SubagentsHostStopFn> | undefined;
-	let dispatch: ChainedStopFn<SubagentsHostStopFn>;
-	let meta: ChainedStopMeta<SubagentsHostStopFn>;
-	if (typeof existing === "function" && existing[CHAINED_STOP_HANDLERS]) {
-		dispatch = existing;
-		meta = existing[CHAINED_STOP_HANDLERS];
-	} else {
-		meta = {
-			handlers: new Map<symbol, SubagentsHostStopFn>(),
-			...(typeof existing === "function" ? { directFallback: existing } : {}),
-		};
-		dispatch = ((subagentId: string) => {
-			const aborted: string[] = [];
-			const seen = new Set<string>();
-			const list: SubagentsHostStopFn[] = [
-				...(meta.directFallback ? [meta.directFallback] : []),
-				...meta.handlers.values(),
-			];
-			for (const fn of list) {
-				for (const id of fn(subagentId)) {
-					if (!seen.has(id)) {
-						seen.add(id);
-						aborted.push(id);
-					}
-				}
-			}
-			return aborted;
-		}) as ChainedStopFn<SubagentsHostStopFn>;
-		dispatch[CHAINED_STOP_HANDLERS] = meta;
-		store[key] = dispatch;
-	}
-	const token = Symbol("subagents-stop");
-	meta.handlers.set(token, handler);
-	let disposed = false;
-	return () => {
-		if (disposed) return;
-		disposed = true;
-		meta.handlers.delete(token);
-		if (meta.handlers.size === 0 && store[key] === dispatch) {
-			if (meta.directFallback) {
-				store[key] = meta.directFallback;
-			} else {
-				delete store[key];
-			}
-		}
-	};
-}
-
-export interface HerderHostStopTarget {
-	kind: "herder_launch" | "herder_run";
-	runId: string;
-}
-
-/** Host-only trusted stop for an active Herder launch or run. */
-export type HerderHostStopFn = (target: HerderHostStopTarget) => Promise<boolean> | boolean;
-
-export function getHerderHostStop(store: GlobalSlotStore = defaultStore()): HerderHostStopFn | undefined {
-	const raw = store[RUNTIME_REGISTRY_KEYS.herderHostStop];
-	return typeof raw === "function" ? (raw as HerderHostStopFn) : undefined;
-}
-
-export function setHerderHostStop(
-	handler: HerderHostStopFn | undefined,
-	store: GlobalSlotStore = defaultStore(),
-): void {
-	setProcessSlot(RUNTIME_REGISTRY_KEYS.herderHostStop, handler, store);
-}
-
-/**
- * Registers `handler` as a chained host Herder stop hook without clobbering concurrent activations,
- * returning an idempotent disposer that removes only its own registration.
- */
-export function registerHerderHostStop(
-	handler: HerderHostStopFn,
-	store: GlobalSlotStore = defaultStore(),
-): () => void {
-	return registerChainedBooleanStop(RUNTIME_REGISTRY_KEYS.herderHostStop, handler, store);
-}
-
-/** Host-only trusted stop for an active Council deliberation. */
-export type CouncilHostStopFn = (councilId: string) => Promise<boolean> | boolean;
-
-export function getCouncilHostStop(store: GlobalSlotStore = defaultStore()): CouncilHostStopFn | undefined {
-	const raw = store[RUNTIME_REGISTRY_KEYS.councilHostStop];
-	return typeof raw === "function" ? (raw as CouncilHostStopFn) : undefined;
-}
-
-export function setCouncilHostStop(
-	handler: CouncilHostStopFn | undefined,
-	store: GlobalSlotStore = defaultStore(),
-): void {
-	setProcessSlot(RUNTIME_REGISTRY_KEYS.councilHostStop, handler, store);
-}
-
-/**
- * Registers `handler` as a chained host Council stop hook without clobbering concurrent activations,
- * returning an idempotent disposer that removes only its own registration.
- */
-export function registerCouncilHostStop(
-	handler: CouncilHostStopFn,
-	store: GlobalSlotStore = defaultStore(),
-): () => void {
-	return registerChainedBooleanStop(RUNTIME_REGISTRY_KEYS.councilHostStop, handler, store);
-}
-
-// ---------------------------------------------------------------------------
-// 13. Active Descendants (`pi-extensions.active-descendants`)
+// 11. Active Descendants (`pi-extensions.active-descendants`)
 
 export type ActiveDescendantsContributor = () => number;
 
@@ -914,7 +660,7 @@ export function subscribeActiveDescendants(
 }
 
 // ---------------------------------------------------------------------------
-// 14. Unified Orchestration Snapshot & Host Bridge (`pi-pika.orchestration`)
+// 12. Unified Orchestration Snapshot & Host Bridge (`pi-pika.orchestration`)
 
 export const ORCHESTRATION_CARD_STATUSES = ["todo", "doing", "blocked", "done", "failed", "dropped"] as const;
 export type OrchestrationBoardCardStatus = (typeof ORCHESTRATION_CARD_STATUSES)[number];
@@ -1097,6 +843,7 @@ export interface OrchestrationStopResult {
 	ok: boolean;
 	stopped: boolean;
 	alreadyStopped?: boolean;
+	abortedIds?: string[];
 	error?: string;
 }
 

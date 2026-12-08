@@ -706,7 +706,11 @@ export class OrchestrationKernel {
 						return { ok: true, stopped: false, alreadyStopped: true };
 					}
 					const stopped = this.runtime.stop(targetId, "Stopped by host");
-					return { ok: true, stopped: stopped.length > 0, ...(stopped.length === 0 ? { alreadyStopped: true } : {}) };
+					return {
+						ok: true,
+						stopped: stopped.length > 0,
+						...(stopped.length > 0 ? { abortedIds: stopped } : { alreadyStopped: true }),
+					};
 				}
 				case "herder_launch":
 				case "herder_run": {

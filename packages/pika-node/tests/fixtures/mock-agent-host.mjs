@@ -381,6 +381,17 @@ process.on("message", (msg) => {
 
 	if (msg.type === "stop_task") {
 		const target = msg.target;
+		if (target.kind === "worker") {
+			activeDescendants = 0;
+			send({ type: "status", runState: "idle", leafId, activeDescendants });
+			send({
+				type: "stop_task_reply",
+				reqId: msg.reqId,
+				ok: true,
+				result: { stopped: true, scope: "worker", abortedIds: [target.workerId, `${target.workerId}-grandchild`] },
+			});
+			return;
+		}
 		if (target.kind === "subagent") {
 			activeDescendants = 0;
 			send({ type: "status", runState: "idle", leafId, activeDescendants });

@@ -13,36 +13,30 @@ import {
 	checkStandingApprovalCommands,
 	type GlobalSlotStore,
 	getChildSessionHooks,
-	getCouncilHostStop,
-	getHerderHostStop,
 	getHostConfig,
-	getOrCreateExternalAgentsRegistry,
+	getOrchestrationBridge,
 	getOrCreateProcessSingleton,
 	getOrCreateSessionModesRegistry,
 	getOrCreateStandingApprovalRegistry,
 	getOrCreateSwarmBoardsRegistry,
 	getStructuredUiRequest,
-	getSubagentsHostStop,
 	hasActiveStandingGrants,
 	hasAnySessionMode,
 	hasSessionMode,
 	notifyActiveDescendantsChanged,
+	type OrchestrationHostBridge,
+	type OrchestrationStateSnapshot,
 	RUNTIME_REGISTRY_KEYS,
 	readActiveDescendants,
 	readActiveDescendantsBySource,
 	readSessionModes,
 	registerActiveDescendantsContributor,
-	registerCouncilHostStop,
-	registerHerderHostStop,
-	registerSubagentsHostStop,
 	resolveHostAgentDir,
 	resolveHostNodeHome,
-	setCouncilHostStop,
-	setHerderHostStop,
 	setHostConfig,
+	setOrchestrationBridge,
 	setSessionMode,
 	setStructuredUiBridge,
-	setSubagentsHostStop,
 	subscribeActiveDescendants,
 	syncNamedChildSessionHook,
 } from "../packages/agent-modules/runtime-registry.ts";
@@ -534,16 +528,12 @@ describe("runtime-registry contract", () => {
 		expect(checkStandingApprovalCommands("git status", "/repo", store)).toContain("guard exploded");
 	});
 
-	it("creates and reuses swarm boards, external agents, and generic process singletons", () => {
+	it("creates and reuses swarm boards and generic process singletons", () => {
 		const store: GlobalSlotStore = {};
 		const boards1 = getOrCreateSwarmBoardsRegistry(store);
 		const boards2 = getOrCreateSwarmBoardsRegistry(store);
 		expect(boards1).toBe(boards2);
 		expect(boards1.version).toBe(1);
-
-		const ext1 = getOrCreateExternalAgentsRegistry(store);
-		const ext2 = getOrCreateExternalAgentsRegistry(store);
-		expect(ext1).toBe(ext2);
 
 		const key = Symbol("test-singleton");
 		let calls = 0;
@@ -553,55 +543,73 @@ describe("runtime-registry contract", () => {
 		expect(calls).toBe(1);
 	});
 
-	it("registers trusted host stop hooks with concurrent chaining and non-clobbering disposers", async () => {
+	it("installs, validates, and clears OrchestrationHostBridge on the canonical orchestration slot", async () => {
 		const store: GlobalSlotStore = {};
-		expect(getSubagentsHostStop(store)).toBeUndefined();
-		expect(getHerderHostStop(store)).toBeUndefined();
-		expect(getCouncilHostStop(store)).toBeUndefined();
+		expect(getOrchestrationBridge(store)).toBeUndefined();
+		expect(Symbol.keyFor(RUNTIME_REGISTRY_KEYS.orchestration)).toBe("pi-pika.orchestration");
+		expect("externalAgents" in RUNTIME_REGISTRY_KEYS).toBe(false);
+		expect("subagentsHostStop" in RUNTIME_REGISTRY_KEYS).toBe(false);
+		expect("herderHostStop" in RUNTIME_REGISTRY_KEYS).toBe(false);
+		expect("councilHostStop" in RUNTIME_REGISTRY_KEYS).toBe(false);
+		expect("swarmBoards" in RUNTIME_REGISTRY_KEYS).toBe(true);
 
-		const subA = (id: string) => (id === "s1" ? [id, `${id}-child`] : []);
-		const subChild = (id: string) => (id === "s2" ? [id] : []);
-		const subB = (id: string) => [id];
-		const disposeSubA = registerSubagentsHostStop(subA, store);
-		const disposeSubChild = registerSubagentsHostStop(subChild, store);
-		expect(getSubagentsHostStop(store)?.("s1")).toEqual(["s1", "s1-child"]);
-		expect(getSubagentsHostStop(store)?.("s2")).toEqual(["s2"]);
-		disposeSubChild();
-		disposeSubChild(); // idempotent
-		expect(getSubagentsHostStop(store)?.("s1")).toEqual(["s1", "s1-child"]);
-		setSubagentsHostStop(subB, store);
-		disposeSubA(); // stale disposer must not clear newer direct set
-		expect(getSubagentsHostStop(store)).toBe(subB);
-		setSubagentsHostStop(undefined, store);
-		expect(getSubagentsHostStop(store)).toBeUndefined();
+		// Malformed objects missing required bridge methods are ignored cleanly.
+		store[RUNTIME_REGISTRY_KEYS.orchestration] = { getSnapshot: () => undefined };
+		expect(getOrchestrationBridge(store)).toBeUndefined();
 
-		const disposeHerderRoot = registerHerderHostStop(async (target) => target.runId === "run-1", store);
-		const disposeHerderChild = registerHerderHostStop(async (target) => target.runId === "run-child", store);
-		expect(await getHerderHostStop(store)?.({ kind: "herder_run", runId: "run-1" })).toBe(true);
-		expect(await getHerderHostStop(store)?.({ kind: "herder_run", runId: "run-child" })).toBe(true);
-		expect(await getHerderHostStop(store)?.({ kind: "herder_launch", runId: "run-2" })).toBe(false);
-		disposeHerderChild();
-		expect(await getHerderHostStop(store)?.({ kind: "herder_run", runId: "run-1" })).toBe(true);
-		expect(await getHerderHostStop(store)?.({ kind: "herder_run", runId: "run-child" })).toBe(false);
-		disposeHerderRoot();
-		expect(getHerderHostStop(store)).toBeUndefined();
-		setHerderHostStop(() => true, store);
-		setHerderHostStop(undefined, store);
-		expect(getHerderHostStop(store)).toBeUndefined();
+		const listeners = new Set<(snapshot: OrchestrationStateSnapshot) => void>();
+		const snapshot: OrchestrationStateSnapshot = {
+			version: 1,
+			sessionId: "sess-1",
+			updatedAt: 1000,
+			swarmActive: true,
+			board: { version: 1, sessionId: "sess-1", updatedAt: 1000, cards: [] },
+			workers: [],
+			herderRuns: [],
+			councils: [],
+		};
+		const bridge: OrchestrationHostBridge = {
+			getSnapshot: (sid) => (sid === "sess-1" ? snapshot : undefined),
+			subscribe: (listener) => {
+				listeners.add(listener);
+				return () => {
+					listeners.delete(listener);
+				};
+			},
+			dispatchCommand: async (_sid, cmd) => ({ ok: cmd.action !== "set_selfdrive", snapshot }),
+			stopTarget: async (_sid, target) => ({
+				ok: true,
+				stopped: true,
+				abortedIds: [target.workerId ?? target.subagentId ?? target.runId ?? target.councilId ?? "id"],
+			}),
+			countActive: () => 2,
+		};
 
-		const disposeCouncilRoot = registerCouncilHostStop((id) => id === "c1", store);
-		const disposeCouncilChild = registerCouncilHostStop((id) => id === "c2", store);
-		expect(getCouncilHostStop(store)?.("c1")).toBe(true);
-		expect(getCouncilHostStop(store)?.("c2")).toBe(true);
-		expect(getCouncilHostStop(store)?.("c3")).toBe(false);
-		disposeCouncilChild();
-		expect(getCouncilHostStop(store)?.("c1")).toBe(true);
-		expect(getCouncilHostStop(store)?.("c2")).toBe(false);
-		disposeCouncilRoot();
-		expect(getCouncilHostStop(store)).toBeUndefined();
-		setCouncilHostStop(() => false, store);
-		setCouncilHostStop(undefined, store);
-		expect(getCouncilHostStop(store)).toBeUndefined();
+		setOrchestrationBridge(bridge, store);
+		const resolved = getOrchestrationBridge(store);
+		expect(resolved).toBe(bridge);
+		expect(resolved?.getSnapshot("sess-1")).toEqual(snapshot);
+		expect(resolved?.countActive()).toBe(2);
+
+		const seen: OrchestrationStateSnapshot[] = [];
+		const unsub = resolved!.subscribe((s) => seen.push(s));
+		for (const fn of listeners) fn(snapshot);
+		expect(seen).toEqual([snapshot]);
+		unsub();
+		expect(listeners.size).toBe(0);
+
+		expect(await resolved?.dispatchCommand("sess-1", { action: "set_swarm", enabled: true })).toEqual({
+			ok: true,
+			snapshot,
+		});
+		expect(await resolved?.stopTarget("sess-1", { kind: "worker", workerId: "w-1" })).toEqual({
+			ok: true,
+			stopped: true,
+			abortedIds: ["w-1"],
+		});
+
+		setOrchestrationBridge(undefined, store);
+		expect(getOrchestrationBridge(store)).toBeUndefined();
 	});
 
 	it("aggregates activeDescendants across sources and concurrent activations, clamping invalid/throwing contributors", () => {

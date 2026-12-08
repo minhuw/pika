@@ -15,10 +15,10 @@
  *    - Low-RAM eviction skips idle workers with `activeDescendants > 0`
  *    - Defensive worker `hibernate_declined` race guard keeps worker alive & returns `busy_queued`
  *    - Real `agent-host` idle hibernation timer refuses hibernation while background descendant runs
- * 5. Grandchild Stop regression & all 4 `agent.stopTask` target kinds (`subagent`, `herder_launch`, `herder_run`, `council`):
- *    - Real headless `agent-host` + real `subagents` extension: `agent.stopTask({ kind: "subagent", subagentId: childId })`
+ * 5. Grandchild Stop regression & all 5 `agent.stopTask` target kinds (`worker`, `subagent`, `herder_launch`, `herder_run`, `council`):
+ *    - Real headless `agent-host` + real `orchestration` extension: `agent.stopTask({ kind: "worker", workerId: childId })`
  *      aborts child AND grandchild while keeping sibling & root Agent alive and responsive
- *    - `dispatchHostStopTask` + daemon RPC routing for `subagent`, `herder_launch`, `herder_run`, `council`
+ *    - `dispatchHostStopTask` + daemon RPC routing for `worker`, `subagent`, `herder_launch`, `herder_run`, `council` via `OrchestrationHostBridge`
  * 6. Relay v2 `agent.upsert` / `agent.sync` / `agent.remove` / `workspace.sync` & managed-room safety
  */
 import { execFileSync } from "node:child_process";
@@ -29,17 +29,22 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import {
-	registerCouncilHostStop,
-	registerHerderHostStop,
-	registerSubagentsHostStop,
+	registerActiveDescendantsContributor,
+	setOrchestrationBridge,
+	type OrchestrationHostBridge,
+	type OrchestrationStopTarget,
 } from "@pika/agent-modules/runtime-registry";
 import {
+	isAgentStopTaskResult,
+	isOrchestrationStateSnapshot,
 	type AgentInfo,
 	type AgentStopTaskResult,
 	type ConversationTools,
+	type OrchestrationStateSnapshot,
 } from "@pika/protocol/protocol";
 import {
 	computeConversationAllowedTools,
+	computeTotalActiveDescendants,
 	CONVERSATION_EXCLUDED_BUILTIN_TOOLS,
 	dispatchHostStopTask,
 	resolveConversationModulePaths,
@@ -1001,49 +1006,113 @@ describe("RFC-008: Descendant-aware hibernation & capacity eviction", () => {
 });
 
 describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent.stopTask", () => {
-	it("routes all 4 agent.stopTask targets via runtime-registry and daemon RPC", async () => {
-		const calls: Array<{ kind: string; payload: unknown }> = [];
-		const relSub = registerSubagentsHostStop((id) => {
-			calls.push({ kind: "subagent", payload: id });
-			return [id, `${id}-grandchild`];
+	it("routes all 5 agent.stopTask targets via OrchestrationHostBridge and daemon RPC without double-counting activeDescendants", async () => {
+		// Without an installed bridge, dispatchHostStopTask cleanly reports stopped: false for all 5 kinds.
+		setOrchestrationBridge(undefined);
+		expect(await dispatchHostStopTask({ kind: "worker", workerId: "w-none" }, "s-1")).toEqual({
+			stopped: false,
+			scope: "worker",
 		});
-		const relHerder = registerHerderHostStop((target) => {
-			calls.push({ kind: "herder", payload: target });
-			return true;
+		expect(await dispatchHostStopTask({ kind: "subagent", subagentId: "sub-none" }, "s-1")).toEqual({
+			stopped: false,
+			scope: "subagent",
 		});
-		const relCouncil = registerCouncilHostStop((id) => {
-			calls.push({ kind: "council", payload: id });
-			return true;
+		expect(await dispatchHostStopTask({ kind: "herder_launch", runId: "hl-none" }, "s-1")).toEqual({
+			stopped: false,
+			scope: "herder_launch",
 		});
+		expect(await dispatchHostStopTask({ kind: "herder_run", runId: "hr-none" }, "s-1")).toEqual({
+			stopped: false,
+			scope: "herder_run",
+		});
+		expect(await dispatchHostStopTask({ kind: "council", councilId: "cn-none" }, "s-1")).toEqual({
+			stopped: false,
+			scope: "council",
+		});
+
+		const calls: Array<{ sessionId: string; target: OrchestrationStopTarget }> = [];
+		let activeCount = 2;
+		const bridge: OrchestrationHostBridge = {
+			getSnapshot: () => undefined,
+			subscribe: () => () => {},
+			dispatchCommand: async () => ({ ok: true }),
+			stopTarget: async (sessionId, target) => {
+				calls.push({ sessionId, target });
+				const id = target.workerId ?? target.subagentId ?? target.runId ?? target.councilId ?? target.id ?? "";
+				if (id === "already-done") {
+					return { ok: true, stopped: false, alreadyStopped: true };
+				}
+				if (id === "missing-target") {
+					return { ok: false, stopped: false, error: `Target "${id}" not found in session "${sessionId}".` };
+				}
+				if (target.kind === "worker" || target.kind === "subagent") {
+					return { ok: true, stopped: true, abortedIds: [id, `${id}-grandchild`] };
+				}
+				return { ok: true, stopped: true };
+			},
+			countActive: () => activeCount,
+		};
+
+		setOrchestrationBridge(bridge);
 		try {
-			expect(await dispatchHostStopTask({ kind: "subagent", subagentId: "sub-1" })).toEqual({
-				stopped: true,
-				scope: "subagent",
-				abortedIds: ["sub-1", "sub-1-grandchild"],
+			const wRes = await dispatchHostStopTask({ kind: "worker", workerId: "w-1" }, "sess-1");
+			expect(wRes).toEqual({ stopped: true, scope: "worker", abortedIds: ["w-1", "w-1-grandchild"] });
+			expect(isAgentStopTaskResult(wRes)).toBe(true);
+
+			const subRes = await dispatchHostStopTask({ kind: "subagent", subagentId: "sub-1" }, "sess-1");
+			expect(subRes).toEqual({ stopped: true, scope: "subagent", abortedIds: ["sub-1", "sub-1-grandchild"] });
+			expect(isAgentStopTaskResult(subRes)).toBe(true);
+
+			const hlRes = await dispatchHostStopTask({ kind: "herder_launch", runId: "hl-7" }, "sess-1");
+			expect(hlRes).toEqual({ stopped: true, scope: "herder_launch" });
+			expect(isAgentStopTaskResult(hlRes)).toBe(true);
+
+			const hrRes = await dispatchHostStopTask({ kind: "herder_run", runId: "hr-9" }, "sess-1");
+			expect(hrRes).toEqual({ stopped: true, scope: "herder_run" });
+			expect(isAgentStopTaskResult(hrRes)).toBe(true);
+
+			const cnRes = await dispatchHostStopTask({ kind: "council", councilId: "cn-3" }, "sess-1");
+			expect(cnRes).toEqual({ stopped: true, scope: "council" });
+			expect(isAgentStopTaskResult(cnRes)).toBe(true);
+
+			expect(calls).toHaveLength(5);
+			expect(calls.every((c) => c.sessionId === "sess-1")).toBe(true);
+
+			// alreadyStopped resolves cleanly as stopped: false without throwing.
+			expect(await dispatchHostStopTask({ kind: "worker", workerId: "already-done" }, "sess-1")).toEqual({
+				stopped: false,
+				scope: "worker",
 			});
-			expect(await dispatchHostStopTask({ kind: "herder_launch", runId: "hl-7" })).toEqual({
-				stopped: true,
-				scope: "herder_launch",
-			});
-			expect(await dispatchHostStopTask({ kind: "herder_run", runId: "hr-9" })).toEqual({
-				stopped: true,
-				scope: "herder_run",
-			});
-			expect(await dispatchHostStopTask({ kind: "council", councilId: "cn-3" })).toEqual({
-				stopped: true,
-				scope: "council",
-			});
-			expect(calls).toHaveLength(4);
+
+			// ok: false surfaces bridge errors cleanly.
+			await expect(dispatchHostStopTask({ kind: "worker", workerId: "missing-target" }, "sess-1")).rejects.toThrow(
+				/not found/i,
+			);
+
+			// Descendant-aware hibernation guard uses max(activeDescendantsRegistry, bridge.countActive()) + oneShot.
+			expect(computeTotalActiveDescendants("sess-1", 1)).toBe(3);
+			const disposeContrib = registerActiveDescendantsContributor("orchestration", () => 2);
+			try {
+				expect(computeTotalActiveDescendants("sess-1", 1)).toBe(3); // no double-counting
+				activeCount = 4;
+				expect(computeTotalActiveDescendants("sess-1", 1)).toBe(5);
+			} finally {
+				disposeContrib();
+			}
 		} finally {
-			relSub();
-			relHerder();
-			relCouncil();
+			setOrchestrationBridge(undefined);
 		}
 
-		// Daemon RPC routing over IPC for all 4 targets + offline hibernated worker returns stopped: false without hydrating
+		// Daemon RPC routing over IPC for all 5 targets + offline hibernated worker returns stopped: false without hydrating
 		const env = createEnv({ idleHibernateMs: 60_000 });
 		const { client } = env.connect("admin");
 		const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", { cwd: env.workspace.dir, name: "Stop RPC" });
+
+		const r0 = await client.request<AgentStopTaskResult>("agent.stopTask", {
+			agentId: agent.agentId,
+			target: { kind: "worker", workerId: "w-x" },
+		});
+		expect(r0).toEqual({ stopped: true, scope: "worker", abortedIds: ["w-x", "w-x-grandchild"] });
 
 		const r1 = await client.request<AgentStopTaskResult>("agent.stopTask", {
 			agentId: agent.agentId,
@@ -1075,14 +1144,14 @@ describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent
 		const { client: c2 } = env.connect("admin");
 		const offlineStop = await c2.request<AgentStopTaskResult>("agent.stopTask", {
 			agentId: agent.agentId,
-			target: { kind: "subagent", subagentId: "sub-x" },
+			target: { kind: "worker", workerId: "w-x" },
 		});
-		expect(offlineStop).toMatchObject({ stopped: false, scope: "subagent" });
+		expect(offlineStop).toMatchObject({ stopped: false, scope: "worker" });
 		const listAfter = await c2.request<{ agents: AgentInfo[] }>("agent.list", {});
 		expect(listAfter.agents.find((a) => a.agentId === agent.agentId)?.runState).toBe("hibernated");
 	});
 
-	it("real headless agent-host Grandchild Stop regression + idle hibernation timer guard", async () => {
+	it("real headless agent-host Grandchild Stop regression, live orchestration_state, worker_steer/worker_stop, and idle hibernation guard", async () => {
 		const env = createEnv({
 			workerPath: REAL_WORKER,
 			injectFauxProvider: true,
@@ -1090,8 +1159,8 @@ describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent
 			idleHibernateMs: 600,
 		});
 
-		// Place a minimal nested-capable custom subagent in `$PIKA_NODE_HOME/agent/agents/test-nested.md`
-		// (`extensions: false` keeps child startup instant while inheriting `ctx.model` + nested `Agent` tool)
+		// Place a minimal nested-capable custom worker role in `$PIKA_NODE_HOME/agent/agents/test-nested.md`
+		// so the worker inherits `ctx.model` (`pika-host-faux/test`) and receives the nested `worker` tool.
 		const agentsDir = join(env.home.agentDir, "agents");
 		mkdirSync(agentsDir, { recursive: true });
 		writeFileSync(
@@ -1099,11 +1168,10 @@ describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent
 			[
 				"---",
 				"name: test-nested",
-				"description: Fast nested test subagent",
-				"extensions: false",
-				"allowed_subagents: test-nested",
+				"description: Fast nested test worker",
+				"allowed_subroles: test-nested",
 				"---",
-				"You are a fast nested test subagent.",
+				"You are a fast nested test worker.",
 				"",
 			].join("\n"),
 		);
@@ -1115,43 +1183,46 @@ describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent
 		});
 		const rootPid = root.pid;
 		expect(rootPid).toBeTypeOf("number");
+		await client.request("agent.attach", { agentId: root.agentId });
 
-		// 1. Spawn sibling background subagent (sleeps 25s)
+		// 1. Spawn sibling background worker (sleeps 25s)
 		const siblingReply = await promptAndCollectReply(
 			client,
 			root.agentId,
-			`__FAUX_CALL_TOOL__ Agent ${JSON.stringify({
+			`__FAUX_CALL_TOOL__ worker ${JSON.stringify({
+				action: "spawn",
+				role: "test-nested",
 				prompt: "__FAUX_SLEEP__ 25000",
 				description: "sibling background task",
-				subagent_type: "test-nested",
-				run_in_background: true,
+				background: true,
 			})}`,
 		);
 		const siblingParsed = JSON.parse(siblingReply) as { isError: boolean; text: string };
 		expect(siblingParsed.isError).toBe(false);
-		const siblingId = /Agent ID:\s*([^\s]+)/.exec(siblingParsed.text)?.[1];
+		const siblingId = /Worker ID:\s*([^\s]+)/.exec(siblingParsed.text)?.[1];
 		expect(siblingId).toBeTruthy();
 
-		// 2. Spawn child background subagent that itself spawns a background grandchild (both sleep 25s)
-		const childPrompt = `__FAUX_CALL_TOOL__ Agent ${JSON.stringify({
+		// 2. Spawn child background worker that spawns a nested grandchild worker (grandchild sleeps 25s while child awaits it)
+		const childPrompt = `__FAUX_CALL_TOOL__ worker ${JSON.stringify({
+			action: "spawn",
+			role: "test-nested",
 			prompt: "__FAUX_SLEEP__ 25000",
-			description: "grandchild background task",
-			subagent_type: "test-nested",
-			run_in_background: true,
+			description: "grandchild nested task",
 		})} __FAUX_THEN_SLEEP__ 25000`;
 		const childReply = await promptAndCollectReply(
 			client,
 			root.agentId,
-			`__FAUX_CALL_TOOL__ Agent ${JSON.stringify({
+			`__FAUX_CALL_TOOL__ worker ${JSON.stringify({
+				action: "spawn",
+				role: "test-nested",
 				prompt: childPrompt,
 				description: "child background task",
-				subagent_type: "test-nested",
-				run_in_background: true,
+				background: true,
 			})}`,
 		);
 		const childParsed = JSON.parse(childReply) as { isError: boolean; text: string };
 		expect(childParsed.isError).toBe(false);
-		const childId = /Agent ID:\s*([^\s]+)/.exec(childParsed.text)?.[1];
+		const childId = /Worker ID:\s*([^\s]+)/.exec(childParsed.text)?.[1];
 		expect(childId).toBeTruthy();
 		expect(childId).not.toBe(siblingId);
 
@@ -1166,21 +1237,44 @@ describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent
 			"root idle with sibling + child + grandchild activeDescendants >= 3",
 		);
 
+		// Verify canonical `orchestration_state` emitted with all 3 active workers and ZERO legacy UI events.
+		const latestSnapshot = [...client.inbox.messages]
+			.reverse()
+			.find(
+				(m) =>
+					m.type === "agent.event" &&
+					m.agentId === root.agentId &&
+					(m.event as { type?: string }).type === "orchestration_state",
+			);
+		expect(latestSnapshot).toBeDefined();
+		const snap = (latestSnapshot!.event as { snapshot: OrchestrationStateSnapshot }).snapshot;
+		expect(isOrchestrationStateSnapshot(snap)).toBe(true);
+		expect(snap.workers.some((w) => w.id === siblingId && w.status === "running")).toBe(true);
+		expect(snap.workers.some((w) => w.id === childId && w.status === "running")).toBe(true);
+		expect(snap.workers.some((w) => w.parentId === childId && w.status === "running")).toBe(true);
+
+		const legacyEvents = client.inbox.messages.filter((m) => {
+			if (m.type !== "agent.event" || m.agentId !== root.agentId) return false;
+			const t = (m.event as { type?: string }).type;
+			return t === "subagents_telemetry" || t === "herder_run" || t === "council_state" || t === "swarm_board";
+		});
+		expect(legacyEvents).toEqual([]);
+
 		// Idle hibernation timer guard: wait > 1.5x idleHibernateMs (600ms) while root is idle with descendants -> MUST stay live!
 		await new Promise((r) => setTimeout(r, 950));
 		const midList = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
 		const midRoot = midList.agents.find((a) => a.agentId === root.agentId);
 		expect(midRoot?.runState).toBe("idle");
 		expect(midRoot?.pid).toBe(rootPid);
-		expect((midRoot?.activeDescendants ?? 0)).toBeGreaterThanOrEqual(3);
+		expect(midRoot?.activeDescendants ?? 0).toBeGreaterThanOrEqual(3);
 
-		// 3. Call agent.stopTask targeting ONLY childId -> MUST stop childId AND its grandchild, keeping sibling & root alive!
+		// 3. Call agent.stopTask targeting ONLY childId with kind: "worker" -> MUST stop childId AND its grandchild, keeping sibling & root alive!
 		const stopRes = await client.request<AgentStopTaskResult>("agent.stopTask", {
 			agentId: root.agentId,
-			target: { kind: "subagent", subagentId: childId! },
+			target: { kind: "worker", workerId: childId! },
 		});
 		expect(stopRes.stopped).toBe(true);
-		expect(stopRes.scope).toBe("subagent");
+		expect(stopRes.scope).toBe("worker");
 		expect(stopRes.abortedIds).toContain(childId);
 		// Must include the grandchild ID as well (at least 2 IDs aborted) and NEVER siblingId
 		expect(stopRes.abortedIds?.length ?? 0).toBeGreaterThanOrEqual(2);
@@ -1197,17 +1291,38 @@ describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent
 			"activeDescendants drops to 1 (sibling alive)",
 		);
 
+		// 4. Typed orchestration `worker_steer` redirects the still-running sibling worker cleanly.
+		const steerReply = await client.request<{ response: { command: string; data?: Record<string, unknown> } }>("agent.command", {
+			agentId: root.agentId,
+			command: { type: "orchestration", action: "worker_steer", workerId: siblingId!, message: "focus on verification" },
+		});
+		expect(steerReply.response.command).toBe("orchestration");
+		expect(steerReply.response.data?.action).toBe("worker_steer");
+
 		// Root Agent is still alive (same PID) and responds cleanly to a normal prompt
 		const followUp = await promptAndCollectReply(client, root.agentId, "ping after subtree stop");
 		expect(followUp).toContain("faux reply");
 
-		// Stop remaining sibling -> activeDescendants drops to 0 -> idle hibernation timer cleanly hibernates root!
-		const stopSibling = await client.request<AgentStopTaskResult>("agent.stopTask", {
+		// 5. Stop remaining sibling via typed `worker_stop` -> activeDescendants drops to 0 -> idle hibernation timer cleanly hibernates root!
+		const stoppedSnapshotWait = client.inbox.next(
+			(m) => {
+				if (m.type !== "agent.event" || m.agentId !== root.agentId) return false;
+				const ev = m.event as { type?: string; snapshot?: OrchestrationStateSnapshot };
+				return (
+					ev.type === "orchestration_state" &&
+					Boolean(ev.snapshot?.workers.some((w) => w.id === siblingId && w.status === "stopped"))
+				);
+			},
+			10_000,
+			"orchestration_state showing sibling stopped",
+		);
+		const stopSibling = await client.request<{ response: { command: string; data?: Record<string, unknown> } }>("agent.command", {
 			agentId: root.agentId,
-			target: { kind: "subagent", subagentId: siblingId! },
+			command: { type: "orchestration", action: "worker_stop", workerId: siblingId! },
 		});
-		expect(stopSibling.stopped).toBe(true);
-		expect(stopSibling.abortedIds).toContain(siblingId);
+		expect(stopSibling.response.command).toBe("orchestration");
+		expect(stopSibling.response.data?.action).toBe("worker_stop");
+		await stoppedSnapshotWait;
 
 		await until(
 			async () => {

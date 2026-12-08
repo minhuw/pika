@@ -2443,6 +2443,9 @@ export class AgentManager {
 
 	async command(agentId: string, command: AgentCommand): Promise<{ response: AgentCommandResponse }> {
 		const session = this.#requireAgent(agentId);
+		if (command.type === "orchestration" && session.record.kind === "conversation") {
+			throw new NodeError("unsupported", "orchestration commands are not supported in conversation sessions");
+		}
 		session.cancelled = false;
 		const isConfigCommand =
 			command.type === "set_model" || command.type === "set_thinking_level" || command.type === "set_service_tier";

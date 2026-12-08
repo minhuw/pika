@@ -76,7 +76,7 @@ describe("OrchestrationHostBridge & activeDescendants", () => {
 
 		// Stop via stopTarget (also supports legacy "subagent" kind).
 		const stopRes = await kernel.bridge.stopTarget("bridge-s1", { kind: "subagent", subagentId: handle.workerId });
-		expect(stopRes).toEqual({ ok: true, stopped: true });
+		expect(stopRes).toEqual({ ok: true, stopped: true, abortedIds: [handle.workerId] });
 		await handle.promise;
 		expect(kernel.bridge.countActive("bridge-s1")).toBe(0);
 
