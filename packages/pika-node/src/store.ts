@@ -278,14 +278,19 @@ export function saveConfig(p: Paths, config: Config): void {
 /** The configured roots, defaulting to the home directory. */
 export const roots = (config: Config): string[] => config.roots ?? [homedir()];
 
-/** Loads the node identity, creating it on first use. */
-export async function loadIdentity(p: Paths, create = true): Promise<Identity> {
-	if (existsSync(p.identity)) return importIdentity(readJson(p.identity) as StoredIdentity);
-	if (!create) throw new Error(`no node identity at ${p.identity}; run \`pika-node start\` or \`pika-node identity\` first`);
+/** Loads a P-256 identity file, optionally creating it on first use (`0600`). */
+export async function loadIdentityFile(identityPath: string, create = true): Promise<Identity> {
+	if (existsSync(identityPath)) return importIdentity(readJson(identityPath) as StoredIdentity);
+	if (!create) throw new Error(`no node identity at ${identityPath}; run \`pika-node start\` or \`pika-node identity\` first`);
 	const identity = await generateIdentity({ extractable: true });
-	writeAtomic(p.identity, `${JSON.stringify(await exportIdentity(identity))}\n`);
+	writeAtomic(identityPath, `${JSON.stringify(await exportIdentity(identity))}\n`);
 	// Reload so the in-memory private key is non-extractable from now on.
-	return importIdentity(readJson(p.identity) as StoredIdentity);
+	return importIdentity(readJson(identityPath) as StoredIdentity);
+}
+
+/** Loads the node identity, creating it on first use. */
+export async function loadIdentity(p: Pick<Paths, "identity">, create = true): Promise<Identity> {
+	return loadIdentityFile(p.identity, create);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -348,20 +353,24 @@ export function assertAllowedNodePath(targetPath: string, options: PathPolicyOpt
 
 const KNOWN_PENDING_FILE_KEYS = new Set(["version", "pending"]);
 
-export function readClients(p: Paths): ClientsFile {
-	const raw = loadVersionedJsonStrict(p.clients);
+export function readClientsFile(clientsPath: string): ClientsFile {
+	const raw = loadVersionedJsonStrict(clientsPath);
 	if (!raw) return { version: 1, clients: [] };
 	if (
 		!Array.isArray(raw.clients) ||
 		!raw.clients.every((row) => row && typeof row === "object" && !Array.isArray(row) && isClientRole((row as { role?: unknown }).role))
 	) {
-		throw new Error(`${p.clients}: expected { "version": 1, "clients": [...] } with explicit client roles`);
+		throw new Error(`${clientsPath}: expected { "version": 1, "clients": [...] } with explicit client roles`);
 	}
 	return {
 		...raw,
 		version: 1,
 		clients: raw.clients as ClientKey[],
 	};
+}
+
+export function readClients(p: Pick<Paths, "clients">): ClientsFile {
+	return readClientsFile(p.clients);
 }
 
 function readPendingFile(p: Paths, now = Date.now()): { extras: Record<string, unknown>; pending: PendingClient[] } {
@@ -385,11 +394,15 @@ function writePending(p: Paths, pending: PendingClient[], extras: Record<string,
 	}
 }
 
-function writeClients(p: Paths, file: ClientsFile): void {
-	const res = writeVersionedJson(p.clients, file as unknown as Record<string, unknown>, { checkDiskVersion: true });
+function writeClientsFile(clientsPath: string, file: ClientsFile): void {
+	const res = writeVersionedJson(clientsPath, file as unknown as Record<string, unknown>, { checkDiskVersion: true });
 	if (!res.written && res.writeProtectedReason) {
-		throw new Error(`${p.clients}: ${res.writeProtectedReason}`);
+		throw new Error(`${clientsPath}: ${res.writeProtectedReason}`);
 	}
+}
+
+function writeClients(p: Pick<Paths, "clients">, file: ClientsFile): void {
+	writeClientsFile(p.clients, file);
 }
 
 /** Records a client that signed a valid `hs3` but is not allowed; the oldest entry goes first past the cap. */
@@ -415,7 +428,9 @@ export function allowPending(p: Paths, prefix: string, now = Date.now(), options
 	if (matches.length > 1) throw new Error("more than one pending client matches; give a longer prefix");
 	const entry = pending.find((row) => row.fingerprint === matches[0])!;
 	const file = readClients(p);
+	const existing = file.clients.find((row) => row.fingerprint === entry.fingerprint);
 	const key: ClientKey = {
+		...(existing ?? {}),
 		fingerprint: entry.fingerprint,
 		publicKey: entry.publicKey,
 		label: options.label?.trim() || entry.label,
@@ -432,10 +447,12 @@ export function allowPending(p: Paths, prefix: string, now = Date.now(), options
 	return key;
 }
 
-/** Directly upserts an allowed client (used by verified `pika-node join` and role updates). */
-export function upsertClient(p: Paths, entry: ClientKey): ClientKey {
-	const file = readClients(p);
+/** Directly upserts an allowed client in `clientsPath` (`0600`), preserving unknown v1 top-level and per-client fields. */
+export function upsertClientFile(clientsPath: string, entry: ClientKey): ClientKey {
+	const file = readClientsFile(clientsPath);
+	const existing = file.clients.find((row) => row.fingerprint === entry.fingerprint);
 	const key: ClientKey = {
+		...(existing ?? {}),
 		fingerprint: entry.fingerprint,
 		publicKey: entry.publicKey,
 		label: entry.label,
@@ -443,8 +460,13 @@ export function upsertClient(p: Paths, entry: ClientKey): ClientKey {
 		role: entry.role,
 	};
 	file.clients = [...file.clients.filter((row) => row.fingerprint !== entry.fingerprint), key];
-	writeClients(p, file);
+	writeClientsFile(clientsPath, file);
 	return key;
+}
+
+/** Directly upserts an allowed client (used by verified `pika-node join`, Desktop admin bootstrap, and role updates). */
+export function upsertClient(p: Pick<Paths, "clients">, entry: ClientKey): ClientKey {
+	return upsertClientFile(p.clients, entry);
 }
 
 /** `pika-node clients remove <prefix>`: revokes the one matching allowed key. */

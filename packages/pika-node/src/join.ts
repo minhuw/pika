@@ -4,13 +4,15 @@
  */
 import { createHash } from "node:crypto";
 import { hostname } from "node:os";
+import type { Identity } from "@pika/protocol/crypto";
 import { CAPABILITIES, type ClientKey, fromBase64Url, toBase64Url } from "@pika/protocol/protocol";
 import { NodeError } from "./errors.ts";
 import { ensureDirs, type Paths, VERSION } from "./paths.ts";
 import { CREDENTIAL, loadConfig, loadIdentity, saveConfig, upsertClient } from "./store.ts";
 
+export const LOCAL_JOIN_TICKET_RE = /^pkt_[A-Za-z0-9_-]{16,128}$/;
+export const JOIN_SIGN_PREFIX = "pika-node/1 join";
 const JOIN_TICKET_RE = /^(pkt_[A-Za-z0-9_-]{16,128})\.([0-9a-fA-F]{64})$/;
-const JOIN_SIGN_PREFIX = "pika-node/1 join";
 const JOIN_RETRY_WINDOW_MS = 60_000;
 const DEFAULT_RETRY_DELAY_MS = 500;
 const DEFAULT_MAX_RETRIES = 3;
@@ -42,6 +44,72 @@ export function parseJoinTicket(raw: string): ParsedJoinTicket {
 export function buildJoinSigningPayload(pktSecret: string, nodeSpkiBytes: Uint8Array): Uint8Array {
 	const digest = createHash("sha256").update(JOIN_SIGN_PREFIX, "utf8").update(pktSecret, "utf8").update(nodeSpkiBytes).digest();
 	return new Uint8Array(digest);
+}
+
+/**
+ * Signs a `pkt_` join ticket with a P-256 node identity (`ECDSA / SHA-256`), returning base64url.
+ */
+export async function signJoinTicket(identity: Pick<Identity, "privateKey" | "spki">, pktSecret: string): Promise<string> {
+	const signingPayload = buildJoinSigningPayload(pktSecret, identity.spki);
+	const signatureBuffer = await globalThis.crypto.subtle.sign(
+		{ name: "ECDSA", hash: "SHA-256" },
+		identity.privateKey,
+		new Uint8Array(signingPayload),
+	);
+	return toBase64Url(new Uint8Array(signatureBuffer));
+}
+
+/**
+ * Posts a signed join request to `/api/v1/nodes/join` with idempotent retry on 5xx / transient network errors.
+ */
+export async function postJoinRequest(options: {
+	endpoint: string;
+	body: string;
+	fetchFn?: typeof fetch;
+	retryDelayMs?: number;
+	maxRetries?: number;
+	headers?: Record<string, string>;
+}): Promise<Response> {
+	const fetchFn = options.fetchFn ?? globalThis.fetch;
+	const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+	const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+	const deadline = Date.now() + JOIN_RETRY_WINDOW_MS;
+	const headers = { "content-type": "application/json", ...options.headers };
+
+	let lastError: unknown;
+	for (let attempt = 0; attempt <= maxRetries; attempt++) {
+		try {
+			const candidate = await fetchFn(options.endpoint, {
+				method: "POST",
+				headers,
+				body: options.body,
+			});
+			if (candidate.status >= 500 && candidate.status < 600) {
+				lastError = new NodeError("io", `join request failed with HTTP ${candidate.status}`);
+				if (attempt < maxRetries && Date.now() + retryDelayMs <= deadline) {
+					await sleep(retryDelayMs);
+					continue;
+				}
+				throw lastError;
+			}
+			return candidate;
+		} catch (error) {
+			if (error instanceof NodeError && error.code !== "io") {
+				throw error;
+			}
+			lastError = error;
+			if (attempt < maxRetries && Date.now() + retryDelayMs <= deadline) {
+				await sleep(retryDelayMs);
+				continue;
+			}
+			if (error instanceof NodeError) throw error;
+			throw new NodeError("io", `join request failed: ${(error as Error).message}`);
+		}
+	}
+
+	throw lastError instanceof NodeError
+		? lastError
+		: new NodeError("io", `join request failed: ${lastError instanceof Error ? lastError.message : String(lastError)}`);
 }
 
 export interface JoinOptions {
@@ -110,13 +178,7 @@ export async function joinNode(options: JoinOptions): Promise<JoinResult> {
 	ensureDirs(options.paths);
 	const identity = await loadIdentity(options.paths);
 
-	const signingPayload = buildJoinSigningPayload(parsed.secret, identity.spki);
-	const signatureBuffer = await globalThis.crypto.subtle.sign(
-		{ name: "ECDSA", hash: "SHA-256" },
-		identity.privateKey,
-		new Uint8Array(signingPayload),
-	);
-	const signature = toBase64Url(new Uint8Array(signatureBuffer));
+	const signature = await signJoinTicket(identity, parsed.secret);
 
 	const requestBody = JSON.stringify({
 		ticket: parsed.secret,
@@ -130,51 +192,13 @@ export async function joinNode(options: JoinOptions): Promise<JoinResult> {
 		version: VERSION,
 	});
 
-	const fetchFn = options.fetchFn ?? globalThis.fetch;
-	const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
-	const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
-	const deadline = Date.now() + JOIN_RETRY_WINDOW_MS;
-	const endpoint = `${baseUrl}/api/v1/nodes/join`;
-
-	let response: Response | undefined;
-	let lastError: unknown;
-
-	for (let attempt = 0; attempt <= maxRetries; attempt++) {
-		try {
-			const candidate = await fetchFn(endpoint, {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: requestBody,
-			});
-			if (candidate.status >= 500 && candidate.status < 600) {
-				lastError = new NodeError("io", `join request failed with HTTP ${candidate.status}`);
-				if (attempt < maxRetries && Date.now() + retryDelayMs <= deadline) {
-					await sleep(retryDelayMs);
-					continue;
-				}
-				throw lastError;
-			}
-			response = candidate;
-			break;
-		} catch (error) {
-			if (error instanceof NodeError && error.code !== "io") {
-				throw error;
-			}
-			lastError = error;
-			if (attempt < maxRetries && Date.now() + retryDelayMs <= deadline) {
-				await sleep(retryDelayMs);
-				continue;
-			}
-			if (error instanceof NodeError) throw error;
-			throw new NodeError("io", `join request failed: ${(error as Error).message}`);
-		}
-	}
-
-	if (!response) {
-		throw lastError instanceof NodeError
-			? lastError
-			: new NodeError("io", `join request failed: ${lastError instanceof Error ? lastError.message : String(lastError)}`);
-	}
+	const response = await postJoinRequest({
+		endpoint: `${baseUrl}/api/v1/nodes/join`,
+		body: requestBody,
+		fetchFn: options.fetchFn,
+		retryDelayMs: options.retryDelayMs,
+		maxRetries: options.maxRetries,
+	});
 
 	let rawData: RawJoinResponse;
 	try {

@@ -5,6 +5,9 @@
 	"description": "Pika node daemon: PTYs, headless screens, files, checkouts, and managed agent processes over end-to-end encrypted channels (docs/specs/NODE.md).",
 	"type": "module",
 	"license": "MIT",
+	"exports": {
+		"./setup": "./src/setup.ts"
+	},
 	"engines": {
 		"node": ">=22.19.0"
 	},

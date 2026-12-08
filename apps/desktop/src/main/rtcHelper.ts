@@ -1,7 +1,10 @@
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { escapeXml, writeAtomic as writeAtomicFile } from "@pika/node/setup";
 import type { RtcHelperInstallResult, RtcHelperStatus } from "../shared/ipc";
+
+export { escapeXml, writeAtomicFile };
 
 export const RTC_HELPER_BUNDLE_NAME = "PikaRtcHelper.app";
 export const RTC_HELPER_BUNDLE_ID = "dev.pika.rtc-helper";
@@ -9,21 +12,6 @@ export const RTC_HELPER_EXECUTABLE_NAME = "pika-rtc-helper";
 export const DEFAULT_RTC_HELPER_VERSION = "0.3.0";
 
 export const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
-
-export const escapeXml = (value: string): string =>
-	value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
-
-export function writeAtomicFile(filePath: string, content: string, mode = 0o600): void {
-	mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
-	const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-	writeFileSync(tmp, content, { encoding: "utf8", mode });
-	try {
-		chmodSync(tmp, mode);
-	} catch {
-		// Ignore chmod failures on non-POSIX filesystems.
-	}
-	renameSync(tmp, filePath);
-}
 
 /** Fixed macOS install dir so `ScreenCaptureKit` & `CGEvent` TCC grants survive runtime upgrades (RFC-005 §3.3). */
 export function resolveRtcHelperInstallDir(homeDir = homedir()): string {

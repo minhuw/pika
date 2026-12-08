@@ -1,8 +1,7 @@
 /**
- * Live local-socket and fail-closed state probe for `pika-node` daemons.
+ * Live local-socket and fail-closed state probe for `pika-node` daemons (`COMPATIBILITY.md` §1.5).
  *
- * Used by CLI `upgrade`, `upgrade-supervisor.mjs`, Desktop `localNode.ts`, and macOS `install-mac.mjs`
- * (mirrored in zero-dep `.mjs` scripts) to:
+ * Shared by CLI `upgrade`, Desktop `localNode.ts`, and macOS `install-mac.mjs` via `@pika/node/setup` to:
  * 1. Read exact live `{ version, buildNumber, activeRuns }` directly from `daemon.sock` (`hello` -> `welcome`).
  * 2. Fall back to `run/state.json` when the socket is unreachable, and fail closed when a daemon process
  *    is alive but idle status cannot be confirmed.
@@ -30,7 +29,7 @@ export interface DaemonIdleConfirmation {
 	reason: "not_running" | "confirmed_idle" | "active_runs" | "unconfirmed_idle";
 }
 
-function defaultIsPidAlive(pid: number): boolean {
+export function isPidAlive(pid: number): boolean {
 	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
 	try {
 		process.kill(pid, 0);
@@ -63,9 +62,10 @@ function reachableWelcomeResult(welcome: {
  */
 export function probeDaemonOverSocket(
 	socketPath: string,
-	options: { timeoutMs?: number } = {},
+	options: { timeoutMs?: number; clientVersion?: string } = {},
 ): Promise<DaemonSocketProbeResult> {
 	const timeoutMs = options.timeoutMs ?? 2_000;
+	const clientVersion = options.clientVersion ?? "probe";
 
 	return new Promise((resolve) => {
 		if (!existsSync(socketPath)) {
@@ -96,7 +96,7 @@ export function probeDaemonOverSocket(
 			finish({ reachable: false, error: "closed_before_welcome" });
 		});
 		socket.once("connect", () => {
-			socket.write(`${JSON.stringify({ type: "hello", role: "client", version: "probe", protocolVersion: PROTOCOL_VERSION })}\n`);
+			socket.write(`${JSON.stringify({ type: "hello", role: "client", version: clientVersion, protocolVersion: PROTOCOL_VERSION })}\n`);
 		});
 		socket.on("data", (chunk: string) => {
 			buffer += chunk;
@@ -129,19 +129,27 @@ export function probeDaemonOverSocket(
 	});
 }
 
-function readPidFile(pidPath: string): number | undefined {
-	if (!existsSync(pidPath)) return undefined;
+function readPidFile(
+	pidPath: string,
+	exists: (path: string) => boolean,
+	readFile: (path: string, encoding: BufferEncoding) => string,
+): number | undefined {
+	if (!exists(pidPath)) return undefined;
 	try {
-		return safeIntAtLeast(Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10), 1);
+		return safeIntAtLeast(Number.parseInt(String(readFile(pidPath, "utf8")).trim(), 10), 1);
 	} catch {
 		return undefined;
 	}
 }
 
-function readStateFile(statePath: string): { pid?: number; version?: string; buildNumber?: number; activeRuns?: number } | undefined {
-	if (!existsSync(statePath)) return undefined;
+function readStateFile(
+	statePath: string,
+	exists: (path: string) => boolean,
+	readFile: (path: string, encoding: BufferEncoding) => string,
+): { pid?: number; version?: string; buildNumber?: number; activeRuns?: number } | undefined {
+	if (!exists(statePath)) return undefined;
 	try {
-		const raw = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>;
+		const raw = JSON.parse(String(readFile(statePath, "utf8"))) as Record<string, unknown>;
 		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
 		const pid = safeIntAtLeast(raw.pid, 1);
 		const version = typeof raw.version === "string" ? raw.version : undefined;
@@ -158,6 +166,17 @@ function readStateFile(statePath: string): { pid?: number; version?: string; bui
 	}
 }
 
+export interface ConfirmDaemonIdleOptions {
+	timeoutMs?: number;
+	clientVersion?: string;
+	running?: boolean;
+	isPidAlive?: (pid: number) => boolean;
+	knownRunningPid?: number;
+	exists?: (path: string) => boolean;
+	readFile?: (path: string, encoding: BufferEncoding) => string;
+	probeSocket?: (socketPath: string, options?: { timeoutMs?: number; clientVersion?: string }) => Promise<DaemonSocketProbeResult>;
+}
+
 /**
  * Confirms whether a local `pika-node` daemon is idle and safe to restart automatically.
  * Fails closed (`confirmedIdle: false, reason: "unconfirmed_idle"`) whenever the daemon is alive
@@ -165,29 +184,31 @@ function readStateFile(statePath: string): { pid?: number; version?: string; bui
  */
 export async function confirmDaemonIdle(
 	p: Pick<Paths, "socket" | "pid" | "state">,
-	options: {
-		timeoutMs?: number;
-		isPidAlive?: (pid: number) => boolean;
-		knownRunningPid?: number;
-		probeSocket?: typeof probeDaemonOverSocket;
-	} = {},
+	options: ConfirmDaemonIdleOptions = {},
 ): Promise<DaemonIdleConfirmation> {
-	const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+	const checkPidAlive = options.isPidAlive ?? isPidAlive;
 	const probeSocket = options.probeSocket ?? probeDaemonOverSocket;
-	const state = readStateFile(p.state);
-	const pidFromFile = readPidFile(p.pid);
+	const exists = options.exists ?? existsSync;
+	const readFile = options.readFile ?? ((path: string, encoding: BufferEncoding) => readFileSync(path, encoding));
+	const state = readStateFile(p.state, exists, readFile);
+	const pidFromFile = readPidFile(p.pid, exists, readFile);
 	const livePid =
-		options.knownRunningPid !== undefined && isPidAlive(options.knownRunningPid)
+		options.knownRunningPid !== undefined && checkPidAlive(options.knownRunningPid)
 			? options.knownRunningPid
-			: pidFromFile !== undefined && isPidAlive(pidFromFile)
+			: pidFromFile !== undefined && checkPidAlive(pidFromFile)
 				? pidFromFile
-				: state?.pid !== undefined && isPidAlive(state.pid)
+				: state?.pid !== undefined && checkPidAlive(state.pid)
 					? state.pid
 					: undefined;
+	const isRunning = options.running ?? livePid !== undefined;
 
-	const sock = await probeSocket(p.socket, { timeoutMs: options.timeoutMs ?? 2_000 });
+	const sock = await probeSocket(p.socket, {
+		timeoutMs: options.timeoutMs ?? 2_000,
+		...(options.clientVersion ? { clientVersion: options.clientVersion } : {}),
+	});
 	if (sock.reachable) {
-		if (sock.activeRuns === undefined) {
+		const activeRuns = safeIntAtLeast(sock.activeRuns, 0);
+		if (activeRuns === undefined) {
 			return {
 				running: true,
 				confirmedIdle: false,
@@ -199,16 +220,16 @@ export async function confirmDaemonIdle(
 		}
 		return {
 			running: true,
-			confirmedIdle: sock.activeRuns === 0,
-			activeRuns: sock.activeRuns,
+			confirmedIdle: activeRuns === 0,
+			activeRuns,
 			...(livePid !== undefined ? { pid: livePid } : {}),
 			...(sock.version ? { version: sock.version } : {}),
 			...(sock.buildNumber !== undefined ? { buildNumber: sock.buildNumber } : {}),
-			reason: sock.activeRuns === 0 ? "confirmed_idle" : "active_runs",
+			reason: activeRuns === 0 ? "confirmed_idle" : "active_runs",
 		};
 	}
 
-	if (livePid === undefined) {
+	if (!isRunning) {
 		return {
 			running: false,
 			confirmedIdle: true,
@@ -217,14 +238,20 @@ export async function confirmDaemonIdle(
 		};
 	}
 
-	// Daemon process is alive, but socket was unreachable. Only trust state.json if its PID matches and
-	// it explicitly records a numeric `activeRuns` field; otherwise fail closed.
-	if (state && state.pid === livePid && state.activeRuns !== undefined) {
+	// Daemon process is alive, but socket was unreachable. Only trust state.json if its PID is live,
+	// matches `livePid` when known, and explicitly records a numeric `activeRuns` field; otherwise fail closed.
+	if (
+		state &&
+		state.pid !== undefined &&
+		checkPidAlive(state.pid) &&
+		(livePid === undefined || state.pid === livePid) &&
+		state.activeRuns !== undefined
+	) {
 		return {
 			running: true,
 			confirmedIdle: state.activeRuns === 0,
 			activeRuns: state.activeRuns,
-			pid: livePid,
+			pid: state.pid,
 			...(state.version ? { version: state.version } : {}),
 			...(state.buildNumber !== undefined ? { buildNumber: state.buildNumber } : {}),
 			reason: state.activeRuns === 0 ? "confirmed_idle" : "active_runs",
@@ -234,7 +261,7 @@ export async function confirmDaemonIdle(
 	return {
 		running: true,
 		confirmedIdle: false,
-		pid: livePid,
+		...(livePid !== undefined ? { pid: livePid } : {}),
 		...(state?.version ? { version: state.version } : {}),
 		...(state?.buildNumber !== undefined ? { buildNumber: state.buildNumber } : {}),
 		reason: "unconfirmed_idle",

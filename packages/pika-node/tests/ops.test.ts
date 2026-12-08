@@ -27,11 +27,12 @@ import {
 	checkLinuxLinger,
 	detectServicePlatform,
 	installService,
+	parseLaunchctlServicePid,
 	renderLaunchdPlist,
 	renderSystemdUnit,
 	renderWindowsSchtasksArgs,
 } from "../src/service.ts";
-import { addPending, type Config, loadConfig, readClients, saveConfig, upsertClient } from "../src/store.ts";
+import { addPending, type Config, loadConfig, readClients, saveConfig, upsertClient, upsertClientFile } from "../src/store.ts";
 import {
 	assertIndependentReleaseOrigin,
 	commitPendingUpgradeOnBoot,
@@ -297,6 +298,7 @@ describe("service (RFC-004 §3.1.3)", () => {
 			paths: home,
 			binPath: "/usr/local/bin/pika-node",
 			nodePath: "/usr/local/bin/node",
+			homeDir: "/Users/alice",
 		});
 
 		expect(plist).toContain("<string>com.pika.node</string>");
@@ -305,18 +307,29 @@ describe("service (RFC-004 §3.1.3)", () => {
 		expect(plist).toContain(`<string>${home.daemonLog}</string>`);
 		expect(plist).toContain("<key>PIKA_NODE_HOME</key>");
 		expect(plist).toContain(`<string>${home.home}</string>`);
+		expect(plist).toContain("<key>HOME</key>");
+		expect(plist).toContain("<string>/Users/alice</string>");
+		expect(plist).toContain("<key>PATH</key>");
+		expect(plist).toContain("/usr/local/bin");
 		expect(plist).toContain("<string>/usr/local/bin/node</string>");
 		expect(plist).toContain("<string>/usr/local/bin/pika-node</string>");
 		expect(plist).toContain("<string>run</string>");
 
+		expect(parseLaunchctlServicePid('{\n\t"Label" = "com.pika.node";\n\t"PID" = 42424;\n};')).toBe(42424);
+		expect(parseLaunchctlServicePid("state = running\n\tpid = 88999\n")).toBe(88999);
+		expect(parseLaunchctlServicePid('{\n\t"Label" = "com.pika.node";\n\t"LastExitStatus" = 32512;\n};')).toBeUndefined();
+
 		const spec = buildServiceSpec({
 			paths: home,
 			binPath: "/usr/local/bin/pika-node",
+			homeDir: "/Users/alice",
 			platform: "darwin",
 			env: {},
 		});
 		expect(spec.platform).toBe("darwin");
-		expect(spec.targetPath).toContain("com.pika.node.plist");
+		expect(spec.targetPath).toBe("/Users/alice/Library/LaunchAgents/com.pika.node.plist");
+		expect(spec.content).toContain("<key>HOME</key>");
+		expect(spec.content).toContain("<key>PATH</key>");
 		expect(spec.lingerStatus).toBe("not_applicable");
 	});
 
@@ -1443,5 +1456,48 @@ describe("diagnostics (RFC-006 §3.3)", () => {
 		expect(capped.byteLength).toBeLessThanOrEqual(10);
 		expect(capped.text).toBe("🚀🚀");
 		expect(capped.byteLength).toBe(8);
+	});
+});
+
+describe("@pika/node/setup zero-native-dependency export boundary", () => {
+	it("never transitively imports native addons or heavy daemon dependencies", () => {
+		const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { exports?: Record<string, string> };
+		expect(pkg.exports?.["./setup"]).toBe("./src/setup.ts");
+
+		const forbidden = ["node-pty", "@xterm/", "@earendil-works/", "@pika/agent-modules", "ws", "daemon.ts", "terminal.ts", "agent.ts", "agent-host.ts"];
+		const visited = new Set<string>();
+		const queue = [resolve(ROOT, "src/setup.ts")];
+		const importRe = /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']/g;
+
+		while (queue.length > 0) {
+			const file = queue.pop()!;
+			if (visited.has(file)) continue;
+			visited.add(file);
+			const source = readFileSync(file, "utf8");
+			for (const match of source.matchAll(importRe)) {
+				const spec = match[1]!;
+				for (const bad of forbidden) {
+					expect(spec.includes(bad), `${file} must not import ${spec}`).toBe(false);
+				}
+				if (spec.startsWith(".")) {
+					queue.push(resolve(file, "..", spec));
+				}
+			}
+		}
+		expect(visited.size).toBeGreaterThanOrEqual(6);
+	});
+
+	it("preserves unknown v1 top-level and per-client fields on upsertClientFile round-trip", () => {
+		const home = makeTempHome();
+		writeJson600(home.clients, {
+			version: 1,
+			futureTopField: "preserve-me",
+			clients: [{ fingerprint: "a".repeat(64), publicKey: "pubA", label: "Old", addedAt: 1000, role: "member", futurePerClient: { tier: 2 } }],
+		});
+		upsertClientFile(home.clients, { fingerprint: "a".repeat(64), publicKey: "pubA", label: "New", addedAt: 2000, role: "admin" });
+		const persisted = JSON.parse(readFileSync(home.clients, "utf8")) as Record<string, unknown> & { clients: Array<Record<string, unknown>> };
+		expect(persisted.futureTopField).toBe("preserve-me");
+		expect(persisted.clients[0]?.label).toBe("New");
+		expect(persisted.clients[0]?.futurePerClient).toEqual({ tier: 2 });
 	});
 });

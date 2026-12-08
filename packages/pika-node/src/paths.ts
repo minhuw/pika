@@ -40,7 +40,7 @@ export interface Paths {
 	previousRuntimeLink: string;
 }
 
-export function paths(home = process.env.PIKA_NODE_HOME || join(homedir(), ".pika-node")): Paths {
+export function paths(home = process.env.PIKA_NODE_HOME?.trim() || join(homedir(), ".pika-node")): Paths {
 	const run = join(home, "run");
 	const agentDir = join(home, "agent");
 	return {
@@ -80,7 +80,11 @@ export function paths(home = process.env.PIKA_NODE_HOME || join(homedir(), ".pik
 export function ensureDirs(p: Paths): void {
 	for (const dir of [p.home, p.run, p.logs, p.leasesDir, p.agentDir, p.agentSessions, p.conversationsDir, p.botsDir, p.spoolDir]) {
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
-		chmodSync(dir, 0o700);
+		try {
+			chmodSync(dir, 0o700);
+		} catch {
+			// Ignore chmod failures on non-POSIX filesystems.
+		}
 	}
 }
 
@@ -89,6 +93,10 @@ export function writeAtomic(path: string, content: string, mode = 0o600): void {
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	const temporary = `${path}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
 	writeFileSync(temporary, content, { mode });
-	chmodSync(temporary, mode);
+	try {
+		chmodSync(temporary, mode);
+	} catch {
+		// Ignore chmod failures on non-POSIX filesystems.
+	}
 	renameSync(temporary, path);
 }

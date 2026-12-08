@@ -3,20 +3,27 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { probeDaemonIdleState, probeDaemonSocketIdle as sharedProbeDaemonSocketIdle } from "../src/shared/daemonIdleProbe.mjs";
+import {
+	confirmDaemonIdle,
+	isPidAlive as defaultIsPidAlive,
+	LAUNCHD_LABEL,
+	parseLaunchctlServicePid,
+	paths as resolveNodePaths,
+	probeDaemonOverSocket,
+} from "@pika/node/setup";
+
+export { defaultIsPidAlive, LAUNCHD_LABEL };
 
 export const APP_BUNDLE_NAME = "pika.app";
 export const APP_EXECUTABLE_NAME = "pika";
 export const APP_BUNDLE_ID = "dev.pika.desktop";
 export const DEFAULT_INSTALL_DIR = "/Applications";
-export const LAUNCHD_LABEL = "com.pika.node";
 
 const VALID_ARCHES = new Set(["arm64", "x64", "universal"]);
 const DEFAULT_SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_APP_ROOT = resolve(dirname(DEFAULT_SCRIPT_PATH), "..");
 
 const errMsg = (error) => (error instanceof Error ? error.message : String(error));
-const toPosInt = (v) => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : undefined);
 const expandHome = (p, homeDir = homedir()) => (p === "~" ? homeDir : p.startsWith("~/") ? join(homeDir, p.slice(2)) : p);
 
 const INSTALL_BOOL_FLAGS = {
@@ -303,27 +310,11 @@ export function atomicSwapAppBundle(
 	return { stagingPath, backupPath, replacedExisting: movedExistingToBackup, cleanupBackup };
 }
 
-export function defaultIsPidAlive(pid) {
-	if (!toPosInt(pid)) return false;
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		return error?.code === "EPERM";
-	}
-}
-
-function parseLaunchctlPrintPid(output) {
-	if (typeof output !== "string" || !output.trim()) return undefined;
-	const m = /\bpid\s*=\s*([1-9]\d*)/i.exec(output) ?? /"PID"\s*=\s*([1-9]\d*)\s*;/.exec(output);
-	return m?.[1] ? toPosInt(Number.parseInt(m[1], 10)) : undefined;
-}
-
 export function probeDaemonSocketIdle(socketPath, { timeoutMs = 1_500 } = {}) {
-	return sharedProbeDaemonSocketIdle(socketPath, { timeoutMs, clientVersion: "install-mac" });
+	return probeDaemonOverSocket(socketPath, { timeoutMs, clientVersion: "install-mac" });
 }
 
-/** Shared daemon idle confirmation with Desktop `localNode.ts` (`COMPATIBILITY.md` §1.5). */
+/** Shared fail-closed daemon idle confirmation (`@pika/node/setup`, `COMPATIBILITY.md` §1.5). */
 export async function confirmLocalNodeIdle({
 	homeDir = homedir(),
 	nodeHome = process.env.PIKA_NODE_HOME || join(homeDir, ".pika-node"),
@@ -333,38 +324,21 @@ export async function confirmLocalNodeIdle({
 	knownRunningPid,
 	probeSocket = probeDaemonSocketIdle,
 } = {}) {
-	const runDir = join(nodeHome, "run");
-	const [socketPath, pidPath, statePath] = [join(runDir, "daemon.sock"), join(runDir, "daemon.pid"), join(runDir, "state.json")];
-
-	let statePid;
-	if (exists(statePath)) {
-		try {
-			const parsed = JSON.parse(String(readFile(statePath, "utf8")));
-			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) statePid = toPosInt(parsed.pid);
-		} catch {
-			statePid = undefined;
-		}
-	}
-	let pidFromFile;
-	if (exists(pidPath)) {
-		try {
-			pidFromFile = toPosInt(Number.parseInt(String(readFile(pidPath, "utf8")).trim(), 10));
-		} catch {
-			pidFromFile = undefined;
-		}
-	}
-
-	const livePid = [knownRunningPid, pidFromFile, statePid].find((p) => p !== undefined && isPidAlive(p));
-	return probeDaemonIdleState({
-		socketPath,
-		statePath,
-		running: livePid !== undefined,
-		livePid,
+	const res = await confirmDaemonIdle(resolveNodePaths(nodeHome), {
+		knownRunningPid,
 		isPidAlive,
 		exists,
 		readFile,
 		probeSocket,
+		timeoutMs: 1_500,
+		clientVersion: "install-mac",
 	});
+	return {
+		running: res.running,
+		confirmedIdle: res.confirmedIdle,
+		...(res.activeRuns !== undefined ? { activeRuns: res.activeRuns } : {}),
+		reason: res.reason.replaceAll("_", "-"),
+	};
 }
 
 export async function restartLocalNodeLaunchAgent({
@@ -389,7 +363,7 @@ export async function restartLocalNodeLaunchAgent({
 	let serviceLoaded = true;
 	let launchdPid;
 	try {
-		launchdPid = parseLaunchctlPrintPid(execFn("launchctl", ["print", serviceTarget]));
+		launchdPid = parseLaunchctlServicePid(execFn("launchctl", ["print", serviceTarget]));
 	} catch {
 		serviceLoaded = false;
 	}

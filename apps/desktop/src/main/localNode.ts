@@ -2,23 +2,54 @@
  * Independent OS-service supervision for local `pika-node`, direct `$PIKA_NODE_HOME/clients.json`
  * (`0600`) `role: "admin"` bootstrap, PKCE `localJoinTicket` redemption, `⌘Q` survival policy,
  * and local `desktop: off|view|control` capability confirmation (RFC-004 Phase 3 & RFC-005 Phase 3).
+ *
+ * Delegates canonical path layout, OS service spec rendering, WebCrypto identity management,
+ * versioned state store, join ticket signing/retry, and fail-closed idle probing to
+ * `@pika/node/setup` and `@pika/protocol/crypto` (zero native dependencies).
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-	accessSync,
-	chmodSync,
-	constants as fsConstants,
-	existsSync,
-	mkdirSync,
-	readdirSync,
-	readFileSync,
-	statSync,
-	writeFileSync,
-} from "node:fs";
-import { homedir, hostname, userInfo } from "node:os";
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { homedir, hostname } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
-import { type DaemonIdleProbeResult, probeDaemonIdleState, probeDaemonSocketIdle } from "../shared/daemonIdleProbe.mjs";
+import {
+	buildJoinSigningPayload,
+	buildServicePathEnv,
+	buildServiceSpec,
+	CREDENTIAL,
+	checkLinuxLinger,
+	confirmDaemonIdle,
+	type DaemonSocketProbeResult,
+	detectServicePlatform,
+	ensureDirs,
+	isPidAlive as defaultIsPidAlive,
+	JOIN_SIGN_PREFIX,
+	LAUNCHD_LABEL,
+	LOCAL_JOIN_TICKET_RE,
+	loadConfig,
+	loadIdentity,
+	loadIdentityFile,
+	type Paths,
+	POSIX_STANDARD_BINS,
+	parseLaunchctlServicePid,
+	paths as resolveNodePaths,
+	postJoinRequest,
+	probeDaemonOverSocket,
+	readClientsFile,
+	renderLaunchdPlist,
+	renderSystemdUnit,
+	renderWindowsSchtasksArgs,
+	SYSTEMD_UNIT_NAME,
+	type ServiceExecFn,
+	saveConfig,
+	signJoinTicket,
+	upsertClient,
+	upsertClientFile,
+	WINDOWS_TASK_NAME,
+	writeAtomic,
+} from "@pika/node/setup";
+import { fingerprint as computeSpkiFingerprint, type Identity, type StoredIdentity } from "@pika/protocol/crypto";
+import { type ClientKey, type ClientsFile, fromBase64Url, toBase64Url } from "@pika/protocol/protocol";
 import {
 	type DesktopPolicy,
 	type DesktopPolicyResult,
@@ -29,7 +60,6 @@ import {
 	type LocalNodeAdminBootstrapResult,
 	type LocalNodeClientTrustResult,
 	type LocalNodeLingerInfo,
-	type LocalNodeServicePlatform,
 	type LocalNodeServiceSpec,
 	type LocalNodeStatus,
 	type RtcHelperInstallResult,
@@ -37,75 +67,46 @@ import {
 	sanitizeClientLabel,
 } from "../shared/ipc";
 import { joinServerPath } from "./auth";
-import { errorMessage, escapeXml, inspectRtcHelperApp, installRtcHelperApp, writeAtomicFile } from "./rtcHelper";
+import { errorMessage, inspectRtcHelperApp, installRtcHelperApp } from "./rtcHelper";
 
-export { writeAtomicFile };
+export {
+	buildJoinSigningPayload as buildLocalJoinSigningPayload,
+	buildServicePathEnv,
+	buildServiceSpec as buildLocalServiceSpec,
+	CREDENTIAL as NODE_CREDENTIAL_RE,
+	checkLinuxLinger,
+	detectServicePlatform as detectLocalServicePlatform,
+	ensureDirs as ensureLocalNodeDirs,
+	JOIN_SIGN_PREFIX,
+	LAUNCHD_LABEL,
+	LOCAL_JOIN_TICKET_RE,
+	parseLaunchctlServicePid,
+	readClientsFile as readLocalClientsFile,
+	renderLaunchdPlist,
+	renderSystemdUnit,
+	renderWindowsSchtasksArgs,
+	resolveNodePaths as resolveLocalNodePaths,
+	SYSTEMD_UNIT_NAME,
+	type ServiceExecFn,
+	upsertClientFile as upsertLocalClient,
+	WINDOWS_TASK_NAME,
+	writeAtomic as writeAtomicFile,
+};
 
-export const LAUNCHD_LABEL = "com.pika.node";
-export const SYSTEMD_UNIT_NAME = "pika-node.service";
-export const WINDOWS_TASK_NAME = "PikaNode";
-export const JOIN_SIGN_PREFIX = "pika-node/1 join";
-export const LOCAL_JOIN_TICKET_RE = /^pkt_[A-Za-z0-9_-]{16,128}$/;
-export const NODE_CREDENTIAL_RE = /^pkn_[A-Za-z0-9_-]{43}$/;
+export type LocalNodePaths = Paths;
+export type StoredP256Identity = StoredIdentity;
+export type LocalClientKey = ClientKey;
+export type LocalClientsFile = ClientsFile;
 
-const LOCAL_NODE_SETTINGS_FILE = "local-node-settings.json";
-const DESKTOP_CLIENT_IDENTITY_FILE = "client-identity.json";
-const JOIN_RETRY_WINDOW_MS = 60_000;
-const DEFAULT_RETRY_DELAY_MS = 250;
-const DEFAULT_MAX_RETRIES = 3;
-const MIN_NODE_MAJOR = 22;
-const MIN_NODE_MINOR = 19;
-const POSIX_STANDARD_BINS = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/opt/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
-const ECDSA_P256 = { name: "ECDSA", namedCurve: "P-256" } as const;
-const ECDSA_SIGN = { name: "ECDSA", hash: "SHA-256" } as const;
-
-export type ServiceExecFn = (cmd: string, args: string[]) => string | undefined;
-
-export interface LocalNodePaths {
-	home: string;
-	run: string;
-	socket: string;
-	pid: string;
-	state: string;
-	daemonLog: string;
-	logs: string;
-	config: string;
-	identity: string;
-	clients: string;
-	pending: string;
-	leasesDir: string;
-	agentDir: string;
-	agentSessions: string;
-	spoolDir: string;
+export interface DaemonIdleProbeResult {
+	running: boolean;
+	confirmedIdle: boolean;
+	activeRuns?: number;
+	reason: "not-running" | "confirmed-idle" | "active-runs" | "unconfirmed-idle";
 }
 
-export type { DaemonIdleProbeResult };
-
-export interface StoredP256Identity {
-	version: 1;
-	publicKey: string;
-	privateKey: JsonWebKey;
-}
-
-export interface LoadedP256Identity {
-	publicKey: CryptoKey;
-	privateKey: CryptoKey;
-	spki: Uint8Array;
+export interface LoadedP256Identity extends Identity {
 	publicKeyBase64Url: string;
-	fingerprint: string;
-}
-
-export interface LocalClientKey {
-	fingerprint: string;
-	publicKey: string;
-	label: string;
-	addedAt: number;
-	role: "admin" | "member";
-}
-
-export interface LocalClientsFile {
-	version: 1;
-	clients: LocalClientKey[];
 }
 
 export interface LocalNodeSettings {
@@ -152,7 +153,7 @@ export interface LocalNodeControllerOptions {
 	execFn?: ServiceExecFn;
 	fetchFn?: typeof fetch;
 	isPidAlive?: (pid: number) => boolean;
-	probeSocket?: (socketPath: string) => Promise<{ reachable: boolean; activeRuns?: number }>;
+	probeSocket?: (socketPath: string) => Promise<DaemonSocketProbeResult>;
 	pathExists?: (filePath: string) => boolean;
 	isExecutable?: (filePath: string) => boolean;
 	rtcHelperInstallDir?: string;
@@ -169,6 +170,14 @@ export interface ResolvedLocalNodeRuntime {
 	error?: string;
 }
 
+const LOCAL_NODE_SETTINGS_FILE = "local-node-settings.json";
+const DESKTOP_CLIENT_IDENTITY_FILE = "client-identity.json";
+const DEFAULT_RETRY_DELAY_MS = 250;
+const DEFAULT_MAX_RETRIES = 3;
+const MIN_NODE_MAJOR = 22;
+const MIN_NODE_MINOR = 19;
+const ECDSA_P256 = { name: "ECDSA", namedCurve: "P-256" } as const;
+
 const defaultExec: ServiceExecFn = (cmd, args) => {
 	try {
 		return execFileSync(cmd, args, { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "pipe"] });
@@ -177,32 +186,10 @@ const defaultExec: ServiceExecFn = (cmd, args) => {
 	}
 };
 
-const defaultIsPidAlive = (pid: number): boolean => {
-	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
-};
-
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 const toPosInt = (v: unknown): number | undefined => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : undefined);
-const toBase64Url = (bytes: Uint8Array): string => Buffer.from(bytes).toString("base64url");
 const sha256Hex = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
-const firstNonEmpty = (...vals: unknown[]): string =>
-	vals.find((v): v is string => typeof v === "string" && v.length > 0) ?? "";
+const firstNonEmpty = (...vals: unknown[]): string => vals.find((v): v is string => typeof v === "string" && v.length > 0) ?? "";
 const currentUid = (): number | undefined => (typeof process.getuid === "function" ? process.getuid() : undefined);
-
-function fromBase64Url(encoded: string): Uint8Array | null {
-	if (!encoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) return null;
-	try {
-		return new Uint8Array(Buffer.from(encoded, "base64url"));
-	} catch {
-		return null;
-	}
-}
 
 function readJsonSafe<T>(filePath: string): T | undefined {
 	if (!existsSync(filePath)) return undefined;
@@ -250,21 +237,6 @@ function defaultIsExecutable(filePath: string): boolean {
 	} catch {
 		return false;
 	}
-}
-
-export function buildServicePathEnv(options: {
-	homeDir: string;
-	nodePath?: string;
-	envPath?: string;
-	platform?: NodeJS.Platform;
-}): string {
-	const platform = options.platform ?? process.platform;
-	const sep = platform === "win32" ? ";" : ":";
-	return dedupeStrings([
-		options.nodePath ? dirname(options.nodePath) : undefined,
-		...(platform !== "win32" ? [join(options.homeDir, ".local", "bin"), ...POSIX_STANDARD_BINS] : []),
-		...(options.envPath ? options.envPath.split(sep) : []),
-	]).join(sep);
 }
 
 /** Discovers a real Node.js (`>= 22.19.0`) binary for OS service supervision, never an Electron binary. */
@@ -472,279 +444,21 @@ export function resolveLocalNodeRuntime(options: {
 	};
 }
 
-export function parseLaunchctlServicePid(output: string | undefined): number | undefined {
-	if (typeof output !== "string" || !output.trim()) return undefined;
-	const match = /"PID"\s*=\s*([1-9]\d*)\s*;/.exec(output);
-	return match?.[1] ? toPosInt(Number.parseInt(match[1], 10)) : undefined;
-}
-
-const quoteSystemdArg = (arg: string): string =>
-	/^[A-Za-z0-9_./:@+-]+$/.test(arg) ? arg : `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-
-export function resolveLocalNodePaths(nodeHome = process.env.PIKA_NODE_HOME?.trim() || join(homedir(), ".pika-node")): LocalNodePaths {
-	const run = join(nodeHome, "run");
-	const agentDir = join(nodeHome, "agent");
-	return {
-		home: nodeHome,
-		run,
-		socket: join(run, "daemon.sock"),
-		pid: join(run, "daemon.pid"),
-		state: join(run, "state.json"),
-		daemonLog: join(nodeHome, "daemon.log"),
-		logs: join(nodeHome, "logs"),
-		config: join(nodeHome, "config.json"),
-		identity: join(nodeHome, "identity.json"),
-		clients: join(nodeHome, "clients.json"),
-		pending: join(nodeHome, "pending.json"),
-		leasesDir: join(run, "leases"),
-		agentDir,
-		agentSessions: join(agentDir, "sessions"),
-		spoolDir: join(nodeHome, "pika"),
-	};
-}
-
-export function probeLocalDaemonSocketIdle(socketPath: string, timeoutMs = 1_500): Promise<{ reachable: boolean; activeRuns?: number }> {
-	return probeDaemonSocketIdle(socketPath, { timeoutMs, clientVersion: "desktop" });
-}
-
-export function ensureLocalNodeDirs(paths: LocalNodePaths): void {
-	for (const dir of [paths.home, paths.run, paths.logs, paths.leasesDir, paths.agentDir, paths.agentSessions, paths.spoolDir]) {
-		mkdirSync(dir, { recursive: true, mode: 0o700 });
-		try {
-			chmodSync(dir, 0o700);
-		} catch {
-			// Ignore chmod failures on non-POSIX filesystems.
-		}
-	}
-}
-
-export function detectLocalServicePlatform(platform?: NodeJS.Platform, env?: NodeJS.ProcessEnv): LocalNodeServicePlatform {
-	const p = platform ?? process.platform;
-	const e = env ?? process.env;
-	if (e.container?.trim() || e.PIKA_CONTAINER === "1" || e.KUBERNETES_SERVICE_HOST || (p === "linux" && existsSync("/.dockerenv"))) {
-		return "container";
-	}
-	return p === "darwin" || p === "linux" || p === "win32" ? p : "container";
-}
-
-export function checkLinuxLinger(user?: string, execFn?: ServiceExecFn): LocalNodeLingerInfo {
-	let targetUser = user;
-	if (!targetUser) {
-		try {
-			targetUser = process.env.USER || userInfo().username;
-		} catch {
-			targetUser = process.env.USER || "";
-		}
-	}
-	if (!targetUser) return { status: "unknown" };
-	const output = (execFn ?? defaultExec)("loginctl", ["show-user", targetUser, "-p", "Linger"]);
-	const match = output !== undefined ? /^\s*Linger\s*=\s*(yes|no)\s*$/im.exec(output) : null;
-	if (!match?.[1]) return { status: "unknown" };
-	return match[1].toLowerCase() === "yes" ? { status: "enabled" } : { status: "disabled", guidance: `Run: loginctl enable-linger ${targetUser}` };
-}
-
-export function renderLaunchdPlist(options: {
-	paths: LocalNodePaths;
-	binPath: string;
-	nodePath?: string;
-	homeDir?: string;
-	pathEnv?: string;
-}): string {
-	const args = options.nodePath ? [options.nodePath, options.binPath, "run"] : [options.binPath, "run"];
-	const envEntries: Array<[string, string]> = [["PIKA_NODE_HOME", options.paths.home]];
-	if (options.homeDir) envEntries.push(["HOME", options.homeDir]);
-	const resolvedPath =
-		options.pathEnv ?? buildServicePathEnv({ homeDir: options.homeDir ?? homedir(), nodePath: options.nodePath, platform: "darwin" });
-	if (resolvedPath) envEntries.push(["PATH", resolvedPath]);
-	return `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-\t<key>Label</key>
-\t<string>${LAUNCHD_LABEL}</string>
-\t<key>ProgramArguments</key>
-\t<array>
-${args.map((a) => `\t\t<string>${escapeXml(a)}</string>`).join("\n")}
-\t</array>
-\t<key>EnvironmentVariables</key>
-\t<dict>
-${envEntries.map(([k, v]) => `\t\t<key>${escapeXml(k)}</key>\n\t\t<string>${escapeXml(v)}</string>`).join("\n")}
-\t</dict>
-\t<key>RunAtLoad</key>
-\t<true/>
-\t<key>KeepAlive</key>
-\t<true/>
-\t<key>StandardOutPath</key>
-\t<string>${escapeXml(options.paths.daemonLog)}</string>
-\t<key>StandardErrorPath</key>
-\t<string>${escapeXml(options.paths.daemonLog)}</string>
-</dict>
-</plist>
-`;
-}
-
-export function renderSystemdUnit(options: { paths: LocalNodePaths; binPath: string; nodePath?: string }): string {
-	const execParts = options.nodePath
-		? [quoteSystemdArg(options.nodePath), quoteSystemdArg(options.binPath), "run"]
-		: [quoteSystemdArg(options.binPath), "run"];
-	const envLine = options.paths.home.includes(" ")
-		? `Environment="PIKA_NODE_HOME=${options.paths.home.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
-		: `Environment=PIKA_NODE_HOME=${options.paths.home}`;
-	return `[Unit]\nDescription=Pika Node Daemon\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=${execParts.join(" ")}\nRestart=always\nRestartSec=2\n${envLine}\n\n[Install]\nWantedBy=default.target\n`;
-}
-
-export function renderWindowsSchtasksArgs(options: { paths: LocalNodePaths; binPath: string; nodePath?: string }): string[] {
-	const taskRun = options.nodePath ? `"${options.nodePath}" "${options.binPath}" run` : `"${options.binPath}" run`;
-	return ["/CREATE", "/F", "/SC", "ONLOGON", "/TN", WINDOWS_TASK_NAME, "/TR", taskRun];
-}
-
-export function buildLocalServiceSpec(options: {
-	paths: LocalNodePaths;
-	binPath: string;
-	nodePath?: string;
-	homeDir?: string;
-	platform?: NodeJS.Platform;
-	env?: NodeJS.ProcessEnv;
-	user?: string;
-	execFn?: ServiceExecFn;
-}): LocalNodeServiceSpec {
-	const servicePlatform = detectLocalServicePlatform(options.platform, options.env);
-	const resolvedHome = options.homeDir ?? homedir();
-	if (servicePlatform === "darwin") {
-		const targetPath = join(resolvedHome, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
-		return {
-			platform: "darwin",
-			targetPath,
-			content: renderLaunchdPlist({
-				paths: options.paths,
-				binPath: options.binPath,
-				nodePath: options.nodePath,
-				homeDir: resolvedHome,
-				pathEnv: buildServicePathEnv({ homeDir: resolvedHome, nodePath: options.nodePath, envPath: options.env?.PATH, platform: "darwin" }),
-			}),
-			commands: [`launchctl unload ${targetPath}`, `launchctl load -w ${targetPath}`],
-			lingerStatus: "not_applicable",
-		};
-	}
-	if (servicePlatform === "linux") {
-		const linger = checkLinuxLinger(options.user, options.execFn);
-		return {
-			platform: "linux",
-			targetPath: join(resolvedHome, ".config", "systemd", "user", SYSTEMD_UNIT_NAME),
-			content: renderSystemdUnit(options),
-			commands: ["systemctl --user daemon-reload", `systemctl --user enable --now ${SYSTEMD_UNIT_NAME}`],
-			lingerStatus: linger.status,
-			...(linger.guidance ? { lingerGuidance: linger.guidance } : {}),
-		};
-	}
-	if (servicePlatform === "win32") {
-		const command = `schtasks ${renderWindowsSchtasksArgs(options).join(" ")}`;
-		return { platform: "win32", content: `${command}\n`, commands: [command], lingerStatus: "not_applicable" };
-	}
-	const runCmd = options.nodePath
-		? `PIKA_NODE_HOME=${options.paths.home} ${options.nodePath} ${options.binPath} run`
-		: `PIKA_NODE_HOME=${options.paths.home} ${options.binPath} run`;
-	return {
-		platform: "container",
-		content: `# Container environment detected; run pika-node in the foreground under your container supervisor:\n${runCmd}\n`,
-		commands: [runCmd],
-		lingerStatus: "not_applicable",
-	};
-}
-
-/** Computes `SHA-256("pika-node/1 join" || pktSecret || nodeSpkiBytes)`. */
-export function buildLocalJoinSigningPayload(pktSecret: string, nodeSpkiBytes: Uint8Array): Uint8Array {
-	return new Uint8Array(createHash("sha256").update(JOIN_SIGN_PREFIX, "utf8").update(pktSecret, "utf8").update(nodeSpkiBytes).digest());
-}
-
-async function importStoredIdentity(stored: StoredP256Identity): Promise<LoadedP256Identity> {
-	if (stored?.version !== 1 || typeof stored.publicKey !== "string" || !stored.privateKey) {
-		throw new Error("invalid stored P-256 identity");
-	}
-	const spki = fromBase64Url(stored.publicKey);
-	if (!spki || spki.length === 0) throw new Error("invalid stored P-256 SPKI");
-	const subtle = globalThis.crypto.subtle;
-	const spkiBuf = new Uint8Array(spki);
-	const publicKey = await subtle.importKey("spki", spkiBuf, ECDSA_P256, true, ["verify"]);
-	const privateKey = await subtle.importKey("jwk", stored.privateKey, ECDSA_P256, false, ["sign"]);
-	const probe = new TextEncoder().encode("pika-node/1 identity-check");
-	const sig = await subtle.sign(ECDSA_SIGN, privateKey, probe);
-	if (!(await subtle.verify(ECDSA_SIGN, publicKey, sig, probe))) throw new Error("stored P-256 identity keypair mismatch");
-	return { publicKey, privateKey, spki: spkiBuf, publicKeyBase64Url: stored.publicKey, fingerprint: sha256Hex(spkiBuf) };
+export function probeLocalDaemonSocketIdle(socketPath: string, timeoutMs = 1_500): Promise<DaemonSocketProbeResult> {
+	return probeDaemonOverSocket(socketPath, { timeoutMs, clientVersion: "desktop" });
 }
 
 export async function loadOrCreateP256Identity(identityPath: string): Promise<LoadedP256Identity> {
-	if (existsSync(identityPath)) {
-		return importStoredIdentity(JSON.parse(readFileSync(identityPath, "utf8")) as StoredP256Identity);
-	}
-	const subtle = globalThis.crypto.subtle;
-	const pair = await subtle.generateKey(ECDSA_P256, true, ["sign", "verify"]);
-	const spki = new Uint8Array(await subtle.exportKey("spki", pair.publicKey));
-	const stored: StoredP256Identity = {
-		version: 1,
-		publicKey: toBase64Url(spki),
-		privateKey: await subtle.exportKey("jwk", pair.privateKey),
-	};
-	writeAtomicFile(identityPath, `${JSON.stringify(stored)}\n`, 0o600);
-	return importStoredIdentity(stored);
+	const identity = await loadIdentityFile(identityPath, true);
+	return { ...identity, publicKeyBase64Url: toBase64Url(identity.spki) };
 }
 
-export async function signLocalJoinTicket(identity: LoadedP256Identity, pktSecret: string): Promise<string> {
-	const payload = buildLocalJoinSigningPayload(pktSecret, identity.spki);
-	return toBase64Url(new Uint8Array(await globalThis.crypto.subtle.sign(ECDSA_SIGN, identity.privateKey, new Uint8Array(payload))));
+export function signLocalJoinTicket(identity: Pick<Identity, "privateKey" | "spki">, pktSecret: string): Promise<string> {
+	return signJoinTicket(identity, pktSecret);
 }
-
-export function readLocalClientsFile(clientsPath: string): LocalClientsFile {
-	if (!existsSync(clientsPath)) return { version: 1, clients: [] };
-	const raw = JSON.parse(readFileSync(clientsPath, "utf8")) as Partial<LocalClientsFile> & Record<string, unknown>;
-	if (raw?.version !== 1 || !Array.isArray(raw.clients)) {
-		throw new Error(`${clientsPath}: expected { "version": 1, "clients": [...] }`);
-	}
-	return {
-		...raw,
-		version: 1,
-		clients: raw.clients.map((entry) => ({
-			...(entry && typeof entry === "object" ? entry : {}),
-			fingerprint: String(entry.fingerprint),
-			publicKey: String(entry.publicKey),
-			label: String(entry.label),
-			addedAt: typeof entry.addedAt === "number" ? entry.addedAt : Date.now(),
-			role: entry.role === "admin" ? "admin" : "member",
-		})),
-	};
-}
-
-/** Atomically upserts a `ClientKey` into `$PIKA_NODE_HOME/clients.json` (`0600`), preserving unknown v1 fields. */
-export function upsertLocalClient(clientsPath: string, entry: LocalClientKey): LocalClientKey {
-	const file = readLocalClientsFile(clientsPath);
-	const existing = file.clients.find((row) => row.fingerprint === entry.fingerprint);
-	const normalized: LocalClientKey = {
-		...(existing ?? {}),
-		fingerprint: entry.fingerprint,
-		publicKey: entry.publicKey,
-		label: entry.label,
-		addedAt: entry.addedAt,
-		role: entry.role === "admin" ? "admin" : "member",
-	};
-	file.clients = [...file.clients.filter((row) => row.fingerprint !== normalized.fingerprint), normalized];
-	writeAtomicFile(clientsPath, `${JSON.stringify(file, null, 2)}\n`, 0o600);
-	return normalized;
-}
-
-function readNodeConfigRaw(configPath: string): Record<string, unknown> {
-	if (!existsSync(configPath)) return { version: 1 };
-	const raw = JSON.parse(readFileSync(configPath, "utf8")) as unknown;
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`${configPath}: expected a JSON object`);
-	const obj = { ...(raw as Record<string, unknown>) };
-	if (obj.version !== 1) throw new Error(`${configPath}: expected { "version": 1, ... }`);
-	return obj;
-}
-
-const writeNodeConfigRaw = (configPath: string, config: Record<string, unknown>): void =>
-	writeAtomicFile(configPath, `${JSON.stringify({ ...config, version: 1 }, null, 2)}\n`, 0o600);
 
 function readIdentitySummary(filePath: string, requireVersion1: boolean): { publicKey: string; fingerprint: string } | undefined {
-	const stored = readJsonSafe<Partial<StoredP256Identity>>(filePath);
+	const stored = readJsonSafe<Partial<StoredIdentity>>(filePath);
 	if (!stored || (requireVersion1 && stored.version !== 1) || typeof stored.publicKey !== "string") return undefined;
 	const spki = fromBase64Url(stored.publicKey);
 	return spki && spki.length > 0 ? { publicKey: stored.publicKey, fingerprint: sha256Hex(spki) } : undefined;
@@ -774,14 +488,14 @@ interface RawJoinResponse {
 }
 
 export class LocalNodeController {
-	private readonly paths: LocalNodePaths;
+	private readonly paths: Paths;
 	private readonly homeDir: string;
 	private readonly env: NodeJS.ProcessEnv;
 	private readonly platform: NodeJS.Platform;
 	private readonly execFn: ServiceExecFn;
 	private readonly fetchFn: typeof fetch;
 	private readonly isPidAlive: (pid: number) => boolean;
-	private readonly probeSocket: (socketPath: string) => Promise<{ reachable: boolean; activeRuns?: number }>;
+	private readonly probeSocket: (socketPath: string) => Promise<DaemonSocketProbeResult>;
 	private readonly pathExists: (filePath: string) => boolean;
 	private readonly isExecutable: (filePath: string) => boolean;
 	private readonly opts: LocalNodeControllerOptions;
@@ -793,7 +507,7 @@ export class LocalNodeController {
 		this.homeDir = options.homeDir ?? homedir();
 		this.env = options.env ?? process.env;
 		this.platform = options.platform ?? process.platform;
-		this.paths = resolveLocalNodePaths(options.nodeHome ?? (this.env.PIKA_NODE_HOME?.trim() || join(this.homeDir, ".pika-node")));
+		this.paths = resolveNodePaths(options.nodeHome ?? (this.env.PIKA_NODE_HOME?.trim() || join(this.homeDir, ".pika-node")));
 		this.execFn = options.execFn ?? defaultExec;
 		this.fetchFn = options.fetchFn ?? globalThis.fetch;
 		this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
@@ -845,12 +559,12 @@ export class LocalNodeController {
 
 	setStopLocalNodeOnQuit(enabled: boolean): boolean {
 		const value = Boolean(enabled);
-		writeAtomicFile(this.getSettingsPath(), `${JSON.stringify({ stopLocalNodeOnQuit: value }, null, 2)}\n`, 0o600);
+		writeAtomic(this.getSettingsPath(), `${JSON.stringify({ stopLocalNodeOnQuit: value }, null, 2)}\n`, 0o600);
 		return value;
 	}
 
 	getServiceSpec(runtime: ResolvedLocalNodeRuntime = this.resolveRuntime()): LocalNodeServiceSpec {
-		return buildLocalServiceSpec({
+		return buildServiceSpec({
 			paths: this.paths,
 			binPath: runtime.binPath,
 			nodePath: runtime.nodePath,
@@ -863,7 +577,7 @@ export class LocalNodeController {
 	}
 
 	getLingerStatus(): LocalNodeLingerInfo {
-		return detectLocalServicePlatform(this.platform, this.env) === "linux"
+		return detectServicePlatform(this.platform, this.env) === "linux"
 			? checkLinuxLinger(this.opts.user, this.execFn)
 			: { status: "not_applicable" };
 	}
@@ -912,14 +626,10 @@ export class LocalNodeController {
 	private readRegisteredServerUrl(): string | undefined {
 		if (!existsSync(this.paths.config)) return undefined;
 		try {
-			const srv = readNodeConfigRaw(this.paths.config).server as { url?: unknown; credential?: unknown } | undefined;
-			if (typeof srv?.url === "string" && typeof srv?.credential === "string" && NODE_CREDENTIAL_RE.test(srv.credential)) {
-				return srv.url.replace(/\/+$/, "");
-			}
+			return loadConfig(this.paths).server?.url;
 		} catch {
-			// Ignore unreadable config.
+			return undefined;
 		}
-		return undefined;
 	}
 
 	isRegisteredForServer(serverUrl: string): boolean {
@@ -945,7 +655,7 @@ export class LocalNodeController {
 		let policy: DesktopPolicy = "off";
 		if (existsSync(this.paths.config)) {
 			try {
-				const desktop = readNodeConfigRaw(this.paths.config).desktop;
+				const desktop = loadConfig(this.paths).desktop;
 				if (isValidDesktopPolicy(desktop)) policy = desktop;
 			} catch {
 				policy = "off";
@@ -960,13 +670,13 @@ export class LocalNodeController {
 		if (!isValidDesktopPolicy(policy)) return fail('Invalid desktop policy. Expected "off", "view", or "control".');
 		if (options?.confirmed !== true) return fail("Explicit local confirmation is required before changing the desktop capability policy.");
 		try {
-			ensureLocalNodeDirs(this.paths);
-			const config = readNodeConfigRaw(this.paths.config);
+			ensureDirs(this.paths);
+			const config = loadConfig(this.paths);
 			config.desktop = policy;
-			if ((policy === "view" || policy === "control") && current.rtcHelper.supported && current.rtcHelper.installed && typeof config.rtcHelperPath !== "string") {
+			if ((policy === "view" || policy === "control") && current.rtcHelper.supported && current.rtcHelper.installed && !config.rtcHelperPath) {
 				config.rtcHelperPath = current.rtcHelper.binaryPath;
 			}
-			writeNodeConfigRaw(this.paths.config, config);
+			saveConfig(this.paths, config);
 			return { ok: true, policy, rtcHelper: this.getRtcHelperStatus() };
 		} catch (err) {
 			return fail(errorMessage(err));
@@ -1007,19 +717,25 @@ export class LocalNodeController {
 		};
 	}
 
-	/** Shared daemon idle confirmation with `install-mac.mjs` (`COMPATIBILITY.md` §1.5). */
+	/** Shared fail-closed daemon idle confirmation (`@pika/node/setup`, `COMPATIBILITY.md` §1.5). */
 	async confirmDaemonIdle(spec: LocalNodeServiceSpec = this.getServiceSpec(), knownPid?: number): Promise<DaemonIdleProbeResult> {
 		const daemonPid = knownPid ?? this.readDaemonPid();
 		const detectedPid = this.detectRunningPid(spec, daemonPid);
 		const running = detectedPid !== undefined || this.isServiceRunning(spec, daemonPid);
-		return probeDaemonIdleState({
-			socketPath: this.paths.socket,
-			statePath: this.paths.state,
+		const res = await confirmDaemonIdle(this.paths, {
 			running,
-			livePid: detectedPid,
+			knownRunningPid: detectedPid,
 			isPidAlive: this.isPidAlive,
-			probeSocket: this.probeSocket,
+			probeSocket: (socketPath) => this.probeSocket(socketPath),
+			timeoutMs: 1_500,
+			clientVersion: "desktop",
 		});
+		return {
+			running: res.running,
+			confirmedIdle: res.confirmedIdle,
+			...(res.activeRuns !== undefined ? { activeRuns: res.activeRuns } : {}),
+			reason: res.reason.replaceAll("_", "-") as DaemonIdleProbeResult["reason"],
+		};
 	}
 
 	private async deferIfNotIdle(
@@ -1051,7 +767,7 @@ export class LocalNodeController {
 		if (deferred) return deferred;
 
 		try {
-			ensureLocalNodeDirs(this.paths);
+			ensureDirs(this.paths);
 			if (spec.platform === "darwin" && spec.targetPath) {
 				writeServiceFile(spec.targetPath, spec.content);
 				this.reloadLaunchdService(spec.targetPath);
@@ -1075,7 +791,7 @@ export class LocalNodeController {
 		if (!runtime.runnable) return this.failStartAction(runtime.error ?? "Local pika-node runtime was not found.", spec);
 
 		try {
-			ensureLocalNodeDirs(this.paths);
+			ensureDirs(this.paths);
 			const runningPid = this.detectRunningPid(spec, this.readDaemonPid());
 			const running = runningPid !== undefined || this.isServiceRunning(spec, runningPid);
 			if ((spec.platform === "darwin" || spec.platform === "linux") && spec.targetPath) {
@@ -1167,18 +883,18 @@ export class LocalNodeController {
 
 	handleAppQuit(): LocalQuitResult {
 		if (!this.getStopLocalNodeOnQuit()) return { stopped: false, reason: "keep_running_on_quit" };
-		if (detectLocalServicePlatform(this.platform, this.env) === "container") return { stopped: false, reason: "unsupported_platform" };
+		if (detectServicePlatform(this.platform, this.env) === "container") return { stopped: false, reason: "unsupported_platform" };
 		this.stopSync();
 		return { stopped: true, reason: "stopped_on_quit" };
 	}
 
 	async bootstrapLocalAdminKey(label?: string): Promise<LocalNodeAdminBootstrapResult> {
 		try {
-			ensureLocalNodeDirs(this.paths);
-			const identity = await loadOrCreateP256Identity(this.getClientIdentityPath());
-			const entry = upsertLocalClient(this.paths.clients, {
+			ensureDirs(this.paths);
+			const identity = await loadIdentityFile(this.getClientIdentityPath(), true);
+			const entry = upsertClient(this.paths, {
 				fingerprint: identity.fingerprint,
-				publicKey: identity.publicKeyBase64Url,
+				publicKey: toBase64Url(identity.spki),
 				label: sanitizeClientLabel(label, "pika Desktop"),
 				addedAt: Date.now(),
 				role: "admin",
@@ -1203,9 +919,9 @@ export class LocalNodeController {
 		const nodeIdentity = readIdentitySummary(this.paths.identity, true);
 		if (!serverUrl || !nodeIdentity) return fail("Local pika-node is not registered yet.");
 		try {
-			ensureLocalNodeDirs(this.paths);
-			const clientFingerprint = sha256Hex(spki);
-			upsertLocalClient(this.paths.clients, {
+			ensureDirs(this.paths);
+			const clientFingerprint = await computeSpkiFingerprint(spki);
+			upsertClient(this.paths, {
 				fingerprint: clientFingerprint,
 				publicKey: trimmedKey,
 				label: sanitizeClientLabel(label, "pika Desktop"),
@@ -1244,61 +960,34 @@ export class LocalNodeController {
 		}
 
 		try {
-			ensureLocalNodeDirs(this.paths);
-			const nodeIdentity = await loadOrCreateP256Identity(this.paths.identity);
-			const signature = await signLocalJoinTicket(nodeIdentity, ticket);
+			ensureDirs(this.paths);
+			const nodeIdentity = await loadIdentity(this.paths, true);
+			const signature = await signJoinTicket(nodeIdentity, ticket);
 			const endpoint = joinServerPath(options.origin, options.basePath, "api/v1/nodes/join");
 			const serverUrl = joinServerPath(options.origin, options.basePath, "").replace(/\/+$/, "");
 			const requestBody = JSON.stringify({
 				ticket,
-				nodePublicKey: nodeIdentity.publicKeyBase64Url,
+				nodePublicKey: toBase64Url(nodeIdentity.spki),
 				signature,
 				host: hostname(),
 				...(options.nodeName?.trim() ? { name: options.nodeName.trim().slice(0, 64) } : {}),
 			});
 
-			const fetchFn = options.fetchFn ?? this.fetchFn;
-			const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
-			const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
-			const deadline = Date.now() + JOIN_RETRY_WINDOW_MS;
-			let response: Response | undefined;
-			let lastError: string | undefined;
+			const response = await postJoinRequest({
+				endpoint,
+				body: requestBody,
+				headers: { accept: "application/json" },
+				fetchFn: options.fetchFn ?? this.fetchFn,
+				retryDelayMs: options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS,
+				maxRetries: options.maxRetries ?? DEFAULT_MAX_RETRIES,
+			});
 
-			for (let attempt = 0; attempt <= maxRetries; attempt++) {
-				const canRetry = () => attempt < maxRetries && Date.now() + retryDelayMs <= deadline;
-				try {
-					const candidate = await fetchFn(endpoint, {
-						method: "POST",
-						headers: { "content-type": "application/json", accept: "application/json" },
-						body: requestBody,
-					});
-					if (candidate.status >= 500 && candidate.status < 600) {
-						lastError = `Local node join failed with HTTP ${candidate.status}`;
-						if (canRetry()) {
-							await sleep(retryDelayMs);
-							continue;
-						}
-						return { ok: false, error: lastError };
-					}
-					response = candidate;
-					break;
-				} catch (err) {
-					lastError = errorMessage(err);
-					if (canRetry()) {
-						await sleep(retryDelayMs);
-						continue;
-					}
-					return { ok: false, error: `Local node join failed: ${lastError}` };
-				}
-			}
-
-			if (!response) return { ok: false, error: lastError ?? "Local node join failed without response." };
 			const rawData = (await response.json().catch(() => undefined)) as RawJoinResponse | undefined;
 			if (!response.ok || !rawData || typeof rawData !== "object") {
 				return { ok: false, error: firstNonEmpty(rawData?.message, rawData?.error) || `Local node join rejected with HTTP ${response.status}` };
 			}
 			const credential = firstNonEmpty(rawData.credential);
-			if (!NODE_CREDENTIAL_RE.test(credential)) return { ok: false, error: "Join response contained an invalid pkn_ credential." };
+			if (!CREDENTIAL.test(credential)) return { ok: false, error: "Join response contained an invalid pkn_ credential." };
 			const nodeId = firstNonEmpty(rawData.nodeId);
 			if (!nodeId) return { ok: false, error: "Join response missing nodeId." };
 			const nodeName = firstNonEmpty(rawData.name, options.nodeName?.trim(), hostname());
@@ -1310,9 +999,9 @@ export class LocalNodeController {
 				return { ok: false, error: adminBootstrap.error ?? "Failed to bootstrap local admin client key." };
 			}
 
-			const config = readNodeConfigRaw(this.paths.config);
+			const config = loadConfig(this.paths);
 			config.server = { url: serverUrl, credential };
-			writeNodeConfigRaw(this.paths.config, config);
+			saveConfig(this.paths, config);
 
 			return {
 				ok: true,

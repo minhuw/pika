@@ -3,7 +3,7 @@ import { defineConfig, externalizeDepsPlugin } from "electron-vite";
 
 export default defineConfig({
 	main: {
-		plugins: [externalizeDepsPlugin()],
+		plugins: [externalizeDepsPlugin({ exclude: ["@pika/protocol", "@pika/node"] })],
 		build: {
 			outDir: "out/main",
 			rollupOptions: {
