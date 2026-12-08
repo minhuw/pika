@@ -86,7 +86,10 @@ jobs:
           fi
 
       - name: Install workspace dependencies
-        run: pnpm --filter @pika/protocol... --filter @pika/node... install --frozen-lockfile
+        run: pnpm --filter @pika/protocol... --filter @pika/node... install --frozen-lockfile --config.side-effects-cache=false
+
+      - name: Check node-pty spawns a PTY
+        run: node --experimental-strip-types --no-warnings=ExperimentalWarning packages/pika-node/scripts/preflight.ts
 
       - name: Run protocol and pika-node tests
         run: |

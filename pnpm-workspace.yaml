@@ -22,3 +22,8 @@ onlyBuiltDependencies:
   - electron
   - esbuild
   - node-pty
+
+# Native/binary build scripts (node-pty, electron) must always run cleanly for
+# the active runner/env instead of restoring potentially incomplete or
+# env-mismatched artifacts from pnpm's shared store side-effects cache.
+sideEffectsCache: false
