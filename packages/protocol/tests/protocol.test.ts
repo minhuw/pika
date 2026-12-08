@@ -424,7 +424,7 @@ describe("checkouts", () => {
 			"terminal", "files", "status", "checkouts", "term.rename", "pane.unread", "term.restart",
 			"agent", "models", "browser", "rtc", "diagnostics", "upgrade", "conversation",
 			"agent.telemetry", "agent.service_tier",
-			"agent.fast_spawn", "agent.prewarm", "agent.atomic_config",
+			"agent.fast_spawn", "agent.prewarm", "agent.atomic_config", "bot",
 		]);
 		for (const code of ["busy", "forbidden", "origin_unavailable", "busy_queued"]) expect(ERROR_CODES).toContain(code);
 	});
@@ -858,8 +858,8 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
 	const defaultTools: ConversationTools = { ...DEFAULT_CONVERSATION_TOOLS };
 
 	it("validates AgentKind, ConversationTools, StopTaskTarget, and AgentStopTaskResult", () => {
-		expect(AGENT_KINDS).toEqual(["agent", "conversation"]);
-		const kinds: AgentKind[] = ["agent", "conversation"];
+		expect(AGENT_KINDS).toEqual(["agent", "conversation", "bot"]);
+		const kinds: AgentKind[] = ["agent", "conversation", "bot"];
 		expectPred(isAgentKind, kinds, ["subagent", "workspace", "", null, undefined, 1]);
 
 		expect(DEFAULT_CONVERSATION_TOOLS).toEqual({ browser: false, mcp: false, memory: true, web: false });

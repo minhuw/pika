@@ -63,6 +63,10 @@ export const LIMITS = {
 	maxAgentPendingRequests: 32,
 	maxAgentInfoBytes: 32 * KiB,
 	maxAvailableCommands: 256,
+	maxBotMemoryBytes: 256 * KiB,
+	maxBotWebhookBytes: 256 * KiB,
+	maxBotAutomations: 128,
+	maxBotPageLimit: 500,
 	/** Shortest client fingerprint prefix `pika-node clients add` accepts, in hex characters. */
 	minFingerprintPrefix: 20,
 } as const;
@@ -111,16 +115,18 @@ export type ErrorCode = typeof ERROR_CODES[number];
  * `conversation.updateTools`, `AgentInfo.kind === "conversation"`, and `AgentInfo.conversationTools`),
  * `agent.telemetry` (`AgentInfo.telemetry` live HUD snapshot and tool execution `durationMs`),
  * `agent.service_tier` (`AgentInfo.serviceTier`, `agent.set_service_tier`, and `serviceTier` on spawn/model commands),
- * `agent.fast_spawn` (1-RTT `clientNonce`, `autoAttach`, `selfdrive`, `initialPrompt`, `deferHydration` on
+ * `agent.fast_spawn` (1-RTT `clientNonce`, `autoAttach`, deprecated `selfdrive`, `initialPrompt`, `deferHydration` on
  * `agent.spawn`/`conversation.spawn`, `clientNonce` on `agent.created`, and `availableCommands` on `agent.status`),
- * `agent.prewarm` (silent headroom-guarded typing pre-warm RPC `agent.prewarm`), and
- * `agent.atomic_config` (optional `thinking` on `AgentCommand.set_model`).
+ * `agent.prewarm` (silent headroom-guarded typing pre-warm RPC `agent.prewarm`),
+ * `agent.atomic_config` (optional `thinking` on `AgentCommand.set_model`), and
+ * `bot` (Pika Bots: `bot.*` RPCs, `bot.updated`/`bot.run.updated`/`bot.need.updated` events,
+ * `AgentInfo.kind === "bot"`, `AgentInfo.botId`, and `AgentInfo.botPermissionMode`; `docs/specs/BOTS.md`).
  */
 export const CAPABILITIES = [
 	"terminal", "files", "status", "checkouts", "term.rename", "pane.unread", "term.restart",
 	"agent", "models", "browser", "rtc", "diagnostics", "upgrade", "conversation",
 	"agent.telemetry", "agent.service_tier",
-	"agent.fast_spawn", "agent.prewarm", "agent.atomic_config",
+	"agent.fast_spawn", "agent.prewarm", "agent.atomic_config", "bot",
 ] as const;
 export type Capability = typeof CAPABILITIES[number];
 
@@ -129,7 +135,18 @@ export const SETUP_ROLE = "setup";
 /** Environment of a `worktree.create` setup terminal. */
 export const SETUP_ENV = { worktree: "PIKA_WORKTREE_PATH", checkout: "PIKA_CHECKOUT_PATH", branch: "PIKA_WORKTREE_BRANCH" } as const;
 export const SERVICE_TIERS = ["standard", "fast", "flex"] as const;
-export const AGENT_KINDS = ["agent", "conversation"] as const;
+export const AGENT_KINDS = ["agent", "conversation", "bot"] as const;
+export const BOT_PERMISSION_MODES = ["read-only", "propose-only", "full-access"] as const;
+export const BOT_TRIGGER_KINDS = [
+	"chat", "cron", "interval", "once", "webhook", "chatroom", "look_around", "memory_upkeep",
+] as const;
+export const BOT_RUN_TRIGGER_KINDS = ["cron", "interval", "once", "look_around", "memory_upkeep"] as const;
+export const BOT_RUN_STATUSES = ["queued", "running", "succeeded", "failed", "stopped"] as const;
+export const BOT_NEED_KINDS = ["approval", "proposal", "suggestion", "question"] as const;
+export const BOT_NEED_STATUSES = ["open", "resolved", "dismissed"] as const;
+export const BOT_NEED_RESOLUTION_STATUSES = ["resolved", "dismissed"] as const;
+export const BOT_WEBHOOK_PROVIDERS = ["generic", "github"] as const;
+export const BOT_WEBHOOK_DELIVERY_STATUSES = ["buffered", "dispatched", "acked", "expired", "rejected"] as const;
 export const STOP_TASK_KINDS = ["subagent", "herder_launch", "herder_run", "council", "worker"] as const;
 export const ORCHESTRATION_CARD_STATUSES = ["todo", "doing", "blocked", "done", "failed", "dropped"] as const;
 export const ORCHESTRATION_WORKER_KINDS = ["agent", "swarm", "herder", "council"] as const;
@@ -312,15 +329,21 @@ const AGENT_IDENT = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const AGENT_MODEL_ID = /^[A-Za-z0-9~@][A-Za-z0-9._:/@~+-]{0,255}$/;
 const SLASH_COMMAND_NAME = /^[A-Za-z0-9_][A-Za-z0-9._:/-]{0,127}$/;
 const BROWSER_TAG = /^[a-z][a-z0-9:._-]{0,63}$/;
+const BOT_SLUG = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const ISO_TIMESTAMP = /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 
 const str = (maxBytes: number) => s.str(v => typeof v === "string" && (v.length <= maxBytes / 3 || utf8Length(v) <= maxBytes));
 const anyStr = s.str();
 /** Nonblank single-line text of at most `max` UTF-16 units. */
 const label = (max: number) => s.str(v => typeof v === "string" && v.trim().length > 0 && v.length <= max && !CONTROL.test(v));
+/** Single-line text (may be empty) of at most `max` UTF-16 units with no control characters. */
+const singleLineStr = (max: number) => s.str(v => typeof v === "string" && v.length <= max && !CONTROL.test(v));
 const regexStr = (re: RegExp) => s.str(v => typeof v === "string" && re.test(v));
 const id = regexStr(ID);
 const requestId = regexStr(REQUEST_ID);
 const safeId = s.str(v => typeof v === "string" && SAFE_ID.test(v) && !v.includes(".."));
+const botSlug = regexStr(BOT_SLUG);
+const isoTime = s.str(v => typeof v === "string" && ISO_TIMESTAMP.test(v) && !Number.isNaN(Date.parse(v)));
 const int = (min: number, max = Number.MAX_SAFE_INTEGER) => s.num(v => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max);
 const finiteNum = s.num(v => typeof v === "number" && Number.isFinite(v));
 const nonNegNum = s.num(v => typeof v === "number" && Number.isFinite(v) && v >= 0);
@@ -384,6 +407,12 @@ const nonEmptyBounded = (maxBytes: number) => s.str(v => typeof v === "string" &
 const nonBlankString = (maxBytes: number) => s.str(v => typeof v === "string" && v.trim().length > 0 && str(maxBytes).check(v));
 const projectKey = s.str(v => label(2_048).check(v) && !/\s/.test(v as string));
 const httpUrl = s.str(v => typeof v === "string" && /^https?:\/\/[^/\s]+/.test(v) && str(2_048).check(v) && !CONTROL.test(v));
+const webhookIngestUrl = s.str(v =>
+	typeof v === "string" && str(2_048).check(v) && !CONTROL.test(v)
+	&& (httpUrl.check(v) || (v.startsWith("/") && !/\s/.test(v))),
+);
+const webhookHeaders = s.record(v => isRecord(v) && Object.keys(v).length <= 64
+	&& Object.keys(v).every(k => /^[A-Za-z0-9_-]{1,128}$/.test(k) && str(4 * KiB).check(data(v, k))));
 const safeBranch = s.str(v => label(255).check(v) && !(v as string).startsWith("-"));
 const slashCommandName = regexStr(SLASH_COMMAND_NAME);
 const browserTagName = regexStr(BROWSER_TAG);
@@ -620,6 +649,258 @@ export type ConversationTools = Infer<typeof conversationToolsSchema>;
 export const isConversationTools = s.guard(conversationToolsSchema);
 export const DEFAULT_CONVERSATION_TOOLS: Readonly<ConversationTools> = { browser: false, mcp: false, memory: true, web: false };
 
+// Bot domain schemas (`docs/specs/BOTS.md`)
+const botPermissionModeSchema = s.lit(...BOT_PERMISSION_MODES);
+export type BotPermissionMode = Infer<typeof botPermissionModeSchema>;
+export const isBotPermissionMode = s.guard(botPermissionModeSchema);
+
+const botTriggerKindSchema = s.lit(...BOT_TRIGGER_KINDS);
+export type BotTriggerKind = Infer<typeof botTriggerKindSchema>;
+export const isBotTriggerKind = s.guard(botTriggerKindSchema);
+
+const botRunTriggerKindSchema = s.lit(...BOT_RUN_TRIGGER_KINDS);
+export type BotRunTriggerKind = Infer<typeof botRunTriggerKindSchema>;
+export const isBotRunTriggerKind = s.guard(botRunTriggerKindSchema);
+
+const botRunStatusSchema = s.lit(...BOT_RUN_STATUSES);
+export type BotRunStatus = Infer<typeof botRunStatusSchema>;
+export const isBotRunStatus = s.guard(botRunStatusSchema);
+
+const botNeedKindSchema = s.lit(...BOT_NEED_KINDS);
+export type BotNeedKind = Infer<typeof botNeedKindSchema>;
+export const isBotNeedKind = s.guard(botNeedKindSchema);
+
+const botNeedStatusSchema = s.lit(...BOT_NEED_STATUSES);
+export type BotNeedStatus = Infer<typeof botNeedStatusSchema>;
+export const isBotNeedStatus = s.guard(botNeedStatusSchema);
+
+const botNeedResolutionStatusSchema = s.lit(...BOT_NEED_RESOLUTION_STATUSES);
+export type BotNeedResolutionStatus = Infer<typeof botNeedResolutionStatusSchema>;
+
+const botWebhookProviderSchema = s.lit(...BOT_WEBHOOK_PROVIDERS);
+export type BotWebhookProvider = Infer<typeof botWebhookProviderSchema>;
+export const isBotWebhookProvider = s.guard(botWebhookProviderSchema);
+
+const botWebhookDeliveryStatusSchema = s.lit(...BOT_WEBHOOK_DELIVERY_STATUSES);
+export type BotWebhookDeliveryStatus = Infer<typeof botWebhookDeliveryStatusSchema>;
+export const isBotWebhookDeliveryStatus = s.guard(botWebhookDeliveryStatusSchema);
+
+const botToolsSchema = s.obj({
+	browser: s.opt(s.bool),
+	desktop: s.opt(s.bool),
+	mcp: s.opt(s.bool),
+	memory: s.opt(s.bool),
+	web: s.opt(s.bool),
+});
+export type BotToolsConfig = Infer<typeof botToolsSchema>;
+export const isBotToolsConfig = s.guard(botToolsSchema);
+
+const botEventFilterSchema = s.obj({
+	events: s.opt(s.arr(label(128), 64)),
+	actions: s.opt(s.arr(label(128), 64)),
+	repos: s.opt(s.arr(label(256), 64)),
+	rooms: s.opt(s.arr(label(128), 64)),
+});
+export type BotEventFilter = Infer<typeof botEventFilterSchema>;
+export const isBotEventFilter = s.guard(botEventFilterSchema);
+
+const botLookAroundConfigSchema = s.obj({
+	enabled: s.opt(s.bool),
+	intervalMinutes: s.opt(int(1, 43_200)),
+	scheduleSpec: s.opt(singleLineStr(256)),
+	timezone: s.opt(label(128)),
+	prompt: s.opt(str(16 * KiB)),
+	targets: s.opt(s.arr(nonBlankString(512), 64)),
+	maxProposalsPerDay: s.opt(int(0, 100)),
+	permissionMode: s.opt(s.nullable(botPermissionModeSchema)),
+	lastRunAt: s.opt(s.nullable(isoTime)),
+});
+export type BotLookAroundConfig = Infer<typeof botLookAroundConfigSchema>;
+export const isBotLookAroundConfig = s.guard(botLookAroundConfigSchema);
+export const DEFAULT_BOT_LOOK_AROUND_CONFIG: Readonly<{ enabled: boolean; intervalMinutes: number }> = {
+	enabled: false,
+	intervalMinutes: 240,
+};
+
+const botMemoryUpkeepConfigSchema = s.obj({
+	enabled: s.opt(s.bool),
+	scheduleSpec: s.opt(singleLineStr(256)),
+	timezone: s.opt(label(128)),
+	hourUtc: s.opt(int(0, 23)),
+	maxMemoryBytes: s.opt(int(1_024, LIMITS.maxBotMemoryBytes)),
+	prompt: s.opt(str(16 * KiB)),
+	lastRunAt: s.opt(s.nullable(isoTime)),
+});
+export type BotMemoryUpkeepConfig = Infer<typeof botMemoryUpkeepConfigSchema>;
+export const isBotMemoryUpkeepConfig = s.guard(botMemoryUpkeepConfigSchema);
+export const DEFAULT_BOT_MEMORY_UPKEEP_CONFIG: Readonly<{ enabled: boolean; scheduleSpec: string; timezone: string }> = {
+	enabled: true,
+	scheduleSpec: "0 3 * * *",
+	timezone: "UTC",
+};
+
+const botAutomationSchema = s.obj({
+	id: safeId,
+	botId: safeId,
+	name: label(120),
+	prompt: str(64 * KiB),
+	triggerKind: botTriggerKindSchema,
+	scheduleSpec: s.opt(singleLineStr(256)),
+	timezone: s.opt(label(128)),
+	eventFilter: s.opt(botEventFilterSchema),
+	permissionMode: s.opt(s.nullable(botPermissionModeSchema)),
+	cwd: s.opt(s.nullable(absPath)),
+	enabled: s.bool,
+	missedRunGraceMin: s.opt(int(0, 43_200)),
+	maxTurns: s.opt(int(1, 500)),
+	lastRunAt: s.opt(s.nullable(isoTime)),
+	lastStatus: s.opt(s.nullable(botRunStatusSchema)),
+	createdAt: isoTime,
+	updatedAt: isoTime,
+});
+export type BotAutomation = Infer<typeof botAutomationSchema>;
+export const isBotAutomation = s.guard(botAutomationSchema);
+
+const botRecordSchema = s.obj(
+	{
+		id: safeId,
+		slug: botSlug,
+		name: label(120),
+		description: s.opt(str(4 * KiB)),
+		avatar: s.opt(singleLineStr(512)),
+		hostNodeId: s.opt(s.nullable(safeId)),
+		hostGeneration: int(1),
+		previousHostNodeId: s.opt(s.nullable(safeId)),
+		hostMovedAt: s.opt(s.nullable(isoTime)),
+		soulMd: s.opt(str(LIMITS.maxBotMemoryBytes)),
+		memoryMd: s.opt(str(LIMITS.maxBotMemoryBytes)),
+		hasUndo: s.opt(s.bool),
+		permissionMode: botPermissionModeSchema,
+		defaultModel: s.opt(s.nullable(agentModelId)),
+		defaultThinking: s.opt(s.nullable(agentThinkingLevel)),
+		defaultCwd: s.opt(s.nullable(absPath)),
+		tools: s.opt(botToolsSchema),
+		chatrooms: s.opt(s.arr(label(128), 64)),
+		lookAround: s.opt(botLookAroundConfigSchema),
+		memoryUpkeep: s.opt(botMemoryUpkeepConfigSchema),
+		enabled: s.bool,
+		revision: int(1),
+		createdAt: isoTime,
+		updatedAt: isoTime,
+		openNeedsCount: s.opt(int(0)),
+		automationsCount: s.opt(int(0)),
+		webhooksCount: s.opt(int(0)),
+		automations: s.opt(s.arr(botAutomationSchema, LIMITS.maxBotAutomations)),
+	},
+	{ refine: bot => utf8Length(JSON.stringify(bot)) <= LIMITS.maxAgentEventBytes },
+);
+export type BotRecord = Infer<typeof botRecordSchema>;
+export const isBotRecord = s.guard(botRecordSchema);
+
+const botRunRecordSchema = s.obj({
+	id: safeId,
+	botId: safeId,
+	automationId: s.opt(s.nullable(safeId)),
+	hostNodeId: s.opt(s.nullable(safeId)),
+	triggerKind: botTriggerKindSchema,
+	triggerRef: s.opt(s.nullable(label(256))),
+	permissionMode: botPermissionModeSchema,
+	status: botRunStatusSchema,
+	sessionId: s.opt(s.nullable(safeId)),
+	workerBranch: s.opt(s.nullable(safeBranch)),
+	summary: s.opt(s.nullable(str(16 * KiB))),
+	error: s.opt(s.nullable(str(16 * KiB))),
+	startedAt: isoTime,
+	finishedAt: s.opt(s.nullable(isoTime)),
+});
+export type BotRunRecord = Infer<typeof botRunRecordSchema>;
+export const isBotRunRecord = s.guard(botRunRecordSchema);
+
+const botNeedMetadataSchema = makeSchema<Record<string, unknown>>(v => {
+	if (!isRecord(v)) return false;
+	try { return utf8Length(JSON.stringify(v)) <= 32 * KiB; }
+	catch { return false; }
+});
+const botNeedRecordSchema = s.obj({
+	id: safeId,
+	botId: safeId,
+	runId: s.opt(s.nullable(safeId)),
+	hostNodeId: s.opt(s.nullable(safeId)),
+	kind: botNeedKindSchema,
+	title: label(256),
+	body: s.opt(str(64 * KiB)),
+	metadata: s.opt(botNeedMetadataSchema),
+	status: botNeedStatusSchema,
+	resolution: s.opt(s.nullable(str(16 * KiB))),
+	createdAt: isoTime,
+	resolvedAt: s.opt(s.nullable(isoTime)),
+});
+export type BotNeedRecord = Infer<typeof botNeedRecordSchema>;
+export const isBotNeedRecord = s.guard(botNeedRecordSchema);
+
+const FORBIDDEN_BOT_WEBHOOK_KEYS = ["secretEnc", "secret_enc"] as const;
+const botWebhookRecordSchema = s.obj(
+	{
+		id: safeId,
+		botId: safeId,
+		automationId: s.opt(s.nullable(safeId)),
+		name: label(120),
+		provider: botWebhookProviderSchema,
+		secretPreview: s.opt(singleLineStr(128)),
+		ingestUrl: s.opt(webhookIngestUrl),
+		eventFilter: s.opt(botEventFilterSchema),
+		enabled: s.bool,
+		createdAt: isoTime,
+		updatedAt: isoTime,
+		lastDeliveryAt: s.opt(s.nullable(isoTime)),
+	},
+	{ rawCheck: v => FORBIDDEN_BOT_WEBHOOK_KEYS.every(k => !Object.hasOwn(v as object, k)) },
+);
+export type BotWebhookRecord = Infer<typeof botWebhookRecordSchema>;
+export const isBotWebhookRecord = s.guard(botWebhookRecordSchema);
+
+const botWebhookPayloadSchema = makeSchema<Record<string, unknown> | string>(v => {
+	if (typeof v === "string") return str(LIMITS.maxBotWebhookBytes).check(v);
+	if (!isRecord(v)) return false;
+	try { return utf8Length(JSON.stringify(v)) <= LIMITS.maxBotWebhookBytes; }
+	catch { return false; }
+});
+const botWebhookDeliveryRecordSchema = s.obj({
+	id: safeId,
+	webhookId: safeId,
+	botId: safeId,
+	automationId: s.opt(s.nullable(safeId)),
+	targetNodeId: s.opt(s.nullable(safeId)),
+	provider: botWebhookProviderSchema,
+	eventName: s.opt(singleLineStr(256)),
+	deliveryId: s.opt(singleLineStr(256)),
+	headers: s.opt(webhookHeaders),
+	payload: s.opt(botWebhookPayloadSchema),
+	status: botWebhookDeliveryStatusSchema,
+	error: s.opt(s.nullable(str(16 * KiB))),
+	receivedAt: isoTime,
+	expiresAt: isoTime,
+	dispatchedAt: s.opt(s.nullable(isoTime)),
+	ackedAt: s.opt(s.nullable(isoTime)),
+});
+export type BotWebhookDeliveryRecord = Infer<typeof botWebhookDeliveryRecordSchema>;
+export const isBotWebhookDeliveryRecord = s.guard(botWebhookDeliveryRecordSchema);
+
+const botMemorySnapshotSchema = s.obj({
+	soulMd: str(LIMITS.maxBotMemoryBytes),
+	memoryMd: str(LIMITS.maxBotMemoryBytes),
+	hasUndo: s.bool,
+});
+export type BotMemorySnapshot = Infer<typeof botMemorySnapshotSchema>;
+export const isBotMemorySnapshot = s.guard(botMemorySnapshotSchema);
+
+const botMemoryUndoResultSchema = s.obj({
+	memoryMd: str(LIMITS.maxBotMemoryBytes),
+	hasUndo: s.bool,
+});
+export type BotMemoryUndoResult = Infer<typeof botMemoryUndoResultSchema>;
+export const isBotMemoryUndoResult = s.guard(botMemoryUndoResultSchema);
+
 const stopTaskScope = s.lit(...STOP_TASK_KINDS);
 const stopTaskTargetSchema = s.disc("kind", {
 	subagent: s.exact({ subagentId: safeId }),
@@ -844,14 +1125,19 @@ const agentInfoSchema = s.obj(
 		sessionModes: s.opt(s.arr(label(64), 64)), kind: s.opt(agentKindSchema), workspaceId: s.opt(safeId),
 		projectKey: s.opt(projectKey), projectName: s.opt(label(1_024)), projectRoot: s.opt(absPath),
 		conversationTools: s.opt(conversationToolsSchema), activeDescendants: s.opt(int(0)),
+		botId: s.opt(safeId), botPermissionMode: s.opt(botPermissionModeSchema),
 	},
 	{
 		refine: info => {
 			if (utf8Length(JSON.stringify(info)) > LIMITS.maxAgentEventBytes) return false;
 			if (info.kind === "conversation") {
-				return info.workspaceId === undefined && info.projectKey === undefined && info.projectName === undefined && info.projectRoot === undefined;
+				return info.workspaceId === undefined && info.projectKey === undefined && info.projectName === undefined
+					&& info.projectRoot === undefined && info.botId === undefined && info.botPermissionMode === undefined;
 			}
-			return info.conversationTools === undefined;
+			if (info.kind === "bot") {
+				return info.conversationTools === undefined;
+			}
+			return info.conversationTools === undefined && info.botId === undefined && info.botPermissionMode === undefined;
 		},
 	},
 );
@@ -1077,6 +1363,7 @@ const spawnBase = {
 const providerRequiresModel = (m: { provider?: string; model?: string }) => m.provider === undefined || m.model !== undefined;
 const byTermId = s.obj({ terminalId: id });
 const byAgentId = s.obj({ agentId: id });
+const byBotId = s.obj({ botId: safeId });
 const bySessionId = s.obj({ sessionId: safeId });
 const byPath = s.obj({ path: absPath });
 const byCheckoutId = s.obj({ checkoutId: checkoutIdSchema });
@@ -1094,7 +1381,15 @@ const requestSchemas = {
 	"clients.allow": s.obj({ fingerprint: hex64, role: s.opt(clientRole), label: s.opt(label(64)) }),
 	"clients.remove": s.obj({ fingerprint: hex64 }),
 	"agent.list": s.obj({ includeArchived: s.opt(s.bool) }),
-	"agent.spawn": s.obj({ cwd: absPath, ...spawnBase, selfdrive: s.opt(s.bool) }, { refine: providerRequiresModel }),
+	"agent.spawn": s.obj(
+		{
+			cwd: absPath,
+			...spawnBase,
+			/** @deprecated Retired in favor of Bots (`docs/specs/BOTS.md`); retained for N/N-1 wire tolerance and ignored by newer daemons. */
+			selfdrive: s.opt(s.bool),
+		},
+		{ refine: providerRequiresModel },
+	),
 	"agent.prewarm": byAgentId,
 	"agent.attach": s.obj({ agentId: id, afterEntryId: s.opt(safeId), limit: s.opt(int(1, LIMITS.maxAgentPageLimit)) }),
 	"agent.entries": s.obj({ agentId: id, beforeEntryId: safeId, limit: int(1, LIMITS.maxAgentPageLimit) }),
@@ -1111,6 +1406,42 @@ const requestSchemas = {
 	"agent.models": s.empty,
 	"conversation.spawn": s.obj({ ...spawnBase, conversationTools: s.opt(conversationToolsSchema) }, { refine: providerRequiresModel }),
 	"conversation.updateTools": s.obj({ agentId: id, conversationTools: conversationToolsSchema }),
+	"bot.list": s.empty,
+	"bot.sync": s.obj({ botId: s.opt(safeId) }),
+	"bot.chat.spawn": s.obj(
+		{
+			botId: safeId,
+			message: s.opt(nonEmptyBounded(LIMITS.maxAgentCommandBytes)),
+			images: s.opt(s.arr(agentImageSchema, LIMITS.maxAgentImages)),
+			provider: s.opt(agentIdent),
+			model: s.opt(agentModelId),
+			thinking: s.opt(agentThinkingLevel),
+			serviceTier: s.opt(serviceTierSchema),
+			clientNonce: s.opt(safeId),
+		},
+		{ refine: providerRequiresModel },
+	),
+	"bot.run.trigger": s.obj({
+		botId: safeId,
+		automationId: s.opt(safeId),
+		triggerKind: s.opt(botRunTriggerKindSchema),
+		prompt: s.opt(nonBlankString(LIMITS.maxAgentCommandBytes)),
+	}),
+	"bot.run.stop": s.obj({ botId: safeId, runId: safeId }),
+	"bot.runs.list": s.obj({ botId: safeId, limit: s.opt(int(1, LIMITS.maxBotPageLimit)) }),
+	"bot.needs.list": s.obj({ botId: s.opt(safeId), status: s.opt(botNeedStatusSchema) }),
+	"bot.needs.resolve": s.obj({
+		botId: safeId,
+		needId: safeId,
+		status: botNeedResolutionStatusSchema,
+		resolution: s.opt(str(16 * KiB)),
+	}),
+	"bot.memory.read": byBotId,
+	"bot.memory.write": s.obj(
+		{ botId: safeId, soulMd: s.opt(str(LIMITS.maxBotMemoryBytes)), memoryMd: s.opt(str(LIMITS.maxBotMemoryBytes)) },
+		{ refine: m => m.soulMd !== undefined || m.memoryMd !== undefined },
+	),
+	"bot.memory.undo": byBotId,
 	"models.status": s.empty,
 	"models.login_start": s.obj({ providerId: agentIdent, authType: modelAuthType }),
 	"models.login_respond": s.obj(
@@ -1183,7 +1514,7 @@ const clientSpecs: Record<string, { readonly parseFields: ParseFields }> = { ...
 for (const [key, schema] of Object.entries(requestSchemas)) clientSpecs[key] = withId(schema);
 export const parseClientMessage = parser<ClientMessage>(clientSpecs);
 
-type AgentSpawnResult = {
+export type AgentSpawnResult = {
 	agent: AgentInfo;
 	clientNonce?: string;
 	attached?: boolean;
@@ -1222,6 +1553,17 @@ export interface Results {
 	"agent.models": Infer<typeof agentModelsResultSchema>;
 	"conversation.spawn": AgentSpawnResult;
 	"conversation.updateTools": { agent: AgentInfo };
+	"bot.list": { bots: BotRecord[] };
+	"bot.sync": { synced: number };
+	"bot.chat.spawn": AgentSpawnResult;
+	"bot.run.trigger": { run: BotRunRecord };
+	"bot.run.stop": { ok: true };
+	"bot.runs.list": { runs: BotRunRecord[] };
+	"bot.needs.list": { needs: BotNeedRecord[] };
+	"bot.needs.resolve": { need: BotNeedRecord };
+	"bot.memory.read": BotMemorySnapshot;
+	"bot.memory.write": BotMemorySnapshot;
+	"bot.memory.undo": BotMemoryUndoResult;
 	"models.status": { providers: ModelProviderStatus[] };
 	"models.login_start": { loginId: string; providerId: string; authType: ModelAuthType };
 	"models.login_respond": Empty;
@@ -1324,6 +1666,9 @@ const nodeEventSchemas = {
 		desktopMode: s.opt(controlMode), leaseActive: s.opt(s.bool), reason: s.opt(str(512)),
 		p2pBytes: s.opt(int(0)), turnBytes: s.opt(int(0)),
 	}),
+	"bot.updated": s.obj({ bot: botRecordSchema }),
+	"bot.run.updated": s.obj({ run: botRunRecordSchema }),
+	"bot.need.updated": s.obj({ need: botNeedRecordSchema }),
 };
 
 export type Welcome = Tagged<"type", "welcome", typeof nodeEventSchemas.welcome>;
