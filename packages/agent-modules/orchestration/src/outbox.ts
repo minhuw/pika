@@ -18,13 +18,15 @@ export interface OutboxItem<TDetails extends { id: string; executionId?: string;
 }
 
 export class CompletionOutbox<TDetails extends { id: string; executionId?: string; others?: unknown[] } = WorkerNotificationDetails> {
+	private readonly send: (message: OutboxMessage<TDetails>) => void;
+	private readonly parentRunning: () => boolean;
 	private items: OutboxItem<TDetails>[] = [];
 	private timer: ReturnType<typeof setTimeout> | undefined;
 
-	constructor(
-		private readonly send: (message: OutboxMessage<TDetails>) => void,
-		private readonly parentRunning: () => boolean,
-	) {}
+	constructor(send: (message: OutboxMessage<TDetails>) => void, parentRunning: () => boolean) {
+		this.send = send;
+		this.parentRunning = parentRunning;
+	}
 
 	add(item: OutboxItem<TDetails>): void {
 		item.ids.forEach((id, index) => {

@@ -328,7 +328,7 @@ interface ActiveCouncilRun {
 	cancel: (reason: string) => void;
 }
 
-const registeredApis = new WeakSet<object>();
+const registeredTargets = new WeakSet<object>();
 
 function hasCouncilBranchState(branch: readonly SessionEntry[] | undefined): boolean {
 	return Boolean(
@@ -354,8 +354,11 @@ function toSnapshot(run: ActiveCouncilRun, status: string, running: boolean): Or
 }
 
 export function registerCouncil(pi: ExtensionAPI, kernel: OrchestrationKernel): void {
-	if (registeredApis.has(pi)) return;
-	registeredApis.add(pi);
+	// Deduplicate across extension facades belonging to the same Pi session (e.g. orchestration/index.ts
+	// + optional orchestration/council.ts both share one `pi.events` bus).
+	const dedupeKey: object = (pi.events as object | undefined) ?? pi;
+	if (registeredTargets.has(dedupeKey)) return;
+	registeredTargets.add(dedupeKey);
 
 	const activeRuns = new Map<string, ActiveCouncilRun>();
 	let currentSessionId: string | undefined;

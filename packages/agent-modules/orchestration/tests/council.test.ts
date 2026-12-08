@@ -148,4 +148,47 @@ describe("Council direct WorkerRuntime deliberation", () => {
 		await h.emitLifecycle("session_shutdown");
 		await runtime.disposeSession("council-stop-1");
 	});
+
+	it("deduplicates registration across distinct ExtensionAPI facades sharing one events bus so council_stop still cancels", async () => {
+		const runtime = new WorkerRuntime({
+			executor: async (ctx) =>
+				new Promise((resolve) => {
+					ctx.signal.addEventListener("abort", () => resolve({ text: "", aborted: true, usage: { input: 0, output: 0 } }));
+				}),
+		});
+		const kernel = new OrchestrationKernel(runtime);
+		const h1 = createMockPiHarness({ sessionId: "council-dedupe-1", modelRegistry: fakeModelRegistry() });
+		const h2 = createMockPiHarness({ sessionId: "council-dedupe-1", modelRegistry: fakeModelRegistry() });
+		// Simulate Pi's createExtensionAPI giving two extension files distinct ExtensionAPI objects sharing one events bus.
+		h2.pi.events = h1.pi.events;
+
+		registerCouncil(h1.pi, kernel);
+		registerCouncil(h2.pi, kernel);
+
+		expect(h1.tools.has("council")).toBe(true);
+		expect(h2.tools.has("council")).toBe(false);
+		expect(h2.commands.has("council")).toBe(false);
+
+		await h1.emitLifecycle("session_start", { reason: "startup" });
+		await h2.emitLifecycle("session_start", { reason: "startup" });
+
+		const receipt = await h1.tools.get("council").execute(
+			"c-dedupe",
+			{ topic: "Duplicate facade guard", rounds: 2, members: ["caspar", "melchior"] },
+			undefined,
+			undefined,
+			h1.ctx,
+		);
+		const councilId = receipt.details.councilId as string;
+		expect(kernel.countActive("council-dedupe-1")).toBe(2);
+
+		// Second facade's session_start must NOT have overwritten kernel's stopCouncil handler.
+		const res = await kernel.bridge.dispatchCommand("council-dedupe-1", { action: "council_stop", councilId });
+		expect(res.ok).toBe(true);
+		expect(kernel.countActive("council-dedupe-1")).toBe(0);
+		expect(kernel.getSnapshot("council-dedupe-1")?.councils[0]?.running).toBe(false);
+
+		await h1.emitLifecycle("session_shutdown");
+		await runtime.disposeSession("council-dedupe-1");
+	});
 });

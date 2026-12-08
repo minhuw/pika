@@ -111,4 +111,162 @@ describe("OrchestrationHostBridge & activeDescendants", () => {
 		await h.emitLifecycle("session_shutdown");
 		await runtime.disposeSession("bridge-s1");
 	});
+
+	it("clamps and sanitizes getSnapshot() to @pika/protocol wire bounds while keeping full WorkerExecutionResult.output", async () => {
+		const oversizedOutput = "A".repeat(90 * 1024);
+		const oversizedError = "E".repeat(24 * 1024);
+		const oversizedDesc = "D".repeat(8 * 1024);
+		const oversizedDiff = "X".repeat(24 * 1024);
+		const runtime = new WorkerRuntime({
+			executor: async (ctx) => {
+				if (ctx.request.prompt === "fail") {
+					throw new Error(oversizedError);
+				}
+				return { text: oversizedOutput, usage: { input: 1, output: 1 } };
+			},
+			acquireWorktree: () => ({
+				workerId: "w",
+				repoRoot: "/tmp/repo",
+				commonDir: "/tmp/repo/.git",
+				path: "/tmp/repo/.git/herder/worktrees/workers/w",
+				branch: "pika/worker/w\nwith-newline",
+				baseHead: "abc123\tdef",
+				vcs: {} as any,
+			}),
+			finalizeWorktree: (lease) => ({
+				path: lease.path,
+				branch: lease.branch,
+				baseHead: lease.baseHead,
+				status: "conflict",
+				conflictFiles: Array.from({ length: 600 }, (_, i) => `src/file-${i}.ts`),
+				diffStat: oversizedDiff,
+			}),
+		});
+
+		const kernel = new OrchestrationKernel(runtime);
+		kernel.ensureSession("bounds-s1");
+
+		// Spawn 1 huge-output worker with worktree + 1 failed huge-error worker + 270 extra workers (> 256 cap).
+		const bigHandle = runtime.spawn({
+			ownerSessionId: "bounds-s1",
+			kind: "agent",
+			role: "worker",
+			description: oversizedDesc,
+			prompt: "big",
+			cwd: "/tmp/repo",
+			isolation: "worktree",
+			background: true,
+		});
+		const bigResult = await bigHandle.promise;
+		// Full untruncated output MUST remain intact for tool results!
+		expect(bigResult.output.length).toBe(90 * 1024);
+
+		const errHandle = runtime.spawn({
+			ownerSessionId: "bounds-s1",
+			kind: "agent",
+			role: "worker",
+			prompt: "fail",
+			cwd: "/tmp/repo",
+			background: true,
+		});
+		await errHandle.promise;
+
+		for (let i = 0; i < 270; i++) {
+			const h = runtime.spawn({
+				ownerSessionId: "bounds-s1",
+				kind: "agent",
+				role: "worker",
+				prompt: `p-${i}`,
+				cwd: "/tmp/repo",
+				background: true,
+			});
+			await h.promise;
+		}
+
+		// Populate > 64 herderRuns and > 64 councils with multiline & control-char titles/labels.
+		for (let i = 0; i < 70; i++) {
+			kernel.upsertHerderRun("bounds-s1", {
+				runId: `run-${i}`,
+				title: `Run ${i}\nmultiline\x07title ${"T".repeat(300)}`,
+				status: "running\nok",
+				running: i === 69,
+				launchActive: i === 69,
+				goal: "G".repeat(32 * 1024),
+				planSummary: "P".repeat(32 * 1024),
+				completedSteps: 5,
+				totalSteps: 3, // deliberately invalid > totalSteps to verify clamping
+				steps: [
+					{
+						stepId: `step-${i}`,
+						label: `Step\n${i}\t${"L".repeat(300)}`,
+						status: "ok",
+						running: false,
+						summary: "S".repeat(16 * 1024),
+					},
+				],
+			});
+			kernel.upsertCouncil("bounds-s1", {
+				councilId: `council-${i}`,
+				title: `Council\n${i}\r\n${"C".repeat(300)}`,
+				status: "running",
+				running: i === 69,
+				phase: "Round 1\nPhase",
+				advisors: [
+					{
+						advisorId: "caspar",
+						label: `Caspar\n${"M".repeat(300)}`,
+						status: "done",
+						running: false,
+						summary: "R".repeat(16 * 1024),
+					},
+				],
+			});
+		}
+
+		const snapshot = kernel.getSnapshot("bounds-s1")!;
+		expect(snapshot).toBeDefined();
+
+		const CONTROL = /[\x00-\x1f\x7f-\x9f]/;
+		expect(snapshot.workers.length).toBeLessThanOrEqual(256);
+		expect(snapshot.herderRuns.length).toBeLessThanOrEqual(64);
+		expect(snapshot.councils.length).toBeLessThanOrEqual(64);
+		expect(Buffer.byteLength(JSON.stringify(snapshot), "utf8")).toBeLessThanOrEqual(768 * 1024);
+
+		for (const w of snapshot.workers) {
+			if (w.output !== undefined) expect(Buffer.byteLength(w.output, "utf8")).toBeLessThanOrEqual(64 * 1024);
+			if (w.error !== undefined) expect(Buffer.byteLength(w.error, "utf8")).toBeLessThanOrEqual(16 * 1024);
+			if (w.description !== undefined) expect(Buffer.byteLength(w.description, "utf8")).toBeLessThanOrEqual(4 * 1024);
+			if (w.worktree) {
+				expect(CONTROL.test(w.worktree.branch)).toBe(false);
+				expect(w.worktree.branch.length).toBeLessThanOrEqual(255);
+				expect(w.worktree.conflictFiles?.length ?? 0).toBeLessThanOrEqual(512);
+				if (w.worktree.diffStat !== undefined) {
+					expect(Buffer.byteLength(w.worktree.diffStat, "utf8")).toBeLessThanOrEqual(16 * 1024);
+				}
+			}
+		}
+
+		for (const run of snapshot.herderRuns) {
+			expect(CONTROL.test(run.title)).toBe(false);
+			expect(run.title.length).toBeLessThanOrEqual(256);
+			expect(CONTROL.test(run.status)).toBe(false);
+			expect(run.completedSteps!).toBeLessThanOrEqual(run.totalSteps!);
+			for (const step of run.steps) {
+				expect(CONTROL.test(step.label)).toBe(false);
+				expect(step.label.length).toBeLessThanOrEqual(256);
+			}
+		}
+
+		for (const council of snapshot.councils) {
+			expect(CONTROL.test(council.title)).toBe(false);
+			expect(council.title.length).toBeLessThanOrEqual(256);
+			if (council.phase !== undefined) expect(CONTROL.test(council.phase)).toBe(false);
+			for (const adv of council.advisors) {
+				expect(CONTROL.test(adv.label)).toBe(false);
+				expect(adv.label.length).toBeLessThanOrEqual(256);
+			}
+		}
+
+		await runtime.disposeSession("bounds-s1");
+	});
 });
