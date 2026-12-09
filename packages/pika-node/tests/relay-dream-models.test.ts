@@ -179,13 +179,17 @@ describe("RelayV2Client batching, wakeup, and restart-safe dedupe", () => {
 		expect(existsSync(home.db)).toBe(true);
 		const db = openNodeDb(home.db);
 		try {
+			const expectedKey = JSON.stringify(["sess-active", "m-1"]);
 			const row = db
 				.prepare("SELECT message_id FROM relay_dedupe WHERE message_id = ?")
-				.get("sess-active\0m-1") as { message_id: string } | undefined;
-			expect(row?.message_id).toBe("sess-active\0m-1");
+				.get(expectedKey) as { message_id: string } | undefined;
+			expect(row?.message_id).toBe(expectedKey);
+			expect(row?.message_id.includes("\0")).toBe(false);
 		} finally {
 			db.close();
 		}
+		expect(restarted.client.dedupe.has("sess-active", "m-1")).toBe(true);
+		expect(restarted.client.dedupe.has("sess-active", "m-other")).toBe(false);
 		await restarted.client.handleIncomingFrame({ type: "message", toSessionId: "sess-active", messageId: "m-1", text: "hi 1:1" });
 		expect(delivered.length).toBe(2);
 		expect(restarted.sent).toEqual([{ type: "ack", sessionId: "sess-active", messageId: "m-1" }]);

@@ -515,7 +515,7 @@ export class RelayDedupeLog {
 	}
 
 	static key(sessionId: string, messageId: string): string {
-		return `${sessionId}\0${messageId}`;
+		return JSON.stringify([sessionId, messageId]);
 	}
 
 	#open(create: boolean): DatabaseSync | undefined {
