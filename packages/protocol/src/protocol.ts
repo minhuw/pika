@@ -1408,6 +1408,7 @@ export type AgentSpawnProfile = Infer<typeof agentSpawnProfileSchema>;
 export const isAgentSpawnProfile = s.guard(agentSpawnProfileSchema);
 
 const spawnBase = {
+	agentId: s.opt(id),
 	name: s.opt(label(LIMITS.maxAgentName)), provider: s.opt(agentIdent), model: s.opt(agentModelId),
 	thinking: s.opt(agentThinkingLevel), serviceTier: s.opt(serviceTierSchema), clientNonce: s.opt(safeId),
 	autoAttach: s.opt(s.bool), initialPrompt: s.opt(agentInitialPromptSchema), deferHydration: s.opt(s.bool),
@@ -1576,7 +1577,7 @@ export interface Results {
 	"agent.entries": { generation: number; sessionId: string; entries: AgentAttachEntry[]; hasMoreBefore: boolean };
 	"agent.entry_read": { entryId: string; offset: number; byteLength: number; data: string; encoding?: Encoding; eof: boolean };
 	"agent.detach": Empty;
-	"agent.command": { response: AgentCommandResponse };
+	"agent.command": { response: AgentCommandResponse; agent?: AgentInfo };
 	"agent.respond": { agent: AgentInfo };
 	"agent.archive": { agent: AgentInfo };
 	"agent.resume": { agent: AgentInfo };

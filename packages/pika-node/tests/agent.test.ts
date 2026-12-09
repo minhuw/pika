@@ -40,10 +40,13 @@ import {
 	toWireSessionEntry,
 } from "../src/agent-host.ts";
 import { ensureDirs } from "../src/paths.ts";
+import { NODE_DB_SCHEMA_VERSION, openNodeDb } from "../src/node-db.ts";
 import { loadConfig } from "../src/store.ts";
 import {
 	createDaemonTestEnv,
+	readSessionRows,
 	REAL_AGENT_WORKER as REAL_WORKER,
+	seedSessionRows,
 	tempHome,
 	tempWorkspace,
 	until,
@@ -422,10 +425,16 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		const crashes = c.inbox.messages.filter((m) => m.type === "agent.event" && (m.event as Record<string, unknown>).type === "host_exit");
 		expect(crashes.length).toBe(0);
 
-		// Agents catalog persists on disk
-		const saved = JSON.parse(readFileSync(env.home.agents, "utf8")) as { version: number; agents: { agentId: string }[] };
-		expect(saved.version).toBe(1);
-		expect(saved.agents.some((a) => a.agentId === agent.agentId)).toBe(true);
+		// Agents catalog persists in node.sqlite
+		const db = openNodeDb(env.home.db);
+		try {
+			const uv = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+			expect(uv).toBe(NODE_DB_SCHEMA_VERSION);
+		} finally {
+			db.close();
+		}
+		const saved = readSessionRows(env.home);
+		expect(saved.some((a) => a.agent_id === agent.agentId)).toBe(true);
 	});
 
 	it("extracts contextUsage, tracks host.sessionModes, and collects normalized availableCommands", () => {
@@ -954,13 +963,12 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		const { agents } = await c.request<{ agents: AgentInfo[] }>("agent.list", {});
 		expect(agents.find((a) => a.agentId === agent.agentId)?.name).toBe(updated.name);
 
-		const persisted = JSON.parse(readFileSync(env.home.agents, "utf8")) as { agents: Array<{ agentId: string; name?: string; sessionFile?: string }> };
-		const savedRec = persisted.agents.find((a) => a.agentId === agent.agentId);
+		const savedRec = readSessionRows(env.home).find((a) => a.agent_id === agent.agentId);
 		expect(savedRec?.name).toBe(updated.name);
-		expect(savedRec?.sessionFile).toBeTruthy();
+		expect(savedRec?.session_file).toBeTruthy();
 
 		const countSessionInfo = () =>
-			readFileSync(savedRec!.sessionFile!, "utf8")
+			readFileSync(String(savedRec!.session_file!), "utf8")
 				.split("\n")
 				.filter((line) => {
 					if (!line.trim()) return false;
@@ -1044,18 +1052,36 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 					{ type: "custom", id: "o2", parentId: "o1", timestamp: "2026-12-08T00:00:02.000Z", customType: "swarm", data: { active: false } },
 				]);
 
-				const baseSwarmRec = { kind: "agent", cwd: workspace.dir, realCwd: workspace.dir, archived: false, pinned: false, generation: 1, createdAt: 1000, updatedAt: 3000, runState: "hibernated" };
-				writeFileSync(
-					home.agents,
-					JSON.stringify({
-						version: 1,
-						agents: [
-							{ ...baseSwarmRec, agentId: "a3333333333333333", sessionId: "sess_swarm_active", rootSessionId: "sess_swarm_active", sessionIds: ["sess_swarm_active"], name: "Swarm active session", leafId: "e3", sessionFile: activeFile },
-							{ ...baseSwarmRec, agentId: "a4444444444444444", sessionId: "sess_swarm_off", rootSessionId: "sess_swarm_off", sessionIds: ["sess_swarm_off"], name: "Swarm disabled session", leafId: "o2", sessionFile: disabledFile },
-						],
-					}),
-					"utf8",
-				);
+				seedSessionRows(home, [
+					{
+						agentId: "a3333333333333333",
+						sessionId: "sess_swarm_active",
+						rootSessionId: "sess_swarm_active",
+						sessionIds: ["sess_swarm_active"],
+						kind: "agent",
+						cwd: workspace.dir,
+						realCwd: workspace.dir,
+						name: "Swarm active session",
+						leafId: "e3",
+						sessionFile: activeFile,
+						createdAt: 1000,
+						updatedAt: 3000,
+					},
+					{
+						agentId: "a4444444444444444",
+						sessionId: "sess_swarm_off",
+						rootSessionId: "sess_swarm_off",
+						sessionIds: ["sess_swarm_off"],
+						kind: "agent",
+						cwd: workspace.dir,
+						realCwd: workspace.dir,
+						name: "Swarm disabled session",
+						leafId: "o2",
+						sessionFile: disabledFile,
+						createdAt: 1000,
+						updatedAt: 3000,
+					},
+				]);
 			},
 		});
 

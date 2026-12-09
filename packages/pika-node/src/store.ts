@@ -1,11 +1,12 @@
 /**
- * The node's files: `config.json`, `identity.json`, `clients.json` (allowlist with roles), and `pending.json`
- * (enrolments). Every file is mode 0600 and written atomically. A file that exists but does not parse is an error,
- * never empty.
+ * The node's configuration (`config.json`), identity (`identity.json`), path policy,
+ * and `$PIKA_NODE_HOME/node.sqlite`-backed client allowlist & pending enrolments.
+ * Every state file is mode 0600 and fails closed on corruption or unknown future schema versions.
  */
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { exportIdentity, generateIdentity, importIdentity, type Identity, type StoredIdentity } from "@pika/protocol/crypto";
 import {
 	isAbsolutePath,
@@ -23,8 +24,8 @@ import {
 	type PendingClient,
 } from "@pika/protocol/protocol";
 import { NodeError } from "./errors.ts";
+import { openNodeDb, runInTransaction, withExistingNodeDb, withNodeDb } from "./node-db.ts";
 import { writeAtomic, type Paths } from "./paths.ts";
-import { extractUnknownFields, loadVersionedJsonStrict, writeVersionedJson } from "./versioned-json.ts";
 
 export interface ServerConfig {
 	url: string;
@@ -91,6 +92,31 @@ function readJson(path: string): unknown {
 	}
 }
 
+/** Strict version=1 JSON reader for `config.json` (fails closed on future schema versions per `COMPATIBILITY.md` §1.4). */
+function readVersion1Object(path: string): Record<string, unknown> | undefined {
+	if (!existsSync(path)) return undefined;
+	const parsed = readJson(path);
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		throw new Error(`${path}: expected { "version": 1, ... }`);
+	}
+	const rec = parsed as Record<string, unknown>;
+	if (rec.version !== 1) {
+		if (rec.version !== undefined) {
+			throw new Error(`${path}: unsupported schema version ${String(rec.version)} (supported: 1)`);
+		}
+		throw new Error(`${path}: expected { "version": 1, ... }`);
+	}
+	return rec;
+}
+
+function pickUnknownFields(raw: Record<string, unknown>, known: ReadonlySet<string>): Record<string, unknown> {
+	const extras: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(raw)) {
+		if (!known.has(key) && value !== undefined) extras[key] = value;
+	}
+	return extras;
+}
+
 const KNOWN_CONFIG_KEYS = new Set([
 	"version",
 	"server",
@@ -112,11 +138,11 @@ const KNOWN_CONFIG_KEYS = new Set([
 ]);
 
 export function loadConfig(p: Paths): Config {
-	const raw = loadVersionedJsonStrict(p.config);
+	const raw = readVersion1Object(p.config);
 	if (!raw) return { version: 1 };
 	const config: Config = {
 		// Preserve unknown optional top-level fields added by newer builds within schema version 1 (`COMPATIBILITY.md` §1.4).
-		...extractUnknownFields(raw, KNOWN_CONFIG_KEYS),
+		...pickUnknownFields(raw, KNOWN_CONFIG_KEYS),
 		version: 1,
 	};
 	if (raw.server !== undefined) {
@@ -269,10 +295,21 @@ export function loadConfig(p: Paths): Config {
 }
 
 export function saveConfig(p: Paths, config: Config): void {
-	const res = writeVersionedJson(p.config, config as unknown as Record<string, unknown>, { checkDiskVersion: true });
-	if (!res.written && res.writeProtectedReason) {
-		throw new Error(`${p.config}: ${res.writeProtectedReason}`);
+	if (existsSync(p.config)) {
+		// Refuse to overwrite future schema versions on rollback (`COMPATIBILITY.md` §1.4).
+		try {
+			const parsed = readJson(p.config);
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				const ver = (parsed as Record<string, unknown>).version;
+				if (ver !== undefined && ver !== 1) {
+					throw new Error(`${p.config}: unsupported schema version ${String(ver)} (supported: 1)`);
+				}
+			}
+		} catch (error) {
+			if (error instanceof Error && error.message.includes("unsupported schema version")) throw error;
+		}
 	}
+	writeAtomic(p.config, `${JSON.stringify({ ...config, version: 1 }, null, 2)}\n`, 0o600);
 }
 
 /** The configured roots, defaulting to the home directory. */
@@ -349,177 +386,284 @@ export function assertAllowedNodePath(targetPath: string, options: PathPolicyOpt
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Allowlist and pending enrolments
+// Allowlist and pending enrolments (backed by `$PIKA_NODE_HOME/node.sqlite`)
 
-const KNOWN_PENDING_FILE_KEYS = new Set(["version", "pending"]);
+const KNOWN_CLIENT_KEYS = new Set(["fingerprint", "publicKey", "label", "addedAt", "role"]);
 
-export function readClientsFile(clientsPath: string): ClientsFile {
-	const raw = loadVersionedJsonStrict(clientsPath);
-	if (!raw) return { version: 1, clients: [] };
-	if (
-		!Array.isArray(raw.clients) ||
-		!raw.clients.every((row) => row && typeof row === "object" && !Array.isArray(row) && isClientRole((row as { role?: unknown }).role))
-	) {
-		throw new Error(`${clientsPath}: expected { "version": 1, "clients": [...] } with explicit client roles`);
+interface ClientRow {
+	fingerprint: string;
+	public_key: string;
+	label: string;
+	added_at: number;
+	role: string;
+	extras_json: string | null;
+}
+
+interface PendingRow {
+	fingerprint: string;
+	public_key: string;
+	label: string;
+	at: number;
+}
+
+const clientsListeners = new Map<string, Set<() => void>>();
+
+/** Subscribes to in-process client allowlist mutations for `dbPath` (0 ms immediate channel reconciliation). */
+export function onClientsChanged(dbPath: string, listener: () => void): () => void {
+	const key = resolve(dbPath);
+	let set = clientsListeners.get(key);
+	if (!set) {
+		set = new Set();
+		clientsListeners.set(key, set);
+	}
+	set.add(listener);
+	return () => {
+		set!.delete(listener);
+		if (set!.size === 0) clientsListeners.delete(key);
+	};
+}
+
+function notifyClientsChanged(dbPath: string): void {
+	const set = clientsListeners.get(resolve(dbPath));
+	if (!set) return;
+	for (const fn of [...set]) {
+		try {
+			fn();
+		} catch {
+			/* ignore */
+		}
+	}
+}
+
+function parseExtrasJson(raw: string | null | undefined): Record<string, unknown> {
+	if (!raw) return {};
+	try {
+		const parsed = JSON.parse(raw) as unknown;
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+	} catch {
+		return {};
+	}
+}
+
+function rowToClientKey(row: ClientRow): ClientKey {
+	if (!isClientRole(row.role)) {
+		throw new Error(`invalid client role ${String(row.role)} for ${row.fingerprint}`);
 	}
 	return {
-		...raw,
-		version: 1,
-		clients: raw.clients as ClientKey[],
+		...parseExtrasJson(row.extras_json),
+		fingerprint: row.fingerprint,
+		publicKey: row.public_key,
+		label: row.label,
+		addedAt: row.added_at,
+		role: row.role,
 	};
 }
 
-export function readClients(p: Pick<Paths, "clients">): ClientsFile {
-	return readClientsFile(p.clients);
+function readClientsFromDb(db: DatabaseSync): ClientKey[] {
+	const rows = db
+		.prepare("SELECT fingerprint, public_key, label, added_at, role, extras_json FROM clients ORDER BY added_at ASC, fingerprint ASC")
+		.all() as unknown as ClientRow[];
+	return rows.map(rowToClientKey);
 }
 
-function readPendingFile(p: Paths, now = Date.now()): { extras: Record<string, unknown>; pending: PendingClient[] } {
-	const raw = loadVersionedJsonStrict(p.pending);
-	if (!raw) return { extras: {}, pending: [] };
-	if (!Array.isArray(raw.pending)) throw new Error(`${p.pending}: expected { "version": 1, "pending": [...] }`);
+function readPendingFromDb(db: DatabaseSync, now: number): PendingClient[] {
+	const cutoff = now - timing.pendingEnrolmentMs;
+	const rows = db
+		.prepare("SELECT fingerprint, public_key, label, at FROM pending_clients WHERE at > ? ORDER BY at ASC, fingerprint ASC")
+		.all(cutoff) as unknown as PendingRow[];
+	return rows.map((row) => ({
+		fingerprint: row.fingerprint,
+		publicKey: row.public_key,
+		label: row.label,
+		at: row.at,
+	}));
+}
+
+function upsertClientRow(db: DatabaseSync, entry: ClientKey): ClientKey {
+	if (!isClientRole(entry.role)) {
+		throw new Error(`client role must be "admin" or "member"`);
+	}
+	const existing = db
+		.prepare("SELECT extras_json FROM clients WHERE fingerprint = ?")
+		.get(entry.fingerprint) as { extras_json: string | null } | undefined;
+	const mergedExtras: Record<string, unknown> = {
+		...parseExtrasJson(existing?.extras_json),
+		...pickUnknownFields(entry as unknown as Record<string, unknown>, KNOWN_CLIENT_KEYS),
+	};
+	const extrasJson = Object.keys(mergedExtras).length > 0 ? JSON.stringify(mergedExtras) : null;
+	db.prepare(
+		"INSERT OR REPLACE INTO clients (fingerprint, public_key, label, added_at, role, extras_json) VALUES (?, ?, ?, ?, ?, ?)",
+	).run(entry.fingerprint, entry.publicKey, entry.label, entry.addedAt, entry.role, extrasJson);
 	return {
-		extras: extractUnknownFields(raw, KNOWN_PENDING_FILE_KEYS),
-		pending: (raw.pending as PendingClient[]).filter((entry) => now - entry.at < timing.pendingEnrolmentMs),
-	};
-}
-
-export function readPending(p: Paths, now = Date.now()): PendingClient[] {
-	return readPendingFile(p, now).pending;
-}
-
-function writePending(p: Paths, pending: PendingClient[], extras: Record<string, unknown> = {}): void {
-	const res = writeVersionedJson(p.pending, { pending }, { extras, checkDiskVersion: true });
-	if (!res.written && res.writeProtectedReason) {
-		throw new Error(`${p.pending}: ${res.writeProtectedReason}`);
-	}
-}
-
-function writeClientsFile(clientsPath: string, file: ClientsFile): void {
-	const res = writeVersionedJson(clientsPath, file as unknown as Record<string, unknown>, { checkDiskVersion: true });
-	if (!res.written && res.writeProtectedReason) {
-		throw new Error(`${clientsPath}: ${res.writeProtectedReason}`);
-	}
-}
-
-function writeClients(p: Pick<Paths, "clients">, file: ClientsFile): void {
-	writeClientsFile(p.clients, file);
-}
-
-/** Records a client that signed a valid `hs3` but is not allowed; the oldest entry goes first past the cap. */
-export function addPending(p: Paths, entry: PendingClient): void {
-	const { extras, pending: existing } = readPendingFile(p, entry.at);
-	const pending = existing.filter((row) => row.fingerprint !== entry.fingerprint);
-	pending.push(entry);
-	while (pending.length > LIMITS.maxPendingEnrolments) pending.shift();
-	writePending(p, pending, extras);
-}
-
-/** `pika-node clients add <prefix>` or inner `clients.allow`: moves the matching pending entry into the allowlist. */
-export function allowPending(p: Paths, prefix: string, now = Date.now(), options: { role?: ClientRole; label?: string } = {}): ClientKey {
-	const { extras, pending } = readPendingFile(p, now);
-	const matches = matchFingerprint(
-		prefix,
-		pending.map((row) => row.fingerprint),
-	);
-	if (prefix.replace(/\s+/g, "").length < LIMITS.minFingerprintPrefix)
-		throw new Error(`give at least ${LIMITS.minFingerprintPrefix} hex characters of the client fingerprint`);
-	if (matches.length === 0)
-		throw new Error("no pending client matches that fingerprint (pending entries expire after 10 minutes; connect again from the browser)");
-	if (matches.length > 1) throw new Error("more than one pending client matches; give a longer prefix");
-	const entry = pending.find((row) => row.fingerprint === matches[0])!;
-	const file = readClients(p);
-	const existing = file.clients.find((row) => row.fingerprint === entry.fingerprint);
-	const key: ClientKey = {
-		...(existing ?? {}),
-		fingerprint: entry.fingerprint,
-		publicKey: entry.publicKey,
-		label: options.label?.trim() || entry.label,
-		addedAt: now,
-		role: options.role ?? "member",
-	};
-	file.clients = [...file.clients.filter((row) => row.fingerprint !== entry.fingerprint), key];
-	writeClients(p, file);
-	writePending(
-		p,
-		pending.filter((row) => row.fingerprint !== entry.fingerprint),
-		extras,
-	);
-	return key;
-}
-
-/** Directly upserts an allowed client in `clientsPath` (`0600`), preserving unknown v1 top-level and per-client fields. */
-export function upsertClientFile(clientsPath: string, entry: ClientKey): ClientKey {
-	const file = readClientsFile(clientsPath);
-	const existing = file.clients.find((row) => row.fingerprint === entry.fingerprint);
-	const key: ClientKey = {
-		...(existing ?? {}),
+		...mergedExtras,
 		fingerprint: entry.fingerprint,
 		publicKey: entry.publicKey,
 		label: entry.label,
 		addedAt: entry.addedAt,
 		role: entry.role,
 	};
-	file.clients = [...file.clients.filter((row) => row.fingerprint !== entry.fingerprint), key];
-	writeClientsFile(clientsPath, file);
+}
+
+export function readClientsFile(dbPath: string): ClientsFile {
+	const clients = withExistingNodeDb(dbPath, [] as ClientKey[], readClientsFromDb);
+	return { version: 1, clients };
+}
+
+export function readClients(p: Pick<Paths, "db">): ClientsFile {
+	return readClientsFile(p.db);
+}
+
+export function readPending(p: Pick<Paths, "db">, now = Date.now()): PendingClient[] {
+	return withExistingNodeDb(p.db, [] as PendingClient[], (db) => readPendingFromDb(db, now));
+}
+
+/** Records a client that signed a valid `hs3` but is not allowed; the oldest entry goes first past the cap. */
+export function addPending(p: Pick<Paths, "db">, entry: PendingClient): void {
+	withNodeDb(p.db, (db) => {
+		runInTransaction(db, () => {
+			const cutoff = entry.at - timing.pendingEnrolmentMs;
+			db.prepare("DELETE FROM pending_clients WHERE at <= ?").run(cutoff);
+			db.prepare("INSERT OR REPLACE INTO pending_clients (fingerprint, public_key, label, at) VALUES (?, ?, ?, ?)").run(
+				entry.fingerprint,
+				entry.publicKey,
+				entry.label,
+				entry.at,
+			);
+			const countRow = db.prepare("SELECT COUNT(*) AS cnt FROM pending_clients").get() as { cnt?: number } | undefined;
+			const overflow = (countRow?.cnt ?? 0) - LIMITS.maxPendingEnrolments;
+			if (overflow > 0) {
+				db.prepare(
+					"DELETE FROM pending_clients WHERE fingerprint IN (SELECT fingerprint FROM pending_clients ORDER BY at ASC, fingerprint ASC LIMIT ?)",
+				).run(overflow);
+			}
+		});
+	});
+}
+
+/** `pika-node clients add <prefix>` or inner `clients.allow`: moves the matching pending entry into the allowlist. */
+export function allowPending(
+	p: Pick<Paths, "db">,
+	prefix: string,
+	now = Date.now(),
+	options: { role?: ClientRole; label?: string } = {},
+): ClientKey {
+	if (prefix.replace(/\s+/g, "").length < LIMITS.minFingerprintPrefix) {
+		throw new Error(`give at least ${LIMITS.minFingerprintPrefix} hex characters of the client fingerprint`);
+	}
+	const key = withNodeDb(p.db, (db) =>
+		runInTransaction(db, () => {
+			const pending = readPendingFromDb(db, now);
+			const matches = matchFingerprint(
+				prefix,
+				pending.map((row) => row.fingerprint),
+			);
+			if (matches.length === 0) {
+				throw new Error("no pending client matches that fingerprint (pending entries expire after 10 minutes; connect again from the browser)");
+			}
+			if (matches.length > 1) throw new Error("more than one pending client matches; give a longer prefix");
+			const entry = pending.find((row) => row.fingerprint === matches[0])!;
+			const saved = upsertClientRow(db, {
+				fingerprint: entry.fingerprint,
+				publicKey: entry.publicKey,
+				label: options.label?.trim() || entry.label,
+				addedAt: now,
+				role: options.role ?? "member",
+			});
+			db.prepare("DELETE FROM pending_clients WHERE fingerprint = ?").run(entry.fingerprint);
+			return saved;
+		}),
+	);
+	notifyClientsChanged(p.db);
 	return key;
 }
 
+/** Directly upserts an allowed client in `dbPath` (`0600`). */
+export function upsertClientFile(dbPath: string, entry: ClientKey): ClientKey {
+	const saved = withNodeDb(dbPath, (db) => runInTransaction(db, () => upsertClientRow(db, entry)));
+	notifyClientsChanged(dbPath);
+	return saved;
+}
+
 /** Directly upserts an allowed client (used by verified `pika-node join`, Desktop admin bootstrap, and role updates). */
-export function upsertClient(p: Pick<Paths, "clients">, entry: ClientKey): ClientKey {
-	return upsertClientFile(p.clients, entry);
+export function upsertClient(p: Pick<Paths, "db">, entry: ClientKey): ClientKey {
+	return upsertClientFile(p.db, entry);
 }
 
 /** `pika-node clients remove <prefix>`: revokes the one matching allowed key. */
-export function removeClient(p: Paths, prefix: string): ClientKey {
-	const file = readClients(p);
-	const matches = matchFingerprint(
-		prefix,
-		file.clients.map((row) => row.fingerprint),
+export function removeClient(p: Pick<Paths, "db">, prefix: string): ClientKey {
+	const removed = withNodeDb(p.db, (db) =>
+		runInTransaction(db, () => {
+			const clients = readClientsFromDb(db);
+			const matches = matchFingerprint(
+				prefix,
+				clients.map((row) => row.fingerprint),
+			);
+			if (matches.length === 0) {
+				throw new Error(`no allowed client matches that fingerprint (give at least ${LIMITS.minFingerprintPrefix} hex characters)`);
+			}
+			if (matches.length > 1) throw new Error("more than one allowed client matches; give a longer prefix");
+			const target = clients.find((row) => row.fingerprint === matches[0])!;
+			db.prepare("DELETE FROM clients WHERE fingerprint = ?").run(target.fingerprint);
+			return target;
+		}),
 	);
-	if (matches.length === 0)
-		throw new Error(`no allowed client matches that fingerprint (give at least ${LIMITS.minFingerprintPrefix} hex characters)`);
-	if (matches.length > 1) throw new Error("more than one allowed client matches; give a longer prefix");
-	const removed = file.clients.find((row) => row.fingerprint === matches[0])!;
-	file.clients = file.clients.filter((row) => row !== removed);
-	writeClients(p, file);
+	notifyClientsChanged(p.db);
 	return removed;
 }
 
-/** The allowlist as the daemon sees it, reloaded whenever `clients.json` changes (mtime, size, or inode). */
+/**
+ * The allowlist as the daemon sees it, backed directly by `$PIKA_NODE_HOME/node.sqlite`
+ * (zero `statSync` polling; uses SQLite `PRAGMA data_version` for cross-process freshness).
+ */
 export class Allowlist {
-	#p: Paths;
-	#stamp = "";
+	#dbPath: string;
+	#db: DatabaseSync | undefined;
+	#dataVersion = -1;
 	#roles = new Map<string, ClientRole>();
-	/** Why the file could not be read; every client is denied until it is fixed. */
+	/** Why the store could not be read; every client is denied until it is fixed. */
 	error: string | undefined;
-	constructor(p: Paths) {
-		this.#p = p;
-		this.reload();
+
+	constructor(p: Pick<Paths, "db">) {
+		this.#dbPath = p.db;
+		this.reload(true);
 	}
 
-	/** Rereads the file when it changed; true when the set of keys or roles may have changed. A broken file denies everyone. */
-	reload(): boolean {
-		let stamp = "absent";
+	#ensureDb(): DatabaseSync | undefined {
+		if (this.#db) return this.#db;
+		if (!existsSync(this.#dbPath)) return undefined;
+		this.#db = openNodeDb(this.#dbPath);
+		return this.#db;
+	}
+
+	/** Refreshes roles when `force` is true or another connection modified `node.sqlite`; returns true when roles may have changed. */
+	reload(force = false): boolean {
 		try {
-			const stat = statSync(this.#p.clients);
-			stamp = `${stat.mtimeMs}:${stat.size}:${stat.ino}`;
-		} catch {
-			/* absent */
-		}
-		if (stamp === this.#stamp) return false;
-		this.#stamp = stamp;
-		try {
+			const db = this.#ensureDb();
+			if (!db) {
+				if (this.#dataVersion === 0 && !this.error) return false;
+				this.#dataVersion = 0;
+				this.#roles = new Map();
+				this.error = undefined;
+				return true;
+			}
+			const row = db.prepare("PRAGMA data_version").get() as { data_version?: number } | undefined;
+			const version = typeof row?.data_version === "number" ? row.data_version : -1;
+			if (!force && version === this.#dataVersion && !this.error) return false;
+			this.#dataVersion = version;
 			const roles = new Map<string, ClientRole>();
-			for (const row of readClients(this.#p).clients) {
-				roles.set(row.fingerprint, row.role);
+			const rows = db.prepare("SELECT fingerprint, role FROM clients").all() as Array<{ fingerprint: string; role: string }>;
+			for (const entry of rows) {
+				if (isClientRole(entry.role)) roles.set(entry.fingerprint, entry.role);
 			}
 			this.#roles = roles;
 			this.error = undefined;
+			return true;
 		} catch (error) {
 			this.#roles = new Map();
 			this.error = (error as Error).message;
+			this.close();
+			return true;
 		}
-		return true;
 	}
 
 	has(fingerprint: string): boolean {
@@ -530,5 +674,16 @@ export class Allowlist {
 	}
 	isAdmin(fingerprint: string): boolean {
 		return this.#roles.get(fingerprint) === "admin";
+	}
+
+	close(): void {
+		if (!this.#db) return;
+		try {
+			this.#db.close();
+		} catch {
+			/* ignore */
+		}
+		this.#db = undefined;
+		this.#dataVersion = -1;
 	}
 }

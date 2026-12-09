@@ -737,7 +737,7 @@ describe("setupNetworkAuth CORS & bearer injection for packaged app://pika and u
 			fingerprint: "fp-admin-1",
 			publicKey: "spki-1",
 			label: "pika Desktop",
-			clientsPath: join(dir, "clients.json"),
+			clientsPath: join(dir, "node.sqlite"),
 		}));
 		const ensureRunning = vi.fn(async () => ({ ok: true }));
 		const fakeLocalNode = {

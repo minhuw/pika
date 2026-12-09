@@ -582,6 +582,7 @@ export class Daemon {
 					const { profile, ...rest } = request;
 					return await this.bots.spawnChat(peer, {
 						botId: profile.botId,
+						...(rest.agentId !== undefined ? { agentId: rest.agentId } : {}),
 						...(rest.name !== undefined ? { name: rest.name } : {}),
 						...(rest.provider !== undefined ? { provider: rest.provider } : {}),
 						...(rest.model !== undefined ? { model: rest.model } : {}),

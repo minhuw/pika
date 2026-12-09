@@ -18,6 +18,7 @@ import {
 } from "@pika/protocol/protocol";
 import { Daemon, type DaemonOptions, type Peer } from "../src/daemon.ts";
 import { asNodeError } from "../src/errors.ts";
+import { openNodeDb, runInTransaction } from "../src/node-db.ts";
 import { ensureDirs, paths, type Paths } from "../src/paths.ts";
 import { saveConfig, type Config } from "../src/store.ts";
 import { applyWidths } from "../src/widths.ts";
@@ -360,30 +361,150 @@ export function writeJsonl(filePath: string, entries: readonly unknown[]): void 
     writeFileSync(filePath, `${entries.map(e => JSON.stringify(e)).join("\n")}\n`, "utf8");
 }
 
-/** Seeds `agents.json` with hibernated (or custom-state) catalog agent records. */
+export interface SeedSessionSpec {
+    agentId: string;
+    sessionId?: string;
+    rootSessionId?: string;
+    sessionIds?: string[];
+    kind?: "agent" | "conversation" | "bot";
+    cwd: string;
+    realCwd?: string;
+    name?: string;
+    archived?: boolean;
+    pinned?: boolean;
+    generation?: number;
+    leafId?: string | null;
+    provider?: string;
+    model?: string;
+    thinking?: string;
+    serviceTier?: string;
+    contextWindow?: number;
+    sessionFile?: string;
+    workspaceId?: string;
+    projectKey?: string;
+    projectName?: string;
+    projectRoot?: string;
+    conversationTools?: Record<string, boolean>;
+    botId?: string;
+    botPermissionMode?: string;
+    botTriggerKind?: string;
+    botTools?: Record<string, boolean>;
+    runState?: string;
+    telemetrySummary?: { telemetry?: unknown; contextUsage?: unknown };
+    createdAt?: number;
+    updatedAt?: number;
+}
+
+/** Seeds `$PIKA_NODE_HOME/node.sqlite` `sessions` (and `session_index`) rows for tests. */
+export function seedSessionRows(home: Pick<Paths, "db">, specs: readonly SeedSessionSpec[]): void {
+    const now = Date.now();
+    const db = openNodeDb(home.db);
+    try {
+        runInTransaction(db, () => {
+            const ins = db.prepare(`
+                INSERT OR REPLACE INTO sessions (
+                    agent_id, session_id, root_session_id, session_ids_json, kind, cwd, real_cwd, name,
+                    archived, pinned, generation, leaf_id, provider, model, thinking, service_tier,
+                    context_window, session_file, workspace_id, project_key, project_name, project_root,
+                    conversation_tools_json, bot_id, bot_permission_mode, bot_trigger_kind, bot_tools_json,
+                    run_state, telemetry_summary_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `);
+            const insIdx = db.prepare("INSERT OR REPLACE INTO session_index (session_id, agent_id, kind, session_file) VALUES (?, ?, ?, ?)");
+            for (const spec of specs) {
+                const sid = spec.sessionId ?? `sess_${spec.agentId}`;
+                const rootSid = spec.rootSessionId ?? sid;
+                const sids = spec.sessionIds ?? (rootSid === sid ? [sid] : [rootSid, sid]);
+                const kind = spec.kind ?? "agent";
+                ins.run(
+                    spec.agentId,
+                    sid,
+                    rootSid,
+                    JSON.stringify(sids),
+                    kind,
+                    spec.cwd,
+                    spec.realCwd ?? spec.cwd,
+                    spec.name ?? null,
+                    spec.archived ? 1 : 0,
+                    spec.pinned ? 1 : 0,
+                    spec.generation ?? 1,
+                    spec.leafId ?? null,
+                    spec.provider ?? null,
+                    spec.model ?? null,
+                    spec.thinking ?? null,
+                    spec.serviceTier ?? null,
+                    spec.contextWindow ?? null,
+                    spec.sessionFile ?? null,
+                    spec.workspaceId ?? null,
+                    spec.projectKey ?? null,
+                    spec.projectName ?? null,
+                    spec.projectRoot ?? null,
+                    spec.conversationTools ? JSON.stringify(spec.conversationTools) : null,
+                    spec.botId ?? null,
+                    spec.botPermissionMode ?? null,
+                    spec.botTriggerKind ?? null,
+                    spec.botTools ? JSON.stringify(spec.botTools) : null,
+                    spec.runState ?? "hibernated",
+                    spec.telemetrySummary ? JSON.stringify(spec.telemetrySummary) : null,
+                    spec.createdAt ?? now,
+                    spec.updatedAt ?? now,
+                );
+                for (const id of sids) {
+                    insIdx.run(id, spec.agentId, kind, id === sid ? (spec.sessionFile ?? null) : null);
+                }
+            }
+        });
+    } finally {
+        db.close();
+    }
+}
+
+/** Reads persisted rows from `$PIKA_NODE_HOME/node.sqlite` `sessions` table. */
+export function readSessionRows(home: Pick<Paths, "db">): Array<Record<string, unknown>> {
+    const db = openNodeDb(home.db);
+    try {
+        return db.prepare("SELECT * FROM sessions ORDER BY created_at ASC, agent_id ASC").all() as Array<Record<string, unknown>>;
+    } finally {
+        db.close();
+    }
+}
+
+/** Reads persisted rows from `$PIKA_NODE_HOME/node.sqlite` `session_index` table. */
+export function readSessionIndexRows(home: Pick<Paths, "db">): Record<string, { agentId: string; kind: string; sessionFile?: string }> {
+    const db = openNodeDb(home.db);
+    try {
+        const rows = db.prepare("SELECT session_id, agent_id, kind, session_file FROM session_index").all() as Array<{
+            session_id: string;
+            agent_id: string;
+            kind: string;
+            session_file: string | null;
+        }>;
+        const out: Record<string, { agentId: string; kind: string; sessionFile?: string }> = {};
+        for (const r of rows) {
+            out[r.session_id] = { agentId: r.agent_id, kind: r.kind, ...(r.session_file ? { sessionFile: r.session_file } : {}) };
+        }
+        return out;
+    } finally {
+        db.close();
+    }
+}
+
+/** Seeds `node.sqlite` `sessions` table with hibernated (or custom-state) catalog agent records. */
 export function seedCatalogAgents(
     home: Paths,
     cwd: string,
     specs: ReadonlyArray<{ agentId: string; runState?: string; archived?: boolean; name?: string }>,
 ): void {
-    const now = Date.now();
-    const agents = specs.map(spec => ({
-        agentId: spec.agentId,
-        sessionId: `sess_${spec.agentId}`,
-        rootSessionId: `sess_${spec.agentId}`,
-        kind: "agent",
-        cwd,
-        realCwd: cwd,
-        ...(spec.name ? { name: spec.name } : {}),
-        archived: Boolean(spec.archived),
-        pinned: false,
-        generation: 1,
-        leafId: null,
-        createdAt: now,
-        updatedAt: now,
-        runState: spec.runState ?? "hibernated",
-    }));
-    writeFileSync(home.agents, `${JSON.stringify({ version: 1, agents }, null, 2)}\n`, { mode: 0o600 });
+    seedSessionRows(
+        home,
+        specs.map(spec => ({
+            agentId: spec.agentId,
+            cwd,
+            ...(spec.name ? { name: spec.name } : {}),
+            ...(spec.archived !== undefined ? { archived: spec.archived } : {}),
+            ...(spec.runState ? { runState: spec.runState } : {}),
+        })),
+    );
 }
 
 /** Lightweight mock event-collecting peer shared by `BrowserManager` and `RtcManager` unit tests. */

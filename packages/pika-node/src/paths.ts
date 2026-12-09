@@ -18,21 +18,15 @@ export interface Paths {
 	logs: string;
 	config: string;
 	identity: string;
-	clients: string;
-	pending: string;
-	agents: string;
-	conversations: string;
+	db: string;
 	conversationsDir: string;
 	botsDir: string;
-	sessionIndex: string;
 	agentDir: string;
 	agentAuth: string;
 	agentSessions: string;
 	spoolDir: string;
 	uploads: string;
 	leasesDir: string;
-	relayDedupe: string;
-	magpieSyncState: string;
 	pendingUpgrade: string;
 	upgradeResult: string;
 	supervisorScript: string;
@@ -53,21 +47,15 @@ export function paths(home = process.env.PIKA_NODE_HOME?.trim() || join(homedir(
 		logs: join(home, "logs"),
 		config: join(home, "config.json"),
 		identity: join(home, "identity.json"),
-		clients: join(home, "clients.json"),
-		pending: join(home, "pending.json"),
-		agents: join(home, "agents.json"),
-		conversations: join(home, "conversations.json"),
+		db: join(home, "node.sqlite"),
 		conversationsDir: join(home, "conversations"),
 		botsDir: join(home, "bots"),
-		sessionIndex: join(home, "session-index.json"),
 		agentDir,
 		agentAuth: join(agentDir, "auth.json"),
 		agentSessions: join(agentDir, "sessions"),
 		spoolDir: join(home, "pika"),
 		uploads: join(home, "uploads"),
 		leasesDir: join(run, "leases"),
-		relayDedupe: join(run, "relay-dedupe.json"),
-		magpieSyncState: join(run, "magpie-sync.json"),
 		pendingUpgrade: join(run, "pending-upgrade.json"),
 		upgradeResult: join(run, "upgrade-result.json"),
 		supervisorScript: join(home, "runtime", "supervisor.mjs"),

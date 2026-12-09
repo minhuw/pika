@@ -1,6 +1,10 @@
 /**
- * Live Agent View HUD telemetry aggregation, Service Tier forwarding, best-effort Relay chatroom
- * summaries, and throttled snapshot broadcasting for `agent-host` workers.
+ * Live Agent View HUD telemetry aggregation, Service Tier forwarding, and throttled snapshot
+ * broadcasting for `agent-host` workers.
+ *
+ * Historical telemetry across hibernate/restart is persisted compactly in `$PIKA_NODE_HOME/node.sqlite`
+ * (`sessions.telemetry_summary_json`) and restored via `AgentTelemetryTracker.restoreSnapshot()`.
+ * Relay chatroom summaries live on daemon relay state (`relay.ts` / `agent.ts`).
  */
 import {
 	sanitize,
@@ -9,21 +13,17 @@ import {
 	type AgentContextUsage,
 	type AgentTelemetrySnapshot,
 	type AgentToolHotspot,
-	type AgentToolStatEntry,
-	type AgentToolStats,
 	type AgentTurnTelemetry,
-	type AgentUsageTelemetry,
 	type ServiceTier,
 } from "@pika/protocol/protocol";
-import { detectBranchModelAndContext } from "./session-jsonl.ts";
 
 export const MAX_SPARKLINE_SAMPLES = 12;
 export const MAX_TELEMETRY_TURNS = 16;
 export const MAX_TOOL_HOTSPOTS = 6;
 export const MAX_TOOL_STATS_BY_TOOL = 32;
-export const MAX_CHATROOMS = 32;
 export const DEFAULT_TELEMETRY_THROTTLE_MS = 250;
 export const DEFAULT_SPARKLINE_INTERVAL_MS = 250;
+
 const STREAM_RATE_WINDOW_MS = 2_000;
 const MIN_LIVE_RATE_WINDOW_MS = 250;
 const STREAM_RATE_EMA_TAU_MS = 500;
@@ -32,88 +32,49 @@ const MIN_FINAL_GEN_MS = 100;
 const BUFFERED_FLUSH_TPS_THRESHOLD = 1_500;
 const MAX_TOOL_SUMMARY_CHARS = 120;
 const MAX_TURN_DETAIL_CHARS = 240;
-const MAX_CHATROOM_SENDER_CHARS = 128;
-const MAX_CHATROOM_PREVIEW_CHARS = 160;
+const IMAGE_TOKEN_ESTIMATE = 1_000;
 
 // ---------------------------------------------------------------------------------------------------------------
-// Service Tier support
+// Service Tier support (retained while upstream `@earendil-works/pi-coding-agent` lacks native `setServiceTier`)
 
 export type ProviderServiceTierValue = "default" | "priority" | "flex";
-
-/** Pi-ai provider APIs whose request options accept OpenAI-style `serviceTier` / `service_tier`. */
 export const OPENAI_SERVICE_TIER_APIS = new Set([
 	"openai-responses",
 	"openai-codex-responses",
 	"cliproxyapi-codex-responses",
 	"azure-openai-responses",
 ]);
+const SERVICE_TIER_MAP: Record<ServiceTier, ProviderServiceTierValue> = { standard: "default", fast: "priority", flex: "flex" };
 
-const SERVICE_TIER_TO_PROVIDER: Record<ServiceTier, ProviderServiceTierValue> = {
-	standard: "default",
-	fast: "priority",
-	flex: "flex",
-};
+export const serviceTierToProviderValue = (tier: ServiceTier): ProviderServiceTierValue => SERVICE_TIER_MAP[tier];
+export const modelSupportsServiceTier = (model: { api?: string } | undefined | null): boolean =>
+	Boolean(model?.api && OPENAI_SERVICE_TIER_APIS.has(model.api));
 
-/** Maps a Pika `ServiceTier` to the provider wire value (`standard` → `default`, `fast` → `priority`, `flex` → `flex`). */
-export function serviceTierToProviderValue(tier: ServiceTier): ProviderServiceTierValue {
-	return SERVICE_TIER_TO_PROVIDER[tier];
-}
-
-/** Whether `model` uses an API that accepts OpenAI-style `service_tier` parameters. */
-export function modelSupportsServiceTier(model: { api?: string } | undefined | null): boolean {
-	return Boolean(model?.api && OPENAI_SERVICE_TIER_APIS.has(model.api));
-}
-
-export type ServiceTierStreamFn = (
-	model: { api?: string } & Record<string, unknown>,
-	context: unknown,
-	options?: Record<string, unknown>,
-) => unknown;
-
+export type ServiceTierStreamFn = (model: { api?: string } & Record<string, unknown>, context: unknown, options?: Record<string, unknown>) => unknown;
 export interface ServiceTierSessionLike {
 	setServiceTier?: (tier: ServiceTier) => unknown;
-	agent?: {
-		setServiceTier?: (tier: ServiceTier) => unknown;
-		streamFunction?: ServiceTierStreamFn;
-	};
+	agent?: { setServiceTier?: (tier: ServiceTier) => unknown; streamFunction?: ServiceTierStreamFn };
 }
 
 const WRAPPED_STREAM_FNS = new WeakSet<ServiceTierStreamFn>();
 
-/**
- * Installs a single non-stacking `streamFunction` wrapper on `session.agent` that forwards the
- * active `ServiceTier` for supported provider APIs while degrading gracefully on unsupported
- * models or older Pi builds.
- */
-export function installServiceTierWrapper(
-	session: ServiceTierSessionLike | undefined,
-	getTier: () => ServiceTier | undefined,
-): void {
+/** Installs a single non-stacking `streamFunction` wrapper forwarding `ServiceTier` for supported APIs. */
+export function installServiceTierWrapper(session: ServiceTierSessionLike | undefined, getTier: () => ServiceTier | undefined): void {
 	const agent = session?.agent;
-	if (!agent || typeof agent.streamFunction !== "function") return;
-	if (WRAPPED_STREAM_FNS.has(agent.streamFunction)) return;
-
+	if (!agent || typeof agent.streamFunction !== "function" || WRAPPED_STREAM_FNS.has(agent.streamFunction)) return;
 	const base = agent.streamFunction;
 	const wrapped: ServiceTierStreamFn = (model, context, options) => {
 		const tier = getTier();
-		if (!tier || tier === "standard" || !modelSupportsServiceTier(model)) {
-			return base(model, context, options);
-		}
+		if (!tier || tier === "standard" || !modelSupportsServiceTier(model)) return base(model, context, options);
 		const providerTier = serviceTierToProviderValue(tier);
-		const previousOnPayload =
-			typeof options?.onPayload === "function"
-				? (options.onPayload as (payload: unknown, payloadModel: unknown) => unknown)
-				: undefined;
+		const prevOnPayload = typeof options?.onPayload === "function" ? (options.onPayload as (p: unknown, m: unknown) => unknown) : undefined;
 		return base(model, context, {
 			...(options ?? {}),
 			serviceTier: providerTier,
 			onPayload: async (payload: unknown, payloadModel: unknown) => {
-				const transformed = previousOnPayload ? await previousOnPayload(payload, payloadModel) : undefined;
-				const finalPayload = transformed === undefined ? payload : transformed;
-				if (!finalPayload || typeof finalPayload !== "object" || Array.isArray(finalPayload)) {
-					return finalPayload;
-				}
-				return { ...(finalPayload as Record<string, unknown>), service_tier: providerTier };
+				const next = prevOnPayload ? await prevOnPayload(payload, payloadModel) : undefined;
+				const final = next === undefined ? payload : next;
+				return final && typeof final === "object" && !Array.isArray(final) ? { ...(final as Record<string, unknown>), service_tier: providerTier } : final;
 			},
 		});
 	};
@@ -121,10 +82,7 @@ export function installServiceTierWrapper(
 	agent.streamFunction = wrapped;
 }
 
-/**
- * Applies `tier` to a live Pi `AgentSession` via native `setServiceTier` (when available) and the
- * `streamFunction` wrapper, swallowing any error on older Pi builds.
- */
+/** Applies `tier` to a live Pi `AgentSession` via native `setServiceTier` (when present) and the stream wrapper. */
 export function forwardServiceTierToSession(
 	session: ServiceTierSessionLike | undefined,
 	tier: ServiceTier,
@@ -133,149 +91,81 @@ export function forwardServiceTierToSession(
 	if (!session) return;
 	installServiceTierWrapper(session, getTier);
 	try {
-		const res =
-			typeof session.setServiceTier === "function"
-				? session.setServiceTier(tier)
-				: typeof session.agent?.setServiceTier === "function"
-					? session.agent.setServiceTier(tier)
-					: undefined;
-		void Promise.resolve(res).catch(() => {});
+		const fn = typeof session.setServiceTier === "function" ? session.setServiceTier.bind(session) : session.agent?.setServiceTier?.bind(session.agent);
+		if (fn) void Promise.resolve(fn(tier)).catch(() => {});
 	} catch {
 		// Older Pi builds or providers without native setServiceTier degrade gracefully.
 	}
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Usage, cost & formatting helpers
+// Numeric, text, cost & tool summary helpers
 
-export interface ModelCostRatesLike {
-	input: number;
-	output: number;
-	cacheRead: number;
-	cacheWrite: number;
-}
-
-export interface ModelCostLike extends ModelCostRatesLike {
-	tiers?: readonly (ModelCostRatesLike & { inputTokensAbove: number })[];
-}
-
+export interface ModelCostRatesLike { input: number; output: number; cacheRead: number; cacheWrite: number }
+export interface ModelCostLike extends ModelCostRatesLike { tiers?: readonly (ModelCostRatesLike & { inputTokensAbove: number })[] }
 interface RawUsageLike {
-	input?: number;
-	output?: number;
-	cacheRead?: number;
-	cacheWrite?: number;
-	reasoning?: number;
-	totalTokens?: number;
-	cost?: {
-		input?: number;
-		output?: number;
-		cacheRead?: number;
-		cacheWrite?: number;
-		total?: number;
-	};
+	input?: number; output?: number; cacheRead?: number; cacheWrite?: number; reasoning?: number; totalTokens?: number;
+	cost?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; total?: number };
 }
+interface AssistantMessageLike { role?: string; content?: unknown; usage?: RawUsageLike; durationMs?: number }
 
-interface AssistantMessageLike {
-	role?: string;
-	content?: unknown;
-	usage?: RawUsageLike;
-	durationMs?: number;
-	timestamp?: number;
-}
-
-function nonNegInt(value: unknown): number {
-	return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
-}
-
-function nonNegFloat(value: unknown): number {
-	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
-}
-
-function roundUsd(value: number): number {
-	if (!Number.isFinite(value) || value <= 0) return 0;
-	return Math.round(value * 1_000_000) / 1_000_000;
-}
-
-function roundTps(value: number): number {
-	if (!Number.isFinite(value) || value <= 0) return 0;
-	return value >= 10 ? Math.round(value) : Math.round(value * 10) / 10;
-}
-
-function clampUtf8(text: string, maxBytes: number): string {
-	if (maxBytes <= 0 || text.length === 0) return "";
-	if (utf8Length(text) <= maxBytes) return text;
-	let out = "";
-	let bytes = 0;
-	for (const ch of text) {
-		const chBytes = utf8Length(ch);
-		if (bytes + chBytes > maxBytes) break;
-		out += ch;
-		bytes += chBytes;
-	}
-	return out;
-}
+const nonNegInt = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.round(v) : 0);
+const nonNegFloat = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
+const roundUsd = (v: number): number => (Number.isFinite(v) && v > 0 ? Math.round(v * 1_000_000) / 1_000_000 : 0);
+const roundTps = (v: number): number => (!Number.isFinite(v) || v <= 0 ? 0 : v >= 10 ? Math.round(v) : Math.round(v * 10) / 10);
+const estTokens = (text: string): number => (text.length > 0 ? Math.round(utf8Length(text) / 4) : 0);
+const fmtSec = (ms: number): string => { const s = Math.max(0, ms) / 1000; return s < 1 ? `${s.toFixed(2)}s` : s < 10 ? `${s.toFixed(1)}s` : `${Math.round(s)}s`; };
+const fmtTok = (t: number): string => (t >= 1_000_000 ? `${(t / 1_000_000).toFixed(2)}M` : t >= 1_000 ? `${(t / 1_000).toFixed(1)}k` : `${Math.round(t)}`);
+const fmtCost = (u: number): string => (u >= 10 ? `$${u.toFixed(1).replace(/\.0$/, "")}` : u < 0.01 ? `$${u.toFixed(4)}` : `$${u.toFixed(2)}`);
 
 function cleanText(raw: unknown, maxChars: number, maxBytes = maxChars): string {
 	const cleaned = sanitize(raw).replace(/\s+/g, " ").trim();
-	if (!cleaned) return "";
-	const charClamped = cleaned.length > maxChars ? `${cleaned.slice(0, Math.max(1, maxChars - 1))}…` : cleaned;
-	return clampUtf8(charClamped, maxBytes);
-}
-
-/** Normalizes a Relay / workspace chatroom name to match `AgentChatroomSummary.room` (`<= 256` UTF-8 bytes). */
-export function normalizeChatroomName(raw: unknown): string | undefined {
-	if (typeof raw !== "string") return undefined;
-	const stripped = sanitize(raw).replace(/\s+/g, " ").trim().replace(/^#+/, "").trim();
-	if (!stripped) return undefined;
-	const clamped = clampUtf8(stripped, 256).trim();
-	return clamped.length > 0 ? clamped : undefined;
-}
-
-function fmtSeconds(ms: number): string {
-	const sec = Math.max(0, ms) / 1000;
-	if (sec < 1) return `${sec.toFixed(2)}s`;
-	if (sec < 10) return `${sec.toFixed(1)}s`;
-	return `${Math.round(sec)}s`;
-}
-
-function fmtTokensShort(tokens: number): string {
-	if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
-	if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
-	return `${Math.round(tokens)}`;
-}
-
-function fmtCostShort(usd: number): string {
-	if (usd >= 10) return `$${usd.toFixed(1).replace(/\.0$/, "")}`;
-	if (usd < 0.01) return `$${usd.toFixed(4)}`;
-	return `$${usd.toFixed(2)}`;
+	if (!cleaned || maxBytes <= 0) return "";
+	const text = cleaned.length > maxChars ? `${cleaned.slice(0, Math.max(1, maxChars - 1))}…` : cleaned;
+	if (utf8Length(text) <= maxBytes) return text;
+	let out = "";
+	for (let bytes = 0, i = 0; i < text.length; ) {
+		const cp = text.codePointAt(i)!;
+		const ch = String.fromCodePoint(cp);
+		const b = utf8Length(ch);
+		if (bytes + b > maxBytes) break;
+		out += ch;
+		bytes += b;
+		i += ch.length;
+	}
+	return out;
 }
 
 function resolveModelCostRates(cost: ModelCostLike | undefined, totalInputTokens: number): ModelCostRatesLike | undefined {
 	if (!cost) return undefined;
 	let rates: ModelCostRatesLike = cost;
-	let matchedThreshold = -1;
+	let matched = -1;
 	for (const tier of cost.tiers ?? []) {
-		if (totalInputTokens > tier.inputTokensAbove && tier.inputTokensAbove > matchedThreshold) {
+		if (totalInputTokens > tier.inputTokensAbove && tier.inputTokensAbove > matched) {
 			rates = tier;
-			matchedThreshold = tier.inputTokensAbove;
+			matched = tier.inputTokensAbove;
 		}
 	}
 	return rates;
 }
 
-function countThinkingCharsInContent(content: unknown): number {
+function countThinkingChars(content: unknown): number {
 	if (!Array.isArray(content)) return 0;
 	let chars = 0;
-	for (const block of content) {
-		if (!block || typeof block !== "object") continue;
-		const rec = block as { type?: unknown; thinking?: unknown; text?: unknown };
-		if (rec.type === "thinking") {
-			if (typeof rec.thinking === "string") chars += rec.thinking.length;
-			else if (typeof rec.text === "string") chars += rec.text.length;
-		}
+	for (const b of content) {
+		if (!b || typeof b !== "object" || (b as { type?: unknown }).type !== "thinking") continue;
+		const r = b as { thinking?: unknown; text?: unknown };
+		chars += typeof r.thinking === "string" ? r.thinking.length : typeof r.text === "string" ? r.text.length : 0;
 	}
 	return chars;
 }
+
+const TOOL_ARG_KEYS: ReadonlyArray<[(lower: string) => boolean, readonly string[]]> = [
+	[(l) => l === "bash" || l === "powershell" || l.startsWith("process_"), ["command", "cmd", "script", "id", "name"]],
+	[(l) => l === "read" || l === "edit" || l === "write" || l === "ls", ["path", "file_path", "filePath", "target"]],
+	[(l) => l.startsWith("relay_"), ["room", "to", "target", "sessionId"]],
+	[(l) => l === "agent" || l.includes("subagent"), ["description", "agent", "subagent_type", "prompt"]],
+];
 
 /** Extracts a concise, sanitized single-line summary of a tool call's primary argument. */
 export function summarizeToolArgs(toolName: string, args: unknown): string {
@@ -283,661 +173,261 @@ export function summarizeToolArgs(toolName: string, args: unknown): string {
 	if (!args || typeof args !== "object" || Array.isArray(args)) return "";
 	const rec = args as Record<string, unknown>;
 	const lower = toolName.toLowerCase();
-
-	const pickString = (...keys: string[]): string => {
-		for (const key of keys) {
-			if (typeof rec[key] === "string" && rec[key]!.trim().length > 0) {
-				return cleanText(rec[key], MAX_TOOL_SUMMARY_CHARS);
-			}
-		}
+	const pick = (keys: readonly string[]): string => {
+		for (const k of keys) if (typeof rec[k] === "string" && rec[k]!.trim().length > 0) return cleanText(rec[k], MAX_TOOL_SUMMARY_CHARS);
 		return "";
 	};
-
-	if (lower === "bash" || lower === "powershell" || lower.startsWith("process_")) {
-		const cmd = pickString("command", "cmd", "script", "id", "name");
-		if (cmd) return cmd;
-	}
-	if (lower === "read" || lower === "edit" || lower === "write" || lower === "ls") {
-		const file = pickString("path", "file_path", "filePath", "target");
-		if (file) return file;
-	}
-	if (lower.includes("grep") || lower.includes("find") || lower.includes("search")) {
-		const pat = pickString("pattern", "query", "glob");
-		const dir = pickString("path", "dir", "cwd");
-		if (pat && dir) return cleanText(`${pat} in ${dir}`, MAX_TOOL_SUMMARY_CHARS);
-		if (pat) return pat;
-		if (dir) return dir;
-	}
-	if (lower.startsWith("relay_")) {
-		const target = pickString("room", "to", "target", "sessionId");
-		if (target) return target;
-	}
-	if (lower === "agent" || lower.includes("subagent")) {
-		const desc = pickString("description", "agent", "subagent_type", "prompt");
-		if (desc) return desc;
-	}
-	const common = pickString("path", "file_path", "command", "pattern", "query", "url", "room", "description", "name", "title", "id");
-	if (common) return common;
-
-	for (const value of Object.values(rec)) {
-		if (typeof value === "string" && value.trim().length > 0) {
-			return cleanText(value, MAX_TOOL_SUMMARY_CHARS);
+	for (const [match, keys] of TOOL_ARG_KEYS) {
+		if (match(lower)) {
+			const hit = pick(keys);
+			if (hit) return hit;
 		}
 	}
+	if (lower.includes("grep") || lower.includes("find") || lower.includes("search")) {
+		const pat = pick(["pattern", "query", "glob"]);
+		const dir = pick(["path", "dir", "cwd"]);
+		if (pat && dir) return cleanText(`${pat} in ${dir}`, MAX_TOOL_SUMMARY_CHARS);
+		if (pat || dir) return pat || dir;
+	}
+	const common = pick(["path", "file_path", "command", "pattern", "query", "url", "room", "description", "name", "title", "id"]);
+	if (common) return common;
+	for (const v of Object.values(rec)) if (typeof v === "string" && v.trim().length > 0) return cleanText(v, MAX_TOOL_SUMMARY_CHARS);
 	try {
 		const raw = JSON.stringify(rec);
 		if (raw && raw !== "{}") return cleanText(raw, MAX_TOOL_SUMMARY_CHARS);
-	} catch {
-		// Unserializable tool args fall back to empty summary.
-	}
+	} catch { /* ignore */ }
 	return "";
 }
 
-const IMAGE_TOKEN_ESTIMATE = 1_000;
-const TOOL_DEF_OVERHEAD_BYTES = 48;
-const TOOL_CALL_OVERHEAD_BYTES = 32;
+// ---------------------------------------------------------------------------------------------------------------
+// Live semantic context-window composition estimator
 
 export interface SessionContextComposition {
-	systemPrompt: number;
-	toolDefinitions: number;
-	userMessages: number;
-	assistantText: number;
-	toolCalls: number;
-	toolResults: number;
-	thinking: number;
+	systemPrompt: number; toolDefinitions: number; userMessages: number;
+	assistantText: number; toolCalls: number; toolResults: number; thinking: number;
 }
 
-const TOOL_LIST_TOKEN_CACHE = new WeakMap<readonly unknown[], number>();
-const TOOL_DEF_TOKEN_CACHE = new WeakMap<object, number>();
-const MESSAGE_COMPOSITION_CACHE = new WeakMap<object, SessionContextComposition>();
+const COMP_KEYS = [
+	"systemPrompt", "toolDefinitions", "userMessages", "assistantText", "toolCalls", "toolResults", "thinking",
+] as const satisfies readonly (keyof SessionContextComposition)[];
 
-function estimateUtf8Tokens(text: string): number {
-	return text.length > 0 ? Math.round(utf8Length(text) / 4) : 0;
+const TOOL_LIST_CACHE = new WeakMap<readonly unknown[], number>();
+const TOOL_DEF_CACHE = new WeakMap<object, number>();
+const MSG_COMP_CACHE = new WeakMap<object, SessionContextComposition>();
+
+const emptyComp = (): SessionContextComposition => ({
+	systemPrompt: 0, toolDefinitions: 0, userMessages: 0, assistantText: 0, toolCalls: 0, toolResults: 0, thinking: 0,
+});
+
+function jsonBytes(v: unknown): number {
+	if (v === undefined || v === null) return 0;
+	if (typeof v === "string") return utf8Length(v);
+	try { const s = JSON.stringify(v); return typeof s === "string" ? utf8Length(s) : 0; } catch { return 0; }
 }
 
-function safeJsonByteLength(value: unknown): number {
-	if (value === undefined || value === null) return 0;
-	if (typeof value === "string") return utf8Length(value);
-	try {
-		const raw = JSON.stringify(value);
-		return typeof raw === "string" ? utf8Length(raw) : 0;
-	} catch {
-		return 0;
-	}
-}
-
-function estimateSingleToolDefTokens(tool: unknown): number {
+function estimateToolDefTokens(tool: unknown): number {
 	if (!tool || typeof tool !== "object") return 0;
-	const cached = TOOL_DEF_TOKEN_CACHE.get(tool);
+	const cached = TOOL_DEF_CACHE.get(tool);
 	if (cached !== undefined) return cached;
-	const rec = tool as { name?: unknown; description?: unknown; parameters?: unknown; inputSchema?: unknown };
-	let bytes = TOOL_DEF_OVERHEAD_BYTES;
-	if (typeof rec.name === "string") bytes += utf8Length(rec.name);
-	if (typeof rec.description === "string") bytes += utf8Length(rec.description);
-	if (rec.parameters !== undefined) bytes += safeJsonByteLength(rec.parameters);
-	else if (rec.inputSchema !== undefined) bytes += safeJsonByteLength(rec.inputSchema);
+	const r = tool as { name?: unknown; description?: unknown; parameters?: unknown; inputSchema?: unknown };
+	const bytes = 48 + (typeof r.name === "string" ? utf8Length(r.name) : 0) + (typeof r.description === "string" ? utf8Length(r.description) : 0)
+		+ jsonBytes(r.parameters !== undefined ? r.parameters : r.inputSchema);
 	const tokens = Math.max(1, Math.round(bytes / 4));
-	TOOL_DEF_TOKEN_CACHE.set(tool, tokens);
+	TOOL_DEF_CACHE.set(tool, tokens);
 	return tokens;
 }
 
-function estimateToolListTokens(tools: readonly unknown[] | undefined): number {
-	if (!Array.isArray(tools) || tools.length === 0) return 0;
-	const cached = TOOL_LIST_TOKEN_CACHE.get(tools);
-	if (cached !== undefined) return cached;
-	let total = 0;
-	for (const tool of tools) {
-		total += estimateSingleToolDefTokens(tool);
-	}
-	TOOL_LIST_TOKEN_CACHE.set(tools, total);
-	return total;
-}
-
-function measureContentTokens(content: unknown): { textTokens: number; imageTokens: number } {
-	if (typeof content === "string") {
-		return { textTokens: estimateUtf8Tokens(content), imageTokens: 0 };
-	}
-	if (!Array.isArray(content)) return { textTokens: 0, imageTokens: 0 };
-	let bytes = 0;
-	let imageTokens = 0;
+function measureContent(content: unknown): number {
+	if (typeof content === "string") return estTokens(content);
+	if (!Array.isArray(content)) return 0;
+	let bytes = 0, images = 0;
 	for (const part of content) {
 		if (!part || typeof part !== "object") continue;
-		const rec = part as { type?: unknown; text?: unknown; thinking?: unknown; data?: unknown };
-		if (rec.type === "image") {
-			imageTokens += IMAGE_TOKEN_ESTIMATE;
-		} else if (typeof rec.text === "string") {
-			bytes += utf8Length(rec.text);
-		} else if (typeof rec.thinking === "string") {
-			bytes += utf8Length(rec.thinking);
-		}
+		const r = part as { type?: unknown; text?: unknown; thinking?: unknown };
+		if (r.type === "image") images += IMAGE_TOKEN_ESTIMATE;
+		else if (typeof r.text === "string") bytes += utf8Length(r.text);
+		else if (typeof r.thinking === "string") bytes += utf8Length(r.thinking);
 	}
-	return { textTokens: bytes > 0 ? Math.round(bytes / 4) : 0, imageTokens };
+	return (bytes > 0 ? Math.round(bytes / 4) : 0) + images;
 }
 
-function emptyComposition(): SessionContextComposition {
-	return { systemPrompt: 0, toolDefinitions: 0, userMessages: 0, assistantText: 0, toolCalls: 0, toolResults: 0, thinking: 0 };
-}
-
-function sumComposition(c: SessionContextComposition): number {
-	return c.systemPrompt + c.toolDefinitions + c.userMessages + c.assistantText + c.toolCalls + c.toolResults + c.thinking;
-}
-
-function addMessageComposition(totals: SessionContextComposition, est: SessionContextComposition, includeSystem: boolean): void {
-	if (includeSystem) totals.systemPrompt += est.systemPrompt;
-	totals.userMessages += est.userMessages;
-	totals.assistantText += est.assistantText;
-	totals.toolCalls += est.toolCalls;
-	totals.toolResults += est.toolResults;
-	totals.thinking += est.thinking;
-}
-
-function splitGenerationDuration(
-	genMs: number,
-	thinkingTokens: number,
-	outputTokens: number,
-): { thinkingMs: number; outputMs: number } {
-	if (genMs <= 0) return { thinkingMs: 0, outputMs: 0 };
-	if (thinkingTokens > 0 && outputTokens > 0) {
-		const thinkingMs = Math.round(genMs * (thinkingTokens / Math.max(1, thinkingTokens + outputTokens)));
-		return { thinkingMs, outputMs: Math.max(0, genMs - thinkingMs) };
-	}
-	return thinkingTokens > 0 ? { thinkingMs: genMs, outputMs: 0 } : { thinkingMs: 0, outputMs: genMs };
-}
-
-function computeGuardedTps(totalGenTokens: number, genMs: number, wallMs?: number): number | undefined {
-	if (totalGenTokens <= 0 || genMs <= 0) return undefined;
-	let effectiveGenMs = genMs;
-	// Guard against buffered/non-streaming gateway responses where the entire body arrives in
-	// <100ms after a long TTFT (preventing 10,000+ tok/s finalization artifacts).
-	if (
-		effectiveGenMs < MIN_FINAL_GEN_MS &&
-		(totalGenTokens * 1000) / effectiveGenMs > BUFFERED_FLUSH_TPS_THRESHOLD &&
-		wallMs !== undefined &&
-		wallMs > effectiveGenMs
-	) {
-		effectiveGenMs = wallMs;
-	}
-	const tps = roundTps((totalGenTokens * 1000) / effectiveGenMs);
-	return tps > 0 ? tps : undefined;
-}
-
-function buildTurnTelemetry(params: {
-	id: string;
-	turnIndex: number;
-	ttftMs: number;
-	thinkingMs: number;
-	outputMs: number;
-	toolMs: number;
-	tokensPerSec?: number;
-	thinkingTokens?: number;
-	outputTokens?: number;
-	omitZeroTokenFields?: boolean;
-	toolCount: number;
-	toolNames: readonly string[];
-	costUsd?: number;
-}): AgentTurnTelemetry {
-	const ttftMs = Math.max(0, Math.round(params.ttftMs));
-	const thinkingMs = Math.max(0, Math.round(params.thinkingMs));
-	const outputMs = Math.max(0, Math.round(params.outputMs));
-	const toolMs = Math.max(0, Math.round(params.toolMs));
-	const detailParts: string[] = [`Turn #${params.turnIndex}`];
-	if (ttftMs > 0) detailParts.push(`TTFT ${fmtSeconds(ttftMs)}`);
-	if (thinkingMs > 0 || (params.thinkingTokens ?? 0) > 0) {
-		detailParts.push(
-			`Thinking ${fmtSeconds(thinkingMs)}${params.thinkingTokens ? ` (${fmtTokensShort(params.thinkingTokens)})` : ""}`,
-		);
-	}
-	if (outputMs > 0 || (params.outputTokens ?? 0) > 0) {
-		detailParts.push(
-			`Output ${fmtSeconds(outputMs)}${params.tokensPerSec ? ` (${params.tokensPerSec} tok/s)` : ""}`,
-		);
-	}
-	if (params.toolCount > 0 || toolMs > 0) {
-		const uniqueNames = [...new Set(params.toolNames)].slice(0, 2).join(" + ");
-		detailParts.push(`Tools ${fmtSeconds(toolMs)}${uniqueNames ? ` (${uniqueNames})` : ""}`);
-	}
-	if (params.costUsd !== undefined && params.costUsd > 0) {
-		detailParts.push(fmtCostShort(params.costUsd));
-	}
-	const includeThinking =
-		params.thinkingTokens !== undefined && (!params.omitZeroTokenFields || params.thinkingTokens > 0);
-	const includeOutput =
-		params.outputTokens !== undefined && (!params.omitZeroTokenFields || params.outputTokens > 0);
-	return {
-		id: params.id,
-		turnIndex: params.turnIndex,
-		ttftMs,
-		thinkingMs,
-		outputMs,
-		toolMs,
-		...(params.tokensPerSec !== undefined ? { tokensPerSec: roundTps(params.tokensPerSec) } : {}),
-		...(includeThinking ? { thinkingTokens: Math.max(0, Math.round(params.thinkingTokens!)) } : {}),
-		...(includeOutput ? { outputTokens: Math.max(0, Math.round(params.outputTokens!)) } : {}),
-		toolCount: params.toolCount,
-		...(params.costUsd !== undefined ? { costUsd: roundUsd(params.costUsd) } : {}),
-		detail: cleanText(detailParts.join("  "), MAX_TURN_DETAIL_CHARS),
-	};
-}
-
-function sumSectionBytes(sections: Record<string, unknown> | undefined): number {
-	if (!sections || typeof sections !== "object") return 0;
-	let bytes = 0;
-	for (const val of Object.values(sections)) {
-		if (typeof val === "string") bytes += utf8Length(val);
-	}
-	return bytes;
-}
-
-const emptyUsageState = () => ({
-	input: 0,
-	output: 0,
-	thinking: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	costUsd: 0,
-	cacheSavedUsd: 0,
-	hasUsage: false,
-	hasCost: false,
-});
-
-const emptyLatestRequestUsage = () => ({
-	input: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	thinking: 0,
-	output: 0,
-	hasData: false,
-});
-
-function estimateMessageComposition(msg: unknown): SessionContextComposition {
-	const out = emptyComposition();
+function estimateMsgComp(msg: unknown): SessionContextComposition {
+	const out = emptyComp();
 	if (!msg || typeof msg !== "object") return out;
-	const rec = msg as {
-		role?: unknown;
-		content?: unknown;
-		summary?: unknown;
-		output?: unknown;
-		command?: unknown;
-		sections?: Record<string, unknown>;
-	};
-	const role = typeof rec.role === "string" ? rec.role : "";
-
-	if (role === "system") {
-		out.systemPrompt += measureContentTokens(rec.content).textTokens + Math.round(sumSectionBytes(rec.sections) / 4);
-		return out;
-	}
-
-	if (role === "user" || role === "compactionSummary" || role === "branchSummary" || role === "custom") {
-		const { textTokens, imageTokens } = measureContentTokens(rec.content);
-		out.userMessages += textTokens + imageTokens;
-		if (typeof rec.summary === "string") out.userMessages += estimateUtf8Tokens(rec.summary);
-		return out;
-	}
-
-	if (role === "toolResult" || role === "bashExecution") {
-		const { textTokens, imageTokens } = measureContentTokens(rec.content);
-		out.toolResults += textTokens + imageTokens;
-		if (typeof rec.command === "string") out.toolResults += estimateUtf8Tokens(rec.command);
-		if (typeof rec.output === "string") out.toolResults += estimateUtf8Tokens(rec.output);
-		return out;
-	}
-
-	if (role === "assistant") {
-		if (typeof rec.content === "string") {
-			out.assistantText += estimateUtf8Tokens(rec.content);
-			return out;
-		}
-		if (Array.isArray(rec.content)) {
-			let textBytes = 0;
-			let thinkBytes = 0;
-			let callBytes = 0;
-			for (const part of rec.content) {
+	const r = msg as { role?: unknown; content?: unknown; summary?: unknown; output?: unknown; command?: unknown; sections?: Record<string, unknown> };
+	if (r.role === "system") {
+		let secB = 0;
+		if (r.sections && typeof r.sections === "object") for (const v of Object.values(r.sections)) if (typeof v === "string") secB += utf8Length(v);
+		out.systemPrompt = measureContent(r.content) + Math.round(secB / 4);
+	} else if (r.role === "user" || r.role === "compactionSummary" || r.role === "branchSummary" || r.role === "custom") {
+		out.userMessages = measureContent(r.content) + (typeof r.summary === "string" ? estTokens(r.summary) : 0);
+	} else if (r.role === "toolResult" || r.role === "bashExecution") {
+		out.toolResults = measureContent(r.content) + (typeof r.command === "string" ? estTokens(r.command) : 0) + (typeof r.output === "string" ? estTokens(r.output) : 0);
+	} else if (r.role === "assistant") {
+		if (typeof r.content === "string") {
+			out.assistantText = estTokens(r.content);
+		} else if (Array.isArray(r.content)) {
+			let textB = 0, thinkB = 0, callB = 0;
+			for (const part of r.content) {
 				if (!part || typeof part !== "object") continue;
-				const block = part as { type?: unknown; text?: unknown; thinking?: unknown; name?: unknown; arguments?: unknown };
-				if (block.type === "thinking") {
-					if (typeof block.thinking === "string") thinkBytes += utf8Length(block.thinking);
-					else if (typeof block.text === "string") thinkBytes += utf8Length(block.text);
-				} else if (block.type === "toolCall") {
-					callBytes += TOOL_CALL_OVERHEAD_BYTES;
-					if (typeof block.name === "string") callBytes += utf8Length(block.name);
-					if (block.arguments !== undefined) callBytes += safeJsonByteLength(block.arguments);
-				} else if (block.type === "image") {
-					out.assistantText += IMAGE_TOKEN_ESTIMATE;
-				} else if (typeof block.text === "string") {
-					textBytes += utf8Length(block.text);
-				}
+				const b = part as { type?: unknown; text?: unknown; thinking?: unknown; name?: unknown; arguments?: unknown };
+				if (b.type === "thinking") thinkB += typeof b.thinking === "string" ? utf8Length(b.thinking) : typeof b.text === "string" ? utf8Length(b.text) : 0;
+				else if (b.type === "toolCall") callB += 32 + (typeof b.name === "string" ? utf8Length(b.name) : 0) + jsonBytes(b.arguments);
+				else if (b.type === "image") out.assistantText += IMAGE_TOKEN_ESTIMATE;
+				else if (typeof b.text === "string") textB += utf8Length(b.text);
 			}
-			if (textBytes > 0) out.assistantText += Math.round(textBytes / 4);
-			if (thinkBytes > 0) out.thinking += Math.round(thinkBytes / 4);
-			if (callBytes > 0) out.toolCalls += Math.round(callBytes / 4);
+			out.assistantText += textB > 0 ? Math.round(textB / 4) : 0;
+			out.thinking = thinkB > 0 ? Math.round(thinkB / 4) : 0;
+			out.toolCalls = callB > 0 ? Math.round(callB / 4) : 0;
 		}
 	}
 	return out;
 }
 
-/**
- * Estimates Magpie-style semantic context-window composition (`systemPrompt`, `toolDefinitions`,
- * `userMessages`, `assistantText`, `toolCalls`, `toolResults`, `thinking`) from a live `AgentSession`
- * without I/O, using WeakMap caching for tool schemas and settled messages.
- */
+/** Estimates semantic context composition from a live `AgentSession` without I/O. */
 export function estimateSessionContextComposition(session: unknown): SessionContextComposition | undefined {
 	if (!session || typeof session !== "object") return undefined;
 	const s = session as {
-		systemPrompt?: unknown;
-		messages?: readonly unknown[];
-		getActiveToolNames?: () => string[];
-		getAllTools?: () => readonly unknown[];
-		agent?: {
-			state?: {
-				systemPrompt?: unknown;
-				tools?: readonly unknown[];
-				messages?: readonly unknown[];
-			};
-		};
+		systemPrompt?: unknown; messages?: readonly unknown[];
+		getActiveToolNames?: () => string[]; getAllTools?: () => readonly unknown[];
+		agent?: { state?: { systemPrompt?: unknown; tools?: readonly unknown[]; messages?: readonly unknown[] } };
 	};
+	const totals = emptyComp();
+	const sys = typeof s.systemPrompt === "string" ? s.systemPrompt : typeof s.agent?.state?.systemPrompt === "string" ? s.agent.state.systemPrompt : undefined;
+	if (sys) totals.systemPrompt = estTokens(sys);
 
-	const totals = emptyComposition();
-
-	// 1. System prompt
-	if (typeof s.systemPrompt === "string") {
-		totals.systemPrompt = estimateUtf8Tokens(s.systemPrompt);
-	} else if (typeof s.agent?.state?.systemPrompt === "string") {
-		totals.systemPrompt = estimateUtf8Tokens(s.agent.state.systemPrompt);
-	}
-
-	// 2. Active declared tool definitions
 	if (Array.isArray(s.agent?.state?.tools)) {
-		totals.toolDefinitions = estimateToolListTokens(s.agent.state.tools);
+		const tools = s.agent.state.tools;
+		let tok = TOOL_LIST_CACHE.get(tools);
+		if (tok === undefined) {
+			tok = tools.reduce<number>((sum, t) => sum + estimateToolDefTokens(t), 0);
+			TOOL_LIST_CACHE.set(tools, tok);
+		}
+		totals.toolDefinitions = tok;
 	} else if (typeof s.getAllTools === "function") {
 		try {
 			const allTools = s.getAllTools();
 			if (Array.isArray(allTools) && allTools.length > 0) {
-				const activeNames = typeof s.getActiveToolNames === "function" ? new Set(s.getActiveToolNames()) : undefined;
-				let toolTokens = 0;
-				for (const tool of allTools) {
-					const name = tool && typeof tool === "object" ? (tool as { name?: unknown }).name : undefined;
-					if (activeNames && (typeof name !== "string" || !activeNames.has(name))) continue;
-					toolTokens += estimateSingleToolDefTokens(tool);
+				const active = typeof s.getActiveToolNames === "function" ? new Set(s.getActiveToolNames()) : undefined;
+				for (const t of allTools) {
+					const name = t && typeof t === "object" ? (t as { name?: unknown }).name : undefined;
+					if (!active || (typeof name === "string" && active.has(name))) totals.toolDefinitions += estimateToolDefTokens(t);
 				}
-				totals.toolDefinitions = toolTokens;
 			}
-		} catch {
-			// Best-effort tool estimation degrades gracefully if session is mid-teardown.
-		}
+		} catch { /* teardown safe */ }
 	}
 
-	// 3. Active context messages (cache settled messages; always re-measure the tail message in case it mutates live)
-	const messages = Array.isArray(s.agent?.state?.messages)
-		? s.agent.state.messages
-		: Array.isArray(s.messages)
-			? s.messages
-			: undefined;
+	const messages = Array.isArray(s.agent?.state?.messages) ? s.agent.state.messages : Array.isArray(s.messages) ? s.messages : undefined;
 	if (messages && messages.length > 0) {
-		const hadExplicitSystem = totals.systemPrompt > 0;
+		const includeSystem = totals.systemPrompt === 0;
 		const lastIdx = messages.length - 1;
 		for (let i = 0; i < messages.length; i++) {
 			const msg = messages[i];
 			if (!msg || typeof msg !== "object") continue;
-			let est: SessionContextComposition;
-			if (i < lastIdx) {
-				const cached = MESSAGE_COMPOSITION_CACHE.get(msg);
-				if (cached) {
-					est = cached;
-				} else {
-					est = estimateMessageComposition(msg);
-					MESSAGE_COMPOSITION_CACHE.set(msg, est);
-				}
-			} else {
-				est = estimateMessageComposition(msg);
+			let est = i < lastIdx ? MSG_COMP_CACHE.get(msg) : undefined;
+			if (!est) {
+				est = estimateMsgComp(msg);
+				if (i < lastIdx) MSG_COMP_CACHE.set(msg, est);
 			}
-			addMessageComposition(totals, est, !hadExplicitSystem);
+			if (includeSystem) totals.systemPrompt += est.systemPrompt;
+			totals.userMessages += est.userMessages;
+			totals.assistantText += est.assistantText;
+			totals.toolCalls += est.toolCalls;
+			totals.toolResults += est.toolResults;
+			totals.thinking += est.thinking;
 		}
 	}
-
-	return sumComposition(totals) > 0 ? totals : undefined;
+	return COMP_KEYS.reduce((a, k) => a + totals[k], 0) > 0 ? totals : undefined;
 }
 
-const MODEL_CONTEXT_WINDOW_SUFFIX_RE = /@(\d+(?:\.\d+)?)([km])(?:\b|[^a-z0-9])/i;
-
-/** Infers an explicit context-window size from model IDs carrying an `@500k` / `@1m` suffix. */
-export function inferContextWindowFromModelId(modelId?: string): number | undefined {
-	if (typeof modelId !== "string" || !modelId) return undefined;
-	const match = MODEL_CONTEXT_WINDOW_SUFFIX_RE.exec(modelId);
-	if (!match?.[1] || !match[2]) return undefined;
-	const num = Number(match[1]);
-	if (!Number.isFinite(num) || num <= 0) return undefined;
-	const mult = match[2].toLowerCase() === "m" ? 1_000_000 : 1_000;
-	return Math.round(num * mult);
-}
-
-/**
- * Estimates Magpie-style semantic context-window composition directly from persisted JSONL branch entries
- * (without waking an `AgentSession` worker), honoring the latest `compaction` boundary and the latest
- * `pi-extensions.context-snapshot` (`sections` + `tools`).
- */
-export function estimateBranchContextComposition(
-	entries: readonly unknown[],
-): { composition?: SessionContextComposition } {
-	const totals = emptyComposition();
-
-	let latestCompactionIdx = -1;
-	let latestCompactionFirstKeptId: string | undefined;
-	let latestCompactionSummary: string | undefined;
-	let latestSnapshot: { sections?: Record<string, unknown>; tools?: readonly unknown[] } | undefined;
-
-	for (let i = 0; i < entries.length; i++) {
-		const raw = entries[i];
-		if (!raw || typeof raw !== "object") continue;
-		const entry = raw as {
-			type?: unknown;
-			customType?: unknown;
-			data?: unknown;
-			summary?: unknown;
-			firstKeptEntryId?: unknown;
-		};
-		if (entry.type === "compaction") {
-			latestCompactionIdx = i;
-			latestCompactionFirstKeptId = typeof entry.firstKeptEntryId === "string" && entry.firstKeptEntryId ? entry.firstKeptEntryId : undefined;
-			latestCompactionSummary = typeof entry.summary === "string" && entry.summary.trim() ? entry.summary : undefined;
-		} else if (
-			entry.type === "custom" &&
-			entry.customType === "pi-extensions.context-snapshot" &&
-			entry.data &&
-			typeof entry.data === "object"
-		) {
-			latestSnapshot = entry.data as { sections?: Record<string, unknown>; tools?: readonly unknown[] };
-		}
-	}
-
-	if (latestSnapshot) {
-		const secBytes = sumSectionBytes(latestSnapshot.sections);
-		if (secBytes > 0) totals.systemPrompt += Math.round(secBytes / 4);
-		if (Array.isArray(latestSnapshot.tools) && latestSnapshot.tools.length > 0) {
-			totals.toolDefinitions += estimateToolListTokens(latestSnapshot.tools);
-		}
-	}
-
-	let startIdx = 0;
-	if (latestCompactionIdx >= 0) {
-		if (latestCompactionSummary) {
-			totals.userMessages += estimateUtf8Tokens(latestCompactionSummary);
-		}
-		startIdx = latestCompactionIdx + 1;
-		if (latestCompactionFirstKeptId) {
-			const keptIdx = entries.findIndex(
-				(item) => item && typeof item === "object" && (item as { id?: unknown }).id === latestCompactionFirstKeptId,
-			);
-			if (keptIdx >= 0 && keptIdx < latestCompactionIdx) {
-				startIdx = keptIdx;
-			}
-		}
-	}
-
-	const hadSnapshotSystem = totals.systemPrompt > 0;
-	for (let i = startIdx; i < entries.length; i++) {
-		if (i === latestCompactionIdx) continue;
-		const raw = entries[i];
-		if (!raw || typeof raw !== "object") continue;
-		const entry = raw as {
-			type?: unknown;
-			oversized?: unknown;
-			byteLength?: unknown;
-			message?: unknown;
-			summary?: unknown;
-			content?: unknown;
-		};
-		if (entry.oversized === true && typeof entry.byteLength === "number" && Number.isFinite(entry.byteLength) && entry.byteLength > 0) {
-			if (entry.type === "message") {
-				totals.toolResults += Math.round(entry.byteLength / 4);
-			}
-			continue;
-		}
-		if (entry.type === "message" && entry.message && typeof entry.message === "object") {
-			addMessageComposition(totals, estimateMessageComposition(entry.message), !hadSnapshotSystem);
-		} else if (entry.type === "branch_summary" && typeof entry.summary === "string") {
-			totals.userMessages += estimateUtf8Tokens(entry.summary);
-		} else if (entry.type === "custom_message" && entry.content !== undefined) {
-			const { textTokens, imageTokens } = measureContentTokens(entry.content);
-			totals.userMessages += textTokens + imageTokens;
-		}
-	}
-
-	return sumComposition(totals) > 0 ? { composition: totals } : {};
-}
-
-const COMPOSITION_KEYS = [
-	"systemPrompt",
-	"toolDefinitions",
-	"userMessages",
-	"assistantText",
-	"toolCalls",
-	"toolResults",
-	"thinking",
-] as const satisfies readonly (keyof SessionContextComposition)[];
-
-function normalizeSemanticComposition(raw: SessionContextComposition, targetTotal: number): SessionContextComposition {
-	const out = emptyComposition();
+function normalizeComposition(raw: SessionContextComposition, targetTotal: number): SessionContextComposition {
+	const out = emptyComp();
 	const target = nonNegInt(targetTotal);
-	if (target <= 0) return out;
-	let rawSum = 0;
-	for (const key of COMPOSITION_KEYS) {
-		rawSum += nonNegInt(raw[key]);
+	const rawSum = COMP_KEYS.reduce((a, k) => a + nonNegInt(raw[k]), 0);
+	if (target <= 0 || rawSum <= 0) return out;
+	let scaledSum = 0, maxKey: keyof SessionContextComposition = "systemPrompt", maxVal = -1;
+	for (const k of COMP_KEYS) {
+		const v = nonNegInt(raw[k]);
+		out[k] = v > 0 ? Math.round((v / rawSum) * target) : 0;
+		scaledSum += out[k];
+		if (v > maxVal) { maxVal = v; maxKey = k; }
 	}
-	if (rawSum <= 0) return out;
-
-	let scaledSum = 0;
-	let maxKey: keyof SessionContextComposition = "systemPrompt";
-	let maxVal = -1;
-	for (const key of COMPOSITION_KEYS) {
-		const v = nonNegInt(raw[key]);
-		const scaled = v > 0 ? Math.round((v / rawSum) * target) : 0;
-		out[key] = scaled;
-		scaledSum += scaled;
-		if (v > maxVal) {
-			maxVal = v;
-			maxKey = key;
-		}
-	}
-	const diff = target - scaledSum;
-	if (diff !== 0) {
-		out[maxKey] = Math.max(0, out[maxKey] + diff);
-	}
+	if (target !== scaledSum) out[maxKey] = Math.max(0, out[maxKey] + (target - scaledSum));
 	return out;
+}
+
+function computeGuardedTps(totalGenTokens: number, genMs: number, wallMs?: number): number | undefined {
+	if (totalGenTokens <= 0 || genMs <= 0) return undefined;
+	const effMs = genMs < MIN_FINAL_GEN_MS && (totalGenTokens * 1000) / genMs > BUFFERED_FLUSH_TPS_THRESHOLD && wallMs !== undefined && wallMs > genMs
+		? wallMs
+		: genMs;
+	const tps = roundTps((totalGenTokens * 1000) / effMs);
+	return tps > 0 ? tps : undefined;
+}
+
+function buildTurnTelemetry(p: {
+	id: string; turnIndex: number; ttftMs: number; thinkingMs: number; outputMs: number; toolMs: number;
+	tokensPerSec?: number; thinkingTokens?: number; outputTokens?: number; toolCount: number; toolNames: readonly string[]; costUsd?: number;
+}): AgentTurnTelemetry {
+	const ttftMs = Math.max(0, Math.round(p.ttftMs));
+	const thinkingMs = Math.max(0, Math.round(p.thinkingMs));
+	const outputMs = Math.max(0, Math.round(p.outputMs));
+	const toolMs = Math.max(0, Math.round(p.toolMs));
+	const parts = [`Turn #${p.turnIndex}`];
+	if (ttftMs > 0) parts.push(`TTFT ${fmtSec(ttftMs)}`);
+	if (thinkingMs > 0 || (p.thinkingTokens ?? 0) > 0) parts.push(`Thinking ${fmtSec(thinkingMs)}${p.thinkingTokens ? ` (${fmtTok(p.thinkingTokens)})` : ""}`);
+	if (outputMs > 0 || (p.outputTokens ?? 0) > 0) parts.push(`Output ${fmtSec(outputMs)}${p.tokensPerSec ? ` (${p.tokensPerSec} tok/s)` : ""}`);
+	if (p.toolCount > 0 || toolMs > 0) {
+		const names = [...new Set(p.toolNames)].slice(0, 2).join(" + ");
+		parts.push(`Tools ${fmtSec(toolMs)}${names ? ` (${names})` : ""}`);
+	}
+	if (p.costUsd !== undefined && p.costUsd > 0) parts.push(fmtCost(p.costUsd));
+	return {
+		id: p.id, turnIndex: p.turnIndex, ttftMs, thinkingMs, outputMs, toolMs, toolCount: p.toolCount,
+		...(p.tokensPerSec !== undefined ? { tokensPerSec: roundTps(p.tokensPerSec) } : {}),
+		...(p.thinkingTokens !== undefined ? { thinkingTokens: Math.max(0, Math.round(p.thinkingTokens)) } : {}),
+		...(p.outputTokens !== undefined ? { outputTokens: Math.max(0, Math.round(p.outputTokens)) } : {}),
+		...(p.costUsd !== undefined ? { costUsd: roundUsd(p.costUsd) } : {}),
+		detail: cleanText(parts.join("  "), MAX_TURN_DETAIL_CHARS),
+	};
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Live telemetry tracker
 
-interface ActiveToolCall {
-	callId: string;
-	name: string;
-	startedAt: number;
-	summary: string;
-	turnIndex: number;
-}
-
 interface ActiveTurnState {
-	id: string;
-	turnIndex: number;
-	startedAt: number;
-	firstTokenAt?: number;
-	streamAnchorAt?: number;
-	ttftMs: number;
-	thinkingStartedAt?: number;
-	thinkingMs: number;
-	outputStartedAt?: number;
-	outputMs: number;
-	toolMs: number;
-	activeToolCount: number;
-	toolIntervalStartedAt?: number;
-	toolIntervalMaxDurationMs: number;
-	toolCount: number;
-	toolNames: string[];
-	thinkingChars: number;
-	outputChars: number;
-	thinkingTokens?: number;
-	outputTokens?: number;
-	tokensPerSec?: number;
-	costUsd?: number;
-	usageFinalized: boolean;
+	id: string; turnIndex: number; startedAt: number; firstTokenAt?: number; streamAnchorAt?: number;
+	ttftMs: number; thinkingStartedAt?: number; thinkingMs: number; outputStartedAt?: number; outputMs: number;
+	toolMs: number; activeToolCount: number; toolIntervalStartedAt?: number; toolIntervalMaxDurationMs: number;
+	toolCount: number; toolNames: string[]; thinkingChars: number; outputChars: number;
+	thinkingTokens?: number; outputTokens?: number; tokensPerSec?: number; costUsd?: number; usageFinalized: boolean;
 }
 
-interface InternalToolStat {
-	name: string;
-	calls: number;
-	errors: number;
-	totalMs: number;
-}
-
-interface InternalChatroomState {
-	room: string;
-	unread: number;
-	peerCount: number;
-	lastSender?: string;
-	lastPreview?: string;
-	lastAt?: number;
-	isRep?: boolean;
-}
-
-export interface TelemetryContextInfo {
-	contextUsage?: AgentContextUsage;
-	contextWindow?: number;
-	composition?: SessionContextComposition;
-}
-
+export interface TelemetryContextInfo { contextUsage?: AgentContextUsage; contextWindow?: number; composition?: SessionContextComposition }
 export interface TelemetryTrackerOptions {
-	now?: () => number;
-	sparklineIntervalMs?: number;
-	modelCostProvider?: () => ModelCostLike | undefined;
-	contextProvider?: () => TelemetryContextInfo;
-	sessionIdProvider?: () => string | undefined;
+	now?: () => number; sparklineIntervalMs?: number;
+	modelCostProvider?: () => ModelCostLike | undefined; contextProvider?: () => TelemetryContextInfo;
 }
-
 export interface TelemetryEventInput {
-	type: string;
-	message?: unknown;
-	messages?: readonly unknown[];
-	assistantMessageEvent?: {
-		type?: string;
-		delta?: string;
-		contentIndex?: number;
-		content?: string;
-		message?: unknown;
-		error?: unknown;
-		partial?: unknown;
-	};
-	toolCallId?: string;
-	toolName?: string;
-	args?: unknown;
-	isError?: boolean;
-	durationMs?: number;
+	type: string; message?: unknown; messages?: readonly unknown[];
+	assistantMessageEvent?: { type?: string; delta?: string; contentIndex?: number; content?: string; message?: unknown; error?: unknown; partial?: unknown };
+	toolCallId?: string; toolName?: string; args?: unknown; isError?: boolean; durationMs?: number;
 }
+export interface TelemetryEventOutcome { durationMs?: number; isBarrier: boolean; changed: boolean }
 
-export interface TelemetryEventOutcome {
-	durationMs?: number;
-	isBarrier: boolean;
-	changed: boolean;
+function freshState() {
+	return {
+		turnCounter: 0, currentTurn: undefined as ActiveTurnState | undefined, completedTurns: [] as AgentTurnTelemetry[],
+		tokensPerSec: undefined as number | undefined, turnSmoothedTps: undefined as number | undefined, prevSmoothedTps: undefined as number | undefined,
+		lastRateAt: undefined as number | undefined, lastRateDtMs: 0, ttftMs: undefined as number | undefined,
+		sparkline: [] as number[], lastSparkAt: -Infinity, streamSamples: [] as Array<{ at: number; tokens: number }>,
+		usage: { input: 0, output: 0, thinking: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, costUsd: 0, cacheSavedUsd: 0, hasUsage: false, hasCost: false },
+		latestReq: { input: 0, cacheRead: 0, cacheWrite: 0, thinking: 0, output: 0, hasData: false },
+		activeTools: new Map<string, { callId: string; name: string; startedAt: number; summary: string }>(),
+		toolTotalCalls: 0, toolErrorCount: 0, toolTotalDurationMs: 0,
+		byTool: new Map<string, { name: string; calls: number; errors: number; totalMs: number }>(),
+		hotspots: [] as AgentToolHotspot[],
+	};
 }
 
 export class AgentTelemetryTracker {
@@ -945,1205 +435,409 @@ export class AgentTelemetryTracker {
 	#sparklineIntervalMs: number;
 	#modelCostProvider: () => ModelCostLike | undefined;
 	#contextProvider: () => TelemetryContextInfo;
-	#sessionIdProvider: () => string | undefined;
-
-	#turnCounter = 0;
-	#currentTurn: ActiveTurnState | undefined;
-	#completedTurns: AgentTurnTelemetry[] = [];
-
-	#tokensPerSec: number | undefined;
-	#turnSmoothedTps: number | undefined;
-	#prevSmoothedTps: number | undefined;
-	#lastRateAt: number | undefined;
-	#lastRateDtMs = 0;
-	#ttftMs: number | undefined;
-	#sparkline: number[] = [];
-	#lastSparkAt = -Infinity;
-	#streamSamples: Array<{ at: number; tokens: number }> = [];
-
-	#usage = emptyUsageState();
-	#latestRequestUsage = emptyLatestRequestUsage();
-
-	#activeTools = new Map<string, ActiveToolCall>();
-	#toolTotalCalls = 0;
-	#toolErrorCount = 0;
-	#toolTotalDurationMs = 0;
-	#byTool = new Map<string, InternalToolStat>();
-	#hotspots: AgentToolHotspot[] = [];
-
-	#chatrooms = new Map<string, InternalChatroomState>();
+	#s = freshState();
 
 	constructor(options: TelemetryTrackerOptions = {}) {
 		this.#now = options.now ?? (() => Date.now());
 		this.#sparklineIntervalMs = options.sparklineIntervalMs ?? DEFAULT_SPARKLINE_INTERVAL_MS;
 		this.#modelCostProvider = options.modelCostProvider ?? (() => undefined);
 		this.#contextProvider = options.contextProvider ?? (() => ({}));
-		this.#sessionIdProvider = options.sessionIdProvider ?? (() => undefined);
 	}
 
-	reset(options: { preserveChatrooms?: boolean } = {}): void {
-		this.#turnCounter = 0;
-		this.#currentTurn = undefined;
-		this.#completedTurns = [];
-		this.#tokensPerSec = undefined;
-		this.#turnSmoothedTps = undefined;
-		this.#prevSmoothedTps = undefined;
-		this.#lastRateAt = undefined;
-		this.#lastRateDtMs = 0;
-		this.#ttftMs = undefined;
-		this.#sparkline = [];
-		this.#lastSparkAt = -Infinity;
-		this.#streamSamples = [];
-		this.#usage = emptyUsageState();
-		this.#latestRequestUsage = emptyLatestRequestUsage();
-		this.#activeTools.clear();
-		this.#toolTotalCalls = 0;
-		this.#toolErrorCount = 0;
-		this.#toolTotalDurationMs = 0;
-		this.#byTool.clear();
-		this.#hotspots = [];
-		if (!options.preserveChatrooms) this.#chatrooms.clear();
-	}
+	reset(): void { this.#s = freshState(); }
 
-	/**
-	 * Seeds cumulative usage, per-turn waterfall timings (`pi-extensions.timing`), tool execution stats,
-	 * and latest context usage from persisted JSONL branch entries on resume/rebind or hibernated attach.
-	 */
-	seedFromEntries(entries: readonly unknown[], modelCost?: ModelCostLike): void {
-		const effectiveCost = modelCost ?? this.#modelCostProvider();
-
-		// Pass 1: index inline `pi-extensions.timing` entries by their `targetEntryId`.
-		const timingsByTargetId = new Map<
-			string,
-			{ sentAt?: number; responseAt?: number; firstTokenAt?: number; firstToken?: string }
-		>();
-		for (const rawEntry of entries) {
-			if (!rawEntry || typeof rawEntry !== "object") continue;
-			const entry = rawEntry as { type?: unknown; customType?: unknown; data?: unknown };
-			if (entry.type !== "custom" || entry.customType !== "pi-extensions.timing" || !entry.data || typeof entry.data !== "object") {
-				continue;
-			}
-			const data = entry.data as {
-				targetEntryId?: unknown;
-				sentAt?: unknown;
-				responseAt?: unknown;
-				firstTokenAt?: unknown;
-				firstToken?: unknown;
+	/** Restores cumulative telemetry from persisted `node.sqlite` `sessions.telemetry_summary_json` on wake. */
+	restoreSnapshot(snap: AgentTelemetrySnapshot | undefined): void {
+		this.reset();
+		if (!snap) return;
+		const s = this.#s;
+		if (typeof snap.tokensPerSec === "number" && Number.isFinite(snap.tokensPerSec) && snap.tokensPerSec > 0) s.tokensPerSec = roundTps(snap.tokensPerSec);
+		if (Array.isArray(snap.sparkline)) s.sparkline = snap.sparkline.filter((n): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0).slice(-MAX_SPARKLINE_SAMPLES);
+		if (typeof snap.ttftMs === "number" && Number.isFinite(snap.ttftMs) && snap.ttftMs >= 0) s.ttftMs = Math.round(snap.ttftMs);
+		if (snap.usage) {
+			s.usage = {
+				input: nonNegInt(snap.usage.input), output: nonNegInt(snap.usage.output), thinking: nonNegInt(snap.usage.thinking),
+				cacheRead: nonNegInt(snap.usage.cacheRead), cacheWrite: nonNegInt(snap.usage.cacheWrite), totalTokens: nonNegInt(snap.usage.totalTokens),
+				costUsd: nonNegFloat(snap.usage.costUsd), cacheSavedUsd: nonNegFloat(snap.usage.cacheSavedUsd),
+				hasUsage: true, hasCost: snap.usage.costUsd !== undefined,
 			};
-			if (typeof data.targetEntryId !== "string" || !data.targetEntryId) continue;
-			timingsByTargetId.set(data.targetEntryId, {
-				...(typeof data.sentAt === "number" && Number.isFinite(data.sentAt) ? { sentAt: data.sentAt } : {}),
-				...(typeof data.responseAt === "number" && Number.isFinite(data.responseAt) ? { responseAt: data.responseAt } : {}),
-				...(typeof data.firstTokenAt === "number" && Number.isFinite(data.firstTokenAt) ? { firstTokenAt: data.firstTokenAt } : {}),
-				...(typeof data.firstToken === "string" ? { firstToken: data.firstToken } : {}),
-			});
 		}
-
-		interface SeededTurn {
-			id: string;
-			turnIndex: number;
-			ttftMs: number;
-			thinkingMs: number;
-			outputMs: number;
-			toolMs: number;
-			tokensPerSec?: number;
-			thinkingTokens: number;
-			outputTokens: number;
-			toolCount: number;
-			toolNames: string[];
-			costUsd?: number;
-			lastToolResultAt?: number;
+		if (Array.isArray(snap.turns) && snap.turns.length > 0) {
+			s.completedTurns = snap.turns.slice(-MAX_TELEMETRY_TURNS).map((t) => ({ ...t }));
+			s.turnCounter = s.completedTurns.reduce((max, t) => Math.max(max, nonNegInt(t.turnIndex)), 0);
 		}
-
-		interface SeededPendingTool {
-			callId: string;
-			name: string;
-			summary: string;
-			turn: SeededTurn;
-		}
-
-		const seededTurns: SeededTurn[] = [];
-		const pendingTools = new Map<string, SeededPendingTool>();
-		let currentSeededTurn: SeededTurn | undefined;
-
-		// Pass 2: walk chronological branch entries to reconstruct usage, turns, and tool completions.
-		for (const rawEntry of entries) {
-			if (!rawEntry || typeof rawEntry !== "object") continue;
-			const entry = rawEntry as {
-				id?: unknown;
-				type?: unknown;
-				timestamp?: unknown;
-				message?: AssistantMessageLike & {
-					toolCallId?: unknown;
-					toolName?: unknown;
-					isError?: unknown;
-					timestamp?: unknown;
-				};
-			};
-			if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") continue;
-			const msg = entry.message;
-
-			if (msg.role === "assistant") {
-				const applied = this.#extractAndAccumulateUsage(msg, 0, effectiveCost);
-				const entryId = typeof entry.id === "string" ? entry.id : undefined;
-				const timing = entryId ? timingsByTargetId.get(entryId) : undefined;
-				const entryEndAt = parseTimestampMs(entry.timestamp);
-				const sentAt = timing?.sentAt ?? parseTimestampMs(msg.timestamp);
-				const firstTokenAt = timing?.firstTokenAt ?? timing?.responseAt;
-
-				// Extract any declared tool calls in this assistant message.
-				const callBlocks: Array<{ callId: string; name: string; summary: string }> = [];
-				if (Array.isArray(msg.content)) {
-					for (const part of msg.content) {
-						if (!part || typeof part !== "object") continue;
-						const block = part as { type?: unknown; id?: unknown; name?: unknown; arguments?: unknown };
-						if (block.type !== "toolCall") continue;
-						const callId =
-							typeof block.id === "string" && block.id.length > 0 ? block.id : `seed-tc-${this.#toolTotalCalls + callBlocks.length + 1}`;
-						const toolName = cleanText(block.name, 256) || "tool";
-						callBlocks.push({ callId, name: toolName, summary: summarizeToolArgs(toolName, block.arguments) });
-					}
-				}
-
-				if (!applied && callBlocks.length === 0) continue;
-
-				const turnIndex = ++this.#turnCounter;
-				let ttftMs = 0;
-				let thinkingMs = 0;
-				let outputMs = 0;
-				let tokensPerSec: number | undefined;
-
-				if (timing && sentAt !== undefined) {
-					if (firstTokenAt !== undefined && firstTokenAt >= sentAt && firstTokenAt - sentAt <= 3_600_000) {
-						ttftMs = Math.round(firstTokenAt - sentAt);
-						if (ttftMs > 0) this.#ttftMs = ttftMs;
-					}
-					let genMs = 0;
-					if (entryEndAt !== undefined) {
-						if (firstTokenAt !== undefined && entryEndAt > firstTokenAt && entryEndAt - firstTokenAt <= 86_400_000) {
-							genMs = Math.round(entryEndAt - firstTokenAt);
-						} else if (entryEndAt > sentAt && entryEndAt - sentAt <= 86_400_000) {
-							genMs = Math.max(0, Math.round(entryEndAt - sentAt - ttftMs));
-						}
-					}
-					const thinkingTokens = applied?.thinkingTokens ?? 0;
-					const outputTokens = applied?.outputTokens ?? 0;
-					if (genMs > 0) {
-						({ thinkingMs, outputMs } = splitGenerationDuration(genMs, thinkingTokens, outputTokens));
-						const wallMs = entryEndAt !== undefined && entryEndAt > sentAt ? Math.round(entryEndAt - sentAt) : undefined;
-						const tps = computeGuardedTps(thinkingTokens + outputTokens, genMs, wallMs);
-						if (tps !== undefined) {
-							tokensPerSec = tps;
-							this.#tokensPerSec = tps;
-							this.#sparkline.push(tps);
-							if (this.#sparkline.length > MAX_SPARKLINE_SAMPLES) this.#sparkline.shift();
-						}
-					}
-				}
-
-				const turn: SeededTurn = {
-					id: `t${turnIndex}`,
-					turnIndex,
-					ttftMs,
-					thinkingMs,
-					outputMs,
-					toolMs: 0,
-					...(tokensPerSec !== undefined ? { tokensPerSec } : {}),
-					thinkingTokens: applied?.thinkingTokens ?? 0,
-					outputTokens: applied?.outputTokens ?? 0,
-					toolCount: callBlocks.length,
-					toolNames: callBlocks.map((b) => b.name),
-					...(applied?.costUsd !== undefined ? { costUsd: applied.costUsd } : {}),
-					...(entryEndAt !== undefined ? { lastToolResultAt: entryEndAt } : {}),
-				};
-				seededTurns.push(turn);
-				currentSeededTurn = turn;
-				for (const call of callBlocks) {
-					pendingTools.set(call.callId, { ...call, turn });
-				}
-				continue;
+		if (snap.toolStats) {
+			s.toolTotalCalls = nonNegInt(snap.toolStats.totalCalls);
+			s.toolErrorCount = nonNegInt(snap.toolStats.errorCount);
+			s.toolTotalDurationMs = nonNegInt(snap.toolStats.totalDurationMs);
+			for (const e of snap.toolStats.byTool.slice(0, MAX_TOOL_STATS_BY_TOOL)) {
+				s.byTool.set(e.name, { name: e.name, calls: nonNegInt(e.calls), errors: nonNegInt(e.errors), totalMs: nonNegInt(e.totalMs) });
 			}
-
-			if (msg.role === "toolResult") {
-				const rawCallId = typeof msg.toolCallId === "string" && msg.toolCallId.length > 0 ? msg.toolCallId : undefined;
-				const pending = rawCallId ? pendingTools.get(rawCallId) : undefined;
-				if (rawCallId && pending) pendingTools.delete(rawCallId);
-				const ownerTurn = pending?.turn ?? currentSeededTurn;
-				const toolName = cleanText(msg.toolName, 256) || pending?.name || "tool";
-				const isError = msg.isError === true;
-				const resultAt = parseTimestampMs(entry.timestamp) ?? parseTimestampMs(msg.timestamp);
-				let durationMs = 0;
-				if (
-					ownerTurn &&
-					resultAt !== undefined &&
-					ownerTurn.lastToolResultAt !== undefined &&
-					resultAt >= ownerTurn.lastToolResultAt &&
-					resultAt - ownerTurn.lastToolResultAt <= 3_600_000
-				) {
-					durationMs = Math.round(resultAt - ownerTurn.lastToolResultAt);
-					ownerTurn.lastToolResultAt = resultAt;
-				}
-				if (ownerTurn) {
-					ownerTurn.toolMs += durationMs;
-					if (!pending) {
-						ownerTurn.toolCount += 1;
-						ownerTurn.toolNames.push(toolName);
-					}
-				}
-				this.#recordToolCompletion(
-					rawCallId ?? `seed-tr-${this.#toolTotalCalls + 1}`,
-					toolName,
-					pending?.summary ?? "",
-					durationMs,
-					isError,
-				);
-			}
-		}
-
-		for (const turn of seededTurns) {
-			this.#completedTurns.push(buildTurnTelemetry({ ...turn, omitZeroTokenFields: true }));
-		}
-		if (this.#completedTurns.length > MAX_TELEMETRY_TURNS) {
-			this.#completedTurns.splice(0, this.#completedTurns.length - MAX_TELEMETRY_TURNS);
+			s.hotspots = snap.toolStats.hotspots.slice(0, MAX_TOOL_HOTSPOTS).map((h) => ({ ...h }));
 		}
 	}
 
 	onEvent(event: TelemetryEventInput): TelemetryEventOutcome {
-		if (!event || typeof event.type !== "string") {
-			return { isBarrier: false, changed: false };
-		}
+		if (!event || typeof event.type !== "string") return { isBarrier: false, changed: false };
 		const now = this.#now();
-
+		const s = this.#s;
 		switch (event.type) {
-			case "turn_start": {
-				if (this.#currentTurn) {
-					this.#finalizeCurrentTurn(now);
-				}
+			case "turn_start":
+				if (s.currentTurn) this.#finalizeTurn(now);
 				this.#startTurn(now);
 				return { isBarrier: true, changed: true };
-			}
 			case "message_start": {
 				const msg = event.message as AssistantMessageLike | undefined;
-				if (msg?.role === "assistant" && !this.#currentTurn) {
-					this.#startTurn(now);
-					return { isBarrier: false, changed: true };
-				}
+				if (msg?.role === "assistant" && !s.currentTurn) { this.#startTurn(now); return { isBarrier: false, changed: true }; }
 				return { isBarrier: false, changed: false };
 			}
-			case "message_update": {
-				const changed = this.#handleMessageUpdate(event, now);
-				return { isBarrier: false, changed };
-			}
+			case "message_update":
+				return { isBarrier: false, changed: this.#onMessageUpdate(event, now) };
 			case "tool_execution_start": {
-				const callId = typeof event.toolCallId === "string" && event.toolCallId.length > 0 ? event.toolCallId : `tc-${now}-${this.#toolTotalCalls + 1}`;
+				const callId = typeof event.toolCallId === "string" && event.toolCallId ? event.toolCallId : `tc-${now}-${s.toolTotalCalls + 1}`;
 				const toolName = cleanText(event.toolName, 256) || "tool";
-				const turn = this.#currentTurn ?? this.#startTurn(now);
-				this.#closeGenerationPhases(turn, now);
-				this.#streamSamples = [];
+				const turn = s.currentTurn ?? this.#startTurn(now);
+				this.#closeGen(turn, now);
+				s.streamSamples = [];
 				turn.streamAnchorAt = undefined;
-				if (turn.activeToolCount === 0) {
-					turn.toolIntervalStartedAt = now;
-					turn.toolIntervalMaxDurationMs = 0;
-				}
+				if (turn.activeToolCount === 0) { turn.toolIntervalStartedAt = now; turn.toolIntervalMaxDurationMs = 0; }
 				turn.activeToolCount++;
 				turn.toolCount++;
 				turn.toolNames.push(toolName);
-				this.#activeTools.set(callId, {
-					callId,
-					name: toolName,
-					startedAt: now,
-					summary: summarizeToolArgs(toolName, event.args),
-					turnIndex: turn.turnIndex,
-				});
+				s.activeTools.set(callId, { callId, name: toolName, startedAt: now, summary: summarizeToolArgs(toolName, event.args) });
 				return { isBarrier: true, changed: true };
 			}
 			case "tool_execution_end": {
-				const callId = typeof event.toolCallId === "string" && event.toolCallId.length > 0 ? event.toolCallId : `tc-${now}-${this.#toolTotalCalls + 1}`;
-				const active = this.#activeTools.get(callId);
-				if (active) this.#activeTools.delete(callId);
+				const callId = typeof event.toolCallId === "string" && event.toolCallId ? event.toolCallId : `tc-${now}-${s.toolTotalCalls + 1}`;
+				const active = s.activeTools.get(callId);
+				if (active) s.activeTools.delete(callId);
 				const toolName = cleanText(event.toolName, 256) || active?.name || "tool";
-				const isError = event.isError === true;
-				const durationMs =
-					typeof event.durationMs === "number" && Number.isFinite(event.durationMs) && event.durationMs >= 0
-						? Math.round(event.durationMs)
-						: active
-							? Math.max(0, Math.round(now - active.startedAt))
-							: 0;
-
-				const turn = this.#currentTurn;
+				const durationMs = typeof event.durationMs === "number" && Number.isFinite(event.durationMs) && event.durationMs >= 0
+					? Math.round(event.durationMs) : active ? Math.max(0, Math.round(now - active.startedAt)) : 0;
+				const turn = s.currentTurn;
 				if (turn) {
-					if (durationMs > turn.toolIntervalMaxDurationMs) {
-						turn.toolIntervalMaxDurationMs = durationMs;
-					}
+					if (durationMs > turn.toolIntervalMaxDurationMs) turn.toolIntervalMaxDurationMs = durationMs;
 					if (turn.activeToolCount > 0) {
-						turn.activeToolCount--;
-						if (turn.activeToolCount === 0) {
-							const wallDelta = turn.toolIntervalStartedAt !== undefined ? Math.max(0, Math.round(now - turn.toolIntervalStartedAt)) : 0;
-							turn.toolMs += Math.max(wallDelta, turn.toolIntervalMaxDurationMs);
+						if (--turn.activeToolCount === 0) {
+							turn.toolMs += Math.max(turn.toolIntervalStartedAt !== undefined ? Math.max(0, Math.round(now - turn.toolIntervalStartedAt)) : 0, turn.toolIntervalMaxDurationMs);
 							turn.toolIntervalStartedAt = undefined;
 							turn.toolIntervalMaxDurationMs = 0;
 						}
-					} else {
-						turn.toolMs += durationMs;
-					}
+					} else turn.toolMs += durationMs;
 				}
-
-				this.#recordToolCompletion(callId, toolName, active?.summary ?? "", durationMs, isError);
+				this.#recordTool(callId, toolName, active?.summary ?? "", durationMs, event.isError === true);
 				return { durationMs, isBarrier: true, changed: true };
 			}
 			case "message_end": {
 				const msg = event.message as AssistantMessageLike | undefined;
-				if (msg?.role === "assistant") {
-					const turn = this.#currentTurn;
-					if (turn) {
-						this.#closeGenerationPhases(turn, now);
-						if (!turn.usageFinalized) {
-							this.#applyTurnMessageUsage(turn, msg, now);
-						}
-						return { isBarrier: true, changed: true };
-					}
-					// Out-of-turn assistant message still updates cumulative usage.
-					if (this.#extractAndAccumulateUsage(msg, 0, this.#modelCostProvider())) {
-						return { isBarrier: true, changed: true };
-					}
+				if (msg?.role !== "assistant") return { isBarrier: false, changed: false };
+				if (s.currentTurn) {
+					this.#closeGen(s.currentTurn, now);
+					if (!s.currentTurn.usageFinalized) this.#applyTurnUsage(s.currentTurn, msg, now);
+					return { isBarrier: true, changed: true };
 				}
-				return { isBarrier: false, changed: false };
+				const applied = Boolean(this.#accumulateUsage(msg, 0));
+				return { isBarrier: applied, changed: applied };
 			}
 			case "turn_end": {
 				const msg = event.message as AssistantMessageLike | undefined;
-				if (this.#currentTurn) {
-					if (msg?.role === "assistant" && !this.#currentTurn.usageFinalized) {
-						this.#applyTurnMessageUsage(this.#currentTurn, msg, now);
-					}
-					this.#finalizeCurrentTurn(now);
+				if (s.currentTurn) {
+					if (msg?.role === "assistant" && !s.currentTurn.usageFinalized) this.#applyTurnUsage(s.currentTurn, msg, now);
+					this.#finalizeTurn(now);
 					return { isBarrier: true, changed: true };
 				}
-				if (msg?.role === "assistant" && this.#extractAndAccumulateUsage(msg, 0, this.#modelCostProvider())) {
-					return { isBarrier: true, changed: true };
-				}
-				return { isBarrier: true, changed: false };
+				return { isBarrier: true, changed: Boolean(msg?.role === "assistant" && this.#accumulateUsage(msg, 0)) };
 			}
 			case "agent_end":
 			case "agent_settled": {
-				if (this.#currentTurn) {
-					if (!this.#currentTurn.usageFinalized && Array.isArray(event.messages)) {
-						for (let i = event.messages.length - 1; i >= 0; i--) {
-							const candidate = event.messages[i] as AssistantMessageLike | undefined;
-							if (candidate?.role === "assistant") {
-								this.#applyTurnMessageUsage(this.#currentTurn, candidate, now);
-								break;
-							}
-						}
+				if (!s.currentTurn) return { isBarrier: true, changed: false };
+				if (!s.currentTurn.usageFinalized && Array.isArray(event.messages)) {
+					for (let i = event.messages.length - 1; i >= 0; i--) {
+						const c = event.messages[i] as AssistantMessageLike | undefined;
+						if (c?.role === "assistant") { this.#applyTurnUsage(s.currentTurn, c, now); break; }
 					}
-					this.#finalizeCurrentTurn(now);
-					return { isBarrier: true, changed: true };
 				}
-				return { isBarrier: true, changed: false };
-			}
-			case "compaction_end": {
+				this.#finalizeTurn(now);
 				return { isBarrier: true, changed: true };
 			}
+			case "compaction_end":
+				return { isBarrier: true, changed: true };
 			default:
 				return { isBarrier: false, changed: false };
 		}
 	}
 
-	// -----------------------------------------------------------------------------------------------------------
-	// Relay chatroom ingestion (best-effort, non-blocking)
-
-	#upsertRelayRoom(raw: unknown, selfSessionId: string | undefined): { room: string; changed: boolean } | undefined {
-		const parsed = this.#parseRelayRoomObject(raw, selfSessionId);
-		if (!parsed) return undefined;
-		const prev = this.#chatrooms.get(parsed.room);
-		const next: InternalChatroomState = {
-			room: parsed.room,
-			unread: prev?.unread ?? 0,
-			peerCount: parsed.peerCount,
-			...(parsed.lastSender ? { lastSender: parsed.lastSender } : prev?.lastSender ? { lastSender: prev.lastSender } : {}),
-			...(parsed.lastPreview ? { lastPreview: parsed.lastPreview } : prev?.lastPreview ? { lastPreview: prev.lastPreview } : {}),
-			...(parsed.lastAt !== undefined ? { lastAt: parsed.lastAt } : prev?.lastAt !== undefined ? { lastAt: prev.lastAt } : {}),
-			...(parsed.isRep !== undefined ? { isRep: parsed.isRep } : {}),
-		};
-		if (prev && chatroomStateEqual(prev, next)) return { room: parsed.room, changed: false };
-		this.#chatrooms.set(parsed.room, next);
-		return { room: parsed.room, changed: true };
-	}
-
-	ingestRelayRooms(rooms: readonly unknown[], selfSessionId = this.#sessionIdProvider()): boolean {
-		if (!Array.isArray(rooms)) return false;
-		const seen = new Set<string>();
-		let changed = false;
-		for (const item of rooms) {
-			const res = this.#upsertRelayRoom(item, selfSessionId);
-			if (!res) continue;
-			seen.add(res.room);
-			if (res.changed) changed = true;
-		}
-		for (const existing of [...this.#chatrooms.keys()]) {
-			if (!seen.has(existing)) {
-				this.#chatrooms.delete(existing);
-				changed = true;
-			}
-		}
-		return changed;
-	}
-
-	ingestRelayRoom(room: unknown, selfSessionId = this.#sessionIdProvider()): boolean {
-		return this.#upsertRelayRoom(room, selfSessionId)?.changed ?? false;
-	}
-
-	ingestRelayHttpReply(path: string | undefined, value: unknown, selfSessionId = this.#sessionIdProvider()): boolean {
-		if (!value || typeof value !== "object") return false;
-		const rec = value as Record<string, unknown>;
-		const cleanPath = typeof path === "string" ? path.split("?")[0] ?? "" : "";
-		if (Array.isArray(rec.items) && (cleanPath === "" || cleanPath.endsWith("/rooms"))) {
-			const hasRooms = rec.items.some((item) => item && typeof item === "object" && typeof (item as { name?: unknown }).name === "string");
-			if (hasRooms || cleanPath.endsWith("/rooms")) {
-				return this.ingestRelayRooms(rec.items, selfSessionId);
-			}
-		}
-		if (rec.room && typeof rec.room === "object") {
-			const changed = this.ingestRelayRoom(rec.room, selfSessionId);
-			const roomName = normalizeChatroomName((rec.room as { name?: unknown }).name);
-			// Reading a room detail clears local unread count for that room.
-			if (roomName && Array.isArray(rec.messages)) {
-				const existing = this.#chatrooms.get(roomName);
-				if (existing && existing.unread > 0) {
-					existing.unread = 0;
-					return true;
-				}
-			}
-			return changed;
-		}
-		return false;
-	}
-
-	ingestRelayFrame(
-		frame: Record<string, unknown>,
-		direction: "in" | "out",
-		selfSessionId = this.#sessionIdProvider(),
-	): boolean {
-		if (!frame || typeof frame !== "object") return false;
-		const type = frame.type;
-		if (type === "room" && typeof frame.room === "string") {
-			const room = normalizeChatroomName(frame.room);
-			if (!room) return false;
-			const existing = this.#chatrooms.get(room) ?? { room, unread: 0, peerCount: 1 };
-			const isRep = typeof frame.representative === "string" && selfSessionId ? frame.representative === selfSessionId : false;
-			const next: InternalChatroomState = { ...existing, isRep };
-			if (this.#chatrooms.has(room) && chatroomStateEqual(existing, next)) return false;
-			this.#chatrooms.set(room, next);
-			return true;
-		}
-		if (type === "message" || (direction === "out" && type === "send")) {
-			const rawRoom = typeof frame.room === "string" ? frame.room : undefined;
-			const room = normalizeChatroomName(rawRoom);
-			if (!room) return false;
-			const existing = this.#chatrooms.get(room) ?? { room, unread: 0, peerCount: 1 };
-			const lastPreview = cleanText(frame.text, MAX_CHATROOM_PREVIEW_CHARS);
-			const lastAt = parseTimestampMs(frame.sentAt) ?? this.#now();
-			const lastSender = direction === "out" ? "you" : extractSenderLabel(frame.from);
-			this.#chatrooms.set(room, {
-				...existing,
-				unread: direction === "in" ? existing.unread + 1 : 0,
-				...(lastSender ? { lastSender } : {}),
-				...(lastPreview ? { lastPreview } : {}),
-				lastAt,
-			});
-			return true;
-		}
-		return false;
-	}
-
-	mergeWorkspaceRooms(rooms: readonly string[]): boolean {
-		let changed = false;
-		for (const raw of rooms) {
-			const room = normalizeChatroomName(raw);
-			if (!room || this.#chatrooms.has(room)) continue;
-			this.#chatrooms.set(room, { room, unread: 0, peerCount: 1 });
-			changed = true;
-		}
-		return changed;
-	}
-
-	// -----------------------------------------------------------------------------------------------------------
-	// Snapshot builder
-
 	snapshot(): AgentTelemetrySnapshot | undefined {
 		const now = this.#now();
+		const s = this.#s;
 		const snap: AgentTelemetrySnapshot = {};
-		let populated = false;
+		if (s.tokensPerSec !== undefined) snap.tokensPerSec = roundTps(s.tokensPerSec);
+		if (s.sparkline.length > 0) snap.sparkline = s.sparkline.slice(-MAX_SPARKLINE_SAMPLES);
+		if (s.ttftMs !== undefined) snap.ttftMs = Math.max(0, Math.round(s.ttftMs));
 
-		if (this.#tokensPerSec !== undefined) {
-			snap.tokensPerSec = roundTps(this.#tokensPerSec);
-			populated = true;
-		}
-		if (this.#sparkline.length > 0) {
-			snap.sparkline = this.#sparkline.slice(-MAX_SPARKLINE_SAMPLES);
-			populated = true;
-		}
-		if (this.#ttftMs !== undefined) {
-			snap.ttftMs = Math.max(0, Math.round(this.#ttftMs));
-			populated = true;
-		}
-
-		const inflightThinking =
-			this.#currentTurn && !this.#currentTurn.usageFinalized ? Math.round(this.#currentTurn.thinkingChars / 4) : 0;
-		const inflightOutput =
-			this.#currentTurn && !this.#currentTurn.usageFinalized ? Math.round(this.#currentTurn.outputChars / 4) : 0;
-
-		if (this.#usage.hasUsage || inflightThinking > 0 || inflightOutput > 0) {
-			const thinking = this.#usage.thinking + inflightThinking;
-			const output = this.#usage.output + inflightOutput;
-			const input = this.#usage.input;
-			const cacheRead = this.#usage.cacheRead;
-			const cacheWrite = this.#usage.cacheWrite;
-			const totalTokens = Math.max(this.#usage.totalTokens + inflightThinking + inflightOutput, input + output + thinking + cacheRead + cacheWrite);
-			const usage: AgentUsageTelemetry = {
-				input,
-				output,
-				thinking,
-				cacheRead,
-				cacheWrite,
-				totalTokens,
-				...(this.#usage.hasCost ? { costUsd: roundUsd(this.#usage.costUsd) } : {}),
-				...(this.#usage.cacheSavedUsd > 0 ? { cacheSavedUsd: roundUsd(this.#usage.cacheSavedUsd) } : {}),
+		const inflightThink = s.currentTurn && !s.currentTurn.usageFinalized ? Math.round(s.currentTurn.thinkingChars / 4) : 0;
+		const inflightOut = s.currentTurn && !s.currentTurn.usageFinalized ? Math.round(s.currentTurn.outputChars / 4) : 0;
+		if (s.usage.hasUsage || inflightThink > 0 || inflightOut > 0) {
+			const thinking = s.usage.thinking + inflightThink;
+			const output = s.usage.output + inflightOut;
+			const { input, cacheRead, cacheWrite } = s.usage;
+			snap.usage = {
+				input, output, thinking, cacheRead, cacheWrite,
+				totalTokens: Math.max(s.usage.totalTokens + inflightThink + inflightOut, input + output + thinking + cacheRead + cacheWrite),
+				...(s.usage.hasCost ? { costUsd: roundUsd(s.usage.costUsd) } : {}),
+				...(s.usage.cacheSavedUsd > 0 ? { cacheSavedUsd: roundUsd(s.usage.cacheSavedUsd) } : {}),
 			};
-			snap.usage = usage;
-			populated = true;
 		}
 
-		const contextBreakdown = this.#buildContextBreakdown(inflightThinking, inflightOutput);
-		if (contextBreakdown) {
-			snap.contextBreakdown = contextBreakdown;
-			populated = true;
-		}
+		const contextBreakdown = this.#buildContextBreakdown(inflightThink, inflightOut);
+		if (contextBreakdown) snap.contextBreakdown = contextBreakdown;
 
-		const turns = this.#buildTurnsSnapshot(now);
-		if (turns.length > 0) {
-			snap.turns = turns;
-			populated = true;
-		}
+		const turns = [...s.completedTurns];
+		if (s.currentTurn) turns.push(this.#materializeTurn(s.currentTurn, now, true));
+		if (turns.length > 0) snap.turns = turns.slice(-MAX_TELEMETRY_TURNS);
 
-		if (this.#toolTotalCalls > 0) {
-			const byTool: AgentToolStatEntry[] = [...this.#byTool.values()]
-				.sort((a, b) => b.totalMs - a.totalMs || b.calls - a.calls || a.name.localeCompare(b.name))
-				.slice(0, MAX_TOOL_STATS_BY_TOOL)
-				.map((entry) => ({
-					name: entry.name,
-					calls: entry.calls,
-					errors: entry.errors,
-					totalMs: Math.max(0, Math.round(entry.totalMs)),
-				}));
-			const toolStats: AgentToolStats = {
-				totalCalls: this.#toolTotalCalls,
-				errorCount: this.#toolErrorCount,
-				totalDurationMs: Math.max(0, Math.round(this.#toolTotalDurationMs)),
-				byTool,
-				hotspots: this.#hotspots.slice(0, MAX_TOOL_HOTSPOTS).map((h) => ({ ...h })),
+		if (s.toolTotalCalls > 0) {
+			snap.toolStats = {
+				totalCalls: s.toolTotalCalls,
+				errorCount: s.toolErrorCount,
+				totalDurationMs: Math.max(0, Math.round(s.toolTotalDurationMs)),
+				byTool: [...s.byTool.values()]
+					.sort((a, b) => b.totalMs - a.totalMs || b.calls - a.calls || a.name.localeCompare(b.name))
+					.slice(0, MAX_TOOL_STATS_BY_TOOL)
+					.map((e) => ({ name: e.name, calls: e.calls, errors: e.errors, totalMs: Math.max(0, Math.round(e.totalMs)) })),
+				hotspots: s.hotspots.slice(0, MAX_TOOL_HOTSPOTS).map((h) => ({ ...h })),
 			};
-			snap.toolStats = toolStats;
-			populated = true;
 		}
-
-		if (this.#chatrooms.size > 0) {
-			snap.chatrooms = [...this.#chatrooms.values()]
-				.sort((a, b) => b.unread - a.unread || (b.lastAt ?? 0) - (a.lastAt ?? 0) || a.room.localeCompare(b.room))
-				.slice(0, MAX_CHATROOMS)
-				.map((room) => ({
-					room: room.room,
-					unread: room.unread,
-					peerCount: room.peerCount,
-					...(room.lastSender ? { lastSender: room.lastSender } : {}),
-					...(room.lastPreview ? { lastPreview: room.lastPreview } : {}),
-					...(room.lastAt !== undefined ? { lastAt: room.lastAt } : {}),
-					...(room.isRep !== undefined ? { isRep: room.isRep } : {}),
-				}));
-			populated = true;
-		}
-
-		return populated ? snap : undefined;
+		return Object.keys(snap).length > 0 ? snap : undefined;
 	}
 
-	// -----------------------------------------------------------------------------------------------------------
-	// Internal lifecycle helpers
-
 	#startTurn(now: number): ActiveTurnState {
-		const turnIndex = ++this.#turnCounter;
+		const s = this.#s;
+		const turnIndex = ++s.turnCounter;
 		const turn: ActiveTurnState = {
-			id: `turn-${turnIndex}`,
-			turnIndex,
-			startedAt: now,
-			ttftMs: 0,
-			thinkingMs: 0,
-			outputMs: 0,
-			toolMs: 0,
-			activeToolCount: 0,
-			toolIntervalMaxDurationMs: 0,
-			toolCount: 0,
-			toolNames: [],
-			thinkingChars: 0,
-			outputChars: 0,
-			usageFinalized: false,
+			id: `turn-${turnIndex}`, turnIndex, startedAt: now, ttftMs: 0, thinkingMs: 0, outputMs: 0, toolMs: 0,
+			activeToolCount: 0, toolIntervalMaxDurationMs: 0, toolCount: 0, toolNames: [], thinkingChars: 0, outputChars: 0, usageFinalized: false,
 		};
-		this.#currentTurn = turn;
-		this.#streamSamples = [];
-		this.#turnSmoothedTps = undefined;
-		this.#prevSmoothedTps = undefined;
-		this.#lastRateAt = undefined;
-		this.#lastRateDtMs = 0;
+		s.currentTurn = turn;
+		s.streamSamples = [];
+		s.turnSmoothedTps = s.prevSmoothedTps = s.lastRateAt = undefined;
+		s.lastRateDtMs = 0;
 		return turn;
 	}
 
-	#handleMessageUpdate(event: TelemetryEventInput, now: number): boolean {
+	#onMessageUpdate(event: TelemetryEventInput, now: number): boolean {
 		const ame = event.assistantMessageEvent;
 		const kind = typeof ame?.type === "string" ? ame.type : undefined;
-		if (!kind) return false;
+		if (!kind || kind === "start") return false;
 		const delta = typeof ame?.delta === "string" ? ame.delta : "";
-		const turn = this.#currentTurn ?? this.#startTurn(now);
+		const turn = this.#s.currentTurn ?? this.#startTurn(now);
 
-		switch (kind) {
-			case "start":
-				return false;
-			case "thinking_start":
-			case "thinking_delta": {
-				this.#recordFirstToken(turn, now);
-				this.#closeOutputPhase(turn, now);
-				if (turn.thinkingStartedAt === undefined) turn.thinkingStartedAt = now;
-				if (turn.streamAnchorAt === undefined) turn.streamAnchorAt = now;
-				if (kind === "thinking_delta" && delta.length > 0) {
-					turn.thinkingChars += delta.length;
-					this.#recordStreamDelta(turn, now, utf8Length(delta) / 4);
-				}
-				return true;
-			}
-			case "thinking_end":
-				this.#closeThinkingPhase(turn, now);
-				return true;
-			case "text_start":
-			case "toolcall_start":
-			case "text_delta":
-			case "toolcall_delta": {
-				this.#recordFirstToken(turn, now);
-				this.#closeThinkingPhase(turn, now);
-				if (turn.outputStartedAt === undefined) turn.outputStartedAt = now;
-				if (turn.streamAnchorAt === undefined) turn.streamAnchorAt = now;
-				if ((kind === "text_delta" || kind === "toolcall_delta") && delta.length > 0) {
-					turn.outputChars += delta.length;
-					this.#recordStreamDelta(turn, now, utf8Length(delta) / 4);
-				}
-				return true;
-			}
-			case "text_end":
-			case "toolcall_end":
-				this.#closeOutputPhase(turn, now);
-				return true;
-			case "done":
-			case "error": {
-				this.#closeGenerationPhases(turn, now);
-				const finalMsg = (ame?.message ?? ame?.error) as AssistantMessageLike | undefined;
-				if (finalMsg && !turn.usageFinalized) {
-					this.#applyTurnMessageUsage(turn, finalMsg, now);
-				}
-				return true;
-			}
-			default:
-				return false;
+		if (kind === "thinking_start" || kind === "thinking_delta") {
+			this.#markFirstToken(turn, now);
+			this.#closeOutput(turn, now);
+			turn.thinkingStartedAt ??= now;
+			turn.streamAnchorAt ??= now;
+			if (kind === "thinking_delta" && delta.length > 0) { turn.thinkingChars += delta.length; this.#recordDelta(turn, now, utf8Length(delta) / 4); }
+			return true;
 		}
+		if (kind === "thinking_end") { this.#closeThinking(turn, now); return true; }
+		if (kind === "text_start" || kind === "toolcall_start" || kind === "text_delta" || kind === "toolcall_delta") {
+			this.#markFirstToken(turn, now);
+			this.#closeThinking(turn, now);
+			turn.outputStartedAt ??= now;
+			turn.streamAnchorAt ??= now;
+			if ((kind === "text_delta" || kind === "toolcall_delta") && delta.length > 0) { turn.outputChars += delta.length; this.#recordDelta(turn, now, utf8Length(delta) / 4); }
+			return true;
+		}
+		if (kind === "text_end" || kind === "toolcall_end") { this.#closeOutput(turn, now); return true; }
+		if (kind === "done" || kind === "error") {
+			this.#closeGen(turn, now);
+			const finalMsg = (ame?.message ?? ame?.error) as AssistantMessageLike | undefined;
+			if (finalMsg && !turn.usageFinalized) this.#applyTurnUsage(turn, finalMsg, now);
+			return true;
+		}
+		return false;
 	}
 
-	#recordFirstToken(turn: ActiveTurnState, now: number): void {
+	#markFirstToken(turn: ActiveTurnState, now: number): void {
 		if (turn.firstTokenAt !== undefined) return;
 		turn.firstTokenAt = now;
-		turn.ttftMs = Math.max(0, Math.round(now - turn.startedAt));
-		this.#ttftMs = turn.ttftMs;
+		this.#s.ttftMs = turn.ttftMs = Math.max(0, Math.round(now - turn.startedAt));
 	}
-
-	#closeThinkingPhase(turn: ActiveTurnState, now: number): void {
-		if (turn.thinkingStartedAt === undefined) return;
-		turn.thinkingMs += Math.max(0, Math.round(now - turn.thinkingStartedAt));
-		turn.thinkingStartedAt = undefined;
+	#closeThinking(turn: ActiveTurnState, now: number): void {
+		if (turn.thinkingStartedAt !== undefined) { turn.thinkingMs += Math.max(0, Math.round(now - turn.thinkingStartedAt)); turn.thinkingStartedAt = undefined; }
 	}
-
-	#closeOutputPhase(turn: ActiveTurnState, now: number): void {
-		if (turn.outputStartedAt === undefined) return;
-		turn.outputMs += Math.max(0, Math.round(now - turn.outputStartedAt));
-		turn.outputStartedAt = undefined;
+	#closeOutput(turn: ActiveTurnState, now: number): void {
+		if (turn.outputStartedAt !== undefined) { turn.outputMs += Math.max(0, Math.round(now - turn.outputStartedAt)); turn.outputStartedAt = undefined; }
 	}
+	#closeGen(turn: ActiveTurnState, now: number): void { this.#closeThinking(turn, now); this.#closeOutput(turn, now); }
 
-	#closeGenerationPhases(turn: ActiveTurnState, now: number): void {
-		this.#closeThinkingPhase(turn, now);
-		this.#closeOutputPhase(turn, now);
-	}
-
-	#recordStreamDelta(turn: ActiveTurnState, now: number, deltaTokens: number): void {
+	#recordDelta(turn: ActiveTurnState, now: number, deltaTokens: number): void {
 		if (deltaTokens <= 0) return;
-		if (turn.streamAnchorAt === undefined) {
-			turn.streamAnchorAt = turn.firstTokenAt ?? now;
-		}
+		const s = this.#s;
+		turn.streamAnchorAt ??= turn.firstTokenAt ?? now;
 		const cutoff = now - STREAM_RATE_WINDOW_MS;
-		while (this.#streamSamples.length > 0 && this.#streamSamples[0]!.at < cutoff) {
-			this.#streamSamples.shift();
-		}
-		// If a long pause (>= 2s) evicted every prior sample, start a fresh burst anchor at `now`
-		// so the first resuming chunk neither collapses to 1 tok/s nor causes a 1ms-later 7000 tok/s spike.
-		if (
-			this.#streamSamples.length === 0 &&
-			turn.streamAnchorAt !== undefined &&
-			now - turn.streamAnchorAt >= STREAM_RATE_WINDOW_MS
-		) {
-			turn.streamAnchorAt = now;
-		}
-		this.#streamSamples.push({ at: now, tokens: deltaTokens });
+		while (s.streamSamples.length > 0 && s.streamSamples[0]!.at < cutoff) s.streamSamples.shift();
+		if (s.streamSamples.length === 0 && now - turn.streamAnchorAt >= STREAM_RATE_WINDOW_MS) turn.streamAnchorAt = now;
+		s.streamSamples.push({ at: now, tokens: deltaTokens });
 
-		// Require a minimum elapsed burst window before reporting live throughput so coalesced
-		// 1-2ms TCP SSE bursts never produce thousands of tok/s spikes.
-		const burstElapsedMs = Math.max(0, now - turn.streamAnchorAt);
-		if (burstElapsedMs < MIN_LIVE_RATE_WINDOW_MS) {
-			return;
-		}
+		const burstMs = Math.max(0, now - turn.streamAnchorAt);
+		if (burstMs < MIN_LIVE_RATE_WINDOW_MS) return;
+		const effMs = Math.min(burstMs, STREAM_RATE_WINDOW_MS);
+		const tokens = s.streamSamples.reduce((sum, x) => sum + x.tokens, 0);
+		if (effMs <= 0 || tokens <= 0) return;
 
-		// Fixed trailing window denominator (`min(burstElapsedMs, 2000ms)`) ensures both chunked
-		// bursts and post-pause resumptions reflect real trailing throughput without divide-by-1ms
-		// explosions or single-chunk-over-entire-turn collapses.
-		const effectiveMs = Math.min(burstElapsedMs, STREAM_RATE_WINDOW_MS);
-		let tokensInWindow = 0;
-		for (const sample of this.#streamSamples) {
-			tokensInWindow += sample.tokens;
-		}
-		if (effectiveMs <= 0 || tokensInWindow <= 0) return;
-
-		const rawTps = (tokensInWindow * 1000) / effectiveMs;
-		const emaBlend = (prev: number | undefined, dtMs: number): number => {
-			if (prev === undefined || dtMs <= 0) return rawTps;
-			const alpha = Math.min(MAX_STREAM_RATE_EMA_ALPHA, 1 - Math.exp(-dtMs / STREAM_RATE_EMA_TAU_MS));
-			return prev * (1 - alpha) + rawTps * alpha;
-		};
-		if (this.#lastRateAt === undefined) {
-			this.#prevSmoothedTps = undefined;
-			this.#lastRateAt = now;
-			this.#lastRateDtMs = 0;
-		} else if (now > this.#lastRateAt) {
-			this.#prevSmoothedTps = this.#turnSmoothedTps;
-			this.#lastRateDtMs = now - this.#lastRateAt;
-			this.#lastRateAt = now;
-		}
-		// Same-millisecond TCP bursts reuse prior timestamp's anchor so chunk slicing never over-compounds EMA.
-		const smoothedTps = emaBlend(this.#prevSmoothedTps, this.#lastRateDtMs);
-		this.#turnSmoothedTps = smoothedTps;
-
-		const tps = roundTps(smoothedTps);
+		const rawTps = (tokens * 1000) / effMs;
+		if (s.lastRateAt === undefined) { s.prevSmoothedTps = undefined; s.lastRateAt = now; s.lastRateDtMs = 0; }
+		else if (now > s.lastRateAt) { s.prevSmoothedTps = s.turnSmoothedTps; s.lastRateDtMs = now - s.lastRateAt; s.lastRateAt = now; }
+		const alpha = s.lastRateDtMs > 0 ? Math.min(MAX_STREAM_RATE_EMA_ALPHA, 1 - Math.exp(-s.lastRateDtMs / STREAM_RATE_EMA_TAU_MS)) : 1;
+		s.turnSmoothedTps = s.prevSmoothedTps === undefined || s.lastRateDtMs <= 0 ? rawTps : s.prevSmoothedTps * (1 - alpha) + rawTps * alpha;
+		const tps = roundTps(s.turnSmoothedTps);
 		if (tps > 0) {
-			this.#tokensPerSec = tps;
-			turn.tokensPerSec = tps;
-			if (now - this.#lastSparkAt >= this.#sparklineIntervalMs) {
-				this.#pushSparkline(tps, now);
-			}
+			s.tokensPerSec = turn.tokensPerSec = tps;
+			if (now - s.lastSparkAt >= this.#sparklineIntervalMs) this.#pushSpark(tps, now);
 		}
 	}
 
-	#pushSparkline(tps: number, now: number): void {
-		const rounded = roundTps(tps);
-		this.#sparkline.push(rounded);
-		while (this.#sparkline.length > MAX_SPARKLINE_SAMPLES) {
-			this.#sparkline.shift();
-		}
-		this.#lastSparkAt = now;
+	#pushSpark(tps: number, now: number): void {
+		const s = this.#s;
+		s.sparkline.push(roundTps(tps));
+		while (s.sparkline.length > MAX_SPARKLINE_SAMPLES) s.sparkline.shift();
+		s.lastSparkAt = now;
 	}
 
-	#extractAndAccumulateUsage(
-		msg: AssistantMessageLike,
-		streamedThinkingChars: number,
-		modelCost: ModelCostLike | undefined,
-	):
-		| {
-				input: number;
-				cacheRead: number;
-				cacheWrite: number;
-				thinkingTokens: number;
-				outputTokens: number;
-				costUsd?: number;
-				cacheSavedUsd: number;
-		  }
-		| undefined {
+	#accumulateUsage(msg: AssistantMessageLike, streamedThinkChars: number) {
 		const raw = msg.usage;
 		if (!raw || typeof raw !== "object") return undefined;
-
-		const input = nonNegInt(raw.input);
-		const rawOutput = nonNegInt(raw.output);
-		const cacheRead = nonNegInt(raw.cacheRead);
-		const cacheWrite = nonNegInt(raw.cacheWrite);
-
-		let thinkingTokens = 0;
-		if (typeof raw.reasoning === "number" && Number.isFinite(raw.reasoning) && raw.reasoning >= 0) {
-			thinkingTokens = Math.min(rawOutput, Math.round(raw.reasoning));
-		} else {
-			const blockThinkingChars = countThinkingCharsInContent(msg.content);
-			const effectiveThinkingChars = blockThinkingChars > 0 ? blockThinkingChars : streamedThinkingChars;
-			if (effectiveThinkingChars > 0 && rawOutput > 0) {
-				thinkingTokens = Math.min(rawOutput, Math.round(effectiveThinkingChars / 4));
-			}
-		}
-		const outputTokens = Math.max(0, rawOutput - thinkingTokens);
-		const sumTokens = input + cacheRead + cacheWrite + thinkingTokens + outputTokens;
-		const totalTokens = Math.max(nonNegInt(raw.totalTokens), sumTokens);
-
+		const input = nonNegInt(raw.input), rawOut = nonNegInt(raw.output), cacheRead = nonNegInt(raw.cacheRead), cacheWrite = nonNegInt(raw.cacheWrite);
+		const thinkingTokens = typeof raw.reasoning === "number" && Number.isFinite(raw.reasoning) && raw.reasoning >= 0
+			? Math.min(rawOut, Math.round(raw.reasoning))
+			: (countThinkingChars(msg.content) || streamedThinkChars) > 0 && rawOut > 0
+				? Math.min(rawOut, Math.round((countThinkingChars(msg.content) || streamedThinkChars) / 4))
+				: 0;
+		const outputTokens = Math.max(0, rawOut - thinkingTokens);
+		const totalTokens = Math.max(nonNegInt(raw.totalTokens), input + cacheRead + cacheWrite + thinkingTokens + outputTokens);
 		if (totalTokens === 0 && !raw.cost) return undefined;
 
-		const rates = resolveModelCostRates(modelCost, input + cacheRead + cacheWrite);
-		const reportedTotal = nonNegFloat(raw.cost?.total);
-		const reportedSum =
-			nonNegFloat(raw.cost?.input) +
-			nonNegFloat(raw.cost?.output) +
-			nonNegFloat(raw.cost?.cacheRead) +
-			nonNegFloat(raw.cost?.cacheWrite);
-
-		let costUsd: number | undefined;
-		if (reportedTotal > 0) {
-			costUsd = reportedTotal;
-		} else if (reportedSum > 0) {
-			costUsd = reportedSum;
-		} else if (rates) {
-			const computed =
-				(input * rates.input + rawOutput * rates.output + cacheRead * rates.cacheRead + cacheWrite * rates.cacheWrite) / 1_000_000;
-			if (computed > 0) costUsd = computed;
-		} else if (raw.cost && typeof raw.cost.total === "number" && Number.isFinite(raw.cost.total) && raw.cost.total >= 0) {
-			costUsd = raw.cost.total;
-		}
+		const rates = resolveModelCostRates(this.#modelCostProvider(), input + cacheRead + cacheWrite);
+		const repTotal = nonNegFloat(raw.cost?.total);
+		const repSum = nonNegFloat(raw.cost?.input) + nonNegFloat(raw.cost?.output) + nonNegFloat(raw.cost?.cacheRead) + nonNegFloat(raw.cost?.cacheWrite);
+		const costUsd = repTotal > 0 ? repTotal : repSum > 0 ? repSum
+			: rates ? ((input * rates.input + rawOut * rates.output + cacheRead * rates.cacheRead + cacheWrite * rates.cacheWrite) / 1_000_000 || undefined)
+			: raw.cost && typeof raw.cost.total === "number" && Number.isFinite(raw.cost.total) && raw.cost.total >= 0 ? raw.cost.total : undefined;
 
 		let cacheSavedUsd = 0;
 		if (cacheRead > 0) {
-			const reportedInputCost = nonNegFloat(raw.cost?.input);
-			const reportedCacheReadCost = nonNegFloat(raw.cost?.cacheRead);
-			if (input > 0 && reportedInputCost > 0) {
-				const effectiveInputRatePerTok = reportedInputCost / input;
-				const actualCacheReadCost =
-					reportedCacheReadCost > 0 ? reportedCacheReadCost : rates ? (cacheRead * rates.cacheRead) / 1_000_000 : 0;
-				cacheSavedUsd = Math.max(0, cacheRead * effectiveInputRatePerTok - actualCacheReadCost);
-			} else if (rates) {
-				const uncachedCost = (cacheRead * rates.input) / 1_000_000;
-				const actualCacheReadCost =
-					reportedCacheReadCost > 0 ? reportedCacheReadCost : (cacheRead * rates.cacheRead) / 1_000_000;
-				cacheSavedUsd = Math.max(0, uncachedCost - actualCacheReadCost);
-			}
+			const repIn = nonNegFloat(raw.cost?.input), repCr = nonNegFloat(raw.cost?.cacheRead);
+			if (input > 0 && repIn > 0) cacheSavedUsd = Math.max(0, cacheRead * (repIn / input) - (repCr > 0 ? repCr : rates ? (cacheRead * rates.cacheRead) / 1_000_000 : 0));
+			else if (rates) cacheSavedUsd = Math.max(0, (cacheRead * rates.input) / 1_000_000 - (repCr > 0 ? repCr : (cacheRead * rates.cacheRead) / 1_000_000));
 		}
 
-		this.#usage.input += input;
-		this.#usage.output += outputTokens;
-		this.#usage.thinking += thinkingTokens;
-		this.#usage.cacheRead += cacheRead;
-		this.#usage.cacheWrite += cacheWrite;
-		this.#usage.totalTokens += totalTokens;
-		this.#usage.hasUsage = true;
-		if (costUsd !== undefined) {
-			this.#usage.costUsd += costUsd;
-			this.#usage.hasCost = true;
-		}
-		if (cacheSavedUsd > 0) {
-			this.#usage.cacheSavedUsd += cacheSavedUsd;
-		}
-
-		this.#latestRequestUsage = {
-			input,
-			cacheRead,
-			cacheWrite,
-			thinking: thinkingTokens,
-			output: outputTokens,
-			hasData: true,
-		};
-
-		return {
-			input,
-			cacheRead,
-			cacheWrite,
-			thinkingTokens,
-			outputTokens,
-			...(costUsd !== undefined ? { costUsd: roundUsd(costUsd) } : {}),
-			cacheSavedUsd: roundUsd(cacheSavedUsd),
-		};
+		const u = this.#s.usage;
+		u.input += input; u.output += outputTokens; u.thinking += thinkingTokens; u.cacheRead += cacheRead; u.cacheWrite += cacheWrite; u.totalTokens += totalTokens; u.hasUsage = true;
+		if (costUsd !== undefined) { u.costUsd += costUsd; u.hasCost = true; }
+		if (cacheSavedUsd > 0) u.cacheSavedUsd += cacheSavedUsd;
+		this.#s.latestReq = { input, cacheRead, cacheWrite, thinking: thinkingTokens, output: outputTokens, hasData: true };
+		return { thinkingTokens, outputTokens, ...(costUsd !== undefined ? { costUsd: roundUsd(costUsd) } : {}) };
 	}
 
-	#applyTurnMessageUsage(turn: ActiveTurnState, msg: AssistantMessageLike, now: number): void {
+	#applyTurnUsage(turn: ActiveTurnState, msg: AssistantMessageLike, now: number): void {
 		turn.usageFinalized = true;
-		const applied = this.#extractAndAccumulateUsage(msg, turn.thinkingChars, this.#modelCostProvider());
+		const applied = this.#accumulateUsage(msg, turn.thinkingChars);
 		if (!applied) return;
-
 		turn.thinkingTokens = applied.thinkingTokens;
 		turn.outputTokens = applied.outputTokens;
 		if (applied.costUsd !== undefined) turn.costUsd = applied.costUsd;
 
-		// Refine tokens/sec using authoritative generated token count and measured generation duration.
-		const totalGenTokens = applied.thinkingTokens + applied.outputTokens;
 		let genMs = turn.thinkingMs + turn.outputMs;
 		if (genMs <= 0 && typeof msg.durationMs === "number" && Number.isFinite(msg.durationMs) && msg.durationMs > 0) {
 			genMs = Math.max(1, Math.round(msg.durationMs - turn.ttftMs));
-			const split = splitGenerationDuration(genMs, applied.thinkingTokens, applied.outputTokens);
-			turn.thinkingMs = split.thinkingMs;
-			turn.outputMs = split.outputMs;
+			const totalTok = applied.thinkingTokens + applied.outputTokens;
+			turn.thinkingMs = totalTok > 0 ? Math.round(genMs * (applied.thinkingTokens / totalTok)) : 0;
+			turn.outputMs = Math.max(0, genMs - turn.thinkingMs);
 		}
-		const wallMs =
-			typeof msg.durationMs === "number" && Number.isFinite(msg.durationMs) && msg.durationMs > genMs
-				? Math.round(msg.durationMs)
-				: Math.max(genMs, Math.round(now - turn.startedAt));
-		const finalTps = computeGuardedTps(totalGenTokens, genMs, wallMs);
-		if (finalTps !== undefined) {
-			turn.tokensPerSec = finalTps;
-			this.#tokensPerSec = finalTps;
-			this.#pushSparkline(finalTps, now);
-		}
+		const wallMs = typeof msg.durationMs === "number" && Number.isFinite(msg.durationMs) && msg.durationMs > genMs
+			? Math.round(msg.durationMs) : Math.max(genMs, Math.round(now - turn.startedAt));
+		const tps = computeGuardedTps(applied.thinkingTokens + applied.outputTokens, genMs, wallMs);
+		if (tps !== undefined) { turn.tokensPerSec = this.#s.tokensPerSec = tps; this.#pushSpark(tps, now); }
 	}
 
-	#finalizeCurrentTurn(now: number): void {
-		const turn = this.#currentTurn;
+	#finalizeTurn(now: number): void {
+		const s = this.#s, turn = s.currentTurn;
 		if (!turn) return;
-		this.#closeGenerationPhases(turn, now);
+		this.#closeGen(turn, now);
 		if (turn.activeToolCount > 0 && turn.toolIntervalStartedAt !== undefined) {
-			const wallDelta = Math.max(0, Math.round(now - turn.toolIntervalStartedAt));
-			turn.toolMs += Math.max(wallDelta, turn.toolIntervalMaxDurationMs);
-			turn.activeToolCount = 0;
-			turn.toolIntervalStartedAt = undefined;
-			turn.toolIntervalMaxDurationMs = 0;
+			turn.toolMs += Math.max(Math.max(0, Math.round(now - turn.toolIntervalStartedAt)), turn.toolIntervalMaxDurationMs);
+			turn.activeToolCount = 0; turn.toolIntervalStartedAt = undefined; turn.toolIntervalMaxDurationMs = 0;
 		}
-		const finalized = this.#materializeTurn(turn, now, false);
-		if (finalized.tokensPerSec !== undefined && finalized.tokensPerSec > 0 && this.#sparkline.at(-1) !== finalized.tokensPerSec) {
-			this.#pushSparkline(finalized.tokensPerSec, now);
-		}
-		this.#completedTurns.push(finalized);
-		while (this.#completedTurns.length > MAX_TELEMETRY_TURNS) {
-			this.#completedTurns.shift();
-		}
-		this.#currentTurn = undefined;
-		this.#streamSamples = [];
+		const fin = this.#materializeTurn(turn, now, false);
+		if (fin.tokensPerSec && s.sparkline.at(-1) !== fin.tokensPerSec) this.#pushSpark(fin.tokensPerSec, now);
+		s.completedTurns.push(fin);
+		while (s.completedTurns.length > MAX_TELEMETRY_TURNS) s.completedTurns.shift();
+		s.currentTurn = undefined;
+		s.streamSamples = [];
 	}
 
 	#materializeTurn(turn: ActiveTurnState, now: number, isLive: boolean): AgentTurnTelemetry {
-		const liveThinkingMs =
-			turn.thinkingMs + (isLive && turn.thinkingStartedAt !== undefined ? Math.max(0, Math.round(now - turn.thinkingStartedAt)) : 0);
-		const liveOutputMs =
-			turn.outputMs + (isLive && turn.outputStartedAt !== undefined ? Math.max(0, Math.round(now - turn.outputStartedAt)) : 0);
-		const liveToolMs =
-			turn.toolMs +
-			(isLive && turn.activeToolCount > 0 && turn.toolIntervalStartedAt !== undefined
-				? Math.max(Math.max(0, Math.round(now - turn.toolIntervalStartedAt)), turn.toolIntervalMaxDurationMs)
-				: 0);
-		const ttftMs =
-			turn.firstTokenAt !== undefined
-				? turn.ttftMs
-				: isLive && turn.toolCount === 0
-					? Math.max(0, Math.round(now - turn.startedAt))
-					: turn.ttftMs;
-
-		const thinkingTokens =
-			turn.thinkingTokens !== undefined
-				? turn.thinkingTokens
-				: turn.thinkingChars > 0
-					? Math.round(turn.thinkingChars / 4)
-					: undefined;
-		const outputTokens =
-			turn.outputTokens !== undefined
-				? turn.outputTokens
-				: turn.outputChars > 0
-					? Math.round(turn.outputChars / 4)
-					: undefined;
-
-		let tokensPerSec = turn.tokensPerSec;
-		const totalGenTok = (thinkingTokens ?? 0) + (outputTokens ?? 0);
-		const totalGenMs = liveThinkingMs + liveOutputMs;
-		if (tokensPerSec === undefined && totalGenTok > 0 && totalGenMs > 0) {
-			tokensPerSec = roundTps((totalGenTok * 1000) / totalGenMs);
-		}
-
+		const thinkingMs = turn.thinkingMs + (isLive && turn.thinkingStartedAt !== undefined ? Math.max(0, Math.round(now - turn.thinkingStartedAt)) : 0);
+		const outputMs = turn.outputMs + (isLive && turn.outputStartedAt !== undefined ? Math.max(0, Math.round(now - turn.outputStartedAt)) : 0);
+		const toolMs = turn.toolMs + (isLive && turn.activeToolCount > 0 && turn.toolIntervalStartedAt !== undefined
+			? Math.max(Math.max(0, Math.round(now - turn.toolIntervalStartedAt)), turn.toolIntervalMaxDurationMs) : 0);
+		const ttftMs = turn.firstTokenAt !== undefined ? turn.ttftMs : isLive && turn.toolCount === 0 ? Math.max(0, Math.round(now - turn.startedAt)) : turn.ttftMs;
+		const thinkingTokens = turn.thinkingTokens ?? (turn.thinkingChars > 0 ? Math.round(turn.thinkingChars / 4) : undefined);
+		const outputTokens = turn.outputTokens ?? (turn.outputChars > 0 ? Math.round(turn.outputChars / 4) : undefined);
+		const genTok = (thinkingTokens ?? 0) + (outputTokens ?? 0);
+		const tokensPerSec = turn.tokensPerSec ?? (genTok > 0 && thinkingMs + outputMs > 0 ? roundTps((genTok * 1000) / (thinkingMs + outputMs)) : undefined);
 		return buildTurnTelemetry({
-			id: turn.id,
-			turnIndex: turn.turnIndex,
-			ttftMs,
-			thinkingMs: liveThinkingMs,
-			outputMs: liveOutputMs,
-			toolMs: liveToolMs,
+			id: turn.id, turnIndex: turn.turnIndex, ttftMs, thinkingMs, outputMs, toolMs, toolCount: turn.toolCount, toolNames: turn.toolNames,
 			...(tokensPerSec !== undefined ? { tokensPerSec } : {}),
 			...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
 			...(outputTokens !== undefined ? { outputTokens } : {}),
-			toolCount: turn.toolCount,
-			toolNames: turn.toolNames,
 			...(turn.costUsd !== undefined ? { costUsd: turn.costUsd } : {}),
 		});
 	}
 
-	#buildTurnsSnapshot(now: number): AgentTurnTelemetry[] {
-		const out = [...this.#completedTurns];
-		if (this.#currentTurn) {
-			out.push(this.#materializeTurn(this.#currentTurn, now, true));
-		}
-		return out.slice(-MAX_TELEMETRY_TURNS);
-	}
-
-	#buildContextBreakdown(inflightThinking: number, inflightOutput: number): AgentContextBreakdown | undefined {
+	#buildContextBreakdown(inflightThink: number, inflightOut: number): AgentContextBreakdown | undefined {
 		const ctx = this.#contextProvider();
 		if (!ctx.composition) return undefined;
 		const window = nonNegInt(ctx.contextUsage?.contextWindow ?? ctx.contextWindow);
-		if (window <= 0) return undefined;
+		const lr = this.#s.latestReq;
+		if (window <= 0 || !((ctx.contextUsage?.tokens ?? 0) > 0 || lr.hasData || inflightThink > 0 || inflightOut > 0)) return undefined;
 
-		const hasAnyTokens =
-			(ctx.contextUsage?.tokens ?? 0) > 0 ||
-			this.#latestRequestUsage.hasData ||
-			inflightThinking > 0 ||
-			inflightOutput > 0;
-		if (!hasAnyTokens) return undefined;
-
-		const isStreamingInflight = Boolean(
-			this.#currentTurn && !this.#currentTurn.usageFinalized && (inflightThinking > 0 || inflightOutput > 0),
-		);
-		const latestPromptTokens =
-			this.#latestRequestUsage.input + this.#latestRequestUsage.cacheRead + this.#latestRequestUsage.cacheWrite;
-		const latestTotalTokens = latestPromptTokens + this.#latestRequestUsage.thinking + this.#latestRequestUsage.output;
-
+		const streaming = Boolean(this.#s.currentTurn && !this.#s.currentTurn.usageFinalized && (inflightThink > 0 || inflightOut > 0));
+		const latestTotal = lr.input + lr.cacheRead + lr.cacheWrite + lr.thinking + lr.output;
 		let semantic: SessionContextComposition;
-		if (isStreamingInflight) {
-			// Anchor promptBudget to the settled pre-turn context so Turn 2+ streaming never shrinks
-			// prior-turn context or double-counts prior-turn thinking/output.
-			const promptBudget = ctx.contextUsage
-				? nonNegInt(ctx.contextUsage.tokens)
-				: this.#latestRequestUsage.hasData
-					? latestTotalTokens
-					: 0;
-			if (promptBudget > 0) {
-				const base = normalizeSemanticComposition(ctx.composition, promptBudget);
-				semantic = {
-					...base,
-					thinking: base.thinking + inflightThinking,
-					assistantText: base.assistantText + inflightOutput,
-				};
-			} else {
-				semantic = {
-					systemPrompt: nonNegInt(ctx.composition.systemPrompt),
-					toolDefinitions: nonNegInt(ctx.composition.toolDefinitions),
-					userMessages: nonNegInt(ctx.composition.userMessages),
-					assistantText: nonNegInt(ctx.composition.assistantText) + inflightOutput,
-					toolCalls: nonNegInt(ctx.composition.toolCalls),
-					toolResults: nonNegInt(ctx.composition.toolResults),
-					thinking: nonNegInt(ctx.composition.thinking) + inflightThinking,
-				};
-			}
+		if (streaming) {
+			const budget = ctx.contextUsage ? nonNegInt(ctx.contextUsage.tokens) : lr.hasData ? latestTotal : 0;
+			const base = budget > 0 ? normalizeComposition(ctx.composition, budget) : {
+				systemPrompt: nonNegInt(ctx.composition.systemPrompt), toolDefinitions: nonNegInt(ctx.composition.toolDefinitions),
+				userMessages: nonNegInt(ctx.composition.userMessages), assistantText: nonNegInt(ctx.composition.assistantText),
+				toolCalls: nonNegInt(ctx.composition.toolCalls), toolResults: nonNegInt(ctx.composition.toolResults), thinking: nonNegInt(ctx.composition.thinking),
+			};
+			semantic = { ...base, thinking: base.thinking + inflightThink, assistantText: base.assistantText + inflightOut };
 		} else {
-			const totalCtx = ctx.contextUsage ? nonNegInt(ctx.contextUsage.tokens) : latestTotalTokens;
-			const totalUsed = Math.max(totalCtx, this.#latestRequestUsage.thinking + this.#latestRequestUsage.output);
-			semantic = normalizeSemanticComposition(ctx.composition, totalUsed);
+			semantic = normalizeComposition(ctx.composition, Math.max(ctx.contextUsage ? nonNegInt(ctx.contextUsage.tokens) : latestTotal, lr.thinking + lr.output));
 		}
-
-		return {
-			window,
-			systemPrompt: semantic.systemPrompt,
-			toolDefinitions: semantic.toolDefinitions,
-			userMessages: semantic.userMessages,
-			assistantText: semantic.assistantText,
-			toolCalls: semantic.toolCalls,
-			toolResults: semantic.toolResults,
-			thinking: semantic.thinking,
-		};
+		return { window, ...semantic };
 	}
 
-	#recordToolCompletion(callId: string, name: string, summary: string, durationMs: number, isError: boolean): void {
-		this.#toolTotalCalls += 1;
-		if (isError) this.#toolErrorCount += 1;
-		this.#toolTotalDurationMs += durationMs;
-
-		const existing = this.#byTool.get(name);
-		if (existing) {
-			existing.calls += 1;
-			if (isError) existing.errors += 1;
-			existing.totalMs += durationMs;
-		} else {
-			this.#byTool.set(name, { name, calls: 1, errors: isError ? 1 : 0, totalMs: durationMs });
-		}
-
-		const hotspot: AgentToolHotspot = {
-			callId: cleanText(callId, 256) || `tc-${this.#toolTotalCalls}`,
-			name,
-			summary: cleanText(summary, MAX_TOOL_SUMMARY_CHARS),
-			durationMs,
-			...(isError ? { isError: true } : {}),
-		};
-		this.#hotspots.push(hotspot);
-		this.#hotspots.sort((a, b) => b.durationMs - a.durationMs || a.callId.localeCompare(b.callId));
-		if (this.#hotspots.length > MAX_TOOL_HOTSPOTS) {
-			this.#hotspots.length = MAX_TOOL_HOTSPOTS;
-		}
+	#recordTool(callId: string, name: string, summary: string, durationMs: number, isError: boolean): void {
+		const s = this.#s;
+		s.toolTotalCalls += 1;
+		if (isError) s.toolErrorCount += 1;
+		s.toolTotalDurationMs += durationMs;
+		const existing = s.byTool.get(name);
+		if (existing) { existing.calls += 1; if (isError) existing.errors += 1; existing.totalMs += durationMs; }
+		else s.byTool.set(name, { name, calls: 1, errors: isError ? 1 : 0, totalMs: durationMs });
+		s.hotspots.push({ callId: cleanText(callId, 256) || `tc-${s.toolTotalCalls}`, name, summary: cleanText(summary, MAX_TOOL_SUMMARY_CHARS), durationMs, ...(isError ? { isError: true } : {}) });
+		s.hotspots.sort((a, b) => b.durationMs - a.durationMs || a.callId.localeCompare(b.callId));
+		if (s.hotspots.length > MAX_TOOL_HOTSPOTS) s.hotspots.length = MAX_TOOL_HOTSPOTS;
 	}
-
-	#parseRelayRoomObject(raw: unknown, selfSessionId: string | undefined): InternalChatroomState | undefined {
-		if (!raw || typeof raw !== "object") return undefined;
-		const rec = raw as {
-			name?: unknown;
-			members?: unknown;
-			representative?: unknown;
-			lastMessage?: { from?: unknown; text?: unknown; at?: unknown };
-			updatedAt?: unknown;
-		};
-		const room = normalizeChatroomName(rec.name);
-		if (!room) return undefined;
-		const members = Array.isArray(rec.members) ? rec.members : [];
-		if (selfSessionId && members.length > 0) {
-			const isMember = members.some(
-				(m) => m && typeof m === "object" && (m as { sessionId?: unknown }).sessionId === selfSessionId,
-			);
-			if (!isMember) return undefined;
-		}
-		const peerCount = members.length;
-		const isRep = typeof rec.representative === "string" && selfSessionId ? rec.representative === selfSessionId : undefined;
-		const lastSender = extractSenderLabel(rec.lastMessage?.from);
-		const lastPreview = cleanText(rec.lastMessage?.text, MAX_CHATROOM_PREVIEW_CHARS);
-		const lastAt = parseTimestampMs(rec.lastMessage?.at ?? rec.updatedAt);
-		return {
-			room,
-			unread: 0,
-			peerCount,
-			...(lastSender ? { lastSender } : {}),
-			...(lastPreview ? { lastPreview } : {}),
-			...(lastAt !== undefined ? { lastAt } : {}),
-			...(isRep !== undefined ? { isRep } : {}),
-		};
-	}
-}
-
-function extractSenderLabel(raw: unknown): string | undefined {
-	if (!raw || typeof raw !== "object") return undefined;
-	const rec = raw as { kind?: unknown; name?: unknown; title?: unknown; sessionId?: unknown };
-	if (rec.kind === "web") return "web";
-	const label =
-		cleanText(rec.name, MAX_CHATROOM_SENDER_CHARS) ||
-		cleanText(rec.title, MAX_CHATROOM_SENDER_CHARS) ||
-		cleanText(rec.sessionId, MAX_CHATROOM_SENDER_CHARS);
-	return label || undefined;
-}
-
-function parseTimestampMs(raw: unknown): number | undefined {
-	if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return Math.round(raw);
-	if (typeof raw === "string" && raw.trim().length > 0) {
-		const parsed = Date.parse(raw);
-		if (Number.isFinite(parsed) && parsed >= 0) return Math.round(parsed);
-	}
-	return undefined;
-}
-
-function chatroomStateEqual(a: InternalChatroomState, b: InternalChatroomState): boolean {
-	return (
-		a.room === b.room &&
-		a.unread === b.unread &&
-		a.peerCount === b.peerCount &&
-		a.lastSender === b.lastSender &&
-		a.lastPreview === b.lastPreview &&
-		a.lastAt === b.lastAt &&
-		a.isRep === b.isRep
-	);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Throttled telemetry broadcaster
 
-/**
- * Leading + trailing edge throttler for live telemetry updates so high-frequency streaming deltas
- * never flood IPC or WebSocket channels while lifecycle boundaries flush immediately.
- */
 export class TelemetryBroadcaster {
 	#emit: (snapshot: AgentTelemetrySnapshot) => void;
 	#throttleMs: number;
@@ -2152,11 +846,7 @@ export class TelemetryBroadcaster {
 	#timer: NodeJS.Timeout | undefined;
 	#pendingGetter: (() => AgentTelemetrySnapshot | undefined) | undefined;
 
-	constructor(
-		emit: (snapshot: AgentTelemetrySnapshot) => void,
-		throttleMs = DEFAULT_TELEMETRY_THROTTLE_MS,
-		now: () => number = () => Date.now(),
-	) {
+	constructor(emit: (snapshot: AgentTelemetrySnapshot) => void, throttleMs = DEFAULT_TELEMETRY_THROTTLE_MS, now = () => Date.now()) {
 		this.#emit = emit;
 		this.#throttleMs = Math.max(0, throttleMs);
 		this.#now = now;
@@ -2170,106 +860,20 @@ export class TelemetryBroadcaster {
 	}
 
 	schedule(getSnapshot: () => AgentTelemetrySnapshot | undefined, immediate = false): void {
-		if (immediate || this.#throttleMs === 0) {
-			this.#clearTimer();
-			this.#emitFrom(getSnapshot);
-			return;
-		}
+		if (immediate || this.#throttleMs === 0) { this.cancel(); this.#emitFrom(getSnapshot); return; }
 		const elapsed = this.#now() - this.#lastEmitAt;
-		if (elapsed >= this.#throttleMs && !this.#timer) {
-			this.#emitFrom(getSnapshot);
-			return;
-		}
+		if (elapsed >= this.#throttleMs && !this.#timer) { this.#emitFrom(getSnapshot); return; }
 		this.#pendingGetter = getSnapshot;
 		if (this.#timer) return;
-		const delay = Math.max(1, this.#throttleMs - Math.max(0, elapsed));
 		this.#timer = setTimeout(() => {
 			this.#timer = undefined;
 			const getter = this.#pendingGetter;
 			this.#pendingGetter = undefined;
 			this.#emitFrom(getter);
-		}, delay);
+		}, Math.max(1, this.#throttleMs - Math.max(0, elapsed)));
 		this.#timer.unref();
 	}
 
-	flush(getSnapshot?: () => AgentTelemetrySnapshot | undefined): void {
-		const getter = getSnapshot ?? this.#pendingGetter;
-		this.#clearTimer();
-		this.#emitFrom(getter);
-	}
-
-	cancel(): void {
-		this.#clearTimer();
-	}
-
-	#clearTimer(): void {
-		if (this.#timer) {
-			clearTimeout(this.#timer);
-			this.#timer = undefined;
-		}
-		this.#pendingGetter = undefined;
-	}
-}
-
-export interface ReconstructTelemetryOptions {
-	provider?: string;
-	model?: string;
-	contextWindow?: number;
-	modelCost?: ModelCostLike;
-}
-
-export interface ReconstructedSessionTelemetry {
-	telemetry?: AgentTelemetrySnapshot;
-	contextUsage?: AgentContextUsage;
-	provider?: string;
-	model?: string;
-	contextWindow?: number;
-}
-
-/**
- * Reconstructs historical HUD telemetry (`usage`, `contextBreakdown`, `turns`, `toolStats`, `tokensPerSec`,
- * `ttftMs`) and `contextUsage` directly from persisted JSONL branch entries without waking a worker.
- */
-export function reconstructTelemetryFromBranchEntries(
-	entries: readonly unknown[],
-	options: ReconstructTelemetryOptions = {},
-): ReconstructedSessionTelemetry {
-	const { provider, model, latestContextTokens } = detectBranchModelAndContext(entries, {
-		...(options.provider ? { provider: options.provider } : {}),
-		...(options.model ? { model: options.model } : {}),
-	});
-
-	const contextWindow =
-		typeof options.contextWindow === "number" && Number.isFinite(options.contextWindow) && options.contextWindow > 0
-			? Math.round(options.contextWindow)
-			: inferContextWindowFromModelId(model);
-
-	const contextUsage: AgentContextUsage | undefined =
-		latestContextTokens !== undefined && contextWindow !== undefined && contextWindow > 0
-			? {
-					tokens: latestContextTokens,
-					contextWindow,
-					percent: Math.min(100, Math.max(0, Math.round((latestContextTokens / contextWindow) * 100))),
-				}
-			: undefined;
-
-	const { composition } = estimateBranchContextComposition(entries);
-	const tracker = new AgentTelemetryTracker({
-		modelCostProvider: () => options.modelCost,
-		contextProvider: () => ({
-			...(contextUsage ? { contextUsage } : {}),
-			...(contextWindow !== undefined ? { contextWindow } : {}),
-			...(composition ? { composition } : {}),
-		}),
-	});
-	tracker.seedFromEntries(entries, options.modelCost);
-	const telemetry = tracker.snapshot();
-
-	return {
-		...(telemetry ? { telemetry } : {}),
-		...(contextUsage ? { contextUsage } : {}),
-		...(provider ? { provider } : {}),
-		...(model ? { model } : {}),
-		...(contextWindow !== undefined ? { contextWindow } : {}),
-	};
+	flush(getSnapshot?: () => AgentTelemetrySnapshot | undefined): void { const g = getSnapshot ?? this.#pendingGetter; this.cancel(); this.#emitFrom(g); }
+	cancel(): void { if (this.#timer) { clearTimeout(this.#timer); this.#timer = undefined; } this.#pendingGetter = undefined; }
 }

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "@playwright/test";
 import { WebSocketServer } from "ws";
 import {
@@ -708,7 +709,7 @@ test("11. cancelPairing() mid-probe aborts both setServerUrl(slow_authNone)+star
 	expect(desktop.pageErrors).toEqual([]);
 });
 
-test("12. RFC-004 fresh localJoinTicket join, direct 0600 local admin clients.json bootstrap, and ⌘Q survival default", async () => {
+test("12. RFC-004 fresh localJoinTicket join, direct 0600 local admin node.sqlite bootstrap, and ⌘Q survival default", async () => {
 	const mockPko = `pko_${"a".repeat(43)}`;
 	const mockPkt = `pkt_${"t".repeat(43)}`;
 	const mockPkn = `pkn_${"n".repeat(43)}`;
@@ -763,13 +764,19 @@ test("12. RFC-004 fresh localJoinTicket join, direct 0600 local admin clients.js
 	expect(status.adminKeyFingerprint).toMatch(/^[0-9a-f]{64}$/);
 	expect(status.adminKeyFingerprint).not.toBe(decoyHubAdminFp);
 
-	const clientsPath = join(nodeHome, "clients.json");
-	expect(existsSync(clientsPath)).toBe(true);
-	if (process.platform !== "win32") expect(statSync(clientsPath).mode & 0o777).toBe(0o600);
-	const clientsFile = JSON.parse(readFileSync(clientsPath, "utf8")) as { version: number; clients: Array<{ fingerprint: string; role: string }> };
-	expect(clientsFile.version).toBe(1);
-	expect(clientsFile.clients.some((c) => c.fingerprint === status.adminKeyFingerprint && c.role === "admin")).toBe(true);
-	expect(clientsFile.clients.some((c) => c.fingerprint === decoyHubAdminFp)).toBe(false);
+	const dbPath = join(nodeHome, "node.sqlite");
+	expect(existsSync(dbPath)).toBe(true);
+	if (process.platform !== "win32") expect(statSync(dbPath).mode & 0o777).toBe(0o600);
+	const db = new DatabaseSync(dbPath, { readOnly: true });
+	try {
+		const verRow = db.prepare("PRAGMA user_version").get() as { user_version?: number } | undefined;
+		expect(verRow?.user_version).toBe(1);
+		const clientRows = db.prepare("SELECT fingerprint, role FROM clients").all() as Array<{ fingerprint: string; role: string }>;
+		expect(clientRows.some((c) => c.fingerprint === status.adminKeyFingerprint && c.role === "admin")).toBe(true);
+		expect(clientRows.some((c) => c.fingerprint === decoyHubAdminFp)).toBe(false);
+	} finally {
+		db.close();
+	}
 
 	const quitPolicy = await desktop.page.evaluate(async () => {
 		const ln = (window as unknown as { electronAPI: { localNode: { getStopOnQuit(): Promise<boolean>; setStopOnQuit(v: boolean): Promise<boolean> } } }).electronAPI.localNode;

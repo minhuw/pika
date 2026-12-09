@@ -7,9 +7,9 @@
  *   and non-blocking `agent.archive` eviction + `resume` serialization
  * - `agent.atomic_config` (`set_model.thinking` + `serviceTier`) on both live workers and hibernated fast-path
  * - Persisted `pika.approval_resolution` JSONL custom entry across reload/attach & hibernation + `availableCommands` on `agent.status`
- * - `COMPATIBILITY.md` §1.4 `agents.json` / `conversations.json` load -> modify -> save rollback write-back safety
+ * - `node.sqlite` (`PRAGMA user_version = 1`) catalog persistence + client-generated `agentId` + authoritative `agent.command` `agent`
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -25,9 +25,12 @@ import {
 	APPROVAL_RESOLUTION_CUSTOM_TYPE,
 	buildApprovalResolutionEntryData,
 } from "../src/agent-host.ts";
+import { NODE_DB_SCHEMA_VERSION, openNodeDb } from "../src/node-db.ts";
 import {
 	createDaemonTestEnv,
+	readSessionRows,
 	REAL_AGENT_WORKER as REAL_WORKER,
+	seedSessionRows,
 	tempWorkspace,
 	until,
 	writeMockWorkerScript,
@@ -452,10 +455,8 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 			const archElapsed = performance.now() - t2;
 			expect(archElapsed).toBeLessThan(120);
 			expect(archived.agent.archived).toBe(true);
-			const savedConvs = JSON.parse(readFileSync(env.home.conversations, "utf8")) as {
-				conversations: Array<{ agentId: string; archived: boolean }>;
-			};
-			expect(savedConvs.conversations.find((item) => item.agentId === conv.agentId)?.archived).toBe(true);
+			const savedRows = readSessionRows(env.home);
+			expect(savedRows.find((item) => item.agent_id === conv.agentId)?.archived).toBe(1);
 
 			// Background eviction completes cleanly to 0 live workers.
 			await until(() => env.daemon.agents.liveCount === 0, 5_000, "background archive eviction finished");
@@ -716,51 +717,53 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 		});
 	}, 30_000);
 
-	it("preserves agents.json & conversations.json version: 1 schema and unknown future fields across load -> modify -> save", async () => {
-		const now = Date.now();
-		const baseRec = { archived: false, pinned: false, generation: 1, leafId: null, createdAt: now, updatedAt: now, runState: "hibernated" };
+	it("persists sessions in node.sqlite (user_version=1), honors client-generated agentId, and returns authoritative agent on agent.command", async () => {
 		const env = createEnv({
 			beforeDaemon: (home, workspace) => {
-				writeFileSync(
-					home.agents,
-					`${JSON.stringify(
-						{
-							version: 1,
-							futureTopFlag: "preserve-agents-top",
-							agents: [{ ...baseRec, agentId: "a_rb_1", sessionId: "sess_rb_1", rootSessionId: "sess_rb_1", kind: "agent", cwd: workspace.dir, realCwd: workspace.dir, futureRecordField: { keep: "agent-extra" } }],
-						},
-						null,
-						2,
-					)}\n`,
-					{ mode: 0o600 },
-				);
 				const convDir = join(home.conversationsDir, "sess_conv_rb_1");
-				writeFileSync(
-					home.conversations,
-					`${JSON.stringify(
-						{
-							version: 1,
-							futureConvTop: "preserve-convs-top",
-							conversations: [{ ...baseRec, agentId: "c_rb_1", sessionId: "sess_conv_rb_1", rootSessionId: "sess_conv_rb_1", kind: "conversation", cwd: convDir, realCwd: convDir, conversationTools: { browser: false, mcp: false, memory: true, web: false }, futureConvField: ["keep-conv-extra"] }],
-						},
-						null,
-						2,
-					)}\n`,
-					{ mode: 0o600 },
-				);
+				seedSessionRows(home, [
+					{
+						agentId: "a_rb_1",
+						sessionId: "sess_rb_1",
+						rootSessionId: "sess_rb_1",
+						kind: "agent",
+						cwd: workspace.dir,
+						realCwd: workspace.dir,
+						runState: "hibernated",
+					},
+					{
+						agentId: "c_rb_1",
+						sessionId: "sess_conv_rb_1",
+						rootSessionId: "sess_conv_rb_1",
+						kind: "conversation",
+						cwd: convDir,
+						realCwd: convDir,
+						conversationTools: { browser: false, mcp: false, memory: true, web: false },
+						runState: "hibernated",
+					},
+				]);
 			},
 		});
 		const { home, workspace, daemon } = env;
+		const c = env.connect("admin");
 
-		// Exercise Phase 4 write-back paths: atomic set_model.thinking on hibernated agent,
-		// non-blocking updateConversationTools, non-blocking archive, and deferred fast-spawn.
-		await daemon.agents.command("a_rb_1", {
-			type: "set_model",
-			provider: "openai",
-			modelId: "gpt-5",
-			thinking: "high",
-			serviceTier: "fast",
+		// 1. Authoritative `agent` returned on hibernated fast-path `agent.command`
+		const setModelRes = await c.request<{ response: { command: string }; agent?: AgentInfo }>("agent.command", {
+			agentId: "a_rb_1",
+			command: {
+				type: "set_model",
+				provider: "openai",
+				modelId: "gpt-5",
+				thinking: "high",
+				serviceTier: "fast",
+			},
 		});
+		expect(setModelRes.agent?.agentId).toBe("a_rb_1");
+		expect(setModelRes.agent?.provider).toBe("openai");
+		expect(setModelRes.agent?.model).toBe("gpt-5");
+		expect(setModelRes.agent?.thinking).toBe("high");
+		expect(setModelRes.agent?.serviceTier).toBe("fast");
+
 		await daemon.agents.updateConversationTools("c_rb_1", {
 			browser: false,
 			mcp: false,
@@ -768,42 +771,98 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 			web: true,
 		});
 		await daemon.agents.archive({ agentId: "a_rb_1", archived: true, pinned: true });
-		await daemon.agents.spawn(undefined, {
+
+		// 2. Client-generated UUIDv7 `agentId` honored across coding & conversation profiles + duplicate rejected with `conflict`
+		const observer = env.connect("admin", "observer-peer");
+		const customCodingId = "0195f1a2-7b3c-7def-8123-456789abcdef";
+		const customConvId = "0195f1a2-7b3d-7def-8123-456789abcde0";
+		const createdCodingWait = observer.inbox.next(
+			(m) => m.type === "agent.created" && (m.agent as AgentInfo).agentId === customCodingId,
+			5_000,
+			"agent.created custom coding id",
+		);
+		const spawnedCoding = await c.request<{ agent: AgentInfo }>("agent.spawn", {
+			agentId: customCodingId,
 			profile: { kind: "coding", cwd: workspace.dir },
-			name: "Fast Spawn Schema Check",
-			clientNonce: "nonce-schema-1",
+			name: "Custom ID Coding",
 			deferHydration: true,
 		});
+		expect(spawnedCoding.agent.agentId).toBe(customCodingId);
+		expect(((await createdCodingWait).agent as AgentInfo).agentId).toBe(customCodingId);
 
-		expect(existsSync(home.agents)).toBe(true);
-		const savedAgents = JSON.parse(readFileSync(home.agents, "utf8")) as Record<string, unknown> & {
-			version: number;
-			agents: Array<Record<string, unknown>>;
-		};
-		expect(savedAgents.version).toBe(1);
-		expect(savedAgents.futureTopFlag).toBe("preserve-agents-top");
-		const recA = savedAgents.agents.find((a) => a.agentId === "a_rb_1")!;
-		expect(recA.archived).toBe(true);
-		expect(recA.pinned).toBe(true);
-		expect(recA.thinking).toBe("high");
-		expect(recA.serviceTier).toBe("fast");
-		expect(recA.futureRecordField).toEqual({ keep: "agent-extra" });
-		// Ensure no transient fast-spawn/prewarm fields leak into agents.json!
-		for (const rec of savedAgents.agents) {
-			expect("clientNonce" in rec).toBe(false);
-			expect("prewarmedOnly" in rec).toBe(false);
-			expect("deferHydration" in rec).toBe(false);
-			expect("initialPrompt" in rec).toBe(false);
+		const spawnedConv = await c.request<{ agent: AgentInfo }>("agent.spawn", {
+			agentId: customConvId,
+			profile: { kind: "conversation" },
+			name: "Custom ID Conv",
+			deferHydration: true,
+		});
+		expect(spawnedConv.agent.agentId).toBe(customConvId);
+
+		// Duplicate `agentId` fails with `"conflict"`
+		await expect(
+			c.request("agent.spawn", {
+				agentId: customCodingId,
+				profile: { kind: "coding", cwd: workspace.dir },
+			}),
+		).rejects.toThrow(/conflict:.*already exists/);
+
+		// Concurrent duplicate `agent.spawn` with the same `agentId` (racing across async git project identity probe):
+		// exactly 1 succeeds and 1 rejects with `"conflict"` without overwriting `this.#sessions`.
+		const raceId = "0195f1a2-7b3f-7def-8123-456789abcde2";
+		const raceResults = await Promise.allSettled([
+			c.request<{ agent: AgentInfo }>("agent.spawn", {
+				agentId: raceId,
+				profile: { kind: "coding", cwd: workspace.dir },
+				name: "Race A",
+				deferHydration: true,
+			}),
+			c.request<{ agent: AgentInfo }>("agent.spawn", {
+				agentId: raceId,
+				profile: { kind: "coding", cwd: workspace.dir },
+				name: "Race B",
+				deferHydration: true,
+			}),
+		]);
+		const fulfilledRace = raceResults.filter((r): r is PromiseFulfilledResult<{ agent: AgentInfo }> => r.status === "fulfilled");
+		const rejectedRace = raceResults.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+		expect(fulfilledRace).toHaveLength(1);
+		expect(fulfilledRace[0]!.value.agent.agentId).toBe(raceId);
+		expect(rejectedRace).toHaveLength(1);
+		expect(String(rejectedRace[0]!.reason)).toMatch(/conflict:.*already exists/);
+		const raceRows = readSessionRows(home).filter((r) => r.agent_id === raceId);
+		expect(raceRows).toHaveLength(1);
+
+		// 3. Authoritative `agent` returned on live worker `agent.command`
+		const liveCmd = await c.request<{ response: { command: string }; agent?: AgentInfo }>("agent.command", {
+			agentId: customCodingId,
+			command: { type: "set_thinking_level", level: "high" },
+		});
+		expect(liveCmd.agent?.agentId).toBe(customCodingId);
+		expect(liveCmd.agent?.thinking).toBe("high");
+		expect(liveCmd.agent?.runState).toBe("idle");
+
+		// 4. Verify `node.sqlite` `PRAGMA user_version = 1` and unified `sessions` table rows
+		expect(existsSync(home.db)).toBe(true);
+		const db = openNodeDb(home.db);
+		try {
+			const uv = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+			expect(uv).toBe(NODE_DB_SCHEMA_VERSION);
+		} finally {
+			db.close();
 		}
+		const savedRows = readSessionRows(home);
+		const recA = savedRows.find((a) => a.agent_id === "a_rb_1")!;
+		expect(recA.kind).toBe("agent");
+		expect(recA.archived).toBe(1);
+		expect(recA.pinned).toBe(1);
+		expect(recA.thinking).toBe("high");
+		expect(recA.service_tier).toBe("fast");
 
-		const savedConvs = JSON.parse(readFileSync(home.conversations, "utf8")) as Record<string, unknown> & {
-			version: number;
-			conversations: Array<Record<string, unknown>>;
-		};
-		expect(savedConvs.version).toBe(1);
-		expect(savedConvs.futureConvTop).toBe("preserve-convs-top");
-		const recC = savedConvs.conversations.find((c) => c.agentId === "c_rb_1")!;
-		expect(recC.conversationTools).toEqual({ browser: false, mcp: false, memory: false, web: true });
-		expect(recC.futureConvField).toEqual(["keep-conv-extra"]);
+		const recC = savedRows.find((cRow) => cRow.agent_id === "c_rb_1")!;
+		expect(recC.kind).toBe("conversation");
+		expect(JSON.parse(String(recC.conversation_tools_json))).toEqual({ browser: false, mcp: false, memory: false, web: true });
+
+		expect(savedRows.some((r) => r.agent_id === customCodingId && r.kind === "agent")).toBe(true);
+		expect(savedRows.some((r) => r.agent_id === customConvId && r.kind === "conversation")).toBe(true);
 	}, 20_000);
 });

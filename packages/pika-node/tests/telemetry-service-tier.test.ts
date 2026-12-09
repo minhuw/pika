@@ -2,7 +2,7 @@
  * Unit and integration tests for live Agent View HUD telemetry aggregation, per-tool `durationMs`,
  * throttled telemetry broadcasting, best-effort Relay chatroom summaries, and `serviceTier` support.
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -15,16 +15,13 @@ import {
 import { projectSessionEvent } from "../src/agent-host.ts";
 import {
 	AgentTelemetryTracker,
-	estimateBranchContextComposition,
 	estimateSessionContextComposition,
 	forwardServiceTierToSession,
-	inferContextWindowFromModelId,
 	installServiceTierWrapper,
 	MAX_SPARKLINE_SAMPLES,
 	MAX_TELEMETRY_TURNS,
 	MAX_TOOL_HOTSPOTS,
 	modelSupportsServiceTier,
-	reconstructTelemetryFromBranchEntries,
 	serviceTierToProviderValue,
 	summarizeToolArgs,
 	TelemetryBroadcaster,
@@ -32,9 +29,13 @@ import {
 	type ServiceTierSessionLike,
 } from "../src/agent-telemetry.ts";
 import type { ModelsManagerOptions } from "../src/models.ts";
+import { NODE_DB_SCHEMA_VERSION, openNodeDb } from "../src/node-db.ts";
+import { RelayChatroomTracker } from "../src/relay.ts";
 import {
 	createDaemonTestEnv,
+	readSessionRows,
 	REAL_AGENT_WORKER as REAL_WORKER,
+	seedSessionRows,
 	tempHome,
 	tempWorkspace,
 	writeJsonl,
@@ -564,18 +565,15 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 		expect(semanticSum).toBe(authoritativeTokens);
 	});
 
-	it("tracks Relay chatrooms best-effort (rooms list, incoming unread, send/read clear, representative) and omits when empty", () => {
+	it("tracks Relay chatrooms on daemon RelayChatroomTracker (rooms list, incoming unread, send/read clear, representative) and omits when empty", () => {
 		let now = 5_000;
-		const tracker = new AgentTelemetryTracker({
-			now: () => now,
-			sessionIdProvider: () => "sess-self",
-		});
+		const tracker = new RelayChatroomTracker(() => now);
 
-		// Empty by default -> no chatrooms field.
-		expect(tracker.snapshot()).toBeUndefined();
+		// Empty by default -> undefined chatrooms.
+		expect(tracker.snapshot("sess-self")).toBeUndefined();
 
 		// HTTP GET /api/node/relay/rooms response
-		const changed1 = tracker.ingestRelayHttpReply("/api/node/relay/rooms", {
+		const changed1 = tracker.ingestHttpReply("sess-self", "/api/node/relay/rooms", {
 			items: [
 				{
 					name: "release-prep",
@@ -595,7 +593,7 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 			],
 		});
 		expect(changed1).toBe(true);
-		expect(tracker.snapshot()?.chatrooms).toEqual([
+		expect(tracker.snapshot("sess-self")).toEqual([
 			{
 				room: "release-prep",
 				unread: 0,
@@ -609,7 +607,8 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 
 		// Inbound room message increments unread and updates preview
 		now = 5_500;
-		tracker.ingestRelayFrame(
+		tracker.ingestFrame(
+			"sess-self",
 			{
 				type: "message",
 				room: "#release-prep",
@@ -619,7 +618,7 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 			},
 			"in",
 		);
-		expect(tracker.snapshot()?.chatrooms?.[0]).toMatchObject({
+		expect(tracker.snapshot("sess-self")?.[0]).toMatchObject({
 			room: "release-prep",
 			unread: 1,
 			lastSender: "QA",
@@ -629,8 +628,8 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 
 		// Outbound send clears unread
 		now = 6_000;
-		tracker.ingestRelayFrame({ type: "send", room: "release-prep", text: "Merging now" }, "out");
-		expect(tracker.snapshot()?.chatrooms?.[0]).toMatchObject({
+		tracker.ingestFrame("sess-self", { type: "send", room: "release-prep", text: "Merging now" }, "out");
+		expect(tracker.snapshot("sess-self")?.[0]).toMatchObject({
 			room: "release-prep",
 			unread: 0,
 			lastSender: "you",
@@ -639,8 +638,12 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 		});
 
 		// Representative change frame updates isRep
-		tracker.ingestRelayFrame({ type: "room", room: "release-prep", representative: "sess-2" }, "in");
-		expect(tracker.snapshot()?.chatrooms?.[0]?.isRep).toBe(false);
+		tracker.ingestFrame("sess-self", { type: "room", room: "release-prep", representative: "sess-2" }, "in");
+		expect(tracker.snapshot("sess-self")?.[0]?.isRep).toBe(false);
+
+		// Session delete clears state cleanly
+		tracker.clearSession("sess-self");
+		expect(tracker.snapshot("sess-self")).toBeUndefined();
 	});
 
 	it("attaches durationMs onto projected tool_execution_end events and summarizes tool args cleanly", () => {
@@ -679,31 +682,62 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 		expect(summarizeToolArgs("relay_post", { room: "#backend", text: "hi" })).toBe("#backend");
 	});
 
-	it("seeds cumulative usage from historical session entries on rebind/resume", () => {
+	it("restores persisted telemetry snapshot cleanly on wake/rebind and continues accumulating turns", () => {
+		let now = 20_000;
 		const tracker = new AgentTelemetryTracker({
+			now: () => now,
 			modelCostProvider: () => ({ input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }),
 		});
-		tracker.seedFromEntries([
-			{
-				type: "message",
-				message: {
-					role: "assistant",
-					content: [{ type: "thinking", thinking: "a".repeat(400) }, { type: "text", text: "done" }],
-					usage: { input: 1_000, output: 200, cacheRead: 10_000, cacheWrite: 0, totalTokens: 11_200 },
-				},
+		tracker.restoreSnapshot({
+			tokensPerSec: 84,
+			ttftMs: 450,
+			sparkline: [60, 72, 84],
+			usage: {
+				input: 1_000,
+				thinking: 100,
+				output: 100,
+				cacheRead: 10_000,
+				cacheWrite: 0,
+				totalTokens: 11_200,
+				costUsd: 0.009,
+				cacheSavedUsd: 0.027,
 			},
-		]);
-		const snap = tracker.snapshot()!;
-		expect(snap.usage).toEqual({
-			input: 1_000,
-			thinking: 100, // estimated from 400-char thinking block
-			output: 100,
-			cacheRead: 10_000,
-			cacheWrite: 0,
-			totalTokens: 11_200,
-			costUsd: 0.009,
-			cacheSavedUsd: 0.027,
+			turns: [{ id: "t-1", turnIndex: 1, ttftMs: 450, thinkingMs: 500, outputMs: 700, toolMs: 0, toolCount: 0, tokensPerSec: 84 }],
+			toolStats: {
+				totalCalls: 1,
+				errorCount: 0,
+				totalDurationMs: 250,
+				byTool: [{ name: "read", calls: 1, errors: 0, totalMs: 250 }],
+				hotspots: [{ callId: "tc-1", name: "read", durationMs: 250, summary: "README.md" }],
+			},
 		});
+		const restored = tracker.snapshot()!;
+		expect(restored.tokensPerSec).toBe(84);
+		expect(restored.ttftMs).toBe(450);
+		expect(restored.sparkline).toEqual([60, 72, 84]);
+		expect(restored.usage?.totalTokens).toBe(11_200);
+		expect(restored.turns?.length).toBe(1);
+		expect(restored.toolStats?.totalCalls).toBe(1);
+
+		// A subsequent live turn appends to restored cumulative usage & turn index 2.
+		tracker.onEvent({ type: "turn_start" });
+		now += 300;
+		tracker.onEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "ok" } });
+		now += 1_000;
+		tracker.onEvent({
+			type: "turn_end",
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: "ok" }],
+				usage: { input: 500, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 550 },
+			},
+		});
+		const after = tracker.snapshot()!;
+		expect(after.usage?.input).toBe(1_500);
+		expect(after.usage?.output).toBe(150);
+		expect(after.usage?.totalTokens).toBe(11_750);
+		expect(after.turns?.length).toBe(2);
+		expect(after.turns?.[1]?.turnIndex).toBe(2);
 	});
 });
 
@@ -881,10 +915,15 @@ describe("Daemon & AgentManager integration (serviceTier RPC, persistence, real 
 				expect(roomName.length).toBeGreaterThan(0);
 			}
 
-			// Verify agents.json stays at schema version 1 (rollback safe!)
-			const savedCatalog = JSON.parse(readFileSync(home.agents, "utf8")) as { version: number; agents: Array<{ serviceTier?: string }> };
-			expect(savedCatalog.version).toBe(1);
-			expect(savedCatalog.agents[0]?.serviceTier).toBe("fast");
+			// Verify node.sqlite stays at schema user_version 1 and persists service_tier
+			const db = openNodeDb(home.db);
+			try {
+				expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(NODE_DB_SCHEMA_VERSION);
+			} finally {
+				db.close();
+			}
+			const savedRows = readSessionRows(home);
+			expect(savedRows[0]?.service_tier).toBe("fast");
 
 			// Shutdown & restart daemon -> hibernated agent retains serviceTier and accepts set_service_tier without hydrating
 			await env1.daemon.shutdown();
@@ -991,302 +1030,167 @@ describe("Daemon & AgentManager integration (serviceTier RPC, persistence, real 
 		expect(flexAgent.serviceTier).toBe("flex");
 	}, 25_000);
 
-	it("reconstructs full historical HUD telemetry (tokens, cost, 7-category breakdown, waterfall timings, tool stats) from JSONL entries", () => {
-		expect(inferContextWindowFromModelId("grok/grok-4.7@500k")).toBe(500_000);
-		expect(inferContextWindowFromModelId("claude-opus-5-5@1m")).toBe(1_000_000);
-		expect(inferContextWindowFromModelId("gpt-6.2-sol")).toBeUndefined();
+	it("persists telemetry_summary_json in node.sqlite on hibernate and restores immediately on zero-wake attach & across restart", async () => {
+		const persistedSummary: AgentTelemetrySnapshot = {
+			tokensPerSec: 100,
+			ttftMs: 2_000,
+			sparkline: [85, 95, 100],
+			usage: {
+				input: 6_000,
+				thinking: 1_100,
+				output: 700,
+				cacheRead: 7_500,
+				cacheWrite: 0,
+				totalTokens: 15_300,
+				costUsd: 0.02655,
+				cacheSavedUsd: 0.01125,
+			},
+			contextBreakdown: {
+				window: 500_000,
+				systemPrompt: 1_200,
+				toolDefinitions: 600,
+				userMessages: 500,
+				assistantText: 1_400,
+				toolCalls: 400,
+				toolResults: 3_100,
+				thinking: 1_100,
+			},
+			turns: [
+				{ id: "t-1", turnIndex: 1, ttftMs: 4_000, thinkingMs: 8_000, outputMs: 2_000, toolMs: 2_500, toolCount: 1, tokensPerSec: 100 },
+				{ id: "t-2", turnIndex: 2, ttftMs: 2_000, thinkingMs: 3_000, outputMs: 5_000, toolMs: 0, toolCount: 0, tokensPerSec: 100 },
+			],
+			toolStats: {
+				totalCalls: 1,
+				errorCount: 0,
+				totalDurationMs: 2_500,
+				byTool: [{ name: "web_search", calls: 1, errors: 0, totalMs: 2_500 }],
+				hotspots: [{ callId: "tc-ws-1", name: "web_search", durationMs: 2_500, summary: "server benchmark sample" }],
+			},
+		};
+		const persistedContextUsage = { tokens: 8_300, contextWindow: 500_000, percent: 2 };
 
-		const t0 = 1_796_667_796_000;
-		const entries = [
-			{ id: "mc1", parentId: null, type: "model_change", provider: "magpie", modelId: "grok/grok-4.7@500k" },
-			{
-				id: "cs1",
-				parentId: "mc1",
-				type: "custom",
-				customType: "pi-extensions.context-snapshot",
-				data: {
-					hash: "abc",
-					sections: { preamble: "System prompt instructions ".repeat(80) },
-					tools: [
-						{ name: "web_search", description: "Search the web", parameters: { type: "object", properties: { q: { type: "string" } } } },
-					],
-				},
-			},
-			{
-				id: "u1",
-				parentId: "cs1",
-				type: "message",
-				timestamp: new Date(t0).toISOString(),
-				message: { role: "user", content: [{ type: "text", text: "Evaluate the 100-server study sample." }], timestamp: t0 },
-			},
-			{
-				id: "a1",
-				parentId: "u1",
-				type: "message",
-				timestamp: new Date(t0 + 14_000).toISOString(),
-				message: {
-					role: "assistant",
-					provider: "magpie",
-					model: "grok/grok-4.7@500k",
-					timestamp: t0 + 10,
-					stopReason: "toolUse",
-					content: [
-						{ type: "thinking", thinking: "Thinking through study sample criteria ".repeat(40) },
-						{ type: "toolCall", id: "tc-1", name: "web_search", arguments: { query: "server benchmark sample" } },
-					],
-					usage: {
-						input: 5_000,
-						output: 1_000,
-						reasoning: 800,
-						cacheRead: 1_000,
-						cacheWrite: 0,
-						totalTokens: 7_000,
-						cost: { input: 0.01, output: 0.006, cacheRead: 0.0005, cacheWrite: 0, total: 0.0165 },
-					},
-				},
-			},
-			{
-				id: "tm1",
-				parentId: "a1",
-				type: "custom",
-				customType: "pi-extensions.timing",
-				data: { targetEntryId: "a1", sentAt: t0, responseAt: t0 + 3_950, firstTokenAt: t0 + 4_000, firstToken: "thinking" },
-			},
-			{
-				id: "tr1",
-				parentId: "tm1",
-				type: "message",
-				timestamp: new Date(t0 + 16_500).toISOString(),
-				message: {
-					role: "toolResult",
-					toolCallId: "tc-1",
-					toolName: "web_search",
-					isError: false,
-					content: [{ type: "text", text: "Search findings ".repeat(30) }],
-					timestamp: t0 + 16_500,
-				},
-			},
-			{
-				id: "a2",
-				parentId: "tr1",
-				type: "message",
-				timestamp: new Date(t0 + 26_500).toISOString(),
-				message: {
-					role: "assistant",
-					provider: "magpie",
-					model: "grok/grok-4.7@500k",
-					timestamp: t0 + 16_520,
-					stopReason: "stop",
-					content: [
-						{ type: "thinking", thinking: "Synthesizing findings ".repeat(20) },
-						{ type: "text", text: "Here is a defensible 100-server study design ".repeat(30) },
-					],
-					usage: {
-						input: 1_000,
-						output: 800,
-						reasoning: 300,
-						cacheRead: 6_500,
-						cacheWrite: 0,
-						totalTokens: 8_300,
-						cost: { input: 0.002, output: 0.0048, cacheRead: 0.00325, cacheWrite: 0, total: 0.01005 },
-					},
-				},
-			},
-			{
-				id: "tm2",
-				parentId: "a2",
-				type: "custom",
-				customType: "pi-extensions.timing",
-				data: { targetEntryId: "a2", sentAt: t0 + 16_500, responseAt: t0 + 18_400, firstTokenAt: t0 + 18_500, firstToken: "thinking" },
-			},
-		];
-
-		const comp = estimateBranchContextComposition(entries);
-		expect(comp.composition?.systemPrompt).toBeGreaterThan(0);
-		expect(comp.composition?.toolDefinitions).toBeGreaterThan(0);
-		expect(comp.composition?.toolCalls).toBeGreaterThan(0);
-		expect(comp.composition?.toolResults).toBeGreaterThan(0);
-
-		const reconstructed = reconstructTelemetryFromBranchEntries(entries);
-		expect(reconstructed.provider).toBe("magpie");
-		expect(reconstructed.model).toBe("grok/grok-4.7@500k");
-		expect(reconstructed.contextWindow).toBe(500_000);
-		expect(reconstructed.contextUsage).toEqual({ tokens: 8_300, contextWindow: 500_000, percent: 2 });
-
-		const tel = reconstructed.telemetry!;
-		expect(tel).toBeDefined();
-		expect(isAgentTelemetrySnapshot(tel)).toBe(true);
-		// Cumulative tokens + cost across both turns
-		expect(tel.usage?.input).toBe(6_000);
-		expect(tel.usage?.cacheRead).toBe(7_500);
-		expect(tel.usage?.thinking).toBe(1_100);
-		expect(tel.usage?.output).toBe(700);
-		expect(tel.usage?.costUsd).toBeCloseTo(0.02655, 5);
-		// Waterfall timings: turn 1 = 4s TTFT + 10s gen (1000 tok => 100 tok/s) + 2.5s tool; turn 2 = 2s TTFT + 8s gen (800 tok => 100 tok/s)
-		expect(tel.turns?.length).toBe(2);
-		expect(tel.turns?.[0]?.ttftMs).toBe(4_000);
-		expect(tel.turns?.[0]?.thinkingMs).toBe(8_000);
-		expect(tel.turns?.[0]?.outputMs).toBe(2_000);
-		expect(tel.turns?.[0]?.toolMs).toBe(2_500);
-		expect(tel.turns?.[0]?.tokensPerSec).toBe(100);
-		expect(tel.turns?.[1]?.ttftMs).toBe(2_000);
-		expect(tel.turns?.[1]?.tokensPerSec).toBe(100);
-		expect(tel.ttftMs).toBe(2_000);
-		expect(tel.tokensPerSec).toBe(100);
-		// Tool stats
-		expect(tel.toolStats?.totalCalls).toBe(1);
-		expect(tel.toolStats?.errorCount).toBe(0);
-		expect(tel.toolStats?.totalDurationMs).toBe(2_500);
-		expect(tel.toolStats?.byTool[0]?.name).toBe("web_search");
-		// Semantic 7-category contextBreakdown sums cleanly to 8,300
-		const cb = tel.contextBreakdown!;
-		expect(cb.window).toBe(500_000);
-		const semanticTotal =
-			(cb.systemPrompt ?? 0) +
-			(cb.toolDefinitions ?? 0) +
-			(cb.userMessages ?? 0) +
-			(cb.assistantText ?? 0) +
-			(cb.toolCalls ?? 0) +
-			(cb.toolResults ?? 0) +
-			cb.thinking;
-		expect(semanticTotal).toBe(8_300);
-	});
-
-	it("returns reconstructed telemetry on hibernated agent.attach with 0 live workers and hydrates model contextWindow in background", async () => {
-		const t0 = 1_796_667_800_000;
 		const env = createEnv({
-			modelsOptions: {
-				runtimeFactory: async () => ({
-					getProviders: () => [{ id: "magpie", name: "Magpie" }],
-					getModels: (providerId?: string) =>
-						providerId === "magpie"
-							? [
-									{
-										id: "gpt-6.2-sol",
-										name: "GPT-6.2 Sol",
-										reasoning: true,
-										contextWindow: 1_050_000,
-										cost: { input: 2, output: 10, cacheRead: 0.5, cacheWrite: 0 },
-									},
-								]
-							: [],
-					listCredentials: async () => [{ providerId: "magpie", type: "api_key" as const }],
-					login: async () => {
-						throw new Error("unused");
-					},
-					logout: async () => {},
-				}),
-			},
 			beforeDaemon(home) {
-				const convDir1 = join(home.conversationsDir, "sess_hist_grok");
-				const convDir2 = join(home.conversationsDir, "sess_hist_sol");
-				mkdirSync(convDir1, { recursive: true });
-				mkdirSync(convDir2, { recursive: true });
-
-				const file1 = join(convDir1, "sess_hist_grok.jsonl");
-				writeJsonl(file1, [
-					{ type: "session", version: 3, id: "sess_hist_grok", timestamp: new Date(t0).toISOString(), cwd: convDir1 },
-					{ id: "m1", parentId: null, type: "model_change", provider: "magpie", modelId: "grok/grok-4.7@500k" },
-					{ id: "c1", parentId: "m1", type: "custom", customType: "pi-extensions.context-snapshot", data: { hash: "h1", sections: { preamble: "System instructions ".repeat(60) }, tools: [] } },
-					{ id: "u1", parentId: "c1", type: "message", timestamp: new Date(t0).toISOString(), message: { role: "user", content: [{ type: "text", text: "Assess sample size" }], timestamp: t0 } },
+				const convDir = join(home.conversationsDir, "sess_hist_sqlite");
+				mkdirSync(convDir, { recursive: true });
+				const file = join(convDir, "sess_hist_sqlite.jsonl");
+				writeJsonl(file, [
+					{ type: "session", version: 3, id: "sess_hist_sqlite", timestamp: "2026-12-08T00:00:00.000Z", cwd: convDir },
 					{
-						id: "a1",
-						parentId: "u1",
+						id: "u1",
+						parentId: null,
 						type: "message",
-						timestamp: new Date(t0 + 24_000).toISOString(),
-						message: {
-							role: "assistant",
-							provider: "magpie",
-							model: "grok/grok-4.7@500k",
-							stopReason: "stop",
-							timestamp: t0 + 10,
-							content: [
-								{ type: "thinking", thinking: "Reasoning ".repeat(50) },
-								{ type: "text", text: "Answer ".repeat(50) },
-							],
-							usage: { input: 5_000, output: 2_000, reasoning: 1_500, cacheRead: 1_000, cacheWrite: 0, totalTokens: 8_000, cost: { input: 0.01, output: 0.012, cacheRead: 0.0005, cacheWrite: 0, total: 0.0225 } },
+						timestamp: "2026-12-08T00:00:01.000Z",
+						message: { role: "user", content: [{ type: "text", text: "Evaluate the 100-server study sample." }] },
+					},
+				]);
+				seedSessionRows(home, [
+					{
+						agentId: "a3333333333333333",
+						sessionId: "sess_hist_sqlite",
+						rootSessionId: "sess_hist_sqlite",
+						sessionIds: ["sess_hist_sqlite"],
+						kind: "conversation",
+						name: "SQLite Persisted Telemetry",
+						cwd: convDir,
+						realCwd: convDir,
+						provider: "magpie",
+						model: "grok/grok-4.7@500k",
+						contextWindow: 500_000,
+						leafId: "u1",
+						sessionFile: file,
+						runState: "hibernated",
+						telemetrySummary: {
+							telemetry: persistedSummary,
+							contextUsage: persistedContextUsage,
 						},
 					},
-					{ id: "t1", parentId: "a1", type: "custom", customType: "pi-extensions.timing", data: { targetEntryId: "a1", sentAt: t0, responseAt: t0 + 3_980, firstTokenAt: t0 + 4_000, firstToken: "thinking" } },
 				]);
-
-				const file2 = join(convDir2, "sess_hist_sol.jsonl");
-				writeJsonl(file2, [
-					{ type: "session", version: 3, id: "sess_hist_sol", timestamp: new Date(t0).toISOString(), cwd: convDir2 },
-					{ id: "m1", parentId: null, type: "model_change", provider: "magpie", modelId: "gpt-6.2-sol" },
-					{ id: "c1", parentId: "m1", type: "custom", customType: "pi-extensions.context-snapshot", data: { hash: "h2", sections: { preamble: "System instructions ".repeat(60) }, tools: [] } },
-					{
-						id: "a1",
-						parentId: "c1",
-						type: "message",
-						timestamp: new Date(t0 + 12_000).toISOString(),
-						message: {
-							role: "assistant",
-							provider: "magpie",
-							model: "gpt-6.2-sol",
-							stopReason: "stop",
-							timestamp: t0 + 10,
-							content: [{ type: "text", text: "Methodology review ".repeat(50) }],
-							usage: { input: 11_000, output: 10_000, reasoning: 8_000, cacheRead: 0, cacheWrite: 0, totalTokens: 21_000, cost: { input: 0.022, output: 0.1, cacheRead: 0, cacheWrite: 0, total: 0.122 } },
-						},
-					},
-					{ id: "t1", parentId: "a1", type: "custom", customType: "pi-extensions.timing", data: { targetEntryId: "a1", sentAt: t0, responseAt: t0 + 1_900, firstTokenAt: t0 + 2_000, firstToken: "thinking" } },
-				]);
-
-				const baseConv = { kind: "conversation", provider: "magpie", archived: false, pinned: false, generation: 1, leafId: "t1", createdAt: 1000, runState: "hibernated" };
-				writeFileSync(
-					home.conversations,
-					JSON.stringify({
-						version: 1,
-						conversations: [
-							{ ...baseConv, agentId: "a3333333333333333", sessionId: "sess_hist_grok", rootSessionId: "sess_hist_grok", sessionIds: ["sess_hist_grok"], name: "Grok Sample Study", cwd: convDir1, realCwd: convDir1, model: "grok/grok-4.7@500k", sessionFile: file1, updatedAt: 2000 },
-							{ ...baseConv, agentId: "a4444444444444444", sessionId: "sess_hist_sol", rootSessionId: "sess_hist_sol", sessionIds: ["sess_hist_sol"], name: "Sol Corpus Review", cwd: convDir2, realCwd: convDir2, model: "gpt-6.2-sol", sessionFile: file2, updatedAt: 3000 },
-						],
-					}),
-					"utf8",
-				);
 			},
 		});
 
 		const c = env.connect("admin", "history-stats-peer");
 
-		// 1. `@500k` model: returns complete telemetry + contextUsage + 7-category breakdown synchronously on attach (0 live workers).
-		const attachGrok = await c.request<{ agent: AgentInfo }>("agent.attach", { agentId: "a3333333333333333" });
+		// 1. Zero-wake hibernated attach returns full persisted telemetry + contextUsage directly from node.sqlite (0 live workers).
+		const attached = await c.request<{ agent: AgentInfo }>("agent.attach", { agentId: "a3333333333333333" });
 		expect(env.daemon.agents.liveCount).toBe(0);
-		expect(isAgentInfo(attachGrok.agent)).toBe(true);
-		expect(attachGrok.agent.contextUsage).toEqual({ tokens: 8_000, contextWindow: 500_000, percent: 2 });
-		expect(attachGrok.agent.telemetry?.usage?.costUsd).toBeCloseTo(0.0225, 5);
-		expect(attachGrok.agent.telemetry?.tokensPerSec).toBe(100);
-		expect(attachGrok.agent.telemetry?.ttftMs).toBe(4_000);
-		expect(attachGrok.agent.telemetry?.contextBreakdown?.window).toBe(500_000);
-		expect(attachGrok.agent.telemetry?.contextBreakdown?.systemPrompt).toBeGreaterThan(0);
-
-		// 2. Model without suffix (`gpt-6.2-sol`): immediately returns usage/turns/speed on attach, then hydrates
-		//    `contextWindow = 1_050_000` from ModelsManager in background and broadcasts `agent.status` (still 0 live workers!).
-		const hydratedStatus = c.inbox.waitFor(
-			(m) =>
-				m.type === "agent.status" &&
-				(m.agent as AgentInfo).agentId === "a4444444444444444" &&
-				(m.agent as AgentInfo).contextUsage?.contextWindow === 1_050_000,
-			5_000,
-		);
-		const attachSol = await c.request<{ agent: AgentInfo }>("agent.attach", { agentId: "a4444444444444444" });
-		expect(env.daemon.agents.liveCount).toBe(0);
-		expect(attachSol.agent.telemetry?.usage?.totalTokens).toBe(21_000);
-		expect(attachSol.agent.telemetry?.usage?.costUsd).toBeCloseTo(0.122, 5);
-		expect(attachSol.agent.telemetry?.tokensPerSec).toBe(1_000);
-
-		const solUpdated = (await hydratedStatus).agent as AgentInfo;
-		expect(env.daemon.agents.liveCount).toBe(0);
-		expect(solUpdated.contextUsage).toEqual({ tokens: 21_000, contextWindow: 1_050_000, percent: 2 });
-		expect(solUpdated.telemetry?.contextBreakdown?.window).toBe(1_050_000);
-		expect(solUpdated.telemetry?.contextBreakdown?.systemPrompt).toBeGreaterThan(0);
-
-		// Persisted `contextWindow` in conversations.json so future cold starts have it synchronously.
-		const saved = JSON.parse(readFileSync(env.home.conversations, "utf8")) as {
-			conversations: Array<{ agentId: string; contextWindow?: number }>;
-		};
-		expect(saved.conversations.find((item) => item.agentId === "a3333333333333333")?.contextWindow).toBe(500_000);
-		expect(saved.conversations.find((item) => item.agentId === "a4444444444444444")?.contextWindow).toBe(1_050_000);
+		expect(isAgentInfo(attached.agent)).toBe(true);
+		expect(attached.agent.contextUsage).toEqual(persistedContextUsage);
+		expect(attached.agent.telemetry?.usage?.costUsd).toBeCloseTo(0.02655, 5);
+		expect(attached.agent.telemetry?.tokensPerSec).toBe(100);
+		expect(attached.agent.telemetry?.ttftMs).toBe(2_000);
+		expect(attached.agent.telemetry?.contextBreakdown?.window).toBe(500_000);
+		expect(attached.agent.telemetry?.contextBreakdown?.systemPrompt).toBe(1_200);
+		expect(attached.agent.telemetry?.turns?.length).toBe(2);
+		expect(attached.agent.telemetry?.toolStats?.totalCalls).toBe(1);
 	});
+
+	it("persists real headless worker telemetry to node.sqlite on hibernate and restores it across daemon restart", async () => {
+		const home = tempHome();
+		const workspace = tempWorkspace();
+		const sampleFile = join(workspace.dir, "persist-telemetry.txt");
+		writeFileSync(sampleFile, "persisted telemetry payload\n", "utf8");
+		try {
+			const env1 = createEnv({
+				home,
+				workspace,
+				workerPath: REAL_WORKER,
+				injectFauxProvider: true,
+				skipAgentModules: true,
+				telemetryThrottleMs: 10,
+			});
+			const c1 = env1.connect("admin");
+			const { agent } = await c1.request<{ agent: AgentInfo }>("agent.spawn", {
+				profile: { kind: "coding", cwd: workspace.dir },
+				name: "Hibernate Telemetry Roundtrip",
+			});
+			await c1.request("agent.attach", { agentId: agent.agentId });
+			await c1.request("agent.command", {
+				agentId: agent.agentId,
+				command: {
+					type: "prompt",
+					message: `__FAUX_CALL_TOOL__ read ${JSON.stringify({ path: sampleFile })}`,
+				},
+			});
+			const settledStatus = await c1.inbox.waitFor(
+				(m) => {
+					if (m.type !== "agent.status") return false;
+					const info = m.agent as AgentInfo;
+					return info.agentId === agent.agentId && info.runState === "idle" && (info.telemetry?.toolStats?.totalCalls ?? 0) >= 1;
+				},
+				15_000,
+			);
+			const beforeShutdown = (settledStatus.agent as AgentInfo).telemetry!;
+			expect(beforeShutdown.toolStats?.totalCalls).toBeGreaterThanOrEqual(1);
+
+			// Graceful shutdown hibernates worker and flushes telemetry_summary_json to node.sqlite
+			await env1.daemon.shutdown();
+			activeEnvs.pop();
+
+			const savedRow = readSessionRows(home).find((r) => r.agent_id === agent.agentId);
+			expect(typeof savedRow?.telemetry_summary_json).toBe("string");
+			expect(String(savedRow?.telemetry_summary_json)).toContain("read");
+
+			// Fresh daemon boots from node.sqlite with 0 live workers and serves full telemetry synchronously
+			const env2 = createEnv({
+				home,
+				workspace,
+				workerPath: REAL_WORKER,
+				injectFauxProvider: true,
+				skipAgentModules: true,
+			});
+			const c2 = env2.connect("admin");
+			const attachedAfterRestart = await c2.request<{ agent: AgentInfo }>("agent.attach", { agentId: agent.agentId });
+			expect(env2.daemon.agents.liveCount).toBe(0);
+			expect(attachedAfterRestart.agent.runState).toBe("hibernated");
+			expect(attachedAfterRestart.agent.telemetry?.toolStats?.totalCalls).toBe(beforeShutdown.toolStats?.totalCalls);
+			expect(attachedAfterRestart.agent.telemetry?.turns?.length).toBe(beforeShutdown.turns?.length);
+		} finally {
+			while (activeEnvs.length > 0) {
+				await activeEnvs.pop()!.cleanup();
+			}
+			home.cleanup();
+			workspace.cleanup();
+		}
+	}, 30_000);
 });

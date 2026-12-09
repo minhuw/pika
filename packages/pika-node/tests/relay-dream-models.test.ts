@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { isAgentModelProviderCatalog, isAgentModelsResult, utf8Length, type NodeEvent } from "@pika/protocol/protocol";
 import type { CatalogAgentRecord } from "../src/agent.ts";
 import { ModelsManager, type ModelsPeer, type ModelsRuntimeLike } from "../src/models.ts";
+import { openNodeDb, readSyncState } from "../src/node-db.ts";
 import { ensureDirs } from "../src/paths.ts";
 import {
 	batchSessionUpserts,
@@ -173,12 +174,23 @@ describe("RelayV2Client batching, wakeup, and restart-safe dedupe", () => {
 		});
 		expect(delivered.length).toBe(2);
 
-		// 5. Simulated daemon restart: new RelayV2Client loads persisted dedupe log and re-ACKs m-1 WITHOUT double-running!
+		// 5. Simulated daemon restart: new RelayV2Client reads persisted relay_dedupe table in node.sqlite and re-ACKs m-1 WITHOUT double-running!
 		const restarted = makeClient();
-		expect(existsSync(home.relayDedupe)).toBe(true);
+		expect(existsSync(home.db)).toBe(true);
+		const db = openNodeDb(home.db);
+		try {
+			const row = db
+				.prepare("SELECT message_id FROM relay_dedupe WHERE message_id = ?")
+				.get("sess-active\0m-1") as { message_id: string } | undefined;
+			expect(row?.message_id).toBe("sess-active\0m-1");
+		} finally {
+			db.close();
+		}
 		await restarted.client.handleIncomingFrame({ type: "message", toSessionId: "sess-active", messageId: "m-1", text: "hi 1:1" });
 		expect(delivered.length).toBe(2);
 		expect(restarted.sent).toEqual([{ type: "ack", sessionId: "sess-active", messageId: "m-1" }]);
+		first.client.stop();
+		restarted.client.stop();
 	});
 });
 
@@ -484,11 +496,13 @@ describe("ModelsManager", () => {
 		expect(authJson.magpie?.key).toBe("mgp_live_secret_token");
 		expect(authJson.magpie?.env?.MAGPIE_BASE_URL).toBe("https://magpie.example.com");
 
-		// Stored sync state records revision + count without leaking API key
+		// Stored sync state in node.sqlite records revision + count without leaking API key
 		const syncState = models.readStoredMagpieSyncState();
 		expect(syncState?.revision).toBe(3);
 		expect(syncState?.modelCount).toBe(2);
-		expect(readFileSync(home.magpieSyncState, "utf8")).not.toContain("mgp_live_secret_token");
+		const rawSyncState = readSyncState(home.db, "magpie");
+		expect(rawSyncState).toBeTruthy();
+		expect(rawSyncState).not.toContain("mgp_live_secret_token");
 
 		// Catalog sorts configured Magpie FIRST ahead of Anthropic and includes discovered models
 		const catalog = await models.catalog();

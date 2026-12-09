@@ -149,16 +149,18 @@ describe("LocalNodeController OS service supervision & ⌘Q survival", () => {
 	});
 });
 
-describe("Direct local $PIKA_NODE_HOME/clients.json (0600) admin key bootstrap & PKCE localJoinTicket", () => {
-	it("writes Electron's own P-256 identity directly to $PIKA_NODE_HOME/clients.json (0600) with role: admin while preserving existing clients", async () => {
+describe("Direct local $PIKA_NODE_HOME/node.sqlite (0600) admin key bootstrap & PKCE localJoinTicket", () => {
+	it("writes Electron's own P-256 identity directly to $PIKA_NODE_HOME/node.sqlite (0600) with role: admin while preserving existing clients", async () => {
 		const userDataDir = makeTempDir("pika-admin-ud-");
 		const nodeHome = makeTempDir("pika-admin-node-");
 		const paths = resolveLocalNodePaths(nodeHome);
-		writeFileSync(
-			paths.clients,
-			`${JSON.stringify({ version: 1, clients: [{ fingerprint: "a".repeat(64), publicKey: "EXISTING_MEMBER_KEY", label: "Browser Member", addedAt: 1_700_000_000_000, role: "member" }] }, null, 2)}\n`,
-			{ mode: 0o600 },
-		);
+		upsertLocalClient(paths.db, {
+			fingerprint: "a".repeat(64),
+			publicKey: "EXISTING_MEMBER_KEY",
+			label: "Browser Member",
+			addedAt: 1_700_000_000_000,
+			role: "member",
+		});
 
 		const ctrl = new LocalNodeController({ userDataDir, nodeHome, platform: "darwin", env: {}, execFn: () => "" });
 		const first = await ctrl.bootstrapLocalAdminKey("My MacBook Desktop");
@@ -167,12 +169,12 @@ describe("Direct local $PIKA_NODE_HOME/clients.json (0600) admin key bootstrap &
 		expect(first.publicKey).toBeTruthy();
 
 		if (process.platform !== "win32") {
-			expect(statSync(paths.clients).mode & 0o777).toBe(0o600);
+			expect(statSync(paths.db).mode & 0o777).toBe(0o600);
 			expect(statSync(ctrl.getClientIdentityPath()).mode & 0o777).toBe(0o600);
 		}
 		expect(await verifyStoredP256Identity(JSON.parse(readFileSync(ctrl.getClientIdentityPath(), "utf8")) as StoredP256Identity)).toBe(first.fingerprint);
 
-		const clients = readLocalClientsFile(paths.clients);
+		const clients = readLocalClientsFile(paths.db);
 		expect(clients.clients).toHaveLength(2);
 		expect(clients.clients.find((c) => c.fingerprint === "a".repeat(64))).toMatchObject({ label: "Browser Member", role: "member" });
 		expect(clients.clients.find((c) => c.fingerprint === first.fingerprint)).toMatchObject({
@@ -184,7 +186,7 @@ describe("Direct local $PIKA_NODE_HOME/clients.json (0600) admin key bootstrap &
 		const second = await ctrl.bootstrapLocalAdminKey("Renamed Desktop");
 		expect(second.ok).toBe(true);
 		expect(second.fingerprint).toBe(first.fingerprint);
-		const after = readLocalClientsFile(paths.clients);
+		const after = readLocalClientsFile(paths.db);
 		expect(after.clients).toHaveLength(2);
 		expect(after.clients.find((c) => c.fingerprint === first.fingerprint)?.label).toBe("Renamed Desktop");
 	});
@@ -276,15 +278,15 @@ describe("Direct local $PIKA_NODE_HOME/clients.json (0600) admin key bootstrap &
 		expect(config.desktop).toBe("view");
 		expect(config.roots).toEqual(["/Users/alice/dev"]);
 
-		// clients.json MUST contain ONLY Electron's own local P-256 admin key, never attacker's!
-		const clients = readLocalClientsFile(paths.clients);
+		// node.sqlite clients table MUST contain ONLY Electron's own local P-256 admin key, never attacker's!
+		const clients = readLocalClientsFile(paths.db);
 		expect(clients.clients).toHaveLength(1);
 		expect(clients.clients[0]).toMatchObject({ role: "admin", fingerprint: res.localNodeBootstrap?.adminKeyFingerprint });
 		expect(clients.clients[0]?.fingerprint).not.toBe(attackerAdminFp);
 		expect(clients.clients[0]?.publicKey).not.toBe(attackerAdminKey);
-		expect(readFileSync(paths.clients, "utf8")).not.toContain(attackerAdminKey);
+		expect(JSON.stringify(clients)).not.toContain(attackerAdminKey);
 		if (process.platform !== "win32") {
-			for (const p of [paths.clients, paths.config, paths.identity]) expect(statSync(p).mode & 0o777).toBe(0o600);
+			for (const p of [paths.db, paths.config, paths.identity]) expect(statSync(p).mode & 0o777).toBe(0o600);
 		}
 		h.cleanup();
 	});
@@ -533,7 +535,7 @@ describe("Automatic local pika-node runtime resolution, launchd supervision, and
 			clientFingerprint: rendererId.fingerprint,
 			role: "admin",
 		});
-		expect(readLocalClientsFile(paths.clients).clients).toContainEqual(
+		expect(readLocalClientsFile(paths.db).clients).toContainEqual(
 			expect.objectContaining({ fingerprint: rendererId.fingerprint, publicKey: rendererId.publicKey, role: "admin" }),
 		);
 	});
@@ -617,18 +619,21 @@ describe("Automatic local pika-node runtime resolution, launchd supervision, and
 		expect(calls.some((c) => c.cmd === "launchctl" && c.args[0] === "load")).toBe(true);
 	});
 
-	it("preserves unknown v1 top-level and per-client fields in clients.json round-trip", () => {
-		const clientsPath = join(makeTempDir("pika-clients-v1-compat-"), "clients.json");
-		writeFileSync(
-			clientsPath,
-			`${JSON.stringify({ version: 1, futureTopField: "preserve-me", clients: [{ fingerprint: "a".repeat(64), publicKey: "pubA", label: "Old Label", addedAt: 1000, role: "member", futurePerClientFlag: { tier: "v1.2" } }] }, null, 2)}\n`,
-			{ mode: 0o600 },
-		);
+	it("preserves unknown per-client fields in node.sqlite clients table round-trip", () => {
+		const dbPath = join(makeTempDir("pika-clients-v1-compat-"), "node.sqlite");
+		upsertLocalClient(dbPath, {
+			fingerprint: "a".repeat(64),
+			publicKey: "pubA",
+			label: "Old Label",
+			addedAt: 1000,
+			role: "member",
+			futurePerClientFlag: { tier: "v1.2" },
+		} as never);
 
-		upsertLocalClient(clientsPath, { fingerprint: "a".repeat(64), publicKey: "pubA", label: "Updated Label", addedAt: 2000, role: "admin" });
-		const persisted = JSON.parse(readFileSync(clientsPath, "utf8")) as Record<string, unknown> & { clients: Array<Record<string, unknown>> };
-		expect(persisted.futureTopField).toBe("preserve-me");
-		expect(persisted.clients[0]?.label).toBe("Updated Label");
-		expect(persisted.clients[0]?.futurePerClientFlag).toEqual({ tier: "v1.2" });
+		upsertLocalClient(dbPath, { fingerprint: "a".repeat(64), publicKey: "pubA", label: "Updated Label", addedAt: 2000, role: "admin" });
+		const persisted = readLocalClientsFile(dbPath).clients as unknown as Array<Record<string, unknown>>;
+		expect(persisted[0]?.label).toBe("Updated Label");
+		expect(persisted[0]?.role).toBe("admin");
+		expect(persisted[0]?.futurePerClientFlag).toEqual({ tier: "v1.2" });
 	});
 });

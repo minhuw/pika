@@ -185,6 +185,7 @@ export interface WorkerInitMessage {
 	initialPrompt?: AgentInitialPrompt;
 	coalesceMs?: number;
 	telemetryThrottleMs?: number;
+	initialTelemetry?: AgentTelemetrySnapshot;
 	readOnlyDream?: boolean;
 	skipAgentModules?: boolean;
 	injectFauxProvider?: boolean;
@@ -1347,6 +1348,7 @@ async function runWorkerMain(): Promise<void> {
 	let coalescer: DeltaCoalescer | undefined;
 	let telemetryTracker: AgentTelemetryTracker | undefined;
 	let telemetryBroadcaster: TelemetryBroadcaster | undefined;
+	let pendingInitialTelemetry: AgentTelemetrySnapshot | undefined;
 	let agentId = "";
 	let currentServiceTier: ServiceTier | undefined;
 	let sessionKind: AgentKind = "agent";
@@ -1688,6 +1690,7 @@ async function runWorkerMain(): Promise<void> {
 			(ev) => emitEvent(ev, runtime?.session.sessionManager.getLeafId()),
 			init.coalesceMs ?? DEFAULT_COALESCE_MS,
 		);
+		pendingInitialTelemetry = init.initialTelemetry;
 		telemetryTracker = new AgentTelemetryTracker({
 			modelCostProvider: () => runtime?.session.model?.cost as ModelCostLike | undefined,
 			contextProvider: () => {
@@ -1699,7 +1702,6 @@ async function runWorkerMain(): Promise<void> {
 					composition,
 				};
 			},
-			sessionIdProvider: () => runtime?.session.sessionId,
 		});
 		telemetryBroadcaster = new TelemetryBroadcaster(
 			(telemetry) => sendToParent({ type: "telemetry", telemetry }),
@@ -1856,13 +1858,6 @@ async function runWorkerMain(): Promise<void> {
 					sendToParent({ type: "relay.connect", handleId, hello: options.hello });
 					return {
 						send(frame: Record<string, unknown>) {
-							try {
-								if (telemetryTracker?.ingestRelayFrame(frame, "out") && isReady) {
-									telemetryBroadcaster?.schedule(() => telemetryTracker?.snapshot(), false);
-								}
-							} catch {
-								// Best-effort chatroom tracking must never interrupt relay sends.
-							}
 							sendToParent({ type: "relay.send", handleId, frame });
 							return true;
 						},
@@ -2386,11 +2381,11 @@ async function runWorkerMain(): Promise<void> {
 			applyConversationToolAllowlist(session);
 			applyBotToolFilter(session);
 			applyTierToSession(session, true);
-			telemetryTracker?.reset({ preserveChatrooms: true });
-			try {
-				telemetryTracker?.seedFromEntries(session.sessionManager.getBranch(), session.model?.cost as ModelCostLike | undefined);
-			} catch {
-				// Best-effort telemetry seeding from existing session history.
+			if (pendingInitialTelemetry) {
+				telemetryTracker?.restoreSnapshot(pendingInitialTelemetry);
+				pendingInitialTelemetry = undefined;
+			} else {
+				telemetryTracker?.reset();
 			}
 			const onDiskAtBind = Boolean(session.sessionFile && existsSync(session.sessionFile));
 			const entrySyncer = new SessionEntrySyncer(
@@ -2967,13 +2962,6 @@ async function runWorkerMain(): Promise<void> {
 				return;
 			}
 			case "relay.frame": {
-				try {
-					if (telemetryTracker?.ingestRelayFrame(msg.frame, "in") && isReady) {
-						telemetryBroadcaster?.schedule(() => telemetryTracker?.snapshot(), false);
-					}
-				} catch {
-					// Best-effort chatroom tracking must never interrupt relay delivery.
-				}
 				relayHandles.get(msg.handleId)?.onFrame(msg.frame);
 				return;
 			}
@@ -2996,15 +2984,6 @@ async function runWorkerMain(): Promise<void> {
 			case "relay.http_reply": {
 				const pending = pendingRelayHttp.get(msg.callId);
 				if (!pending) return;
-				if (msg.response.ok && msg.response.data !== undefined) {
-					try {
-						if (telemetryTracker?.ingestRelayHttpReply(pending.path, msg.response.data) && isReady) {
-							telemetryBroadcaster?.schedule(() => telemetryTracker?.snapshot(), false);
-						}
-					} catch {
-						// Best-effort chatroom tracking must never interrupt relay HTTP replies.
-					}
-				}
 				pending.resolve(msg.response);
 				return;
 			}

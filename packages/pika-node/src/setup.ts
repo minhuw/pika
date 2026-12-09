@@ -12,6 +12,7 @@
 export * from "./drain-probe.ts";
 export * from "./errors.ts";
 export * from "./join.ts";
+export * from "./node-db.ts";
 export * from "./paths.ts";
 export * from "./service.ts";
 export * from "./store.ts";

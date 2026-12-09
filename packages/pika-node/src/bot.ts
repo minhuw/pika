@@ -1,10 +1,9 @@
 /**
  * Native Pika Bot daemon engine (`packages/pika-node/src/bot.ts`, `docs/specs/BOTS.md` Phase 1 + Phase 2):
  *
- * - Plain-file materialization under `$PIKA_NODE_HOME/bots/<botId>/`:
- *   `bot.json` (preserving unknown fields round-trip per `COMPATIBILITY.md` §1.4), `SOUL.md`, `MEMORY.md`,
- *   `prev_memory.md`, `automations.json`, and `workspace/`. Strictly validates `botId` (no path traversal)
- *   and never persists webhook secrets on disk.
+ * - Materialization into `$PIKA_NODE_HOME/node.sqlite` (`bots`, `bot_automations`, `bot_runs`, `bot_needs`,
+ *   including undo memory snapshots) plus human-editable `$PIKA_NODE_HOME/bots/<botId>/{SOUL.md,MEMORY.md,workspace/}`.
+ *   Strictly validates `botId` (no path traversal) and never persists webhook secrets locally.
  * - Control-plane sync (`GET /api/node/sync/bots`, `POST /api/node/sync/bots/:id/memory`,
  *   `POST/PATCH /api/node/sync/bots/:id/runs`, `POST/PATCH /api/node/sync/bots/:id/needs`,
  *   `POST /api/node/sync/bots/deliveries/:deliveryId/ack`) with graceful offline fallback.
@@ -18,6 +17,7 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import type {
 	BotReportNeedInput,
 	BotReportNeedResult,
@@ -77,10 +77,10 @@ import {
 	type ScheduledBotJob,
 } from "./bot-scheduler.ts";
 import { NodeError } from "./errors.ts";
+import { openNodeDb, runInTransaction } from "./node-db.ts";
 import { ensureDirs, writeAtomic, type Paths } from "./paths.ts";
 import { filterUnmanagedRooms, type RelayCatalogEntry } from "./relay.ts";
 import { assertAllowedNodePath, loadConfig, type ServerConfig } from "./store.ts";
-import { extractUnknownFields, readVersionedJson, writeVersionedJson } from "./versioned-json.ts";
 
 const SAFE_BOT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const CONTROL_RE = /[\x00-\x1f\x7f-\x9f]/g;
@@ -95,6 +95,16 @@ const DEFAULT_CHATROOM_MAX_TURNS = 12;
 const DEFAULT_WEBHOOK_MAX_TURNS = 24;
 
 const FORBIDDEN_SECRET_KEYS = new Set(["secret", "secretEnc", "secret_enc", "webhookSecret", "webhookSecrets"]);
+
+function extractUnknownBotFields(raw: unknown, knownKeys: ReadonlySet<string>): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+		if (knownKeys.has(k) || FORBIDDEN_SECRET_KEYS.has(k) || v === undefined) continue;
+		out[k] = v;
+	}
+	return out;
+}
 
 const KNOWN_BOT_RECORD_KEYS = new Set([
 	"version",
@@ -521,10 +531,10 @@ export interface BotManagerOptions {
 
 interface MaterializedBotState {
 	bot: BotRecord;
-	/** Unknown top-level fields from `bot.json` / server sync preserved round-trip per `COMPATIBILITY.md` §1.4. */
+	/** Unknown fields from server sync / DB record preserved round-trip per `COMPATIBILITY.md` §1.4. */
 	extraFields: Record<string, unknown>;
-	/** Set when `bot.json` on disk declares an unsupported future schema `version !== 1`. */
-	writeProtectedReason?: string;
+	/** Previous `MEMORY.md` snapshot stored in `node.sqlite` `bots.prev_memory_md` for 1-step undo. */
+	prevMemoryMd: string | null;
 	previousHostNodeName?: string;
 	automations: BotAutomation[];
 	automationExtras: Map<string, Record<string, unknown>>;
@@ -552,6 +562,7 @@ export class BotManager {
 	#log: (line: string) => void;
 	#now: () => number;
 	#fetch: typeof fetch;
+	#db: DatabaseSync | undefined;
 	#bots = new Map<string, MaterializedBotState>();
 	#activeRuns = new Map<string, ActiveRunHandle>();
 	#inFlightDeliveries = new Set<string>();
@@ -688,108 +699,119 @@ export class BotManager {
 	// -----------------------------------------------------------------------------------------------------------
 	// Local plain-file materialization (`$PIKA_NODE_HOME/bots/<botId>/`)
 
+	#openDb(create: boolean): DatabaseSync | undefined {
+		if (this.#db) return this.#db;
+		if (!create && !existsSync(this.#paths.db)) return undefined;
+		this.#db = openNodeDb(this.#paths.db);
+		return this.#db;
+	}
+
 	#loadMaterializedBotsFromDisk(): void {
-		if (!existsSync(this.#paths.botsDir)) return;
-		let entries;
+		let db: DatabaseSync | undefined;
 		try {
-			entries = readdirSync(this.#paths.botsDir, { withFileTypes: true });
-		} catch {
+			db = this.#openDb(false);
+		} catch (error) {
+			this.#log(`bots: failed to open ${this.#paths.db}: ${error instanceof Error ? error.message : String(error)}`);
 			return;
 		}
-		for (const entry of entries) {
-			if (!entry.isDirectory()) continue;
+		if (!db) return;
+
+		interface BotRow {
+			id: string;
+			record_json: string;
+			prev_memory_md: string | null;
+			previous_host_node_name: string | null;
+			needs_synced: number;
+		}
+		const botRows = db
+			.prepare("SELECT id, record_json, prev_memory_md, previous_host_node_name, needs_synced FROM bots")
+			.all() as unknown as BotRow[];
+		const autoStmt = db.prepare("SELECT id, record_json FROM bot_automations WHERE bot_id = ? ORDER BY updated_at ASC, id ASC");
+		const runsStmt = db.prepare("SELECT record_json FROM bot_runs WHERE bot_id = ? ORDER BY started_at DESC, id DESC LIMIT ?");
+		const needsStmt = db.prepare("SELECT record_json FROM bot_needs WHERE bot_id = ? ORDER BY created_at DESC, id DESC LIMIT ?");
+
+		for (const row of botRows) {
 			let safeId: string;
 			try {
-				safeId = validateBotId(entry.name);
+				safeId = validateBotId(row.id);
 			} catch {
 				continue;
 			}
-			const dir = botDirectory(this.#paths, safeId);
-			const botFile = join(dir, "bot.json");
-			if (!existsSync(botFile)) continue;
 			try {
-				const loaded = readVersionedJson(botFile);
-				if (loaded.status === "missing") continue;
-				if (loaded.status === "unsupported_version") {
-					this.#log(`bots: refusing to load or overwrite ${botFile}: ${loaded.reason}`);
+				const raw = JSON.parse(row.record_json) as Record<string, unknown>;
+				if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.id !== safeId || typeof raw.slug !== "string" || typeof raw.name !== "string") {
 					continue;
 				}
-				if (loaded.status === "invalid") {
-					this.#log(`bots: failed to load ${botFile}: ${loaded.reason}`);
-					continue;
-				}
-				const raw = loaded.data;
-				if (typeof raw.id !== "string" || raw.id !== safeId || typeof raw.slug !== "string" || typeof raw.name !== "string") {
-					continue;
-				}
+				const dir = botDirectory(this.#paths, safeId);
 				const soulPath = join(dir, "SOUL.md");
 				const memoryPath = join(dir, "MEMORY.md");
-				const prevMemoryPath = join(dir, "prev_memory.md");
-				const soulMd = existsSync(soulPath) ? readFileSync(soulPath, "utf8") : "";
-				const memoryMd = existsSync(memoryPath) ? readFileSync(memoryPath, "utf8") : "";
-				const hasUndo = existsSync(prevMemoryPath) || raw.hasUndo === true;
-				const extraFields = extractUnknownFields(raw, KNOWN_BOT_RECORD_KEYS, FORBIDDEN_SECRET_KEYS);
+				const soulMd = existsSync(soulPath) ? readFileSync(soulPath, "utf8") : typeof raw.soulMd === "string" ? raw.soulMd : "";
+				const memoryMd = existsSync(memoryPath) ? readFileSync(memoryPath, "utf8") : typeof raw.memoryMd === "string" ? raw.memoryMd : "";
+				const prevMemoryMd = typeof row.prev_memory_md === "string" ? row.prev_memory_md : null;
+				const hasUndo = prevMemoryMd !== null;
+				const extraFields = extractUnknownBotFields(raw, KNOWN_BOT_RECORD_KEYS);
 				const normalized = this.#normalizeBotRecord({ ...raw, soulMd, memoryMd, hasUndo });
-				const { automations, automationExtras } = this.#loadAutomationsFromDisk(dir, safeId);
-				const runs = this.#loadJsonArray<Record<string, unknown>>(join(dir, "runs.json"))
-					.map((r) => this.#normalizeRunRecord(r, safeId))
-					.filter((r): r is BotRunRecord => r !== undefined);
-				const needs = this.#loadJsonArray<Record<string, unknown>>(join(dir, "needs.json"))
-					.map((n) => this.#normalizeNeedRecord(n, safeId))
-					.filter((n): n is BotNeedRecord => n !== undefined);
+
+				const automations: BotAutomation[] = [];
+				const automationExtras = new Map<string, Record<string, unknown>>();
+				for (const autoRow of autoStmt.all(safeId) as unknown as Array<{ id: string; record_json: string }>) {
+					try {
+						const rec = JSON.parse(autoRow.record_json) as Record<string, unknown>;
+						if (!rec || typeof rec !== "object" || typeof rec.id !== "string" || typeof rec.name !== "string" || typeof rec.triggerKind !== "string") {
+							continue;
+						}
+						const extras = extractUnknownBotFields(rec, KNOWN_AUTOMATION_KEYS);
+						if (Object.keys(extras).length > 0) automationExtras.set(rec.id, extras);
+						automations.push(this.#normalizeAutomation(rec, safeId));
+					} catch {
+						/* skip malformed row */
+					}
+				}
+
+				const runs: BotRunRecord[] = [];
+				for (const runRow of runsStmt.all(safeId, MAX_LOCAL_RUNS) as unknown as Array<{ record_json: string }>) {
+					try {
+						const parsed = JSON.parse(runRow.record_json) as Record<string, unknown>;
+						const normalizedRun = this.#normalizeRunRecord(parsed, safeId);
+						if (normalizedRun) runs.push(normalizedRun);
+					} catch {
+						/* skip malformed row */
+					}
+				}
+
+				const needs: BotNeedRecord[] = [];
+				for (const needRow of needsStmt.all(safeId, MAX_LOCAL_NEEDS) as unknown as Array<{ record_json: string }>) {
+					try {
+						const parsed = JSON.parse(needRow.record_json) as Record<string, unknown>;
+						const normalizedNeed = this.#normalizeNeedRecord(parsed, safeId);
+						if (normalizedNeed) needs.push(normalizedNeed);
+					} catch {
+						/* skip malformed row */
+					}
+				}
+
+				const prevHostName =
+					typeof row.previous_host_node_name === "string" && row.previous_host_node_name.trim()
+						? row.previous_host_node_name.trim()
+						: typeof raw.previousHostNodeName === "string" && raw.previousHostNodeName.trim()
+							? raw.previousHostNodeName.trim()
+							: undefined;
 				const state: MaterializedBotState = {
 					bot: normalized,
 					extraFields,
-					...(typeof raw.previousHostNodeName === "string" && raw.previousHostNodeName.trim()
-						? { previousHostNodeName: raw.previousHostNodeName.trim() }
-						: {}),
+					prevMemoryMd,
+					...(prevHostName ? { previousHostNodeName: prevHostName } : {}),
 					automations,
 					automationExtras,
 					runs,
 					needs,
+					needsSynced: row.needs_synced === 1,
 				};
 				this.#bots.set(safeId, state);
 				this.scheduler.syncBot(state.bot, state.automations);
 			} catch (error) {
-				this.#log(`bots: failed to load ${botFile}: ${error instanceof Error ? error.message : String(error)}`);
+				this.#log(`bots: failed to load bot ${safeId} from node.sqlite: ${error instanceof Error ? error.message : String(error)}`);
 			}
-		}
-	}
-
-	#loadAutomationsFromDisk(
-		dir: string,
-		botId: string,
-	): { automations: BotAutomation[]; automationExtras: Map<string, Record<string, unknown>> } {
-		const path = join(dir, "automations.json");
-		const automations: BotAutomation[] = [];
-		const automationExtras = new Map<string, Record<string, unknown>>();
-		if (!existsSync(path)) return { automations, automationExtras };
-		try {
-			const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
-			const rawList = Array.isArray(parsed) ? parsed : [];
-			for (const item of rawList) {
-				if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-				const rec = item as Record<string, unknown>;
-				if (typeof rec.id !== "string" || !rec.id || typeof rec.name !== "string" || typeof rec.triggerKind !== "string") {
-					continue;
-				}
-				const extras = extractUnknownFields(rec, KNOWN_AUTOMATION_KEYS, FORBIDDEN_SECRET_KEYS);
-				if (Object.keys(extras).length > 0) automationExtras.set(rec.id, extras);
-				automations.push(this.#normalizeAutomation(rec, botId));
-			}
-		} catch {
-			// Corrupt automations file starts empty until next server sync.
-		}
-		return { automations, automationExtras };
-	}
-
-	#loadJsonArray<T>(filePath: string): T[] {
-		if (!existsSync(filePath)) return [];
-		try {
-			const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
-			return Array.isArray(parsed) ? (parsed as T[]) : [];
-		} catch {
-			return [];
 		}
 	}
 
@@ -990,17 +1012,6 @@ export class BotManager {
 		return isBotNeedRecord(record) ? record : undefined;
 	}
 
-	#readExistingBotJsonExtras(botFile: string): { extras: Record<string, unknown>; writeProtectedReason?: string } {
-		const loaded = readVersionedJson(botFile);
-		if (loaded.status === "unsupported_version") {
-			return { extras: {}, writeProtectedReason: loaded.reason };
-		}
-		if (loaded.status === "ok") {
-			return { extras: extractUnknownFields(loaded.data, KNOWN_BOT_RECORD_KEYS, FORBIDDEN_SECRET_KEYS) };
-		}
-		return { extras: {} };
-	}
-
 	#persistBotFiles(state: MaterializedBotState, options: { prevMemoryMd?: string | null; removePrevMemory?: boolean } = {}): void {
 		ensureDirs(this.#paths);
 		const dir = botDirectory(this.#paths, state.bot.id);
@@ -1010,63 +1021,100 @@ export class BotManager {
 		mkdirSync(workspaceDir, { recursive: true, mode: 0o700 });
 		chmodSync(workspaceDir, 0o700);
 
-		const botFile = join(dir, "bot.json");
-		const existingCheck = this.#readExistingBotJsonExtras(botFile);
-		const writeProtectedReason = state.writeProtectedReason ?? existingCheck.writeProtectedReason;
-		const mergedExtras: Record<string, unknown> = {
-			...existingCheck.extras,
-			...state.extraFields,
-		};
-		if (!writeProtectedReason) {
-			state.extraFields = mergedExtras;
-		}
-		const safeBotPayload = stripSecretsDeep({
-			...mergedExtras,
-			...state.bot,
-			...(state.previousHostNodeName ? { previousHostNodeName: state.previousHostNodeName } : {}),
-		}) as Record<string, unknown>;
-		const writeRes = writeVersionedJson(botFile, safeBotPayload, {
-			...(writeProtectedReason ? { writeProtectedReason } : {}),
-			mode: 0o600,
-			log: (line) => this.#log(`bots: ${line}`),
-		});
-		if (writeRes.writeProtectedReason) {
-			state.writeProtectedReason = writeRes.writeProtectedReason;
-		}
-
 		writeAtomic(join(dir, "SOUL.md"), state.bot.soulMd ?? "", 0o600);
 		writeAtomic(join(dir, "MEMORY.md"), state.bot.memoryMd ?? "", 0o600);
 
-		const prevMemoryPath = join(dir, "prev_memory.md");
-		if (options.prevMemoryMd !== undefined && options.prevMemoryMd !== null) {
-			writeAtomic(prevMemoryPath, options.prevMemoryMd, 0o600);
+		if (options.prevMemoryMd !== undefined) {
+			state.prevMemoryMd = options.prevMemoryMd;
 		} else if (options.removePrevMemory || state.bot.hasUndo === false) {
-			try {
-				rmSync(prevMemoryPath, { force: true });
-			} catch {
-				/* ignore */
-			}
+			state.prevMemoryMd = null;
 		}
+		state.bot.hasUndo = state.prevMemoryMd !== null;
 
-		const serializedAutomations = state.automations.map((auto) =>
-			stripSecretsDeep({
-				...(state.automationExtras.get(auto.id) ?? {}),
-				...auto,
-			}),
-		);
-		writeAtomic(join(dir, "automations.json"), `${JSON.stringify(serializedAutomations, null, 2)}\n`, 0o600);
+		const safeBotPayload = stripSecretsDeep({
+			...state.extraFields,
+			...state.bot,
+			...(state.previousHostNodeName ? { previousHostNodeName: state.previousHostNodeName } : {}),
+		}) as Record<string, unknown>;
+		const serializedAutomations = state.automations.map((auto) => ({
+			id: auto.id,
+			updatedAt: auto.updatedAt,
+			json: JSON.stringify(
+				stripSecretsDeep({
+					...(state.automationExtras.get(auto.id) ?? {}),
+					...auto,
+				}),
+			),
+		}));
+
+		try {
+			const db = this.#openDb(true)!;
+			runInTransaction(db, () => {
+				db.prepare(
+					`INSERT INTO bots (id, slug, name, record_json, prev_memory_md, previous_host_node_name, needs_synced, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+					 ON CONFLICT(id) DO UPDATE SET
+					   slug = excluded.slug,
+					   name = excluded.name,
+					   record_json = excluded.record_json,
+					   prev_memory_md = excluded.prev_memory_md,
+					   previous_host_node_name = excluded.previous_host_node_name,
+					   needs_synced = excluded.needs_synced,
+					   updated_at = excluded.updated_at`,
+				).run(
+					state.bot.id,
+					state.bot.slug,
+					state.bot.name,
+					JSON.stringify(safeBotPayload),
+					state.prevMemoryMd,
+					state.previousHostNodeName ?? null,
+					state.needsSynced ? 1 : 0,
+					state.bot.updatedAt,
+				);
+				db.prepare("DELETE FROM bot_automations WHERE bot_id = ?").run(state.bot.id);
+				const insAuto = db.prepare(
+					"INSERT OR REPLACE INTO bot_automations (id, bot_id, record_json, updated_at) VALUES (?, ?, ?, ?)",
+				);
+				for (const item of serializedAutomations) {
+					insAuto.run(item.id, state.bot.id, item.json, item.updatedAt);
+				}
+			});
+		} catch (error) {
+			this.#log(`bots: failed to persist bot ${state.bot.id} to node.sqlite: ${error instanceof Error ? error.message : String(error)}`);
+		}
 	}
 
 	#persistRuns(state: MaterializedBotState): void {
-		const dir = botDirectory(this.#paths, state.bot.id);
-		mkdirSync(dir, { recursive: true, mode: 0o700 });
-		writeAtomic(join(dir, "runs.json"), `${JSON.stringify(state.runs.slice(0, MAX_LOCAL_RUNS), null, 2)}\n`, 0o600);
+		try {
+			const db = this.#openDb(true)!;
+			const runs = state.runs.slice(0, MAX_LOCAL_RUNS);
+			runInTransaction(db, () => {
+				db.prepare("DELETE FROM bot_runs WHERE bot_id = ?").run(state.bot.id);
+				const stmt = db.prepare("INSERT OR REPLACE INTO bot_runs (id, bot_id, record_json, started_at) VALUES (?, ?, ?, ?)");
+				for (const run of runs) {
+					stmt.run(run.id, state.bot.id, JSON.stringify(run), run.startedAt);
+				}
+			});
+		} catch (error) {
+			this.#log(`bots: failed to persist runs for ${state.bot.id}: ${error instanceof Error ? error.message : String(error)}`);
+		}
 	}
 
 	#persistNeeds(state: MaterializedBotState): void {
-		const dir = botDirectory(this.#paths, state.bot.id);
-		mkdirSync(dir, { recursive: true, mode: 0o700 });
-		writeAtomic(join(dir, "needs.json"), `${JSON.stringify(state.needs.slice(0, MAX_LOCAL_NEEDS), null, 2)}\n`, 0o600);
+		try {
+			const db = this.#openDb(true)!;
+			const needs = state.needs.slice(0, MAX_LOCAL_NEEDS);
+			runInTransaction(db, () => {
+				db.prepare("DELETE FROM bot_needs WHERE bot_id = ?").run(state.bot.id);
+				const stmt = db.prepare("INSERT OR REPLACE INTO bot_needs (id, bot_id, status, record_json, created_at) VALUES (?, ?, ?, ?, ?)");
+				for (const need of needs) {
+					stmt.run(need.id, state.bot.id, need.status, JSON.stringify(need), need.createdAt);
+				}
+				db.prepare("UPDATE bots SET needs_synced = ? WHERE id = ?").run(state.needsSynced ? 1 : 0, state.bot.id);
+			});
+		} catch (error) {
+			this.#log(`bots: failed to persist needs for ${state.bot.id}: ${error instanceof Error ? error.message : String(error)}`);
+		}
 	}
 
 	#botWireSnapshot(state: MaterializedBotState): BotRecord {
@@ -1234,11 +1282,8 @@ export class BotManager {
 			assignedIds.add(safeId);
 
 			const existing = this.#bots.get(safeId);
-			const dir = botDirectory(this.#paths, safeId);
-			const existingDiskExtras = this.#readExistingBotJsonExtras(join(dir, "bot.json"));
-			const incomingExtras = extractUnknownFields(rawBot, KNOWN_BOT_RECORD_KEYS, FORBIDDEN_SECRET_KEYS);
+			const incomingExtras = extractUnknownBotFields(rawBot, KNOWN_BOT_RECORD_KEYS);
 			const mergedExtras: Record<string, unknown> = {
-				...existingDiskExtras.extras,
 				...(existing?.extraFields ?? {}),
 				...incomingExtras,
 			};
@@ -1254,7 +1299,9 @@ export class BotManager {
 					? serverPrevMemory
 					: bot.hasUndo && previousMemoryMd !== undefined && previousMemoryMd !== bot.memoryMd
 						? previousMemoryMd
-						: undefined;
+						: bot.hasUndo
+							? (existing?.prevMemoryMd ?? null)
+							: null;
 
 			const rawBotAutos: Array<BotAutomation & Record<string, unknown>> = autosByBot.get(safeId) ?? [];
 			const seenAutoIds = new Set<string>();
@@ -1267,7 +1314,7 @@ export class BotManager {
 				try {
 					const normalizedAuto = this.#normalizeAutomation(rawAuto as Record<string, unknown>, safeId);
 					const prevExtras = existing?.automationExtras.get(normalizedAuto.id) ?? {};
-					const nextExtras = { ...prevExtras, ...extractUnknownFields(rawAuto, KNOWN_AUTOMATION_KEYS, FORBIDDEN_SECRET_KEYS) };
+					const nextExtras = { ...prevExtras, ...extractUnknownBotFields(rawAuto, KNOWN_AUTOMATION_KEYS) };
 					if (Object.keys(nextExtras).length > 0) automationExtras.set(normalizedAuto.id, nextExtras);
 					automations.push(normalizedAuto);
 				} catch {
@@ -1280,7 +1327,7 @@ export class BotManager {
 					? rawBot.previousHostNodeName.trim()
 					: existing?.previousHostNodeName;
 
-			const existingNeedsRaw = existing?.needs ?? this.#loadJsonArray<BotNeedRecord>(join(dir, "needs.json"));
+			const existingNeedsRaw = existing?.needs ?? [];
 			const existingNeeds: BotNeedRecord[] = [];
 			for (const rawNeed of existingNeedsRaw) {
 				const safe = this.#normalizeNeedRecord(rawNeed as unknown as Record<string, unknown>, safeId);
@@ -1317,20 +1364,18 @@ export class BotManager {
 			const state: MaterializedBotState = {
 				bot,
 				extraFields: mergedExtras,
-				...(existingDiskExtras.writeProtectedReason
-					? { writeProtectedReason: existingDiskExtras.writeProtectedReason }
-					: {}),
+				prevMemoryMd: prevMemorySnapshot,
 				...(previousHostNodeName ? { previousHostNodeName } : {}),
 				automations,
 				automationExtras,
-				runs: existing?.runs ?? this.#loadJsonArray<BotRunRecord>(join(dir, "runs.json")),
+				runs: existing?.runs ?? [],
 				needs: reconciledNeeds,
 				needsSynced: hasServerNeeds || existing?.needsSynced === true,
 			};
 
 			this.#bots.set(safeId, state);
 			this.#persistBotFiles(state, {
-				...(prevMemorySnapshot !== undefined ? { prevMemoryMd: prevMemorySnapshot } : {}),
+				prevMemoryMd: prevMemorySnapshot,
 				removePrevMemory: bot.hasUndo === false,
 			});
 			if (hasServerNeeds) {
@@ -1387,11 +1432,17 @@ export class BotManager {
 			}
 		}
 
-		// Remove materialized control files so offline restarts do not resurrect moved bots; preserve non-empty workspace/.
+		// Remove DB rows (cascades to automations/runs/needs) & materialized markdown files; preserve non-empty workspace/.
+		try {
+			const db = this.#openDb(false);
+			db?.prepare("DELETE FROM bots WHERE id = ?").run(safeId);
+		} catch {
+			/* best effort */
+		}
 		try {
 			const dir = botDirectory(this.#paths, safeId);
 			if (existsSync(dir)) {
-				for (const name of ["bot.json", "SOUL.md", "MEMORY.md", "prev_memory.md", "automations.json", "runs.json", "needs.json"]) {
+				for (const name of ["SOUL.md", "MEMORY.md"]) {
 					rmSync(join(dir, name), { force: true });
 				}
 				const ws = join(dir, "workspace");
@@ -1606,6 +1657,7 @@ export class BotManager {
 	async spawnChat(
 		peer: AgentPeer | undefined,
 		params: {
+			agentId?: string;
 			botId: string;
 			name?: string;
 			message?: string;
@@ -1649,6 +1701,7 @@ export class BotManager {
 			(params.message ? { message: params.message, ...(params.images ? { images: params.images } : {}) } : undefined);
 
 		return await this.#agents.spawnBotSession(peer, {
+			...(params.agentId ? { agentId: params.agentId } : {}),
 			botId: bot.id,
 			botPermissionMode: bot.permissionMode,
 			botTriggerKind: "chat",
@@ -1819,10 +1872,9 @@ export class BotManager {
 		const dir = botDirectory(this.#paths, state.bot.id);
 		const soulPath = join(dir, "SOUL.md");
 		const memoryPath = join(dir, "MEMORY.md");
-		const prevMemoryPath = join(dir, "prev_memory.md");
 		const soulMd = existsSync(soulPath) ? readFileSync(soulPath, "utf8") : (state.bot.soulMd ?? "");
 		const memoryMd = existsSync(memoryPath) ? readFileSync(memoryPath, "utf8") : (state.bot.memoryMd ?? "");
-		const hasUndo = existsSync(prevMemoryPath);
+		const hasUndo = state.prevMemoryMd !== null;
 		return { soulMd, memoryMd, hasUndo };
 	}
 
@@ -1870,12 +1922,10 @@ export class BotManager {
 
 	async undoMemory(params: { botId: string }): Promise<Results["bot.memory.undo"]> {
 		const state = this.#requireBot(params.botId);
-		const dir = botDirectory(this.#paths, state.bot.id);
-		const prevMemoryPath = join(dir, "prev_memory.md");
-		if (!existsSync(prevMemoryPath)) {
+		if (state.prevMemoryMd === null) {
 			throw new NodeError("not_found", `no previous memory snapshot available to undo for bot ${state.bot.id}`);
 		}
-		const restored = readFileSync(prevMemoryPath, "utf8");
+		const restored = state.prevMemoryMd;
 		state.bot.memoryMd = restored;
 		state.bot.hasUndo = false;
 		state.bot.updatedAt = this.#nowMs();
@@ -2410,5 +2460,13 @@ export class BotManager {
 		}
 		await Promise.allSettled(running.map((r) => r.promise));
 		this.#activeRuns.clear();
+		if (this.#db) {
+			try {
+				this.#db.close();
+			} catch {
+				/* ignore */
+			}
+			this.#db = undefined;
+		}
 	}
 }

@@ -10,24 +10,265 @@
  *   events with per-session coalescing (~1 s) and immediate flush on hibernate/shutdown.
  * - Unsubscribes room wakeups on `agent.archive({ archived: true })` unless `pinned === true`.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import type { DatabaseSync } from "node:sqlite";
 import type { DaemonAgentHttpResponse } from "@pika/agent-modules/host-context";
 import {
 	LIMITS,
+	sanitize,
 	utf8Length,
+	type AgentChatroomSummary,
 	type AgentKind,
 	type NodeWelcome,
 	type OrchestrationBoardCard,
 } from "@pika/protocol/protocol";
 import type { CatalogAgentRecord, RelayWorkerBridge, WorkspaceAssignmentUpdate } from "./agent.ts";
-import { writeAtomic, type Paths } from "./paths.ts";
+import { openNodeDb } from "./node-db.ts";
+import type { Paths } from "./paths.ts";
 import type { ServerConfig } from "./store.ts";
 
 export const MAX_RELAY_UPSERT_BATCH_BYTES = 64 * 1024;
 export const MAX_RELAY_DEDUPE_ENTRIES = 10_000;
+export const MAX_CHATROOMS = 32;
 export const BOARD_UPDATE_THROTTLE_MS = 1_000;
+const MAX_CHATROOM_SENDER_CHARS = 128;
+const MAX_CHATROOM_PREVIEW_CHARS = 160;
 const MANAGED_ROOM_RE = /^#?(?:ws|proj)-/i;
 const TERMINAL_WS_CODES = new Set([4401, 4403, 4410]);
+
+function clampUtf8(text: string, maxBytes: number): string {
+	if (maxBytes <= 0 || text.length === 0) return "";
+	if (utf8Length(text) <= maxBytes) return text;
+	let out = "";
+	for (let bytes = 0, i = 0; i < text.length; ) {
+		const ch = String.fromCodePoint(text.codePointAt(i)!);
+		const b = utf8Length(ch);
+		if (bytes + b > maxBytes) break;
+		out += ch;
+		bytes += b;
+		i += ch.length;
+	}
+	return out;
+}
+
+function cleanChatText(raw: unknown, maxChars: number): string {
+	const cleaned = sanitize(raw).replace(/\s+/g, " ").trim();
+	if (!cleaned) return "";
+	return clampUtf8(cleaned.length > maxChars ? `${cleaned.slice(0, Math.max(1, maxChars - 1))}…` : cleaned, maxChars);
+}
+
+/** Normalizes a Relay / workspace chatroom name to match `AgentChatroomSummary.room` (`<= 256` UTF-8 bytes). */
+export function normalizeChatroomName(raw: unknown): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const stripped = sanitize(raw).replace(/\s+/g, " ").trim().replace(/^#+/, "").trim();
+	if (!stripped) return undefined;
+	const clamped = clampUtf8(stripped, 256).trim();
+	return clamped.length > 0 ? clamped : undefined;
+}
+
+function parseTimestampMs(raw: unknown): number | undefined {
+	if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return Math.round(raw);
+	if (typeof raw === "string" && raw.trim().length > 0) {
+		const parsed = Date.parse(raw);
+		if (Number.isFinite(parsed) && parsed >= 0) return Math.round(parsed);
+	}
+	return undefined;
+}
+
+function extractSenderLabel(raw: unknown): string | undefined {
+	if (!raw || typeof raw !== "object") return undefined;
+	const rec = raw as { kind?: unknown; name?: unknown; title?: unknown; sessionId?: unknown };
+	if (rec.kind === "web") return "web";
+	return (
+		cleanChatText(rec.name, MAX_CHATROOM_SENDER_CHARS) ||
+		cleanChatText(rec.title, MAX_CHATROOM_SENDER_CHARS) ||
+		cleanChatText(rec.sessionId, MAX_CHATROOM_SENDER_CHARS) ||
+		undefined
+	);
+}
+
+interface InternalChatroomState {
+	room: string;
+	unread: number;
+	peerCount: number;
+	lastSender?: string;
+	lastPreview?: string;
+	lastAt?: number;
+	isRep?: boolean;
+}
+
+const chatroomEqual = (a: InternalChatroomState, b: InternalChatroomState): boolean =>
+	a.room === b.room &&
+	a.unread === b.unread &&
+	a.peerCount === b.peerCount &&
+	a.lastSender === b.lastSender &&
+	a.lastPreview === b.lastPreview &&
+	a.lastAt === b.lastAt &&
+	a.isRep === b.isRep;
+
+/** Daemon-side best-effort Relay chatroom summary tracker keyed by `sessionId`. */
+export class RelayChatroomTracker {
+	#now: () => number;
+	#bySession = new Map<string, Map<string, InternalChatroomState>>();
+
+	constructor(now: () => number = () => Date.now()) {
+		this.#now = now;
+	}
+
+	#roomsFor(sessionId: string, create = true): Map<string, InternalChatroomState> | undefined {
+		let map = this.#bySession.get(sessionId);
+		if (!map && create) {
+			map = new Map();
+			this.#bySession.set(sessionId, map);
+		}
+		return map;
+	}
+
+	#parseRoomObj(raw: unknown, selfSessionId: string): InternalChatroomState | undefined {
+		if (!raw || typeof raw !== "object") return undefined;
+		const rec = raw as {
+			name?: unknown;
+			members?: unknown;
+			representative?: unknown;
+			lastMessage?: { from?: unknown; text?: unknown; at?: unknown };
+			updatedAt?: unknown;
+		};
+		const room = normalizeChatroomName(rec.name);
+		if (!room) return undefined;
+		const members = Array.isArray(rec.members) ? rec.members : [];
+		if (selfSessionId && members.length > 0) {
+			const isMember = members.some((m) => m && typeof m === "object" && (m as { sessionId?: unknown }).sessionId === selfSessionId);
+			if (!isMember) return undefined;
+		}
+		const isRep = typeof rec.representative === "string" && selfSessionId ? rec.representative === selfSessionId : undefined;
+		const lastSender = extractSenderLabel(rec.lastMessage?.from);
+		const lastPreview = cleanChatText(rec.lastMessage?.text, MAX_CHATROOM_PREVIEW_CHARS);
+		const lastAt = parseTimestampMs(rec.lastMessage?.at ?? rec.updatedAt);
+		return {
+			room,
+			unread: 0,
+			peerCount: members.length,
+			...(lastSender ? { lastSender } : {}),
+			...(lastPreview ? { lastPreview } : {}),
+			...(lastAt !== undefined ? { lastAt } : {}),
+			...(isRep !== undefined ? { isRep } : {}),
+		};
+	}
+
+	#upsertRoom(rooms: Map<string, InternalChatroomState>, raw: unknown, selfSessionId: string): { room: string; changed: boolean } | undefined {
+		const parsed = this.#parseRoomObj(raw, selfSessionId);
+		if (!parsed) return undefined;
+		const prev = rooms.get(parsed.room);
+		const next: InternalChatroomState = {
+			room: parsed.room,
+			unread: prev?.unread ?? 0,
+			peerCount: parsed.peerCount,
+			...(parsed.lastSender ? { lastSender: parsed.lastSender } : prev?.lastSender ? { lastSender: prev.lastSender } : {}),
+			...(parsed.lastPreview ? { lastPreview: parsed.lastPreview } : prev?.lastPreview ? { lastPreview: prev.lastPreview } : {}),
+			...(parsed.lastAt !== undefined ? { lastAt: parsed.lastAt } : prev?.lastAt !== undefined ? { lastAt: prev.lastAt } : {}),
+			...(parsed.isRep !== undefined ? { isRep: parsed.isRep } : {}),
+		};
+		if (prev && chatroomEqual(prev, next)) return { room: parsed.room, changed: false };
+		rooms.set(parsed.room, next);
+		return { room: parsed.room, changed: true };
+	}
+
+	ingestHttpReply(sessionId: string, path: string | undefined, value: unknown): boolean {
+		if (!sessionId || !value || typeof value !== "object") return false;
+		const rec = value as Record<string, unknown>;
+		const cleanPath = typeof path === "string" ? (path.split("?")[0] ?? "") : "";
+		if (Array.isArray(rec.items) && (cleanPath === "" || cleanPath.endsWith("/rooms"))) {
+			const hasRooms = rec.items.some((item) => item && typeof item === "object" && typeof (item as { name?: unknown }).name === "string");
+			if (hasRooms || cleanPath.endsWith("/rooms")) {
+				const rooms = this.#roomsFor(sessionId, true)!;
+				const seen = new Set<string>();
+				let changed = false;
+				for (const item of rec.items) {
+					const res = this.#upsertRoom(rooms, item, sessionId);
+					if (!res) continue;
+					seen.add(res.room);
+					if (res.changed) changed = true;
+				}
+				for (const existing of [...rooms.keys()]) {
+					if (!seen.has(existing)) {
+						rooms.delete(existing);
+						changed = true;
+					}
+				}
+				return changed;
+			}
+		}
+		if (rec.room && typeof rec.room === "object") {
+			const rooms = this.#roomsFor(sessionId, true)!;
+			const changed = this.#upsertRoom(rooms, rec.room, sessionId)?.changed ?? false;
+			const roomName = normalizeChatroomName((rec.room as { name?: unknown }).name);
+			if (roomName && Array.isArray(rec.messages)) {
+				const existing = rooms.get(roomName);
+				if (existing && existing.unread > 0) {
+					existing.unread = 0;
+					return true;
+				}
+			}
+			return changed;
+		}
+		return false;
+	}
+
+	ingestFrame(sessionId: string, frame: Record<string, unknown>, direction: "in" | "out"): boolean {
+		if (!sessionId || !frame || typeof frame !== "object") return false;
+		const type = frame.type;
+		if (type === "room" && typeof frame.room === "string") {
+			const room = normalizeChatroomName(frame.room);
+			if (!room) return false;
+			const rooms = this.#roomsFor(sessionId, true)!;
+			const existing = rooms.get(room) ?? { room, unread: 0, peerCount: 1 };
+			const isRep = typeof frame.representative === "string" ? frame.representative === sessionId : false;
+			const next: InternalChatroomState = { ...existing, isRep };
+			if (rooms.has(room) && chatroomEqual(existing, next)) return false;
+			rooms.set(room, next);
+			return true;
+		}
+		if (type === "message" || type === "deliver" || (direction === "out" && type === "send")) {
+			const room = normalizeChatroomName(frame.room);
+			if (!room) return false;
+			const rooms = this.#roomsFor(sessionId, true)!;
+			const existing = rooms.get(room) ?? { room, unread: 0, peerCount: 1 };
+			const lastPreview = cleanChatText(frame.text, MAX_CHATROOM_PREVIEW_CHARS);
+			const lastAt = parseTimestampMs(frame.sentAt ?? frame.ts) ?? this.#now();
+			const lastSender = direction === "out" ? "you" : extractSenderLabel(frame.from);
+			rooms.set(room, {
+				...existing,
+				unread: direction === "in" ? existing.unread + 1 : 0,
+				...(lastSender ? { lastSender } : {}),
+				...(lastPreview ? { lastPreview } : {}),
+				lastAt,
+			});
+			return true;
+		}
+		return false;
+	}
+
+	snapshot(sessionId: string): AgentChatroomSummary[] | undefined {
+		const rooms = this.#bySession.get(sessionId);
+		if (!rooms || rooms.size === 0) return undefined;
+		return [...rooms.values()]
+			.sort((a, b) => b.unread - a.unread || (b.lastAt ?? 0) - (a.lastAt ?? 0) || a.room.localeCompare(b.room))
+			.slice(0, MAX_CHATROOMS)
+			.map((room) => ({
+				room: room.room,
+				unread: room.unread,
+				peerCount: room.peerCount,
+				...(room.lastSender ? { lastSender: room.lastSender } : {}),
+				...(room.lastPreview ? { lastPreview: room.lastPreview } : {}),
+				...(room.lastAt !== undefined ? { lastAt: room.lastAt } : {}),
+				...(room.isRep !== undefined ? { isRep: room.isRep } : {}),
+			}));
+	}
+
+	clearSession(sessionId: string): void {
+		this.#bySession.delete(sessionId);
+	}
+}
 
 export interface RelayCatalogEntry {
 	sessionId: string;
@@ -91,6 +332,8 @@ export interface RelayClientOptions {
 	 * Applies authoritative `workspace.sync` / `agent.sync` Workspace assignments pushed by the hub (RFC-008 §4.2).
 	 */
 	onWorkspaceSync?: (updates: WorkspaceAssignmentUpdate[]) => void;
+	/** Notifies daemon when a session's best-effort Relay chatroom summaries change. */
+	onChatroomsChanged?: (sessionId: string) => void;
 	/** Underlying multiplexed `/api/node/ws` frame sender (typically `frame => link.sendRaw(frame)`). */
 	sendRaw?: (frame: Record<string, unknown>) => boolean;
 	/** Optional override for per-session Swarm Board publish throttle in ms (default 1000 ms). */
@@ -256,55 +499,82 @@ export function batchSessionUpserts(
 	}));
 }
 
-/** Bounded persistent `(sessionId, messageId)` dedupe log (`$PIKA_NODE_HOME/run/relay-dedupe.json`). */
+/**
+ * Bounded persistent `(sessionId, messageId)` dedupe table backed by `$PIKA_NODE_HOME/node.sqlite`
+ * (`relay_dedupe(message_id TEXT PRIMARY KEY, seen_at INTEGER NOT NULL)`): O(1) insert on ACK + periodic prune.
+ */
 export class RelayDedupeLog {
-	#path: string;
+	#dbPath: string;
 	#maxEntries: number;
-	#entries = new Map<string, number>();
+	#db: DatabaseSync | undefined;
+	#writesSincePrune = 0;
 
-	constructor(path: string, maxEntries = MAX_RELAY_DEDUPE_ENTRIES) {
-		this.#path = path;
-		this.#maxEntries = maxEntries;
-		this.#load();
+	constructor(dbPath: string, maxEntries = MAX_RELAY_DEDUPE_ENTRIES) {
+		this.#dbPath = dbPath;
+		this.#maxEntries = Math.max(1, maxEntries);
 	}
 
 	static key(sessionId: string, messageId: string): string {
 		return `${sessionId}\0${messageId}`;
 	}
 
-	#load(): void {
-		if (!existsSync(this.#path)) return;
-		try {
-			const raw = JSON.parse(readFileSync(this.#path, "utf8")) as { version?: number; entries?: [string, number][] };
-			if (raw?.version !== 1 || !Array.isArray(raw.entries)) return;
-			for (const pair of raw.entries) {
-				if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "number") {
-					this.#entries.set(pair[0], pair[1]);
-				}
-			}
-		} catch {
-			// Corrupt or empty dedupe log starts fresh.
-		}
+	#open(create: boolean): DatabaseSync | undefined {
+		if (this.#db) return this.#db;
+		if (!create && !existsSync(this.#dbPath)) return undefined;
+		this.#db = openNodeDb(this.#dbPath);
+		return this.#db;
 	}
 
 	has(sessionId: string, messageId: string): boolean {
-		return this.#entries.has(RelayDedupeLog.key(sessionId, messageId));
+		const db = this.#open(false);
+		if (!db) return false;
+		const row = db
+			.prepare("SELECT 1 AS hit FROM relay_dedupe WHERE message_id = ?")
+			.get(RelayDedupeLog.key(sessionId, messageId)) as { hit?: number } | undefined;
+		return row?.hit === 1;
 	}
 
 	commit(sessionId: string, messageId: string, now = Date.now()): void {
-		const k = RelayDedupeLog.key(sessionId, messageId);
-		this.#entries.delete(k);
-		this.#entries.set(k, now);
-		while (this.#entries.size > this.#maxEntries) {
-			const oldest = this.#entries.keys().next().value;
-			if (oldest === undefined) break;
-			this.#entries.delete(oldest);
+		const db = this.#open(true)!;
+		db.prepare("INSERT OR REPLACE INTO relay_dedupe (message_id, seen_at) VALUES (?, ?)").run(
+			RelayDedupeLog.key(sessionId, messageId),
+			now,
+		);
+		this.#writesSincePrune += 1;
+		// Prune immediately when bounded small (tests) or every 64 writes in production.
+		if (this.#maxEntries <= 64 || this.#writesSincePrune >= 64) {
+			this.#writesSincePrune = 0;
+			this.prune();
 		}
-		writeAtomic(this.#path, `${JSON.stringify({ version: 1, entries: [...this.#entries.entries()] })}\n`, 0o600);
+	}
+
+	prune(): void {
+		const db = this.#open(false);
+		if (!db) return;
+		const countRow = db.prepare("SELECT COUNT(*) AS cnt FROM relay_dedupe").get() as { cnt?: number } | undefined;
+		const overflow = (countRow?.cnt ?? 0) - this.#maxEntries;
+		if (overflow > 0) {
+			db.prepare(
+				"DELETE FROM relay_dedupe WHERE message_id IN (SELECT message_id FROM relay_dedupe ORDER BY seen_at ASC, message_id ASC LIMIT ?)",
+			).run(overflow);
+		}
 	}
 
 	get size(): number {
-		return this.#entries.size;
+		const db = this.#open(false);
+		if (!db) return 0;
+		const row = db.prepare("SELECT COUNT(*) AS cnt FROM relay_dedupe").get() as { cnt?: number } | undefined;
+		return row?.cnt ?? 0;
+	}
+
+	close(): void {
+		if (!this.#db) return;
+		try {
+			this.#db.close();
+		} catch {
+			/* ignore */
+		}
+		this.#db = undefined;
 	}
 }
 
@@ -313,6 +583,7 @@ export class RelayV2Client {
 	#log: (line: string) => void;
 	#fetch: typeof fetch;
 	#dedupe: RelayDedupeLog;
+	#chatrooms = new RelayChatroomTracker();
 	#sendRawFn: ((frame: Record<string, unknown>) => boolean) | undefined;
 	#welcome: NodeWelcome | undefined;
 	#handles = new Map<string, WorkerRelayHandle>();
@@ -327,11 +598,15 @@ export class RelayV2Client {
 		this.#fetch = options.fetchFn ?? fetch;
 		this.#sendRawFn = options.sendRaw;
 		this.#boardThrottleMs = options.boardThrottleMs ?? BOARD_UPDATE_THROTTLE_MS;
-		this.#dedupe = new RelayDedupeLog(options.paths.relayDedupe);
+		this.#dedupe = new RelayDedupeLog(options.paths.db);
 	}
 
 	get dedupe(): RelayDedupeLog {
 		return this.#dedupe;
+	}
+
+	get chatrooms(): RelayChatroomTracker {
+		return this.#chatrooms;
 	}
 
 	/** Binds the underlying single `/api/node/ws` transport sender (`Link.sendRaw`). */
@@ -408,12 +683,15 @@ export class RelayV2Client {
 				const handle = this.#handles.get(handleId);
 				if (!handle) return;
 				const safe = sanitizeSessionUpsertFrame(frame);
+				if (this.#chatrooms.ingestFrame(handle.sessionId, safe, "out")) {
+					this.#options.onChatroomsChanged?.(handle.sessionId);
+				}
 				this.sendRaw({ ...safe, fromSessionId: safe.fromSessionId ?? handle.sessionId });
 			},
 			onDisconnect: (handleId) => {
 				this.#handles.delete(handleId);
 			},
-			onHttp: async (options): Promise<DaemonAgentHttpResponse> => {
+			onHttp: async (options, sessionId): Promise<DaemonAgentHttpResponse> => {
 				const server = this.#options.getServer();
 				if (!server?.url || !server.credential) {
 					return { ok: false, status: 0, error: "relay server not configured", errorKind: "network" };
@@ -480,7 +758,11 @@ export class RelayV2Client {
 						}
 					}
 					if (resp.ok) {
-						return { ok: true, status: resp.status, data: parsed ?? {} };
+						const data = parsed ?? {};
+						if (sessionId && this.#chatrooms.ingestHttpReply(sessionId, path, data)) {
+							this.#options.onChatroomsChanged?.(sessionId);
+						}
+						return { ok: true, status: resp.status, data };
 					}
 					const bodyObj =
 						parsed && typeof parsed === "object" && !Array.isArray(parsed)
@@ -527,11 +809,13 @@ export class RelayV2Client {
 			},
 			onSessionDeleted: (sessionId) => {
 				this.#clearBoardSession(sessionId);
+				this.#chatrooms.clearSession(sessionId);
 				this.sendRaw({ type: "session.remove", sessionId });
 			},
 			onBoardUpdate: (sessionId, cards, immediate) => {
 				this.publishBoardUpdate(sessionId, cards, immediate);
 			},
+			getChatrooms: (sessionId) => this.#chatrooms.snapshot(sessionId),
 		};
 	}
 
@@ -671,6 +955,9 @@ export class RelayV2Client {
 						: undefined;
 			for (const h of this.#handles.values()) {
 				if (!targetSession || h.sessionId === targetSession) {
+					if (this.#chatrooms.ingestFrame(h.sessionId, forwarded, "in")) {
+						this.#options.onChatroomsChanged?.(h.sessionId);
+					}
 					h.sendFrame(forwarded);
 				}
 			}
@@ -786,6 +1073,9 @@ export class RelayV2Client {
 		this.#inFlightDeliveries.add(dedupeKey);
 		try {
 			await this.#options.deliverMessage(incoming);
+			if (this.#chatrooms.ingestFrame(toSessionId, workerFrame, "in")) {
+				this.#options.onChatroomsChanged?.(toSessionId);
+			}
 			// Forward to live worker handle if connected
 			for (const h of this.#handles.values()) {
 				if (h.sessionId === toSessionId) h.sendFrame(workerFrame);
@@ -812,6 +1102,7 @@ export class RelayV2Client {
 			}
 		}
 		this.#boards.clear();
+		this.#dedupe.close();
 		this.online = false;
 		this.#welcome = undefined;
 	}

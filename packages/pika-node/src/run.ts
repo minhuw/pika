@@ -80,6 +80,9 @@ export async function runDaemon(
 		onWorkspaceSync: (updates) => {
 			daemon.agents.applyWorkspaceSync(updates);
 		},
+		onChatroomsChanged: (sessionId) => {
+			daemon.agents.notifyChatroomsChanged(sessionId);
+		},
 		sendRaw: (frame) => link!.sendRaw(frame),
 		log,
 	});

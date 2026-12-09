@@ -1176,12 +1176,12 @@ describe("Fast spawn, prewarm, and atomic model config", () => {
 	it("validates fast_spawn fields on polymorphic agent.spawn, agent.created, and agent.status", () => {
 		const initialPrompt: AgentInitialPrompt = { message: "Summarize recent changes", images: [{ type: "image", data: "YWJj", mimeType: "image/png" }] };
 		const fastAgentSpawn: Request<"agent.spawn"> = {
-			type: "agent.spawn", id: "fs-1", profile: { kind: "coding", cwd: "/work/repo" }, name: "Fast Thread", provider: "anthropic",
+			type: "agent.spawn", id: "fs-1", agentId: "01967c2d-8f4e-7a12-9b34-567890abcdef", profile: { kind: "coding", cwd: "/work/repo" }, name: "Fast Thread", provider: "anthropic",
 			model: "claude-sonnet-4-5", thinking: "high", serviceTier: "fast", clientNonce: "nonce-1234",
 			autoAttach: true, initialPrompt, deferHydration: true,
 		};
 		const fastConvSpawn: Request<"agent.spawn"> = {
-			type: "agent.spawn", id: "fs-2", profile: { kind: "conversation", tools: { browser: false, mcp: false, memory: true, web: true } },
+			type: "agent.spawn", id: "fs-2", agentId: "01967c2d-8f4e-7a12-9b34-567890abcde0", profile: { kind: "conversation", tools: { browser: false, mcp: false, memory: true, web: true } },
 			name: "Fast Conv", clientNonce: "conv-nonce-1", autoAttach: true, initialPrompt: { message: "Hello conversation" }, deferHydration: true,
 		};
 		for (const req of [fastAgentSpawn, fastConvSpawn, { type: "agent.spawn", id: "leg-1", profile: { kind: "coding", cwd: "/work/repo" } }, { type: "agent.spawn", id: "leg-2", profile: { kind: "conversation" } }]) {
@@ -1193,12 +1193,13 @@ describe("Fast spawn, prewarm, and atomic model config", () => {
 
 		for (const bad of [
 			...[
+				{ agentId: "" }, { agentId: "../escape" }, { agentId: "bad id" }, { agentId: "x".repeat(65) },
 				{ clientNonce: "../escape" }, { clientNonce: "" }, { autoAttach: "yes" }, { deferHydration: 1 },
 				{ initialPrompt: { message: "" } }, { initialPrompt: { message: "x".repeat(LIMITS.maxAgentCommandBytes + 1) } },
 				{ initialPrompt: { message: "too many images", images: Array.from({ length: LIMITS.maxAgentImages + 1 }, () => ({ type: "image", data: "YQ", mimeType: "image/png" })) } },
 				{ initialPrompt: { message: "bad image", images: [{ type: "image", data: "", mimeType: "image/png" }] } },
 			].map(o => ({ ...fastAgentSpawn, ...o })),
-			...[{ clientNonce: "bad space" }, { initialPrompt: { message: "" } }, { deferHydration: "true" }].map(o => ({ ...fastConvSpawn, ...o })),
+			...[{ agentId: "bad:id" }, { clientNonce: "bad space" }, { initialPrompt: { message: "" } }, { deferHydration: "true" }].map(o => ({ ...fastConvSpawn, ...o })),
 		]) {
 			expect(parseClientMessage(bad), JSON.stringify(bad)).toMatchObject({ ok: false, reason: "invalid" });
 		}
@@ -1208,6 +1209,8 @@ describe("Fast spawn, prewarm, and atomic model config", () => {
 			{ name: "selfdrive", description: "Autonomous mode", source: "extension" },
 		];
 		const spawnResult: Results["agent.spawn"] = { agent: baseAgent, clientNonce: "nonce-1234", attached: true, promptAccepted: true, availableCommands: commands };
+		const cmdResult: Results["agent.command"] = { response: { command: "set_service_tier", data: { serviceTier: "fast" } }, agent: baseAgent };
+		expect(cmdResult.agent?.agentId).toBe(baseAgent.agentId);
 		const convSpawnResult: Results["agent.spawn"] = {
 			agent: { ...baseAgent, kind: "conversation", conversationTools: { ...DEFAULT_CONVERSATION_TOOLS } },
 			clientNonce: "conv-nonce-1", attached: true, promptAccepted: true,

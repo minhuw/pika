@@ -24,7 +24,7 @@ import {
 import type { Daemon, Peer } from "./daemon.ts";
 import { VERSION, type Paths } from "./paths.ts";
 import type { RelayV2Client } from "./relay.ts";
-import { addPending, Allowlist, loadConfig, type ServerConfig } from "./store.ts";
+import { addPending, Allowlist, loadConfig, onClientsChanged, type ServerConfig } from "./store.ts";
 
 const MAX_CHANNELS = 64;
 const MAX_BACKOFF_MS = 60_000;
@@ -106,7 +106,7 @@ export class Link {
 	#reconnect: NodeJS.Timeout | undefined;
 	#dead: NodeJS.Timeout | undefined;
 	#pingTimer: NodeJS.Timeout | undefined;
-	#allowlistTimer: NodeJS.Timeout;
+	#unsubClientsChanged: (() => void) | undefined;
 	#stopped = false;
 	#lastPingSentAt = 0;
 	#magpieSyncInFlight: Promise<void> | undefined;
@@ -125,8 +125,7 @@ export class Link {
 			this.setRelay(options.relay);
 		}
 		this.#allowlist = new Allowlist(options.paths);
-		this.#allowlistTimer = setInterval(() => this.#checkAllowlist(), 1_000);
-		this.#allowlistTimer.unref();
+		this.#unsubClientsChanged = onClientsChanged(options.paths.db, () => this.syncAllowlistNow());
 	}
 
 	/** Attaches the multiplexed Relay/catalog/board controller sharing this `/api/node/ws` connection. */
@@ -148,10 +147,10 @@ export class Link {
 		return this.#ws?.bufferedAmount ?? 0;
 	}
 
-	/** Forces an immediate allowlist reload + channel eviction for removed clients (called on `clients.remove`). */
+	/** Forces an immediate allowlist reload + channel eviction for removed clients (called on `clients.remove` or DB mutation). */
 	syncAllowlistNow(removedFingerprint?: string): void {
 		if (removedFingerprint) this.#daemon.onClientRevoked(removedFingerprint, "clients.remove");
-		this.#allowlist.reload();
+		this.#allowlist.reload(true);
 		this.#reconcileOpenChannels();
 	}
 
@@ -263,6 +262,7 @@ export class Link {
 		if (this.#pingTimer) clearInterval(this.#pingTimer);
 		// RFC-006 §3.2.A: send exact literal `{"type":"ping"}` every 20 s for Cloudflare DO WebSocket auto-response.
 		this.#pingTimer = setInterval(() => {
+			this.#checkAllowlist();
 			if (ws.readyState === WebSocket.OPEN) {
 				this.#lastPingSentAt = Date.now();
 				ws.send('{"type":"ping"}');
@@ -454,7 +454,7 @@ export class Link {
 				this.sendRaw({ type: "frame", channel: channel.id, body: hs2 });
 			} else if (channel.phase === "hs3" && message.t === "hs3") {
 				const { session, clientFingerprint } = await finishNodeHandshake(channel.pending!, message);
-				this.#reloadAllowlist();
+				this.#reloadAllowlist(true);
 				if (!this.#allowlist.has(clientFingerprint)) {
 					const pending = channel.pending!;
 					addPending(this.#paths, {
@@ -485,6 +485,8 @@ export class Link {
 				this.#log(`${channel.name}: open for client ${clientFingerprint.slice(0, 32)} (${channel.role})`);
 				this.#daemon.addPeer(channel);
 			} else if (channel.phase === "open" && message.t === "rec") {
+				this.#checkAllowlist();
+				if (channel.closed) return;
 				const text = await channel.session!.open(message);
 				if (!channel.closed) this.#daemon.handle(channel, parseJson(text));
 			} else {
@@ -501,8 +503,8 @@ export class Link {
 		}
 	}
 
-	#reloadAllowlist(): boolean {
-		const changed = this.#allowlist.reload();
+	#reloadAllowlist(force = false): boolean {
+		const changed = this.#allowlist.reload(force);
 		if (changed && this.#allowlist.error) this.#log(`allowlist unreadable, denying every client: ${this.#allowlist.error}`);
 		return changed;
 	}
@@ -538,7 +540,9 @@ export class Link {
 
 	stop(): void {
 		this.#stopped = true;
-		clearInterval(this.#allowlistTimer);
+		this.#unsubClientsChanged?.();
+		this.#unsubClientsChanged = undefined;
+		this.#allowlist.close();
 		if (this.#pingTimer) clearInterval(this.#pingTimer);
 		if (this.#reconnect) clearTimeout(this.#reconnect);
 		if (this.#dead) clearTimeout(this.#dead);

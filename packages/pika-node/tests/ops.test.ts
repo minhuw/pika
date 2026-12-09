@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync,
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { generateIdentity } from "@pika/protocol/crypto";
 import { fromBase64Url, toBase64Url } from "@pika/protocol/protocol";
 import { afterEach, describe, expect, it } from "vitest";
@@ -32,7 +33,18 @@ import {
 	renderSystemdUnit,
 	renderWindowsSchtasksArgs,
 } from "../src/service.ts";
-import { addPending, type Config, loadConfig, readClients, saveConfig, upsertClient, upsertClientFile } from "../src/store.ts";
+import { openNodeDb } from "../src/node-db.ts";
+import {
+	addPending,
+	type Config,
+	loadConfig,
+	readClients,
+	readClientsFile,
+	readPending,
+	saveConfig,
+	upsertClient,
+	upsertClientFile,
+} from "../src/store.ts";
 import {
 	assertIndependentReleaseOrigin,
 	commitPendingUpgradeOnBoot,
@@ -46,7 +58,7 @@ import {
 	verifyManifestSignature,
 } from "../src/upgrade.ts";
 import { probeDaemonSocketWelcome, runSupervisedActivation } from "../src/upgrade-supervisor.mjs";
-import { MOCK_AGENT_WORKER, ROOT, tempHome, tempWorkspace } from "./support.ts";
+import { MOCK_AGENT_WORKER, readSessionIndexRows, readSessionRows, ROOT, seedSessionRows, tempHome, tempWorkspace } from "./support.ts";
 
 const VALID_CREDENTIAL = `pkn_${"A".repeat(43)}`;
 const VALID_SECRET = `pkt_${"B".repeat(43)}`;
@@ -166,14 +178,14 @@ describe("join (RFC-004 §3.1.2)", () => {
 		expect(savedClients.clients[0]?.label).toBe("Desktop Admin");
 	});
 
-	it("aborts when tampered adminClient.publicKey mismatches expectedAdminHash, leaving clients.json and config.json untouched", async () => {
+	it("aborts when tampered adminClient.publicKey mismatches expectedAdminHash, leaving node.sqlite clients and config.json untouched", async () => {
 		const home = makeTempHome();
 		const expectedAdmin = await generateIdentity();
 		const attackerAdmin = await generateIdentity();
 		const expectedHash = createHash("sha256").update(expectedAdmin.spki).digest("hex");
 		const ticket = `${VALID_SECRET}.${expectedHash}`;
 
-		// Pre-populate clients.json and config.json to prove they remain completely untouched.
+		// Pre-populate clients table and config.json to prove they remain completely untouched.
 		const existingClient = {
 			fingerprint: "0".repeat(64),
 			publicKey: toBase64Url(expectedAdmin.spki),
@@ -184,7 +196,7 @@ describe("join (RFC-004 §3.1.2)", () => {
 		upsertClient(home, existingClient);
 		const existingConfig: Config = { version: 1, roots: ["/tmp"] };
 		saveConfig(home, existingConfig);
-		const clientsBefore = readFileSync(home.clients, "utf8");
+		const clientsBefore = readClients(home);
 		const configBefore = readFileSync(home.config, "utf8");
 
 		const fetchFn: typeof fetch = async () =>
@@ -210,11 +222,11 @@ describe("join (RFC-004 §3.1.2)", () => {
 			}),
 		).rejects.toMatchObject({ code: "permission_denied" });
 
-		expect(readFileSync(home.clients, "utf8")).toBe(clientsBefore);
+		expect(readClients(home)).toEqual(clientsBefore);
 		expect(readFileSync(home.config, "utf8")).toBe(configBefore);
 	});
 
-	it("aborts when adminClient is missing from response without creating clients.json or config.json", async () => {
+	it("aborts when adminClient is missing from response without creating node.sqlite or config.json", async () => {
 		const home = makeTempHome();
 		const expectedAdmin = await generateIdentity();
 		const expectedHash = createHash("sha256").update(expectedAdmin.spki).digest("hex");
@@ -239,7 +251,7 @@ describe("join (RFC-004 §3.1.2)", () => {
 			}),
 		).rejects.toMatchObject({ code: "permission_denied" });
 
-		expect(existsSync(home.clients)).toBe(false);
+		expect(existsSync(home.db)).toBe(false);
 		expect(existsSync(home.config)).toBe(false);
 	});
 
@@ -1079,42 +1091,47 @@ process.on("SIGINT", stop);
 		expect(await probeDaemonSocketWelcome(home.socket)).toMatchObject({ reachable: true, version: "0.1.0", buildNumber: 1 });
 	}, 20_000);
 
-	it("preserves unknown optional fields round-trip on same-schema v1 load -> modify -> save across node state files", async () => {
+	it("preserves unknown optional fields in config.json & clients and persists unified state cleanly in node.sqlite", async () => {
 		const home = makeTempHome();
 		const wsDir = makeTempDir();
 
-		// Seed v1 config.json (including nested server unknown field), clients.json, pending.json, agents.json, conversations.json, and session-index.json with unknown future fields.
+		// Seed v1 config.json (including nested server unknown field) and node.sqlite clients & sessions.
 		writeJson600(home.config, {
 			version: 1,
 			desktop: "off",
 			server: { url: "https://hub.example.com", credential: `pkn_${"a".repeat(43)}`, futureServerRegion: "us-west" },
 			futureConfigChannel: { canary: true },
 		});
-		writeJson600(home.pending, { version: 1, futurePendingTop: "keep-pending-top", pending: [] });
-		writeJson600(home.clients, {
-			version: 1,
-			futureClientsMeta: "keep-top",
-			clients: [{ fingerprint: "a".repeat(64), publicKey: "pubA", label: "Old", addedAt: 1000, role: "member", futureClientTag: "keep-entry" }],
-		});
-		const baseRecord = { cwd: wsDir, realCwd: wsDir, archived: false, pinned: false, generation: 1, leafId: null, createdAt: 1000, updatedAt: 1000, runState: "hibernated" };
-		writeJson600(home.agents, {
-			version: 1,
-			futureAgentsTop: { schemaHint: "1.2" },
-			agents: [{ ...baseRecord, agentId: "a_keep_1", sessionId: "sess_keep_1", rootSessionId: "sess_keep_1", kind: "agent", name: "Before Rename", futureAgentField: { label: "preserve-agent" } }],
-		});
-		writeJson600(home.conversations, {
-			version: 1,
-			futureConvsTop: "preserve-convs-top",
-			conversations: [{ ...baseRecord, agentId: "c_keep_1", sessionId: "sess_conv_1", rootSessionId: "sess_conv_1", kind: "conversation", name: "Conv Before", futureConvField: ["keep-conv"] }],
-		});
-		writeJson600(home.sessionIndex, {
-			version: 1,
-			futureIndexTop: 42,
-			entries: {
-				sess_keep_1: { agentId: "a_keep_1", kind: "agent", futureIdxFlag: true },
-				sess_conv_1: { agentId: "c_keep_1", kind: "conversation", futureIdxFlag: "conv" },
+		upsertClient(home, {
+			fingerprint: "a".repeat(64),
+			publicKey: "pubA",
+			label: "Old",
+			addedAt: 1000,
+			role: "member",
+			futureClientTag: "keep-entry",
+		} as Parameters<typeof upsertClient>[1]);
+		seedSessionRows(home, [
+			{
+				agentId: "a_keep_1",
+				sessionId: "sess_keep_1",
+				rootSessionId: "sess_keep_1",
+				kind: "agent",
+				cwd: wsDir,
+				realCwd: wsDir,
+				name: "Before Rename",
+				runState: "hibernated",
 			},
-		});
+			{
+				agentId: "c_keep_1",
+				sessionId: "sess_conv_1",
+				rootSessionId: "sess_conv_1",
+				kind: "conversation",
+				cwd: wsDir,
+				realCwd: wsDir,
+				name: "Conv Before",
+				runState: "hibernated",
+			},
+		]);
 
 		// 1. Modify a known field in config.json and save -> top-level & nested server unknown fields must survive.
 		const cfg = loadConfig(home);
@@ -1127,46 +1144,35 @@ process.on("SIGINT", stop);
 		expect(savedCfg.futureConfigChannel).toEqual({ canary: true });
 		expect(savedCfg.server?.futureServerRegion).toBe("us-west");
 
-		// 1b. Modify pending.json via addPending -> top-level unknown field must survive.
+		// 1b. Pending clients persist in node.sqlite pending_clients table.
 		addPending(home, { fingerprint: "c".repeat(64), publicKey: "pubC", label: "Pending", at: Date.now() });
-		const savedPending = JSON.parse(readFileSync(home.pending, "utf8")) as Record<string, unknown>;
-		expect(savedPending.futurePendingTop).toBe("keep-pending-top");
+		expect(readPending(home).some((p) => p.fingerprint === "c".repeat(64))).toBe(true);
 
-		// 2. Modify clients.json via upsertClient -> unknown top-level and existing client fields must survive.
+		// 2. Modify clients table via upsertClient -> existing client's unknown extra field survives.
 		upsertClient(home, { fingerprint: "b".repeat(64), publicKey: "pubB", label: "New", addedAt: 2000, role: "admin" });
-		const savedClients = JSON.parse(readFileSync(home.clients, "utf8")) as Record<string, unknown> & {
-			clients: Array<Record<string, unknown>>;
-		};
-		expect(savedClients.futureClientsMeta).toBe("keep-top");
-		expect(savedClients.clients.find((c) => c.fingerprint === "a".repeat(64))?.futureClientTag).toBe("keep-entry");
+		const savedClients = readClients(home).clients as unknown as Array<Record<string, unknown>>;
+		expect(savedClients.find((c) => c.fingerprint === "a".repeat(64))?.futureClientTag).toBe("keep-entry");
+		expect(savedClients.find((c) => c.fingerprint === "b".repeat(64))?.role).toBe("admin");
 
-		// 3. Load catalogs with AgentManager, mutate known fields on agent & conversation, and save -> unknown fields must survive.
+		// 3. Load unified sessions table with AgentManager, mutate known fields on agent & conversation, and verify persistence.
 		const manager = makeTestAgentManager(home, wsDir, { config: () => loadConfig(home) });
 		try {
 			await manager.archive({ agentId: "a_keep_1", archived: true, pinned: true });
 			await manager.archive({ agentId: "c_keep_1", archived: false, pinned: true });
 
-			const savedAgents = JSON.parse(readFileSync(home.agents, "utf8")) as Record<string, unknown> & {
-				agents: Array<Record<string, unknown>>;
-			};
-			expect(savedAgents.futureAgentsTop).toEqual({ schemaHint: "1.2" });
-			expect(savedAgents.agents[0]?.archived).toBe(true);
-			expect(savedAgents.agents[0]?.pinned).toBe(true);
-			expect(savedAgents.agents[0]?.futureAgentField).toEqual({ label: "preserve-agent" });
+			const rows = readSessionRows(home);
+			const savedAgent = rows.find((r) => r.agent_id === "a_keep_1");
+			expect(savedAgent?.kind).toBe("agent");
+			expect(savedAgent?.archived).toBe(1);
+			expect(savedAgent?.pinned).toBe(1);
 
-			const savedConvs = JSON.parse(readFileSync(home.conversations, "utf8")) as Record<string, unknown> & {
-				conversations: Array<Record<string, unknown>>;
-			};
-			expect(savedConvs.futureConvsTop).toBe("preserve-convs-top");
-			expect(savedConvs.conversations[0]?.pinned).toBe(true);
-			expect(savedConvs.conversations[0]?.futureConvField).toEqual(["keep-conv"]);
+			const savedConv = rows.find((r) => r.agent_id === "c_keep_1");
+			expect(savedConv?.kind).toBe("conversation");
+			expect(savedConv?.pinned).toBe(1);
 
-			const savedIdx = JSON.parse(readFileSync(home.sessionIndex, "utf8")) as Record<string, unknown> & {
-				entries: Record<string, Record<string, unknown>>;
-			};
-			expect(savedIdx.futureIndexTop).toBe(42);
-			expect(savedIdx.entries.sess_keep_1?.futureIdxFlag).toBe(true);
-			expect(savedIdx.entries.sess_conv_1?.futureIdxFlag).toBe("conv");
+			const savedIdx = readSessionIndexRows(home);
+			expect(savedIdx.sess_keep_1?.agentId).toBe("a_keep_1");
+			expect(savedIdx.sess_conv_1?.agentId).toBe("c_keep_1");
 		} finally {
 			await manager.shutdown();
 		}
@@ -1267,31 +1273,46 @@ process.on("SIGINT", stop);
 		expect(stateIdle).toMatchObject({ running: true, confirmedIdle: true, activeRuns: 0, reason: "confirmed_idle" });
 	});
 
-	it("refuses to overwrite future-version agents.json, conversations.json, and session-index.json on real rollback write-back", async () => {
+	it("refuses to overwrite future-version node.sqlite (PRAGMA user_version = 2) on rollback write-back", async () => {
 		const home = makeTempHome();
 		const wsDir = makeTempDir();
 
-		const futureAgents = `${JSON.stringify({ version: 2, agents: [{ agentId: "future-a1", sessionId: "s-fut" }] }, null, 2)}\n`;
-		const futureConvs = `${JSON.stringify({ version: 2, conversations: [{ agentId: "future-c1", sessionId: "c-fut" }] }, null, 2)}\n`;
-		const futureIdx = `${JSON.stringify({ version: 2, entries: { "s-fut": { agentId: "future-a1", kind: "agent" } } }, null, 2)}\n`;
-		writeFileSync(home.agents, futureAgents, { mode: 0o600 });
-		writeFileSync(home.conversations, futureConvs, { mode: 0o600 });
-		writeFileSync(home.sessionIndex, futureIdx, { mode: 0o600 });
+		// Create a valid node.sqlite, seed a marker row, then bump user_version to 2 to simulate a future schema.
+		{
+			const db = openNodeDb(home.db);
+			try {
+				db.prepare("INSERT INTO sync_state (key, value) VALUES ('future_marker', 'keep-v2')").run();
+				db.exec("PRAGMA user_version = 2");
+			} finally {
+				db.close();
+			}
+		}
+
+		// Opening via openNodeDb fails closed on user_version > 1.
+		expect(() => openNodeDb(home.db)).toThrow(/unsupported node\.sqlite schema version 2/i);
 
 		const logs: string[] = [];
 		const manager = makeTestAgentManager(home, wsDir, { log: (line) => logs.push(line) });
 		try {
-			// Trigger an actual `#saveCatalog()` write-back by spawning a session while v2 files exist on disk.
+			// Trigger an actual `#saveCatalog()` write-back by spawning a session while v2 node.sqlite exists on disk.
 			await manager.spawn(undefined, { profile: { kind: "coding", cwd: wsDir }, name: "Rollback Guard Test" });
-			expect(readFileSync(home.agents, "utf8")).toBe(futureAgents);
-			expect(readFileSync(home.conversations, "utf8")).toBe(futureConvs);
-			expect(readFileSync(home.sessionIndex, "utf8")).toBe(futureIdx);
-			expect(logs.some((l) => l.includes("refusing to load or overwrite") && l.includes("agents.json"))).toBe(true);
-			expect(logs.some((l) => l.includes("skipped persisting") && l.includes("agents.json"))).toBe(true);
-			expect(logs.some((l) => l.includes("skipped persisting") && l.includes("conversations.json"))).toBe(true);
-			expect(logs.some((l) => l.includes("skipped persisting") && l.includes("session-index.json"))).toBe(true);
+			expect(logs.some((l) => l.includes("refusing to load or overwrite"))).toBe(true);
+			expect(logs.some((l) => l.includes("skipped persisting"))).toBe(true);
 		} finally {
 			await manager.shutdown();
+		}
+
+		// Verify raw SQLite DB still has user_version = 2, untouched marker row, and zero overwritten sessions.
+		const rawDb = new DatabaseSync(home.db);
+		try {
+			expect((rawDb.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(2);
+			expect(
+				(rawDb.prepare("SELECT value FROM sync_state WHERE key = 'future_marker'").get() as { value: string } | undefined)
+					?.value,
+			).toBe("keep-v2");
+			expect((rawDb.prepare("SELECT COUNT(*) AS cnt FROM sessions").get() as { cnt: number }).cnt).toBe(0);
+		} finally {
+			rawDb.close();
 		}
 	}, 15_000);
 });
@@ -1487,17 +1508,20 @@ describe("@pika/node/setup zero-native-dependency export boundary", () => {
 		expect(visited.size).toBeGreaterThanOrEqual(6);
 	});
 
-	it("preserves unknown v1 top-level and per-client fields on upsertClientFile round-trip", () => {
+	it("preserves unknown per-client fields in node.sqlite extras_json on upsertClientFile round-trip", () => {
 		const home = makeTempHome();
-		writeJson600(home.clients, {
-			version: 1,
-			futureTopField: "preserve-me",
-			clients: [{ fingerprint: "a".repeat(64), publicKey: "pubA", label: "Old", addedAt: 1000, role: "member", futurePerClient: { tier: 2 } }],
-		});
-		upsertClientFile(home.clients, { fingerprint: "a".repeat(64), publicKey: "pubA", label: "New", addedAt: 2000, role: "admin" });
-		const persisted = JSON.parse(readFileSync(home.clients, "utf8")) as Record<string, unknown> & { clients: Array<Record<string, unknown>> };
-		expect(persisted.futureTopField).toBe("preserve-me");
-		expect(persisted.clients[0]?.label).toBe("New");
-		expect(persisted.clients[0]?.futurePerClient).toEqual({ tier: 2 });
+		upsertClientFile(home.db, {
+			fingerprint: "a".repeat(64),
+			publicKey: "pubA",
+			label: "Old",
+			addedAt: 1000,
+			role: "member",
+			futurePerClient: { tier: 2 },
+		} as Parameters<typeof upsertClientFile>[1]);
+		upsertClientFile(home.db, { fingerprint: "a".repeat(64), publicKey: "pubA", label: "New", addedAt: 2000, role: "admin" });
+		const persisted = readClientsFile(home.db).clients as unknown as Array<Record<string, unknown>>;
+		expect(persisted[0]?.label).toBe("New");
+		expect(persisted[0]?.role).toBe("admin");
+		expect(persisted[0]?.futurePerClient).toEqual({ tier: 2 });
 	});
 });

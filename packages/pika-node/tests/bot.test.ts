@@ -14,12 +14,13 @@
  *    and N/N-1 legacy `agent.spawn({ selfdrive: true })` wire tolerance.
  */
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type Server as HttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
+import { openNodeDb } from "../src/node-db.ts";
 import {
 	isAgentInfo,
 	isBotNeedRecord,
@@ -127,7 +128,7 @@ function makeAutomation(overrides: Partial<BotAutomation> & Record<string, unkno
 }
 
 describe("Bot materialization, path validation, unknown-field round-trip, and host reassignment", () => {
-	it("rejects path traversal botIds and materializes plain files without secrets while preserving unknown bot.json fields", async () => {
+	it("rejects path traversal botIds and persists bots in node.sqlite + SOUL.md/MEMORY.md on disk without secrets while preserving unknown record fields", async () => {
 		const home = tempHome();
 		const ws = tempWorkspace();
 		cleanups.push(() => {
@@ -143,6 +144,52 @@ describe("Bot materialization, path validation, unknown-field round-trip, and ho
 		}
 		expect(validateBotId("bot_safe-1.2:3")).toBe("bot_safe-1.2:3");
 
+		const readBotRow = (botId: string) => {
+			const db = openNodeDb(home.db);
+			try {
+				return db.prepare("SELECT id, record_json, prev_memory_md FROM bots WHERE id = ?").get(botId) as
+					| { id: string; record_json: string; prev_memory_md: string | null }
+					| undefined;
+			} finally {
+				db.close();
+			}
+		};
+		const readAutomationRows = (botId: string) => {
+			const db = openNodeDb(home.db);
+			try {
+				return db.prepare("SELECT id, record_json FROM bot_automations WHERE bot_id = ?").all(botId) as Array<{
+					id: string;
+					record_json: string;
+				}>;
+			} finally {
+				db.close();
+			}
+		};
+
+		// Pre-seed bots row with unknown future fields in node.sqlite before constructing Daemon
+		{
+			const db = openNodeDb(home.db);
+			try {
+				db.prepare(
+					"INSERT INTO bots (id, slug, name, record_json, prev_memory_md, previous_host_node_name, needs_synced, updated_at) VALUES (?, ?, ?, ?, NULL, NULL, 0, ?)",
+				).run(
+					"bot_alpha",
+					"ops-bot",
+					"Ops Bot",
+					JSON.stringify({
+						id: "bot_alpha",
+						slug: "ops-bot",
+						name: "Ops Bot",
+						futureDiskField: "preserve-me",
+						futureNested: { level: 2 },
+					}),
+					Date.now(),
+				);
+			} finally {
+				db.close();
+			}
+		}
+
 		const daemon = new Daemon({
 			paths: home,
 			nodeId: () => "node-1",
@@ -151,21 +198,7 @@ describe("Bot materialization, path validation, unknown-field round-trip, and ho
 		});
 		cleanups.push(() => daemon.shutdown());
 
-		// Pre-seed bot.json with an unknown future field on disk (COMPATIBILITY.md §1.4)
 		const botDir = botDirectory(home, "bot_alpha");
-		mkdirSync(botDir, { recursive: true, mode: 0o700 });
-		writeFileSync(
-			join(botDir, "bot.json"),
-			JSON.stringify({
-				version: 1,
-				id: "bot_alpha",
-				slug: "ops-bot",
-				name: "Ops Bot",
-				futureDiskField: "preserve-me",
-				futureNested: { level: 2 },
-			}),
-		);
-
 		const botWithExtras = makeBot({
 			futureServerField: "from-server",
 			secretEnc: "MUST-NEVER-BE-WRITTEN",
@@ -184,54 +217,52 @@ describe("Bot materialization, path validation, unknown-field round-trip, and ho
 		});
 		expect(syncRes.synced).toBe(1);
 
-		// Verify all plain files materialized with 0600/0700 permissions
-		expect(existsSync(join(botDir, "bot.json"))).toBe(true);
+		// Verify node.sqlite + human-editable SOUL.md/MEMORY.md/workspace materialized with 0600/0700 permissions
+		expect(existsSync(home.db)).toBe(true);
+		expect(statSync(home.db).mode & 0o777).toBe(0o600);
 		expect(existsSync(join(botDir, "SOUL.md"))).toBe(true);
 		expect(existsSync(join(botDir, "MEMORY.md"))).toBe(true);
-		expect(existsSync(join(botDir, "automations.json"))).toBe(true);
 		expect(statSync(join(botDir, "workspace")).isDirectory()).toBe(true);
-		expect(statSync(join(botDir, "bot.json")).mode & 0o777).toBe(0o600);
 		expect(readFileSync(join(botDir, "SOUL.md"), "utf8")).toBe(botWithExtras.soulMd);
 		expect(readFileSync(join(botDir, "MEMORY.md"), "utf8")).toBe(botWithExtras.memoryMd);
 
-		// Unknown fields preserved & secrets stripped
-		const storedBotRaw = readFileSync(join(botDir, "bot.json"), "utf8");
-		expect(storedBotRaw).not.toContain("MUST-NEVER-BE-WRITTEN");
-		expect(storedBotRaw).not.toContain("ALSO-STRIPPED");
-		expect(storedBotRaw).not.toContain("RAW-SECRET-STRIPPED");
-		const storedBot = JSON.parse(storedBotRaw) as Record<string, unknown>;
-		expect(storedBot.version).toBe(1);
+		// Unknown fields preserved & secrets stripped in node.sqlite
+		const storedRow = readBotRow("bot_alpha")!;
+		expect(storedRow.record_json).not.toContain("MUST-NEVER-BE-WRITTEN");
+		expect(storedRow.record_json).not.toContain("ALSO-STRIPPED");
+		expect(storedRow.record_json).not.toContain("RAW-SECRET-STRIPPED");
+		const storedBot = JSON.parse(storedRow.record_json) as Record<string, unknown>;
 		expect(storedBot.futureDiskField).toBe("preserve-me");
 		expect(storedBot.futureNested).toEqual({ level: 2 });
 		expect(storedBot.futureServerField).toBe("from-server");
 
-		// Freshly materialized bot without pre-existing bot.json also writes `"version": 1`.
+		// Freshly materialized bot is persisted cleanly and pruned when absent
 		const freshBot = makeBot({ id: "bot_fresh", slug: "fresh-bot", name: "Fresh Bot" });
 		await daemon.bots.applyServerSyncSnapshot({
 			bots: [botWithExtras, freshBot],
 			automations: [auto],
 			deliveries: [],
 		});
-		const freshStored = JSON.parse(readFileSync(join(botDirectory(home, "bot_fresh"), "bot.json"), "utf8")) as Record<string, unknown>;
-		expect(freshStored.version).toBe(1);
-		// Prune temporary fresh bot back out so subsequent assertions verify single-bot reload.
+		expect(readBotRow("bot_fresh")).toBeDefined();
 		await daemon.bots.applyServerSyncSnapshot(
 			{ bots: [botWithExtras], automations: [auto], deliveries: [] },
 			{ pruneMissing: true },
 		);
+		expect(readBotRow("bot_fresh")).toBeUndefined();
 
-		const storedAutosRaw = readFileSync(join(botDir, "automations.json"), "utf8");
-		expect(storedAutosRaw).not.toContain("NEVER-IN-AUTOMATIONS");
-		const storedAutos = JSON.parse(storedAutosRaw) as Array<Record<string, unknown>>;
-		expect(storedAutos[0]?.futureAutoField).toBe("keep-auto-extra");
+		const storedAutos = readAutomationRows("bot_alpha");
+		expect(storedAutos).toHaveLength(1);
+		expect(storedAutos[0]!.record_json).not.toContain("NEVER-IN-AUTOMATIONS");
+		expect((JSON.parse(storedAutos[0]!.record_json) as Record<string, unknown>).futureAutoField).toBe("keep-auto-extra");
 
-		// Load -> modify -> save round-trip preserves unknown fields on disk
+		// Load -> modify -> save round-trip preserves unknown fields and stores prev_memory_md in node.sqlite
 		await daemon.bots.writeMemory({ botId: "bot_alpha", memoryMd: "- Updated durable fact." });
-		const afterModify = JSON.parse(readFileSync(join(botDir, "bot.json"), "utf8")) as Record<string, unknown>;
+		const afterModifyRow = readBotRow("bot_alpha")!;
+		const afterModify = JSON.parse(afterModifyRow.record_json) as Record<string, unknown>;
 		expect(afterModify.futureDiskField).toBe("preserve-me");
 		expect(afterModify.futureNested).toEqual({ level: 2 });
 		expect(afterModify.futureServerField).toBe("from-server");
-		expect(readFileSync(join(botDir, "prev_memory.md"), "utf8")).toBe("- Primary CI branch is main.");
+		expect(afterModifyRow.prev_memory_md).toBe("- Primary CI branch is main.");
 
 		// Verify a fresh BotManager reloads materialized bots and still preserves unknown fields on write-back
 		const daemon2 = new Daemon({
@@ -243,21 +274,18 @@ describe("Bot materialization, path validation, unknown-field round-trip, and ho
 		cleanups.push(() => daemon2.shutdown());
 		expect(daemon2.bots.list().bots.map((b) => b.id)).toEqual(["bot_alpha"]);
 		await daemon2.bots.writeMemory({ botId: "bot_alpha", soulMd: "Updated soul" });
-		const afterReloadSave = JSON.parse(readFileSync(join(botDir, "bot.json"), "utf8")) as Record<string, unknown>;
+		const afterReloadSave = JSON.parse(readBotRow("bot_alpha")!.record_json) as Record<string, unknown>;
 		expect(afterReloadSave.futureDiskField).toBe("preserve-me");
 		expect(afterReloadSave.futureServerField).toBe("from-server");
 		expect(readFileSync(join(botDir, "SOUL.md"), "utf8")).toBe("Updated soul");
 
-		// Future schema version (`version: 2`) on bot.json is write-protected against destructive overwrite
-		const futureDir = botDirectory(home, "bot_v2_future");
-		mkdirSync(futureDir, { recursive: true, mode: 0o700 });
-		const futurePayload = JSON.stringify({ version: 2, id: "bot_v2_future", slug: "future-bot", name: "Future Bot", v2Only: true });
-		writeFileSync(join(futureDir, "bot.json"), futurePayload);
-		await daemon2.bots.applyServerSyncSnapshot(
-			{ bots: [makeBot({ id: "bot_v2_future", slug: "future-bot", name: "Overwritten?" })], automations: [], deliveries: [] },
-			{ pruneMissing: false },
-		);
-		expect(readFileSync(join(futureDir, "bot.json"), "utf8")).toBe(futurePayload);
+		// Client-generated UUIDv7 `agentId` is honored on bot spawn and rejects duplicates with `conflict`
+		const customBotAgentId = "0195f1a2-7b3e-7def-8123-456789abcde1";
+		const spawned = await daemon2.bots.spawnChat(undefined, { botId: "bot_alpha", agentId: customBotAgentId });
+		expect(spawned.agent.agentId).toBe(customBotAgentId);
+		await expect(daemon2.bots.spawnChat(undefined, { botId: "bot_alpha", agentId: customBotAgentId })).rejects.toMatchObject({
+			code: "conflict",
+		});
 	});
 
 	it("stops timers, aborts active runs, and drops ownership when a bot is reassigned off this node", async () => {
@@ -316,7 +344,13 @@ describe("Bot materialization, path validation, unknown-field round-trip, and ho
 		expect(runAborted).toBe(true);
 		expect(daemon.bots.scheduler.hasTimers("bot_moved")).toBe(false);
 		expect(daemon.bots.list().bots).toEqual([]);
-		expect(existsSync(join(botDirectory(home, "bot_moved"), "bot.json"))).toBe(false);
+		expect(existsSync(join(botDirectory(home, "bot_moved"), "SOUL.md"))).toBe(false);
+		const checkDb = openNodeDb(home.db);
+		try {
+			expect(checkDb.prepare("SELECT id FROM bots WHERE id = ?").get("bot_moved")).toBeUndefined();
+		} finally {
+			checkDb.close();
+		}
 		releaseRun();
 		const finalRun = await daemon.bots.awaitRun(run.id);
 		expect(finalRun?.status).toBe("stopped");

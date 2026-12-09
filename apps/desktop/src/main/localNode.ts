@@ -1,5 +1,5 @@
 /**
- * Independent OS-service supervision for local `pika-node`, direct `$PIKA_NODE_HOME/clients.json`
+ * Independent OS-service supervision for local `pika-node`, direct `$PIKA_NODE_HOME/node.sqlite`
  * (`0600`) `role: "admin"` bootstrap, PKCE `localJoinTicket` redemption, `⌘Q` survival policy,
  * and local `desktop: off|view|control` capability confirmation (RFC-004 Phase 3 & RFC-005 Phase 3).
  *
@@ -899,14 +899,14 @@ export class LocalNodeController {
 				addedAt: Date.now(),
 				role: "admin",
 			});
-			return { ok: true, fingerprint: entry.fingerprint, publicKey: entry.publicKey, label: entry.label, clientsPath: this.paths.clients };
+			return { ok: true, fingerprint: entry.fingerprint, publicKey: entry.publicKey, label: entry.label, clientsPath: this.paths.db };
 		} catch (err) {
-			return { ok: false, clientsPath: this.paths.clients, error: errorMessage(err) };
+			return { ok: false, clientsPath: this.paths.db, error: errorMessage(err) };
 		}
 	}
 
 	async trustLocalClientKey(publicKeyBase64Url: string, label?: string): Promise<LocalNodeClientTrustResult> {
-		const fail = (error: string): LocalNodeClientTrustResult => ({ ok: false, clientsPath: this.paths.clients, error });
+		const fail = (error: string): LocalNodeClientTrustResult => ({ ok: false, clientsPath: this.paths.db, error });
 		const trimmedKey = typeof publicKeyBase64Url === "string" ? publicKeyBase64Url.trim() : "";
 		const spki = fromBase64Url(trimmedKey);
 		if (!spki || spki.length === 0) return fail("Invalid client P-256 public key format.");
@@ -935,7 +935,7 @@ export class LocalNodeController {
 				nodeFingerprint: nodeIdentity.fingerprint,
 				clientFingerprint,
 				role: "admin",
-				clientsPath: this.paths.clients,
+				clientsPath: this.paths.db,
 			};
 		} catch (err) {
 			return fail(errorMessage(err));

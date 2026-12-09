@@ -39,7 +39,6 @@ import {
 	isOrchestrationStateSnapshot,
 	type AgentInfo,
 	type AgentStopTaskResult,
-	type ConversationTools,
 	type OrchestrationStateSnapshot,
 } from "@pika/protocol/protocol";
 import {
@@ -65,7 +64,10 @@ import { canonicalizeProjectRoot, localProjectKey, repoProjectKey } from "../src
 import {
 	connectDaemonPeer,
 	createDaemonTestEnv,
+	readSessionIndexRows,
+	readSessionRows,
 	REAL_AGENT_WORKER as REAL_WORKER,
+	seedSessionRows,
 	tempHome,
 	until,
 	type DaemonTestEnv,
@@ -335,19 +337,18 @@ describe("RFC-008: Persistence, sessionIndex, and conversation capability", () =
 			web: false,
 		});
 
-		// 3. Separate on-disk persistence: agents.json has ONLY coding Agent; conversations.json has ONLY Conversation
-		const agentsDisk = JSON.parse(readFileSync(env.home.agents, "utf8")) as { agents: Array<Record<string, unknown>> };
-		const convsDisk = JSON.parse(readFileSync(env.home.conversations, "utf8")) as {
-			conversations: Array<Record<string, unknown>>;
-		};
-		expect(agentsDisk.agents.map((a) => a.agentId)).toEqual([coding.agentId]);
-		expect(agentsDisk.agents[0]?.kind).toBe("agent");
-		expect(convsDisk.conversations.map((c) => c.agentId)).toEqual([conv.agentId]);
-		expect(convsDisk.conversations[0]?.kind).toBe("conversation");
-		expect(convsDisk.conversations[0]?.projectKey).toBeUndefined();
+		// 3. Unified node.sqlite `sessions` table persists coding Agent (`kind='agent'`) and Conversation (`kind='conversation'`) cleanly
+		const sessionRows = readSessionRows(env.home);
+		const agentsDisk = sessionRows.filter((r) => r.kind === "agent");
+		const convsDisk = sessionRows.filter((r) => r.kind === "conversation");
+		expect(agentsDisk.map((a) => a.agent_id)).toEqual([coding.agentId]);
+		expect(agentsDisk[0]?.kind).toBe("agent");
+		expect(convsDisk.map((c) => c.agent_id)).toEqual([conv.agentId]);
+		expect(convsDisk[0]?.kind).toBe("conversation");
+		expect(convsDisk[0]?.project_key).toBeNull();
 		// Conversation session JSONL lives under $PIKA_NODE_HOME/conversations/<sessionId>/
-		expect(String(convsDisk.conversations[0]?.sessionFile)).toContain(env.home.conversationsDir);
-		expect(String(agentsDisk.agents[0]?.sessionFile)).toContain(env.home.agentSessions);
+		expect(String(convsDisk[0]?.session_file)).toContain(env.home.conversationsDir);
+		expect(String(agentsDisk[0]?.session_file)).toContain(env.home.agentSessions);
 
 		// 4. Assign Workspace ID via authoritative workspace.sync and persist
 		env.daemon.agents.applyWorkspaceSync([{ agentId: coding.agentId, workspaceId: "ws-alpha" }]);
@@ -391,23 +392,19 @@ describe("RFC-008: Persistence, sessionIndex, and conversation capability", () =
 			`conversation rotation to ${c1}`,
 		);
 
-		// Verify durable session-index.json maps all S0..S3 and C0..C1
-		const indexDisk = JSON.parse(readFileSync(env.home.sessionIndex, "utf8")) as {
-			entries: Record<string, { agentId: string; kind: string; sessionFile?: string }>;
-		};
+		// Verify durable node.sqlite `session_index` table maps all S0..S3 and C0..C1
+		const indexDisk = readSessionIndexRows(env.home);
 		for (const sid of [s0, s1, s2, s3]) {
-			expect(indexDisk.entries[sid]?.agentId).toBe(coding.agentId);
-			expect(indexDisk.entries[sid]?.kind).toBe("agent");
+			expect(indexDisk[sid]?.agentId).toBe(coding.agentId);
+			expect(indexDisk[sid]?.kind).toBe("agent");
 		}
 		for (const sid of [c0, c1]) {
-			expect(indexDisk.entries[sid]?.agentId).toBe(conv.agentId);
-			expect(indexDisk.entries[sid]?.kind).toBe("conversation");
+			expect(indexDisk[sid]?.agentId).toBe(conv.agentId);
+			expect(indexDisk[sid]?.kind).toBe("conversation");
 		}
-		const agentsAfterRot = JSON.parse(readFileSync(env.home.agents, "utf8")) as {
-			agents: Array<{ agentId: string; sessionIds: string[]; workspaceId?: string }>;
-		};
-		expect(agentsAfterRot.agents[0]?.sessionIds).toEqual([s0, s1, s2, s3]);
-		expect(agentsAfterRot.agents[0]?.workspaceId).toBe("ws-alpha");
+		const codingAfterRot = readSessionRows(env.home).find((r) => r.agent_id === coding.agentId);
+		expect(JSON.parse(String(codingAfterRot?.session_ids_json))).toEqual([s0, s1, s2, s3]);
+		expect(codingAfterRot?.workspace_id).toBe("ws-alpha");
 
 		// 6. Full Daemon restart, then call agent.resume({ sessionId: S1 })
 		await env.daemon.shutdown();
@@ -483,10 +480,7 @@ describe("RFC-008: Canonical projectKey derivation, empty-dir spawn, and remote 
 		expect(agentGit.projectKey).toBe("repo:https://github.com/acme/widget");
 
 		// Snapshot historical JSONL of agentA before adding a git remote
-		const agentsBefore = JSON.parse(readFileSync(env.home.agents, "utf8")) as {
-			agents: Array<{ agentId: string; sessionFile: string }>;
-		};
-		const sessionFileA = agentsBefore.agents.find((a) => a.agentId === agentA.agentId)!.sessionFile;
+		const sessionFileA = String(readSessionRows(env.home).find((a) => a.agent_id === agentA.agentId)!.session_file);
 		expect(existsSync(sessionFileA)).toBe(true);
 		const jsonlBefore = readFileSync(sessionFileA, "utf8");
 
@@ -815,11 +809,9 @@ describe("RFC-008: Real headless agent-host Conversation allowlist, MCP scoping,
 			agentId: conv.agentId,
 			conversationTools: { browser: false, memory: true, web: true, mcp: false },
 		});
-		// Verify conversations.json persisted exact flags
-		const savedConvs = JSON.parse(readFileSync(env.home.conversations, "utf8")) as {
-			conversations: Array<{ agentId: string; conversationTools: ConversationTools }>;
-		};
-		expect(savedConvs.conversations.find((c) => c.agentId === conv.agentId)?.conversationTools).toEqual({
+		// Verify node.sqlite persisted exact flags
+		const savedConvRow = readSessionRows(env.home).find((c) => c.agent_id === conv.agentId);
+		expect(JSON.parse(String(savedConvRow?.conversation_tools_json))).toEqual({
 			browser: false,
 			mcp: false,
 			memory: true,
@@ -1606,10 +1598,7 @@ describe("RFC-008: Relay v2 agent.upsert / agent.sync / agent.remove / workspace
 			"workspace.sync agent.status broadcast",
 		);
 		expect((wsBroadcast.agent as AgentInfo).workspaceId).toBe("ws-team-9");
-		const persistedAgents = JSON.parse(readFileSync(home.agents, "utf8")) as {
-			agents: Array<{ agentId: string; workspaceId?: string }>;
-		};
-		expect(persistedAgents.agents.find((a) => a.agentId === coding.agentId)?.workspaceId).toBe("ws-team-9");
+		expect(readSessionRows(home).find((a) => a.agent_id === coding.agentId)?.workspace_id).toBe("ws-team-9");
 
 		// 6. Managed-room safety: worker sending session.upsert.rooms with ws-*/proj-* has managed rooms stripped
 		bridge.onConnect(coding.agentId, rotId, "h-managed", {}, () => {}, () => {});
@@ -1698,40 +1687,37 @@ describe("RFC-008: Review regressions (offline/online projectKey, deferred busy 
 					`${JSON.stringify({ type: "session", version: 3, id: gitSid, timestamp: new Date().toISOString(), cwd: realGitDir })}\n`,
 				);
 
-				// Offline-first agents.json seeded with `local:local:<hash>` projectKeys before link comes online
-				const baseRec = { archived: false, pinned: false, generation: 1, leafId: null, createdAt: 1, updatedAt: 1, runState: "hibernated" };
-				writeFileSync(
-					home.agents,
-					JSON.stringify({
-						version: 1,
-						agents: [
-							{
-								...baseRec,
-								agentId: "alegacy000000001",
-								sessionId: localSid,
-								rootSessionId: localSid,
-								cwd: realLocalDir,
-								realCwd: realLocalDir,
-								sessionFile: localFile,
-								projectKey: localProjectKey("local", realLocalDir),
-								projectName: "offline-only",
-								projectRoot: realLocalDir,
-							},
-							{
-								...baseRec,
-								agentId: "alegacy000000002",
-								sessionId: gitSid,
-								rootSessionId: gitSid,
-								cwd: realGitDir,
-								realCwd: realGitDir,
-								sessionFile: gitFile,
-								projectKey: localProjectKey("local", realGitDir),
-								projectName: "git-proj",
-								projectRoot: realGitDir,
-							},
-						],
-					}),
-				);
+				// Offline-first node.sqlite `sessions` seeded with `local:local:<hash>` projectKeys before link comes online
+				seedSessionRows(home, [
+					{
+						agentId: "alegacy000000001",
+						sessionId: localSid,
+						rootSessionId: localSid,
+						kind: "agent",
+						cwd: realLocalDir,
+						realCwd: realLocalDir,
+						sessionFile: localFile,
+						projectKey: localProjectKey("local", realLocalDir),
+						projectName: "offline-only",
+						projectRoot: realLocalDir,
+						createdAt: 1,
+						updatedAt: 1,
+					},
+					{
+						agentId: "alegacy000000002",
+						sessionId: gitSid,
+						rootSessionId: gitSid,
+						kind: "agent",
+						cwd: realGitDir,
+						realCwd: realGitDir,
+						sessionFile: gitFile,
+						projectKey: localProjectKey("local", realGitDir),
+						projectName: "git-proj",
+						projectRoot: realGitDir,
+						createdAt: 1,
+						updatedAt: 1,
+					},
+				]);
 			},
 			nodeId: () => currentNodeId,
 			agentOptions: {
@@ -1765,10 +1751,7 @@ describe("RFC-008: Review regressions (offline/online projectKey, deferred busy 
 		const resumed = await client.request<{ agent: AgentInfo }>("agent.resume", { sessionId: localSid });
 		expect(resumed.agent.agentId).toBe("alegacy000000001");
 		expect(resumed.agent.projectKey).toBe(expectedRealLocalKey);
-		const persisted = JSON.parse(readFileSync(home.agents, "utf8")) as {
-			agents: Array<{ agentId: string; projectKey: string }>;
-		};
-		expect(persisted.agents.find((a) => a.agentId === "alegacy000000001")?.projectKey).toBe(expectedRealLocalKey);
+		expect(readSessionRows(home).find((a) => a.agent_id === "alegacy000000001")?.project_key).toBe(expectedRealLocalKey);
 	});
 
 	it("defers conversation.updateTools recycle while worker is busy, cancels if toggled back, and broadcasts agent.status on busy_queued", async () => {

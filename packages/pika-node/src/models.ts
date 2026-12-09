@@ -22,6 +22,7 @@ import type {
 	NodeEvent,
 } from "@pika/protocol/protocol";
 import { NodeError } from "./errors.ts";
+import { readSyncState, writeSyncState } from "./node-db.ts";
 import { ensureDirs, writeAtomic, type Paths } from "./paths.ts";
 
 const MAGPIE_REFRESH_COOLDOWN_MS = 10_000;
@@ -353,8 +354,9 @@ export class ModelsManager {
 
 	readStoredMagpieSyncState(): StoredMagpieSyncState | undefined {
 		try {
-			if (!existsSync(this.#options.paths.magpieSyncState)) return undefined;
-			const parsed = JSON.parse(readFileSync(this.#options.paths.magpieSyncState, "utf8")) as unknown;
+			const raw = readSyncState(this.#options.paths.db, "magpie");
+			if (!raw) return undefined;
+			const parsed = JSON.parse(raw) as unknown;
 			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
 			const rec = parsed as Record<string, unknown>;
 			if (typeof rec.revision !== "number") return undefined;
@@ -373,7 +375,7 @@ export class ModelsManager {
 	#writeMagpieSyncState(state: StoredMagpieSyncState): void {
 		try {
 			ensureDirs(this.#options.paths);
-			writeAtomic(this.#options.paths.magpieSyncState, `${JSON.stringify(state, null, 2)}\n`, 0o600);
+			writeSyncState(this.#options.paths.db, "magpie", JSON.stringify(state));
 		} catch {
 			// Best effort.
 		}

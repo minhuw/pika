@@ -5,7 +5,7 @@
  * - 1 isolated `agent-host` child process per hydrated root session (`MAX_HOST_WORKERS = 32`,
  *   `execArgv: ["--max-old-space-size=1536"]`, `os.freemem() >= max(2 GiB, 0.10 * os.totalmem())`
  *   evicting oldest warm-idle unpinned worker or FIFO-queueing `busy_queued`)
- * - Persistent catalog `$PIKA_NODE_HOME/agents.json` (`MAX_CATALOG_AGENTS = 512`)
+ * - Persistent catalog `$PIKA_NODE_HOME/node.sqlite` (`sessions` + `session_index`, `MAX_CATALOG_AGENTS = 512`)
  * - Shared daemon-owned `FffHost` IPC sidecar serving workers
  * - Lossless paged/ranged `agent.attach`, `agent.entries`, `agent.entry_read` (`<= 512 KiB` chunks for
  *   `> 256 KiB` oversized entry stubs up to `32 MiB`)
@@ -18,6 +18,7 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { freemem, totalmem } from "node:os";
 import { dirname, join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import type {
 	BotReportNeedInput,
@@ -76,15 +77,15 @@ import {
 	type WorkerInitMessage,
 	type WorkerToParentMessage,
 } from "./agent-host.ts";
-import { normalizeChatroomName, reconstructTelemetryFromBranchEntries } from "./agent-telemetry.ts";
 import { inside, place, resolveDirectoryProjectIdentity, type Placement } from "./checkouts.ts";
 import { NodeError } from "./errors.ts";
 import { FffHost } from "./fff-host.ts";
 import type { CachedModelMetadata } from "./models.ts";
+import { openNodeDb, runInTransaction } from "./node-db.ts";
 import { ensureDirs, type Paths } from "./paths.ts";
+import { normalizeChatroomName } from "./relay.ts";
 import {
 	buildBranchOrder,
-	detectBranchModelAndContext,
 	normalizeAgentSessionName,
 	readPersistedSwarmModeFromBranch,
 	readSessionEntriesFromFile,
@@ -97,7 +98,6 @@ import {
 	type ParsedSessionEntry,
 } from "./session-jsonl.ts";
 import { assertAllowedNodePath, DEFAULT_HOST_WORKER_MAX_OLD_SPACE_MB, type Config } from "./store.ts";
-import { extractUnknownFields, readVersionedJson, writeVersionedJson } from "./versioned-json.ts";
 
 export { readSessionEntriesFromFile, readSessionNameFromFile } from "./session-jsonl.ts";
 
@@ -123,13 +123,14 @@ export interface RelayWorkerBridge {
 	): void;
 	onSend(handleId: string, frame: Record<string, unknown>): void;
 	onDisconnect(handleId: string): void;
-	onHttp?(options: Record<string, unknown>): Promise<DaemonAgentHttpResponse>;
+	onHttp?(options: Record<string, unknown>, sessionId?: string): Promise<DaemonAgentHttpResponse>;
 	onCatalogChanged?(): void;
 	onAgentUpsert?(record: CatalogAgentRecord): void;
 	onAgentRemoved?(agentId: string): void;
 	onSessionArchived?(sessionId: string, archived: boolean, pinned: boolean): void;
 	onSessionDeleted?(sessionId: string): void;
 	onBoardUpdate?(sessionId: string, cards: readonly OrchestrationBoardCard[], immediate?: boolean): void;
+	getChatrooms?(sessionId: string): AgentChatroomSummary[] | undefined;
 }
 
 export interface BotWorkerBridge {
@@ -276,10 +277,53 @@ interface QueuedHydration {
 	reject: (err: NodeError) => void;
 }
 
+interface PersistedTelemetrySummary {
+	telemetry?: AgentTelemetrySnapshot;
+	contextUsage?: AgentContextUsage;
+}
+
+function stripTransientChatrooms(telemetry: AgentTelemetrySnapshot | undefined): AgentTelemetrySnapshot | undefined {
+	if (!telemetry) return undefined;
+	const { chatrooms: _dropped, ...rest } = telemetry;
+	return Object.keys(rest).length > 0 ? rest : undefined;
+}
+
+function serializeTelemetrySummary(session: ManagedSession): string | null {
+	const telemetry = stripTransientChatrooms(session.telemetry);
+	const contextUsage = session.contextUsage;
+	if (!telemetry && !contextUsage) return null;
+	const summary: PersistedTelemetrySummary = {
+		...(telemetry ? { telemetry } : {}),
+		...(contextUsage ? { contextUsage } : {}),
+	};
+	return JSON.stringify(summary);
+}
+
+function parseTelemetrySummary(raw: string | null | undefined): PersistedTelemetrySummary {
+	if (!raw) return {};
+	try {
+		const parsed = JSON.parse(raw) as unknown;
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+		const rec = parsed as Record<string, unknown>;
+		const telemetry =
+			rec.telemetry && typeof rec.telemetry === "object" && !Array.isArray(rec.telemetry)
+				? stripTransientChatrooms(rec.telemetry as AgentTelemetrySnapshot)
+				: undefined;
+		const contextUsage =
+			rec.contextUsage && typeof rec.contextUsage === "object" && !Array.isArray(rec.contextUsage)
+				? (rec.contextUsage as AgentContextUsage)
+				: undefined;
+		return {
+			...(telemetry ? { telemetry } : {}),
+			...(contextUsage ? { contextUsage } : {}),
+		};
+	} catch {
+		return {};
+	}
+}
+
 interface ManagedSession {
 	record: CatalogAgentRecord;
-	/** Unknown optional fields loaded from disk on a `version: 1` catalog record; preserved round-trip on save. */
-	extraFields?: Record<string, unknown>;
 	placed: Placement | undefined;
 	pendingRequests: Map<string, PendingAgentUIRequest>;
 	attachments: Set<AgentPeer>;
@@ -300,14 +344,6 @@ interface ManagedSession {
 	cancelled?: boolean;
 	servicePids: Set<number>;
 }
-
-const KNOWN_CATALOG_RECORD_KEYS = new Set([
-	"agentId", "sessionId", "rootSessionId", "sessionIds", "kind", "cwd", "realCwd", "name",
-	"archived", "pinned", "generation", "leafId", "provider", "model", "thinking", "serviceTier",
-	"contextWindow", "sessionFile", "projectKey", "projectName", "projectRoot", "workspaceId",
-	"conversationTools", "botId", "botPermissionMode", "botTriggerKind", "botTools", "createdAt", "updatedAt", "runState",
-]);
-const KNOWN_SESSION_INDEX_ENTRY_KEYS = new Set(["agentId", "kind", "sessionFile"]);
 
 function normalizeAgentKind(kind: unknown): AgentKind {
 	return kind === "conversation" ? "conversation" : kind === "bot" ? "bot" : "agent";
@@ -417,18 +453,12 @@ function isWorkerActive(worker: LiveWorker | undefined, allowEvicting = false): 
 	);
 }
 
-function toModelCost(cost: CachedModelMetadata["cost"]):
-	| { input: number; output: number; cacheRead: number; cacheWrite: number }
-	| undefined {
-	return cost
-		? { input: cost.input, output: cost.output, cacheRead: cost.cacheRead ?? 0, cacheWrite: cost.cacheWrite ?? 0 }
-		: undefined;
-}
-
 export class AgentManager {
 	#options: AgentManagerOptions;
 	#fffHost: FffHost;
 	#ownsFffHost: boolean;
+	#db: DatabaseSync | undefined;
+	#dbWriteProtectedReason: string | undefined;
 	#sessions = new Map<string, ManagedSession>();
 	#bySessionId = new Map<string, ManagedSession>();
 	#sessionIndex = new Map<string, SessionIndexEntry>();
@@ -439,15 +469,7 @@ export class AgentManager {
 	#totalCoalescedWsFrames = 0;
 	#drainWaiters: (() => void)[] = [];
 	#disposed = false;
-	#agentsWriteProtectedReason: string | undefined;
-	#conversationsWriteProtectedReason: string | undefined;
-	#sessionIndexWriteProtectedReason: string | undefined;
-	#agentsFileExtras: Record<string, unknown> | undefined;
-	#conversationsFileExtras: Record<string, unknown> | undefined;
-	#sessionIndexFileExtras: Record<string, unknown> | undefined;
-	#sessionIndexEntryExtras = new Map<string, Record<string, unknown>>();
 	#projectRefreshEpoch = new Map<string, number>();
-	#hydratingModelWindow = new Set<string>();
 	#runCompletionWaiters = new Map<
 		string,
 		Set<{
@@ -489,14 +511,9 @@ export class AgentManager {
 		return this.#options.maxCatalogAgents ?? LIMITS.maxCatalogAgents;
 	}
 
-	#makeSession(
-		record: CatalogAgentRecord,
-		placed: Placement | undefined,
-		extraFields?: Record<string, unknown>,
-	): ManagedSession {
+	#makeSession(record: CatalogAgentRecord, placed: Placement | undefined): ManagedSession {
 		return {
 			record,
-			...(extraFields ? { extraFields } : {}),
 			placed,
 			pendingRequests: new Map(),
 			attachments: new Set(),
@@ -566,137 +583,169 @@ export class AgentManager {
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
-	// Catalog persistence ($PIKA_NODE_HOME/agents.json, conversations.json, session-index.json)
+	// Catalog persistence (`$PIKA_NODE_HOME/node.sqlite`: `sessions` & `session_index` tables)
 
-	#loadVersionedJson(
-		filePath: string,
-		label: string,
-		setProtected: (reason: string) => void,
-	): Record<string, unknown> | undefined {
-		const res = readVersionedJson(filePath);
-		if (res.status === "missing") return undefined;
-		if (res.status === "unsupported_version") {
-			setProtected(res.reason);
-			this.#options.log(`refusing to load or overwrite ${filePath}: ${res.reason}; restore a v1 backup or upgrade pika-node`);
+	#openDb(create: boolean): DatabaseSync | undefined {
+		if (this.#dbWriteProtectedReason) return undefined;
+		if (this.#db) return this.#db;
+		if (!create && !existsSync(this.#options.paths.db)) return undefined;
+		try {
+			this.#db = openNodeDb(this.#options.paths.db);
+			return this.#db;
+		} catch (error) {
+			const msg = error instanceof Error ? error.message : String(error);
+			if (msg.includes("unsupported node.sqlite schema version")) {
+				this.#dbWriteProtectedReason = msg;
+				this.#options.log(`refusing to load or overwrite ${this.#options.paths.db}: ${msg}; restore a v1 backup or upgrade pika-node`);
+			} else {
+				this.#options.log(`failed to open ${this.#options.paths.db}: ${msg}`);
+			}
 			return undefined;
 		}
-		if (res.status === "invalid") {
-			this.#options.log(`failed to load ${label} ${filePath}: ${res.reason}`);
-			return undefined;
-		}
-		return res.data;
 	}
 
-	#loadSessionIndex(): void {
-		const raw = this.#loadVersionedJson(this.#options.paths.sessionIndex, "session index", (reason) => {
-			this.#sessionIndexWriteProtectedReason = reason;
-		}) as { entries?: Record<string, SessionIndexEntry> } | undefined;
-		if (!raw?.entries || typeof raw.entries !== "object" || Array.isArray(raw.entries)) return;
-		const fileExtras = extractUnknownFields(raw, new Set(["version", "entries"]));
-		if (Object.keys(fileExtras).length > 0) this.#sessionIndexFileExtras = fileExtras;
-		for (const [sid, entry] of Object.entries(raw.entries)) {
-			if (
-				!sid ||
-				!entry ||
-				typeof entry.agentId !== "string" ||
-				!entry.agentId ||
-				(entry.kind !== "agent" && entry.kind !== "conversation" && entry.kind !== "bot")
-			) {
-				continue;
-			}
-			const entryExtras = extractUnknownFields(entry, KNOWN_SESSION_INDEX_ENTRY_KEYS);
-			if (Object.keys(entryExtras).length > 0) this.#sessionIndexEntryExtras.set(sid, entryExtras);
-			this.#sessionIndex.set(sid, {
-				agentId: entry.agentId,
-				kind: entry.kind,
-				...(typeof entry.sessionFile === "string" && entry.sessionFile ? { sessionFile: entry.sessionFile } : {}),
+	#loadCatalog(): void {
+		const db = this.#openDb(false);
+		if (!db) return;
+
+		interface IndexRow {
+			session_id: string;
+			agent_id: string;
+			kind: string;
+			session_file: string | null;
+		}
+		for (const row of db.prepare("SELECT session_id, agent_id, kind, session_file FROM session_index").all() as unknown as IndexRow[]) {
+			if (!row.session_id || !row.agent_id || (row.kind !== "agent" && row.kind !== "conversation" && row.kind !== "bot")) continue;
+			this.#sessionIndex.set(row.session_id, {
+				agentId: row.agent_id,
+				kind: row.kind,
+				...(row.session_file ? { sessionFile: row.session_file } : {}),
 			});
 		}
-	}
 
-	#loadCatalogFile(kind: AgentKind, filePath: string, listKey: "agents" | "conversations"): void {
-		const raw = this.#loadVersionedJson(filePath, `${listKey} catalog`, (reason) => {
-			if (kind === "agent") this.#agentsWriteProtectedReason = reason;
-			else this.#conversationsWriteProtectedReason = reason;
-		});
-		const records = raw?.[listKey];
-		if (!raw || !Array.isArray(records)) return;
-		const fileExtras = extractUnknownFields(raw, new Set(["version", listKey]));
-		const nonEmptyFileExtras = Object.keys(fileExtras).length > 0 ? fileExtras : undefined;
-		if (kind === "agent") this.#agentsFileExtras = nonEmptyFileExtras;
-		else this.#conversationsFileExtras = nonEmptyFileExtras;
+		interface SessionRow {
+			agent_id: string;
+			session_id: string;
+			root_session_id: string;
+			session_ids_json: string;
+			kind: string;
+			cwd: string;
+			real_cwd: string;
+			name: string | null;
+			archived: number;
+			pinned: number;
+			generation: number;
+			leaf_id: string | null;
+			provider: string | null;
+			model: string | null;
+			thinking: string | null;
+			service_tier: string | null;
+			context_window: number | null;
+			session_file: string | null;
+			workspace_id: string | null;
+			project_key: string | null;
+			project_name: string | null;
+			project_root: string | null;
+			conversation_tools_json: string | null;
+			bot_id: string | null;
+			bot_permission_mode: string | null;
+			bot_trigger_kind: string | null;
+			bot_tools_json: string | null;
+			run_state: string;
+			telemetry_summary_json: string | null;
+			created_at: number;
+			updated_at: number;
+		}
 
-		for (const rec of records as CatalogAgentRecord[]) {
+		const rows = db
+			.prepare("SELECT * FROM sessions ORDER BY updated_at DESC, created_at DESC LIMIT ?")
+			.all(this.maxCatalogAgents) as unknown as SessionRow[];
+		for (const row of rows) {
 			if (this.#sessions.size >= this.maxCatalogAgents) break;
-			if (!rec || typeof rec.agentId !== "string" || typeof rec.sessionId !== "string" || typeof rec.cwd !== "string") continue;
-			if (kind === "agent" && rec.kind === "conversation") continue;
-			const resolvedKind: AgentKind = kind === "agent" && rec.kind === "bot" ? "bot" : kind;
-			const rawExtras = extractUnknownFields(rec, KNOWN_CATALOG_RECORD_KEYS);
-			const extraFields = Object.keys(rawExtras).length > 0 ? rawExtras : undefined;
-			const rootSessionId = rec.rootSessionId || rec.sessionId;
-			const realCwd = rec.realCwd || rec.cwd;
-			const sessionIds = normalizeSessionIds(rootSessionId, rec.sessionId, rec.sessionIds);
-			const resolvedName = normalizeAgentSessionName(rec.name);
+			if (!row.agent_id || !row.session_id || !row.cwd) continue;
+			const resolvedKind: AgentKind = normalizeAgentKind(row.kind);
+			const rootSessionId = row.root_session_id || row.session_id;
+			let parsedSids: string[] | undefined;
+			try {
+				const rawSids = JSON.parse(row.session_ids_json) as unknown;
+				if (Array.isArray(rawSids)) parsedSids = rawSids.filter((x): x is string => typeof x === "string");
+			} catch {
+				/* fallback */
+			}
+			const sessionIds = normalizeSessionIds(rootSessionId, row.session_id, parsedSids);
+			const resolvedName = normalizeAgentSessionName(row.name ?? undefined);
+			let parsedConvTools: Partial<ConversationTools> | undefined;
+			if (resolvedKind === "conversation" && row.conversation_tools_json) {
+				try {
+					const obj = JSON.parse(row.conversation_tools_json) as unknown;
+					if (obj && typeof obj === "object" && !Array.isArray(obj)) parsedConvTools = obj as Partial<ConversationTools>;
+				} catch {
+					/* fallback */
+				}
+			}
+			let parsedBotTools: BotToolsConfig | undefined;
+			if (resolvedKind === "bot" && row.bot_tools_json) {
+				try {
+					const obj = JSON.parse(row.bot_tools_json) as unknown;
+					if (obj && typeof obj === "object" && !Array.isArray(obj)) parsedBotTools = obj as BotToolsConfig;
+				} catch {
+					/* fallback */
+				}
+			}
 
 			const normalized: CatalogAgentRecord = {
-				agentId: rec.agentId,
-				sessionId: rec.sessionId,
+				agentId: row.agent_id,
+				sessionId: row.session_id,
 				rootSessionId,
 				sessionIds,
 				kind: resolvedKind,
-				cwd: rec.cwd,
-				realCwd,
+				cwd: row.cwd,
+				realCwd: row.real_cwd || row.cwd,
 				...(resolvedName ? { name: resolvedName } : {}),
-				archived: Boolean(rec.archived),
-				pinned: Boolean(rec.pinned),
-				generation: typeof rec.generation === "number" ? rec.generation : 1,
-				leafId: typeof rec.leafId === "string" ? rec.leafId : null,
-				...(rec.provider ? { provider: rec.provider } : {}),
-				...(rec.model ? { model: rec.model } : {}),
-				...(rec.thinking ? { thinking: rec.thinking } : {}),
-				...(isServiceTier(rec.serviceTier) ? { serviceTier: rec.serviceTier } : {}),
-				...(typeof rec.contextWindow === "number" && Number.isFinite(rec.contextWindow) && rec.contextWindow > 0
-					? { contextWindow: Math.round(rec.contextWindow) }
+				archived: row.archived === 1,
+				pinned: row.pinned === 1,
+				generation: typeof row.generation === "number" ? row.generation : 1,
+				leafId: row.leaf_id ?? null,
+				...(row.provider ? { provider: row.provider } : {}),
+				...(row.model ? { model: row.model } : {}),
+				...(row.thinking ? { thinking: row.thinking } : {}),
+				...(isServiceTier(row.service_tier) ? { serviceTier: row.service_tier } : {}),
+				...(typeof row.context_window === "number" && Number.isFinite(row.context_window) && row.context_window > 0
+					? { contextWindow: Math.round(row.context_window) }
 					: {}),
-				...(rec.sessionFile ? { sessionFile: rec.sessionFile } : {}),
+				...(row.session_file ? { sessionFile: row.session_file } : {}),
 				...(resolvedKind === "agent"
 					? {
-							...(typeof rec.projectKey === "string" && rec.projectKey ? { projectKey: rec.projectKey } : {}),
-							...(typeof rec.projectName === "string" && rec.projectName ? { projectName: rec.projectName } : {}),
-							...(typeof rec.projectRoot === "string" && rec.projectRoot ? { projectRoot: rec.projectRoot } : {}),
-							...(typeof rec.workspaceId === "string" && rec.workspaceId ? { workspaceId: rec.workspaceId } : {}),
+							...(row.project_key ? { projectKey: row.project_key } : {}),
+							...(row.project_name ? { projectName: row.project_name } : {}),
+							...(row.project_root ? { projectRoot: row.project_root } : {}),
+							...(row.workspace_id ? { workspaceId: row.workspace_id } : {}),
 						}
 					: resolvedKind === "bot"
 						? {
-								...(typeof rec.botId === "string" && rec.botId ? { botId: rec.botId } : {}),
-								...(isBotPermissionMode(rec.botPermissionMode) ? { botPermissionMode: rec.botPermissionMode } : {}),
-								...(isBotTriggerKind(rec.botTriggerKind) ? { botTriggerKind: rec.botTriggerKind } : {}),
-								...(rec.botTools && typeof rec.botTools === "object" ? { botTools: rec.botTools } : {}),
+								...(row.bot_id ? { botId: row.bot_id } : {}),
+								...(isBotPermissionMode(row.bot_permission_mode) ? { botPermissionMode: row.bot_permission_mode } : {}),
+								...(isBotTriggerKind(row.bot_trigger_kind) ? { botTriggerKind: row.bot_trigger_kind } : {}),
+								...(parsedBotTools ? { botTools: parsedBotTools } : {}),
 							}
-						: { conversationTools: normalizeConversationTools(rec.conversationTools) }),
-				createdAt: typeof rec.createdAt === "number" ? rec.createdAt : Date.now(),
-				updatedAt: typeof rec.updatedAt === "number" ? rec.updatedAt : Date.now(),
+						: { conversationTools: normalizeConversationTools(parsedConvTools) }),
+				createdAt: typeof row.created_at === "number" ? row.created_at : Date.now(),
+				updatedAt: typeof row.updated_at === "number" ? row.updated_at : Date.now(),
 				// No workers survive a daemon restart; previously active runs become hibernated/interrupted.
-				runState: rec.runState === "interrupted" ? "interrupted" : "hibernated",
+				runState: row.run_state === "interrupted" ? "interrupted" : "hibernated",
 			};
 
-			const session = this.#makeSession(
-				normalized,
-				resolvedKind === "agent" ? this.#options.place(normalized.realCwd) : undefined,
-				extraFields,
-			);
+			const session = this.#makeSession(normalized, resolvedKind === "agent" ? this.#options.place(normalized.realCwd) : undefined);
+			const summary = parseTelemetrySummary(row.telemetry_summary_json);
+			if (summary.telemetry) session.telemetry = summary.telemetry;
+			if (summary.contextUsage) session.contextUsage = summary.contextUsage;
+
 			this.#sessions.set(normalized.agentId, session);
 			for (const sid of sessionIds) {
 				this.#bySessionId.set(sid, session);
 				this.#setIndexEntry(sid, normalized.agentId, resolvedKind, sid === normalized.sessionId ? normalized.sessionFile : undefined);
 			}
 		}
-	}
-
-	#loadCatalog(): void {
-		this.#loadSessionIndex();
-		this.#loadCatalogFile("agent", this.#options.paths.agents, "agents");
-		this.#loadCatalogFile("conversation", this.#options.paths.conversations, "conversations");
 
 		// Re-link any sessionIndex entries pointing to loaded sessions
 		for (const [sid, entry] of this.#sessionIndex.entries()) {
@@ -708,83 +757,73 @@ export class AgentManager {
 	}
 
 	#saveCatalog(): void {
-		const agents: Record<string, unknown>[] = [];
-		const conversations: Record<string, unknown>[] = [];
-		for (const session of this.#sessions.values()) {
-			const r = session.record;
-			const sessionIds = normalizeSessionIds(r.rootSessionId, r.sessionId, r.sessionIds);
-			r.sessionIds = sessionIds;
-			if (r.kind === "conversation") {
-				const {
-					workspaceId: _w,
-					projectKey: _pk,
-					projectName: _pn,
-					projectRoot: _pr,
-					botId: _bid,
-					botPermissionMode: _bpm,
-					botTriggerKind: _btk,
-					botTools: _bt,
-					...conv
-				} = r;
-				conversations.push({
-					...(session.extraFields ?? {}),
-					...conv,
-					kind: "conversation",
-					sessionIds,
-					conversationTools: normalizeConversationTools(r.conversationTools),
-				});
-			} else if (r.kind === "bot") {
-				const { conversationTools: _ct, ...botRec } = r;
-				agents.push({ ...(session.extraFields ?? {}), ...botRec, kind: "bot", sessionIds });
-			} else {
-				const {
-					conversationTools: _ct,
-					botId: _bid,
-					botPermissionMode: _bpm,
-					botTriggerKind: _btk,
-					botTools: _bt,
-					...agent
-				} = r;
-				agents.push({ ...(session.extraFields ?? {}), ...agent, kind: "agent", sessionIds });
-			}
+		if (this.#dbWriteProtectedReason) {
+			this.#options.log(`skipped persisting ${this.#options.paths.db}: ${this.#dbWriteProtectedReason}`);
+			return;
 		}
-		writeVersionedJson(
-			this.#options.paths.agents,
-			{ agents },
-			{
-				...(this.#agentsFileExtras ? { extras: this.#agentsFileExtras } : {}),
-				...(this.#agentsWriteProtectedReason ? { writeProtectedReason: this.#agentsWriteProtectedReason } : {}),
-				log: this.#options.log,
-				label: "agents catalog",
-			},
-		);
-		if (conversations.length > 0 || existsSync(this.#options.paths.conversations)) {
-			writeVersionedJson(
-				this.#options.paths.conversations,
-				{ conversations },
-				{
-					...(this.#conversationsFileExtras ? { extras: this.#conversationsFileExtras } : {}),
-					...(this.#conversationsWriteProtectedReason ? { writeProtectedReason: this.#conversationsWriteProtectedReason } : {}),
-					log: this.#options.log,
-					label: "conversations catalog",
-				},
-			);
-		}
-		if (this.#sessionIndex.size > 0 || existsSync(this.#options.paths.sessionIndex)) {
-			const entries: Record<string, Record<string, unknown>> = {};
-			for (const [sid, entry] of this.#sessionIndex.entries()) {
-				entries[sid] = { ...(this.#sessionIndexEntryExtras.get(sid) ?? {}), ...entry };
-			}
-			writeVersionedJson(
-				this.#options.paths.sessionIndex,
-				{ entries },
-				{
-					...(this.#sessionIndexFileExtras ? { extras: this.#sessionIndexFileExtras } : {}),
-					...(this.#sessionIndexWriteProtectedReason ? { writeProtectedReason: this.#sessionIndexWriteProtectedReason } : {}),
-					log: this.#options.log,
-					label: "session index",
-				},
-			);
+		const db = this.#openDb(true);
+		if (!db) return;
+
+		try {
+			runInTransaction(db, () => {
+				db.prepare("DELETE FROM sessions").run();
+				const insSession = db.prepare(`
+					INSERT INTO sessions (
+						agent_id, session_id, root_session_id, session_ids_json, kind, cwd, real_cwd, name,
+						archived, pinned, generation, leaf_id, provider, model, thinking, service_tier,
+						context_window, session_file, workspace_id, project_key, project_name, project_root,
+						conversation_tools_json, bot_id, bot_permission_mode, bot_trigger_kind, bot_tools_json,
+						run_state, telemetry_summary_json, created_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				`);
+				for (const session of this.#sessions.values()) {
+					const r = session.record;
+					const kind = normalizeAgentKind(r.kind);
+					const sessionIds = normalizeSessionIds(r.rootSessionId, r.sessionId, r.sessionIds);
+					r.sessionIds = sessionIds;
+					insSession.run(
+						r.agentId,
+						r.sessionId,
+						r.rootSessionId,
+						JSON.stringify(sessionIds),
+						kind,
+						r.cwd,
+						r.realCwd,
+						r.name ?? null,
+						r.archived ? 1 : 0,
+						r.pinned ? 1 : 0,
+						r.generation,
+						r.leafId ?? null,
+						r.provider ?? null,
+						r.model ?? null,
+						r.thinking ?? null,
+						r.serviceTier ?? null,
+						r.contextWindow ?? null,
+						r.sessionFile ?? null,
+						kind === "agent" ? (r.workspaceId ?? null) : null,
+						kind === "agent" ? (r.projectKey ?? null) : null,
+						kind === "agent" ? (r.projectName ?? null) : null,
+						kind === "agent" ? (r.projectRoot ?? null) : null,
+						kind === "conversation" ? JSON.stringify(normalizeConversationTools(r.conversationTools)) : null,
+						kind === "bot" ? (r.botId ?? null) : null,
+						kind === "bot" ? (r.botPermissionMode ?? null) : null,
+						kind === "bot" ? (r.botTriggerKind ?? null) : null,
+						kind === "bot" && r.botTools ? JSON.stringify(r.botTools) : null,
+						r.runState,
+						serializeTelemetrySummary(session),
+						r.createdAt,
+						r.updatedAt,
+					);
+				}
+
+				db.prepare("DELETE FROM session_index").run();
+				const insIdx = db.prepare("INSERT INTO session_index (session_id, agent_id, kind, session_file) VALUES (?, ?, ?, ?)");
+				for (const [sid, entry] of this.#sessionIndex.entries()) {
+					insIdx.run(sid, entry.agentId, entry.kind, entry.sessionFile ?? null);
+				}
+			});
+		} catch (error) {
+			this.#options.log(`failed to persist sessions catalog to node.sqlite: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
 
@@ -837,14 +876,20 @@ export class AgentManager {
 	// -----------------------------------------------------------------------------------------------------------
 	// Info & Listing
 
+	notifyChatroomsChanged(sessionId: string): void {
+		const session = this.#resolveSessionBySid(sessionId);
+		if (!session) return;
+		this.#broadcastStatus(session);
+	}
+
 	#telemetryForInfo(session: ManagedSession): AgentTelemetrySnapshot | undefined {
-		const base = session.telemetry;
-		const workspaceRooms = session.workspaceRooms;
-		if (!base && (!workspaceRooms || workspaceRooms.length === 0)) return undefined;
-		if (!workspaceRooms || workspaceRooms.length === 0) return base;
-		const existing = base?.chatrooms ?? [];
-		const seen = new Set(existing.map((c) => c.room));
-		const merged: AgentChatroomSummary[] = [...existing];
+		const base = stripTransientChatrooms(session.telemetry);
+		const relayRooms = this.#options.relayBridge?.getChatrooms?.(session.record.sessionId) ?? [];
+		const workspaceRooms = session.workspaceRooms ?? [];
+		if (!base && relayRooms.length === 0 && workspaceRooms.length === 0) return undefined;
+		if (relayRooms.length === 0 && workspaceRooms.length === 0) return base;
+		const seen = new Set(relayRooms.map((c) => c.room));
+		const merged: AgentChatroomSummary[] = [...relayRooms];
 		for (const room of workspaceRooms) {
 			if (merged.length >= 32) break;
 			if (!seen.has(room)) {
@@ -1422,6 +1467,7 @@ export class AgentManager {
 			...(options.initialPrompt ? { initialPrompt: options.initialPrompt } : {}),
 			coalesceMs: this.#options.coalesceMs ?? DEFAULT_COALESCE_MS,
 			...(this.#options.telemetryThrottleMs !== undefined ? { telemetryThrottleMs: this.#options.telemetryThrottleMs } : {}),
+			...(stripTransientChatrooms(session.telemetry) ? { initialTelemetry: stripTransientChatrooms(session.telemetry) } : {}),
 			...(this.#options.skipAgentModules ? { skipAgentModules: true } : {}),
 			...(this.#options.injectFauxProvider ? { injectFauxProvider: true } : {}),
 		};
@@ -2124,7 +2170,7 @@ export class AgentManager {
 					});
 					return;
 				}
-				void bridge.onHttp(msg.options).then(
+				void bridge.onHttp(msg.options, session.record.sessionId).then(
 					(response) => this.#sendToWorker(worker, { type: "relay.http_reply", callId: msg.callId, response }),
 					(error) =>
 						this.#sendToWorker(worker, {
@@ -2335,6 +2381,15 @@ export class AgentManager {
 			deferHydration?: boolean;
 		},
 	): Promise<Results["agent.spawn"]> {
+		// Re-check synchronously immediately before inserting to close any async TOCTOU window (e.g. git identity probe).
+		if (this.#sessions.has(setup.agentId)) {
+			setup.onFailCleanup?.();
+			throw new NodeError("conflict", `agent ${setup.agentId} already exists`);
+		}
+		if (this.#sessions.size >= this.maxCatalogAgents) {
+			setup.onFailCleanup?.();
+			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
+		}
 		const now = Date.now();
 		const deferHydration = params.deferHydration === true;
 		const attached = Boolean(params.autoAttach && peer);
@@ -2449,6 +2504,10 @@ export class AgentManager {
 				allowManagedBotWorkspace: true,
 			});
 		}
+		const resolvedAgentId = base.agentId ?? newId();
+		if (base.agentId && this.#sessions.has(base.agentId)) {
+			throw new NodeError("conflict", `agent ${base.agentId} already exists`);
+		}
 		if (this.#sessions.size >= this.maxCatalogAgents) {
 			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 		}
@@ -2473,7 +2532,7 @@ export class AgentManager {
 			peer,
 			{
 				kind: "agent",
-				agentId: newId(),
+				agentId: resolvedAgentId,
 				sessionId: `sess_${randomBytes(12).toString("hex")}`,
 				cwd,
 				realCwd,
@@ -2492,6 +2551,7 @@ export class AgentManager {
 	async spawnBotSession(
 		peer: AgentPeer | undefined,
 		params: {
+			agentId?: string;
 			botId: string;
 			botPermissionMode: BotPermissionMode;
 			botTriggerKind?: BotTriggerKind;
@@ -2511,6 +2571,10 @@ export class AgentManager {
 			deferHydration?: boolean;
 		},
 	): Promise<Results["agent.spawn"]> {
+		const resolvedAgentId = params.agentId ?? newId();
+		if (params.agentId && this.#sessions.has(params.agentId)) {
+			throw new NodeError("conflict", `agent ${params.agentId} already exists`);
+		}
 		if (this.#sessions.size >= this.maxCatalogAgents) {
 			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 		}
@@ -2538,7 +2602,7 @@ export class AgentManager {
 			peer,
 			{
 				kind: "bot",
-				agentId: newId(),
+				agentId: resolvedAgentId,
 				sessionId: `sess_${randomBytes(12).toString("hex")}`,
 				cwd: params.cwd,
 				realCwd,
@@ -2560,6 +2624,7 @@ export class AgentManager {
 	async spawnConversation(
 		peer: AgentPeer | undefined,
 		params: {
+			agentId?: string;
 			name?: string;
 			provider?: string;
 			model?: string;
@@ -2572,6 +2637,10 @@ export class AgentManager {
 			deferHydration?: boolean;
 		},
 	): Promise<Results["agent.spawn"]> {
+		const resolvedAgentId = params.agentId ?? newId();
+		if (params.agentId && this.#sessions.has(params.agentId)) {
+			throw new NodeError("conflict", `agent ${params.agentId} already exists`);
+		}
 		if (this.#sessions.size >= this.maxCatalogAgents) {
 			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 		}
@@ -2586,7 +2655,7 @@ export class AgentManager {
 			peer,
 			{
 				kind: "conversation",
-				agentId: newId(),
+				agentId: resolvedAgentId,
 				sessionId,
 				cwd: convDir,
 				realCwd,
@@ -2770,104 +2839,6 @@ export class AgentManager {
 		return session;
 	}
 
-	#mergeReconstructedTelemetry(
-		session: ManagedSession,
-		reconstructed: ReturnType<typeof reconstructTelemetryFromBranchEntries>,
-	): boolean {
-		let catalogDirty = false;
-		if (!session.telemetry && reconstructed.telemetry) {
-			session.telemetry = reconstructed.telemetry;
-		} else if (session.telemetry && reconstructed.telemetry?.contextBreakdown && !session.telemetry.contextBreakdown) {
-			session.telemetry = { ...session.telemetry, contextBreakdown: reconstructed.telemetry.contextBreakdown };
-		}
-		if (!session.contextUsage && reconstructed.contextUsage) {
-			session.contextUsage = reconstructed.contextUsage;
-		}
-		if (!session.record.contextWindow && reconstructed.contextWindow && reconstructed.contextWindow > 0) {
-			session.record.contextWindow = reconstructed.contextWindow;
-			catalogDirty = true;
-		}
-		return catalogDirty;
-	}
-
-	/**
-	 * Reconstructs HUD telemetry (`usage`, `contextBreakdown`, `turns`, `toolStats`, `tokensPerSec`, `ttftMs`)
-	 * and `contextUsage` from local JSONL branch entries for hibernated sessions without waking a worker.
-	 * Preserves exact live runtime telemetry if already populated in memory before hibernation.
-	 */
-	#seedHibernatedTelemetryFromBranch(session: ManagedSession, branch: ParsedSessionEntry[]): void {
-		if (session.worker || branch.length === 0) return;
-		if (session.telemetry && session.contextUsage) return;
-
-		const rawBranch = branch.map((item) => item.parsed ?? item.stub);
-		const detected = detectBranchModelAndContext(rawBranch, {
-			...(session.record.provider ? { provider: session.record.provider } : {}),
-			...(session.record.model ? { model: session.record.model } : {}),
-		});
-		const cachedModel = this.#options.lookupModelInfo?.(detected.provider, detected.model);
-		const cachedCost = toModelCost(cachedModel?.cost);
-		const knownWindow = session.record.contextWindow ?? cachedModel?.contextWindow;
-		if (session.telemetry && !knownWindow) {
-			this.#scheduleModelWindowHydration(session, detected.provider, detected.model);
-			return;
-		}
-
-		const reconstructed = reconstructTelemetryFromBranchEntries(rawBranch, {
-			...(detected.provider ? { provider: detected.provider } : {}),
-			...(detected.model ? { model: detected.model } : {}),
-			...(knownWindow ? { contextWindow: knownWindow } : {}),
-			...(cachedCost ? { modelCost: cachedCost } : {}),
-		});
-
-		if (this.#mergeReconstructedTelemetry(session, reconstructed)) {
-			this.#saveCatalog();
-		}
-		if (reconstructed.telemetry && !session.contextUsage) {
-			this.#scheduleModelWindowHydration(
-				session,
-				reconstructed.provider ?? detected.provider,
-				reconstructed.model ?? detected.model,
-			);
-		}
-	}
-
-	#scheduleModelWindowHydration(session: ManagedSession, provider: string | undefined, model: string | undefined): void {
-		if (!this.#options.resolveModelInfo || (!provider && !model)) return;
-		const agentId = session.record.agentId;
-		if (this.#hydratingModelWindow.has(agentId)) return;
-		this.#hydratingModelWindow.add(agentId);
-		void this.#options
-			.resolveModelInfo(provider, model)
-			.then((meta) => {
-				if (this.#disposed || !meta?.contextWindow || meta.contextWindow <= 0) return;
-				const current = this.#sessions.get(agentId);
-				if (!current || current.worker || current.contextUsage) return;
-				current.record.contextWindow = meta.contextWindow;
-				if (!current.record.sessionFile || !existsSync(current.record.sessionFile)) return;
-				const branch = buildBranchOrder(readSessionEntriesFromFile(current.record.sessionFile), current.record.leafId);
-				if (branch.length === 0) return;
-				const hydratedCost = toModelCost(meta.cost);
-				const reconstructed = reconstructTelemetryFromBranchEntries(
-					branch.map((item) => item.parsed ?? item.stub),
-					{
-						...(provider ? { provider } : {}),
-						...(model ? { model } : {}),
-						contextWindow: meta.contextWindow,
-						...(hydratedCost ? { modelCost: hydratedCost } : {}),
-					},
-				);
-				this.#mergeReconstructedTelemetry(current, reconstructed);
-				this.#saveCatalog();
-				this.#broadcastStatus(current);
-			})
-			.catch(() => {
-				/* best effort */
-			})
-			.finally(() => {
-				this.#hydratingModelWindow.delete(agentId);
-			});
-	}
-
 	attach(
 		peer: AgentPeer,
 		params: { agentId: string; afterEntryId?: string; limit?: number },
@@ -2896,7 +2867,6 @@ export class AgentManager {
 				this.#notifyRelayUpsert(session, true);
 			}
 		}
-		this.#seedHibernatedTelemetryFromBranch(session, branch);
 		if (!session.worker && session.record.kind !== "conversation") {
 			if (readPersistedSwarmModeFromBranch(branch)) {
 				session.sessionModes = ["swarm"];
@@ -3004,7 +2974,7 @@ export class AgentManager {
 		}
 	}
 
-	async command(agentId: string, command: AgentCommand): Promise<{ response: AgentCommandResponse }> {
+	async command(agentId: string, command: AgentCommand): Promise<{ response: AgentCommandResponse; agent?: AgentInfo }> {
 		const session = this.#requireAgent(agentId);
 		if (command.type === "orchestration" && session.record.kind === "conversation") {
 			throw new NodeError("unsupported", "orchestration commands are not supported in conversation sessions");
@@ -3031,6 +3001,19 @@ export class AgentManager {
 				const nextWindow = this.#options.lookupModelInfo?.(command.provider, command.modelId)?.contextWindow;
 				if (nextWindow && nextWindow > 0) {
 					session.record.contextWindow = nextWindow;
+					if (session.contextUsage) {
+						session.contextUsage = {
+							tokens: session.contextUsage.tokens,
+							contextWindow: nextWindow,
+							percent: Math.min(100, Math.max(0, Math.round((session.contextUsage.tokens / nextWindow) * 100))),
+						};
+					}
+					if (session.telemetry?.contextBreakdown) {
+						session.telemetry = {
+							...session.telemetry,
+							contextBreakdown: { ...session.telemetry.contextBreakdown, window: nextWindow },
+						};
+					}
 				} else {
 					delete session.record.contextWindow;
 				}
@@ -3055,8 +3038,9 @@ export class AgentManager {
 			}
 			session.record.updatedAt = Date.now();
 			this.#saveCatalog();
-			this.#broadcastStatus(session);
-			return { response: { command: command.type, data } };
+			const info = this.#info(session);
+			this.#options.broadcast({ type: "agent.status", agent: info });
+			return { response: { command: command.type, data }, agent: info };
 		}
 
 		if (command.type === "orchestration" && command.action === "stop" && !isWorkerActive(session.worker, true)) {
@@ -3065,6 +3049,7 @@ export class AgentManager {
 					command: "orchestration",
 					data: { action: "stop", stopped: false, scope: command.target.kind },
 				},
+				agent: this.#info(session),
 			};
 		}
 		// Promote any in-flight or active prewarmed worker permanently on first real command.
@@ -3100,7 +3085,7 @@ export class AgentManager {
 			(reqId) => ({ type: "command", reqId, command }),
 			{ command: command.type, timeoutError: `agent command ${command.type} timed out` },
 		);
-		return { response };
+		return { response, agent: this.#info(session) };
 	}
 
 	respond(agentId: string, requestId: string, response: AgentUIResponse): AgentInfo {
@@ -3265,7 +3250,6 @@ export class AgentManager {
 			const session = this.#resolveSessionBySid(sid);
 			if (!session) {
 				this.#sessionIndex.delete(sid);
-				this.#sessionIndexEntryExtras.delete(sid);
 				continue;
 			}
 			if (session.worker) {
@@ -3292,7 +3276,6 @@ export class AgentManager {
 				if (entry?.sessionFile) lineage.files.add(entry.sessionFile);
 				this.#bySessionId.delete(linkedSid);
 				this.#sessionIndex.delete(linkedSid);
-				this.#sessionIndexEntryExtras.delete(linkedSid);
 				this.#options.relayBridge?.onSessionDeleted?.(linkedSid);
 			}
 			if (session.record.sessionFile) lineage.files.add(session.record.sessionFile);
@@ -3473,6 +3456,14 @@ export class AgentManager {
 			await this.#fffHost.dispose();
 		}
 		this.#saveCatalog();
+		if (this.#db) {
+			try {
+				this.#db.close();
+			} catch {
+				/* ignore */
+			}
+			this.#db = undefined;
+		}
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
