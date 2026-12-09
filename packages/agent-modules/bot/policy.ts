@@ -7,37 +7,25 @@
  * - `propose-only` permission mode (confines `write`/`edit` to isolated worktrees & `.pi/scratch/`, blocks `herder deliver`, `git push`, `git merge`, and `sudo`/`doas`/`su`)
  * - `full-access` permission mode (allows workspace tools while still enforcing secret screening in `bot_update_memory`)
  */
-import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
-import { type Command, forEachChild, parse, type SyntaxNode, type Word, type WordPart } from "unbash";
-import type { BotSessionMetadata } from "../runtime-registry.ts";
+import { readFileSync } from "node:fs";
+import { basename, dirname, join, resolve, sep } from "node:path";
+import { forEachChild, parse, type SyntaxNode } from "unbash";
+import type { BotSessionMetadata } from "../host-context.ts";
+import {
+	canonicalPath,
+	containsPath,
+	findGitRepoInfo,
+	findShellInlineScript,
+	GITDIR_RE,
+	type GitRepoInfo,
+	resolveToolPath,
+	SHELL_BINARIES,
+	tryStat,
+	unwrapCommand,
+} from "../shared/path-policy.ts";
+import { findSecretPattern } from "../shared/secret-screen.ts";
 
-// ---------------------------------------------------------------------------
-// 1. Secret Screening (`bot_update_memory`)
-
-interface SecretPatternRule {
-	readonly label: string;
-	readonly pattern: RegExp;
-}
-
-const SECRET_PATTERN_RULES: readonly SecretPatternRule[] = [
-	{ label: "PEM private key (BEGIN PRIVATE KEY)", pattern: /BEGIN\s+(?:[A-Z0-9 -]+\s+)?PRIVATE KEY/ },
-	{ label: "API secret key (sk-)", pattern: /\bsk-[A-Za-z0-9_-]{3,}/ },
-	{ label: "GitHub token (ghp_)", pattern: /\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+/ },
-	{ label: "Pika node token (pkn_)", pattern: /\bpkn_[A-Za-z0-9_-]+/ },
-	{ label: "Pika owner token (pko_)", pattern: /\bpko_[A-Za-z0-9_-]+/ },
-	{ label: "Bearer authorization token", pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{4,}/ },
-];
-
-/** Returns a human-readable secret pattern label if `text` contains an obvious secret, or undefined when clean. */
-export function findSecretPattern(text: string): string | undefined {
-	for (const rule of SECRET_PATTERN_RULES) {
-		if (rule.pattern.test(text)) return rule.label;
-	}
-	return undefined;
-}
+export { canonicalPath, findGitRepoInfo, findSecretPattern, resolveToolPath, type GitRepoInfo };
 
 // ---------------------------------------------------------------------------
 // 2. System Prompt Builder (pinned at session start for prompt-cache stability)
@@ -87,7 +75,10 @@ export function buildBotSystemPromptSection(metadata: BotSessionMetadata): strin
 
 	const prevHost = metadata.previousHostNodeName?.trim();
 	if (prevHost) {
-		const movedAt = metadata.hostMovedAt?.trim();
+		const movedAt =
+			typeof metadata.hostMovedAt === "number"
+				? new Date(metadata.hostMovedAt).toISOString()
+				: metadata.hostMovedAt?.trim();
 		const movedClause = movedAt ? ` at \`${movedAt}\`` : "";
 		sections.push(
 			[
@@ -134,106 +125,7 @@ export function buildBotSystemPromptSection(metadata: BotSessionMetadata): strin
 }
 
 // ---------------------------------------------------------------------------
-// 3. Path & Git Repository Helpers (pure node:fs + node:path, zero subprocesses)
-
-const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
-const GITDIR_RE = /^gitdir:\s*(.+?)\s*$/m;
-
-export interface GitRepoInfo {
-	readonly toplevel: string;
-	readonly commonDir: string;
-}
-
-/** Resolves `path` to its canonical real path, following symlinks via the deepest existing ancestor. */
-export function canonicalPath(targetPath: string, seen = new Set<string>()): string {
-	const absolute = resolve(targetPath);
-	const trailing: string[] = [];
-	let current = absolute;
-	for (;;) {
-		try {
-			const real = realpathSync.native(current);
-			return trailing.length > 0 ? join(real, ...trailing) : real;
-		} catch {
-			try {
-				if (lstatSync(current).isSymbolicLink() && !seen.has(current)) {
-					seen.add(current);
-					const target = canonicalPath(resolve(dirname(current), readlinkSync(current)), seen);
-					return trailing.length > 0 ? join(target, ...trailing) : target;
-				}
-			} catch {
-				// Missing path segment; continue walking up.
-			}
-		}
-		const parent = dirname(current);
-		if (parent === current) return absolute;
-		trailing.unshift(basename(current));
-		current = parent;
-	}
-}
-
-/** Resolves a `write`/`edit` tool path against `cwd` identically to Pi's file tools, then canonicalizes it. */
-export function resolveToolPath(raw: string, cwd: string): string | undefined {
-	let normalized = raw.replace(UNICODE_SPACES, " ").trim();
-	if (!normalized) return undefined;
-	if (normalized.startsWith("@")) normalized = normalized.slice(1);
-	if (normalized === "~") normalized = homedir();
-	else if (normalized.startsWith("~/")) normalized = join(homedir(), normalized.slice(2));
-	else if (/^file:\/\//.test(normalized)) {
-		try {
-			normalized = fileURLToPath(normalized);
-		} catch {
-			return undefined;
-		}
-	}
-	if (!normalized) return undefined;
-	return canonicalPath(resolve(canonicalPath(cwd), normalized));
-}
-
-function isInsideDir(parent: string, candidate: string): boolean {
-	const rel = relative(parent, candidate);
-	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
-}
-
-function tryStat(path: string) {
-	try {
-		return statSync(path);
-	} catch {
-		return undefined;
-	}
-}
-
-/** Discovers the enclosing git repository's `toplevel` and `commonDir` without spawning git. */
-export function findGitRepoInfo(dir: string): GitRepoInfo | undefined {
-	let current = canonicalPath(dir);
-	for (;;) {
-		const dotGit = join(current, ".git");
-		const stat = tryStat(dotGit);
-		if (stat?.isDirectory()) {
-			return { toplevel: current, commonDir: canonicalPath(dotGit) };
-		}
-		if (stat?.isFile()) {
-			try {
-				const raw = readFileSync(dotGit, "utf8");
-				const match = GITDIR_RE.exec(raw);
-				if (match?.[1]) {
-					const gitDir = canonicalPath(resolve(current, match[1]));
-					const commonDirFile = join(gitDir, "commondir");
-					let commonDir = gitDir;
-					if (tryStat(commonDirFile)?.isFile()) {
-						const relCommon = readFileSync(commonDirFile, "utf8").split(/\r?\n/, 1)[0]?.trim();
-						if (relCommon) commonDir = canonicalPath(resolve(gitDir, relCommon));
-					}
-					return { toplevel: current, commonDir };
-				}
-			} catch {
-				return undefined;
-			}
-		}
-		const parent = dirname(current);
-		if (parent === current) return undefined;
-		current = parent;
-	}
-}
+// 3. Propose-Only Path Confinement (reuses shared symlink-safe path helpers)
 
 function isInScratchPath(canonicalTarget: string): boolean {
 	const segments = canonicalTarget.split(sep);
@@ -297,13 +189,13 @@ export function isAllowedProposeOnlyWritePath(canonicalTarget: string, ctx: Prop
 	if (cwdGit) commonDirs.add(cwdGit.commonDir);
 
 	for (const commonDir of commonDirs) {
-		if (isInsideDir(join(commonDir, "herder", "worktrees"), canonicalTarget)) return true;
-		if (isInsideDir(join(commonDir, "herder", "runs"), canonicalTarget)) return true;
+		if (containsPath(join(commonDir, "herder", "worktrees"), canonicalTarget)) return true;
+		if (containsPath(join(commonDir, "herder", "runs"), canonicalTarget)) return true;
 	}
 
 	if (ctx.extraAllowedWriteRoots) {
 		for (const root of ctx.extraAllowedWriteRoots) {
-			if (isInsideDir(canonicalPath(root), canonicalTarget)) return true;
+			if (containsPath(canonicalPath(root), canonicalTarget)) return true;
 		}
 	}
 
@@ -314,10 +206,9 @@ export function isAllowedProposeOnlyWritePath(canonicalTarget: string, ctx: Prop
 }
 
 // ---------------------------------------------------------------------------
-// 4. Structural Shell Command Guard (`propose-only` via `unbash` AST)
+// 4. Structural Shell Command Guard (`propose-only` via shared `unbash` AST helpers)
 
 const PRIVILEGE_BINARIES = new Set(["sudo", "doas", "su"]);
-const SHELL_BINARIES = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 const BLOCKED_GIT_SUBCOMMANDS = new Set(["push", "merge"]);
 const GIT_FLAGS_WITH_VALUE = new Set([
 	"-C",
@@ -329,79 +220,7 @@ const GIT_FLAGS_WITH_VALUE = new Set([
 	"--config-env",
 	"--exec-path",
 ]);
-const WRAPPER_FLAGS_WITH_VALUE: Readonly<Record<string, ReadonlySet<string>>> = {
-	env: new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P", "-a", "--argv0"]),
-	nice: new Set(["-n", "--adjustment"]),
-	timeout: new Set(["-k", "--kill-after", "-s", "--signal"]),
-};
-const SIMPLE_WRAPPERS = new Set(["env", "command", "nohup", "nice", "timeout", "time", "exec"]);
 const MAX_SHELL_DEPTH = 4;
-
-function wordPartText(part: WordPart): string {
-	switch (part.type) {
-		case "Literal":
-		case "Glob":
-		case "SingleQuoted":
-		case "AnsiCQuoted":
-			return part.value;
-		case "DoubleQuoted":
-		case "LocaleString":
-			return part.parts.map(wordPartText).join("");
-		default:
-			return part.text;
-	}
-}
-
-function wordText(word: Word): string {
-	return word.parts ? word.parts.map(wordPartText).join("") : word.value;
-}
-
-function extractCommandWords(node: Command): string[] {
-	const words: string[] = [];
-	if (node.name?.type === "Word") words.push(wordText(node.name));
-	for (const arg of node.args) {
-		if (arg.type === "Word") words.push(wordText(arg));
-	}
-	return words;
-}
-
-function unwrapCommandWords(rawWords: string[]): string[] {
-	let idx = 0;
-	while (idx < rawWords.length) {
-		const token = rawWords[idx]!;
-		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
-			idx++;
-			continue;
-		}
-		const bin = basename(token);
-		if (!SIMPLE_WRAPPERS.has(bin)) break;
-		idx++;
-		const valFlags = WRAPPER_FLAGS_WITH_VALUE[bin];
-		while (idx < rawWords.length) {
-			const arg = rawWords[idx]!;
-			if (arg === "--") {
-				idx++;
-				break;
-			}
-			if (bin === "env" && /^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) {
-				idx++;
-				continue;
-			}
-			if (arg.startsWith("-") && arg !== "-") {
-				idx++;
-				if (valFlags?.has(arg) && idx < rawWords.length) idx++;
-				continue;
-			}
-			// `timeout <duration> <cmd...>` has one positional duration before the command.
-			if (bin === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/.test(arg)) {
-				idx++;
-				continue;
-			}
-			break;
-		}
-	}
-	return rawWords.slice(idx);
-}
 
 function findGitSubcommand(args: readonly string[]): string | undefined {
 	for (let i = 0; i < args.length; i++) {
@@ -411,18 +230,6 @@ function findGitSubcommand(args: readonly string[]): string | undefined {
 		if (GIT_FLAGS_WITH_VALUE.has(arg)) {
 			i++;
 			continue;
-		}
-	}
-	return undefined;
-}
-
-function findShellInlineScript(args: readonly string[]): string | undefined {
-	for (let i = 0; i < args.length; i++) {
-		const arg = args[i]!;
-		if (arg === "--") return undefined;
-		if (!arg.startsWith("-")) return undefined;
-		if (arg === "-c" || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg)) {
-			return args[i + 1];
 		}
 	}
 	return undefined;
@@ -446,7 +253,7 @@ function inspectShellAst(command: string, depth: number): string | undefined {
 	const visit = (node: SyntaxNode): void => {
 		if (blocked) return;
 		if (node.type === "Command") {
-			const words = unwrapCommandWords(extractCommandWords(node));
+			const { words } = unwrapCommand(node, "/", { unwrapPrivilegeWrappers: false });
 			if (words.length > 0) {
 				const bin = basename(words[0]!);
 				const rest = words.slice(1);

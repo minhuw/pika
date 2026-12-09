@@ -24,7 +24,6 @@ import {
 	type NodeEvent,
 	type NodeMessage,
 	type Notice,
-	type PaneView,
 	type Request,
 	type Requests,
 	type Snapshot,
@@ -37,7 +36,6 @@ import { BotManager, type BotManagerOptions } from "./bot.ts";
 import { BrowserManager, type BrowserManagerOptions } from "./browser.ts";
 import { Checkouts, place, type CheckoutList, type Placement } from "./checkouts.ts";
 import { collectDiagnostics } from "./diagnostics.ts";
-import { DreamScheduler } from "./dream.ts";
 import { asNodeError, NodeError } from "./errors.ts";
 import { FffHost } from "./fff-host.ts";
 import { Files } from "./files.ts";
@@ -170,7 +168,6 @@ export class Daemon {
 	readonly fffHost: FffHost;
 	readonly agents: AgentManager;
 	readonly bots: BotManager;
-	readonly dream: DreamScheduler;
 	readonly models: ModelsManager;
 	readonly browser: BrowserManager;
 	readonly rtc: RtcManager;
@@ -215,15 +212,6 @@ export class Daemon {
 
 		this.fffHost = new FffHost({ log: this.#log });
 
-		this.dream = new DreamScheduler({
-			idleMs: () => (this.config().dreamIdleMinutes ?? 20) * 60_000,
-			runDream: async (cwd, signal) => {
-				if (signal.aborted) return;
-				this.#log(`dream: idle consolidation triggered for ${cwd}`);
-			},
-			log: this.#log,
-		});
-
 		this.models = new ModelsManager({
 			paths: this.paths,
 			log: this.#log,
@@ -241,12 +229,6 @@ export class Daemon {
 			nodeId: () => this.#options.nodeId?.() ?? "local",
 			userHome: this.account.home,
 			onChanged: () => this.onTerminalsChanged(),
-			onSessionWake: (cwd) => {
-				this.dream.onSessionWake(cwd);
-			},
-			onRunSettled: (cwd) => {
-				this.dream.onRunSettled(cwd);
-			},
 			fffHost: this.fffHost,
 			lookupModelInfo: (providerId, modelId) => this.models.lookupCachedModel(providerId, modelId),
 			resolveModelInfo: (providerId, modelId) => this.models.resolveModelInfo(providerId, modelId),
@@ -592,10 +574,25 @@ export class Daemon {
 					ready: (checkout, worktree) => this.#releaseWorktree(checkout, worktree, request.force === true),
 				});
 
-			// Headless agent-host pool (RFC-004 §3.2–3.3)
+			// Headless agent-host pool (RFC-004 §3.2–3.3, Wave 2 polymorphic `agent.spawn`)
 			case "agent.list":
 				return this.agents.list({ includeArchived: request.includeArchived });
 			case "agent.spawn":
+				if (request.profile.kind === "bot") {
+					const { profile, ...rest } = request;
+					return await this.bots.spawnChat(peer, {
+						botId: profile.botId,
+						...(rest.name !== undefined ? { name: rest.name } : {}),
+						...(rest.provider !== undefined ? { provider: rest.provider } : {}),
+						...(rest.model !== undefined ? { model: rest.model } : {}),
+						...(rest.thinking !== undefined ? { thinking: rest.thinking } : {}),
+						...(rest.serviceTier !== undefined ? { serviceTier: rest.serviceTier } : {}),
+						...(rest.clientNonce !== undefined ? { clientNonce: rest.clientNonce } : {}),
+						...(rest.autoAttach !== undefined ? { autoAttach: rest.autoAttach } : {}),
+						...(rest.initialPrompt !== undefined ? { initialPrompt: rest.initialPrompt } : {}),
+						...(rest.deferHydration !== undefined ? { deferHydration: rest.deferHydration } : {}),
+					});
+				}
 				return await this.agents.spawn(peer, request);
 			case "agent.prewarm":
 				return this.agents.prewarm(request.agentId);
@@ -610,8 +607,6 @@ export class Daemon {
 				return {};
 			case "agent.command":
 				return await this.agents.command(request.agentId, request.command);
-			case "agent.set_service_tier":
-				return { agent: await this.agents.setServiceTier(request.agentId, request.serviceTier) };
 			case "agent.respond":
 				return { agent: this.agents.respond(request.agentId, request.requestId, request.response) };
 			case "agent.archive":
@@ -623,12 +618,8 @@ export class Daemon {
 			case "agent.stop":
 				this.agents.stop(request.agentId, request.signal);
 				return {};
-			case "agent.stopTask":
-				return await this.agents.stopTask(request.agentId, request.target);
 			case "agent.models":
 				return await this.models.catalog();
-			case "conversation.spawn":
-				return await this.agents.spawnConversation(peer, request);
 			case "conversation.updateTools":
 				return { agent: await this.agents.updateConversationTools(request.agentId, request.conversationTools) };
 
@@ -637,8 +628,6 @@ export class Daemon {
 				return this.bots.list();
 			case "bot.sync":
 				return await this.bots.sync(request);
-			case "bot.chat.spawn":
-				return await this.bots.spawnChat(peer, request);
 			case "bot.run.trigger":
 				return this.bots.triggerRun(request);
 			case "bot.run.stop":
@@ -868,7 +857,7 @@ export class Daemon {
 				const pty = this.#terminal(notice.terminalId);
 				if (pty.unread) {
 					pty.unread = false;
-					this.#broadcast({ type: "pane.status", terminalId: pty.id, status: null });
+					this.#broadcast({ type: "pane.unread", terminalId: pty.id, unread: false });
 				}
 				return;
 			}
@@ -877,7 +866,7 @@ export class Daemon {
 				if (pty.terminal.exited) throw new NodeError("exited", "the terminal has exited");
 				if (!pty.unread) {
 					pty.unread = true;
-					this.#broadcast({ type: "pane.status", terminalId: pty.id, status: this.#paneStatus(pty) });
+					this.#broadcast({ type: "pane.unread", terminalId: pty.id, unread: true });
 				}
 				return;
 			}
@@ -910,12 +899,8 @@ export class Daemon {
 		return pty;
 	}
 
-	#paneStatus(pty: Pty): PaneView | null {
-		return !pty.terminal.exited && pty.unread ? { state: "idle", bridgeConnected: false, unread: true } : null;
-	}
-
 	#info(pty: Pty): TerminalInfo {
-		const status = this.#paneStatus(pty);
+		const unread = !pty.terminal.exited && pty.unread;
 		return {
 			terminalId: pty.id,
 			title: pty.terminal.title,
@@ -926,7 +911,7 @@ export class Daemon {
 			createdAt: pty.createdAt,
 			argv: pty.argv,
 			...(pty.terminal.exited ? { exited: pty.terminal.exited } : {}),
-			...(status ? { status } : {}),
+			...(unread ? { unread: true } : {}),
 			...(pty.label ? { label: pty.label } : {}),
 			...(pty.placed ? { checkoutId: pty.placed.checkoutId, worktreePath: pty.placed.worktreePath } : {}),
 			...(pty.role ? { role: pty.role } : {}),
@@ -980,7 +965,7 @@ export class Daemon {
 					this.#broadcast({ type: "term.exit", terminalId: id, code, signal }, pty);
 					if (pty.unread) {
 						pty.unread = false;
-						this.#broadcast({ type: "pane.status", terminalId: id, status: null });
+						this.#broadcast({ type: "pane.unread", terminalId: id, unread: false });
 					}
 					this.onTerminalsChanged();
 					this.checkouts.poke();
@@ -1230,7 +1215,6 @@ export class Daemon {
 		this.browser.dispose();
 		this.rtc.dispose();
 		const botsDone = this.bots.dispose();
-		const dreamDone = this.dream.dispose();
 		const modelsDone = this.models.dispose();
 		const ptys = [...this.#terminals.values()];
 		for (const pty of ptys) pty.terminal.kill("SIGHUP");
@@ -1242,7 +1226,7 @@ export class Daemon {
 			this.#terminals.delete(pty.id);
 			pty.terminal.dispose();
 		}
-		await Promise.allSettled([botsDone, agentsDone, dreamDone, modelsDone, this.fffHost.dispose()]);
+		await Promise.allSettled([botsDone, agentsDone, modelsDone, this.fffHost.dispose()]);
 	}
 }
 

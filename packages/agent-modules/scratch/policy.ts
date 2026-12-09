@@ -3,8 +3,23 @@ import * as fs from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
-import { type Command, forEachChild, type HereDoc, parse, type SyntaxNode, type Word, type WordPart } from "unbash";
+import { type Command, forEachChild, parse, type SyntaxNode } from "unbash";
+import {
+	containsPath,
+	expandHomeTokens,
+	hereDocText,
+	isSubpath,
+	normalizeFileToolPath,
+	resolveCanonicalPath,
+	resolveLiteralPath,
+	resolveSymlinks,
+	SHELL_BINARIES,
+	tryStat,
+	unwrapCommand as sharedUnwrapCommand,
+	wordText,
+} from "../shared/path-policy.ts";
+
+export { containsPath, isSubpath, normalizeFileToolPath, resolveCanonicalPath, resolveLiteralPath };
 
 export interface ProjectPolicy {
 	allowedPaths: string[];
@@ -28,68 +43,6 @@ export interface PathAccessEvaluation {
 }
 
 const EMPTY_POLICY: ProjectPolicy = { allowedPaths: [], defaultTtlMs: 0 };
-const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
-
-function expandHomeTokens(input: string): string {
-	const home = os.homedir();
-	let expanded = input.trim();
-	if ((expanded.startsWith('"') && expanded.endsWith('"')) || (expanded.startsWith("'") && expanded.endsWith("'"))) {
-		expanded = expanded.slice(1, -1);
-	}
-	if (expanded === "~") expanded = home;
-	else if (expanded.startsWith("~/") || expanded.startsWith("~\\")) expanded = path.join(home, expanded.slice(2));
-	return expanded.replace(/\$\{HOME\}|\$HOME(?=$|[\\/])/g, home);
-}
-
-/** Resolves symlinks in absolute `absPath` via the deepest existing ancestor on disk; link targets are read literally. */
-function resolveSymlinks(absPath: string, seen: Set<string>): string {
-	const trailing: string[] = [];
-	let current = absPath;
-
-	while (true) {
-		try {
-			const real = fs.realpathSync(current);
-			return trailing.length > 0 ? path.join(real, ...trailing) : real;
-		} catch {
-			try {
-				const stat = fs.lstatSync(current);
-				if (stat.isSymbolicLink() && !seen.has(current)) {
-					seen.add(current);
-					const linkDir = resolveSymlinks(path.dirname(current), seen);
-					const target = resolveSymlinks(path.resolve(linkDir, fs.readlinkSync(current)), seen);
-					return trailing.length > 0 ? path.join(target, ...trailing) : target;
-				}
-			} catch {
-				// Not an existing broken symlink; keep walking up.
-			}
-		}
-
-		const parent = path.dirname(current);
-		if (parent === current) return absPath;
-		trailing.unshift(path.basename(current));
-		current = parent;
-	}
-}
-
-export function resolveCanonicalPath(targetPath: string, baseCwd?: string, seen = new Set<string>()): string {
-	const expanded = expandHomeTokens(targetPath);
-	const resolved = baseCwd !== undefined ? path.resolve(resolveCanonicalPath(baseCwd, undefined, seen), expanded) : path.resolve(expanded);
-	return resolveSymlinks(resolved, seen);
-}
-
-/** Resolves `targetPath` against `baseCwd` literally: no trimming, quote stripping, or `~`/`$HOME` expansion. */
-export function resolveLiteralPath(targetPath: string, baseCwd: string): string {
-	return resolveSymlinks(path.resolve(resolveCanonicalPath(baseCwd), targetPath), new Set<string>());
-}
-
-/** Normalizes a `write`/`edit` tool `path` as Pi's file tools do (Unicode spaces, single leading `@`, `~`, `file://`). */
-export function normalizeFileToolPath(rawPath: string): string {
-	let normalized = rawPath.replace(UNICODE_SPACES, " ");
-	if (normalized.startsWith("@")) normalized = normalized.slice(1);
-	if (normalized === "~") return os.homedir();
-	if (normalized.startsWith("~/")) return path.join(os.homedir(), normalized.slice(2));
-	return /^file:\/\//.test(normalized) ? fileURLToPath(normalized) : normalized;
-}
 
 export function scratchDir(cwd: string): string {
 	return path.join(resolveCanonicalPath(cwd), ".pi", "scratch");
@@ -115,17 +68,6 @@ export async function ensureScratchClosure(cwd: string): Promise<string> {
 	}
 	await writeFile(gitignorePath, "*\n", "utf8");
 	return dir;
-}
-
-/** Whether the canonical path `candidate` is `parent` or lies under it. */
-export function containsPath(parent: string, candidate: string): boolean {
-	if (candidate === parent) return true;
-	const rel = path.relative(parent, candidate);
-	return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !rel.startsWith("../") && !path.isAbsolute(rel);
-}
-
-export function isSubpath(parentPath: string, candidatePath: string): boolean {
-	return containsPath(resolveCanonicalPath(parentPath), resolveCanonicalPath(candidatePath));
 }
 
 export function writeJsonAtomicSync(filePath: string, data: unknown): void {
@@ -192,14 +134,6 @@ export function allowProjectPath(cwd: string, targetPath: string, literal = fals
 
 export function denyProjectPath(cwd: string, targetPath: string): Promise<string> {
 	return updateProjectPolicy(cwd, targetPath, false, (paths, canonical) => paths.filter((entry) => entry !== canonical));
-}
-
-function tryStat(targetPath: string): fs.Stats | undefined {
-	try {
-		return fs.statSync(targetPath);
-	} catch {
-		return undefined;
-	}
 }
 
 const isExistingDirectory = (p: string): boolean => tryStat(p)?.isDirectory() ?? false;
@@ -323,219 +257,26 @@ export function extractScratchNameFromPath(targetPath: string, cwd: string, lite
 	return !firstSegment || firstSegment.startsWith(".") || firstSegment === "policy.json" ? undefined : firstSegment;
 }
 
-const LOCAL_SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 const WRITE_REDIRECTS = new Set([">", ">>", ">|", "&>", "&>>", "<>", ">&"]);
 const SHELL_PSEUDO_DEVICE = /^\/dev\/(?:null|stdin|stdout|stderr|tty|fd\/\d+|tcp\/.*|udp\/.*)$/;
 const EMPTY_FLAGS: ReadonlySet<string> = new Set();
 
-function isHomeExpansion(part: WordPart): boolean {
-	if (part.type === "SimpleExpansion") return part.text === "$HOME";
-	return part.type === "ParameterExpansion" && part.parameter === "HOME" && !part.operation && !part.prefix && !part.index;
-}
-
-function partValue(part: WordPart): string {
-	switch (part.type) {
-		case "Literal":
-		case "Glob":
-		case "SingleQuoted":
-		case "AnsiCQuoted":
-			return part.value;
-		case "DoubleQuoted":
-		case "LocaleString":
-			return part.parts.map(partValue).join("");
-		default:
-			return isHomeExpansion(part) ? os.homedir() : part.text;
-	}
-}
-
-function joinContinuedLines(word: Word): Word {
-	if (!word.text.includes("\\\n")) return word;
-	const respell = (text: string, continued: string): string =>
-		text.replace(/\\([\s\S])/g, (pair, next: string) => (next === "\n" ? continued : pair));
-	const join = (part: WordPart): string =>
-		part.type === "SingleQuoted" ? part.text : respell(part.text, part.type === "AnsiCQuoted" ? "\\\\\n" : "");
-	const source = word.parts ? word.parts.map(join).join("") : respell(word.text, "");
-	const command = parse(`: ${source}`).commands[0]?.command;
-	const joined = command?.type === "Command" && command.args.length === 1 ? command.args[0] : undefined;
-	return joined?.type === "Word" ? joined : word;
-}
-
-function bashWordValue(source: Word): string {
-	const word = joinContinuedLines(source);
-	const value = word.parts ? word.parts.map(partValue).join("") : word.value;
-	const tilde = /^(?:[A-Za-z_][A-Za-z0-9_]*=)?~(?=\/|$)/.exec(word.text);
-	return tilde ? value.slice(0, tilde[0].length - 1) + os.homedir() + value.slice(tilde[0].length) : value;
-}
-
-function hereDocText(node: HereDoc): string {
-	const { text, parts } = node.body;
-	if (node.delimiter?.quoted) return text;
-	return parts ? parts.map(partValue).join("") : text.replace(/\\([$`\\\n])/g, (_pair, next: string) => (next === "\n" ? "" : next));
+function bashWordValue(source: Parameters<typeof wordText>[0]): string {
+	return wordText(source, true);
 }
 
 function resolveBashWord(word: string, effectiveCwd: string): string {
 	return resolveSymlinks(path.resolve(effectiveCwd, word), new Set<string>());
 }
 
-interface WrapperOptionConfig {
-	exactMatch?: boolean;
-	valueShort: ReadonlySet<string>;
-	valueLong: ReadonlySet<string>;
-	chdirShort?: string;
-	chdirLong?: string;
-	allowBareDash?: boolean;
-	splitStringShort?: string;
-	splitStringLong?: string;
-	stopOnShort?: ReadonlySet<string>;
-	skipLeadingPositional?: boolean;
-}
-
-const WRAPPER_CONFIGS: Readonly<Record<string, WrapperOptionConfig>> = {
-	env: {
-		valueShort: new Set(["u", "C", "S", "P", "a"]),
-		valueLong: new Set(["--unset", "--chdir", "--split-string", "--argv0"]),
-		chdirShort: "C",
-		chdirLong: "--chdir",
-		allowBareDash: true,
-		splitStringShort: "S",
-		splitStringLong: "--split-string",
-	},
-	sudo: {
-		valueShort: new Set(["u", "g", "C", "D", "h", "p", "r", "t", "T", "U", "R", "a", "c"]),
-		valueLong: new Set([
-			"--user",
-			"--group",
-			"--close-from",
-			"--chdir",
-			"--host",
-			"--prompt",
-			"--role",
-			"--type",
-			"--command-timeout",
-			"--other-user",
-			"--chroot",
-			"--auth-type",
-			"--login-class",
-		]),
-		chdirShort: "D",
-		chdirLong: "--chdir",
-	},
-	command: { exactMatch: true, valueShort: EMPTY_FLAGS, valueLong: EMPTY_FLAGS, stopOnShort: new Set(["v", "V"]) },
-	nohup: { valueShort: EMPTY_FLAGS, valueLong: EMPTY_FLAGS },
-	nice: { valueShort: new Set(["n"]), valueLong: new Set(["--adjustment"]) },
-	timeout: { valueShort: new Set(["k", "s"]), valueLong: new Set(["--kill-after", "--signal"]), skipLeadingPositional: true },
-};
-
-function splitEnvString(value: string): string[] {
-	try {
-		const parsed = parse(`: ${value}`);
-		const first = parsed.commands[0]?.command;
-		if (parsed.commands.length === 1 && first?.type === "Command") {
-			return first.args.filter((arg): arg is Word => arg.type === "Word").map(bashWordValue);
-		}
-	} catch {
-		// Unparseable -S payload: ignore it rather than breaking inspection of following words.
-	}
-	return [];
-}
-
-function consumeWrapperOptions(
-	tokens: string[],
-	startIdx: number,
-	config: WrapperOptionConfig,
-	baseCwd: string,
-): { idx: number; effectiveCwd: string; aborted?: boolean } {
-	let idx = startIdx;
-	let effectiveCwd = baseCwd;
-	let usedSplitString = false;
-
-	const applyOption = (value: string | undefined, isChdir: boolean, isSplit: boolean) => {
-		if (!value) return;
-		if (isChdir) effectiveCwd = resolveBashWord(value, effectiveCwd);
-		if (isSplit && !usedSplitString) {
-			usedSplitString = true;
-			const extra = splitEnvString(value);
-			if (extra.length > 0) tokens.splice(idx, 0, ...extra);
-		}
-	};
-
-	while (idx < tokens.length) {
-		const token = tokens[idx]!;
-		if (token === "--") {
-			idx++;
-			break;
-		}
-		if (token === "-") {
-			if (!config.allowBareDash) break;
-			idx++;
-			continue;
-		}
-		if (!token.startsWith("-")) break;
-
-		if (token.startsWith("--")) {
-			const eq = token.indexOf("=");
-			if (eq >= 0) {
-				const name = token.slice(0, eq);
-				idx++;
-				applyOption(token.slice(eq + 1), name === config.chdirLong, name === config.splitStringLong);
-				continue;
-			}
-			if (config.valueLong.has(token)) {
-				const value = tokens[idx + 1];
-				idx += value !== undefined ? 2 : 1;
-				applyOption(value, token === config.chdirLong, token === config.splitStringLong);
-				continue;
-			}
-			idx++;
-			continue;
-		}
-
-		if (config.stopOnShort && [...token.slice(1)].some((ch) => config.stopOnShort!.has(ch))) {
-			return { idx: startIdx - 1, effectiveCwd: baseCwd, aborted: true };
-		}
-		let consumedValue = false;
-		for (let j = 1; j < token.length; j++) {
-			const ch = token[j]!;
-			if (!config.valueShort.has(ch)) continue;
-			const attached = token.slice(j + 1);
-			const value = attached.length > 0 ? attached : tokens[idx + 1];
-			idx += attached.length > 0 || value === undefined ? 1 : 2;
-			applyOption(value, ch === config.chdirShort, ch === config.splitStringShort);
-			consumedValue = true;
-			break;
-		}
-		if (!consumedValue) idx++;
-	}
-
-	if (config.skipLeadingPositional && idx < tokens.length) idx++;
-	return { idx, effectiveCwd };
-}
-
 function unwrapCommand(command: Command, baseCwd: string): { words: string[]; effectiveCwd: string } {
-	const tokens = [command.name, ...command.args].filter((arg): arg is Word => arg?.type === "Word").map(bashWordValue);
-	let idx = 0;
-	let effectiveCwd = baseCwd;
-	while (idx < tokens.length) {
-		const word = tokens[idx]!;
-		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
-			idx++;
-			continue;
-		}
-		const base = path.basename(word);
-		const config = Object.hasOwn(WRAPPER_CONFIGS, base) ? WRAPPER_CONFIGS[base] : undefined;
-		if (!config || (config.exactMatch && word !== base)) break;
-		const next = consumeWrapperOptions(tokens, idx + 1, config, effectiveCwd);
-		if (next.aborted) break;
-		idx = next.idx;
-		effectiveCwd = next.effectiveCwd;
-	}
-	return { words: tokens.slice(idx), effectiveCwd };
+	return sharedUnwrapCommand(command, baseCwd, { unwrapPrivilegeWrappers: true, expandHome: true });
 }
 
 function isLocalShell(node: SyntaxNode, baseCwd: string): boolean {
 	if (node.type !== "Command") return false;
 	const verb = unwrapCommand(node, baseCwd).words[0];
-	return verb !== undefined && LOCAL_SHELLS.has(path.basename(verb));
+	return verb !== undefined && SHELL_BINARIES.has(path.basename(verb));
 }
 
 const MUTATING_VERBS = new Set([
@@ -807,7 +548,7 @@ function walkBashCommands(command: string, canonicalCwd: string, visitor: BashWa
 			case "Command": {
 				const unwrapped = unwrapCommand(node, effectiveCwd);
 				const saved = { shellReadsStdin, shellStdinCwd };
-				if (unwrapped.words[0] !== undefined && LOCAL_SHELLS.has(path.basename(unwrapped.words[0]))) {
+				if (unwrapped.words[0] !== undefined && SHELL_BINARIES.has(path.basename(unwrapped.words[0]))) {
 					shellReadsStdin = true;
 					shellStdinCwd = unwrapped.effectiveCwd;
 				}

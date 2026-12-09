@@ -1,48 +1,52 @@
 import { join } from "node:path";
 import { getAgentDir, getShellConfig, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { resolveHostAgentDir, type AgentHostContext } from "../../host-context.ts";
 import { registerBash } from "./bash.ts";
 import { registerPsCommand } from "./commands.ts";
 import { announceChange, serveFooter } from "./footer.ts";
 import { registerBashGuard } from "./guard.ts";
 import { createNotifier } from "./notify.ts";
-import { requireManager, sharedState } from "./state.ts";
+import { requireManager, sharedState, type SharedState } from "./state.ts";
 import { registerTools } from "./tools.ts";
 import type { ManagerOptions, ProcessManager } from "./types.ts";
 
 export type CreateManager = (options: ManagerOptions) => ProcessManager;
 
-function startManager(create: CreateManager): ProcessManager {
-	const state = sharedState();
+function startManager(create: CreateManager, state: SharedState, host?: AgentHostContext): ProcessManager {
 	const shell = getShellConfig();
 	if (shell.commandTransport === "stdin") throw new Error(`processes: shell ${shell.shell} takes commands on stdin, which process_start does not support.`);
-	state.manager = create({ stateDir: join(getAgentDir(), "processes"), shell: { shell: shell.shell, args: shell.args } });
+	state.manager = create({
+		stateDir: join(resolveHostAgentDir(host) ?? getAgentDir(), "processes"),
+		shell: { shell: shell.shell, args: shell.args },
+	});
 	if (!state.exitHookInstalled) {
 		state.exitHookInstalled = true;
-		process.on("exit", () => sharedState().manager?.killAllSync());
+		process.on("exit", () => state.manager?.killAllSync());
 	}
 	return state.manager;
 }
 
-export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void {
+export function registerProcesses(pi: ExtensionAPI, create: CreateManager, host?: AgentHostContext): void {
+	const state = sharedState(host);
+	const getManager = () => requireManager(state);
 	const instance = Symbol("processes instance");
 	let close: (() => void) | undefined;
 
-	registerTools(pi, requireManager);
-	registerPsCommand(pi, requireManager);
-	registerBash(pi, requireManager);
+	registerTools(pi, getManager, state);
+	registerPsCommand(pi, getManager, state);
+	registerBash(pi, getManager);
 	registerBashGuard(pi);
 
 	pi.on("session_start", (event, ctx) => {
-		const state = sharedState();
 		if (!state.manager || (state.handoff && event.reason !== "startup")) {
-			if (!state.manager) startManager(create);
+			if (!state.manager) startManager(create, state, host);
 			state.root = instance;
 			state.handoff = false;
 		}
 		close?.();
-		const notifier = createNotifier(pi, ctx, ctx.sessionManager.getSessionId());
+		const notifier = createNotifier(pi, ctx, ctx.sessionManager.getSessionId(), state);
 		const unsub = state.manager!.subscribe((ev) => (ev.type === "changed" ? announceChange(pi.events) : notifier.handle(ev)));
-		const stopFooter = serveFooter(pi.events, () => sharedState().manager);
+		const stopFooter = serveFooter(pi.events, () => state.manager);
 		announceChange(pi.events);
 		close = () => { unsub(); stopFooter(); notifier.dispose(); };
 	});
@@ -50,7 +54,6 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager): void
 	pi.on("session_shutdown", async (event, ctx) => {
 		close?.();
 		close = undefined;
-		const state = sharedState();
 		if (state.root !== instance) {
 			if (event.reason === "quit" && state.manager) {
 				const sessionId = ctx.sessionManager.getSessionId();

@@ -9,11 +9,18 @@ import {
 	createAgentSessionFromServices, createAgentSessionRuntime, createAgentSessionServices, ModelRuntime, SessionManager, SettingsManager,
 	type AgentSession, type AgentSessionRuntime, type CreateAgentSessionRuntimeFactory, type ExtensionContext, type ExtensionFactory, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
-import { type RuntimeHostConfig, setHostConfig } from "../../../runtime-registry.ts";
-import { isExcluded } from "../../config.ts";
-import { type CredentialsRegistry, credentialsRegistry } from "../../credentials.ts";
-import { MockIngest, TOKEN as INGEST_TOKEN } from "./ingest-server.ts";
-import { TOKEN as PIKA_TOKEN } from "./pika-server.ts";
+import {
+	type AgentHostConfig,
+	type AgentHostContext,
+	createAgentHostContext,
+	type DaemonDreamIpcBridge,
+	type DaemonIngestIpcBridge,
+	type DaemonIngestStatus,
+	type DaemonIpcBridge,
+	type DaemonRelayIpcBridge,
+} from "../../../host-context.ts";
+import { createModule as createPikaModule } from "../../index.ts";
+import type { FakePika } from "./pika-server.ts";
 import { MockProvider } from "./provider-server.ts";
 
 vi.setConfig({ testTimeout: 20_000, hookTimeout: 20_000 });
@@ -24,50 +31,144 @@ export const openAiModel = (baseUrl: string): Model<"openai-completions"> => ({
 	reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128_000, maxTokens: 4096,
 }) as Model<"openai-completions">;
 
+export interface RecordedIngestStream {
+	sessionId: string;
+	sessionFile: string;
+	cwd: string;
+	meta: Record<string, unknown>;
+	pokes: number;
+	closed: boolean;
+}
+
+export type RecordedHerderRun = Parameters<DaemonIngestIpcBridge["herderRun"]>[0];
+
+/** In-memory mock of `DaemonIngestIpcBridge` recording daemon IPC stream notifications. */
+export class FakeIngestBridge implements DaemonIngestIpcBridge {
+	readonly streams = new Map<string, RecordedIngestStream>();
+	readonly metaUpdates: Array<{ sessionId: string; meta: Record<string, unknown> }> = [];
+	readonly herderRuns: RecordedHerderRun[] = [];
+	statusOverride?: DaemonIngestStatus;
+
+	openStream(params: { sessionId: string; sessionFile: string; cwd: string; meta?: Record<string, unknown> }): void {
+		const meta = structuredClone(params.meta ?? {});
+		this.streams.set(params.sessionId, {
+			sessionId: params.sessionId,
+			sessionFile: params.sessionFile,
+			cwd: params.cwd,
+			meta,
+			pokes: 0,
+			closed: false,
+		});
+		this.metaUpdates.push({ sessionId: params.sessionId, meta });
+	}
+	setMeta(params: { sessionId: string; meta: Record<string, unknown> }): void {
+		const existing = this.streams.get(params.sessionId);
+		const clone = structuredClone(params.meta);
+		if (existing) existing.meta = clone;
+		this.metaUpdates.push({ sessionId: params.sessionId, meta: clone });
+	}
+	poke(sessionId: string): void {
+		const s = this.streams.get(sessionId);
+		if (s) s.pokes++;
+	}
+	closeStream(sessionId: string): void {
+		const s = this.streams.get(sessionId);
+		if (s) s.closed = true;
+	}
+	herderRun(params: RecordedHerderRun): void {
+		this.herderRuns.push(structuredClone(params));
+	}
+	async status(): Promise<DaemonIngestStatus> {
+		return this.statusOverride ?? { enabled: true, state: "idle", pendingBytes: 0, trackedStreams: this.streams.size, serverUrl: "http://127.0.0.1:41999" };
+	}
+}
+
+/** In-memory mock of `DaemonDreamIpcBridge` coordinating cross-session dream preemption. */
+export class FakeDreamBridge implements DaemonDreamIpcBridge {
+	private readonly listeners = new Set<(cwd: string) => void>();
+	readonly activities: string[] = [];
+
+	notifyActivity(cwd: string): void {
+		this.activities.push(cwd);
+	}
+	triggerPreempt(cwd: string): void {
+		for (const fn of [...this.listeners]) fn(cwd);
+	}
+	onPreempt(listener: (cwd: string) => void): () => void {
+		this.listeners.add(listener);
+		return () => { this.listeners.delete(listener); };
+	}
+}
+
+export const NOOP_RELAY_BRIDGE: DaemonRelayIpcBridge = {
+	connect: () => ({ send: () => false, close: () => {} }),
+	http: async () => ({ ok: false, status: 404, code: "not_found" }),
+};
+
 export interface WorkspaceOptions { prefix?: string; project?: string; clearEnv?: readonly string[]; onCleanup?: () => void }
 
-/** Temp directory holding the agent dir, session dir, and project cwd of one test. */
+/** Temp directory holding the agent dir, session dir, project cwd, and `AgentHostContext` of one test. */
 export class Workspace {
 	readonly project: string;
+	readonly host: AgentHostContext;
+	readonly ingest: FakeIngestBridge;
+	readonly dream: FakeDreamBridge;
 	private readonly onCleanup?: () => void;
-	protected constructor(readonly root: string, project: string, onCleanup?: () => void) { this.project = project; this.onCleanup = onCleanup; }
+
+	protected constructor(readonly root: string, project: string, onCleanup?: () => void) {
+		this.project = project;
+		this.onCleanup = onCleanup;
+		this.ingest = new FakeIngestBridge();
+		this.dream = new FakeDreamBridge();
+		this.host = createAgentHostContext({ config: { agentDir: this.agentDir } });
+	}
+
 	static async create(options: WorkspaceOptions = {}): Promise<Workspace> {
 		const ws = new Workspace(await mkdtemp(join(tmpdir(), options.prefix ?? "pi-pika-")), options.project ?? "project", options.onCleanup);
 		for (const dir of [ws.agentDir, ws.sessionDir, ws.cwd]) await mkdir(dir, { recursive: true });
 		for (const name of ["PIKA_DISABLED", ...(options.clearEnv ?? [])]) delete process.env[name];
-		setHostConfig(undefined);
 		process.env.PI_CODING_AGENT_DIR = ws.agentDir;
 		return ws;
 	}
+
 	get agentDir() { return join(this.root, "agent"); }
 	get sessionDir() { return join(this.root, "sessions"); }
 	get cwd() { return join(this.root, this.project); }
 	get pikaDir() { return join(this.agentDir, "pika"); }
-	async configure(config: RuntimeHostConfig | undefined): Promise<void> {
-		setHostConfig(config);
+
+	configure(config: Partial<AgentHostConfig>, daemon?: DaemonIpcBridge | null): void {
+		this.host.config = { agentDir: this.agentDir, ...config };
+		if (daemon !== undefined) this.host.daemon = daemon ?? undefined;
 	}
-	enable(url: string, extra: Partial<RuntimeHostConfig> = {}): Promise<void> {
-		return this.configure({ url, token: INGEST_TOKEN, ...extra });
+
+	enable(options: {
+		serverUrl?: string;
+		pika?: FakePika;
+		relay?: DaemonRelayIpcBridge;
+		ingest?: DaemonIngestIpcBridge;
+		dream?: DaemonDreamIpcBridge;
+		config?: Partial<AgentHostConfig>;
+	} = {}): void {
+		const serverUrl = options.serverUrl ?? options.pika?.url ?? "http://127.0.0.1:41999";
+		this.host.config = { agentDir: this.agentDir, serverUrl, ...options.config };
+		this.host.daemon = {
+			agentHttp: options.pika
+				? (req) => options.pika!.handleAgentHttp(req)
+				: async () => ({ ok: false, status: 404, code: "not_found" }),
+			relay: options.relay ?? NOOP_RELAY_BRIDGE,
+			ingest: options.ingest ?? this.ingest,
+			dream: options.dream ?? this.dream,
+		};
 	}
+
+	disableDaemon(): void {
+		this.host.daemon = undefined;
+	}
+
 	async cleanup(): Promise<void> {
-		setHostConfig(undefined);
 		this.onCleanup?.();
 		await rm(this.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 	}
-}
-
-export interface CredentialsOptions {
-	token?: string; excluded?: boolean | ((cwd: string) => boolean); exclude?: readonly string[]; repository?: CredentialsRegistry["repository"];
-}
-
-export function setCredentials(url: string | undefined, options: CredentialsOptions = {}): void {
-	const registry = credentialsRegistry();
-	const { excluded } = options;
-	const checkExcluded: (cwd: string) => boolean = typeof excluded === "function"
-		? excluded : options.exclude ? (cwd) => isExcluded(cwd, options.exclude!) : () => excluded ?? false;
-	registry.current = url === undefined ? undefined : { url, token: options.token ?? PIKA_TOKEN, isExcluded: checkExcluded };
-	if (options.repository !== undefined) registry.repository = options.repository;
-	for (const listener of [...registry.listeners]) listener();
 }
 
 export interface SessionOptions {
@@ -180,19 +281,25 @@ export async function withEnv<T>(vars: Record<string, string | undefined>, fn: (
 }
 
 export interface IngestSuite {
-	workspace: Workspace; ingest: MockIngest;
+	workspace: Workspace;
+	readonly host: AgentHostContext;
+	readonly ingest: FakeIngestBridge;
+	pikaExtension(): ExtensionFactory;
 	open(options?: Partial<Omit<SessionOptions, "workspace">> & { workspace?: Workspace }): Promise<Harness>;
 	provider(): Promise<MockProvider>;
 	track<T extends { shutdown(): Promise<void> } | { stop(): Promise<void> }>(resource: T): T;
 	tempDir(prefix?: string): Promise<string>;
-	waitUploaded(h: Harness, timeoutMs?: number, label?: string): Promise<string>;
+	waitStream(h: Harness, timeoutMs?: number, label?: string): Promise<string>;
 }
 
-/** Registers beforeEach/afterEach for Workspace + MockIngest and auto-cleans tracked sessions, providers, uploaders, and temp dirs. */
+/** Registers beforeEach/afterEach for Workspace + FakeIngestBridge and auto-cleans tracked sessions and temp dirs. */
 export function ingestSuite(options: { beforeEach?: () => void | Promise<void>; afterEach?: () => void | Promise<void>; restoreMocks?: boolean } = {}): IngestSuite {
 	const cleanups: (() => Promise<void>)[] = [];
 	const env: IngestSuite = {
-		workspace: undefined as unknown as Workspace, ingest: undefined as unknown as MockIngest,
+		workspace: undefined as unknown as Workspace,
+		get host() { return env.workspace.host; },
+		get ingest() { return env.workspace.ingest; },
+		pikaExtension: () => createPikaModule(env.workspace.host),
 		open: async (opts = {}) => env.track(await startSession({ workspace: env.workspace, ...opts })),
 		provider: async () => env.track(await new MockProvider().start()),
 		track<T extends { shutdown(): Promise<void> } | { stop(): Promise<void> }>(resource: T): T {
@@ -204,19 +311,19 @@ export function ingestSuite(options: { beforeEach?: () => void | Promise<void>; 
 			cleanups.push(() => rm(dir, { recursive: true, force: true }));
 			return dir;
 		},
-		async waitUploaded(h: Harness, timeoutMs = 5_000, label = "upload") {
-			const key = `session:${h.session.sessionId}`;
-			await waitFor(async () => env.ingest.data(key) === await readText(h.session.sessionFile!), timeoutMs, label);
-			return key;
+		async waitStream(h: Harness, timeoutMs = 5_000, label = "stream open") {
+			const sid = h.session.sessionId;
+			await waitFor(() => env.ingest.streams.has(sid), timeoutMs, label);
+			return sid;
 		},
 	};
-	beforeEach(async () => { await options.beforeEach?.(); env.workspace = await Workspace.create(); env.ingest = await new MockIngest().start(); });
+	beforeEach(async () => { await options.beforeEach?.(); env.workspace = await Workspace.create(); });
 	afterEach(async () => {
 		try {
 			if (options.restoreMocks) vi.restoreAllMocks();
 			for (const close of cleanups.splice(0).reverse()) await close();
 			await options.afterEach?.();
-		} finally { await env.ingest.stop(); await env.workspace.cleanup(); }
+		} finally { await env.workspace.cleanup(); }
 	});
 	return env;
 }

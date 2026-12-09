@@ -3,16 +3,15 @@ import { Type } from "typebox";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { SessionCapture } from "../capture.ts";
-import pikaExtension from "../index.ts";
-import { type Harness, ingestSuite, jsonlEntries, sleep, waitFor } from "./support/runtime.ts";
+import { type Harness, ingestSuite, jsonlEntries, sleep } from "./support/runtime.ts";
 
 const env = ingestSuite();
 const toolExt = (name: string, text: string, parameters = Type.Object({})) => (pi: ExtensionAPI) => {
 	pi.registerTool({ name, label: name, description: name, parameters, execute: async () => ({ content: [{ type: "text", text }], details: {} }) });
 };
 async function openInline(opts: Parameters<typeof env.open>[0] = {}) {
-	await env.workspace.enable(env.ingest.url);
-	return env.open({ extensions: [pikaExtension], ...opts });
+	env.workspace.enable();
+	return env.open({ extensions: [env.pikaExtension()], ...opts });
 }
 async function readEntries(h: Harness) {
 	const entries = await jsonlEntries(h.session.sessionFile!);
@@ -26,7 +25,8 @@ async function readEntries(h: Harness) {
 it("unconditionally emits pi-extensions.timing + context-snapshot without request/blob spooling", async () => {
 	const h = await openInline({ openAiBaseUrl: (await env.provider()).baseUrl });
 	const before = Date.now(); await h.session.prompt("hello inline"); const after = Date.now();
-	await waitFor(() => Boolean(env.ingest.data(`session:${h.session.sessionId}`)?.includes("pi-extensions.timing")), 5_000, "uploaded inline timing");
+	const sid = await env.waitStream(h, 5_000, "stream opened");
+	expect(env.ingest.streams.get(sid)!.pokes).toBeGreaterThan(0);
 	const { snapshots, timings, assistants } = await readEntries(h);
 	expect([
 		h.errors, snapshots.length, snapshots[0]!.data, timings.length, timings[0]!.data,
@@ -46,7 +46,7 @@ it("preserves prior turn_end entries and continue flag when appending pi-extensi
 			...(e.turnIndex === 0 ? { continue: true } : {}),
 		}));
 	};
-	const h = await openInline({ extensions: [priorTurnEnd, pikaExtension, (pi) => { pi.on("turn_end", (e) => { if (e.turnIndex === 0) sawContinue = e.continue; }); }] });
+	const h = await openInline({ extensions: [priorTurnEnd, env.pikaExtension(), (pi) => { pi.on("turn_end", (e) => { if (e.turnIndex === 0) sawContinue = e.continue; }); }] });
 	h.faux.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("continued")]); await h.session.prompt("check turn_end preservation");
 	const { entries, assistants, timings } = await readEntries(h);
 	expect([sawContinue, assistants.length, entries.filter((e) => e.customType === "prior.entry").length, timings.map((t) => t.data.targetEntryId), h.errors])
@@ -75,7 +75,7 @@ it("clears unsettled timing on interrupted turns without emitting orphan timing"
 it("deduplicates context-snapshot by hash, emits on tool changes, and resets on compaction", async () => {
 	let apiRef!: ExtensionAPI;
 	const h = await openInline({
-		extensions: [toolExt("noop", "ok"), toolExt("alt_tool", "alt", Type.Object({ value: Type.String() })), (pi) => { apiRef = pi; }, pikaExtension],
+		extensions: [toolExt("noop", "ok"), toolExt("alt_tool", "alt", Type.Object({ value: Type.String() })), (pi) => { apiRef = pi; }, env.pikaExtension()],
 		tools: ["noop"], keepRecentTokens: 1,
 	});
 	apiRef.setActiveTools(["noop"]);

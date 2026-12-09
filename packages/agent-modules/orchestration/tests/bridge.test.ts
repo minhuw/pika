@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { getOrchestrationBridge, type OrchestrationStateSnapshot } from "../../orchestration-contract.ts";
-import { readActiveDescendants } from "../../runtime-registry.ts";
+import { createAgentHostContext } from "../../host-context.ts";
+import type { OrchestrationStateSnapshot } from "../../orchestration-contract.ts";
 import { OrchestrationKernel } from "../src/kernel.ts";
 import { WorkerRuntime } from "../src/runtime.ts";
 import { clearSwarmBoardsForTests, registerSwarmBoard } from "../src/swarm/board.ts";
@@ -33,8 +33,9 @@ describe("OrchestrationHostBridge & activeDescendants", () => {
 			},
 		});
 
-		const kernel = new OrchestrationKernel(runtime);
-		expect(getOrchestrationBridge()).toBe(kernel.bridge);
+		const host = createAgentHostContext();
+		const kernel = new OrchestrationKernel(runtime, host);
+		expect(host.orchestrationBridge).toBe(kernel.bridge);
 
 		const snapshots: OrchestrationStateSnapshot[] = [];
 		const unsub = kernel.bridge.subscribe((snap) => snapshots.push(snap));
@@ -63,7 +64,7 @@ describe("OrchestrationHostBridge & activeDescendants", () => {
 			background: true,
 		});
 		expect(kernel.bridge.countActive("bridge-s1")).toBe(1);
-		expect(readActiveDescendants()).toBeGreaterThanOrEqual(1);
+		expect(host.activeDescendants.readTotal()).toBeGreaterThanOrEqual(1);
 
 		// Steer via bridge.
 		const steerRes = await kernel.bridge.dispatchCommand("bridge-s1", {

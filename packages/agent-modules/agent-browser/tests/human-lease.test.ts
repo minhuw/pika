@@ -3,9 +3,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import agentBrowserExtension, {
-	BROWSER_HUMAN_LEASE_KEY,
-	HOST_CONFIG_KEY,
+import { type AgentHostContext, createAgentHostContext } from "../../host-context.ts";
+import {
+	createModule as createAgentBrowserModule,
 	HUMAN_TAKEOVER_PAUSED_MESSAGE,
 	isHumanBrowserLeaseActive,
 } from "../index.ts";
@@ -28,7 +28,7 @@ process.stdout.write("ok\\n");
 	return { binPath, logPath };
 }
 
-function registerBrowserExtension() {
+function registerBrowserExtension(host: AgentHostContext = createAgentHostContext()) {
 	let tool: ToolDefinition | undefined;
 	const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionToolContext) => Promise<void> | void>>();
 	const pi = {
@@ -43,8 +43,9 @@ function registerBrowserExtension() {
 		},
 		appendEntry() {},
 	} as unknown as ExtensionAPI;
-	agentBrowserExtension(pi);
+	createAgentBrowserModule(host)(pi);
 	return {
+		host,
 		tool: tool!,
 		emit: async (event: string, ctx: ExtensionToolContext) => {
 			for (const fn of handlers.get(event) ?? []) await fn({}, ctx);
@@ -81,8 +82,6 @@ describe("RFC-005 Phase 1 — Human Browser Lease, loopback CDP record, & anti-s
 	});
 
 	afterEach(() => {
-		delete (globalThis as Record<symbol, unknown>)[BROWSER_HUMAN_LEASE_KEY];
-		delete (globalThis as Record<symbol, unknown>)[HOST_CONFIG_KEY];
 		if (savedBin === undefined) delete process.env.AGENT_BROWSER_BIN;
 		else process.env.AGENT_BROWSER_BIN = savedBin;
 		if (savedNodeHome === undefined) delete process.env.PIKA_NODE_HOME;
@@ -90,15 +89,14 @@ describe("RFC-005 Phase 1 — Human Browser Lease, loopback CDP record, & anti-s
 		rmSync(tmpDir, { recursive: true, force: true });
 	});
 
-	it("blocks observation AND mutation invocations when Symbol.for('pi-pika.browser-human-lease') is active", async () => {
+	it("blocks observation AND mutation invocations when host.browserHumanLease is active", async () => {
 		const { binPath, logPath } = makeFakeBrowserBin(tmpDir);
 		process.env.AGENT_BROWSER_BIN = binPath;
-		const { tool } = registerBrowserExtension();
+		const host = createAgentHostContext({
+			browserHumanLease: new Map([["sess-1", { active: true, expiresAt: Date.now() + 60_000 }]]),
+		});
+		const { tool } = registerBrowserExtension(host);
 		const ctx = makeCtx(tmpDir, "sess-1");
-
-		(globalThis as Record<symbol, unknown>)[BROWSER_HUMAN_LEASE_KEY] = new Map([
-			["sess-1", { active: true, expiresAt: Date.now() + 60_000 }],
-		]);
 
 		for (const argv of [
 			["screenshot"],
@@ -147,9 +145,9 @@ describe("RFC-005 Phase 1 — Human Browser Lease, loopback CDP record, & anti-s
 	it("records loopback 127.0.0.1 CDP port in $PIKA_NODE_HOME/run/browsers/<sessionId>.json and prevents cross-session --session spoofing when hosted", async () => {
 		const { binPath, logPath } = makeFakeBrowserBin(tmpDir);
 		process.env.AGENT_BROWSER_BIN = binPath;
-		(globalThis as Record<symbol, unknown>)[HOST_CONFIG_KEY] = { nodeHome };
+		const host = createAgentHostContext({ config: { nodeHome } });
 
-		const { tool, emit } = registerBrowserExtension();
+		const { tool, emit } = registerBrowserExtension(host);
 		const ctx = makeCtx(tmpDir, "sess-owned");
 
 		// Cross-session spoofing via --session or params.session is rejected

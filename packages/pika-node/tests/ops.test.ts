@@ -111,7 +111,7 @@ describe("join (RFC-004 §3.1.2)", () => {
 
 		let capturedRequest: Record<string, unknown> | undefined;
 		const fetchFn: typeof fetch = async (input, init) => {
-			expect(String(input)).toBe("https://pika.example.com/api/v1/nodes/join");
+			expect(String(input)).toBe("https://pika.example.com/api/node/join");
 			expect(init?.method).toBe("POST");
 			capturedRequest = JSON.parse(String(init?.body)) as Record<string, unknown>;
 			return new Response(
@@ -1282,7 +1282,7 @@ process.on("SIGINT", stop);
 		const manager = makeTestAgentManager(home, wsDir, { log: (line) => logs.push(line) });
 		try {
 			// Trigger an actual `#saveCatalog()` write-back by spawning a session while v2 files exist on disk.
-			await manager.spawn(undefined, { cwd: wsDir, name: "Rollback Guard Test" });
+			await manager.spawn(undefined, { profile: { kind: "coding", cwd: wsDir }, name: "Rollback Guard Test" });
 			expect(readFileSync(home.agents, "utf8")).toBe(futureAgents);
 			expect(readFileSync(home.conversations, "utf8")).toBe(futureConvs);
 			expect(readFileSync(home.sessionIndex, "utf8")).toBe(futureIdx);

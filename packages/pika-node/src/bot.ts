@@ -5,9 +5,9 @@
  *   `bot.json` (preserving unknown fields round-trip per `COMPATIBILITY.md` §1.4), `SOUL.md`, `MEMORY.md`,
  *   `prev_memory.md`, `automations.json`, and `workspace/`. Strictly validates `botId` (no path traversal)
  *   and never persists webhook secrets on disk.
- * - Control-plane sync (`GET /api/node-sync/v1/bots`, `POST /api/node-sync/v1/bots/:id/memory`,
- *   `POST/PATCH /api/node-sync/v1/bots/:id/runs`, `POST/PATCH /api/node-sync/v1/bots/:id/needs`,
- *   `POST /api/node-sync/v1/bots/deliveries/:deliveryId/ack`) with graceful offline fallback.
+ * - Control-plane sync (`GET /api/node/sync/bots`, `POST /api/node/sync/bots/:id/memory`,
+ *   `POST/PATCH /api/node/sync/bots/:id/runs`, `POST/PATCH /api/node/sync/bots/:id/needs`,
+ *   `POST /api/node/sync/bots/deliveries/:deliveryId/ack`) with graceful offline fallback.
  * - Host reassignment cleanup: stops schedules, aborts active runs, and drops ownership when a bot is
  *   no longer assigned to this node.
  * - Webhook WS dispatch (`bot_webhook`) + offline buffer drain with `untrustedPayload: true` framing and ACK.
@@ -24,7 +24,8 @@ import type {
 	BotSessionMetadata,
 	BotUpdateMemoryInput,
 	BotUpdateMemoryResult,
-} from "@pika/agent-modules/runtime-registry";
+} from "@pika/agent-modules/host-context";
+import { findSecretPattern } from "@pika/agent-modules/shared/secret-screen";
 import {
 	isAbsolutePath,
 	isAgentModelId,
@@ -43,13 +44,13 @@ import {
 	isBotSlug,
 	isBotToolsConfig,
 	isBotTriggerKind,
-	isIsoTimestamp,
 	isSafeBranch,
 	isSafeId,
 	LIMITS,
 	sanitize,
 	utf8Length,
 	type AgentImage,
+	type AgentInitialPrompt,
 	type BotAutomation,
 	type BotEventFilter,
 	type BotLookAroundConfig,
@@ -149,23 +150,7 @@ const KNOWN_AUTOMATION_KEYS = new Set([
 	"updatedAt",
 ]);
 
-const SECRET_PATTERNS: readonly { label: string; pattern: RegExp }[] = [
-	{ label: "PEM private key (BEGIN PRIVATE KEY)", pattern: /BEGIN\s+(?:[A-Z0-9 -]+\s+)?PRIVATE KEY/ },
-	{ label: "API secret key (sk-)", pattern: /\bsk-[A-Za-z0-9_-]{3,}/ },
-	{ label: "GitHub token (ghp_)", pattern: /\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+/ },
-	{ label: "Pika node token (pkn_)", pattern: /\bpkn_[A-Za-z0-9_-]+/ },
-	{ label: "Pika owner token (pko_)", pattern: /\bpko_[A-Za-z0-9_-]+/ },
-	{ label: "Bearer authorization token", pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{4,}/ },
-];
-
 const SENSITIVE_WEBHOOK_HEADER_RE = /^(?:authorization|cookie|set-cookie|x-api-key|x-hub-signature.*|x-pika-signature.*)$/i;
-
-function findSecretPattern(text: string): string | undefined {
-	for (const rule of SECRET_PATTERNS) {
-		if (rule.pattern.test(text)) return rule.label;
-	}
-	return undefined;
-}
 
 /** Validates a `botId` strictly to prevent path traversal or control-character injection. */
 export function validateBotId(botId: string): string {
@@ -234,28 +219,24 @@ function sanitizeOptionalLabel(raw: unknown, maxLen: number): string | undefined
 	return cleaned.length <= maxLen ? cleaned : cleaned.slice(0, maxLen).trim() || undefined;
 }
 
-function sanitizeIso(raw: unknown, fallback: string): string {
-	if (isIsoTimestamp(raw)) return raw;
+function sanitizeUnixMs(raw: unknown, fallback: number): number {
+	if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0) return raw;
+	if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
 	if (typeof raw === "string") {
 		const parsed = Date.parse(raw);
-		if (Number.isFinite(parsed)) {
-			const iso = new Date(parsed).toISOString();
-			if (isIsoTimestamp(iso)) return iso;
-		}
+		if (Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed);
 	}
-	return fallback;
+	return Math.max(0, Math.floor(fallback));
 }
 
-function sanitizeNullableIso(raw: unknown): string | null | undefined {
+function sanitizeNullableUnixMs(raw: unknown): number | null | undefined {
 	if (raw === null) return null;
 	if (raw === undefined) return undefined;
-	if (isIsoTimestamp(raw)) return raw;
+	if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0) return raw;
+	if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
 	if (typeof raw === "string") {
 		const parsed = Date.parse(raw);
-		if (Number.isFinite(parsed)) {
-			const iso = new Date(parsed).toISOString();
-			if (isIsoTimestamp(iso)) return iso;
-		}
+		if (Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed);
 	}
 	return undefined;
 }
@@ -339,7 +320,7 @@ function sanitizeLookAroundConfig(raw: unknown): BotLookAroundConfig | undefined
 	if (rec.permissionMode === null || isBotPermissionMode(rec.permissionMode)) {
 		out.permissionMode = rec.permissionMode;
 	}
-	const lastRunAt = sanitizeNullableIso(rec.lastRunAt);
+	const lastRunAt = sanitizeNullableUnixMs(rec.lastRunAt);
 	if (lastRunAt !== undefined) out.lastRunAt = lastRunAt;
 	return isBotLookAroundConfig(out) ? out : undefined;
 }
@@ -365,7 +346,7 @@ function sanitizeMemoryUpkeepConfig(raw: unknown): BotMemoryUpkeepConfig | undef
 		out.maxMemoryBytes = rec.maxMemoryBytes;
 	}
 	if (typeof rec.prompt === "string") out.prompt = truncateUtf8(rec.prompt, 16 * 1024);
-	const lastRunAt = sanitizeNullableIso(rec.lastRunAt);
+	const lastRunAt = sanitizeNullableUnixMs(rec.lastRunAt);
 	if (lastRunAt !== undefined) out.lastRunAt = lastRunAt;
 	return isBotMemoryUpkeepConfig(out) ? out : undefined;
 }
@@ -637,8 +618,8 @@ export class BotManager {
 		}
 	}
 
-	#nowIso(): string {
-		return new Date(this.#now()).toISOString();
+	#nowMs(): number {
+		return Math.max(0, Math.floor(this.#now()));
 	}
 
 	#requireBot(botId: string): MaterializedBotState {
@@ -813,7 +794,7 @@ export class BotManager {
 	}
 
 	#normalizeBotRecord(raw: Record<string, unknown>): BotRecord {
-		const nowIso = this.#nowIso();
+		const nowMs = this.#nowMs();
 		const id = validateBotId(String(raw.id));
 		const slug = sanitizeBotSlugValue(raw.slug, id);
 		const name = sanitizeLabel(String(raw.name ?? ""), 120, slug);
@@ -826,12 +807,12 @@ export class BotManager {
 			typeof raw.hostGeneration === "number" && Number.isSafeInteger(raw.hostGeneration) && raw.hostGeneration >= 1
 				? raw.hostGeneration
 				: 1;
-		const createdAt = sanitizeIso(raw.createdAt, nowIso);
-		const updatedAt = sanitizeIso(raw.updatedAt, nowIso);
+		const createdAt = sanitizeUnixMs(raw.createdAt, nowMs);
+		const updatedAt = sanitizeUnixMs(raw.updatedAt, nowMs);
 		const hostNodeId = raw.hostNodeId === null ? null : isSafeId(raw.hostNodeId) ? raw.hostNodeId : this.#nodeId();
 		const previousHostNodeId =
 			raw.previousHostNodeId === null ? null : isSafeId(raw.previousHostNodeId) ? raw.previousHostNodeId : undefined;
-		const hostMovedAt = sanitizeNullableIso(raw.hostMovedAt);
+		const hostMovedAt = sanitizeNullableUnixMs(raw.hostMovedAt);
 		const description = typeof raw.description === "string" ? truncateUtf8(raw.description, 4 * 1024) : undefined;
 		const avatar = sanitizeSingleLine(raw.avatar, 512);
 		const rawDefaultModel = typeof raw.defaultModel === "string" ? raw.defaultModel.trim() : raw.defaultModel;
@@ -891,14 +872,14 @@ export class BotManager {
 	}
 
 	#normalizeAutomation(raw: Record<string, unknown>, fallbackBotId: string): BotAutomation {
-		const nowIso = this.#nowIso();
+		const nowMs = this.#nowMs();
 		const triggerKind: BotTriggerKind = isBotTriggerKind(raw.triggerKind) ? raw.triggerKind : "cron";
 		const scheduleSpec = sanitizeSingleLine(raw.scheduleSpec, 256);
 		const timezone = sanitizeOptionalLabel(raw.timezone, 128) ?? "UTC";
 		const eventFilter = sanitizeEventFilterConfig(raw.eventFilter);
 		const rawCwd = typeof raw.cwd === "string" ? raw.cwd.trim() : raw.cwd;
 		const cwd = rawCwd === null ? null : typeof rawCwd === "string" && isAbsolutePath(rawCwd) ? rawCwd : undefined;
-		const lastRunAt = sanitizeNullableIso(raw.lastRunAt);
+		const lastRunAt = sanitizeNullableUnixMs(raw.lastRunAt);
 		const lastStatus = raw.lastStatus === null ? null : isBotRunStatus(raw.lastStatus) ? raw.lastStatus : undefined;
 		return {
 			id: validateBotId(String(raw.id)),
@@ -928,13 +909,13 @@ export class BotManager {
 				: {}),
 			...(lastRunAt !== undefined ? { lastRunAt } : {}),
 			...(lastStatus !== undefined ? { lastStatus } : {}),
-			createdAt: sanitizeIso(raw.createdAt, nowIso),
-			updatedAt: sanitizeIso(raw.updatedAt, nowIso),
+			createdAt: sanitizeUnixMs(raw.createdAt, nowMs),
+			updatedAt: sanitizeUnixMs(raw.updatedAt, nowMs),
 		};
 	}
 
 	#normalizeRunRecord(raw: Record<string, unknown>, fallbackBotId: string): BotRunRecord | undefined {
-		const nowIso = this.#nowIso();
+		const nowMs = this.#nowMs();
 		const id = isSafeId(raw.id) ? raw.id : undefined;
 		const botId = isSafeId(raw.botId) ? raw.botId : isSafeId(fallbackBotId) ? fallbackBotId : undefined;
 		if (!id || !botId) return undefined;
@@ -951,8 +932,8 @@ export class BotManager {
 		const workerBranch = rawBranch === null ? null : isSafeBranch(rawBranch) ? rawBranch : undefined;
 		const summary = raw.summary === null ? null : typeof raw.summary === "string" ? truncateUtf8(raw.summary, MAX_SUMMARY_BYTES) : undefined;
 		const error = raw.error === null ? null : typeof raw.error === "string" ? truncateUtf8(raw.error, MAX_SUMMARY_BYTES) : undefined;
-		const startedAt = sanitizeIso(raw.startedAt, nowIso);
-		const finishedAt = sanitizeNullableIso(raw.finishedAt);
+		const startedAt = sanitizeUnixMs(raw.startedAt, nowMs);
+		const finishedAt = sanitizeNullableUnixMs(raw.finishedAt);
 		const record: BotRunRecord = {
 			id,
 			botId,
@@ -973,7 +954,7 @@ export class BotManager {
 	}
 
 	#normalizeNeedRecord(raw: Record<string, unknown>, fallbackBotId: string): BotNeedRecord | undefined {
-		const nowIso = this.#nowIso();
+		const nowMs = this.#nowMs();
 		const id = isSafeId(raw.id) ? raw.id : undefined;
 		const botId = isSafeId(raw.botId) ? raw.botId : isSafeId(fallbackBotId) ? fallbackBotId : undefined;
 		if (!id || !botId) return undefined;
@@ -990,8 +971,8 @@ export class BotManager {
 				: typeof raw.resolution === "string"
 					? truncateUtf8(raw.resolution, MAX_SUMMARY_BYTES)
 					: undefined;
-		const createdAt = sanitizeIso(raw.createdAt, nowIso);
-		const resolvedAt = sanitizeNullableIso(raw.resolvedAt);
+		const createdAt = sanitizeUnixMs(raw.createdAt, nowMs);
+		const resolvedAt = sanitizeNullableUnixMs(raw.resolvedAt);
 		const record: BotNeedRecord = {
 			id,
 			botId,
@@ -1150,7 +1131,7 @@ export class BotManager {
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
-	// Control-plane sync (`GET /api/node-sync/v1/bots`) & host reassignment cleanup
+	// Control-plane sync (`GET /api/node/sync/bots`) & host reassignment cleanup
 
 	/** Synchronizes assigned bots, automations, and buffered webhook deliveries from the Pika server. */
 	async syncFromServer(options: { botId?: string; throwOnHttpError?: boolean } = {}): Promise<{ synced: number }> {
@@ -1168,12 +1149,12 @@ export class BotManager {
 					return { synced: this.#bots.size };
 				}
 				const origin = server.url.replace(/\/+$/, "");
-				// `GET /api/node-sync/v1/bots` always returns the authoritative set of bots assigned to this node,
+				// `GET /api/node/sync/bots` always returns the authoritative set of bots assigned to this node,
 				// so even a bot-scoped `bot_sync` notification (e.g. after move/delete) reconciles & prunes unassigned bots.
 				if (options.botId) validateBotId(options.botId);
 				let res: Response;
 				try {
-					res = await this.#fetch(`${origin}/api/node-sync/v1/bots`, {
+					res = await this.#fetch(`${origin}/api/node/sync/bots`, {
 						method: "GET",
 						headers: { Authorization: `Bearer ${server.credential}` },
 						signal: AbortSignal.timeout(15_000),
@@ -1203,7 +1184,7 @@ export class BotManager {
 	}
 
 	/**
-	 * Applies a `/api/node-sync/v1/bots` payload: materializes assigned bots, updates local scheduler,
+	 * Applies a `/api/node/sync/bots` payload: materializes assigned bots, updates local scheduler,
 	 * drops schedules & active ownership for bots no longer assigned to this node, and drains buffered deliveries.
 	 */
 	async applyServerSyncSnapshot(
@@ -1328,7 +1309,7 @@ export class BotManager {
 					}
 				}
 				reconciledNeeds = [...byId.values()]
-					.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id.localeCompare(a.id))
+					.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
 					.slice(0, MAX_LOCAL_NEEDS);
 				bot.openNeedsCount = reconciledNeeds.filter((n) => n.status === "open").length;
 			}
@@ -1433,8 +1414,8 @@ export class BotManager {
 		if (this.#disposed || !delivery || typeof delivery.id !== "string" || typeof delivery.botId !== "string") {
 			return false;
 		}
-		const expiresMs = Date.parse(delivery.expiresAt);
-		if (Number.isFinite(expiresMs) && expiresMs <= this.#now()) {
+		const expiresMs = sanitizeNullableUnixMs(delivery.expiresAt);
+		if (typeof expiresMs === "number" && expiresMs <= this.#now()) {
 			return false;
 		}
 		if (this.#inFlightDeliveries.has(delivery.id) || this.#processedDeliveries.has(delivery.id)) {
@@ -1626,15 +1607,19 @@ export class BotManager {
 		peer: AgentPeer | undefined,
 		params: {
 			botId: string;
+			name?: string;
 			message?: string;
 			images?: AgentImage[];
+			initialPrompt?: AgentInitialPrompt;
+			autoAttach?: boolean;
+			deferHydration?: boolean;
 			provider?: string;
 			model?: string;
 			thinking?: string;
 			serviceTier?: ServiceTier;
 			clientNonce?: string;
 		},
-	): Promise<Results["bot.chat.spawn"]> {
+	): Promise<Results["agent.spawn"]> {
 		const state = this.#requireBot(params.botId);
 		const { bot } = state;
 		const { cwd, allowManagedBotWorkspace } = this.#resolveBotCwd(state);
@@ -1659,6 +1644,10 @@ export class BotManager {
 			permissionMode: bot.permissionMode,
 		});
 
+		const initialPrompt =
+			params.initialPrompt ??
+			(params.message ? { message: params.message, ...(params.images ? { images: params.images } : {}) } : undefined);
+
 		return await this.#agents.spawnBotSession(peer, {
 			botId: bot.id,
 			botPermissionMode: bot.permissionMode,
@@ -1667,16 +1656,15 @@ export class BotManager {
 			...(bot.tools ? { botTools: bot.tools } : {}),
 			cwd,
 			allowManagedBotWorkspace,
-			name: bot.name,
+			name: params.name ?? bot.name,
 			...(provider ? { provider } : {}),
 			...(model ? { model } : {}),
 			...(thinking ? { thinking } : {}),
 			...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
 			...(params.clientNonce ? { clientNonce: params.clientNonce } : {}),
-			autoAttach: true,
-			...(params.message
-				? { initialPrompt: { message: params.message, ...(params.images ? { images: params.images } : {}) } }
-				: {}),
+			autoAttach: params.autoAttach ?? true,
+			...(params.deferHydration !== undefined ? { deferHydration: params.deferHydration } : {}),
+			...(initialPrompt ? { initialPrompt } : {}),
 		});
 	}
 
@@ -1791,7 +1779,7 @@ export class BotManager {
 				if (safe) all.push(safe);
 			}
 		}
-		all.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id.localeCompare(a.id));
+		all.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
 		return { needs: all };
 	}
 
@@ -1806,7 +1794,7 @@ export class BotManager {
 		if (!need) {
 			throw new NodeError("not_found", `need ${params.needId} not found for bot ${state.bot.id}`);
 		}
-		const resolvedAt = this.#nowIso();
+		const resolvedAt = this.#nowMs();
 		need.status = params.status;
 		if (params.resolution !== undefined) {
 			need.resolution = truncateUtf8(params.resolution, MAX_SUMMARY_BYTES);
@@ -1860,7 +1848,7 @@ export class BotManager {
 			state.bot.memoryMd = params.memoryMd;
 			state.bot.hasUndo = true;
 		}
-		state.bot.updatedAt = this.#nowIso();
+		state.bot.updatedAt = this.#nowMs();
 		this.#persistBotFiles(state, prevSnapshot !== undefined ? { prevMemoryMd: prevSnapshot } : {});
 
 		const rev = await this.#syncMemoryToServer(state.bot.id, {
@@ -1890,7 +1878,7 @@ export class BotManager {
 		const restored = readFileSync(prevMemoryPath, "utf8");
 		state.bot.memoryMd = restored;
 		state.bot.hasUndo = false;
-		state.bot.updatedAt = this.#nowIso();
+		state.bot.updatedAt = this.#nowMs();
 		this.#persistBotFiles(state, { removePrevMemory: true });
 
 		const rev = await this.#syncMemoryToServer(state.bot.id, {
@@ -1956,7 +1944,7 @@ export class BotManager {
 			body,
 			...(metadata && Object.keys(metadata).length > 0 ? { metadata } : {}),
 			status: "open",
-			createdAt: this.#nowIso(),
+			createdAt: this.#nowMs(),
 		};
 
 		if (activeRun && safeBranch) {
@@ -2012,8 +2000,7 @@ export class BotManager {
 		let count = 0;
 		for (const need of state.needs) {
 			if (need.metadata?.triggerKind !== "look_around") continue;
-			const createdMs = Date.parse(need.createdAt);
-			if (Number.isFinite(createdMs) && zonedDateKey(createdMs, timezone) === today) {
+			if (Number.isFinite(need.createdAt) && zonedDateKey(need.createdAt, timezone) === today) {
 				count++;
 			}
 		}
@@ -2143,7 +2130,7 @@ export class BotManager {
 		},
 	): { run: BotRunRecord; handle: ActiveRunHandle } {
 		const runId = `run_${randomBytes(8).toString("hex")}`;
-		const startedAt = this.#nowIso();
+		const startedAt = this.#nowMs();
 		const run: BotRunRecord = {
 			id: runId,
 			botId: state.bot.id,
@@ -2228,7 +2215,7 @@ export class BotManager {
 				};
 			}
 
-			const finishedAt = this.#nowIso();
+			const finishedAt = this.#nowMs();
 			run.finishedAt = finishedAt;
 			if (result.sessionId && !run.sessionId && isSafeId(result.sessionId)) run.sessionId = result.sessionId;
 			const rawBranch = (result.workerBranch || handle.workerBranch)?.trim();
@@ -2359,18 +2346,18 @@ export class BotManager {
 		botId: string,
 		body: { memoryMd?: string; soulMd?: string; saveUndo?: boolean; clearUndo?: boolean },
 	): Promise<number | undefined> {
-		const resp = await this.#nodeSyncPost(`/api/node-sync/v1/bots/${encodeURIComponent(botId)}/memory`, body, "POST");
+		const resp = await this.#nodeSyncPost(`/api/node/sync/bots/${encodeURIComponent(botId)}/memory`, body, "POST");
 		const rev = (resp?.bot as { revision?: unknown } | undefined)?.revision;
 		return typeof rev === "number" && Number.isSafeInteger(rev) && rev >= 1 ? rev : undefined;
 	}
 
 	async #syncRunCreate(botId: string, run: BotRunRecord): Promise<void> {
-		await this.#nodeSyncPost(`/api/node-sync/v1/bots/${encodeURIComponent(botId)}/runs`, run, "POST");
+		await this.#nodeSyncPost(`/api/node/sync/bots/${encodeURIComponent(botId)}/runs`, run, "POST");
 	}
 
 	async #syncRunPatch(botId: string, run: BotRunRecord): Promise<void> {
 		await this.#nodeSyncPost(
-			`/api/node-sync/v1/bots/${encodeURIComponent(botId)}/runs/${encodeURIComponent(run.id)}`,
+			`/api/node/sync/bots/${encodeURIComponent(botId)}/runs/${encodeURIComponent(run.id)}`,
 			{
 				status: run.status,
 				...(run.sessionId !== undefined ? { sessionId: run.sessionId } : {}),
@@ -2384,12 +2371,12 @@ export class BotManager {
 	}
 
 	async #syncNeedCreate(botId: string, need: BotNeedRecord): Promise<void> {
-		await this.#nodeSyncPost(`/api/node-sync/v1/bots/${encodeURIComponent(botId)}/needs`, need, "POST");
+		await this.#nodeSyncPost(`/api/node/sync/bots/${encodeURIComponent(botId)}/needs`, need, "POST");
 	}
 
 	async #syncNeedPatch(botId: string, need: BotNeedRecord): Promise<void> {
 		await this.#nodeSyncPost(
-			`/api/node-sync/v1/bots/${encodeURIComponent(botId)}/needs/${encodeURIComponent(need.id)}`,
+			`/api/node/sync/bots/${encodeURIComponent(botId)}/needs/${encodeURIComponent(need.id)}`,
 			{
 				status: need.status,
 				...(need.resolution !== undefined ? { resolution: need.resolution } : {}),
@@ -2401,7 +2388,7 @@ export class BotManager {
 
 	async #ackDelivery(deliveryId: string, status: "acked" | "failed", error?: string): Promise<void> {
 		await this.#nodeSyncPost(
-			`/api/node-sync/v1/bots/deliveries/${encodeURIComponent(deliveryId)}/ack`,
+			`/api/node/sync/bots/deliveries/${encodeURIComponent(deliveryId)}/ack`,
 			{ status, ...(error ? { error: truncateUtf8(error, 2_048) } : {}) },
 			"POST",
 		);

@@ -15,19 +15,16 @@ import {
 	type BotReportNeedInput,
 	type BotSessionMetadata,
 	type BotUpdateMemoryInput,
-	getChildSessionHooks,
-	getOrCreateProposeOnlyPolicyRegistry,
-	hasActiveProposeOnlyPolicies,
-	hasSessionMode,
-	setBotBridge,
-	setSessionMode,
-	syncNamedChildSessionHook,
-} from "../../runtime-registry.ts";
-import botExtension, {
+	createAgentHostContext,
+} from "../../host-context.ts";
+import {
 	buildBotSystemPromptSection,
 	checkProposeOnlyShellCommand,
+	createModule as createBotModule,
 	findSecretPattern,
 } from "../index.ts";
+
+let currentHost = createAgentHostContext();
 
 const tempDirs: string[] = [];
 
@@ -106,7 +103,7 @@ function createHarness(options: { sessionId?: string; cwd: string }) {
 		ui: {},
 	} as unknown as ExtensionContext;
 
-	botExtension(pi);
+	createBotModule(currentHost)(pi);
 
 	const emit = async (event: string, payload: unknown = {}, customCtx: ExtensionContext = ctx) => {
 		let last: unknown;
@@ -138,16 +135,12 @@ function installBridge(overrides: Partial<BotSessionMetadata> = {}) {
 		}),
 	};
 
-	setBotBridge(bridge);
+	currentHost.botBridge = bridge;
 	return { bridge, reportedNeeds, memoryUpdates };
 }
 
 afterEach(() => {
-	setBotBridge(undefined);
-	getOrCreateProposeOnlyPolicyRegistry().policies.clear();
-	setSessionMode("bot-sess-1", "propose-only", false);
-	setSessionMode("bot-sess-2", "propose-only", false);
-	syncNamedChildSessionHook("bot-policy", undefined, false);
+	currentHost = createAgentHostContext();
 	while (tempDirs.length > 0) {
 		const dir = tempDirs.pop()!;
 		rmSync(dir, { recursive: true, force: true });
@@ -223,7 +216,7 @@ describe("bot runtime module — read-only permission mode", () => {
 		const h = createHarness({ cwd });
 		await h.emit("session_start", { reason: "startup" });
 
-		expect(hasActiveProposeOnlyPolicies()).toBe(false);
+		expect(currentHost.proposeOnly.hasActive()).toBe(false);
 
 		const blockedCalls: Array<[string, Record<string, unknown>]> = [
 			["write", { path: "README.md", content: "hi" }],
@@ -289,10 +282,10 @@ describe("bot runtime module — propose-only permission mode", () => {
 		await h.emit("session_start", { reason: "startup" });
 
 		// Publishes propose-only policy + session mode + child session hook.
-		expect(hasActiveProposeOnlyPolicies()).toBe(true);
-		expect(hasSessionMode(h.sessionId, "propose-only")).toBe(true);
-		expect(proposeOnlyPolicyFor(repo.commonDir)?.id).toBe(h.sessionId);
-		expect(getChildSessionHooks().some((hook) => hook.name === "bot-policy")).toBe(true);
+		expect(currentHost.proposeOnly.hasActive()).toBe(true);
+		expect(currentHost.sessionModes.has(h.sessionId, "propose-only")).toBe(true);
+		expect(proposeOnlyPolicyFor(repo.commonDir, currentHost.proposeOnly)?.id).toBe(h.sessionId);
+		expect(currentHost.childSessionHooks.list().some((hook) => hook.name === "bot-policy")).toBe(true);
 
 		// Direct write/edit to main checkout, outside repo, or symlink escape -> BLOCKED.
 		for (const [toolName, input] of [
@@ -356,7 +349,7 @@ describe("bot runtime module — propose-only permission mode", () => {
 		}
 
 		// Integration: Herder policy auto-picks recommended findings & rejects disallowed checks.
-		const policy = proposeOnlyPolicyFor(repo.commonDir)!;
+		const policy = proposeOnlyPolicyFor(repo.commonDir, currentHost.proposeOnly)!;
 		const picked = await pickFindings(
 			h.ctx,
 			"Audit",
@@ -371,7 +364,7 @@ describe("bot runtime module — propose-only permission mode", () => {
 		expect(blockedCheckCommand("pnpm test", repo.dir, policy)).toBeUndefined();
 
 		// Integration: agents-md defers AGENTS.md edits under active propose-only policy without dialogs.
-		const agentsMdRes = await reviewToolCall("write", { path: "AGENTS.md", content: "# Modified\n" }, h.ctx);
+		const agentsMdRes = await reviewToolCall("write", { path: "AGENTS.md", content: "# Modified\n" }, h.ctx, currentHost);
 		expect(agentsMdRes).toEqual({
 			block: true,
 			reason:
@@ -379,7 +372,7 @@ describe("bot runtime module — propose-only permission mode", () => {
 		});
 
 		// Child session hook enforces the same rules on child workers!
-		const childHook = getChildSessionHooks().find((hook) => hook.name === "bot-policy")!;
+		const childHook = currentHost.childSessionHooks.list().find((hook) => hook.name === "bot-policy")!;
 		let childHandler!: (event: { toolName: string; input: unknown }, ctx: ExtensionContext) => unknown;
 		childHook.extensionFactory({
 			on: (_ev: string, fn: typeof childHandler) => {
@@ -398,9 +391,9 @@ describe("bot runtime module — propose-only permission mode", () => {
 
 		// Shutdown tears down ProposeOnlyPolicy, session mode, and child hook cleanly.
 		await h.emit("session_shutdown", { reason: "exit" });
-		expect(hasActiveProposeOnlyPolicies()).toBe(false);
-		expect(hasSessionMode(h.sessionId, "propose-only")).toBe(false);
-		expect(getChildSessionHooks().some((hook) => hook.name === "bot-policy")).toBe(false);
+		expect(currentHost.proposeOnly.hasActive()).toBe(false);
+		expect(currentHost.sessionModes.has(h.sessionId, "propose-only")).toBe(false);
+		expect(currentHost.childSessionHooks.list().some((hook) => hook.name === "bot-policy")).toBe(false);
 	});
 
 	it("blocks direct edits in the bot's own starting checkout even when that checkout is itself a linked git worktree", async () => {
@@ -439,7 +432,7 @@ describe("bot runtime module — full-access mode & memory_upkeep lock", () => {
 		const h = createHarness({ cwd });
 		await h.emit("session_start", { reason: "startup" });
 
-		expect(hasActiveProposeOnlyPolicies()).toBe(false);
+		expect(currentHost.proposeOnly.hasActive()).toBe(false);
 		expect(await h.emit("tool_call", { toolName: "write", input: { path: "file.ts", content: "ok" } })).toBeUndefined();
 		expect(await h.emit("tool_call", { toolName: "bash", input: { command: "git push origin feat" } })).toBeUndefined();
 		expect(await h.emit("tool_call", { toolName: "herder", input: { action: "deliver" } })).toBeUndefined();
@@ -451,7 +444,7 @@ describe("bot runtime module — full-access mode & memory_upkeep lock", () => {
 		const h = createHarness({ cwd });
 		await h.emit("session_start", { reason: "startup" });
 
-		expect(hasActiveProposeOnlyPolicies()).toBe(false);
+		expect(currentHost.proposeOnly.hasActive()).toBe(false);
 
 		for (const [toolName, input] of [
 			["read", { path: "README.md" }],
@@ -516,7 +509,7 @@ describe("bot runtime module — bot_report_need & bot_update_memory tools", () 
 			tool.execute("need-err", { kind: "approval", title: "Deploy", body: "Ready" }, undefined, undefined, h.ctx),
 		).rejects.toThrow("server offline");
 
-		setBotBridge(undefined);
+		currentHost.botBridge = undefined;
 		await expect(
 			tool.execute("need-none", { kind: "question", title: "Hi", body: "Body" }, undefined, undefined, h.ctx),
 		).rejects.toThrow(/BotHostBridge is not available/);
@@ -659,7 +652,7 @@ describe("bot runtime module — bot_report_need & bot_update_memory tools", () 
 			expect(bridge.reportNeed).toHaveBeenCalledTimes(1);
 
 			// Child session hook is installed even for full-access when tool restrictions apply
-			const hooks = getChildSessionHooks();
+			const hooks = currentHost.childSessionHooks.list();
 			expect(hooks.some((hook) => hook.name === "bot-policy")).toBe(true);
 
 			await h.emit("session_shutdown", {});

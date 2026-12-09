@@ -3,12 +3,9 @@
  * Unified Orchestration architecture.
  *
  * Re-exports the single-source-of-truth snapshot, command, and host-bridge
- * types and registry accessors from `./runtime-registry.ts` so Stage 2
- * `orch-kernel`, `orch-node`, and `web2-orchestration` share zero-drift
- * contracts without duplicating `Symbol.for(...)` keys.
+ * types sourced from `@pika/protocol` via `./host-context.ts`.
  */
 import {
-	getOrchestrationBridge,
 	ORCHESTRATION_CARD_STATUSES,
 	ORCHESTRATION_COMMAND_ACTIONS,
 	ORCHESTRATION_HERDER_STOP_SCOPES,
@@ -16,8 +13,6 @@ import {
 	ORCHESTRATION_WORKER_KINDS,
 	ORCHESTRATION_WORKER_STATUSES,
 	ORCHESTRATION_WORKTREE_STATUSES,
-	RUNTIME_REGISTRY_KEYS,
-	setOrchestrationBridge,
 	type OrchestrationBoard,
 	type OrchestrationBoardCard,
 	type OrchestrationBoardCardStatus,
@@ -39,10 +34,9 @@ import {
 	type OrchestrationWorkerStatus,
 	type OrchestrationWorkerWorktree,
 	type OrchestrationWorktreeStatus,
-} from "./runtime-registry.ts";
+} from "./host-context.ts";
 
 export {
-	getOrchestrationBridge,
 	ORCHESTRATION_CARD_STATUSES,
 	ORCHESTRATION_COMMAND_ACTIONS,
 	ORCHESTRATION_HERDER_STOP_SCOPES,
@@ -50,7 +44,6 @@ export {
 	ORCHESTRATION_WORKER_KINDS,
 	ORCHESTRATION_WORKER_STATUSES,
 	ORCHESTRATION_WORKTREE_STATUSES,
-	setOrchestrationBridge,
 	type OrchestrationBoard,
 	type OrchestrationBoardCard,
 	type OrchestrationBoardCardStatus,
@@ -73,9 +66,6 @@ export {
 	type OrchestrationWorkerWorktree,
 	type OrchestrationWorktreeStatus,
 };
-
-/** Canonical process-global symbol key for `OrchestrationHostBridge`. */
-export const ORCHESTRATION_BRIDGE_KEY = RUNTIME_REGISTRY_KEYS.orchestration;
 
 /** Worker statuses representing an in-flight (non-terminal) worker. */
 export const ORCHESTRATION_ACTIVE_WORKER_STATUSES = ["queued", "running", "waiting", "blocked"] as const;

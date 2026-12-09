@@ -22,10 +22,10 @@ import {
 	type ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { expect } from "vitest";
+import { createAgentHostContext, type AgentHostContext } from "../../../host-context.ts";
 import { runScratchGc } from "../../gc.ts";
-import scratchExtension, {
-	CHILD_SESSION_HOOKS,
-	SCRATCH_SHARED_KEY,
+import {
+	createModule as createScratchModule,
 	SESSION_LINK_TYPE,
 	settleScratchSweeps,
 	TELEMETRY_TYPE,
@@ -55,11 +55,6 @@ export function expectContains(text: string | undefined, parts: readonly string[
 	for (const part of parts) expect(text, label ?? part).toContain(part);
 }
 
-export function clearScratchGlobals(): void {
-	delete (globalThis as Record<symbol, unknown>)[SCRATCH_SHARED_KEY];
-	delete (globalThis as Record<symbol, unknown>)[CHILD_SESSION_HOOKS];
-}
-
 export async function createScratchSandbox(prefixOrOptions: string | { prefix?: string; createOutsideDir?: boolean } = "pi-scratch-test-") {
 	const { prefix = "pi-scratch-test-", createOutsideDir = true } =
 		typeof prefixOrOptions === "string" ? { prefix: prefixOrOptions } : prefixOrOptions;
@@ -72,10 +67,10 @@ export async function createScratchSandbox(prefixOrOptions: string | { prefix?: 
 	);
 	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
-	clearScratchGlobals();
+	let host = createAgentHostContext({ config: { agentDir } });
 
 	const startSession = (opts?: Partial<StartScratchSessionOptions>) =>
-		startScratchSession({ cwd: projectCwd, agentDir, sessionDir, ...opts });
+		startScratchSession({ cwd: projectCwd, agentDir, sessionDir, host, ...opts });
 	async function withSession<T>(
 		optsOrFn: Partial<StartScratchSessionOptions> | ((h: ScratchSessionHarness) => Promise<T>),
 		maybeFn?: (h: ScratchSessionHarness) => Promise<T>,
@@ -95,14 +90,19 @@ export async function createScratchSandbox(prefixOrOptions: string | { prefix?: 
 		outsideDir,
 		agentDir,
 		sessionDir,
+		get host() {
+			return host;
+		},
+		resetHost: () => {
+			host = createAgentHostContext({ config: { agentDir } });
+		},
 		ws: (...parts: string[]) => path.join(scratchDir(projectCwd), ...parts),
 		touch: (opts: Parameters<typeof touchScratch>[1]) => touchScratch(projectCwd, opts, agentDir),
 		gc: (opts?: Partial<Parameters<typeof runScratchGc>[0]>) => runScratchGc({ cwd: projectCwd, agentDir, ...opts }),
 		startSession,
 		withSession,
 		cleanup: async () => {
-			await settleScratchSweeps();
-			clearScratchGlobals();
+			await settleScratchSweeps(host);
 			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
 			await rm(sandboxRoot, { recursive: true, force: true });
@@ -162,9 +162,9 @@ export function createBareRemote(
 	return remote;
 }
 
-export function loadToolCallHandler(): ToolCallHandler {
+export function loadToolCallHandler(host: AgentHostContext = createAgentHostContext()): ToolCallHandler {
 	let toolCall: ToolCallHandler | undefined;
-	scratchExtension({
+	createScratchModule(host)({
 		on: (event: string, handler: ToolCallHandler) => {
 			if (event === "tool_call") toolCall = handler;
 		},
@@ -253,6 +253,8 @@ export interface StartScratchSessionOptions {
 	cwd: string;
 	agentDir: string;
 	sessionDir: string;
+	host?: AgentHostContext;
+	useScratchExtension?: boolean;
 	binding?: "ui" | "headless" | "child";
 	mode?: "tui" | "rpc" | "print" | "json";
 	sessionManager?: SessionManager;
@@ -265,6 +267,7 @@ export interface StartScratchSessionOptions {
 }
 
 export async function startScratchSession(options: StartScratchSessionOptions) {
+	const host = options.host ?? createAgentHostContext({ config: { agentDir: options.agentDir } });
 	const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false });
 	const faux = fauxProvider({
 		api: options.api ?? "scratch-test-api",
@@ -305,12 +308,16 @@ export async function startScratchSession(options: StartScratchSessionOptions) {
 			settingsManager,
 			modelRuntime,
 			resourceLoaderOptions: {
+				noExtensions: true,
 				noSkills: true,
 				noPromptTemplates: true,
 				noThemes: true,
 				noContextFiles: true,
-				additionalExtensionPaths: [SCRATCH_EXTENSION_PATH],
-				extensionFactories: [(pi) => pi.registerProvider(faux.provider), ...(options.extraFactories ?? [])],
+				extensionFactories: [
+					...(options.useScratchExtension === false ? [] : [createScratchModule(host)]),
+					(pi) => pi.registerProvider(faux.provider),
+					...(options.extraFactories ?? []),
+				],
 			},
 		});
 		expect(services.resourceLoader.getExtensions().errors).toEqual([]);
@@ -351,7 +358,7 @@ export async function startScratchSession(options: StartScratchSessionOptions) {
 						});
 		rt.setRebindSession(bind);
 		await bind();
-		if (options.settleSweeps !== false) await settleScratchSweeps();
+		if (options.settleSweeps !== false) await settleScratchSweeps(host);
 	} catch (error) {
 		try {
 			await runtime?.dispose();

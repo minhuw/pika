@@ -6,13 +6,11 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { credentialsRegistry } from "../credentials.ts";
-import pikaExtension, { CHILD_SESSION_HOOKS, type ChildSessionHook } from "../index.ts";
 import {
 	decideRepository, inspectRepository, listRemotes, normalizeRemoteUrl, parseProjectConfig, PROJECT_CONFIG, projectFromCommonDir, type RepositoryFacts,
 	resolveRepository, validProjectName,
 } from "../repository.ts";
-import { git, ingestSuite, withEnv } from "./support/runtime.ts";
+import { git, ingestSuite, waitFor, withEnv } from "./support/runtime.ts";
 
 describe("normalizeRemoteUrl", () => {
 	it.each([
@@ -123,7 +121,7 @@ describe("resolveRepository", () => {
 		await withEnv({ GIT_DIR: join(other, ".git"), GIT_WORK_TREE: other }, async () => {
 			for (const cwd of [subdir, join(worktree, "src"), join(ticket, "src")]) expect(await resolveRepository(cwd)).toEqual({ project: "my-repo", repository: NORMALIZED });
 			const plain = join(root, "plain"); await mkdir(plain);
-			expect([await resolveRepository(plain), await resolveRepository(join(root, "missing")), credentialsRegistry().repository]).toEqual([{}, {}, resolveRepository]);
+			expect([await resolveRepository(plain), await resolveRepository(join(root, "missing"))]).toEqual([{}, {}]);
 			await withEnv({ PATH: "" }, async () => { expect(await resolveRepository(subdir)).toEqual({ project: "my-repo", repository: NORMALIZED }); });
 		});
 	});
@@ -163,35 +161,39 @@ describe("resolveRepository", () => {
 
 describe("session meta", () => {
 	const env = ingestSuite();
-	const registered = () => [...((globalThis as Record<symbol, Set<ChildSessionHook> | undefined>)[CHILD_SESSION_HOOKS] ?? [])];
-	const items = (key: string) => env.ingest.bodies.flatMap((b) => b.streams ?? []).filter((s) => s.key === key);
-	async function promptAndUpload(opts: Parameters<typeof env.open>[0], reply: string, prompt: string, shutdownFirst = false) {
-		const h = await env.open(opts); h.faux.appendResponses([fauxAssistantMessage(reply)]);
-		await h.session.prompt(prompt); if (shutdownFirst) await h.shutdown();
-		return { h, key: await env.waitUploaded(h) };
+	const registered = () => env.host.childSessionHooks.list();
+	const updates = (sid: string) => env.ingest.metaUpdates.filter((u) => u.sessionId === sid).map((u) => u.meta);
+	async function promptAndStream(opts: Parameters<typeof env.open>[0], reply: string, prompt: string, shutdownFirst = false) {
+		const h = await env.open(opts);
+		h.faux.appendResponses([fauxAssistantMessage(reply)]);
+		await h.session.prompt(prompt);
+		if (shutdownFirst) await h.shutdown();
+		return { h, sid: await env.waitStream(h) };
 	}
 
-	it("uploads the repository name and credential-free URL from a subdirectory and, for a child, a linked worktree", async () => {
+	it("notifies daemon ingest with the repository name and credential-free URL from a subdirectory and, for a child, a linked worktree", async () => {
 		const { subdir, worktree } = await makeRepo(await env.tempDir("pika-repo-"));
-		await env.workspace.enable(env.ingest.url);
-		const { h: main, key } = await promptAndUpload({ cwd: subdir, extensions: [pikaExtension] }, "main", "hello");
+		env.workspace.enable();
+		const { h: main, sid } = await promptAndStream({ cwd: subdir, extensions: [env.pikaExtension()] }, "main", "hello");
 		const expected = { sessionId: main.session.sessionId, cwd: subdir, project: "my-repo", repository: NORMALIZED };
-		expect([items(key)[0], env.ingest.streams.get(key)!.meta, JSON.stringify(env.ingest.bodies).includes("s3cret-token")])
-			.toEqual([expect.objectContaining({ offset: 0, meta: expected }), expected, false]);
-		for (const item of items(key)) expect(item.meta).toEqual(expected);
+		await waitFor(() => env.ingest.streams.get(sid)?.meta.repository === NORMALIZED, 5_000, "repository meta");
+		expect([env.ingest.streams.get(sid)!.meta, JSON.stringify(updates(sid)).includes("s3cret-token")])
+			.toEqual([expected, false]);
 		const manager = SessionManager.create(worktree, env.workspace.sessionDir, { parentSession: main.session.sessionFile });
-		const { h: child, key: childKey } = await promptAndUpload({ cwd: worktree, sessionManager: manager, faux: main.faux, extensions: registered().map((h) => h.extensionFactory) }, "child", "child prompt");
-		expect([items(childKey)[0], child.errors, main.errors]).toEqual([
-			expect.objectContaining({ offset: 0, meta: { sessionId: child.session.sessionId, cwd: worktree, parentSession: main.session.sessionFile, project: "my-repo", repository: NORMALIZED } }), [], [],
+		const { h: child, sid: childSid } = await promptAndStream({ cwd: worktree, sessionManager: manager, faux: main.faux, extensions: registered().map((h) => h.extensionFactory) }, "child", "child prompt");
+		await waitFor(() => env.ingest.streams.get(childSid)?.meta.repository === NORMALIZED, 5_000, "child repository meta");
+		expect([env.ingest.streams.get(childSid)!.meta, child.errors, main.errors]).toEqual([
+			{ sessionId: child.session.sessionId, cwd: worktree, parentSession: main.session.sessionFile, project: "my-repo", repository: NORMALIZED }, [], [],
 		]);
 	});
 
-	it("uploads neither field outside git, and still uploads repository when shutting down right after its only prompt", async () => {
-		await env.workspace.enable(env.ingest.url);
-		const { h: plain, key: plainKey } = await promptAndUpload({ extensions: [pikaExtension] }, "answer", "hello");
-		for (const item of items(plainKey)) expect(item.meta).toEqual({ sessionId: plain.session.sessionId, cwd: env.workspace.cwd });
+	it("notifies neither field outside git, and still notifies repository when shutting down right after its only prompt", async () => {
+		env.workspace.enable();
+		const { h: plain, sid: plainSid } = await promptAndStream({ extensions: [env.pikaExtension()] }, "answer", "hello");
+		for (const meta of updates(plainSid)) expect(meta).toEqual({ sessionId: plain.session.sessionId, cwd: env.workspace.cwd });
 		const { repo } = await makeRepo(await env.tempDir("pika-repo-"));
-		const { key: quickKey } = await promptAndUpload({ cwd: join(repo, "src"), extensions: [pikaExtension] }, "answer", "hello", true);
-		expect(items(quickKey)[0]!.meta).toMatchObject({ project: "my-repo", repository: NORMALIZED });
+		const { sid: quickSid } = await promptAndStream({ cwd: join(repo, "src"), extensions: [env.pikaExtension()] }, "answer", "hello", true);
+		await waitFor(() => env.ingest.streams.get(quickSid)?.meta.repository === NORMALIZED, 5_000, "quick repository meta");
+		expect(env.ingest.streams.get(quickSid)!.meta).toMatchObject({ project: "my-repo", repository: NORMALIZED });
 	});
 });

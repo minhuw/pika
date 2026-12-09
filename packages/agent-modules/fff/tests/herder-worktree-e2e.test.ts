@@ -6,6 +6,7 @@ import { type FauxResponseStep, fauxAssistantMessage, fauxProvider, fauxToolCall
 import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import { ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it } from "vitest";
+import { createAgentHostContext } from "../../host-context.ts";
 import { baseRef, integrationRef } from "../../orchestration/src/herder/config.ts";
 import { cleanupRun, createHerderStepExecutor } from "../../orchestration/src/herder/engine.ts";
 import { createRun } from "../../orchestration/src/herder/journal.ts";
@@ -14,9 +15,8 @@ import { WorkerRuntime } from "../../orchestration/src/runtime.ts";
 import { openVcs } from "../../orchestration/src/vcs.ts";
 import { worktreePath } from "../../orchestration/src/worktree.ts";
 import { createGitFixture, type GitFixture } from "../../orchestration/tests/support/git-fixture.ts";
-import { SHARED_BACKEND_KEY } from "../client.ts";
-import { CHILD_SESSION_HOOKS, type ChildSessionHook } from "../index.ts";
-import { createBackendTracker, createSessionHarness, createTempDirTracker, expectOk, withGlobalOverrides } from "./support/test-helpers.ts";
+import { setSharedFffBackend } from "../client.ts";
+import { createBackendTracker, createSessionHarness, createTempDirTracker, expectOk } from "./support/test-helpers.ts";
 
 const tempDirs = createTempDirTracker("fff-herder-e2e-");
 const fixtures: GitFixture[] = [];
@@ -82,49 +82,50 @@ it("wires fff into Herder explorer/worker worktrees via child-session-hooks, res
 	vcs.updateRef(integrationRef(store.runId), commit1, null);
 
 	const backend = backends.make();
-	const globalStore = globalThis as unknown as Record<symbol, unknown>;
+	const host = createAgentHostContext({ config: { agentDir } });
+	setSharedFffBackend(backend, host);
 
-	await withGlobalOverrides({ [SHARED_BACKEND_KEY]: backend, [CHILD_SESSION_HOOKS]: undefined }, async () => {
-		const parentHost = createSessionHarness({
-			backend,
-			agentDir,
-			cwd: homedir(),
-			initialActiveTools: ["read", "bash", "grep", "find", "ls"],
-			flags: {
-				"fff-enable-home-scan": false,
-				"fff-warn-home-scan": false,
-				"fff-frecency-db": frecencyDbPath,
-				"fff-history-db": historyDbPath,
-			},
-		});
+	const parentHost = createSessionHarness({
+		backend,
+		agentDir,
+		cwd: homedir(),
+		host,
+		initialActiveTools: ["read", "bash", "grep", "find", "ls"],
+		flags: {
+			"fff-enable-home-scan": false,
+			"fff-warn-home-scan": false,
+			"fff-frecency-db": frecencyDbPath,
+			"fff-history-db": historyDbPath,
+		},
+	});
 
-		const runtime = await ModelRuntime.create({
-			credentials: new InMemoryCredentialStore(),
-			modelsPath: null,
-			refreshOnCreate: false,
-		});
-		const faux = fauxProvider({
-			api: "fff-herder-faux-api",
-			provider: "fff-herder-faux",
-			models: [{ id: "main", reasoning: true }],
-		});
-		runtime.registerNativeProvider(faux.provider);
+	const runtime = await ModelRuntime.create({
+		credentials: new InMemoryCredentialStore(),
+		modelsPath: null,
+		refreshOnCreate: false,
+	});
+	const faux = fauxProvider({
+		api: "fff-herder-faux-api",
+		provider: "fff-herder-faux",
+		models: [{ id: "main", reasoning: true }],
+	});
+	runtime.registerNativeProvider(faux.provider);
 
-		let releaseExplorerBarrier = () => {};
-		let parentStarted = false;
-		const shutdownParent = async () => {
-			if (!parentStarted) return;
-			parentStarted = false;
-			await parentHost.emit("session_shutdown", { reason: "quit" });
-		};
+	let releaseExplorerBarrier = () => {};
+	let parentStarted = false;
+	const shutdownParent = async () => {
+		if (!parentStarted) return;
+		parentStarted = false;
+		await parentHost.emit("session_shutdown", { reason: "quit" });
+	};
 
-		try {
-			await parentHost.emit("session_start", { reason: "startup" });
-			parentStarted = true;
-			const fffHooks = () => [...((globalStore[CHILD_SESSION_HOOKS] as Set<ChildSessionHook> | undefined) ?? [])];
-			expect(fffHooks().map((h) => h.name)).toContain("fff");
+	try {
+		await parentHost.emit("session_start", { reason: "startup" });
+		parentStarted = true;
+		const fffHooks = () => host.childSessionHooks.list();
+		expect(fffHooks().map((h) => h.name)).toContain("fff");
 
-			const workerRuntime = new WorkerRuntime();
+		const workerRuntime = new WorkerRuntime({ host });
 			const executor = createHerderStepExecutor({
 				runId: store.runId,
 				store,
@@ -278,9 +279,8 @@ it("wires fff into Herder explorer/worker worktrees via child-session-hooks, res
 
 			await shutdownParent();
 			expect(fffHooks().filter((h) => h.name === "fff")).toHaveLength(0);
-		} finally {
-			releaseExplorerBarrier();
-			await shutdownParent();
-		}
-	});
+	} finally {
+		releaseExplorerBarrier();
+		await shutdownParent();
+	}
 });

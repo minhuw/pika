@@ -1,7 +1,5 @@
-import { getOrCreateProcessSingleton } from "../../runtime-registry.ts";
+import type { AgentHostContext } from "../../host-context.ts";
 import type { ProcessManager } from "./types.ts";
-
-export const MANAGER_KEY = Symbol.for("pi-extensions.processes.manager");
 
 export interface SharedState {
 	manager: ProcessManager | undefined;
@@ -13,21 +11,42 @@ export interface SharedState {
 	reportedReady: Set<string>;
 }
 
-export function sharedState(): SharedState {
-	return getOrCreateProcessSingleton<SharedState>(MANAGER_KEY, () => ({
-		manager: undefined, root: undefined, handoff: false, exitHookInstalled: false,
-		userStops: new Map(), waits: new Map(), reportedReady: new Set(),
-	}));
+const STATE_KEY = "processes.state";
+
+export function createProcessesState(): SharedState {
+	return {
+		manager: undefined,
+		root: undefined,
+		handoff: false,
+		exitHookInstalled: false,
+		userStops: new Map(),
+		waits: new Map(),
+		reportedReady: new Set(),
+	};
 }
 
-export function requireManager(): ProcessManager {
-	const manager = sharedState().manager;
+let defaultState: SharedState = createProcessesState();
+
+export function resetDefaultProcessesState(): void {
+	defaultState = createProcessesState();
+}
+
+export function sharedState(host?: AgentHostContext): SharedState {
+	return host ? host.getOrCreateState(STATE_KEY, createProcessesState) : defaultState;
+}
+
+export function requireManager(state: SharedState = defaultState): ProcessManager {
+	const manager = state.manager;
 	if (!manager) throw new Error("The process manager is not running: no session has started in this Pi process.");
 	return manager;
 }
 
-export async function withUserStop<T>(processId: string, run: () => Promise<T>): Promise<T> {
-	const { userStops } = sharedState();
+export async function withUserStop<T>(
+	processId: string,
+	run: () => Promise<T>,
+	state: SharedState = defaultState,
+): Promise<T> {
+	const { userStops } = state;
 	userStops.set(processId, (userStops.get(processId) ?? 0) + 1);
 	try {
 		return await run();

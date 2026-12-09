@@ -5,7 +5,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { exitDescription, processTable } from "./format.ts";
 import { readyKey } from "./notify.ts";
-import { sharedState } from "./state.ts";
+import { sharedState, type SharedState } from "./state.ts";
 import type { ProcessInfo, ProcessManager, StartOptions } from "./types.ts";
 
 const NOTIFIED = "You will be notified when it becomes ready, prints errors, or exits. Do not sleep or poll; continue other work or end your turn.";
@@ -61,10 +61,6 @@ export function resolveProcessCwd(cwd: string, raw: string | undefined): string 
 }
 
 const text = (value: string) => [{ type: "text" as const, text: value }];
-const reported = (process: ProcessInfo): ProcessInfo => {
-	if (process.status === "ready") sharedState().reportedReady.add(readyKey(process));
-	return process;
-};
 function describe(p: ProcessInfo): string {
 	const exit = exitDescription(p);
 	return [`${p.name} (${p.id}) pid ${p.pid ?? "-"}, ${p.status}`, p.urls.length ? `URLs: ${p.urls.join(" ")}` : "", exit ? `Exit: ${exit}` : "", `Log: ${p.logPath}`]
@@ -72,7 +68,11 @@ function describe(p: ProcessInfo): string {
 		.join("\n");
 }
 
-export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager): void {
+export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager, state: SharedState = sharedState()): void {
+	const reported = (process: ProcessInfo): ProcessInfo => {
+		if (process.status === "ready") state.reportedReady.add(readyKey(process));
+		return process;
+	};
 	const session = (ctx: ExtensionContext) => ctx.sessionManager.getSessionId();
 
 	pi.registerTool({
@@ -159,7 +159,7 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager): 
 				...(params.pattern ? { pattern: params.pattern } : {}),
 				...(params.timeoutSeconds !== undefined ? { timeoutSeconds: params.timeoutSeconds } : {}),
 			});
-			sharedState().waits.set(waitId, session(ctx));
+			state.waits.set(waitId, session(ctx));
 			return {
 				content: text(`Waiting for ${target.name} (${params.until}) as ${waitId}. You will be notified when it is done; end your turn if you have nothing else to do.`),
 				details: { waitId, process: target, until: params.until },

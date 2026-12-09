@@ -7,16 +7,21 @@ import {
 	AGENT_BOT_MODULES,
 	AGENT_BOT_READ_ONLY_MODULES,
 	AGENT_CONVERSATION_MODULES,
+	AGENT_MODULE_FACTORIES,
 	AGENT_OPTIONAL_MODULES,
 	AGENT_PROMPTS,
 	AGENT_RUNTIME_MODULES,
 	AGENT_SKILL_DIRS,
 	AGENT_SKILLS,
+	createBotExtensions,
+	createConversationExtensions,
+	createRuntimeExtensions,
 	type OptionalAgentModule,
 	resolveBotManifest,
 	resolveConversationManifest,
 	resolveRuntimeManifest,
 } from "../packages/agent-modules/manifest.ts";
+import { createAgentHostContext } from "../packages/agent-modules/host-context.ts";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const modulesRoot = path.join(repoRoot, "packages", "agent-modules");
@@ -45,9 +50,11 @@ function readAgentModulesPackage(): RootPackage {
 	return JSON.parse(readFileSync(path.join(modulesRoot, "package.json"), "utf8")) as RootPackage;
 }
 
+const NON_MODULE_DIRS = new Set(["node_modules", "shared"]);
+
 function listModuleDirs(): string[] {
 	return readdirSync(modulesRoot, { withFileTypes: true })
-		.filter((entry) => entry.isDirectory() && !entry.name.startsWith(".") && entry.name !== "node_modules")
+		.filter((entry) => entry.isDirectory() && !entry.name.startsWith(".") && !NON_MODULE_DIRS.has(entry.name))
 		.map((entry) => entry.name)
 		.sort();
 }
@@ -497,6 +504,25 @@ describe("agent-modules manifest contracts", () => {
 		}
 
 		expect(missing, `Missing paths declared in packages/agent-modules/manifest.ts:\n${missing.join("\n")}`).toEqual([]);
+
+		// Every declared runtime/conversation/bot/optional module entry must have a direct typed factory in AGENT_MODULE_FACTORIES.
+		const allDeclaredEntries = new Set<string>([
+			...AGENT_RUNTIME_MODULES,
+			...AGENT_CONVERSATION_MODULES,
+			...AGENT_BOT_READ_ONLY_MODULES,
+			...AGENT_BOT_MODULES,
+			...(Object.values(AGENT_OPTIONAL_MODULES) as readonly OptionalAgentModule[]).map((spec) => spec.entry),
+		]);
+		for (const entry of allDeclaredEntries) {
+			expect(typeof AGENT_MODULE_FACTORIES[entry], `Missing direct module factory for ${entry}`).toBe("function");
+		}
+		const host = createAgentHostContext();
+		expect(createRuntimeExtensions(host).extensions).toHaveLength(AGENT_RUNTIME_MODULES.length);
+		expect(createRuntimeExtensions(host, ["council"]).extensions).toHaveLength(AGENT_RUNTIME_MODULES.length + 1);
+		expect(createConversationExtensions(host).extensions).toHaveLength(AGENT_CONVERSATION_MODULES.length);
+		expect(createConversationExtensions(host, { browser: true }).extensions).toHaveLength(AGENT_CONVERSATION_MODULES.length + 1);
+		expect(createBotExtensions(host, { permissionMode: "read-only" }).extensions).toHaveLength(AGENT_BOT_READ_ONLY_MODULES.length);
+		expect(createBotExtensions(host, { permissionMode: "propose-only" }).extensions).toHaveLength(AGENT_BOT_MODULES.length);
 	});
 
 	it("keeps pika/index.ts strictly last in AGENT_RUNTIME_MODULES and resolveRuntimeManifest()", () => {

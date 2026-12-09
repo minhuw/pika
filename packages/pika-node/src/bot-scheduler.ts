@@ -490,10 +490,20 @@ export function evaluateJobSchedule(job: ScheduledBotJob, nowMs: number): JobSch
 	return { dueNow: false, missedCatchUp: false, nextRunAtMs: targetMs };
 }
 
-function parseTimestampMs(iso: string | null | undefined, fallbackMs: number): number {
-	if (typeof iso !== "string" || !iso) return fallbackMs;
-	const parsed = Date.parse(iso);
+function parseTimestampMs(raw: number | string | null | undefined, fallbackMs: number): number {
+	if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
+	if (typeof raw !== "string" || !raw) return fallbackMs;
+	const parsed = Date.parse(raw);
 	return Number.isFinite(parsed) ? parsed : fallbackMs;
+}
+
+function parseOptionalTimestampMs(raw: number | string | null | undefined): number | undefined {
+	if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
+	if (typeof raw === "string" && raw) {
+		const parsed = Date.parse(raw);
+		if (Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed);
+	}
+	return undefined;
 }
 
 function buildLookAroundPrompt(bot: BotRecord): string {
@@ -544,8 +554,7 @@ export function buildScheduledJobsForBot(
 		}
 		const spec = auto.scheduleSpec?.trim() ?? "";
 		if (!spec) continue;
-		const lastRunAtMs =
-			typeof auto.lastRunAt === "string" && auto.lastRunAt ? parseTimestampMs(auto.lastRunAt, 0) || undefined : undefined;
+		const lastRunAtMs = parseOptionalTimestampMs(auto.lastRunAt);
 		jobs.push({
 			botId: bot.id,
 			jobKey: auto.id,
@@ -584,10 +593,7 @@ export function buildScheduledJobsForBot(
 			scheduleKind = "interval";
 			scheduleSpec = `${Math.max(1, Math.floor(mins))}m`;
 		}
-		const lastRunAtMs =
-			typeof bot.lookAround.lastRunAt === "string" && bot.lookAround.lastRunAt
-				? parseTimestampMs(bot.lookAround.lastRunAt, 0) || undefined
-				: undefined;
+		const lastRunAtMs = parseOptionalTimestampMs(bot.lookAround.lastRunAt);
 		jobs.push({
 			botId: bot.id,
 			jobKey: LOOK_AROUND_JOB_KEY,
@@ -621,10 +627,7 @@ export function buildScheduledJobsForBot(
 				? `0 ${bot.memoryUpkeep.hourUtc} * * *`
 				: DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.scheduleSpec);
 		const timezone = normalizeTimezone(bot.memoryUpkeep?.timezone ?? DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.timezone);
-		const lastRunAtMs =
-			typeof bot.memoryUpkeep?.lastRunAt === "string" && bot.memoryUpkeep.lastRunAt
-				? parseTimestampMs(bot.memoryUpkeep.lastRunAt, 0) || undefined
-				: undefined;
+		const lastRunAtMs = parseOptionalTimestampMs(bot.memoryUpkeep?.lastRunAt);
 		jobs.push({
 			botId: bot.id,
 			jobKey: MEMORY_UPKEEP_JOB_KEY,

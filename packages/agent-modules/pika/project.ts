@@ -1,16 +1,17 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { type AgentHostContext, createAgentHostContext } from "../host-context.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
-import { credentialsRegistry } from "./credentials.ts";
+import { checkDaemonAccess } from "./config.ts";
 import { inspectRepository, PROJECT_CONFIG, type ProjectConfig, type RepositoryState, validProjectName } from "./repository.ts";
 import { cwdOf, errorText, isChildLink, isConversation, isErrno, omitUndefined } from "./util.ts";
 
 const NAME_CHOICE = "None of these: I'll type a project name";
-const SHARED = Symbol.for("pi-extensions.pika.project");
+const PROJECT_STATE_KEY = "pika.project";
 interface Shared { asking: Set<string>; declined: Set<string> }
-const global = globalThis as { [SHARED]?: Shared };
-const shared = (): Shared => (global[SHARED] ??= { asking: new Set(), declined: new Set() });
+const shared = (host: AgentHostContext): Shared =>
+	host.getOrCreateState<Shared>(PROJECT_STATE_KEY, () => ({ asking: new Set(), declined: new Set() }));
 
 export type IdentityChanged = (ctx: ExtensionContext) => Promise<void>;
 
@@ -83,8 +84,12 @@ async function save(ctx: ExtensionContext, cwd: string, checkout: string, config
 	);
 }
 
-export async function projectCommand(ctx: ExtensionCommandContext, changed: IdentityChanged): Promise<void> {
-	if (isConversation()) { ctx.ui.notify("pika: conversation sessions are not associated with a project.", "info"); return; }
+export async function projectCommand(
+	ctx: ExtensionCommandContext,
+	changed: IdentityChanged,
+	host: AgentHostContext = createAgentHostContext(),
+): Promise<void> {
+	if (isConversation(host)) { ctx.ui.notify("pika: conversation sessions are not associated with a project.", "info"); return; }
 	const cwd = cwdOf(ctx);
 	const state = await inspectRepository(cwd);
 	const current = describeIdentity(state);
@@ -93,21 +98,25 @@ export async function projectCommand(ctx: ExtensionCommandContext, changed: Iden
 		ctx.ui.notify(`pika: this repository is ${current}. It has no main checkout (a bare repository or a submodule) to keep ${PROJECT_CONFIG} in.`, "info");
 		return;
 	}
-	if (!ctx.hasUI) { ctx.ui.notify(`pika: this repository is ${current}. Run /pika project in the TUI to change it.`, "info"); return; }
-	shared().declined.delete(state.checkout);
+	if (!ctx.hasUI) { ctx.ui.notify(`pika: this repository is ${current}. Run /pika project in an interactive session to change it.`, "info"); return; }
+	shared(host).declined.delete(state.checkout);
 	const config = await askIdentity(ctx.ui, state, current);
 	if (!config) { ctx.ui.notify("pika: nothing changed.", "info"); return; }
 	await save(ctx, cwd, state.checkout, config, changed);
 }
 
-export function projectExtension(pi: ExtensionAPI, changed: IdentityChanged): void {
+export function projectExtension(
+	pi: ExtensionAPI,
+	changed: IdentityChanged,
+	host: AgentHostContext = createAgentHostContext(),
+): void {
 	let ended = false;
 
 	async function ask(ctx: ExtensionContext, cwd: string): Promise<void> {
 		const state = await inspectRepository(cwd);
 		const checkout = state.checkout;
 		if (!state.question || !checkout || ended) return;
-		const { asking, declined } = shared();
+		const { asking, declined } = shared(host);
 		if (asking.has(checkout) || declined.has(checkout)) return;
 		asking.add(checkout);
 		try {
@@ -124,10 +133,9 @@ export function projectExtension(pi: ExtensionAPI, changed: IdentityChanged): vo
 
 	pi.on("session_start", (_event, ctx) => {
 		ended = false;
-		if (isConversation() || ctx.mode !== "tui" || isChildLink(ctx)) return;
+		if (isConversation(host) || ctx.mode !== "tui" || isChildLink(ctx)) return;
 		const cwd = cwdOf(ctx);
-		const credentials = credentialsRegistry().current;
-		if (!credentials || credentials.isExcluded(cwd)) return;
+		if (!checkDaemonAccess(host, cwd).ok) return;
 		void ask(ctx, cwd).catch(() => undefined);
 	});
 	pi.on("session_shutdown", () => { ended = true; });

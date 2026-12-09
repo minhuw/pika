@@ -1,5 +1,4 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { credentialsRegistry } from "../credentials.ts";
 import { completeSubcommand } from "../util.ts";
 import { hasMode } from "./modes.ts";
 import { deviceLabel, headerField, roomLine, sessionLine } from "./protocol.ts";
@@ -26,12 +25,12 @@ export function registerRelayCommand(pi: ExtensionAPI, state: RelayState, deps: 
 		});
 
 	async function statusCommand(context: ExtensionCommandContext): Promise<void> {
-		const current = credentialsRegistry().current;
+		const serverUrl = state.host.config.serverUrl;
 		const reason = offlineReason(state);
 		const connState = state.connection?.state;
 		const lines = [
 			reason ? `Relay is offline: ${reason}.` : `Relay is online${connState?.kind === "online" ? ` as device ${deviceLabel(connState.welcome)}` : ""}.`,
-			`Server: ${current ? current.url : "none (pika is not configured)"}`,
+			`Server: ${state.host.daemon?.relay ? (serverUrl ?? "connected via pika-node") : "none (pika is not configured)"}`,
 			`This session: ${state.sessionId ?? context.sessionManager.getSessionId()}`,
 		];
 		if (!reason) {
@@ -51,7 +50,7 @@ export function registerRelayCommand(pi: ExtensionAPI, state: RelayState, deps: 
 		const id = state.sessionId ?? context.sessionManager.getSessionId();
 		await runNotifying(context, async () => {
 			if (rest[0] !== "off") {
-				if (!hasMode(id, SWARM)) { context.ui.notify("Turn on /swarm first: a representative must stay responsive.", "warning"); return; }
+				if (!hasMode(state.host, id, SWARM)) { context.ui.notify("Turn on /swarm first: a representative must stay responsive.", "warning"); return; }
 				const detail = await deps.rooms.updateRoomMembership(rest[0]!, "represent");
 				deps.rooms.learnRoom(detail.room);
 				context.ui.notify(`This session now represents you in #${headerField(detail.room.name)}: the room's other members report to it.`, "info");
@@ -112,7 +111,7 @@ export function registerRelayCommand(pi: ExtensionAPI, state: RelayState, deps: 
 			} else if (command === "on" && !rest.length) {
 				state.off = false;
 				const kind = state.connection?.state.kind;
-				guard(() => deps.evaluate(kind === "stopped" || kind === "retrying"));
+				guard(() => deps.evaluate(kind !== "online"));
 				const reason = blocked(state);
 				context.ui.notify(reason ? `Relay stays offline: ${reason}.` : "Relay is on for this session; /relay shows the connection.", reason ? "warning" : "info");
 			} else context.ui.notify(USAGE, "error");

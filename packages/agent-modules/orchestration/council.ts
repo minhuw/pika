@@ -4,9 +4,16 @@
  * Referenced by `AGENT_OPTIONAL_MODULES.council.entry` in `packages/agent-modules/manifest.ts`
  * and loaded strictly before `./pika/index.ts` when `"council"` is enabled.
  */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { type AgentHostContext, createAgentHostContext } from "../host-context.ts";
 import { registerCouncil } from "./src/council/index.ts";
 import { getOrchestrationKernel } from "./src/kernel.ts";
+
+export function createModule(host: AgentHostContext = createAgentHostContext()): ExtensionFactory {
+	return function councilOptionalExtension(pi: ExtensionAPI): void {
+		registerCouncil(pi, getOrchestrationKernel(host));
+	};
+}
 
 export default function councilOptionalExtension(pi: ExtensionAPI): void {
 	registerCouncil(pi, getOrchestrationKernel());

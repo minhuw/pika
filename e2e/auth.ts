@@ -7,7 +7,6 @@
 //   verify browser sessions (`Sign out` / `Sign out everywhere`), and finish with the login rate limit.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { setHostConfig } from "@pika/agent-modules/runtime-registry";
 import { generateIdentity, toBase64Url } from "@pika/protocol";
 import { allEntries, nodes, type ReadApi, type SessionSummary } from "./api.ts";
 import type { Ui } from "./browser.ts";
@@ -27,7 +26,9 @@ export interface NewMachine {
 	ui: ScriptedUI;
 	/** Tokens and keys that must never appear in anything pika showed. */
 	secrets: string[];
-	/** Restarts the in-process Pi session so extensions pick up updated host-config. */
+	/** Updates daemon-owned ingest server credentials (never passed into agent worker config). */
+	setServer(server: { url: string; credential: string } | undefined): void;
+	/** Restarts the in-process Pi session. */
 	restart(): Promise<void>;
 }
 
@@ -97,12 +98,12 @@ async function uploads(machine: NewMachine, t: AuthTargets, prompt: string, id: 
  */
 export async function checkNodeJoinFlow(browser: Ui, machine: NewMachine, t: AuthTargets): Promise<JoinedNode> {
 	// Legacy v1 `pika_` bearer tokens are unconditionally rejected with 401 on ingest.
-	const legacyIngest = await fetch(`${t.url}/api/ingest/v1/batch`, {
+	const legacyIngest = await fetch(`${t.url}/api/node/ingest/batch`, {
 		method: "POST",
 		headers: { authorization: `Bearer pika_${"a".repeat(64)}`, "content-type": "application/json" },
 		body: JSON.stringify({ client: { host: "e2e" } }),
 	});
-	checkEqual(legacyIngest.status, 401, "legacy pika_ token rejected on /api/ingest/v1/batch");
+	checkEqual(legacyIngest.status, 401, "legacy pika_ token rejected on /api/node/ingest/batch");
 	await legacyIngest.text();
 
 	// Open the v2 Nodes page and mint a join ticket via the Add Node modal.
@@ -122,7 +123,7 @@ export async function checkNodeJoinFlow(browser: Ui, machine: NewMachine, t: Aut
 	// Redeem with an invalid signature first -> 401.
 	const identity = await generateIdentity();
 	const nodePublicKey = toBase64Url(identity.spki);
-	const badSig = await fetch(`${t.url}/api/v1/nodes/join`, {
+	const badSig = await fetch(`${t.url}/api/node/join`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({
@@ -132,7 +133,7 @@ export async function checkNodeJoinFlow(browser: Ui, machine: NewMachine, t: Aut
 			name: t.device,
 		}),
 	});
-	checkEqual(badSig.status, 401, "POST /api/v1/nodes/join with invalid signature returns 401");
+	checkEqual(badSig.status, 401, "POST /api/node/join with invalid signature returns 401");
 	await badSig.text();
 
 	// Redeem with valid ECDSA P-256 possession signature -> 200 with unified `pkn_` credential.
@@ -143,12 +144,12 @@ export async function checkNodeJoinFlow(browser: Ui, machine: NewMachine, t: Aut
 		signature,
 		name: t.device,
 	});
-	const joinRes = await fetch(`${t.url}/api/v1/nodes/join`, {
+	const joinRes = await fetch(`${t.url}/api/node/join`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: joinPayload,
 	});
-	checkEqual(joinRes.status, 200, "POST /api/v1/nodes/join with valid possession signature");
+	checkEqual(joinRes.status, 200, "POST /api/node/join with valid possession signature");
 	const joined = (await joinRes.json()) as {
 		nodeId: string;
 		name: string;
@@ -160,19 +161,19 @@ export async function checkNodeJoinFlow(browser: Ui, machine: NewMachine, t: Aut
 	machine.secrets.push(pktSecret, joined.credential);
 
 	// 60 s idempotent retry with identical (ticket, nodePublicKey) returns the exact same nodeId & credential.
-	const retryRes = await fetch(`${t.url}/api/v1/nodes/join`, {
+	const retryRes = await fetch(`${t.url}/api/node/join`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: joinPayload,
 	});
-	checkEqual(retryRes.status, 200, "idempotent retry of POST /api/v1/nodes/join");
+	checkEqual(retryRes.status, 200, "idempotent retry of POST /api/node/join");
 	const retried = (await retryRes.json()) as { nodeId: string; credential: string };
 	checkEqual({ nodeId: retried.nodeId, credential: retried.credential }, { nodeId: joined.nodeId, credential: joined.credential }, "idempotent join response");
 
 	// A second keypair trying to reuse the claimed ticket is rejected with 401.
 	const otherId = await generateIdentity();
 	const otherSig = await signJoinTicket(otherId.privateKey, pktSecret, otherId.spki);
-	const replayRes = await fetch(`${t.url}/api/v1/nodes/join`, {
+	const replayRes = await fetch(`${t.url}/api/node/join`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({
@@ -184,8 +185,8 @@ export async function checkNodeJoinFlow(browser: Ui, machine: NewMachine, t: Aut
 	checkEqual(replayRes.status, 401, "reusing claimed join ticket with a different keypair returns 401");
 	await replayRes.text();
 
-	// Inject host-config for the joined credential and restart Pi so pika attaches with it.
-	setHostConfig({ url: t.url, token: joined.credential });
+	// Configure daemon-owned ingest with the joined credential and restart Pi.
+	machine.setServer({ url: t.url, credential: joined.credential });
 	await machine.restart();
 
 	const summary = await uploads(machine, t, PROMPTS.paired, joined.nodeId);
@@ -278,7 +279,7 @@ export async function checkNodes(browser: Ui, machine: NewMachine, t: AuthTarget
 	await waitFor(async () => (await browser.count(row)) === 0, 5_000, "the revoked node to leave the list");
 	check(!(await nodes(t.api)).some((item) => item.id === joined.id), "the revoked node is still listed by GET /api/v1/nodes");
 
-	const ingest = await fetch(`${t.url}/api/ingest/v1/batch`, {
+	const ingest = await fetch(`${t.url}/api/node/ingest/batch`, {
 		method: "POST",
 		headers: { authorization: `Bearer ${joined.token}`, "content-type": "application/json" },
 		body: JSON.stringify({ client: { host: "e2e" } }),
@@ -290,15 +291,15 @@ export async function checkNodes(browser: Ui, machine: NewMachine, t: AuthTarget
 		async () => {
 			await machine.pi.session.prompt("/pika");
 			shown = machine.ui.last?.message ?? "";
-			return /^Last error: \S+ the server rejected the token \(401\)/m.test(shown) ? shown : undefined;
+			return /Daemon ingest: halted/i.test(shown) && /the server rejected the token \(401\)/i.test(shown) ? shown : undefined;
 		},
 		15_000,
-		"/pika to report that the server rejected the revoked token",
+		"/pika to report that daemon ingest halted on revoked token (401)",
 		250,
 	).catch((error: Error) => {
 		throw new Error(`${error.message}; /pika says:\n${shown}`);
 	});
-	check(status.includes("Stopped: the server rejected the token (401)"), `/pika after the revocation:\n${status}`);
+	check(status.includes("Daemon ingest: halted") && status.includes("the server rejected the token (401)"), `/pika after the revocation:\n${status}`);
 	noSecrets(machine);
 	browser.noProblems("on the Nodes page");
 	log(`nodes: toggled readAccess (403 -> 200) and revoked ${t.renamed}; ingest answers 401 and /pika halts`);

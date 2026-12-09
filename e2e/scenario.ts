@@ -5,17 +5,19 @@ import { InMemoryCredentialStore, type Model } from "@earendil-works/pi-ai";
 import type { FauxProviderHandle } from "@earendil-works/pi-ai/providers/faux";
 import {
 	createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
-	type AgentSession, type ExtensionUIContext,
+	type AgentSession, type ExtensionFactory, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
+import { createAgentHostContext, type AgentHostContext } from "@pika/agent-modules/host-context";
+import { AGENT_MODULE_FACTORIES } from "@pika/agent-modules/manifest";
+import type { IngestService } from "../packages/pika-node/src/ingest.ts";
 import type { MockProvider, ScriptedReply, ScriptedToolCall } from "./support/provider-server.ts";
 import { check } from "./util.ts";
 
 export const PROVIDER = "pika-e2e-openai";
 /** A provider whose API exposes no request payload. */
 export const LOCAL_PROVIDER = "pika-e2e-local";
-const REPO = join(import.meta.dirname, "..");
-/** The repository's agent modules in load order, pika last. */
-export const EXTENSIONS = ["packages/agent-modules/orchestration/index.ts", "packages/agent-modules/pika/index.ts"].map((path) => join(REPO, path));
+/** The repository's direct-factory module keys in load order, pika last. */
+export const E2E_MODULE_KEYS = ["./orchestration/index.ts", "./pika/index.ts"] as const;
 
 /** A word that only a tool result contains, for the search check. */
 export const SEARCH_WORD = "zephyrine";
@@ -201,18 +203,50 @@ export async function startPi(options: {
 	cwd: string; agentDir: string; sessionDir: string; provider: Pick<MockProvider, "baseUrl">; local: FauxProviderHandle; sessionFile?: string;
 	/** Answers to extension prompts, if any. */
 	dialogs?: ScriptedDialogs;
-	extensions?: string[];
+	/** Daemon-owned ingest service bridged into `host.daemon.ingest` (zero `pkn_` credentials in worker). */
+	ingest?: IngestService;
+	/** Optional display server URL passed as non-secret metadata in `host.config.serverUrl`. */
+	serverUrl?: string;
+	/** Override the direct module factory keys (defaults to orchestration + pika). */
+	moduleKeys?: readonly string[];
+	/** Optional pre-built AgentHostContext. */
+	host?: AgentHostContext;
 	extraExtensionFactories?: NonNullable<ConstructorParameters<typeof DefaultResourceLoader>[0]>["extensionFactories"];
 }): Promise<Pi> {
 	const { cwd, agentDir, sessionDir, provider } = options;
 	const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false });
 	runtime.registerProvider(PROVIDER, { baseUrl: provider.baseUrl, apiKey: "e2e-key", api: "openai-completions", models: [{ ...model(provider.baseUrl) }] });
 	runtime.registerNativeProvider(options.local.provider);
+	const host = options.host ?? createAgentHostContext({
+		config: {
+			agentDir,
+			...(options.serverUrl ? { serverUrl: options.serverUrl } : {}),
+		},
+		...(options.ingest
+			? {
+					daemon: {
+						ingest: options.ingest.createWorkerBridge(),
+						agentHttp: async () => ({
+							ok: false,
+							status: 503,
+							error: "agentHttp not configured in in-process e2e harness",
+							errorKind: "network" as const,
+						}),
+					},
+				}
+			: {}),
+	});
+	const moduleFactories: ExtensionFactory[] = (options.moduleKeys ?? E2E_MODULE_KEYS).map((key) => {
+		const factory = AGENT_MODULE_FACTORIES[key];
+		check(factory, `unknown agent module factory key: ${key}`);
+		return factory(host);
+	});
 	const contexts: unknown[][] = [];
 	const resources = new DefaultResourceLoader({
-		cwd, agentDir, noExtensions: true, additionalExtensionPaths: options.extensions ?? EXTENSIONS,
+		cwd, agentDir, noExtensions: true, additionalExtensionPaths: [],
 		noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
 		extensionFactories: [
+			...moduleFactories,
 			...(options.extraExtensionFactories ?? []),
 			(pi) => {
 				pi.on("context_with_system", (event) => { contexts.push(JSON.parse(JSON.stringify(event.messages)) as unknown[]); });

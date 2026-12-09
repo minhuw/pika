@@ -3,26 +3,17 @@
 // on their Apply. Children (subagents, Herder steps, dreams) and sessions without a UI pass; when a propose-only
 // policy or propose-only session mode is active, the change is refused so it waits for user review in a report or
 // proposal. `bash` is not gated.
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
-import {
-	hasActiveProposeOnlyPolicies,
-	hasAnySessionMode,
-	RUNTIME_REGISTRY_KEYS,
-} from "../runtime-registry.ts";
+import type { AgentHostContext } from "../host-context.ts";
+import { canonicalPath, normalizeFileToolPath, resolveToolPath } from "../shared/path-policy.ts";
 import { CONTEXT_FILE_NAMES, formatFinding, lintContextFile, newFindings, repositoryRoot, type LintFinding } from "./lint.ts";
 import { CHOICES, DEFAULT_CONTEXT, diffPatch, hasStructuredUiBridge, hunkHeader, MAX_FINDINGS, NO_NEWLINE_MARKER, promptReviewDialog, REVIEW_CHOICES, reviewAction } from "./review-ui.ts";
 
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
-/** Propose-only policies are published here; read via runtime-registry. */
-export const PROPOSE_ONLY_KEY = RUNTIME_REGISTRY_KEYS.proposeOnly;
-/** Active session modes (including `"propose-only"`) are published here; read via runtime-registry. */
-export const SESSION_MODES_KEY = RUNTIME_REGISTRY_KEYS.sessionModes;
 
-export { CHOICES };
+export { CHOICES, resolveToolPath };
 /** The diff lines (hunk headers and body) the dialog shows at most. */
 export const MAX_DIFF_LINES = 40;
 const MAX_LINE_CHARS = 300;
@@ -51,38 +42,11 @@ export function isChildSession(ctx: Pick<ExtensionContext, "mode" | "sessionMana
 }
 
 /** Whether direct context-file edits should be deferred: some session holds a propose-only policy or propose-only mode. */
-export function userAway(): boolean {
-	return hasActiveProposeOnlyPolicies() || hasAnySessionMode("propose-only");
+export function userAway(host?: AgentHostContext): boolean {
+	return Boolean(host?.proposeOnly.hasActive() || host?.sessionModes.hasAny("propose-only"));
 }
 
-// ---- Paths (extensions do not import each other) ----
-
-/** The deepest existing ancestor's real path followed by the missing rest, following a dangling symlink. */
-function canonical(path: string, seen = new Set<string>()): string {
-	const absolute = resolve(path);
-	const trailing: string[] = [];
-	let current = absolute;
-	for (;;) {
-		try {
-			const real = realpathSync.native(current);
-			return trailing.length > 0 ? join(real, ...trailing) : real;
-		} catch {
-			try {
-				if (lstatSync(current).isSymbolicLink() && !seen.has(current)) {
-					seen.add(current);
-					const target = canonical(resolve(dirname(current), readlinkSync(current)), seen);
-					return trailing.length > 0 ? join(target, ...trailing) : target;
-				}
-			} catch {
-				// Missing: try the parent.
-			}
-		}
-		const parent = dirname(current);
-		if (parent === current) return absolute;
-		trailing.unshift(basename(current));
-		current = parent;
-	}
-}
+// ---- Paths (shared symlink-safe canonicalization) ----
 
 const CONTEXT_FILE_NAMES_LOWER = new Set(CONTEXT_FILE_NAMES.map((name) => name.toLowerCase()));
 
@@ -91,30 +55,12 @@ export function isGatedContextFile(path: string): boolean {
 	return CONTEXT_FILE_NAMES_LOWER.has(basename(path).toLowerCase());
 }
 
-const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
-
 function normalizeToolPath(raw: string, cwd: string): string | undefined {
-	let path = raw.replace(UNICODE_SPACES, " ");
-	if (path.startsWith("@")) path = path.slice(1);
-	if (path === "~") path = homedir();
-	else if (path.startsWith("~/")) path = join(homedir(), path.slice(2));
-	else if (/^file:\/\//.test(path)) {
-		try {
-			path = fileURLToPath(path);
-		} catch {
-			return undefined;
-		}
+	try {
+		return resolve(canonicalPath(cwd), normalizeFileToolPath(raw));
+	} catch {
+		return undefined;
 	}
-	return resolve(canonical(cwd), path);
-}
-
-/**
- * A `write`/`edit` path resolved the way Pi's file tools resolve it (Unicode spaces become spaces, one leading `@` is
- * dropped, `~` is expanded, a `file://` URL becomes its path), then canonicalized. Undefined when Pi could not resolve it.
- */
-export function resolveToolPath(raw: string, cwd: string): string | undefined {
-	const resolved = normalizeToolPath(raw, cwd);
-	return resolved ? canonical(resolved) : undefined;
 }
 
 /** `file` relative to `root` when inside it, else absolute. */
@@ -260,20 +206,25 @@ function propose(tool: "edit" | "write", input: Record<string, unknown>, file: s
 }
 
 /** The gate's verdict on one tool call: undefined lets it run. */
-export async function reviewToolCall(toolName: string, input: unknown, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined> {
+export async function reviewToolCall(
+	toolName: string,
+	input: unknown,
+	ctx: ExtensionContext,
+	host?: AgentHostContext,
+): Promise<ToolCallEventResult | undefined> {
 	if (toolName !== "edit" && toolName !== "write") return undefined;
 	if (isChildSession(ctx)) return undefined;
 	const args = (input ?? {}) as Record<string, unknown>;
 	const raw = typeof args.path === "string" ? args.path : undefined;
 	const normalized = raw?.trim() ? normalizeToolPath(raw, ctx.cwd) : undefined;
-	const file = normalized ? canonical(normalized) : undefined;
+	const file = normalized ? canonicalPath(normalized) : undefined;
 	// The written file, or the name the agent wrote through: an AGENTS.md symlink makes its target a context file.
 	if (!file || !(isGatedContextFile(file) || isGatedContextFile(normalized!) || isGatedContextFile(raw!.trim().replace(/^@/, "")))) return undefined;
 
 	const root = rootFor(file);
 	const path = displayPath(root, file);
-	if (userAway()) return { block: true, reason: reasons.away(path) };
-	if (!ctx.hasUI) return undefined;
+	if (userAway(host)) return { block: true, reason: reasons.away(path) };
+	if (!ctx.hasUI && !hasStructuredUiBridge(host)) return undefined;
 
 	const proposal = propose(toolName, args, file, path);
 	if (proposal.kind === "allow") return undefined;
@@ -283,11 +234,12 @@ export async function reviewToolCall(toolName: string, input: unknown, ctx: Exte
 	const options = { signal: ctx.signal };
 	let choice: string | undefined;
 	let note: string | undefined;
-	if (hasStructuredUiBridge()) {
+	if (hasStructuredUiBridge(host)) {
 		const decision = await promptReviewDialog(
 			ctx,
 			{ path, tool: toolName, before: proposal.before, after: proposal.after, existed: proposal.existed, added },
 			ctx.signal,
+			host,
 		);
 		choice = decision?.choice;
 		note = decision?.note;
@@ -316,6 +268,6 @@ export async function reviewToolCall(toolName: string, input: unknown, ctx: Exte
 }
 
 /** Registers the review gate on `tool_call`. */
-export function registerGate(pi: ExtensionAPI): void {
-	pi.on("tool_call", (event, ctx) => reviewToolCall(event.toolName, event.input, ctx));
+export function registerGate(pi: ExtensionAPI, host?: AgentHostContext): void {
+	pi.on("tool_call", (event, ctx) => reviewToolCall(event.toolName, event.input, ctx, host));
 }

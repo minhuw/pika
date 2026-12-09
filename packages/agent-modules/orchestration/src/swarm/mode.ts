@@ -3,7 +3,7 @@
  *
  * - Keeps `systemPromptOptions.sections.swarm` fixed after first run via `{ base: boolean }` pin.
  * - Sends mid-session switches as hidden custom messages (`customType: "swarm"`).
- * - Publishes `"swarm"` via `setSessionMode(...)` (used by `pika/relay`) and `OrchestrationKernel`.
+ * - Publishes `"swarm"` via `kernel.host.sessionModes.set(...)` (used by `pika/relay`) and `OrchestrationKernel`.
  */
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -15,7 +15,6 @@ import {
 	getAgentDir,
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { setSessionMode } from "../../../runtime-registry.ts";
 import type { OrchestrationKernel } from "../kernel.ts";
 import {
 	formatBoard,
@@ -173,7 +172,7 @@ export function registerSwarmMode(pi: ExtensionAPI, kernel: OrchestrationKernel)
 		currentCtx = ctx;
 		const sid = ctx.sessionManager.getSessionId();
 		setStatus(ctx, active);
-		setSessionMode(sid, NAME, active);
+		kernel.host.sessionModes.set(sid, NAME, active);
 		kernel.setSwarmActive(sid, active);
 	}
 
@@ -224,7 +223,7 @@ export function registerSwarmMode(pi: ExtensionAPI, kernel: OrchestrationKernel)
 		unsubBoard();
 		currentCtx = undefined;
 		const sid = ctx.sessionManager.getSessionId();
-		setSessionMode(sid, NAME, false);
+		kernel.host.sessionModes.set(sid, NAME, false);
 		kernel.setSwarmActive(sid, false);
 	});
 

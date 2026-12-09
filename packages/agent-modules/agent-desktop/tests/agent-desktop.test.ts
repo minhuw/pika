@@ -17,10 +17,10 @@ import {
 	type CreateAgentSessionRuntimeFactory,
 	type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
-import agentDesktopExtension, {
-	AGENT_DESKTOP_SHARED_KEY,
+import { createAgentHostContext } from "../../host-context.ts";
+import {
 	AGENT_DESKTOP_STATUS_KEY,
-	CHILD_SESSION_HOOKS,
+	createModule as createAgentDesktopModule,
 	deriveDesktopSessionId,
 	formatDesktopStatus,
 	INSTALL_HINT,
@@ -30,11 +30,9 @@ import agentDesktopExtension, {
 	PHYSICAL_SUBCOMMANDS,
 	resolveBundledAgentDesktop,
 	runAgentDesktop,
-	type ChildSessionHook,
 	type ParsedAgentDesktopArgv,
 } from "../index.ts";
 
-const extensionPath = fileURLToPath(new URL("../index.ts", import.meta.url));
 const repoRoot = fileURLToPath(new URL("../../../../", import.meta.url));
 const skillsRoot = path.join(repoRoot, "packages/agent-modules/agent-desktop/skills");
 const skillDir = path.join(skillsRoot, "agent-desktop");
@@ -202,13 +200,9 @@ beforeEach(async () => {
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	process.env.AGENT_DESKTOP_BIN = fakeBinPath;
 	delete process.env.AGENT_DESKTOP_SESSION;
-	delete (globalThis as Record<symbol, unknown>)[AGENT_DESKTOP_SHARED_KEY];
-	delete (globalThis as Record<symbol, unknown>)[CHILD_SESSION_HOOKS];
 });
 
 afterEach(async () => {
-	delete (globalThis as Record<symbol, unknown>)[AGENT_DESKTOP_SHARED_KEY];
-	delete (globalThis as Record<symbol, unknown>)[CHILD_SESSION_HOOKS];
 	for (const [k, v] of Object.entries(savedEnv)) {
 		if (v === undefined) delete process.env[k];
 		else process.env[k] = v;
@@ -582,6 +576,7 @@ describe("4 — Real Pi session integration, UI status, session lifecycle, and /
 		const ui = createRecordingUi();
 		let capturedApi: any;
 
+		const host = createAgentHostContext();
 		const createRuntime: CreateAgentSessionRuntimeFactory = async ({ cwd: runtimeCwd, agentDir: runtimeAgentDir, sessionManager, sessionStartEvent }) => {
 			const services = await createAgentSessionServices({
 				cwd: runtimeCwd,
@@ -593,8 +588,10 @@ describe("4 — Real Pi session integration, UI status, session lifecycle, and /
 					noPromptTemplates: true,
 					noThemes: true,
 					noContextFiles: true,
-					additionalExtensionPaths: [extensionPath],
-					extensionFactories: [(pi) => { capturedApi = pi; pi.registerProvider(faux.provider); }],
+					extensionFactories: [
+						(pi) => { capturedApi = pi; pi.registerProvider(faux.provider); },
+						createAgentDesktopModule(host),
+					],
 				},
 			});
 			expect(services.resourceLoader.getExtensions().errors).toEqual([]);
@@ -639,6 +636,7 @@ describe("4 — Real Pi session integration, UI status, session lifecycle, and /
 
 		return {
 			runtime,
+			host,
 			get session() { return runtime.session; },
 			faux,
 			ui,
@@ -671,9 +669,7 @@ describe("4 — Real Pi session integration, UI status, session lifecycle, and /
 		let disposed = false;
 		try {
 			expect(h.getPiApi().getAllTools().some((t: { name: string }) => t.name === "agent_desktop")).toBe(true);
-			const hooks = (globalThis as Record<symbol, unknown>)[CHILD_SESSION_HOOKS] as Set<ChildSessionHook> | undefined;
-			expect(hooks).toBeInstanceOf(Set);
-			expect([...(hooks ?? [])].some((item) => item.name === "agent-desktop")).toBe(true);
+			expect(h.host.childSessionHooks.list().some((item) => item.name === "agent-desktop")).toBe(true);
 
 			const expectedSession = deriveDesktopSessionId({ sessionManager: h.session.sessionManager });
 
@@ -766,8 +762,7 @@ describe("4 — Real Pi session integration, UI status, session lifecycle, and /
 			disposed = true;
 			expect(hasSessionEnd(await readInvocations(), invBeforeDispose, secondSession)).toBe(true);
 
-			const hooksAfterDispose = (globalThis as Record<symbol, unknown>)[CHILD_SESSION_HOOKS] as Set<ChildSessionHook> | undefined;
-			expect([...(hooksAfterDispose ?? [])].some((item) => item.name === "agent-desktop")).toBe(false);
+			expect(h.host.childSessionHooks.list().some((item) => item.name === "agent-desktop")).toBe(false);
 		} finally {
 			if (!disposed) await h.dispose();
 		}
@@ -817,8 +812,9 @@ describe("4 — Real Pi session integration, UI status, session lifecycle, and /
 			registerTool: () => { toolCount++; },
 			registerCommand: () => { commandCount++; },
 		} as any;
-		agentDesktopExtension(fakePi);
-		agentDesktopExtension(fakePi);
+		const ext = createAgentDesktopModule(createAgentHostContext());
+		ext(fakePi);
+		ext(fakePi);
 		expect(toolCount).toBe(1);
 		expect(commandCount).toBe(1);
 	});

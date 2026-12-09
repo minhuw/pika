@@ -1,4 +1,3 @@
-import { credentialsRegistry } from "../credentials.ts";
 import { omitUndefined, unrefTimer } from "../util.ts";
 import { relayHttpFetch } from "./connection.ts";
 import { hasMode } from "./modes.ts";
@@ -12,11 +11,11 @@ export type RoomManager = ReturnType<typeof createRoomManager>;
 const cleanRoom = (room: string): string => room.trim().replace(/^#/, "");
 
 export function createRoomManager(state: RelayState) {
-	async function relayFetch<T>(path: string, init?: RequestInit): Promise<T> {
-		const current = credentialsRegistry().current;
+	async function relayFetch<T>(path: string, options: { method?: "GET" | "POST" | "PUT" | "DELETE"; body?: unknown } = {}): Promise<T> {
 		const reason = blocked(state);
-		if (reason || !current) throw new Error(`relay is offline in this session: ${reason ?? "no credentials"}`);
-		return relayHttpFetch<T>({ url: current.url, token: current.token, path, init });
+		const bridge = state.host.daemon?.relay;
+		if (reason || !bridge) throw new Error(`relay is offline in this session: ${reason ?? "no relay IPC bridge"}`);
+		return relayHttpFetch<T>(bridge, { path, ...options });
 	}
 
 	const fetchItems = async <T>(path: string): Promise<T[]> => {
@@ -25,24 +24,23 @@ export function createRoomManager(state: RelayState) {
 	};
 
 	async function onlineSessions(): Promise<OnlineSession[]> {
-		const items = await fetchItems<OnlineSession>("/api/relay/v1/sessions");
+		const items = await fetchItems<OnlineSession>("/api/node/relay/sessions");
 		const self = selfPeer(state);
 		if (self) state.peers = sameCwdPeersFromSessions(items, self);
 		return items;
 	}
 
-	const relayRooms = (): Promise<RelayRoom[]> => fetchItems<RelayRoom>("/api/relay/v1/rooms");
+	const relayRooms = (): Promise<RelayRoom[]> => fetchItems<RelayRoom>("/api/node/relay/rooms");
 
 	function roomDetail(room: string, limit = 50, after = 0): Promise<RelayRoomDetail> {
 		const params = new URLSearchParams({ limit: String(limit), ...(after > 0 ? { after: String(after) } : {}) });
-		return relayFetch<RelayRoomDetail>(`/api/relay/v1/rooms/${encodeURIComponent(cleanRoom(room))}?${params}`);
+		return relayFetch<RelayRoomDetail>(`/api/node/relay/rooms/${encodeURIComponent(cleanRoom(room))}?${params}`);
 	}
 
 	function updateRoomMembership(room: string, action: "join" | "leave" | "represent" | "unrepresent", topic?: string): Promise<RelayRoomDetail> {
-		return relayFetch<RelayRoomDetail>("/api/relay/v1/rooms", {
+		return relayFetch<RelayRoomDetail>("/api/node/relay/rooms", {
 			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify(omitUndefined({ room: cleanRoom(room), sessionId: state.sessionId!, action, topic: topic || undefined })),
+			body: omitUndefined({ room: cleanRoom(room), sessionId: state.sessionId!, action, topic: topic || undefined }),
 		});
 	}
 
@@ -103,7 +101,7 @@ export function createRoomManager(state: RelayState) {
 
 	/** Drops representation after `modesGraceMs` without swarm mode so shutdown cancels it before firing. */
 	function checkRepresentation(): void {
-		if (!state.started || state.leaving || hasMode(state.sessionId, SWARM) || !represented(state).length) {
+		if (!state.started || state.leaving || hasMode(state.host, state.sessionId, SWARM) || !represented(state).length) {
 			clearTimeout(state.unrepresentTimer);
 			state.unrepresentTimer = undefined;
 			return;
@@ -111,7 +109,7 @@ export function createRoomManager(state: RelayState) {
 		if (state.unrepresentTimer) return;
 		state.unrepresentTimer = unrefTimer(setTimeout(() => guard(() => {
 			state.unrepresentTimer = undefined;
-			if (!state.started || state.leaving || hasMode(state.sessionId, SWARM)) return;
+			if (!state.started || state.leaving || hasMode(state.host, state.sessionId, SWARM)) return;
 			void stopRepresenting().then(({ done, failed }) => guard(() => {
 				if (!state.ctx?.hasUI) return;
 				if (done.length) state.ctx.ui.notify(`Swarm mode is off, so this session no longer represents you in ${done.join(", ")}.`, "info");

@@ -25,7 +25,10 @@ import type {
 	BotSessionMetadata,
 	BotUpdateMemoryInput,
 	BotUpdateMemoryResult,
-} from "@pika/agent-modules/runtime-registry";
+	DaemonAgentHttpRequest,
+	DaemonAgentHttpResponse,
+	DaemonIngestIpcBridge,
+} from "@pika/agent-modules/host-context";
 import {
 	DEFAULT_CONVERSATION_TOOLS,
 	isBotPermissionMode,
@@ -47,7 +50,6 @@ import {
 	type AgentRunState,
 	type AgentSignal,
 	type AgentSlashCommand,
-	type AgentStopTaskResult,
 	type AgentTelemetrySnapshot,
 	type AgentUIResponse,
 	type BotPermissionMode,
@@ -57,10 +59,11 @@ import {
 	type ConversationTools,
 	type NodeEvent,
 	type NodeWorkerDiagnostic,
+	type OrchestrationBoardCard,
 	type PendingAgentUIRequest,
+	type Requests,
 	type Results,
 	type ServiceTier,
-	type StopTaskTarget,
 } from "@pika/protocol/protocol";
 import {
 	conversationToolsRequireRecycle,
@@ -115,15 +118,18 @@ export interface RelayWorkerBridge {
 		hello: Record<string, unknown>,
 		sendFrame: (frame: Record<string, unknown>) => void,
 		sendClose: (code?: number, reason?: string) => void,
+		sendState?: (online: boolean) => void,
+		sendUnsupported?: (reason: string) => void,
 	): void;
 	onSend(handleId: string, frame: Record<string, unknown>): void;
 	onDisconnect(handleId: string): void;
-	onHttp?(options: Record<string, unknown>): Promise<unknown>;
+	onHttp?(options: Record<string, unknown>): Promise<DaemonAgentHttpResponse>;
 	onCatalogChanged?(): void;
 	onAgentUpsert?(record: CatalogAgentRecord): void;
 	onAgentRemoved?(agentId: string): void;
 	onSessionArchived?(sessionId: string, archived: boolean, pinned: boolean): void;
 	onSessionDeleted?(sessionId: string): void;
+	onBoardUpdate?(sessionId: string, cards: readonly OrchestrationBoardCard[], immediate?: boolean): void;
 }
 
 export interface BotWorkerBridge {
@@ -145,7 +151,11 @@ export interface AgentManagerOptions {
 	onRunSettled?: (cwd: string, sessionId: string) => void;
 	fffHost?: FffHost;
 	relayBridge?: RelayWorkerBridge;
+	ingestBridge?: DaemonIngestIpcBridge;
 	botBridge?: BotWorkerBridge;
+	/** Optional override for `/api/node/agent/*` HTTP proxy calls in tests. */
+	agentHttpHandler?: (request: DaemonAgentHttpRequest) => Promise<DaemonAgentHttpResponse>;
+	fetchFn?: typeof fetch;
 	lookupModelInfo?: (providerId?: string, modelId?: string) => CachedModelMetadata | undefined;
 	resolveModelInfo?: (providerId?: string, modelId?: string) => Promise<CachedModelMetadata | undefined>;
 	/** Test overrides */
@@ -242,6 +252,7 @@ interface LiveWorker {
 	stderrChunks: string[];
 	stderrBytes: number;
 	relayHandleIds: Set<string>;
+	openIngestStreams: Set<string>;
 	pendingRequests: Map<string, PendingWorkerRequest<unknown>>;
 	onHibernateDeclined?: (activeDescendants: number) => void;
 	readyPromise: Promise<void>;
@@ -525,6 +536,10 @@ export class AgentManager {
 
 	setRelayBridge(bridge: RelayWorkerBridge | undefined): void {
 		this.#options.relayBridge = bridge;
+	}
+
+	setIngestBridge(bridge: DaemonIngestIpcBridge | undefined): void {
+		this.#options.ingestBridge = bridge;
 	}
 
 	setBotBridge(bridge: BotWorkerBridge | undefined): void {
@@ -1298,6 +1313,7 @@ export class AgentManager {
 			stderrChunks: [],
 			stderrBytes: 0,
 			relayHandleIds: new Set(),
+			openIngestStreams: new Set(),
 			pendingRequests: new Map(),
 			readyPromise,
 			resolveReady,
@@ -1361,8 +1377,9 @@ export class AgentManager {
 					}
 				: undefined;
 		const hostConfig: HostConfigPayload = {
-			...(cfg.server ? { url: cfg.server.url, token: cfg.server.credential } : { disabled: true }),
-			spoolDir: this.#options.paths.spoolDir,
+			// Security invariant (Wave 2): NEVER pass `pkn_` credentials to worker processes.
+			// Workers receive only the non-secret server URL for status display; all server HTTP/WS runs in daemon.
+			...(cfg.server ? { serverUrl: cfg.server.url } : { disabled: true }),
 			nodeHome: this.#options.paths.home,
 			agentDir: this.#options.paths.agentDir,
 			sessionKind,
@@ -1661,7 +1678,194 @@ export class AgentManager {
 		this.#options.onChanged?.();
 	}
 
-	#replyBridgeCall(worker: LiveWorker, type: "fff.reply" | "relay.http_reply", callId: string, promise: Promise<unknown>): void {
+	#preemptDreamPeers(cwd: string, excludeAgentId?: string): void {
+		const targetReal = safeRealpath(cwd);
+		for (const other of this.#sessions.values()) {
+			if (excludeAgentId && other.record.agentId === excludeAgentId) continue;
+			if (!isWorkerActive(other.worker, true)) continue;
+			if (other.record.realCwd === targetReal) {
+				this.#sendToWorker(other.worker, { type: "dream.preempt", cwd });
+			}
+		}
+	}
+
+	async #handleAgentHttp(
+		session: ManagedSession,
+		request: Omit<DaemonAgentHttpRequest, "signal">,
+	): Promise<DaemonAgentHttpResponse> {
+		let resolvedScopeKey: string | undefined;
+		let resolvedProjectName: string | undefined;
+		if (request.resolveProjectScope) {
+			const targetCwd = request.cwd || session.record.cwd;
+			if (targetCwd) {
+				try {
+					const ident = await resolveDirectoryProjectIdentity(safeRealpath(targetCwd), this.#nodeId());
+					resolvedScopeKey = ident.projectKey;
+					resolvedProjectName = ident.projectName;
+				} catch {
+					/* fall back to session metadata */
+				}
+			}
+			resolvedScopeKey ??= session.record.projectKey;
+			resolvedProjectName ??= session.record.projectName;
+		}
+
+		const enrichedQuery =
+			request.method === "GET" && request.resolveProjectScope
+				? {
+						...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
+						...(resolvedProjectName ? { projectName: resolvedProjectName } : {}),
+						...(request.query ?? {}),
+					}
+				: request.query;
+
+		let enrichedBody = request.body;
+		if (request.method !== "GET" && request.resolveProjectScope) {
+			const baseBody =
+				request.body && typeof request.body === "object" && !Array.isArray(request.body)
+					? (request.body as Record<string, unknown>)
+					: {};
+			enrichedBody = {
+				...(resolvedScopeKey && baseBody.scopeKey === undefined ? { scopeKey: resolvedScopeKey } : {}),
+				...(resolvedProjectName && baseBody.projectName === undefined ? { projectName: resolvedProjectName } : {}),
+				...baseBody,
+			};
+		}
+
+		if (this.#options.agentHttpHandler) {
+			const resp = await this.#options.agentHttpHandler({
+				...request,
+				...(enrichedQuery ? { query: enrichedQuery } : {}),
+				...(enrichedBody !== undefined ? { body: enrichedBody } : {}),
+			});
+			return {
+				...resp,
+				...(resolvedScopeKey && !resp.scopeKey ? { scopeKey: resolvedScopeKey } : {}),
+				...(resolvedProjectName && !resp.projectName ? { projectName: resolvedProjectName } : {}),
+			};
+		}
+
+		const server = this.#options.config().server;
+		if (!server?.url || !server.credential) {
+			return {
+				ok: false,
+				status: 0,
+				error: "pika server is not configured",
+				errorKind: "network",
+				...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
+				...(resolvedProjectName ? { projectName: resolvedProjectName } : {}),
+			};
+		}
+
+		if (
+			typeof request.path !== "string" ||
+			!request.path.startsWith("/") ||
+			request.path.includes("..") ||
+			/%2e/i.test(request.path) ||
+			request.path.includes("\\") ||
+			request.path.includes("//") ||
+			/[\u0000-\u001f\u007f]/.test(request.path)
+		) {
+			return { ok: false, status: 400, error: "invalid agent HTTP path", code: "invalid", errorKind: "http" };
+		}
+
+		let baseUrl: URL;
+		let url: URL;
+		try {
+			baseUrl = new URL(server.url);
+			const basePath = baseUrl.pathname.replace(/\/+$/, "");
+			url = new URL(`${baseUrl.origin}${basePath}/api/node/agent${request.path}`);
+		} catch {
+			return { ok: false, status: 400, error: "invalid agent HTTP URL", code: "invalid", errorKind: "http" };
+		}
+		const expectedPrefix = `${baseUrl.pathname.replace(/\/+$/, "")}/api/node/agent/`;
+		if (url.origin !== baseUrl.origin || !url.pathname.startsWith(expectedPrefix) || url.pathname.includes("..")) {
+			return { ok: false, status: 400, error: "invalid agent HTTP path", code: "invalid", errorKind: "http" };
+		}
+		if (enrichedQuery) {
+			for (const [k, v] of Object.entries(enrichedQuery)) {
+				if (v !== undefined) url.searchParams.set(k, String(v));
+			}
+		}
+
+		const fetchFn = this.#options.fetchFn ?? fetch;
+		const timeoutMs =
+			typeof request.timeoutMs === "number" && Number.isFinite(request.timeoutMs) && request.timeoutMs > 0
+				? request.timeoutMs
+				: 15_000;
+		const headers: Record<string, string> = {
+			Authorization: `Bearer ${server.credential}`,
+		};
+		let bodyText: string | undefined;
+		if (request.method !== "GET" && enrichedBody !== undefined) {
+			headers["Content-Type"] = "application/json";
+			bodyText = typeof enrichedBody === "string" ? enrichedBody : JSON.stringify(enrichedBody);
+		}
+
+		try {
+			const res = await fetchFn(url, {
+				method: request.method,
+				headers,
+				...(bodyText !== undefined ? { body: bodyText } : {}),
+				redirect: "error",
+				signal: AbortSignal.timeout(timeoutMs),
+			});
+			const text = await res.text();
+			let parsed: unknown;
+			if (text.trim()) {
+				try {
+					parsed = JSON.parse(text) as unknown;
+				} catch {
+					if (res.ok) {
+						return {
+							ok: false,
+							status: res.status,
+							error: "unreadable JSON response from server",
+							errorKind: "unreadable",
+							...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
+							...(resolvedProjectName ? { projectName: resolvedProjectName } : {}),
+						};
+					}
+				}
+			}
+			if (res.ok) {
+				return {
+					ok: true,
+					status: res.status,
+					data: parsed ?? {},
+					...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
+					...(resolvedProjectName ? { projectName: resolvedProjectName } : {}),
+				};
+			}
+			const bodyObj =
+				parsed && typeof parsed === "object" && !Array.isArray(parsed)
+					? (parsed as Record<string, unknown>)
+					: undefined;
+			const code = typeof bodyObj?.error === "string" ? bodyObj.error : undefined;
+			return {
+				ok: false,
+				status: res.status,
+				...(code ? { code } : {}),
+				...(bodyObj ? { body: bodyObj } : {}),
+				error: code ?? `HTTP ${res.status}`,
+				errorKind: "http",
+				...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
+				...(resolvedProjectName ? { projectName: resolvedProjectName } : {}),
+			};
+		} catch (error) {
+			const isTimeout = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+			return {
+				ok: false,
+				status: 0,
+				error: error instanceof Error ? error.message : String(error),
+				errorKind: isTimeout ? "timeout" : "network",
+				...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
+				...(resolvedProjectName ? { projectName: resolvedProjectName } : {}),
+			};
+		}
+	}
+
+	#replyBridgeCall(worker: LiveWorker, type: "fff.reply", callId: string, promise: Promise<unknown>): void {
 		void promise.then(
 			(value) => this.#sendToWorker(worker, { type, callId, ok: true, value }),
 			(error) => this.#sendToWorker(worker, { type, callId, ok: false, error: errMsg(error) }),
@@ -1730,6 +1934,12 @@ export class AgentManager {
 						if (proc && typeof proc === "object" && proc.kind === "service" && typeof proc.pid === "number") {
 							session.servicePids.add(proc.pid);
 						}
+					}
+				}
+				if (msg.event.type === "orchestration_state") {
+					const snap = msg.event.snapshot as { sessionId?: string; board?: { cards?: OrchestrationBoardCard[] } } | undefined;
+					if (snap?.board && Array.isArray(snap.board.cards)) {
+						this.#options.relayBridge?.onBoardUpdate?.(snap.sessionId || session.record.sessionId, snap.board.cards);
 					}
 				}
 				this.#deliverEvent(session, msg.event);
@@ -1807,22 +2017,72 @@ export class AgentManager {
 				else pending.reject(new NodeError(msg.code ?? "io", msg.message ?? "conversation.updateTools failed"));
 				return;
 			}
-			case "stop_task_reply": {
-				const pending = this.#takePendingRequest<AgentStopTaskResult>(worker, msg.reqId);
-				if (!pending) return;
-				if (msg.ok && msg.result) pending.resolve(msg.result);
-				else pending.reject(new NodeError(msg.code ?? "io", msg.message ?? "agent.stopTask failed"));
-				return;
-			}
-			case "set_service_tier_reply": {
-				const pending = this.#takePendingRequest<ServiceTier>(worker, msg.reqId);
-				if (!pending) return;
-				if (msg.ok && isServiceTier(msg.serviceTier)) session.record.serviceTier = msg.serviceTier;
-				pending.resolve(session.record.serviceTier ?? "standard");
-				return;
-			}
 			case "fff.call": {
 				this.#replyBridgeCall(worker, "fff.reply", msg.callId, this.#fffHost.call(msg.method, msg.params));
+				return;
+			}
+			case "agent.http": {
+				void this.#handleAgentHttp(session, msg.request).then((response) => {
+					this.#sendToWorker(worker, { type: "agent.http_reply", callId: msg.callId, response });
+				});
+				return;
+			}
+			case "ingest.open_stream": {
+				worker.openIngestStreams.add(msg.sessionId);
+				this.#options.ingestBridge?.openStream({
+					sessionId: msg.sessionId,
+					sessionFile: msg.sessionFile,
+					cwd: msg.cwd,
+					...(msg.meta ? { meta: msg.meta } : {}),
+				});
+				return;
+			}
+			case "ingest.set_meta": {
+				this.#options.ingestBridge?.setMeta({ sessionId: msg.sessionId, meta: msg.meta });
+				return;
+			}
+			case "ingest.poke": {
+				this.#options.ingestBridge?.poke(msg.sessionId);
+				return;
+			}
+			case "ingest.close_stream": {
+				worker.openIngestStreams.delete(msg.sessionId);
+				this.#options.ingestBridge?.closeStream(msg.sessionId);
+				return;
+			}
+			case "ingest.herder_run": {
+				this.#options.ingestBridge?.herderRun({
+					runId: msg.runId,
+					journalPath: msg.journalPath,
+					...(msg.goalPath ? { goalPath: msg.goalPath } : {}),
+					...(msg.planPath ? { planPath: msg.planPath } : {}),
+					...(msg.meta ? { meta: msg.meta } : {}),
+				});
+				return;
+			}
+			case "ingest.status": {
+				const bridge = this.#options.ingestBridge;
+				if (!bridge) {
+					this.#sendToWorker(worker, {
+						type: "ingest.status_reply",
+						callId: msg.callId,
+						status: { enabled: false, state: "disabled", pendingBytes: 0, trackedStreams: 0 },
+					});
+					return;
+				}
+				void bridge.status().then(
+					(status) => this.#sendToWorker(worker, { type: "ingest.status_reply", callId: msg.callId, status }),
+					(error) =>
+						this.#sendToWorker(worker, {
+							type: "ingest.status_reply",
+							callId: msg.callId,
+							status: { enabled: false, state: "offline", pendingBytes: 0, trackedStreams: 0, lastError: errMsg(error) },
+						}),
+				);
+				return;
+			}
+			case "dream.activity": {
+				this.#preemptDreamPeers(msg.cwd, session.record.agentId);
 				return;
 			}
 			case "relay.connect": {
@@ -1840,6 +2100,8 @@ export class AgentManager {
 							...(code !== undefined ? { code } : {}),
 							...(reason !== undefined ? { reason } : {}),
 						}),
+					(online) => this.#sendToWorker(worker, { type: "relay.state", handleId: msg.handleId, online }),
+					(reason) => this.#sendToWorker(worker, { type: "relay.unsupported", handleId: msg.handleId, reason }),
 				);
 				return;
 			}
@@ -1855,10 +2117,22 @@ export class AgentManager {
 			case "relay.http": {
 				const bridge = this.#options.relayBridge;
 				if (!bridge?.onHttp) {
-					this.#sendToWorker(worker, { type: "relay.http_reply", callId: msg.callId, ok: false, error: "relay http bridge unavailable" });
+					this.#sendToWorker(worker, {
+						type: "relay.http_reply",
+						callId: msg.callId,
+						response: { ok: false, status: 0, error: "relay http bridge unavailable", errorKind: "network" },
+					});
 					return;
 				}
-				this.#replyBridgeCall(worker, "relay.http_reply", msg.callId, bridge.onHttp(msg.options));
+				void bridge.onHttp(msg.options).then(
+					(response) => this.#sendToWorker(worker, { type: "relay.http_reply", callId: msg.callId, response }),
+					(error) =>
+						this.#sendToWorker(worker, {
+							type: "relay.http_reply",
+							callId: msg.callId,
+							response: { ok: false, status: 0, error: errMsg(error), errorKind: "network" },
+						}),
+				);
 				return;
 			}
 			case "bot.report_need": {
@@ -1930,6 +2204,10 @@ export class AgentManager {
 			this.#options.relayBridge?.onDisconnect(handleId);
 		}
 		worker.relayHandleIds.clear();
+		for (const sid of worker.openIngestStreams) {
+			this.#options.ingestBridge?.closeStream(sid);
+		}
+		worker.openIngestStreams.clear();
 
 		const exitErr = new NodeError("exited", `agent host exited (code=${code}, signal=${signal})`);
 		this.#notifyRunWaitersFail(session.record.agentId, {
@@ -2146,36 +2424,49 @@ export class AgentManager {
 
 	async spawn(
 		peer: AgentPeer | undefined,
-		params: {
-			cwd: string;
-			name?: string;
-			provider?: string;
-			model?: string;
-			thinking?: string;
-			serviceTier?: ServiceTier;
-			clientNonce?: string;
-			autoAttach?: boolean;
-			initialPrompt?: AgentInitialPrompt;
-			deferHydration?: boolean;
-		},
+		params: Requests["agent.spawn"],
 	): Promise<Results["agent.spawn"]> {
+		const { profile, ...base } = params;
+		if (profile.kind === "conversation") {
+			return await this.spawnConversation(peer, {
+				...base,
+				...(profile.tools ? { conversationTools: profile.tools } : {}),
+			});
+		}
+		if (profile.kind === "bot") {
+			const resolved = this.#options.botBridge?.resolveBotSessionConfig?.(profile.botId);
+			if (!resolved) {
+				throw new NodeError("not_found", `bot ${profile.botId} is not materialized on this node`);
+			}
+			return await this.spawnBotSession(peer, {
+				...base,
+				botId: profile.botId,
+				botPermissionMode: resolved.metadata.permissionMode,
+				botTriggerKind: resolved.metadata.triggerKind,
+				botMetadata: resolved.metadata,
+				...(resolved.tools ? { botTools: resolved.tools } : {}),
+				cwd: resolved.metadata.botDir ? join(resolved.metadata.botDir, "workspace") : this.#options.paths.home,
+				allowManagedBotWorkspace: true,
+			});
+		}
 		if (this.#sessions.size >= this.maxCatalogAgents) {
 			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 		}
-		assertAllowedNodePath(params.cwd, {
+		const cwd = profile.cwd;
+		assertAllowedNodePath(cwd, {
 			nodeHome: this.#options.paths.home,
 			uploadsDir: this.#options.paths.uploads,
 			...(this.#options.userHome ? { userHome: this.#options.userHome } : {}),
 		});
 		let stat;
 		try {
-			stat = statSync(params.cwd);
+			stat = statSync(cwd);
 		} catch {
-			throw new NodeError("not_found", `no directory ${params.cwd}`);
+			throw new NodeError("not_found", `no directory ${cwd}`);
 		}
-		if (!stat.isDirectory()) throw new NodeError("not_a_directory", `${params.cwd} is not a directory`);
+		if (!stat.isDirectory()) throw new NodeError("not_a_directory", `${cwd} is not a directory`);
 
-		const realCwd = safeRealpath(params.cwd);
+		const realCwd = safeRealpath(cwd);
 
 		const project = await resolveDirectoryProjectIdentity(realCwd, this.#nodeId());
 		return this.#spawnSession(
@@ -2184,7 +2475,7 @@ export class AgentManager {
 				kind: "agent",
 				agentId: newId(),
 				sessionId: `sess_${randomBytes(12).toString("hex")}`,
-				cwd: params.cwd,
+				cwd,
 				realCwd,
 				placed: this.#options.place(realCwd),
 				extraRecord: {
@@ -2193,7 +2484,7 @@ export class AgentManager {
 					projectRoot: project.projectRoot,
 				},
 			},
-			params,
+			base,
 		);
 	}
 
@@ -2219,7 +2510,7 @@ export class AgentManager {
 			initialPrompt?: AgentInitialPrompt;
 			deferHydration?: boolean;
 		},
-	): Promise<Results["bot.chat.spawn"]> {
+	): Promise<Results["agent.spawn"]> {
 		if (this.#sessions.size >= this.maxCatalogAgents) {
 			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 		}
@@ -2280,7 +2571,7 @@ export class AgentManager {
 			initialPrompt?: AgentInitialPrompt;
 			deferHydration?: boolean;
 		},
-	): Promise<Results["conversation.spawn"]> {
+	): Promise<Results["agent.spawn"]> {
 		if (this.#sessions.size >= this.maxCatalogAgents) {
 			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 		}
@@ -2470,50 +2761,6 @@ export class AgentManager {
 				});
 			session.toolsUpdatePromise = task;
 		}
-		return info;
-	}
-
-	async stopTask(agentId: string, target: StopTaskTarget): Promise<AgentStopTaskResult> {
-		const session = this.#requireAgent(agentId);
-		if (!isWorkerActive(session.worker, true)) {
-			return { stopped: false, scope: target.kind };
-		}
-		return this.#sendWorkerRequest<AgentStopTaskResult>(
-			session.worker,
-			"stop",
-			(reqId) => ({ type: "stop_task", reqId, target }),
-			{ timeoutError: `agent.stopTask (${target.kind}) timed out` },
-		);
-	}
-
-	/**
-	 * Persists `serviceTier` (`standard` | `fast` | `flex`) on the agent record and forwards it to
-	 * any live worker, degrading gracefully without error on hibernated sessions or older Pi builds.
-	 */
-	async setServiceTier(agentId: string, serviceTier: ServiceTier): Promise<AgentInfo> {
-		if (!isServiceTier(serviceTier)) {
-			throw new NodeError("invalid", `invalid serviceTier ${String(serviceTier)}`);
-		}
-		const session = this.#requireAgent(agentId);
-		session.record.serviceTier = serviceTier;
-		session.record.updatedAt = Date.now();
-		this.#saveCatalog();
-
-		if (isWorkerActive(session.worker, true)) {
-			await this.#sendWorkerRequest<ServiceTier>(
-				session.worker,
-				"tier",
-				(reqId) => ({ type: "set_service_tier", reqId, serviceTier }),
-				{
-					timeoutMs: Math.min(timing.agentCommandTimeoutMs, 3_000),
-					resolveOnTimeout: () => serviceTier,
-					resolveOnExit: () => session.record.serviceTier ?? "standard",
-				},
-			);
-		}
-
-		const info = this.#info(session);
-		this.#options.broadcast({ type: "agent.status", agent: info });
 		return info;
 	}
 
@@ -2812,6 +3059,14 @@ export class AgentManager {
 			return { response: { command: command.type, data } };
 		}
 
+		if (command.type === "orchestration" && command.action === "stop" && !isWorkerActive(session.worker, true)) {
+			return {
+				response: {
+					command: "orchestration",
+					data: { action: "stop", stopped: false, scope: command.target.kind },
+				},
+			};
+		}
 		// Promote any in-flight or active prewarmed worker permanently on first real command.
 		session.prewarmPromoted = true;
 		if (session.worker) {
@@ -2819,6 +3074,7 @@ export class AgentManager {
 		}
 
 		if (normalizeAgentKind(session.record.kind) === "agent") {
+			this.#preemptDreamPeers(session.record.cwd, session.record.agentId);
 			this.#options.onSessionWake?.(session.record.cwd, session.record.sessionId);
 		}
 		while (session.toolsUpdatePromise || session.recyclePromise || session.evictPromise) {
@@ -3110,10 +3366,11 @@ export class AgentManager {
 		killChild(session.worker.child, signal);
 	}
 
-	/** Wakes a hibernated session (used by Relay v2 on 1:1 messages & room @mentions). */
+	/** Wakes a hibernated session (used by Relay on 1:1 messages & room @mentions). */
 	async wakeSession(sessionId: string): Promise<ManagedSession | undefined> {
 		const session = this.#bySessionId.get(sessionId);
 		if (!session) return undefined;
+		this.#preemptDreamPeers(session.record.cwd, session.record.agentId);
 		this.#options.onSessionWake?.(session.record.cwd, session.record.sessionId);
 		await this.#ensureHydrated(session, { queueIfFull: true });
 		return session;

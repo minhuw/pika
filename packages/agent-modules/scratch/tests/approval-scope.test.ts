@@ -4,7 +4,6 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { evaluatePathAccess, policyFilePath, readProjectPolicy, resolveCanonicalPath } from "../policy.ts";
 import {
-	clearScratchGlobals,
 	createScratchSandbox,
 	ed,
 	loadToolCallHandler,
@@ -67,7 +66,7 @@ describe("workspace write guard — an approval covers exactly the path the prom
 				expect([await readText(a), await readText(b), first.errors]).toEqual(["one\n", "seed\n", []]);
 			});
 
-			clearScratchGlobals();
+			sb.resetHost();
 			await withUi([], async (later) => {
 				await later.runTurns([rewrite(tool, a, "one", "two"), rewrite(tool, b, "seed", "one")]);
 				expect(later.prompts).toEqual([promptTitle(b)]);
@@ -170,7 +169,7 @@ describe("workspace write guard — lasting approvals store and match the exact 
 		expect(await readPolicyJson()).toEqual({ allowedPaths: [spec.exact] });
 		expect(await allowedPaths()).toEqual([spec.exact]);
 
-		clearScratchGlobals();
+		sb.resetHost();
 		await withUi([], async (later) => {
 			await later.runTurns(spec.laterCalls);
 			expect(later.prompts).toEqual([`Allow write outside project (${spec.denied})?`]);
@@ -223,12 +222,13 @@ describe("workspace write guard — lasting approvals store and match the exact 
 			expect(await readPolicyJson()).toEqual({ allowedPaths: ["/$HOME"] });
 			expect(await allowedPaths()).toEqual(["/$HOME"]);
 
-			clearScratchGlobals();
+			sb.resetHost();
+			const laterToolCall = loadToolCallHandler(sb.host);
 			const laterPrompts: string[] = [];
 			const laterCtx = makeHandlerCtx(sb.projectCwd, { hasUI: true, prompts: laterPrompts, choice: [], sessionId: "later-session" });
-			expect(await toolCall({ toolName: "write", input: { path: "/$HOME" } }, laterCtx)).toBeUndefined();
+			expect(await laterToolCall({ toolName: "write", input: { path: "/$HOME" } }, laterCtx)).toBeUndefined();
 			for (const p of [tildeProbe, absHomeProbe])
-				expect(await toolCall({ toolName: "write", input: { path: p } }, laterCtx)).toMatchObject({ block: true });
+				expect(await laterToolCall({ toolName: "write", input: { path: p } }, laterCtx)).toMatchObject({ block: true });
 			expect(laterPrompts).toEqual(probePrompts);
 		},
 	);

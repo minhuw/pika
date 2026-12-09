@@ -29,11 +29,11 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import {
-	registerActiveDescendantsContributor,
-	setOrchestrationBridge,
+	createAgentHostContext,
 	type OrchestrationHostBridge,
 	type OrchestrationStopTarget,
-} from "@pika/agent-modules/runtime-registry";
+} from "@pika/agent-modules/host-context";
+import { generateIdentity } from "@pika/protocol/crypto";
 import {
 	isAgentStopTaskResult,
 	isOrchestrationStateSnapshot,
@@ -50,6 +50,7 @@ import {
 	resolveConversationModulePaths,
 } from "../src/agent-host.ts";
 import type { Daemon } from "../src/daemon.ts";
+import { Link } from "../src/link.ts";
 import {
 	batchAgentSync,
 	filterUnmanagedRooms,
@@ -135,7 +136,7 @@ const makeNoopRelayBridge = (
 	onConnect() {},
 	onSend() {},
 	onDisconnect() {},
-	onHttp: async () => ({}),
+	onHttp: async () => ({ ok: true, status: 200, data: {} }),
 	onCatalogChanged() {},
 	onAgentUpsert,
 	onSessionArchived() {},
@@ -306,16 +307,17 @@ describe("RFC-008: Persistence, sessionIndex, and conversation capability", () =
 		const env = createEnv({ nodeId: "node-persist-1" });
 		const { client, welcome } = env.connect("admin");
 
-		// 1. welcome.capabilities advertises "conversation"
+		// 1. welcome.capabilities advertises "agent"
 		expect(Array.isArray(welcome.capabilities)).toBe(true);
-		expect(welcome.capabilities as string[]).toContain("conversation");
+		expect(welcome.capabilities as string[]).toContain("agent");
 
 		// 2. Spawn 1 coding Agent and 1 Conversation
 		const { agent: coding } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
-			cwd: env.workspace.dir,
+			profile: { kind: "coding", cwd: env.workspace.dir },
 			name: "Coding Root",
 		});
-		const { agent: conv } = await client.request<{ agent: AgentInfo }>("conversation.spawn", {
+		const { agent: conv } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "conversation" },
 			name: "General Chat",
 		});
 
@@ -465,9 +467,9 @@ describe("RFC-008: Canonical projectKey derivation, empty-dir spawn, and remote 
 		runGit(dirGit, ["remote", "add", "origin", "git@github.com:acme/widget.git"]);
 
 		// Spawn coding Agents in empty non-git dirs + git repo
-		const { agent: agentA } = await client.request<{ agent: AgentInfo }>("agent.spawn", { cwd: dirA, name: "Client A" });
-		const { agent: agentB } = await client.request<{ agent: AgentInfo }>("agent.spawn", { cwd: dirB, name: "Client B" });
-		const { agent: agentGit } = await client.request<{ agent: AgentInfo }>("agent.spawn", { cwd: dirGit, name: "Widget" });
+		const { agent: agentA } = await client.request<{ agent: AgentInfo }>("agent.spawn", { profile: { kind: "coding", cwd: dirA }, name: "Client A" });
+		const { agent: agentB } = await client.request<{ agent: AgentInfo }>("agent.spawn", { profile: { kind: "coding", cwd: dirB }, name: "Client B" });
+		const { agent: agentGit } = await client.request<{ agent: AgentInfo }>("agent.spawn", { profile: { kind: "coding", cwd: dirGit }, name: "Widget" });
 
 		const realA = realpathSync(dirA);
 		const realB = realpathSync(dirB);
@@ -579,7 +581,7 @@ describe("RFC-008: Real headless agent-host Conversation allowlist, MCP scoping,
 		const memoryServer = await startHttpServer(async (req, res) => {
 			const url = req.url ?? "/";
 			memoryRequests.push({ method: req.method ?? "GET", url });
-			if (req.method === "GET" && url.startsWith("/api/agent/v1/memory")) {
+			if (req.method === "GET" && url.startsWith("/api/node/agent/memory")) {
 				res.writeHead(200, { "content-type": "application/json" });
 				res.end(
 					JSON.stringify({
@@ -687,7 +689,8 @@ describe("RFC-008: Real headless agent-host Conversation allowlist, MCP scoping,
 		const { client } = env.connect("admin");
 
 		// 1. Default Conversation: memory=true, web=false, mcp=false, browser=false
-		const { agent: conv } = await client.request<{ agent: AgentInfo }>("conversation.spawn", {
+		const { agent: conv } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "conversation" },
 			name: "Real Conversation",
 		});
 		expect(conv.kind).toBe("conversation");
@@ -877,7 +880,7 @@ describe("RFC-008: Descendant-aware hibernation & capacity eviction", () => {
 		const spawned: AgentInfo[] = [];
 		for (let i = 0; i < 32; i++) {
 			const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
-				cwd: env.workspace.dir,
+				profile: { kind: "coding", cwd: env.workspace.dir },
 				name: `Worker ${i + 1}`,
 			});
 			spawned.push(agent);
@@ -920,7 +923,7 @@ describe("RFC-008: Descendant-aware hibernation & capacity eviction", () => {
 		);
 
 		// Spawning the 33rd worker MUST NOT evict worker #1 and MUST return busy_queued
-		const err33 = await client.requestError("agent.spawn", { cwd: env.workspace.dir, name: "Worker 33" });
+		const err33 = await client.requestError("agent.spawn", { profile: { kind: "coding", cwd: env.workspace.dir }, name: "Worker 33" });
 		expect(err33.code).toBe("busy_queued");
 
 		// Worker #1 is still live with the exact same PID and activeDescendants === 1
@@ -944,7 +947,7 @@ describe("RFC-008: Descendant-aware hibernation & capacity eviction", () => {
 			"worker1 activeDescendants=0",
 		);
 		const { agent: worker33 } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
-			cwd: env.workspace.dir,
+			profile: { kind: "coding", cwd: env.workspace.dir },
 			name: "Worker 33 Retry",
 		});
 		expect(worker33.runState).not.toBe("hibernated");
@@ -961,7 +964,7 @@ describe("RFC-008: Descendant-aware hibernation & capacity eviction", () => {
 			memoryProvider: () => ({ free: lowRam ? 50 * 1024 * 1024 : 4 * 1024 * 1024 * 1024, total: 16 * 1024 * 1024 * 1024 }),
 		});
 		const { client: c1 } = envLowRam.connect("admin");
-		const { agent: a1 } = await c1.request<{ agent: AgentInfo }>("agent.spawn", { cwd: envLowRam.workspace.dir, name: "LowRam-1" });
+		const { agent: a1 } = await c1.request<{ agent: AgentInfo }>("agent.spawn", { profile: { kind: "coding", cwd: envLowRam.workspace.dir }, name: "LowRam-1" });
 		await c1.request("agent.command", { agentId: a1.agentId, command: { type: "prompt", message: "SET_DESCENDANTS 2" } });
 		await until(
 			async () => {
@@ -972,7 +975,7 @@ describe("RFC-008: Descendant-aware hibernation & capacity eviction", () => {
 			"LowRam-1 activeDescendants=2",
 		);
 		lowRam = true;
-		const lowRamErr = await c1.requestError("agent.spawn", { cwd: envLowRam.workspace.dir, name: "LowRam-2" });
+		const lowRamErr = await c1.requestError("agent.spawn", { profile: { kind: "coding", cwd: envLowRam.workspace.dir }, name: "LowRam-2" });
 		expect(lowRamErr.code).toBe("busy_queued");
 		const afterLowRam = await c1.request<{ agents: AgentInfo[] }>("agent.list", {});
 		expect(afterLowRam.agents.find((a) => a.agentId === a1.agentId)?.pid).toBe(a1.pid);
@@ -980,7 +983,7 @@ describe("RFC-008: Descendant-aware hibernation & capacity eviction", () => {
 		// Part B: Race where manager thinks activeDescendants===0, sends non-forced hibernate, worker replies hibernate_declined
 		const envDecline = createEnv({ maxHostWorkers: 1 });
 		const { client: c2 } = envDecline.connect("admin");
-		const { agent: d1 } = await c2.request<{ agent: AgentInfo }>("agent.spawn", { cwd: envDecline.workspace.dir, name: "Decline-1" });
+		const { agent: d1 } = await c2.request<{ agent: AgentInfo }>("agent.spawn", { profile: { kind: "coding", cwd: envDecline.workspace.dir }, name: "Decline-1" });
 		await c2.request("agent.command", {
 			agentId: d1.agentId,
 			command: { type: "prompt", message: "DECLINE_NEXT_HIBERNATE" },
@@ -993,7 +996,7 @@ describe("RFC-008: Descendant-aware hibernation & capacity eviction", () => {
 			5_000,
 			"Decline-1 idle",
 		);
-		const declineErr = await c2.requestError("agent.spawn", { cwd: envDecline.workspace.dir, name: "Decline-2" });
+		const declineErr = await c2.requestError("agent.spawn", { profile: { kind: "coding", cwd: envDecline.workspace.dir }, name: "Decline-2" });
 		expect(declineErr.code).toBe("busy_queued");
 
 		// Worker stayed alive (same PID) and manager learned activeDescendants >= 1 from hibernate_declined
@@ -1008,20 +1011,20 @@ describe("RFC-008: Descendant-aware hibernation & capacity eviction", () => {
 describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent.stopTask", () => {
 	it("routes all 4 agent.stopTask targets via OrchestrationHostBridge and daemon RPC without double-counting activeDescendants", async () => {
 		// Without an installed bridge, dispatchHostStopTask cleanly reports stopped: false for all 4 kinds.
-		setOrchestrationBridge(undefined);
-		expect(await dispatchHostStopTask({ kind: "worker", workerId: "w-none" }, "s-1")).toEqual({
+		const host = createAgentHostContext();
+		expect(await dispatchHostStopTask(host, { kind: "worker", workerId: "w-none" }, "s-1")).toEqual({
 			stopped: false,
 			scope: "worker",
 		});
-		expect(await dispatchHostStopTask({ kind: "herder_launch", runId: "hl-none" }, "s-1")).toEqual({
+		expect(await dispatchHostStopTask(host, { kind: "herder_launch", runId: "hl-none" }, "s-1")).toEqual({
 			stopped: false,
 			scope: "herder_launch",
 		});
-		expect(await dispatchHostStopTask({ kind: "herder_run", runId: "hr-none" }, "s-1")).toEqual({
+		expect(await dispatchHostStopTask(host, { kind: "herder_run", runId: "hr-none" }, "s-1")).toEqual({
 			stopped: false,
 			scope: "herder_run",
 		});
-		expect(await dispatchHostStopTask({ kind: "council", councilId: "cn-none" }, "s-1")).toEqual({
+		expect(await dispatchHostStopTask(host, { kind: "council", councilId: "cn-none" }, "s-1")).toEqual({
 			stopped: false,
 			scope: "council",
 		});
@@ -1049,21 +1052,21 @@ describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent
 			countActive: () => activeCount,
 		};
 
-		setOrchestrationBridge(bridge);
+		host.orchestrationBridge = bridge;
 		try {
-			const wRes = await dispatchHostStopTask({ kind: "worker", workerId: "w-1" }, "sess-1");
+			const wRes = await dispatchHostStopTask(host, { kind: "worker", workerId: "w-1" }, "sess-1");
 			expect(wRes).toEqual({ stopped: true, scope: "worker", abortedIds: ["w-1", "w-1-grandchild"] });
 			expect(isAgentStopTaskResult(wRes)).toBe(true);
 
-			const hlRes = await dispatchHostStopTask({ kind: "herder_launch", runId: "hl-7" }, "sess-1");
+			const hlRes = await dispatchHostStopTask(host, { kind: "herder_launch", runId: "hl-7" }, "sess-1");
 			expect(hlRes).toEqual({ stopped: true, scope: "herder_launch" });
 			expect(isAgentStopTaskResult(hlRes)).toBe(true);
 
-			const hrRes = await dispatchHostStopTask({ kind: "herder_run", runId: "hr-9" }, "sess-1");
+			const hrRes = await dispatchHostStopTask(host, { kind: "herder_run", runId: "hr-9" }, "sess-1");
 			expect(hrRes).toEqual({ stopped: true, scope: "herder_run" });
 			expect(isAgentStopTaskResult(hrRes)).toBe(true);
 
-			const cnRes = await dispatchHostStopTask({ kind: "council", councilId: "cn-3" }, "sess-1");
+			const cnRes = await dispatchHostStopTask(host, { kind: "council", councilId: "cn-3" }, "sess-1");
 			expect(cnRes).toEqual({ stopped: true, scope: "council" });
 			expect(isAgentStopTaskResult(cnRes)).toBe(true);
 
@@ -1071,68 +1074,68 @@ describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent
 			expect(calls.every((c) => c.sessionId === "sess-1")).toBe(true);
 
 			// alreadyStopped resolves cleanly as stopped: false without throwing.
-			expect(await dispatchHostStopTask({ kind: "worker", workerId: "already-done" }, "sess-1")).toEqual({
+			expect(await dispatchHostStopTask(host, { kind: "worker", workerId: "already-done" }, "sess-1")).toEqual({
 				stopped: false,
 				scope: "worker",
 			});
 
 			// ok: false surfaces bridge errors cleanly.
-			await expect(dispatchHostStopTask({ kind: "worker", workerId: "missing-target" }, "sess-1")).rejects.toThrow(
+			await expect(dispatchHostStopTask(host, { kind: "worker", workerId: "missing-target" }, "sess-1")).rejects.toThrow(
 				/not found/i,
 			);
 
-			// Descendant-aware hibernation guard uses max(activeDescendantsRegistry, bridge.countActive()) + oneShot.
-			expect(computeTotalActiveDescendants("sess-1", 1)).toBe(3);
-			const disposeContrib = registerActiveDescendantsContributor("orchestration", () => 2);
+			// Descendant-aware hibernation guard uses max(activeDescendants, bridge.countActive()) + oneShot.
+			expect(computeTotalActiveDescendants(host, "sess-1", 1)).toBe(3);
+			const disposeContrib = host.activeDescendants.register("orchestration", () => 2);
 			try {
-				expect(computeTotalActiveDescendants("sess-1", 1)).toBe(3); // no double-counting
+				expect(computeTotalActiveDescendants(host, "sess-1", 1)).toBe(3); // no double-counting
 				activeCount = 4;
-				expect(computeTotalActiveDescendants("sess-1", 1)).toBe(5);
+				expect(computeTotalActiveDescendants(host, "sess-1", 1)).toBe(5);
 			} finally {
 				disposeContrib();
 			}
 		} finally {
-			setOrchestrationBridge(undefined);
+			host.orchestrationBridge = undefined;
 		}
 
 		// Daemon RPC routing over IPC for all 4 targets + offline hibernated worker returns stopped: false without hydrating
 		const env = createEnv({ idleHibernateMs: 60_000 });
 		const { client } = env.connect("admin");
-		const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", { cwd: env.workspace.dir, name: "Stop RPC" });
+		const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", { profile: { kind: "coding", cwd: env.workspace.dir }, name: "Stop RPC" });
 
-		const r0 = await client.request<AgentStopTaskResult>("agent.stopTask", {
+		const r0 = await client.request<{ response: { command: string; data: AgentStopTaskResult } }>("agent.command", {
 			agentId: agent.agentId,
-			target: { kind: "worker", workerId: "w-x" },
+			command: { type: "orchestration", action: "stop", target: { kind: "worker", workerId: "w-x" } },
 		});
-		expect(r0).toEqual({ stopped: true, scope: "worker", abortedIds: ["w-x", "w-x-grandchild"] });
+		expect(r0.response.data).toMatchObject({ stopped: true, scope: "worker", abortedIds: ["w-x", "w-x-grandchild"] });
 
-		const r2 = await client.request<AgentStopTaskResult>("agent.stopTask", {
+		const r2 = await client.request<{ response: { command: string; data: AgentStopTaskResult } }>("agent.command", {
 			agentId: agent.agentId,
-			target: { kind: "herder_launch", runId: "hl-x" },
+			command: { type: "orchestration", action: "stop", target: { kind: "herder_launch", runId: "hl-x" } },
 		});
-		expect(r2).toMatchObject({ stopped: true, scope: "herder_launch" });
+		expect(r2.response.data).toMatchObject({ stopped: true, scope: "herder_launch" });
 
-		const r3 = await client.request<AgentStopTaskResult>("agent.stopTask", {
+		const r3 = await client.request<{ response: { command: string; data: AgentStopTaskResult } }>("agent.command", {
 			agentId: agent.agentId,
-			target: { kind: "herder_run", runId: "hr-x" },
+			command: { type: "orchestration", action: "stop", target: { kind: "herder_run", runId: "hr-x" } },
 		});
-		expect(r3).toMatchObject({ stopped: true, scope: "herder_run" });
+		expect(r3.response.data).toMatchObject({ stopped: true, scope: "herder_run" });
 
-		const r4 = await client.request<AgentStopTaskResult>("agent.stopTask", {
+		const r4 = await client.request<{ response: { command: string; data: AgentStopTaskResult } }>("agent.command", {
 			agentId: agent.agentId,
-			target: { kind: "council", councilId: "cn-x" },
+			command: { type: "orchestration", action: "stop", target: { kind: "council", councilId: "cn-x" } },
 		});
-		expect(r4).toMatchObject({ stopped: true, scope: "council" });
+		expect(r4.response.data).toMatchObject({ stopped: true, scope: "council" });
 
-		// After restart (worker hibernated), agent.stopTask does NOT hydrate the worker
+		// After restart (worker hibernated), orchestration stop does NOT hydrate the worker
 		await env.daemon.shutdown();
 		env.restart();
 		const { client: c2 } = env.connect("admin");
-		const offlineStop = await c2.request<AgentStopTaskResult>("agent.stopTask", {
+		const offlineStop = await c2.request<{ response: { command: string; data: AgentStopTaskResult } }>("agent.command", {
 			agentId: agent.agentId,
-			target: { kind: "worker", workerId: "w-x" },
+			command: { type: "orchestration", action: "stop", target: { kind: "worker", workerId: "w-x" } },
 		});
-		expect(offlineStop).toMatchObject({ stopped: false, scope: "worker" });
+		expect(offlineStop.response.data).toMatchObject({ stopped: false, scope: "worker" });
 		const listAfter = await c2.request<{ agents: AgentInfo[] }>("agent.list", {});
 		expect(listAfter.agents.find((a) => a.agentId === agent.agentId)?.runState).toBe("hibernated");
 	});
@@ -1164,7 +1167,7 @@ describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent
 
 		const { client } = env.connect("admin");
 		const { agent: root } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
-			cwd: env.workspace.dir,
+			profile: { kind: "coding", cwd: env.workspace.dir },
 			name: "Grandchild Root",
 		});
 		const rootPid = root.pid;
@@ -1254,11 +1257,12 @@ describe("RFC-008: Grandchild Stop regression, idle timer guard, and typed agent
 		expect(midRoot?.pid).toBe(rootPid);
 		expect(midRoot?.activeDescendants ?? 0).toBeGreaterThanOrEqual(3);
 
-		// 3. Call agent.stopTask targeting ONLY childId with kind: "worker" -> MUST stop childId AND its grandchild, keeping sibling & root alive!
-		const stopRes = await client.request<AgentStopTaskResult>("agent.stopTask", {
+		// 3. Call agent.command orchestration stop targeting ONLY childId with kind: "worker" -> MUST stop childId AND its grandchild, keeping sibling & root alive!
+		const stopReply = await client.request<{ response: { command: string; data: AgentStopTaskResult } }>("agent.command", {
 			agentId: root.agentId,
-			target: { kind: "worker", workerId: childId! },
+			command: { type: "orchestration", action: "stop", target: { kind: "worker", workerId: childId! } },
 		});
+		const stopRes = stopReply.response.data;
 		expect(stopRes.stopped).toBe(true);
 		expect(stopRes.scope).toBe("worker");
 		expect(stopRes.abortedIds).toContain(childId);
@@ -1410,7 +1414,7 @@ describe("RFC-008: Relay v2 agent.upsert / agent.sync / agent.remove / workspace
 	it("emits agent.upsert, agent.remove, reconnect agent.sync, strips managed rooms on send, and applies workspace.sync", async () => {
 		const received: Array<Record<string, unknown>> = [];
 		const sockets = new Set<WsSocket>();
-		const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+		const wss = new WebSocketServer({ host: "127.0.0.1", port: 0, path: "/api/node/ws" });
 		await new Promise<void>((resolve) => wss.once("listening", resolve));
 		const wsPort = (wss.address() as AddressInfo).port;
 		activeServers.push({
@@ -1426,7 +1430,18 @@ describe("RFC-008: Relay v2 agent.upsert / agent.sync / agent.remove / workspace
 			ws.on("message", (data) => {
 				const parsed = JSON.parse(data.toString("utf8")) as Record<string, unknown>;
 				received.push(parsed);
-				if (parsed.type === "agent.upsert") {
+				if (parsed.type === "hello") {
+					ws.send(
+						JSON.stringify({
+							type: "welcome",
+							node: "node-relay-1",
+							nodeName: "relay-test-node",
+							serverVersion: "test",
+							transportVersion: 2,
+							limits: { heartbeatSeconds: 20, maxFrameBytes: 1 << 20, maxChannels: 64 },
+						}),
+					);
+				} else if (parsed.type === "agent.upsert") {
 					ws.send(
 						JSON.stringify({
 							type: "agent.upsert.ok",
@@ -1460,8 +1475,16 @@ describe("RFC-008: Relay v2 agent.upsert / agent.sync / agent.remove / workspace
 		});
 		const { workspace, daemon } = env;
 		daemonRef = daemon;
+		const link = new Link({
+			paths: home,
+			daemon,
+			identity: await generateIdentity(),
+			log: () => {},
+			relay,
+		});
 		activeServers.push({
 			close: async () => {
+				link.stop();
 				relay.stop();
 				home.cleanup();
 			},
@@ -1475,7 +1498,7 @@ describe("RFC-008: Relay v2 agent.upsert / agent.sync / agent.remove / workspace
 			validate: false,
 		});
 
-		relay.start();
+		link.start();
 		await until(() => relay.online && received.some((f) => f.type === "agent.sync"), 5_000, "initial agent.sync");
 		expect(received.find((f) => f.type === "agent.sync")).toMatchObject({ type: "agent.sync", pruneMissing: true });
 
@@ -1483,10 +1506,11 @@ describe("RFC-008: Relay v2 agent.upsert / agent.sync / agent.remove / workspace
 		const projDir = join(workspace.dir, "relay-proj");
 		mkdirSync(projDir, { recursive: true });
 		const { agent: coding } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
-			cwd: projDir,
+			profile: { kind: "coding", cwd: projDir },
 			name: "Relay Coder",
 		});
-		const { agent: conv } = await client.request<{ agent: AgentInfo }>("conversation.spawn", {
+		const { agent: conv } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "conversation" },
 			name: "Relay Conv",
 		});
 		await until(
@@ -1758,7 +1782,8 @@ describe("RFC-008: Review regressions (offline/online projectKey, deferred busy 
 		});
 		const { client } = env.connect("admin");
 
-		const { agent: conv } = await client.request<{ agent: AgentInfo }>("conversation.spawn", {
+		const { agent: conv } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "conversation" },
 			name: "Deferred Recycle Conv",
 		});
 		const initialPid = conv.pid;
@@ -1872,7 +1897,7 @@ describe("RFC-008: Review regressions (offline/online projectKey, deferred busy 
 		const { client } = env.connect("admin");
 
 		const { agent: a1 } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
-			cwd: env.workspace.dir,
+			profile: { kind: "coding", cwd: env.workspace.dir },
 			name: "Fast Exit Victim",
 		});
 		await client.request("agent.attach", { agentId: a1.agentId });
@@ -1884,7 +1909,7 @@ describe("RFC-008: Review regressions (offline/online projectKey, deferred busy 
 		const beforeIdx = client.inbox.messages.length;
 		// Spawning a 2nd agent forces non-forced eviction of a1, which exits code=0 without sending `{ type: "hibernating" }`
 		const { agent: a2 } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
-			cwd: env.workspace.dir,
+			profile: { kind: "coding", cwd: env.workspace.dir },
 			name: "Evictor",
 		});
 		expect(a2.runState).toBe("idle");

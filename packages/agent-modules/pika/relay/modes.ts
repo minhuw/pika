@@ -1,12 +1,9 @@
-import { getOrCreateSessionModesRegistry, RUNTIME_REGISTRY_KEYS, type SessionModesRegistry } from "../../runtime-registry.ts";
+import type { AgentHostContext, SessionModesStore } from "../../host-context.ts";
 
-export const SESSION_MODES = RUNTIME_REGISTRY_KEYS.sessionModes;
-export type { SessionModesRegistry };
+export type { SessionModesStore };
 
-export const sessionModes = (): SessionModesRegistry => getOrCreateSessionModesRegistry();
+export const sessionModes = (host: AgentHostContext): SessionModesStore => host.sessionModes;
 
-/** Whether `mode` is on for `sessionId` (creates the registry on first read). */
-export const hasMode = (sessionId: string | undefined, mode: string): boolean => {
-	const { modes } = sessionModes();
-	return sessionId !== undefined && modes.get(sessionId)?.has(mode) === true;
-};
+/** Whether `mode` is on for `sessionId` on `host`. */
+export const hasMode = (host: AgentHostContext, sessionId: string | undefined, mode: string): boolean =>
+	host.sessionModes.has(sessionId, mode);

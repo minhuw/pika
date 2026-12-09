@@ -218,7 +218,7 @@ describe("pika-node daemon over the unix socket", () => {
         const a = await socketClient(home);
         const b = await socketClient(home);
         const welcome = a.inbox.messages.find(m => m.type === "welcome")!;
-        expect(welcome.capabilities).toEqual(expect.arrayContaining(["checkouts", "term.rename", "pane.unread"]));
+        expect(welcome.capabilities).toEqual(expect.arrayContaining(["terminal", "files", "agent"]));
         const { terminal } = await a.request<Created>("term.create", { cols: 80, rows: 24, argv: ["bash", "--noprofile", "--norc"] });
         const id = terminal.terminalId;
 
@@ -231,11 +231,11 @@ describe("pika-node daemon over the unix socket", () => {
         await b.inbox.waitFor(m => m.type === "term.renamed" && m.terminalId === id && m.label === null);
         expect((await b.request<{ terminals: TerminalInfo[] }>("term.list")).terminals.find(t => t.terminalId === id)?.label).toBeUndefined();
 
-        // A plain shell marked unread gets a status, and pane.seen takes it away.
+        // A plain shell marked unread gets a pane.unread event, and pane.seen clears it.
         a.send({ type: "pane.unread", terminalId: id });
-        expect((await b.inbox.waitFor(m => m.type === "pane.status" && m.terminalId === id)).status).toMatchObject({ state: "idle", unread: true });
+        expect((await b.inbox.waitFor(m => m.type === "pane.unread" && m.terminalId === id)).unread).toBe(true);
         a.send({ type: "pane.seen", terminalId: id });
-        await b.inbox.waitFor(m => m.type === "pane.status" && m.terminalId === id && m.status === null);
+        await b.inbox.waitFor(m => m.type === "pane.unread" && m.terminalId === id && m.unread === false);
 
         // Checkout edits persist in config.json, and every client gets the new list (NODE.md "Checkouts").
         const extra = join(workspace.dir, "extra");

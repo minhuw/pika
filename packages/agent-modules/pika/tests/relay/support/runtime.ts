@@ -2,13 +2,12 @@ import { afterEach, beforeEach, expect } from "vitest";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, type FauxProviderHandle, type FauxResponseFactory, type fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { AgentSession, ExtensionAPI, ExtensionContext, ExtensionFactory, ExtensionUIContext, SessionEntry, SessionManager } from "@earendil-works/pi-coding-agent";
-import { credentialsRegistry } from "../../../credentials.ts";
+import type { AgentHostContext } from "../../../../host-context.ts";
 import relayExtension from "../../../relay/index.ts";
-import { sessionModes } from "../../../relay/modes.ts";
 import { MESSAGE_TYPE, timing } from "../../../relay/protocol.ts";
 import { shared } from "../../../relay/shared.ts";
-import { git, queueToolCall, RecordingUI, recordSystem, setCredentials as setBaseCredentials, sleep, startSession as startBaseSession, waitFor, Workspace as BaseWorkspace, type CredentialsOptions, type Harness as BaseHarness } from "../../support/runtime.ts";
-import { FakeRelay, type PushedMessage, TOKEN } from "./relay-server.ts";
+import { git, queueToolCall, RecordingUI, recordSystem, sleep, startSession as startBaseSession, waitFor, Workspace as BaseWorkspace, type Harness as BaseHarness } from "../../support/runtime.ts";
+import { FakeRelay, type PushedMessage } from "./relay-server.ts";
 
 export { git, queueToolCall, RecordingUI as Notes, recordSystem, sleep, waitFor };
 const DEFAULT_TIMING = { ...timing };
@@ -22,16 +21,20 @@ export const replyMsg = (x: ReplySpec) => typeof x === "string" ? fauxAssistantM
 
 export class Workspace extends BaseWorkspace {
 	static override async create(): Promise<Workspace> {
-		const ws = await BaseWorkspace.create({ prefix: "pi-relay-", project: "project", clearEnv: ["PI_RELAY_DISABLED"], onCleanup: () => { setCredentials(undefined); credentialsRegistry().listeners.clear(); sessionModes().modes.clear(); sessionModes().listeners.clear(); } });
+		const ws = await BaseWorkspace.create({ prefix: "pi-relay-", project: "project", clearEnv: ["PI_RELAY_DISABLED"] });
 		Object.assign(timing, DEFAULT_TIMING);
 		return ws;
 	}
 }
-export const setCredentials = (url: string | undefined, options: CredentialsOptions = {}): void => setBaseCredentials(url, { token: TOKEN, ...options });
+
+let activeRelayHost: AgentHostContext | undefined;
+
 export function setModes(sessionId: string, ...modes: string[]): void {
-	const r = sessionModes();
-	if (modes.length) r.modes.set(sessionId, new Set(modes)); else r.modes.delete(sessionId);
-	for (const l of [...r.listeners]) l(sessionId);
+	const host = activeRelayHost;
+	if (!host) throw new Error("setModes called outside relaySuite");
+	const existing = host.sessionModes.read(sessionId);
+	for (const m of existing) if (!modes.includes(m)) host.sessionModes.set(sessionId, m, false);
+	for (const m of modes) host.sessionModes.set(sessionId, m, true);
 }
 
 export interface Sent { message: { customType: string; content: unknown; display?: boolean; details?: unknown }; options: unknown }
@@ -42,9 +45,9 @@ export interface SessionOptions {
 export interface Harness extends BaseHarness { sent: Sent[]; readonly id: string; ask(prompt: string, ...replies: ReplySpec[]): Promise<void> }
 export interface NotedHarness extends Harness { notes: RecordingUI; note(cmd?: string): Promise<NonNullable<RecordingUI["last"]>> }
 export type OpenOptions = Partial<Omit<SessionOptions, "workspace">> & { workspace?: Workspace };
-export interface RelaySuiteOptions { base?: string; credentials?: boolean; beforeEach?: (env: { workspace: Workspace; relay: FakeRelay }) => void | Promise<void>; beforeCleanup?: () => void | Promise<void>; afterCleanup?: () => void | Promise<void> }
+export interface RelaySuiteOptions { base?: string; connect?: boolean; beforeEach?: (env: { workspace: Workspace; relay: FakeRelay }) => void | Promise<void>; beforeCleanup?: () => void | Promise<void>; afterCleanup?: () => void | Promise<void> }
 export interface RelaySuite {
-	readonly workspace: Workspace; readonly relay: FakeRelay;
+	readonly workspace: Workspace; readonly relay: FakeRelay; readonly host: AgentHostContext;
 	open(options?: OpenOptions | RecordingUI): Promise<Harness>; online(options?: OpenOptions | RecordingUI): Promise<Harness>;
 	noted(options?: OpenOptions & { waitOnline?: boolean }): Promise<NotedHarness>; track<T extends Harness>(harness: T): T;
 	welcomed(id: string): FakeRelay["connections"]; pushReply(h: Harness, msg: PushedMessage, reply: string): Promise<string>;
@@ -59,36 +62,66 @@ const spying = (pi: ExtensionAPI, sent: Sent[], fail?: () => boolean): Extension
 });
 export async function startSession(options: SessionOptions): Promise<Harness> {
 	const sent: Sent[] = [];
-	const base = await startBaseSession({ ...options, provider: "relay-test", models: ["test", "other"], extensions: [...(options.extensionsBefore ?? []), ...(options.noRelay ? [] : [(pi: ExtensionAPI) => relayExtension(spying(pi, sent, options.failSend))]), ...(options.extensions ?? [])] });
+	const host = options.workspace.host;
+	const base = await startBaseSession({
+		...options,
+		provider: "relay-test",
+		models: ["test", "other"],
+		extensions: [
+			...(options.extensionsBefore ?? []),
+			...(options.noRelay ? [] : [(pi: ExtensionAPI) => relayExtension(spying(pi, sent, options.failSend), host)]),
+			...(options.extensions ?? []),
+		],
+	});
 	return { runtime: base.runtime, faux: base.faux, errors: base.errors, sent, get session() { return base.runtime.session; }, get id() { return base.runtime.session.sessionId; }, ask: (prompt, ...replies) => { if (replies.length) base.faux.setResponses(replies.map(replyMsg)); return base.runtime.session.prompt(prompt); }, shutdown: () => base.shutdown() };
 }
 
-export const relayStatus = (sessionId: string): string | undefined => [...shared().members.values()].find((m) => m.sessionId === sessionId)?.member.status();
-export const waitOnline = (server: { online(id: string): unknown }, id: string) => waitFor(() => server.online(id) !== undefined && relayStatus(id) === "online", 5_000, `${id} online`);
-export const waitOffline = (server: { online(id: string): unknown }, id: string) => waitFor(() => server.online(id) === undefined, 5_000, `${id} offline`);
+export const relayStatus = (sessionId: string, host: AgentHostContext | undefined = activeRelayHost): string | undefined =>
+	host ? [...shared(host).members.values()].find((m) => m.sessionId === sessionId)?.member.status() : undefined;
+export const waitOnline = (server: { online(id: string): unknown }, id: string, host: AgentHostContext | undefined = activeRelayHost) =>
+	waitFor(() => server.online(id) !== undefined && relayStatus(id, host) === "online", 5_000, `${id} online`);
+export const waitOffline = (server: { online(id: string): unknown }, id: string) =>
+	waitFor(() => server.online(id) === undefined, 5_000, `${id} offline`);
 
 export function relaySuite(options: RelaySuiteOptions = {}): RelaySuite {
-	let workspace: Workspace | undefined; let relay: FakeRelay | undefined;
+	let workspace: Workspace | undefined;
+	let relay: FakeRelay | undefined;
 	const tracked = new Set<Harness>();
 	const need = <T>(v: T | undefined): T => { if (!v) throw new Error("relaySuite used outside a test"); return v; };
 	const track = <T extends Harness>(h: T): T => (tracked.add(h), h);
-	const open = async (opts?: OpenOptions | RecordingUI) => track(await startSession({ workspace: need(workspace), ...(opts instanceof RecordingUI ? { ui: opts.context() } : opts) }));
-	const online = async (opts?: OpenOptions | RecordingUI) => { const h = await open(opts); await waitOnline(need(relay), h.id); return h; };
+	const open = async (opts?: OpenOptions | RecordingUI) =>
+		track(await startSession({ workspace: need(workspace), ...(opts instanceof RecordingUI ? { ui: opts.context() } : opts) }));
+	const online = async (opts?: OpenOptions | RecordingUI) => {
+		const h = await open(opts);
+		await waitOnline(need(relay), h.id, need(workspace).host);
+		return h;
+	};
 	const noted = async (opts: OpenOptions & { waitOnline?: boolean } = {}): Promise<NotedHarness> => {
 		const notes = new RecordingUI();
 		const h = await (opts.waitOnline === false ? open : online)({ ...opts, ui: notes.context() });
 		return Object.assign(h, { notes, note: async (cmd = "/relay") => { await h.session.prompt(cmd); return notes.last!; } });
 	};
-	beforeEach(async () => { workspace = await Workspace.create(); relay = await new FakeRelay().start(options.base); if (options.credentials !== false) setCredentials(relay.url); await options.beforeEach?.({ workspace, relay }); });
+	beforeEach(async () => {
+		workspace = await Workspace.create();
+		activeRelayHost = workspace.host;
+		relay = await new FakeRelay().start(options.base);
+		if (options.connect !== false) {
+			workspace.enable({ serverUrl: relay.url, relay: relay.createBridge() });
+		}
+		await options.beforeEach?.({ workspace, relay });
+	});
 	afterEach(async () => {
 		const [r, w, list] = [relay, workspace, [...tracked]];
 		tracked.clear();
 		try { await options.beforeCleanup?.(); for (const h of list) await h.shutdown(); }
-		finally { relay = workspace = undefined; try { await r?.stop(); } finally { try { await w?.cleanup(); } finally { await options.afterCleanup?.(); } } }
+		finally { relay = workspace = undefined; activeRelayHost = undefined; try { await r?.stop(); } finally { try { await w?.cleanup(); } finally { await options.afterCleanup?.(); } } }
 		for (const h of list) expect(h.errors).toEqual([]);
 	});
 	return {
-		get workspace() { return need(workspace); }, get relay() { return need(relay); }, open, online, noted, track,
+		get workspace() { return need(workspace); },
+		get relay() { return need(relay); },
+		get host() { return need(workspace).host; },
+		open, online, noted, track,
 		welcomed: (id) => need(relay).connections.filter((c) => c.hello?.id === id && c.welcomed),
 		pushReply: async (h, msg, reply) => { setReplies(h, reply); const id = await need(relay).pushAck(h.id, msg); await waitReply(h, reply); return id; },
 	};

@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { setHostConfig } from "../../../runtime-registry.ts";
 import { normalizePeerCwd, PEERS_TYPE, peerUpdate, sameCwdPeersFromRooms, sameCwdPeersFromSessions, toldPeers } from "../../relay/peers.ts";
 import type { OnlineSession, RelayRoom, RoomMember } from "../../relay/protocol.ts";
 import { appendReplies, branchCustom, fakeEntries, recordSystem, relayStatus, relaySuite, sleep, type Harness } from "./support/runtime.ts";
@@ -43,7 +42,7 @@ describe("relay same-(device, cwd) peer awareness (unit)", () => {
 });
 
 describe("relay same-(device, cwd) peer awareness (AgentSession integration)", () => {
-	const s = relaySuite({ beforeEach: (e) => { e.relay.device = DEVICE; }, afterCleanup: () => { setHostConfig(undefined); } });
+	const s = relaySuite({ beforeEach: (e) => { e.relay.device = DEVICE; } });
 
 	it("discovers same-(device, cwd) peers from #proj-* room snapshots and attaches hidden notices without mutating system prompt", async () => {
 		s.relay.includeMemberCwd = true;
@@ -74,7 +73,11 @@ describe("relay same-(device, cwd) peer awareness (AgentSession integration)", (
 	});
 
 	it("blocks relay connection and peer notices in Conversation mode", async () => {
-		setHostConfig({ url: s.relay.url, token: "relay-test-token", sessionKind: "conversation", conversationTools: { browser: false, mcp: false, memory: true, web: false } });
+		s.workspace.enable({
+			serverUrl: s.relay.url,
+			relay: s.relay.createBridge(),
+			config: { sessionKind: "conversation", conversationTools: { browser: false, mcp: false, memory: true, web: false } },
+		});
 		const h = await s.open({ mode: "rpc" });
 		await sleep(40);
 		expect([s.relay.online(h.id), relayStatus(h.id), h.session.getActiveToolNames().includes("relay_send")]).toEqual([undefined, expect.stringMatching(/conversations do not connect to relay/i), false]);

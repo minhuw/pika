@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import type { ExtensionContext, ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
+import type { ProposeOnlyPolicyStore } from "../../../host-context.ts";
 import { resolveRole } from "../roles.ts";
 import type { WorkerRuntime } from "../runtime.ts";
 import { checkSchema, validateSchema } from "../structured.ts";
@@ -240,6 +241,7 @@ export interface HerderStepExecutorDeps {
 	sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 	onProgress?: () => void;
 	onStepUpdate?: (update: HerderStepUpdate) => void;
+	proposeOnly?: ProposeOnlyPolicyStore;
 }
 
 export interface LaunchStats {
@@ -344,7 +346,14 @@ export function createHerderStepExecutor(deps: HerderStepExecutorDeps): HerderSt
 		signal: AbortSignal,
 		onCheck?: (id: string) => void,
 	) => {
-		const results = await runChecks(gates, { cwd: path, commit, outputs: store.outputs, signal, onCheck });
+		const results = await runChecks(gates, {
+			cwd: path,
+			commit,
+			outputs: store.outputs,
+			signal,
+			onCheck,
+			proposeOnly: deps.proposeOnly ?? runtime.host?.proposeOnly,
+		});
 		for (const { id, exitCode, timedOut, durationMs, logRef, tail } of results) {
 			store.journal.append({
 				t: "check.completed",
@@ -895,6 +904,7 @@ export interface IntegrateDeps {
 	faults?: Faults;
 	signal?: AbortSignal;
 	onProgress?: () => void;
+	proposeOnly?: ProposeOnlyPolicyStore;
 }
 
 export interface IntegrateContext {
@@ -999,6 +1009,7 @@ export function createIntegrator(deps: IntegrateDeps): Integrator {
 			onCheck,
 			onProgress: deps.onProgress,
 			progressOn: "each",
+			proposeOnly: deps.proposeOnly,
 		});
 		if (checks.some((c) => !c.passed)) {
 			append({ t: "integrate.failed", key, from, source, reason: "checks_failed", checks, message, task });
@@ -1065,6 +1076,7 @@ export interface VerifyDeps {
 	signal?: AbortSignal;
 	onProgress?: () => void;
 	onStage?: (stage: string) => void;
+	proposeOnly?: ProposeOnlyPolicyStore;
 }
 
 export interface VerifyOutcome {
@@ -1316,6 +1328,7 @@ export async function verifyRun(deps: VerifyDeps): Promise<VerifyOutcome> {
 		signal,
 		cleanWhenEmpty: true,
 		onCheck: (id) => deps.onStage?.(`check ${id}`),
+		proposeOnly: deps.proposeOnly ?? deps.runtime.host?.proposeOnly,
 	});
 
 	let verifier: VerifierOutcome;
@@ -1661,6 +1674,7 @@ export async function runHerderDag(deps: HerderDagDeps, request: HerderDagReques
 			faults: deps.faults,
 			signal,
 			onProgress: deps.onProgress,
+			proposeOnly: deps.proposeOnly ?? deps.runtime.host?.proposeOnly,
 		});
 
 	const stepById = new Map(steps.map((s) => [s.id, s]));
@@ -2000,6 +2014,7 @@ export interface DeliverDeps {
 	signal?: AbortSignal;
 	onProgress?: () => void;
 	onStage?: (stage: string) => void;
+	proposeOnly?: ProposeOnlyPolicyStore;
 	confirm(summary: string): Promise<boolean>;
 }
 
@@ -2357,6 +2372,7 @@ export async function deliver(deps: DeliverDeps, request: DeliveryRequest): Prom
 			signal,
 			onCheck: (id) => deps.onStage?.(`check ${id}`),
 			onProgress: deps.onProgress,
+			proposeOnly: deps.proposeOnly ?? deps.runtime.host?.proposeOnly,
 		});
 		const failed = failedCheckIds(checks);
 		if (failed.length) {

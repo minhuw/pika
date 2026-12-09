@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { type ExtensionAPI, SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import scratchExtension, { CHILD_SESSION_HOOKS, type ChildSessionHook, SESSION_LINK_TYPE } from "../index.ts";
+import { createModule as createScratchModule, SESSION_LINK_TYPE } from "../index.ts";
 import {
 	allowProjectPath,
 	denyProjectPath,
@@ -60,7 +60,7 @@ beforeEach(async () => {
 });
 afterEach(async () => sb.cleanup());
 
-const getChildHooks = () => [...((globalThis as Record<symbol, Set<ChildSessionHook> | undefined>)[CHILD_SESSION_HOOKS] ?? [])];
+const getChildHooks = () => sb.host.childSessionHooks.list();
 const expectBashExt = (cases: readonly [string, readonly string[]][]) => {
 	for (const [cmd, expected] of cases) expect(bashExternalWritePaths(cmd, sb.projectCwd), cmd).toEqual(expected);
 };
@@ -654,6 +654,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 				{
 					sessionManager: SessionManager.create(sb.projectCwd, sb.sessionDir, { parentSession: parent.session.sessionFile }),
 					binding: "child",
+					useScratchExtension: false,
 					extraFactories: hooks,
 				},
 				async (child1) => {
@@ -677,7 +678,7 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 				parentSessionFile: parent.session.sessionFile,
 			});
 			await sb.withSession(
-				{ sessionManager: cm2, mode: "rpc", selectHandler: async () => "Allow once", extraFactories: hooks },
+				{ sessionManager: cm2, mode: "rpc", selectHandler: async () => "Allow once", useScratchExtension: false, extraFactories: hooks },
 				async (child2) => {
 					const linkBlocked = path.join(unapprovedDir, "link-blocked.txt");
 					await child2.runTurns([w(linkBlocked, "no")]);
@@ -793,8 +794,9 @@ describe("index.ts — Pi session integration, tool_call enforcement, child prop
 	it("deduplicates binding to the same pi instance via WeakSet", () => {
 		let [tools, cmds] = [0, 0];
 		const fakePi = { on: () => () => {}, registerTool: () => ++tools, registerCommand: () => ++cmds } as unknown as ExtensionAPI;
-		scratchExtension(fakePi);
-		scratchExtension(fakePi);
+		const scratchExt = createScratchModule(sb.host);
+		scratchExt(fakePi);
+		scratchExt(fakePi);
 		expect([tools, cmds]).toEqual([1, 1]);
 	});
 

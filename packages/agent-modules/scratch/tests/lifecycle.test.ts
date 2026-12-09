@@ -4,7 +4,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { releaseAndCollectScratch, runScheduledSweep } from "../gc.ts";
-import { SCRATCH_SHARED_KEY, type ScratchSharedState, settleScratchSweeps } from "../index.ts";
+import { getScratchState, settleScratchSweeps } from "../index.ts";
 import { inspectBashCommand, resolveCanonicalPath, scratchDir } from "../policy.ts";
 import {
 	assertScratchQuota,
@@ -46,7 +46,7 @@ beforeEach(async () => {
 });
 afterEach(async () => sb.cleanup());
 
-const sharedState = () => (globalThis as Record<symbol, unknown>)[SCRATCH_SHARED_KEY] as ScratchSharedState;
+const sharedState = () => getScratchState(sb.host);
 const create = (name: string) => sc("create", { name });
 const release = (name: string) => sc("release", { name });
 const leftoverLocks = () => fs.readdirSync(sb.ws()).filter((n) => n.includes(".registry.lock") || n.endsWith(".tmp"));
@@ -89,7 +89,7 @@ describe("pid lease", () => {
 					name,
 				).toMatchObject({ pid: process.pid, sessionId: h.session.sessionId });
 			await h.session.reload();
-			await settleScratchSweeps();
+			await settleScratchSweeps(sb.host);
 			const afterReload = await readRegistry(sb.projectCwd);
 			expect(sharedState().activeSessionIds.has(h.session.sessionId)).toBe(true);
 			expect(afterReload.map((e) => e.name).sort()).toEqual(["by-guard", "by-tool"]);
@@ -318,7 +318,7 @@ describe("release", () => {
 			]);
 		});
 
-		await settleScratchSweeps();
+		await settleScratchSweeps(sb.host);
 		const { entry: sweepClean } = await sb.touch({ name: "sweep-clean" });
 		git(sb.projectCwd, ["clone", bareRemote, sweepClean.path]);
 		const sweep = await runScheduledSweep({
@@ -431,12 +431,12 @@ describe("automatic sweep", () => {
 		}
 
 		await withSession(true, async () => {
-			await settleScratchSweeps();
+			await settleScratchSweeps(sb.host);
 			expect([fs.existsSync(sb.ws("orphan")), (await readRegistryState(sb.projectCwd)).lastSweepAt]).toEqual([true, undefined]);
 		});
 
 		await withSession(false, async (h) => {
-			await settleScratchSweeps();
+			await settleScratchSweeps(sb.host);
 			expect(fs.existsSync(sb.ws("orphan"))).toBe(false);
 			expect((await readRegistry(sb.projectCwd)).filter((e) => e.name.startsWith("draft-"))).toHaveLength(
 				SCRATCH_LIMITS.reviewNoticeThreshold,
@@ -466,7 +466,7 @@ describe("automatic sweep", () => {
 
 		await sb.touch({ name: "orphan-late" });
 		await withSession(false, async (again) => {
-			await settleScratchSweeps();
+			await settleScratchSweeps(sb.host);
 			expect([fs.existsSync(sb.ws("orphan-late")), again.telemetry().some((d) => d.event === "sweep")]).toEqual([true, false]);
 		});
 	});

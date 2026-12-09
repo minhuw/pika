@@ -8,7 +8,10 @@
 	"exports": {
 		"./manifest": "./manifest.ts",
 		"./magpie-provider": "./magpie-provider/index.ts",
-		"./runtime-registry": "./runtime-registry.ts"
+		"./host-context": "./host-context.ts",
+		"./orchestration-contract": "./orchestration-contract.ts",
+		"./shared/path-policy": "./shared/path-policy.ts",
+		"./shared/secret-screen": "./shared/secret-screen.ts"
 	},
 	"scripts": {
 		"test": "vitest run magpie-provider goal/tests molt language spokesman bot pika scratch agent-browser agents-md fff processes session-name agent-desktop commit continue-session recap quality writer && pnpm run test:orchestration",
@@ -39,6 +42,7 @@
 	},
 	"dependencies": {
 		"@ff-labs/fff-node": "0.11.0",
+		"@pika/protocol": "workspace:*",
 		"agent-desktop": "1.3.1",
 		"croner": "^10.0.1",
 		"diff": "^8.0.4",

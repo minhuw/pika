@@ -1,8 +1,7 @@
 /**
- * The node's WebSocket to the pika server (NODE.md §1, RFC-006 §3.2.A `?v=2` client ping) and its
- * end-to-end channels (§3). The server only pairs channels and forwards bodies; every channel runs
- * the signed handshake, checks the allowlist (resolving `role: "admin" | "member"`), and then carries
- * inner messages as AES-GCM records into the `Daemon`.
+ * The node's single multiplexed WebSocket to `/api/node/ws` (NODE.md §1, RFC-006 §3.2.A, Wave 2):
+ * carries end-to-end encrypted channels (§3), sync pushes (`pending_deletes`, `settings_sync`,
+ * `bot_sync`, `bot_webhook`), AND Relay/catalog/board/workspace frames over ONE connection.
  */
 import { hostname } from "node:os";
 import WebSocket from "ws";
@@ -16,7 +15,6 @@ import {
 	timing,
 	toBase64Url,
 	type Body,
-	type BotWebhookDeliveryRecord,
 	type ChannelCloseCode,
 	type ClientRole,
 	type NodeMessage,
@@ -25,6 +23,7 @@ import {
 } from "@pika/protocol/protocol";
 import type { Daemon, Peer } from "./daemon.ts";
 import { VERSION, type Paths } from "./paths.ts";
+import type { RelayV2Client } from "./relay.ts";
 import { addPending, Allowlist, loadConfig, type ServerConfig } from "./store.ts";
 
 const MAX_CHANNELS = 64;
@@ -99,6 +98,7 @@ export class Link {
 	#identity: Identity;
 	#allowlist: Allowlist;
 	#log: (line: string) => void;
+	#relay: RelayV2Client | undefined;
 	#ws: WebSocket | undefined;
 	#channels = new Map<string, Channel>();
 	#welcome: NodeWelcome | undefined;
@@ -116,14 +116,26 @@ export class Link {
 	state: LinkState = { state: "disabled", since: Date.now(), channels: 0 };
 	onState: (state: LinkState) => void = () => {};
 
-	constructor(options: { paths: Paths; daemon: Daemon; identity: Identity; log: (line: string) => void }) {
+	constructor(options: { paths: Paths; daemon: Daemon; identity: Identity; log: (line: string) => void; relay?: RelayV2Client }) {
 		this.#paths = options.paths;
 		this.#daemon = options.daemon;
 		this.#identity = options.identity;
 		this.#log = options.log;
+		if (options.relay) {
+			this.setRelay(options.relay);
+		}
 		this.#allowlist = new Allowlist(options.paths);
 		this.#allowlistTimer = setInterval(() => this.#checkAllowlist(), 1_000);
 		this.#allowlistTimer.unref();
+	}
+
+	/** Attaches the multiplexed Relay/catalog/board controller sharing this `/api/node/ws` connection. */
+	setRelay(relay: RelayV2Client | undefined): void {
+		this.#relay = relay;
+		relay?.attachTransport((frame) => this.sendRaw(frame));
+		if (relay && this.#welcome) {
+			relay.onTransportOpen(this.#welcome);
+		}
 	}
 
 	get node(): string | undefined {
@@ -170,7 +182,7 @@ export class Link {
 		this.onState(this.state);
 	}
 
-	/** Connects to `/api/node/v1/connect?v=2` when `config.json` has a server, and keeps reconnecting with backoff. */
+	/** Connects to `/api/node/ws` when `config.json` has a server, and keeps reconnecting with backoff. */
 	start(): void {
 		if (this.#stopped) return;
 		let server: ServerConfig | undefined;
@@ -188,7 +200,7 @@ export class Link {
 			this.#reconnect.unref();
 			return;
 		}
-		const url = `${server.url.replace(/^http/, "ws")}/api/node/v1/connect?v=2`;
+		const url = `${server.url.replace(/^http/, "ws")}/api/node/ws`;
 		this.#setState({ state: "connecting", url });
 		const ws = new WebSocket(url, {
 			headers: { Authorization: `Bearer ${server.credential}` },
@@ -232,6 +244,7 @@ export class Link {
 			if (code === 4401) {
 				this.#daemon.onHubRevoked();
 			}
+			this.#relay?.onTransportClose(code, reason.toString("utf8") || undefined);
 			for (const channel of [...this.#channels.values()]) this.#drop(channel);
 			const why =
 				code === 4401
@@ -283,9 +296,11 @@ export class Link {
 		ws.close(code, reason);
 	}
 
-	sendRaw(frame: NodeToServer | Record<string, unknown>): void {
+	sendRaw(frame: NodeToServer | Record<string, unknown>): boolean {
 		const ws = this.#ws;
-		if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(frame));
+		if (ws?.readyState !== WebSocket.OPEN) return false;
+		ws.send(JSON.stringify(frame));
+		return true;
 	}
 
 	async #syncMagpieRevision(targetRevision: number): Promise<void> {
@@ -303,7 +318,7 @@ export class Link {
 						continue;
 					}
 					const origin = server.url.replace(/\/+$/, "");
-					const res = await fetch(`${origin}/api/node-sync/v1/magpie`, {
+					const res = await fetch(`${origin}/api/node/sync/magpie`, {
 						method: "GET",
 						headers: { Authorization: `Bearer ${server.credential}` },
 						signal: AbortSignal.timeout(10_000),
@@ -332,7 +347,7 @@ export class Link {
 					this.#log(
 						`magpie sync: rev ${rev} applied (${applied.modelCount} models${applied.error ? `, note: ${applied.error}` : ""})`,
 					);
-					await fetch(`${origin}/api/node-sync/v1/magpie/ack`, {
+					await fetch(`${origin}/api/node/sync/magpie/ack`, {
 						method: "POST",
 						headers: {
 							Authorization: `Bearer ${server.credential}`,
@@ -360,31 +375,6 @@ export class Link {
 	#onFrame(text: string): void {
 		const ws = this.#ws!;
 		const raw = parseJson(text);
-		// Handle hub-pushed `pending_deletes` (RFC-004 §3.3.2) and `settings_sync` before strict NodeSocket parser
-		if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-			const rec = raw as Record<string, unknown>;
-			if (rec.type === "pending_deletes") {
-				this.#drainDeletes(rec.sessionIds);
-				return;
-			}
-			if (rec.type === "settings_sync" && rec.scope === "magpie") {
-				const rev = typeof rec.revision === "number" ? rec.revision : 1;
-				void this.#syncMagpieRevision(rev);
-				return;
-			}
-			if (rec.type === "bot_sync") {
-				const botId = typeof rec.botId === "string" && rec.botId.length > 0 ? rec.botId : undefined;
-				void this.#daemon.bots.syncFromServer(botId ? { botId } : {});
-				return;
-			}
-			if (rec.type === "bot_webhook") {
-				if (rec.delivery && typeof rec.delivery === "object" && !Array.isArray(rec.delivery)) {
-					void this.#daemon.bots.handleWebhookDelivery(rec.delivery as BotWebhookDeliveryRecord);
-				}
-				return;
-			}
-		}
-
 		const parsed = parseServerToNode(raw);
 		if (!parsed.ok) {
 			if (parsed.reason === "invalid") this.#log(`server link: invalid ${parsed.type} frame ignored`);
@@ -398,6 +388,7 @@ export class Link {
 				this.lastHubPongAt = Date.now();
 				this.#log(`server link: online as node ${frame.node} (${frame.nodeName})`);
 				this.#setState({ state: "online", url: this.state.url, node: frame.node, nodeName: frame.nodeName });
+				this.#relay?.onTransportOpen(frame);
 				void this.#daemon.bots.syncFromServer();
 				return;
 			}
@@ -410,7 +401,7 @@ export class Link {
 			case "open": {
 				if (!this.#welcome) return this.#fail(ws, 4400, "open before welcome");
 				if (this.#channels.has(frame.channel)) return;
-				if (this.#channels.size >= MAX_CHANNELS) return this.sendRaw({ type: "close", channel: frame.channel, code: "too_many_channels" });
+				if (this.#channels.size >= MAX_CHANNELS) return void this.sendRaw({ type: "close", channel: frame.channel, code: "too_many_channels" });
 				const channel: Channel = new Channel(this, frame.channel, () => this.closeChannel(channel, "handshake_timeout"));
 				this.#channels.set(frame.channel, channel);
 				this.state = { ...this.state, channels: this.#channels.size };
@@ -427,6 +418,22 @@ export class Link {
 				channel.serial(() => this.#onBody(channel, frame.body));
 				return;
 			}
+			case "pending_deletes":
+				this.#drainDeletes(frame.sessionIds);
+				return;
+			case "settings_sync":
+				if (frame.scope === "magpie") void this.#syncMagpieRevision(frame.revision);
+				return;
+			case "bot_sync":
+				void this.#daemon.bots.syncFromServer(frame.botId ? { botId: frame.botId } : {});
+				return;
+			case "bot_webhook":
+				void this.#daemon.bots.handleWebhookDelivery(frame.delivery);
+				return;
+			default:
+				// Multiplexed Relay/catalog/room/workspace/board frames on `/api/node/ws`.
+				void this.#relay?.handleIncomingFrame(frame as unknown as Record<string, unknown>);
+				return;
 		}
 	}
 

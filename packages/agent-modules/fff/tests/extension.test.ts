@@ -2,8 +2,9 @@ import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { type FffBackend, type FffIpcTransport, getSharedFffBackend, SHARED_BACKEND_KEY, setSharedFffBackend } from "../client.ts";
-import fffExtension, { CHILD_SESSION_HOOKS, type ChildSessionHook, createFffExtension } from "../index.ts";
+import { createAgentHostContext } from "../../host-context.ts";
+import { type FffBackend, type FffIpcTransport, getSharedFffBackend, setSharedFffBackend } from "../client.ts";
+import { type ChildSessionHook, createFffExtension, createModule as createFffModule } from "../index.ts";
 import {
 	createBackendTracker,
 	createEnvSnapshot,
@@ -12,7 +13,6 @@ import {
 	createTempDirTracker,
 	git,
 	initGitRepo,
-	withGlobalOverrides,
 	writeFiles,
 } from "./support/test-helpers.ts";
 
@@ -390,7 +390,7 @@ describe("pi-fff extension integration", () => {
 			await session.emit("session_shutdown");
 		});
 
-		it("supports injecting a daemon-shared IPC FFF backend via Symbol.for('pi-extensions.fff.backend')", async () => {
+		it("supports injecting a daemon-shared IPC FFF backend via AgentHostContext", async () => {
 			const repoDir = path.join(sandboxDir, "ipc-injected-repo");
 			initGitRepo(repoDir, { "src/daemon.ts": "export const DAEMON_SHARED_FFF = true;\n" });
 
@@ -423,20 +423,26 @@ describe("pi-fff extension integration", () => {
 				getPid: () => 4242,
 			};
 
-			await withGlobalOverrides({ [SHARED_BACKEND_KEY]: undefined }, async () => {
-				setSharedFffBackend(transport);
-				const shared = getSharedFffBackend();
-				expect(shared.getPid()).toBe(4242);
-				expect(await shared.getScanProgress(repoDir)).toEqual({ ok: true, value: { scannedFilesCount: 1, isScanning: false } });
-				expect(calls.some((c) => c.method === "scanProgress")).toBe(true);
+			const host = createAgentHostContext({ config: { agentDir } });
+			setSharedFffBackend(transport, host);
+			const shared = getSharedFffBackend(host);
+			expect(shared.getPid()).toBe(4242);
+			expect(await shared.getScanProgress(repoDir)).toEqual({ ok: true, value: { scannedFilesCount: 1, isScanning: false } });
+			expect(calls.some((c) => c.method === "scanProgress")).toBe(true);
 
-				const session = createSessionHarness({ backend: shared, agentDir, cwd: repoDir, mode: "rpc", extensionSetup: fffExtension });
-				await session.emit("session_start");
-				expect((await session.callTool("ffgrep", { pattern: "DAEMON_SHARED_FFF" })).text).toContain("src/daemon.ts");
-				expect(calls.some((c) => c.method === "ensure")).toBe(true);
-				expect(calls.some((c) => c.method === "grep")).toBe(true);
-				await session.emit("session_shutdown");
+			const session = createSessionHarness({
+				backend: shared,
+				agentDir,
+				cwd: repoDir,
+				host,
+				mode: "rpc",
+				extensionSetup: createFffModule(host),
 			});
+			await session.emit("session_start");
+			expect((await session.callTool("ffgrep", { pattern: "DAEMON_SHARED_FFF" })).text).toContain("src/daemon.ts");
+			expect(calls.some((c) => c.method === "ensure")).toBe(true);
+			expect(calls.some((c) => c.method === "grep")).toBe(true);
+			await session.emit("session_shutdown");
 		});
 	});
 
@@ -504,8 +510,9 @@ describe("pi-fff extension integration", () => {
 			for (let i = 1; i <= 5; i++) files[`src/reload-target-${i}.ts`] = `export const RELOAD_CURSOR_TOKEN = ${i};\n`;
 			initGitRepo(repoDir, files);
 			const backend = backends.make();
+			const host = createAgentHostContext({ config: { agentDir } });
 
-			const beforeReload = createSessionHarness({ backend, agentDir, cwd: repoDir, mode: "tui" });
+			const beforeReload = createSessionHarness({ backend, agentDir, cwd: repoDir, host, mode: "tui" });
 			await beforeReload.emit("session_start");
 			const grepPage1 = await beforeReload.callTool("ffgrep", { pattern: "RELOAD_CURSOR_TOKEN", limit: 2 });
 			const grepCursor = grepPage1.text.match(/cursor="(fff_c\d+)"/)?.[1];
@@ -515,7 +522,7 @@ describe("pi-fff extension integration", () => {
 			expect(findCursor).toBeDefined();
 			await beforeReload.emit("session_shutdown");
 
-			const afterReload = createSessionHarness({ backend, agentDir, cwd: repoDir, mode: "tui" });
+			const afterReload = createSessionHarness({ backend, agentDir, cwd: repoDir, host, mode: "tui" });
 			await afterReload.emit("session_start");
 			const grepPage2 = await afterReload.callTool("ffgrep", { pattern: "RELOAD_CURSOR_TOKEN", limit: 2, cursor: grepCursor });
 			const p1Files = grepPage1.text.split("\n").filter((l) => l.startsWith("src/reload-target-"));
@@ -574,148 +581,151 @@ describe("pi-fff extension integration", () => {
 			writeFiles(stepWorktree, { "src/step-local.ts": "export const STEP_HOOK_TOKEN = 'HERDER_STEP_SHARED_FFF';\n" });
 
 			const backend = backends.make();
-			const globalStore = globalThis as unknown as Record<symbol, unknown>;
-			const getFffHooks = (): ChildSessionHook[] => {
-				const set = globalStore[CHILD_SESSION_HOOKS];
-				expect(set).toBeInstanceOf(Set);
-				return [...(set as Set<ChildSessionHook>)].filter((h) => h.name === "fff");
-			};
+			const host = createAgentHostContext({ config: { agentDir } });
+			setSharedFffBackend(backend, host);
+			const fffExtension = () => createFffModule(host);
+			const getFffHooks = (): ChildSessionHook[] => host.childSessionHooks.list().filter((h) => h.name === "fff");
 
-			await withGlobalOverrides({ [SHARED_BACKEND_KEY]: backend }, async () => {
-				// 1) Activate + /reload -> single idempotent "fff" hook.
-				const parent1 = createSessionHarness({ backend, agentDir, cwd: parentRepo, mode: "tui", extensionSetup: fffExtension });
-				await parent1.emit("session_start");
-				expect(getFffHooks()).toHaveLength(1);
+			// 1) Activate + /reload -> single idempotent "fff" hook.
+			const parent1 = createSessionHarness({ backend, agentDir, cwd: parentRepo, host, mode: "tui", extensionSetup: fffExtension() });
+			await parent1.emit("session_start");
+			expect(getFffHooks()).toHaveLength(1);
 
-				const parent2 = createSessionHarness({ backend, agentDir, cwd: parentRepo, mode: "tui", extensionSetup: fffExtension });
-				await parent2.emit("session_start");
-				await parent1.emit("session_shutdown");
+			const parent2 = createSessionHarness({ backend, agentDir, cwd: parentRepo, host, mode: "tui", extensionSetup: fffExtension() });
+			await parent2.emit("session_start");
+			await parent1.emit("session_shutdown");
 
-				const fffHooks = getFffHooks();
-				expect(fffHooks).toHaveLength(1);
-				const fffHook = fffHooks[0]!;
-				expect(typeof fffHook.extensionFactory).toBe("function");
-				const parentPid = backends.trackPid(backend.getPid());
+			const fffHooks = getFffHooks();
+			expect(fffHooks).toHaveLength(1);
+			const fffHook = fffHooks[0]!;
+			expect(typeof fffHook.extensionFactory).toBe("function");
+			const parentPid = backends.trackPid(backend.getPid());
 
-				// 2) `noExtensions: true` child (Herder step): ONLY child-session-hooks run.
-				const herderChild = createSessionHarness({
-					backend,
-					agentDir,
-					cwd: stepWorktree,
-					mode: "print",
-					entries: [{ type: "custom", customType: SESSION_LINK_TYPE, data: { kind: "herder-step", parentSessionId: "parent-2" } }],
-					extensionSetup: false,
-				});
-				expect(herderChild.tools.has("fffind")).toBe(false);
-				expect(herderChild.tools.has("ffgrep")).toBe(false);
-
-				fffHook.extensionFactory(herderChild.pi);
-				await herderChild.emit("session_start");
-				expect(herderChild.tools.has("fffind")).toBe(true);
-				expect(herderChild.tools.has("ffgrep")).toBe(true);
-				expect(herderChild.notifications).toEqual([]);
-				expect(herderChild.getAutocompleteRegistrations()).toBe(0);
-				expect((await herderChild.callTool("fffind", { pattern: "step-local.ts" })).text).toContain("src/step-local.ts");
-				expect((await herderChild.callTool("ffgrep", { pattern: "HERDER_STEP_SHARED_FFF" })).text).toContain("src/step-local.ts");
-				expect(backend.getPid()).toBe(parentPid);
-				await herderChild.emit("session_shutdown");
-				expect(getFffHooks()).toHaveLength(1);
-
-				// 3a) Same ExtensionAPI deduplication.
-				const sameApiChild = createSessionHarness({ backend, agentDir, cwd: parentRepo, mode: "print", extensionSetup: fffExtension });
-				const callsAfterNormalLoad = sameApiChild.getRegisterToolCalls();
-				expect(callsAfterNormalLoad).toBeGreaterThanOrEqual(2);
-				expect(sameApiChild.getHandlerCount("session_start")).toBe(1);
-				fffHook.extensionFactory(sameApiChild.pi);
-				expect(sameApiChild.getRegisterToolCalls()).toBe(callsAfterNormalLoad);
-				expect(sameApiChild.getHandlerCount("session_start")).toBe(1);
-				await sameApiChild.emit("session_shutdown");
-
-				// 3b) Two ExtensionAPI wrappers sharing one eventBus.
-				const sharedEvents = createEventBus();
-				const discoveredExtApi = createSessionHarness({
-					backend,
-					agentDir,
-					cwd: parentRepo,
-					mode: "print",
-					events: sharedEvents,
-					extensionSetup: fffExtension,
-				});
-				const inlineHookExtApi = createSessionHarness({
-					backend,
-					agentDir,
-					cwd: parentRepo,
-					mode: "print",
-					events: sharedEvents,
-					extensionSetup: false,
-				});
-				fffHook.extensionFactory(inlineHookExtApi.pi);
-				expect(discoveredExtApi.getRegisterToolCalls()).toBeGreaterThanOrEqual(2);
-				expect(inlineHookExtApi.getRegisterToolCalls()).toBe(0);
-				expect(inlineHookExtApi.getHandlerCount("session_start")).toBe(0);
-
-				// 4) Discarded discovered load must not leak openInstances.
-				createSessionHarness({ backend, agentDir, cwd: parentRepo, mode: "print", extensionSetup: fffExtension });
-
-				// 5) Child-hook stays on fffind/ffgrep under override config, and skips warming roots when getAllTools() admits none.
-				writeFileSync(path.join(agentDir, "pi-fff.json"), JSON.stringify({ mode: "override" }), "utf8");
-				const overrideHookChild = createSessionHarness({
-					backend,
-					agentDir,
-					cwd: stepWorktree,
-					mode: "print",
-					entries: [
-						{ type: "custom", customType: SESSION_LINK_TYPE, data: { kind: "herder-step" } },
-						{ type: "custom", customType: "fff-mode", data: { mode: "override" } },
-					],
-					extensionSetup: false,
-				});
-				fffHook.extensionFactory(overrideHookChild.pi);
-				await overrideHookChild.emit("session_start");
-				expect(overrideHookChild.getActiveTools()).toEqual(expect.arrayContaining(["fffind", "ffgrep"]));
-				expect((await overrideHookChild.callTool("grep", {})).text).toBe("builtin:grep");
-				expect((await overrideHookChild.callTool("find", {})).text).toBe("builtin:find");
-				await overrideHookChild.emit("session_shutdown");
-
-				let ensureCalls = 0;
-				const countingBackend: FffBackend = {
-					...createStubBackend(),
-					ensureRoot: async (opts, sig) => {
-						ensureCalls++;
-						return backend.ensureRoot(opts, sig);
-					},
-				};
-				const gatedAgentDir = path.join(sandboxDir, "gated-agent");
-				const gatedParent = createSessionHarness({
-					backend: countingBackend,
-					agentDir: gatedAgentDir,
-					cwd: os.homedir(),
-					mode: "tui",
-					flags: { "fff-enable-home-scan": false, "fff-warn-home-scan": false },
-				});
-				await gatedParent.emit("session_start");
-				const gatedHook = getFffHooks()[0]!;
-				const verifierLikeChild = createSessionHarness({
-					backend: countingBackend,
-					agentDir: gatedAgentDir,
-					cwd: stepWorktree,
-					mode: "print",
-					extensionSetup: false,
-				});
-				(verifierLikeChild.pi as unknown as { getAllTools: () => Array<{ name: string }> }).getAllTools = () => [
-					{ name: "read" },
-					{ name: "bash" },
-				];
-				gatedHook.extensionFactory(verifierLikeChild.pi);
-				await verifierLikeChild.emit("session_start");
-				expect(ensureCalls).toBe(0);
-				await verifierLikeChild.emit("session_shutdown");
-				await gatedParent.emit("session_shutdown");
-
-				await discoveredExtApi.emit("session_shutdown");
-				await parent2.emit("session_shutdown");
-				expect(getFffHooks()).toHaveLength(0);
+			// 2) `noExtensions: true` child (Herder step): ONLY child-session-hooks run.
+			const herderChild = createSessionHarness({
+				backend,
+				agentDir,
+				cwd: stepWorktree,
+				host,
+				mode: "print",
+				entries: [{ type: "custom", customType: SESSION_LINK_TYPE, data: { kind: "herder-step", parentSessionId: "parent-2" } }],
+				extensionSetup: false,
 			});
+			expect(herderChild.tools.has("fffind")).toBe(false);
+			expect(herderChild.tools.has("ffgrep")).toBe(false);
+
+			fffHook.extensionFactory(herderChild.pi);
+			await herderChild.emit("session_start");
+			expect(herderChild.tools.has("fffind")).toBe(true);
+			expect(herderChild.tools.has("ffgrep")).toBe(true);
+			expect(herderChild.notifications).toEqual([]);
+			expect(herderChild.getAutocompleteRegistrations()).toBe(0);
+			expect((await herderChild.callTool("fffind", { pattern: "step-local.ts" })).text).toContain("src/step-local.ts");
+			expect((await herderChild.callTool("ffgrep", { pattern: "HERDER_STEP_SHARED_FFF" })).text).toContain("src/step-local.ts");
+			expect(backend.getPid()).toBe(parentPid);
+			await herderChild.emit("session_shutdown");
+			expect(getFffHooks()).toHaveLength(1);
+
+			// 3a) Same ExtensionAPI deduplication.
+			const sameApiChild = createSessionHarness({ backend, agentDir, cwd: parentRepo, host, mode: "print", extensionSetup: fffExtension() });
+			const callsAfterNormalLoad = sameApiChild.getRegisterToolCalls();
+			expect(callsAfterNormalLoad).toBeGreaterThanOrEqual(2);
+			expect(sameApiChild.getHandlerCount("session_start")).toBe(1);
+			fffHook.extensionFactory(sameApiChild.pi);
+			expect(sameApiChild.getRegisterToolCalls()).toBe(callsAfterNormalLoad);
+			expect(sameApiChild.getHandlerCount("session_start")).toBe(1);
+			await sameApiChild.emit("session_shutdown");
+
+			// 3b) Two ExtensionAPI wrappers sharing one eventBus.
+			const sharedEvents = createEventBus();
+			const discoveredExtApi = createSessionHarness({
+				backend,
+				agentDir,
+				cwd: parentRepo,
+				host,
+				mode: "print",
+				events: sharedEvents,
+				extensionSetup: fffExtension(),
+			});
+			const inlineHookExtApi = createSessionHarness({
+				backend,
+				agentDir,
+				cwd: parentRepo,
+				host,
+				mode: "print",
+				events: sharedEvents,
+				extensionSetup: false,
+			});
+			fffHook.extensionFactory(inlineHookExtApi.pi);
+			expect(discoveredExtApi.getRegisterToolCalls()).toBeGreaterThanOrEqual(2);
+			expect(inlineHookExtApi.getRegisterToolCalls()).toBe(0);
+			expect(inlineHookExtApi.getHandlerCount("session_start")).toBe(0);
+
+			// 4) Discarded discovered load must not leak openInstances.
+			createSessionHarness({ backend, agentDir, cwd: parentRepo, host, mode: "print", extensionSetup: fffExtension() });
+
+			// 5) Child-hook stays on fffind/ffgrep under override config, and skips warming roots when getAllTools() admits none.
+			writeFileSync(path.join(agentDir, "pi-fff.json"), JSON.stringify({ mode: "override" }), "utf8");
+			const overrideHookChild = createSessionHarness({
+				backend,
+				agentDir,
+				cwd: stepWorktree,
+				host,
+				mode: "print",
+				entries: [
+					{ type: "custom", customType: SESSION_LINK_TYPE, data: { kind: "herder-step" } },
+					{ type: "custom", customType: "fff-mode", data: { mode: "override" } },
+				],
+				extensionSetup: false,
+			});
+			fffHook.extensionFactory(overrideHookChild.pi);
+			await overrideHookChild.emit("session_start");
+			expect(overrideHookChild.getActiveTools()).toEqual(expect.arrayContaining(["fffind", "ffgrep"]));
+			expect((await overrideHookChild.callTool("grep", {})).text).toBe("builtin:grep");
+			expect((await overrideHookChild.callTool("find", {})).text).toBe("builtin:find");
+			await overrideHookChild.emit("session_shutdown");
+
+			let ensureCalls = 0;
+			const countingBackend: FffBackend = {
+				...createStubBackend(),
+				ensureRoot: async (opts, sig) => {
+					ensureCalls++;
+					return backend.ensureRoot(opts, sig);
+				},
+			};
+			const gatedAgentDir = path.join(sandboxDir, "gated-agent");
+			const gatedHost = createAgentHostContext({ config: { agentDir: gatedAgentDir } });
+			const gatedParent = createSessionHarness({
+				backend: countingBackend,
+				agentDir: gatedAgentDir,
+				cwd: os.homedir(),
+				host: gatedHost,
+				mode: "tui",
+				flags: { "fff-enable-home-scan": false, "fff-warn-home-scan": false },
+			});
+			await gatedParent.emit("session_start");
+			const gatedHook = gatedHost.childSessionHooks.list().find((h) => h.name === "fff")!;
+			const verifierLikeChild = createSessionHarness({
+				backend: countingBackend,
+				agentDir: gatedAgentDir,
+				cwd: stepWorktree,
+				host: gatedHost,
+				mode: "print",
+				extensionSetup: false,
+			});
+			(verifierLikeChild.pi as unknown as { getAllTools: () => Array<{ name: string }> }).getAllTools = () => [
+				{ name: "read" },
+				{ name: "bash" },
+			];
+			gatedHook.extensionFactory(verifierLikeChild.pi);
+			await verifierLikeChild.emit("session_start");
+			expect(ensureCalls).toBe(0);
+			await verifierLikeChild.emit("session_shutdown");
+			await gatedParent.emit("session_shutdown");
+
+			await discoveredExtApi.emit("session_shutdown");
+			await parent2.emit("session_shutdown");
+			expect(getFffHooks()).toHaveLength(0);
 		});
 	});
 });

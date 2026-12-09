@@ -14,6 +14,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { createAgentHostContext } from "@pika/agent-modules/host-context";
 import {
 	isAgentAttachResult,
 	isAgentInfo,
@@ -31,10 +32,8 @@ import {
 	collectAvailableCommands,
 	DeltaCoalescer,
 	extractContextUsage,
-	getOrCreateSessionModesRegistry,
 	normalizeAgentSessionName,
 	probeHeadlessBuiltins,
-	readSessionModes,
 	resolveAgentModulePaths,
 	resolveEnabledOptionalModules,
 	SessionEntrySyncer,
@@ -129,7 +128,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 			const env = createEnv({ hostWorkerMaxOldSpaceMb: 1536, optionalModules: ["council"] });
 			expect(loadConfig(env.home)?.optionalModules).toEqual(["council"]);
 			const c = env.connect("admin");
-			const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", { cwd: env.workspace.dir, name: "IPC Check" });
+			const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", { profile: { kind: "coding", cwd: env.workspace.dir }, name: "IPC Check" });
 			const { response } = await c.request<{ response: { data: Record<string, unknown> } }>("agent.command", {
 				agentId: agent.agentId,
 				command: { type: "prompt", message: "CHECK_ENV_ISOLATION" },
@@ -137,7 +136,8 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 			expect(response.data.hasAmbientToken).toBe(false);
 			expect(response.data.hasAmbientUrl).toBe(false);
 			expect(response.data.piCodingAgentDir).toBe(env.home.agentDir);
-			expect(response.data.ipcTokenPresent).toBe(true);
+			// Wave 2 invariant: zero `pkn_` credentials in agent-host workers!
+			expect(response.data.ipcTokenPresent).toBe(false);
 			expect(response.data.ipcAgentDir).toBe(env.home.agentDir);
 			expect(response.data.ipcOptionalModules).toEqual(["council"]);
 			expect(response.data.chdirDisabled).toBe(true);
@@ -152,8 +152,8 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		const env = createEnv();
 		const c = env.connect("admin");
 
-		const { agent: a } = await c.request<{ agent: AgentInfo }>("agent.spawn", { cwd: env.workspace.dir, name: "Session A" });
-		const { agent: b } = await c.request<{ agent: AgentInfo }>("agent.spawn", { cwd: env.workspace.dir, name: "Session B" });
+		const { agent: a } = await c.request<{ agent: AgentInfo }>("agent.spawn", { profile: { kind: "coding", cwd: env.workspace.dir }, name: "Session A" });
+		const { agent: b } = await c.request<{ agent: AgentInfo }>("agent.spawn", { profile: { kind: "coding", cwd: env.workspace.dir }, name: "Session B" });
 		expect(a.pid).toBeDefined();
 		expect(b.pid).toBeDefined();
 		expect(a.pid).not.toBe(b.pid);
@@ -211,14 +211,14 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		// Spawn 32 pinned/busy workers so none can be evicted
 		const spawned: AgentInfo[] = [];
 		for (let i = 0; i < 32; i++) {
-			const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", { cwd: env.workspace.dir, name: `W-${i + 1}` });
+			const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", { profile: { kind: "coding", cwd: env.workspace.dir }, name: `W-${i + 1}` });
 			await c.request("agent.command", { agentId: agent.agentId, command: { type: "prompt", message: "STAY_RUNNING" } });
 			spawned.push(agent);
 		}
 		expect(env.daemon.agents.liveCount).toBe(32);
 
 		// 33rd concurrent hydration must return `busy_queued` and enter FIFO queue
-		const err33 = await c.requestError("agent.spawn", { cwd: env.workspace.dir, name: "W-33" });
+		const err33 = await c.requestError("agent.spawn", { profile: { kind: "coding", cwd: env.workspace.dir }, name: "W-33" });
 		expect(err33.code).toBe("busy_queued");
 		expect(env.daemon.agents.queuedCount).toBe(1);
 
@@ -233,11 +233,11 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 			memoryProvider: () => (lowRam ? { free: 512 * 1024 * 1024, total: 16 * 1024 ** 3 } : { free: 8 * 1024 ** 3, total: 16 * 1024 ** 3 }),
 		});
 		const mc = memEnv.connect("admin");
-		const { agent: idleOld } = await mc.request<{ agent: AgentInfo }>("agent.spawn", { cwd: memEnv.workspace.dir, name: "OldIdle" });
+		const { agent: idleOld } = await mc.request<{ agent: AgentInfo }>("agent.spawn", { profile: { kind: "coding", cwd: memEnv.workspace.dir }, name: "OldIdle" });
 		expect(memEnv.daemon.agents.liveCount).toBe(1);
 		lowRam = true;
 		// Even with lowRam, evicting oldest warm-idle unpinned worker happens before rejecting with busy_queued
-		const memErr = await mc.requestError("agent.spawn", { cwd: memEnv.workspace.dir, name: "NewUnderPressure" });
+		const memErr = await mc.requestError("agent.spawn", { profile: { kind: "coding", cwd: memEnv.workspace.dir }, name: "NewUnderPressure" });
 		expect(memErr.code).toBe("busy_queued");
 		const listed = await mc.request<{ agents: AgentInfo[] }>("agent.list");
 		expect(listed.agents.find((a) => a.agentId === idleOld.agentId)?.runState).toBe("hibernated");
@@ -246,7 +246,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 	it("returns oversized stubs (> 256 KiB) in attach/entries and streams a 2 MiB entry via <= 512 KiB entry_read chunks", async () => {
 		const env = createEnv();
 		const c = env.connect("admin");
-		const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", { cwd: env.workspace.dir, name: "BigEntry" });
+		const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", { profile: { kind: "coding", cwd: env.workspace.dir }, name: "BigEntry" });
 		await c.request("agent.command", { agentId: agent.agentId, command: { type: "prompt", message: "first normal message" } });
 		await c.request("agent.command", { agentId: agent.agentId, command: { type: "prompt", message: "WRITE_OVERSIZED_2MIB" } });
 
@@ -369,7 +369,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		expect(mismatchErr.code).toBe("origin_unavailable");
 
 		// Create root session + linked child session + spool cursor file
-		const { agent: root } = await c.request<{ agent: AgentInfo }>("agent.spawn", { cwd: env.workspace.dir, name: "Root" });
+		const { agent: root } = await c.request<{ agent: AgentInfo }>("agent.spawn", { profile: { kind: "coding", cwd: env.workspace.dir }, name: "Root" });
 		expect(root.sessionFile && existsSync(root.sessionFile)).toBe(true);
 
 		const childId = "sess_child_1";
@@ -409,7 +409,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 	it("cleanly hibernates idle workers without emitting host_exit crash", async () => {
 		const env = createEnv({ idleHibernateMs: 120 });
 		const c = env.connect("admin");
-		const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", { cwd: env.workspace.dir, name: "Sleeper" });
+		const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", { profile: { kind: "coding", cwd: env.workspace.dir }, name: "Sleeper" });
 		await c.request("agent.attach", { agentId: agent.agentId });
 
 		await c.inbox.waitFor(
@@ -428,7 +428,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		expect(saved.agents.some((a) => a.agentId === agent.agentId)).toBe(true);
 	});
 
-	it("extracts contextUsage, reads Symbol.for('pi-extensions.session-modes'), and collects normalized availableCommands", () => {
+	it("extracts contextUsage, tracks host.sessionModes, and collects normalized availableCommands", () => {
 		// 1. extractContextUsage
 		expect(extractContextUsage(undefined)).toBeUndefined();
 		expect(extractContextUsage({ getContextUsage: () => undefined })).toBeUndefined();
@@ -446,14 +446,17 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 			percent: 100,
 		});
 
-		// 2. readSessionModes (registry shape { modes: Map<string, Set<string>>, listeners })
-		const shared: Record<PropertyKey, unknown> = {};
-		const reg = getOrCreateSessionModesRegistry(shared);
-		reg.modes.set("sess-1", new Set(["swarm", "selfdrive", "swarm", "  ", "bad\nmode"]));
-		reg.modes.set("sess-2", new Set(["goal"]));
-		expect(readSessionModes("sess-1", shared)).toEqual(["selfdrive", "swarm"]);
-		expect(readSessionModes("sess-2", shared)).toEqual(["goal"]);
-		expect(readSessionModes("sess-missing", shared)).toEqual([]);
+		// 2. Typed AgentHostContext sessionModes store (zero Symbol.for global slots)
+		const host = createAgentHostContext();
+		host.sessionModes.set("sess-1", "swarm", true);
+		host.sessionModes.set("sess-1", "selfdrive", true);
+		host.sessionModes.set("sess-1", "swarm", true);
+		host.sessionModes.set("sess-1", "  ", true);
+		host.sessionModes.set("sess-1", "bad\nmode", true);
+		host.sessionModes.set("sess-2", "goal", true);
+		expect(host.sessionModes.read("sess-1")).toEqual(["selfdrive", "swarm"]);
+		expect(host.sessionModes.read("sess-2")).toEqual(["goal"]);
+		expect(host.sessionModes.read("sess-missing")).toEqual([]);
 
 		// 3. collectAvailableCommands (strips leading '/', deduplicates, includes builtins, bounds sensibly)
 		const cmds = collectAvailableCommands(
@@ -518,7 +521,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		const c = env.connect("admin");
 
 		const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
-			cwd: env.workspace.dir,
+			profile: { kind: "coding", cwd: env.workspace.dir },
 			name: "Real Headless Harness",
 		});
 		expect(agent.provider).toBe("pika-host-faux");
@@ -685,7 +688,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		const c = env.connect("admin", "live-stream-peer");
 
 		const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
-			cwd: env.workspace.dir,
+			profile: { kind: "coding", cwd: env.workspace.dir },
 			name: "live-stream-test",
 			provider: "pika-host-faux",
 			model: "test",
@@ -812,7 +815,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 
 		// Must NOT deadlock/time out during `agent.spawn` before any client can attach.
 		const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
-			cwd: env.workspace.dir,
+			profile: { kind: "coding", cwd: env.workspace.dir },
 			name: "trust-project-test",
 			provider: "pika-host-faux",
 			model: "test",
@@ -923,7 +926,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 
 		// Spawn an unnamed agent so `session-name` summarizes it after the first completed run.
 		const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
-			cwd: env.workspace.dir,
+			profile: { kind: "coding", cwd: env.workspace.dir },
 			provider: "pika-host-faux",
 			model: "test",
 		});
@@ -1159,7 +1162,8 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		});
 		expect(missingWorkerErr.code).toBe("not_found");
 
-		const { agent: conv } = await c.request<{ agent: AgentInfo }>("conversation.spawn", {
+		const { agent: conv } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "conversation" },
 			name: "No Orchestration Conv",
 		});
 		const convErr = await c.requestError("agent.command", {

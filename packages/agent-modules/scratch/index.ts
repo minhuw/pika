@@ -1,12 +1,11 @@
 import * as fs from "node:fs";
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, ExtensionFactory, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
+	createAgentHostContext,
+	type AgentHostContext,
 	type ChildSessionHook,
-	getOrCreateProcessSingleton,
-	RUNTIME_REGISTRY_KEYS,
-	syncNamedChildSessionHook,
-} from "../runtime-registry.ts";
+} from "../host-context.ts";
 import { type GcResult, releaseAndCollectScratch, runScheduledSweep, runScratchGc, summarizeGc } from "./gc.ts";
 import {
 	allowProjectPath,
@@ -44,8 +43,6 @@ import {
 	validateScratchName,
 } from "./registry.ts";
 
-export const SCRATCH_SHARED_KEY = Symbol.for("pi-extensions.scratch");
-export const CHILD_SESSION_HOOKS = RUNTIME_REGISTRY_KEYS.childSessionHooks;
 export const SESSION_LINK_TYPE = "pi-extensions.session-link";
 export const TELEMETRY_TYPE = "pi-extensions.scratch";
 
@@ -54,34 +51,35 @@ export type { ChildSessionHook };
 export interface ScratchSharedState {
 	activeSessionIds: Set<string>;
 	sessionAllowedPaths: Map<string, Set<string>>;
-	openInstances: Set<object>;
 	sessionByFile: Map<string, string>;
 	sweeps: Map<string, Promise<void>>;
-	hook?: ChildSessionHook;
+	boundApis: WeakSet<ExtensionAPI>;
 }
 
-const boundApis = new WeakSet<ExtensionAPI>();
+const SCRATCH_STATE_KEY = "scratch.state";
 
-function getSharedState(): ScratchSharedState {
-	const state = getOrCreateProcessSingleton<ScratchSharedState>(SCRATCH_SHARED_KEY, () => ({
+function createScratchState(): ScratchSharedState {
+	return {
 		activeSessionIds: new Set<string>(),
 		sessionAllowedPaths: new Map<string, Set<string>>(),
-		openInstances: new Set<object>(),
 		sessionByFile: new Map<string, string>(),
 		sweeps: new Map<string, Promise<void>>(),
-	}));
-	state.sweeps ??= new Map<string, Promise<void>>();
-	return state;
+		boundApis: new WeakSet<ExtensionAPI>(),
+	};
 }
 
-function syncChildSessionHook(): void {
-	const state = getSharedState();
-	state.hook ??= { name: "scratch", extensionFactory: scratchExtension };
-	syncNamedChildSessionHook("scratch", state.hook, state.openInstances.size > 0);
+let defaultHost: AgentHostContext = createAgentHostContext();
+
+export function getScratchState(host: AgentHostContext = defaultHost): ScratchSharedState {
+	return host.getOrCreateState(SCRATCH_STATE_KEY, createScratchState);
 }
 
-export async function settleScratchSweeps(): Promise<void> {
-	await Promise.all([...getSharedState().sweeps.values()]);
+export function resetDefaultScratchHost(): void {
+	defaultHost = createAgentHostContext();
+}
+
+export async function settleScratchSweeps(host?: AgentHostContext): Promise<void> {
+	await Promise.all([...getScratchState(host).sweeps.values()]);
 }
 
 export function isChildSession(ctx: ExtensionContext): boolean {
@@ -90,8 +88,7 @@ export function isChildSession(ctx: ExtensionContext): boolean {
 	return entries.some((entry) => entry.type === "custom" && entry.customType === SESSION_LINK_TYPE);
 }
 
-function resolveParentSessionIds(ctx: ExtensionContext): string[] {
-	const state = getSharedState();
+function resolveParentSessionIds(ctx: ExtensionContext, state: ScratchSharedState): string[] {
 	const parents = new Set<string>();
 	const addMapped = (file: unknown) => {
 		if (typeof file === "string" && file) {
@@ -113,8 +110,7 @@ function resolveParentSessionIds(ctx: ExtensionContext): string[] {
 	return [...parents];
 }
 
-function getEffectiveSessionAllowedPaths(ctx: ExtensionContext): Set<string> {
-	const state = getSharedState();
+function getEffectiveSessionAllowedPaths(ctx: ExtensionContext, state: ScratchSharedState): Set<string> {
 	const allowed = new Set<string>();
 	const visited = new Set<string>();
 	const collect = (id: string) => {
@@ -125,15 +121,14 @@ function getEffectiveSessionAllowedPaths(ctx: ExtensionContext): Set<string> {
 
 	const sessionId = ctx.sessionManager?.getSessionId?.();
 	if (sessionId) collect(sessionId);
-	for (const parentId of resolveParentSessionIds(ctx)) collect(parentId);
+	for (const parentId of resolveParentSessionIds(ctx, state)) collect(parentId);
 	if (isChildSession(ctx)) {
 		for (const activeId of state.activeSessionIds) collect(activeId);
 	}
 	return allowed;
 }
 
-function addSessionAllowedPath(ctx: ExtensionContext, allowedPath: string): void {
-	const state = getSharedState();
+function addSessionAllowedPath(ctx: ExtensionContext, state: ScratchSharedState, allowedPath: string): void {
 	const sessionId = ctx.sessionManager?.getSessionId?.() ?? "__default__";
 	let set = state.sessionAllowedPaths.get(sessionId);
 	if (!set) {
@@ -271,10 +266,9 @@ function extractToolTargets(
 	return {};
 }
 
-async function listScratchReports(cwd: string): Promise<ScratchSafetyReport[]> {
+async function listScratchReports(cwd: string, state: ScratchSharedState): Promise<ScratchSafetyReport[]> {
 	const entries = await syncScratchDirs(cwd);
-	const activeSessionIds = getSharedState().activeSessionIds;
-	return Promise.all(entries.map((entry) => inspectScratchSafety(entry, { activeSessionIds })));
+	return Promise.all(entries.map((entry) => inspectScratchSafety(entry, { activeSessionIds: state.activeSessionIds })));
 }
 
 const textToolResult = (text: string, details: Record<string, unknown>) => ({
@@ -282,131 +276,116 @@ const textToolResult = (text: string, details: Record<string, unknown>) => ({
 	details,
 });
 
-export default function scratchExtension(pi: ExtensionAPI): void {
-	if (boundApis.has(pi)) return;
-	boundApis.add(pi);
+export function createModule(host: AgentHostContext = defaultHost): ExtensionFactory {
+	const state = getScratchState(host);
+	const factory: ExtensionFactory = function scratchExtension(pi: ExtensionAPI): void {
+		if (state.boundApis.has(pi)) return;
+		state.boundApis.add(pi);
 
-	let inLoadPass = true;
-	if (pi.events && typeof pi.events.emit === "function" && typeof pi.events.on === "function") {
-		const probe = { alreadyLoaded: false };
-		pi.events.emit("pi-extensions.scratch.load-probe", probe);
-		if (probe.alreadyLoaded) return;
-		pi.events.on("pi-extensions.scratch.load-probe", (data) => {
-			if (inLoadPass && data && typeof data === "object") (data as { alreadyLoaded: boolean }).alreadyLoaded = true;
-		});
-	}
+		const hook: ChildSessionHook = { name: "scratch", extensionFactory: factory };
+		let bound = false;
 
-	const instanceToken = {};
-	let bound = false;
-
-	const emitTelemetry = (data: ScratchTelemetry) => {
-		if (!bound) return;
-		try {
-			pi.appendEntry(TELEMETRY_TYPE, data);
-		} catch (error) {
-			console.error(`[scratch] telemetry entry "${data.event}" failed:`, error);
-		}
-	};
-
-	const recordTouch = (result: ScratchTouchResult, source: "tool" | "guard") => {
-		if (result.acquired) {
-			emitTelemetry({ event: "create", name: result.entry.name, source, held: result.held.length, projectTotal: result.projectTotal });
-		}
-	};
-
-	const recordQuotaRefusal = (error: ScratchQuotaError) => {
-		emitTelemetry({ event: "quota_refused", name: error.requested[0]!, held: error.held, limit: error.limit });
-	};
-
-	const startSweep = (ctx: ExtensionContext) => {
-		const state = getSharedState();
-		const projectCwd = resolveCanonicalPath(ctx.cwd);
-		if (state.sweeps.has(projectCwd)) return;
-		const sweep = (async () => {
+		const emitTelemetry = (data: ScratchTelemetry) => {
+			if (!bound) return;
 			try {
-				const outcome = await runScheduledSweep({
-					cwd: projectCwd,
-					intervalMs: SCRATCH_LIMITS.sweepIntervalMs,
-					activeSessionIds: state.activeSessionIds,
-				});
-				if (!outcome) return;
-				emitTelemetry(sweepTelemetry("session_start", outcome.result, outcome.durationMs));
-				const { counts, reviewBytes } = summarizeGc(outcome.result);
-				if (counts.REVIEW >= SCRATCH_LIMITS.reviewNoticeThreshold && bound && ctx.hasUI) {
-					ctx.ui.notify(
-						`${counts.REVIEW} scratch directories in ${scratchDir(projectCwd)} need review (${formatBytes(reviewBytes)}); run /scratch gc to review them.`,
-						"info",
-					);
-				}
+				pi.appendEntry(TELEMETRY_TYPE, data);
 			} catch (error) {
-				const message = `Scratch sweep of ${scratchDir(projectCwd)} failed: ${error instanceof Error ? error.message : String(error)}`;
-				if (bound && ctx.hasUI) ctx.ui.notify(message, "error");
-				else console.error(`[scratch] ${message}`);
-			} finally {
-				state.sweeps.delete(projectCwd);
+				console.error(`[scratch] telemetry entry "${data.event}" failed:`, error);
 			}
-		})();
-		state.sweeps.set(projectCwd, sweep);
-	};
+		};
 
-	pi.on("session_start", async (_event, ctx) => {
-		inLoadPass = false;
-		bound = true;
-		const state = getSharedState();
-		state.openInstances.add(instanceToken);
-		const sessionId = ctx.sessionManager?.getSessionId?.();
-		if (sessionId) {
-			state.activeSessionIds.add(sessionId);
-			const sessionFile = ctx.sessionManager?.getSessionFile?.();
-			if (sessionFile) state.sessionByFile.set(sessionFile, sessionId);
-		}
-		syncChildSessionHook();
-		try {
-			if (ctx.cwd && fs.existsSync(ctx.cwd)) await ensureScratchClosure(ctx.cwd);
-		} catch {
-			return;
-		}
-		if (ctx.cwd && fs.existsSync(ctx.cwd) && !isChildSession(ctx)) startSweep(ctx);
-	});
+		const recordTouch = (result: ScratchTouchResult, source: "tool" | "guard") => {
+			if (result.acquired) {
+				emitTelemetry({ event: "create", name: result.entry.name, source, held: result.held.length, projectTotal: result.projectTotal });
+			}
+		};
 
-	pi.on("session_shutdown", async (event, ctx) => {
-		const state = getSharedState();
-		state.openInstances.delete(instanceToken);
-		const sessionId = ctx.sessionManager?.getSessionId?.();
-		if (sessionId && fs.existsSync(registryFilePath(ctx.cwd))) {
-			emitTelemetry({ event: "session_end", reason: event.reason, held: heldScratchNames(await readRegistry(ctx.cwd), sessionId) });
-		}
-		bound = false;
-		if (sessionId && event.reason !== "reload") {
-			state.activeSessionIds.delete(sessionId);
+		const recordQuotaRefusal = (error: ScratchQuotaError) => {
+			emitTelemetry({ event: "quota_refused", name: error.requested[0]!, held: error.held, limit: error.limit });
+		};
+
+		const startSweep = (ctx: ExtensionContext) => {
+			const projectCwd = resolveCanonicalPath(ctx.cwd);
+			if (state.sweeps.has(projectCwd)) return;
+			const sweep = (async () => {
+				try {
+					const outcome = await runScheduledSweep({
+						cwd: projectCwd,
+						intervalMs: SCRATCH_LIMITS.sweepIntervalMs,
+						activeSessionIds: state.activeSessionIds,
+					});
+					if (!outcome) return;
+					emitTelemetry(sweepTelemetry("session_start", outcome.result, outcome.durationMs));
+					const { counts, reviewBytes } = summarizeGc(outcome.result);
+					if (counts.REVIEW >= SCRATCH_LIMITS.reviewNoticeThreshold && bound) {
+						ctx.ui?.notify?.(
+							`${counts.REVIEW} scratch directories in ${scratchDir(projectCwd)} need review (${formatBytes(reviewBytes)}); run /scratch gc to review them.`,
+							"info",
+						);
+					}
+				} catch (error) {
+					const message = `Scratch sweep of ${scratchDir(projectCwd)} failed: ${error instanceof Error ? error.message : String(error)}`;
+					if (bound && ctx.ui?.notify) ctx.ui.notify(message, "error");
+					else console.error(`[scratch] ${message}`);
+				} finally {
+					state.sweeps.delete(projectCwd);
+				}
+			})();
+			state.sweeps.set(projectCwd, sweep);
+		};
+
+		pi.on("session_start", async (_event, ctx) => {
+			bound = true;
+			const sessionId = ctx.sessionManager?.getSessionId?.();
+			if (sessionId) {
+				state.activeSessionIds.add(sessionId);
+				const sessionFile = ctx.sessionManager?.getSessionFile?.();
+				if (sessionFile) state.sessionByFile.set(sessionFile, sessionId);
+			}
+			host.childSessionHooks.sync("scratch", hook, true);
 			try {
-				await markSessionScratchClosed(ctx.cwd, sessionId);
+				if (ctx.cwd && fs.existsSync(ctx.cwd)) await ensureScratchClosure(ctx.cwd);
 			} catch {
-				// Ignore errors during shutdown.
+				return;
 			}
-		}
-		syncChildSessionHook();
-	});
+			if (ctx.cwd && fs.existsSync(ctx.cwd) && !isChildSession(ctx)) startSweep(ctx);
+		});
 
-	pi.on("before_agent_start", async (event, ctx) => {
-		const sessionId = ctx.sessionManager?.getSessionId?.();
-		if (sessionId) getSharedState().activeSessionIds.add(sessionId);
-		try {
-			if (ctx.cwd && fs.existsSync(ctx.cwd)) await ensureScratchClosure(ctx.cwd);
-		} catch {
-			// Ignore closure creation failure on read-only fs.
-		}
-		if (event?.systemPromptOptions) {
-			event.systemPromptOptions.sections ??= {};
-			event.systemPromptOptions.sections.scratch = buildScratchSystemPromptSection(ctx.cwd);
-		}
-		return undefined;
-	});
+		pi.on("session_shutdown", async (event, ctx) => {
+			const sessionId = ctx.sessionManager?.getSessionId?.();
+			if (sessionId && fs.existsSync(registryFilePath(ctx.cwd))) {
+				emitTelemetry({ event: "session_end", reason: event.reason, held: heldScratchNames(await readRegistry(ctx.cwd), sessionId) });
+			}
+			bound = false;
+			if (sessionId && event.reason !== "reload") {
+				state.activeSessionIds.delete(sessionId);
+				try {
+					await markSessionScratchClosed(ctx.cwd, sessionId);
+				} catch {
+					// Ignore errors during shutdown.
+				}
+			}
+			host.childSessionHooks.sync("scratch", hook, state.activeSessionIds.size > 0);
+		});
 
-	pi.on("tool_call", async (event, ctx) => {
-		const state = getSharedState();
-		const sessionId = ctx.sessionManager?.getSessionId?.();
-		if (sessionId && state.openInstances.has(instanceToken)) state.activeSessionIds.add(sessionId);
+		pi.on("before_agent_start", async (event, ctx) => {
+			const sessionId = ctx.sessionManager?.getSessionId?.();
+			if (sessionId) state.activeSessionIds.add(sessionId);
+			try {
+				if (ctx.cwd && fs.existsSync(ctx.cwd)) await ensureScratchClosure(ctx.cwd);
+			} catch {
+				// Ignore closure creation failure on read-only fs.
+			}
+			if (event?.systemPromptOptions) {
+				event.systemPromptOptions.sections ??= {};
+				event.systemPromptOptions.sections.scratch = buildScratchSystemPromptSection(ctx.cwd);
+			}
+			return undefined;
+		});
+
+		pi.on("tool_call", async (event, ctx) => {
+			const sessionId = ctx.sessionManager?.getSessionId?.();
+			if (sessionId && bound) state.activeSessionIds.add(sessionId);
 
 		const extracted = extractToolTargets(event.toolName, event.input, ctx.cwd);
 		if (extracted.block) return extracted.block;
@@ -450,7 +429,7 @@ export default function scratchExtension(pi: ExtensionAPI): void {
 		}
 
 		const policy = await readProjectPolicy(ctx.cwd);
-		const sessionAllowed = getEffectiveSessionAllowedPaths(ctx);
+		const sessionAllowed = getEffectiveSessionAllowedPaths(ctx, state);
 		const seenResolved = new Set<string>();
 
 		for (const rawTarget of targetPaths) {
@@ -478,14 +457,14 @@ export default function scratchExtension(pi: ExtensionAPI): void {
 			]);
 			if (choice === "Allow once") continue;
 			if (choice === "Allow for this session") {
-				addSessionAllowedPath(ctx, resolvedPath);
+				addSessionAllowedPath(ctx, state, resolvedPath);
 				sessionAllowed.add(resolvedPath);
 				continue;
 			}
 			if (choice === "Allow for this project") {
 				const saved = await allowProjectPath(ctx.cwd, resolvedPath, true);
 				policy.allowedPaths.push(saved);
-				addSessionAllowedPath(ctx, saved);
+				addSessionAllowedPath(ctx, state, saved);
 				sessionAllowed.add(saved);
 				continue;
 			}
@@ -530,7 +509,7 @@ export default function scratchExtension(pi: ExtensionAPI): void {
 						pid: process.pid,
 						ttlMs,
 						maxHeld: SCRATCH_LIMITS.maxHeldPerSession,
-						activeSessionIds: getSharedState().activeSessionIds,
+						activeSessionIds: state.activeSessionIds,
 					});
 				} catch (error) {
 					if (error instanceof ScratchQuotaError) recordQuotaRefusal(error);
@@ -550,7 +529,7 @@ export default function scratchExtension(pi: ExtensionAPI): void {
 					cwd: ctx.cwd,
 					name,
 					sessionId,
-					activeSessionIds: getSharedState().activeSessionIds,
+					activeSessionIds: state.activeSessionIds,
 				});
 				if (!outcome) throw new Error(`Scratch "${name}" does not exist.`);
 				const { entry, report, removed } = outcome;
@@ -581,7 +560,7 @@ export default function scratchExtension(pi: ExtensionAPI): void {
 				});
 			}
 
-			const reports = await listScratchReports(ctx.cwd);
+			const reports = await listScratchReports(ctx.cwd, state);
 			if (reports.length === 0) {
 				return textToolResult(`No scratch directories in ${scratchDir(ctx.cwd)}.`, { action: "list", scratchDirs: [] });
 			}
@@ -604,7 +583,7 @@ export default function scratchExtension(pi: ExtensionAPI): void {
 		const rest = tokens.slice(1);
 
 		if (!trimmed || subcommand === "list") {
-			const reports = await listScratchReports(ctx.cwd);
+			const reports = await listScratchReports(ctx.cwd, state);
 			const policy = await readProjectPolicy(ctx.cwd);
 			const lines =
 				reports.length === 0
@@ -616,7 +595,7 @@ export default function scratchExtension(pi: ExtensionAPI): void {
 									`  ${r.entry.name}: ${r.status} (${r.reasons.join(", ")}, ${formatBytes(r.sizeBytes)})${r.entry.purpose ? ` — ${r.entry.purpose}` : ""} [${r.entry.path}]`,
 							),
 						];
-			const allowedCombined = [...new Set([...policy.allowedPaths, ...getEffectiveSessionAllowedPaths(ctx)])];
+			const allowedCombined = [...new Set([...policy.allowedPaths, ...getEffectiveSessionAllowedPaths(ctx, state)])];
 			if (allowedCombined.length > 0) lines.push(`Allowed external paths: ${allowedCombined.join(", ")}`);
 			ctx.ui.notify(lines.join("\n"), "info");
 			return;
@@ -630,11 +609,11 @@ export default function scratchExtension(pi: ExtensionAPI): void {
 			}
 			if (subcommand === "allow") {
 				const canonical = await allowProjectPath(ctx.cwd, rawPath);
-				addSessionAllowedPath(ctx, canonical);
+				addSessionAllowedPath(ctx, state, canonical);
 				ctx.ui.notify(`Allowed external path: ${canonical}`, "info");
 			} else {
 				const canonical = await denyProjectPath(ctx.cwd, rawPath);
-				for (const set of getSharedState().sessionAllowedPaths.values()) {
+				for (const set of state.sessionAllowedPaths.values()) {
 					for (const entry of [...set]) {
 						if (containsPath(canonical, resolveLiteralPath(entry, ctx.cwd))) set.delete(entry);
 					}
@@ -667,7 +646,7 @@ export default function scratchExtension(pi: ExtensionAPI): void {
 				cwd: ctx.cwd,
 				allProjects: rest.includes("--all"),
 				dryRun,
-				activeSessionIds: getSharedState().activeSessionIds,
+				activeSessionIds: state.activeSessionIds,
 				confirmReview:
 					ctx.hasUI && !yes && !dryRun && typeof ctx.ui?.select === "function"
 						? async (report) => {
@@ -707,4 +686,10 @@ export default function scratchExtension(pi: ExtensionAPI): void {
 			"Manage project scratch directories and external path permissions: /scratch [list | gc [--dry-run] [--yes] [--all] | allow <path> | deny <path> | pin <name> | unpin <name>]",
 		handler: (args, ctx) => handleScratchCommand(args, ctx),
 	});
+	};
+	return factory;
+}
+
+export default function scratchExtension(pi: ExtensionAPI): void {
+	createModule()(pi);
 }

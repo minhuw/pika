@@ -1,12 +1,35 @@
-import { RELAY_IPC_KEY, type RelayHttpFetchOptions, type RelayIpcBridge, type RelayIpcConnectOptions, type RelayIpcHandle } from "../../../relay/connection.ts";
-import { BASE_REJECTIONS, type HelloSession, type OnlineSession, type RelayRoom, type RoomMember, type RoomMessage, type Target } from "../../../relay/protocol.ts";
+import type {
+	DaemonAgentHttpResponse,
+	DaemonRelayConnectOptions,
+	DaemonRelayHandle,
+	DaemonRelayIpcBridge,
+} from "../../../../host-context.ts";
+import { type HelloSession, type OnlineSession, type RelayRoom, type RoomMember, type RoomMessage, type Target } from "../../../relay/protocol.ts";
 import { waitFor } from "../../support/runtime.ts";
 
 export const TOKEN = "relay-test-token";
 type Frame = { type: string; [key: string]: unknown };
-export type SentAnswer = { status: "delivered" | "queued"; id: string; to: Target; room?: string; notified?: Target[]; unmatched?: string[] } | { status: "rejected"; reason: string };
-export interface VirtualSocket { readyState: number; _socket: { pause(): void; resume(): void }; send(text: string): void; close(code?: number, reason?: string): void; terminate(): void }
-export interface Connection { ws: VirtualSocket; device: string; deviceName?: string; openedAt: number; session?: HelloSession; hello?: HelloSession; frames: Frame[]; closed?: { code: number; reason: string }; welcomed: boolean }
+export type SentAnswer =
+	| { status: "delivered" | "queued"; id: string; to: Target; room?: string; notified?: Target[]; unmatched?: string[] }
+	| { status: "rejected"; reason: string };
+export interface VirtualSocket {
+	readyState: number;
+	_socket: { pause(): void; resume(): void };
+	send(text: string): void;
+	close(code?: number, reason?: string): void;
+	terminate(): void;
+}
+export interface Connection {
+	ws: VirtualSocket;
+	device: string;
+	deviceName?: string;
+	openedAt: number;
+	session?: HelloSession;
+	hello?: HelloSession;
+	frames: Frame[];
+	closed?: { code: number; reason: string };
+	welcomed: boolean;
+}
 export type PushedMessage = Partial<{ id: string; room: string; from: unknown; text: string; urgent: boolean; replyTo: string; hops: number; sentAt: string }>;
 export interface Routed { id: string; from: string; to: string; text: string; hops: number; urgent: boolean; replyTo?: string }
 interface RoomState { name: string; topic?: string; createdAt: string; updatedAt: string; members: Set<string>; messages: RoomMessage[]; representative?: string }
@@ -15,24 +38,26 @@ const iso = (ms = Date.now()) => new Date(ms).toISOString();
 const named = (c: Connection) => ({ device: c.device, ...(c.deviceName !== undefined ? { deviceName: c.deviceName } : {}) });
 const truthy = <T extends Record<string, unknown>>(o: T) => Object.fromEntries(Object.entries(o).filter(([, v]) => Boolean(v))) as Partial<T>;
 const reject = (reason: string): SentAnswer => ({ status: "rejected", reason });
-const NOOP_HANDLE: RelayIpcHandle = { send: () => false, close: () => {} };
-const ACTIVE = new Map<string, FakeRelay>();
+const NOOP_HANDLE: DaemonRelayHandle = { send: () => false, close: () => {} };
 let nextPort = 41_000;
-const IPC_BRIDGE: RelayIpcBridge = {
-	connect: (o) => { const t = ACTIVE.get(o.credentials.url); if (!t) throw new Error(`could not connect to ${o.credentials.url}`); return t.acceptIpc(o); },
-	fetch: async (o) => { const t = ACTIVE.get(o.url); if (!t) throw new Error(`could not reach ${o.url}: server stopped`); return t.handleHttpFetch(o); },
-};
 
-/** In-memory relay server delivered through `Symbol.for("pi-pika.relay-ipc")` (zero real sockets). */
+/** In-memory relay server delivered through `AgentHostContext.daemon.relay` (zero real sockets). */
 export class FakeRelay {
 	private ids = 0;
-	base = ""; url = ""; device = "laptop"; deviceName: string | undefined;
-	features: string[] | undefined = ["relay"]; ackWaitMs = 2_000; includeMemberCwd = false;
+	base = "";
+	url = "";
+	device = "laptop";
+	deviceName: string | undefined;
+	features: string[] | undefined = ["relay"];
+	authorized = true;
+	ackWaitMs = 2_000;
+	includeMemberCwd = false;
 	limits = { ttlSeconds: 300, heartbeatSeconds: 20, maxTextBytes: 32 * 1024 };
-	readonly tokens = new Set([TOKEN]); readonly recorded = new Set<string>();
-	readonly upgrades: { at: number; authorization?: string; path: string }[] = [];
-	readonly connections: Connection[] = []; readonly routed: Routed[] = [];
-	readonly sessionRequests: { authorization?: string }[] = [];
+	readonly recorded = new Set<string>();
+	readonly upgrades: { at: number; path: string }[] = [];
+	readonly connections: Connection[] = [];
+	readonly routed: Routed[] = [];
+	readonly sessionRequests: { path: string }[] = [];
 	readonly mailbox = new Map<string, { sessionId: string; frame: Frame }>();
 	readonly rooms = new Map<string, RoomState>();
 	readonly roomFrames: { sessionId: string; frame: Frame }[] = [];
@@ -42,91 +67,129 @@ export class FakeRelay {
 	async start(base = ""): Promise<this> {
 		this.base = base;
 		this.url = `http://127.0.0.1:${nextPort++}${base}`;
-		ACTIVE.set(this.url, this);
-		(globalThis as Record<PropertyKey, unknown>)[RELAY_IPC_KEY] ??= IPC_BRIDGE;
 		return this;
 	}
 	async stop(): Promise<void> {
 		this.terminateAll();
-		ACTIVE.delete(this.url);
-		const g = globalThis as Record<PropertyKey, unknown>;
-		if (ACTIVE.size === 0 && g[RELAY_IPC_KEY] === IPC_BRIDGE) delete g[RELAY_IPC_KEY];
 	}
 
-	handleHttpFetch(options: RelayHttpFetchOptions): unknown {
-		const { url, token, path, init, rejections = BASE_REJECTIONS, notFoundMessage = "no such chatroom exists yet" } = options;
-		const [pathname, search = ""] = path.split("?");
-		const [sub, method] = [pathname?.startsWith("/api/relay/v1/") ? pathname.slice(14) : "", (init?.method ?? "GET").toUpperCase()];
-		const fail = (status: number, error?: string): never => {
-			if (status === 401) throw new Error("the server rejected this device's token (HTTP 401)");
-			if (status === 404) throw new Error(error === "not_found" ? notFoundMessage : `the pika server at ${url} has no relay (HTTP 404)`);
-			throw new Error(error ? `relay error (${error}): ${rejections[error] ?? error}` : `unexpected HTTP ${status} from ${url}`);
+	createBridge(): DaemonRelayIpcBridge {
+		return {
+			connect: (options) => this.acceptIpc(options),
+			http: (options) => Promise.resolve(this.handleHttp(options)),
 		};
-		if (sub === "sessions") this.sessionRequests.push({ authorization: `Bearer ${token}` });
-		if (!this.features?.includes("relay")) fail(404, "relay_disabled");
-		if (!this.tokens.has(token)) fail(401, "unauthorized");
-		if (sub === "sessions") return { items: this.onlineSessions() };
-		if (sub === "rooms" && method === "GET") return { items: [...this.rooms.keys()].map((n) => this.roomSummary(n)) };
-		if (sub === "rooms" && method === "POST") {
-			const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as { room?: string; sessionId?: string; action?: string; topic?: string };
-			const [name, sid, now] = [(body.room ?? "").trim().replace(/^#/, ""), body.sessionId ?? "", iso()];
-			if (!name || !sid) fail(400, "invalid");
-			let room = this.rooms.get(name);
-			if (body.action === "leave" || body.action === "unrepresent") {
-				if (!room) fail(body.action === "leave" ? 400 : 404, body.action === "leave" ? "invalid" : "not_found");
-				if (body.action === "leave") { room!.members.delete(sid); room!.updatedAt = now; }
-				if (room!.representative === sid) this.setRepresentative(name, undefined);
-			} else {
-				if (!room) this.rooms.set(name, room = { name, ...truthy({ topic: body.topic }), createdAt: now, updatedAt: now, members: new Set(), messages: [] });
-				else if (body.topic) { room.topic = body.topic; room.updatedAt = now; }
-				room.members.add(sid);
-				if (body.action === "represent") this.setRepresentative(name, sid);
-			}
-			return { room: this.roomSummary(name), messages: room!.messages };
+	}
+
+	handleHttp<T = unknown>(options: Parameters<DaemonRelayIpcBridge["http"]>[0]): DaemonAgentHttpResponse<T> {
+		const { path, method = "GET", body } = options;
+		const [pathname, search = ""] = path.split("?");
+		const sub = pathname?.startsWith("/api/relay/v1/")
+			? pathname.slice(14)
+			: pathname?.startsWith("/api/node/relay/")
+				? pathname.slice(16)
+				: (pathname ?? "").replace(/^\/+/, "");
+		const verb = method.toUpperCase();
+		const err = (status: number, code?: string): DaemonAgentHttpResponse<T> => ({
+			ok: false,
+			status,
+			...(code ? { code, body: { error: code } } : {}),
+		});
+		if (sub === "sessions") this.sessionRequests.push({ path });
+		if (!this.features?.includes("relay")) return err(404, "relay_disabled");
+		if (!this.authorized) return err(401, "unauthorized");
+		if (sub === "sessions") return { ok: true, status: 200, data: { items: this.onlineSessions() } as T };
+		if (sub === "rooms" && verb === "GET") {
+			return { ok: true, status: 200, data: { items: [...this.rooms.keys()].map((n) => this.roomSummary(n)) } as T };
 		}
-		if (sub.startsWith("rooms/") && method === "GET") {
+		if (sub === "rooms" && verb === "POST") {
+			const b = (typeof body === "string" ? JSON.parse(body) : body ?? {}) as { room?: string; sessionId?: string; action?: string; topic?: string };
+			const [name, sid, now] = [(b.room ?? "").trim().replace(/^#/, ""), b.sessionId ?? "", iso()];
+			if (!name || !sid) return err(400, "invalid");
+			let room = this.rooms.get(name);
+			if (b.action === "leave" || b.action === "unrepresent") {
+				if (!room) return err(b.action === "leave" ? 400 : 404, b.action === "leave" ? "invalid" : "not_found");
+				if (b.action === "leave") { room.members.delete(sid); room.updatedAt = now; }
+				if (room.representative === sid) this.setRepresentative(name, undefined);
+			} else {
+				if (!room) this.rooms.set(name, room = { name, ...truthy({ topic: b.topic }), createdAt: now, updatedAt: now, members: new Set(), messages: [] });
+				else if (b.topic) { room.topic = b.topic; room.updatedAt = now; }
+				room.members.add(sid);
+				if (b.action === "represent") this.setRepresentative(name, sid);
+			}
+			return { ok: true, status: 200, data: { room: this.roomSummary(name), messages: room!.messages } as T };
+		}
+		if (sub.startsWith("rooms/") && verb === "GET") {
 			const name = decodeURIComponent(sub.slice(6)).replace(/^#/, "");
 			const room = this.rooms.get(name);
-			if (!room) fail(404, "not_found");
+			if (!room) return err(404, "not_found");
 			const q = new URLSearchParams(search);
 			const [after, limit] = [Number(q.get("after") ?? 0), Number(q.get("limit") ?? 50)];
-			if (!Number.isInteger(limit) || limit < 1 || !Number.isInteger(after) || after < 0) fail(400, "invalid");
-			return { room: this.roomSummary(name), messages: room!.messages.filter((m) => m.seq > after).slice(-limit) };
+			if (!Number.isInteger(limit) || limit < 1 || !Number.isInteger(after) || after < 0) return err(400, "invalid");
+			return { ok: true, status: 200, data: { room: this.roomSummary(name), messages: room.messages.filter((m) => m.seq > after).slice(-limit) } as T };
 		}
-		fail(404, "not_found");
+		return err(404, "not_found");
 	}
 
-	acceptIpc(options: RelayIpcConnectOptions): RelayIpcHandle {
+	acceptIpc(options: DaemonRelayConnectOptions): DaemonRelayHandle {
 		if (!Array.isArray(this.features) || !this.features.includes("relay")) {
-			queueMicrotask(() => options.onUnsupported?.(!Array.isArray(this.features) ? `the pika server at ${options.credentials.url} has no relay; relay needs pika 0.3.0 or newer` : `relay is turned off on the pika server at ${options.credentials.url} (PIKA_RELAY=off)`));
+			queueMicrotask(() => options.onUnsupported?.(
+				!Array.isArray(this.features)
+					? `the pika server at ${this.url} has no relay; relay needs pika 0.3.0 or newer`
+					: `relay is turned off on the pika server at ${this.url} (PIKA_RELAY=off)`,
+			));
 			return NOOP_HANDLE;
 		}
-		const authorization = `Bearer ${options.credentials.token}`;
-		this.upgrades.push({ at: Date.now(), authorization, path: `${this.base}/api/relay/v1/connect` });
-		if (!this.tokens.has(options.credentials.token)) {
-			this.sessionRequests.push({ authorization });
-			queueMicrotask(() => options.onState?.({ kind: "stopped", reason: "the server rejected this device's token (HTTP 401)" }));
+		this.upgrades.push({ at: Date.now(), path: `${this.base}/api/node/ws` });
+		if (!this.authorized) {
+			this.sessionRequests.push({ path: "/api/node/ws" });
+			queueMicrotask(() => options.onClose?.(4401, "unauthorized"));
 			return NOOP_HANDLE;
 		}
-		let closed = false; let paused = false; let deferred: { code: number; reason: string; notify: boolean } | undefined;
-		const finish = (code: number, reason: string, notify: boolean) => { if (!closed) { closed = true; ws.readyState = 3; c.closed = { code, reason }; if (notify) options.onClose?.(code, reason); } };
-		const closeWith = (code: number, reason: string, notify: boolean) => paused ? (deferred = notify ? { code, reason, notify } : (deferred ?? { code, reason, notify })) : finish(code, reason, notify);
+		let closed = false;
+		let paused = false;
+		let deferred: { code: number; reason: string; notify: boolean } | undefined;
+		const finish = (code: number, reason: string, notify: boolean) => {
+			if (!closed) {
+				closed = true;
+				ws.readyState = 3;
+				c.closed = { code, reason };
+				if (notify) options.onClose?.(code, reason);
+			}
+		};
+		const closeWith = (code: number, reason: string, notify: boolean) =>
+			paused ? (deferred = notify ? { code, reason, notify } : (deferred ?? { code, reason, notify })) : finish(code, reason, notify);
 		const ws: VirtualSocket = {
 			readyState: 1,
-			_socket: { pause: () => { paused = true; }, resume: () => { paused = false; if (deferred) { const d = deferred; deferred = undefined; finish(d.code, d.reason, d.notify); } } },
-			send: (text) => { if (!closed) options.onFrame(text); }, close: (code = 1000, reason = "") => closeWith(code, reason, true), terminate: () => finish(1006, "", true),
+			_socket: {
+				pause: () => { paused = true; },
+				resume: () => { paused = false; if (deferred) { const d = deferred; deferred = undefined; finish(d.code, d.reason, d.notify); } },
+			},
+			send: (text) => { if (!closed) options.onFrame(JSON.parse(text) as Record<string, unknown>); },
+			close: (code = 1000, reason = "") => closeWith(code, reason, true),
+			terminate: () => finish(1006, "", true),
 		};
-		const c: Connection = { ws, device: this.device, ...(this.deviceName !== undefined ? { deviceName: this.deviceName } : {}), openedAt: Date.now(), frames: [], welcomed: false };
+		const c: Connection = {
+			ws,
+			device: this.device,
+			...(this.deviceName !== undefined ? { deviceName: this.deviceName } : {}),
+			openedAt: Date.now(),
+			frames: [],
+			welcomed: false,
+		};
 		const dispatch = (f: Frame) => { c.frames.push(f); void this.receive(c, f); };
 		this.connections.push(c);
 		setTimeout(() => { if (!closed) dispatch({ type: "hello", session: options.hello }); }, 0).unref?.();
-		return { send: (frame) => closed || ws.readyState !== 1 ? false : (dispatch(structuredClone(frame) as Frame), true), close: () => closeWith(1000, "", false) };
+		return {
+			send: (frame) => closed || ws.readyState !== 1 ? false : (dispatch(structuredClone(frame) as Frame), true),
+			close: () => closeWith(1000, "", false),
+		};
 	}
 
 	private async receive(c: Connection, frame: Frame): Promise<void> {
 		if (frame.type === "hello") {
 			const hello = frame.session as HelloSession;
-			c.hello = structuredClone(hello); c.session = structuredClone(hello);
+			c.hello = structuredClone(hello);
+			c.session = structuredClone(hello);
 			const code = this.onHello?.(hello, c);
 			if (code) { c.ws.close(code); return; }
 			for (const other of this.connections) if (other !== c && !other.closed && other.session?.id === hello.id) other.ws.close(4410);
@@ -135,7 +198,10 @@ export class FakeRelay {
 			for (const q of this.mailbox.values()) if (q.sessionId === hello.id) this.sendTo(c, q.frame);
 		} else if (frame.type === "ack") this.mailbox.delete(String(frame.id));
 		else if (frame.type === "state") { const { type: _type, ...changes } = frame; if (c.session) Object.assign(c.session, changes); }
-		else if (frame.type === "send") { const answer = this.onSend?.(frame, c) ?? await this.route(c, frame); if (answer !== "none") this.sendTo(c, { type: "sent", clientId: frame.clientId, ...answer }); }
+		else if (frame.type === "send") {
+			const answer = this.onSend?.(frame, c) ?? await this.route(c, frame);
+			if (answer !== "none") this.sendTo(c, { type: "sent", clientId: frame.clientId, ...answer });
+		}
 	}
 
 	private targetOf(c: Connection) { const s = c.session!; return { sessionId: s.id, ...named(c), ...truthy({ name: s.name, title: s.title }), project: s.project }; }
@@ -143,7 +209,8 @@ export class FakeRelay {
 	private roomSummary(name: string): RelayRoom {
 		const room = this.rooms.get(name)!;
 		const members: RoomMember[] = [...room.members].map((sid) => {
-			const c = this.online(sid); const s = c?.session;
+			const c = this.online(sid);
+			const s = c?.session;
 			return { sessionId: sid, ...(c ? named(c) : {}), ...truthy({ name: s?.name, title: s?.title, project: s?.project, cwd: this.includeMemberCwd ? s?.cwd : undefined, model: s?.model }), state: s ? s.state : "offline", online: Boolean(c), joinedAt: room.createdAt };
 		});
 		return { name: room.name, createdAt: room.createdAt, updatedAt: room.updatedAt, messageCount: room.messages.length, members, ...truthy({ topic: room.topic, lastMessage: room.messages.at(-1), representative: room.representative }) };

@@ -1,6 +1,5 @@
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
 import { expect, it } from "vitest";
+import type { DaemonAgentHttpResponse, DaemonRelayIpcBridge } from "../../../host-context.ts";
 import { relayHttpFetch } from "../../relay/connection.ts";
 import {
 	BASE_REJECTIONS, expiredContent, headerField, memberLabel, messageContent, preview, roomLine, roomMessageLine, sanitize, sendResult, sessionLine, targetLabel, unmatchedOf,
@@ -77,27 +76,25 @@ it("formats previews, sessions, rooms, room messages, and send results with sani
 	]);
 });
 
-it("maps /api/relay/v1/* HTTP responses and errors in relayHttpFetch with optional overrides", async () => {
-	let seenAuth = "";
-	let next = { status: 200, type: "application/json", body: JSON.stringify({ items: [1, 2] }) };
-	const server = createServer((req, res) => { seenAuth = req.headers.authorization ?? ""; res.writeHead(next.status, { "Content-Type": next.type }); res.end(next.body); });
-	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-	const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-	try {
-		expect([await relayHttpFetch<{ items: number[] }>({ url, token: "tok-1", path: "/api/relay/v1/sessions" }), seenAuth]).toEqual([{ items: [1, 2] }, "Bearer tok-1"]);
-		const cases: [number, string | Record<string, string>, string, Record<string, unknown>, string][] = [
-			[401, { error: "unauthorized" }, "/api/relay/v1/sessions", {}, "the server rejected this device's token (HTTP 401)"],
-			[404, { error: "not_found" }, "/api/relay/v1/rooms/missing", {}, "no such chatroom exists yet"],
-			[404, { error: "not_found" }, "/api/relay/v1/rooms/missing", { notFoundMessage: "custom missing room" }, "custom missing room"],
-			[404, "Not Found", "/api/relay/v1/rooms", {}, `the pika server at ${url} has no relay (HTTP 404)`],
-			[403, { error: "not_owner" }, "/api/relay/v1/rooms", {}, `relay error (not_owner): ${BASE_REJECTIONS.not_owner}`],
-			[403, { error: "not_member" }, "/api/relay/v1/rooms", { rejections: { not_member: "codex custom not_member" } }, "relay error (not_member): codex custom not_member"],
-			[400, { error: "mystery_code" }, "/api/relay/v1/rooms", {}, "relay error (mystery_code): mystery_code"],
-			[502, "Bad Gateway", "/api/relay/v1/rooms", {}, `unexpected HTTP 502 from ${url}`],
-		];
-		for (const [status, body, path, extra, expected] of cases) {
-			next = { status, type: typeof body === "string" ? "text/plain" : "application/json", body: typeof body === "string" ? body : JSON.stringify(body) };
-			await expect(relayHttpFetch({ url, token: "tok-1", path, ...extra })).rejects.toThrow(expected);
-		}
-	} finally { await new Promise<void>((r) => server.close(() => r())); }
+it("maps daemon relay HTTP responses and errors in relayHttpFetch with optional overrides", async () => {
+	let next: DaemonAgentHttpResponse<unknown> = { ok: true, status: 200, data: { items: [1, 2] } };
+	const bridge: DaemonRelayIpcBridge = {
+		connect: () => ({ send: () => false, close: () => {} }),
+		http: async <T = unknown>() => next as DaemonAgentHttpResponse<T>,
+	};
+	expect(await relayHttpFetch<{ items: number[] }>(bridge, { path: "/api/node/relay/sessions" })).toEqual({ items: [1, 2] });
+	const cases: [DaemonAgentHttpResponse<unknown>, string, Record<string, unknown>, string][] = [
+		[{ ok: false, status: 401, code: "unauthorized", body: { error: "unauthorized" } }, "/api/node/relay/sessions", {}, "the server rejected this device's token (HTTP 401)"],
+		[{ ok: false, status: 404, code: "not_found", body: { error: "not_found" } }, "/api/node/relay/rooms/missing", {}, "no such chatroom exists yet"],
+		[{ ok: false, status: 404, code: "not_found", body: { error: "not_found" } }, "/api/node/relay/rooms/missing", { notFoundMessage: "custom missing room" }, "custom missing room"],
+		[{ ok: false, status: 404 }, "/api/node/relay/rooms", {}, "the pika server has no relay HTTP route (HTTP 404)"],
+		[{ ok: false, status: 403, code: "not_owner", body: { error: "not_owner" } }, "/api/node/relay/rooms", {}, `relay error (not_owner): ${BASE_REJECTIONS.not_owner}`],
+		[{ ok: false, status: 403, code: "not_member", body: { error: "not_member" } }, "/api/node/relay/rooms", { rejections: { not_member: "codex custom not_member" } }, "relay error (not_member): codex custom not_member"],
+		[{ ok: false, status: 400, code: "mystery_code", body: { error: "mystery_code" } }, "/api/node/relay/rooms", {}, "relay error (mystery_code): mystery_code"],
+		[{ ok: false, status: 502 }, "/api/node/relay/rooms", {}, "unexpected HTTP 502 from relay"],
+	];
+	for (const [resp, path, extra, expected] of cases) {
+		next = resp;
+		await expect(relayHttpFetch(bridge, { path, ...extra })).rejects.toThrow(expected);
+	}
 });

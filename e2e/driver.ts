@@ -4,7 +4,7 @@
 import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
-import { setHostConfig } from "@pika/agent-modules/runtime-registry";
+import { IngestService } from "../packages/pika-node/src/ingest.ts";
 import { allEntries, ReadApi, type Entry, type RunDetail, type SessionDetail, type Turn } from "./api.ts";
 import { checkBrowserSessions, checkLoginRateLimit, checkNodeJoinFlow, checkNodes, checkRename, type NewMachine } from "./auth.ts";
 import { checkViewer, openBrowser, type Ui } from "./browser.ts";
@@ -84,7 +84,11 @@ async function main(): Promise<void> {
 	const restoreEnv = saveEnv(["PI_CODING_AGENT_DIR", "HOME", "PIKA_DISABLED"]);
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	delete process.env.PIKA_DISABLED;
-	setHostConfig({ url: server.url, token: env("PIKA_E2E_TOKEN_LAPTOP") });
+	const laptopToken = env("PIKA_E2E_TOKEN_LAPTOP");
+	const ingest = new IngestService({
+		dir: join(agentDir, "pika"),
+		getServer: () => ({ url: server.url, credential: laptopToken }),
+	});
 
 	createProject(cwd);
 	const provider = await new MockProvider().start();
@@ -102,7 +106,7 @@ async function main(): Promise<void> {
 	watcher.start();
 	let pi: Pi | undefined;
 	try {
-		pi = await startPi({ cwd, agentDir, sessionDir, provider, local });
+		pi = await startPi({ cwd, agentDir, sessionDir, provider, local, ingest, serverUrl: server.url });
 		const mainId = pi.session.sessionId;
 		log(`main session ${mainId} (inline_timing_v1=true)`);
 		for (const prompt of [PROMPTS.inspect, PROMPTS.delegate, PROMPTS.herder]) {
@@ -128,7 +132,7 @@ async function main(): Promise<void> {
 		await pi.prompt(PROMPTS.offline);
 		checkEqual(spooledRequestFiles(agentDir), [], "inline_timing_v1 writes zero .prq/.json request files during outage");
 		await pi.shutdown();
-		pi = await startPi({ cwd, agentDir, sessionDir, provider, local, sessionFile: mainFile });
+		pi = await startPi({ cwd, agentDir, sessionDir, provider, local, ingest, serverUrl: server.url, sessionFile: mainFile });
 		checkEqual(pi.session.sessionId, mainId, "the restarted pi resumes the main session");
 		await pi.prompt(PROMPTS.resumed);
 		log("pi restarted and prompted while the server is down");
@@ -231,7 +235,8 @@ async function main(): Promise<void> {
 	} finally {
 		watcher.stop();
 		await pi?.shutdown();
-		setHostConfig(undefined);
+		await ingest.drain(5_000).catch(() => {});
+		await ingest.stop().catch(() => {});
 		await provider.stop();
 		restoreEnv();
 	}
@@ -259,15 +264,33 @@ async function checkAuth(
 	const sessions = join(options.machineRoot, "sessions");
 	for (const dir of [agent, sessions]) mkdirSync(dir, { recursive: true });
 	process.env.PI_CODING_AGENT_DIR = agent;
-	setHostConfig(undefined);
+	let machineServer: { url: string; credential: string } | undefined;
+	const machineIngest = new IngestService({
+		dir: join(agent, "pika"),
+		getServer: () => machineServer,
+	});
 	const ui = new ScriptedUI();
 	const { notify, input, select } = ui.context();
-	const openPi = () => startPi({ cwd: options.cwd, agentDir: agent, sessionDir: sessions, provider: options.provider, local: options.local, dialogs: { notify, input, select } });
+	const openPi = () =>
+		startPi({
+			cwd: options.cwd,
+			agentDir: agent,
+			sessionDir: sessions,
+			provider: options.provider,
+			local: options.local,
+			ingest: machineIngest,
+			...(machineServer ? { serverUrl: machineServer.url } : {}),
+			dialogs: { notify, input, select },
+		});
 	const machine: NewMachine = {
 		agentDir: agent,
 		ui,
 		secrets: [env("PIKA_E2E_TOKEN_LAPTOP"), env("PIKA_E2E_TOKEN_DESKTOP")],
 		pi: await openPi(),
+		setServer(serverCfg) {
+			machineServer = serverCfg;
+			machineIngest.poke(0);
+		},
 		async restart() {
 			await machine.pi.shutdown();
 			machine.pi = await openPi();
@@ -282,7 +305,7 @@ async function checkAuth(
 		checkEqual(machine.pi.errors, [], "extension errors on the joined machine");
 	} finally {
 		await machine.pi.shutdown();
-		setHostConfig(undefined);
+		await machineIngest.stop().catch(() => {});
 		process.env.PI_CODING_AGENT_DIR = options.agentDir;
 	}
 	await checkBrowserSessions(browser, t);

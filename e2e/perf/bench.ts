@@ -294,11 +294,11 @@ class Http11Client {
 	}
 
 	getPublicV1(rel: string, extraHeaders = ""): Promise<Reply> {
-		return this.getFull(`/api/public/v1/${rel}`, extraHeaders);
+		return this.getFull(`/api/public/${rel}`, extraHeaders);
 	}
 
 	getAgentV1(rel: string, token: string, extraHeaders = ""): Promise<Reply> {
-		return this.getFull(`/api/agent/v1/${rel}`, `Authorization: Bearer ${token}\r\n${extraHeaders}`);
+		return this.getFull(`/api/node/agent/${rel}`, `Authorization: Bearer ${token}\r\n${extraHeaders}`);
 	}
 }
 

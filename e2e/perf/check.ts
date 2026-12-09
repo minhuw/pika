@@ -420,7 +420,7 @@ export async function runCheck(options: CheckOptions): Promise<Record<string, nu
 
 	const pubCjkHits = await getJson<SearchPageDto>(
 		options.baseUrl,
-		`/api/public/v1/search?q=${encodeURIComponent(cjkQ)}&limit=10`,
+		`/api/public/search?q=${encodeURIComponent(cjkQ)}&limit=10`,
 	);
 	check("publicCjkSearchHits", pubCjkHits.items.length, pubCjkHits.items.length > 0, "> 0");
 
@@ -451,13 +451,13 @@ export async function runCheck(options: CheckOptions): Promise<Record<string, nu
 
 		const pubTokenHits = await getJson<SearchPageDto>(
 			options.baseUrl,
-			`/api/public/v1/search?q=${encodeURIComponent(pubSecret.token)}&limit=10`,
+			`/api/public/search?q=${encodeURIComponent(pubSecret.token)}&limit=10`,
 		);
 		check("publicSecretTokenLeakHits", pubTokenHits.items.length, pubTokenHits.items.length === 0, "0");
 
 		const pubMarkerHits = await getJson<SearchPageDto>(
 			options.baseUrl,
-			`/api/public/v1/search?q=${encodeURIComponent(pubSecret.marker)}&limit=10`,
+			`/api/public/search?q=${encodeURIComponent(pubSecret.marker)}&limit=10`,
 		);
 		const pubScrubbed =
 			pubMarkerHits.items.length >= 1 &&
@@ -468,14 +468,14 @@ export async function runCheck(options: CheckOptions): Promise<Record<string, nu
 		if (options.agentToken) {
 			const agentTokenHits = await getJson<SearchPageDto>(
 				options.baseUrl,
-				`/api/agent/v1/search?q=${encodeURIComponent(pubSecret.token)}&limit=10`,
+				`/api/node/agent/search?q=${encodeURIComponent(pubSecret.token)}&limit=10`,
 				{ Authorization: `Bearer ${options.agentToken}` },
 			);
 			check("agentSecretTokenLeakHits", agentTokenHits.items.length, agentTokenHits.items.length === 0, "0");
 
 			const agentMarkerHits = await getJson<SearchPageDto>(
 				options.baseUrl,
-				`/api/agent/v1/search?q=${encodeURIComponent(pubSecret.marker)}&limit=10`,
+				`/api/node/agent/search?q=${encodeURIComponent(pubSecret.marker)}&limit=10`,
 				{ Authorization: `Bearer ${options.agentToken}` },
 			);
 			const agentScrubbed =

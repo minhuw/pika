@@ -922,5 +922,5 @@ describe("control characters in a name", () => {
 it("leaves the system prompt to Pi and imports no other extension", async () => {
 	const source = await readFile(LANGUAGE_EXTENSION_PATH, "utf8");
 	expect(source).not.toMatch(/forceSystemPrompt|\bsystemPrompt\s*:/);
-	expect([...source.matchAll(/from "([^"]+)"/g)].map(([, from]) => from).filter((f) => f!.startsWith(".") && f !== "../runtime-registry.ts")).toEqual([]);
+	expect([...source.matchAll(/from "([^"]+)"/g)].map(([, from]) => from).filter((f) => f!.startsWith(".") && f !== "../host-context.ts")).toEqual([]);
 });

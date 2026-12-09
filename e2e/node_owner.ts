@@ -149,12 +149,12 @@ async function mintLoopbackPkce(baseUrl: string, cookie: string, clientName: str
 		checkEqual(cb.state, state, "loopback callback preserves PKCE state");
 		check(cb.code.length > 0, "loopback callback carries authorization code");
 
-		const tokRes = await fetch(`${base}/api/v1/auth/clients/token`, {
+		const tokRes = await fetch(`${base}/auth/clients/token`, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify({ code: cb.code, code_verifier: verifier, redirect_uri: redirectUri }),
 		});
-		checkEqual(tokRes.status, 200, "POST /api/v1/auth/clients/token exchanges PKCE code");
+		checkEqual(tokRes.status, 200, "POST /auth/clients/token exchanges PKCE code");
 		const minted = (await tokRes.json()) as { id: string; name: string; token: string };
 		checkMatches(minted.token, PKO_PATTERN, "minted pko_ token format");
 		return minted;
@@ -216,7 +216,7 @@ async function openEncryptedChannel(
 
 export async function checkNodeAndOwnerAuth(targets: NodeOwnerTargets): Promise<void> {
 	const { url, api, cwd, nodeId, nodeCredential } = targets;
-	const wsUrl = `${url.replace(/^http/, "ws")}/api/v1/node/connect?v=2`;
+	const wsUrl = `${url.replace(/^http/, "ws")}/api/v1/node/connect`;
 
 	// 1. Loopback + PKCE pko_ minting + owner access + hidden raw token.
 	const c1 = await mintLoopbackPkce(url, api.authCookie, "e2e-owner-1");
@@ -252,14 +252,14 @@ export async function checkNodeAndOwnerAuth(targets: NodeOwnerTargets): Promise<
 	);
 	checkEqual(pkoAuthorize.status, 403, "Bearer pko_ cannot call POST /auth/client/authorize");
 	await pkoAuthorize.text();
-	const ingestRes = await fetch(`${url}/api/ingest/v1/batch`, {
+	const ingestRes = await fetch(`${url}/api/node/ingest/batch`, {
 		method: "POST",
 		headers: { authorization: `Bearer ${c1.token}`, "content-type": "application/json" },
 		body: "{}",
 	});
-	checkEqual(ingestRes.status, 401, "pko_ rejected on /api/ingest/v1/batch");
+	checkEqual(ingestRes.status, 401, "pko_ rejected on /api/node/ingest/batch");
 	await ingestRes.text();
-	checkEqual((await api.agentRaw("sessions", c1.token)).status, 401, "pko_ rejected on /api/agent/v1/sessions");
+	checkEqual((await api.agentRaw("sessions", c1.token)).status, 401, "pko_ rejected on /api/node/agent/sessions");
 
 	// RFC-004/006 boundary: `Bearer pkn_` is strictly rejected with 403 on all owner `/api/v1/*` routes.
 	const pknApi = ReadApi.withBearer(url, nodeCredential);
@@ -397,7 +397,7 @@ export async function checkNodeAndOwnerAuth(targets: NodeOwnerTargets): Promise<
 		check(welcome.type === "welcome" && welcome.capabilities.includes("agent"), "node welcome advertises agent capability");
 
 		// Spawn agent and verify RFC-004 `runState` + initial attach.
-		const { agent } = await rpc("agent.spawn", { cwd, name: "e2e-managed" });
+		const { agent } = await rpc("agent.spawn", { profile: { kind: "coding", cwd }, name: "e2e-managed" });
 		checkEqual(agent.runState, "idle", "spawned agent starts idle");
 		await rpc("agent.attach", { agentId: agent.agentId });
 

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { DREAM_TOOLS } from "../../memory/dream/tools.ts";
-import { advance, currentDream, dream, emitInput, expectHas, fakeTimers, fauxAssistantMessage, MINUTE, PROJECT, REPOSITORY, setCredentials, until, useDreamEnv } from "./support/dream.ts";
+import { advance, dream, emitInput, expectHas, fakeTimers, fauxAssistantMessage, MINUTE, PROJECT, PROJECT_SCOPE, until, useDreamEnv } from "./support/dream.ts";
 
 const INDEX = "# Project memory: my-project\n## project\n- Pitfall — run npm ci first [bbbbbbbbbbbb]\n";
 const env = useDreamEnv({ index: INDEX, spawner: true });
@@ -11,14 +11,14 @@ describe("the idle trigger", () => {
 		const h = await env.start(); fakeTimers(); await h.run("one");
 		await advance(20 * MINUTE - 1_000); expect(env.leases()).toEqual([]);
 		await vi.advanceTimersByTimeAsync(1_000); await until(() => env.spawner.children[0]?.prompts.length === 1, "the dream's kickoff");
-		expect([env.leases()[0]!.body, env.ui.status()]).toEqual([{ project: PROJECT, repository: REPOSITORY, sessionId: h.session.sessionId, mode: "auto" }, "dreaming…"]);
+		expect([env.leases()[0]!.body, env.ui.status()]).toEqual([{ scopeKey: PROJECT_SCOPE.key, projectName: PROJECT, sessionId: h.session.sessionId, mode: "auto" }, "dreaming…"]);
 		expectHas(env.spawner.children[0]!.prompts[0], ['s-past-1 "Fix the flaky upload test": entries seq 3..41', INDEX.trim(), /1\. Orient[\s\S]*2\. Gather[\s\S]*recall_read[\s\S]*3\. Verify and consolidate[\s\S]*4\. Prune/, "Budget: 40 turns, 300,000 budget tokens, 10 minutes"]);
 		expect([await env.finish(env.spawner.children[0]!), env.ui.status(), env.lastMsg]).toEqual([["completed"], undefined, "pika memory: the dream finished: 0 batches committed, 0 notes changed."]);
 		await advance(60 * MINUTE); expect(env.leases()).toHaveLength(1);
 		await h.run("two"); await vi.advanceTimersByTimeAsync(20 * MINUTE); await env.waitLease(2);
 	});
 	it("honours dreamIdleMinutes", async () => {
-		await env.workspace.configure({ memory: { dreamIdleMinutes: 2 } });
+		env.workspace.enable({ pika: env.pika, config: { memory: { dreamIdleMinutes: 2 } } });
 		const h = await env.start(); fakeTimers(); await h.run("one"); await vi.advanceTimersByTimeAsync(2 * MINUTE); await env.waitLease();
 	});
 	it("ends quietly on dream_not_due and does not ask again until the next agent_settled", async () => {
@@ -34,9 +34,9 @@ describe("the idle trigger", () => {
 		await vi.advanceTimersByTimeAsync(20 * MINUTE); await env.waitLease();
 	});
 	it.each([
-		["autoDream is false", async () => { await env.workspace.configure({ memory: { autoDream: false } }); }, false],
-		["pika is logged out", () => { setCredentials(undefined); }, false],
-		["the session is excluded", () => { setCredentials(env.pika.url, { excluded: true }); }, false],
+		["autoDream is false", async () => { env.workspace.enable({ pika: env.pika, config: { memory: { autoDream: false } } }); }, false],
+		["pika is disconnected", () => { env.workspace.disableDaemon(); }, false],
+		["the session is excluded", () => { env.workspace.enable({ pika: env.pika, config: { exclude: [env.workspace.cwd] } }); }, false],
 		["messages are pending", (h: Awaited<ReturnType<typeof env.start>>) => { Object.defineProperty(h.session, "pendingMessageCount", { configurable: true, get: () => 1 }); }, true],
 		["cancelled by input", async (h: Awaited<ReturnType<typeof env.start>>) => { await vi.advanceTimersByTimeAsync(10 * MINUTE); await emitInput(h); }, true],
 	])("does not fire when %s", async (label, act, afterRun) => {
@@ -76,10 +76,10 @@ describe("/memory", () => {
 		await env.cmd("stop", h); expect(env.lastMsg).toBe("pika memory: no dream is running.");
 	});
 	it("uses memory.dreamModel when it is found, and says when it is not", async () => {
-		await env.workspace.configure({ memory: { dreamModel: "memory-test/test", autoDream: false, dreamIdleMinutes: 5 } });
+		env.workspace.enable({ pika: env.pika, config: { memory: { dreamModel: "memory-test/test", autoDream: false, dreamIdleMinutes: 5 } } });
 		const h = await env.start(); await env.cmd("status", h);
 		expectHas(env.lastMsg, ["Dreams: automatic dreams off (memory.autoDream), after 5 idle minutes", "Dream model: memory-test/test (memory.dreamModel)."]);
-		await env.workspace.configure({ memory: { dreamModel: "nowhere/none" } });
+		env.workspace.enable({ pika: env.pika, config: { memory: { dreamModel: "nowhere/none" } } });
 		await env.cmd("status", h); expect(env.lastMsg).toContain("Dream model: memory.dreamModel nowhere/none was not found; dreams use this session's model, memory-test/test.");
 		await env.cmd("dream", h); await until(() => env.spawner.spawns.length === 1, "the spawn");
 		expect(`${env.spawner.spawns[0]!.model.provider}/${env.spawner.spawns[0]!.model.id}`).toBe("memory-test/test");
@@ -88,7 +88,7 @@ describe("/memory", () => {
 		const h = await env.start();
 		env.serve({ lease: { status: 409, body: { error: "dream_busy", expiresAt: "2026-11-08T10:15:00Z" } } });
 		await env.cmd("dream", h); expect(env.lastNote).toEqual({ message: "pika memory: no dream: another dream holds this project's lease until 2026-11-08T10:15:00Z.", type: "warning" });
-		setCredentials(undefined);
+		env.workspace.disableDaemon();
 		await env.cmd("dream", h); expect(env.lastMsg).toBe("pika memory: no dream: pika is not connected to a server.");
 		await env.cmd("status", h); expect(env.lastMsg).toContain("This session cannot dream: pika is not connected to a server.");
 		process.env.PIKA_DISABLED = "1";
@@ -112,14 +112,14 @@ describe("preemption", () => {
 		const started = Date.now(); await act(h);
 		expect(Date.now() - started).toBeLessThan(maxMs);
 		expect([await env.released(), env.ui.status()]).toEqual([["aborted"], undefined]);
-		expect(currentDream()).toMatchObject({ ended: true, outcome: "aborted", reason });
+		expect(env.dream()).toMatchObject({ ended: true, outcome: "aborted", reason });
 		checkChild(child);
 	});
 	it("a run started by an extension aborts the dream at before_agent_start", async () => {
 		let api!: ExtensionAPI; const h = await env.start({ extensions: [(pi) => { api = pi; }] });
 		await dream(env, { session: h }); h.faux.appendResponses([fauxAssistantMessage("ok")]);
 		api.sendUserMessage("from an extension"); await env.released();
-		expect(currentDream()).toMatchObject({ outcome: "aborted", reason: "the session started a run" });
+		expect(env.dream()).toMatchObject({ outcome: "aborted", reason: "the session started a run" });
 		await until(() => h.faux.getPendingResponseCount() === 0 && h.session.isIdle, "the extension's run");
 	});
 });

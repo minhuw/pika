@@ -5,7 +5,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { afterEach, vi } from "vitest";
 import { createProcessManager } from "../../src/manager.ts";
 import { createNotifier } from "../../src/notify.ts";
-import { MANAGER_KEY, sharedState } from "../../src/state.ts";
+import { resetDefaultProcessesState, sharedState } from "../../src/state.ts";
 import type { LogQuery, ManagerOptions, ProcessEvent, ProcessInfo, ProcessManager, StartOptions, WaitOptions } from "../../src/types.ts";
 
 export const NODE = JSON.stringify(process.execPath);
@@ -134,7 +134,7 @@ export const createCtx = (sid: string, overrides: Record<string, unknown> = {}) 
 	cwd: process.cwd(), mode: "tui", hasUI: true, sessionManager: { getSessionId: () => sid, getEntries: () => [] },
 	ui: { notify: vi.fn(), select: vi.fn(), confirm: vi.fn(), custom: vi.fn() }, ...overrides,
 });
-export const resetShared = () => { delete (globalThis as Record<symbol, unknown>)[MANAGER_KEY]; };
+export const resetShared = () => { resetDefaultProcessesState(); };
 export function trackUserStops(m: FakeManager, pi: FakePi, ctx: ReturnType<typeof createCtx>, sid = "session-a", id = "p_1") {
 	const notifier = createNotifier(pi.api, ctx as never, sid);
 	const seen: Array<number | undefined> = [];

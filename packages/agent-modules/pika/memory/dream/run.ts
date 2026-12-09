@@ -1,5 +1,6 @@
 import type { CreateAgentSessionOptions, ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { credentialsRegistry, type PikaCredentials } from "../../credentials.ts";
+import type { AgentHostContext } from "../../../host-context.ts";
+import { checkDaemonAccess } from "../../config.ts";
 import { errorText, omitUndefined, plural, unrefTimer } from "../../util.ts";
 import { MemoryServerError } from "../client.ts";
 import type { DreamRecord } from "../entries.ts";
@@ -56,10 +57,11 @@ export interface SpawnOptions {
 	cwd: string; agentDir: string; parentSessionId: string; parentSessionFile?: string; persist: boolean;
 	model: NonNullable<CreateAgentSessionOptions["model"]>; thinkingLevel?: CreateAgentSessionOptions["thinkingLevel"];
 	modelRuntime?: ModelRuntime; customTools: ToolDefinition[];
+	host?: AgentHostContext;
 }
 export interface DreamUi { setStatus(text: string | undefined): void; notify(text: string, type: "info" | "warning" | "error"): void }
 export interface DreamRunOptions {
-	owner: object; mode: DreamMode; grant: Grant; server: LeaseServer; cwd: string;
+	owner: object; host?: AgentHostContext; mode: DreamMode; grant: Grant; server: LeaseServer; cwd: string;
 	parentSessionId: string; parentSessionFile?: string; agentDir: string;
 	model: SpawnOptions["model"]; thinkingLevel?: SpawnOptions["thinkingLevel"]; modelRuntime?: ModelRuntime; ui?: DreamUi;
 	spawn(options: SpawnOptions): Promise<DreamChild>;
@@ -68,10 +70,14 @@ export interface DreamRunOptions {
 	onEnd(run: DreamRun): void;
 }
 
-export function credentialsChange(current: PikaCredentials | undefined, server: LeaseServer, cwd: string): string | undefined {
-	if (!current) return "pika logged out";
-	if (current.url !== server.url || current.token !== server.token) return "pika's server or token changed";
-	if (current.isExcluded(cwd)) return `pika's exclude list now covers ${cwd}`;
+export function daemonAccessChange(host: AgentHostContext | undefined, server: LeaseServer, cwd: string): string | undefined {
+	if (!host) return undefined;
+	const access = checkDaemonAccess(host, cwd);
+	if (!access.ok) {
+		if (access.kind === "excluded") return `pika's exclude list now covers ${cwd}`;
+		return access.kind === "disabled" ? `pika is disabled: ${access.cause}` : "pika disconnected";
+	}
+	if (access.daemon !== server.daemon) return "pika daemon connection changed";
 	return undefined;
 }
 
@@ -111,7 +117,10 @@ export class DreamRun {
 	private spawned?: Promise<DreamChild | undefined>;
 	private readonly cleanups: (() => void)[] = [];
 
-	constructor(readonly options: DreamRunOptions) {
+	readonly options: DreamRunOptions;
+
+	constructor(options: DreamRunOptions) {
+		this.options = options;
 		this.lease = options.grant.lease;
 		this.sessions = options.grant.sessions;
 	}
@@ -124,10 +133,6 @@ export class DreamRun {
 	async start(): Promise<void> {
 		if (this.ended) return;
 		this.uiSafe((ui) => ui.setStatus("dreaming…"));
-		const reg = credentialsRegistry();
-		const onCreds = () => { const why = credentialsChange(reg.current, this.options.server, this.options.cwd); if (why) this.stop("stopped", why); };
-		reg.listeners.add(onCreds);
-		this.cleanups.push(() => reg.listeners.delete(onCreds));
 		const addTimer = (t: ReturnType<typeof setTimeout>) => { unrefTimer(t); this.cleanups.push(() => clearTimeout(t)); };
 		const { maxMs } = dreamLimits;
 		addTimer(setTimeout(() => this.stop("limit", `reached its ${Math.round(maxMs / 60_000)}-minute limit`), maxMs));
@@ -137,7 +142,8 @@ export class DreamRun {
 		this.spawned = options.spawn(omitUndefined({
 			cwd: options.cwd, agentDir: options.agentDir, parentSessionId: options.parentSessionId,
 			parentSessionFile: options.parentSessionFile || undefined, persist: Boolean(options.parentSessionFile),
-			model: options.model, thinkingLevel: options.thinkingLevel || undefined, modelRuntime: options.modelRuntime, customTools: options.tools(this),
+			model: options.model, thinkingLevel: options.thinkingLevel || undefined, modelRuntime: options.modelRuntime,
+			customTools: options.tools(this), host: options.host,
 		})).then((child) => child, (error: unknown) => { this.stop("failed", `could not start its session: ${errorText(error)}`); return undefined; });
 		const child = await this.spawned;
 		// `abort()` before a run starts does nothing, so a dream stopped meanwhile must not prompt.

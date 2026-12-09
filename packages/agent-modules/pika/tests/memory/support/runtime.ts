@@ -1,14 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach, expect } from "vitest";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
-import type { ExtensionContext, ExtensionFactory, ExtensionUIContext, SessionManager } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionFactory, ExtensionUIContext, SessionManager } from "@earendil-works/pi-coding-agent";
 import { timing } from "../../../memory/client.ts";
 import memoryExtension from "../../../memory/index.ts";
 import type { Note } from "../../../memory/format.ts";
 import { FakePika, type Route } from "../../support/pika-server.ts";
-import { callTool, recordSystem, setCredentials, startSession as startBaseSession, Workspace as BaseWorkspace, type Harness as BaseHarness, type ToolResult, type WorkspaceOptions } from "../../support/runtime.ts";
+import { callTool, recordSystem, startSession as startBaseSession, Workspace as BaseWorkspace, type Harness as BaseHarness, type ToolResult, type WorkspaceOptions } from "../../support/runtime.ts";
 
-export { callTool, setCredentials };
+export { callTool };
 const DEFAULT_TIMING = { ...timing };
 export const REMOTE = "git@github.com:me/widgets.git";
 export const REPOSITORY = "https://github.com/me/widgets";
@@ -18,7 +18,7 @@ export const PROJECT_SCOPE = { key: `repo:${REPOSITORY}`, kind: "project" as con
 
 export class Workspace extends BaseWorkspace {
 	static override async create(options: WorkspaceOptions & { git?: boolean } = {}): Promise<Workspace> {
-		const ws = await BaseWorkspace.create({ prefix: "pi-memory-", project: PROJECT, onCleanup: () => { setCredentials(undefined); }, ...options });
+		const ws = await BaseWorkspace.create({ prefix: "pi-memory-", project: PROJECT, ...options });
 		if (options.git !== false) { execFileSync("git", ["init", "-q", ws.cwd]); execFileSync("git", ["-C", ws.cwd, "remote", "add", "origin", REMOTE]); }
 		Object.assign(timing, DEFAULT_TIMING);
 		return ws;
@@ -28,7 +28,14 @@ export interface Harness extends BaseHarness { systems: string[]; run(prompt: st
 export interface MemorySessionOptions { cwd?: string; mode?: ExtensionContext["mode"]; sessionManager?: SessionManager; extensions?: ExtensionFactory[]; bindAsChild?: boolean; memory?: boolean; ui?: ExtensionUIContext; models?: string[] }
 
 export async function startSession(options: MemorySessionOptions & { workspace: Workspace }): Promise<Harness> {
-	const base = await startBaseSession({ ...options, provider: "memory-test", extensions: [...(options.memory === false ? [] : [memoryExtension]), ...(options.extensions ?? [])] });
+	const base = await startBaseSession({
+		...options,
+		provider: "memory-test",
+		extensions: [
+			...(options.memory === false ? [] : [(pi: ExtensionAPI) => memoryExtension(pi, options.workspace.host)]),
+			...(options.extensions ?? []),
+		],
+	});
 	const systems: string[] = [];
 	return {
 		runtime: base.runtime, faux: base.faux, errors: base.errors, systems, get session() { return base.runtime.session; },
@@ -77,9 +84,10 @@ export function memorySuite(options: { session?: boolean | MemorySessionOptions;
 		call: (name, args, h = env.h) => callTool(h, name, args),
 	};
 	beforeEach(async () => {
-		env.workspace = await Workspace.create(); env.pika = await new FakePika().start();
+		env.workspace = await Workspace.create();
+		env.pika = await new FakePika().start();
 		if (options.memory !== undefined) env.pika.routes.set("GET memory", options.memory);
-		setCredentials(env.pika.url);
+		env.workspace.enable({ pika: env.pika });
 		await options.beforeEach?.(env);
 		env.h = options.session ? await env.start(options.session === true ? {} : options.session) : undefined as unknown as Harness;
 	});

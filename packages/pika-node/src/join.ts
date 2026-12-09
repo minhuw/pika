@@ -60,7 +60,7 @@ export async function signJoinTicket(identity: Pick<Identity, "privateKey" | "sp
 }
 
 /**
- * Posts a signed join request to `/api/v1/nodes/join` with idempotent retry on 5xx / transient network errors.
+ * Posts a signed join request to `/api/node/join` with idempotent retry on 5xx / transient network errors.
  */
 export async function postJoinRequest(options: {
 	endpoint: string;
@@ -193,7 +193,7 @@ export async function joinNode(options: JoinOptions): Promise<JoinResult> {
 	});
 
 	const response = await postJoinRequest({
-		endpoint: `${baseUrl}/api/v1/nodes/join`,
+		endpoint: `${baseUrl}/api/node/join`,
 		body: requestBody,
 		fetchFn: options.fetchFn,
 		retryDelayMs: options.retryDelayMs,

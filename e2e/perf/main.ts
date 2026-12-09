@@ -379,7 +379,7 @@ async function startSelfCheckServer(tokens: Record<string, string>): Promise<{
 			return;
 		}
 
-		if (method === "POST" && path === "/api/ingest/v1/batch") {
+		if (method === "POST" && path === "/api/node/ingest/batch") {
 			const auth = req.headers.authorization ?? "";
 			const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
 			const dev = tokenToDevice.get(createHash("sha256").update(bearer).digest("hex"));
@@ -391,8 +391,15 @@ async function startSelfCheckServer(tokens: Record<string, string>): Promise<{
 			const isGz = (req.headers["content-encoding"] ?? "").toLowerCase().includes("gzip");
 			const decoded = isGz ? gunzipSync(rawBody) : rawBody;
 			const batch = JSON.parse(decoded.toString("utf8")) as {
-				streams?: Array<{ key: string; kind: string; offset: number; lines: string[]; path?: string }>;
-				documents?: Array<{ key: string; kind: string; runId: string; content: string }>;
+				streams?: Array<{
+					key: string;
+					kind: string;
+					offset: number;
+					lines: string[];
+					path?: string;
+					goalMd?: string;
+					planMd?: string;
+				}>;
 			};
 
 			let totalLines = 0;
@@ -402,13 +409,16 @@ async function startSelfCheckServer(tokens: Record<string, string>): Promise<{
 				return;
 			}
 
-			for (const doc of batch.documents ?? []) {
-				documents.set(doc.key, doc);
-			}
-
 			const streamsResp: Record<string, { length: number }> = {};
 			for (const st of batch.streams ?? []) {
 				if (st.kind === "herder-journal") {
+					const runId = st.key.replace(/^herder:/, "");
+					if (typeof st.goalMd === "string") {
+						documents.set(`herder:${runId}:goal.md`, { key: `herder:${runId}:goal.md`, kind: "herder-goal", runId, content: st.goalMd });
+					}
+					if (typeof st.planMd === "string") {
+						documents.set(`herder:${runId}:plan.md`, { key: `herder:${runId}:plan.md`, kind: "herder-plan", runId, content: st.planMd });
+					}
 					const arr = herderJournals.get(st.key) ?? [];
 					let off = 0;
 					for (const l of arr) off += Buffer.byteLength(l, "utf8") + 1;
@@ -809,8 +819,8 @@ async function startSelfCheckServer(tokens: Record<string, string>): Promise<{
 		}
 
 		const isOwnerSearch = path === "/api/v1/search";
-		const isPublicSearch = path === "/api/public/v1/search";
-		const isAgentSearch = path === "/api/agent/v1/search";
+		const isPublicSearch = path === "/api/public/search";
+		const isAgentSearch = path === "/api/node/agent/search";
 		if (method === "GET" && (isOwnerSearch || isPublicSearch || isAgentSearch)) {
 			if (isOwnerSearch && !searchBusySimulated) {
 				searchBusySimulated = true;

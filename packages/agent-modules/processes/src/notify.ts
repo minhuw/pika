@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { duration, exitDescription, quoteTail } from "./format.ts";
-import { sharedState } from "./state.ts";
+import { sharedState, type SharedState } from "./state.ts";
 import type { ProcessEvent, ProcessInfo } from "./types.ts";
 
 export const MESSAGE_TYPE = "process-event";
@@ -48,13 +48,18 @@ export function describeEvent(event: ProcessEvent, now = Date.now()): string | u
 	}
 }
 
-export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage">, ctx: Pick<ExtensionContext, "hasUI" | "ui">, sessionId: string): Notifier {
+export function createNotifier(
+	pi: Pick<ExtensionAPI, "sendMessage">,
+	ctx: Pick<ExtensionContext, "hasUI" | "ui">,
+	sessionId: string,
+	state: SharedState = sharedState(),
+): Notifier {
 	let pending: { summary: EventSummary; trigger: boolean; readyKey?: string }[] = [];
 	let timer: ReturnType<typeof setTimeout> | undefined;
 
 	const flush = () => {
 		timer = undefined;
-		const { reportedReady } = sharedState();
+		const { reportedReady } = state;
 		const batch = pending.filter((item) => !(item.readyKey && reportedReady.delete(item.readyKey)));
 		pending = [];
 		if (batch.length === 0) return;
@@ -71,7 +76,7 @@ export function createNotifier(pi: Pick<ExtensionAPI, "sendMessage">, ctx: Pick<
 	return {
 		handle(event) {
 			if (event.type === "changed" || event.process.attached) return;
-			const { userStops, waits } = sharedState();
+			const { userStops, waits } = state;
 			if (event.type === "wait_done") {
 				if (waits.get(event.waitId) !== sessionId) return;
 				waits.delete(event.waitId);

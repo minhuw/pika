@@ -157,7 +157,7 @@ describe("Phase 4 silent typing-triggered agent.prewarm (Locked Decision #1)", (
 
 		// Spawn and hibernate an agent first (via archive + unarchive to hibernate deterministically without waiting 4s).
 		const { agent } = await c.request<Results["agent.spawn"]>("agent.spawn", {
-			cwd: env.workspace.dir,
+			profile: { kind: "coding", cwd: env.workspace.dir },
 			name: "TwoStage Timer",
 			provider: "pika-host-faux",
 			model: "test",

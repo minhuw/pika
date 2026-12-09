@@ -121,7 +121,7 @@ export class ReadApi {
 	}
 
 	async agentRaw(path: string, deviceToken: string): Promise<Response> {
-		return fetch(`${this.base}/api/agent/v1/${path}`, {
+		return fetch(`${this.base}/api/node/agent/${path}`, {
 			headers: { authorization: `Bearer ${deviceToken}` },
 		});
 	}

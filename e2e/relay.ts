@@ -1,12 +1,13 @@
-// pika Relay v2 end to end (RFC-004 §3.2.4, RFC-006 §5.1):
-// Two nodes (A & B) connect over multiplexed `/api/relay/v2/connect?v=2` using unified `pkn_` credentials,
-// exchange client-initiated `{"type":"ping"}` -> `{"type":"pong"}`, upsert sessions via `session.upsert`,
-// exchange 1:1 messages + `ack` receipts + bounded hop chains without a server chain limit, test offline
-// `session.remove` + mailbox TTL expiry + browser route `POST /api/v1/relay/messages`, rename Node A on
-// `/settings/nodes`, send from `/active` dashboard in Chrome, and verify revoking Node B closes its `/api/relay/v2/connect`
-// WebSocket with close code 4401 within 2 seconds.
+// pika unified `/api/node/ws` Relay end to end (RFC-004 §3.2.4, RFC-006 §5.1, Wave 2):
+// Two nodes (A & B) connect over unified multiplexed `/api/node/ws` using `pkn_` credentials,
+// complete `hello` -> `welcome` (transportVersion: 2), exchange client-initiated `{"type":"ping"}` -> `{"type":"pong"}`,
+// upsert sessions via `session.upsert`, exchange 1:1 messages + `ack` receipts + bounded hop chains without a server
+// chain limit, test offline `session.remove` + mailbox TTL expiry + browser route `POST /api/v1/relay/messages`, rename
+// Node A on `/settings/nodes`, send from `/active` dashboard in Chrome, and verify revoking Node B closes its
+// `/api/node/ws` WebSocket with close code 4401 within 2 seconds.
 import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
+import { generateIdentity, toBase64Url } from "@pika/protocol";
 import type { ReadApi } from "./api.ts";
 import type { Ui } from "./browser.ts";
 import { check, checkEqual, log, waitFor } from "./util.ts";
@@ -114,8 +115,10 @@ function probeUpgradeStatus(url: string, headers: Record<string, string> = {}): 
 	});
 }
 
-function connectRelayV2(baseUrl: string, token: string): Promise<RelayV2Conn> {
-	const wsUrl = `${baseUrl.replace(/^http/, "ws")}/api/relay/v2/connect?v=2`;
+async function connectNodeWs(baseUrl: string, token: string, hostName: string): Promise<RelayV2Conn> {
+	const wsUrl = `${baseUrl.replace(/^http/, "ws")}/api/node/ws`;
+	const identity = await generateIdentity();
+	const publicKey = toBase64Url(identity.spki);
 	return new Promise((resolve, reject) => {
 		const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${token}` } });
 		const frames: RelayFrame[] = [];
@@ -134,6 +137,13 @@ function connectRelayV2(baseUrl: string, token: string): Promise<RelayV2Conn> {
 		ws.once("open", () => {
 			if (settled) return;
 			settled = true;
+			ws.send(JSON.stringify({
+				type: "hello",
+				protocolVersions: [1],
+				nodeVersion: "e2e",
+				publicKey,
+				host: hostName,
+			}));
 			resolve({
 				ws,
 				frames,
@@ -155,7 +165,7 @@ function connectRelayV2(baseUrl: string, token: string): Promise<RelayV2Conn> {
 			res.resume();
 			req.destroy();
 			ws.terminate();
-			reject(new Error(`relay v2 connect rejected with HTTP ${res.statusCode}`));
+			reject(new Error(`/api/node/ws connect rejected with HTTP ${res.statusCode}`));
 		});
 		ws.once("error", (err) => {
 			if (settled) return;
@@ -182,7 +192,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 }
 
 export async function checkRelay(browser: Ui, t: RelayTargets): Promise<void> {
-	const wsEndpoint = `${t.url.replace(/^http/, "ws")}/api/relay/v2/connect?v=2`;
+	const wsEndpoint = `${t.url.replace(/^http/, "ws")}/api/node/ws`;
 	const theme = browser.theme;
 	const { a: ma, b: mb } = t.machines;
 	const sidA = `relay-e2e-a-${randomUUID().slice(0, 8)}`;
@@ -190,29 +200,29 @@ export async function checkRelay(browser: Ui, t: RelayTargets): Promise<void> {
 	const cwdA = `/tmp/pika-relay/${ma.project}`;
 	const cwdB = `/tmp/pika-relay/${mb.project}`;
 
-	// 1. Reject unauthenticated and legacy `pika_` connections on `/api/relay/v2/connect`.
-	checkEqual(await probeUpgradeStatus(wsEndpoint), 401, "/api/relay/v2/connect without token returns 401");
+	// 1. Reject unauthenticated and legacy `pika_` connections on `/api/node/ws`.
+	checkEqual(await probeUpgradeStatus(wsEndpoint), 401, "/api/node/ws without token returns 401");
 	checkEqual(
 		await probeUpgradeStatus(wsEndpoint, { authorization: `Bearer pika_${"a".repeat(64)}` }),
 		401,
-		"/api/relay/v2/connect with legacy pika_ token returns 401",
+		"/api/node/ws with legacy pika_ token returns 401",
 	);
 
-	const connA = await connectRelayV2(t.url, ma.token);
-	const connB = await connectRelayV2(t.url, mb.token);
+	const connA = await connectNodeWs(t.url, ma.token, ma.device);
+	const connB = await connectNodeWs(t.url, mb.token, mb.device);
 	try {
-		// 2. Verify welcome (transportVersion: 2) + client-initiated `?v=2` ping/pong.
-		const welcomeA = await connA.waitFrame((f) => f.type === "welcome", "relay v2 welcome for A");
-		const welcomeB = await connB.waitFrame((f) => f.type === "welcome", "relay v2 welcome for B");
-		checkEqual(welcomeA.transportVersion, 2, "relay v2 A transportVersion");
-		checkEqual(welcomeB.transportVersion, 2, "relay v2 B transportVersion");
-		checkEqual(welcomeA.nodeId, ma.deviceId, "relay v2 A welcome nodeId");
-		checkEqual(welcomeB.nodeId, mb.deviceId, "relay v2 B welcome nodeId");
+		// 2. Verify unified welcome (transportVersion: 2, node) + client-initiated ping/pong.
+		const welcomeA = await connA.waitFrame((f) => f.type === "welcome", "/api/node/ws welcome for A");
+		const welcomeB = await connB.waitFrame((f) => f.type === "welcome", "/api/node/ws welcome for B");
+		checkEqual(welcomeA.transportVersion, 2, "node ws A transportVersion");
+		checkEqual(welcomeB.transportVersion, 2, "node ws B transportVersion");
+		checkEqual(welcomeA.node, ma.deviceId, "node ws A welcome node");
+		checkEqual(welcomeB.node, mb.deviceId, "node ws B welcome node");
 
 		const pingIdx = connA.frames.length;
 		connA.send({ type: "ping" });
-		await connA.waitFrame((f) => f.type === "pong", "relay v2 literal pong reply", 5_000, pingIdx);
-		log("relay v2: connected A & B with pkn_, verified transportVersion=2 and client-initiated ping/pong");
+		await connA.waitFrame((f) => f.type === "pong", "/api/node/ws literal pong reply", 5_000, pingIdx);
+		log("node ws relay: connected A & B with pkn_, verified transportVersion=2 and client-initiated ping/pong");
 
 		// 3. Upsert catalog sessions via `session.upsert` and verify browser route `GET /api/v1/relay/sessions`.
 		const upsertSession = async (conn: RelayV2Conn, sid: string, machine: Machine, cwd: string) => {
@@ -437,19 +447,19 @@ export async function checkRelay(browser: Ui, t: RelayTargets): Promise<void> {
 		await browser.visible(`[data-relay-event="${uiMsgId}"][data-status="delivered"]`);
 		log(`relay v2: Message -> Send on /active delivered ${uiMsgId} to B`);
 
-		// 9. Revoking Node B on `/settings/nodes` closes its `/api/relay/v2/connect` socket with 4401 within 2 seconds.
+		// 9. Revoking Node B on `/settings/nodes` closes its `/api/node/ws` socket with 4401 within 2 seconds.
 		await browser.go("/settings/nodes");
 		const tRevoke = Date.now();
 		await browser.click(`[data-node="${mb.deviceId}"] button[aria-label^="Revoke"]`);
 		await browser.click("[role=dialog] button::-p-text(Revoke)");
 		await browser.visible("[data-notice=green]");
-		const closeB = await withTimeout(connB.closed, 2_500, "B's /api/relay/v2/connect 4401 close");
-		checkEqual(closeB.code, 4401, "revoking Node B closes /api/relay/v2/connect with 4401");
+		const closeB = await withTimeout(connB.closed, 2_500, "B's /api/node/ws 4401 close");
+		checkEqual(closeB.code, 4401, "revoking Node B closes /api/node/ws with 4401");
 		check(Date.now() - tRevoke <= 2_500, `Node B revocation teardown took ${Date.now() - tRevoke} ms`);
 		await waitFor(async () => (await onlineSessions()).length === 1, 10_000, "B removed after node revocation");
-		checkEqual(await probeUpgradeStatus(wsEndpoint, { authorization: `Bearer ${mb.token}` }), 401, "revoked Node B cannot reconnect to /api/relay/v2/connect");
+		checkEqual(await probeUpgradeStatus(wsEndpoint, { authorization: `Bearer ${mb.token}` }), 401, "revoked Node B cannot reconnect to /api/node/ws");
 		browser.noProblems("while revoking Node B");
-		log("relay v2: revoking Node B closed /api/relay/v2/connect with 4401");
+		log("node ws relay: revoking Node B closed /api/node/ws with 4401");
 
 		connA.close();
 		await waitFor(async () => (await onlineSessions()).length === 0, 10_000, "all relay v2 sessions offline after closing A");

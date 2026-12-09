@@ -34,16 +34,24 @@ export const isAssistant = (message: unknown): message is AssistantLike =>
 
 /** Pairs model calls with assistant messages and emits inline timing + deduplicated context snapshots. */
 export class SessionCapture {
+	readonly sessionId: string;
+	readonly key: string;
 	owner: object;
 	opened?: Promise<void>;
+	private readonly emitSnapshot?: (snapshot: ContextSnapshot) => void;
 	private call?: Call;
 	private lastSnapshotHash?: string;
 	private pendingTiming?: { timing: RequestTiming; assistantTimestamp: number };
 
 	constructor(
-		readonly sessionId: string, readonly key: string, owner: object,
-		private readonly emitSnapshot?: (snapshot: ContextSnapshot) => void,
-	) { this.owner = owner; }
+		sessionId: string, key: string, owner: object,
+		emitSnapshot?: (snapshot: ContextSnapshot) => void,
+	) {
+		this.sessionId = sessionId;
+		this.key = key;
+		this.owner = owner;
+		this.emitSnapshot = emitSnapshot;
+	}
 
 	seedSnapshotHash(hash: string | undefined): void { if (hash) this.lastSnapshotHash = hash; }
 	resetSnapshot(): void { this.lastSnapshotHash = undefined; }

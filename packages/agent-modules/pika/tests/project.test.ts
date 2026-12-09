@@ -3,7 +3,6 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
-import pikaExtension from "../index.ts";
 import { PROJECT_CONFIG, resolveRepository } from "../repository.ts";
 import { git, ingestSuite, sleep, waitFor, type Harness } from "./support/runtime.ts";
 import { ScriptedUI } from "./support/ui.ts";
@@ -23,16 +22,17 @@ async function makeRepo(remotes: [string, string][]): Promise<string> {
 async function openUI(repo: string | undefined, opts: {
 	mode?: "tui" | "rpc" | "print"; enabled?: boolean; choices?: (string | undefined)[]; inputs?: (string | undefined)[]; ui?: ScriptedUI;
 } = {}) {
-	if (opts.enabled !== false) await env.workspace.enable(env.ingest.url);
+	if (opts.enabled !== false) env.workspace.enable();
 	const ui = opts.ui ?? new ScriptedUI();
 	if (opts.choices) ui.choices = opts.choices;
 	if (opts.inputs) ui.inputs = opts.inputs;
-	const h = await env.open({ ...(repo ? { cwd: repo } : {}), extensions: [pikaExtension], mode: opts.mode ?? "tui", ui: ui.context() });
+	const h = await env.open({ ...(repo ? { cwd: repo } : {}), extensions: [env.pikaExtension()], mode: opts.mode ?? "tui", ui: ui.context() });
 	return { h, ui };
 }
 async function uploadedMeta(h: Harness) {
 	h.faux.appendResponses([fauxAssistantMessage("answer")]); await h.session.prompt("hello");
-	return env.ingest.streams.get(await env.waitUploaded(h))!.meta;
+	const sid = await env.waitStream(h);
+	return env.ingest.streams.get(sid)!.meta;
 }
 
 it("asks a TUI session which remote identifies a repository without origin, and saves the answer where git ignores it", async () => {
@@ -106,8 +106,8 @@ it("/pika project shows the identity and asks again, even when nothing is open",
 
 it("/pika project only reports without a UI or outside git", async () => {
 	const repo = await makeRepo([["a", A], ["b", B]]);
-	await env.workspace.enable(env.ingest.url);
-	const h = await env.open({ cwd: repo, extensions: [pikaExtension], mode: "print" });
+	env.workspace.enable();
+	const h = await env.open({ cwd: repo, extensions: [env.pikaExtension()], mode: "print" });
 	await h.session.prompt("/pika project");
 	expect([existsSync(join(repo, ".pi")), h.errors]).toEqual([false, []]);
 	const { h: outside, ui } = await openUI(undefined, { mode: "rpc" });

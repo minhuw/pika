@@ -1,27 +1,24 @@
-import { afterEach, expect, it } from "vitest";
-import { hasMode, SESSION_MODES, sessionModes, type SessionModesRegistry } from "../../relay/modes.ts";
+import { expect, it } from "vitest";
+import { createAgentHostContext } from "../../../host-context.ts";
+import { hasMode, sessionModes } from "../../relay/modes.ts";
 import type { RelayRoom, RoomMember } from "../../relay/protocol.ts";
 import { endedText, memberText, representativeLabel, representativeText, ROLE_TYPE, roleStatus, roleUpdate, toldRoles, visibleEntries } from "../../relay/roles.ts";
 import { fakeEntries } from "./support/runtime.ts";
 
-const global = globalThis as { [SESSION_MODES]?: SessionModesRegistry };
-afterEach(() => { delete global[SESSION_MODES]; });
 const [ME, LEAD] = ["019a0f3c-7d2e-7b1a-9c4f-2e8d6b5a4c3f", "019a0f3c-8e1f-7c2b-8d5e-3f9e7c6b5d4a"];
 const member = (sessionId: string, name?: string): RoomMember => ({ sessionId, ...(name ? { name } : {}), state: "idle", online: true, joinedAt: 0 });
 const room = (name: string, representative: string | undefined, members: RoomMember[]): RelayRoom => ({ name, createdAt: 0, updatedAt: 0, messageCount: 0, members, ...(representative ? { representative } : {}) });
 const rooms = (...items: RelayRoom[]) => new Map(items.map((r) => [r.name, r]));
 const role = (details: unknown) => fakeEntries.customMsg(ROLE_TYPE, details);
 
-it("creates the session modes registry on first read and reads what swarm mode publishes", () => {
-	expect([global[SESSION_MODES], hasMode(ME, "swarm")]).toEqual([undefined, false]);
-	const registry = global[SESSION_MODES]!;
-	expect([registry, registry.modes.size, registry.listeners.size]).toEqual([sessionModes(), 0, 0]);
-	delete global[SESSION_MODES];
-	const published: SessionModesRegistry = { modes: new Map([[ME, new Set(["swarm"])]]), listeners: new Set() };
-	global[SESSION_MODES] = published;
-	expect([sessionModes(), hasMode(ME, "swarm"), hasMode(LEAD, "swarm"), hasMode(undefined, "swarm"), hasMode(ME, "propose-only")]).toEqual([published, true, false, false, false]);
-	published.modes.get(ME)!.delete("swarm");
-	expect(hasMode(ME, "swarm")).toBe(false);
+it("reads session modes directly from AgentHostContext.sessionModes", () => {
+	const host = createAgentHostContext();
+	expect([hasMode(host, ME, "swarm"), sessionModes(host).modes.size, sessionModes(host).listeners.size]).toEqual([false, 0, 0]);
+	host.sessionModes.set(ME, "swarm", true);
+	expect([sessionModes(host), hasMode(host, ME, "swarm"), hasMode(host, LEAD, "swarm"), hasMode(host, undefined, "swarm"), hasMode(host, ME, "propose-only")])
+		.toEqual([host.sessionModes, true, false, false, false]);
+	host.sessionModes.set(ME, "swarm", false);
+	expect(hasMode(host, ME, "swarm")).toBe(false);
 });
 
 it("sees the entries pi keeps in context: those from the latest compaction's first kept entry on", () => {

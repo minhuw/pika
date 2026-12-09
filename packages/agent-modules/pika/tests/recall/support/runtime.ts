@@ -1,19 +1,17 @@
 import { afterEach, beforeEach } from "vitest";
 import type { ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
-import { credentialsRegistry } from "../../../credentials.ts";
 import { timing } from "../../../recall/client.ts";
 import recallExtension from "../../../recall/index.ts";
 import { FakePika } from "../../support/pika-server.ts";
-import { callTool, setCredentials, startSession as startBaseSession, waitFor, withEnv, Workspace as BaseWorkspace, type Harness, type ToolResult } from "../../support/runtime.ts";
+import { callTool, startSession as startBaseSession, waitFor, withEnv, Workspace as BaseWorkspace, type Harness, type ToolResult } from "../../support/runtime.ts";
 
-export { callTool, setCredentials, waitFor, withEnv, type Harness };
+export { callTool, waitFor, withEnv, type Harness };
 const DEFAULT_TIMING = { ...timing };
 
 export class Workspace extends BaseWorkspace {
 	static override async create(): Promise<Workspace> {
 		const workspace = await BaseWorkspace.create({
 			prefix: "pi-recall-", project: "my-project",
-			onCleanup: () => { setCredentials(undefined); delete credentialsRegistry().repository; },
 		});
 		Object.assign(timing, DEFAULT_TIMING);
 		return workspace;
@@ -21,7 +19,7 @@ export class Workspace extends BaseWorkspace {
 }
 
 export const startSession = (options: { workspace: Workspace; cwd?: string; mode?: ExtensionContext["mode"]; extensions?: ExtensionFactory[] }): Promise<Harness> =>
-	startBaseSession({ ...options, provider: "recall-test", extensions: [recallExtension, ...(options.extensions ?? [])] });
+	startBaseSession({ ...options, provider: "recall-test", extensions: [(pi) => recallExtension(pi, options.workspace.host), ...(options.extensions ?? [])] });
 
 export interface RecallSuite {
 	workspace: Workspace; pika: FakePika; h: Harness;
@@ -39,7 +37,7 @@ export function recallSuite(options: { base?: string; autoStart?: boolean } = {}
 	beforeEach(async () => {
 		env.workspace = await Workspace.create();
 		env.pika = await new FakePika().start(options.base);
-		setCredentials(env.pika.url);
+		env.workspace.enable({ pika: env.pika });
 		if (options.autoStart !== false) env.h = await env.session();
 	});
 	afterEach(async () => {

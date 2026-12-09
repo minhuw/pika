@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { loadRelaySettings } from "../config.ts";
-import { credentialsRegistry } from "../credentials.ts";
+import { type AgentHostContext, createAgentHostContext } from "../../host-context.ts";
+import { checkDaemonAccess, loadRelaySettings } from "../config.ts";
 import { cwdOf, foldSpaces, isConversation, isTopLevelMode, omitUndefined } from "../util.ts";
 import type { RelayConnection } from "./connection.ts";
 import type { ActivePeer, PeerIdentity } from "./peers.ts";
@@ -27,6 +27,7 @@ type Timer = ReturnType<typeof setTimeout>;
 
 export interface RelayState {
 	readonly self: object;
+	readonly host: AgentHostContext;
 	ctx?: ExtensionContext;
 	sessionId?: string;
 	started: boolean; decided: boolean; child: boolean; off: boolean; leaving: boolean; summarizing: boolean; missed: boolean; busy: boolean; toolsRegistered: boolean;
@@ -52,9 +53,9 @@ export interface RelayState {
 	peers?: Map<string, ActivePeer>;
 }
 
-export function createRelayState(): RelayState {
+export function createRelayState(host: AgentHostContext = createAgentHostContext()): RelayState {
 	return {
-		self: {}, started: false, decided: false, child: false, off: false, leaving: false, summarizing: false, missed: false,
+		self: {}, host, started: false, decided: false, child: false, off: false, leaving: false, summarizing: false, missed: false,
 		busy: false, toolsRegistered: false, runHops: 0, ttlSeconds: 300, maxTextBytes: 32 * 1024, reported: {},
 		seen: new Set(), notified: new Set(), sent: [], exchanged: new Map(), unread: new Map(), transcript: new Transcript(),
 		running: new Map(), sideAnswers: [], sideGeneration: 0, roomsGeneration: 0,
@@ -81,7 +82,7 @@ export const waiting = (state: RelayState, peer: string): boolean =>
 	[...state.unread.values()].some((entry) => entry.peer === peer && !entry.soon);
 
 export const sideSettings = (state: RelayState): { on: boolean; afterMs: number } => {
-	const settings = loadRelaySettings();
+	const settings = loadRelaySettings(state.host);
 	return { on: state.sideOverride ?? settings.sideAnswers, afterMs: settings.sideAnswerSeconds * 1000 };
 };
 
@@ -119,16 +120,19 @@ export function firstPrompt(ctx: ExtensionContext): string | undefined {
 /** Pre-connection offline reason; `starting` skips waiting for `decided` (used by child hook). */
 export function blocked(state: RelayState, starting = false): string | undefined {
 	if (process.env.PI_RELAY_DISABLED === "1") return "PI_RELAY_DISABLED=1 is set";
-	if (isConversation()) return "conversations do not connect to relay";
+	if (isConversation(state.host)) return "conversations do not connect to relay";
 	if (!state.started || !state.ctx) return "the session has not started";
 	if (state.child) return "this is a child session (a subagent or Herder step); relay connects only top-level sessions";
 	if (!isTopLevelMode(state.ctx)) return `relay connects only in the TUI and RPC modes, and this session runs in ${state.ctx.mode} mode`;
 	if (!state.decided && !starting) return "the session is still starting";
 	if (state.off) return "relay is off for this session (/relay off); /relay on reconnects it";
-	const current = credentialsRegistry().current;
-	if (!current) return "pika is not configured or is disabled";
 	const cwd = cwdOf(state.ctx);
-	if (current.isExcluded(cwd)) return `${cwd} is excluded by pika's exclude list`;
+	const access = checkDaemonAccess(state.host, cwd);
+	if (!access.ok) {
+		if (access.kind === "excluded") return `${cwd} is excluded by pika's exclude list`;
+		return "pika is not configured or is disabled";
+	}
+	if (!access.daemon.relay) return "relay IPC bridge is not available; relay runs through the hosted pika-node daemon";
 	return undefined;
 }
 
@@ -139,7 +143,6 @@ export function offlineReason(state: RelayState): string | undefined {
 	const connState = state.connection?.state;
 	if (!connState || connState.kind === "closed") return "it is not connected";
 	if (connState.kind === "connecting") return connState.reason ? `it is reconnecting after: ${connState.reason}` : "it is still connecting";
-	if (connState.kind === "retrying") return `${connState.reason}; it retries in ${Math.max(0, Math.ceil((connState.at - Date.now()) / 1000))} s`;
 	if (connState.kind === "stopped") return `${connState.reason}; /relay on retries`;
 	return undefined;
 }

@@ -1,20 +1,52 @@
-import { agentFetch, type AgentServer, formatTransportError, formatUnexpectedHttpError, mapAuthHttpError } from "../../agent-client.ts";
-import { MemoryServerError, timing } from "../client.ts";
+import type { AgentHostContext, DaemonIpcBridge } from "../../../host-context.ts";
+import { withoutCredentials } from "../../util.ts";
+import { formatMemoryTransportError, mapMemoryAuthError, MemoryServerError, timing } from "../client.ts";
 
-/** Server and token that granted the dream lease; used for renew/commit/release even if credentials change later. */
-export type LeaseServer = AgentServer;
+/** Daemon IPC bridge + display URL bound when the dream lease was granted. */
+export interface LeaseServer {
+	daemon: DaemonIpcBridge;
+	serverUrl: string;
+	cwd: string;
+}
 
 class NoAnswer extends Error {}
 
-export async function send<T>(server: LeaseServer, method: "GET" | "POST", path: string, options: { body?: unknown; timeoutMs?: number } = {}): Promise<T> {
-	const result = await agentFetch<T>(server, method, path, { ...options, timeoutMs: options.timeoutMs ?? timing.httpTimeoutMs });
-	if (result.ok) return result.data;
-	if (result.kind === "http") {
-		const message = mapAuthHttpError(result, { readAction: "use agent memory on", includeAdvice: false }) ?? formatUnexpectedHttpError(result);
-		throw new MemoryServerError(message, result.status, result.body);
-	}
-	if (result.kind === "credentials_in_url") throw new Error(formatTransportError(result, "memory"));
-	throw new NoAnswer(formatTransportError(result, "dream"));
+export function leaseServerFromHost(host: AgentHostContext, cwd: string): LeaseServer | undefined {
+	if (!host.daemon) return undefined;
+	return { daemon: host.daemon, serverUrl: host.config.serverUrl ?? "pika server", cwd };
 }
 
-export const outcomeUnknown = (error: unknown): boolean => error instanceof NoAnswer || (error instanceof MemoryServerError && error.status >= 500);
+export async function send<T>(
+	server: LeaseServer,
+	method: "GET" | "POST",
+	path: string,
+	options: {
+		query?: Record<string, string | number | boolean | undefined>;
+		body?: unknown;
+		resolveProjectScope?: boolean;
+		timeoutMs?: number;
+	} = {},
+): Promise<T> {
+	const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+	const res = await server.daemon.agentHttp<T>({
+		method,
+		path: normalizedPath,
+		...(options.query ? { query: options.query } : {}),
+		...(options.body !== undefined ? { body: options.body } : {}),
+		cwd: server.cwd,
+		...(options.resolveProjectScope ? { resolveProjectScope: true } : {}),
+		timeoutMs: options.timeoutMs ?? timing.httpTimeoutMs,
+	});
+	if (res.ok) return res.data as T;
+	if (res.status > 0) {
+		const auth = mapMemoryAuthError(res, server.serverUrl, false);
+		const code = res.code ?? (typeof res.body?.error === "string" ? res.body.error : undefined);
+		const safeUrl = withoutCredentials(server.serverUrl);
+		const message = auth ?? `unexpected HTTP ${res.status}${code ? ` (${code})` : ""} from the pika server at ${safeUrl}.`;
+		throw new MemoryServerError(message, res.status, res.body ?? {});
+	}
+	throw new NoAnswer(formatMemoryTransportError(res, server.serverUrl, "dream"));
+}
+
+export const outcomeUnknown = (error: unknown): boolean =>
+	error instanceof NoAnswer || (error instanceof MemoryServerError && error.status >= 500);

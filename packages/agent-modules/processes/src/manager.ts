@@ -194,8 +194,8 @@ function createManagerCore(options: ManagerOptions) {
 				for (const line of splitter.push(chunk)) if (active(record, run)) handleLine(record, run, line);
 				if (info.attached) record.options.onOutput?.(chunk);
 			};
-			child.stdout.on("data", output(splitters[0]));
-			child.stderr.on("data", output(splitters[1]));
+			child.stdout.on("data", output(splitters[0]!));
+			child.stderr.on("data", output(splitters[1]!));
 
 			if (!plan.disabled) {
 				if (plan.port !== undefined) addProbe(record, run, () => tcpOpen(plan.port!), 500, "port");
@@ -254,7 +254,7 @@ function createManagerCore(options: ManagerOptions) {
 		if (fresh.length && info.urls.length < LIMITS.maxUrls) { info.urls.push(...fresh.slice(0, LIMITS.maxUrls - info.urls.length)); changed(record); }
 		if (run.pending.has("auto-url") && !run.autoProbing && info.urls.length && !run.exited && !run.stopping) {
 			run.autoProbing = true;
-			const port = urlPort(info.urls[0]);
+			const port = urlPort(info.urls[0]!);
 			addProbe(record, run, () => tcpOpen(port), 500, "auto-url");
 		}
 		if (plan.pattern?.test(line)) satisfy(record, run, "pattern");

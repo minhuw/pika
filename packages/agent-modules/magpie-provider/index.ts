@@ -1,5 +1,6 @@
 import type { ApiKeyCredential, Model, Provider, ThinkingLevelMap } from "@earendil-works/pi-ai";
-import { type ExtensionAPI, getAgentDir, readStoredCredential } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionFactory, getAgentDir, readStoredCredential } from "@earendil-works/pi-coding-agent";
+import type { AgentHostContext } from "../host-context.ts";
 import { registerMagpieAutoContinue } from "./auto-continue.ts";
 import { emptyMagpieCatalog, type MagpieCatalogs, sharedMagpieCatalogs } from "./catalog.ts";
 import { loadModelsDevPricing } from "./catalog-pricing.ts";
@@ -262,45 +263,52 @@ export function createMagpieProvider(
 	};
 }
 
-export default async function magpie(pi: ExtensionAPI): Promise<void> {
-	assertNativeCatalog();
-	const preserveScope = () => hasConfiguredModelScope(() => pi.getSettings());
-	const onConn = (c: MagpieSearchConnection | undefined) =>
-		c ? pi.registerMcpServer(MAGPIE_SEARCH_SERVER, magpieSearchConfig(c)) : pi.unregisterMcpServer(MAGPIE_SEARCH_SERVER);
-	const record = (pricing: MagpiePricing) => pi.appendEntry("magpie-pricing", { pricing });
-	const provider = createMagpieProvider(process.env, onConn, record, preserveScope, sharedMagpieCatalogs(getAgentDir()));
-	const credential = readStoredCredential("magpie");
-	if (credential?.type === "api_key")
-		readConfig({ ...process.env, ...credential.env, MAGPIE_API_KEY: credential.key ?? process.env.MAGPIE_API_KEY });
-	try {
-		const offline = ["1", "true", "yes"].includes(process.env.PI_OFFLINE?.toLowerCase() ?? "");
-		const publish = async ({ update }: { update?: () => void }) => (update?.(), true);
-		const ctx = { credential, allowNetwork: false, signal: new AbortController().signal, publish };
-		await provider.refreshModels!(ctx);
-		if (!offline) await provider.refreshModels!({ ...ctx, allowNetwork: true });
-	} catch {
-		/* Optional gateway may be stopped. /model retries and reports discovery errors. */
-	}
-	pi.registerProvider(provider);
-	const handleRefresh: Parameters<ExtensionAPI["registerCommand"]>[1]["handler"] = async (_args, ctx) => {
-		pi.appendEntry("pi-extensions.command", { command: "magpie-refresh", kind: "extension", extension: "magpie-provider" });
+export function createModule(host?: AgentHostContext): ExtensionFactory {
+	return async function magpie(pi: ExtensionAPI): Promise<void> {
+		assertNativeCatalog();
+		const preserveScope = () => hasConfiguredModelScope(() => pi.getSettings());
+		const onConn = (c: MagpieSearchConnection | undefined) =>
+			c ? pi.registerMcpServer(MAGPIE_SEARCH_SERVER, magpieSearchConfig(c)) : pi.unregisterMcpServer(MAGPIE_SEARCH_SERVER);
+		const record = (pricing: MagpiePricing) => pi.appendEntry("magpie-pricing", { pricing });
+		const agentDir = host?.config.agentDir?.trim() || getAgentDir();
+		const provider = createMagpieProvider(process.env, onConn, record, preserveScope, sharedMagpieCatalogs(agentDir, host));
+		const credential = readStoredCredential("magpie");
+		if (credential?.type === "api_key")
+			readConfig({ ...process.env, ...credential.env, MAGPIE_API_KEY: credential.key ?? process.env.MAGPIE_API_KEY });
 		try {
-			const res = await ctx.modelRegistry.refresh({ providers: ["magpie"], allowNetwork: true, force: true, signal: ctx.signal });
-			if (res.aborted) return ctx.ui.notify("Magpie model refresh cancelled.", "warning");
-			if (res.errors.has("magpie")) throw new Error("Magpie refresh failed");
-			const models = ctx.modelRegistry.getAll().filter((m) => m.provider === "magpie");
-			const count = selectMagpiePickerModels(models, preserveScope()).length;
-			const msg = count
-				? `Magpie model list refreshed: ${count} model${count === 1 ? "" : "s"}.`
-				: "No Magpie models available. Configure the gateway with /login magpie, then retry /magpie-refresh.";
-			ctx.ui.notify(msg, count ? "info" : "warning");
+			const offline = ["1", "true", "yes"].includes(process.env.PI_OFFLINE?.toLowerCase() ?? "");
+			const publish = async ({ update }: { update?: () => void }) => (update?.(), true);
+			const ctx = { credential, allowNetwork: false, signal: new AbortController().signal, publish };
+			await provider.refreshModels!(ctx);
+			if (!offline) await provider.refreshModels!({ ...ctx, allowNetwork: true });
 		} catch {
-			const err = "Magpie model refresh failed; check gateway availability, /login magpie credentials, and models.json configuration.";
-			ctx.ui.notify(err, "error");
+			/* Optional gateway may be stopped. /model retries and reports discovery errors. */
 		}
+		pi.registerProvider(provider);
+		const handleRefresh: Parameters<ExtensionAPI["registerCommand"]>[1]["handler"] = async (_args, ctx) => {
+			pi.appendEntry("pi-extensions.command", { command: "magpie-refresh", kind: "extension", extension: "magpie-provider" });
+			try {
+				const res = await ctx.modelRegistry.refresh({ providers: ["magpie"], allowNetwork: true, force: true, signal: ctx.signal });
+				if (res.aborted) return ctx.ui.notify("Magpie model refresh cancelled.", "warning");
+				if (res.errors.has("magpie")) throw new Error("Magpie refresh failed");
+				const models = ctx.modelRegistry.getAll().filter((m) => m.provider === "magpie");
+				const count = selectMagpiePickerModels(models, preserveScope()).length;
+				const msg = count
+					? `Magpie model list refreshed: ${count} model${count === 1 ? "" : "s"}.`
+					: "No Magpie models available. Configure the gateway with /login magpie, then retry /magpie-refresh.";
+				ctx.ui.notify(msg, count ? "info" : "warning");
+			} catch {
+				const err = "Magpie model refresh failed; check gateway availability, /login magpie credentials, and models.json configuration.";
+				ctx.ui.notify(err, "error");
+			}
+		};
+		pi.registerCommand("magpie-refresh", { description: "Refresh Magpie's model list immediately", handler: handleRefresh });
+		registerMagpieCompaction(pi);
+		registerMagpieFast(pi);
+		registerMagpieAutoContinue(pi);
 	};
-	pi.registerCommand("magpie-refresh", { description: "Refresh Magpie's model list immediately", handler: handleRefresh });
-	registerMagpieCompaction(pi);
-	registerMagpieFast(pi);
-	registerMagpieAutoContinue(pi);
+}
+
+export default async function magpie(pi: ExtensionAPI): Promise<void> {
+	await createModule()(pi);
 }

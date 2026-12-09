@@ -8,7 +8,7 @@
  */
 import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
-import { hasActiveProposeOnlyPolicies } from "../../runtime-registry.ts";
+import type { ProposeOnlyPolicyStore } from "../../host-context.ts";
 import type { OrchestrationWorkerWorktree } from "./types.ts";
 import { HERDER_DIR, openVcs, type Vcs } from "./vcs.ts";
 
@@ -242,8 +242,10 @@ export interface WorkerWorktreeLease {
 export interface FinalizeWorkerWorktreeOptions {
 	/** True only when the worker finished cleanly (`status === "done"`). */
 	succeeded: boolean;
-	/** Optional override for tests (defaults to `hasActiveProposeOnlyPolicies()`). */
+	/** Optional override for tests (defaults to `proposeOnly?.hasActive() ?? false`). */
 	proposeOnlyActive?: boolean;
+	/** Optional host propose-only policy store. */
+	proposeOnly?: ProposeOnlyPolicyStore;
 }
 
 export function workerWorktreeBranch(workerId: string): string {
@@ -321,7 +323,7 @@ export function finalizeWorkerWorktree(
 	}
 
 	// Never mutate the user's main checkout while a propose-only policy is active.
-	const proposeOnlyActive = options.proposeOnlyActive ?? hasActiveProposeOnlyPolicies();
+	const proposeOnlyActive = options.proposeOnlyActive ?? options.proposeOnly?.hasActive() ?? false;
 	if (proposeOnlyActive) {
 		return {
 			...baseInfo,

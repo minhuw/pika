@@ -2,26 +2,23 @@
  * Native Pika Bot runtime module (`packages/agent-modules/bot/index.ts`).
  *
  * Headless, RFC-004 compliant extension that:
- * - Reads Bot session metadata from `BotHostBridge` (`Symbol.for("pi-extensions.bot-bridge")`)
+ * - Reads Bot session metadata from `host.botBridge`
  * - Pins the Bot system prompt section at session start (identity, SOUL.md, MEMORY.md,
  *   machine-change awareness, untrusted external data rules, and permission mode)
- * - Publishes `ProposeOnlyPolicy` (`Symbol.for("pi-extensions.propose-only")`) and propagates
- *   runtime policy enforcement to child workers in `propose-only` / `read-only` / `memory_upkeep`
+ * - Publishes `ProposeOnlyPolicy` via `host.proposeOnly` and propagates runtime policy
+ *   enforcement to child workers via `host.childSessionHooks`
  * - Enforces runtime tool permissions in `tool_call`
  * - Registers `bot_report_need` and `bot_update_memory` structured tools
  */
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
+	createAgentHostContext,
+	type AgentHostContext,
 	type BotHostBridge,
 	type BotSessionMetadata,
 	type ChildSessionHook,
-	clearProposeOnlyPolicy,
-	getBotBridge,
-	setProposeOnlyPolicy,
-	setSessionMode,
-	syncNamedChildSessionHook,
-} from "../runtime-registry.ts";
+} from "../host-context.ts";
 import {
 	buildBotSystemPromptSection,
 	checkProposeOnlyShellCommand,
@@ -106,92 +103,93 @@ interface ActiveBotState {
 	readonly publishedProposeOnly: boolean;
 }
 
-export default function botExtension(pi: ExtensionAPI): void {
-	let active: ActiveBotState | undefined;
+export function createModule(host: AgentHostContext = createAgentHostContext()): ExtensionFactory {
+	return function botExtension(pi: ExtensionAPI): void {
+		let active: ActiveBotState | undefined;
 
-	function teardownActive(): void {
-		if (!active) return;
-		if (active.publishedProposeOnly) {
-			clearProposeOnlyPolicy(active.sessionId);
-			setSessionMode(active.sessionId, "propose-only", false);
+		function teardownActive(): void {
+			if (!active) return;
+			if (active.publishedProposeOnly) {
+				host.proposeOnly.clear(active.sessionId);
+				host.sessionModes.set(active.sessionId, "propose-only", false);
+			}
+			if (active.childHook) {
+				host.childSessionHooks.sync(CHILD_HOOK_NAME, active.childHook, false);
+			}
+			active = undefined;
 		}
-		if (active.childHook) {
-			syncNamedChildSessionHook(CHILD_HOOK_NAME, active.childHook, false);
-		}
-		active = undefined;
-	}
 
-	function ensureBound(ctx: ExtensionContext): ActiveBotState | undefined {
-		const bridge: BotHostBridge | undefined = getBotBridge();
-		if (!bridge) {
+		function ensureBound(ctx: ExtensionContext): ActiveBotState | undefined {
+			const bridge: BotHostBridge | undefined = host.botBridge;
+			if (!bridge) {
+				teardownActive();
+				return undefined;
+			}
+			const sessionId = ctx.sessionManager?.getSessionId?.() ?? `bot:${bridge.metadata.botId}`;
+			if (active && active.sessionId === sessionId && active.metadata.botId === bridge.metadata.botId) {
+				return active;
+			}
+
 			teardownActive();
-			return undefined;
-		}
-		const sessionId = ctx.sessionManager?.getSessionId?.() ?? `bot:${bridge.metadata.botId}`;
-		if (active && active.sessionId === sessionId && active.metadata.botId === bridge.metadata.botId) {
+
+			const metadata: BotSessionMetadata = { ...bridge.metadata };
+			const pinnedPrompt = buildBotSystemPromptSection(metadata);
+			const gitInfo = ctx.cwd ? findGitRepoInfo(ctx.cwd) : undefined;
+			const sessionRoot = gitInfo?.toplevel ?? ctx.cwd;
+			const gitCommonDir = gitInfo?.commonDir;
+
+			const shouldPublishProposeOnly =
+				metadata.permissionMode === "propose-only" && metadata.triggerKind !== "memory_upkeep";
+			if (shouldPublishProposeOnly) {
+				host.proposeOnly.set({
+					id: sessionId,
+					...(gitCommonDir ? { commonDir: gitCommonDir } : {}),
+					...(gitInfo?.toplevel ? { toplevel: gitInfo.toplevel } : {}),
+					text: `Bot "${metadata.name}" (@${metadata.slug}) propose-only policy`,
+					since: new Date().toISOString(),
+					checkCommand: (command) => checkProposeOnlyShellCommand(command),
+				});
+				host.sessionModes.set(sessionId, "propose-only", true);
+			}
+
+			let childHook: ChildSessionHook | undefined;
+			const hasToolRestrictions =
+				metadata.tools?.mcp === false || metadata.tools?.web === false || metadata.tools?.memory === false;
+			const shouldGuardChildren =
+				metadata.triggerKind === "memory_upkeep" ||
+				metadata.permissionMode === "read-only" ||
+				metadata.permissionMode === "propose-only" ||
+				hasToolRestrictions;
+			if (shouldGuardChildren) {
+				childHook = {
+					name: CHILD_HOOK_NAME,
+					extensionFactory: (childPi) => {
+						childPi.on("tool_call", (event, childCtx) =>
+							evaluateBotToolCall({
+								toolName: event.toolName,
+								input: event.input,
+								cwd: childCtx.cwd,
+								metadata,
+								sessionRoot,
+								gitCommonDir,
+							}),
+						);
+					},
+				};
+				host.childSessionHooks.sync(CHILD_HOOK_NAME, childHook, true);
+			}
+
+			active = {
+				sessionId,
+				metadata,
+				pinnedPrompt,
+				sessionRoot,
+				gitCommonDir,
+				childHook,
+				publishedProposeOnly: shouldPublishProposeOnly,
+			};
 			return active;
 		}
-
-		teardownActive();
-
-		const metadata: BotSessionMetadata = { ...bridge.metadata };
-		const pinnedPrompt = buildBotSystemPromptSection(metadata);
-		const gitInfo = ctx.cwd ? findGitRepoInfo(ctx.cwd) : undefined;
-		const sessionRoot = gitInfo?.toplevel ?? ctx.cwd;
-		const gitCommonDir = gitInfo?.commonDir;
-
-		const shouldPublishProposeOnly =
-			metadata.permissionMode === "propose-only" && metadata.triggerKind !== "memory_upkeep";
-		if (shouldPublishProposeOnly) {
-			setProposeOnlyPolicy({
-				id: sessionId,
-				...(gitCommonDir ? { commonDir: gitCommonDir } : {}),
-				...(gitInfo?.toplevel ? { toplevel: gitInfo.toplevel } : {}),
-				text: `Bot "${metadata.name}" (@${metadata.slug}) propose-only policy`,
-				since: new Date().toISOString(),
-				checkCommand: (command) => checkProposeOnlyShellCommand(command),
-			});
-			setSessionMode(sessionId, "propose-only", true);
-		}
-
-		let childHook: ChildSessionHook | undefined;
-		const hasToolRestrictions =
-			metadata.tools?.mcp === false || metadata.tools?.web === false || metadata.tools?.memory === false;
-		const shouldGuardChildren =
-			metadata.triggerKind === "memory_upkeep" ||
-			metadata.permissionMode === "read-only" ||
-			metadata.permissionMode === "propose-only" ||
-			hasToolRestrictions;
-		if (shouldGuardChildren) {
-			childHook = {
-				name: CHILD_HOOK_NAME,
-				extensionFactory: (childPi) => {
-					childPi.on("tool_call", (event, childCtx) =>
-						evaluateBotToolCall({
-							toolName: event.toolName,
-							input: event.input,
-							cwd: childCtx.cwd,
-							metadata,
-							sessionRoot,
-							gitCommonDir,
-						}),
-					);
-				},
-			};
-			syncNamedChildSessionHook(CHILD_HOOK_NAME, childHook, true);
-		}
-
-		active = {
-			sessionId,
-			metadata,
-			pinnedPrompt,
-			sessionRoot,
-			gitCommonDir,
-			childHook,
-			publishedProposeOnly: shouldPublishProposeOnly,
-		};
-		return active;
-	}
 
 	pi.on("session_start", (_event, ctx) => {
 		ensureBound(ctx);
@@ -233,7 +231,7 @@ export default function botExtension(pi: ExtensionAPI): void {
 		promptSnippet: "Report an approval, code proposal, suggestion, or question to the user's Needs you inbox",
 		parameters: ReportNeedParameters,
 		async execute(_toolCallId, params) {
-			const bridge = getBotBridge();
+			const bridge = host.botBridge;
 			if (!bridge) {
 				throw new Error("BotHostBridge is not available in this session.");
 			}
@@ -286,7 +284,7 @@ export default function botExtension(pi: ExtensionAPI): void {
 				);
 			}
 
-			const bridge = getBotBridge();
+			const bridge = host.botBridge;
 			if (!bridge) {
 				throw new Error("BotHostBridge is not available in this session.");
 			}
@@ -314,4 +312,9 @@ export default function botExtension(pi: ExtensionAPI): void {
 			};
 		},
 	});
+	};
+}
+
+export default function botExtension(pi: ExtensionAPI): void {
+	createModule()(pi);
 }

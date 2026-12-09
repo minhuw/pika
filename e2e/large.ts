@@ -56,7 +56,7 @@ export async function ingestSession(baseUrl: string, token: string, session: Lar
 			client: { host: "desktop", pikaVersion: "e2e" },
 			streams: [{ key: `session:${session.id}`, kind: "session", offset, lines, path: `/home/dev/.pi/agent/sessions/${session.id}.jsonl` }],
 		});
-		const response = await fetch(`${baseUrl}/api/ingest/v1/batch`, {
+		const response = await fetch(`${baseUrl}/api/node/ingest/batch`, {
 			method: "POST",
 			headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "content-encoding": "gzip" },
 			body: gzipSync(body),

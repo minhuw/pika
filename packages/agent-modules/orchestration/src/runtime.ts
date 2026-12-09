@@ -7,7 +7,7 @@
  * - Per-role model & thinking overrides
  * - Live steering (`steer()`), session resume (`resume()` with fresh executionId), cascading `stop()`
  * - `pi-extensions.session-link` JSONL entries (`kind: "subagent" | "herder-step"`)
- * - Child session hook propagation (`getChildSessionHooks()`)
+ * - Child session hook propagation (`host.childSessionHooks.list()`)
  * - Built-in `isolation: "worktree"` via `WorktreePool` with conflict-free auto-land
  * - Turn-boundary / idle completion notifications via `CompletionOutbox`
  */
@@ -30,8 +30,8 @@ import {
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { AgentHostContext } from "../../host-context.ts";
 import { isOrchestrationWorkerActive } from "../../orchestration-contract.ts";
-import { getChildSessionHooks } from "../../runtime-registry.ts";
 import { CompletionOutbox, type OutboxMessage } from "./outbox.ts";
 import { allowedToolsForRole, isCouncilRoleName, loadRoles, readModelOverrides, resolveRole } from "./roles.ts";
 import {
@@ -95,6 +95,7 @@ export type WorkerLifecycleEvent =
 
 export interface WorkerRuntimeOptions {
 	maxDepth?: number;
+	host?: AgentHostContext;
 	executor?: WorkerSessionExecutor;
 	/** Optional custom worktree handlers for deterministic unit testing. */
 	acquireWorktree?: (repoCwd: string, workerId: string) => WorkerWorktreeLease;
@@ -366,6 +367,7 @@ function cloneWorker(w: OrchestrationWorker): OrchestrationWorker {
 
 export class WorkerRuntime {
 	readonly maxDepth: number;
+	readonly host?: AgentHostContext;
 	private readonly records = new Map<string, WorkerRecord>();
 	private readonly listeners = new Set<(event: WorkerLifecycleEvent) => void>();
 	private readonly channels = new Map<string, SessionNotificationChannel>();
@@ -377,6 +379,7 @@ export class WorkerRuntime {
 
 	constructor(options: WorkerRuntimeOptions = {}) {
 		this.maxDepth = options.maxDepth ?? DEFAULT_MAX_DEPTH;
+		this.host = options.host;
 		this.executor = options.executor ?? ((ctx) => this.executePiSession(ctx));
 		this.acquireWorktreeFn = options.acquireWorktree ?? acquireWorkerWorktree;
 		this.finalizeWorktreeFn = options.finalizeWorktree ?? finalizeWorkerWorktree;
@@ -916,7 +919,10 @@ export class WorkerRuntime {
 
 			let worktreeResult: OrchestrationWorkerWorktree | undefined;
 			if (worktreeLease) {
-				worktreeResult = this.finalizeWorktreeFn(worktreeLease, { succeeded: finalStatus === "done" });
+				worktreeResult = this.finalizeWorktreeFn(worktreeLease, {
+					succeeded: finalStatus === "done",
+					proposeOnly: this.host?.proposeOnly,
+				});
 				record.worker.worktree = worktreeResult;
 			}
 
@@ -962,7 +968,10 @@ export class WorkerRuntime {
 			let worktreeResult: OrchestrationWorkerWorktree | undefined;
 			if (worktreeLease) {
 				try {
-					worktreeResult = this.finalizeWorktreeFn(worktreeLease, { succeeded: false });
+					worktreeResult = this.finalizeWorktreeFn(worktreeLease, {
+						succeeded: false,
+						proposeOnly: this.host?.proposeOnly,
+					});
 					record.worker.worktree = worktreeResult;
 				} catch {
 					// Preserve best-effort worktree info.
@@ -1040,7 +1049,10 @@ export class WorkerRuntime {
 			if (!session) {
 				createdFresh = true;
 				const agentDir = request.agentDir ?? getAgentDir();
-				const hooks: InlineExtension[] = getChildSessionHooks().map((h) => ({ name: h.name, factory: h.extensionFactory }));
+				const hooks: InlineExtension[] = (this.host?.childSessionHooks.list() ?? []).map((h) => ({
+					name: h.name,
+					factory: h.extensionFactory,
+				}));
 				const baseTools = allowedToolsForRole(role.write, role.tools);
 				const canNest =
 					(request.depth ?? 0) < this.maxDepth &&

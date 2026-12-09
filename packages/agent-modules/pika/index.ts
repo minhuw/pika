@@ -1,54 +1,53 @@
-import { join } from "node:path";
-import { type ExtensionAPI, type ExtensionContext, getAgentDir, VERSION } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import {
-	type ChildSessionHook, getHostConfig, getOrCreateChildSessionHooks, getOrCreateProcessSingleton, RUNTIME_REGISTRY_KEYS, type RuntimeSessionKind,
-} from "../runtime-registry.ts";
-import { boardExtension } from "./board.ts";
+	type AgentHostContext,
+	type ChildSessionHook,
+	createAgentHostContext,
+	type DaemonIngestStatus,
+	type RuntimeSessionKind,
+} from "../host-context.ts";
 import { isAssistant, SessionCapture, type TimingEntryDraft } from "./capture.ts";
 import { type ConfigResult, isExcluded, loadConfig } from "./config.ts";
-import { publishCredentials } from "./credentials.ts";
 import memoryExtension from "./memory/index.ts";
 import { projectCommand, projectExtension } from "./project.ts";
 import recallExtension from "./recall/index.ts";
 import relayExtension from "./relay/index.ts";
 import { type RepositoryInfo, resolveRepository } from "./repository.ts";
-import { acquireUploader, currentUploader, releaseUploader, type Uploader, type UploaderOptions } from "./uploader.ts";
 import { usageExtension } from "./usage.ts";
-import { completeSubcommand, cwdOf, errorText, isChildLink, SESSION_LINK_TYPE } from "./util.ts";
+import { completeSubcommand, cwdOf, isChildLink, isRecord, SESSION_LINK_TYPE } from "./util.ts";
 
-export const CHILD_SESSION_HOOKS = RUNTIME_REGISTRY_KEYS.childSessionHooks;
 export { SESSION_LINK_TYPE };
 export const SESSION_KIND_TYPE = "pi-extensions.session-kind";
 export type { ChildSessionHook };
 
-const SHUTDOWN_FLUSH_MS = 2_000;
 const USAGE = "Usage: /pika [status|project]";
 const SUBCOMMANDS = ["status", "project"];
-const SHARED = Symbol.for("pi-extensions.pika");
+const CAPTURE_STATE_KEY = "pika.capture";
 
-interface Shared {
+interface SharedCaptureState {
 	members: Set<object>;
 	hook?: ChildSessionHook;
 	captures: Map<string, SessionCapture>;
 	excluded: Set<string>;
 }
 
-const shared = (): Shared =>
-	getOrCreateProcessSingleton<Shared>(SHARED, () => ({
-		members: new Set(), captures: new Map(), excluded: new Set(),
+const shared = (host: AgentHostContext): SharedCaptureState =>
+	host.getOrCreateState<SharedCaptureState>(CAPTURE_STATE_KEY, () => ({
+		members: new Set(),
+		captures: new Map(),
+		excluded: new Set(),
 	}));
-const hooks = (): Set<ChildSessionHook> => getOrCreateChildSessionHooks();
 
-export function sessionKindOf(ctx?: ExtensionContext): RuntimeSessionKind {
-	const configured = getHostConfig()?.sessionKind;
-	if (configured === "conversation" || configured === "agent") return configured;
+export function sessionKindOf(ctx?: ExtensionContext, host?: AgentHostContext): RuntimeSessionKind {
+	const configured = host?.config.sessionKind;
+	if (configured === "conversation" || configured === "agent" || configured === "bot") return configured;
 	if (ctx) {
 		const entries = ctx.sessionManager.getEntries();
 		for (let i = entries.length - 1; i >= 0; i--) {
 			const entry = entries[i];
 			if (entry?.type === "custom" && entry.customType === SESSION_KIND_TYPE) {
 				const kind = (entry.data as { kind?: unknown } | undefined)?.kind;
-				if (kind === "conversation" || kind === "agent") return kind;
+				if (kind === "conversation" || kind === "agent" || kind === "bot") return kind;
 			}
 		}
 	}
@@ -69,20 +68,25 @@ function latestSnapshotHash(ctx: ExtensionContext): string | undefined {
 	return undefined;
 }
 
+export function createModule(host: AgentHostContext = createAgentHostContext()): ExtensionFactory {
+	return function pikaExtension(pi: ExtensionAPI): void {
+		const capture = captureExtension(pi, host);
+		projectExtension(pi, capture.refresh, host);
+		relayExtension(pi, host);
+		recallExtension(pi, host);
+		memoryExtension(pi, host);
+		usageExtension(pi);
+	};
+}
+
 export default function pikaExtension(pi: ExtensionAPI): void {
-	boardExtension(pi, { captured: (id) => shared().captures.has(id), noteError: (message) => currentUploader()?.noteError(message) });
-	const capture = captureExtension(pi);
-	projectExtension(pi, capture.refresh);
-	relayExtension(pi);
-	recallExtension(pi);
-	memoryExtension(pi);
-	usageExtension(pi);
+	createModule(createAgentHostContext())(pi);
 }
 
 export interface Capture { refresh(ctx: ExtensionContext): Promise<void> }
 
-/** Uploads every session entry with inline timing + context snapshots; the only part child sessions get through the hook. */
-export function captureExtension(pi: ExtensionAPI): Capture {
+/** Emits inline timing + context snapshots and notifies daemon-owned ingest over IPC; also propagated to child sessions. */
+export function captureExtension(pi: ExtensionAPI, host: AgentHostContext = createAgentHostContext()): Capture {
 	const self = {};
 	let config: ConfigResult | undefined;
 	let joined = false;
@@ -90,48 +94,40 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 	let skipped: string | undefined;
 	let excludedKeys: string[] = [];
 
-	const guard = (fn: () => void) => { try { fn(); } catch (error) { currentUploader()?.noteError(`capture: ${errorText(error)}`); } };
+	const guard = (fn: () => void) => {
+		try { fn(); } catch { /* capture never disrupts agent turns */ }
+	};
 	const owned = (ctx: ExtensionContext): SessionCapture | undefined => {
 		if (!joined) return undefined;
-		const capture = shared().captures.get(ctx.sessionManager.getSessionId());
+		const capture = shared(host).captures.get(ctx.sessionManager.getSessionId());
 		return capture?.owner === self ? capture : undefined;
 	};
 	const withOwned = (ctx: ExtensionContext, fn: (capture: SessionCapture) => void) => guard(() => { const c = owned(ctx); if (c) fn(c); });
 	const enabledConfig = () => (config?.enabled ? config.config : undefined);
-	const uploaderOptions = (): UploaderOptions => {
-		const { url, token, spoolDir } = enabledConfig()!;
-		return { url, token, dir: spoolDir ?? join(getAgentDir(), "pika"), piVersion: VERSION };
-	};
 
-	function enroll(): Uploader {
-		const state = shared();
-		const uploader = acquireUploader(uploaderOptions());
+	function enroll(): void {
+		const state = shared(host);
 		if (!joined) {
 			joined = true;
 			state.members.add(self);
-			hooks().add((state.hook ??= { name: "pika", extensionFactory: (child) => { captureExtension(child); } }));
+			host.childSessionHooks.add((state.hook ??= { name: "pika", extensionFactory: (child) => { captureExtension(child, host); } }));
 		}
-		return uploader;
 	}
 
-	async function leave(): Promise<void> {
+	function leave(): void {
 		if (!joined) return;
 		joined = false;
-		const state = shared();
+		const state = shared(host);
 		state.members.delete(self);
 		if (state.members.size > 0) return;
-		if (state.hook) hooks().delete(state.hook);
-		const uploader = currentUploader();
-		if (!uploader) return;
-		await uploader.drain(SHUTDOWN_FLUSH_MS);
-		if (shared().members.size === 0) await releaseUploader(uploader);
+		if (state.hook) host.childSessionHooks.delete(state.hook);
 	}
 
 	function exclusion(ctx: ExtensionContext): string | undefined {
 		const manager = ctx.sessionManager;
 		const cwd = cwdOf(ctx);
 		if (isExcluded(cwd, enabledConfig()?.exclude ?? [])) return `${cwd} is excluded`;
-		const excluded = shared().excluded;
+		const excluded = shared(host).excluded;
 		const parent = manager.getHeader()?.parentSession;
 		if (parent && excluded.has(parent)) return "its parent session is excluded";
 		for (const entry of manager.getEntries()) {
@@ -144,7 +140,7 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 		return undefined;
 	}
 
-	function sessionMeta(ctx: ExtensionContext, repository: RepositoryInfo, isConv = sessionKindOf(ctx) === "conversation"): Record<string, unknown> {
+	function sessionMeta(ctx: ExtensionContext, repository: RepositoryInfo, isConv = sessionKindOf(ctx, host) === "conversation"): Record<string, unknown> {
 		const manager = ctx.sessionManager;
 		const parentSession = manager.getHeader()?.parentSession;
 		return { sessionId: manager.getSessionId(), cwd: cwdOf(ctx), ...(parentSession ? { parentSession } : {}), ...(isConv ? { kind: "conversation" } : repository) };
@@ -155,53 +151,60 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 		const id = manager.getSessionId();
 		const file = manager.getSessionFile();
 		if (!file) { skipped = "this session has no session file"; return; }
-		const captures = shared().captures;
+		const captures = shared(host).captures;
 		const existing = captures.get(id);
 		if (existing) { existing.owner = self; return; }
 		const key = `session:${id}`;
 		const capture = new SessionCapture(id, key, self, (snapshot) => pi.appendEntry("pi-extensions.context-snapshot", snapshot));
 		capture.seedSnapshotHash(latestSnapshotHash(ctx));
 		captures.set(id, capture);
-		const isConv = sessionKindOf(ctx) === "conversation";
-		capture.opened = (isConv ? Promise.resolve<RepositoryInfo>({}) : resolveRepository(cwdOf(ctx)))
+		const isConv = sessionKindOf(ctx, host) === "conversation";
+		const cwd = cwdOf(ctx);
+		capture.opened = (isConv ? Promise.resolve<RepositoryInfo>({}) : resolveRepository(cwd))
 			.then((repository) => {
-				if (shared().captures.get(id) !== capture) return;
-				void currentUploader()?.openStream({ key, kind: "session", path: file, meta: sessionMeta(ctx, repository, isConv) });
+				if (shared(host).captures.get(id) !== capture) return;
+				host.daemon?.ingest?.openStream({
+					sessionId: id,
+					sessionFile: file,
+					cwd,
+					meta: sessionMeta(ctx, repository, isConv),
+				});
 			})
-			.catch((error: unknown) => currentUploader()?.noteError(`capture: ${errorText(error)}`));
+			.catch(() => undefined);
 	}
 
 	async function refresh(ctx: ExtensionContext): Promise<void> {
 		const capture = owned(ctx);
 		if (!capture) return;
 		await capture.opened;
-		const isConv = sessionKindOf(ctx) === "conversation";
+		const isConv = sessionKindOf(ctx, host) === "conversation";
 		const repository = isConv ? {} : await resolveRepository(cwdOf(ctx));
-		if (shared().captures.get(capture.sessionId) !== capture) return;
-		await currentUploader()?.setMeta(capture.key, sessionMeta(ctx, repository, isConv));
+		if (shared(host).captures.get(capture.sessionId) !== capture) return;
+		host.daemon?.ingest?.setMeta({ sessionId: capture.sessionId, meta: sessionMeta(ctx, repository, isConv) });
 	}
 
 	function stampSessionKind(ctx: ExtensionContext): void {
-		if (getHostConfig()?.sessionKind !== "conversation" || isChildLink(ctx)) return;
+		if (host.config.sessionKind !== "conversation" || isChildLink(ctx)) return;
 		const stamped = ctx.sessionManager.getEntries().some((e) => e.type === "custom" && e.customType === SESSION_KIND_TYPE && (e.data as { kind?: unknown } | undefined)?.kind === "conversation");
 		if (!stamped) pi.appendEntry(SESSION_KIND_TYPE, { kind: "conversation" });
 	}
 
 	function attach(ctx: ExtensionContext): void {
-		config = loadConfig();
-		publishCredentials(config);
+		config = loadConfig(host);
 		if (!config.enabled) return;
 		sessionId = ctx.sessionManager.getSessionId();
 		skipped = exclusion(ctx);
 		if (skipped) {
 			const file = ctx.sessionManager.getSessionFile();
 			excludedKeys = file ? [sessionId, file] : [sessionId];
-			for (const key of excludedKeys) shared().excluded.add(key);
+			for (const key of excludedKeys) shared(host).excluded.add(key);
 			return;
 		}
 		enroll();
 		start(ctx);
 	}
+
+	const pokeStream = (capture: SessionCapture) => host.daemon?.ingest?.poke(capture.sessionId);
 
 	pi.on("session_start", (_event, ctx) => {
 		guard(() => { stampSessionKind(ctx); attach(ctx); });
@@ -211,18 +214,18 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 	pi.on("after_provider_response", (_event, ctx) => withOwned(ctx, (c) => c.onResponse()));
 	// Hot path per streamed token: skip `guard` closure.
 	pi.on("message_update", (event, ctx) => {
-		try { owned(ctx)?.onUpdate(event.message, event.assistantMessageEvent.type); } catch (e) { currentUploader()?.noteError(`capture: ${errorText(e)}`); }
+		try { owned(ctx)?.onUpdate(event.message, event.assistantMessageEvent.type); } catch { /* ignore */ }
 	});
-	pi.on("message_end", (event, ctx) => withOwned(ctx, (c) => { if (isAssistant(event.message)) c.onAssistant(event.message); currentUploader()?.poke(); }));
+	pi.on("message_end", (event, ctx) => withOwned(ctx, (c) => { if (isAssistant(event.message)) c.onAssistant(event.message); pokeStream(c); }));
 
-	const poke = (_event: unknown, ctx: ExtensionContext) => withOwned(ctx, () => currentUploader()?.poke());
-	const resetSnapshotAndPoke = (_event: unknown, ctx: ExtensionContext) => withOwned(ctx, (c) => { c.resetSnapshot(); currentUploader()?.poke(); });
+	const poke = (_event: unknown, ctx: ExtensionContext) => withOwned(ctx, (c) => pokeStream(c));
+	const resetSnapshotAndPoke = (_event: unknown, ctx: ExtensionContext) => withOwned(ctx, (c) => { c.resetSnapshot(); pokeStream(c); });
 	pi.on("turn_end", (event, ctx) => {
 		let timingEntry: TimingEntryDraft | undefined;
-		withOwned(ctx, (c) => { timingEntry = c.onTurnEnd(event); currentUploader()?.poke(); });
+		withOwned(ctx, (c) => { timingEntry = c.onTurnEnd(event); pokeStream(c); });
 		return timingEntry ? { entries: [...event.entries, timingEntry] } : undefined;
 	});
-	pi.on("agent_end", (_event, ctx) => withOwned(ctx, (c) => { c.settle(); currentUploader()?.poke(); }));
+	pi.on("agent_end", (_event, ctx) => withOwned(ctx, (c) => { c.settle(); pokeStream(c); }));
 	pi.on("session_compact", resetSnapshotAndPoke);
 	pi.on("session_tree", resetSnapshotAndPoke);
 	pi.on("session_info_changed", poke);
@@ -231,22 +234,36 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 		const opening = owned(ctx)?.opened;
 		if (opening) await opening;
 		guard(() => {
-			for (const key of excludedKeys) shared().excluded.delete(key);
+			for (const key of excludedKeys) shared(host).excluded.delete(key);
 			excludedKeys = [];
 			const capture = owned(ctx);
 			if (!capture) return;
-			shared().captures.delete(capture.sessionId);
-			void currentUploader()?.closeStream(capture.key);
+			shared(host).captures.delete(capture.sessionId);
+			host.daemon?.ingest?.closeStream(capture.sessionId);
 			capture.settle();
 		});
-		try { await leave(); } catch (error) { currentUploader()?.noteError(`shutdown: ${errorText(error)}`); }
+		leave();
 	});
 
 	pi.events.on("herder:run", (payload) => guard(() => {
-		if (!joined) return;
-		const runDir = (payload as { runDir?: unknown } | undefined)?.runDir;
-		if (typeof runDir === "string" && isExcluded(runDir, enabledConfig()?.exclude ?? [])) return;
-		currentUploader()?.herderRun(payload);
+		if (!joined || !isRecord(payload)) return;
+		const runId = typeof payload.runId === "string" ? payload.runId : "";
+		const journalPath = typeof payload.journalPath === "string" ? payload.journalPath : "";
+		if (!runId || !journalPath) return;
+		const runDir = typeof payload.runDir === "string" ? payload.runDir : undefined;
+		if (runDir && isExcluded(runDir, enabledConfig()?.exclude ?? [])) return;
+		const goalPath = typeof payload.goalPath === "string" ? payload.goalPath : undefined;
+		const planPath = typeof payload.planPath === "string" ? payload.planPath : undefined;
+		const meta: Record<string, unknown> = {};
+		if (typeof payload.repo === "string" && payload.repo) meta.repo = payload.repo;
+		if (typeof payload.title === "string") meta.title = payload.title;
+		host.daemon?.ingest?.herderRun({
+			runId,
+			journalPath,
+			...(goalPath ? { goalPath } : {}),
+			...(planPath ? { planPath } : {}),
+			...(Object.keys(meta).length ? { meta } : {}),
+		});
 	}));
 
 	pi.registerCommand("pika", {
@@ -255,9 +272,14 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 		handler: async (args, ctx) => {
 			pi.appendEntry("pi-extensions.command", { command: "pika", kind: "extension", extension: "pika" });
 			const [command = "status", ...rest] = args.trim().split(/\s+/).filter(Boolean);
-			if (command === "status" && !rest.length) ctx.ui.notify(statusText(config ?? loadConfig(), joined, sessionId, skipped), "info");
-			else if (command === "project" && !rest.length) await projectCommand(ctx, refresh);
-			else ctx.ui.notify(USAGE, "error");
+			if (command === "status" && !rest.length) {
+				const ingestStatus = await host.daemon?.ingest?.status().catch(() => undefined);
+				ctx.ui.notify(statusText(config ?? loadConfig(host), joined, sessionId, skipped, ingestStatus), "info");
+			} else if (command === "project" && !rest.length) {
+				await projectCommand(ctx, refresh, host);
+			} else {
+				ctx.ui.notify(USAGE, "error");
+			}
 		},
 	});
 
@@ -266,23 +288,25 @@ export function captureExtension(pi: ExtensionAPI): Capture {
 
 const bytes = (v: number): string => (v < 1024 ? `${v} B` : v < 1024 * 1024 ? `${(v / 1024).toFixed(1)} KiB` : `${(v / 1024 / 1024).toFixed(1)} MiB`);
 
-export function statusText(config: ConfigResult, joined: boolean, sessionId: string | undefined, skipped: string | undefined): string {
+export function statusText(
+	config: ConfigResult,
+	joined: boolean,
+	sessionId: string | undefined,
+	skipped: string | undefined,
+	ingestStatus?: DaemonIngestStatus,
+): string {
 	if (!config.enabled) return `pika is disabled: ${config.reason}.`;
-	const status = currentUploader()?.status();
 	const lines = [
 		`pika is enabled${joined ? "" : " (not started in this session)"}.`,
-		`Server: ${config.config.url}`,
+		`Server: ${ingestStatus?.serverUrl ?? config.config.serverUrl ?? "connected via pika-node"}`,
 		`This session: ${skipped ? `not captured, ${skipped}` : sessionId ? `captured as session:${sessionId}` : "not started"}`,
 	];
-	if (status) {
+	if (ingestStatus) {
 		lines.push(
-			`Queued: ${status.queuedItems} item(s), ${bytes(status.queuedBytes)}`,
-			`Last successful upload: ${status.lastSuccess ?? "never"}`,
-			`Last error: ${status.lastError ?? "none"}`,
+			`Daemon ingest: ${ingestStatus.state} (${ingestStatus.trackedStreams} stream(s), ${bytes(ingestStatus.pendingBytes)} pending)`,
+			`Last successful upload: ${ingestStatus.lastUploadedAt ? new Date(ingestStatus.lastUploadedAt).toISOString() : "never"}`,
+			`Last error: ${ingestStatus.lastError ?? "none"}`,
 		);
-		if (status.halted) lines.push(`Stopped: ${status.halted}`);
-		if (status.parked.items) lines.push(`Parked, too large for the server: ${status.parked.items} item(s), ${bytes(status.parked.bytes)} in ${status.parked.dir}`);
-		for (const stream of status.stoppedStreams) lines.push(`Stream ${stream.key} stopped: ${stream.reason}`);
 	}
 	return lines.join("\n");
 }

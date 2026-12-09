@@ -1,24 +1,33 @@
 /**
- * Multiplexed `/api/relay/v2/connect` daemon client (RFC-004 §3.2.4):
- * - Single WebSocket (`Bearer pkn_`) per node; `agent-host` workers open 0 direct Relay sockets.
- * - `64 KiB`-batched `session.upsert` (up to `512` catalog sessions), `session.remove`, `send`, `message`, `ack`.
+ * Multiplexed Relay, catalog, workspace-sync, and Swarm Board controller over the single
+ * `/api/node/ws` daemon WebSocket (Wave 2 — shares `Link`'s transport, zero second WebSockets):
+ * - `64 KiB`-batched `agent.sync` & `session.upsert` (up to `512` catalog sessions), `session.remove`,
+ *   `send`, `deliver`/`message`, `ack`, `board_update`, `room.join`/`room.leave`, `workspace.sync`.
  * - Wakes hibernated sessions on BOTH 1:1 `toSessionId` messages and room `@mentions`.
  * - Persists `(sessionId, messageId)` in `$PIKA_NODE_HOME/run/relay-dedupe.json` and sends `ack` ONLY AFTER
  *   durable receipt commit (restart-safe: neither drops nor double-runs turns).
+ * - Publishes Swarm Board snapshots (`board_update`) directly from daemon-observed `orchestration_state`
+ *   events with per-session coalescing (~1 s) and immediate flush on hibernate/shutdown.
  * - Unsubscribes room wakeups on `agent.archive({ archived: true })` unless `pinned === true`.
  */
 import { existsSync, readFileSync } from "node:fs";
-import WebSocket from "ws";
-import { LIMITS, utf8Length, type AgentKind } from "@pika/protocol/protocol";
+import type { DaemonAgentHttpResponse } from "@pika/agent-modules/host-context";
+import {
+	LIMITS,
+	utf8Length,
+	type AgentKind,
+	type NodeWelcome,
+	type OrchestrationBoardCard,
+} from "@pika/protocol/protocol";
 import type { CatalogAgentRecord, RelayWorkerBridge, WorkspaceAssignmentUpdate } from "./agent.ts";
 import { writeAtomic, type Paths } from "./paths.ts";
 import type { ServerConfig } from "./store.ts";
 
 export const MAX_RELAY_UPSERT_BATCH_BYTES = 64 * 1024;
 export const MAX_RELAY_DEDUPE_ENTRIES = 10_000;
-const MAX_BACKOFF_MS = 60_000;
-const PING_INTERVAL_MS = 20_000;
+export const BOARD_UPDATE_THROTTLE_MS = 1_000;
 const MANAGED_ROOM_RE = /^#?(?:ws|proj)-/i;
+const TERMINAL_WS_CODES = new Set([4401, 4403, 4410]);
 
 export interface RelayCatalogEntry {
 	sessionId: string;
@@ -82,9 +91,12 @@ export interface RelayClientOptions {
 	 * Applies authoritative `workspace.sync` / `agent.sync` Workspace assignments pushed by the hub (RFC-008 §4.2).
 	 */
 	onWorkspaceSync?: (updates: WorkspaceAssignmentUpdate[]) => void;
+	/** Underlying multiplexed `/api/node/ws` frame sender (typically `frame => link.sendRaw(frame)`). */
+	sendRaw?: (frame: Record<string, unknown>) => boolean;
+	/** Optional override for per-session Swarm Board publish throttle in ms (default 1000 ms). */
+	boardThrottleMs?: number;
+	fetchFn?: typeof fetch;
 	log?: (line: string) => void;
-	/** Optional override for tests (e.g. shorter ping interval). */
-	pingIntervalMs?: number;
 }
 
 interface WorkerRelayHandle {
@@ -92,6 +104,16 @@ interface WorkerRelayHandle {
 	sessionId: string;
 	sendFrame: (frame: Record<string, unknown>) => void;
 	sendClose: (code?: number, reason?: string) => void;
+	sendState?: (online: boolean) => void;
+	sendUnsupported?: (reason: string) => void;
+}
+
+interface BoardPublishState {
+	lastSentJson?: string;
+	lastSentAt: number;
+	pendingCards?: readonly OrchestrationBoardCard[];
+	pendingJson?: string;
+	timer?: ReturnType<typeof setTimeout>;
 }
 
 /** Whether `room` uses a server-managed Workspace (`ws-*`) or Project (`proj-*`) prefix (RFC-008 §4.2). */
@@ -120,7 +142,7 @@ export function sanitizeSessionUpsertFrame(frame: Record<string, unknown>): Reco
 	return { ...frame, sessions };
 }
 
-/** Converts catalog coding-Agent records to Relay v2 `session.upsert` entries (excluding Conversations, Bots, and managed rooms). */
+/** Converts catalog coding-Agent records to Relay `session.upsert` entries (excluding Conversations, Bots, and managed rooms). */
 export function toRelayCatalogEntries(records: readonly CatalogAgentRecord[]): RelayCatalogEntry[] {
 	return records
 		.filter((rec) => rec.kind !== "conversation" && rec.kind !== "bot")
@@ -135,7 +157,7 @@ export function toRelayCatalogEntries(records: readonly CatalogAgentRecord[]): R
 		}));
 }
 
-/** Converts a catalog record to a Relay v2 `agent.upsert` / `agent.sync` entry (RFC-008 §4.2). */
+/** Converts a catalog record to a Relay `agent.upsert` / `agent.sync` entry (RFC-008 §4.2). */
 export function toRelayAgentSyncEntry(record: CatalogAgentRecord): RelayAgentSyncEntry {
 	const kind: AgentKind = record.kind === "conversation" ? "conversation" : record.kind === "bot" ? "bot" : "agent";
 	const seen = new Set<string>();
@@ -208,9 +230,13 @@ export function parseWorkspaceSyncUpdates(frame: Record<string, unknown>): Works
 		}
 	};
 	parseRecord(frame);
-	const assignments = frame.assignments;
-	if (Array.isArray(assignments)) {
-		for (const item of assignments) {
+	const list = Array.isArray(frame.assignments)
+		? frame.assignments
+		: Array.isArray(frame.updates)
+			? frame.updates
+			: undefined;
+	if (list) {
+		for (const item of list) {
 			if (item && typeof item === "object" && !Array.isArray(item)) parseRecord(item as Record<string, unknown>);
 		}
 	}
@@ -285,19 +311,22 @@ export class RelayDedupeLog {
 export class RelayV2Client {
 	#options: RelayClientOptions;
 	#log: (line: string) => void;
+	#fetch: typeof fetch;
 	#dedupe: RelayDedupeLog;
-	#ws: WebSocket | undefined;
-	#pingTimer: NodeJS.Timeout | undefined;
-	#reconnectTimer: NodeJS.Timeout | undefined;
-	#backoff = 1_000;
-	#stopped = false;
+	#sendRawFn: ((frame: Record<string, unknown>) => boolean) | undefined;
+	#welcome: NodeWelcome | undefined;
 	#handles = new Map<string, WorkerRelayHandle>();
 	#inFlightDeliveries = new Set<string>();
+	#boards = new Map<string, BoardPublishState>();
+	#boardThrottleMs: number;
 	online = false;
 
 	constructor(options: RelayClientOptions) {
 		this.#options = options;
 		this.#log = options.log ?? (() => {});
+		this.#fetch = options.fetchFn ?? fetch;
+		this.#sendRawFn = options.sendRaw;
+		this.#boardThrottleMs = options.boardThrottleMs ?? BOARD_UPDATE_THROTTLE_MS;
 		this.#dedupe = new RelayDedupeLog(options.paths.relayDedupe);
 	}
 
@@ -305,13 +334,74 @@ export class RelayV2Client {
 		return this.#dedupe;
 	}
 
-	/** Bridge wired into `AgentManager` so `agent-host` workers delegate `relay_*` over IPC with 0 direct sockets. */
+	/** Binds the underlying single `/api/node/ws` transport sender (`Link.sendRaw`). */
+	attachTransport(sendRaw: (frame: Record<string, unknown>) => boolean): void {
+		this.#sendRawFn = sendRaw;
+	}
+
+	#workerWelcomeFrame(sessionId: string): Record<string, unknown> {
+		return {
+			type: "welcome",
+			sessionId,
+			device: this.#welcome?.node ?? "pika-node",
+			...(this.#welcome?.nodeName ? { deviceName: this.#welcome.nodeName } : {}),
+			serverVersion: this.#welcome?.serverVersion ?? "",
+			limits: {
+				ttlSeconds: 300,
+				heartbeatSeconds: this.#welcome?.limits.heartbeatSeconds ?? 20,
+				maxTextBytes: 32 * 1024,
+			},
+			relayVersion: "2",
+		};
+	}
+
+	/** Invoked by `Link` as soon as `WS /api/node/ws` completes `hello` -> `welcome`. */
+	onTransportOpen(welcome?: NodeWelcome): void {
+		this.#welcome = welcome;
+		this.online = true;
+		this.syncAgents();
+		this.syncCatalog();
+		for (const h of this.#handles.values()) {
+			h.sendFrame(this.#workerWelcomeFrame(h.sessionId));
+		}
+		// Flush any board snapshots queued while offline.
+		for (const [sessionId, state] of this.#boards.entries()) {
+			if (state.pendingCards) {
+				this.#emitBoardNow(sessionId, state, state.pendingCards, state.pendingJson);
+			}
+		}
+	}
+
+	/** Invoked by `Link` when the single `/api/node/ws` connection closes. */
+	onTransportClose(code?: number, reason?: string): void {
+		this.online = false;
+		this.#welcome = undefined;
+		const terminal = typeof code === "number" && TERMINAL_WS_CODES.has(code);
+		for (const h of this.#handles.values()) {
+			if (terminal || !h.sendState) {
+				h.sendClose(code, reason);
+			} else {
+				h.sendState(false);
+			}
+		}
+	}
+
+	/** Bridge wired into `AgentManager` so `agent-host` workers delegate `relay_*` & boards over IPC with 0 direct sockets. */
 	createWorkerBridge(): RelayWorkerBridge {
 		return {
-			onConnect: (agentId, sessionId, handleId, _hello, sendFrame, sendClose) => {
-				this.#handles.set(handleId, { agentId, sessionId, sendFrame, sendClose });
+			onConnect: (agentId, sessionId, handleId, _hello, sendFrame, sendClose, sendState, sendUnsupported) => {
+				this.#handles.set(handleId, {
+					agentId,
+					sessionId,
+					sendFrame,
+					sendClose,
+					...(sendState ? { sendState } : {}),
+					...(sendUnsupported ? { sendUnsupported } : {}),
+				});
 				if (this.online) {
-					sendFrame({ type: "welcome", sessionId, relayVersion: "2" });
+					sendFrame(this.#workerWelcomeFrame(sessionId));
+				} else {
+					sendState?.(false);
 				}
 			},
 			onSend: (handleId, frame) => {
@@ -323,18 +413,97 @@ export class RelayV2Client {
 			onDisconnect: (handleId) => {
 				this.#handles.delete(handleId);
 			},
-			onHttp: async (options) => {
+			onHttp: async (options): Promise<DaemonAgentHttpResponse> => {
 				const server = this.#options.getServer();
-				if (!server) throw new Error("relay server not configured");
+				if (!server?.url || !server.credential) {
+					return { ok: false, status: 0, error: "relay server not configured", errorKind: "network" };
+				}
+				const RELAY_HTTP_PREFIX = "/api/node/relay/";
 				const path = typeof options.path === "string" ? options.path : "";
-				const init = (options.init && typeof options.init === "object" ? options.init : {}) as RequestInit;
-				const resp = await fetch(`${server.url}${path}`, {
-					...init,
-					headers: { Authorization: `Bearer ${server.credential}`, ...(init.headers ?? {}) },
-					redirect: "error",
-				});
-				if (!resp.ok) throw new Error(`relay HTTP ${resp.status}`);
-				return await resp.json();
+				if (
+					!path.startsWith(RELAY_HTTP_PREFIX) ||
+					path.includes("..") ||
+					/%2e/i.test(path) ||
+					path.includes("\\") ||
+					path.includes("//") ||
+					/[\u0000-\u001f\u007f]/.test(path)
+				) {
+					return { ok: false, status: 400, error: "invalid relay HTTP path", code: "invalid", errorKind: "http" };
+				}
+				let baseUrl: URL;
+				let targetUrl: URL;
+				try {
+					baseUrl = new URL(server.url);
+					const basePath = baseUrl.pathname.replace(/\/+$/, "");
+					targetUrl = new URL(`${baseUrl.origin}${basePath}${path}`);
+				} catch {
+					return { ok: false, status: 400, error: "invalid relay HTTP URL", code: "invalid", errorKind: "http" };
+				}
+				const expectedPrefix = `${baseUrl.pathname.replace(/\/+$/, "")}${RELAY_HTTP_PREFIX}`;
+				if (
+					targetUrl.origin !== baseUrl.origin ||
+					!targetUrl.pathname.startsWith(expectedPrefix) ||
+					targetUrl.pathname.includes("..")
+				) {
+					return { ok: false, status: 400, error: "invalid relay HTTP path", code: "invalid", errorKind: "http" };
+				}
+				const method = typeof options.method === "string" ? options.method.toUpperCase() : "GET";
+				const timeoutMs =
+					typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+						? options.timeoutMs
+						: 15_000;
+				const headers: Record<string, string> = {
+					Authorization: `Bearer ${server.credential}`,
+				};
+				let bodyText: string | undefined;
+				if (options.body !== undefined) {
+					headers["Content-Type"] = "application/json";
+					bodyText = typeof options.body === "string" ? options.body : JSON.stringify(options.body);
+				}
+				try {
+					const resp = await this.#fetch(targetUrl.toString(), {
+						method,
+						headers,
+						...(bodyText !== undefined ? { body: bodyText } : {}),
+						redirect: "error",
+						signal: AbortSignal.timeout(timeoutMs),
+					});
+					const text = await resp.text();
+					let parsed: unknown;
+					if (text.trim()) {
+						try {
+							parsed = JSON.parse(text) as unknown;
+						} catch {
+							if (resp.ok) {
+								return { ok: false, status: resp.status, error: "unreadable relay JSON response", errorKind: "unreadable" };
+							}
+						}
+					}
+					if (resp.ok) {
+						return { ok: true, status: resp.status, data: parsed ?? {} };
+					}
+					const bodyObj =
+						parsed && typeof parsed === "object" && !Array.isArray(parsed)
+							? (parsed as Record<string, unknown>)
+							: undefined;
+					const code = typeof bodyObj?.error === "string" ? bodyObj.error : undefined;
+					return {
+						ok: false,
+						status: resp.status,
+						...(code ? { code } : {}),
+						...(bodyObj ? { body: bodyObj } : {}),
+						error: code ?? `relay HTTP ${resp.status}`,
+						errorKind: "http",
+					};
+				} catch (error) {
+					const isTimeout = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+					return {
+						ok: false,
+						status: 0,
+						error: error instanceof Error ? error.message : String(error),
+						errorKind: isTimeout ? "timeout" : "network",
+					};
+				}
 			},
 			onCatalogChanged: () => this.syncCatalog(),
 			onAgentUpsert: (record) => {
@@ -357,108 +526,93 @@ export class RelayV2Client {
 				this.sendRaw({ type: "session.upsert", sessions: [entry] });
 			},
 			onSessionDeleted: (sessionId) => {
+				this.#clearBoardSession(sessionId);
 				this.sendRaw({ type: "session.remove", sessionId });
+			},
+			onBoardUpdate: (sessionId, cards, immediate) => {
+				this.publishBoardUpdate(sessionId, cards, immediate);
 			},
 		};
 	}
 
-	start(): void {
-		if (this.#stopped) return;
-		const server = this.#options.getServer();
-		if (!server) {
-			this.#schedule(5_000);
+	sendRaw(frame: Record<string, unknown>): boolean {
+		if (!this.#sendRawFn) return false;
+		return this.#sendRawFn(frame);
+	}
+
+	/**
+	 * Coalesces & publishes Swarm Board snapshots directly over `/api/node/ws` (`board_update`),
+	 * eliminating worker-side HTTP PUT board uploads and `Symbol.for("pi-extensions.swarm-boards")`.
+	 */
+	publishBoardUpdate(sessionId: string, cards: readonly OrchestrationBoardCard[], immediate = false): void {
+		if (!sessionId) return;
+		const serialized = JSON.stringify(cards);
+		let state = this.#boards.get(sessionId);
+		if (!state) {
+			state = { lastSentAt: 0 };
+			this.#boards.set(sessionId, state);
+		}
+		if (state.lastSentJson === serialized && !state.pendingCards) return;
+		if (!this.online) {
+			state.pendingCards = cards;
+			state.pendingJson = serialized;
 			return;
 		}
-		const url = `${server.url.replace(/^http/, "ws")}/api/relay/v2/connect`;
-		const ws = new WebSocket(url, {
-			headers: { Authorization: `Bearer ${server.credential}` },
-			maxPayload: MAX_RELAY_UPSERT_BATCH_BYTES * 2,
-			handshakeTimeout: 10_000,
-		});
-		this.#ws = ws;
-
-		ws.on("open", () => {
-			if (this.#ws !== ws) return;
-			this.online = true;
-			this.#backoff = 1_000;
-			this.#startPing(ws);
-			this.syncAgents();
-			this.syncCatalog();
-			for (const h of this.#handles.values()) {
-				h.sendFrame({ type: "welcome", sessionId: h.sessionId, relayVersion: "2" });
-			}
-		});
-
-		ws.on("message", (data, binary) => {
-			if (binary) return;
-			let parsed: Record<string, unknown>;
-			try {
-				parsed = JSON.parse(data.toString("utf8")) as Record<string, unknown>;
-			} catch {
-				return;
-			}
-			void this.handleIncomingFrame(parsed);
-		});
-
-		ws.on("error", (error) => {
-			this.#log(`relay v2 error: ${error.message}`);
-		});
-
-		ws.on("close", (code, reason) => {
-			if (this.#ws !== ws) return;
-			this.#ws = undefined;
-			this.online = false;
-			if (this.#pingTimer) {
-				clearInterval(this.#pingTimer);
-				this.#pingTimer = undefined;
-			}
-			const why = reason.toString("utf8");
-			for (const h of this.#handles.values()) {
-				h.sendClose(code, why || undefined);
-			}
-			if (code === 4401) {
-				this.#log("relay v2: credential revoked (4401)");
-				this.#backoff = MAX_BACKOFF_MS;
-			}
-			this.#schedule(this.#backoff);
-			this.#backoff = Math.min(MAX_BACKOFF_MS, this.#backoff * 2);
-		});
+		const elapsed = Date.now() - state.lastSentAt;
+		if (immediate || this.#boardThrottleMs <= 0 || elapsed >= this.#boardThrottleMs) {
+			this.#emitBoardNow(sessionId, state, cards, serialized);
+			return;
+		}
+		state.pendingCards = cards;
+		state.pendingJson = serialized;
+		if (!state.timer) {
+			const delay = Math.max(10, this.#boardThrottleMs - elapsed);
+			state.timer = setTimeout(() => {
+				state!.timer = undefined;
+				if (state!.pendingCards) {
+					this.#emitBoardNow(sessionId, state!, state!.pendingCards, state!.pendingJson);
+				}
+			}, delay);
+			state.timer.unref?.();
+		}
 	}
 
-	#startPing(ws: WebSocket): void {
-		if (this.#pingTimer) clearInterval(this.#pingTimer);
-		this.#pingTimer = setInterval(() => {
-			if (ws.readyState === WebSocket.OPEN) {
-				ws.send('{"type":"ping"}');
-			}
-		}, this.#options.pingIntervalMs ?? PING_INTERVAL_MS);
-		this.#pingTimer.unref();
+	#emitBoardNow(
+		sessionId: string,
+		state: BoardPublishState,
+		cards: readonly OrchestrationBoardCard[],
+		serialized = JSON.stringify(cards),
+	): void {
+		if (state.timer) {
+			clearTimeout(state.timer);
+			state.timer = undefined;
+		}
+		state.pendingCards = undefined;
+		state.pendingJson = undefined;
+		if (state.lastSentJson === serialized) return;
+		if (this.sendRaw({ type: "board_update", sessionId, cards })) {
+			state.lastSentJson = serialized;
+			state.lastSentAt = Date.now();
+		} else {
+			state.pendingCards = cards;
+			state.pendingJson = serialized;
+		}
 	}
 
-	#schedule(delayMs: number): void {
-		if (this.#stopped) return;
-		if (this.#reconnectTimer) clearTimeout(this.#reconnectTimer);
-		this.#reconnectTimer = setTimeout(() => {
-			this.#reconnectTimer = undefined;
-			this.start();
-		}, delayMs);
-		this.#reconnectTimer.unref();
+	#clearBoardSession(sessionId: string): void {
+		const state = this.#boards.get(sessionId);
+		if (!state) return;
+		if (state.timer) clearTimeout(state.timer);
+		this.#boards.delete(sessionId);
 	}
 
-	sendRaw(frame: Record<string, unknown>): boolean {
-		const ws = this.#ws;
-		if (!ws || ws.readyState !== WebSocket.OPEN) return false;
-		ws.send(JSON.stringify(frame));
-		return true;
-	}
-
-	/** Emits a single Relay v2 `agent.upsert` frame for spawn, rotation, archive/unarchive, or `projectKey` change (RFC-008 §4.2). */
+	/** Emits a single `agent.upsert` frame for spawn, rotation, archive/unarchive, or `projectKey` change (RFC-008 §4.2). */
 	upsertAgent(record: CatalogAgentRecord): boolean {
 		const entry = toRelayAgentSyncEntry(record);
 		return this.sendRaw({ type: "agent.upsert", ...entry });
 	}
 
-	/** Emits full root-agent catalog `agent.sync` frame(s) on Relay v2 connect/reconnect (RFC-008 §4.2). */
+	/** Emits full root-agent catalog `agent.sync` frame(s) on `/api/node/ws` connect/reconnect (RFC-008 §4.2). */
 	syncAgents(): void {
 		const entries = this.#options.getCatalog().slice(0, LIMITS.maxCatalogAgents).map(toRelayAgentSyncEntry);
 		const batches = batchAgentSync(entries, MAX_RELAY_UPSERT_BATCH_BYTES);
@@ -468,7 +622,7 @@ export class RelayV2Client {
 		}
 	}
 
-	/** Batches all catalog coding sessions + subscribed bots into `<= 64 KiB` `session.upsert` frames and sends them over `/api/relay/v2/connect`. */
+	/** Batches all catalog coding sessions + subscribed bots into `<= 64 KiB` `session.upsert` frames over `/api/node/ws`. */
 	syncCatalog(): void {
 		const entries = [...toRelayCatalogEntries(this.#options.getCatalog()), ...(this.#options.getBotCatalog?.() ?? [])];
 		const batches = batchSessionUpserts(entries, MAX_RELAY_UPSERT_BATCH_BYTES);
@@ -477,7 +631,7 @@ export class RelayV2Client {
 		}
 	}
 
-	/** Posts a chatroom reply from a bot over Relay v2. */
+	/** Posts a chatroom reply from a bot over `/api/node/ws`. */
 	sendRoomMessage(params: { fromSessionId: string; room: string; text: string; replyTo?: string }): boolean {
 		return this.sendRaw({
 			type: "send",
@@ -488,7 +642,7 @@ export class RelayV2Client {
 		});
 	}
 
-	/** Processes one decoded Relay v2 frame from the hub (exported for direct unit testing too). */
+	/** Processes one decoded Relay/catalog frame received on `/api/node/ws`. */
 	async handleIncomingFrame(frame: Record<string, unknown>): Promise<void> {
 		if (frame.type === "pong") return;
 		if (
@@ -503,25 +657,48 @@ export class RelayV2Client {
 			}
 			return;
 		}
-		if (frame.type !== "message") {
-			// Forward non-message frames (sent, status, room, etc.) to matching worker handles
+		if (frame.type === "session.upsert.ok" || frame.type === "session.remove.ok") {
+			return;
+		}
+		if (frame.type !== "message" && frame.type !== "deliver") {
+			// Normalize `send_ack` to `sent` for worker `RelayConnection` pending map when clientId is present.
+			const forwarded = frame.type === "send_ack" ? { ...frame, type: "sent" } : frame;
 			const targetSession =
-				typeof frame.toSessionId === "string" ? frame.toSessionId : typeof frame.sessionId === "string" ? frame.sessionId : undefined;
+				typeof forwarded.toSessionId === "string"
+					? forwarded.toSessionId
+					: typeof forwarded.sessionId === "string"
+						? forwarded.sessionId
+						: undefined;
 			for (const h of this.#handles.values()) {
 				if (!targetSession || h.sessionId === targetSession) {
-					h.sendFrame(frame);
+					h.sendFrame(forwarded);
 				}
 			}
 			return;
 		}
 
-		const toSessionId = typeof frame.toSessionId === "string" ? frame.toSessionId : "";
-		const messageId = typeof frame.messageId === "string" && frame.messageId ? frame.messageId : "";
+		const toSessionId =
+			typeof frame.toSessionId === "string"
+				? frame.toSessionId
+				: typeof frame.sessionId === "string"
+					? frame.sessionId
+					: "";
+		const messageId =
+			typeof frame.messageId === "string" && frame.messageId
+				? frame.messageId
+				: typeof frame.id === "string" && frame.id
+					? frame.id
+					: "";
 		const fromObj =
 			frame.from && typeof frame.from === "object" && !Array.isArray(frame.from)
 				? (frame.from as Record<string, unknown>)
 				: undefined;
-		const fromSessionId = typeof fromObj?.sessionId === "string" ? fromObj.sessionId : undefined;
+		const fromSessionId =
+			typeof fromObj?.sessionId === "string"
+				? fromObj.sessionId
+				: typeof frame.fromSessionId === "string"
+					? frame.fromSessionId
+					: undefined;
 		const fromName = typeof fromObj?.name === "string" ? fromObj.name : undefined;
 		const fromBotId = typeof fromObj?.botId === "string" ? fromObj.botId : undefined;
 		const roomName = typeof frame.room === "string" ? frame.room : "";
@@ -552,7 +729,7 @@ export class RelayV2Client {
 					this.sendRaw({ type: "ack", sessionId: toSessionId, messageId });
 				} catch (error) {
 					this.#log(
-						`relay v2 bot delivery deferred for ${toSessionId}/${messageId}: ${error instanceof Error ? error.message : String(error)}`,
+						`relay bot delivery deferred for ${toSessionId}/${messageId}: ${error instanceof Error ? error.message : String(error)}`,
 					);
 				} finally {
 					this.#inFlightDeliveries.delete(dedupeKey);
@@ -562,7 +739,7 @@ export class RelayV2Client {
 			// Non-targeted room message or message addressed to another session: also evaluate bot `@<slug>` triggers safely.
 			await this.#options.handleBotRoomMessage(botRoomMsg).catch((error) => {
 				this.#log(
-					`relay v2 bot chatroom check failed for ${roomName}/${messageId}: ${error instanceof Error ? error.message : String(error)}`,
+					`relay bot chatroom check failed for ${roomName}/${messageId}: ${error instanceof Error ? error.message : String(error)}`,
 				);
 			});
 			if (!toSessionId) return;
@@ -599,38 +776,45 @@ export class RelayV2Client {
 			payload: frame,
 		};
 
+		const workerFrame: Record<string, unknown> = {
+			...frame,
+			type: "message",
+			id: messageId,
+			messageId,
+		};
+
 		this.#inFlightDeliveries.add(dedupeKey);
 		try {
 			await this.#options.deliverMessage(incoming);
 			// Forward to live worker handle if connected
 			for (const h of this.#handles.values()) {
-				if (h.sessionId === toSessionId) h.sendFrame(frame);
+				if (h.sessionId === toSessionId) h.sendFrame(workerFrame);
 			}
 			// Persist dedupe entry BEFORE sending `ack` (RFC-004 §3.2.4 restart-safe ordering)
 			this.#dedupe.commit(toSessionId, messageId);
 			this.sendRaw({ type: "ack", sessionId: toSessionId, messageId });
 		} catch (error) {
 			// Do NOT send `ack` when durable receipt fails so the hub holds it in `relay_mailbox`.
-			this.#log(`relay v2 delivery deferred for ${toSessionId}/${messageId}: ${error instanceof Error ? error.message : String(error)}`);
+			this.#log(`relay delivery deferred for ${toSessionId}/${messageId}: ${error instanceof Error ? error.message : String(error)}`);
 		} finally {
 			this.#inFlightDeliveries.delete(dedupeKey);
 		}
 	}
 
 	stop(): void {
-		this.#stopped = true;
-		if (this.#pingTimer) clearInterval(this.#pingTimer);
-		if (this.#reconnectTimer) clearTimeout(this.#reconnectTimer);
-		this.#pingTimer = undefined;
-		this.#reconnectTimer = undefined;
-		this.online = false;
-		if (this.#ws) {
-			try {
-				this.#ws.close(1001, "node shutting down");
-			} catch {
-				/* ignore */
+		for (const [sessionId, state] of this.#boards.entries()) {
+			if (state.timer) {
+				clearTimeout(state.timer);
+				state.timer = undefined;
 			}
-			this.#ws = undefined;
+			if (this.online && state.pendingCards) {
+				this.#emitBoardNow(sessionId, state, state.pendingCards, state.pendingJson);
+			}
 		}
+		this.#boards.clear();
+		this.online = false;
+		this.#welcome = undefined;
 	}
 }
+
+export { RelayV2Client as RelayController };

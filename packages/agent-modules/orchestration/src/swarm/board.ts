@@ -9,11 +9,7 @@
  */
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import {
-	getOrCreateSessionModesRegistry,
-	getSessionModesRegistry,
-	syncNamedChildSessionHook,
-} from "../../../runtime-registry.ts";
+import type { AgentHostContext } from "../../../host-context.ts";
 import type { OrchestrationKernel } from "../kernel.ts";
 import {
 	clip,
@@ -80,6 +76,7 @@ const boardListeners = new Set<(board: StoredBoard) => void>();
 const members = new Map<string, string>();
 const coordinators = new Set<SwarmCoordinatorInstance>();
 let boundKernel: OrchestrationKernel | undefined;
+let boundHost: AgentHostContext | undefined;
 
 function normalizeRestoredCards(rawCards: unknown, fallbackNow: number): OrchestrationBoardCard[] {
 	if (!Array.isArray(rawCards)) return [];
@@ -527,9 +524,9 @@ const childExtension: ExtensionFactory = (pi) => {
 
 const childHookEntry = { name: HOOK_NAME, extensionFactory: childExtension };
 
-function syncChildHook(): void {
+function syncChildHook(host: AgentHostContext | undefined = boundHost): void {
 	const active = boards.size > 0 || [...coordinators].some((instance) => instance.isActive());
-	syncNamedChildSessionHook(HOOK_NAME, childHookEntry, active);
+	host?.childSessionHooks.sync(HOOK_NAME, childHookEntry, active);
 }
 
 function resumeCard(card: OrchestrationBoardCard, now: number): void {
@@ -539,12 +536,12 @@ function resumeCard(card: OrchestrationBoardCard, now: number): void {
 	card.updatedAt = now;
 }
 
-export function clearSwarmBoardsForTests(): void {
+export function clearSwarmBoardsForTests(host?: AgentHostContext): void {
 	boards.clear();
 	boardListeners.clear();
 	members.clear();
 	coordinators.clear();
-	syncChildHook();
+	syncChildHook(host ?? boundHost);
 }
 
 export function registerSwarmBoard(
@@ -553,6 +550,7 @@ export function registerSwarmBoard(
 	isOn: (ctx: ExtensionContext) => boolean,
 ): void {
 	boundKernel = kernel;
+	boundHost = kernel.host;
 	kernel.runtime.setBlockedChecker((workerId) => {
 		for (const board of boards.values()) {
 			if (board.cards.some((c) => c.workerId === workerId && c.status === "blocked")) return true;
@@ -566,6 +564,7 @@ export function registerSwarmBoard(
 	let sessionId: string | undefined;
 	let persisted: number | undefined;
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	let unsubModes: (() => void) | undefined;
 
 	const instance: SwarmCoordinatorInstance = {
 		isActive: () => {
@@ -577,14 +576,15 @@ export function registerSwarmBoard(
 			}
 		},
 	};
-	const onModeChange = () => syncChildHook();
+	const onModeChange = () => syncChildHook(kernel.host);
 	const clearTimer = () => {
 		if (timer) clearTimeout(timer);
 		timer = undefined;
 	};
 	const detachCoordinator = () => {
 		coordinators.delete(instance);
-		getSessionModesRegistry()?.listeners.delete(onModeChange);
+		unsubModes?.();
+		unsubModes = undefined;
 	};
 
 	function flush(): void {
@@ -696,7 +696,8 @@ export function registerSwarmBoard(
 			},
 		});
 		coordinators.add(instance);
-		getOrCreateSessionModesRegistry().listeners.add(onModeChange);
+		unsubModes?.();
+		unsubModes = kernel.host.sessionModes.subscribe(onModeChange);
 		const savedEntry = lastCustomEntry(ctx.sessionManager.getBranch(), ENTRY_TYPE);
 		const saved = savedEntry?.data as { cards?: unknown; nextId?: number } | undefined;
 		const live = boards.get(id);

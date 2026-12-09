@@ -110,7 +110,7 @@ export class LogFile {
 		lines = lines.slice(-wanted);
 		let size = 0;
 		let first = lines.length;
-		while (first > 0 && size + Buffer.byteLength(lines[first - 1]) + 1 <= maxBytes) size += Buffer.byteLength(lines[--first]) + 1;
+		while (first > 0 && size + Buffer.byteLength(lines[first - 1]!) + 1 <= maxBytes) size += Buffer.byteLength(lines[--first]!) + 1;
 		const lastNl = raw.lastIndexOf(10);
 		return { lines: lines.slice(first), nextCursor: ended ? total : lastNl < 0 ? start : start + lastNl + 1, truncated: false, more: false };
 	}

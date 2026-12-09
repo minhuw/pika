@@ -1,15 +1,15 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../catalog-pricing.ts", async (o) => ({ ...(await o<object>()), loadModelsDevPricing: async () => undefined }));
 
 import { InMemoryCredentialStore, normalizeContext, type Provider } from "@earendil-works/pi-ai";
 import { type AgentSession, createMcpExtension, type ExtensionCommandContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
+import { createAgentHostContext } from "../../host-context.ts";
 import { sharedMagpieCatalogs } from "../catalog.ts";
-import magpie, { createMagpieProvider, parseModels } from "../index.ts";
+import magpie, { createMagpieProvider, createModule as createMagpieModule, parseModels } from "../index.ts";
 import * as fx from "./helpers/fixtures.ts";
 
 const name = "claude-opus-5-5";
@@ -181,7 +181,6 @@ describe("/magpie-refresh command", () => {
 it.each(["healthy", "unavailable", "offline", "saved-unavailable", "saved-offline"] as const)(
 	"keeps the parent's Claude alias through four concurrent worktree sessions with %s child discovery",
 	async (mode) => {
-		const extPath = join(dirname(fileURLToPath(import.meta.url)), "..", "index.ts");
 		const origin = env.MAGPIE_BASE_URL;
 		const catalog = { data: [{ ...source, context_window: 200000, max_output_tokens: 4096 }] };
 		const sessions: AgentSession[] = [];
@@ -222,9 +221,10 @@ it.each(["healthy", "unavailable", "offline", "saved-unavailable", "saved-offlin
 			const mcpCfg = { url: `${origin}/mcp`, enabled: false };
 			const mcpSrv = { name: "magpie-web-search", config: mcpCfg, source: "fixture", scope: "global" as const };
 			const mcp = createMcpExtension({ loadConfig: () => ({ servers: [mcpSrv], errors: [], autoEnableCodemode: false }) });
+			const host = createAgentHostContext({ config: { agentDir } });
 			const shared = { agentDir, modelRuntime: runtime, model: selected, thinkingLevel: "off" as const, noTools: "all" as const };
 			const settings = { defaultTools: [], compaction: { enabled: false }, retry: { enabled: false } };
-			const exts = { settings, additionalExtensionPaths: [extPath], extensionFactories: saved ? [mcp] : [] };
+			const exts = { settings, extensionFactories: [createMagpieModule(host), ...(saved ? [mcp] : [])] };
 			const start = async (cwd: string) => {
 				const { session } = await fx.createMagpieTestSession({ ...shared, ...exts, cwd });
 				return (sessions.push(session), session);

@@ -1,9 +1,9 @@
 /**
- * Tests for RFC-004 Phase 2 Relay v2 multiplexing, Dream scheduler, and cancelable Models auth bridge:
+ * Tests for Wave 2 multiplexed Relay & Swarm Board publishing, and cancelable Models auth bridge:
  * - `100+` (160) session `session.upsert` `<= 64 KiB` batching
  * - Restart-safe `(sessionId, messageId)` dedupe log (ACK strictly AFTER durable receipt commit)
  * - Hibernated session wakeups on BOTH 1:1 `toSessionId` and room `@mentions`, plus archived/unpinned room suppression
- * - `DreamScheduler` per-project idle timer & immediate cancellation on interactive/Relay wakeup
+ * - Daemon-owned Swarm Board publishing over `/api/node/ws` (`board_update`) with throttle & dedupe
  * - `ModelsManager`: `models.login_cancel` (`AbortSignal` + `models.login_prompt_cancel`), prompt timeout,
  *   and `models.sync_magpie` writing `0600` `$PIKA_NODE_HOME/agent/auth.json` without leaking secrets
  */
@@ -11,7 +11,6 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isAgentModelProviderCatalog, isAgentModelsResult, utf8Length, type NodeEvent } from "@pika/protocol/protocol";
 import type { CatalogAgentRecord } from "../src/agent.ts";
-import { DreamScheduler } from "../src/dream.ts";
 import { ModelsManager, type ModelsPeer, type ModelsRuntimeLike } from "../src/models.ts";
 import { ensureDirs } from "../src/paths.ts";
 import {
@@ -183,44 +182,105 @@ describe("RelayV2Client batching, wakeup, and restart-safe dedupe", () => {
 	});
 });
 
-describe("DreamScheduler", () => {
-	it("arms per-project timer on settle and immediately cancels in-flight dream on session wake", async () => {
-		const ws = tempWorkspace();
-		cleanups.push(() => ws.cleanup());
+describe("RelayV2Client daemon-owned Swarm Board publishing", () => {
+	it("publishes board_update frames over /api/node/ws with dedupe, throttling, and offline flush", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
 
-		let dreamStarted = false;
-		let dreamAborted = false;
-		let resolveDream!: () => void;
-
-		const scheduler = new DreamScheduler({
-			idleMs: () => 25,
-			runDream: async (_cwd, signal) => {
-				dreamStarted = true;
-				await new Promise<void>((resolve) => {
-					resolveDream = resolve;
-					signal.addEventListener(
-						"abort",
-						() => {
-							dreamAborted = true;
-							resolve();
-						},
-						{ once: true },
-					);
-				});
+		const sent: Record<string, unknown>[] = [];
+		const relay = new RelayV2Client({
+			paths: home,
+			getServer: () => undefined,
+			getCatalog: () => [],
+			deliverMessage: async () => {},
+			sendRaw: (frame) => {
+				sent.push(frame);
+				return true;
 			},
+			boardThrottleMs: 40,
 		});
 
-		scheduler.onRunSettled(ws.dir);
-		expect(scheduler.isScheduled(ws.dir)).toBe(true);
-		await until(() => dreamStarted, 2_000, "dream started");
-		expect(scheduler.isRunning(ws.dir)).toBe(true);
+		const cards1 = [{ id: "c1", title: "Task 1", status: "todo" as const, updatedAt: 1 }];
+		const cards2 = [{ id: "c1", title: "Task 1", status: "doing" as const, updatedAt: 2 }];
 
-		// Interactive or Relay session wakes on cwd -> MUST cancel in-flight dream immediately!
-		const cancelled = scheduler.onSessionWake(ws.dir);
-		expect(cancelled).toBe(true);
-		expect(dreamAborted).toBe(true);
-		resolveDream();
-		await scheduler.dispose();
+		// Queued while offline -> flushed automatically when /api/node/ws opens
+		relay.publishBoardUpdate("sess-board", cards1);
+		expect(sent.filter((f) => f.type === "board_update")).toHaveLength(0);
+
+		relay.onTransportOpen();
+		expect(sent.filter((f) => f.type === "board_update")).toEqual([
+			{ type: "board_update", sessionId: "sess-board", cards: cards1 },
+		]);
+
+		// Duplicate snapshot is deduplicated
+		relay.publishBoardUpdate("sess-board", cards1);
+		expect(sent.filter((f) => f.type === "board_update")).toHaveLength(1);
+
+		// Rapid update is throttled and flushed after boardThrottleMs
+		relay.publishBoardUpdate("sess-board", cards2);
+		expect(sent.filter((f) => f.type === "board_update")).toHaveLength(1);
+		await until(() => sent.filter((f) => f.type === "board_update").length === 2, 2_000, "throttled board_update");
+		expect(sent.filter((f) => f.type === "board_update").at(-1)).toEqual({
+			type: "board_update",
+			sessionId: "sess-board",
+			cards: cards2,
+		});
+		relay.stop();
+	});
+
+	it("strictly confines relayBridge.onHttp to /api/node/relay/ and rejects arbitrary daemon pkn_ endpoints with 400", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+
+		const fetched: Array<{ url: string; auth: string | null }> = [];
+		const relay = new RelayV2Client({
+			paths: home,
+			getServer: () => ({ url: "https://pika.example/u/alice", credential: `pkn_${"a".repeat(43)}` }),
+			getCatalog: () => [],
+			deliverMessage: async () => {},
+			fetchFn: (async (input, init) => {
+				const headers = new Headers(init?.headers);
+				fetched.push({ url: String(input), auth: headers.get("authorization") });
+				return new Response(JSON.stringify({ items: [] }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
+			}) as typeof fetch,
+		});
+		const bridge = relay.createWorkerBridge();
+
+		// Must reject every non-/api/node/relay/ daemon endpoint & traversal/encoding bypass without calling fetch
+		for (const badPath of [
+			"/api/node/sync/magpie",
+			"/api/node/sync/bots",
+			"/api/node/ingest/batch",
+			"/api/v1/nodes",
+			"/api/node/relay/../sync/magpie",
+			"/api/node/relay/%2e%2e/sync/magpie",
+			"/api/node/relay/rooms\\..\\sync",
+			"/api/node/relay//evil",
+			"/api/node/relay/rooms\r\nX-Injected: 1",
+			"https://evil.example/api/node/relay/rooms",
+		]) {
+			const res = await bridge.onHttp!({ path: badPath, method: "GET" });
+			expect(res.ok, `expected ${badPath} to be rejected`).toBe(false);
+			expect(res.status, `expected 400 for ${badPath}`).toBe(400);
+		}
+		expect(fetched).toHaveLength(0);
+
+		// Valid /api/node/relay/ path is allowed and scoped under the configured server base path
+		const okRes = await bridge.onHttp!({ path: "/api/node/relay/rooms", method: "GET" });
+		expect(okRes.ok).toBe(true);
+		expect(okRes.status).toBe(200);
+		expect(fetched).toEqual([
+			{
+				url: "https://pika.example/u/alice/api/node/relay/rooms",
+				auth: `Bearer pkn_${"a".repeat(43)}`,
+			},
+		]);
+		relay.stop();
 	});
 });
 

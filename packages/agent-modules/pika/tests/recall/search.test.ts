@@ -1,7 +1,10 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { expect, it } from "vitest";
 import { PREAMBLE } from "../../recall/format.ts";
-import { TOKEN } from "../support/pika-server.ts";
-import { recallSuite, setCredentials } from "./support/runtime.ts";
+import { PROJECT_CONFIG } from "../../repository.ts";
+import { git } from "../support/runtime.ts";
+import { recallSuite } from "./support/runtime.ts";
 
 const env = recallSuite({ autoStart: false });
 const GROUPS = [
@@ -15,13 +18,12 @@ const GROUPS = [
 	{ sessionId: "s-2", sessionTitle: "", matches: 1, hits: [{ sessionId: "s-2", sessionTitle: "", seq: 0, entryId: "e0", kind: "user", snippet: "the <mark>parser</mark>", at: "2026-01-02T00:00:00.000Z" }] },
 ];
 
-it("searches sessions with the device token, excluding the current session, and formats the hits", async () => {
+it("searches sessions via daemon IPC, excluding the current session, and formats the hits", async () => {
 	env.pika.routes.set("search", { body: { items: GROUPS, nextCursor: null } });
 	const h = await env.session();
 	const result = await env.call("recall_search", { query: 'parser "refactor it"' }, h);
 	expect(result.isError).toBe(false);
 	const [request] = env.pika.requestsTo("search");
-	expect(request!.authorization).toBe(`Bearer ${TOKEN}`);
 	expect(Object.fromEntries(request!.query)).toEqual({ q: 'parser "refactor it"', group: "session", sort: "relevance", limit: "8", exclude: h.session.sessionId });
 	expect(result.text).toBe([
 		PREAMBLE,
@@ -48,29 +50,28 @@ it("passes sort and limit, says when nothing matches, and rejects limits outside
 	expect(env.pika.requests).toHaveLength(1);
 });
 
-it("resolves scope project via repository resolver (explicit project wins) and falls back to cwd basename", async () => {
+it("resolves scope project via git project identity (explicit project wins) and falls back to cwd basename", async () => {
 	env.pika.routes.set("search", { body: { items: [], nextCursor: null } });
-	const asked: string[] = [];
-	setCredentials(env.pika.url, { repository: async (cwd) => { asked.push(cwd); return { project: "the-repo", repository: "https://example.com/the-repo" }; } });
+	git(env.workspace.cwd, "init", "-q");
+	await mkdir(join(env.workspace.cwd, ".pi", "pika"), { recursive: true });
+	await writeFile(join(env.workspace.cwd, PROJECT_CONFIG), JSON.stringify({ project: "the-repo" }));
 	const h = await env.session();
 	const scoped = await env.call("recall_search", { query: "x", scope: "project" }, h);
 	for (const args of [{ query: "x", scope: "project", project: "other" }, { query: "x", project: "named" }, { query: "x", scope: "all" }] as Record<string, string>[]) {
 		await env.call("recall_search", args, h);
 	}
-	expect(asked).toEqual([env.workspace.cwd]);
 	expect(scoped.text).toContain('No past session matches "x" in project the-repo.');
 	expect(scoped.details).toMatchObject({ project: "the-repo" });
 
-	for (const repository of [undefined, async () => { throw new Error("no git"); }, async () => ({})] as const) {
-		setCredentials(env.pika.url, repository ? { repository } : {});
-		if (!repository) delete (await import("../../credentials.ts")).credentialsRegistry().repository;
-		await env.call("recall_search", { query: "x", scope: "project" }, h);
-	}
-	expect(env.pika.requestsTo("search").map((r) => r.query.get("project"))).toEqual(["the-repo", "other", "named", null, "my-project", "my-project", "my-project"]);
+	const plainDir = join(env.workspace.root, "plain-project");
+	await mkdir(plainDir, { recursive: true });
+	const hPlain = await env.session({ cwd: plainDir });
+	await env.call("recall_search", { query: "x", scope: "project" }, hPlain);
+	expect(env.pika.requestsTo("search").map((r) => r.query.get("project"))).toEqual(["the-repo", "other", "named", null, "plain-project"]);
 });
 
-it("registers every tool in every mode, with prompt guidance, whatever the credentials", async () => {
-	setCredentials(undefined);
+it("registers every tool in every mode, with prompt guidance, even without daemon IPC", async () => {
+	env.workspace.disableDaemon();
 	const h = await env.session({ mode: "print" });
 	expect(h.session.getActiveToolNames()).toEqual(expect.arrayContaining(["recall_search", "recall_read", "recall_herder"]));
 	for (const snippet of ["recall_search", "Use recall_search when the user refers to earlier work", "Use recall_herder when the user asks how an earlier Herder run went"]) {

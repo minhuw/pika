@@ -1,10 +1,12 @@
 /**
- * The daemon process (`pika-node run`, which `pika-node start` launches detached): the unix socket, the
- * server link (`?v=2`), multiplexed Relay v2 client, the pid and state files.
+ * The daemon process (`pika-node run`, which `pika-node start` launches detached): the unix socket,
+ * the single multiplexed `/api/node/ws` server link + Relay/board controller, daemon-owned ingest,
+ * and the pid/state files.
  */
 import { readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { Daemon, type DaemonOptions } from "./daemon.ts";
+import { IngestService } from "./ingest.ts";
 import { Link } from "./link.ts";
 import { BUILD_NUMBER, ensureDirs, paths as defaultPaths, VERSION, writeAtomic, type Paths } from "./paths.ts";
 import { RelayV2Client } from "./relay.ts";
@@ -21,6 +23,7 @@ export interface Running {
 	daemon: Daemon;
 	link: Link;
 	relay: RelayV2Client;
+	ingest: IngestService;
 	stop: (reason: string) => Promise<void>;
 }
 
@@ -51,16 +54,22 @@ export async function runDaemon(
 	}
 	writeAtomic(p.pid, `${process.pid}\n`);
 	const startedAt = Date.now();
+	const getServer = () => {
+		try {
+			return loadConfig(p).server;
+		} catch {
+			return undefined;
+		}
+	};
+	const ingest = new IngestService({
+		dir: p.spoolDir,
+		getServer,
+		log,
+	});
 	link = new Link({ paths: p, daemon, identity, log });
 	const relay = new RelayV2Client({
 		paths: p,
-		getServer: () => {
-			try {
-				return loadConfig(p).server;
-			} catch {
-				return undefined;
-			}
-		},
+		getServer,
 		getCatalog: () => daemon.agents.catalogRecords(),
 		getBotCatalog: () => daemon.bots.relayCatalogEntries(),
 		deliverMessage: async (message) => {
@@ -71,9 +80,12 @@ export async function runDaemon(
 		onWorkspaceSync: (updates) => {
 			daemon.agents.applyWorkspaceSync(updates);
 		},
+		sendRaw: (frame) => link!.sendRaw(frame),
 		log,
 	});
+	link.setRelay(relay);
 	daemon.agents.setRelayBridge(relay.createWorkerBridge());
+	daemon.agents.setIngestBridge(ingest.createWorkerBridge());
 	daemon.bots.setChatroomReplySender((reply) =>
 		relay.sendRoomMessage({
 			fromSessionId: reply.fromSessionId,
@@ -138,7 +150,6 @@ export async function runDaemon(
 		commitPendingUpgradeOnBoot(p, VERSION, BUILD_NUMBER, loadConfig, saveConfig, log);
 	}
 	link.start();
-	relay.start();
 	log(`pika-node ${VERSION} (build ${BUILD_NUMBER}) daemon ${process.pid} listening on ${p.socket}; node fingerprint ${identity.fingerprint}`);
 
 	let stopping: Promise<void> | undefined;
@@ -146,6 +157,8 @@ export async function runDaemon(
 		(stopping ??= (async () => {
 			log(`stopping (${reason})`);
 			stopped = true;
+			await ingest.drain(2_000).catch(() => {});
+			await ingest.stop().catch(() => {});
 			relay.stop();
 			link.stop();
 			server.close();
@@ -167,5 +180,5 @@ export async function runDaemon(
 		process.on("uncaughtException", (error) => log(`uncaught: ${error.stack ?? error}`));
 		process.on("unhandledRejection", (error) => log(`unhandled: ${(error as Error)?.stack ?? error}`));
 	}
-	return { daemon, link, relay, stop };
+	return { daemon, link, relay, ingest, stop };
 }

@@ -4,17 +4,20 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { CHILD_SESSION_HOOKS, inProjectPikaDir } from "../../memory/dream/child.ts";
+import { inProjectPikaDir } from "../../memory/dream/child.ts";
 import { DREAM_PROMPT } from "../../memory/dream/prompt.ts";
 import { waitFor } from "../support/runtime.ts";
-import { currentDream, dreamSessionDir, expectHas, fauxAssistantMessage, fauxToolCall, note, PROJECT_SCOPE, recordTurn, runDreamCalls, SAVE, type SeenTurn, useDreamEnv, USER_SCOPE, UUID } from "./support/dream.ts";
+import { dreamSessionDir, expectHas, fauxAssistantMessage, fauxToolCall, note, PROJECT, PROJECT_SCOPE, recordTurn, runDreamCalls, SAVE, type SeenTurn, useDreamEnv, USER_SCOPE, UUID } from "./support/dream.ts";
 import { callTool, memorySection } from "./support/runtime.ts";
 
 const INDEX = "# Project memory: my-project\n## project\n- Pitfall — run npm ci first [bbbbbbbbbbbb]\n";
-const hooks = () => (globalThis as Record<symbol, Set<{ name: string; extensionFactory: (pi: ExtensionAPI) => void }> | undefined>)[CHILD_SESSION_HOOKS] ??= new Set();
 const probeEvents: string[] = [];
 const probe = { name: "probe", extensionFactory: (pi: ExtensionAPI) => { probeEvents.push("loaded"); pi.on("session_start", (_e, ctx) => { probeEvents.push(`start:${ctx.sessionManager.getSessionId()}`); }); pi.on("session_shutdown", () => { probeEvents.push("shutdown"); }); } };
-const env = useDreamEnv({ index: INDEX, beforeEach: () => { probeEvents.length = 0; hooks().add(probe); }, beforeTeardown: () => { hooks().delete(probe); } });
+const env = useDreamEnv({
+	index: INDEX,
+	beforeEach: (e) => { probeEvents.length = 0; e.workspace.host.childSessionHooks.add(probe); },
+	beforeTeardown: (e) => { e.workspace.host.childSessionHooks.delete(probe); },
+});
 
 it("a dream runs in a real persisted, linked child session with the hooks, the dream prompt, and exactly its tools", async () => {
 	const h = await env.start(); const seen: SeenTurn[] = [];
@@ -29,7 +32,7 @@ it("a dream runs in a real persisted, linked child session with the hooks, the d
 		expect([req.system.startsWith(DREAM_PROMPT), req.system.slice(DREAM_PROMPT.length).trim(), memorySection(req.system), req.model]).toEqual([true, `<cwd>\n${env.workspace.cwd}\n</cwd>`, undefined, "test"]);
 	}
 	expectHas(seen[0]!.lastUser, ['s-past-1 "Fix the flaky upload test": entries seq 3..41', INDEX.trim()]);
-	const childId = currentDream()!.child!.sessionId;
+	const childId = env.dream()!.child!.sessionId;
 	expect(childId).not.toBe(h.session.sessionId);
 	expect([env.commits().length, env.lastMsg, env.ui.status()]).toEqual([1, "pika memory: the dream finished: 1 batch committed, 1 note changed.", undefined]);
 	expect(env.commits()[0]!.body).toEqual({ commitId: expect.stringMatching(UUID), dreamSessionId: childId, summary: "the upload fix", sessions: ["s-past-1"], changes: [{ op: "save", ...SAVE }] });
@@ -59,16 +62,18 @@ it("lists the notes unused for 90 days in the task message, and the dream's own 
 	expectHas(seen[0]!.lastUser, [`<unused-notes>\n- [${stale.id}] Stale pitfall: last read or changed 2025-01-02\n</unused-notes>`], ["Fresh pitfall"]);
 	await callTool(h, "memory_read", { ids: [stale.id] });
 	await waitFor(() => env.pika.requestsTo("memory/used").length > 0, 10_000, "memory/used");
-	expect(env.pika.requestsTo("memory/used").map((r) => r.body)).toEqual([{ ids: [stale.id], project: expect.any(String), repository: expect.any(String), sessionId: h.session.sessionId }]);
+	expect(env.pika.requestsTo("memory/used").map((r) => r.body)).toEqual([
+		{ ids: [stale.id], scopeKey: PROJECT_SCOPE.key, projectName: PROJECT, sessionId: h.session.sessionId },
+	]);
 });
 it.each([
 	["uses memory.dreamModel when it is found", "memory-test/other", "other", "memory-test/other"],
 	["falls back to the session's model when memory.dreamModel is not found", "nowhere/none", "test", "memory-test/test"],
 ])("%s", async (_label, dreamModel, expectedId, expectedFull) => {
-	await env.workspace.configure({ memory: { dreamModel } });
+	env.workspace.enable({ pika: env.pika, config: { memory: { dreamModel } } });
 	const h = await env.start({ models: ["test", "other"] }); const seen: SeenTurn[] = [];
 	await env.realDream([recordTurn(seen, () => fauxAssistantMessage("Nothing to keep."))], h);
-	expect([seen.map((r) => r.model), currentDream()!.child!.model]).toEqual([[expectedId], expectedFull]);
+	expect([seen.map((r) => r.model), env.dream()!.child!.model]).toEqual([[expectedId], expectedFull]);
 });
 it("stopping a real child aborts its run and shuts it down", async () => {
 	const h = await env.start(); let started = false;

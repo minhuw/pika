@@ -1,7 +1,10 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { expect, it } from "vitest";
 import { BUDGET, GOAL_MAX, PLAN_MAX, PREAMBLE } from "../../recall/format.ts";
-import { TOKEN } from "../support/pika-server.ts";
-import { recallSuite, setCredentials } from "./support/runtime.ts";
+import { PROJECT_CONFIG } from "../../repository.ts";
+import { git } from "../support/runtime.ts";
+import { recallSuite } from "./support/runtime.ts";
 
 const env = recallSuite();
 const RUN = "20261021-100000-abcd";
@@ -36,13 +39,14 @@ const journal = () => [
 ].map((data, seq) => ({ seq, t: data.t, at: `2026-10-21T10:${String(seq).padStart(2, "0")}:00.000Z`, data: { v: 1, ...data } }));
 
 it("lists runs, newest first, with the current project's filter and a hint at older ones", async () => {
-	setCredentials(env.pika.url, { repository: async () => ({ project: "widgets" }) });
+	git(env.workspace.cwd, "init", "-q");
+	await mkdir(join(env.workspace.cwd, ".pi", "pika"), { recursive: true });
+	await writeFile(join(env.workspace.cwd, PROJECT_CONFIG), JSON.stringify({ project: "widgets" }));
 	env.pika.routes.set("herder/runs", { body: { items: [SUMMARY, { runId: "r-2", repo: "", status: "running", stepCount: 1 }], nextCursor: "c" } });
 	const result = await env.call("recall_herder", { scope: "project", limit: 2 });
 	expect(result.isError).toBe(false);
 	const request = env.pika.requestsTo("herder/runs")[0]!;
 	expect(Object.fromEntries(request.query)).toEqual({ limit: "2", repo: "widgets" });
-	expect(request.authorization).toBe(`Bearer ${TOKEN}`);
 	expect(result.text).toBe([
 		PREAMBLE, "2 Herder runs in project widgets, newest first:", "",
 		'1. "Add pagination"',

@@ -16,6 +16,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Result } from "@ff-labs/fff-node";
 import { expect } from "vitest";
+import type { AgentHostContext } from "../../../host-context.ts";
 import { type FffBackend, type SidecarBackendOptions, SidecarFffBackend } from "../../client.ts";
 import { createFffExtension } from "../../index.ts";
 
@@ -178,6 +179,7 @@ export interface HarnessOptions {
 	backend: FffBackend;
 	agentDir: string;
 	cwd: string;
+	host?: AgentHostContext;
 	mode?: ExtensionContext["mode"];
 	flags?: Record<string, boolean | string>;
 	entries?: SessionEntryRecord[];
@@ -249,7 +251,7 @@ export function createSessionHarness(options: HarnessOptions) {
 	} as unknown as ExtensionAPI;
 
 	if (options.extensionSetup !== false) {
-		(options.extensionSetup ?? createFffExtension({ backend: options.backend, agentDir: options.agentDir }))(pi);
+		(options.extensionSetup ?? createFffExtension({ backend: options.backend, agentDir: options.agentDir, host: options.host }))(pi);
 	}
 
 	return {

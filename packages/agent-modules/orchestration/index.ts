@@ -5,10 +5,10 @@
  * - Unified `WorkerRuntime` + `WorktreePool` (conflict-free auto-land + Herder ro/rw leases)
  * - 4 cohesive tools: `worker`, `board`, `herder`, and opt-in `council`
  * - Headless slash commands: `/agents`, `/swarm`, `/herder`, `/herder-improve`, `/herder-simplify`, opt-in `/council`
- * - Unified `OrchestrationHostBridge` (`Symbol.for("pi-pika.orchestration")`) + `activeDescendants` contributor
+ * - Unified `OrchestrationHostBridge` (installed on `AgentHostContext`) + `activeDescendants` contributor
  */
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getHostConfig } from "../runtime-registry.ts";
+import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { type AgentHostContext, createAgentHostContext } from "../host-context.ts";
 import { registerAgentsCommand } from "./src/commands.ts";
 import { registerCouncil } from "./src/council/index.ts";
 import { registerHerder } from "./src/herder/index.ts";
@@ -18,8 +18,8 @@ import { registerSwarmCoach } from "./src/swarm/coach.ts";
 import { registerSwarmMode } from "./src/swarm/mode.ts";
 import { registerWorkerTool } from "./src/worker-tool.ts";
 
-function isCouncilEnabledByConfig(): boolean {
-	const hostOptional = getHostConfig()?.optionalModules;
+function isCouncilEnabledByConfig(host?: AgentHostContext): boolean {
+	const hostOptional = host?.config.optionalModules;
 	if (Array.isArray(hostOptional) && hostOptional.some((m) => m.trim().toLowerCase() === "council")) {
 		return true;
 	}
@@ -33,9 +33,9 @@ function isCouncilEnabledByConfig(): boolean {
 	return false;
 }
 
-export function createOrchestrationExtension(kernelOverride?: OrchestrationKernel) {
+export function createOrchestrationExtension(kernelOverride?: OrchestrationKernel, hostOverride?: AgentHostContext): ExtensionFactory {
 	return function orchestrationExtension(pi: ExtensionAPI): void {
-		const kernel = kernelOverride ?? getOrchestrationKernel();
+		const kernel = kernelOverride ?? getOrchestrationKernel(hostOverride);
 		let activeSessionId: string | undefined;
 		let detachChannel: (() => void) | undefined;
 
@@ -81,10 +81,14 @@ export function createOrchestrationExtension(kernelOverride?: OrchestrationKerne
 		registerAgentsCommand(pi, kernel);
 		registerHerder(pi, kernel);
 
-		if (isCouncilEnabledByConfig()) {
+		if (isCouncilEnabledByConfig(kernel.host)) {
 			registerCouncil(pi, kernel);
 		}
 	};
+}
+
+export function createModule(host: AgentHostContext = createAgentHostContext()): ExtensionFactory {
+	return createOrchestrationExtension(undefined, host);
 }
 
 export default createOrchestrationExtension();

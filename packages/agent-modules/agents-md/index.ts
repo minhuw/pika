@@ -1,8 +1,9 @@
 // agents-md: AGENTS.md (and CLAUDE.md, ...) is the repository's reviewed, versioned rule store. The review gate
 // (gate.ts) shows the user every edit/write of one before it applies; `agents_md_lint` checks them offline (lint.ts).
 import { readFileSync, statSync } from "node:fs";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { createAgentHostContext, type AgentHostContext } from "../host-context.ts";
 import { displayPath, registerGate, resolveToolPath, rootFor } from "./gate.ts";
 import { formatFinding, lintContextFile, repositoryContextFiles, type LintFinding } from "./lint.ts";
 
@@ -81,7 +82,13 @@ function registerLintTool(pi: ExtensionAPI): void {
 }
 
 /** The review gate for edits and writes of context files, and the `agents_md_lint` tool. */
+export function createModule(host: AgentHostContext = createAgentHostContext()): ExtensionFactory {
+	return function agentsMdExtension(pi: ExtensionAPI): void {
+		registerGate(pi, host);
+		registerLintTool(pi);
+	};
+}
+
 export default function agentsMdExtension(pi: ExtensionAPI): void {
-	registerGate(pi);
-	registerLintTool(pi);
+	createModule()(pi);
 }

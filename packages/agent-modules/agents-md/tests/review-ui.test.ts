@@ -4,11 +4,11 @@ import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { CHOICES, PROPOSE_ONLY_KEY, reasons, reviewToolCall } from "../gate.ts";
+import { createAgentHostContext } from "../../host-context.ts";
+import { CHOICES, reasons, reviewToolCall } from "../gate.ts";
 import {
 	diffStats,
 	promptReviewDialog,
-	STRUCTURED_UI_KEY,
 	type DiffReviewPayload,
 	type ReviewInput,
 } from "../review-ui.ts";
@@ -84,24 +84,21 @@ describe("promptReviewDialog and reviewToolCall structured-ui bridge", () => {
 		writeFileSync(join(repo, "AGENTS.md"), RULES);
 	});
 
-	afterEach(() => {
-		delete (globalThis as Record<symbol, unknown>)[PROPOSE_ONLY_KEY];
-		delete (globalThis as Record<symbol, unknown>)[STRUCTURED_UI_KEY];
-	});
+	afterEach(() => {});
 
 	it("returns undefined immediately when aborted or when no structured-ui bridge is registered", async () => {
 		const ctx = { ui: {} } as unknown as Pick<ExtensionContext, "ui">;
 		await expect(promptReviewDialog(ctx, makeInput())).resolves.toBeUndefined();
 
 		const request = vi.fn();
-		(globalThis as Record<symbol, unknown>)[STRUCTURED_UI_KEY] = { request };
+		const host = createAgentHostContext({ structuredUi: { request } });
 		const preAborted = new AbortController();
 		preAborted.abort();
-		await expect(promptReviewDialog(ctx, makeInput(), preAborted.signal)).resolves.toBeUndefined();
+		await expect(promptReviewDialog(ctx, makeInput(), preAborted.signal, host)).resolves.toBeUndefined();
 		expect(request).not.toHaveBeenCalled();
 	});
 
-	it("routes diff_review through Symbol.for('pi-pika.structured-ui') for Apply, Reject, and Reject with a note", async () => {
+	it("routes diff_review through host.structuredUi for Apply, Reject, and Reject with a note", async () => {
 		const editArgs = {
 			path: "AGENTS.md",
 			edits: [{ oldText: "- Run the tests.", newText: "- Read `docs/missing.md` before running tests." }],
@@ -124,9 +121,9 @@ describe("promptReviewDialog and reviewToolCall structured-ui bridge", () => {
 
 		// 1. Apply via object bridge
 		const request = vi.fn(async (_kind: string, _payload: unknown) => ({ choice: CHOICES.apply }));
-		(globalThis as Record<symbol, unknown>)[STRUCTURED_UI_KEY] = { request };
+		const applyHost = createAgentHostContext({ structuredUi: { request } });
 		const applyCase = makeCtx();
-		await expect(reviewToolCall("edit", editArgs, applyCase.ctx)).resolves.toBeUndefined();
+		await expect(reviewToolCall("edit", editArgs, applyCase.ctx, applyHost)).resolves.toBeUndefined();
 		expect(request).toHaveBeenCalledTimes(1);
 		expect(request.mock.calls[0]?.[0]).toBe("diff_review");
 		const payload = request.mock.calls[0]?.[1] as DiffReviewPayload;
@@ -137,20 +134,20 @@ describe("promptReviewDialog and reviewToolCall structured-ui bridge", () => {
 
 		// 2. Reject with inline note via object bridge
 		const noteRequest = vi.fn(async () => ({ action: "note", note: "Keep tests rule" }));
-		(globalThis as Record<symbol, unknown>)[STRUCTURED_UI_KEY] = { request: noteRequest };
+		const noteHost = createAgentHostContext({ structuredUi: { request: noteRequest } });
 		const noteCase = makeCtx();
-		await expect(reviewToolCall("edit", editArgs, noteCase.ctx)).resolves.toEqual({
+		await expect(reviewToolCall("edit", editArgs, noteCase.ctx, noteHost)).resolves.toEqual({
 			block: true,
 			reason: reasons.rejected("AGENTS.md", "Keep tests rule"),
 		});
 		expect(noteCase.input).not.toHaveBeenCalled();
 
 		// 3. Reject via bridge
-		(globalThis as Record<symbol, unknown>)[STRUCTURED_UI_KEY] = {
-			request: vi.fn(async () => ({ action: "reject" })),
-		};
+		const rejectHost = createAgentHostContext({
+			structuredUi: { request: vi.fn(async () => ({ action: "reject" })) },
+		});
 		const rejectCase = makeCtx();
-		await expect(reviewToolCall("edit", editArgs, rejectCase.ctx)).resolves.toEqual({
+		await expect(reviewToolCall("edit", editArgs, rejectCase.ctx, rejectHost)).resolves.toEqual({
 			block: true,
 			reason: reasons.rejected("AGENTS.md"),
 		});

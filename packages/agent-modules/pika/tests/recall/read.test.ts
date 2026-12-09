@@ -1,6 +1,5 @@
 import { expect, it } from "vitest";
 import { BUDGET, PREAMBLE } from "../../recall/format.ts";
-import { TOKEN } from "../support/pika-server.ts";
 import { recallSuite } from "./support/runtime.ts";
 
 const env = recallSuite({ base: "/pika" });
@@ -34,7 +33,6 @@ it("reads an overview: the session, its children, and every turn with its tool c
 	expect(result.isError).toBe(false);
 	for (const path of ["sessions/s-1", "sessions/s-1/trace", "sessions/s-1/turns"]) {
 		expect(env.pika.requestsTo(path)).toHaveLength(1);
-		expect(env.pika.requestsTo(path)[0]!.authorization).toBe(`Bearer ${TOKEN}`);
 	}
 	expect(env.pika.requestsTo("sessions/s-1/turns")[0]!.query.get("limit")).toBe("100");
 	expect(result.text).toBe([

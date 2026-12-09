@@ -1,14 +1,12 @@
-// A real `pi --mode rpc` process, for the relay checks: two of them must be separate processes, since pika publishes
-// its credentials on `globalThis` and each session logs in as a different device.
+// A real `pi --mode rpc` helper process for isolated CLI checks.
 import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, createWriteStream, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import type { RuntimeHostConfig } from "@pika/agent-modules/runtime-registry";
+import { fileURLToPath } from "node:url";
+import type { AgentHostConfig } from "@pika/agent-modules/host-context";
 import { check, sleep, waitFor } from "./util.ts";
 
 const CLI = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "bundle", "cli.js");
-const HOST_CONFIG_PRELOAD_URL = pathToFileURL(join(import.meta.dirname, "host-config-preload.mjs")).href;
 
 export interface SessionEntry {
 	type: string;
@@ -46,8 +44,8 @@ export interface RpcPiOptions {
 	/** Each process's pid is appended here, so the script's trap stops it on any exit. */
 	pidFile: string;
 	logFile: string;
-	/** Optional host-injected Pika runtime config (loaded via `--import host-config-preload.mjs`). */
-	hostConfig?: RuntimeHostConfig;
+	/** Optional non-secret host config metadata (never carries `pkn_` credentials). */
+	hostConfig?: AgentHostConfig;
 	/** Override the Pi CLI script (e.g. `FAUX_PI_RPC_PATH` for deterministic offline RPC). */
 	cliPath?: string;
 	/** Extra Node/CLI flags placed before `cliPath`. */
@@ -84,18 +82,15 @@ export class RpcPi {
 		const { cwd, agentDir, sessionDir, extensions, provider, model, name, pidFile, logFile, hostConfig, cliPath, cliArgs, env: extraEnv, inheritPikaEnv } = this.options;
 		for (const dir of [cwd, agentDir, sessionDir]) mkdirSync(dir, { recursive: true });
 		const targetCli = cliPath ?? CLI;
-		const preloadArgs = hostConfig ? ["--import", HOST_CONFIG_PRELOAD_URL] : [];
 		const prefixArgs = cliArgs ?? [];
 		const args = [
-			...preloadArgs,
 			...prefixArgs,
 			targetCli, "--mode", "rpc", "--provider", provider, "--model", model, "--name", name, "--session-dir", sessionDir,
 			"--no-extensions", ...extensions.flatMap((path) => ["-e", path]),
 			"--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-mcp", "--offline",
 		];
 		const env: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1", ...extraEnv };
-		if (hostConfig) env.PIKA_E2E_HOST_CONFIG = JSON.stringify(hostConfig);
-		else delete env.PIKA_E2E_HOST_CONFIG;
+		if (hostConfig?.nodeHome) env.PIKA_NODE_HOME = hostConfig.nodeHome;
 		if (!inheritPikaEnv) {
 			for (const key of ["PIKA_DISABLED", "PI_RELAY_DISABLED"]) delete env[key];
 		}

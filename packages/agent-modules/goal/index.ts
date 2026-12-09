@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { createAgentHostContext, type AgentHostContext } from "../host-context.ts";
 
 const SNAPSHOT = "goal-state";
 const MESSAGE = "goal-instruction";
@@ -56,6 +57,10 @@ function matches(target: Target, identity: string, key: string): boolean {
  if (target.kind === "executions") return target.executions.some(({ id, executionId }) => identity === `execution:${digest([id, executionId])}`);
  return key === `herder:${target.runId}:${target.launch}`;
 }
+export function createModule(_host: AgentHostContext = createAgentHostContext()): ExtensionFactory {
+	return goalExtension;
+}
+
 export default function goalExtension(pi: ExtensionAPI): void {
  let goal: Goal | undefined;
  let broken = false, uiDepth = 0, owned = false, preparing = false, inactiveSent = false;
@@ -146,7 +151,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
    else if (text.startsWith("--budget")) {
     const match = /^--budget\s+(\S+)\s+([\s\S]+)$/.exec(text);
     if (!match) throw new Error(HELP);
-    budget = tokens(match[1]); objective = match[2].trim();
+    budget = tokens(match[1]!); objective = match[2]!.trim();
    } else if (/^(?:pause|resume|stop|status|help)(?:\s|$)/.test(text) || text.startsWith("--")) throw new Error(HELP);
    if (!objective) throw new Error(HELP);
    if (goal && !["completed", "stopped"].includes(goal.state)) throw new Error("A goal already exists. Stop it before starting another.");

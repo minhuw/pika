@@ -1,11 +1,7 @@
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-	getOrCreateProposeOnlyPolicyRegistry,
-	hasSessionMode,
-	setStructuredUiBridge,
-} from "../../runtime-registry.ts";
+import { createAgentHostContext } from "../../host-context.ts";
 import { hashGoal } from "../src/herder/artifacts.ts";
 import { baseRef, integrationRef } from "../src/herder/config.ts";
 import { createIntegrator, deliver, runHerderDag } from "../src/herder/engine.ts";
@@ -44,10 +40,7 @@ const SAMPLE_PLAN = `# Plan
 - [ ] T2 (AC-1) Add documentation note
 `;
 
-afterEach(() => {
-	setStructuredUiBridge(undefined);
-	getOrCreateProposeOnlyPolicyRegistry().policies.clear();
-});
+afterEach(() => {});
 
 describe("Herder unified engine on WorkerRuntime", () => {
 	it("executes a multi-step DAG with dependencies, verifies via verifier gate, delivers atomically, and cleans up worktrees/refs", async () => {
@@ -159,7 +152,9 @@ describe("Herder unified engine on WorkerRuntime", () => {
 
 	it("wires unified herder tool actions (start, plan via StructuredUiBridge, findings, background launch, propose-only deliver refusal, abort) and HostBridge", async () => {
 		const repo = fixtures.create({ "README.md": "# tool test\n", "src/.keep": "" });
+		const host = createAgentHostContext();
 		const runtime = new WorkerRuntime({
+			host,
 			executor: async (ctx) => {
 				if (ctx.role.name === "worker") {
 					writeFileSync(join(ctx.cwd, "src/greet.ts"), "export function greet() { return 'hi'; }\n");
@@ -167,19 +162,19 @@ describe("Herder unified engine on WorkerRuntime", () => {
 				return { text: "step ok", usage: { input: 2, output: 2 } };
 			},
 		});
-		const kernel = new OrchestrationKernel(runtime);
+		const kernel = new OrchestrationKernel(runtime, host);
 		const h = createMockPiHarness({ sessionId: "herder-tool-1", cwd: repo.dir });
 		registerHerder(h.pi, kernel);
 		await h.emitLifecycle("session_start", { reason: "startup" });
 
 		const reviewKinds: string[] = [];
-		setStructuredUiBridge({
+		host.structuredUi = {
 			request: async (kind, payload: any) => {
 				reviewKinds.push(`${kind}:${payload?.variant ?? "picker"}`);
 				if (kind === "findings_picker") return { selected: ["1"], note: "focus on #1" };
 				return { choice: "approve", approved: true };
 			},
-		});
+		};
 
 		const tool = h.tools.get("herder");
 		expect(tool).toBeDefined();
@@ -206,7 +201,7 @@ describe("Herder unified engine on WorkerRuntime", () => {
 		const started = await tool.execute("s-1", { action: "start", goal: "Add greeting helper" }, undefined, undefined, h.ctx);
 		const runId = started.details.runId as string;
 		expect(runId).toMatch(/^\d{8}-\d{6}-[0-9a-f]{4}$/);
-		expect(hasSessionMode("herder-tool-1", "herder")).toBe(true);
+		expect(host.sessionModes.has("herder-tool-1", "herder")).toBe(true);
 		expect(h.emittedEvents.some((e) => e.name === HERDER_RUN_EVENT)).toBe(true);
 		expect(kernel.getSnapshot("herder-tool-1")?.herderRuns.some((r) => r.runId === runId)).toBe(true);
 
@@ -246,7 +241,7 @@ describe("Herder unified engine on WorkerRuntime", () => {
 		expect(launchMsg?.message.details).toMatchObject({ runId, launch: 1 });
 
 		// 5. Propose-only policy refuses deliver so verified worktrees stay parked for review
-		getOrCreateProposeOnlyPolicyRegistry().policies.set("herder-tool-1", {
+		host.proposeOnly.set({
 			id: "herder-tool-1",
 			commonDir: repo.commonDir,
 			toplevel: repo.dir,
@@ -258,11 +253,11 @@ describe("Herder unified engine on WorkerRuntime", () => {
 		);
 
 		// 6. Abort via OrchestrationHostBridge stopTarget cleans up worktrees & refs
-		getOrCreateProposeOnlyPolicyRegistry().policies.clear();
+		host.proposeOnly.policies.clear();
 		const stopRes = await kernel.bridge.stopTarget("herder-tool-1", { kind: "herder_run", runId });
 		expect(stopRes).toEqual({ ok: true, stopped: true });
 		expect(openRun(repo.commonDir, runId).state().status).toBe("abandoned");
-		expect(hasSessionMode("herder-tool-1", "herder")).toBe(false);
+		expect(host.sessionModes.has("herder-tool-1", "herder")).toBe(false);
 		expect(repo.worktreeCount()).toBe(1);
 
 		await h.emitLifecycle("session_shutdown");

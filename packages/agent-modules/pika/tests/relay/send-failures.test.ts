@@ -1,13 +1,12 @@
 import { expect, it } from "vitest";
 import { RelayConnection, RequestError } from "../../relay/connection.ts";
 import { type HelloSession, RELAY_VERSION, timing } from "../../relay/protocol.ts";
-import { TOKEN } from "./support/relay-server.ts";
 import { queueToolCall, relaySuite, runTool, setReplies, sleep, statusLines, toolResults, waitFor, waitOnline } from "./support/runtime.ts";
 
 const connections: RelayConnection[] = [];
 const s = relaySuite({ beforeCleanup: () => { for (const c of connections.splice(0)) c.close(); } });
 const pendingCount = (c: RelayConnection) => (c as unknown as { pending: Map<string, unknown> }).pending.size;
-const makeConn = (hello: () => HelloSession) => { const c = new RelayConnection({ url: s.relay.url, token: TOKEN }, { hello, onMessage() {}, onStatus() {}, onChange() {} }); connections.push(c); return c; };
+const makeConn = (hello: () => HelloSession) => { const c = new RelayConnection(s.relay.createBridge(), { hello, onMessage() {}, onStatus() {}, onChange() {} }); connections.push(c); return c; };
 const connect = async (id = "bare-session") => { const c = makeConn(() => ({ id, cwd: "/tmp", project: "project", host: "host", state: "idle", relayVersion: RELAY_VERSION })); c.start(); await waitFor(() => c.online, 5_000, "online"); return c; };
 
 it("records a message whose connection closed before the server answered as unknown", async () => {
@@ -16,6 +15,7 @@ it("records a message whose connection closed before the server answered as unkn
 	s.relay.onSend = (_f, c) => (c.ws.terminate(), "none");
 	expect(await runTool(a, "relay_send", { to: "peer", text: "dropped" }, "send")).toEqual({ text: "relay_send failed: the relay connection closed before the server answered; the message may or may not have been accepted.", isError: true });
 	s.relay.onSend = undefined;
+	await a.ask("/relay on");
 	await waitOnline(s.relay, a.id);
 	s.relay.onSend = () => "none";
 	timing.sentTimeoutMs = 200;

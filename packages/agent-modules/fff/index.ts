@@ -4,36 +4,33 @@
  */
 
 import nodePath from "node:path";
-import type { AgentToolResult, ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, ExtensionAPI, ExtensionContext, ExtensionFactory, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { GrepCursor, GrepMode, GrepResult, SearchResult } from "@ff-labs/fff-node";
 import { type Static, type TSchema, Type } from "typebox";
 import {
+	createAgentHostContext,
+	resolveHostAgentDir,
+	type AgentHostContext,
 	type ChildSessionHook,
-	getOrCreateProcessSingleton,
-	RUNTIME_REGISTRY_KEYS,
-	syncNamedChildSessionHook,
-} from "../runtime-registry.ts";
+} from "../host-context.ts";
 import { type EnsureRootResult, type FffBackend, getSharedFffBackend, SCAN_TIMEOUT_MS } from "./client.ts";
 import { type FffMode, loadConfig, VALID_MODES } from "./config.ts";
 import { canonicalRoot, type DbPaths, HOME_DIR, isFsRoot, isHomeDir, piDataDir, resolveDbPaths } from "./paths.ts";
 import { buildQuery, rootCovers, routePathConstraint } from "./query.ts";
 
 // ---------------------------------------------------------------------------
-// Constants & shared process state
+// Constants & per-host state
 // ---------------------------------------------------------------------------
 
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
-export const CHILD_SESSION_HOOKS = RUNTIME_REGISTRY_KEYS.childSessionHooks;
-const FFF_SHARED_SESSION_STATE_KEY = Symbol.for("pi-extensions.fff.session-state");
-const CURSOR_STORE_KEY = Symbol.for("pi-extensions.fff.cursors");
-const LOAD_PROBE_EVENT = "pi-extensions.fff.load-probe";
+const LOAD_PROBE_EVENT = "pi-fff:load-probe";
 
 export type { ChildSessionHook };
 
-interface FffSharedSessionState {
+interface FffHostState {
 	boundApis: WeakSet<object>;
 	openInstances: Set<object>;
-	hook?: ChildSessionHook;
+	cursors: CursorStore;
 }
 
 interface ToolNames {
@@ -107,17 +104,12 @@ const errMsg = (error: unknown): string => (error instanceof Error ? error.messa
 const resolveToolNames = (mode: FffMode): ToolNames => (mode === "override" ? OVERRIDE_TOOL_NAMES : FFF_TOOL_NAMES);
 const toolNameList = (names: ToolNames): string[] => [names.grep, names.find, names.multiGrep];
 
-const getSharedSessionState = (): FffSharedSessionState =>
-	getOrCreateProcessSingleton(FFF_SHARED_SESSION_STATE_KEY, () => ({ boundApis: new WeakSet(), openInstances: new Set() }));
-
-const getCursorStore = (): CursorStore =>
-	getOrCreateProcessSingleton(CURSOR_STORE_KEY, () => ({ grep: new Map(), find: new Map(), seq: 0 }));
-
-function syncChildSessionHook(nextHook?: ChildSessionHook): void {
-	const state = getSharedSessionState();
-	if (nextHook) state.hook = nextHook;
-	syncNamedChildSessionHook("fff", state.hook, state.openInstances.size > 0 && state.hook !== undefined);
-}
+const getHostFffState = (host: AgentHostContext): FffHostState =>
+	host.getOrCreateState("fff.state", () => ({
+		boundApis: new WeakSet(),
+		openInstances: new Set(),
+		cursors: { grep: new Map(), find: new Map(), seq: 0 },
+	}));
 
 function hasAnyTool(pi: ExtensionAPI, names: readonly string[], fallback: boolean): boolean {
 	const api = pi as { getAllTools?: () => Array<{ name?: unknown }> };
@@ -127,7 +119,6 @@ function hasAnyTool(pi: ExtensionAPI, names: readonly string[], fallback: boolea
 		if (!Array.isArray(allTools)) return fallback;
 		return allTools.some((tool) => typeof tool?.name === "string" && names.includes(tool.name));
 	} catch {
-		// Action methods throw during DefaultResourceLoader's load phase; expected.
 		return fallback;
 	}
 }
@@ -139,11 +130,11 @@ function isChildSession(ctx: Pick<ExtensionContext, "mode" | "sessionManager">):
 }
 
 function putCursor<K extends "grep" | "find">(
+	store: CursorStore,
 	kind: K,
 	prefix: string,
 	value: CursorStore[K] extends Map<string, infer V> ? V : never,
 ): string {
-	const store = getCursorStore();
 	const map = store[kind] as Map<string, unknown>;
 	const id = `${prefix}${++store.seq}`;
 	map.delete(id);
@@ -155,11 +146,6 @@ function putCursor<K extends "grep" | "find">(
 	}
 	return id;
 }
-
-const storeCursor = (cursor: GrepCursor): string => putCursor("grep", "fff_c", cursor);
-const getCursor = (id: string): GrepCursor | undefined => getCursorStore().grep.get(id);
-const storeFindCursor = (cursor: FindCursor): string => putCursor("find", "", cursor);
-const getFindCursor = (id: string): FindCursor | undefined => getCursorStore().find.get(id);
 
 // ---------------------------------------------------------------------------
 // Formatting & parsing helpers
@@ -237,13 +223,13 @@ function textResult<T>(text: string, details: T): AgentToolResult<T> {
 	return { content: [{ type: "text", text }], details };
 }
 
-function grepPaging(params: { limit?: number; context?: number; cursor?: string }) {
+function grepPaging(cursors: CursorStore, params: { limit?: number; context?: number; cursor?: string }) {
 	const effectiveLimit = Math.max(1, params.limit ?? DEFAULT_GREP_LIMIT);
 	return {
 		effectiveLimit,
 		pageSize: Math.min(effectiveLimit, GREP_PAGE_SIZE_MAX),
 		context: clampContext(params.context),
-		cursor: (params.cursor ? getCursor(params.cursor) : null) ?? null,
+		cursor: (params.cursor ? cursors.grep.get(params.cursor) : null) ?? null,
 	};
 }
 
@@ -323,20 +309,27 @@ type PendingToolDefinition<TParams extends TSchema, TDetails = unknown, TState =
 export interface FffExtensionOptions {
 	backend?: FffBackend;
 	agentDir?: string;
+	host?: AgentHostContext;
 }
 
-export function createFffExtension(options?: FffExtensionOptions): (pi: ExtensionAPI) => void {
+export function createFffExtension(options?: FffExtensionOptions): ExtensionFactory {
+	const host = options?.host ?? createAgentHostContext();
+	const hostState = getHostFffState(host);
+	const cursors = hostState.cursors;
+	const storeCursor = (cursor: GrepCursor): string => putCursor(cursors, "grep", "fff_c", cursor);
+	const storeFindCursor = (cursor: FindCursor): string => putCursor(cursors, "find", "", cursor);
+	const getFindCursor = (id: string): FindCursor | undefined => cursors.find.get(id);
+
 	const childHook: ChildSessionHook = {
 		name: "fff",
 		extensionFactory: (childPi: ExtensionAPI) => activateFffExtension(childPi, true),
 	};
 
 	function activateFffExtension(pi: ExtensionAPI, fromChildHook: boolean): void {
-		const sharedState = getSharedSessionState();
-		if (sharedState.boundApis.has(pi)) return;
+		if (hostState.boundApis.has(pi)) return;
 		if (fromChildHook && hasAnyTool(pi, [FFF_TOOL_NAMES.find, FFF_TOOL_NAMES.grep], false)) return;
 
-		// Deduplicate when a child session loads `fff` both by discovered path and via `CHILD_SESSION_HOOKS`.
+		// Deduplicate when a child session loads `fff` both directly and via `childSessionHooks`.
 		let inLoadPass = true;
 		const events = (
 			pi as {
@@ -357,10 +350,10 @@ export function createFffExtension(options?: FffExtensionOptions): (pi: Extensio
 			});
 		}
 
-		sharedState.boundApis.add(pi);
+		hostState.boundApis.add(pi);
 		const instanceToken = {};
-		const resolveBackend = (): FffBackend => options?.backend ?? getSharedFffBackend();
-		const agentDir = options?.agentDir ?? piDataDir();
+		const resolveBackend = (): FffBackend => options?.backend ?? getSharedFffBackend(host);
+		const agentDir = options?.agentDir ?? resolveHostAgentDir(host) ?? piDataDir();
 		const config = loadConfig(agentDir);
 
 		let activeCwd = "";
@@ -641,8 +634,10 @@ export function createFffExtension(options?: FffExtensionOptions): (pi: Extensio
 		pi.on("session_start", async (_event, ctx) => {
 			inLoadPass = false;
 			const isChild = fromChildHook || isChildSession(ctx);
-			sharedState.openInstances.add(instanceToken);
-			syncChildSessionHook(!isChild || !sharedState.hook ? childHook : undefined);
+			if (!isChild) {
+				hostState.openInstances.add(instanceToken);
+				host.childSessionHooks.sync("fff", childHook, true);
+			}
 			currentWorkspaceRoot = null;
 			stopHomeScanStatus();
 			try {
@@ -677,8 +672,10 @@ export function createFffExtension(options?: FffExtensionOptions): (pi: Extensio
 
 		pi.on("session_shutdown", async () => {
 			stopHomeScanStatus();
-			sharedState.openInstances.delete(instanceToken);
-			syncChildSessionHook();
+			if (!childSession) {
+				hostState.openInstances.delete(instanceToken);
+				host.childSessionHooks.sync("fff", childHook, hostState.openInstances.size > 0);
+			}
 		});
 
 		// --- grep tool ---
@@ -700,7 +697,7 @@ export function createFffExtension(options?: FffExtensionOptions): (pi: Extensio
 				const toolCwd = ctx?.cwd || activeCwd;
 				const { pattern } = params;
 				const { root, query } = await resolveSearchTarget(params.path, pattern, params.exclude, toolCwd, signal);
-				const { pageSize, context, cursor } = grepPaging(params);
+				const { pageSize, context, cursor } = grepPaging(cursors, params);
 
 				const hasRegexSyntax = pattern !== pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 				let mode: GrepMode = hasRegexSyntax ? "regex" : "plain";
@@ -848,7 +845,7 @@ export function createFffExtension(options?: FffExtensionOptions): (pi: Extensio
 					if (!params.patterns?.length) throw new Error("patterns array must have at least 1 element");
 
 					const root = await ensureWorkspaceRoot(ctx?.cwd || activeCwd, signal);
-					const { effectiveLimit, pageSize, context, cursor } = grepPaging(params);
+					const { effectiveLimit, pageSize, context, cursor } = grepPaging(cursors, params);
 					const grepResult = await resolveBackend().multiGrep(
 						root,
 						{
@@ -995,6 +992,10 @@ export function createFffExtension(options?: FffExtensionOptions): (pi: Extensio
 	return function setupFffExtension(pi: ExtensionAPI): void {
 		activateFffExtension(pi, false);
 	};
+}
+
+export function createModule(host: AgentHostContext = createAgentHostContext()): ExtensionFactory {
+	return createFffExtension({ host });
 }
 
 export default function fffExtension(pi: ExtensionAPI): void {

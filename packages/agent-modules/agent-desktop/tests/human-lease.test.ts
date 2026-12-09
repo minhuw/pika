@@ -3,9 +3,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import agentDesktopExtension, {
-	DESKTOP_HUMAN_LEASE_KEY,
-	HOST_CONFIG_KEY,
+import { type AgentHostContext, createAgentHostContext } from "../../host-context.ts";
+import {
+	createModule as createAgentDesktopModule,
 	HUMAN_TAKEOVER_PAUSED_MESSAGE,
 	isHumanDesktopLeaseActive,
 } from "../index.ts";
@@ -26,7 +26,7 @@ process.stdout.write(JSON.stringify({ ok: true }) + "\\n");
 	return { binPath, logPath };
 }
 
-function registerDesktopExtension() {
+function registerDesktopExtension(host: AgentHostContext = createAgentHostContext()) {
 	let tool: ToolDefinition | undefined;
 	const pi = {
 		registerTool(def: ToolDefinition) {
@@ -36,7 +36,7 @@ function registerDesktopExtension() {
 		on() {},
 		appendEntry() {},
 	} as unknown as ExtensionAPI;
-	agentDesktopExtension(pi);
+	createAgentDesktopModule(host)(pi);
 	return tool!;
 }
 
@@ -69,8 +69,6 @@ describe("RFC-005 Phase 3 — Full-surface Human Input Lease", () => {
 	});
 
 	afterEach(() => {
-		delete (globalThis as Record<symbol, unknown>)[DESKTOP_HUMAN_LEASE_KEY];
-		delete (globalThis as Record<symbol, unknown>)[HOST_CONFIG_KEY];
 		if (savedBin === undefined) delete process.env.AGENT_DESKTOP_BIN;
 		else process.env.AGENT_DESKTOP_BIN = savedBin;
 		if (savedNodeHome === undefined) delete process.env.PIKA_NODE_HOME;
@@ -78,16 +76,14 @@ describe("RFC-005 Phase 3 — Full-surface Human Input Lease", () => {
 		rmSync(tmpDir, { recursive: true, force: true });
 	});
 
-	it("blocks both headed: true AND headed: false observation and mutation calls when Symbol.for('pi-pika.desktop-human-lease') is active", async () => {
+	it("blocks both headed: true AND headed: false observation and mutation calls when host.desktopHumanLease is active", async () => {
 		const { binPath, logPath } = makeFakeDesktopBin(tmpDir);
 		process.env.AGENT_DESKTOP_BIN = binPath;
-		const tool = registerDesktopExtension();
+		const host = createAgentHostContext({
+			desktopHumanLease: { active: true, expiresAt: Date.now() + 60_000 },
+		});
+		const tool = registerDesktopExtension(host);
 		const ctx = makeCtx(tmpDir, "sess-desktop-1");
-
-		(globalThis as Record<symbol, unknown>)[DESKTOP_HUMAN_LEASE_KEY] = {
-			active: true,
-			expiresAt: Date.now() + 60_000,
-		};
 
 		const cases: Array<{ argv: string[]; headed?: boolean }> = [
 			{ argv: ["screenshot"], headed: false },

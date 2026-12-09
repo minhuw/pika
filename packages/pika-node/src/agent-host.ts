@@ -1,14 +1,14 @@
 /**
- * Isolated per-root-session `agent-host` worker process (RFC-004 §3.2, RFC-007 §3.4).
+ * Isolated per-root-session `agent-host` worker process (RFC-004 §3.2, RFC-007 §3.4, Wave 2):
  *
  * Runs one root `AgentSession` lineage per Node child process:
  * - Disables `process.chdir` (`process.chdir.disabled === true`)
- * - Receives `{ url, token, spoolDir, nodeHome }` strictly over Node IPC into `Symbol.for("pi-pika.host-config")`
- * - Wires shared `fff` IPC backend (`Symbol.for("pi-extensions.fff.backend")`), `Symbol.for("pi-pika.relay-ipc")`,
- *   `Symbol.for("pi-pika.structured-ui")`, and live browser/desktop human lease registries
- * - Uses `DefaultResourceLoader({ noExtensions: true, noThemes: true })` with explicit
- *   `[createMcpExtension(), createCodemodeExtension(), createToolSearchExtension()]`, `ProjectTrustStore`,
- *   and `AGENT_RUNTIME_MODULES` (`./pika/index.ts` strictly last)
+ * - Receives ONLY non-secret `AgentHostConfig` over Node IPC (ZERO `pkn_` tokens or direct server HTTP/WS!)
+ * - Instantiates ONE typed `AgentHostContext` per worker and binds all modules statically via
+ *   `createRuntimeExtensions` / `createConversationExtensions` / `createBotExtensions` (zero `Symbol.for`
+ *   process globals, zero `DefaultResourceLoader` dynamic `additionalExtensionPaths`, `pika` strictly last)
+ * - Delegates `/api/node/agent/*` HTTP, JSONL/Herder ingest, multiplexed Relay RPCs, dream preemption,
+ *   `fff` IPC, structured UI, bot bridges, and human leases strictly through typed daemon IPC
  * - Coalesces delta-only `message_update` & `bash_execution_update` events at `33 ms` and flushes synchronously
  *   before lifecycle barriers (`message_end`, `entry_appended`, `turn_end`, `extension_ui_request`, `host_exit`)
  * - Cleanly hibernates after `15 min` idle via `await runtime.dispose()`, keeping `kind: "service"` alive
@@ -36,42 +36,39 @@ import {
 	type AgentSessionEvent,
 	type AgentSessionRuntime,
 	type CreateAgentSessionRuntimeFactory,
+	type ExtensionAPI,
 	type ExtensionFactory,
 	type ExtensionUIContext,
+	type InlineExtension,
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import {
+	createAgentHostContext,
+	type AgentHostConfig,
+	type AgentHostContext,
+	type BotReportNeedInput,
+	type BotReportNeedResult,
+	type BotSessionMetadata,
+	type BotUpdateMemoryInput,
+	type BotUpdateMemoryResult,
+	type DaemonAgentHttpRequest,
+	type DaemonAgentHttpResponse,
+	type DaemonIngestStatus,
+	type OrchestrationHostBridge,
+	type OrchestrationStateSnapshot,
+	type OrchestrationStopTarget,
+	type SessionModesStore,
+} from "@pika/agent-modules/host-context";
+import {
+	createBotExtensions,
+	createConversationExtensions,
+	createRuntimeExtensions,
 	resolveBotManifest,
 	resolveConversationManifest,
 	resolveRuntimeManifest,
 	type BotManifestPermissionMode,
 	type BotManifestTools,
 } from "@pika/agent-modules/manifest";
-import {
-	getHostConfig,
-	getOrchestrationBridge,
-	getOrCreateSessionModesRegistry,
-	readActiveDescendants,
-	readSessionModes,
-	setBotBridge,
-	setBrowserHumanLeaseSlot,
-	setDesktopHumanLeaseSlot,
-	setFffBackendSlot,
-	setHostConfig,
-	setRelayIpcBridge,
-	setStructuredUiBridge,
-	subscribeActiveDescendants,
-	type BotReportNeedInput,
-	type BotReportNeedResult,
-	type BotSessionMetadata,
-	type BotUpdateMemoryInput,
-	type BotUpdateMemoryResult,
-	type OrchestrationHostBridge,
-	type OrchestrationStateSnapshot,
-	type OrchestrationStopTarget,
-	type RuntimeHostConfig,
-	type SessionModesRegistry,
-} from "@pika/agent-modules/runtime-registry";
 import {
 	DEFAULT_CONVERSATION_TOOLS,
 	isServiceTier,
@@ -150,8 +147,7 @@ export interface ApprovalResolutionEntryData {
 
 export const BARRIER_EVENT_TYPES = new Set(["message_end", "entry_appended", "turn_end", "extension_ui_request", "host_exit", "agent_end"]);
 
-export interface HostConfigPayload extends RuntimeHostConfig {
-	spoolDir: string;
+export interface HostConfigPayload extends AgentHostConfig {
 	nodeHome: string;
 	agentDir?: string;
 	optionalModules?: string[];
@@ -197,14 +193,17 @@ export interface WorkerInitMessage {
 export type ParentToWorkerMessage =
 	| WorkerInitMessage
 	| { type: "command"; reqId: string; command: AgentCommand }
-	| { type: "set_service_tier"; reqId: string; serviceTier: ServiceTier }
 	| { type: "conversation.update_tools"; reqId: string; conversationTools: ConversationTools }
-	| { type: "stop_task"; reqId: string; target: StopTaskTarget }
 	| { type: "ui_response"; requestId: string; response: AgentUIResponse }
 	| { type: "fff.reply"; callId: string; ok: boolean; value?: unknown; error?: string }
+	| { type: "agent.http_reply"; callId: string; response: DaemonAgentHttpResponse }
+	| { type: "ingest.status_reply"; callId: string; status: DaemonIngestStatus }
 	| { type: "relay.frame"; handleId: string; frame: Record<string, unknown> }
+	| { type: "relay.state"; handleId: string; online: boolean }
+	| { type: "relay.unsupported"; handleId: string; reason: string }
 	| { type: "relay.close"; handleId: string; code?: number; reason?: string }
-	| { type: "relay.http_reply"; callId: string; ok: boolean; value?: unknown; error?: string }
+	| { type: "relay.http_reply"; callId: string; response: DaemonAgentHttpResponse }
+	| { type: "dream.preempt"; cwd: string }
 	| { type: "bot.report_need_reply"; callId: string; result: BotReportNeedResult }
 	| { type: "bot.update_memory_reply"; callId: string; result: BotUpdateMemoryResult }
 	| { type: "lease.browser"; sessionId: string; lease: unknown }
@@ -235,15 +234,21 @@ export type WorkerToParentMessage =
 	| { type: "telemetry"; telemetry: AgentTelemetrySnapshot }
 	| ({ type: "status"; runState: string; sessionId?: string } & WorkerSnapshotFields)
 	| { type: "command_reply"; reqId: string; ok: boolean; data?: Record<string, unknown>; code?: string; message?: string }
-	| { type: "set_service_tier_reply"; reqId: string; ok: boolean; serviceTier?: ServiceTier; code?: string; message?: string }
 	| { type: "conversation.update_tools_reply"; reqId: string; ok: boolean; needsRecycle?: boolean; tools?: string[]; code?: string; message?: string }
-	| { type: "stop_task_reply"; reqId: string; ok: boolean; result?: AgentStopTaskResult; code?: string; message?: string }
 	| { type: "ui_request"; request: PendingAgentUIRequest }
 	| { type: "fff.call"; callId: string; method: string; params: Record<string, unknown> }
+	| { type: "agent.http"; callId: string; request: Omit<DaemonAgentHttpRequest, "signal"> }
+	| { type: "ingest.open_stream"; sessionId: string; sessionFile: string; cwd: string; meta?: Record<string, unknown> }
+	| { type: "ingest.set_meta"; sessionId: string; meta: Record<string, unknown> }
+	| { type: "ingest.poke"; sessionId: string }
+	| { type: "ingest.close_stream"; sessionId: string }
+	| { type: "ingest.herder_run"; runId: string; journalPath: string; goalPath?: string; planPath?: string; meta?: Record<string, unknown> }
+	| { type: "ingest.status"; callId: string }
 	| { type: "relay.connect"; handleId: string; hello: Record<string, unknown> }
 	| { type: "relay.send"; handleId: string; frame: Record<string, unknown> }
 	| { type: "relay.disconnect"; handleId: string }
 	| { type: "relay.http"; callId: string; options: Record<string, unknown> }
+	| { type: "dream.activity"; cwd: string }
 	| { type: "bot.report_need"; callId: string; botId: string; runId?: string; input: BotReportNeedInput }
 	| { type: "bot.update_memory"; callId: string; botId: string; runId?: string; input: BotUpdateMemoryInput }
 	| { type: "stats.reply"; reqId: string; rssBytes: number; heapUsedBytes: number; rawSdkDeltas: number; coalescedWsFrames: number; activeOneShotProcesses: number; activeServiceProcesses: number; activeDescendants?: number }
@@ -665,6 +670,38 @@ export function computeConversationAllowedTools(
 	return allowed;
 }
 
+/** Shared defense-in-depth active-tool allowlist + `tool_call` barrier for Conversation and Bot profiles. */
+export function createToolGuardExtension(options: {
+	syncActiveTools: (pi: ExtensionAPI) => void;
+	isAllowed: (toolName: string) => boolean;
+	stripMcpSection: boolean;
+	blockedReason: (toolName: string) => string;
+}): ExtensionFactory {
+	return (pi) => {
+		pi.on("before_agent_start", (event) => {
+			options.syncActiveTools(pi);
+			if (options.stripMcpSection && event.systemPromptOptions?.sections) {
+				delete event.systemPromptOptions.sections.mcp_servers;
+			}
+		});
+		pi.on("turn_start", () => {
+			options.syncActiveTools(pi);
+		});
+		pi.on("mcp_servers_change", () => {
+			options.syncActiveTools(pi);
+		});
+		pi.on("tool_call", (event) => {
+			if (!options.isAllowed(event.toolName)) {
+				return {
+					block: true,
+					reason: options.blockedReason(event.toolName),
+				};
+			}
+			return undefined;
+		});
+	};
+}
+
 /**
  * Extension factory installed strictly after `createMcpExtension()` in Conversation sessions so the exact
  * active-tool allowlist is re-applied after async MCP discovery (`before_agent_start`, `turn_start`,
@@ -674,35 +711,16 @@ export function createConversationToolGuardExtension(
 	getTools: () => ConversationTools,
 	initialMcpEnabled?: boolean,
 ): ExtensionFactory {
-	return (pi) => {
-		const mcpSectionEnabled = initialMcpEnabled ?? getTools().mcp;
-		const syncAllowlist = () => {
+	const mcpSectionEnabled = initialMcpEnabled ?? getTools().mcp;
+	return createToolGuardExtension({
+		syncActiveTools: (pi) => {
 			const tools = getTools();
-			const allowed = computeConversationAllowedTools(pi.getAllTools(), tools, pi.getActiveTools());
-			pi.setActiveTools(allowed);
-		};
-		pi.on("before_agent_start", (event) => {
-			syncAllowlist();
-			if (!mcpSectionEnabled && event.systemPromptOptions?.sections) {
-				delete event.systemPromptOptions.sections.mcp_servers;
-			}
-		});
-		pi.on("turn_start", () => {
-			syncAllowlist();
-		});
-		pi.on("mcp_servers_change", () => {
-			syncAllowlist();
-		});
-		pi.on("tool_call", (event) => {
-			if (!isConversationToolAllowed(event.toolName, getTools())) {
-				return {
-					block: true,
-					reason: `Tool "${event.toolName}" is disabled in this Conversation.`,
-				};
-			}
-			return undefined;
-		});
-	};
+			pi.setActiveTools(computeConversationAllowedTools(pi.getAllTools(), tools, pi.getActiveTools()));
+		},
+		isAllowed: (toolName) => isConversationToolAllowed(toolName, getTools()),
+		stripMcpSection: !mcpSectionEnabled,
+		blockedReason: (toolName) => `Tool "${toolName}" is disabled in this Conversation.`,
+	});
 }
 
 /**
@@ -764,36 +782,18 @@ export function isBotToolAllowedByConfig(
  * `tool_call` invocations as defense-in-depth.
  */
 export function createBotToolGuardExtension(effective: BotEffectiveTools, isMemoryUpkeep = false): ExtensionFactory {
-	return (pi) => {
-		const syncActiveTools = () => {
+	return createToolGuardExtension({
+		syncActiveTools: (pi) => {
 			const current = pi.getActiveTools();
 			const filtered = current.filter((name) => isBotToolAllowedByConfig(name, effective, isMemoryUpkeep));
 			if (filtered.length !== current.length) {
 				pi.setActiveTools(filtered);
 			}
-		};
-		pi.on("before_agent_start", (event) => {
-			syncActiveTools();
-			if (!effective.mcp && event.systemPromptOptions?.sections) {
-				delete event.systemPromptOptions.sections.mcp_servers;
-			}
-		});
-		pi.on("turn_start", () => {
-			syncActiveTools();
-		});
-		pi.on("mcp_servers_change", () => {
-			syncActiveTools();
-		});
-		pi.on("tool_call", (event) => {
-			if (!isBotToolAllowedByConfig(event.toolName, effective, isMemoryUpkeep)) {
-				return {
-					block: true,
-					reason: `Tool "${event.toolName}" is disabled by this Bot's tools configuration.`,
-				};
-			}
-			return undefined;
-		});
-	};
+		},
+		isAllowed: (toolName) => isBotToolAllowedByConfig(toolName, effective, isMemoryUpkeep),
+		stripMcpSection: !effective.mcp,
+		blockedReason: (toolName) => `Tool "${toolName}" is disabled by this Bot's tools configuration.`,
+	});
 }
 
 export interface InitialModelLookupRuntime {
@@ -867,24 +867,26 @@ export function createBotMaxTurnsGuardExtension(maxTurns: number, onLimitReached
 }
 
 /**
- * Computes total live active descendants for an `agent-host` worker:
- * `Math.max(readActiveDescendants(), getOrchestrationBridge()?.countActive() ?? 0)`
- * (avoiding double-counting since `orchestration` registers an `activeDescendants` contributor,
- * while still protecting against hibernation if a bridge is installed standalone) +
- * `activeOneShotProcesses` + active autonomous modes (`goal`).
+ * Computes total live active descendants for an `agent-host` worker directly from `AgentHostContext`:
+ * `Math.max(host.activeDescendants.read(), host.orchestrationBridge?.countActive() ?? 0)`
+ * + `activeOneShotProcesses` + active autonomous modes (`goal`).
  */
-export function computeTotalActiveDescendants(sessionId: string | undefined, activeOneShotProcesses: number): number {
-	const registryCount = readActiveDescendants();
+export function computeTotalActiveDescendants(
+	host: AgentHostContext,
+	sessionId: string | undefined,
+	activeOneShotProcesses: number,
+): number {
+	const registryCount = host.activeDescendants.readTotal();
 	let bridgeCount = 0;
 	try {
-		const raw = getOrchestrationBridge()?.countActive();
+		const raw = host.orchestrationBridge?.countActive();
 		if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
 			bridgeCount = Math.floor(raw);
 		}
 	} catch {
 		bridgeCount = 0;
 	}
-	const blockingModes = readSessionModes(sessionId).filter((m) => m === "goal").length;
+	const blockingModes = host.sessionModes.read(sessionId).filter((m) => m === "goal").length;
 	return Math.max(registryCount, bridgeCount) + Math.max(0, Math.floor(activeOneShotProcesses)) + blockingModes;
 }
 
@@ -908,11 +910,15 @@ function classifyOrchestrationErrorCode(message: string): ErrorCode {
 const STOP_SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 /**
- * Routes all 4 typed `agent.stopTask` target kinds (`worker`, `herder_launch`, `herder_run`, `council`)
- * exclusively through `getOrchestrationBridge().stopTarget(sessionId, target)`.
+ * Routes all 4 typed stop target kinds (`worker`, `herder_launch`, `herder_run`, `council`)
+ * exclusively through `host.orchestrationBridge.stopTarget(sessionId, target)`.
  */
-export async function dispatchHostStopTask(target: StopTaskTarget, sessionId = ""): Promise<AgentStopTaskResult> {
-	const bridge = getOrchestrationBridge();
+export async function dispatchHostStopTask(
+	host: AgentHostContext,
+	target: StopTaskTarget,
+	sessionId = "",
+): Promise<AgentStopTaskResult> {
+	const bridge = host.orchestrationBridge;
 	if (!bridge) return { stopped: false, scope: target.kind };
 	const { targetId, orchTarget } = toOrchestrationStopTarget(target);
 	const res = await bridge.stopTarget(sessionId, orchTarget);
@@ -1052,8 +1058,8 @@ const CORE_BUILTIN_SLASH_COMMANDS: readonly AgentSlashCommand[] = [
 	{ name: "new", description: "Start a new session", source: "builtin" },
 ];
 
-export type SessionModesRegistryLike = SessionModesRegistry;
-export { getOrCreateSessionModesRegistry, readSessionModes };
+export type SessionModesRegistryLike = SessionModesStore;
+export { createAgentHostContext };
 
 /** Reads live context usage from `session.getContextUsage?.()`, clamping `percent` to `[0, 100]`. */
 export function extractContextUsage(
@@ -1311,13 +1317,18 @@ async function runWorkerMain(): Promise<void> {
 	disableProcessChdir();
 
 	const pendingFff = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
-	const pendingRelayHttp = new Map<string, { path?: string; resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+	const pendingAgentHttp = new Map<string, { resolve: (v: DaemonAgentHttpResponse) => void; timer?: NodeJS.Timeout }>();
+	const pendingIngestStatus = new Map<string, { resolve: (v: DaemonIngestStatus) => void; timer?: NodeJS.Timeout }>();
+	const pendingRelayHttp = new Map<string, { path?: string; resolve: (v: DaemonAgentHttpResponse) => void; timer?: NodeJS.Timeout }>();
 	const pendingBotNeed = new Map<string, { resolve: (v: BotReportNeedResult) => void; timer: NodeJS.Timeout }>();
 	const pendingBotMemory = new Map<string, { resolve: (v: BotUpdateMemoryResult) => void; timer: NodeJS.Timeout }>();
+	const dreamPreemptListeners = new Set<(cwd: string) => void>();
 	const relayHandles = new Map<
 		string,
 		{
-			onFrame: (frame: string | Record<string, unknown>) => void;
+			onFrame: (frame: Record<string, unknown>) => void;
+			onState?: (online: boolean) => void;
+			onUnsupported?: (reason: string) => void;
 			onClose?: (code?: number, reason?: string) => void;
 		}
 	>();
@@ -1332,6 +1343,7 @@ async function runWorkerMain(): Promise<void> {
 	>();
 
 	let runtime: AgentSessionRuntime | undefined;
+	let host: AgentHostContext = createAgentHostContext();
 	let coalescer: DeltaCoalescer | undefined;
 	let telemetryTracker: AgentTelemetryTracker | undefined;
 	let telemetryBroadcaster: TelemetryBroadcaster | undefined;
@@ -1353,6 +1365,7 @@ async function runWorkerMain(): Promise<void> {
 	let isReady = false;
 	let hibernating = false;
 	let lastRunState = "idle";
+	let unsubSessionModes: (() => void) | undefined;
 	let unsubActiveDescendants: (() => void) | undefined;
 	let subscribedOrchestrationBridge: OrchestrationHostBridge | undefined;
 	let unsubOrchestration: (() => void) | undefined;
@@ -1365,10 +1378,9 @@ async function runWorkerMain(): Promise<void> {
 
 	const browserLeases = new Map<string, unknown>();
 	const promptUiListeners = new Set<() => void>();
-	const modesRegistry = getOrCreateSessionModesRegistry();
 
 	const computeActiveDescendants = (): number =>
-		computeTotalActiveDescendants(runtime?.session.sessionId, activeOneShotProcesses);
+		computeTotalActiveDescendants(host, runtime?.session.sessionId, activeOneShotProcesses);
 
 	const applyConversationToolAllowlist = (session: AgentSession): void => {
 		if (sessionKind !== "conversation") return;
@@ -1406,7 +1418,7 @@ async function runWorkerMain(): Promise<void> {
 	const sessionSnapshotFields = (session?: AgentSession) => {
 		const contextUsage = extractContextUsage(session);
 		const telemetry = telemetryTracker?.snapshot();
-		const activeDescendants = computeTotalActiveDescendants(session?.sessionId ?? runtime?.session.sessionId, activeOneShotProcesses);
+		const activeDescendants = computeTotalActiveDescendants(host, session?.sessionId ?? runtime?.session.sessionId, activeOneShotProcesses);
 		lastReportedActiveDescendants = activeDescendants;
 		return {
 			leafId: session?.sessionManager.getLeafId() ?? null,
@@ -1417,7 +1429,7 @@ async function runWorkerMain(): Promise<void> {
 			...(currentServiceTier ? { serviceTier: currentServiceTier } : {}),
 			contextUsage: contextUsage ?? null,
 			...(telemetry ? { telemetry } : {}),
-			sessionModes: readSessionModes(session?.sessionId),
+			sessionModes: host.sessionModes.read(session?.sessionId),
 			activeDescendants,
 		};
 	};
@@ -1452,7 +1464,7 @@ async function runWorkerMain(): Promise<void> {
 
 	const pushCurrentOrchestrationSnapshot = (sessionId: string | undefined) => {
 		if (!sessionId) return;
-		const snapshot = getOrchestrationBridge()?.getSnapshot(sessionId);
+		const snapshot = host.orchestrationBridge?.getSnapshot(sessionId);
 		if (snapshot) emitOrchestrationSnapshot(snapshot);
 	};
 
@@ -1466,7 +1478,7 @@ async function runWorkerMain(): Promise<void> {
 	};
 
 	const ensureOrchestrationSubscription = () => {
-		const bridge = getOrchestrationBridge();
+		const bridge = host.orchestrationBridge;
 		if (bridge === subscribedOrchestrationBridge) return;
 		unsubOrchestration?.();
 		unsubOrchestration = undefined;
@@ -1493,13 +1505,29 @@ async function runWorkerMain(): Promise<void> {
 	const performHibernate = async (): Promise<void> => {
 		if (hibernating) return;
 		hibernating = true;
-		modesRegistry.listeners.delete(onSessionModesChanged);
+		unsubSessionModes?.();
+		unsubSessionModes = undefined;
 		unsubOrchestration?.();
 		unsubOrchestration = undefined;
 		subscribedOrchestrationBridge = undefined;
 		unsubActiveDescendants?.();
 		unsubActiveDescendants = undefined;
 		if (idleTimer) clearTimeout(idleTimer);
+		for (const [callId, entry] of pendingAgentHttp.entries()) {
+			if (entry.timer) clearTimeout(entry.timer);
+			entry.resolve({ ok: false, status: 0, error: "worker hibernating", errorKind: "aborted" });
+			pendingAgentHttp.delete(callId);
+		}
+		for (const [callId, entry] of pendingRelayHttp.entries()) {
+			if (entry.timer) clearTimeout(entry.timer);
+			entry.resolve({ ok: false, status: 0, error: "worker hibernating", errorKind: "aborted" });
+			pendingRelayHttp.delete(callId);
+		}
+		for (const [callId, entry] of pendingIngestStatus.entries()) {
+			if (entry.timer) clearTimeout(entry.timer);
+			entry.resolve({ enabled: false, state: "disabled", pendingBytes: 0, trackedStreams: 0 });
+			pendingIngestStatus.delete(callId);
+		}
 		for (const [callId, entry] of pendingBotNeed.entries()) {
 			clearTimeout(entry.timer);
 			entry.resolve({ ok: false, error: "worker hibernating" });
@@ -1510,7 +1538,7 @@ async function runWorkerMain(): Promise<void> {
 			entry.resolve({ ok: false, error: "worker hibernating" });
 			pendingBotMemory.delete(callId);
 		}
-		setBotBridge(undefined);
+		host.botBridge = undefined;
 		telemetryBroadcaster?.cancel();
 		flushSessionEntries();
 		coalescer?.flush();
@@ -1678,7 +1706,7 @@ async function runWorkerMain(): Promise<void> {
 			init.telemetryThrottleMs ?? DEFAULT_TELEMETRY_THROTTLE_MS,
 		);
 
-		// 1. Strict IPC host-config injection (never ambient process.env)
+		// 1. Direct typed AgentHostContext (zero `Symbol.for` process globals, zero `pkn_` credentials)
 		const nextHostConfig: HostConfigPayload = {
 			...init.hostConfig,
 			agentDir: init.hostConfig.agentDir ?? init.agentDir,
@@ -1694,9 +1722,9 @@ async function runWorkerMain(): Promise<void> {
 					}
 				: {}),
 		};
-		setHostConfig(nextHostConfig);
+		host = createAgentHostContext({ config: nextHostConfig });
 
-		// 1b. Native Bot Host Bridge (`Symbol.for("pi-extensions.bot-bridge")`) over Node IPC
+		// 1b. Native Bot Host Bridge over Node IPC
 		currentBotPermissionMode = init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only";
 		currentBotIsMemoryUpkeep = init.botMetadata?.triggerKind === "memory_upkeep";
 		currentBotTools = init.botTools ?? init.botMetadata?.tools;
@@ -1706,7 +1734,7 @@ async function runWorkerMain(): Promise<void> {
 				...init.botMetadata,
 				...(mergedTools ? { tools: { ...mergedTools } } : {}),
 			};
-			setBotBridge({
+			host.botBridge = {
 				metadata: botMeta,
 				reportNeed: (input: BotReportNeedInput): Promise<BotReportNeedResult> => {
 					const callId = `bneed-${randomBytes(6).toString("hex")}`;
@@ -1744,9 +1772,9 @@ async function runWorkerMain(): Promise<void> {
 						});
 					});
 				},
-			});
+			};
 		} else {
-			setBotBridge(undefined);
+			host.botBridge = undefined;
 		}
 
 		// 2. Live human leases
@@ -1755,13 +1783,13 @@ async function runWorkerMain(): Promise<void> {
 				browserLeases.set(k, v);
 			}
 		}
-		setBrowserHumanLeaseSlot(browserLeases);
+		host.browserHumanLease = browserLeases;
 		if (init.desktopLease !== undefined) {
-			setDesktopHumanLeaseSlot(init.desktopLease);
+			host.desktopHumanLease = init.desktopLease;
 		}
 
 		// 3. Shared daemon-owned `fff` IPC transport
-		setFffBackendSlot({
+		host.fffBackend = {
 			call(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
 				if (signal?.aborted) return Promise.reject(new Error("aborted"));
 				const callId = `fff-${randomBytes(6).toString("hex")}`;
@@ -1785,51 +1813,156 @@ async function runWorkerMain(): Promise<void> {
 				});
 			},
 			getPid: () => process.ppid,
-		});
+		};
 
-		// 4. Multiplexed Relay IPC bridge (zero direct Relay sockets)
-		setRelayIpcBridge({
-			connect(options) {
-				const handleId = `rel-${randomBytes(6).toString("hex")}`;
-				relayHandles.set(handleId, {
-					onFrame: options.onFrame,
-					...(options.onClose ? { onClose: options.onClose } : {}),
+		// 4. Typed Daemon IPC bridge (`/api/node/agent/*` HTTP, Relay RPCs, Ingest, Dream preemption)
+		host.daemon = {
+			agentHttp: <T = unknown>(request: DaemonAgentHttpRequest): Promise<DaemonAgentHttpResponse<T>> => {
+				if (request.signal?.aborted) {
+					return Promise.resolve({ ok: false, status: 0, error: "aborted", errorKind: "aborted" });
+				}
+				const callId = `ahttp-${randomBytes(6).toString("hex")}`;
+				const { signal, ...wireReq } = request;
+				const timeoutMs = request.timeoutMs ?? 20_000;
+				return new Promise<DaemonAgentHttpResponse<T>>((resolvePromise) => {
+					const finish = (response: DaemonAgentHttpResponse) => {
+						const entry = pendingAgentHttp.get(callId);
+						if (!entry) return;
+						pendingAgentHttp.delete(callId);
+						if (entry.timer) clearTimeout(entry.timer);
+						signal?.removeEventListener("abort", onAbort);
+						resolvePromise(response as DaemonAgentHttpResponse<T>);
+					};
+					const onAbort = () => finish({ ok: false, status: 0, error: "aborted", errorKind: "aborted" });
+					const timer = setTimeout(
+						() => finish({ ok: false, status: 0, error: `daemon agentHttp timed out after ${timeoutMs}ms`, errorKind: "timeout" }),
+						timeoutMs + 2_000,
+					);
+					timer.unref();
+					pendingAgentHttp.set(callId, { resolve: finish, timer });
+					signal?.addEventListener("abort", onAbort, { once: true });
+					sendToParent({ type: "agent.http", callId, request: wireReq });
 				});
-				sendToParent({ type: "relay.connect", handleId, hello: options.hello as Record<string, unknown> });
-				return {
-					send(frame: Record<string, unknown>) {
-						try {
-							if (telemetryTracker?.ingestRelayFrame(frame, "out") && isReady) {
-								telemetryBroadcaster?.schedule(() => telemetryTracker?.snapshot(), false);
-							}
-						} catch {
-							// Best-effort chatroom tracking must never interrupt relay sends.
-						}
-						sendToParent({ type: "relay.send", handleId, frame });
-						return true;
-					},
-					close() {
-						relayHandles.delete(handleId);
-						sendToParent({ type: "relay.disconnect", handleId });
-					},
-				};
 			},
-			fetch(options: Record<string, unknown>): Promise<unknown> {
-				const callId = `rhttp-${randomBytes(6).toString("hex")}`;
-				const path = typeof options?.path === "string" ? options.path : undefined;
-				return new Promise((resolvePromise, rejectPromise) => {
-					pendingRelayHttp.set(callId, {
-						...(path ? { path } : {}),
-						resolve: resolvePromise,
-						reject: rejectPromise,
+			relay: {
+				connect(options) {
+					const handleId = `rel-${randomBytes(6).toString("hex")}`;
+					relayHandles.set(handleId, {
+						onFrame: options.onFrame,
+						...(options.onState ? { onState: options.onState } : {}),
+						...(options.onUnsupported ? { onUnsupported: options.onUnsupported } : {}),
+						...(options.onClose ? { onClose: options.onClose } : {}),
 					});
-					sendToParent({ type: "relay.http", callId, options });
-				});
+					sendToParent({ type: "relay.connect", handleId, hello: options.hello });
+					return {
+						send(frame: Record<string, unknown>) {
+							try {
+								if (telemetryTracker?.ingestRelayFrame(frame, "out") && isReady) {
+									telemetryBroadcaster?.schedule(() => telemetryTracker?.snapshot(), false);
+								}
+							} catch {
+								// Best-effort chatroom tracking must never interrupt relay sends.
+							}
+							sendToParent({ type: "relay.send", handleId, frame });
+							return true;
+						},
+						close() {
+							relayHandles.delete(handleId);
+							sendToParent({ type: "relay.disconnect", handleId });
+						},
+					};
+				},
+				http<T = unknown>(options: {
+					path: string;
+					method?: "GET" | "POST" | "PUT" | "DELETE";
+					body?: unknown;
+					timeoutMs?: number;
+					signal?: AbortSignal;
+				}): Promise<DaemonAgentHttpResponse<T>> {
+					if (options.signal?.aborted) {
+						return Promise.resolve({ ok: false, status: 0, error: "aborted", errorKind: "aborted" });
+					}
+					const callId = `rhttp-${randomBytes(6).toString("hex")}`;
+					const { signal, ...wireOpts } = options;
+					const timeoutMs = options.timeoutMs ?? 15_000;
+					return new Promise<DaemonAgentHttpResponse<T>>((resolvePromise) => {
+						const finish = (response: DaemonAgentHttpResponse) => {
+							const entry = pendingRelayHttp.get(callId);
+							if (!entry) return;
+							pendingRelayHttp.delete(callId);
+							if (entry.timer) clearTimeout(entry.timer);
+							signal?.removeEventListener("abort", onAbort);
+							resolvePromise(response as DaemonAgentHttpResponse<T>);
+						};
+						const onAbort = () => finish({ ok: false, status: 0, error: "aborted", errorKind: "aborted" });
+						const timer = setTimeout(
+							() => finish({ ok: false, status: 0, error: `relay http timed out after ${timeoutMs}ms`, errorKind: "timeout" }),
+							timeoutMs + 2_000,
+						);
+						timer.unref();
+						pendingRelayHttp.set(callId, { path: options.path, resolve: finish, timer });
+						signal?.addEventListener("abort", onAbort, { once: true });
+						sendToParent({ type: "relay.http", callId, options: wireOpts });
+					});
+				},
 			},
-		});
+			ingest: {
+				openStream: (params) => {
+					sendToParent({
+						type: "ingest.open_stream",
+						sessionId: params.sessionId,
+						sessionFile: params.sessionFile,
+						cwd: params.cwd,
+						...(params.meta ? { meta: params.meta } : {}),
+					});
+				},
+				setMeta: (params) => {
+					sendToParent({ type: "ingest.set_meta", sessionId: params.sessionId, meta: params.meta });
+				},
+				poke: (sessionId) => {
+					sendToParent({ type: "ingest.poke", sessionId });
+				},
+				closeStream: (sessionId) => {
+					sendToParent({ type: "ingest.close_stream", sessionId });
+				},
+				herderRun: (params) => {
+					sendToParent({
+						type: "ingest.herder_run",
+						runId: params.runId,
+						journalPath: params.journalPath,
+						...(params.goalPath ? { goalPath: params.goalPath } : {}),
+						...(params.planPath ? { planPath: params.planPath } : {}),
+						...(params.meta ? { meta: params.meta } : {}),
+					});
+				},
+				status: (): Promise<DaemonIngestStatus> => {
+					const callId = `ing-${randomBytes(6).toString("hex")}`;
+					return new Promise<DaemonIngestStatus>((resolvePromise) => {
+						const timer = setTimeout(() => {
+							pendingIngestStatus.delete(callId);
+							resolvePromise({ enabled: false, state: "offline", pendingBytes: 0, trackedStreams: 0, lastError: "ingest status timed out" });
+						}, 5_000);
+						timer.unref();
+						pendingIngestStatus.set(callId, { resolve: resolvePromise, timer });
+						sendToParent({ type: "ingest.status", callId });
+					});
+				},
+			},
+			dream: {
+				notifyActivity: (cwd: string) => {
+					sendToParent({ type: "dream.activity", cwd });
+				},
+				onPreempt: (listener: (cwd: string) => void) => {
+					dreamPreemptListeners.add(listener);
+					return () => {
+						dreamPreemptListeners.delete(listener);
+					};
+				},
+			},
+		};
 
 		// 5. Structured UI bridge (`diff_review`, `findings_picker`, `herder_review`)
-		setStructuredUiBridge({
+		host.structuredUi = {
 			async request(kind: string, payload: unknown, options?: { signal?: AbortSignal }) {
 				if (kind !== "diff_review" && kind !== "findings_picker" && kind !== "herder_review") {
 					return undefined;
@@ -1862,7 +1995,7 @@ async function runWorkerMain(): Promise<void> {
 				}
 				return await requestUi(req, options?.signal);
 			},
-		});
+		};
 
 		// 6. Per-session EventBus (`pika` uploader listens on `herder:run` directly)
 		const eventBus = createEventBus();
@@ -1929,8 +2062,9 @@ async function runWorkerMain(): Promise<void> {
 			}
 			await projectTrustPromise;
 		};
+		const enabledOptional = resolveEnabledOptionalModules(init.hostConfig.optionalModules);
 		const modulePaths = init.skipAgentModules
-			? { extensionPaths: [] as string[], skillPaths: [] as string[], promptPaths: [] as string[] }
+			? { skillPaths: [] as string[], promptPaths: [] as string[] }
 			: isConversation
 				? resolveConversationModulePaths(currentConversationTools)
 				: isBot
@@ -1938,7 +2072,17 @@ async function runWorkerMain(): Promise<void> {
 							permissionMode: init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only",
 							...(init.botTools ? { tools: init.botTools } : {}),
 						})
-					: resolveAgentModulePaths(resolveEnabledOptionalModules(init.hostConfig.optionalModules));
+					: resolveAgentModulePaths(enabledOptional);
+		const moduleExtensions: InlineExtension[] = init.skipAgentModules
+			? []
+			: isConversation
+				? createConversationExtensions(host, currentConversationTools).extensions
+				: isBot
+					? createBotExtensions(host, {
+							permissionMode: init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only",
+							...(init.botTools ? { tools: init.botTools } : {}),
+						}).extensions
+					: createRuntimeExtensions(host, enabledOptional).extensions;
 
 		const extraFactories: ExtensionFactory[] = [];
 		if (isBot && typeof init.maxTurns === "number" && Number.isSafeInteger(init.maxTurns) && init.maxTurns > 0) {
@@ -2158,10 +2302,10 @@ async function runWorkerMain(): Promise<void> {
 					noExtensions: true,
 					noThemes: true,
 					...(isConversation ? { noSkills: true, noPromptTemplates: true, noContextFiles: true } : {}),
-					additionalExtensionPaths: modulePaths.extensionPaths,
+					additionalExtensionPaths: [],
 					additionalSkillPaths: modulePaths.skillPaths,
 					additionalPromptTemplatePaths: modulePaths.promptPaths,
-					extensionFactories: builtinFactories,
+					extensionFactories: [...builtinFactories, ...moduleExtensions],
 				},
 			});
 
@@ -2384,8 +2528,8 @@ async function runWorkerMain(): Promise<void> {
 			}
 		};
 
-		modesRegistry.listeners.add(onSessionModesChanged);
-		unsubActiveDescendants = subscribeActiveDescendants(onActiveDescendantsChanged);
+		unsubSessionModes = host.sessionModes.subscribe(onSessionModesChanged);
+		unsubActiveDescendants = host.activeDescendants.subscribe(onActiveDescendantsChanged);
 		runtime.setRebindSession(bindSession);
 		await bindSession(runtime.session);
 
@@ -2675,7 +2819,30 @@ async function runWorkerMain(): Promise<void> {
 				}
 				case "orchestration": {
 					ensureOrchestrationSubscription();
-					const bridge = getOrchestrationBridge();
+					if (command.action === "stop") {
+						const seqBefore = emittedOrchestrationSeq;
+						try {
+							const stopResult = await dispatchHostStopTask(host, command.target, session.sessionId);
+							flushSessionEntries();
+							const snapshot = host.orchestrationBridge?.getSnapshot(session.sessionId);
+							if (snapshot && emittedOrchestrationSeq === seqBefore) {
+								emitOrchestrationSnapshot(snapshot);
+							}
+							emitStatus(effectiveRunState(session), session);
+							resetIdleTimer();
+							replyOk({
+								action: "stop",
+								...stopResult,
+								...(snapshot ? { updatedAt: snapshot.updatedAt, swarmActive: snapshot.swarmActive } : {}),
+								leafId: session.sessionManager.getLeafId(),
+							});
+						} catch (error) {
+							const msg = error instanceof Error ? error.message : String(error);
+							replyErr(classifyOrchestrationErrorCode(msg), msg);
+						}
+						return;
+					}
+					const bridge = host.orchestrationBridge;
 					if (!bridge) {
 						replyErr("unsupported", "orchestration bridge is not available in this session");
 						return;
@@ -2725,15 +2892,6 @@ async function runWorkerMain(): Promise<void> {
 				promoteIdleTimer();
 				void executeCommand(msg.reqId, msg.command);
 				return;
-			case "set_service_tier": {
-				currentServiceTier = msg.serviceTier;
-				if (runtime) {
-					applyTierToSession(runtime.session);
-					if (isReady) emitStatus(effectiveRunState(runtime.session), runtime.session);
-				}
-				sendToParent({ type: "set_service_tier_reply", reqId: msg.reqId, ok: true, serviceTier: currentServiceTier });
-				return;
-			}
 			case "conversation.update_tools": {
 				if (sessionKind !== "conversation" || !runtime) {
 					sendToParent({
@@ -2746,11 +2904,8 @@ async function runWorkerMain(): Promise<void> {
 					return;
 				}
 				currentConversationTools = normalizeConversationTools(msg.conversationTools);
-				setHostConfig({
-					...(getHostConfig() ?? {}),
-					sessionKind: "conversation",
-					conversationTools: { ...currentConversationTools },
-				});
+				host.config.sessionKind = "conversation";
+				host.config.conversationTools = { ...currentConversationTools };
 				applyConversationToolAllowlist(runtime.session);
 				const needsRecycle = conversationToolsRequireRecycle(loadedConversationTools, currentConversationTools);
 				sendToParent({
@@ -2762,30 +2917,27 @@ async function runWorkerMain(): Promise<void> {
 				});
 				return;
 			}
-			case "stop_task": {
-				const seqBefore = emittedOrchestrationSeq;
-				void dispatchHostStopTask(msg.target, runtime?.session.sessionId ?? "").then(
-					(result) => {
-						if (runtime) {
-							if (emittedOrchestrationSeq === seqBefore) {
-								pushCurrentOrchestrationSnapshot(runtime.session.sessionId);
-							}
-							emitStatus(effectiveRunState(runtime.session), runtime.session);
-							resetIdleTimer();
-						}
-						sendToParent({ type: "stop_task_reply", reqId: msg.reqId, ok: true, result });
-					},
-					(error) => {
-						const message = error instanceof Error ? error.message : String(error);
-						sendToParent({
-							type: "stop_task_reply",
-							reqId: msg.reqId,
-							ok: false,
-							code: classifyOrchestrationErrorCode(message),
-							message,
-						});
-					},
-				);
+			case "agent.http_reply": {
+				const pending = pendingAgentHttp.get(msg.callId);
+				if (pending) pending.resolve(msg.response);
+				return;
+			}
+			case "ingest.status_reply": {
+				const pending = pendingIngestStatus.get(msg.callId);
+				if (!pending) return;
+				pendingIngestStatus.delete(msg.callId);
+				if (pending.timer) clearTimeout(pending.timer);
+				pending.resolve(msg.status);
+				return;
+			}
+			case "dream.preempt": {
+				for (const listener of [...dreamPreemptListeners]) {
+					try {
+						listener(msg.cwd);
+					} catch {
+						// Ignore listener failures.
+					}
+				}
 				return;
 			}
 			case "ui_response": {
@@ -2825,6 +2977,16 @@ async function runWorkerMain(): Promise<void> {
 				relayHandles.get(msg.handleId)?.onFrame(msg.frame);
 				return;
 			}
+			case "relay.state": {
+				relayHandles.get(msg.handleId)?.onState?.(msg.online);
+				return;
+			}
+			case "relay.unsupported": {
+				const handle = relayHandles.get(msg.handleId);
+				relayHandles.delete(msg.handleId);
+				handle?.onUnsupported?.(msg.reason);
+				return;
+			}
 			case "relay.close": {
 				const handle = relayHandles.get(msg.handleId);
 				relayHandles.delete(msg.handleId);
@@ -2834,17 +2996,16 @@ async function runWorkerMain(): Promise<void> {
 			case "relay.http_reply": {
 				const pending = pendingRelayHttp.get(msg.callId);
 				if (!pending) return;
-				pendingRelayHttp.delete(msg.callId);
-				if (msg.ok) {
+				if (msg.response.ok && msg.response.data !== undefined) {
 					try {
-						if (telemetryTracker?.ingestRelayHttpReply(pending.path, msg.value) && isReady) {
+						if (telemetryTracker?.ingestRelayHttpReply(pending.path, msg.response.data) && isReady) {
 							telemetryBroadcaster?.schedule(() => telemetryTracker?.snapshot(), false);
 						}
 					} catch {
 						// Best-effort chatroom tracking must never interrupt relay HTTP replies.
 					}
-					pending.resolve(msg.value);
-				} else pending.reject(new Error(msg.error ?? "relay http call failed"));
+				}
+				pending.resolve(msg.response);
 				return;
 			}
 			case "bot.report_need_reply": {
@@ -2869,8 +3030,7 @@ async function runWorkerMain(): Promise<void> {
 				return;
 			}
 			case "lease.desktop": {
-				if (msg.lease === undefined || msg.lease === null) setDesktopHumanLeaseSlot(undefined);
-				else setDesktopHumanLeaseSlot(msg.lease);
+				host.desktopHumanLease = msg.lease === undefined || msg.lease === null ? undefined : msg.lease;
 				return;
 			}
 			case "stats.query": {

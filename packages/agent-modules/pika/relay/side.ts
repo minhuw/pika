@@ -109,7 +109,11 @@ export class SideScheduler {
 	private readonly due: SideJob[] = [];
 	private active?: { id: string; controller: AbortController };
 
-	constructor(private readonly deps: SchedulerDeps) {}
+	private readonly deps: SchedulerDeps;
+
+	constructor(deps: SchedulerDeps) {
+		this.deps = deps;
+	}
 
 	schedule(job: SideJob, afterMs: number): void {
 		const { id } = job.frame;

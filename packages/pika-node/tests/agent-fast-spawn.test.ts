@@ -77,14 +77,12 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 		expect(welcome?.protocolVersion).toBe(PROTOCOL_VERSION);
 		expect(PROTOCOL_VERSION).toBe(1);
 		expect(welcome?.capabilities).toEqual([...CAPABILITIES]);
-		expect(welcome?.capabilities).toContain("agent.fast_spawn");
-		expect(welcome?.capabilities).toContain("agent.prewarm");
-		expect(welcome?.capabilities).toContain("agent.atomic_config");
+		expect(welcome?.capabilities).toContain("agent");
 
 		// 1. Coding agent fast-spawn (autoAttach + initialPrompt + deferHydration + clientNonce)
 		const t0 = performance.now();
 		const spawnRes = await c1.request<Results["agent.spawn"]>("agent.spawn", {
-			cwd: env.workspace.dir,
+			profile: { kind: "coding", cwd: env.workspace.dir },
 			name: "Fast Coding Thread",
 			provider: "pika-host-faux",
 			model: "test",
@@ -147,7 +145,8 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 		expect(messages.some((m) => m.role === "assistant")).toBe(true);
 
 		// 2. Conversation fast-spawn (1 RTT)
-		const convRes = await c1.request<Results["conversation.spawn"]>("conversation.spawn", {
+		const convRes = await c1.request<Results["agent.spawn"]>("agent.spawn", {
+			profile: { kind: "conversation" },
 			name: "Fast Conv",
 			provider: "pika-host-faux",
 			model: "test",
@@ -179,7 +178,7 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 
 		// 3. Blocking spawn omitting deferHydration & clientNonce blocks until ready and broadcasts `agent.created` to observers (never self-echoing).
 		const blockingRes = await c1.request<Results["agent.spawn"]>("agent.spawn", {
-			cwd: env.workspace.dir,
+			profile: { kind: "coding", cwd: env.workspace.dir },
 			name: "Blocking Spawn",
 			provider: "pika-host-faux",
 			model: "test",
@@ -208,7 +207,7 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 		const c = env.connect("admin");
 
 		const res = await c.request<Results["agent.spawn"]>("agent.spawn", {
-			cwd: env.workspace.dir,
+			profile: { kind: "coding", cwd: env.workspace.dir },
 			name: "Legacy Selfdrive Tolerant",
 			provider: "pika-host-faux",
 			model: "test",
@@ -258,7 +257,7 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 
 			// 1. Fill the single worker slot with a running worker so it cannot be evicted.
 			const { agent: blocker } = await c.request<Results["agent.spawn"]>("agent.spawn", {
-				cwd: env.workspace.dir,
+				profile: { kind: "coding", cwd: env.workspace.dir },
 				name: "Blocker",
 			});
 			await c.request("agent.command", {
@@ -271,7 +270,7 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 
 			// 2. Deferred fast-spawn queues FIFO cleanly without throwing `busy_queued`.
 			const queuedRes = await c.request<Results["agent.spawn"]>("agent.spawn", {
-				cwd: env.workspace.dir,
+				profile: { kind: "coding", cwd: env.workspace.dir },
 				name: "Queued Fast",
 				clientNonce: "nonce-queued-1",
 				autoAttach: true,
@@ -299,7 +298,7 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 
 			// 3. Async init failure emits `extension_error` + single `host_exit(lostRun: true)` + `agent.status(interrupted)`.
 			const failInitRes = await c.request<Results["agent.spawn"]>("agent.spawn", {
-				cwd: env.workspace.dir,
+				profile: { kind: "coding", cwd: env.workspace.dir },
 				name: "FAIL_INIT",
 				clientNonce: "nonce-fail-init",
 				autoAttach: true,
@@ -343,7 +342,7 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 
 			// 4. Async initialPrompt failure after `ready` emits `extension_error` + `host_exit(lostRun: true)` + `agent.status(interrupted)`.
 			const failPromptRes = await c.request<Results["agent.spawn"]>("agent.spawn", {
-				cwd: env.workspace.dir,
+				profile: { kind: "coding", cwd: env.workspace.dir },
 				name: "Fail Prompt",
 				clientNonce: "nonce-fail-prompt",
 				autoAttach: true,
@@ -394,7 +393,8 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 			const env = createEnv({ workerPath: delayedWorker });
 			const c = env.connect("admin");
 
-			const { agent: conv } = await c.request<Results["conversation.spawn"]>("conversation.spawn", {
+			const { agent: conv } = await c.request<Results["agent.spawn"]>("agent.spawn", {
+				profile: { kind: "conversation" },
 				name: "Non-Blocking Conv",
 			});
 			const pid1 = conv.pid!;
@@ -486,7 +486,7 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 		const c = env.connect("admin");
 
 		const { agent } = await c.request<Results["agent.spawn"]>("agent.spawn", {
-			cwd: env.workspace.dir,
+			profile: { kind: "coding", cwd: env.workspace.dir },
 			name: "Atomic Config",
 			provider: "pika-host-faux",
 			model: "test",
@@ -627,7 +627,7 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 		const c = env.connect("admin");
 
 		const { agent } = await c.request<Results["agent.spawn"]>("agent.spawn", {
-			cwd: env.workspace.dir,
+			profile: { kind: "coding", cwd: env.workspace.dir },
 			name: "Approval Persist",
 			provider: "pika-host-faux",
 			model: "test",
@@ -769,7 +769,7 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 		});
 		await daemon.agents.archive({ agentId: "a_rb_1", archived: true, pinned: true });
 		await daemon.agents.spawn(undefined, {
-			cwd: workspace.dir,
+			profile: { kind: "coding", cwd: workspace.dir },
 			name: "Fast Spawn Schema Check",
 			clientNonce: "nonce-schema-1",
 			deferHydration: true,

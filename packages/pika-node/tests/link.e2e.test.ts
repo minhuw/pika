@@ -44,12 +44,12 @@ class FakeServer {
                 res.end(JSON.stringify({ error: "unauthorized" }));
                 return;
             }
-            if (req.method === "GET" && req.url === "/api/node-sync/v1/magpie") {
+            if (req.method === "GET" && req.url === "/api/node/sync/magpie") {
                 res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
                 res.end(JSON.stringify(this.magpiePayload));
                 return;
             }
-            if (req.method === "POST" && req.url === "/api/node-sync/v1/magpie/ack") {
+            if (req.method === "POST" && req.url === "/api/node/sync/magpie/ack") {
                 const chunks: Buffer[] = [];
                 req.on("data", (chunk: Buffer) => chunks.push(chunk));
                 req.on("end", () => {
@@ -67,7 +67,7 @@ class FakeServer {
         this.#ready = new Promise(resolve => this.httpServer.listen(0, "127.0.0.1", () => resolve()));
         this.wss = new WebSocketServer({
             server: this.httpServer,
-            path: "/api/node/v1/connect",
+            path: "/api/node/ws",
             verifyClient: (info, done) => {
                 if (info.req.headers.authorization === `Bearer ${CREDENTIAL}`) return done(true);
                 this.rejected++;
@@ -211,8 +211,8 @@ afterAll(async () => {
 });
 
 describe("node link through a forwarding server", () => {
-    it("connects with ?v=2 and says hello with its key", async () => {
-        expect(server.connectUrl).toBe("/api/node/v1/connect?v=2");
+    it("connects to /api/node/ws and says hello with its key", async () => {
+        expect(server.connectUrl).toBe("/api/node/ws");
         expect(server.hello).toMatchObject({ type: "hello", version: "0.3.0", protocolVersions: [1] });
         const identity = await loadIdentity(home, false);
         expect(server.hello!.publicKey).toBe(toBase64Url(identity.spki));
@@ -304,7 +304,7 @@ describe("node link through a forwarding server", () => {
         expect(welcome.capabilities).toContain("agent");
         expect(welcome.role).toBe("admin");
 
-        const { agent } = await ch.client.request<{ agent: AgentInfo }>("agent.spawn", { cwd: workspace.dir, name: "E2E Agent" });
+        const { agent } = await ch.client.request<{ agent: AgentInfo }>("agent.spawn", { profile: { kind: "coding", cwd: workspace.dir }, name: "E2E Agent" });
         await ch.client.request("agent.attach", { agentId: agent.agentId });
         await ch.client.request("agent.command", { agentId: agent.agentId, command: { type: "prompt", message: "TRIGGER_CONFIRM e2e-req" } });
         await ch.client.inbox.waitFor(

@@ -1,37 +1,25 @@
 import { randomUUID } from "node:crypto";
-import { getRelayIpcBridgeSlot, RUNTIME_REGISTRY_KEYS, type RuntimeRelayIpcHandle } from "../../runtime-registry.ts";
-import { errorText, isRecord, omitUndefined, parseJsonObject, unrefTimer } from "../util.ts";
+import type { DaemonRelayHandle, DaemonRelayIpcBridge } from "../../host-context.ts";
+import { errorText, isRecord, omitUndefined, parseJsonObject } from "../util.ts";
 import {
-	BASE_REJECTIONS, CLOSE_REASONS, type HelloSession, type MessageFrame, type RoomFrame, type SentFrame, type StatusFrame, TERMINAL_CLOSES, timing, type Welcome,
+	BASE_REJECTIONS,
+	CLOSE_REASONS,
+	type HelloSession,
+	type MessageFrame,
+	type RoomFrame,
+	type SentFrame,
+	type StatusFrame,
+	TERMINAL_CLOSES,
+	timing,
+	type Welcome,
 } from "./protocol.ts";
 
-export interface Credentials { url: string; token: string }
-
-/** Symbol where the hosted `pika-node` daemon injects its multiplexed Relay IPC bridge (RFC-004). */
-export const RELAY_IPC_KEY = RUNTIME_REGISTRY_KEYS.relayIpc;
-
-export type RelayIpcHandle = RuntimeRelayIpcHandle;
-
-export interface RelayIpcConnectOptions {
-	credentials: Credentials;
-	hello: HelloSession;
-	onFrame(frame: string | Record<string, unknown>): void;
-	onState?(state: ConnectionState): void;
-	onUnsupported?(reason: string): void;
-	onClose?(code?: number, reason?: string): void;
-}
-
-export interface RelayIpcBridge {
-	connect(options: RelayIpcConnectOptions): RelayIpcHandle | Promise<RelayIpcHandle>;
-	fetch?(options: RelayHttpFetchOptions): Promise<unknown>;
-}
-
-export const getRelayIpcBridge = (): RelayIpcBridge | undefined => getRelayIpcBridgeSlot<RelayIpcBridge>();
+export type RelayIpcHandle = DaemonRelayHandle;
+export type RelayIpcBridge = DaemonRelayIpcBridge;
 
 export type ConnectionState =
 	| { kind: "connecting"; reason?: string }
 	| { kind: "online"; welcome: Welcome }
-	| { kind: "retrying"; reason: string; at: number }
 	| { kind: "stopped"; reason: string; unsupported?: boolean }
 	| { kind: "closed" };
 
@@ -45,71 +33,90 @@ export interface ConnectionEvents {
 	onUnsupported?(reason: string): void;
 }
 
-interface Pending { resolve(frame: SentFrame): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
+interface Pending {
+	resolve(frame: SentFrame): void;
+	reject(error: Error): void;
+	timer: ReturnType<typeof setTimeout>;
+}
 
 export class RequestError extends Error {
-	constructor(message: string, readonly outcome: "unsent" | "unknown", readonly code: "not_online" | "timeout" | "closed" | "cancelled") {
+	readonly outcome: "unsent" | "unknown";
+	readonly code: "not_online" | "timeout" | "closed" | "cancelled";
+	constructor(message: string, outcome: "unsent" | "unknown", code: "not_online" | "timeout" | "closed" | "cancelled") {
 		super(message);
+		this.outcome = outcome;
+		this.code = code;
 	}
 }
 
 export interface RelayHttpFetchOptions {
-	url: string; token: string; path: string; init?: RequestInit; timeoutMs?: number;
-	rejections?: Readonly<Record<string, string>>; notFoundMessage?: string;
+	path: string;
+	method?: "GET" | "POST" | "PUT" | "DELETE";
+	body?: unknown;
+	timeoutMs?: number;
+	signal?: AbortSignal;
+	rejections?: Readonly<Record<string, string>>;
+	notFoundMessage?: string;
 }
 
 const safeCall = (fn: () => void): void => { try { fn(); } catch { /* never throw into IPC caller */ } };
 
-/** Fetches `/api/relay/v1/*`, delegating through the Relay IPC bridge when injected. */
-export async function relayHttpFetch<T>(options: RelayHttpFetchOptions): Promise<T> {
-	const bridge = getRelayIpcBridge();
-	if (bridge?.fetch) return await bridge.fetch(options) as T;
-	const { url, token, path, init, timeoutMs = timing.httpTimeoutMs, rejections = BASE_REJECTIONS, notFoundMessage = "no such chatroom exists yet" } = options;
-	let response: Response;
-	try {
-		response = await fetch(`${url}${path}`, {
-			...init, headers: { Authorization: `Bearer ${token}`, ...(init?.headers ?? {}) },
-			signal: AbortSignal.timeout(timeoutMs), redirect: "error",
-		});
-	} catch (error) {
-		throw new Error(`could not reach ${url}: ${errorText(error)}`);
-	}
-	if (response.status !== 200) {
-		let errBody: { error?: unknown } | undefined;
-		try { errBody = await response.json() as { error?: unknown }; } catch { await response.body?.cancel().catch(() => {}); }
-		if (response.status === 401) throw new Error("the server rejected this device's token (HTTP 401)");
-		if (response.status === 404 && errBody?.error === "not_found") throw new Error(notFoundMessage);
-		if (response.status === 404) throw new Error(`the pika server at ${url} has no relay (HTTP 404)`);
-		if (typeof errBody?.error === "string") throw new Error(`relay error (${errBody.error}): ${rejections[errBody.error] ?? errBody.error}`);
-		throw new Error(`unexpected HTTP ${response.status} from ${url}`);
-	}
-	return await response.json() as T;
+const DEFAULT_WELCOME: Welcome = {
+	type: "welcome",
+	device: "pika-node",
+	serverVersion: "",
+	limits: { ttlSeconds: 300, heartbeatSeconds: 20, maxTextBytes: 32 * 1024 },
+};
+
+/** Proxies relay HTTP calls strictly over the daemon IPC bridge (zero direct server HTTP or `pkn_` tokens in workers). */
+export async function relayHttpFetch<T>(bridge: DaemonRelayIpcBridge, options: RelayHttpFetchOptions): Promise<T> {
+	const {
+		path,
+		method = "GET",
+		body,
+		timeoutMs = timing.httpTimeoutMs,
+		signal,
+		rejections = BASE_REJECTIONS,
+		notFoundMessage = "no such chatroom exists yet",
+	} = options;
+	const res = await bridge.http<T>({ path, method, body, timeoutMs, signal });
+	if (res.ok) return res.data as T;
+	if (res.status === 0) throw new Error(res.error ?? "could not reach relay through pika-node");
+	if (res.status === 401) throw new Error("the server rejected this device's token (HTTP 401)");
+	const code = res.code ?? (typeof res.body?.error === "string" ? res.body.error : undefined);
+	if (res.status === 404 && code === "not_found") throw new Error(notFoundMessage);
+	if (res.status === 404) throw new Error("the pika server has no relay HTTP route (HTTP 404)");
+	if (code) throw new Error(`relay error (${code}): ${rejections[code] ?? code}`);
+	throw new Error(res.error ?? `unexpected HTTP ${res.status} from relay`);
 }
 
-/** Session relay connection delegated over the `pi-pika.relay-ipc` daemon bridge; opens zero direct WebSockets. */
+/**
+ * Thin session relay RPC adapter over the daemon's single multiplexed `/api/node/ws` bridge.
+ * Reconnect, backoff, and WebSocket liveness live strictly in `pika-node` daemon, never in worker processes.
+ */
 export class RelayConnection {
-	private handle?: RelayIpcHandle;
+	private handle?: DaemonRelayHandle;
 	private generation = 0;
-	private attempts = 0;
-	private onlineSince = 0;
-	private liveness?: ReturnType<typeof setTimeout>;
-	private retryTimer?: ReturnType<typeof setTimeout>;
 	private readonly pending = new Map<string, Pending>();
 	private current: ConnectionState = { kind: "connecting" };
 
-	constructor(readonly credentials: Credentials, private readonly events: ConnectionEvents) {}
+	private readonly bridge: DaemonRelayIpcBridge;
+	private readonly events: ConnectionEvents;
+
+	constructor(bridge: DaemonRelayIpcBridge, events: ConnectionEvents) {
+		this.bridge = bridge;
+		this.events = events;
+	}
 
 	get state(): ConnectionState { return this.current; }
 	get online(): boolean { return this.current.kind === "online"; }
-	/** Getter avoids TypeScript narrowing across `await`. */
 	private get isClosed(): boolean { return this.current.kind === "closed"; }
 
-	start(): void { void this.attempt(); }
+	start(): void { void this.attach(); }
 
 	close(): void {
 		if (this.isClosed) return;
-		this.abandon();
-		clearTimeout(this.retryTimer);
+		this.detach();
 		this.set({ kind: "closed" });
 	}
 
@@ -157,40 +164,57 @@ export class RelayConnection {
 		safeCall(() => this.events.onChange(state));
 	}
 
-	private async attempt(): Promise<void> {
+	private async attach(): Promise<void> {
 		if (this.isClosed) return;
 		const generation = ++this.generation;
-		this.set({ kind: "connecting", reason: this.current.kind === "retrying" ? this.current.reason : undefined });
-		const bridge = getRelayIpcBridge();
-		if (!bridge) {
-			this.set({ kind: "stopped", reason: "relay IPC bridge is not available; relay runs through the hosted pika-node daemon" });
-			return;
-		}
+		this.set({ kind: "connecting" });
 		try { await this.events.prepare?.(); } catch { /* hello proceeds without prepared project */ }
 		const mine = () => generation === this.generation && !this.isClosed;
 		if (!mine()) return;
 		const guarded = <A extends unknown[]>(fn: (...args: A) => void) => (...args: A) => { if (mine()) fn(...args); };
 		const bufferedFrames: Array<string | Record<string, unknown>> = [];
 		let ready = false;
-		let handle: RelayIpcHandle;
+		let handle: DaemonRelayHandle;
 		try {
-			const maybePromise = bridge.connect({
-				credentials: this.credentials,
-				hello: this.events.hello(),
+			const maybePromise = this.bridge.connect({
+				hello: this.events.hello() as unknown as Record<string, unknown>,
 				onFrame: guarded((frame) => { if (!ready) bufferedFrames.push(frame); else this.receive(frame); }),
-				onState: guarded((state) => { if (state.kind === "online") this.onlineSince = Date.now(); this.set(state); }),
-				onUnsupported: guarded((reason) => { this.abandon(); this.set({ kind: "stopped", reason, unsupported: true }); safeCall(() => this.events.onUnsupported?.(reason)); }),
-				onClose: guarded((code = 1006, reason = "") => { this.handle = undefined; this.closed(code, reason); }),
+				onState: guarded((online) => {
+					if (online) {
+						if (this.current.kind !== "online") this.set({ kind: "online", welcome: DEFAULT_WELCOME });
+					} else {
+						this.rejectPending();
+						this.set({ kind: "connecting", reason: "daemon relay link offline; waiting for daemon reconnect" });
+					}
+				}),
+				onUnsupported: guarded((reason) => {
+					this.detach();
+					this.set({ kind: "stopped", reason, unsupported: true });
+					safeCall(() => this.events.onUnsupported?.(reason));
+				}),
+				onClose: guarded((code = 1006, reason = "") => {
+					this.rejectPending();
+					const terminal = TERMINAL_CLOSES.get(code);
+					if (terminal) {
+						this.detach();
+						this.set({ kind: "stopped", reason: `${terminal} (close code ${code})` });
+						return;
+					}
+					const known = CLOSE_REASONS.get(code);
+					this.set({
+						kind: "connecting",
+						reason: `${known ?? `the connection closed${reason ? `: ${reason}` : ""}`} (close code ${code})`,
+					});
+				}),
 			});
 			handle = maybePromise instanceof Promise ? await maybePromise : maybePromise;
 		} catch (error) {
-			if (mine()) this.retry(`could not connect via relay IPC bridge: ${errorText(error)}`);
+			if (mine()) this.set({ kind: "stopped", reason: `could not attach via relay IPC bridge: ${errorText(error)}` });
 			return;
 		}
 		if (!mine()) { safeCall(() => handle.close()); return; }
 		this.handle = handle;
 		ready = true;
-		this.touch();
 		for (const frame of bufferedFrames) {
 			if (!mine()) break;
 			this.receive(frame);
@@ -198,57 +222,55 @@ export class RelayConnection {
 	}
 
 	private receive(data: unknown): void {
-		this.touch();
 		const frame = typeof data === "string" ? parseJsonObject(data) : isRecord(data) ? data : undefined;
 		if (!frame) return;
 		switch (frame.type) {
-			case "welcome": this.onlineSince = Date.now(); this.set({ kind: "online", welcome: frame as unknown as Welcome }); return;
+			case "welcome": {
+				const welcome: Welcome = {
+					type: "welcome",
+					device: typeof frame.device === "string" ? frame.device : DEFAULT_WELCOME.device,
+					...(typeof frame.deviceName === "string" ? { deviceName: frame.deviceName } : {}),
+					serverVersion: typeof frame.serverVersion === "string" ? frame.serverVersion : "",
+					limits: isRecord(frame.limits)
+						? {
+							ttlSeconds: typeof frame.limits.ttlSeconds === "number" ? frame.limits.ttlSeconds : DEFAULT_WELCOME.limits.ttlSeconds,
+							heartbeatSeconds: typeof frame.limits.heartbeatSeconds === "number" ? frame.limits.heartbeatSeconds : DEFAULT_WELCOME.limits.heartbeatSeconds,
+							maxTextBytes: typeof frame.limits.maxTextBytes === "number" ? frame.limits.maxTextBytes : DEFAULT_WELCOME.limits.maxTextBytes,
+						}
+						: DEFAULT_WELCOME.limits,
+				};
+				this.set({ kind: "online", welcome });
+				return;
+			}
 			case "ping": this.send({ type: "pong" }); return;
-			case "message": if (typeof frame.id === "string" && typeof frame.text === "string" && isRecord(frame.from)) safeCall(() => this.events.onMessage(frame as unknown as MessageFrame)); return;
-			case "status": if (typeof frame.id === "string") safeCall(() => this.events.onStatus(frame as unknown as StatusFrame)); return;
-			case "room": if (typeof frame.room === "string") safeCall(() => this.events.onRoom?.(frame as unknown as RoomFrame)); return;
-			case "sent": if (typeof frame.clientId === "string") this.pending.get(frame.clientId)?.resolve(frame as unknown as SentFrame); return;
+			case "message":
+				if (typeof frame.id === "string" && typeof frame.text === "string" && isRecord(frame.from)) {
+					safeCall(() => this.events.onMessage(frame as unknown as MessageFrame));
+				}
+				return;
+			case "status":
+				if (typeof frame.id === "string") safeCall(() => this.events.onStatus(frame as unknown as StatusFrame));
+				return;
+			case "room":
+				if (typeof frame.room === "string") safeCall(() => this.events.onRoom?.(frame as unknown as RoomFrame));
+				return;
+			case "sent":
+				if (typeof frame.clientId === "string") this.pending.get(frame.clientId)?.resolve(frame as unknown as SentFrame);
+				return;
 		}
 	}
 
-	private touch(): void {
-		clearTimeout(this.liveness);
-		this.liveness = unrefTimer(setTimeout(() => {
-			if (this.isClosed) return;
-			this.abandon();
-			this.retry(`no frame from the server for ${Math.round(timing.deadAfterMs / 1000)} s`);
-		}, timing.deadAfterMs));
-	}
-
-	private abandon(): void {
-		this.generation++;
-		clearTimeout(this.liveness);
-		this.liveness = undefined;
-		const { handle } = this;
-		this.handle = undefined;
-		if (handle) safeCall(() => handle.close());
+	private rejectPending(): void {
 		for (const pending of [...this.pending.values()]) {
 			pending.reject(new RequestError("the relay connection closed before the server answered; the message may or may not have been accepted", "unknown", "closed"));
 		}
 	}
 
-	private closed(code: number, reason: string): void {
-		this.abandon();
-		if (this.isClosed) return;
-		const terminal = TERMINAL_CLOSES.get(code);
-		if (terminal) { this.set({ kind: "stopped", reason: `${terminal} (close code ${code})` }); return; }
-		const known = CLOSE_REASONS.get(code);
-		this.retry(`${known ?? `the connection closed${reason ? `: ${reason}` : ""}`} (close code ${code})`);
-	}
-
-	private retry(reason: string): void {
-		if (this.isClosed) return;
-		if (this.onlineSince && Date.now() - this.onlineSince >= timing.stableMs) this.attempts = 0;
-		this.onlineSince = 0;
-		const base = Math.min(timing.backoffMaxMs, timing.backoffBaseMs * 2 ** this.attempts++);
-		const delay = Math.min(timing.backoffMaxMs, Math.round(base * (1 - timing.jitter + 2 * timing.jitter * Math.random())));
-		this.set({ kind: "retrying", reason, at: Date.now() + delay });
-		clearTimeout(this.retryTimer);
-		this.retryTimer = unrefTimer(setTimeout(() => void this.attempt(), delay));
+	private detach(): void {
+		this.generation++;
+		const { handle } = this;
+		this.handle = undefined;
+		if (handle) safeCall(() => handle.close());
+		this.rejectPending();
 	}
 }

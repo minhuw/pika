@@ -2,10 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-	getChildSessionHooks,
-	hasSessionMode,
-} from "../../runtime-registry.ts";
+import { createAgentHostContext } from "../../host-context.ts";
 import { OrchestrationKernel } from "../src/kernel.ts";
 import { WorkerRuntime } from "../src/runtime.ts";
 import { clearSwarmBoardsForTests, getBoard, registerSwarmBoard } from "../src/swarm/board.ts";
@@ -41,7 +38,8 @@ describe("Swarm mode, board, coach & WorkerRuntime direct integration", () => {
 				return { text, aborted: ctx.signal.aborted, usage: { input: 1, output: 1 } };
 			},
 		});
-		const kernel = new OrchestrationKernel(runtime);
+		const host = createAgentHostContext();
+		const kernel = new OrchestrationKernel(runtime, host);
 		const h = createMockPiHarness({ sessionId: "swarm-s1", cwd: dir });
 		const isOn = registerSwarmMode(h.pi, kernel);
 		registerSwarmBoard(h.pi, kernel, isOn);
@@ -49,13 +47,13 @@ describe("Swarm mode, board, coach & WorkerRuntime direct integration", () => {
 		registerWorkerTool(h.pi, kernel, isOn);
 
 		await h.emitLifecycle("session_start", { reason: "startup" });
-		expect(hasSessionMode("swarm-s1", "swarm")).toBe(true);
+		expect(host.sessionModes.has("swarm-s1", "swarm")).toBe(true);
 		expect(kernel.getSnapshot("swarm-s1")?.swarmActive).toBe(true);
 
 		const sections: Record<string, string> = {};
 		await h.emitLifecycle("before_agent_start", { systemPromptOptions: { sections } });
 		expect(sections.swarm).toContain("Swarm mode");
-		expect(getChildSessionHooks().some((hook) => hook.name === "swarm-board")).toBe(true);
+		expect(host.childSessionHooks.list().some((hook) => hook.name === "swarm-board")).toBe(true);
 
 		// Add a todo card then spawn a background worker linked to it.
 		const boardTool = h.tools.get("board");
@@ -90,7 +88,7 @@ describe("Swarm mode, board, coach & WorkerRuntime direct integration", () => {
 
 		// Mid-session `/swarm off` appends custom entry and sends hidden off message without altering pinned section.
 		await h.commands.get("swarm").handler("off", h.ctx);
-		expect(hasSessionMode("swarm-s1", "swarm")).toBe(false);
+		expect(host.sessionModes.has("swarm-s1", "swarm")).toBe(false);
 		const nextTurn = await h.emitLifecycle("before_agent_start", { systemPromptOptions: { sections: {} } });
 		expect(nextTurn.some((r) => r?.message?.customType === "swarm" && r.message.content.includes("Swarm mode is off"))).toBe(true);
 
@@ -106,7 +104,8 @@ describe("Swarm mode, board, coach & WorkerRuntime direct integration", () => {
 					ctx.signal.addEventListener("abort", () => resolve({ text: "", aborted: true, usage: { input: 0, output: 0 } }));
 				}),
 		});
-		const kernel = new OrchestrationKernel(runtime);
+		const host = createAgentHostContext();
+		const kernel = new OrchestrationKernel(runtime, host);
 		const parent = createMockPiHarness({ sessionId: "coord-1", cwd: dir });
 		const isOn = registerSwarmMode(parent.pi, kernel);
 		registerSwarmBoard(parent.pi, kernel, isOn);
@@ -126,7 +125,7 @@ describe("Swarm mode, board, coach & WorkerRuntime direct integration", () => {
 		});
 
 		// Boot child session with swarm-board child hook.
-		const childHook = getChildSessionHooks().find((hook) => hook.name === "swarm-board")!;
+		const childHook = host.childSessionHooks.list().find((hook) => hook.name === "swarm-board")!;
 		const child = createMockPiHarness({
 			sessionId: "child-sess-1",
 			cwd: dir,

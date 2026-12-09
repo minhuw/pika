@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { createAgentHostContext, type AgentHostContext } from "../host-context.ts";
 
 interface Carryover {
 	previousSessionFile: string | undefined;
@@ -8,11 +9,7 @@ interface Carryover {
 	handoff: boolean;
 }
 
-// Pi caches extension modules for one cwd, so the replacement session can load a
-// fresh copy of this module (for example after a worktree subagent loaded
-// extensions elsewhere). The carryover therefore lives on globalThis.
-const CARRYOVER = Symbol.for("pi-extensions.molt.carryover");
-const shared = globalThis as { [CARRYOVER]?: Carryover };
+const CARRYOVER_STATE_KEY = "molt.carryover";
 
 type NewSessionOptions = NonNullable<Parameters<ExtensionCommandContext["newSession"]>[0]>;
 
@@ -54,42 +51,43 @@ function handoverRequest(focus: string): string {
 }
 
 /** `/molt` and `/handoff`: start a new session that keeps the current model and thinking level. */
-export default function moltExtension(pi: ExtensionAPI): void {
-	let pending: PendingHandoff | undefined;
+export function createModule(host: AgentHostContext = createAgentHostContext()): ExtensionFactory {
+	return function moltExtension(pi: ExtensionAPI): void {
+		let pending: PendingHandoff | undefined;
 
-	pi.on("session_start", async (event, ctx) => {
-		const carryover = shared[CARRYOVER];
-		if (event.reason !== "new" || !carryover || event.previousSessionFile !== carryover.previousSessionFile) return;
-		delete shared[CARRYOVER];
-		let problem: string | undefined;
-		const wanted = carryover.model;
-		if (wanted && (ctx.model?.provider !== wanted.provider || ctx.model.id !== wanted.id)) {
-			const model = ctx.modelRegistry.find(wanted.provider, wanted.id);
-			if (!model) problem = `${wanted.provider}/${wanted.id} is no longer available`;
-			else if (!(await pi.setModel(model))) problem = `no credentials are configured for ${wanted.provider}`;
-		}
-		pi.setThinkingLevel(carryover.thinkingLevel);
-		const current = `${ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "no model"}, thinking ${pi.getThinkingLevel()}`;
-		const started = carryover.handoff ? "Handed off to a new session" : "New session started";
-		if (problem) ctx.ui.notify(`${started} with ${current}: ${problem}.`, "warning");
-		else ctx.ui.notify(`${started} with ${current}.`, "info");
-	});
+		pi.on("session_start", async (event, ctx) => {
+			const carryover = host.getState<Carryover>(CARRYOVER_STATE_KEY);
+			if (event.reason !== "new" || !carryover || event.previousSessionFile !== carryover.previousSessionFile) return;
+			host.setState(CARRYOVER_STATE_KEY, undefined);
+			let problem: string | undefined;
+			const wanted = carryover.model;
+			if (wanted && (ctx.model?.provider !== wanted.provider || ctx.model.id !== wanted.id)) {
+				const model = ctx.modelRegistry.find(wanted.provider, wanted.id);
+				if (!model) problem = `${wanted.provider}/${wanted.id} is no longer available`;
+				else if (!(await pi.setModel(model))) problem = `no credentials are configured for ${wanted.provider}`;
+			}
+			pi.setThinkingLevel(carryover.thinkingLevel);
+			const current = `${ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "no model"}, thinking ${pi.getThinkingLevel()}`;
+			const started = carryover.handoff ? "Handed off to a new session" : "New session started";
+			if (problem) ctx.ui.notify(`${started} with ${current}: ${problem}.`, "warning");
+			else ctx.ui.notify(`${started} with ${current}.`, "info");
+		});
 
-	/** Starts the new session, with `withSession` running in it; reports whether the switch happened. */
-	async function replaceSession(ctx: ExtensionCommandContext, handoff: boolean, withSession?: NewSessionOptions["withSession"]): Promise<boolean> {
-		shared[CARRYOVER] = {
-			previousSessionFile: ctx.sessionManager.getSessionFile(),
-			model: ctx.model && { provider: ctx.model.provider, id: ctx.model.id },
-			thinkingLevel: pi.getThinkingLevel(),
-			handoff,
-		};
-		try {
-			return !(await ctx.newSession(withSession ? { withSession } : undefined)).cancelled;
-		} finally {
-			// A cancelled or failed switch must not leak into a later plain /new.
-			delete shared[CARRYOVER];
+		/** Starts the new session, with `withSession` running in it; reports whether the switch happened. */
+		async function replaceSession(ctx: ExtensionCommandContext, handoff: boolean, withSession?: NewSessionOptions["withSession"]): Promise<boolean> {
+			host.setState<Carryover>(CARRYOVER_STATE_KEY, {
+				previousSessionFile: ctx.sessionManager.getSessionFile(),
+				model: ctx.model && { provider: ctx.model.provider, id: ctx.model.id },
+				thinkingLevel: pi.getThinkingLevel(),
+				handoff,
+			});
+			try {
+				return !(await ctx.newSession(withSession ? { withSession } : undefined)).cancelled;
+			} finally {
+				// A cancelled or failed switch must not leak into a later plain /new.
+				host.setState(CARRYOVER_STATE_KEY, undefined);
+			}
 		}
-	}
 
 	pi.registerCommand("molt", {
 		description: "Start a new session that keeps the current model and thinking level",
@@ -168,4 +166,11 @@ export default function moltExtension(pi: ExtensionAPI): void {
 			pi.sendUserMessage(request);
 		},
 	});
+	};
+}
+
+const defaultHost = createAgentHostContext();
+
+export default function moltExtension(pi: ExtensionAPI): void {
+	createModule(defaultHost)(pi);
 }

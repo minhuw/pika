@@ -1,14 +1,12 @@
 import { realpathSync } from "node:fs";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
-import {
-	checkProposeOnlyCommands,
-	getProposeOnlyPolicyRegistry,
-	getStructuredUiRequest,
-	hasActiveProposeOnlyPolicies,
-	type ProposeOnlyPolicy,
-	type StructuredUiRequestFn,
-} from "../../../runtime-registry.ts";
+import type {
+	ProposeOnlyPolicy,
+	ProposeOnlyPolicyStore,
+	StructuredUiBridge,
+	StructuredUiRequestFn,
+} from "../../../host-context.ts";
 import { type PlanTask, parsePlanTasks } from "./artifacts.ts";
 import {
 	type CheckResult,
@@ -50,13 +48,14 @@ const wellFormedPolicy = (policy: unknown): policy is ProposeOnlyPolicy => {
 	return typeof v === "object" && v !== null && [v.id, v.text, v.since].every((f) => typeof f === "string" && f.length > 0);
 };
 
-export function proposeOnlyPolicyFor(commonDir: string): ProposeOnlyPolicy | undefined {
-	if (!hasActiveProposeOnlyPolicies()) return undefined;
-	const registry = getProposeOnlyPolicyRegistry();
-	if (!registry) return undefined;
+export function proposeOnlyPolicyFor(
+	commonDir: string,
+	proposeOnly?: ProposeOnlyPolicyStore,
+): ProposeOnlyPolicy | undefined {
+	if (!proposeOnly?.hasActive()) return undefined;
 	const target = real(commonDir);
 	let globalFallback: ProposeOnlyPolicy | undefined;
-	for (const policy of registry.policies.values()) {
+	for (const policy of proposeOnly.policies.values()) {
 		if (!wellFormedPolicy(policy)) continue;
 		if (policy.commonDir) {
 			if (real(policy.commonDir) === target) return policy;
@@ -73,7 +72,12 @@ export function sincePolicy(policy: ProposeOnlyPolicy, iso: string | undefined):
 	return Number.isFinite(at) && Number.isFinite(since) && at >= since;
 }
 
-export function blockedCheckCommand(command: string, cwd: string, policy?: ProposeOnlyPolicy): string | undefined {
+export function blockedCheckCommand(
+	command: string,
+	cwd: string,
+	policy?: ProposeOnlyPolicy,
+	proposeOnly?: ProposeOnlyPolicyStore,
+): string | undefined {
 	if (policy !== undefined) {
 		if (typeof policy.checkCommand !== "function") return undefined;
 		try {
@@ -83,7 +87,7 @@ export function blockedCheckCommand(command: string, cwd: string, policy?: Propo
 			return `Blocked by propose-only policy: command guard failed (${errorMessage(error)})`;
 		}
 	}
-	return checkProposeOnlyCommands(command, cwd);
+	return proposeOnly?.checkCommand(command, cwd);
 }
 
 // ---------------------------------------------------------------------------
@@ -140,8 +144,9 @@ function normalizeGoalChoice(raw: unknown): { choice: GoalChoice; note?: string 
 async function requestHerderReview(
 	payload: HerderReviewPayload,
 	signal: AbortSignal | undefined,
+	structuredUi?: StructuredUiBridge,
 ): Promise<{ handled: boolean; value?: unknown }> {
-	const request = getStructuredUiRequest();
+	const request = structuredUi ? structuredUi.request.bind(structuredUi) : undefined;
 	if (!request) return { handled: false };
 	if (signal?.aborted) return { handled: true, value: undefined };
 	try {
@@ -157,17 +162,28 @@ async function confirmReview(
 	payload: HerderReviewPayload,
 	fallbackBody: string,
 	signal?: AbortSignal,
+	structuredUi?: StructuredUiBridge,
 ): Promise<Answer> {
 	if (signal?.aborted) return undefined;
-	const structured = await requestHerderReview(payload, signal);
+	const structured = await requestHerderReview(payload, signal, structuredUi);
 	return structured.handled ? normalizeBooleanAnswer(structured.value) : ctx.ui.confirm(payload.title, fallbackBody, { signal });
 }
 
-export const confirmLong = (ctx: ExtensionContext, title: string, body: string, signal?: AbortSignal): Promise<Answer> =>
-	confirmReview(ctx, { variant: "confirm", title, body }, body, signal);
+export const confirmLong = (
+	ctx: ExtensionContext,
+	title: string,
+	body: string,
+	signal?: AbortSignal,
+	structuredUi?: StructuredUiBridge,
+): Promise<Answer> => confirmReview(ctx, { variant: "confirm", title, body }, body, signal, structuredUi);
 
-export const confirmDelivery = (ctx: ExtensionContext, title: string, summary: string, signal?: AbortSignal): Promise<Answer> =>
-	confirmReview(ctx, { variant: "delivery", title, summary }, summary, signal);
+export const confirmDelivery = (
+	ctx: ExtensionContext,
+	title: string,
+	summary: string,
+	signal?: AbortSignal,
+	structuredUi?: StructuredUiBridge,
+): Promise<Answer> => confirmReview(ctx, { variant: "delivery", title, summary }, summary, signal, structuredUi);
 
 const rejectWith = (note?: string): GoalReviewOutcome => {
 	const trimmed = note?.trim();
@@ -180,9 +196,10 @@ export async function reviewGoal(
 	goalMarkdown: string,
 	footerNote = "The goal is frozen once approved.",
 	signal?: AbortSignal,
+	structuredUi?: StructuredUiBridge,
 ): Promise<GoalReviewOutcome> {
 	if (signal?.aborted) return undefined;
-	const structured = await requestHerderReview({ variant: "goal", title, goalMarkdown, footerNote }, signal);
+	const structured = await requestHerderReview({ variant: "goal", title, goalMarkdown, footerNote }, signal, structuredUi);
 	if (structured.handled) {
 		const normalized = normalizeGoalChoice(structured.value);
 		if (!normalized) return undefined;
@@ -434,7 +451,7 @@ export async function pickFindings(
 	ctx: ExtensionContext,
 	title: string,
 	findings: readonly Finding[],
-	options: { signal?: AbortSignal; proposeOnly?: ProposeOnlyPolicy } = {},
+	options: { signal?: AbortSignal; proposeOnly?: ProposeOnlyPolicy; structuredUi?: StructuredUiBridge } = {},
 ): Promise<PickDetails> {
 	validateFindings(findings);
 	if (options.proposeOnly) {
@@ -445,7 +462,7 @@ export async function pickFindings(
 			policy: options.proposeOnly.id,
 		};
 	}
-	const structuredRequest = getStructuredUiRequest();
+	const structuredRequest = options.structuredUi ? options.structuredUi.request.bind(options.structuredUi) : undefined;
 	if (structuredRequest) {
 		return pickViaStructuredUi(structuredRequest, title, findings, options.signal);
 	}

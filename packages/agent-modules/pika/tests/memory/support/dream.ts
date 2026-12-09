@@ -1,21 +1,24 @@
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import { fauxAssistantMessage, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
+import type { AgentHostContext } from "../../../../host-context.ts";
 import { dreamSessionDir } from "../../../memory/dream/child.ts";
-import { currentDream, dreamRuntime } from "../../../memory/dream/index.ts";
+import { currentDream as rawCurrentDream, dreamRuntime } from "../../../memory/dream/index.ts";
 import { type Batch, type ChildEvent, type DreamChild, dreamLimits, type DreamSession, type Grant, type Lease, type SpawnOptions, type Usage, WRAP_UP } from "../../../memory/dream/run.ts";
 import { type Answer, FakePika, type Recorded, type Route } from "../../support/pika-server.ts";
 import { RecordingUI } from "../../support/runtime.ts";
-import { expectErr, expectHas, type Harness, type MemorySessionOptions, note, PROJECT, PROJECT_SCOPE, REPOSITORY, setCredentials, startSession, USER_SCOPE, Workspace } from "./runtime.ts";
+import { expectErr, expectHas, type Harness, type MemorySessionOptions, note, PROJECT, PROJECT_SCOPE, REPOSITORY, startSession, USER_SCOPE, Workspace } from "./runtime.ts";
 
-export { currentDream, dreamLimits, dreamSessionDir, expectErr, expectHas, fauxAssistantMessage, fauxToolCall, note, PROJECT, PROJECT_SCOPE, RecordingUI, REPOSITORY, setCredentials, USER_SCOPE, WRAP_UP };
+let activeEnvHost: AgentHostContext | undefined;
+export const currentDream = (host: AgentHostContext | undefined = activeEnvHost) => rawCurrentDream(host);
+export { dreamLimits, dreamSessionDir, expectErr, expectHas, fauxAssistantMessage, fauxToolCall, note, PROJECT, PROJECT_SCOPE, RecordingUI, REPOSITORY, USER_SCOPE, WRAP_UP };
 const [DEFAULT_LIMITS, DEFAULT_SPAWN] = [{ ...dreamLimits }, dreamRuntime.spawn];
 export const MINUTE = 60_000;
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const LEASE_ID = "lease-0001";
 export const SAVE = { expectedRevision: 0, scope: "project", category: "project", title: "Pitfall", hook: "run npm ci first", body: "Tests need node_modules.", sources: [{ sessionId: "s-past-1", seq: 7 }] };
 export const lsCall = () => fauxAssistantMessage([fauxToolCall("ls", { path: "." })], { stopReason: "toolUse" });
-const resetDreams = () => { Object.assign(dreamLimits, DEFAULT_LIMITS); dreamRuntime.spawn = DEFAULT_SPAWN; delete (globalThis as Record<symbol, unknown>)[Symbol.for("pi-extensions.pika.memory.dream")]; };
+const resetDreams = () => { Object.assign(dreamLimits, DEFAULT_LIMITS); dreamRuntime.spawn = DEFAULT_SPAWN; };
 export const lease = (f: Partial<Lease> = {}): Lease => ({ id: LEASE_ID, scope: PROJECT_SCOPE, mode: "auto", deviceId: "laptop", sessionId: null, grantedAt: "2026-11-08T10:00:00Z", expiresAt: "2026-11-08T10:15:00Z", releasedAt: null, outcome: null, ...f });
 export const dreamSession = (f: Partial<DreamSession> = {}): DreamSession => ({ id: "s-past-1", title: "Fix the flaky upload test", project: PROJECT, fromSeq: 3, toSeq: 41, lastAt: "2026-11-07T18:00:00Z", ...f });
 export const batch = (f: Partial<Batch> = {}): Batch => ({
@@ -88,6 +91,7 @@ interface DreamEnv {
 	readonly lastNote: { message: string; type?: string } | undefined; readonly lastMsg: string | undefined;
 	start(options?: MemorySessionOptions): Promise<Harness>; addServer(server: FakePika): FakePika;
 	cmd(sub: string, h?: Harness): Promise<void>; serve(options?: ServeDreamOptions): void;
+	dream(): ReturnType<typeof currentDream>;
 	leases(): Recorded[]; commits(leaseId?: string): Recorded[]; renewals(): Recorded[]; releases(): string[];
 	waitLease(count?: number): Promise<Recorded[]>; released(count?: number, ms?: number): Promise<string[]>; done(count?: number, ms?: number): Promise<string[]>;
 	finish(child: FakeChild, stop?: { stopReason?: string; errorMessage?: string }): Promise<string[]>;
@@ -107,18 +111,22 @@ export function useDreamEnv(options: DreamEnvOptions = {}): DreamEnv {
 		async start(opts = {}) { const h = await startSession({ workspace, ...(options.defaultUi === false ? {} : { ui: ui.context() }), ...opts }); open.push(h); return h; },
 		addServer(s) { extraServers.push(s); return s; },
 		cmd: (sub, h = env.h) => h.session.prompt(`/memory ${sub}`), serve: (o = {}) => serveDreams(pika, o),
+		dream: () => currentDream(workspace.host),
 		leases: () => pika.requestsTo("memory/dream/lease"), commits: (id = LEASE_ID) => pika.requestsTo(`memory/dream/${id}/commit`), renewals: () => pika.requestsTo(`memory/dream/${LEASE_ID}/renew`), releases: rels,
 		async waitLease(count = 1) { await until(() => env.leases().length === count, "lease request"); return env.leases(); },
 		async released(count = 1, ms = 5_000) { await until(() => rels().length === count, "the release", ms); return rels(); },
-		async done(count = 1, ms = 10_000) { const r = await env.released(count, ms); await currentDream()?.done; return r; },
+		async done(count = 1, ms = 10_000) { const r = await env.released(count, ms); await currentDream(workspace.host)?.done; return r; },
 		finish: (child, stop) => { child.finish(stop); return env.released(); },
 		async realDream(responses, h = env.h) { h.faux.appendResponses(responses); await env.cmd("dream", h); return env.done(); },
 	};
 	envSpawners.set(env, () => spawner);
 	beforeEach(async () => {
 		workspace = await Workspace.create(); pika = await new FakePika().start();
+		activeEnvHost = workspace.host;
 		pika.routes.set("GET memory", options.memory ?? { body: { scopes: [USER_SCOPE, PROJECT_SCOPE], notes: [], index: options.index ?? "", tiers: true } });
-		serveDreams(pika, options.routes); setCredentials(pika.url); resetDreams();
+		serveDreams(pika, options.routes);
+		workspace.enable({ pika });
+		resetDreams();
 		spawner = typeof options.spawner === "function" ? fakeSpawner(options.spawner) : options.spawner ? fakeSpawner() : undefined;
 		ui = new RecordingUI(); defaultHarness = undefined;
 		await options.beforeEach?.(env);
@@ -126,9 +134,9 @@ export function useDreamEnv(options: DreamEnvOptions = {}): DreamEnv {
 	});
 	afterEach(async () => {
 		vi.useRealTimers(); await options.beforeTeardown?.(env);
-		currentDream()?.stop("stopped", "the test ended"); await currentDream()?.done;
+		currentDream(workspace.host)?.stop("stopped", "the test ended"); await currentDream(workspace.host)?.done;
 		for (const h of open.splice(0)) await h.shutdown();
-		defaultHarness = undefined; spawner = undefined; resetDreams();
+		defaultHarness = undefined; spawner = undefined; activeEnvHost = undefined; resetDreams();
 		for (const s of [pika, ...extraServers.splice(0)]) await s.stop();
 		await options.afterTeardown?.(env); await workspace.cleanup();
 	});

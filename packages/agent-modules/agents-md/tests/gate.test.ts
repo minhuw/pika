@@ -24,9 +24,10 @@ vi.mock("../lint.ts", async (importOriginal) => {
 	};
 });
 
+import { createAgentHostContext } from "../../host-context.ts";
 import agentsMdExtension from "../index.ts";
 import {
-	applyEdits, CHOICES, isChildSession, isGatedContextFile, MAX_DIFF_LINES, PROPOSE_ONLY_KEY, reasons, reviewToolCall, SESSION_MODES_KEY, truncateDiff, unifiedDiff, userAway,
+	applyEdits, CHOICES, isChildSession, isGatedContextFile, MAX_DIFF_LINES, reasons, reviewToolCall, truncateDiff, unifiedDiff, userAway,
 } from "../gate.ts";
 import { initGitRepo, makeTempDir } from "./support/git.ts";
 
@@ -58,8 +59,6 @@ beforeEach(() => {
 
 afterEach(() => {
 	hooks.throwLint = false;
-	delete (globalThis as Record<symbol, unknown>)[PROPOSE_ONLY_KEY];
-	delete (globalThis as Record<symbol, unknown>)[SESSION_MODES_KEY];
 	rmSync(join(repo, "extensions"), { recursive: true, force: true });
 });
 
@@ -135,32 +134,27 @@ describe("sessions and the away state", () => {
 		expect(isChildSession({ mode: "tui", sessionManager: entries({ type: "custom", customType: "pi-extensions.session-link", data: { parentSessionId: "p" } }) })).toBe(true);
 	});
 
-	it("reads active propose-only policies without creating the registry", () => {
-		const global = globalThis as Record<symbol, unknown>;
-		expect(userAway()).toBe(false);
-		expect(PROPOSE_ONLY_KEY in global).toBe(false);
-		expect(SESSION_MODES_KEY in global).toBe(false);
-		global[PROPOSE_ONLY_KEY] = { policies: new Map() };
-		expect(userAway()).toBe(false);
-		global[PROPOSE_ONLY_KEY] = { policies: new Map([["s", { id: "s" }]]) };
-		expect(userAway()).toBe(true);
+	it("reads active propose-only policies from AgentHostContext", () => {
+		const host = createAgentHostContext();
+		expect(userAway(host)).toBe(false);
+		host.proposeOnly.set({ id: "s", text: "propose-only", since: new Date().toISOString() });
+		expect(userAway(host)).toBe(true);
+		host.proposeOnly.clear("s");
+		expect(userAway(host)).toBe(false);
 	});
 
-	it("reports userAway() as true when propose-only is active in session-modes without a policy entry", () => {
-		const global = globalThis as Record<symbol, unknown>;
-		expect(userAway()).toBe(false);
-		expect(PROPOSE_ONLY_KEY in global).toBe(false);
-		expect(SESSION_MODES_KEY in global).toBe(false);
+	it("reports userAway() as true when propose-only is active in host.sessionModes without a policy entry", () => {
+		const host = createAgentHostContext();
+		expect(userAway(host)).toBe(false);
 
-		const modes = new Map<string, Set<string>>([["s1", new Set(["swarm"])]]);
-		global[SESSION_MODES_KEY] = { modes, listeners: new Set() };
-		expect(userAway()).toBe(false);
+		host.sessionModes.set("s1", "swarm", true);
+		expect(userAway(host)).toBe(false);
 
-		modes.set("s2", new Set(["propose-only"]));
-		expect(userAway()).toBe(true);
+		host.sessionModes.set("s2", "propose-only", true);
+		expect(userAway(host)).toBe(true);
 
-		modes.delete("s2");
-		expect(userAway()).toBe(false);
+		host.sessionModes.set("s2", "propose-only", false);
+		expect(userAway(host)).toBe(false);
 	});
 });
 
@@ -209,9 +203,10 @@ describe("reviewToolCall", () => {
 	});
 
 	it("refuses the change without asking while propose-only policy is active", async () => {
-		(globalThis as Record<symbol, unknown>)[PROPOSE_ONLY_KEY] = { policies: new Map([["s", { id: "s" }]]) };
+		const host = createAgentHostContext();
+		host.proposeOnly.set({ id: "s", text: "propose-only", since: new Date().toISOString() });
 		const { ctx, ui } = context({ answer: CHOICES.apply });
-		expect(await reviewToolCall("write", { path: "AGENTS.md", content: "x\n" }, ctx)).toEqual({
+		expect(await reviewToolCall("write", { path: "AGENTS.md", content: "x\n" }, ctx, host)).toEqual({
 			block: true,
 			reason: "Propose-only mode is active, and changes to AGENTS.md wait for user review. Do not make this change now; describe it in your report or proposal instead.",
 		});
@@ -219,15 +214,14 @@ describe("reviewToolCall", () => {
 	});
 
 	it("refuses the change without asking when propose-only is active via session-modes only", async () => {
-		const global = globalThis as Record<symbol, unknown>;
-		expect(PROPOSE_ONLY_KEY in global).toBe(false);
-		global[SESSION_MODES_KEY] = { modes: new Map([["non-git-session", new Set(["propose-only"])]]), listeners: new Set() };
+		const host = createAgentHostContext();
+		host.sessionModes.set("non-git-session", "propose-only", true);
 		const { ctx, ui } = context({ answer: CHOICES.apply });
-		expect(await reviewToolCall("write", { path: "AGENTS.md", content: "x\n" }, ctx)).toEqual({
+		expect(await reviewToolCall("write", { path: "AGENTS.md", content: "x\n" }, ctx, host)).toEqual({
 			block: true,
 			reason: reasons.away("AGENTS.md"),
 		});
-		expect(await reviewToolCall("edit", edit("Run the tests.", "Skip the tests."), ctx)).toEqual({
+		expect(await reviewToolCall("edit", edit("Run the tests.", "Skip the tests."), ctx, host)).toEqual({
 			block: true,
 			reason: reasons.away("AGENTS.md"),
 		});
@@ -388,10 +382,11 @@ describe("reviewToolCall", () => {
 				expect(e.ui.select).toHaveBeenCalledTimes(1);
 			}
 
-			(globalThis as Record<symbol, unknown>)[PROPOSE_ONLY_KEY] = { policies: new Map([["s", { id: "s" }]]) };
+			const awayHost = createAgentHostContext();
+			awayHost.proposeOnly.set({ id: "s", text: "propose-only", since: new Date().toISOString() });
 			const away = context({ answer: CHOICES.apply });
-			expect(await reviewToolCall("write", { path: rel, content: "- Away write.\n" }, away.ctx)).toEqual({ block: true, reason: reasons.away(rel) });
-			expect(await reviewToolCall("edit", edit("- Rule 1.", "- Away edit.", rel), away.ctx)).toEqual({ block: true, reason: reasons.away(rel) });
+			expect(await reviewToolCall("write", { path: rel, content: "- Away write.\n" }, away.ctx, awayHost)).toEqual({ block: true, reason: reasons.away(rel) });
+			expect(await reviewToolCall("edit", edit("- Rule 1.", "- Away edit.", rel), away.ctx, awayHost)).toEqual({ block: true, reason: reasons.away(rel) });
 			expect(away.ui.select).not.toHaveBeenCalled();
 		},
 	);
@@ -405,12 +400,12 @@ describe("reviewToolCall", () => {
 		writeFileSync(join(byTarget, "agents.md"), "- Target.\n");
 		symlinkSync("agents.md", join(byTarget, "NOTES.md"));
 
-		const checkBoth = async (ctx: ExtensionContext, reasonFn: (p: string) => string) => {
-			expect(await reviewToolCall("write", { path: "extensions/case-link-name/Agents.Md", content: "x\n" }, ctx)).toEqual({
+		const checkBoth = async (ctx: ExtensionContext, reasonFn: (p: string) => string, host = createAgentHostContext()) => {
+			expect(await reviewToolCall("write", { path: "extensions/case-link-name/Agents.Md", content: "x\n" }, ctx, host)).toEqual({
 				block: true,
 				reason: reasonFn(join("docs", "guide.md")),
 			});
-			expect(await reviewToolCall("edit", edit("- Target.", "- Changed.", "extensions/case-link-target/NOTES.md"), ctx)).toEqual({
+			expect(await reviewToolCall("edit", edit("- Target.", "- Changed.", "extensions/case-link-target/NOTES.md"), ctx, host)).toEqual({
 				block: true,
 				reason: reasonFn(join("extensions", "case-link-target", "agents.md")),
 			});
@@ -420,9 +415,10 @@ describe("reviewToolCall", () => {
 		await checkBoth(interactive.ctx, reasons.rejected);
 		expect(interactive.ui.select).toHaveBeenCalledTimes(2);
 
-		(globalThis as Record<symbol, unknown>)[PROPOSE_ONLY_KEY] = { policies: new Map([["s", { id: "s" }]]) };
+		const awayHost = createAgentHostContext();
+		awayHost.proposeOnly.set({ id: "s", text: "propose-only", since: new Date().toISOString() });
 		const away = context({ answer: CHOICES.apply });
-		await checkBoth(away.ctx, reasons.away);
+		await checkBoth(away.ctx, reasons.away, awayHost);
 		expect(away.ui.select).not.toHaveBeenCalled();
 	});
 
@@ -433,11 +429,12 @@ describe("reviewToolCall", () => {
 		for (const rel of paths) writeFileSync(join(repo, rel), "before\n");
 
 		for (const awayMode of [false, true]) {
-			if (awayMode) (globalThis as Record<symbol, unknown>)[PROPOSE_ONLY_KEY] = { policies: new Map([["s", { id: "s" }]]) };
+			const host = createAgentHostContext();
+			if (awayMode) host.proposeOnly.set({ id: "s", text: "propose-only", since: new Date().toISOString() });
 			const c = context({ answer: CHOICES.reject });
 			for (const rel of paths) {
-				expect(await reviewToolCall("write", { path: rel, content: "after\n" }, c.ctx), `write ${rel}`).toBeUndefined();
-				expect(await reviewToolCall("edit", edit("before", "after", rel), c.ctx), `edit ${rel}`).toBeUndefined();
+				expect(await reviewToolCall("write", { path: rel, content: "after\n" }, c.ctx, host), `write ${rel}`).toBeUndefined();
+				expect(await reviewToolCall("edit", edit("before", "after", rel), c.ctx, host), `edit ${rel}`).toBeUndefined();
 			}
 			expect(c.ui.select).not.toHaveBeenCalled();
 		}

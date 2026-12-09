@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { checkProposeOnlyCommands, hasActiveProposeOnlyPolicies } from "../../../runtime-registry.ts";
+import type { ProposeOnlyPolicyStore } from "../../../host-context.ts";
 import type { Vcs } from "../vcs.ts";
 import { worktreePath } from "../worktree.ts";
 import { CHECK_ERROR_LINES, CHECK_TAIL_LINES, type CheckPurpose, type CheckResult, type CheckSpec, type OutputStore } from "./config.ts";
@@ -18,6 +18,7 @@ export interface CheckRunOptions {
 	signal?: AbortSignal;
 	outputLimits?: OutputLimits;
 	onCheck?: (id: string) => void;
+	proposeOnly?: ProposeOnlyPolicyStore;
 }
 
 export interface WorktreeCheckRunOptions {
@@ -35,6 +36,7 @@ export interface WorktreeCheckRunOptions {
 	onCheck?: (id: string) => void;
 	onProgress?: () => void;
 	progressOn?: "each" | "end";
+	proposeOnly?: ProposeOnlyPolicyStore;
 }
 
 type Outcome = { exitCode: number | null; timedOut: boolean; aborted: boolean };
@@ -106,7 +108,7 @@ export async function runCheck(spec: CheckSpec, options: CheckRunOptions): Promi
 	const output = new OutputCapture(options.outputLimits ?? CHECK_OUTPUT_LIMITS);
 	let outcome: Outcome = { exitCode: null, timedOut: false, aborted: false };
 
-	const blocked = hasActiveProposeOnlyPolicies() ? checkProposeOnlyCommands(spec.command, options.cwd) : undefined;
+	const blocked = options.proposeOnly?.hasActive() ? options.proposeOnly.checkCommand(spec.command, options.cwd) : undefined;
 	if (blocked) {
 		output.push(Buffer.from(`${blocked}\n`));
 		outcome = { exitCode: 126, timedOut: false, aborted: false };
@@ -232,6 +234,7 @@ export async function runChecksInWorktree(specs: readonly CheckSpec[], options: 
 		onCheck,
 		onProgress,
 		progressOn = "end",
+		proposeOnly,
 	} = options;
 	let path = worktreePath(vcs.commonDir(), runId, slot);
 	if (!specs.length) {
@@ -249,7 +252,7 @@ export async function runChecksInWorktree(specs: readonly CheckSpec[], options: 
 			vcs.addWorktree(path, commit);
 			const results: CheckResult[] = [];
 			for (const spec of specs) {
-				const r = await runCheck(spec, { cwd: path, commit, outputs: store.outputs, signal, outputLimits, onCheck });
+				const r = await runCheck(spec, { cwd: path, commit, outputs: store.outputs, signal, outputLimits, onCheck, proposeOnly });
 				results.push(r);
 				store.journal.append({
 					t: "check.completed",

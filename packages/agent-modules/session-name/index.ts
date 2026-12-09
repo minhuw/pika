@@ -1,7 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Api, Context, Model } from "@earendil-works/pi-ai";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { createAgentHostContext, resolveHostAgentDir, type AgentHostContext } from "../host-context.ts";
 
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
 /** The summary-model override: `{ "model": "provider/id" }`, or `"inherit"` for the session model. */
@@ -156,8 +157,8 @@ export function sanitizeTitle(raw: string): string {
 }
 
 /** The `model` of `<agentDir>/session-name.json`, or undefined without that file. */
-async function summaryModelOverride(): Promise<string | undefined> {
-	const path = join(getAgentDir(), SETTINGS_FILE);
+async function summaryModelOverride(host?: AgentHostContext): Promise<string | undefined> {
+	const path = join(resolveHostAgentDir(host) ?? getAgentDir(), SETTINGS_FILE);
 	let text: string;
 	try {
 		text = await readFile(path, "utf8");
@@ -186,8 +187,11 @@ function sessionModel(ctx: Pick<ExtensionContext, "model">): Model<Api> {
 	return ctx.model;
 }
 
-async function resolveNamingModel(ctx: Pick<ExtensionContext, "model" | "modelRegistry">): Promise<Model<Api>> {
-	const spec = await summaryModelOverride();
+async function resolveNamingModel(
+	ctx: Pick<ExtensionContext, "model" | "modelRegistry">,
+	host?: AgentHostContext,
+): Promise<Model<Api>> {
+	const spec = await summaryModelOverride(host);
 	if (spec === undefined) return findModel(ctx, DEFAULT_SUMMARY_MODEL) ?? sessionModel(ctx);
 	if (spec === "inherit") return sessionModel(ctx);
 	const model = findModel(ctx, spec);
@@ -195,8 +199,13 @@ async function resolveNamingModel(ctx: Pick<ExtensionContext, "model" | "modelRe
 	return model;
 }
 
-async function generateTitle(ctx: ExtensionContext, context: Context, signal: AbortSignal): Promise<string | undefined> {
-	const model = await resolveNamingModel(ctx);
+async function generateTitle(
+	ctx: ExtensionContext,
+	context: Context,
+	signal: AbortSignal,
+	host?: AgentHostContext,
+): Promise<string | undefined> {
+	const model = await resolveNamingModel(ctx, host);
 	if (!ctx.modelRegistry.hasConfiguredAuth(model)) throw new Error(`no credentials for ${model.provider}/${model.id}`);
 	const reply = await ctx.modelRegistry.complete(model, context, { signal, maxTokens: MAX_OUTPUT_TOKENS });
 	if (reply.stopReason === "aborted") return undefined;
@@ -217,42 +226,42 @@ function contextTokens(ctx: ExtensionContext): { tokens: number; step: number } 
  * it never touches the conversation or the system prompt. Only names recorded in its own `session-name.auto` entries
  * are refreshed, so a name from `/name` or `--name` is never replaced.
  */
-export default function sessionName(pi: ExtensionAPI): void {
-	let controller: AbortController | undefined;
-	/** The first naming is tried once per session load, as before refreshes existed. */
-	let firstTried = false;
-	/**
-	 * Context tokens at the last failed refresh. A failure advances no baseline, so the next attempt would come on the
-	 * very next run; instead it waits for another step of growth past this point (or a reload, which clears it).
-	 */
-	let failedAt: number | undefined;
+export function createModule(host: AgentHostContext = createAgentHostContext()): ExtensionFactory {
+	return function sessionName(pi: ExtensionAPI): void {
+		let controller: AbortController | undefined;
+		/** The first naming is tried once per session load, as before refreshes existed. */
+		let firstTried = false;
+		/**
+		 * Context tokens at the last failed refresh. A failure advances no baseline, so the next attempt would come on the
+		 * very next run; instead it waits for another step of growth past this point (or a reload, which clears it).
+		 */
+		let failedAt: number | undefined;
 
-	function record(name: string, tokens: number | null): void {
-		pi.appendEntry(AUTO_ENTRY, { name, tokens });
-	}
-
-	function warn(ctx: ExtensionContext, error: unknown): void {
-		if (!ctx.hasUI) return;
-		ctx.ui.notify(`Session naming failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
-	}
-
-	async function name(ctx: ExtensionContext, exchange: { prompt: string; answer: string }, tokens: number | null, signal: AbortSignal): Promise<void> {
-		try {
-			const title = await generateTitle(ctx, buildContext(exchange), signal);
-			// A name set meanwhile (`/name`) wins; after shutdown `pi` is stale.
-			if (signal.aborted || !title || pi.getSessionName()) return;
-			pi.setSessionName(title);
-			record(title, tokens);
-		} catch (error) {
-			if (!signal.aborted) warn(ctx, error);
-		} finally {
-			if (!signal.aborted) controller = undefined;
+		function record(name: string, tokens: number | null): void {
+			pi.appendEntry(AUTO_ENTRY, { name, tokens });
 		}
-	}
 
-	async function refresh(ctx: ExtensionContext, input: RefreshInput, tokens: number, signal: AbortSignal): Promise<void> {
-		try {
-			const title = await generateTitle(ctx, buildRefreshContext(input), signal);
+		function warn(ctx: ExtensionContext, error: unknown): void {
+			ctx.ui?.notify?.(`Session naming failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
+		}
+
+		async function name(ctx: ExtensionContext, exchange: { prompt: string; answer: string }, tokens: number | null, signal: AbortSignal): Promise<void> {
+			try {
+				const title = await generateTitle(ctx, buildContext(exchange), signal, host);
+				// A name set meanwhile (`/name`) wins; after shutdown `pi` is stale.
+				if (signal.aborted || !title || pi.getSessionName()) return;
+				pi.setSessionName(title);
+				record(title, tokens);
+			} catch (error) {
+				if (!signal.aborted) warn(ctx, error);
+			} finally {
+				if (!signal.aborted) controller = undefined;
+			}
+		}
+
+		async function refresh(ctx: ExtensionContext, input: RefreshInput, tokens: number, signal: AbortSignal): Promise<void> {
+			try {
+				const title = await generateTitle(ctx, buildRefreshContext(input), signal, host);
 			// Aborted, or the user renamed the session meanwhile: that name is theirs from now on.
 			if (signal.aborted || title === undefined || pi.getSessionName() !== input.name) return;
 			failedAt = undefined;
@@ -313,4 +322,9 @@ export default function sessionName(pi: ExtensionAPI): void {
 	pi.on("session_start", reset);
 	pi.on("session_tree", reset);
 	pi.on("session_shutdown", reset);
+	};
+}
+
+export default function sessionName(pi: ExtensionAPI): void {
+	createModule()(pi);
 }

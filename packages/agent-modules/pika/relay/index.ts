@@ -1,7 +1,8 @@
 import { hostname } from "node:os";
 import { basename } from "node:path";
 import { type ExtensionAPI, VERSION } from "@earendil-works/pi-coding-agent";
-import { credentialsRegistry } from "../credentials.ts";
+import { type AgentHostContext, createAgentHostContext } from "../../host-context.ts";
+import { resolveRepository } from "../repository.ts";
 import { foldSpaces, isConversation, raceTimeout, unrefTimer } from "../util.ts";
 import { registerRelayCommand } from "./commands.ts";
 import { type ConnectionState, RelayConnection } from "./connection.ts";
@@ -22,24 +23,22 @@ const hiddenNotice = <D>(customType: string, notice: { content: string; details:
 	notice ? { message: { customType, content: notice.content, display: false, details: notice.details } } : undefined;
 const guarded = <T>(fn: (arg: T) => void) => (arg: T) => guard(() => fn(arg));
 
-/** relay: send text messages between running pi sessions through the pika server. */
-export default function relayExtension(pi: ExtensionAPI): void {
-	const state = createRelayState();
+/** relay: send text messages between running pi sessions through the pika-node daemon's multiplexed `/api/node/ws`. */
+export default function relayExtension(pi: ExtensionAPI, host: AgentHostContext = createAgentHostContext()): void {
+	const state = createRelayState(host);
 	const rooms = createRoomManager(state);
 	const messaging = createMessaging(pi, state, { refreshRooms: rooms.refreshRooms, evaluate });
 	const tools = createTools(pi, state, { ...rooms, send: messaging.send });
+	let unsubModes: (() => void) | undefined;
 
 	function prepare(): Promise<void> {
 		const cwd = state.ctx ? cwdOf(state.ctx) : undefined;
 		if (cwd === undefined) return Promise.resolve();
 		if (state.project?.cwd !== cwd) {
 			const entry: NonNullable<typeof state.project> = { cwd, pending: Promise.resolve() };
-			const resolver = credentialsRegistry().repository;
-			if (resolver) {
-				entry.pending = Promise.resolve().then(() => resolver(cwd)).then((info) => {
-					if (typeof info?.project === "string" && info.project.trim()) entry.name = info.project;
-				}, () => undefined);
-			}
+			entry.pending = resolveRepository(cwd).then((info) => {
+				if (typeof info?.project === "string" && info.project.trim()) entry.name = info.project;
+			}, () => undefined);
 			state.project = entry;
 		}
 		return raceTimeout(state.project.pending, timing.projectTimeoutMs, true);
@@ -102,7 +101,7 @@ export default function relayExtension(pi: ExtensionAPI): void {
 	}
 
 	function onUnsupported(reason: string): void {
-		const sharedState = shared();
+		const sharedState = shared(host);
 		if (sharedState.unsupportedNotified || !state.ctx?.hasUI) return;
 		sharedState.unsupportedNotified = true;
 		state.ctx.ui.notify(`relay: ${reason}. Sessions stay offline from relay; pika uploads are not affected.`, "warning");
@@ -119,10 +118,11 @@ export default function relayExtension(pi: ExtensionAPI): void {
 	function evaluate(restart = false): void {
 		try {
 			if (blocked(state) || state.leaving) { disconnect(); return; }
-			const current = credentialsRegistry().current!;
-			if (state.connection?.credentials.url === current.url && state.connection.credentials.token === current.token && !restart) return;
+			const bridge = host.daemon?.relay;
+			if (!bridge) { disconnect(); return; }
+			if (state.connection && !restart) return;
 			disconnect();
-			state.connection = new RelayConnection({ url: current.url, token: current.token }, {
+			state.connection = new RelayConnection(bridge, {
 				prepare, hello,
 				onMessage: guarded(messaging.receive),
 				onStatus: guarded(messaging.status),
@@ -131,10 +131,8 @@ export default function relayExtension(pi: ExtensionAPI): void {
 				onUnsupported: guarded(onUnsupported),
 			});
 			state.connection.start();
-		} finally { syncHook(); }
+		} finally { syncHook(host); }
 	}
-
-	const onCredentials = () => guard(() => evaluate());
 
 	function clearSideState(): void {
 		state.sideGeneration++;
@@ -160,8 +158,8 @@ export default function relayExtension(pi: ExtensionAPI): void {
 		if (!state.started || state.decided || !state.sessionId) return;
 		state.decided = true;
 		clearTimeout(state.fallback);
-		if (shared().children.has(state.sessionId)) state.child = true;
-		if (!state.child && state.ctx && supportedMode(state.ctx) && !isConversation()) tools.registerTools();
+		if (shared(host).children.has(state.sessionId)) state.child = true;
+		if (!state.child && state.ctx && supportedMode(state.ctx) && !isConversation(host)) tools.registerTools();
 		evaluate();
 	}
 
@@ -173,13 +171,13 @@ export default function relayExtension(pi: ExtensionAPI): void {
 		state.busy = !context.isIdle();
 		state.exchanged.clear();
 		resetSessionState();
-		sessionModes().listeners.add(rooms.onModes);
-		join(state.self, state.sessionId, {
+		unsubModes?.();
+		unsubModes = sessionModes(host).subscribe(rooms.onModes);
+		join(host, state.self, state.sessionId, {
 			markChild: () => guard(() => { state.child = true; tools.withdrawTools(); evaluate(); }),
 			status: () => offlineReason(state) ?? "online",
 			canConnect: () => blocked(state, true) === undefined,
 		});
-		credentialsRegistry().listeners.add(onCredentials);
 		state.fallback = unrefTimer(setTimeout(() => guard(decide), timing.decideFallbackMs));
 	}));
 
@@ -204,7 +202,7 @@ export default function relayExtension(pi: ExtensionAPI): void {
 
 	// Separate handler so both role and same-directory peer notices can attach on the same user turn.
 	pi.on("before_agent_start", (event, context) => {
-		if (event.messageType !== "user" || state.child || isConversation() || !state.device || !state.peers) return undefined;
+		if (event.messageType !== "user" || state.child || isConversation(host) || !state.device || !state.peers) return undefined;
 		return hiddenNotice(PEERS_TYPE, tryNotice(() => peerUpdate(state.peers, { device: state.device!, cwd: cwdOf(context) }, context.sessionManager.getBranch())));
 	});
 
@@ -228,7 +226,8 @@ export default function relayExtension(pi: ExtensionAPI): void {
 	pi.on("model_select", () => guard(pushState));
 
 	pi.on("session_shutdown", () => guard(() => {
-		sessionModes().listeners.delete(rooms.onModes);
+		unsubModes?.();
+		unsubModes = undefined;
 		resetSessionState();
 		state.started = false;
 		state.leaving = false;
@@ -236,8 +235,7 @@ export default function relayExtension(pi: ExtensionAPI): void {
 		clearTimeout(state.leaveTimer);
 		state.leaveTimer = undefined;
 		disconnect();
-		credentialsRegistry().listeners.delete(onCredentials);
-		leave(state.self);
+		leave(host, state.self);
 		state.ctx = undefined;
 	}));
 

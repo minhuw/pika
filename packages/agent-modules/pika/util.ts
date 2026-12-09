@@ -1,10 +1,13 @@
 import { createHash } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getHostConfig } from "../runtime-registry.ts";
+import type { AgentHostContext } from "../host-context.ts";
 
 export const SESSION_LINK_TYPE = "pi-extensions.session-link";
 
 export const sha256 = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
+
+/** Strips userinfo from every URL in `text` so error messages never echo credentials. */
+export const withoutCredentials = (text: string): string => text.replace(/\b([a-z][a-z\d+.-]*:\/\/)[^\s/?#]*@/gi, "$1");
 
 /** Human-readable error message from any thrown value. */
 export const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -16,7 +19,7 @@ export const parseJsonObject = (text: string): Record<string, unknown> | undefin
 };
 
 export const cwdOf = (ctx: ExtensionContext): string => ctx.sessionManager.getCwd() || ctx.cwd;
-export const isConversation = (): boolean => getHostConfig()?.sessionKind === "conversation";
+export const isConversation = (host?: AgentHostContext): boolean => host?.config.sessionKind === "conversation";
 export const isTopLevelMode = (ctx: ExtensionContext): boolean => ctx.mode === "tui" || ctx.mode === "rpc";
 export const isChildLink = (ctx: ExtensionContext): boolean =>
 	ctx.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === SESSION_LINK_TYPE);

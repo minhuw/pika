@@ -17,21 +17,19 @@ import {
 	type CreateAgentSessionRuntimeFactory,
 	type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
-import agentBrowserExtension, {
-	AGENT_BROWSER_SHARED_KEY,
+import { createAgentHostContext } from "../../host-context.ts";
+import {
 	AGENT_BROWSER_STATUS_KEY,
-	CHILD_SESSION_HOOKS,
+	createModule as createAgentBrowserModule,
 	deriveBrowserSessionId,
 	formatBrowserStatus,
 	INSTALL_HINT,
 	MAX_RESULT_LINES,
 	parseAgentBrowserArgv,
 	runAgentBrowser,
-	type ChildSessionHook,
 	type ParsedAgentBrowserArgv,
 } from "../index.ts";
 
-const extensionPath = fileURLToPath(new URL("../index.ts", import.meta.url));
 const repoRoot = fileURLToPath(new URL("../../../../", import.meta.url));
 const skillsRoot = path.join(repoRoot, "packages/agent-modules/agent-browser/skills");
 const skillDir = path.join(skillsRoot, "agent-browser");
@@ -144,13 +142,9 @@ beforeEach(async () => {
 	savedEnv = { PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, AGENT_BROWSER_BIN: process.env.AGENT_BROWSER_BIN };
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	process.env.AGENT_BROWSER_BIN = fakeBinPath;
-	delete (globalThis as Record<symbol, unknown>)[AGENT_BROWSER_SHARED_KEY];
-	delete (globalThis as Record<symbol, unknown>)[CHILD_SESSION_HOOKS];
 });
 
 afterEach(async () => {
-	delete (globalThis as Record<symbol, unknown>)[AGENT_BROWSER_SHARED_KEY];
-	delete (globalThis as Record<symbol, unknown>)[CHILD_SESSION_HOOKS];
 	for (const [k, v] of Object.entries(savedEnv)) {
 		if (v === undefined) delete process.env[k];
 		else process.env[k] = v;
@@ -430,6 +424,7 @@ describe("AC-2, AC-3, AC-4 — Real Pi session integration, UI status, daemon cl
 			compaction: { enabled: false, keepRecentTokens: 1 },
 		});
 		const ui = createRecordingUi();
+		const host = createAgentHostContext();
 		let capturedApi: any;
 
 		const createRuntime: CreateAgentSessionRuntimeFactory = async ({ cwd: runtimeCwd, agentDir: runtimeAgentDir, sessionManager, sessionStartEvent }) => {
@@ -443,8 +438,10 @@ describe("AC-2, AC-3, AC-4 — Real Pi session integration, UI status, daemon cl
 					noPromptTemplates: true,
 					noThemes: true,
 					noContextFiles: true,
-					additionalExtensionPaths: [extensionPath],
-					extensionFactories: [(pi) => { capturedApi = pi; pi.registerProvider(faux.provider); }],
+					extensionFactories: [
+						(pi) => { capturedApi = pi; pi.registerProvider(faux.provider); },
+						createAgentBrowserModule(host),
+					],
 				},
 			});
 			expect(services.resourceLoader.getExtensions().errors).toEqual([]);
@@ -489,6 +486,7 @@ describe("AC-2, AC-3, AC-4 — Real Pi session integration, UI status, daemon cl
 
 		return {
 			runtime,
+			host,
 			get session() { return runtime.session; },
 			faux,
 			ui,
@@ -510,9 +508,7 @@ describe("AC-2, AC-3, AC-4 — Real Pi session integration, UI status, daemon cl
 		const h = await startPiSession();
 		try {
 			expect(h.getPiApi().getAllTools()).toContainEqual(expect.objectContaining({ name: "agent_browser" }));
-			const hooks = (globalThis as Record<symbol, unknown>)[CHILD_SESSION_HOOKS] as Set<ChildSessionHook> | undefined;
-			expect(hooks).toBeInstanceOf(Set);
-			expect([...(hooks ?? [])].some((item) => item.name === "agent-browser")).toBe(true);
+			expect(h.host.childSessionHooks.list().some((item) => item.name === "agent-browser")).toBe(true);
 
 			const expectedSession = deriveBrowserSessionId({ sessionManager: h.session.sessionManager });
 
@@ -614,8 +610,9 @@ describe("AC-2, AC-3, AC-4 — Real Pi session integration, UI status, daemon cl
 			registerTool: () => { toolCount++; },
 			registerCommand: () => { commandCount++; },
 		} as any;
-		agentBrowserExtension(fakePi);
-		agentBrowserExtension(fakePi);
+		const ext = createAgentBrowserModule(createAgentHostContext());
+		ext(fakePi);
+		ext(fakePi);
 		expect(toolCount).toBe(1);
 		expect(commandCount).toBe(1);
 	});

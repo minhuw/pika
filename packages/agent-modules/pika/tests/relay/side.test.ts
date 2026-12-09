@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
-import { type RuntimeHostConfig, setHostConfig } from "../../../runtime-registry.ts";
+import { type AgentHostConfig, createAgentHostContext } from "../../../host-context.ts";
 import { loadRelaySettings } from "../../config.ts";
 import type { RelayConnection } from "../../relay/connection.ts";
 import { createMessaging } from "../../relay/messaging.ts";
@@ -14,7 +14,7 @@ import { busyTurn, FOLLOW_UP, gate, PEER, relaySuite, sentOf, sleep, STEER, text
 
 let requests: { messages: Message[]; options: Record<string, unknown> | undefined }[];
 const s = relaySuite({ beforeEach: (e) => { requests = []; e.relay.recorded.add("sender-session"); e.relay.recorded.add("peer"); } });
-const settings = (relay: Record<string, unknown>) => s.workspace.configure({ relay });
+const settings = (relay: Record<string, unknown>) => s.workspace.enable({ serverUrl: s.relay.url, relay: s.relay.createBridge(), config: { relay } });
 const rec = (ctx: { messages: Message[] }, options?: Record<string, unknown>) => { requests.push({ messages: structuredClone(ctx.messages), options }); };
 const reply = (msg: AssistantMessage | string): FauxResponseFactory => (ctx, opts) => (rec(ctx, opts as Record<string, unknown> | undefined), typeof msg === "string" ? fauxAssistantMessage(msg) : msg);
 const held = (msg: AssistantMessage | string) => gate(msg, rec);
@@ -189,8 +189,8 @@ it("does not post a stale side note when the session switches while send() is in
 
 describe("answerSide post-send guards", () => {
 	async function startInFlight() {
-		await settings({ sideAnswerSeconds: 0.01 });
-		const state = createRelayState(); const sent: { customType: string }[] = [];
+		settings({ sideAnswerSeconds: 0.01 });
+		const state = createRelayState(s.host); const sent: { customType: string }[] = [];
 		const pi = { getThinkingLevel: () => "off", sendMessage: (m: { customType: string }) => sent.push(m), appendEntry: () => undefined } as unknown as ExtensionAPI;
 		const makeCtx = (id: string) => ({ mode: "tui", cwd: s.workspace.cwd, isIdle: () => false, model: { provider: "test", id: "model" }, sessionManager: { getSessionId: () => id, getCwd: () => s.workspace.cwd }, modelRegistry: { streamSimple: () => ({ result: async () => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Side answer text." }] }) }) } }) as unknown as ExtensionContext;
 		let resolveReq!: (f: SentFrame) => void; let started!: () => void;
@@ -225,17 +225,16 @@ describe("answerSide post-send guards", () => {
 
 it.each([["NO_REPLY", { kind: "none" }], ["  NO_REPLY\n", { kind: "none" }], ["DEFER: needs the user", { kind: "defer", reason: "needs the user" }], ["DEFER", { kind: "defer", reason: "" }], ["", { kind: "defer", reason: "" }], ["The build is green.", { kind: "answer", text: "The build is green." }]])("parseSide(%j)", (text, outcome) => { expect(parseSide(text)).toEqual(outcome); });
 
-it("loadRelaySettings defaults to side answers after 60 s, and reads valid values from host-config", () => {
-	setHostConfig(undefined);
-	expect(loadRelaySettings()).toEqual({ sideAnswers: true, sideAnswerSeconds: 60 });
+it("loadRelaySettings defaults to side answers after 60 s, and reads valid values from AgentHostContext", () => {
+	expect(loadRelaySettings(undefined)).toEqual({ sideAnswers: true, sideAnswerSeconds: 60 });
 	for (const [val, expected] of [
 		[{}, { sideAnswers: true, sideAnswerSeconds: 60 }],
 		[{ relay: { sideAnswers: false, sideAnswerSeconds: 0.5 } }, { sideAnswers: false, sideAnswerSeconds: 0.5 }],
 		[{ relay: { sideAnswers: "no", sideAnswerSeconds: 0 } }, { sideAnswers: true, sideAnswerSeconds: 60 }],
 	] as const) {
-		setHostConfig(val as unknown as RuntimeHostConfig);
-		expect(loadRelaySettings()).toEqual(expected);
+		const host = createAgentHostContext({ config: val as unknown as AgentHostConfig });
+		expect(loadRelaySettings(host)).toEqual(expected);
 	}
-	setHostConfig({ relay: { sideAnswerSeconds: 1e12 } });
-	expect(loadRelaySettings().sideAnswerSeconds * 1000).toBeLessThanOrEqual(2 ** 31 - 1);
+	const bigHost = createAgentHostContext({ config: { relay: { sideAnswerSeconds: 1e12 } } });
+	expect(loadRelaySettings(bigHost).sideAnswerSeconds * 1000).toBeLessThanOrEqual(2 ** 31 - 1);
 });

@@ -12,7 +12,6 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { isOrchestrationWorkerActive, type OrchestrationHerderStopScope } from "../../../orchestration-contract.ts";
-import { hasActiveProposeOnlyPolicies, setSessionMode } from "../../../runtime-registry.ts";
 import type { OrchestrationKernel } from "../kernel.ts";
 import { loadRoles } from "../roles.ts";
 import { HERDER_LAUNCH_MESSAGE_TYPE, HERDER_RUN_EVENT, type OrchestrationHerderRun, type OrchestrationHerderStep } from "../types.ts";
@@ -830,9 +829,9 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 	}
 
 	function proposeOnlyOf(s: HerderSession): ProposeOnlyPolicy | undefined {
-		if (!hasActiveProposeOnlyPolicies()) return undefined;
+		if (!kernel.host.proposeOnly.hasActive()) return undefined;
 		try {
-			return proposeOnlyPolicyFor(vcsOf(s).commonDir());
+			return proposeOnlyPolicyFor(vcsOf(s).commonDir(), kernel.host.proposeOnly);
 		} catch {
 			return undefined;
 		}
@@ -928,7 +927,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		const held = s.held;
 		clearTimer(s);
 		s.held = undefined;
-		setSessionMode(s.id, "herder", false);
+		kernel.host.sessionModes.set(s.id, "herder", false);
 		if (held) publishSnapshot(s, held);
 		refreshUi(s);
 		releaseHeldResources(held);
@@ -943,7 +942,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		stopWorkersForRun(s.id, held.runId, "run lock lost");
 		clearTimer(s);
 		s.held = undefined;
-		setSessionMode(s.id, "herder", false);
+		kernel.host.sessionModes.set(s.id, "herder", false);
 		publishSnapshot(s, held);
 		refreshUi(s);
 		if (s.closed) return;
@@ -1051,7 +1050,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		held.announceNow = announcer.emitNow;
 		s.held = held;
 		startHeartbeat(s);
-		setSessionMode(s.id, "herder", true);
+		kernel.host.sessionModes.set(s.id, "herder", true);
 		refreshUi(s);
 		return held;
 	}
@@ -1396,7 +1395,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 							confirm: async (summary) => {
 								setStage("awaiting delivery confirmation");
 								try {
-									return (await confirmDelivery(ctx, `Deliver Herder run ${held.runId}?`, summary, combined)) === true;
+									return (await confirmDelivery(ctx, `Deliver Herder run ${held.runId}?`, summary, combined, kernel.host.structuredUi)) === true;
 								} finally {
 									setStage("delivering");
 								}
@@ -1455,7 +1454,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 			if (s.held === held) releaseSessionHold(s);
 			else {
 				publishSnapshot(s, held);
-				setSessionMode(s.id, "herder", false);
+				kernel.host.sessionModes.set(s.id, "herder", false);
 			}
 		}
 	}
@@ -1518,7 +1517,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 	) {
 		const state = held.run.state();
 		if (isFinished(state)) throw new Error(`Herder run ${held.runId} is ${state.status}.`);
-		const policy = proposeOnlyPolicyFor(held.vcs.commonDir());
+		const policy = proposeOnlyPolicyFor(held.vcs.commonDir(), kernel.host.proposeOnly);
 		if (!policy && !ctx.hasUI) {
 			throw new Error("plan goal approval needs an interactive session (TUI or RPC) so the user can confirm the goal.");
 		}
@@ -1575,7 +1574,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		}
 
 		setStage("awaiting goal approval");
-		const review = await reviewGoal(ctx, `Approve Herder goal: ${goal.title}`, source, "The goal is frozen once approved.", signal);
+		const review = await reviewGoal(ctx, `Approve Herder goal: ${goal.title}`, source, "The goal is frozen once approved.", signal, kernel.host.structuredUi);
 		if (held.closing || isFinished(held.run.state())) throw new Error(`Herder run ${held.runId} is being stopped.`);
 		if (review === undefined) {
 			return reply(
@@ -1612,7 +1611,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 
 	const onSessionBind = (_event: unknown, ctx: ExtensionContext) => {
 		ensureSession(ctx);
-		if (hasActiveProposeOnlyPolicies() || hasHerderBranchState(ctx.sessionManager?.getBranch?.())) {
+		if (kernel.host.proposeOnly.hasActive() || hasHerderBranchState(ctx.sessionManager?.getBranch?.())) {
 			activateHerderTool();
 		}
 	};
@@ -1631,7 +1630,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 				activateHerderTool();
 				return undefined;
 			}
-			if (hasActiveProposeOnlyPolicies() || (typeof event.message.content === "string" && HERDER_MENTION_RE.test(event.message.content))) {
+			if (kernel.host.proposeOnly.hasActive() || (typeof event.message.content === "string" && HERDER_MENTION_RE.test(event.message.content))) {
 				activateHerderTool();
 				return maybeSkillLocations(ctx.sessionManager?.getBranch?.());
 			}
@@ -1665,7 +1664,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		}
 		const work = held ? Promise.allSettled([...held.ops, ...(held.launch ? [held.launch.settled] : [])]) : undefined;
 		const settled = !work || (await withinTimeout(work, DEFAULT_STOP_WAIT_MS));
-		setSessionMode(id, "herder", false);
+		kernel.host.sessionModes.set(id, "herder", false);
 		try {
 			ctx.ui.setStatus(STATUS_KEY, undefined);
 		} catch {}
@@ -1832,6 +1831,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 									activeSlots: activeCheckSlots,
 									onCheck: (id) => setStage(`checking ${id}`),
 									onProgress: makeProgressHandler(s, held),
+									proposeOnly: kernel.host.proposeOnly,
 								}),
 							false,
 							"checking",
@@ -1900,7 +1900,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 					const held = selectHeld(s, params.runId);
 					const state = held.run.state();
 					if (isFinished(state)) throw new Error(`Herder run ${held.runId} is ${state.status}.`);
-					const policy = proposeOnlyPolicyFor(held.vcs.commonDir());
+					const policy = proposeOnlyPolicyFor(held.vcs.commonDir(), kernel.host.proposeOnly);
 					if (policy) {
 						if (!proposeOnlyMayAbort(held, state, policy)) {
 							throw new Error(
@@ -1933,7 +1933,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 						held,
 						signal,
 						async (combined) => {
-							const confirmed = await confirmLong(ctx, title, body, combined);
+							const confirmed = await confirmLong(ctx, title, body, combined, kernel.host.structuredUi);
 							if (held.closing || isFinished(held.run.state())) throw new Error(`Herder run ${held.runId} is being stopped.`);
 							return confirmed;
 						},
@@ -1966,7 +1966,11 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 					const findings = params.findings as Finding[] | undefined;
 					if (!title) throw new Error("herder findings requires a non-empty title.");
 					if (!findings || findings.length === 0) throw new Error("herder findings requires at least one finding.");
-					const details = await pickFindings(ctx, title, findings, { signal, proposeOnly: proposeOnlyOf(s) });
+					const details = await pickFindings(ctx, title, findings, {
+						signal,
+						proposeOnly: proposeOnlyOf(s),
+						structuredUi: kernel.host.structuredUi,
+					});
 					return pickResult(findings.length, details);
 				}
 			}

@@ -1,14 +1,8 @@
 import { structuredPatch, type StructuredPatch, type StructuredPatchHunk } from "diff";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import {
-	getStructuredUiRequest,
-	RUNTIME_REGISTRY_KEYS,
-	type StructuredUiBridge,
-	type StructuredUiRequestFn,
-} from "../runtime-registry.ts";
+import type { AgentHostContext, StructuredUiBridge, StructuredUiRequestFn } from "../host-context.ts";
 import type { LintFinding } from "./lint.ts";
 
-export const STRUCTURED_UI_KEY = RUNTIME_REGISTRY_KEYS.structuredUi;
 export type { StructuredUiBridge, StructuredUiRequestFn };
 
 export const CHOICES = { apply: "Apply", reject: "Reject", note: "Reject with a note" } as const;
@@ -94,8 +88,8 @@ export function diffStats(before: string, after: string, context = DEFAULT_CONTE
 	return { added, removed, hunks: patch.hunks.length };
 }
 
-export function hasStructuredUiBridge(): boolean {
-	return getStructuredUiRequest() !== undefined;
+export function hasStructuredUiBridge(host?: AgentHostContext): boolean {
+	return typeof host?.structuredUi?.request === "function";
 }
 
 function normalizeReviewResponse(raw: unknown): ReviewDecision | undefined {
@@ -120,17 +114,18 @@ function normalizeReviewResponse(raw: unknown): ReviewDecision | undefined {
 }
 
 /**
- * Requests a native RFC-004 `diff_review` card over `Symbol.for("pi-pika.structured-ui")` when available.
+ * Requests a native RFC-004 `diff_review` card over `host.structuredUi` when available.
  * Returns `undefined` when aborted, dismissed, or when no structured UI bridge is installed.
  */
 export async function promptReviewDialog(
 	_ctx: Pick<ExtensionContext, "ui">,
 	input: ReviewInput,
 	signal?: AbortSignal,
+	host?: AgentHostContext,
 ): Promise<ReviewDecision | undefined> {
 	if (signal?.aborted) return undefined;
-	const request = getStructuredUiRequest();
-	if (!request) return undefined;
+	const bridge = host?.structuredUi;
+	if (!bridge || typeof bridge.request !== "function") return undefined;
 	const payload: DiffReviewPayload = {
 		path: input.path,
 		tool: input.tool,
@@ -143,7 +138,7 @@ export async function promptReviewDialog(
 		choices: [...REVIEW_CHOICES],
 	};
 	try {
-		const answer = await request("diff_review", payload, { signal });
+		const answer = await bridge.request("diff_review", payload, { signal });
 		if (signal?.aborted) return undefined;
 		return normalizeReviewResponse(answer);
 	} catch {

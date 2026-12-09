@@ -574,8 +574,8 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 		// Empty by default -> no chatrooms field.
 		expect(tracker.snapshot()).toBeUndefined();
 
-		// HTTP GET /api/relay/v1/rooms response
-		const changed1 = tracker.ingestRelayHttpReply("/api/relay/v1/rooms", {
+		// HTTP GET /api/node/relay/rooms response
+		const changed1 = tracker.ingestRelayHttpReply("/api/node/relay/rooms", {
 			items: [
 				{
 					name: "release-prep",
@@ -828,25 +828,26 @@ describe("Daemon & AgentManager integration (serviceTier RPC, persistence, real 
 			const env1 = createEnv({ home, workspace });
 			const c = env1.connect("admin");
 
-			// Welcome advertises additive telemetry & service_tier capabilities
+			// Welcome advertises slimmed Wave 2 capabilities
 			const welcome = await c.inbox.waitFor((m) => m.type === "welcome");
-			expect(welcome.capabilities).toContain("agent.telemetry");
-			expect(welcome.capabilities).toContain("agent.service_tier");
+			expect(welcome.capabilities).toContain("agent");
 
 			// Spawn with initial serviceTier: "fast"
 			const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
-				cwd: workspace.dir,
+				profile: { kind: "coding", cwd: workspace.dir },
 				name: "Tiered Agent",
 				serviceTier: "fast",
 			});
 			expect(agent.serviceTier).toBe("fast");
 
-			// Switch via dedicated agent.set_service_tier RPC -> "flex"
-			const { agent: updated } = await c.request<{ agent: AgentInfo }>("agent.set_service_tier", {
+			// Switch via agent.command set_service_tier -> "flex"
+			const flexReply = await c.request<{ response: { command: string; data?: { serviceTier?: string } } }>("agent.command", {
 				agentId: agent.agentId,
-				serviceTier: "flex",
+				command: { type: "set_service_tier", serviceTier: "flex" },
 			});
-			expect(updated.serviceTier).toBe("flex");
+			expect(flexReply.response.data?.serviceTier).toBe("flex");
+			const listAfterFlex = await c.request<{ agents: AgentInfo[] }>("agent.list", {});
+			expect(listAfterFlex.agents.find((a) => a.agentId === agent.agentId)?.serviceTier).toBe("flex");
 
 			// Switch via agent.command set_model with serviceTier -> "standard"
 			await c.request("agent.command", {
@@ -896,10 +897,13 @@ describe("Daemon & AgentManager integration (serviceTier RPC, persistence, real 
 			expect(restored.runState).toBe("hibernated");
 			expect(restored.serviceTier).toBe("fast");
 
-			const { agent: hibUpdated } = await c2.request<{ agent: AgentInfo }>("agent.set_service_tier", {
+			const hibFlexReply = await c2.request<{ response: { command: string; data?: { serviceTier?: string } } }>("agent.command", {
 				agentId: agent.agentId,
-				serviceTier: "flex",
+				command: { type: "set_service_tier", serviceTier: "flex" },
 			});
+			expect(hibFlexReply.response.data?.serviceTier).toBe("flex");
+			const listedAfterHibFlex = await c2.request<{ agents: AgentInfo[] }>("agent.list", {});
+			const hibUpdated = listedAfterHibFlex.agents.find((a) => a.agentId === agent.agentId)!;
 			expect(hibUpdated.serviceTier).toBe("flex");
 			expect(hibUpdated.runState).toBe("hibernated");
 		} finally {
@@ -923,7 +927,7 @@ describe("Daemon & AgentManager integration (serviceTier RPC, persistence, real 
 
 		const c = env.connect("admin");
 		const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
-			cwd: env.workspace.dir,
+			profile: { kind: "coding", cwd: env.workspace.dir },
 			name: "Real Telemetry Worker",
 			serviceTier: "fast",
 		});
@@ -973,10 +977,17 @@ describe("Daemon & AgentManager integration (serviceTier RPC, persistence, real 
 		expect((settledAgent.telemetry!.turns?.length ?? 0)).toBeGreaterThanOrEqual(1);
 
 		// Switch service tier live on the real worker -> persists and broadcasts cleanly without error
-		const { agent: flexAgent } = await c.request<{ agent: AgentInfo }>("agent.set_service_tier", {
+		const flexStatusWait = c.inbox.next(
+			(m) => m.type === "agent.status" && (m.agent as AgentInfo).agentId === agent.agentId && (m.agent as AgentInfo).serviceTier === "flex",
+			5_000,
+			"serviceTier flex status",
+		);
+		const flexLiveReply = await c.request<{ response: { command: string; data?: { serviceTier?: string } } }>("agent.command", {
 			agentId: agent.agentId,
-			serviceTier: "flex",
+			command: { type: "set_service_tier", serviceTier: "flex" },
 		});
+		expect(flexLiveReply.response.data?.serviceTier).toBe("flex");
+		const flexAgent = (await flexStatusWait).agent as AgentInfo;
 		expect(flexAgent.serviceTier).toBe("flex");
 	}, 25_000);
 

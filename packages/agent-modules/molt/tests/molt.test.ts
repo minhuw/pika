@@ -1,19 +1,18 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { expect, it, vi } from "vitest";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import {
-	createAgentSessionFromServices, createAgentSessionRuntime, createAgentSessionServices, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
+	createAgentSessionFromServices, createAgentSessionRuntime, createAgentSessionServices, ModelRuntime, SessionManager, SettingsManager,
 	type CreateAgentSessionRuntimeFactory, type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 
-// Load by path, as Pi does, so each replacement session re-imports the module.
-const extensionPath = fileURLToPath(new URL("../index.ts", import.meta.url));
+import { createAgentHostContext } from "../../host-context.ts";
+import { createModule as createMoltModule } from "../index.ts";
 
-async function fixture(register?: (pi: ExtensionAPI) => void) {
+async function fixture(register?: (pi: ExtensionAPI) => void, host = createAgentHostContext()) {
 	const directory = await mkdtemp(join(tmpdir(), "pi-molt-"));
 	const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false });
 	const faux = fauxProvider({ api: "molt-test-api", provider: "molt-test", models: [{ id: "startup", reasoning: true }, { id: "chosen", reasoning: true }] });
@@ -23,9 +22,8 @@ async function fixture(register?: (pi: ExtensionAPI) => void) {
 		const services = await createAgentSessionServices({
 			cwd, agentDir, settingsManager, modelRuntime,
 			resourceLoaderOptions: {
-				noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-				additionalExtensionPaths: [extensionPath],
-				extensionFactories: [(pi) => { pi.registerProvider(faux.provider); register?.(pi); }],
+				noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+				extensionFactories: [createMoltModule(host), (pi) => { pi.registerProvider(faux.provider); register?.(pi); }],
 			},
 		});
 		expect(services.resourceLoader.getExtensions().errors).toEqual([]);
@@ -76,24 +74,16 @@ it("starts an empty session with the current model and thinking level, once", as
 	} finally { await h.cleanup(); }
 }, 10_000);
 
-it("keeps them when the replacement session loads a fresh copy of the module", async () => {
-	const h = await fixture();
-	const elsewhere = await mkdtemp(join(tmpdir(), "pi-molt-elsewhere-"));
+it("keeps them when the replacement session binds a fresh factory on the same host", async () => {
+	const host = createAgentHostContext();
+	const h = await fixture(undefined, host);
 	try {
 		await h.runtime.session.setModel(h.faux.getModel("chosen")!);
 		h.runtime.session.setThinkingLevel("high");
-		// Pi caches extension modules for one cwd. A load elsewhere, such as a worktree
-		// subagent, makes the next replacement session re-import this module.
-		const other = new DefaultResourceLoader({
-			cwd: elsewhere, agentDir: elsewhere, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-			additionalExtensionPaths: [extensionPath],
-		});
-		await other.reload();
-
 		await h.runtime.session.prompt("/molt");
 		expect(h.state()).toMatchObject({ model: "chosen", thinking: "high" });
 		expect(h.errors).toEqual([]);
-	} finally { await h.cleanup(); await rm(elsewhere, { recursive: true, force: true }); }
+	} finally { await h.cleanup(); }
 }, 10_000);
 
 /** Answers with `reply` and records the conversation the model was sent. */

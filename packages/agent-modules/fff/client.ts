@@ -13,7 +13,7 @@ import type {
 	SearchOptions,
 	SearchResult,
 } from "@ff-labs/fff-node";
-import { getFffBackendSlot, RUNTIME_REGISTRY_KEYS, setFffBackendSlot } from "../runtime-registry.ts";
+import type { AgentHostContext } from "../host-context.ts";
 
 export const SCAN_TIMEOUT_MS = 15_000;
 
@@ -407,8 +407,6 @@ export function createIpcFffBackend(transport: FffIpcTransport): FffBackend {
 	};
 }
 
-export const SHARED_BACKEND_KEY = RUNTIME_REGISTRY_KEYS.fffBackend;
-
 const isFffBackend = (value: unknown): value is FffBackend =>
 	typeof value === "object" &&
 	value !== null &&
@@ -419,19 +417,31 @@ const isFffBackend = (value: unknown): value is FffBackend =>
 const isFffIpcTransport = (value: unknown): value is FffIpcTransport =>
 	typeof value === "object" && value !== null && typeof (value as FffIpcTransport).call === "function";
 
-export function setSharedFffBackend(backend: FffBackend | FffIpcTransport | undefined): void {
-	setFffBackendSlot(backend === undefined ? undefined : isFffBackend(backend) ? backend : createIpcFffBackend(backend));
+let defaultBackend: FffBackend | undefined;
+
+export function setSharedFffBackend(
+	backend: FffBackend | FffIpcTransport | undefined,
+	host?: AgentHostContext,
+): void {
+	const adapted = backend === undefined ? undefined : isFffBackend(backend) ? backend : createIpcFffBackend(backend);
+	if (host) {
+		host.fffBackend = adapted;
+	} else {
+		defaultBackend = adapted;
+	}
 }
 
-export function getSharedFffBackend(): FffBackend {
-	const existing = getFffBackendSlot();
+export function getSharedFffBackend(host?: AgentHostContext): FffBackend {
+	const existing = host ? host.fffBackend : defaultBackend;
 	if (isFffBackend(existing)) return existing;
 	if (isFffIpcTransport(existing)) {
 		const adapted = createIpcFffBackend(existing);
-		setFffBackendSlot(adapted);
+		if (host) host.fffBackend = adapted;
+		else defaultBackend = adapted;
 		return adapted;
 	}
 	const created = new SidecarFffBackend();
-	setFffBackendSlot(created);
+	if (host) host.fffBackend = created;
+	else defaultBackend = created;
 	return created;
 }

@@ -1,8 +1,9 @@
 /**
- * kernel.ts — Process-global OrchestrationKernel & unified OrchestrationHostBridge (`Symbol.for("pi-pika.orchestration")`).
+ * kernel.ts — Host-scoped OrchestrationKernel & unified OrchestrationHostBridge.
  *
  * Single source of truth connecting WorkerRuntime, Swarm, Herder, Council, and the Pika Host Bridge.
  */
+import { type AgentHostContext, createAgentHostContext } from "../../host-context.ts";
 import {
 	countActiveOrchestrationItems,
 	createEmptyOrchestrationSnapshot,
@@ -23,17 +24,11 @@ import {
 	type OrchestrationWorker,
 	type OrchestrationWorkerWorktree,
 	resolveOrchestrationStopTargetId,
-	setOrchestrationBridge,
 } from "../../orchestration-contract.ts";
-import {
-	getOrCreateProcessSingleton,
-	notifyActiveDescendantsChanged,
-	registerActiveDescendantsContributor,
-} from "../../runtime-registry.ts";
 import { WorkerRuntime } from "./runtime.ts";
 import { errorMessage } from "./types.ts";
 
-const KERNEL_SINGLETON_KEY = Symbol.for("pi-pika.orchestration.kernel");
+const KERNEL_STATE_KEY = "orchestration.kernel";
 
 // Wire-contract bounds mirroring `orchestrationStateSnapshotSchema` in `@pika/protocol`.
 const KiB = 1024;
@@ -468,6 +463,7 @@ function cloneCouncil(council: OrchestrationCouncil): OrchestrationCouncil {
 }
 
 export class OrchestrationKernel {
+	readonly host: AgentHostContext;
 	readonly runtime: WorkerRuntime;
 	readonly bridge: OrchestrationHostBridge;
 	private readonly sessions = new Map<string, SessionState>();
@@ -475,8 +471,9 @@ export class OrchestrationKernel {
 	private disposeActiveDescendants?: () => void;
 	private lastActiveTotal = 0;
 
-	constructor(runtime?: WorkerRuntime) {
-		this.runtime = runtime ?? new WorkerRuntime();
+	constructor(runtime?: WorkerRuntime, host?: AgentHostContext) {
+		this.host = host ?? runtime?.host ?? createAgentHostContext();
+		this.runtime = runtime ?? new WorkerRuntime({ host: this.host });
 		this.runtime.subscribe((event) => {
 			this.touch(event.ownerSessionId);
 		});
@@ -493,8 +490,8 @@ export class OrchestrationKernel {
 	}
 
 	registerHostIntegrations(): void {
-		setOrchestrationBridge(this.bridge);
-		this.disposeActiveDescendants ??= registerActiveDescendantsContributor("orchestration", () => this.countActive());
+		this.host.orchestrationBridge = this.bridge;
+		this.disposeActiveDescendants ??= this.host.activeDescendants.register("orchestration", () => this.countActive());
 	}
 
 	/** Resets state (intended for test isolation). */
@@ -503,7 +500,7 @@ export class OrchestrationKernel {
 		this.listeners.clear();
 		this.lastActiveTotal = 0;
 		this.registerHostIntegrations();
-		notifyActiveDescendantsChanged();
+		this.host.activeDescendants.notify();
 	}
 
 	ensureSession(sessionId: string): SessionState {
@@ -676,6 +673,17 @@ export class OrchestrationKernel {
 					}
 					return { ok: true, snapshot: this.getSnapshot(sessionId) };
 				}
+				case "stop": {
+					const res = await this.stopTarget(sessionId, command.target);
+					return {
+						ok: res.ok,
+						stopped: res.stopped,
+						scope: command.target.kind,
+						...(res.abortedIds ? { abortedIds: res.abortedIds } : {}),
+						...(res.error ? { error: res.error } : {}),
+						snapshot: this.getSnapshot(sessionId),
+					};
+				}
 			}
 		} catch (error) {
 			return { ok: false, error: errorMessage(error) };
@@ -758,13 +766,20 @@ export class OrchestrationKernel {
 		const next = this.countActive();
 		if (next !== this.lastActiveTotal) {
 			this.lastActiveTotal = next;
-			notifyActiveDescendantsChanged();
+			this.host.activeDescendants.notify();
 		}
 	}
 }
 
-export function getOrchestrationKernel(): OrchestrationKernel {
-	const kernel = getOrCreateProcessSingleton(KERNEL_SINGLETON_KEY, () => new OrchestrationKernel());
-	kernel.registerHostIntegrations();
-	return kernel;
+let defaultKernel: OrchestrationKernel | undefined;
+
+export function getOrchestrationKernel(host?: AgentHostContext): OrchestrationKernel {
+	if (host) {
+		const kernel = host.getOrCreateState(KERNEL_STATE_KEY, () => new OrchestrationKernel(undefined, host));
+		kernel.registerHostIntegrations();
+		return kernel;
+	}
+	defaultKernel ??= new OrchestrationKernel();
+	defaultKernel.registerHostIntegrations();
+	return defaultKernel;
 }

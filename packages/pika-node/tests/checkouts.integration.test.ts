@@ -40,7 +40,7 @@ const inRepo = (listed: { checkouts: Checkout[] }) => listed.checkouts.find(c =>
 describe("checkouts over the unix socket", () => {
     it("lists a discovered repository with its worktrees and repository URL", async () => {
         const a = await socketClient(home);
-        expect(a.inbox.messages.find(m => m.type === "welcome")!.capabilities).toContain("checkouts");
+        expect(a.inbox.messages.find(m => m.type === "welcome")!.capabilities).toContain("files");
         const listed = await a.request<Listed>("checkouts.list");
         expect(listed.truncated).toBe(false);
         expect(inRepo(listed)).toMatchObject({

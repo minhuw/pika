@@ -4,6 +4,15 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import {
+	type BotHostBridge,
+	type ChildSessionHook,
+	createAgentHostContext,
+	type OrchestrationHostBridge,
+	type OrchestrationStateSnapshot,
+	resolveHostAgentDir,
+	resolveHostNodeHome,
+} from "../packages/agent-modules/host-context.ts";
+import {
 	AGENT_BOT_MODULES,
 	AGENT_BOT_READ_ONLY_MODULES,
 	AGENT_CONVERSATION_MODULES,
@@ -11,47 +20,13 @@ import {
 	resolveBotManifest,
 	resolveConversationManifest,
 } from "../packages/agent-modules/manifest.ts";
-import {
-	type BotHostBridge,
-	type ChildSessionHook,
-	checkProposeOnlyCommands,
-	clearProposeOnlyPolicy,
-	type GlobalSlotStore,
-	getBotBridge,
-	getChildSessionHooks,
-	getHostConfig,
-	getOrchestrationBridge,
-	getOrCreateProcessSingleton,
-	getOrCreateProposeOnlyPolicyRegistry,
-	getOrCreateSessionModesRegistry,
-	getStructuredUiRequest,
-	hasActiveProposeOnlyPolicies,
-	hasAnySessionMode,
-	hasSessionMode,
-	notifyActiveDescendantsChanged,
-	type OrchestrationHostBridge,
-	type OrchestrationStateSnapshot,
-	RUNTIME_REGISTRY_KEYS,
-	readActiveDescendants,
-	readActiveDescendantsBySource,
-	readSessionModes,
-	registerActiveDescendantsContributor,
-	resolveHostAgentDir,
-	resolveHostNodeHome,
-	setBotBridge,
-	setHostConfig,
-	setOrchestrationBridge,
-	setProposeOnlyPolicy,
-	setSessionMode,
-	setStructuredUiBridge,
-	subscribeActiveDescendants,
-	syncNamedChildSessionHook,
-} from "../packages/agent-modules/runtime-registry.ts";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const modulesRoot = path.join(repoRoot, "packages", "agent-modules");
 const pikaNodeSrcRoot = path.join(repoRoot, "packages", "pika-node", "src");
-const runtimeRegistryFile = path.join(modulesRoot, "runtime-registry.ts");
+const hostContextFile = path.join(modulesRoot, "host-context.ts");
+const agentHostFile = path.join(pikaNodeSrcRoot, "agent-host.ts");
+const pikaModuleRoot = path.join(modulesRoot, "pika");
 
 const EXCLUDED_DIRS = new Set([
 	"tests",
@@ -217,7 +192,7 @@ function scanProductionSources() {
 	};
 }
 
-describe("agent-modules headless Stage-1 boundary & ratchet gates", () => {
+describe("agent-modules headless Stage-1 & Wave 2 direct-factory boundary gates", () => {
 	it("hard-fails if root or agent-modules package.json has a pi block or pi-package keywords", () => {
 		const rootPkg = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8")) as Record<string, unknown>;
 		expect(rootPkg.name).toBe("pika");
@@ -236,7 +211,7 @@ describe("agent-modules headless Stage-1 boundary & ratchet gates", () => {
 		}
 	});
 
-	it("hard-fails if cut legacy extensions or plugins/pika-relay reappear", () => {
+	it("hard-fails if cut legacy extensions, Symbol.for registry, or worker-side uploader/dream files reappear", () => {
 		for (const deleted of [
 			"packages/agent-modules/orca-bridge",
 			"packages/agent-modules/pika-node-bridge",
@@ -250,15 +225,23 @@ describe("agent-modules headless Stage-1 boundary & ratchet gates", () => {
 			"packages/agent-modules/herder",
 			"packages/agent-modules/council",
 			"packages/agent-modules/selfdrive",
+			"packages/agent-modules/runtime-registry.ts",
+			"packages/agent-modules/pika/uploader.ts",
+			"packages/agent-modules/pika/store.ts",
+			"packages/agent-modules/pika/board.ts",
+			"packages/agent-modules/pika/agent-client.ts",
+			"packages/agent-modules/pika/credentials.ts",
+			"packages/pika-node/src/dream.ts",
+			"e2e/host-config-preload.mjs",
 			"plugins/pika-relay",
 		]) {
 			expect(existsSync(path.join(repoRoot, deleted)), `Cut legacy path must not exist: ${deleted}`).toBe(false);
 		}
 	});
 
-	it("enforces isolation between top-level agent modules while allowing internal module imports", () => {
+	it("enforces isolation between top-level agent modules while allowing host-context.ts and shared/ helpers", () => {
 		const violations: string[] = [];
-		const allowedRootFiles = new Set(["manifest.ts", "runtime-registry.ts", "orchestration-contract.ts"]);
+		const allowedRootFiles = new Set(["manifest.ts", "host-context.ts", "orchestration-contract.ts"]);
 		for (const filePath of collectProductionFiles(modulesRoot)) {
 			const rel = path.relative(modulesRoot, filePath).replaceAll("\\", "/");
 			const segments = rel.split("/");
@@ -274,6 +257,7 @@ describe("agent-modules headless Stage-1 boundary & ratchet gates", () => {
 				const targetSegs = targetRel.split("/");
 				if (targetSegs.length === 1 && allowedRootFiles.has(targetSegs[0]!)) return;
 				const targetModule = targetSegs[0]!;
+				if (ownModule !== "shared" && targetModule === "shared") return;
 				if (targetModule !== ownModule) {
 					const line = sf.getLineAndCharacterOfPosition(pos).line + 1;
 					violations.push(`${rel}:${line} imports cross-module ${targetRel}`);
@@ -297,31 +281,27 @@ describe("agent-modules headless Stage-1 boundary & ratchet gates", () => {
 		).toEqual([]);
 	});
 
-	it("centralizes shared Symbol.for() registry keys in packages/agent-modules/runtime-registry.ts with zero runtime imports", () => {
-		const canonicalKeyStrings = new Set(
-			Object.values(RUNTIME_REGISTRY_KEYS)
-				.map((sym) => Symbol.keyFor(sym))
-				.filter((key): key is string => typeof key === "string"),
-		);
-		expect(canonicalKeyStrings.size).toBe(Object.keys(RUNTIME_REGISTRY_KEYS).length);
-
-		// 1. runtime-registry.ts must stay zero-dependency (only type-only imports allowed)
-		const regText = readFileSync(runtimeRegistryFile, "utf8");
-		const regSf = ts.createSourceFile(runtimeRegistryFile, regText, ts.ScriptTarget.Latest, true);
-		const runtimeImports: string[] = [];
-		for (const stmt of regSf.statements) {
+	it("enforces zero Symbol.for('pi-extensions.*'|'pi-pika.*') global registries and pure @pika/protocol-only imports in host-context.ts", () => {
+		// 1. host-context.ts must only import types or pure zero-dep constants from @pika/protocol
+		const ctxText = readFileSync(hostContextFile, "utf8");
+		const ctxSf = ts.createSourceFile(hostContextFile, ctxText, ts.ScriptTarget.Latest, true);
+		const forbiddenRuntimeImports: string[] = [];
+		for (const stmt of ctxSf.statements) {
 			if (ts.isImportDeclaration(stmt) && !stmt.importClause?.isTypeOnly) {
-				runtimeImports.push(stmt.getText(regSf));
+				const spec = ts.isStringLiteral(stmt.moduleSpecifier) ? stmt.moduleSpecifier.text : "";
+				if (spec !== "@pika/protocol" && spec !== "@pika/protocol/protocol") {
+					forbiddenRuntimeImports.push(stmt.getText(ctxSf));
+				}
 			}
 		}
-		expect(runtimeImports, `runtime-registry.ts must not have runtime imports:\n${runtimeImports.join("\n")}`).toEqual([]);
+		expect(
+			forbiddenRuntimeImports,
+			`host-context.ts must not have external runtime imports:\n${forbiddenRuntimeImports.join("\n")}`,
+		).toEqual([]);
 
-		// 2. No other production file in agent-modules or pika-node/src may pass a shared key string to Symbol.for(...)
+		// 2. Zero Symbol.for("pi-extensions.*" | "pi-pika.*") calls in production agent-modules or pika-node/src
 		const violations: string[] = [];
-		const candidateFiles = [
-			...collectProductionFiles(modulesRoot).filter((f) => path.resolve(f) !== path.resolve(runtimeRegistryFile)),
-			...collectProductionFiles(pikaNodeSrcRoot),
-		];
+		const candidateFiles = [...collectProductionFiles(modulesRoot), ...collectProductionFiles(pikaNodeSrcRoot)];
 		for (const filePath of candidateFiles) {
 			const rel = path.relative(repoRoot, filePath).replaceAll("\\", "/");
 			const text = readFileSync(filePath, "utf8");
@@ -336,7 +316,7 @@ describe("agent-modules headless Stage-1 boundary & ratchet gates", () => {
 						expr.name.text === "for" &&
 						node.arguments.length >= 1 &&
 						ts.isStringLiteral(node.arguments[0]!) &&
-						canonicalKeyStrings.has(node.arguments[0]!.text)
+						/^(?:pi-extensions\.|pi-pika\.)/.test(node.arguments[0]!.text)
 					) {
 						const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 						violations.push(`${rel}:${line} -> Symbol.for(${JSON.stringify(node.arguments[0]!.text)})`);
@@ -348,7 +328,51 @@ describe("agent-modules headless Stage-1 boundary & ratchet gates", () => {
 		}
 		expect(
 			violations,
-			`Shared runtime registry keys must be accessed via packages/agent-modules/runtime-registry.ts:\n${violations.join("\n")}`,
+			`Production code must use direct AgentHostContext instead of Symbol.for global slots:\n${violations.join("\n")}`,
+		).toEqual([]);
+	});
+
+	it("enforces zero direct server HTTP/WS or pkn_ credentials in agent-host.ts and packages/agent-modules/pika/", () => {
+		const violations: string[] = [];
+		const forbiddenModules = new Set(["node:http", "node:https", "http", "https", "ws"]);
+		const workerFiles = [agentHostFile, ...collectProductionFiles(pikaModuleRoot)];
+
+		for (const filePath of workerFiles) {
+			const rel = path.relative(repoRoot, filePath).replaceAll("\\", "/");
+			const text = readFileSync(filePath, "utf8");
+			const sf = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true);
+			const visit = (node: ts.Node): void => {
+				if (
+					(ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+					node.moduleSpecifier &&
+					ts.isStringLiteral(node.moduleSpecifier) &&
+					forbiddenModules.has(node.moduleSpecifier.text)
+				) {
+					const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+					violations.push(`${rel}:${line} imports ${node.moduleSpecifier.text}`);
+				}
+				if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "fetch") {
+					const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+					violations.push(`${rel}:${line} calls fetch() directly inside worker`);
+				}
+				if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "WebSocket") {
+					const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+					violations.push(`${rel}:${line} opens WebSocket directly inside worker`);
+				}
+				if (
+					ts.isStringLiteral(node) &&
+					(node.text.startsWith("pkn_") || node.text === "PIKA_TOKEN" || node.text.startsWith("Bearer pkn_"))
+				) {
+					const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+					violations.push(`${rel}:${line} references credential token literal ${JSON.stringify(node.text)}`);
+				}
+				ts.forEachChild(node, visit);
+			};
+			visit(sf);
+		}
+		expect(
+			violations,
+			`Workers and packages/agent-modules/pika/ must communicate strictly via daemon IPC (zero direct server HTTP/WS or pkn_ tokens):\n${violations.join("\n")}`,
 		).toEqual([]);
 	});
 
@@ -364,7 +388,9 @@ describe("agent-modules headless Stage-1 boundary & ratchet gates", () => {
 		expect(AGENT_BOT_READ_ONLY_MODULES.filter((entry) => entry === "./pika/index.ts")).toHaveLength(1);
 		expect(AGENT_BOT_READ_ONLY_MODULES.at(-1)).toBe("./pika/index.ts");
 		expect(resolveBotManifest({ permissionMode: "read-only" }).runtimeModules.at(-1)).toBe("./pika/index.ts");
-		expect(resolveBotManifest({ permissionMode: "propose-only", tools: { browser: true, desktop: true } }).runtimeModules.at(-1)).toBe("./pika/index.ts");
+		expect(
+			resolveBotManifest({ permissionMode: "propose-only", tools: { browser: true, desktop: true } }).runtimeModules.at(-1),
+		).toBe("./pika/index.ts");
 		expect(resolveBotManifest({ permissionMode: "full-access" }).runtimeModules.at(-1)).toBe("./pika/index.ts");
 	});
 
@@ -399,52 +425,56 @@ describe("agent-modules headless Stage-1 boundary & ratchet gates", () => {
 	});
 });
 
-describe("runtime-registry contract", () => {
-	it("reads and resolves hostConfig, nodeHome, and agentDir cleanly", () => {
-		const store: GlobalSlotStore = {};
-		expect(getHostConfig(store)).toBeUndefined();
-		expect(resolveHostNodeHome(store)).toBeUndefined();
-		expect(resolveHostAgentDir(store)).toBeUndefined();
+describe("AgentHostContext direct-factory contract", () => {
+	it("isolates distinct AgentHostContext instances with zero process-global leakage", () => {
+		const hostA = createAgentHostContext({ config: { nodeHome: "/tmp/node-a", agentDir: "/tmp/node-a/agent" } });
+		const hostB = createAgentHostContext({ config: { nodeHome: "/tmp/node-b", agentDir: "/tmp/node-b/agent" } });
 
-		setHostConfig(
-			{
+		hostA.sessionModes.set("s1", "swarm", true);
+		expect(hostA.sessionModes.read("s1")).toEqual(["swarm"]);
+		expect(hostB.sessionModes.read("s1")).toEqual([]);
+		expect(resolveHostNodeHome(hostA)).toBe("/tmp/node-a");
+		expect(resolveHostNodeHome(hostB)).toBe("/tmp/node-b");
+	});
+
+	it("reads and resolves host config, nodeHome, and agentDir cleanly (never carrying credentials)", () => {
+		const host = createAgentHostContext({
+			config: {
 				nodeHome: "  /tmp/pika-node  ",
 				agentDir: "/tmp/pika-node/agent",
+				serverUrl: "https://pika.example",
 				optionalModules: ["council"],
 				sessionKind: "conversation",
 				conversationTools: { browser: true, mcp: false, memory: true, web: false },
 				memory: { autoDream: false, dreamIdleMinutes: 10, dreamModel: "anthropic/claude-haiku-4-5" },
 				relay: { sideAnswers: false, sideAnswerSeconds: 45 },
 			},
-			store,
-		);
-		expect(getHostConfig(store)?.optionalModules).toEqual(["council"]);
-		expect(getHostConfig(store)?.sessionKind).toBe("conversation");
-		expect(getHostConfig(store)?.conversationTools).toEqual({
+		});
+		expect(host.config.optionalModules).toEqual(["council"]);
+		expect(host.config.sessionKind).toBe("conversation");
+		expect(host.config.serverUrl).toBe("https://pika.example");
+		expect(host.config.conversationTools).toEqual({
 			browser: true,
 			mcp: false,
 			memory: true,
 			web: false,
 		});
-		expect(getHostConfig(store)?.memory).toEqual({
+		expect(host.config.memory).toEqual({
 			autoDream: false,
 			dreamIdleMinutes: 10,
 			dreamModel: "anthropic/claude-haiku-4-5",
 		});
-		expect(getHostConfig(store)?.relay).toEqual({
+		expect(host.config.relay).toEqual({
 			sideAnswers: false,
 			sideAnswerSeconds: 45,
 		});
-		expect(resolveHostNodeHome(store)).toBe("/tmp/pika-node");
-		expect(resolveHostAgentDir(store)).toBe("/tmp/pika-node/agent");
-
-		setHostConfig(undefined, store);
-		expect(getHostConfig(store)).toBeUndefined();
+		expect(resolveHostNodeHome(host)).toBe("/tmp/pika-node");
+		expect(resolveHostAgentDir(host)).toBe("/tmp/pika-node/agent");
 	});
 
-	it("supports object structured UI bridges", async () => {
-		const store: GlobalSlotStore = {};
-		expect(getStructuredUiRequest(store)).toBeUndefined();
+	it("supports structured UI bridges cleanly", async () => {
+		const host = createAgentHostContext();
+		expect(host.structuredUi).toBeUndefined();
 
 		const objBridge = {
 			prefix: "obj",
@@ -452,90 +482,81 @@ describe("runtime-registry contract", () => {
 				return { prefix: this.prefix, kind, payload };
 			},
 		};
-		setStructuredUiBridge(objBridge, store);
-		expect(await getStructuredUiRequest(store)?.("diff_review", { file: "a.ts" })).toEqual({
+		host.structuredUi = objBridge;
+		expect(await host.structuredUi.request("diff_review", { file: "a.ts" })).toEqual({
 			prefix: "obj",
 			kind: "diff_review",
 			payload: { file: "a.ts" },
 		});
 
-		setStructuredUiBridge(undefined, store);
-		expect(getStructuredUiRequest(store)).toBeUndefined();
+		host.structuredUi = undefined;
+		expect(host.structuredUi).toBeUndefined();
 	});
 
 	it("manages session modes, sanitizes reads, notifies listeners on changes, and swallows listener errors", () => {
-		const store: GlobalSlotStore = {};
+		const host = createAgentHostContext();
 		const notified: string[] = [];
-		const reg = getOrCreateSessionModesRegistry(store);
-		reg.listeners.add((sid) => {
+		const unsub1 = host.sessionModes.subscribe((sid) => {
 			notified.push(sid);
 		});
-		reg.listeners.add(() => {
+		const unsub2 = host.sessionModes.subscribe(() => {
 			throw new Error("boom");
 		});
-		reg.listeners.add(() => Promise.reject(new Error("async boom")));
+		const unsub3 = host.sessionModes.subscribe(() => Promise.reject(new Error("async boom")));
 
-		expect(setSessionMode("s1", "swarm", true, store)).toBe(true);
-		expect(setSessionMode("s1", "swarm", true, store)).toBe(false);
-		expect(setSessionMode("s1", "propose-only", true, store)).toBe(true);
+		expect(host.sessionModes.set("s1", "swarm", true)).toBe(true);
+		expect(host.sessionModes.set("s1", "swarm", true)).toBe(false);
+		expect(host.sessionModes.set("s1", "propose-only", true)).toBe(true);
 		expect(notified).toEqual(["s1", "s1"]);
-		expect(readSessionModes("s1", store)).toEqual(["propose-only", "swarm"]);
-		expect(hasSessionMode("s1", "swarm", store)).toBe(true);
-		expect(hasAnySessionMode("propose-only", store)).toBe(true);
+		expect(host.sessionModes.read("s1")).toEqual(["propose-only", "swarm"]);
+		expect(host.sessionModes.has("s1", "swarm")).toBe(true);
+		expect(host.sessionModes.hasAny("propose-only")).toBe(true);
 
-		expect(setSessionMode("s1", "swarm", false, store)).toBe(true);
-		expect(readSessionModes("s1", store)).toEqual(["propose-only"]);
-		expect(setSessionMode("s1", "propose-only", false, store)).toBe(true);
-		expect(readSessionModes("s1", store)).toEqual([]);
-		expect(hasAnySessionMode("propose-only", store)).toBe(false);
-		expect(reg.modes.has("s1")).toBe(false);
+		expect(host.sessionModes.set("s1", "swarm", false)).toBe(true);
+		expect(host.sessionModes.read("s1")).toEqual(["propose-only"]);
+		expect(host.sessionModes.set("s1", "propose-only", false)).toBe(true);
+		expect(host.sessionModes.read("s1")).toEqual([]);
+		expect(host.sessionModes.hasAny("propose-only")).toBe(false);
+		unsub1();
+		unsub2();
+		unsub3();
 	});
 
-	it("replaces stale named child-session hooks and filters malformed entries", () => {
-		const store: GlobalSlotStore = {};
+	it("replaces stale named child-session hooks cleanly", () => {
+		const host = createAgentHostContext();
 		const hookA: ChildSessionHook = { name: "fff", extensionFactory: () => {} };
 		const hookB: ChildSessionHook = { name: "fff", extensionFactory: () => {} };
 		const hookC: ChildSessionHook = { name: "scratch", extensionFactory: () => {} };
 
-		syncNamedChildSessionHook("fff", hookA, true, store);
-		syncNamedChildSessionHook("scratch", hookC, true, store);
-		expect(getChildSessionHooks(store)).toEqual([hookA, hookC]);
+		host.childSessionHooks.sync("fff", hookA, true);
+		host.childSessionHooks.sync("scratch", hookC, true);
+		expect(host.childSessionHooks.list()).toEqual([hookA, hookC]);
 
-		// Replacing stale hook with same name leaves unrelated hooks intact
-		syncNamedChildSessionHook("fff", hookB, true, store);
-		expect(getChildSessionHooks(store)).toEqual([hookC, hookB]);
+		host.childSessionHooks.sync("fff", hookB, true);
+		expect(host.childSessionHooks.list()).toEqual([hookC, hookB]);
 
-		// Malformed members inserted directly into the Set are skipped cleanly
-		(store[RUNTIME_REGISTRY_KEYS.childSessionHooks] as Set<unknown>).add({ name: "broken" });
-		expect(getChildSessionHooks(store)).toEqual([hookC, hookB]);
-
-		syncNamedChildSessionHook("fff", hookB, false, store);
-		expect(getChildSessionHooks(store)).toEqual([hookC]);
+		host.childSessionHooks.sync("fff", hookB, false);
+		expect(host.childSessionHooks.list()).toEqual([hookC]);
 	});
 
 	it("evaluates propose-only policy command guards and fails closed on throws", () => {
-		const store: GlobalSlotStore = {};
-		expect(Symbol.keyFor(RUNTIME_REGISTRY_KEYS.proposeOnly)).toBe("pi-extensions.propose-only");
-		expect(hasActiveProposeOnlyPolicies(store)).toBe(false);
-		expect(checkProposeOnlyCommands("git status", "/repo", store)).toBeUndefined();
+		const host = createAgentHostContext();
+		expect(host.proposeOnly.hasActive()).toBe(false);
+		expect(host.proposeOnly.checkCommand("git status", "/repo")).toBeUndefined();
 
-		setProposeOnlyPolicy(
-			{
-				id: "s1",
-				commonDir: "/repo/.git",
-				toplevel: "/repo",
-				text: "propose-only",
-				since: "2026-01-01T00:00:00Z",
-				checkCommand: (cmd) => (cmd.includes("git push") ? "No pushing in propose-only" : undefined),
-			},
-			store,
-		);
-		expect(hasActiveProposeOnlyPolicies(store)).toBe(true);
-		expect(checkProposeOnlyCommands("git status", "/repo", store)).toBeUndefined();
-		expect(checkProposeOnlyCommands("git push origin main", "/repo", store)).toBe("No pushing in propose-only");
+		host.proposeOnly.set({
+			id: "s1",
+			commonDir: "/repo/.git",
+			toplevel: "/repo",
+			text: "propose-only",
+			since: "2026-01-01T00:00:00Z",
+			checkCommand: (cmd) => (cmd.includes("git push") ? "No pushing in propose-only" : undefined),
+		});
+		expect(host.proposeOnly.hasActive()).toBe(true);
+		expect(host.proposeOnly.checkCommand("git status", "/repo")).toBeUndefined();
+		expect(host.proposeOnly.checkCommand("git push origin main", "/repo")).toBe("No pushing in propose-only");
 
-		const reg = getOrCreateProposeOnlyPolicyRegistry(store);
-		reg.policies.set("s2", {
+		host.proposeOnly.set({
 			id: "s2",
 			commonDir: "/repo/.git",
 			toplevel: "/repo",
@@ -545,24 +566,20 @@ describe("runtime-registry contract", () => {
 				throw new Error("guard exploded");
 			},
 		});
-		expect(checkProposeOnlyCommands("git status", "/repo", store)).toContain("guard exploded");
+		expect(host.proposeOnly.checkCommand("git status", "/repo")).toContain("guard exploded");
 
-		expect(clearProposeOnlyPolicy("s1", store)).toBe(true);
-		expect(clearProposeOnlyPolicy("s2", store)).toBe(true);
-		expect(clearProposeOnlyPolicy("missing", store)).toBe(false);
-		expect(hasActiveProposeOnlyPolicies(store)).toBe(false);
+		expect(host.proposeOnly.clear("s1")).toBe(true);
+		expect(host.proposeOnly.clear("s2")).toBe(true);
+		expect(host.proposeOnly.clear("missing")).toBe(false);
+		expect(host.proposeOnly.hasActive()).toBe(false);
 	});
 
-	it("installs, validates, and clears BotHostBridge on the canonical bot-bridge slot", async () => {
-		const store: GlobalSlotStore = {};
-		expect(Symbol.keyFor(RUNTIME_REGISTRY_KEYS.botBridge)).toBe("pi-extensions.bot-bridge");
-		expect(getBotBridge(store)).toBeUndefined();
+	it("binds BotHostBridge and OrchestrationHostBridge directly on AgentHostContext", async () => {
+		const host = createAgentHostContext();
+		expect(host.botBridge).toBeUndefined();
+		expect(host.orchestrationBridge).toBeUndefined();
 
-		// Malformed objects missing required metadata or methods are ignored cleanly.
-		store[RUNTIME_REGISTRY_KEYS.botBridge] = { metadata: { botId: "" } };
-		expect(getBotBridge(store)).toBeUndefined();
-
-		const bridge: BotHostBridge = {
+		const botBridge: BotHostBridge = {
 			metadata: {
 				botId: "bot-1",
 				name: "Release Watcher",
@@ -577,46 +594,15 @@ describe("runtime-registry contract", () => {
 			reportNeed: async () => ({ ok: true, needId: "need-1" }),
 			updateMemory: async () => ({ ok: true, hasUndo: true }),
 		};
-
-		setBotBridge(bridge, store);
-		const resolved = getBotBridge(store);
-		expect(resolved).toBe(bridge);
-		expect(await resolved?.reportNeed({ kind: "proposal", title: "Fix CI", body: "Ready" })).toEqual({
+		host.botBridge = botBridge;
+		expect(await host.botBridge.reportNeed({ kind: "proposal", title: "Fix CI", body: "Ready" })).toEqual({
 			ok: true,
 			needId: "need-1",
 		});
-		expect(await resolved?.updateMemory({ memoryMd: "# Notes" })).toEqual({
+		expect(await host.botBridge.updateMemory({ memoryMd: "# Notes" })).toEqual({
 			ok: true,
 			hasUndo: true,
 		});
-
-		setBotBridge(undefined, store);
-		expect(getBotBridge(store)).toBeUndefined();
-	});
-
-	it("creates and reuses generic process singletons", () => {
-		const store: GlobalSlotStore = {};
-		const key = Symbol("test-singleton");
-		let calls = 0;
-		const a = getOrCreateProcessSingleton(key, () => ({ id: ++calls }), store);
-		const b = getOrCreateProcessSingleton(key, () => ({ id: ++calls }), store);
-		expect(a).toBe(b);
-		expect(calls).toBe(1);
-	});
-
-	it("installs, validates, and clears OrchestrationHostBridge on the canonical orchestration slot", async () => {
-		const store: GlobalSlotStore = {};
-		expect(getOrchestrationBridge(store)).toBeUndefined();
-		expect(Symbol.keyFor(RUNTIME_REGISTRY_KEYS.orchestration)).toBe("pi-pika.orchestration");
-		expect("externalAgents" in RUNTIME_REGISTRY_KEYS).toBe(false);
-		expect("subagentsHostStop" in RUNTIME_REGISTRY_KEYS).toBe(false);
-		expect("herderHostStop" in RUNTIME_REGISTRY_KEYS).toBe(false);
-		expect("councilHostStop" in RUNTIME_REGISTRY_KEYS).toBe(false);
-		expect("swarmBoards" in RUNTIME_REGISTRY_KEYS).toBe(false);
-
-		// Malformed objects missing required bridge methods are ignored cleanly.
-		store[RUNTIME_REGISTRY_KEYS.orchestration] = { getSnapshot: () => undefined };
-		expect(getOrchestrationBridge(store)).toBeUndefined();
 
 		const listeners = new Set<(snapshot: OrchestrationStateSnapshot) => void>();
 		const snapshot: OrchestrationStateSnapshot = {
@@ -629,7 +615,7 @@ describe("runtime-registry contract", () => {
 			herderRuns: [],
 			councils: [],
 		};
-		const bridge: OrchestrationHostBridge = {
+		const orchBridge: OrchestrationHostBridge = {
 			getSnapshot: (sid) => (sid === "sess-1" ? snapshot : undefined),
 			subscribe: (listener) => {
 				listeners.add(listener);
@@ -637,7 +623,7 @@ describe("runtime-registry contract", () => {
 					listeners.delete(listener);
 				};
 			},
-			dispatchCommand: async (_sid, _cmd) => ({ ok: true, snapshot }),
+			dispatchCommand: async () => ({ ok: true, snapshot }),
 			stopTarget: async (_sid, target) => ({
 				ok: true,
 				stopped: true,
@@ -645,77 +631,61 @@ describe("runtime-registry contract", () => {
 			}),
 			countActive: () => 2,
 		};
-
-		setOrchestrationBridge(bridge, store);
-		const resolved = getOrchestrationBridge(store);
-		expect(resolved).toBe(bridge);
-		expect(resolved?.getSnapshot("sess-1")).toEqual(snapshot);
-		expect(resolved?.countActive()).toBe(2);
-
+		host.orchestrationBridge = orchBridge;
+		expect(host.orchestrationBridge.getSnapshot("sess-1")).toEqual(snapshot);
+		expect(host.orchestrationBridge.countActive()).toBe(2);
 		const seen: OrchestrationStateSnapshot[] = [];
-		const unsub = resolved!.subscribe((s) => seen.push(s));
+		const unsub = host.orchestrationBridge.subscribe((s) => seen.push(s));
 		for (const fn of listeners) fn(snapshot);
 		expect(seen).toEqual([snapshot]);
 		unsub();
 		expect(listeners.size).toBe(0);
-
-		expect(await resolved?.dispatchCommand("sess-1", { action: "set_swarm", enabled: true })).toEqual({
-			ok: true,
-			snapshot,
-		});
-		expect(await resolved?.stopTarget("sess-1", { kind: "worker", workerId: "w-1" })).toEqual({
-			ok: true,
-			stopped: true,
-			abortedIds: ["w-1"],
-		});
-
-		setOrchestrationBridge(undefined, store);
-		expect(getOrchestrationBridge(store)).toBeUndefined();
 	});
 
-	it("aggregates activeDescendants across sources and concurrent activations, clamping invalid/throwing contributors", () => {
-		const store: GlobalSlotStore = {};
-		expect(readActiveDescendants(store)).toBe(0);
-		expect(readActiveDescendantsBySource(store)).toEqual({});
+	it("aggregates activeDescendants across sources and reuses per-host state", () => {
+		const host = createAgentHostContext();
+		let calls = 0;
+		const a = host.getOrCreateState("test.state", () => ({ id: ++calls }));
+		const b = host.getOrCreateState("test.state", () => ({ id: ++calls }));
+		expect(a).toBe(b);
+		expect(calls).toBe(1);
+
+		expect(host.activeDescendants.readTotal()).toBe(0);
+		expect(host.activeDescendants.readBySource()).toEqual({});
 
 		const totals: number[] = [];
-		const unsub = subscribeActiveDescendants((total) => {
+		const unsub = host.activeDescendants.subscribe((total) => {
 			totals.push(total);
-		}, store);
-		subscribeActiveDescendants(() => {
+		});
+		host.activeDescendants.subscribe(() => {
 			throw new Error("sync boom");
-		}, store);
-		subscribeActiveDescendants(() => Promise.reject(new Error("async boom")), store);
+		});
+		host.activeDescendants.subscribe(() => Promise.reject(new Error("async boom")));
 
 		let subCount = 2;
-		const disposeSub = registerActiveDescendantsContributor("subagents", () => subCount, store);
-		const disposeHerderRoot = registerActiveDescendantsContributor("herder", () => 1.9, store);
-		const disposeHerderChild = registerActiveDescendantsContributor("herder", () => 0, store);
-		const disposeBad = registerActiveDescendantsContributor(
-			"broken",
-			() => {
-				throw new Error("broken contributor");
-			},
-			store,
-		);
-		const disposeNeg = registerActiveDescendantsContributor("negative", () => -5, store);
+		const disposeSub = host.activeDescendants.register("subagents", () => subCount);
+		const disposeHerderRoot = host.activeDescendants.register("herder", () => 1.9);
+		const disposeHerderChild = host.activeDescendants.register("herder", () => 0);
+		const disposeBad = host.activeDescendants.register("broken", () => {
+			throw new Error("broken contributor");
+		});
+		const disposeNeg = host.activeDescendants.register("negative", () => -5);
 
-		expect(readActiveDescendantsBySource(store)).toEqual({
+		expect(host.activeDescendants.readBySource()).toEqual({
 			subagents: 2,
 			herder: 1,
 			broken: 0,
 			negative: 0,
 		});
-		expect(readActiveDescendants(store)).toBe(3);
+		expect(host.activeDescendants.readTotal()).toBe(3);
 
-		// Child activation disposing its empty contributor must not drop or remove root's "herder" count.
 		disposeHerderChild();
-		disposeHerderChild(); // idempotent
-		expect(readActiveDescendantsBySource(store).herder).toBe(1);
-		expect(readActiveDescendants(store)).toBe(3);
+		disposeHerderChild();
+		expect(host.activeDescendants.readBySource().herder).toBe(1);
+		expect(host.activeDescendants.readTotal()).toBe(3);
 
 		subCount = 0;
-		expect(notifyActiveDescendantsChanged(store)).toBe(1);
+		expect(host.activeDescendants.notify()).toBe(1);
 		expect(totals).toEqual([2, 3, 3, 3, 3, 3, 1]);
 
 		disposeSub();
@@ -723,7 +693,7 @@ describe("runtime-registry contract", () => {
 		disposeBad();
 		disposeNeg();
 		unsub();
-		expect(readActiveDescendants(store)).toBe(0);
-		expect(readActiveDescendantsBySource(store)).toEqual({});
+		expect(host.activeDescendants.readTotal()).toBe(0);
+		expect(host.activeDescendants.readBySource()).toEqual({});
 	});
 });

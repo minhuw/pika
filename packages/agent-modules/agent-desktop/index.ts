@@ -5,21 +5,15 @@ import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Type, type Static } from "typebox";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import {
-	getDesktopHumanLeaseSlot,
-	getOrCreateProcessSingleton,
+	createAgentHostContext,
 	resolveHostNodeHome,
-	RUNTIME_REGISTRY_KEYS,
-	syncNamedChildSessionHook,
+	type AgentHostContext,
 	type ChildSessionHook,
-} from "../runtime-registry.ts";
+} from "../host-context.ts";
 
 export const AGENT_DESKTOP_STATUS_KEY = "agent-desktop";
-export const AGENT_DESKTOP_SHARED_KEY = Symbol.for("pi-extensions.agent-desktop");
-export const CHILD_SESSION_HOOKS = RUNTIME_REGISTRY_KEYS.childSessionHooks;
-export const DESKTOP_HUMAN_LEASE_KEY = RUNTIME_REGISTRY_KEYS.desktopHumanLease;
-export const HOST_CONFIG_KEY = RUNTIME_REGISTRY_KEYS.hostConfig;
 export const HUMAN_TAKEOVER_PAUSED_MESSAGE =
 	"Paused: owner holds live takeover in Workspace; ask them to click Hand Back to Agent when finished";
 
@@ -45,11 +39,6 @@ export const META_SUBCOMMANDS: ReadonlySet<string> = new Set([
 ]);
 
 export type { ChildSessionHook };
-
-interface AgentDesktopSharedState {
-	openInstances: Set<object>;
-	hook?: ChildSessionHook;
-}
 
 export type AgentDesktopRunStatus =
 	| "success"
@@ -143,8 +132,6 @@ const IMAGE_MIME_TYPES: Record<string, string> = {
 };
 const USAGE_MESSAGE = "Usage: /agent-desktop [status | close | permissions [--guide|--request] | doctor]";
 
-const boundApis = new WeakSet<ExtensionAPI>();
-
 function normalizeOptionalString(value: string | undefined): string | undefined {
 	if (typeof value !== "string") return undefined;
 	const trimmed = value.trim();
@@ -169,17 +156,6 @@ const normalizeTimeoutMs = (value: number | undefined): number =>
 
 const normalizeArgv = (argv: readonly unknown[] | undefined): string[] =>
 	Array.isArray(argv) ? argv.filter((a): a is string => typeof a === "string" && a.trim().length > 0) : [];
-
-const getSharedState = (): AgentDesktopSharedState =>
-	getOrCreateProcessSingleton<AgentDesktopSharedState>(AGENT_DESKTOP_SHARED_KEY, () => ({
-		openInstances: new Set<object>(),
-	}));
-
-function ensureChildSessionHook(active: boolean): void {
-	const state = getSharedState();
-	state.hook ??= { name: "agent-desktop", extensionFactory: agentDesktopExtension };
-	syncNamedChildSessionHook("agent-desktop", state.hook, active);
-}
 
 export function deriveDesktopSessionId(ctx?: {
 	sessionId?: string;
@@ -438,8 +414,8 @@ async function checkWorkingDirectoryError(cwd: string): Promise<string | undefin
 	}
 }
 
-const resolvePikaNodeHome = (env: NodeJS.ProcessEnv = process.env): string | undefined =>
-	resolveHostNodeHome() || env.PIKA_NODE_HOME?.trim() || undefined;
+const resolvePikaNodeHome = (env: NodeJS.ProcessEnv = process.env, host?: AgentHostContext): string | undefined =>
+	resolveHostNodeHome(host) || env.PIKA_NODE_HOME?.trim() || undefined;
 
 function parseLeaseExpiryMs(value: unknown): number | undefined {
 	if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -463,10 +439,10 @@ function isDesktopLeaseValueActive(value: unknown, nowMs: number): boolean {
 }
 
 export async function isHumanDesktopLeaseActive(
-	options: { nodeHome?: string; nowMs?: number } = {},
+	options: { host?: AgentHostContext; nodeHome?: string; nowMs?: number } = {},
 ): Promise<boolean> {
 	const nowMs = options.nowMs ?? Date.now();
-	const globalLease = getDesktopHumanLeaseSlot();
+	const globalLease = options.host?.desktopHumanLease;
 	if (typeof globalLease === "function") {
 		try {
 			if (isDesktopLeaseValueActive((globalLease as () => unknown)(), nowMs)) return true;
@@ -477,7 +453,7 @@ export async function isHumanDesktopLeaseActive(
 		return true;
 	}
 
-	const nodeHome = options.nodeHome ?? resolvePikaNodeHome();
+	const nodeHome = options.nodeHome ?? resolvePikaNodeHome(process.env, options.host);
 	if (!nodeHome) return false;
 	try {
 		const raw = await readFile(path.join(nodeHome, "run", "leases", "desktop.json"), "utf8");
@@ -811,31 +787,18 @@ function prepareAgentDesktopToolArguments(raw: unknown): AgentDesktopToolInput {
 	return next as AgentDesktopToolInput;
 }
 
-export default function agentDesktopExtension(pi: ExtensionAPI): void {
-	if (boundApis.has(pi)) return;
-	boundApis.add(pi);
+export function createModule(host: AgentHostContext = createAgentHostContext()): ExtensionFactory {
+	const boundApis = host.getOrCreateState("agent-desktop.bound", () => new WeakSet<ExtensionAPI>());
+	const factory: ExtensionFactory = function agentDesktopExtension(pi: ExtensionAPI): void {
+		if (boundApis.has(pi)) return;
+		boundApis.add(pi);
 
-	// Deduplicate if loaded both by path and via CHILD_SESSION_HOOKS in the same ResourceLoader pass.
-	let inLoadPass = true;
-	if (pi.events && typeof pi.events.emit === "function" && typeof pi.events.on === "function") {
-		const probe = { alreadyLoaded: false };
-		pi.events.emit("pi-extensions.agent-desktop.load-probe", probe);
-		if (probe.alreadyLoaded) return;
-		pi.events.on("pi-extensions.agent-desktop.load-probe", (data) => {
-			if (inLoadPass && data && typeof data === "object") {
-				(data as { alreadyLoaded: boolean }).alreadyLoaded = true;
-			}
-		});
-	}
+		const hook: ChildSessionHook = { name: "agent-desktop", extensionFactory: factory };
+		host.childSessionHooks.sync("agent-desktop", hook, true);
 
-	const instanceToken = {};
-	const state = getSharedState();
-	state.openInstances.add(instanceToken);
-	ensureChildSessionHook(true);
-
-	const activeByPiKey = new Map<string, Set<string>>();
-	let lastCtx: ExtensionContext | undefined;
-	let lastPiKey: string | undefined;
+		const activeByPiKey = new Map<string, Set<string>>();
+		let lastCtx: ExtensionContext | undefined;
+		let lastPiKey: string | undefined;
 
 	function getActiveSet(piKey: string): Set<string> {
 		let set = activeByPiKey.get(piKey);
@@ -892,9 +855,7 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
-		inLoadPass = false;
-		state.openInstances.add(instanceToken);
-		ensureChildSessionHook(true);
+		host.childSessionHooks.sync("agent-desktop", hook, true);
 		const nextPiKey = deriveDesktopSessionId(ctx);
 		if (lastPiKey && lastPiKey !== nextPiKey && (activeByPiKey.get(lastPiKey)?.size ?? 0) > 0) {
 			await closeTrackedDesktopSessions(ctx);
@@ -911,8 +872,7 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		await closeTrackedDesktopSessions(ctx);
-		state.openInstances.delete(instanceToken);
-		if (state.openInstances.size === 0) ensureChildSessionHook(false);
+		host.childSessionHooks.sync("agent-desktop", hook, false);
 	});
 
 	pi.registerTool({
@@ -934,7 +894,7 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 			const targetSession = parsed.explicitSession ?? normalizeOptionalString(params.session) ?? piKey;
 
 			// RFC-005 full-surface Human Input Lease check (both headed: true AND headed: false, observation AND mutation).
-			if (await isHumanDesktopLeaseActive()) {
+			if (await isHumanDesktopLeaseActive({ host })) {
 				return {
 					content: [{ type: "text", text: HUMAN_TAKEOVER_PAUSED_MESSAGE }],
 					details: makeDesktopRunResult(
@@ -1053,4 +1013,10 @@ export default function agentDesktopExtension(pi: ExtensionAPI): void {
 			ctx.ui.notify(USAGE_MESSAGE, "warning");
 		},
 	});
+	};
+	return factory;
+}
+
+export default function agentDesktopExtension(pi: ExtensionAPI): void {
+	createModule()(pi);
 }

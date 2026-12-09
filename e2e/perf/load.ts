@@ -10,7 +10,6 @@ import { Worker, isMainThread, parentPort, workerData } from "node:worker_thread
 import { gzipSync } from "node:zlib";
 import {
 	DEVICES,
-	type DocumentOut,
 	type FamilyOut,
 	type PerfConfig,
 	type Plan,
@@ -18,7 +17,6 @@ import {
 	buildPlan,
 	buildPlanMetadata,
 	generateFamily,
-	sha256Hex,
 } from "./dataset.ts";
 import { Vocab } from "./text.ts";
 
@@ -68,6 +66,8 @@ export interface LoadStats {
 interface OpenStream {
 	readonly device: number;
 	readonly stream: StreamOut;
+	readonly goalMd?: string;
+	readonly planMd?: string;
 	next: number;
 	offset: number;
 }
@@ -78,20 +78,13 @@ interface BatchStreamPayload {
 	readonly offset: number;
 	readonly lines: string[];
 	readonly path?: string;
-}
-
-interface BatchDocumentPayload {
-	readonly key: string;
-	readonly kind: string;
-	readonly runId: string;
-	readonly sha256: string;
-	readonly content: string;
+	readonly goalMd?: string;
+	readonly planMd?: string;
 }
 
 interface BatchPayload {
 	readonly client: { readonly host: string };
 	readonly streams?: BatchStreamPayload[];
-	readonly documents?: BatchDocumentPayload[];
 }
 
 export function resolveDeviceTokens(opts: {
@@ -188,7 +181,7 @@ async function postBatch(
 ): Promise<{ rawBytes: number; gzipBytes: number }> {
 	const raw = Buffer.from(JSON.stringify(payload), "utf8");
 	const gzipped = gzipSync(raw);
-	const url = `${baseUrl.replace(/\/+$/, "")}/api/ingest/v1/batch`;
+	const url = `${baseUrl.replace(/\/+$/, "")}/api/node/ingest/batch`;
 
 	let lastErr: unknown;
 	for (let attempt = 0; attempt < 6; attempt++) {
@@ -441,45 +434,7 @@ export async function runLoad(options: LoadOptions): Promise<LoadStats> {
 	let totalBatches = 0;
 
 	const open: OpenStream[] = [];
-	const queue: Array<{ device: number; stream: StreamOut }> = [];
-
-	const sendDocuments = async (device: number, docs: readonly DocumentOut[]): Promise<void> => {
-		if (docs.length === 0) return;
-		const devName = DEVICES[device]!;
-		const token = options.tokens[devName]!;
-		const agent = agents[device]!;
-		let batchDocs: BatchDocumentPayload[] = [];
-		let batchBytes = 0;
-		const flush = async (): Promise<void> => {
-			if (batchDocs.length === 0) return;
-			totalBatches += 1;
-			const res = await postBatch(
-				options.baseUrl,
-				token,
-				{ client: { host: `${devName}.local` }, documents: batchDocs },
-				agent,
-				new Map(),
-			);
-			totalGzipBytes += res.gzipBytes;
-			batchDocs = [];
-			batchBytes = 0;
-		};
-		for (const d of docs) {
-			const size = Buffer.byteLength(d.content, "utf8");
-			if (batchDocs.length > 0 && batchBytes + size > MAX_BATCH_BYTES) {
-				await flush();
-			}
-			batchDocs.push({
-				key: d.key,
-				kind: d.kind,
-				runId: d.runId,
-				sha256: sha256Hex(d.content),
-				content: d.content,
-			});
-			batchBytes += size;
-		}
-		await flush();
-	};
+	const queue: Array<{ device: number; stream: StreamOut; goalMd?: string; planMd?: string }> = [];
 
 	const round = async (): Promise<void> => {
 		const deviceTasks: Array<Promise<void>> = [];
@@ -528,7 +483,15 @@ export async function runLoad(options: LoadOptions): Promise<LoadStats> {
 				const newOffset = o.offset + streamBytes;
 				const payload: BatchStreamPayload =
 					o.next === 0
-						? { key: o.stream.key, kind: o.stream.kind, offset: o.offset, lines, path: o.stream.path }
+						? {
+								key: o.stream.key,
+								kind: o.stream.kind,
+								offset: o.offset,
+								lines,
+								path: o.stream.path,
+								...(o.goalMd !== undefined ? { goalMd: o.goalMd } : {}),
+								...(o.planMd !== undefined ? { planMd: o.planMd } : {}),
+							}
 						: { key: o.stream.key, kind: o.stream.kind, offset: o.offset, lines };
 				batchStreams.push(payload);
 				expectedLengths.set(o.stream.key, newOffset);
@@ -569,7 +532,14 @@ export async function runLoad(options: LoadOptions): Promise<LoadStats> {
 		while (true) {
 			while (open.length < ACTIVE_STREAMS && queue.length > 0) {
 				const next = queue.shift()!;
-				open.push({ device: next.device, stream: next.stream, next: 0, offset: 0 });
+				open.push({
+					device: next.device,
+					stream: next.stream,
+					...(next.goalMd !== undefined ? { goalMd: next.goalMd } : {}),
+					...(next.planMd !== undefined ? { planMd: next.planMd } : {}),
+					next: 0,
+					offset: 0,
+				});
 			}
 			if (open.length === 0 || (!all && open.length < ACTIVE_STREAMS)) {
 				return;
@@ -589,9 +559,22 @@ export async function runLoad(options: LoadOptions): Promise<LoadStats> {
 
 	const consumeFamily = async (out: FamilyOut): Promise<void> => {
 		loadedFamilies += 1;
-		await sendDocuments(out.device, out.documents);
+		const docsByStreamKey = new Map<string, { goalMd?: string; planMd?: string }>();
+		for (const doc of out.documents) {
+			const key = `herder:${doc.runId}`;
+			const entry = docsByStreamKey.get(key) ?? {};
+			if (doc.kind === "herder-goal") entry.goalMd = doc.content;
+			else if (doc.kind === "herder-plan") entry.planMd = doc.content;
+			docsByStreamKey.set(key, entry);
+		}
 		for (const s of out.streams) {
-			queue.push({ device: out.device, stream: s });
+			const inline = s.kind === "herder-journal" ? docsByStreamKey.get(s.key) : undefined;
+			queue.push({
+				device: out.device,
+				stream: s,
+				...(inline?.goalMd !== undefined ? { goalMd: inline.goalMd } : {}),
+				...(inline?.planMd !== undefined ? { planMd: inline.planMd } : {}),
+			});
 		}
 		await drain(false);
 		if (!options.quiet && Date.now() - lastReport >= 15_000) {

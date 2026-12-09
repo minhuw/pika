@@ -1,7 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { type ChildSessionHook, getOrCreateChildSessionHooks, getOrCreateProcessSingleton, RUNTIME_REGISTRY_KEYS } from "../../runtime-registry.ts";
+import type { AgentHostContext, ChildSessionHook } from "../../host-context.ts";
 
-export const CHILD_SESSION_HOOKS = RUNTIME_REGISTRY_KEYS.childSessionHooks;
 export type { ChildSessionHook };
 
 export interface Member {
@@ -10,52 +9,56 @@ export interface Member {
 	canConnect(): boolean;
 }
 
-const SHARED = Symbol.for("pi-extensions.relay");
+const RELAY_STATE_KEY = "pika.relay";
 
-interface Shared {
+export interface Shared {
 	children: Set<string>;
 	members: Map<object, { sessionId: string; member: Member }>;
 	hook?: ChildSessionHook;
 	unsupportedNotified: boolean;
 }
 
-export const shared = (): Shared =>
-	getOrCreateProcessSingleton<Shared>(SHARED, () => ({ children: new Set(), members: new Map(), unsupportedNotified: false }));
+export const shared = (host: AgentHostContext): Shared =>
+	host.getOrCreateState<Shared>(RELAY_STATE_KEY, () => ({
+		children: new Set(),
+		members: new Map(),
+		unsupportedNotified: false,
+	}));
 
-function childHookFactory(pi: ExtensionAPI): void {
-	let id: string | undefined;
-	pi.on("session_start", (_event, ctx) => {
-		try {
-			id = ctx.sessionManager.getSessionId();
-			const state = shared();
-			state.children.add(id);
-			for (const entry of state.members.values()) if (entry.sessionId === id) entry.member.markChild();
-		} catch { /* never throw into pi */ }
-	});
-	pi.on("session_shutdown", () => {
-		if (id !== undefined) shared().children.delete(id);
-		id = undefined;
-	});
+function createChildHookFactory(host: AgentHostContext): (pi: ExtensionAPI) => void {
+	return function childHookFactory(pi: ExtensionAPI): void {
+		let id: string | undefined;
+		pi.on("session_start", (_event, ctx) => {
+			try {
+				id = ctx.sessionManager.getSessionId();
+				const state = shared(host);
+				state.children.add(id);
+				for (const entry of state.members.values()) if (entry.sessionId === id) entry.member.markChild();
+			} catch { /* never throw into pi */ }
+		});
+		pi.on("session_shutdown", () => {
+			if (id !== undefined) shared(host).children.delete(id);
+			id = undefined;
+		});
+	};
 }
 
 /** Keeps the child hook registered only while at least one relay member could connect. */
-export function syncHook(): void {
-	const state = shared();
-	state.hook ??= { name: "relay", extensionFactory: childHookFactory };
+export function syncHook(host: AgentHostContext): void {
+	const state = shared(host);
+	state.hook ??= { name: "relay", extensionFactory: createChildHookFactory(host) };
 	const wanted = [...state.members.values()].some(({ member }) => {
 		try { return member.canConnect(); } catch { return false; }
 	});
-	const hooks = getOrCreateChildSessionHooks();
-	if (wanted) hooks.add(state.hook);
-	else hooks.delete(state.hook);
+	host.childSessionHooks.sync("relay", state.hook, wanted);
 }
 
-export function join(self: object, sessionId: string, member: Member): void {
-	shared().members.set(self, { sessionId, member });
-	syncHook();
+export function join(host: AgentHostContext, self: object, sessionId: string, member: Member): void {
+	shared(host).members.set(self, { sessionId, member });
+	syncHook(host);
 }
 
-export function leave(self: object): void {
-	shared().members.delete(self);
-	syncHook();
+export function leave(host: AgentHostContext, self: object): void {
+	shared(host).members.delete(self);
+	syncHook(host);
 }

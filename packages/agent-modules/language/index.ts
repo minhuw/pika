@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { getAgentDir, type AgentBeforeSettleEvent, type CustomEntry, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { resolveHostAgentDir } from "../runtime-registry.ts";
+import { getAgentDir, type AgentBeforeSettleEvent, type CustomEntry, type ExtensionAPI, type ExtensionContext, type ExtensionFactory, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { createAgentHostContext, resolveHostAgentDir, type AgentHostContext } from "../host-context.ts";
 
 const ENTRY = "language";
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
@@ -31,8 +31,8 @@ const resetText = (base: string | undefined) => `${RESET_TEXT} Respond in ${base
 const correctionText = (language: string) => `Your last answer was not in ${language}. Write it again in ${language}, in full; keep code, identifiers, commands, and paths unchanged.`;
 const hidden = (content: string) => ({ message: { customType: ENTRY, content, display: false } });
 
-const agentConfigDir = () => resolveHostAgentDir() ?? getAgentDir();
-const configPath = () => join(agentConfigDir(), "language.json");
+const agentConfigDir = (host?: AgentHostContext) => resolveHostAgentDir(host) ?? getAgentDir();
+const configPath = (host?: AgentHostContext) => join(agentConfigDir(host), "language.json");
 const sameName = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const sessionDefault = ({ base, fallback }: Pick<LanguageState, "base" | "fallback">) => base ?? fallback;
 const isSwitched = ({ active, base }: Pick<LanguageState, "active" | "base">) => active !== undefined && !sameName(active, base ?? "");
@@ -179,8 +179,8 @@ function isEligible(ctx: ExtensionContext): boolean {
 }
 
 /** The default for new sessions. A missing file means none; a bad one means none and a warning. */
-async function readDefault(ctx: ExtensionContext): Promise<string | undefined> {
-	const path = configPath();
+async function readDefault(ctx: ExtensionContext, host?: AgentHostContext): Promise<string | undefined> {
+	const path = configPath(host);
 	try {
 		const value = (JSON.parse(await readFile(path, "utf8")) as { default?: unknown } | null)?.default;
 		const name = typeof value === "string" ? validName(value) : undefined;
@@ -192,10 +192,10 @@ async function readDefault(ctx: ExtensionContext): Promise<string | undefined> {
 	return undefined;
 }
 
-async function writeDefault(name: string): Promise<void> {
-	const path = configPath();
+async function writeDefault(name: string, host?: AgentHostContext): Promise<void> {
+	const path = configPath(host);
 	const temporary = `${path}.${randomUUID()}.tmp`;
-	await mkdir(agentConfigDir(), { recursive: true });
+	await mkdir(agentConfigDir(host), { recursive: true });
 	try {
 		await writeFile(temporary, `${JSON.stringify({ default: name })}\n`, { flag: "wx", mode: 0o600 });
 		await rename(temporary, path);
@@ -214,31 +214,32 @@ function warnInvalidName(ctx: ExtensionContext): void {
 }
 
 /** Applies `/language default <value>` and returns the default for new sessions. */
-async function changeDefault(value: string, ctx: ExtensionContext): Promise<string | undefined> {
+async function changeDefault(value: string, ctx: ExtensionContext, host?: AgentHostContext): Promise<string | undefined> {
 	const keeps = "Sessions that have had a first run keep their language.";
 	if (value.trim().toLowerCase() === "off") {
-		await rm(configPath(), { force: true });
+		await rm(configPath(host), { force: true });
 		ctx.ui.notify(`Removed the default for new sessions. ${keeps}`, "info");
 		return undefined;
 	}
 	const name = validName(value);
 	if (!name) {
 		warnInvalidName(ctx);
-		return readDefault(ctx);
+		return readDefault(ctx, host);
 	}
-	await writeDefault(name);
+	await writeDefault(name, host);
 	ctx.ui.notify(`Default for new sessions: ${name}. ${keeps}`, "info");
 	return name;
 }
 
 /** `/language`: hidden messages switch the response language, so a switch never touches the cached prompt. */
-export default function languageExtension(pi: ExtensionAPI): void {
-	async function writePin({ base, fallback }: LanguageState, ctx: ExtensionContext): Promise<void> {
-		if (base !== undefined) {
-			pi.appendEntry<LanguageEntry>(ENTRY, fallback ? { base, fallback } : { base });
-			return;
-		}
-		const configured = await readDefault(ctx);
+export function createModule(host: AgentHostContext = createAgentHostContext()): ExtensionFactory {
+	return function languageExtension(pi: ExtensionAPI): void {
+		async function writePin({ base, fallback }: LanguageState, ctx: ExtensionContext): Promise<void> {
+			if (base !== undefined) {
+				pi.appendEntry<LanguageEntry>(ENTRY, fallback ? { base, fallback } : { base });
+				return;
+			}
+			const configured = await readDefault(ctx, host);
 		// The pin holds across the session, so conversation on any branch counts.
 		if (!ctx.sessionManager.getEntries().some(isConversation)) {
 			pi.appendEntry<LanguageEntry>(ENTRY, { base: configured ?? null });
@@ -290,7 +291,7 @@ export default function languageExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_start", async (_event, ctx) => {
 		if (!isEligible(ctx)) return;
-		if (readBranch(ctx).base === undefined) await readDefault(ctx);
+		if (readBranch(ctx).base === undefined) await readDefault(ctx, host);
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
@@ -342,7 +343,7 @@ export default function languageExtension(pi: ExtensionAPI): void {
 			// Names stay untrimmed for `validName`. Whatever follows the one separator belongs to the name.
 			const defaultArgs = /^\s*default(?:\s([\s\S]*))?$/i.exec(args);
 			const value = defaultArgs?.[1]?.trim() ? defaultArgs[1] : undefined;
-			const configured = value ? await changeDefault(value, ctx) : await readDefault(ctx);
+			const configured = value ? await changeDefault(value, ctx, host) : await readDefault(ctx, host);
 			if (defaultArgs) {
 				if (!value) ctx.ui.notify(`Default for new sessions: ${configured ?? "none"}.`, "info");
 			} else if (!text) report(ctx, configured);
@@ -350,4 +351,9 @@ export default function languageExtension(pi: ExtensionAPI): void {
 			else switchTo(args, ctx, configured);
 		},
 	});
+	};
+}
+
+export default function languageExtension(pi: ExtensionAPI): void {
+	createModule()(pi);
 }

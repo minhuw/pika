@@ -7,7 +7,7 @@ import {
 	isBotEventFilter, isBotLookAroundConfig, isBotMemorySnapshot, isBotMemoryUndoResult, isBotMemoryUpkeepConfig,
 	isBotNeedKind, isBotNeedRecord, isBotNeedStatus, isBotPermissionMode, isBotRecord, isBotRunRecord,
 	isBotRunStatus, isBotRunTriggerKind, isBotSlug, isBotToolsConfig, isBotTriggerKind, isBotWebhookDeliveryRecord,
-	isBotWebhookDeliveryStatus, isBotWebhookProvider, isBotWebhookRecord, isIsoTimestamp, isSafeBranch, isSafeId,
+	isBotWebhookDeliveryStatus, isBotWebhookProvider, isBotWebhookRecord, isSafeBranch, isSafeId, isUnixMs,
 	LIMITS, PROTOCOL_VERSION,
 	PROTOCOL_VERSIONS, parseClientMessage, parseNodeMessage,
 	type AgentInfo, type AgentSpawnResult, type BotAutomation, type BotEventFilter, type BotLookAroundConfig,
@@ -18,8 +18,8 @@ import {
 	type NodeEvent, type Parsed, type Request, type Results,
 } from "../src/index.ts";
 
-const ISO_NOW = "2026-12-08T15:32:41.000Z";
-const ISO_LATER = "2026-12-15T15:32:41.000Z";
+const NOW_MS = 1_796_743_961_000;
+const LATER_MS = NOW_MS + 7 * 24 * 60 * 60 * 1_000;
 const roundTrip = <T,>(value: T): unknown => JSON.parse(JSON.stringify(value));
 
 const withGetter = (base: Record<string, unknown>, key: string) => {
@@ -82,10 +82,10 @@ const makeAutomation = (overrides: Partial<BotAutomation> = {}): BotAutomation =
 	enabled: true,
 	missedRunGraceMin: 60,
 	maxTurns: 24,
-	lastRunAt: ISO_NOW,
+	lastRunAt: NOW_MS,
 	lastStatus: "succeeded",
-	createdAt: ISO_NOW,
-	updatedAt: ISO_NOW,
+	createdAt: NOW_MS,
+	updatedAt: NOW_MS,
 	...overrides,
 });
 
@@ -98,7 +98,7 @@ const makeBot = (overrides: Partial<BotRecord> = {}): BotRecord => ({
 	hostNodeId: "node_macbook",
 	hostGeneration: 2,
 	previousHostNodeId: "node_linux",
-	hostMovedAt: ISO_NOW,
+	hostMovedAt: NOW_MS,
 	soulMd: "# CI Gardener\nKeep builds green and concise.",
 	memoryMd: "## Facts\n- Uses pnpm workspace.",
 	hasUndo: true,
@@ -112,8 +112,8 @@ const makeBot = (overrides: Partial<BotRecord> = {}): BotRecord => ({
 	memoryUpkeep: { enabled: true, scheduleSpec: "0 3 * * *", timezone: "UTC", maxMemoryBytes: 64 * 1024 },
 	enabled: true,
 	revision: 4,
-	createdAt: ISO_NOW,
-	updatedAt: ISO_NOW,
+	createdAt: NOW_MS,
+	updatedAt: NOW_MS,
 	openNeedsCount: 1,
 	automationsCount: 2,
 	webhooksCount: 1,
@@ -133,8 +133,8 @@ const makeRun = (overrides: Partial<BotRunRecord> = {}): BotRunRecord => ({
 	workerBranch: "herder/fix-flaky-test",
 	summary: "Isolated timing flake in test suite and parked proposal.",
 	error: null,
-	startedAt: ISO_NOW,
-	finishedAt: ISO_NOW,
+	startedAt: NOW_MS,
+	finishedAt: NOW_MS,
 	...overrides,
 });
 
@@ -149,7 +149,7 @@ const makeNeed = (overrides: Partial<BotNeedRecord> = {}): BotNeedRecord => ({
 	metadata: { workerBranch: "herder/fix-flaky-test", url: "https://github.com/org/pika/actions/runs/42" },
 	status: "open",
 	resolution: null,
-	createdAt: ISO_NOW,
+	createdAt: NOW_MS,
 	resolvedAt: null,
 	...overrides,
 });
@@ -161,12 +161,12 @@ const makeWebhook = (overrides: Partial<BotWebhookRecord> = {}): BotWebhookRecor
 	name: "GitHub Actions",
 	provider: "github",
 	secretPreview: "whsec_••••a1b2",
-	ingestUrl: "https://pika.example.com/api/webhooks/v1/wh_01JBOTWH001",
+	ingestUrl: "https://pika.example.com/api/public/webhooks/wh_01JBOTWH001",
 	eventFilter: { events: ["workflow_run", "pull_request"], actions: ["completed", "opened"], repos: ["org/pika"] },
 	enabled: true,
-	createdAt: ISO_NOW,
-	updatedAt: ISO_NOW,
-	lastDeliveryAt: ISO_NOW,
+	createdAt: NOW_MS,
+	updatedAt: NOW_MS,
+	lastDeliveryAt: NOW_MS,
 	...overrides,
 });
 
@@ -183,8 +183,8 @@ const makeDelivery = (overrides: Partial<BotWebhookDeliveryRecord> = {}): BotWeb
 	payload: { action: "completed", repository: { full_name: "org/pika" } },
 	status: "buffered",
 	error: null,
-	receivedAt: ISO_NOW,
-	expiresAt: ISO_LATER,
+	receivedAt: NOW_MS,
+	expiresAt: LATER_MS,
 	dispatchedAt: null,
 	ackedAt: null,
 	...overrides,
@@ -194,7 +194,7 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 	it("keeps PROTOCOL_VERSION = 1 and exposes canonical Bot constants, capabilities, and limits", () => {
 		expect(PROTOCOL_VERSION).toBe(1);
 		expect(PROTOCOL_VERSIONS).toEqual([1]);
-		expect(CAPABILITIES).toContain("bot");
+		expect(CAPABILITIES).toContain("bots");
 		expect(AGENT_KINDS).toEqual(["agent", "conversation", "bot"]);
 		expect(isAgentKind("bot")).toBe(true);
 
@@ -273,7 +273,7 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 				targets: ["/work/pika"],
 				maxProposalsPerDay: 5,
 				permissionMode: "read-only",
-				lastRunAt: ISO_NOW,
+				lastRunAt: NOW_MS,
 			},
 			{ enabled: true, permissionMode: null, lastRunAt: null },
 		];
@@ -288,13 +288,14 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 			{ maxProposalsPerDay: -1 },
 			{ maxProposalsPerDay: 101 },
 			{ permissionMode: "sudo" },
-			{ lastRunAt: "not-a-timestamp" },
+			{ lastRunAt: "2026-12-08T15:32:41.000Z" },
+			{ lastRunAt: -1 },
 		]);
 		expect(isBotLookAroundConfig(withGetter({ enabled: true }, "intervalMinutes"))).toBe(true);
 
 		const validUpkeep: BotMemoryUpkeepConfig[] = [
 			{},
-			{ enabled: true, scheduleSpec: "0 3 * * *", timezone: "UTC", hourUtc: 3, maxMemoryBytes: 32_768, prompt: "Deduplicate facts", lastRunAt: ISO_NOW },
+			{ enabled: true, scheduleSpec: "0 3 * * *", timezone: "UTC", hourUtc: 3, maxMemoryBytes: 32_768, prompt: "Deduplicate facts", lastRunAt: NOW_MS },
 			{ enabled: false, lastRunAt: null },
 		];
 		expectPred(isBotMemoryUpkeepConfig, [...validUpkeep.map(roundTrip), { enabled: true, futureField: true }], [
@@ -305,7 +306,8 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 			{ maxMemoryBytes: 512 },
 			{ maxMemoryBytes: LIMITS.maxBotMemoryBytes + 1 },
 			{ timezone: "bad\ntimezone" },
-			{ lastRunAt: 1_700_000_000_000 },
+			{ lastRunAt: "2026-12-08T15:32:41.000Z" },
+			{ lastRunAt: -5 },
 		]);
 		expect(isBotMemoryUpkeepConfig(withGetter({ enabled: true }, "scheduleSpec"))).toBe(true);
 	});
@@ -319,8 +321,8 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 			enabled: true,
 			hostGeneration: 1,
 			revision: 1,
-			createdAt: ISO_NOW,
-			updatedAt: ISO_NOW,
+			createdAt: NOW_MS,
+			updatedAt: NOW_MS,
 		};
 		const nullableBot: BotRecord = {
 			...minimalBot,
@@ -360,8 +362,9 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 			{ ...minimalBot, defaultCwd: "relative/path" },
 			{ ...minimalBot, defaultThinking: "turbo" },
 			{ ...minimalBot, hostNodeId: "../escape" },
-			{ ...minimalBot, hostMovedAt: "2026-13-01T00:00:00Z" },
-			{ ...minimalBot, createdAt: 1_700_000_000_000 },
+			{ ...minimalBot, hostMovedAt: "2026-12-08T15:32:41.000Z" },
+			{ ...minimalBot, createdAt: "2026-12-08T15:32:41.000Z" },
+			{ ...minimalBot, createdAt: -1 },
 			{ ...minimalBot, soulMd: "x".repeat(LIMITS.maxBotMemoryBytes + 1) },
 			{ ...minimalBot, memoryMd: "x".repeat(LIMITS.maxBotMemoryBytes + 1) },
 			{ ...minimalBot, openNeedsCount: -1 },
@@ -375,8 +378,8 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 			prompt: "Summarize alert.",
 			triggerKind: "webhook",
 			enabled: true,
-			createdAt: ISO_NOW,
-			updatedAt: ISO_NOW,
+			createdAt: NOW_MS,
+			updatedAt: NOW_MS,
 		};
 		const fullAuto = makeAutomation();
 		expectPred(isBotAutomation, [
@@ -404,7 +407,7 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 			triggerKind: "chat",
 			permissionMode: "read-only",
 			status: "running",
-			startedAt: ISO_NOW,
+			startedAt: NOW_MS,
 		};
 		const fullRun = makeRun();
 		expectPred(isBotRunRecord, [
@@ -419,8 +422,9 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 			{ ...minimalRun, permissionMode: "sudo" },
 			{ ...minimalRun, status: "done" },
 			{ ...minimalRun, workerBranch: "-evil-flag" },
-			{ ...minimalRun, startedAt: "yesterday" },
-			{ ...minimalRun, finishedAt: 12345 },
+			{ ...minimalRun, startedAt: "2026-12-08T15:32:41.000Z" },
+			{ ...minimalRun, finishedAt: "2026-12-08T15:32:41.000Z" },
+			{ ...minimalRun, startedAt: -1 },
 			withGetter({ ...minimalRun }, "status"),
 		]);
 
@@ -430,14 +434,14 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 			kind: "question",
 			title: "Should we upgrade node version?",
 			status: "open",
-			createdAt: ISO_NOW,
+			createdAt: NOW_MS,
 		};
 		const fullNeed = makeNeed();
 		expectPred(isBotNeedRecord, [
 			roundTrip(minimalNeed),
 			roundTrip({ ...minimalNeed, runId: null, hostNodeId: null, body: "", resolution: null, resolvedAt: null }),
 			roundTrip(fullNeed),
-			roundTrip({ ...fullNeed, status: "resolved", resolution: "Approved", resolvedAt: ISO_LATER, futureNeedField: "v2" }),
+			roundTrip({ ...fullNeed, status: "resolved", resolution: "Approved", resolvedAt: LATER_MS, futureNeedField: "v2" }),
 		], [
 			null,
 			{ ...minimalNeed, id: "../bad" },
@@ -451,7 +455,7 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 		]);
 
 		const fullWebhook = makeWebhook();
-		const relativeWebhook = makeWebhook({ ingestUrl: "/api/webhooks/v1/wh_01JBOTWH001", automationId: null, lastDeliveryAt: null });
+		const relativeWebhook = makeWebhook({ ingestUrl: "/api/public/webhooks/wh_01JBOTWH001", automationId: null, lastDeliveryAt: null });
 		expectPred(isBotWebhookRecord, [
 			roundTrip(fullWebhook),
 			roundTrip(relativeWebhook),
@@ -461,7 +465,7 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 			{ ...fullWebhook, provider: "bitbucket" },
 			{ ...fullWebhook, ingestUrl: "javascript:alert(1)" },
 			{ ...fullWebhook, ingestUrl: "relative/no-leading-slash" },
-			{ ...fullWebhook, ingestUrl: "/api/webhooks/v1/has space" },
+			{ ...fullWebhook, ingestUrl: "/api/public/webhooks/has space" },
 			// Security invariant: encrypted secret columns must NEVER appear on wire records.
 			{ ...fullWebhook, secretEnc: "aesgcm:deadbeef" },
 			{ ...fullWebhook, secret_enc: "aesgcm:deadbeef" },
@@ -470,7 +474,7 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 		]);
 
 		const fullDelivery = makeDelivery();
-		const stringPayloadDelivery = makeDelivery({ payload: "{\"ok\":true}", status: "acked", dispatchedAt: ISO_NOW, ackedAt: ISO_NOW });
+		const stringPayloadDelivery = makeDelivery({ payload: "{\"ok\":true}", status: "acked", dispatchedAt: NOW_MS, ackedAt: NOW_MS });
 		expectPred(isBotWebhookDeliveryRecord, [
 			roundTrip(fullDelivery),
 			roundTrip(stringPayloadDelivery),
@@ -543,11 +547,11 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 		}
 	});
 
-	it("strips retired selfdrive field on agent.spawn via tolerant parsing", () => {
+	it("strips retired selfdrive field on polymorphic agent.spawn via tolerant parsing", () => {
 		const spawnWithRetiredSelfdrive = {
 			type: "agent.spawn",
 			id: "sd-1",
-			cwd: "/work/pika",
+			profile: { kind: "coding", cwd: "/work/pika" },
 			selfdrive: true,
 		};
 		expect(parseClientMessage(roundTrip(spawnWithRetiredSelfdrive))).toEqual({
@@ -555,17 +559,17 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 			message: {
 				type: "agent.spawn",
 				id: "sd-1",
-				cwd: "/work/pika",
+				profile: { kind: "coding", cwd: "/work/pika" },
 			},
 		});
 	});
 
-	it("validates all 11 bot.* E2E Node RPC requests and result shapes", () => {
+	it("validates all bot.* E2E Node RPC requests and polymorphic bot agent.spawn", () => {
 		const sampleImg = { type: "image" as const, data: "iVBORw0KGgo=", mimeType: "image/png" };
 		const validRequests: Request<
 			| "bot.list"
 			| "bot.sync"
-			| "bot.chat.spawn"
+			| "agent.spawn"
 			| "bot.run.trigger"
 			| "bot.run.stop"
 			| "bot.runs.list"
@@ -578,13 +582,12 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 			{ type: "bot.list", id: "b-1" },
 			{ type: "bot.sync", id: "b-2" },
 			{ type: "bot.sync", id: "b-3", botId: "bot_01JBOT0001" },
-			{ type: "bot.chat.spawn", id: "b-4", botId: "bot_01JBOT0001" },
+			{ type: "agent.spawn", id: "b-4", profile: { kind: "bot", botId: "bot_01JBOT0001" } },
 			{
-				type: "bot.chat.spawn",
+				type: "agent.spawn",
 				id: "b-5",
-				botId: "bot_01JBOT0001",
-				message: "Check latest CI run",
-				images: [sampleImg],
+				profile: { kind: "bot", botId: "bot_01JBOT0001" },
+				initialPrompt: { message: "Check latest CI run", images: [sampleImg] },
 				provider: "anthropic",
 				model: "claude-sonnet-4-5",
 				thinking: "high",
@@ -615,20 +618,24 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 			expect(parseClientMessage(roundTrip(req)), req.id).toEqual({ ok: true, message: req });
 		}
 
-		// Tolerant reader: unknown future fields on bot.* requests are cleanly stripped.
-		expect(parseClientMessage({ type: "bot.chat.spawn", id: "b-tol", botId: "bot_1", selfdrive: true, futureOpt: 1 }))
-			.toEqual({ ok: true, message: { type: "bot.chat.spawn", id: "b-tol", botId: "bot_1" } });
+		// Legacy bot.chat.spawn is removed.
+		expect(parseClientMessage({ type: "bot.chat.spawn", id: "b-old", botId: "bot_1" }))
+			.toEqual({ ok: false, reason: "unknown", type: "bot.chat.spawn", id: "b-old" });
+
+		// Tolerant reader: unknown future fields on agent.spawn are cleanly stripped.
+		expect(parseClientMessage({ type: "agent.spawn", id: "b-tol", profile: { kind: "bot", botId: "bot_1" }, selfdrive: true, futureOpt: 1 }))
+			.toEqual({ ok: true, message: { type: "agent.spawn", id: "b-tol", profile: { kind: "bot", botId: "bot_1" } } });
 
 		expectParsed(parseClientMessage, [], [
 			{ type: "bot.list" }, // missing id
 			{ type: "bot.sync", id: "x1", botId: "../escape" },
-			{ type: "bot.chat.spawn", id: "x2" }, // missing botId
-			{ type: "bot.chat.spawn", id: "x3", botId: "../escape" },
-			{ type: "bot.chat.spawn", id: "x4", botId: "bot_1", message: "" },
-			{ type: "bot.chat.spawn", id: "x5", botId: "bot_1", provider: "anthropic" }, // provider requires model
-			{ type: "bot.chat.spawn", id: "x6", botId: "bot_1", thinking: "turbo" },
-			{ type: "bot.chat.spawn", id: "x7", botId: "bot_1", serviceTier: "ultra" },
-			{ type: "bot.chat.spawn", id: "x8", botId: "bot_1", images: Array.from({ length: LIMITS.maxAgentImages + 1 }, () => sampleImg) },
+			{ type: "agent.spawn", id: "x2", profile: { kind: "bot" } }, // missing botId
+			{ type: "agent.spawn", id: "x3", profile: { kind: "bot", botId: "../escape" } },
+			{ type: "agent.spawn", id: "x4", profile: { kind: "bot", botId: "bot_1" }, initialPrompt: { message: "" } },
+			{ type: "agent.spawn", id: "x5", profile: { kind: "bot", botId: "bot_1" }, provider: "anthropic" }, // provider requires model
+			{ type: "agent.spawn", id: "x6", profile: { kind: "bot", botId: "bot_1" }, thinking: "turbo" },
+			{ type: "agent.spawn", id: "x7", profile: { kind: "bot", botId: "bot_1" }, serviceTier: "ultra" },
+			{ type: "agent.spawn", id: "x8", profile: { kind: "bot", botId: "bot_1" }, initialPrompt: { message: "hi", images: Array.from({ length: LIMITS.maxAgentImages + 1 }, () => sampleImg) } },
 			{ type: "bot.run.trigger", id: "x9", botId: "bot_1", triggerKind: "chat" },
 			{ type: "bot.run.trigger", id: "x10", botId: "bot_1", triggerKind: "webhook" },
 			{ type: "bot.run.trigger", id: "x11", botId: "bot_1", triggerKind: "chatroom" },
@@ -649,7 +656,7 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 		// Verify typed Results shapes and memory guards + reply parsing.
 		const bot = makeBot();
 		const run = makeRun();
-		const need = makeNeed({ status: "resolved", resolution: "Done", resolvedAt: ISO_LATER });
+		const need = makeNeed({ status: "resolved", resolution: "Done", resolvedAt: LATER_MS });
 		const botAgent = makeAgent({ kind: "bot", botId: bot.id, botPermissionMode: bot.permissionMode });
 		const spawnRes: AgentSpawnResult = { agent: botAgent, clientNonce: "nonce-bot-chat-1", attached: true, promptAccepted: true };
 		const memSnap: BotMemorySnapshot = { soulMd: "# Soul", memoryMd: "# Memory", hasUndo: true };
@@ -658,7 +665,7 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 		const typedResults: {
 			"bot.list": Results["bot.list"];
 			"bot.sync": Results["bot.sync"];
-			"bot.chat.spawn": Results["bot.chat.spawn"];
+			"agent.spawn": Results["agent.spawn"];
 			"bot.run.trigger": Results["bot.run.trigger"];
 			"bot.run.stop": Results["bot.run.stop"];
 			"bot.runs.list": Results["bot.runs.list"];
@@ -670,7 +677,7 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 		} = {
 			"bot.list": { bots: [bot] },
 			"bot.sync": { synced: 3 },
-			"bot.chat.spawn": spawnRes,
+			"agent.spawn": spawnRes,
 			"bot.run.trigger": { run },
 			"bot.run.stop": { ok: true },
 			"bot.runs.list": { runs: [run] },
@@ -768,7 +775,7 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 		expect(isSafeId("../escape")).toBe(false);
 		expect(isBotSlug("repo-gardener")).toBe(true);
 		expect(isBotSlug("Bad Slug")).toBe(false);
-		expect(isIsoTimestamp(ISO_NOW)).toBe(true);
-		expect(isIsoTimestamp("not-a-timestamp")).toBe(false);
+		expect(isUnixMs(NOW_MS)).toBe(true);
+		expect(isUnixMs("not-a-timestamp")).toBe(false);
 	});
 });

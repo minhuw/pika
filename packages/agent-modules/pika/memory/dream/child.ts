@@ -3,14 +3,12 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAgentSession, DefaultResourceLoader, type InlineExtension, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
-import { getChildSessionHooks, RUNTIME_REGISTRY_KEYS } from "../../../runtime-registry.ts";
 import { ensureIgnoredDir } from "../../project.ts";
 import { omitUndefined, raceTimeout, SESSION_LINK_TYPE } from "../../util.ts";
 import { DREAM_PROMPT } from "./prompt.ts";
 import { type DreamChild, dreamLimits, type SpawnOptions } from "./run.ts";
 
 export { SESSION_LINK_TYPE };
-export const CHILD_SESSION_HOOKS = RUNTIME_REGISTRY_KEYS.childSessionHooks;
 export const READ_TOOLS = ["read", "grep", "find", "ls"];
 
 const DREAM_AGENT_TYPE = "memory-dream";
@@ -227,9 +225,10 @@ export async function spawnDreamChild(options: SpawnOptions): Promise<DreamChild
 	const { cwd, agentDir } = options;
 	const global = SettingsManager.create(cwd, agentDir, { projectTrusted: false }).getGlobalSettings();
 	const settingsManager = SettingsManager.inMemory(Object.fromEntries(KEPT_SETTINGS.flatMap((k) => (global[k] !== undefined ? [[k, global[k]]] : []))), { projectTrusted: false });
+	const childHooks = options.host?.childSessionHooks.list() ?? [];
 	const resourceLoader = new DefaultResourceLoader({
 		cwd, agentDir, settingsManager, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-		extensionFactories: [...getChildSessionHooks().map((h) => ({ name: h.name, factory: h.extensionFactory })), pikaDirGuard(cwd)],
+		extensionFactories: [...childHooks.map((h) => ({ name: h.name, factory: h.extensionFactory })), pikaDirGuard(cwd)],
 		systemPromptOverride: () => DREAM_PROMPT, appendSystemPromptOverride: () => [],
 	});
 	await resourceLoader.reload();

@@ -142,6 +142,7 @@ function handlePrompt(text, reqId) {
 			hasAmbientUrl: Boolean(process.env.PIKA_URL),
 			piCodingAgentDir: process.env.PI_CODING_AGENT_DIR ?? null,
 			ipcTokenPresent: Boolean(init?.hostConfig?.token),
+			ipcServerUrl: init?.hostConfig?.serverUrl ?? null,
 			ipcAgentDir: init?.hostConfig?.agentDir ?? null,
 			ipcOptionalModules: init?.hostConfig?.optionalModules ?? null,
 			chdirDisabled: Boolean(process.chdir.disabled),
@@ -355,6 +356,22 @@ process.on("message", (msg) => {
 			send({ type: "command_reply", reqId, ok: true, data: { serviceTier: currentServiceTier } });
 			return;
 		}
+		if (cmd.type === "orchestration" && cmd.action === "stop") {
+			const target = cmd.target;
+			if (target.kind === "worker") {
+				activeDescendants = 0;
+				send({ type: "status", runState: "idle", leafId, activeDescendants });
+				send({
+					type: "command_reply",
+					reqId,
+					ok: true,
+					data: { action: "stop", stopped: true, scope: "worker", abortedIds: [target.workerId, `${target.workerId}-grandchild`] },
+				});
+				return;
+			}
+			send({ type: "command_reply", reqId, ok: true, data: { action: "stop", stopped: true, scope: target.kind } });
+			return;
+		}
 		if (cmd.type === "new_session" || cmd.type === "fork") {
 			const next = rotateSession();
 			send({ type: "status", runState: "idle", sessionId: next.sessionId, sessionFile: next.sessionFile, leafId, activeDescendants });
@@ -362,13 +379,6 @@ process.on("message", (msg) => {
 			return;
 		}
 		send({ type: "command_reply", reqId, ok: true, data: { command: cmd.type, leafId } });
-		return;
-	}
-
-	if (msg.type === "set_service_tier") {
-		currentServiceTier = msg.serviceTier;
-		send({ type: "status", runState: "idle", leafId, serviceTier: currentServiceTier, activeDescendants });
-		send({ type: "set_service_tier_reply", reqId: msg.reqId, ok: true, serviceTier: currentServiceTier });
 		return;
 	}
 
@@ -380,23 +390,6 @@ process.on("message", (msg) => {
 				Boolean(loadedConversationTools.mcp) !== Boolean(msg.conversationTools?.mcp) ||
 				Boolean(loadedConversationTools.web) !== Boolean(msg.conversationTools?.web));
 		send({ type: "conversation.update_tools_reply", reqId: msg.reqId, ok: true, needsRecycle });
-		return;
-	}
-
-	if (msg.type === "stop_task") {
-		const target = msg.target;
-		if (target.kind === "worker") {
-			activeDescendants = 0;
-			send({ type: "status", runState: "idle", leafId, activeDescendants });
-			send({
-				type: "stop_task_reply",
-				reqId: msg.reqId,
-				ok: true,
-				result: { stopped: true, scope: "worker", abortedIds: [target.workerId, `${target.workerId}-grandchild`] },
-			});
-			return;
-		}
-		send({ type: "stop_task_reply", reqId: msg.reqId, ok: true, result: { stopped: true, scope: target.kind } });
 		return;
 	}
 

@@ -7,9 +7,10 @@ import {
 	type CustomEntry,
 	type ExtensionAPI,
 	type ExtensionContext,
+	type ExtensionFactory,
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { resolveHostAgentDir } from "../runtime-registry.ts";
+import { createAgentHostContext, resolveHostAgentDir, type AgentHostContext } from "../host-context.ts";
 
 export interface TurnWorkItem {
 	toolName: string;
@@ -59,8 +60,8 @@ interface SpokesmanConfig {
 	invalid?: true;
 }
 
-const agentConfigDir = (): string => resolveHostAgentDir() ?? getAgentDir();
-const configPath = (): string => join(agentConfigDir(), "spokesman.json");
+const agentConfigDir = (host?: AgentHostContext): string => resolveHostAgentDir(host) ?? getAgentDir();
+const configPath = (host?: AgentHostContext): string => join(agentConfigDir(host), "spokesman.json");
 
 function validModelPattern(value: string): string | undefined {
 	if (/\p{Cc}/u.test(value)) return undefined;
@@ -262,8 +263,8 @@ function readSessionOverride(ctx: ExtensionContext): string | null | undefined {
 	return override;
 }
 
-async function readConfig(ctx?: ExtensionContext): Promise<SpokesmanConfig> {
-	const path = configPath();
+async function readConfig(ctx?: ExtensionContext, host?: AgentHostContext): Promise<SpokesmanConfig> {
+	const path = configPath(host);
 	try {
 		const parsed = JSON.parse(await readFile(path, "utf8")) as unknown;
 		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -281,8 +282,8 @@ async function readConfig(ctx?: ExtensionContext): Promise<SpokesmanConfig> {
 	return { default: undefined, mainModels: undefined, invalid: true };
 }
 
-async function writeConfig(next: { default?: string; mainModels?: string[] }): Promise<void> {
-	const path = configPath();
+async function writeConfig(next: { default?: string; mainModels?: string[] }, host?: AgentHostContext): Promise<void> {
+	const path = configPath(host);
 	if (!next.default && !next.mainModels?.length) {
 		await rm(path, { force: true });
 		return;
@@ -291,7 +292,7 @@ async function writeConfig(next: { default?: string; mainModels?: string[] }): P
 	if (next.default) payload.default = next.default;
 	if (next.mainModels?.length) payload.mainModels = next.mainModels;
 	const tmp = `${path}.${randomUUID()}.tmp`;
-	await mkdir(agentConfigDir(), { recursive: true });
+	await mkdir(agentConfigDir(host), { recursive: true });
 	try {
 		await writeFile(tmp, `${JSON.stringify(payload)}\n`, { flag: "wx", mode: 0o600 });
 		await rename(tmp, path);
@@ -392,7 +393,8 @@ async function callModel(
 	return undefined;
 }
 
-export default function spokesmanExtension(pi: ExtensionAPI): void {
+export function createModule(host: AgentHostContext = createAgentHostContext()): ExtensionFactory {
+	return function spokesmanExtension(pi: ExtensionAPI): void {
 	const warnedModels = new Set<string>();
 	let pendingRewrite: Omit<SpokesmanRewriteData, "targetEntryId"> | undefined;
 
@@ -480,7 +482,7 @@ export default function spokesmanExtension(pi: ExtensionAPI): void {
 
 		const override = readSessionOverride(ctx);
 		if (override === null) return undefined;
-		const configured = await readConfig(ctx);
+		const configured = await readConfig(ctx, host);
 		const activeSpec = override ?? configured.default;
 		if (!activeSpec) return undefined;
 
@@ -579,10 +581,10 @@ export default function spokesmanExtension(pi: ExtensionAPI): void {
 				return;
 			}
 			const raw = args.trim();
-			const configured = await readConfig(ctx);
+			const configured = await readConfig(ctx, host);
 			const refuseWrite = (): boolean => {
 				if (!configured.invalid) return false;
-				ctx.ui.notify(`Not writing ${configPath()}: the file is invalid. Fix or delete it, then retry.`, "warning");
+				ctx.ui.notify(`Not writing ${configPath(host)}: the file is invalid. Fix or delete it, then retry.`, "warning");
 				return true;
 			};
 
@@ -618,7 +620,7 @@ export default function spokesmanExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				if (refuseWrite()) return;
-				await writeConfig({ default: configured.default, mainModels });
+				await writeConfig({ default: configured.default, mainModels }, host);
 				ctx.ui.notify(`Spokesman now runs for main models: ${mainModels?.join(", ") ?? "all"}.`, "info");
 				return;
 			}
@@ -632,14 +634,14 @@ export default function spokesmanExtension(pi: ExtensionAPI): void {
 				}
 				if (rest.toLowerCase() === "off") {
 					if (refuseWrite()) return;
-					await writeConfig({ mainModels: configured.mainModels });
+					await writeConfig({ mainModels: configured.mainModels }, host);
 					ctx.ui.notify("Removed the default spokesman for new sessions.", "info");
 					return;
 				}
 				const spec = validModelSpec(rest);
 				if (!spec) { ctx.ui.notify(INVALID_MODEL_WARNING, "warning"); return; }
 				if (refuseWrite()) return;
-				await writeConfig({ default: spec, mainModels: configured.mainModels });
+				await writeConfig({ default: spec, mainModels: configured.mainModels }, host);
 				ctx.ui.notify(`Default spokesman set to ${spec}.`, "info");
 				return;
 			}
@@ -699,4 +701,9 @@ export default function spokesmanExtension(pi: ExtensionAPI): void {
 			ctx.ui.notify(`Spokesman set to ${spec} for this session.`, "info");
 		},
 	});
+	};
+}
+
+export default function spokesmanExtension(pi: ExtensionAPI): void {
+	createModule()(pi);
 }

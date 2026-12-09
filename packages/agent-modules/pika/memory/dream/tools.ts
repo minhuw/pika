@@ -30,7 +30,15 @@ const stagedResult = (run: DreamRun, position: number, summary: string): AgentTo
 });
 
 export function dreamTools(run: DreamRun): ToolDefinition[] {
-	return [recallSearchTool(), recallReadTool(), memoryReadTool({ recordUse: false }), dreamSaveTool(run), dreamForgetTool(run), dreamCommitTool(run)];
+	const host = run.options.host;
+	return [
+		recallSearchTool(host),
+		recallReadTool(host),
+		memoryReadTool(host, { recordUse: false }),
+		dreamSaveTool(run),
+		dreamForgetTool(run),
+		dreamCommitTool(run),
+	];
 }
 
 function refusal(run: DreamRun): string | undefined {

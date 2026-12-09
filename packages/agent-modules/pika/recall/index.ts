@@ -1,7 +1,8 @@
 import { basename } from "node:path";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { credentialsRegistry } from "../credentials.ts";
+import { type AgentHostContext, createAgentHostContext } from "../../host-context.ts";
+import { resolveRepository } from "../repository.ts";
 import { cwdOf, omitUndefined, raceTimeout } from "../util.ts";
 import { current, get, timing } from "./client.ts";
 import {
@@ -25,24 +26,21 @@ const readMode = ({ seq, fromTurn }: { seq?: number; fromTurn?: number }): "over
 	seq === undefined ? "overview" : fromTurn === undefined ? "entries" : seq === 0 ? "overview" : fromTurn === 0 ? "entries" : "conflict";
 
 async function currentProject(cwd: string): Promise<string> {
-	const resolver = credentialsRegistry().repository;
-	if (resolver) {
-		const info = await raceTimeout(Promise.resolve().then(() => resolver(cwd)).catch(() => undefined), timing.projectTimeoutMs, true);
-		if (typeof info?.project === "string" && info.project.trim()) return info.project;
-	}
+	const info = await raceTimeout(resolveRepository(cwd).catch(() => undefined), timing.projectTimeoutMs, true);
+	if (typeof info?.project === "string" && info.project.trim()) return info.project;
 	return basename(cwd) || cwd;
 }
 
 const scopedProject = async (cwd: string, params: { project?: string; scope?: string }) =>
 	params.project?.trim() || (params.scope === "project" ? await currentProject(cwd) : undefined);
 
-export default function recallExtension(pi: ExtensionAPI): void {
-	pi.registerTool(recallSearchTool());
-	pi.registerTool(recallReadTool());
-	pi.registerTool(recallHerderTool());
+export default function recallExtension(pi: ExtensionAPI, host: AgentHostContext = createAgentHostContext()): void {
+	pi.registerTool(recallSearchTool(host));
+	pi.registerTool(recallReadTool(host));
+	pi.registerTool(recallHerderTool(host));
 }
 
-export function recallSearchTool() {
+export function recallSearchTool(host: AgentHostContext = createAgentHostContext()) {
 	return defineTool({
 		name: "recall_search", label: "Recall Search",
 		description:
@@ -64,12 +62,15 @@ export function recallSearchTool() {
 			const query = params.query.trim();
 			if (!query) throw new Error("recall_search needs a non-empty query.");
 			const cwd = cwdOf(ctx);
-			current(cwd);
+			current(host, cwd);
 			const sort = params.sort ?? "relevance";
 			const limit = clamp(params.limit, 8, 1, 20);
 			const project = await scopedProject(cwd, params);
-			const search = new URLSearchParams({ q: query, group: "session", sort, limit: String(limit), exclude: ctx.sessionManager.getSessionId(), ...(project ? { project } : {}) });
-			const body = await get<{ items?: SearchGroup[] }>(cwd, `search?${search}`, { signal, missing: "the pika server has no search route (HTTP 404)." });
+			const body = await get<{ items?: SearchGroup[] }>(host, cwd, "/search", {
+				query: { q: query, group: "session", sort, limit, exclude: ctx.sessionManager.getSessionId(), ...(project ? { project } : {}) },
+				signal,
+				missing: "the pika server has no search route (HTTP 404).",
+			});
 			const groups = Array.isArray(body.items) ? body.items.slice(0, limit) : [];
 			return {
 				content: [{ type: "text", text: formatSearch(groups, { query, project, sort }) }],
@@ -79,7 +80,7 @@ export function recallSearchTool() {
 	});
 }
 
-export function recallReadTool() {
+export function recallReadTool(host: AgentHostContext = createAgentHostContext()) {
 	return defineTool({
 		name: "recall_read", label: "Recall Read",
 		description:
@@ -105,8 +106,12 @@ export function recallReadTool() {
 				const from = Math.max(0, seq - BEFORE);
 				const to = seq + AFTER;
 				const [session, entries] = await Promise.all([
-					get<SessionSummary>(cwd, `sessions/${id}`, { signal, missing }),
-					get<{ items?: Entry[] }>(cwd, `sessions/${id}/entries?${new URLSearchParams({ from: String(from), to: String(to), limit: String(to - from + 1) })}`, { signal, missing }),
+					get<SessionSummary>(host, cwd, `/sessions/${id}`, { signal, missing }),
+					get<{ items?: Entry[] }>(host, cwd, `/sessions/${id}/entries`, {
+						query: { from, to, limit: to - from + 1 },
+						signal,
+						missing,
+					}),
 				]);
 				const items = (Array.isArray(entries.items) ? entries.items : []).filter((e) => e.seq >= from && e.seq <= to);
 				const { text, next } = formatEntries({ session, entries: items, seq, from, to });
@@ -115,9 +120,9 @@ export function recallReadTool() {
 			}
 			const fromTurn = Math.max(0, Math.trunc(params.fromTurn ?? 0));
 			const [session, trace, turns] = await Promise.all([
-				get<SessionSummary>(cwd, `sessions/${id}`, { signal, missing }),
-				get<Trace>(cwd, `sessions/${id}/trace`, { signal, missing }),
-				readTurns(cwd, id, fromTurn, signal, missing),
+				get<SessionSummary>(host, cwd, `/sessions/${id}`, { signal, missing }),
+				get<Trace>(host, cwd, `/sessions/${id}/trace`, { signal, missing }),
+				readTurns(host, cwd, id, fromTurn, signal, missing),
 			]);
 			const total = Array.isArray(trace.turns) ? trace.turns.length : turns.count;
 			const { text, shown, next } = formatOverview({ session, turns: turns.items, total, trace, fromTurn });
@@ -127,7 +132,7 @@ export function recallReadTool() {
 	});
 }
 
-function recallHerderTool() {
+function recallHerderTool(host: AgentHostContext) {
 	return defineTool({
 		name: "recall_herder", label: "Recall Herder",
 		description:
@@ -145,15 +150,18 @@ function recallHerderTool() {
 			const runId = params.runId?.trim();
 			if (runId) {
 				const missing = `no recorded Herder run has id ${runId}; list runs with recall_herder().`;
-				const detail = await get<RunDetail>(cwd, `herder/runs/${encodeURIComponent(runId)}`, { signal, missing });
+				const detail = await get<RunDetail>(host, cwd, `/herder/runs/${encodeURIComponent(runId)}`, { signal, missing });
 				const { text, shown, next } = formatRun({ detail, fromEvent: Math.max(0, Math.trunc(params.fromEvent ?? 0)) });
 				return { content: [{ type: "text", text }], details: omitUndefined<RunDetails>({ runId, events: shown, next: next !== undefined ? { fromEvent: next } : undefined }) };
 			}
-			current(cwd);
+			current(host, cwd);
 			const limit = clamp(params.limit, 10, 1, 50);
 			const project = await scopedProject(cwd, params);
-			const search = new URLSearchParams({ limit: String(limit), ...(project ? { repo: project } : {}) });
-			const body = await get<{ items?: RunSummary[]; nextCursor?: string | null }>(cwd, `herder/runs?${search}`, { signal, missing: NO_RUNS });
+			const body = await get<{ items?: RunSummary[]; nextCursor?: string | null }>(host, cwd, "/herder/runs", {
+				query: { limit, ...(project ? { repo: project } : {}) },
+				signal,
+				missing: NO_RUNS,
+			});
 			const runs = Array.isArray(body.items) ? body.items.slice(0, limit) : [];
 			return {
 				content: [{ type: "text", text: formatRuns(runs, { project, more: typeof body.nextCursor === "string" && body.nextCursor !== "" }) }],
@@ -163,14 +171,24 @@ function recallHerderTool() {
 	});
 }
 
-async function readTurns(cwd: string, id: string, fromTurn: number, signal: AbortSignal | undefined, missing: string): Promise<{ items: Turn[]; count: number }> {
+async function readTurns(
+	host: AgentHostContext,
+	cwd: string,
+	id: string,
+	fromTurn: number,
+	signal: AbortSignal | undefined,
+	missing: string,
+): Promise<{ items: Turn[]; count: number }> {
 	const items: Turn[] = [];
 	let count = 0;
 	let size = 0;
 	let cursor: string | undefined;
 	for (let page = 0; page < TURN_PAGES; page++) {
-		const search = new URLSearchParams({ limit: String(TURN_PAGE), ...(cursor ? { cursor } : {}) });
-		const body = await get<{ items?: Turn[]; nextCursor?: string | null }>(cwd, `sessions/${id}/turns?${search}`, { signal, missing });
+		const body = await get<{ items?: Turn[]; nextCursor?: string | null }>(host, cwd, `/sessions/${id}/turns`, {
+			query: { limit: TURN_PAGE, ...(cursor ? { cursor } : {}) },
+			signal,
+			missing,
+		});
 		const turns = Array.isArray(body.items) ? body.items : [];
 		count += turns.length;
 		for (const turn of turns) {

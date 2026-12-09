@@ -1,60 +1,140 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo, Socket } from "node:net";
+import { createHash } from "node:crypto";
+import { resolve } from "node:path";
+import type { DaemonAgentHttpRequest, DaemonAgentHttpResponse } from "../../../host-context.ts";
+import { resolveRepository } from "../../repository.ts";
 
-export const TOKEN = "pika_test_token";
-export interface Recorded { method: string; path: string; query: URLSearchParams; authorization?: string; contentType?: string; body?: unknown }
-export interface Answer { status?: number; body?: unknown; delayMs?: number }
+export interface Recorded {
+	method: string;
+	path: string;
+	query: URLSearchParams;
+	body?: unknown;
+	cwd?: string;
+	resolveProjectScope?: boolean;
+}
+export interface Answer {
+	status?: number;
+	body?: unknown;
+	delayMs?: number;
+}
 export type Route = Answer | ((request: Recorded) => Answer);
 
-/** In-memory pika agent API server checking bearer tokens, read access, and `/api/health` features. */
+let nextPort = 42_000;
+
+/** In-memory mock of `/api/node/agent/*` delivered over `DaemonIpcBridge.agentHttp` (zero real sockets). */
 export class FakePika {
-	private server?: Server;
-	private readonly sockets = new Set<Socket>();
 	url = "";
 	features: string[] = ["relay", "agent"];
-	readonly tokens = new Set([TOKEN]);
+	authorized = true;
 	readAccess = true;
-	get agent() { return this.features.includes("agent"); }
+	unreachable: string | undefined;
 	readonly routes = new Map<string, Route>();
 	readonly requests: Recorded[] = [];
+	get agent() { return this.features.includes("agent"); }
 
 	async start(base = ""): Promise<this> {
-		this.server = createServer((req, res) => { void this.handle(req, res, base); });
-		this.server.on("connection", (s) => { this.sockets.add(s); s.on("close", () => this.sockets.delete(s)); });
-		await new Promise<void>((resolve) => this.server!.listen(0, "127.0.0.1", resolve));
-		this.url = `http://127.0.0.1:${(this.server.address() as AddressInfo).port}${base}`;
+		this.url = `http://127.0.0.1:${nextPort++}${base}`;
 		return this;
 	}
 
 	async stop(): Promise<void> {
-		for (const s of this.sockets) s.destroy();
-		await new Promise<void>((resolve) => (this.server ? this.server.close(() => resolve()) : resolve()));
+		this.unreachable = `could not reach ${this.url}: server stopped`;
 	}
 
-	requestsTo(path: string): Recorded[] { return this.requests.filter((r) => r.path === path); }
+	requestsTo(path: string): Recorded[] {
+		return this.requests.filter((r) => r.path === path);
+	}
 
-	private async handle(req: IncomingMessage, res: ServerResponse, base: string): Promise<void> {
-		const url = new URL(req.url ?? "/", "http://localhost");
-		const json = (status: number, body: unknown) => { res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(body)); };
-		const chunks: Buffer[] = [];
-		for await (const chunk of req) chunks.push(chunk as Buffer);
-		const raw = Buffer.concat(chunks).toString("utf8");
-		if (base && !url.pathname.startsWith(base)) return json(404, { error: "not_found" });
-		const path = url.pathname.slice(base.length);
-		if (path === "/api/health") return json(200, { ok: true, features: this.features });
-		if (!path.startsWith("/api/agent/v1/") || !this.agent) return json(404, { error: "not_found" });
+	async handleAgentHttp<T = unknown>(req: DaemonAgentHttpRequest): Promise<DaemonAgentHttpResponse<T>> {
+		if (req.signal?.aborted) {
+			return { ok: false, status: 0, errorKind: "aborted", error: "aborted" };
+		}
+		if (this.unreachable) {
+			return { ok: false, status: 0, errorKind: "network", error: `could not reach the pika server at ${this.url}: ${this.unreachable}.` };
+		}
+		const cleanPath = req.path.replace(/^\/+/, "");
+		const query = new URLSearchParams();
+		for (const [k, v] of Object.entries(req.query ?? {})) {
+			if (v !== undefined) query.set(k, String(v));
+		}
+		let body = req.body !== undefined ? structuredClone(req.body) : undefined;
+		let resolvedScopeKey: string | undefined;
+		let resolvedProjectName: string | undefined;
+
+		if (req.resolveProjectScope && req.cwd) {
+			const info = await resolveRepository(req.cwd).catch(() => ({ project: undefined, repository: undefined }));
+			resolvedScopeKey = info.repository
+				? `repo:${info.repository}`
+				: `local:node-test:${createHash("sha256").update(resolve(req.cwd)).digest("hex").slice(0, 16)}`;
+			resolvedProjectName = info.project;
+			if (req.method === "GET") {
+				if (!query.has("scopeKey") && resolvedScopeKey) query.set("scopeKey", resolvedScopeKey);
+				if (!query.has("projectName") && resolvedProjectName) query.set("projectName", resolvedProjectName);
+			} else if (body && typeof body === "object" && !Array.isArray(body)) {
+				const rec = body as Record<string, unknown>;
+				if (!rec.scopeKey && resolvedScopeKey) rec.scopeKey = resolvedScopeKey;
+				if (!rec.projectName && resolvedProjectName) rec.projectName = resolvedProjectName;
+			}
+		}
+
 		const recorded: Recorded = {
-			method: req.method ?? "GET", path: path.slice("/api/agent/v1/".length), query: url.searchParams,
-			authorization: req.headers.authorization, contentType: req.headers["content-type"], ...(raw ? { body: JSON.parse(raw) as unknown } : {}),
+			method: req.method,
+			path: cleanPath,
+			query,
+			...(body !== undefined ? { body } : {}),
+			...(req.cwd ? { cwd: req.cwd } : {}),
+			...(req.resolveProjectScope ? { resolveProjectScope: true } : {}),
 		};
 		this.requests.push(recorded);
-		const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
-		if (!token || !this.tokens.has(token)) return json(401, { error: "unauthorized" });
-		if (!this.readAccess) return json(403, { error: "read_access_denied" });
+
+		if (!this.agent) {
+			return { ok: false, status: 404, code: "not_found", body: { error: "not_found" } };
+		}
+		if (!this.authorized) {
+			return { ok: false, status: 401, code: "unauthorized", body: { error: "unauthorized" } };
+		}
+		if (!this.readAccess) {
+			return { ok: false, status: 403, code: "read_access_denied", body: { error: "read_access_denied" } };
+		}
+
 		const route = this.routes.get(`${recorded.method} ${recorded.path}`) ?? this.routes.get(recorded.path);
 		const answer = typeof route === "function" ? route(recorded) : route;
-		if (!answer) return json(404, { error: "not_found" });
-		if (answer.delayMs) await new Promise((resolve) => setTimeout(resolve, answer.delayMs));
-		if (!res.destroyed) json(answer.status ?? 200, answer.body ?? {});
+		if (!answer) {
+			return { ok: false, status: 404, code: "not_found", body: { error: "not_found" } };
+		}
+		if (answer.delayMs) {
+			const limit = req.timeoutMs !== undefined && req.timeoutMs > 0 ? Math.min(answer.delayMs, req.timeoutMs) : answer.delayMs;
+			const timedOut = req.timeoutMs !== undefined && req.timeoutMs > 0 && req.timeoutMs < answer.delayMs;
+			const aborted = await new Promise<boolean>((resolveDelay) => {
+				const onAbort = () => { clearTimeout(timer); resolveDelay(true); };
+				const timer = setTimeout(() => { req.signal?.removeEventListener("abort", onAbort); resolveDelay(false); }, limit);
+				req.signal?.addEventListener("abort", onAbort, { once: true });
+			});
+			if (aborted) return { ok: false, status: 0, errorKind: "aborted", error: "aborted" };
+			if (timedOut) {
+				const secs = Math.max(0.1, Math.round((req.timeoutMs! / 1000) * 10) / 10);
+				return { ok: false, status: 0, errorKind: "timeout", error: `could not reach the pika server at ${this.url}: no answer within ${secs} s.` };
+			}
+		}
+		if (req.signal?.aborted) {
+			return { ok: false, status: 0, errorKind: "aborted", error: "aborted" };
+		}
+		const status = answer.status ?? 200;
+		const payload = answer.body ?? {};
+		if (status >= 200 && status < 300) {
+			return {
+				ok: true,
+				status,
+				data: payload as T,
+				...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
+				...(resolvedProjectName ? { projectName: resolvedProjectName } : {}),
+			};
+		}
+		const obj = payload && typeof payload === "object" && !Array.isArray(payload) ? (payload as Record<string, unknown>) : {};
+		return {
+			ok: false,
+			status,
+			body: obj,
+			...(typeof obj.error === "string" ? { code: obj.error } : {}),
+		};
 	}
 }

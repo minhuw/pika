@@ -1,17 +1,26 @@
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
-import { getHostConfig, RUNTIME_REGISTRY_KEYS, type RuntimeHostConfig } from "../runtime-registry.ts";
-import { isRecord, omitUndefined } from "./util.ts";
+import type { AgentHostConfig, AgentHostContext, DaemonIpcBridge } from "../host-context.ts";
+import { isRecord, omitUndefined, withoutCredentials } from "./util.ts";
 
-export const HOST_CONFIG_KEY = RUNTIME_REGISTRY_KEYS.hostConfig;
-export type PikaHostConfig = RuntimeHostConfig;
+export type PikaHostConfig = AgentHostConfig;
 
-export interface PikaConfig { url: string; token: string; exclude: string[]; spoolDir?: string }
+export interface PikaConfig {
+	serverUrl?: string;
+	exclude: string[];
+}
+
 export type ConfigResult =
 	| { enabled: true; config: PikaConfig }
-	| { enabled: false; reason: string; url?: string; unconfigured?: true };
+	| { enabled: false; reason: string; serverUrl?: string; unconfigured?: true };
+
 export interface MemorySettings { autoDream: boolean; dreamIdleMinutes: number; dreamModel?: string }
 export interface RelaySettings { sideAnswers: boolean; sideAnswerSeconds: number }
+
+export type DaemonAccessResult =
+	| { ok: true; daemon: DaemonIpcBridge; config: PikaConfig; serverUrl: string }
+	| { ok: false; kind: "disabled"; cause: string }
+	| { ok: false; kind: "unconfigured" | "excluded"; cause?: undefined };
 
 const MAX_TIMER_MS = 2 ** 31 - 1;
 export const MAX_DREAM_IDLE_MINUTES = Math.floor(MAX_TIMER_MS / 60_000);
@@ -23,42 +32,52 @@ const strList = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string =>
 const bounded = (v: unknown, min: number, exclusive: boolean, max: number, fallback: number): number =>
 	typeof v === "number" && Number.isFinite(v) && (exclusive ? v > min : v >= min) ? Math.min(v, max) : fallback;
 
-/** Loads Pika runtime config strictly from `getHostConfig()`, respecting `PIKA_DISABLED=1`. */
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): ConfigResult {
-	const hostConfig = getHostConfig();
-	if (hostConfig === undefined) {
-		if (env.PIKA_DISABLED === "1") return { enabled: false, reason: "PIKA_DISABLED=1 is set" };
-		return { enabled: false, reason: "no host-config provided by pika-node", unconfigured: true };
-	}
-
-	const rawUrl = str(hostConfig.url);
-	const token = str(hostConfig.token);
-	const nodeHome = str(hostConfig.nodeHome);
+/** Loads Pika worker runtime config from `host` (zero credentials / zero `pkn_`), respecting `PIKA_DISABLED=1`. */
+export function loadConfig(host?: AgentHostContext, env: NodeJS.ProcessEnv = process.env): ConfigResult {
+	const hostConfig = host?.config;
+	const rawUrl = str(hostConfig?.serverUrl);
 	let validUrl: string | undefined;
 	let urlError: string | undefined;
 	if (rawUrl) {
 		try { validUrl = normalizeUrl(rawUrl); } catch (error) { urlError = (error as Error).message; }
 	}
-	const safeUrl = validUrl ? { url: validUrl } : {};
+	const safeUrl = validUrl ? { serverUrl: validUrl } : {};
 
 	if (env.PIKA_DISABLED === "1") return { enabled: false, reason: "PIKA_DISABLED=1 is set", ...safeUrl };
-	if (hostConfig.disabled === true) return { enabled: false, reason: "disabled by host-config", ...safeUrl };
-	if (!rawUrl || !token) return { enabled: false, reason: "no server url and token configured in host-config", ...safeUrl, unconfigured: true };
+	if (hostConfig?.disabled === true) return { enabled: false, reason: "disabled by host-config", ...safeUrl };
 	if (urlError !== undefined) return { enabled: false, reason: `invalid server url in host-config: ${urlError}` };
+	if (!host?.daemon) return { enabled: false, reason: "no daemon IPC bridge provided by pika-node", ...safeUrl, unconfigured: true };
 
 	return {
 		enabled: true,
 		config: omitUndefined({
-			url: validUrl!,
-			token,
-			exclude: strList(hostConfig.exclude),
-			spoolDir: str(hostConfig.spoolDir) || (nodeHome ? join(nodeHome, "pika") : undefined),
+			serverUrl: validUrl,
+			exclude: strList(hostConfig?.exclude),
 		}),
 	};
 }
 
-export function loadMemorySettings(): MemorySettings {
-	const raw = getHostConfig()?.memory;
+export function checkDaemonAccess(host: AgentHostContext | undefined, cwd: string, env: NodeJS.ProcessEnv = process.env): DaemonAccessResult {
+	const cfg = loadConfig(host, env);
+	if (!cfg.enabled) {
+		return cfg.unconfigured
+			? { ok: false, kind: "unconfigured" }
+			: { ok: false, kind: "disabled", cause: withoutCredentials(cfg.reason) };
+	}
+	if (isExcluded(cwd, cfg.config.exclude)) return { ok: false, kind: "excluded" };
+	return { ok: true, daemon: host!.daemon!, config: cfg.config, serverUrl: cfg.config.serverUrl ?? "pika server" };
+}
+
+export function requireDaemonAccess(host: AgentHostContext | undefined, cwd: string, feature: string): { daemon: DaemonIpcBridge; serverUrl: string } {
+	const access = checkDaemonAccess(host, cwd);
+	if (access.ok) return { daemon: access.daemon, serverUrl: access.serverUrl };
+	if (access.kind === "disabled") throw new Error(`${feature} is off because pika is disabled: ${access.cause}. Tell the user; /pika shows why.`);
+	if (access.kind === "unconfigured") throw new Error(`${feature} needs pika-node connected to a pika server, and it is not configured.`);
+	throw new Error(`pika's exclude list covers this session's working directory (${cwd}), so ${feature} is off in this session.`);
+}
+
+export function loadMemorySettings(host?: AgentHostContext): MemorySettings {
+	const raw = host?.config.memory;
 	const { autoDream, dreamIdleMinutes, dreamModel } = isRecord(raw) ? raw : {};
 	const model = str(dreamModel);
 	const slash = model.indexOf("/");
@@ -69,8 +88,8 @@ export function loadMemorySettings(): MemorySettings {
 	});
 }
 
-export function loadRelaySettings(): RelaySettings {
-	const raw = getHostConfig()?.relay;
+export function loadRelaySettings(host?: AgentHostContext): RelaySettings {
+	const raw = host?.config.relay;
 	const { sideAnswers, sideAnswerSeconds } = isRecord(raw) ? raw : {};
 	return {
 		sideAnswers: typeof sideAnswers === "boolean" ? sideAnswers : RELAY_DEFAULTS.sideAnswers,

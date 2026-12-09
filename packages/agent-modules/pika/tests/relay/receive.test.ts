@@ -44,6 +44,7 @@ it("acknowledges a message pushed again without delivering it twice, across a re
 	const pushDup = async (n: number) => { s.relay.push(id, { id: messageId, text: "only once" }); await waitFor(() => s.relay.acks(id).filter((a) => a === messageId).length === n, 5_000, `ack #${n}`); };
 	await pushDup(2);
 	s.relay.terminateAll();
+	await h.ask("/relay on");
 	await waitFor(() => s.welcomed(id).length === 2, 10_000, "reconnect");
 	await pushDup(3);
 	const file = h.session.sessionFile!;
@@ -108,6 +109,7 @@ it("neither records nor acknowledges a message whose delivery failed, so its nex
 	expect([s.relay.acks(h.id), customEntries(h, RECEIVED_TYPE)]).toEqual([[], []]);
 	failing = false;
 	s.relay.terminateAll();
+	await h.ask("/relay on");
 	await waitFor(() => s.welcomed(h.id).length === 2, 10_000, "reconnect");
 	await s.pushReply(h, { id: messageId, text: "try again" }, "got it");
 	expect([customEntries(h, RECEIVED_TYPE).length, relayMsgs(h).length]).toEqual([1, 1]);

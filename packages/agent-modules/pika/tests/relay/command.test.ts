@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { relaySuite, setCredentials, setReplies, sleep, texts, waitOffline, waitOnline, waitReply } from "./support/runtime.ts";
+import { relaySuite, setReplies, sleep, texts, waitOffline, waitOnline, waitReply } from "./support/runtime.ts";
 
 const s = relaySuite();
 
@@ -43,22 +43,19 @@ it("/relay off disconnects for the session's lifetime and /relay on reconnects",
 	const a = await s.noted();
 	expect(await a.note("/relay off")).toEqual({ type: "info", message: "Relay is off for this session: it is offline and receives no messages. /relay on reconnects it." });
 	await waitOffline(s.relay, a.id);
-	setCredentials(s.relay.url, { token: "relay-test-token" });
-	s.relay.tokens.add("another");
-	setCredentials(s.relay.url, { token: "another" });
-	await sleep(300);
+	await sleep(150);
 	expect([s.relay.upgrades.length, (await a.note()).message, await a.note("/relay on")]).toEqual([
 		1, `Relay is offline: relay is off for this session (/relay off); /relay on reconnects it.\nServer: ${s.relay.url}\nThis session: ${a.id}`,
 		{ type: "info", message: "Relay is on for this session; /relay shows the connection." },
 	]);
 	await waitOnline(s.relay, a.id);
 	await a.ask("/relay on");
-	await sleep(200);
-	expect([s.relay.upgrades.at(-1)!.authorization, s.relay.upgrades.length]).toEqual(["Bearer another", 2]);
+	await sleep(100);
+	expect(s.relay.upgrades.length).toBe(2);
 });
 
 it("/relay on says why a session stays offline, and unknown subcommands show the usage", async () => {
-	setCredentials(undefined);
+	s.workspace.disableDaemon();
 	const h = await s.noted({ waitOnline: false });
 	expect(await h.note("/relay on")).toEqual({ type: "warning", message: "Relay stays offline: pika is not configured or is disabled." });
 	const usage = { type: "error", message: "Usage: /relay [status|send <sessionId> <text>|rooms|join <room> [topic]|leave <room>|represent <room>|represent off [<room>]|log|side [on|off]|off|on]" };
