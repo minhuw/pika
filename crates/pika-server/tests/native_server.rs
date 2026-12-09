@@ -134,7 +134,7 @@ async fn password_login_cookies_csrf_and_pkce_owner_token_boundary() {
     let code = loc.split("code=").nth(1).unwrap().split('&').next().unwrap();
 
     let (st, _, tok_body) = send_json(
-        &app, Method::POST, "/app/api/v1/auth/clients/token", &[],
+        &app, Method::POST, "/app/auth/clients/token", &[],
         &json!({ "code": code, "code_verifier": verifier, "redirect_uri": redirect }),
     )
     .await;
@@ -179,7 +179,7 @@ async fn gzip_ingest_read_search_memory_publishing_and_body_limit() {
     let dev_auth = format!("Bearer {node_token}");
 
     let (st, _, _) = send(
-        &app, Method::POST, "/api/ingest/v1/batch",
+        &app, Method::POST, "/api/node/ingest/batch",
         &[("authorization", &dev_auth), ("content-type", "application/json")],
         vec![b'x'; 70 * 1024],
     )
@@ -210,7 +210,7 @@ async fn gzip_ingest_read_search_memory_publishing_and_body_limit() {
     let gz_bytes = gz.finish().unwrap();
 
     let (st, _, resp_bytes) = send(
-        &app, Method::POST, "/api/ingest/v1/batch",
+        &app, Method::POST, "/api/node/ingest/batch",
         &[("authorization", &dev_auth), ("content-type", "application/json"), ("content-encoding", "gzip")],
         gz_bytes,
     )
@@ -226,7 +226,7 @@ async fn gzip_ingest_read_search_memory_publishing_and_body_limit() {
     assert_eq!(st, StatusCode::OK);
     assert!(!json_body(&body)["items"].as_array().unwrap().is_empty());
 
-    let (st, _, body) = send(&app, Method::GET, "/api/public/v1/sessions", &[], vec![]).await;
+    let (st, _, body) = send(&app, Method::GET, "/api/public/sessions", &[], vec![]).await;
     assert_eq!(st, StatusCode::OK);
     assert!(json_body(&body)["items"].as_array().unwrap().is_empty());
 
@@ -236,7 +236,7 @@ async fn gzip_ingest_read_search_memory_publishing_and_body_limit() {
         StatusCode::OK
     );
 
-    let (st, _, body) = send(&app, Method::GET, "/api/public/v1/sessions/sess-native-1/entries", &[], vec![]).await;
+    let (st, _, body) = send(&app, Method::GET, "/api/public/sessions/sess-native-1/entries", &[], vec![]).await;
     assert_eq!(st, StatusCode::OK);
     assert!(!String::from_utf8_lossy(&body).contains("sk-ant-api03-1234567890abcdef"), "secret leaked in public view");
 
@@ -369,7 +369,7 @@ async fn bots_native_server_vault_webhooks_and_ws_sync() {
     let (n2_id, n2_tok) = (n2["id"].as_str().unwrap().to_owned(), n2["token"].as_str().unwrap().to_owned());
 
     // Connect node 1 via real WebSocket
-    let mut n1_ws = common::connect_bearer_ws(addr, "/api/node/v1/connect?v=2", &n1_tok).await;
+    let mut n1_ws = common::connect_bearer_ws(addr, "/api/node/ws", &n1_tok).await;
     common::ws_send_json(&mut n1_ws, &json!({ "type": "hello", "host": "studio.local", "version": "0.2.0" })).await;
     assert_eq!(common::next_json(&mut n1_ws).await["type"], "welcome");
 
@@ -410,7 +410,7 @@ async fn bots_native_server_vault_webhooks_and_ws_sync() {
     let (st, _, ing_bytes) = send(
         &app,
         Method::POST,
-        &format!("/api/webhooks/v1/{hook_id}"),
+        &format!("/api/public/webhooks/{hook_id}"),
         &[
             ("content-type", "application/json"),
             ("x-hub-signature-256", &sig),
@@ -426,7 +426,7 @@ async fn bots_native_server_vault_webhooks_and_ws_sync() {
     assert_eq!((&wh_frame["type"], &wh_frame["delivery"]["eventName"]), (&json!("bot_webhook"), &json!("pull_request")));
 
     // Node 2 cannot sync node 1's bot
-    let (st, _, n2_sync) = send(&app, Method::GET, "/api/node-sync/v1/bots", &[("authorization", &format!("Bearer {n2_tok}"))], vec![]).await;
+    let (st, _, n2_sync) = send(&app, Method::GET, "/api/node/sync/bots", &[("authorization", &format!("Bearer {n2_tok}"))], vec![]).await;
     assert_eq!(st, StatusCode::OK);
     assert!(json_body(&n2_sync)["bots"].as_array().unwrap().is_empty());
 
@@ -435,7 +435,7 @@ async fn bots_native_server_vault_webhooks_and_ws_sync() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(common::next_json(&mut n1_ws).await["type"], "bot_sync");
 
-    let (st, _, n2_sync2) = send(&app, Method::GET, "/api/node-sync/v1/bots", &[("authorization", &format!("Bearer {n2_tok}"))], vec![]).await;
+    let (st, _, n2_sync2) = send(&app, Method::GET, "/api/node/sync/bots", &[("authorization", &format!("Bearer {n2_tok}"))], vec![]).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(json_body(&n2_sync2)["bots"][0]["id"], bot_id);
 

@@ -1,5 +1,5 @@
-//! Derived session projections, tool/priced-call tables, session links, Herder runs/steps,
-//! documents, and daily activity/tool/command rollups.
+//! Derived session projections, tool/priced-call tables, session links, dynamic visibility/dream
+//! queries, Herder runs/steps (with inline `goal_md`/`plan_md`), and daily activity/tool/command rollups.
 
 use std::collections::BTreeSet;
 
@@ -8,7 +8,94 @@ use anyhow::Result;
 use crate::sql_params;
 use crate::traits::{MetaRead, MetaReadExt, MetaTx, assert_bind_limit};
 
-use super::{assert_priced_calls_bound, assert_row_bound, chunk_params, tuple_placeholders};
+use super::{assert_priced_calls_bound, chunk_params, tuple_placeholders};
+
+/// Cycle-safe recursive SQL subquery returning all hidden external session IDs (`sessions.id`):
+/// explicit `hidden_sessions` roots, `memory-dream` linked sessions, and all descendants thereof.
+pub const HIDDEN_SESSION_IDS_SQL: &str = "WITH RECURSIVE _hs(id) AS (
+    SELECT id FROM hidden_sessions
+    UNION
+    SELECT s.id FROM session_links l JOIN sessions s ON s.sid = l.sid WHERE l.agent_type = 'memory-dream'
+    UNION
+    SELECT c.id FROM sessions c JOIN _hs h ON c.parent_session_id = h.id
+) SELECT id FROM _hs";
+
+/// Returns `true` iff `ext_id` (or any cycle-safe `parent_session_id` ancestor) is in
+/// `hidden_sessions` or has a `memory-dream` `session_links` row.
+pub fn is_session_hidden(r: &dyn MetaRead, ext_id: &str) -> Result<bool> {
+    r.exists(
+        "WITH RECURSIVE anc(id) AS (
+            SELECT ?1
+            UNION
+            SELECT s.parent_session_id FROM sessions s JOIN anc a ON s.id = a.id
+            WHERE s.parent_session_id IS NOT NULL
+         )
+         SELECT 1 FROM anc
+         WHERE EXISTS(SELECT 1 FROM hidden_sessions h WHERE h.id = anc.id)
+            OR EXISTS(
+                SELECT 1 FROM sessions s
+                JOIN session_links l ON l.sid = s.sid
+                WHERE s.id = anc.id AND l.agent_type = 'memory-dream'
+            )
+         LIMIT 1",
+        sql_params!(ext_id),
+    )
+}
+
+/// Returns `true` iff `sid` (or any cycle-safe `parent_session_id` ancestor) has a
+/// `memory-dream` `session_links` row.
+pub fn is_session_dream(r: &dyn MetaRead, sid: i64) -> Result<bool> {
+    r.exists(
+        "WITH RECURSIVE anc(id) AS (
+            SELECT id FROM sessions WHERE sid = ?1
+            UNION
+            SELECT s.parent_session_id FROM sessions s JOIN anc a ON s.id = a.id
+            WHERE s.parent_session_id IS NOT NULL
+         )
+         SELECT 1 FROM anc
+         JOIN sessions s ON s.id = anc.id
+         JOIN session_links l ON l.sid = s.sid
+         WHERE l.agent_type = 'memory-dream'
+         LIMIT 1",
+        sql_params!(sid),
+    )
+}
+
+/// Returns `true` iff external session `ext_id` (or any cycle-safe `parent_session_id` ancestor)
+/// has a `memory-dream` `session_links` row.
+pub fn is_session_dream_by_id(r: &dyn MetaRead, ext_id: &str) -> Result<bool> {
+    r.exists(
+        "WITH RECURSIVE anc(id) AS (
+            SELECT ?1
+            UNION
+            SELECT s.parent_session_id FROM sessions s JOIN anc a ON s.id = a.id
+            WHERE s.parent_session_id IS NOT NULL
+         )
+         SELECT 1 FROM anc
+         JOIN sessions s ON s.id = anc.id
+         JOIN session_links l ON l.sid = s.sid
+         WHERE l.agent_type = 'memory-dream'
+         LIMIT 1",
+        sql_params!(ext_id),
+    )
+}
+
+/// Lists `(sid, max_line_count)` for `root_id` and all its recorded cycle-safe descendants.
+pub fn list_session_subtree_sids(r: &dyn MetaRead, root_id: &str) -> Result<Vec<(i64, i64)>> {
+    r.query_map(
+        "WITH RECURSIVE sub(id) AS (
+            SELECT ?1
+            UNION
+            SELECT c.id FROM sessions c JOIN sub p ON c.parent_session_id = p.id
+         )
+         SELECT s.sid, MAX(COALESCE(st.line_count, 0), COALESCE(s.entry_count, 0))
+         FROM sub
+         JOIN sessions s ON s.id = sub.id
+         LEFT JOIN streams st ON st.id = s.sid",
+        sql_params!(root_id),
+        |row| Ok((row.col(0)?, row.col(1)?)),
+    )
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionCatalogRow {
@@ -47,7 +134,7 @@ macro_rules! session_upsert_sql {
     ($cost_expr:literal) => {
         concat!(
             "INSERT INTO sessions (
-                sid, id, device, kind, project, project_key, cwd, name, title, first_prompt, version, header_parent,
+                sid, id, node_id, kind, project, project_key, cwd, name, title, first_prompt, version, header_parent,
                 started_at, last_at, entry_count, turn_count, models, input, output, cache_read, cache_write,
                 cost, parent_session_id, link, is_child_link, child_count, herder_run_id, repository, price_gen
              ) VALUES (
@@ -389,6 +476,8 @@ pub struct HerderRunCatalogRow {
     pub verdict: Option<String>,
     pub goal_sha256: Option<String>,
     pub plan_sha256: Option<String>,
+    pub goal_md: Option<String>,
+    pub plan_md: Option<String>,
     pub goal_approved: bool,
     pub delivered: bool,
     pub finished_status: Option<String>,
@@ -401,17 +490,20 @@ pub struct HerderRunCatalogRow {
 pub fn upsert_herder_run(tx: &mut dyn MetaTx, r: &HerderRunCatalogRow) -> Result<()> {
     tx.execute(
         "INSERT INTO herder_runs (
-            rid, run_id, device, repo, project_key, repo_path, title, base, session_id, status,
-            verdict, goal_sha256, plan_sha256, goal_approved, delivered, finished_status,
+            rid, run_id, node_id, repo, project_key, repo_path, title, base, session_id, status,
+            verdict, goal_sha256, plan_sha256, goal_md, plan_md, goal_approved, delivered, finished_status,
             started_at, last_at, event_count, step_count
          ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
          )
          ON CONFLICT(rid) DO UPDATE SET
             repo = excluded.repo, project_key = excluded.project_key, repo_path = excluded.repo_path,
             title = excluded.title, base = excluded.base, session_id = excluded.session_id,
             status = excluded.status, verdict = excluded.verdict, goal_sha256 = excluded.goal_sha256,
-            plan_sha256 = excluded.plan_sha256, goal_approved = excluded.goal_approved,
+            plan_sha256 = excluded.plan_sha256,
+            goal_md = COALESCE(excluded.goal_md, herder_runs.goal_md),
+            plan_md = COALESCE(excluded.plan_md, herder_runs.plan_md),
+            goal_approved = excluded.goal_approved,
             delivered = excluded.delivered, finished_status = excluded.finished_status,
             started_at = excluded.started_at, last_at = excluded.last_at,
             event_count = excluded.event_count, step_count = excluded.step_count",
@@ -429,6 +521,8 @@ pub fn upsert_herder_run(tx: &mut dyn MetaTx, r: &HerderRunCatalogRow) -> Result
             r.verdict.as_deref(),
             r.goal_sha256.as_deref(),
             r.plan_sha256.as_deref(),
+            r.goal_md.as_deref(),
+            r.plan_md.as_deref(),
             r.goal_approved,
             r.delivered,
             r.finished_status.as_deref(),
@@ -437,6 +531,29 @@ pub fn upsert_herder_run(tx: &mut dyn MetaTx, r: &HerderRunCatalogRow) -> Result
             r.event_count,
             r.step_count,
         ),
+    )?;
+    Ok(())
+}
+
+/// Persists inline `goal_md` / `plan_md` onto an existing (or drafting) `herder_runs` row.
+pub fn upsert_herder_run_docs(
+    tx: &mut dyn MetaTx,
+    rid: i64,
+    run_id: &str,
+    node_id: &str,
+    goal_md: Option<&str>,
+    plan_md: Option<&str>,
+) -> Result<()> {
+    if goal_md.is_none() && plan_md.is_none() {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO herder_runs (rid, run_id, node_id, status, goal_md, plan_md)
+         VALUES (?1, ?2, ?3, 'drafting', ?4, ?5)
+         ON CONFLICT(rid) DO UPDATE SET
+            goal_md = COALESCE(excluded.goal_md, herder_runs.goal_md),
+            plan_md = COALESCE(excluded.plan_md, herder_runs.plan_md)",
+        sql_params!(rid, run_id, node_id, goal_md, plan_md),
     )?;
     Ok(())
 }
@@ -491,71 +608,6 @@ pub fn upsert_herder_step(tx: &mut dyn MetaTx, s: &HerderStepCatalogRow) -> Resu
         ),
     )?;
     Ok(())
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DocumentCatalogRow {
-    pub key: String,
-    pub kind: String,
-    pub run_id: Option<String>,
-    pub device: String,
-    pub inline_content: Option<String>,
-    pub object_key: Option<String>,
-    pub object_bytes: u64,
-    pub sha256: String,
-    pub updated_at: i64,
-}
-
-/// Upserts a document iff `sha256` differs. Returns any previously stored `object_key`
-/// that was replaced and should be scheduled for retirement.
-pub fn upsert_document(tx: &mut dyn MetaTx, d: &DocumentCatalogRow) -> Result<Option<String>> {
-    let approx = d.key.len()
-        + d.kind.len()
-        + d.run_id.as_deref().map_or(0, str::len)
-        + d.device.len()
-        + d.inline_content.as_deref().map_or(0, str::len)
-        + d.object_key.as_deref().map_or(0, str::len)
-        + d.sha256.len()
-        + 64;
-    assert_row_bound("documents", approx)?;
-
-    let old_object = match tx.query_opt(
-        "SELECT sha256, object_key FROM documents WHERE key = ?1",
-        sql_params!(&d.key),
-    )? {
-        Some(row) => {
-            if row.get_str(0)? == d.sha256 {
-                return Ok(None);
-            }
-            row.get_opt_str(1)?
-                .filter(|prev| Some(*prev) != d.object_key.as_deref())
-                .map(str::to_owned)
-        }
-        None => None,
-    };
-
-    tx.execute(
-        "INSERT INTO documents (key, kind, run_id, device, inline_content, object_key, object_bytes, sha256, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(key) DO UPDATE SET
-            kind = excluded.kind, run_id = excluded.run_id, device = excluded.device,
-            inline_content = excluded.inline_content, object_key = excluded.object_key,
-            object_bytes = excluded.object_bytes, sha256 = excluded.sha256,
-            updated_at = excluded.updated_at
-         WHERE documents.sha256 != excluded.sha256",
-        sql_params!(
-            &d.key,
-            &d.kind,
-            d.run_id.as_deref(),
-            &d.device,
-            d.inline_content.as_deref(),
-            d.object_key.as_deref(),
-            i64::try_from(d.object_bytes)?,
-            &d.sha256,
-            d.updated_at,
-        ),
-    )?;
-    Ok(old_object)
 }
 
 pub fn get_session_day_agg(

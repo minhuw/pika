@@ -650,8 +650,12 @@ impl WorkerHarness {
     }
 
     pub async fn connect_relay_v2(&mut self, node_token: &str) -> String {
-        let cid = self.ws_connect("/api/relay/v2/connect", &format!("Bearer {node_token}")).await;
-        assert_eq!(self.ws.take_inbox_json(&cid)[0]["type"], "welcome");
+        let cid = self.ws_connect("/api/node/ws", &format!("Bearer {node_token}")).await;
+        let frames = self.send_ws(
+            &cid,
+            json!({ "type": "hello", "host": "test.local", "version": "0.2.0" }),
+        );
+        assert_eq!(frames[0]["type"], "welcome");
         cid
     }
 
@@ -665,7 +669,7 @@ impl WorkerHarness {
     }
 
     pub async fn ingest_batch(&mut self, auth: &str, body: Value) -> HttpResponse {
-        self.post_json("/api/ingest/v1/batch", vec![("authorization", auth)], body).await
+        self.post_json("/api/node/ingest/batch", vec![("authorization", auth)], body).await
     }
 
     pub async fn ingest_session(

@@ -1,11 +1,9 @@
 //! RFC-004 Phase 1 unified `pkn_` node lifecycle, cookie-only `pkt_` join tickets,
 //! and RFC-005 Phase 2 owner-only TURN/ICE issuance.
 
-use std::collections::BTreeMap;
-
 use pika_core::catalog::{
-    JoinTicketRow, NodeRow, claim_join_ticket, get_blob_setting, get_join_ticket, get_node_by_id,
-    insert_join_ticket, insert_node, prune_expired_join_tickets, set_blob_setting,
+    JoinTicketRow, NodeRow, claim_join_ticket, consume_rate_limit, get_join_ticket, get_node_by_id,
+    insert_join_ticket, insert_node, prune_expired_join_tickets,
 };
 use pika_core::traits::{Clock, IdGen, Meta, SqlVal};
 use pika_core::util::{base64_decode, base64url_encode, format_iso_ms, sha256_hex};
@@ -14,8 +12,8 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::{
     AuthError, DEFAULT_STUN_URL, JOIN_IDEMPOTENCY_MS, JOIN_TICKET_MAX_ACTIVE, JOIN_TICKET_PREFIX,
-    JOIN_TICKET_TTL_MS, NODE_TOKEN_PREFIX, OwnerPrincipal, RTC_ICE_MAX_PER_HOUR, RTC_ICE_TTL_SECS,
-    RTC_ICE_WINDOW_MS, SETTING_JOIN_TICKET_META, SETTING_RTC_ICE_LIMITS, uuid_v4,
+    JOIN_TICKET_TTL_MS, NODE_TOKEN_PREFIX, OwnerPrincipal, RL_RTC_ICE, RTC_ICE_MAX_PER_HOUR,
+    RTC_ICE_TTL_SECS, RTC_ICE_WINDOW_MS, uuid_v4,
 };
 use crate::crypto::{hmac_sha1, verify_p256_spki_sha256};
 
@@ -216,15 +214,6 @@ pub struct JoinTicketIssued {
     pub expires_at_ms: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredJoinTicketMeta {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    admin_client: Option<JoinTicketAdminClient>,
-    expires_at: i64,
-}
-
 /// Mints a short-lived `pkt_<43_chars>` join ticket (`10 min` TTL, max `16` active).
 /// Strictly requires interactive owner cookie auth (`Bearer pko_` returns `403` unconditionally).
 pub fn create_join_ticket<M: Meta>(
@@ -274,6 +263,12 @@ pub fn create_join_ticket<M: Meta>(
     let token_hash = sha256_hex(ticket.as_bytes());
     let token_hash_c = token_hash.clone();
 
+    let admin_client_json = clean_admin
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| AuthError::new(500, "internal_error"))?;
+
     let inserted = meta
         .tx(|tx| {
             let _ = prune_expired_join_tickets(tx, now)?;
@@ -294,27 +289,13 @@ pub fn create_join_ticket<M: Meta>(
                     token_hash: token_hash_c.clone(),
                     expires_at,
                     created_at: now,
+                    name: clean_name.clone(),
+                    admin_client_json: admin_client_json.clone(),
                     claimed_node_spki_hash: None,
                     claimed_response_json: None,
                     claimed_at: None,
                 },
             )?;
-            let mut meta_map: BTreeMap<String, StoredJoinTicketMeta> =
-                get_blob_setting(tx, SETTING_JOIN_TICKET_META)?
-                    .and_then(|b| serde_json::from_slice(&b).ok())
-                    .unwrap_or_default();
-            meta_map.retain(|_, v| v.expires_at + JOIN_IDEMPOTENCY_MS > now);
-            if clean_name.is_some() || clean_admin.is_some() {
-                meta_map.insert(
-                    token_hash_c,
-                    StoredJoinTicketMeta {
-                        name: clean_name,
-                        admin_client: clean_admin,
-                        expires_at,
-                    },
-                );
-            }
-            set_blob_setting(tx, SETTING_JOIN_TICKET_META, &serde_json::to_vec(&meta_map)?)?;
             Ok(true)
         })
         .map_err(|_| AuthError::new(500, "internal_error"))?;
@@ -430,19 +411,16 @@ pub fn redeem_join_ticket<M: Meta>(
                 return Ok(Err((401u16, "ticket_expired")));
             }
 
-            let mut meta_map: BTreeMap<String, StoredJoinTicketMeta> =
-                get_blob_setting(tx, SETTING_JOIN_TICKET_META)?
-                    .and_then(|b| serde_json::from_slice(&b).ok())
-                    .unwrap_or_default();
-            let stored_meta = meta_map.remove(&token_hash);
-            meta_map.retain(|_, v| v.expires_at + JOIN_IDEMPOTENCY_MS > now);
-            set_blob_setting(tx, SETTING_JOIN_TICKET_META, &serde_json::to_vec(&meta_map)?)?;
+            let stored_admin: Option<JoinTicketAdminClient> = row
+                .admin_client_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
 
             let final_name = req_name
-                .or_else(|| stored_meta.as_ref().and_then(|m| m.name.clone()))
+                .or(row.name)
                 .or_else(|| req_host.clone())
                 .unwrap_or_else(|| "Node".to_owned());
-            let admin_client = stored_meta.and_then(|m| m.admin_client).map(|mut ac| {
+            let admin_client = stored_admin.map(|mut ac| {
                 if ac.fingerprint.is_none()
                     && let Some(raw) = base64_decode(ac.public_key.trim())
                 {
@@ -512,19 +490,16 @@ pub fn check_and_record_rtc_ice_rate_limit<M: Meta>(
 ) -> Result<(), AuthError> {
     let res = meta
         .tx(|tx| {
-            let mut timestamps: Vec<i64> = get_blob_setting(tx, SETTING_RTC_ICE_LIMITS)?
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default();
-            let cutoff = now_ms.saturating_sub(RTC_ICE_WINDOW_MS);
-            timestamps.retain(|&t| t > cutoff);
-            if timestamps.len() >= RTC_ICE_MAX_PER_HOUR as usize {
-                let oldest = timestamps.iter().copied().min().unwrap_or(now_ms);
-                let retry_ms = (oldest + RTC_ICE_WINDOW_MS - now_ms).max(1_000);
-                let retry_secs = (retry_ms as u64).div_ceil(1_000);
+            if let Some(remaining_ms) = consume_rate_limit(
+                tx,
+                RL_RTC_ICE,
+                now_ms,
+                RTC_ICE_WINDOW_MS,
+                i64::from(RTC_ICE_MAX_PER_HOUR),
+            )? {
+                let retry_secs = (remaining_ms.max(1_000) as u64).div_ceil(1_000);
                 return Ok(Err(retry_secs));
             }
-            timestamps.push(now_ms);
-            set_blob_setting(tx, SETTING_RTC_ICE_LIMITS, &serde_json::to_vec(&timestamps)?)?;
             Ok(Ok(()))
         })
         .map_err(|_| AuthError::new(500, "internal_error"))?;

@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
 use pika_core::catalog::{
-    delete_node_channels_for_conn, delete_relay_online, get_ws_rate_limit, upsert_ws_rate_limit,
+    consume_rate_limit, delete_node_channels_for_conn, mark_relay_conn_offline,
 };
 use pika_core::sql_params;
 use pika_core::traits::{IdGen, Meta, MetaRead, MetaReadExt, MetaTx};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::{RATE_WINDOW_MS, WsKind, WsTransport};
@@ -111,7 +111,7 @@ pub(super) fn send_sent_rejected(
 
 pub(super) fn broadcast_relay_conns(transport: &dyn WsTransport, exclude_conn: &str, frame: &str) {
     for (cid, other) in transport.list_conns() {
-        if cid != exclude_conn && other.kind == WsKind::RelayNode && other.hello_done {
+        if cid != exclude_conn && other.kind == WsKind::Node && other.hello_done {
             transport.send_text(&cid, frame);
         }
     }
@@ -186,53 +186,21 @@ pub(super) fn is_managed_room_kind(kind: &str) -> bool {
     matches!(kind, "workspace" | "project")
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RateWindowJson {
-    window_start_ms: i64,
-    count: i64,
-}
-
 pub(super) fn consume_ws_rate_limit<M: Meta>(
     meta: &M,
     key: &str,
     now_ms: i64,
     limit: i64,
 ) -> anyhow::Result<bool> {
-    let key_owned = key.to_owned();
-    meta.tx(|tx| {
-        let cur = get_ws_rate_limit(tx, &key_owned)?;
-        let mut state = cur
-            .and_then(|(w, _)| serde_json::from_str::<RateWindowJson>(&w).ok())
-            .unwrap_or(RateWindowJson {
-                window_start_ms: now_ms,
-                count: 0,
-            });
-        if now_ms - state.window_start_ms >= RATE_WINDOW_MS {
-            state.window_start_ms = now_ms;
-            state.count = 0;
-        }
-        if state.count >= limit {
-            return Ok(false);
-        }
-        state.count += 1;
-        let json_str = serde_json::to_string(&state)?;
-        upsert_ws_rate_limit(tx, &key_owned, &json_str, now_ms)?;
-        Ok(true)
-    })
+    let rl_key = format!("ws:{key}");
+    meta.tx(|tx| Ok(consume_rate_limit(tx, &rl_key, now_ms, RATE_WINDOW_MS, limit)?.is_none()))
 }
 
 pub(super) fn delete_conn_ephemeral_tx(
     tx: &mut dyn MetaTx,
     conn_id: &str,
-    session_id: Option<&str>,
 ) -> anyhow::Result<()> {
-    if let Some(sid) = session_id {
-        delete_relay_online(tx, sid)?;
-    }
-    tx.execute(
-        "DELETE FROM relay_online WHERE conn_id = ?1",
-        sql_params!(conn_id),
-    )?;
+    mark_relay_conn_offline(tx, conn_id)?;
     delete_node_channels_for_conn(tx, conn_id)?;
     Ok(())
 }
@@ -286,7 +254,7 @@ pub(super) fn lookup_online_or_session_tx(
     merge_session_fallback: bool,
 ) -> anyhow::Result<Option<SessionMetaLookup>> {
     if let Some(orow) = tx.query_opt(
-        "SELECT device, name, title, project, model, NULLIF(cwd, '') FROM relay_online WHERE session_id = ?1",
+        "SELECT node_id, name, title, project, model, NULLIF(cwd, '') FROM relay_presence WHERE session_id = ?1 AND conn_id IS NOT NULL",
         sql_params!(sid),
     )? {
         let mut c = orow.cursor();
@@ -321,7 +289,7 @@ pub(super) fn lookup_online_or_session_tx(
         return Ok(Some(meta));
     }
     if let Some(srow) = tx.query_opt(
-        "SELECT device, title, project, NULLIF(cwd, '') FROM sessions WHERE id = ?1",
+        "SELECT node_id, title, project, NULLIF(cwd, '') FROM sessions WHERE id = ?1",
         sql_params!(sid),
     )? {
         let mut sc = srow.cursor();
@@ -344,7 +312,7 @@ pub(super) fn resolve_session_owner_tx(
     now_ms: i64,
 ) -> anyhow::Result<Option<String>> {
     if let Some(dev) = tx
-        .query_scalar::<Option<String>>("SELECT device FROM sessions WHERE id = ?1", sql_params!(sid))?
+        .query_scalar::<Option<String>>("SELECT node_id FROM sessions WHERE id = ?1", sql_params!(sid))?
         .flatten()
         .filter(|d| !d.is_empty())
     {
@@ -353,26 +321,20 @@ pub(super) fn resolve_session_owner_tx(
     if let Some(mdev) = member_device.filter(|d| !d.is_empty()) {
         return Ok(Some(mdev.to_owned()));
     }
-    if let Some(dev) = tx
-        .query_scalar::<Option<String>>(
-            "SELECT device FROM relay_online WHERE session_id = ?1",
-            sql_params!(sid),
-        )?
-        .flatten()
-        .filter(|d| !d.is_empty())
-    {
-        return Ok(Some(dev));
-    }
     if let Some(row) = tx.query_opt(
-        "SELECT device, until_ms FROM relay_remembered WHERE session_id = ?1",
+        "SELECT node_id, conn_id, remembered_until_ms FROM relay_presence WHERE session_id = ?1",
         sql_params!(sid),
     )? {
         let dev = row.get_str(0)?.to_owned();
-        if row.get_i64(1)? > now_ms
-            || tx.exists(
-                "SELECT 1 FROM relay_mailbox WHERE session_id = ?1 LIMIT 1",
-                sql_params!(sid),
-            )?
+        let is_online = row.get_opt_str(1)?.is_some();
+        let until_ms = row.get_i64(2)?;
+        if !dev.is_empty()
+            && (is_online
+                || until_ms > now_ms
+                || tx.exists(
+                    "SELECT 1 FROM relay_mailbox WHERE session_id = ?1 LIMIT 1",
+                    sql_params!(sid),
+                )?)
         {
             return Ok(Some(dev));
         }

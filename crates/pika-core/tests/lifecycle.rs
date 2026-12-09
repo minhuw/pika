@@ -13,9 +13,9 @@ use common::{
     full_prices, hdr_line, session_batch, stream_batch, tool_result_line, user_line,
 };
 use pika_core::catalog::{self, ObjectIntentRow};
-use pika_core::fold::{FoldState, SessionDayAgg, extract_line, refresh_hidden_and_dream};
+use pika_core::fold::{FoldState, SessionDayAgg, extract_line, retract_dream_subtree};
 use pika_core::gc::{delete_project_by_key_tx, delete_session_tx, sweep_gc};
-use pika_core::ingest::{Batch, CommitOutcome, DocumentBatch, PrepareOutcome, commit_batch};
+use pika_core::ingest::{Batch, CommitOutcome, PrepareOutcome, commit_batch};
 use pika_core::read_pin::{
     PublicTrace, PublicTraceChild, PublicTraceRecord, PublicTraceTurn, ReadScope, acquire_read_pin,
     read_pinned_lines, redact_and_finish_public_trace, redact_entries_batch,
@@ -263,13 +263,6 @@ async fn test_prepare_commit_reprepare_rollback_and_413_409() {
                 vec![hdr("s-race", "/tmp", None), user_line("u9", &"R".repeat(80), TS1)], None,
             ),
         ],
-        documents: vec![DocumentBatch {
-            key: "doc:1".into(),
-            kind: "note".into(),
-            run_id: None,
-            content: "doc content longer than 32 bytes to trigger staging overflow".into(),
-            sha256: None,
-        }],
     };
     let PrepareOutcome::Prepared(prep) = h.prepare(&race_multi).await.unwrap() else {
         panic!("expected prepared multi-stream batch");
@@ -281,7 +274,6 @@ async fn test_prepare_commit_reprepare_rollback_and_413_409() {
     assert!(matches!(outcome, CommitOutcome::Conflict { ref key, .. } if key == "session:s-race"));
 
     assert!(h.meta.stream_opt("session:s-good").is_none());
-    assert_eq!(h.meta.query_i64("SELECT COUNT(*) FROM documents", &[]), 0);
     assert_eq!(h.meta.query_i64("SELECT COUNT(*) FROM search_hot", &[]), 0);
 
     // 3. Seal + Overlap Conflict (409) + Concurrent-Seal Reprepare preserving intents
@@ -475,10 +467,10 @@ async fn test_dream_cycle_unlink_grace_delete_and_resumable_reprice() {
     assert!(matches!(h.ingest_streams(&empty, streams).await, CommitOutcome::Committed(_)));
 
     let sc = h.meta.stream("session:s-child");
-    assert!(h.meta.exists("SELECT 1 FROM session_dream WHERE sid = ?1", &[SqlVal::Int(sc.id)]));
+    assert!(h.meta.read(|r| catalog::is_session_dream(r, sc.id)).unwrap());
     assert_eq!(h.meta.query_i64("SELECT COUNT(*) FROM search_hot WHERE sid = ?1", &[SqlVal::Int(sc.id)]), 0);
 
-    // Cycle-safe refresh_hidden_and_dream + unlink preserves dead_upto:
+    // Cycle-safe retract_dream_subtree + unlink preserves dead_upto:
     h.meta
         .tx(|tx| {
             let sp = catalog::get_stream_by_key(tx, "session:s-parent")?.unwrap();
@@ -487,11 +479,10 @@ async fn test_dream_cycle_unlink_grace_delete_and_resumable_reprice() {
                  ON CONFLICT(sid) DO UPDATE SET agent_type = 'memory-dream'",
                 &[SqlVal::Int(sp.id)],
             )?;
-            refresh_hidden_and_dream(tx, "s-parent", h.clock.now_ms())?;
-            assert!(tx.query_opt("SELECT 1 FROM session_dream WHERE sid = ?1", &[SqlVal::Int(sp.id)])?.is_some());
+            retract_dream_subtree(tx, "s-parent", h.clock.now_ms())?;
+            assert!(catalog::is_session_dream(tx, sp.id)?);
             tx.execute("DELETE FROM session_links WHERE sid = ?1", &[SqlVal::Int(sp.id)])?;
-            refresh_hidden_and_dream(tx, "s-parent", h.clock.now_ms())?;
-            assert!(tx.query_opt("SELECT 1 FROM session_dream WHERE sid = ?1", &[SqlVal::Int(sp.id)])?.is_none());
+            assert!(!catalog::is_session_dream(tx, sp.id)?);
             let dead = tx
                 .query_opt("SELECT upto_seq FROM index_dead_upto WHERE sid = ?1", &[SqlVal::Int(sp.id)])?
                 .unwrap()
@@ -681,7 +672,6 @@ async fn test_commit_batch_direct_reprepare_zero_mutations() {
             stream_batch("session:s-one", 0, vec![hdr("s-one", "/tmp", None), user_line("u1", &"B".repeat(80), TS1)], None),
             stream_batch("session:s-two", 0, s2_overlap, None),
         ],
-        documents: vec![],
     };
     let PrepareOutcome::Prepared(prep) = h.prepare(&multi).await.unwrap() else {
         panic!();
@@ -883,10 +873,9 @@ async fn test_pre_flagged_hidden_session_applied_on_initial_create() {
     )
     .await;
 
-    let sr = h.meta.stream("session:s-prehidden");
     assert!(
-        h.meta.exists("SELECT 1 FROM session_hidden WHERE sid = ?1", &[SqlVal::Int(sr.id)]),
-        "session_hidden must be populated on initial session creation"
+        h.meta.read(|r| catalog::is_session_hidden(r, "s-prehidden")).unwrap(),
+        "pre-flagged hidden_sessions entry must hide session immediately"
     );
     let pub_err = h
         .meta
@@ -1009,8 +998,8 @@ async fn test_session_link_relink_and_unlink_updates_dream_suppression() {
             for (key, expected_seq) in [("session:s-flip", 4_i64), ("session:s-flip-one", 4_i64)] {
                 let sr = catalog::get_stream_by_key(r, key)?.unwrap();
                 assert!(
-                    r.query_opt("SELECT 1 FROM session_dream WHERE sid = ?1", &[SqlVal::Int(sr.id)])?.is_none(),
-                    "{key} must leave session_dream after unlink"
+                    !catalog::is_session_dream(r, sr.id)?,
+                    "{key} must leave dream state after unlink"
                 );
                 let seqs: Vec<i64> = r
                     .query("SELECT seq FROM search_hot WHERE sid = ?1", &[SqlVal::Int(sr.id)])?
@@ -1130,16 +1119,16 @@ fn delete_project_scrubs_user_scope_batch_id_and_sources() {
 
     meta.tx(|tx| {
         tx.execute_batch(
-            "INSERT INTO sessions (sid, id, project, project_key, device, started_at, last_at) VALUES \
+            "INSERT INTO sessions (sid, id, project, project_key, node_id, started_at, last_at) VALUES \
                (1, 's-proj-a', 'proj-a', 'repo:https://github.com/org/proj-a', 'dev1', 1000, 1000), \
                (2, 's-proj-b', 'proj-b', 'repo:https://github.com/org/proj-b', 'dev1', 1000, 1000); \
              INSERT INTO memory_scopes (key, kind, label, created_at, updated_at) VALUES \
                ('user', 'user', '', 1000, 1000), \
                ('repo:https://github.com/org/proj-a', 'project', 'proj-a', 1000, 1000), \
                ('repo:https://github.com/org/proj-b', 'project', 'proj-b', 1000, 1000); \
-             INSERT INTO memory_dream_leases (id, scope_key, mode, device_id, session_id, granted_at, expires_at, released_at, outcome, sessions) \
+             INSERT INTO memory_dream_leases (id, scope_key, mode, node_id, session_id, granted_at, expires_at, released_at, outcome, sessions) \
                VALUES ('lease-a', 'repo:https://github.com/org/proj-a', 'manual', 'dev1', NULL, 1000, 2000, 1500, 'completed', '[\"s-proj-a\"]'); \
-             INSERT INTO memory_dream_batches (id, lease_id, scope_key, mode, at, device_id, session_id, dream_session_id, summary, sessions, changes) VALUES \
+             INSERT INTO memory_dream_batches (id, lease_id, scope_key, mode, at, node_id, session_id, dream_session_id, summary, sessions, changes) VALUES \
                ('batch-a', 'lease-a', 'repo:https://github.com/org/proj-a', 'manual', 1200, 'dev1', NULL, NULL, NULL, '[\"s-proj-a\"]', '[]'), \
                ('batch-b', 'lease-b', 'repo:https://github.com/org/proj-b', 'manual', 1200, 'dev1', NULL, NULL, NULL, '[\"s-proj-b\"]', '[]'); \
              INSERT INTO memory_notes (id, scope_key, category, title, hook, body, provenance, revision, created_at, updated_at, sources, tier) VALUES \

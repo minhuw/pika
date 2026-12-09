@@ -1,19 +1,16 @@
 //! In-memory agent `memory/search` (`RFC-001` §1.2.6, retiring `memory_notes_fts`).
 //!
-//! Evaluates `<= 1,400` live notes across `user` and optional `project` scopes in pure Rust:
-//! 3-field (`title`, `hook`, `body`) equal-weight BM25 (`k1 = 1.2`, `b = 0.75`, scope-local `idf`,
-//! `note_id` ascending tie-break), `AND -> OR -> case-insensitive substring` fallback in
-//! `INDEX_ORDER`, and exact `400` validation parity with `services/pika/src/memory.rs`.
+//! Evaluates `<= 1,400` live notes across `user` and optional canonical `scopeKey` project scopes
+//! in pure Rust: 3-field (`title`, `hook`, `body`) equal-weight BM25 (`k1 = 1.2`, `b = 0.75`,
+//! scope-local `idf`, `note_id` ascending tie-break), `AND -> OR -> case-insensitive substring`
+//! fallback in `INDEX_ORDER`, and canonical `scopeKey` validation.
 
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::catalog;
 use crate::tokenizer::{split_search_phrases, tokenize_terms};
 use crate::traits::{MetaRead, MetaReadExt};
-use crate::util::{
-    basename, format_iso_ms, is_canonical_project_key, local_project_key, valid_project,
-    valid_project_key,
-};
+use crate::util::{format_iso_ms, is_canonical_local_project_key, valid_project};
 pub use crate::util::{normalize_repository, repository_label};
 use crate::{CoreError, CoreResult, sql_params};
 
@@ -88,10 +85,8 @@ pub struct MemoryNote {
 #[derive(Debug, Default, Clone)]
 pub struct MemorySearchQuery<'a> {
     pub q: &'a str,
-    pub project: Option<&'a str>,
-    pub repository: Option<&'a str>,
-    pub project_key: Option<&'a str>,
-    pub project_root: Option<&'a str>,
+    pub scope_key: Option<&'a str>,
+    pub project_name: Option<&'a str>,
     pub scope: Option<&'a str>,
     pub category: Option<&'a str>,
     pub tier: Option<&'a str>,
@@ -107,69 +102,60 @@ pub struct MemorySearchView {
     pub total: usize,
 }
 
-pub fn project_scope(
-    project: Option<&str>,
-    repository: Option<&str>,
-    device: &str,
+/// Parses an optional canonical `scopeKey` (`"user"` | `"repo:<url>"` | `"local:<nodeId>:<16hex>"`)
+/// plus optional display `projectName`. Returns `Ok(None)` for `"user"` or omitted `scopeKey`.
+pub fn project_scope_from_key(
+    scope_key: Option<&str>,
+    project_name: Option<&str>,
 ) -> CoreResult<Option<MemoryScope>> {
-    project_scope_with_key(None, project, repository, None, device)
-}
-
-pub fn project_scope_with_key(
-    project_key: Option<&str>,
-    project: Option<&str>,
-    repository: Option<&str>,
-    project_root: Option<&str>,
-    device: &str,
-) -> CoreResult<Option<MemoryScope>> {
-    let project_key = project_key.map(str::trim).filter(|k| !k.is_empty());
-    let project = project.filter(|p| !p.is_empty());
-    let repository = repository.filter(|r| !r.is_empty());
-    let project_root = project_root.map(str::trim).filter(|r| !r.is_empty());
-    if project.is_some_and(|p| !valid_project(p)) {
-        return Err(CoreError::BadRequest("invalid project".to_owned()));
+    let scope_key = scope_key.map(str::trim).filter(|k| !k.is_empty());
+    let project_name = project_name.map(str::trim).filter(|p| !p.is_empty());
+    if project_name.is_some_and(|p| !valid_project(p)) {
+        return Err(CoreError::BadRequest("invalid projectName".to_owned()));
     }
-    if let Some(pk) = project_key {
-        if !valid_project_key(pk) {
-            return Err(CoreError::BadRequest("invalid projectKey".to_owned()));
-        }
-        let label = project
-            .map(str::to_owned)
-            .or_else(|| pk.strip_prefix("repo:").map(repository_label))
-            .or_else(|| project_root.map(|r| basename(r).to_owned()))
-            .unwrap_or_else(|| pk.to_owned());
-        return Ok(Some(MemoryScope {
-            key: pk.to_owned(),
-            kind: "project".to_owned(),
-            label,
-        }));
+    let Some(sk) = scope_key else {
+        return Ok(None);
+    };
+    if sk == USER_SCOPE_KEY {
+        return Ok(None);
     }
-    if let Some(repository) = repository {
-        let url = normalize_repository(repository).ok_or_else(|| {
-            CoreError::BadRequest("repository must be an http(s) URL without user info".to_owned())
+    if let Some(raw_url) = sk.strip_prefix("repo:") {
+        let url = normalize_repository(raw_url).ok_or_else(|| {
+            CoreError::BadRequest("invalid scopeKey".to_owned())
         })?;
-        let label = project.map_or_else(|| repository_label(&url), str::to_owned);
+        let label = project_name.map_or_else(|| repository_label(&url), str::to_owned);
         return Ok(Some(MemoryScope {
             key: format!("repo:{url}"),
             kind: "project".to_owned(),
             label,
         }));
     }
-    if let Some(root) = project_root {
-        let label = project
-            .map(str::to_owned)
-            .unwrap_or_else(|| basename(root).to_owned());
+    if is_canonical_local_project_key(sk) {
+        let label = project_name.unwrap_or(sk).to_owned();
         return Ok(Some(MemoryScope {
-            key: local_project_key(device, root),
+            key: sk.to_owned(),
             kind: "project".to_owned(),
             label,
         }));
     }
-    Ok(project.map(|p| MemoryScope {
-        key: format!("local:{p}@{device}"),
-        kind: "project".to_owned(),
-        label: p.to_owned(),
-    }))
+    Err(CoreError::BadRequest("invalid scopeKey".to_owned()))
+}
+
+/// Resolves a required target `scopeKey` (`"user"` | `"repo:<url>"` | `"local:<nodeId>:<16hex>"`).
+pub fn resolve_target_scope(
+    scope_key: &str,
+    project_name: Option<&str>,
+) -> CoreResult<MemoryScope> {
+    let trimmed = scope_key.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::BadRequest("scopeKey is required".to_owned()));
+    }
+    if trimmed == USER_SCOPE_KEY {
+        let _ = project_scope_from_key(None, project_name)?;
+        return Ok(MemoryScope::user());
+    }
+    project_scope_from_key(Some(trimmed), project_name)?
+        .ok_or_else(|| CoreError::BadRequest("invalid scopeKey".to_owned()))
 }
 
 #[derive(Debug, Clone)]
@@ -183,7 +169,6 @@ pub struct ValidatedMemoryQuery<'a> {
 }
 
 pub fn validate_memory_query<'a>(
-    device: &str,
     query: &'a MemorySearchQuery<'a>,
 ) -> CoreResult<ValidatedMemoryQuery<'a>> {
     let q = query.q.trim();
@@ -221,13 +206,7 @@ pub fn validate_memory_query<'a>(
             "limit must be 1 to {SEARCH_MAX_LIMIT}"
         )));
     }
-    let project = project_scope_with_key(
-        query.project_key,
-        query.project,
-        query.repository,
-        query.project_root,
-        device,
-    )?;
+    let project = project_scope_from_key(query.scope_key, query.project_name)?;
     Ok(ValidatedMemoryQuery {
         q,
         scope,
@@ -250,7 +229,7 @@ fn stored_scope(r: &dyn MetaRead, scope: MemoryScope) -> CoreResult<MemoryScope>
 }
 
 const NOTE_SELECT: &str = "SELECT n.id, n.category, n.title, n.hook, n.body, n.provenance, n.revision,
-    n.created_at, n.updated_at, n.deleted_at, n.device_id, n.session_id, s.key, s.kind, s.label,
+    n.created_at, n.updated_at, n.deleted_at, n.node_id, n.session_id, s.key, s.kind, s.label,
     n.sources, n.last_used_at, n.tier
     FROM memory_notes n JOIN memory_scopes s ON s.key = n.scope_key";
 
@@ -259,28 +238,14 @@ const INDEX_ORDER: &str = "ORDER BY CASE n.category WHEN 'user' THEN 0 WHEN 'fee
 
 pub fn load_memory_search_inputs(
     r: &dyn MetaRead,
-    device: &str,
-    project: Option<&str>,
-    repository: Option<&str>,
+    scope_key: Option<&str>,
+    project_name: Option<&str>,
 ) -> CoreResult<(Vec<MemoryScope>, Vec<MemoryNote>)> {
-    load_memory_search_inputs_with_key(r, device, None, project, repository, None)
-}
-
-pub fn load_memory_search_inputs_with_key(
-    r: &dyn MetaRead,
-    device: &str,
-    project_key: Option<&str>,
-    project: Option<&str>,
-    repository: Option<&str>,
-    project_root: Option<&str>,
-) -> CoreResult<(Vec<MemoryScope>, Vec<MemoryNote>)> {
-    let proj = project_scope_with_key(project_key, project, repository, project_root, device)?;
+    let proj = project_scope_from_key(scope_key, project_name)?;
     let mut scopes = Vec::with_capacity(2);
     scopes.push(stored_scope(r, MemoryScope::user())?);
     if let Some(mut p) = proj {
-        if is_canonical_project_key(&p.key) {
-            p.key = catalog::resolve_project_key_rebind(r, &p.key)?;
-        }
+        p.key = catalog::resolve_project_key_rebind(r, &p.key)?;
         scopes.push(stored_scope(r, p)?);
     }
 
@@ -364,10 +329,9 @@ impl TokenizedNote {
 pub fn search_memory_in_ram(
     scopes: Vec<MemoryScope>,
     all_notes: Vec<MemoryNote>,
-    device: &str,
     query: &MemorySearchQuery<'_>,
 ) -> CoreResult<MemorySearchView> {
-    let validated = validate_memory_query(device, query)?;
+    let validated = validate_memory_query(query)?;
     let total = all_notes.len();
     let candidates: Vec<MemoryNote> = all_notes
         .into_iter()
@@ -509,32 +473,40 @@ pub fn search_memory_in_ram(
 
 pub fn search_memory(
     r: &dyn MetaRead,
-    device: &str,
     query: &MemorySearchQuery<'_>,
 ) -> CoreResult<MemorySearchView> {
-    let _ = validate_memory_query(device, query)?;
-    let (scopes, notes) = load_memory_search_inputs_with_key(
-        r,
-        device,
-        query.project_key,
-        query.project,
-        query.repository,
-        query.project_root,
-    )?;
-    search_memory_in_ram(scopes, notes, device, query)
+    let _ = validate_memory_query(query)?;
+    let (scopes, notes) = load_memory_search_inputs(r, query.scope_key, query.project_name)?;
+    search_memory_in_ram(scopes, notes, query)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn note(id: &str, scope_kind: &str, category: &str, tier: &str, title: &str, hook: &str, body: &str) -> MemoryNote {
+    fn note(
+        id: &str,
+        scope_kind: &str,
+        category: &str,
+        tier: &str,
+        title: &str,
+        hook: &str,
+        body: &str,
+    ) -> MemoryNote {
         MemoryNote {
             id: id.to_owned(),
             scope: MemoryScope {
-                key: if scope_kind == "user" { "user".into() } else { "local:p@d".into() },
+                key: if scope_kind == "user" {
+                    "user".into()
+                } else {
+                    "local:d:0123456789abcdef".into()
+                },
                 kind: scope_kind.to_owned(),
-                label: if scope_kind == "user" { "user".into() } else { "p".into() },
+                label: if scope_kind == "user" {
+                    "user".into()
+                } else {
+                    "p".into()
+                },
             },
             category: category.to_owned(),
             tier: tier.to_owned(),
@@ -569,10 +541,12 @@ mod tests {
             MemorySearchQuery { q: "a", tier: Some("bogus"), ..Default::default() },
             MemorySearchQuery { q: "a", limit: Some(0), ..Default::default() },
             MemorySearchQuery { q: "a", limit: Some(101), ..Default::default() },
-            MemorySearchQuery { q: "a", repository: Some("ftp://bad"), ..Default::default() },
+            MemorySearchQuery { q: "a", scope_key: Some("repo:ftp://bad"), ..Default::default() },
+            MemorySearchQuery { q: "a", scope_key: Some("bogus:key"), ..Default::default() },
+            MemorySearchQuery { q: "a", project_name: Some("bad/name"), ..Default::default() },
         ] {
             assert_eq!(
-                search_memory_in_ram(scopes.clone(), notes.clone(), "d", &bad)
+                search_memory_in_ram(scopes.clone(), notes.clone(), &bad)
                     .unwrap_err()
                     .http_status(),
                 400
@@ -583,7 +557,6 @@ mod tests {
         let res = search_memory_in_ram(
             scopes.clone(),
             notes.clone(),
-            "d",
             &MemorySearchQuery { q: "oauth pkce", ..Default::default() },
         )
         .unwrap();
@@ -595,7 +568,6 @@ mod tests {
         let res = search_memory_in_ram(
             scopes.clone(),
             notes.clone(),
-            "d",
             &MemorySearchQuery { q: "pkce qx_marker", ..Default::default() },
         )
         .unwrap();
@@ -606,7 +578,6 @@ mod tests {
         let res = search_memory_in_ram(
             scopes.clone(),
             notes.clone(),
-            "d",
             &MemorySearchQuery { q: "缓存策略", ..Default::default() },
         )
         .unwrap();
@@ -617,7 +588,6 @@ mod tests {
         let res = search_memory_in_ram(
             scopes,
             notes,
-            "d",
             &MemorySearchQuery { q: "x_m", ..Default::default() },
         )
         .unwrap();

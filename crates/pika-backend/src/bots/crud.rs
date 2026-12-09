@@ -9,7 +9,7 @@ use pika_core::catalog::{
     reroute_buffered_deliveries_for_bot, update_bot, update_bot_automation, update_bot_need,
 };
 use pika_core::traits::{Clock, IdGen, Meta};
-use pika_core::util::{format_iso_ms, sha256_16};
+use pika_core::util::sha256_16;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -266,7 +266,6 @@ pub fn create_bot<M: Meta>(
     };
 
     let now_ms = clock.now_ms();
-    let now_iso = format_iso_ms(now_ms);
     let id = format!("bot_{}", id_gen.next_ulid(now_ms));
 
     let (bot_json, notify_node) = meta
@@ -320,8 +319,8 @@ pub fn create_bot<M: Meta>(
                 memory_upkeep_json,
                 enabled: req.enabled.unwrap_or(true),
                 revision: 1,
-                created_at: now_iso.clone(),
-                updated_at: now_iso.clone(),
+                created_at: now_ms,
+                updated_at: now_ms,
             };
             insert_bot(tx, &row)?;
             bump_bot_sync_rev(tx)?;
@@ -443,7 +442,7 @@ pub fn patch_bot<M: Meta>(
         None => None,
     };
 
-    let now_iso = format_iso_ms(clock.now_ms());
+    let now_ms = clock.now_ms();
     let out = meta
         .tx(|tx| -> anyhow::Result<Result<BotSyncMutation, BotError>> {
             let Some(mut bot) = get_bot_by_id(tx, bot_id)? else {
@@ -494,7 +493,7 @@ pub fn patch_bot<M: Meta>(
                 bot.enabled = en;
             }
             bot.revision = bot.revision.saturating_add(1);
-            bot.updated_at = now_iso.clone();
+            bot.updated_at = now_ms;
 
             update_bot(tx, &bot)?;
             bump_bot_sync_rev(tx)?;
@@ -547,7 +546,7 @@ pub fn move_bot<M: Meta>(
     req: MoveBotRequest,
 ) -> Result<Value, BotError> {
     let new_host_node_id = clean_opt_str(req.host_node_id, 128, "invalid_host_node_id")?;
-    let now_iso = format_iso_ms(clock.now_ms());
+    let now_ms = clock.now_ms();
 
     let out = meta
         .tx(|tx| -> anyhow::Result<Result<BotMoveMutation, BotError>> {
@@ -561,8 +560,8 @@ pub fn move_bot<M: Meta>(
                 bot.host_node_id = new_host_node_id.clone();
                 bot.host_generation = bot.host_generation.saturating_add(1);
                 bot.revision = bot.revision.saturating_add(1);
-                bot.host_moved_at = Some(now_iso.clone());
-                bot.updated_at = now_iso.clone();
+                bot.host_moved_at = Some(now_ms);
+                bot.updated_at = now_ms;
                 update_bot(tx, &bot)?;
                 rerouted = reroute_buffered_deliveries_for_bot(
                     tx,
@@ -602,7 +601,7 @@ pub fn undo_bot_memory<M: Meta>(
     transport: &dyn WsTransport,
     bot_id: &str,
 ) -> Result<Value, BotError> {
-    let now_iso = format_iso_ms(clock.now_ms());
+    let now_ms = clock.now_ms();
     let out = meta
         .tx(|tx| -> anyhow::Result<Result<BotUndoMutation, BotError>> {
             let Some(mut bot) = get_bot_by_id(tx, bot_id)? else {
@@ -613,7 +612,7 @@ pub fn undo_bot_memory<M: Meta>(
             };
             bot.memory_md = prev_mem;
             bot.revision = bot.revision.saturating_add(1);
-            bot.updated_at = now_iso.clone();
+            bot.updated_at = now_ms;
             update_bot(tx, &bot)?;
             bump_bot_sync_rev(tx)?;
             let counts = bot_counts_for_id(tx, bot_id)?;
@@ -693,7 +692,6 @@ pub fn create_bot_automation<M: Meta>(
     let max_turns = req.max_turns.unwrap_or(24).clamp(1, 500);
 
     let now_ms = clock.now_ms();
-    let now_iso = format_iso_ms(now_ms);
     let auto_id = format!("auto_{}", id_gen.next_ulid(now_ms));
 
     let out = meta
@@ -725,12 +723,12 @@ pub fn create_bot_automation<M: Meta>(
                 max_turns,
                 last_run_at: None,
                 last_status: None,
-                created_at: now_iso.clone(),
-                updated_at: now_iso.clone(),
+                created_at: now_ms,
+                updated_at: now_ms,
             };
             insert_bot_automation(tx, &row)?;
             bot.revision = bot.revision.saturating_add(1);
-            bot.updated_at = now_iso.clone();
+            bot.updated_at = now_ms;
             update_bot(tx, &bot)?;
             bump_bot_sync_rev(tx)?;
             Ok(Ok(BotSyncMutation {
@@ -811,7 +809,7 @@ pub fn patch_bot_automation<M: Meta>(
         PatchField::Value(raw) => Some(validate_abs_path_opt(Some(raw), "invalid_cwd")?),
     };
 
-    let now_iso = format_iso_ms(clock.now_ms());
+    let now_ms = clock.now_ms();
     let out = meta
         .tx(|tx| -> anyhow::Result<Result<BotSyncMutation, BotError>> {
             let Some(mut bot) = get_bot_by_id(tx, bot_id)? else {
@@ -853,10 +851,10 @@ pub fn patch_bot_automation<M: Meta>(
             if let Some(mt) = req.max_turns {
                 row.max_turns = mt.clamp(1, 500);
             }
-            row.updated_at = now_iso.clone();
+            row.updated_at = now_ms;
             update_bot_automation(tx, &row)?;
             bot.revision = bot.revision.saturating_add(1);
-            bot.updated_at = now_iso.clone();
+            bot.updated_at = now_ms;
             update_bot(tx, &bot)?;
             bump_bot_sync_rev(tx)?;
             Ok(Ok(BotSyncMutation {
@@ -881,7 +879,7 @@ pub fn delete_bot_automation<M: Meta>(
     bot_id: &str,
     auto_id: &str,
 ) -> Result<Value, BotError> {
-    let now_iso = format_iso_ms(clock.now_ms());
+    let now_ms = clock.now_ms();
     let (notify_node, new_rev) = meta
         .tx(|tx| -> anyhow::Result<Result<(Option<String>, i64), BotError>> {
             let Some(mut bot) = get_bot_by_id(tx, bot_id)? else {
@@ -891,7 +889,7 @@ pub fn delete_bot_automation<M: Meta>(
                 return Ok(Err(BotError::new(404, "not_found")));
             }
             bot.revision = bot.revision.saturating_add(1);
-            bot.updated_at = now_iso.clone();
+            bot.updated_at = now_ms;
             update_bot(tx, &bot)?;
             bump_bot_sync_rev(tx)?;
             Ok(Ok((bot.host_node_id, bot.revision)))
@@ -968,7 +966,7 @@ pub fn resolve_bot_need<M: Meta>(
         .resolution
         .map(|s| truncate_utf8(s.trim(), 16 * 1024))
         .filter(|s| !s.is_empty());
-    let now_iso = format_iso_ms(clock.now_ms());
+    let now_ms = clock.now_ms();
 
     let out = meta
         .tx(|tx| -> anyhow::Result<Result<BotSyncMutation, BotError>> {
@@ -980,7 +978,7 @@ pub fn resolve_bot_need<M: Meta>(
             };
             need.status = status.to_owned();
             need.resolution = resolution;
-            need.resolved_at = Some(now_iso.clone());
+            need.resolved_at = Some(now_ms);
             update_bot_need(tx, &need)?;
             bump_bot_sync_rev(tx)?;
             Ok(Ok(BotSyncMutation {

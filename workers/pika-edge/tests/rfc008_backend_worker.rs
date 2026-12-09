@@ -61,7 +61,7 @@ async fn connect_node_hello(
     host: &str,
     pk: &str,
 ) -> (String, Vec<Value>) {
-    let cid = h.ws_connect("/api/node/v1/connect?v=2", auth).await;
+    let cid = h.ws_connect("/api/node/ws", auth).await;
     let hello = h.send_ws(
         &cid,
         json!({
@@ -145,19 +145,13 @@ async fn rfc008_reindex_preserves_non_derived_tables_reapplies_rebinds_and_keeps
             assert!(tx.query_opt("SELECT 1 FROM workspaces WHERE id = ?1", &[SqlVal::Text(ws_id.clone())])?.is_some());
             let ag = tx
                 .query_opt(
-                    "SELECT workspace_id FROM node_agents WHERE node_id = ?1 AND agent_id = 'ag-main'",
+                    "SELECT workspace_id, session_ids_json FROM node_agents WHERE node_id = ?1 AND agent_id = 'ag-main'",
                     &[SqlVal::Text(node_id.clone())],
                 )?
                 .unwrap();
             assert_eq!(ag.get_opt_str(0)?, Some(ws_id.as_str()));
-            let linked_cnt = tx
-                .query_opt(
-                    "SELECT COUNT(*) FROM agent_sessions WHERE node_id = ?1 AND agent_id = 'ag-main'",
-                    &[SqlVal::Text(node_id.clone())],
-                )?
-                .unwrap()
-                .get_i64(0)?;
-            assert_eq!(linked_cnt, 2);
+            let linked: Vec<String> = serde_json::from_str(ag.get_str(1)?).unwrap();
+            assert_eq!(linked.len(), 2);
             assert_eq!(catalog::resolve_project_key_rebind(tx, &local_key)?, repo_key);
 
             let s1 = tx.query_opt("SELECT kind, project_key FROM sessions WHERE id = 'S1'", &[])?.unwrap();
@@ -188,7 +182,7 @@ async fn rfc008_first_remote_adopt_local_candidates_and_atomic_rebind_surviving_
     h.meta
         .tx(|tx| {
             tx.execute(
-                "INSERT INTO herder_runs (rid, run_id, device, repo, project_key, status) VALUES (1, 'run-local-1', ?1, 'app', ?2, 'done')",
+                "INSERT INTO herder_runs (rid, run_id, node_id, repo, project_key, status) VALUES (1, 'run-local-1', ?1, 'app', ?2, 'done')",
                 &[SqlVal::Text(node_id.clone()), SqlVal::Text(local_key.clone())],
             )?;
             tx.execute(
@@ -196,12 +190,17 @@ async fn rfc008_first_remote_adopt_local_candidates_and_atomic_rebind_surviving_
                 &[SqlVal::Text(local_key.clone())],
             )?;
             tx.execute(
-                "INSERT INTO memory_notes (id, scope_key, category, title, hook, body, provenance, revision, created_at, updated_at, sources, device_id) \
+                "INSERT INTO memory_notes (id, scope_key, category, title, hook, body, provenance, revision, created_at, updated_at, sources, node_id) \
                  VALUES ('mem-1', ?1, 'project', 'Local Fact', 'h', 'body', 'agent', 1, 1, 1, '[]', ?2)",
                 &[SqlVal::Text(local_key.clone()), SqlVal::Text(node_id.clone())],
             )?;
             tx.execute(
                 "INSERT INTO memory_checkpoints (scope_key, session_id, seq) VALUES (?1, 's-local-1', 7)",
+                &[SqlVal::Text(local_key.clone())],
+            )?;
+            // Pin `local_key` in the workspace sidebar to verify `adopt-local` carries over `projects.in_workspace`
+            tx.execute(
+                "INSERT INTO projects (key, name, collapsed, published, in_workspace, updated_at) VALUES (?1, 'App Pin', 1, 0, 1, 1)",
                 &[SqlVal::Text(local_key.clone())],
             )?;
             Ok(())
@@ -239,7 +238,10 @@ async fn rfc008_first_remote_adopt_local_candidates_and_atomic_rebind_surviving_
         h.query_i64("SELECT seq FROM memory_checkpoints WHERE scope_key = ?1 AND session_id = 's-local-1'", &[SqlVal::Text(repo_key.into())]),
         7
     );
-    assert_eq!(h.query_i64("SELECT COUNT(*) FROM memory_scopes WHERE key = ?1", &[SqlVal::Text(local_key)]), 0);
+    assert_eq!(h.query_i64("SELECT COUNT(*) FROM memory_scopes WHERE key = ?1", &[SqlVal::Text(local_key.clone())]), 0);
+    assert_eq!(h.query_i64("SELECT in_workspace FROM projects WHERE key = ?1", &[SqlVal::Text(local_key)]), 0);
+    assert_eq!(h.query_i64("SELECT in_workspace FROM projects WHERE key = ?1", &[SqlVal::Text(repo_key.into())]), 1);
+    assert_eq!(h.query_opt_str("SELECT name FROM projects WHERE key = ?1", &[SqlVal::Text(repo_key.into())]), Some("App Pin".into()));
 
     // Must survive `reindex_user`
     run_reindex(&h).await;
@@ -301,7 +303,7 @@ async fn rfc008_sessions_filters_ambiguous_delete_and_publishing_conflicts() {
             .status,
         200
     );
-    assert_eq!(item_ids(&json_body(&h.get("/api/public/v1/sessions").await)), vec!["s-a"]);
+    assert_eq!(item_ids(&json_body(&h.get("/api/public/sessions").await)), vec!["s-a"]);
 
     // 3. Removed legacy publishing conflicts & short-name project delete routes return 404
     for (method, path) in [
@@ -352,7 +354,7 @@ async fn rfc008_workspaces_legacy_collision_atomic_move_rotation_and_all_ingress
                 &[],
             )?;
             tx.execute(
-                "INSERT INTO relay_room_members (room, session_id, device, joined_at) VALUES ('ws-design', 'legacy-sess', ?1, 1)",
+                "INSERT INTO relay_room_members (room, session_id, node_id, joined_at) VALUES ('ws-design', 'legacy-sess', ?1, 1)",
                 &[SqlVal::Text(node_id.clone())],
             )?;
             tx.execute(
@@ -415,16 +417,20 @@ async fn rfc008_workspaces_legacy_collision_atomic_move_rotation_and_all_ingress
     assert_eq!(sync_replies[0]["type"], "agent.sync.ok");
     assert!(sync_replies[0]["assignments"].is_array() && sync_replies[0]["rooms"].is_array());
 
-    // Verify S0..S3 backfilled into `agent_sessions` and `sub-child` excluded
+    // Verify S0..S3 stored in `node_agents.session_ids_json` and `sub-child` excluded
     h.meta
         .read(|tx| {
-            let sids: BTreeSet<String> = tx
-                .query(
-                    "SELECT session_id FROM agent_sessions WHERE node_id = ?1 AND agent_id = 'ag-1'",
+            let raw_json = tx
+                .query_opt(
+                    "SELECT session_ids_json FROM node_agents WHERE node_id = ?1 AND agent_id = 'ag-1'",
                     &[SqlVal::Text(node_id.clone())],
                 )?
+                .unwrap()
+                .get_str(0)?
+                .to_owned();
+            let sids: BTreeSet<String> = serde_json::from_str::<Vec<String>>(&raw_json)
+                .unwrap()
                 .into_iter()
-                .map(|r| r.get_str(0).unwrap().to_owned())
                 .collect();
             assert_eq!(sids, BTreeSet::from(["S0".into(), "S1".into(), "S2".into(), "S3".into()]));
             assert!(
@@ -724,11 +730,11 @@ async fn magpie_vault_encrypted_sync_isolation_overrides_and_ws_push() {
 
     // 4. Strict auth boundary separation
     assert_eq!(h.get_auth("/api/v1/settings/magpie", &mac_auth).await.status, 403);
-    assert_eq!(h.get("/api/node-sync/v1/magpie").await.status, 401);
+    assert_eq!(h.get("/api/node/sync/magpie").await.status, 401);
 
     // 5. Node pull returns decrypted key + per-node override for `macbook`, global URL for `linux-box`
     for (auth, exp_url) in [(&mac_auth, "http://127.0.0.1:3425"), (&linux_auth, "https://magpie.example.dev")] {
-        let pull = h.get_auth("/api/node-sync/v1/magpie", auth).await;
+        let pull = h.get_auth("/api/node/sync/magpie", auth).await;
         assert_eq!(pull.status, 200);
         let p = json_body(&pull);
         assert_eq!(p["revision"], 1);
@@ -748,7 +754,7 @@ async fn magpie_vault_encrypted_sync_isolation_overrides_and_ws_push() {
     // 7. `macbook` posts sync ACK -> owner GET reflects syncedRevision & modelCount
     assert_eq!(
         h.post_json(
-            "/api/node-sync/v1/magpie/ack",
+            "/api/node/sync/magpie/ack",
             vec![("authorization", &mac_auth)],
             json!({ "revision": 1, "modelCount": 14, "effectiveBaseUrl": "http://127.0.0.1:3425" }),
         )
@@ -778,7 +784,7 @@ async fn magpie_vault_encrypted_sync_isolation_overrides_and_ws_push() {
         assert!(h.ws.take_inbox_json(cid).iter().any(|f| f["type"] == "settings_sync" && f["revision"] == 2));
     }
 
-    let cleared = json_body(&h.get_auth("/api/node-sync/v1/magpie", &mac_auth).await);
+    let cleared = json_body(&h.get_auth("/api/node/sync/magpie", &mac_auth).await);
     assert_eq!(cleared["revision"], 2);
     assert_eq!(cleared["cleared"], true);
     assert!(cleared["apiKey"].is_null() && cleared["baseUrl"].is_null());

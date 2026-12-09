@@ -1,9 +1,9 @@
 use std::collections::{BTreeSet, HashSet};
 
-use pika_core::catalog::{upsert_relay_online, upsert_relay_remembered};
+use pika_core::catalog::upsert_relay_presence;
 use pika_core::sql_params;
 use pika_core::traits::{IdGen, Meta, MetaReadExt};
-use pika_core::ws_state::{OfflineOwnerRow, RelayOnlineRow};
+use pika_core::ws_state::RelayPresenceRow;
 use serde_json::{Value, json};
 
 use super::agents::{
@@ -15,32 +15,18 @@ use super::delivery::{
     load_mailbox_rows_tx, record_rejected_relay_event, send_mailbox_item,
 };
 use super::helpers::{
-    broadcast_relay_conns, consume_ws_rate_limit, extract_raw_host, load_device_names,
-    normalize_room_name, room_target_val, send_json, send_sent_rejected, send_unsupported_msg,
-    set_opt, val_bool, val_str, val_str_cap, val_str_list, valid_room_name, valid_session_id,
+    broadcast_relay_conns, consume_ws_rate_limit, load_device_names, normalize_room_name,
+    room_target_val, send_json, send_sent_rejected, send_unsupported_msg, set_opt, val_bool,
+    val_str, val_str_cap, val_str_list, valid_room_name, valid_session_id,
 };
-use super::nodes::update_node_hello_tx;
 use super::rooms::{
     RoomMemberUpsert, build_room_summary_from_row_tx, room_kind_tx, upsert_room_member_tx,
 };
 use super::{
-    MAILBOX_TTL_MS, RELAY_DEVICE_RATE_PER_MIN, RELAY_MAX_CATALOG_SESSIONS, RELAY_MAX_FRAME_BYTES,
+    MAILBOX_TTL_MS, RELAY_DEVICE_RATE_PER_MIN, RELAY_MAX_CATALOG_SESSIONS,
     RELAY_SESSION_RATE_PER_MIN, WS_CLOSE_RATE_LIMITED, WS_CLOSE_UNAUTHORIZED, WsAttachment,
     WsTransport,
 };
-
-pub fn build_relay_node_welcome(node_id: &str, node_name: &str) -> String {
-    json!({
-        "type": "welcome",
-        "nodeId": node_id,
-        "nodeName": node_name,
-        "serverVersion": env!("CARGO_PKG_VERSION"),
-        "transportVersion": 2,
-        "maxSessions": RELAY_MAX_CATALOG_SESSIONS,
-        "maxFrameBytes": RELAY_MAX_FRAME_BYTES,
-    })
-    .to_string()
-}
 
 fn check_relay_rate_limits<M: Meta>(
     meta: &M,
@@ -73,8 +59,7 @@ fn check_relay_rate_limits<M: Meta>(
     Ok(true)
 }
 
-/// Handles multiplexed Relay v2 frames on `/api/relay/v2/connect` (`Bearer pkn_`, `RFC-004` §3.2.4):
-/// - `hello` (optional idempotent metadata update)
+/// Handles multiplexed Relay/catalog frames on unified `/api/node/ws` (`Bearer pkn_`):
 /// - `session.upsert` (batched `<= 64 KiB` frames, up to `512` catalog sessions per node)
 /// - `session.remove` (single or batched session removal)
 /// - `agent.upsert` / `agent.remove` / `agent.sync`
@@ -82,7 +67,7 @@ fn check_relay_rate_limits<M: Meta>(
 /// - `state` / `board_update`
 /// - `ack` (`{ sessionId, messageId }`: removes from `relay_mailbox` strictly after durable receipt)
 /// - `room.join` / `room.leave`
-pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
+pub(super) fn handle_relay_ws_frame<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,
     id_gen: &dyn IdGen,
@@ -98,15 +83,6 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
     let token_hash = att.token_hash.clone().unwrap_or_default();
 
     match msg_type {
-        "hello" => {
-            let host = extract_raw_host(val);
-            let Some(node_name) = update_node_hello_tx(meta, node_id, now, host.as_deref(), None)?
-            else {
-                transport.close_conn(&att.conn_id, WS_CLOSE_UNAUTHORIZED, "node_revoked");
-                return Ok(());
-            };
-            transport.send_text(&att.conn_id, &build_relay_node_welcome(node_id, &node_name));
-        }
         "session.upsert" => {
             let entries: Vec<&Value> = if let Some(arr) =
                 val.get("sessions").and_then(Value::as_array)
@@ -139,7 +115,7 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
 
                 let mut existing_sids: HashSet<String> = tx
                     .query_col::<String>(
-                        "SELECT session_id FROM relay_online WHERE conn_id = ?1 LIMIT 600",
+                        "SELECT session_id FROM relay_presence WHERE conn_id = ?1 LIMIT 600",
                         sql_params!(&cid),
                     )?
                     .into_iter()
@@ -166,7 +142,7 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
 
                     // Verify ownership by canonical `node_id`.
                     if let Some(owner_dev) = tx.query_scalar::<String>(
-                        "SELECT device FROM sessions WHERE id = ?1",
+                        "SELECT node_id FROM sessions WHERE id = ?1",
                         sql_params!(sid),
                     )? && !owner_dev.is_empty()
                         && owner_dev != nid
@@ -190,12 +166,12 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
                         .and_then(Value::as_str)
                         .map(str::to_owned);
 
-                    upsert_relay_online(
+                    upsert_relay_presence(
                         tx,
-                        &RelayOnlineRow {
+                        &RelayPresenceRow {
                             session_id: sid.to_owned(),
-                            conn_id: cid.clone(),
-                            device: nid.clone(),
+                            node_id: nid.clone(),
+                            conn_id: Some(cid.clone()),
                             token_hash: th.clone(),
                             host,
                             name: name.clone(),
@@ -205,19 +181,11 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
                             model: model.clone(),
                             busy,
                             pi_version,
-                            relay_version: "2".to_owned(),
                             connected_at: att.accepted_at_ms,
                             state_since: now,
                             last_seen_at: now,
-                        },
-                    )?;
-                    upsert_relay_remembered(
-                        tx,
-                        &OfflineOwnerRow {
-                            session_id: sid.to_owned(),
-                            device: nid.clone(),
-                            until_ms: now + MAILBOX_TTL_MS,
-                            seq: now as u64,
+                            remembered_until_ms: now + MAILBOX_TTL_MS,
+                            remembered_seq: now as u64,
                         },
                     )?;
 
@@ -285,32 +253,21 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
                 &json!({"type":"session.upsert.ok","count":upserted_count,"total":total_count}),
             );
             for (to_sid, item) in pending_msgs {
-                send_mailbox_item(transport, &att.conn_id, Some(&to_sid), item);
+                send_mailbox_item(transport, &att.conn_id, &to_sid, item);
             }
         }
         "session.remove" => {
             let sids = val_str_list(val, "sessionIds", &["sessionId"]);
             let cid = att.conn_id.clone();
-            let nid = node_id.clone();
             let removed = meta.tx(|tx| {
                 let mut n = 0usize;
                 for sid in &sids {
-                    let del = tx.execute(
-                        "DELETE FROM relay_online WHERE session_id = ?1 AND conn_id = ?2",
-                        sql_params!(sid, &cid),
+                    let upd = tx.execute(
+                        "UPDATE relay_presence SET conn_id = NULL, remembered_until_ms = ?3, remembered_seq = ?4 \
+                         WHERE session_id = ?1 AND conn_id = ?2",
+                        sql_params!(sid, &cid, now + MAILBOX_TTL_MS, now),
                     )?;
-                    if del > 0 {
-                        n += del;
-                        upsert_relay_remembered(
-                            tx,
-                            &OfflineOwnerRow {
-                                session_id: sid.clone(),
-                                device: nid.clone(),
-                                until_ms: now + MAILBOX_TTL_MS,
-                                seq: now as u64,
-                            },
-                        )?;
-                    }
+                    n += upd;
                 }
                 Ok(n)
             })?;
@@ -325,7 +282,7 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
                 return Ok(());
             };
             let session_id = val_str(val, &["sessionId", "fromSessionId"]);
-            handle_relay_ack(meta, transport, msg_id, session_id, now, true)?;
+            handle_relay_ack(meta, transport, msg_id, session_id, now)?;
         }
         "agent.upsert" => {
             let nid = node_id.clone();
@@ -465,12 +422,12 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
                         if msg_type == "room.join" {
                             let cwd_opt = tx
                                 .query_scalar::<Option<String>>(
-                                    "SELECT NULLIF(cwd, '') FROM relay_online WHERE session_id = ?1",
+                                    "SELECT NULLIF(cwd, '') FROM relay_presence WHERE session_id = ?1 AND conn_id IS NOT NULL",
                                     sql_params!(sid),
                                 )?
                                 .flatten();
                             tx.execute(
-                                "INSERT OR IGNORE INTO relay_room_members (room, session_id, device, cwd, joined_at)
+                                "INSERT OR IGNORE INTO relay_room_members (room, session_id, node_id, cwd, joined_at)
                                  VALUES (?1, ?2, ?3, ?4, ?5)",
                                 sql_params!(&rname, sid, node_id, cwd_opt.as_deref(), now),
                             )?;
@@ -500,13 +457,13 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
             meta.tx(|tx| {
                 if let Some(b) = busy_upd {
                     tx.execute(
-                        "UPDATE relay_online SET busy = ?1, state_since = ?2, last_seen_at = ?2 WHERE session_id = ?3",
+                        "UPDATE relay_presence SET busy = ?1, state_since = ?2, last_seen_at = ?2 WHERE session_id = ?3 AND conn_id IS NOT NULL",
                         sql_params!(i64::from(b), now, sid),
                     )?;
                 }
                 if name_upd.is_some() || title_upd.is_some() || model_upd.is_some() {
                     tx.execute(
-                        "UPDATE relay_online SET name = COALESCE(?1, name), title = COALESCE(?2, title), model = COALESCE(?3, model), last_seen_at = ?4 WHERE session_id = ?5",
+                        "UPDATE relay_presence SET name = COALESCE(?1, name), title = COALESCE(?2, title), model = COALESCE(?3, model), last_seen_at = ?4 WHERE session_id = ?5 AND conn_id IS NOT NULL",
                         sql_params!(name_upd, title_upd, model_upd, now, sid),
                     )?;
                 }
@@ -546,7 +503,7 @@ pub(super) fn handle_relay_v2_ws_frame<M: Meta>(
             let cards_json = data.to_string();
             meta.tx(|tx| {
                 tx.execute(
-                    "INSERT INTO relay_boards (session_id, device, updated_at, received_at, cards_json) VALUES (?1, ?2, ?3, ?3, ?4) ON CONFLICT(session_id) DO UPDATE SET cards_json = excluded.cards_json, updated_at = excluded.updated_at, received_at = excluded.received_at",
+                    "INSERT INTO relay_boards (session_id, node_id, updated_at, received_at, cards_json) VALUES (?1, ?2, ?3, ?3, ?4) ON CONFLICT(session_id) DO UPDATE SET cards_json = excluded.cards_json, updated_at = excluded.updated_at, received_at = excluded.received_at",
                     sql_params!(sid_key, node_id, now, &cards_json),
                 )?;
                 Ok(())
@@ -595,7 +552,7 @@ fn handle_relay_v2_send<M: Meta>(
             .unwrap_or_else(|| node_id.to_owned());
         let online_row = if let Some(sid) = from_session_id {
             tx.query_opt(
-                "SELECT name, title, project FROM relay_online WHERE session_id = ?1",
+                "SELECT name, title, project FROM relay_presence WHERE session_id = ?1 AND conn_id IS NOT NULL",
                 sql_params!(sid),
             )?
             .map(|r| {

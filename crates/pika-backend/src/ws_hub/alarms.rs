@@ -50,7 +50,7 @@ pub fn on_alarm_ws<M: Meta>(
 
         // Check out-of-process revocation (e.g. CLI `pika node revoke`).
         let revoked = match att.kind {
-            WsKind::NodeAgent | WsKind::RelayNode => att.token_hash.as_deref().is_some_and(|h| {
+            WsKind::Node => att.token_hash.as_deref().is_some_and(|h| {
                 !meta
                     .read(|r| r.exists("SELECT 1 FROM nodes WHERE token_hash = ?1", sql_params!(h)))
                     .unwrap_or(true)
@@ -109,8 +109,8 @@ fn close_alarm_conn<M: Meta>(
     node_agent_closed: &mut bool,
 ) {
     transport.close_conn(cid, code, reason);
-    if kind == WsKind::NodeAgent {
+    if kind == WsKind::Node {
         *node_agent_closed = true;
     }
-    let _ = meta.tx(|tx| delete_conn_ephemeral_tx(tx, cid, None));
+    let _ = meta.tx(|tx| delete_conn_ephemeral_tx(tx, cid));
 }

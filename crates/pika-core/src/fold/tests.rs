@@ -6,7 +6,7 @@ use crate::traits::Meta;
 use crate::traits::test_support::RusqliteMeta;
 
 #[test]
-fn refresh_hidden_and_dream_retracts_using_entry_count_before_stream_line_count_updated() {
+fn retract_dream_subtree_uses_entry_count_before_stream_line_count_updated() {
     let meta = RusqliteMeta::in_memory().unwrap();
     meta.tx(init_schema).unwrap();
 
@@ -89,15 +89,10 @@ fn refresh_hidden_and_dream_retracts_using_entry_count_before_stream_line_count_
             .collect();
         add_search_docs(tx, &docs)?;
 
-        refresh_hidden_and_dream(tx, "s-dream", 5_000)?;
+        retract_dream_subtree(tx, "s-dream", 5_000)?;
 
-        assert!(
-            tx.query_opt(
-                "SELECT 1 FROM session_dream WHERE sid = ?1",
-                &[crate::traits::SqlVal::Int(sr.id)]
-            )?
-            .is_some()
-        );
+        assert!(catalog::is_session_dream(tx, sr.id)?);
+        assert!(catalog::is_session_hidden(tx, "s-dream")?);
         let hot_left = tx
             .query_opt("SELECT COUNT(*) FROM search_hot", &[])?
             .unwrap()

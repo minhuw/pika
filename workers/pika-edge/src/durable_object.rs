@@ -22,8 +22,8 @@ mod wasm_do {
     };
     use pika_backend::telemetry_api::TelemetryState;
     use pika_backend::ws_hub::{
-        NODE_MAX_FRAME_BYTES, RELAY_MAX_FRAME_BYTES, WS_CLOSE_BAD_FRAME, WS_CLOSE_UNAUTHORIZED,
-        WsAttachment, WsKind, WsTransport, has_pending_hello_sockets,
+        NODE_MAX_FRAME_BYTES, WS_CLOSE_BAD_FRAME, WS_CLOSE_UNAUTHORIZED, WsAttachment, WsKind,
+        WsTransport, has_pending_hello_sockets,
     };
     use pika_core::catalog;
     use pika_core::mem_cap::IsolateRole;
@@ -629,8 +629,7 @@ mod wasm_do {
                 return Ok(());
             };
             let trigger = match att.kind {
-                WsKind::NodeAgent => "ws_node",
-                WsKind::RelayNode => "ws_relay",
+                WsKind::Node => "ws_node",
                 WsKind::NodeBrowser => "ws_client",
             };
             let text = match message {
@@ -641,11 +640,7 @@ mod wasm_do {
                     return Ok(());
                 }
             };
-            let max_frame = match att.kind {
-                WsKind::NodeAgent | WsKind::NodeBrowser => NODE_MAX_FRAME_BYTES,
-                WsKind::RelayNode => RELAY_MAX_FRAME_BYTES,
-            };
-            if text.len() > max_frame {
+            if text.len() > NODE_MAX_FRAME_BYTES {
                 let _ = ws.close(Some(WS_CLOSE_BAD_FRAME), Some("frame_too_large"));
                 self.finish_do_event(start_ms, trigger, Some(counters.as_ref()));
                 return Ok(());

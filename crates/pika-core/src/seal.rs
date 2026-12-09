@@ -771,8 +771,9 @@ mod tests {
                 ],
                 path: None,
                 meta: None,
+                goal_md: None,
+                plan_md: None,
             }],
-            documents: vec![],
         };
         let PrepareOutcome::Prepared(prepared) =
             prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &batch)

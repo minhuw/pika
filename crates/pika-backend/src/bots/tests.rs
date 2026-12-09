@@ -3,11 +3,11 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    PatchField, is_valid_iso_timestamp, matches_webhook_event_filter, normalize_bot_slug,
-    truncate_utf8, valid_bot_slug, validate_abs_path_opt, validate_bot_event_filter,
-    validate_bot_look_around, validate_bot_memory_upkeep, validate_bot_tools,
-    validate_default_model_opt, validate_default_thinking_opt, validate_need_metadata,
-    validate_safe_branch_opt, verify_webhook_signature,
+    PatchField, matches_webhook_event_filter, normalize_bot_slug, truncate_utf8, valid_bot_slug,
+    validate_abs_path_opt, validate_bot_event_filter, validate_bot_look_around,
+    validate_bot_memory_upkeep, validate_bot_tools, validate_default_model_opt,
+    validate_default_thinking_opt, validate_need_metadata, validate_safe_branch_opt,
+    validate_unix_ms_opt, verify_webhook_signature,
 };
 
 fn sign_hex(secret: &str, body: &[u8]) -> String {
@@ -207,10 +207,15 @@ fn protocol_parity_validators_match_wire_contract() {
     let huge_meta = json!({ "blob": "a".repeat(33 * 1024) });
     assert_eq!(validate_need_metadata(&huge_meta).unwrap_err().code, "invalid_metadata");
 
-    // ISO timestamp + UTF-8 safe truncation
-    assert!(is_valid_iso_timestamp("2026-12-08T12:00:00Z"));
-    assert!(is_valid_iso_timestamp("2026-12-08T12:00:00.123+08:00"));
-    assert!(!is_valid_iso_timestamp("2026-13-08T12:00:00Z"));
-    assert!(!is_valid_iso_timestamp("not-a-date"));
+    // Unix ms timestamps + UTF-8 safe truncation
+    assert_eq!(
+        validate_unix_ms_opt(Some(1_765_195_200_000), "invalid_started_at").unwrap(),
+        Some(1_765_195_200_000)
+    );
+    assert!(validate_unix_ms_opt(Some(-1), "invalid_started_at").is_err());
+    assert!(validate_bot_look_around(&json!({ "lastRunAt": 1_765_195_200_000i64 })).is_ok());
+    assert!(validate_bot_look_around(&json!({ "lastRunAt": "2026-12-08T12:00:00Z" })).is_err());
+    assert!(validate_bot_memory_upkeep(&json!({ "lastRunAt": 1_765_195_200_000i64 })).is_ok());
+    assert!(validate_bot_memory_upkeep(&json!({ "lastRunAt": -5 })).is_err());
     assert_eq!(truncate_utf8("你好世界", 7), "你好");
 }

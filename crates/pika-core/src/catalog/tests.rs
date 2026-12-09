@@ -1,14 +1,19 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::traits::Meta;
+use crate::traits::{Meta, MetaReadExt};
 use crate::traits::test_support::RusqliteMeta;
-use crate::ws_state::{NodeChannelRow, OfflineOwnerRow, RelayOnlineRow};
+use crate::ws_state::{NodeChannelRow, OfflineOwnerRow, RelayPresenceRow};
 
 #[test]
 fn catalog_schema_initializes_all_tables_and_indexes() {
     let meta = RusqliteMeta::in_memory().unwrap();
     meta.tx(|tx| init_schema(tx)).unwrap();
+
+    let user_ver: i64 = meta
+        .read(|r| Ok(r.query_scalar("PRAGMA user_version", &[])?.unwrap_or(0)))
+        .unwrap();
+    assert_eq!(user_ver, SCHEMA_USER_VERSION);
 
     let tables: BTreeSet<String> = meta
         .read(|r| {
@@ -23,9 +28,11 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         .unwrap();
 
     let expected = [
-        // 29 existing non-derived + 5 RFC-008 non-derived = 34
+        // 36 non-derived state tables
         "settings",
         "auth_sessions",
+        "pkce_codes",
+        "rate_limits",
         "nodes",
         "join_tickets",
         "pending_node_deletes",
@@ -43,26 +50,22 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "relay_events",
         "relay_mailbox",
         "relay_boards",
-        "workspace_projects",
+        "projects",
         "visitor_views",
         "owner_tokens",
         "node_channels",
-        "relay_online",
-        "relay_remembered",
-        "ws_rate_limits",
+        "relay_presence",
         "telemetry_hourly",
         "telemetry_anomalies",
         "workspaces",
         "node_agents",
-        "agent_sessions",
-        "project_key_rebinds",
         "bots",
         "bot_automations",
         "bot_webhooks",
         "bot_webhook_deliveries",
         "bot_runs",
         "bot_needs",
-        // 25 catalog/derived/rollup/search/GC tables
+        // 22 catalog/derived/rollup/search/GC tables
         "streams",
         "tail_chunks",
         "segments",
@@ -72,11 +75,8 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "stream_tool_calls",
         "session_priced_calls",
         "session_links",
-        "session_hidden",
-        "session_dream",
         "herder_runs",
         "herder_steps",
-        "documents",
         "session_day",
         "session_activity_day",
         "tool_day",
@@ -89,7 +89,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "object_intents",
         "retired_objects",
     ];
-    assert_eq!(expected.len(), 63);
+    assert_eq!(expected.len(), 58);
     for name in expected {
         assert!(tables.contains(name), "missing table {name}");
     }
@@ -100,10 +100,19 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "published_project_conflicts",
         "deck_projects",
         "visitor_day_key",
+        "workspace_projects",
+        "project_key_rebinds",
+        "relay_online",
+        "relay_remembered",
+        "ws_rate_limits",
+        "agent_sessions",
+        "session_hidden",
+        "session_dream",
+        "documents",
     ] {
         assert!(!tables.contains(removed), "legacy table {removed} must be removed");
     }
-    assert_eq!(tables.len(), 63);
+    assert_eq!(tables.len(), 58);
     // Non-derived and reindex-clear manifests must be strictly disjoint.
     let non_derived_set: BTreeSet<&str> = NON_DERIVED_TABLES.iter().copied().collect();
     for derived in REINDEX_CLEAR_TABLES {
@@ -115,9 +124,10 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
     for required_non_derived in [
         "workspaces",
         "node_agents",
-        "agent_sessions",
-        "project_key_rebinds",
-        "workspace_projects",
+        "projects",
+        "pkce_codes",
+        "rate_limits",
+        "relay_presence",
         "bots",
         "bot_automations",
         "bot_webhooks",
@@ -142,23 +152,30 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         .unwrap();
     for idx in [
         "sessions_last",
+        "sessions_node",
+        "sessions_node_project",
         "sessions_price_gen",
         "sessions_project_key",
         "sessions_kind_last",
         "sessions_parent_child_link",
         "herder_runs_project_key",
+        "idx_pkce_codes_expires",
+        "idx_rate_limits_window",
+        "idx_projects_published",
+        "idx_projects_rebound",
         "idx_node_agents_workspace",
         "idx_node_agents_project_active",
-        "idx_agent_sessions_agent",
         "idx_relay_rooms_workspace",
         "idx_relay_rooms_project",
         "idx_relay_rooms_kind_archived",
         "search_hot_doc",
         "retired_objects_due",
         "node_channels_token",
-        "relay_online_token",
+        "relay_presence_conn",
+        "relay_presence_token",
+        "relay_presence_remembered",
         "session_links_dream",
-        "idx_bots_host_node",
+        "idx_bots_node",
         "idx_bot_automations_bot",
         "idx_bot_webhooks_bot",
         "idx_bot_webhook_deliveries_hook",
@@ -313,6 +330,8 @@ fn catalog_crud_roundtrips() {
             token_hash: "jth1".into(),
             expires_at: 600_100,
             created_at: 100,
+            name: Some("macbook".into()),
+            admin_client_json: None,
             claimed_node_spki_hash: None,
             claimed_response_json: None,
             claimed_at: None,
@@ -321,6 +340,20 @@ fn catalog_crud_roundtrips() {
         assert_eq!(get_join_ticket(tx, "jth1")?, Some(jt));
         assert_eq!(claim_join_ticket(tx, "jth1", "spki-hash", "{\"ok\":true}", 200)?, 1);
         assert_eq!(claim_join_ticket(tx, "jth1", "spki-hash", "{\"ok\":true}", 201)?, 0);
+
+        let pkce = PkceCodeRow {
+            code_hash: "pch1".into(),
+            redirect_uri: "http://127.0.0.1:9999/cb".into(),
+            code_challenge: "chal".into(),
+            code_challenge_method: "S256".into(),
+            client_name: "Pika Desktop".into(),
+            issue_local_join_ticket: true,
+            created_at: 100,
+            expires_at: 200,
+        };
+        insert_pkce_code(tx, &pkce)?;
+        assert_eq!(take_pkce_code(tx, "pch1")?, Some(pkce));
+        assert_eq!(take_pkce_code(tx, "pch1")?, None);
 
         insert_pending_node_delete(tx, "node-1", "sess-root-1", 300)?;
         assert_eq!(list_pending_node_deletes(tx, "node-1", 10)?.len(), 1);
@@ -379,10 +412,10 @@ fn catalog_crud_roundtrips() {
         assert_eq!(channels_for_owner_token(tx, "tok1")?, vec![nc]);
         assert_eq!(delete_node_channels_for_conn(tx, "cc1")?, 1);
 
-        let ro = RelayOnlineRow {
+        let rp = RelayPresenceRow {
             session_id: "s1".into(),
-            conn_id: "c1".into(),
-            device: "d1".into(),
+            node_id: "d1".into(),
+            conn_id: Some("c1".into()),
             token_hash: "th1".into(),
             host: "h1".into(),
             name: Some("n".into()),
@@ -392,32 +425,29 @@ fn catalog_crud_roundtrips() {
             model: Some("m".into()),
             busy: true,
             pi_version: None,
-            relay_version: "1".into(),
             connected_at: 10,
             state_since: 10,
             last_seen_at: 20,
+            remembered_until_ms: 500,
+            remembered_seq: 1,
         };
-        upsert_relay_online(tx, &ro)?;
-        assert_eq!(get_relay_online(tx, "s1")?, Some(ro));
+        upsert_relay_presence(tx, &rp)?;
+        assert_eq!(get_relay_presence(tx, "s1")?, Some(rp));
         assert_eq!(online_conns_for_token_hash(tx, "th1")?, vec!["c1".to_owned()]);
-        assert_eq!(delete_relay_online(tx, "s1")?, 1);
-
+        mark_relay_presence_offline(tx, "s1", "d1", 500, 1)?;
         let rem = OfflineOwnerRow {
             session_id: "s1".into(),
-            device: "d1".into(),
+            node_id: "d1".into(),
             until_ms: 500,
             seq: 1,
         };
-        upsert_relay_remembered(tx, &rem)?;
         assert_eq!(list_relay_remembered(tx)?, vec![rem]);
         assert_eq!(prune_relay_remembered(tx, 500)?, 1);
 
-        upsert_ws_rate_limit(tx, "relay:conn:c1", "[100,200]", 200)?;
-        assert_eq!(
-            get_ws_rate_limit(tx, "relay:conn:c1")?,
-            Some(("[100,200]".to_owned(), 200))
-        );
-        assert_eq!(delete_ws_rate_limit(tx, "relay:conn:c1")?, 1);
+        assert_eq!(consume_rate_limit(tx, "ws:conn:c1", 200, 60_000, 2)?, None);
+        assert_eq!(consume_rate_limit(tx, "ws:conn:c1", 250, 60_000, 2)?, None);
+        assert!(consume_rate_limit(tx, "ws:conn:c1", 300, 60_000, 2)?.is_some());
+        assert_eq!(delete_rate_limit(tx, "ws:conn:c1")?, 1);
         assert_eq!(delete_owner_token(tx, "tok1")?, 1);
         Ok(())
     })
@@ -597,6 +627,7 @@ fn bots_catalog_crud_reroute_expiry_and_cascade_delete() {
         assert_eq!(get_bot_sync_rev(tx)?, 0);
         assert_eq!(bump_bot_sync_rev(tx)?, 1);
 
+        let t0: i64 = 1_765_152_000_000;
         let bot = BotRow {
             id: "bot_1".into(),
             slug: "gardener".into(),
@@ -620,8 +651,8 @@ fn bots_catalog_crud_reroute_expiry_and_cascade_delete() {
             memory_upkeep_json: "{}".into(),
             enabled: true,
             revision: 1,
-            created_at: "2026-12-08T00:00:00.000Z".into(),
-            updated_at: "2026-12-08T00:00:00.000Z".into(),
+            created_at: t0,
+            updated_at: t0,
         };
         insert_bot(tx, &bot)?;
         assert_eq!(get_bot_by_id(tx, "bot_1")?, Some(bot.clone()));
@@ -645,8 +676,8 @@ fn bots_catalog_crud_reroute_expiry_and_cascade_delete() {
             max_turns: 24,
             last_run_at: None,
             last_status: None,
-            created_at: "2026-12-08T00:00:00.000Z".into(),
-            updated_at: "2026-12-08T00:00:00.000Z".into(),
+            created_at: t0,
+            updated_at: t0,
         };
         insert_bot_automation(tx, &auto)?;
         assert_eq!(list_bot_automations_for_node(tx, "node-a", 10)?, vec![auto]);
@@ -661,8 +692,8 @@ fn bots_catalog_crud_reroute_expiry_and_cascade_delete() {
             secret_preview: "••••1234".into(),
             event_filter_json: "{}".into(),
             enabled: true,
-            created_at: "2026-12-08T00:00:00.000Z".into(),
-            updated_at: "2026-12-08T00:00:00.000Z".into(),
+            created_at: t0,
+            updated_at: t0,
             last_delivery_at: None,
         };
         insert_bot_webhook(tx, &hook)?;
@@ -680,20 +711,20 @@ fn bots_catalog_crud_reroute_expiry_and_cascade_delete() {
             payload_json: "{}".into(),
             status: "buffered".into(),
             error: None,
-            received_at: "2026-12-08T00:00:00.000Z".into(),
-            expires_at: "2026-12-15T00:00:00.000Z".into(),
+            received_at: t0,
+            expires_at: t0 + 7 * 86_400_000,
             dispatched_at: None,
             acked_at: None,
         };
         insert_bot_webhook_delivery(tx, &deliv)?;
         assert_eq!(reroute_buffered_deliveries_for_bot(tx, "bot_1", Some("node-b"))?, 1);
         assert_eq!(
-            list_pending_bot_deliveries_for_node(tx, "node-b", "2026-12-09T00:00:00.000Z", 10)?.len(),
+            list_pending_bot_deliveries_for_node(tx, "node-b", t0 + 86_400_000, 10)?.len(),
             1
         );
-        assert_eq!(expire_bot_webhook_deliveries(tx, "2026-12-16T00:00:00.000Z")?, 1);
+        assert_eq!(expire_bot_webhook_deliveries(tx, t0 + 8 * 86_400_000)?, 1);
         assert!(
-            list_pending_bot_deliveries_for_node(tx, "node-b", "2026-12-16T00:00:00.000Z", 10)?
+            list_pending_bot_deliveries_for_node(tx, "node-b", t0 + 8 * 86_400_000, 10)?
                 .is_empty()
         );
 
@@ -710,8 +741,8 @@ fn bots_catalog_crud_reroute_expiry_and_cascade_delete() {
             worker_branch: None,
             summary: Some("ok".into()),
             error: None,
-            started_at: "2026-12-08T01:00:00.000Z".into(),
-            finished_at: Some("2026-12-08T01:01:00.000Z".into()),
+            started_at: t0 + 3_600_000,
+            finished_at: Some(t0 + 3_660_000),
         };
         upsert_bot_run(tx, &run)?;
         assert_eq!(list_bot_runs(tx, "bot_1", 10)?, vec![run]);
@@ -727,7 +758,7 @@ fn bots_catalog_crud_reroute_expiry_and_cascade_delete() {
             metadata_json: "{}".into(),
             status: "open".into(),
             resolution: None,
-            created_at: "2026-12-08T01:01:00.000Z".into(),
+            created_at: t0 + 3_660_000,
             resolved_at: None,
         };
         upsert_bot_need(tx, &need)?;

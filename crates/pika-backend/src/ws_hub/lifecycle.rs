@@ -1,6 +1,6 @@
 use pika_core::catalog::{
     delete_node_channels_for_conn, get_bot_sync_rev, list_pending_node_deletes,
-    node_has_bots_or_pending_deliveries,
+    mark_relay_conn_offline, node_has_bots_or_pending_deliveries,
 };
 use pika_core::sql_params;
 use pika_core::traits::{Clock, IdGen, Meta, MetaReadExt};
@@ -12,7 +12,7 @@ use super::nodes::{
     build_node_browser_initial_frames, handle_node_ws_frame, replace_node_sockets,
     update_node_hello_tx,
 };
-use super::relay::handle_relay_v2_ws_frame;
+use super::relay::handle_relay_ws_frame;
 use super::{
     LAST_SEEN_REFRESH_MS, NODE_MAX_FRAME_BYTES, RELAY_MAX_FRAME_BYTES, WS_CLOSE_BAD_FRAME,
     WS_CLOSE_POLICY, WS_CLOSE_UNAUTHORIZED, WsAttachment, WsKind, WsTransport,
@@ -27,9 +27,9 @@ pub fn close_conns_by_tag<M: Meta>(
 ) -> usize {
     let matches = transport.list_conns_with_tag(tag);
     let mut closed = 0usize;
-    for (conn_id, att) in &matches {
+    for (conn_id, _att) in &matches {
         transport.close_conn(conn_id, code, reason);
-        let _ = meta.tx(|tx| delete_conn_ephemeral_tx(tx, conn_id, att.session_id.as_deref()));
+        let _ = meta.tx(|tx| delete_conn_ephemeral_tx(tx, conn_id));
         closed += 1;
     }
     closed
@@ -47,19 +47,11 @@ fn refresh_ws_last_seen_db<M: Meta>(
     }
     meta.tx(|tx| {
         match att.kind {
-            WsKind::RelayNode => {
+            WsKind::Node => {
                 tx.execute(
-                    "UPDATE relay_online SET last_seen_at = ?1 WHERE conn_id = ?2",
+                    "UPDATE relay_presence SET last_seen_at = ?1 WHERE conn_id = ?2",
                     sql_params!(now, &att.conn_id),
                 )?;
-                if let Some(ref n) = att.node_id {
-                    tx.execute(
-                        "UPDATE nodes SET last_seen_at = ?1 WHERE id = ?2",
-                        sql_params!(now, n),
-                    )?;
-                }
-            }
-            WsKind::NodeAgent => {
                 if let Some(ref n) = att.node_id {
                     tx.execute(
                         "UPDATE nodes SET last_seen_at = ?1 WHERE id = ?2",
@@ -87,14 +79,11 @@ pub fn on_ws_close<M: Meta>(
     transport: &dyn WsTransport,
     conn_id: &str,
 ) -> anyhow::Result<()> {
-    let was_node_agent = transport
+    let was_node = transport
         .get_attachment(conn_id)
-        .is_some_and(|a| a.kind == WsKind::NodeAgent);
+        .is_some_and(|a| a.kind == WsKind::Node);
     let orphaned_channels = meta.tx(|tx| {
-        tx.execute(
-            "DELETE FROM relay_online WHERE conn_id = ?1",
-            sql_params!(conn_id),
-        )?;
+        mark_relay_conn_offline(tx, conn_id)?;
         let peers = tx.query_map(
             "SELECT channel, node_conn_id, client_conn_id FROM node_channels WHERE node_conn_id = ?1 OR client_conn_id = ?1",
             sql_params!(conn_id),
@@ -119,10 +108,25 @@ pub fn on_ws_close<M: Meta>(
             &json!({ "type": "close", "channel": ch_id, "code": code }),
         );
     }
-    if was_node_agent {
+    if was_node {
         broadcast_nodes_to_browsers_excluding(meta, transport, Some(conn_id));
     }
     Ok(())
+}
+
+fn build_node_welcome(nid: &str, node_name: &str) -> Value {
+    json!({
+        "type": "welcome",
+        "node": nid,
+        "nodeName": node_name,
+        "serverVersion": env!("CARGO_PKG_VERSION"),
+        "transportVersion": 2,
+        "limits": {
+            "heartbeatSeconds": 20,
+            "maxFrameBytes": NODE_MAX_FRAME_BYTES,
+            "maxChannels": 64,
+        },
+    })
 }
 
 pub fn on_ws_message<M: Meta>(
@@ -141,11 +145,7 @@ pub fn on_ws_message<M: Meta>(
     let prev_last_seen = att.last_seen_ms;
     att.last_seen_ms = now;
 
-    let max_bytes = match att.kind {
-        WsKind::NodeAgent | WsKind::NodeBrowser => NODE_MAX_FRAME_BYTES,
-        WsKind::RelayNode => RELAY_MAX_FRAME_BYTES,
-    };
-    if raw_text.len() > max_bytes {
+    if raw_text.len() > NODE_MAX_FRAME_BYTES {
         transport.close_conn(conn_id, WS_CLOSE_POLICY, "frame_too_large");
         return Ok(());
     }
@@ -179,12 +179,37 @@ pub fn on_ws_message<M: Meta>(
     let _ = refresh_ws_last_seen_db(meta, &att, now, prev_last_seen, false);
 
     match att.kind {
-        WsKind::RelayNode => {
-            handle_relay_v2_ws_frame(meta, transport, id_gen, &att, msg_type, &val, now)
-        }
-        WsKind::NodeAgent | WsKind::NodeBrowser => {
+        WsKind::NodeBrowser => {
             handle_node_ws_frame(meta, transport, id_gen, &att, msg_type, &val, now)
         }
+        WsKind::Node => match msg_type {
+            "open" | "frame" | "close" | "pending_deletes_ack" => {
+                handle_node_ws_frame(meta, transport, id_gen, &att, msg_type, &val, now)
+            }
+            "hello" => {
+                let Some(ref nid) = att.node_id else {
+                    transport.close_conn(conn_id, WS_CLOSE_UNAUTHORIZED, "missing_node_id");
+                    return Ok(());
+                };
+                let host = extract_raw_host(&val);
+                let public_key = val.get("publicKey").and_then(Value::as_str);
+                let Some(node_name) =
+                    update_node_hello_tx(meta, nid, now, host.as_deref(), public_key)?
+                else {
+                    transport.close_conn(conn_id, WS_CLOSE_UNAUTHORIZED, "node_revoked");
+                    return Ok(());
+                };
+                send_json(transport, conn_id, &build_node_welcome(nid, &node_name));
+                Ok(())
+            }
+            _ => {
+                if raw_text.len() > RELAY_MAX_FRAME_BYTES {
+                    transport.close_conn(conn_id, WS_CLOSE_POLICY, "frame_too_large");
+                    return Ok(());
+                }
+                handle_relay_ws_frame(meta, transport, id_gen, &att, msg_type, &val, now)
+            }
+        },
     }
 }
 
@@ -197,11 +222,7 @@ fn handle_ws_hello<M: Meta>(
     now: i64,
 ) -> anyhow::Result<()> {
     match att.kind {
-        WsKind::RelayNode => {
-            // RelayNode sockets are accepted with `hello_done: true`.
-            transport.close_conn(conn_id, WS_CLOSE_BAD_FRAME, "unexpected_hello");
-        }
-        WsKind::NodeAgent => {
+        WsKind::Node => {
             let Some(ref nid) = att.node_id else {
                 transport.close_conn(conn_id, WS_CLOSE_UNAUTHORIZED, "missing_node_id");
                 return Ok(());
@@ -216,7 +237,7 @@ fn handle_ws_hello<M: Meta>(
             };
             // Enforce single active socket per node id. Mark replaced sockets `hello_done = false`
             // immediately so Cloudflare DO hibernation queries never select a closing socket.
-            replace_node_sockets(meta, transport, conn_id, nid, WsKind::NodeAgent);
+            replace_node_sockets(meta, transport, conn_id, nid, WsKind::Node);
             att.hello_done = true;
             att.last_seen_ms = now;
             transport.update_attachment(conn_id, &att);
@@ -242,22 +263,7 @@ fn handle_ws_hello<M: Meta>(
                 .filter(|&(rev, has_work)| rev > 0 || has_work)
                 .map(|(rev, _)| rev);
 
-            send_json(
-                transport,
-                conn_id,
-                &json!({
-                    "type": "welcome",
-                    "node": nid,
-                    "nodeName": node_name,
-                    "serverVersion": env!("CARGO_PKG_VERSION"),
-                    "transportVersion": 2,
-                    "limits": {
-                        "heartbeatSeconds": 20,
-                        "maxFrameBytes": NODE_MAX_FRAME_BYTES,
-                        "maxChannels": 64,
-                    },
-                }),
-            );
+            send_json(transport, conn_id, &build_node_welcome(nid, &node_name));
 
             // RFC-004 §3.3.2: drain queued offline deletes for this node on connect.
             if !pending_deletes.is_empty() {

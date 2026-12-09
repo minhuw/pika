@@ -3,7 +3,8 @@ use std::collections::BTreeSet;
 use pika_core::catalog;
 use pika_core::memory_search::{
     ARCHIVAL, CATEGORIES, MemoryNote, MemoryScope, MemorySearchQuery, MemorySource, PINNED,
-    TIERS, USER_SCOPE_KEY, normalize_repository, project_scope_with_key, search_memory,
+    TIERS, USER_SCOPE_KEY, normalize_repository, project_scope_from_key, resolve_target_scope,
+    search_memory,
 };
 use pika_core::redact::{scrub_cut_text, scrub_text};
 use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, RowCursor, SqlRow, SqlVal};
@@ -279,13 +280,9 @@ pub struct Revision {
 pub struct SaveNoteRequest {
     pub id: Option<String>,
     pub expected_revision: i64,
-    pub scope: String,
-    pub project: Option<String>,
+    pub scope_key: String,
     #[serde(default)]
-    pub project_key: Option<String>,
-    #[serde(default)]
-    pub project_root: Option<String>,
-    pub repository: Option<String>,
+    pub project_name: Option<String>,
     pub session_id: Option<String>,
     pub category: String,
     #[serde(default)]
@@ -301,12 +298,10 @@ pub struct SaveNoteRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ForgetNoteRequest {
     pub expected_revision: i64,
-    pub project: Option<String>,
     #[serde(default)]
-    pub project_key: Option<String>,
+    pub scope_key: Option<String>,
     #[serde(default)]
-    pub project_root: Option<String>,
-    pub repository: Option<String>,
+    pub project_name: Option<String>,
     pub session_id: Option<String>,
     pub reason: Option<String>,
 }
@@ -315,12 +310,10 @@ pub struct ForgetNoteRequest {
 #[serde(rename_all = "camelCase")]
 pub struct UsedNotesRequest {
     pub ids: Vec<String>,
-    pub project: Option<String>,
     #[serde(default)]
-    pub project_key: Option<String>,
+    pub scope_key: Option<String>,
     #[serde(default)]
-    pub project_root: Option<String>,
-    pub repository: Option<String>,
+    pub project_name: Option<String>,
     pub session_id: Option<String>,
 }
 
@@ -415,12 +408,9 @@ pub struct Committed {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DreamLeaseRequest {
-    pub project: Option<String>,
+    pub scope_key: String,
     #[serde(default)]
-    pub project_key: Option<String>,
-    #[serde(default)]
-    pub project_root: Option<String>,
-    pub repository: Option<String>,
+    pub project_name: Option<String>,
     pub session_id: Option<String>,
     pub mode: String,
 }
@@ -562,7 +552,7 @@ fn request_scopes(
 }
 
 const NOTE_SELECT: &str = "SELECT n.id, n.category, n.title, n.hook, n.body, n.provenance, n.revision,
-    n.created_at, n.updated_at, n.deleted_at, n.device_id, n.session_id, s.key, s.kind, s.label,
+    n.created_at, n.updated_at, n.deleted_at, n.node_id, n.session_id, s.key, s.kind, s.label,
     n.sources, n.last_used_at, n.tier
     FROM memory_notes n JOIN memory_scopes s ON s.key = n.scope_key";
 
@@ -781,7 +771,7 @@ fn record_note(
     let sources_json = serde_json::to_string(&note.sources)?;
     tx.execute(
         "INSERT OR REPLACE INTO memory_notes
-         (id, scope_key, category, title, hook, body, provenance, revision, created_at, updated_at, deleted_at, device_id, session_id, sources, last_used_at, tier)
+         (id, scope_key, category, title, hook, body, provenance, revision, created_at, updated_at, deleted_at, node_id, session_id, sources, last_used_at, tier)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         sql_params!(
             &note.id,
@@ -804,7 +794,7 @@ fn record_note(
     )?;
     tx.execute(
         "INSERT INTO memory_revisions
-         (note_id, revision, action, category, title, hook, body, at, device_id, session_id, reason, provenance, sources, batch_id, tier)
+         (note_id, revision, action, category, title, hook, body, at, node_id, session_id, reason, provenance, sources, batch_id, tier)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         sql_params!(
             &note.id,
@@ -1040,32 +1030,11 @@ fn remove_note(
 
 pub fn handle_view_memory<M: Meta>(
     meta: &M,
-    device_id: &str,
-    project: Option<&str>,
-    repository: Option<&str>,
+    scope_key: Option<&str>,
+    project_name: Option<&str>,
     mode: ViewMode,
 ) -> Result<Value, MemoryError> {
-    handle_view_memory_with_key(meta, device_id, None, project, repository, None, mode)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn handle_view_memory_with_key<M: Meta>(
-    meta: &M,
-    device_id: &str,
-    project_key: Option<&str>,
-    project: Option<&str>,
-    repository: Option<&str>,
-    project_root: Option<&str>,
-    mode: ViewMode,
-) -> Result<Value, MemoryError> {
-    let project_opt = project_scope_with_key(
-        project_key,
-        project,
-        repository,
-        project_root,
-        device_id,
-    )
-    .map_err(map_core_err)?;
+    let project_opt = project_scope_from_key(scope_key, project_name).map_err(map_core_err)?;
     let view = meta
         .read(|r| {
             let scopes = request_scopes(r, project_opt)?;
@@ -1116,57 +1085,25 @@ pub fn handle_view_memory_with_key<M: Meta>(
 #[allow(clippy::too_many_arguments)]
 pub fn handle_search_memory<M: Meta>(
     meta: &M,
-    device_id: &str,
     query_str: &str,
+    scope_key: Option<&str>,
+    project_name: Option<&str>,
     scope: Option<&str>,
     category: Option<&str>,
     tier: Option<&str>,
-    repository: Option<&str>,
-    project: Option<&str>,
-    limit: Option<usize>,
-) -> Result<Value, MemoryError> {
-    handle_search_memory_with_key(
-        meta,
-        device_id,
-        query_str,
-        scope,
-        category,
-        tier,
-        None,
-        repository,
-        project,
-        None,
-        limit,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn handle_search_memory_with_key<M: Meta>(
-    meta: &M,
-    device_id: &str,
-    query_str: &str,
-    scope: Option<&str>,
-    category: Option<&str>,
-    tier: Option<&str>,
-    project_key: Option<&str>,
-    repository: Option<&str>,
-    project: Option<&str>,
-    project_root: Option<&str>,
     limit: Option<usize>,
 ) -> Result<Value, MemoryError> {
     let q = MemorySearchQuery {
         q: query_str,
+        scope_key,
+        project_name,
         scope,
         category,
         tier,
-        project,
-        project_key,
-        project_root,
-        repository,
         limit,
     };
     let res = meta
-        .read(|r| Ok(search_memory(r, device_id, &q)))
+        .read(|r| Ok(search_memory(r, &q)))
         .map_err(MemoryError::from_err)?
         .map_err(map_core_err)?;
     to_json_value(&res)
@@ -1190,21 +1127,9 @@ pub fn handle_save_note<M: Meta>(
     )?;
     let reason = validate_reason(req.reason.as_deref())?;
     let session_id = validate_session_id(req.session_id.as_deref())?;
-    let project_opt = project_scope_with_key(
-        req.project_key.as_deref(),
-        req.project.as_deref(),
-        req.repository.as_deref(),
-        req.project_root.as_deref(),
-        device_id,
-    )
-    .map_err(map_core_err)?;
-    let target_raw = match req.scope.as_str() {
-        "user" => MemoryScope::user(),
-        "project" => project_opt
-            .clone()
-            .ok_or_else(|| MemoryError::bad_request("scope project needs project or repository"))?,
-        _ => return Err(MemoryError::bad_request("scope must be user or project")),
-    };
+    let target_raw =
+        resolve_target_scope(&req.scope_key, req.project_name.as_deref()).map_err(map_core_err)?;
+    let project_opt = (target_raw.kind != USER_SCOPE_KEY).then(|| target_raw.clone());
 
     let now = clock.now_ms();
     let written = meta
@@ -1247,14 +1172,9 @@ pub fn handle_forget_note<M: Meta>(
     check_revision(req.expected_revision)?;
     let reason = validate_reason(req.reason.as_deref())?;
     let session_id = validate_session_id(req.session_id.as_deref())?;
-    let project_opt = project_scope_with_key(
-        req.project_key.as_deref(),
-        req.project.as_deref(),
-        req.repository.as_deref(),
-        req.project_root.as_deref(),
-        device_id,
-    )
-    .map_err(map_core_err)?;
+    let project_opt =
+        project_scope_from_key(req.scope_key.as_deref(), req.project_name.as_deref())
+            .map_err(map_core_err)?;
 
     let now = clock.now_ms();
     let written = meta
@@ -1321,7 +1241,7 @@ pub fn handle_owner_delete_note<M: Meta>(
 pub fn handle_used_notes<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
-    device_id: &str,
+    _device_id: &str,
     req: UsedNotesRequest,
 ) -> Result<Value, MemoryError> {
     if req.ids.len() > MAX_USED {
@@ -1330,14 +1250,9 @@ pub fn handle_used_notes<M: Meta>(
         )));
     }
     validate_session_id(req.session_id.as_deref())?;
-    let project_opt = project_scope_with_key(
-        req.project_key.as_deref(),
-        req.project.as_deref(),
-        req.repository.as_deref(),
-        req.project_root.as_deref(),
-        device_id,
-    )
-    .map_err(map_core_err)?;
+    let project_opt =
+        project_scope_from_key(req.scope_key.as_deref(), req.project_name.as_deref())
+            .map_err(map_core_err)?;
     let now = clock.now_ms();
     let distinct: BTreeSet<String> = req.ids.into_iter().collect();
 
@@ -1368,7 +1283,7 @@ pub fn handle_used_notes<M: Meta>(
 // Dreaming
 // =========================================================================
 
-const LEASE_SELECT: &str = "SELECT l.id, l.mode, l.device_id, l.session_id, l.granted_at, l.expires_at, l.released_at,
+const LEASE_SELECT: &str = "SELECT l.id, l.mode, l.node_id, l.session_id, l.granted_at, l.expires_at, l.released_at,
     l.outcome, l.sessions, s.key, s.kind, s.label
     FROM memory_dream_leases l JOIN memory_scopes s ON s.key = l.scope_key";
 
@@ -1431,7 +1346,7 @@ macro_rules! scope_sessions_sql {
 
 const SCOPE_PROJECT_KEY_SESSIONS_SQL: &str = scope_sessions_sql!("s.project_key = ?1", "?2");
 const SCOPE_LOCAL_SESSIONS_SQL: &str =
-    scope_sessions_sql!("s.device = ?2 AND s.project = ?3", "?4");
+    scope_sessions_sql!("s.node_id = ?2 AND s.project = ?3", "?4");
 const SCOPE_REPO_ONE_SESSIONS_SQL: &str =
     scope_sessions_sql!("s.repository IS NOT NULL AND s.repository = ?2", "?3");
 const SCOPE_REPO_MANY_SESSIONS_SQL: &str = scope_sessions_sql!(
@@ -1547,15 +1462,12 @@ pub fn handle_acquire_dream_lease<M: Meta>(
         _ => return Err(MemoryError::bad_request("mode must be auto or manual")),
     };
     let session_id = validate_session_id(req.session_id.as_deref())?;
-    let scope_raw = project_scope_with_key(
-        req.project_key.as_deref(),
-        req.project.as_deref(),
-        req.repository.as_deref(),
-        req.project_root.as_deref(),
-        device_id,
-    )
-    .map_err(map_core_err)?
-    .ok_or_else(|| MemoryError::bad_request("project or repository is required"))?;
+    let scope_raw =
+        project_scope_from_key(Some(&req.scope_key), req.project_name.as_deref())
+            .map_err(map_core_err)?
+            .ok_or_else(|| {
+                MemoryError::bad_request("scopeKey must be a project key (repo:... or local:...)")
+            })?;
 
     let now = clock.now_ms();
     let granted = meta
@@ -1622,7 +1534,7 @@ pub fn handle_acquire_dream_lease<M: Meta>(
             };
             let sessions_json = serde_json::to_string(&lease.sessions)?;
             tx.execute(
-                "INSERT INTO memory_dream_leases (id, scope_key, mode, device_id, session_id, granted_at, expires_at, sessions)
+                "INSERT INTO memory_dream_leases (id, scope_key, mode, node_id, session_id, granted_at, expires_at, sessions)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 sql_params!(
                     &lease.id,
@@ -1722,7 +1634,7 @@ fn validate_commit_id(id: Option<&str>) -> Result<Option<String>, MemoryError> {
     }
 }
 
-const BATCH_SELECT: &str = "SELECT b.id, b.lease_id, b.mode, b.at, b.device_id, b.session_id, b.dream_session_id,
+const BATCH_SELECT: &str = "SELECT b.id, b.lease_id, b.mode, b.at, b.node_id, b.session_id, b.dream_session_id,
     b.summary, b.sessions, b.changes, b.reverted_at, s.key, s.kind, s.label, b.commit_id
     FROM memory_dream_batches b JOIN memory_scopes s ON s.key = b.scope_key";
 
@@ -1756,7 +1668,7 @@ fn committed_batch(
     commit_id: &str,
 ) -> anyhow::Result<Option<Batch>> {
     let sql = format!(
-        "{BATCH_SELECT} WHERE b.lease_id = ?1 AND b.commit_id = ?2 AND b.device_id = ?3"
+        "{BATCH_SELECT} WHERE b.lease_id = ?1 AND b.commit_id = ?2 AND b.node_id = ?3"
     );
     r.query_opt_map(&sql, sql_params!(lease_id, commit_id, device), batch_from_row)
 }
@@ -2046,7 +1958,7 @@ pub fn handle_commit_dream_lease<M: Meta>(
             let changes_json = serde_json::to_string(&batch.changes)?;
             tx.execute(
                 "INSERT INTO memory_dream_batches
-                 (id, lease_id, scope_key, mode, at, device_id, session_id, dream_session_id, summary, sessions, changes, commit_id)
+                 (id, lease_id, scope_key, mode, at, node_id, session_id, dream_session_id, summary, sessions, changes, commit_id)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 sql_params!(
                     &batch.id,
@@ -2133,7 +2045,7 @@ pub fn handle_list_revisions<M: Meta>(meta: &M, note_id: &str) -> Result<Value, 
                 return Ok(None);
             }
             let revs = r.query_map(
-                "SELECT revision, action, category, title, hook, body, at, device_id, session_id, reason, provenance, sources, batch_id, tier
+                "SELECT revision, action, category, title, hook, body, at, node_id, session_id, reason, provenance, sources, batch_id, tier
                  FROM memory_revisions WHERE note_id = ?1 ORDER BY revision ASC",
                 sql_params!(note_id),
                 |row| {

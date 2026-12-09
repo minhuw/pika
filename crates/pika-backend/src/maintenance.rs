@@ -1,12 +1,12 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use pika_core::catalog::{
     self, SETTING_DERIVED_GENERATION, SETTING_FLUSHED_HOT_SEQ, SETTING_PRICE_GEN,
     SETTING_TOMBSTONE_GEN, chunk_params, placeholders,
 };
 use pika_core::fold::{
-    FoldState, extract_line, fold_herder_lines, fold_session_lines, refresh_hidden_and_dream,
-    rehydrate_line_facts_for_pdx,
+    FoldState, extract_line, fold_herder_lines, fold_session_lines,
+    rehydrate_line_facts_for_pdx, retract_dream_subtree,
 };
 use pika_core::gc::{GcStats, sweep_gc};
 use pika_core::pdx::PdxStreamKind;
@@ -239,23 +239,17 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
     )?;
 
     // Preserve `ws_state::remembered_owner` invariant: keep rows while queued mailbox items exist.
-    let expired_remembered = tx.execute(
-        "DELETE FROM relay_remembered
-         WHERE until_ms <= ?1
-           AND NOT EXISTS (
-               SELECT 1 FROM relay_mailbox m WHERE m.session_id = relay_remembered.session_id
-           )",
-        sql_params!(now_ms),
-    )?;
+    let expired_remembered = catalog::prune_relay_remembered(tx, now_ms)?;
 
-    let expired_rate_limits = tx.execute(
-        "DELETE FROM ws_rate_limits WHERE updated_at <= ?1",
-        sql_params!(now_ms.saturating_sub(ws_state::RATE_WINDOW_MS)),
+    let expired_rate_limits = catalog::prune_rate_limits_with_prefix(
+        tx,
+        "ws:%",
+        now_ms.saturating_sub(ws_state::RATE_WINDOW_MS),
     )?;
 
     let dead_cutoff = now_ms.saturating_sub(ws_state::DEAD_AFTER_MS);
     let dead_relay_conns: Vec<String> = tx.query_col(
-        "SELECT conn_id FROM relay_online WHERE last_seen_at <= ?1 ORDER BY conn_id ASC LIMIT 500",
+        "SELECT DISTINCT conn_id FROM relay_presence WHERE conn_id IS NOT NULL AND last_seen_at <= ?1 ORDER BY conn_id ASC LIMIT 500",
         sql_params!(dead_cutoff),
     )?;
 
@@ -271,7 +265,10 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
         }
     }
 
-    let relay_count = tx.query_count("SELECT COUNT(*) FROM relay_online", &[])?;
+    let relay_count = tx.query_count(
+        "SELECT COUNT(DISTINCT conn_id) FROM relay_presence WHERE conn_id IS NOT NULL",
+        &[],
+    )?;
     let node_count = tx.query_count("SELECT COUNT(*) FROM node_channels", &[])?;
     let active_ws_count = usize::try_from((relay_count + node_count).max(0)).unwrap_or(0);
 
@@ -339,9 +336,6 @@ pub async fn reconcile_orphan_objects<M: Meta, O: Objects>(
                             format!("SELECT sidecar FROM segments WHERE sidecar IN ({ph})"),
                             format!(
                                 "SELECT staged_object FROM tail_chunks WHERE staged_object IN ({ph})"
-                            ),
-                            format!(
-                                "SELECT object_key FROM documents WHERE object_key IN ({ph})"
                             ),
                             format!("SELECT key FROM object_intents WHERE key IN ({ph})"),
                             format!(
@@ -769,7 +763,7 @@ pub async fn reindex_user<M: Meta, O: Objects>(
 
     let streams: Vec<(i64, String, String, String, Option<String>)> = meta.read(|r| {
         let rows = r.query(
-            "SELECT id, key, kind, device, meta FROM streams ORDER BY id ASC",
+            "SELECT id, key, kind, node_id, meta FROM streams ORDER BY id ASC",
             &[],
         )?;
         rows.into_iter()
@@ -843,9 +837,24 @@ pub async fn reindex_user<M: Meta, O: Objects>(
             }
         }
 
+        // Preserve inline `goal_md`/`plan_md` stored on `herder_runs` before clearing derived tables.
+        let saved_herder_docs: Vec<(String, Option<String>, Option<String>)> = tx
+            .query(
+                "SELECT run_id, goal_md, plan_md FROM herder_runs WHERE goal_md IS NOT NULL OR plan_md IS NOT NULL",
+                &[],
+            )?
+            .into_iter()
+            .map(|r| {
+                Ok((
+                    r.get_str(0)?.to_owned(),
+                    r.get_opt_str(1)?.map(str::to_owned),
+                    r.get_opt_str(2)?.map(str::to_owned),
+                ))
+            })
+            .collect::<anyhow::Result<_>>()?;
+
         // Clear strictly the derived tables listed in `catalog::REINDEX_CLEAR_TABLES`;
-        // non-derived tables (`workspaces`, `node_agents`, `agent_sessions`,
-        // `project_key_rebinds`, `workspace_projects`, `relay_*`, `memory_*`, etc.)
+        // non-derived tables (`workspaces`, `node_agents`, `projects`, `relay_*`, `memory_*`, etc.)
         // are NEVER cleared by `pika reindex`.
         for table in catalog::REINDEX_CLEAR_TABLES {
             tx.execute(&format!("DELETE FROM {table}"), &[])?;
@@ -860,11 +869,6 @@ pub async fn reindex_user<M: Meta, O: Objects>(
                 SqlVal::Blob(gen_bytes.clone()),
             ],
         )?;
-
-        let mut hidden_root_ids: HashSet<String> = HashSet::new();
-        for row in tx.query("SELECT id FROM hidden_sessions", &[])? {
-            hidden_root_ids.insert(row.get_str(0)?.to_owned());
-        }
 
         for StreamSnapshot {
             id: stream_id,
@@ -925,19 +929,19 @@ pub async fn reindex_user<M: Meta, O: Objects>(
             )?;
         }
 
-        let all_session_ids: Vec<String> =
-            tx.query_col("SELECT id FROM sessions ORDER BY sid ASC", &[])?;
-        for sid_str in all_session_ids {
-            if hidden_root_ids.contains(&sid_str)
-                || tx
-                    .query_opt(
-                        "SELECT 1 FROM session_links l JOIN sessions s USING (sid) WHERE s.id = ?1 AND l.agent_type = 'memory-dream'",
-                        sql_params!(sid_str.as_str()),
-                    )?
-                    .is_some()
-            {
-                refresh_hidden_and_dream(tx, &sid_str, now)?;
-            }
+        for (run_id, goal_md, plan_md) in &saved_herder_docs {
+            tx.execute(
+                "UPDATE herder_runs SET goal_md = COALESCE(?2, goal_md), plan_md = COALESCE(?3, plan_md) WHERE run_id = ?1",
+                sql_params!(run_id, goal_md.as_deref(), plan_md.as_deref()),
+            )?;
+        }
+
+        let dream_roots: Vec<String> = tx.query_col(
+            "SELECT s.id FROM session_links l JOIN sessions s USING (sid) WHERE l.agent_type = 'memory-dream' ORDER BY s.sid ASC",
+            &[],
+        )?;
+        for sid_str in dream_roots {
+            retract_dream_subtree(tx, &sid_str, now)?;
         }
         Ok(())
     })?;

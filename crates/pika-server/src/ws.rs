@@ -7,8 +7,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use pika_backend::handlers::WsAcceptPlan;
 use pika_backend::ws_hub::{
-    self, NODE_MAX_FRAME_BYTES, RELAY_MAX_FRAME_BYTES, WS_CLOSE_BAD_FRAME, WsAttachment, WsKind,
-    WsTransport,
+    self, NODE_MAX_FRAME_BYTES, WS_CLOSE_BAD_FRAME, WsAttachment, WsKind, WsTransport,
 };
 use pika_core::traits::Clock;
 use tokio::sync::mpsc;
@@ -177,11 +176,7 @@ pub async fn drive_socket(
                 match next_msg {
                     Some(Ok(Message::Text(text))) => {
                         let text = text.to_string();
-                        let max_bytes = match kind {
-                            WsKind::NodeAgent | WsKind::NodeBrowser => NODE_MAX_FRAME_BYTES,
-                            WsKind::RelayNode => RELAY_MAX_FRAME_BYTES,
-                        };
-                        if text.len() > max_bytes {
+                        if text.len() > NODE_MAX_FRAME_BYTES {
                             user.ws.close_conn(&conn_id, WS_CLOSE_BAD_FRAME, "frame_too_large");
                             break;
                         }
@@ -235,7 +230,7 @@ pub async fn drive_socket(
         let still_present = user_c.ws.get_attachment(&cid_c).is_some();
         let _ = ws_hub::on_ws_close(user_c.meta.as_ref(), user_c.ws.as_ref(), &cid_c);
         user_c.ws.unregister(&cid_c);
-        if !still_present && kind == WsKind::NodeAgent {
+        if !still_present && kind == WsKind::Node {
             ws_hub::broadcast_nodes_to_browsers(user_c.meta.as_ref(), user_c.ws.as_ref());
         }
     })

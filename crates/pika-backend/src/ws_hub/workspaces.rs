@@ -1,12 +1,12 @@
-use std::collections::BTreeSet;
-
 use pika_core::sql_params;
 use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt};
 use pika_core::util::{self, format_iso_ms};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::agents::{ManagedMemberInput, list_agent_rooms_tx, upsert_managed_room_member_tx};
+use super::agents::{
+    ManagedMemberInput, list_agent_rooms_tx, parse_session_ids_json, upsert_managed_room_member_tx,
+};
 use super::helpers::{send_to_node_conns, slugify_ascii};
 use super::rooms::{allocate_managed_room_name, delete_room_cascade_tx, room_rep_tx};
 use super::{HubHttpError, MAX_ROOMS_PER_KIND, WsKind, WsTransport};
@@ -45,7 +45,7 @@ fn push_workspace_sync_to_node(
         "rooms": rooms,
     })
     .to_string();
-    send_to_node_conns(transport, node_id, WsKind::RelayNode, &frame);
+    send_to_node_conns(transport, node_id, WsKind::Node, &frame);
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -308,9 +308,9 @@ pub fn http_workspace_delete<M: Meta>(
 }
 
 /// Atomic single-`Meta::tx` assignment of `(node_id, agent_id)` to a Workspace (`Some(ws_id)`) or
-/// ungrouped (`None`), swapping all linked `agent_sessions` IDs out of the old `#ws-*` room,
+/// ungrouped (`None`), swapping all linked `session_ids_json` IDs out of the old `#ws-*` room,
 /// enrolling `current_session_id` into the new `#ws-*` room (if active), and pushing
-/// `workspace.sync` over Relay v2 post-commit (RFC-008 §4.2.2).
+/// `workspace.sync` over unified `/api/node/ws` post-commit (RFC-008 §4.2.2).
 pub fn http_workspace_assign_agent<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,
@@ -330,7 +330,7 @@ pub fn http_workspace_assign_agent<M: Meta>(
     let rooms = meta
         .tx(|tx| -> anyhow::Result<Result<Vec<String>, HubHttpError>> {
             let Some(arow) = tx.query_opt(
-                "SELECT kind, workspace_id, archived, current_session_id, name, project_name, cwd \
+                "SELECT kind, workspace_id, archived, current_session_id, name, project_name, cwd, session_ids_json \
                  FROM node_agents WHERE node_id = ?1 AND agent_id = ?2",
                 sql_params!(node_id, agent_id),
             )?
@@ -343,7 +343,8 @@ pub fn http_workspace_assign_agent<M: Meta>(
             }
             let (old_ws_id, archived) = (c.opt_str()?, c.take::<bool>()?);
             let current_session_id = c.opt_str()?.filter(|s| !s.is_empty());
-            let (agent_name, project_name, cwd) = (c.opt_str()?, c.opt_str()?, c.opt_str()?);
+            let (agent_name, project_name, cwd, session_ids_raw) =
+                (c.opt_str()?, c.opt_str()?, c.opt_str()?, c.opt_str()?);
 
             let new_room_name = if let Some(ref wid) = new_ws_id {
                 let Some(rn) = tx.query_scalar::<String>(
@@ -373,13 +374,7 @@ pub fn http_workspace_assign_agent<M: Meta>(
                 sql_params!(new_ws_id.as_deref(), now, node_id, agent_id),
             )?;
 
-            let mut all_sids: BTreeSet<String> = tx
-                .query_col::<String>(
-                    "SELECT session_id FROM agent_sessions WHERE node_id = ?1 AND agent_id = ?2",
-                    sql_params!(node_id, agent_id),
-                )?
-                .into_iter()
-                .collect();
+            let mut all_sids = parse_session_ids_json(session_ids_raw);
             if let Some(cur) = current_session_id {
                 all_sids.insert(cur.to_owned());
             }

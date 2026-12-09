@@ -8,8 +8,8 @@ use crate::memory::{
     UsedNotesRequest, ViewMode, handle_acquire_dream_lease, handle_commit_dream_lease,
     handle_forget_note, handle_list_batches, handle_list_revisions, handle_owner_delete_note,
     handle_owner_scope_notes, handle_owner_scopes, handle_release_dream_lease,
-    handle_renew_dream_lease, handle_revert_batch, handle_save_note, handle_search_memory_with_key,
-    handle_used_notes, handle_view_memory_with_key,
+    handle_renew_dream_lease, handle_revert_batch, handle_save_note, handle_search_memory,
+    handle_used_notes, handle_view_memory,
 };
 use crate::ui::user_mount_base;
 
@@ -89,7 +89,7 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
-    let subpath = strip_api_prefix(path, "/api/agent/v1");
+    let subpath = strip_api_prefix(path, "/api/node/agent");
 
     if !is_agent_allowlisted(&req.method, subpath) {
         return HttpResponse::err(404, "not_found");
@@ -118,13 +118,10 @@ where
                 Some("index") => ViewMode::Index,
                 Some(_) => return bad_request_msg("view must be full or index"),
             };
-            resp_mem(handle_view_memory_with_key(
+            resp_mem(handle_view_memory(
                 env.meta,
-                &node.node_id,
-                qp.get("projectKey").map(String::as_str),
-                qp.get("project").map(String::as_str),
-                qp.get("repository").map(String::as_str),
-                qp.get("projectRoot").map(String::as_str),
+                qp.get("scopeKey").map(String::as_str),
+                qp.get("projectName").map(String::as_str),
                 mode,
             ))
         }
@@ -138,17 +135,14 @@ where
                     Err(_) => return bad_request_msg("limit must be 1 to 100"),
                 },
             };
-            resp_mem(handle_search_memory_with_key(
+            resp_mem(handle_search_memory(
                 env.meta,
-                &node.node_id,
                 q,
+                qp.get("scopeKey").map(String::as_str),
+                qp.get("projectName").map(String::as_str),
                 qp.get("scope").map(String::as_str),
                 qp.get("category").map(String::as_str),
                 qp.get("tier").map(String::as_str),
-                qp.get("projectKey").map(String::as_str),
-                qp.get("repository").map(String::as_str),
-                qp.get("project").map(String::as_str),
-                qp.get("projectRoot").map(String::as_str),
                 limit,
             ))
         }
@@ -246,8 +240,8 @@ where
         ("GET", "/memory") => Some(resp_mem(handle_owner_scopes(env.meta))),
         ("GET", "/memory/notes") => {
             let qp = req.query_params();
-            let Some(scope) = qp.get("scope") else {
-                return Some(bad_request_msg("scope is required"));
+            let Some(scope) = qp.get("scopeKey").or_else(|| qp.get("scope")) else {
+                return Some(bad_request_msg("scopeKey is required"));
             };
             Some(resp_mem(handle_owner_scope_notes(env.meta, scope)))
         }
@@ -276,8 +270,8 @@ where
         }
         ("GET", "/memory/batches") => {
             let qp = req.query_params();
-            let Some(scope) = qp.get("scope") else {
-                return Some(bad_request_msg("scope is required"));
+            let Some(scope) = qp.get("scopeKey").or_else(|| qp.get("scope")) else {
+                return Some(bad_request_msg("scopeKey is required"));
             };
             Some(resp_mem(handle_list_batches(env.meta, scope)))
         }

@@ -14,7 +14,7 @@ use pika_core::catalog::{
     BotWebhookRow,
 };
 use pika_core::traits::MetaRead;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 pub use crud::{
@@ -36,7 +36,7 @@ pub use webhooks::{
     patch_bot_webhook, rotate_bot_webhook_secret, verify_webhook_signature,
 };
 
-/// Maximum accepted raw request body size for `POST /api/webhooks/v1/:hookId` (`256 KiB`).
+/// Maximum accepted raw request body size for `POST /api/public/webhooks/:hookId` (`256 KiB`).
 pub const MAX_WEBHOOK_BODY_BYTES: usize = 256 * 1024;
 /// Offline webhook delivery retention window (`7 days`).
 pub const WEBHOOK_BUFFER_TTL_MS: i64 = 7 * 86_400_000;
@@ -286,97 +286,15 @@ pub(crate) fn validate_safe_id_opt(
     Ok(Some(trimmed.to_owned()))
 }
 
-fn parse_two_digits(bytes: &[u8], idx: usize) -> Option<u8> {
-    let a = *bytes.get(idx)?;
-    let b = *bytes.get(idx + 1)?;
-    if !a.is_ascii_digit() || !b.is_ascii_digit() {
-        return None;
-    }
-    Some((a - b'0') * 10 + (b - b'0'))
-}
-
-pub(crate) fn is_valid_iso_timestamp(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() < 20 {
-        return false;
-    }
-    if !b[0..4].iter().all(u8::is_ascii_digit)
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || b[10] != b'T'
-        || b[13] != b':'
-        || b[16] != b':'
-    {
-        return false;
-    }
-    let Some(month) = parse_two_digits(b, 5) else {
-        return false;
-    };
-    let Some(day) = parse_two_digits(b, 8) else {
-        return false;
-    };
-    let Some(hour) = parse_two_digits(b, 11) else {
-        return false;
-    };
-    let Some(min) = parse_two_digits(b, 14) else {
-        return false;
-    };
-    let Some(sec) = parse_two_digits(b, 17) else {
-        return false;
-    };
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || min > 59
-        || sec > 59
-    {
-        return false;
-    }
-    let mut pos = 19;
-    if b.get(pos) == Some(&b'.') {
-        pos += 1;
-        let frac_start = pos;
-        while pos < b.len() && b[pos].is_ascii_digit() {
-            pos += 1;
-        }
-        let frac_len = pos - frac_start;
-        if !(1..=9).contains(&frac_len) {
-            return false;
-        }
-    }
-    match b.get(pos) {
-        Some(&b'Z') => pos + 1 == b.len(),
-        Some(&(b'+' | b'-')) => {
-            if pos + 6 != b.len() || b[pos + 3] != b':' {
-                return false;
-            }
-            let Some(oh) = parse_two_digits(b, pos + 1) else {
-                return false;
-            };
-            let Some(om) = parse_two_digits(b, pos + 4) else {
-                return false;
-            };
-            oh <= 23 && om <= 59
-        }
-        _ => false,
-    }
-}
-
-pub(crate) fn validate_iso_time_opt(
-    raw: Option<String>,
+pub(crate) fn validate_unix_ms_opt(
+    raw: Option<i64>,
     code: &'static str,
-) -> Result<Option<String>, BotError> {
-    let Some(s) = raw else {
-        return Ok(None);
-    };
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
+) -> Result<Option<i64>, BotError> {
+    match raw {
+        None => Ok(None),
+        Some(ms) if ms >= 0 => Ok(Some(ms)),
+        Some(_) => Err(BotError::new(400, code)),
     }
-    if !is_valid_iso_timestamp(trimmed) {
-        return Err(BotError::new(400, code));
-    }
-    Ok(Some(trimmed.to_owned()))
 }
 
 pub(crate) fn validate_abs_path_opt(
@@ -602,7 +520,7 @@ pub(crate) fn validate_bot_look_around(val: &Value) -> Result<String, BotError> 
     }
     if let Some(v) = obj.get("lastRunAt")
         && !v.is_null()
-        && !v.as_str().is_some_and(is_valid_iso_timestamp)
+        && !v.as_i64().is_some_and(|n| n >= 0)
     {
         return Err(BotError::new(400, "invalid_look_around"));
     }
@@ -647,7 +565,7 @@ pub(crate) fn validate_bot_memory_upkeep(val: &Value) -> Result<String, BotError
     }
     if let Some(v) = obj.get("lastRunAt")
         && !v.is_null()
-        && !v.as_str().is_some_and(is_valid_iso_timestamp)
+        && !v.as_i64().is_some_and(|n| n >= 0)
     {
         return Err(BotError::new(400, "invalid_memory_upkeep"));
     }
@@ -697,7 +615,305 @@ fn parse_json_or_arr(raw: &str) -> Value {
 
 pub(crate) fn webhook_ingest_url(ingest_base: &str, hook_id: &str) -> String {
     let base = ingest_base.trim_end_matches('/');
-    format!("{base}/api/webhooks/v1/{hook_id}")
+    format!("{base}/api/public/webhooks/{hook_id}")
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BotView {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub avatar: String,
+    pub host_node_id: Option<String>,
+    pub host_node_name: Option<String>,
+    pub host_generation: i64,
+    pub previous_host_node_id: Option<String>,
+    pub previous_host_node_name: Option<String>,
+    pub host_moved_at: Option<i64>,
+    pub soul_md: String,
+    pub memory_md: String,
+    pub has_undo: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prev_memory_md: Option<String>,
+    pub permission_mode: String,
+    pub default_model: Option<String>,
+    pub default_thinking: Option<String>,
+    pub default_cwd: Option<String>,
+    pub tools: Value,
+    pub chatrooms: Value,
+    pub look_around: Value,
+    pub memory_upkeep: Value,
+    pub enabled: bool,
+    pub revision: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub open_needs_count: u64,
+    pub automations_count: u64,
+    pub webhooks_count: u64,
+}
+
+impl BotView {
+    pub fn from_row(
+        row: &BotRow,
+        counts: BotCounts,
+        node_names: &BTreeMap<String, String>,
+        include_prev_memory: bool,
+    ) -> Self {
+        Self {
+            id: row.id.clone(),
+            slug: row.slug.clone(),
+            name: row.name.clone(),
+            description: row.description.clone(),
+            avatar: row.avatar.clone(),
+            host_node_id: row.host_node_id.clone(),
+            host_node_name: row
+                .host_node_id
+                .as_deref()
+                .and_then(|id| node_names.get(id))
+                .cloned(),
+            host_generation: row.host_generation,
+            previous_host_node_id: row.previous_host_node_id.clone(),
+            previous_host_node_name: row
+                .previous_host_node_id
+                .as_deref()
+                .and_then(|id| node_names.get(id))
+                .cloned(),
+            host_moved_at: row.host_moved_at,
+            soul_md: row.soul_md.clone(),
+            memory_md: row.memory_md.clone(),
+            has_undo: row.prev_memory_md.is_some(),
+            prev_memory_md: include_prev_memory
+                .then(|| row.prev_memory_md.clone())
+                .flatten(),
+            permission_mode: row.permission_mode.clone(),
+            default_model: row.default_model.clone(),
+            default_thinking: row.default_thinking.clone(),
+            default_cwd: row.default_cwd.clone(),
+            tools: parse_json_or_obj(&row.tools_json),
+            chatrooms: parse_json_or_arr(&row.chatrooms_json),
+            look_around: parse_json_or_obj(&row.look_around_json),
+            memory_upkeep: parse_json_or_obj(&row.memory_upkeep_json),
+            enabled: row.enabled,
+            revision: row.revision,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            open_needs_count: counts.open_needs,
+            automations_count: counts.automations,
+            webhooks_count: counts.webhooks,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BotAutomationView {
+    pub id: String,
+    pub bot_id: String,
+    pub name: String,
+    pub prompt: String,
+    pub trigger_kind: String,
+    pub schedule_spec: String,
+    pub timezone: String,
+    pub event_filter: Value,
+    pub permission_mode: Option<String>,
+    pub cwd: Option<String>,
+    pub enabled: bool,
+    pub missed_run_grace_min: i64,
+    pub max_turns: i64,
+    pub last_run_at: Option<i64>,
+    pub last_status: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl From<&BotAutomationRow> for BotAutomationView {
+    fn from(row: &BotAutomationRow) -> Self {
+        Self {
+            id: row.id.clone(),
+            bot_id: row.bot_id.clone(),
+            name: row.name.clone(),
+            prompt: row.prompt.clone(),
+            trigger_kind: row.trigger_kind.clone(),
+            schedule_spec: row.schedule_spec.clone(),
+            timezone: row.timezone.clone(),
+            event_filter: parse_json_or_obj(&row.event_filter_json),
+            permission_mode: row.permission_mode.clone(),
+            cwd: row.cwd.clone(),
+            enabled: row.enabled,
+            missed_run_grace_min: row.missed_run_grace_min,
+            max_turns: row.max_turns,
+            last_run_at: row.last_run_at,
+            last_status: row.last_status.clone(),
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BotWebhookView {
+    pub id: String,
+    pub bot_id: String,
+    pub automation_id: Option<String>,
+    pub name: String,
+    pub provider: String,
+    pub secret_preview: String,
+    pub event_filter: Value,
+    pub enabled: bool,
+    pub ingest_url: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_delivery_at: Option<i64>,
+}
+
+impl BotWebhookView {
+    pub fn from_row(row: &BotWebhookRow, ingest_base: &str) -> Self {
+        Self {
+            id: row.id.clone(),
+            bot_id: row.bot_id.clone(),
+            automation_id: row.automation_id.clone(),
+            name: row.name.clone(),
+            provider: row.provider.clone(),
+            secret_preview: row.secret_preview.clone(),
+            event_filter: parse_json_or_obj(&row.event_filter_json),
+            enabled: row.enabled,
+            ingest_url: webhook_ingest_url(ingest_base, &row.id),
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            last_delivery_at: row.last_delivery_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BotWebhookDeliveryView {
+    pub id: String,
+    pub webhook_id: String,
+    pub bot_id: String,
+    pub automation_id: Option<String>,
+    pub target_node_id: Option<String>,
+    pub provider: String,
+    pub event_name: String,
+    pub delivery_id: String,
+    pub headers: Value,
+    pub payload: Value,
+    pub status: String,
+    pub error: Option<String>,
+    pub received_at: i64,
+    pub expires_at: i64,
+    pub dispatched_at: Option<i64>,
+    pub acked_at: Option<i64>,
+}
+
+impl From<&BotWebhookDeliveryRow> for BotWebhookDeliveryView {
+    fn from(row: &BotWebhookDeliveryRow) -> Self {
+        let payload = match serde_json::from_str::<Value>(&row.payload_json) {
+            Ok(val @ Value::Object(_)) => val,
+            _ => Value::String(row.payload_json.clone()),
+        };
+        Self {
+            id: row.id.clone(),
+            webhook_id: row.webhook_id.clone(),
+            bot_id: row.bot_id.clone(),
+            automation_id: row.automation_id.clone(),
+            target_node_id: row.target_node_id.clone(),
+            provider: row.provider.clone(),
+            event_name: row.event_name.clone(),
+            delivery_id: row.delivery_id.clone(),
+            headers: parse_json_or_obj(&row.headers_json),
+            payload,
+            status: row.status.clone(),
+            error: row.error.clone(),
+            received_at: row.received_at,
+            expires_at: row.expires_at,
+            dispatched_at: row.dispatched_at,
+            acked_at: row.acked_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BotRunView {
+    pub id: String,
+    pub bot_id: String,
+    pub automation_id: Option<String>,
+    pub host_node_id: Option<String>,
+    pub trigger_kind: String,
+    pub trigger_ref: Option<String>,
+    pub permission_mode: String,
+    pub status: String,
+    pub session_id: Option<String>,
+    pub worker_branch: Option<String>,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+impl From<&BotRunRow> for BotRunView {
+    fn from(row: &BotRunRow) -> Self {
+        Self {
+            id: row.id.clone(),
+            bot_id: row.bot_id.clone(),
+            automation_id: row.automation_id.clone(),
+            host_node_id: row.host_node_id.clone(),
+            trigger_kind: row.trigger_kind.clone(),
+            trigger_ref: row.trigger_ref.clone(),
+            permission_mode: row.permission_mode.clone(),
+            status: row.status.clone(),
+            session_id: row.session_id.clone(),
+            worker_branch: row.worker_branch.clone(),
+            summary: row.summary.clone(),
+            error: row.error.clone(),
+            started_at: row.started_at,
+            finished_at: row.finished_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BotNeedView {
+    pub id: String,
+    pub bot_id: String,
+    pub run_id: Option<String>,
+    pub host_node_id: Option<String>,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub metadata: Value,
+    pub status: String,
+    pub resolution: Option<String>,
+    pub created_at: i64,
+    pub resolved_at: Option<i64>,
+}
+
+impl From<&BotNeedRow> for BotNeedView {
+    fn from(row: &BotNeedRow) -> Self {
+        Self {
+            id: row.id.clone(),
+            bot_id: row.bot_id.clone(),
+            run_id: row.run_id.clone(),
+            host_node_id: row.host_node_id.clone(),
+            kind: row.kind.clone(),
+            title: row.title.clone(),
+            body: row.body.clone(),
+            metadata: parse_json_or_obj(&row.metadata_json),
+            status: row.status.clone(),
+            resolution: row.resolution.clone(),
+            created_at: row.created_at,
+            resolved_at: row.resolved_at,
+        }
+    }
+}
+
+pub(crate) fn to_view_value<T: Serialize>(view: T) -> Value {
+    serde_json::to_value(view).expect("bot DTO serializes")
 }
 
 pub(crate) fn bot_row_to_json(
@@ -705,47 +921,7 @@ pub(crate) fn bot_row_to_json(
     counts: BotCounts,
     node_names: &BTreeMap<String, String>,
 ) -> Value {
-    let host_node_name = row
-        .host_node_id
-        .as_deref()
-        .and_then(|id| node_names.get(id))
-        .cloned();
-    let previous_host_node_name = row
-        .previous_host_node_id
-        .as_deref()
-        .and_then(|id| node_names.get(id))
-        .cloned();
-    json!({
-        "id": row.id,
-        "slug": row.slug,
-        "name": row.name,
-        "description": row.description,
-        "avatar": row.avatar,
-        "hostNodeId": row.host_node_id,
-        "hostNodeName": host_node_name,
-        "hostGeneration": row.host_generation,
-        "previousHostNodeId": row.previous_host_node_id,
-        "previousHostNodeName": previous_host_node_name,
-        "hostMovedAt": row.host_moved_at,
-        "soulMd": row.soul_md,
-        "memoryMd": row.memory_md,
-        "hasUndo": row.prev_memory_md.is_some(),
-        "permissionMode": row.permission_mode,
-        "defaultModel": row.default_model,
-        "defaultThinking": row.default_thinking,
-        "defaultCwd": row.default_cwd,
-        "tools": parse_json_or_obj(&row.tools_json),
-        "chatrooms": parse_json_or_arr(&row.chatrooms_json),
-        "lookAround": parse_json_or_obj(&row.look_around_json),
-        "memoryUpkeep": parse_json_or_obj(&row.memory_upkeep_json),
-        "enabled": row.enabled,
-        "revision": row.revision,
-        "createdAt": row.created_at,
-        "updatedAt": row.updated_at,
-        "openNeedsCount": counts.open_needs,
-        "automationsCount": counts.automations,
-        "webhooksCount": counts.webhooks,
-    })
+    to_view_value(BotView::from_row(row, counts, node_names, false))
 }
 
 pub(crate) fn bot_row_to_node_sync_json(
@@ -753,111 +929,25 @@ pub(crate) fn bot_row_to_node_sync_json(
     counts: BotCounts,
     node_names: &BTreeMap<String, String>,
 ) -> Value {
-    let mut val = bot_row_to_json(row, counts, node_names);
-    if let Some(ref prev) = row.prev_memory_md
-        && let Some(obj) = val.as_object_mut()
-    {
-        obj.insert("prevMemoryMd".to_owned(), Value::String(prev.clone()));
-    }
-    val
+    to_view_value(BotView::from_row(row, counts, node_names, true))
 }
 
 pub(crate) fn automation_row_to_json(row: &BotAutomationRow) -> Value {
-    json!({
-        "id": row.id,
-        "botId": row.bot_id,
-        "name": row.name,
-        "prompt": row.prompt,
-        "triggerKind": row.trigger_kind,
-        "scheduleSpec": row.schedule_spec,
-        "timezone": row.timezone,
-        "eventFilter": parse_json_or_obj(&row.event_filter_json),
-        "permissionMode": row.permission_mode,
-        "cwd": row.cwd,
-        "enabled": row.enabled,
-        "missedRunGraceMin": row.missed_run_grace_min,
-        "maxTurns": row.max_turns,
-        "lastRunAt": row.last_run_at,
-        "lastStatus": row.last_status,
-        "createdAt": row.created_at,
-        "updatedAt": row.updated_at,
-    })
+    to_view_value(BotAutomationView::from(row))
 }
 
 pub(crate) fn webhook_row_to_json(row: &BotWebhookRow, ingest_base: &str) -> Value {
-    json!({
-        "id": row.id,
-        "botId": row.bot_id,
-        "automationId": row.automation_id,
-        "name": row.name,
-        "provider": row.provider,
-        "secretPreview": row.secret_preview,
-        "eventFilter": parse_json_or_obj(&row.event_filter_json),
-        "enabled": row.enabled,
-        "ingestUrl": webhook_ingest_url(ingest_base, &row.id),
-        "createdAt": row.created_at,
-        "updatedAt": row.updated_at,
-        "lastDeliveryAt": row.last_delivery_at,
-    })
+    to_view_value(BotWebhookView::from_row(row, ingest_base))
 }
 
 pub(crate) fn delivery_row_to_json(row: &BotWebhookDeliveryRow) -> Value {
-    let payload = match serde_json::from_str::<Value>(&row.payload_json) {
-        Ok(val @ Value::Object(_)) => val,
-        _ => Value::String(row.payload_json.clone()),
-    };
-    json!({
-        "id": row.id,
-        "webhookId": row.webhook_id,
-        "botId": row.bot_id,
-        "automationId": row.automation_id,
-        "targetNodeId": row.target_node_id,
-        "provider": row.provider,
-        "eventName": row.event_name,
-        "deliveryId": row.delivery_id,
-        "headers": parse_json_or_obj(&row.headers_json),
-        "payload": payload,
-        "status": row.status,
-        "error": row.error,
-        "receivedAt": row.received_at,
-        "expiresAt": row.expires_at,
-        "dispatchedAt": row.dispatched_at,
-        "ackedAt": row.acked_at,
-    })
+    to_view_value(BotWebhookDeliveryView::from(row))
 }
 
 pub(crate) fn run_row_to_json(row: &BotRunRow) -> Value {
-    json!({
-        "id": row.id,
-        "botId": row.bot_id,
-        "automationId": row.automation_id,
-        "hostNodeId": row.host_node_id,
-        "triggerKind": row.trigger_kind,
-        "triggerRef": row.trigger_ref,
-        "permissionMode": row.permission_mode,
-        "status": row.status,
-        "sessionId": row.session_id,
-        "workerBranch": row.worker_branch,
-        "summary": row.summary,
-        "error": row.error,
-        "startedAt": row.started_at,
-        "finishedAt": row.finished_at,
-    })
+    to_view_value(BotRunView::from(row))
 }
 
 pub(crate) fn need_row_to_json(row: &BotNeedRow) -> Value {
-    json!({
-        "id": row.id,
-        "botId": row.bot_id,
-        "runId": row.run_id,
-        "hostNodeId": row.host_node_id,
-        "kind": row.kind,
-        "title": row.title,
-        "body": row.body,
-        "metadata": parse_json_or_obj(&row.metadata_json),
-        "status": row.status,
-        "resolution": row.resolution,
-        "createdAt": row.created_at,
-        "resolvedAt": row.resolved_at,
-    })
+    to_view_value(BotNeedView::from(row))
 }

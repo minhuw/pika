@@ -1,5 +1,5 @@
-//! Synchronous line extraction, rollup aggregation, visibility propagation, and
-//! `Meta::tx` folding for session and Herder journal streams.
+//! Synchronous line extraction, rollup aggregation, and `Meta::tx` folding for
+//! session and Herder journal streams.
 
 mod extract;
 mod herder;
@@ -8,7 +8,6 @@ mod reducer;
 mod rollup;
 mod session;
 mod state;
-mod visibility;
 
 #[cfg(test)]
 mod tests;
@@ -37,10 +36,9 @@ pub use rollup::{
     decode_priced_calls_chunk, encode_priced_call_tuples, encode_priced_calls_chunk,
     pack_priced_calls_chunks, plausible_timing_val,
 };
-pub use session::fold_session_lines;
+pub use session::{fold_session_lines, retract_dream_subtree};
 pub use state::{
     FoldState, compute_herder_project_key, compute_herder_repo, compute_session_kind,
     compute_session_project, compute_session_project_for_kind, compute_session_project_key,
     compute_session_repository, refresh_stream_meta,
 };
-pub use visibility::refresh_hidden_and_dream;

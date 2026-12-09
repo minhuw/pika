@@ -1,4 +1,4 @@
-//! Node-authenticated Bot sync operations (`/api/node-sync/v1/bots/*`, strictly bound to `Bearer pkn_`).
+//! Node-authenticated Bot sync operations (`/api/node/sync/bots/*`, strictly bound to `Bearer pkn_`).
 
 use pika_core::catalog::{
     BotNeedRow, BotRow, BotRunRow, ack_bot_webhook_delivery, bot_counts_for_id, bot_counts_map,
@@ -10,17 +10,16 @@ use pika_core::catalog::{
     upsert_bot_run,
 };
 use pika_core::traits::{Clock, IdGen, Meta, MetaRead};
-use pika_core::util::format_iso_ms;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
     BotError, MAX_BOT_DOC_BYTES, MAX_BOT_NEED_BODY_BYTES, PatchField, automation_row_to_json,
     bot_row_to_json, bot_row_to_node_sync_json, clean_opt_str, delivery_row_to_json,
-    load_node_names_map, need_row_to_json, run_row_to_json, truncate_utf8, validate_iso_time_opt,
-    validate_name, validate_need_kind, validate_need_metadata, validate_need_status,
-    validate_permission_mode, validate_run_status, validate_safe_branch_opt, validate_safe_id_opt,
-    validate_trigger_kind,
+    load_node_names_map, need_row_to_json, run_row_to_json, truncate_utf8, validate_name,
+    validate_need_kind, validate_need_metadata, validate_need_status, validate_permission_mode,
+    validate_run_status, validate_safe_branch_opt, validate_safe_id_opt, validate_trigger_kind,
+    validate_unix_ms_opt,
 };
 
 fn default_true() -> bool {
@@ -63,9 +62,9 @@ pub struct NodeCreateRunRequest {
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
-    pub started_at: Option<String>,
+    pub started_at: Option<i64>,
     #[serde(default)]
-    pub finished_at: Option<String>,
+    pub finished_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -82,7 +81,7 @@ pub struct NodePatchRunRequest {
     #[serde(default)]
     pub error: PatchField<String>,
     #[serde(default)]
-    pub finished_at: PatchField<String>,
+    pub finished_at: PatchField<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -145,9 +144,9 @@ pub fn get_node_bots_bundle<M: Meta>(
     clock: &dyn Clock,
     caller_node_id: &str,
 ) -> Result<Value, BotError> {
-    let now_iso = format_iso_ms(clock.now_ms());
+    let now_ms = clock.now_ms();
     meta.tx(|tx| {
-        expire_bot_webhook_deliveries(tx, &now_iso)?;
+        expire_bot_webhook_deliveries(tx, now_ms)?;
         let bot_rows = list_bots_for_node(tx, caller_node_id, 500)?;
         let counts = bot_counts_map(tx)?;
         let node_names = load_node_names_map(tx)?;
@@ -166,7 +165,7 @@ pub fn get_node_bots_bundle<M: Meta>(
             .map(automation_row_to_json)
             .collect();
         let deliveries: Vec<Value> =
-            list_pending_bot_deliveries_for_node(tx, caller_node_id, &now_iso, 200)?
+            list_pending_bot_deliveries_for_node(tx, caller_node_id, now_ms, 200)?
                 .iter()
                 .map(delivery_row_to_json)
                 .collect();
@@ -204,7 +203,7 @@ pub fn update_bot_memory_from_node<M: Meta>(
     {
         return Err(BotError::new(400, "soul_md_too_large"));
     }
-    let now_iso = format_iso_ms(clock.now_ms());
+    let now_ms = clock.now_ms();
     meta.tx(|tx| -> anyhow::Result<Result<Value, BotError>> {
         let mut bot = match require_bot_hosted_by_node(tx, bot_id, caller_node_id)? {
             Ok(b) => b,
@@ -226,7 +225,7 @@ pub fn update_bot_memory_from_node<M: Meta>(
             bot.prev_memory_md = None;
         }
         bot.revision = bot.revision.saturating_add(1);
-        bot.updated_at = now_iso.clone();
+        bot.updated_at = now_ms;
         update_bot(tx, &bot)?;
         bump_bot_sync_rev(tx)?;
         let counts = bot_counts_for_id(tx, bot_id)?;
@@ -263,11 +262,10 @@ pub fn create_bot_run_from_node<M: Meta>(
     let worker_branch = validate_safe_branch_opt(req.worker_branch)?;
     let summary = req.summary.map(|s| truncate_utf8(&s, 16 * 1024));
     let error = req.error.map(|s| truncate_utf8(&s, 16 * 1024));
-    let started_at_opt = validate_iso_time_opt(req.started_at, "invalid_started_at")?;
-    let finished_at = validate_iso_time_opt(req.finished_at, "invalid_finished_at")?;
+    let started_at_opt = validate_unix_ms_opt(req.started_at, "invalid_started_at")?;
+    let finished_at = validate_unix_ms_opt(req.finished_at, "invalid_finished_at")?;
 
     let now_ms = clock.now_ms();
-    let now_iso = format_iso_ms(now_ms);
     let run_id = explicit_id.unwrap_or_else(|| format!("brun_{}", id_gen.next_ulid(now_ms)));
 
     meta.tx(|tx| -> anyhow::Result<Result<Value, BotError>> {
@@ -280,7 +278,7 @@ pub fn create_bot_run_from_node<M: Meta>(
         {
             return Ok(Err(BotError::new(403, "forbidden")));
         }
-        let started_at = started_at_opt.unwrap_or_else(|| now_iso.clone());
+        let started_at = started_at_opt.unwrap_or(now_ms);
         let row = BotRunRow {
             id: run_id.clone(),
             bot_id: bot_id.to_owned(),
@@ -294,12 +292,12 @@ pub fn create_bot_run_from_node<M: Meta>(
             worker_branch,
             summary,
             error,
-            started_at: started_at.clone(),
+            started_at,
             finished_at,
         };
         upsert_bot_run(tx, &row)?;
         if let Some(ref aid) = automation_id {
-            touch_bot_automation_run(tx, bot_id, aid, &started_at, &status, &now_iso)?;
+            touch_bot_automation_run(tx, bot_id, aid, started_at, &status, now_ms)?;
         }
         Ok(Ok(json!({ "run": run_row_to_json(&row) })))
     })
@@ -341,10 +339,10 @@ pub fn patch_bot_run_from_node<M: Meta>(
     let next_finished_at = match req.finished_at {
         PatchField::Absent => None,
         PatchField::Null => Some(None),
-        PatchField::Value(v) => Some(validate_iso_time_opt(Some(v), "invalid_finished_at")?),
+        PatchField::Value(v) => Some(validate_unix_ms_opt(Some(v), "invalid_finished_at")?),
     };
 
-    let now_iso = format_iso_ms(clock.now_ms());
+    let now_ms = clock.now_ms();
     meta.tx(|tx| -> anyhow::Result<Result<Value, BotError>> {
         if let Err(e) = require_bot_hosted_by_node(tx, bot_id, caller_node_id)? {
             return Ok(Err(e));
@@ -358,7 +356,7 @@ pub fn patch_bot_run_from_node<M: Meta>(
                 && row.finished_at.is_none()
                 && next_finished_at.is_none()
             {
-                row.finished_at = Some(now_iso.clone());
+                row.finished_at = Some(now_ms);
             }
         }
         if let Some(sid) = next_session_id {
@@ -378,8 +376,8 @@ pub fn patch_bot_run_from_node<M: Meta>(
         }
         update_bot_run(tx, &row)?;
         if let Some(ref aid) = row.automation_id {
-            let run_ts = row.finished_at.as_deref().unwrap_or(&row.started_at);
-            touch_bot_automation_run(tx, bot_id, aid, run_ts, &row.status, &now_iso)?;
+            let run_ts = row.finished_at.unwrap_or(row.started_at);
+            touch_bot_automation_run(tx, bot_id, aid, run_ts, &row.status, now_ms)?;
         }
         Ok(Ok(json!({ "run": run_row_to_json(&row) })))
     })
@@ -413,7 +411,6 @@ pub fn create_bot_need_from_node<M: Meta>(
     let run_id = validate_safe_id_opt(req.run_id, "invalid_run_id")?;
 
     let now_ms = clock.now_ms();
-    let now_iso = format_iso_ms(now_ms);
     let need_id = explicit_id.unwrap_or_else(|| format!("bneed_{}", id_gen.next_ulid(now_ms)));
 
     meta.tx(|tx| -> anyhow::Result<Result<Value, BotError>> {
@@ -425,11 +422,7 @@ pub fn create_bot_need_from_node<M: Meta>(
         {
             return Ok(Err(BotError::new(403, "forbidden")));
         }
-        let resolved_at = if status == "open" {
-            None
-        } else {
-            Some(now_iso.clone())
-        };
+        let resolved_at = if status == "open" { None } else { Some(now_ms) };
         let row = BotNeedRow {
             id: need_id.clone(),
             bot_id: bot_id.to_owned(),
@@ -441,7 +434,7 @@ pub fn create_bot_need_from_node<M: Meta>(
             metadata_json,
             status,
             resolution: None,
-            created_at: now_iso.clone(),
+            created_at: now_ms,
             resolved_at,
         };
         upsert_bot_need(tx, &row)?;
@@ -483,7 +476,7 @@ pub fn patch_bot_need_from_node<M: Meta>(
         }
     };
 
-    let now_iso = format_iso_ms(clock.now_ms());
+    let now_ms = clock.now_ms();
     meta.tx(|tx| -> anyhow::Result<Result<Value, BotError>> {
         if let Err(e) = require_bot_hosted_by_node(tx, bot_id, caller_node_id)? {
             return Ok(Err(e));
@@ -504,7 +497,7 @@ pub fn patch_bot_need_from_node<M: Meta>(
             if st == "open" {
                 row.resolved_at = None;
             } else if row.resolved_at.is_none() {
-                row.resolved_at = Some(now_iso.clone());
+                row.resolved_at = Some(now_ms);
             }
             row.status = st;
         }
@@ -543,7 +536,7 @@ pub fn ack_bot_delivery_from_node<M: Meta>(
     // Persist canonical `acked` status (matching `BOT_WEBHOOK_DELIVERY_STATUSES` in `@pika/protocol`),
     // preserving any node-reported failure detail in `error`.
     let status = "acked";
-    let now_iso = format_iso_ms(clock.now_ms());
+    let now_ms = clock.now_ms();
 
     meta.tx(|tx| -> anyhow::Result<Result<Value, BotError>> {
         let Some(mut row) = get_bot_webhook_delivery(tx, delivery_id)? else {
@@ -552,10 +545,10 @@ pub fn ack_bot_delivery_from_node<M: Meta>(
         if row.target_node_id.as_deref() != Some(caller_node_id) {
             return Ok(Err(BotError::new(403, "forbidden")));
         }
-        ack_bot_webhook_delivery(tx, delivery_id, status, error.as_deref(), &now_iso)?;
+        ack_bot_webhook_delivery(tx, delivery_id, status, error.as_deref(), now_ms)?;
         row.status = status.to_owned();
         row.error = error;
-        row.acked_at = Some(now_iso.clone());
+        row.acked_at = Some(now_ms);
         Ok(Ok(json!({
             "ok": true,
             "delivery": delivery_row_to_json(&row),

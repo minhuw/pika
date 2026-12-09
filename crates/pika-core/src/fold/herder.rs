@@ -246,6 +246,8 @@ pub fn fold_herder_lines(
             verdict: fold.verdict.clone(),
             goal_sha256: fold.goal_sha256.clone(),
             plan_sha256: fold.plan_sha256.clone(),
+            goal_md: None,
+            plan_md: None,
             goal_approved: fold.goal_approved,
             delivered: fold.delivered,
             finished_status: fold.finished_status.clone(),

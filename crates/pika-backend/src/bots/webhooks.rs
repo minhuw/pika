@@ -11,7 +11,7 @@ use pika_core::catalog::{
     set_blob_setting, touch_bot_webhook_delivery, update_bot_webhook,
 };
 use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaTx};
-use pika_core::util::{constant_time_eq, format_iso_ms, hmac_sha256};
+use pika_core::util::{constant_time_eq, hmac_sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -327,7 +327,6 @@ pub fn create_bot_webhook<M: Meta>(
     };
 
     let now_ms = ctx.clock.now_ms();
-    let now_iso = format_iso_ms(now_ms);
     let hook_id = format!("whk_{}", ctx.id_gen.next_ulid(now_ms));
     let raw_secret = generate_webhook_secret_hex()?;
     let secret_preview = vault::mask_api_key(&raw_secret);
@@ -362,8 +361,8 @@ pub fn create_bot_webhook<M: Meta>(
                 secret_preview,
                 event_filter_json,
                 enabled: req.enabled.unwrap_or(true),
-                created_at: now_iso.clone(),
-                updated_at: now_iso.clone(),
+                created_at: now_ms,
+                updated_at: now_ms,
                 last_delivery_at: None,
             };
             insert_bot_webhook(tx, &row)?;
@@ -404,7 +403,7 @@ pub fn patch_bot_webhook<M: Meta>(
         None => None,
     };
 
-    let now_iso = format_iso_ms(clock.now_ms());
+    let now_ms = clock.now_ms();
     let webhook_json = meta
         .tx(|tx| -> anyhow::Result<Result<Value, BotError>> {
             let Some(mut row) = get_bot_webhook(tx, bot_id, hook_id)? else {
@@ -430,7 +429,7 @@ pub fn patch_bot_webhook<M: Meta>(
             if let Some(en) = req.enabled {
                 row.enabled = en;
             }
-            row.updated_at = now_iso.clone();
+            row.updated_at = now_ms;
             update_bot_webhook(tx, &row)?;
             Ok(Ok(webhook_row_to_json(&row, ingest_base)))
         })
@@ -462,7 +461,7 @@ pub fn rotate_bot_webhook_secret<M: Meta>(
 ) -> Result<Value, BotError> {
     let raw_secret = generate_webhook_secret_hex()?;
     let secret_preview = vault::mask_api_key(&raw_secret);
-    let now_iso = format_iso_ms(ctx.clock.now_ms());
+    let now_ms = ctx.clock.now_ms();
 
     let webhook_json = meta
         .tx(|tx| -> anyhow::Result<Result<Value, BotError>> {
@@ -481,7 +480,7 @@ pub fn rotate_bot_webhook_secret<M: Meta>(
             };
             row.secret_enc = secret_enc;
             row.secret_preview = secret_preview;
-            row.updated_at = now_iso.clone();
+            row.updated_at = now_ms;
             update_bot_webhook(tx, &row)?;
             Ok(Ok(webhook_row_to_json(&row, ingest_base)))
         })
@@ -513,7 +512,7 @@ pub fn list_bot_webhook_deliveries<M: Meta>(
 }
 
 // ============================================================================
-// Public Signed Webhook Ingest (`POST /api/webhooks/v1/:hookId`)
+// Public Signed Webhook Ingest (`POST /api/public/webhooks/:hookId`)
 // ============================================================================
 
 pub fn ingest_signed_webhook<M: Meta>(
@@ -604,8 +603,7 @@ pub fn ingest_signed_webhook<M: Meta>(
 
     let headers_json = sanitize_webhook_headers(input.headers);
     let now_ms = ctx.clock.now_ms();
-    let received_at = format_iso_ms(now_ms);
-    let expires_at = format_iso_ms(now_ms.saturating_add(WEBHOOK_BUFFER_TTL_MS));
+    let expires_at = now_ms.saturating_add(WEBHOOK_BUFFER_TTL_MS);
     let row_id = format!("whd_{}", ctx.id_gen.next_ulid(now_ms));
 
     let passes_hook_filter =
@@ -628,14 +626,14 @@ pub fn ingest_signed_webhook<M: Meta>(
             payload_json,
             status: "rejected".to_owned(),
             error: Some("filtered".to_owned()),
-            received_at: received_at.clone(),
+            received_at: now_ms,
             expires_at,
             dispatched_at: None,
             acked_at: None,
         };
         meta.tx(|tx| {
             insert_bot_webhook_delivery(tx, &row)?;
-            touch_bot_webhook_delivery(tx, &webhook.id, &received_at)?;
+            touch_bot_webhook_delivery(tx, &webhook.id, now_ms)?;
             Ok(())
         })
         .map_err(BotError::internal)?;
@@ -664,7 +662,7 @@ pub fn ingest_signed_webhook<M: Meta>(
         payload_json,
         status: "buffered".to_owned(),
         error: None,
-        received_at: received_at.clone(),
+        received_at: now_ms,
         expires_at,
         dispatched_at: None,
         acked_at: None,
@@ -672,7 +670,7 @@ pub fn ingest_signed_webhook<M: Meta>(
 
     meta.tx(|tx| {
         insert_bot_webhook_delivery(tx, &row)?;
-        touch_bot_webhook_delivery(tx, &webhook.id, &received_at)?;
+        touch_bot_webhook_delivery(tx, &webhook.id, now_ms)?;
         Ok(())
     })
     .map_err(BotError::internal)?;
@@ -681,13 +679,13 @@ pub fn ingest_signed_webhook<M: Meta>(
     if let Some(ref target_node) = bot.host_node_id {
         let mut pushed_row = row.clone();
         pushed_row.status = "dispatched".to_owned();
-        pushed_row.dispatched_at = Some(received_at.clone());
+        pushed_row.dispatched_at = Some(now_ms);
         let delivery_json = delivery_row_to_json(&pushed_row);
         if push_bot_webhook_to_node(ctx.transport, target_node, &delivery_json) {
             row.status = "dispatched".to_owned();
-            row.dispatched_at = Some(received_at.clone());
+            row.dispatched_at = Some(now_ms);
             let _ = meta.tx(|tx| {
-                mark_bot_webhook_delivery_dispatched(tx, &row_id, &received_at)?;
+                mark_bot_webhook_delivery_dispatched(tx, &row_id, now_ms)?;
                 Ok(())
             });
             final_status = "dispatched";

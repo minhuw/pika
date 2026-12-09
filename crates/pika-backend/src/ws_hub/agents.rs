@@ -15,6 +15,13 @@ use super::rooms::{
 };
 use super::{HubHttpError, MAX_ROOMS_PER_KIND};
 
+pub(super) fn parse_session_ids_json(raw: Option<&str>) -> BTreeSet<String> {
+    raw.and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
 pub(super) struct ReconciledAgent {
     pub agent_id: String,
     pub workspace_id: Option<String>,
@@ -328,12 +335,13 @@ pub(super) fn reconcile_node_agent_tx(
         (resolved_pk, raw_pname, raw_root, raw_cwd)
     };
 
-    // Load previous state so `workspace_id` remains strictly server-authoritative.
+    // Load previous state so `workspace_id` remains strictly server-authoritative and
+    // historical `session_ids_json` entries are preserved across rotations.
     let existing = tx.query_opt(
-        "SELECT workspace_id, project_key FROM node_agents WHERE node_id = ?1 AND agent_id = ?2",
+        "SELECT workspace_id, project_key, session_ids_json FROM node_agents WHERE node_id = ?1 AND agent_id = ?2",
         sql_params!(node_id, agent_id),
     )?;
-    let (server_workspace_id, old_project_key) = match existing {
+    let (server_workspace_id, old_project_key, mut all_sids) = match existing {
         Some(r) => (
             if kind == "conversation" {
                 None
@@ -341,14 +349,36 @@ pub(super) fn reconcile_node_agent_tx(
                 r.get_opt_str(0)?.map(str::to_owned)
             },
             r.get_opt_str(1)?.map(str::to_owned),
+            parse_session_ids_json(r.get_opt_str(2)?),
         ),
-        None => (None, None),
+        None => (None, None, BTreeSet::new()),
     };
+
+    // Idempotently merge incoming `sessionIds[]` + `currentSessionId` into `node_agents.session_ids_json`.
+    for sid in item
+        .get("sessionIds")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| valid_session_id(s))
+                .map(str::to_owned)
+        })
+    {
+        all_sids.insert(sid);
+    }
+    if let Some(ref cur) = current_session_id {
+        all_sids.insert(cur.clone());
+    }
+    let session_ids_vec: Vec<&str> = all_sids.iter().map(String::as_str).collect();
+    let session_ids_json = serde_json::to_string(&session_ids_vec)?;
 
     tx.execute(
         "INSERT INTO node_agents \
-         (node_id, agent_id, kind, workspace_id, project_key, project_name, project_root, cwd, name, archived, current_session_id, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+         (node_id, agent_id, kind, workspace_id, project_key, project_name, project_root, cwd, name, archived, current_session_id, session_ids_json, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
          ON CONFLICT(node_id, agent_id) DO UPDATE SET \
              kind = excluded.kind, \
              workspace_id = CASE WHEN excluded.kind = 'conversation' THEN NULL ELSE node_agents.workspace_id END, \
@@ -359,6 +389,7 @@ pub(super) fn reconcile_node_agent_tx(
              name = COALESCE(excluded.name, node_agents.name), \
              archived = excluded.archived, \
              current_session_id = COALESCE(excluded.current_session_id, node_agents.current_session_id), \
+             session_ids_json = excluded.session_ids_json, \
              updated_at = excluded.updated_at",
         sql_params!(
             node_id,
@@ -372,45 +403,22 @@ pub(super) fn reconcile_node_agent_tx(
             name.as_deref(),
             i64::from(archived),
             current_session_id.as_deref(),
+            &session_ids_json,
             now_ms,
         ),
     )?;
 
-    // Idempotently backfill full `sessionIds[]` + `currentSessionId` into `agent_sessions`.
-    let mut all_sids: BTreeSet<String> = item
-        .get("sessionIds")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|v| {
-            v.as_str()
-                .map(str::trim)
-                .filter(|s| valid_session_id(s))
-                .map(str::to_owned)
-        })
-        .collect();
-    if let Some(ref cur) = current_session_id {
-        all_sids.insert(cur.clone());
-    }
-    for sid in &all_sids {
-        tx.execute(
-            "INSERT INTO agent_sessions (session_id, node_id, agent_id, linked_at) \
-             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(session_id) DO NOTHING",
-            sql_params!(sid, node_id, agent_id, now_ms),
-        )?;
-    }
-
-    // Re-read authoritative `current_session_id` and full `agent_sessions` set for this agent.
+    // Re-read authoritative `current_session_id` and ensure it is in `all_sids`.
     let effective_cur_sid = tx
         .query_scalar::<Option<String>>(
             "SELECT current_session_id FROM node_agents WHERE node_id = ?1 AND agent_id = ?2",
             sql_params!(node_id, agent_id),
         )?
         .flatten();
-    let linked_sids = tx.query_col::<String>(
-        "SELECT session_id FROM agent_sessions WHERE node_id = ?1 AND agent_id = ?2",
-        sql_params!(node_id, agent_id),
-    )?;
+    if let Some(ref cur) = effective_cur_sid {
+        all_sids.insert(cur.clone());
+    }
+    let linked_sids: Vec<String> = all_sids.into_iter().collect();
 
     // Synchronize server-authoritative `#ws-*` room membership on rotation / archive / unarchive.
     if let Some(ref ws_id) = server_workspace_id
@@ -488,30 +496,20 @@ pub(super) fn remove_node_agent_tx(
     now_ms: i64,
 ) -> anyhow::Result<bool> {
     let Some(row) = tx.query_opt(
-        "SELECT project_key, current_session_id FROM node_agents WHERE node_id = ?1 AND agent_id = ?2",
+        "SELECT project_key, current_session_id, session_ids_json FROM node_agents WHERE node_id = ?1 AND agent_id = ?2",
         sql_params!(node_id, agent_id),
     )?
     else {
         return Ok(false);
     };
     let project_key = row.get_opt_str(0)?.map(str::to_owned);
-    let mut sids: BTreeSet<String> = tx
-        .query_col::<String>(
-            "SELECT session_id FROM agent_sessions WHERE node_id = ?1 AND agent_id = ?2",
-            sql_params!(node_id, agent_id),
-        )?
-        .into_iter()
-        .collect();
+    let mut sids = parse_session_ids_json(row.get_opt_str(2)?);
     if let Some(cs) = row.get_opt_str(1)?.map(str::to_owned) {
         sids.insert(cs);
     }
     for sid in &sids {
         detach_session_from_rooms_tx(tx, sid)?;
     }
-    tx.execute(
-        "DELETE FROM agent_sessions WHERE node_id = ?1 AND agent_id = ?2",
-        sql_params!(node_id, agent_id),
-    )?;
     tx.execute(
         "DELETE FROM node_agents WHERE node_id = ?1 AND agent_id = ?2",
         sql_params!(node_id, agent_id),

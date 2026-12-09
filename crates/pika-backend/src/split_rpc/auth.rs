@@ -114,16 +114,19 @@ pub enum BulkReadRoute<'a> {
     Trace(&'a str),
 }
 
-/// Classifies a bulk read path (`/api/v1`, `/api/public/v1`, `/api/agent/v1`).
+/// Classifies a bulk read path (`/api/v1`, `/api/public`, `/api/node/agent`).
 /// Returns `Err("bad_request")` for syntactically invalid numeric path parameters (e.g. non-integer seq).
 pub fn parse_bulk_read_route(
     rel_path: &str,
 ) -> Result<Option<(ReadScope, BulkReadRoute<'_>)>, &'static str> {
     let (scope, sub) = if let Some(s) = rel_path.strip_prefix("/api/v1") {
         (ReadScope::Owner, s)
-    } else if let Some(s) = rel_path.strip_prefix("/api/public/v1") {
+    } else if let Some(s) = rel_path.strip_prefix("/api/public") {
+        if s.starts_with("/webhooks") {
+            return Ok(None);
+        }
         (ReadScope::Public, s)
-    } else if let Some(s) = rel_path.strip_prefix("/api/agent/v1") {
+    } else if let Some(s) = rel_path.strip_prefix("/api/node/agent") {
         (ReadScope::Agent, s)
     } else {
         return Ok(None);
@@ -141,11 +144,11 @@ pub fn parse_bulk_read_route(
         return Ok(None);
     }
     let route = match segs.next() {
-        Some("export") => Some(BulkReadRoute::Export(sid_raw)),
+        Some("export") if scope != ReadScope::Agent => Some(BulkReadRoute::Export(sid_raw)),
         Some("entries") => Some(BulkReadRoute::Entries(sid_raw)),
         Some("updates") if scope != ReadScope::Agent => Some(BulkReadRoute::Updates(sid_raw)),
-        Some("turns") if scope != ReadScope::Agent => Some(BulkReadRoute::Turns(sid_raw)),
-        Some("trace") if scope != ReadScope::Agent => Some(BulkReadRoute::Trace(sid_raw)),
+        Some("turns") => Some(BulkReadRoute::Turns(sid_raw)),
+        Some("trace") => Some(BulkReadRoute::Trace(sid_raw)),
         Some(entry_sub) if entry_sub.starts_with("entries/") && scope != ReadScope::Agent => {
             let parts: Vec<&str> = entry_sub
                 .strip_prefix("entries/")
@@ -175,22 +178,26 @@ pub fn is_bulk_read_subpath(rel_path: &str) -> bool {
     }
     let sub = rel_path
         .strip_prefix("/api/v1")
-        .or_else(|| rel_path.strip_prefix("/api/public/v1"))
-        .or_else(|| rel_path.strip_prefix("/api/agent/v1"));
+        .or_else(|| {
+            rel_path
+                .strip_prefix("/api/public")
+                .filter(|s| !s.starts_with("/webhooks"))
+        })
+        .or_else(|| rel_path.strip_prefix("/api/node/agent"));
     sub.and_then(|s| s.strip_prefix("/herder/runs/"))
         .is_some_and(|run_id| !run_id.is_empty() && !run_id.contains('/'))
 }
 
 /// Checks whether a request targets a bulk ingest route handled directly in `EdgeWorker`.
 pub fn is_bulk_ingest_route(method: &str, rel_path: &str) -> bool {
-    (method == "PUT" && rel_path == "/api/ingest/v1/stage-line")
-        || (method == "POST" && rel_path == "/api/ingest/v1/batch")
+    (method == "PUT" && rel_path == "/api/node/ingest/stage-line")
+        || (method == "POST" && rel_path == "/api/node/ingest/batch")
 }
 
 pub fn validate_bulk_auth_config(cfg: &WorkerConfig, rel_path: &str) -> bool {
-    if rel_path.starts_with("/api/public/v1") {
+    if rel_path.starts_with("/api/public") && !rel_path.starts_with("/api/public/webhooks") {
         cfg.public_enabled
-    } else if rel_path.starts_with("/api/agent/v1") {
+    } else if rel_path.starts_with("/api/node/agent") {
         cfg.agent_enabled
     } else {
         true
@@ -202,4 +209,57 @@ pub fn parse_query_map(query: &str) -> HashMap<String, String> {
     url::form_urlencoded::parse(query.as_bytes())
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bulk_read_route_enforces_agent_allowlist_and_scopes() {
+        // Agent scope allows search, entries, turns, trace; excludes export, updates, raw, image
+        assert_eq!(
+            parse_bulk_read_route("/api/node/agent/search"),
+            Ok(Some((ReadScope::Agent, BulkReadRoute::Search)))
+        );
+        assert_eq!(
+            parse_bulk_read_route("/api/node/agent/sessions/s1/entries"),
+            Ok(Some((ReadScope::Agent, BulkReadRoute::Entries("s1"))))
+        );
+        assert_eq!(
+            parse_bulk_read_route("/api/node/agent/sessions/s1/turns"),
+            Ok(Some((ReadScope::Agent, BulkReadRoute::Turns("s1"))))
+        );
+        assert_eq!(
+            parse_bulk_read_route("/api/node/agent/sessions/s1/trace"),
+            Ok(Some((ReadScope::Agent, BulkReadRoute::Trace("s1"))))
+        );
+        for blocked in [
+            "/api/node/agent/sessions/s1/export",
+            "/api/node/agent/sessions/s1/updates",
+            "/api/node/agent/sessions/s1/entries/0/raw",
+            "/api/node/agent/sessions/s1/entries/0/image/0",
+        ] {
+            assert_eq!(parse_bulk_read_route(blocked), Ok(None), "blocked={blocked}");
+        }
+
+        // Owner and Public scopes support export, entries, updates, turns, trace, raw, image
+        assert_eq!(
+            parse_bulk_read_route("/api/v1/sessions/s1/export"),
+            Ok(Some((ReadScope::Owner, BulkReadRoute::Export("s1"))))
+        );
+        assert_eq!(
+            parse_bulk_read_route("/api/public/sessions/s1/export"),
+            Ok(Some((ReadScope::Public, BulkReadRoute::Export("s1"))))
+        );
+        assert_eq!(
+            parse_bulk_read_route("/api/public/sessions/s1/turns"),
+            Ok(Some((ReadScope::Public, BulkReadRoute::Turns("s1"))))
+        );
+        assert_eq!(
+            parse_bulk_read_route("/api/public/sessions/s1/trace"),
+            Ok(Some((ReadScope::Public, BulkReadRoute::Trace("s1"))))
+        );
+        assert_eq!(parse_bulk_read_route("/api/public/webhooks/h1"), Ok(None));
+    }
 }

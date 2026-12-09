@@ -683,7 +683,6 @@ mod entrypoints {
     }
 
     async fn handle_edge_session_export(
-        req: &Request,
         env: &Env,
         stub: &Stub,
         uid: &str,
@@ -691,13 +690,6 @@ mod entrypoints {
         scope: ReadScope,
         session_id: &str,
     ) -> Result<Response> {
-        // Owner routes require cookie/pko_ check via DO control auth first when not Public.
-        if scope == ReadScope::Agent
-            && let Err((status, _)) = auth_node_rpc(stub, uid, req_id, req.headers().get("authorization")?, true).await
-        {
-            return json_err(status, req_id, "forbidden");
-        }
-
         let pin_resp: ReadPinRpcResp = match call_do_rpc(
             stub,
             uid,
@@ -992,7 +984,7 @@ mod entrypoints {
         let sid = pct_decode(sid_raw);
 
         if matches!(route, BulkReadRoute::Export(_)) {
-            return Ok(Some(handle_edge_session_export(req, env, stub, uid, req_id, scope, &sid).await?));
+            return Ok(Some(handle_edge_session_export(env, stub, uid, req_id, scope, &sid).await?));
         }
 
         // Acquire compact < 128 KiB session read plan from PikaDO (zero R2 access in DO).
@@ -1044,7 +1036,7 @@ mod entrypoints {
                 let mount_base = crate::ui::user_mount_base(&cfg.base_path, uid, explicit_user_mount);
                 let img_prefix = match scope {
                     ReadScope::Owner => Some(format!("{mount_base}/api/v1/sessions/{sid_raw}/entries")),
-                    ReadScope::Public => Some(format!("{mount_base}/api/public/v1/sessions/{sid_raw}/entries")),
+                    ReadScope::Public => Some(format!("{mount_base}/api/public/sessions/{sid_raw}/entries")),
                     ReadScope::Agent => None,
                 };
                 match handle_session_entries_with_pin(
@@ -1374,10 +1366,10 @@ mod entrypoints {
         let stub = env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?;
 
         // RFC-007 Phase 2: Bulk R2 ingest pipelines run in EdgeWorker, NEVER inside PikaDO!
-        if req.method() == Method::Put && resolved.rel_path == "/api/ingest/v1/stage-line" {
+        if req.method() == Method::Put && resolved.rel_path == "/api/node/ingest/stage-line" {
             return handle_edge_stage_line(req, &env, &stub, &resolved.uid, &req_id).await;
         }
-        if req.method() == Method::Post && resolved.rel_path == "/api/ingest/v1/batch" {
+        if req.method() == Method::Post && resolved.rel_path == "/api/node/ingest/batch" {
             return handle_edge_ingest_batch(req, &env, &stub, &resolved.uid, &req_id).await;
         }
 
@@ -1431,7 +1423,7 @@ mod entrypoints {
             .with_headers(forward_headers)
             .with_redirect(worker::RequestRedirect::Manual);
         if !matches!(req.method(), Method::Get | Method::Head) {
-            let max_bytes = if resolved.rel_path.starts_with("/api/webhooks/v1/") {
+            let max_bytes = if resolved.rel_path.starts_with("/api/public/webhooks/") {
                 pika_backend::bots::MAX_WEBHOOK_BODY_BYTES
             } else {
                 DO_MAX_CONTROL_RPC_BYTES

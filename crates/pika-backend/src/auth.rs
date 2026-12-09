@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 
 use pika_core::catalog::{
-    JoinTicketRow, OwnerTokenRow, delete_owner_token, get_blob_setting, get_node_by_token_hash,
-    get_owner_token_by_hash, insert_join_ticket, insert_owner_token, prune_expired_join_tickets,
-    set_blob_setting, touch_owner_token,
+    JoinTicketRow, OwnerTokenRow, PkceCodeRow, check_rate_limit, delete_owner_token,
+    delete_rate_limit, get_blob_setting, get_node_by_token_hash, get_owner_token_by_hash,
+    insert_join_ticket, insert_owner_token, insert_pkce_code, prune_expired_join_tickets,
+    prune_expired_pkce_codes, prune_rate_limits_with_prefix, record_rate_limit_hit,
+    set_blob_setting, take_pkce_code, touch_owner_token,
 };
 use pika_core::traits::{Clock, IdGen, Meta, SqlVal};
 use pika_core::util::{
@@ -21,11 +23,10 @@ pub const JOIN_TICKET_PREFIX: &str = "pkt_";
 pub const SESSION_COOKIE_NAME: &str = "pika_session";
 pub const SETTING_PASSWORD_HASH: &str = "password_hash";
 pub const MIN_PASSWORD_CHARS: usize = 12;
-pub const SETTING_LOGIN_LIMITS: &str = "worker_login_limits";
-pub const SETTING_PKCE_CODES: &str = "worker_pkce_codes";
 pub const SETTING_PKCE_CSRF_SECRET: &str = "worker_pkce_csrf_secret";
-pub const SETTING_JOIN_TICKET_META: &str = "worker_join_ticket_meta";
-pub const SETTING_RTC_ICE_LIMITS: &str = "worker_rtc_ice_limits";
+pub const RL_LOGIN_GLOBAL: &str = "login:global";
+pub const RL_LOGIN_IP_PREFIX: &str = "login:ip:";
+pub const RL_RTC_ICE: &str = "rtc_ice";
 
 pub const LOGIN_IP_WINDOW_MS: i64 = 15 * 60 * 1000;
 pub const LOGIN_IP_MAX_ATTEMPTS: u32 = 5;
@@ -658,72 +659,8 @@ pub fn authenticate_node_pkn<M: Meta>(
     })
 }
 
-fn prune_ip_windows(map: &mut BTreeMap<String, Vec<i64>>, cutoff: i64) {
-    map.retain(|_, ts| {
-        ts.retain(|&t| t > cutoff);
-        !ts.is_empty()
-    });
-}
-
-fn retry_after_if_limited(ts: &[i64], max_attempts: u32, window_ms: i64, now_ms: i64) -> Option<u64> {
-    if ts.len() < max_attempts as usize {
-        return None;
-    }
-    let oldest = ts.iter().copied().min().unwrap_or(now_ms);
-    let retry_ms = (oldest + window_ms - now_ms).max(1000);
-    Some((retry_ms as u64).div_ceil(1000))
-}
-
-fn push_ip_capped(map: &mut BTreeMap<String, Vec<i64>>, ip: String, now_ms: i64) {
-    map.entry(ip).or_default().push(now_ms);
-    if map.len() > 256
-        && let Some(oldest_key) = map
-            .iter()
-            .min_by_key(|(_, v)| v.last().copied().unwrap_or(0))
-            .map(|(k, _)| k.clone())
-    {
-        map.remove(&oldest_key);
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct LoginRateState {
-    pub ip_failures: BTreeMap<String, Vec<i64>>,
-    pub global_failures: Vec<i64>,
-}
-
-impl LoginRateState {
-    fn prune(&mut self, now_ms: i64) {
-        prune_ip_windows(&mut self.ip_failures, now_ms - LOGIN_IP_WINDOW_MS);
-        let global_cutoff = now_ms - LOGIN_GLOBAL_WINDOW_MS;
-        self.global_failures.retain(|&t| t > global_cutoff);
-    }
-
-    fn check(&mut self, ip: &str, now_ms: i64) -> Option<u64> {
-        self.prune(now_ms);
-        if let Some(ts) = self.ip_failures.get(ip)
-            && let Some(secs) = retry_after_if_limited(ts, LOGIN_IP_MAX_ATTEMPTS, LOGIN_IP_WINDOW_MS, now_ms)
-        {
-            return Some(secs);
-        }
-        retry_after_if_limited(
-            &self.global_failures,
-            LOGIN_GLOBAL_MAX_ATTEMPTS,
-            LOGIN_GLOBAL_WINDOW_MS,
-            now_ms,
-        )
-    }
-
-    fn record_failure(&mut self, ip: &str, now_ms: i64) {
-        self.prune(now_ms);
-        push_ip_capped(&mut self.ip_failures, ip.to_owned(), now_ms);
-        self.global_failures.push(now_ms);
-    }
-
-    fn clear_ip(&mut self, ip: &str, now_ms: i64) {
-        self.prune(now_ms);
-        self.ip_failures.remove(ip);
-    }
+fn ms_to_retry_after_secs(remaining_ms: i64) -> u64 {
+    (remaining_ms.max(1_000) as u64).div_ceil(1_000)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -762,13 +699,29 @@ pub fn handle_login<M: Meta>(
         client_ip
     }
     .to_owned();
+    let ip_rl_key = format!("{RL_LOGIN_IP_PREFIX}{ip_key}");
 
     let blocked = meta
         .read(|tx| {
-            let mut state: LoginRateState = get_blob_setting(tx, SETTING_LOGIN_LIMITS)?
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default();
-            Ok(state.check(&ip_key, now))
+            if let Some(ms) = check_rate_limit(
+                tx,
+                &ip_rl_key,
+                now,
+                LOGIN_IP_WINDOW_MS,
+                i64::from(LOGIN_IP_MAX_ATTEMPTS),
+            )? {
+                return Ok(Some(ms_to_retry_after_secs(ms)));
+            }
+            if let Some(ms) = check_rate_limit(
+                tx,
+                RL_LOGIN_GLOBAL,
+                now,
+                LOGIN_GLOBAL_WINDOW_MS,
+                i64::from(LOGIN_GLOBAL_MAX_ATTEMPTS),
+            )? {
+                return Ok(Some(ms_to_retry_after_secs(ms)));
+            }
+            Ok(None)
         })
         .map_err(|_| AuthError::new(500, "internal_error"))?;
     if let Some(retry_after) = blocked {
@@ -778,15 +731,31 @@ pub fn handle_login<M: Meta>(
     if !verify_password(stored_hash, &body.password) {
         let retry_opt = meta
             .tx(|tx| {
-                let mut state: LoginRateState = get_blob_setting(tx, SETTING_LOGIN_LIMITS)?
-                    .and_then(|b| serde_json::from_slice(&b).ok())
-                    .unwrap_or_default();
-                if let Some(retry) = state.check(&ip_key, now) {
-                    return Ok(Some(retry));
+                if let Some(ms) = check_rate_limit(
+                    tx,
+                    &ip_rl_key,
+                    now,
+                    LOGIN_IP_WINDOW_MS,
+                    i64::from(LOGIN_IP_MAX_ATTEMPTS),
+                )? {
+                    return Ok(Some(ms_to_retry_after_secs(ms)));
                 }
-                state.record_failure(&ip_key, now);
-                let raw = serde_json::to_vec(&state)?;
-                set_blob_setting(tx, SETTING_LOGIN_LIMITS, &raw)?;
+                if let Some(ms) = check_rate_limit(
+                    tx,
+                    RL_LOGIN_GLOBAL,
+                    now,
+                    LOGIN_GLOBAL_WINDOW_MS,
+                    i64::from(LOGIN_GLOBAL_MAX_ATTEMPTS),
+                )? {
+                    return Ok(Some(ms_to_retry_after_secs(ms)));
+                }
+                let _ = prune_rate_limits_with_prefix(
+                    tx,
+                    "login:ip:%",
+                    now.saturating_sub(LOGIN_IP_WINDOW_MS),
+                )?;
+                record_rate_limit_hit(tx, &ip_rl_key, now, LOGIN_IP_WINDOW_MS)?;
+                record_rate_limit_hit(tx, RL_LOGIN_GLOBAL, now, LOGIN_GLOBAL_WINDOW_MS)?;
                 Ok(None)
             })
             .map_err(|_| AuthError::new(500, "internal_error"))?;
@@ -809,13 +778,7 @@ pub fn handle_login<M: Meta>(
     let sid_clone = id_hash.clone();
 
     meta.tx(|tx| {
-        let mut state: LoginRateState = get_blob_setting(tx, SETTING_LOGIN_LIMITS)?
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        state.clear_ip(&ip_key, now);
-        let raw = serde_json::to_vec(&state)?;
-        set_blob_setting(tx, SETTING_LOGIN_LIMITS, &raw)?;
-
+        delete_rate_limit(tx, &ip_rl_key)?;
         tx.execute(
             "INSERT INTO auth_sessions (id_hash, created_at, last_seen_at, expires_at, user_agent, ip) VALUES (?1, ?2, ?2, ?3, ?4, ?5)",
             &[
@@ -970,19 +933,6 @@ pub fn revoke_all_auth_sessions<M: Meta>(
 // =========================================================================
 // PKCE + Loopback Client Authorization & Owner Tokens
 // =========================================================================
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PkcePendingCode {
-    pub code_hash: String,
-    pub redirect_uri: String,
-    pub code_challenge: String,
-    pub code_challenge_method: String,
-    pub client_name: String,
-    #[serde(default)]
-    pub issue_local_join_ticket: bool,
-    pub created_at: i64,
-    pub expires_at: i64,
-}
 
 #[derive(Debug, Clone)]
 pub struct PkceAuthorizeParams {
@@ -1229,7 +1179,7 @@ pub fn issue_pkce_code<M: Meta>(
     let raw_code = base64url_encode(&raw);
     let code_hash = sha256_hex(raw_code.as_bytes());
     let now = clock.now_ms();
-    let entry = PkcePendingCode {
+    let entry = PkceCodeRow {
         code_hash,
         redirect_uri: params.redirect_uri.clone(),
         code_challenge: params.code_challenge.clone(),
@@ -1242,16 +1192,19 @@ pub fn issue_pkce_code<M: Meta>(
 
     let inserted = meta
         .tx(|tx| {
-            let mut list: Vec<PkcePendingCode> = get_blob_setting(tx, SETTING_PKCE_CODES)?
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default();
-            list.retain(|c| c.expires_at > now);
-            if list.len() >= PKCE_MAX_ACTIVE {
+            let _ = prune_expired_pkce_codes(tx, now)?;
+            let active = tx
+                .query_opt(
+                    "SELECT COUNT(*) FROM pkce_codes WHERE expires_at > ?1",
+                    &[SqlVal::Int(now)],
+                )?
+                .map(|r| r.get_i64(0))
+                .transpose()?
+                .unwrap_or(0);
+            if active >= PKCE_MAX_ACTIVE as i64 {
                 return Ok(false);
             }
-            list.push(entry);
-            let bytes = serde_json::to_vec(&list)?;
-            set_blob_setting(tx, SETTING_PKCE_CODES, &bytes)?;
+            insert_pkce_code(tx, &entry)?;
             Ok(true)
         })
         .map_err(|_| AuthError::new(500, "internal_error"))?;
@@ -1313,26 +1266,12 @@ pub fn exchange_pkce_code<M: Meta>(
 
     let result = meta
         .tx(|tx| {
-            let mut list: Vec<PkcePendingCode> = get_blob_setting(tx, SETTING_PKCE_CODES)?
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default();
-            let before = list.len();
-            list.retain(|c| c.expires_at > now);
-            let Some(pos) = list
-                .iter()
-                .position(|c| constant_time_eq(c.code_hash.as_bytes(), code_hash.as_bytes()))
-            else {
-                if list.len() != before {
-                    let bytes = serde_json::to_vec(&list)?;
-                    set_blob_setting(tx, SETTING_PKCE_CODES, &bytes)?;
-                }
+            let _ = prune_expired_pkce_codes(tx, now)?;
+            let Some(entry) = take_pkce_code(tx, &code_hash)? else {
                 return Ok(Err("invalid_grant"));
             };
-            let entry = list.remove(pos);
-            let bytes = serde_json::to_vec(&list)?;
-            set_blob_setting(tx, SETTING_PKCE_CODES, &bytes)?;
-
-            if entry.redirect_uri != canonical_redirect
+            if entry.expires_at <= now
+                || entry.redirect_uri != canonical_redirect
                 || entry.code_challenge_method != "S256"
                 || !constant_time_eq(
                     entry.code_challenge.as_bytes(),
@@ -1359,6 +1298,8 @@ pub fn exchange_pkce_code<M: Meta>(
                         token_hash: candidate_local_ticket_hash.clone(),
                         expires_at: now + JOIN_TICKET_TTL_MS,
                         created_at: now,
+                        name: None,
+                        admin_client_json: None,
                         claimed_node_spki_hash: None,
                         claimed_response_json: None,
                         claimed_at: None,

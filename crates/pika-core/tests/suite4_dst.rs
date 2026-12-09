@@ -28,13 +28,13 @@ use serde_json::{Value as JsonVal, json};
 
 use common::{RealZstd, RusqliteMeta, assistant_line, session_batch, session_link_line, user_line};
 use pika_core::catalog::{self, ObjectIntentRow};
-use pika_core::fold::{extract_line, refresh_hidden_and_dream};
+use pika_core::fold::extract_line;
 use pika_core::gc::{
     DeleteOutcome, GcStats, delete_orphans_tx, delete_project_by_key_tx, delete_session_tx,
     sweep_gc,
 };
 use pika_core::ingest::{
-    Batch, CommitOutcome, DocumentBatch, PrepareOutcome, PreparedBatch, StreamBatch,
+    Batch, CommitOutcome, PrepareOutcome, PreparedBatch, StreamBatch,
     commit_batch_tx, prepare_batch,
 };
 use pika_core::pdx::PdxStreamKind;
@@ -53,7 +53,7 @@ use pika_core::traits::{
     Clock, IdGen, MAX_DELETE_BATCH_KEYS, Meta, MetaRead, ObjResult, ObjectListPage, Objects,
     SqlVal, validate_multipart_part_sizes,
 };
-use pika_core::util::{format_iso_ms, sha256_hex};
+use pika_core::util::format_iso_ms;
 use pika_core::{CoreError, CoreResult, EngineConfig, ObjectsError, index_triplet_keys};
 
 const UID: &str = "default";
@@ -263,7 +263,7 @@ fn snapshot_storage_tables(meta: &RusqliteMeta) -> StorageDbSnapshot {
         };
         Ok(StorageDbSnapshot {
             streams: dump(
-                "SELECT id, key, kind, device, length, sealed_len, line_count, sealed_seq, meta, fold, fold_off \
+                "SELECT id, key, kind, node_id, length, sealed_len, line_count, sealed_seq, meta, fold, fold_off \
                  FROM streams ORDER BY id",
             )?,
             tail_chunks: dump(
@@ -273,10 +273,6 @@ fn snapshot_storage_tables(meta: &RusqliteMeta) -> StorageDbSnapshot {
             segments: dump(
                 "SELECT stream_id, start_off, end_off, start_seq, end_seq, object, sidecar \
                  FROM segments ORDER BY stream_id, start_off",
-            )?,
-            documents: dump(
-                "SELECT key, kind, run_id, device, inline_content, object_key, sha256, updated_at \
-                 FROM documents ORDER BY key",
             )?,
             object_intents: dump("SELECT key, upload_id, expires_at FROM object_intents ORDER BY key")?,
             retired_objects: dump(
@@ -288,7 +284,7 @@ fn snapshot_storage_tables(meta: &RusqliteMeta) -> StorageDbSnapshot {
                 "SELECT sid, id, project, parent_session_id, entry_count, child_count \
                  FROM sessions ORDER BY sid",
             )?,
-            herder_runs: dump("SELECT rid, run_id, repo, event_count FROM herder_runs ORDER BY rid")?,
+            herder_runs: dump("SELECT rid, run_id, repo, event_count, goal_md, plan_md FROM herder_runs ORDER BY rid")?,
             search_hot: dump(
                 "SELECT hot_seq, sid, seq, part, at_ms, kind, text FROM search_hot ORDER BY hot_seq",
             )?,
@@ -303,7 +299,6 @@ struct StorageDbSnapshot {
     streams: Vec<Vec<SqlVal>>,
     tail_chunks: Vec<Vec<SqlVal>>,
     segments: Vec<Vec<SqlVal>>,
-    documents: Vec<Vec<SqlVal>>,
     object_intents: Vec<Vec<SqlVal>>,
     retired_objects: Vec<Vec<SqlVal>>,
     deleted_streams: Vec<Vec<SqlVal>>,
@@ -613,10 +608,6 @@ impl SimObjects {
 
     fn contains_key(&self, key: &str) -> bool {
         self.inner.lock().unwrap().map.contains_key(key)
-    }
-
-    fn get_clone(&self, key: &str) -> Option<Vec<u8>> {
-        self.inner.lock().unwrap().map.get(key).cloned()
     }
 
     fn all_keys(&self) -> BTreeSet<String> {
@@ -1119,12 +1110,6 @@ fn collect_live_object_refs(meta: &RusqliteMeta) -> BTreeSet<String> {
         )? {
             refs.insert(row.get_str(0)?.to_owned());
         }
-        for row in r.query(
-            "SELECT object_key FROM documents WHERE object_key IS NOT NULL",
-            &[],
-        )? {
-            refs.insert(row.get_str(0)?.to_owned());
-        }
         for row in r.query("SELECT id FROM index_segments", &[])? {
             let id = row.get_str(0)?;
             let (pix, ppos, pdc) = index_triplet_keys(UID, id);
@@ -1231,7 +1216,6 @@ struct OracleDoc {
     key: String,
     run_id: Option<String>,
     content: String,
-    sha256: String,
     deleted: bool,
 }
 
@@ -1437,34 +1421,25 @@ impl StorageOracle {
             expected_lengths.insert(sb.key.clone(), new_len);
             if entry.kind == "session" {
                 live_session_ids.push(entry.name.clone());
+            } else if entry.kind == "herder-journal" {
+                for (suffix, doc_opt) in [("goal.md", &sb.goal_md), ("plan.md", &sb.plan_md)] {
+                    if let Some(content) = doc_opt {
+                        let dkey = format!("herder:{}:{suffix}", entry.name);
+                        self.docs.insert(
+                            dkey.clone(),
+                            OracleDoc {
+                                key: dkey,
+                                run_id: Some(entry.name.clone()),
+                                content: content.clone(),
+                                deleted: false,
+                            },
+                        );
+                    }
+                }
             }
         }
 
-        for db in &batch.documents {
-            let run_id = pika_core::ingest::document_run(db);
-            if run_id
-                .as_deref()
-                .is_some_and(|r| self.is_deleted_key(&format!("herder:{r}")))
-            {
-                continue;
-            }
-            let sha = db
-                .sha256
-                .clone()
-                .unwrap_or_else(|| sha256_hex(db.content.as_bytes()));
-            self.docs.insert(
-                db.key.clone(),
-                OracleDoc {
-                    key: db.key.clone(),
-                    run_id,
-                    content: db.content.clone(),
-                    sha256: sha,
-                    deleted: false,
-                },
-            );
-        }
-
-        // Mirror `gc::delete_orphans_tx` run at step 7 of `commit_batch`.
+        // Mirror `gc::delete_orphans_tx` run at step 6 of `commit_batch`.
         let mut orphan_roots = Vec::new();
         for sid in live_session_ids {
             let skey = format!("session:{sid}");
@@ -1547,6 +1522,8 @@ fn mk_sb(
         lines,
         path: None,
         meta,
+        goal_md: None,
+        plan_md: None,
     }
 }
 
@@ -1824,7 +1801,6 @@ impl StorageSim {
 
     fn generate_random_batch(&mut self) -> (Batch, String) {
         let mut streams = Vec::new();
-        let mut documents = Vec::new();
         let mut used_keys: BTreeSet<String> = BTreeSet::new();
         let mut desc = Vec::new();
 
@@ -1971,42 +1947,25 @@ impl StorageSim {
             }
         }
 
-        // Attach 0..=1 documents (inline or overflow > max_document_inline_bytes, including same-sha retries).
-        if self.rng.chance(1, 3) {
-            let doc_slot = self.rng.gen_range(4);
-            let (doc_key, run_id) = if doc_slot < 2 && self.next_herder_num > 0 {
-                let h = self.rng.gen_range(self.next_herder_num);
-                let suffix = if doc_slot == 0 { "goal.md" } else { "plan.md" };
-                (format!("herder:h{h}:{suffix}"), Some(format!("h{h}")))
-            } else {
-                (format!("doc:standalone-{doc_slot}"), None)
-            };
-            let content = if let Some(existing) = self.oracle.docs.get(&doc_key)
-                && !existing.deleted
-                && self.rng.chance(1, 3)
-            {
-                // Identical content -> tests same-sha256 unused overflow key retirement!
-                existing.content.clone()
-            } else if self.rng.chance(1, 2) {
-                self.make_payload(200, 320) // overflow (> 160B)
-            } else {
-                self.make_payload(20, 100) // inline (<= 160B)
-            };
-            desc.push(format!("doc({doc_key},len={})", content.len()));
-            documents.push(DocumentBatch {
-                key: doc_key,
-                kind: "markdown".into(),
-                run_id,
-                content,
-                sha256: None,
-            });
+        // Optionally attach inline goalMd/planMd to any herder-journal stream in this batch.
+        for sb in &mut streams {
+            if sb.kind == "herder-journal" && self.rng.chance(1, 2) {
+                let is_goal = self.rng.chance(1, 2);
+                let content = self.make_payload(20, 200);
+                if is_goal {
+                    desc.push(format!("goalMd(len={})", content.len()));
+                    sb.goal_md = Some(content);
+                } else {
+                    desc.push(format!("planMd(len={})", content.len()));
+                    sb.plan_md = Some(content);
+                }
+            }
         }
 
         (
             Batch {
                 client: None,
                 streams,
-                documents,
             },
             desc.join("+"),
         )
@@ -2572,7 +2531,7 @@ impl StorageSim {
             self.commit_prepared(step, entry);
         } else if roll < 68 && self.tasks.len() < 4 {
             let (batch, label) = self.generate_random_batch();
-            if !batch.streams.is_empty() || !batch.documents.is_empty() {
+            if !batch.streams.is_empty() {
                 self.spawn_prepare(step, batch, &label);
             }
         } else if roll < 79 && self.tasks.len() < 4 {
@@ -2911,53 +2870,38 @@ impl StorageSim {
                 }
             }
 
-            // 3. Verify live & deleted documents match oracle content and sha256.
+            // 3. Verify live & deleted inline Herder goal_md/plan_md match oracle content.
             for (dkey, od) in &self.oracle.docs {
+                let Some(run_id) = od.run_id.as_deref() else {
+                    continue;
+                };
+                let col = if dkey.ends_with(":goal.md") {
+                    "goal_md"
+                } else {
+                    "plan_md"
+                };
                 let row = self
                     .meta
                     .read(|r| {
                         r.query_opt(
-                            "SELECT inline_content, object_key, sha256 FROM documents WHERE key = ?1",
-                            &[SqlVal::Text(dkey.clone())],
+                            &format!("SELECT {col} FROM herder_runs WHERE run_id = ?1"),
+                            &[SqlVal::Text(run_id.to_owned())],
                         )
                     })
                     .unwrap();
                 if od.deleted {
                     if row.is_some() {
                         self.trace
-                            .fail(step, &format!("DELETED DOCUMENT RESURRECTED: {dkey}"));
+                            .fail(step, &format!("DELETED HERDER DOC RESURRECTED: {dkey}"));
                     }
                     continue;
                 }
-                let Some(row) = row else {
-                    self.trace
-                        .fail(step, &format!("LIVE DOCUMENT MISSING: {dkey}"));
-                };
-                let inline = row.get_opt_str(0).unwrap().map(str::to_owned);
-                let obj_key = row.get_opt_str(1).unwrap().map(str::to_owned);
-                let sha = row.get_str(2).unwrap().to_owned();
-                if sha != od.sha256 {
-                    self.trace.fail(
-                        step,
-                        &format!("DOC SHA256 MISMATCH on {dkey}: db={sha} oracle={}", od.sha256),
-                    );
-                }
-                let actual_content = match (inline, obj_key) {
-                    (Some(s), None) => s,
-                    (None, Some(k)) => {
-                        let bytes = self.objs.get_clone(&k).unwrap_or_else(|| {
-                            self.trace.fail(
-                                step,
-                                &format!("DOC OVERFLOW OBJECT MISSING: {dkey} -> {k}"),
-                            )
-                        });
-                        String::from_utf8(bytes).expect("utf8 doc")
-                    }
-                    other => self.trace.fail(
-                        step,
-                        &format!("INVALID DOC STORAGE STATE on {dkey}: {other:?}"),
-                    ),
-                };
+                let actual_content = row
+                    .and_then(|r| r.get_opt_str(0).unwrap().map(str::to_owned))
+                    .unwrap_or_else(|| {
+                        self.trace
+                            .fail(step, &format!("LIVE HERDER DOC MISSING: {dkey}"))
+                    });
                 if actual_content != od.content {
                     self.trace.fail(
                         step,
@@ -3619,8 +3563,9 @@ impl SearchSim {
                 lines: lines.clone(),
                 path: None,
                 meta: Some(json!({"project": s.project, "projectKey": format!("repo:https://github.com/org/{}", s.project)})),
+                goal_md: None,
+                plan_md: None,
             }],
-            documents: vec![],
         };
         let now_ms = self.do_clock.now_ms();
         let outcome = self.objs.with_clean_mode(|| {
@@ -4057,7 +4002,6 @@ impl SearchSim {
                         &[SqlVal::Text(session_id.to_owned())],
                     )?;
                 }
-                refresh_hidden_and_dream(tx, session_id, now_ms)?;
                 Ok(())
             })
             .unwrap();
@@ -4821,13 +4765,16 @@ impl SearchSim {
                 }
             }
 
-            // 2. Verify `session_dream` and `session_hidden` SQLite tables match oracle!
+            // 2. Verify dynamic dream membership matches oracle!
             let db_dream: BTreeSet<u32> = self
                 .meta
                 .read(|r| {
                     let mut out = BTreeSet::new();
-                    for row in r.query("SELECT sid FROM session_dream", &[])? {
-                        out.insert(row.get_u32(0)?);
+                    for row in r.query("SELECT sid FROM sessions", &[])? {
+                        let sid = row.get_i64(0)?;
+                        if catalog::is_session_dream(r, sid)? {
+                            out.insert(u32::try_from(sid).unwrap());
+                        }
                     }
                     Ok(out)
                 })
@@ -5101,9 +5048,6 @@ fn dst_storage_targeted_races_and_late_puts() {
     let b0 = Batch {
         client: None,
         streams: vec![mk_sb("session:s0".into(), "session", 0, vec![hdr], Some(json!({"project": "proj-a", "projectKey": "repo:https://github.com/org/proj-a"})))],
-        documents: vec![DocumentBatch {
-            key: "doc:ovf".into(), kind: "md".into(), run_id: None, content: "X".repeat(220), sha256: None,
-        }],
     };
     sim.objs.set_modes(false, false);
     sim.ingest_sync(step, b0, "init-s0");

@@ -131,7 +131,7 @@ where
             let q = or_ret_some!(parse_entries_query(req, scope != ReadScope::Owner));
             let img_ns = match scope {
                 ReadScope::Owner => Some("v1"),
-                ReadScope::Public => Some("public/v1"),
+                ReadScope::Public => Some("public"),
                 ReadScope::Agent => None,
             };
             let image_prefix = img_ns.map(|ns| {
@@ -496,7 +496,7 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
-    let subpath = strip_api_prefix(path, "/api/public/v1");
+    let subpath = strip_api_prefix(path, "/api/public");
 
     if req.method == "OPTIONS" && (subpath == "/statistics" || subpath == "/usage") {
         return HttpResponse {

@@ -24,12 +24,13 @@ pub struct NodeChannelRow {
     pub last_seen_at: i64,
 }
 
-/// Mirrors `relay_online` table for DO WS hibernation write-through.
+/// Mirrors unified `relay_presence` table (online session presence when `conn_id.is_some()`,
+/// remembered offline owner routing when `conn_id.is_none()`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayOnlineRow {
+pub struct RelayPresenceRow {
     pub session_id: String,
-    pub conn_id: String,
-    pub device: String,
+    pub node_id: String,
+    pub conn_id: Option<String>,
     pub token_hash: String,
     pub host: String,
     pub name: Option<String>,
@@ -39,17 +40,18 @@ pub struct RelayOnlineRow {
     pub model: Option<String>,
     pub busy: bool,
     pub pi_version: Option<String>,
-    pub relay_version: String,
     pub connected_at: i64,
     pub state_since: i64,
     pub last_seen_at: i64,
+    pub remembered_until_ms: i64,
+    pub remembered_seq: u64,
 }
 
-/// Mirrors `relay_remembered` table for offline-owner routing across hibernation.
+/// Projection of remembered offline-owner routing entries from `relay_presence`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfflineOwnerRow {
     pub session_id: String,
-    pub device: String,
+    pub node_id: String,
     pub until_ms: i64,
     pub seq: u64,
 }
@@ -78,7 +80,7 @@ mod tests {
     fn offline_owner_expiry_and_mailbox_override() {
         let row = OfflineOwnerRow {
             session_id: "s1".into(),
-            device: "d1".into(),
+            node_id: "d1".into(),
             until_ms: 10_000 + RELAY_TTL_MS,
             seq: 1,
         };

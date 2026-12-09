@@ -78,30 +78,40 @@ fn usage_interval_start(day: i64, interval: UsageInterval, from: i64) -> i64 {
     }
 }
 
+fn load_hidden_sid_set(tx: &dyn MetaRead) -> anyhow::Result<HashSet<i64>> {
+    let sql = format!(
+        "SELECT s.sid FROM sessions s WHERE s.id IN ({})",
+        catalog::HIDDEN_SESSION_IDS_SQL
+    );
+    Ok(tx.query_col::<i64>(&sql, &[])?.into_iter().collect())
+}
+
 fn oldest_rollup_day(
     tx: &dyn MetaRead,
     published: &BTreeSet<String>,
+    hidden_sids: &HashSet<i64>,
     exclude_unpublished: bool,
     end: i64,
     today: i64,
 ) -> anyhow::Result<i64> {
     let mut min_day: Option<i64> = None;
     for sql in [
-        "SELECT MIN(d.day), NULLIF(s.project, ''), NULLIF(s.project_key, ''), EXISTS(SELECT 1 FROM session_hidden sh WHERE sh.sid = s.sid) \
+        "SELECT MIN(d.day), d.sid, NULLIF(s.project_key, '') \
          FROM session_day d JOIN sessions s ON s.sid = d.sid \
          WHERE d.day >= ?1 AND d.day < ?2 \
-         GROUP BY NULLIF(s.project, ''), NULLIF(s.project_key, ''), 4",
-        "SELECT MIN(a.day), NULLIF(s.project, ''), NULLIF(s.project_key, ''), EXISTS(SELECT 1 FROM session_hidden sh WHERE sh.sid = s.sid) \
+         GROUP BY d.sid",
+        "SELECT MIN(a.day), a.sid, NULLIF(s.project_key, '') \
          FROM session_activity_day a JOIN sessions s ON s.sid = a.sid \
          WHERE a.day >= ?1 AND a.day < ?2 \
-         GROUP BY NULLIF(s.project, ''), NULLIF(s.project_key, ''), 4",
+         GROUP BY a.sid",
     ] {
         for r in tx.query(sql, &[SqlVal::Int(FIRST_MS), SqlVal::Int(end)])? {
             let Some(day) = r.get_opt_i64(0)? else {
                 continue;
             };
+            let sid = r.get_i64(1)?;
             let pkey = r.get_opt_str(2)?;
-            let hidden = r.get_bool(3)?;
+            let hidden = hidden_sids.contains(&sid);
             let visible = !hidden && catalog::is_session_published(published, pkey);
             if exclude_unpublished && !visible {
                 continue;
@@ -255,9 +265,10 @@ pub fn handle_statistics<M: Meta>(
 
     meta.read(|tx| {
         let published = load_published_projects_tx(tx)?;
+        let hidden_sids = load_hidden_sid_set(tx)?;
         let from = match days {
             Some(d) => today - (d - 1) * DAY_MS,
-            None => oldest_rollup_day(tx, &published, exclude_unpublished, end, today)?
+            None => oldest_rollup_day(tx, &published, &hidden_sids, exclude_unpublished, end, today)?
                 .max(today - (MAX_USAGE_DAYS - 1) * DAY_MS),
         };
 
@@ -278,8 +289,7 @@ pub fn handle_statistics<M: Meta>(
         let mut day_sids: HashMap<usize, HashSet<i64>> = HashMap::new();
 
         for r in tx.query(
-            "SELECT a.day, a.sid, NULLIF(s.project, ''), NULLIF(s.project_key, ''), s.kind, \
-             EXISTS(SELECT 1 FROM session_hidden sh WHERE sh.sid = s.sid) \
+            "SELECT a.day, a.sid, NULLIF(s.project, ''), NULLIF(s.project_key, ''), s.kind \
              FROM session_activity_day a \
              JOIN sessions s ON s.sid = a.sid \
              WHERE a.day >= ?1 AND a.day < ?2",
@@ -290,7 +300,7 @@ pub fn handle_statistics<M: Meta>(
             let project = r.get_opt_str(2)?.map(str::to_owned);
             let pkey = r.get_opt_str(3)?;
             let kind = r.get_opt_str(4)?.unwrap_or("agent");
-            let hidden = r.get_bool(5)?;
+            let hidden = hidden_sids.contains(&sid);
             let visible = !hidden && catalog::is_session_published(&published, pkey);
             if exclude_unpublished && !visible {
                 continue;
@@ -321,8 +331,7 @@ pub fn handle_statistics<M: Meta>(
 
         for r in tx.query(
             "SELECT d.day, d.sid, d.bucket_kind, d.model, d.agg, NULLIF(s.project, ''), \
-             NULLIF(s.project_key, ''), s.kind, \
-             EXISTS(SELECT 1 FROM session_hidden sh WHERE sh.sid = s.sid) \
+             NULLIF(s.project_key, ''), s.kind \
              FROM session_day d \
              JOIN sessions s ON s.sid = d.sid \
              WHERE d.day >= ?1 AND d.day < ?2",
@@ -336,7 +345,7 @@ pub fn handle_statistics<M: Meta>(
             let project = r.get_opt_str(5)?.map(str::to_owned);
             let pkey = r.get_opt_str(6)?;
             let kind = r.get_opt_str(7)?.unwrap_or("agent");
-            let hidden = r.get_bool(8)?;
+            let hidden = hidden_sids.contains(&sid);
             let visible = !hidden && catalog::is_session_published(&published, pkey);
             if exclude_unpublished && !visible {
                 continue;
@@ -517,8 +526,9 @@ pub fn handle_usage<M: Meta>(
 
     meta.read(|tx| {
         let published = load_published_projects_tx(tx)?;
+        let hidden_sids = load_hidden_sid_set(tx)?;
         let from = if use_oldest {
-            oldest_rollup_day(tx, &published, exclude_unpublished, today + DAY_MS, today)?
+            oldest_rollup_day(tx, &published, &hidden_sids, exclude_unpublished, today + DAY_MS, today)?
                 .max(today - (MAX_USAGE_DAYS - 1) * DAY_MS)
         } else {
             static_from
@@ -547,8 +557,7 @@ pub fn handle_usage<M: Meta>(
             (0..periods.len()).map(|_| BTreeMap::new()).collect();
 
         for r in tx.query(
-            "SELECT d.day, d.bucket_kind, d.model, d.agg, s.project, s.project_key, \
-             EXISTS(SELECT 1 FROM session_hidden sh WHERE sh.sid = s.sid) \
+            "SELECT d.day, d.bucket_kind, d.model, d.agg, s.project, s.project_key, d.sid \
              FROM session_day d \
              JOIN sessions s ON s.sid = d.sid \
              WHERE d.day >= ?1 AND d.day < ?2",
@@ -560,7 +569,7 @@ pub fn handle_usage<M: Meta>(
             let agg_bytes = r.get_blob(3)?;
             let project = r.get_opt_str(4)?.map(str::to_owned);
             let pkey = r.get_opt_str(5)?;
-            let hidden = r.get_bool(6)?;
+            let hidden = hidden_sids.contains(&r.get_i64(6)?);
             let visible = !hidden && catalog::is_session_published(&published, pkey);
             if exclude_unpublished && !visible {
                 continue;

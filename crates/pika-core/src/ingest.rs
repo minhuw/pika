@@ -4,7 +4,7 @@ use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::catalog::{self, DocumentCatalogRow, ObjectIntentRow, SegmentRow, TailChunkRow, TailLineInput};
+use crate::catalog::{self, ObjectIntentRow, SegmentRow, TailChunkRow, TailLineInput};
 use crate::fold::{
     self, ExtractedLine, FoldState, TailLineFacts, encode_tail_facts, extract_line,
     fold_herder_lines, fold_session_lines,
@@ -18,10 +18,10 @@ use crate::pjl::{
 use crate::pricing::PriceTable;
 use crate::reprice;
 use crate::traits::{
-    Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, Objects, ZstdCodec, put_object_bytes,
+    Clock, IdGen, Meta, MetaRead, MetaTx, Objects, ZstdCodec, put_object_bytes,
 };
-use crate::util::{serde_b64, sha256_hex};
-use crate::{CoreError, CoreResult, EngineConfig, overflow_key, sql_params, staging_key, validate_uid};
+use crate::util::serde_b64;
+use crate::{CoreError, CoreResult, EngineConfig, staging_key, validate_uid};
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,8 +30,6 @@ pub struct Batch {
     pub client: Option<Value>,
     #[serde(default)]
     pub streams: Vec<StreamBatch>,
-    #[serde(default)]
-    pub documents: Vec<DocumentBatch>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -46,18 +44,10 @@ pub struct StreamBatch {
     pub path: Option<String>,
     #[serde(default)]
     pub meta: Option<Value>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocumentBatch {
-    pub key: String,
-    pub kind: String,
     #[serde(default)]
-    pub run_id: Option<String>,
-    pub content: String,
+    pub goal_md: Option<String>,
     #[serde(default)]
-    pub sha256: Option<String>,
+    pub plan_md: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -104,6 +94,10 @@ pub struct PreparedStream {
     pub offset: u64,
     pub end_off: u64,
     pub meta_json: Option<String>,
+    #[serde(default)]
+    pub goal_md: Option<String>,
+    #[serde(default)]
+    pub plan_md: Option<String>,
     pub lines: Vec<ExtractedLine>,
     pub raw_wire_lens: Vec<u64>,
     pub chunks: Vec<PreparedChunk>,
@@ -111,21 +105,8 @@ pub struct PreparedStream {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PreparedDocument {
-    pub key: String,
-    pub kind: String,
-    pub run_id: Option<String>,
-    pub inline_content: Option<String>,
-    pub object_key: Option<String>,
-    pub object_bytes: u64,
-    pub sha256: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct PreparedBatch {
     pub streams: Vec<PreparedStream>,
-    pub documents: Vec<PreparedDocument>,
     pub verified_overlaps: Vec<VerifiedSealedOverlap>,
     pub staged_intent_keys: Vec<String>,
     pub tool_call_part_overflows: u64,
@@ -205,15 +186,6 @@ fn parse_stream_kind(kind: &str) -> CoreResult<(PdxStreamKind, &'static str)> {
     }
 }
 
-pub fn document_run(d: &DocumentBatch) -> Option<String> {
-    d.run_id.clone().or_else(|| {
-        d.key
-            .strip_prefix("herder:")
-            .and_then(|rest| rest.split_once(':'))
-            .map(|(run, _)| run.to_owned())
-    })
-}
-
 fn new_fold_state(kind: PdxStreamKind, name: String, device: String) -> FoldState {
     match kind {
         PdxStreamKind::Session => FoldState::new_session(name, device),
@@ -274,9 +246,19 @@ fn validate_batch_syntax(
             }
             total_body_bytes = total_body_bytes.saturating_add(wire);
         }
-    }
-    for d in &batch.documents {
-        total_body_bytes = total_body_bytes.saturating_add(d.content.len());
+        for (doc_field, doc) in [("goalMd", &s.goal_md), ("planMd", &s.plan_md)] {
+            if let Some(content) = doc {
+                if content.len() > catalog::HERDER_DOC_MAX_BYTES {
+                    return Err(CoreError::PayloadTooLarge(format!(
+                        "{doc_field} in {} ({} bytes) exceeds {} limit",
+                        s.key,
+                        content.len(),
+                        catalog::HERDER_DOC_MAX_BYTES
+                    )));
+                }
+                total_body_bytes = total_body_bytes.saturating_add(content.len());
+            }
+        }
     }
     if total_lines > cfg.max_batch_lines {
         return Err(CoreError::PayloadTooLarge(format!(
@@ -315,40 +297,30 @@ fn validate_batch_syntax(
                 )));
             }
         }
-        parsed_kinds.push((kind, name.to_owned()));
-    }
-    let mut seen_doc_keys: BTreeSet<&str> = BTreeSet::new();
-    for d in &batch.documents {
-        if d.key.is_empty() || d.kind.is_empty() {
-            return Err(CoreError::BadRequest(
-                "document without key or kind".to_owned(),
-            ));
-        }
-        if !seen_doc_keys.insert(d.key.as_str()) {
+        if kind != PdxStreamKind::HerderJournal && (s.goal_md.is_some() || s.plan_md.is_some()) {
             return Err(CoreError::BadRequest(format!(
-                "duplicate document key {:?} in batch",
-                d.key
+                "goalMd/planMd are only valid on herder-journal streams ({})",
+                s.key
             )));
         }
+        parsed_kinds.push((kind, name.to_owned()));
     }
     Ok(parsed_kinds)
 }
 
 /// Stage 1 (`plan_ingest_queries`, pure `MetaRead`, zero `Objects`):
 /// snapshots stream heads, covering segments, unsealed tail chunk line indexes, and
-/// `deleted_streams` tombstones for the requested stream/document keys.
+/// `deleted_streams` tombstones for the requested stream keys.
 pub fn plan_ingest_queries(
     r: &dyn MetaRead,
     stream_queries: &[IngestHeadQuery],
-    doc_herder_keys: &[String],
     max_rows: usize,
 ) -> CoreResult<IngestPlan> {
-    let mut check_keys: Vec<String> = stream_queries
+    let check_keys: Vec<String> = stream_queries
         .iter()
         .take(max_rows)
         .map(|q| q.key.clone())
         .collect();
-    check_keys.extend(doc_herder_keys.iter().take(max_rows).cloned());
 
     let deleted_keys = catalog::filter_deleted_streams(r, &check_keys)?;
     let mut streams = BTreeMap::new();
@@ -418,13 +390,7 @@ pub fn plan_ingest(r: &dyn MetaRead, batch: &Batch) -> CoreResult<IngestPlan> {
             has_lines: !s.lines.is_empty(),
         })
         .collect();
-    let doc_herder_keys: Vec<String> = batch
-        .documents
-        .iter()
-        .filter_map(document_run)
-        .map(|run| gc::herder_stream_key(&run))
-        .collect();
-    plan_ingest_queries(r, &stream_queries, &doc_herder_keys, usize::MAX)
+    plan_ingest_queries(r, &stream_queries, usize::MAX)
 }
 
 /// Stage 2 (`execute_ingest`, pure `Objects` + CPU, zero `Meta`):
@@ -593,6 +559,8 @@ where
                 offset: s.offset,
                 end_off: s.offset.saturating_add(wire_total),
                 meta_json: s.meta.as_ref().map(Value::to_string),
+                goal_md: None,
+                plan_md: None,
                 lines: Vec::new(),
                 raw_wire_lens: s.lines.iter().map(|l| l.len() as u64 + 1).collect(),
                 chunks: Vec::new(),
@@ -706,53 +674,12 @@ where
             offset: s.offset,
             end_off: cur_off,
             meta_json: s.meta.as_ref().map(Value::to_string),
+            goal_md: s.goal_md.clone(),
+            plan_md: s.plan_md.clone(),
             lines: extracted_lines,
             raw_wire_lens,
             chunks,
         });
-    }
-
-    let mut prepared_docs = Vec::with_capacity(batch.documents.len());
-    for d in &batch.documents {
-        let run_id = document_run(d);
-        let dead = run_id
-            .as_deref()
-            .is_some_and(|r| plan.deleted_keys.contains(&gc::herder_stream_key(r)));
-        let sha = d
-            .sha256
-            .clone()
-            .unwrap_or_else(|| sha256_hex(d.content.as_bytes()));
-        if !dead && d.content.len() > cfg.max_document_inline_bytes {
-            let ulid = id_gen.next_ulid(now_ms);
-            let object_bytes = u64::try_from(d.content.len())?;
-            let ovf_key = stage_object_upload(
-                &mut pending_intents,
-                &mut staged_intent_keys,
-                &mut pending_uploads,
-                overflow_key(uid, &ulid),
-                expires_at,
-                d.content.as_bytes().to_vec(),
-            );
-            prepared_docs.push(PreparedDocument {
-                key: d.key.clone(),
-                kind: d.kind.clone(),
-                run_id,
-                inline_content: None,
-                object_key: Some(ovf_key),
-                object_bytes,
-                sha256: sha,
-            });
-        } else {
-            prepared_docs.push(PreparedDocument {
-                key: d.key.clone(),
-                kind: d.kind.clone(),
-                run_id,
-                inline_content: Some(d.content.clone()),
-                object_key: None,
-                object_bytes: 0,
-                sha256: sha,
-            });
-        }
     }
 
     if !pending_intents.is_empty() {
@@ -764,7 +691,6 @@ where
 
     Ok(PrepareOutcome::Prepared(PreparedBatch {
         streams: prepared_streams,
-        documents: prepared_docs,
         verified_overlaps,
         staged_intent_keys,
         tool_call_part_overflows: total_overflows,
@@ -912,13 +838,8 @@ pub fn commit_batch(
 ) -> CoreResult<CommitOutcome> {
     // 1. Load tombstones (read-only) and verify ALL sealed-overlap preconditions BEFORE mutating
     // object_intents or any stream/catalog rows (guarantees 0 mutations on `Reprepare`).
-    let mut all_tombstone_keys: Vec<String> =
+    let all_tombstone_keys: Vec<String> =
         prepared.streams.iter().map(|s| s.key.clone()).collect();
-    for d in &prepared.documents {
-        if let Some(run) = &d.run_id {
-            all_tombstone_keys.push(gc::herder_stream_key(run));
-        }
-    }
     let dead = catalog::filter_deleted_streams(tx, &all_tombstone_keys)?;
 
     if !prepared.verified_overlaps.is_empty() {
@@ -1227,73 +1148,36 @@ pub fn commit_batch(
             );
         }
 
+        if stream.stream_kind == PdxStreamKind::HerderJournal
+            && (stream.goal_md.is_some() || stream.plan_md.is_some())
+        {
+            catalog::upsert_herder_run_docs(
+                tx,
+                sr.id,
+                &stream.name,
+                device,
+                stream.goal_md.as_deref(),
+                stream.plan_md.as_deref(),
+            )?;
+        }
+
         if stream.stream_kind == PdxStreamKind::Session {
             live_session_ids.push(stream.name.clone());
         }
     }
 
-    // 5. Upsert documents.
-    for d in &prepared.documents {
-        if d.run_id
-            .as_deref()
-            .is_some_and(|r| dead.contains(&gc::herder_stream_key(r)))
-        {
-            if let Some(k) = &d.object_key {
-                retired_unused.push(k.clone());
-            }
-            continue;
-        }
-        // Check if existing document already has identical sha256 so an unused staged overflow key
-        // gets retired cleanly.
-        let same_sha = tx
-            .query_scalar::<String>(
-                "SELECT sha256 FROM documents WHERE key = ?1",
-                sql_params![d.key.as_str()],
-            )?
-            .as_deref()
-            == Some(d.sha256.as_str());
-        if same_sha {
-            if let Some(k) = &d.object_key {
-                retired_unused.push(k.clone());
-            }
-            continue;
-        }
-        if let Some(old_obj) = catalog::upsert_document(
-            tx,
-            &DocumentCatalogRow {
-                key: d.key.clone(),
-                kind: d.kind.clone(),
-                run_id: d.run_id.clone(),
-                device: device.to_owned(),
-                inline_content: d.inline_content.clone(),
-                object_key: d.object_key.clone(),
-                object_bytes: d.object_bytes,
-                sha256: d.sha256.clone(),
-                updated_at: now_ms,
-            },
-        )? {
-            catalog::insert_retired_object(
-                tx,
-                &old_obj,
-                None,
-                false,
-                now_ms + cfg.grace_delete_ms,
-            )?;
-        }
-    }
-
-    // 6. Retire any unused staged keys.
+    // 5. Retire any unused staged keys.
     for k in retired_unused {
         catalog::insert_retired_object(tx, &k, None, false, now_ms + cfg.grace_delete_ms)?;
     }
 
-    // 7. Delete orphaned sessions whose parent or Herder run was tombstoned.
+    // 6. Delete orphaned sessions whose parent or Herder run was tombstoned.
     if !live_session_ids.is_empty() {
         let refs: Vec<&str> = live_session_ids.iter().map(String::as_str).collect();
         gc::delete_orphans_tx(tx, cfg, uid, &refs, now_ms)?;
     }
 
-    // 8. Bump catalog_rev.
+    // 7. Bump catalog_rev.
     catalog::bump_catalog_rev(tx)?;
     Ok(CommitOutcome::Committed(response))
 }
@@ -1403,6 +1287,8 @@ mod tests {
                     ],
                     path: None,
                     meta: Some(json!({"project": "proj"})),
+                    goal_md: None,
+                    plan_md: None,
                 },
                 StreamBatch {
                     key: "session:s-bad".into(),
@@ -1411,15 +1297,10 @@ mod tests {
                     lines: vec![hdr("s-bad")],
                     path: None,
                     meta: None,
+                    goal_md: None,
+                    plan_md: None,
                 },
             ],
-            documents: vec![DocumentBatch {
-                key: "doc:overflow".into(),
-                kind: "note".into(),
-                run_id: None,
-                content: "overflow document payload exceeding 16 bytes".into(),
-                sha256: None,
-            }],
         };
 
         let PrepareOutcome::Prepared(prepared) =
@@ -1430,8 +1311,8 @@ mod tests {
             panic!("expected PrepareOutcome::Prepared");
         };
         assert!(
-            prepared.staged_intent_keys.len() >= 2,
-            "expected staged chunk + overflow doc intents"
+            !prepared.staged_intent_keys.is_empty(),
+            "expected staged chunk intents"
         );
 
         // Concurrently insert `session:s-bad` with a mismatched `kind` so stream 2 returns
@@ -1439,7 +1320,7 @@ mod tests {
         // and consumed `object_intents`.
         meta.tx(|tx| {
             tx.execute(
-                "INSERT INTO streams (key, kind, device) VALUES (?1, 'herder-journal', 'mac')",
+                "INSERT INTO streams (key, kind, node_id) VALUES (?1, 'herder-journal', 'mac')",
                 &[SqlVal::Text("session:s-bad".into())],
             )?;
             Ok(())
@@ -1466,7 +1347,7 @@ mod tests {
             "expected preserved BadRequest, got {err:?}"
         );
 
-        // Verify FULL transaction rollback: zero partial rows for s-ok/documents/search_hot,
+        // Verify FULL transaction rollback: zero partial rows for s-ok/search_hot,
         // unchanged catalog_rev, and ALL object_intents remain intact!
         meta.read(|r| {
             assert!(
@@ -1476,7 +1357,6 @@ mod tests {
             assert_eq!(r.query("SELECT * FROM sessions", &[])?.len(), 0);
             assert_eq!(r.query("SELECT * FROM tail_chunks", &[])?.len(), 0);
             assert_eq!(r.query("SELECT * FROM search_hot", &[])?.len(), 0);
-            assert_eq!(r.query("SELECT * FROM documents", &[])?.len(), 0);
             assert_eq!(r.query("SELECT * FROM retired_objects", &[])?.len(), 0);
             assert_eq!(
                 catalog::get_u64_setting(r, catalog::SETTING_CATALOG_REV)?,
@@ -1495,10 +1375,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_batch_rejects_duplicate_stream_and_document_keys() {
+    async fn prepare_batch_rejects_duplicate_stream_keys_and_non_herder_docs() {
         let cfg = EngineConfig {
             max_stream_inline_bytes: 32,
-            max_document_inline_bytes: 8,
             ..Default::default()
         };
 
@@ -1519,6 +1398,8 @@ mod tests {
                     lines: vec![hdr("s-dup")],
                     path: None,
                     meta: None,
+                    goal_md: None,
+                    plan_md: None,
                 },
                 StreamBatch {
                     key: "session:s-dup".into(),
@@ -1527,9 +1408,10 @@ mod tests {
                     lines: vec![hdr("s-dup")],
                     path: None,
                     meta: None,
+                    goal_md: None,
+                    plan_md: None,
                 },
             ],
-            documents: vec![],
         };
         let err = prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &dup_streams)
             .await
@@ -1537,30 +1419,23 @@ mod tests {
         assert!(matches!(err, CoreError::BadRequest(ref m) if m.contains("duplicate stream key")));
         assert!(objs.map.lock().unwrap().is_empty());
 
-        let dup_docs = Batch {
+        let bad_doc_kind = Batch {
             client: None,
-            streams: vec![],
-            documents: vec![
-                DocumentBatch {
-                    key: "herder:r1:goal.md".into(),
-                    kind: "herder-goal".into(),
-                    run_id: Some("r1".into()),
-                    content: "first big content".into(),
-                    sha256: None,
-                },
-                DocumentBatch {
-                    key: "herder:r1:goal.md".into(),
-                    kind: "herder-goal".into(),
-                    run_id: Some("r1".into()),
-                    content: "second big content".into(),
-                    sha256: None,
-                },
-            ],
+            streams: vec![StreamBatch {
+                key: "session:s-doc".into(),
+                kind: "session".into(),
+                offset: 0,
+                lines: vec![hdr("s-doc")],
+                path: None,
+                meta: None,
+                goal_md: Some("# goal".into()),
+                plan_md: None,
+            }],
         };
-        let err = prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &dup_docs)
+        let err = prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &bad_doc_kind)
             .await
             .unwrap_err();
-        assert!(matches!(err, CoreError::BadRequest(ref m) if m.contains("duplicate document key")));
+        assert!(matches!(err, CoreError::BadRequest(ref m) if m.contains("herder-journal")));
         assert!(objs.map.lock().unwrap().is_empty());
         meta.read(|r| {
             assert_eq!(r.query("SELECT key FROM object_intents", &[])?.len(), 0);
@@ -1598,8 +1473,9 @@ mod tests {
                 lines: vec![l0.clone()],
                 path: None,
                 meta: None,
+                goal_md: None,
+                plan_md: None,
             }],
-            documents: vec![],
         };
         let PrepareOutcome::Prepared(p0) =
             prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &b0)
@@ -1624,8 +1500,9 @@ mod tests {
                 lines: vec![l0.clone(), l1.clone()],
                 path: None,
                 meta: None,
+                goal_md: None,
+                plan_md: None,
             }],
-            documents: vec![],
         };
         let PrepareOutcome::Prepared(p1) =
             prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &b1)
@@ -1653,8 +1530,9 @@ mod tests {
                 lines: vec![l1.clone(), l2.clone()],
                 path: None,
                 meta: None,
+                goal_md: None,
+                plan_md: None,
             }],
-            documents: vec![],
         };
         let PrepareOutcome::Prepared(p2) =
             prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &b2)

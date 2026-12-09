@@ -1,5 +1,5 @@
-//! Runtime-neutral WebSocket hub, Relay v1/v2 messaging, NodeSocket channels,
-//! Deck projects, Nodes, and RFC-008 Workspaces/Agents domain logic.
+//! Runtime-neutral WebSocket hub, unified multiplexed Node WS (`/api/node/ws`),
+//! Relay messaging, NodeSocket E2E channels, Projects, Nodes, and Workspaces/Agents domain logic.
 
 mod agents;
 mod alarms;
@@ -46,7 +46,7 @@ pub const RATE_WINDOW_MS: i64 = ws_state::RATE_WINDOW_MS;
 pub const NODE_MAX_FRAME_BYTES: usize = 1_048_576;
 /// Hard `PikaDO` / Relay v2 WebSocket frame cap (`64 KiB`, RFC-007 §3.1.1).
 pub const RELAY_MAX_FRAME_BYTES: usize = 65_536;
-/// Maximum catalog sessions multiplexed over a single `/api/relay/v2/connect` socket (`RFC-004` §3.2.4).
+/// Maximum catalog sessions multiplexed over a single `/api/node/ws` socket.
 pub const RELAY_MAX_CATALOG_SESSIONS: usize = 512;
 pub const NODE_MAX_CHANNELS: usize = 16;
 pub const LAST_SEEN_REFRESH_MS: i64 = 10_000;
@@ -54,16 +54,14 @@ pub const LAST_SEEN_REFRESH_MS: i64 = 10_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WsKind {
-    RelayNode,
-    NodeAgent,
+    Node,
     NodeBrowser,
 }
 
 impl WsKind {
     pub fn kind_tag(self) -> &'static str {
         match self {
-            Self::RelayNode => "kind:relay_node",
-            Self::NodeAgent => "kind:node_agent",
+            Self::Node => "kind:node",
             Self::NodeBrowser => "kind:node_browser",
         }
     }
@@ -77,11 +75,7 @@ pub struct WsAttachment {
     pub last_seen_ms: i64,
     pub hello_done: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,7 +150,6 @@ pub use nodes::{
     build_node_browser_initial_frames, http_node_create, http_node_delete_at, http_nodes_list,
     push_bot_sync_to_node, push_bot_webhook_to_node, push_pending_node_deletes,
 };
-pub use relay::build_relay_node_welcome;
 pub use relay_http::{
     PostRelayMessageInput, http_relay_events, http_relay_post_message, http_relay_remembered,
     http_relay_sessions,

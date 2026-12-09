@@ -1,4 +1,4 @@
-//! Schema initialization, settings KV store, and published-project visibility and rebind helpers.
+//! Schema initialization, settings KV store, and unified `projects` publishing/rebind helpers.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -7,18 +7,19 @@ use anyhow::{Result, bail};
 use crate::sql_params;
 use crate::traits::{MetaRead, MetaReadExt, MetaTx};
 
-use super::assert_row_bound;
 use super::ddl::CATALOG_SCHEMA_SQL;
+
+pub const SCHEMA_USER_VERSION: i64 = 1;
 
 pub const SETTING_FLUSHED_HOT_SEQ: &str = "flushed_hot_seq";
 pub const SETTING_TOMBSTONE_GEN: &str = "tombstone_gen";
 pub const SETTING_CATALOG_REV: &str = "catalog_rev";
 pub const SETTING_PRICE_GEN: &str = "price_gen";
 pub const SETTING_DERIVED_GENERATION: &str = "derived_generation";
-pub const SETTING_PUBLISHED_PROJECTS: &str = "published_projects";
 
 pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
     tx.execute_batch(CATALOG_SCHEMA_SQL)?;
+    tx.execute_batch("PRAGMA user_version = 1;")?;
 
     for key in [
         SETTING_FLUSHED_HOT_SEQ,
@@ -81,17 +82,28 @@ pub fn bump_derived_generation(tx: &mut dyn MetaTx) -> Result<u64> {
 }
 
 pub fn get_published_projects(r: &dyn MetaRead) -> Result<BTreeSet<String>> {
-    let Some(bytes) = get_blob_setting(r, SETTING_PUBLISHED_PROJECTS)? else {
-        return Ok(BTreeSet::new());
-    };
-    let parsed: BTreeSet<String> = serde_json::from_slice(&bytes)?;
-    Ok(parsed)
+    let keys: Vec<String> = r.query_col(
+        "SELECT key FROM projects WHERE published = 1 ORDER BY key ASC",
+        &[],
+    )?;
+    Ok(keys.into_iter().collect())
 }
 
 pub fn set_published_projects(tx: &mut dyn MetaTx, projects: &BTreeSet<String>) -> Result<()> {
-    let bytes = serde_json::to_vec(projects)?;
-    assert_row_bound("settings", SETTING_PUBLISHED_PROJECTS.len() + bytes.len() + 32)?;
-    set_blob_setting(tx, SETTING_PUBLISHED_PROJECTS, &bytes)
+    tx.execute("UPDATE projects SET published = 0 WHERE published = 1", &[])?;
+    for key in projects {
+        tx.execute(
+            "INSERT INTO projects (key, published, updated_at)
+             VALUES (?1, 1, 0)
+             ON CONFLICT(key) DO UPDATE SET published = 1",
+            sql_params!(key.as_str()),
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM projects WHERE published = 0 AND in_workspace = 0 AND rebound_to IS NULL",
+        &[],
+    )?;
+    Ok(())
 }
 
 /// Returns `true` iff a session with canonical `project_key` is publicly visible under `published`.
@@ -99,7 +111,7 @@ pub fn is_session_published(published: &BTreeSet<String>, project_key: Option<&s
     project_key.is_some_and(|pk| !pk.is_empty() && published.contains(pk))
 }
 
-/// Resolves any explicit `project_key_rebinds` chain (`from_key -> to_key`), cycle-safe.
+/// Resolves any explicit `projects.rebound_to` chain (`key -> rebound_to`), cycle-safe.
 pub fn resolve_project_key_rebind(r: &dyn MetaRead, key: &str) -> Result<String> {
     let mut cur = key.to_owned();
     let mut seen = HashSet::new();
@@ -108,7 +120,7 @@ pub fn resolve_project_key_rebind(r: &dyn MetaRead, key: &str) -> Result<String>
             break;
         }
         let Some(next) = r.query_scalar::<String>(
-            "SELECT to_key FROM project_key_rebinds WHERE from_key = ?1",
+            "SELECT rebound_to FROM projects WHERE key = ?1 AND rebound_to IS NOT NULL",
             sql_params!(&cur),
         )?
         else {
@@ -127,14 +139,14 @@ pub fn upsert_project_key_rebind(
 ) -> Result<()> {
     let params = sql_params!(from_key, to_key, rebound_at);
     tx.execute(
-        "INSERT INTO project_key_rebinds (from_key, to_key, rebound_at)
+        "INSERT INTO projects (key, rebound_to, updated_at)
          VALUES (?1, ?2, ?3)
-         ON CONFLICT(from_key) DO UPDATE SET to_key = excluded.to_key, rebound_at = excluded.rebound_at",
+         ON CONFLICT(key) DO UPDATE SET rebound_to = excluded.rebound_to, updated_at = excluded.updated_at",
         params,
     )?;
     // Flatten any existing chains pointing at `from_key` to point straight to `to_key`.
     tx.execute(
-        "UPDATE project_key_rebinds SET to_key = ?2, rebound_at = ?3 WHERE to_key = ?1 AND from_key != ?2",
+        "UPDATE projects SET rebound_to = ?2, updated_at = ?3 WHERE rebound_to = ?1 AND key != ?2",
         params,
     )?;
     Ok(())

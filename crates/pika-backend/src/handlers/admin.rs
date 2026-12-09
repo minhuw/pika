@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 
-use pika_core::catalog::{get_published_projects, insert_pending_node_delete};
-use pika_core::fold::refresh_hidden_and_dream;
+use pika_core::catalog::{bump_catalog_rev, get_published_projects, insert_pending_node_delete};
 use pika_core::gc::{
     CrossProjectChild, delete_project_by_key_tx, delete_session_tx, plan_project_by_key,
     plan_session,
@@ -328,11 +327,9 @@ where
     };
     let now = env.clock.now_ms();
     let updated = env.meta.tx(|tx| {
-        let Some(s_num): Option<i64> =
-            tx.query_scalar("SELECT sid FROM sessions WHERE id = ?1", sql_params!(sid))?
-        else {
+        if !tx.exists("SELECT 1 FROM sessions WHERE id = ?1", sql_params!(sid))? {
             return Ok(false);
-        };
+        }
         if let Some(ref t) = title {
             tx.execute(
                 "UPDATE sessions SET title = ?1 WHERE id = ?2",
@@ -344,15 +341,10 @@ where
                 "INSERT OR IGNORE INTO hidden_sessions (id, hidden_at) VALUES (?1, ?2)",
                 sql_params!(sid, now),
             )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO session_hidden (sid) VALUES (?1)",
-                sql_params!(s_num),
-            )?;
         } else {
             tx.execute("DELETE FROM hidden_sessions WHERE id = ?1", sql_params!(sid))?;
-            tx.execute("DELETE FROM session_hidden WHERE sid = ?1", sql_params!(s_num))?;
         }
-        refresh_hidden_and_dream(tx, sid, now)?;
+        bump_catalog_rev(tx)?;
         Ok(true)
     });
     match updated {
@@ -394,7 +386,7 @@ where
                 .collect();
             for ps in &plan.sessions {
                 if let Some(dev) = tx.query_scalar::<String>(
-                    "SELECT device FROM sessions WHERE id = ?1",
+                    "SELECT node_id FROM sessions WHERE id = ?1",
                     sql_params!(ps),
                 )? && known_nodes.contains(&dev)
                 {

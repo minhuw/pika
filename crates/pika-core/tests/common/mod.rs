@@ -426,7 +426,7 @@ impl CoreHarness {
     }
 
     pub async fn ingest_streams(&self, prices: &PriceTable, streams: Vec<StreamBatch>) -> CommitOutcome {
-        self.ingest_batch(prices, Batch { client: None, streams, documents: Vec::new() }).await
+        self.ingest_batch(prices, Batch { client: None, streams }).await
     }
 
     pub async fn ingest_session(
@@ -495,11 +495,11 @@ pub fn full_prices() -> PriceTable {
 }
 
 pub fn stream_batch(key: &str, offset: u64, lines: Vec<String>, meta: Option<JsonVal>) -> StreamBatch {
-    StreamBatch { key: key.into(), kind: "session".into(), offset, lines, path: None, meta }
+    StreamBatch { key: key.into(), kind: "session".into(), offset, lines, path: None, meta, goal_md: None, plan_md: None }
 }
 
 pub fn session_batch(key: &str, offset: u64, lines: Vec<String>, meta: Option<JsonVal>) -> Batch {
-    Batch { client: None, streams: vec![stream_batch(key, offset, lines, meta)], documents: Vec::new() }
+    Batch { client: None, streams: vec![stream_batch(key, offset, lines, meta)] }
 }
 
 pub fn hdr_line(id: &str, cwd: &str, parent: Option<&str>, ts: &str) -> String {

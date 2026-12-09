@@ -1,5 +1,5 @@
 //! Portable Bot registry, automations, encrypted webhooks, 7-day offline webhook delivery queue,
-//! bot runs, and bot needs catalog CRUD helpers (`wasm32`-clean).
+//! bot runs, and bot needs catalog CRUD helpers (`wasm32`-clean, canonical `node_id` FK & Unix ms).
 
 use std::collections::BTreeMap;
 
@@ -22,14 +22,14 @@ pub fn bump_bot_sync_rev(tx: &mut dyn MetaTx) -> Result<u64> {
 
 pub fn node_has_bots_or_pending_deliveries(r: &dyn MetaRead, node_id: &str) -> Result<bool> {
     if r.exists(
-        "SELECT 1 FROM bots WHERE host_node_id = ?1 LIMIT 1",
+        "SELECT 1 FROM bots WHERE node_id = ?1 LIMIT 1",
         sql_params!(node_id),
     )? {
         return Ok(true);
     }
     r.exists(
         "SELECT 1 FROM bot_webhook_deliveries \
-         WHERE target_node_id = ?1 AND status IN ('buffered', 'dispatched') LIMIT 1",
+         WHERE node_id = ?1 AND status IN ('buffered', 'dispatched') LIMIT 1",
         sql_params!(node_id),
     )
 }
@@ -48,7 +48,7 @@ pub struct BotRow {
     pub host_node_id: Option<String>,
     pub host_generation: i64,
     pub previous_host_node_id: Option<String>,
-    pub host_moved_at: Option<String>,
+    pub host_moved_at: Option<i64>,
     pub soul_md: String,
     pub memory_md: String,
     pub prev_memory_md: Option<String>,
@@ -62,8 +62,8 @@ pub struct BotRow {
     pub memory_upkeep_json: String,
     pub enabled: bool,
     pub revision: i64,
-    pub created_at: String,
-    pub updated_at: String,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,7 +73,7 @@ pub struct BotCounts {
     pub webhooks: u64,
 }
 
-const BOT_COLS: &str = "id, slug, name, description, avatar, host_node_id, host_generation, \
+const BOT_COLS: &str = "id, slug, name, description, avatar, node_id, host_generation, \
     previous_host_node_id, host_moved_at, soul_md, memory_md, prev_memory_md, permission_mode, \
     default_model, default_thinking, default_cwd, tools_json, chatrooms_json, look_around_json, \
     memory_upkeep_json, enabled, revision, created_at, updated_at";
@@ -150,7 +150,7 @@ pub fn insert_bot(tx: &mut dyn MetaTx, bot: &BotRow) -> Result<()> {
             bot.host_node_id.as_deref(),
             bot.host_generation,
             bot.previous_host_node_id.as_deref(),
-            bot.host_moved_at.as_deref(),
+            bot.host_moved_at,
             &bot.soul_md,
             &bot.memory_md,
             bot.prev_memory_md.as_deref(),
@@ -164,8 +164,8 @@ pub fn insert_bot(tx: &mut dyn MetaTx, bot: &BotRow) -> Result<()> {
             &bot.memory_upkeep_json,
             bot.enabled,
             bot.revision,
-            &bot.created_at,
-            &bot.updated_at,
+            bot.created_at,
+            bot.updated_at,
         ),
     )?;
     Ok(())
@@ -175,7 +175,7 @@ pub fn update_bot(tx: &mut dyn MetaTx, bot: &BotRow) -> Result<usize> {
     assert_bot_row_bound(bot_approx_bytes(bot))?;
     tx.execute(
         "UPDATE bots SET \
-            slug = ?2, name = ?3, description = ?4, avatar = ?5, host_node_id = ?6, \
+            slug = ?2, name = ?3, description = ?4, avatar = ?5, node_id = ?6, \
             host_generation = ?7, previous_host_node_id = ?8, host_moved_at = ?9, \
             soul_md = ?10, memory_md = ?11, prev_memory_md = ?12, permission_mode = ?13, \
             default_model = ?14, default_thinking = ?15, default_cwd = ?16, tools_json = ?17, \
@@ -191,7 +191,7 @@ pub fn update_bot(tx: &mut dyn MetaTx, bot: &BotRow) -> Result<usize> {
             bot.host_node_id.as_deref(),
             bot.host_generation,
             bot.previous_host_node_id.as_deref(),
-            bot.host_moved_at.as_deref(),
+            bot.host_moved_at,
             &bot.soul_md,
             &bot.memory_md,
             bot.prev_memory_md.as_deref(),
@@ -205,7 +205,7 @@ pub fn update_bot(tx: &mut dyn MetaTx, bot: &BotRow) -> Result<usize> {
             &bot.memory_upkeep_json,
             bot.enabled,
             bot.revision,
-            &bot.updated_at,
+            bot.updated_at,
         ),
     )
 }
@@ -237,7 +237,7 @@ pub fn list_bots(r: &dyn MetaRead, limit: usize) -> Result<Vec<BotRow>> {
 pub fn list_bots_for_node(r: &dyn MetaRead, node_id: &str, limit: usize) -> Result<Vec<BotRow>> {
     r.query_map(
         &format!(
-            "SELECT {BOT_COLS} FROM bots WHERE host_node_id = ?1 ORDER BY created_at ASC, id ASC LIMIT ?2"
+            "SELECT {BOT_COLS} FROM bots WHERE node_id = ?1 ORDER BY created_at ASC, id ASC LIMIT ?2"
         ),
         sql_params!(node_id, limit.clamp(1, 500) as i64),
         bot_from_row,
@@ -317,10 +317,10 @@ pub struct BotAutomationRow {
     pub enabled: bool,
     pub missed_run_grace_min: i64,
     pub max_turns: i64,
-    pub last_run_at: Option<String>,
+    pub last_run_at: Option<i64>,
     pub last_status: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 const AUTO_COLS: &str = "id, bot_id, name, prompt, trigger_kind, schedule_spec, timezone, \
@@ -373,10 +373,10 @@ pub fn insert_bot_automation(tx: &mut dyn MetaTx, row: &BotAutomationRow) -> Res
             row.enabled,
             row.missed_run_grace_min,
             row.max_turns,
-            row.last_run_at.as_deref(),
+            row.last_run_at,
             row.last_status.as_deref(),
-            &row.created_at,
-            &row.updated_at,
+            row.created_at,
+            row.updated_at,
         ),
     )?;
     Ok(())
@@ -408,9 +408,9 @@ pub fn update_bot_automation(tx: &mut dyn MetaTx, row: &BotAutomationRow) -> Res
             row.enabled,
             row.missed_run_grace_min,
             row.max_turns,
-            row.last_run_at.as_deref(),
+            row.last_run_at,
             row.last_status.as_deref(),
-            &row.updated_at,
+            row.updated_at,
         ),
     )
 }
@@ -452,7 +452,7 @@ pub fn list_bot_automations_for_node(
                 a.max_turns, a.last_run_at, a.last_status, a.created_at, a.updated_at \
          FROM bot_automations a \
          JOIN bots b ON b.id = a.bot_id \
-         WHERE b.host_node_id = ?1 \
+         WHERE b.node_id = ?1 \
          ORDER BY a.created_at ASC, a.id ASC LIMIT ?2",
         sql_params!(node_id, limit.clamp(1, 1000) as i64),
         automation_from_row,
@@ -474,9 +474,9 @@ pub fn touch_bot_automation_run(
     tx: &mut dyn MetaTx,
     bot_id: &str,
     auto_id: &str,
-    last_run_at: &str,
+    last_run_at: i64,
     last_status: &str,
-    updated_at: &str,
+    updated_at: i64,
 ) -> Result<usize> {
     tx.execute(
         "UPDATE bot_automations SET last_run_at = ?3, last_status = ?4, updated_at = ?5 \
@@ -500,9 +500,9 @@ pub struct BotWebhookRow {
     pub secret_preview: String,
     pub event_filter_json: String,
     pub enabled: bool,
-    pub created_at: String,
-    pub updated_at: String,
-    pub last_delivery_at: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_delivery_at: Option<i64>,
 }
 
 const HOOK_COLS: &str = "id, bot_id, automation_id, name, provider, secret_enc, secret_preview, \
@@ -545,9 +545,9 @@ pub fn insert_bot_webhook(tx: &mut dyn MetaTx, row: &BotWebhookRow) -> Result<()
             &row.secret_preview,
             &row.event_filter_json,
             row.enabled,
-            &row.created_at,
-            &row.updated_at,
-            row.last_delivery_at.as_deref(),
+            row.created_at,
+            row.updated_at,
+            row.last_delivery_at,
         ),
     )?;
     Ok(())
@@ -603,7 +603,7 @@ pub fn update_bot_webhook(tx: &mut dyn MetaTx, row: &BotWebhookRow) -> Result<us
             &row.secret_preview,
             &row.event_filter_json,
             row.enabled,
-            &row.updated_at,
+            row.updated_at,
         ),
     )
 }
@@ -625,7 +625,7 @@ pub fn delete_bot_webhook(tx: &mut dyn MetaTx, bot_id: &str, hook_id: &str) -> R
 pub fn touch_bot_webhook_delivery(
     tx: &mut dyn MetaTx,
     hook_id: &str,
-    received_at: &str,
+    received_at: i64,
 ) -> Result<usize> {
     tx.execute(
         "UPDATE bot_webhooks SET last_delivery_at = ?2 WHERE id = ?1",
@@ -651,13 +651,13 @@ pub struct BotWebhookDeliveryRow {
     pub payload_json: String,
     pub status: String,
     pub error: Option<String>,
-    pub received_at: String,
-    pub expires_at: String,
-    pub dispatched_at: Option<String>,
-    pub acked_at: Option<String>,
+    pub received_at: i64,
+    pub expires_at: i64,
+    pub dispatched_at: Option<i64>,
+    pub acked_at: Option<i64>,
 }
 
-const DELIVERY_COLS: &str = "id, webhook_id, bot_id, automation_id, target_node_id, provider, \
+const DELIVERY_COLS: &str = "id, webhook_id, bot_id, automation_id, node_id, provider, \
     event_name, delivery_id, headers_json, payload_json, status, error, received_at, expires_at, \
     dispatched_at, acked_at";
 
@@ -708,10 +708,10 @@ pub fn insert_bot_webhook_delivery(
             &row.payload_json,
             &row.status,
             row.error.as_deref(),
-            &row.received_at,
-            &row.expires_at,
-            row.dispatched_at.as_deref(),
-            row.acked_at.as_deref(),
+            row.received_at,
+            row.expires_at,
+            row.dispatched_at,
+            row.acked_at,
         ),
     )?;
     Ok(())
@@ -746,16 +746,16 @@ pub fn list_bot_webhook_deliveries(
 pub fn list_pending_bot_deliveries_for_node(
     r: &dyn MetaRead,
     node_id: &str,
-    now_iso: &str,
+    now_ms: i64,
     limit: usize,
 ) -> Result<Vec<BotWebhookDeliveryRow>> {
     r.query_map(
         &format!(
             "SELECT {DELIVERY_COLS} FROM bot_webhook_deliveries \
-             WHERE target_node_id = ?1 AND status IN ('buffered', 'dispatched') AND expires_at >= ?2 \
+             WHERE node_id = ?1 AND status IN ('buffered', 'dispatched') AND expires_at >= ?2 \
              ORDER BY received_at ASC, id ASC LIMIT ?3"
         ),
-        sql_params!(node_id, now_iso, limit.clamp(1, 200) as i64),
+        sql_params!(node_id, now_ms, limit.clamp(1, 200) as i64),
         delivery_from_row,
     )
 }
@@ -763,7 +763,7 @@ pub fn list_pending_bot_deliveries_for_node(
 pub fn mark_bot_webhook_delivery_dispatched(
     tx: &mut dyn MetaTx,
     delivery_row_id: &str,
-    dispatched_at: &str,
+    dispatched_at: i64,
 ) -> Result<usize> {
     tx.execute(
         "UPDATE bot_webhook_deliveries SET status = 'dispatched', dispatched_at = ?2 \
@@ -777,7 +777,7 @@ pub fn ack_bot_webhook_delivery(
     delivery_row_id: &str,
     status: &str,
     error: Option<&str>,
-    acked_at: &str,
+    acked_at: i64,
 ) -> Result<usize> {
     tx.execute(
         "UPDATE bot_webhook_deliveries SET status = ?2, error = ?3, acked_at = ?4 WHERE id = ?1",
@@ -791,17 +791,17 @@ pub fn reroute_buffered_deliveries_for_bot(
     new_node_id: Option<&str>,
 ) -> Result<usize> {
     tx.execute(
-        "UPDATE bot_webhook_deliveries SET target_node_id = ?2 \
+        "UPDATE bot_webhook_deliveries SET node_id = ?2 \
          WHERE bot_id = ?1 AND status = 'buffered'",
         sql_params!(bot_id, new_node_id),
     )
 }
 
-pub fn expire_bot_webhook_deliveries(tx: &mut dyn MetaTx, now_iso: &str) -> Result<usize> {
+pub fn expire_bot_webhook_deliveries(tx: &mut dyn MetaTx, now_ms: i64) -> Result<usize> {
     tx.execute(
         "UPDATE bot_webhook_deliveries SET status = 'expired' \
          WHERE status IN ('buffered', 'dispatched') AND expires_at < ?1",
-        sql_params!(now_iso),
+        sql_params!(now_ms),
     )
 }
 
@@ -823,11 +823,11 @@ pub struct BotRunRow {
     pub worker_branch: Option<String>,
     pub summary: Option<String>,
     pub error: Option<String>,
-    pub started_at: String,
-    pub finished_at: Option<String>,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
 }
 
-const RUN_COLS: &str = "id, bot_id, automation_id, host_node_id, trigger_kind, trigger_ref, \
+const RUN_COLS: &str = "id, bot_id, automation_id, node_id, trigger_kind, trigger_ref, \
     permission_mode, status, session_id, worker_branch, summary, error, started_at, finished_at";
 
 fn run_from_row(r: &SqlRow) -> Result<BotRunRow> {
@@ -860,7 +860,7 @@ pub fn upsert_bot_run(tx: &mut dyn MetaTx, row: &BotRunRow) -> Result<()> {
              (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
              ON CONFLICT(id) DO UPDATE SET \
                 automation_id = excluded.automation_id, \
-                host_node_id = excluded.host_node_id, \
+                node_id = excluded.node_id, \
                 trigger_kind = excluded.trigger_kind, \
                 trigger_ref = excluded.trigger_ref, \
                 permission_mode = excluded.permission_mode, \
@@ -884,8 +884,8 @@ pub fn upsert_bot_run(tx: &mut dyn MetaTx, row: &BotRunRow) -> Result<()> {
             row.worker_branch.as_deref(),
             row.summary.as_deref(),
             row.error.as_deref(),
-            &row.started_at,
-            row.finished_at.as_deref(),
+            row.started_at,
+            row.finished_at,
         ),
     )?;
     Ok(())
@@ -935,7 +935,7 @@ pub fn update_bot_run(tx: &mut dyn MetaTx, row: &BotRunRow) -> Result<usize> {
             row.worker_branch.as_deref(),
             row.summary.as_deref(),
             row.error.as_deref(),
-            row.finished_at.as_deref(),
+            row.finished_at,
         ),
     )
 }
@@ -956,11 +956,11 @@ pub struct BotNeedRow {
     pub metadata_json: String,
     pub status: String,
     pub resolution: Option<String>,
-    pub created_at: String,
-    pub resolved_at: Option<String>,
+    pub created_at: i64,
+    pub resolved_at: Option<i64>,
 }
 
-const NEED_COLS: &str = "id, bot_id, run_id, host_node_id, kind, title, body, metadata_json, \
+const NEED_COLS: &str = "id, bot_id, run_id, node_id, kind, title, body, metadata_json, \
     status, resolution, created_at, resolved_at";
 
 fn need_from_row(r: &SqlRow) -> Result<BotNeedRow> {
@@ -991,7 +991,7 @@ pub fn upsert_bot_need(tx: &mut dyn MetaTx, row: &BotNeedRow) -> Result<()> {
              (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
              ON CONFLICT(id) DO UPDATE SET \
                 run_id = excluded.run_id, \
-                host_node_id = excluded.host_node_id, \
+                node_id = excluded.node_id, \
                 kind = excluded.kind, \
                 title = excluded.title, \
                 body = excluded.body, \
@@ -1011,8 +1011,8 @@ pub fn upsert_bot_need(tx: &mut dyn MetaTx, row: &BotNeedRow) -> Result<()> {
             &row.metadata_json,
             &row.status,
             row.resolution.as_deref(),
-            &row.created_at,
-            row.resolved_at.as_deref(),
+            row.created_at,
+            row.resolved_at,
         ),
     )?;
     Ok(())
@@ -1070,11 +1070,11 @@ pub fn list_bot_needs_for_node(
     limit: usize,
 ) -> Result<Vec<BotNeedRow>> {
     r.query_map(
-        "SELECT n.id, n.bot_id, n.run_id, n.host_node_id, n.kind, n.title, n.body, \
+        "SELECT n.id, n.bot_id, n.run_id, n.node_id, n.kind, n.title, n.body, \
                 n.metadata_json, n.status, n.resolution, n.created_at, n.resolved_at \
          FROM bot_needs n \
          JOIN bots b ON b.id = n.bot_id \
-         WHERE b.host_node_id = ?1 \
+         WHERE b.node_id = ?1 \
          ORDER BY CASE WHEN n.status = 'open' THEN 0 ELSE 1 END, n.created_at DESC, n.id DESC \
          LIMIT ?2",
         sql_params!(node_id, limit.clamp(1, 1000) as i64),
@@ -1100,7 +1100,7 @@ pub fn update_bot_need(tx: &mut dyn MetaTx, row: &BotNeedRow) -> Result<usize> {
             &row.metadata_json,
             &row.status,
             row.resolution.as_deref(),
-            row.resolved_at.as_deref(),
+            row.resolved_at,
         ),
     )
 }

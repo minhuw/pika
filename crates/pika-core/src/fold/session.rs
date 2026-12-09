@@ -4,8 +4,8 @@ use anyhow::anyhow;
 use serde_json::Value;
 
 use super::parse::{
-    ExtractedLine, LineFactPayload, SessionLineFact, session_id_from_file, str_field, string_field,
-    utc_day_ms,
+    ExtractedLine, LineFactPayload, MEMORY_DREAM_AGENT_TYPE, SessionLineFact,
+    session_id_from_file, str_field, string_field, utc_day_ms,
 };
 use super::reducer::{SessionTurnState, TurnSpillMode};
 use super::rollup::{
@@ -14,17 +14,62 @@ use super::rollup::{
     pack_priced_calls_chunks,
 };
 use super::state::recompute_session_meta_fields;
-use super::visibility::{
-    dream_link_json, is_dream_or_dream_ancestor, is_in_session_dream, refresh_hidden_and_dream,
-};
 use crate::catalog::{self, SessionCatalogRow, SessionLinkRow, StreamToolCallRow};
 use crate::pdx::{LastLlmTiming, SessionFoldCheckpoint};
 use crate::pricing::{ESTIMATED, UNPRICED};
 use crate::redact;
 use crate::search_seam::{self, DocDraft, Retraction, SearchDoc, SearchKind};
 use crate::sql_params;
-use crate::traits::{MetaReadExt, MetaTx, ZstdCodec};
+use crate::traits::{MetaRead, MetaReadExt, MetaTx, ZstdCodec};
 use crate::{CoreError, CoreResult};
+
+fn dream_link_json(link_json: Option<&str>) -> bool {
+    link_json
+        .and_then(|l| serde_json::from_str::<Value>(l).ok())
+        .and_then(|v| str_field(&v, "agentType").map(str::to_owned))
+        .as_deref()
+        == Some(MEMORY_DREAM_AGENT_TYPE)
+}
+
+fn is_dream_or_dream_ancestor(
+    tx: &dyn MetaRead,
+    fold: &SessionFoldCheckpoint,
+) -> CoreResult<bool> {
+    if dream_link_json(fold.link.as_deref()) {
+        return Ok(true);
+    }
+    if let Some(parent) = fold
+        .parent_session_id
+        .as_deref()
+        .filter(|p| *p != fold.session_id)
+    {
+        return Ok(catalog::is_session_dream_by_id(tx, parent)?);
+    }
+    Ok(false)
+}
+
+/// If `root_id` is in a `memory-dream` subtree, retracts search docs for `root_id` and all its
+/// recorded descendants inclusively up to `line_count - 1` (never `u32::MAX`).
+pub fn retract_dream_subtree(
+    tx: &mut dyn MetaTx,
+    root_id: &str,
+    now_ms: i64,
+) -> CoreResult<()> {
+    if !catalog::is_session_dream_by_id(tx, root_id)? {
+        return Ok(());
+    }
+    for (sid, line_count) in catalog::list_session_subtree_sids(tx, root_id)? {
+        if line_count > 0 {
+            let sid_u32 = u32::try_from(sid)
+                .map_err(|_| CoreError::Internal(anyhow!("sid {sid} exceeds u32")))?;
+            let safe_seq = u32::try_from(line_count - 1)
+                .unwrap_or(u32::MAX - 1)
+                .min(u32::MAX - 1);
+            search_seam::retract_dream_upto(tx, sid_u32, safe_seq, now_ms)?;
+        }
+    }
+    Ok(())
+}
 
 fn apply_session_day_delta(
     tx: &mut dyn MetaTx,
@@ -104,7 +149,7 @@ pub fn fold_session_lines(
     let prev_parent = fold.parent_session_id.clone();
     let prev_recorded_cost = fold.recorded_cost;
     let was_dream_link = dream_link_json(fold.link.as_deref());
-    let mut in_dream = is_in_session_dream(tx, stream_id)?;
+    let mut in_dream = catalog::is_session_dream(tx, stream_id)?;
 
     let mut new_models: Vec<String> = Vec::new();
     let mut new_priced_calls: Vec<PricedCallTuple> = Vec::new();
@@ -701,11 +746,11 @@ pub fn fold_session_lines(
         || fold.parent_session_id != prev_parent
         || dream_link_json(fold.link.as_deref()) != was_dream_link
     {
-        refresh_hidden_and_dream(tx, &fold.session_id, now_ms)?;
+        retract_dream_subtree(tx, &fold.session_id, now_ms)?;
     }
 
-    // Check latest dream state after refresh_hidden_and_dream before adding search docs.
-    if !is_in_session_dream(tx, stream_id)? && !search_docs.is_empty() {
+    // Check latest dream state directly from session_links before adding search docs.
+    if !catalog::is_session_dream(tx, stream_id)? && !search_docs.is_empty() {
         search_seam::add_search_docs(tx, &search_docs)?;
     }
     for r in retractions {

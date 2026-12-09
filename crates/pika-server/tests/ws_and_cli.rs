@@ -43,7 +43,7 @@ async fn node_ws_roundtrip_origin_check_and_out_of_process_revocation() {
     assert_eq!((&nodes_initial["type"], &nodes_initial["items"][0]["online"]), (&json!("nodes"), &json!(false)));
 
     // 2. Connect node agent with `pkn_` credential and send `hello`.
-    let mut node_ws = connect_bearer_ws(addr, "/api/node/v1/connect", &node_token).await;
+    let mut node_ws = connect_bearer_ws(addr, "/api/node/ws", &node_token).await;
     ws_send_json(
         &mut node_ws,
         &json!({
@@ -116,7 +116,8 @@ async fn relay_ws_delivers_queued_message() {
     let node = http_node_create(user.meta.as_ref(), &SystemClock, &UlidIdGen, "node1", None).unwrap();
     let node_token = node["token"].as_str().unwrap().to_owned();
 
-    let mut ws = connect_bearer_ws(addr, "/api/relay/v2/connect", &node_token).await;
+    let mut ws = connect_bearer_ws(addr, "/api/node/ws", &node_token).await;
+    ws_send_json(&mut ws, &json!({ "type": "hello", "host": "node1.local", "version": "0.2.0" })).await;
     let welcome = next_json(&mut ws).await;
     assert_eq!((&welcome["type"], &welcome["transportVersion"]), (&json!("welcome"), &json!(2)));
 
@@ -247,6 +248,8 @@ async fn cli_rfc008_ambiguous_project_delete_and_reindex_preserves_identity() {
         ],
         path: None,
         meta,
+        goal_md: None,
+        plan_md: None,
     };
     let batch = Batch {
         client: None,
@@ -255,7 +258,6 @@ async fn cli_rfc008_ambiguous_project_delete_and_reindex_preserves_identity() {
             mk_stream("cli-b", "/work/client-b/api", "m2", "client b", None),
             mk_stream("cli-conv", "/home/u/.pika/conversations/cli-conv", "m3", "general chat", Some(json!({ "kind": "conversation" }))),
         ],
-        documents: Vec::new(),
     };
     let PrepareOutcome::Prepared(prep) = prepare_batch(
         &rt.engine_config, "default", user.meta.as_ref(), &rt.objects,
@@ -280,13 +282,9 @@ async fn cli_rfc008_ambiguous_project_delete_and_reindex_preserves_identity() {
                 &[],
             )?;
             tx.execute(
-                "INSERT INTO node_agents (node_id, agent_id, kind, workspace_id, project_key, project_name, project_root, cwd, name, archived, current_session_id, updated_at) \
-                 VALUES (?1, 'ag-cli', 'agent', 'ws_cli_1', ?2, 'api', '/work/client-b/api', '/work/client-b/api', 'B Agent', 0, 'cli-b', 1)",
+                "INSERT INTO node_agents (node_id, agent_id, kind, workspace_id, project_key, project_name, project_root, cwd, name, archived, current_session_id, session_ids_json, updated_at) \
+                 VALUES (?1, 'ag-cli', 'agent', 'ws_cli_1', ?2, 'api', '/work/client-b/api', '/work/client-b/api', 'B Agent', 0, 'cli-b', '[\"cli-b\"]', 1)",
                 &[SqlVal::Text(node_id.clone()), SqlVal::Text(key_b.clone())],
-            )?;
-            tx.execute(
-                "INSERT INTO agent_sessions (session_id, node_id, agent_id, linked_at) VALUES ('cli-b', ?1, 'ag-cli', 1)",
-                &[SqlVal::Text(node_id.clone())],
             )?;
             catalog::upsert_project_key_rebind(tx, &key_b, "repo:https://github.com/acme/client-b-api", 1)?;
             Ok(())
@@ -321,8 +319,13 @@ async fn cli_rfc008_ambiguous_project_delete_and_reindex_preserves_identity() {
             let conv = tx.query_opt("SELECT kind, project, project_key FROM sessions WHERE id = 'cli-conv'", &[])?.unwrap();
             assert_eq!((conv.get_str(0)?, conv.get_opt_str(1)?, conv.get_opt_str(2)?), ("conversation", None, None));
             assert!(tx.query_opt("SELECT 1 FROM workspaces WHERE id = 'ws_cli_1'", &[])?.is_some());
-            assert!(tx.query_opt("SELECT 1 FROM node_agents WHERE node_id = ?1 AND agent_id = 'ag-cli'", &[SqlVal::Text(node_id.clone())])?.is_some());
-            assert!(tx.query_opt("SELECT 1 FROM agent_sessions WHERE session_id = 'cli-b'", &[])?.is_some());
+            let agent_row = tx
+                .query_opt(
+                    "SELECT session_ids_json FROM node_agents WHERE node_id = ?1 AND agent_id = 'ag-cli'",
+                    &[SqlVal::Text(node_id.clone())],
+                )?
+                .expect("expected node_agents row");
+            assert_eq!(agent_row.get_str(0)?, "[\"cli-b\"]");
             Ok(())
         })
         .unwrap();

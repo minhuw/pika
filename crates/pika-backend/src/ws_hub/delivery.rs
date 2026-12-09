@@ -54,7 +54,7 @@ pub(super) fn load_mailbox_rows_tx(
 pub(super) fn send_mailbox_item(
     transport: &dyn WsTransport,
     conn_id: &str,
-    to_sid: Option<&str>,
+    to_sid: &str,
     item: MailboxRow,
 ) {
     let from_val =
@@ -62,6 +62,8 @@ pub(super) fn send_mailbox_item(
     let mentions: Vec<String> = serde_json::from_str(&item.mentions_json).unwrap_or_default();
     let mut msg = json!({
         "type": "message",
+        "toSessionId": to_sid,
+        "messageId": item.id,
         "id": item.id,
         "from": from_val,
         "text": item.text,
@@ -69,10 +71,6 @@ pub(super) fn send_mailbox_item(
         "hops": item.hops,
         "sentAt": item.sent_at,
     });
-    if let Some(tsid) = to_sid {
-        msg["toSessionId"] = json!(tsid);
-        msg["messageId"] = json!(item.id);
-    }
     set_opt(&mut msg, "room", item.room);
     if !mentions.is_empty() {
         msg["mentions"] = json!(mentions);
@@ -87,7 +85,6 @@ pub(super) fn handle_relay_ack<M: Meta>(
     msg_id: &str,
     session_id: Option<&str>,
     now: i64,
-    include_message_id: bool,
 ) -> anyhow::Result<()> {
     let ack_info = meta.tx(|tx| {
         let mb_deleted = if let Some(sid) = session_id {
@@ -119,7 +116,7 @@ pub(super) fn handle_relay_ack<M: Meta>(
         let to_val: Value = serde_json::from_str(r.get_str(1)?).unwrap_or(Value::Null);
         let sender_conns = if let Some(s_sid) = val_str(&from_val, &["sessionId"]) {
             tx.query_col::<String>(
-                "SELECT conn_id FROM relay_online WHERE session_id = ?1 LIMIT 64",
+                "SELECT conn_id FROM relay_presence WHERE session_id = ?1 AND conn_id IS NOT NULL LIMIT 64",
                 sql_params!(s_sid),
             )?
         } else {
@@ -128,16 +125,14 @@ pub(super) fn handle_relay_ack<M: Meta>(
         Ok(Some((sender_conns, to_val)))
     })?;
     if let Some((sender_conns, to_val)) = ack_info {
-        let mut frame = json!({
+        let frame = json!({
             "type": "status",
             "id": msg_id,
+            "messageId": msg_id,
             "status": "delivered",
             "to": to_val,
             "at": now,
         });
-        if include_message_id {
-            frame["messageId"] = json!(msg_id);
-        }
         let text = frame.to_string();
         for scid in sender_conns {
             transport.send_text(&scid, &text);
@@ -201,8 +196,8 @@ struct RelayMailboxInsert<'a> {
 
 fn insert_relay_mailbox_tx(tx: &mut dyn MetaTx, mb: &RelayMailboxInsert<'_>) -> anyhow::Result<()> {
     tx.execute(
-        "INSERT INTO relay_mailbox (id, session_id, owner, from_json, to_json, room, mentions_json, text, urgent, reply_to, hops, sent_at) \
-         VALUES (?1, ?2, 'owner', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO relay_mailbox (id, session_id, from_json, to_json, room, mentions_json, text, urgent, reply_to, hops, sent_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         sql_params!(
             mb.id,
             mb.session_id,
@@ -508,10 +503,10 @@ pub(super) fn deliver_room_message<M: Meta>(
 
         let dev_names = load_device_names(tx)?;
         let members = tx.query_map(
-            "SELECT m.session_id, COALESCE(o.device, m.device), COALESCE(o.name, m.name), \
+            "SELECT m.session_id, COALESCE(o.node_id, m.node_id), COALESCE(o.name, m.name), \
              COALESCE(o.title, m.title), COALESCE(o.project, m.project), o.conn_id \
              FROM relay_room_members m \
-             LEFT JOIN relay_online o ON o.session_id = m.session_id \
+             LEFT JOIN relay_presence o ON o.session_id = m.session_id AND o.conn_id IS NOT NULL \
              WHERE m.room = ?1 ORDER BY m.joined_at ASC, m.session_id ASC",
             sql_params!(target.room),
             |mr| {
@@ -702,7 +697,7 @@ pub(super) fn deliver_direct_message<M: Meta>(
             },
         )?;
         tx.query_col::<String>(
-            "SELECT conn_id FROM relay_online WHERE session_id = ?1",
+            "SELECT conn_id FROM relay_presence WHERE session_id = ?1 AND conn_id IS NOT NULL",
             sql_params!(target),
         )
     })?;

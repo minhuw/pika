@@ -13,8 +13,8 @@ use crate::ws_hub::{
     AssignAgentWorkspaceInput, CreateRelayRoomInput, DeckProjectInput, PostRelayMessageInput,
     RoomMemberActionInput, WS_CLOSE_UNAUTHORIZED, WS_HELLO_TIMEOUT_MS, WorkspaceCreateInput,
     WorkspacePatchInput, WsAttachment, WsKind, broadcast_nodes_to_browsers,
-    build_node_browser_initial_frames, build_relay_node_welcome, close_conns_by_tag,
-    http_agents_list, http_deck_project_create, http_deck_project_delete, http_deck_project_keys,
+    build_node_browser_initial_frames, close_conns_by_tag, http_agents_list,
+    http_deck_project_create, http_deck_project_delete, http_deck_project_keys,
     http_deck_project_patch, http_deck_projects_list, http_node_create, http_node_delete_at,
     http_nodes_list, http_relay_board_detail, http_relay_events, http_relay_post_message,
     http_relay_remembered, http_relay_room_boards, http_relay_room_create, http_relay_room_delete,
@@ -37,9 +37,7 @@ fn new_ws_attachment(conn_id: String, kind: WsKind, now: i64, hello_done: bool) 
         accepted_at_ms: now,
         last_seen_ms: now,
         hello_done,
-        device_id: None,
         node_id: None,
-        session_id: None,
         token_hash: None,
         owner_token_hash: None,
         owner_token_id: None,
@@ -66,30 +64,7 @@ where
         .with_no_store()
 }
 
-pub(super) fn handle_relay_v2_ws_connect<M, O, Z, T>(
-    env: &DispatchEnv<'_, '_, M, O, Z, T>,
-    req: &HttpRequest,
-    _effects: &mut DispatchEffects,
-) -> HttpResponse
-where
-    M: Meta,
-    O: Objects,
-    Z: ZstdCodec,
-    T: TurnHttpClient,
-{
-    let node =
-        or_ret!(authenticate_node_pkn(env.meta, req.header("authorization")).map_err(map_auth_err));
-    if !has_ws_upgrade(req) {
-        return HttpResponse::err(426, "upgrade_required");
-    }
-    let now = env.clock.now_ms();
-    let mut att = new_ws_attachment(env.id_gen.next_ulid(now), WsKind::RelayNode, now, true);
-    att.node_id = Some(node.node_id.clone());
-    att.token_hash = Some(node.token_hash);
-    HttpResponse::ws_accept(att, vec![build_relay_node_welcome(&node.node_id, &node.name)])
-}
-
-pub(super) fn handle_node_agent_ws_connect<M, O, Z, T>(
+pub(super) fn handle_node_ws_connect<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
     req: &HttpRequest,
     effects: &mut DispatchEffects,
@@ -100,7 +75,7 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
-    if !env.worker_cfg.nodes_enabled {
+    if !(env.worker_cfg.nodes_enabled || env.worker_cfg.relay_enabled) {
         return HttpResponse::err(404, "nodes_disabled");
     }
     let node =
@@ -109,7 +84,7 @@ where
         return HttpResponse::err(426, "upgrade_required");
     }
     let now = env.clock.now_ms();
-    let mut att = new_ws_attachment(env.id_gen.next_ulid(now), WsKind::NodeAgent, now, false);
+    let mut att = new_ws_attachment(env.id_gen.next_ulid(now), WsKind::Node, now, false);
     att.node_id = Some(node.node_id);
     att.token_hash = Some(node.token_hash);
     effects.push_alarm(now + WS_HELLO_TIMEOUT_MS);
@@ -280,8 +255,7 @@ where
         let nid = pct_decode(subpath.strip_prefix("/nodes/").unwrap_or(""));
         return Some(match http_node_delete_at(env.meta, &nid, env.clock.now_ms()) {
             Ok(Some(hash)) => {
-                // Atomically close BOTH `NodeSocket` (`node:<id>`) and `/api/relay/v2/connect`
-                // (`node:<id>` + `tok:<hash>`) with 4401.
+                // Atomically close the node's `/api/node/ws` socket(s) (`node:<id>` + `tok:<hash>`) with 4401.
                 for tag in [format!("node:{nid}"), format!("tok:{hash}")] {
                     close_conns_by_tag(
                         env.meta,

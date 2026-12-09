@@ -120,12 +120,16 @@ pub fn acquire_read_pin(
     if scope == ReadScope::Public && sr.kind == "session" {
         let published = catalog::get_published_projects(r)?;
         let row = r.query_opt(
-            "SELECT project_key, EXISTS(SELECT 1 FROM session_hidden WHERE sid = ?1)
-             FROM sessions WHERE sid = ?1",
+            "SELECT id, project_key FROM sessions WHERE sid = ?1",
             sql_params![sr.id],
         )?;
         let visible = match row {
-            Some(r) => !r.get_bool(1)? && catalog::is_session_published(&published, r.get_opt_str(0)?),
+            Some(row) => {
+                let ext_id = row.get_str(0)?;
+                let pkey = row.get_opt_str(1)?;
+                !catalog::is_session_hidden(r, ext_id)?
+                    && catalog::is_session_published(&published, pkey)
+            }
             None => false,
         };
         if !visible {

@@ -425,20 +425,8 @@ fn apply_delete_plan(
 ) -> CoreResult<DeleteOutcome> {
     let delete_after = now_ms + cfg.grace_delete_ms;
     let mut parents: HashSet<String> = HashSet::new();
-    let mut surviving_children: BTreeSet<String> = BTreeSet::new();
     let mut tombstones: Vec<String> = Vec::new();
     let mut close_session_ids: Vec<String> = Vec::with_capacity(plan.sessions.len());
-
-    for id in &plan.sessions {
-        for cid in tx.query_col::<String>(
-            "SELECT id FROM sessions WHERE parent_session_id = ?1",
-            sql_params![id.as_str()],
-        )? {
-            if !plan.sessions.contains(&cid) {
-                surviving_children.insert(cid);
-            }
-        }
-    }
 
     for id in &plan.sessions {
         close_session_ids.push(id.clone());
@@ -483,8 +471,6 @@ fn apply_delete_plan(
                 "DELETE FROM stream_tool_calls WHERE sid = ?1",
                 "DELETE FROM session_priced_calls WHERE sid = ?1",
                 "DELETE FROM session_links WHERE sid = ?1",
-                "DELETE FROM session_hidden WHERE sid = ?1",
-                "DELETE FROM session_dream WHERE sid = ?1",
                 "DELETE FROM session_day WHERE sid = ?1",
                 "DELETE FROM session_activity_day WHERE sid = ?1",
                 "DELETE FROM tool_day WHERE sid = ?1",
@@ -537,20 +523,6 @@ fn apply_delete_plan(
                 tx.execute(sql, sql_params![rid])?;
             }
         }
-
-        let goal_key = format!("{rkey}:goal.md");
-        let plan_key = format!("{rkey}:plan.md");
-        let doc_params = sql_params![run.as_str(), goal_key.as_str(), plan_key.as_str()];
-        for obj_key in tx.query_col::<String>(
-            "SELECT object_key FROM documents WHERE (run_id = ?1 OR key IN (?2, ?3)) AND object_key IS NOT NULL",
-            doc_params,
-        )? {
-            catalog::insert_retired_object(tx, &obj_key, None, false, delete_after)?;
-        }
-        tx.execute(
-            "DELETE FROM documents WHERE run_id = ?1 OR key IN (?2, ?3)",
-            doc_params,
-        )?;
     }
 
     if !plan.memory_scopes.is_empty() {
@@ -561,10 +533,6 @@ fn apply_delete_plan(
 
     for parent in parents.iter().filter(|p| !plan.sessions.contains(*p)) {
         catalog::recompute_session_child_count(tx, parent)?;
-    }
-
-    for child in &surviving_children {
-        crate::fold::refresh_hidden_and_dream(tx, child, now_ms)?;
     }
 
     catalog::bump_catalog_rev(tx)?;

@@ -14,7 +14,7 @@ use pika_core::catalog::{self, NON_DERIVED_TABLES, REINDEX_CLEAR_TABLES};
 use pika_core::gc::{
     ARCHIVED_PROJECT_ROOM_TTL_MS, delete_project_by_key_tx, plan_project_by_key, sweep_gc,
 };
-use pika_core::memory_search::load_memory_search_inputs_with_key;
+use pika_core::memory_search::load_memory_search_inputs;
 use pika_core::traits::{Clock, Meta, SqlVal};
 use pika_core::util;
 
@@ -47,9 +47,10 @@ fn non_derived_manifest_covers_rfc008_tables_and_is_disjoint_from_reindex_clear(
     for required in [
         "workspaces",
         "node_agents",
-        "agent_sessions",
-        "project_key_rebinds",
-        "workspace_projects",
+        "projects",
+        "pkce_codes",
+        "rate_limits",
+        "relay_presence",
         "bots",
         "bot_automations",
         "bot_webhooks",
@@ -77,7 +78,6 @@ fn non_derived_manifest_covers_rfc008_tables_and_is_disjoint_from_reindex_clear(
         "streams",
         "tail_chunks",
         "segments",
-        "documents",
         "object_intents",
         "retired_objects",
     ]
@@ -120,7 +120,7 @@ async fn same_node_local_dirs_get_distinct_project_keys_and_isolated_delete() {
                 .enumerate()
             {
                 tx.execute(
-                    "INSERT INTO herder_runs (rid, run_id, device, repo, project_key, status) VALUES (?1, ?2, 'node-1', 'api', ?3, 'done')",
+                    "INSERT INTO herder_runs (rid, run_id, node_id, repo, project_key, status) VALUES (?1, ?2, 'node-1', 'api', ?3, 'done')",
                     &[SqlVal::Int((idx + 1) as i64), SqlVal::Text(run_id.into()), SqlVal::Text(pk.clone())],
                 )?;
                 tx.execute(
@@ -128,7 +128,7 @@ async fn same_node_local_dirs_get_distinct_project_keys_and_isolated_delete() {
                     &[SqlVal::Text(pk.clone())],
                 )?;
                 tx.execute(
-                    "INSERT INTO memory_notes (id, scope_key, category, title, hook, body, provenance, revision, created_at, updated_at, sources, device_id) \
+                    "INSERT INTO memory_notes (id, scope_key, category, title, hook, body, provenance, revision, created_at, updated_at, sources, node_id) \
                      VALUES (?1, ?2, 'fact', 't', 'h', 'body', 'agent', 1, 1, 1, '[]', 'node-1')",
                     &[SqlVal::Text(format!("note-{idx}")), SqlVal::Text(pk.clone())],
                 )?;
@@ -423,7 +423,7 @@ async fn project_key_rebinds_apply_on_ingest_and_memory_search() {
                 &[SqlVal::Text(repo_key.into())],
             )?;
             tx.execute(
-                "INSERT INTO memory_notes (id, scope_key, category, title, hook, body, provenance, revision, created_at, updated_at, sources, device_id) \
+                "INSERT INTO memory_notes (id, scope_key, category, title, hook, body, provenance, revision, created_at, updated_at, sources, node_id) \
                  VALUES ('n-repo', ?1, 'fact', 'Repo Note', 'h', 'migrated repo memory', 'agent', 1, 1, 1, '[]', 'node-1')",
                 &[SqlVal::Text(repo_key.into())],
             )?;
@@ -448,13 +448,10 @@ async fn project_key_rebinds_apply_on_ingest_and_memory_search() {
                 .unwrap();
             assert_eq!(row.get_opt_str(0)?, Some(repo_key));
 
-            let (_scopes, notes) = load_memory_search_inputs_with_key(
+            let (_scopes, notes) = load_memory_search_inputs(
                 tx,
-                "node-1",
-                None,
+                Some(&local_key),
                 Some("my-app"),
-                None,
-                Some("/work/my-app"),
             )?;
             assert!(notes.iter().any(|n| n.id == "n-repo"));
             Ok(())

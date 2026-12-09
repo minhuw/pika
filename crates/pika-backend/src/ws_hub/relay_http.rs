@@ -48,13 +48,14 @@ fn parse_online_session_row(r: &SqlRow) -> anyhow::Result<Value> {
 pub fn http_relay_sessions<M: Meta>(meta: &M) -> Result<Value, HubHttpError> {
     meta.read(|tx| {
         let items = tx.query_map(
-            "SELECT o.session_id, o.device, COALESCE(d.name, o.device), \
+            "SELECT o.session_id, o.node_id, COALESCE(d.name, o.node_id), \
                     o.host, o.name, o.title, o.cwd, o.project, o.model, o.busy, o.pi_version, \
                     o.connected_at, o.state_since, o.last_seen_at, \
                     EXISTS(SELECT 1 FROM sessions s WHERE s.id = o.session_id) \
-             FROM relay_online o \
-             LEFT JOIN nodes d ON d.id = o.device \
-             ORDER BY LOWER(COALESCE(d.name, o.device)) ASC, o.device ASC, o.connected_at DESC, o.session_id ASC LIMIT 500",
+             FROM relay_presence o \
+             LEFT JOIN nodes d ON d.id = o.node_id \
+             WHERE o.conn_id IS NOT NULL \
+             ORDER BY LOWER(COALESCE(d.name, o.node_id)) ASC, o.node_id ASC, o.connected_at DESC, o.session_id ASC LIMIT 500",
             &[],
             parse_online_session_row,
         )?;

@@ -177,9 +177,7 @@ fn make_att(conn_id: &str, kind: WsKind) -> WsAttachment {
         accepted_at_ms: 1,
         last_seen_ms: 1,
         hello_done: true,
-        device_id: None,
         node_id: None,
-        session_id: None,
         token_hash: None,
         owner_token_hash: None,
         owner_token_id: None,
@@ -205,7 +203,7 @@ fn on_ws_close_emits_string_channel_close_codes() {
         node_ids: vec![],
     };
     let transport = RecordingTransport::default();
-    transport.update_attachment("node-1", &make_att("node-1", WsKind::NodeAgent));
+    transport.update_attachment("node-1", &make_att("node-1", WsKind::Node));
     transport.update_attachment("browser-2", &make_att("browser-2", WsKind::NodeBrowser));
 
     on_ws_close(&meta, &transport, "node-1").unwrap();
@@ -243,10 +241,10 @@ fn open_prefers_newest_node_agent_and_refuses_when_all_sockets_dead() {
         node_ids: vec!["node-1".to_owned()],
     };
     let transport = RecordingTransport::default();
-    let mut old_agent = make_att("agent-old", WsKind::NodeAgent);
+    let mut old_agent = make_att("agent-old", WsKind::Node);
     old_agent.node_id = Some("node-1".to_owned());
     old_agent.accepted_at_ms = 100;
-    let mut new_agent = make_att("agent-new", WsKind::NodeAgent);
+    let mut new_agent = make_att("agent-new", WsKind::Node);
     new_agent.node_id = Some("node-1".to_owned());
     new_agent.accepted_at_ms = 200;
     let browser = make_att("browser-1", WsKind::NodeBrowser);

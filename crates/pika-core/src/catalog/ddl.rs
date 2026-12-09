@@ -1,9 +1,11 @@
-//! Static SQLite DDL schema, RFC-008 indexes, and table classification manifests.
+//! Static SQLite DDL schema, clean-start v1 tables, indexes, and table classification manifests.
 
 /// Non-derived state tables that MUST NEVER be cleared by `pika reindex` (RFC-008 §4.1).
 pub const NON_DERIVED_TABLES: &[&str] = &[
     "settings",
     "auth_sessions",
+    "pkce_codes",
+    "rate_limits",
     "nodes",
     "join_tickets",
     "pending_node_deletes",
@@ -21,19 +23,15 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "relay_events",
     "relay_mailbox",
     "relay_boards",
-    "workspace_projects",
+    "projects",
     "visitor_views",
     "owner_tokens",
     "node_channels",
-    "relay_online",
-    "relay_remembered",
-    "ws_rate_limits",
+    "relay_presence",
     "telemetry_hourly",
     "telemetry_anomalies",
     "workspaces",
     "node_agents",
-    "agent_sessions",
-    "project_key_rebinds",
     "bots",
     "bot_automations",
     "bot_webhooks",
@@ -50,8 +48,6 @@ pub const REINDEX_CLEAR_TABLES: &[&str] = &[
     "stream_tool_calls",
     "session_priced_calls",
     "session_links",
-    "session_hidden",
-    "session_dream",
     "sessions",
     "herder_steps",
     "herder_runs",
@@ -68,7 +64,7 @@ pub const REINDEX_CLEAR_TABLES: &[&str] = &[
 
 pub const CATALOG_SCHEMA_SQL: &str = r#"
 -- ============================================================================
--- A. Non-Derived State Tables (core state tables + owner_tokens + WS Hibernation)
+-- A. Non-Derived State Tables (36 tables)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -85,6 +81,25 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     ip TEXT
 ) WITHOUT ROWID;
 
+CREATE TABLE IF NOT EXISTS pkce_codes (
+    code_hash TEXT PRIMARY KEY,
+    redirect_uri TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    code_challenge_method TEXT NOT NULL,
+    client_name TEXT NOT NULL,
+    issue_local_join_ticket INTEGER NOT NULL DEFAULT 0 CHECK (issue_local_join_ticket IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_pkce_codes_expires ON pkce_codes(expires_at);
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+    key TEXT PRIMARY KEY,
+    count INTEGER NOT NULL,
+    window_start_ms INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_rate_limits_window ON rate_limits(window_start_ms);
+
 CREATE TABLE IF NOT EXISTS nodes (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -100,6 +115,8 @@ CREATE TABLE IF NOT EXISTS join_tickets (
     token_hash TEXT PRIMARY KEY,
     expires_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
+    name TEXT,
+    admin_client_json TEXT,
     claimed_node_spki_hash TEXT,
     claimed_response_json TEXT,
     claimed_at INTEGER
@@ -143,7 +160,7 @@ CREATE TABLE IF NOT EXISTS memory_notes (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     deleted_at INTEGER,
-    device_id TEXT,
+    node_id TEXT,
     session_id TEXT,
     sources TEXT NOT NULL DEFAULT '[]',
     last_used_at INTEGER,
@@ -160,7 +177,7 @@ CREATE TABLE IF NOT EXISTS memory_revisions (
     hook TEXT NOT NULL,
     body TEXT NOT NULL,
     at INTEGER NOT NULL,
-    device_id TEXT,
+    node_id TEXT,
     session_id TEXT,
     reason TEXT,
     provenance TEXT NOT NULL DEFAULT 'agent',
@@ -175,7 +192,7 @@ CREATE TABLE IF NOT EXISTS memory_dream_leases (
     id TEXT PRIMARY KEY,
     scope_key TEXT NOT NULL,
     mode TEXT NOT NULL,
-    device_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
     session_id TEXT,
     granted_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
@@ -191,7 +208,7 @@ CREATE TABLE IF NOT EXISTS memory_dream_batches (
     scope_key TEXT NOT NULL,
     mode TEXT NOT NULL,
     at INTEGER NOT NULL,
-    device_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
     session_id TEXT,
     dream_session_id TEXT,
     summary TEXT,
@@ -228,7 +245,7 @@ CREATE TABLE IF NOT EXISTS relay_rooms (
 CREATE TABLE IF NOT EXISTS relay_room_members (
     room TEXT NOT NULL,
     session_id TEXT NOT NULL,
-    device TEXT,
+    node_id TEXT,
     name TEXT,
     title TEXT,
     project TEXT,
@@ -274,7 +291,6 @@ CREATE TABLE IF NOT EXISTS relay_mailbox (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
     session_id TEXT NOT NULL,
-    owner TEXT NOT NULL,
     from_json TEXT NOT NULL,
     to_json TEXT NOT NULL,
     room TEXT,
@@ -288,18 +304,23 @@ CREATE TABLE IF NOT EXISTS relay_mailbox (
 
 CREATE TABLE IF NOT EXISTS relay_boards (
     session_id TEXT PRIMARY KEY,
-    device TEXT NOT NULL,
+    node_id TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
     received_at INTEGER NOT NULL,
     cards_json TEXT NOT NULL
 ) WITHOUT ROWID;
 
-CREATE TABLE IF NOT EXISTS workspace_projects (
+CREATE TABLE IF NOT EXISTS projects (
     key TEXT PRIMARY KEY,
     name TEXT,
     collapsed INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1)),
+    published INTEGER NOT NULL DEFAULT 0 CHECK (published IN (0, 1)),
+    in_workspace INTEGER NOT NULL DEFAULT 0 CHECK (in_workspace IN (0, 1)),
+    rebound_to TEXT,
     updated_at INTEGER NOT NULL
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_projects_published ON projects(key) WHERE published = 1;
+CREATE INDEX IF NOT EXISTS idx_projects_rebound ON projects(rebound_to) WHERE rebound_to IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS visitor_views (
     day TEXT NOT NULL,
@@ -332,39 +353,28 @@ CREATE TABLE IF NOT EXISTS node_channels (
 CREATE INDEX IF NOT EXISTS node_channels_token ON node_channels(owner_token_id) WHERE owner_token_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS node_channels_node ON node_channels(node_id);
 
-CREATE TABLE IF NOT EXISTS relay_online (
+CREATE TABLE IF NOT EXISTS relay_presence (
     session_id TEXT PRIMARY KEY,
-    conn_id TEXT NOT NULL,
-    device TEXT NOT NULL,
-    token_hash TEXT NOT NULL,
-    host TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    conn_id TEXT,
+    token_hash TEXT NOT NULL DEFAULT '',
+    host TEXT NOT NULL DEFAULT '',
     name TEXT,
     title TEXT,
-    cwd TEXT NOT NULL,
-    project TEXT NOT NULL,
+    cwd TEXT NOT NULL DEFAULT '',
+    project TEXT NOT NULL DEFAULT '',
     model TEXT,
     busy INTEGER NOT NULL DEFAULT 0 CHECK (busy IN (0, 1)),
     pi_version TEXT,
-    relay_version TEXT NOT NULL,
-    connected_at INTEGER NOT NULL,
-    state_since INTEGER NOT NULL,
-    last_seen_at INTEGER NOT NULL
+    connected_at INTEGER NOT NULL DEFAULT 0,
+    state_since INTEGER NOT NULL DEFAULT 0,
+    last_seen_at INTEGER NOT NULL DEFAULT 0,
+    remembered_until_ms INTEGER NOT NULL DEFAULT 0,
+    remembered_seq INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS relay_online_token ON relay_online(token_hash);
-
-CREATE TABLE IF NOT EXISTS relay_remembered (
-    session_id TEXT PRIMARY KEY,
-    device TEXT NOT NULL,
-    until_ms INTEGER NOT NULL,
-    seq INTEGER NOT NULL
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS relay_remembered_until ON relay_remembered(until_ms, seq);
-
-CREATE TABLE IF NOT EXISTS ws_rate_limits (
-    scope_key TEXT PRIMARY KEY,
-    window_json TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS relay_presence_conn ON relay_presence(conn_id) WHERE conn_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS relay_presence_token ON relay_presence(token_hash) WHERE conn_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS relay_presence_remembered ON relay_presence(remembered_until_ms, remembered_seq) WHERE conn_id IS NULL;
 
 CREATE TABLE IF NOT EXISTS telemetry_hourly (
     hour_utc INTEGER PRIMARY KEY,
@@ -400,25 +410,12 @@ CREATE TABLE IF NOT EXISTS node_agents (
     name TEXT,
     archived INTEGER NOT NULL DEFAULT 0,
     current_session_id TEXT,
+    session_ids_json TEXT NOT NULL DEFAULT '[]',
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (node_id, agent_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_node_agents_workspace ON node_agents (workspace_id) WHERE workspace_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_node_agents_project_active ON node_agents (project_key) WHERE kind = 'agent' AND archived = 0 AND project_key IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS agent_sessions (
-    session_id TEXT PRIMARY KEY,
-    node_id TEXT NOT NULL,
-    agent_id TEXT NOT NULL,
-    linked_at INTEGER NOT NULL
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_agent_sessions_agent ON agent_sessions (node_id, agent_id);
-
-CREATE TABLE IF NOT EXISTS project_key_rebinds (
-    from_key TEXT PRIMARY KEY,
-    to_key TEXT NOT NULL,
-    rebound_at INTEGER NOT NULL
-) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS bots (
     id TEXT PRIMARY KEY,
@@ -426,10 +423,10 @@ CREATE TABLE IF NOT EXISTS bots (
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     avatar TEXT NOT NULL DEFAULT '',
-    host_node_id TEXT,
+    node_id TEXT,
     host_generation INTEGER NOT NULL DEFAULT 1,
     previous_host_node_id TEXT,
-    host_moved_at TEXT,
+    host_moved_at INTEGER,
     soul_md TEXT NOT NULL DEFAULT '',
     memory_md TEXT NOT NULL DEFAULT '',
     prev_memory_md TEXT,
@@ -443,10 +440,10 @@ CREATE TABLE IF NOT EXISTS bots (
     memory_upkeep_json TEXT NOT NULL DEFAULT '{}',
     enabled INTEGER NOT NULL DEFAULT 1,
     revision INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_bots_host_node ON bots(host_node_id);
+CREATE INDEX IF NOT EXISTS idx_bots_node ON bots(node_id);
 
 CREATE TABLE IF NOT EXISTS bot_automations (
     id TEXT PRIMARY KEY,
@@ -462,10 +459,10 @@ CREATE TABLE IF NOT EXISTS bot_automations (
     enabled INTEGER NOT NULL DEFAULT 1,
     missed_run_grace_min INTEGER NOT NULL DEFAULT 60,
     max_turns INTEGER NOT NULL DEFAULT 24,
-    last_run_at TEXT,
+    last_run_at INTEGER,
     last_status TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_bot_automations_bot ON bot_automations(bot_id, created_at);
 
@@ -479,9 +476,9 @@ CREATE TABLE IF NOT EXISTS bot_webhooks (
     secret_preview TEXT NOT NULL DEFAULT '',
     event_filter_json TEXT NOT NULL DEFAULT '{}',
     enabled INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    last_delivery_at TEXT
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_delivery_at INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_bot_webhooks_bot ON bot_webhooks(bot_id, created_at);
 
@@ -490,7 +487,7 @@ CREATE TABLE IF NOT EXISTS bot_webhook_deliveries (
     webhook_id TEXT NOT NULL,
     bot_id TEXT NOT NULL,
     automation_id TEXT,
-    target_node_id TEXT,
+    node_id TEXT,
     provider TEXT NOT NULL,
     event_name TEXT NOT NULL DEFAULT '',
     delivery_id TEXT NOT NULL DEFAULT '',
@@ -498,20 +495,20 @@ CREATE TABLE IF NOT EXISTS bot_webhook_deliveries (
     payload_json TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'buffered',
     error TEXT,
-    received_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    dispatched_at TEXT,
-    acked_at TEXT
+    received_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    dispatched_at INTEGER,
+    acked_at INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_bot_webhook_deliveries_hook ON bot_webhook_deliveries(webhook_id, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_bot_webhook_deliveries_bot ON bot_webhook_deliveries(bot_id, status);
-CREATE INDEX IF NOT EXISTS idx_bot_webhook_deliveries_node ON bot_webhook_deliveries(target_node_id, status, received_at ASC);
+CREATE INDEX IF NOT EXISTS idx_bot_webhook_deliveries_node ON bot_webhook_deliveries(node_id, status, received_at ASC);
 
 CREATE TABLE IF NOT EXISTS bot_runs (
     id TEXT PRIMARY KEY,
     bot_id TEXT NOT NULL,
     automation_id TEXT,
-    host_node_id TEXT,
+    node_id TEXT,
     trigger_kind TEXT NOT NULL,
     trigger_ref TEXT,
     permission_mode TEXT NOT NULL DEFAULT 'propose-only',
@@ -520,8 +517,8 @@ CREATE TABLE IF NOT EXISTS bot_runs (
     worker_branch TEXT,
     summary TEXT,
     error TEXT,
-    started_at TEXT NOT NULL,
-    finished_at TEXT
+    started_at INTEGER NOT NULL,
+    finished_at INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_bot_runs_bot ON bot_runs(bot_id, started_at DESC);
 
@@ -529,27 +526,27 @@ CREATE TABLE IF NOT EXISTS bot_needs (
     id TEXT PRIMARY KEY,
     bot_id TEXT NOT NULL,
     run_id TEXT,
-    host_node_id TEXT,
+    node_id TEXT,
     kind TEXT NOT NULL,
     title TEXT NOT NULL,
     body TEXT NOT NULL DEFAULT '',
     metadata_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'open',
     resolution TEXT,
-    created_at TEXT NOT NULL,
-    resolved_at TEXT
+    created_at INTEGER NOT NULL,
+    resolved_at INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_bot_needs_bot ON bot_needs(bot_id, status, created_at DESC);
 
 -- ============================================================================
--- B. Catalog, Derived, Rollup, Search, & GC Tables (25 tables)
+-- B. Catalog, Derived, Rollup, Search, & GC Tables (22 tables)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS streams (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     key TEXT UNIQUE NOT NULL,
     kind TEXT NOT NULL,
-    device TEXT NOT NULL DEFAULT '',
+    node_id TEXT NOT NULL DEFAULT '',
     length INTEGER NOT NULL DEFAULT 0,
     sealed_len INTEGER NOT NULL DEFAULT 0,
     line_count INTEGER NOT NULL DEFAULT 0,
@@ -590,7 +587,7 @@ CREATE TABLE IF NOT EXISTS segments (
 CREATE TABLE IF NOT EXISTS sessions (
     sid INTEGER PRIMARY KEY,
     id TEXT UNIQUE NOT NULL,
-    device TEXT NOT NULL,
+    node_id TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'agent' CHECK (kind IN ('agent', 'conversation')),
     project TEXT,
     project_key TEXT,
@@ -619,9 +616,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     price_gen INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS sessions_last ON sessions(last_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS sessions_device ON sessions(device, last_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS sessions_node ON sessions(node_id, last_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS sessions_project ON sessions(project, last_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS sessions_device_project ON sessions(device, project, last_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS sessions_node_project ON sessions(node_id, project, last_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS sessions_parent ON sessions(parent_session_id);
 CREATE INDEX IF NOT EXISTS sessions_herder ON sessions(herder_run_id);
 CREATE INDEX IF NOT EXISTS sessions_repo_last ON sessions(repository, last_at, id) WHERE repository IS NOT NULL;
@@ -685,14 +682,10 @@ CREATE INDEX IF NOT EXISTS session_links_parent ON session_links(parent_session_
 CREATE INDEX IF NOT EXISTS session_links_herder ON session_links(herder_run_id, herder_step_key);
 CREATE INDEX IF NOT EXISTS session_links_dream ON session_links(sid) WHERE agent_type = 'memory-dream';
 
-CREATE TABLE IF NOT EXISTS session_hidden (sid INTEGER PRIMARY KEY);
-
-CREATE TABLE IF NOT EXISTS session_dream (sid INTEGER PRIMARY KEY);
-
 CREATE TABLE IF NOT EXISTS herder_runs (
     rid INTEGER PRIMARY KEY,
     run_id TEXT NOT NULL UNIQUE,
-    device TEXT NOT NULL,
+    node_id TEXT NOT NULL,
     repo TEXT,
     project_key TEXT,
     repo_path TEXT,
@@ -703,6 +696,8 @@ CREATE TABLE IF NOT EXISTS herder_runs (
     verdict TEXT,
     goal_sha256 TEXT,
     plan_sha256 TEXT,
+    goal_md TEXT,
+    plan_md TEXT,
     goal_approved INTEGER NOT NULL DEFAULT 0,
     delivered INTEGER NOT NULL DEFAULT 0,
     finished_status TEXT,
@@ -734,19 +729,6 @@ CREATE TABLE IF NOT EXISTS herder_steps (
     PRIMARY KEY (rid, key)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS herder_steps_order ON herder_steps(rid, first_seq);
-
-CREATE TABLE IF NOT EXISTS documents (
-    key TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    run_id TEXT,
-    device TEXT NOT NULL DEFAULT '',
-    inline_content TEXT,
-    object_key TEXT,
-    object_bytes INTEGER NOT NULL DEFAULT 0,
-    sha256 TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS documents_run ON documents(run_id);
 
 CREATE TABLE IF NOT EXISTS session_day (
     day INTEGER NOT NULL,

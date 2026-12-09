@@ -29,7 +29,7 @@ use pika_core::traits::{
     chunked_delete_batch,
 };
 use pika_core::util::xxh3_64;
-use pika_core::ws_state::{self, NodeChannelRow, OfflineOwnerRow, RelayOnlineRow};
+use pika_core::ws_state::{self, NodeChannelRow, RelayPresenceRow};
 use pika_core::{
     CoreError, DEFAULT_UID, EngineConfig, ObjectsError, StreamBucket, segment_pjl_key, staging_key,
 };
@@ -85,8 +85,9 @@ impl AdapterEnv {
                 lines: lines.clone(),
                 path: None,
                 meta: None,
+                goal_md: None,
+                plan_md: None,
             }],
-            documents: vec![],
         };
         let prep = match prepare_batch(
             &self.cfg,
@@ -208,7 +209,7 @@ impl AdapterEnv {
         self.meta
             .tx(|tx| {
                 tx.execute(
-                    "INSERT INTO sessions (sid, id, device, project, last_at, price_gen)
+                    "INSERT INTO sessions (sid, id, node_id, project, last_at, price_gen)
                      VALUES (?1, ?2, 'dev-1', 'proj', 1700000000000, ?3)",
                     &[
                         SqlVal::Int(i64::from(sid)),
@@ -270,7 +271,7 @@ fn sqlite_test_meta_initializes_53_tables_rolls_back_and_enforces_bind_limit() {
             .len())
         })
         .unwrap();
-    assert_eq!(table_count, 63);
+    assert_eq!(table_count, 58);
 
     // Rollback on Err
     let rollback_res: anyhow::Result<()> = meta.tx(|tx| {
@@ -628,24 +629,24 @@ async fn alarm_tick_runs_full_maintenance_daily_reconcile_and_ws() {
             )?;
 
             tx.execute(
-                "INSERT INTO relay_mailbox (id, session_id, owner, from_json, to_json, room, mentions_json, text, urgent, reply_to, hops, sent_at)
-                 VALUES ('mb-old', 's-old', 'o', '{}', '{}', NULL, '[]', 'hi', 0, NULL, 0, ?1),
-                        ('mb-keep', 's-keep', 'o', '{}', '{}', NULL, '[]', 'hi', 0, NULL, 0, ?2)",
+                "INSERT INTO relay_mailbox (id, session_id, from_json, to_json, room, mentions_json, text, urgent, reply_to, hops, sent_at)
+                 VALUES ('mb-old', 's-old', '{}', '{}', NULL, '[]', 'hi', 0, NULL, 0, ?1),
+                        ('mb-keep', 's-keep', '{}', '{}', NULL, '[]', 'hi', 0, NULL, 0, ?2)",
                 &[SqlVal::Int(now_ms - ws_state::RELAY_TTL_MS - 1), SqlVal::Int(now_ms - 1_000)],
             )?;
             for (sid, dev, seq) in [("s-keep", "d1", 1), ("s-old", "d2", 2)] {
-                catalog::upsert_relay_remembered(
-                    tx,
-                    &OfflineOwnerRow { session_id: sid.into(), device: dev.into(), until_ms: now_ms - 10, seq },
-                )?;
+                catalog::mark_relay_presence_offline(tx, sid, dev, now_ms - 10, seq)?;
             }
-            catalog::upsert_ws_rate_limit(tx, "rl-old", "[]", now_ms - ws_state::RATE_WINDOW_MS - 1)?;
-            catalog::upsert_relay_online(
+            tx.execute(
+                "INSERT INTO rate_limits (key, count, window_start_ms) VALUES ('ws:rl-old', 1, ?1)",
+                &[SqlVal::Int(now_ms - ws_state::RATE_WINDOW_MS - 1)],
+            )?;
+            catalog::upsert_relay_presence(
                 tx,
-                &RelayOnlineRow {
+                &RelayPresenceRow {
                     session_id: "s-dead".into(),
-                    conn_id: "conn-dead-relay".into(),
-                    device: "d1".into(),
+                    node_id: "d1".into(),
+                    conn_id: Some("conn-dead-relay".into()),
                     token_hash: "th".into(),
                     host: "h".into(),
                     name: None,
@@ -655,10 +656,11 @@ async fn alarm_tick_runs_full_maintenance_daily_reconcile_and_ws() {
                     model: None,
                     busy: false,
                     pi_version: None,
-                    relay_version: "1".into(),
                     connected_at: now_ms - 100_000,
                     state_since: now_ms - 100_000,
                     last_seen_at: now_ms - ws_state::DEAD_AFTER_MS - 1,
+                    remembered_until_ms: now_ms + ws_state::RELAY_TTL_MS,
+                    remembered_seq: 3,
                 },
             )?;
             catalog::upsert_node_channel(

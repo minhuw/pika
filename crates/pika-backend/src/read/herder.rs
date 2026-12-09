@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use pika_core::catalog::HIDDEN_SESSION_IDS_SQL;
 use pika_core::pdx::{PdxHerderEvent, decode_pdx};
 use pika_core::pjl_cursor::stream_pinned_lines;
 use pika_core::read_pin::{ReadScope, acquire_read_pin};
@@ -133,7 +134,7 @@ pub fn handle_herder_runs<M: Meta>(
     meta.read(|tx| {
         let names = load_device_names_tx(tx)?;
         let mut sql = String::from(
-            "SELECT run_id, device, repo, title, finished_status, verdict, started_at, last_at, event_count, step_count, session_id \
+            "SELECT run_id, node_id, repo, title, finished_status, verdict, started_at, last_at, event_count, step_count, session_id \
              FROM herder_runs WHERE 1=1",
         );
         let mut params: Vec<SqlVal> = Vec::new();
@@ -153,12 +154,9 @@ pub fn handle_herder_runs<M: Meta>(
             idx += 2;
         }
         if scope != ReadScope::Owner {
-            sql.push_str(
-                " AND (session_id IS NULL OR NOT EXISTS (\
-                 SELECT 1 FROM sessions s WHERE s.id = herder_runs.session_id AND (\
-                 EXISTS (SELECT 1 FROM hidden_sessions h WHERE h.id = s.id) OR \
-                 EXISTS (SELECT 1 FROM session_hidden sh WHERE sh.sid = s.sid))))",
-            );
+            sql.push_str(&format!(
+                " AND (session_id IS NULL OR session_id NOT IN ({HIDDEN_SESSION_IDS_SQL}))"
+            ));
         }
         sql.push_str(&format!(" ORDER BY last_at DESC, run_id DESC LIMIT ?{idx}"));
         params.push((limit + 1).into());
@@ -180,41 +178,6 @@ pub fn handle_herder_runs<M: Meta>(
     .map_err(ReadError::from_err)
 }
 
-async fn load_herder_document<M: Meta, O: Objects>(
-    meta: &M,
-    objs: &O,
-    doc_key: &str,
-) -> Result<Option<String>, ReadError> {
-    let row = meta
-        .read(|tx| {
-            tx.query_opt_map(
-                "SELECT inline_content, object_key FROM documents WHERE key = ?1",
-                sql_params!(doc_key),
-                |r| {
-                    let mut c = r.cursor();
-                    Ok((c.take::<Option<String>>()?, c.take::<Option<String>>()?))
-                },
-            )
-        })
-        .map_err(ReadError::from_err)?;
-    let Some((inline, object_key)) = row else {
-        return Ok(None);
-    };
-    if let Some(content) = inline {
-        return Ok(Some(content));
-    }
-    if let Some(obj_key) = object_key {
-        let bytes = objs
-            .get_all(&obj_key)
-            .await
-            .map_err(|e| map_object_err(e, "object_not_found"))?;
-        let text = String::from_utf8(bytes)
-            .map_err(|e| ReadError::from_err(anyhow::anyhow!("utf8 document {obj_key}: {e}")))?;
-        return Ok(Some(text));
-    }
-    Ok(None)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_herder_run_detail<M: Meta, O: Objects>(
     cfg: &EngineConfig,
@@ -233,7 +196,7 @@ pub async fn handle_herder_run_detail<M: Meta, O: Objects>(
     let base = meta
         .read(|tx| {
             let Some(r) = tx.query_opt(
-                "SELECT run_id, device, repo, title, finished_status, verdict, started_at, last_at, event_count, step_count, session_id, rid \
+                "SELECT run_id, node_id, repo, title, finished_status, verdict, started_at, last_at, event_count, step_count, session_id, rid, goal_md, plan_md \
                  FROM herder_runs WHERE run_id = ?1",
                 sql_params!(run_id),
             )?
@@ -241,6 +204,8 @@ pub async fn handle_herder_run_detail<M: Meta, O: Objects>(
                 return Ok(None);
             };
             let rid = r.get_i64(11)?;
+            let goal_md = r.get_opt_str(12)?.map(str::to_owned);
+            let plan_md = r.get_opt_str(13)?.map(str::to_owned);
             let names = load_device_names_tx(tx)?;
             let run = run_summary_from_row(&r, &names)?;
             if scope != ReadScope::Owner
@@ -296,12 +261,12 @@ pub async fn handle_herder_run_detail<M: Meta, O: Objects>(
                     })
                 },
             )?;
-            Ok(Some((run, steps)))
+            Ok(Some((run, steps, goal_md, plan_md)))
         })
         .map_err(ReadError::from_err)?
         .ok_or_else(ReadError::not_found)?;
 
-    let (mut run, mut steps) = base;
+    let (mut run, mut steps, mut goal, mut plan) = base;
 
     let stream_key = format!("herder:{run_id}");
     let now_ms = clock.now_ms();
@@ -362,9 +327,6 @@ pub async fn handle_herder_run_detail<M: Meta, O: Objects>(
         .await
         .map_err(map_mem_pool_err)?;
     }
-
-    let mut goal = load_herder_document(meta, objs, &format!("herder:{run_id}:goal.md")).await?;
-    let mut plan = load_herder_document(meta, objs, &format!("herder:{run_id}:plan.md")).await?;
 
     if scope != ReadScope::Owner {
         let mut redact_scope = Scope::new();

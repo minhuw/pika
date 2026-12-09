@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use pika_core::catalog::placeholders;
+use pika_core::catalog::{HIDDEN_SESSION_IDS_SQL, placeholders};
 use pika_core::fold::TITLE_CHARS;
 use pika_core::read_pin::ReadScope;
 use pika_core::redact::Scope;
@@ -19,7 +19,7 @@ use super::{
 const LIST_LIMIT: i64 = 50;
 const MAX_LIST_LIMIT: i64 = 500;
 
-pub(super) const SUMMARY_COLUMNS: &str = "s.id, s.device, s.project, s.cwd, s.title, s.started_at, s.last_at, s.entry_count, \
+pub(super) const SUMMARY_COLUMNS: &str = "s.id, s.node_id, s.project, s.cwd, s.title, s.started_at, s.last_at, s.entry_count, \
      s.models, s.input, s.output, s.cache_read, s.cache_write, s.cost, s.parent_session_id, s.link, s.child_count, \
      s.herder_run_id, s.repository, s.kind, s.project_key, s.is_child_link";
 pub(super) const SUMMARY_AFTER_IDX: usize = 22;
@@ -210,10 +210,7 @@ fn hidden_by_tx(tx: &dyn MetaRead, id: &str) -> anyhow::Result<Option<String>> {
 
 fn load_hidden_id_set_tx(tx: &dyn MetaRead) -> anyhow::Result<HashSet<String>> {
     Ok(tx
-        .query_col::<String>(
-            "SELECT s.id FROM session_hidden h JOIN sessions s ON s.sid = h.sid",
-            &[],
-        )?
+        .query_col::<String>(HIDDEN_SESSION_IDS_SQL, &[])?
         .into_iter()
         .collect())
 }
@@ -343,10 +340,7 @@ pub fn handle_list_sessions<M: Meta>(
         let mut idx = 1usize;
 
         if scope != ReadScope::Owner {
-            sql.push_str(
-                " AND NOT EXISTS (SELECT 1 FROM hidden_sessions h WHERE h.id = s.id) \
-                 AND NOT EXISTS (SELECT 1 FROM session_hidden sh WHERE sh.sid = s.sid)",
-            );
+            sql.push_str(&format!(" AND s.id NOT IN ({HIDDEN_SESSION_IDS_SQL})"));
         }
         if scope == ReadScope::Public {
             push_public_project_filter(&mut sql, &mut params, &mut idx, "s", &published);
@@ -356,10 +350,7 @@ pub fn handle_list_sessions<M: Meta>(
                 " AND NOT EXISTS (SELECT 1 FROM sessions parent WHERE parent.id = s.parent_session_id",
             );
             if scope != ReadScope::Owner {
-                sql.push_str(
-                    " AND NOT EXISTS (SELECT 1 FROM hidden_sessions hp WHERE hp.id = parent.id) \
-                     AND NOT EXISTS (SELECT 1 FROM session_hidden shp WHERE shp.sid = parent.sid)",
-                );
+                sql.push_str(&format!(" AND parent.id NOT IN ({HIDDEN_SESSION_IDS_SQL})"));
                 if scope == ReadScope::Public {
                     push_public_project_filter(
                         &mut sql,
@@ -382,7 +373,7 @@ pub fn handle_list_sessions<M: Meta>(
             ("s.project", query.project.as_deref()),
             ("s.project_key", query.project_key.as_deref()),
             ("s.repository", query.repository.as_deref()),
-            ("s.device", query.device.as_deref()),
+            ("s.node_id", query.device.as_deref()),
         ] {
             if let Some(v) = opt.filter(|s| !s.is_empty()) {
                 push_cond(&format!(" AND {col} = ?N"), v.into());
@@ -567,7 +558,7 @@ pub fn handle_facets<M: Meta>(meta: &M, scope: ReadScope) -> Result<Value, ReadE
         let mut models = BTreeSet::new();
         let mut device_ids = BTreeSet::new();
         let rows = tx.query(
-            "SELECT sid, id, project, project_key, device FROM sessions",
+            "SELECT sid, id, project, project_key, node_id FROM sessions",
             &[],
         )?;
         let mut visible_sids = BTreeSet::new();

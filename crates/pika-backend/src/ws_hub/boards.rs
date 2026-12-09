@@ -59,16 +59,16 @@ pub fn http_relay_room_boards<M: Meta>(meta: &M, name: &str) -> Result<Option<Va
             return Ok(None);
         };
         let items = tx.query_map(
-            "SELECT b.session_id, b.device, COALESCE(d.name, b.device), \
+            "SELECT b.session_id, b.node_id, COALESCE(d.name, b.node_id), \
              b.updated_at, b.received_at, b.cards_json, \
              COALESCE(o.name, m.name), COALESCE(o.title, COALESCE(s.title, m.title)), \
              COALESCE(o.project, COALESCE(s.project, m.project)), \
-             (o.session_id IS NOT NULL) \
+             (o.conn_id IS NOT NULL) \
              FROM relay_boards b \
              JOIN relay_room_members m ON m.session_id = b.session_id \
-             LEFT JOIN relay_online o ON o.session_id = b.session_id \
+             LEFT JOIN relay_presence o ON o.session_id = b.session_id AND o.conn_id IS NOT NULL \
              LEFT JOIN sessions s ON s.id = b.session_id \
-             LEFT JOIN nodes d ON d.id = b.device \
+             LEFT JOIN nodes d ON d.id = b.node_id \
              WHERE m.room = ?1 ORDER BY b.updated_at DESC",
             sql_params!(&rname),
             |r| parse_board_row(r, true),
@@ -84,14 +84,14 @@ pub fn http_relay_board_detail<M: Meta>(
 ) -> Result<Option<Value>, HubHttpError> {
     meta.read(|tx| {
         tx.query_opt_map(
-            "SELECT b.session_id, b.device, COALESCE(d.name, b.device), \
+            "SELECT b.session_id, b.node_id, COALESCE(d.name, b.node_id), \
              b.updated_at, b.received_at, b.cards_json, \
              o.name, COALESCE(o.title, s.title), COALESCE(o.project, s.project), \
-             (o.session_id IS NOT NULL) \
+             (o.conn_id IS NOT NULL) \
              FROM relay_boards b \
-             LEFT JOIN relay_online o ON o.session_id = b.session_id \
+             LEFT JOIN relay_presence o ON o.session_id = b.session_id AND o.conn_id IS NOT NULL \
              LEFT JOIN sessions s ON s.id = b.session_id \
-             LEFT JOIN nodes d ON d.id = b.device \
+             LEFT JOIN nodes d ON d.id = b.node_id \
              WHERE b.session_id = ?1",
             sql_params!(session_id),
             |r| parse_board_row(r, false),

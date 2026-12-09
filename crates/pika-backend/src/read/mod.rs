@@ -16,7 +16,7 @@ use pika_core::catalog::{self, get_published_projects, list_session_priced_calls
 use pika_core::gc::session_stream_key;
 use pika_core::read_pin::{ReadPin, ReadScope, acquire_read_pin};
 use pika_core::sql_params;
-use pika_core::traits::{Clock, Meta, MetaRead, MetaReadExt};
+use pika_core::traits::{Clock, Meta, MetaRead};
 use pika_core::util::{base64_decode, base64url_encode, format_iso_ms, parse_iso_ms};
 use pika_core::{CoreError, EngineConfig, ObjectsError};
 use serde::Serialize;
@@ -199,11 +199,8 @@ pub fn is_session_visible_in_scope(
     catalog::is_session_published(published, project_key)
 }
 
-fn is_session_hidden_tx(tx: &dyn MetaRead, sid: i64, ext_id: &str) -> anyhow::Result<bool> {
-    Ok(
-        tx.exists("SELECT 1 FROM session_hidden WHERE sid = ?1", sql_params!(sid))?
-            || tx.exists("SELECT 1 FROM hidden_sessions WHERE id = ?1", sql_params!(ext_id))?,
-    )
+fn is_session_hidden_tx(tx: &dyn MetaRead, _sid: i64, ext_id: &str) -> anyhow::Result<bool> {
+    catalog::is_session_hidden(tx, ext_id)
 }
 
 fn is_row_visible_in_scope(

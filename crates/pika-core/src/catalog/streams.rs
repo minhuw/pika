@@ -189,7 +189,7 @@ pub struct StreamRow {
     pub quarantined_at: Option<i64>,
 }
 
-const STREAM_COLS: &str = "id, key, kind, device, length, sealed_len, line_count, sealed_seq, meta, fold, fold_off, attempt_count, quarantined_at";
+const STREAM_COLS: &str = "id, key, kind, node_id, length, sealed_len, line_count, sealed_seq, meta, fold, fold_off, attempt_count, quarantined_at";
 
 fn stream_from_row(r: &SqlRow) -> Result<StreamRow> {
     decode_row!(r => StreamRow {
@@ -223,7 +223,7 @@ pub fn insert_stream(
 ) -> Result<StreamRow> {
     tx.query_opt_map(
         &format!(
-            "INSERT INTO streams (key, kind, device, meta) VALUES (?1, ?2, ?3, ?4) RETURNING {STREAM_COLS}"
+            "INSERT INTO streams (key, kind, node_id, meta) VALUES (?1, ?2, ?3, ?4) RETURNING {STREAM_COLS}"
         ),
         sql_params!(key, kind, device, meta),
         stream_from_row,

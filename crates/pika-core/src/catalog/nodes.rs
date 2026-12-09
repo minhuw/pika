@@ -1,13 +1,11 @@
-//! Nodes, join tickets, pending node deletes, owner tokens, WebSocket hibernation channels,
-//! relay online/remembered/room state, and rate-limit windows.
+//! Nodes, join tickets, PKCE authorization codes, unified rate limits, pending node deletes,
+//! owner tokens, WebSocket hibernation channels, and unified relay presence state.
 
 use anyhow::Result;
 
 use crate::sql_params;
 use crate::traits::{MetaRead, MetaReadExt, MetaTx, SqlRow};
-use crate::ws_state::{NodeChannelRow, OfflineOwnerRow, RelayOnlineRow};
-
-use super::assert_row_bound;
+use crate::ws_state::{NodeChannelRow, OfflineOwnerRow, RelayPresenceRow};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnerTokenRow {
@@ -60,6 +58,170 @@ pub fn touch_owner_token(
     )?;
     Ok(())
 }
+
+// ============================================================================
+// PKCE Authorization Codes
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PkceCodeRow {
+    pub code_hash: String,
+    pub redirect_uri: String,
+    pub code_challenge: String,
+    pub code_challenge_method: String,
+    pub client_name: String,
+    pub issue_local_join_ticket: bool,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+const PKCE_CODE_COLS: &str =
+    "code_hash, redirect_uri, code_challenge, code_challenge_method, client_name, issue_local_join_ticket, created_at, expires_at";
+
+fn pkce_code_from_row(r: &SqlRow) -> Result<PkceCodeRow> {
+    decode_row!(r => PkceCodeRow {
+        code_hash,
+        redirect_uri,
+        code_challenge,
+        code_challenge_method,
+        client_name,
+        issue_local_join_ticket,
+        created_at,
+        expires_at,
+    })
+}
+
+pub fn insert_pkce_code(tx: &mut dyn MetaTx, row: &PkceCodeRow) -> Result<()> {
+    tx.execute(
+        &format!("INSERT OR REPLACE INTO pkce_codes ({PKCE_CODE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
+        sql_params!(
+            &row.code_hash,
+            &row.redirect_uri,
+            &row.code_challenge,
+            &row.code_challenge_method,
+            &row.client_name,
+            row.issue_local_join_ticket,
+            row.created_at,
+            row.expires_at,
+        ),
+    )?;
+    Ok(())
+}
+
+pub fn take_pkce_code(tx: &mut dyn MetaTx, code_hash: &str) -> Result<Option<PkceCodeRow>> {
+    let row = tx.query_opt_map(
+        &format!("SELECT {PKCE_CODE_COLS} FROM pkce_codes WHERE code_hash = ?1"),
+        sql_params!(code_hash),
+        pkce_code_from_row,
+    )?;
+    if row.is_some() {
+        tx.execute("DELETE FROM pkce_codes WHERE code_hash = ?1", sql_params!(code_hash))?;
+    }
+    Ok(row)
+}
+
+pub fn prune_expired_pkce_codes(tx: &mut dyn MetaTx, now_ms: i64) -> Result<usize> {
+    tx.execute("DELETE FROM pkce_codes WHERE expires_at <= ?1", sql_params!(now_ms))
+}
+
+// ============================================================================
+// Unified Fixed-Window Rate Limits
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RateLimitRow {
+    pub count: i64,
+    pub window_start_ms: i64,
+}
+
+pub fn get_rate_limit(r: &dyn MetaRead, key: &str) -> Result<Option<RateLimitRow>> {
+    r.query_opt_map(
+        "SELECT count, window_start_ms FROM rate_limits WHERE key = ?1",
+        sql_params!(key),
+        |row| decode_row!(row => RateLimitRow { count, window_start_ms }),
+    )
+}
+
+/// Checks if `key` is currently rate-limited without consuming a token.
+/// Returns `Some(remaining_ms)` when `count >= max_count` inside the active window.
+pub fn check_rate_limit(
+    r: &dyn MetaRead,
+    key: &str,
+    now_ms: i64,
+    window_ms: i64,
+    max_count: i64,
+) -> Result<Option<i64>> {
+    let Some(row) = get_rate_limit(r, key)? else {
+        return Ok(None);
+    };
+    let elapsed = now_ms.saturating_sub(row.window_start_ms);
+    if elapsed >= window_ms || row.count < max_count {
+        return Ok(None);
+    }
+    Ok(Some(window_ms.saturating_sub(elapsed).max(1)))
+}
+
+/// Increments `key` in a fixed window (starting a fresh window if missing or expired).
+/// Returns the updated `(count, window_start_ms)`.
+pub fn record_rate_limit_hit(
+    tx: &mut dyn MetaTx,
+    key: &str,
+    now_ms: i64,
+    window_ms: i64,
+) -> Result<RateLimitRow> {
+    let next = match get_rate_limit(tx, key)? {
+        Some(row) if now_ms.saturating_sub(row.window_start_ms) < window_ms => RateLimitRow {
+            count: row.count.saturating_add(1),
+            window_start_ms: row.window_start_ms,
+        },
+        _ => RateLimitRow {
+            count: 1,
+            window_start_ms: now_ms,
+        },
+    };
+    tx.execute(
+        "INSERT INTO rate_limits (key, count, window_start_ms)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET count = excluded.count, window_start_ms = excluded.window_start_ms",
+        sql_params!(key, next.count, next.window_start_ms),
+    )?;
+    Ok(next)
+}
+
+/// Atomically checks and consumes 1 token for `key`.
+/// Returns `Ok(None)` if allowed, or `Ok(Some(remaining_ms))` if limited.
+pub fn consume_rate_limit(
+    tx: &mut dyn MetaTx,
+    key: &str,
+    now_ms: i64,
+    window_ms: i64,
+    max_count: i64,
+) -> Result<Option<i64>> {
+    if let Some(remaining) = check_rate_limit(tx, key, now_ms, window_ms, max_count)? {
+        return Ok(Some(remaining));
+    }
+    record_rate_limit_hit(tx, key, now_ms, window_ms)?;
+    Ok(None)
+}
+
+pub fn delete_rate_limit(tx: &mut dyn MetaTx, key: &str) -> Result<usize> {
+    tx.execute("DELETE FROM rate_limits WHERE key = ?1", sql_params!(key))
+}
+
+pub fn prune_rate_limits_with_prefix(
+    tx: &mut dyn MetaTx,
+    prefix_like: &str,
+    cutoff_ms: i64,
+) -> Result<usize> {
+    tx.execute(
+        "DELETE FROM rate_limits WHERE key LIKE ?1 AND window_start_ms <= ?2",
+        sql_params!(prefix_like, cutoff_ms),
+    )
+}
+
+// ============================================================================
+// Node Channels & Unified Relay Presence
+// ============================================================================
 
 const NODE_CHANNEL_COLS: &str =
     "channel, node_id, node_conn_id, client_conn_id, owner_session_hash, owner_token_id, created_at, last_seen_at";
@@ -125,30 +287,56 @@ pub fn channels_for_owner_token(r: &dyn MetaRead, owner_token_id: &str) -> Resul
     )
 }
 
-pub fn upsert_relay_online(tx: &mut dyn MetaTx, row: &RelayOnlineRow) -> Result<()> {
+const RELAY_PRESENCE_COLS: &str = "session_id, node_id, conn_id, token_hash, host, name, title, cwd, project, model, busy, pi_version, connected_at, state_since, last_seen_at, remembered_until_ms, remembered_seq";
+
+fn relay_presence_from_row(r: &SqlRow) -> Result<RelayPresenceRow> {
+    decode_row!(r => RelayPresenceRow {
+        session_id,
+        node_id,
+        conn_id,
+        token_hash,
+        host,
+        name,
+        title,
+        cwd,
+        project,
+        model,
+        busy,
+        pi_version,
+        connected_at,
+        state_since,
+        last_seen_at,
+        remembered_until_ms,
+        remembered_seq: |c| Ok(c.take::<i64>()?.max(0) as u64),
+    })
+}
+
+pub fn upsert_relay_presence(tx: &mut dyn MetaTx, row: &RelayPresenceRow) -> Result<()> {
     tx.execute(
-        "INSERT INTO relay_online
-            (session_id, conn_id, device, token_hash, host, name, title, cwd, project, model, busy, pi_version, relay_version, connected_at, state_since, last_seen_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-         ON CONFLICT(session_id) DO UPDATE SET
-            conn_id = excluded.conn_id,
-            device = excluded.device,
-            token_hash = excluded.token_hash,
-            host = excluded.host,
-            name = excluded.name,
-            title = excluded.title,
-            cwd = excluded.cwd,
-            project = excluded.project,
-            model = excluded.model,
-            busy = excluded.busy,
-            pi_version = excluded.pi_version,
-            relay_version = excluded.relay_version,
-            state_since = excluded.state_since,
-            last_seen_at = excluded.last_seen_at",
+        &format!(
+            "INSERT INTO relay_presence ({RELAY_PRESENCE_COLS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(session_id) DO UPDATE SET
+                node_id = excluded.node_id,
+                conn_id = excluded.conn_id,
+                token_hash = excluded.token_hash,
+                host = excluded.host,
+                name = excluded.name,
+                title = excluded.title,
+                cwd = excluded.cwd,
+                project = excluded.project,
+                model = excluded.model,
+                busy = excluded.busy,
+                pi_version = excluded.pi_version,
+                state_since = excluded.state_since,
+                last_seen_at = excluded.last_seen_at,
+                remembered_until_ms = excluded.remembered_until_ms,
+                remembered_seq = excluded.remembered_seq"
+        ),
         sql_params!(
             &row.session_id,
-            &row.conn_id,
-            &row.device,
+            &row.node_id,
+            row.conn_id.as_deref(),
             &row.token_hash,
             &row.host,
             row.name.as_deref(),
@@ -158,58 +346,72 @@ pub fn upsert_relay_online(tx: &mut dyn MetaTx, row: &RelayOnlineRow) -> Result<
             row.model.as_deref(),
             row.busy,
             row.pi_version.as_deref(),
-            &row.relay_version,
             row.connected_at,
             row.state_since,
             row.last_seen_at,
+            row.remembered_until_ms,
+            row.remembered_seq as i64,
         ),
     )?;
     Ok(())
 }
 
-pub fn get_relay_online(r: &dyn MetaRead, session_id: &str) -> Result<Option<RelayOnlineRow>> {
+pub fn get_relay_presence(r: &dyn MetaRead, session_id: &str) -> Result<Option<RelayPresenceRow>> {
     r.query_opt_map(
-        "SELECT session_id, conn_id, device, token_hash, host, name, title, cwd, project, model, busy, pi_version, relay_version, connected_at, state_since, last_seen_at
-         FROM relay_online WHERE session_id = ?1",
+        &format!("SELECT {RELAY_PRESENCE_COLS} FROM relay_presence WHERE session_id = ?1"),
         sql_params!(session_id),
-        |row| decode_row!(row => RelayOnlineRow {
-            session_id, conn_id, device, token_hash, host, name, title, cwd, project,
-            model, busy, pi_version, relay_version, connected_at, state_since, last_seen_at,
-        }),
+        relay_presence_from_row,
     )
 }
 
-pub fn delete_relay_online(tx: &mut dyn MetaTx, session_id: &str) -> Result<usize> {
-    tx.execute("DELETE FROM relay_online WHERE session_id = ?1", sql_params!(session_id))
-}
-
-pub fn online_conns_for_token_hash(r: &dyn MetaRead, token_hash: &str) -> Result<Vec<String>> {
-    r.query_col(
-        "SELECT conn_id FROM relay_online WHERE token_hash = ?1",
-        sql_params!(token_hash),
-    )
-}
-
-pub fn upsert_relay_remembered(tx: &mut dyn MetaTx, row: &OfflineOwnerRow) -> Result<()> {
+pub fn mark_relay_presence_offline(
+    tx: &mut dyn MetaTx,
+    session_id: &str,
+    node_id: &str,
+    until_ms: i64,
+    seq: u64,
+) -> Result<()> {
     tx.execute(
-        "INSERT INTO relay_remembered (session_id, device, until_ms, seq)
-         VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO relay_presence (session_id, node_id, conn_id, remembered_until_ms, remembered_seq)
+         VALUES (?1, ?2, NULL, ?3, ?4)
          ON CONFLICT(session_id) DO UPDATE SET
-            device = excluded.device,
-            until_ms = excluded.until_ms,
-            seq = excluded.seq",
-        sql_params!(&row.session_id, &row.device, row.until_ms, row.seq as i64),
+            node_id = excluded.node_id,
+            conn_id = NULL,
+            remembered_until_ms = excluded.remembered_until_ms,
+            remembered_seq = excluded.remembered_seq",
+        sql_params!(session_id, node_id, until_ms, seq as i64),
     )?;
     Ok(())
 }
 
+pub fn mark_relay_conn_offline(tx: &mut dyn MetaTx, conn_id: &str) -> Result<usize> {
+    tx.execute(
+        "UPDATE relay_presence SET conn_id = NULL WHERE conn_id = ?1",
+        sql_params!(conn_id),
+    )
+}
+
+pub fn delete_relay_presence(tx: &mut dyn MetaTx, session_id: &str) -> Result<usize> {
+    tx.execute("DELETE FROM relay_presence WHERE session_id = ?1", sql_params!(session_id))
+}
+
+pub fn online_conns_for_token_hash(r: &dyn MetaRead, token_hash: &str) -> Result<Vec<String>> {
+    r.query_col(
+        "SELECT DISTINCT conn_id FROM relay_presence WHERE token_hash = ?1 AND conn_id IS NOT NULL",
+        sql_params!(token_hash),
+    )
+}
+
 pub fn list_relay_remembered(r: &dyn MetaRead) -> Result<Vec<OfflineOwnerRow>> {
     r.query_map(
-        "SELECT session_id, device, until_ms, seq FROM relay_remembered ORDER BY seq ASC",
+        "SELECT session_id, node_id, remembered_until_ms, remembered_seq
+         FROM relay_presence
+         WHERE remembered_until_ms > 0
+         ORDER BY remembered_seq ASC, session_id ASC",
         &[],
         |row| decode_row!(row => OfflineOwnerRow {
             session_id,
-            device,
+            node_id,
             until_ms,
             seq: |c| Ok(c.take::<i64>()?.max(0) as u64),
         }),
@@ -217,37 +419,15 @@ pub fn list_relay_remembered(r: &dyn MetaRead) -> Result<Vec<OfflineOwnerRow>> {
 }
 
 pub fn prune_relay_remembered(tx: &mut dyn MetaTx, now_ms: i64) -> Result<usize> {
-    tx.execute("DELETE FROM relay_remembered WHERE until_ms <= ?1", sql_params!(now_ms))
-}
-
-pub fn upsert_ws_rate_limit(
-    tx: &mut dyn MetaTx,
-    scope_key: &str,
-    window_json: &str,
-    updated_at: i64,
-) -> Result<()> {
-    assert_row_bound("ws_rate_limits", scope_key.len() + window_json.len() + 32)?;
     tx.execute(
-        "INSERT INTO ws_rate_limits (scope_key, window_json, updated_at)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT(scope_key) DO UPDATE SET
-            window_json = excluded.window_json,
-            updated_at = excluded.updated_at",
-        sql_params!(scope_key, window_json, updated_at),
-    )?;
-    Ok(())
-}
-
-pub fn get_ws_rate_limit(r: &dyn MetaRead, scope_key: &str) -> Result<Option<(String, i64)>> {
-    r.query_opt_map(
-        "SELECT window_json, updated_at FROM ws_rate_limits WHERE scope_key = ?1",
-        sql_params!(scope_key),
-        |row| Ok((row.col(0)?, row.col(1)?)),
+        "DELETE FROM relay_presence
+         WHERE conn_id IS NULL
+           AND remembered_until_ms <= ?1
+           AND NOT EXISTS (
+               SELECT 1 FROM relay_mailbox m WHERE m.session_id = relay_presence.session_id
+           )",
+        sql_params!(now_ms),
     )
-}
-
-pub fn delete_ws_rate_limit(tx: &mut dyn MetaTx, scope_key: &str) -> Result<usize> {
-    tx.execute("DELETE FROM ws_rate_limits WHERE scope_key = ?1", sql_params!(scope_key))
 }
 
 /// Sweeps `kind = 'project'` rooms whose `archived_at IS NOT NULL AND archived_at <= cutoff_ms`
@@ -331,25 +511,38 @@ pub struct JoinTicketRow {
     pub token_hash: String,
     pub expires_at: i64,
     pub created_at: i64,
+    pub name: Option<String>,
+    pub admin_client_json: Option<String>,
     pub claimed_node_spki_hash: Option<String>,
     pub claimed_response_json: Option<String>,
     pub claimed_at: Option<i64>,
 }
 
+const JOIN_TICKET_COLS: &str =
+    "token_hash, expires_at, created_at, name, admin_client_json, claimed_node_spki_hash, claimed_response_json, claimed_at";
+
 fn join_ticket_from_row(r: &SqlRow) -> Result<JoinTicketRow> {
     decode_row!(r => JoinTicketRow {
-        token_hash, expires_at, created_at, claimed_node_spki_hash, claimed_response_json, claimed_at,
+        token_hash,
+        expires_at,
+        created_at,
+        name,
+        admin_client_json,
+        claimed_node_spki_hash,
+        claimed_response_json,
+        claimed_at,
     })
 }
 
 pub fn insert_join_ticket(tx: &mut dyn MetaTx, row: &JoinTicketRow) -> Result<()> {
     tx.execute(
-        "INSERT INTO join_tickets (token_hash, expires_at, created_at, claimed_node_spki_hash, claimed_response_json, claimed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        &format!("INSERT INTO join_tickets ({JOIN_TICKET_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
         sql_params!(
             &row.token_hash,
             row.expires_at,
             row.created_at,
+            row.name.as_deref(),
+            row.admin_client_json.as_deref(),
             row.claimed_node_spki_hash.as_deref(),
             row.claimed_response_json.as_deref(),
             row.claimed_at,
@@ -360,8 +553,7 @@ pub fn insert_join_ticket(tx: &mut dyn MetaTx, row: &JoinTicketRow) -> Result<()
 
 pub fn get_join_ticket(r: &dyn MetaRead, token_hash: &str) -> Result<Option<JoinTicketRow>> {
     r.query_opt_map(
-        "SELECT token_hash, expires_at, created_at, claimed_node_spki_hash, claimed_response_json, claimed_at
-         FROM join_tickets WHERE token_hash = ?1",
+        &format!("SELECT {JOIN_TICKET_COLS} FROM join_tickets WHERE token_hash = ?1"),
         sql_params!(token_hash),
         join_ticket_from_row,
     )

@@ -193,10 +193,10 @@ async fn adversarial_80mib_gzip_bomb_413_and_stage_line() {
     assert!(aborted, "80 MiB gzip bomb MUST abort at 8 MiB + 1 B");
     assert!(bytes_fed_out <= MAX_BATCH_RAW_BYTES, "produced > 8 MiB before abort: {bytes_fed_out}");
 
-    // 2. End-to-end HTTP POST /api/ingest/v1/batch with Content-Encoding: gzip -> 413
+    // 2. End-to-end HTTP POST /api/node/ingest/batch with Content-Encoding: gzip -> 413
     assert_eq!(
         h.call(
-            "/api/ingest/v1/batch",
+            "/api/node/ingest/batch",
             "POST",
             vec![("authorization", &auth), ("content-type", "application/json"), ("content-encoding", "gzip")],
             bomb_gz,
@@ -206,11 +206,11 @@ async fn adversarial_80mib_gzip_bomb_413_and_stage_line() {
         413
     );
 
-    // 3. PUT /api/ingest/v1/stage-line + stagedLines reference in POST /api/ingest/v1/batch
+    // 3. PUT /api/node/ingest/stage-line + stagedLines reference in POST /api/node/ingest/batch
     let big_line = user_msg("m-staged", "2026-06-01T00:00:01Z", "x".repeat(64 * 1024));
     let stage_resp = h
         .call(
-            "/api/ingest/v1/stage-line",
+            "/api/node/ingest/stage-line",
             "PUT",
             vec![("authorization", &auth), ("content-type", "application/octet-stream")],
             big_line.as_bytes().to_vec(),
@@ -303,7 +303,7 @@ async fn adversarial_join_tickets_pko_403_p256_verify_and_idempotency() {
     // Tampered signature MUST be rejected (403/401)
     let bad_join = h
         .post_json(
-            "/api/v1/nodes/join",
+            "/api/node/join",
             vec![],
             json!({ "ticket": first_ticket, "name": "my-node", "nodePublicKey": spki_b64, "signature": base64url_encode(&bad_sig) }),
         )
@@ -314,7 +314,7 @@ async fn adversarial_join_tickets_pko_403_p256_verify_and_idempotency() {
     let join_payload = json!({
         "ticket": first_ticket, "name": "my-node", "host": "my-node.local", "nodePublicKey": spki_b64, "signature": sig_b64,
     });
-    let ok_join = h.post_json("/api/v1/nodes/join", vec![], join_payload.clone()).await;
+    let ok_join = h.post_json("/api/node/join", vec![], join_payload.clone()).await;
     assert_eq!(ok_join.status, 200);
     let j1 = json_body(&ok_join);
     let node_id = j1["nodeId"].as_str().unwrap().to_owned();
@@ -322,7 +322,7 @@ async fn adversarial_join_tickets_pko_403_p256_verify_and_idempotency() {
 
     // Idempotent retry within 60 s returns the SAME nodeId
     h.clock.advance(20_000);
-    let retry_join = h.post_json("/api/v1/nodes/join", vec![], join_payload).await;
+    let retry_join = h.post_json("/api/node/join", vec![], join_payload).await;
     assert_eq!(retry_join.status, 200);
     assert_eq!(json_body(&retry_join)["nodeId"], node_id);
 
@@ -330,7 +330,7 @@ async fn adversarial_join_tickets_pko_403_p256_verify_and_idempotency() {
     let (other_spki_b64, _, other_sig_b64) = sign_node_join(&[15u8; 32], &[17u8; 32], &first_ticket);
     let hijack_join = h
         .post_json(
-            "/api/v1/nodes/join",
+            "/api/node/join",
             vec![],
             json!({ "ticket": first_ticket, "name": "hijack", "nodePublicKey": other_spki_b64, "signature": other_sig_b64 }),
         )
@@ -383,11 +383,8 @@ async fn adversarial_rtc_ice_servers_auth_coturn_stun_and_rate_limit() {
 async fn adversarial_relay_v2_120_session_batching_mentions_and_atomic_delete() {
     let mut h = WorkerHarness::adv_none();
     let (node_id, pkn) = h.create_node("swarm-host", true, None).await;
-    let auth = format!("Bearer {pkn}");
 
-    let node_cid = h.ws_connect("/api/node/v1/connect?v=2", &auth).await;
-    let relay_cid = h.ws_connect("/api/relay/v2/connect", &auth).await;
-    let _ = h.ws.take_inbox(&relay_cid);
+    let relay_cid = h.connect_relay_v2(&pkn).await;
 
     // Register 120 sessions in 3 batches of 40 sessions (each frame strictly <= 64 KiB)
     for batch in 0..3 {
@@ -424,11 +421,9 @@ async fn adversarial_relay_v2_120_session_batching_mentions_and_atomic_delete() 
     let _ = h.send_ws(&relay_cid, json!({ "type": "ack", "sessionId": "s-001", "messageId": mid }));
     assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_mailbox WHERE id = ?1", &[SqlVal::Text(mid)]), 0);
 
-    // DELETE /api/v1/nodes/:id MUST atomically close BOTH NodeSocket and /api/relay/v2/connect with 4401
+    // DELETE /api/v1/nodes/:id MUST atomically close the unified `/api/node/ws` socket with 4401
     assert_eq!(h.delete(&format!("/api/v1/nodes/{node_id}")).await.status, 204);
-    for cid in [&node_cid, &relay_cid] {
-        assert_eq!(h.ws.closed_state(cid).map(|(c, _)| c), Some(WS_CLOSE_UNAUTHORIZED));
-    }
+    assert_eq!(h.ws.closed_state(&relay_cid).map(|(c, _)| c), Some(WS_CLOSE_UNAUTHORIZED));
 }
 
 // =========================================================================
@@ -461,13 +456,10 @@ async fn adversarial_ws_v2_zero_wakes_server_timing_req_id_and_tail_ingest() {
     let (_nid, pkn) = h.create_node("v2-node", true, None).await;
     let auth = format!("Bearer {pkn}");
 
-    // Connect ?v=2 NodeSocket and /api/relay/v2/connect -> welcome echoes transportVersion: 2
-    let ncid = h.ws_connect("/api/node/v1/connect?v=2", &auth).await;
+    // Connect unified `/api/node/ws` -> welcome echoes transportVersion: 2
+    let ncid = h.ws_connect("/api/node/ws", &auth).await;
     h.send_ws_raw(&ncid, r#"{"type":"hello","nodeId":"v2-node","host":"h1","version":"2.0"}"#);
     assert!(h.ws.take_inbox(&ncid).iter().any(|f| f.contains(r#""transportVersion":2"#)));
-
-    let rcid = h.ws_connect("/api/relay/v2/connect", &auth).await;
-    assert!(h.ws.take_inbox(&rcid).iter().any(|f| f.contains(r#""transportVersion":2"#)));
 
     // Idle sockets with hello done MUST NOT require `alarm_ws` (0 DO wakes)
     assert!(!has_pending_hello_sockets(&h.ws));
@@ -494,8 +486,8 @@ async fn adversarial_ws_v2_zero_wakes_server_timing_req_id_and_tail_ingest() {
     let st_native = h.get("/api/v1/sessions").await.header("server-timing").expect("native Server-Timing").to_owned();
     assert!(st_native.contains("sql;dur="), "native Server-Timing should include sql;dur=: {st_native}");
 
-    // /api/public/v1/* MUST strip Server-Timing completely
-    let pub_resp = h.get("/api/public/v1/sessions").await;
+    // /api/public/* MUST strip Server-Timing completely
+    let pub_resp = h.get("/api/public/sessions").await;
     assert_eq!(pub_resp.status, 200);
     assert!(pub_resp.header("server-timing").is_none(), "Server-Timing leaked on /public");
 
@@ -549,8 +541,9 @@ async fn adversarial_zero_bulk_io_do_split_rpc_pipeline() {
             lines: vec![l0, l1],
             path: None,
             meta: None,
+            goal_md: None,
+            plan_md: None,
         }],
-        documents: vec![],
     };
 
     // 1. Worker fetches compact IngestPlan from PikaDO (<= 1 MiB, zero R2 I/O)
@@ -684,7 +677,7 @@ async fn adversarial_pika_node_join_and_pika_tail_batch_interop() {
     let (node_spki_b64, _, sig_b64) = sign_node_join(&[23u8; 32], &[24u8; 32], &ticket);
     let join_resp = h
         .post_json(
-            "/api/v1/nodes/join",
+            "/api/node/join",
             vec![],
             json!({ "ticket": ticket, "nodePublicKey": node_spki_b64, "signature": sig_b64, "host": "interop.local", "name": "Interop Mac" }),
         )

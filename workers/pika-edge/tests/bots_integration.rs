@@ -4,7 +4,7 @@
 //! - Explicit host reassignment (`POST /api/v1/bots/:id/move`) + buffered webhook rerouting + WS push
 //! - Signed HMAC-SHA256 webhook ingest (GitHub & generic, invalid sig, 413 cap, event filter,
 //!   secret encryption at rest, `Cache-Control: no-store`, rotation, 7-day offline buffer + expiry)
-//! - Node-authenticated sync (`/api/node-sync/v1/bots/*`), `pkn_` strict isolation, runs, needs, acks
+//! - Node-authenticated sync (`/api/node/sync/bots/*`), `pkn_` strict isolation, runs, needs, acks
 
 mod common;
 
@@ -24,7 +24,7 @@ async fn connect_node_hello(
     host: &str,
     pub_key: &str,
 ) -> (String, Vec<Value>) {
-    let cid = h.ws_connect("/api/node/v1/connect?v=2", auth).await;
+    let cid = h.ws_connect("/api/node/ws", auth).await;
     let frames = h.send_ws(
         &cid,
         json!({
@@ -274,7 +274,7 @@ async fn bots_host_move_reroutes_buffered_webhooks_and_notifies_both_nodes() {
     let sig = sign_sha256(&secret, payload);
     let ing = h
         .call(
-            &format!("/api/webhooks/v1/{hook_id}"),
+            &format!("/api/public/webhooks/{hook_id}"),
             "POST",
             vec![
                 ("content-type", "application/json"),
@@ -313,7 +313,7 @@ async fn bots_host_move_reroutes_buffered_webhooks_and_notifies_both_nodes() {
     assert_eq!(mj["bot"]["previousHostNodeName"], "node-a");
     assert_eq!(mj["bot"]["hostGeneration"], 2);
     assert_eq!(mj["bot"]["revision"], 2);
-    assert!(mj["bot"]["hostMovedAt"].is_string());
+    assert!(mj["bot"]["hostMovedAt"].is_i64());
 
     // BOTH old node A and new node B received WS `bot_sync`!
     assert!(
@@ -328,11 +328,11 @@ async fn bots_host_move_reroutes_buffered_webhooks_and_notifies_both_nodes() {
     );
 
     // Node A sees 0 bots and 0 deliveries; Node B sees the moved bot AND the rerouted buffered delivery!
-    let sync_a = json_body(&h.get_auth("/api/node-sync/v1/bots", &node_a_auth).await);
+    let sync_a = json_body(&h.get_auth("/api/node/sync/bots", &node_a_auth).await);
     assert!(sync_a["bots"].as_array().unwrap().is_empty());
     assert!(sync_a["deliveries"].as_array().unwrap().is_empty());
 
-    let sync_b = json_body(&h.get_auth("/api/node-sync/v1/bots", &node_b_auth).await);
+    let sync_b = json_body(&h.get_auth("/api/node/sync/bots", &node_b_auth).await);
     assert_eq!(sync_b["bots"].as_array().unwrap().len(), 1);
     assert_eq!(sync_b["bots"][0]["id"], bot_id);
     let delivs_b = sync_b["deliveries"].as_array().unwrap();
@@ -385,7 +385,7 @@ async fn bots_webhooks_hmac_filters_online_push_offline_expiry_and_rotation() {
     let hook_id = wj["webhook"]["id"].as_str().unwrap().to_owned();
     let secret1 = wj["secret"].as_str().unwrap().to_owned();
     assert_eq!(secret1.len(), 64);
-    assert!(wj["ingestUrl"].as_str().unwrap().ends_with(&format!("/api/webhooks/v1/{hook_id}")));
+    assert!(wj["ingestUrl"].as_str().unwrap().ends_with(&format!("/api/public/webhooks/{hook_id}")));
     assert!(wj["webhook"]["secretPreview"].as_str().unwrap().starts_with("••••"));
     assert!(wj["webhook"].get("secretEnc").is_none());
     assert!(wj["webhook"].get("secret_enc").is_none());
@@ -408,7 +408,7 @@ async fn bots_webhooks_hmac_filters_online_push_offline_expiry_and_rotation() {
     let too_big = vec![b'a'; 256 * 1024 + 1];
     let big_resp = h
         .call(
-            &format!("/api/webhooks/v1/{hook_id}"),
+            &format!("/api/public/webhooks/{hook_id}"),
             "POST",
             vec![("content-type", "application/json")],
             too_big,
@@ -434,7 +434,7 @@ async fn bots_webhooks_hmac_filters_online_push_offline_expiry_and_rotation() {
         ],
     ] {
         let r = h
-            .call(&format!("/api/webhooks/v1/{hook_id}"), "POST", hdrs, pr_body.to_vec())
+            .call(&format!("/api/public/webhooks/{hook_id}"), "POST", hdrs, pr_body.to_vec())
             .await;
         assert_eq!(r.status, 401, "expected 401 for bad/missing sig");
         assert!(!body_str(&r).contains(&secret1));
@@ -445,7 +445,7 @@ async fn bots_webhooks_hmac_filters_online_push_offline_expiry_and_rotation() {
     let closed_sig = sign_sha256(&secret1, closed_body);
     let filtered_resp = h
         .call(
-            &format!("/api/webhooks/v1/{hook_id}"),
+            &format!("/api/public/webhooks/{hook_id}"),
             "POST",
             vec![
                 ("content-type", "application/json"),
@@ -464,7 +464,7 @@ async fn bots_webhooks_hmac_filters_online_push_offline_expiry_and_rotation() {
     // 4. Valid matching webhook while node is OFFLINE -> buffered
     let off_resp = h
         .call(
-            &format!("/api/webhooks/v1/{hook_id}"),
+            &format!("/api/public/webhooks/{hook_id}"),
             "POST",
             vec![
                 ("content-type", "application/json"),
@@ -485,7 +485,7 @@ async fn bots_webhooks_hmac_filters_online_push_offline_expiry_and_rotation() {
     let (node_cid, hello_frames) = connect_node_hello(&mut h, &node_auth, "gh.local", "pk_gh").await;
     assert!(hello_frames.iter().any(|f| f["type"] == "bot_sync"));
 
-    let drained = json_body(&h.get_auth("/api/node-sync/v1/bots", &node_auth).await);
+    let drained = json_body(&h.get_auth("/api/node/sync/bots", &node_auth).await);
     let delivs = drained["deliveries"].as_array().unwrap();
     assert_eq!(delivs.len(), 1);
     assert_eq!(delivs[0]["id"], off_deliv_id);
@@ -497,23 +497,23 @@ async fn bots_webhooks_hmac_filters_online_push_offline_expiry_and_rotation() {
 
     let ack = h
         .post_json(
-            &format!("/api/node-sync/v1/bots/deliveries/{off_deliv_id}/ack"),
+            &format!("/api/node/sync/bots/deliveries/{off_deliv_id}/ack"),
             vec![("authorization", &node_auth)],
             json!({ "status": "acked" }),
         )
         .await;
     assert_eq!(ack.status, 200);
     assert_eq!(json_body(&ack)["delivery"]["status"], "acked");
-    assert!(json_body(&ack)["delivery"]["ackedAt"].is_string());
+    assert!(json_body(&ack)["delivery"]["ackedAt"].is_i64());
 
     // After ack, no longer pending
-    let after_ack = json_body(&h.get_auth("/api/node-sync/v1/bots", &node_auth).await);
+    let after_ack = json_body(&h.get_auth("/api/node/sync/bots", &node_auth).await);
     assert!(after_ack["deliveries"].as_array().unwrap().is_empty());
 
     // 6. Valid matching webhook while node is ONLINE -> immediate WS `bot_webhook` push + status dispatched
     let on_resp = h
         .call(
-            &format!("/api/webhooks/v1/{hook_id}"),
+            &format!("/api/public/webhooks/{hook_id}"),
             "POST",
             vec![
                 ("content-type", "application/json"),
@@ -538,7 +538,7 @@ async fn bots_webhooks_hmac_filters_online_push_offline_expiry_and_rotation() {
 
     // 7. Advance clock past 7 days -> unacked dispatched delivery expires cleanly on next node sync!
     h.clock.advance(7 * 86_400_000 + 60_000);
-    let after_expiry = json_body(&h.get_auth("/api/node-sync/v1/bots", &node_auth).await);
+    let after_expiry = json_body(&h.get_auth("/api/node/sync/bots", &node_auth).await);
     assert!(after_expiry["deliveries"].as_array().unwrap().is_empty());
 
     let hist = json_body(&h.get(&format!("/api/v1/bots/{bot_id}/webhooks/{hook_id}/deliveries")).await);
@@ -560,7 +560,7 @@ async fn bots_webhooks_hmac_filters_online_push_offline_expiry_and_rotation() {
 
     assert_eq!(
         h.call(
-            &format!("/api/webhooks/v1/{hook_id}"),
+            &format!("/api/public/webhooks/{hook_id}"),
             "POST",
             vec![
                 ("content-type", "application/json"),
@@ -576,7 +576,7 @@ async fn bots_webhooks_hmac_filters_online_push_offline_expiry_and_rotation() {
     let good_sig2 = sign_sha256(&secret2, pr_body);
     assert_eq!(
         h.call(
-            &format!("/api/webhooks/v1/{hook_id}"),
+            &format!("/api/public/webhooks/{hook_id}"),
             "POST",
             vec![
                 ("content-type", "application/json"),
@@ -603,7 +603,7 @@ async fn bots_webhooks_hmac_filters_online_push_offline_expiry_and_rotation() {
     );
     assert_eq!(
         h.call(
-            &format!("/api/webhooks/v1/{hook_id}"),
+            &format!("/api/public/webhooks/{hook_id}"),
             "POST",
             vec![
                 ("content-type", "application/json"),
@@ -687,7 +687,7 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
     let sig = sign_sha256(&hook_secret, body);
     let deliv_id = json_body(
         &h.call(
-            &format!("/api/webhooks/v1/{hook_id}"),
+            &format!("/api/public/webhooks/{hook_id}"),
             "POST",
             vec![("content-type", "application/json"), ("x-pika-signature-256", &sig)],
             body.to_vec(),
@@ -698,15 +698,15 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
         .unwrap()
         .to_owned();
 
-    // 1. Auth boundaries: `pkn_` blocked on `/api/v1/bots`; unauth & `pko_` blocked on `/api/node-sync/v1/bots`
+    // 1. Auth boundaries: `pkn_` blocked on `/api/v1/bots`; unauth & `pko_` blocked on `/api/node/sync/bots`
     assert_eq!(h.get_auth("/api/v1/bots", &auth_a).await.status, 403);
-    assert_eq!(h.get("/api/node-sync/v1/bots").await.status, 401);
-    assert_eq!(h.get_auth("/api/node-sync/v1/bots", &auth_pko).await.status, 401);
+    assert_eq!(h.get("/api/node/sync/bots").await.status, 401);
+    assert_eq!(h.get_auth("/api/node/sync/bots", &auth_pko).await.status, 401);
 
     // 2. Node A syncs memory, creates & patches run (updating automation last_run_at/last_status), creates & patches need
     let mem_up = h
         .post_json(
-            &format!("/api/node-sync/v1/bots/{bot_a_id}/memory"),
+            &format!("/api/node/sync/bots/{bot_a_id}/memory"),
             vec![("authorization", &auth_a)],
             json!({ "memoryMd": "mem-v2", "saveUndo": true }),
         )
@@ -717,7 +717,7 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
 
     let run_create = h
         .post_json(
-            &format!("/api/node-sync/v1/bots/{bot_a_id}/runs"),
+            &format!("/api/node/sync/bots/{bot_a_id}/runs"),
             vec![("authorization", &auth_a)],
             json!({
                 "automationId": auto_a_id,
@@ -732,7 +732,7 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
 
     let run_patch = h
         .patch_json(
-            &format!("/api/node-sync/v1/bots/{bot_a_id}/runs/{run_id}"),
+            &format!("/api/node/sync/bots/{bot_a_id}/runs/{run_id}"),
             vec![("authorization", &auth_a)],
             json!({
                 "status": "succeeded",
@@ -744,15 +744,15 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
     assert_eq!(run_patch.status, 200);
     let rpj = json_body(&run_patch)["run"].clone();
     assert_eq!(rpj["status"], "succeeded");
-    assert!(rpj["finishedAt"].is_string());
+    assert!(rpj["finishedAt"].is_i64());
 
     let autos = json_body(&h.get(&format!("/api/v1/bots/{bot_a_id}/automations")).await);
     assert_eq!(autos["automations"][0]["lastStatus"], "succeeded");
-    assert!(autos["automations"][0]["lastRunAt"].is_string());
+    assert!(autos["automations"][0]["lastRunAt"].is_i64());
 
     let need_create = h
         .post_json(
-            &format!("/api/node-sync/v1/bots/{bot_a_id}/needs"),
+            &format!("/api/node/sync/bots/{bot_a_id}/needs"),
             vec![("authorization", &auth_a)],
             json!({
                 "runId": run_id,
@@ -769,7 +769,7 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
     // 3. Cross-node isolation: Node B CANNOT touch Bot A, its runs, its needs, or its deliveries!
     assert_eq!(
         h.post_json(
-            &format!("/api/node-sync/v1/bots/{bot_a_id}/memory"),
+            &format!("/api/node/sync/bots/{bot_a_id}/memory"),
             vec![("authorization", &auth_b)],
             json!({ "memoryMd": "hijack" }),
         )
@@ -779,7 +779,7 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
     );
     assert_eq!(
         h.post_json(
-            &format!("/api/node-sync/v1/bots/{bot_a_id}/runs"),
+            &format!("/api/node/sync/bots/{bot_a_id}/runs"),
             vec![("authorization", &auth_b)],
             json!({ "triggerKind": "cron" }),
         )
@@ -789,7 +789,7 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
     );
     assert_eq!(
         h.patch_json(
-            &format!("/api/node-sync/v1/bots/{bot_a_id}/runs/{run_id}"),
+            &format!("/api/node/sync/bots/{bot_a_id}/runs/{run_id}"),
             vec![("authorization", &auth_b)],
             json!({ "status": "failed" }),
         )
@@ -799,7 +799,7 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
     );
     assert_eq!(
         h.post_json(
-            &format!("/api/node-sync/v1/bots/{bot_a_id}/needs"),
+            &format!("/api/node/sync/bots/{bot_a_id}/needs"),
             vec![("authorization", &auth_b)],
             json!({ "kind": "question", "title": "hijack" }),
         )
@@ -809,7 +809,7 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
     );
     assert_eq!(
         h.patch_json(
-            &format!("/api/node-sync/v1/bots/{bot_a_id}/needs/{need_id}"),
+            &format!("/api/node/sync/bots/{bot_a_id}/needs/{need_id}"),
             vec![("authorization", &auth_b)],
             json!({ "status": "dismissed" }),
         )
@@ -820,7 +820,7 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
     // Node B also cannot overwrite Bot A's run/need ID via Bot B's route!
     assert_eq!(
         h.post_json(
-            &format!("/api/node-sync/v1/bots/{bot_b_id}/runs"),
+            &format!("/api/node/sync/bots/{bot_b_id}/runs"),
             vec![("authorization", &auth_b)],
             json!({ "id": run_id, "triggerKind": "cron" }),
         )
@@ -830,7 +830,7 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
     );
     assert_eq!(
         h.post_json(
-            &format!("/api/node-sync/v1/bots/{bot_b_id}/needs"),
+            &format!("/api/node/sync/bots/{bot_b_id}/needs"),
             vec![("authorization", &auth_b)],
             json!({ "id": need_id, "kind": "question", "title": "collision" }),
         )
@@ -840,7 +840,7 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
     );
     assert_eq!(
         h.post_json(
-            &format!("/api/node-sync/v1/bots/deliveries/{deliv_id}/ack"),
+            &format!("/api/node/sync/bots/deliveries/{deliv_id}/ack"),
             vec![("authorization", &auth_b)],
             json!({ "status": "acked" }),
         )
@@ -866,7 +866,7 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
     assert_eq!(resolved.status, 200);
     assert_eq!(json_body(&resolved)["need"]["status"], "resolved");
     assert_eq!(json_body(&resolved)["need"]["resolution"], "Merged!");
-    assert!(json_body(&resolved)["need"]["resolvedAt"].is_string());
+    assert!(json_body(&resolved)["need"]["resolvedAt"].is_i64());
     assert!(
         h.ws.take_inbox_json(&cid_a)
             .iter()
@@ -876,8 +876,8 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
     let open_after = json_body(&h.get(&format!("/api/v1/bots/{bot_a_id}/needs?status=open")).await);
     assert!(open_after["needs"].as_array().unwrap().is_empty());
 
-    // 5. GET /api/node-sync/v1/bots includes reconciled `needs[]` (with resolved status) and `prevMemoryMd`
-    let bundle_after_resolve = json_body(&h.get_auth("/api/node-sync/v1/bots", &auth_a).await);
+    // 5. GET /api/node/sync/bots includes reconciled `needs[]` (with resolved status) and `prevMemoryMd`
+    let bundle_after_resolve = json_body(&h.get_auth("/api/node/sync/bots", &auth_a).await);
     let synced_needs = bundle_after_resolve["needs"].as_array().unwrap();
     assert_eq!(synced_needs.len(), 1);
     assert_eq!(synced_needs[0]["id"], need_id);
@@ -891,7 +891,7 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
     // 6. Node-sync soulMd-only update preserves memoryMd & prevMemoryMd, and clearUndo clears hasUndo
     let soul_only = h
         .post_json(
-            &format!("/api/node-sync/v1/bots/{bot_a_id}/memory"),
+            &format!("/api/node/sync/bots/{bot_a_id}/memory"),
             vec![("authorization", &auth_a)],
             json!({ "soulMd": "# Updated Soul From Node", "saveUndo": false }),
         )
@@ -904,7 +904,7 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
 
     let clear_undo = h
         .post_json(
-            &format!("/api/node-sync/v1/bots/{bot_a_id}/memory"),
+            &format!("/api/node/sync/bots/{bot_a_id}/memory"),
             vec![("authorization", &auth_a)],
             json!({ "memoryMd": "", "saveUndo": false, "clearUndo": true }),
         )
@@ -912,7 +912,7 @@ async fn bots_pkn_isolation_runs_needs_and_resolution() {
     assert_eq!(clear_undo.status, 200, "clearUndo sync: {}", body_str(&clear_undo));
     assert_eq!(json_body(&clear_undo)["bot"]["hasUndo"], false);
 
-    let bundle_after_undo = json_body(&h.get_auth("/api/node-sync/v1/bots", &auth_a).await);
+    let bundle_after_undo = json_body(&h.get_auth("/api/node/sync/bots", &auth_a).await);
     assert_eq!(bundle_after_undo["bots"][0]["hasUndo"], false);
     assert!(bundle_after_undo["bots"][0].get("prevMemoryMd").is_none());
 }
@@ -1036,7 +1036,7 @@ async fn bots_crud_and_node_sync_enforce_protocol_schema_parity() {
     // Node-sync rejects unsafe workerBranch (leading '-') and >32 KiB need metadata
     let bad_branch = h
         .post_json(
-            &format!("/api/node-sync/v1/bots/{bot_id}/runs"),
+            &format!("/api/node/sync/bots/{bot_id}/runs"),
             vec![("authorization", &node_auth)],
             json!({ "triggerKind": "cron", "workerBranch": "-leading-dash" }),
         )
@@ -1046,7 +1046,7 @@ async fn bots_crud_and_node_sync_enforce_protocol_schema_parity() {
 
     let huge_meta = h
         .post_json(
-            &format!("/api/node-sync/v1/bots/{bot_id}/needs"),
+            &format!("/api/node/sync/bots/{bot_id}/needs"),
             vec![("authorization", &node_auth)],
             json!({
                 "kind": "proposal",

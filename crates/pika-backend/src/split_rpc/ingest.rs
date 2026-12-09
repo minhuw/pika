@@ -5,7 +5,7 @@
 use pika_core::catalog::{self, ObjectIntentRow};
 use pika_core::ingest::{
     Batch, BatchResponse, CommitOutcome, IngestHeadQuery, IngestPlan, PrepareOutcome,
-    PreparedBatch, commit_batch_tx, document_run, execute_ingest, plan_ingest_queries,
+    PreparedBatch, commit_batch_tx, execute_ingest, plan_ingest_queries,
 };
 use pika_core::pricing::PriceTable;
 use pika_core::traits::{Clock, IdGen, Meta, Objects, QueryTag, SqlReadTagExt, SqlTxTagExt, ZstdCodec};
@@ -25,8 +25,6 @@ use super::common::downcast_core_err;
 pub struct IngestHeadsReq {
     #[serde(default)]
     pub streams: Vec<IngestHeadQuery>,
-    #[serde(default)]
-    pub doc_herder_keys: Vec<String>,
 }
 
 impl IngestHeadsReq {
@@ -41,12 +39,6 @@ impl IngestHeadsReq {
                     has_lines: !s.lines.is_empty(),
                 })
                 .collect(),
-            doc_herder_keys: batch
-                .documents
-                .iter()
-                .filter_map(document_run)
-                .map(|run| pika_core::gc::herder_stream_key(&run))
-                .collect(),
         }
     }
 }
@@ -55,12 +47,7 @@ impl IngestHeadsReq {
 pub fn do_ingest_heads<M: Meta>(meta: &M, req: &IngestHeadsReq) -> CoreResult<IngestPlan> {
     meta.read(|r| {
         let rt = r.tagged(QueryTag::IngestCommit);
-        Ok(plan_ingest_queries(
-            &rt,
-            &req.streams,
-            &req.doc_herder_keys,
-            DO_MAX_SQL_LIMIT,
-        )?)
+        Ok(plan_ingest_queries(&rt, &req.streams, DO_MAX_SQL_LIMIT)?)
     })
     .map_err(downcast_core_err)
 }
@@ -204,7 +191,7 @@ pub async fn do_commit_batch<M: Meta>(
     }
 }
 
-/// Incremental SHA-256 hex digest helper for streaming `PUT /api/ingest/v1/stage-line` in `EdgeWorker`.
+/// Incremental SHA-256 hex digest helper for streaming `PUT /api/node/ingest/stage-line` in `EdgeWorker`.
 pub struct StreamingSha256(sha2::Sha256);
 
 impl Default for StreamingSha256 {

@@ -1,5 +1,5 @@
 //! HTTP dispatchers for Bot owner routes (`/api/v1/bots/*`), node-sync routes
-//! (`/api/node-sync/v1/bots/*`), and public signed webhook ingest (`/api/webhooks/v1/:hookId`).
+//! (`/api/node/sync/bots/*`), and public signed webhook ingest (`/api/public/webhooks/:hookId`).
 
 use pika_core::traits::{Meta, Objects, ZstdCodec};
 use serde_json::{Value, json};
@@ -85,7 +85,7 @@ where
     }
 }
 
-/// Public signed webhook ingest (`POST /api/webhooks/v1/:hookId`, constant-time HMAC-SHA256).
+/// Public signed webhook ingest (`POST /api/public/webhooks/:hookId`, constant-time HMAC-SHA256).
 pub(super) fn handle_webhook_ingest_route<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
     req: &HttpRequest,
@@ -97,7 +97,7 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
-    let Some(hook_raw) = path.strip_prefix("/api/webhooks/v1/") else {
+    let Some(hook_raw) = path.strip_prefix("/api/public/webhooks/") else {
         return HttpResponse::err(404, "not_found").with_no_store();
     };
     if !is_single_segment(hook_raw) {
@@ -124,7 +124,7 @@ where
     }
 }
 
-/// Node-authenticated Bot sync routes (`/api/node-sync/v1/bots*`, strictly `Bearer pkn_`).
+/// Node-authenticated Bot sync routes (`/api/node/sync/bots*`, strictly `Bearer pkn_`).
 pub(super) fn handle_node_bot_sync_routes<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
     req: &HttpRequest,
@@ -143,7 +143,7 @@ where
         authenticate_node_pkn(env.meta, req.header("authorization"))
             .map_err(|e| map_auth_err(e).with_no_store())
     );
-    let sub = strip_api_prefix(path, "/api/node-sync/v1/bots");
+    let sub = strip_api_prefix(path, "/api/node/sync/bots");
     let method = req.method.as_str();
 
     if sub == "/" {

@@ -587,16 +587,7 @@ pub fn handle_get_telemetry<M: Meta>(
             let staged_b = tc_row.get_i64(0)?.max(0) as u64;
             unmeasured = unmeasured.saturating_add(tc_row.get_i64(1)?.max(0) as u64);
 
-            let doc_row = r
-                .query_opt(
-                    "SELECT COALESCE(SUM(object_bytes), 0),
-                            COALESCE(SUM(CASE WHEN object_key IS NOT NULL AND object_bytes = 0 THEN 1 ELSE 0 END), 0)
-                     FROM documents",
-                    &[],
-                )?
-                .expect("aggregate row");
-            let doc_b = doc_row.get_i64(0)?.max(0) as u64;
-            unmeasured = unmeasured.saturating_add(doc_row.get_i64(1)?.max(0) as u64);
+            let doc_b = 0u64;
 
             let raw_b = r
                 .query_opt("SELECT COALESCE(SUM(length), 0) FROM streams", &[])?

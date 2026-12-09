@@ -1,7 +1,6 @@
 use pika_core::catalog::{ObjectIntentRow, insert_object_intents};
 use pika_core::ingest::{
-    Batch, CommitOutcome, DocumentBatch, PrepareOutcome, StreamBatch, commit_batch_tx,
-    prepare_batch,
+    Batch, CommitOutcome, PrepareOutcome, StreamBatch, commit_batch_tx, prepare_batch,
 };
 use pika_core::object_writer::BufferedObjectWriter;
 use pika_core::traits::{Meta, Objects, SqlVal, ZstdCodec};
@@ -48,6 +47,10 @@ pub struct IngestStreamWire {
     pub path: Option<String>,
     #[serde(default)]
     pub meta: Option<Value>,
+    #[serde(default)]
+    pub goal_md: Option<String>,
+    #[serde(default)]
+    pub plan_md: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -57,8 +60,6 @@ pub struct IngestBatchWire {
     pub client: Option<Value>,
     #[serde(default)]
     pub streams: Vec<IngestStreamWire>,
-    #[serde(default)]
-    pub documents: Vec<DocumentBatch>,
 }
 
 fn is_gzip_encoded(req: &HttpRequest) -> bool {
@@ -67,7 +68,7 @@ fn is_gzip_encoded(req: &HttpRequest) -> bool {
         .unwrap_or(false)
 }
 
-/// `PUT /api/ingest/v1/stage-line` (`Bearer pkn_`, RFC-007 §3.1.2):
+/// `PUT /api/node/ingest/stage-line` (`Bearer pkn_`, RFC-007 §3.1.2):
 /// Streams up to `32 MiB` raw (optional gzip with byte-by-byte output cap) straight into
 /// `u/<uid>/staging/<ulid>` via `BufferedObjectWriter`, returning `{ stagedKey, rawBytes, sha256 }`.
 pub(super) async fn handle_stage_line_route<M, O, Z, T>(
@@ -198,7 +199,7 @@ pub async fn resolve_staged_batch<O: Objects>(
     uid: &str,
     wire_batch: IngestBatchWire,
 ) -> Result<(Batch, bool), Box<HttpResponse>> {
-    // Resolve any `stagedLines` uploaded via `PUT /api/ingest/v1/stage-line`.
+    // Resolve any `stagedLines` uploaded via `PUT /api/node/ingest/stage-line`.
     let staging_prefix = format!("u/{uid}/staging/");
     let mut has_staged_lines = false;
     let mut resolved_streams = Vec::with_capacity(wire_batch.streams.len());
@@ -233,6 +234,8 @@ pub async fn resolve_staged_batch<O: Objects>(
             lines,
             path: s.path,
             meta: s.meta,
+            goal_md: s.goal_md,
+            plan_md: s.plan_md,
         });
     }
 
@@ -240,7 +243,6 @@ pub async fn resolve_staged_batch<O: Objects>(
         Batch {
             client: wire_batch.client,
             streams: resolved_streams,
-            documents: wire_batch.documents,
         },
         has_staged_lines,
     ))

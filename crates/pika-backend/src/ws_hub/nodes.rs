@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pika_core::catalog::{
     delete_node_channel, delete_pending_node_delete, get_node_channel, upsert_node_channel,
@@ -9,13 +9,13 @@ use pika_core::util::{base64url_encode, format_iso_ms, sha256_hex};
 use pika_core::ws_state::NodeChannelRow;
 use serde_json::{Value, json};
 
+use super::agents::{parse_session_ids_json, reconcile_project_room_tx};
 use super::helpers::{
     consume_ws_rate_limit, random_bytes, send_json, send_to_node_conns, send_unsupported_msg,
     set_opt, val_str_list,
 };
 use super::lifecycle::on_ws_close;
 use super::rooms::detach_session_from_rooms_tx;
-use super::agents::reconcile_project_room_tx;
 use super::{
     HubHttpError, NODE_MAX_CHANNELS, NODE_MAX_FRAME_BYTES, NODE_OPEN_RATE_PER_MIN,
     WS_CLOSE_BAD_FRAME, WS_CLOSE_FORBIDDEN, WS_CLOSE_GONE, WS_CLOSE_RATE_LIMITED, WsAttachment,
@@ -33,7 +33,7 @@ fn build_nodes_list_json<M: Meta>(
         if exclude_conn.is_some_and(|ex| ex == cid) {
             continue;
         }
-        if a.kind == WsKind::NodeAgent
+        if a.kind == WsKind::Node
             && a.hello_done
             && let Some(nid) = a.node_id
         {
@@ -114,7 +114,7 @@ pub fn push_pending_node_deletes(
         "sessionIds": session_ids,
     })
     .to_string();
-    send_to_node_conns(transport, node_id, WsKind::NodeAgent, &frame)
+    send_to_node_conns(transport, node_id, WsKind::Node, &frame)
 }
 
 pub fn broadcast_nodes_to_browsers<M: Meta>(meta: &M, transport: &dyn WsTransport) {
@@ -130,13 +130,13 @@ pub fn broadcast_magpie_sync_to_nodes(transport: &dyn WsTransport, revision: u64
     })
     .to_string();
     for (cid, att) in transport.list_conns() {
-        if att.kind == WsKind::NodeAgent && att.hello_done {
+        if att.kind == WsKind::Node && att.hello_done {
             transport.send_text(&cid, &frame);
         }
     }
 }
 
-/// Pushes a non-fatal `bot_sync` invalidation frame to a target node's active `NodeAgent` socket(s).
+/// Pushes a non-fatal `bot_sync` invalidation frame to a target node's active `Node` socket(s).
 pub fn push_bot_sync_to_node(
     transport: &dyn WsTransport,
     node_id: &str,
@@ -150,10 +150,10 @@ pub fn push_bot_sync_to_node(
     if let Some(rev) = revision {
         frame["revision"] = json!(rev);
     }
-    send_to_node_conns(transport, node_id, WsKind::NodeAgent, &frame.to_string())
+    send_to_node_conns(transport, node_id, WsKind::Node, &frame.to_string())
 }
 
-/// Pushes a non-fatal `bot_webhook` delivery frame immediately to an online host node's `NodeAgent` socket.
+/// Pushes a non-fatal `bot_webhook` delivery frame immediately to an online host node's `Node` socket.
 pub fn push_bot_webhook_to_node(
     transport: &dyn WsTransport,
     node_id: &str,
@@ -164,7 +164,7 @@ pub fn push_bot_webhook_to_node(
         "delivery": delivery,
     })
     .to_string();
-    send_to_node_conns(transport, node_id, WsKind::NodeAgent, &frame)
+    send_to_node_conns(transport, node_id, WsKind::Node, &frame)
 }
 
 pub(super) fn broadcast_nodes_to_browsers_excluding<M: Meta>(
@@ -302,7 +302,7 @@ pub(super) fn handle_node_ws_frame<M: Meta>(
             let mut agent_conns: Vec<(String, WsAttachment)> = transport
                 .list_conns_with_tag(&format!("node:{node_id}"))
                 .into_iter()
-                .filter(|(_, a)| a.kind == WsKind::NodeAgent && a.hello_done)
+                .filter(|(_, a)| a.kind == WsKind::Node && a.hello_done)
                 .collect();
             // Prefer the newest accepted connection so a closing/stale socket from a rapid
             // reconnect never steals channel opens.
@@ -417,7 +417,7 @@ pub(super) fn handle_node_ws_frame<M: Meta>(
             transport.send_text(&target, &val.to_string());
         }
         "pending_deletes_ack" => {
-            if att.kind != WsKind::NodeAgent {
+            if att.kind != WsKind::Node {
                 return Ok(());
             }
             let Some(ref node_id) = att.node_id else {
@@ -518,17 +518,19 @@ pub fn http_node_delete_at<M: Meta>(
             "SELECT DISTINCT project_key FROM node_agents WHERE node_id = ?1 AND project_key IS NOT NULL",
             sql_params!(node_id),
         )?;
-        let node_sids = tx.query_col::<String>(
-            "SELECT session_id FROM agent_sessions WHERE node_id = ?1",
+        let mut node_sids: BTreeSet<String> = BTreeSet::new();
+        for row in tx.query(
+            "SELECT current_session_id, session_ids_json FROM node_agents WHERE node_id = ?1",
             sql_params!(node_id),
-        )?;
+        )? {
+            if let Some(cur) = row.get_opt_str(0)?.filter(|s| !s.is_empty()) {
+                node_sids.insert(cur.to_owned());
+            }
+            node_sids.extend(parse_session_ids_json(row.get_opt_str(1)?));
+        }
         for sid in &node_sids {
             detach_session_from_rooms_tx(tx, sid)?;
         }
-        tx.execute(
-            "DELETE FROM agent_sessions WHERE node_id = ?1",
-            sql_params!(node_id),
-        )?;
         tx.execute(
             "DELETE FROM node_agents WHERE node_id = ?1",
             sql_params!(node_id),

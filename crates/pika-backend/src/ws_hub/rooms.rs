@@ -60,17 +60,17 @@ pub(super) fn upsert_room_member_tx(
     m: &RoomMemberUpsert<'_>,
 ) -> anyhow::Result<()> {
     let sql = if m.update_on_conflict {
-        "INSERT INTO relay_room_members (room, session_id, device, name, title, project, model, cwd, joined_at) \
+        "INSERT INTO relay_room_members (room, session_id, node_id, name, title, project, model, cwd, joined_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
          ON CONFLICT(room, session_id) DO UPDATE SET \
-         device = COALESCE(excluded.device, relay_room_members.device), \
+         node_id = COALESCE(excluded.node_id, relay_room_members.node_id), \
          name = COALESCE(excluded.name, relay_room_members.name), \
          title = COALESCE(excluded.title, relay_room_members.title), \
          project = COALESCE(excluded.project, relay_room_members.project), \
          model = COALESCE(excluded.model, relay_room_members.model), \
          cwd = COALESCE(excluded.cwd, relay_room_members.cwd)"
     } else {
-        "INSERT INTO relay_room_members (room, session_id, device, name, title, project, model, cwd, joined_at) \
+        "INSERT INTO relay_room_members (room, session_id, node_id, name, title, project, model, cwd, joined_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
          ON CONFLICT(room, session_id) DO NOTHING"
     };
@@ -99,7 +99,7 @@ fn collect_room_rep_conns_tx(
     let mut conns: BTreeSet<String> = tx
         .query_col::<String>(
             "SELECT o.conn_id FROM relay_room_members m \
-             JOIN relay_online o ON o.session_id = m.session_id \
+             JOIN relay_presence o ON o.session_id = m.session_id AND o.conn_id IS NOT NULL \
              WHERE m.room = ?1",
             sql_params!(room),
         )?
@@ -107,7 +107,7 @@ fn collect_room_rep_conns_tx(
         .collect();
     if let Some(sid) = extra_sid
         && let Some(cid) = tx.query_scalar::<String>(
-            "SELECT conn_id FROM relay_online WHERE session_id = ?1",
+            "SELECT conn_id FROM relay_presence WHERE session_id = ?1 AND conn_id IS NOT NULL",
             sql_params!(sid),
         )?
     {
@@ -273,14 +273,14 @@ fn parse_room_message_row(
 
 fn query_room_members_json_tx(tx: &dyn MetaRead, room: &str) -> anyhow::Result<Vec<Value>> {
     tx.query_map(
-        "SELECT m.session_id, COALESCE(o.device, m.device), \
-         COALESCE(d.name, COALESCE(o.device, m.device)), \
+        "SELECT m.session_id, COALESCE(o.node_id, m.node_id), \
+         COALESCE(d.name, COALESCE(o.node_id, m.node_id)), \
          COALESCE(o.name, m.name), COALESCE(o.title, m.title), \
          COALESCE(o.project, m.project), COALESCE(o.model, m.model), \
          m.joined_at, o.busy, COALESCE(NULLIF(o.cwd, ''), NULLIF(m.cwd, '')) \
          FROM relay_room_members m \
-         LEFT JOIN relay_online o ON o.session_id = m.session_id \
-         LEFT JOIN nodes d ON d.id = COALESCE(o.device, m.device) \
+         LEFT JOIN relay_presence o ON o.session_id = m.session_id AND o.conn_id IS NOT NULL \
+         LEFT JOIN nodes d ON d.id = COALESCE(o.node_id, m.node_id) \
          WHERE m.room = ?1 ORDER BY m.joined_at ASC, m.session_id ASC",
         sql_params!(room),
         parse_room_member_row,
@@ -665,7 +665,7 @@ pub fn http_relay_room_member_apply<M: Meta>(
     let (detail, rep_changed, notify_conns) = meta
         .tx(|tx| -> anyhow::Result<MemberApplyOutcome> {
             let member_row = tx.query_opt(
-                "SELECT device FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
+                "SELECT node_id FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
                 sql_params!(&clean_room, &sid),
             )?;
             let already_member = member_row.is_some();

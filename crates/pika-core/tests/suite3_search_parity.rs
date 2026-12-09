@@ -544,7 +544,10 @@ async fn suite3_unlimited_match_set_parity_vs_sqlite_fts5_oracle() {
                 .into_iter()
                 .collect(),
             )?;
-            tx.execute("INSERT OR REPLACE INTO session_hidden (sid) VALUES (?1)", &[SqlVal::Int(3)])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO hidden_sessions (id, hidden_at) VALUES (?1, ?2)",
+                &[SqlVal::Text("s3".into()), SqlVal::Int(1_000)],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -830,7 +833,6 @@ async fn suite3_group_session_visibility_stopped_root_of_exclude_and_400_validat
             seed_session(tx, 1, "R", Some("pub"), Some("Root"), None, 10_000, 2)?;
             seed_session(tx, 2, "C", Some("priv"), Some("Child"), Some("R"), 20_000, 2)?;
             seed_session(tx, 3, "G", Some("pub"), Some("Grandchild"), Some("C"), 30_000, 5)?;
-            tx.execute("INSERT OR REPLACE INTO session_hidden (sid) VALUES (?1)", &[SqlVal::Int(2)])?;
             let mut docs: Vec<_> = (0..5u32)
                 .map(|seq| make_search_doc(30_000 + i64::from(seq), 3, seq, 0, SearchKind::Assistant, None, "visibility boundary token"))
                 .collect();
@@ -1057,7 +1059,7 @@ fn suite3_memory_search_bm25_and_sqlite_fts5_parity() {
         ("alpha optimizer", "\"alpha\" \"optimizer\""),
         ("alpha zzznonexistent", "\"alpha\" OR \"zzznonexistent\""),
     ] {
-        let res = search_memory_in_ram(vec![MemoryScope::user()], notes.clone(), "dev-1", &MemorySearchQuery { q, ..Default::default() }).unwrap();
+        let res = search_memory_in_ram(vec![MemoryScope::user()], notes.clone(), &MemorySearchQuery { q, ..Default::default() }).unwrap();
         assert_eq!(res.mode, "lexical");
         let sqlite_ids: Vec<String> = conn
             .prepare(&format!("SELECT id FROM mem_fts WHERE mem_fts MATCH '{fts_q}' ORDER BY bm25(mem_fts, 1.0, 1.0, 1.0) ASC, id ASC"))
@@ -1069,15 +1071,15 @@ fn suite3_memory_search_bm25_and_sqlite_fts5_parity() {
         assert_eq!(res.notes.iter().map(|n| n.id.clone()).collect::<Vec<_>>(), sqlite_ids);
     }
 
-    let sub_res = search_memory_in_ram(vec![MemoryScope::user()], notes, "dev-1", &MemorySearchQuery { q: "camelcasesub", ..Default::default() }).unwrap();
+    let sub_res = search_memory_in_ram(vec![MemoryScope::user()], notes, &MemorySearchQuery { q: "camelcasesub", ..Default::default() }).unwrap();
     assert_eq!(sub_res.mode, "substring");
     assert_eq!(sub_res.notes.len(), 1);
     assert_eq!(sub_res.notes[0].id, "m4");
 
     let meta = RusqliteMeta::in_memory_initialized().unwrap();
-    assert!(meta.read(|r| Ok(load_memory_search_inputs(r, "dev-1", None, None)?)).unwrap().1.is_empty());
+    assert!(meta.read(|r| Ok(load_memory_search_inputs(r, None, None)?)).unwrap().1.is_empty());
     let bad_limit = meta
-        .read(|r| Ok(search_memory(r, "dev-1", &MemorySearchQuery { q: "x", limit: Some(0), ..Default::default() })))
+        .read(|r| Ok(search_memory(r, &MemorySearchQuery { q: "x", limit: Some(0), ..Default::default() })))
         .unwrap()
         .unwrap_err();
     assert_eq!(bad_limit.http_status(), 400);

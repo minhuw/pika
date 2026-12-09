@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use pika_core::catalog::{self, get_published_projects, set_published_projects};
+use pika_core::catalog::{self, HIDDEN_SESSION_IDS_SQL, get_published_projects, set_published_projects};
 use pika_core::sql_params;
 use pika_core::traits::{Clock, Meta, MetaRead, MetaReadExt};
 use pika_core::util;
@@ -37,16 +37,16 @@ fn build_publishing_tx(tx: &dyn MetaRead) -> anyhow::Result<Publishing> {
     let selected = get_published_projects(tx)?;
     // Group strictly by canonical `project_key`. Conversations (`project_key IS NULL`) are excluded.
     let mut entries: BTreeMap<String, (String, i64, i64)> = BTreeMap::new();
-    for r in tx.query(
+    let pub_sql = format!(
         "SELECT project_key,
                 MAX(COALESCE(NULLIF(project, ''), project_key)) AS label,
                 COUNT(*) AS total_cnt,
-                SUM(CASE WHEN EXISTS (SELECT 1 FROM session_hidden h WHERE h.sid = sessions.sid) THEN 1 ELSE 0 END) AS hidden_cnt
+                SUM(CASE WHEN sessions.id IN ({HIDDEN_SESSION_IDS_SQL}) THEN 1 ELSE 0 END) AS hidden_cnt
          FROM sessions
          WHERE project_key IS NOT NULL AND project_key <> ''
-         GROUP BY project_key",
-        &[],
-    )? {
+         GROUP BY project_key"
+    );
+    for r in tx.query(&pub_sql, &[])? {
         let pkey = r.get_str(0)?.to_owned();
         let label = r
             .get_opt_str(1)?
@@ -138,7 +138,7 @@ pub struct AdoptLocalProjectResponse {
 }
 
 /// Atomically rebinds a canonical local project key (`local:<nodeId>:<sha256_16(root)>`) to a
-/// canonical repository key (`repo:<normalized-url>`), persisting `project_key_rebinds` so future
+/// canonical repository key (`repo:<normalized-url>`), persisting `projects.rebound_to` so future
 /// ingest and `pika reindex` remain consistent (RFC-008 §4.1.2).
 pub fn handle_adopt_local_project<M: Meta>(
     meta: &M,
@@ -160,9 +160,30 @@ pub fn handle_adopt_local_project<M: Meta>(
         catalog::upsert_project_key_rebind(tx, &from_key, &to_key, now_ms)?;
         // Collapse any existing chains pointing to `from_key`.
         tx.execute(
-            "UPDATE project_key_rebinds SET to_key = ?2, rebound_at = ?3 WHERE to_key = ?1",
+            "UPDATE projects SET rebound_to = ?2, updated_at = ?3 WHERE rebound_to = ?1",
             sql_params!(&from_key, &to_key, now_ms),
         )?;
+        // Carry over workspace pin if `from_key` was pinned in the workspace sidebar.
+        if let Some(old_ws) = tx.query_opt(
+            "SELECT name, collapsed FROM projects WHERE key = ?1 AND in_workspace = 1",
+            sql_params!(&from_key),
+        )? {
+            let old_name = old_ws.get_opt_str(0)?.map(str::to_owned);
+            let old_collapsed = old_ws.get_i64(1)?;
+            tx.execute(
+                "INSERT INTO projects (key, name, collapsed, in_workspace, published, updated_at)
+                 VALUES (?1, ?2, ?3, 1, 0, ?4)
+                 ON CONFLICT(key) DO UPDATE SET
+                    in_workspace = 1,
+                    name = COALESCE(projects.name, excluded.name),
+                    updated_at = excluded.updated_at",
+                sql_params!(&to_key, old_name.as_deref(), old_collapsed, now_ms),
+            )?;
+            tx.execute(
+                "UPDATE projects SET in_workspace = 0, updated_at = ?2 WHERE key = ?1",
+                sql_params!(&from_key, now_ms),
+            )?;
+        }
 
         let rebound_sessions = tx.execute(
             "UPDATE sessions SET project_key = ?2 WHERE project_key = ?1",
@@ -302,7 +323,7 @@ pub fn handle_list_adopt_candidates<M: Meta>(meta: &M) -> Result<Value, ReadErro
         // Also inspect ingested coding sessions so pure CLI `git remote add origin ...` flows
         // surface an Adopt Local Project hint even before `agent.upsert` arrives.
         sources.extend(tx.query_map(
-            "SELECT DISTINCT device, cwd, project_key, project
+            "SELECT DISTINCT node_id, cwd, project_key, project
              FROM sessions
              WHERE kind = 'agent' AND project_key LIKE 'repo:%'
                AND cwd IS NOT NULL AND cwd <> ''
@@ -325,7 +346,7 @@ pub fn handle_list_adopt_candidates<M: Meta>(meta: &M) -> Result<Value, ReadErro
             let from_key = util::local_project_key(&node_id, &project_root);
             if !seen.insert((from_key.clone(), to_key.clone()))
                 || tx.exists(
-                    "SELECT 1 FROM project_key_rebinds WHERE from_key = ?1",
+                    "SELECT 1 FROM projects WHERE key = ?1 AND rebound_to IS NOT NULL",
                     sql_params!(&from_key),
                 )?
             {

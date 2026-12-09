@@ -153,7 +153,7 @@ pub async fn handle_http_request_with_ctx<M: Meta, O: Objects, Z: ZstdCodec, T: 
     }
 
     let is_public_path = matches_route_prefix(path_norm, "/public")
-        || matches_route_prefix(path_norm, "/api/public/v1");
+        || matches_route_prefix(path_norm, "/api/public");
     if is_public_path {
         // RFC-006 §3.3.1: strip `Server-Timing` completely on `/public/*`.
         resp.headers
@@ -201,54 +201,43 @@ where
     if method == "GET" && path == "/api/health" {
         return (admin::handle_health_route(env, req), effects);
     }
-    if method == "PUT" && path == "/api/ingest/v1/stage-line" {
+    // Namespace 1: `/api/node/*` (all node-daemon endpoints)
+    if path == "/api/node/ws" {
+        return (
+            ws_routes::handle_node_ws_connect(env, req, &mut effects),
+            effects,
+        );
+    }
+    if method == "POST" && path == "/api/node/join" {
+        return (ws_routes::handle_node_join_route(env, req), effects);
+    }
+    if method == "PUT" && path == "/api/node/ingest/stage-line" {
         return (ingest::handle_stage_line_route(env, req).await, effects);
     }
-    if method == "POST" && path == "/api/ingest/v1/batch" {
+    if method == "POST" && path == "/api/node/ingest/batch" {
         let resp = ingest::handle_ingest_route(env, req, &mut effects).await;
         return (resp, effects);
     }
-    if method == "POST" && path == "/api/v1/nodes/join" {
-        return (ws_routes::handle_node_join_route(env, req), effects);
-    }
-    if (method == "GET" && path == "/api/node-sync/v1/magpie")
-        || (method == "POST" && path == "/api/node-sync/v1/magpie/ack")
+    if (method == "GET" && path == "/api/node/sync/magpie")
+        || (method == "POST" && path == "/api/node/sync/magpie/ack")
     {
         return (admin::handle_node_magpie_sync_route(env, req), effects);
     }
-    if matches_route_prefix(path, "/api/node-sync/v1/bots") {
+    if matches_route_prefix(path, "/api/node/sync/bots") {
         return (bot_routes::handle_node_bot_sync_routes(env, req, path), effects);
     }
-    if matches_route_prefix(path, "/api/webhooks/v1") {
+    if matches_route_prefix(path, "/api/node/agent") {
+        if !env.worker_cfg.agent_enabled {
+            return (HttpResponse::err(404, "not_found").with_no_store(), effects);
+        }
+        let resp = memory_routes::handle_agent_routes(env, req, path, &mut effects).await;
+        return (resp.with_no_store(), effects);
+    }
+    // Namespace 2: `/api/public/*` (unauthenticated gallery + HMAC-signed bot webhooks)
+    if matches_route_prefix(path, "/api/public/webhooks") {
         return (bot_routes::handle_webhook_ingest_route(env, req, path), effects);
     }
-    if path == "/auth/client/authorize" {
-        return (auth_routes::handle_pkce_authorize_route(env, req), effects);
-    }
-    if method == "POST" && path == "/api/v1/auth/clients/token" {
-        return (auth_routes::handle_pkce_token_exchange_route(env, req), effects);
-    }
-    if path == "/api/relay/v2/connect" {
-        if !env.worker_cfg.relay_enabled {
-            return (HttpResponse::err(404, "relay_disabled"), effects);
-        }
-        return (
-            ws_routes::handle_relay_v2_ws_connect(env, req, &mut effects),
-            effects,
-        );
-    }
-    if path == "/api/node/v1/connect" {
-        return (
-            ws_routes::handle_node_agent_ws_connect(env, req, &mut effects),
-            effects,
-        );
-    }
-    if path == "/api/v1/node/connect" {
-        let resp = ws_routes::handle_node_browser_ws_connect(env, req, &mut effects);
-        return (resp, effects);
-    }
-
-    if matches_route_prefix(path, "/api/public/v1") {
+    if matches_route_prefix(path, "/api/public") {
         if !env.worker_cfg.public_enabled {
             return (HttpResponse::err(404, "not_found").with_no_store(), effects);
         }
@@ -257,13 +246,17 @@ where
             read_routes::handle_public_routes(env, &mount_base, req, path, &mut effects).await;
         return (resp.with_no_store(), effects);
     }
-
-    if matches_route_prefix(path, "/api/agent/v1") {
-        if !env.worker_cfg.agent_enabled {
-            return (HttpResponse::err(404, "not_found").with_no_store(), effects);
-        }
-        let resp = memory_routes::handle_agent_routes(env, req, path, &mut effects).await;
-        return (resp.with_no_store(), effects);
+    // Namespace 3: `/auth/*` (Desktop PKCE authorization)
+    if path == "/auth/client/authorize" {
+        return (auth_routes::handle_pkce_authorize_route(env, req), effects);
+    }
+    if method == "POST" && path == "/auth/clients/token" {
+        return (auth_routes::handle_pkce_token_exchange_route(env, req), effects);
+    }
+    // Namespace 4: `/api/v1/*` (Owner API + browser E2E WS)
+    if path == "/api/v1/node/connect" {
+        let resp = ws_routes::handle_node_browser_ws_connect(env, req, &mut effects);
+        return (resp, effects);
     }
 
     if path == "/api/v1/me" {

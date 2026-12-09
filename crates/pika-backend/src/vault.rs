@@ -363,7 +363,7 @@ fn online_node_ids(transport: &dyn WsTransport) -> HashSet<String> {
         .list_conns()
         .into_iter()
         .filter_map(|(_, att)| {
-            if att.kind == WsKind::NodeAgent && att.hello_done {
+            if att.kind == WsKind::Node && att.hello_done {
                 att.node_id
             } else {
                 None

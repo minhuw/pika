@@ -46,19 +46,22 @@ pub use bots::{
 };
 pub use ddl::{CATALOG_SCHEMA_SQL, NON_DERIVED_TABLES, REINDEX_CLEAR_TABLES};
 pub use nodes::{
-    JoinTicketRow, NodeRow, OwnerTokenRow, PendingNodeDeleteRow, channels_for_owner_token,
-    claim_join_ticket, delete_node_channel, delete_node_channels_for_conn, delete_owner_token,
-    delete_pending_node_delete, delete_relay_online, delete_ws_rate_limit, get_join_ticket,
+    JoinTicketRow, NodeRow, OwnerTokenRow, PendingNodeDeleteRow, PkceCodeRow, RateLimitRow,
+    channels_for_owner_token, check_rate_limit, claim_join_ticket, consume_rate_limit,
+    delete_node_channel, delete_node_channels_for_conn, delete_owner_token,
+    delete_pending_node_delete, delete_rate_limit, delete_relay_presence, get_join_ticket,
     get_node_by_id, get_node_by_token_hash, get_node_channel, get_owner_token_by_hash,
-    get_relay_online, get_ws_rate_limit, insert_join_ticket, insert_node, insert_owner_token,
-    insert_pending_node_delete, list_pending_node_deletes, list_relay_remembered,
-    online_conns_for_token_hash, prune_expired_join_tickets, prune_relay_remembered,
-    sweep_expired_archived_project_rooms, touch_owner_token, upsert_node_channel,
-    upsert_relay_online, upsert_relay_remembered, upsert_ws_rate_limit,
+    get_rate_limit, get_relay_presence, insert_join_ticket, insert_node, insert_owner_token,
+    insert_pending_node_delete, insert_pkce_code, list_pending_node_deletes,
+    list_relay_remembered, mark_relay_conn_offline, mark_relay_presence_offline,
+    online_conns_for_token_hash, prune_expired_join_tickets, prune_expired_pkce_codes,
+    prune_rate_limits_with_prefix, prune_relay_remembered, record_rate_limit_hit,
+    sweep_expired_archived_project_rooms, take_pkce_code, touch_owner_token, upsert_node_channel,
+    upsert_relay_presence,
 };
 pub use schema::{
-    SETTING_CATALOG_REV, SETTING_DERIVED_GENERATION, SETTING_FLUSHED_HOT_SEQ, SETTING_PRICE_GEN,
-    SETTING_PUBLISHED_PROJECTS, SETTING_TOMBSTONE_GEN, bump_catalog_rev, bump_derived_generation,
+    SCHEMA_USER_VERSION, SETTING_CATALOG_REV, SETTING_DERIVED_GENERATION, SETTING_FLUSHED_HOT_SEQ,
+    SETTING_PRICE_GEN, SETTING_TOMBSTONE_GEN, bump_catalog_rev, bump_derived_generation,
     bump_u64_setting, get_blob_setting, get_published_projects, get_u64_setting, init_schema,
     is_session_published, resolve_project_key_rebind, set_blob_setting, set_published_projects,
     set_u64_setting, upsert_project_key_rebind,
@@ -74,15 +77,16 @@ pub use search::{
     try_acquire_merge_lease,
 };
 pub use sessions::{
-    DocumentCatalogRow, HerderRunCatalogRow, HerderStepCatalogRow, SessionCatalogRow,
+    HIDDEN_SESSION_IDS_SQL, HerderRunCatalogRow, HerderStepCatalogRow, SessionCatalogRow,
     SessionLinkRow, StreamToolCallRow, adjust_session_child_count, count_children_of_session,
     get_session_assistant_id, get_session_day_agg, get_stream_tool_call,
-    insert_session_activity_day, insert_session_command, insert_session_models,
-    list_memory_call_ids, list_session_priced_calls, recompute_session_child_count,
-    record_session_assistant_id, upsert_document, upsert_herder_run, upsert_herder_step,
-    upsert_session, upsert_session_day_agg, upsert_session_link,
-    upsert_session_priced_calls_chunk, upsert_session_with_cost_delta,
-    upsert_stream_tool_call_assistant, upsert_stream_tool_call_result, upsert_tool_day,
+    insert_session_activity_day, insert_session_command, insert_session_models, is_session_dream,
+    is_session_dream_by_id, is_session_hidden, list_memory_call_ids, list_session_priced_calls,
+    list_session_subtree_sids, recompute_session_child_count, record_session_assistant_id,
+    upsert_herder_run, upsert_herder_run_docs, upsert_herder_step, upsert_session,
+    upsert_session_day_agg, upsert_session_link, upsert_session_priced_calls_chunk,
+    upsert_session_with_cost_delta, upsert_stream_tool_call_assistant,
+    upsert_stream_tool_call_result, upsert_tool_day,
 };
 pub use streams::{
     ObjectIntentRow, PlannedTailChunk, RetiredObjectRow, SegmentRow, StreamRow, TailChunkRow,
@@ -100,7 +104,7 @@ pub const MAX_ENCODED_ROW_BYTES: usize = 512 * 1024;
 pub const TAIL_CHUNK_SPLIT_THRESHOLD: usize = 384 * 1024;
 pub const FOLD_MAX_BYTES: usize = 16 * 1024;
 pub const PRICED_CALLS_MAX_BYTES: usize = 256 * 1024;
-pub const DOCUMENT_INLINE_MAX_BYTES: usize = 256 * 1024;
+pub const HERDER_DOC_MAX_BYTES: usize = 256 * 1024;
 
 pub fn chunk_params<T>(
     items: &[T],
