@@ -624,7 +624,21 @@ export function writeWorkspacePackageShim({ pkgName, stagedPkgDir, shimDir, rela
 	return shimExports;
 }
 
-export function stagePikaNodeRuntime({ appRoot = DEFAULT_APP_ROOT, repoRoot = DEFAULT_REPO_ROOT, arch = process.arch, env = process.env } = {}) {
+function formatExecError(error) {
+	const base = error instanceof Error ? error.message : String(error);
+	const stderr = error?.stderr ? String(error.stderr).trim() : "";
+	const stdout = error?.stdout ? String(error.stdout).trim() : "";
+	const details = [stderr, stdout].filter(Boolean).join("\n");
+	return details ? `${base}\n${details}` : base;
+}
+
+export function stagePikaNodeRuntime({
+	appRoot = DEFAULT_APP_ROOT,
+	repoRoot = DEFAULT_REPO_ROOT,
+	arch = process.arch,
+	env = process.env,
+	execFile = execFileSync,
+} = {}) {
 	const stageDir = resolve(appRoot, PIKA_NODE_STAGE_REL_DIR);
 	const cliPath = join(stageDir, "packages", "pika-node", "src", "cli.ts");
 	if (isTruthyFlag(env.PIKA_SKIP_STAGE_PIKA_NODE) || !existsSync(resolve(repoRoot, "packages", "pika-node", "package.json"))) {
@@ -644,11 +658,26 @@ export function stagePikaNodeRuntime({ appRoot = DEFAULT_APP_ROOT, repoRoot = DE
 	const deployTmp = mkdtempSync(join(tmpdir(), "pika-node-stage-"));
 	try {
 		const pnpmBin = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
-		execFileSync(
-			pnpmBin,
-			["--filter", "@pika/node", "--prod", "deploy", "--legacy", "--config.node-linker=hoisted", "--offline", deployTmp],
-			{ cwd: repoRoot, env, stdio: ["ignore", "pipe", "pipe"] },
-		);
+		const runDeploy = (extraArgs) =>
+			execFile(
+				pnpmBin,
+				["--filter", "@pika/node", "--prod", "deploy", "--legacy", "--config.node-linker=hoisted", ...extraArgs, deployTmp],
+				{ cwd: repoRoot, env, stdio: ["ignore", "pipe", "pipe"] },
+			);
+		try {
+			runDeploy(["--offline"]);
+		} catch {
+			// A failed `--offline` deploy can leave copied workspace files in `deployTmp`
+			// (for example on a cold CI runner missing pnpm metadata cache); reset `deployTmp`
+			// before retrying online so pnpm does not fail with ERR_PNPM_DEPLOY_DIR_NOT_EMPTY.
+			rmSync(deployTmp, { recursive: true, force: true });
+			mkdirSync(deployTmp, { recursive: true });
+			try {
+				runDeploy(["--prefer-offline"]);
+			} catch (retryError) {
+				throw new Error(formatExecError(retryError));
+			}
+		}
 
 		const packagesDir = join(stageDir, "packages");
 		const stagedNodePkgDir = join(packagesDir, "pika-node");
@@ -677,12 +706,16 @@ export function stagePikaNodeRuntime({ appRoot = DEFAULT_APP_ROOT, repoRoot = DE
 		pruneStagedPikaNode(stageDir, arch);
 
 		if (!isTruthyFlag(env.PIKA_SKIP_STAGE_SMOKE)) {
-			execFileSync(
-				process.execPath,
-				["--input-type=module", "-e", 'import { pathToFileURL } from "node:url"; await import(pathToFileURL(process.env.PIKA_SMOKE_MODULE).href);'],
-				{ cwd: stageDir, env: { ...env, PIKA_SMOKE_MODULE: join(stagedNodePkgDir, "src", "agent-host.ts") }, stdio: ["ignore", "pipe", "pipe"] },
-			);
-			execFileSync(process.execPath, [cliPath, "--version"], { cwd: stageDir, env, stdio: ["ignore", "pipe", "pipe"] });
+			try {
+				execFile(
+					process.execPath,
+					["--input-type=module", "-e", 'import { pathToFileURL } from "node:url"; await import(pathToFileURL(process.env.PIKA_SMOKE_MODULE).href);'],
+					{ cwd: stageDir, env: { ...env, PIKA_SMOKE_MODULE: join(stagedNodePkgDir, "src", "agent-host.ts") }, stdio: ["ignore", "pipe", "pipe"] },
+				);
+				execFile(process.execPath, [cliPath, "--version"], { cwd: stageDir, env, stdio: ["ignore", "pipe", "pipe"] });
+			} catch (smokeError) {
+				throw new Error(formatExecError(smokeError));
+			}
 		}
 		return { staged: true, stageDir, cliPath, cleanup };
 	} catch (error) {

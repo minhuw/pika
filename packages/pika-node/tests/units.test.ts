@@ -1,4 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { Daemon, type Peer } from "../src/daemon.ts";
 import { ensureDirs } from "../src/paths.ts";
@@ -150,6 +152,20 @@ describe("widths", () => {
         for (const side of [live, target]) await side.write("\u200D👩 y");
         expect(cells(target.terminal)).toEqual(cells(live.terminal));
         expect(live.terminal.buffer.active.cursorX).toBe(5);
+    });
+
+    it("loads @xterm/addon-unicode-graphemes cleanly even when Node's shared Buffer slab already has data at offset 0", () => {
+        const widthsUrl = pathToFileURL(new URL("../src/widths.ts", import.meta.url).pathname).href;
+        const out = execFileSync(
+            process.execPath,
+            [
+                "--input-type=module",
+                "-e",
+                `const b = Buffer.from("AAAAAAAAAAAAAAAAAAAAAA==", "base64"); b.fill(0); const m = await import(${JSON.stringify(widthsUrl)}); process.stdout.write(m.UNICODE_VERSION);`,
+            ],
+            { encoding: "utf8" },
+        );
+        expect(out).toBe(UNICODE_VERSION);
     });
 });
 
