@@ -118,27 +118,29 @@ jobs:
 
             let key = null;
             let sourceKind = "unknown";
+            let pemToWrite = null;
             const candidates = [];
             if (decoded) {
               const normDecoded = normalizePem(decodedText);
-              if (normDecoded) candidates.push(["base64-pem", normDecoded]);
+              if (normDecoded) candidates.push(["base64-pem", normDecoded, normDecoded]);
               const compactInner = decodedText.replace(/\s+/g, "");
               if (compactInner.length > 0 && compactInner.length % 4 !== 1 && /^[A-Za-z0-9+/]+={0,2}$/.test(compactInner)) {
                 const twice = Buffer.from(compactInner, "base64").toString("utf8");
                 const normTwice = normalizePem(twice);
-                if (normTwice) candidates.push(["double-base64-pem", normTwice]);
+                if (normTwice) candidates.push(["double-base64-pem", normTwice, normTwice]);
               }
-              candidates.push(["base64-der-pkcs8", { key: decoded, format: "der", type: "pkcs8" }]);
-              candidates.push(["base64-der-sec1", { key: decoded, format: "der", type: "sec1" }]);
+              candidates.push(["base64-der-pkcs8", { key: decoded, format: "der", type: "pkcs8" }, null]);
+              candidates.push(["base64-der-sec1", { key: decoded, format: "der", type: "sec1" }, null]);
             }
             const normRaw = normalizePem(raw);
-            if (normRaw) candidates.push(["raw-pem", normRaw]);
+            if (normRaw) candidates.push(["raw-pem", normRaw, normRaw]);
 
             let lastErr = "";
-            for (const [kind, input] of candidates) {
+            for (const [kind, input, preservedPem] of candidates) {
               try {
                 key = crypto.createPrivateKey(input);
                 sourceKind = kind;
+                pemToWrite = preservedPem;
                 break;
               } catch (err) {
                 lastErr = err instanceof Error ? err.message : String(err);
@@ -154,16 +156,49 @@ jobs:
             if (keyType !== "ec" || curve !== "prime256v1") {
               fail(`expected an App Store Connect EC prime256v1 (.p8) key, got keyType=${keyType} curve=${curve} (source=${sourceKind}).`);
             }
-            const canonicalPem = key.export({ type: "pkcs8", format: "pem" }).toString();
-            fs.writeFileSync(p8Path, canonicalPem, { encoding: "utf8", mode: 0o600 });
+            const finalPem = pemToWrite ?? key.export({ type: "pkcs8", format: "pem" }).toString();
+            const pemBodyB64 = finalPem.split("\n").slice(1, -2).join("");
+            const pemDerBytes = Buffer.from(pemBodyB64, "base64").length;
+            const rawMatchesNormalized = decodedText.replace(/\r\n/g, "\n").trim() === finalPem.trim();
+            fs.writeFileSync(p8Path, finalPem, { encoding: "utf8", mode: 0o600 });
             fs.chmodSync(p8Path, 0o600);
-            console.log(`Validated App Store Connect API key (source=${sourceKind}, type=${keyType}, curve=${curve}).`);
+            const keyId = process.env.APPLE_API_KEY_ID ?? "";
+            const issuer = process.env.APPLE_API_ISSUER ?? "";
+            console.log(
+              `Validated App Store Connect API key (source=${sourceKind}, type=${keyType}, curve=${curve}, derBytes=${pemDerBytes}, rawMatchesNormalized=${rawMatchesNormalized}, keyIdLen=${keyId.length}, keyIdHasWs=${/\s/.test(keyId)}, issuerIsUuid=${/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(issuer)}).`,
+            );
           '
+          echo "xcode-select: $(xcode-select -p) | notarytool: $(xcrun notarytool --version)"
           echo "Verifying App Store Connect Notary API credentials..."
-          xcrun notarytool history \
+          set +e
+          NOTARY_ERR=$(xcrun notarytool history \
             --key "$P8_PATH" \
             --key-id "$APPLE_API_KEY_ID" \
-            --issuer "$APPLE_API_ISSUER" >/dev/null
+            --issuer "$APPLE_API_ISSUER" \
+            --output-format json 2>&1 >/dev/null)
+          NOTARY_RC=$?
+          set -e
+          if [[ "$NOTARY_RC" -ne 0 ]]; then
+            echo "::error::xcrun notarytool history failed with exit code ${NOTARY_RC}: ${NOTARY_ERR}"
+            sleep 1
+            ips=$(ls -t "$HOME/Library/Logs/DiagnosticReports"/notarytool*.ips 2>/dev/null | head -n 1 || true)
+            if [[ -n "$ips" ]]; then
+              echo "Crash report summary ($ips):"
+              node --input-type=module -e '
+                import fs from "node:fs";
+                const raw = fs.readFileSync(process.argv[1], "utf8");
+                const nl = raw.indexOf("\n");
+                const payload = JSON.parse(raw.slice(nl + 1));
+                console.log("exception:", JSON.stringify(payload.exception));
+                console.log("termination:", JSON.stringify(payload.termination));
+                console.log("asi:", JSON.stringify(payload.asi));
+                const t = payload.threads?.[payload.faultingThread ?? 0];
+                console.log("faulting frames:", (t?.frames ?? []).slice(0, 12).map((f) => `${f.imageIndex}:${f.symbol ?? f.imageOffset}`));
+                console.log("images:", (payload.usedImages ?? []).slice(0, 12).map((img, i) => `${i}:${img.name}`));
+              ' "$ips" || true
+            fi
+            exit "$NOTARY_RC"
+          fi
           echo "App Store Connect Notary API credentials verified."
 
       - name: Install dependencies
