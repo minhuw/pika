@@ -1,50 +1,53 @@
-# pika relay v2 (shared contract)
+# pika relay (shared contract)
 
-Relay lets a running (or hibernated) pi session send text messages to any other pi session on any machine connected to the same pika server, and shows every active session in the web UI. It is open by default and uses pika's unified node credentials (`pkn_`) over multiplexed Relay v2 WebSockets (`/api/relay/v2/connect`) plus `/api/relay/v1/*` HTTP helper routes (`sessions`, `rooms`, `boards`). Legacy per-session `/api/relay/v1/connect` WebSockets were removed in `v0.3.0`.
+Relay lets a running (or hibernated) pi session send text messages to any other pi session on any machine connected to the same pika server, and shows every active session in the web UI. It is open by default and runs over each physical node's **single unified multiplexed WebSocket (`WS /api/node/ws`, `Bearer pkn_`)** alongside E2E channel routing, agent/workspace sync, and daemon-owned Swarm Board updates. Legacy per-session `/api/relay/v1/connect` and separate `/api/relay/v2/connect` WebSockets were consolidated into `/api/node/ws`.
 
-- **Server:** `crates/pika-backend/src/ws_hub/` (shared by `workers/pika-edge` and `crates/pika-server`). The server is the only route between sessions, including two sessions on the same machine.
-- **Node daemon (`RelayV2Client`):** `packages/pika-node/src/relay.ts` owns **1** multiplexed `/api/relay/v2/connect` WebSocket per physical node (`Bearer pkn_`), multiplexing up to `512` catalog sessions (live or hibernated). Headless `agent-host` workers (`packages/agent-modules/pika/relay/`) open **`0` direct Relay sockets** and delegate `relay_*` tools over Node IPC using host-config (`Symbol.for("pi-pika.host-config")`).
-- **Web:** `apps/web/`, Chatrooms & Active sessions UI.
+- **Server:** `crates/pika-backend/src/ws_hub/` (shared by `workers/pika-edge` and `crates/pika-server`). The server is the only route between sessions, including two sessions on the same machine. Online and remembered presence are stored in the unified `relay_presence` table (SQLite v1).
+- **Node daemon (`RelayClient`):** `packages/pika-node/src/relay.ts` shares `Link`'s single `/api/node/ws` WebSocket (`Bearer pkn_`), multiplexing up to `512` catalog sessions (live or hibernated) and pushing Swarm Board updates (`board_update`) directly from observed `orchestration_state` snapshots. Headless `agent-host` workers (`packages/agent-modules/pika/relay/`) hold **`0` `pkn_` credentials**, open **`0` direct Relay sockets**, and delegate `relay_*` tools over typed daemon IPC (`host.daemon.relay` on `AgentHostContext`).
+- **Web:** `apps/web/`, Chatrooms & Active sessions UI (`/api/v1/relay/*`).
 
 Deferred: addressing subagent and Herder child sessions directly, a same-machine shortcut, attachments, a blocking ask tool.
 
-## Multiplexed Node Relay v2: `GET {base}/api/relay/v2/connect` (RFC-004 & RFC-006)
+## Multiplexed Relay on Unified `GET {base}/api/node/ws`
 
-Relay v2 replaces per-session `/api/relay/v1/connect` sockets (`<= 64`/device) with **1 multiplexed WebSocket per physical node** so up to `512` catalog sessions can hibernate at `0 MB` RAM while still waking on 1:1 messages and room `@mentions`:
+Every physical node holds **1 multiplexed WebSocket (`/api/node/ws`)** carrying both E2E channel frames and Relay / catalog / workspace / board frames so up to `512` catalog sessions can hibernate at `0 MB` RAM while still waking on 1:1 messages and room `@mentions`:
 
-- **Auth & transport:** `Authorization: Bearer <pkn_ credential>`, validated against `nodes.token_hash` before the upgrade (`401` otherwise). Defaults to outer transport `protocolVersion: 2`: the node sends literal `{"type":"ping"}` every `20 s`, matched by Cloudflare Durable Object `setWebSocketAutoResponse` with literal `{"type":"pong"}` (`0` idle DO wakes). Revoking the node (`DELETE /api/v1/nodes/:id` or `pika node revoke`) closes both `NodeSocket` and `/api/relay/v2/connect` with `4401` within `2 s`.
-- **Ownership:** ownership checks (`session.upsert`, `send`, room actions) accept sessions whose `sessions.device` matches the authenticated node's `id`.
-- **Frame cap:** `64 KiB` UTF-8 JSON text frames (`4400` on invalid JSON, binary frames, or frames `> 64 KiB`).
+- **Auth & transport:** `Authorization: Bearer <pkn_ credential>`, validated against `nodes.token_hash` before the upgrade (`401` otherwise). Outer transport uses `transportVersion: 2`: the node sends literal `{"type":"ping"}` every `20 s`, matched by Cloudflare Durable Object `setWebSocketAutoResponse` with literal `{"type":"pong"}` (`0` idle DO wakes). Revoking the node (`DELETE /api/v1/nodes/:id` or `pika node revoke`) closes `/api/node/ws` with `4401` within `2 s`.
+- **Ownership:** ownership checks (`session.upsert`, `send`, `board_update`, room actions) accept sessions whose `sessions.node_id` matches the authenticated node's `id`.
+- **Frame cap:** `64 KiB` UTF-8 JSON text frames for Relay payloads (`1 MiB` on `/api/node/ws` E2E frames; `4400` on invalid JSON or binary frames).
 
-### Node → server frames (v2)
+### Node → server frames (`/api/node/ws`)
 
-- **`hello`** (optional idempotent metadata refresh): `{ type: "hello", host? }` → server answers `welcome { type: "welcome", node, nodeName, serverVersion, limits, transportVersion: 2 }`.
+- **`hello`** (first frame on connect): `{ type: "hello", host, version, protocolVersions, publicKey }` → server answers `welcome { type: "welcome", node, nodeName, serverVersion, limits, transportVersion: 2 }`.
+- **`agent.sync` / `agent.upsert` / `agent.remove`**: synchronizes the node's root coding/conversation agent catalog and workspace/project room memberships (`agent.sync.ok`, `agent.upsert.ok`, `agent.remove.ok`).
 - **`session.upsert`** (`<= 64 KiB` batched frames, up to **`512` catalog sessions** per node):
   `{ type: "session.upsert", sessions: [{ sessionId, name?, title?, cwd, project?, host?, model?, busy?, state?, runState?, piVersion?, archived?, pinned?, subscribeRoomWakeups?, rooms?: string[] }] }` (also accepts a single top-level session object).
   - `pika-node` (`batchSessionUpserts`) splits up to `512` catalog sessions into JSON frames each strictly `<= 64 KiB` UTF-8 (`MAX_RELAY_UPSERT_BATCH_BYTES = 65_536`).
-  - Upserts `relay_online` (tagged `relay_version = "2"`) and `relay_remembered`, registers listed existing `rooms`, answers `session.upsert.ok { count, total }` (or `error { code: "catalog_limit_exceeded", maxSessions: 512 }`), and immediately pushes every un-ACKed, unexpired `relay_mailbox` item for the upserted sessions.
-- **`session.remove`**: `{ type: "session.remove", sessionIds?: string[], sessionId?: string }` → removes the sessions from `relay_online`, records offline ownership in `relay_remembered` for the TTL window, and answers `session.remove.ok { count }`.
-- **`send`**: `{ type: "send", fromSessionId, clientId, to? | room?, text, mentions?: string[], urgent?, replyTo?, hops }` → same validation, 1:1 / room `@mention` routing, `sent`, and `status` semantics as v1.
+  - Upserts unified `relay_presence` (online rows carry `conn_id IS NOT NULL`), registers listed existing `rooms`, answers `session.upsert.ok { count, total }` (or `error { code: "catalog_limit_exceeded", maxSessions: 512 }`), and immediately pushes every un-ACKed, unexpired `relay_mailbox` item for the upserted sessions.
+- **`session.remove`**: `{ type: "session.remove", sessionIds?: string[], sessionId?: string }` → marks sessions offline in `relay_presence` (`conn_id = NULL`, retaining `remembered_until_ms` for the TTL window) and answers `session.remove.ok { count }`.
+- **`send`**: `{ type: "send", fromSessionId, clientId, to? | room?, text, mentions?: string[], urgent?, replyTo?, hops }` → same validation, 1:1 / room `@mention` routing, `sent`, and `status` semantics as below.
+- **`state`**: `{ type: "state", sessionId?, fromSessionId?, state?, name?, title?, model? }` → updates online presence metadata.
+- **`board_update`**: `{ type: "board_update", sessionId, cards }` → daemon-owned Swarm Board snapshot update persisted in `relay_boards` (replaces legacy HTTP `PUT /api/relay/v1/boards/{sessionId}`).
 - **`ack`**: `{ type: "ack", sessionId, messageId }` (alias `id`) → deletes `(messageId, sessionId)` from `relay_mailbox`, marks the `relay_events` row `delivered`, and sends `status: "delivered"` to the sender's current connection.
 - **`room.join` / `room.leave`**: `{ type: "room.join" | "room.leave", room, sessionId }` → joins or leaves an existing chatroom for a node-owned session.
 - **`ping`**: literal `{"type":"ping"}` every `20 s` (outer WS v2 keepalive).
 
-### Server → node frames (v2)
+### Server → node frames (`/api/node/ws`)
 
-- **`message`**: `{ type: "message", toSessionId, messageId, id, room?, mentions?, from: Sender, text, urgent, replyTo?, hops, sentAt }`.
-- **`session.upsert.ok`**, **`session.remove.ok`**, **`sent`**, **`status`**, **`room`**, **`welcome`**, **`pong`**, **`error`**.
+- **`deliver` / `message`**: `{ type: "deliver" | "message", toSessionId, messageId, id, room?, mentions?, from: Sender, text, urgent, replyTo?, hops, sentAt }`.
+- **`session.upsert.ok`**, **`session.remove.ok`**, **`agent.sync.ok`**, **`agent.upsert.ok`**, **`agent.remove.ok`**, **`workspace.sync`**, **`sent`**, **`send_ack`**, **`status`**, **`room`**, **`board_update`**, **`welcome`**, **`pong`**, **`error`**.
 
 ### Hibernation wakeup, persistent ACK-after-persist dedupe, & archive suppression (`pika-node`)
 
 - **1:1 & room `@mention` wakeup:** `pika-node` wakes hibernated sessions (spawning an `agent-host` worker within `MAX_HOST_WORKERS = 32`, or holding messages un-ACKed in `relay_mailbox` while all `32` slots are full) on **both** direct 1:1 `toSessionId` messages and `#chatroom` `@mentions`. Waking a session on project `cwd` immediately cancels any in-flight `dream` worker on that `cwd`.
-- **Persistent ACK-after-persist dedupe:** `pika-node` keeps a bounded persistent `(sessionId, messageId)` dedupe log (`$PIKA_NODE_HOME/run/relay-dedupe.json`, mode `0600`, up to `10,000` entries). On receipt of `message`:
-  1. If `(toSessionId, messageId)` is already in `relay-dedupe.json`, `pika-node` immediately sends `ack { sessionId: toSessionId, messageId }` without re-running a turn.
-  2. Otherwise `pika-node` wakes/delivers the message into the session, durably commits the receipt and updates `relay-dedupe.json` atomically, and sends `ack` **only after** durable receipt commit succeeds. If delivery or durable commit throws, no `ack` is sent so the server retains the message in `relay_mailbox` and retries without dropping or double-running turns across daemon restarts.
+- **Persistent ACK-after-persist dedupe (`node.sqlite`):** `pika-node` stores seen `(sessionId, messageId)` keys in the **`relay_dedupe`** table of `$PIKA_NODE_HOME/node.sqlite` (mode `0600`, WAL, O(1) insert/prune up to `10,000` entries). On receipt of `message`/`deliver`:
+  1. If `(toSessionId, messageId)` is already in `relay_dedupe`, `pika-node` immediately sends `ack { sessionId: toSessionId, messageId }` without re-running a turn.
+  2. Otherwise `pika-node` wakes/delivers the message into the session, durably commits the receipt and inserts into `relay_dedupe` atomically, and sends `ack` **only after** durable receipt commit succeeds. If delivery or durable commit throws, no `ack` is sent so the server retains the message in `relay_mailbox` and retries without dropping or double-running turns across daemon restarts.
 - **`agent.archive` room-wakeup suppression:** Calling `agent.archive({ agentId, archived: true })` sets `subscribeRoomWakeups = false` on the session's `session.upsert` record (unless `pinned === true`), suppressing unsolicited room `@mention` wakeups for archived sessions. Unarchiving or pinning re-enables room wakeups.
 
 ---
 
-## Legacy v1 Contract & Shared Semantics
+## Shared Semantics & Routing Rules
 
 ## Terms
 
@@ -90,12 +93,12 @@ The server reads TTL and heartbeat from internal configuration so tests can shor
 - `GET {base}/api/health` gains `features: string[]`, containing `"relay"` when relay is on. Older servers have no `features`; the extension treats that as "no relay".
 - Version 0.3.0.
 
-### Device WebSocket: `GET {base}/api/relay/v1/connect`
+### Unified Node WebSocket Framing & Error Semantics (`GET {base}/api/node/ws`)
 
-- **Auth:** `Authorization: Bearer <device token>`, checked before the upgrade: 401 `{ error: "unauthorized" }` for a missing, unknown, or revoked token. Any device token may connect (open by default). The connection belongs to that device.
-- Proxies that authenticate must leave `/api/relay/` open, like `/api/ingest/` and `/api/pair/`.
-- **Frames:** JSON text frames, one object each, with a string `type`. A frame that is not valid JSON or is binary closes the connection with code 4400; frames exceeding 64 KiB close the connection (`1008` / `4400`); unknown notification `type`s are ignored without disconnecting so newer peers remain forward-compatible (see `COMPATIBILITY.md` §1.2).
-- **Close codes:** 1001 server shutting down or connection silent too long, 1008 outgoing buffer full (slow reader), 4400 bad frame, 4401 token revoked, 4403 session belongs to another device, 4408 no `hello` in time, 4409 session already online from another device, 4410 replaced by a newer connection for the same session, 4429 too many connections or online sessions, 4503 relay turned off (reserved; v1 has no runtime toggle).
+- **Auth:** `Authorization: Bearer <pkn_ credential>`, checked before the upgrade: `401 { error: "unauthorized" }` for a missing, unknown, or revoked credential.
+- Proxies that authenticate must leave `/api/node/` open (including WebSocket upgrade headers on `/api/node/ws`).
+- **Frames:** JSON text frames, one object each, with a string `type`. A frame that is not valid JSON or is binary closes the connection with code 4400; oversized frames close the connection (`1008` / `4400`); unknown notification `type`s are ignored without disconnecting so newer peers remain forward-compatible (see `COMPATIBILITY.md` §1.2).
+- **Close codes:** 1001 server shutting down or connection silent too long, 1008 outgoing buffer full (slow reader), 4400 bad frame, 4401 token revoked, 4403 session belongs to another node, 4408 no `hello` in time, 4409 session conflict, 4410 replaced by a newer connection for the same node, 4429 rate-limited or too many connections/sessions, 4503 relay/nodes turned off.
 - **Writes never block the connection:** each connection has a writer separate from its reader, so the silence timeout, heartbeat, token check, and close still run while a write waits. A write that does not finish within 45 s, or a queue over 8 MiB, closes the connection. Unacknowledged messages stay queued and are pushed again on reconnect.
 
 #### Client → server
@@ -106,7 +109,7 @@ The server reads TTL and heartbeat from internal configuration so tests can shor
   ```
   - `id` must look like a pi session id (1–128 characters of `[A-Za-z0-9._-]`); `name`, `title`, `model` are cut to 200 characters, `cwd` to 1024, `project` and `host` to 255.
   - `project` is the name of the git repository holding `cwd` as pika files the session: the main checkout's folder, also from a subdirectory, a linked worktree, a Herder step, or a Subagents worktree child. The extension gets it from the credentials registry's `repository(cwd)` and waits at most 3 s for it before each connect. Outside git, with an older pika without `repository`, or when it fails, `project` is the basename of `cwd`.
-  - **Ownership:** the owner of a session id is, in order, the device pika's `sessions` table records for it, the device holding it online, or the device that last held it online if that was within the TTL or messages are still queued for it. A `hello` from a device other than a recorded or remembered owner closes 4403; one while the id is online from another device closes 4409. If it is online from the same device, the older connection is closed with 4410 and this one takes over. The same owner decides which device may act for a session in a room (`POST {base}/api/relay/v1/rooms`).
+  - **Ownership:** the owner of a session id is, in order, the node pika's `sessions` table records for it, the node holding it online, or the node that last held it online if that was within the TTL or messages are still queued for it. A frame from a node other than a recorded or remembered owner closes 4403; one while the id is online from another node closes 4409. If it is online from the same node, the older connection is closed with 4410 and this one takes over. The same owner decides which node may act for a session in a room (`room.join` / `room.leave` or `POST {base}/api/node/relay/rooms`).
   - The token is checked again when `hello` arrives, so a device revoked between the upgrade and `hello` is closed with 4401.
   - On success the server answers `welcome` and then pushes every queued, unexpired message for this session in acceptance order.
 - `state`: `{ type: "state", state?: "idle" | "busy", name?, title?, model? }` updates the online entry.
@@ -144,20 +147,21 @@ Message ids are server-generated and URL-safe, carrying 72 random bits plus a co
 - **Timers:** expiry and the 2 s ack wait are cancelled or ignored once a message is acknowledged; the number of pending timers never exceeds the number of queued messages plus sends in their 2 s ack wait.
 - **Stopping the server** (SIGTERM or Ctrl+C) closes every relay connection with 1001, waits up to 3 s for them to finish, and flushes pending persistence writes to SQLite. A closing connection reads the peer's answer to its close frame for up to 2 s, because a socket closed with that answer unread is reset and the peer never sees the close frame.
 - **Dead connections:** the server closes a connection after 45 s without any frame and marks the session offline. Unacknowledged messages stay queued for their remaining TTL.
-- **Revoking a node** (`DELETE /api/v1/nodes/:id` or `pika node revoke`) closes every relay connection made with its `pkn_` credential (both `/api/relay/v2/connect` and any `/api/relay/v1/connect`) with `4401` within `2 s`.
-- `PIKA_RELAY=off` at startup disables everything. There is no runtime toggle in v1.
+- **Revoking a node** (`DELETE /api/v1/nodes/:id` or `pika node revoke`) closes the node's unified `/api/node/ws` socket with `4401` within `2 s`.
+- `PIKA_RELAY=off` at startup disables relay routes and framing.
 
-### Device HTTP route
+### Daemon-proxied Relay HTTP scope (`/api/node/relay/*`)
 
-- `GET {base}/api/relay/v1/sessions` with the bearer token → `{ items: OnlineSession[] }`.
+`packages/agent-modules/pika/relay/` issues Relay session/room lookups strictly through `host.daemon.relay.onHttp`, which confines paths to `/api/node/relay/*` (rejecting traversal or cross-namespace paths with `400`) and attaches `Authorization: Bearer <pkn_>` inside `pika-node`:
+
+- `GET {base}/api/node/relay/sessions` → `{ items: OnlineSession[] }`.
   ```
   OnlineSession = { id, device, deviceName, host, name?, title?, cwd, project, model?, state, piVersion?, connectedAt, stateSince, lastSeenAt, recorded: boolean }
   ```
   `recorded` says whether pika has the session's transcript. Items are sorted by `deviceName` case-insensitively, then by `device`, then by `connectedAt` with the newest first.
-
-- **GET `{base}/api/relay/v1/rooms`** with the bearer token → `{ items: RelayRoom[] }` (explicit topic chatrooms). `RelayRoom` is `{ name, topic?, createdAt, updatedAt, messageCount, members, representative?, lastMessage? }`; `representative` is the session id of the room's representative, absent when it has none.
-- **POST `{base}/api/relay/v1/rooms`** with `{ room, sessionId, action?: "join" | "leave" | "represent" | "unrepresent", topic? }` → joins, leaves, represents, or stops representing an explicit room (joining or representing creates it), returning `{ room: RelayRoom, messages: RoomMessage[] }`. A device acts only for its own sessions: for every action, a session whose owner (see Ownership) is another device answers 403 `not_owner`, and one that nobody owns 400 `unknown_session`; neither changes the room or pushes a frame. Joining or representing also needs a session that is online or recorded (else 400 `unknown_session`), creating a new room past the 200-room cap answers 429 `mailbox_full`, adding a new member to a room that already has 200 members answers 429 `room_full`, and leaving or unrepresenting a room that does not exist answers 400 `invalid`.
-- **GET `{base}/api/relay/v1/rooms/{name}?limit=&after=`** → `{ room: RelayRoom, messages: RoomMessage[] }`, allowing any agent to read room message history on demand.
+- `GET {base}/api/node/relay/rooms` → `{ items: RelayRoom[] }` (explicit topic chatrooms). `RelayRoom` is `{ name, topic?, createdAt, updatedAt, messageCount, members, representative?, lastMessage? }`; `representative` is the session id of the room's representative, absent when it has none.
+- `POST {base}/api/node/relay/rooms` with `{ room, sessionId, action?: "join" | "leave" | "represent" | "unrepresent", topic? }` → joins, leaves, represents, or stops representing an explicit room.
+- `GET {base}/api/node/relay/rooms/{name}?limit=&after=` → `{ room: RelayRoom, messages: RoomMessage[] }`.
 
 ### Rooms (RFC-008 Managed & Custom Rooms)
 
@@ -200,22 +204,19 @@ A room may have one representative: a member session that stands for the user. T
   ```
   One entry per message, updated in place as its status changes. Rejected sends appear with a generated id.
 
-### Boards
+### Boards (daemon-owned over `/api/node/ws`)
 
-A swarm board is the kanban board of a coordinator session: its cards and their status. `packages/agent-modules/pika/board.ts` subscribes directly to `OrchestrationHostBridge` snapshots and uploads the full snapshot to the server, and the web UI shows the boards of a room's members. The server keeps one board per session, the latest snapshot, in `relay_boards` (not derived, so `pika reindex` leaves it; deleting the session deletes it). Board routes are relay routes: `PIKA_RELAY=off` answers them 404 `relay_disabled`.
+A swarm board is the kanban board of a coordinator session: its cards and their status. `packages/pika-node/src/relay.ts` observes `orchestration_state` snapshots emitted by workers, coalesces updates (`BOARD_UPDATE_THROTTLE_MS = 1_000 ms`, flushing immediately on hibernate or shutdown), and publishes `{ type: "board_update", sessionId, cards }` directly over the node's single `/api/node/ws` WebSocket (replacing legacy worker `board.ts` and HTTP `PUT /api/relay/v1/boards/{sessionId}`). The server keeps the latest snapshot per session in `relay_boards` (not derived, so `pika reindex` leaves it; deleting the session deletes it). Board routes are relay routes: `PIKA_RELAY=off` answers them 404 `relay_disabled`.
 
 ```
-Board = { version: 1, sessionId, updatedAt: number /* Unix ms */, cards: Card[] }
+BoardUpdate = { type: "board_update", sessionId, cards: Card[] }
 Card = { id, title, status: "todo" | "doing" | "blocked" | "done" | "failed" | "dropped", workerId?, agent?, note?,
-         createdBy, updatedBy, createdAt: number, updatedAt: number }
+         createdBy?, updatedBy?, createdAt?: number, updatedAt?: number }
 ```
 
-- **`PUT {base}/api/relay/v1/boards/{sessionId}`** with the bearer token and a `Board` body → 200 `{ sessionId, status: "stored" | "stale", updatedAt }`.
-  - Only the session's owner (see Ownership) may upload: another device answers 403 `not_owner`, a session nobody owns 400 `unknown_session`.
-  - The body is at most 64 KiB and holds at most 200 cards, else 413 `{ error: "too_large", message }`. A body that is not JSON, has another `version`, a `sessionId` other than the path's, a time that is not an integer of Unix milliseconds, an unknown `status`, a card without `id`, `title`, `createdBy`, or `updatedBy` strings, or two cards with one `id` answers 400 `{ error: "invalid", message }`. Unknown fields are dropped.
-  - A snapshot whose `updatedAt` is older than the stored one's changes nothing and answers `stale` with the stored `updatedAt`; an equal one replaces it.
-- **`GET relay/boards/{sessionId}`** (browser) → `BoardView`, or 404 `not_found` when the session has none.
-- **`GET relay/rooms/{name}/boards`** (browser) → `{ room, items: BoardView[] }`, the boards of the room's member sessions in member order, each with the member's `online`; 404 `not_found` for an unknown room.
+- **WS `board_update` (`/api/node/ws`):** only the session's owning node may publish; updates `relay_boards` (capped at `<= 512` cards / `64 KiB` frame budget) and broadcasts to listening peers when applicable.
+- **`GET /api/v1/relay/boards/{sessionId}`** (owner) → `BoardView`, or 404 `not_found` when the session has none.
+- **`GET /api/v1/relay/rooms/{name}/boards`** (owner) → `{ room, items: BoardView[] }`, the boards of the room's member sessions in member order, each with the member's `online`; 404 `not_found` for an unknown room.
   ```
   BoardView = { sessionId, device, deviceName, name?, title?, project?, online?, updatedAt, receivedAt, cards: CardView[] }
   ```
@@ -240,34 +241,24 @@ Use a WebSocket client (for example `tokio-tungstenite`) against the real router
 - boards: upload by the owner only, validation and the 200-card and 64 KiB caps, stale snapshots, the room and session reads, and deletion with the session;
 - room representatives: `represent` replacing and joining, `unrepresent` by others changing nothing, leaving, browser removal, and deletion clearing it, the `room` frame reaching exactly the online members, and the summaries in every room route.
 
-## Credentials registry (`packages/agent-modules/pika/`, additive)
+## Host Context & IPC Bridge (`packages/agent-modules/host-context.ts`)
 
-pika publishes its active server credentials:
+Workers never receive `pkn_` credentials or process-global credential registries. `pika-node` passes `AgentHostContext` directly to `createModule(host)`:
 
-```ts
-globalThis[Symbol.for("pi-extensions.pika.credentials")] ??= { current: undefined, listeners: new Set() }
-current: { url: string, token: string, isExcluded(cwd: string): boolean } | undefined
-listeners: Set<() => void>
-repository?: (cwd: string) => Promise<{ project?: string, repository?: string }>
-```
-
-- `current` is set when pika is enabled with a URL and token, and set to `undefined` when it is disabled (including `PIKA_DISABLED=1`), logged out, or unconfigured.
-- pika calls every listener after each change, including `/pika login` switching servers and `/pika logout`.
-- `isExcluded` applies pika's `exclude` patterns.
-- `repository(cwd)` resolves the git repository of `cwd` the way pika names its sessions: `project` is the repository's name and `repository` its web URL without credentials, both absent outside git. It is cached per cwd, never rejects, and settles within a few seconds. pika sets it whether or not it is logged in; pika versions before it lack it, so callers fall back to the basename of `cwd`.
-- Either side may create the registry object first, using `??=`, so load order does not matter.
+- `host.daemon.relay` multiplexes session connect/send/ack/state over the daemon's single `/api/node/ws` WebSocket and proxies `/api/node/relay/*` HTTP lookups.
+- `host.config` supplies non-secret display `serverUrl`, `exclude` patterns, `disabled`, and `relay` settings (`sideAnswers`, `sideAnswerSeconds`).
+- `host.childSessionHooks` and `host.sessionModes` replace process-global `Symbol.for("pi-extensions.*")` slots.
 
 ## Extension (`packages/agent-modules/pika/relay/`)
 
 ### When a session connects
 
-A session connects when all of these hold:
+A session connects over `host.daemon.relay` when all of these hold:
 - `PI_RELAY_DISABLED` is not `1`;
-- the credentials registry has a `current` value, and `isExcluded(cwd)` is false;
+- `host.daemon.relay` is present and `isExcluded(cwd)` is false;
 - `ctx.mode` is `tui` or `rpc`;
-- the session is not a child;
-- the user has not run `/relay off` in this session;
-- the server's health lists `"relay"`.
+- the session is not a child (and not a `conversation`);
+- the user has not run `/relay off` in this session.
 
 Otherwise it stays offline. `/relay` explains why, and the reason is reported once per process with `ctx.ui.notify` only for an unsupported server.
 
@@ -333,17 +324,9 @@ Register a message renderer for `relay-message` that shows one line, `✉ relay 
 
 **Untrusted fields:** every field of a message comes from another device or the web UI. Before rendering, strip ESC sequences and C0/C1 control characters except `\n` and `\t` from the text and every sender field. In the model-facing header, also collapse whitespace (including newlines) in `name`, `title`, `device`, `deviceName`, and `project` and remove double quotes, so a field cannot forge a second header line.
 
-### Swarm boards
+### Swarm boards (daemon-owned)
 
-Client-only (`packages/agent-modules/pika/board.ts`). A coordinator's extension publishes its board in process:
-
-```ts
-globalThis[Symbol.for("pi-extensions.swarm-boards")] ??= { version: 1, boards: new Map(), listeners: new Set() }
-boards: Map<sessionId, Board>        // Board as in "Boards"
-listeners: Set<(board: Board) => void>
-```
-
-pika adds a listener while a top-level session (TUI or RPC mode, no `parentSession` in its header) that it captures is open, and uploads that session's board with `PUT boards/{sessionId}`: the snapshot's `version`, `sessionId`, `updatedAt`, and `cards`, at most once per board per second, always the latest snapshot, and once more at `session_shutdown` (waiting at most 2 s). A failure is recorded as `/pika`'s last error, once until it changes: a network error, 429, or 5xx retries after 5 s, doubling up to 60 s; 400, 401, 403, 404, or 413 stops the board's uploads until the credentials change.
+Swarm boards are published directly by `packages/pika-node/src/relay.ts` from daemon-observed `orchestration_state` events (`board_update` over `/api/node/ws`, throttled to `<= 1/s` per session with immediate flush on hibernate/shutdown). Worker modules do not upload boards directly.
 
 ### Side answers
 
@@ -361,7 +344,7 @@ The extension tracks `runHops`. It resets to 0 at `before_agent_start` with `mes
 
 ### Tools (registered in top-level sessions only)
 
-- **`relay_list`** `{ device?, project?, query? }` → the online sessions from `GET /api/relay/v1/sessions`, excluding this session, filtered (`device` matches the device name or id, `query` matches id, name, title, cwd, case-insensitively). Each line shows the id, device (its name, else its id), project, name or title, state, model, and how long it has been online.
+- **`relay_list`** `{ device?, project?, query? }` → the online sessions from `GET /api/node/relay/sessions` (via daemon IPC), excluding this session, filtered (`device` matches the device name or id, `query` matches id, name, title, cwd, case-insensitively). Each line shows the id, device (its name, else its id), project, name or title, state, model, and how long it has been online.
 - **`relay_send`** `{ to, text, urgent?, replyTo? }` → sends over the connection and waits for `sent` (up to 10 s):
   - `delivered` → "Delivered message <id> to <label>.";
   - `queued` → "Queued message <id> for <label>: it has not been delivered yet. If it is not delivered within 5 minutes it is dropped and you will get a notice.";
@@ -427,11 +410,11 @@ When the session is idle, the notice starts a turn, and its content ends with th
 
 ## Reverse proxies (`deploy/`)
 
-- **nginx:** add a `location /api/relay/` (and `/pika/api/relay/` in the path example) with `proxy_http_version 1.1`, `Upgrade $http_upgrade`, and `Connection "upgrade"`.
-  - It must repeat `Host`, `X-Forwarded-For`, and `X-Forwarded-Proto`, because a location with its own `proxy_set_header` inherits none from the server block.
-  - `auth_basic off`.
-  - The default 120 s read timeout is enough with the 20 s heartbeat.
-- **Caddy:** proxies WebSockets as is. Add `/api/relay/*` to the paths left open in the optional `basic_auth` matcher.
+- **nginx:** configure `location /api/node/ws` (and `/pika/api/node/ws` in the path example) and `location /api/v1/node/connect` with `proxy_http_version 1.1`, `Upgrade $http_upgrade`, and `Connection "upgrade"`.
+  - Repeat `Host`, `X-Forwarded-For`, and `X-Forwarded-Proto`, because a location with its own `proxy_set_header` inherits none from the server block.
+  - `auth_basic off` on `/api/node/*` (while keeping `/api/v1/*` protected).
+  - The default 120 s read timeout is enough with the 20 s client-initiated `ping`/`pong` heartbeat.
+- **Caddy:** proxies WebSockets as is. Exempt `/api/node/*`, `/api/public/*`, `/auth/clients/token`, and `/api/health` in the optional `basic_auth` matcher.
 
 ## End to end (`scripts/e2e.sh`)
 

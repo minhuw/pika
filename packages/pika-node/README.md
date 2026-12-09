@@ -1,8 +1,8 @@
 # pika-node
 
-The per-machine daemon behind Pika nodes: per-root-session headless `agent-host` SDK workers (`agent.*`), shared `fff` sidecar, multiplexed Relay v2 + `dream` scheduler, cancelable provider auth (`models.*`), zero-display CDP `BrowserTab` (`browser.*`), on-demand WebRTC (`rtc.*` via `crates/pika-rtc-helper` `str0m` sidecar for low-RTT `pika-term/1` and opt-in `DesktopTab`), `node.upgrade` / `node.diagnostics`, files, git checkouts, and auxiliary PTY terminals (`term.*`), reached end to end through the Pika server or over `ssh <node> pika-node attach`.
+The per-machine daemon behind Pika nodes: per-root-session headless `agent-host` SDK workers (`agent.*`), Bots (`bot.*`), daemon-owned trajectory & Herder ingest (`src/ingest.ts`), shared `fff` sidecar, single multiplexed `/api/node/ws` link + Relay/board controller, cancelable provider auth (`models.*`), zero-display CDP `BrowserTab` (`browser.*`), on-demand WebRTC (`rtc.*` via `crates/pika-rtc-helper` `str0m` sidecar for low-RTT `pika-term/1` and opt-in `DesktopTab`), `node.upgrade` / `node.diagnostics`, files, git checkouts, and auxiliary PTY terminals (`term.*`), reached end to end through the Pika server or over `ssh <node> pika-node attach`.
 
-The wire contract is [`docs/specs/NODE.md`](../../docs/specs/NODE.md); [`@pika/protocol`](../protocol/) (`packages/protocol/src/protocol.ts` and `crypto.ts`) is its canonical zero-dependency copy (re-exported from `src/protocol.ts` and `src/crypto.ts`).
+The wire contract is [`docs/specs/NODE.md`](../../docs/specs/NODE.md); [`@pika/protocol`](../protocol/) (`packages/protocol/src/protocol.ts` and `crypto.ts`) is its canonical zero-dependency copy. Zero-native-dependency setup, OS-service supervision, `node.sqlite` access, join, and idle-probe helpers are exported via `@pika/node/setup` (`src/setup.ts`) and shared with Electron Desktop.
 
 ## Install & enroll (per user)
 
@@ -28,23 +28,26 @@ bin/pika-node config set desktop <off|view|control>   # opt-in Remote Desktop ca
 bin/pika-node upgrade [--force]                       # Ed25519 + monotonic buildNumber upgrade from release origin
 ```
 
-Node ≥ 22.19 runs the TypeScript directly (no build step). `$PIKA_NODE_HOME` (default `~/.pika-node`, mode `0700`) holds all state (`config.json`, `identity.json`, `clients.json`, `pending.json`, `agents.json`, `agent/auth.json`, `pika/`, `uploads/`, `run/leases/`).
+Node ≥ 22.19 runs the TypeScript directly (no build step). `$PIKA_NODE_HOME` (default `~/.pika-node`, mode `0700`) holds all state: `node.sqlite` (`0600`, WAL, `node:sqlite`, `PRAGMA user_version = 1` consolidating clients/pending, sessions/session_index, bots/automations/runs/needs, `relay_dedupe`, and `sync_state`), `config.json` (`0600`), `identity.json` (`0600`), `agent/auth.json` (`0600`), `bots/<botId>/{SOUL.md,MEMORY.md,workspace/}`, `conversations/`, `pika/` (daemon-owned ingest cursors), `uploads/`, and `run/` (`daemon.sock`, `daemon.pid`, `state.json`, `leases/`).
 
 ## Layout
 
+- `src/setup.ts`: zero-native-dep `@pika/node/setup` barrel (`drain-probe.ts`, `errors.ts`, `join.ts`, `node-db.ts`, `paths.ts`, `service.ts`, `store.ts`) shared with Electron Desktop and the macOS installer.
+- `src/node-db.ts`: unified `$PIKA_NODE_HOME/node.sqlite` storage engine built strictly on Node's built-in `node:sqlite` (`DatabaseSync`, WAL, `0600`, fail-closed `PRAGMA user_version > 1`).
 - `src/cli.ts`: CLI commands (`start`, `stop`, `status`, `run`, `attach`, `clients`, `identity`, `server`, `join`, `service`, `upgrade`, `config`).
-- `src/run.ts`: daemon supervisor process (socket, pid/state files, server link, Relay v2, `dream` scheduler).
-- `src/daemon.ts`: inner protocol core, `role: "admin" | "member"` enforcement, terminals, attachments and `(writerEpoch, inSeq)` input dedupe, files, checkouts, and `agent.*` / `models.*` / `browser.*` / `rtc.*` dispatch.
-- `src/agent.ts` & `src/agent-host.ts`: per-root-session headless `AgentSession` SDK worker pool (`MAX_HOST_WORKERS = 32`, FIFO `busy_queued` + low-RAM eviction, `15 min` idle `AgentSessionRuntime.dispose()`, `33 ms` delta coalescing, paged/ranged `agent.entry_read`, `host_exit` isolation, owner-first recursive delete).
+- `src/run.ts`: daemon supervisor process (socket, pid/state files, unified `/api/node/ws` server link + Relay/board controller, daemon-owned ingest, and bot engine).
+- `src/daemon.ts`: inner protocol core, `role: "admin" | "member"` enforcement, slimmed 7-flag `CAPABILITIES`, terminals, attachments and `(writerEpoch, inSeq)` input dedupe, files, checkouts, and `agent.*` / `bot.*` / `models.*` / `browser.*` / `rtc.*` dispatch.
+- `src/agent.ts`, `src/agent-host.ts`, & `src/agent-telemetry.ts`: per-root-session headless `AgentSession` SDK worker pool (`MAX_HOST_WORKERS = 32`, polymorphic `agent.spawn({ profile, agentId? })`, consolidated `agent.command` returning authoritative `agent`, FIFO `busy_queued` + low-RAM eviction, `15 min` idle `AgentSessionRuntime.dispose()` with `telemetry_summary_json` restore, `33 ms` delta coalescing, paged/ranged `agent.entry_read`, `host_exit` isolation, owner-first recursive delete, and direct `AgentHostContext` injection with zero `pkn_` tokens in workers).
+- `src/ingest.ts`: daemon-owned JSONL trajectory & Herder ingest uploader (`POST /api/node/ingest/batch`, `PUT /api/node/ingest/stage-line`, inline `goalMd`/`planMd` up to `256 KiB` each).
+- `src/bot.ts` & `src/bot-scheduler.ts`: Bot engine syncing `/api/node/sync/bots*`, materializing `SOUL.md`/`MEMORY.md`/`workspace/` alongside `node.sqlite`, running cron/interval/once/look_around/memory_upkeep schedules, webhook dispatch, and `@<slug>` chatroom triggers.
 - `src/fff-host.ts`: daemon-owned shared `fff` IPC sidecar pooled per canonical `cwd`.
-- `src/relay.ts` & `src/dream.ts`: single multiplexed `/api/relay/v2/connect` connection (`64 KiB`-batched `session.upsert` up to `512` sessions, persistent ACK-after-persist dedupe, 1:1 & `@mention` wakeup) and wake-preempted `20 min` per-project `dream` timers.
+- `src/link.ts` & `src/relay.ts`: single unified `/api/node/ws` WebSocket (`transportVersion: 2`, client-initiated `{"type":"ping"}`, E2E `crypto.ts` channels, control-plane sync pushes, `64 KiB`-batched `agent.sync` & `session.upsert` up to `512` sessions, `node.sqlite` `relay_dedupe` ACK-after-persist, 1:1 & `@mention` wakeup, and daemon-owned `board_update` publishing).
 - `src/models.ts`: cancelable `ModelRuntime.login` bridge (`models.*`) into `0600` `$PIKA_NODE_HOME/agent/auth.json`.
 - `src/browser.ts`: ownership-verified loopback CDP `Page.startScreencast` (`<= 256 KiB` frames, multi-viewer non-blocking ack) and full-surface `Human Browser Lease`.
 - `src/rtc.ts`: parent-channel-bound `rtc.*` manager (`0 s` revocation fence, single-fingerprint DTLS pinning, `pika-term/1`, `Human Input Lease`) supervising `crates/pika-rtc-helper`.
-- `src/join.ts`, `src/service.ts`, `src/upgrade.ts`, `src/diagnostics.ts`: `pkt_` SHA-256-pinned enrollment, OS service installation (`launchd`/`systemd --user` + `Linger` check/`schtasks`), Ed25519 monotonic upgrades, and `admin`-redacted `<= 64 KiB` diagnostics.
+- `src/join.ts`, `src/service.ts`, `src/upgrade.ts`, `src/drain-probe.ts`, `src/diagnostics.ts`: `pkt_` SHA-256-pinned enrollment (`POST /api/node/join`), OS service installation (`launchd`/`systemd --user` + `Linger` check/`schtasks`), Ed25519 monotonic upgrades, fail-closed idle probes, and `admin`-redacted `<= 64 KiB` diagnostics.
 - `src/terminal.ts` & `src/snapshot.ts`: auxiliary PTY + headless `@xterm/headless` screen (sole query answerer, seq/snapshot).
-- `src/link.ts`: `?v=2` WebSocket to the server (client-initiated `{"type":"ping"}`) and E2E `crypto.ts` channels; `src/protocol.ts` & `src/crypto.ts`: re-exports of `@pika/protocol`.
-- `src/socket.ts`: unix socket (`attach` and local probe clients); `src/files.ts`: files (denying `$PIKA_NODE_HOME` except `uploads/`, and `~/.pi/agent`); `src/checkouts.ts` & `src/repository.ts`: checkouts, hardened `checkout.clone`/`create`, and worktrees; `src/store.ts`: config, identity, allowlist (`role`), pending enrolments.
+- `src/socket.ts`: unix socket (`attach` and local idle-probe clients); `src/files.ts`: files (denying `$PIKA_NODE_HOME` except `uploads/`, and `~/.pi/agent`); `src/checkouts.ts` & `src/repository.ts`: checkouts, hardened `checkout.clone`/`create`, and worktrees; `src/store.ts`: `config.json` (`version: 1`), `identity.json`, and `node.sqlite`-backed allowlist (`PRAGMA data_version` live reload + `onClientsChanged`) and pending enrolments.
 
 ## Tests
 

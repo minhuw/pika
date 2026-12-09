@@ -24,15 +24,14 @@ pika is included in `@pika/agent-modules` and listed strictly last in `packages/
 
 ## Configuration
 
-### Host-managed configuration (`pika-node`)
+### Host-managed configuration (`pika-node` & `AgentHostContext`)
 
-`packages/agent-modules/pika/` is host-configured exclusively via `Symbol.for("pi-pika.host-config")` (`RuntimeHostConfig`), injected by `pika-node` over Node IPC into each `agent-host` worker from `$PIKA_NODE_HOME/config.json`. Standalone `pika.json`, `/pika login`, `/pika logout`, and `PIKA_URL` / `PIKA_TOKEN` overrides were removed in `v0.3.0`.
+`packages/agent-modules/pika/` is host-configured exclusively via the typed per-worker `AgentHostContext` (`packages/agent-modules/host-context.ts`, passed directly through `createModule(host)` from `packages/agent-modules/manifest.ts`). Workers receive **zero `pkn_` credentials**: all trajectory ingest, Relay messaging, Recall/Memory HTTP calls (`/api/node/agent/*`), and Swarm Board updates flow through typed daemon IPC (`host.daemon`), keeping `pkn_` strictly inside `pika-node`. Standalone `pika.json`, `/pika login`, `/pika logout`, and `PIKA_URL` / `PIKA_TOKEN` overrides were removed in `v0.3.0`.
 
-| Field (`RuntimeHostConfig`) | Default | Meaning |
+| Field (`AgentHostConfig`) | Default | Meaning |
 | --- | --- | --- |
-| `url` | none | Server URL from `$PIKA_NODE_HOME/config.json`, including any base path (`https://pika.example.com` or `https://homelab.example/pika`). |
-| `token` | none | Unified `pkn_` node credential from `pika-node join` or `pika node create`. |
-| `nodeHome` | `$PIKA_NODE_HOME` | Root directory for per-stream cursors (`$PIKA_NODE_HOME/pika/`). |
+| `serverUrl` | none | Non-secret display server URL from `$PIKA_NODE_HOME/config.json` (for `/pika status` display only). |
+| `nodeHome` | `$PIKA_NODE_HOME` | Root directory for daemon-owned stream cursors (`$PIKA_NODE_HOME/pika/`). |
 | `exclude` | `[]` | Working directories pika skips (below). |
 | `memory` | `{ autoDream: true, dreamIdleMinutes: 20 }` | Optional dream trigger settings (`autoDream`, `dreamIdleMinutes`, `dreamModel`). |
 | `relay` | `{ sideAnswers: true, sideAnswerSeconds: 60 }` | Optional relay side-answer settings. |
@@ -83,9 +82,9 @@ A top-level TUI session that pika uploads asks when it starts in such a reposito
 
 An answer applies at once: the session's next upload carries the new `project` and `repository`, and memory tools and dreams use them. A memory index the session already pinned stays until a new session. pika reads `project.json` at every lookup, so an answer given in one pi process applies in the others too, and hand edits apply at once; an invalid field is ignored. Sessions already uploaded and notes already saved stay under the identity they had: nothing moves to the new one. Before you give a name, make sure no other repository on this device uses it, as pika cannot check.
 
-### Delivery and stream cursors
+### Delivery and stream cursors (daemon-owned ingest)
 
-pika never blocks or fails a turn. Its handlers only enqueue work, and errors are recorded for `/pika`. Uploads run in the background as gzip batches under 8 MiB (uncompressed); oversized single session lines (up to 32 MiB) stream via `PUT /api/ingest/v1/stage-line`. Inline timing and context snapshots are attached unconditionally (legacy request/blob disk spooling was removed in `v0.3.0`).
+pika never blocks or fails a turn. Its handlers record inline timing + context snapshots and notify `pika-node`'s daemon-owned ingest uploader (`packages/pika-node/src/ingest.ts`) over typed IPC (`host.daemon.ingest`). Uploads run in the daemon as gzip batches under 8 MiB (uncompressed) to `POST /api/node/ingest/batch` (with Herder `goalMd` / `planMd` carried inline on the stream object up to 256 KiB each); oversized single session lines (up to 32 MiB) stream via `PUT /api/node/ingest/stage-line`. Inline timing and context snapshots are attached unconditionally (legacy request/blob disk spooling was removed in `v0.3.0`).
 
 Network errors, timeouts (30 s per batch), and error answers other than 401, 409, and 413 are retried with exponential backoff from 0.5 s up to 60 s. A 401 stops uploading until a new session starts with updated node credentials. When the last session shuts down, pika flushes for at most 2 s, and whatever remains is resumed from the saved stream cursor on the next start.
 
@@ -113,14 +112,9 @@ After a crash or a lost connection nothing is lost and nothing is duplicated on 
 
 ### Child-session hook
 
-Extensions never import each other. pika exposes itself to child-session creators through a process-wide registry:
+Extensions never import each other. pika registers its child-session hook on the typed per-worker `AgentHostContext` (`host.childSessionHooks` in `packages/agent-modules/host-context.ts`):
 
-```ts
-const hooks: Set<{ name: string; extensionFactory: (pi: ExtensionAPI) => void }> =
-	(globalThis as any)[Symbol.for("pi-extensions.child-session-hooks")] ??= new Set();
-```
-
-- Whoever needs the `Set` first creates it. pika adds one hook named `"pika"` when it starts capturing and removes it when the last captured session shuts down, or at `/pika logout`.
+- pika adds one hook named `"pika"` when it starts capturing and removes it when the last captured session shuts down.
 - An extension that creates child `AgentSession`s (Subagents and Herder in this collection) appends every registered hook's `extensionFactory`, last, to the child's `extensionFactories`, even when the child loads no other extensions.
 - While a hook is registered, Subagents persists every child as a Pi session file in its configured session directory, including nested and `persist_session: false` children. Herder always persists step sessions in `<runDir>/sessions/`.
 
@@ -137,26 +131,19 @@ Before the child's first prompt, the creator appends a link entry to the child s
 
 Every field except `kind` is optional, and `herder` is present only for Herder steps. The server links the child to its parent from this entry and falls back to the session header's `parentSession`. Another extension that creates child sessions can follow the same contract to have them captured and linked.
 
-### Credentials registry
+### Daemon IPC bridge (`host.daemon`)
 
-pika publishes its active server credentials for [relay](#relay), [recall](#recall), and [memory](#memory) through a process-global registry, so module copies loaded for other cwds share them:
+Workers hold zero `pkn_` credentials and do not use process-global credential registries. Instead, `pika-node` provides `host.daemon` on `AgentHostContext` (`packages/agent-modules/host-context.ts`):
 
-```ts
-const registry: {
-	current: { url: string; token: string; isExcluded(cwd: string): boolean } | undefined;
-	listeners: Set<() => void>;
-	repository?: (cwd: string) => Promise<{ project?: string; repository?: string }>;
-} = (globalThis as any)[Symbol.for("pi-extensions.pika.credentials")] ??= { current: undefined, listeners: new Set() };
-```
-
-- `current` is set while pika is enabled with a URL and token, and `undefined` when it is disabled (including `PIKA_DISABLED=1`), logged out, or unconfigured. `isExcluded` applies the [exclude list](#exclude-list).
-- pika reads the configuration at each session start, `/pika login`, and `/pika logout`, and calls every listener after each change, including a login that switches servers. A configuration that reads the same is no change.
-- `repository(cwd)` resolves the git repository of `cwd` as pika files sessions (see [Projects and repositories](#projects-and-repositories)): `project` is its name and `repository` its web URL without credentials, both absent outside git. It is cached per cwd once git answered, never rejects, and settles within a few seconds. pika sets it whether or not it is logged in; older pika versions lack it, so callers fall back to the basename of `cwd`. relay names its sessions' project with it, and recall resolves `scope: "project"` with it.
-- Either side may create the registry first.
+- `host.daemon.ingest`: notifies daemon-owned `packages/pika-node/src/ingest.ts` of session and Herder journal writes, metadata refreshes, and status queries.
+- `host.daemon.relay`: multiplexes Relay messaging (`send`, `ack`, `state`) over the daemon's single `/api/node/ws` WebSocket and proxies Relay HTTP lookups under `/api/node/relay/*`.
+- `host.daemon.agentHttp`: proxies authenticated `Bearer pkn_` HTTP calls to `{base}/api/node/agent/*` for [recall](#recall) and [memory](#memory).
+- `host.daemon.dream`: coordinates per-`cwd` dream preemption across workers in the daemon.
+- `resolveRepository(cwd)` (`packages/agent-modules/pika/repository.ts`) resolves `project` and `repository` consistently for capture, relay, recall, and memory.
 
 ### Herder runs
 
-Herder emits `herder:run` on `pi.events` with `{ runId, runDir, journalPath, goalPath, planPath, repo, title }` when a run starts or resumes and after journal appends. pika tails `journalPath` as stream `herder:<runId>` and uploads `goal.md` and `plan.md` as documents whenever their sha256 changes. The uploaded versions are recorded with the server URL, like the acknowledged hashes, so after `/pika login` switches to another server the new server gets each run's goal and plan again without waiting for them to change. Versions recorded by pika 0.1, without a URL, count as the server's that the acknowledged hashes were recorded for. Only runs started from a captured session are uploaded.
+Herder emits `herder:run` on `pi.events` with `{ runId, runDir, journalPath, goalPath, planPath, repo, title }` when a run starts or resumes and after journal appends. pika notifies `pika-node`'s daemon-owned ingest (`packages/pika-node/src/ingest.ts`), which tails `journalPath` as stream `herder:<runId>` and sends `goal.md` and `plan.md` inline (`goalMd`, `planMd`, up to 256 KiB each) whenever their sha256 changes. Only runs started from a captured session are uploaded.
 
 ### Command usage entries
 
@@ -182,9 +169,9 @@ The server is the only route between sessions, including two sessions on the sam
 
 ### Requirements
 
-- pika logged in with `/pika login`. relay uses pika's server URL and device token; there is no separate key or login. It reads them from the [credentials registry](#credentials-registry), so it follows `/pika login` and `/pika logout` at once.
+- `pika-node` enrolled against a pika server (`pika-node join <url>` or `pika-node server <url>`). relay delegates over `host.daemon.relay` IPC to the daemon's single multiplexed `/api/node/ws` WebSocket; workers open zero direct WebSockets and hold no `pkn_` credentials.
 - A pika server 0.3.0 or newer with relay on (the default). With an older server, or one started with `PIKA_RELAY=off`, sessions stay offline and pi says so once per process.
-- Node's built-in `WebSocket` with custom headers, which Node 22.19 and newer provide.
+- Node 22.19 or newer.
 
 ### Open by default
 
@@ -245,17 +232,17 @@ A chatroom is a named group of sessions. Only you add a session to one: `/relay 
 
 The footer's `relay-rooms` status lists this session's joined rooms in sorted order, such as `#dev #ops`, whether or not they have a representative. It clears when the session has no joined rooms or shuts down; footer extensions show it alongside the representative status.
 
-### Swarm boards
+### Swarm boards (daemon-owned)
 
-A coordinator session that runs a swarm publishes its kanban board in process on `globalThis[Symbol.for("pi-extensions.swarm-boards")]` (`board.ts`; pika creates the registry with `??=` when it loads first). pika uploads the board of each top-level session it captures (TUI or RPC mode, no parent session) to `PUT /api/relay/v1/boards/<sessionId>` with the device token: the full snapshot, at most one request per board per second, always the latest one, and the last one again when the session ends (waiting at most 2 s). The web UI's chatroom view shows the boards of the room's members. A failed upload is recorded once as `/pika`'s last error: a network error, 429, or 5xx retries after 5 s, doubling up to 60 s; a refusal (400, 401, 403, 404, 413) stops that board's uploads until the login changes. Contract: "Boards" in [RELAY.md](../../../docs/specs/RELAY.md).
+Swarm board publishing is owned directly by `pika-node` (`packages/pika-node/src/relay.ts`). As the daemon observes `orchestration_state` snapshots from a coordinator worker, it throttles updates (~1 s per session, flushing immediately on hibernate or shutdown) and pushes `board_update` frames over the node's single `/api/node/ws` WebSocket. The server stores the latest snapshot in `relay_boards`, and the web UI's chatroom view reads member boards via `GET /api/v1/relay/rooms/{name}/boards`. Contract: "Boards" in [RELAY.md](../../../docs/specs/RELAY.md).
 
 ### Representatives
 
 A chatroom can have one representative: a member session that talks to you for the room. The other members take it that you do not read them and report to it in the room; it passes on to you what they need you to know or decide, and sends your answers back.
 
-- `/relay represent <room>` makes this session the room's representative, joining the room if needed and replacing any earlier representative. It needs [swarm mode](../orchestration/README.md), so the session stays free to answer: without it, relay refuses with "Turn on /swarm first: a representative must stay responsive." relay reads the mode from the session modes registry (`Symbol.for("pi-extensions.session-modes")`), which swarm mode publishes. `/relay represent off <room>` stops representing one room, and `/relay represent off` every room this session represents; leaving a room also ends it.
-- When swarm mode goes off in a representative, relay stops representing every room within half a second and tells you. Swarm mode leaves the registry at every shutdown, `/reload`'s too, and that is not turning it off: a session that quits or reloads stays the representative. Once it connects again and lists its rooms, it checks the mode and stops if swarm mode is off; so does a session the server names representative without it.
-- Each member learns its rooms' representatives when it connects and whenever one changes: the server pushes a `room` frame to every online member, and relay lists the rooms again (`GET /api/relay/v1/rooms`, whose rooms carry `representative`).
+- `/relay represent <room>` makes this session the room's representative, joining the room if needed and replacing any earlier representative. It needs [swarm mode](../orchestration/README.md), so the session stays free to answer: without it, relay refuses with "Turn on /swarm first: a representative must stay responsive." relay reads active modes from `host.sessionModes` (`AgentHostContext`), which swarm mode publishes. `/relay represent off <room>` stops representing one room, and `/relay represent off` every room this session represents; leaving a room also ends it.
+- When swarm mode goes off in a representative, relay stops representing every room within half a second and tells you. Swarm mode leaves `host.sessionModes` at every shutdown, `/reload`'s too, and that is not turning it off: a session that quits or reloads stays the representative. Once it connects again and lists its rooms, it checks the mode and stops if swarm mode is off; so does a session the server names representative without it.
+- Each member learns its rooms' representatives when it connects and whenever one changes: the server pushes a `room` frame to every online member over `/api/node/ws`, and relay refreshes rooms via daemon IPC (`/api/node/relay/rooms`, whose rooms carry `representative`).
 - The model learns its role in each room from a hidden message at the start of a run. The representative is told to pass the members' results, questions, and decisions on to you, merged and without repeats, and to send your answers back to the members concerned. Another member is told that you do not read it and which session represents you, to post what you need to know or decide in the room, mentioning the representative, to end its turns with a one-line status, and to answer you if you write to it directly. The message is sent once when the role changes, and again only when the model can no longer see it: after a compaction drops it, or on a `/tree` branch without it. When a role ends, a one-line "You no longer …" message is sent once. A message for one room stays under 400 bytes.
 - The footer's `representative` status shows `📣 rep #room` in the representative and `→ rep <name or id> #room` in the other members. `/relay` lists the rooms this session represents and who represents its other rooms.
 
@@ -306,13 +293,13 @@ Top-level sessions in the TUI or RPC mode get four tools; print and JSON session
 
 recall lets the agent search and read the sessions and Herder runs pika has uploaded from every machine and project. It can look up earlier decisions, solutions to past errors, and the steps and outcome of a Herder run. Use [`/continue-session <session ID> [instructions]`](../continue-session/README.md) to read a recorded session and continue its work in the current session.
 
-It reads through the server's agent read API (`{base}/api/agent/v1/`, "Agent read API" in [`docs/specs/SPEC.md`](../../../docs/specs/SPEC.md)), which sees every recorded session and Herder run, published or not, with credentials scrubbed as in public responses.
+It reads through the server's agent read API (`{base}/api/node/agent/`, "Agent read API" in [`docs/specs/SPEC.md`](../../../docs/specs/SPEC.md)) via `pika-node`'s `host.daemon.agentHttp` IPC bridge, which sees every recorded session and Herder run, published or not, with credentials scrubbed as in public responses.
 
 ### Requirements
 
-- pika logged in with `/pika login`. recall uses pika's server URL and device token; there is no separate key or login. It reads them from the [credentials registry](#credentials-registry), so it follows `/pika login` and `/pika logout` at once.
+- `pika-node` enrolled against a pika server (`pika-node join <url>` or `pika-node server <url>`). recall delegates through `host.daemon.agentHttp` so the daemon attaches `Authorization: Bearer <pkn_>` without exposing credentials to workers.
 - A pika server with the agent read API (its `/api/health` lists the `agent` feature).
-- Read access for the device, which every device has by default. To stop a device's agents, turn off "Agents can read" for it on the server's Devices page, or run `pika token read-access <device> off` on the server; `pika token create <name> --no-read-access` creates a device without it. Revoking the device's token leaves the switch as it was, and a pairing that continues the device keeps it.
+- Read access for the node (`nodes.read_access = 1`, off by default for newly joined nodes). Turn on "Agents can read" for the node in **Settings → Nodes**, or run `pika node read-access <node> on` on the server.
 
 ### Tools
 
@@ -328,9 +315,9 @@ Every result starts with a line saying it is recorded history from past sessions
 
 A call fails, and the model reads why, when:
 
-- pika is not logged in: run `/pika login`;
-- the server rejects the device token (HTTP 401): run `/pika login` to pair the device again;
-- the device's read access is off (HTTP 403 `read_access_denied`): turn "Agents can read" back on for it, or run `pika token read-access <device> on`;
+- `pika-node` is not connected to a pika server: enroll the node with `pika-node join <url>`;
+- the server rejects the node credential (HTTP 401): re-enroll the node;
+- the node's read access is off (HTTP 403 `read_access_denied`): enable "Agents can read" for the node, or run `pika node read-access <node> on`;
 - the server has no agent read API (HTTP 404, and `/api/health` does not list `agent`): upgrade the server;
 - the session id or run id is unknown;
 - the server's agent read API has no Herder runs (HTTP 404 for both a run and the run list): upgrade the server;
@@ -424,7 +411,16 @@ location /pika/ {
     proxy_send_timeout 120s;
     proxy_read_timeout 120s;
 }
-location /pika/api/relay/ {
+location /pika/api/node/ws {
+    proxy_pass http://127.0.0.1:7171;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+location /pika/api/v1/node/connect {
     proxy_pass http://127.0.0.1:7171;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
@@ -435,7 +431,7 @@ location /pika/api/relay/ {
 }
 ```
 
-Then enroll each machine with `pika-node join https://homelab.example/pika` (using a Join Ticket from **Settings → Nodes**, or `docker exec pika pika node create laptop` + `pika-node server https://homelab.example/pika`). The server README covers Caddy, subdomain deployments, and proxy authentication. If the proxy authenticates viewers, exempt the node endpoints (`api/ingest/`, `api/relay/`, `api/agent/`, `api/node/`, `api/node-sync/`, `api/v1/nodes/join`), health, and public pages and assets, including documentation. Use the server's deployment examples for the full path rules, and keep owner pages and `api/v1/` protected.
+Then enroll each machine with `pika-node join https://homelab.example/pika` (using a Join Ticket from **Settings → Nodes**, or `docker exec pika pika node create laptop` + `pika-node server https://homelab.example/pika`). The server README covers Caddy, subdomain deployments, and proxy authentication. If the proxy authenticates viewers, exempt the node namespace (`api/node/`), public namespace (`api/public/`), Desktop PKCE token exchange (`auth/clients/token`), health (`api/health`), and public pages and assets, including documentation. Use the server's deployment examples for the full path rules, and keep owner pages and `api/v1/` protected.
 
 ## Tests
 
