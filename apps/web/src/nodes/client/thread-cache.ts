@@ -1,16 +1,22 @@
+import type { NodeChannel } from "../channel";
 import {
 	type AgentAttachEntry,
 	type AgentCommand,
+	type AgentCommandResponse,
 	type AgentInfo,
+	type AgentKind,
 	type AgentRunState,
 	type AgentSlashCommand,
 	type OrchestrationStateSnapshot,
 	sanitize,
 } from "../contract";
 import { projectAgents, projectCheckouts, projectTerminals } from "../optimistic-ledger";
+import type { LearnedSlashCommandsStore } from "../slash-commands";
 import type { AgentStreamStore } from "../stream-store";
 import {
+	cleanAgent,
 	emptyThread,
+	entryMessageRole,
 	estimateLoadedEntriesBytes,
 	estimateThreadBytes,
 	lastLoadedEntryId,
@@ -19,6 +25,8 @@ import {
 } from "./normalize";
 import {
 	type AgentThreadState,
+	type BeginThreadSpawnParams,
+	type BeginThreadSpawnResult,
 	type CoalescerState,
 	type CommandAgentOptions,
 	MAX_WARM_ATTACHMENTS,
@@ -26,9 +34,13 @@ import {
 	MAX_WARM_THREADS,
 	type NodeEntry,
 	type OptimisticUserPrompt,
+	type PendingSpawnRecord,
+	type QueuedSpawnCommand,
+	type SpawnPhase,
 } from "./types";
+import { generateUuidV7 } from "./uuidv7";
 
-// --- Thread map, LRU cache, and warm attachment helpers ---------------------------------------------------
+// --- Thread map, LRU cache, and warm attachment helpers ---
 
 export function touchThreadLru(entry: NodeEntry, agentId: string): void {
 	if (entry.threadLru.has(agentId)) entry.threadLru.delete(agentId);
@@ -74,9 +86,7 @@ export function cancelGraceDetach(entry: NodeEntry, agentId: string): void {
 }
 
 export function clearAllGraceTimers(entry: NodeEntry): void {
-	for (const pending of entry.graceDetachTimers.values()) {
-		clearTimeout(pending.timer);
-	}
+	for (const pending of entry.graceDetachTimers.values()) clearTimeout(pending.timer);
 	entry.graceDetachTimers.clear();
 }
 
@@ -114,7 +124,7 @@ export function activateWarmAttachment(
 export function enforceThreadLru(node: string, entry: NodeEntry, streamStore: AgentStreamStore, pinnedAgentId?: string): void {
 	const isForeground = (id: string): boolean =>
 		id === pinnedAgentId ||
-		entry.speculativeByPendingId.has(id) ||
+		entry.pendingSpawns.has(id) ||
 		(entry.agentThreads.get(id)?.optimisticPrompts?.length ?? 0) > 0 ||
 		(entry.activeAgentAttachments.has(id) && !entry.graceDetachTimers.has(id)) ||
 		entry.attachingAgents.has(id) ||
@@ -128,7 +138,6 @@ export function enforceThreadLru(node: string, entry: NodeEntry, streamStore: Ag
 		return true;
 	};
 
-	// Phase 1: Enforce ~32 MiB byte budget by shedding `loadedEntries` blobs first.
 	let totalBytes = 0;
 	const sizes = new Map<string, number>();
 	for (const [id, thread] of entry.agentThreads) {
@@ -161,7 +170,6 @@ export function enforceThreadLru(node: string, entry: NodeEntry, streamStore: Ag
 		if (nextMap) entry.agentThreads = nextMap;
 	}
 
-	// Phase 2: Enforce bounded 24-thread LRU count cap (evicting oldest detached threads first).
 	if (entry.agentThreads.size > MAX_WARM_THREADS) {
 		const nextMap = new Map(entry.agentThreads);
 		for (const id of [...entry.threadLru]) {
@@ -176,13 +184,7 @@ export function enforceThreadLru(node: string, entry: NodeEntry, streamStore: Ag
 export function markThreadLoading(entry: NodeEntry, agentId: string): boolean {
 	const existing = entry.agentThreads.get(agentId);
 	if (existing?.hydrationState === "hydrated") return false;
-	const base =
-		existing ??
-		emptyThread(
-			agentId,
-			false,
-			entry.rawAgents.find((a) => a.agentId === agentId),
-		);
+	const base = existing ?? emptyThread(agentId, false, entry.rawAgents.find((a) => a.agentId === agentId));
 	if (base.hydrationState === "loading" && existing) return false;
 	setThread(entry, agentId, { ...base, hydrationState: "loading" }, true);
 	return true;
@@ -199,7 +201,7 @@ export function markThreadsDetached(entry: NodeEntry): void {
 	entry.prewarmInFlight.clear();
 	entry.prewarmCooldownUntil.clear();
 	entry.cachedCapabilities = undefined;
-	entry.initialPromptByNonce.clear();
+	entry.initialPromptByAgent.clear();
 	entry.bootstrapPendingAgents.clear();
 	if (entry.bootstrapQueues.size > 0) {
 		const disconnectErr = new Error("Node disconnected before queued command could be sent.");
@@ -248,18 +250,19 @@ export function purgeAgentState(
 	streamStore.deleteAgent(node, agentId);
 }
 
-// --- Projection & raw agent helpers -----------------------------------------------------------------------
+// --- Projection & raw agent helpers ---
 
 export function buildProjectedAgents(entry: NodeEntry): AgentInfo[] {
 	const projectedReal = projectAgents(entry.rawAgents, entry.ledger, entry.agentThreads);
-	if (entry.speculativeByPendingId.size === 0) return projectedReal;
-	const speculativeAgents: AgentInfo[] = [];
-	for (const rec of entry.speculativeByPendingId.values()) {
-		if (!rec.cancelled) speculativeAgents.push(rec.agent);
+	if (entry.pendingSpawns.size === 0) return projectedReal;
+	const realIds = new Set(projectedReal.map((a) => a.agentId));
+	const pendingAgents: AgentInfo[] = [];
+	for (const rec of entry.pendingSpawns.values()) {
+		if (!rec.cancelled && !realIds.has(rec.agentId)) pendingAgents.push(rec.agent);
 	}
-	if (speculativeAgents.length === 0) return projectedReal;
-	speculativeAgents.reverse();
-	return [...speculativeAgents, ...projectedReal];
+	if (pendingAgents.length === 0) return projectedReal;
+	pendingAgents.reverse();
+	return [...pendingAgents, ...projectedReal];
 }
 
 export function reprojectAgents(entry: NodeEntry): void {
@@ -312,9 +315,7 @@ export function mergeStreamExtras(
 	node: string,
 	agentId: string,
 	thread: AgentThreadState,
-	override?: {
-		orchestrationState?: OrchestrationStateSnapshot | undefined;
-	},
+	override?: { orchestrationState?: OrchestrationStateSnapshot | undefined },
 ): AgentThreadState {
 	const extras = streamStore.peekExtras(node, agentId);
 	const hasOrchOverride = override !== undefined && "orchestrationState" in override;
@@ -401,12 +402,7 @@ export function appendOptimisticPrompt(
 	agentId: string,
 	command: AgentCommand,
 	options: CommandAgentOptions | undefined,
-	cfg: {
-		agent?: AgentInfo;
-		waking?: boolean;
-		updateBaselineIfExists?: boolean;
-		nextPromptId: () => string;
-	},
+	cfg: { agent?: AgentInfo; waking?: boolean; updateBaselineIfExists?: boolean; nextPromptId: () => string },
 ): { id?: string; added: boolean } {
 	if (
 		(command.type !== "prompt" && command.type !== "steer" && command.type !== "follow_up") ||
@@ -424,7 +420,7 @@ export function appendOptimisticPrompt(
 		const runState = existingThread.runState ?? cfg.agent?.runState ?? "idle";
 		const waking =
 			cfg.waking ??
-			(runState === "hibernated" || runState === "interrupted" || runState === "queued" || existingThread.speculativePhase !== undefined);
+			(runState === "hibernated" || runState === "interrupted" || runState === "queued" || existingThread.spawnPhase !== undefined);
 		const nextPrompt: OptimisticUserPrompt = {
 			id: optId,
 			agentId,
@@ -446,7 +442,338 @@ export function appendOptimisticPrompt(
 	return { id: optId, added: false };
 }
 
-// --- In-flight dedup & single-flight coalescers -----------------------------------------------------------
+// --- Canonical UUIDv7 pending-spawn lifecycle (0 ID swaps, 0 stream-bucket migration) ---
+
+export function beginThreadSpawnState(
+	entry: NodeEntry,
+	params: BeginThreadSpawnParams,
+	nextPromptId: () => string,
+): BeginThreadSpawnResult {
+	const agentId = params.agentId?.trim() || generateUuidV7();
+	const now = Date.now();
+	const isConv = params.kind === "conversation";
+	const trimmedMsg = (params.message ?? "").trim();
+	const derivedName = params.name?.trim() || (isConv && trimmedMsg ? trimmedMsg.slice(0, 48) : undefined);
+	const phase: SpawnPhase = params.phase ?? "spawning";
+
+	const agent = cleanAgent({
+		agentId,
+		sessionId: agentId,
+		rootSessionId: agentId,
+		cwd: params.cwd,
+		...(derivedName ? { name: derivedName } : {}),
+		...(params.checkoutId ? { checkoutId: params.checkoutId } : {}),
+		...(params.worktreePath ? { worktreePath: params.worktreePath } : {}),
+		...(params.provider ? { provider: params.provider } : {}),
+		...(params.model ? { model: params.model } : {}),
+		...(params.thinking ? { thinking: params.thinking } : {}),
+		...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
+		...(isConv ? { kind: "conversation" } : {}),
+		...(isConv && params.conversationTools ? { conversationTools: { ...params.conversationTools } } : {}),
+		runState: "running",
+		archived: false,
+		pinned: false,
+		generation: 0,
+		leafId: null,
+		pendingRequests: [],
+		createdAt: now,
+		updatedAt: now,
+	});
+
+	const hasInitialPrompt =
+		params.message !== undefined && !trimmedMsg.startsWith("/") && (trimmedMsg.length > 0 || (params.images?.length ?? 0) > 0);
+	const initialPromptId = hasInitialPrompt ? nextPromptId() : undefined;
+	const initialPrompts: OptimisticUserPrompt[] = initialPromptId
+		? [
+				{
+					id: initialPromptId,
+					agentId,
+					text: params.message ?? "",
+					imageCount: params.images?.length ?? 0,
+					baselineLastEntryId: null,
+					waking: true,
+					settled: false,
+				},
+			]
+		: [];
+
+	const thread: AgentThreadState = {
+		...emptyThread(agentId, false, agent),
+		hydrationState: "hydrated",
+		runState: "running",
+		optimisticPrompts: initialPrompts,
+		spawnPhase: phase,
+	};
+
+	const record: PendingSpawnRecord = {
+		agentId,
+		agent,
+		phase,
+		cancelled: false,
+		holdBootstrapQueue: params.holdBootstrapQueue ?? hasInitialPrompt,
+		...(initialPromptId ? { initialPromptId } : {}),
+		queuedCommands: [],
+	};
+
+	entry.cancelledSpawns.delete(agentId);
+	entry.initialPromptByAgent.delete(agentId);
+	if (initialPromptId) entry.initialPromptByAgent.set(agentId, initialPromptId);
+	entry.pendingSpawns.set(agentId, record);
+
+	setThread(entry, agentId, thread, true);
+	reprojectAgents(entry);
+
+	return { agentId, agent, thread, ...(initialPromptId ? { initialPromptId } : {}) };
+}
+
+export function updatePendingSpawnState(
+	entry: NodeEntry,
+	agentId: string,
+	patch: { phase?: SpawnPhase; cwd?: string; checkoutId?: string; worktreePath?: string },
+): boolean {
+	const record = entry.pendingSpawns.get(agentId);
+	if (record && !record.cancelled) {
+		const nextAgent: AgentInfo = { ...record.agent };
+		let agentChanged = false;
+		for (const key of ["cwd", "checkoutId", "worktreePath"] as const) {
+			const val = patch[key];
+			if (val !== undefined && nextAgent[key] !== val) {
+				nextAgent[key] = sanitize(val);
+				agentChanged = true;
+			}
+		}
+		if (agentChanged) record.agent = nextAgent;
+		if (patch.phase !== undefined) {
+			record.phase = patch.phase;
+			patchThread(entry, agentId, (t) => (t.spawnPhase === patch.phase ? null : { spawnPhase: patch.phase }));
+		}
+		reprojectAgents(entry);
+		return true;
+	}
+	if (patch.phase !== undefined) {
+		return patchThread(entry, agentId, (t) => (t.spawnPhase === patch.phase ? null : { spawnPhase: patch.phase }));
+	}
+	return false;
+}
+
+export interface ReconcilePendingSpawnContext {
+	streamStore: AgentStreamStore;
+	learnedCommands: LearnedSlashCommandsStore;
+	commitWireDetach: (node: string, entry: NodeEntry, agentId: string) => Promise<void>;
+	upsertAgent: (node: string, agent: AgentInfo, options?: { incomingCommands?: AgentSlashCommand[]; forceEmit?: boolean }) => void;
+	stopAgent: (node: string, agentId: string) => Promise<void>;
+	flushQueuedCommands: (node: string, agentId: string, queued: QueuedSpawnCommand[]) => void;
+	emit: () => void;
+	emitWithStream: (notifiers: Array<(() => void) | null | undefined>) => void;
+}
+
+export function reconcilePendingSpawnState(
+	ctx: ReconcilePendingSpawnContext,
+	node: string,
+	entry: NodeEntry,
+	realAgent: AgentInfo,
+	options: {
+		incomingCommands?: AgentSlashCommand[];
+		phase?: SpawnPhase;
+		attached?: boolean;
+		promptAccepted?: boolean;
+		channel?: NodeChannel;
+	} = {},
+): AgentInfo {
+	const cleaned = cleanAgent(realAgent);
+	const agentId = cleaned.agentId;
+	const attachAccepted = Boolean(options.attached && (!options.channel || entry.channel === options.channel));
+
+	if (entry.cancelledSpawns.has(agentId)) {
+		const alreadyStopped = entry.cancelledSpawns.get(agentId) === true;
+		const hadPending = entry.pendingSpawns.delete(agentId);
+		entry.initialPromptByAgent.delete(agentId);
+		entry.bootstrapPendingAgents.delete(agentId);
+		if (hadPending) {
+			reprojectAgents(entry);
+			ctx.emit();
+		}
+		if (attachAccepted && options.channel) {
+			void options.channel.request("agent.detach", { agentId }).catch(() => {});
+		}
+		if (!alreadyStopped && cleaned.runState !== "hibernated" && !cleaned.exited) {
+			entry.cancelledSpawns.set(agentId, true);
+			void ctx.stopAgent(node, agentId).catch(() => {});
+		}
+		return cleaned;
+	}
+
+	const record = entry.pendingSpawns.get(agentId);
+	if (record) entry.pendingSpawns.delete(agentId);
+	else ctx.upsertAgent(node, cleaned, { ...(options.incomingCommands ? { incomingCommands: options.incomingCommands } : {}) });
+
+	if (attachAccepted) activateWarmAttachment(node, entry, agentId, ctx.commitWireDetach);
+	let thread = entry.agentThreads.get(agentId);
+	if (record || attachAccepted) thread ??= emptyThread(agentId, attachAccepted, cleaned);
+
+	let notifyHandoffs: (() => void) | null = null;
+	if (thread) {
+		const initialPromptId = record?.initialPromptId ?? entry.initialPromptByAgent.get(agentId);
+		if (options.promptAccepted) entry.initialPromptByAgent.delete(agentId);
+		const prompts =
+			options.promptAccepted && initialPromptId
+				? (thread.optimisticPrompts ?? []).map((p) => (p.id === initialPromptId ? { ...p, settled: true } : p))
+				: (thread.optimisticPrompts ?? []);
+		const recPrompts = record || options.promptAccepted ? reconcileThreadPrompts(ctx.streamStore, node, agentId, prompts, thread.entries) : null;
+		notifyHandoffs = recPrompts?.notifyHandoffs ?? null;
+
+		const hasAssistantOrStream =
+			thread.entries.some((item) => entryMessageRole(item) === "assistant") ||
+			ctx.streamStore.peekStreamingMessages(node, agentId).length > 0;
+		const nextPhase: SpawnPhase | undefined = record
+			? hasAssistantOrStream
+				? undefined
+				: cleaned.runState === "queued"
+					? "queued"
+					: (options.phase ?? (attachAccepted ? "hydrating" : "attaching"))
+			: options.phase !== undefined && thread.entries.length === 0
+				? cleaned.runState === "queued"
+					? "queued"
+					: options.phase
+				: thread.spawnPhase;
+
+		const nextThread: AgentThreadState = {
+			...thread,
+			...(attachAccepted ? { attached: true, hydrationState: "hydrated" as const } : {}),
+			...(record
+				? {
+						generation: cleaned.generation,
+						sessionId: cleaned.sessionId || thread.sessionId,
+						leafId: cleaned.leafId ?? thread.leafId,
+						runState: cleaned.runState,
+					}
+				: {}),
+			...(recPrompts ? { optimisticPrompts: recPrompts.remaining } : {}),
+			spawnPhase: nextPhase,
+			...(record || attachAccepted ? mergeThreadCommands(thread, options.incomingCommands) : {}),
+		};
+		if (record || attachAccepted || recPrompts || nextPhase !== thread.spawnPhase) {
+			setThread(entry, agentId, nextThread, true);
+		}
+	}
+
+	if (!record) {
+		if (notifyHandoffs || attachAccepted || options.promptAccepted || options.phase !== undefined) {
+			ctx.emitWithStream([notifyHandoffs]);
+		}
+		return entry.agents.find((a) => a.agentId === agentId) ?? cleaned;
+	}
+
+	const agentKind: AgentKind = cleaned.kind === "conversation" ? "conversation" : "agent";
+	if (options.incomingCommands?.length) ctx.learnedCommands.learn(node, agentKind, options.incomingCommands);
+	upsertRawAgent(entry, cleaned);
+	reprojectAgents(entry);
+
+	const projectedAgent = entry.agents.find((a) => a.agentId === agentId) ?? cleaned;
+	const notifyTelemetry = ctx.streamStore.setTelemetry(node, agentId, projectedAgent.telemetry, projectedAgent.contextUsage, {
+		sync: true,
+	});
+
+	const queued = record.queuedCommands.splice(0);
+	if (record.holdBootstrapQueue) {
+		entry.bootstrapPendingAgents.add(agentId);
+		if (queued.length > 0) {
+			const existingQueue = entry.bootstrapQueues.get(agentId) ?? [];
+			existingQueue.push(...queued);
+			entry.bootstrapQueues.set(agentId, existingQueue);
+		}
+	} else if (queued.length > 0) {
+		ctx.flushQueuedCommands(node, agentId, queued);
+	}
+
+	ctx.emitWithStream([notifyHandoffs, notifyTelemetry]);
+	return projectedAgent;
+}
+
+export function settlePendingSpawnState(
+	node: string,
+	entry: NodeEntry,
+	agentId: string,
+	cancel: boolean,
+	streamStore: AgentStreamStore,
+): boolean {
+	if (cancel && !entry.pendingSpawns.has(agentId) && entry.rawAgents.some((a) => a.agentId === agentId)) return false;
+	const record = entry.pendingSpawns.get(agentId);
+	entry.initialPromptByAgent.delete(agentId);
+	if (cancel) {
+		entry.cancelledSpawns.set(agentId, false);
+		if (record) record.cancelled = true;
+		entry.pendingSpawns.delete(agentId);
+	} else {
+		entry.pendingSpawns.delete(agentId);
+		entry.cancelledSpawns.delete(agentId);
+	}
+	const removedThread = deleteThread(entry, agentId);
+	streamStore.deleteAgent(node, agentId);
+	if (record && record.queuedCommands.length > 0) {
+		const err = new Error(cancel ? "Thread cancelled before start." : "Failed to start thread.");
+		for (const item of record.queuedCommands.splice(0)) item.reject(err);
+	}
+	if (cancel || record || removedThread) {
+		reprojectAgents(entry);
+		return true;
+	}
+	return false;
+}
+
+export function clearPendingSpawns(entry: NodeEntry, rejectError?: unknown): void {
+	if (rejectError !== undefined) {
+		for (const rec of entry.pendingSpawns.values()) {
+			for (const q of rec.queuedCommands.splice(0)) q.reject(rejectError);
+		}
+	}
+	entry.pendingSpawns.clear();
+	entry.initialPromptByAgent.clear();
+	entry.cancelledSpawns.clear();
+	entry.prewarmInFlight.clear();
+	entry.prewarmCooldownUntil.clear();
+}
+
+export function enqueuePendingSpawnCommand(
+	entry: NodeEntry,
+	agentId: string,
+	record: PendingSpawnRecord,
+	command: AgentCommand,
+	options: CommandAgentOptions | undefined,
+	nextPromptId: () => string,
+	emit: () => void,
+): Promise<AgentCommandResponse> {
+	const { id: queuedOptId, added } = appendOptimisticPrompt(entry, agentId, command, options, {
+		agent: record.agent,
+		waking: true,
+		nextPromptId,
+	});
+	if (added) emit();
+	if (command.type === "set_model") {
+		record.agent = {
+			...record.agent,
+			provider: sanitize(command.provider),
+			model: sanitize(command.modelId),
+			...(command.thinking ? { thinking: sanitize(command.thinking) } : {}),
+			...(command.serviceTier ? { serviceTier: command.serviceTier } : {}),
+		};
+		reprojectAgents(entry);
+		emit();
+	} else if (command.type === "set_thinking_level") {
+		record.agent = { ...record.agent, thinking: sanitize(command.level) };
+		reprojectAgents(entry);
+		emit();
+	} else if (command.type === "set_service_tier") {
+		record.agent = { ...record.agent, serviceTier: command.serviceTier };
+		reprojectAgents(entry);
+		emit();
+	}
+	return new Promise<AgentCommandResponse>((resolve, reject) => {
+		record.queuedCommands.push({ command, ...(queuedOptId ? { optPromptId: queuedOptId } : {}), resolve, reject });
+	});
+}
+
+// --- In-flight dedup & single-flight coalescers ---
 
 export function trackInFlight<T>(map: Map<string, Promise<T>>, key: string, run: () => Promise<T>): Promise<T> {
 	let tracked: Promise<T> | undefined;

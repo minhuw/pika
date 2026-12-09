@@ -8,7 +8,7 @@ import { copyText } from "../../lib/clipboard";
 import { BAR_BUTTON } from "../chrome/Chrome";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
-import { agentLabel, isConversationAgent, isSpeculativeAgentId, type AgentThreadState, type NodeView } from "../client";
+import { agentLabel, isConversationAgent, isSpawningPhase, type AgentThreadState, type NodeView } from "../client";
 import {
 	DEFAULT_CONVERSATION_TOOLS, type AgentCommand, type AgentInfo, type AgentSignal, type AgentSlashCommand,
 	type AgentThinkingLevel, type AgentUIResponse, type ClientRole, type ConversationTools, type ServiceTier,
@@ -162,7 +162,7 @@ export function ConversationsSidebar({
 
 	const renderRow = (item: ConversationEntry) => {
 		const active = !isDraft && item.key === selectedKey;
-		const isSpeculative = isSpeculativeAgentId(item.agent.agentId);
+		const isSpawning = isSpawningPhase(item.node.agentThreads?.get(item.agent.agentId)?.spawnPhase);
 		const title = agentLabel(item.agent);
 		const ts = item.agent.updatedAt ?? item.agent.createdAt;
 		const prefetch = () => schedulePrefetch(item.node.info.id, item.agent.agentId, item.node.link.kind === "ready");
@@ -172,7 +172,7 @@ export function ConversationsSidebar({
 				className="group relative"
 				data-conversation-item={item.agent.agentId}
 				onContextMenu={(event) => {
-					if (isSpeculative) return;
+					if (isSpawning) return;
 					event.preventDefault();
 					event.stopPropagation();
 					openConversationMenu(item, menuAtPointer(event).anchor);
@@ -189,7 +189,7 @@ export function ConversationsSidebar({
 					onFocus={prefetch}
 					onBlur={cancelPrefetch}
 					onKeyDown={(event) => {
-						if (isSpeculative || !isMenuKey(event)) return;
+						if (isSpawning || !isMenuKey(event)) return;
 						event.preventDefault();
 						event.stopPropagation();
 						openConversationMenu(item, menuBelow(event.currentTarget).anchor);
@@ -201,7 +201,7 @@ export function ConversationsSidebar({
 					{multiNode && <span className={cx(NODE_BADGE_CLASS, "group-focus-within:hidden group-hover:hidden")}>{item.node.info.name}</span>}
 					{ts !== undefined && <span className="shrink-0 text-[11px] text-subtle tnum group-focus-within:hidden group-hover:hidden">{shortAgo(ts, now)}</span>}
 				</button>
-				{!isSpeculative && (onTogglePin || onArchive || onDelete) && (
+				{!isSpawning && (onTogglePin || onArchive || onDelete) && (
 					<div className={cx("absolute inset-y-0 right-1.5", HOVER_ACTIONS_CLASS)}>
 						<ConversationActionsMenu
 							nodeId={item.node.info.id}
@@ -373,7 +373,9 @@ export function ConversationCanvas({
 	const prevActiveIdRef = useRef<string | undefined>(active?.agent.agentId);
 	const draftPendingRef = useRef<{ id: string; text: string } | null>(null);
 	const draftSpawnSeqRef = useRef(0);
+	const awaitingPendingBindSeqRef = useRef<number | null>(null);
 	const activePendingForSeqRef = useRef<{ seq: number; pendingId: string } | null>(null);
+	const isSpawningActiveRef = useRef(false);
 
 	useEffect(() => {
 		if (connectedNodes.length === 0) setDraftNodeId("");
@@ -382,7 +384,8 @@ export function ConversationCanvas({
 
 	const activeNodeId = active?.node.info.id;
 	const activeAgentId = active?.agent.agentId;
-	const isSpeculativeActive = Boolean(activeAgentId && isSpeculativeAgentId(activeAgentId));
+	const isSpawningActive = isSpawningPhase(thread?.spawnPhase);
+	isSpawningActiveRef.current = isSpawningActive;
 	const activeConnected = active ? active.node.link.kind === "ready" : connectedNodes.length > 0;
 	const effectiveNodeId = active
 		? active.node.info.id
@@ -403,15 +406,17 @@ export function ConversationCanvas({
 	useEffect(() => {
 		const prevId = prevActiveIdRef.current;
 		prevActiveIdRef.current = activeAgentId;
-		const prevWasSpec = isSpeculativeAgentId(prevId);
-		if (!prevWasSpec) setActionError(undefined);
+		const wasTrackedPending = prevId !== undefined && activePendingForSeqRef.current?.pendingId === prevId;
+		if (!wasTrackedPending) setActionError(undefined);
 		if (activeAgentId) {
-			if (prevId === undefined && isSpeculativeAgentId(activeAgentId)) {
+			if (prevId === undefined && awaitingPendingBindSeqRef.current === draftSpawnSeqRef.current && isSpawningActiveRef.current) {
 				activePendingForSeqRef.current = { seq: draftSpawnSeqRef.current, pendingId: activeAgentId };
+				awaitingPendingBindSeqRef.current = null;
 			} else if (activePendingForSeqRef.current?.pendingId !== activeAgentId) {
 				activePendingForSeqRef.current = null;
+				awaitingPendingBindSeqRef.current = null;
 			}
-		} else if (!prevWasSpec) {
+		} else if (!wasTrackedPending) {
 			activePendingForSeqRef.current = null;
 		}
 	}, [activeNodeId, activeAgentId]);
@@ -470,6 +475,7 @@ export function ConversationCanvas({
 		if (!trimmed || draftPendingRef.current || !effectiveNodeId) return;
 		const draftOptId = `cdraft-${Date.now()}-${++configSeqRef.current}`;
 		const spawnSeq = ++draftSpawnSeqRef.current;
+		awaitingPendingBindSeqRef.current = spawnSeq;
 		activePendingForSeqRef.current = null;
 		setActionError(undefined);
 		const nextPending = { id: draftOptId, text: trimmed };
@@ -483,6 +489,7 @@ export function ConversationCanvas({
 			...(draftModel.serviceTier ? { serviceTier: draftModel.serviceTier } : {}),
 			conversationTools: draftTools,
 		}).catch((failure) => {
+			if (awaitingPendingBindSeqRef.current === spawnSeq) awaitingPendingBindSeqRef.current = null;
 			if (draftPendingRef.current?.id === draftOptId) {
 				draftPendingRef.current = null;
 				setDraftPending(null);
@@ -575,7 +582,7 @@ export function ConversationCanvas({
 					</button>
 				)}
 
-				{active && !isSpeculativeActive && (
+				{active && !isSpawningActive && (
 					<ConversationActionsMenu
 						nodeId={active.node.info.id}
 						agent={active.agent}

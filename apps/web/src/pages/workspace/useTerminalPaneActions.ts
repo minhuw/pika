@@ -2,7 +2,7 @@ import { type Dispatch, type MutableRefObject, type SetStateAction, useCallback,
 import type { NavigateFunction } from "react-router";
 import type { Change } from "../../nodes/changes";
 import { changeMode } from "../../nodes/changes";
-import { isSpeculativeAgentId, type NodesClient, type NodesSnapshot, type NodeView } from "../../nodes/client";
+import type { NodesClient, NodesSnapshot, NodeView } from "../../nodes/client";
 import { type AgentInfo, type Checkout, type NodeEvent, sanitize, type TerminalInfo } from "../../nodes/contract";
 import { type EditorStore, isDirty } from "../../nodes/editor";
 import { pruneCodeEditorModels } from "../../nodes/FilePanel";
@@ -90,7 +90,7 @@ export function useTerminalPaneActions(params: {
 	openDesktopTab: (node: string) => void;
 	openCodeSidebar: (sidebar: "files" | "changes", saveMode?: boolean) => void;
 	archiveAgent: (node: string, agentId: string, archived: boolean) => Promise<void>;
-	cancelSpeculativeTab: (node: string, agentId: string) => void;
+	cancelSpawningTab: (node: string, agentId: string) => void;
 	clearAgentUnread: (node: string, agentId: string) => void;
 	setUnreadAgents: Dispatch<SetStateAction<ReadonlySet<string>>>;
 	setPicked: Dispatch<SetStateAction<{ key: string; root: string } | undefined>>;
@@ -132,7 +132,7 @@ export function useTerminalPaneActions(params: {
 		openDesktopTab,
 		openCodeSidebar,
 		archiveAgent,
-		cancelSpeculativeTab,
+		cancelSpawningTab,
 		clearAgentUnread,
 		setUnreadAgents,
 		setPicked,
@@ -198,11 +198,12 @@ export function useTerminalPaneActions(params: {
 						agentId: agent.agentId,
 						place: nodeWs.placeOfAgent(agent.agentId) ?? placeOfTerminal(rail.places, agent),
 						exited: agent.runState === "hibernated" || Boolean(agent.exited),
+						spawning: client?.isSpawningAgent(view.info.id, agent.agentId) ?? false,
 					})),
 				Boolean(view.agentsListed),
 			);
 		}
-	}, [snapshot, railNodes, hub]);
+	}, [client, snapshot, railNodes, hub]);
 
 	// Every file and diff tab's content in its node's editor store; restored files that cannot be read go.
 	useEffect(() => {
@@ -418,8 +419,8 @@ export function useTerminalPaneActions(params: {
 		const nodeWs = hub.get(node);
 		const tab = nodeWs.layout(targetPlace).tabs[tabId];
 		if (!tab) return;
-		if (tab.kind === "agent" && isSpeculativeAgentId(tab.agentId)) {
-			cancelSpeculativeTab(node, tab.agentId);
+		if (tab.kind === "agent" && client?.isSpawningAgent(node, tab.agentId)) {
+			cancelSpawningTab(node, tab.agentId);
 			nodeWs.update(targetPlace, (current) => closeTab(current, tabId, { forget: true }));
 			return;
 		}
@@ -447,8 +448,8 @@ export function useTerminalPaneActions(params: {
 						for (const id of group?.tabOrder ?? []) {
 							if (id === tabId) continue;
 							const other = current.tabs[id];
-							if (other && !other.pinned && other.kind === "agent" && isSpeculativeAgentId(other.agentId)) {
-								cancelSpeculativeTab(ready.info.id, other.agentId);
+							if (other && !other.pinned && other.kind === "agent" && client?.isSpawningAgent(ready.info.id, other.agentId)) {
+								cancelSpawningTab(ready.info.id, other.agentId);
 							}
 						}
 						ws.update(place, (next) => closeOthers(next, tabId));

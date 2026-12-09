@@ -4,7 +4,6 @@ import { UI_ICON_STROKE } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { SidebarGlyph } from "../chrome/Chrome";
 import { tip } from "../chrome/Tooltips";
-import { isSpeculativeAgentId } from "../client";
 import type { PageCommands } from "../keys";
 
 export const HOVER_ACTIONS_CLASS =
@@ -64,7 +63,7 @@ export function useDebouncedAgentPrefetch(onPrefetchAgent?: (nodeId: string, age
 	const schedule = useCallback(
 		(nodeId: string, agentId: string, enabled = true) => {
 			cancel();
-			if (!onPrefetchAgent || !enabled || isSpeculativeAgentId(agentId)) return;
+			if (!onPrefetchAgent || !enabled) return;
 			timerRef.current = setTimeout(() => {
 				timerRef.current = null;
 				onPrefetchAgent(nodeId, agentId);

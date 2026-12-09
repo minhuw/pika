@@ -22,6 +22,7 @@ import {
 	type TerminalInfo,
 } from "../contract";
 import { sanitizeSlashCommands } from "../slash-commands";
+import { deepValueEqual } from "../stream-store";
 import type { AgentThreadState, NodeView, OptimisticUserPrompt, PaneSessionView } from "./types";
 
 export const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -46,28 +47,6 @@ export function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 const TELEMETRY_ONLY_AGENT_KEYS: ReadonlySet<string> = new Set(["telemetry", "contextUsage", "updatedAt"]);
 
-export function structuralValueEqual(a: unknown, b: unknown): boolean {
-	if (Object.is(a, b)) return true;
-	if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") return false;
-	if (Array.isArray(a) || Array.isArray(b)) {
-		if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-		for (let i = 0; i < a.length; i++) {
-			if (!structuralValueEqual(a[i], b[i])) return false;
-		}
-		return true;
-	}
-	const recA = a as Record<string, unknown>;
-	const recB = b as Record<string, unknown>;
-	const keysA = Object.keys(recA);
-	const keysB = Object.keys(recB);
-	if (keysA.length !== keysB.length) return false;
-	for (const key of keysA) {
-		if (!Object.hasOwn(recB, key)) return false;
-		if (!structuralValueEqual(recA[key], recB[key])) return false;
-	}
-	return true;
-}
-
 /**
  * Compares two `AgentInfo` records across all structural fields while ignoring high-frequency
  * `telemetry`, `contextUsage`, and `updatedAt` ticks so telemetry-only `agent.status` updates can
@@ -79,7 +58,7 @@ export function agentStructuralEqual(a: AgentInfo, b: AgentInfo): boolean {
 	const recB = b as unknown as Record<string, unknown>;
 	for (const key of Object.keys(recA)) {
 		if (TELEMETRY_ONLY_AGENT_KEYS.has(key)) continue;
-		if (!structuralValueEqual(recA[key], recB[key])) return false;
+		if (!deepValueEqual(recA[key], recB[key])) return false;
 	}
 	for (const key of Object.keys(recB)) {
 		if (TELEMETRY_ONLY_AGENT_KEYS.has(key)) continue;

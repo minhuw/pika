@@ -1,8 +1,18 @@
-import type { AgentThinkingLevel } from "../../contract";
+import type { AgentThinkingLevel, ServiceTier } from "../../contract";
 
-export type ServiceTier = "standard" | "fast" | "flex";
-export const SERVICE_TIERS: readonly ServiceTier[] = ["standard", "fast", "flex"] as const;
-export const isServiceTier = (value: unknown): value is ServiceTier => value === "standard" || value === "fast" || value === "flex";
+export {
+	isServiceTier,
+	SERVICE_TIERS,
+	type AgentChatroomSummary,
+	type AgentContextBreakdown,
+	type AgentTelemetrySnapshot,
+	type AgentToolHotspot,
+	type AgentToolStatEntry,
+	type AgentToolStats as AgentToolStatsTelemetry,
+	type AgentTurnTelemetry,
+	type AgentUsageTelemetry,
+	type ServiceTier,
+} from "../../contract";
 
 export type ChartEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export const CHART_EFFORTS: readonly ChartEffort[] = ["low", "medium", "high", "xhigh", "max"] as const;
@@ -13,88 +23,6 @@ export const TIER_META: Readonly<Record<ServiceTier, { name: string; mult: numbe
 	standard: { name: "Standard", mult: 1.0, tag: "" },
 	fast: { name: "Fast", mult: 2.0, tag: "2×" },
 };
-
-export interface AgentTurnTelemetry {
-	id: string;
-	turnIndex: number;
-	ttftMs: number;
-	thinkingMs: number;
-	outputMs: number;
-	toolMs: number;
-	tokensPerSec?: number;
-	thinkingTokens?: number;
-	outputTokens?: number;
-	toolCount: number;
-	costUsd?: number;
-	detail?: string;
-}
-
-export interface AgentToolStatEntry {
-	name: string;
-	calls: number;
-	errors: number;
-	totalMs: number;
-}
-
-export interface AgentToolHotspot {
-	callId: string;
-	name: string;
-	summary: string;
-	durationMs: number;
-	isError?: boolean;
-}
-
-export interface AgentChatroomSummary {
-	room: string;
-	unread: number;
-	peerCount: number;
-	lastSender?: string;
-	lastPreview?: string;
-	lastAt?: number;
-	isRep?: boolean;
-}
-
-export interface AgentUsageTelemetry {
-	input: number;
-	output: number;
-	thinking: number;
-	cacheRead: number;
-	cacheWrite: number;
-	totalTokens: number;
-	costUsd?: number;
-	cacheSavedUsd?: number;
-}
-
-export interface AgentContextBreakdown {
-	window: number;
-	/** Canonical semantic context-window composition buckets. */
-	systemPrompt: number;
-	toolDefinitions: number;
-	userMessages: number;
-	assistantText: number;
-	toolCalls: number;
-	toolResults: number;
-	thinking: number;
-}
-
-export interface AgentToolStatsTelemetry {
-	totalCalls: number;
-	errorCount: number;
-	totalDurationMs: number;
-	byTool: AgentToolStatEntry[];
-	hotspots: AgentToolHotspot[];
-}
-
-export interface AgentTelemetrySnapshot {
-	tokensPerSec?: number;
-	sparkline?: number[];
-	ttftMs?: number;
-	usage?: AgentUsageTelemetry;
-	contextBreakdown?: AgentContextBreakdown;
-	turns?: AgentTurnTelemetry[];
-	toolStats?: AgentToolStatsTelemetry;
-	chatrooms?: AgentChatroomSummary[];
-}
 
 const THINKING_TO_EFFORT: Readonly<Record<AgentThinkingLevel, ChartEffort>> = { off: "low", minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" };
 const THINKING_BARS: Readonly<Record<AgentThinkingLevel, number>> = { off: 0, minimal: 1, low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };

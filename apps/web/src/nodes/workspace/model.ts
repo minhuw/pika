@@ -366,10 +366,7 @@ export function replaceTab(ws: Workspace, tabId: string, replacement: WorkspaceT
 }
 
 export function storeWorkspace(ws: Workspace): StoredWorkspace {
-	const kept = dropTabs(
-		ws,
-		(t) => t.kind === "diff" || t.kind === "desktop" || t.kind === "draft" || (t.kind === "agent" && t.agentId.startsWith("pending:")),
-	);
+	const kept = dropTabs(ws, (t) => t.kind === "diff" || t.kind === "desktop" || t.kind === "draft");
 	return { root: kept.root, groups: groupOrder(kept), tabs: Object.values(kept.tabs), activeGroupId: kept.activeGroupId };
 }
 

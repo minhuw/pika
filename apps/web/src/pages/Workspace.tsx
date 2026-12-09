@@ -7,7 +7,7 @@ import { RELAY_BADGE_POLL_MS, useHealth, useOnlineSessions } from "../lib/relay"
 import { useAppliedTheme, useTheme } from "../lib/theme";
 import { buildQuickRoots, makeNativeDirectoryPicker, makeNodeListFolders } from "../nodes/chrome/folderPickerWiring";
 import { useMenu } from "../nodes/chrome/Menu";
-import { isSpeculativeAgentId, paneSession } from "../nodes/client";
+import { paneSession } from "../nodes/client";
 import { type AgentModelProviderCatalog, sanitize, type TerminalInfo } from "../nodes/contract";
 import { EnsureWorkspaceRuntime, NodesClientFactory, useWorkspaceRuntime } from "../nodes/runtime";
 import { railAgents, useInbox } from "../nodes/workspace/AgentRail";
@@ -392,7 +392,9 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	});
 
 	const activeSessionKey =
-		ready && resolvedBoundAgentId && !isSpeculativeAgentId(resolvedBoundAgentId) ? `${ready.info.id}:${resolvedBoundAgentId}` : undefined;
+		ready && resolvedBoundAgentId && !client?.isSpawningAgent(ready.info.id, resolvedBoundAgentId)
+			? `${ready.info.id}:${resolvedBoundAgentId}`
+			: undefined;
 	const prevSessionKeyRef = useRef<string | undefined>(activeSessionKey);
 	useEffect(() => {
 		if (prevSessionKeyRef.current === activeSessionKey) return;
@@ -472,7 +474,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 		openDesktopTab,
 		openCodeSidebar,
 		archiveAgent: agentCtrl.archiveAgent,
-		cancelSpeculativeTab: agentCtrl.cancelSpeculativeTab,
+		cancelSpawningTab: agentCtrl.cancelSpawningTab,
 		clearAgentUnread: agentCtrl.clearAgentUnread,
 		setUnreadAgents: agentCtrl.setUnreadAgents,
 		setPicked,

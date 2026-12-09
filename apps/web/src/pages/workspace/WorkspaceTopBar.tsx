@@ -9,7 +9,6 @@ import {
 	type AgentThreadState,
 	agentLabel,
 	homePath,
-	isSpeculativeAgentId,
 	type NodesClient,
 	type NodesSnapshot,
 	type NodeView,
@@ -190,7 +189,7 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 
 	const stripOverflow =
 		domain === "agents" && layout.majorMode === "agent" && ready && place ? (
-			activeAgentInfo && !isSpeculativeAgentId(activeAgentInfo.agentId) && agentActions ? (
+			activeAgentInfo && !client?.isSpawningAgent(ready.info.id, activeAgentInfo.agentId) && agentActions ? (
 				<AgentOverflowMenu
 					agent={activeAgentInfo}
 					home={home}

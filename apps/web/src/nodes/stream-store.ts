@@ -23,193 +23,10 @@ export interface AgentStreamSnapshot {
 	readonly contextUsage?: AgentContextUsage;
 	readonly orchestrationState?: OrchestrationStateSnapshot;
 	readonly processes: readonly Record<string, unknown>[];
-	/** True once `setProcesses` has delivered an authoritative `processes_state` (including empty `[]`). */
+	/** True once `setProcesses` has delivered an authoritative `processes_state` (including `[]`). */
 	readonly hasProcesses: boolean;
 	/** Maps persisted `entry.id` -> live `messageId` or optimistic prompt id for zero-flicker DOM handoff. */
 	readonly handoffKeys: ReadonlyMap<string, string>;
-}
-
-const EMPTY_MESSAGES: readonly StreamingMessageState[] = Object.freeze([]);
-const EMPTY_BASH: readonly StreamingBashState[] = Object.freeze([]);
-const EMPTY_PROCESSES: readonly Record<string, unknown>[] = Object.freeze([]);
-const EMPTY_HANDOFF_KEYS: ReadonlyMap<string, string> = new Map<string, string>();
-
-/** Referentially stable empty snapshot returned whenever an `(node, agentId)` has no stream state. */
-export const EMPTY_AGENT_STREAM_SNAPSHOT: AgentStreamSnapshot = Object.freeze({
-	streamingMessages: EMPTY_MESSAGES,
-	bashExecutions: EMPTY_BASH,
-	processes: EMPTY_PROCESSES,
-	hasProcesses: false,
-	handoffKeys: EMPTY_HANDOFF_KEYS,
-});
-
-const MAX_HANDOFF_KEYS = 256;
-const FALLBACK_FRAME_MS = 16;
-
-interface StreamingMessageAccumulator {
-	messageId: string;
-	contentIndex: number;
-	kind: string;
-	textChunks: string[];
-	thinkingChunks: string[];
-	materialized: StreamingMessageState | null;
-}
-
-interface StreamingBashAccumulator {
-	id: string;
-	toolCallId?: string;
-	command?: string;
-	stdoutChunks: string[];
-	stderrChunks: string[];
-	materialized: StreamingBashState | null;
-}
-
-interface AgentStreamBucket {
-	readonly node: string;
-	readonly agentId: string;
-	messageOrder: StreamingMessageAccumulator[];
-	messageById: Map<string, StreamingMessageAccumulator>;
-	bashOrder: StreamingBashAccumulator[];
-	bashById: Map<string, StreamingBashAccumulator>;
-	telemetry?: AgentTelemetrySnapshot;
-	contextUsage?: AgentContextUsage;
-	orchestrationState?: OrchestrationStateSnapshot;
-	processes: Record<string, unknown>[];
-	hasProcesses: boolean;
-	handoffKeys: Map<string, string>;
-	lastClearedMessageId?: string;
-	messagesDirty: boolean;
-	bashDirty: boolean;
-	metaDirty: boolean;
-	snapshot: AgentStreamSnapshot;
-}
-
-function streamKey(node: string, agentId: string): string {
-	return `${node}\0${agentId}`;
-}
-
-function joinChunks(chunks: string[]): string {
-	if (chunks.length === 0) return "";
-	if (chunks.length === 1) return chunks[0]!;
-	const joined = chunks.join("");
-	chunks.length = 1;
-	chunks[0] = joined;
-	return joined;
-}
-
-function materializeMessage(acc: StreamingMessageAccumulator): StreamingMessageState {
-	if (acc.materialized !== null) return acc.materialized;
-	const text = joinChunks(acc.textChunks);
-	const thinking = joinChunks(acc.thinkingChunks);
-	acc.materialized = Object.freeze({
-		messageId: acc.messageId,
-		contentIndex: acc.contentIndex,
-		kind: acc.kind,
-		text,
-		thinking,
-	});
-	return acc.materialized;
-}
-
-function materializeBash(acc: StreamingBashAccumulator): StreamingBashState {
-	if (acc.materialized !== null) return acc.materialized;
-	const stdout = joinChunks(acc.stdoutChunks);
-	const stderr = joinChunks(acc.stderrChunks);
-	acc.materialized = Object.freeze({
-		id: acc.id,
-		...(acc.toolCallId !== undefined ? { toolCallId: acc.toolCallId } : {}),
-		...(acc.command !== undefined ? { command: acc.command } : {}),
-		stdout,
-		stderr,
-	});
-	return acc.materialized;
-}
-
-function contextUsageEqual(a: AgentContextUsage | undefined, b: AgentContextUsage | undefined): boolean {
-	if (a === b) return true;
-	if (!a || !b) return false;
-	return a.tokens === b.tokens && a.contextWindow === b.contextWindow && a.percent === b.percent;
-}
-
-function deepValueEqual(a: unknown, b: unknown): boolean {
-	if (Object.is(a, b)) return true;
-	if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") return false;
-	if (Array.isArray(a) || Array.isArray(b)) {
-		if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-		for (let i = 0; i < a.length; i++) {
-			if (!deepValueEqual(a[i], b[i])) return false;
-		}
-		return true;
-	}
-	const recA = a as Record<string, unknown>;
-	const recB = b as Record<string, unknown>;
-	const keysA = Object.keys(recA);
-	const keysB = Object.keys(recB);
-	if (keysA.length !== keysB.length) return false;
-	for (const key of keysA) {
-		if (!Object.hasOwn(recB, key)) return false;
-		if (!deepValueEqual(recA[key], recB[key])) return false;
-	}
-	return true;
-}
-
-function createBucket(node: string, agentId: string): AgentStreamBucket {
-	return {
-		node,
-		agentId,
-		messageOrder: [],
-		messageById: new Map(),
-		bashOrder: [],
-		bashById: new Map(),
-		processes: [],
-		hasProcesses: false,
-		handoffKeys: new Map(),
-		messagesDirty: false,
-		bashDirty: false,
-		metaDirty: false,
-		snapshot: EMPTY_AGENT_STREAM_SNAPSHOT,
-	};
-}
-
-function rebuildSnapshot(bucket: AgentStreamBucket): AgentStreamSnapshot {
-	const prev = bucket.snapshot;
-	const streamingMessages = bucket.messagesDirty
-		? bucket.messageOrder.length === 0
-			? EMPTY_MESSAGES
-			: Object.freeze(bucket.messageOrder.map(materializeMessage))
-		: prev.streamingMessages;
-	const bashExecutions = bucket.bashDirty
-		? bucket.bashOrder.length === 0
-			? EMPTY_BASH
-			: Object.freeze(bucket.bashOrder.map(materializeBash))
-		: prev.bashExecutions;
-	const processes = bucket.metaDirty
-		? bucket.processes.length === 0
-			? EMPTY_PROCESSES
-			: Object.freeze([...bucket.processes])
-		: prev.processes;
-	const handoffKeys = bucket.metaDirty
-		? bucket.handoffKeys.size === 0
-			? EMPTY_HANDOFF_KEYS
-			: new Map(bucket.handoffKeys)
-		: prev.handoffKeys;
-
-	bucket.messagesDirty = false;
-	bucket.bashDirty = false;
-	bucket.metaDirty = false;
-
-	const next: AgentStreamSnapshot = Object.freeze({
-		streamingMessages,
-		bashExecutions,
-		...(bucket.telemetry !== undefined ? { telemetry: bucket.telemetry } : {}),
-		...(bucket.contextUsage !== undefined ? { contextUsage: bucket.contextUsage } : {}),
-		...(bucket.orchestrationState !== undefined ? { orchestrationState: bucket.orchestrationState } : {}),
-		processes,
-		hasProcesses: bucket.hasProcesses,
-		handoffKeys,
-	});
-	bucket.snapshot = next;
-	return next;
 }
 
 export interface AgentMessageUpdateInput {
@@ -233,11 +50,147 @@ export interface AgentStreamHandoffOptions {
 	clearsBash?: boolean;
 }
 
+const EMPTY_MESSAGES: readonly StreamingMessageState[] = Object.freeze([]);
+const EMPTY_BASH: readonly StreamingBashState[] = Object.freeze([]);
+const EMPTY_PROCESSES: readonly Record<string, unknown>[] = Object.freeze([]);
+const EMPTY_HANDOFF_KEYS: ReadonlyMap<string, string> = new Map();
+const MAX_HANDOFF_KEYS = 256;
+const FALLBACK_FRAME_MS = 16;
+
+export const EMPTY_AGENT_STREAM_SNAPSHOT: AgentStreamSnapshot = Object.freeze({
+	streamingMessages: EMPTY_MESSAGES,
+	bashExecutions: EMPTY_BASH,
+	processes: EMPTY_PROCESSES,
+	hasProcesses: false,
+	handoffKeys: EMPTY_HANDOFF_KEYS,
+});
+
+interface MessageAcc {
+	messageId: string;
+	contentIndex: number;
+	kind: string;
+	textChunks: string[];
+	thinkingChunks: string[];
+	materialized: StreamingMessageState | null;
+}
+
+interface BashAcc {
+	id: string;
+	toolCallId?: string;
+	command?: string;
+	stdoutChunks: string[];
+	stderrChunks: string[];
+	materialized: StreamingBashState | null;
+}
+
+interface AgentStreamBucket {
+	messageOrder: MessageAcc[];
+	messageById: Map<string, MessageAcc>;
+	bashOrder: BashAcc[];
+	bashById: Map<string, BashAcc>;
+	telemetry?: AgentTelemetrySnapshot;
+	contextUsage?: AgentContextUsage;
+	orchestrationState?: OrchestrationStateSnapshot;
+	processes: Record<string, unknown>[];
+	hasProcesses: boolean;
+	handoffKeys: Map<string, string>;
+	lastClearedMessageId?: string;
+	messagesDirty: boolean;
+	bashDirty: boolean;
+	metaDirty: boolean;
+	snapshot: AgentStreamSnapshot;
+}
+
+const streamKey = (node: string, agentId: string): string => `${node}\0${agentId}`;
+
+function joinChunks(chunks: string[]): string {
+	if (chunks.length === 0) return "";
+	if (chunks.length === 1) return chunks[0]!;
+	const joined = chunks.join("");
+	chunks.length = 1;
+	chunks[0] = joined;
+	return joined;
+}
+
+const materializeMessage = (acc: MessageAcc): StreamingMessageState =>
+	(acc.materialized ??= Object.freeze({
+		messageId: acc.messageId,
+		contentIndex: acc.contentIndex,
+		kind: acc.kind,
+		text: joinChunks(acc.textChunks),
+		thinking: joinChunks(acc.thinkingChunks),
+	}));
+
+const materializeBash = (acc: BashAcc): StreamingBashState =>
+	(acc.materialized ??= Object.freeze({
+		id: acc.id,
+		...(acc.toolCallId !== undefined ? { toolCallId: acc.toolCallId } : {}),
+		...(acc.command !== undefined ? { command: acc.command } : {}),
+		stdout: joinChunks(acc.stdoutChunks),
+		stderr: joinChunks(acc.stderrChunks),
+	}));
+
+export function deepValueEqual(a: unknown, b: unknown): boolean {
+	if (Object.is(a, b)) return true;
+	if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") return false;
+	if (Array.isArray(a) || Array.isArray(b)) {
+		if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+		for (let i = 0; i < a.length; i++) if (!deepValueEqual(a[i], b[i])) return false;
+		return true;
+	}
+	const recA = a as Record<string, unknown>;
+	const recB = b as Record<string, unknown>;
+	const keysA = Object.keys(recA);
+	if (keysA.length !== Object.keys(recB).length) return false;
+	for (const key of keysA) if (!Object.hasOwn(recB, key) || !deepValueEqual(recA[key], recB[key])) return false;
+	return true;
+}
+
+const createBucket = (): AgentStreamBucket => ({
+	messageOrder: [],
+	messageById: new Map(),
+	bashOrder: [],
+	bashById: new Map(),
+	processes: [],
+	hasProcesses: false,
+	handoffKeys: new Map(),
+	messagesDirty: false,
+	bashDirty: false,
+	metaDirty: false,
+	snapshot: EMPTY_AGENT_STREAM_SNAPSHOT,
+});
+
+function rebuildSnapshot(bucket: AgentStreamBucket): AgentStreamSnapshot {
+	const prev = bucket.snapshot;
+	const streamingMessages = bucket.messagesDirty
+		? bucket.messageOrder.length === 0 ? EMPTY_MESSAGES : Object.freeze(bucket.messageOrder.map(materializeMessage))
+		: prev.streamingMessages;
+	const bashExecutions = bucket.bashDirty
+		? bucket.bashOrder.length === 0 ? EMPTY_BASH : Object.freeze(bucket.bashOrder.map(materializeBash))
+		: prev.bashExecutions;
+	const processes = bucket.metaDirty
+		? bucket.processes.length === 0 ? EMPTY_PROCESSES : Object.freeze([...bucket.processes])
+		: prev.processes;
+	const handoffKeys = bucket.metaDirty
+		? bucket.handoffKeys.size === 0 ? EMPTY_HANDOFF_KEYS : new Map(bucket.handoffKeys)
+		: prev.handoffKeys;
+	bucket.messagesDirty = bucket.bashDirty = bucket.metaDirty = false;
+	return (bucket.snapshot = Object.freeze({
+		streamingMessages,
+		bashExecutions,
+		...(bucket.telemetry !== undefined ? { telemetry: bucket.telemetry } : {}),
+		...(bucket.contextUsage !== undefined ? { contextUsage: bucket.contextUsage } : {}),
+		...(bucket.orchestrationState !== undefined ? { orchestrationState: bucket.orchestrationState } : {}),
+		processes,
+		hasProcesses: bucket.hasProcesses,
+		handoffKeys,
+	}));
+}
+
 /**
- * Per-`(node, agentId)` high-frequency ephemeral stream store isolated from `NodesClient`'s root snapshot.
- * Accumulates text/thinking/bash deltas in O(1) chunk arrays and flushes at most 1 immutable snapshot per
- * `requestAnimationFrame` (with a 16ms `setTimeout` fallback for hidden tabs and non-rAF environments),
- * while supporting synchronous zero-flicker stream -> persisted `SessionEntry` handoffs.
+ * Per-`(node, agentId)` ephemeral stream store isolated from `NodesClient`'s root snapshot.
+ * Buffers text/thinking/bash deltas in O(1) chunk arrays and flushes at most once per animation frame
+ * (16ms fallback when hidden), while supporting synchronous zero-flicker handoffs.
  */
 export class AgentStreamStore {
 	#buckets = new Map<string, AgentStreamBucket>();
@@ -250,55 +203,36 @@ export class AgentStreamStore {
 	subscribe = (node: string, agentId: string, listener: () => void): (() => void) => {
 		const key = streamKey(node, agentId);
 		let set = this.#listeners.get(key);
-		if (!set) {
-			set = new Set();
-			this.#listeners.set(key, set);
-		}
+		if (!set) this.#listeners.set(key, (set = new Set()));
 		set.add(listener);
 		return () => {
 			const current = this.#listeners.get(key);
-			if (!current) return;
-			current.delete(listener);
-			if (current.size === 0) {
-				this.#listeners.delete(key);
-			}
+			current?.delete(listener);
+			if (current?.size === 0) this.#listeners.delete(key);
 		};
 	};
 
-	getSnapshot = (node: string, agentId: string): AgentStreamSnapshot => {
-		const bucket = this.#buckets.get(streamKey(node, agentId));
-		return bucket ? bucket.snapshot : EMPTY_AGENT_STREAM_SNAPSHOT;
-	};
+	getSnapshot = (node: string, agentId: string): AgentStreamSnapshot =>
+		this.#buckets.get(streamKey(node, agentId))?.snapshot ?? EMPTY_AGENT_STREAM_SNAPSHOT;
 
 	appendMessageUpdate(node: string, agentId: string, update: AgentMessageUpdateInput): void {
 		if (this.#disposed) return;
 		const key = streamKey(node, agentId);
-		const bucket = this.#bucket(key, node, agentId);
+		const bucket = this.#bucket(key);
 		const isThinking = update.kind === "thinking" || update.kind === "thinking_delta";
 		bucket.lastClearedMessageId = undefined;
 
 		let acc = bucket.messageById.get(update.messageId);
-		if (acc) {
-			acc.contentIndex = update.contentIndex;
-			acc.kind = update.kind;
-			if (update.delta.length > 0) {
-				if (isThinking) acc.thinkingChunks.push(update.delta);
-				else acc.textChunks.push(update.delta);
-			}
-			acc.materialized = null;
-		} else {
-			acc = {
-				messageId: update.messageId,
-				contentIndex: update.contentIndex,
-				kind: update.kind,
-				textChunks: !isThinking && update.delta.length > 0 ? [update.delta] : [],
-				thinkingChunks: isThinking && update.delta.length > 0 ? [update.delta] : [],
-				materialized: null,
-			};
+		if (!acc) {
+			acc = { messageId: update.messageId, contentIndex: update.contentIndex, kind: update.kind, textChunks: [], thinkingChunks: [], materialized: null };
 			bucket.messageById.set(update.messageId, acc);
 			bucket.messageOrder.push(acc);
+		} else {
+			acc.contentIndex = update.contentIndex;
+			acc.kind = update.kind;
+			acc.materialized = null;
 		}
-
+		if (update.delta.length > 0) (isThinking ? acc.thinkingChunks : acc.textChunks).push(update.delta);
 		bucket.messagesDirty = true;
 		this.#markDirty(key);
 	}
@@ -306,29 +240,25 @@ export class AgentStreamStore {
 	appendBashUpdate(node: string, agentId: string, update: AgentBashUpdateInput): void {
 		if (this.#disposed) return;
 		const key = streamKey(node, agentId);
-		const bucket = this.#bucket(key, node, agentId);
+		const bucket = this.#bucket(key);
 
 		let acc = bucket.bashById.get(update.id);
-		if (acc) {
-			if (update.command !== undefined) acc.command = update.command;
-			if (update.delta.length > 0) {
-				if (update.stream === "stderr") acc.stderrChunks.push(update.delta);
-				else acc.stdoutChunks.push(update.delta);
-			}
-			acc.materialized = null;
-		} else {
+		if (!acc) {
 			acc = {
 				id: update.id,
 				...(update.toolCallId !== undefined ? { toolCallId: update.toolCallId } : {}),
 				...(update.command !== undefined ? { command: update.command } : {}),
-				stdoutChunks: update.stream === "stdout" && update.delta.length > 0 ? [update.delta] : [],
-				stderrChunks: update.stream === "stderr" && update.delta.length > 0 ? [update.delta] : [],
+				stdoutChunks: [],
+				stderrChunks: [],
 				materialized: null,
 			};
 			bucket.bashById.set(update.id, acc);
 			bucket.bashOrder.push(acc);
+		} else {
+			if (update.command !== undefined) acc.command = update.command;
+			acc.materialized = null;
 		}
-
+		if (update.delta.length > 0) (update.stream === "stderr" ? acc.stderrChunks : acc.stdoutChunks).push(update.delta);
 		bucket.bashDirty = true;
 		this.#markDirty(key);
 	}
@@ -340,28 +270,12 @@ export class AgentStreamStore {
 		contextUsage: AgentContextUsage | undefined,
 		options?: { sync?: boolean },
 	): (() => void) | null {
-		if (this.#disposed) return null;
-		const key = streamKey(node, agentId);
-		const existing = this.#buckets.get(key);
-		if (!existing && telemetry === undefined && contextUsage === undefined) return null;
-
-		const bucket = existing ?? this.#bucket(key, node, agentId);
-		const sameTelemetry = deepValueEqual(bucket.telemetry, telemetry);
-		const sameContext = contextUsageEqual(bucket.contextUsage, contextUsage);
-		if (sameTelemetry && sameContext) return null;
-
-		bucket.telemetry = telemetry;
-		bucket.contextUsage = contextUsage;
-		bucket.metaDirty = true;
-
-		if (options?.sync) {
-			this.#dirtyKeys.delete(key);
-			this.#cancelScheduledIfClean();
-			rebuildSnapshot(bucket);
-			return () => this.#notify(key);
-		}
-		this.#markDirty(key);
-		return null;
+		return this.#updateMeta(node, agentId, options?.sync, telemetry === undefined && contextUsage === undefined, (bucket) => {
+			if (deepValueEqual(bucket.telemetry, telemetry) && deepValueEqual(bucket.contextUsage, contextUsage)) return false;
+			bucket.telemetry = telemetry;
+			bucket.contextUsage = contextUsage;
+			return true;
+		});
 	}
 
 	applyOrchestrationState(
@@ -370,167 +284,78 @@ export class AgentStreamStore {
 		snapshot: OrchestrationStateSnapshot | undefined,
 		options?: { sync?: boolean },
 	): (() => void) | null {
-		if (this.#disposed) return null;
-		const key = streamKey(node, agentId);
-		const existing = this.#buckets.get(key);
-		if (!existing && snapshot === undefined) return null;
-		const bucket = existing ?? this.#bucket(key, node, agentId);
-		if (deepValueEqual(bucket.orchestrationState, snapshot)) return null;
-		bucket.orchestrationState = snapshot;
-		bucket.metaDirty = true;
-		if (options?.sync) {
-			this.#dirtyKeys.delete(key);
-			this.#cancelScheduledIfClean();
-			rebuildSnapshot(bucket);
-			return () => this.#notify(key);
-		}
-		this.#markDirty(key);
-		return null;
+		return this.#updateMeta(node, agentId, options?.sync, snapshot === undefined, (bucket) => {
+			if (deepValueEqual(bucket.orchestrationState, snapshot)) return false;
+			bucket.orchestrationState = snapshot;
+			return true;
+		});
 	}
 
 	setProcesses(node: string, agentId: string, processes: Record<string, unknown>[]): void {
 		if (this.#disposed) return;
 		const key = streamKey(node, agentId);
-		const bucket = this.#bucket(key, node, agentId);
+		const bucket = this.#bucket(key);
 		bucket.processes = processes;
 		bucket.hasProcesses = true;
 		bucket.metaDirty = true;
 		this.#markDirty(key);
 	}
 
-	/**
-	 * Records a DOM handoff key mapping (`persistedEntryId -> liveMessageId | optimisticPromptId`) so
-	 * live and persisted turns keep the exact same React key with zero remount or animation replay.
-	 */
 	recordHandoffKey(node: string, agentId: string, entryId: string, liveKey: string, options?: { sync?: boolean }): void {
 		if (this.#disposed || !entryId || !liveKey) return;
 		const key = streamKey(node, agentId);
-		const bucket = this.#bucket(key, node, agentId);
+		const bucket = this.#bucket(key);
 		if (bucket.handoffKeys.get(entryId) === liveKey) return;
 		this.#setHandoffKey(bucket, entryId, liveKey);
 		bucket.metaDirty = true;
-
-		if (options?.sync ?? true) {
-			this.#dirtyKeys.delete(key);
-			this.#cancelScheduledIfClean();
-			rebuildSnapshot(bucket);
-			this.#notify(key);
-		} else {
-			this.#markDirty(key);
-		}
+		if (options?.sync ?? true) this.#commitSync(key, bucket)();
+		else this.#markDirty(key);
 	}
 
-	/**
-	 * Synchronously prepares a zero-flicker stream -> persisted handoff:
-	 * cancels any pending rAF flush for `(node, agentId)`, records `handoffKeys.set(entryId, msg.messageId)`,
-	 * clears streaming messages / bash executions as requested, and rebuilds the immutable snapshot in place.
-	 * Returns a notifier closure to invoke right alongside `NodesClient`'s root emit in the same synchronous tick.
-	 */
+	/** Synchronously prepares a zero-flicker stream -> persisted handoff and returns a notifier closure. */
 	prepareHandoffSync(node: string, agentId: string, options: AgentStreamHandoffOptions): (() => void) | null {
 		if (this.#disposed) return null;
 		const key = streamKey(node, agentId);
 		const hadPendingFlush = this.#dirtyKeys.delete(key);
 		this.#cancelScheduledIfClean();
-
 		const bucket = this.#buckets.get(key);
 		if (!bucket) return null;
 
-		const clearsStreaming = Boolean(options.clearsStreaming);
-		const clearsBash = Boolean(options.clearsBash);
 		const activeMessageId = bucket.messageOrder[0]?.messageId ?? bucket.lastClearedMessageId;
-
-		if (options.entryId && clearsStreaming && activeMessageId) {
+		if (options.entryId && options.clearsStreaming && activeMessageId) {
 			this.#setHandoffKey(bucket, options.entryId, activeMessageId);
 			bucket.lastClearedMessageId = undefined;
 			bucket.metaDirty = true;
 		}
-
-		if (clearsStreaming && bucket.messageOrder.length > 0) {
-			if (!options.entryId) {
-				bucket.lastClearedMessageId = bucket.messageOrder[0]?.messageId;
-			}
+		if (options.clearsStreaming && bucket.messageOrder.length > 0) {
+			if (!options.entryId) bucket.lastClearedMessageId = bucket.messageOrder[0]?.messageId;
 			bucket.messageOrder = [];
 			bucket.messageById.clear();
 			bucket.messagesDirty = true;
 		}
-
-		if (clearsBash && bucket.bashOrder.length > 0) {
+		if (options.clearsBash && bucket.bashOrder.length > 0) {
 			bucket.bashOrder = [];
 			bucket.bashById.clear();
 			bucket.bashDirty = true;
 		}
-
-		if (hadPendingFlush || bucket.messagesDirty || bucket.bashDirty || bucket.metaDirty) {
-			rebuildSnapshot(bucket);
-			return () => this.#notify(key);
-		}
-		return null;
+		if (!hadPendingFlush && !bucket.messagesDirty && !bucket.bashDirty && !bucket.metaDirty) return null;
+		rebuildSnapshot(bucket);
+		return () => this.#notify(key);
 	}
 
-	clearStreaming(node: string, agentId: string, options: { streaming?: boolean; bash?: boolean; sync?: boolean } = {}): void {
-		if (this.#disposed) return;
-		const key = streamKey(node, agentId);
-		const bucket = this.#buckets.get(key);
-		if (!bucket) return;
-
-		const clearMsgs = options.streaming ?? true;
-		const clearBash = options.bash ?? true;
-		let changed = false;
-
-		if (clearMsgs) {
-			bucket.lastClearedMessageId = undefined;
-			if (bucket.messageOrder.length > 0) {
-				bucket.messageOrder = [];
-				bucket.messageById.clear();
-				bucket.messagesDirty = true;
-				changed = true;
-			}
-		}
-		if (clearBash && bucket.bashOrder.length > 0) {
-			bucket.bashOrder = [];
-			bucket.bashById.clear();
-			bucket.bashDirty = true;
-			changed = true;
-		}
-
-		if (!changed) return;
-		if (options.sync ?? true) {
-			this.#dirtyKeys.delete(key);
-			this.#cancelScheduledIfClean();
-			rebuildSnapshot(bucket);
-			this.#notify(key);
-		} else {
-			this.#markDirty(key);
-		}
-	}
-
-	/** Synchronously materializes currently accumulated streaming messages without triggering a root emit. */
 	peekStreamingMessages(node: string, agentId: string): StreamingMessageState[] {
 		const bucket = this.#buckets.get(streamKey(node, agentId));
-		if (!bucket || bucket.messageOrder.length === 0) return [];
-		return bucket.messageOrder.map((acc) => ({ ...materializeMessage(acc) }));
+		return bucket && bucket.messageOrder.length > 0 ? bucket.messageOrder.map((acc) => ({ ...materializeMessage(acc) })) : [];
 	}
 
-	/** Synchronously materializes currently accumulated streaming bash outputs without triggering a root emit. */
 	peekBashExecutions(node: string, agentId: string): StreamingBashState[] {
 		const bucket = this.#buckets.get(streamKey(node, agentId));
-		if (!bucket || bucket.bashOrder.length === 0) return [];
-		return bucket.bashOrder.map((acc) => ({ ...materializeBash(acc) }));
+		return bucket && bucket.bashOrder.length > 0 ? bucket.bashOrder.map((acc) => ({ ...materializeBash(acc) })) : [];
 	}
 
-	/** Synchronously reads the latest ephemeral orchestration/process fields for structural snapshot coherence. */
-	peekExtras(
-		node: string,
-		agentId: string,
-	): {
-		orchestrationState?: OrchestrationStateSnapshot;
-		processes: Record<string, unknown>[];
-		hasProcesses: boolean;
-	} {
+	peekExtras(node: string, agentId: string): { orchestrationState?: OrchestrationStateSnapshot; processes: Record<string, unknown>[]; hasProcesses: boolean } {
 		const bucket = this.#buckets.get(streamKey(node, agentId));
-		if (!bucket) {
-			return { processes: [], hasProcesses: false };
-		}
+		if (!bucket) return { processes: [], hasProcesses: false };
 		return {
 			...(bucket.orchestrationState !== undefined ? { orchestrationState: bucket.orchestrationState } : {}),
 			processes: [...bucket.processes],
@@ -538,48 +363,25 @@ export class AgentStreamStore {
 		};
 	}
 
-	/** Deterministically flushes pending dirty snapshots synchronously (one agent or all dirty agents). */
-	flushSync(node?: string, agentId?: string): void {
-		if (this.#disposed) return;
-		if (node !== undefined && agentId !== undefined) {
-			const key = streamKey(node, agentId);
-			if (!this.#dirtyKeys.delete(key)) return;
-			this.#cancelScheduledIfClean();
-			const bucket = this.#buckets.get(key);
-			if (!bucket) return;
-			if (bucket.messagesDirty || bucket.bashDirty || bucket.metaDirty) {
-				rebuildSnapshot(bucket);
-				this.#notify(key);
-			}
-			return;
-		}
-		this.#cancelTimers();
-		this.#flushDirty();
-	}
-
 	deleteAgent(node: string, agentId: string): void {
 		const key = streamKey(node, agentId);
 		this.#dirtyKeys.delete(key);
 		this.#cancelScheduledIfClean();
-		if (this.#buckets.delete(key)) {
-			this.#notify(key);
-		}
+		if (this.#buckets.delete(key)) this.#notify(key);
 	}
 
 	clearNode(node: string): void {
 		const prefix = `${node}\0`;
-		const removedKeys: string[] = [];
+		const removed: string[] = [];
 		for (const key of this.#buckets.keys()) {
 			if (key.startsWith(prefix)) {
 				this.#buckets.delete(key);
 				this.#dirtyKeys.delete(key);
-				removedKeys.push(key);
+				removed.push(key);
 			}
 		}
 		this.#cancelScheduledIfClean();
-		for (const key of removedKeys) {
-			this.#notify(key);
-		}
+		for (const key of removed) this.#notify(key);
 	}
 
 	dispose(): void {
@@ -590,19 +392,40 @@ export class AgentStreamStore {
 		this.#listeners.clear();
 	}
 
-	#bucket(key: string, node: string, agentId: string): AgentStreamBucket {
+	#bucket(key: string): AgentStreamBucket {
 		let bucket = this.#buckets.get(key);
-		if (!bucket) {
-			bucket = createBucket(node, agentId);
-			this.#buckets.set(key, bucket);
-		}
+		if (!bucket) this.#buckets.set(key, (bucket = createBucket()));
 		return bucket;
 	}
 
+	#updateMeta(
+		node: string,
+		agentId: string,
+		sync: boolean | undefined,
+		skipIfMissing: boolean,
+		mutate: (bucket: AgentStreamBucket) => boolean,
+	): (() => void) | null {
+		if (this.#disposed) return null;
+		const key = streamKey(node, agentId);
+		const existing = this.#buckets.get(key);
+		if (!existing && skipIfMissing) return null;
+		const bucket = existing ?? this.#bucket(key);
+		if (!mutate(bucket)) return null;
+		bucket.metaDirty = true;
+		if (sync) return this.#commitSync(key, bucket);
+		this.#markDirty(key);
+		return null;
+	}
+
+	#commitSync(key: string, bucket: AgentStreamBucket): () => void {
+		this.#dirtyKeys.delete(key);
+		this.#cancelScheduledIfClean();
+		rebuildSnapshot(bucket);
+		return () => this.#notify(key);
+	}
+
 	#setHandoffKey(bucket: AgentStreamBucket, entryId: string, liveKey: string): void {
-		if (bucket.handoffKeys.has(entryId)) {
-			bucket.handoffKeys.delete(entryId);
-		}
+		bucket.handoffKeys.delete(entryId);
 		bucket.handoffKeys.set(entryId, liveKey);
 		while (bucket.handoffKeys.size > MAX_HANDOFF_KEYS) {
 			const oldest = bucket.handoffKeys.keys().next().value;
@@ -613,14 +436,8 @@ export class AgentStreamStore {
 
 	#markDirty(key: string): void {
 		this.#dirtyKeys.add(key);
-		this.#scheduleFlush();
-	}
-
-	#scheduleFlush(): void {
 		if (this.#disposed || this.#rafId !== null || this.#timerId !== null) return;
-		const useRaf =
-			typeof requestAnimationFrame === "function" &&
-			(typeof document === "undefined" || document.visibilityState !== "hidden");
+		const useRaf = typeof requestAnimationFrame === "function" && (typeof document === "undefined" || document.visibilityState !== "hidden");
 		if (useRaf) {
 			this.#rafId = requestAnimationFrame(() => {
 				this.#rafId = null;
@@ -635,9 +452,7 @@ export class AgentStreamStore {
 	}
 
 	#cancelScheduledIfClean(): void {
-		if (this.#dirtyKeys.size === 0) {
-			this.#cancelTimers();
-		}
+		if (this.#dirtyKeys.size === 0) this.#cancelTimers();
 	}
 
 	#cancelTimers(): void {
@@ -657,8 +472,7 @@ export class AgentStreamStore {
 		this.#dirtyKeys.clear();
 		for (const key of keys) {
 			const bucket = this.#buckets.get(key);
-			if (!bucket) continue;
-			if (bucket.messagesDirty || bucket.bashDirty || bucket.metaDirty) {
+			if (bucket && (bucket.messagesDirty || bucket.bashDirty || bucket.metaDirty)) {
 				rebuildSnapshot(bucket);
 				this.#notify(key);
 			}
@@ -668,8 +482,6 @@ export class AgentStreamStore {
 	#notify(key: string): void {
 		const listeners = this.#listeners.get(key);
 		if (!listeners || listeners.size === 0) return;
-		for (const listener of [...listeners]) {
-			listener();
-		}
+		for (const listener of [...listeners]) listener();
 	}
 }

@@ -12,7 +12,7 @@ import { ApiContext } from "../../lib/api";
 import { copyText } from "../../lib/clipboard";
 import type { Theme } from "../../lib/theme";
 import type { NodeChannel } from "../channel";
-import { agentLabel, isSpeculativeAgentId, paneLabel, type AgentThreadState } from "../client";
+import { agentLabel, isSpawningPhase, paneLabel, type AgentThreadState } from "../client";
 import { isMenuKey, MenuIcon, useMenu, type MenuEntry, type MenuGlyph } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
 import { actionShortcut, type ActionId } from "../keys";
@@ -456,9 +456,10 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 		[isDraft, thread?.availableCommands, thread?.lastKnownCommands, view.learnedCommands],
 	);
 
+	const isSpawning = isSpawningPhase(thread?.spawnPhase);
 	const handleChangeServiceTier = useCallback(
 		(tier: ServiceTier) => {
-			if (!agentId || isSpeculativeAgentId(agentId)) return;
+			if (!agentId || isSpawning) return;
 			if (view.onChangeServiceTier) {
 				try {
 					void Promise.resolve(view.onChangeServiceTier(agentId, tier)).catch((err) => view.agentActions?.onError?.(err));
@@ -474,7 +475,7 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 				} catch {}
 			}
 		},
-		[agentId, view.agentActions, view.channel, view.onChangeServiceTier],
+		[agentId, isSpawning, view.agentActions, view.channel, view.onChangeServiceTier],
 	);
 
 	const hudContextValue = useMemo(
@@ -603,7 +604,7 @@ function TabStrip({ group, view, focused, onMenu }: { group: Group; view: Worksp
 				})}
 			</div>
 			{active?.kind === "terminal" && <TerminalActions tab={active} view={view} />}
-			{active?.kind === "agent" && !isSpeculativeAgentId(active.agentId) && (view.majorMode === undefined || multi) && <AgentActions tab={active} view={view} />}
+			{active?.kind === "agent" && !isSpawningPhase(view.agentThreads?.get(active.agentId)?.spawnPhase) && (view.majorMode === undefined || multi) && <AgentActions tab={active} view={view} />}
 			{group.tabOrder.length > 0 && (
 				<button
 					type="button" className="flex w-8 shrink-0 items-center justify-center text-muted hover:bg-hover hover:text-ink"
@@ -642,10 +643,10 @@ function AgentStripButton({ label, icon, disabled, onClick, attr }: { label: str
 }
 
 function AgentActions({ tab, view }: { tab: AgentTab; view: WorkspaceViewProps }) {
-	if (isSpeculativeAgentId(tab.agentId)) return null;
+	const thread = view.agentThreads?.get(tab.agentId);
+	if (isSpawningPhase(thread?.spawnPhase)) return null;
 	const agent = view.agents?.get(tab.agentId);
 	if (!agent) return null;
-	const thread = view.agentThreads?.get(tab.agentId);
 	const runState = thread?.runState ?? agent.runState;
 	const running = runState === "running" || runState === "waiting_approval" || runState === "queued";
 	const connected = Boolean(view.agentConnected);

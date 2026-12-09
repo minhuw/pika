@@ -12,7 +12,6 @@ import {
 } from "react";
 import { BUTTON, cx } from "../../components/ui";
 import {
-	isSpeculativeAgentId,
 	PREWARM_DEBOUNCE_MS,
 	reconcileOptimisticPromptsWithEntries,
 	type AgentThreadState,
@@ -174,7 +173,7 @@ export function useAttachLifecycle(opts: {
 	const attach = useEffectEvent((n: string, id: string) => onAttach(n, id));
 	const detach = useEffectEvent((n: string, id: string) => onDetach(n, id));
 	useEffect(() => {
-		if (!connected || !nodeId || !agentId || isSpeculativeAgentId(agentId)) return;
+		if (!connected || !nodeId || !agentId) return;
 		attach(nodeId, agentId);
 		return () => detach(nodeId, agentId);
 	}, [agentId, connected, nodeId]);
@@ -433,9 +432,8 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 
 	useEffect(() => {
 		if (prevAgentIdRef.current !== agentId) {
-			const prevWasSpec = isSpeculativeAgentId(prevAgentIdRef.current);
 			prevAgentIdRef.current = agentId;
-			if (!prevWasSpec && (resetDraftOnSwitch || agentId)) {
+			if (resetDraftOnSwitch || agentId) {
 				setCommandError(undefined);
 				setLocalOptimisticPrompts([]);
 				if (resetDraftOnSwitch) {
@@ -502,7 +500,7 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 					text: payload.message,
 					imageCount: payload.images.length,
 					baselineLastEntryId: entries.at(-1)?.id ?? null,
-					waking: runState === "hibernated" || runState === "interrupted" || runState === "queued" || thread?.speculativePhase !== undefined,
+					waking: runState === "hibernated" || runState === "interrupted" || runState === "queued" || thread?.spawnPhase !== undefined,
 					settled: false,
 				},
 			]);
@@ -575,7 +573,7 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 		swarmActive: thread?.orchestrationState
 			? thread.orchestrationState.swarmActive
 			: Boolean(agent?.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm")),
-		canPrewarm: active && connected && Boolean(agent) && !isSpeculativeAgentId(agent?.agentId) && !agent?.archived && runState === "hibernated" && Boolean(onPrewarm),
+		canPrewarm: active && connected && Boolean(agent) && !agent?.archived && runState === "hibernated" && Boolean(onPrewarm),
 	};
 }
 

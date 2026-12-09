@@ -260,13 +260,8 @@ export function optionalModelFields(params: {
 	};
 }
 
-export function buildFastSpawnFields(
-	nonce: string,
-	message: string,
-	options?: { images?: AgentImage[] },
-) {
+export function buildFastSpawnFields(message: string, options?: { images?: AgentImage[] }) {
 	return {
-		clientNonce: nonce,
 		autoAttach: true,
 		deferHydration: true,
 		initialPrompt: {
@@ -311,7 +306,7 @@ export async function runPostSpawnBootstrap(
 		if (options.onError) options.onError(error);
 		else throw error;
 	} finally {
-		if (clearPhase) client.clearSpeculativePhase(node, agentId);
-		client.releaseSpeculativeQueue(node, agentId);
+		if (clearPhase) client.clearSpawnPhase(node, agentId);
+		client.releaseSpawnQueue(node, agentId);
 	}
 }

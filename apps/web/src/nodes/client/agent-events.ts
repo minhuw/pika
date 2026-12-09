@@ -52,7 +52,7 @@ import {
 	updateRawAgent,
 	upsertRawAgent,
 } from "./thread-cache";
-import { type AgentThreadState, FS_MUTATING_TOOLS, type NodeEntry, type OptimisticUserPrompt, type SpeculativePhase } from "./types";
+import { type AgentThreadState, FS_MUTATING_TOOLS, type NodeEntry, type OptimisticUserPrompt, type SpawnPhase } from "./types";
 
 export interface AgentReducerContext {
 	streamStore: AgentStreamStore;
@@ -83,20 +83,15 @@ export function commitAttachResult(
 	if (result.agent) {
 		const cleanedAgent = cleanAgent({ ...result.agent, runState, pendingRequests: cleanedPending });
 		upsertRawAgent(entry, cleanedAgent);
-		entry.ledger.reconcile("agent", agentId, cleanedAgent);
 	} else {
-		updateRawAgent(entry, agentId, (existingRaw) => {
-			const updatedRaw: AgentInfo = {
-				...existingRaw,
-				generation: result.generation,
-				sessionId: typeof result.sessionId === "string" && result.sessionId ? sanitize(result.sessionId) : existingRaw.sessionId,
-				leafId: result.leafId !== undefined ? result.leafId : existingRaw.leafId,
-				runState,
-				pendingRequests: cleanedPending,
-			};
-			entry.ledger.reconcile("agent", agentId, updatedRaw);
-			return updatedRaw;
-		});
+		updateRawAgent(entry, agentId, (existingRaw) => ({
+			...existingRaw,
+			generation: result.generation,
+			sessionId: typeof result.sessionId === "string" && result.sessionId ? sanitize(result.sessionId) : existingRaw.sessionId,
+			leafId: result.leafId !== undefined ? result.leafId : existingRaw.leafId,
+			runState,
+			pendingRequests: cleanedPending,
+		}));
 	}
 
 	const rawAgent = entry.rawAgents.find((a) => a.agentId === agentId);
@@ -150,12 +145,12 @@ export function commitAttachResult(
 	const extras = ctx.streamStore.peekExtras(node, agentId);
 	const nextStreamingMessages = result.resync || sessionChanged ? [] : ctx.streamStore.peekStreamingMessages(node, agentId);
 	const hasAssistantEntry = nextEntries.some((item) => entryMessageRole(item) === "assistant");
-	const nextSpeculativePhase: SpeculativePhase | undefined =
+	const nextSpawnPhase: SpawnPhase | undefined =
 		hasAssistantEntry || nextStreamingMessages.length > 0 || (runState === "idle" && nextOptimisticPrompts.length === 0)
 			? undefined
-			: current.speculativePhase === "attaching"
+			: current.spawnPhase === "attaching"
 				? "hydrating"
-				: current.speculativePhase;
+				: current.spawnPhase;
 	const rawHasSwarmMode = rawAgent?.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm") ?? false;
 	const persistedOrch = hydrateOrchestrationFromEntries(nextEntries, nextSessionId, rawHasSwarmMode);
 	let notifyOrch: (() => void) | null = null;
@@ -187,7 +182,7 @@ export function commitAttachResult(
 			loadedEntries: sessionChanged ? {} : current.loadedEntries,
 			resolvedApprovals: nextResolvedApprovals,
 			optimisticPrompts: nextOptimisticPrompts,
-			speculativePhase: nextSpeculativePhase,
+			spawnPhase: nextSpawnPhase,
 			...(runState !== "interrupted" ? { hostExit: undefined } : {}),
 			...mergeThreadCommands(current, cleanedCommands),
 		},
@@ -232,7 +227,6 @@ export function upsertAgentState(
 	maybeResetPrewarmCooldown(entry, agent.agentId, prevRaw?.runState, agent.runState);
 	const prevProjected = entry.agents.find((item) => item.agentId === agent.agentId);
 	const existingThread = entry.agentThreads.get(agent.agentId);
-	const reconciledLedger = entry.ledger.reconcile("agent", agent.agentId, agent);
 	upsertRawAgent(entry, agent);
 
 	const agentKind: AgentKind = agent.kind === "conversation" ? "conversation" : "agent";
@@ -246,7 +240,7 @@ export function upsertAgentState(
 	if (!effectiveAgent) {
 		entry.agents = nextAgents;
 		entry.agentMutationMeta = entry.ledger.buildAgentMutationMetaMap();
-		if (forceEmit || reconciledLedger || learnedChanged) ctx.emit();
+		if (forceEmit || learnedChanged) ctx.emit();
 		return;
 	}
 
@@ -258,7 +252,6 @@ export function upsertAgentState(
 	if (
 		!forceEmit &&
 		prevProjected &&
-		!reconciledLedger &&
 		!learnedChanged &&
 		!commandsChanged &&
 		agentStructuralEqual(prevProjected, effectiveAgent)
@@ -340,19 +333,19 @@ export function upsertAgentState(
 			}
 		} else {
 			const nextLeafId = effectiveAgent.leafId ?? existingThread.leafId;
-			const nextSpeculativePhase: SpeculativePhase | undefined =
-				existingThread.speculativePhase === undefined
+			const nextSpawnPhase: SpawnPhase | undefined =
+				existingThread.spawnPhase === undefined
 					? undefined
 					: effectiveAgent.runState === "queued"
 						? "queued"
 						: effectiveAgent.runState !== "running"
 							? undefined
-							: existingThread.speculativePhase;
+							: existingThread.spawnPhase;
 			updatedThread = {
 				...baseUpdate,
 				sessionId: effectiveAgent.sessionId || existingThread.sessionId,
 				leafId: nextLeafId,
-				speculativePhase: nextSpeculativePhase,
+				spawnPhase: nextSpawnPhase,
 			};
 			if (effectiveAgent.runState === "idle" && existingThread.attached && nextLeafId && !hasEntryId(existingThread.entries, nextLeafId)) {
 				catchUpLeafId = nextLeafId;
@@ -512,7 +505,7 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 					resolvedApprovals: nextResolvedApprovals,
 					optimisticPrompts: nextOptimisticPrompts,
 					...(patchedOrch ? { orchestrationState: patchedOrch } : {}),
-					...(role === "assistant" ? { speculativePhase: undefined } : {}),
+					...(role === "assistant" ? { spawnPhase: undefined } : {}),
 					streamingMessages: clearsStreaming ? [] : ctx.streamStore.peekStreamingMessages(node, agentId),
 					bashExecutions: clearsBash ? [] : ctx.streamStore.peekBashExecutions(node, agentId),
 				});
@@ -569,7 +562,7 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 				entries,
 				leafId,
 				optimisticPrompts: reconcilePromptsForEntries(existing.optimisticPrompts, entries),
-				...(clearsStreaming ? { speculativePhase: undefined } : {}),
+				...(clearsStreaming ? { spawnPhase: undefined } : {}),
 				streamingMessages: clearsStreaming ? [] : ctx.streamStore.peekStreamingMessages(node, agentId),
 				bashExecutions: clearsBash ? [] : ctx.streamStore.peekBashExecutions(node, agentId),
 			});
@@ -604,7 +597,7 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 				entries,
 				leafId,
 				optimisticPrompts: reconcilePromptsForEntries(existing.optimisticPrompts, entries),
-				speculativePhase: undefined,
+				spawnPhase: undefined,
 				streamingMessages: [],
 				bashExecutions: [],
 				notices,
@@ -623,7 +616,7 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 			nextThread = withStreamExtras({
 				...existing,
 				runState: "interrupted",
-				speculativePhase: undefined,
+				spawnPhase: undefined,
 				streamingMessages: [],
 				bashExecutions: [],
 				hostExit: { code, signal, lostRun: event.lostRun === true },
@@ -678,7 +671,7 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 			);
 			nextThread = withStreamExtras({
 				...existing,
-				speculativePhase: undefined,
+				spawnPhase: undefined,
 				streamingMessages: ctx.streamStore.peekStreamingMessages(node, agentId),
 				bashExecutions: ctx.streamStore.peekBashExecutions(node, agentId),
 				notices: [

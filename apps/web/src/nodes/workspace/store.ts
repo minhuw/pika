@@ -170,7 +170,7 @@ export class NodeWorkspaces {
 		this.#reconcileKind(items, first, this.#known, pruneTerminals, allTerminals, (id) => terminalTab(id), this.#pending === 0);
 	}
 
-	reconcileAgents(agents: readonly { agentId: string; place: string; exited?: boolean }[], listed: boolean): void {
+	reconcileAgents(agents: readonly { agentId: string; place: string; exited?: boolean; spawning?: boolean }[], listed: boolean): void {
 		if (!listed) return;
 		const first = !this.#agentsListed;
 		this.#agentsListed = true;
@@ -178,7 +178,7 @@ export class NodeWorkspaces {
 			id: a.agentId,
 			place: a.place,
 			keepOnFirst: !a.exited,
-			skipAutoAdd: Boolean(a.exited) || a.agentId.startsWith("pending:"),
+			skipAutoAdd: Boolean(a.exited || a.spawning),
 		}));
 		this.#reconcileKind(items, first, this.#knownAgents, pruneAgents, allAgents, (id) => agentTab(id), true);
 	}
@@ -285,31 +285,29 @@ export class NodeWorkspaces {
 		return { found: Boolean(sourceTab), wasActive };
 	}
 
-	promoteAgentTab(pendingAgentId: string, realAgentId: string, targetPlace?: string): { found: boolean; wasActive: boolean; place?: string } {
-		this.#knownAgents.add(realAgentId);
-		const currentPlace = this.placeOfAgent(pendingAgentId);
-		if (!currentPlace) {
-			this.#knownAgents.delete(pendingAgentId);
-			return { found: false, wasActive: false };
-		}
-		const pendingTabId = agentTabId(pendingAgentId);
-		const { layout: fromLayout, tab: pendingTab, wasActiveInGroup, wasActive } = this.#tabFocusState(currentPlace, pendingTabId);
-		const mountKey = pendingTab?.kind === "agent" ? (pendingTab.mountKey ?? pendingTab.id) : pendingTabId;
+	/** Moves an agent tab to `targetPlace` (or confirms its active status in place) while preserving `mountKey`. */
+	moveAgentTabToPlace(agentId: string, targetPlace?: string): { found: boolean; wasActive: boolean; place?: string } {
+		this.#knownAgents.add(agentId);
+		const currentPlace = this.placeOfAgent(agentId);
+		if (!currentPlace) return { found: false, wasActive: false };
+		const tabId = agentTabId(agentId);
+		const { layout: fromLayout, tab, wasActiveInGroup, wasActive } = this.#tabFocusState(currentPlace, tabId);
 		const destPlace = targetPlace ?? currentPlace;
-		this.#closeAgentElsewhere(realAgentId, destPlace);
+		if (currentPlace === destPlace) return { found: true, wasActive, place: destPlace };
+		const mountKey = tab?.kind === "agent" ? (tab.mountKey ?? tab.id) : tabId;
+		this.#closeAgentElsewhere(agentId, destPlace);
 		this.#relocateAgentTab({
 			fromPlace: currentPlace,
-			fromTabId: pendingTabId,
+			fromTabId: tabId,
 			toPlace: destPlace,
-			agentId: realAgentId,
+			agentId,
 			mountKey,
 			samePlaceActivate: wasActiveInGroup,
 			crossPlaceActivate: wasActive,
 			fromLayout,
 			hasSource: true,
 		});
-		if (currentPlace !== destPlace && wasActive) this.#active = destPlace;
-		this.#knownAgents.delete(pendingAgentId);
+		if (wasActive) this.#active = destPlace;
 		this.#commit();
 		return { found: true, wasActive, place: destPlace };
 	}

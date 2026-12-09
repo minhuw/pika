@@ -6,7 +6,7 @@ import { FleetCanvas, type FleetCanvasProps, type FleetNodeItem } from "../../no
 import { PikaArchiveCanvas, type PikaArchiveSection } from "../../nodes/chrome/PikaArchiveView";
 import { tip, WorkspaceTooltips } from "../../nodes/chrome/Tooltips";
 import { WORKSPACE_ROOT } from "../../nodes/chrome/tokens";
-import { type AgentThreadState, isSpeculativeAgentId, type NodesClient, type NodesSnapshot, type NodeView } from "../../nodes/client";
+import type { AgentThreadState, NodesClient, NodesSnapshot, NodeView } from "../../nodes/client";
 import type { AgentInfo, AgentModelProviderCatalog, TerminalInfo } from "../../nodes/contract";
 import type { EditorSnapshot, EditorStore } from "../../nodes/editor";
 import { BrowserTab } from "../../nodes/panes/BrowserTab";
@@ -669,7 +669,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 												...(agentActions.deleteSession ? { onDelete: agentActions.deleteSession } : {}),
 											}
 										: {})}
-									{...(companionMode === "agent" && boundAgentInfo && !isSpeculativeAgentId(boundAgentInfo.agentId)
+									{...(companionMode === "agent" && boundAgentInfo && !client?.isSpawningAgent(ready.info.id, boundAgentInfo.agentId)
 										? {
 												onChangeServiceTier: (tier) =>
 													agentCtrl.handleChangeServiceTier(ready.info.id, boundAgentInfo.agentId, tier).catch((err) => {

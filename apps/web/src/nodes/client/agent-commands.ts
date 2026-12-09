@@ -6,6 +6,7 @@ import {
 	type AgentStopTaskResult,
 	type AgentUIResponse,
 	type ConversationTools,
+	DEFAULT_CONVERSATION_TOOLS,
 	isAgentStopTaskResult,
 	isServiceTier,
 	LIMITS,
@@ -26,12 +27,13 @@ import {
 import type { AgentStreamStore } from "../stream-store";
 import { type AgentReducerContext, upsertAgentState } from "./agent-events";
 import { cleanAgent, decodeBase64Bytes, emptyThread, lastLoadedEntryId, messageOf } from "./normalize";
-import { enqueueSpeculativePendingCommand, isSpeculativeAgentId } from "./speculative";
 import {
 	appendOptimisticPrompt,
 	applyConfirmedAgentFields,
 	enforceThreadLru,
 	enqueueCoalesced,
+	enqueuePendingSpawnCommand,
+	maybeResetPrewarmCooldown,
 	patchThread,
 	purgeAgentState,
 	reconcileThreadPrompts,
@@ -40,13 +42,13 @@ import {
 	syncThreadRunState,
 	trackInFlight,
 	updateRawAgent,
+	upsertRawAgent,
 } from "./thread-cache";
 import {
 	type AgentThreadState,
 	type ArchiveCoalescerState,
 	CONVERSATION_TOOL_KEYS,
 	type CommandAgentOptions,
-	DEFAULT_CONVERSATION_TOOLS,
 	type NodeEntry,
 } from "./types";
 
@@ -59,8 +61,8 @@ export interface AgentCommandContext {
 	emit: () => void;
 	emitWithStream: (notifiers: Array<(() => void) | null | undefined>) => void;
 	nextPromptId: () => string;
-	cancelSpeculativeThread: (node: string, nonce: string) => void;
-	releaseSpeculativeQueue: (node: string, agentId: string, options?: { rejectError?: unknown }) => void;
+	cancelPendingSpawn: (node: string, agentId: string) => void;
+	releaseSpawnQueue: (node: string, agentId: string, options?: { rejectError?: unknown }) => void;
 	resyncRotatedAgent: (node: string, agentId: string) => void;
 }
 
@@ -146,23 +148,20 @@ export async function executeCommandAgent(
 	options?: CommandAgentOptions,
 ): Promise<AgentCommandResponse> {
 	const entry = ctx.getEntry(node);
-	const resolvedId = entry.speculativeAliases.get(agentId) ?? agentId;
 
-	const speculative = entry.speculativeByPendingId.get(resolvedId);
-	if (speculative) {
+	const pendingSpawn = entry.pendingSpawns.get(agentId);
+	if (pendingSpawn) {
 		if (command.type === "abort") {
-			ctx.cancelSpeculativeThread(node, speculative.nonce);
+			ctx.cancelPendingSpawn(node, agentId);
 			return { command: "abort" };
 		}
-		return enqueueSpeculativePendingCommand(entry, resolvedId, speculative, command, options, ctx.nextPromptId, ctx.emit);
+		return enqueuePendingSpawnCommand(entry, agentId, pendingSpawn, command, options, ctx.nextPromptId, ctx.emit);
 	}
-	if (isSpeculativeAgentId(resolvedId)) throw new Error("Thread is no longer active.");
-
-	agentId = resolvedId;
+	if (entry.cancelledSpawns.has(agentId)) throw new Error("Thread is no longer active.");
 
 	if (entry.bootstrapPendingAgents.has(agentId) && !options?.bypassBootstrapQueue) {
 		if (command.type === "abort") {
-			ctx.releaseSpeculativeQueue(node, agentId, { rejectError: new Error("Turn aborted.") });
+			ctx.releaseSpawnQueue(node, agentId, { rejectError: new Error("Turn aborted.") });
 		} else {
 			const projected = entry.agents.find((a) => a.agentId === agentId);
 			const { id: queuedOptId, added } = appendOptimisticPrompt(entry, agentId, command, options, {
@@ -185,13 +184,9 @@ export async function executeCommandAgent(
 
 	const projectedAgent = entry.agents.find((a) => a.agentId === agentId);
 	const trackedLanes: Array<{ lane: string; seq: number; kind: string }> = [];
-	const track = (
-		kind: string,
-		patch: OptimisticMutation["patch"],
-		extra?: { isConfirmedBy?: (raw: unknown) => boolean; settleGraceMs?: number },
-	) => {
+	const track = (kind: string, patch: OptimisticMutation["patch"]) => {
 		const lane = agentLane(agentId, kind);
-		const m = entry.ledger.begin({ lane, entityKind: "agent", entityId: agentId, patch, ...extra });
+		const m = entry.ledger.begin({ lane, entityKind: "agent", entityId: agentId, patch });
 		trackedLanes.push({ lane, seq: m.seq, kind });
 	};
 	let startedRotation = false;
@@ -227,38 +222,57 @@ export async function executeCommandAgent(
 
 	const execute = async (): Promise<AgentCommandResponse> => {
 		try {
-			const { response } = await ctx.ask(node, "agent.command", { agentId, command });
+			const res = await ctx.ask(node, "agent.command", { agentId, command });
+			const { response } = res;
 			let changed = false;
 			const data = response.data;
+			const confirmedKinds = new Set<string>();
+			let hasStaleLane = false;
 
 			for (const item of trackedLanes) {
-				if (entry.ledger.markConfirmed(item.lane, item.seq)) {
-					if (item.kind === "model" && command.type === "set_model") {
-						applyConfirmedAgentFields(entry, agentId, {
-							provider: typeof data?.provider === "string" ? data.provider : command.provider,
-							model: typeof data?.model === "string" ? data.model : command.modelId,
-						});
-					} else if (item.kind === "serviceTier") {
-						const confirmedTier = isServiceTier(data?.serviceTier)
+				if (entry.ledger.markConfirmed(item.lane, item.seq)) confirmedKinds.add(item.kind);
+				else hasStaleLane = true;
+				entry.ledger.confirm(item.lane, item.seq);
+				changed = true;
+			}
+
+			let syncedAuthoritativeAgent = false;
+			const authoritative = res.agent ? cleanAgent(res.agent) : undefined;
+			if (authoritative && !hasStaleLane) {
+				const prevRaw = entry.rawAgents.find((a) => a.agentId === agentId);
+				maybeResetPrewarmCooldown(entry, agentId, prevRaw?.runState, authoritative.runState);
+				upsertRawAgent(entry, authoritative);
+				syncedAuthoritativeAgent = true;
+				changed = true;
+			} else if (confirmedKinds.size > 0) {
+				if (confirmedKinds.has("model") && command.type === "set_model") {
+					applyConfirmedAgentFields(entry, agentId, {
+						provider: authoritative?.provider ?? (typeof data?.provider === "string" ? data.provider : command.provider),
+						model: authoritative?.model ?? (typeof data?.model === "string" ? data.model : command.modelId),
+					});
+				}
+				if (confirmedKinds.has("serviceTier")) {
+					const confirmedTier =
+						authoritative?.serviceTier ??
+						(isServiceTier(data?.serviceTier)
 							? data.serviceTier
 							: command.type === "set_model" || command.type === "set_service_tier"
 								? command.serviceTier
-								: undefined;
-						if (confirmedTier) applyConfirmedAgentFields(entry, agentId, { serviceTier: confirmedTier });
-					} else if (item.kind === "thinking") {
-						const confirmedThinking =
-							typeof data?.thinking === "string"
-								? data.thinking
-								: command.type === "set_thinking_level"
-									? command.level
-									: command.type === "set_model"
-										? command.thinking
-										: undefined;
-						if (confirmedThinking) applyConfirmedAgentFields(entry, agentId, { thinking: confirmedThinking });
-					}
+								: undefined);
+					if (confirmedTier) applyConfirmedAgentFields(entry, agentId, { serviceTier: confirmedTier });
 				}
-				entry.ledger.confirm(item.lane, item.seq);
-				changed = true;
+				if (confirmedKinds.has("thinking")) {
+					const confirmedThinking =
+						authoritative?.thinking ??
+						(typeof data?.thinking === "string"
+							? data.thinking
+							: command.type === "set_thinking_level"
+								? command.level
+								: command.type === "set_model"
+									? command.thinking
+									: undefined);
+					if (confirmedThinking) applyConfirmedAgentFields(entry, agentId, { thinking: confirmedThinking });
+				}
 			}
 
 			if (startedCompact && patchThread(entry, agentId, (t) => (t.compacting ? { compacting: false } : null))) {
@@ -293,7 +307,17 @@ export async function executeCommandAgent(
 
 			if (changed || notifyPromptHandoffs) {
 				reprojectAgents(entry);
-				if (notifyPromptHandoffs) ctx.emitWithStream([notifyPromptHandoffs]);
+				let notifyTelemetry: (() => void) | null = null;
+				if (syncedAuthoritativeAgent) {
+					syncThreadRunState(entry, agentId);
+					const projectedAfter = entry.agents.find((a) => a.agentId === agentId);
+					if (projectedAfter) {
+						notifyTelemetry = ctx.streamStore.setTelemetry(node, agentId, projectedAfter.telemetry, projectedAfter.contextUsage, {
+							sync: true,
+						});
+					}
+				}
+				if (notifyPromptHandoffs || notifyTelemetry) ctx.emitWithStream([notifyPromptHandoffs, notifyTelemetry]);
 				else ctx.emit();
 			}
 
@@ -301,9 +325,7 @@ export async function executeCommandAgent(
 				const thread = entry.agentThreads.get(agentId);
 				if (thread?.rotating) {
 					if (thread.attached && entry.activeAgentAttachments.has(agentId) && ctx.getChannel(node)) {
-						if (!entry.attachingAgents.has(agentId)) {
-							ctx.resyncRotatedAgent(node, agentId);
-						}
+						if (!entry.attachingAgents.has(agentId)) ctx.resyncRotatedAgent(node, agentId);
 					} else if (patchThread(entry, agentId, { rotating: false })) {
 						ctx.emit();
 					}
@@ -355,40 +377,8 @@ export async function executeSetAgentServiceTier(
 	agentId: string,
 	serviceTier: ServiceTier,
 ): Promise<AgentInfo | undefined> {
-	const entry = ctx.getEntry(node);
-	const lane = agentLane(agentId, "serviceTier");
-	const mutation = entry.rawAgents.some((a) => a.agentId === agentId)
-		? entry.ledger.begin({ lane, entityKind: "agent", entityId: agentId, patch: { kind: "serviceTier", serviceTier } })
-		: undefined;
-	if (mutation) {
-		reprojectAgents(entry);
-		ctx.emit();
-	}
-	try {
-		const { response } = await ctx.ask(node, "agent.command", {
-			agentId,
-			command: { type: "set_service_tier", serviceTier },
-		});
-		const confirmedTier = isServiceTier(response.data?.serviceTier) ? response.data.serviceTier : serviceTier;
-		if (mutation) {
-			const applied = entry.ledger.markConfirmed(lane, mutation.seq);
-			entry.ledger.confirm(lane, mutation.seq);
-			if (applied) {
-				applyConfirmedAgentFields(entry, agentId, { serviceTier: confirmedTier });
-			}
-		} else {
-			applyConfirmedAgentFields(entry, agentId, { serviceTier: confirmedTier });
-		}
-		reprojectAgents(entry);
-		ctx.emit();
-		return entry.agents.find((a) => a.agentId === agentId);
-	} catch (error) {
-		if (mutation && entry.ledger.rollback(lane, mutation.seq, messageOf(error))) {
-			reprojectAgents(entry);
-			ctx.emit();
-		}
-		throw error;
-	}
+	await executeCommandAgent(ctx, node, agentId, { type: "set_service_tier", serviceTier });
+	return ctx.getEntry(node).agents.find((a) => a.agentId === agentId);
 }
 
 export async function executeRespondAgent(

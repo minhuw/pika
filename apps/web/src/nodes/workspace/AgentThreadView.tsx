@@ -9,8 +9,8 @@ import { useCopyFeedback } from "../../lib/clipboard";
 import { classifyImageContent } from "../../lib/safe-image";
 import { NodeRequestError } from "../channel";
 import {
-	agentLabel, homePath, isSpeculativeAgentId, reconcileOptimisticPromptsWithEntries,
-	type AgentThreadState, type OptimisticUserPrompt, type SpeculativePhase, type StreamingBashState, type StreamingMessageState,
+	agentLabel, homePath, isSpawningPhase, reconcileOptimisticPromptsWithEntries,
+	type AgentThreadState, type OptimisticUserPrompt, type SpawnPhase, type StreamingBashState, type StreamingMessageState,
 } from "../client";
 import {
 	sanitize, type AgentAttachEntry, type AgentCommand, type AgentImage, type AgentInfo, type AgentOrchestrationCommand, type AgentRunState,
@@ -679,12 +679,12 @@ export interface AgentLiveStreamRegionProps {
 	onStreamMutate?: () => void;
 	pendingRequests?: readonly PendingAgentUIRequest[];
 	resolvedApprovals?: readonly ResolvedApprovalRecord[];
-	speculativePhase?: SpeculativePhase;
+	spawnPhase?: SpawnPhase;
 	lastRollback?: AgentMutationMeta["lastRollback"];
 	onRespond?: (requestId: string, response: AgentUIResponse) => Promise<void>;
 }
 
-const speculativeStatusLabel = (phase: SpeculativePhase, surface: "agent" | "conversation") =>
+const spawnStatusLabel = (phase: SpawnPhase, surface: "agent" | "conversation") =>
 	phase === "creating_worktree" ? "Creating worktree…" : phase === "spawning" ? (surface === "conversation" ? "Starting conversation…" : "Starting agent…") : phase === "queued" ? "Queued (worker pool busy)…" : "Hydrating session…";
 
 interface ApprovalRenderItem { requestId: string; request?: PendingAgentUIRequest; resolved?: ResolvedApprovalRecord; anchorEntryId: string | null }
@@ -706,7 +706,7 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 	streamSource, node, agentId, surface = "agent", grouped, hasVisibleEntries, visibleOptimisticPrompts, loadedEntries, loadingEntries,
 	fallbackStreamingMessages, fallbackBashExecutions, running, connected, compact = false, attaching = false, emptyMessage,
 	pendingWakingLabel, pendingThinkingLabel, onReadEntry, onFork, onNavigateTree, onStreamMutate,
-	pendingRequests = [], resolvedApprovals = [], speculativePhase, lastRollback, onRespond,
+	pendingRequests = [], resolvedApprovals = [], spawnPhase, lastRollback, onRespond,
 }: AgentLiveStreamRegionProps) {
 	const stream = useAgentStream(streamSource, node, agentId);
 	const liveStreamingMessages = stream ? stream.streamingMessages : fallbackStreamingMessages;
@@ -774,12 +774,12 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 		return { anchoredApprovals: anchored, trailingApprovals: trailing };
 	}, [grouped, pendingRequests, resolvedApprovals]);
 
-	const isEmpty = !hasVisibleEntries && visibleOptimisticPrompts.length === 0 && liveStreamingMessages.length === 0 && liveBashExecutions.length === 0 && resolvedApprovals.length === 0 && speculativePhase === undefined;
+	const isEmpty = !hasVisibleEntries && visibleOptimisticPrompts.length === 0 && liveStreamingMessages.length === 0 && liveBashExecutions.length === 0 && resolvedApprovals.length === 0 && spawnPhase === undefined;
 	const showAttaching = useDelayedPending(attaching && isEmpty);
-	const hasPendingWork = (visibleOptimisticPrompts.length > 0 || speculativePhase !== undefined) && liveStreamingMessages.length === 0 && liveBashExecutions.length === 0;
-	const showSpeculativeStatus = useDelayedPending(hasPendingWork && speculativePhase !== undefined, { showDelayMs: 200, minHoldMs: 300 });
-	const showPendingStatus = hasPendingWork && (speculativePhase !== undefined ? showSpeculativeStatus : true);
-	const pendingStatusText = speculativePhase ? speculativeStatusLabel(speculativePhase, surface) : visibleOptimisticPrompts.some((p) => p.waking) ? pendingWakingLabel : pendingThinkingLabel;
+	const hasPendingWork = (visibleOptimisticPrompts.length > 0 || spawnPhase !== undefined) && liveStreamingMessages.length === 0 && liveBashExecutions.length === 0;
+	const showSpawnStatus = useDelayedPending(hasPendingWork && spawnPhase !== undefined, { showDelayMs: 200, minHoldMs: 300 });
+	const showPendingStatus = hasPendingWork && (spawnPhase !== undefined ? showSpawnStatus : true);
+	const pendingStatusText = spawnPhase ? spawnStatusLabel(spawnPhase, surface) : visibleOptimisticPrompts.some((p) => p.waking) ? pendingWakingLabel : pendingThinkingLabel;
 
 	const renderApproval = (item: ApprovalRenderItem) => {
 		const rollbackMsg = lastRollback?.lane === `agent:${agentId}:respond:${item.requestId}` ? lastRollback.message : undefined;
@@ -853,7 +853,7 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 	}
 	if (showPendingStatus) {
 		nodes.push(
-			<div key="__pending-status__" className="row-in inline-flex items-center gap-2 py-1 text-[12.5px] text-subtle" {...(speculativePhase ? { "data-speculative-phase": speculativePhase } : {})} {...(surface === "conversation" ? { "data-conversation-pending-status": "" } : { "data-agent-pending-status": "" })}>
+			<div key="__pending-status__" className="row-in inline-flex items-center gap-2 py-1 text-[12.5px] text-subtle" {...(spawnPhase ? { "data-speculative-phase": spawnPhase } : {})} {...(surface === "conversation" ? { "data-conversation-pending-status": "" } : { "data-agent-pending-status": "" })}>
 				<StatusGlyph mark="working" size={11} /><span>{pendingStatusText}</span>
 			</div>,
 		);
@@ -1084,14 +1084,14 @@ export function buildAgentLiveComposerProps(opts: {
 	onPrewarm?: (agentId: string) => void; compact: boolean;
 }): Partial<ComposerDockProps> {
 	const { agent, thread, ctrl, onPrewarm, compact } = opts;
-	const isSpeculative = isSpeculativeAgentId(agent?.agentId);
+	const isSpawning = isSpawningPhase(thread?.spawnPhase);
 	return {
 		sessionModes: agent?.sessionModes,
 		...(agent?.botPermissionMode ? { botPermissionMode: agent.botPermissionMode } : {}),
 		onToggleSwarm: ctrl.handleToggleSwarm,
 		orchestrationState: thread?.orchestrationState, onOpenSwarmBoard: compact ? undefined : ctrl.handleOpenHighlights,
 		contextUsage: agent?.contextUsage,
-		onCompact: !isSpeculative ? () => void ctrl.runCmd({ type: "compact" }) : undefined,
+		onCompact: !isSpawning ? () => void ctrl.runCmd({ type: "compact" }) : undefined,
 		compacting: ctrl.compacting,
 		mutationMeta: ctrl.effectiveMutationMeta,
 		onAbort: () => void ctrl.runCmd({ type: "abort" }),
@@ -1109,7 +1109,7 @@ export function AgentThreadTranscriptBody({
 	const isConversation = surface === "conversation";
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
 	const agentId = agent.agentId;
-	const isSpeculative = isSpeculativeAgentId(agentId);
+	const isSpawning = isSpawningPhase(thread?.spawnPhase);
 
 	useAttachLifecycle({ nodeId: node, agentId, connected, onAttach: (_n, id) => onAttach(id), onDetach: (_n, id) => onDetach(id) });
 
@@ -1121,9 +1121,8 @@ export function AgentThreadTranscriptBody({
 
 	useEffect(() => {
 		if (prevAgentIdRef.current !== agentId) {
-			const prevWasSpec = isSpeculativeAgentId(prevAgentIdRef.current);
 			prevAgentIdRef.current = agentId;
-			if (!prevWasSpec) setInspectedDescendant(null);
+			setInspectedDescendant(null);
 		}
 	}, [agentId]);
 
@@ -1136,7 +1135,7 @@ export function AgentThreadTranscriptBody({
 	const grouped = useMemo(() => groupTranscriptEntries(entries), [entries]);
 	const hasVisibleEntries = useMemo(() => hasVisibleTranscriptItems(grouped), [grouped]);
 
-	const stableRegionKey = mountKey ? `${node}:${mountKey}` : thread?.speculativeNonce ? `${node}:spec:${thread.speculativeNonce}` : `${node}:${agentId}`;
+	const stableRegionKey = mountKey ? `${node}:${mountKey}` : `${node}:${agentId}`;
 	const { isDetached, hasUnread, scrollToBottom, handleStreamMutate } = useTranscriptScrollSync({
 		scrollRef, contentRef, threadKey: stableRegionKey, anchorThreadKey: `${stableRegionKey}:${thread?.sessionId ?? agent.sessionId ?? ""}`,
 		firstEntryId: entries[0]?.id ?? null, entryCount: entries.length,
@@ -1161,8 +1160,8 @@ export function AgentThreadTranscriptBody({
 
 	const runState = thread?.runState ?? agent.runState;
 	const running = isAgentRunningState(runState);
-	const interrupted = !isSpeculative && (runState === "interrupted" || Boolean(thread?.hostExit));
-	const attaching = connected && !isSpeculative && runState !== "hibernated" && thread?.speculativePhase === undefined && (thread === undefined || thread.hydrationState === "loading");
+	const interrupted = !isSpawning && (runState === "interrupted" || Boolean(thread?.hostExit));
+	const attaching = connected && !isSpawning && runState !== "hibernated" && thread?.spawnPhase === undefined && (thread === undefined || thread.hydrationState === "loading");
 	const effectiveMutationMeta = mutationMeta ?? EMPTY_AGENT_MUTATION_META;
 	const compacting = Boolean(thread?.compacting || effectiveMutationMeta.compactingSince);
 	const { highlightsHudProps } = useResolvedAgentHud({ agent, thread, telemetry, chatrooms, onSelectChatroom });
@@ -1197,7 +1196,7 @@ export function AgentThreadTranscriptBody({
 						<span className="min-w-0 truncate font-mono text-[11.5px] text-subtle" data-tip={agent.cwd}>{homePath(agent.cwd, home)}</span>
 					</div>
 
-					{!isSpeculative && (
+					{!isSpawning && (
 						<div className="ml-auto flex shrink-0 items-center gap-1">
 							{onOpenBrowser && (
 								<button type="button" disabled={!connected} onClick={() => onOpenBrowser(agent.agentId)} className={HEADER_ACTION_BTN} data-tip="Open BrowserTab for this agent" data-open-browser-tab="">
@@ -1314,7 +1313,7 @@ export function AgentThreadTranscriptBody({
 								onStreamMutate={handleStreamMutate}
 								pendingRequests={pendingRequests}
 								resolvedApprovals={resolvedApprovals}
-								{...(thread?.speculativePhase ? { speculativePhase: thread.speculativePhase } : {})}
+								{...(thread?.spawnPhase ? { spawnPhase: thread.spawnPhase } : {})}
 								lastRollback={effectiveMutationMeta.lastRollback}
 								onRespond={handleRespondApproval}
 							/>

@@ -20,17 +20,15 @@ export function formatFatalClose(close: SocketCloseInfo | undefined): string {
 	return `Closed (${close.code}): ${reason}`;
 }
 
-export function createNodeEntry(onLedgerExpire: (entry: NodeEntry) => void): NodeEntry {
-	const created: NodeEntry = {
+export function createNodeEntry(): NodeEntry {
+	return {
 		link: { kind: "idle" },
 		rawTerminals: [],
 		terminals: [],
 		rawAgents: [],
 		agents: [],
 		agentMutationMeta: new Map(),
-		ledger: new OptimisticLedger({
-			onExpire: () => onLedgerExpire(created),
-		}),
+		ledger: new OptimisticLedger(),
 		agentThreads: new Map(),
 		threadLru: new Set(),
 		activeAgentAttachments: new Set(),
@@ -43,12 +41,9 @@ export function createNodeEntry(onLedgerExpire: (entry: NodeEntry) => void): Nod
 		inFlightCompact: new Map(),
 		inFlightAbort: new Map(),
 		inFlightStopTask: new Map(),
-		speculativeByPendingId: new Map(),
-		pendingByNonce: new Map(),
-		promotedByNonce: new Map(),
-		initialPromptByNonce: new Map(),
-		speculativeAliases: new Map(),
-		cancelledNonces: new Set(),
+		pendingSpawns: new Map(),
+		initialPromptByAgent: new Map(),
+		cancelledSpawns: new Map(),
 		bootstrapPendingAgents: new Set(),
 		bootstrapQueues: new Map(),
 		prewarmInFlight: new Set(),
@@ -58,7 +53,6 @@ export function createNodeEntry(onLedgerExpire: (entry: NodeEntry) => void): Nod
 		epoch: 0,
 		handshakeRetries: 0,
 	};
-	return created;
 }
 
 /**
@@ -142,7 +136,7 @@ export function resetRevokedNodeEntry(
 	entry: NodeEntry,
 	callbacks: {
 		drop: (entry: NodeEntry, code?: string) => void;
-		clearSpeculativeState: (entry: NodeEntry) => void;
+		clearPendingSpawns: (entry: NodeEntry) => void;
 		clearStreamNode: () => void;
 	},
 ): void {
@@ -166,7 +160,7 @@ export function resetRevokedNodeEntry(
 	entry.agentThreads = new Map();
 	entry.threadLru.clear();
 	entry.activeAgentAttachments.clear();
-	callbacks.clearSpeculativeState(entry);
+	callbacks.clearPendingSpawns(entry);
 	entry.cachedCapabilities = undefined;
 	callbacks.clearStreamNode();
 	entry.rawCheckouts = undefined;

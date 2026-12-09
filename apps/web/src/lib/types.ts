@@ -1,4 +1,5 @@
 // Read API shapes from the pika spec (`{base}/api/v1/`).
+import type { OrchestrationBoardCardStatus } from "@pika/protocol";
 
 export interface Tokens {
 	input: number;
@@ -709,7 +710,7 @@ export interface RelayRoomDetail {
 	messages: RelayRoomMessage[];
 }
 
-export type SwarmCardStatus = "todo" | "doing" | "blocked" | "done" | "failed" | "dropped";
+export type SwarmCardStatus = OrchestrationBoardCardStatus;
 
 /** One card of a coordinator session's swarm board (see "Boards" in `docs/RELAY.md`). */
 export interface SwarmCard {

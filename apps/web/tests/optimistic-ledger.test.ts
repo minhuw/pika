@@ -696,6 +696,80 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		wsC!.rollback("move C failed");
 		expect(agentOf()?.workspaceId).toBe("ws-B");
 	});
+
+	it("consumes authoritative AgentInfo from agent.command replies, syncs thread.runState + stream telemetry, and never lets stale out-of-order snapshots clobber non-overlapping confirmed lanes", async () => {
+		const pendingReplies: Array<{ modelId: string; resolve: () => void }> = [];
+		const { client, agentOf, threadOf } = await createConnectedHarness({
+			agents: [makeAgent({ provider: "anthropic", model: "orig-model", thinking: "medium", serviceTier: "standard", runState: "idle" })],
+			onMessage: (msg, fake) => {
+				if (msg.type === "agent.attach") {
+					attachOk(fake, msg.id, { runState: "idle" });
+					return true;
+				}
+				if (msg.type === "agent.command" && msg.command.type === "set_model") {
+					const cmd = msg.command;
+					pendingReplies.push({
+						modelId: cmd.modelId,
+						resolve: () =>
+							reply(fake, msg.id, {
+								response: { command: "set_model" },
+								agent: makeAgent({
+									provider: cmd.provider,
+									model: cmd.modelId,
+									thinking: cmd.thinking ?? "low",
+									serviceTier: cmd.serviceTier ?? "standard",
+									runState: cmd.modelId === "model-2" ? "running" : "idle",
+									name: cmd.modelId === "model-2" ? "Updated Title" : "Stale Title",
+									...(cmd.modelId === "model-2" ? { contextUsage: { tokens: 4200, contextWindow: 200_000, percent: 2.1 } } : {}),
+								}),
+							}),
+					});
+					return true;
+				}
+			},
+		});
+
+		await client.attachAgent("node-1", "ag-1");
+		expect(threadOf()?.runState).toBe("idle");
+
+		// p1 tracks only ["model"]; p2 tracks ["model", "thinking", "serviceTier"].
+		const p1 = client.commandAgent("node-1", "ag-1", { type: "set_model", provider: "openai", modelId: "model-1" });
+		const p2 = client.commandAgent("node-1", "ag-1", {
+			type: "set_model",
+			provider: "google",
+			modelId: "model-2",
+			thinking: "xhigh",
+			serviceTier: "fast",
+		});
+		await settle();
+		// Reply out of order: fresh p2 confirms first (syncing thread.runState + streamStore contextUsage).
+		pendingReplies[1]!.resolve();
+		await p2;
+		expect(agentOf()).toMatchObject({
+			provider: "google",
+			model: "model-2",
+			thinking: "xhigh",
+			serviceTier: "fast",
+			runState: "running",
+			name: "Updated Title",
+		});
+		expect(threadOf()?.runState).toBe("running");
+		expect(client.getAgentStreamSnapshot("node-1", "ag-1").contextUsage?.tokens).toBe(4200);
+
+		// Now stale p1 resolves with older thinking/serviceTier/runState/name — must NOT clobber p2's confirmed state.
+		pendingReplies[0]!.resolve();
+		await p1;
+		expect(agentOf()).toMatchObject({
+			provider: "google",
+			model: "model-2",
+			thinking: "xhigh",
+			serviceTier: "fast",
+			runState: "running",
+			name: "Updated Title",
+		});
+		expect(threadOf()?.runState).toBe("running");
+		expect(client.getAgentStreamSnapshot("node-1", "ag-1").contextUsage?.tokens).toBe(4200);
+	});
 });
 
 describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Commands & Persisted Approvals", () => {

@@ -16,6 +16,7 @@ import type {
 	ConversationTools,
 	NodeInfo,
 	OrchestrationStateSnapshot,
+	Requests,
 	Results,
 	ServiceTier,
 	TerminalInfo,
@@ -35,7 +36,7 @@ export const MAX_WARM_ATTACHMENTS = 6;
 export const MAX_WARM_THREADS = 24;
 /** Approximate memory budget (~32 MiB) per node for warm threads, shedding `loadedEntries` blobs first. */
 export const MAX_WARM_THREAD_BUDGET_BYTES = 32 * 1024 * 1024;
-/** Silent typing debounce before sending `agent.prewarm` for a hibernated agent (Locked Decision #1). */
+/** Silent typing debounce before sending `agent.prewarm` for a hibernated agent. */
 export const PREWARM_DEBOUNCE_MS = 500;
 /** Normal per-agent cooldown after `agent.prewarm` so repeated edits never spam the daemon. */
 export const PREWARM_COOLDOWN_MS = 30_000;
@@ -43,17 +44,13 @@ export const PREWARM_COOLDOWN_MS = 30_000;
 export const PREWARM_HEADROOM_COOLDOWN_MS = 60_000;
 
 export type AgentThreadHydrationState = "unloaded" | "loading" | "hydrated";
-export type SpeculativePhase = "creating_worktree" | "spawning" | "attaching" | "hydrating" | "queued";
+export type SpawnPhase = "creating_worktree" | "spawning" | "attaching" | "hydrating" | "queued";
+export const isSpawningPhase = (phase: SpawnPhase | undefined): boolean => phase === "creating_worktree" || phase === "spawning";
 
-export const SPECULATIVE_AGENT_PREFIX = "pending:";
+/** Wire `agent.spawn` params (includes optional client-generated canonical UUIDv7 `agentId`). */
+export type AgentSpawnParams = Requests["agent.spawn"];
 
 export const CONVERSATION_TOOL_KEYS = ["memory", "web", "browser", "mcp"] as const;
-export const DEFAULT_CONVERSATION_TOOLS: ConversationTools = {
-	memory: false,
-	web: false,
-	browser: false,
-	mcp: false,
-};
 export const FS_MUTATING_TOOLS: ReadonlySet<string> = new Set([
 	"write",
 	"edit",
@@ -76,9 +73,9 @@ export interface OptimisticUserPrompt {
 	settled: boolean;
 }
 
-export interface BeginSpeculativeThreadParams {
-	/** Optional deterministic client nonce linking `pending:<nonce>` across `agent.created` and `agent.spawn` replies. */
-	nonce?: string;
+export interface BeginThreadSpawnParams {
+	/** Optional pre-generated canonical UUIDv7 `agentId` (auto-generated when omitted). */
+	agentId?: string;
 	kind?: AgentKind;
 	cwd: string;
 	name?: string;
@@ -92,43 +89,34 @@ export interface BeginSpeculativeThreadParams {
 	/** First user prompt captured at t=0ms into store-owned `optimisticPrompts`. */
 	message?: string;
 	images?: readonly AgentImage[];
-	/** Initial speculative lifecycle phase (defaults to `"spawning"`). */
-	phase?: SpeculativePhase;
-	/** Hold post-promotion follow-up commands in a FIFO queue until `releaseSpeculativeQueue` is called (defaults to `true` when `message` is set). */
+	/** Initial spawn lifecycle phase (defaults to `"spawning"`). */
+	phase?: SpawnPhase;
+	/** Hold post-spawn follow-up commands in a FIFO queue until `releaseSpawnQueue` is called (defaults to `true` when `message` is set). */
 	holdBootstrapQueue?: boolean;
 }
 
-export interface BeginSpeculativeThreadResult {
-	nonce: string;
-	pendingId: string;
+export interface BeginThreadSpawnResult {
+	agentId: string;
 	agent: AgentInfo;
 	thread: AgentThreadState;
 	initialPromptId?: string;
 }
 
 export interface CommandAgentOptions {
-	/** Reuse an existing store-owned `OptimisticUserPrompt.id` (e.g. initial speculative prompt) instead of appending a duplicate. */
+	/** Reuse an existing store-owned `OptimisticUserPrompt.id` instead of appending a duplicate. */
 	optimisticPromptId?: string;
 	/** Skip creating a store-owned optimistic user bubble (e.g. internal commands). */
 	skipOptimistic?: boolean;
-	/** Send immediately during speculative bootstrap (e.g. initial prompt) ahead of queued follow-ups. */
+	/** Send immediately during post-spawn bootstrap (e.g. initial prompt) ahead of queued follow-ups. */
 	bypassBootstrapQueue?: boolean;
-}
-
-export interface SpawnSpeculativeOptions {
-	/** Client nonce registered via `beginSpeculativeThread` so the spawn reply promotes `pending:<nonce>` atomically. */
-	speculativeNonce?: string;
 }
 
 export interface SpawnAgentDetailedResult {
 	agent: AgentInfo;
-	clientNonce?: string;
 	attached: boolean;
 	promptAccepted: boolean;
 	availableCommands?: AgentSlashCommand[];
 }
-
-export type SpeculativePromotedListener = (node: string, pendingId: string, realAgent: AgentInfo, nonce: string) => void;
 
 export type NodeLink = { kind: "idle" } | { kind: "opening" } | { kind: "refused"; code: string } | ChannelState;
 
@@ -168,14 +156,12 @@ export interface AgentThreadState {
 	availableCommands?: AgentSlashCommand[];
 	/** Last non-empty authoritative slash command list observed for this thread. */
 	lastKnownCommands?: AgentSlashCommand[];
-	/** Persistent compact settled/in-flight approval records for this thread (Locked Decision #2). */
+	/** Persistent compact settled/in-flight approval records for this thread. */
 	resolvedApprovals?: readonly ResolvedApprovalRecord[];
 	/** Store-owned optimistic user prompt bubbles (survive tab switches and cold wakes). */
 	optimisticPrompts?: readonly OptimisticUserPrompt[];
-	/** Active speculative lifecycle stage while spawning/attaching/hydrating a new thread. */
-	speculativePhase?: SpeculativePhase;
-	/** Stable client nonce preserved from `pending:<nonce>` onto the promoted thread for 0-unmount handoff. */
-	speculativeNonce?: string;
+	/** Active lifecycle stage while spawning/attaching/hydrating a new thread. */
+	spawnPhase?: SpawnPhase;
 	/** True while an atomic `/new`, `/fork`, or `navigate_tree` session swap is fetching fresh entries. */
 	rotating?: boolean;
 	/** True while a manual `compact` command is in flight. */
@@ -203,10 +189,7 @@ export interface NodeView {
 		readonly agent?: readonly AgentSlashCommand[];
 		readonly conversation?: readonly AgentSlashCommand[];
 	};
-	/**
-	 * The node's checkouts (NODE.md, "Checkouts"), kept current by `checkouts.changed`; the last known ones while it is
-	 * not connected. Undefined until a channel lists them; empty from a daemon without the `checkouts` capability.
-	 */
+	/** The node's checkouts, kept current by `checkouts.changed`. */
 	checkouts?: readonly Checkout[];
 	/** The node left checkouts (or worktrees) out of the list. */
 	checkoutsTruncated?: boolean;
@@ -227,7 +210,6 @@ export interface NodeView {
 }
 
 export interface NodesSnapshot {
-	/** `insecure`: no WebCrypto (not a secure context). `failed`: the client key could not be loaded. `fatal`: the server closed the socket with a terminal code. */
 	status: "loading" | "insecure" | "failed" | SocketStatus;
 	failure?: string;
 	fatalClose?: SocketCloseInfo;
@@ -284,23 +266,21 @@ export interface ArchiveCoalescerState extends CoalescerState<AgentInfo> {
 	includePinned: boolean;
 }
 
-export interface QueuedSpeculativeCommand {
+export interface QueuedSpawnCommand {
 	command: AgentCommand;
 	optPromptId?: string;
 	resolve: (response: AgentCommandResponse) => void;
 	reject: (error: unknown) => void;
 }
 
-export interface SpeculativeThreadRecord {
-	nonce: string;
-	pendingId: string;
+export interface PendingSpawnRecord {
+	agentId: string;
 	agent: AgentInfo;
-	phase: SpeculativePhase;
-	createdAt: number;
+	phase: SpawnPhase;
 	cancelled: boolean;
 	holdBootstrapQueue: boolean;
 	initialPromptId?: string;
-	queuedCommands: QueuedSpeculativeCommand[];
+	queuedCommands: QueuedSpawnCommand[];
 }
 
 export interface NodeEntry {
@@ -315,9 +295,9 @@ export interface NodeEntry {
 	terminals: TerminalInfo[];
 	/** The channel whose `term.list` answered last. */
 	listedBy?: NodeChannel;
-	/** Authoritative server-confirmed agents (NEVER holds unconfirmed optimistic overlays). */
+	/** Authoritative server-confirmed agents (never holds unconfirmed optimistic overlays). */
 	rawAgents: AgentInfo[];
-	/** Projected agents (`rawAgents` + `OptimisticLedger` + `resolvedApprovals`). */
+	/** Projected agents (`pendingSpawns` + `rawAgents` + `OptimisticLedger` + `resolvedApprovals`). */
 	agents: AgentInfo[];
 	/** Per-agent mutation metadata derived from `OptimisticLedger`. */
 	agentMutationMeta: ReadonlyMap<string, AgentMutationMeta>;
@@ -341,22 +321,16 @@ export interface NodeEntry {
 	inFlightCompact: Map<string, Promise<AgentCommandResponse>>;
 	inFlightAbort: Map<string, Promise<AgentCommandResponse>>;
 	inFlightStopTask: Map<string, Promise<AgentStopTaskResult>>;
-	/** Active speculative `pending:<nonce>` threads (kept separate from authoritative `rawAgents`). */
-	speculativeByPendingId: Map<string, SpeculativeThreadRecord>;
-	/** Lookup `nonce -> pending:<nonce>` for in-flight speculative threads. */
-	pendingByNonce: Map<string, string>;
-	/** Lookup `nonce -> realAgentId` once promoted (ensures idempotent zero-duplicate promotion). */
-	promotedByNonce: Map<string, string>;
-	/** Initial speculative prompt ID per `nonce` so `fast_spawn` `promptAccepted` settles only the initial prompt, never queued follow-ups. */
-	initialPromptByNonce: Map<string, string>;
-	/** Alias `pending:<nonce> -> realAgentId` for transparent post-promotion forwarding. */
-	speculativeAliases: Map<string, string>;
-	/** Nonces cancelled mid-spawn (tab closed) so late-resolving spawns stop cleanly. */
-	cancelledNonces: Set<string>;
-	/** Promoted `realAgentId`s still awaiting initial bootstrap (initial prompt) before queued follow-ups flush. */
+	/** Active in-flight client-spawned threads keyed by their canonical UUIDv7 `agentId`. */
+	pendingSpawns: Map<string, PendingSpawnRecord>;
+	/** Initial prompt ID per spawning `agentId` so `fast_spawn` `promptAccepted` settles only the initial prompt. */
+	initialPromptByAgent: Map<string, string>;
+	/** Canonical `agentId`s cancelled mid-spawn (`stopSent` flag) so late-resolving spawns stop once cleanly. */
+	cancelledSpawns: Map<string, boolean>;
+	/** Spawned `agentId`s still awaiting initial bootstrap before queued follow-ups flush. */
 	bootstrapPendingAgents: Set<string>;
-	/** FIFO follow-up commands held per promoted `realAgentId` until `releaseSpeculativeQueue` runs. */
-	bootstrapQueues: Map<string, QueuedSpeculativeCommand[]>;
+	/** FIFO follow-up commands held per spawning `agentId` until `releaseSpawnQueue` runs. */
+	bootstrapQueues: Map<string, QueuedSpawnCommand[]>;
 	/** In-flight `agent.prewarm` requests per `agentId` (max 1 concurrent per agent). */
 	prewarmInFlight: Set<string>;
 	/** Per-agent epoch ms until which subsequent `agent.prewarm` attempts are suppressed. */

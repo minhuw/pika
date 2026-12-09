@@ -3,7 +3,7 @@ import type { NavigateFunction, SetURLSearchParams } from "react-router";
 import type { PikaApi } from "../../lib/api";
 import type { WorkspaceSummary } from "../../lib/types";
 import { NodeRequestError } from "../../nodes/channel";
-import { isConversationAgent, isSpeculativeAgentId, type NodesClient, type NodesSnapshot, type NodeView } from "../../nodes/client";
+import { isConversationAgent, type NodesClient, type NodesSnapshot, type NodeView } from "../../nodes/client";
 import type { AgentInfo, ConversationTools, ServiceTier, TerminalInfo } from "../../nodes/contract";
 import { collectLiveWorkspaceIds, reconcileWorkspaceOverrides } from "../../nodes/workspace/agent-grouping";
 import { conversationKey, listConversations } from "../../nodes/workspace/ConversationsView";
@@ -171,7 +171,7 @@ export function useServerWorkspaces(params: {
 }
 
 /**
- * Cohesive agent, speculative spawn, companion, and conversation action controller for `NodesWorkspace`.
+ * Cohesive agent, optimistic spawn, companion, and conversation action controller for `NodesWorkspace`.
  */
 export function useAgentWorkspaceActions(params: {
 	client: NodesClient | null;
@@ -233,37 +233,7 @@ export function useAgentWorkspaceActions(params: {
 	const [companionDraftKeyByNode, setCompanionDraftKeyByNode] = useState<Record<string, string>>({});
 	const [companionAgentMountKey, setCompanionAgentMountKey] = useState<Record<string, string>>({});
 
-	const pendingSpawnsRef = useRef(
-		new Map<
-			string,
-			{
-				node: string;
-				nonce: string;
-				pendingId: string;
-				draftPlace: string;
-				targetPlace: string;
-				originalDraftTab: DraftTab;
-				createWorktreeBranch?: string;
-				promotedAgentId?: string;
-				cancelled: boolean;
-			}
-		>(),
-	);
-	const pendingCompanionSpawnsRef = useRef(
-		new Map<
-			string,
-			{
-				node: string;
-				nonce: string;
-				pendingId: string;
-				surfaceKey: string;
-				targetPlace: string;
-				createWorktreeBranch?: string;
-				majorMode: MajorMode;
-			}
-		>(),
-	);
-	const pendingConversationsRef = useRef(new Map<string, { node: string; nonce: string; pendingKey: string }>());
+	const cancelledSpawnsRef = useRef(new Set<string>());
 	const selectedConversationKeyRef = useRef<string | undefined>(selectedConversationKey);
 	const boundAgentByNodeRef = useRef<Record<string, string>>(boundAgentByNode);
 	const attachCountsRef = useRef(new Map<string, number>());
@@ -295,7 +265,7 @@ export function useAgentWorkspaceActions(params: {
 			clearAgentUnread(node, agentId);
 			setCompanionDraft(false);
 			setBoundAgentByNode((current) => (current[node] === agentId ? current : { ...current, [node]: agentId }));
-			if (!isSpeculativeAgentId(agentId)) {
+			if (!client?.isSpawningAgent(node, agentId)) {
 				revealed.current = `${node}\nagent:${agentId}`;
 				navigate(agentWorkspaceUrl(node, agentId));
 			} else if (latest.current.nodeId !== node || latest.current.routeTerminal) {
@@ -303,60 +273,13 @@ export function useAgentWorkspaceActions(params: {
 				navigate(workspaceUrl(node));
 			}
 		},
-		[agentOf, clearAgentUnread, hub, latest, navigate, placeFor, revealed],
+		[agentOf, clearAgentUnread, client, hub, latest, navigate, placeFor, revealed],
 	);
 
-	// Atomically promote speculative `pending:<nonce>` tabs/panes/conversations in the same commit as `NodesClient`.
-	useEffect(() => {
-		if (!client) return;
-		return client.onSpeculativePromoted((promotedNode, pendingId, realAgent, nonce) => {
-			const tracked = pendingSpawnsRef.current.get(nonce);
-			if (tracked && tracked.node === promotedNode) {
-				if (tracked.cancelled) return;
-				tracked.promotedAgentId = realAgent.agentId;
-				const resolvedPlace = resolvePromotedPlace(tracked.createWorktreeBranch, placeFor(promotedNode, realAgent), tracked.targetPlace);
-				const promo = hub.get(promotedNode).promoteAgentTab(pendingId, realAgent.agentId, resolvedPlace);
-				if (promo.found && promo.wasActive && latest.current.nodeId === promotedNode && latest.current.domain === "agents") {
-					revealed.current = `${promotedNode}\nagent:${realAgent.agentId}`;
-					navigate(agentWorkspaceUrl(promotedNode, realAgent.agentId), { replace: true });
-				}
-				return;
-			}
-
-			const comp = pendingCompanionSpawnsRef.current.get(nonce);
-			if (comp && comp.node === promotedNode) {
-				const targetWs = hub.get(promotedNode);
-				const resolvedPlace = resolvePromotedPlace(comp.createWorktreeBranch, placeFor(promotedNode, realAgent), comp.targetPlace);
-				targetWs.knowAgent(realAgent.agentId);
-				targetWs.update(resolvedPlace, (current) =>
-					tabOfAgent(current, realAgent.agentId) ? current : addTab(current, agentTab(realAgent.agentId), { activate: false }),
-				);
-				saveSessionMajorMode(`${promotedNode}:${realAgent.agentId}`, comp.majorMode);
-				setCompanionAgentMountKey((prev) => ({ ...prev, [`${promotedNode}:${realAgent.agentId}`]: comp.surfaceKey }));
-				setBoundAgentByNode((current) =>
-					current[promotedNode] === pendingId ? { ...current, [promotedNode]: realAgent.agentId } : current,
-				);
-				if (boundAgentByNodeRef.current[promotedNode] === pendingId) {
-					boundAgentByNodeRef.current = { ...boundAgentByNodeRef.current, [promotedNode]: realAgent.agentId };
-				}
-				return;
-			}
-
-			const conv = pendingConversationsRef.current.get(nonce);
-			if (conv && conv.node === promotedNode) {
-				const realKey = conversationKey(promotedNode, realAgent.agentId);
-				setSelectedConversationKey((current) => (current === conv.pendingKey ? realKey : current));
-			}
-		});
-	}, [client, hub, latest, navigate, placeFor, revealed]);
-
-	const cancelSpeculativeTab = useCallback(
+	const cancelSpawningTab = useCallback(
 		(node: string, agentId: string) => {
-			const nonce = client?.getSpeculativeNonce(node, agentId);
-			if (!nonce) return;
-			const tracked = pendingSpawnsRef.current.get(nonce);
-			if (tracked) tracked.cancelled = true;
-			client?.cancelSpeculativeThread(node, nonce);
+			cancelledSpawnsRef.current.add(agentId);
+			client?.cancelPendingSpawn(node, agentId);
 		},
 		[client],
 	);
@@ -423,27 +346,25 @@ export function useAgentWorkspaceActions(params: {
 		[hub, latest, navigate, placeShown, revealed],
 	);
 
-	const executeSpeculativeAgentSpawn = useCallback(
+	const executeAgentSpawn = useCallback(
 		async (
 			node: string,
 			initialPlace: string,
 			submitParams: DraftThreadSubmitParams,
 			hooks: {
-				onBegin: (spec: ReturnType<NodesClient["beginSpeculativeThread"]>) => void;
-				onWorktreeCreated: (targetPlace: string) => void;
-				onFail: (spec: ReturnType<NodesClient["beginSpeculativeThread"]>) => void;
-				onSpawnSettled: (nonce: string) => void;
-				isCancelled: (nonce: string) => boolean;
-				onCancelledBeforeSpawn: (spec: ReturnType<NodesClient["beginSpeculativeThread"]>) => void;
-				onCancelledAfterSpawn?: (spec: ReturnType<NodesClient["beginSpeculativeThread"]>) => void;
-				onPromoted: (spec: ReturnType<NodesClient["beginSpeculativeThread"]>, created: AgentInfo, targetPlace: string) => void;
+				onBegin: (spawn: ReturnType<NodesClient["beginThreadSpawn"]>) => void;
+				onWorktreeCreated?: (targetPlace: string) => void;
+				onFail: (spawn: ReturnType<NodesClient["beginThreadSpawn"]>) => void;
+				onCancelledBeforeSpawn: (spawn: ReturnType<NodesClient["beginThreadSpawn"]>) => void;
+				onCancelledAfterSpawn?: (spawn: ReturnType<NodesClient["beginThreadSpawn"]>) => void;
+				onSpawned: (spawn: ReturnType<NodesClient["beginThreadSpawn"]>, created: AgentInfo, targetPlace: string) => void;
 			},
 		) => {
 			if (!client) throw new Error("Workspace is not connected.");
 			const targetWs = hub.get(node);
 			let cwd = submitParams.cwd;
 			let targetPlace = initialPlace;
-			const spec = client.beginSpeculativeThread(node, {
+			const spawn = client.beginThreadSpawn(node, {
 				kind: "agent",
 				cwd,
 				...(submitParams.checkoutId ? { checkoutId: submitParams.checkoutId } : {}),
@@ -452,7 +373,8 @@ export function useAgentWorkspaceActions(params: {
 				images: submitParams.images,
 				phase: submitParams.createWorktreeBranch && submitParams.checkoutId ? "creating_worktree" : "spawning",
 			});
-			hooks.onBegin(spec);
+			const isCancelled = () => cancelledSpawnsRef.current.has(spawn.agentId) || client.isSpawnCancelled(node, spawn.agentId);
+			hooks.onBegin(spawn);
 
 			if (submitParams.createWorktreeBranch && submitParams.checkoutId) {
 				const release = targetWs.holdNewTerminals();
@@ -465,22 +387,24 @@ export function useAgentWorkspaceActions(params: {
 					});
 					cwd = result.worktree.path;
 					targetPlace = placeKey(result.checkout.id, result.worktree.path);
-					hooks.onWorktreeCreated(targetPlace);
+					hooks.onWorktreeCreated?.(targetPlace);
 					if (result.setupTerminal) {
 						targetWs.know(result.setupTerminal.terminalId);
 						targetWs.update(targetPlace, (current) => addTab(current, terminalTab(result.setupTerminal!.terminalId), { activate: false }));
 					}
 				} catch (error) {
-					hooks.onFail(spec);
+					hooks.onFail(spawn);
+					cancelledSpawnsRef.current.delete(spawn.agentId);
 					throw error;
 				} finally {
 					release();
 				}
-				if (hooks.isCancelled(spec.nonce)) {
-					hooks.onCancelledBeforeSpawn(spec);
+				if (isCancelled()) {
+					hooks.onCancelledBeforeSpawn(spawn);
+					cancelledSpawnsRef.current.delete(spawn.agentId);
 					return;
 				}
-				client.updateSpeculativeThread(node, spec.nonce, {
+				client.updatePendingSpawn(node, spawn.agentId, {
 					phase: "spawning",
 					cwd,
 					checkoutId: submitParams.checkoutId,
@@ -490,36 +414,32 @@ export function useAgentWorkspaceActions(params: {
 
 			let spawnRes: Awaited<ReturnType<NodesClient["spawnAgentDetailed"]>>;
 			try {
-				spawnRes = await client.spawnAgentDetailed(
-					node,
-					{
-						profile: { kind: "coding", cwd },
-						...optionalModelFields(submitParams),
-						...buildFastSpawnFields(spec.nonce, submitParams.message, {
-							images: submitParams.images,
-						}),
-					},
-					{ speculativeNonce: spec.nonce },
-				);
+				spawnRes = await client.spawnAgentDetailed(node, {
+					agentId: spawn.agentId,
+					profile: { kind: "coding", cwd },
+					...optionalModelFields(submitParams),
+					...buildFastSpawnFields(submitParams.message, { images: submitParams.images }),
+				});
 			} catch (error) {
-				hooks.onFail(spec);
+				hooks.onFail(spawn);
+				cancelledSpawnsRef.current.delete(spawn.agentId);
 				throw error;
-			} finally {
-				hooks.onSpawnSettled(spec.nonce);
 			}
 			const created = spawnRes.agent;
-			if (hooks.isCancelled(spec.nonce)) {
-				client.releaseSpeculativeQueue(node, created.agentId, { rejectError: new Error("Thread cancelled before start.") });
+			const cancelled = isCancelled() || client.isSpawnCancelled(node, created.agentId);
+			cancelledSpawnsRef.current.delete(spawn.agentId);
+			if (cancelled) {
+				client.releaseSpawnQueue(node, created.agentId, { rejectError: new Error("Thread cancelled before start.") });
 				targetWs.knowAgent(created.agentId);
 				closeAgentTabInWorkspace(targetWs, created.agentId);
-				hooks.onCancelledAfterSpawn?.(spec);
+				hooks.onCancelledAfterSpawn?.(spawn);
 				return;
 			}
-			hooks.onPromoted(spec, created, targetPlace);
+			hooks.onSpawned(spawn, created, targetPlace);
 			await runPostSpawnBootstrap(client, node, created.agentId, spawnRes, {
 				message: submitParams.message,
 				images: submitParams.images,
-				initialPromptId: spec.initialPromptId,
+				initialPromptId: spawn.initialPromptId,
 				attach: true,
 				onError: shell.reportActionError,
 			});
@@ -541,65 +461,35 @@ export function useAgentWorkspaceActions(params: {
 			const originalDraftTab: DraftTab =
 				existingSource?.kind === "draft" ? { ...existingSource, mountKey } : draftTab(submitParams.cwd, draftTabId, mountKey);
 
-			let tracked!: {
-				node: string;
-				nonce: string;
-				pendingId: string;
-				draftPlace: string;
-				targetPlace: string;
-				originalDraftTab: DraftTab;
-				createWorktreeBranch?: string;
-				promotedAgentId?: string;
-				cancelled: boolean;
-			};
-
-			await executeSpeculativeAgentSpawn(node, initialPlace, submitParams, {
-				onBegin: (spec) => {
-					tracked = {
-						node,
-						nonce: spec.nonce,
-						pendingId: spec.pendingId,
-						draftPlace,
-						targetPlace: initialPlace,
-						originalDraftTab,
-						...(submitParams.createWorktreeBranch ? { createWorktreeBranch: submitParams.createWorktreeBranch } : {}),
-						promotedAgentId: undefined,
-						cancelled: false,
-					};
-					pendingSpawnsRef.current.set(spec.nonce, tracked);
-					targetWs.replaceDraftWithAgent(draftPlace, draftTabId, initialPlace, spec.pendingId, {
+			await executeAgentSpawn(node, initialPlace, submitParams, {
+				onBegin: (spawn) => {
+					targetWs.replaceDraftWithAgent(draftPlace, draftTabId, initialPlace, spawn.agentId, {
 						activate: true,
 						mountKey,
 						focus: true,
 					});
 				},
-				onWorktreeCreated: (targetPlace) => {
-					tracked.targetPlace = targetPlace;
+				onFail: (spawn) => {
+					client.failPendingSpawn(node, spawn.agentId);
+					if (!cancelledSpawnsRef.current.has(spawn.agentId)) {
+						targetWs.revertPendingAgentToDraft(spawn.agentId, originalDraftTab);
+					}
 				},
-				onFail: (spec) => {
-					pendingSpawnsRef.current.delete(spec.nonce);
-					client.failSpeculativeThread(node, spec.nonce);
-					if (!tracked.cancelled) targetWs.revertPendingAgentToDraft(spec.pendingId, originalDraftTab);
-				},
-				onSpawnSettled: (nonce) => {
-					pendingSpawnsRef.current.delete(nonce);
-				},
-				isCancelled: (nonce) => tracked.cancelled || client.isSpeculativeCancelled(node, nonce),
-				onCancelledBeforeSpawn: (spec) => {
-					pendingSpawnsRef.current.delete(spec.nonce);
-				},
-				onPromoted: (spec, created, targetPlace) => {
-					if (tracked.promotedAgentId) return;
+				onCancelledBeforeSpawn: () => {},
+				onSpawned: (spawn, created, targetPlace) => {
 					const resolvedPlace = resolvePromotedPlace(submitParams.createWorktreeBranch, placeFor(node, created), targetPlace);
-					const promo = targetWs.promoteAgentTab(spec.pendingId, created.agentId, resolvedPlace);
-					if (promo.found && promo.wasActive && latest.current.nodeId === node && latest.current.domain === "agents") {
+					if (created.agentId !== spawn.agentId) {
+						targetWs.replaceDraftWithAgent(initialPlace, `agent:${spawn.agentId}`, resolvedPlace, created.agentId, { mountKey });
+					}
+					const moved = targetWs.moveAgentTabToPlace(created.agentId, resolvedPlace);
+					if (moved.found && moved.wasActive && latest.current.nodeId === node && latest.current.domain === "agents") {
 						revealed.current = `${node}\nagent:${created.agentId}`;
 						navigate(agentWorkspaceUrl(node, created.agentId), { replace: true });
 					}
 				},
 			});
 		},
-		[client, executeSpeculativeAgentSpawn, hub, latest, navigate, placeFor, revealed],
+		[client, executeAgentSpawn, hub, latest, navigate, placeFor, revealed],
 	);
 
 	const submitCompanionDraft = useCallback(
@@ -609,27 +499,17 @@ export function useAgentWorkspaceActions(params: {
 			const targetWs = hub.get(node);
 			const initialPlace = place ?? OTHER;
 			const surfaceKey = companionDraftKeyByNode[node] ?? `companion-draft:${node}`;
-			let compTracked!: {
-				node: string;
-				nonce: string;
-				pendingId: string;
-				surfaceKey: string;
-				targetPlace: string;
-				createWorktreeBranch?: string;
-				majorMode: MajorMode;
-			};
 
-			const cleanupCompanionPending = (spec: ReturnType<NodesClient["beginSpeculativeThread"]>, restoreDraft: boolean) => {
-				pendingCompanionSpawnsRef.current.delete(spec.nonce);
+			const cleanupCompanionPending = (agentId: string, restoreDraft: boolean) => {
 				setCompanionAgentMountKey((prev) => {
-					if (!(`${node}:${spec.pendingId}` in prev)) return prev;
+					if (!(`${node}:${agentId}` in prev)) return prev;
 					const next = { ...prev };
-					delete next[`${node}:${spec.pendingId}`];
+					delete next[`${node}:${agentId}`];
 					return next;
 				});
-				if (boundAgentByNodeRef.current[node] === spec.pendingId) {
+				if (boundAgentByNodeRef.current[node] === agentId) {
 					setBoundAgentByNode((current) => {
-						if (current[node] !== spec.pendingId) return current;
+						if (current[node] !== agentId) return current;
 						const next = { ...current };
 						delete next[node];
 						return next;
@@ -641,50 +521,35 @@ export function useAgentWorkspaceActions(params: {
 				}
 			};
 
-			await executeSpeculativeAgentSpawn(node, initialPlace, submitParams, {
-				onBegin: (spec) => {
-					compTracked = {
-						node,
-						nonce: spec.nonce,
-						pendingId: spec.pendingId,
-						surfaceKey,
-						targetPlace: initialPlace,
-						...(submitParams.createWorktreeBranch ? { createWorktreeBranch: submitParams.createWorktreeBranch } : {}),
-						majorMode,
-					};
-					pendingCompanionSpawnsRef.current.set(spec.nonce, compTracked);
-					saveSessionMajorMode(`${node}:${spec.pendingId}`, majorMode);
-					setCompanionAgentMountKey((prev) => ({ ...prev, [`${node}:${spec.pendingId}`]: surfaceKey }));
-					boundAgentByNodeRef.current = { ...boundAgentByNodeRef.current, [node]: spec.pendingId };
-					setBoundAgentByNode((current) => ({ ...current, [node]: spec.pendingId }));
+			await executeAgentSpawn(node, initialPlace, submitParams, {
+				onBegin: (spawn) => {
+					saveSessionMajorMode(`${node}:${spawn.agentId}`, majorMode);
+					setCompanionAgentMountKey((prev) => ({ ...prev, [`${node}:${spawn.agentId}`]: surfaceKey }));
+					boundAgentByNodeRef.current = { ...boundAgentByNodeRef.current, [node]: spawn.agentId };
+					setBoundAgentByNode((current) => ({ ...current, [node]: spawn.agentId }));
 					setCompanionDraft(false);
 				},
-				onWorktreeCreated: (targetPlace) => {
-					compTracked.targetPlace = targetPlace;
+				onFail: (spawn) => {
+					client.failPendingSpawn(node, spawn.agentId);
+					cleanupCompanionPending(spawn.agentId, true);
 				},
-				onFail: (spec) => {
-					client.failSpeculativeThread(node, spec.nonce);
-					cleanupCompanionPending(spec, true);
-				},
-				onSpawnSettled: (nonce) => {
-					pendingCompanionSpawnsRef.current.delete(nonce);
-				},
-				isCancelled: (nonce) => client.isSpeculativeCancelled(node, nonce),
-				onCancelledBeforeSpawn: (spec) => cleanupCompanionPending(spec, true),
-				onCancelledAfterSpawn: (spec) => cleanupCompanionPending(spec, true),
-				onPromoted: (spec, created, targetPlace) => {
+				onCancelledBeforeSpawn: (spawn) => cleanupCompanionPending(spawn.agentId, true),
+				onCancelledAfterSpawn: (spawn) => cleanupCompanionPending(spawn.agentId, true),
+				onSpawned: (spawn, created, targetPlace) => {
 					const resolvedPlace = resolvePromotedPlace(submitParams.createWorktreeBranch, placeFor(node, created), targetPlace);
 					targetWs.knowAgent(created.agentId);
 					targetWs.update(resolvedPlace, (current) =>
 						tabOfAgent(current, created.agentId) ? current : addTab(current, agentTab(created.agentId), { activate: false }),
 					);
-					saveSessionMajorMode(`${node}:${created.agentId}`, majorMode);
-					setCompanionAgentMountKey((prev) => ({ ...prev, [`${node}:${created.agentId}`]: surfaceKey }));
-					setBoundAgentByNode((current) => (current[node] === spec.pendingId ? { ...current, [node]: created.agentId } : current));
+					if (created.agentId !== spawn.agentId) {
+						saveSessionMajorMode(`${node}:${created.agentId}`, majorMode);
+						setCompanionAgentMountKey((prev) => ({ ...prev, [`${node}:${created.agentId}`]: surfaceKey }));
+						setBoundAgentByNode((current) => (current[node] === spawn.agentId ? { ...current, [node]: created.agentId } : current));
+					}
 				},
 			});
 		},
-		[client, companionDraftKeyByNode, executeSpeculativeAgentSpawn, hub, majorMode, place, placeFor, ready],
+		[client, companionDraftKeyByNode, executeAgentSpawn, hub, majorMode, place, placeFor, ready],
 	);
 
 	const handleSpawnConversation = useCallback(
@@ -700,7 +565,7 @@ export function useAgentWorkspaceActions(params: {
 			},
 		) => {
 			if (!client) throw new Error("Workspace is not connected.");
-			const spec = client.beginSpeculativeThread(targetNodeId, {
+			const spawn = client.beginThreadSpawn(targetNodeId, {
 				kind: "conversation",
 				cwd: "",
 				conversationTools: input.conversationTools,
@@ -708,47 +573,43 @@ export function useAgentWorkspaceActions(params: {
 				message: input.message,
 				phase: "spawning",
 			});
-			const pendingKey = conversationKey(targetNodeId, spec.pendingId);
-			pendingConversationsRef.current.set(spec.nonce, { node: targetNodeId, nonce: spec.nonce, pendingKey });
+			const convKey = conversationKey(targetNodeId, spawn.agentId);
 			setConversationDraft(false);
-			setSelectedConversationKey(pendingKey);
+			setSelectedConversationKey(convKey);
 
 			const restoreDraftIfSelected = () => {
-				if (selectedConversationKeyRef.current === pendingKey) {
+				if (selectedConversationKeyRef.current === convKey) {
 					setSelectedConversationKey(undefined);
 					setConversationDraft(true);
 				}
 			};
 			let spawnRes: Awaited<ReturnType<NodesClient["spawnConversationDetailed"]>>;
 			try {
-				spawnRes = await client.spawnConversationDetailed(
-					targetNodeId,
-					{
-						...optionalModelFields(input),
-						tools: input.conversationTools,
-						...buildFastSpawnFields(spec.nonce, input.message),
-					},
-					{ speculativeNonce: spec.nonce },
-				);
+				spawnRes = await client.spawnConversationDetailed(targetNodeId, {
+					agentId: spawn.agentId,
+					...optionalModelFields(input),
+					tools: input.conversationTools,
+					...buildFastSpawnFields(input.message),
+				});
 			} catch (error) {
-				client.failSpeculativeThread(targetNodeId, spec.nonce);
+				client.failPendingSpawn(targetNodeId, spawn.agentId);
 				restoreDraftIfSelected();
 				throw error;
-			} finally {
-				pendingConversationsRef.current.delete(spec.nonce);
 			}
 			const created = spawnRes.agent;
-			if (client.isSpeculativeCancelled(targetNodeId, spec.nonce)) {
-				client.releaseSpeculativeQueue(targetNodeId, created.agentId, { rejectError: new Error("Thread cancelled before start.") });
+			if (client.isSpawnCancelled(targetNodeId, spawn.agentId) || client.isSpawnCancelled(targetNodeId, created.agentId)) {
+				client.releaseSpawnQueue(targetNodeId, created.agentId, { rejectError: new Error("Thread cancelled before start.") });
 				restoreDraftIfSelected();
 				return;
 			}
-			const realKey = conversationKey(targetNodeId, created.agentId);
-			setSelectedConversationKey((current) => (current === pendingKey ? realKey : current));
+			if (created.agentId !== spawn.agentId) {
+				const realKey = conversationKey(targetNodeId, created.agentId);
+				setSelectedConversationKey((current) => (current === convKey ? realKey : current));
+			}
 			await runPostSpawnBootstrap(client, targetNodeId, created.agentId, spawnRes, {
 				message: input.message,
-				initialPromptId: spec.initialPromptId,
-				attach: false,
+				initialPromptId: spawn.initialPromptId,
+				attach: true,
 			});
 		},
 		[client],
@@ -771,7 +632,6 @@ export function useAgentWorkspaceActions(params: {
 
 	const handlePrefetchAgent = useCallback(
 		(targetNodeId: string, agentId: string) => {
-			if (isSpeculativeAgentId(agentId)) return;
 			void client?.prefetchAgent(targetNodeId, agentId, { limit: 80 });
 		},
 		[client],
@@ -803,7 +663,7 @@ export function useAgentWorkspaceActions(params: {
 
 	const attachAgentRef = useCallback(
 		(targetNodeId: string, agentId: string) => {
-			if (!client || isSpeculativeAgentId(agentId)) return;
+			if (!client) return;
 			const refKey = `${targetNodeId}\0${agentId}`;
 			const prevCount = attachCountsRef.current.get(refKey) ?? 0;
 			attachCountsRef.current.set(refKey, prevCount + 1);
@@ -816,7 +676,7 @@ export function useAgentWorkspaceActions(params: {
 
 	const detachAgentRef = useCallback(
 		(targetNodeId: string, agentId: string) => {
-			if (!client || isSpeculativeAgentId(agentId)) return;
+			if (!client) return;
 			const refKey = `${targetNodeId}\0${agentId}`;
 			const nextCount = Math.max(0, (attachCountsRef.current.get(refKey) ?? 1) - 1);
 			if (nextCount > 0) {
@@ -898,7 +758,7 @@ export function useAgentWorkspaceActions(params: {
 		setCompanionDraftKeyByNode,
 		companionAgentMountKey,
 		showAgent,
-		cancelSpeculativeTab,
+		cancelSpawningTab,
 		openDraftThread,
 		submitDraftThread,
 		submitCompanionDraft,
