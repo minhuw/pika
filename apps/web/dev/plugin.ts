@@ -123,37 +123,31 @@ export function devPreview(mode: string): Plugin {
 			const sMainEntries = [
 				fx.entry(0, fx.header("s-main", "/Users/minhuw/Code/pi-extensions/services/pika")),
 				fx.entry(1, fx.userMessage("Audit `services/pika/web` and refactor the session header and split-pane layout so the ledger owns 60%+ of the first viewport.", 1000)),
-				{
-					...fx.entry(
-						2,
-						fx.assistantMessage(
-							[
-								{ type: "thinking", thinking: "Inspecting `SessionView.tsx`, `trace/Header.tsx`, and `trace/Trajectory.tsx` to measure band heights and test hooks." },
-								fx.toolCall("tc-read-1", "read", { path: "web/src/pages/SessionView.tsx" }),
-								fx.toolCall("tc-grep-1", "grep", { pattern: "data-kpi", path: "web/tests" }),
-							],
-							3200,
-							{ model: "claude-sonnet-4-5", durationMs: 1840, ttftMs: 380 },
-						),
+				fx.entry(
+					2,
+					fx.assistantMessage(
+						[
+							{ type: "thinking", thinking: "Inspecting `SessionView.tsx`, `trace/Header.tsx`, and `trace/Trajectory.tsx` to measure band heights and test hooks." },
+							fx.toolCall("tc-read-1", "read", { path: "web/src/pages/SessionView.tsx" }),
+							fx.toolCall("tc-grep-1", "grep", { pattern: "data-kpi", path: "web/tests" }),
+						],
+						3200,
+						{ model: "claude-sonnet-4-5", durationMs: 1840, ttftMs: 380 },
 					),
-					requestId: "req-1",
-				},
+				),
 				fx.entry(3, fx.toolResultMessage("tc-read-1", "read", 'export const TRAJECTORY_COLUMN = "w-full px-6 max-sm:px-4";\nexport const TRANSCRIPT_COLUMN = "mx-auto w-full max-w-[1100px] px-8 max-sm:px-4";', { at: 3450 })),
 				fx.entry(4, fx.toolResultMessage("tc-grep-1", "grep", "web/tests/session-view.test.tsx:129: [data-kpi-strip]\nweb/tests/page-chrome.test.tsx:145: [data-kpi-strip]", { at: 3600 })),
-				{
-					...fx.entry(
-						5,
-						fx.assistantMessage(
-							[
-								{ type: "thinking", thinking: "Running trajectory unit tests before modifying the header." },
-								fx.toolCall("tc-bash-1", "bash", { command: "npm test -- tests/trajectory.test.tsx" }),
-							],
-							5500,
-							{ model: "claude-sonnet-4-5", durationMs: 1420, ttftMs: 310 },
-						),
+				fx.entry(
+					5,
+					fx.assistantMessage(
+						[
+							{ type: "thinking", thinking: "Running trajectory unit tests before modifying the header." },
+							fx.toolCall("tc-bash-1", "bash", { command: "npm test -- tests/trajectory.test.tsx" }),
+						],
+						5500,
+						{ model: "claude-sonnet-4-5", durationMs: 1420, ttftMs: 310 },
 					),
-					requestId: "req-2",
-				},
+				),
 				fx.entry(6, fx.toolResultMessage("tc-bash-1", "bash", "FAIL tests/trajectory.test.tsx > expects inline kind legend\nAssertionError: expected null to be truthy\nCommand exited with code 1", { isError: true, at: 8900 })),
 				fx.entry(
 					7,
@@ -308,33 +302,16 @@ export function devPreview(mode: string): Plugin {
 
 			let publishing = {
 				projects: [
-					{ project: "pi-extensions", sessionCount: 18, hiddenCount: 1, published: true },
-					{ project: "pika", sessionCount: 12, hiddenCount: 0, published: true },
-					{ project: "pika-node", sessionCount: 7, hiddenCount: 0, published: false },
+					{ project: "pi-extensions", projectKey: "repo:github.com/pika/pi-extensions", sessionCount: 18, hiddenCount: 1, published: true },
+					{ project: "pika", projectKey: "repo:github.com/pika/pika", sessionCount: 12, hiddenCount: 0, published: true },
+					{ project: "pika-node", projectKey: "repo:github.com/pika/pika-node", sessionCount: 7, hiddenCount: 0, published: false },
 				],
 			};
 
 			const fake = createFakeServer({
-				features: ["relay", "agent", "nodes"],
+				features: ["relay", "agent", "nodes", "bots"],
 				revision: "dev-mock",
 				sessions: [mainSession, childSession, ...extraSessions],
-				requests: [
-					{
-						id: "req-1",
-						sessionId: "s-main",
-						seq: 2,
-						provider: "anthropic",
-						model: "claude-sonnet-4-5",
-						capturedAt: ago(21),
-						timing: { startedAt: now - 1_260_000, firstTokenAt: now - 1_259_620, endedAt: now - 1_258_160 },
-						payload: {
-							model: "claude-sonnet-4-5",
-							max_tokens: 16384,
-							system: "You are Pi, an autonomous coding agent.",
-							messages: [{ role: "user", content: "Audit services/pika/web and refactor the session header..." }],
-						},
-					},
-				],
 				runs: [
 					{
 						run: {
@@ -407,12 +384,11 @@ export function devPreview(mode: string): Plugin {
 						],
 					},
 				],
-				devices: [
-					fx.device("mac-studio", { name: "Mac Studio", lastSeenAt: ago(1), lastHost: "studio.tailnet", readAccess: true }),
-					fx.device("macbook-air", { name: "MacBook Air", createdVia: "pairing", lastSeenAt: ago(38), lastHost: "air.tailnet", readAccess: true }),
-					fx.device("homelab", { name: "Homelab Mini", lastSeenAt: ago(5), lastHost: "mini.lan", readAccess: false }),
+				nodes: [
+					{ id: "mac-studio", name: "Mac Studio", online: true, lastSeenAt: ago(1), lastHost: "studio.tailnet", readAccess: true },
+					{ id: "macbook-air", name: "MacBook Air", online: false, lastSeenAt: ago(38), lastHost: "air.tailnet", readAccess: true },
+					{ id: "homelab", name: "Homelab Mini", online: true, lastSeenAt: ago(5), lastHost: "mini.lan", readAccess: false },
 				],
-				pairings: [fx.pairing("K7PM-2QXD", "ipad-pro", 45_000)],
 				hits: [
 					{
 						sessionId: "s-main",
@@ -656,9 +632,9 @@ export function devPreview(mode: string): Plugin {
 				}
 				if (u.pathname === "/api/v1/settings/publishing") {
 					if (req.method === "PATCH") {
-						const patch = JSON.parse(bodyText || "{}") as { project?: string; published?: boolean };
+						const patch = JSON.parse(bodyText || "{}") as { projectKey?: string; published?: boolean };
 						publishing = {
-							projects: publishing.projects.map((p) => (p.project === patch.project ? { ...p, published: Boolean(patch.published) } : p)),
+							projects: publishing.projects.map((p) => (p.projectKey === patch.projectKey ? { ...p, published: Boolean(patch.published) } : p)),
 						};
 					}
 					res.setHeader("Content-Type", "application/json");
