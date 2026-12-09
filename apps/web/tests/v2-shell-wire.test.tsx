@@ -43,7 +43,7 @@ let activeCleanup: (() => Promise<void>) | undefined;
 async function mountWiredWorkspace(gitFiles: readonly { path: string; x?: string; y?: string }[] = []) {
 	const ctx = await mountWorkspacePage({
 		nodeId: "n1", nodeName: "mac", home: HOME, repoPath: REPO, repoLetter: "c", repoOptions: { source: "configured" },
-		capabilities: ["agent", "checkouts", "files", "git.status", "rtc"],
+		capabilities: ["terminal", "files", "agent", "rtc"],
 		agents: [makeAgent()], initialPath: "/workspace/n1/agent:ag-v2",
 		fetchOverride: (url) => {
 			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", revision: "abc1234", basePath: "/", features: ["nodes", "relay"] });

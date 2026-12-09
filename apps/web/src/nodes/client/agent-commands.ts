@@ -6,6 +6,7 @@ import {
 	type AgentStopTaskResult,
 	type AgentUIResponse,
 	type ConversationTools,
+	isAgentStopTaskResult,
 	isServiceTier,
 	LIMITS,
 	type Requests,
@@ -364,21 +365,23 @@ export async function executeSetAgentServiceTier(
 		ctx.emit();
 	}
 	try {
-		const { agent } = await ctx.ask(node, "agent.set_service_tier", { agentId, serviceTier });
-		const cleaned = cleanAgent(agent);
+		const { response } = await ctx.ask(node, "agent.command", {
+			agentId,
+			command: { type: "set_service_tier", serviceTier },
+		});
+		const confirmedTier = isServiceTier(response.data?.serviceTier) ? response.data.serviceTier : serviceTier;
 		if (mutation) {
 			const applied = entry.ledger.markConfirmed(lane, mutation.seq);
 			entry.ledger.confirm(lane, mutation.seq);
 			if (applied) {
-				upsertAgentState(ctx.reducerCtx, node, cleaned, { forceEmit: true });
-			} else {
-				reprojectAgents(entry);
-				ctx.emit();
+				applyConfirmedAgentFields(entry, agentId, { serviceTier: confirmedTier });
 			}
 		} else {
-			upsertAgentState(ctx.reducerCtx, node, cleaned);
+			applyConfirmedAgentFields(entry, agentId, { serviceTier: confirmedTier });
 		}
-		return cleaned;
+		reprojectAgents(entry);
+		ctx.emit();
+		return entry.agents.find((a) => a.agentId === agentId);
 	} catch (error) {
 		if (mutation && entry.ledger.rollback(lane, mutation.seq, messageOf(error))) {
 			reprojectAgents(entry);
@@ -578,7 +581,21 @@ export async function executeStopAgentTask(
 
 	return trackInFlight(entry.inFlightStopTask, dedupKey, async () => {
 		try {
-			const result = await ctx.ask(node, "agent.stopTask", { agentId, target });
+			const { response } = await ctx.ask(node, "agent.command", {
+				agentId,
+				command: { type: "orchestration", action: "stop", target },
+			});
+			const data = response.data;
+			const parsed = isAgentStopTaskResult(data) ? data : undefined;
+			const result: AgentStopTaskResult = {
+				stopped: parsed ? parsed.stopped : data?.stopped === true,
+				scope: parsed ? parsed.scope : target.kind,
+				...(parsed?.abortedIds
+					? { abortedIds: parsed.abortedIds }
+					: Array.isArray(data?.abortedIds)
+						? { abortedIds: data.abortedIds.filter((id): id is string => typeof id === "string") }
+						: {}),
+			};
 			entry.ledger.confirm(lane, mutation.seq);
 			return result;
 		} catch (error) {

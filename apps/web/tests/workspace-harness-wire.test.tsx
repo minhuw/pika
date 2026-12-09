@@ -297,7 +297,7 @@ describe("Upgraded AgentSpawnDialog", () => {
 		fireEvent.click(q("[data-thinking-picker]")!);
 		fireEvent.click(await waitForEl("[data-thinking-option='xhigh']"));
 		fireEvent.click(q("[data-spawn-submit]")!);
-		await waitFor(() => expect(onSpawn).toHaveBeenCalledWith({ cwd: `${HOME}/repo`, name: "Audit Worker", provider: "anthropic", model: "claude-sonnet-4-5", thinking: "xhigh" }));
+		await waitFor(() => expect(onSpawn).toHaveBeenCalledWith({ profile: { kind: "coding", cwd: `${HOME}/repo` }, name: "Audit Worker", provider: "anthropic", model: "claude-sonnet-4-5", thinking: "xhigh" }));
 	});
 });
 
@@ -312,7 +312,7 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		const { client, rpcCalls, view } = await mountWorkspacePage({
 			role: "admin",
 			checkouts: [repo],
-			capabilities: ["agent", "checkouts"],
+			capabilities: ["terminal", "files", "agent"],
 			onMessage: (msg, node) => {
 				if (!("id" in msg)) return;
 				if (msg.type === "agent.list") { reply(node, msg.id, { agents: spawnedAgent ? [spawnedAgent] : [] }); return true; }
@@ -337,9 +337,10 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 					return true;
 				}
 				if (msg.type === "agent.spawn") {
+					const cwd = msg.profile.kind === "coding" ? msg.profile.cwd : `${HOME}/repo`;
 					spawnedAgent = makeAgent({
 						agentId: "ag-draft-1", sessionId: "sess-draft-1", rootSessionId: "sess-draft-1", name: "Isolated Auth",
-						cwd: msg.cwd, checkoutId: repo.id, worktreePath: msg.cwd,
+						cwd, checkoutId: repo.id, worktreePath: cwd,
 						provider: msg.provider ?? "anthropic", model: msg.model ?? "claude-sonnet-4-5", thinking: msg.thinking ?? "medium", runState: "running",
 					});
 					reply(node, msg.id, { agent: spawnedAgent });
@@ -395,7 +396,7 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		expect(createIdx).toBeGreaterThan(-1);
 		expect(spawnIdx).toBeGreaterThan(createIdx);
 		expect(firstCmdIdx).toBeGreaterThan(spawnIdx);
-		expect(rpcCalls[spawnIdx]).toMatchObject({ cwd: newWorktreePath, provider: "openai", model: "gpt-5" });
+		expect(rpcCalls[spawnIdx]).toMatchObject({ profile: { kind: "coding", cwd: newWorktreePath }, provider: "openai", model: "gpt-5" });
 		expect(localStorage.getItem(MODEL_PREFS_STORAGE_KEY)).toContain("openai/gpt-5");
 
 		view.unmount();
@@ -421,27 +422,28 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 			checkouts: [repo],
 			agents: agentsList,
 			catalog: hudCatalog,
-			capabilities: ["agent", "agent.telemetry", "agent.service_tier", "checkouts"],
+			capabilities: ["terminal", "files", "agent"],
 			onMessage: (msg, node) => {
 				if (!("id" in msg)) return;
 				if (msg.type === "agent.attach") {
 					reply(node, msg.id, { entries: [], hasMoreBefore: false, resync: false, generation: 1, runState: "idle", agent: agentsList.find((a) => a.agentId === msg.agentId) });
 					return true;
 				}
-				if (msg.type === "agent.set_service_tier") {
+				if (msg.type === "agent.command" && msg.command.type === "set_service_tier") {
 					const idx = agentsList.findIndex((item) => item.agentId === msg.agentId);
-					const updated: AgentInfo = { ...(idx >= 0 ? agentsList[idx]! : liveAgent), serviceTier: msg.serviceTier };
+					const updated: AgentInfo = { ...(idx >= 0 ? agentsList[idx]! : liveAgent), serviceTier: msg.command.serviceTier };
 					if (idx >= 0) agentsList[idx] = updated;
 					if (updated.agentId === liveAgent.agentId) liveAgent = updated;
-					reply(node, msg.id, { agent: updated });
+					reply(node, msg.id, { response: { command: "set_service_tier", data: { serviceTier: msg.command.serviceTier } } });
 					void node.send({ type: "agent.status", agent: updated } as NodeMessage);
 					return true;
 				}
 				if (msg.type === "agent.spawn") {
 					const seq = agentsList.length;
+					const cwd = msg.profile.kind === "coding" ? msg.profile.cwd : `${HOME}/repo`;
 					const created = makeAgent({
 						agentId: `ag-spawned-${seq}`, sessionId: `sess-spawned-${seq}`, rootSessionId: `sess-spawned-${seq}`, name: `Draft ${seq}`,
-						cwd: msg.cwd, checkoutId: repo.id, worktreePath: msg.cwd, provider: msg.provider ?? "openai", model: msg.model ?? "gpt-6.2-astra",
+						cwd, checkoutId: repo.id, worktreePath: cwd, provider: msg.provider ?? "openai", model: msg.model ?? "gpt-6.2-astra",
 						...(msg.serviceTier ? { serviceTier: msg.serviceTier } : {}),
 					});
 					agentsList.unshift(created);
@@ -489,7 +491,7 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 
 		fireEvent.click(q("[data-agent-thread='ag-live-hud'] [data-model-picker-trigger]")!);
 		fireEvent.click(q("[data-switch-tier='fast']")!);
-		await waitFor(() => expect(rpcCalls).toContainEqual(expect.objectContaining({ type: "agent.set_service_tier", agentId: "ag-live-hud", serviceTier: "fast" })));
+		await waitFor(() => expect(rpcCalls).toContainEqual(expect.objectContaining({ type: "agent.command", agentId: "ag-live-hud", command: { type: "set_service_tier", serviceTier: "fast" } })));
 		await waitFor(() => expect(q("[data-agent-thread='ag-live-hud'] [data-hud-tier-pill]")?.textContent).toContain("Fast"));
 
 		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-new-rpc-agent]"));
@@ -510,7 +512,7 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		const companionThread = await waitForEl("[data-companion-agent] [data-agent-thread='ag-spawned-1']");
 		fireEvent.click(q("[data-model-picker-trigger]", companionThread)!);
 		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-switch-tier='standard']"));
-		await waitFor(() => expect(rpcCalls).toContainEqual(expect.objectContaining({ type: "agent.set_service_tier", agentId: "ag-spawned-1", serviceTier: "standard" })));
+		await waitFor(() => expect(rpcCalls).toContainEqual(expect.objectContaining({ type: "agent.command", agentId: "ag-spawned-1", command: { type: "set_service_tier", serviceTier: "standard" } })));
 		await waitFor(() => {
 			expect(q("[data-switch-tier='standard']")?.getAttribute("aria-pressed")).toBe("true");
 			expect(client?.getSnapshot().nodes[0]?.agents?.find((item) => item.agentId === "ag-spawned-1")?.serviceTier).toBe("standard");

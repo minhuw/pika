@@ -1,8 +1,6 @@
 import type { ReactNode } from "react";
-import { ModelMark } from "../../components/ModelName";
 import { cx } from "../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
-import { bareModelOf } from "../../lib/model";
 import { ActivityRail } from "../../nodes/chrome/ActivityRail";
 import { BAR_BUTTON, WorkspaceTopStrip } from "../../nodes/chrome/Chrome";
 import { getPikaArchiveSectionLabel } from "../../nodes/chrome/PikaArchiveView";
@@ -12,7 +10,6 @@ import {
 	agentLabel,
 	homePath,
 	isSpeculativeAgentId,
-	liveBridge,
 	type NodesClient,
 	type NodesSnapshot,
 	type NodeView,
@@ -404,14 +401,11 @@ export function WorkspaceOverflowMenu({
 export function PaneBadge({ terminal }: { terminal: TerminalInfo }) {
 	const mark = paneMark(terminal);
 	if (mark === "idle") return null;
-	const kind = terminal.status?.program?.kind;
-	const label =
-		mark === "waiting" ? (kind === "permission" ? "Needs permission" : kind === "auth" ? "Needs login" : "Waiting") : markLabel(mark);
+	const label = markLabel(mark);
 	const ink: Partial<Record<PaneMark, string>> = { waiting: "text-yellow", error: "text-red", done: "text-green", working: "text-blue" };
 	return (
 		<span
 			className={cx("inline-flex items-center gap-1 text-[12px] font-medium", ink[mark] ?? "text-muted")}
-			{...tip(terminal.status?.program?.message)}
 			data-pane-badge={mark}
 		>
 			<StatusGlyph mark={mark} size={11} />
@@ -426,21 +420,12 @@ const Dot = () => (
 	</span>
 );
 
-/** The node, then the pane's pi session as its bridge reported it: name, cwd under the node's home, and model. */
+/** The node, then the pane's working directory under the node's home. */
 export function PaneHeading({ node, terminal, home }: { node: string; terminal?: TerminalInfo; home?: string }) {
 	const session = terminal && paneSession(terminal);
-	const model = bareModelOf(session?.model);
 	return (
 		<span className="flex min-w-0 items-center gap-1.5 text-[13.5px]">
 			<span className="shrink-0 font-medium">{node}</span>
-			{session?.name && (
-				<>
-					<Dot />
-					<span className="min-w-0 truncate font-medium" data-session-name="">
-						{session.name}
-					</span>
-				</>
-			)}
 			{session && (
 				<>
 					<Dot />
@@ -449,44 +434,18 @@ export function PaneHeading({ node, terminal, home }: { node: string; terminal?:
 					</span>
 				</>
 			)}
-			{model && (
-				<span className="inline-flex min-w-0 shrink items-center gap-1 text-muted" {...tip(session?.model)} data-pane-model="">
-					<span className="mono truncate text-[11.5px]">{model}</span>
-					<ModelMark model={model} size={12} className="shrink-0" />
-				</span>
-			)}
-			{session?.disconnected && (
-				<span
-					className="shrink-0 text-[11.5px] text-muted"
-					{...tip("pi's bridge to pika-node closed; this is the last session it reported")}
-					data-bridge-disconnected=""
-				>
-					Bridge disconnected
-				</span>
-			)}
 		</span>
 	);
 }
 
-/** The pane status's detail: the dialog's message, and background activities. */
+/** The pane status's detail badge, when non-idle. */
 export function PaneDetail({ terminal }: { terminal: TerminalInfo }) {
-	const status = terminal.status;
-	if (!status) return null;
-	const message = status.state === "waiting" ? status.program?.message : undefined;
-	const activities = liveBridge(status)?.activityCount ?? 0;
+	if (paneMark(terminal) === "idle") return null;
 	return (
 		<span className="flex min-w-0 items-center gap-2 text-[12.5px] text-muted">
 			<span className="shrink-0">
 				<PaneBadge terminal={terminal} />
 			</span>
-			{message && (
-				<span className="truncate" {...tip(message)}>
-					{message}
-				</span>
-			)}
-			{activities > 0 && (
-				<span className="shrink-0">{activities === 1 ? "1 background activity" : `${activities} background activities`}</span>
-			)}
 		</span>
 	);
 }

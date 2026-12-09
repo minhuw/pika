@@ -181,7 +181,7 @@ export class PkcePairingController {
 					if (exchanging) return sendLoopbackResponse(res, 409, "Authorization already in progress.");
 					exchanging = true;
 
-					const tokenResp = await fetch(joinServerPath(params.origin, params.basePath, "api/v1/auth/clients/token"), {
+					const tokenResp = await fetch(joinServerPath(params.origin, params.basePath, "auth/clients/token"), {
 						method: "POST",
 						headers: { "content-type": "application/json", accept: "application/json" },
 						body: JSON.stringify({ code, code_verifier: codeVerifier, redirect_uri: redirectUri }),

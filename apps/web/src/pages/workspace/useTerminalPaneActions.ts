@@ -356,15 +356,6 @@ export function useTerminalPaneActions(params: {
 			if (host) paneEvent(host, event);
 			return;
 		}
-		if (event.type !== "pane.open" && event.type !== "pane.diff") return;
-		if (document.visibilityState !== "visible") return;
-		const tab = event.type === "pane.open" ? fileTab(event.path) : diffTab(event.path, event.staged ? "staged" : "worktree");
-		const at =
-			event.type === "pane.open" && event.line ? { line: event.line, ...(event.column ? { column: event.column } : {}) } : undefined;
-		const targetPlace = openEditor(node, tab, { source: event.terminalId, ...(at ? { at } : {}) });
-		const nodeWs = hub.get(node);
-		if (nodeWs.active !== targetPlace) nodeWs.setActive(targetPlace);
-		if (latest.current.nodeId !== node) navigate(workspaceUrl(node, encodeURIComponent(event.terminalId)));
 	};
 
 	const splitFocused = (node: string, targetPlace: string, tabId: string, direction: "row" | "column") =>

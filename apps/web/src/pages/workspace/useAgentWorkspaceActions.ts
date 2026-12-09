@@ -493,7 +493,7 @@ export function useAgentWorkspaceActions(params: {
 				spawnRes = await client.spawnAgentDetailed(
 					node,
 					{
-						cwd,
+						profile: { kind: "coding", cwd },
 						...optionalModelFields(submitParams),
 						...buildFastSpawnFields(spec.nonce, submitParams.message, {
 							images: submitParams.images,
@@ -725,7 +725,7 @@ export function useAgentWorkspaceActions(params: {
 					targetNodeId,
 					{
 						...optionalModelFields(input),
-						conversationTools: input.conversationTools,
+						tools: input.conversationTools,
 						...buildFastSpawnFields(spec.nonce, input.message),
 					},
 					{ speculativeNonce: spec.nonce },

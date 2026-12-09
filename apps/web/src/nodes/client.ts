@@ -145,7 +145,6 @@ export {
 	homePath,
 	isBotAgent,
 	isConversationAgent,
-	liveBridge,
 	nodeHasCapability,
 	paneCwd,
 	paneLabel,
@@ -720,14 +719,13 @@ export class NodesClient {
 		return this.#entries.get(node)?.speculativeAliases.get(agentId) ?? agentId;
 	}
 
-	async #spawnDetailed<K extends "agent.spawn" | "conversation.spawn" | "bot.chat.spawn">(
+	async #spawnDetailed(
 		node: string,
-		type: K,
-		params: Requests[K],
+		params: Requests["agent.spawn"],
 		options?: SpawnSpeculativeOptions,
 	): Promise<SpawnAgentDetailedResult> {
 		const spawnChannel = this.channel(node);
-		const res = await this.#ask(node, type, params);
+		const res = await this.#ask(node, "agent.spawn", params);
 		const entry = this.#entry(node);
 		const cleaned = cleanAgent(res.agent);
 		const cmds = extractAvailableCommands(res);
@@ -773,7 +771,7 @@ export class NodesClient {
 	}
 
 	spawnAgentDetailed(node: string, params: Requests["agent.spawn"], options?: SpawnSpeculativeOptions): Promise<SpawnAgentDetailedResult> {
-		return this.#spawnDetailed(node, "agent.spawn", params, options);
+		return this.#spawnDetailed(node, params, options);
 	}
 
 	async spawnAgent(node: string, params: Requests["agent.spawn"], options?: SpawnSpeculativeOptions): Promise<AgentInfo> {
@@ -1059,15 +1057,16 @@ export class NodesClient {
 
 	spawnConversationDetailed(
 		node: string,
-		params: Requests["conversation.spawn"] = {},
+		params: Omit<Requests["agent.spawn"], "profile"> & { tools?: ConversationTools } = {},
 		options?: SpawnSpeculativeOptions,
 	): Promise<SpawnAgentDetailedResult> {
-		return this.#spawnDetailed(node, "conversation.spawn", params, options);
+		const { tools, ...base } = params;
+		return this.#spawnDetailed(node, { profile: { kind: "conversation", ...(tools ? { tools } : {}) }, ...base }, options);
 	}
 
 	async spawnConversation(
 		node: string,
-		params: Requests["conversation.spawn"] = {},
+		params: Omit<Requests["agent.spawn"], "profile"> & { tools?: ConversationTools } = {},
 		options?: SpawnSpeculativeOptions,
 	): Promise<AgentInfo> {
 		return (await this.spawnConversationDetailed(node, params, options)).agent;
@@ -1118,15 +1117,16 @@ export class NodesClient {
 
 	spawnBotChatDetailed(
 		node: string,
-		params: Requests["bot.chat.spawn"],
+		params: Omit<Requests["agent.spawn"], "profile"> & { botId: string },
 		options?: SpawnSpeculativeOptions,
 	): Promise<SpawnAgentDetailedResult> {
-		return this.#spawnDetailed(node, "bot.chat.spawn", params, options);
+		const { botId, ...base } = params;
+		return this.#spawnDetailed(node, { profile: { kind: "bot", botId }, ...base }, options);
 	}
 
 	async spawnBotChat(
 		node: string,
-		params: Requests["bot.chat.spawn"],
+		params: Omit<Requests["agent.spawn"], "profile"> & { botId: string },
 		options?: SpawnSpeculativeOptions,
 	): Promise<AgentInfo> {
 		return (await this.spawnBotChatDetailed(node, params, options)).agent;
@@ -1654,7 +1654,7 @@ export class NodesClient {
 		const prev = entry.botRuns.get(run.botId) ?? [];
 		const filtered = prev.filter((item) => item.id !== run.id);
 		const sorted = [run, ...filtered]
-			.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt) || b.id.localeCompare(a.id))
+			.sort((a, b) => b.startedAt - a.startedAt || b.id.localeCompare(a.id))
 			.slice(0, 100);
 		const next = new Map(entry.botRuns);
 		next.set(run.botId, sorted);
@@ -1667,7 +1667,7 @@ export class NodesClient {
 		const prev = entry.botNeeds.get(need.botId) ?? [];
 		const filtered = prev.filter((item) => item.id !== need.id);
 		const sorted = [need, ...filtered]
-			.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id.localeCompare(a.id))
+			.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
 			.slice(0, 200);
 		const next = new Map(entry.botNeeds);
 		next.set(need.botId, sorted);

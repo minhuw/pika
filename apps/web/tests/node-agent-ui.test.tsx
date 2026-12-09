@@ -302,7 +302,7 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 describe("RFC-004 Workspace integration: resume origin_unavailable & owner-first delete", () => {
 	it("surfaces origin_unavailable cleanly on ?resume= deep link with E2E Request.id", async () => {
 		const { client, view } = await mountWorkspacePage({
-			capabilities: ["agent", "checkouts"],
+			capabilities: ["terminal", "files", "agent"],
 			initialPath: "/workspace/n1?resume=sess-missing-42",
 			onMessage: (msg, node) => {
 				if (msg.type === "agent.resume") { replyError(node, msg.id, "origin_unavailable", "Session file missing on disk"); return true; }
@@ -323,7 +323,7 @@ describe("RFC-004 Workspace integration: resume origin_unavailable & owner-first
 		const { client, view } = await mountWorkspacePage({
 			checkouts: [repo],
 			agents: [agent],
-			capabilities: ["agent", "checkouts"],
+			capabilities: ["terminal", "files", "agent"],
 			initialPath: "/workspace/n1/agent:ag-del",
 			onMessage: (msg, node) => {
 				if (msg.type === "agent.delete") { order.push("agent.delete"); reply(node, msg.id, { deleted: true }); return true; }

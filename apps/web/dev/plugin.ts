@@ -671,7 +671,7 @@ export function devPreview(mode: string): Plugin {
 					return;
 				}
 
-				const rewritten = rawUrl.startsWith("/api/public/v1/") ? rawUrl.replace("/api/public/v1/", "/api/v1/") : rawUrl;
+				const rewritten = rawUrl.startsWith("/api/public/") ? rawUrl.replace("/api/public/", "/api/v1/") : rawUrl;
 				const headers: Record<string, string> = {};
 				for (const [k, v] of Object.entries(req.headers)) {
 					if (typeof v === "string") headers[k] = v;

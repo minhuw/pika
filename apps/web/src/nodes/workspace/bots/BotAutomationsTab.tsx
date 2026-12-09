@@ -48,7 +48,7 @@ import {
 	BOT_TRIGGER_LABELS,
 	deliveryStatusBadgeClass,
 	errorText,
-	formatIsoAgo,
+	formatTimeAgo,
 	runStatusDotClass,
 	type WebhookDeliveriesMap,
 } from "./types";
@@ -645,7 +645,7 @@ export function BotAutomationsTab({
 														<span>Last {auto.lastStatus}</span>
 													</span>
 												)}
-												{auto.lastRunAt && <span>{formatIsoAgo(auto.lastRunAt, now)}</span>}
+												{auto.lastRunAt && <span>{formatTimeAgo(auto.lastRunAt, now)}</span>}
 												{auto.maxTurns !== undefined && <span>Max {auto.maxTurns} turns</span>}
 											</div>
 										</div>
@@ -879,7 +879,7 @@ export function BotAutomationsTab({
 														</span>
 													)}
 													{hook.lastDeliveryAt && (
-														<span className="text-[11px] text-subtle tnum">Last delivery {formatIsoAgo(hook.lastDeliveryAt, now)}</span>
+														<span className="text-[11px] text-subtle tnum">Last delivery {formatTimeAgo(hook.lastDeliveryAt, now)}</span>
 													)}
 												</div>
 
@@ -973,7 +973,7 @@ export function BotAutomationsTab({
 																{del.deliveryId && (
 																	<span className="max-w-[140px] truncate font-mono text-[11px] text-subtle">{sanitize(del.deliveryId)}</span>
 																)}
-																<span className="ml-auto text-[11px] text-subtle tnum">{formatIsoAgo(del.receivedAt, now)}</span>
+																<span className="ml-auto text-[11px] text-subtle tnum">{formatTimeAgo(del.receivedAt, now)}</span>
 																{del.error && <span className="w-full text-[11px] text-red">{sanitize(del.error)}</span>}
 															</li>
 														))}

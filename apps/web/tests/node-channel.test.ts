@@ -54,9 +54,9 @@ describe("a channel to a pinned node", () => {
 		await channel.notify({ type: "term.input", terminalId: "t1", data: "ls\r" });
 		await settle();
 		expect(node.received.map((m) => m.type)).toEqual(["term.list", "term.kill", "term.input"]);
-		await Promise.all([node.send({ type: "term.output", terminalId: "t1", seq: 1, data: "hi" }), node.send({ type: "pane.status", terminalId: "t1", status: null })]);
+		await Promise.all([node.send({ type: "term.output", terminalId: "t1", seq: 1, data: "hi" }), node.send({ type: "pane.unread", terminalId: "t1", unread: true })]);
 		await settle();
-		expect(events).toEqual(["term.output", "pane.status"]);
+		expect(events).toEqual(["term.output", "pane.unread"]);
 	});
 	it("rejects open requests when the node closes the channel", async () => {
 		const { channel } = await openChannel({ allow: true, pinned: true });

@@ -175,8 +175,8 @@ describe("the agent tree", () => {
 			const url = String(input);
 			calls.push(url);
 			if (url === "/api/health") return source.fetch(input, init);
-			if (!url.startsWith("/api/public/v1/")) return jsonResponse({ error: "unauthorized" }, 401);
-			const response = await source.fetch(url.replace("/api/public/v1/", "/api/v1/"), init);
+			if (!url.startsWith("/api/public/")) return jsonResponse({ error: "unauthorized" }, 401);
+			const response = await source.fetch(url.replace("/api/public/", "/api/v1/"), init);
 			if (!url.endsWith("/tree")) return response;
 			const body = (await response.json()) as SessionTree;
 			return jsonResponse({ ...body, nodes: body.nodes.map(({ link: _link, herderRunId: _run, parentSessionId: _parent, ...node }) => node) });
@@ -184,6 +184,6 @@ describe("the agent tree", () => {
 		await waitFor(() => expect(rows()).toEqual([["r", "0"], ["a", "1"], ["a1", "2"], ["h", "1"]]), firstRender);
 		expect([within(rowOf("r")).getByText("main"), within(rowOf("a")).getByText("subagent")]).toBeTruthy();
 		expect(within(rowOf("a")).getByRole("link", { name: "Session a" }).getAttribute("href")).toBe("/public/s/a?view=agents");
-		expect([calls.includes("/api/public/v1/sessions/a1/tree"), calls.some((c) => c.startsWith("/api/v1/"))]).toEqual([true, false]);
+		expect([calls.includes("/api/public/sessions/a1/tree"), calls.some((c) => c.startsWith("/api/v1/"))]).toEqual([true, false]);
 	});
 });

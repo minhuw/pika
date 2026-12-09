@@ -164,7 +164,7 @@ describe("ClientSettingsView", () => {
 			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 			return url.includes("/api/v1/nodes") ? jsonResponse({ error: "forbidden" }, 403) : server.fetch(input, init);
 		};
-		const localNodeView = makeNodeView("node-local-1", [], { name: "Alice Mini", host: "alice-mini.local", home: "/Users/alice", capabilities: ["checkouts", "agent"], fingerprint: "aa".repeat(32) });
+		const localNodeView = makeNodeView("node-local-1", [], { name: "Alice Mini", host: "alice-mini.local", home: "/Users/alice", capabilities: ["terminal", "files", "agent"], fingerprint: "aa".repeat(32) });
 		renderWithDesktop(<ClientSettingsView section="nodes" onSelectSection={noop} onClose={noop} workspace={{ nodes: [{ ...localNodeView, info: { ...localNodeView.info, version: "0.1.0" } }], onAddNode: vi.fn() }} />, forbiddenFetch, desktop);
 
 		await waitFor(() => expect(q("[data-nodes-fleet-token-notice]")).not.toBeNull());

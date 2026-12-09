@@ -1,96 +1,128 @@
 import { describe, expect, it } from "vitest";
 import type { NodeView } from "../src/nodes/client";
-import type { PaneView, TerminalInfo } from "../src/nodes/contract";
+import type { AgentInfo, PendingAgentUIRequest, TerminalInfo } from "../src/nodes/contract";
 import {
-	attentionText, childActivities, elapsed, flatLayout, holdLayout, type InboxEntry, type InboxLayout,
+	agentRawSection, attentionText, elapsed, flatLayout, holdLayout, type InboxEntry, type InboxLayout,
 	InboxTracker, inboxBadge, layoutInbox, nextNeeding, nodeLinkState, rawSection, STALE_MS, shortAgo, stepKey, WORKING_EXIT_GRACE_MS,
 } from "../src/nodes/workspace/inbox";
-import { makeNodeView, makeTerminal } from "./support/workspace";
+import { makeAgent, makeNodeView, makeTerminal } from "./support/workspace";
 
-const terminal = (id: string, status?: Partial<PaneView>, extra: Partial<TerminalInfo> = {}): TerminalInfo =>
-	makeTerminal(id, { cwd: "/home/me", pid: 1, createdAt: 0, argv: ["pi"], ...(status ? { status: { state: "idle", bridgeConnected: false, unread: false, ...status } } : {}), ...extra });
-const entry = (id: string, status?: Partial<PaneView>, extra?: Partial<TerminalInfo>, node = "n1"): InboxEntry => ({ key: `${node}\n${id}`, terminal: terminal(id, status, extra) });
+const terminal = (id: string, extra: Partial<TerminalInfo> = {}): TerminalInfo =>
+	makeTerminal(id, { cwd: "/home/me", pid: 1, createdAt: 0, argv: ["zsh"], ...extra });
+const termEntry = (id: string, extra?: Partial<TerminalInfo>, node = "n1"): InboxEntry => ({ key: `${node}\n${id}`, terminal: terminal(id, extra) });
+const agent = (id: string, extra: Partial<AgentInfo> = {}): AgentInfo =>
+	makeAgent(id, { cwd: "/home/me", createdAt: 0, updatedAt: 0, runState: "idle", ...extra });
+const agentEntry = (id: string, extra: Partial<AgentInfo> = {}, opts: { unread?: boolean; node?: string } = {}): InboxEntry => ({
+	key: `${opts.node ?? "n1"}\nagent:${id}`,
+	agent: agent(id, extra),
+	...(opts.unread ? { unread: true } : {}),
+});
 const box = (parts: Partial<InboxLayout> = {}): InboxLayout => ({ needs: [], failed: [], done: [], working: [], quiet: [], ...parts });
-const prog = (state: "working" | "blocked" | "done" | "error", at = 1, extra?: { kind?: "permission"; message?: string }) => ({ state, app: "pi", at, ...extra });
+const confirmReq = (title: string, createdAt = 1): PendingAgentUIRequest => ({ id: `req-${createdAt}`, method: "confirm", title, message: title, createdAt });
 const track = () => {
 	const t = new InboxTracker(), run = (items: InboxEntry[], now: number, sel?: string) => t.observe(items, now, sel);
-	return { run, a: (items: InboxEntry[], now: number, sel?: string) => run(items, now, sel).placements.get("n1\na") };
+	return { run, a: (items: InboxEntry[], now: number, sel?: string) => run(items, now, sel).placements.get("n1\nagent:a") };
 };
 
-describe("rawSection", () => {
-	it("sorts by what the user has to do", () => {
+describe("rawSection & agentRawSection", () => {
+	it("sorts plain terminals by unread and exit code", () => {
 		for (const [t, want] of [
-			[terminal("a", { state: "waiting" }), "needs"], [terminal("a", { state: "waiting", program: prog("blocked", 1, { kind: "permission" }) }), "needs"],
-			[terminal("a", { state: "idle", unread: true, program: prog("error") }), "failed"], [terminal("a", {}, { exited: { code: 2, signal: null } }), "failed"],
-			[terminal("a", { state: "busy" }), "working"], [terminal("a", { state: "idle", unread: true }), "done"], [terminal("a", { state: "idle" }), "quiet"], [terminal("a"), "quiet"],
+			[terminal("a", { exited: { code: 2, signal: null } }), "failed"],
+			[terminal("a", { unread: true }), "done"],
+			[terminal("a", { unread: false }), "quiet"],
+			[terminal("a"), "quiet"],
 		] as const) expect(rawSection(t)).toBe(want);
 	});
 	it("puts a terminal that ended by itself or by a signal in quiet", () => {
-		expect([rawSection(terminal("a", undefined, { exited: { code: 0, signal: null } })), rawSection(terminal("a", undefined, { exited: { code: null, signal: "SIGHUP" } }))]).toEqual(["quiet", "quiet"]);
+		expect([rawSection(terminal("a", { exited: { code: 0, signal: null } })), rawSection(terminal("a", { exited: { code: null, signal: "SIGHUP" } }))]).toEqual(["quiet", "quiet"]);
+	});
+	it("sorts managed agents by approval, failure, running, unread done, and quiet", () => {
+		for (const [ag, unread, want] of [
+			[agent("a", { runState: "waiting_approval", pendingRequests: [confirmReq("Approve?")] }), false, "needs"],
+			[agent("a", { runState: "interrupted" }), false, "failed"],
+			[agent("a", { exited: { code: 2, signal: null } }), false, "failed"],
+			[agent("a", { runState: "running" }), false, "working"],
+			[agent("a", { runState: "idle" }), true, "done"],
+			[agent("a", { runState: "idle" }), false, "quiet"],
+		] as const) expect(agentRawSection(ag, unread)).toBe(want);
 	});
 });
 
 describe("InboxTracker", () => {
 	it("keeps an agent that stops working in Working for the 2 s grace, then returns it to the user", () => {
 		const { run, a } = track();
-		run([entry("a", { state: "busy" })], 1_000);
-		const during = run([entry("a", { state: "idle", unread: true })], 2_000);
-		expect([during.placements.get("n1\na"), during.nextAt]).toEqual([expect.objectContaining({ section: "working", held: true }), 2_000 + WORKING_EXIT_GRACE_MS]);
-		expect(a([entry("a", { state: "busy" })], 3_000)).toMatchObject({ section: "working", held: false, since: 0 });
-		run([entry("a", { state: "idle", unread: true })], 4_000);
-		const after = run([entry("a", { state: "idle", unread: true })], 4_000 + WORKING_EXIT_GRACE_MS);
-		expect([after.placements.get("n1\na"), after.nextAt]).toEqual([expect.objectContaining({ section: "done", held: false, since: 4_000 + WORKING_EXIT_GRACE_MS }), undefined]);
+		run([agentEntry("a", { runState: "running" })], 1_000);
+		const during = run([agentEntry("a", { runState: "idle" }, { unread: true })], 2_000);
+		expect([during.placements.get("n1\nagent:a"), during.nextAt]).toEqual([expect.objectContaining({ section: "working", held: true }), 2_000 + WORKING_EXIT_GRACE_MS]);
+		expect(a([agentEntry("a", { runState: "running" })], 3_000)).toMatchObject({ section: "working", held: false, since: 0 });
+		run([agentEntry("a", { runState: "idle" }, { unread: true })], 4_000);
+		const after = run([agentEntry("a", { runState: "idle" }, { unread: true })], 4_000 + WORKING_EXIT_GRACE_MS);
+		expect([after.placements.get("n1\nagent:a"), after.nextAt]).toEqual([expect.objectContaining({ section: "done", held: false, since: 4_000 + WORKING_EXIT_GRACE_MS }), undefined]);
 	});
 
 	it("shows needing the user, a failure, and an exit at once, with no grace", () => {
 		const { run } = track();
-		run(["a", "b", "c"].map((id) => entry(id, { state: "busy" })), 0);
-		const next = run([entry("a", { state: "waiting" }), entry("b", { state: "idle", unread: true, program: prog("error") }), entry("c", { state: "idle" }, { exited: { code: 0, signal: null } })], 500);
-		expect([["a", "b", "c"].map((id) => next.placements.get(`n1\n${id}`)?.section), next.nextAt]).toEqual([["needs", "failed", "quiet"], undefined]);
+		run(["a", "b", "c"].map((id) => agentEntry(id, { runState: "running" })), 0);
+		const next = run([
+			agentEntry("a", { runState: "waiting_approval", pendingRequests: [confirmReq("Approve?")] }),
+			agentEntry("b", { runState: "interrupted" }),
+			agentEntry("c", { runState: "idle", exited: { code: 0, signal: null } }),
+		], 500);
+		expect([["a", "b", "c"].map((id) => next.placements.get(`n1\nagent:${id}`)?.section), next.nextAt]).toEqual([["needs", "failed", "quiet"], undefined]);
 	});
 
-	it("keeps a seen done agent in Done while it is selected, and lets it go when the user moves away", () => {
-		const { run, a } = track();
-		run([entry("a", { state: "idle", unread: true })], 0, "n1\na");
-		expect([a([entry("a", { state: "idle" })], 100, "n1\na"), a([entry("a", { state: "idle" })], 200, "n1\nb")]).toMatchObject([{ section: "done", held: true, since: 0 }, { section: "quiet", held: false, since: 200 }]);
+	it("keeps a seen done terminal in Done while it is selected, and lets it go when the user moves away", () => {
+		const t = new InboxTracker();
+		t.observe([termEntry("a", { unread: true })], 0, "n1\na");
+		expect([
+			t.observe([termEntry("a", { unread: false })], 100, "n1\na").placements.get("n1\na"),
+			t.observe([termEntry("a", { unread: false })], 200, "n1\nb").placements.get("n1\na"),
+		]).toMatchObject([{ section: "done", held: true, since: 0 }, { section: "quiet", held: false, since: 200 }]);
 	});
 
 	it("does not hold an agent that was not in Done when it was opened", () => {
 		const { a } = track();
-		a([entry("a", { state: "idle" })], 0, "n1\na");
-		expect(a([entry("a", { state: "idle" })], 10, "n1\na")?.section).toBe("quiet");
+		a([agentEntry("a", { runState: "idle" })], 0, "n1\nagent:a");
+		expect(a([agentEntry("a", { runState: "idle" })], 10, "n1\nagent:a")?.section).toBe("quiet");
 	});
 
-	it("dates a first sight from the status's own time, never later than now", () => {
-		const { placements } = track().run([entry("a", { state: "waiting", program: prog("blocked", 5_000) }), entry("b", { state: "idle" }, { createdAt: 3_000 }), entry("c", { state: "waiting", program: prog("blocked", 99_000) })], 10_000);
-		expect(["a", "b", "c"].map((id) => placements.get(`n1\n${id}`)?.since)).toEqual([5_000, 3_000, 10_000]);
+	it("dates a first sight from the item's own time, never later than now", () => {
+		const { placements } = track().run([
+			agentEntry("a", { runState: "waiting_approval", pendingRequests: [confirmReq("Approve?", 5_000)] }),
+			termEntry("b", { createdAt: 3_000 }),
+			agentEntry("c", { runState: "waiting_approval", pendingRequests: [confirmReq("Approve?", 99_000)] }),
+		], 10_000);
+		expect([placements.get("n1\nagent:a")?.since, placements.get("n1\nb")?.since, placements.get("n1\nagent:c")?.since]).toEqual([5_000, 3_000, 10_000]);
 	});
 
 	it("marks a working agent stale after 30 minutes without a change", () => {
 		const { a } = track();
-		const busy = entry("a", { state: "busy", program: prog("working", 0) }), fresh = entry("a", { state: "busy", program: prog("working", STALE_MS) });
+		const busy = agentEntry("a", { runState: "running", generation: 1 });
+		const fresh = agentEntry("a", { runState: "running", generation: 2 });
 		expect([a([busy], 1_000)?.stale, a([busy], STALE_MS)?.stale, a([fresh], STALE_MS + 1)?.stale]).toEqual([false, true, false]);
 	});
 
 	it("forgets agents that are gone", () => {
 		const { run, a } = track();
-		run([entry("a", { state: "busy" })], 0);
+		run([agentEntry("a", { runState: "running" })], 0);
 		run([], 10);
-		expect(a([entry("a", { state: "idle", unread: true })], 20)?.section).toBe("done");
+		expect(a([agentEntry("a", { runState: "idle" }, { unread: true })], 20)?.section).toBe("done");
 	});
 });
 
 describe("layoutInbox", () => {
 	it("orders returns newest first and working by creation", () => {
 		const entries = [
-			entry("w2", { state: "busy" }, { createdAt: 20 }), entry("w1", { state: "busy" }, { createdAt: 10 }),
-			entry("d1", { state: "idle", unread: true, program: prog("done", 100) }), entry("d2", { state: "idle", unread: true, program: prog("done", 300) }),
-			entry("n1", { state: "waiting", program: prog("blocked", 50) }, {}, "n2"),
+			agentEntry("w2", { runState: "running", createdAt: 20 }),
+			agentEntry("w1", { runState: "running", createdAt: 10 }),
+			agentEntry("d1", { runState: "idle", updatedAt: 100 }, { unread: true }),
+			agentEntry("d2", { runState: "idle", updatedAt: 300 }, { unread: true }),
+			agentEntry("n1", { runState: "waiting_approval", pendingRequests: [confirmReq("Confirm?", 50)] }, { node: "n2" }),
 		];
 		const layout = layoutInbox(entries, track().run(entries, 1_000).placements);
 		expect([layout, flatLayout(layout)]).toEqual([
-			box({ needs: ["n2\nn1"], done: ["n1\nd2", "n1\nd1"], working: ["n1\nw1", "n1\nw2"] }),
-			["n2\nn1", "n1\nd2", "n1\nd1", "n1\nw1", "n1\nw2"],
+			box({ needs: ["n2\nagent:n1"], done: ["n1\nagent:d2", "n1\nagent:d1"], working: ["n1\nagent:w1", "n1\nagent:w2"] }),
+			["n2\nagent:n1", "n1\nagent:d2", "n1\nagent:d1", "n1\nagent:w1", "n1\nagent:w2"],
 		]);
 	});
 });
@@ -125,21 +157,16 @@ describe("time", () => {
 
 describe("what a row says", () => {
 	const placed = (section: "needs" | "failed" | "working", stale = false) => ({ section, since: 0, changedAt: 0, held: false, stale });
-	it("names a waiting dialog's message or the activity that waits", () => {
-		const dialog = terminal("a", { state: "waiting", program: prog("blocked", 1, { kind: "permission", message: "Import session?" }) });
-		const activity = terminal("a", { state: "waiting", bridgeConnected: true, bridge: { state: "busy", activities: [{ source: "subagents", id: "s1", label: "reviewer", state: "waiting" }], activityCount: 1, updatedAt: 1 } });
-		expect([attentionText(dialog, placed("needs"), 0), attentionText(activity, placed("needs"), 0)]).toEqual(["Import session?", "reviewer is waiting"]);
+	it("names a waiting agent's approval title", () => {
+		const waiting = agent("a", { runState: "waiting_approval", pendingRequests: [confirmReq("Import session?")] });
+		expect(attentionText(waiting, placed("needs"), 0)).toBe("Import session?");
 	});
-	it("says why an agent failed and when a working one went silent", () => {
+	it("says why an agent or terminal failed and when a working one went silent", () => {
 		expect([
-			attentionText(terminal("a", undefined, { exited: { code: 3, signal: null } }), placed("failed"), 0),
-			attentionText(terminal("a", { state: "busy" }), placed("working", true), 34 * 60_000),
-			attentionText(terminal("a", { state: "busy" }), placed("working"), 0),
+			attentionText(terminal("a", { exited: { code: 3, signal: null } }), placed("failed"), 0),
+			attentionText(agent("a", { runState: "running" }), placed("working", true), 34 * 60_000),
+			attentionText(agent("a", { runState: "running" }), placed("working"), 0),
 		]).toEqual(["Exited with code 3", "No update in 34m", undefined]);
-	});
-	it("lists a live bridge's activities, waiting first, and none from a closed bridge", () => {
-		const bridge = { state: "busy" as const, activities: [{ source: "s", id: "1", label: "one" }, { source: "s", id: "2", label: "two", state: "waiting" as const }], activityCount: 2, updatedAt: 1 };
-		expect([childActivities(terminal("a", { state: "busy", bridgeConnected: true, bridge })).map((i) => i.id), childActivities(terminal("a", { state: "busy", bridgeConnected: false, bridge }))]).toEqual([["2", "1"], []]);
 	});
 });
 

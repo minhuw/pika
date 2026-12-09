@@ -7,7 +7,6 @@ import {
 	type AgentModelProviderCatalog,
 	type AgentRunState,
 	type AgentSlashCommand,
-	type BridgeStatus,
 	type Checkout,
 	type DiffReviewPayload,
 	type FindingsPickerItem,
@@ -16,7 +15,6 @@ import {
 	isAgentKind,
 	isBotPermissionMode,
 	isConversationTools,
-	type PaneView,
 	type PendingAgentUIRequest,
 	type Results,
 	type SessionEntryRecord,
@@ -661,17 +659,9 @@ export function compareCheckouts(a: Checkout, b: Checkout): number {
 	return byName || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 }
 
-/**
- * The bridge's status while its socket is open. A closed bridge's last status stays for its session (NODE.md, "Pane
- * status"), but its activities and model died with that pi.
- */
-export function liveBridge(status: PaneView | undefined): BridgeStatus | undefined {
-	return status?.bridgeConnected ? status.bridge : undefined;
-}
-
-/** A pane's name: the user's name for it, else its pi session's name, else its terminal title, else its program, else "Shell". */
+/** A pane's name: the user's name for it, else its terminal title, else its program, else "Shell". */
 export function paneLabel(terminal: TerminalInfo): string {
-	return terminal.label || sanitize(terminal.status?.bridge?.session?.name) || terminal.title || terminal.argv[0] || "Shell";
+	return terminal.label || terminal.title || terminal.argv[0] || "Shell";
 }
 
 /** A managed `AgentSession`'s display label. */
@@ -693,12 +683,11 @@ export function homePath(path: string, home: string | undefined): string {
 }
 
 /**
- * Where the pane is now, for paths relative to it: pi's session cwd while its bridge is connected, else the shell's
- * directory from `term.cwd` (falling back to where the terminal started if `term.cwd` fails).
+ * Where the pane is now, for paths relative to it: the shell's directory from `term.cwd`
+ * (falling back to where the terminal started if `term.cwd` fails or the terminal exited).
  */
 export async function paneCwd(request: NodeChannel["request"], terminal: TerminalInfo): Promise<string> {
 	const started = paneSession(terminal).cwd;
-	if (terminal.status?.bridgeConnected && terminal.status.bridge?.session) return started;
 	if (terminal.exited) return started;
 	try {
 		const { cwd } = await request("term.cwd", { terminalId: terminal.terminalId });
@@ -708,16 +697,7 @@ export async function paneCwd(request: NodeChannel["request"], terminal: Termina
 	}
 }
 
-/** What a pane's header shows of its pi session, cleaned for display; the terminal's cwd without a bridge. */
+/** What a pane's header shows of its terminal context: the terminal's cwd. */
 export function paneSession(terminal: TerminalInfo): PaneSessionView {
-	const status = terminal.status;
-	const session = status?.bridge?.session;
-	const name = sanitize(session?.name);
-	const model = sanitize(liveBridge(status)?.model);
-	return {
-		...(name ? { name } : {}),
-		cwd: (session && sanitize(session.cwd)) || terminal.cwd,
-		...(model ? { model } : {}),
-		disconnected: Boolean(status?.bridge && !status.bridgeConnected && !terminal.exited),
-	};
+	return { cwd: terminal.cwd };
 }

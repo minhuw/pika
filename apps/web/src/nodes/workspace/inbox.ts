@@ -1,5 +1,5 @@
-import { liveBridge, type NodeView } from "../client";
-import { sanitize, type Activity, type AgentInfo, type TerminalInfo } from "../contract";
+import type { NodeView } from "../client";
+import { sanitize, type AgentInfo, type TerminalInfo } from "../contract";
 
 export type Section = "needs" | "failed" | "done" | "working" | "quiet";
 export const SECTIONS: readonly Section[] = ["needs", "failed", "done", "working", "quiet"];
@@ -15,11 +15,7 @@ export const STALE_MS = 30 * 60_000;
 
 export function rawSection(terminal: TerminalInfo): Section {
 	if (terminal.exited) return terminal.exited.code !== null && terminal.exited.code !== 0 ? "failed" : "quiet";
-	const { status } = terminal;
-	if (status?.state === "waiting") return "needs";
-	if (status?.program?.state === "error") return "failed";
-	if (status?.state === "busy") return "working";
-	return status?.unread ? "done" : "quiet";
+	return terminal.unread ? "done" : "quiet";
 }
 
 export function agentRawSection(agent: AgentInfo, unread = false): Section {
@@ -47,8 +43,7 @@ const maxFinite = (values: readonly (number | undefined)[]): number | undefined 
 
 function entryReportedAt(entry: InboxEntry): number | undefined {
 	if (isAgentEntry(entry)) return maxFinite(entry.agent.pendingRequests.map((r) => r.createdAt)) ?? entry.agent.updatedAt ?? entry.agent.createdAt;
-	const status = entry.terminal?.status;
-	return entry.terminal ? maxFinite([status?.program?.at, status?.bridge?.updatedAt]) : undefined;
+	return undefined;
 }
 
 function entrySignature(entry: InboxEntry): string {
@@ -57,12 +52,7 @@ function entrySignature(entry: InboxEntry): string {
 		return JSON.stringify([agent.runState, agent.exited ?? null, agent.leafId ?? null, agent.generation, agent.pendingRequests.map((r) => r.id), Boolean(entry.unread)]);
 	}
 	if (!entry.terminal) return "empty";
-	const { status, exited } = entry.terminal;
-	const bridge = liveBridge(status);
-	return JSON.stringify([
-		exited ?? null, status?.state, status?.unread, status?.program?.state, status?.program?.kind, status?.program?.message, status?.program?.at,
-		bridge?.state, bridge?.activityCount, bridge?.activities.map((a) => [a.id, a.state, a.progress?.completed]),
-	]);
+	return JSON.stringify([entry.terminal.exited ?? null, Boolean(entry.terminal.unread)]);
 }
 
 export interface InboxEntry {
@@ -222,7 +212,7 @@ export function needKind(target: TerminalInfo | AgentInfo): "permission" | "ques
 		const method = target.pendingRequests[0]?.method;
 		return method === "confirm" || method === "diff_review" || method === "herder_review" ? "permission" : "question";
 	}
-	return target.status?.program?.kind ?? "question";
+	return "question";
 }
 
 export const NEED_LABELS = { permission: "Permission", question: "Question", auth: "Login" } as const;
@@ -235,26 +225,10 @@ export function attentionText(target: TerminalInfo | AgentInfo, placement: Place
 			if (target.exited?.code !== null && target.exited?.code !== undefined) return `Exited with code ${target.exited.code}`;
 			return target.exited?.signal ? `Exited with ${sanitize(target.exited.signal)}` : "Agent interrupted";
 		}
-	} else {
-		const { status } = target;
-		if (placement.section === "needs") {
-			const message = sanitize(status?.program?.message);
-			if (message && status?.program?.state === "blocked") return message;
-			const waiting = liveBridge(status)?.activities.find((item) => item.state === "waiting");
-			return waiting ? `${sanitize(waiting.label)} is waiting` : message || undefined;
-		}
-		if (placement.section === "failed") {
-			if (target.exited) return target.exited.code !== null ? `Exited with code ${target.exited.code}` : undefined;
-			return sanitize(status?.program?.message) || "pi reported an error";
-		}
+	} else if (placement.section === "failed" && target.exited) {
+		return target.exited.code !== null ? `Exited with code ${target.exited.code}` : undefined;
 	}
 	return placement.stale ? `No update in ${shortAgo(placement.changedAt, now)}` : undefined;
-}
-
-export function childActivities(terminal: TerminalInfo): Activity[] {
-	if (terminal.exited) return [];
-	const activities = liveBridge(terminal.status)?.activities ?? [];
-	return [...activities.filter((item) => item.state === "waiting"), ...activities.filter((item) => item.state !== "waiting")];
 }
 
 export type NodeLinkState = "online" | "connecting" | "offline" | "error" | "unpaired";

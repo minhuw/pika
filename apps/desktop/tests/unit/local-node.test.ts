@@ -230,7 +230,7 @@ describe("Direct local $PIKA_NODE_HOME/clients.json (0600) admin key bootstrap &
 		const mockFetch: typeof fetch = async (input, init) => {
 			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 			if (url.endsWith("/api/v1/me")) return jsonResp({ authenticated: false, passwordRequired: true, authMode: "password" });
-			if (url.endsWith("/api/v1/nodes/join") && init?.method === "POST") {
+			if (url.endsWith("/api/node/join") && init?.method === "POST") {
 				capturedJoinUrl = url;
 				if (++joinAttempts === 1) return jsonResp({ error: "temporarily_unavailable" }, 503);
 				const payload = JSON.parse(String(init.body ?? "{}")) as { ticket: string; nodePublicKey: string; signature: string };
@@ -264,7 +264,7 @@ describe("Direct local $PIKA_NODE_HOME/clients.json (0600) admin key bootstrap &
 		const res = await h.stateCtrl.startPairing(`${hubOrigin}${basePath}`, "pika Desktop");
 		expect(requestedLocalTicketInPairing).toBe(true);
 		expect(res).toMatchObject({ ok: true, config: { paired: true }, localNodeBootstrap: { ok: true, nodeId: "node-local-1" } });
-		expect(capturedJoinUrl).toBe(`${hubOrigin}${basePath}/api/v1/nodes/join`);
+		expect(capturedJoinUrl).toBe(`${hubOrigin}${basePath}/api/node/join`);
 		expect(joinAttempts).toBe(2);
 		expect(verifiedJoinSignature).toBe(true);
 

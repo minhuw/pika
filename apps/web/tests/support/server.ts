@@ -960,8 +960,8 @@ export function createFakeServer({
 		if (parts[0] === "memory" && method === "GET") {
 			if (parts.length === 1) return json(200, { scopes: memory.scopes });
 			if (parts[1] === "notes" && parts.length === 2) {
-				const scope = params.get("scope");
-				if (!scope) return json(400, { error: "bad_request", message: "scope is required" });
+				const scope = params.get("scopeKey") ?? params.get("scope");
+				if (!scope) return json(400, { error: "bad_request", message: "scopeKey is required" });
 				if (!memory.scopes.some((item) => item.key === scope)) return json(404, { error: "not_found" });
 				return json(200, { notes: stored.notes.filter((note) => note.scope.key === scope && note.deletedAt === null) });
 			}
@@ -970,8 +970,8 @@ export function createFakeServer({
 				return json(200, { revisions: stored.revisions[parts[2]] ?? [] });
 			}
 			if (parts[1] === "batches" && parts.length === 2) {
-				const scope = params.get("scope");
-				if (!scope) return json(400, { error: "bad_request", message: "scope is required" });
+				const scope = params.get("scopeKey") ?? params.get("scope");
+				if (!scope) return json(400, { error: "bad_request", message: "scopeKey is required" });
 				if (!memory.scopes.some((item) => item.key === scope)) return json(404, { error: "not_found" });
 				const batches = stored.batches.filter((batch) => batch.scope.key === scope).sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 				return json(200, { batches });

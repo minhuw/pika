@@ -79,7 +79,7 @@ async function createConnectedHarness(
 		pairFlow: true,
 		agents: options.agents ?? [makeAgent()],
 		terminals: options.terminals ?? [makeTerminal()],
-		capabilities: ["agent", "agent.service_tier", "conversation", "checkouts", "term.rename", ...(options.extraCapabilities ?? [])],
+		capabilities: ["terminal", "files", "agent", ...(options.extraCapabilities ?? [])],
 		latencyController: options.latencyController,
 		onMessage: options.onMessage,
 	});
@@ -143,11 +143,11 @@ describe("Unified OptimisticLedger & Mutations", () => {
 						reply(fake, msg.id, { response: { command: "set_thinking_level", data: { thinking: cmd.level } } });
 						return true;
 					}
-				}
-				if (msg.type === "agent.set_service_tier") {
-					agentState.serviceTier = msg.serviceTier;
-					reply(fake, msg.id, { agent: { ...agentState } });
-					return true;
+					if (cmd.type === "set_service_tier") {
+						agentState.serviceTier = cmd.serviceTier;
+						reply(fake, msg.id, { response: { command: "set_service_tier", data: { serviceTier: cmd.serviceTier } } });
+						return true;
+					}
 				}
 			},
 		});
@@ -391,18 +391,21 @@ describe("Unified OptimisticLedger & Mutations", () => {
 			onMessage: (msg, fake) => {
 				if (msg.type === "agent.attach") { attachOk(fake, msg.id); return true; }
 				if (msg.type === "agent.command") {
+					if (msg.command.type === "orchestration" && msg.command.action === "stop") {
+						const target = msg.command.target;
+						stopTaskCalls.push({
+							key: stopTaskTargetKey(target),
+							reply: (ok) => ok
+								? reply(fake, msg.id, { response: { command: "orchestration", data: { action: "stop", stopped: true, scope: target.kind } } })
+								: replyError(fake, msg.id, "internal", "stop failed"),
+						});
+						return true;
+					}
 					commandCalls.push({
 						type: msg.command.type,
 						reply: (ok, data = {}) => ok
 							? reply(fake, msg.id, { response: { command: msg.command.type, data } })
 							: replyError(fake, msg.id, "internal", `${msg.command.type} failed`),
-					});
-					return true;
-				}
-				if (msg.type === "agent.stopTask") {
-					stopTaskCalls.push({
-						key: stopTaskTargetKey(msg.target),
-						reply: (ok) => ok ? reply(fake, msg.id, { stopped: true, scope: msg.target.kind }) : replyError(fake, msg.id, "internal", "stop failed"),
 					});
 					return true;
 				}
@@ -700,18 +703,18 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		const hibernated = makeAgent({ runState: "hibernated" });
 		const { node, client, threadOf } = await createConnectedHarness({
 			agents: [hibernated],
-			extraCapabilities: ["agent.fast_spawn", "agent.prewarm", "agent.atomic_config"],
+			extraCapabilities: ["bots", "browser", "rtc"],
 			onMessage: (msg, fake) => {
 				if (msg.type === "agent.attach") { attachOk(fake, msg.id, { runState: "hibernated", agent: hibernated }); return true; }
 			},
 		});
 
-		expect(client.hasCapability("node-1", "agent.fast_spawn")).toBe(true);
-		expect(client.hasCapability("node-1", "agent.prewarm")).toBe(true);
-		expect(client.hasCapability("node-1", "agent.atomic_config")).toBe(true);
+		expect(client.hasCapability("node-1", "bots")).toBe(true);
+		expect(client.hasCapability("node-1", "browser")).toBe(true);
+		expect(client.hasCapability("node-1", "rtc")).toBe(true);
 		expect(client.hasCapability("node-1", "nonexistent.cap")).toBe(false);
-		expect(client.capabilities("node-1").has("agent.prewarm")).toBe(true);
-		expect(client.getSnapshot().nodes[0]?.capabilities?.has("agent.atomic_config")).toBe(true);
+		expect(client.capabilities("node-1").has("bots")).toBe(true);
+		expect(client.getSnapshot().nodes[0]?.capabilities?.has("rtc")).toBe(true);
 
 		await client.attachAgent("node-1", "ag-1");
 		expect(threadOf()?.availableCommands).toBeUndefined();
@@ -854,7 +857,7 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 
 		const onConvPrewarm = vi.fn();
 		const convAgent = makeConversation({ agentId: "conv-hib", runState: "hibernated" });
-		const convNode = makeNodeView("node-1", [convAgent], { name: "Mac", capabilities: ["agent", "conversation", "agent.prewarm"] });
+		const convNode = makeNodeView("node-1", [convAgent], { name: "Mac", capabilities: ["terminal", "files", "agent"] });
 		const convView = render(
 			createElement(ConversationCanvas, { nodes: [convNode], active: { key: "node-1:conv-hib", node: convNode, agent: convAgent }, ...noopConvProps, onPrewarm: onConvPrewarm }),
 		);
@@ -1044,7 +1047,7 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		liveView.unmount();
 
 		const convAgent = makeConversation({ agentId: "conv-reload", runState: "idle" });
-		const convNode = makeNodeView("node-1", [convAgent], { name: "Mac", capabilities: ["agent", "conversation"] });
+		const convNode = makeNodeView("node-1", [convAgent], { name: "Mac", capabilities: ["terminal", "files", "agent"] });
 		const reloadedThread = makeThread({
 			agentId: "conv-reload",
 			hydrationState: "hydrated",

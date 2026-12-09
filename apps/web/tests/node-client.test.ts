@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agentLabel, compareCheckouts, liveBridge, NodesClient } from "../src/nodes/client";
+import { agentLabel, compareCheckouts, NodesClient } from "../src/nodes/client";
 import { toBase64Url, type AgentInfo, type Body, type Checkout, type ClientMessage, type NodeMessage, type TerminalInfo } from "../src/nodes/contract";
 import { MemoryKeyStore } from "../src/nodes/identity";
 import type { WebSocketLike } from "../src/nodes/socket";
@@ -143,13 +143,13 @@ describe("Deck client", () => {
 		expect(server.channels).toBe(3); // enrolment, confirmation, pinned
 	});
 
-	it("reconnects a pinned node by itself, and applies pane status in place", async () => {
+	it("reconnects a pinned node by itself, and applies pane unread updates in place", async () => {
 		const { node, store, client: first } = await setup({ pair: true });
 		first.dispose();
 		const { client: c, send } = await setup({ node, store, terminals: [shell, { ...shell, terminalId: "t2", title: "pi" }] });
 		expect(link(c).kind).toBe("ready");
-		await send({ type: "pane.status", terminalId: "t2", status: { state: "waiting", bridgeConnected: false, unread: false, program: { state: "blocked", app: "pi", kind: "question", at: 1 } } });
-		expect(node0(c).terminals.map((t) => [t.terminalId, t.status?.state])).toEqual([["t1", undefined], ["t2", "waiting"]]);
+		await send({ type: "pane.unread", terminalId: "t2", unread: true });
+		expect(node0(c).terminals.map((t) => [t.terminalId, t.unread])).toEqual([["t1", undefined], ["t2", true]]);
 	});
 
 	it("lists terminals once per channel and then follows term.created and term.removed", async () => {
@@ -183,13 +183,13 @@ describe("Deck client", () => {
 
 	it("reads the daemon's capabilities, follows term.renamed, and sends renames and unread marks", async () => {
 		const { node, client: c, send } = await setup({
-			caps: ["term.rename", "pane.unread"],
+			caps: ["bots", "rtc"],
 			onMessage: (m, fake) => void (m.type === "term.rename" && reply(fake, m.id, { terminal: { ...shell, label: "Built" } })),
 		});
 		expect(c.capabilities("node-1").size).toBe(0);
 		await pairNode(node, c);
-		expect(c.capabilities("node-1").has("term.rename")).toBe(true);
-		expect(c.capabilities("node-1").has("checkouts")).toBe(false);
+		expect(c.capabilities("node-1").has("bots")).toBe(true);
+		expect(c.capabilities("node-1").has("browser")).toBe(false);
 		const first = () => node0(c).terminals[0]!;
 
 		await c.renameTerminal("node-1", "t1", "Built");
@@ -205,7 +205,7 @@ describe("Deck client", () => {
 		expect(node.received.some((m) => m.type === "pane.unread" && m.terminalId === "t1")).toBe(true);
 	});
 
-	it("gives each ready channel its own file layer, and passes the bridge's requests to listeners", async () => {
+	it("gives each ready channel its own file layer, and passes node events to listeners", async () => {
 		const { node, client: c } = await setup();
 		expect(c.files("node-1")).toBeUndefined();
 		await pairNode(node, c);
@@ -215,10 +215,10 @@ describe("Deck client", () => {
 
 		const seen: string[] = [];
 		const stop = c.onEvent((id, e) => seen.push(`${id}:${e.type}`));
-		await node.send({ type: "pane.open", terminalId: "t1", path: "/home/me/a.ts", line: 4 });
-		await node.send({ type: "pane.diff", terminalId: "t1", path: "/home/me/a.ts", staged: false });
+		await node.send({ type: "pane.unread", terminalId: "t1", unread: true });
+		await node.send({ type: "term.title", terminalId: "t1", title: "updated" });
 		await settle();
-		expect(seen).toEqual(["node-1:pane.open", "node-1:pane.diff"]);
+		expect(seen).toEqual(["node-1:pane.unread", "node-1:term.title"]);
 		stop();
 
 		node.closeChannel("node_offline");
@@ -340,18 +340,18 @@ describe("Deck client", () => {
 		expect(link(c).kind).toBe("ready");
 	});
 
-	it("setAgentServiceTier calls agent.set_service_tier, updates cached AgentInfo, and rejects on not_found", async () => {
+	it("setAgentServiceTier calls agent.command set_service_tier, updates cached AgentInfo, and rejects on not_found", async () => {
 		const initial = makeAgent("ag-tier-1", { name: "Tier Worker", cwd: "/home/me/pika", provider: "openai", model: "gpt-5", serviceTier: "standard" });
 		let mode: "ok" | "not_found" = "ok";
 		const { node, client: c } = await setupAgent([initial], (m, fake) => {
-			if (m.type !== "agent.set_service_tier") return;
-			if (mode === "ok") reply(fake, m.id, { agent: { ...initial, serviceTier: m.serviceTier } });
+			if (m.type !== "agent.command" || m.command.type !== "set_service_tier") return;
+			if (mode === "ok") reply(fake, m.id, { response: { command: "set_service_tier", data: { serviceTier: m.command.serviceTier } } });
 			else replyError(fake, m.id, "not_found", "no agent ag-tier-1");
-		}, ["agent", "agent.service_tier"]);
+		}, ["agent"]);
 
 		expect((await c.setAgentServiceTier("node-1", "ag-tier-1", "fast"))?.serviceTier).toBe("fast");
 		expect(agentOf(c)?.serviceTier).toBe("fast");
-		expect(node.received).toContainEqual(expect.objectContaining({ type: "agent.set_service_tier", agentId: "ag-tier-1", serviceTier: "fast" }));
+		expect(node.received).toContainEqual(expect.objectContaining({ type: "agent.command", agentId: "ag-tier-1", command: { type: "set_service_tier", serviceTier: "fast" } }));
 
 		mode = "not_found";
 		await expect(c.setAgentServiceTier("node-1", "ag-tier-1", "fast")).rejects.toThrow("no agent ag-tier-1");
@@ -501,18 +501,5 @@ describe("Deck client", () => {
 
 		await send({ type: "agent.event", agentId: "ag-swarm-1", event: { type: "entry_appended", entry: { id: "sw-2", type: "custom", parentId: "sw-1", customType: "swarm-board", data: board(3000, [{ id: "c1", title: "Persisted card", status: "done" }]) } } });
 		expect(cardsOf(threadOf(c, "ag-swarm-1")?.orchestrationState?.board)?.[0]?.status).toBe("done");
-	});
-});
-
-describe("liveBridge", () => {
-	const bridge = { state: "busy" as const, activities: [{ source: "subagents", id: "a1", label: "reviewer", state: "running" as const }], activityCount: 1, session: { id: "s1", name: "review", cwd: "/home/me/app" }, model: "magpie/claude-opus-5-5", updatedAt: 1 };
-
-	it("is the bridge's status while its socket is open", () => {
-		expect(liveBridge({ state: "busy", bridge, bridgeConnected: true, unread: false })).toBe(bridge);
-	});
-
-	it("drops a closed bridge's activities and model: pi may have been killed while they ran", () => {
-		expect(liveBridge({ state: "idle", bridge, bridgeConnected: false, unread: false })).toBeUndefined();
-		expect(liveBridge(undefined)).toBeUndefined();
 	});
 });

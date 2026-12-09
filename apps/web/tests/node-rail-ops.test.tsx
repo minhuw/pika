@@ -1,7 +1,7 @@
 import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanTerminal, paneLabel } from "../src/nodes/client";
-import type { AgentInfo, PaneView, TerminalInfo } from "../src/nodes/contract";
+import type { AgentInfo, TerminalInfo } from "../src/nodes/contract";
 import { menuItems, type MenuEntry } from "../src/nodes/chrome/Menu";
 import { AddCheckoutDialog, completionParts, expandHome, matchFolders, UNDO_MS, UndoToast } from "../src/nodes/chrome/RailDialogs";
 import { buildKeymap, focusOf, resolveKey, type PageCommands } from "../src/nodes/keys";
@@ -17,15 +17,15 @@ const REPO = gitCheckout("a", DEFAULT_REPO, { linked: [worktree(`${DEFAULT_REPO}
 const RAIL = rail("mac", [REPO]);
 const MAIN = placeKey(REPO.id, DEFAULT_REPO);
 const FIX = placeKey(REPO.id, `${DEFAULT_REPO}-fix`);
-const ALL = ["checkouts", "term.rename", "pane.unread", "agent"];
+const ALL = ["terminal", "files", "agent"];
 const MAC = { id: "m", name: "mac", canAgent: true };
 const NODE01 = { id: "n", name: "node01", canAgent: true };
 const noop = () => {};
 
 const placedAt = (cwd: string): Partial<TerminalInfo> =>
 	cwd.startsWith(`${DEFAULT_REPO}-fix`) ? { checkoutId: REPO.id, worktreePath: `${DEFAULT_REPO}-fix` } : cwd.startsWith(DEFAULT_REPO) ? { checkoutId: REPO.id, worktreePath: DEFAULT_REPO } : {};
-const pane = (id: string, status?: Partial<PaneView>, extra: Partial<TerminalInfo> = {}): TerminalInfo =>
-	makeTerminal(id, { pid: 1, createdAt: 1, argv: ["pi"], ...placedAt(extra.cwd ?? DEFAULT_REPO), ...(status ? { status: { state: "idle", bridgeConnected: false, unread: false, ...status } } : {}), ...extra });
+const pane = (id: string, extra: Partial<TerminalInfo> = {}): TerminalInfo =>
+	makeTerminal(id, { pid: 1, createdAt: 1, argv: ["zsh"], ...placedAt(extra.cwd ?? DEFAULT_REPO), ...extra });
 const ag = (id: string, extra: Partial<AgentInfo> = {}): AgentInfo => makeAgent(id, { runState: "running", createdAt: 1, ...placedAt(extra.cwd ?? DEFAULT_REPO), ...extra });
 const node = (id: string, agents: AgentInfo[], extra: { host?: string } = {}) => makeNodeView(id, agents, extra);
 
@@ -515,9 +515,9 @@ describe("the undo notice", () => {
 
 describe("terminal names", () => {
 	it("puts the user's name first and cleans it", () => {
-		const named = cleanTerminal(pane("t", { state: "idle", bridgeConnected: true, bridge: { state: "idle", activities: [], activityCount: 0, session: { id: "s", name: "session", cwd: "/" }, updatedAt: 1 } }, { label: "Mine\u001b[31m" }));
+		const named = cleanTerminal(pane("t", { title: "zsh", label: "Mine\u001b[31m" }));
 		expect(named.label).toBe("Mine");
 		expect(paneLabel(named)).toBe("Mine");
-		expect(paneLabel(cleanTerminal({ ...named, label: "" }))).toBe("session");
+		expect(paneLabel(cleanTerminal({ ...named, label: "" }))).toBe("zsh");
 	});
 });

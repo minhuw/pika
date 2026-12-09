@@ -83,7 +83,7 @@ interface HarnessOptions {
 	capabilities?: string[];
 	initialPath?: string;
 	onSpawn?: (msg: Extract<ClientMessage, { type: "agent.spawn" }>, node: FakeNode) => void;
-	onSpawnConversation?: (msg: Extract<ClientMessage, { type: "conversation.spawn" }>, node: FakeNode) => void;
+	onSpawnConversation?: (msg: Extract<ClientMessage, { type: "agent.spawn" }>, node: FakeNode) => void;
 	onWorktreeCreate?: (msg: Extract<ClientMessage, { type: "worktree.create" }>, node: FakeNode) => void;
 	onAttach?: (msg: Extract<ClientMessage, { type: "agent.attach" }>, node: FakeNode) => void;
 	onCommand?: (msg: Extract<ClientMessage, { type: "agent.command" }>, node: FakeNode) => void;
@@ -95,12 +95,14 @@ function mountWorkspaceHarness(options: HarnessOptions = {}) {
 		role: "admin",
 		waitForCatalog: true,
 		agents: options.initialAgents ?? [],
-		capabilities: ["agent", "checkouts", ...(options.capabilities ?? [])],
+		capabilities: ["terminal", "files", "agent", ...(options.capabilities ?? [])],
 		initialPath: options.initialPath ?? "/workspace/n1",
 		onMessage: (msg, node) => {
 			if (msg.type === "worktree.create" && options.onWorktreeCreate) { options.onWorktreeCreate(msg, node); return true; }
-			if (msg.type === "agent.spawn" && options.onSpawn) { options.onSpawn(msg, node); return true; }
-			if (msg.type === "conversation.spawn" && options.onSpawnConversation) { options.onSpawnConversation(msg, node); return true; }
+			if (msg.type === "agent.spawn") {
+				if (msg.profile.kind === "conversation" && options.onSpawnConversation) { options.onSpawnConversation(msg, node); return true; }
+				if (msg.profile.kind !== "conversation" && options.onSpawn) { options.onSpawn(msg, node); return true; }
+			}
 			if (msg.type === "agent.attach" && options.onAttach) { options.onAttach(msg, node); return true; }
 			if (msg.type === "agent.command" && options.onCommand) { options.onCommand(msg, node); return true; }
 			if (msg.type === "agent.stop" && options.onStop) { options.onStop(msg, node); return true; }
@@ -482,7 +484,6 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 		const convAgent = makeConv({ agentId: "conv-live-1", name: "CRDT Primer", runState: "running" });
 
 		const { fake, client, agents, view } = await mountWorkspaceHarness({
-			capabilities: ["conversation"],
 			onSpawnConversation: (msg, node) => {
 				if (++convAttempt === 1) {
 					agents.push(convAgent);
@@ -568,7 +569,7 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 		const spawnGate = createDeferred<void>();
 		const view = render(
 			<ConversationCanvas
-				nodes={[makeNodeView("mac", [], { name: "Mac", capabilities: ["agent", "conversation"] })]}
+				nodes={[makeNodeView("mac", [], { name: "Mac", capabilities: ["terminal", "files", "agent"] })]}
 				onSpawnConversation={vi.fn(() => spawnGate.promise)}
 				onUpdateTools={async () => {}}
 				onAttach={() => {}}
@@ -697,7 +698,6 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 		const commandedIds: string[] = [];
 
 		const { client, agents, view } = await mountWorkspaceHarness({
-			capabilities: ["conversation"],
 			onSpawn: (msg, node) => { agents.push(compLate); void compSpawnGate.promise.then(() => reply(node, msg.id, { agent: compLate })); },
 			onSpawnConversation: (msg, node) => { agents.push(convLate); void convSpawnGate.promise.then(() => reply(node, msg.id, { agent: convLate })); },
 			onAttach: (msg, node) => { attachedIds.push(msg.agentId); reply(node, msg.id, attachRes("idle")); },
@@ -741,7 +741,6 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 	it("does NOT leak failed draft text, error banner, or focus into another conversation when the user switches mid-spawn", async () => {
 		const failGate = createDeferred<void>();
 		const { view } = await mountWorkspaceHarness({
-			capabilities: ["conversation"],
 			initialAgents: [makeConv({ agentId: "conv-b", name: "Existing Conv B", runState: "idle" })],
 			onSpawnConversation: (msg, node) => void failGate.promise.then(() => replyError(node, msg.id, "spawn_failed", "Draft A failed")),
 		});
@@ -805,7 +804,6 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 		const fastAgent = makeAgent({ agentId: "ag-fast-1", name: "Fast Spawn Thread", runState: "running" });
 
 		const { fake, client, agents, view } = await mountWorkspaceHarness({
-			capabilities: ["agent.fast_spawn"],
 			onSpawn: (msg, node) => {
 				spawnMessages.push(msg);
 				agents.push(fastAgent);
@@ -826,7 +824,7 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 			onCommand: (msg, node) => { commandMessages.push(msg); reply(node, msg.id, { response: { command: msg.command.type } }); },
 		});
 
-		expect(client.hasCapability("n1", "agent.fast_spawn")).toBe(true);
+		expect(client.hasCapability("n1", "agent")).toBe(true);
 		await openDraft();
 		const dockBefore = q("[data-composer-dock]")!;
 		const textarea = q<HTMLTextAreaElement>("[data-agent-composer]")!;
@@ -875,14 +873,13 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 	it("uses 1-RTT agent.fast_spawn for ConversationCanvas and CompanionAgentPane, and falls back cleanly on partial spawn replies", async () => {
 		seedCompanionLayout();
 		const compSpawnMsgs: Array<Extract<ClientMessage, { type: "agent.spawn" }>> = [];
-		const convSpawnMsgs: Array<Extract<ClientMessage, { type: "conversation.spawn" }>> = [];
+		const convSpawnMsgs: Array<Extract<ClientMessage, { type: "agent.spawn" }>> = [];
 		const fastAttachCalls: string[] = [];
 		const fastCommandCalls: string[] = [];
 		const compFast = makeAgent({ agentId: "ag-comp-fast", sessionId: "s-cf", rootSessionId: "s-cf", runState: "running" });
 		const convFast = makeConv({ agentId: "conv-fast-1", sessionId: "s-convf", rootSessionId: "s-convf", runState: "running" });
 
 		const fastHarness = await mountWorkspaceHarness({
-			capabilities: ["conversation", "agent.fast_spawn"],
 			onSpawn: (msg, node) => {
 				compSpawnMsgs.push(msg);
 				fastHarness.agents.push(compFast);
@@ -924,7 +921,6 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 		const fbAgent = makeAgent({ agentId: "ag-partial-fb", sessionId: "s-fb", rootSessionId: "s-fb", runState: "running" });
 
 		const fbHarness = await mountWorkspaceHarness({
-			capabilities: ["agent.fast_spawn"],
 			onSpawn: (msg, node) => { spawnReqs.push(msg); wireOrder.push("spawn"); fbHarness.agents.push(fbAgent); reply(node, msg.id, { agent: fbAgent }); },
 			onAttach: (msg, node) => { wireOrder.push("attach"); reply(node, msg.id, attachRes("running")); },
 			onCommand: (msg, node) => { wireOrder.push(`command:${msg.command.type}`); reply(node, msg.id, { response: { command: msg.command.type } }); },
@@ -951,7 +947,6 @@ describe("Phase 3: Speculative ThreadTabShell, Store-Owned Optimistic Prompts & 
 			const serverEntries: AgentAttachEntry[] = [];
 
 			const { fake, client, agents, view } = await mountWorkspaceHarness({
-				capabilities: ["agent.fast_spawn"],
 				onAttach: (msg, node) => reply(node, msg.id, attachRes("running", [...serverEntries])),
 				onSpawn: (msg, node) => {
 					capturedSpawnMsg = msg;

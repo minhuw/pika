@@ -12,7 +12,7 @@ const findHref = async (name: string | RegExp, opts?: Parameters<typeof screen.f
 const findHeading = (name: string | RegExp, opts?: Parameters<typeof screen.findByRole>[2]) => screen.findByRole("heading", { name }, opts);
 const findMain = () => screen.findByRole("navigation", { name: "Main" });
 const qRole = (role: string, name: string | RegExp) => screen.queryByRole(role, { name });
-const pubRoute = (src: ReturnType<typeof createFakeServer>, input: RequestInfo | URL, init?: RequestInit) => src.fetch(String(input).replace(/^\/api\/public\/v1\//, "/api/v1/"), init);
+const pubRoute = (src: ReturnType<typeof createFakeServer>, input: RequestInfo | URL, init?: RequestInit) => src.fetch(String(input).replace(/^\/api\/public\//, "/api/v1/"), init);
 
 function publicServer(sessions = [session()]) {
 	const source = createFakeServer({ sessions });
@@ -20,14 +20,14 @@ function publicServer(sessions = [session()]) {
 	const fetchFn: typeof fetch = async (input, init) => {
 		const url = String(input);
 		calls.push(url);
-		return url.startsWith("/api/public/v1/") ? pubRoute(source, input, init) : url === "/api/health" ? source.fetch(input, init) : jsonResponse({ error: "unauthorized" }, 401);
+		return url.startsWith("/api/public/") ? pubRoute(source, input, init) : url === "/api/health" ? source.fetch(input, init) : jsonResponse({ error: "unauthorized" }, 401);
 	};
 	return { fetch: fetchFn, calls };
 }
 function guestServer(published = [session()], { signedIn = false } = {}) {
 	const owner = createFakeServer({ sessions: [session()], password: "hunter2", authenticated: signedIn });
 	const gallery = createFakeServer({ sessions: published });
-	const fetchFn: typeof fetch = (input, init) => String(input).startsWith("/api/public/v1/") ? pubRoute(gallery, input, init) : owner.fetch(input, init);
+	const fetchFn: typeof fetch = (input, init) => String(input).startsWith("/api/public/") ? pubRoute(gallery, input, init) : owner.fetch(input, init);
 	return { fetch: fetchFn, owner, gallery };
 }
 function settingsFetch(failPatch = false) {
@@ -83,7 +83,7 @@ describe("project publishing", () => {
 		expect(screen.getByRole("button", { name: "Replay the session" })).toBeTruthy();
 		fireEvent.click(row("[data-kind='llm']"));
 		await screen.findByRole("tab", { name: "Rendered" });
-		expect([qRole("tab", "Context"), qRole("link", "Export JSONL"), qRole("navigation", "Main"), server.calls.some((c) => c.startsWith("/api/v1/")), server.calls.includes("/api/public/v1/sessions/t1/trace")]).toEqual([null, null, null, false, true]);
+		expect([qRole("tab", "Context"), qRole("link", "Export JSONL"), qRole("navigation", "Main"), server.calls.some((c) => c.startsWith("/api/v1/")), server.calls.includes("/api/public/sessions/t1/trace")]).toEqual([null, null, null, false, true]);
 	});
 	it("serves the public transcript and keeps project navigation public", async () => {
 		const server = publicServer();
@@ -107,7 +107,7 @@ describe("project publishing", () => {
 		const calls: { url: string; init?: RequestInit }[] = [];
 		const api = new PikaApi("/pika", async (input, init) => { calls.push({ url: String(input), init }); return jsonResponse({ items: [], nextCursor: null }); }).forPublic();
 		await act(async () => { await api.sessions({ project: "repo name" }); });
-		expect([calls[0]?.url, calls[0]?.init?.credentials, calls[0]?.init?.cache, api.rawEntryUrl("a/b", 2)]).toEqual(["/pika/api/public/v1/sessions?project=repo+name", "omit", "no-store", "/pika/api/public/v1/sessions/a%2Fb/entries/2/raw"]);
+		expect([calls[0]?.url, calls[0]?.init?.credentials, calls[0]?.init?.cache, api.rawEntryUrl("a/b", 2)]).toEqual(["/pika/api/public/sessions?project=repo+name", "omit", "no-store", "/pika/api/public/sessions/a%2Fb/entries/2/raw"]);
 	});
 });
 

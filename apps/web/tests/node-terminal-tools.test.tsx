@@ -6,26 +6,26 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import { countedTitle, paneCounts, PaneAlerts } from "../src/nodes/alerts";
 import { NodeChannel, NodeRequestError } from "../src/nodes/channel";
 import { paneCwd } from "../src/nodes/client";
-import { fromBase64Url, LIMITS, type DirEntry, type PaneView, type Requests, type TerminalInfo } from "../src/nodes/contract";
+import { fromBase64Url, LIMITS, type AgentInfo, type DirEntry, type PendingAgentUIRequest, type Requests, type TerminalInfo } from "../src/nodes/contract";
 import { NodeFiles } from "../src/nodes/files";
 import { fuzzyScore, rankPaths } from "../src/nodes/fuzzy";
 import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
 import { isFindKey } from "../src/nodes/keys";
 import { cellRange, findPaths, PathChecker, resolvePath } from "../src/nodes/links";
-import { clipboardImage, pasteText, runsPi, shellQuote } from "../src/nodes/paste";
+import { clipboardImage, pasteText, shellQuote } from "../src/nodes/paste";
 import { QuickOpen } from "../src/nodes/QuickOpen";
 import { Sha256 } from "../src/nodes/sha256";
 import { TERMINAL_OPTIONS } from "../src/nodes/TerminalView";
 import { UploadCancelled, uploadFiles, uploadName, type UploadRequest } from "../src/nodes/upload";
 import { FakeFs } from "./support/fakeFs";
 import { FakeNode, nodeCrypto, settle } from "./support/fakeNode";
-import { DEFAULT_HOME, makeNodeView, makeTerminal } from "./support/workspace";
+import { DEFAULT_HOME, makeAgent, makeNodeView, makeTerminal } from "./support/workspace";
 
 const sha = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 const UPLOAD_DIR = `${DEFAULT_HOME}/.pika-node/uploads/2026-11-12`;
-const term = (id: string, status?: Partial<PaneView>, extra: Partial<TerminalInfo> = {}): TerminalInfo =>
-	makeTerminal(id, { title: `title ${id}`, cwd: DEFAULT_HOME, pid: 1, createdAt: 1, argv: [], ...(status ? { status: { state: "idle", bridgeConnected: false, unread: false, ...status } } : {}), ...extra });
-const node = (id: string, terminals: TerminalInfo[]) => makeNodeView(id, [], { ready: false, terminals });
+const term = (id: string, extra: Partial<TerminalInfo> = {}): TerminalInfo =>
+	makeTerminal(id, { title: `title ${id}`, cwd: DEFAULT_HOME, pid: 1, createdAt: 1, argv: [], ...extra });
+const node = (id: string, terminals: TerminalInfo[], agents: AgentInfo[] = []) => makeNodeView(id, agents, { ready: false, terminals });
 const blobOf = (length: number, seed = 1) => {
 	const bytes = Uint8Array.from({ length }, (_, i) => (i * seed + 13) & 0xff);
 	return { blob: new Blob([bytes]), bytes };
@@ -183,18 +183,6 @@ describe("pasteText", () => {
 	it("refuses a path that could end the paste early", () => {
 		expect(() => pasteText(["/u/x\x1b[201~; rm -rf ~"], { bracketed: true, pi: true })).toThrow(/control/);
 	});
-
-	it("knows pi from its program status or its bridge", () => {
-		const st = (v: Partial<PaneView>): PaneView => ({ state: "idle", bridgeConnected: false, unread: false, ...v });
-		const cases: [Pick<TerminalInfo, "status" | "exited">, boolean][] = [
-			[{ exited: undefined }, false],
-			[{ status: st({ program: { state: "idle", app: "pi", at: 1 } }) }, true],
-			[{ status: st({ program: { state: "idle", app: "vim", at: 1 } }) }, false],
-			[{ status: st({ bridgeConnected: true }) }, true],
-			[{ status: st({ bridgeConnected: true }), exited: { code: 0, signal: null } }, false],
-		];
-		for (const [info, expected] of cases) expect(runsPi(info)).toBe(expected);
-	});
 });
 
 describe("clipboardImage", () => {
@@ -297,39 +285,51 @@ describe("quick open ranking", () => {
 });
 
 describe("PaneAlerts", () => {
-	const feed = (a: PaneAlerts, list: TerminalInfo[], ctx: { node?: string; terminalId?: string; visible: boolean }) => a.update([node("n1", list)], ctx);
+	const feed = (
+		a: PaneAlerts,
+		list: TerminalInfo[],
+		ctx: { node?: string; terminalId?: string; agentId?: string; visible: boolean },
+		agents: AgentInfo[] = [],
+	) => a.update([node("n1", list, agents)], ctx);
+	const req = (title: string): PendingAgentUIRequest => ({ id: "req-1", method: "confirm", title, message: title, createdAt: 2 });
 
-	it("alerts when a pane starts waiting or finishes, never for the state it first had", () => {
+	it("alerts when an agent starts waiting or a pane finishes, never for the state it first had", () => {
 		const alerts = new PaneAlerts();
 		const away = { node: "n1", terminalId: "t9", visible: true };
-		expect(feed(alerts, [term("t1", { state: "waiting" }), term("t2", { state: "busy" })], away)).toEqual([]);
-		const waiting = { state: "waiting" as const, program: { state: "blocked" as const, app: "pi", kind: "permission" as const, message: "Allow \x1b[31mwrite?", at: 2 } };
-		expect(feed(alerts, [term("t1", { state: "waiting" }), term("t2", waiting)], away)).toEqual([{ node: "n1", terminalId: "t2", kind: "waiting", title: "title t2", body: "Allow write?" }]);
-		const done = [term("t1", { state: "waiting" }), term("t2", { state: "idle", unread: true })];
-		expect(feed(alerts, done, away)).toEqual([{ node: "n1", terminalId: "t2", kind: "done", title: "title t2", body: "Finished on n1" }]);
-		expect(feed(alerts, done, away)).toEqual([]);
+		const ag1 = makeAgent("a1", { name: "Worker 1", runState: "waiting_approval", pendingRequests: [req("Old")] });
+		const ag2Running = makeAgent("a2", { name: "Worker 2", runState: "running" });
+		const ag2Waiting = makeAgent("a2", { name: "Worker 2", runState: "waiting_approval", pendingRequests: [req("Allow \x1b[31mwrite?")] });
+		expect(feed(alerts, [term("t1", { unread: true }), term("t2")], away, [ag1, ag2Running])).toEqual([]);
+		expect(feed(alerts, [term("t1", { unread: true }), term("t2")], away, [ag1, ag2Waiting])).toEqual([
+			{ node: "n1", terminalId: "agent:a2", agentId: "a2", kind: "waiting", title: "Worker 2", body: "Allow write?" },
+		]);
+		const doneTerms = [term("t1", { unread: true }), term("t2", { unread: true })];
+		expect(feed(alerts, doneTerms, away, [ag1, ag2Waiting])).toEqual([{ node: "n1", terminalId: "t2", kind: "done", title: "title t2", body: "Finished on n1" }]);
+		expect(feed(alerts, doneTerms, away, [ag1, ag2Waiting])).toEqual([]);
 	});
 
 	it("stays quiet for the pane on screen in a visible page, and alerts for it in a hidden one", () => {
 		const alerts = new PaneAlerts();
-		feed(alerts, [term("t1", { state: "busy" })], { visible: true });
-		expect(feed(alerts, [term("t1", { state: "waiting" })], { node: "n1", terminalId: "t1", visible: true })).toEqual([]);
-		feed(alerts, [term("t1", { state: "busy" })], { visible: true });
-		expect(feed(alerts, [term("t1", { state: "waiting" })], { node: "n1", terminalId: "t1", visible: false })).toHaveLength(1);
+		feed(alerts, [term("t1")], { visible: true });
+		expect(feed(alerts, [term("t1", { unread: true })], { node: "n1", terminalId: "t1", visible: true })).toEqual([]);
+		feed(alerts, [term("t1")], { visible: true });
+		expect(feed(alerts, [term("t1", { unread: true })], { node: "n1", terminalId: "t1", visible: false })).toHaveLength(1);
 	});
 
 	it("remembers panes across a reconnect, and ignores exited ones", () => {
 		const alerts = new PaneAlerts();
 		const hidden = { visible: false };
-		feed(alerts, [term("t1", { state: "busy" })], hidden);
+		feed(alerts, [term("t1")], hidden);
 		feed(alerts, [], hidden);
-		expect(feed(alerts, [term("t1", { state: "idle", unread: true })], hidden)).toHaveLength(1);
-		feed(alerts, [term("t2", { state: "busy" })], hidden);
-		expect(feed(alerts, [term("t2", { state: "waiting" }, { exited: { code: 0, signal: null } })], hidden)).toEqual([]);
+		expect(feed(alerts, [term("t1", { unread: true })], hidden)).toHaveLength(1);
+		feed(alerts, [term("t2")], hidden);
+		expect(feed(alerts, [term("t2", { unread: true, exited: { code: 0, signal: null } })], hidden)).toEqual([]);
 	});
 
-	it("counts waiting and finished panes for the tab's title", () => {
-		const nodes = [node("n1", [term("t1", { state: "waiting" }), term("t2", { state: "idle", unread: true })]), node("n2", [term("t3", { state: "waiting" }), term("t4")])];
+	it("counts waiting agents and finished panes for the tab's title", () => {
+		const agWait = makeAgent("a1", { runState: "waiting_approval", pendingRequests: [req("Confirm?")] });
+		const agWait2 = makeAgent("a2", { runState: "waiting_approval", pendingRequests: [req("Confirm?")] });
+		const nodes = [node("n1", [term("t1"), term("t2", { unread: true })], [agWait]), node("n2", [term("t4")], [agWait2])];
 		expect(paneCounts(nodes)).toEqual({ waiting: 2, done: 1 });
 		for (const [counts, title] of [[{ waiting: 2, done: 1 }, "(2 waiting, 1 done) pika"], [{ waiting: 0, done: 3 }, "(3 done) pika"], [{ waiting: 0, done: 0 }, "pika"]] as const) expect(countedTitle("pika", counts)).toBe(title);
 	});
@@ -361,7 +361,7 @@ describe("QuickOpen", () => {
 		const { files, fs, node: fakeNode } = await connected();
 		for (const p of [`${DEFAULT_HOME}/pika/src/nodes/paste.ts`, `${DEFAULT_HOME}/pika/src/pages/Nodes.tsx`, `${DEFAULT_HOME}/other/paste.ts`]) fs.put(p, "x", { silent: true });
 		const onPick = vi.fn();
-		render(<QuickOpen files={files} terminal={term("t1", undefined, { cwd: `${DEFAULT_HOME}/pika/src` })} roots={[`${DEFAULT_HOME}/other`, `${DEFAULT_HOME}/pika`]} home={DEFAULT_HOME} onPick={onPick} onClose={() => {}} />);
+		render(<QuickOpen files={files} terminal={term("t1", { cwd: `${DEFAULT_HOME}/pika/src` })} roots={[`${DEFAULT_HOME}/other`, `${DEFAULT_HOME}/pika`]} home={DEFAULT_HOME} onPick={onPick} onClose={() => {}} />);
 		await screen.findByText("Nodes.tsx");
 		expect(fakeNode.received.find((m) => m.type === "fs.list")).toMatchObject({ root: `${DEFAULT_HOME}/pika` });
 		const input = screen.getByRole("combobox");
@@ -453,13 +453,11 @@ describe("terminal search", () => {
 });
 
 describe("paneCwd", () => {
-	it("asks the shell's directory, unless pi's bridge names its session's", async () => {
+	it("asks the shell's directory unless exited or term.cwd fails", async () => {
 		const asked: string[] = [];
 		const request = (async (type: string, params: { terminalId: string }) => (asked.push(`${type} ${params.terminalId}`), { cwd: "/srv/after-cd" })) as never;
 		expect(await paneCwd(request, term("t1"))).toBe("/srv/after-cd");
-		const session = { state: "idle" as const, activities: [], activityCount: 0, session: { id: "s", cwd: `${DEFAULT_HOME}/pi-here` }, updatedAt: 1 };
-		expect(await paneCwd(request, term("t2", { bridge: session, bridgeConnected: true }))).toBe(`${DEFAULT_HOME}/pi-here`);
-		expect(await paneCwd(request, term("t3", undefined, { exited: { code: 0, signal: null } }))).toBe(DEFAULT_HOME);
+		expect(await paneCwd(request, term("t3", { exited: { code: 0, signal: null } }))).toBe(DEFAULT_HOME);
 		expect(asked).toEqual(["term.cwd t1"]);
 		const old = (async () => { throw new NodeRequestError({ code: "unsupported", message: "unknown request term.cwd" }); }) as never;
 		expect(await paneCwd(old, term("t4"))).toBe(DEFAULT_HOME);

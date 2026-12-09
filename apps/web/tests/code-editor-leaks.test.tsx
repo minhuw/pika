@@ -284,7 +284,7 @@ describe("Deck multi-node beforeunload dirty check", () => {
 
 		for (const [node, repo, termId] of [[node1, repo1, "t1"], [node2, repo2, "t2"]] as const) {
 			const welcome = node.welcome.bind(node);
-			node.welcome = () => ({ ...welcome(), home: DEFAULT_HOME, capabilities: [...welcome().capabilities, "checkouts"] });
+			node.welcome = () => ({ ...welcome(), home: DEFAULT_HOME, capabilities: ["terminal", "files", "agent"] });
 			const terms = [makeTerminal(termId, { cwd: repo.path, pid: 1, createdAt: 1, argv: ["/bin/zsh", "-l"], checkoutId: repo.id, worktreePath: repo.path })];
 			const fsHandler = node.onMessage;
 			node.onMessage = (msg: ClientMessage, fake: FakeNode) => {
@@ -305,10 +305,13 @@ describe("Deck multi-node beforeunload dirty check", () => {
 
 		await waitFor(() => { expect(client?.files("node-1")).toBeDefined(); expect(client?.files("node-2")).toBeDefined(); });
 		await act(() => settle(40));
-		await act(async () => {
-			await node1.send({ type: "pane.open", terminalId: "t1", path: `${DEFAULT_HOME}/repo-one/notes.md` });
-			await settle(40);
-		});
+		await waitFor(() => expect(document.querySelector("[data-quick-open-bar]")).not.toBeNull());
+		fireEvent.click(document.querySelector("[data-quick-open-bar]")!);
+		await waitFor(() => expect(document.querySelector("[data-quick-open-input]")).not.toBeNull());
+		const quickInput = document.querySelector<HTMLInputElement>("[data-quick-open-input]")!;
+		fireEvent.change(quickInput, { target: { value: "notes.md" } });
+		await waitFor(() => expect(document.querySelector("[role='option'][data-kind='file']")).not.toBeNull());
+		fireEvent.click(document.querySelector("[role='option'][data-kind='file']")!);
 		await waitFor(() => expect(monacoMock.models).toHaveLength(1));
 		const node1Model = monacoMock.models[0]!;
 		expect(node1Model.value).toBe("original\n");

@@ -918,7 +918,7 @@ export function DesignPlayground() {
 						role: "admin",
 						buildNumber: 2,
 						activeRuns: 0,
-						capabilities: ["agent", "agent.atomic_config", "conversation", "bot"],
+						capabilities: ["terminal", "files", "agent", "bots", "browser", "desktop", "rtc"],
 					},
 				} as unknown as NodeView["link"],
 				terminals: [],
@@ -968,8 +968,8 @@ export function DesignPlayground() {
 	);
 
 	const handleDemoCreateBot = useCallback(async (input: CreateBotRequest) => {
-		const id = `bot_${Date.now()}`;
-		const nowIso = new Date().toISOString();
+		const now = Date.now();
+		const id = `bot_${now}`;
 		const bot: BotRecord = {
 			id,
 			slug: input.slug ?? input.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""),
@@ -983,8 +983,8 @@ export function DesignPlayground() {
 			permissionMode: input.permissionMode ?? "propose-only",
 			enabled: input.enabled ?? true,
 			revision: 1,
-			createdAt: nowIso,
-			updatedAt: nowIso,
+			createdAt: now,
+			updatedAt: now,
 			openNeedsCount: 0,
 		};
 		setBotDetails((prev) => ({ ...prev, [id]: { bot, automations: [], webhooks: [], runs: [], needs: [] } }));
@@ -1005,7 +1005,7 @@ export function DesignPlayground() {
 						...input,
 						hasUndo: memoryChanged ? true : cur.bot.hasUndo,
 						revision: cur.bot.revision + 1,
-						updatedAt: new Date().toISOString(),
+						updatedAt: Date.now(),
 					},
 				},
 			};
@@ -1035,8 +1035,8 @@ export function DesignPlayground() {
 						previousHostNodeId: cur.bot.hostNodeId ?? null,
 						hostNodeId,
 						hostGeneration: cur.bot.hostGeneration + 1,
-						hostMovedAt: new Date().toISOString(),
-						updatedAt: new Date().toISOString(),
+						hostMovedAt: Date.now(),
+						updatedAt: Date.now(),
 					},
 				},
 			};
@@ -1051,16 +1051,16 @@ export function DesignPlayground() {
 				...prev,
 				[botId]: {
 					...cur,
-					bot: { ...cur.bot, hasUndo: false, updatedAt: new Date().toISOString() },
+					bot: { ...cur.bot, hasUndo: false, updatedAt: Date.now() },
 				},
 			};
 		});
 	}, []);
 
 	const handleDemoCreateAutomation = useCallback(async (botId: string, input: CreateBotAutomationRequest) => {
-		const nowIso = new Date().toISOString();
+		const now = Date.now();
 		const auto: BotAutomation = {
-			id: `auto_${Date.now()}`,
+			id: `auto_${now}`,
 			botId,
 			name: input.name,
 			prompt: input.prompt,
@@ -1070,8 +1070,8 @@ export function DesignPlayground() {
 			permissionMode: input.permissionMode ?? null,
 			enabled: input.enabled ?? true,
 			...(input.maxTurns ? { maxTurns: input.maxTurns } : {}),
-			createdAt: nowIso,
-			updatedAt: nowIso,
+			createdAt: now,
+			updatedAt: now,
 		};
 		setBotDetails((prev) => {
 			const cur = prev[botId];
@@ -1088,7 +1088,7 @@ export function DesignPlayground() {
 				...prev,
 				[botId]: {
 					...cur,
-					automations: cur.automations.map((a) => (a.id === autoId ? { ...a, ...input, updatedAt: new Date().toISOString() } : a)),
+					automations: cur.automations.map((a) => (a.id === autoId ? { ...a, ...input, updatedAt: Date.now() } : a)),
 				},
 			};
 		});
@@ -1104,12 +1104,12 @@ export function DesignPlayground() {
 
 	const handleDemoTriggerRun = useCallback(
 		async (botId: string, input: { automationId?: string; triggerKind?: BotRunTriggerKind; prompt?: string }) => {
-			const nowIso = new Date().toISOString();
+			const now = Date.now();
 			setBotDetails((prev) => {
 				const cur = prev[botId];
 				if (!cur) return prev;
 				const run: BotRunRecord = {
-					id: `run_${Date.now()}`,
+					id: `run_${now}`,
 					botId,
 					automationId: input.automationId ?? null,
 					hostNodeId: cur.bot.hostNodeId ?? null,
@@ -1117,7 +1117,7 @@ export function DesignPlayground() {
 					permissionMode: cur.bot.permissionMode,
 					status: "running",
 					summary: "Manual run started from Design Studio…",
-					startedAt: nowIso,
+					startedAt: now,
 					finishedAt: null,
 				};
 				return { ...prev, [botId]: { ...cur, runs: [run, ...cur.runs] } };
@@ -1134,15 +1134,15 @@ export function DesignPlayground() {
 				...prev,
 				[botId]: {
 					...cur,
-					runs: cur.runs.map((r) => (r.id === runId ? { ...r, status: "stopped", finishedAt: new Date().toISOString() } : r)),
+					runs: cur.runs.map((r) => (r.id === runId ? { ...r, status: "stopped", finishedAt: Date.now() } : r)),
 				},
 			};
 		});
 	}, []);
 
 	const handleDemoCreateWebhook = useCallback(async (botId: string, input: CreateBotWebhookRequest): Promise<BotWebhookSecretResponse> => {
-		const id = `wh_${Date.now()}`;
-		const nowIso = new Date().toISOString();
+		const now = Date.now();
+		const id = `wh_${now}`;
 		const secret = `whsec_demo_${Math.random().toString(16).slice(2, 18)}`;
 		const webhook: BotWebhookRecord = {
 			id,
@@ -1150,11 +1150,11 @@ export function DesignPlayground() {
 			name: input.name,
 			provider: input.provider ?? "generic",
 			secretPreview: `whsec_••••${secret.slice(-4)}`,
-			ingestUrl: `https://pika.example.com/api/webhooks/v1/${id}`,
+			ingestUrl: `https://pika.example.com/api/public/webhooks/${id}`,
 			...(input.eventFilter ? { eventFilter: input.eventFilter } : {}),
 			enabled: input.enabled ?? true,
-			createdAt: nowIso,
-			updatedAt: nowIso,
+			createdAt: now,
+			updatedAt: now,
 		};
 		setBotDetails((prev) => {
 			const cur = prev[botId];
@@ -1172,7 +1172,7 @@ export function DesignPlayground() {
 				...prev,
 				[botId]: {
 					...cur,
-					webhooks: cur.webhooks.map((w) => (w.id === hookId ? { ...w, ...input, updatedAt: new Date().toISOString() } : w)),
+					webhooks: cur.webhooks.map((w) => (w.id === hookId ? { ...w, ...input, updatedAt: Date.now() } : w)),
 				},
 			};
 		});
@@ -1198,12 +1198,13 @@ export function DesignPlayground() {
 					...cur,
 					webhooks: cur.webhooks.map((w) => {
 						if (w.id !== hookId) return w;
-						updatedWebhook = { ...w, secretPreview: `whsec_••••${secret.slice(-4)}`, updatedAt: new Date().toISOString() };
+						updatedWebhook = { ...w, secretPreview: `whsec_••••${secret.slice(-4)}`, updatedAt: Date.now() };
 						return updatedWebhook;
 					}),
 				},
 			};
 		});
+		const now = Date.now();
 		const fallback: BotWebhookRecord = updatedWebhook ?? {
 			id: hookId,
 			botId,
@@ -1211,8 +1212,8 @@ export function DesignPlayground() {
 			provider: "generic",
 			secretPreview: `whsec_••••${secret.slice(-4)}`,
 			enabled: true,
-			createdAt: new Date().toISOString(),
-			updatedAt: new Date().toISOString(),
+			createdAt: now,
+			updatedAt: now,
 		};
 		return { webhook: fallback, secret };
 	}, []);
@@ -1236,7 +1237,7 @@ export function DesignPlayground() {
 					[botId]: {
 						...cur,
 						needs: cur.needs.map((n) =>
-							n.id === needId ? { ...n, status, resolution: resolution ?? null, resolvedAt: new Date().toISOString() } : n,
+							n.id === needId ? { ...n, status, resolution: resolution ?? null, resolvedAt: Date.now() } : n,
 						),
 					},
 				};

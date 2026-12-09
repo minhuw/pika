@@ -16,14 +16,14 @@ import { InlineRename } from "../chrome/InlineRename";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
 import { agentLabel, homePath, paneLabel, paneSession, type NodeView } from "../client";
-import { sanitize, type Activity, type AgentInfo, type Checkout, type TerminalInfo } from "../contract";
+import { sanitize, type AgentInfo, type Checkout, type TerminalInfo } from "../contract";
 import { actionShortcut, type PageCommands } from "../keys";
 import {
 	AGENT_GROUP_BY_OPTIONS, effectiveWorkspaceId, groupAgentsByDirectory, groupAgentsByMachine, groupAgentsByProject,
 	groupAgentsByWorkspace, groupByLabel, isAgentGroupBy, type AgentGroupBy, type DirectoryGroupItem, type ProjectGroupItem,
 } from "./agent-grouping";
 import {
-	agentInboxKey, attentionText, childActivities, clockInterval, elapsed, emptyLayout, flatLayout, holdLayout, InboxTracker,
+	agentInboxKey, attentionText, clockInterval, elapsed, emptyLayout, flatLayout, holdLayout, InboxTracker,
 	layoutInbox, NEED_LABELS, needKind, NODE_STATE_LABELS, nodeLinkState, SECTION_LABELS, SECTIONS, shortAgo,
 	type InboxEntry, type InboxLayout, type NodeLinkState, type Placement, type Section,
 } from "./inbox";
@@ -286,7 +286,7 @@ export function AgentRail(props: AgentRailProps) {
 		const node = item.node.info.id;
 		const exited = railItemExited(item);
 		const section = inbox.placements.get(key)?.section ?? "quiet";
-		const sessionId = agent ? agent.sessionId : item.terminal?.status?.bridge?.session?.id;
+		const sessionId = agent ? agent.sessionId : undefined;
 		const hasPane = canClosePane(key);
 		const currentWorkspaceId = agent ? effectiveWorkspaceId(item, agentWorkspaceOverrides) : null;
 		const assignWorkspace = agent && onAssignAgentWorkspace ? (wid: string | null) => onAssignAgentWorkspace(node, agent.agentId, wid) : undefined;
@@ -294,7 +294,7 @@ export function AgentRail(props: AgentRailProps) {
 			? agentMenu(
 					{
 						nodeName: item.node.info.name, exited, hasPane, section, connected: connected(node),
-						unread: Boolean(agent ? item.unread : item.terminal?.status?.unread),
+						unread: Boolean(agent ? item.unread : item.terminal?.unread),
 						...opt({ sessionId: sessionId ? sanitize(sessionId) : undefined, archived: agent?.archived }),
 						...(agent ? { isRpc: true, workspaceId: currentWorkspaceId, workspaces: workspaces ?? [] } : {}),
 					},
@@ -1922,7 +1922,6 @@ function StatusSlot({ placement, now }: { placement: Placement; now: number }) {
 type RowIndent = "flat" | "project" | "worktree";
 const ROW_INDENT_CLASS: Record<RowIndent, string> = { flat: "px-2", project: "px-2", worktree: "pr-2 pl-5" };
 const RENAME_INDENT_CLASS: Record<RowIndent, string> = { flat: "left-[28px]", project: "left-[28px]", worktree: "left-[40px]" };
-const ACTIVITY_INDENT_PX: Record<RowIndent, number> = { flat: 28, project: 28, worktree: 40 };
 
 function AgentRow({
 	agent, placement, parent, indent, showNodeBadge = false, secondaryTag, inbox, selected, homeOf, onAgent,
@@ -1940,7 +1939,6 @@ function AgentRow({
 	const attention = attentionText(target, placement, inbox.now) ?? (placement.section === "needs" ? NEED_LABELS[needKind(target)] : undefined);
 	const nodeLabel = state !== "online" ? `${node.info.name} (${NODE_STATE_LABELS[state]})` : node.info.name;
 	const tooltipText = [attention, agent.where, nodeLabel, homePath(railItemCwd(agent), homeOf(node.info.id))].filter(Boolean).join(" · ");
-	const children = agent.terminal ? childActivities(agent.terminal) : [];
 	const closable = canClosePane(key);
 	const showKillAction = !closable && (!agent.agent || !exited);
 	const scheduleThis = agent.agent && state === "online" ? () => onSchedulePrefetch?.(node.info.id, agent.agent!.agentId) : undefined;
@@ -1997,38 +1995,7 @@ function AgentRow({
 					</RailActionButton>
 				)}
 			</span>
-			{children.length > 0 && <ActivityRows activities={children} parentKey={key} parentLabel={label} now={inbox.now} indent={ACTIVITY_INDENT_PX[indent]} onOpen={() => onAgent(key)} />}
 		</li>
-	);
-}
-
-const ACTIVITY_ROWS = 4;
-
-function ActivityRows({ activities, parentKey, parentLabel, now, indent, onOpen }: { activities: Activity[]; parentKey: string; parentLabel: string; now: number; indent: number; onOpen: () => void }) {
-	const shown = activities.slice(0, ACTIVITY_ROWS);
-	const hidden = activities.length - shown.length;
-	return (
-		<ul aria-label={`${parentLabel}'s background activities`} data-activities={parentKey}>
-			{shown.map((activity) => {
-				const mark: PaneMark = activity.state === "waiting" ? "waiting" : "working";
-				const progress = activity.progress ? `${activity.progress.completed}/${activity.progress.total}` : undefined;
-				return (
-					<li key={`${activity.source}\n${activity.id}`}>
-						<button
-							type="button" className="flex h-6 w-full items-center gap-2 rounded-[6px] pr-2 text-left text-[12px] ws-nav-row"
-							style={{ paddingLeft: indent }} {...tip(`${sanitize(activity.label)} (${markLabel(mark).toLowerCase()})`)} onClick={onOpen}
-							data-sidebar-row={`${parentKey}\nactivity:${activity.source}\n${activity.id}`} data-sidebar-parent={parentKey} data-activity-row={activity.id}
-						>
-							<ThreadGlyph mark={mark} />
-							<span className="min-w-0 flex-1 truncate">{sanitize(activity.label)}</span>
-							{progress && <span className="shrink-0 text-[11px] text-subtle tnum">{progress}</span>}
-							{activity.startedAt !== undefined && <span className="shrink-0 text-[11px] text-subtle tnum">{elapsed(activity.startedAt, now)}</span>}
-						</button>
-					</li>
-				);
-			})}
-			{hidden > 0 && <li className="flex h-5 items-center text-[11px] text-subtle" style={{ paddingLeft: indent + 18 }}>{hidden} more</li>}
-		</ul>
 	);
 }
 

@@ -114,7 +114,7 @@ describe("Memory page", () => {
 		const body = within(article).getByText(/Use the fake server\./);
 		expect([body.textContent, body.className.includes("whitespace-pre-wrap"), article.querySelector("b")]).toEqual(["Use the fake server.\n  Indented line <b>not bold</b>", true, null]);
 		expectTexts(await articleOf("Spec lives in docs", region), ["reference", "No body"]);
-		expect([within(region).queryByText("Old forgotten note"), server.calls.includes(`/api/v1/memory/notes?${new URLSearchParams({ scope: PIKA.key })}`)]).toEqual([null, true]);
+		expect([within(region).queryByText("Old forgotten note"), server.calls.includes(`/api/v1/memory/notes?${new URLSearchParams({ scopeKey: PIKA.key })}`)]).toEqual([null, true]);
 	});
 
 	it("opens a note's revision history, oldest first, including forgets", async () => {

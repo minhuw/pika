@@ -266,11 +266,7 @@ export interface NodesClientOptions {
 }
 
 export interface PaneSessionView {
-	name?: string;
 	cwd: string;
-	model?: string;
-	/** The bridge that reported this session has closed: the session is the last one it saw. */
-	disconnected: boolean;
 }
 
 export interface CoalescedWaiter<T> {

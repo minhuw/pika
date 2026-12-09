@@ -47,7 +47,7 @@ describe("Deck on checkouts", () => {
 		const [repo, server] = [opts.repo ?? baseRepo(), deckServer()];
 		node = await FakeNode.create("node-1");
 		wireFakeNodeRpc(node, {
-			home: DEFAULT_HOME, capabilities: ["checkouts", "term.rename", "pane.unread", ...(opts.capabilities ?? [])], checkouts: [repo],
+			home: DEFAULT_HOME, capabilities: ["terminal", "files", ...(opts.capabilities ?? [])], checkouts: [repo],
 			terminals: opts.terminals ?? [shell("t1", placed(repo, repo.path)), shell("t2", { cwd: "/srv" })],
 			onMessage: (msg, fake) => opts.onMessage?.(msg, fake) === true || msg.type === "fs.list" || msg.type === "git.status",
 		});
@@ -121,7 +121,7 @@ describe("Deck on checkouts", () => {
 		const repo: Checkout = { ...baseRepo(), worktrees: [...baseRepo().worktrees, fix] };
 		const inFix = placed(repo, fix.path);
 		await open({
-			repo, capabilities: ["term.restart"], terminals: [setupTerm("s1", repo, fix.path), setupTerm("s2", repo, fix.path), shell("t3", inFix)],
+			repo, capabilities: ["terminal"], terminals: [setupTerm("s1", repo, fix.path), setupTerm("s2", repo, fix.path), shell("t3", inFix)],
 			onMessage: (msg, fake) => {
 				if (msg.type === "term.restart") return reply(fake, msg.id, { terminal: setupTerm("s9", repo, fix.path) }), true;
 				if (msg.type === "term.create") return reply(fake, msg.id, { terminal: shell("t11", { ...inFix, cols: msg.cols, rows: msg.rows }) }), true;

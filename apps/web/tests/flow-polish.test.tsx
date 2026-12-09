@@ -336,7 +336,7 @@ describe("DraftThreadView & AgentSpawnDialog polish", () => {
 		click("[data-folder-browse]");
 		await waitFor(() => expect(cwdInput.value).toBe("~/code/service"));
 		click("[data-spawn-submit]");
-		await waitFor(() => expect(onSpawn).toHaveBeenCalledWith({ cwd: `${HOME}/code/service`, name: "Build Fix" }));
+		await waitFor(() => expect(onSpawn).toHaveBeenCalledWith({ profile: { kind: "coding", cwd: `${HOME}/code/service` }, name: "Build Fix" }));
 	});
 
 	it("AgentSpawnDialog does not auto-open floating folder suggestions on initial autoFocus until edited or ArrowDown", async () => {
@@ -380,7 +380,7 @@ describe("DraftThreadView & AgentSpawnDialog polish", () => {
 
 	it("AgentRail empty state exposes Clone or create… beside Add Repository… and unifies Add Project menu labels", () => {
 		const cloneCheckout = vi.fn();
-		const ops = { ...makeRailOps({}, ["checkouts", "agent", "terminal", "files"]), can: () => true, cloneCheckout };
+		const ops = { ...makeRailOps({}, ["terminal", "files", "agent"]), can: () => true, cloneCheckout };
 		const { container } = render(
 			<RailHarness nodes={[makeNodeView("mac", [], { home: HOME })]} railNodeOf={() => rail("mac", [])} currentNode="mac" currentPlace="other" ops={ops} wrapper="aside" />,
 		);

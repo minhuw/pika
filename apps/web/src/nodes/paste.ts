@@ -1,5 +1,3 @@
-import type { TerminalInfo } from "./contract";
-
 const BRACKET_START = "\x1b[200~";
 const BRACKET_END = "\x1b[201~";
 const CONTROLS = /[\x00-\x1f\x7f-\x9f]/;
@@ -10,14 +8,6 @@ const SHELL_SAFE = /^[A-Za-z0-9_@%+=:,./-]+$/;
 export function shellQuote(path: string): string {
 	if (SHELL_SAFE.test(path)) return path;
 	return `'${path.replaceAll("'", `'\\''`)}'`;
-}
-
-/**
- * Whether pi itself reads the pane's input: its program status (OSC 7501 `app=pi`, dropped when pi leaves the
- * foreground), or its bridge's open socket.
- */
-export function runsPi(terminal: Pick<TerminalInfo, "status" | "exited">): boolean {
-	return !terminal.exited && (terminal.status?.program?.app === "pi" || terminal.status?.bridgeConnected === true);
 }
 
 export interface PasteTarget {

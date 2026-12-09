@@ -11,12 +11,12 @@ import type {
 } from "../nodes/contract";
 import type { BotDetailData } from "../nodes/workspace/BotsView";
 
-function isoAgo(minutesAgo: number): string {
-	return new Date(Date.now() - minutesAgo * 60_000).toISOString();
+function msAgo(minutesAgo: number): number {
+	return Date.now() - minutesAgo * 60_000;
 }
 
-function isoAhead(minutesAhead: number): string {
-	return new Date(Date.now() + minutesAhead * 60_000).toISOString();
+function msAhead(minutesAhead: number): number {
+	return Date.now() + minutesAhead * 60_000;
 }
 
 export interface DesignBotsFixture {
@@ -77,7 +77,7 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 		hostNodeId: "mac-studio",
 		hostGeneration: 3,
 		previousHostNodeId: "gpu-dev",
-		hostMovedAt: isoAgo(1_920),
+		hostMovedAt: msAgo(1_920),
 		soulMd: RELEASE_SHEPHERD_SOUL,
 		memoryMd: RELEASE_SHEPHERD_MEMORY,
 		hasUndo: true,
@@ -92,18 +92,18 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			timezone: "America/Los_Angeles",
 			targets: ["crates/pika-server", "apps/web/src/nodes"],
 			maxProposalsPerDay: 4,
-			lastRunAt: isoAgo(185),
+			lastRunAt: msAgo(185),
 		},
 		memoryUpkeep: {
 			enabled: true,
 			scheduleSpec: "0 3 * * *",
 			timezone: "UTC",
-			lastRunAt: isoAgo(840),
+			lastRunAt: msAgo(840),
 		},
 		enabled: true,
 		revision: 12,
-		createdAt: isoAgo(18_400),
-		updatedAt: isoAgo(14),
+		createdAt: msAgo(18_400),
+		updatedAt: msAgo(14),
 		openNeedsCount: 2,
 		automationsCount: 2,
 		webhooksCount: 2,
@@ -138,8 +138,8 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 		},
 		enabled: true,
 		revision: 4,
-		createdAt: isoAgo(12_000),
-		updatedAt: isoAgo(260),
+		createdAt: msAgo(12_000),
+		updatedAt: msAgo(260),
 		openNeedsCount: 1,
 		automationsCount: 1,
 		webhooksCount: 0,
@@ -164,8 +164,8 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 		memoryUpkeep: { enabled: true, scheduleSpec: "0 3 * * *", timezone: "UTC" },
 		enabled: false,
 		revision: 2,
-		createdAt: isoAgo(9_600),
-		updatedAt: isoAgo(3_200),
+		createdAt: msAgo(9_600),
+		updatedAt: msAgo(3_200),
 		openNeedsCount: 0,
 		automationsCount: 0,
 		webhooksCount: 0,
@@ -185,10 +185,10 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			cwd: `${home}/Code/pika`,
 			enabled: true,
 			maxTurns: 16,
-			lastRunAt: isoAgo(42),
+			lastRunAt: msAgo(42),
 			lastStatus: "succeeded",
-			createdAt: isoAgo(14_000),
-			updatedAt: isoAgo(42),
+			createdAt: msAgo(14_000),
+			updatedAt: msAgo(42),
 		},
 		{
 			id: "auto_staging_digest",
@@ -201,10 +201,10 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			permissionMode: "read-only",
 			enabled: false,
 			maxTurns: 8,
-			lastRunAt: isoAgo(910),
+			lastRunAt: msAgo(910),
 			lastStatus: "succeeded",
-			createdAt: isoAgo(8_200),
-			updatedAt: isoAgo(300),
+			createdAt: msAgo(8_200),
+			updatedAt: msAgo(300),
 		},
 	];
 
@@ -216,12 +216,12 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			name: "GitHub main push & tags",
 			provider: "github",
 			secretPreview: "whsec_••••9f2a",
-			ingestUrl: "https://pika.example.com/api/webhooks/v1/wh_gh_release_01",
+			ingestUrl: "https://pika.example.com/api/public/webhooks/wh_gh_release_01",
 			eventFilter: { events: ["push", "release"], repos: ["pika-labs/pika"] },
 			enabled: true,
-			createdAt: isoAgo(10_500),
-			updatedAt: isoAgo(30),
-			lastDeliveryAt: isoAgo(2),
+			createdAt: msAgo(10_500),
+			updatedAt: msAgo(30),
+			lastDeliveryAt: msAgo(2),
 		},
 		{
 			id: "wh_pd_alert_02",
@@ -229,11 +229,11 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			name: "Deploy pipeline failure hook",
 			provider: "generic",
 			secretPreview: "whsec_••••41c8",
-			ingestUrl: "https://pika.example.com/api/webhooks/v1/wh_pd_alert_02",
+			ingestUrl: "https://pika.example.com/api/public/webhooks/wh_pd_alert_02",
 			enabled: true,
-			createdAt: isoAgo(4_200),
-			updatedAt: isoAgo(4_200),
-			lastDeliveryAt: isoAgo(310),
+			createdAt: msAgo(4_200),
+			updatedAt: msAgo(4_200),
+			lastDeliveryAt: msAgo(310),
 		},
 	];
 
@@ -248,7 +248,7 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			status: "running",
 			sessionId: "sess_rs_live",
 			summary: "Verifying push 9a00a5a across apps/web and workers/pika-edge…",
-			startedAt: isoAgo(2),
+			startedAt: msAgo(2),
 			finishedAt: null,
 		},
 		{
@@ -263,8 +263,8 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			sessionId: "sess_rs_cron",
 			workerBranch: "bot/release-shepherd/webhook-skew-fix",
 			summary: "All 3 Rust crates + @pika/web gates green. Staged branch bot/release-shepherd/webhook-skew-fix for review.",
-			startedAt: isoAgo(46),
-			finishedAt: isoAgo(42),
+			startedAt: msAgo(46),
+			finishedAt: msAgo(42),
 		},
 		{
 			id: "run_rs_look",
@@ -274,8 +274,8 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			permissionMode: "read-only",
 			status: "failed",
 			error: "Read-only scan timed out after 30s while indexing untracked build artifacts in target/debug.",
-			startedAt: isoAgo(186),
-			finishedAt: isoAgo(185),
+			startedAt: msAgo(186),
+			finishedAt: msAgo(185),
 		},
 		{
 			id: "run_rs_upkeep",
@@ -285,8 +285,8 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			permissionMode: "read-only",
 			status: "succeeded",
 			summary: "Consolidated 7 recent run notes into 2 durable MEMORY.md facts (backup saved for Undo).",
-			startedAt: isoAgo(842),
-			finishedAt: isoAgo(840),
+			startedAt: msAgo(842),
+			finishedAt: msAgo(840),
 		},
 	];
 
@@ -304,7 +304,7 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 				url: "https://github.com/pika-labs/pika/pull/412",
 			},
 			status: "open",
-			createdAt: isoAgo(41),
+			createdAt: msAgo(41),
 		},
 		{
 			id: "need_rs_approval_2",
@@ -315,7 +315,7 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			title: "Ready to cut v0.4.2 release tag once Bots web slice lands",
 			body: "14 commits since v0.4.1. Rust workspace tests, worker clippy, and design-system gates are all green on mac-studio.",
 			status: "open",
-			createdAt: isoAgo(18),
+			createdAt: msAgo(18),
 		},
 		{
 			id: "need_rs_resolved_3",
@@ -326,8 +326,8 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			body: "Prevents lockfile churn between macOS and Linux CI runners.",
 			status: "resolved",
 			resolution: "Merged in commit 4c92d1b",
-			createdAt: isoAgo(1_500),
-			resolvedAt: isoAgo(1_240),
+			createdAt: msAgo(1_500),
+			resolvedAt: msAgo(1_240),
 		},
 	];
 
@@ -340,7 +340,7 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			title: "Should gpu-dev-01 rotate SQLite snapshots weekly instead of daily?",
 			body: "Snapshot directory reached 18.4 GB on /var/lib/pika/backups before the host went to sleep.",
 			status: "open",
-			createdAt: isoAgo(275),
+			createdAt: msAgo(275),
 		},
 	];
 
@@ -356,10 +356,10 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			permissionMode: "read-only",
 			enabled: true,
 			maxTurns: 6,
-			lastRunAt: isoAgo(280),
+			lastRunAt: msAgo(280),
 			lastStatus: "succeeded",
-			createdAt: isoAgo(11_000),
-			updatedAt: isoAgo(280),
+			createdAt: msAgo(11_000),
+			updatedAt: msAgo(280),
 		},
 	];
 
@@ -374,9 +374,9 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 				eventName: "push",
 				deliveryId: "7a1d-90ef-01",
 				status: "dispatched",
-				receivedAt: isoAgo(2),
-				expiresAt: isoAhead(1_438),
-				dispatchedAt: isoAgo(2),
+				receivedAt: msAgo(2),
+				expiresAt: msAhead(1_438),
+				dispatchedAt: msAgo(2),
 			},
 			{
 				id: "deliv_2",
@@ -387,10 +387,10 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 				eventName: "push",
 				deliveryId: "6b90-12aa-44",
 				status: "acked",
-				receivedAt: isoAgo(95),
-				expiresAt: isoAhead(1_345),
-				dispatchedAt: isoAgo(95),
-				ackedAt: isoAgo(94),
+				receivedAt: msAgo(95),
+				expiresAt: msAhead(1_345),
+				dispatchedAt: msAgo(95),
+				ackedAt: msAgo(94),
 			},
 			{
 				id: "deliv_3",
@@ -401,8 +401,8 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 				eventName: "release",
 				deliveryId: "4c10-88be-09",
 				status: "buffered",
-				receivedAt: isoAgo(210),
-				expiresAt: isoAhead(1_230),
+				receivedAt: msAgo(210),
+				expiresAt: msAhead(1_230),
 			},
 			{
 				id: "deliv_4",
@@ -414,8 +414,8 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 				deliveryId: "1f08-bad0-00",
 				status: "rejected",
 				error: "Invalid X-Hub-Signature-256 HMAC digest",
-				receivedAt: isoAgo(520),
-				expiresAt: isoAhead(920),
+				receivedAt: msAgo(520),
+				expiresAt: msAhead(920),
 			},
 		],
 		wh_pd_alert_02: [
@@ -428,10 +428,10 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 				eventName: "deploy.failed",
 				deliveryId: "pd-9921",
 				status: "acked",
-				receivedAt: isoAgo(310),
-				expiresAt: isoAhead(1_130),
-				dispatchedAt: isoAgo(310),
-				ackedAt: isoAgo(309),
+				receivedAt: msAgo(310),
+				expiresAt: msAhead(1_130),
+				dispatchedAt: msAgo(310),
+				ackedAt: msAgo(309),
 			},
 			{
 				id: "deliv_pd_2",
@@ -443,8 +443,8 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 				deliveryId: "pd-8810",
 				status: "expired",
 				error: "Host node remained offline past 24h TTL",
-				receivedAt: isoAgo(1_980),
-				expiresAt: isoAgo(540),
+				receivedAt: msAgo(1_980),
+				expiresAt: msAgo(540),
 			},
 		],
 	};

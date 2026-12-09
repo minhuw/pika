@@ -64,7 +64,7 @@ const makeEntry = (id: string, role: "user" | "assistant", text: string, parentI
 	makeAgentEntry(id, role, text, { parentId });
 
 const createConnectedClient = (agent: AgentInfo, attachEntries: AgentAttachEntry[]) =>
-	connectFakeClient({ nodeId: "n1", capabilities: ["agent", "conversation"], agents: [agent], checkouts: [], attachEntries });
+	connectFakeClient({ nodeId: "n1", capabilities: ["terminal", "files", "agent"], agents: [agent], checkouts: [], attachEntries });
 
 const sendEv = (fake: FakeNode, agent: AgentInfo, seq: number, event: Record<string, unknown>) =>
 	fake.send({ type: "agent.event", agentId: agent.agentId, generation: agent.generation, seq, event } as NodeMessage);

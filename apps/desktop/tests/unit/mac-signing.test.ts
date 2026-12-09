@@ -772,13 +772,13 @@ describe("entitlements.mac.plist and electron-builder configs", () => {
 			const agentShimDir = join(dir, "node_modules", "@pika", "agent-modules");
 			expect(
 				buildMac.writeWorkspacePackageShim({ pkgName: "@pika/agent-modules", stagedPkgDir: resolve(repoRoot, "packages", "agent-modules"), shimDir: agentShimDir, relativePackagesDir: "agent-modules" }),
-			).toMatchObject({ "./manifest": "./manifest.mjs", "./runtime-registry": "./runtime-registry.mjs" });
+			).toMatchObject({ "./manifest": "./manifest.mjs", "./host-context": "./host-context.mjs" });
 			expect(readFileSync(join(agentShimDir, "manifest.mjs"), "utf8")).toBe('export * from "../../../packages/agent-modules/manifest.ts";\n');
-			expect(readFileSync(join(agentShimDir, "runtime-registry.mjs"), "utf8")).toBe('export * from "../../../packages/agent-modules/runtime-registry.ts";\n');
+			expect(readFileSync(join(agentShimDir, "host-context.mjs"), "utf8")).toBe('export * from "../../../packages/agent-modules/host-context.ts";\n');
 			expect(JSON.parse(readFileSync(join(agentShimDir, "package.json"), "utf8"))).toMatchObject({
 				name: "@pika/agent-modules",
 				type: "module",
-				exports: { "./runtime-registry": "./runtime-registry.mjs" },
+				exports: { "./host-context": "./host-context.mjs" },
 			});
 
 			const protocolShimDir = join(dir, "node_modules", "@pika", "protocol");

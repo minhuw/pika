@@ -142,35 +142,39 @@ describe("Strict origin + basePath authorization scope", () => {
 		["ws://127.0.0.1:4123/u/alice/api/v1/node/connect", localAlice, true],
 		["http://127.0.0.1:4123/u/alice2/api/v1/sessions", localAlice, false],
 		["http://127.0.0.1:4123/u/bob/api/v1/sessions", localAlice, false],
-		["http://127.0.0.1:4123/u/alice/api/public/v1/sessions", localAlice, false],
+		["http://127.0.0.1:4123/u/alice/api/public/sessions", localAlice, false],
+		["http://127.0.0.1:4123/u/alice/api/public/webhooks/wh_1", localAlice, false],
 		["http://127.0.0.1:4123/u/alice/auth/client/authorize", localAlice, false],
-		["http://127.0.0.1:4123/u/alice/api/v1/auth/clients/token", localAlice, false],
+		["http://127.0.0.1:4123/u/alice/auth/clients/token", localAlice, false],
 		["http://127.0.0.1:4999/u/alice/api/v1/sessions", localAlice, false],
 		["https://evil.example/u/alice/api/v1/sessions", localAlice, false],
 		["https://127.0.0.1:4123/u/alice/api/v1/sessions", localAlice, false],
 		// Root basePath '/'
 		["https://pika.example.com/api/v1/me", httpsRoot, true],
 		["wss://pika.example.com/api/v1/node/connect", httpsRoot, true],
-		["https://pika.example.com/api/public/v1/statistics", httpsRoot, false],
+		["https://pika.example.com/api/public/statistics", httpsRoot, false],
 		// Double-slash, uppercase, trailing-slash, percent-encoded, excluded routes, userinfo
-		["http://127.0.0.1:4123/u/alice//api/public/v1/sessions", localAlice, false],
+		["http://127.0.0.1:4123/u/alice//api/public/sessions", localAlice, false],
 		["http://127.0.0.1:4123/u/alice//api/v1/sessions", localAlice, true],
-		["http://127.0.0.1:4123/u/alice/api/./public/v1/sessions", localAlice, false],
-		["http://127.0.0.1:4123/u/alice/API/PUBLIC/v1/sessions", localAlice, false],
+		["http://127.0.0.1:4123/u/alice/api/./public/sessions", localAlice, false],
+		["http://127.0.0.1:4123/u/alice/API/PUBLIC/sessions", localAlice, false],
 		["http://127.0.0.1:4123/u/alice/API/V1/LOGIN", localAlice, false],
-		["http://127.0.0.1:4123/u/alice/API/ADMIN/users", localAlice, false],
-		["http://127.0.0.1:4123/u/alice/api/v1/auth/clients/token/", localAlice, false],
+		["http://127.0.0.1:4123/u/alice/API/V1/LOGOUT", localAlice, false],
+		["http://127.0.0.1:4123/u/alice/auth/clients/token/", localAlice, false],
 		["http://127.0.0.1:4123/u/alice/api/v1/login/", localAlice, false],
+		["http://127.0.0.1:4123/u/alice/api/v1/logout/", localAlice, false],
 		["http://127.0.0.1:4123/u/alice/auth/client/authorize/", localAlice, false],
-		["http://127.0.0.1:4123/u/alice/api%2fpublic%2fv1/sessions", localAlice, false],
+		["http://127.0.0.1:4123/u/alice/api%2fpublic/sessions", localAlice, false],
 		["http://127.0.0.1:4123/u/alice/%2e%2e/api/v1/me", localAlice, false],
-		["http://127.0.0.1:4123/u/alice/api/pair/v1/start", localAlice, false],
-		["http://127.0.0.1:4123/u/alice/api/admin/gc", localAlice, false],
-		["http://127.0.0.1:4123/u/alice/api/node/v1/connect", localAlice, false],
-		["http://127.0.0.1:4123/u/alice/api/relay/v1/rooms", localAlice, false],
+		["http://127.0.0.1:4123/u/alice/api/node/ws", localAlice, false],
+		["http://127.0.0.1:4123/u/alice/api/node/join", localAlice, false],
+		["http://127.0.0.1:4123/u/alice/api/node/ingest/batch", localAlice, false],
+		["http://127.0.0.1:4123/u/alice/api/node/sync/bots", localAlice, false],
+		["http://127.0.0.1:4123/u/alice/api/node/agent/memory", localAlice, false],
+		["http://127.0.0.1:4123/u/alice/__internal/tail-ingest", localAlice, false],
 		["http://user:pass@127.0.0.1:4123/u/alice/api/v1/me", localAlice, false],
 		["https://pika.example.com/u/alice/api/v1/me", { origin: "https://user:pass@pika.example.com", basePath: "/u/alice" }, false],
-		// ?v=2 strict query lock on /api/v1/node/connect & v2 relay/join exclusions
+		// ?v=2 strict query lock on /api/v1/node/connect & node namespace exclusions
 		["wss://pika.example.com/u/alice/api/v1/node/connect", httpsAlice, true],
 		["wss://pika.example.com/u/alice/api/v1/node/connect?v=2", httpsAlice, true],
 		["ws://127.0.0.1:4123/api/v1/node/connect?v=2", localRoot, true],
@@ -182,8 +186,8 @@ describe("Strict origin + basePath authorization scope", () => {
 		["wss://pika.example.com/u/alice/api/v1/node/connect?v=2#frag", httpsAlice, false],
 		["wss://evil.example/u/alice/api/v1/node/connect?v=2", httpsAlice, false],
 		["wss://pika.example.com/u/bob/api/v1/node/connect?v=2", httpsAlice, false],
-		["wss://pika.example.com/u/alice/api/relay/v2/connect", httpsAlice, false],
-		["https://pika.example.com/u/alice/api/v1/nodes/join", httpsAlice, false],
+		["wss://pika.example.com/u/alice/api/node/ws", httpsAlice, false],
+		["https://pika.example.com/u/alice/api/node/join", httpsAlice, false],
 		["https://pika.example.com/u/alice/api/v1/sessions?limit=50", httpsAlice, true],
 		["https://pika.example.com/u/alice/api/v1/telemetry?days=30", httpsAlice, true],
 	])("isAuthorizedPikaUrl(%s) -> %s", (url, target, expected) => {
@@ -370,7 +374,7 @@ describe("PkcePairingController DoS isolation & cancel handling", () => {
 	it("returns 400 on malformed HTTP requests without aborting active pairing", async () => {
 		const token = `pko_${"x".repeat(43)}`;
 		const srv = await startTestHttpServer((req, res) => {
-			if (req.url === "/api/v1/auth/clients/token" && req.method === "POST") {
+			if (req.url === "/auth/clients/token" && req.method === "POST") {
 				res.writeHead(200, { "content-type": "application/json" });
 				return void res.end(JSON.stringify({ id: "c-1", name: "pika Desktop", token }));
 			}
@@ -415,7 +419,7 @@ describe("PkcePairingController DoS isolation & cancel handling", () => {
 		let revokedAuth: string | undefined;
 		let tokenDelayMs = 250;
 		const srv = await startTestHttpServer((req, res) => {
-			if (req.url === "/api/v1/auth/clients/token" && req.method === "POST") {
+			if (req.url === "/auth/clients/token" && req.method === "POST") {
 				const timer = setTimeout(() => {
 					if (!res.writableEnded) {
 						res.writeHead(200, { "content-type": "application/json" });
@@ -463,7 +467,7 @@ describe("PkcePairingController DoS isolation & cancel handling", () => {
 			const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
 				const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 				const resp = await realFetch(input, init);
-				if (urlStr.endsWith("/api/v1/auth/clients/token")) {
+				if (urlStr.endsWith("/auth/clients/token")) {
 					const origJson = resp.json.bind(resp);
 					resp.json = async () => {
 						ctrl.cancel();
@@ -603,7 +607,7 @@ describe("DesktopStateController setServerUrl + concurrent startPairing race", (
 				res.writeHead(200, { "content-type": "application/json" });
 				return void res.end(JSON.stringify({ authenticated: false, passwordRequired: true, authMode: "password" }));
 			}
-			if (req.url === "/api/v1/auth/clients/token" && req.method === "POST") {
+			if (req.url === "/auth/clients/token" && req.method === "POST") {
 				res.writeHead(200, { "content-type": "application/json" });
 				return void res.end(JSON.stringify({ id: "c-valid", name: "pika Desktop", token: mintedToken }));
 			}
@@ -715,7 +719,7 @@ describe("setupNetworkAuth CORS & bearer injection for packaged app://pika and u
 		let seenTokenBody = "";
 		const srv = await startTestHttpServer((req, res) => {
 			if (req.url === "/api/v1/me") return void res.writeHead(401).end();
-			if (req.url === "/api/v1/auth/clients/token" && req.method === "POST") {
+			if (req.url === "/auth/clients/token" && req.method === "POST") {
 				req.on("data", (chunk) => (seenTokenBody += String(chunk)));
 				req.on("end", () => {
 					res.writeHead(200, { "content-type": "application/json" });

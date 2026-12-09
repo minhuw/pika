@@ -355,7 +355,7 @@ export class PikaApi {
 
 	/** Absolute URL path (with origin when configured) of a read API route, e.g. `url("sessions")`. */
 	url(path: string, params: Params = {}): string {
-		return this.fullUrl(withBase(this.base, `${this.publicView ? "api/public/v1" : "api/v1"}/${path.replace(/^\/+/, "")}`) + query(params));
+		return this.fullUrl(withBase(this.base, `${this.publicView ? "api/public" : "api/v1"}/${path.replace(/^\/+/, "")}`) + query(params));
 	}
 
 	private request<T>(path: string, params: Params = {}, init?: RequestInit): Promise<T> {
@@ -590,8 +590,8 @@ export class PikaApi {
 	}
 
 	/** The scope's live notes in index order; owner only. */
-	memoryNotes(scope: string): Promise<{ notes: MemoryNote[] }> {
-		return this.request("memory/notes", { scope });
+	memoryNotes(scopeKey: string): Promise<{ notes: MemoryNote[] }> {
+		return this.request("memory/notes", { scopeKey });
 	}
 
 	/** The note's saves, forgets, and reverts, oldest first; owner only. */
@@ -600,8 +600,8 @@ export class PikaApi {
 	}
 
 	/** The scope's dream batches, newest first; owner only. */
-	memoryBatches(scope: string): Promise<{ batches: MemoryBatch[] }> {
-		return this.request("memory/batches", { scope });
+	memoryBatches(scopeKey: string): Promise<{ batches: MemoryBatch[] }> {
+		return this.request("memory/batches", { scopeKey });
 	}
 
 	/**

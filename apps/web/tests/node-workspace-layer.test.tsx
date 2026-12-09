@@ -105,9 +105,8 @@ describe("the WebGL renderer", () => {
 });
 
 describe("pane marks & setup footer", () => {
-	it("pane marks say waiting, working, done, an error exit, or a plain exit; a tab shows its loudest pane", () => {
-		const st = (state: "waiting" | "busy" | "idle", unread = false): Partial<TerminalInfo> => ({ status: { state, bridgeConnected: false, unread } });
-		for (const [more, want] of [[st("waiting"), "waiting"], [st("busy"), "working"], [st("idle", true), "done"], [{ exited: { code: 2, signal: null } }, "error"], [{ exited: { code: null, signal: "SIGHUP" } }, "exited"], [{ exited: { code: 0, signal: null } }, "exited"]] as [Partial<TerminalInfo>, string][]) expect(paneMark(makeTerminal("t", more))).toBe(want);
+	it("pane marks say done (unread), idle, an error exit, or a plain exit; a tab shows its loudest pane", () => {
+		for (const [more, want] of [[{ unread: true }, "done"], [{ unread: false }, "idle"], [{ exited: { code: 2, signal: null } }, "error"], [{ exited: { code: null, signal: "SIGHUP" } }, "exited"], [{ exited: { code: 0, signal: null } }, "exited"]] as [Partial<TerminalInfo>, string][]) expect(paneMark(makeTerminal("t", more))).toBe(want);
 		expect([strongestMark(["idle", "done", "waiting", "working"]), strongestMark(["idle", "working"])]).toEqual(["waiting", "working"]);
 	});
 	it("setup footer says a script finished, failed with its code, or was stopped by a signal", () => {

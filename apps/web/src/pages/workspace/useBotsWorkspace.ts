@@ -25,14 +25,14 @@ import { errorMessage } from "./store";
 function mergeByIdDesc<T extends { id: string }>(
 	primary: readonly T[],
 	incoming: readonly T[],
-	timeOf: (item: T) => string,
+	timeOf: (item: T) => number,
 	cap: number,
 ): T[] {
 	const map = new Map<string, T>();
 	for (const item of primary) map.set(item.id, item);
 	for (const item of incoming) map.set(item.id, item);
 	return [...map.values()]
-		.sort((a, b) => Date.parse(timeOf(b)) - Date.parse(timeOf(a)) || b.id.localeCompare(a.id))
+		.sort((a, b) => timeOf(b) - timeOf(a) || b.id.localeCompare(a.id))
 		.slice(0, cap);
 }
 
@@ -63,9 +63,9 @@ export function mergeBotNeeds(
 			continue;
 		}
 		if (existingFinal && incomingFinal) {
-			const existingResolvedMs = existing.resolvedAt ? Date.parse(existing.resolvedAt) : 0;
-			const incomingResolvedMs = item.resolvedAt ? Date.parse(item.resolvedAt) : 0;
-			if (Number.isFinite(incomingResolvedMs) && incomingResolvedMs > (Number.isFinite(existingResolvedMs) ? existingResolvedMs : 0)) {
+			const existingResolvedMs = typeof existing.resolvedAt === "number" && Number.isFinite(existing.resolvedAt) ? existing.resolvedAt : 0;
+			const incomingResolvedMs = typeof item.resolvedAt === "number" && Number.isFinite(item.resolvedAt) ? item.resolvedAt : 0;
+			if (incomingResolvedMs > existingResolvedMs) {
 				map.set(item.id, item);
 			}
 			continue;
@@ -73,7 +73,7 @@ export function mergeBotNeeds(
 		map.set(item.id, item);
 	}
 	return [...map.values()]
-		.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id.localeCompare(a.id))
+		.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
 		.slice(0, cap);
 }
 
@@ -86,8 +86,8 @@ export interface UseBotsWorkspaceParams {
 
 /**
  * Coordinates server-authoritative Bots HTTP state (`/api/v1/bots/*`) with live node E2E events
- * (`bot.updated`, `bot.run.updated`, `bot.need.updated`) and node RPC actions (`bot.chat.spawn`,
- * `bot.run.trigger`, `bot.run.stop`).
+ * (`bot.updated`, `bot.run.updated`, `bot.need.updated`) and node RPC actions (`agent.spawn` with
+ * `profile: { kind: "bot", botId }`, `bot.run.trigger`, `bot.run.stop`).
  */
 export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorkspaceParams) {
 	const [bots, setBots] = useState<BotRecord[]>([]);
@@ -465,8 +465,11 @@ export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorks
 			setError(null);
 			const res = await client.spawnBotChatDetailed(nodeId, {
 				botId,
-				message: input.message,
-				...(input.images && input.images.length > 0 ? { images: input.images } : {}),
+				autoAttach: true,
+				initialPrompt: {
+					message: input.message,
+					...(input.images && input.images.length > 0 ? { images: input.images } : {}),
+				},
 				...(input.provider ? { provider: input.provider } : {}),
 				...(input.model ? { model: input.model } : {}),
 				...(input.thinking ? { thinking: input.thinking } : {}),

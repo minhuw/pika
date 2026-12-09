@@ -129,7 +129,7 @@ describe("after deleting a session", () => {
 describe("public pages", () => {
 	it("offer no hiding or deletion, even for a session marked hidden", async () => {
 		const source = createFakeServer({ sessions: family(0, "t1") });
-		renderApp("/public/s/t1", (input, init) => source.fetch(String(input).replace(/^\/api\/public\/v1\//, "/api/v1/"), init));
+		renderApp("/public/s/t1", (input, init) => source.fetch(String(input).replace(/^\/api\/public\//, "/api/v1/"), init));
 		expect([
 			Boolean(await findFixH1(firstRender)), screen.queryByRole("button", { name: "Session actions" }),
 			screen.queryByRole("button", { name: /Hide from public|Show in public|Delete/ }), document.querySelector("[data-hidden-badge]"), screen.queryByText("Hidden from public"),

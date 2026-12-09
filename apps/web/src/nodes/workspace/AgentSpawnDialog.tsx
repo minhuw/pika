@@ -58,7 +58,7 @@ export function AgentSpawnDialog({
 		const trimmedName = name.trim();
 		const trimmedProvider = (provider ?? "").trim();
 		const trimmedModel = (model ?? "").trim();
-		const trimmedThinking = activeModelMeta?.reasoning === false ? "" : (thinking ?? "").trim();
+		const effectiveThinking: AgentThinkingLevel | undefined = activeModelMeta?.reasoning === false ? undefined : thinking;
 		const validationError = !expanded
 			? "Working directory must be an absolute path or start with ~."
 			: trimmedName.length > LIMITS.maxAgentName
@@ -69,9 +69,7 @@ export function AgentSpawnDialog({
 						? "Provider must start with an alphanumeric character (no leading '-')."
 						: trimmedModel && !IDENT_RE.test(trimmedModel)
 							? "Model must start with an alphanumeric character (no leading '-')."
-							: trimmedThinking && !IDENT_RE.test(trimmedThinking)
-								? "Thinking level must start with an alphanumeric character."
-								: undefined;
+							: undefined;
 		if (validationError) {
 			setError(validationError);
 			return;
@@ -80,11 +78,11 @@ export function AgentSpawnDialog({
 		setError(undefined);
 		try {
 			await onSpawn({
-				cwd: expanded!.length > 1 ? expanded!.replace(/\/+$/, "") : expanded!,
+				profile: { kind: "coding", cwd: expanded!.length > 1 ? expanded!.replace(/\/+$/, "") : expanded! },
 				...(trimmedName ? { name: trimmedName } : {}),
 				...(trimmedProvider ? { provider: trimmedProvider } : {}),
 				...(trimmedModel ? { model: trimmedModel } : {}),
-				...(trimmedThinking ? { thinking: trimmedThinking } : {}),
+				...(effectiveThinking ? { thinking: effectiveThinking } : {}),
 				...(serviceTier ? { serviceTier } : {}),
 			});
 		} catch (failure) {

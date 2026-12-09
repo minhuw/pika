@@ -22,7 +22,7 @@ function Tracker({ api, guest = false }: { api: PikaApi; guest?: boolean }) {
 const publicFetch = (source: ReturnType<typeof createFakeServer>, calls?: { url: string; init?: RequestInit }[]): typeof fetch => async (input, init) => {
 	const url = String(input);
 	calls?.push({ url, init });
-	return url === "/api/public/v1/visitor-view" ? new Response(null, { status: 204 }) : source.fetch(url.replace("/api/public/v1/", "/api/v1/"), init);
+	return url === "/api/public/visitor-view" ? new Response(null, { status: 204 }) : source.fetch(url.replace("/api/public/", "/api/v1/"), init);
 };
 const renderOrigins = (body: unknown, status = 200) => renderWithApi(<VisitorOriginsSection />, async () => jsonResponse(body, status));
 
@@ -30,7 +30,7 @@ describe("public visitor tracking", () => {
 	it("sends a gallery view from the real public layout without fetching owner analytics", async () => {
 		const calls: { url: string; init?: RequestInit }[] = [];
 		renderApp("/public?project=pika", publicFetch(createFakeServer({}), calls));
-		await waitFor(() => expect(calls.some((c) => c.url === "/api/public/v1/visitor-view")).toBe(true));
+		await waitFor(() => expect(calls.some((c) => c.url === "/api/public/visitor-view")).toBe(true));
 		expect([JSON.parse(String(calls.find((c) => c.url.endsWith("visitor-view"))?.init?.body)), calls.some((c) => c.url.includes("visitor-origins"))]).toEqual([{ page: "gallery", project: "pika" }, false]);
 	});
 	it("tracks meaningful navigation once under strict effects, with anonymous base-aware requests and harmless failures", async () => {
@@ -39,7 +39,7 @@ describe("public visitor tracking", () => {
 		render(<StrictMode><MemoryRouter initialEntries={["/public"]}><Tracker api={api} /></MemoryRouter></StrictMode>);
 		for (const p of paths) fireEvent.click(screen.getByRole("link", { name: p }));
 		await waitFor(() => expect(calls).toHaveLength(6));
-		expect([calls.map((c) => JSON.parse(String(c.init?.body))), calls.every((c) => c.url === "/pika/api/public/v1/visitor-view" && c.init?.credentials === "omit" && c.init?.method === "POST")])
+		expect([calls.map((c) => JSON.parse(String(c.init?.body))), calls.every((c) => c.url === "/pika/api/public/visitor-view" && c.init?.credentials === "omit" && c.init?.method === "POST")])
 			.toEqual([[{ page: "gallery" }, { page: "gallery", project: "pika" }, { page: "gallery", project: "other" }, { page: "session", sessionId: "a.b" }, { page: "gallery" }, { page: "session", sessionId: "a/b" }], true]);
 	});
 	it("excludes the marked owner guest view", () => {

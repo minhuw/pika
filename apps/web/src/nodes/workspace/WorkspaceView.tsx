@@ -470,7 +470,7 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 			const ch = view.channel as { state?: { kind?: string }; request?: (type: string, body: Record<string, unknown>) => Promise<unknown> } | undefined;
 			if (ch?.state?.kind === "ready" && typeof ch.request === "function") {
 				try {
-					void Promise.resolve(ch.request("agent.set_service_tier", { agentId, serviceTier: tier })).catch(() => {});
+					void Promise.resolve(ch.request("agent.command", { agentId, command: { type: "set_service_tier", serviceTier: tier } })).catch(() => {});
 				} catch {}
 			}
 		},

@@ -166,19 +166,16 @@ export function deriveBotSlug(name: string): string {
 	return cleaned;
 }
 
-export function formatIsoAgo(iso: string | null | undefined, now = Date.now()): string {
-	if (!iso) return "";
-	const parsed = Date.parse(iso);
-	if (!Number.isFinite(parsed)) return "";
-	return shortAgo(parsed, now);
+export function formatTimeAgo(ms: number | null | undefined, now = Date.now()): string {
+	if (typeof ms !== "number" || !Number.isFinite(ms)) return "";
+	return shortAgo(ms, now);
 }
 
-export function formatRunDuration(startedAt: string, finishedAt?: string | null): string | undefined {
-	if (!finishedAt) return undefined;
-	const start = Date.parse(startedAt);
-	const end = Date.parse(finishedAt);
-	if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return undefined;
-	const sec = Math.max(0, Math.round((end - start) / 1000));
+export function formatRunDuration(startedAt: number, finishedAt?: number | null): string | undefined {
+	if (typeof finishedAt !== "number" || !Number.isFinite(startedAt) || !Number.isFinite(finishedAt) || finishedAt < startedAt) {
+		return undefined;
+	}
+	const sec = Math.max(0, Math.round((finishedAt - startedAt) / 1000));
 	if (sec < 60) return `${sec}s`;
 	const min = Math.floor(sec / 60);
 	const rem = sec % 60;

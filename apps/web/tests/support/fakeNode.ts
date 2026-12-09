@@ -104,7 +104,7 @@ export class FakeNode {
 			activeRuns: 0,
 			role: "admin",
 			protocolVersion: 1,
-			capabilities: ["terminal", "files", "status"],
+			capabilities: ["terminal", "files"],
 			limits: { maxRecordBytes: 1 << 20, maxSnapshotBytes: 512 << 10, maxReadBytes: 512 << 10, maxUploadBytes: 256 << 20, maxUploadChunkBytes: 512 << 10 },
 		};
 	}

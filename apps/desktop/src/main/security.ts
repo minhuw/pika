@@ -4,17 +4,12 @@ import { dirname, posix } from "node:path";
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"]);
 const EXCLUDED_REL_PREFIXES = [
-	"/auth/client/authorize",
-	"/api/v1/auth/clients/token",
-	"/api/v1/nodes/join",
+	"/auth",
+	"/api/node",
+	"/api/public/webhooks",
 	"/api/v1/login",
-	"/api/ingest",
-	"/api/agent",
-	"/api/relay/v1",
-	"/api/relay/v2",
-	"/api/node/v1",
-	"/api/pair/v1",
-	"/api/admin",
+	"/api/v1/logout",
+	"/__internal",
 ] as const;
 const NODE_CONNECT_REL_PATH = "/api/v1/node/connect";
 
@@ -107,13 +102,13 @@ const canonicalRel = (rel: string): string => rel.replace(/\/+$/, "").toLowerCas
 
 function isExcludedRelPath(rel: string, allowPublicApi: boolean): boolean {
 	const p = canonicalRel(rel);
-	if (!allowPublicApi && (p === "/api/public/v1" || p.startsWith("/api/public/v1/"))) return true;
+	if (!allowPublicApi && (p === "/api/public" || p.startsWith("/api/public/"))) return true;
 	return EXCLUDED_REL_PREFIXES.some((prefix) => p === prefix || p.startsWith(`${prefix}/`));
 }
 
 /**
  * Matches only requests targeting `<PIKA_ORIGIN><basePath>/*` for owner-authenticated routes.
- * Rejects sibling prefixes, `/api/public/v1/*`, PKCE/node/relay/admin endpoints, credentials, and traversal.
+ * Rejects sibling prefixes, `/api/public/*`, `/api/node/*`, `/auth/*`, login/logout, credentials, and traversal.
  */
 export function isAuthorizedPikaUrl(
 	rawUrl: string,

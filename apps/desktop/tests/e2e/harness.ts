@@ -624,7 +624,7 @@ export async function startMockNodeHub(opts: {
 					activeRuns: 0,
 					protocolVersion: 1,
 					role: "admin",
-					capabilities: ["terminal", "agent", "browser", "models", "checkouts", "diagnostics"],
+					capabilities: ["terminal", "files", "agent", "bots", "browser", "desktop", "rtc"],
 					limits: { maxRecordBytes: 1024 * 1024, maxSnapshotBytes: 2 * 1024 * 1024, maxReadBytes: 512 * 1024, maxUploadBytes: 50 * 1024 * 1024, maxUploadChunkBytes: 256 * 1024 },
 				});
 			} else if (body.t === "rec") {

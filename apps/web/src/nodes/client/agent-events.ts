@@ -7,7 +7,6 @@ import {
 	type AgentSlashCommand,
 	type Checkout,
 	type NodeEvent,
-	type PaneView,
 	type Results,
 	type SessionEntryRecord,
 	sanitize,
@@ -728,16 +727,9 @@ export function applyTerminalOrNodeEvent(
 			reprojectTerminals(entry);
 			callbacks.emit();
 			return true;
-		case "pane.status": {
-			const status: PaneView | undefined = event.status ?? undefined;
-			update(event.terminalId, (info) => {
-				const next = { ...info };
-				if (status) next.status = status;
-				else delete next.status;
-				return next;
-			});
+		case "pane.unread":
+			update(event.terminalId, (info) => ({ ...info, unread: event.unread }));
 			return true;
-		}
 		case "term.title":
 			update(event.terminalId, (info) => ({ ...info, title: sanitize(event.title) }));
 			return true;

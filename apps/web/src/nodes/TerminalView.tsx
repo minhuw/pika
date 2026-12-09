@@ -14,7 +14,7 @@ import { documentFonts, followFonts, MONO_FONT_FAMILY } from "./fonts";
 import { claimsSize, splitInput } from "./input";
 import { IS_MAC, isFindKey, LINK_MODIFIER } from "./keys";
 import { cellRange, findPaths, PathChecker, resolvePath, type CellText, type PathMatch } from "./links";
-import { clipboardImage, pasteText, runsPi } from "./paste";
+import { clipboardImage, pasteText } from "./paste";
 import { swallowQueries } from "./queries";
 import { WebglRenderer, type Renderer } from "./renderer";
 import { onSettled, whenSettled } from "./resize-gate";
@@ -274,7 +274,7 @@ export function TerminalView({
 		/** Where relative paths start: the shell's OSC 7 when it sends one, else `paneCwd`, asked at most every 2 s. */
 		const cwdNow = (): Promise<string> => {
 			const info = latest.current.terminal;
-			if (reportedCwd.current && !info.status?.bridgeConnected) return Promise.resolve(reportedCwd.current);
+			if (reportedCwd.current) return Promise.resolve(reportedCwd.current);
 			const now = Date.now();
 			if (!asked || now - asked.at > 2_000) asked = { at: now, cwd: paneCwd((type, params) => channel.request(type, params), info) };
 			return asked.cwd;
@@ -671,7 +671,7 @@ export function TerminalView({
 			});
 			const term = termRef.current;
 			if (abort.signal.aborted || !term || latest.current.terminal.exited) return;
-			sendInput.current(pasteText(done.map((item) => item.path), { bracketed: term.modes.bracketedPasteMode, pi: runsPi(latest.current.terminal) }));
+			sendInput.current(pasteText(done.map((item) => item.path), { bracketed: term.modes.bracketedPasteMode, pi: false }));
 			term.focus();
 		} catch (error) {
 			if (!(error instanceof UploadCancelled)) setUploadError(messageOf(error));

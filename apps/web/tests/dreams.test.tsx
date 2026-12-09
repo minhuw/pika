@@ -9,6 +9,7 @@ const USER: MemoryScope = { key: "user", kind: "user", label: "user" };
 const PIKA: MemoryScope = { key: "repo:https://github.com/acme/pika", kind: "project", label: "pika" };
 const QUIET: MemoryScope = { key: "local:quiet@00000000-0000-4000-8000-000000000001", kind: "project", label: "quiet" };
 const DEVICE = "00000000-0000-4000-8000-000000000001";
+const scopeApiQs = (s: MemoryScope) => String(new URLSearchParams({ scopeKey: s.key }));
 const scopeQs = (s: MemoryScope) => String(new URLSearchParams({ scope: s.key }));
 const PIKA_PATH = `/memory?${scopeQs(PIKA)}`;
 
@@ -104,7 +105,7 @@ describe("Memory page dreams", () => {
 			expect(found.length).toBeGreaterThan(0);
 			return found;
 		});
-		expect([rows.map((i) => i.getAttribute("data-memory-batch")), server.calls.includes(`/api/v1/memory/batches?${scopeQs(PIKA)}`)]).toEqual([["b-new", "b-conflict", "b-old"], true]);
+		expect([rows.map((i) => i.getAttribute("data-memory-batch")), server.calls.includes(`/api/v1/memory/batches?${scopeApiQs(PIKA)}`)]).toEqual([["b-new", "b-conflict", "b-old"], true]);
 
 		const [newest, manual] = rows;
 		expect([
@@ -189,6 +190,6 @@ describe("Memory page dreams", () => {
 	it("says when a scope has no dreams", async () => {
 		const server = openDreams(`/memory?${scopeQs(QUIET)}`);
 		const region = await dreams();
-		expect([Boolean((await within(region).findByText("No dreams")).closest("[data-state=empty]")), within(region).queryByRole("button"), server.calls.includes(`/api/v1/memory/batches?${scopeQs(QUIET)}`)]).toEqual([true, null, true]);
+		expect([Boolean((await within(region).findByText("No dreams")).closest("[data-state=empty]")), within(region).queryByRole("button"), server.calls.includes(`/api/v1/memory/batches?${scopeApiQs(QUIET)}`)]).toEqual([true, null, true]);
 	});
 });

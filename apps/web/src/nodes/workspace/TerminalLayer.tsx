@@ -123,7 +123,7 @@ const LayerItem = memo(function LayerItem({
 	}, [registry, node, id]);
 
 	const visible = box !== null && box.width >= 1 && box.height >= 1;
-	const unread = terminal.status?.unread === true;
+	const unread = terminal.unread === true;
 
 	const handle = useCallback(
 		(commands: TerminalHandle | null) => {

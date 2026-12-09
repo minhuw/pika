@@ -77,7 +77,7 @@ async function createConnectedClient(options: { agents: AgentInfo[]; onMessage?:
 	const res = await connectFakeClient({
 		nodeId: "node-1",
 		pairFlow: true,
-		capabilities: ["agent", "conversation"],
+		capabilities: ["terminal", "files", "agent"],
 		checkouts: [],
 		agents: options.agents,
 		onMessage: options.onMessage,

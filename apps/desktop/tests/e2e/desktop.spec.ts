@@ -424,8 +424,9 @@ test("7. Preload surface hides __pikaPreloadBridge and WebSocketBridge enforces 
 		`ws://127.0.0.1:${pikaPort}/u/bob/api/v1/node/connect?v=2`,
 		`ws://127.0.0.1:${pikaPort}/u/alice/api/v1/node/connect?v=3`,
 		`ws://127.0.0.1:${pikaPort}/u/alice/api/v1/node/connect?v=2#frag`,
-		`ws://127.0.0.1:${pikaPort}/u/alice/api/public/v1/stream`,
-		`ws://127.0.0.1:${pikaPort}/u/alice//api/public/v1/stream`,
+		`ws://127.0.0.1:${pikaPort}/u/alice/api/public/stream`,
+		`ws://127.0.0.1:${pikaPort}/u/alice//api/public/stream`,
+		`ws://127.0.0.1:${pikaPort}/u/alice/api/node/ws`,
 		`wss://127.0.0.1:${pikaPort}/u/alice/api/v1/node/connect?v=2`,
 	];
 
@@ -513,7 +514,7 @@ test("9. Live fetch exclusion hardening (//, case, trailing /, %2f) & authMode=n
 			const u = new URL(url, "http://127.0.0.1");
 			return void res.writeHead(302, { location: `${u.searchParams.get("redirect_uri")}?code=mock-code&state=${encodeURIComponent(u.searchParams.get("state")!)}` }).end();
 		}
-		if (url === "/u/alice/api/v1/auth/clients/token" && req.method === "POST") {
+		if (url === "/u/alice/auth/clients/token" && req.method === "POST") {
 			return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "mock-id", name: "pika Desktop", token: mockToken }));
 		}
 		res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ items: [] }));
@@ -525,13 +526,15 @@ test("9. Live fetch exclusion hardening (//, case, trailing /, %2f) & authMode=n
 	await completeRedirectPairing(desktop1);
 
 	const excludedRelPaths = [
-		"//api/public/v1/sessions",
-		"/API/PUBLIC/v1/sessions",
-		"/api/v1/auth/clients/token/",
-		"/api/v1/nodes/join",
-		"/api/relay/v2/connect",
+		"//api/public/sessions",
+		"/API/PUBLIC/sessions",
+		"/api/public/webhooks/wh_1",
+		"/auth/clients/token/",
+		"/api/node/join",
+		"/api/node/ws",
 		"/api/v1/login/",
-		"/api%2fpublic%2fv1/sessions",
+		"/api/v1/logout/",
+		"/api%2fpublic/sessions",
 	];
 	recorded.length = 0;
 	await desktop1.page.evaluate(async ([base, paths]) => {
@@ -725,10 +728,10 @@ test("12. RFC-004 fresh localJoinTicket join, direct 0600 local admin clients.js
 				sawLocalJoinTicketParam = u.searchParams.get("local_join_ticket") === "1";
 				return void res.writeHead(302, { location: `${u.searchParams.get("redirect_uri")}?code=local-join-code&state=${encodeURIComponent(u.searchParams.get("state")!)}` }).end();
 			}
-			if (url === "/api/v1/auth/clients/token" && req.method === "POST") {
+			if (url === "/auth/clients/token" && req.method === "POST") {
 				return void json({ id: "desktop-client-1", name: "pika Desktop", token: mockPko, localJoinTicket: mockPkt });
 			}
-			if (url === "/api/v1/nodes/join" && req.method === "POST") {
+			if (url === "/api/node/join" && req.method === "POST") {
 				joinPayload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { ticket?: string; nodePublicKey?: string; signature?: string };
 				return void json({
 					nodeId: "22222222-2222-4222-8222-222222222222",
@@ -748,7 +751,7 @@ test("12. RFC-004 fresh localJoinTicket join, direct 0600 local admin clients.js
 	await completeRedirectPairing(desktop);
 
 	expect(sawLocalJoinTicketParam).toBe(true);
-	await waitFor(() => joinPayload !== null, 10_000, "POST /api/v1/nodes/join redemption");
+	await waitFor(() => joinPayload !== null, 10_000, "POST /api/node/join redemption");
 	expect(joinPayload!.ticket).toBe(mockPkt);
 	expect(typeof joinPayload!.nodePublicKey).toBe("string");
 	expect(typeof joinPayload!.signature).toBe("string");
@@ -831,13 +834,15 @@ test("13. RFC-004/005 mock-hub flows: ?v=2 WS, CloneCheckoutDialog, ModelsPanel,
 					return await reply({ agents: agentSpawned ? [spawnedAgent] : [] }), true;
 				case "agent.models":
 					return await reply({ providers: [] }), true;
-				case "agent.spawn":
+				case "agent.spawn": {
 					agentSpawned = true;
-					spawnedAgent.cwd = String(msg.cwd ?? "/home/mock/repo");
+					const profile = msg.profile as { kind?: string; cwd?: string } | undefined;
+					spawnedAgent.cwd = String(profile?.cwd ?? "/home/mock/repo");
 					spawnedAgent.name = typeof msg.name === "string" ? msg.name : "Mock Agent";
 					await reply({ agent: spawnedAgent });
 					await emit({ type: "agent.created", agent: spawnedAgent });
 					return true;
+				}
 				case "agent.command":
 					return await reply({ response: { command: (msg.command as { type?: string } | undefined)?.type ?? "prompt" } }), true;
 				case "agent.attach":

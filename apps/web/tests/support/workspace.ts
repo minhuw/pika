@@ -195,7 +195,7 @@ export function makeNodeView(
 						activeRuns: 0,
 						role: "admin",
 						protocolVersion: 1,
-						capabilities: opts.capabilities ?? ["agent", "checkouts", "conversation", "files"],
+						capabilities: opts.capabilities ?? ["terminal", "files", "agent"],
 						limits: {
 							maxRecordBytes: 1_000_000,
 							maxSnapshotBytes: 1_000_000,
@@ -360,7 +360,7 @@ export function wireFakeNodeRpc(fake: FakeNode, options: FakeNodeRpcOptions = {}
 		home,
 		...(options.role ? { role: options.role } : {}),
 		...(options.clientRole ? { clientRole: options.clientRole } : {}),
-		capabilities: [...new Set([...baseWelcome().capabilities, ...(options.capabilities ?? ["agent", "checkouts", "conversation"])])],
+		capabilities: [...new Set([...baseWelcome().capabilities, ...(options.capabilities ?? ["agent"])])],
 	});
 
 	const baseOnMessage = fake.onMessage;

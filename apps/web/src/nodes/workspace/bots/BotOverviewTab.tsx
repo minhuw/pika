@@ -17,7 +17,7 @@ import {
 	BOT_RUN_STATUS_LABELS,
 	BOT_TRIGGER_LABELS,
 	errorText,
-	formatIsoAgo,
+	formatTimeAgo,
 	formatRunDuration,
 	isSafeHttpUrl,
 	needKindBadgeClass,
@@ -110,7 +110,7 @@ export function BotOverviewTab({ bot, nodes, runs, needs, hostCanRpc, onResolveN
 							Moved from <strong className="font-medium text-ink">{resolveNodeName(nodes, bot.previousHostNodeId)}</strong> to{" "}
 							<strong className="font-medium text-ink">{resolveNodeName(nodes, bot.hostNodeId)}</strong>
 						</span>
-						<span className="text-subtle tnum">{formatIsoAgo(bot.hostMovedAt, now)}</span>
+						<span className="text-subtle tnum">{formatTimeAgo(bot.hostMovedAt, now)}</span>
 						<span className="text-subtle">· Local checkouts from earlier machines do not carry over.</span>
 					</div>
 				)}
@@ -170,7 +170,7 @@ export function BotOverviewTab({ bot, nodes, runs, needs, hostCanRpc, onResolveN
 													<span className={cx("text-[13px] font-medium", isOpen ? "text-ink" : "text-muted line-through")}>
 														{sanitize(need.title)}
 													</span>
-													<span className="text-[11px] text-subtle tnum">{formatIsoAgo(need.createdAt, now)}</span>
+													<span className="text-[11px] text-subtle tnum">{formatTimeAgo(need.createdAt, now)}</span>
 													{!isOpen && (
 														<span className="rounded-[4px] bg-soft px-1.5 py-0.5 text-[11px] text-subtle capitalize">{need.status}</span>
 													)}
@@ -291,7 +291,7 @@ export function BotOverviewTab({ bot, nodes, runs, needs, hostCanRpc, onResolveN
 														{BOT_TRIGGER_LABELS[run.triggerKind] ?? run.triggerKind}
 													</span>
 													<span className="text-muted">{resolveNodeName(nodes, run.hostNodeId)}</span>
-													<span className="text-subtle tnum">{formatIsoAgo(run.startedAt, now)}</span>
+													<span className="text-subtle tnum">{formatTimeAgo(run.startedAt, now)}</span>
 													{duration && <span className="text-subtle tnum">{duration}</span>}
 													{run.permissionMode !== bot.permissionMode && (
 														<span className="rounded-[4px] bg-soft px-1.5 py-0.5 text-[11px] text-subtle">

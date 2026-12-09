@@ -536,7 +536,7 @@ describe("Unified 4-section FloatingHighlightsCard, ModeStatusPill & WorkspaceTo
 			repoPath: repo,
 			repoLetter: "c",
 			repoOptions: { source: "configured" },
-			capabilities: ["agent", "checkouts", "files", "git.status", "rtc"],
+			capabilities: ["terminal", "files", "agent", "rtc"],
 			agents: [agent],
 			initialPath: "/workspace/n1/agent:ag-top",
 			fetchOverride: (url) => {

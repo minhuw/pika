@@ -250,9 +250,9 @@ describe("RFC-008 Chatrooms Relay v2 grouping & managed room guards", () => {
 });
 
 describe("RFC-008 Alma / Cherry Studio Conversations domain", () => {
-	it("renders zero code/git/worktree/Major-Mode chrome, spawns via conversation.spawn, and reads/toggles live conversationTools", async () => {
+	it("renders zero code/git/worktree/Major-Mode chrome, spawns via agent.spawn, and reads/toggles live conversationTools", async () => {
 		const convAgent = apiAgent("conv-42", { kind: "conversation", name: "Architecture Notes", pinned: true, conversationTools: { browser: false, mcp: true, memory: true, web: false } });
-		const capableNode = makeNodeView("mac", [convAgent], { capabilities: ["agent", "conversation"] });
+		const capableNode = makeNodeView("mac", [convAgent], { capabilities: ["terminal", "files", "agent"] });
 		expect(isConversationAgent(convAgent)).toBe(true);
 		expect(listConversations([capableNode])).toHaveLength(1);
 
@@ -279,7 +279,7 @@ describe("RFC-008 Alma / Cherry Studio Conversations domain", () => {
 
 	it("opens polished right-click context menus on conversation rows and empty sidebar background", () => {
 		const convAgent = apiAgent("conv-42", { kind: "conversation", name: "Architecture Notes", pinned: true });
-		const capableNode = makeNodeView("mac", [convAgent], { capabilities: ["agent", "conversation"] });
+		const capableNode = makeNodeView("mac", [convAgent], { capabilities: ["terminal", "files", "agent"] });
 		const onNewConversation = vi.fn();
 		const onTogglePin = vi.fn();
 		const { container } = render(<ConversationsSidebar nodes={[capableNode]} onSelect={vi.fn()} onNewConversation={onNewConversation} onTogglePin={onTogglePin} onArchive={vi.fn()} onDelete={vi.fn()} />);
@@ -304,7 +304,7 @@ describe("RFC-008 Alma / Cherry Studio Conversations domain", () => {
 	});
 
 	it("keeps ConversationsSidebar clean at rest and reveals on-demand filter via rail.filter with filtering, ArrowDown focus, and Escape collapse", () => {
-		const capableNode = makeNodeView("mac", [apiAgent("conv-a", { kind: "conversation", name: "Infrastructure Benchmark Critique" }), apiAgent("conv-b", { kind: "conversation", name: "Carrel Planning Notes" })], { capabilities: ["agent", "conversation"] });
+		const capableNode = makeNodeView("mac", [apiAgent("conv-a", { kind: "conversation", name: "Infrastructure Benchmark Critique" }), apiAgent("conv-b", { kind: "conversation", name: "Carrel Planning Notes" })], { capabilities: ["terminal", "files", "agent"] });
 		const commands = { current: {} as Record<string, () => void> };
 		const { container } = render(<ConversationsSidebar nodes={[capableNode]} onSelect={vi.fn()} onNewConversation={vi.fn()} commands={commands} />);
 
@@ -423,29 +423,29 @@ describe("RFC-008 Orchestration Inspector & Typed Stop Controls", () => {
 	});
 });
 
-describe("RFC-008 NodesClient wire helpers (conversation.spawn, conversation.updateTools, agent.stopTask)", () => {
+describe("RFC-008 NodesClient wire helpers (agent.spawn conversation, conversation.updateTools, agent.command orchestration stop)", () => {
 	afterEach(() => vi.unstubAllGlobals());
 
-	it("sends conversation.spawn, conversation.updateTools, and agent.stopTask over E2E channel", async () => {
+	it("sends agent.spawn (conversation profile), conversation.updateTools, and agent.command (orchestration stop) over E2E channel", async () => {
 		vi.stubGlobal("crypto", nodeCrypto);
 		const { client, rpcCalls } = await connectFakeClient({
 			nodeId: "mac",
 			nodeName: "mac",
-			capabilities: ["terminal", "files", "status", "agent", "conversation"],
+			capabilities: ["terminal", "files", "agent"],
 			onMessage: (msg, node) => {
 				if (!("id" in msg)) return;
-				if (msg.type === "conversation.spawn") { reply(node, msg.id, { agent: apiAgent("conv-rpc-1", { kind: "conversation", conversationTools: msg.conversationTools ?? { ...DEFAULT_CONVERSATION_TOOLS } }) }); return true; }
+				if (msg.type === "agent.spawn" && msg.profile.kind === "conversation") { reply(node, msg.id, { agent: apiAgent("conv-rpc-1", { kind: "conversation", conversationTools: msg.profile.tools ?? { ...DEFAULT_CONVERSATION_TOOLS } }) }); return true; }
 				if (msg.type === "conversation.updateTools") { reply(node, msg.id, { agent: apiAgent(msg.agentId, { kind: "conversation", conversationTools: msg.conversationTools }) }); return true; }
-				if (msg.type === "agent.stopTask") { reply(node, msg.id, { stopped: true, scope: msg.target.kind, abortedIds: ["sub-9"] }); return true; }
+				if (msg.type === "agent.command" && msg.command.type === "orchestration" && msg.command.action === "stop") { reply(node, msg.id, { response: { command: "orchestration", data: { action: "stop", stopped: true, scope: msg.command.target.kind, abortedIds: ["sub-9"] } } }); return true; }
 			},
 		});
 
-		const spawned = await client.spawnConversation("mac", { conversationTools: { browser: false, mcp: true, memory: true, web: true } });
+		const spawned = await client.spawnConversation("mac", { tools: { browser: false, mcp: true, memory: true, web: true } });
 		expect(spawned.kind).toBe("conversation");
 		expect(spawned.conversationTools).toEqual({ browser: false, mcp: true, memory: true, web: true });
 		expect((await client.updateConversationTools("mac", "conv-rpc-1", { browser: true, mcp: true, memory: true, web: true })).conversationTools?.browser).toBe(true);
 		expect(await client.stopAgentTask("mac", "ag-root", { kind: "worker", workerId: "sub-9" })).toEqual({ stopped: true, scope: "worker", abortedIds: ["sub-9"] });
-		expect(rpcCalls.map((m) => m.type)).toEqual(expect.arrayContaining(["conversation.spawn", "conversation.updateTools", "agent.stopTask"]));
+		expect(rpcCalls.map((m) => m.type)).toEqual(expect.arrayContaining(["agent.spawn", "conversation.updateTools", "agent.command"]));
 		client.dispose();
 	});
 });
@@ -508,8 +508,8 @@ describe("RFC-008 live workspace sync, multi-node draft providers, and Conversat
 
 	it("targets the selected node's providers, clientRole, and ModelsPanel in multi-node Draft Conversations", async () => {
 		const nodes = [
-			makeNodeView("node-a", [], { capabilities: ["terminal", "agent", "conversation"], name: "Studio A" }),
-			makeNodeView("node-b", [], { capabilities: ["terminal", "agent", "conversation"], name: "Studio B" }),
+			makeNodeView("node-a", [], { capabilities: ["terminal", "files", "agent"], name: "Studio A" }),
+			makeNodeView("node-b", [], { capabilities: ["terminal", "files", "agent"], name: "Studio B" }),
 		];
 		const prov = (providerId: string, name: string, modelId: string, modelName: string, reasoning = true): HarnessModelProvider[] => [{ providerId, name, configured: true, models: [{ id: modelId, name: modelName, reasoning }] }];
 		const providersByNode = new Map<string, readonly HarnessModelProvider[]>([
@@ -539,7 +539,7 @@ describe("RFC-008 live workspace sync, multi-node draft providers, and Conversat
 
 	it("keeps draft model and thinking preferences live-synced with ModelPickerPopover without clobbering localStorage", async () => {
 		localStorage.clear();
-		const nodes = [makeNodeView("node-a", [], { capabilities: ["terminal", "agent", "conversation"], name: "Alpha" })];
+		const nodes = [makeNodeView("node-a", [], { capabilities: ["terminal", "files", "agent"], name: "Alpha" })];
 		const providers: HarnessModelProvider[] = [
 			{
 				providerId: "anthropic",

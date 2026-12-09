@@ -68,7 +68,7 @@ describe("Statistics", () => {
 			(screen.getByRole("checkbox", { name: "Exclude unpublished trajectories" }) as HTMLInputElement).checked, String(url),
 			Boolean(screen.getByText(/their contents stay private/)), screen.queryByRole("link", { name: "Devices" }),
 			within(screen.getByRole("navigation", { name: "Public" })).getByRole("link", { name: "Statistics" }).getAttribute("aria-current"), api.calls().length,
-		]).toEqual([false, "/pika/api/public/v1/statistics?days=30&excludeUnpublished=false", true, null, "page", 1]);
+		]).toEqual([false, "/pika/api/public/statistics?days=30&excludeUnpublished=false", true, null, "page", 1]);
 		expect(init).toMatchObject({ credentials: "omit", cache: "no-store" });
 	});
 	it("refetches aggregates on exclusion and period changes, preserving the chosen scope in the URL", async () => {
@@ -114,7 +114,7 @@ describe("Statistics", () => {
 		clickGroup("Chart metric", "Tokens");
 		clickGroup("Split", "By model");
 		await waitFor(() => expect(q("[data-usage-stack]")).toBeTruthy());
-		expect(api.usageCalls().map(([u]) => String(u)).toSorted()).toEqual(["/api/public/v1/usage?days=7&by=model&excludeUnpublished=false", "/api/public/v1/usage?days=all&by=model&interval=month&excludeUnpublished=false"]);
+		expect(api.usageCalls().map(([u]) => String(u)).toSorted()).toEqual(["/api/public/usage?days=7&by=model&excludeUnpublished=false", "/api/public/usage?days=all&by=model&interval=month&excludeUnpublished=false"]);
 		await waitFor(() => expect(parts("2026-11-03")).toEqual(["claude-opus-5-5", "No model recorded"]));
 		expect([
 			hasH("Breakdown by model"), parts("2026-11-01"), q('[data-usage-bar="2026-11-02"] [data-usage-stack]'), swatch("claude-opus-5-5"), swatch("gpt-6-luna"),
@@ -140,7 +140,7 @@ describe("Statistics", () => {
 		clickGroup("Split", "By project");
 		await waitFor(() => expect(parts("2026-11-03")).toEqual(["pika", "Unpublished & hidden"]));
 		expect([String(api.usageCalls().at(-1)![0]), hasH("Breakdown by project"), swatch("pika"), swatch("Unpublished & hidden")])
-			.toEqual(["/api/public/v1/usage?days=7&by=project&excludeUnpublished=false", true, partBg("2026-11-03", "pika"), partBg("2026-11-03", "Unpublished & hidden")]);
+			.toEqual(["/api/public/usage?days=7&by=project&excludeUnpublished=false", true, partBg("2026-11-03", "pika"), partBg("2026-11-03", "Unpublished & hidden")]);
 		clickGroup("Split", "Total");
 		expect([parts("2026-11-03"), q("[data-usage-swatch]")]).toEqual([["Output", "Input", "Cache read"], null]);
 	});
@@ -210,7 +210,7 @@ describe("Statistics", () => {
 		const api = server({ signedOut: true });
 		renderApp("/statistics?days=7", api.fetch);
 		await waitFor(() => expect(totals()).toBeTruthy(), firstRender);
-		expect(api.calls()[0][0]).toBe("/api/public/v1/statistics?days=7&excludeUnpublished=false");
+		expect(api.calls()[0][0]).toBe("/api/public/statistics?days=7&excludeUnpublished=false");
 	});
 	it("integrates project/model breakdowns and request metrics into the statistics page", async () => {
 		const data = fixture();
@@ -248,6 +248,6 @@ describe("Statistics", () => {
 	it("keeps public statistics anonymous at the API boundary", async () => {
 		const fetchImpl = vi.fn(async () => Response.json(fixture()));
 		await new PikaApi("/nested/pika", fetchImpl).forPublic().statistics("all", true);
-		expect(fetchImpl).toHaveBeenCalledWith("/nested/pika/api/public/v1/statistics?days=all&excludeUnpublished=true", expect.objectContaining({ credentials: "omit", cache: "no-store" }));
+		expect(fetchImpl).toHaveBeenCalledWith("/nested/pika/api/public/statistics?days=all&excludeUnpublished=true", expect.objectContaining({ credentials: "omit", cache: "no-store" }));
 	});
 });

@@ -18,18 +18,8 @@ export interface PaneFocus {
 	visible: boolean;
 }
 
-const waiting = (terminal: TerminalInfo): boolean => !terminal.exited && terminal.status?.state === "waiting";
-const done = (terminal: TerminalInfo): boolean => !terminal.exited && terminal.status?.state === "idle" && terminal.status.unread;
+const done = (terminal: TerminalInfo): boolean => !terminal.exited && terminal.unread === true;
 const agentWaiting = (agent: AgentInfo): boolean => agent.runState === "waiting_approval" || agent.pendingRequests.length > 0;
-
-function waitingBody(terminal: TerminalInfo): string {
-	const program = terminal.status?.program;
-	const message = sanitize(program?.message);
-	if (message) return message;
-	if (program?.kind === "permission") return "Needs permission";
-	if (program?.kind === "auth") return "Needs login";
-	return "Waiting for you";
-}
 
 function agentWaitingBody(agent: AgentInfo): string {
 	const req = agent.pendingRequests[0];
@@ -43,7 +33,7 @@ function agentWaitingBody(agent: AgentInfo): string {
  * page. Panes are remembered across reconnects, so a change made while the channel was down still alerts once.
  */
 export class PaneAlerts {
-	#seen = new Map<string, { waiting: boolean; done: boolean }>();
+	#seen = new Map<string, { done: boolean }>();
 	#seenAgents = new Map<string, { waiting: boolean; running: boolean }>();
 
 	update(nodes: readonly NodeView[], focus: PaneFocus): PaneAlert[] {
@@ -51,15 +41,14 @@ export class PaneAlerts {
 		for (const view of nodes) {
 			for (const terminal of view.terminals) {
 				const key = `${view.info.id}\n${terminal.terminalId}`;
-				const now = { waiting: waiting(terminal), done: done(terminal) };
+				const now = { done: done(terminal) };
 				const before = this.#seen.get(key);
 				this.#seen.set(key, now);
 				if (!before) continue;
 				const onScreen = focus.visible && focus.node === view.info.id && focus.terminalId === terminal.terminalId;
 				if (onScreen) continue;
 				const base = { node: view.info.id, terminalId: terminal.terminalId, title: paneLabel(terminal) };
-				if (now.waiting && !before.waiting) alerts.push({ ...base, kind: "waiting", body: waitingBody(terminal) });
-				else if (now.done && !before.done) alerts.push({ ...base, kind: "done", body: `Finished on ${view.info.name}` });
+				if (now.done && !before.done) alerts.push({ ...base, kind: "done", body: `Finished on ${view.info.name}` });
 			}
 			for (const agent of view.agents ?? []) {
 				if (agent.archived) continue;
@@ -88,8 +77,7 @@ export function paneCounts(nodes: readonly NodeView[]): { waiting: number; done:
 	let doneCount = 0;
 	for (const view of nodes) {
 		for (const terminal of view.terminals) {
-			if (waiting(terminal)) waitingCount++;
-			else if (done(terminal)) doneCount++;
+			if (done(terminal)) doneCount++;
 		}
 		for (const agent of view.agents ?? []) {
 			if (agentWaiting(agent)) waitingCount++;

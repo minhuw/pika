@@ -25,7 +25,7 @@ const HOME = "/Users/tester";
 const makeAgent = (overrides: Partial<AgentInfo> = {}) => baseAgent({ agentId: "ag-1", sessionId: "sess-1", rootSessionId: "sess-1", cwd: `${HOME}/repo`, ...overrides });
 const makeThread = (overrides: Partial<AgentThreadState> = {}) => baseThread({ agentId: "ag-1", sessionId: "sess-1", hydrationState: "hydrated", resolvedApprovals: [], ...overrides });
 const makeEntry = (id: string, role: "user" | "assistant", text: string): SessionEntryRecord => makeAgentEntry(id, role, text);
-const makeNodeView = (id: string, agents: AgentInfo[]) => baseNodeView(id, agents, { name: "mac-studio", home: HOME, capabilities: ["agent", "conversation", "files"] });
+const makeNodeView = (id: string, agents: AgentInfo[]) => baseNodeView(id, agents, { name: "mac-studio", home: HOME, capabilities: ["terminal", "files", "agent"] });
 
 const threadEl = (agent: AgentInfo, thread: AgentThreadState, onRespond: (a: string, r: string, resp: AgentUIResponse) => Promise<void> = async () => {}) => (
 	<AgentThreadView node="n1" nodeName="mac" home={HOME} agent={agent} thread={thread} connected onAttach={() => {}} onDetach={() => {}} onCommand={async () => {}} onRespond={onRespond} onStop={async () => {}} />

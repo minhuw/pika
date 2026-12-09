@@ -73,7 +73,7 @@ async function mountPhase2Workspace() {
 
 	const ctx = await mountWorkspacePage({
 		nodeId: "n1", nodeName: "mac-studio", home: HOME, repoPath: REPO, repoLetter: "c", repoOptions: { source: "configured" },
-		clientRole: "admin", capabilities: ["agent", "checkouts", "files", "git.status", "browser", "rtc"],
+		clientRole: "admin", capabilities: ["terminal", "files", "agent", "browser", "rtc"],
 		agents, terminals, initialPath: "/workspace/n1/agent:ag-1",
 		fetchOverride: (url) => {
 			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.9.0", revision: "p2wire", basePath: "/", features: ["nodes", "relay"] });

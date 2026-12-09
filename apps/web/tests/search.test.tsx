@@ -51,7 +51,7 @@ const waitGroups = (ids: string[]) => waitFor(() => expect(groupIds()).toEqual(i
 const waitCall = (calls: string[], url: string) => waitFor(() => expect(calls).toContain(url));
 const sleep = (ms = SEARCH_DEBOUNCE_MS * 2) => new Promise((r) => setTimeout(r, ms));
 const sUrl = (q: string, { extra = "", group = "session", tail = "", limit = 20, pub = false } = {}) =>
-	`/api/${pub ? "public/" : ""}v1/search?q=${q}${extra}&group=${group}&prefix=true${tail}&limit=${limit}`;
+	`/api/${pub ? "public" : "v1"}/search?q=${q}${extra}&group=${group}&prefix=true${tail}&limit=${limit}`;
 const sortBtns = () => {
 	const g = screen.getByRole("group", { name: "Sort" });
 	return [within(g).getByRole("button", { name: "Newest" }), within(g).getByRole("button", { name: "Relevance" })] as const;
@@ -329,7 +329,7 @@ describe("public search", () => {
 		const fetchImpl: typeof fetch = async (input, init) => {
 			const url = String(input);
 			calls.push(url);
-			if (url.startsWith("/api/public/v1/")) return source.fetch(url.replace("/api/public/v1/", "/api/v1/"), init);
+			if (url.startsWith("/api/public/")) return source.fetch(url.replace("/api/public/", "/api/v1/"), init);
 			return url === "/api/health" ? source.fetch(input, init) : jsonResponse({ error: "unauthorized" }, 401);
 		};
 		return { fetch: fetchImpl, calls };

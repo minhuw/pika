@@ -103,7 +103,7 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		const api = new PikaApi("/u/alice", fetchImpl, false, "https://pika.example.com", true);
 		await api.health();
 		await api.forPublic().session("s1");
-		expect(seen).toEqual([{ url: "https://pika.example.com/u/alice/api/health", credentials: "omit" }, { url: "https://pika.example.com/u/alice/api/public/v1/sessions/s1", credentials: "omit" }]);
+		expect(seen).toEqual([{ url: "https://pika.example.com/u/alice/api/health", credentials: "omit" }, { url: "https://pika.example.com/u/alice/api/public/sessions/s1", credentials: "omit" }]);
 		expect(nodeSocketUrl("/u/alice/api/v1/node/connect", { href: "https://pika.example.com" })).toBe("wss://pika.example.com/u/alice/api/v1/node/connect");
 	});
 

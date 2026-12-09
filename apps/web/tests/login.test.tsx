@@ -36,7 +36,7 @@ describe("login", () => {
 		const server = createFakeServer({ sessions: [session()], password: "hunter2" });
 		renderApp("/", server.fetch);
 		expect([
-			Boolean(await findHeading("Sign in to pika")), server.calls.includes("/api/public/v1/sessions?limit=1"),
+			Boolean(await findHeading("Sign in to pika")), server.calls.includes("/api/public/sessions?limit=1"),
 			server.calls.filter((c) => c.startsWith("/api/v1/")), screen.queryByRole("link", { name: "Browse public trajectories" }),
 		]).toEqual([true, true, ["/api/v1/me"], null]);
 	});

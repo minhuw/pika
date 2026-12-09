@@ -43,8 +43,8 @@ const waitForEl = <T extends Element = HTMLElement>(sel: string, root: ParentNod
 		return el;
 	});
 
-const NOW_ISO = new Date(Date.now() - 60_000).toISOString();
-const EXPIRES_ISO = new Date(Date.now() + 86_400_000).toISOString();
+const NOW_MS = Date.now() - 60_000;
+const EXPIRES_MS = Date.now() + 86_400_000;
 
 function sampleBot(overrides: Partial<BotRecord> = {}): BotRecord {
 	return {
@@ -66,8 +66,8 @@ function sampleBot(overrides: Partial<BotRecord> = {}): BotRecord {
 		memoryUpkeep: { enabled: true, scheduleSpec: "0 3 * * *", timezone: "UTC" },
 		enabled: true,
 		revision: 2,
-		createdAt: NOW_ISO,
-		updatedAt: NOW_ISO,
+		createdAt: NOW_MS,
+		updatedAt: NOW_MS,
 		openNeedsCount: 1,
 		...overrides,
 	};
@@ -85,10 +85,10 @@ function sampleAutomation(overrides: Partial<BotAutomation> = {}): BotAutomation
 		permissionMode: null,
 		enabled: true,
 		maxTurns: 16,
-		lastRunAt: NOW_ISO,
+		lastRunAt: NOW_MS,
 		lastStatus: "succeeded",
-		createdAt: NOW_ISO,
-		updatedAt: NOW_ISO,
+		createdAt: NOW_MS,
+		updatedAt: NOW_MS,
 		...overrides,
 	};
 }
@@ -100,11 +100,11 @@ function sampleWebhook(overrides: Partial<BotWebhookRecord> = {}): BotWebhookRec
 		name: "GitHub main push",
 		provider: "github",
 		secretPreview: "whsec_••••9f2a",
-		ingestUrl: "https://pika.example.com/api/v1/webhooks/wh_1",
+		ingestUrl: "https://pika.example.com/api/public/webhooks/wh_1",
 		enabled: true,
-		createdAt: NOW_ISO,
-		updatedAt: NOW_ISO,
-		lastDeliveryAt: NOW_ISO,
+		createdAt: NOW_MS,
+		updatedAt: NOW_MS,
+		lastDeliveryAt: NOW_MS,
 		...overrides,
 	};
 }
@@ -119,10 +119,10 @@ function sampleDelivery(overrides: Partial<BotWebhookDeliveryRecord> = {}): BotW
 		eventName: "push",
 		deliveryId: "gh-delivery-01",
 		status: "acked",
-		receivedAt: NOW_ISO,
-		expiresAt: EXPIRES_ISO,
-		dispatchedAt: NOW_ISO,
-		ackedAt: NOW_ISO,
+		receivedAt: NOW_MS,
+		expiresAt: EXPIRES_MS,
+		dispatchedAt: NOW_MS,
+		ackedAt: NOW_MS,
 		...overrides,
 	};
 }
@@ -136,7 +136,7 @@ function sampleRun(overrides: Partial<BotRunRecord> = {}): BotRunRecord {
 		permissionMode: "propose-only",
 		status: "running",
 		summary: "Checking workspace clippy…",
-		startedAt: NOW_ISO,
+		startedAt: NOW_MS,
 		finishedAt: null,
 		...overrides,
 	};
@@ -153,7 +153,7 @@ function sampleNeed(overrides: Partial<BotNeedRecord> = {}): BotNeedRecord {
 		body: "Isolated branch verified with worker tests.",
 		metadata: { workerBranch: "bot/release-shepherd/skew-fix", url: "https://github.com/pika-labs/pika/pull/412" },
 		status: "open",
-		createdAt: NOW_ISO,
+		createdAt: NOW_MS,
 		...overrides,
 	};
 }
@@ -164,7 +164,7 @@ function makeNode(
 	opts: { online?: boolean; capabilities?: string[]; agents?: AgentInfo[]; threads?: Map<string, AgentThreadState> } = {},
 ): NodeView {
 	const online = opts.online ?? true;
-	const capabilities = opts.capabilities ?? ["agent", "bot"];
+	const capabilities = opts.capabilities ?? ["agent", "bots"];
 	return {
 		info: { id, name, online },
 		link: online
@@ -189,7 +189,7 @@ function makeBotCanvasProps(overrides: Partial<BotsCanvasProps> = {}): BotsCanva
 		bot,
 		automations: [sampleAutomation()],
 		webhooks: [sampleWebhook()],
-		runs: [sampleRun(), sampleRun({ id: "run_2", status: "failed", error: "Timed out", finishedAt: NOW_ISO })],
+		runs: [sampleRun(), sampleRun({ id: "run_2", status: "failed", error: "Timed out", finishedAt: NOW_MS })],
 		needs: [sampleNeed()],
 	};
 	return {
@@ -314,7 +314,7 @@ describe("NodesClient bot.* RPCs & live events", () => {
 
 		const { fake, client } = await connectFakeClient({
 			nodeId: "n1",
-			capabilities: ["agent", "bot"],
+			capabilities: ["agent", "bots"],
 			agents: [codingAgent, botAgent],
 			checkouts: [],
 			onMessage: (msg, node) => {
@@ -327,9 +327,12 @@ describe("NodesClient bot.* RPCs & live events", () => {
 					case "bot.sync":
 						reply(node, msg.id, { synced: 1 });
 						return true;
-					case "bot.chat.spawn":
-						reply(node, msg.id, { agent: botAgent, attached: true, promptAccepted: true });
-						return true;
+					case "agent.spawn":
+						if (msg.profile.kind === "bot") {
+							reply(node, msg.id, { agent: botAgent, attached: true, promptAccepted: true });
+							return true;
+						}
+						return;
 					case "bot.run.trigger":
 						reply(node, msg.id, { run });
 						return true;
@@ -370,7 +373,7 @@ describe("NodesClient bot.* RPCs & live events", () => {
 
 		expect(await client.listBots("n1")).toHaveLength(1);
 		expect(await client.syncBots("n1", "bot_1")).toBe(1);
-		expect((await client.spawnBotChat("n1", { botId: "bot_1", message: "Check main" })).agentId).toBe("ag-bot-1");
+		expect((await client.spawnBotChat("n1", { botId: "bot_1", autoAttach: true, initialPrompt: { message: "Check main" } })).agentId).toBe("ag-bot-1");
 		expect((await client.triggerBotRun("n1", { botId: "bot_1", automationId: "auto_1", triggerKind: "cron" })).id).toBe("run_1");
 		expect(await client.stopBotRun("n1", "bot_1", "run_1")).toBe(true);
 		expect(await client.listBotRuns("n1", "bot_1")).toHaveLength(1);
@@ -382,7 +385,7 @@ describe("NodesClient bot.* RPCs & live events", () => {
 
 		// Live events update NodeView state
 		await fake.send({ type: "bot.updated", bot: { ...bot, name: "Live Updated Bot" } } as NodeMessage);
-		await fake.send({ type: "bot.run.updated", run: { ...run, status: "succeeded", finishedAt: NOW_ISO } } as NodeMessage);
+		await fake.send({ type: "bot.run.updated", run: { ...run, status: "succeeded", finishedAt: NOW_MS } } as NodeMessage);
 		await fake.send({ type: "bot.need.updated", need: { ...need, id: "need_live", title: "Live question", status: "open" } } as NodeMessage);
 		await settle(15);
 
@@ -390,7 +393,7 @@ describe("NodesClient bot.* RPCs & live events", () => {
 		expect(snap.bots?.find((b) => b.id === "bot_1")?.name).toBe("Live Updated Bot");
 		expect(snap.botRuns?.get("bot_1")?.find((r) => r.id === "run_1")?.status).toBe("succeeded");
 		expect(snap.botNeeds?.get("bot_1")?.some((n) => n.id === "need_live")).toBe(true);
-		expect(sent.some((m) => m.type === "bot.chat.spawn" && m.botId === "bot_1")).toBe(true);
+		expect(sent.some((m) => m.type === "agent.spawn" && m.profile.kind === "bot" && m.profile.botId === "bot_1")).toBe(true);
 
 		client.dispose();
 		await act(() => settle(10));
@@ -626,10 +629,10 @@ describe("BotsCanvas 4-tab workspace", () => {
 			id: "need_1",
 			status: "resolved",
 			resolution: "Approved via HTTP",
-			resolvedAt: NOW_ISO,
+			resolvedAt: NOW_MS,
 		});
 		const staleLiveOpen = sampleNeed({ id: "need_1", status: "open" });
-		const brandNewLive = sampleNeed({ id: "need_2", status: "open", createdAt: new Date(Date.now() + 5_000).toISOString() });
+		const brandNewLive = sampleNeed({ id: "need_2", status: "open", createdAt: Date.now() + 5_000 });
 
 		const merged = mergeBotNeeds([serverResolved], [staleLiveOpen, brandNewLive]);
 		expect(merged.find((n) => n.id === "need_1")?.status).toBe("resolved");
@@ -639,7 +642,7 @@ describe("BotsCanvas 4-tab workspace", () => {
 		// NodesClient.syncBotNeed updates cached botNeeds immediately upon HTTP resolve
 		const { client, node } = await connectFakeClient({
 			nodeId: "n1",
-			capabilities: ["terminal", "files", "status", "agent", "bot"],
+			capabilities: ["terminal", "files", "agent", "bots"],
 			agents: [],
 			checkouts: [],
 		});

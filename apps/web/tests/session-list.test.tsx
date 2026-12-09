@@ -164,8 +164,8 @@ describe("session list", () => {
 		renderApp("/public?children=1", async (input, init) => {
 			const url = String(input);
 			if (url === "/api/health") return source.fetch(input, init);
-			if (!url.startsWith("/api/public/v1/")) return jsonResponse({ error: "unauthorized" }, 401);
-			const res = await source.fetch(url.replace("/api/public/v1/", "/api/v1/"), init);
+			if (!url.startsWith("/api/public/")) return jsonResponse({ error: "unauthorized" }, 401);
+			const res = await source.fetch(url.replace("/api/public/", "/api/v1/"), init);
 			if (!url.endsWith("/tree")) return res;
 			const body = (await res.json()) as SessionTree;
 			return jsonResponse({ ...body, nodes: body.nodes.map(({ link: _l, herderRunId: _r, ...node }) => node) });

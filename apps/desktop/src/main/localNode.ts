@@ -963,7 +963,7 @@ export class LocalNodeController {
 			ensureDirs(this.paths);
 			const nodeIdentity = await loadIdentity(this.paths, true);
 			const signature = await signJoinTicket(nodeIdentity, ticket);
-			const endpoint = joinServerPath(options.origin, options.basePath, "api/v1/nodes/join");
+			const endpoint = joinServerPath(options.origin, options.basePath, "api/node/join");
 			const serverUrl = joinServerPath(options.origin, options.basePath, "").replace(/\/+$/, "");
 			const requestBody = JSON.stringify({
 				ticket,
