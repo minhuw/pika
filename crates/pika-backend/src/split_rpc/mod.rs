@@ -6,8 +6,8 @@
 //! - `PikaDO` holds ONLY `DoMeta` + [`NoObjects`] (zero R2 access, `16 MiB` pool, `<= 1 MiB`
 //!   control RPCs, `<= 4 MiB` `/__internal/commit-batch` under `max_concurrent_commits = 1`,
 //!   `<= 384 KiB` per `/__internal/read-tail-chunk`, `LIMIT <= 500` on every SQLite query).
-//! - `EdgeWorker` (`80 MiB` pool + `r2_fetch: Semaphore(6)`) runs streaming `PUT /stage-line`,
-//!   `POST /ingest/v1/batch` R2 staging + overlap verification, streaming R2 Range reads via
+//! - `EdgeWorker` (`80 MiB` pool + `r2_fetch: Semaphore(6)`) runs streaming `PUT /api/node/ingest/stage-line`,
+//!   `POST /api/node/ingest/batch` R2 staging + overlap verification, streaming R2 Range reads via
 //!   `PjlFrameCursor` (`entries`, `raw`, `image`, `updates`, `turns`, `trace`, `export`), and
 //!   the full `RFC-003` `ObjectSearchIndex` 5-stage search pipeline.
 //! - `QueueWorker` (`80 MiB` pool + `r2_fetch: Semaphore(6)`) atomically increments durable

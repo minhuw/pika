@@ -13,7 +13,7 @@ The model starts `recall_read` with the session ID alone, follows `fromTurn` thr
 
 ## Requirements
 
-The source session must have been uploaded to a [pika server](../pika/README.md#recall). The current device needs `/pika login`, a server with the agent read API, and read access for the device. The `recall_read` tool must be available, either directly or through `codemode`. Sessions on other machines and projects are accessible if that server recorded them. Local-only sessions and partial IDs are not resolved by this command; Pi's `/resume` can open a local session.
+The source session must have been uploaded to a [pika server](../pika/README.md#recall). The current machine needs an enrolled `pika-node`, a server with the agent read API, and read access enabled for the node (`pika node read-access <node> on` or Settings → Nodes). The `recall_read` tool must be available, either directly or through `codemode`. Sessions on other machines and projects are accessible if that server recorded them. Local-only sessions and partial IDs are not resolved by this command; Pi's `/resume` can open a local session.
 
 Install or update the collection and run `/reload`. If package settings filter resources, enable `extensions/continue-session/prompts/continue-session.md` and the pika extension. For a separately loaded prompt:
 

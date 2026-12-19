@@ -35,7 +35,7 @@ it.each([
 	["a rejected token", () => { env.pika.authorized = false; }, "recall_search", { query: "x" },
 		() => `the pika server at ${env.pika.url} rejected this device's token (HTTP 401). Ask the user to reconnect this node to the pika server.`],
 	["a device without read access to how to grant it", () => { env.pika.readAccess = false; }, "recall_read", { sessionId: "s-1" },
-		() => `this device may not read trajectories from the pika server (HTTP 403 read_access_denied). Ask the user to grant it read access: turn on "Agents can read" for this device on ${env.pika.url}/devices, or run \`pika token read-access <device> on\` on the server.`],
+		() => `this device may not read trajectories from the pika server (HTTP 403 read_access_denied). Ask the user to grant it read access: turn on "Agents can read" for this node on ${env.pika.url}/settings/nodes, or run \`pika node read-access <node> on\` on the server.`],
 	["other HTTP failures with their status and code", () => env.pika.routes.set("search", { status: 400, body: { error: "bad_request" } }), "recall_search", { query: "x" },
 		() => `unexpected HTTP 400 (bad_request) from the pika server at ${env.pika.url}.`],
 ] as const)("maps %s", async (_label, setup, tool, args, expected) => {

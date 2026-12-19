@@ -17,7 +17,7 @@ function formatAuthOrHttpError(res: DaemonAgentHttpResponse<unknown>, serverUrl:
 	}
 	const code = res.code ?? (typeof res.body?.error === "string" ? res.body.error : undefined);
 	if (res.status === 403 && code === "read_access_denied") {
-		return `this device may not read trajectories from the pika server (HTTP 403 read_access_denied). Ask the user to grant it read access: turn on "Agents can read" for this device on ${safeUrl}/devices, or run \`pika token read-access <device> on\` on the server.`;
+		return `this device may not read trajectories from the pika server (HTTP 403 read_access_denied). Ask the user to grant it read access: turn on "Agents can read" for this node on ${safeUrl}/settings/nodes, or run \`pika node read-access <node> on\` on the server.`;
 	}
 	if (res.status === 404) return missing;
 	return `unexpected HTTP ${res.status}${code ? ` (${code})` : ""} from the pika server at ${safeUrl}.`;

@@ -4,8 +4,8 @@
 # Or remove PIKA_PASSWORD_FILE and both `secrets` entries below, and store the password in the volume:
 #   docker compose -f deploy/compose.yaml run --rm pika password set
 # docker compose -f deploy/compose.yaml up -d
-# Pair machines from the UI's Devices page (`/pika login` in pi), or create a token:
-# docker compose -f deploy/compose.yaml exec pika pika token create laptop
+# Enroll machines from Settings → Nodes (`pika-node join <url>`), or mint a node credential:
+# docker compose -f deploy/compose.yaml exec pika pika node create laptop
 services:
   pika:
     # The published multi-arch image; see the server README's Docker section for its tags.

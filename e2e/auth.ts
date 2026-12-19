@@ -1,9 +1,9 @@
 // pika's v2 authentication end to end (RFC-004):
 // - Mint a single-use cookie-only `pkt_` join ticket via the Nodes page's Add Node modal (`POST /api/v1/nodes/join-tickets`).
-// - Redeem the ticket via `POST /api/v1/nodes/join` with an ECDSA P-256 possession signature (`SHA-256("pika-node/1 join" || pkt || spki)`),
+// - Redeem the ticket via `POST /api/node/join` with an ECDSA P-256 possession signature (`SHA-256("pika-node/1 join" || pkt || spki)`),
 //   verifying 60 s idempotent retry, bad-signature 401 rejection, and legacy `pika_` ingest 401 rejection.
 // - Upload a real Pi session under the joined `pkn_` credential, rename the node on `/settings/nodes`, toggle `Agents can read`
-//   (verifying `/api/agent/v1/sessions` flips from 403 -> 200 -> 403), revoke the node (`DELETE /api/v1/nodes/:id`),
+//   (verifying `/api/node/agent/sessions` flips from 403 -> 200 -> 403), revoke the node (`DELETE /api/v1/nodes/:id`),
 //   verify browser sessions (`Sign out` / `Sign out everywhere`), and finish with the login rate limit.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -92,7 +92,7 @@ async function uploads(machine: NewMachine, t: AuthTargets, prompt: string, id: 
 }
 
 /**
- * Mints a v2 `pkt_` join ticket from the Nodes page's Add Node modal, redeems it via `POST /api/v1/nodes/join`
+ * Mints a v2 `pkt_` join ticket from the Nodes page's Add Node modal, redeems it via `POST /api/node/join`
  * with a P-256 possession signature, verifies idempotent retry + bad-signature rejection + legacy `pika_` 401
  * rejection, injects host-config for the joined `pkn_` credential, and verifies session upload attribution and `/settings/nodes` row rendering.
  */
@@ -250,7 +250,7 @@ export async function checkRename(browser: Ui, t: AuthTargets, joined: JoinedNod
 }
 
 /**
- * Verifies default-off `Agents can read` toggle on `/settings/nodes`, confirms `/api/agent/v1/sessions` flips
+ * Verifies default-off `Agents can read` toggle on `/settings/nodes`, confirms `/api/node/agent/sessions` flips
  * 403 -> 200 -> 403, then revokes the node and verifies `pkn_` ingest immediately returns 401 and `/pika` halts.
  */
 export async function checkNodes(browser: Ui, machine: NewMachine, t: AuthTargets, joined: JoinedNode): Promise<void> {

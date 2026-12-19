@@ -1,6 +1,6 @@
 //! Pure-Rust, `wasm32`-clean cryptographic primitives for `pika-backend`:
 //! - RFC 3174 SHA-1 & RFC 2104 HMAC-SHA1 (for `coturn` ephemeral TURN credentials, RFC-005 §3.2)
-//! - NIST P-256 (secp256r1) ECDSA + SHA-256 SPKI verification (for `POST /api/v1/nodes/join`, RFC-004 §3.1)
+//! - NIST P-256 (secp256r1) ECDSA + SHA-256 SPKI verification (for `POST /api/node/join`, RFC-004 §3.1)
 
 use sha2::{Digest, Sha256};
 

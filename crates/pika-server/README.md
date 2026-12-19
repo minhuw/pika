@@ -54,9 +54,9 @@ pika delete project <projectKey> [--yes]
 | `password clear` | Removes the stored password and signs every browser out. |
 | `node create <name>` | Creates a [node](#nodes) named `<name>` and prints its unified `pkn_…` credential once on stdout; stderr says `created node <id> (<name>)`. Only the credential's SHA-256 is stored. A name is 1–64 characters without control characters; names need not be unique. Pass `--no-read-access` to ensure agent read access is disabled (`read_access` defaults to `off` for newly joined nodes; see [Agent read access](#agent-read-access)). |
 | `node list` | Lists nodes, tab-separated: id, name, creation time, last seen (`never`), last host (`-`), `read` when agent read access is enabled (`-`), and the first 32 hex characters of the node key's fingerprint in groups of 4 (`-` before its first connection), sorted by name. |
-| `node revoke <node>` | Deletes a node and its `pkn_` credential and prints `revoked <id>`. A running server closes both its `NodeSocket` and `/api/relay/v2/connect` socket with `4401` within 2 seconds, and blocks `/api/ingest/v1/*` and `/api/agent/v1/*` at once. |
+| `node revoke <node>` | Deletes a node and its `pkn_` credential and prints `revoked <id>`. A running server closes its `/api/node/ws` socket with `4401` within 2 seconds, and blocks `/api/node/ingest/*`, `/api/node/agent/*`, and `/api/node/sync/*` at once. |
 | `node rename <node> <name>` | Renames a node and prints `renamed <id> to <name>`. |
-| `node read-access <node> on\|off` | Turns agent read access (`/api/agent/v1/*`) on or off for a node and prints `read access on for <name> (<id>)` or `read access off for <name> (<id>)`. |
+| `node read-access <node> on\|off` | Turns agent read access (`/api/node/agent/*`) on or off for a node and prints `read access on for <name> (<id>)` or `read access off for <name> (<id>)`. |
 | `reindex` | Rebuilds every derived table (sessions, entries, turns, model and tool calls, links, Herder runs, search index) from the stored verbatim lines. |
 | `export <sessionId>` | Writes a session's JSONL to stdout, byte-identical to the original file. |
 | `delete session <sessionId>` | Deletes a session and every session it started (subagents and Herder steps), for good; see [Deleting and hiding](#deleting-and-hiding). Says what it will delete and asks `Delete? [y/N]` on a terminal; `--yes` (`-y`) skips the question. Without a terminal and without `--yes` it refuses. Prints the counts afterwards. |
@@ -94,15 +94,16 @@ Flags win over environment variables. `PIKA_DEBUG=1` turns on debug logging. In 
 
 Every route is under the base path:
 
-- `GET api/health` returns `{ "ok": true, "version", "basePath", "features", "revision" }`, without authentication. `features` lists `"relay"` when relay is on, `"agent"` always, and `"nodes"` when nodes are on; `revision` is the commit the server was built from, which the published images record and a plain `cargo build` leaves out (set `PIKA_REVISION` to record one).
-- `POST api/ingest/v1/batch` (`<= 8 MiB` raw body cap) and `PUT api/ingest/v1/stage-line` (`> 8 MiB` up to `32 MiB` single line) take uploads from nodes with `Authorization: Bearer <pkn_ credential>`.
-- `POST api/v1/nodes/join` redeems a short-lived `pkt_` join ticket with a P-256 possession signature (no prior bearer token required; returns `{ nodeId, name, credential: "pkn_…", adminClient? }`).
-- `GET api/relay/v2/connect` (node-multiplexed WebSocket, 1 per node, `Authorization: Bearer <pkn_>`) is the relay's node WebSocket route.
-- `GET api/node/v1/connect` (WebSocket, transport v2 client-initiated ping) is the `pika-node` daemons' route, with `Authorization: Bearer <pkn_ credential>` (see [Nodes](#nodes)).
-- `api/agent/v1/*` is the read and memory API for pi agents on nodes with `read_access` enabled, with `Authorization: Bearer <pkn_ credential>` and credentials scrubbed (see [Agent read access](#agent-read-access)).
-- `api/v1/*` is the owner read and management API (`cookie` or `Bearer pko_`): sessions, search, statistics, `GET api/v1/telemetry?days=7|30|90`, `POST api/v1/rtc/ice-servers` (`30/h`), login/sessions (`auth/sessions`), node CRUD (`GET/POST/PATCH/DELETE api/v1/nodes`), cookie-only `POST api/v1/nodes/join-tickets` (`Bearer pko_` returns `403`), the relay dashboard (`relay/sessions`, `relay/messages`, `relay/events`), the browser's node socket (`node/connect`), and Workspace projects (`workspace/project-keys`, `workspace/projects`). Owner `/api/v1/*` responses carry `X-Pika-Req-Id` and `Server-Timing`.
+- `GET api/health` returns `{ "ok": true, "version", "basePath", "features", "revision" }`, without authentication. `features` lists `"inline_timing_v1"`, `"model_catalog"`, `"bots"`, `"relay"` when relay is on, `"agent"` when agent reads are on, `"nodes"` when nodes are on, and `"public"` when public routes are on; `revision` is the commit the server was built from, which the published images record and a plain `cargo build` leaves out (set `PIKA_REVISION` to record one).
+- `GET api/node/ws` (single unified multiplexed WebSocket, transport v2 client-initiated ping, `Authorization: Bearer <pkn_ credential>`) carries E2E channel routing, Relay, agent/workspace sync, and daemon-owned Swarm Board updates (see [Nodes](#nodes) and [Relay](#relay)).
+- `POST api/node/join` redeems a short-lived `pkt_` join ticket with a P-256 possession signature (no prior bearer token required; returns `{ nodeId, name, credential: "pkn_…", adminClient? }`).
+- `POST api/node/ingest/batch` (`<= 8 MiB` raw body cap) and `PUT api/node/ingest/stage-line` (`> 8 MiB` up to `32 MiB` single line) take uploads from nodes with `Authorization: Bearer <pkn_ credential>`.
+- `api/node/sync/*` syncs Magpie vault credentials (`sync/magpie`, `sync/magpie/ack`) and Bot definitions/runs/needs (`sync/bots/*`) for nodes with `Authorization: Bearer <pkn_ credential>`.
+- `api/node/agent/*` is the read and memory API for pi agents on nodes with `read_access` enabled, with `Authorization: Bearer <pkn_ credential>` and credentials scrubbed (see [Agent read access](#agent-read-access)).
+- `auth/client/authorize` and `POST auth/clients/token` implement Desktop Loopback + PKCE owner-token (`pko_`) authorization.
+- `api/v1/*` is the owner read and management API (`cookie` or `Bearer pko_`): sessions, search, statistics, `GET api/v1/telemetry?days=7|30|90`, `POST api/v1/rtc/ice-servers` (`30/h`), login/sessions (`auth/sessions`), node CRUD (`GET/POST/PATCH/DELETE api/v1/nodes`), cookie-only `POST api/v1/nodes/join-tickets` (`Bearer pko_` returns `403`), the relay dashboard (`relay/sessions`, `relay/messages`, `relay/events`), the browser's node socket (`node/connect`), bots (`bots/*`), workspaces (`workspaces/*`), and Workspace projects (`workspace/project-keys`, `workspace/projects`). Owner `/api/v1/*` responses carry `X-Pika-Req-Id` and `Server-Timing`.
 - `POST /__internal/tail-ingest` ingests batched CPU-ms and fatal-outcome summaries from `workers/pika-tail` (`X-Pika-Tail-Secret`).
-- `api/public/v1/*` provides anonymous read access to published projects only (see [Publishing projects](#publishing-projects)), plus anonymous usage aggregates that any site may query (see [Usage API for other sites](#usage-api-for-other-sites)). `Server-Timing` is stripped on `/public/*`.
+- `api/public/*` provides anonymous read access to published projects only (see [Publishing projects](#publishing-projects)), anonymous usage aggregates that any site may query (see [Usage API for other sites](#usage-api-for-other-sites)), and HMAC-signed bot webhooks (`POST api/public/webhooks/:hookId`). `Server-Timing` is stripped on `/public/*` and `/api/public/*`.
 - `docs` and `docs/*` serve the public documentation without a pika login.
 - Every other path serves the UI. The server injects `<meta name="pika-base">` into `index.html`, so one build works under any base path.
 
@@ -133,7 +134,7 @@ The protocol and the read API are specified in [`docs/specs/SPEC.md`](../../docs
      PIKA_DATA_DIR=/srv/pika pika node create "Ana's laptop"
      ```
 
-     Then on the node: `pika-node server https://homelab.example/pika` and `pika-node start`. To allow agents on that node to read historical trajectories and memory (`/api/agent/v1/*`), enable **Agents can read** in the UI or run `pika node read-access "Ana's laptop" on`.
+     Then on the node: `pika-node server https://homelab.example/pika` and `pika-node start`. To allow agents on that node to read historical trajectories and memory (`/api/node/agent/*`), enable **Agents can read** in the UI or run `pika node read-access "Ana's laptop" on`.
 
 ### Logins, sessions, and nodes
 
@@ -141,7 +142,7 @@ The protocol and the read API are specified in [`docs/specs/SPEC.md`](../../docs
 - **`Secure` cookies:** with the default `--cookie-secure auto`, the cookie is `Secure` when a trusted proxy (`PIKA_TRUST_PROXY=1`) reports `X-Forwarded-Proto: https`. Set `PIKA_COOKIE_SECURE=always` if the proxy does not send that header; `never` is for plain-HTTP setups.
 - **Rate limits:** after 5 failed logins from one client address in 15 minutes, that address gets `429 Too Many Requests` with `Retry-After` until the oldest failure is 15 minutes old; a successful login clears its count. After 100 failed logins in an hour from all addresses together, every login is refused until the hour frees up. Join tickets allow at most 16 active unexpired tickets (10 min TTL each), and `POST /api/v1/rtc/ice-servers` is limited to 30 mints/hour. An IPv6 client counts by its /64. Behind a reverse proxy, set `PIKA_TRUST_PROXY=1`, or every client shares the proxy's address and its limits.
 - **If logins are blocked:** because of the global limit, anyone who can reach the login page can block new logins for up to an hour by sending wrong passwords from many addresses. Browsers that are already logged in keep working, and nodes keep uploading. To get back in, use a browser that is still logged in, or restart pika (`docker restart pika`, or stop and start `pika serve`), which clears every limit. Then block the offending addresses at the reverse proxy, or put an authenticating proxy in front with `PIKA_AUTH=proxy` if it keeps happening.
-- **Nodes:** each physical machine has one `nodes` row with an immutable UUID `id`, an editable `name` (up to 64 characters), a single SHA-256-hashed `pkn_` credential, `read_access` (default `0` / off until granted by the owner), and `public_key` (P-256 SPKI). Deleting a node (`DELETE /api/v1/nodes/:id` or `pika node revoke`) atomically closes its `NodeSocket` and `/api/relay/v2/connect` socket with `4401` within 2 seconds and immediately blocks `/api/ingest/v1/*` and `/api/agent/v1/*`.
+- **Nodes:** each physical machine has one `nodes` row with an immutable UUID `id`, an editable `name` (up to 64 characters), a single SHA-256-hashed `pkn_` credential, `read_access` (default `0` / off until granted by the owner), and `public_key` (P-256 SPKI). Deleting a node (`DELETE /api/v1/nodes/:id` or `pika node revoke`) atomically closes its `/api/node/ws` socket with `4401` within 2 seconds and immediately blocks `/api/node/ingest/*`, `/api/node/agent/*`, and `/api/node/sync/*`.
 
 ### Usage statistics and performance
 
@@ -155,16 +156,16 @@ Session summaries and wide model-call ledgers also show **Performance**: request
 
 ### Usage API for other sites
 
-Another website can read the same anonymous aggregates directly from pika, from its server or from visitors' browsers: `GET <url>/api/public/v1/usage` needs no login and allows any origin. It returns tokens, requests, and cost for each day, week, or month, optionally split by model or project.
+Another website can read the same anonymous aggregates directly from pika, from its server or from visitors' browsers: `GET <url>/api/public/usage` needs no login and allows any origin. It returns tokens, requests, and cost for each day, week, or month, optionally split by model or project.
 
 ```sh
-curl '<url>/api/public/v1/usage?days=30&by=model'                          # daily, per model, last 30 days
-curl '<url>/api/public/v1/usage?from=2026-01-01&interval=month'             # monthly since January
-curl '<url>/api/public/v1/usage?days=all&interval=total&by=project'         # all-time totals per project
+curl '<url>/api/public/usage?days=30&by=model'                          # daily, per model, last 30 days
+curl '<url>/api/public/usage?from=2026-01-01&interval=month'             # monthly since January
+curl '<url>/api/public/usage?days=all&interval=total&by=project'         # all-time totals per project
 ```
 
 ```js
-const usage = await (await fetch("https://pika.example.com/api/public/v1/usage?days=7&by=model")).json();
+const usage = await (await fetch("https://pika.example.com/api/public/usage?days=7&by=model")).json();
 for (const day of usage.periods) console.log(day.start, day.tokens, day.groups.map((m) => `${m.name}: ${m.tokens}`));
 ```
 
@@ -176,7 +177,7 @@ for (const day of usage.periods) console.log(day.start, day.tokens, day.groups.m
 | `by` | `model` or `project` | no split |
 | `excludeUnpublished` | `true` counts published, visible trajectories only | `false` |
 
-The response has `from`, `to`, `interval`, `by`, `excludeUnpublished`, a `total`, and `periods`: every interval of the range in order, with no gaps, each with its inclusive `start` and `end` day. Usage figures are `requests`, `tokens` (all four kinds together), `input`, `output`, `cacheRead`, `cacheWrite`, and `cost` (recorded USD). With `by`, the response has range-wide `groups` and each period has its own `groups` that had usage, each with a `name` and the same figures, most tokens first. A model `name` of `null` is usage without a recorded model, such as compactions and summaries. A project `name` of `null` is everything outside published projects, as on the public Statistics page: private project names never appear. `<url>/api/public/v1/statistics` is readable from other origins too. An invalid parameter returns 400 with a JSON error.
+The response has `from`, `to`, `interval`, `by`, `excludeUnpublished`, a `total`, and `periods`: every interval of the range in order, with no gaps, each with its inclusive `start` and `end` day. Usage figures are `requests`, `tokens` (all four kinds together), `input`, `output`, `cacheRead`, `cacheWrite`, and `cost` (recorded USD). With `by`, the response has range-wide `groups` and each period has its own `groups` that had usage, each with a `name` and the same figures, most tokens first. A model `name` of `null` is usage without a recorded model, such as compactions and summaries. A project `name` of `null` is everything outside published projects, as on the public Statistics page: private project names never appear. `<url>/api/public/statistics` is readable from other origins too. An invalid parameter returns 400 with a JSON error.
 
 ### Publishing projects
 
@@ -197,7 +198,7 @@ With pika's built-in password, visitors who aren't signed in find the gallery on
 
 #### Redaction
 
-The server scrubs credentials from everything the public pages and `api/public/v1/` return: titles, prompts, replies, tool summaries, entries, raw lines, and trace texts. A credential becomes `[REDACTED:<KIND>]`, where the kind is `PRIVATE_KEY`, `API_KEY`, `TOKEN`, `PASSWORD`, or `SECRET`, and the whole string value of a field in session content named for a secret (`password`, `api_key`, `token`, `authorization`, `cookie`, `key`, …) becomes `[REDACTED]`. Short or word values under exactly `key`, such as `"key": "value"` or `"key": "settings"`, stay unchanged. Nothing is kept that could put a value back. It covers:
+The server scrubs credentials from everything the public pages and `api/public/` return: titles, prompts, replies, tool summaries, entries, raw lines, and trace texts. A credential becomes `[REDACTED:<KIND>]`, where the kind is `PRIVATE_KEY`, `API_KEY`, `TOKEN`, `PASSWORD`, or `SECRET`, and the whole string value of a field in session content named for a secret (`password`, `api_key`, `token`, `authorization`, `cookie`, `key`, …) becomes `[REDACTED]`. Short or word values under exactly `key`, such as `"key": "value"` or `"key": "settings"`, stay unchanged. Nothing is kept that could put a value back. It covers:
 
 - PEM private keys;
 - provider and service API keys by their prefixes: OpenAI and Anthropic `sk-…`, GitHub and GitLab tokens, Google `AIza…`, Slack `xox…`, Stripe live keys, AWS access key ids, Hugging Face, Groq, xAI, npm, PyPI, DigitalOcean, and SendGrid keys;
@@ -231,12 +232,12 @@ The database stores a keyed digest, view totals, country and published project, 
 
 ### Relay
 
-Relay lets a running Pi session send a text message to any other running Pi session on any machine connected to this server, and the UI's **Active sessions** page lists every online session and lets you message one. In v2, each `pika-node` daemon opens a single multiplexed `/api/relay/v2/connect` WebSocket using its unified `pkn_` credential (supporting up to `512` catalog sessions per node in `<= 64 KiB` `session.upsert` batches, waking hibernated sessions on both 1:1 messages and room `@mentions`, with persistent ACK-after-persist dedupe). The protocol is specified in [`docs/specs/RELAY.md`](../../docs/specs/RELAY.md).
+Relay lets a running Pi session send a text message to any other running Pi session on any machine connected to this server, and the UI's **Active sessions** page lists every online session and lets you message one. Each `pika-node` daemon opens a single unified multiplexed `/api/node/ws` WebSocket using its `pkn_` credential (carrying Relay alongside E2E channels, agent/workspace sync, and Swarm Board updates; supporting up to `512` catalog sessions per node in `<= 64 KiB` `session.upsert` batches, waking hibernated sessions on both 1:1 messages and room `@mentions`, with persistent ACK-after-persist dedupe). The protocol is specified in [`docs/specs/RELAY.md`](../../docs/specs/RELAY.md).
 
-- **Open by default:** relay is on unless you start the server with `PIKA_RELAY=off`. Any node `pkn_` credential may connect, so **a node credential lets that node see and message every online session**. Revoke a node (`DELETE /api/v1/nodes/:id` or `pika node revoke`) to cut it off; both its `NodeSocket` and `/api/relay/v2/connect` socket close with `4401` within 2 seconds.
+- **Open by default:** relay is on unless you start the server with `PIKA_RELAY=off`. Any node `pkn_` credential may connect, so **a node credential lets that node see and message every online session**. Revoke a node (`DELETE /api/v1/nodes/:id` or `pika node revoke`) to cut it off; its `/api/node/ws` socket closes with `4401` within 2 seconds.
 - **Messages:** up to 32 KiB of text each, queued until the target session accepts them or 5 minutes pass. Online presence lives in memory; chatrooms (members, representatives, and the last 200 messages per room), the last 500 relay events, and unexpired queued messages are persisted in SQLite across restarts and spared by `pika reindex`. Session transcripts, which pika already stores, are the permanent record. Messages carry an informational hop count, with no hop-based chain limit. Each sending session may send 60 messages a minute and each node 300 a minute across its sessions; the server keeps at most 100 queued messages per target and 10,000 in total.
 - **Turning it off:** set `PIKA_RELAY=off` in the environment and restart the server (`--relay` is a value-less flag and cannot take `off`). Health then omits `"relay"` from `features`, so nodes stay offline from relay and the UI hides the page.
-- **Behind a proxy:** `/api/relay/` must stay open to nodes and needs WebSocket upgrades (see [Reverse proxy](#reverse-proxy)).
+- **Behind a proxy:** `/api/node/` must stay open to nodes and needs WebSocket upgrades (see [Reverse proxy](#reverse-proxy)).
 
 `PIKA_RELAY_TTL_SECS` and `PIKA_RELAY_HEARTBEAT_SECS` shorten the message lifetime and the heartbeat. They exist for tests and the end-to-end script only; do not set them in production.
 
@@ -244,24 +245,24 @@ Relay lets a running Pi session send a text message to any other running Pi sess
 
 pi agents can search and read your past trajectories, from every machine and project, to recall how something was done before, earlier decisions, and past errors and their fixes. They authenticate with the node's unified `pkn_` credential (injected over IPC by `pika-node` into headless `agent-host` workers). For least privilege, newly joined nodes start with `read_access` **off** (`0`) until granted by the owner on the Nodes/Devices page (`PATCH /api/v1/nodes/:id` `{ "readAccess": true }`) or via `pika node read-access <node> on`.
 
-Agents read under `api/agent/v1/`: the session list, sessions, their trees, turns, entries, and traces, search, Herder runs, and memory, unpublished and hidden trajectories included. Every text is scrubbed of credentials as on the public pages (see [Redaction](#redaction)), and images come without their bytes. A node whose read access is off gets 403 `{ "error": "read_access_denied" }`; a missing or revoked `pkn_` credential gets 401. These routes always take `pkn_` credentials, whatever `PIKA_AUTH` says, so an authenticating proxy must leave `/api/agent/` open (see [Reverse proxy](#reverse-proxy)). The API is specified in [`docs/specs/SPEC.md`](../../docs/specs/SPEC.md#agent-read-api).
+Agents read under `api/node/agent/`: the session list, sessions, their trees, turns, entries, and traces, search, Herder runs, and memory, unpublished and hidden trajectories included. Every text is scrubbed of credentials as on the public pages (see [Redaction](#redaction)), and images come without their bytes. A node whose read access is off gets 403 `{ "error": "read_access_denied" }`; a missing or revoked `pkn_` credential gets 401. These routes always take `pkn_` credentials, whatever `PIKA_AUTH` says, so an authenticating proxy must leave `/api/node/` open (see [Reverse proxy](#reverse-proxy)). The API is specified in [`docs/specs/SPEC.md`](../../docs/specs/SPEC.md#agent-read-api).
 
 ### Nodes
 
 Nodes let you run headless `AgentSession` SDK workers, inspect `BrowserTab` / `DesktopTab` streams, and use auxiliary `ShellTab` terminals and files on your machines from the UI's **Workspace** (`/workspace`), which fills the browser window like a desktop app. Each machine runs an OS-supervised `pika-node` daemon (see [`packages/pika-node`](../../packages/pika-node/)), plus the on-demand pure-Rust `crates/pika-rtc-helper` `str0m` sidecar when WebRTC (`pika-term/1` or opt-in `DesktopTab`) is active. The server authenticates daemons and your browser/desktop client, tracks which nodes are online, and forwards E2E-encrypted channel frames. The protocol, privilege matrix (`role: "admin" | "member"`), and threat model are in [`docs/specs/NODE.md`](../../docs/specs/NODE.md).
 
 - **Off by default:** start the server with `PIKA_NODES=on`. Health then lists `"nodes"`, the band shows the Workspace tab, and every UI response carries a strict `Content-Security-Policy`.
-- **Unified `pkn_` credentials:** `pika-node join <url>` (using a cookie-minted `pkt_` ticket from `POST /api/v1/nodes/join-tickets`) or `pika node create <name>` provisions one unified `pkn_…` credential per physical machine, used across `/api/node/v1/connect`, `/api/ingest/v1/*`, `/api/agent/v1/*` (when `read_access == 1`), and `/api/relay/v2/connect`. `pika node revoke` or `DELETE /api/v1/nodes/:id` cuts off all routes and closes both WebSockets with `4401` within 2 seconds.
+- **Unified `pkn_` credentials:** `pika-node join <url>` (using a cookie-minted `pkt_` ticket from `POST /api/v1/nodes/join-tickets`, redeemed at `POST /api/node/join`) or `pika node create <name>` provisions one unified `pkn_…` credential per physical machine, used across `/api/node/ws`, `/api/node/ingest/*`, `/api/node/agent/*` (when `read_access == 1`), and `/api/node/sync/*`. `pika node revoke` or `DELETE /api/v1/nodes/:id` cuts off all routes and closes `/api/node/ws` with `4401` within 2 seconds.
 - **The browser:** its node socket needs your login session (or `Bearer pko_` in Electron) and an `Origin` equal to pika's own. Behind a TLS proxy, run with `PIKA_TRUST_PROXY=1` or set `PIKA_PUBLIC_URL`, so that pika knows its HTTPS origin. Signing out closes the socket.
 - **Limits:** 32 online nodes, 64 open channels per node, 16 per browser tab, 30 channel opens a minute per tab, and 4 tabs per login session.
-- **Behind a proxy:** `/api/node/` must stay open to daemons and needs WebSocket upgrades, like `/api/relay/` (see [Reverse proxy](#reverse-proxy)). The browser's socket is under `api/v1/` and stays behind the proxy's login.
-- **Projects:** daemons report checkouts (clones and their worktrees), never projects. Workspace groups them into projects by a key the server computes with memory's rules (`POST api/v1/workspace/project-keys`): checkouts of one repository URL, on any node, are one project with the same key as its memory scope; a checkout without a remote is its own project per node (`local:<name>@node:<node id>`). The project names and collapsed states you set in Workspace are stored on the server (`api/v1/workspace/projects`, backed by the `workspace_projects` SQLite table), so every browser shows them; `pika reindex` leaves them alone.
+- **Behind a proxy:** `/api/node/` must stay open to daemons and needs WebSocket upgrades (see [Reverse proxy](#reverse-proxy)). The browser's socket is under `api/v1/` and stays behind the proxy's login.
+- **Projects:** daemons report checkouts (clones and their worktrees), never projects. Workspace groups them into projects by a key the server computes with memory's rules (`POST api/v1/workspace/project-keys`): checkouts of one repository URL, on any node, are one project with the same key as its memory scope; a checkout without a remote is its own project per node (`local:<name>@node:<node id>`). The project names, collapsed states, and publication flags you set are stored on the server (`api/v1/workspace/projects` and `api/v1/settings/publishing`, backed by the unified `projects` SQLite table), so every browser shows them; `pika reindex` leaves them alone.
 
 ### Upgrading to `0.3.0` (clean-slate baseline)
 
-- **Clean-slate baseline:** `v0.3.0` (`BUILD_NUMBER = 3`) removes pre-`0.2` / v1–v26 legacy migration tooling (`pika migrate-v2`, `pika node adopt-device`, `published_project_conflicts`, `deck_projects` → `workspace_projects`, `/api/v1/deck/*`, legacy short-name project deletion, WS v1 server-ping, and `RelayBrowser`). Upgrade Server, Web, Desktop, and `pika-node` together to `0.3.0+`; see [`COMPATIBILITY.md`](../../COMPATIBILITY.md).
+- **Clean-slate baseline:** `v0.3.0` (`BUILD_NUMBER = 3`, SQLite `PRAGMA user_version = 1`) removes pre-`0.2` / v1–v26 legacy migration tooling (`pika migrate-v2`, `pika node adopt-device`, `published_project_conflicts`, legacy `deck_projects` / `workspace_projects` consolidated into `projects`, `/api/v1/deck/*`, legacy short-name project deletion, WS v1 server-ping, and `RelayBrowser`) and consolidates routes into four namespaces (`/api/v1/*`, `/api/node/*`, `/api/public/*`, `/auth/*`). Upgrade Server, Web, Desktop, and `pika-node` together to `0.3.0+`; see [`COMPATIBILITY.md`](../../COMPATIBILITY.md).
 - **Two-token auth & node enrollment:** Unified `nodes` (`pkn_`) and `owner_tokens` (`pko_`) power all node, ingest, relay, and desktop connections. Enroll machines with `pika-node join <url>` (using a Join Ticket from **Settings → Nodes**) or `pika node create <name>`.
-- **Telemetry & bounded memory:** Zero-timer `telemetry_hourly` and `telemetry_anomalies` tables, `GET /api/v1/telemetry?days=7|30|90`, `PUT /api/ingest/v1/stage-line` (`<= 32 MiB`) alongside `8 MiB` `/api/ingest/v1/batch`, `POST /api/v1/rtc/ice-servers`, and optional `workers/pika-tail` (`POST /__internal/tail-ingest`).
+- **Telemetry & bounded memory:** Zero-timer `telemetry_hourly` and `telemetry_anomalies` tables, `GET /api/v1/telemetry?days=7|30|90`, `PUT /api/node/ingest/stage-line` (`<= 32 MiB`) alongside `8 MiB` `/api/node/ingest/batch`, `POST /api/v1/rtc/ice-servers`, and optional `workers/pika-tail` (`POST /__internal/tail-ingest`).
 
 ### Upgrading from 0.18
 
@@ -459,7 +460,7 @@ Every example:
 - allows request bodies of at least the server's `--max-body` (32 MiB by default) with `request_body max_size` or `client_max_body_size`; raise both together;
 - allows slow uploads: devices send gzip batches of up to 8 MiB uncompressed and give up on a batch after 30 s, then retry;
 - forwards `X-Forwarded-For` and `X-Forwarded-Proto`, so that with `PIKA_TRUST_PROXY=1` pika sees each client's address (for the login and pairing limits and the session list) and marks cookies `Secure` over HTTPS. Caddy sends both headers by default; nginx needs the two `proxy_set_header` lines;
-- passes WebSocket upgrades on `api/relay/`, for [Relay](#relay), and, with [Nodes](#nodes) on, on `api/node/` and `api/v1/node/` in the same way. Caddy does this as is. nginx needs a `location` for it with `proxy_http_version 1.1` and the `Upgrade` and `Connection` headers; because a `location` with its own `proxy_set_header` inherits none from the enclosing block, that location repeats `Host`, `X-Forwarded-For`, and `X-Forwarded-Proto`. The default 120 s read timeout is enough, since the server sends a heartbeat every 20 s;
+- passes WebSocket upgrades on `api/node/` (for unified node link & [Relay](#relay)) and, with [Nodes](#nodes) on, on `api/v1/node/` in the same way. Caddy does this as is. nginx needs a `location` for it with `proxy_http_version 1.1` and the `Upgrade` and `Connection` headers; because a `location` with its own `proxy_set_header` inherits none from the enclosing block, that location repeats `Host`, `X-Forwarded-For`, and `X-Forwarded-Proto`. The default 120 s read timeout is enough, since the client sends a heartbeat every 20 s;
 - with a path prefix, redirects `/pika` to `/pika/`, because the UI loads its assets by relative URL.
 
 Run pika behind a proxy with `PIKA_TRUST_PROXY=1`, and keep its port reachable only by the proxy (the examples bind it to `127.0.0.1`): when trusted, `X-Forwarded-For` decides the client address, and a client that reaches pika directly could set it.
@@ -478,7 +479,7 @@ location /pika/ {
     proxy_send_timeout 120s;
     proxy_read_timeout 120s;
 }
-location /pika/api/relay/ {
+location /pika/api/node/ {
     proxy_pass http://127.0.0.1:7171;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
@@ -503,12 +504,12 @@ homelab.example {
 }
 ```
 
-The proxy can handle viewer authentication with basic auth, forward auth through Authelia or Authentik, or restricted access through a VPN. Start pika with `PIKA_AUTH=proxy` and exempt these paths from the proxy's login, including your base path (for example `/pika/api/ingest/`):
+The proxy can handle viewer authentication with basic auth, forward auth through Authelia or Authentik, or restricted access through a VPN. Start pika with `PIKA_AUTH=proxy` and exempt these paths from the proxy's login, including your base path (for example `/pika/api/node/`):
 
-- `api/ingest/`, `api/relay/`, `api/agent/`, and `api/node/`: nodes authenticate with their unified `Authorization: Bearer pkn_…` credentials.
-- `api/v1/nodes/join`: a joining node redeems its short-lived `pkt_` ticket with a P-256 signature without a browser cookie (`api/v1/nodes/join-tickets` remains behind owner cookie authentication!).
+- `api/node/*`: nodes authenticate with their unified `Authorization: Bearer pkn_…` credentials (and `POST api/node/join` redeems a short-lived `pkt_` ticket with a P-256 signature without a browser cookie; `POST api/v1/nodes/join-tickets` remains behind owner cookie authentication!).
+- `auth/clients/token`: Desktop exchanges a single-use PKCE authorization code + verifier without a browser cookie (`auth/client/authorize` remains behind proxy login).
 - `api/health`: monitoring needs no login.
-- `public`, `public/*`, `api/public/*`, `docs`, `docs/*`, and `assets/*`: the public gallery, documentation, and their assets.
+- `public`, `public/*`, `api/public/*`, `docs`, `docs/*`, and `assets/*`: the public gallery, anonymous usage API, bot webhooks (HMAC-signed), documentation, and their assets.
 
 **Keep everything else, including the owner UI and `api/v1/`, behind the proxy's login.** With `PIKA_AUTH=proxy`, pika does not authenticate viewers itself. The examples include commented-out basic-auth settings with these exclusions. Set each device's `url` to the `https://` address: pika does not follow redirects, so uploads fail if the proxy redirects its configured `http://` URL.
 
@@ -549,6 +550,6 @@ bash scripts/perf.sh    # one year of generated data from five machines; latency
 
 Neither calls a live provider or downloads a browser; the UI checks use a locally installed Chrome.
 
-`e2e.sh` installs workspace dependencies via `pnpm`, builds the web UI, release binary, `pika-node`, and `apps/desktop`, checks that the binary refuses to start without a password (status 2), serves it under `/pika` with a password, and runs [`e2e/driver.ts`](../../e2e/driver.ts) and the `apps/desktop` Playwright E2E suite against a mock OpenAI-compatible provider. It verifies v2 node enrollment (`POST /api/v1/nodes/join-tickets` + `POST /api/v1/nodes/join`), trajectory ingest (including `PUT /api/ingest/v1/stage-line` and byte-identical export), captured request blocks, child-session links, Relay v2, `GET /api/v1/telemetry`, `POST /api/v1/rtc/ice-servers`, node revocation (`4401` on both `NodeSocket` and Relay v2), session sign-out, login rate-limiting (`429`), and Workspace/UI checks in light and dark themes. `PIKA_CHROME` selects the browser binary, `PIKA_E2E_SKIP_BUILD=1` reuses earlier installs and builds, and `PIKA_E2E_KEEP=1` keeps the temporary workspace and server data.
+`e2e.sh` installs workspace dependencies via `pnpm`, builds the web UI, release binary, `pika-node`, and `apps/desktop`, checks that the binary refuses to start without a password (status 2), serves it under `/pika` with a password, and runs [`e2e/driver.ts`](../../e2e/driver.ts) and the `apps/desktop` Playwright E2E suite against a mock OpenAI-compatible provider. It verifies node enrollment (`POST /api/v1/nodes/join-tickets` + `POST /api/node/join`), trajectory ingest (including `PUT /api/node/ingest/stage-line` and byte-identical export), captured request blocks, child-session links, unified `/api/node/ws` Relay, `GET /api/v1/telemetry`, `POST /api/v1/rtc/ice-servers`, node revocation (`4401` on `/api/node/ws`), session sign-out, login rate-limiting (`429`), and Workspace/UI checks in light and dark themes. `PIKA_CHROME` selects the browser binary, `PIKA_E2E_SKIP_BUILD=1` reuses earlier installs and builds, and `PIKA_E2E_KEEP=1` keeps the temporary workspace and server data.
 
 The ingest protocol, request blocks, link entries, child-session hook, read API, and configuration are specified in [`docs/specs/SPEC.md`](../../docs/specs/SPEC.md).

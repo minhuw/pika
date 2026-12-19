@@ -20,10 +20,10 @@ use pika_core::traits::IdGen;
 /// Maximum concurrent outbound R2 connections per Cloudflare Worker isolate (`RFC-007` / CF limit).
 pub const R2_FETCH_CONCURRENCY: usize = 6;
 
-/// Default raw batch cap for `POST /api/ingest/v1/batch` (`8 MiB`, RFC-007 §3.1.2).
+/// Default raw batch cap for `POST /api/node/ingest/batch` (`8 MiB`, RFC-007 §3.1.2).
 pub const MAX_BATCH_RAW_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum single line size for `PUT /api/ingest/v1/stage-line` (`32 MiB`, RFC-007 §3.1.2).
+/// Maximum single line size for `PUT /api/node/ingest/stage-line` (`32 MiB`, RFC-007 §3.1.2).
 pub const MAX_STAGE_LINE_RAW_BYTES: usize = 32 * 1024 * 1024;
 
 /// Hard control RPC frame cap for `PikaDO::fetch` (`1 MiB`, RFC-007 §3.1.1).

@@ -264,7 +264,7 @@ Otherwise it stays offline. `/relay` explains why, and the reason is reported on
 
 **Tools and the child hook follow the same conditions.** The tools are registered only in a session that is not a child and runs in `tui` or `rpc` mode; print and json sessions, including every Subagents and Herder child, never get them. The child-session hook is registered only while at least one session in the process could connect (not excluded, not `/relay off`, a supported mode, credentials present), because a registered hook makes Subagents persist every child session to disk; `/relay off` and `/relay on` re-evaluate it.
 
-**Children:** the extension registers a child-session hook in `globalThis[Symbol.for("pi-extensions.child-session-hooks")]`. Subagents and Herder append its factory last to every child session. The factory records the child's session id in a process-wide set when its `session_start` runs. The relay instance in a child defers its connect decision until after `session_start` handlers have run, and stays offline if its id is in that set.
+**Children:** the extension registers a child-session hook on `host.childSessionHooks` (`AgentHostContext`). Subagents and Herder append its factory last to every child session. The factory records the child's session id in a host-scoped set when its `session_start` runs. The relay instance in a child defers its connect decision until after `session_start` handlers have run, and stays offline if its id is in that set.
 
 **Lifecycle:**
 - One connection per online session, opened after `session_start`.

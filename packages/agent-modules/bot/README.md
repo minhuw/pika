@@ -6,7 +6,7 @@ Loaded automatically for Bot sessions via `AGENT_BOT_MODULES` / `resolveBotManif
 
 ## Host Bridge Contract
 
-`pika-node` injects a `BotHostBridge` on `Symbol.for("pi-extensions.bot-bridge")` (via `packages/agent-modules/runtime-registry.ts`) before session start with:
+`pika-node` passes a typed `BotHostBridge` on `host.bot` (`AgentHostContext` in `packages/agent-modules/host-context.ts`) before session start with:
 
 - `metadata`: `{ botId, name, slug, hostNodeId, hostNodeName, previousHostNodeName?, hostMovedAt?, permissionMode, soulMd, memoryMd, triggerKind, triggerSummary?, untrustedPayload?, runId?, automationId?, botDir? }`
 - `reportNeed(input)`: persists and syncs a `Needs you` item (`approval`, `proposal`, `suggestion`, or `question`)
@@ -27,7 +27,7 @@ Enforced structurally in `tool_call` (and propagated to child sessions via `sync
 
 - **`memory_upkeep` trigger lock**: hard-blocks every tool except `bot_update_memory` regardless of `permissionMode`.
 - **`read-only`**: hard-blocks `write`, `edit`, `bash`, `process_start`, `process_restart`, `process_stop`, `agent_desktop`, and mutating `herder`/`worker`/`board`/`scratch` actions (`launch`, `deliver`, `merge`, `spawn`, etc.).
-- **`propose-only`**: publishes a `ProposeOnlyPolicy` on `Symbol.for("pi-extensions.propose-only")` (so Herder auto-approves bounded goals/findings without dialogs while keeping worktrees parked and `agents-md` defers `AGENTS.md` edits to proposals), blocks `herder deliver`, blocks direct `write`/`edit` outside isolated worktrees and `.pi/scratch/`, and blocks `git push`, `git merge`, and privilege escalation (`sudo`/`doas`/`su`) in shell commands via `unbash` AST inspection.
+- **`propose-only`**: publishes a `ProposeOnlyPolicy` on `host.proposeOnly` (`AgentHostContext`, so Herder auto-approves bounded goals/findings without dialogs while keeping worktrees parked and `agents-md` defers `AGENTS.md` edits to proposals), blocks `herder deliver`, blocks direct `write`/`edit` outside isolated worktrees and `.pi/scratch/`, and blocks `git push`, `git merge`, and privilege escalation (`sudo`/`doas`/`su`) in shell commands via `unbash` AST inspection.
 - **`full-access`**: allows full workspace tools while keeping secret screening active on `bot_update_memory`.
 
 ## Tools

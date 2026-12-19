@@ -41,7 +41,7 @@ export function mapMemoryAuthError(
 	const code = res.code ?? (typeof res.body?.error === "string" ? res.body.error : undefined);
 	if (res.status === 403 && code === "read_access_denied") {
 		return includeAdvice
-			? `this device may not use agent memory on the pika server (HTTP 403 read_access_denied). Ask the user to grant it read access: turn on "Agents can read" for this device on ${safeUrl}/devices, or run \`pika token read-access <device> on\` on the server.`
+			? `this device may not use agent memory on the pika server (HTTP 403 read_access_denied). Ask the user to grant it read access: turn on "Agents can read" for this node on ${safeUrl}/settings/nodes, or run \`pika node read-access <node> on\` on the server.`
 			: `this device may not use agent memory on the pika server at ${safeUrl} (HTTP 403 read_access_denied).`;
 	}
 	return undefined;

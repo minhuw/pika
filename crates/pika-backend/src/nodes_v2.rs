@@ -184,7 +184,7 @@ pub fn patch_node<M: Meta>(
 }
 
 // =========================================================================
-// Cookie-Minted Join Tickets (`pkt_`) & `POST /api/v1/nodes/join`
+// Cookie-Minted Join Tickets (`pkt_`) & `POST /api/node/join`
 // =========================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -348,7 +348,7 @@ pub fn verify_join_possession_signature(
     verify_p256_spki_sha256(spki_der, &prehash, sig_bytes)
 }
 
-/// Redeems a `pkt_<43_chars>` join ticket (`POST /api/v1/nodes/join`, RFC-004 §3.1.2):
+/// Redeems a `pkt_<43_chars>` join ticket (`POST /api/node/join`, RFC-004 §3.1.2):
 /// - Verifies P-256 ECDSA possession signature over `SHA-256("pika-node/1 join" || ticket || spki_der)`
 /// - Provides 60 s idempotent retry for identical `(ticket, nodePublicKey)`
 /// - Mints a unified `pkn_` credential + `nodeId` + optional `adminClient`

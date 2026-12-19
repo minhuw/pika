@@ -45,7 +45,7 @@ Run your [pika server](../crates/pika-server/README.md), then enroll each machin
 pika-node join https://homelab.example/pika
 ```
 
-Generate a Join Ticket in the web UI under **Settings → Nodes** (or run `pika node create <name>` on the server and pipe the `pkn_` credential to `pika-node server <url>`). `pika-node` stores the connection in `$PIKA_NODE_HOME/config.json` and injects host configuration into managed `agent-host` workers automatically (`Symbol.for("pi-pika.host-config")`). Uploads include file contents and command output; use a server you control.
+Generate a Join Ticket in the web UI under **Settings → Nodes** (or run `pika node create <name>` on the server and pipe the `pkn_` credential to `pika-node server <url>`). `pika-node` stores the connection in `$PIKA_NODE_HOME/config.json` and passes typed host configuration into managed `agent-host` workers via `AgentHostContext` (`packages/agent-modules/host-context.ts`, keeping `pkn_` credentials strictly inside the daemon). Uploads include file contents and command output; use a server you control.
 
 Use `/pika` (or `/pika status`) inside a session to inspect upload status, `/pika project` to configure repository project identity, and `PIKA_DISABLED=1` to disable uploads. See the [pika module reference](../packages/agent-modules/pika/README.md#configuration) for exclude patterns, memory dream settings, and relay side-answer settings. Relay and recall share the same node connection.
 

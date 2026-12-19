@@ -80,7 +80,7 @@ When `agent_desktop` runs a `screenshot` command (`argv: ["screenshot", "--app",
 - **Deterministic session IDs:** Unless `session` or `--session` is explicitly provided, `AGENT_DESKTOP_SESSION` defaults to `pi-<sessionId>` (derived from `ctx.sessionManager.getSessionId()`). Concurrent Pi sessions keep separate snapshot namespaces without colliding.
 - **Status bar:** While one or more desktop sessions are active in a Pi session, the extension publishes `ctx.ui.setStatus("agent-desktop", "desktop: <session>")` (or `desktop: <first> (+N)`).
 - **Automatic cleanup:** Ending a session (`session end` via `agent_desktop` or `/agent-desktop close`), switching sessions (`session_before_switch`), or shutting down the session (`session_shutdown`) invokes `agent-desktop --session <id> session end` for each tracked session and clears the `agent-desktop` status entry.
-- **Child-session propagation:** While active, the extension registers itself in `globalThis[Symbol.for("pi-extensions.child-session-hooks")]` so delegated child sessions also receive `agent_desktop`.
+- **Child-session propagation:** While active, the extension registers itself on `host.childSessionHooks` (`AgentHostContext`) so delegated child sessions also receive `agent_desktop`.
 
 ## Development
 

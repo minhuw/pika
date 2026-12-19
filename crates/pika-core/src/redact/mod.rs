@@ -1,4 +1,4 @@
-//! Credential scrubbing for what pika serves to anonymous visitors: published trajectories under `/api/public/v1/`
+//! Credential scrubbing for what pika serves to anonymous visitors: published trajectories under `/api/public/`
 //! and the text public search indexes. Stored lines, entries and blobs, and everything the owner reads, stay as
 //! written; only what leaves through a public page is scrubbed.
 //!
