@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::{self, SETTING_CATALOG_REV, chunk_params, placeholders};
 use crate::fold::{MARK_END, MARK_START, TITLE_CHARS};
-use crate::redact::{self, Scope};
+use crate::redact::{self, PikaScope};
 use crate::search_seam::{DocKey, SearchKind};
 use crate::tokenizer::{ParsedQuery, QueryToken, Token, parsed_query_matches_tokens, tokenize};
 use crate::traits::{Clock, MetaRead, Objects, SqlVal, ZstdCodec, assert_bind_limit};
@@ -2177,11 +2177,11 @@ async fn project_single_candidate<O: Objects, Z: ZstdCodec>(
             .map(|(_, kind, text)| text.len() + 3 >= kind.cap())
             .collect();
         {
-            let mut scope = Scope::new();
+            let mut scope = PikaScope::new();
             for ((_, _, text), &cut) in parts.iter_mut().zip(&flags) {
                 scope.maybe_cut_text(text, cut);
             }
-            scope.finish();
+            let _ = scope.finish(); // TODO(RFC-009 privacy): fail closed
         }
 
         let Some((_, _, scrubbed_text)) = parts
@@ -2770,7 +2770,7 @@ fn scrub_response<'a>(
             raw
         })
         .collect();
-    let mut scope = Scope::new();
+    let mut scope = PikaScope::new();
     for title in titles {
         scope.cut_text(title, TITLE_CHARS);
     }
@@ -2778,7 +2778,7 @@ fn scrub_response<'a>(
         scope.cut_text(&mut hit.session_title, TITLE_CHARS);
         scope.text(&mut hit.snippet);
     }
-    scope.finish();
+    let _ = scope.finish(); // TODO(RFC-009 privacy): fail closed
     for (hit, marked) in hits.into_iter().zip(marked) {
         hit.snippet = if hit.snippet == marked.replace([MARK_START, MARK_END], "") {
             render_snippet(&marked)

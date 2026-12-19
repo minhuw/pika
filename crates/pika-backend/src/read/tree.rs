@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use pika_core::fold::TITLE_CHARS;
 use pika_core::read_pin::ReadScope;
-use pika_core::redact::{Scope, scrub_cut_text};
+use pika_core::redact::{PikaScope, scrub_cut_text};
 use pika_core::sql_params;
 use pika_core::traits::{Meta, MetaRead, SqlRow};
 use pika_core::util::cut_chars;
@@ -189,11 +189,11 @@ pub fn handle_tree<M: Meta>(
             if scope != ReadScope::Owner {
                 let visible_ids: HashSet<String> =
                     nodes.iter().map(|n| n.summary.id.clone()).collect();
-                let mut s = Scope::new();
+                let mut s = PikaScope::new();
                 for node in &mut nodes {
                     s.cut_text(&mut node.summary.title, TITLE_CHARS);
                 }
-                s.finish();
+                let _ = s.finish(); // TODO(RFC-009 privacy): fail closed
                 for node in &mut nodes {
                     if let Some(ref pid) = node.summary.parent_session_id
                         && !visible_ids.contains(pid)

@@ -81,8 +81,9 @@ fn cjk_named(names: &[&str]) -> Regex {
     .unwrap()
 }
 
-/// Every pattern is compiled once per process, here.
-pub(super) static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
+/// The rules in precedence order, with `extra` inserted before the generic JWT, URL, `Authorization` and assignment
+/// rules so [`first_and_longest`] keeps an extra token's `[REDACTED:API_KEY]` where a generic rule overlaps it.
+fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
     let re = |pattern: &str| Regex::new(pattern).unwrap();
     let rule = |kind, re: Regex| Rule {
         kind,
@@ -93,7 +94,7 @@ pub(super) static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         ok: None,
         at: None,
     };
-    vec![
+    let mut rules = vec![
         Rule {
             markers: strings(&["PRIVATE KEY"]),
             ..rule("PRIVATE_KEY", re(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]+?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----"))
@@ -125,14 +126,9 @@ pub(super) static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             bound: TOKEN_CH,
             ..rule("API_KEY", re(r"(?:hf_[A-Za-z0-9]{30,}|gsk_[A-Za-z0-9]{40,}|xai-[A-Za-z0-9]{40,}|npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{50,}|dop_v1_[a-f0-9]{64}|SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43})"))
         },
-        // pika's own device tokens (`auth::insert_token`): pika_ and 32 random bytes in lowercase hex
-        Rule { markers: strings(&["pika_"]), bound: TOKEN_CH, ..rule("API_KEY", re(r"pika_[0-9a-f]{64}")) },
-        // pika's own node credentials (`nodes::create_node`): pkn_ and 32 random bytes in unpadded base64url
-        Rule { markers: strings(&["pkn_"]), bound: TOKEN_CH, ..rule("API_KEY", re(r"pkn_[A-Za-z0-9_-]{43}")) },
-        // pika's own owner tokens (`owner_tokens`): pko_ and 32 random bytes in unpadded base64url
-        Rule { markers: strings(&["pko_"]), bound: TOKEN_CH, ..rule("API_KEY", re(r"pko_[A-Za-z0-9_-]{43}")) },
-        // pika's own join tickets (`join_tickets`): pkt_<secret> with optional .<sha256_hex(adminSpki)>
-        Rule { markers: strings(&["pkt_"]), bound: TOKEN_CH, ..rule("API_KEY", re(r"pkt_[A-Za-z0-9_-]+(?:\.[0-9a-f]{64})?")) },
+    ];
+    rules.extend(extra);
+    rules.extend([
         Rule {
             markers: strings(&["eyJ"]),
             bound: TOKEN_CH,
@@ -192,8 +188,72 @@ pub(super) static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
                     names_pattern()
                 )))
         },
-    ]
-});
+    ]);
+    rules
+}
+
+/// A product's own token format, added to [`RuleSet::standard`] by [`RuleSet::with_extra_token_rules`]: found as
+/// `kind` (`API_KEY` or `TOKEN`) wherever `pattern` matches with no token character (`A-Za-z0-9_-`) against either
+/// end, and only looked for in a text containing one of `markers`.
+#[derive(Clone, Copy, Debug)]
+pub struct TokenRule {
+    pub kind: &'static str,
+    pub pattern: &'static str,
+    pub markers: &'static [&'static str],
+}
+
+/// Says whether the start of a token a cut left at a text's end (`all`: marker and value; `value`: after the marker)
+/// is a credential's start rather than a name, for prefixes a product adds whose values have a narrower alphabet.
+pub type CutGuard = fn(all: &str, value: &str) -> bool;
+
+/// The prefixes [`RuleSet::standard`]'s token rules start with, as [`cut_tail`] looks for them at a cut's end.
+const STANDARD_CUT_PREFIXES: &str =
+    r"sk-|[a-z]{2,4}_sk_|gh[pousr]_|github_pat_|glpat-|AIza|xox[abposr]-|[sr]k_live_|AKIA|ASIA|hf_|gsk_|xai-|npm_|pypi-|dop_v1_|SG\.";
+
+/// One compiled set of credential rules. Every pattern is compiled once, when the set is built; build a set once per
+/// process (a `static LazyLock<RuleSet>`) and hand `&'static` references to scopes.
+pub struct RuleSet {
+    pub(super) rules: Vec<Rule>,
+    /// A token's marker, as the rules have them, and its first characters through the text's end.
+    cut_token: Regex,
+    cut_guard: Option<CutGuard>,
+}
+
+impl RuleSet {
+    /// The generic rules: vendor keys, JWTs, URL passwords, `Authorization` headers, secret assignments, private keys.
+    pub fn standard() -> Self {
+        Self::with_extra_token_rules(&[], &[], None)
+    }
+
+    /// [`RuleSet::standard`] plus `extra_rules`, inserted before the generic JWT, URL, `Authorization` and
+    /// assignment rules so their kind wins where they overlap; `extra_cut_prefixes` are the extra tokens' literal
+    /// prefixes, looked for at a cut text's end, and `cut_guard` turns away cut starts that read as names.
+    pub fn with_extra_token_rules(
+        extra_rules: &[TokenRule],
+        extra_cut_prefixes: &[&str],
+        cut_guard: Option<CutGuard>,
+    ) -> Self {
+        let extra = extra_rules
+            .iter()
+            .map(|t| Rule {
+                kind: t.kind,
+                re: Regex::new(t.pattern).unwrap(),
+                markers: strings(t.markers),
+                fold: Vec::new(),
+                bound: TOKEN_CH,
+                ok: None,
+                at: None,
+            })
+            .collect();
+        let mut prefixes = STANDARD_CUT_PREFIXES.to_owned();
+        for p in extra_cut_prefixes {
+            prefixes.push('|');
+            prefixes.push_str(&regex::escape(p));
+        }
+        let cut_token = Regex::new(&format!(r"(?:{prefixes}|eyJ)([A-Za-z0-9_.\-]+)$")).unwrap();
+        Self { rules: build_rules(extra), cut_token, cut_guard }
+    }
+}
 
 /// Saved discovery, including decoded JSON strings and their source offsets for cross-text echoes.
 #[derive(Default)]
@@ -300,7 +360,7 @@ pub(super) fn discover(s: &str, known: &mut Known, depth: usize, cut: bool, frag
     }
     out.spans = first_and_longest(out.spans);
     // A leaf reaching EOF already handled its decoded tail (including image/reference protection).
-    if cut && last != s.len() { with_cut_tail(s, out) } else { out }
+    if cut && last != s.len() { with_cut_tail(s, known.rules, out) } else { out }
 }
 
 fn append_remapped_child(out: &mut Discovery, child: Discovery, offsets: &[usize]) {
@@ -328,7 +388,7 @@ pub(super) fn discover_plain(s: &str, start: usize, end: usize, known: &mut Know
 
 fn discover_rules(s: &str, start: usize, end: usize, known: &mut Known, out: &mut Discovery, cut: bool) {
     let text = &s[start..end];
-    let spans = find_rules(text);
+    let spans = find_rules(text, known.rules);
     // A match ending at a stored cut is not evidence of the credential's complete value.
     for f in &spans {
         if !cut || f.end != text.len() { known.learn(&text[f.start..f.end], f.kind); }
@@ -343,13 +403,13 @@ fn discover_rules(s: &str, start: usize, end: usize, known: &mut Known, out: &mu
 
 
 /// What the rules find in plain text, where they overlap the first to start and of those the longest.
-fn find_rules(s: &str) -> Vec<Span> {
+fn find_rules(s: &str, set: &RuleSet) -> Vec<Span> {
     let mut found = Vec::new();
     if s.len() < 3 {
         return found;
     }
     let mut lower: Option<Cow<'_, str>> = None;
-    for rule in RULES.iter() {
+    for rule in set.rules.iter() {
         if !rule.markers.is_empty() && !rule.markers.iter().any(|m| s.contains(m.as_str())) {
             continue;
         }
@@ -476,8 +536,8 @@ fn line_break(s: &[u8], i: usize) -> Option<usize> {
 // ---- text cut at its end -------------------------------------------------------------------------------------
 
 /// `spans`, what the rules found in `s`, with the start of a credential that a cut at `s`'s end may have left.
-fn with_cut_tail(s: &str, mut found: Discovery) -> Discovery {
-    if let Some(tail) = cut_tail(s)
+fn with_cut_tail(s: &str, set: &RuleSet, mut found: Discovery) -> Discovery {
+    if let Some(tail) = cut_tail(s, set)
         && !found.spans.iter().any(|f| f.kind == KEEP_SPAN && f.start < tail.end && tail.start < f.end)
     {
         found.spans.push(tail);
@@ -489,11 +549,6 @@ fn with_cut_tail(s: &str, mut found: Discovery) -> Discovery {
 /// How far before the last run of non-blanks a name and its separator are looked for: `DB_PASSWORD = `,
 /// `Authorization: Bearer `.
 const CUT_CONTEXT: usize = 64;
-
-/// A token's marker, as the rules have them, and its first characters through the text's end.
-static CUT_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:sk-|[a-z]{2,4}_sk_|gh[pousr]_|github_pat_|glpat-|AIza|xox[abposr]-|[sr]k_live_|AKIA|ASIA|hf_|gsk_|xai-|npm_|pypi-|dop_v1_|SG\.|pika_|pkn_|pko_|pkt_|eyJ)([A-Za-z0-9_.\-]+)$").unwrap()
-});
 
 /// An Authorization header's scheme and the start of its credential.
 static CUT_AUTHORIZATION: LazyLock<Regex> = LazyLock::new(|| {
@@ -519,7 +574,7 @@ static CUT_FIELD: LazyLock<Regex> = LazyLock::new(|| {
 /// follows it, when that reads as random (a digit or a capital in it, a digit after AKIA or ASIA); the start of a value after an Authorization
 /// header's scheme, a URL's user or a secret's name. Each runs to the end with no blank in it but a separator's, so
 /// text that ends in a blank, and ordinary words, are never taken.
-fn cut_tail(s: &str) -> Option<Span> {
+fn cut_tail(s: &str, set: &RuleSet) -> Option<Span> {
     if let Some(key) = open_key_at_end(s) {
         return Some(key);
     }
@@ -535,17 +590,17 @@ fn cut_tail(s: &str) -> Option<Span> {
     let bytes = s.as_bytes();
     let span = |m: regex::Match<'_>, kind| Span { start: from + m.start(), end: s.len(), kind };
     let lower = ascii_lower(window);
-    let token_marker = RULES.iter().filter(|r| matches!(r.kind, "API_KEY" | "TOKEN"))
+    let token_marker = set.rules.iter().filter(|r| matches!(r.kind, "API_KEY" | "TOKEN"))
         .any(|r| r.markers.iter().any(|m| window.contains(m.as_str())));
-    if let Some(caps) = token_marker.then(|| CUT_TOKEN.captures(window)).flatten() {
+    if let Some(caps) = token_marker.then(|| set.cut_token.captures(window)).flatten() {
         let all = caps.get(0).unwrap();
         let a = from + all.start();
         // AKIA and ASIA start words in capitals too (ASIAN); an AWS key id's start has a digit in it
         let v = caps[1].as_bytes();
         let aws = all.as_str().starts_with("AKIA") || all.as_str().starts_with("ASIA");
         let random = v.iter().any(u8::is_ascii_digit) || !aws && v.iter().any(u8::is_ascii_uppercase);
-        // a pika token is lowercase hex only: pika_v2 and pika_config_1 are names
-        let random = random && (!all.as_str().starts_with("pika_") || v.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+        // a product's guard turns away starts that read as names (a lowercase-hex-only token's `name_v2`)
+        let random = random && set.cut_guard.is_none_or(|guard| guard(all.as_str(), &caps[1]));
         if random && (a == 0 || !TOKEN_CH.contains(&bytes[a - 1])) {
             return Some(span(all, if all.as_str().starts_with("eyJ") { "TOKEN" } else { "API_KEY" }));
         }
@@ -611,8 +666,9 @@ fn first_and_longest(mut found: Vec<Span>) -> Vec<Span> {
 // ---- values found in a scope ----------------------------------------------------------------------------------
 
 /// The values of [`MIN_KNOWN`] characters or more found in a scope, each with the kind it was first found as.
-#[derive(Default)]
 pub(super) struct Known {
+    /// The rules this scope finds credentials with.
+    pub(super) rules: &'static RuleSet,
     entries: Vec<(String, &'static str)>,
     hashes: HashSet<u64>,
     pub(super) total_bytes: usize,
@@ -620,6 +676,15 @@ pub(super) struct Known {
 }
 
 impl Known {
+    pub(super) fn new(rules: &'static RuleSet) -> Self {
+        Self { rules, entries: Vec::new(), hashes: HashSet::new(), total_bytes: 0, limit_exceeded: false }
+    }
+
+    /// An empty set over the same rules, for finds that are not learned.
+    pub(super) fn scratch(&self) -> Self {
+        Self::new(self.rules)
+    }
+
     fn learn(&mut self, v: &str, kind: &'static str) {
         if v.chars().count() < MIN_KNOWN || v.contains("[REDACTED") {
             return;
@@ -758,7 +823,7 @@ pub(super) fn discover_text_windowed(s: &str, known: &mut Known) -> CoreResult<(
 /// Applies rules + learned `known` values to `buf[..commit_limit]` and returns `(emitted_end, redacted_prefix)`.
 /// Extends `commit_limit` past any redaction span straddling it so credentials are never split.
 pub(super) fn redact_window_prefix(buf: &str, target_commit: usize, known: &Known) -> (usize, String) {
-    let mut scratch = Known::default();
+    let mut scratch = known.scratch();
     let mut rules = Discovery::default();
     discover_plain(buf, 0, buf.len(), &mut scratch, &mut rules, false);
 

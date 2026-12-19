@@ -6,7 +6,7 @@ use pika_core::fold::{
 };
 use pika_core::pdx::{PdxEntryMeta, PdxSpokesmanRewrite, PdxStreamKind, PdxTurn};
 use pika_core::read_pin::{ReadPin, ReadPinMeta, ReadScope};
-use pika_core::redact::Scope;
+use pika_core::redact::PikaScope;
 use pika_core::traits::{Clock, Meta, Objects, ZstdCodec};
 use pika_core::util::{format_iso_ms, parse_json_lenient};
 use serde::Serialize;
@@ -206,14 +206,14 @@ fn build_turns_from_assembly(
             let mut spokesman = target_mc_seq.and_then(|seq| spokesman_by_seq.get(&seq).cloned());
 
             if redact {
-                let mut s = Scope::new();
+                let mut s = PikaScope::new();
                 s.text(&mut user_text);
                 s.text(&mut final_text);
                 if let Some(ref mut sp) = spokesman {
                     s.text(&mut sp.original_text);
                     s.text(&mut sp.rewritten_text);
                 }
-                s.finish();
+                let _ = s.finish(); // TODO(RFC-009 privacy): fail closed
             }
 
             Turn {

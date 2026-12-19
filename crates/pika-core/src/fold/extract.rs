@@ -25,7 +25,7 @@ use super::parse::{
 use crate::EngineConfig;
 use crate::pdx::PdxStreamKind;
 use crate::pricing::RECORDED;
-use crate::redact::{self, Scope, scrub_text};
+use crate::redact::{self, PikaScope, scrub_text};
 use crate::requests;
 use crate::search_seam::{DocDraft, SearchKind};
 use crate::util::{
@@ -523,7 +523,7 @@ pub fn extract_line(
 
                     // Single sibling-scope redaction across assistant prose + all non-memory tool calls.
                     {
-                        let mut scope = Scope::new();
+                        let mut scope = PikaScope::new();
                         scope.text(&mut text_for_doc);
                         for item in &mut tool_doc_inputs {
                             match item {
@@ -536,7 +536,7 @@ pub fn extract_line(
                                 }
                             }
                         }
-                        scope.finish();
+                        let _ = scope.finish(); // TODO(RFC-009 privacy): fail closed
                     }
 
                     push_doc_draft(

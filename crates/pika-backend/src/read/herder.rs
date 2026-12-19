@@ -4,7 +4,7 @@ use pika_core::catalog::HIDDEN_SESSION_IDS_SQL;
 use pika_core::pdx::{PdxHerderEvent, decode_pdx};
 use pika_core::pjl_cursor::stream_pinned_lines;
 use pika_core::read_pin::{ReadScope, acquire_read_pin};
-use pika_core::redact::Scope;
+use pika_core::redact::PikaScope;
 use pika_core::sql_params;
 use pika_core::traits::{Clock, Meta, MetaReadExt, Objects, SqlRow, SqlVal, ZstdCodec};
 use pika_core::util::{format_iso_ms, parse_json_lenient};
@@ -166,12 +166,12 @@ pub fn handle_herder_runs<M: Meta>(
             vec![json!(run.last_at_ms), json!(run.run_id)]
         });
         if scope != ReadScope::Owner {
-            let mut sc = Scope::new();
+            let mut sc = PikaScope::new();
             for run in &mut page_res.items {
                 sc.text(&mut run.title);
                 sc.text(&mut run.repo);
             }
-            sc.finish();
+            let _ = sc.finish(); // TODO(RFC-009 privacy): fail closed
         }
         Ok(page_res)
     })
@@ -328,7 +328,7 @@ pub async fn handle_herder_run_detail<M: Meta, O: Objects>(
     }
 
     if scope != ReadScope::Owner {
-        let mut redact_scope = Scope::new();
+        let mut redact_scope = PikaScope::new();
         redact_scope.text(&mut run.title);
         redact_scope.text(&mut run.repo);
         if let Some(ref mut g) = goal {
@@ -365,7 +365,7 @@ pub async fn handle_herder_run_detail<M: Meta, O: Objects>(
                 redact_scope.text(p);
             }
         }
-        redact_scope.finish();
+        let _ = redact_scope.finish(); // TODO(RFC-009 privacy): fail closed
     }
 
     Ok(RunDetail {

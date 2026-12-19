@@ -11,7 +11,7 @@ use crate::fold::{
     USER_TEXT_CHARS, is_memory_tool, nested_memory,
 };
 use crate::pjl::{PjlFooter, PjlLine, fetch_pjl_footer, read_pjl_range};
-use crate::redact::Scope;
+use crate::redact::PikaScope;
 use crate::fold::tool_summary_from_value;
 use crate::traits::{Clock, MaybeSend, MaybeSync, Meta, MetaRead, Objects, ZstdCodec};
 use crate::util::{cut_chars, parse_json_lenient, serde_b64};
@@ -932,11 +932,11 @@ pub fn redact_entries_batch(
     }
 
     if redact {
-        let mut scope = Scope::new();
+        let mut scope = PikaScope::new();
         for item in &mut items {
             scope.content(&mut item.raw);
         }
-        scope.finish();
+        let _ = scope.finish(); // TODO(RFC-009 privacy): fail closed
         for item in &mut items {
             truncate_strings(&mut item.raw);
         }
@@ -947,7 +947,7 @@ pub fn redact_entries_batch(
 
 /// Redacts one raw JSONL line using the unified zero-DOM streaming scanner (`RFC-007` §3.2.2).
 pub fn redact_raw_line(line: &str, memory_calls: &BTreeSet<String>) -> String {
-    let mut scope = Scope::new();
+    let mut scope = PikaScope::new();
     let _ = scope.discover(line);
     scope.scrub_line(line, memory_calls).unwrap_or_default()
 }
@@ -959,7 +959,7 @@ pub fn redact_raw_line_streaming<W: std::io::Write>(
     memory_calls: &BTreeSet<String>,
     out: &mut W,
 ) -> CoreResult<()> {
-    let mut scope = Scope::new();
+    let mut scope = PikaScope::new();
     scope.discover(line)?;
     scope.scrub_line_streaming(line, memory_calls, out)
 }
@@ -984,7 +984,7 @@ where
     W: std::io::Write,
     F: FnMut(u32, &mut W) -> CoreResult<()>,
 {
-    let mut scope = Scope::new();
+    let mut scope = PikaScope::new();
     // Pass 1: discover cross-session credentials frame-by-frame.
     crate::pjl_cursor::stream_pinned_lines(
         pin,
@@ -1075,7 +1075,7 @@ pub fn redact_and_finish_public_trace(
     trace: &mut PublicTrace,
     memory_calls: &BTreeSet<String>,
 ) {
-    let mut scope = Scope::new();
+    let mut scope = PikaScope::new();
     for t in &mut trace.turns {
         scope.cut_text(&mut t.user_text, USER_TEXT_CHARS);
     }
@@ -1113,7 +1113,7 @@ pub fn redact_and_finish_public_trace(
         }
         scope.cut_text(&mut child.title, TITLE_CHARS);
     }
-    scope.finish();
+    let _ = scope.finish(); // TODO(RFC-009 privacy): fail closed
 
     // finish_public
     for rec in &mut trace.records {

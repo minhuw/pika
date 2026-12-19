@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use pika_core::catalog::{HIDDEN_SESSION_IDS_SQL, placeholders};
 use pika_core::fold::TITLE_CHARS;
 use pika_core::read_pin::ReadScope;
-use pika_core::redact::Scope;
+use pika_core::redact::PikaScope;
 use pika_core::sql_params;
 use pika_core::traits::{Meta, MetaRead, MetaReadExt, SqlRow, SqlVal};
 use pika_core::util::{self, bare_model, format_iso_ms};
@@ -84,7 +84,7 @@ fn strip_public_summary(s: &mut SessionSummary) {
     s.hidden_by = None;
 }
 
-fn scrub_summary_with_scope<'a>(sc: &mut Scope<'a>, summary: &'a mut SessionSummary) {
+fn scrub_summary_with_scope<'a>(sc: &mut PikaScope<'a>, summary: &'a mut SessionSummary) {
     sc.cut_text(&mut summary.title, TITLE_CHARS);
     if let Some(ref mut link) = summary.link {
         sc.content(link);
@@ -95,9 +95,9 @@ fn scrub_summary_in_scope(summary: &mut SessionSummary, scope: ReadScope) {
     if scope == ReadScope::Owner {
         return;
     }
-    let mut s = Scope::new();
+    let mut s = PikaScope::new();
     scrub_summary_with_scope(&mut s, summary);
-    s.finish();
+    let _ = s.finish(); // TODO(RFC-009 privacy): fail closed
 }
 
 pub(super) fn summary_from_row_inner(
@@ -445,11 +445,11 @@ pub fn handle_list_sessions<M: Meta>(
                     s.hidden_by = None;
                 }
             }
-            let mut sc = Scope::new();
+            let mut sc = PikaScope::new();
             for s in &mut result.items {
                 scrub_summary_with_scope(&mut sc, s);
             }
-            sc.finish();
+            let _ = sc.finish(); // TODO(RFC-009 privacy): fail closed
         }
         Ok(result)
     })
@@ -535,12 +535,12 @@ pub fn handle_get_session<M: Meta>(
                     ch.summary.hidden_by = None;
                 }
             }
-            let mut sc = Scope::new();
+            let mut sc = PikaScope::new();
             scrub_summary_with_scope(&mut sc, &mut summary);
             for ch in &mut children {
                 scrub_summary_with_scope(&mut sc, &mut ch.summary);
             }
-            sc.finish();
+            let _ = sc.finish(); // TODO(RFC-009 privacy): fail closed
         }
 
         Ok(Some(SessionDetail { summary, children }))
