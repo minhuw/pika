@@ -82,7 +82,6 @@ pub const MAX_SCOPE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_DOM_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 pub(super) const STREAM_STRING_WINDOW_BYTES: usize = 64 * 1024;
-pub(super) const STREAM_STRING_OVERLAP_BYTES: usize = 1024;
 pub(super) const STREAM_SMALL_STRING_BYTES: usize = 256 * 1024;
 
 /// What the whole string value of a field named for a secret becomes.

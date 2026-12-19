@@ -2135,7 +2135,7 @@ impl Write for DiffWriter<'_> {
 
 #[inline]
 fn key_redacts_small(key: &str, known: &Known, dummy: &mut Known) -> bool {
-    if key.len() < 3 {
+    if key.len() < 3 || !known.may_change(key) {
         return false;
     }
     let k_found = find(key, dummy);
@@ -2552,11 +2552,14 @@ fn emit_object_key(
     // Inline key scrubbing (covers single-key objects & any non-collision object when line has a redacted key).
     let (key_str, key_truncated) = decode_key_prefix(s, Some((k_start, k_end)), key_buf);
     if !key_truncated {
-        let mut dummy = known.scratch();
-        let k_found = find(key_str, &mut dummy);
-        if let Some(redacted) = apply(key_str, &k_found, known) {
-            write_json_quoted(&redacted, out)
-        } else if has_lone_surrogate(k_raw) {
+        if key_str.len() >= 3 && known.may_change(key_str) {
+            let mut dummy = known.scratch();
+            let k_found = find(key_str, &mut dummy);
+            if let Some(redacted) = apply(key_str, &k_found, known) {
+                return write_json_quoted(&redacted, out);
+            }
+        }
+        if has_lone_surrogate(k_raw) {
             write_json_quoted(key_str, out)
         } else {
             write_bytes(out, raw_token)
