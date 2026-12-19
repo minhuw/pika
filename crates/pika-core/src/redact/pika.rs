@@ -1,6 +1,7 @@
 //! Pika's binding of the generic redaction engine: [`PIKA_RULES`] (the standard rules plus pika's own device tokens,
-//! node credentials, owner tokens and join tickets), the [`PikaScope`] newtype that every pika response scrubs
-//! through, and the free helpers bound to those rules.
+//! node credentials, owner tokens and join tickets), [`PikaOmitMemoryHook`] (zero-`Write` streaming memory-omission
+//! state machine), the [`PikaScope`] newtype that every pika response scrubs through, and the free helpers bound to
+//! those rules.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -9,19 +10,43 @@ use std::sync::LazyLock;
 
 use serde_json::Value;
 
-use super::{RuleSet, Scope, TokenRule, scrub_cut_text_with, scrub_text_with, STREAM_SMALL_STRING_BYTES};
+use super::json::{
+    ArrayElementAction, FieldAction, JsonStreamHook, NoopHook, decode_small_json_string,
+    for_each_obj_field, json_blanks, json_end, write_json_quoted,
+};
+use super::{
+    RuleSet, Scope, STREAM_SMALL_STRING_BYTES, TokenRule, scrub_cut_text_with, scrub_text_with,
+};
+use crate::fold::{CONTEXT_SNAPSHOT_CUSTOM_TYPE, MEMORY_CUSTOM_TYPE, is_memory_tool};
+use crate::read_pin::{OMITTED_RESULT, OMITTED_SECTION};
 use crate::{CoreError, CoreResult};
 
 /// pika's own credentials, found as `API_KEY` before any generic rule.
 const PIKA_TOKEN_RULES: &[TokenRule] = &[
     // device tokens (`auth::insert_token`): pika_ and 32 random bytes in lowercase hex
-    TokenRule { kind: "API_KEY", pattern: r"pika_[0-9a-f]{64}", markers: &["pika_"] },
+    TokenRule {
+        kind: "API_KEY",
+        pattern: r"pika_[0-9a-f]{64}",
+        markers: &["pika_"],
+    },
     // node credentials (`nodes::create_node`): pkn_ and 32 random bytes in unpadded base64url
-    TokenRule { kind: "API_KEY", pattern: r"pkn_[A-Za-z0-9_-]{43}", markers: &["pkn_"] },
+    TokenRule {
+        kind: "API_KEY",
+        pattern: r"pkn_[A-Za-z0-9_-]{43}",
+        markers: &["pkn_"],
+    },
     // owner tokens (`owner_tokens`): pko_ and 32 random bytes in unpadded base64url
-    TokenRule { kind: "API_KEY", pattern: r"pko_[A-Za-z0-9_-]{43}", markers: &["pko_"] },
+    TokenRule {
+        kind: "API_KEY",
+        pattern: r"pko_[A-Za-z0-9_-]{43}",
+        markers: &["pko_"],
+    },
     // join tickets (`join_tickets`): pkt_<secret> with optional .<sha256_hex(adminSpki)>
-    TokenRule { kind: "API_KEY", pattern: r"pkt_[A-Za-z0-9_-]+(?:\.[0-9a-f]{64})?", markers: &["pkt_"] },
+    TokenRule {
+        kind: "API_KEY",
+        pattern: r"pkt_[A-Za-z0-9_-]+(?:\.[0-9a-f]{64})?",
+        markers: &["pkt_"],
+    },
 ];
 
 /// A pika device token is lowercase hex only: `pika_v2` and `pika_config_1` at a cut's end are names.
@@ -31,7 +56,26 @@ fn pika_cut_guard(all: &str, value: &str) -> bool {
 
 /// The rules every pika scope uses.
 pub static PIKA_RULES: LazyLock<RuleSet> = LazyLock::new(|| {
-    RuleSet::with_extra_token_rules(PIKA_TOKEN_RULES, &["pika_", "pkn_", "pko_", "pkt_"], Some(pika_cut_guard))
+    RuleSet::with_extra_token_rules(
+        PIKA_TOKEN_RULES,
+        &["pika_", "pkn_", "pko_", "pkt_"],
+        Some(pika_cut_guard),
+    )
+});
+
+static OMITTED_RESULT_ARRAY_JSON: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(br#"[{"type":"text","text":"#);
+    write_json_quoted(OMITTED_RESULT, &mut buf).unwrap();
+    buf.extend_from_slice(b"}]");
+    buf
+});
+
+static OMITTED_RESULT_FIELD_JSON: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(br#""content":"#);
+    buf.extend_from_slice(&OMITTED_RESULT_ARRAY_JSON);
+    buf
 });
 
 /// Scrubs one text on its own with [`PIKA_RULES`]: borrowed back unchanged, with nothing allocated, when nothing is
@@ -51,6 +95,500 @@ pub fn scrub_content(value: &mut Value) -> CoreResult<()> {
     scope.content(value);
     scope.finish()
 }
+
+// ---- Pure zero-Write `PikaOmitMemoryHook` -------------------------------------------------------------------
+
+fn nested_calls_slice_has_memory(s: &str, nc_start: usize) -> bool {
+    let mut found = false;
+    for_each_obj_field(s, nc_start, |key, v_start, _v_end| {
+        if key != "calls" || s.as_bytes().get(v_start) != Some(&b'[') {
+            return true;
+        }
+        let mut p = v_start + 1;
+        loop {
+            json_blanks(s, &mut p);
+            match s.as_bytes().get(p) {
+                Some(&b']') | None => break,
+                Some(&b'{') => {
+                    let elem_end = json_end(s, p);
+                    for_each_obj_field(s, p, |ck, cs, ce| {
+                        if ck == "name"
+                            && let Some(name) = decode_small_json_string(s, cs, ce, 128)
+                            && is_memory_tool(&name)
+                        {
+                            found = true;
+                            return false;
+                        }
+                        true
+                    });
+                    if found {
+                        return false;
+                    }
+                    p = elem_end;
+                }
+                Some(&b'"' | &b'[') => p = json_end(s, p),
+                _ => {
+                    while s
+                        .as_bytes()
+                        .get(p)
+                        .is_some_and(|c| !b",]} \t\r\n".contains(c))
+                    {
+                        p += 1;
+                    }
+                }
+            }
+            json_blanks(s, &mut p);
+            if s.as_bytes().get(p) == Some(&b',') {
+                p += 1;
+            }
+        }
+        true
+    });
+    found
+}
+
+/// Locates `sections.memory`'s raw quoted string span `(svs, sve)` in `s` with zero heap allocation
+/// and no `256 KiB` cap. Returns `None` when absent, non-string, or empty `""`.
+fn peek_section_memory_span(s: &str, obj_start: usize) -> Option<(usize, usize)> {
+    let mut span = None;
+    for_each_obj_field(s, obj_start, |k, vs, _ve| {
+        if k == "sections" && s.as_bytes().get(vs) == Some(&b'{') {
+            for_each_obj_field(s, vs, |sk, svs, sve| {
+                if sk == "memory" {
+                    if s.as_bytes().get(svs) == Some(&b'"') && sve > svs + 2 {
+                        span = Some((svs, sve));
+                    }
+                    return false;
+                }
+                true
+            });
+            return false;
+        }
+        true
+    });
+    span
+}
+
+fn classify_message_state(s: &str, msg_start: usize) -> PikaObjState {
+    let mut role: Option<String> = None;
+    let mut tool_name: Option<String> = None;
+    let mut nested_mem = false;
+    for_each_obj_field(s, msg_start, |k, vs, ve| {
+        match k {
+            "role" => role = decode_small_json_string(s, vs, ve, 32),
+            "toolName" => tool_name = decode_small_json_string(s, vs, ve, 128),
+            "nestedCalls" if s.as_bytes().get(vs) == Some(&b'{') => {
+                if nested_calls_slice_has_memory(s, vs) {
+                    nested_mem = true;
+                }
+            }
+            "details" if s.as_bytes().get(vs) == Some(&b'{') => {
+                for_each_obj_field(s, vs, |dk, dvs, _dve| {
+                    if dk == "nestedCalls"
+                        && s.as_bytes().get(dvs) == Some(&b'{')
+                        && nested_calls_slice_has_memory(s, dvs)
+                    {
+                        nested_mem = true;
+                        return false;
+                    }
+                    true
+                });
+            }
+            _ => {}
+        }
+        true
+    });
+    match role.as_deref() {
+        Some("system") => PikaObjState::OmitSectionObj {
+            section_mem_span: peek_section_memory_span(s, msg_start),
+        },
+        Some("assistant") => PikaObjState::MessageAssistant,
+        Some("toolResult") if tool_name.as_deref().is_some_and(is_memory_tool) || nested_mem => {
+            PikaObjState::MessageToolResultOmit { saw_content: false }
+        }
+        _ => PikaObjState::None,
+    }
+}
+
+fn is_omitted_assistant_tool_call(
+    s: &str,
+    block_start: usize,
+    memory_calls: &BTreeSet<String>,
+) -> bool {
+    let mut is_tc = false;
+    let mut is_mem = false;
+    for_each_obj_field(s, block_start, |k, vs, ve| {
+        match k {
+            "type" => {
+                if decode_small_json_string(s, vs, ve, 32).as_deref() == Some("toolCall") {
+                    is_tc = true;
+                }
+            }
+            "name" => {
+                if decode_small_json_string(s, vs, ve, 128)
+                    .as_deref()
+                    .is_some_and(is_memory_tool)
+                {
+                    is_mem = true;
+                }
+            }
+            "id" if decode_small_json_string(s, vs, ve, 256)
+                .as_deref()
+                .is_some_and(|id| memory_calls.contains(id)) =>
+            {
+                is_mem = true;
+            }
+            _ => {}
+        }
+        true
+    });
+    is_tc && is_mem
+}
+
+fn is_memory_nested_call(s: &str, call_start: usize) -> bool {
+    let mut is_mem = false;
+    for_each_obj_field(s, call_start, |k, vs, ve| {
+        if k == "name" {
+            is_mem = decode_small_json_string(s, vs, ve, 128)
+                .as_deref()
+                .is_some_and(is_memory_tool);
+            return false;
+        }
+        true
+    });
+    is_mem
+}
+
+/// Per-container state machine for [`PikaOmitMemoryHook`].
+#[derive(Clone, Copy, Debug, Default)]
+pub enum PikaObjState {
+    #[default]
+    None,
+    TopCustomMemory {
+        saw_data: bool,
+    },
+    TopContextSnapshot,
+    TopCompaction,
+    TopMessage,
+    MessageAssistant,
+    AssistantContentArray,
+    MessageToolResultOmit {
+        saw_content: bool,
+    },
+    DetailsWithNestedCalls {
+        had_other: bool,
+        saw_nc: bool,
+    },
+    OmitSectionObj {
+        section_mem_span: Option<(usize, usize)>,
+    },
+    OmitSectionsMap,
+    OmitSectionContentArray {
+        section_mem_span: (usize, usize),
+    },
+    OmitSectionContentBlock {
+        section_mem_span: (usize, usize),
+    },
+    OmitNestedCalls,
+    NestedCallsArray,
+    OmitCallObj {
+        keep: &'static [&'static str],
+        seen_mask: u8,
+    },
+}
+
+/// Pure zero-`Write` [`JsonStreamHook`] implementing Pika's memory omission rules across raw
+/// session JSONL entries (matching `crate::read_pin::omit_memory`).
+pub struct PikaOmitMemoryHook<'a> {
+    memory_calls: &'a BTreeSet<String>,
+}
+
+impl<'a> PikaOmitMemoryHook<'a> {
+    pub fn new(memory_calls: &'a BTreeSet<String>) -> Self {
+        Self { memory_calls }
+    }
+}
+
+impl JsonStreamHook for PikaOmitMemoryHook<'_> {
+    type ObjState = PikaObjState;
+
+    fn root_state(&self, s: &str, obj_start: usize) -> Self::ObjState {
+        let mut ty: Option<String> = None;
+        let mut custom_ty: Option<String> = None;
+        for_each_obj_field(s, obj_start, |k, vs, ve| {
+            if k == "type" {
+                ty = decode_small_json_string(s, vs, ve, 64);
+            } else if k == "customType" {
+                custom_ty = decode_small_json_string(s, vs, ve, 128);
+            }
+            true
+        });
+        match (ty.as_deref(), custom_ty.as_deref()) {
+            (Some("custom"), Some(MEMORY_CUSTOM_TYPE)) => {
+                PikaObjState::TopCustomMemory { saw_data: false }
+            }
+            (Some("custom"), Some(CONTEXT_SNAPSHOT_CUSTOM_TYPE)) => {
+                PikaObjState::TopContextSnapshot
+            }
+            (Some("compaction"), _) => PikaObjState::TopCompaction,
+            (Some("message"), _) => PikaObjState::TopMessage,
+            _ => PikaObjState::None,
+        }
+    }
+
+    fn on_object_start(&self, state: &Self::ObjState) -> Option<Cow<'static, [u8]>> {
+        match state {
+            PikaObjState::DetailsWithNestedCalls {
+                had_other: true, ..
+            } => Some(Cow::Borrowed(br#""omitted":"memory""#)),
+            _ => None,
+        }
+    }
+
+    fn on_array_element(
+        &self,
+        state: &Self::ObjState,
+        s: &str,
+        elem_start: usize,
+    ) -> ArrayElementAction<Self::ObjState> {
+        let is_obj = s.as_bytes().get(elem_start) == Some(&b'{');
+        match state {
+            PikaObjState::AssistantContentArray => {
+                if is_obj && is_omitted_assistant_tool_call(s, elem_start, self.memory_calls) {
+                    ArrayElementAction::Recurse(PikaObjState::OmitCallObj {
+                        keep: &["type", "id", "name"],
+                        seen_mask: 0,
+                    })
+                } else {
+                    ArrayElementAction::Recurse(PikaObjState::None)
+                }
+            }
+            PikaObjState::NestedCallsArray => {
+                if is_obj && is_memory_nested_call(s, elem_start) {
+                    ArrayElementAction::Recurse(PikaObjState::OmitCallObj {
+                        keep: &["id", "name", "status", "durationMs"],
+                        seen_mask: 0,
+                    })
+                } else {
+                    ArrayElementAction::Recurse(PikaObjState::None)
+                }
+            }
+            PikaObjState::OmitSectionContentArray { section_mem_span } => {
+                if is_obj {
+                    ArrayElementAction::Recurse(PikaObjState::OmitSectionContentBlock {
+                        section_mem_span: *section_mem_span,
+                    })
+                } else {
+                    ArrayElementAction::Recurse(PikaObjState::None)
+                }
+            }
+            _ => ArrayElementAction::Recurse(PikaObjState::None),
+        }
+    }
+
+    fn on_field(
+        &self,
+        state: &mut Self::ObjState,
+        key: &str,
+        s: &str,
+        val_start: usize,
+    ) -> FieldAction<Self::ObjState> {
+        let val_first = s.as_bytes().get(val_start).copied();
+        match state {
+            PikaObjState::TopCustomMemory { saw_data } if key == "data" => {
+                *saw_data = true;
+                FieldAction::ReplaceLiteral(Cow::Borrowed(br#"{"omitted":"memory"}"#))
+            }
+            PikaObjState::TopContextSnapshot if key == "data" && val_first == Some(b'{') => {
+                FieldAction::Recurse {
+                    replace_sub: None,
+                    content_mode: true,
+                    child_state: PikaObjState::OmitSectionObj {
+                        section_mem_span: peek_section_memory_span(s, val_start),
+                    },
+                }
+            }
+            PikaObjState::TopCompaction if key == "systemMessage" && val_first == Some(b'{') => {
+                FieldAction::Recurse {
+                    replace_sub: None,
+                    content_mode: true,
+                    child_state: PikaObjState::OmitSectionObj {
+                        section_mem_span: peek_section_memory_span(s, val_start),
+                    },
+                }
+            }
+            PikaObjState::TopMessage if key == "message" && val_first == Some(b'{') => {
+                FieldAction::Recurse {
+                    replace_sub: None,
+                    content_mode: true,
+                    child_state: classify_message_state(s, val_start),
+                }
+            }
+            PikaObjState::MessageAssistant if key == "content" && val_first == Some(b'[') => {
+                FieldAction::Recurse {
+                    replace_sub: None,
+                    content_mode: true,
+                    child_state: PikaObjState::AssistantContentArray,
+                }
+            }
+            PikaObjState::MessageToolResultOmit { saw_content } if key == "content" => {
+                *saw_content = true;
+                FieldAction::ReplaceLiteral(Cow::Borrowed(&OMITTED_RESULT_ARRAY_JSON))
+            }
+            PikaObjState::MessageToolResultOmit { .. } if key == "details" => {
+                if val_first == Some(b'{') {
+                    let mut has_nc = false;
+                    let mut had_other = false;
+                    for_each_obj_field(s, val_start, |dk, _, _| {
+                        if dk == "nestedCalls" {
+                            has_nc = true;
+                        } else {
+                            had_other = true;
+                        }
+                        !(has_nc && had_other)
+                    });
+                    if has_nc {
+                        return FieldAction::Recurse {
+                            replace_sub: None,
+                            content_mode: true,
+                            child_state: PikaObjState::DetailsWithNestedCalls {
+                                had_other,
+                                saw_nc: false,
+                            },
+                        };
+                    }
+                }
+                FieldAction::ReplaceLiteral(Cow::Borrowed(br#"{"omitted":"memory"}"#))
+            }
+            PikaObjState::MessageToolResultOmit { .. }
+                if key == "nestedCalls" && val_first == Some(b'{') =>
+            {
+                FieldAction::Recurse {
+                    replace_sub: None,
+                    content_mode: true,
+                    child_state: PikaObjState::OmitNestedCalls,
+                }
+            }
+            PikaObjState::DetailsWithNestedCalls { saw_nc, .. } => {
+                if key == "nestedCalls" && !*saw_nc {
+                    *saw_nc = true;
+                    let child_state = if val_first == Some(b'{') {
+                        PikaObjState::OmitNestedCalls
+                    } else {
+                        PikaObjState::None
+                    };
+                    FieldAction::Recurse {
+                        replace_sub: None,
+                        content_mode: true,
+                        child_state,
+                    }
+                } else {
+                    FieldAction::OmitField
+                }
+            }
+            PikaObjState::OmitSectionObj { section_mem_span } => match (key, val_first) {
+                ("sections", Some(b'{')) => FieldAction::Recurse {
+                    replace_sub: None,
+                    content_mode: true,
+                    child_state: PikaObjState::OmitSectionsMap,
+                },
+                ("content", Some(b'"')) => FieldAction::Recurse {
+                    replace_sub: section_mem_span.map(|(svs, sve)| (svs, sve, OMITTED_SECTION)),
+                    content_mode: true,
+                    child_state: PikaObjState::None,
+                },
+                ("content", Some(b'[')) => {
+                    let child_state = match *section_mem_span {
+                        Some(span) => PikaObjState::OmitSectionContentArray {
+                            section_mem_span: span,
+                        },
+                        None => PikaObjState::None,
+                    };
+                    FieldAction::Recurse {
+                        replace_sub: None,
+                        content_mode: true,
+                        child_state,
+                    }
+                }
+                _ => FieldAction::Recurse {
+                    replace_sub: None,
+                    content_mode: true,
+                    child_state: PikaObjState::None,
+                },
+            },
+            PikaObjState::OmitSectionsMap if key == "memory" && val_first != Some(b'n') => {
+                FieldAction::ReplaceLiteral(Cow::Borrowed(br#"{"omitted":"memory"}"#))
+            }
+            PikaObjState::OmitSectionContentBlock { section_mem_span }
+                if key == "text" && val_first == Some(b'"') =>
+            {
+                FieldAction::Recurse {
+                    replace_sub: Some((section_mem_span.0, section_mem_span.1, OMITTED_SECTION)),
+                    content_mode: true,
+                    child_state: PikaObjState::None,
+                }
+            }
+            PikaObjState::OmitNestedCalls if key == "calls" && val_first == Some(b'[') => {
+                FieldAction::Recurse {
+                    replace_sub: None,
+                    content_mode: true,
+                    child_state: PikaObjState::NestedCallsArray,
+                }
+            }
+            PikaObjState::OmitCallObj { keep, seen_mask } => {
+                if let Some(idx) = keep.iter().position(|&k| k == key) {
+                    let bit = 1u8 << idx;
+                    if (*seen_mask & bit) == 0 {
+                        *seen_mask |= bit;
+                        return FieldAction::Recurse {
+                            replace_sub: None,
+                            content_mode: true,
+                            child_state: PikaObjState::None,
+                        };
+                    }
+                }
+                FieldAction::OmitField
+            }
+            _ => FieldAction::Recurse {
+                replace_sub: None,
+                content_mode: true,
+                child_state: PikaObjState::None,
+            },
+        }
+    }
+
+    fn on_object_end(
+        &self,
+        state: &Self::ObjState,
+        _first_field: bool,
+    ) -> Option<Cow<'static, [u8]>> {
+        match state {
+            PikaObjState::TopCustomMemory { saw_data: false } => {
+                Some(Cow::Borrowed(br#""data":{"omitted":"memory"}"#))
+            }
+            PikaObjState::MessageToolResultOmit { saw_content: false } => {
+                Some(Cow::Borrowed(&OMITTED_RESULT_FIELD_JSON))
+            }
+            PikaObjState::OmitCallObj { .. } => {
+                Some(Cow::Borrowed(br#""arguments":{"omitted":"memory"}"#))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Applies ONLY [`PikaOmitMemoryHook`] + lone-surrogate normalization to `line` without scrubbing
+/// secrets (used by Owner `?omit_memory=1` so Owner credentials are never silently redacted).
+pub fn omit_memory_line_streaming<W: Write>(
+    line: &str,
+    memory_calls: &BTreeSet<String>,
+    out: &mut W,
+) -> CoreResult<()> {
+    let hook = PikaOmitMemoryHook::new(memory_calls);
+    super::apply_json_hook_only_streaming(line, &hook, out)
+}
+
+// ---- `PikaScope` newtype ------------------------------------------------------------------------------------
 
 /// One pika response's scrubbing: a [`Scope`] bound to [`PIKA_RULES`], with pika's memory omission on raw lines.
 pub struct PikaScope<'a>(Scope<'a>);
@@ -116,10 +654,16 @@ impl<'a> PikaScope<'a> {
         self.0.discover_text(s)
     }
 
-    /// Pass-1 discovery over one raw JSONL line. Memory blocks are read like everything else, so a secret inside an
-    /// omitted block that is echoed elsewhere is still learned and replaced in Pass 2.
+    /// Pass-1 discovery over one raw JSONL line using [`NoopHook`]. Memory blocks are read like
+    /// everything else, so a secret inside an omitted block that is echoed elsewhere is still
+    /// learned and replaced in Pass 2.
     pub fn discover(&mut self, line: &str) -> CoreResult<()> {
-        self.0.discover(line)
+        self.0.discover_with_hook(line, &NoopHook)
+    }
+
+    /// Pass-1 discovery over one raw JSONL line with a custom [`JsonStreamHook`].
+    pub fn discover_with_hook<H: JsonStreamHook>(&mut self, line: &str, hook: &H) -> CoreResult<()> {
+        self.0.discover_with_hook(line, hook)
     }
 
     /// See [`Scope::apply_text`].
@@ -137,6 +681,25 @@ impl<'a> PikaScope<'a> {
         self.0.apply_value(value)
     }
 
+    /// Zero-DOM Pass-2 streaming redaction of one raw JSONL line into `out` with a custom hook.
+    pub fn scrub_line_streaming_with_hook<H: JsonStreamHook, W: Write>(
+        &self,
+        line: &str,
+        hook: &H,
+        out: &mut W,
+    ) -> CoreResult<()> {
+        self.0.scrub_line_streaming_with_hook(line, hook, out)
+    }
+
+    /// Pass-2 convenience redaction with a custom hook returning an owned `String`.
+    pub fn scrub_line_with_hook<H: JsonStreamHook>(
+        &self,
+        line: &str,
+        hook: &H,
+    ) -> CoreResult<String> {
+        self.0.scrub_line_with_hook(line, hook)
+    }
+
     /// Zero-DOM Pass-2 streaming redaction of one raw JSONL line into `out`, applying pika's memory omission
     /// (`memory_calls`), secret-field redaction, collision-free key renaming and the scope's learned echoes.
     pub fn scrub_line_streaming<W: Write>(
@@ -145,7 +708,8 @@ impl<'a> PikaScope<'a> {
         memory_calls: &BTreeSet<String>,
         out: &mut W,
     ) -> CoreResult<()> {
-        self.0.scrub_line_streaming_omit_memory(line, memory_calls, out)
+        let hook = PikaOmitMemoryHook::new(memory_calls);
+        self.0.scrub_line_streaming_with_hook(line, &hook, out)
     }
 
     /// Pass-2 convenience redaction returning an owned `String`.
@@ -153,5 +717,136 @@ impl<'a> PikaScope<'a> {
         let mut buf = Vec::with_capacity(line.len().min(STREAM_SMALL_STRING_BYTES));
         self.scrub_line_streaming(line, memory_calls, &mut buf)?;
         String::from_utf8(buf).map_err(|e| CoreError::Internal(e.into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::redact::{MAX_SCOPE_BYTES, REDACTED};
+
+    #[test]
+    fn ruleset_precedence_pko_in_authorization_stays_api_key_while_standard_uses_token() {
+        let token = format!("pko_{}", "AbCdEf0123_-".repeat(3) + "XyZ9876");
+        let input = format!("Authorization: Bearer {token} done");
+        // PIKA_RULES inserts pko_ BEFORE generic Authorization: Bearer -> [REDACTED:API_KEY]
+        assert_eq!(scrub_text(&input), "Authorization: Bearer [REDACTED:API_KEY] done");
+        // Standard RuleSet has no pko_ rule -> generic Authorization: Bearer -> [REDACTED:TOKEN]
+        static STD: LazyLock<RuleSet> = LazyLock::new(RuleSet::standard);
+        assert_eq!(
+            scrub_text_with(&STD, &input),
+            "Authorization: Bearer [REDACTED:TOKEN] done"
+        );
+    }
+
+    #[test]
+    fn array_content_section_memory_omission_and_nested_calls_seen_mask_parity() {
+        let mem_calls: BTreeSet<String> = ["tc-mem-1".to_owned()].into_iter().collect();
+
+        // System message with array content: [{"type":"text","text":"..."}]
+        let sys_arr = r#"{"type":"message","message":{"role":"system","sections":{"memory":"SECRET_MEM_BLOCK"},"content":[{"type":"text","text":"before SECRET_MEM_BLOCK after"},{"type":"text","text":"unchanged"}]}}"#;
+        let mut scope = PikaScope::new();
+        scope.discover(sys_arr).unwrap();
+        let streamed = scope.scrub_line(sys_arr, &mem_calls).unwrap();
+        let streamed_val: Value = serde_json::from_str(&streamed).unwrap();
+        let mut expected_val: Value = serde_json::from_str(sys_arr).unwrap();
+        crate::read_pin::omit_memory(&mut expected_val, &mem_calls);
+        scope.apply_value(&mut expected_val).unwrap();
+        assert_eq!(streamed_val, expected_val);
+        assert!(streamed.contains(OMITTED_SECTION));
+        assert!(!streamed.contains("SECRET_MEM_BLOCK"));
+
+        // Assistant toolCall with duplicate kept keys exercises OmitCallObj 4-bit seen_mask
+        let dup_call = r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"tc-mem-1","name":"bash","id":"tc-dup","name":"other","arguments":{"cmd":"secret"},"extra":42}]}}"#;
+        let mut scope2 = PikaScope::new();
+        scope2.discover(dup_call).unwrap();
+        let out_dup = scope2.scrub_line(dup_call, &mem_calls).unwrap();
+        // Kept keys appear only once (first-wins) and extra/arguments are omitted/replaced
+        assert_eq!(out_dup.matches(r#""id":"#).count(), 1, "out={out_dup}");
+        assert_eq!(out_dup.matches(r#""name":"#).count(), 1, "out={out_dup}");
+        assert!(!out_dup.contains("tc-dup"));
+        assert!(!out_dup.contains(r#""extra""#));
+        assert!(out_dup.contains(r#""arguments":{"omitted":"memory"}"#));
+
+        // Details with ONLY nestedCalls (had_other = false) vs with extra keys (had_other = true)
+        let nc_only = r#"{"type":"message","message":{"role":"toolResult","toolName":"bash","content":"secret","details":{"nestedCalls":{"calls":[{"id":"c1","name":"memory_read","status":"ok","durationMs":12,"arguments":{"q":"priv"},"extra":1},{"id":"c2","name":"read","status":"ok","arguments":{"p":"a.rs"}}]}}}}"#;
+        let mut scope3 = PikaScope::new();
+        scope3.discover(nc_only).unwrap();
+        let out_nc = scope3.scrub_line(nc_only, &mem_calls).unwrap();
+        let v_nc: Value = serde_json::from_str(&out_nc).unwrap();
+        let mut exp_nc: Value = serde_json::from_str(nc_only).unwrap();
+        crate::read_pin::omit_memory(&mut exp_nc, &mem_calls);
+        scope3.apply_value(&mut exp_nc).unwrap();
+        assert_eq!(v_nc, exp_nc);
+    }
+
+    #[test]
+    fn hook_only_omits_memory_without_redacting_owner_secrets() {
+        let mem_calls: BTreeSet<String> = ["tc-mem-1".to_owned()].into_iter().collect();
+        let secret = "sk-proj-OWNERSECRET0123456789ABCDEF";
+        let big_pad = "x".repeat(300 * 1024);
+
+        // 1. System message with > 256 KiB content containing both memory section and Owner secret
+        let sys_line = format!(
+            r#"{{"type":"message","message":{{"role":"system","sections":{{"memory":"MEM_TEXT_12345"}},"content":"{big_pad} MEM_TEXT_12345 {secret}","password":"OwnerPlainPassword99"}}}}"#
+        );
+        let mut out = Vec::new();
+        omit_memory_line_streaming(&sys_line, &mem_calls, &mut out).unwrap();
+        let out_str = String::from_utf8(out).unwrap();
+        let v: Value = serde_json::from_str(&out_str).unwrap();
+        assert_eq!(v["message"]["sections"]["memory"], serde_json::json!({"omitted": "memory"}));
+        assert_eq!(v["message"]["password"], "OwnerPlainPassword99");
+        let content = v["message"]["content"].as_str().unwrap();
+        assert!(content.contains(OMITTED_SECTION));
+        assert!(!content.contains("MEM_TEXT_12345"));
+        assert!(content.contains(secret), "owner secret must be preserved in hook_only mode");
+
+        // 2. Invalid JSON with secret > 256 KiB: emitted as quoted string verbatim, no secret scrubbing
+        let raw_non_json = format!("not json {big_pad} {secret}");
+        let mut out2 = Vec::new();
+        omit_memory_line_streaming(&raw_non_json, &mem_calls, &mut out2).unwrap();
+        let v2: Value = serde_json::from_slice(&out2).unwrap();
+        assert_eq!(v2.as_str().unwrap(), raw_non_json);
+    }
+
+    #[test]
+    fn pass1_discovers_secrets_inside_omitted_memory_for_pass2_echo_redaction() {
+        let mem_calls: BTreeSet<String> = ["tc-mem-1".to_owned()].into_iter().collect();
+        let secret = "MyOmittedMemSecret98765";
+        let mem_line = format!(
+            r#"{{"type":"custom","customType":"{MEMORY_CUSTOM_TYPE}","data":{{"password":"{secret}"}}}}"#
+        );
+        let echo_line = format!(
+            r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"echoed {secret} here"}}]}}}}"#
+        );
+        let mut scope = PikaScope::new();
+        scope.discover(&mem_line).unwrap();
+        scope.discover(&echo_line).unwrap();
+        let out_mem = scope.scrub_line(&mem_line, &mem_calls).unwrap();
+        assert!(out_mem.contains(r#""data":{"omitted":"memory"}"#));
+        let out_echo = scope.scrub_line(&echo_line, &mem_calls).unwrap();
+        assert!(!out_echo.contains(secret));
+        assert!(out_echo.contains("[REDACTED:SECRET]"));
+    }
+
+    #[test]
+    fn scrub_text_overflow_fails_closed_to_redacted_and_scope_finish_leaves_targets_untouched() {
+        // Build enough distinct secrets to overflow MAX_SCOPE_BYTES (2 MiB)
+        let mut huge = String::with_capacity(MAX_SCOPE_BYTES + 256 * 1024);
+        for i in 0..36_000u32 {
+            use std::fmt::Write;
+            let _ = writeln!(&mut huge, "sk-proj-{i:08}ABCDEFGHIJKLMNOPQRSTUV");
+        }
+        assert_eq!(scrub_text(&huge), REDACTED);
+
+        // Scope::finish(self) fails closed BEFORE mutating registered targets
+        let mut scope = PikaScope::new();
+        let mut target = "echo sk-proj-00000001ABCDEFGHIJKLMNOPQRSTUV".to_owned();
+        scope.text(&mut target);
+        let mut buf = huge;
+        scope.text(&mut buf);
+        let err = scope.finish().expect_err("expected ScopeLimitExceeded");
+        assert!(matches!(err, CoreError::ScopeLimitExceeded(_)));
+        assert_eq!(target, "echo sk-proj-00000001ABCDEFGHIJKLMNOPQRSTUV");
     }
 }

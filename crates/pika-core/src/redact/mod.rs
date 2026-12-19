@@ -40,24 +40,31 @@
 //! OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 //! SOFTWARE.
 
-mod guards;
-mod json;
+pub mod guards;
+pub mod json;
 mod pika;
-mod rules;
+pub mod rules;
+mod window;
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::io::Write;
 
 use serde_json::Value;
 
-pub use guards::secret_name;
-pub use pika::{PIKA_RULES, PikaScope, scrub_content, scrub_cut_text, scrub_text};
+pub use guards::{field_reference, secret_field, secret_name};
+pub use json::{
+    ArrayElementAction, FieldAction, JsonStreamHook, MAX_KEY_RENAME_BYTES, NoopHook,
+    decode_json_string_chunk, is_secret_field_value, json_string_decoded_len,
+};
+pub use pika::{
+    PIKA_RULES, PikaObjState, PikaOmitMemoryHook, PikaScope, omit_memory_line_streaming,
+    scrub_content, scrub_cut_text, scrub_text,
+};
 pub use rules::{CutGuard, RuleSet, TokenRule};
-pub(crate) use json::{decode_json_string_chunk, json_string_decoded_len};
 
-use guards::field_reference;
-use json::{Treat, stream_discover_json_line, stream_scrub_json_line_into, visit};
+use json::{
+    Treat, stream_discover_json_line_with_hook, stream_scrub_json_line_with_hook, visit,
+};
 use rules::{
     Discovery, Known, apply, discover, discover_text_windowed, find, scrub_large_plain_text_into,
 };
@@ -242,11 +249,21 @@ impl<'a> Scope<'a> {
         self.known.check_limit()
     }
 
-    /// Unified zero-DOM streaming Pass-1 discovery over one raw JSONL line (`RFC-007` §3.2.1–3.2.2).
+    /// Unified zero-DOM streaming Pass-1 discovery over one raw JSONL line using [`NoopHook`].
     /// Fails closed with [`CoreError::ScopeLimitExceeded`] (`503`) if learned secret bytes exceed
     /// [`MAX_SCOPE_BYTES`].
     pub fn discover(&mut self, line: &str) -> CoreResult<()> {
-        stream_discover_json_line(line, &mut self.known)?;
+        self.discover_with_hook(line, &NoopHook)
+    }
+
+    /// Unified zero-DOM streaming Pass-1 discovery over one raw JSONL line with a custom
+    /// [`JsonStreamHook`] (controlling `content_mode` and field/element skipping).
+    pub fn discover_with_hook<H: JsonStreamHook>(
+        &mut self,
+        line: &str,
+        hook: &H,
+    ) -> CoreResult<()> {
+        stream_discover_json_line_with_hook(line, hook, &mut self.known)?;
         self.known.check_limit()
     }
 
@@ -317,22 +334,44 @@ impl<'a> Scope<'a> {
         Ok(())
     }
 
-    /// Unified zero-DOM Pass-2 streaming redaction of one raw JSONL line into `out`
-    /// (`RFC-007` §3.2.1–3.2.2), applying memory omission (`memory_calls`), secret-field redaction,
-    /// collision-free key renaming, and cross-session echo scrubbing in `<= 4 MiB` flat RAM.
-    pub(crate) fn scrub_line_streaming_omit_memory<W: Write>(
+    /// Unified zero-DOM Pass-2 streaming redaction of one raw JSONL line into `out` with a pure
+    /// [`JsonStreamHook`], applying secret-field redaction, collision-free key renaming, and
+    /// cross-session echo scrubbing in strictly `O(N)` time and flat RAM.
+    pub fn scrub_line_streaming_with_hook<H: JsonStreamHook, W: Write>(
         &self,
         line: &str,
-        memory_calls: &BTreeSet<String>,
+        hook: &H,
         out: &mut W,
     ) -> CoreResult<()> {
         self.known.check_limit()?;
-        stream_scrub_json_line_into(line, memory_calls, &self.known, out)
+        stream_scrub_json_line_with_hook(line, hook, Some(&self.known), out)
     }
+
+    /// Pass-2 convenience redaction with a pure [`JsonStreamHook`] returning an owned `String`.
+    pub fn scrub_line_with_hook<H: JsonStreamHook>(
+        &self,
+        line: &str,
+        hook: &H,
+    ) -> CoreResult<String> {
+        let mut buf = Vec::with_capacity(line.len().min(STREAM_SMALL_STRING_BYTES));
+        self.scrub_line_streaming_with_hook(line, hook, &mut buf)?;
+        String::from_utf8(buf).map_err(|e| CoreError::Internal(e.into()))
+    }
+}
+
+/// Applies ONLY `hook` + lone-surrogate normalization to `line` (`hook_only` / `scrub_secrets: false`),
+/// skipping all secret scrubbing (`secret_field`, `secret_name`, rules, learned echoes, key renames).
+pub fn apply_json_hook_only_streaming<H: JsonStreamHook, W: Write>(
+    line: &str,
+    hook: &H,
+    out: &mut W,
+) -> CoreResult<()> {
+    stream_scrub_json_line_with_hook(line, hook, None, out)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use super::*;
 
     /// Every rule is skipped by a plain substring check unless one of its markers is in the text.
