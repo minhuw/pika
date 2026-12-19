@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use pika_core::catalog::{HIDDEN_SESSION_IDS_SQL, placeholders};
 use pika_core::fold::TITLE_CHARS;
 use pika_core::read_pin::ReadScope;
-use pika_core::redact::Scope;
+use pika_core::redact::PikaScope;
 use pika_core::sql_params;
 use pika_core::traits::{Meta, MetaRead, MetaReadExt, SqlRow, SqlVal};
 use pika_core::util::{self, bare_model, format_iso_ms};
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::{
     Page, ReadError, Tokens, bad_read, build_page, is_row_visible_in_scope, is_session_hidden_tx,
     is_session_visible_in_scope, load_device_names_tx, load_published_projects_tx,
-    parse_cursor_i64_str, verify_session_visible_tx,
+    map_mem_pool_err, parse_cursor_i64_str, verify_session_visible_tx,
 };
 
 const LIST_LIMIT: i64 = 50;
@@ -84,20 +84,22 @@ fn strip_public_summary(s: &mut SessionSummary) {
     s.hidden_by = None;
 }
 
-fn scrub_summary_with_scope<'a>(sc: &mut Scope<'a>, summary: &'a mut SessionSummary) {
+fn scrub_summary_with_scope<'a>(sc: &mut PikaScope<'a>, summary: &'a mut SessionSummary) {
     sc.cut_text(&mut summary.title, TITLE_CHARS);
     if let Some(ref mut link) = summary.link {
         sc.content(link);
     }
 }
 
-fn scrub_summary_in_scope(summary: &mut SessionSummary, scope: ReadScope) {
+/// Response-scoped, fail-closed summary scrub (`RFC-009` §3.3): an overflowing scope is
+/// `503 scope_limit_exceeded`, never a `500` or an unscrubbed `200`.
+fn scrub_summary_in_scope(summary: &mut SessionSummary, scope: ReadScope) -> Result<(), ReadError> {
     if scope == ReadScope::Owner {
-        return;
+        return Ok(());
     }
-    let mut s = Scope::new();
+    let mut s = PikaScope::new();
     scrub_summary_with_scope(&mut s, summary);
-    s.finish();
+    s.finish().map_err(map_mem_pool_err)
 }
 
 pub(super) fn summary_from_row_inner(
@@ -445,15 +447,20 @@ pub fn handle_list_sessions<M: Meta>(
                     s.hidden_by = None;
                 }
             }
-            let mut sc = Scope::new();
-            for s in &mut result.items {
-                scrub_summary_with_scope(&mut sc, s);
-            }
-            sc.finish();
         }
         Ok(result)
     })
     .map_err(ReadError::from_err)
+    .and_then(|mut result| {
+        if scope != ReadScope::Owner && !result.items.is_empty() {
+            let mut sc = PikaScope::new();
+            for s in &mut result.items {
+                scrub_summary_with_scope(&mut sc, s);
+            }
+            sc.finish().map_err(map_mem_pool_err)?;
+        }
+        Ok(result)
+    })
 }
 
 pub fn handle_get_session<M: Meta>(
@@ -535,18 +542,24 @@ pub fn handle_get_session<M: Meta>(
                     ch.summary.hidden_by = None;
                 }
             }
-            let mut sc = Scope::new();
-            scrub_summary_with_scope(&mut sc, &mut summary);
-            for ch in &mut children {
-                scrub_summary_with_scope(&mut sc, &mut ch.summary);
-            }
-            sc.finish();
         }
 
         Ok(Some(SessionDetail { summary, children }))
     })
     .map_err(ReadError::from_err)?
     .ok_or_else(ReadError::not_found)
+    .and_then(|mut detail| {
+        if scope != ReadScope::Owner {
+            let SessionDetail { summary, children } = &mut detail;
+            let mut sc = PikaScope::new();
+            scrub_summary_with_scope(&mut sc, summary);
+            for ch in children.iter_mut() {
+                scrub_summary_with_scope(&mut sc, &mut ch.summary);
+            }
+            sc.finish().map_err(map_mem_pool_err)?;
+        }
+        Ok(detail)
+    })
 }
 
 pub fn handle_facets<M: Meta>(meta: &M, scope: ReadScope) -> Result<Value, ReadError> {
@@ -658,8 +671,11 @@ pub fn load_session_summary_for_updates<M: Meta>(
             let mut hidden_cache = HashMap::new();
             mark_summary_hidden_tx(tx, &hidden_ids, &mut hidden_cache, &mut summary)?;
         }
-        scrub_summary_in_scope(&mut summary, scope);
         Ok(Ok((last_seq, last_at, summary)))
     })
     .map_err(ReadError::from_err)?
+    .and_then(|(last_seq, last_at, mut summary)| {
+        scrub_summary_in_scope(&mut summary, scope)?;
+        Ok((last_seq, last_at, summary))
+    })
 }

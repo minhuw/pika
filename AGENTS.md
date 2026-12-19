@@ -9,7 +9,8 @@ Read [README.md](README.md), [COMPATIBILITY.md](COMPATIBILITY.md), and the targe
 ## Layout
 
 - `COMPATIBILITY.md` — Backward/forward compatibility invariants across Server, Web, Desktop, and `pika-node`, plus the SemVer & `BUILD_NUMBER` bumping policy (agents must read before changing any protocol, API, storage schema, or version).
-- `Cargo.toml` — Native Rust workspace (`members = ["crates/pika-core", "crates/pika-backend", "crates/pika-server"]`, `resolver = "3"`).
+- `Cargo.toml` — Native Rust workspace (`members = ["crates/edge-store", "crates/pika-core", "crates/pika-backend", "crates/pika-server"]`, `resolver = "3"`).
+- `crates/edge-store/` — Zero-SQL, domain-blind storage primitives (`io`, `mem_cap`, `object_writer`, `util`, `archive::pjl`, `search::{tokenizer,codec}`, `redact`) targeting native and `wasm32-unknown-unknown`.
 - `crates/pika-core/` — Shared storage engine, zstd blob store, derived trajectory projections, redaction, and `ObjectSearchIndex` (embeds `docs/specs/project-names.json`).
 - `crates/pika-backend/` — Shared `wasm32`-clean Rust backend & domain layer (`auth`, `handlers`, `jobs`, `maintenance`, `memory`, `platform`, `read`, `routing`, `ui`, `ws_hub`) consumed by `workers/pika-edge` and `crates/pika-server`.
 - `crates/pika-server/` — Thin standalone native adapter (`pika` binary): Axum HTTP/WS transport, per-user `rusqlite` metadata (`<dataDir>/users/<uid>.sqlite`), local filesystem objects, background job loop, embedded web UI (`apps/web/dist`), and CLI over `pika-core` + `pika-backend`.
@@ -40,8 +41,8 @@ Run from the repository root with Node `>=22.19.0`, `pnpm` `>=10`, and stable Ru
 | `pnpm --filter @pika/agent-modules run test:<module>` | Single agent-module offline suite (e.g., `test:orchestration`, `test:pika`, `test:relay`, `test:recall`, `test:scratch`, `test:processes`, `test:fff`). |
 | `pnpm run build` | Production builds for `apps/web` (`build:web`) and `apps/desktop` (`build:desktop`). |
 | `pnpm run test:desktop:e2e` | Electron Playwright E2E suite (`apps/desktop/tests/e2e/`). |
-| `pnpm run rust:test` | Rust workspace (`pika-core` + `pika-backend` + `pika-server`) unit and integration tests (`PIKA_PRICES=off`, no web dist needed). |
-| `pnpm run rust:clippy` | Zero-warning clippy check on `pika-backend` and `pika` (`--no-deps --all-targets -- -D warnings`). |
+| `pnpm run rust:test` | Rust workspace (`edge-store` + `pika-core` + `pika-backend` + `pika-server`) unit and integration tests (`PIKA_PRICES=off`, no web dist needed). |
+| `pnpm run rust:clippy` | Zero-warning clippy check on `edge-store`, `pika-core`, `pika-backend`, and `pika` (`--no-deps --all-targets -- -D warnings`). |
 | `pnpm run worker:test && pnpm run worker:check && pnpm run worker:clippy` | Cloudflare Worker (`workers/pika-edge`) host tests, `wasm32-unknown-unknown` check, and clippy check. |
 | `bash scripts/e2e.sh` / `PIKA_PERF_SCALE=0.02 bash scripts/perf.sh` | Full real-stack E2E suite (server + Pi + Chrome + `pika-node` + Electron desktop) / scaled HTTP latency benchmark. |
 

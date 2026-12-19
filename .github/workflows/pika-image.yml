@@ -15,6 +15,7 @@ on:
       - tsconfig.base.json
       - Cargo.toml
       - Cargo.lock
+      - crates/edge-store/**
       - crates/pika-core/**
       - crates/pika-backend/**
       - crates/pika-server/**
@@ -39,6 +40,7 @@ on:
       - tsconfig.base.json
       - Cargo.toml
       - Cargo.lock
+      - crates/edge-store/**
       - crates/pika-core/**
       - crates/pika-backend/**
       - crates/pika-server/**

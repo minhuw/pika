@@ -5,7 +5,7 @@ use pika_core::ingest::{
 use pika_core::object_writer::BufferedObjectWriter;
 use pika_core::traits::{Meta, Objects, SqlVal, ZstdCodec};
 use pika_core::util::sha256_hex;
-use pika_core::{CoreError, staging_key};
+use pika_core::{CoreError, ObjectsError, staging_key};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -24,6 +24,37 @@ use super::http::{
 };
 
 pub const MAX_REPREPARE_ATTEMPTS: usize = 8;
+
+/// Context-aware `CoreError` -> `(status, code)` mapping for ingest paths shared by Native
+/// `POST /api/node/ingest/batch` and Edge `handle_edge_ingest_batch` (`RFC-009` §3.4
+/// "Ingest Paths" column).
+///
+/// `Conflict` (optimistic object precondition race) is `409 reprepare` so clients re-prepare;
+/// `StorageInconsistency` (structural / checksum corruption of a stored object) is
+/// `409 storage_inconsistency`; transient store failures are `503 service_unavailable`.
+/// Confirmed prefix byte mismatches never reach this mapper: they surface as
+/// `PrepareOutcome::Conflict` / `CommitOutcome::Conflict` (`409 conflict`).
+pub fn map_ingest_core_error(err: &CoreError) -> (u16, &'static str) {
+    match err {
+        CoreError::PayloadTooLarge(_) => (413, "payload_too_large"),
+        CoreError::Conflict(_) => (409, "reprepare"),
+        CoreError::StorageInconsistency(_) => (409, "storage_inconsistency"),
+        CoreError::NotFound(_) => (404, "not_found"),
+        CoreError::ServiceUnavailable(_) => (503, "service_unavailable"),
+        CoreError::MemPoolBusy(_) => (503, "mem_pool_busy"),
+        CoreError::ScopeLimitExceeded(_) => (503, "scope_limit_exceeded"),
+        CoreError::BadRequest(_) => (400, "bad_request"),
+        CoreError::Internal(_) => (500, "internal_error"),
+    }
+}
+
+fn ingest_core_err_resp(err: &CoreError) -> HttpResponse {
+    if matches!(err, CoreError::MemPoolBusy(_)) {
+        return mem_pool_busy_response(Some(&err.to_string()));
+    }
+    let (status, code) = map_ingest_core_error(err);
+    HttpResponse::json(status, &json!({ "error": code, "message": err.to_string() }))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,13 +151,13 @@ where
     let mut hasher = Sha256::new();
     let mut raw_bytes = 0usize;
     let mut writer = BufferedObjectWriter::with_global_pool(key.clone());
-    let mut on_upload_id = |upload_id: &str| {
+    let on_upload_id = |k: &str, upload_id: &str| -> Result<(), CoreError> {
         env.meta
             .tx(|tx| {
                 insert_object_intents(
                     tx,
                     &[ObjectIntentRow {
-                        key: key.clone(),
+                        key: k.to_owned(),
                         upload_id: Some(upload_id.to_owned()),
                         expires_at,
                     }],
@@ -152,7 +183,7 @@ where
             };
             if !chunk.is_empty() {
                 write_chunk(&mut hasher, &mut raw_bytes, &chunk);
-                if let Err(err) = writer.write(env.objs, &chunk, &mut on_upload_id).await {
+                if let Err(err) = writer.write(env.objs, &chunk, &on_upload_id).await {
                     let _ = writer.abort(env.objs).await;
                     return stage_failed_resp(&err);
                 }
@@ -167,7 +198,7 @@ where
         };
         if !tail.is_empty() {
             write_chunk(&mut hasher, &mut raw_bytes, &tail);
-            if let Err(err) = writer.write(env.objs, &tail, &mut on_upload_id).await {
+            if let Err(err) = writer.write(env.objs, &tail, &on_upload_id).await {
                 let _ = writer.abort(env.objs).await;
                 return stage_failed_resp(&err);
             }
@@ -175,14 +206,14 @@ where
     } else {
         for chunk in req.body.chunks(256 * 1024) {
             write_chunk(&mut hasher, &mut raw_bytes, chunk);
-            if let Err(err) = writer.write(env.objs, chunk, &mut on_upload_id).await {
+            if let Err(err) = writer.write(env.objs, chunk, &on_upload_id).await {
                 let _ = writer.abort(env.objs).await;
                 return stage_failed_resp(&err);
             }
         }
     }
 
-    if let Err(err) = writer.finish(env.objs).await {
+    if let Err(err) = writer.finish(env.objs).await.map_err(CoreError::from) {
         return stage_failed_resp(&err);
     }
 
@@ -215,7 +246,21 @@ pub async fn resolve_staged_batch<O: Objects>(
             }
             let raw = match objs.get_all(&staged.staged_key).await {
                 Ok(b) => b,
-                Err(_) => return Err(Box::new(HttpResponse::err(404, "staged_line_not_found"))),
+                Err(ObjectsError::NotFound(_)) => {
+                    return Err(Box::new(HttpResponse::err(404, "staged_line_not_found")));
+                }
+                Err(ObjectsError::InvalidInput(msg)) => {
+                    return Err(Box::new(HttpResponse::json(
+                        400,
+                        &json!({ "error": "bad_request", "message": msg }),
+                    )));
+                }
+                Err(err @ (ObjectsError::Transient(_) | ObjectsError::Conflict(_))) => {
+                    return Err(Box::new(HttpResponse::json(
+                        503,
+                        &json!({ "error": "service_unavailable", "message": err.to_string() }),
+                    )));
+                }
             };
             if raw.len() != staged.raw_bytes || sha256_hex(&raw) != staged.sha256 {
                 return Err(Box::new(HttpResponse::err(409, "staged_line_mismatch")));
@@ -384,13 +429,7 @@ where
             Err(CoreError::PayloadTooLarge(_)) => {
                 return HttpResponse::err(413, "payload_too_large");
             }
-            Err(CoreError::Conflict(_)) => return HttpResponse::err(409, "conflict"),
-            Err(e) => {
-                return HttpResponse::json(
-                    400,
-                    &json!({ "error": "bad_request", "message": e.to_string() }),
-                );
-            }
+            Err(e) => return ingest_core_err_resp(&e),
         };
 
         let prepared = match prep {
@@ -413,12 +452,7 @@ where
             &prepared,
         ) {
             Ok(o) => o,
-            Err(e) => {
-                return HttpResponse::json(
-                    500,
-                    &json!({ "error": "internal_error", "message": e.to_string() }),
-                );
-            }
+            Err(e) => return ingest_core_err_resp(&e),
         };
 
         match outcome {
@@ -434,5 +468,58 @@ where
         }
     }
 
-    HttpResponse::err(409, "conflict")
+    // `CommitOutcome::Reprepare` exhaustion: the client must re-prepare (never a confirmed
+    // prefix-mismatch `conflict`, which halts the client stream).
+    HttpResponse::err(409, "reprepare")
+}
+
+#[cfg(test)]
+mod error_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn map_ingest_core_error_matches_rfc009_table() {
+        let cases: Vec<(CoreError, u16, &str)> = vec![
+            (CoreError::NotFound("missing".into()), 404, "not_found"),
+            (
+                CoreError::ServiceUnavailable("r2 timeout".into()),
+                503,
+                "service_unavailable",
+            ),
+            (
+                CoreError::Conflict("precondition".into()),
+                409,
+                "reprepare",
+            ),
+            (
+                CoreError::StorageInconsistency("checksum mismatch".into()),
+                409,
+                "storage_inconsistency",
+            ),
+            (CoreError::BadRequest("bad".into()), 400, "bad_request"),
+            (
+                CoreError::PayloadTooLarge("too big".into()),
+                413,
+                "payload_too_large",
+            ),
+            (CoreError::MemPoolBusy("busy".into()), 503, "mem_pool_busy"),
+            (
+                CoreError::ScopeLimitExceeded("overflow".into()),
+                503,
+                "scope_limit_exceeded",
+            ),
+            (
+                CoreError::Internal(anyhow::anyhow!("boom")),
+                500,
+                "internal_error",
+            ),
+        ];
+        for (err, status, code) in cases {
+            assert_eq!(
+                map_ingest_core_error(&err),
+                (status, code),
+                "unexpected ingest mapping for {err:?}"
+            );
+        }
+    }
 }

@@ -11,7 +11,7 @@ use crate::fold::{
     USER_TEXT_CHARS, is_memory_tool, nested_memory,
 };
 use crate::pjl::{PjlFooter, PjlLine, fetch_pjl_footer, read_pjl_range};
-use crate::redact::Scope;
+use crate::redact::PikaScope;
 use crate::fold::tool_summary_from_value;
 use crate::traits::{Clock, MaybeSend, MaybeSync, Meta, MetaRead, Objects, ZstdCodec};
 use crate::util::{cut_chars, parse_json_lenient, serde_b64};
@@ -428,7 +428,7 @@ pub(crate) async fn load_segment_footer<'a>(
     }
     let res: CoreResult<PjlFooter> = async {
         let size = objs.head_size(seg_object).await?;
-        fetch_pjl_footer(objs, seg_object, size).await
+        Ok(fetch_pjl_footer(objs, seg_object, size).await?)
     }
     .await;
     match res {
@@ -487,7 +487,9 @@ async fn read_from_segments(
         }
         check_pin_deadline(clock, pin_deadline_ms)?;
         let footer = load_segment_footer(meta, objs, stream_key, &seg.object, footers).await?;
-        let lines = match read_pjl_range(codec, objs, &seg.object, &footer, req_start, req_end).await
+        let lines = match read_pjl_range(codec, objs, &seg.object, &footer, req_start, req_end)
+            .await
+            .map_err(CoreError::from)
         {
             Ok(l) => l,
             Err(CoreError::NotFound(m)) => {
@@ -596,7 +598,7 @@ pub async fn read_pinned_lines_with_footers(
             let staged_res: CoreResult<Vec<PjlLine>> = async {
                 let size = objs.head_size(stg_key).await?;
                 let footer = fetch_pjl_footer(objs, stg_key, size).await?;
-                read_pjl_range(codec, objs, stg_key, &footer, c_start, c_end).await
+                Ok(read_pjl_range(codec, objs, stg_key, &footer, c_start, c_end).await?)
             }
             .await;
 
@@ -932,11 +934,13 @@ pub fn redact_entries_batch(
     }
 
     if redact {
-        let mut scope = Scope::new();
+        let mut scope = PikaScope::new();
         for item in &mut items {
             scope.content(&mut item.raw);
         }
-        scope.finish();
+        // Page-scoped: an overflowing page fails closed (`503 scope_limit_exceeded`), never
+        // emitting partially scrubbed entries.
+        scope.finish()?;
         for item in &mut items {
             truncate_strings(&mut item.raw);
         }
@@ -946,10 +950,13 @@ pub fn redact_entries_batch(
 }
 
 /// Redacts one raw JSONL line using the unified zero-DOM streaming scanner (`RFC-007` §3.2.2).
-pub fn redact_raw_line(line: &str, memory_calls: &BTreeSet<String>) -> String {
-    let mut scope = Scope::new();
-    let _ = scope.discover(line);
-    scope.scrub_line(line, memory_calls).unwrap_or_default()
+///
+/// Line-scoped and fail-closed (`RFC-009` §3.3): a discovery overflow
+/// ([`CoreError::ScopeLimitExceeded`]) or scrub failure propagates instead of collapsing to `""`.
+pub fn redact_raw_line(line: &str, memory_calls: &BTreeSet<String>) -> CoreResult<String> {
+    let mut scope = PikaScope::new();
+    scope.discover(line)?;
+    scope.scrub_line(line, memory_calls)
 }
 
 /// Streaming single-line redaction writing directly into `out` (`<= 4 MiB` flat RAM even on
@@ -959,7 +966,7 @@ pub fn redact_raw_line_streaming<W: std::io::Write>(
     memory_calls: &BTreeSet<String>,
     out: &mut W,
 ) -> CoreResult<()> {
-    let mut scope = Scope::new();
+    let mut scope = PikaScope::new();
     scope.discover(line)?;
     scope.scrub_line_streaming(line, memory_calls, out)
 }
@@ -984,7 +991,7 @@ where
     W: std::io::Write,
     F: FnMut(u32, &mut W) -> CoreResult<()>,
 {
-    let mut scope = Scope::new();
+    let mut scope = PikaScope::new();
     // Pass 1: discover cross-session credentials frame-by-frame.
     crate::pjl_cursor::stream_pinned_lines(
         pin,
@@ -1071,11 +1078,14 @@ fn cut_to_trace(s: &mut String, max: usize) {
 /// Scrubs a public/agent `PublicTrace` in one `redact::Scope` (clearing memory tool arguments so
 /// their summary stays empty), then runs `finish_public` (`one_line`, `tool_summary`,
 /// `200`-char `user_text`, and `160`-char summaries).
+///
+/// Session-scoped and fail-closed (`RFC-009` §3.3): returns [`CoreError::ScopeLimitExceeded`]
+/// without touching any string when the learned secret set overflows.
 pub fn redact_and_finish_public_trace(
     trace: &mut PublicTrace,
     memory_calls: &BTreeSet<String>,
-) {
-    let mut scope = Scope::new();
+) -> CoreResult<()> {
+    let mut scope = PikaScope::new();
     for t in &mut trace.turns {
         scope.cut_text(&mut t.user_text, USER_TEXT_CHARS);
     }
@@ -1113,7 +1123,7 @@ pub fn redact_and_finish_public_trace(
         }
         scope.cut_text(&mut child.title, TITLE_CHARS);
     }
-    scope.finish();
+    scope.finish()?;
 
     // finish_public
     for rec in &mut trace.records {
@@ -1141,6 +1151,7 @@ pub fn redact_and_finish_public_trace(
     for t in &mut trace.turns {
         cut_to_trace(&mut t.user_text, PUBLIC_USER_TEXT_CHARS);
     }
+    Ok(())
 }
 
 #[cfg(test)]

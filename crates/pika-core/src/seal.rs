@@ -13,7 +13,7 @@ use crate::pdx::{
 };
 use crate::pjl::{LineIndexEntry, StreamingPjlWriter, decode_line_index};
 use crate::pjl_cursor::PjlFrameCursor;
-use crate::traits::{Clock, IdGen, Meta, MetaRead, MetaTx, Objects, ZstdCodec};
+use crate::traits::{Clock, IdGen, MaybeSend, MaybeSync, Meta, MetaRead, MetaTx, Objects, ZstdCodec};
 use crate::util::{serde_b64, sha256_128};
 use crate::{
     CoreError, CoreResult, EngineConfig, ObjectsError, StreamBucket, segment_pdx_key,
@@ -58,13 +58,13 @@ fn split_inline_lines<'a>(
             .checked_add(1)
             .ok_or_else(|| CoreError::BadRequest("inline line next overflow".to_owned()))?;
         if next > bytes.len() || bytes[end] != b'\n' {
-            return Err(CoreError::Conflict(
+            return Err(CoreError::StorageInconsistency(
                 "tail_chunks inline_bytes line delimiter mismatch".to_owned(),
             ));
         }
         let slice = &bytes[cursor..end];
         if sha256_128(slice) != entry.sha256_128 {
-            return Err(CoreError::Conflict(
+            return Err(CoreError::StorageInconsistency(
                 "tail_chunks inline_bytes checksum mismatch".to_owned(),
             ));
         }
@@ -72,7 +72,7 @@ fn split_inline_lines<'a>(
         cursor = next;
     }
     if cursor != bytes.len() {
-        return Err(CoreError::Conflict(
+        return Err(CoreError::StorageInconsistency(
             "tail_chunks inline_bytes trailing bytes".to_owned(),
         ));
     }
@@ -315,11 +315,11 @@ pub async fn execute_seal<O, F>(
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    on_intent: &mut F,
+    on_intent: &F,
 ) -> CoreResult<Option<SealExecution>>
 where
     O: Objects,
-    F: FnMut(ObjectIntentRow) -> CoreResult<()>,
+    F: Fn(ObjectIntentRow) -> CoreResult<()> + MaybeSend + MaybeSync,
 {
     validate_uid(uid).map_err(|e| CoreError::BadRequest(e.to_string()))?;
     if plan.slice_chunks.is_empty() {
@@ -388,9 +388,9 @@ where
         expected_sealed_len_u64,
         expected_sealed_seq_u32,
     );
-    let mut on_pjl_upload_id = |upload_id: &str| -> CoreResult<()> {
+    let upload_sink = |key: &str, upload_id: &str| -> CoreResult<()> {
         on_intent(ObjectIntentRow {
-            key: pjl_key.clone(),
+            key: key.to_owned(),
             upload_id: Some(upload_id.to_owned()),
             expires_at,
         })
@@ -406,7 +406,7 @@ where
             let tc_start = u64::try_from(tc.start_off)?;
             let tc_end = u64::try_from(tc.end_off)?;
             if tc_start != cur_off || tc_end < tc_start {
-                return Err(CoreError::Conflict(format!(
+                return Err(CoreError::StorageInconsistency(format!(
                     "tail_chunk seq {} bounds {tc_start}..{tc_end} invalid for expected {cur_off}",
                     tc.chunk_seq
                 )));
@@ -424,7 +424,7 @@ where
 
             if let Some(inline) = &tc.inline_bytes {
                 if u64::try_from(inline.len())? != tc_end - tc_start {
-                    return Err(CoreError::Conflict(format!(
+                    return Err(CoreError::StorageInconsistency(format!(
                         "tail_chunk seq {} inline length {} != {}",
                         tc.chunk_seq,
                         inline.len(),
@@ -437,7 +437,7 @@ where
                 {
                     rehydrate_if_needed(plan.stream_kind, raw, fact, cfg)?;
                     pjl_writer
-                        .push_line(objs, codec, raw, &mut on_pjl_upload_id)
+                        .push_line(objs, codec, raw, &upload_sink)
                         .await?;
                     total_sealed_lines += 1;
                 }
@@ -456,13 +456,13 @@ where
                 } {
                     for (_seq, _off, raw) in frame.iter() {
                         let Some(exp) = expected_idx.get(line_in_chunk) else {
-                            return Err(CoreError::Conflict(format!(
+                            return Err(CoreError::StorageInconsistency(format!(
                                 "staged object {stg_key} yielded more lines than expected {}",
                                 expected_idx.len()
                             )));
                         };
                         if raw.len() != exp.line_len as usize || sha256_128(raw) != exp.sha256_128 {
-                            return Err(CoreError::Conflict(format!(
+                            return Err(CoreError::StorageInconsistency(format!(
                                 "staged object {stg_key} checksum mismatch"
                             )));
                         }
@@ -473,14 +473,14 @@ where
                             cfg,
                         )?;
                         pjl_writer
-                            .push_line(objs, codec, raw, &mut on_pjl_upload_id)
+                            .push_line(objs, codec, raw, &upload_sink)
                             .await?;
                         line_in_chunk += 1;
                         total_sealed_lines += 1;
                     }
                 }
                 if line_in_chunk != expected_idx.len() {
-                    return Err(CoreError::Conflict(format!(
+                    return Err(CoreError::StorageInconsistency(format!(
                         "staged object {stg_key} line count {line_in_chunk} != expected {}",
                         expected_idx.len()
                     )));
@@ -517,7 +517,7 @@ where
         .ok_or_else(|| CoreError::PayloadTooLarge("sealed end_seq overflow".to_owned()))?;
 
     let (pjl_bytes, written_end_off, written_lines) = pjl_writer
-        .finish(objs, codec, &mut on_pjl_upload_id)
+        .finish(objs, codec, &upload_sink)
         .await?;
     debug_assert_eq!(written_end_off, end_off_u64);
     debug_assert_eq!(written_lines as usize, total_sealed_lines);
@@ -537,15 +537,8 @@ where
     drop(pdx_file);
 
     let mut pdx_writer = BufferedObjectWriter::new(pdx_key.clone(), pool);
-    let mut on_pdx_upload_id = |upload_id: &str| -> CoreResult<()> {
-        on_intent(ObjectIntentRow {
-            key: pdx_key.clone(),
-            upload_id: Some(upload_id.to_owned()),
-            expires_at,
-        })
-    };
     pdx_writer
-        .write(objs, &pdx_raw, &mut on_pdx_upload_id)
+        .write(objs, &pdx_raw, &upload_sink)
         .await?;
     drop(pdx_raw);
     let pdx_bytes = pdx_writer.finish(objs).await?;
@@ -681,11 +674,11 @@ pub async fn seal_stream_with_budget(
         return Ok(SealOutcome::NothingToSeal);
     };
 
-    let mut on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
+    let on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
         meta.tx(|tx| catalog::insert_object_intents(tx, &[row]))?;
         Ok(())
     };
-    let Some(exec) = execute_seal(cfg, uid, &plan, objs, codec, clock, id_gen, &mut on_intent).await?
+    let Some(exec) = execute_seal(cfg, uid, &plan, objs, codec, clock, id_gen, &on_intent).await?
     else {
         return Ok(SealOutcome::RetryConcurrent);
     };

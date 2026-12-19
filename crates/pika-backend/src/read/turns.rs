@@ -6,7 +6,7 @@ use pika_core::fold::{
 };
 use pika_core::pdx::{PdxEntryMeta, PdxSpokesmanRewrite, PdxStreamKind, PdxTurn};
 use pika_core::read_pin::{ReadPin, ReadPinMeta, ReadScope};
-use pika_core::redact::Scope;
+use pika_core::redact::PikaScope;
 use pika_core::traits::{Clock, Meta, Objects, ZstdCodec};
 use pika_core::util::{format_iso_ms, parse_json_lenient};
 use serde::Serialize;
@@ -19,7 +19,9 @@ use super::assembly::{
     build_assistant_entry_targets, compute_turn_cost,
 };
 use super::sessions::{SessionSummary, load_session_summary_for_updates};
-use super::{Page, ReadError, Tokens, build_page, cursor_int, decode_cursor, set_opt};
+use super::{
+    Page, ReadError, Tokens, build_page, cursor_int, decode_cursor, map_mem_pool_err, set_opt,
+};
 
 const SPOKESMAN_MARKER: &str = "<!-- spokesman:rewritten -->\n";
 const DEFAULT_TURNS_LIMIT: i64 = 100;
@@ -163,7 +165,7 @@ fn build_turns_from_assembly(
     asm: &SessionAssembly,
     cfg: &EngineConfig,
     scope: ReadScope,
-) -> Vec<Turn> {
+) -> Result<Vec<Turn>, ReadError> {
     let redact = scope != ReadScope::Owner;
     let spokesman_by_seq = build_spokesman_target_map(&asm.entries, &asm.spokesman_rewrites);
     let model_seq_set: HashSet<u32> = asm.model_calls.iter().map(|m| m.seq).collect();
@@ -206,17 +208,18 @@ fn build_turns_from_assembly(
             let mut spokesman = target_mc_seq.and_then(|seq| spokesman_by_seq.get(&seq).cloned());
 
             if redact {
-                let mut s = Scope::new();
+                let mut s = PikaScope::new();
                 s.text(&mut user_text);
                 s.text(&mut final_text);
                 if let Some(ref mut sp) = spokesman {
                     s.text(&mut sp.original_text);
                     s.text(&mut sp.rewritten_text);
                 }
-                s.finish();
+                // Turn-scoped, fail-closed (`RFC-009` §3.3): `503 scope_limit_exceeded`.
+                s.finish().map_err(map_mem_pool_err)?;
             }
 
-            Turn {
+            Ok(Turn {
                 index: i64::from(pt.idx),
                 start_seq: i64::from(pt.start_seq),
                 end_seq: i64::from(pt.end_seq),
@@ -236,7 +239,7 @@ fn build_turns_from_assembly(
                 final_text,
                 spokesman,
                 custom_type: pt.start_custom_type.clone(),
-            }
+            })
         })
         .collect()
 }
@@ -310,7 +313,7 @@ pub async fn handle_session_updates<M: Meta, O: Objects>(
     };
     let asm = assemble_session_data(&env, session_id, scope, false).await?;
     let (turns, truncated) =
-        filter_updates_turns(build_turns_from_assembly(&asm, cfg, scope), since_seq);
+        filter_updates_turns(build_turns_from_assembly(&asm, cfg, scope)?, since_seq);
     Ok(Updates {
         last_seq,
         last_at,
@@ -343,7 +346,7 @@ pub async fn handle_session_turns<M: Meta, O: Objects>(
     };
     let asm = assemble_session_data(&env, session_id, scope, false).await?;
     Ok(paginate_turns(
-        build_turns_from_assembly(&asm, cfg, scope),
+        build_turns_from_assembly(&asm, cfg, scope)?,
         limit,
         after_idx,
     ))
@@ -378,7 +381,7 @@ pub async fn handle_session_updates_with_pin<M: ReadPinMeta, O: Objects>(
     };
     let asm = assemble_session_data_from_pin(&env, pin, priced_chunks, false).await?;
     let (turns, truncated) =
-        filter_updates_turns(build_turns_from_assembly(&asm, cfg, scope), since_seq);
+        filter_updates_turns(build_turns_from_assembly(&asm, cfg, scope)?, since_seq);
     let mut out = json!({
         "lastSeq": last_seq,
         "lastAt": last_at,
@@ -413,7 +416,7 @@ pub async fn handle_session_turns_with_pin<M: ReadPinMeta, O: Objects>(
     };
     let asm = assemble_session_data_from_pin(&env, pin, priced_chunks, false).await?;
     Ok(paginate_turns(
-        build_turns_from_assembly(&asm, cfg, scope),
+        build_turns_from_assembly(&asm, cfg, scope)?,
         limit,
         after_idx,
     ))

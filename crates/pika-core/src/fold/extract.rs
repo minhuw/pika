@@ -25,7 +25,7 @@ use super::parse::{
 use crate::EngineConfig;
 use crate::pdx::PdxStreamKind;
 use crate::pricing::RECORDED;
-use crate::redact::{self, Scope, scrub_text};
+use crate::redact::{self, PikaScope, scrub_text};
 use crate::requests;
 use crate::search_seam::{DocDraft, SearchKind};
 use crate::util::{
@@ -522,8 +522,11 @@ pub fn extract_line(
                     }
 
                     // Single sibling-scope redaction across assistant prose + all non-memory tool calls.
-                    {
-                        let mut scope = Scope::new();
+                    // Fail-closed (`RFC-009` §3.3): if the scope overflows `MAX_SCOPE_BYTES`,
+                    // drop all `doc_drafts` for this line so owner ingest succeeds while zero
+                    // unredacted text enters the search index.
+                    let scope_ok = {
+                        let mut scope = PikaScope::new();
                         scope.text(&mut text_for_doc);
                         for item in &mut tool_doc_inputs {
                             match item {
@@ -536,49 +539,53 @@ pub fn extract_line(
                                 }
                             }
                         }
-                        scope.finish();
-                    }
+                        scope.finish().is_ok()
+                    };
 
-                    push_doc_draft(
-                        &mut doc_drafts,
-                        0,
-                        None,
-                        SearchKind::Assistant,
-                        entry_id.as_deref(),
-                        ts,
-                        &text_for_doc,
-                    );
-                    for item in tool_doc_inputs {
-                        match item {
-                            ToolDocInput::Parsed {
-                                part,
-                                call_id,
-                                mut name,
-                                args,
-                            } => {
-                                append_tool_args_doc(&mut name, args);
-                                push_doc_draft(
-                                    &mut doc_drafts,
+                    if scope_ok {
+                        push_doc_draft(
+                            &mut doc_drafts,
+                            0,
+                            None,
+                            SearchKind::Assistant,
+                            entry_id.as_deref(),
+                            ts,
+                            &text_for_doc,
+                        );
+                        for item in tool_doc_inputs {
+                            match item {
+                                ToolDocInput::Parsed {
                                     part,
                                     call_id,
-                                    SearchKind::ToolCall,
-                                    entry_id.as_deref(),
-                                    ts,
-                                    &name,
-                                );
-                            }
-                            ToolDocInput::RawWindow { part, call_id, buf } => {
-                                push_doc_draft(
-                                    &mut doc_drafts,
-                                    part,
-                                    call_id,
-                                    SearchKind::ToolCall,
-                                    entry_id.as_deref(),
-                                    ts,
-                                    &buf,
-                                );
+                                    mut name,
+                                    args,
+                                } => {
+                                    append_tool_args_doc(&mut name, args);
+                                    push_doc_draft(
+                                        &mut doc_drafts,
+                                        part,
+                                        call_id,
+                                        SearchKind::ToolCall,
+                                        entry_id.as_deref(),
+                                        ts,
+                                        &name,
+                                    );
+                                }
+                                ToolDocInput::RawWindow { part, call_id, buf } => {
+                                    push_doc_draft(
+                                        &mut doc_drafts,
+                                        part,
+                                        call_id,
+                                        SearchKind::ToolCall,
+                                        entry_id.as_deref(),
+                                        ts,
+                                        &buf,
+                                    );
+                                }
                             }
                         }
+                    } else {
+                        doc_drafts.clear();
                     }
 
                     let final_text = (!cscan.text_window.trim().is_empty()).then_some(
