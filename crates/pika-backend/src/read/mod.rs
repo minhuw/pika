@@ -161,6 +161,9 @@ fn map_mem_pool_err(err: CoreError) -> ReadError {
         }
         CoreError::NotFound(_) => ReadError::not_found(),
         CoreError::PayloadTooLarge(msg) => ReadError::with_message(413, "too_large", msg),
+        CoreError::StorageInconsistency(msg) => {
+            ReadError::with_message(503, "storage_inconsistency", msg)
+        }
         CoreError::BadRequest(msg) => ReadError::with_message(400, "bad_request", msg),
         CoreError::ServiceUnavailable(msg) | CoreError::Conflict(msg) => {
             ReadError::with_message(503, "read_unavailable", msg)

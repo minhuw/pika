@@ -126,6 +126,8 @@ impl EngineConfig {
 pub enum CoreError {
     PayloadTooLarge(String),
     Conflict(String),
+    /// Structural / checksum corruption of a stored object (`RFC-009` §3.4): `503` on reads, `409` on ingest.
+    StorageInconsistency(String),
     NotFound(String),
     ServiceUnavailable(String),
     MemPoolBusy(String),
@@ -142,7 +144,10 @@ impl CoreError {
             Self::PayloadTooLarge(_) => 413,
             Self::Conflict(_) => 409,
             Self::NotFound(_) => 404,
-            Self::ServiceUnavailable(_) | Self::MemPoolBusy(_) | Self::ScopeLimitExceeded(_) => 503,
+            Self::ServiceUnavailable(_)
+            | Self::StorageInconsistency(_)
+            | Self::MemPoolBusy(_)
+            | Self::ScopeLimitExceeded(_) => 503,
             Self::BadRequest(_) => 400,
             Self::Internal(_) => 500,
         }
@@ -154,6 +159,7 @@ impl fmt::Display for CoreError {
         match self {
             Self::PayloadTooLarge(msg) => write!(f, "payload too large: {msg}"),
             Self::Conflict(msg) => write!(f, "conflict: {msg}"),
+            Self::StorageInconsistency(msg) => write!(f, "storage inconsistency: {msg}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::ServiceUnavailable(msg) => write!(f, "service unavailable: {msg}"),
             Self::MemPoolBusy(msg) => write!(f, "memory pool busy: {msg}"),

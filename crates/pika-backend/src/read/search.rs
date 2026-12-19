@@ -89,6 +89,9 @@ pub async fn handle_search<M: Meta, O: Objects, Z: ZstdCodec>(
                 }
                 CoreError::NotFound(msg) => ReadError::with_message(404, "not_found", msg),
                 CoreError::PayloadTooLarge(msg) => ReadError::with_message(413, "too_large", msg),
+                CoreError::StorageInconsistency(msg) => {
+                    ReadError::with_message(503, "storage_inconsistency", msg)
+                }
                 CoreError::BadRequest(msg) => ReadError::with_message(400, "bad_request", msg),
             });
         }
