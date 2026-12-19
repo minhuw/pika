@@ -4,41 +4,36 @@
 use anyhow::Result;
 
 use crate::sql_params;
-use crate::traits::{MetaRead, MetaReadExt, MetaTx, SqlRow};
+use crate::traits::{MetaRead, MetaReadExt, MetaTx};
 use crate::ws_state::{NodeChannelRow, OfflineOwnerRow, RelayPresenceRow};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OwnerTokenRow {
-    pub id: String,
-    pub name: String,
-    pub token_hash: String,
-    pub created_at: i64,
-    pub last_seen_at: Option<i64>,
-    pub last_ip: Option<String>,
+use super::macros::encode_u64_as_i64;
+
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct OwnerTokenRow => "owner_tokens" (insert) {
+        pub id: String,
+        pub name: String,
+        pub token_hash: String,
+        pub created_at: i64,
+        pub last_seen_at: Option<i64>,
+        pub last_ip: Option<String>,
+    }
 }
 
 pub fn insert_owner_token(tx: &mut dyn MetaTx, row: &OwnerTokenRow) -> Result<()> {
-    tx.execute(
-        "INSERT INTO owner_tokens (id, name, token_hash, created_at, last_seen_at, last_ip)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        sql_params!(
-            &row.id,
-            &row.name,
-            &row.token_hash,
-            row.created_at,
-            row.last_seen_at,
-            row.last_ip.as_deref(),
-        ),
-    )?;
-    Ok(())
+    row.insert(tx)
 }
 
 pub fn get_owner_token_by_hash(r: &dyn MetaRead, token_hash: &str) -> Result<Option<OwnerTokenRow>> {
     r.query_opt_map(
-        "SELECT id, name, token_hash, created_at, last_seen_at, last_ip
-         FROM owner_tokens WHERE token_hash = ?1",
+        &format!(
+            "SELECT {} FROM {} WHERE token_hash = ?1",
+            OwnerTokenRow::COLS,
+            OwnerTokenRow::TABLE,
+        ),
         sql_params!(token_hash),
-        |row| decode_row!(row => OwnerTokenRow { id, name, token_hash, created_at, last_seen_at, last_ip }),
+        OwnerTokenRow::from_row,
     )
 }
 
@@ -63,37 +58,27 @@ pub fn touch_owner_token(
 // PKCE Authorization Codes
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PkceCodeRow {
-    pub code_hash: String,
-    pub redirect_uri: String,
-    pub code_challenge: String,
-    pub code_challenge_method: String,
-    pub client_name: String,
-    pub issue_local_join_ticket: bool,
-    pub created_at: i64,
-    pub expires_at: i64,
-}
-
-const PKCE_CODE_COLS: &str =
-    "code_hash, redirect_uri, code_challenge, code_challenge_method, client_name, issue_local_join_ticket, created_at, expires_at";
-
-fn pkce_code_from_row(r: &SqlRow) -> Result<PkceCodeRow> {
-    decode_row!(r => PkceCodeRow {
-        code_hash,
-        redirect_uri,
-        code_challenge,
-        code_challenge_method,
-        client_name,
-        issue_local_join_ticket,
-        created_at,
-        expires_at,
-    })
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct PkceCodeRow => "pkce_codes" {
+        pub code_hash: String,
+        pub redirect_uri: String,
+        pub code_challenge: String,
+        pub code_challenge_method: String,
+        pub client_name: String,
+        pub issue_local_join_ticket: bool,
+        pub created_at: i64,
+        pub expires_at: i64,
+    }
 }
 
 pub fn insert_pkce_code(tx: &mut dyn MetaTx, row: &PkceCodeRow) -> Result<()> {
     tx.execute(
-        &format!("INSERT OR REPLACE INTO pkce_codes ({PKCE_CODE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
+        &format!(
+            "INSERT OR REPLACE INTO {} ({}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            PkceCodeRow::TABLE,
+            PkceCodeRow::COLS,
+        ),
         sql_params!(
             &row.code_hash,
             &row.redirect_uri,
@@ -110,9 +95,13 @@ pub fn insert_pkce_code(tx: &mut dyn MetaTx, row: &PkceCodeRow) -> Result<()> {
 
 pub fn take_pkce_code(tx: &mut dyn MetaTx, code_hash: &str) -> Result<Option<PkceCodeRow>> {
     let row = tx.query_opt_map(
-        &format!("SELECT {PKCE_CODE_COLS} FROM pkce_codes WHERE code_hash = ?1"),
+        &format!(
+            "SELECT {} FROM {} WHERE code_hash = ?1",
+            PkceCodeRow::COLS,
+            PkceCodeRow::TABLE,
+        ),
         sql_params!(code_hash),
-        pkce_code_from_row,
+        PkceCodeRow::from_row,
     )?;
     if row.is_some() {
         tx.execute("DELETE FROM pkce_codes WHERE code_hash = ?1", sql_params!(code_hash))?;
@@ -128,17 +117,23 @@ pub fn prune_expired_pkce_codes(tx: &mut dyn MetaTx, now_ms: i64) -> Result<usiz
 // Unified Fixed-Window Rate Limits
 // ============================================================================
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RateLimitRow {
-    pub count: i64,
-    pub window_start_ms: i64,
+sql_table_row! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RateLimitRow => "rate_limits" {
+        pub count: i64,
+        pub window_start_ms: i64,
+    }
 }
 
 pub fn get_rate_limit(r: &dyn MetaRead, key: &str) -> Result<Option<RateLimitRow>> {
     r.query_opt_map(
-        "SELECT count, window_start_ms FROM rate_limits WHERE key = ?1",
+        &format!(
+            "SELECT {} FROM {} WHERE key = ?1",
+            RateLimitRow::COLS,
+            RateLimitRow::TABLE,
+        ),
         sql_params!(key),
-        |row| decode_row!(row => RateLimitRow { count, window_start_ms }),
+        RateLimitRow::from_row,
     )
 }
 
@@ -223,48 +218,32 @@ pub fn prune_rate_limits_with_prefix(
 // Node Channels & Unified Relay Presence
 // ============================================================================
 
-const NODE_CHANNEL_COLS: &str =
-    "channel, node_id, node_conn_id, client_conn_id, owner_session_hash, owner_token_id, created_at, last_seen_at";
-
-fn node_channel_from_row(r: &SqlRow) -> Result<NodeChannelRow> {
-    decode_row!(r => NodeChannelRow {
-        channel, node_id, node_conn_id, client_conn_id,
-        owner_session_hash, owner_token_id, created_at, last_seen_at,
-    })
+sql_table_row! {
+    impl NodeChannelRow => "node_channels" (upsert(channel)) {
+        channel,
+        node_id,
+        node_conn_id,
+        client_conn_id,
+        owner_session_hash,
+        owner_token_id,
+        created_at { immutable },
+        last_seen_at,
+    }
 }
 
 pub fn upsert_node_channel(tx: &mut dyn MetaTx, row: &NodeChannelRow) -> Result<()> {
-    tx.execute(
-        &format!(
-            "INSERT INTO node_channels ({NODE_CHANNEL_COLS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(channel) DO UPDATE SET
-                node_id = excluded.node_id,
-                node_conn_id = excluded.node_conn_id,
-                client_conn_id = excluded.client_conn_id,
-                owner_session_hash = excluded.owner_session_hash,
-                owner_token_id = excluded.owner_token_id,
-                last_seen_at = excluded.last_seen_at"
-        ),
-        sql_params!(
-            &row.channel,
-            &row.node_id,
-            &row.node_conn_id,
-            &row.client_conn_id,
-            row.owner_session_hash.as_deref(),
-            row.owner_token_id.as_deref(),
-            row.created_at,
-            row.last_seen_at,
-        ),
-    )?;
-    Ok(())
+    row.upsert(tx)
 }
 
 pub fn get_node_channel(r: &dyn MetaRead, channel: &str) -> Result<Option<NodeChannelRow>> {
     r.query_opt_map(
-        &format!("SELECT {NODE_CHANNEL_COLS} FROM node_channels WHERE channel = ?1"),
+        &format!(
+            "SELECT {} FROM {} WHERE channel = ?1",
+            NodeChannelRow::COLS,
+            NodeChannelRow::TABLE,
+        ),
         sql_params!(channel),
-        node_channel_from_row,
+        NodeChannelRow::from_row,
     )
 }
 
@@ -281,16 +260,18 @@ pub fn delete_node_channels_for_conn(tx: &mut dyn MetaTx, conn_id: &str) -> Resu
 
 pub fn channels_for_owner_token(r: &dyn MetaRead, owner_token_id: &str) -> Result<Vec<NodeChannelRow>> {
     r.query_map(
-        &format!("SELECT {NODE_CHANNEL_COLS} FROM node_channels WHERE owner_token_id = ?1"),
+        &format!(
+            "SELECT {} FROM {} WHERE owner_token_id = ?1",
+            NodeChannelRow::COLS,
+            NodeChannelRow::TABLE,
+        ),
         sql_params!(owner_token_id),
-        node_channel_from_row,
+        NodeChannelRow::from_row,
     )
 }
 
-const RELAY_PRESENCE_COLS: &str = "session_id, node_id, conn_id, token_hash, host, name, title, cwd, project, model, busy, pi_version, connected_at, state_since, last_seen_at, remembered_until_ms, remembered_seq";
-
-fn relay_presence_from_row(r: &SqlRow) -> Result<RelayPresenceRow> {
-    decode_row!(r => RelayPresenceRow {
+sql_table_row! {
+    impl RelayPresenceRow => "relay_presence" (upsert(session_id)) {
         session_id,
         node_id,
         conn_id,
@@ -303,64 +284,30 @@ fn relay_presence_from_row(r: &SqlRow) -> Result<RelayPresenceRow> {
         model,
         busy,
         pi_version,
-        connected_at,
+        connected_at { immutable },
         state_since,
         last_seen_at,
         remembered_until_ms,
-        remembered_seq: |c| Ok(c.take::<i64>()?.max(0) as u64),
-    })
+        remembered_seq {
+            decode = |c| Ok(c.take::<i64>()?.max(0) as u64),
+            encode = encode_u64_as_i64,
+        },
+    }
 }
 
 pub fn upsert_relay_presence(tx: &mut dyn MetaTx, row: &RelayPresenceRow) -> Result<()> {
-    tx.execute(
-        &format!(
-            "INSERT INTO relay_presence ({RELAY_PRESENCE_COLS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
-             ON CONFLICT(session_id) DO UPDATE SET
-                node_id = excluded.node_id,
-                conn_id = excluded.conn_id,
-                token_hash = excluded.token_hash,
-                host = excluded.host,
-                name = excluded.name,
-                title = excluded.title,
-                cwd = excluded.cwd,
-                project = excluded.project,
-                model = excluded.model,
-                busy = excluded.busy,
-                pi_version = excluded.pi_version,
-                state_since = excluded.state_since,
-                last_seen_at = excluded.last_seen_at,
-                remembered_until_ms = excluded.remembered_until_ms,
-                remembered_seq = excluded.remembered_seq"
-        ),
-        sql_params!(
-            &row.session_id,
-            &row.node_id,
-            row.conn_id.as_deref(),
-            &row.token_hash,
-            &row.host,
-            row.name.as_deref(),
-            row.title.as_deref(),
-            &row.cwd,
-            &row.project,
-            row.model.as_deref(),
-            row.busy,
-            row.pi_version.as_deref(),
-            row.connected_at,
-            row.state_since,
-            row.last_seen_at,
-            row.remembered_until_ms,
-            row.remembered_seq as i64,
-        ),
-    )?;
-    Ok(())
+    row.upsert(tx)
 }
 
 pub fn get_relay_presence(r: &dyn MetaRead, session_id: &str) -> Result<Option<RelayPresenceRow>> {
     r.query_opt_map(
-        &format!("SELECT {RELAY_PRESENCE_COLS} FROM relay_presence WHERE session_id = ?1"),
+        &format!(
+            "SELECT {} FROM {} WHERE session_id = ?1",
+            RelayPresenceRow::COLS,
+            RelayPresenceRow::TABLE,
+        ),
         sql_params!(session_id),
-        relay_presence_from_row,
+        RelayPresenceRow::from_row,
     )
 }
 
@@ -402,19 +349,30 @@ pub fn online_conns_for_token_hash(r: &dyn MetaRead, token_hash: &str) -> Result
     )
 }
 
+sql_table_row! {
+    impl OfflineOwnerRow => "relay_presence" {
+        session_id,
+        node_id,
+        until_ms { col = "remembered_until_ms" },
+        seq {
+            col = "remembered_seq",
+            decode = |c| Ok(c.take::<i64>()?.max(0) as u64),
+        },
+    }
+}
+
 pub fn list_relay_remembered(r: &dyn MetaRead) -> Result<Vec<OfflineOwnerRow>> {
     r.query_map(
-        "SELECT session_id, node_id, remembered_until_ms, remembered_seq
-         FROM relay_presence
-         WHERE remembered_until_ms > 0
-         ORDER BY remembered_seq ASC, session_id ASC",
+        &format!(
+            "SELECT {}
+             FROM {}
+             WHERE remembered_until_ms > 0
+             ORDER BY remembered_seq ASC, session_id ASC",
+            OfflineOwnerRow::COLS,
+            OfflineOwnerRow::TABLE,
+        ),
         &[],
-        |row| decode_row!(row => OfflineOwnerRow {
-            session_id,
-            node_id,
-            until_ms,
-            seq: |c| Ok(c.take::<i64>()?.max(0) as u64),
-        }),
+        OfflineOwnerRow::from_row,
     )
 }
 
@@ -452,110 +410,67 @@ pub fn sweep_expired_archived_project_rooms(tx: &mut dyn MetaTx, cutoff_ms: i64)
 // RFC-004 v2 Nodes, Join Tickets, & Pending Node Deletes
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NodeRow {
-    pub id: String,
-    pub name: String,
-    pub token_hash: String,
-    pub read_access: bool,
-    pub public_key: Option<String>,
-    pub created_at: i64,
-    pub last_seen_at: Option<i64>,
-    pub last_host: Option<String>,
-}
-
-const NODE_COLS: &str =
-    "id, name, token_hash, read_access, public_key, created_at, last_seen_at, last_host";
-
-fn node_from_row(r: &SqlRow) -> Result<NodeRow> {
-    decode_row!(r => NodeRow {
-        id, name, token_hash, read_access, public_key, created_at, last_seen_at, last_host,
-    })
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct NodeRow => "nodes" (insert) {
+        pub id: String,
+        pub name: String,
+        pub token_hash: String,
+        pub read_access: bool,
+        pub public_key: Option<String>,
+        pub created_at: i64,
+        pub last_seen_at: Option<i64>,
+        pub last_host: Option<String>,
+    }
 }
 
 pub fn insert_node(tx: &mut dyn MetaTx, node: &NodeRow) -> Result<()> {
-    tx.execute(
-        &format!("INSERT INTO nodes ({NODE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
-        sql_params!(
-            &node.id,
-            &node.name,
-            &node.token_hash,
-            node.read_access,
-            node.public_key.as_deref(),
-            node.created_at,
-            node.last_seen_at,
-            node.last_host.as_deref(),
-        ),
-    )?;
-    Ok(())
+    node.insert(tx)
 }
 
 pub fn get_node_by_id(r: &dyn MetaRead, id: &str) -> Result<Option<NodeRow>> {
     r.query_opt_map(
-        &format!("SELECT {NODE_COLS} FROM nodes WHERE id = ?1"),
+        &format!("SELECT {} FROM {} WHERE id = ?1", NodeRow::COLS, NodeRow::TABLE),
         sql_params!(id),
-        node_from_row,
+        NodeRow::from_row,
     )
 }
 
 pub fn get_node_by_token_hash(r: &dyn MetaRead, token_hash: &str) -> Result<Option<NodeRow>> {
     r.query_opt_map(
-        &format!("SELECT {NODE_COLS} FROM nodes WHERE token_hash = ?1"),
+        &format!("SELECT {} FROM {} WHERE token_hash = ?1", NodeRow::COLS, NodeRow::TABLE),
         sql_params!(token_hash),
-        node_from_row,
+        NodeRow::from_row,
     )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JoinTicketRow {
-    pub token_hash: String,
-    pub expires_at: i64,
-    pub created_at: i64,
-    pub name: Option<String>,
-    pub admin_client_json: Option<String>,
-    pub claimed_node_spki_hash: Option<String>,
-    pub claimed_response_json: Option<String>,
-    pub claimed_at: Option<i64>,
-}
-
-const JOIN_TICKET_COLS: &str =
-    "token_hash, expires_at, created_at, name, admin_client_json, claimed_node_spki_hash, claimed_response_json, claimed_at";
-
-fn join_ticket_from_row(r: &SqlRow) -> Result<JoinTicketRow> {
-    decode_row!(r => JoinTicketRow {
-        token_hash,
-        expires_at,
-        created_at,
-        name,
-        admin_client_json,
-        claimed_node_spki_hash,
-        claimed_response_json,
-        claimed_at,
-    })
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct JoinTicketRow => "join_tickets" (insert) {
+        pub token_hash: String,
+        pub expires_at: i64,
+        pub created_at: i64,
+        pub name: Option<String>,
+        pub admin_client_json: Option<String>,
+        pub claimed_node_spki_hash: Option<String>,
+        pub claimed_response_json: Option<String>,
+        pub claimed_at: Option<i64>,
+    }
 }
 
 pub fn insert_join_ticket(tx: &mut dyn MetaTx, row: &JoinTicketRow) -> Result<()> {
-    tx.execute(
-        &format!("INSERT INTO join_tickets ({JOIN_TICKET_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
-        sql_params!(
-            &row.token_hash,
-            row.expires_at,
-            row.created_at,
-            row.name.as_deref(),
-            row.admin_client_json.as_deref(),
-            row.claimed_node_spki_hash.as_deref(),
-            row.claimed_response_json.as_deref(),
-            row.claimed_at,
-        ),
-    )?;
-    Ok(())
+    row.insert(tx)
 }
 
 pub fn get_join_ticket(r: &dyn MetaRead, token_hash: &str) -> Result<Option<JoinTicketRow>> {
     r.query_opt_map(
-        &format!("SELECT {JOIN_TICKET_COLS} FROM join_tickets WHERE token_hash = ?1"),
+        &format!(
+            "SELECT {} FROM {} WHERE token_hash = ?1",
+            JoinTicketRow::COLS,
+            JoinTicketRow::TABLE,
+        ),
         sql_params!(token_hash),
-        join_ticket_from_row,
+        JoinTicketRow::from_row,
     )
 }
 
@@ -581,11 +496,13 @@ pub fn prune_expired_join_tickets(tx: &mut dyn MetaTx, now_ms: i64) -> Result<us
     )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingNodeDeleteRow {
-    pub node_id: String,
-    pub root_session_id: String,
-    pub created_at: i64,
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct PendingNodeDeleteRow => "pending_node_deletes" {
+        pub node_id: String,
+        pub root_session_id: String,
+        pub created_at: i64,
+    }
 }
 
 pub fn insert_pending_node_delete(
@@ -608,10 +525,13 @@ pub fn list_pending_node_deletes(
     limit: usize,
 ) -> Result<Vec<PendingNodeDeleteRow>> {
     r.query_map(
-        "SELECT node_id, root_session_id, created_at
-         FROM pending_node_deletes WHERE node_id = ?1 ORDER BY created_at ASC LIMIT ?2",
+        &format!(
+            "SELECT {} FROM {} WHERE node_id = ?1 ORDER BY created_at ASC LIMIT ?2",
+            PendingNodeDeleteRow::COLS,
+            PendingNodeDeleteRow::TABLE,
+        ),
         sql_params!(node_id, limit.max(1) as i64),
-        |row| decode_row!(row => PendingNodeDeleteRow { node_id, root_session_id, created_at }),
+        PendingNodeDeleteRow::from_row,
     )
 }
 

@@ -784,3 +784,584 @@ fn bots_catalog_crud_reroute_expiry_and_cascade_delete() {
     })
     .unwrap();
 }
+
+#[test]
+fn step2_search_hot_asymmetric_be_xxh3_and_wrong_len_blob_rejection() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+
+    // Asymmetric big-endian value: BE != LE (0x0102030405060708 vs 0x0807060504030201)
+    let hash_val: u64 = 0x0102_0304_0506_0708;
+    let be_bytes = hash_val.to_be_bytes();
+    assert_ne!(u64::from_le_bytes(be_bytes), hash_val);
+
+    meta.tx(|tx| {
+        tx.execute(
+            "INSERT INTO search_hot (hot_seq, sid, seq, part, at_ms, kind, entry_id, rules_ver, text_xxh3, text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            sql_params!(
+                10i64,
+                7u32,
+                3u32,
+                2u16,
+                1_700_000_000_000i64,
+                4i64,
+                Some("entry-abc"),
+                9u32,
+                be_bytes.as_slice(),
+                "hello world",
+            ),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let rows = meta
+        .read(|r| list_search_hot_after(r, 0, 1024 * 1024, 10))
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].hot_seq, 10);
+    assert_eq!(rows[0].sid, 7);
+    assert_eq!(rows[0].seq, 3);
+    assert_eq!(rows[0].part, 2);
+    assert_eq!(rows[0].kind, 4);
+    assert_eq!(rows[0].entry_id.as_deref(), Some("entry-abc"));
+    assert_eq!(rows[0].rules_ver, 9);
+    assert_eq!(rows[0].text_xxh3, hash_val);
+    assert_eq!(rows[0].text, "hello world");
+
+    // Preserve serde camelCase attributes on SearchHotRow
+    let json = serde_json::to_value(&rows[0]).unwrap();
+    assert_eq!(json["hotSeq"], 10);
+    assert_eq!(json["textXxh3"], hash_val);
+    let roundtrip: SearchHotRow = serde_json::from_value(json).unwrap();
+    assert_eq!(roundtrip, rows[0]);
+
+    // Wrong-length text_xxh3 BLOB (7 bytes) must fail decoding
+    let bad_row = crate::traits::SqlRow(vec![
+        SqlVal::Int(11),
+        SqlVal::Int(1),
+        SqlVal::Int(1),
+        SqlVal::Int(0),
+        SqlVal::Int(100),
+        SqlVal::Int(1),
+        SqlVal::Null,
+        SqlVal::Int(1),
+        SqlVal::Blob(vec![1, 2, 3, 4, 5, 6, 7]),
+        SqlVal::Text("bad".into()),
+    ]);
+    let err = SearchHotRow::from_row(&bad_row).unwrap_err().to_string();
+    assert!(err.contains("search_hot.text_xxh3"), "unexpected err: {err}");
+}
+
+#[test]
+fn step2_index_segment_fixed_blob_len_rejection_and_checked_u64_writes() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+
+    let min_key: [u8; 18] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
+    let max_key: [u8; 18] = [18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+    let seg = IndexSegmentRow {
+        id: "seg-good".into(),
+        byte_size: 1000,
+        pix_bytes: 200,
+        ppos_bytes: 300,
+        pdc_bytes: 500,
+        min_key,
+        max_key,
+        docs: 42,
+        tokens: 9001,
+        sid_bitmap: vec![0xaa, 0xbb, 0xcc],
+        rules_ver: 3,
+        built_gen: 77,
+    };
+
+    meta.tx(|tx| insert_index_segment(tx, &seg)).unwrap();
+    let got = meta.read(list_index_segments).unwrap();
+    assert_eq!(got, vec![seg.clone()]);
+
+    // Verify serde camelCase + serde_b64 attributes preserved
+    let json = serde_json::to_value(&seg).unwrap();
+    assert!(json["minKey"].is_string());
+    assert!(json["maxKey"].is_string());
+    assert!(json["sidBitmap"].is_string());
+    let rt: IndexSegmentRow = serde_json::from_value(json).unwrap();
+    assert_eq!(rt, seg);
+
+    // Wrong-length min_key (17 bytes) and max_key (19 bytes) rejected
+    meta.tx(|tx| {
+        tx.execute(
+            "INSERT INTO index_segments (id, byte_size, pix_bytes, ppos_bytes, pdc_bytes, min_key, max_key, docs, tokens, sid_bitmap, rules_ver, built_gen)
+             VALUES ('seg-bad-min', 1, 1, 1, 1, ?1, ?2, 1, 1, ?3, 1, 1)",
+            sql_params!(&[0u8; 17][..], &[0u8; 18][..], &[1u8][..]),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let err = meta.read(list_index_segments).unwrap_err().to_string();
+    assert!(err.contains("index_segments.min_key"), "unexpected err: {err}");
+
+    meta.tx(|tx| {
+        tx.execute("DELETE FROM index_segments WHERE id = 'seg-bad-min'", &[])?;
+        tx.execute(
+            "INSERT INTO index_segments (id, byte_size, pix_bytes, ppos_bytes, pdc_bytes, min_key, max_key, docs, tokens, sid_bitmap, rules_ver, built_gen)
+             VALUES ('seg-bad-max', 1, 1, 1, 1, ?1, ?2, 1, 1, ?3, 1, 1)",
+            sql_params!(&[0u8; 18][..], &[0u8; 19][..], &[1u8][..]),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let err = meta.read(list_index_segments).unwrap_err().to_string();
+    assert!(err.contains("index_segments.max_key"), "unexpected err: {err}");
+
+    // Fallible i64::try_from(?): u64::MAX must fail write on IndexSegmentRow, TailChunkRow, SegmentRow
+    let mut bad_idx = seg;
+    bad_idx.id = "seg-overflow".into();
+    bad_idx.byte_size = u64::MAX;
+    assert!(meta.tx(|tx| insert_index_segment(tx, &bad_idx)).is_err());
+
+    let bad_tc = TailChunkRow {
+        stream_id: 1,
+        chunk_seq: 0,
+        start_off: 0,
+        end_off: 10,
+        inline_bytes: None,
+        staged_object: Some("obj".into()),
+        staged_bytes: u64::MAX,
+        line_index: vec![],
+        facts: vec![],
+    };
+    assert!(meta.tx(|tx| insert_tail_chunk(tx, &bad_tc)).is_err());
+
+    let bad_seg = SegmentRow {
+        stream_id: 1,
+        start_off: 0,
+        end_off: 10,
+        start_seq: 0,
+        end_seq: 1,
+        object: "o".into(),
+        sidecar: "s".into(),
+        pjl_bytes: u64::MAX,
+        pdx_bytes: 1,
+    };
+    assert!(meta.tx(|tx| insert_segment(tx, &bad_seg)).is_err());
+
+    // Preserve serde attributes on TailChunkRow & SegmentRow
+    let tc_ok = TailChunkRow { staged_bytes: 42, inline_bytes: Some(b"hi".to_vec()), ..bad_tc };
+    let tc_json = serde_json::to_value(&tc_ok).unwrap();
+    assert!(tc_json["inlineBytes"].is_string());
+    assert_eq!(serde_json::from_value::<TailChunkRow>(tc_json).unwrap(), tc_ok);
+    let seg_ok = SegmentRow { pjl_bytes: 123, pdx_bytes: 456, ..bad_seg };
+    let seg_json = serde_json::to_value(&seg_ok).unwrap();
+    assert_eq!(seg_json["pjlBytes"], 123);
+    assert_eq!(serde_json::from_value::<SegmentRow>(seg_json).unwrap(), seg_ok);
+}
+
+#[test]
+fn step2_negative_remembered_seq_clamps_and_infallible_u64_write() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+
+    meta.tx(|tx| {
+        // Direct SQL insert with negative remembered_seq
+        tx.execute(
+            "INSERT INTO relay_presence (session_id, node_id, conn_id, token_hash, host, cwd, project, busy, connected_at, state_since, last_seen_at, remembered_until_ms, remembered_seq)
+             VALUES ('s-neg', 'n1', NULL, 'th', 'h', '/tmp', 'p', 0, 10, 20, 30, 9999, -42)",
+            &[],
+        )?;
+
+        let presence = get_relay_presence(tx, "s-neg")?.unwrap();
+        assert_eq!(presence.remembered_seq, 0);
+
+        let remembered = list_relay_remembered(tx)?;
+        assert_eq!(
+            remembered,
+            vec![OfflineOwnerRow {
+                session_id: "s-neg".into(),
+                node_id: "n1".into(),
+                until_ms: 9999,
+                seq: 0,
+            }]
+        );
+
+        // Infallible `as i64` write conversion: u64::MAX writes as -1 without error, reads back clamped to 0
+        let high = RelayPresenceRow {
+            session_id: "s-wrap".into(),
+            node_id: "n2".into(),
+            conn_id: None,
+            token_hash: "th2".into(),
+            host: "h2".into(),
+            name: None,
+            title: None,
+            cwd: "/".into(),
+            project: "p".into(),
+            model: None,
+            busy: false,
+            pi_version: None,
+            connected_at: 100,
+            state_since: 100,
+            last_seen_at: 100,
+            remembered_until_ms: 5000,
+            remembered_seq: u64::MAX,
+        };
+        upsert_relay_presence(tx, &high)?;
+        let raw_seq: i64 = tx
+            .query_scalar(
+                "SELECT remembered_seq FROM relay_presence WHERE session_id = 's-wrap'",
+                &[],
+            )?
+            .unwrap();
+        assert_eq!(raw_seq, -1);
+        assert_eq!(get_relay_presence(tx, "s-wrap")?.unwrap().remembered_seq, 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn step2_rate_limit_projected_view_and_decode_sql_row_parity() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+
+    assert_eq!(RateLimitRow::COLS, "count, window_start_ms");
+    meta.tx(|tx| {
+        assert_eq!(get_rate_limit(tx, "k1")?, None);
+        let hit1 = record_rate_limit_hit(tx, "k1", 1_000, 60_000)?;
+        assert_eq!(hit1, RateLimitRow { count: 1, window_start_ms: 1_000 });
+        assert_eq!(get_rate_limit(tx, "k1")?, Some(hit1));
+        let hit2 = record_rate_limit_hit(tx, "k1", 1_500, 60_000)?;
+        assert_eq!(hit2, RateLimitRow { count: 2, window_start_ms: 1_000 });
+        assert_eq!(get_rate_limit(tx, "k1")?, Some(hit2));
+        Ok(())
+    })
+    .unwrap();
+
+    // Verify #[macro_export] decode_sql_row! remains intact for multi-column cursor consumers
+    // like pika-backend::memory::{MemoryNote, Lease, Batch, Revision} (scope_from_cursor + json_or_default).
+    #[derive(Debug, PartialEq, Eq)]
+    struct JoinedScope {
+        key: String,
+        kind: String,
+        label: String,
+    }
+    #[derive(Debug, PartialEq, Eq)]
+    struct MultiColJoinedRow {
+        id: String,
+        scope: JoinedScope,
+        tags: Vec<String>,
+        revision: i64,
+    }
+    fn scope_from_cursor(c: &mut crate::traits::RowCursor<'_>) -> anyhow::Result<JoinedScope> {
+        Ok(JoinedScope {
+            key: c.take()?,
+            kind: c.take()?,
+            label: c.take()?,
+        })
+    }
+
+    let sql_row = crate::traits::SqlRow(vec![
+        SqlVal::Text("note-1".into()),
+        SqlVal::Text("project:pika".into()),
+        SqlVal::Text("project".into()),
+        SqlVal::Text("Pika".into()),
+        SqlVal::Text(r#"["s1","s2"]"#.into()),
+        SqlVal::Int(4),
+    ]);
+    let decode_joined = |r: &crate::traits::SqlRow| -> anyhow::Result<MultiColJoinedRow> {
+        crate::decode_sql_row!(r => MultiColJoinedRow {
+            id,
+            scope: scope_from_cursor,
+            tags: crate::traits::RowCursor::json_or_default,
+            revision,
+        })
+    };
+    let decoded = decode_joined(&sql_row).unwrap();
+    assert_eq!(
+        decoded,
+        MultiColJoinedRow {
+            id: "note-1".into(),
+            scope: JoinedScope {
+                key: "project:pika".into(),
+                kind: "project".into(),
+                label: "Pika".into(),
+            },
+            tags: vec!["s1".into(), "s2".into()],
+            revision: 4,
+        }
+    );
+}
+
+#[test]
+fn step2_immutable_on_conflict_columns_and_bot_join_cols_as_parity() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+
+    // Verify generated ON CONFLICT DO UPDATE SET clauses omit conflict & immutable columns.
+    let nc_sql = NodeChannelRow::upsert_sql();
+    assert!(nc_sql.contains("ON CONFLICT(channel) DO UPDATE SET"));
+    assert!(!nc_sql.contains("created_at = excluded.created_at"));
+    assert!(!nc_sql.contains("channel = excluded.channel"));
+
+    let rp_sql = RelayPresenceRow::upsert_sql();
+    assert!(rp_sql.contains("ON CONFLICT(session_id) DO UPDATE SET"));
+    assert!(!rp_sql.contains("connected_at = excluded.connected_at"));
+    assert!(!rp_sql.contains("session_id = excluded.session_id"));
+
+    let run_sql = BotRunRow::upsert_sql();
+    assert!(run_sql.contains("ON CONFLICT(id) DO UPDATE SET"));
+    assert!(!run_sql.contains("id = excluded.id"));
+    assert!(!run_sql.contains("bot_id = excluded.bot_id"));
+    assert!(!run_sql.contains("started_at = excluded.started_at"));
+
+    let need_sql = BotNeedRow::upsert_sql();
+    assert!(need_sql.contains("ON CONFLICT(id) DO UPDATE SET"));
+    assert!(!need_sql.contains("id = excluded.id"));
+    assert!(!need_sql.contains("bot_id = excluded.bot_id"));
+    assert!(!need_sql.contains("created_at = excluded.created_at"));
+
+    // Verify cols_as("a") and cols_as("n")
+    assert_eq!(
+        BotAutomationRow::cols_as("a"),
+        "a.id, a.bot_id, a.name, a.prompt, a.trigger_kind, a.schedule_spec, a.timezone, \
+         a.event_filter_json, a.permission_mode, a.cwd, a.enabled, a.missed_run_grace_min, \
+         a.max_turns, a.last_run_at, a.last_status, a.created_at, a.updated_at"
+    );
+    assert_eq!(
+        BotNeedRow::cols_as("n"),
+        "n.id, n.bot_id, n.run_id, n.node_id, n.kind, n.title, n.body, \
+         n.metadata_json, n.status, n.resolution, n.created_at, n.resolved_at"
+    );
+
+    meta.tx(|tx| {
+        // 1. NodeChannelRow immutable created_at on conflict
+        let nc1 = NodeChannelRow {
+            channel: "ch-imm".into(),
+            node_id: "n1".into(),
+            node_conn_id: "nc1".into(),
+            client_conn_id: "cc1".into(),
+            owner_session_hash: Some("sh1".into()),
+            owner_token_id: Some("t1".into()),
+            created_at: 100,
+            last_seen_at: 100,
+        };
+        upsert_node_channel(tx, &nc1)?;
+        let nc2 = NodeChannelRow {
+            node_id: "n2".into(),
+            node_conn_id: "nc2".into(),
+            client_conn_id: "cc2".into(),
+            owner_session_hash: None,
+            owner_token_id: Some("t2".into()),
+            created_at: 999, // immutable: must stay 100
+            last_seen_at: 500,
+            ..nc1.clone()
+        };
+        upsert_node_channel(tx, &nc2)?;
+        let got_nc = get_node_channel(tx, "ch-imm")?.unwrap();
+        assert_eq!(got_nc.created_at, 100);
+        assert_eq!(got_nc.node_id, "n2");
+        assert_eq!(got_nc.owner_session_hash, None);
+        assert_eq!(got_nc.last_seen_at, 500);
+
+        // 2. RelayPresenceRow immutable connected_at on conflict
+        let rp1 = RelayPresenceRow {
+            session_id: "rp-imm".into(),
+            node_id: "n1".into(),
+            conn_id: Some("c1".into()),
+            token_hash: "th1".into(),
+            host: "h1".into(),
+            name: Some("old".into()),
+            title: None,
+            cwd: "/a".into(),
+            project: "p1".into(),
+            model: None,
+            busy: false,
+            pi_version: None,
+            connected_at: 111,
+            state_since: 111,
+            last_seen_at: 111,
+            remembered_until_ms: 0,
+            remembered_seq: 1,
+        };
+        upsert_relay_presence(tx, &rp1)?;
+        let rp2 = RelayPresenceRow {
+            node_id: "n2".into(),
+            name: Some("new".into()),
+            busy: true,
+            connected_at: 999, // immutable: must stay 111
+            last_seen_at: 222,
+            remembered_seq: 5,
+            ..rp1.clone()
+        };
+        upsert_relay_presence(tx, &rp2)?;
+        let got_rp = get_relay_presence(tx, "rp-imm")?.unwrap();
+        assert_eq!(got_rp.connected_at, 111);
+        assert_eq!(got_rp.node_id, "n2");
+        assert_eq!(got_rp.name.as_deref(), Some("new"));
+        assert!(got_rp.busy);
+        assert_eq!(got_rp.remembered_seq, 5);
+
+        // 3. Bots + BotRunRow (bot_id, started_at immutable) + BotNeedRow (id, bot_id, created_at immutable)
+        let bot = BotRow {
+            id: "bot_orig".into(),
+            slug: "orig".into(),
+            name: "Orig".into(),
+            description: "desc".into(),
+            avatar: "av".into(),
+            host_node_id: Some("node-join".into()),
+            host_generation: 2,
+            previous_host_node_id: Some("node-prev".into()),
+            host_moved_at: Some(50),
+            soul_md: "soul".into(),
+            memory_md: "mem".into(),
+            prev_memory_md: Some("prev".into()),
+            permission_mode: "full".into(),
+            default_model: Some("m".into()),
+            default_thinking: Some("high".into()),
+            default_cwd: Some("/work".into()),
+            tools_json: "{}".into(),
+            chatrooms_json: "[]".into(),
+            look_around_json: "{}".into(),
+            memory_upkeep_json: "{}".into(),
+            enabled: true,
+            revision: 3,
+            created_at: 100,
+            updated_at: 101,
+        };
+        insert_bot(tx, &bot)?;
+
+        let run1 = BotRunRow {
+            id: "run_imm".into(),
+            bot_id: "bot_orig".into(),
+            automation_id: Some("auto_full".into()),
+            host_node_id: Some("node-join".into()),
+            trigger_kind: "cron".into(),
+            trigger_ref: Some("ref1".into()),
+            permission_mode: "propose-only".into(),
+            status: "running".into(),
+            session_id: None,
+            worker_branch: None,
+            summary: None,
+            error: None,
+            started_at: 1_000,
+            finished_at: None,
+        };
+        upsert_bot_run(tx, &run1)?;
+        let run2 = BotRunRow {
+            bot_id: "bot_other".into(), // immutable: must stay "bot_orig"
+            host_node_id: Some("node-updated".into()),
+            status: "succeeded".into(),
+            session_id: Some("sess-1".into()),
+            worker_branch: Some("br-1".into()),
+            summary: Some("done".into()),
+            error: Some("none".into()),
+            started_at: 9_999, // immutable: must stay 1_000
+            finished_at: Some(2_000),
+            ..run1.clone()
+        };
+        upsert_bot_run(tx, &run2)?;
+        let got_run = get_bot_run_by_id(tx, "run_imm")?.unwrap();
+        assert_eq!(got_run.bot_id, "bot_orig");
+        assert_eq!(got_run.started_at, 1_000);
+        assert_eq!(got_run.host_node_id.as_deref(), Some("node-updated"));
+        assert_eq!(got_run.status, "succeeded");
+        assert_eq!(got_run.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(got_run.worker_branch.as_deref(), Some("br-1"));
+        assert_eq!(got_run.summary.as_deref(), Some("done"));
+        assert_eq!(got_run.error.as_deref(), Some("none"));
+        assert_eq!(got_run.finished_at, Some(2_000));
+
+        let need1 = BotNeedRow {
+            id: "need_imm".into(),
+            bot_id: "bot_orig".into(),
+            run_id: Some("run_imm".into()),
+            host_node_id: Some("node-join".into()),
+            kind: "approval".into(),
+            title: "Original title".into(),
+            body: "Original body".into(),
+            metadata_json: r#"{"v":1}"#.into(),
+            status: "open".into(),
+            resolution: None,
+            created_at: 3_000,
+            resolved_at: None,
+        };
+        upsert_bot_need(tx, &need1)?;
+        let need2 = BotNeedRow {
+            bot_id: "bot_other".into(), // immutable: must stay "bot_orig"
+            run_id: Some("run_2".into()),
+            host_node_id: Some("node-join-2".into()),
+            kind: "question".into(),
+            title: "Updated title".into(),
+            body: "Updated body".into(),
+            metadata_json: r#"{"v":2}"#.into(),
+            status: "resolved".into(),
+            resolution: Some("approved".into()),
+            created_at: 8_888, // immutable: must stay 3_000
+            resolved_at: Some(4_000),
+            ..need1.clone()
+        };
+        upsert_bot_need(tx, &need2)?;
+        let got_need = get_bot_need_by_id(tx, "need_imm")?.unwrap();
+        assert_eq!(got_need.id, "need_imm");
+        assert_eq!(got_need.bot_id, "bot_orig");
+        assert_eq!(got_need.created_at, 3_000);
+        assert_eq!(got_need.run_id.as_deref(), Some("run_2"));
+        assert_eq!(got_need.host_node_id.as_deref(), Some("node-join-2"));
+        assert_eq!(got_need.kind, "question");
+        assert_eq!(got_need.title, "Updated title");
+        assert_eq!(got_need.body, "Updated body");
+        assert_eq!(got_need.metadata_json, r#"{"v":2}"#);
+        assert_eq!(got_need.status, "resolved");
+        assert_eq!(got_need.resolution.as_deref(), Some("approved"));
+        assert_eq!(got_need.resolved_at, Some(4_000));
+
+        // 4. Full-field parity on list_bot_automations_for_node (cols_as("a"))
+        //    and list_bot_needs_for_node (cols_as("n")) with ALL optional fields populated
+        let full_auto = BotAutomationRow {
+            id: "auto_full".into(),
+            bot_id: "bot_orig".into(),
+            name: "Full Auto".into(),
+            prompt: "Do everything".into(),
+            trigger_kind: "event".into(),
+            schedule_spec: "*/15 * * * *".into(),
+            timezone: "America/Los_Angeles".into(),
+            event_filter_json: r#"{"events":["push"]}"#.into(),
+            permission_mode: Some("propose-only".into()),
+            cwd: Some("/repo/app".into()),
+            enabled: false,
+            missed_run_grace_min: 120,
+            max_turns: 42,
+            last_run_at: Some(5_000),
+            last_status: Some("failed".into()),
+            created_at: 2_000,
+            updated_at: 5_001,
+        };
+        insert_bot_automation(tx, &full_auto)?;
+        assert_eq!(
+            list_bot_automations_for_node(tx, "node-join", 10)?,
+            vec![full_auto]
+        );
+
+        // `bot_orig` is hosted on "node-join", so list_bot_needs_for_node("node-join")
+        // returns `got_need` with every field decoded via `BotNeedRow::cols_as("n")`.
+        assert_eq!(
+            list_bot_needs_for_node(tx, "node-join", 10)?,
+            vec![got_need]
+        );
+
+        // Also verify StreamToolCallRow decode parity
+        let stc = StreamToolCallRow {
+            sid: 99,
+            call_id: "call_1".into(),
+            call_seq: Some(5),
+            turn_idx: Some(2),
+            name: Some("bash".into()),
+            started_at: Some(1_234),
+            part: Some(1),
+            is_memory: true,
+        };
+        upsert_stream_tool_call_assistant(tx, &stc)?;
+        assert_eq!(get_stream_tool_call(tx, 99, "call_1")?, Some(stc));
+        Ok(())
+    })
+    .unwrap();
+}

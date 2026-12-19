@@ -7,16 +7,8 @@ use anyhow::{Result, bail};
 use crate::sql_params;
 use crate::traits::{MAX_BIND_PARAMS, MetaTx, RowCursor, SqlVal, assert_bind_limit};
 
-macro_rules! decode_row {
-    ($row:expr => $Struct:ident { $($field:ident $(: $expr:expr)?),* $(,)? }) => {{
-        let mut _c = $row.cursor();
-        Ok($Struct {
-            $($field: decode_row!(@field _c $(, $expr)?),)*
-        })
-    }};
-    (@field $c:ident) => { $c.take()? };
-    (@field $c:ident, $e:expr) => { $c.map($e)? };
-}
+#[macro_use]
+mod macros;
 
 mod bots;
 mod ddl;

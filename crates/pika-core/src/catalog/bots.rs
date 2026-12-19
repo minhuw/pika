@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 
 use crate::sql_params;
-use crate::traits::{MetaRead, MetaReadExt, MetaTx, SqlRow};
+use crate::traits::{MetaRead, MetaReadExt, MetaTx};
 
 use super::{assert_row_bound, bump_u64_setting, get_u64_setting};
 
@@ -38,32 +38,34 @@ pub fn node_has_bots_or_pending_deliveries(r: &dyn MetaRead, node_id: &str) -> R
 // Bots
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BotRow {
-    pub id: String,
-    pub slug: String,
-    pub name: String,
-    pub description: String,
-    pub avatar: String,
-    pub host_node_id: Option<String>,
-    pub host_generation: i64,
-    pub previous_host_node_id: Option<String>,
-    pub host_moved_at: Option<i64>,
-    pub soul_md: String,
-    pub memory_md: String,
-    pub prev_memory_md: Option<String>,
-    pub permission_mode: String,
-    pub default_model: Option<String>,
-    pub default_thinking: Option<String>,
-    pub default_cwd: Option<String>,
-    pub tools_json: String,
-    pub chatrooms_json: String,
-    pub look_around_json: String,
-    pub memory_upkeep_json: String,
-    pub enabled: bool,
-    pub revision: i64,
-    pub created_at: i64,
-    pub updated_at: i64,
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct BotRow => "bots" (insert) {
+        pub id: String,
+        pub slug: String,
+        pub name: String,
+        pub description: String,
+        pub avatar: String,
+        pub host_node_id: Option<String> { col = "node_id" },
+        pub host_generation: i64,
+        pub previous_host_node_id: Option<String>,
+        pub host_moved_at: Option<i64>,
+        pub soul_md: String,
+        pub memory_md: String,
+        pub prev_memory_md: Option<String>,
+        pub permission_mode: String,
+        pub default_model: Option<String>,
+        pub default_thinking: Option<String>,
+        pub default_cwd: Option<String>,
+        pub tools_json: String,
+        pub chatrooms_json: String,
+        pub look_around_json: String,
+        pub memory_upkeep_json: String,
+        pub enabled: bool,
+        pub revision: i64,
+        pub created_at: i64,
+        pub updated_at: i64,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -71,40 +73,6 @@ pub struct BotCounts {
     pub open_needs: u64,
     pub automations: u64,
     pub webhooks: u64,
-}
-
-const BOT_COLS: &str = "id, slug, name, description, avatar, node_id, host_generation, \
-    previous_host_node_id, host_moved_at, soul_md, memory_md, prev_memory_md, permission_mode, \
-    default_model, default_thinking, default_cwd, tools_json, chatrooms_json, look_around_json, \
-    memory_upkeep_json, enabled, revision, created_at, updated_at";
-
-fn bot_from_row(r: &SqlRow) -> Result<BotRow> {
-    decode_row!(r => BotRow {
-        id,
-        slug,
-        name,
-        description,
-        avatar,
-        host_node_id,
-        host_generation,
-        previous_host_node_id,
-        host_moved_at,
-        soul_md,
-        memory_md,
-        prev_memory_md,
-        permission_mode,
-        default_model,
-        default_thinking,
-        default_cwd,
-        tools_json,
-        chatrooms_json,
-        look_around_json,
-        memory_upkeep_json,
-        enabled,
-        revision,
-        created_at,
-        updated_at,
-    })
 }
 
 fn bot_approx_bytes(bot: &BotRow) -> usize {
@@ -136,39 +104,7 @@ fn assert_bot_row_bound(approx_bytes: usize) -> Result<()> {
 
 pub fn insert_bot(tx: &mut dyn MetaTx, bot: &BotRow) -> Result<()> {
     assert_bot_row_bound(bot_approx_bytes(bot))?;
-    tx.execute(
-        &format!(
-            "INSERT INTO bots ({BOT_COLS}) VALUES \
-             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)"
-        ),
-        sql_params!(
-            &bot.id,
-            &bot.slug,
-            &bot.name,
-            &bot.description,
-            &bot.avatar,
-            bot.host_node_id.as_deref(),
-            bot.host_generation,
-            bot.previous_host_node_id.as_deref(),
-            bot.host_moved_at,
-            &bot.soul_md,
-            &bot.memory_md,
-            bot.prev_memory_md.as_deref(),
-            &bot.permission_mode,
-            bot.default_model.as_deref(),
-            bot.default_thinking.as_deref(),
-            bot.default_cwd.as_deref(),
-            &bot.tools_json,
-            &bot.chatrooms_json,
-            &bot.look_around_json,
-            &bot.memory_upkeep_json,
-            bot.enabled,
-            bot.revision,
-            bot.created_at,
-            bot.updated_at,
-        ),
-    )?;
-    Ok(())
+    bot.insert(tx)
 }
 
 pub fn update_bot(tx: &mut dyn MetaTx, bot: &BotRow) -> Result<usize> {
@@ -212,35 +148,41 @@ pub fn update_bot(tx: &mut dyn MetaTx, bot: &BotRow) -> Result<usize> {
 
 pub fn get_bot_by_id(r: &dyn MetaRead, id: &str) -> Result<Option<BotRow>> {
     r.query_opt_map(
-        &format!("SELECT {BOT_COLS} FROM bots WHERE id = ?1 LIMIT 1"),
+        &format!("SELECT {} FROM {} WHERE id = ?1 LIMIT 1", BotRow::COLS, BotRow::TABLE),
         sql_params!(id),
-        bot_from_row,
+        BotRow::from_row,
     )
 }
 
 pub fn get_bot_by_slug(r: &dyn MetaRead, slug: &str) -> Result<Option<BotRow>> {
     r.query_opt_map(
-        &format!("SELECT {BOT_COLS} FROM bots WHERE slug = ?1 LIMIT 1"),
+        &format!("SELECT {} FROM {} WHERE slug = ?1 LIMIT 1", BotRow::COLS, BotRow::TABLE),
         sql_params!(slug),
-        bot_from_row,
+        BotRow::from_row,
     )
 }
 
 pub fn list_bots(r: &dyn MetaRead, limit: usize) -> Result<Vec<BotRow>> {
     r.query_map(
-        &format!("SELECT {BOT_COLS} FROM bots ORDER BY created_at ASC, id ASC LIMIT ?1"),
+        &format!(
+            "SELECT {} FROM {} ORDER BY created_at ASC, id ASC LIMIT ?1",
+            BotRow::COLS,
+            BotRow::TABLE,
+        ),
         sql_params!(limit.clamp(1, 500) as i64),
-        bot_from_row,
+        BotRow::from_row,
     )
 }
 
 pub fn list_bots_for_node(r: &dyn MetaRead, node_id: &str, limit: usize) -> Result<Vec<BotRow>> {
     r.query_map(
         &format!(
-            "SELECT {BOT_COLS} FROM bots WHERE node_id = ?1 ORDER BY created_at ASC, id ASC LIMIT ?2"
+            "SELECT {} FROM {} WHERE node_id = ?1 ORDER BY created_at ASC, id ASC LIMIT ?2",
+            BotRow::COLS,
+            BotRow::TABLE,
         ),
         sql_params!(node_id, limit.clamp(1, 500) as i64),
-        bot_from_row,
+        BotRow::from_row,
     )
 }
 
@@ -302,51 +244,27 @@ pub fn bot_counts_map(r: &dyn MetaRead) -> Result<BTreeMap<String, BotCounts>> {
 // Bot Automations
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BotAutomationRow {
-    pub id: String,
-    pub bot_id: String,
-    pub name: String,
-    pub prompt: String,
-    pub trigger_kind: String,
-    pub schedule_spec: String,
-    pub timezone: String,
-    pub event_filter_json: String,
-    pub permission_mode: Option<String>,
-    pub cwd: Option<String>,
-    pub enabled: bool,
-    pub missed_run_grace_min: i64,
-    pub max_turns: i64,
-    pub last_run_at: Option<i64>,
-    pub last_status: Option<String>,
-    pub created_at: i64,
-    pub updated_at: i64,
-}
-
-const AUTO_COLS: &str = "id, bot_id, name, prompt, trigger_kind, schedule_spec, timezone, \
-    event_filter_json, permission_mode, cwd, enabled, missed_run_grace_min, max_turns, \
-    last_run_at, last_status, created_at, updated_at";
-
-fn automation_from_row(r: &SqlRow) -> Result<BotAutomationRow> {
-    decode_row!(r => BotAutomationRow {
-        id,
-        bot_id,
-        name,
-        prompt,
-        trigger_kind,
-        schedule_spec,
-        timezone,
-        event_filter_json,
-        permission_mode,
-        cwd,
-        enabled,
-        missed_run_grace_min,
-        max_turns,
-        last_run_at,
-        last_status,
-        created_at,
-        updated_at,
-    })
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct BotAutomationRow => "bot_automations" (insert) {
+        pub id: String,
+        pub bot_id: String,
+        pub name: String,
+        pub prompt: String,
+        pub trigger_kind: String,
+        pub schedule_spec: String,
+        pub timezone: String,
+        pub event_filter_json: String,
+        pub permission_mode: Option<String>,
+        pub cwd: Option<String>,
+        pub enabled: bool,
+        pub missed_run_grace_min: i64,
+        pub max_turns: i64,
+        pub last_run_at: Option<i64>,
+        pub last_status: Option<String>,
+        pub created_at: i64,
+        pub updated_at: i64,
+    }
 }
 
 pub fn insert_bot_automation(tx: &mut dyn MetaTx, row: &BotAutomationRow) -> Result<()> {
@@ -354,32 +272,7 @@ pub fn insert_bot_automation(tx: &mut dyn MetaTx, row: &BotAutomationRow) -> Res
         "bot_automations",
         row.name.len() + row.prompt.len() + row.event_filter_json.len() + 512,
     )?;
-    tx.execute(
-        &format!(
-            "INSERT INTO bot_automations ({AUTO_COLS}) VALUES \
-             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
-        ),
-        sql_params!(
-            &row.id,
-            &row.bot_id,
-            &row.name,
-            &row.prompt,
-            &row.trigger_kind,
-            &row.schedule_spec,
-            &row.timezone,
-            &row.event_filter_json,
-            row.permission_mode.as_deref(),
-            row.cwd.as_deref(),
-            row.enabled,
-            row.missed_run_grace_min,
-            row.max_turns,
-            row.last_run_at,
-            row.last_status.as_deref(),
-            row.created_at,
-            row.updated_at,
-        ),
-    )?;
-    Ok(())
+    row.insert(tx)
 }
 
 pub fn update_bot_automation(tx: &mut dyn MetaTx, row: &BotAutomationRow) -> Result<usize> {
@@ -421,9 +314,13 @@ pub fn get_bot_automation(
     auto_id: &str,
 ) -> Result<Option<BotAutomationRow>> {
     r.query_opt_map(
-        &format!("SELECT {AUTO_COLS} FROM bot_automations WHERE id = ?1 AND bot_id = ?2 LIMIT 1"),
+        &format!(
+            "SELECT {} FROM {} WHERE id = ?1 AND bot_id = ?2 LIMIT 1",
+            BotAutomationRow::COLS,
+            BotAutomationRow::TABLE,
+        ),
         sql_params!(auto_id, bot_id),
-        automation_from_row,
+        BotAutomationRow::from_row,
     )
 }
 
@@ -434,10 +331,12 @@ pub fn list_bot_automations(
 ) -> Result<Vec<BotAutomationRow>> {
     r.query_map(
         &format!(
-            "SELECT {AUTO_COLS} FROM bot_automations WHERE bot_id = ?1 ORDER BY created_at ASC, id ASC LIMIT ?2"
+            "SELECT {} FROM {} WHERE bot_id = ?1 ORDER BY created_at ASC, id ASC LIMIT ?2",
+            BotAutomationRow::COLS,
+            BotAutomationRow::TABLE,
         ),
         sql_params!(bot_id, limit.clamp(1, 500) as i64),
-        automation_from_row,
+        BotAutomationRow::from_row,
     )
 }
 
@@ -447,15 +346,17 @@ pub fn list_bot_automations_for_node(
     limit: usize,
 ) -> Result<Vec<BotAutomationRow>> {
     r.query_map(
-        "SELECT a.id, a.bot_id, a.name, a.prompt, a.trigger_kind, a.schedule_spec, a.timezone, \
-                a.event_filter_json, a.permission_mode, a.cwd, a.enabled, a.missed_run_grace_min, \
-                a.max_turns, a.last_run_at, a.last_status, a.created_at, a.updated_at \
-         FROM bot_automations a \
-         JOIN bots b ON b.id = a.bot_id \
-         WHERE b.node_id = ?1 \
-         ORDER BY a.created_at ASC, a.id ASC LIMIT ?2",
+        &format!(
+            "SELECT {} \
+             FROM {} a \
+             JOIN bots b ON b.id = a.bot_id \
+             WHERE b.node_id = ?1 \
+             ORDER BY a.created_at ASC, a.id ASC LIMIT ?2",
+            BotAutomationRow::cols_as("a"),
+            BotAutomationRow::TABLE,
+        ),
         sql_params!(node_id, limit.clamp(1, 1000) as i64),
-        automation_from_row,
+        BotAutomationRow::from_row,
     )
 }
 
@@ -489,40 +390,22 @@ pub fn touch_bot_automation_run(
 // Bot Webhooks
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BotWebhookRow {
-    pub id: String,
-    pub bot_id: String,
-    pub automation_id: Option<String>,
-    pub name: String,
-    pub provider: String,
-    pub secret_enc: String,
-    pub secret_preview: String,
-    pub event_filter_json: String,
-    pub enabled: bool,
-    pub created_at: i64,
-    pub updated_at: i64,
-    pub last_delivery_at: Option<i64>,
-}
-
-const HOOK_COLS: &str = "id, bot_id, automation_id, name, provider, secret_enc, secret_preview, \
-    event_filter_json, enabled, created_at, updated_at, last_delivery_at";
-
-fn webhook_from_row(r: &SqlRow) -> Result<BotWebhookRow> {
-    decode_row!(r => BotWebhookRow {
-        id,
-        bot_id,
-        automation_id,
-        name,
-        provider,
-        secret_enc,
-        secret_preview,
-        event_filter_json,
-        enabled,
-        created_at,
-        updated_at,
-        last_delivery_at,
-    })
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct BotWebhookRow => "bot_webhooks" (insert) {
+        pub id: String,
+        pub bot_id: String,
+        pub automation_id: Option<String>,
+        pub name: String,
+        pub provider: String,
+        pub secret_enc: String,
+        pub secret_preview: String,
+        pub event_filter_json: String,
+        pub enabled: bool,
+        pub created_at: i64,
+        pub updated_at: i64,
+        pub last_delivery_at: Option<i64>,
+    }
 }
 
 pub fn insert_bot_webhook(tx: &mut dyn MetaTx, row: &BotWebhookRow) -> Result<()> {
@@ -530,34 +413,18 @@ pub fn insert_bot_webhook(tx: &mut dyn MetaTx, row: &BotWebhookRow) -> Result<()
         "bot_webhooks",
         row.name.len() + row.secret_enc.len() + row.event_filter_json.len() + 512,
     )?;
-    tx.execute(
-        &format!(
-            "INSERT INTO bot_webhooks ({HOOK_COLS}) VALUES \
-             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
-        ),
-        sql_params!(
-            &row.id,
-            &row.bot_id,
-            row.automation_id.as_deref(),
-            &row.name,
-            &row.provider,
-            &row.secret_enc,
-            &row.secret_preview,
-            &row.event_filter_json,
-            row.enabled,
-            row.created_at,
-            row.updated_at,
-            row.last_delivery_at,
-        ),
-    )?;
-    Ok(())
+    row.insert(tx)
 }
 
 pub fn get_bot_webhook_by_id(r: &dyn MetaRead, hook_id: &str) -> Result<Option<BotWebhookRow>> {
     r.query_opt_map(
-        &format!("SELECT {HOOK_COLS} FROM bot_webhooks WHERE id = ?1 LIMIT 1"),
+        &format!(
+            "SELECT {} FROM {} WHERE id = ?1 LIMIT 1",
+            BotWebhookRow::COLS,
+            BotWebhookRow::TABLE,
+        ),
         sql_params!(hook_id),
-        webhook_from_row,
+        BotWebhookRow::from_row,
     )
 }
 
@@ -567,9 +434,13 @@ pub fn get_bot_webhook(
     hook_id: &str,
 ) -> Result<Option<BotWebhookRow>> {
     r.query_opt_map(
-        &format!("SELECT {HOOK_COLS} FROM bot_webhooks WHERE id = ?1 AND bot_id = ?2 LIMIT 1"),
+        &format!(
+            "SELECT {} FROM {} WHERE id = ?1 AND bot_id = ?2 LIMIT 1",
+            BotWebhookRow::COLS,
+            BotWebhookRow::TABLE,
+        ),
         sql_params!(hook_id, bot_id),
-        webhook_from_row,
+        BotWebhookRow::from_row,
     )
 }
 
@@ -580,10 +451,12 @@ pub fn list_bot_webhooks(
 ) -> Result<Vec<BotWebhookRow>> {
     r.query_map(
         &format!(
-            "SELECT {HOOK_COLS} FROM bot_webhooks WHERE bot_id = ?1 ORDER BY created_at ASC, id ASC LIMIT ?2"
+            "SELECT {} FROM {} WHERE bot_id = ?1 ORDER BY created_at ASC, id ASC LIMIT ?2",
+            BotWebhookRow::COLS,
+            BotWebhookRow::TABLE,
         ),
         sql_params!(bot_id, limit.clamp(1, 500) as i64),
-        webhook_from_row,
+        BotWebhookRow::from_row,
     )
 }
 
@@ -637,49 +510,26 @@ pub fn touch_bot_webhook_delivery(
 // Bot Webhook Deliveries (7-day offline queue)
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BotWebhookDeliveryRow {
-    pub id: String,
-    pub webhook_id: String,
-    pub bot_id: String,
-    pub automation_id: Option<String>,
-    pub target_node_id: Option<String>,
-    pub provider: String,
-    pub event_name: String,
-    pub delivery_id: String,
-    pub headers_json: String,
-    pub payload_json: String,
-    pub status: String,
-    pub error: Option<String>,
-    pub received_at: i64,
-    pub expires_at: i64,
-    pub dispatched_at: Option<i64>,
-    pub acked_at: Option<i64>,
-}
-
-const DELIVERY_COLS: &str = "id, webhook_id, bot_id, automation_id, node_id, provider, \
-    event_name, delivery_id, headers_json, payload_json, status, error, received_at, expires_at, \
-    dispatched_at, acked_at";
-
-fn delivery_from_row(r: &SqlRow) -> Result<BotWebhookDeliveryRow> {
-    decode_row!(r => BotWebhookDeliveryRow {
-        id,
-        webhook_id,
-        bot_id,
-        automation_id,
-        target_node_id,
-        provider,
-        event_name,
-        delivery_id,
-        headers_json,
-        payload_json,
-        status,
-        error,
-        received_at,
-        expires_at,
-        dispatched_at,
-        acked_at,
-    })
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct BotWebhookDeliveryRow => "bot_webhook_deliveries" (insert) {
+        pub id: String,
+        pub webhook_id: String,
+        pub bot_id: String,
+        pub automation_id: Option<String>,
+        pub target_node_id: Option<String> { col = "node_id" },
+        pub provider: String,
+        pub event_name: String,
+        pub delivery_id: String,
+        pub headers_json: String,
+        pub payload_json: String,
+        pub status: String,
+        pub error: Option<String>,
+        pub received_at: i64,
+        pub expires_at: i64,
+        pub dispatched_at: Option<i64>,
+        pub acked_at: Option<i64>,
+    }
 }
 
 pub fn insert_bot_webhook_delivery(
@@ -690,31 +540,7 @@ pub fn insert_bot_webhook_delivery(
         "bot_webhook_deliveries",
         row.headers_json.len() + row.payload_json.len() + 512,
     )?;
-    tx.execute(
-        &format!(
-            "INSERT INTO bot_webhook_deliveries ({DELIVERY_COLS}) VALUES \
-             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
-        ),
-        sql_params!(
-            &row.id,
-            &row.webhook_id,
-            &row.bot_id,
-            row.automation_id.as_deref(),
-            row.target_node_id.as_deref(),
-            &row.provider,
-            &row.event_name,
-            &row.delivery_id,
-            &row.headers_json,
-            &row.payload_json,
-            &row.status,
-            row.error.as_deref(),
-            row.received_at,
-            row.expires_at,
-            row.dispatched_at,
-            row.acked_at,
-        ),
-    )?;
-    Ok(())
+    row.insert(tx)
 }
 
 pub fn get_bot_webhook_delivery(
@@ -722,9 +548,13 @@ pub fn get_bot_webhook_delivery(
     delivery_row_id: &str,
 ) -> Result<Option<BotWebhookDeliveryRow>> {
     r.query_opt_map(
-        &format!("SELECT {DELIVERY_COLS} FROM bot_webhook_deliveries WHERE id = ?1 LIMIT 1"),
+        &format!(
+            "SELECT {} FROM {} WHERE id = ?1 LIMIT 1",
+            BotWebhookDeliveryRow::COLS,
+            BotWebhookDeliveryRow::TABLE,
+        ),
         sql_params!(delivery_row_id),
-        delivery_from_row,
+        BotWebhookDeliveryRow::from_row,
     )
 }
 
@@ -735,11 +565,13 @@ pub fn list_bot_webhook_deliveries(
 ) -> Result<Vec<BotWebhookDeliveryRow>> {
     r.query_map(
         &format!(
-            "SELECT {DELIVERY_COLS} FROM bot_webhook_deliveries \
-             WHERE webhook_id = ?1 ORDER BY received_at DESC, id DESC LIMIT ?2"
+            "SELECT {} FROM {} \
+             WHERE webhook_id = ?1 ORDER BY received_at DESC, id DESC LIMIT ?2",
+            BotWebhookDeliveryRow::COLS,
+            BotWebhookDeliveryRow::TABLE,
         ),
         sql_params!(webhook_id, limit.clamp(1, 200) as i64),
-        delivery_from_row,
+        BotWebhookDeliveryRow::from_row,
     )
 }
 
@@ -751,12 +583,14 @@ pub fn list_pending_bot_deliveries_for_node(
 ) -> Result<Vec<BotWebhookDeliveryRow>> {
     r.query_map(
         &format!(
-            "SELECT {DELIVERY_COLS} FROM bot_webhook_deliveries \
+            "SELECT {} FROM {} \
              WHERE node_id = ?1 AND status IN ('buffered', 'dispatched') AND expires_at >= ?2 \
-             ORDER BY received_at ASC, id ASC LIMIT ?3"
+             ORDER BY received_at ASC, id ASC LIMIT ?3",
+            BotWebhookDeliveryRow::COLS,
+            BotWebhookDeliveryRow::TABLE,
         ),
         sql_params!(node_id, now_ms, limit.clamp(1, 200) as i64),
-        delivery_from_row,
+        BotWebhookDeliveryRow::from_row,
     )
 }
 
@@ -809,44 +643,24 @@ pub fn expire_bot_webhook_deliveries(tx: &mut dyn MetaTx, now_ms: i64) -> Result
 // Bot Runs
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BotRunRow {
-    pub id: String,
-    pub bot_id: String,
-    pub automation_id: Option<String>,
-    pub host_node_id: Option<String>,
-    pub trigger_kind: String,
-    pub trigger_ref: Option<String>,
-    pub permission_mode: String,
-    pub status: String,
-    pub session_id: Option<String>,
-    pub worker_branch: Option<String>,
-    pub summary: Option<String>,
-    pub error: Option<String>,
-    pub started_at: i64,
-    pub finished_at: Option<i64>,
-}
-
-const RUN_COLS: &str = "id, bot_id, automation_id, node_id, trigger_kind, trigger_ref, \
-    permission_mode, status, session_id, worker_branch, summary, error, started_at, finished_at";
-
-fn run_from_row(r: &SqlRow) -> Result<BotRunRow> {
-    decode_row!(r => BotRunRow {
-        id,
-        bot_id,
-        automation_id,
-        host_node_id,
-        trigger_kind,
-        trigger_ref,
-        permission_mode,
-        status,
-        session_id,
-        worker_branch,
-        summary,
-        error,
-        started_at,
-        finished_at,
-    })
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct BotRunRow => "bot_runs" (upsert(id)) {
+        pub id: String,
+        pub bot_id: String { immutable },
+        pub automation_id: Option<String>,
+        pub host_node_id: Option<String> { col = "node_id" },
+        pub trigger_kind: String,
+        pub trigger_ref: Option<String>,
+        pub permission_mode: String,
+        pub status: String,
+        pub session_id: Option<String>,
+        pub worker_branch: Option<String>,
+        pub summary: Option<String>,
+        pub error: Option<String>,
+        pub started_at: i64 { immutable },
+        pub finished_at: Option<i64>,
+    }
 }
 
 pub fn upsert_bot_run(tx: &mut dyn MetaTx, row: &BotRunRow) -> Result<()> {
@@ -854,66 +668,42 @@ pub fn upsert_bot_run(tx: &mut dyn MetaTx, row: &BotRunRow) -> Result<()> {
         "bot_runs",
         row.summary.as_ref().map_or(0, String::len) + row.error.as_ref().map_or(0, String::len) + 512,
     )?;
-    tx.execute(
-        &format!(
-            "INSERT INTO bot_runs ({RUN_COLS}) VALUES \
-             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
-             ON CONFLICT(id) DO UPDATE SET \
-                automation_id = excluded.automation_id, \
-                node_id = excluded.node_id, \
-                trigger_kind = excluded.trigger_kind, \
-                trigger_ref = excluded.trigger_ref, \
-                permission_mode = excluded.permission_mode, \
-                status = excluded.status, \
-                session_id = excluded.session_id, \
-                worker_branch = excluded.worker_branch, \
-                summary = excluded.summary, \
-                error = excluded.error, \
-                finished_at = excluded.finished_at"
-        ),
-        sql_params!(
-            &row.id,
-            &row.bot_id,
-            row.automation_id.as_deref(),
-            row.host_node_id.as_deref(),
-            &row.trigger_kind,
-            row.trigger_ref.as_deref(),
-            &row.permission_mode,
-            &row.status,
-            row.session_id.as_deref(),
-            row.worker_branch.as_deref(),
-            row.summary.as_deref(),
-            row.error.as_deref(),
-            row.started_at,
-            row.finished_at,
-        ),
-    )?;
-    Ok(())
+    row.upsert(tx)
 }
 
 pub fn get_bot_run(r: &dyn MetaRead, bot_id: &str, run_id: &str) -> Result<Option<BotRunRow>> {
     r.query_opt_map(
-        &format!("SELECT {RUN_COLS} FROM bot_runs WHERE id = ?1 AND bot_id = ?2 LIMIT 1"),
+        &format!(
+            "SELECT {} FROM {} WHERE id = ?1 AND bot_id = ?2 LIMIT 1",
+            BotRunRow::COLS,
+            BotRunRow::TABLE,
+        ),
         sql_params!(run_id, bot_id),
-        run_from_row,
+        BotRunRow::from_row,
     )
 }
 
 pub fn get_bot_run_by_id(r: &dyn MetaRead, run_id: &str) -> Result<Option<BotRunRow>> {
     r.query_opt_map(
-        &format!("SELECT {RUN_COLS} FROM bot_runs WHERE id = ?1 LIMIT 1"),
+        &format!(
+            "SELECT {} FROM {} WHERE id = ?1 LIMIT 1",
+            BotRunRow::COLS,
+            BotRunRow::TABLE,
+        ),
         sql_params!(run_id),
-        run_from_row,
+        BotRunRow::from_row,
     )
 }
 
 pub fn list_bot_runs(r: &dyn MetaRead, bot_id: &str, limit: usize) -> Result<Vec<BotRunRow>> {
     r.query_map(
         &format!(
-            "SELECT {RUN_COLS} FROM bot_runs WHERE bot_id = ?1 ORDER BY started_at DESC, id DESC LIMIT ?2"
+            "SELECT {} FROM {} WHERE bot_id = ?1 ORDER BY started_at DESC, id DESC LIMIT ?2",
+            BotRunRow::COLS,
+            BotRunRow::TABLE,
         ),
         sql_params!(bot_id, limit.clamp(1, 200) as i64),
-        run_from_row,
+        BotRunRow::from_row,
     )
 }
 
@@ -944,40 +734,22 @@ pub fn update_bot_run(tx: &mut dyn MetaTx, row: &BotRunRow) -> Result<usize> {
 // Bot Needs
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BotNeedRow {
-    pub id: String,
-    pub bot_id: String,
-    pub run_id: Option<String>,
-    pub host_node_id: Option<String>,
-    pub kind: String,
-    pub title: String,
-    pub body: String,
-    pub metadata_json: String,
-    pub status: String,
-    pub resolution: Option<String>,
-    pub created_at: i64,
-    pub resolved_at: Option<i64>,
-}
-
-const NEED_COLS: &str = "id, bot_id, run_id, node_id, kind, title, body, metadata_json, \
-    status, resolution, created_at, resolved_at";
-
-fn need_from_row(r: &SqlRow) -> Result<BotNeedRow> {
-    decode_row!(r => BotNeedRow {
-        id,
-        bot_id,
-        run_id,
-        host_node_id,
-        kind,
-        title,
-        body,
-        metadata_json,
-        status,
-        resolution,
-        created_at,
-        resolved_at,
-    })
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct BotNeedRow => "bot_needs" (upsert(id)) {
+        pub id: String,
+        pub bot_id: String { immutable },
+        pub run_id: Option<String>,
+        pub host_node_id: Option<String> { col = "node_id" },
+        pub kind: String,
+        pub title: String,
+        pub body: String,
+        pub metadata_json: String,
+        pub status: String,
+        pub resolution: Option<String>,
+        pub created_at: i64 { immutable },
+        pub resolved_at: Option<i64>,
+    }
 }
 
 pub fn upsert_bot_need(tx: &mut dyn MetaTx, row: &BotNeedRow) -> Result<()> {
@@ -985,52 +757,30 @@ pub fn upsert_bot_need(tx: &mut dyn MetaTx, row: &BotNeedRow) -> Result<()> {
         "bot_needs",
         row.title.len() + row.body.len() + row.metadata_json.len() + 512,
     )?;
-    tx.execute(
-        &format!(
-            "INSERT INTO bot_needs ({NEED_COLS}) VALUES \
-             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
-             ON CONFLICT(id) DO UPDATE SET \
-                run_id = excluded.run_id, \
-                node_id = excluded.node_id, \
-                kind = excluded.kind, \
-                title = excluded.title, \
-                body = excluded.body, \
-                metadata_json = excluded.metadata_json, \
-                status = excluded.status, \
-                resolution = excluded.resolution, \
-                resolved_at = excluded.resolved_at"
-        ),
-        sql_params!(
-            &row.id,
-            &row.bot_id,
-            row.run_id.as_deref(),
-            row.host_node_id.as_deref(),
-            &row.kind,
-            &row.title,
-            &row.body,
-            &row.metadata_json,
-            &row.status,
-            row.resolution.as_deref(),
-            row.created_at,
-            row.resolved_at,
-        ),
-    )?;
-    Ok(())
+    row.upsert(tx)
 }
 
 pub fn get_bot_need(r: &dyn MetaRead, bot_id: &str, need_id: &str) -> Result<Option<BotNeedRow>> {
     r.query_opt_map(
-        &format!("SELECT {NEED_COLS} FROM bot_needs WHERE id = ?1 AND bot_id = ?2 LIMIT 1"),
+        &format!(
+            "SELECT {} FROM {} WHERE id = ?1 AND bot_id = ?2 LIMIT 1",
+            BotNeedRow::COLS,
+            BotNeedRow::TABLE,
+        ),
         sql_params!(need_id, bot_id),
-        need_from_row,
+        BotNeedRow::from_row,
     )
 }
 
 pub fn get_bot_need_by_id(r: &dyn MetaRead, need_id: &str) -> Result<Option<BotNeedRow>> {
     r.query_opt_map(
-        &format!("SELECT {NEED_COLS} FROM bot_needs WHERE id = ?1 LIMIT 1"),
+        &format!(
+            "SELECT {} FROM {} WHERE id = ?1 LIMIT 1",
+            BotNeedRow::COLS,
+            BotNeedRow::TABLE,
+        ),
         sql_params!(need_id),
-        need_from_row,
+        BotNeedRow::from_row,
     )
 }
 
@@ -1044,22 +794,26 @@ pub fn list_bot_needs(
     if let Some(status) = status_filter {
         r.query_map(
             &format!(
-                "SELECT {NEED_COLS} FROM bot_needs \
+                "SELECT {} FROM {} \
                  WHERE bot_id = ?1 AND status = ?2 \
-                 ORDER BY created_at DESC, id DESC LIMIT ?3"
+                 ORDER BY created_at DESC, id DESC LIMIT ?3",
+                BotNeedRow::COLS,
+                BotNeedRow::TABLE,
             ),
             sql_params!(bot_id, status, lim),
-            need_from_row,
+            BotNeedRow::from_row,
         )
     } else {
         r.query_map(
             &format!(
-                "SELECT {NEED_COLS} FROM bot_needs \
+                "SELECT {} FROM {} \
                  WHERE bot_id = ?1 \
-                 ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, created_at DESC, id DESC LIMIT ?2"
+                 ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, created_at DESC, id DESC LIMIT ?2",
+                BotNeedRow::COLS,
+                BotNeedRow::TABLE,
             ),
             sql_params!(bot_id, lim),
-            need_from_row,
+            BotNeedRow::from_row,
         )
     }
 }
@@ -1070,15 +824,18 @@ pub fn list_bot_needs_for_node(
     limit: usize,
 ) -> Result<Vec<BotNeedRow>> {
     r.query_map(
-        "SELECT n.id, n.bot_id, n.run_id, n.node_id, n.kind, n.title, n.body, \
-                n.metadata_json, n.status, n.resolution, n.created_at, n.resolved_at \
-         FROM bot_needs n \
-         JOIN bots b ON b.id = n.bot_id \
-         WHERE b.node_id = ?1 \
-         ORDER BY CASE WHEN n.status = 'open' THEN 0 ELSE 1 END, n.created_at DESC, n.id DESC \
-         LIMIT ?2",
+        &format!(
+            "SELECT {} \
+             FROM {} n \
+             JOIN bots b ON b.id = n.bot_id \
+             WHERE b.node_id = ?1 \
+             ORDER BY CASE WHEN n.status = 'open' THEN 0 ELSE 1 END, n.created_at DESC, n.id DESC \
+             LIMIT ?2",
+            BotNeedRow::cols_as("n"),
+            BotNeedRow::TABLE,
+        ),
         sql_params!(node_id, limit.clamp(1, 1000) as i64),
-        need_from_row,
+        BotNeedRow::from_row,
     )
 }
 

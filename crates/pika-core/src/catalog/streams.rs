@@ -7,9 +7,10 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::sql_params;
-use crate::traits::{MetaRead, MetaReadExt, MetaTx, SqlRow, SqlVal, assert_bind_limit};
+use crate::traits::{MetaRead, MetaReadExt, MetaTx, SqlVal, assert_bind_limit};
 use crate::util::serde_b64;
 
+use super::macros::encode_u64_checked;
 use super::{
     PoisonJobAction, TAIL_CHUNK_SPLIT_THRESHOLD, assert_fold_bound, assert_row_bound,
     chunk_params, dedup_strs, delete_in_chunks, placeholders, record_poison_attempt,
@@ -172,45 +173,38 @@ pub fn plan_tail_chunk_splits(
     Ok(chunks)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StreamRow {
-    pub id: i64,
-    pub key: String,
-    pub kind: String,
-    pub device: String,
-    pub length: i64,
-    pub sealed_len: i64,
-    pub line_count: i64,
-    pub sealed_seq: i64,
-    pub meta: Option<String>,
-    pub fold: Option<Vec<u8>>,
-    pub fold_off: i64,
-    pub attempt_count: i64,
-    pub quarantined_at: Option<i64>,
-}
-
-const STREAM_COLS: &str = "id, key, kind, node_id, length, sealed_len, line_count, sealed_seq, meta, fold, fold_off, attempt_count, quarantined_at";
-
-fn stream_from_row(r: &SqlRow) -> Result<StreamRow> {
-    decode_row!(r => StreamRow {
-        id, key, kind, device, length, sealed_len, line_count, sealed_seq,
-        meta, fold, fold_off, attempt_count, quarantined_at,
-    })
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct StreamRow => "streams" {
+        pub id: i64,
+        pub key: String,
+        pub kind: String,
+        pub device: String { col = "node_id" },
+        pub length: i64,
+        pub sealed_len: i64,
+        pub line_count: i64,
+        pub sealed_seq: i64,
+        pub meta: Option<String>,
+        pub fold: Option<Vec<u8>>,
+        pub fold_off: i64,
+        pub attempt_count: i64,
+        pub quarantined_at: Option<i64>,
+    }
 }
 
 pub fn get_stream_by_key(r: &dyn MetaRead, key: &str) -> Result<Option<StreamRow>> {
     r.query_opt_map(
-        &format!("SELECT {STREAM_COLS} FROM streams WHERE key = ?1"),
+        &format!("SELECT {} FROM {} WHERE key = ?1", StreamRow::COLS, StreamRow::TABLE),
         sql_params!(key),
-        stream_from_row,
+        StreamRow::from_row,
     )
 }
 
 pub fn get_stream_by_id(r: &dyn MetaRead, id: i64) -> Result<Option<StreamRow>> {
     r.query_opt_map(
-        &format!("SELECT {STREAM_COLS} FROM streams WHERE id = ?1"),
+        &format!("SELECT {} FROM {} WHERE id = ?1", StreamRow::COLS, StreamRow::TABLE),
         sql_params!(id),
-        stream_from_row,
+        StreamRow::from_row,
     )
 }
 
@@ -223,10 +217,11 @@ pub fn insert_stream(
 ) -> Result<StreamRow> {
     tx.query_opt_map(
         &format!(
-            "INSERT INTO streams (key, kind, node_id, meta) VALUES (?1, ?2, ?3, ?4) RETURNING {STREAM_COLS}"
+            "INSERT INTO streams (key, kind, node_id, meta) VALUES (?1, ?2, ?3, ?4) RETURNING {}",
+            StreamRow::COLS,
         ),
         sql_params!(key, kind, device, meta),
-        stream_from_row,
+        StreamRow::from_row,
     )?
     .ok_or_else(|| anyhow::anyhow!("INSERT INTO streams returned no row"))
 }
@@ -287,30 +282,23 @@ pub fn update_stream_head(
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TailChunkRow {
-    pub stream_id: i64,
-    pub chunk_seq: i64,
-    pub start_off: i64,
-    pub end_off: i64,
-    #[serde(default, with = "serde_b64::opt_vec")]
-    pub inline_bytes: Option<Vec<u8>>,
-    pub staged_object: Option<String>,
-    pub staged_bytes: u64,
-    #[serde(with = "serde_b64::vec")]
-    pub line_index: Vec<u8>,
-    #[serde(default, with = "serde_b64::vec")]
-    pub facts: Vec<u8>,
-}
-
-const TAIL_CHUNK_COLS: &str =
-    "stream_id, chunk_seq, start_off, end_off, inline_bytes, staged_object, staged_bytes, line_index, facts";
-
-fn tail_chunk_from_row(r: &SqlRow) -> Result<TailChunkRow> {
-    decode_row!(r => TailChunkRow {
-        stream_id, chunk_seq, start_off, end_off, inline_bytes, staged_object, staged_bytes, line_index, facts,
-    })
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct TailChunkRow => "tail_chunks" (insert) {
+        pub stream_id: i64,
+        pub chunk_seq: i64,
+        pub start_off: i64,
+        pub end_off: i64,
+        #[serde(default, with = "serde_b64::opt_vec")]
+        pub inline_bytes: Option<Vec<u8>>,
+        pub staged_object: Option<String>,
+        pub staged_bytes: u64 { encode = encode_u64_checked },
+        #[serde(with = "serde_b64::vec")]
+        pub line_index: Vec<u8>,
+        #[serde(default, with = "serde_b64::vec")]
+        pub facts: Vec<u8>,
+    }
 }
 
 pub fn insert_tail_chunk(tx: &mut dyn MetaTx, row: &TailChunkRow) -> Result<()> {
@@ -321,28 +309,18 @@ pub fn insert_tail_chunk(tx: &mut dyn MetaTx, row: &TailChunkRow) -> Result<()> 
         &row.facts,
     );
     assert_row_bound("tail_chunks", est)?;
-    tx.execute(
-        &format!("INSERT INTO tail_chunks ({TAIL_CHUNK_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
-        sql_params!(
-            row.stream_id,
-            row.chunk_seq,
-            row.start_off,
-            row.end_off,
-            row.inline_bytes.as_deref(),
-            row.staged_object.as_deref(),
-            i64::try_from(row.staged_bytes)?,
-            &row.line_index,
-            &row.facts,
-        ),
-    )?;
-    Ok(())
+    row.insert(tx)
 }
 
 pub fn list_tail_chunks(r: &dyn MetaRead, stream_id: i64) -> Result<Vec<TailChunkRow>> {
     r.query_map(
-        &format!("SELECT {TAIL_CHUNK_COLS} FROM tail_chunks WHERE stream_id = ?1 ORDER BY chunk_seq ASC"),
+        &format!(
+            "SELECT {} FROM {} WHERE stream_id = ?1 ORDER BY chunk_seq ASC",
+            TailChunkRow::COLS,
+            TailChunkRow::TABLE,
+        ),
         sql_params!(stream_id),
-        tail_chunk_from_row,
+        TailChunkRow::from_row,
     )
 }
 
@@ -357,52 +335,35 @@ pub fn delete_tail_chunks_upto(
     )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentRow {
-    pub stream_id: i64,
-    pub start_off: i64,
-    pub end_off: i64,
-    pub start_seq: i64,
-    pub end_seq: i64,
-    pub object: String,
-    pub sidecar: String,
-    pub pjl_bytes: u64,
-    pub pdx_bytes: u64,
-}
-
-const SEGMENT_COLS: &str =
-    "stream_id, start_off, end_off, start_seq, end_seq, object, sidecar, pjl_bytes, pdx_bytes";
-
-fn segment_from_row(r: &SqlRow) -> Result<SegmentRow> {
-    decode_row!(r => SegmentRow {
-        stream_id, start_off, end_off, start_seq, end_seq, object, sidecar, pjl_bytes, pdx_bytes,
-    })
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct SegmentRow => "segments" (insert) {
+        pub stream_id: i64,
+        pub start_off: i64,
+        pub end_off: i64,
+        pub start_seq: i64,
+        pub end_seq: i64,
+        pub object: String,
+        pub sidecar: String,
+        pub pjl_bytes: u64 { encode = encode_u64_checked },
+        pub pdx_bytes: u64 { encode = encode_u64_checked },
+    }
 }
 
 pub fn insert_segment(tx: &mut dyn MetaTx, seg: &SegmentRow) -> Result<()> {
-    tx.execute(
-        &format!("INSERT INTO segments ({SEGMENT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
-        sql_params!(
-            seg.stream_id,
-            seg.start_off,
-            seg.end_off,
-            seg.start_seq,
-            seg.end_seq,
-            &seg.object,
-            &seg.sidecar,
-            i64::try_from(seg.pjl_bytes)?,
-            i64::try_from(seg.pdx_bytes)?,
-        ),
-    )?;
-    Ok(())
+    seg.insert(tx)
 }
 
 pub fn list_segments(r: &dyn MetaRead, stream_id: i64) -> Result<Vec<SegmentRow>> {
     r.query_map(
-        &format!("SELECT {SEGMENT_COLS} FROM segments WHERE stream_id = ?1 ORDER BY start_off ASC"),
+        &format!(
+            "SELECT {} FROM {} WHERE stream_id = ?1 ORDER BY start_off ASC",
+            SegmentRow::COLS,
+            SegmentRow::TABLE,
+        ),
         sql_params!(stream_id),
-        segment_from_row,
+        SegmentRow::from_row,
     )
 }
 
@@ -508,14 +469,16 @@ pub fn expire_intents_to_retired(
     Ok(count)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RetiredObjectRow {
-    pub id: i64,
-    pub key_or_prefix: String,
-    pub upload_id: Option<String>,
-    pub is_prefix: bool,
-    pub delete_after: i64,
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RetiredObjectRow => "retired_objects" {
+        pub id: i64,
+        pub key_or_prefix: String,
+        pub upload_id: Option<String>,
+        pub is_prefix: bool,
+        pub delete_after: i64,
+    }
 }
 
 pub fn insert_retired_object(
@@ -539,10 +502,13 @@ pub fn list_due_retired(
     limit: usize,
 ) -> Result<Vec<RetiredObjectRow>> {
     r.query_map(
-        "SELECT id, key_or_prefix, upload_id, is_prefix, delete_after
-         FROM retired_objects WHERE delete_after <= ?1 ORDER BY delete_after ASC, id ASC LIMIT ?2",
+        &format!(
+            "SELECT {} FROM {} WHERE delete_after <= ?1 ORDER BY delete_after ASC, id ASC LIMIT ?2",
+            RetiredObjectRow::COLS,
+            RetiredObjectRow::TABLE,
+        ),
         sql_params!(now_ms, limit as i64),
-        |row| decode_row!(row => RetiredObjectRow { id, key_or_prefix, upload_id, is_prefix, delete_after }),
+        RetiredObjectRow::from_row,
     )
 }
 
@@ -642,11 +608,13 @@ pub fn list_segments_covering(
 ) -> Result<Vec<SegmentRow>> {
     r.query_map(
         &format!(
-            "SELECT {SEGMENT_COLS} FROM segments
-             WHERE stream_id = ?1 AND end_off > ?2 AND start_off < ?3 ORDER BY start_off ASC"
+            "SELECT {} FROM {}
+             WHERE stream_id = ?1 AND end_off > ?2 AND start_off < ?3 ORDER BY start_off ASC",
+            SegmentRow::COLS,
+            SegmentRow::TABLE,
         ),
         sql_params!(stream_id, start_off, end_off),
-        segment_from_row,
+        SegmentRow::from_row,
     )
 }
 
@@ -658,11 +626,13 @@ pub fn list_tail_chunks_range(
 ) -> Result<Vec<TailChunkRow>> {
     r.query_map(
         &format!(
-            "SELECT {TAIL_CHUNK_COLS} FROM tail_chunks
-             WHERE stream_id = ?1 AND end_off > ?2 AND start_off < ?3 ORDER BY chunk_seq ASC"
+            "SELECT {} FROM {}
+             WHERE stream_id = ?1 AND end_off > ?2 AND start_off < ?3 ORDER BY chunk_seq ASC",
+            TailChunkRow::COLS,
+            TailChunkRow::TABLE,
         ),
         sql_params!(stream_id, start_off, end_off),
-        tail_chunk_from_row,
+        TailChunkRow::from_row,
     )
 }
 

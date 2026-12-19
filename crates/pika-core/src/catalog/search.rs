@@ -7,38 +7,32 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::sql_params;
-use crate::traits::{MetaRead, MetaReadExt, MetaTx, SqlRow, SqlVal, assert_bind_limit};
+use crate::traits::{MetaRead, MetaReadExt, MetaTx, SqlVal, assert_bind_limit};
 use crate::util::serde_b64;
 
+use super::macros::encode_u64_checked;
 use super::{
     PoisonJobAction, assert_row_bound, blob_fixed, chunk_params, dedup_strs, delete_in_chunks,
     placeholders, record_poison_attempt,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SearchHotRow {
-    pub hot_seq: i64,
-    pub sid: u32,
-    pub seq: u32,
-    pub part: u16,
-    pub at_ms: i64,
-    pub kind: u8,
-    pub entry_id: Option<String>,
-    pub rules_ver: u32,
-    pub text_xxh3: u64,
-    pub text: String,
-}
-
-const SEARCH_HOT_COLS: &str =
-    "hot_seq, sid, seq, part, at_ms, kind, entry_id, rules_ver, text_xxh3, text";
-
-fn search_hot_from_row(r: &SqlRow) -> Result<SearchHotRow> {
-    decode_row!(r => SearchHotRow {
-        hot_seq, sid, seq, part, at_ms, kind, entry_id, rules_ver,
-        text_xxh3: |c| Ok(u64::from_be_bytes(blob_fixed::<8>(c, "search_hot.text_xxh3")?)),
-        text,
-    })
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct SearchHotRow => "search_hot" {
+        pub hot_seq: i64,
+        pub sid: u32,
+        pub seq: u32,
+        pub part: u16,
+        pub at_ms: i64,
+        pub kind: u8,
+        pub entry_id: Option<String>,
+        pub rules_ver: u32,
+        pub text_xxh3: u64 {
+            decode = |c| Ok(u64::from_be_bytes(blob_fixed::<8>(c, "search_hot.text_xxh3")?)),
+        },
+        pub text: String,
+    }
 }
 
 pub fn list_search_hot_after(
@@ -53,7 +47,9 @@ pub fn list_search_hot_after(
     let mut bytes_acc = 0usize;
     let mut last_sid_seq: Option<(u32, u32)> = None;
     let sql = format!(
-        "SELECT {SEARCH_HOT_COLS} FROM search_hot WHERE hot_seq > ?1 ORDER BY hot_seq ASC LIMIT ?2"
+        "SELECT {} FROM {} WHERE hot_seq > ?1 ORDER BY hot_seq ASC LIMIT ?2",
+        SearchHotRow::COLS,
+        SearchHotRow::TABLE,
     );
 
     'outer: loop {
@@ -63,7 +59,7 @@ pub fn list_search_hot_after(
         }
         let fetched = rows.len();
         for row in rows {
-            let item = search_hot_from_row(&row)?;
+            let item = SearchHotRow::from_row(&row)?;
             cursor = item.hot_seq;
             let same_entry = last_sid_seq == Some((item.sid, item.seq));
             if !out.is_empty()
@@ -92,15 +88,21 @@ pub fn list_search_hot_desc(
     match before_hot_seq {
         Some(before) => r.query_map(
             &format!(
-                "SELECT {SEARCH_HOT_COLS} FROM search_hot WHERE hot_seq < ?1 ORDER BY hot_seq DESC LIMIT ?2"
+                "SELECT {} FROM {} WHERE hot_seq < ?1 ORDER BY hot_seq DESC LIMIT ?2",
+                SearchHotRow::COLS,
+                SearchHotRow::TABLE,
             ),
             sql_params!(before, lim),
-            search_hot_from_row,
+            SearchHotRow::from_row,
         ),
         None => r.query_map(
-            &format!("SELECT {SEARCH_HOT_COLS} FROM search_hot ORDER BY hot_seq DESC LIMIT ?1"),
+            &format!(
+                "SELECT {} FROM {} ORDER BY hot_seq DESC LIMIT ?1",
+                SearchHotRow::COLS,
+                SearchHotRow::TABLE,
+            ),
             sql_params!(lim),
-            search_hot_from_row,
+            SearchHotRow::from_row,
         ),
     }
 }
@@ -111,9 +113,13 @@ pub fn list_search_hot_by_sid_seq(
     seq: u32,
 ) -> Result<Vec<SearchHotRow>> {
     r.query_map(
-        &format!("SELECT {SEARCH_HOT_COLS} FROM search_hot WHERE sid = ?1 AND seq = ?2 ORDER BY part ASC"),
+        &format!(
+            "SELECT {} FROM {} WHERE sid = ?1 AND seq = ?2 ORDER BY part ASC",
+            SearchHotRow::COLS,
+            SearchHotRow::TABLE,
+        ),
         sql_params!(sid, seq),
-        search_hot_from_row,
+        SearchHotRow::from_row,
     )
 }
 
@@ -121,68 +127,48 @@ pub fn delete_search_hot_upto(tx: &mut dyn MetaTx, max_hot_seq: i64) -> Result<u
     tx.execute("DELETE FROM search_hot WHERE hot_seq <= ?1", sql_params!(max_hot_seq))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IndexSegmentRow {
-    pub id: String,
-    pub byte_size: u64,
-    pub pix_bytes: u64,
-    pub ppos_bytes: u64,
-    pub pdc_bytes: u64,
-    #[serde(with = "serde_b64::array")]
-    pub min_key: [u8; 18],
-    #[serde(with = "serde_b64::array")]
-    pub max_key: [u8; 18],
-    pub docs: u32,
-    pub tokens: u64,
-    #[serde(with = "serde_b64::vec")]
-    pub sid_bitmap: Vec<u8>,
-    pub rules_ver: u32,
-    pub built_gen: u64,
-}
-
-const INDEX_SEGMENT_COLS: &str =
-    "id, byte_size, pix_bytes, ppos_bytes, pdc_bytes, min_key, max_key, docs, tokens, sid_bitmap, rules_ver, built_gen";
-
-fn index_segment_from_row(r: &SqlRow) -> Result<IndexSegmentRow> {
-    decode_row!(r => IndexSegmentRow {
-        id, byte_size, pix_bytes, ppos_bytes, pdc_bytes,
-        min_key: |c| blob_fixed::<18>(c, "index_segments.min_key"),
-        max_key: |c| blob_fixed::<18>(c, "index_segments.max_key"),
-        docs, tokens, sid_bitmap, rules_ver, built_gen,
-    })
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct IndexSegmentRow => "index_segments" (insert) {
+        pub id: String,
+        pub byte_size: u64 { encode = encode_u64_checked },
+        pub pix_bytes: u64 { encode = encode_u64_checked },
+        pub ppos_bytes: u64 { encode = encode_u64_checked },
+        pub pdc_bytes: u64 { encode = encode_u64_checked },
+        #[serde(with = "serde_b64::array")]
+        pub min_key: [u8; 18] {
+            decode = |c| blob_fixed::<18>(c, "index_segments.min_key"),
+            encode = |v| Ok(v.as_slice().into()),
+        },
+        #[serde(with = "serde_b64::array")]
+        pub max_key: [u8; 18] {
+            decode = |c| blob_fixed::<18>(c, "index_segments.max_key"),
+            encode = |v| Ok(v.as_slice().into()),
+        },
+        pub docs: u32,
+        pub tokens: u64 { encode = encode_u64_checked },
+        #[serde(with = "serde_b64::vec")]
+        pub sid_bitmap: Vec<u8>,
+        pub rules_ver: u32,
+        pub built_gen: u64 { encode = encode_u64_checked },
+    }
 }
 
 pub fn insert_index_segment(tx: &mut dyn MetaTx, seg: &IndexSegmentRow) -> Result<()> {
     assert_row_bound("index_segments", seg.id.len() + seg.sid_bitmap.len() + 160)?;
-    tx.execute(
-        &format!(
-            "INSERT INTO index_segments ({INDEX_SEGMENT_COLS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
-        ),
-        sql_params!(
-            &seg.id,
-            i64::try_from(seg.byte_size)?,
-            i64::try_from(seg.pix_bytes)?,
-            i64::try_from(seg.ppos_bytes)?,
-            i64::try_from(seg.pdc_bytes)?,
-            seg.min_key.as_slice(),
-            seg.max_key.as_slice(),
-            seg.docs,
-            i64::try_from(seg.tokens)?,
-            &seg.sid_bitmap,
-            seg.rules_ver,
-            i64::try_from(seg.built_gen)?,
-        ),
-    )?;
-    Ok(())
+    seg.insert(tx)
 }
 
 pub fn list_index_segments(r: &dyn MetaRead) -> Result<Vec<IndexSegmentRow>> {
     r.query_map(
-        &format!("SELECT {INDEX_SEGMENT_COLS} FROM index_segments ORDER BY max_key DESC, id DESC"),
+        &format!(
+            "SELECT {} FROM {} ORDER BY max_key DESC, id DESC",
+            IndexSegmentRow::COLS,
+            IndexSegmentRow::TABLE,
+        ),
         &[],
-        index_segment_from_row,
+        IndexSegmentRow::from_row,
     )
 }
 
@@ -211,26 +197,19 @@ pub fn delete_index_segments(tx: &mut dyn MetaTx, ids: &[String]) -> Result<usiz
     delete_in_chunks(tx, "DELETE FROM index_segments WHERE id IN", &dedup_strs(ids))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FlushLeaseRow {
-    pub lease_id: String,
-    pub kind: String,
-    pub start_hot_seq: Option<i64>,
-    pub max_hot_seq: Option<i64>,
-    pub input_ids: Option<String>,
-    pub lease_gen: u64,
-    pub expires_at: i64,
-    pub attempt_count: i64,
-    pub quarantined_at: Option<i64>,
-}
-
-const FLUSH_LEASE_COLS: &str =
-    "lease_id, kind, start_hot_seq, max_hot_seq, input_ids, lease_gen, expires_at, attempt_count, quarantined_at";
-
-fn flush_lease_from_row(r: &SqlRow) -> Result<FlushLeaseRow> {
-    decode_row!(r => FlushLeaseRow {
-        lease_id, kind, start_hot_seq, max_hot_seq, input_ids, lease_gen, expires_at, attempt_count, quarantined_at,
-    })
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct FlushLeaseRow => "flush_leases" {
+        pub lease_id: String,
+        pub kind: String,
+        pub start_hot_seq: Option<i64>,
+        pub max_hot_seq: Option<i64>,
+        pub input_ids: Option<String>,
+        pub lease_gen: u64,
+        pub expires_at: i64,
+        pub attempt_count: i64,
+        pub quarantined_at: Option<i64>,
+    }
 }
 
 pub fn purge_expired_flush_leases(tx: &mut dyn MetaTx, now_ms: i64) -> Result<usize> {
@@ -242,17 +221,25 @@ pub fn purge_expired_flush_leases(tx: &mut dyn MetaTx, now_ms: i64) -> Result<us
 
 pub fn list_flush_leases(r: &dyn MetaRead) -> Result<Vec<FlushLeaseRow>> {
     r.query_map(
-        &format!("SELECT {FLUSH_LEASE_COLS} FROM flush_leases ORDER BY lease_gen ASC, lease_id ASC"),
+        &format!(
+            "SELECT {} FROM {} ORDER BY lease_gen ASC, lease_id ASC",
+            FlushLeaseRow::COLS,
+            FlushLeaseRow::TABLE,
+        ),
         &[],
-        flush_lease_from_row,
+        FlushLeaseRow::from_row,
     )
 }
 
 pub fn get_flush_lease(r: &dyn MetaRead, lease_id: &str) -> Result<Option<FlushLeaseRow>> {
     r.query_opt_map(
-        &format!("SELECT {FLUSH_LEASE_COLS} FROM flush_leases WHERE lease_id = ?1"),
+        &format!(
+            "SELECT {} FROM {} WHERE lease_id = ?1",
+            FlushLeaseRow::COLS,
+            FlushLeaseRow::TABLE,
+        ),
         sql_params!(lease_id),
-        flush_lease_from_row,
+        FlushLeaseRow::from_row,
     )
 }
 
@@ -348,36 +335,44 @@ pub fn min_open_lease_gen(r: &dyn MetaRead) -> Result<Option<u64>> {
         .flatten())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeadUptoRow {
-    pub sid: u32,
-    pub upto_seq: u32,
-    pub dead_gen: u64,
-    pub at: i64,
+sql_table_row! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct DeadUptoRow => "index_dead_upto" {
+        pub sid: u32,
+        pub upto_seq: u32,
+        pub dead_gen: u64 { col = "gen" },
+        pub at: i64,
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeadDocRow {
-    pub sid: u32,
-    pub seq: u32,
-    pub part: u16,
-    pub dead_gen: u64,
-    pub at: i64,
+sql_table_row! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct DeadDocRow => "index_dead_doc" {
+        pub sid: u32,
+        pub seq: u32,
+        pub part: u16,
+        pub dead_gen: u64 { col = "gen" },
+        pub at: i64,
+    }
 }
 
 pub fn list_dead_upto(r: &dyn MetaRead) -> Result<Vec<DeadUptoRow>> {
     r.query_map(
-        "SELECT sid, upto_seq, gen, at FROM index_dead_upto ORDER BY sid ASC",
+        &format!("SELECT {} FROM {} ORDER BY sid ASC", DeadUptoRow::COLS, DeadUptoRow::TABLE),
         &[],
-        |row| decode_row!(row => DeadUptoRow { sid, upto_seq, dead_gen, at }),
+        DeadUptoRow::from_row,
     )
 }
 
 pub fn list_dead_doc(r: &dyn MetaRead) -> Result<Vec<DeadDocRow>> {
     r.query_map(
-        "SELECT sid, seq, part, gen, at FROM index_dead_doc ORDER BY sid ASC, seq ASC, part ASC",
+        &format!(
+            "SELECT {} FROM {} ORDER BY sid ASC, seq ASC, part ASC",
+            DeadDocRow::COLS,
+            DeadDocRow::TABLE,
+        ),
         &[],
-        |row| decode_row!(row => DeadDocRow { sid, seq, part, dead_gen, at }),
+        DeadDocRow::from_row,
     )
 }
 

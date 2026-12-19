@@ -298,16 +298,18 @@ pub fn get_session_assistant_id(
     )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StreamToolCallRow {
-    pub sid: i64,
-    pub call_id: String,
-    pub call_seq: Option<u32>,
-    pub turn_idx: Option<u32>,
-    pub name: Option<String>,
-    pub started_at: Option<i64>,
-    pub part: Option<u16>,
-    pub is_memory: bool,
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct StreamToolCallRow => "stream_tool_calls" {
+        pub sid: i64,
+        pub call_id: String,
+        pub call_seq: Option<u32>,
+        pub turn_idx: Option<u32>,
+        pub name: Option<String>,
+        pub started_at: Option<i64>,
+        pub part: Option<u16>,
+        pub is_memory: bool,
+    }
 }
 
 pub fn upsert_stream_tool_call_assistant(
@@ -362,12 +364,13 @@ pub fn get_stream_tool_call(
     call_id: &str,
 ) -> Result<Option<StreamToolCallRow>> {
     r.query_opt_map(
-        "SELECT sid, call_id, call_seq, turn_idx, name, started_at, part, is_memory
-         FROM stream_tool_calls WHERE sid = ?1 AND call_id = ?2",
+        &format!(
+            "SELECT {} FROM {} WHERE sid = ?1 AND call_id = ?2",
+            StreamToolCallRow::COLS,
+            StreamToolCallRow::TABLE,
+        ),
         sql_params!(sid, call_id),
-        |row| decode_row!(row => StreamToolCallRow {
-            sid, call_id, call_seq, turn_idx, name, started_at, part, is_memory,
-        }),
+        StreamToolCallRow::from_row,
     )
 }
 
