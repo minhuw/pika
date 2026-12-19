@@ -15,6 +15,7 @@
 //! [`TokenRule`]s via [`RuleSet::with_extra_token_rules`], cut-tail scrubbing ([`scrub_cut_text_with`]), and an `O(N)`
 //! zero-DOM streaming JSON scanner driven by [`JsonStreamHook`].
 
+pub mod cursor;
 pub mod guards;
 pub mod json;
 pub mod rules;
@@ -25,6 +26,7 @@ use std::io::Write;
 
 use serde_json::Value;
 
+pub use cursor::{JsonScrubCursor, PlainTextJsonEscapeCursor};
 pub use guards::{field_reference, secret_field, secret_name};
 pub use json::{
     ArrayElementAction, FieldAction, JsonStreamHook, MAX_KEY_RENAME_BYTES, NoopHook,
@@ -328,6 +330,46 @@ impl<'a> Scope<'a> {
         let mut buf = Vec::with_capacity(line.len().min(STREAM_SMALL_STRING_BYTES));
         self.scrub_line_streaming_with_hook(line, hook, &mut buf)?;
         String::from_utf8(buf).map_err(|e| StoreError::Io(e.into()))
+    }
+
+    /// Windowed streaming prefix redactor (`O(1)` RAM, zero mid-secret pre-cut): checks
+    /// `known.check_limit()?` upfront, strips `strip_marker` once at byte 0 if present, runs the
+    /// `64 KiB` overlapping-window redactor (dynamic `4..=32 KiB` overlap, `open_key_skip`,
+    /// `keep_data_url_skip`, `> 32 KiB` byte-sliced verification), optionally collapses whitespace
+    /// and control chars via `one_line` incrementally, and stops as soon as `max_chars` committed
+    /// redacted UTF-8 scalar values have been produced.
+    pub fn scrub_text_windowed_prefix(
+        &self,
+        full: &str,
+        max_chars: usize,
+        strip_marker: Option<&str>,
+        one_line: bool,
+    ) -> StoreResult<String> {
+        window::scrub_text_windowed_prefix_inner(full, &self.known, max_chars, strip_marker, one_line)
+    }
+
+    /// Creates a pull-based [`PlainTextJsonEscapeCursor`] (quoted JSON string `"..."`).
+    /// Fails closed with [`StoreError::ScopeLimitExceeded`] before emitting byte 0 when
+    /// `scrub_secrets == true` and this scope overflowed.
+    pub fn new_plain_text_escape_cursor(
+        &self,
+        scrub_secrets: bool,
+    ) -> StoreResult<PlainTextJsonEscapeCursor> {
+        if scrub_secrets {
+            self.known.check_limit()?;
+        }
+        Ok(PlainTextJsonEscapeCursor::new(scrub_secrets))
+    }
+
+    /// Creates a pull-based [`JsonScrubCursor`] bound to `hook` and `line`, enforcing key-rename
+    /// caps and scope limits before emitting byte 0.
+    pub fn new_json_scrub_cursor<H: JsonStreamHook>(
+        &self,
+        line: &str,
+        hook: &H,
+        scrub_secrets: bool,
+    ) -> StoreResult<JsonScrubCursor<H>> {
+        JsonScrubCursor::new(line, self, hook, scrub_secrets)
     }
 }
 

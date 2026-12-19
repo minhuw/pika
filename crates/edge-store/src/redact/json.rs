@@ -539,7 +539,7 @@ fn decode_surrogate_char(raw_inner: &[u8], pos: &mut usize, code: u16) -> char {
     }
 }
 
-fn has_lone_surrogate(raw_inner: &[u8]) -> bool {
+pub(super) fn has_lone_surrogate(raw_inner: &[u8]) -> bool {
     let mut i = 0usize;
     while i < raw_inner.len() {
         if raw_inner[i] != b'\\' {
@@ -685,7 +685,7 @@ const MAX_STACK: usize = 1024;
 const MAX_IMAGE_OBJS: usize = 65_536;
 const MAX_COLLISION_OBJS: usize = 65_536;
 const SMALL_KEY_LIMIT: usize = 4096;
-const SMALL_NEEDLE_LIMIT: usize = STREAM_STRING_WINDOW_BYTES / 2;
+pub(super) const SMALL_NEEDLE_LIMIT: usize = STREAM_STRING_WINDOW_BYTES / 2;
 
 static STANDARD_RULES: LazyLock<RuleSet> = LazyLock::new(RuleSet::standard);
 
@@ -989,7 +989,7 @@ fn matches_img_value(s: &str, v_start: usize, v_end: usize, kind: ImgKey) -> boo
 /// and in the same single `O(N)` pass collects sorted, deduplicated `obj_start` offsets of image
 /// objects (`"type":"image"` or `"mimeType"|"mime_type"|"media_type":"image/..."`), capped at
 /// `MAX_IMAGE_OBJS` (`65_536`).
-fn validate_and_collect_image_objs(s: &str) -> Option<Vec<usize>> {
+pub(super) fn validate_and_collect_image_objs(s: &str) -> Option<Vec<usize>> {
     let b = s.as_bytes();
     let mut pos = 0usize;
     let mut stack: Vec<ValFrame> = Vec::new();
@@ -1253,7 +1253,7 @@ pub fn skip_json_value(s: &str, pos: &mut usize) {
     }
 }
 
-fn decode_key_prefix<'a>(
+pub(super) fn decode_key_prefix<'a>(
     s: &'a str,
     span: Option<(usize, usize)>,
     buf: &'a mut String,
@@ -1283,7 +1283,7 @@ fn decode_key_prefix<'a>(
 /// Pushes as much of `src` into `out` as fits within `remain` bytes (aligned to a UTF-8 char
 /// boundary, pushing at least one char when `out` is still empty for the current `fill`), and
 /// appends any overflow into `overflow`.
-fn push_capped_utf8(src: &str, out: &mut String, remain: usize, overflow: &mut String) {
+pub(super) fn push_capped_utf8(src: &str, out: &mut String, remain: usize, overflow: &mut String) {
     if src.is_empty() {
         return;
     }
@@ -1451,14 +1451,14 @@ impl DecodedSource for SmallReplaceSource<'_> {
 }
 
 // 128-bit double polynomial rolling hash (two 61-bit primes) for `decoded_needle_len > 32 KiB`.
-const ROLL_MOD1: u64 = 2_305_843_009_213_693_951; // 2^61 - 1 (prime)
-const ROLL_MOD2: u64 = 2_305_843_009_213_693_921; // 2^61 - 31 (prime)
-const ROLL_BASE1: u64 = 1_315_423_911;
-const ROLL_BASE2: u64 = 2_654_435_761;
-const ROLL_CURSOR_CHUNK: usize = 4096;
+pub(super) const ROLL_MOD1: u64 = 2_305_843_009_213_693_951; // 2^61 - 1 (prime)
+pub(super) const ROLL_MOD2: u64 = 2_305_843_009_213_693_921; // 2^61 - 31 (prime)
+pub(super) const ROLL_BASE1: u64 = 1_315_423_911;
+pub(super) const ROLL_BASE2: u64 = 2_654_435_761;
+pub(super) const ROLL_CURSOR_CHUNK: usize = 4096;
 
 #[inline]
-fn roll_pow_mod(mut base: u64, mut exp: usize, modu: u64) -> u64 {
+pub(super) fn roll_pow_mod(mut base: u64, mut exp: usize, modu: u64) -> u64 {
     let mut acc = 1u128;
     let m = u128::from(modu);
     let mut b = u128::from(base) % m;
@@ -1474,7 +1474,7 @@ fn roll_pow_mod(mut base: u64, mut exp: usize, modu: u64) -> u64 {
 }
 
 #[inline(always)]
-fn roll_step(h: u64, out_b: u8, in_b: u8, pow_l_minus_1: u64, base: u64, modu: u64) -> u64 {
+pub(super) fn roll_step(h: u64, out_b: u8, in_b: u8, pow_l_minus_1: u64, base: u64, modu: u64) -> u64 {
     let m = u128::from(modu);
     let rem = ((u128::from(out_b) + 1) * u128::from(pow_l_minus_1)) % m;
     let cur = u128::from(h);
@@ -1483,7 +1483,7 @@ fn roll_step(h: u64, out_b: u8, in_b: u8, pow_l_minus_1: u64, base: u64, modu: u
 }
 
 #[inline(always)]
-fn utf8_char_width(lead: u8) -> u8 {
+pub(super) fn utf8_char_width(lead: u8) -> u8 {
     if lead < 0x80 {
         1
     } else if lead < 0xE0 {
@@ -1539,7 +1539,7 @@ impl<'s> JsonDecodedByteCursor<'s> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RollingMode {
+pub(super) enum RollingMode {
     InitWindow,
     Ready,
     DrainTail,
@@ -2054,9 +2054,9 @@ pub(super) fn stream_discover_json_line_with_hook<H: JsonStreamHook>(
 
 // ---- Pass-2 Pre-Scan (`scan_redacted_key_objects`) + Bounded Key Renaming -----------------------------------
 
-struct KeyScanPlan {
-    any_redacted_key_in_line: bool,
-    collision_objs: Vec<usize>,
+pub(super) struct KeyScanPlan {
+    pub(super) any_redacted_key_in_line: bool,
+    pub(super) collision_objs: Vec<usize>,
 }
 
 /// `O(1)`-RAM sink comparing scrubbed output bytes against the original decoded `JsonInnerSource`
@@ -2194,7 +2194,7 @@ enum KeyScanFrame<S> {
 /// Single-pass iterative `O(N)` key pre-scan executed BEFORE Pass 2 emits byte 0.
 /// Enforces `MAX_KEY_RENAME_BYTES (2 MiB)`, `MAX_COLLISION_OBJS (65_536)`, and
 /// `planned_rename_scan <= 8 * s.len() + 1 MiB` up front so bombs fail closed before byte 0.
-fn scan_redacted_key_objects<H: JsonStreamHook>(
+pub(super) fn scan_redacted_key_objects<H: JsonStreamHook>(
     s: &str,
     hook: &H,
     known: &Known,
@@ -2408,7 +2408,7 @@ fn scan_redacted_key_objects<H: JsonStreamHook>(
 /// Computes exact `renamed_map` `#2`/`#3` collision-deduplicated names for an object in
 /// `collision_objs`. Defensively enforces `MAX_KEY_RENAME_BYTES (2 MiB)` and handles `> 4 KiB`
 /// keys without truncation.
-fn plan_object_key_renames(
+pub(super) fn plan_object_key_renames(
     s: &str,
     obj_start: usize,
     known: &Known,
