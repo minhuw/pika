@@ -109,3 +109,29 @@ fn worker_wires_cap_alloc_and_ws_auto_response() {
         "workers/pika-edge/src/lib.rs must construct IsolateCaps::for_role ONLY in thread_local! EDGE_CAPS & QUEUE_CAPS (found {for_role_count})"
     );
 }
+
+#[test]
+fn worker_forbids_sqlite_pragma_statements_on_do_sql_storage() {
+    // Cloudflare Durable Objects SqlStorage rejects PRAGMA statements with `SQLITE_AUTH`.
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_dir = manifest_dir.join("src");
+    for entry in fs::read_dir(&src_dir).expect("read workers/pika-edge/src") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy();
+        let src = fs::read_to_string(&path).expect("read worker source");
+        assert!(
+            !src.to_ascii_uppercase().contains("PRAGMA "),
+            "workers/pika-edge/src/{name} must not execute SQLite PRAGMA statements (Cloudflare DO throws SQLITE_AUTH)"
+        );
+    }
+
+    let schema_path = manifest_dir.join("../../crates/pika-core/src/catalog/schema.rs");
+    let schema_src = fs::read_to_string(&schema_path).expect("read catalog/schema.rs");
+    assert!(
+        schema_src.contains("#[cfg(not(target_arch = \"wasm32\"))]\n    tx.execute_batch(\"PRAGMA user_version = 1;\")"),
+        "crates/pika-core/src/catalog/schema.rs must gate PRAGMA user_version with #[cfg(not(target_arch = \"wasm32\"))]"
+    );
+}

@@ -14,6 +14,10 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         .read(|r| Ok(r.query_scalar("PRAGMA user_version", &[])?.unwrap_or(0)))
         .unwrap();
     assert_eq!(user_ver, SCHEMA_USER_VERSION);
+    let setting_ver = meta
+        .read(|r| get_u64_setting(r, SETTING_SCHEMA_VERSION))
+        .unwrap();
+    assert_eq!(setting_ver, Some(SCHEMA_USER_VERSION as u64));
 
     let tables: BTreeSet<String> = meta
         .read(|r| {

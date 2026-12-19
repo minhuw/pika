@@ -61,10 +61,10 @@ pub use nodes::{
 };
 pub use schema::{
     SCHEMA_USER_VERSION, SETTING_CATALOG_REV, SETTING_DERIVED_GENERATION, SETTING_FLUSHED_HOT_SEQ,
-    SETTING_PRICE_GEN, SETTING_TOMBSTONE_GEN, bump_catalog_rev, bump_derived_generation,
-    bump_u64_setting, get_blob_setting, get_published_projects, get_u64_setting, init_schema,
-    is_session_published, resolve_project_key_rebind, set_blob_setting, set_published_projects,
-    set_u64_setting, upsert_project_key_rebind,
+    SETTING_PRICE_GEN, SETTING_SCHEMA_VERSION, SETTING_TOMBSTONE_GEN, bump_catalog_rev,
+    bump_derived_generation, bump_u64_setting, get_blob_setting, get_published_projects,
+    get_u64_setting, init_schema, is_session_published, resolve_project_key_rebind,
+    set_blob_setting, set_published_projects, set_u64_setting, upsert_project_key_rebind,
 };
 pub use search::{
     DeadDocRow, DeadUptoRow, FlushLeaseRow, IndexSegmentRow, SearchHotRow,

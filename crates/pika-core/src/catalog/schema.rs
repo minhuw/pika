@@ -11,6 +11,7 @@ use super::ddl::CATALOG_SCHEMA_SQL;
 
 pub const SCHEMA_USER_VERSION: i64 = 1;
 
+pub const SETTING_SCHEMA_VERSION: &str = "schema_version";
 pub const SETTING_FLUSHED_HOT_SEQ: &str = "flushed_hot_seq";
 pub const SETTING_TOMBSTONE_GEN: &str = "tombstone_gen";
 pub const SETTING_CATALOG_REV: &str = "catalog_rev";
@@ -19,7 +20,19 @@ pub const SETTING_DERIVED_GENERATION: &str = "derived_generation";
 
 pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
     tx.execute_batch(CATALOG_SCHEMA_SQL)?;
+    // Cloudflare Durable Objects SQLite (`workerd`) forbids `PRAGMA user_version = ...`
+    // with `SQLITE_AUTH`; native `rusqlite` still records `PRAGMA user_version = 1`, while
+    // both native and wasm32 persist `SETTING_SCHEMA_VERSION` in `settings`.
+    #[cfg(not(target_arch = "wasm32"))]
     tx.execute_batch("PRAGMA user_version = 1;")?;
+
+    tx.execute(
+        "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
+        sql_params!(
+            SETTING_SCHEMA_VERSION,
+            (SCHEMA_USER_VERSION as u64).to_be_bytes().as_slice()
+        ),
+    )?;
 
     for key in [
         SETTING_FLUSHED_HOT_SEQ,
