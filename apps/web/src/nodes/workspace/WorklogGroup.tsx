@@ -91,7 +91,7 @@ export interface ApprovalResolutionItem {
 export type TranscriptGroupItem = WorklogBlock | AssistantProseItem | ApprovalResolutionItem | PassthroughEntryItem;
 
 const APPROVAL_RESOLUTION_METHODS: ReadonlySet<PendingAgentUIRequest["method"]> = new Set([
-	"select", "confirm", "input", "editor", "diff_review", "findings_picker", "herder_review",
+	"select", "confirm", "input", "editor", "diff_review", "findings_picker", "herder_review", "ask_user",
 ]);
 const APPROVAL_OUTCOME_TONES: ReadonlySet<ApprovalResolutionItem["outcomeTone"]> = new Set(["positive", "neutral", "negative"]);
 const SUMMARY_TRIGGER_CLASS =

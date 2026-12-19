@@ -48,11 +48,12 @@ import type { HarnessModelProvider } from "../nodes/workspace/modelPreferences";
 import { parseOrchestrationView } from "../nodes/workspace/orchestration";
 import { placeKey, railNode } from "../nodes/workspace/places";
 import { AgentStatusBadge } from "../nodes/workspace/status";
+import { AskUserPreview } from "./AskUserPreview";
 import { buildDesignBotsFixture } from "./designBotsFixtures";
 import { StreamingPreview } from "./StreamingPreview";
 import { WorklogVariantsPreview } from "./WorklogVariantsPreview";
 
-type StudioPreset = "messy" | "empty" | "dense" | "worklog" | "streaming";
+type StudioPreset = "messy" | "empty" | "dense" | "worklog" | "streaming" | "ask";
 type StudioState = "idle" | "model-unmatched" | "model-benchmark" | "telemetry" | "inspector";
 
 const PRESETS: readonly { id: StudioPreset; label: string }[] = [
@@ -61,6 +62,7 @@ const PRESETS: readonly { id: StudioPreset; label: string }[] = [
 	{ id: "dense", label: "Dense (Live)" },
 	{ id: "worklog", label: "Worklog (3)" },
 	{ id: "streaming", label: "Streaming" },
+	{ id: "ask", label: "Ask UI" },
 ];
 
 const STATES: readonly { id: StudioState; label: string }[] = [
@@ -1561,6 +1563,8 @@ export function DesignPlayground() {
 							<WorklogVariantsPreview />
 						) : preset === "streaming" ? (
 							<StreamingPreview />
+						) : preset === "ask" ? (
+							<AskUserPreview />
 						) : (
 							<>
 								<WorkspaceTopStrip

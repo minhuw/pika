@@ -23,6 +23,7 @@ import { loadFilePathsSWR } from "../file-list-cache";
 import type { NodeFiles } from "../files";
 import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta, type ResolvedApprovalRecord } from "../optimistic-ledger";
 import { AgentStreamTargetProvider, useAgentStream, useAgentStreamSource, useOptionalTargetAgentStream, type AgentStreamSource } from "./AgentStreamContext";
+import { AskUserCard } from "./AskUserCard";
 import { ComposerAlertBanner, ComposerDock, type ComposerDockProps, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
 import { FloatingHighlightsCard, type FloatingHighlightsCardProps, type FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
 import { isThinkingLevel, saveLastSelection, type HarnessModelProvider } from "./modelPreferences";
@@ -201,6 +202,7 @@ function approvalHeaderLabel(req: PendingAgentUIRequest): string {
 	if (req.method === "diff_review") return "Diff Review";
 	if (req.method === "findings_picker") return "Findings Picker";
 	if (req.method === "herder_review") return `Herder Review${req.payload.kind ? ` · ${req.payload.kind}` : ""}`;
+	if (req.method === "ask_user") return "Question";
 	return `Approval required (${req.method})`;
 }
 
@@ -407,14 +409,23 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 						{renderActions([{ label: "Submit", dataAttr: "data-approval-submit", variant: "primary", type: "submit" }], "flex gap-2")}
 					</form>
 				);
+
+			case "ask_user":
+				return null;
 		}
 	};
+
+	const isAskUser = method === "ask_user";
 
 	return (
 		<div
 			className={cx(
 				"relative overflow-hidden transition-[background-color,border-color,border-radius] duration-(--dur-panel) ease-(--ease-out-quint) motion-reduce:transition-none",
-				isResolved ? "rounded-[4px] border border-line bg-soft" : "rounded-[6px] border border-yellow-glyph/45 bg-sidebar shadow-sm",
+				isResolved
+					? "rounded-[4px] border border-line bg-soft"
+					: isAskUser
+						? "rounded-[6px] border border-line-strong bg-page"
+						: "rounded-[6px] border border-yellow-glyph/45 bg-sidebar shadow-sm",
 				!isResolved && rollbackNudge && displayError && "pika-rollback-nudge",
 			)}
 			data-agent-approval={requestId}
@@ -444,23 +455,34 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 				data-approval-body-collapse={isResolved ? "collapsed" : "expanded"}
 			>
 				<div className="overflow-hidden">
-					{effectiveRequest && (
-						<div className="p-3.5">
-							<div className="flex items-start justify-between gap-2">
-								<div>
-									<div className="text-[11px] font-semibold uppercase tracking-wide text-yellow">{approvalHeaderLabel(effectiveRequest)}</div>
-									<h3 className="mt-0.5 text-[14px] font-semibold text-ink">{effectiveRequest.title || "Agent request"}</h3>
+					{effectiveRequest &&
+						(effectiveRequest.method === "ask_user" ? (
+							<AskUserCard
+								requestId={requestId}
+								title={effectiveRequest.title}
+								payload={effectiveRequest.payload}
+								busy={busy}
+								error={displayError}
+								onSubmit={(response) => void submit(response)}
+								onDismiss={() => void submit({ cancelled: true })}
+							/>
+						) : (
+							<div className="p-3.5">
+								<div className="flex items-start justify-between gap-2">
+									<div>
+										<div className="text-[11px] font-semibold uppercase tracking-wide text-yellow">{approvalHeaderLabel(effectiveRequest)}</div>
+										<h3 className="mt-0.5 text-[14px] font-semibold text-ink">{effectiveRequest.title || "Agent request"}</h3>
+									</div>
+									<span className="font-mono text-[11px] text-subtle">{effectiveRequest.id}</span>
 								</div>
-								<span className="font-mono text-[11px] text-subtle">{effectiveRequest.id}</span>
+								{renderBody(effectiveRequest)}
+								{displayError && (
+									<div role="alert" className="mt-2.5 rounded-[4px] border border-red/30 bg-red-soft px-2.5 py-1.5 text-[12px] text-red" data-approval-error="">
+										{displayError}
+									</div>
+								)}
 							</div>
-							{renderBody(effectiveRequest)}
-							{displayError && (
-								<div role="alert" className="mt-2.5 rounded-[4px] border border-red/30 bg-red-soft px-2.5 py-1.5 text-[12px] text-red" data-approval-error="">
-									{displayError}
-								</div>
-							)}
-						</div>
-					)}
+						))}
 				</div>
 			</div>
 		</div>

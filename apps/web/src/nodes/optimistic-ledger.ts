@@ -401,6 +401,27 @@ export function buildResolvedApprovalRecord(params: {
 	} else if ("selected" in response) {
 		const total = request?.method === "findings_picker" ? request.payload.findings.length : undefined;
 		summary = total !== undefined ? `${response.selected.length} of ${total} selected` : `${response.selected.length} selected`;
+	} else if ("answers" in response) {
+		decisionLabel = "Answered";
+		if (request?.method === "ask_user") {
+			const byId = new Map(response.answers.map((ans) => [ans.questionId, ans]));
+			const parts: string[] = [];
+			for (const q of request.payload.questions) {
+				const ans = byId.get(q.id);
+				if (!ans) continue;
+				const labels = (ans.selected ?? [])
+					.map((optId) => q.options?.find((o) => o.id === optId)?.label ?? optId)
+					.filter(Boolean);
+				const custom = ans.otherText?.trim();
+				const vals = [...labels, ...(custom ? [custom] : [])];
+				if (vals.length === 0) continue;
+				const text = vals.join(", ");
+				parts.push(request.payload.questions.length === 1 ? text : q.header?.trim() ? `${q.header.trim()}: ${text}` : text);
+			}
+			summary = truncateText(parts.join(" · ") || `${response.answers.length} answered`, MAX_SUMMARY_CHARS) || undefined;
+		} else {
+			summary = `${response.answers.length} answered`;
+		}
 	} else if ("value" in response) {
 		decisionLabel = method === "select" ? "Selected" : "Submitted";
 		summary = truncateText(response.value, MAX_SUMMARY_CHARS) || undefined;
@@ -416,7 +437,9 @@ export function buildResolvedApprovalRecord(params: {
 						? request.message
 						: request.method === "findings_picker"
 							? request.payload.title
-							: undefined;
+							: request.method === "ask_user"
+								? `${request.payload.questions.length} ${request.payload.questions.length === 1 ? "question" : "questions"}`
+								: undefined;
 		if (rawSummary) summary = truncateText(rawSummary, MAX_SUMMARY_CHARS) || undefined;
 	}
 

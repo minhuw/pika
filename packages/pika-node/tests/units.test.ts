@@ -2,7 +2,15 @@ import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
-import { buildFormattingPromptSection, createFormattingPromptExtension } from "../src/agent-host.ts";
+import {
+    buildApprovalResolutionEntryData,
+    buildFormattingPromptSection,
+    createAskUserExtension,
+    createFormattingPromptExtension,
+    isConversationToolAllowed,
+    normalizeAskUserPayload,
+    summarizeAskUserAnswers,
+} from "../src/agent-host.ts";
 import { Daemon, type Peer } from "../src/daemon.ts";
 import { ensureDirs } from "../src/paths.ts";
 import { LIMITS, utf8Length, type NodeMessage, type Snapshot, type TerminalInfo } from "@pika/protocol/protocol";
@@ -309,5 +317,113 @@ describe("formatting prompt section", () => {
         const convSection = buildFormattingPromptSection({ includeFileLinks: false });
         expect(convSection).toContain("inline backticks");
         expect(convSection).not.toContain("file://");
+    });
+});
+
+describe("ask_user interactive UI tool", () => {
+    it("normalizes payloads with auto-IDs, inferred kinds, and bounds while allowing conversations", () => {
+        const normalized = normalizeAskUserPayload({
+            title: "Architecture choices",
+            questions: [
+                {
+                    header: "Storage",
+                    prompt: "Which storage backend should we use?",
+                    options: [
+                        { label: "SQLite", recommended: true, badge: "Zero deps" },
+                        { label: "Postgres", description: "Hosted cluster" },
+                    ],
+                },
+                { prompt: "Any extra constraints?" },
+            ],
+        });
+        expect(normalized).not.toBeNull();
+        expect(normalized?.questions).toHaveLength(2);
+        expect(normalized?.questions[0]).toMatchObject({
+            id: "q1",
+            kind: "single",
+            allowOther: true,
+            options: [
+                { id: "opt1", label: "SQLite", recommended: true, badge: "Zero deps" },
+                { id: "opt2", label: "Postgres", description: "Hosted cluster" },
+            ],
+        });
+        expect(normalized?.questions[1]).toMatchObject({ id: "q2", kind: "text" });
+        expect(isConversationToolAllowed("ask_user", { browser: false, mcp: false, memory: false, web: false })).toBe(true);
+    });
+
+    it("executes via structuredUi bridge, summarizes answers for persisted resolutions, and degrades cleanly without UI", async () => {
+        const calls: Array<{ kind: string; payload: unknown }> = [];
+        let registered: { execute: (id: string, params: unknown, signal?: AbortSignal) => Promise<{ content: Array<{ text: string }>; details?: Record<string, unknown> }> } | undefined;
+        const fakePi = {
+            registerTool: (def: typeof registered) => {
+                registered = def;
+            },
+        };
+        const fakeHost = {
+            structuredUi: {
+                request: async (kind: string, payload: unknown) => {
+                    calls.push({ kind, payload });
+                    return {
+                        answers: [
+                            { questionId: "storage", selected: ["sqlite"] },
+                            { questionId: "notes", otherText: "Keep WAL mode" },
+                        ],
+                        note: "Proceed immediately",
+                    };
+                },
+            },
+        };
+        createAskUserExtension(fakeHost as never)(fakePi as never);
+        expect(registered).toBeDefined();
+
+        const result = await registered!.execute("tc-ask-1", {
+            title: "Design decisions",
+            questions: [
+                {
+                    id: "storage",
+                    header: "Storage",
+                    prompt: "Choose backend",
+                    options: [{ id: "sqlite", label: "SQLite", recommended: true }, { id: "pg", label: "Postgres" }],
+                },
+                { id: "notes", header: "Notes", prompt: "Any notes?", kind: "text" },
+            ],
+        });
+        expect(calls).toHaveLength(1);
+        expect(calls[0]?.kind).toBe("ask_user");
+        expect(result.content[0]?.text).toContain("SQLite [sqlite]");
+        expect(result.content[0]?.text).toContain("Custom: Keep WAL mode");
+        expect(result.content[0]?.text).toContain("Note: Proceed immediately");
+        expect(result.details?.status).toBe("answered");
+
+        const payload = normalizeAskUserPayload(calls[0]!.payload)!;
+        expect(summarizeAskUserAnswers(payload, [
+            { questionId: "storage", selected: ["sqlite"] },
+            { questionId: "notes", otherText: "Keep WAL mode" },
+        ])).toBe("Storage: SQLite · Notes: Keep WAL mode");
+
+        const persisted = buildApprovalResolutionEntryData(
+            { id: "ui-1", method: "ask_user", title: "Design decisions", payload, createdAt: 1000 },
+            {
+                answers: [
+                    { questionId: "storage", selected: ["sqlite"] },
+                    { questionId: "notes", otherText: "Keep WAL mode" },
+                ],
+                note: "Proceed immediately",
+            },
+            2000,
+        );
+        expect(persisted.outcome).toMatchObject({
+            tone: "positive",
+            decisionLabel: "Answered",
+            summary: "Storage: SQLite · Notes: Keep WAL mode",
+            note: "Proceed immediately",
+        });
+
+        // Graceful fallback when structuredUi is unavailable (non-interactive / headless).
+        let headlessTool: typeof registered;
+        createAskUserExtension({} as never)({ registerTool: (def: typeof registered) => { headlessTool = def; } } as never);
+        const fallback = await headlessTool!.execute("tc-ask-2", { questions: [{ prompt: "Which branch?" }] });
+        expect(fallback.content[0]?.text).toContain("unavailable");
+        expect(fallback.details?.status).toBe("unavailable");
     });
 });

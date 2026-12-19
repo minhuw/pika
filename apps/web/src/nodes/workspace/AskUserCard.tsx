@@ -1,0 +1,591 @@
+import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { Icon } from "../../components/icons";
+import { cx } from "../../components/ui";
+import { getDesktopBridge } from "../../lib/desktop";
+import type { AgentUIResponse, AskUserAnswer, AskUserPayload, AskUserQuestion } from "../contract";
+import { IS_MAC } from "../keys";
+
+interface QuestionDraft {
+	readonly selected: readonly string[];
+	readonly otherActive: boolean;
+	readonly otherText: string;
+}
+
+const EMPTY_DRAFT: QuestionDraft = { selected: [], otherActive: false, otherText: "" };
+
+/** Tracks mounted pending `AskUserCard` instances so global shortcuts target the active card cleanly. */
+const activeAskCardIds: string[] = [];
+
+function registerActiveAskCard(id: string): () => void {
+	const existing = activeAskCardIds.indexOf(id);
+	if (existing !== -1) activeAskCardIds.splice(existing, 1);
+	activeAskCardIds.push(id);
+	return () => {
+		const idx = activeAskCardIds.indexOf(id);
+		if (idx !== -1) activeAskCardIds.splice(idx, 1);
+	};
+}
+
+function promoteActiveAskCard(id: string): void {
+	const idx = activeAskCardIds.indexOf(id);
+	if (idx !== -1 && idx !== activeAskCardIds.length - 1) {
+		activeAskCardIds.splice(idx, 1);
+		activeAskCardIds.push(id);
+	}
+}
+
+/** Extracts digit 1..9 from either `event.code` (`Digit1`..`Digit9`, immune to macOS Option symbols like `¡`) or `event.key`. */
+function extractDigit1To9(event: KeyboardEvent): number | null {
+	const codeMatch = /^Digit([1-9])$/.exec(event.code);
+	if (codeMatch) return Number(codeMatch[1]);
+	if (/^[1-9]$/.test(event.key)) return Number(event.key);
+	return null;
+}
+
+function isEditableElement(el: Element | null): boolean {
+	if (!el || !(el instanceof HTMLElement)) return false;
+	return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable;
+}
+
+function questionKind(question: AskUserQuestion): "single" | "multi" | "text" {
+	if (question.kind === "text") return "text";
+	if (!question.options || question.options.length === 0) return "text";
+	return question.kind ?? "single";
+}
+
+function isQuestionAnswered(question: AskUserQuestion, draft: QuestionDraft | undefined): boolean {
+	if (!draft) return false;
+	const kind = questionKind(question);
+	if (kind === "text") return draft.otherText.trim().length > 0;
+	return draft.selected.length > 0 || (draft.otherActive && draft.otherText.trim().length > 0);
+}
+
+function buildAskUserAnswers(
+	questions: readonly AskUserQuestion[],
+	drafts: Readonly<Record<string, QuestionDraft>>,
+): AskUserAnswer[] {
+	const answers: AskUserAnswer[] = [];
+	for (const question of questions) {
+		const draft = drafts[question.id] ?? EMPTY_DRAFT;
+		const kind = questionKind(question);
+		if (kind === "text") {
+			const text = draft.otherText.trim();
+			if (text) answers.push({ questionId: question.id, otherText: text });
+			continue;
+		}
+		const selected = draft.selected.length > 0 ? [...draft.selected] : undefined;
+		const otherText = draft.otherActive && draft.otherText.trim() ? draft.otherText.trim() : undefined;
+		if (selected || otherText) {
+			answers.push({
+				questionId: question.id,
+				...(selected ? { selected } : {}),
+				...(otherText ? { otherText } : {}),
+			});
+		}
+	}
+	return answers;
+}
+
+function SelectionGlyph({ kind, checked }: { kind: "single" | "multi"; checked: boolean }) {
+	if (kind === "single") {
+		return (
+			<span
+				aria-hidden="true"
+				className={cx(
+					"mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
+					checked ? "border-blue bg-blue" : "border-line-strong bg-page",
+				)}
+			>
+				{checked && <span className="size-1.5 rounded-full bg-page" />}
+			</span>
+		);
+	}
+	return (
+		<span
+			aria-hidden="true"
+			className={cx(
+				"mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-[4px] border transition-colors",
+				checked ? "border-blue bg-blue text-page" : "border-line-strong bg-page text-transparent",
+			)}
+		>
+			<Icon name="check" size={11} />
+		</span>
+	);
+}
+
+export interface AskUserCardProps {
+	requestId: string;
+	title?: string;
+	payload: AskUserPayload;
+	busy?: boolean;
+	error?: string;
+	onSubmit: (response: AgentUIResponse) => void;
+	onDismiss: () => void;
+}
+
+export function AskUserCard({
+	requestId,
+	title,
+	payload,
+	busy = false,
+	error,
+	onSubmit,
+	onDismiss,
+}: AskUserCardProps) {
+	const questions = payload.questions;
+	const [activeIndex, setActiveIndex] = useState(0);
+	const [drafts, setDrafts] = useState<Record<string, QuestionDraft>>({});
+	const [noteOpen, setNoteOpen] = useState(false);
+	const [note, setNote] = useState("");
+	const cardRef = useRef<HTMLDivElement>(null);
+	const otherInputRef = useRef<HTMLInputElement>(null);
+
+	const isDesktop = Boolean(getDesktopBridge());
+	const optionModLabel = isDesktop ? (IS_MAC ? "⌘" : "Ctrl+") : IS_MAC ? "⌥" : "Alt+";
+	const submitModLabel = IS_MAC ? "⌘↵" : "Ctrl+↵";
+
+	const clampedIndex = Math.min(Math.max(0, activeIndex), Math.max(0, questions.length - 1));
+	const activeQuestion = questions[clampedIndex]!;
+	const activeKind = questionKind(activeQuestion);
+	const activeDraft = drafts[activeQuestion.id] ?? EMPTY_DRAFT;
+	const options = activeQuestion.options ?? [];
+	const allowOther = activeKind !== "text" && activeQuestion.allowOther !== false;
+
+	const answeredCount = questions.filter((q) => isQuestionAnswered(q, drafts[q.id])).length;
+	const requiredQuestions = questions.filter((q) => q.required !== false);
+	const requiredAnsweredCount = requiredQuestions.filter((q) => isQuestionAnswered(q, drafts[q.id])).length;
+	const canSubmit = !busy && requiredAnsweredCount === requiredQuestions.length;
+	const isMultiQuestion = questions.length > 1;
+	const hasNext = clampedIndex < questions.length - 1;
+	const hasPrev = clampedIndex > 0;
+	const cardTitle = payload.title?.trim() || title?.trim() || (isMultiQuestion ? "Questions" : "Clarification");
+
+	const updateDraft = (questionId: string, updater: (prev: QuestionDraft) => QuestionDraft) => {
+		setDrafts((prev) => ({
+			...prev,
+			[questionId]: updater(prev[questionId] ?? EMPTY_DRAFT),
+		}));
+	};
+
+	const selectOption = (optionId: string) => {
+		if (busy) return;
+		if (activeKind === "single") {
+			updateDraft(activeQuestion.id, (prev) => ({
+				...prev,
+				selected: [optionId],
+				otherActive: false,
+			}));
+			return;
+		}
+		updateDraft(activeQuestion.id, (prev) => {
+			const exists = prev.selected.includes(optionId);
+			return {
+				...prev,
+				selected: exists ? prev.selected.filter((id) => id !== optionId) : [...prev.selected, optionId],
+			};
+		});
+	};
+
+	const toggleOther = () => {
+		if (busy) return;
+		if (activeKind === "single") {
+			updateDraft(activeQuestion.id, (prev) => ({
+				...prev,
+				selected: [],
+				otherActive: true,
+			}));
+			queueMicrotask(() => otherInputRef.current?.focus());
+			return;
+		}
+		const willActivate = !activeDraft.otherActive;
+		updateDraft(activeQuestion.id, (prev) => ({
+			...prev,
+			otherActive: willActivate,
+		}));
+		if (willActivate) {
+			queueMicrotask(() => otherInputRef.current?.focus());
+		}
+	};
+
+	const handleOtherTextChange = (value: string) => {
+		updateDraft(activeQuestion.id, (prev) => ({
+			...prev,
+			selected: activeKind === "single" ? [] : prev.selected,
+			otherActive: true,
+			otherText: value,
+		}));
+	};
+
+	const handleSubmit = () => {
+		if (!canSubmit) return;
+		const answers = buildAskUserAnswers(questions, drafts);
+		const cleanNote = note.trim();
+		onSubmit({ answers, ...(cleanNote ? { note: cleanNote } : {}) });
+	};
+
+	const onWindowKeyDown = useEffectEvent((event: KeyboardEvent) => {
+		if (busy || event.defaultPrevented) return;
+		const cardEl = cardRef.current;
+		if (!cardEl) return;
+
+		const targetEl = event.target instanceof Element ? event.target : document.activeElement;
+		const insideThisCard = Boolean(targetEl && cardEl.contains(targetEl));
+		if (!insideThisCard) {
+			// Only respond globally when this card is the active (topmost) ask card and focus isn't inside another input/dialog.
+			if (activeAskCardIds[activeAskCardIds.length - 1] !== requestId) return;
+			if (isEditableElement(targetEl)) return;
+			if (targetEl?.closest('[role="dialog"], [data-card-ask-user]')) return;
+		}
+
+		// Cmd+Enter / Ctrl+Enter submits from anywhere in the card (or globally when idle).
+		if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key === "Enter") {
+			event.preventDefault();
+			handleSubmit();
+			return;
+		}
+
+		const digit = extractDigit1To9(event);
+		if (activeKind !== "text" && digit !== null && !event.shiftKey) {
+			const optionCount = options.length + (allowOther ? 1 : 0);
+			if (digit <= optionCount) {
+				const isCmdDigit = (event.metaKey || event.ctrlKey) && !event.altKey;
+				const isAltDigit = event.altKey && !event.metaKey && !event.ctrlKey;
+				const isBareDigit = !event.metaKey && !event.ctrlKey && !event.altKey && !isEditableElement(targetEl);
+				if (isCmdDigit || isAltDigit || isBareDigit) {
+					event.preventDefault();
+					const index = digit - 1;
+					if (index < options.length) {
+						selectOption(options[index]!.id);
+					} else if (allowOther && index === options.length) {
+						toggleOther();
+					}
+					return;
+				}
+			}
+		}
+
+		if (isEditableElement(targetEl)) return;
+
+		if (isMultiQuestion && !event.metaKey && !event.ctrlKey && !event.altKey && event.key === "ArrowRight" && hasNext) {
+			event.preventDefault();
+			setActiveIndex((idx) => Math.min(questions.length - 1, idx + 1));
+			return;
+		}
+		if (isMultiQuestion && !event.metaKey && !event.ctrlKey && !event.altKey && event.key === "ArrowLeft" && hasPrev) {
+			event.preventDefault();
+			setActiveIndex((idx) => Math.max(0, idx - 1));
+		}
+	});
+
+	useEffect(() => {
+		const unregister = registerActiveAskCard(requestId);
+		const listener = (event: KeyboardEvent) => onWindowKeyDown(event);
+		window.addEventListener("keydown", listener);
+		return () => {
+			window.removeEventListener("keydown", listener);
+			unregister();
+		};
+	}, [requestId]);
+
+	return (
+		<div
+			ref={cardRef}
+			className="flex flex-col"
+			onPointerDown={() => promoteActiveAskCard(requestId)}
+			onFocusCapture={() => promoteActiveAskCard(requestId)}
+			data-card-ask-user={requestId}
+			data-ask-user-count={String(questions.length)}
+		>
+			<div className="flex min-h-[34px] items-center justify-between gap-2 border-b border-line bg-sidebar/70 px-3.5 py-1.5">
+				<div className="flex min-w-0 items-center gap-2">
+					<Icon name="message" size={13} className="shrink-0 text-blue" />
+					<h3 className="truncate text-[13px] font-semibold tracking-[-0.01em] text-ink" data-ask-user-title="">
+						{cardTitle}
+					</h3>
+					{isMultiQuestion && (
+						<span className="shrink-0 rounded-[4px] bg-code px-1.5 py-px font-mono text-[11px] text-muted tnum" data-ask-user-progress="">
+							{answeredCount}/{questions.length}
+						</span>
+					)}
+				</div>
+				<div className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-subtle/80" data-ask-user-shortcuts="">
+					{activeKind !== "text" && (
+						<span className="hidden sm:inline">
+							{optionModLabel}1–{Math.min(9, options.length + (allowOther ? 1 : 0))}
+						</span>
+					)}
+					<span className="hidden sm:inline">{submitModLabel}</span>
+				</div>
+			</div>
+
+			{payload.description && (
+				<p className="border-b border-line/60 bg-page px-3.5 py-2 text-[12px] leading-[1.45] text-muted">
+					{payload.description}
+				</p>
+			)}
+
+			{isMultiQuestion && (
+				<div
+					className="flex items-center gap-1 overflow-x-auto border-b border-line bg-sidebar/35 px-3 py-1.5"
+					role="tablist"
+					aria-label="Questions"
+					data-ask-user-tabs=""
+				>
+					{questions.map((q, idx) => {
+						const active = idx === clampedIndex;
+						const answered = isQuestionAnswered(q, drafts[q.id]);
+						return (
+							<button
+								key={q.id}
+								type="button"
+								role="tab"
+								aria-selected={active}
+								disabled={busy}
+								onClick={() => setActiveIndex(idx)}
+								data-ask-user-tab={q.id}
+								data-ask-user-answered={answered ? "true" : "false"}
+								className={cx(
+									"inline-flex h-6 shrink-0 cursor-pointer items-center gap-1.5 rounded-[4px] px-2 text-[11px] transition-colors outline-none focus-visible:outline-2 focus-visible:outline-accent",
+									active ? "bg-page font-medium text-ink" : "text-muted hover:bg-hover/65 hover:text-ink",
+								)}
+							>
+								<span
+									className={cx(
+										"inline-flex size-3.5 shrink-0 items-center justify-center rounded-full font-mono text-[11px] leading-none tnum",
+										answered ? "bg-green-soft text-green" : "bg-code text-subtle",
+									)}
+									aria-hidden="true"
+								>
+									{answered ? <Icon name="check" size={9} /> : idx + 1}
+								</span>
+								<span className="max-w-[140px] truncate">{q.header?.trim() || `Q${idx + 1}`}</span>
+							</button>
+						);
+					})}
+				</div>
+			)}
+
+			<div className="bg-page px-3.5 py-3" data-ask-user-question={activeQuestion.id}>
+				<div className="flex flex-wrap items-baseline gap-2">
+					<p className="text-[14px] font-medium leading-[1.45] text-ink" data-ask-user-prompt="">
+						{activeQuestion.prompt}
+					</p>
+					{activeKind === "multi" && (
+						<span className="rounded-[4px] bg-code px-1.5 py-px font-sans text-[11px] text-subtle">
+							Multi-select
+						</span>
+					)}
+					{activeQuestion.required === false && (
+						<span className="rounded-[4px] bg-code px-1.5 py-px font-sans text-[11px] text-subtle">
+							Optional
+						</span>
+					)}
+				</div>
+				{activeQuestion.description && (
+					<p className="mt-1 text-[12px] leading-[1.45] text-muted">{activeQuestion.description}</p>
+				)}
+
+				{activeKind === "text" ? (
+					<div className="mt-2.5">
+						<textarea
+							rows={2}
+							value={activeDraft.otherText}
+							disabled={busy}
+							placeholder={activeQuestion.placeholder ?? "Type your response…"}
+							onChange={(e) => handleOtherTextChange(e.target.value)}
+							data-ask-user-text-input={activeQuestion.id}
+							className="w-full resize-y rounded-[6px] border border-line-strong bg-page px-2.5 py-2 text-[13px] leading-[1.45] text-ink outline-none transition-colors placeholder:text-subtle focus:border-blue"
+						/>
+					</div>
+				) : (
+					<div
+						className="mt-2.5 space-y-1.5"
+						role={activeKind === "single" ? "radiogroup" : "group"}
+						aria-label={activeQuestion.prompt}
+					>
+						{options.map((opt, idx) => {
+							const checked = activeDraft.selected.includes(opt.id);
+							return (
+								<button
+									key={opt.id}
+									type="button"
+									role={activeKind === "single" ? "radio" : "checkbox"}
+									aria-checked={checked}
+									disabled={busy}
+									onClick={() => selectOption(opt.id)}
+									data-ask-user-option={opt.id}
+									data-selected={checked ? "true" : "false"}
+									className={cx(
+										"group/opt flex w-full cursor-pointer items-start gap-2.5 rounded-[6px] border px-3 py-2 text-left transition-colors outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:cursor-default disabled:opacity-60",
+										checked
+											? "border-blue/60 bg-blue/5"
+											: "border-line bg-page hover:border-line-strong hover:bg-sidebar/55",
+									)}
+								>
+									<SelectionGlyph kind={activeKind} checked={checked} />
+									<span className="min-w-0 flex-1">
+										<span className="flex flex-wrap items-center gap-1.5">
+											<span className="text-[13px] font-medium text-ink">{opt.label}</span>
+											{opt.recommended && (
+												<span className="rounded-[4px] bg-green-soft px-1.5 py-px font-sans text-[11px] font-medium text-green">
+													Recommended
+												</span>
+											)}
+											{opt.badge && (
+												<span className="rounded-[4px] bg-code px-1.5 py-px font-mono text-[11px] text-muted">
+													{opt.badge}
+												</span>
+											)}
+										</span>
+										{opt.description && (
+											<span className="mt-0.5 block text-[12px] leading-[1.45] text-muted">
+												{opt.description}
+											</span>
+										)}
+									</span>
+									{idx < 9 && (
+										<span className="ml-auto mt-0.5 shrink-0 font-mono text-[11px] text-subtle/60 transition-colors group-hover/opt:text-subtle tnum">
+											{optionModLabel}{idx + 1}
+										</span>
+									)}
+								</button>
+							);
+						})}
+
+						{allowOther && (
+							<div
+								className={cx(
+									"flex items-start gap-2.5 rounded-[6px] border px-3 py-2 transition-colors",
+									activeDraft.otherActive
+										? "border-blue/60 bg-blue/5"
+										: "border-line bg-page hover:border-line-strong hover:bg-sidebar/55",
+								)}
+								data-ask-user-other={activeQuestion.id}
+								data-selected={activeDraft.otherActive ? "true" : "false"}
+							>
+								<button
+									type="button"
+									role={activeKind === "single" ? "radio" : "checkbox"}
+									aria-checked={activeDraft.otherActive}
+									aria-label="Other custom answer"
+									disabled={busy}
+									onClick={toggleOther}
+									className="cursor-pointer outline-none focus-visible:outline-2 focus-visible:outline-accent"
+									data-ask-user-other-toggle=""
+								>
+									<SelectionGlyph kind={activeKind} checked={activeDraft.otherActive} />
+								</button>
+								<div className="min-w-0 flex-1">
+									<input
+										ref={otherInputRef}
+										type="text"
+										value={activeDraft.otherText}
+										disabled={busy}
+										placeholder={activeQuestion.placeholder ?? "Other — type a custom answer…"}
+										onFocus={() => {
+											if (!activeDraft.otherActive) toggleOther();
+										}}
+										onChange={(e) => handleOtherTextChange(e.target.value)}
+										data-ask-user-other-input={activeQuestion.id}
+										className="w-full bg-transparent text-[13px] leading-[1.45] text-ink outline-none placeholder:text-subtle"
+									/>
+								</div>
+								{options.length < 9 && (
+									<span className="mt-0.5 shrink-0 font-mono text-[11px] text-subtle/60 tnum">
+										{optionModLabel}{options.length + 1}
+									</span>
+								)}
+							</div>
+						)}
+					</div>
+				)}
+
+				{noteOpen && (
+					<div className="mt-2.5">
+						<input
+							type="text"
+							value={note}
+							disabled={busy}
+							onChange={(e) => setNote(e.target.value)}
+							placeholder="Optional extra context for the agent…"
+							aria-label="Additional note"
+							data-ask-user-note=""
+							className="h-8 w-full rounded-[6px] border border-line-strong bg-page px-2.5 text-[12px] text-ink outline-none placeholder:text-subtle focus:border-blue"
+						/>
+					</div>
+				)}
+
+				{error && (
+					<div role="alert" className="mt-2.5 rounded-[4px] border border-red/30 bg-red-soft px-2.5 py-1.5 text-[12px] text-red" data-approval-error="">
+						{error}
+					</div>
+				)}
+			</div>
+
+			<div className="flex items-center justify-between gap-2 border-t border-line bg-sidebar/45 px-3.5 py-2">
+				<div className="flex items-center gap-1.5">
+					{isMultiQuestion && hasPrev && (
+						<button
+							type="button"
+							disabled={busy}
+							onClick={() => setActiveIndex((idx) => Math.max(0, idx - 1))}
+							data-ask-user-prev=""
+							className="inline-flex h-7 cursor-pointer items-center rounded-[6px] px-2 text-[12px] text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+						>
+							Back
+						</button>
+					)}
+					<button
+						type="button"
+						disabled={busy}
+						onClick={onDismiss}
+						data-approval-cancel=""
+						className="inline-flex h-7 cursor-pointer items-center rounded-[6px] px-2 text-[12px] text-subtle transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+					>
+						Dismiss
+					</button>
+					{!noteOpen && (
+						<button
+							type="button"
+							disabled={busy}
+							onClick={() => setNoteOpen(true)}
+							data-ask-user-add-note=""
+							className="inline-flex h-7 cursor-pointer items-center rounded-[6px] px-2 text-[11px] text-subtle transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+						>
+							+ Note
+						</button>
+					)}
+				</div>
+				<div className="flex items-center gap-1.5">
+					{isMultiQuestion && hasNext && (
+						<button
+							type="button"
+							disabled={busy}
+							onClick={() => setActiveIndex((idx) => Math.min(questions.length - 1, idx + 1))}
+							data-ask-user-next=""
+							className="inline-flex h-7 cursor-pointer items-center rounded-[6px] bg-soft px-2.5 text-[12px] font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+						>
+							Next →
+						</button>
+					)}
+					<button
+						type="button"
+						disabled={!canSubmit}
+						onClick={handleSubmit}
+						data-ask-user-submit=""
+						className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[6px] bg-ink px-3 text-[12px] font-medium text-page transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+					>
+						<span>{payload.submitLabel?.trim() || "Submit"}</span>
+						{isMultiQuestion && !canSubmit && requiredQuestions.length > 0 ? (
+							<span className="font-mono text-[11px] opacity-75 tnum">
+								({requiredAnsweredCount}/{requiredQuestions.length})
+							</span>
+						) : (
+							<span className="hidden font-mono text-[11px] opacity-65 sm:inline">{submitModLabel}</span>
+						)}
+					</button>
+				</div>
+			</div>
+		</div>
+	);
+}

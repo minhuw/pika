@@ -525,7 +525,8 @@ describe("checkouts", () => {
 			{ type: "agent.detach", id: "4", agentId: "a1" },
 			...validCommands.map(command => ({ type: "agent.command", id: "5", agentId: "a1", command })),
 			...[{ confirmed: true }, { value: "opt" }, { cancelled: true }, { choice: "apply" }, { choice: "approve" },
-				{ choice: "reject", note: "needs tests" }, { selected: ["1", "3"], note: "skip #2" }]
+				{ choice: "reject", note: "needs tests" }, { selected: ["1", "3"], note: "skip #2" },
+				{ answers: [{ questionId: "storage", selected: ["sqlite"] }, { questionId: "notes", otherText: "use WAL" }], note: "looks good" }]
 				.map(response => ({ type: "agent.respond", id: "6", agentId: "a1", requestId: "req-1", response })),
 			{ type: "agent.archive", id: "7a", agentId: "a1", archived: true },
 			{ type: "agent.archive", id: "7a", agentId: "a1", archived: false, pinned: true },
@@ -554,7 +555,7 @@ describe("checkouts", () => {
 			{ type: "agent.entry_read", id: "3c", agentId: "a1", entryId: "entry-9", offset: 0, length: 0 },
 			{ type: "agent.entry_read", id: "3c", agentId: "a1", entryId: "entry-9", offset: 0, length: 524_289 },
 			...invalidCommands.map(command => ({ type: "agent.command", id: "5", agentId: "a1", command })),
-			...[{ confirmed: true, value: "x" }, { cancelled: false }, { choice: "maybe" }]
+			...[{ confirmed: true, value: "x" }, { cancelled: false }, { choice: "maybe" }, { answers: "nope" }]
 				.map(response => ({ type: "agent.respond", id: "6", agentId: "a1", requestId: "req-1", response })),
 			{ type: "agent.archive", id: "7a", agentId: "a1" },
 			{ type: "agent.resume", id: "7b", sessionId: "../sess" },
@@ -576,6 +577,19 @@ describe("checkouts", () => {
 				{ id: "req-2", method: "diff_review", title: "Review AGENTS.md", payload: { path: "AGENTS.md", before: "a", after: "b", tool: "edit", existed: true }, createdAt: now },
 				{ id: "req-3", method: "findings_picker", title: "Simplify", payload: { findings: [{ id: "1", title: "Remove dead code", summary: "Unused parser", recommended: true }] }, createdAt: now },
 				{ id: "req-4", method: "herder_review", title: "Goal", payload: { kind: "goal", markdown: "# Goal", allowNote: true }, createdAt: now },
+				{
+					id: "req-5", method: "ask_user", title: "Clarify storage",
+					payload: {
+						title: "Clarify storage",
+						questions: [
+							{
+								id: "storage", header: "Storage", prompt: "Which backend?", kind: "single",
+								options: [{ id: "sqlite", label: "SQLite", recommended: true, badge: "Zero deps" }, { id: "pg", label: "Postgres" }],
+							},
+						],
+					},
+					createdAt: now,
+				},
 			],
 		});
 		expect(isAgentInfo(baseAgent)).toBe(true);
@@ -590,6 +604,17 @@ describe("checkouts", () => {
 			{ type: "agent.event", agentId: "a1", event: { type: "processes_state", agentId: "a1", processes: [{ id: "p1", kind: "service", state: "running" }] } },
 			{ type: "agent.event", agentId: "a1", event: { type: "future_agent_event", agentId: "a1", payload: { ok: true } } },
 			{ type: "agent.event", agentId: "a1", event: { type: "extension_ui_request", agentId: "a1", request: { id: "req-9", method: "diff_review", title: "AGENTS.md", payload: { path: "AGENTS.md", before: "", after: "# hi" }, createdAt: now } } },
+			{
+				type: "agent.event", agentId: "a1",
+				event: {
+					type: "extension_ui_request", agentId: "a1",
+					request: {
+						id: "req-10", method: "ask_user", title: "Architecture",
+						payload: { questions: [{ id: "q1", prompt: "Pick one", kind: "multi", options: [{ id: "a", label: "Option A" }] }] },
+						createdAt: now,
+					},
+				},
+			},
 		], [
 			{ type: "agent.status", agent: { ...baseAgent, runState: "exited" } },
 			// Full message echo on message_update MUST be rejected (delta-only invariant).

@@ -7,6 +7,9 @@ import {
 	type AgentModelProviderCatalog,
 	type AgentRunState,
 	type AgentSlashCommand,
+	type AskUserOption,
+	type AskUserPayload,
+	type AskUserQuestion,
 	type Checkout,
 	type DiffReviewPayload,
 	type FindingsPickerItem,
@@ -395,6 +398,67 @@ function parseHerderReviewPayload(raw: unknown): HerderReviewPayload | undefined
 	};
 }
 
+function parseAskUserPayload(raw: unknown): AskUserPayload | undefined {
+	const obj = asRecord(raw);
+	if (!obj || !Array.isArray(obj.questions)) return undefined;
+	const questions: AskUserQuestion[] = [];
+	for (const rawQ of obj.questions) {
+		if (questions.length >= 8) break;
+		const rec = asRecord(rawQ);
+		if (!rec || typeof rec.id !== "string" || typeof rec.prompt !== "string") continue;
+		const id = sanitize(rec.id).trim();
+		const prompt = sanitize(rec.prompt).trim();
+		if (!id || !prompt) continue;
+
+		const options: AskUserOption[] = [];
+		if (Array.isArray(rec.options)) {
+			for (const rawOpt of rec.options) {
+				if (options.length >= 16) break;
+				const opt = asRecord(rawOpt);
+				if (!opt || typeof opt.id !== "string" || typeof opt.label !== "string") continue;
+				const optId = sanitize(opt.id).trim();
+				const optLabel = sanitize(opt.label).trim();
+				if (!optId || !optLabel) continue;
+				const desc = optSanitized(opt.description);
+				const badge = optSanitized(opt.badge);
+				options.push({
+					id: optId,
+					label: optLabel,
+					...(desc !== undefined ? { description: desc } : {}),
+					...(badge !== undefined ? { badge } : {}),
+					...(typeof opt.recommended === "boolean" ? { recommended: opt.recommended } : {}),
+				});
+			}
+		}
+
+		const header = optSanitized(rec.header);
+		const description = optSanitized(rec.description);
+		const placeholder = optSanitized(rec.placeholder);
+		const kind = rec.kind === "single" || rec.kind === "multi" || rec.kind === "text" ? rec.kind : undefined;
+		questions.push({
+			id,
+			prompt,
+			...(header !== undefined ? { header } : {}),
+			...(description !== undefined ? { description } : {}),
+			...(kind !== undefined ? { kind } : {}),
+			...(options.length > 0 ? { options } : {}),
+			...(typeof rec.allowOther === "boolean" ? { allowOther: rec.allowOther } : {}),
+			...(placeholder !== undefined ? { placeholder } : {}),
+			...(typeof rec.required === "boolean" ? { required: rec.required } : {}),
+		});
+	}
+	if (questions.length === 0) return undefined;
+	const title = optSanitized(obj.title);
+	const description = optSanitized(obj.description);
+	const submitLabel = optSanitized(obj.submitLabel);
+	return {
+		...(title !== undefined ? { title } : {}),
+		...(description !== undefined ? { description } : {}),
+		questions,
+		...(submitLabel !== undefined ? { submitLabel } : {}),
+	};
+}
+
 export function parsePendingAgentUIRequest(raw: unknown, fallbackCreatedAt = 0): PendingAgentUIRequest | undefined {
 	const req = asRecord(raw);
 	if (!req) return undefined;
@@ -433,6 +497,10 @@ export function parsePendingAgentUIRequest(raw: unknown, fallbackCreatedAt = 0):
 		case "herder_review": {
 			const payload = parseHerderReviewPayload(req.payload);
 			return payload ? { ...timedBase, method: "herder_review", payload } : undefined;
+		}
+		case "ask_user": {
+			const payload = parseAskUserPayload(req.payload);
+			return payload ? { ...timedBase, method: "ask_user", payload } : undefined;
 		}
 		default:
 			return undefined;

@@ -3,6 +3,7 @@ import type { IconName } from "../../components/icons";
 import { formatCount } from "../../lib/format";
 import type { ToolCall, ToolResultMessage } from "../../lib/types";
 import { AgentTool, GenericTool } from "./agent";
+import { askUserMetric, askUserSummary, AskUserTool } from "./ask-user";
 import { BashTool, parseBashOutput } from "./bash";
 import {
 	AutomationTool,
@@ -328,6 +329,16 @@ const builtins: ToolRenderer[] = [
 		label: () => "Board",
 		summary: boardSummary,
 		Component: SwarmBoardTool,
+	},
+	{
+		id: "ask-user",
+		icon: "message",
+		match: (name) => name.server === undefined && name.base.toLowerCase() === "ask_user",
+		label: () => "Asked",
+		summary: askUserSummary,
+		metric: askUserMetric,
+		handlesErrors: true,
+		Component: AskUserTool,
 	},
 	{
 		id: "worker",

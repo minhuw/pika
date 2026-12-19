@@ -1063,6 +1063,30 @@ const herderReviewPayload = s.obj({
 });
 export type HerderReviewPayload = Infer<typeof herderReviewPayload>;
 
+const askUserOptionSchema = s.obj({
+	id: label(64), label: str(512), description: s.opt(str(2 * KiB)),
+	badge: s.opt(label(64)), recommended: s.opt(s.bool),
+});
+export type AskUserOption = Infer<typeof askUserOptionSchema>;
+
+const askUserQuestionSchema = s.obj({
+	id: label(64), prompt: str(4 * KiB), header: s.opt(label(64)), description: s.opt(str(4 * KiB)),
+	kind: s.opt(s.lit("single", "multi", "text")), options: s.opt(s.arr(askUserOptionSchema, 16)),
+	allowOther: s.opt(s.bool), placeholder: s.opt(str(512)), required: s.opt(s.bool),
+});
+export type AskUserQuestion = Infer<typeof askUserQuestionSchema>;
+
+const askUserPayload = s.obj({
+	title: s.opt(str(1_024)), description: s.opt(str(4 * KiB)),
+	questions: s.arr(askUserQuestionSchema, 8, 1), submitLabel: s.opt(label(64)),
+});
+export type AskUserPayload = Infer<typeof askUserPayload>;
+
+const askUserAnswerSchema = s.obj({
+	questionId: label(64), selected: s.opt(s.arr(label(64), 16)), otherText: s.opt(str(8 * KiB)),
+});
+export type AskUserAnswer = Infer<typeof askUserAnswerSchema>;
+
 const uiReqBase = { id: requestId, title: str(16 * KiB), createdAt: time };
 const uiReqTimed = { ...uiReqBase, timeout: s.opt(int(0)) };
 const pendingAgentUIRequest = s.disc("method", {
@@ -1073,6 +1097,7 @@ const pendingAgentUIRequest = s.disc("method", {
 	diff_review: s.obj({ ...uiReqTimed, payload: diffReviewPayload }),
 	findings_picker: s.obj({ ...uiReqTimed, payload: findingsPickerPayload }),
 	herder_review: s.obj({ ...uiReqTimed, payload: herderReviewPayload }),
+	ask_user: s.obj({ ...uiReqTimed, payload: askUserPayload }),
 });
 export type PendingAgentUIRequest = Infer<typeof pendingAgentUIRequest>;
 
@@ -1272,6 +1297,7 @@ const agentUiResponseSchema = s.union(
 	s.exact({ cancelled: s.lit(true) }),
 	s.exact({ choice: s.lit("apply", "approve", "reject"), note: s.opt(str(64 * KiB)) }),
 	s.exact({ selected: s.arr(label(64), 256), note: s.opt(str(64 * KiB)) }),
+	s.exact({ answers: s.arr(askUserAnswerSchema, 8), note: s.opt(str(64 * KiB)) }),
 );
 export type AgentUIResponse = Infer<typeof agentUiResponseSchema>;
 export interface AgentCommandResponse { command: string; data?: Record<string, unknown> }

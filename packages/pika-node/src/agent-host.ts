@@ -85,6 +85,10 @@ import {
 	type AgentStopTaskResult,
 	type AgentTelemetrySnapshot,
 	type AgentUIResponse,
+	type AskUserAnswer,
+	type AskUserOption,
+	type AskUserPayload,
+	type AskUserQuestion,
 	type BotToolsConfig,
 	type ConversationTools,
 	type DiffReviewPayload,
@@ -609,6 +613,7 @@ export function resolveBotModulePaths(options: {
 
 /** Whether `toolName` is permitted for a Conversation under `tools` (RFC-008 §4.4). */
 export function isConversationToolAllowed(toolName: string, tools: ConversationTools): boolean {
+	if (toolName === "ask_user") return true;
 	if (CONVERSATION_EXCLUDED_BUILTIN_SET.has(toolName)) return false;
 	if (toolName === "codemode") return false;
 	if (toolName.startsWith("memory_") || toolName.startsWith("recall_")) {
@@ -657,6 +662,11 @@ export function computeConversationAllowedTools(
 	for (const tool of allTools) {
 		const { name, exposure } = tool;
 		if (seen.has(name) || !isConversationToolAllowed(name, tools) || exposure === "hidden") continue;
+		if (name === "ask_user") {
+			seen.add(name);
+			allowed.push(name);
+			continue;
+		}
 		if (name.startsWith("memory_") || name.startsWith("recall_") || name === "agent_browser") {
 			seen.add(name);
 			allowed.push(name);
@@ -712,6 +722,328 @@ export function createFormattingPromptExtension(options: { includeFileLinks: boo
 				event.systemPromptOptions.sections ??= {};
 				event.systemPromptOptions.sections.formatting = section;
 			}
+		});
+	};
+}
+
+function cleanAskLabel(raw: unknown, maxLen: number): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const clean = sanitize(raw).replace(/\s+/g, " ").trim();
+	if (!clean) return undefined;
+	return clean.length <= maxLen ? clean : clean.slice(0, maxLen).trim();
+}
+
+function cleanAskText(raw: unknown, maxLen: number): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const clean = sanitize(raw).trim();
+	if (!clean) return undefined;
+	return clean.length <= maxLen ? clean : clean.slice(0, maxLen).trim();
+}
+
+function uniqueAskId(raw: unknown, fallback: string, used: Set<string>): string {
+	const candidate = cleanAskLabel(raw, 64)?.replace(/[\r\n]/g, "") || fallback;
+	let id = candidate;
+	let suffix = 2;
+	while (used.has(id)) {
+		const nextSuffix = `_${suffix++}`;
+		id = `${candidate.slice(0, Math.max(1, 64 - nextSuffix.length))}${nextSuffix}`;
+	}
+	used.add(id);
+	return id;
+}
+
+/** Normalizes raw LLM or bridge input into a strictly bounded `AskUserPayload`. */
+export function normalizeAskUserPayload(raw: unknown): AskUserPayload | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const rec = raw as Record<string, unknown>;
+	if (!Array.isArray(rec.questions) || rec.questions.length === 0) return null;
+
+	const usedQIds = new Set<string>();
+	const questions: AskUserQuestion[] = [];
+
+	for (let qi = 0; qi < rec.questions.length && questions.length < 8; qi++) {
+		const item = rec.questions[qi];
+		if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+		const q = item as Record<string, unknown>;
+		const prompt = cleanAskText(q.prompt ?? q.question, 4096);
+		if (!prompt) continue;
+
+		const usedOptIds = new Set<string>();
+		const options: AskUserOption[] = [];
+		if (Array.isArray(q.options)) {
+			for (let oi = 0; oi < q.options.length && options.length < 16; oi++) {
+				const rawOpt = q.options[oi];
+				if (typeof rawOpt === "string") {
+					const optLabel = cleanAskText(rawOpt, 512);
+					if (!optLabel) continue;
+					options.push({ id: uniqueAskId(undefined, `opt${options.length + 1}`, usedOptIds), label: optLabel });
+					continue;
+				}
+				if (!rawOpt || typeof rawOpt !== "object" || Array.isArray(rawOpt)) continue;
+				const opt = rawOpt as Record<string, unknown>;
+				const optLabel = cleanAskText(opt.label ?? opt.title, 512);
+				if (!optLabel) continue;
+				const optDesc = cleanAskText(opt.description, 2048);
+				const optBadge = cleanAskLabel(opt.badge, 64);
+				options.push({
+					id: uniqueAskId(opt.id, `opt${options.length + 1}`, usedOptIds),
+					label: optLabel,
+					...(optDesc ? { description: optDesc } : {}),
+					...(optBadge ? { badge: optBadge } : {}),
+					...(opt.recommended === true ? { recommended: true } : {}),
+				});
+			}
+		}
+
+		const rawKind = q.kind;
+		const kind: "single" | "multi" | "text" =
+			rawKind === "single" || rawKind === "multi" || rawKind === "text"
+				? rawKind === "text" || options.length > 0
+					? rawKind
+					: "text"
+				: options.length > 0
+					? "single"
+					: "text";
+
+		const header = cleanAskLabel(q.header, 64);
+		const description = cleanAskText(q.description, 4096);
+		const placeholder = cleanAskText(q.placeholder, 512);
+		const allowOther = kind === "text" ? undefined : q.allowOther === false ? false : true;
+		const required = q.required === false ? false : true;
+
+		questions.push({
+			id: uniqueAskId(q.id, `q${questions.length + 1}`, usedQIds),
+			prompt,
+			...(header ? { header } : {}),
+			...(description ? { description } : {}),
+			kind,
+			...(options.length > 0 ? { options } : {}),
+			...(allowOther !== undefined ? { allowOther } : {}),
+			...(placeholder ? { placeholder } : {}),
+			...(required === false ? { required: false } : {}),
+		});
+	}
+
+	if (questions.length === 0) return null;
+	const title = cleanAskText(rec.title, 1024);
+	const description = cleanAskText(rec.description, 4096);
+	const submitLabel = cleanAskLabel(rec.submitLabel, 64);
+	return {
+		...(title ? { title } : {}),
+		...(description ? { description } : {}),
+		questions,
+		...(submitLabel ? { submitLabel } : {}),
+	};
+}
+
+/** Summarizes submitted `ask_user` answers into a concise 1-line decision summary for persisted timeline rows. */
+export function summarizeAskUserAnswers(
+	payload: AskUserPayload,
+	answers: readonly AskUserAnswer[],
+): string | undefined {
+	const byId = new Map(answers.map((ans) => [ans.questionId, ans]));
+	const parts: string[] = [];
+
+	for (const question of payload.questions) {
+		const ans = byId.get(question.id);
+		if (!ans) continue;
+		const optionLabels = (ans.selected ?? [])
+			.map((optId) => question.options?.find((opt) => opt.id === optId)?.label ?? optId)
+			.filter(Boolean);
+		const custom = ans.otherText?.trim();
+		const valueParts = [...optionLabels, ...(custom ? [custom] : [])];
+		if (valueParts.length === 0) continue;
+		const valueText = valueParts.join(", ");
+		if (payload.questions.length === 1) {
+			parts.push(valueText);
+		} else {
+			const prefix = question.header?.trim();
+			parts.push(prefix ? `${prefix}: ${valueText}` : valueText);
+		}
+	}
+
+	if (parts.length === 0) {
+		return answers.length > 0 ? `${answers.length} answered` : undefined;
+	}
+	return truncateApprovalText(parts.join(" · "), MAX_APPROVAL_SUMMARY_CHARS) || undefined;
+}
+
+function formatAskUserToolResult(
+	payload: AskUserPayload,
+	response: AgentUIResponse,
+): { text: string; details: Record<string, unknown> } {
+	if ("cancelled" in response && response.cancelled === true) {
+		return {
+			text: "User dismissed the interactive question card without answering.",
+			details: { status: "cancelled", questionCount: payload.questions.length },
+		};
+	}
+	if (!("answers" in response)) {
+		return {
+			text: "Interactive question card returned an unexpected response.",
+			details: { status: "cancelled", questionCount: payload.questions.length },
+		};
+	}
+
+	const byId = new Map(response.answers.map((ans) => [ans.questionId, ans]));
+	const resolvedItems: Array<{
+		questionId: string;
+		header?: string;
+		prompt: string;
+		selected: Array<{ id: string; label: string }>;
+		otherText?: string;
+	}> = [];
+	const lines: string[] = ["User answered the interactive questions:"];
+
+	for (const question of payload.questions) {
+		const ans = byId.get(question.id);
+		const selected = (ans?.selected ?? []).map((optId) => ({
+			id: optId,
+			label: question.options?.find((opt) => opt.id === optId)?.label ?? optId,
+		}));
+		const otherText = ans?.otherText?.trim() || undefined;
+		resolvedItems.push({
+			questionId: question.id,
+			...(question.header ? { header: question.header } : {}),
+			prompt: question.prompt,
+			selected,
+			...(otherText ? { otherText } : {}),
+		});
+		const heading = question.header ? `${question.header} (${question.prompt})` : question.prompt;
+		const renderedParts = [
+			...selected.map((s) => `${s.label} [${s.id}]`),
+			...(otherText ? [`Custom: ${otherText}`] : []),
+		];
+		lines.push(`- ${heading}: ${renderedParts.length > 0 ? renderedParts.join("; ") : "(skipped)"}`);
+	}
+
+	const note = response.note?.trim();
+	if (note) {
+		lines.push(`- Note: ${note}`);
+	}
+
+	return {
+		text: lines.join("\n"),
+		details: {
+			status: "answered",
+			questionCount: payload.questions.length,
+			summary: summarizeAskUserAnswers(payload, response.answers),
+			answers: resolvedItems,
+			...(note ? { note } : {}),
+		},
+	};
+}
+
+const ASK_USER_TOOL_PARAMETERS = {
+	type: "object",
+	additionalProperties: false,
+	required: ["questions"],
+	properties: {
+		title: {
+			type: "string",
+			description: "Optional concise card heading (e.g. 'Design decisions' or 'Clarify scope').",
+		},
+		description: {
+			type: "string",
+			description: "Optional short context shown above the questions.",
+		},
+		submitLabel: {
+			type: "string",
+			description: "Optional custom submit button text (defaults to 'Submit').",
+		},
+		questions: {
+			type: "array",
+			minItems: 1,
+			maxItems: 8,
+			description: "1 to 8 focused questions to present to the user in a structured interactive card.",
+			items: {
+				type: "object",
+				additionalProperties: false,
+				required: ["prompt"],
+				properties: {
+					id: { type: "string", description: "Stable short identifier (auto-generated if omitted)." },
+					header: { type: "string", description: "Short tab label (1–3 words) shown when asking multiple questions." },
+					prompt: { type: "string", description: "Clear question text for the user." },
+					description: { type: "string", description: "Optional helper note clarifying trade-offs." },
+					kind: {
+						type: "string",
+						enum: ["single", "multi", "text"],
+						description: "Selection mode: 'single' (default when options provided), 'multi', or 'text' (free-form).",
+					},
+					allowOther: {
+						type: "boolean",
+						description: "Whether to include a built-in custom 'Other' input (defaults to true for single/multi).",
+					},
+					placeholder: { type: "string", description: "Placeholder text for 'text' or 'Other' inputs." },
+					required: { type: "boolean", description: "Whether an answer is required before submit (defaults to true)." },
+					options: {
+						type: "array",
+						maxItems: 16,
+						description: "Structured choices for 'single' or 'multi' questions (do not add a manual 'Other' option).",
+						items: {
+							type: "object",
+							additionalProperties: false,
+							required: ["label"],
+							properties: {
+								id: { type: "string", description: "Stable option ID (auto-generated if omitted)." },
+								label: { type: "string", description: "Concise choice title." },
+								description: { type: "string", description: "Brief explanation of implications or trade-offs." },
+								badge: { type: "string", description: "Optional short metadata tag (e.g. 'Low risk', 'Breaking')." },
+								recommended: { type: "boolean", description: "Marks the recommended default choice." },
+							},
+						},
+					},
+				},
+			},
+		},
+	},
+} as const;
+
+/**
+ * Registers the built-in interactive `ask_user` tool so models can present structured single-select,
+ * multi-select, and free-text decision cards through Pika's E2E encrypted `structuredUi` bridge.
+ */
+export function createAskUserExtension(host: AgentHostContext): ExtensionFactory {
+	return (pi) => {
+		pi.registerTool({
+			name: "ask_user",
+			label: "Ask User",
+			description:
+				"Ask the user 1–8 structured clarifying questions or present architectural/UX choices in an interactive Graphite UI card (single-select, multi-select, or free-text, with built-in custom 'Other' support and recommended option badges). Use this instead of numbered plain-text lists whenever real user input or trade-off decisions are needed; skip it for trivial yes/no checks or facts you can verify by reading the codebase.",
+			parameters: ASK_USER_TOOL_PARAMETERS as unknown as Parameters<ExtensionAPI["registerTool"]>[0]["parameters"],
+			async execute(_toolCallId, params, signal) {
+				const payload = normalizeAskUserPayload(params);
+				if (!payload) {
+					return {
+						content: [{ type: "text", text: "Invalid ask_user parameters: provide at least 1 question with a non-empty prompt." }],
+						details: { status: "invalid" },
+						isError: true,
+					};
+				}
+				if (!host.structuredUi) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: "Interactive ask_user UI is unavailable in this non-interactive session. Ask the user concisely in plain text instead.",
+							},
+						],
+						details: { status: "unavailable" },
+					};
+				}
+				const rawResponse = await host.structuredUi.request("ask_user", payload, { signal });
+				if (!rawResponse || typeof rawResponse !== "object") {
+					return {
+						content: [{ type: "text", text: "User dismissed the interactive question card without answering." }],
+						details: { status: "cancelled", questionCount: payload.questions.length },
+					};
+				}
+				const formatted = formatAskUserToolResult(payload, rawResponse as AgentUIResponse);
+				return {
+					content: [{ type: "text", text: formatted.text }],
+					details: formatted.details,
+				};
+			},
 		});
 	};
 }
@@ -1296,6 +1628,13 @@ export function buildApprovalResolutionEntryData(
 		[tone, decisionLabel] = ["positive", "Submitted"];
 		const total = request.method === "findings_picker" ? request.payload.findings.length : undefined;
 		summary = total !== undefined ? `${response.selected.length} of ${total} selected` : `${response.selected.length} selected`;
+	} else if ("answers" in response) {
+		[tone, decisionLabel] = ["positive", "Answered"];
+		if (request.method === "ask_user") {
+			summary = summarizeAskUserAnswers(request.payload, response.answers);
+		} else {
+			summary = `${response.answers.length} answered`;
+		}
 	} else if ("value" in response) {
 		[tone, decisionLabel] = ["positive", request.method === "select" ? "Selected" : "Submitted"];
 		summary = truncateApprovalText(response.value, MAX_APPROVAL_SUMMARY_CHARS) || undefined;
@@ -1316,6 +1655,11 @@ export function buildApprovalResolutionEntryData(
 				break;
 			case "findings_picker":
 				if (request.payload.title) summary = truncateApprovalText(request.payload.title, MAX_APPROVAL_SUMMARY_CHARS);
+				break;
+			case "ask_user":
+				if (request.payload.questions.length > 0) {
+					summary = `${request.payload.questions.length} ${request.payload.questions.length === 1 ? "question" : "questions"}`;
+				}
 				break;
 			case "select":
 			case "input":
@@ -2028,10 +2372,10 @@ async function runWorkerMain(): Promise<void> {
 			},
 		};
 
-		// 5. Structured UI bridge (`diff_review`, `findings_picker`, `herder_review`)
+		// 5. Structured UI bridge (`diff_review`, `findings_picker`, `herder_review`, `ask_user`)
 		host.structuredUi = {
 			async request(kind: string, payload: unknown, options?: { signal?: AbortSignal }) {
-				if (kind !== "diff_review" && kind !== "findings_picker" && kind !== "herder_review") {
+				if (kind !== "diff_review" && kind !== "findings_picker" && kind !== "herder_review" && kind !== "ask_user") {
 					return undefined;
 				}
 				const reqId = newReqId();
@@ -2056,6 +2400,16 @@ async function runWorkerMain(): Promise<void> {
 				} else if (kind === "findings_picker") {
 					const fp = (payload && typeof payload === "object" ? payload : { findings: [] }) as FindingsPickerPayload;
 					req = { id: reqId, method: "findings_picker", title: fp.title ?? "Select findings", payload: fp, createdAt: Date.now() };
+				} else if (kind === "ask_user") {
+					const au = normalizeAskUserPayload(payload);
+					if (!au) return undefined;
+					req = {
+						id: reqId,
+						method: "ask_user",
+						title: au.title ?? (au.questions.length === 1 ? au.questions[0]!.prompt : `${au.questions.length} questions`),
+						payload: au,
+						createdAt: Date.now(),
+					};
 				} else {
 					const hr = (payload && typeof payload === "object" ? payload : {}) as HerderReviewPayload;
 					req = { id: reqId, method: "herder_review", title: hr.summary ?? "Herder review", payload: hr, createdAt: Date.now() };
@@ -2154,6 +2508,9 @@ async function runWorkerMain(): Promise<void> {
 		const extraFactories: ExtensionFactory[] = [];
 		if (!init.skipAgentModules) {
 			extraFactories.push(createFormattingPromptExtension({ includeFileLinks: !isConversation }));
+			if (!isAutomatedBotRun) {
+				extraFactories.push(createAskUserExtension(host));
+			}
 		}
 		if (isBot && typeof init.maxTurns === "number" && Number.isSafeInteger(init.maxTurns) && init.maxTurns > 0) {
 			extraFactories.push(
