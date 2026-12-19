@@ -12,7 +12,6 @@ import {
 	keepsPaneOnExit,
 	type PaneHost,
 	paneEvent,
-	replacePane,
 	rerunPane,
 	shellPane,
 	splitPane,
@@ -92,7 +91,6 @@ export function useTerminalPaneActions(params: {
 	archiveAgent: (node: string, agentId: string, archived: boolean) => Promise<void>;
 	cancelSpawningTab: (node: string, agentId: string) => void;
 	clearAgentUnread: (node: string, agentId: string) => void;
-	setUnreadAgents: Dispatch<SetStateAction<ReadonlySet<string>>>;
 	setPicked: Dispatch<SetStateAction<{ key: string; root: string } | undefined>>;
 	pushBrowserConsoleError: (rawMessage: string, source?: string, line?: number) => void;
 	nodeClient: () => NodesClient;
@@ -134,7 +132,6 @@ export function useTerminalPaneActions(params: {
 		archiveAgent,
 		cancelSpawningTab,
 		clearAgentUnread,
-		setUnreadAgents,
 		setPicked,
 		pushBrowserConsoleError,
 		nodeClient,
@@ -468,6 +465,8 @@ export function useTerminalPaneActions(params: {
 						if (tab?.kind === "file" && tab.preview) ws.update(place, (current) => promote(current, tabId));
 					},
 					resizeEnd: () => slots.resizeEnd(),
+					renamePane: (terminalId, label) =>
+						void shell.runOptimistic(() => nodeClient().renameTerminal(ready.info.id, terminalId, label)),
 				}
 			: undefined;
 
@@ -536,67 +535,6 @@ export function useTerminalPaneActions(params: {
 		keepCheckout: (node, checkout) => void shell.runOptimistic(() => nodeClient().addCheckout(node, checkout.path)),
 		hideCheckout,
 		removeWorktree: (node, checkout, worktree) => shell.setRemovingWorktree({ node, checkout, worktree }),
-		renameAgent: (key, label) =>
-			void shell.runOptimistic(async () => {
-				const agentId = agentIdOfKey(key);
-				const { node, terminalId } = splitKey(key);
-				if (agentId !== undefined) {
-					const op = client?.beginOptimisticAgentName(node, agentId, label);
-					op?.commit(label);
-					return;
-				}
-				await client?.renameTerminal(node, terminalId, label);
-			}),
-		markRead: (key) => {
-			const agentId = agentIdOfKey(key);
-			if (agentId !== undefined) {
-				clearAgentUnread(splitKey(key).node, agentId);
-				return;
-			}
-			const { node, terminalId } = splitKey(key);
-			client?.seen(node, terminalId);
-		},
-		markUnread: (key) => {
-			const agentId = agentIdOfKey(key);
-			if (agentId !== undefined) {
-				setUnreadAgents((current) => {
-					if (current.has(key)) return current;
-					const next = new Set(current);
-					next.add(key);
-					return next;
-				});
-				return;
-			}
-			const { node, terminalId } = splitKey(key);
-			client?.markUnread(node, terminalId);
-		},
-		split: (key, direction) => {
-			const found = paneTabOf(key);
-			if (!found || !found.terminalId) return;
-			hub.get(found.node).update(found.place, (current) => focusPane(current, found.terminalId!));
-			splitFocused(found.node, found.place, found.tabId, direction);
-		},
-		restart: (key) =>
-			void shell.run(async () => {
-				if (agentIdOfKey(key) !== undefined) return;
-				const { node, terminalId } = splitKey(key);
-				const old = terminalOf(node, terminalId);
-				if (!client || !old?.exited) return;
-				const nodeWs = hub.get(node);
-				const targetPlace = placeFor(node, old);
-				const found = paneTabOf(key);
-				const release = nodeWs.holdNewTerminals();
-				try {
-					const created = await client.restartTerminal(node, terminalId);
-					nodeWs.know(created.terminalId);
-					const host = found && paneHost(found.node, found.place, found.tabId);
-					if (!(host && replacePane(host, terminalId, created.terminalId, true)) && !nodeWs.placeOf(created.terminalId))
-						nodeWs.reveal(targetPlace, created.terminalId);
-					navigate(workspaceUrl(node, encodeURIComponent(created.terminalId)));
-				} finally {
-					release();
-				}
-			}),
 		repair: (node) => shell.setRepairing(node),
 	};
 

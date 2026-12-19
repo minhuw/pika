@@ -55,11 +55,13 @@ import { useSurfaceModes } from "./workspace/useSurfaceModes";
 import { useTerminalPaneActions } from "./workspace/useTerminalPaneActions";
 import { useWorkspaceCommands } from "./workspace/useWorkspaceCommands";
 import { WorkspaceFrame, WorkspaceMainCanvas } from "./workspace/WorkspaceCanvas";
-import { useWorkspaceShell, useWorkspaceShellState, WorkspaceShellProvider } from "./workspace/WorkspaceContext";
+import { selectWorkspaceContent } from "./workspace/shellSelectors";
+import { useWorkspaceShell, useWorkspaceShellSelector, WorkspaceShellProvider } from "./workspace/WorkspaceContext";
 import { ClientSettingsOverlay, WorkspaceDialogsLayer } from "./workspace/WorkspaceDialogsLayer";
 import { WorkspaceConnectionError, WorkspaceFallback } from "./workspace/WorkspaceFallback";
 import { WorkspaceSidebar } from "./workspace/WorkspaceSidebars";
 import { PaneHeading, WorkspaceActivityRail, WorkspaceTopBar } from "./workspace/WorkspaceTopBar";
+import { useShallow } from "zustand/react/shallow";
 
 export { enrolCommand, hasDirtyEditorTab, NodesClientFactory, PaneHeading };
 
@@ -102,7 +104,7 @@ function NodesWorkspace({ routeView }: { routeView: WorkspaceRouteView }) {
 
 function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView }) {
 	const shell = useWorkspaceShell();
-	const { layout, domain, codeTermOpen, busy } = useWorkspaceShellState();
+	const { layout, domain, codeTermOpen, busy } = useWorkspaceShellSelector(useShallow(selectWorkspaceContent));
 	const { client, ensureClient, hub, recentTerminals } = useWorkspaceRuntime();
 	useEffect(() => {
 		if (!client) ensureClient();
@@ -352,7 +354,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	const agents = useMemo(
 		() =>
 			railAgents(snapshot.nodes, placeFor, whereOf).map((item) =>
-				item.agent && agentCtrl.unreadAgents.has(item.key) ? { ...item, unread: true } : item,
+				agentCtrl.unreadAgents.has(item.key) ? { ...item, unread: true } : item,
 			),
 		[snapshot, railNodes, placeFor, whereOf, agentCtrl.unreadAgents],
 	);
@@ -478,7 +480,6 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 		archiveAgent: agentCtrl.archiveAgent,
 		cancelSpawningTab: agentCtrl.cancelSpawningTab,
 		clearAgentUnread: agentCtrl.clearAgentUnread,
-		setUnreadAgents: agentCtrl.setUnreadAgents,
 		setPicked,
 		pushBrowserConsoleError: surfaces.pushBrowserConsoleError,
 		nodeClient,
@@ -632,7 +633,11 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 		return onlyGroup ? onlyGroup.tabOrder.map((id) => workspace.tabs[id]).filter((tab): tab is WorkspaceTab => tab !== undefined) : [];
 	})();
 	const isSingleGroupCode =
-		domain === "agents" && layout.majorMode === "code" && Boolean(workspace) && Object.keys(workspace!.groups).length === 1;
+		domain === "agents" &&
+		layout.majorMode === "code" &&
+		Boolean(workspace) &&
+		Object.keys(workspace!.groups).length === 1 &&
+		activeWorkspaceTab?.kind !== "terminal";
 
 	const companionSessions = buildCompanionSessions(ready, place, placeFor, whereOf);
 	const desktopSidebarNodes = buildDesktopSidebarNodes(snapshot, client);
@@ -692,21 +697,13 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 							}}
 							onClosePane={(key) => {
 								const found = terminalCtrl.paneTabOf(key);
-								if (!found) return;
-								if (found.agentId) hub.get(found.node).update(found.place, (current) => closeTab(current, found.tabId));
-								else if (found.terminalId) terminalCtrl.closePaneOf(found.node, found.place, found.tabId, found.terminalId);
+								if (found?.agentId) hub.get(found.node).update(found.place, (current) => closeTab(current, found.tabId));
 							}}
 							onKillAgentOrTerminal={(key, confirm) => {
 								const agent = agentMap.get(key);
 								if (!agent) return;
-								if (agent.agent) {
-									if (confirm) shell.setKilling({ node: agent.node.info.id, agent: agent.agent });
-									else void shell.runOptimistic(() => client!.stopAgent(agent.node.info.id, agent.agent!.agentId));
-									return;
-								}
-								if (!agent.terminal) return;
-								if (confirm) shell.setKilling({ node: agent.node.info.id, terminal: agent.terminal });
-								else void shell.runOptimistic(() => client!.killTerminal(agent.node.info.id, agent.terminal!.terminalId));
+								if (confirm) shell.setKilling({ node: agent.node.info.id, agent: agent.agent });
+								else void shell.runOptimistic(() => client!.stopAgent(agent.node.info.id, agent.agent.agentId));
 							}}
 							onOpenWorkspaceChatroom={cmd.handleOpenWorkspaceChatroom}
 						/>

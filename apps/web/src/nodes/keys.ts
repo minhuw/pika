@@ -93,7 +93,7 @@ export const ACTIONS: readonly ActionSpec[] = [
 	{ id: "highlights.toggle", label: "Show or hide the Highlights card", group: "General", mac: ["Cmd+Ctrl+H"], other: ["Ctrl+Shift+Alt+H"], terminal: true, text: true },
 	{ id: "rail.filter", label: "Filter the agent list", group: "Agents", mac: ["Cmd+Alt+F"], other: ["Ctrl+Shift+Alt+F"], terminal: true, text: true },
 	{ id: "rail.find", label: "Filter the agent list (in the list)", group: "Agents", mac: ["/"], other: ["/"], terminal: false, text: false, only: "rail" },
-	{ id: "rail.rename", label: "Rename the agent, project, or checkout", group: "Agents", mac: ["F2"], other: ["F2"], terminal: false, text: false, only: "rail" },
+	{ id: "rail.rename", label: "Rename the project or checkout", group: "Agents", mac: ["F2"], other: ["F2"], terminal: false, text: false, only: "rail" },
 	{ id: "rail.remove", label: "Remove the checkout from Workspace, or the worktree", group: "Agents", mac: ["Delete", "Backspace"], other: ["Delete", "Backspace"], terminal: false, text: false, only: "rail" },
 	{ id: "pane.next", label: "Next agent in the list", group: "Panes", mac: ["Cmd+Ctrl+ArrowDown"], other: ["Ctrl+Shift+ArrowDown"], terminal: true, text: true },
 	{ id: "pane.previous", label: "Previous agent in the list", group: "Panes", mac: ["Cmd+Ctrl+ArrowUp"], other: ["Ctrl+Shift+ArrowUp"], terminal: true, text: true },

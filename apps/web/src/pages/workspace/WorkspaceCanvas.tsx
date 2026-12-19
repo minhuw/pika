@@ -30,7 +30,9 @@ import type { BotsWorkspaceController } from "./useBotsWorkspace";
 import { EMPTY_MODEL_PROVIDERS } from "./useNodeWorkspaceHooks";
 import type { useSurfaceModes } from "./useSurfaceModes";
 import type { useTerminalPaneActions } from "./useTerminalPaneActions";
-import { useWorkspaceShell, useWorkspaceShellState } from "./WorkspaceContext";
+import { selectWorkspaceCanvas } from "./shellSelectors";
+import { useWorkspaceShell, useWorkspaceShellSelector } from "./WorkspaceContext";
+import { useShallow } from "zustand/react/shallow";
 import { NodeGate } from "./WorkspaceSidebars";
 
 /** Shared non-node workspace domain canvases (`pika`, `fleet`, `chatrooms`) reused by connected & fallback shells. */
@@ -189,7 +191,7 @@ export interface WorkspaceMainCanvasProps {
 /** Active canvas surface across Pika Archive, Chatrooms, Conversations, and Agents studio modes. */
 export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 	const shell = useWorkspaceShell();
-	const { domain, layout, pikaSection, codeTermOpen, actionError, actionErrorRequestId } = useWorkspaceShellState();
+	const { domain, layout, pikaSection, codeTermOpen, actionError, actionErrorRequestId } = useWorkspaceShellSelector(useShallow(selectWorkspaceCanvas));
 	const {
 		client,
 		snapshot,
@@ -568,6 +570,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 							onNewTerminal={terminalCtrl.newCodeDrawerTerminal}
 							onClose={() => shell.setCodeTermOpen(false)}
 							onLayout={onLayout}
+							{...(terminalCtrl.actions?.renamePane ? { onRename: terminalCtrl.actions.renamePane } : {})}
 						/>
 					)}
 				</div>

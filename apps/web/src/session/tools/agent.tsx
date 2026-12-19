@@ -1,3 +1,4 @@
+import { KindBullet } from "../../components/KindBullet";
 import { PikaLink as Link } from "../../components/PikaLink";
 import { CodeBlock, OutputBlock } from "../../components/code";
 import { Markdown } from "../../components/Markdown";
@@ -5,7 +6,6 @@ import { ModelMark } from "../../components/ModelName";
 import { Pill, Toggle } from "../../components/ui";
 import { formatCount, formatDuration, totalTokens } from "../../lib/format";
 import { bareModelOf } from "../../lib/model";
-import { KindBullet } from "../../trace/parts";
 import { useSessionSlots, useSessionView } from "../context";
 import { argString, okResult, PendingResult, resultText, type ToolRenderProps } from "./shared";
 

@@ -53,7 +53,7 @@ const menuIds = (entries: readonly MenuEntry[], markSub = false) =>
 const findEntry = (entries: readonly MenuEntry[], id: string) => menuItems(entries).find((e) => e.id === id);
 
 describe("the rail's menus as data", () => {
-	const agentRun = { focus: noop, rename: noop, markRead: noop, markUnread: noop, split: noop, restart: noop, copyCwd: noop, copySessionId: noop, closePane: noop, kill: noop, remove: noop };
+	const agentRun = { focus: noop, copyCwd: noop, copySessionId: noop, closePane: noop, kill: noop };
 	const checkoutRun = { rename: noop, settings: noop, reveal: noop, copyPath: noop, keep: noop, hide: noop };
 	const worktreeRun = { newTerminal: noop, newAgent: noop, newRpcAgent: noop, reveal: noop, copyPath: noop, copyBranch: noop, remove: noop };
 	const projectRun = { newWorktree: noop, rename: noop, fold: noop, copyRepository: noop };
@@ -63,18 +63,20 @@ describe("the rail's menus as data", () => {
 	const clone = gitCheckout("b", `${DEFAULT_HOME}/src/repo`);
 	const bare = gitCheckout("c", "/srv/repo.git", { worktrees: [worktree("/srv/repo-fix", "fix")] });
 	const notes = folderCheckout("d", `${DEFAULT_HOME}/notes`);
-	const baseAgent = { nodeName: "mac", exited: false, hasPane: true, unread: false, section: "working" as const, sessionId: "s1", connected: true };
+	const baseAgent = { nodeName: "mac", exited: false, hasPane: true, section: "working" as const, sessionId: "s1", connected: true };
 	const baseNode = { nodeName: "mac", connected: true, pinned: true, foldable: false, folded: false };
 	const checkoutState = { nodeName: "mac", connected: true, checkout: repo, configured: false };
 	const projectState = { nodeName: "mac", connected: true, persisted: true, collapsed: false, repository: "https://github.com/me/repo", worktreeFrom: [{ checkout: repo, label: "~/repo" }] };
 
-	it("offers a live agent focus, rename, unread, splits, copies, close and kill; an exited one restart and remove", () => {
-		expect(menuIds(agentMenu(baseAgent, agentRun))).toEqual(["focus", "rename", "mark-unread", "|", "split-right", "split-down", "|", "copy-cwd", "copy-session", "|", "close-pane", "kill"]);
-		expect(findEntry(agentMenu(baseAgent, agentRun), "kill")).toMatchObject({ label: "Kill…", danger: true });
-		expect(findEntry(agentMenu({ ...baseAgent, section: "quiet" }, agentRun), "kill")).toMatchObject({ label: "Kill" });
-		expect(menuIds(agentMenu({ ...baseAgent, unread: true }, agentRun))).toContain("mark-read");
+	it("offers a live agent focus, copies, close and stop; an exited one only focus and copies", () => {
+		expect(menuIds(agentMenu(baseAgent, agentRun))).toEqual(["focus", "|", "copy-cwd", "copy-session", "|", "close-pane", "kill"]);
+		expect(findEntry(agentMenu(baseAgent, agentRun), "kill")).toMatchObject({ label: "Stop…", danger: true });
+		expect(findEntry(agentMenu({ ...baseAgent, section: "quiet" }, agentRun), "kill")).toMatchObject({ label: "Stop" });
 		const { sessionId: _, ...noSession } = baseAgent;
-		expect(menuIds(agentMenu({ ...noSession, exited: true, hasPane: false }, agentRun))).toEqual(["focus", "rename", "|", "restart", "|", "copy-cwd", "|", "remove"]);
+		const exited = menuIds(agentMenu({ ...noSession, exited: true, hasPane: false }, agentRun));
+		expect(exited).toEqual(["focus", "|", "copy-cwd"]);
+		for (const dead of ["rename", "mark-read", "mark-unread", "split-right", "split-down", "restart", "remove"]) expect(exited).not.toContain(dead);
+		expect(menuIds(agentMenu({ ...baseAgent, archived: false }, { ...agentRun, archive: noop, deleteAgent: noop }))).toEqual(["focus", "|", "copy-cwd", "copy-session", "|", "close-pane", "archive", "kill", "delete"]);
 	});
 
 	it("gives a project heading its worktree, rename, folding, and repository URL; with one checkout, the checkout's items too", () => {

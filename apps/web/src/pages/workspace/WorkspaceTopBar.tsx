@@ -28,7 +28,9 @@ import { AgentStatusBadge, markLabel, type PaneMark, paneMark, StatusGlyph } fro
 import type { useAgentWorkspaceActions } from "./useAgentWorkspaceActions";
 import type { useSurfaceModes } from "./useSurfaceModes";
 import type { useTerminalPaneActions } from "./useTerminalPaneActions";
-import { useWorkspaceShell, useWorkspaceShellState } from "./WorkspaceContext";
+import { selectWorkspaceActivityRail, selectWorkspaceTopBar } from "./shellSelectors";
+import { useWorkspaceShell, useWorkspaceShellSelector } from "./WorkspaceContext";
+import { useShallow } from "zustand/react/shallow";
 
 export interface WorkspaceActivityRailProps {
 	snapshot: NodesSnapshot;
@@ -54,7 +56,7 @@ export function WorkspaceActivityRail({
 	onSelectDomain,
 }: WorkspaceActivityRailProps) {
 	const shell = useWorkspaceShell();
-	const { domain, clientSettingsSection } = useWorkspaceShellState();
+	const { domain, clientSettingsSection } = useWorkspaceShellSelector(useShallow(selectWorkspaceActivityRail));
 	return (
 		<ActivityRail
 			domain={domain}
@@ -111,7 +113,7 @@ export interface WorkspaceTopBarProps {
 
 export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 	const shell = useWorkspaceShell();
-	const { domain, layout, pikaSection, modeSwitcherOpen, codeTermOpen, busy } = useWorkspaceShellState();
+	const { domain, layout, pikaSection, modeSwitcherOpen, codeTermOpen, busy } = useWorkspaceShellSelector(useShallow(selectWorkspaceTopBar));
 	const {
 		client,
 		darwinDesktop,

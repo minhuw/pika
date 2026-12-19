@@ -127,6 +127,20 @@ async function mountPhase2Workspace() {
 					return ok({ rtcId: "rtc-1", generation: 1, desktopCapability: "control" });
 				case "rtc.control":
 					return ok({ mode: msg.mode, leaseHolder: msg.mode === "interactive" ? "owner" : undefined });
+				case "term.create": {
+					const created = baseTerminal("t-main", { title: "zsh", cwd: msg.cwd ?? REPO, pid: 9002, argv: ["/bin/zsh"], checkoutId: CHECKOUT_ID, worktreePath: REPO });
+					terminals.push(created);
+					return ok({ terminal: created });
+				}
+				case "term.rename": {
+					const target = terminals.find((t) => t.terminalId === msg.terminalId);
+					if (!target) return ok({});
+					const updated = { ...target, ...(msg.label ? { label: msg.label } : {}) };
+					if (msg.label === null) delete updated.label;
+					const idx = terminals.findIndex((t) => t.terminalId === msg.terminalId);
+					if (idx >= 0) terminals[idx] = updated;
+					return ok({ terminal: updated });
+				}
 			}
 		},
 	});
@@ -260,12 +274,30 @@ describe("Phase 2 Full Studio Wiring in Workspace", () => {
 		await waitForPrompt(ctx.rpcCalls, "ag-2", (msg) => msg.includes("Validate null token before parsing"));
 		await waitGone("[data-review-comments-card]");
 
-		// Collapsible bottom Xterm drawer reusing existing terminal `t-1`
+		// Collapsible bottom Xterm drawer reusing existing terminal `t-1`, with inline Rename
 		expect(q("[data-code-terminal-drawer]")).toBeNull();
 		fireEvent.click(q("[data-workspace-bar] [data-toggle-code-terminal]")!);
 		const drawer = await waitForEl("[data-code-terminal-drawer]");
 		expect(drawer.className).toContain("h-[180px]");
 		expect(q('[data-code-terminal-slot="t-1"]', drawer)).not.toBeNull();
+		fireEvent.click(q("[data-code-terminal-rename]", drawer)!);
+		const drawerRenameInput = await waitForEl<HTMLInputElement>("[data-inline-rename]", drawer);
+		fireEvent.change(drawerRenameInput, { target: { value: "Dev Server" } });
+		fireEvent.keyDown(drawerRenameInput, { key: "Enter" });
+		await waitFor(() => {
+			expect(ctx.rpcCalls.some((m) => m.type === "term.rename" && m.terminalId === "t-1" && m.label === "Dev Server")).toBe(true);
+			expect(drawer.textContent).toContain("Dev Server");
+		});
+
+		// Main-pane terminal in Code mode shows TabStrip without duplicate CodeTopTabs (single-home Surface Ownership)
+		fireEvent.keyDown(window, { key: "`", ctrlKey: true, shiftKey: true });
+		await waitFor(() => {
+			expect(q("[data-tab-strip]")).not.toBeNull();
+			expect(q("[data-code-top-tabs]")).toBeNull();
+		});
+		// Close drawer so rest of flow continues cleanly
+		fireEvent.click(q("[data-code-terminal-close]", drawer)!);
+		await waitGone("[data-code-terminal-drawer]");
 
 		// Collapse and re-open CompanionAgentPane via top strip
 		fireEvent.click(q("[data-workspace-bar] [data-toggle-companion]")!);

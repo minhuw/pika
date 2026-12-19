@@ -24,12 +24,14 @@ import { listConversations } from "../../nodes/workspace/ConversationsView";
 import { DevLatencyHud } from "../../nodes/workspace/DevLatencyHud";
 import { addTab, agentTab, closeTab, fileTab } from "../../nodes/workspace/model";
 import { placeKey, placePath, type RailNode, worktreeCards } from "../../nodes/workspace/places";
-import { agentMark, paneMark } from "../../nodes/workspace/status";
+import { agentMark } from "../../nodes/workspace/status";
 import { OTHER, type WorkspaceHub } from "../../nodes/workspace/store";
 import { CreateWorkspaceDialog, DeleteWorkspaceDialog, RenameWorkspaceDialog } from "../../nodes/workspace/WorkspaceDialogs";
 import { agentWorkspaceUrl, closeAgentTabInWorkspace, workspaceUrl } from "./store";
 import { EMPTY_MODEL_PROVIDERS, type NotificationPermissionState } from "./useNodeWorkspaceHooks";
-import { useWorkspaceShell, useWorkspaceShellState } from "./WorkspaceContext";
+import { selectClientSettingsOverlay, selectWorkspaceDialogs } from "./shellSelectors";
+import { useWorkspaceShell, useWorkspaceShellSelector } from "./WorkspaceContext";
+import { useShallow } from "zustand/react/shallow";
 
 export interface FolderPickerPropsResult {
 	nodeName: string;
@@ -69,7 +71,7 @@ export function ClientSettingsOverlay({
 	signOut,
 }: ClientSettingsOverlayProps) {
 	const shell = useWorkspaceShell();
-	const { clientSettingsSection, settingsDirectNodeId } = useWorkspaceShellState();
+	const { clientSettingsSection, settingsDirectNodeId } = useWorkspaceShellSelector(useShallow(selectClientSettingsOverlay));
 	if (!clientSettingsSection) return null;
 	return (
 		<ClientSettingsView
@@ -147,7 +149,6 @@ export interface WorkspaceDialogsLayerProps extends ClientSettingsOverlayProps {
 /** Modal, dialog, popover, toast, and dev HUD layer extracted out of `NodesWorkspace`. */
 export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 	const shell = useWorkspaceShell();
-	const state = useWorkspaceShellState();
 	const {
 		api,
 		client,
@@ -203,24 +204,21 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 		addNodeOpen,
 		notice,
 		busy,
-	} = state;
+	} = useWorkspaceShellSelector(useShallow(selectWorkspaceDialogs));
 
 	const multiNode = props.snapshot.nodes.length > 1;
 	const quickOpenThreads = useMemo<QuickOpenThreadItem[]>(() => {
 		if (!quickOpen) return [];
 		const items: QuickOpenThreadItem[] = [];
 		for (const item of agentMap.values()) {
-			const updatedAt = item.agent
-				? item.agent.updatedAt ?? item.agent.createdAt ?? 0
-				: item.terminal?.createdAt ?? 0;
 			items.push({
 				key: item.key,
-				id: item.agent ? item.agent.agentId : item.terminal!.terminalId,
-				label: item.agent ? agentLabel(item.agent) : paneLabel(item.terminal!),
+				id: item.agent.agentId,
+				label: agentLabel(item.agent),
 				...(item.where ? { subtitle: item.where } : {}),
 				...(multiNode ? { nodeName: item.node.info.name } : {}),
-				mark: item.agent ? agentMark(item.agent) : paneMark(item.terminal!),
-				updatedAt,
+				mark: agentMark(item.agent),
+				updatedAt: item.agent.updatedAt ?? item.agent.createdAt ?? 0,
 			});
 		}
 		items.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
@@ -265,7 +263,7 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 						? {
 								onPick: (path: string) => {
 									shell.setQuickOpen(false);
-									if (state.domain !== "agents") {
+									if (shell.getState().domain !== "agents") {
 										shell.setDomain("agents");
 										shell.setLayout({ domain: "agents" });
 									}

@@ -24,7 +24,7 @@ import { NodeClientsPanel } from "../../nodes/NodeClientsPanel";
 import { NodeDiagnosticsModal } from "../../nodes/NodeDiagnosticsModal";
 import { useOptionalWorkspaceRuntime } from "../../nodes/runtime";
 import { DismissibleNotice, errorMessage, SettingRow, SettingsDisclosure } from "../../nodes/workspace/settingsPrimitives";
-import type { SettingsWorkspaceContext } from "../../pages/Settings";
+import type { SettingsWorkspaceContext } from "./SettingsSections";
 import { Icon } from "../icons";
 import { MAGPIE_SETTINGS_KEY } from "../MagpieSettingsSection";
 import { Callout, cx, EmptyState, ErrorState, Pill, SkeletonLines, Switch } from "../ui";

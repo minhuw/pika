@@ -1,5 +1,5 @@
 import type { SessionTrace, TraceRecord } from "../lib/types";
-import { parseToolName } from "../session/tools/registry";
+import { parseToolName } from "../session/tools/shared";
 import type { Interval } from "./axis";
 import { childSpan, FAMILIES, recordDuration, recordFamily, recordSpan, toolName, type Family } from "./kinds";
 import { childrenOf } from "./rows";

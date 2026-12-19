@@ -11,6 +11,7 @@ import { MagpieSettingsSection } from "../../components/MagpieSettingsSection";
 import { AccountSessionsSection } from "../../components/settings/AccountSessionsSection";
 import { NodesSettingsSection } from "../../components/settings/NodesSettingsSection";
 import { SessionDefaultsSection } from "../../components/settings/SessionDefaultsSection";
+import { AppearanceSection, DirectProvidersSection, PublishingDataSection, type SettingsWorkspaceContext } from "../../components/settings/SettingsSections";
 import { Callout, cx, Pill, SkeletonLines, Switch } from "../../components/ui";
 import { Button } from "../../components/ui-shadcn/button";
 import { Input } from "../../components/ui-shadcn/input";
@@ -18,7 +19,6 @@ import { ToggleGroup, ToggleGroupItem } from "../../components/ui-shadcn/toggle-
 import { useCopyFeedback } from "../../lib/clipboard";
 import { type DesktopLocalNodePolicy, type DesktopLocalNodeStatus, describeLocalNodeLinkIssue, type PikaDesktopBridge, useDesktop } from "../../lib/desktop";
 import { useHealth } from "../../lib/relay";
-import { AppearanceSection, DirectProvidersSection, PublishingDataSection, type SettingsWorkspaceContext } from "../../pages/Settings";
 import { KeysHelpContent } from "../KeysHelp";
 import type { Renderer } from "../renderer";
 import { errorMessage, SettingRow, SettingsDisclosure } from "../workspace/settingsPrimitives";

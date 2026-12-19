@@ -73,27 +73,19 @@ function pickOrSubmenu<T>(
 export interface AgentMenuState extends NodeConn {
 	exited: boolean;
 	hasPane: boolean;
-	unread: boolean;
 	section: Section;
 	sessionId?: string;
 	archived?: boolean;
-	isRpc?: boolean;
 	workspaceId?: string | null;
 	workspaces?: readonly WorkspaceSummary[];
 }
 
 export interface AgentMenuActions {
 	focus: () => void;
-	rename: () => void;
-	markRead: () => void;
-	markUnread: () => void;
-	split: (direction: "row" | "column") => void;
-	restart: () => void;
 	copyCwd: () => void;
 	copySessionId: () => void;
 	closePane: () => void;
 	kill: () => void;
-	remove: () => void;
 	archive?: () => void;
 	deleteAgent?: () => void;
 	openBrowser?: () => void;
@@ -123,47 +115,21 @@ export function agentMenu(state: AgentMenuState, run: AgentMenuActions): MenuEnt
 		copyItem("copy-cwd", "Copy Working Directory", run.copyCwd),
 		state.sessionId !== undefined && copyItem("copy-session", "Copy Session ID", run.copySessionId),
 	];
-	if (state.isRpc) {
-		const workspaceSubmenu = run.assignWorkspace
-			? workspaceAssignSubmenu(state.workspaces ?? [], state.workspaceId, run.assignWorkspace, run.createWorkspace)
-			: [];
-		return groups(
-			[
-				item("focus", "Focus", run.focus, { icon: "sparkle" }),
-				on && run.openBrowser && item("open-browser", "Open BrowserTab", run.openBrowser, { icon: "folder" }),
-				workspaceSubmenu.length > 0 && item("move-workspace", "Move to Workspace", () => {}, { icon: "folder", submenu: workspaceSubmenu }),
-			],
-			copyGroup,
-			[
-				on && state.hasPane && item("close-pane", "Close Tab", run.closePane, { icon: "close" }),
-				on && run.archive && item("archive", state.archived ? "Unarchive" : "Archive", run.archive, { icon: "fold" }),
-				on && live && item("kill", killNeedsConfirm(state.section) ? "Stop…" : "Stop", run.kill, { danger: true, icon: "kill" }),
-				run.deleteAgent && item("delete", "Delete Session…", run.deleteAgent, { danger: true, icon: "trash" }),
-			],
-			[offlineNote(on, state.nodeName)],
-		);
-	}
+	const workspaceSubmenu = run.assignWorkspace
+		? workspaceAssignSubmenu(state.workspaces ?? [], state.workspaceId, run.assignWorkspace, run.createWorkspace)
+		: [];
 	return groups(
 		[
-			item("focus", "Focus", run.focus, { icon: "terminal" }),
-			on && item("rename", "Rename…", run.rename, { icon: "pencil", ...shortcut("rail.rename") }),
-			on &&
-				(state.unread
-					? item("mark-read", "Mark as Read", run.markRead, { icon: "check" })
-					: live && item("mark-unread", "Mark as Unread", run.markUnread, { icon: "unread" })),
-		],
-		[
-			on && live && state.hasPane && item("split-right", "Split Right", () => run.split("row"), { icon: "split-right" }),
-			on && live && state.hasPane && item("split-down", "Split Down", () => run.split("column"), { icon: "split-down" }),
-			on && state.exited && item("restart", "Restart", run.restart, { icon: "restart" }),
+			item("focus", "Focus", run.focus, { icon: "sparkle" }),
+			on && run.openBrowser && item("open-browser", "Open BrowserTab", run.openBrowser, { icon: "folder" }),
+			workspaceSubmenu.length > 0 && item("move-workspace", "Move to Workspace", () => {}, { icon: "folder", submenu: workspaceSubmenu }),
 		],
 		copyGroup,
 		[
-			on && live && state.hasPane && item("close-pane", "Close Pane", run.closePane, { icon: "close" }),
-			on &&
-				(live
-					? item("kill", killNeedsConfirm(state.section) ? "Kill…" : "Kill", run.kill, { danger: true, icon: "kill" })
-					: item("remove", "Remove", run.remove, { danger: true, icon: "trash" })),
+			on && state.hasPane && item("close-pane", "Close Tab", run.closePane, { icon: "close" }),
+			on && run.archive && item("archive", state.archived ? "Unarchive" : "Archive", run.archive, { icon: "fold" }),
+			on && live && item("kill", killNeedsConfirm(state.section) ? "Stop…" : "Stop", run.kill, { danger: true, icon: "kill" }),
+			run.deleteAgent && item("delete", "Delete Session…", run.deleteAgent, { danger: true, icon: "trash" }),
 		],
 		[offlineNote(on, state.nodeName)],
 	);

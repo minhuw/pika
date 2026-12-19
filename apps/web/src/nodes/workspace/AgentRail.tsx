@@ -1,6 +1,6 @@
 import {
 	Bell, BookMarked, ChevronDown, ChevronRight, Ellipsis, Folder, FolderPlus, GitBranch, Layers,
-	MessageSquare, Monitor, Plus, SquarePen, Trash2, X,
+	MessageSquare, Monitor, Plus, SquarePen, X,
 } from "lucide-react";
 import {
 	useCallback, useEffect, useMemo, useRef, useState,
@@ -15,7 +15,7 @@ import type { WorkspaceSummary } from "../../lib/types";
 import { InlineRename } from "../chrome/InlineRename";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
-import { agentLabel, homePath, paneLabel, paneSession, type NodeView } from "../client";
+import { agentLabel, homePath, type NodeView } from "../client";
 import { sanitize, type AgentInfo, type Checkout, type TerminalInfo } from "../contract";
 import { actionShortcut, type PageCommands } from "../keys";
 import {
@@ -61,8 +61,7 @@ export type { AgentGroupBy } from "./agent-grouping";
 export interface RailAgent {
 	key: string;
 	node: NodeView;
-	terminal?: TerminalInfo;
-	agent?: AgentInfo;
+	agent: AgentInfo;
 	unread?: boolean;
 	place: string;
 	where?: string;
@@ -82,11 +81,10 @@ export interface RailPrefs {
 	folded: string[];
 }
 
-const railItemLabel = (item: RailAgent): string => (item.agent ? agentLabel(item.agent) : paneLabel(item.terminal!));
-const railItemCwd = (item: RailAgent): string => (item.agent ? sanitize(item.agent.cwd) : paneSession(item.terminal!).cwd);
-const railItemExited = (item: RailAgent): boolean => (item.agent ? item.agent.runState === "hibernated" || Boolean(item.agent.exited) : Boolean(item.terminal?.exited));
-const railItemId = (item: RailAgent): string => (item.agent ? `agent:${item.agent.agentId}` : item.terminal!.terminalId);
-const railItemTarget = (item: RailAgent): TerminalInfo | AgentInfo => item.agent ?? item.terminal!;
+const railItemLabel = (item: RailAgent): string => agentLabel(item.agent);
+const railItemCwd = (item: RailAgent): string => sanitize(item.agent.cwd);
+const railItemExited = (item: RailAgent): boolean => item.agent.runState === "hibernated" || Boolean(item.agent.exited);
+const railItemId = (item: RailAgent): string => `agent:${item.agent.agentId}`;
 
 export function useInbox(agents: readonly RailAgent[], selected: string | undefined, hovering: boolean): Inbox {
 	const tracker = useRef(new InboxTracker());
@@ -94,9 +92,7 @@ export function useInbox(agents: readonly RailAgent[], selected: string | undefi
 	const [tick, setTick] = useState(0);
 	const observed = useMemo(() => {
 		const now = Date.now();
-		const entries: InboxEntry[] = agents.map((item) =>
-			item.agent ? { key: item.key, agent: item.agent, ...(item.unread ? { unread: true } : {}) } : { key: item.key, terminal: item.terminal! },
-		);
+		const entries: InboxEntry[] = agents.map((item) => ({ key: item.key, agent: item.agent, ...(item.unread ? { unread: true } : {}) }));
 		const { placements, nextAt } = tracker.current.observe(entries, now, selected);
 		return { placements, nextAt, layout: layoutInbox(entries, placements), now };
 	}, [agents, selected, tick]);
@@ -214,11 +210,6 @@ export interface RailOps {
 	keepCheckout: (node: string, checkout: Checkout) => void;
 	hideCheckout: (node: string, checkout: Checkout) => void;
 	removeWorktree: (node: string, checkout: Checkout, worktree: RailWorktree) => void;
-	renameAgent: (key: string, label: string | null) => void;
-	markRead: (key: string) => void;
-	markUnread: (key: string) => void;
-	split: (key: string, direction: "row" | "column") => void;
-	restart: (key: string) => void;
 	repair: (node: string) => void;
 }
 
@@ -292,30 +283,27 @@ export function AgentRail(props: AgentRailProps) {
 		const node = item.node.info.id;
 		const exited = railItemExited(item);
 		const section = inbox.placements.get(key)?.section ?? "quiet";
-		const sessionId = agent ? agent.sessionId : undefined;
+		const sessionId = agent.sessionId;
 		const hasPane = canClosePane(key);
-		const currentWorkspaceId = agent ? effectiveWorkspaceId(item, agentWorkspaceOverrides) : null;
-		const assignWorkspace = agent && onAssignAgentWorkspace ? (wid: string | null) => onAssignAgentWorkspace(node, agent.agentId, wid) : undefined;
+		const currentWorkspaceId = effectiveWorkspaceId(item, agentWorkspaceOverrides);
+		const assignWorkspace = onAssignAgentWorkspace ? (wid: string | null) => onAssignAgentWorkspace(node, agent.agentId, wid) : undefined;
 		const items: MenuEntry[] = ops
 			? agentMenu(
 					{
 						nodeName: item.node.info.name, exited, hasPane, section, connected: connected(node),
-						unread: Boolean(agent ? item.unread : item.terminal?.unread),
-						...opt({ sessionId: sessionId ? sanitize(sessionId) : undefined, archived: agent?.archived }),
-						...(agent ? { isRpc: true, workspaceId: currentWorkspaceId, workspaces: workspaces ?? [] } : {}),
+						...opt({ sessionId: sessionId ? sanitize(sessionId) : undefined, archived: agent.archived }),
+						workspaceId: currentWorkspaceId, workspaces: workspaces ?? [],
 					},
 					{
-						focus: () => onAgent(key), rename: () => setRenaming(key),
-						markRead: () => ops.markRead(key), markUnread: () => ops.markUnread(key),
-						split: (dir) => ops.split(key, dir), restart: () => ops.restart(key),
+						focus: () => onAgent(key),
 						copyCwd: copy(cwd), copySessionId: copy(sanitize(sessionId)),
-						closePane: () => onClosePane(key), kill: () => onKill(key, killNeedsConfirm(section)), remove: () => onKill(key, false),
+						closePane: () => onClosePane(key), kill: () => onKill(key, killNeedsConfirm(section)),
 						...opt({
-							archive: agent && ops.archiveAgent ? () => ops.archiveAgent!(node, agent.agentId, !agent.archived) : undefined,
-							deleteAgent: agent && ops.deleteAgent ? () => ops.deleteAgent!(node, agent) : undefined,
-							openBrowser: agent && ops.openBrowser ? () => ops.openBrowser!(node, agent.agentId) : undefined,
+							archive: ops.archiveAgent ? () => ops.archiveAgent!(node, agent.agentId, !agent.archived) : undefined,
+							deleteAgent: ops.deleteAgent ? () => ops.deleteAgent!(node, agent) : undefined,
+							openBrowser: ops.openBrowser ? () => ops.openBrowser!(node, agent.agentId) : undefined,
 							assignWorkspace,
-							createWorkspace: agent ? onCreateWorkspace : undefined,
+							createWorkspace: onCreateWorkspace,
 						}),
 					},
 				)
@@ -557,7 +545,7 @@ export function AgentRail(props: AgentRailProps) {
 				for (const view of nodes) nextFolded.add(`machine:${view.info.id}`);
 			} else if (prefs.view === "directory") {
 				for (const agent of agents.values()) {
-					const raw = agent.agent ? sanitize(agent.agent.cwd) : sanitize(agent.terminal?.cwd ?? "");
+					const raw = sanitize(agent.agent.cwd);
 					nextFolded.add(`dir:${agent.node.info.id}\n${raw.replace(/\/+$/, "") || "/"}`);
 				}
 			} else if (prefs.view === "project") {
@@ -627,7 +615,6 @@ export function AgentRail(props: AgentRailProps) {
 	const commitRename = (row: string, name: string | null) => {
 		setRenaming(undefined);
 		if (!ops) return;
-		if (agents.has(row)) return ops.renameAgent(row, name);
 		const checkoutOfHeading = row.endsWith("\ncheckout");
 		const parsed = parseRow(checkoutOfHeading ? row.slice(0, -"\ncheckout".length) : row);
 		if (!parsed) return;
@@ -649,11 +636,7 @@ export function AgentRail(props: AgentRailProps) {
 			const row = focusedRow();
 			const id = row?.dataset.sidebarRow;
 			if (!row || !id || !ops) return false;
-			if (row.hasAttribute("data-agent-row")) {
-				const item = agents.get(id);
-				if (!item || item.agent || !connected(item.node.info.id)) return false;
-				return setRenaming(id);
-			}
+			if (row.hasAttribute("data-agent-row")) return false;
 			const parsed = parseRow(id);
 			if (!parsed || parsed.kind === "place" || !connected(parsed.node)) return false;
 			if (parsed.kind === "project") {
@@ -1104,7 +1087,7 @@ function PinnedNeedsYou(props: ViewProps) {
 					const agent = agents.get(key);
 					const placement = inbox.placements.get(key);
 					if (!agent || !placement) return null;
-					const target = railItemTarget(agent);
+					const target = agent.agent;
 					const current = key === selected;
 					const attention = attentionText(target, placement, inbox.now) ?? NEED_LABELS[needKind(target)];
 					const tag = multiNode ? agent.node.info.name : compactProjectTag(agent);
@@ -1975,14 +1958,13 @@ function StatusSlot({ placement, now }: { placement: Placement; now: number }) {
 
 type RowIndent = "flat" | "project" | "worktree";
 const ROW_INDENT_CLASS: Record<RowIndent, string> = { flat: "px-2", project: "px-2", worktree: "pr-2 pl-5" };
-const RENAME_INDENT_CLASS: Record<RowIndent, string> = { flat: "left-[28px]", project: "left-[28px]", worktree: "left-[40px]" };
 
 function AgentRow({
 	agent, placement, parent, indent, showNodeBadge = false, secondaryTag, inbox, selected, homeOf, onAgent,
-	canClosePane, onClosePane, onKill, onRowMenu, onSchedulePrefetch, onCancelPrefetch, ops, renaming, setRenaming,
+	canClosePane, onClosePane, onKill, onRowMenu, onSchedulePrefetch, onCancelPrefetch, ops,
 }: ViewProps & { agent: RailAgent; placement: Placement; parent: string; indent: RowIndent; showNodeBadge?: boolean | undefined; secondaryTag?: string | undefined }) {
 	const { node, key } = agent;
-	const target = railItemTarget(agent);
+	const target = agent.agent;
 	const rowId = railItemId(agent);
 	const exited = railItemExited(agent);
 	const state = nodeLinkState(node);
@@ -1994,9 +1976,9 @@ function AgentRow({
 	const nodeLabel = state !== "online" ? `${node.info.name} (${NODE_STATE_LABELS[state]})` : node.info.name;
 	const tooltipText = [attention, agent.where, nodeLabel, homePath(railItemCwd(agent), homeOf(node.info.id))].filter(Boolean).join(" · ");
 	const closable = canClosePane(key);
-	const showKillAction = !closable && (!agent.agent || !exited);
-	const scheduleThis = agent.agent && state === "online" ? () => onSchedulePrefetch?.(node.info.id, agent.agent!.agentId) : undefined;
-	const cancelThis = agent.agent ? onCancelPrefetch : undefined;
+	const showKillAction = !closable && !exited;
+	const scheduleThis = state === "online" ? () => onSchedulePrefetch?.(node.info.id, agent.agent.agentId) : undefined;
+	const cancelThis = onCancelPrefetch;
 
 	return (
 		<li className="ws-row group relative" data-terminal={rowId} data-pane-state={mark} data-section={placement.section}>
@@ -2015,25 +1997,13 @@ function AgentRow({
 				{...(state !== "online" ? { "data-row-node-state": state } : {})}
 			>
 				<ThreadGlyph mark={mark} unread={unread} />
-				<span className={cx("min-w-0 flex-1 truncate text-[13px]", current || unread ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink", renaming === key && ops && "invisible")} data-agent-label="">
+				<span className={cx("min-w-0 flex-1 truncate text-[13px]", current || unread ? "font-medium text-ink" : "font-normal text-muted group-hover:text-ink")} data-agent-label="">
 					{label}
 				</span>
 				{showNodeBadge && <span className={cx(ROW_TAG_PILL, HOVER_HIDE)} data-agent-node-badge={node.info.id}>{node.info.name}</span>}
 				{!showNodeBadge && secondaryTag && <span className={cx("max-w-[76px] truncate", ROW_TAG_PILL, HOVER_HIDE)} data-agent-project-tag="">{secondaryTag}</span>}
 				<span className={cx("shrink-0 text-[11px] text-subtle tnum", HOVER_HIDE)} data-status-slot=""><StatusSlot placement={placement} now={inbox.now} /></span>
 			</button>
-			{!agent.agent && agent.terminal && renaming === key && ops && (
-				<div className={cx("absolute top-[1px] right-2 flex", RENAME_INDENT_CLASS[indent])}>
-					<InlineRename
-						initial={agent.terminal.label ?? label} label={`Rename ${label}`}
-						onCommit={(next) => {
-							setRenaming(undefined);
-							ops.renameAgent(key, next);
-						}}
-						onCancel={() => setRenaming(undefined)}
-					/>
-				</div>
-			)}
 			<span className={cx("absolute inset-y-0 right-1.5", HOVER_ACTIONS_CLASS)} data-row-actions="">
 				<RailActionButton label={`Actions for ${label}`} onClick={(btn) => onRowMenu(key, menuBelow(btn))} rowKey={key} action="more" hasPopup>
 					<Ellipsis size={13} {...RAIL_ICON} className="shrink-0" />
@@ -2044,8 +2014,8 @@ function AgentRow({
 					</RailActionButton>
 				)}
 				{showKillAction && (
-					<RailActionButton label={exited ? `Remove ${label}` : `Kill ${label}`} onClick={() => onKill(key, ops ? !exited && killNeedsConfirm(placement.section) : true)} rowKey={key} action={exited ? "remove" : "kill"}>
-						{exited ? <Trash2 size={12} {...RAIL_ICON} /> : <X size={12} {...RAIL_ICON} />}
+					<RailActionButton label={`Kill ${label}`} onClick={() => onKill(key, ops ? killNeedsConfirm(placement.section) : true)} rowKey={key} action="kill">
+						<X size={12} {...RAIL_ICON} />
 					</RailActionButton>
 				)}
 			</span>

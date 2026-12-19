@@ -1,8 +1,10 @@
-import { createContext, type ReactNode, useContext, useSyncExternalStore } from "react";
+import { createContext, type ReactNode, useContext } from "react";
+import { useStore } from "zustand";
 import type { WorkspaceShellSnapshot, WorkspaceShellStore } from "./store";
 
 const WorkspaceShellContext = createContext<WorkspaceShellStore | null>(null);
 
+/** Hands one `<NodesWorkspace>` mount's own shell store (Zustand `createStore`) down to its subtree. */
 export function WorkspaceShellProvider({ store, children }: { store: WorkspaceShellStore; children: ReactNode }) {
 	return <WorkspaceShellContext.Provider value={store}>{children}</WorkspaceShellContext.Provider>;
 }
@@ -14,17 +16,11 @@ export function useWorkspaceShell(): WorkspaceShellStore {
 	return store;
 }
 
-/** Subscribes to the entire immutable `WorkspaceShellSnapshot` via React 19 `useSyncExternalStore`. */
-export function useWorkspaceShellState(): WorkspaceShellSnapshot {
-	const store = useWorkspaceShell();
-	return useSyncExternalStore(store.subscribe, store.getSnapshot);
-}
-
 /**
- * Granular selector subscription into `WorkspaceShellStore` using React 19 `useSyncExternalStore`.
- * Selectors must return primitives or referentially stable fields from `WorkspaceShellSnapshot`.
+ * Granular Zustand subscription into this mount's shell store. Selectors return a primitive, a referentially
+ * stable field, or an object wrapped in `useShallow` (`zustand/react/shallow`) so unrelated shell changes never
+ * re-render the caller.
  */
 export function useWorkspaceShellSelector<T>(selector: (state: WorkspaceShellSnapshot) => T): T {
-	const store = useWorkspaceShell();
-	return useSyncExternalStore(store.subscribe, () => selector(store.getSnapshot()));
+	return useStore(useWorkspaceShell().store, selector);
 }

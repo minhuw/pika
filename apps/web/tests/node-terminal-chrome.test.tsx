@@ -11,7 +11,8 @@ import type { TerminalCommand, TerminalHandle, TerminalSlots } from "../src/node
 import { SIZE_HINT_MS, TerminalView } from "../src/nodes/TerminalView";
 import { activate, addTab, createWorkspace, fileTab, terminalTab, type Workspace } from "../src/nodes/workspace/model";
 import { SlotRegistry } from "../src/nodes/workspace/slots";
-import { tabMenuItems, WorkspaceView, type WorkspaceActions } from "../src/nodes/workspace/WorkspaceView";
+import { CodeTerminalDrawer } from "../src/nodes/workspace/StudioBars";
+import { isTabStripHidden, tabMenuItems, WorkspaceView, type WorkspaceActions } from "../src/nodes/workspace/WorkspaceView";
 import { DEFAULT_HOME, makeTerminal } from "./support/workspace";
 
 const info = (id: string, extra: Partial<TerminalInfo> = {}) =>
@@ -149,25 +150,36 @@ describe("the registry between terminals and chrome", () => {
 describe("the tab strip's terminal actions", () => {
 	const actions = (): WorkspaceActions => ({
 		activate: vi.fn(), focusGroup: vi.fn(), close: vi.fn(), closeOthers: vi.fn(), setPinned: vi.fn(), move: vi.fn(), split: vi.fn(),
-		setRatio: vi.fn(), setPanes: vi.fn(), focusPane: vi.fn(), splitPane: vi.fn(), closePane: vi.fn(), newTerminal: vi.fn(), promote: vi.fn(), resizeEnd: vi.fn(),
+		setRatio: vi.fn(), setPanes: vi.fn(), focusPane: vi.fn(), splitPane: vi.fn(), closePane: vi.fn(), newTerminal: vi.fn(), promote: vi.fn(), resizeEnd: vi.fn(), renamePane: vi.fn(),
 	});
 	const menuIds = (entries: MenuEntry[]) => entries.map((e) => (e === "separator" ? "|" : "id" in e ? e.id : "?"));
 	const menuItem = (entries: MenuEntry[], id: string) => menuItems(entries).find((i) => i.id === id)!;
 	const base = () => addTab(addTab(createWorkspace("g1"), fileTab("/p/a.ts")), terminalTab("t1", "term:1"));
 	const strip = () => document.querySelector<HTMLElement>("[data-tab-strip='g1']")!;
 	const action = (id: string) => strip().querySelector<HTMLElement>(`[data-terminal-action='${id}']`);
-	const view = (ws: Workspace, terminals: TerminalInfo[], slots: TerminalSlots, run: WorkspaceActions) => (
+	const view = (
+		ws: Workspace,
+		terminals: TerminalInfo[],
+		slots: TerminalSlots,
+		run: WorkspaceActions,
+		majorMode?: "agent" | "code" | "browser" | "desktop",
+	) => (
 		<WorkspaceView
 			node="n1" nodeName="node01" home={DEFAULT_HOME} ws={ws} terminals={new Map(terminals.map((t) => [t.terminalId, t]))}
 			editors={new EditorStore()} editorSnapshot={{ tabs: [] }} editorKeys={[]}
 			slots={slots} theme="light" diffInline={false} onDiffInline={() => {}} actions={run} onLayout={() => {}}
+			{...(majorMode ? { majorMode } : {})}
 		/>
 	);
-	const mountStrip = (extra: Partial<TerminalInfo> = {}, fits = new Set<string>()) => {
+	const mountStrip = (
+		extra: Partial<TerminalInfo> = {},
+		fits = new Set<string>(),
+		majorMode?: "agent" | "code" | "browser" | "desktop",
+	) => {
 		const commands: [string, TerminalCommand][] = [];
 		const slots: TerminalSlots = { attach: () => {}, resizeEnd: () => {}, offersFit: (id) => fits.has(id), command: (id, cmd) => { commands.push([id, cmd]); return true; } };
 		const [run, ws] = [actions(), base()];
-		return { page: render(view(ws, [info("t1", extra)], slots, run)), slots, commands, run, ws };
+		return { page: render(view(ws, [info("t1", extra)], slots, run, majorMode)), slots, commands, run, ws };
 	};
 
 	it("shows Find, Upload, and the splits for an active terminal tab, and nothing for a file tab", () => {
@@ -227,5 +239,144 @@ describe("the tab strip's terminal actions", () => {
 		fireEvent.contextMenu(strip().querySelector("[data-tab-id='term:1']")!);
 		fireEvent.click(within(document.querySelector<HTMLElement>("[data-tab-menu='term:1']")!).getByRole("menuitem", { name: /Find/ }));
 		expect(commands).toEqual([["t1", "find"]]);
+	});
+	it("includes Rename in a terminal tab menu when wired, and omits it without a rename handler or on file tabs", () => {
+		const [ws, run] = [base(), actions()];
+		const onRename = vi.fn();
+		const withRename = tabMenuItems(ws, "term:1", run, { exited: false, rename: onRename, run: () => {} });
+		expect(menuIds(withRename)[0]).toBe("rename");
+		menuItem(withRename, "rename").run!();
+		expect(onRename).toHaveBeenCalledTimes(1);
+		expect(menuIds(tabMenuItems(ws, "term:1", run, { exited: false, run: () => {} }))).not.toContain("rename");
+		expect(menuIds(tabMenuItems(ws, "file:/p/a.ts", run))).not.toContain("rename");
+	});
+	it("renames a single-pane terminal inline outside role=tab without drag listeners, restores tab focus on Enter/Escape, and preserves external focus on blur", () => {
+		const frames: FrameRequestCallback[] = [];
+		vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => frames.push(cb));
+		vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => { frames[id - 1] = () => {}; });
+		const flush = () => { for (const f of frames.splice(0)) f(0); };
+
+		const { run } = mountStrip({ label: "dev" });
+		const tabWrapper = () => strip().querySelector<HTMLElement>("[data-tab-id='term:1']")!;
+		const openRename = () => {
+			fireEvent.contextMenu(tabWrapper());
+			fireEvent.click(within(document.querySelector<HTMLElement>("[data-tab-menu='term:1']")!).getByRole("menuitem", { name: /Rename/ }));
+		};
+
+		openRename();
+		const input = tabWrapper().querySelector<HTMLInputElement>("[data-inline-rename]")!;
+		expect(input).not.toBeNull();
+		expect(input.value).toBe("dev");
+		// Rendered outside <button role="tab"> with no drag listeners/role=tab nested.
+		expect(tabWrapper().querySelector("[role='tab']")).toBeNull();
+		expect(input.closest("button")).toBeNull();
+		// Keyboard events inside InlineRename do not bubble to TabStrip navigation/delete.
+		fireEvent.keyDown(input, { key: "ArrowLeft" });
+		fireEvent.keyDown(input, { key: "Delete" });
+		expect(run.activate).not.toHaveBeenCalled();
+		expect(run.close).not.toHaveBeenCalled();
+
+		// Commit via Enter -> calls renamePane and restores focus to [role="tab"] on RAF.
+		fireEvent.change(input, { target: { value: "build" } });
+		fireEvent.keyDown(input, { key: "Enter" });
+		expect(run.renamePane).toHaveBeenCalledWith("t1", "build");
+		expect(tabWrapper().querySelector("[data-inline-rename]")).toBeNull();
+		act(() => flush());
+		expect(document.activeElement).toBe(tabWrapper().querySelector("[role='tab']"));
+
+		// Escape cancels without calling renamePane again and restores tab focus on RAF.
+		openRename();
+		const escInput = tabWrapper().querySelector<HTMLInputElement>("[data-inline-rename]")!;
+		fireEvent.change(escInput, { target: { value: "discarded" } });
+		fireEvent.keyDown(escInput, { key: "Escape" });
+		expect(run.renamePane).toHaveBeenCalledTimes(1);
+		act(() => flush());
+		expect(document.activeElement).toBe(tabWrapper().querySelector("[role='tab']"));
+
+		// Click-away blur into an external control (e.g. xterm / editor) commits without stealing focus on RAF.
+		const external = document.createElement("textarea");
+		document.body.appendChild(external);
+		try {
+			openRename();
+			const blurInput = tabWrapper().querySelector<HTMLInputElement>("[data-inline-rename]")!;
+			fireEvent.change(blurInput, { target: { value: "  " } });
+			external.focus();
+			fireEvent.blur(blurInput);
+			expect(run.renamePane).toHaveBeenLastCalledWith("t1", null);
+			act(() => flush());
+			expect(document.activeElement).toBe(external);
+		} finally {
+			external.remove();
+		}
+	});
+	it("clears single-pane rename state when the terminal disappears, active tab changes, or tab strip hides", () => {
+		const { page, slots, run, ws } = mountStrip({ label: "dev" }, new Set(), "code");
+		expect(isTabStripHidden(ws, ws.groups.g1!, "code")).toBe(false);
+		expect(isTabStripHidden(activate(ws, "file:/p/a.ts"), activate(ws, "file:/p/a.ts").groups.g1!, "code")).toBe(true);
+
+		fireEvent.contextMenu(strip().querySelector("[data-tab-id='term:1']")!);
+		fireEvent.click(within(document.querySelector<HTMLElement>("[data-tab-menu='term:1']")!).getByRole("menuitem", { name: /Rename/ }));
+		expect(strip().querySelector("[data-inline-rename]")).not.toBeNull();
+
+		// Switching to file tab in code mode hides TabStrip and clears stale renamingTerminalId.
+		const onFile = activate(ws, "file:/p/a.ts");
+		page.rerender(view(onFile, [info("t1", { label: "dev" })], slots, run, "code"));
+		expect(document.querySelector("[data-tab-strip='g1']")).toBeNull();
+
+		// Returning to terminal tab must NOT reopen stale InlineRename.
+		page.rerender(view(ws, [info("t1", { label: "dev" })], slots, run, "code"));
+		expect(strip().querySelector("[data-inline-rename]")).toBeNull();
+
+		// Removing the terminal from the map also clears rename state.
+		fireEvent.contextMenu(strip().querySelector("[data-tab-id='term:1']")!);
+		fireEvent.click(within(document.querySelector<HTMLElement>("[data-tab-menu='term:1']")!).getByRole("menuitem", { name: /Rename/ }));
+		expect(strip().querySelector("[data-inline-rename]")).not.toBeNull();
+		page.rerender(view(ws, [], slots, run, "code"));
+		page.rerender(view(ws, [info("t1", { label: "dev" })], slots, run, "code"));
+		expect(strip().querySelector("[data-inline-rename]")).toBeNull();
+	});
+});
+
+describe("CodeTerminalDrawer inline rename", () => {
+	it("renames the drawer terminal and clears edit state on terminal switch, new terminal, and drawer close", () => {
+		const onRename = vi.fn();
+		const onNewTerminal = vi.fn();
+		const onClose = vi.fn();
+		const t1 = info("t1", { label: "api" });
+		const t2 = info("t2", { label: "worker" });
+
+		const page = render(
+			<CodeTerminalDrawer open terminal={t1} onNewTerminal={onNewTerminal} onClose={onClose} onLayout={() => {}} onRename={onRename} />,
+		);
+
+		fireEvent.click(page.container.querySelector("[data-code-terminal-rename]")!);
+		const input = page.container.querySelector<HTMLInputElement>("[data-inline-rename]")!;
+		expect(input.value).toBe("api");
+		fireEvent.change(input, { target: { value: "server" } });
+		fireEvent.keyDown(input, { key: "Enter" });
+		expect(onRename).toHaveBeenCalledWith("t1", "server");
+		expect(page.container.querySelector("[data-inline-rename]")).toBeNull();
+
+		// Switching terminal mid-rename closes edit mode without committing onto t2.
+		fireEvent.click(page.container.querySelector("[data-code-terminal-rename]")!);
+		const switchInput = page.container.querySelector<HTMLInputElement>("[data-inline-rename]")!;
+		fireEvent.change(switchInput, { target: { value: "stale" } });
+		page.rerender(<CodeTerminalDrawer open terminal={t2} onNewTerminal={onNewTerminal} onClose={onClose} onLayout={() => {}} onRename={onRename} />);
+		expect(page.container.querySelector("[data-inline-rename]")).toBeNull();
+		expect(onRename).toHaveBeenCalledTimes(1);
+
+		// Closing and reopening the drawer does not reopen stale edit mode.
+		fireEvent.click(page.container.querySelector("[data-code-terminal-rename]")!);
+		expect(page.container.querySelector("[data-inline-rename]")).not.toBeNull();
+		page.rerender(<CodeTerminalDrawer open={false} terminal={t2} onNewTerminal={onNewTerminal} onClose={onClose} onLayout={() => {}} onRename={onRename} />);
+		page.rerender(<CodeTerminalDrawer open terminal={t2} onNewTerminal={onNewTerminal} onClose={onClose} onLayout={() => {}} onRename={onRename} />);
+		expect(page.container.querySelector("[data-inline-rename]")).toBeNull();
+
+		// Clicking + clears edit mode and calls onNewTerminal.
+		fireEvent.click(page.container.querySelector("[data-code-terminal-rename]")!);
+		expect(page.container.querySelector("[data-inline-rename]")).not.toBeNull();
+		fireEvent.click(page.container.querySelector("[data-code-terminal-new]")!);
+		expect(onNewTerminal).toHaveBeenCalledTimes(1);
+		expect(page.container.querySelector("[data-inline-rename]")).toBeNull();
 	});
 });

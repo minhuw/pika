@@ -36,7 +36,7 @@ import { Tooltip, TooltipContent } from "../../components/ui-shadcn/tooltip";
 import { Icon, type IconName } from "../../components/icons";
 
 /** An item's icon: one of the shared icons, or a glyph only menus draw. */
-export type MenuGlyph = IconName | "split-right" | "split-down" | "restart" | "unread" | "kill" | "pin" | "fold" | "node" | "keyboard" | "reveal";
+export type MenuGlyph = IconName | "split-right" | "split-down" | "restart" | "kill" | "pin" | "fold" | "node" | "keyboard" | "reveal";
 
 export interface MenuItem {
 	id: string;
@@ -328,7 +328,6 @@ const GLYPHS: Record<Exclude<MenuGlyph, IconName> | "check", ReactNode> = {
 		</>
 	),
 	restart: <path d="M3.5 8a4.5 4.5 0 1 0 1.4-3.3M3.5 2.5v2.6h2.6" />,
-	unread: <circle cx="8" cy="8" r="2.75" fill="currentColor" stroke="none" />,
 	kill: (
 		<>
 			<circle cx="8" cy="8" r="5.5" />

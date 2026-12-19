@@ -135,11 +135,6 @@ export function makeRailOps(calls: RailOpCalls, capabilities: readonly string[])
 		keepCheckout: rec("keepCheckout"),
 		hideCheckout: rec("hideCheckout"),
 		removeWorktree: rec("removeWorktree"),
-		renameAgent: rec("renameAgent"),
-		markRead: rec("markRead"),
-		markUnread: rec("markUnread"),
-		split: rec("split"),
-		restart: rec("restart"),
 		repair: rec("repair"),
 	};
 }

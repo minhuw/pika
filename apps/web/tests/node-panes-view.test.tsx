@@ -104,6 +104,42 @@ describe("slots & layout", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Close shell b" }));
 		expect([(value.onSplit as ReturnType<typeof vi.fn>).mock.calls, (value.onClose as ReturnType<typeof vi.fn>).mock.calls]).toEqual([[["row"], ["column"]], [["b"]]]);
 	});
+	it("renames an unfocused split pane across animation frames without focusing its xterm or dismissing InlineRename, and resets when split collapses", () => {
+		const onFocus = vi.fn();
+		const onRename = vi.fn();
+		const { slots, rerender } = mountView(ab, "a", { label: (id) => `shell ${id}`, onFocus, onRename });
+		const renameBtn = pane("b").querySelector<HTMLButtonElement>("[data-pane-rename='b']")!;
+		expect(renameBtn).not.toBeNull();
+
+		// Pointer-down + click on unfocused pane B's rename button must NOT bubble to pane onPointerDown={focus}.
+		fireEvent.pointerDown(renameBtn, { pointerId: 1, button: 0 });
+		fireEvent.click(renameBtn);
+		expect(onFocus).not.toHaveBeenCalled();
+
+		const input = pane("b").querySelector<HTMLInputElement>("[data-inline-rename]")!;
+		expect(input).not.toBeNull();
+		expect(input.value).toBe("shell b");
+		expect(document.activeElement).toBe(input);
+
+		// Pointer-down inside the InlineRename container also stops propagation, and edit mode survives RAF.
+		fireEvent.pointerDown(input, { pointerId: 1, button: 0 });
+		act(() => flushFrames());
+		expect(onFocus).not.toHaveBeenCalled();
+		expect(pane("b").querySelector("[data-inline-rename]")).toBe(input);
+		expect(document.activeElement).toBe(input);
+
+		fireEvent.change(input, { target: { value: "logs" } });
+		fireEvent.keyDown(input, { key: "Enter" });
+		expect(onRename).toHaveBeenCalledWith("b", "logs");
+		expect(pane("b").querySelector("[data-inline-rename]")).toBeNull();
+
+		// Starting rename then collapsing split to single pane clears renamingTerminalId so re-splitting doesn't reopen edit mode.
+		fireEvent.click(pane("b").querySelector<HTMLButtonElement>("[data-pane-rename='b']")!);
+		expect(pane("b").querySelector("[data-inline-rename]")).not.toBeNull();
+		rerender(view(slots, props(L("b"), "b", { label: (id) => `shell ${id}`, onFocus, onRename })));
+		rerender(view(slots, props(ab, "a", { label: (id) => `shell ${id}`, onFocus, onRename })));
+		expect(pane("b").querySelector("[data-inline-rename]")).toBeNull();
+	});
 });
 
 describe("dragging a divider", () => {

@@ -15,6 +15,7 @@
  * `pane-drag-pointer.ts` (the drag threshold and the nearest-edge drop zone).
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { InlineRename } from "../chrome/InlineRename";
 import { tip } from "../chrome/Tooltips";
 import { cx } from "../../components/ui";
 import { hasLeaf, leaves, MIN_PANE_PX, moveLeaf, sameTree, setRatio, type PaneDirection, type PaneEdge, type PanePath, type PaneTree } from "./pane-tree";
@@ -28,6 +29,8 @@ export interface TerminalSplitViewProps {
     /** Split the focused pane: "row" puts the new one on its right, "column" below it. */
     onSplit(direction: PaneDirection): void;
     onClose(terminalId: string): void;
+    /** Rename a terminal pane (`null` clears a custom label back to the default). */
+    onRename?(terminalId: string, label: string | null): void;
     /** A pane's name for its header and labels; the terminal id without it. */
     label?(terminalId: string): string;
 }
@@ -47,6 +50,8 @@ interface ViewContext {
     panes: Map<string, HTMLElement>;
     startMove(terminalId: string, event: ReactPointerEvent<HTMLElement>): void;
     moving: string | undefined;
+    renamingTerminalId: string | null;
+    setRenamingTerminalId: (terminalId: string | null) => void;
     /** This render's `label`: read during render, so not through `props()`, which lags one render. */
     label: (terminalId: string) => string;
 }
@@ -68,8 +73,16 @@ export function TerminalSplitView(props: TerminalSplitViewProps) {
     const panes = useRef(new Map<string, HTMLElement>()).current;
     const [moving, setMoving] = useState<string>();
     const [drop, setDrop] = useState<Drop>();
+    const [renamingTerminalId, setRenamingTerminalId] = useState<string | null>(null);
     const endMove = useRef<(() => void) | null>(null);
     useEffect(() => () => endMove.current?.(), []);
+
+    const multi = props.tree.type === "split";
+    useEffect(() => {
+        if (renamingTerminalId && (!multi || !hasLeaf(props.tree, renamingTerminalId))) {
+            setRenamingTerminalId(null);
+        }
+    }, [multi, props.tree, renamingTerminalId]);
 
     const startMove = useCallback(
         (source: string, event: ReactPointerEvent<HTMLElement>) => {
@@ -174,11 +187,13 @@ export function TerminalSplitView(props: TerminalSplitViewProps) {
         tree: () => propsRef.current.tree,
         props: () => propsRef.current,
         slots,
-        multi: props.tree.type === "split",
+        multi,
         focused: props.focused,
         panes,
         startMove,
         moving,
+        renamingTerminalId,
+        setRenamingTerminalId,
         label: props.label ?? ((terminalId) => terminalId),
     };
 
@@ -229,6 +244,7 @@ function Pane({ terminalId, context, style }: { terminalId: string; context: Vie
     const { slots, panes, multi } = context;
     const focused = context.focused === terminalId;
     const name = context.label(terminalId);
+    const isRenaming = multi && context.renamingTerminalId === terminalId;
     // A stable ref per pane and layer, so a render does not detach and attach the slot again.
     const slotRef = useCallback(
         (element: HTMLDivElement | null) => {
@@ -277,9 +293,33 @@ function Pane({ terminalId, context, style }: { terminalId: string; context: Vie
                     >
                         <Glyph name="grip" />
                     </span>
-                    <span className="min-w-0 flex-1 truncate" {...tip(name)}>
-                        {name}
-                    </span>
+                    {isRenaming ? (
+                        <div className="flex min-w-0 flex-1 items-center" onPointerDown={(event) => event.stopPropagation()}>
+                            <InlineRename
+                                initial={name}
+                                label={`Rename ${name}`}
+                                className="h-5 text-[11px]"
+                                onCommit={(next) => {
+                                    context.setRenamingTerminalId(null);
+                                    context.props().onRename?.(terminalId, next);
+                                }}
+                                onCancel={() => context.setRenamingTerminalId(null)}
+                            />
+                        </div>
+                    ) : (
+                        <span className="min-w-0 flex-1 truncate" {...tip(name)}>
+                            {name}
+                        </span>
+                    )}
+                    {context.props().onRename && !isRenaming && (
+                        <PaneButton
+                            label={`Rename ${name}`}
+                            onPointerDown={(event) => event.stopPropagation()}
+                            onClick={() => context.setRenamingTerminalId(terminalId)}
+                            glyph="pencil"
+                            data-pane-rename={terminalId}
+                        />
+                    )}
                     <PaneButton label="Split right" onClick={() => context.props().onSplit("row")} glyph="splitRight" />
                     <PaneButton label="Split down" onClick={() => context.props().onSplit("column")} glyph="splitDown" />
                     <PaneButton label={`Close ${name}`} onClick={() => context.props().onClose(terminalId)} glyph="close" data-pane-close={terminalId} />
@@ -290,19 +330,25 @@ function Pane({ terminalId, context, style }: { terminalId: string; context: Vie
     );
 }
 
-function PaneButton({ label, onClick, glyph, ...rest }: { label: string; onClick: () => void; glyph: GlyphName; "data-pane-close"?: string }) {
+function PaneButton({
+    label, onClick, onPointerDown, glyph, ...rest
+}: {
+    label: string; onClick: () => void; onPointerDown?: (event: ReactPointerEvent<HTMLButtonElement>) => void; glyph: GlyphName;
+    "data-pane-close"?: string; "data-pane-rename"?: string;
+}) {
     return (
-        <button type="button" className="flex h-6 w-6 shrink-0 items-center justify-center hover:bg-page hover:text-ink" onClick={onClick} aria-label={label} {...tip(label)} {...rest}>
+        <button type="button" className="flex h-6 w-6 shrink-0 items-center justify-center hover:bg-page hover:text-ink" onPointerDown={onPointerDown} onClick={onClick} aria-label={label} {...tip(label)} {...rest}>
             <Glyph name={glyph} />
         </button>
     );
 }
 
-type GlyphName = "grip" | "splitRight" | "splitDown" | "close";
+type GlyphName = "grip" | "pencil" | "splitRight" | "splitDown" | "close";
 
 function Glyph({ name }: { name: GlyphName }) {
     const paths: Record<GlyphName, string> = {
         grip: "M4 3h1v1H4zM7 3h1v1H7zM4 6h1v1H4zM7 6h1v1H7zM4 9h1v1H4zM7 9h1v1H7z",
+        pencil: "M8.3 2.2l1.5 1.5-5.6 5.6-2 .5.5-2z",
         splitRight: "M1.5 2.5h9v7h-9zM6 2.5v7",
         splitDown: "M1.5 2.5h9v7h-9zM1.5 6h9",
         close: "M3 3l6 6M9 3l-6 6",

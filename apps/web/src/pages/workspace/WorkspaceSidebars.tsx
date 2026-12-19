@@ -26,7 +26,9 @@ import type { useAgentWorkspaceActions, useServerWorkspaces } from "./useAgentWo
 import type { BotsWorkspaceController } from "./useBotsWorkspace";
 import { DEFAULT_DESKTOP_DISPLAYS, type useSurfaceModes } from "./useSurfaceModes";
 import type { useTerminalPaneActions } from "./useTerminalPaneActions";
-import { useWorkspaceShell, useWorkspaceShellState } from "./WorkspaceContext";
+import { selectWorkspaceSidebar } from "./shellSelectors";
+import { useWorkspaceShell, useWorkspaceShellSelector } from "./WorkspaceContext";
+import { useShallow } from "zustand/react/shallow";
 
 export interface WorkspaceSidebarProps {
 	client: NodesClient | null;
@@ -73,7 +75,7 @@ export interface WorkspaceSidebarProps {
 /** Left sidebar router across all workspace domains and studio modes, paired with the resize splitter. */
 export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 	const shell = useWorkspaceShell();
-	const { layout, domain, pikaSection, busy } = useWorkspaceShellState();
+	const { layout, domain, pikaSection, busy } = useWorkspaceShellSelector(useShallow(selectWorkspaceSidebar));
 
 	const isCodeSidebar = domain === "agents" && (layout.majorMode === "code" || layout.majorMode === "writing");
 	const isBrowserSidebar = domain === "agents" && layout.majorMode === "browser";

@@ -1,4 +1,5 @@
 import type { MutableRefObject } from "react";
+import { createStore, type StoreApi } from "zustand/vanilla";
 import type { WorkspaceSummary } from "../../lib/types";
 import { NodeRequestError } from "../../nodes/channel";
 import type { ClientSettingsSection } from "../../nodes/chrome/ClientSettingsView";
@@ -64,13 +65,20 @@ export interface WorkspaceShellSnapshot {
 }
 
 /**
- * Zero-dependency React 19 `useSyncExternalStore`-compatible store for workspace shell UI state:
- * layout & inspector open state, active domain / Pika archive section, modals/dialogs, transient
- * busy/error/undo notice state, and the shared keyboard command registry.
+ * Per-mount workspace shell UI state backed by a vanilla Zustand 5 store (`createStore`): layout & inspector open
+ * state, active domain / Pika archive section, modals/dialogs, and transient busy/error/undo notice state. Each
+ * `<NodesWorkspace>` mount owns one instance (handed down through `WorkspaceShellProvider`), so two mounted
+ * workspaces never share state. Components subscribe with primitive selectors or `useShallow`
+ * (`useWorkspaceShellSelector`); event handlers read the latest value lazily via `getState()`.
+ *
+ * Every overlay field (`clientSettingsSection`, `settingsDirectNodeId`, `addNodeOpen`, `notice`, the dialogs) is
+ * independent, so nested stacks such as `AgentSpawnDialog → Settings → Nodes → Add node` keep their underlying state.
+ *
+ * `commands` (the keyboard command registry, mutated in place by its owners) is deliberately kept outside the
+ * reactive Zustand state: writing to it never re-renders a subscriber.
  */
 export class WorkspaceShellStore {
-	#snapshot: WorkspaceShellSnapshot;
-	#listeners = new Set<() => void>();
+	readonly store: StoreApi<WorkspaceShellSnapshot>;
 	readonly commands: MutableRefObject<PageCommands> = { current: {} };
 
 	constructor(initial: { routeView: WorkspaceRouteView; hasNodeTarget: boolean; layout?: NodesLayout }) {
@@ -85,7 +93,7 @@ export class WorkspaceShellStore {
 						: layout.domain;
 		const pikaSection: PikaArchiveSection = "sessions";
 
-		this.#snapshot = {
+		this.store = createStore<WorkspaceShellSnapshot>()(() => ({
 			layout,
 			domain,
 			pikaSection,
@@ -112,18 +120,17 @@ export class WorkspaceShellStore {
 			busy: false,
 			actionError: null,
 			actionErrorRequestId: null,
-		};
+		}));
 	}
 
-	subscribe = (listener: () => void): (() => void) => {
-		this.#listeners.add(listener);
-		return () => this.#listeners.delete(listener);
-	};
+	subscribe = (listener: () => void): (() => void) => this.store.subscribe(listener);
 
-	getSnapshot = (): WorkspaceShellSnapshot => this.#snapshot;
+	/** The latest state, read lazily (event handlers, effects); never subscribes. */
+	getState = (): WorkspaceShellSnapshot => this.store.getState();
+	getSnapshot = (): WorkspaceShellSnapshot => this.store.getState();
 
 	patch = (change: Partial<WorkspaceShellSnapshot>): void => {
-		const prev = this.#snapshot;
+		const prev = this.store.getState();
 		let changed = false;
 		for (const key of Object.keys(change) as Array<keyof WorkspaceShellSnapshot>) {
 			if (!Object.is(prev[key], change[key])) {
@@ -132,12 +139,11 @@ export class WorkspaceShellStore {
 			}
 		}
 		if (!changed) return;
-		this.#snapshot = { ...prev, ...change };
-		for (const listener of [...this.#listeners]) listener();
+		this.store.setState(change);
 	};
 
 	setLayout = (change: Partial<NodesLayout>, commit = true): void => {
-		const current = this.#snapshot.layout;
+		const current = this.store.getState().layout;
 		let changed = false;
 		for (const key of Object.keys(change) as Array<keyof NodesLayout>) {
 			if (!Object.is(current[key], change[key])) {
@@ -156,9 +162,9 @@ export class WorkspaceShellStore {
 
 	setQuickOpen = (quickOpen: boolean): void => this.patch({ quickOpen });
 	setModeSwitcherOpen = (next: boolean | ((open: boolean) => boolean)): void =>
-		this.patch({ modeSwitcherOpen: typeof next === "function" ? next(this.#snapshot.modeSwitcherOpen) : next });
+		this.patch({ modeSwitcherOpen: typeof next === "function" ? next(this.store.getState().modeSwitcherOpen) : next });
 	setCodeTermOpen = (next: boolean | ((open: boolean) => boolean)): void =>
-		this.patch({ codeTermOpen: typeof next === "function" ? next(this.#snapshot.codeTermOpen) : next });
+		this.patch({ codeTermOpen: typeof next === "function" ? next(this.store.getState().codeTermOpen) : next });
 
 	setKilling = (killing: KillingTarget | null): void => this.patch({ killing });
 	setClosing = (closing: ClosingTarget | null): void => this.patch({ closing });
@@ -185,7 +191,7 @@ export class WorkspaceShellStore {
 	};
 
 	toggleClientSettings = (section: ClientSettingsSection = "general"): void => {
-		if (this.#snapshot.clientSettingsSection) this.closeClientSettings();
+		if (this.store.getState().clientSettingsSection) this.closeClientSettings();
 		else this.openClientSettings(section);
 	};
 

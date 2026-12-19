@@ -38,7 +38,8 @@
 		"remark-parse": "^11.0.0",
 		"tailwind-merge": "3.7.0",
 		"unbash": "catalog:",
-		"unified": "^11.0.5"
+		"unified": "^11.0.5",
+		"zustand": "^5.1.0"
 	},
 	"devDependencies": {
 		"@babel/core": "^8.1.4",

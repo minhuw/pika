@@ -33,7 +33,7 @@ const pushMap = <K, V>(map: Map<K, V[]>, key: K, value: V): void => {
 	else map.set(key, [value]);
 };
 
-const agentCwd = (item: RailAgent): string => (item.agent ? sanitize(item.agent.cwd) : sanitize(item.terminal?.cwd ?? ""));
+const agentCwd = (item: RailAgent): string => sanitize(item.agent.cwd);
 
 /** Normalizes a git remote URL to canonical `repo:<scheme>://<host><path>` matching `pika-core::repo_project_key`. */
 export function normalizeRepoProjectKey(rawUrl: string): string {
@@ -222,7 +222,7 @@ export function groupAgentsByProject(
 	};
 
 	for (const agent of sortByOrder(agents, order)) {
-		if (agent.place === OTHER && !agent.agent?.projectKey) continue;
+		if (agent.place === OTHER && !agent.agent.projectKey) continue;
 		const nodeId = agent.node.info.id;
 		const meta = resolveAgentProjectMeta(agent, railNodeOf(nodeId));
 		ensure(meta.projectKey, meta.projectName, nodeId, agent.node.info.name, meta.repository, meta.projectRoot).agents.push(agent);
@@ -293,12 +293,12 @@ export interface DirectoryGroupItem {
 }
 
 export function effectiveWorkspaceId(item: RailAgent, overrides?: ReadonlyMap<string, string | null>): string | null {
-	const agentId = item.agent?.agentId;
+	const agentId = item.agent.agentId;
 	if (agentId && overrides) {
 		const lookupKey = `${item.node.info.id}\n${agentId}`;
 		if (overrides.has(lookupKey)) return overrides.get(lookupKey) ?? null;
 	}
-	return item.agent?.workspaceId ?? null;
+	return item.agent.workspaceId ?? null;
 }
 
 export function collectLiveWorkspaceIds(nodes: readonly NodeView[]): Map<string, string | null> {

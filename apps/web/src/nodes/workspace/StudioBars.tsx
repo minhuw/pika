@@ -1,11 +1,12 @@
 /** Fused 40px top-strip studio controls and collapsible bottom terminal drawer (`docs/specs/DESIGN.workspace.v2.md` §2.3, §3–§4). */
 
-import { Clipboard, Crop, Crosshair, GitBranch, Monitor, Plus, RotateCw, Terminal, X } from "lucide-react";
+import { Clipboard, Crop, Crosshair, GitBranch, Monitor, Pencil, Plus, RotateCw, Terminal, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { FileTypeIcon } from "../../components/FileTypeIcon";
 import { UI_ICON_STROKE } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
+import { InlineRename } from "../chrome/InlineRename";
 import { tip } from "../chrome/Tooltips";
 import { paneLabel } from "../client";
 import { sanitize, type TerminalInfo } from "../contract";
@@ -121,11 +122,29 @@ export interface CodeTerminalDrawerProps {
 	onNewTerminal: () => void;
 	onClose: () => void;
 	onLayout: () => void;
+	onRename?: (terminalId: string, label: string | null) => void;
 }
 
-export function CodeTerminalDrawer({ open, terminal, slots, conflictsWithMainPane = false, onNewTerminal, onClose, onLayout }: CodeTerminalDrawerProps) {
+export function CodeTerminalDrawer({ open, terminal, slots, conflictsWithMainPane = false, onNewTerminal, onClose, onLayout, onRename }: CodeTerminalDrawerProps) {
 	const terminalId = terminal?.terminalId;
 	const attachable = open && Boolean(terminalId) && Boolean(slots) && !conflictsWithMainPane;
+	const [renamingTerminalId, setRenamingTerminalId] = useState<string | null>(null);
+	const isRenaming = Boolean(terminalId && renamingTerminalId === terminalId && onRename);
+
+	useEffect(() => {
+		if (!open || (renamingTerminalId && renamingTerminalId !== terminalId)) {
+			setRenamingTerminalId(null);
+		}
+	}, [open, renamingTerminalId, terminalId]);
+
+	const handleNewTerminal = () => {
+		setRenamingTerminalId(null);
+		onNewTerminal();
+	};
+	const handleClose = () => {
+		setRenamingTerminalId(null);
+		onClose();
+	};
 
 	const slotRef = useCallback(
 		(element: HTMLDivElement | null) => {
@@ -145,17 +164,43 @@ export function CodeTerminalDrawer({ open, terminal, slots, conflictsWithMainPan
 
 	return (
 		<section aria-label="Terminal drawer" data-code-terminal-drawer="" className="flex h-[180px] shrink-0 flex-col border-t border-line bg-[var(--ws-inset,var(--color-page))]">
-			<div className="flex h-7 shrink-0 items-center justify-between gap-2 border-b border-line px-2.5 text-[11.5px] text-muted">
-				<div className="flex min-w-0 items-center gap-1.5">
+			<div className="flex h-7 shrink-0 items-center justify-between gap-2 border-b border-line px-2.5 text-[12px] text-muted">
+				<div className="flex min-w-0 flex-1 items-center gap-1.5">
 					<Terminal size={13} {...ICON_PROPS} className="shrink-0 text-subtle" />
-					<span className="truncate font-medium text-ink">{terminal ? sanitize(paneLabel(terminal)) : "Terminal"}</span>
+					{isRenaming && terminal && onRename ? (
+						<InlineRename
+							key={terminal.terminalId}
+							initial={terminal.label ?? sanitize(paneLabel(terminal))}
+							label={`Rename ${sanitize(paneLabel(terminal))}`}
+							className="h-5 max-w-[200px] text-[12px]"
+							onCommit={(next) => {
+								setRenamingTerminalId(null);
+								onRename(terminal.terminalId, next);
+							}}
+							onCancel={() => setRenamingTerminalId(null)}
+						/>
+					) : (
+						<span className="truncate font-medium text-ink">{terminal ? sanitize(paneLabel(terminal)) : "Terminal"}</span>
+					)}
 				</div>
 				<div className="flex shrink-0 items-center gap-0.5">
-					<button type="button" onClick={onNewTerminal} aria-label="New terminal" data-code-terminal-new="" {...tip("New terminal")} className="inline-flex size-6 items-center justify-center rounded-[5px] ws-ghost">
-						<Plus size={12.5} {...ICON_PROPS} className="shrink-0" />
+					{terminal && onRename && !isRenaming && (
+						<button
+							type="button"
+							onClick={() => setRenamingTerminalId(terminal.terminalId)}
+							aria-label={`Rename ${sanitize(paneLabel(terminal))}`}
+							data-code-terminal-rename=""
+							{...tip("Rename terminal")}
+							className="inline-flex size-6 items-center justify-center rounded-[6px] text-[12px] ws-ghost"
+						>
+							<Pencil size={12} {...ICON_PROPS} className="shrink-0" />
+						</button>
+					)}
+					<button type="button" onClick={handleNewTerminal} aria-label="New terminal" data-code-terminal-new="" {...tip("New terminal")} className="inline-flex size-6 items-center justify-center rounded-[6px] ws-ghost">
+						<Plus size={12} {...ICON_PROPS} className="shrink-0" />
 					</button>
-					<button type="button" onClick={onClose} aria-label="Close terminal drawer" data-code-terminal-close="" {...tip("Hide terminal drawer")} className="inline-flex size-6 items-center justify-center rounded-[5px] ws-ghost">
-						<X size={11.5} {...ICON_PROPS} className="shrink-0" />
+					<button type="button" onClick={handleClose} aria-label="Close terminal drawer" data-code-terminal-close="" {...tip("Hide terminal drawer")} className="inline-flex size-6 items-center justify-center rounded-[6px] ws-ghost">
+						<X size={12} {...ICON_PROPS} className="shrink-0" />
 					</button>
 				</div>
 			</div>
