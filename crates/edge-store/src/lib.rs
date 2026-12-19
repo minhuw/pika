@@ -1,4 +1,4 @@
-//! `edge-store`: zero-SQL, domain-blind storage primitives shared by Pika's Cloudflare Edge
+//! `edge-store`: zero-SQL, domain-blind storage primitives shared across edge
 //! (`wasm32-unknown-unknown`) and native runtimes (`RFC-009` §3.1, Layer 0).
 //!
 //! - [`io`]: object storage ([`io::Objects`]), multipart helpers, async [`io::UploadIdSink`],
@@ -11,7 +11,7 @@
 //! - `search` (feature `search`): tokenizer and `.pix`/`.ppos`/`.pdc` split-triplet codecs.
 //! - `redact` (feature `redact`): domain-blind streaming credential redactor (`RuleSet`, `Scope`, `JsonStreamHook`).
 //!
-//! This crate carries no SQL and no Pika domain identifiers; domain crates (`pika-core`) layer
+//! This crate carries no SQL and no application domain identifiers; domain crates layer
 //! catalog, fold, and privacy policy on top and convert [`StoreError`] at their own boundary.
 
 use std::fmt;

@@ -1,6 +1,6 @@
-//! Pure-Rust, `wasm32`-clean `pika_cjk` + `fts5_unicode2` tokenizer and search query parser.
+//! Pure-Rust, `wasm32`-clean CJK bigram + `fts5_unicode2` tokenizer and search query parser.
 //!
-//! Matches SQLite FTS5's `pika_cjk remove_diacritics 2 categories 'L* N* Co So'` across all
+//! Matches SQLite FTS5's CJK bigram + `unicode61 remove_diacritics 2 categories 'L* N* Co So'` across all
 //! 1,114,112 Unicode scalar values by embedding SQLite `3.51.x` (`libsqlite3-sys` 0.39.1)
 //! `fts5_unicode2` static tables and folding/tokenization logic.
 
@@ -19,7 +19,7 @@ pub struct Token {
 /// Han, kana, and Hangul letters, and the ideographic marks used within words; not CJK punctuation
 /// or spaces, which separate tokens as any punctuation does.
 ///
-/// Ported verbatim from `services/pika/src/tokenizer.rs:21-29`.
+/// Returns true for CJK Unified Ideographs, Hiragana, Katakana, and Hangul syllables.
 pub fn is_cjk(c: char) -> bool {
     matches!(
         c as u32,
@@ -53,7 +53,7 @@ pub enum Piece {
 /// Calls `f` with the pieces of `text` in order: the text between CJK runs, and each run's pairs
 /// of characters (a run of one character as itself). Stops at the first error.
 ///
-/// Ported verbatim from `services/pika/src/tokenizer.rs:40-68`.
+/// Iterates over non-CJK runs and individual CJK characters.
 pub fn pieces<E>(text: &str, mut f: impl FnMut(Piece) -> Result<(), E>) -> Result<(), E> {
     let mut plain = 0;
     let mut chars = text.char_indices().peekable();
@@ -84,7 +84,7 @@ pub fn pieces<E>(text: &str, mut f: impl FnMut(Piece) -> Result<(), E>) -> Resul
     Ok(())
 }
 
-/// Tokenizes `text` with `pika_cjk` over `unicode61 remove_diacritics 2 categories 'L* N* Co So'`,
+/// Tokenizes `text` with CJK bigrams over `unicode61 remove_diacritics 2 categories 'L* N* Co So'`,
 /// invoking `on_token(term_bytes, token_pos, byte_range)` for each token in order.
 pub fn tokenize_for_each(text: &str, mut on_token: impl FnMut(&[u8], u32, Range<u32>)) {
     let mut pos = 0u32;
@@ -163,7 +163,7 @@ impl ParsedQuery {
 }
 
 /// Splits user input into `(phrase_str, is_typing)` pairs after mapping control chars to `' '`,
-/// preserving the exact phrase-segmentation rules of `services/pika/src/read/search.rs:55-81`.
+/// Splits a raw query string into quoted and unquoted phrase segments.
 pub fn split_search_phrases(q: &str) -> Vec<(String, bool)> {
     let q: String = q.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let mut out: Vec<(String, bool)> = Vec::new();
@@ -195,7 +195,7 @@ pub fn split_search_phrases(q: &str) -> Vec<(String, bool)> {
     out
 }
 
-/// Parses `q` into a `ParsedQuery` using `pika-core::tokenizer` and the `RFC-003` §4.1
+/// Parses `q` into a `ParsedQuery` using `edge-store::search::tokenizer` and the `RFC-003` §4.1
 /// post-tokenization `*` prefix rule.
 ///
 /// Returns `None` when `q` contains zero non-whitespace phrases (e.g. `""`, `"  "`, `"\"\""`).

@@ -4,8 +4,7 @@
 //!   for CI gates. Never aborts in production.
 //! - [`IsolateMemoryPool`]: unified weighted async byte semaphore with caller-provided wait
 //!   timeout returning [`StoreError::MemPoolBusy`]. Role capacities and operation-class permits
-//!   are domain policy and live in `pika_core::mem_cap` (`IsolateRole`, `MemOpClass`,
-//!   `PikaMemoryPoolExt`).
+//!   are domain policy layered by downstream crates.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -157,9 +156,8 @@ fn record_alloc_delta(delta: isize) {
 /// Thin `#[global_allocator]`-compatible wrapper tracking live heap bytes and task-scoped peak
 /// allocations (`RFC-007` §3.4.1).
 ///
-/// Library code in `edge-store` / `pika-core` intentionally does NOT install `#[global_allocator]` so binary
-/// crates (`workers/pika-edge`, `crates/pika-server`, and integration tests) can opt in cleanly
-/// without duplicate-allocator conflicts:
+/// Library code in `edge-store` intentionally does NOT install `#[global_allocator]` so binary
+/// crates and integration tests can opt in cleanly without duplicate-allocator conflicts:
 ///
 /// ```ignore
 /// #[global_allocator]
