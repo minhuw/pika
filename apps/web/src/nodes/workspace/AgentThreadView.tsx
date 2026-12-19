@@ -1,7 +1,9 @@
 import { ArrowDown, Ellipsis } from "lucide-react";
 import { memo, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
+import { CodeDiffViewer } from "../../components/CodeDiffViewer";
+import { createWorkspaceFileResolver } from "../../components/FileTypeIcon";
 import { Icon, UI_ICON_STROKE } from "../../components/icons";
-import { Markdown } from "../../components/Markdown";
+import { Markdown, MarkdownFileResolverContext } from "../../components/Markdown";
 import { StreamingMarkdown } from "../../components/StreamingMarkdown";
 import { BUTTON, Callout, cx, Pill } from "../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
@@ -37,7 +39,7 @@ import { asRecord, contentImages, contentText } from "../../session/timeline";
 import { useDelayedPending } from "./useDelayedPending";
 import {
 	collectWorklogKeys, groupTranscriptEntries, hasVisibleTranscriptItems, StreamingBashBlock, StreamingThinkingBlock, WorklogGroupView,
-	type ApprovalResolutionItem, type AssistantProseItem, type TranscriptGroupItem,
+	type ApprovalResolutionItem, type AssistantProseItem, type TranscriptGroupItem, type WorklogLiveActivity,
 } from "./WorklogGroup";
 
 export interface AgentThreadDraftControls {
@@ -278,24 +280,21 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 			case "diff_review":
 				return (
 					<div className="mt-2.5 space-y-2.5" data-card-diff-review="">
-						<div className="flex flex-wrap items-center gap-2 text-[12px]">
-							<code className="code-chip font-mono">{req.payload.path}</code>
-							{req.payload.tool && <Pill>{req.payload.tool}</Pill>}
-							{req.payload.existed === false && <Pill tone="green">new file</Pill>}
-						</div>
 						{req.payload.lintError && <div className="rounded-[4px] border border-red/30 bg-red-soft px-2.5 py-1.5 text-[12px] text-red">{req.payload.lintError}</div>}
-						{req.payload.diff ? (
-							<pre className="max-h-72 overflow-auto rounded-[4px] border border-line bg-page p-2.5 font-mono text-[12px] leading-relaxed">{req.payload.diff}</pre>
-						) : (
-							<div className="grid gap-2 md:grid-cols-2">
-								{([["Before", req.payload.before], ["After", req.payload.after]] as const).map(([heading, content]) => (
-									<div key={heading}>
-										<div className="mb-1 text-[11px] font-medium text-subtle">{heading}</div>
-										<pre className="max-h-60 overflow-auto rounded-[4px] border border-line bg-page p-2 font-mono text-[11px]">{content || "(empty)"}</pre>
-									</div>
-								))}
-							</div>
-						)}
+						<CodeDiffViewer
+							path={req.payload.path}
+							before={req.payload.before}
+							after={req.payload.after}
+							patch={req.payload.diff}
+							isNewFile={req.payload.existed === false}
+							badges={
+								<>
+									{req.payload.tool && <Pill>{req.payload.tool}</Pill>}
+									{req.payload.existed === false && <Pill tone="green">new file</Pill>}
+								</>
+							}
+							maxHeight="28rem"
+						/>
 						{renderNoteInput("Optional review note…", "Diff review note", "data-diff-review-note")}
 						{renderActions([
 							{ label: "Apply", dataAttr: "data-diff-apply", response: { choice: "apply", ...notePayload }, variant: "primary" },
@@ -658,6 +657,7 @@ export interface AgentLiveStreamRegionProps {
 	streamSource: AgentStreamSource | null;
 	node: string;
 	agentId: string;
+	cwd?: string;
 	surface?: "agent" | "conversation";
 	grouped: readonly TranscriptGroupItem[];
 	hasVisibleEntries: boolean;
@@ -703,7 +703,7 @@ function toggleKeysInSet(prev: ReadonlySet<string>, keys: readonly string[], nex
 }
 
 export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
-	streamSource, node, agentId, surface = "agent", grouped, hasVisibleEntries, visibleOptimisticPrompts, loadedEntries, loadingEntries,
+	streamSource, node, agentId, cwd, surface = "agent", grouped, hasVisibleEntries, visibleOptimisticPrompts, loadedEntries, loadingEntries,
 	fallbackStreamingMessages, fallbackBashExecutions, running, connected, compact = false, attaching = false, emptyMessage,
 	pendingWakingLabel, pendingThinkingLabel, onReadEntry, onFork, onNavigateTree, onStreamMutate,
 	pendingRequests = [], resolvedApprovals = [], spawnPhase, lastRollback, onRespond,
@@ -814,15 +814,59 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 		}
 	}
 
+	const formatPendingToolsLabel = (pendingTools: StreamingMessageState["pendingTools"]): string | undefined => {
+		if (!pendingTools || pendingTools.length === 0) return undefined;
+		const names = pendingTools.map((tool) => tool.name).filter((name): name is string => Boolean(name));
+		if (names.length === 1) return `Preparing ${names[0]}…`;
+		if (names.length > 1) return `Preparing ${names.length} actions (${names.slice(0, 2).join(", ")}${names.length > 2 ? ", …" : ""})…`;
+		return pendingTools.length > 1 ? `Preparing ${pendingTools.length} actions…` : "Preparing action…";
+	};
+
 	const lastGroupIndex = grouped.length - 1;
+	const trailingItem = lastGroupIndex >= 0 ? grouped[lastGroupIndex] : undefined;
+	const firstLiveStreaming = visibleOptimisticPrompts.length === 0 ? liveStreamingMessages[0] : undefined;
+	const firstPendingLabel = formatPendingToolsLabel(firstLiveStreaming?.pendingTools);
+	const canFoldIntoTrailingWorklog = Boolean(
+		trailingItem?.kind === "worklog" &&
+		firstLiveStreaming &&
+		(Boolean(firstLiveStreaming.thinking) || (Boolean(firstPendingLabel) && !firstLiveStreaming.text)),
+	);
+	const foldedMessageId = canFoldIntoTrailingWorklog ? firstLiveStreaming!.messageId : undefined;
+	const foldedPendingTools = Boolean(canFoldIntoTrailingWorklog && firstPendingLabel && !firstLiveStreaming!.text);
+	const trailingWorklogLiveActivity: WorklogLiveActivity | undefined = canFoldIntoTrailingWorklog
+		? {
+				messageId: firstLiveStreaming!.messageId,
+				...(firstLiveStreaming!.thinking
+					? {
+							thinking: firstLiveStreaming!.thinking,
+							thinkingActive: !firstLiveStreaming!.text && !firstPendingLabel,
+						}
+					: {}),
+				...(foldedPendingTools && firstPendingLabel ? { pendingToolsLabel: firstPendingLabel } : {}),
+			}
+		: undefined;
+	const hasActiveActivityAfterTrailingWorklog = Boolean(
+		visibleOptimisticPrompts.length > 0 ||
+		liveBashExecutions.length > 0 ||
+		(firstLiveStreaming && Boolean(firstLiveStreaming.text)) ||
+		liveStreamingMessages.length > 1,
+	);
+
 	grouped.forEach((item, index) => {
 		if (item.kind === "worklog") {
 			const worklogKeys = collectWorklogKeys(item, handoffKeys);
+			const isTrailing = index === lastGroupIndex;
+			if (isTrailing && foldedMessageId && !worklogKeys.includes(foldedMessageId)) {
+				worklogKeys.push(foldedMessageId);
+			}
+			const worklogIsLive = Boolean(running && isTrailing && !hasActiveActivityAfterTrailingWorklog);
 			nodes.push(
 				<WorklogGroupView
 					key={item.id}
 					block={item}
-					isLive={running && index === lastGroupIndex}
+					isLive={worklogIsLive}
+					{...(cwd ? { cwd } : {})}
+					{...(isTrailing && trailingWorklogLiveActivity ? { liveActivity: trailingWorklogLiveActivity } : {})}
 					expanded={worklogKeys.some((key) => expandedWorklogKeys.has(key))}
 					turnKey={worklogKeys.join("\0")}
 					onToggleExpanded={handleToggleWorklogExpanded}
@@ -859,10 +903,32 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 		);
 	}
 	for (const msg of liveStreamingMessages) {
-		if (msg.thinking) {
-			nodes.push(<StreamingThinkingBlock key={`thinking:${msg.messageId}`} thinking={msg.thinking} expanded={expandedWorklogKeys.has(msg.messageId)} turnKey={msg.messageId} onToggleExpanded={handleToggleLiveThinking} />);
+		const isFolded = msg.messageId === foldedMessageId;
+		const pendingLabel = formatPendingToolsLabel(msg.pendingTools);
+		if (msg.thinking && !isFolded) {
+			const thinkingLive = !msg.text && !pendingLabel;
+			nodes.push(
+				<StreamingThinkingBlock
+					key={`thinking:${msg.messageId}`}
+					thinking={msg.thinking}
+					isLive={thinkingLive}
+					expanded={expandedWorklogKeys.has(msg.messageId)}
+					turnKey={msg.messageId}
+					onToggleExpanded={handleToggleLiveThinking}
+				/>,
+			);
 		}
-		nodes.push(<AssistantMessageSurface key={msg.messageId} surfaceId={msg.messageId} text={msg.text} streaming surface={surface} connected={connected} compact={compact} />);
+		if (msg.text) {
+			nodes.push(<AssistantMessageSurface key={msg.messageId} surfaceId={msg.messageId} text={msg.text} streaming surface={surface} connected={connected} compact={compact} />);
+		}
+		if (pendingLabel && !(isFolded && foldedPendingTools)) {
+			nodes.push(
+				<div key={`toolcall:${msg.messageId}`} className="row-in inline-flex items-center gap-2 py-0.5 text-[12px] text-subtle" data-streaming-toolcall={msg.messageId}>
+					<StatusGlyph mark="working" size={11} />
+					<span>{pendingLabel}</span>
+				</div>,
+			);
+		}
 	}
 	for (const bash of liveBashExecutions) nodes.push(<StreamingBashBlock key={`bash:${bash.id}`} id={bash.id} command={bash.command} stdout={bash.stdout} stderr={bash.stderr} />);
 	for (const approval of trailingApprovals) nodes.push(renderApproval(approval));
@@ -1284,6 +1350,7 @@ export function AgentThreadTranscriptBody({
 								streamSource={resolvedStreamSource}
 								node={node}
 								agentId={agent.agentId}
+								cwd={agent.cwd}
 								surface={surface}
 								grouped={grouped}
 								hasVisibleEntries={hasVisibleEntries}
@@ -1393,6 +1460,11 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 		}
 	}, [agent, ctrl.setLocalOptimisticPrompts, ctrl.usesStoreOptimistic, draftOptimisticPrompt, onConsumeDraftOptimisticPrompt]);
 
+	const resolveMarkdownFile = useMemo(
+		() => (isConversation ? undefined : createWorkspaceFileResolver(agent?.cwd, ctrl.resolvedAgentFilePaths, ctrl.recentFilePaths)),
+		[agent?.cwd, ctrl.recentFilePaths, ctrl.resolvedAgentFilePaths, isConversation],
+	);
+
 	if (!agent && !draft) {
 		return <div className="flex flex-1 items-center justify-center p-8 text-[13px] text-subtle" data-agent-missing="">Agent session is not available on {nodeName}.</div>;
 	}
@@ -1452,6 +1524,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 
 	return (
 		<AgentStreamTargetProvider value={streamTarget}>
+			<MarkdownFileResolverContext.Provider value={resolveMarkdownFile}>
 			<div className="flex min-h-0 min-w-0 flex-1 bg-[var(--ws-inset,var(--color-page))] text-ink" {...rootAttrs}>
 				<div className="flex min-h-0 min-w-0 flex-1 flex-col">
 					{header}
@@ -1555,6 +1628,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 					/>
 				)}
 			</div>
+			</MarkdownFileResolverContext.Provider>
 		</AgentStreamTargetProvider>
 	);
 }

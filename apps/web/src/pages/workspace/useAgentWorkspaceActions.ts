@@ -7,6 +7,7 @@ import { isConversationAgent, type NodesClient, type NodesSnapshot, type NodeVie
 import type { AgentInfo, ConversationTools, ServiceTier, TerminalInfo } from "../../nodes/contract";
 import { collectLiveWorkspaceIds, reconcileWorkspaceOverrides } from "../../nodes/workspace/agent-grouping";
 import { conversationKey, listConversations } from "../../nodes/workspace/ConversationsView";
+import type { OpenAgentDraftOptions } from "../../nodes/workspace/AgentRail";
 import type { DraftThreadSubmitParams } from "../../nodes/workspace/DraftThreadView";
 import { agentInboxKey } from "../../nodes/workspace/inbox";
 import { type MajorMode, type ShellDomain, saveSessionMajorMode } from "../../nodes/workspace/majorMode";
@@ -108,7 +109,7 @@ export function useServerWorkspaces(params: {
 	}, [snapshot.nodes, refreshWorkspaces]);
 
 	const handleAssignAgentWorkspace = useCallback(
-		async (targetNodeId: string, agentId: string, workspaceId: string | null) => {
+		async (targetNodeId: string, agentId: string, workspaceId: string | null, options?: { retryOnNotFound?: boolean }) => {
 			const key = `${targetNodeId}\n${agentId}`;
 			const seq = (assignWorkspaceSeqRef.current.get(key) ?? 0) + 1;
 			assignWorkspaceSeqRef.current.set(key, seq);
@@ -127,7 +128,22 @@ export function useServerWorkspaces(params: {
 				return next;
 			});
 			try {
-				await api.assignAgentWorkspace(targetNodeId, agentId, workspaceId);
+				const delays = options?.retryOnNotFound ? [0, 150, 300, 600, 1200] : [0];
+				let lastErr: unknown;
+				let assigned = false;
+				for (const delayMs of delays) {
+					if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+					try {
+						await api.assignAgentWorkspace(targetNodeId, agentId, workspaceId);
+						assigned = true;
+						break;
+					} catch (err) {
+						lastErr = err;
+						const status = typeof err === "object" && err !== null && "status" in err ? (err as { status?: unknown }).status : undefined;
+						if (!options?.retryOnNotFound || status !== 404) throw err;
+					}
+				}
+				if (!assigned) throw lastErr;
 				workspaceSyncSeqRef.current += 1;
 				ledgerOp?.commit();
 				if (seq > (assignWorkspaceConfirmedSeqRef.current.get(key) ?? 0)) {
@@ -192,6 +208,7 @@ export function useAgentWorkspaceActions(params: {
 	placeShown: (node: string) => string;
 	newTerminal: (node: string, place: string, groupId?: string, argv?: string[]) => void;
 	openBrowserTab: (node: string, agentId: string) => void;
+	onAssignAgentWorkspace?: (targetNodeId: string, agentId: string, workspaceId: string | null, options?: { retryOnNotFound?: boolean }) => Promise<void>;
 }) {
 	const {
 		client,
@@ -212,6 +229,7 @@ export function useAgentWorkspaceActions(params: {
 		placeShown,
 		newTerminal,
 		openBrowserTab,
+		onAssignAgentWorkspace,
 	} = params;
 
 	// RFC-008 repo-less Conversations domain state.
@@ -333,11 +351,11 @@ export function useAgentWorkspaceActions(params: {
 
 	/** Opens a zero-modal Draft Thread tab immediately in the active workspace pane. */
 	const openDraftThread = useCallback(
-		(node: string, where?: string) => {
+		(node: string, where?: string, options?: OpenAgentDraftOptions) => {
 			const listed = where !== undefined && (where === OTHER || latest.current.railNodes.get(node)?.places.has(where));
 			const targetPlace = listed ? where : placeShown(node);
-			const initialCwd = placePath(targetPlace);
-			hub.get(node).openDraft(targetPlace, initialCwd);
+			const initialCwd = options?.cwd?.trim() || placePath(targetPlace);
+			hub.get(node).openDraft(targetPlace, initialCwd, options?.workspaceId);
 			if (latest.current.nodeId !== node || latest.current.routeTerminal) {
 				revealed.current = undefined;
 				navigate(workspaceUrl(node));
@@ -436,6 +454,9 @@ export function useAgentWorkspaceActions(params: {
 				return;
 			}
 			hooks.onSpawned(spawn, created, targetPlace);
+			if (submitParams.workspaceId && onAssignAgentWorkspace) {
+				void onAssignAgentWorkspace(node, created.agentId, submitParams.workspaceId, { retryOnNotFound: true });
+			}
 			await runPostSpawnBootstrap(client, node, created.agentId, spawnRes, {
 				message: submitParams.message,
 				images: submitParams.images,
@@ -444,7 +465,7 @@ export function useAgentWorkspaceActions(params: {
 				onError: shell.reportActionError,
 			});
 		},
-		[client, hub, shell],
+		[client, hub, onAssignAgentWorkspace, shell],
 	);
 
 	const submitDraftThread = useCallback(

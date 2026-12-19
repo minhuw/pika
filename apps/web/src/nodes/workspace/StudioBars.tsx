@@ -1,7 +1,8 @@
 /** Fused 40px top-strip studio controls and collapsible bottom terminal drawer (`docs/specs/DESIGN.workspace.v2.md` §2.3, §3–§4). */
 
-import { Clipboard, Crop, Crosshair, File, GitBranch, Monitor, Plus, RotateCw, Terminal, X } from "lucide-react";
+import { Clipboard, Crop, Crosshair, GitBranch, Monitor, Plus, RotateCw, Terminal, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { FileTypeIcon } from "../../components/FileTypeIcon";
 import { UI_ICON_STROKE } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
@@ -85,7 +86,7 @@ export function CodeTopTabs({ tabs, activeTabId, editorSnapshot, onActivate, onC
 							{...tip(sanitize(tab.path))}
 							className="flex h-full min-w-0 items-center gap-1.5 pr-1 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
 						>
-							{tab.kind === "diff" ? <GitBranch size={12.5} {...ICON_PROPS} className="shrink-0 text-subtle" /> : <File size={12.5} {...ICON_PROPS} className="shrink-0 text-subtle" />}
+							{tab.kind === "diff" ? <GitBranch size={12.5} {...ICON_PROPS} className="shrink-0 text-subtle" /> : <FileTypeIcon path={tab.path} size={13} />}
 							<span className={cx("min-w-0 truncate", tab.kind === "file" && tab.preview && "italic")}>{name}</span>
 							{detail && <span className="shrink-0 text-[11px] font-normal text-subtle">{detail}</span>}
 							{dirty && <span className="size-1.5 shrink-0 rounded-full bg-ink/70" aria-label="Unsaved changes" />}

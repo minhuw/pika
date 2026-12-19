@@ -8,6 +8,7 @@ import {
 } from "../../components/ui-shadcn/dropdown-menu";
 import { Input } from "../../components/ui-shadcn/input";
 import { Switch } from "../../components/ui-shadcn/switch";
+import type { WorkspaceSummary } from "../../lib/types";
 import { FolderPathField, formatDisplayPath } from "../chrome/FolderPathField";
 import { FolderPickerDialog, normalizeFolderPath, resolveAbsFolderPath } from "../chrome/FolderPickerDialog";
 import { buildQuickRoots, loadRecentFolders, makeNodeListFolders, saveRecentFolder } from "../chrome/folderPickerWiring";
@@ -18,7 +19,7 @@ import { baseName, expandHome, type NodeFiles } from "../files";
 import { resolveSlashCommands } from "../slash-commands";
 import { ComposerDock, type ComposerSubmitPayload, type HarnessModelProvider, type HarnessSlashCommand } from "./ComposerDock";
 import { findModelMetadata, loadModelPreferences, saveLastSelection, type ModelPreferences } from "./modelPreferences";
-import { makesWorktrees, worktreePathFor, worktreeSlug } from "./places";
+import { makesWorktrees, visibleWorktrees, worktreePathFor, worktreeSlug } from "./places";
 import type { SurfaceContextChip } from "./surfaceContext";
 import { errorMessage, useWorkspaceFilePaths } from "./threadCanvasHooks";
 
@@ -26,6 +27,7 @@ export interface DraftThreadSubmitParams {
 	cwd: string;
 	checkoutId?: string;
 	createWorktreeBranch?: string;
+	workspaceId?: string;
 	provider?: string;
 	model?: string;
 	thinking?: AgentThinkingLevel;
@@ -34,12 +36,18 @@ export interface DraftThreadSubmitParams {
 	images: AgentImage[];
 }
 
+export interface DraftNodeOption {
+	id: string;
+	name: string;
+}
+
 export interface DraftTargetControllerOptions {
 	nodeId?: string;
 	nodeName: string;
 	home: string;
 	checkouts: readonly Checkout[];
 	activeWorktreePath?: string;
+	initialWorkspaceId?: string;
 	providers?: readonly HarnessModelProvider[];
 	filePaths?: readonly string[];
 	files?: NodeFiles;
@@ -50,6 +58,10 @@ export interface DraftTargetControllerOptions {
 }
 
 export interface DraftThreadViewProps extends Omit<DraftTargetControllerOptions, "active"> {
+	availableNodes?: readonly DraftNodeOption[];
+	onSelectNode?: (nodeId: string, options?: { workspaceId?: string }) => void;
+	workspaces?: readonly WorkspaceSummary[];
+	onCreateWorkspace?: () => void;
 	availableCommands?: readonly HarnessSlashCommand[];
 	canManageProviders?: boolean;
 	onConnectProvider?: (providerId?: string) => void;
@@ -78,11 +90,12 @@ export function buildTargetOptions(checkouts: readonly Checkout[]): DraftTargetO
 	for (const checkout of checkouts) {
 		const checkoutName = sanitize(checkout.name || baseName(checkout.path));
 		const canCreateWorktree = makesWorktrees(checkout);
-		if (checkout.kind === "folder" || checkout.worktrees.length === 0) {
+		const worktrees = visibleWorktrees(checkout);
+		if (checkout.kind === "folder" || worktrees.length === 0) {
 			options.push({ key: `${checkout.id}:${checkout.path}`, checkout, path: checkout.path, checkoutName, isMain: true, canCreateWorktree });
 			continue;
 		}
-		for (const wt of checkout.worktrees) {
+		for (const wt of worktrees) {
 			const branch = wt.branch ? sanitize(wt.branch) : wt.head?.slice(0, 7);
 			options.push({
 				key: `${checkout.id}:${wt.path}`, checkout, path: wt.path, checkoutName,
@@ -124,7 +137,7 @@ function DraftFieldRow({ inputId, label, dataAttr, children }: { inputId: string
 
 /** Shared stateful controller for Draft Thread target directory, isolated worktree, sticky prefs, and SWR `@file` candidates. */
 export function useDraftTargetController({
-	nodeId, nodeName, home, checkouts, activeWorktreePath, providers = [], filePaths, files, listFolders, onPickNative, connected = true, active = true,
+	nodeId, nodeName, home, checkouts, activeWorktreePath, initialWorkspaceId, providers = [], filePaths, files, listFolders, onPickNative, connected = true, active = true,
 }: DraftTargetControllerOptions) {
 	const targets = useMemo(() => buildTargetOptions(checkouts), [checkouts]);
 	const initialTarget = useMemo(
@@ -139,6 +152,7 @@ export function useDraftTargetController({
 	const [recentFolders, setRecentFolders] = useState<string[]>(() => loadRecentFolders(recentKey));
 	const [createWorktree, setCreateWorktree] = useState(false);
 	const [branchName, setBranchName] = useState("");
+	const [workspaceId, setWorkspaceId] = useState<string | undefined>(() => initialWorkspaceId);
 	const [menuPickerOpen, setMenuPickerOpen] = useState(false);
 	const [menuPickerInitialPath, setMenuPickerInitialPath] = useState(() => resolveAbsFolderPath(activeWorktreePath || home || "/", home));
 	const [menuPickerNotice, setMenuPickerNotice] = useState<string>();
@@ -153,6 +167,7 @@ export function useDraftTargetController({
 	const [mentionRequested, setMentionRequested] = useState(false);
 
 	useEffect(() => { setRecentFolders(loadRecentFolders(recentKey)); }, [recentKey]);
+	useEffect(() => { setWorkspaceId(initialWorkspaceId); }, [initialWorkspaceId]);
 
 	const resolvedListFolders = useMemo(() => listFolders ?? makeNodeListFolders(files), [files, listFolders]);
 	const quickRoots = useMemo(() => buildQuickRoots(checkouts, home), [checkouts, home]);
@@ -313,6 +328,7 @@ export function useDraftTargetController({
 			cwd: resolvedCwd,
 			...(checkoutId ? { checkoutId } : {}),
 			...(createWorktreeBranch ? { createWorktreeBranch } : {}),
+			...(workspaceId ? { workspaceId } : {}),
 			...(provider && modelId ? { provider, model: modelId } : modelId ? { model: modelId } : {}),
 			...(activeModelMeta?.reasoning !== false ? { thinking } : {}),
 			...(serviceTier ? { serviceTier } : {}),
@@ -337,7 +353,7 @@ export function useDraftTargetController({
 		targets, selectedTarget, isCustomMode, canIsolateWorktree, isolateActive, groupedByCheckout, filteredRecentFolders,
 		activeDirectory, resolvedFilePaths, filePathsLoading, previewWorktreePath, targetTriggerLabel, canBrowseFolder,
 		resolvedListFolders, quickRoots, onPickNative, customPath, setCustomPath, createWorktree, setCreateWorktree,
-		branchName, setBranchName, setUseCustomPath, setSelectedTargetKey, setMentionRequested, mentionRequested,
+		branchName, setBranchName, workspaceId, setWorkspaceId, setUseCustomPath, setSelectedTargetKey, setMentionRequested, mentionRequested,
 		menuPickerOpen, setMenuPickerOpen, menuPickerInitialPath, menuPickerNotice, setMenuPickerNotice,
 		applyPickedFolder, handleMenuBrowseFolder, prefs, setPrefs, provider, modelId, thinking, serviceTier,
 		handleSelectModel, handleThinkingChange, handleServiceTierChange, error, setError,
@@ -348,7 +364,12 @@ export function useDraftTargetController({
 export type DraftTargetController = ReturnType<typeof useDraftTargetController>;
 
 export interface DraftTargetHeaderProps {
+	nodeId?: string;
 	nodeName: string;
+	availableNodes?: readonly DraftNodeOption[];
+	onSelectNode?: (nodeId: string, options?: { workspaceId?: string }) => void;
+	workspaces?: readonly WorkspaceSummary[];
+	onCreateWorkspace?: () => void;
 	home: string;
 	controller: DraftTargetController;
 	connected: boolean;
@@ -357,11 +378,15 @@ export interface DraftTargetHeaderProps {
 	onOpenSpawnDialog?: () => void;
 }
 
-export function DraftTargetHeader({ nodeName, home, controller: c, connected, disabled = false, compact = false, onOpenSpawnDialog }: DraftTargetHeaderProps) {
+export function DraftTargetHeader({
+	nodeId, nodeName, availableNodes, onSelectNode, workspaces, onCreateWorkspace, home, controller: c, connected, disabled = false, compact = false, onOpenSpawnDialog,
+}: DraftTargetHeaderProps) {
 	const branchInputId = useId();
 	const customPathInputId = useId();
 	const worktreeToggleId = useId();
 	const controlsDisabled = !connected || disabled;
+	const canSwitchNode = Boolean(availableNodes && availableNodes.length > 1 && onSelectNode);
+	const selectedWorkspace = workspaces?.find((w) => w.id === c.workspaceId);
 
 	const selectCustom = (folderPath?: string) => {
 		c.setUseCustomPath(true);
@@ -373,15 +398,55 @@ export function DraftTargetHeader({ nodeName, home, controller: c, connected, di
 		c.setError(undefined);
 	};
 
+	const triggerHeight = compact ? "h-6 max-w-full" : "h-7 max-w-[340px]";
+	const pickerCls = cx(
+		"inline-flex min-w-0 items-center gap-1.5 rounded-[6px] border border-line bg-sidebar px-2 text-[12px] text-ink outline-none select-none hover:border-line-strong hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45",
+		triggerHeight,
+	);
+
 	return (
 		<div className="space-y-2 px-0.5">
-			<h1 className="text-[18px] leading-[1.3] font-semibold tracking-[-0.015em] text-ink">New thread</h1>
+			<h1 className="text-[18px] leading-[1.3] font-semibold tracking-[-0.015em] text-ink">New Agent</h1>
 
 			<div className="flex flex-wrap items-center gap-2 text-[12px] text-muted" data-draft-target-bar="">
-				<span className="inline-flex items-center gap-1.5 text-ink" data-draft-node={nodeName}>
-					<Icon name="device" size={13} className="shrink-0 text-muted" />
-					<span className="font-medium">{nodeName}</span>
-				</span>
+				{canSwitchNode ? (
+					<DropdownMenu modal={false}>
+						<DropdownMenuTrigger
+							type="button"
+							disabled={disabled}
+							aria-label={`Target machine: ${nodeName}`}
+							data-draft-node={nodeName}
+							data-draft-node-picker=""
+							className={pickerCls}
+						>
+							<Icon name="device" size={12} className="shrink-0 text-muted" />
+							<span className="min-w-0 truncate font-medium">{nodeName}</span>
+							<ChevronDown size={10} strokeWidth={1.6} aria-hidden="true" className="shrink-0 opacity-65" />
+						</DropdownMenuTrigger>
+						<DropdownMenuContent side="bottom" align="start" sideOffset={4} className="min-w-[200px]" data-draft-node-menu="">
+							<DropdownMenuGroup>
+								<DropdownMenuLabel>Machine</DropdownMenuLabel>
+								{availableNodes!.map((n) => (
+									<DropdownMenuItem
+										key={n.id}
+										data-draft-node-option={n.id}
+										onClick={() => {
+											if (n.id !== nodeId) onSelectNode!(n.id, c.workspaceId ? { workspaceId: c.workspaceId } : undefined);
+										}}
+									>
+										<DraftCheckmark active={n.id === nodeId} />
+										<span className={cx("truncate", n.id === nodeId && "font-medium")}>{n.name}</span>
+									</DropdownMenuItem>
+								))}
+							</DropdownMenuGroup>
+						</DropdownMenuContent>
+					</DropdownMenu>
+				) : (
+					<span className="inline-flex items-center gap-1.5 text-ink" data-draft-node={nodeName}>
+						<Icon name="device" size={13} className="shrink-0 text-muted" />
+						<span className="font-medium">{nodeName}</span>
+					</span>
+				)}
 				<span className="text-subtle" aria-hidden="true">·</span>
 
 				<DropdownMenu modal={false}>
@@ -390,10 +455,7 @@ export function DraftTargetHeader({ nodeName, home, controller: c, connected, di
 						disabled={controlsDisabled}
 						aria-label={`Target directory: ${c.targetTriggerLabel}`}
 						data-draft-worktree-picker=""
-						className={cx(
-							"inline-flex min-w-0 items-center gap-1.5 rounded-[4px] border border-line bg-sidebar px-2 text-[12px] text-ink outline-none select-none hover:border-line-strong hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45",
-							compact ? "h-6 max-w-full" : "h-7 max-w-[340px]",
-						)}
+						className={pickerCls}
 					>
 						<Icon name={!c.isCustomMode && c.selectedTarget?.checkout.kind === "git" ? "branch" : "folder"} size={12} className="shrink-0 text-muted" />
 						<span className="min-w-0 truncate font-medium">{c.targetTriggerLabel}</span>
@@ -453,6 +515,62 @@ export function DraftTargetHeader({ nodeName, home, controller: c, connected, di
 						</DropdownMenuItem>
 					</DropdownMenuContent>
 				</DropdownMenu>
+
+				{workspaces !== undefined && (
+					<DropdownMenu modal={false}>
+						<DropdownMenuTrigger
+							type="button"
+							disabled={controlsDisabled}
+							aria-label={`Target workspace: ${selectedWorkspace ? selectedWorkspace.name : "No workspace"}`}
+							data-draft-workspace-picker=""
+							className={cx(
+								"inline-flex min-w-0 items-center gap-1.5 rounded-[6px] border border-line bg-sidebar px-2 text-[12px] outline-none select-none hover:border-line-strong hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45",
+								selectedWorkspace ? "text-ink" : "text-muted",
+								compact ? "h-6 max-w-full" : "h-7 max-w-[220px]",
+							)}
+						>
+							<Icon name="tokens" size={12} className="shrink-0 text-muted" />
+							<span className={cx("min-w-0 truncate", selectedWorkspace && "font-medium")}>
+								{selectedWorkspace ? selectedWorkspace.name : "No workspace"}
+							</span>
+							<ChevronDown size={10} strokeWidth={1.6} aria-hidden="true" className="shrink-0 opacity-65" />
+						</DropdownMenuTrigger>
+						<DropdownMenuContent side="bottom" align="start" sideOffset={4} className="min-w-[220px]" data-draft-workspace-menu="">
+							<DropdownMenuGroup>
+								<DropdownMenuLabel>Workspace (optional)</DropdownMenuLabel>
+								<DropdownMenuItem
+									data-draft-workspace-option=""
+									onClick={() => c.setWorkspaceId(undefined)}
+								>
+									<DraftCheckmark active={!c.workspaceId} />
+									<span className={cx(!c.workspaceId && "font-medium")}>No workspace</span>
+									<DropdownMenuHint className="ml-auto text-[11px]">Ungrouped</DropdownMenuHint>
+								</DropdownMenuItem>
+								{workspaces.length > 0 && <DropdownMenuSeparator />}
+								{workspaces.map((ws) => (
+									<DropdownMenuItem
+										key={ws.id}
+										data-draft-workspace-option={ws.id}
+										onClick={() => c.setWorkspaceId(ws.id)}
+									>
+										<DraftCheckmark active={c.workspaceId === ws.id} />
+										<span className={cx("truncate", c.workspaceId === ws.id && "font-medium")}>{ws.name}</span>
+										<DropdownMenuHint className="ml-auto font-mono text-[11px]">#{ws.roomName}</DropdownMenuHint>
+									</DropdownMenuItem>
+								))}
+							</DropdownMenuGroup>
+							{onCreateWorkspace && (
+								<>
+									<DropdownMenuSeparator />
+									<DropdownMenuItem data-draft-create-workspace="" onClick={onCreateWorkspace}>
+										<DropdownMenuIcon><Icon name="plus" size={12} className="text-muted" /></DropdownMenuIcon>
+										<span>New Workspace…</span>
+									</DropdownMenuItem>
+								</>
+							)}
+						</DropdownMenuContent>
+					</DropdownMenu>
+				)}
 
 				{c.canIsolateWorktree && (
 					<label htmlFor={worktreeToggleId} className="ml-1 inline-flex items-center gap-1.5 text-[12px] text-muted select-none hover:text-ink">
@@ -581,7 +699,20 @@ export function DraftThreadView(props: DraftThreadViewProps) {
 			data-draft-thread=""
 		>
 			<div className={cx("mx-auto flex w-full flex-col gap-3", !compact && "max-w-[780px]")}>
-				<DraftTargetHeader nodeName={nodeName} home={home} controller={controller} connected={connected} disabled={submitting} compact={compact} onOpenSpawnDialog={onOpenSpawnDialog} />
+				<DraftTargetHeader
+					nodeId={props.nodeId}
+					nodeName={nodeName}
+					availableNodes={props.availableNodes}
+					onSelectNode={props.onSelectNode}
+					workspaces={props.workspaces}
+					onCreateWorkspace={props.onCreateWorkspace}
+					home={home}
+					controller={controller}
+					connected={connected}
+					disabled={submitting}
+					compact={compact}
+					onOpenSpawnDialog={onOpenSpawnDialog}
+				/>
 
 				<ComposerDock
 					providers={providers}

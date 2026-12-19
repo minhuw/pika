@@ -2,7 +2,7 @@ import { useMemo, type ReactNode } from "react";
 import { cx } from "../components/ui";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../components/ui-shadcn/collapsible";
 import type { Entry, ToolCall, ToolResultMessage } from "../lib/types";
-import { formatSpan } from "../trace/format";
+import { formatSpan, splitSpanParts } from "../trace/format";
 import { firstStringArg } from "../trace/kinds";
 import { findToolRenderer, type ToolRenderer } from "./tools/registry";
 import { Chevron, ToolErrorCallout } from "./tools/shared";
@@ -49,6 +49,45 @@ export function TranscriptToolBody({
 	);
 }
 
+export type DurationTier = "fast" | "medium" | "slow";
+
+/** Classifies a step duration into a 3-tier Graphite salience level (`<1s` fast, `1–5s` medium, `>=5s` slow). */
+export function classifyDurationTier(ms: number): DurationTier {
+	if (ms >= 5000) return "slow";
+	if (ms >= 1000) return "medium";
+	return "fast";
+}
+
+const DURATION_TIER_CLASS: Record<DurationTier, string> = {
+	fast: "text-subtle/80",
+	medium: "text-muted",
+	slow: "font-medium text-yellow",
+};
+
+/** Two-column tabular duration (`[right-aligned number][4px gap][right-aligned 2ch unit]`) with 3-tier salience highlighting. */
+export function AlignedSpan({ ms, className, dataAttr = false }: { ms?: number; className?: string; dataAttr?: boolean }) {
+	if (ms === undefined) {
+		return (
+			<span aria-hidden="true" className={cx("inline-flex shrink-0 items-baseline justify-end gap-1 tnum", className)}>
+				<span className="inline-block min-w-[4ch]" />
+				<span className="inline-block w-[2ch]" />
+			</span>
+		);
+	}
+	const { value, unit } = splitSpanParts(ms);
+	const tier = classifyDurationTier(ms);
+	return (
+		<span
+			className={cx("inline-flex shrink-0 items-baseline justify-end gap-1 tnum", className, DURATION_TIER_CLASS[tier])}
+			data-duration-tier={tier}
+			{...(dataAttr ? { "data-step-duration": "" } : {})}
+		>
+			<span className="inline-block min-w-[4ch] text-right" data-duration-value="">{value}</span>
+			<span className="inline-block w-[2ch] text-right opacity-75" data-duration-unit="">{unit}</span>
+		</span>
+	);
+}
+
 export interface TranscriptToolRowProps {
 	call: ToolCall;
 	result?: ToolResultMessage;
@@ -56,11 +95,20 @@ export interface TranscriptToolRowProps {
 	renderer?: ToolRenderer;
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
-	summary?: string;
+	summary?: ReactNode;
 	summaryClassName?: string;
+	summaryTitle?: string;
+	/** When true, renders the disclosure trigger as a sibling backdrop overlay so interactive controls inside `summary` never nest inside a `<button>`. */
+	interactiveSummary?: boolean;
+	/** Accessible label for the overlay disclosure trigger when `interactiveSummary` is true. */
+	triggerAriaLabel?: string;
+	inlineMetric?: ReactNode;
 	durationMs?: number;
 	durationClassName?: string;
 	durationDataAttr?: boolean;
+	reserveDurationColumn?: boolean;
+	alignDurationUnits?: boolean;
+	chevronClassName?: string;
 	leading: ReactNode;
 	trailing?: ReactNode;
 	badges?: ReactNode;
@@ -75,28 +123,75 @@ export interface TranscriptToolRowProps {
 
 /** Single unified collapsible tool-call disclosure shared by live Workspace worklogs and archived session transcripts. */
 export function TranscriptToolRow({
-	call, result, resultEntry, renderer: providedRenderer, open, onOpenChange, summary: explicitSummary, summaryClassName,
-	durationMs, durationClassName, durationDataAttr = false, leading, trailing, badges, trailingClassName,
+	call, result, resultEntry, renderer: providedRenderer, open, onOpenChange, summary: explicitSummary, summaryClassName, summaryTitle,
+	interactiveSummary = false, triggerAriaLabel, inlineMetric, durationMs, durationClassName, durationDataAttr = false, reserveDurationColumn = false, alignDurationUnits = false, chevronClassName, leading, trailing, badges, trailingClassName,
 	triggerClassName, panelClassName, chevronSize = 10, rootAttrs, triggerAttrs, panelAttrs,
 }: TranscriptToolRowProps) {
 	const fallbackRenderer = useMemo(() => (providedRenderer ? undefined : findToolRenderer(call.name)), [call.name, providedRenderer]);
 	const renderer = providedRenderer ?? fallbackRenderer!;
-	const summary = explicitSummary ?? resolveToolCallSummary(call);
+	const summary = explicitSummary !== undefined ? explicitSummary : resolveToolCallSummary(call);
+
+	const mainContent = (
+		<>
+			{leading}
+			{(summary || inlineMetric) && (
+				<span className="flex min-w-0 flex-1 items-center gap-2 pr-3">
+					{summary &&
+						(interactiveSummary ? (
+							<span className={cx("flex min-w-0 max-w-full items-center font-mono", summaryClassName)} title={summaryTitle}>
+								{summary}
+							</span>
+						) : (
+							<span className={cx("min-w-0 truncate font-mono", summaryClassName)} title={summaryTitle}>
+								{summary}
+							</span>
+						))}
+					{inlineMetric && <span className="shrink-0 font-mono text-[11px] tnum">{inlineMetric}</span>}
+				</span>
+			)}
+		</>
+	);
+
+	const trailingContent = (
+		<span className={cx("ml-auto flex shrink-0 items-center justify-end gap-1.5 tnum", interactiveSummary && "pointer-events-none relative z-10", trailingClassName)}>
+			{trailing}
+			{alignDurationUnits ? (
+				durationMs !== undefined || reserveDurationColumn ? (
+					<AlignedSpan ms={durationMs} className={durationClassName} dataAttr={durationDataAttr} />
+				) : null
+			) : durationMs !== undefined ? (
+				<span className={durationClassName} {...(durationDataAttr ? { "data-step-duration": "" } : {})}>{formatSpan(durationMs)}</span>
+			) : reserveDurationColumn ? (
+				<span aria-hidden="true" className={durationClassName} />
+			) : null}
+			{badges}
+			<span className={cx("inline-flex w-3 shrink-0 items-center justify-center", chevronClassName)}>
+				<Chevron open={open} size={chevronSize} />
+			</span>
+		</span>
+	);
 
 	return (
 		<Collapsible open={open} onOpenChange={onOpenChange} data-tool={renderer.id} data-tool-name={call.name} {...rootAttrs}>
-			<CollapsibleTrigger type="button" className={triggerClassName} {...triggerAttrs}>
-				{leading}
-				{summary && <span className={cx("min-w-0 flex-1 truncate font-mono", summaryClassName)}>{summary}</span>}
-				<span className={cx("ml-auto flex shrink-0 items-center gap-2 tnum", trailingClassName)}>
-					{trailing}
-					{durationMs !== undefined && (
-						<span className={durationClassName} {...(durationDataAttr ? { "data-step-duration": "" } : {})}>{formatSpan(durationMs)}</span>
-					)}
-					{badges}
-					<Chevron open={open} size={chevronSize} />
-				</span>
-			</CollapsibleTrigger>
+			{interactiveSummary ? (
+				<div className={cx(triggerClassName, "relative")}>
+					<CollapsibleTrigger
+						type="button"
+						aria-label={triggerAriaLabel ?? `Toggle ${call.name} details`}
+						className="absolute inset-0 cursor-pointer rounded-[4px] outline-none focus-visible:outline-2 focus-visible:outline-accent"
+						{...triggerAttrs}
+					/>
+					<span className="pointer-events-none relative z-10 flex min-w-0 flex-1 items-center gap-2">
+						{mainContent}
+					</span>
+					{trailingContent}
+				</div>
+			) : (
+				<CollapsibleTrigger type="button" className={triggerClassName} {...triggerAttrs}>
+					{mainContent}
+					{trailingContent}
+				</CollapsibleTrigger>
+			)}
 			<CollapsiblePanel className="my-0 py-0" {...panelAttrs}>
 				<div className={panelClassName}>
 					<TranscriptToolBody call={call} result={result} resultEntry={resultEntry} renderer={renderer} />

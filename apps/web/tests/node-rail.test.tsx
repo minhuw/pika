@@ -21,8 +21,8 @@ const node = (id: string, agents: AgentInfo[], ready = true, terminals: Terminal
 const rowAttrs = (root: ParentNode, sel = "[data-agent-row]") => [...root.querySelectorAll(sel)].map((r) => r.getAttribute("data-agent-row"));
 const sectionKeys = (root: ParentNode, section: string) => rowAttrs(root, `[data-rail-section='${section}'] [data-agent-row]`);
 const switchView = (root: ParentNode, view: "workspace" | "project" | "machine" | "directory" | "recents") => {
-	fireEvent.click(root.querySelector<HTMLElement>("[data-rail-menu]")!);
-	fireEvent.click(document.querySelector<HTMLElement>(`[data-rail-options-menu] [data-menu-item='view-${view}']`)!);
+	fireEvent.click(root.querySelector<HTMLElement>("[data-group-by-trigger]")!);
+	fireEvent.click(document.querySelector<HTMLElement>(`[data-group-by-menu] [data-group-by-option='${view}']`)!);
 };
 
 describe("the agent rail", () => {
@@ -48,7 +48,7 @@ describe("the agent rail", () => {
 		const header = q("[data-rail-header]")!;
 		expect([header.className.includes("h-10"), header.className.includes("pl-7"), header.hasAttribute("data-electron-drag")]).toEqual([true, true, true]);
 		const newThread = q<HTMLButtonElement>("[data-new-rpc-agent]")!;
-		expect(newThread.textContent).toContain("New thread");
+		expect(newThread.textContent).toContain("New Agent");
 		fireEvent.click(newThread);
 		expect([calls.newThread, q("[data-agent-filter]"), q("[data-node]")]).toEqual([1, null, null]);
 

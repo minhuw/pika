@@ -29,8 +29,8 @@ import {
 } from "./inbox";
 import { placeKey, type RailNode, type RailProject, type RailWorktree } from "./places";
 import {
-	addMenu, agentMenu, canonicalProjectMenu, checkoutMenu, directoryMenu, killNeedsConfirm, nodeMenu, otherMenu, projectMenu,
-	sidebarBackgroundMenu, workspaceAssignSubmenu, workspaceGroupMenu, worktreeMenu,
+	agentMenu, canonicalProjectMenu, checkoutMenu, directoryMenu, killNeedsConfirm, nodeMenu, otherMenu, projectMenu,
+	railCreateMenu, railOptionsMenu, sidebarBackgroundMenu, workspaceAssignSubmenu, workspaceGroupMenu, worktreeMenu,
 	type CanonicalProjectTarget, type CheckoutMenuActions, type CheckoutMenuState,
 } from "./rail-menus";
 import { installRailTree } from "./rail-tree";
@@ -188,12 +188,17 @@ export interface AgentRailProps {
 	commands?: MutableRefObject<PageCommands>;
 }
 
+export interface OpenAgentDraftOptions {
+	cwd?: string;
+	workspaceId?: string;
+}
+
 export interface RailOps {
 	can: (node: string, capability: string) => boolean;
 	connected: (node: string) => boolean;
 	fingerprint: (node: string) => string | undefined;
 	newTerminal: (node: string, place: string, agent: boolean) => void;
-	newRpcAgent?: (node: string, place: string) => void;
+	newRpcAgent?: (node: string, place: string, options?: OpenAgentDraftOptions) => void;
 	addCheckout: (node: string) => void;
 	cloneCheckout?: (node: string) => void;
 	openDesktop?: (node: string) => void;
@@ -274,7 +279,8 @@ export function AgentRail(props: AgentRailProps) {
 	const fold = (key: string) => setPrefs({ folded: toggled(prefs.folded, key) });
 	const isCollapsed = (node: string, project: RailProject) => (project.serverKey && ops ? project.collapsed : prefs.folded.includes(`${node}\n${project.id}`));
 	const toggleProject = (node: string, project: RailProject) => (project.serverKey && ops ? ops.setCollapsed(project, !project.collapsed) : fold(`${node}\n${project.id}`));
-	const newRpc = (node: string, place: string) => (ops?.newRpcAgent ? () => ops.newRpcAgent!(node, place) : undefined);
+	const newRpc = (node: string, place: string, options?: OpenAgentDraftOptions) =>
+		ops?.newRpcAgent ? () => (options ? ops.newRpcAgent!(node, place, options) : ops.newRpcAgent!(node, place)) : undefined;
 	const openMenu = (at: MenuAt, items: MenuEntry[], label: string, attrs: Record<string, string>) => rowMenu.open({ ...at, items, label, attrs });
 
 	const onRowMenu = (key: string, at: MenuAt) => {
@@ -469,13 +475,26 @@ export function AgentRail(props: AgentRailProps) {
 		);
 	};
 
+	const pickAgentNodeForWorkspace = (workspace: WorkspaceSummary): string | undefined => {
+		if (!ops?.newRpcAgent) return undefined;
+		if (props.currentNode && connected(props.currentNode) && can(props.currentNode, "agent")) return props.currentNode;
+		for (const item of agents.values()) {
+			if (effectiveWorkspaceId(item, agentWorkspaceOverrides) !== workspace.id) continue;
+			const nid = item.node.info.id;
+			if (connected(nid) && can(nid, "agent")) return nid;
+		}
+		return nodes.find((v) => connected(v.info.id) && can(v.info.id, "agent"))?.info.id;
+	};
+
 	const onWorkspaceMenu = (workspace: WorkspaceSummary, at: MenuAt) => {
 		const foldKey = `ws:${workspace.id}`;
+		const targetNode = pickAgentNodeForWorkspace(workspace);
 		openMenu(
 			at,
 			workspaceGroupMenu(
 				{ workspace, folded: prefs.folded.includes(foldKey) },
 				{
+					...opt({ newRpcAgent: targetNode ? newRpc(targetNode, OTHER, { workspaceId: workspace.id }) : undefined }),
 					openChatroom: () => onOpenWorkspaceChatroom?.(workspace), rename: () => onRenameWorkspace?.(workspace),
 					deleteWorkspace: () => onDeleteWorkspace?.(workspace), fold: () => fold(foldKey),
 				},
@@ -510,7 +529,7 @@ export function AgentRail(props: AgentRailProps) {
 				{
 					copyPath: copy(group.cwd), fold: () => fold(foldKey),
 					...opt({
-						newRpcAgent: newRpc(group.nodeId, resolvedPlace),
+						newRpcAgent: newRpc(group.nodeId, resolvedPlace, { cwd: group.cwd }),
 						newTerminal: ops ? () => ops.newTerminal(group.nodeId, resolvedPlace, false) : undefined,
 						reveal: canReveal && ops ? () => ops.revealPlace(group.nodeId, resolvedPlace) : undefined,
 					}),
@@ -521,67 +540,89 @@ export function AgentRail(props: AgentRailProps) {
 		);
 	};
 
+	const foldControls = () => {
+		const viewFoldPrefix = VIEW_FOLD_PREFIX[prefs.view];
+		const expandAll = () => {
+			if (prefs.view === "recents") return setPrefs({ collapsed: [] });
+			setPrefs({ folded: [] });
+			if (ops) for (const v of nodes) for (const p of railNodeOf(v.info.id)?.projects ?? []) if (p.serverKey && p.collapsed) ops.setCollapsed(p, false);
+		};
+		const collapseAll = () => {
+			if (prefs.view === "recents") return setPrefs({ collapsed: [...SECTIONS] });
+			const nextFolded = new Set(prefs.folded);
+			if (prefs.view === "workspace") {
+				for (const ws of workspaces ?? []) nextFolded.add(`ws:${ws.id}`);
+				nextFolded.add("ws:ungrouped");
+			} else if (prefs.view === "machine") {
+				for (const view of nodes) nextFolded.add(`machine:${view.info.id}`);
+			} else if (prefs.view === "directory") {
+				for (const agent of agents.values()) {
+					const raw = agent.agent ? sanitize(agent.agent.cwd) : sanitize(agent.terminal?.cwd ?? "");
+					nextFolded.add(`dir:${agent.node.info.id}\n${raw.replace(/\/+$/, "") || "/"}`);
+				}
+			} else if (prefs.view === "project") {
+				for (const group of groupAgentsByProject(nodes, [...agents.values()], railNodeOf, new Map())) {
+					if (group.singleNodeProject) {
+						const { nodeId, project } = group.singleNodeProject;
+						if (project.serverKey && ops) {
+							if (!project.collapsed) ops.setCollapsed(project, true);
+						} else nextFolded.add(`${nodeId}\n${project.id}`);
+					} else nextFolded.add(`proj:${group.projectKey}`);
+				}
+				for (const view of nodes) nextFolded.add(`${view.info.id}\n${OTHER}`);
+			}
+			setPrefs({ folded: [...nextFolded] });
+		};
+		const hasServerCollapsed = prefs.view === "project" && nodes.some((v) => railNodeOf(v.info.id)?.projects.some((p) => p.serverKey && p.collapsed));
+		const hasFoldedGroups =
+			prefs.view === "recents"
+				? prefs.collapsed.length > 0
+				: hasServerCollapsed || (viewFoldPrefix ? prefs.folded.some((k) => k.startsWith(viewFoldPrefix) || (prefs.view === "project" && k.includes("\n"))) : prefs.folded.length > 0);
+		return { expandAll, collapseAll, hasFoldedGroups, canCollapseAll: nodes.length > 0 || agents.size > 0 };
+	};
+
+	const onCreateMenu = (button: HTMLElement) => {
+		const node = props.currentNode;
+		const info = node && props.currentPlace && props.currentPlace !== OTHER ? railNodeOf(node)?.places.get(props.currentPlace) : undefined;
+		const place = info
+			? { place: info.worktree.place, name: info.checkout.checkout.kind === "folder" ? info.project.name : `${info.project.name} · ${info.worktree.label}`, checkout: info.checkout.checkout }
+			: undefined;
+		const connectedNodes = ops
+			? nodes.filter((v) => connected(v.info.id)).map((v) => ({ id: v.info.id, name: v.info.name, canAgent: can(v.info.id, "agent") }))
+			: [];
+		const items = railCreateMenu(
+			{
+				nodes: connectedNodes,
+				offline: ops ? nodes.filter((v) => v.pin && !connected(v.info.id)).map((v) => v.info.name) : [],
+				unpaired: ops ? nodes.filter((v) => !v.pin).map((v) => ({ id: v.info.id, name: v.info.name })) : [],
+				...(node ? { current: { node, ...opt({ place }) } } : {}),
+			},
+			{
+				...opt({
+					newRpcAgent: ops?.newRpcAgent ? (target: string, atPlace?: string) => ops.newRpcAgent!(target, atPlace ?? OTHER) : undefined,
+					createWorkspace: onCreateWorkspace,
+					addCheckout: ops ? (target: string) => ops.addCheckout(target) : undefined,
+					cloneCheckout: ops?.cloneCheckout ? (target: string) => ops.cloneCheckout!(target) : undefined,
+					newWorktree: ops ? (target: string, checkoutId: string) => ops.newWorktree(target, checkoutId) : undefined,
+					newTerminal: ops ? (target: string, atPlace?: string) => ops.newTerminal(target, atPlace ?? OTHER, false) : undefined,
+					pair: ops ? (target: string) => onNode(target) : undefined,
+					addNode: onAddNode,
+				}),
+			},
+		);
+		openMenu(menuBelow(button), items, "Create", { "data-add-menu": "" });
+	};
+
 	const onOptionsMenu = (button: HTMLElement) => {
-		const items: MenuEntry[] = [
-			{ kind: "header", label: "Group by" },
-			...AGENT_GROUP_BY_OPTIONS.map((o) => ({ id: `view-${o.id}`, label: o.label, checked: prefs.view === o.id, run: () => setPrefs({ view: o.id }) })),
-		];
-		if (ops) {
-			const node = props.currentNode;
-			const info = node && props.currentPlace && props.currentPlace !== OTHER ? railNodeOf(node)?.places.get(props.currentPlace) : undefined;
-			const place = info
-				? { place: info.worktree.place, name: info.checkout.checkout.kind === "folder" ? info.project.name : `${info.project.name} · ${info.worktree.label}`, checkout: info.checkout.checkout }
-				: undefined;
-			const connectedNodes = nodes
-				.filter((v) => connected(v.info.id))
-				.map((v) => ({ id: v.info.id, name: v.info.name, canAgent: can(v.info.id, "agent") }));
-			const actionEntries = addMenu(
-				{
-					nodes: connectedNodes,
-					offline: nodes.filter((v) => v.pin && !connected(v.info.id)).map((v) => v.info.name),
-					unpaired: nodes.filter((v) => !v.pin).map((v) => ({ id: v.info.id, name: v.info.name })),
-					...(node ? { current: { node, ...opt({ place }) } } : {}),
-				},
-				{
-					newTerminal: (target, atPlace, agent) => ops.newTerminal(target, atPlace ?? OTHER, agent),
-					addCheckout: (target) => ops.addCheckout(target),
-					newWorktree: (target, checkoutId) => ops.newWorktree(target, checkoutId),
-					pair: (target) => onNode(target),
-					...opt({ newRpcAgent: ops.newRpcAgent ? (target: string, atPlace: string | undefined) => ops.newRpcAgent!(target, atPlace ?? OTHER) : undefined }),
-				},
-			);
-			if (actionEntries.length > 0) items.push("separator", ...actionEntries);
-		}
-		if (onAddNode || onManageNodes) {
-			items.push("separator");
-			if (onAddNode) items.push({ id: "add-node", label: "Add node…", icon: "node", run: onAddNode });
-			if (onManageNodes) items.push({ id: "manage-nodes", label: "Manage nodes…", icon: "settings", run: onManageNodes });
-		}
-		openMenu(menuBelow(button), items, "Sidebar", { "data-add-menu": "", "data-rail-options-menu": "" });
+		const { expandAll, collapseAll, hasFoldedGroups, canCollapseAll } = foldControls();
+		const items = railOptionsMenu(
+			{ hasFoldedGroups, canCollapseAll },
+			{ expandAll, collapseAll, ...opt({ manageNodes: onManageNodes }) },
+		);
+		openMenu(menuBelow(button), items, "Sidebar", { "data-rail-options-menu": "" });
 	};
 
 	const checkoutNodes = nodes.filter((view) => connected(view.info.id));
-
-	const onAddProjectClick = (button: HTMLElement) => {
-		if (!ops || checkoutNodes.length === 0) return;
-		if (checkoutNodes.length === 1 && !ops.cloneCheckout) return ops.addCheckout(checkoutNodes[0]!.info.id);
-		const mapNodes = (prefix: string, icon: "folder" | "branch", run: (id: string) => void): MenuEntry[] =>
-			checkoutNodes.map((v) => ({ id: `${prefix}:${v.info.id}`, label: v.info.name, icon, run: () => run(v.info.id) }));
-		const items: MenuEntry[] =
-			checkoutNodes.length === 1
-				? [
-						{ id: `add-checkout:${checkoutNodes[0]!.info.id}`, label: "Add Existing Repository…", icon: "folder", run: () => ops.addCheckout(checkoutNodes[0]!.info.id) },
-						{ id: `clone-checkout:${checkoutNodes[0]!.info.id}`, label: "Clone or Create Repository…", icon: "branch", run: () => ops.cloneCheckout!(checkoutNodes[0]!.info.id) },
-					]
-				: [
-						{ kind: "header", label: "Add Existing Repository" },
-						...mapNodes("add-checkout", "folder", (id) => ops.addCheckout(id)),
-						...(ops.cloneCheckout
-							? ["separator" as const, { kind: "header" as const, label: "Clone or Create Repository" }, ...mapNodes("clone-checkout", "branch", (id) => ops.cloneCheckout!(id))]
-							: []),
-					];
-		openMenu(menuBelow(button), items, "Add Project", { "data-add-project-menu": "" });
-	};
 
 	const commitRename = (row: string, name: string | null) => {
 		setRenaming(undefined);
@@ -653,43 +694,7 @@ export function AgentRail(props: AgentRailProps) {
 	}, [props.commands]);
 
 	const onSidebarBackgroundMenu = (at: MenuAt) => {
-		const viewFoldPrefix = VIEW_FOLD_PREFIX[prefs.view];
-		const expandAll = () => {
-			if (prefs.view === "recents") return setPrefs({ collapsed: [] });
-			setPrefs({ folded: [] });
-			if (ops) for (const v of nodes) for (const p of railNodeOf(v.info.id)?.projects ?? []) if (p.serverKey && p.collapsed) ops.setCollapsed(p, false);
-		};
-		const collapseAll = () => {
-			if (prefs.view === "recents") return setPrefs({ collapsed: [...SECTIONS] });
-			const nextFolded = new Set(prefs.folded);
-			if (prefs.view === "workspace") {
-				for (const ws of workspaces ?? []) nextFolded.add(`ws:${ws.id}`);
-				nextFolded.add("ws:ungrouped");
-			} else if (prefs.view === "machine") {
-				for (const view of nodes) nextFolded.add(`machine:${view.info.id}`);
-			} else if (prefs.view === "directory") {
-				for (const agent of agents.values()) {
-					const raw = agent.agent ? sanitize(agent.agent.cwd) : sanitize(agent.terminal?.cwd ?? "");
-					nextFolded.add(`dir:${agent.node.info.id}\n${raw.replace(/\/+$/, "") || "/"}`);
-				}
-			} else if (prefs.view === "project") {
-				for (const group of groupAgentsByProject(nodes, [...agents.values()], railNodeOf, new Map())) {
-					if (group.singleNodeProject) {
-						const { nodeId, project } = group.singleNodeProject;
-						if (project.serverKey && ops) {
-							if (!project.collapsed) ops.setCollapsed(project, true);
-						} else nextFolded.add(`${nodeId}\n${project.id}`);
-					} else nextFolded.add(`proj:${group.projectKey}`);
-				}
-				for (const view of nodes) nextFolded.add(`${view.info.id}\n${OTHER}`);
-			}
-			setPrefs({ folded: [...nextFolded] });
-		};
-		const hasServerCollapsed = prefs.view === "project" && nodes.some((v) => railNodeOf(v.info.id)?.projects.some((p) => p.serverKey && p.collapsed));
-		const hasFoldedGroups =
-			prefs.view === "recents"
-				? prefs.collapsed.length > 0
-				: hasServerCollapsed || (viewFoldPrefix ? prefs.folded.some((k) => k.startsWith(viewFoldPrefix) || (prefs.view === "project" && k.includes("\n"))) : prefs.folded.length > 0);
+		const { expandAll, collapseAll, hasFoldedGroups, canCollapseAll } = foldControls();
 		openMenu(
 			at,
 			sidebarBackgroundMenu(
@@ -697,7 +702,7 @@ export function AgentRail(props: AgentRailProps) {
 					groupBy: prefs.view, groupByOptions: AGENT_GROUP_BY_OPTIONS,
 					canNewThread: Boolean(onNewThread && canNewThread !== false),
 					checkoutNodes: checkoutNodes.map((v) => ({ id: v.info.id, name: v.info.name })),
-					hasFoldedGroups, canCollapseAll: nodes.length > 0 || agents.size > 0,
+					hasFoldedGroups, canCollapseAll,
 				},
 				{
 					...opt({
@@ -721,22 +726,15 @@ export function AgentRail(props: AgentRailProps) {
 	const viewProps: ViewProps = {
 		...props, prefs, setPrefs, order, allAgents, onRowMenu, onProjectMenu, onCanonicalProjectMenu, onCheckoutMenu,
 		onWorktreeMenu, onOtherMenu, onNodeMenu, onWorkspaceMenu, onUngroupedWorkspaceMenu, onDirectoryMenu,
+		pickAgentNodeForWorkspace,
 		onSchedulePrefetch: schedulePrefetch, onCancelPrefetch: cancelPrefetch, isCollapsed, toggleProject, fold,
 		commitRename, renaming, setRenaming, filter: filter.trim(), onlyNeeds,
 	};
 	const newThreadShortcut = actionShortcut("agent.new");
 	const needsCount = inbox.layout.needs.length + inbox.layout.failed.length;
-	const canAddProject = Boolean(ops && checkoutNodes.length > 0);
-	const quickAddLabel =
-		prefs.view === "workspace" && onCreateWorkspace ? "New Workspace" :
-		prefs.view === "machine" && onAddNode ? "Add Machine" :
-		onNewThread ? "New thread" : "New…";
-	const onQuickAddClick = (button: HTMLElement) => {
-		if (prefs.view === "workspace" && onCreateWorkspace) return onCreateWorkspace();
-		if (prefs.view === "machine" && onAddNode) return onAddNode();
-		if (onNewThread && canNewThread !== false) return onNewThread();
-		onOptionsMenu(button);
-	};
+	const newAgentEnabled = Boolean(onNewThread && canNewThread !== false);
+	const showNewAgentRow = Boolean(onNewThread || canNewThread !== undefined);
+	const hasOptionsItems = Boolean(onManageNodes || nodes.length > 0 || agents.size > 0);
 
 	return (
 		<>
@@ -744,31 +742,44 @@ export function AgentRail(props: AgentRailProps) {
 				{...opt({ darwinDesktop: props.darwinDesktop, onCollapse: props.onCollapse })}
 				left={props.header ?? <span className="truncate text-[14px] font-semibold tracking-[-0.015em] text-ink" data-sidebar-heading="">Agents</span>}
 				right={
-					<button
-						type="button" className="flex size-7 shrink-0 items-center justify-center rounded-[4px] ws-ghost"
-						aria-label="Sidebar options" aria-haspopup="menu" aria-expanded={rowMenu.openFor === "Sidebar"}
-						data-rail-view={prefs.view} data-rail-add="" data-rail-menu="" {...tip("Grouping & actions")}
-						onClick={(e) => (rowMenu.openFor === "Sidebar" ? rowMenu.close() : onOptionsMenu(e.currentTarget))}
-					>
-						<Ellipsis size={15} {...RAIL_ICON} className="shrink-0" />
-					</button>
+					hasOptionsItems ? (
+						<button
+							type="button" className="flex size-7 shrink-0 items-center justify-center rounded-[4px] ws-ghost"
+							aria-label="Sidebar options" aria-haspopup="menu" aria-expanded={rowMenu.openFor === "Sidebar"}
+							data-rail-view={prefs.view} data-rail-menu="" {...tip("Sidebar options")}
+							onClick={(e) => (rowMenu.openFor === "Sidebar" ? rowMenu.close() : onOptionsMenu(e.currentTarget))}
+						>
+							<Ellipsis size={15} {...RAIL_ICON} className="shrink-0" />
+						</button>
+					) : undefined
 				}
 			/>
 
 			<SidebarSearch
 				inputRef={filterField} open={filterOpen} value={filter} onChange={setFilter} onClose={() => setFilterOpen(false)}
 				onArrowDown={() => list.current?.querySelector<HTMLElement>("[data-sidebar-row]")?.focus()}
-				placeholder="Filter threads, projects, machines…"
-				ariaLabel="Filter threads"
+				placeholder="Filter agents, projects, machines…"
+				ariaLabel="Filter agents"
 				inputAttrs={{ "data-rail-filter": "", "data-agent-filter": "" }}
 			/>
 
-			{onNewThread && (
+			{showNewAgentRow && (
 				<div className="shrink-0 space-y-0.5 px-2 pb-2">
-					<button type="button" disabled={canNewThread === false} onClick={onNewThread} {...tip("New thread", "agent.new")} data-new-rpc-agent="" className={cx(QUICK_NAV_BTN, "text-ink disabled:opacity-45")}>
+					<button
+						type="button"
+						disabled={!newAgentEnabled}
+						onClick={newAgentEnabled ? onNewThread : undefined}
+						{...tip(newAgentEnabled ? "New Agent" : "Connect a machine to start an agent", newAgentEnabled ? "agent.new" : undefined)}
+						data-new-rpc-agent=""
+						className={cx(QUICK_NAV_BTN, "text-ink disabled:cursor-not-allowed disabled:opacity-45")}
+					>
 						<SquarePen size={14} {...RAIL_ICON} className="shrink-0 text-muted transition-colors duration-[140ms] group-hover:text-ink" />
-						<span className="min-w-0 flex-1 truncate">New thread</span>
-						{newThreadShortcut && <span className="shrink-0 font-mono text-[11px] text-subtle">{newThreadShortcut}</span>}
+						<span className="min-w-0 flex-1 truncate">New Agent</span>
+						{!newAgentEnabled ? (
+							<span className="shrink-0 text-[11px] text-subtle">Offline</span>
+						) : newThreadShortcut ? (
+							<span className="shrink-0 font-mono text-[11px] text-subtle">{newThreadShortcut}</span>
+						) : null}
 					</button>
 				</div>
 			)}
@@ -794,32 +805,20 @@ export function AgentRail(props: AgentRailProps) {
 
 				<div className="ml-auto flex shrink-0 items-center gap-0.5">
 					<ToolbarButton
-						label={onlyNeeds ? "Show all threads" : "Filter needs attention"}
-						tipText={onlyNeeds ? "Showing threads needing attention (click to show all)" : needsCount > 0 ? `Needs attention (${needsCount})` : "Filter threads needing attention"}
+						label={onlyNeeds ? "Show all agents" : "Filter needs attention"}
+						tipText={onlyNeeds ? "Showing agents needing attention (click to show all)" : needsCount > 0 ? `Needs attention (${needsCount})` : "Filter agents needing attention"}
 						onClick={() => setOnlyNeeds((prev) => !prev)} className="relative"
 						attrs={{ "aria-pressed": onlyNeeds, "data-active": onlyNeeds ? "true" : undefined, "data-rail-needs-filter": "" }}
 					>
 						<Bell size={14} {...RAIL_ICON} className="shrink-0" />
 						{needsCount > 0 && <span className="pointer-events-none absolute top-1 right-1 size-[5.5px] rounded-full bg-yellow-glyph" aria-hidden="true" />}
 					</ToolbarButton>
-					{ops && (
-						<ToolbarButton
-							label="Add project" tipText={canAddProject ? "Add project / repository…" : "Connect a machine to add a repository"}
-							disabled={!canAddProject} onClick={(e) => onAddProjectClick(e.currentTarget)} className="disabled:opacity-35" attrs={{ "data-rail-add-project": "" }}
-						>
-							<FolderPlus size={14} {...RAIL_ICON} className="shrink-0" />
-						</ToolbarButton>
-					)}
-					{onAddNode && (
-						<ToolbarButton label="Add machine" tipText="Add machine / node…" onClick={onAddNode} attrs={{ "data-rail-add-machine": "" }}>
-							<Monitor size={14} {...RAIL_ICON} className="shrink-0" />
-						</ToolbarButton>
-					)}
 					<ToolbarButton
-						label={quickAddLabel} tipText={quickAddLabel} onClick={(e) => onQuickAddClick(e.currentTarget)}
-						attrs={{ "data-rail-quick-add": "", ...(prefs.view === "workspace" && onCreateWorkspace ? { "data-new-workspace": "" } : {}) }}
+						label="Create…" tipText="New Agent, Workspace, Repository, or Machine"
+						onClick={(e) => (rowMenu.openFor === "Create" ? rowMenu.close() : onCreateMenu(e.currentTarget))}
+						attrs={{ "aria-haspopup": "menu", "aria-expanded": rowMenu.openFor === "Create", "data-rail-add": "", "data-rail-quick-add": "" }}
 					>
-						<Plus size={13.5} {...RAIL_ICON} className="shrink-0" />
+						<Plus size={14} {...RAIL_ICON} className="shrink-0" />
 					</ToolbarButton>
 				</div>
 			</div>
@@ -861,6 +860,7 @@ type ViewProps = AgentRailProps & {
 	onWorkspaceMenu: (workspace: WorkspaceSummary, at: MenuAt) => void;
 	onUngroupedWorkspaceMenu: (at: MenuAt) => void;
 	onDirectoryMenu: (group: DirectoryGroupItem, at: MenuAt) => void;
+	pickAgentNodeForWorkspace: (workspace: WorkspaceSummary) => string | undefined;
 	onSchedulePrefetch?: (nodeId: string, agentId: string) => void;
 	onCancelPrefetch?: () => void;
 	isCollapsed: (node: string, project: RailProject) => boolean;
@@ -1163,6 +1163,7 @@ function WorkspaceGroupView(props: ViewProps) {
 				const unreadDot = workspace.unreadCount > 0 && (
 					<span className="size-[6px] shrink-0 rounded-full bg-accent" aria-label={`${workspace.unreadCount} unread in ${workspace.roomName}`} data-workspace-unread="" />
 				);
+				const targetNode = props.pickAgentNodeForWorkspace(workspace);
 				return (
 					<GroupCard
 						key={workspace.id} label={workspace.name} open={open} row={row}
@@ -1188,7 +1189,15 @@ function WorkspaceGroupView(props: ViewProps) {
 										{unreadDot}
 									</button>
 								) : unreadDot}
-								<span className="opacity-0 transition-opacity duration-[120ms] group-focus-within:opacity-100 group-hover:opacity-100">
+								<span className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity duration-[120ms] group-focus-within:opacity-100 group-hover:opacity-100">
+									{targetNode && props.ops?.newRpcAgent && (
+										<NewThreadButton
+											label={`New Agent in ${workspace.name}`}
+											rowKey={row}
+											onClick={() => props.ops!.newRpcAgent!(targetNode, OTHER, { workspaceId: workspace.id })}
+											attrs={{ "data-workspace-new-thread": workspace.id }}
+										/>
+									)}
 									<CardMoreButton label={`${workspace.name} actions`} rowKey={row} onClick={(btn) => onWorkspaceMenu(workspace, menuBelow(btn))} attrs={{ "data-workspace-more": workspace.id }} />
 								</span>
 							</>
@@ -1336,7 +1345,9 @@ function DirectoryGroupView(props: ViewProps) {
 				const open = isFoldOpen(props, row);
 				const running = countRunning(group.agents, inbox);
 				const firstPlace = group.agents[0]?.place;
+				const resolvedPlace = firstPlace && firstPlace !== OTHER ? firstPlace : OTHER;
 				const branch = firstPlace && firstPlace !== OTHER ? railNodeOf(group.nodeId)?.places.get(firstPlace)?.worktree.branch : undefined;
+				const canStartInDir = Boolean(props.ops?.connected(group.nodeId) && props.ops.can(group.nodeId, "agent") && props.ops.newRpcAgent);
 				return (
 					<GroupCard
 						key={group.key} label={group.label} open={open} row={row}
@@ -1347,7 +1358,19 @@ function DirectoryGroupView(props: ViewProps) {
 						sectionAttrs={{ "data-directory-group": group.key, "data-directory-cwd": group.cwd }}
 						headerExtra={<FoldedSummary list={group.agents} inbox={inbox} open={open} />}
 						restRight={open ? (running > 0 ? <RunningCountPill count={running} /> : <span className="text-[11px] text-subtle tnum">{group.agents.length}</span>) : undefined}
-						hoverActions={<CardMoreButton label={`${group.label} actions`} rowKey={row} onClick={(btn) => props.onDirectoryMenu(group, menuBelow(btn))} />}
+						hoverActions={
+							<>
+								{canStartInDir && (
+									<NewThreadButton
+										label={`New Agent in ${group.label}`}
+										rowKey={row}
+										onClick={() => props.ops!.newRpcAgent!(group.nodeId, resolvedPlace, { cwd: group.cwd })}
+										attrs={{ "data-directory-new-thread": group.cwd }}
+									/>
+								)}
+								<CardMoreButton label={`${group.label} actions`} rowKey={row} onClick={(btn) => props.onDirectoryMenu(group, menuBelow(btn))} />
+							</>
+						}
 						propertiesAttrs={{ "data-directory-properties": "" }}
 						properties={
 							(multiNode || branch || running > 0) && (
@@ -1642,6 +1665,25 @@ function CanonicalProjectBlock(
 	const totalWorktrees = group.railProjects?.reduce((sum, rp) => sum + rp.project.checkouts.reduce((acc, c) => acc + c.worktrees.length, 0), 0) ?? 0;
 	const shortRoot = group.projectRoot && group.nodeIds[0] ? homePath(sanitize(group.projectRoot), homeOf(group.nodeIds[0])) : undefined;
 	const cleanRepoSlug = group.repository ? sanitize(group.repository).replace(/^https?:\/\//i, "").replace(/\.git$/i, "") : undefined;
+	const quickTarget = (() => {
+		const ops = props.ops;
+		if (!ops?.newRpcAgent) return undefined;
+		const candidates: Array<{ nodeId: string; place: string; cwd?: string }> = [];
+		for (const { nodeId, project } of group.railProjects ?? []) {
+			if (!ops.connected(nodeId) || !ops.can(nodeId, "agent")) continue;
+			const wt = project.checkouts[0]?.worktrees.find((w) => w.isMain) ?? project.checkouts[0]?.worktrees[0];
+			if (!wt || wt.prunable) continue;
+			candidates.push({ nodeId, place: wt.place });
+		}
+		if (candidates.length === 0 && group.projectRoot) {
+			for (const nodeId of group.nodeIds) {
+				if (ops.connected(nodeId) && ops.can(nodeId, "agent")) {
+					candidates.push({ nodeId, place: OTHER, cwd: group.projectRoot });
+				}
+			}
+		}
+		return candidates.find((c) => c.nodeId === currentNode) ?? candidates[0];
+	})();
 
 	return (
 		<ProjectCard
@@ -1651,7 +1693,19 @@ function CanonicalProjectBlock(
 			tipText={group.repository ? `${group.displayName} (${group.repository})` : (group.projectRoot ?? group.projectKey)}
 			onToggle={() => fold(row)} onMenu={(at) => props.onCanonicalProjectMenu(group, at)}
 			sectionAttrs={{ "data-project": group.projectKey, "data-project-key": group.projectKey }}
-			hoverActions={<CardMoreButton label={`${group.displayName} actions`} rowKey={row} onClick={(btn) => props.onCanonicalProjectMenu(group, menuBelow(btn))} />}
+			hoverActions={
+				<>
+					{quickTarget && (
+						<NewThreadButton
+							label={`New Agent in ${group.displayName}`}
+							rowKey={row}
+							onClick={() => props.ops!.newRpcAgent!(quickTarget.nodeId, quickTarget.place, quickTarget.cwd ? { cwd: quickTarget.cwd } : undefined)}
+							attrs={{ "data-canonical-project-new-thread": group.projectKey }}
+						/>
+					)}
+					<CardMoreButton label={`${group.displayName} actions`} rowKey={row} onClick={(btn) => props.onCanonicalProjectMenu(group, menuBelow(btn))} />
+				</>
+			}
 			properties={
 				<>
 					{firstWorktree?.branch && <BranchTag branch={firstWorktree.branch} attr="data-project-branch" />}

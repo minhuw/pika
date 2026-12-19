@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { makesWorktrees, placeKey, placeOfTerminal, placePath, placeWords, splitPlace, worktreePathFor, worktreeSlug } from "../src/nodes/workspace/places";
+import { isInternalOrchestrationWorktree, makesWorktrees, placeKey, placeOfTerminal, placePath, placeWords, splitPlace, worktreePathFor, worktreeSlug } from "../src/nodes/workspace/places";
+import { buildTargetOptions } from "../src/nodes/workspace/DraftThreadView";
 import { OTHER } from "../src/nodes/workspace/store";
 import { cid, fakeKey, folderCheckout, gitCheckout, rail, worktree } from "./support/checkouts";
 import { DEFAULT_HOME as H } from "./support/workspace";
@@ -62,5 +63,25 @@ describe("a node's projects", () => {
 		expect(folder[0]).not.toHaveProperty("meta");
 		expect([placeWords(node.places.get(cards[1]!.place)), placeWords(node.places.get(folder[0]!.place)), node.places.size]).toEqual(["fix · repo", "notes", 4]);
 		expect([makesWorktrees(repo), makesWorktrees(notes), makesWorktrees({ ...repo, worktrees: [worktree(`${H}/w`, "w")] })]).toEqual([true, false, false]);
+	});
+
+	it("filters internal pika/worker/* and .git/herder/worktrees/* slots out of rail cards and draft target pickers", () => {
+		const repoWithWorkers = gitCheckout("w", `${H}/tokenzhang.com`, {
+			linked: [
+				worktree(`${H}/tokenzhang.com/.git/herder/worktrees/workers/w-7-3795b7`, "pika/worker/w-7-3795b7"),
+				worktree(`${H}/tokenzhang.com/.git/herder/worktrees/run-1/ro-abcdef123456`, undefined),
+				worktree(`${H}/tokenzhang.com-feat`, "feat/audit"),
+			],
+		});
+		expect(isInternalOrchestrationWorktree(repoWithWorkers.worktrees[1]!, repoWithWorkers.commonDir)).toBe(true);
+		expect(isInternalOrchestrationWorktree(repoWithWorkers.worktrees[2]!, repoWithWorkers.commonDir)).toBe(true);
+		expect(isInternalOrchestrationWorktree(repoWithWorkers.worktrees[3]!, repoWithWorkers.commonDir)).toBe(false);
+
+		const node = rail("mac", [repoWithWorkers]);
+		const cards = node.projects[0]!.checkouts[0]!.worktrees;
+		expect(cards.map((c) => c.label)).toEqual(["main", "feat/audit"]);
+
+		const targets = buildTargetOptions([repoWithWorkers]);
+		expect(targets.map((t) => t.branch)).toEqual(["main", "feat/audit"]);
 	});
 });

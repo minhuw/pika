@@ -1,17 +1,32 @@
 import { useMemo } from "react";
 import { CodeBlock, OutputBlock } from "../../components/code";
+import { CodeDiffViewer } from "../../components/CodeDiffViewer";
+import { FileTypeIcon } from "../../components/FileTypeIcon";
 import { cx, Toggle } from "../../components/ui";
 import { unifiedDiff, type DiffLine } from "../../lib/diff";
 import { languageForPath } from "../../lib/highlight";
 import { args, argNumber, argString, lineCount, okResult, PendingResult, ResultImages, resultText, type ToolRenderProps } from "./shared";
 
 export function toolPath(call: ToolRenderProps["call"]): string | undefined {
-	return argString(call, "path", "file_path", "filePath");
+	const direct = argString(call, "path", "file_path", "filePath", "target_file", "file");
+	if (direct) return direct;
+	const values = args(call);
+	if (Array.isArray(values.edits)) {
+		for (const item of values.edits) {
+			if (!item || typeof item !== "object") continue;
+			const rec = item as Record<string, unknown>;
+			for (const key of ["path", "file_path", "filePath", "file"]) {
+				if (typeof rec[key] === "string" && rec[key].trim()) return rec[key].trim();
+			}
+		}
+	}
+	return undefined;
 }
 
 function PathLine({ path, detail }: { path: string | undefined; detail?: string }) {
 	return (
-		<div className="flex flex-wrap items-baseline gap-x-2 text-[14px]">
+		<div className="flex flex-wrap items-center gap-x-2 text-[14px]">
+			{path && <FileTypeIcon path={path} size={14} />}
 			<span className="mono break-all">{path ?? "(no path)"}</span>
 			{detail && <span className="text-[13px] text-muted">{detail}</span>}
 		</div>
@@ -125,20 +140,28 @@ export function DiffView({ lines }: { lines: DiffLine[] }) {
 	);
 }
 
+const normalizeEditSnippet = (text: string): string => (text === "" || text.endsWith("\n") ? text : `${text}\n`);
+
 export function EditTool({ call, result }: ToolRenderProps) {
 	const path = toolPath(call);
-	const diffs = useMemo(() => editPairs(call).map((pair) => unifiedDiff(pair.oldText, pair.newText)), [call]);
-	const added = diffs.reduce((n, lines) => n + lines.filter((l) => l.kind === "add").length, 0);
-	const removed = diffs.reduce((n, lines) => n + lines.filter((l) => l.kind === "del").length, 0);
+	const pairs = useMemo(() => editPairs(call), [call]);
+	const { added, removed } = useMemo(() => countEditDiff(pairs), [pairs]);
 	return (
 		<div>
 			<PathLine
 				path={path}
-				detail={`${diffs.length} edit${diffs.length === 1 ? "" : "s"} · +${added} −${removed}`}
+				detail={`${pairs.length} edit${pairs.length === 1 ? "" : "s"} · +${added} −${removed}`}
 			/>
 			<div className="mt-2 space-y-2">
-				{diffs.map((lines, index) => (
-					<DiffView key={index} lines={lines} />
+				{pairs.map((pair, index) => (
+					<CodeDiffViewer
+						key={index}
+						path={path ?? "edit.txt"}
+						before={normalizeEditSnippet(pair.oldText)}
+						after={normalizeEditSnippet(pair.newText)}
+						compactHeader
+						maxHeight="26rem"
+					/>
 				))}
 			</div>
 			{!result && <PendingResult />}

@@ -5,6 +5,7 @@ import {
 	useCallback, useContext, useLayoutEffect, useMemo, useRef, useState,
 	type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode,
 } from "react";
+import { FileTypeIcon } from "../../components/FileTypeIcon";
 import { Icon } from "../../components/icons";
 import { KubaiCodeEmptyHero, KubaiWorkspaceEmptyHero } from "../../components/KubaiIcons";
 import { BUTTON, cx } from "../../components/ui";
@@ -35,7 +36,8 @@ import { AgentStreamProvider, type AgentStreamSource } from "./AgentStreamContex
 import { AgentOverflowMenu } from "./AgentThreadView";
 import type { HarnessSlashCommand } from "./ComposerDock";
 import { ReviewCommentsCard } from "./DiffReviewControls";
-import type { DraftThreadSubmitParams } from "./DraftThreadView";
+import type { WorkspaceSummary } from "../../lib/types";
+import type { DraftNodeOption, DraftThreadSubmitParams } from "./DraftThreadView";
 import { ThreadTabShell } from "./ThreadTabShell";
 import type { FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
 import { HudTelemetryContext } from "./hud/HudTelemetryContext";
@@ -98,6 +100,10 @@ export interface WorkspaceViewProps {
 	clientRole?: ClientRole;
 	checkouts?: readonly Checkout[];
 	activeWorktreePath?: string;
+	availableNodes?: readonly DraftNodeOption[];
+	onSelectDraftNode?: (nodeId: string, options?: { workspaceId?: string }) => void;
+	workspaces?: readonly WorkspaceSummary[];
+	onCreateWorkspace?: () => void;
 	files?: NodeFiles;
 	listFolders?: (dir: string) => Promise<string[]>;
 	onPickNative?: (defaultPath?: string) => Promise<string | null>;
@@ -155,7 +161,7 @@ function tabTitle(tab: WorkspaceTab, terminals: ReadonlyMap<string, TerminalInfo
 		const name = agent ? agentLabel(agent) : "Agent";
 		return { name, title: agent?.cwd ?? name };
 	}
-	if (tab.kind === "draft") return { name: "New thread", title: tab.initialCwd ? `New thread (${sanitize(tab.initialCwd)})` : "New thread" };
+	if (tab.kind === "draft") return { name: "New Agent", title: tab.initialCwd ? `New Agent (${sanitize(tab.initialCwd)})` : "New Agent" };
 	if (tab.kind === "browser") {
 		const agent = agents?.get(tab.agentId);
 		const name = agent ? `${agentLabel(agent)} Browser` : "Browser";
@@ -496,6 +502,11 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 		providers: view.modelProviders,
 		checkouts: view.checkouts ?? [],
 		activeWorktreePath: (isDraft ? tab.initialCwd : undefined) ?? view.activeWorktreePath,
+		...(isDraft && tab.initialWorkspaceId ? { initialWorkspaceId: tab.initialWorkspaceId } : {}),
+		...(view.availableNodes ? { availableNodes: view.availableNodes } : {}),
+		...(view.onSelectDraftNode ? { onSelectNode: view.onSelectDraftNode } : {}),
+		...(view.workspaces !== undefined ? { workspaces: view.workspaces } : {}),
+		...(view.onCreateWorkspace ? { onCreateWorkspace: view.onCreateWorkspace } : {}),
 		onSubmitDraft: (params: DraftThreadSubmitParams) => (view.onSubmitDraft ? view.onSubmitDraft(tab.id, params) : Promise.resolve()),
 		agent,
 		thread,
@@ -724,7 +735,13 @@ function TabItem({
 				{...dragAttributes} {...listeners}
 			>
 				{tab.pinned && <PinGlyph />}
-				{mark ? <StatusGlyph mark={mark} /> : <Icon name={TAB_KIND_ICON[tab.kind] ?? "file"} size={12} className="shrink-0" />}
+				{mark ? (
+					<StatusGlyph mark={mark} />
+				) : tab.kind === "file" ? (
+					<FileTypeIcon path={tab.path} size={13} />
+				) : (
+					<Icon name={TAB_KIND_ICON[tab.kind] ?? "file"} size={12} className="shrink-0" />
+				)}
 				<span className={cx("min-w-0 truncate", preview && "italic")}>{name}</span>
 				{detail && <span className="shrink-0 text-[11px] text-muted">{detail}</span>}
 			</button>

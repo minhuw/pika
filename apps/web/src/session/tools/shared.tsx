@@ -4,6 +4,21 @@ import { classifyImageContent } from "../../lib/safe-image";
 import type { Entry, ToolCall, ToolResultMessage } from "../../lib/types";
 import { contentImages, contentText } from "../timeline";
 
+export interface ToolName {
+	/** The name as called, e.g. `mcp__exa__web_search_exa`. */
+	full: string;
+	/** The tool's own name without an MCP prefix, e.g. `web_search_exa`. */
+	base: string;
+	/** The MCP server for `mcp__<server>__<tool>` names. */
+	server?: string;
+}
+
+export function parseToolName(name: string): ToolName {
+	const match = /^mcp__(.+?)__(.+)$/.exec(name);
+	if (match) return { full: name, base: match[2], server: match[1] };
+	return { full: name, base: name };
+}
+
 export interface ToolRenderProps {
 	call: ToolCall;
 	result?: ToolResultMessage;

@@ -1,5 +1,6 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { MarkdownFileOpenerContext, type MarkdownFileTarget } from "../src/components/Markdown";
 import type { ToolCall, ToolResultMessage } from "../src/lib/types";
 import { ToolView } from "../src/session/TimelineItemView";
 import { findToolRenderer, parseToolName, registerToolRenderer } from "../src/session/tools/registry";
@@ -25,7 +26,8 @@ describe("tool renderer registry", () => {
 		for (const [id, names] of [
 			["bash", ["bash"]], ["read", ["read", "mcp__tools__read"]], ["edit", ["edit"]], ["write", ["write"]], ["codemode", ["codemode"]], ["agent", ["Agent"]],
 			["web", ["web_search", "web_fetch", "fetch_content", "mcp__exa__web_search_exa", "mcp__brave-search__brave_web_search", "mcp__fetch__fetch"]],
-			["generic", ["mcp__github__create_issue", "grep"]],
+			["mcp", ["mcp__github__create_issue", "mcp__linear__create_issue"]],
+			["generic", ["grep"]],
 		] as const) for (const name of names) expect(findToolRenderer(name).id).toBe(id);
 	});
 	it("lets later views register renderers that take precedence", () => {
@@ -49,6 +51,74 @@ describe("tool renderers", () => {
 		const callout = within(node).getByRole("alert");
 		hasTexts(callout, "Exited with code 101", /cannot find value/);
 		expect(within(callout).queryByText(/Command exited with code/)).toBeNull();
+	});
+	it("bash: decomposes chained & piped commands into structured Steps with clickable file paths and Steps|Raw toggle", () => {
+		const opened: MarkdownFileTarget[] = [];
+		const onOpenFile = vi.fn((target: MarkdownFileTarget) => opened.push(target));
+		const cmd = "cd /Users/minhuw/Code/tokenzhang.com && sed -n 529,536p src/components/HomePage.astro && curl -s http://127.0.0.1:4321/ | rg Zhishuai";
+		const { container } = renderInSession(
+			<MarkdownFileOpenerContext.Provider value={onOpenFile}>
+				<ToolView call={call("c-chain", "bash", { command: cmd })} result={result("c-chain", "bash", "Matched 4 occurrences")} />
+			</MarkdownFileOpenerContext.Provider>,
+		);
+		const node = container.querySelector<HTMLElement>('[data-tool="bash"]')!;
+		expect(node.querySelector("[data-bash-cwd]")?.textContent).toBe("~/Code/tokenzhang.com");
+		expect(node.querySelectorAll("[data-bash-step-index]")).toHaveLength(2);
+		expect(node.querySelector('[data-bash-stage="rg"]')?.getAttribute("data-bash-piped")).toBe("true");
+		expect(node.querySelector('[data-bash-stage="curl"] [data-bash-step-command="curl"]')?.textContent).toBe("curl");
+		expect(node.querySelector('[data-bash-stage="curl"] [data-cli-logo]')).toBeNull();
+		expect(node.querySelector("[data-bash-copy-command]")?.getAttribute("aria-label")).toBe("Copy command");
+		expect(node.querySelector("[data-bash-copy-output]")?.getAttribute("aria-label")).toBe("Copy output");
+		expect(node.querySelectorAll("[data-bash-copy-step]")).toHaveLength(2);
+
+		// Clicking file argument resolves against lifted `cd` cwd and opens editor.
+		const fileBtn = node.querySelector<HTMLButtonElement>("[data-bash-open-file]")!;
+		expect(fileBtn.dataset.bashOpenFile).toBe("/Users/minhuw/Code/tokenzhang.com/src/components/HomePage.astro");
+		fireEvent.click(fileBtn);
+		expect(opened).toEqual([{ path: "/Users/minhuw/Code/tokenzhang.com/src/components/HomePage.astro", isDir: false }]);
+
+		// Toggling Raw displays the original full command verbatim.
+		fireEvent.click(within(node).getByRole("button", { name: "Raw" }));
+		expect(node.querySelector("[data-bash-raw] code")?.textContent).toBe(cmd);
+	});
+	it("bash: folds long outputs with Head+Tail preview, expands/collapses cleanly, and opens truncated log paths", () => {
+		const opened: MarkdownFileTarget[] = [];
+		const onOpenFile = vi.fn((target: MarkdownFileTarget) => opened.push(target));
+		const longLines = Array.from({ length: 30 }, (_, i) => `line ${i + 1}: test output`);
+		const { container } = renderInSession(
+			<MarkdownFileOpenerContext.Provider value={onOpenFile}>
+				<ToolView
+					call={call("c-long", "bash", { command: "pnpm test" })}
+					result={result("c-long", "bash", longLines.join("\n"), {
+						details: { truncation: { truncated: true, totalLines: 142, outputLines: 30 }, fullOutputPath: "/tmp/pi-long.log" },
+					})}
+				/>
+			</MarkdownFileOpenerContext.Provider>,
+		);
+		const node = container.querySelector<HTMLElement>('[data-tool="bash"]')!;
+		expect(node.querySelector("[data-bash-output-head]")?.textContent).toBe("line 1: test output\nline 2: test output\nline 3: test output");
+		expect(node.querySelector("[data-bash-output-tail]")?.textContent).toContain("line 30: test output");
+		expect(node.querySelector("[data-bash-expand-output]")?.textContent).toContain("21 lines hidden");
+		expect(node.querySelector("[data-bash-expand-output]")?.textContent).toContain("Show all 30 lines");
+
+		// Expanding shows full output + Collapse button; collapsing restores Head+Tail.
+		fireEvent.click(node.querySelector("[data-bash-expand-output]")!);
+		expect(node.querySelector("[data-bash-output-full]")?.textContent).toContain("line 15: test output");
+		fireEvent.click(node.querySelector("[data-bash-collapse-output]")!);
+		expect(node.querySelector("[data-bash-output-folded]")).not.toBeNull();
+
+		// Clicking truncated fullOutputPath opens log file in Code Editor.
+		fireEvent.click(node.querySelector("[data-bash-open-log='/tmp/pi-long.log']")!);
+		expect(opened).toEqual([{ path: "/tmp/pi-long.log", isDir: false }]);
+
+		// Error long output keeps 10 tail lines visible immediately so stack traces / errors are never hidden.
+		const errLines = Array.from({ length: 24 }, (_, i) => `err-line-${i + 1}`);
+		const errRender = renderTool("bash", "bash", { command: "cargo test" }, `${errLines.join("\n")}\n\nCommand exited with code 101`, { isError: true });
+		const errNode = errRender.node;
+		expect(errNode.querySelector("[data-bash-output-head]")?.textContent).toBe("err-line-1\nerr-line-2");
+		expect(errNode.querySelector("[data-bash-output-tail]")?.textContent).toContain("err-line-15");
+		expect(errNode.querySelector("[data-bash-output-tail]")?.textContent).toContain("err-line-24");
+		expect(errNode.querySelector("[data-bash-expand-output]")?.textContent).toContain("12 lines hidden");
 	});
 	it("read: path, line range, and highlighted content", async () => {
 		const { node } = renderTool("read", "read", { path: "src/lib/api.ts", offset: 10, limit: 20 }, 'export const answer = 42;\nconst name = "pika";');
@@ -97,6 +167,53 @@ describe("tool renderers", () => {
 		);
 		expect([...container.querySelectorAll<HTMLAnchorElement>("[data-link-card]")].map((c) => c.getAttribute("href"))).toEqual(["https://docs.rs/rusqlite", "https://crates.io/crates/zstd"]);
 		expect(screen.getByText("zstd crate")).toBeTruthy();
+		// MCP web call renders inside the unified MCP card with Links | Raw toggle.
+		const mcpCard = container.querySelector<HTMLElement>("[data-mcp-card]")!;
+		expect(mcpCard.querySelector("[data-mcp-server-label='exa']")?.textContent).toBe("Exa");
+		expect(mcpCard.querySelector("[data-mcp-method='web_search_exa']")?.textContent).toBe("web_search_exa");
+		fireEvent.click(within(mcpCard).getByRole("button", { name: "Raw" }));
+		expect(mcpCard.textContent).toContain("URL: https://crates.io/crates/zstd");
+	});
+	it("mcp: unified card with structured Params|JSON args, pretty JSON folding, empty output, and error state", () => {
+		const prs = Array.from({ length: 4 }, (_, i) => ({ number: 40 + i, title: `PR #${40 + i}`, state: "open", author: "minhuw" }));
+		const { node } = renderTool(
+			"mcp",
+			"mcp__github__list_prs",
+			{ repo: "minhuw/pika", state: "open", labels: ["ui", "mcp"], limit: 10 },
+			JSON.stringify(prs),
+		);
+		expect(node.querySelector("[data-mcp-card]")).not.toBeNull();
+		expect(node.querySelector("[data-mcp-server-label='github']")?.textContent).toBe("GitHub");
+		expect(node.querySelector("[data-mcp-method='list_prs']")?.textContent).toBe("list_prs");
+		expect(node.querySelector("[data-cli-logo='github']")).not.toBeNull();
+		expect(node.querySelector("[data-mcp-copy-args]")?.getAttribute("aria-label")).toBe("Copy arguments");
+		expect(node.querySelector("[data-mcp-copy-output]")?.getAttribute("aria-label")).toBe("Copy output");
+		expect(node.querySelector("[data-mcp-status-badge]")?.textContent).toBe("ok");
+		expect(node.querySelector("[data-mcp-param='labels'] [data-mcp-param-chips]")?.textContent).toBe("uimcp");
+
+		// Params -> JSON toggle shows verbatim formatted JSON arguments.
+		fireEvent.click(within(node).getByRole("button", { name: "JSON" }));
+		expect(node.querySelector("[data-mcp-raw-args] pre[data-language='json']")?.textContent).toContain('"repo": "minhuw/pika"');
+
+		// Minified JSON array auto-pretty-prints, folds long output, and toggles Pretty|Raw.
+		expect(node.querySelector("[data-mcp-output-folded]")).not.toBeNull();
+		expect(node.textContent).toContain("JSON · 4 items");
+		fireEvent.click(node.querySelector("[data-mcp-expand-output]")!);
+		expect(node.querySelector("[data-mcp-output-full]")?.textContent).toContain('"number": 43');
+		fireEvent.click(within(node).getByRole("button", { name: "Raw" }));
+		expect(node.textContent).toContain('[{"number":40');
+
+		// Empty output collapses to compact `Output · No output` strip with `ok` badge and no Copy output button.
+		const emptyRender = renderTool("mcp", "mcp__slack__ack", {}, "");
+		expect(emptyRender.node.querySelector("[data-mcp-no-args]")?.textContent).toBe("No arguments");
+		expect(emptyRender.node.querySelector("[data-mcp-output]")?.textContent).toContain("No output");
+		expect(emptyRender.node.querySelector("[data-mcp-copy-output]")).toBeNull();
+
+		// Error renders inside the card's recessed red alert section without a duplicate external callout.
+		const errRender = renderTool("mcp", "mcp__linear__create_issue", { team: "WEB" }, "GraphQL error: team not found", { isError: true });
+		const alerts = within(errRender.node).getAllByRole("alert");
+		expect(alerts).toHaveLength(1);
+		hasTexts(alerts[0]!, "MCP error", /team not found/);
 	});
 	it("Agent: card with type, description, model, status, tokens, duration, and child link", () => {
 		const child = { ...summary("child-1", { parentSessionId: "s1" }), parentToolCallId: "c" };

@@ -112,7 +112,7 @@ describe("active sessions page", () => {
 	it("explains how sessions appear when none are online", async () => {
 		mountActive();
 		const text = (await screen.findByText("No sessions online")).parentElement?.textContent ?? "";
-		for (const part of ["pi sessions logged into pika appear here while they run", "relay extension", "/pika login"]) expect(text).toContain(part);
+		for (const part of ["pi sessions connected to pika appear here while they run", "relay", "pika-node join"]) expect(text).toContain(part);
 		expect(await screen.findByText("No messages yet. Messages between sessions, and the ones you send from here, show up here; pika keeps the last 500.")).toBeTruthy();
 	});
 

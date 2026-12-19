@@ -41,6 +41,7 @@ export interface DesktopTabSpec extends BaseTab {
 export interface DraftTab extends BaseTab {
 	kind: "draft";
 	initialCwd?: string;
+	initialWorkspaceId?: string;
 	mountKey?: string;
 }
 export type WorkspaceTab = TerminalTab | FileTab | DiffTab | AgentTab | BrowserTabSpec | DesktopTabSpec | DraftTab;
@@ -124,10 +125,11 @@ export const desktopTab = (nodeId: string, displayId?: string): DesktopTabSpec =
 	...(displayId ? { displayId } : {}),
 	pinned: false,
 });
-export const draftTab = (initialCwd?: string, id = newId("draft:"), mountKey?: string): DraftTab => ({
+export const draftTab = (initialCwd?: string, id = newId("draft:"), mountKey?: string, initialWorkspaceId?: string): DraftTab => ({
 	kind: "draft",
 	id,
 	...(initialCwd ? { initialCwd } : {}),
+	...(initialWorkspaceId ? { initialWorkspaceId } : {}),
 	...(mountKey ? { mountKey } : {}),
 	pinned: false,
 });

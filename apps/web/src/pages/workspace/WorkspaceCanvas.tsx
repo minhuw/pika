@@ -1,7 +1,7 @@
 import { type ReactNode, useMemo, useState } from "react";
 import { BUTTON, Callout, cx } from "../../components/ui";
 import { PortalContainer } from "../../components/ui-shadcn/portal";
-import type { IceServersResponse } from "../../lib/types";
+import type { IceServersResponse, WorkspaceSummary } from "../../lib/types";
 import { FleetCanvas, type FleetCanvasProps, type FleetNodeItem } from "../../nodes/chrome/FleetView";
 import { PikaArchiveCanvas, type PikaArchiveSection } from "../../nodes/chrome/PikaArchiveView";
 import { tip, WorkspaceTooltips } from "../../nodes/chrome/Tooltips";
@@ -152,6 +152,8 @@ export interface WorkspaceMainCanvasProps {
 	theme: "light" | "dark";
 	lingerWarning: boolean;
 	canAgent: boolean;
+	workspaces?: readonly WorkspaceSummary[];
+	onCreateWorkspace?: () => void;
 	changedFileItems: readonly FloatingHighlightsChangedFile[] | undefined;
 	onSelectChangedFile: (path: string) => void;
 	onSelectChatroom: (room: string) => void;
@@ -210,6 +212,8 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		theme,
 		lingerWarning,
 		canAgent,
+		workspaces,
+		onCreateWorkspace,
 		changedFileItems,
 		onSelectChangedFile,
 		onSelectChatroom,
@@ -241,6 +245,14 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		healthVersion,
 		healthRevision,
 	} = props;
+
+	const availableAgentNodes = useMemo(
+		() =>
+			snapshot.nodes
+				.filter((v) => v.link.kind === "ready" && (client ? client.capabilities(v.info.id).has("agent") : true))
+				.map((v) => ({ id: v.info.id, name: v.info.name })),
+		[client, snapshot.nodes],
+	);
 
 	const fleetNodes: readonly FleetNodeItem[] = useMemo(
 		() =>
@@ -482,6 +494,10 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 								{...(client?.clientRole(ready.info.id) ? { clientRole: client.clientRole(ready.info.id) } : {})}
 								checkouts={ready.checkouts ?? []}
 								activeWorktreePath={placeRoot}
+								availableNodes={availableAgentNodes}
+								onSelectDraftNode={(nextNodeId, opts) => agentCtrl.openDraftThread(nextNodeId, undefined, opts)}
+								{...(workspaces !== undefined ? { workspaces } : {})}
+								{...(onCreateWorkspace ? { onCreateWorkspace } : {})}
 								{...(readyFiles ? { files: readyFiles } : {})}
 								{...(readyListFolders ? { listFolders: readyListFolders } : {})}
 								{...(readyDraftPickNative ? { onPickNative: readyDraftPickNative } : {})}

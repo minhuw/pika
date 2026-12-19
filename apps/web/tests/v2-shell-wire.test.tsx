@@ -109,14 +109,18 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		expect(agentRail.firstElementChild).toBe(railHeader);
 		expect(railHeader.querySelectorAll("button")).toHaveLength(2);
 		const groupBar = q("[data-group-by-bar]", agentRail)!;
-		expectAll(["[data-group-by-trigger]", "[data-rail-needs-filter]", "[data-rail-add-project]", "[data-rail-add-machine]", "[data-rail-quick-add]"], groupBar);
+		expectAll(["[data-group-by-trigger]", "[data-rail-needs-filter]", "[data-rail-add]"], groupBar);
+		expectNone(["[data-rail-add-project]", "[data-rail-add-machine]"], groupBar);
 		expect(q("[data-open-active-fleet]", agentRail)).toBeNull();
 
-		fireEvent.click(q("[data-rail-add-machine]", groupBar)!);
+		fireEvent.click(q("[data-rail-add]", groupBar)!);
+		const createMenu = await waitForEl("[data-add-menu]");
+		expect(createMenu.textContent).not.toContain("Group by");
+		fireEvent.click(q("[data-menu-item='add-node']", createMenu)!);
 		fireEvent.click(within(await waitForEl("[data-add-node-modal]")).getByRole("button", { name: "Cancel" }));
 		await waitGone("[data-add-node-modal]");
 
-		expect(q<HTMLButtonElement>("[data-new-rpc-agent]", agentRail)?.textContent).toContain("New thread");
+		expect(q<HTMLButtonElement>("[data-new-rpc-agent]", agentRail)?.textContent).toContain("New Agent");
 
 		// Left sidebar stays clean at rest (zero persistent search pill); top bar owns the single Quick Search trigger
 		expect(q("[data-rail-filter-toggle]", agentRail)).toBeNull();
@@ -138,16 +142,21 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		expect(threadRow.getAttribute("data-tip")).toContain("main · repo");
 		for (const banned of ["Nothing needs you", "Needs you", "Quiet"]) expect(agentRail.textContent).not.toContain(banned);
 
-		fireEvent.click(q("[data-rail-menu]", agentRail)!);
-		const optionsMenu = await waitForEl("[data-rail-options-menu]");
-		expect(q("[data-menu-item='add-node']", optionsMenu)).not.toBeNull();
-		fireEvent.click(q("[data-menu-item='view-recents']", optionsMenu)!);
+		fireEvent.click(q("[data-group-by-trigger]", agentRail)!);
+		const groupMenu = await waitForEl("[data-group-by-menu]");
+		fireEvent.click(q("[data-group-by-option='recents']", groupMenu)!);
 		expect(q("[data-rail-list]", agentRail)?.getAttribute("data-rail-list")).toBe("recents");
 		expectNone(["[data-rail-section='needs']", "[data-nothing-needs-you]", "[data-node-strip]"], agentRail);
 
-		fireEvent.click(q("[data-rail-menu]", agentRail)!);
-		fireEvent.click(q("[data-menu-item='view-project']", await waitForEl("[data-rail-options-menu]"))!);
+		fireEvent.click(q("[data-group-by-trigger]", agentRail)!);
+		fireEvent.click(q("[data-group-by-option='project']", await waitForEl("[data-group-by-menu]"))!);
 		expect(q("[data-rail-list]", agentRail)?.getAttribute("data-rail-list")).toBe("project");
+
+		fireEvent.click(q("[data-rail-menu]", agentRail)!);
+		const optionsMenu = await waitForEl("[data-rail-options-menu]");
+		expect(optionsMenu.textContent).not.toContain("Group by");
+		expect(q("[data-menu-item='manage-nodes']", optionsMenu)).not.toBeNull();
+		fireEvent.keyDown(optionsMenu, { key: "Escape" });
 
 		fireEvent.click(q("[data-fleet-trigger]")!);
 		const fleetCanvas = await waitForEl("[data-fleet-canvas]");

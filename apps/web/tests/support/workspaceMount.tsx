@@ -165,6 +165,7 @@ export interface RailHarnessProps {
 	onClosePane?: (key: string) => void;
 	onKill?: (key: string) => void;
 	onNewThread?: () => void;
+	canNewThread?: boolean;
 	onAddNode?: () => void;
 	onManageNodes?: () => void;
 	onOpenChatroom?: (ws: WorkspaceSummary) => void;
@@ -195,6 +196,7 @@ export function RailHarness({
 	onClosePane = () => {},
 	onKill = () => {},
 	onNewThread,
+	canNewThread,
 	onAddNode,
 	onManageNodes,
 	onOpenChatroom,
@@ -239,6 +241,7 @@ export function RailHarness({
 			{...(overrides ? { agentWorkspaceOverrides: overrides } : {})}
 			{...(commandsRef ? { commands: commandsRef } : wrapper === "aside" ? { commands: fallbackCommands } : {})}
 			{...(onNewThread ? { onNewThread } : {})}
+			{...(canNewThread !== undefined ? { canNewThread } : {})}
 			{...(onAddNode ? { onAddNode } : {})}
 			{...(onManageNodes ? { onManageNodes } : {})}
 			{...(onOpenChatroom ? { onOpenWorkspaceChatroom: onOpenChatroom } : {})}

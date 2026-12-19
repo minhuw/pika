@@ -375,7 +375,14 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 			const contentIndex = typeof event.contentIndex === "number" ? event.contentIndex : 0;
 			const kind = typeof event.kind === "string" ? event.kind : "text_delta";
 			const delta = typeof event.delta === "string" ? event.delta : "";
-			ctx.streamStore.appendMessageUpdate(node, agentId, { messageId, contentIndex, kind, delta });
+			const toolName = typeof event.toolName === "string" && event.toolName ? sanitize(event.toolName) : undefined;
+			ctx.streamStore.appendMessageUpdate(node, agentId, {
+				messageId,
+				contentIndex,
+				kind,
+				delta,
+				...(toolName ? { toolName } : {}),
+			});
 			return;
 		}
 		case "bash_execution_update": {

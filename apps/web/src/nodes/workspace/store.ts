@@ -242,10 +242,13 @@ export class NodeWorkspaces {
 		this.#commit();
 	}
 
-	openDraft(place: string, initialCwd?: string): DraftTab {
+	openDraft(place: string, initialCwd?: string, initialWorkspaceId?: string): DraftTab {
 		const current = this.layout(place);
 		const active = activeTab(current);
-		const tab = active?.kind === "draft" && active.initialCwd === initialCwd ? active : draftTab(initialCwd);
+		const tab =
+			active?.kind === "draft" && active.initialCwd === initialCwd && active.initialWorkspaceId === initialWorkspaceId
+				? active
+				: draftTab(initialCwd, undefined, undefined, initialWorkspaceId);
 		if (tab !== active) this.#layouts.set(place, addTab(current, tab));
 		this.#active = place;
 		this.#focus = { serial: ++this.#serial, place, tabId: tab.id };

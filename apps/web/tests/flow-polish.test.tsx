@@ -378,7 +378,7 @@ describe("DraftThreadView & AgentSpawnDialog polish", () => {
 		)).toBe("Clone or Create Repository…");
 	});
 
-	it("AgentRail empty state exposes Clone or create… beside Add Repository… and unifies Add Project menu labels", () => {
+	it("AgentRail empty state exposes Clone or create… beside Add Repository… and unifies Create menu repo labels", () => {
 		const cloneCheckout = vi.fn();
 		const ops = { ...makeRailOps({}, ["terminal", "files", "agent"]), can: () => true, cloneCheckout };
 		const { container } = render(
@@ -386,8 +386,8 @@ describe("DraftThreadView & AgentSpawnDialog polish", () => {
 		);
 		click("[data-empty-clone-checkout]", container);
 		expect(cloneCheckout).toHaveBeenCalledWith("mac");
-		click("[data-rail-add-project]", container);
-		const menu = q("[data-add-project-menu]");
+		click("[data-rail-add]", container);
+		const menu = q("[data-add-menu]");
 		expect(within(menu).getByRole("menuitem", { name: "Add Existing Repository…" })).toBeTruthy();
 		expect(within(menu).getByRole("menuitem", { name: "Clone or Create Repository…" })).toBeTruthy();
 	});

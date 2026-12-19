@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createWorkspaceFileResolver } from "../../components/FileTypeIcon";
+import { MarkdownFileResolverContext } from "../../components/Markdown";
 import { cx } from "../../components/ui";
 import { agentLabel, type AgentThreadState } from "../client";
 import type {
@@ -17,7 +19,8 @@ import type { AgentMutationMeta } from "../optimistic-ledger";
 import { AgentStreamTargetProvider, useAgentStreamSource, type AgentStreamSource } from "./AgentStreamContext";
 import { AgentDescendantOverlay, AgentHighlightsCard, AgentThreadTranscriptBody, buildAgentLiveComposerProps } from "./AgentThreadView";
 import { ComposerAlertBanner, ComposerDock, type ComposerDockProps, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
-import { DraftFolderPickerModal, DraftTargetHeader, useDraftTargetController, type DraftThreadSubmitParams } from "./DraftThreadView";
+import { DraftFolderPickerModal, DraftTargetHeader, useDraftTargetController, type DraftNodeOption, type DraftThreadSubmitParams } from "./DraftThreadView";
+import type { WorkspaceSummary } from "../../lib/types";
 import type { FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
 import { isThinkingLevel, type HarnessModelProvider } from "./modelPreferences";
 import type { SurfaceContextChip } from "./surfaceContext";
@@ -43,6 +46,11 @@ export interface ThreadTabShellProps {
 	files?: NodeFiles;
 	checkouts?: readonly Checkout[];
 	activeWorktreePath?: string;
+	initialWorkspaceId?: string;
+	availableNodes?: readonly DraftNodeOption[];
+	onSelectNode?: (nodeId: string, options?: { workspaceId?: string }) => void;
+	workspaces?: readonly WorkspaceSummary[];
+	onCreateWorkspace?: () => void;
 	listFolders?: (dir: string) => Promise<string[]>;
 	onPickNative?: (defaultPath?: string) => Promise<string | null>;
 	onOpenSpawnDialog?: () => void;
@@ -266,8 +274,14 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		...(resolvedOnChangeServiceTier ? { onChangeServiceTier: resolvedOnChangeServiceTier } : {}),
 	} as unknown as Partial<ComposerDockProps>;
 
+	const resolveMarkdownFile = useMemo(
+		() => (isDraft ? undefined : createWorkspaceFileResolver(agent?.cwd, ctrl.resolvedAgentFilePaths, ctrl.recentFilePaths)),
+		[agent?.cwd, ctrl.recentFilePaths, ctrl.resolvedAgentFilePaths, isDraft],
+	);
+
 	return (
 		<AgentStreamTargetProvider value={streamTarget}>
+			<MarkdownFileResolverContext.Provider value={resolveMarkdownFile}>
 			<div
 				className={cx("relative flex min-h-0 min-w-0 flex-1 bg-[var(--ws-inset,var(--color-page))] text-ink", className)}
 				data-thread-shell={isDraft ? "draft" : "agent"}
@@ -277,7 +291,19 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 				<div className={cx("relative flex min-h-0 min-w-0 flex-1 flex-col", isDraft && (compact ? "justify-end overflow-y-auto" : "justify-center overflow-y-auto"))}>
 					{isDraft ? (
 						<div className={cx("mx-auto w-full shrink-0", compact ? "px-3 pt-3 pb-2" : "max-w-[780px] px-5 pt-8 pb-3")} data-draft-header-slot="">
-							<DraftTargetHeader nodeName={nodeName} home={home} controller={draftController} connected={connected} compact={compact} onOpenSpawnDialog={onOpenSpawnDialog} />
+							<DraftTargetHeader
+								nodeId={node}
+								nodeName={nodeName}
+								availableNodes={props.availableNodes}
+								onSelectNode={props.onSelectNode}
+								workspaces={props.workspaces}
+								onCreateWorkspace={props.onCreateWorkspace}
+								home={home}
+								controller={draftController}
+								connected={connected}
+								compact={compact}
+								onOpenSpawnDialog={onOpenSpawnDialog}
+							/>
 						</div>
 					) : agent ? (
 						<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
@@ -292,7 +318,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 									)}
 								>
 									<div className="space-y-2 px-0.5">
-										<div className="text-[18px] leading-[1.3] font-semibold tracking-[-0.015em] text-ink">New thread</div>
+										<div className="text-[18px] leading-[1.3] font-semibold tracking-[-0.015em] text-ink">New Agent</div>
 										<div className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
 											<span className="font-medium text-ink">{nodeName}</span>
 											<span className="text-subtle">·</span>
@@ -426,6 +452,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 				)}
 				<DraftFolderPickerModal nodeName={nodeName} home={home} controller={draftController} />
 			</div>
+			</MarkdownFileResolverContext.Provider>
 		</AgentStreamTargetProvider>
 	);
 }

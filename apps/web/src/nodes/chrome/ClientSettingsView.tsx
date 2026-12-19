@@ -16,7 +16,8 @@ import { Button } from "../../components/ui-shadcn/button";
 import { Input } from "../../components/ui-shadcn/input";
 import { ToggleGroup, ToggleGroupItem } from "../../components/ui-shadcn/toggle-group";
 import { useCopyFeedback } from "../../lib/clipboard";
-import { type DesktopLocalNodePolicy, type DesktopLocalNodeStatus, type PikaDesktopBridge, useDesktop } from "../../lib/desktop";
+import { type DesktopLocalNodePolicy, type DesktopLocalNodeStatus, describeLocalNodeLinkIssue, type PikaDesktopBridge, useDesktop } from "../../lib/desktop";
+import { useHealth } from "../../lib/relay";
 import { AppearanceSection, DirectProvidersSection, PublishingDataSection, type SettingsWorkspaceContext } from "../../pages/Settings";
 import { KeysHelpContent } from "../KeysHelp";
 import type { Renderer } from "../renderer";
@@ -166,6 +167,8 @@ function ClientGeneralSection({
 }
 
 function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBridge; onFeedback?: (message: string) => void }) {
+	const desktop = useDesktop();
+	const health = useHealth();
 	const localNode = bridge.localNode;
 	const [status, setStatus] = useState<DesktopLocalNodeStatus | null>(null);
 	const [loading, setLoading] = useState(Boolean(localNode));
@@ -265,8 +268,13 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 
 	const currentPolicy: DesktopLocalNodePolicy = status?.desktopPolicy ?? "off";
 	const rtcHelper = status?.rtcHelper;
+	const linkIssue = describeLocalNodeLinkIssue(status, {
+		...(health.data?.version ? { serverVersion: health.data.version } : {}),
+		...(desktop.config?.origin ? { currentOrigin: desktop.config.origin, currentBasePath: desktop.config.basePath } : {}),
+	});
 	const advancedRows = [
 		...(status?.nodeHome ? [{ label: "PIKA_NODE_HOME", value: status.nodeHome }] : []),
+		...(status?.linkUrl ? [{ label: "Server link URL", value: status.linkUrl }] : []),
 		...(status?.nodeFingerprint ? [{ label: "Node key fingerprint", value: status.nodeFingerprint }] : []),
 	];
 
@@ -320,9 +328,19 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 											{status.running ? "Running" : status.installed ? "Stopped" : "Not installed"}
 										</Pill>
 									</span>
+									{status.running && status.daemonVersion && (
+										<span className="font-mono text-[11px] text-subtle tnum">v{status.daemonVersion}</span>
+									)}
 									{status.running && status.pid && <span className="font-mono text-[11px] text-subtle tnum">PID {status.pid}</span>}
 								</div>
 								{status.startError && <div className="mt-1 text-[12px] text-red">{status.startError}</div>}
+								{!status.startError && linkIssue && (
+									<div className="mt-2" data-local-node-link-issue="">
+										<Callout tone={linkIssue.tone} title={linkIssue.title}>
+											{linkIssue.detail}
+										</Callout>
+									</div>
+								)}
 							</div>
 							<div className="flex shrink-0 flex-wrap items-center gap-1.5">
 								{status.running

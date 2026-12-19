@@ -17,7 +17,7 @@ import {
 	shellPane,
 	splitPane,
 } from "../../nodes/panes/actions";
-import type { RailOps } from "../../nodes/workspace/AgentRail";
+import type { OpenAgentDraftOptions, RailOps } from "../../nodes/workspace/AgentRail";
 import { agentIdOfKey, splitKey } from "../../nodes/workspace/inbox";
 import type { MajorMode } from "../../nodes/workspace/majorMode";
 import {
@@ -85,7 +85,7 @@ export function useTerminalPaneActions(params: {
 	placeShown: (node: string) => string;
 	newTerminal: (node: string, place: string, groupId?: string, argv?: string[]) => void;
 	openPlace: (node: string, next: string) => void;
-	openDraftThread: (node: string, where?: string) => void;
+	openDraftThread: (node: string, where?: string, options?: OpenAgentDraftOptions) => void;
 	openBrowserTab: (node: string, agentId: string) => void;
 	openDesktopTab: (node: string) => void;
 	openCodeSidebar: (sidebar: "files" | "changes", saveMode?: boolean) => void;
@@ -512,7 +512,7 @@ export function useTerminalPaneActions(params: {
 			newTerminal(node, listed ? where : OTHER, undefined, agent ? ["pi"] : undefined);
 			if (latest.current.nodeId !== node) navigate(workspaceUrl(node));
 		},
-		newRpcAgent: (node, where) => openDraftThread(node, where),
+		newRpcAgent: (node, where, options) => openDraftThread(node, where, options),
 		addCheckout: (node) => shell.setAddingCheckout(node),
 		cloneCheckout: (node) => shell.setCloningCheckout(node),
 		openDesktop: (node) => openDesktopTab(node),

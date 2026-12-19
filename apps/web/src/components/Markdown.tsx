@@ -1,9 +1,132 @@
-import { memo } from "react";
+import { createContext, memo, type ReactNode, useContext } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { useCopyFeedback } from "../lib/clipboard";
 import { classifyImageSrc } from "../lib/safe-image";
 import { CodeBlock } from "./code";
+import {
+	FileTypeIcon,
+	formatFileLinkTitle,
+	type ParsedFileLink,
+	parseFileLinkHref,
+	parseInlineFileRef,
+} from "./FileTypeIcon";
 import { cx } from "./ui";
+
+export interface MarkdownFileTarget {
+	path: string;
+	isDir: boolean;
+	line?: number;
+	endLine?: number;
+}
+
+/** Optional workspace callback to open clicked `file://` links or resolved file chips in the Code Editor. */
+export const MarkdownFileOpenerContext = createContext<((target: MarkdownFileTarget) => void) | undefined>(undefined);
+
+/** Optional workspace resolver turning relative/basename inline file references (e.g. `global.css`) into absolute paths. */
+export const MarkdownFileResolverContext = createContext<((rawPath: string) => string | undefined) | undefined>(undefined);
+
+const LinkAncestryContext = createContext<"none" | "file" | "external">("none");
+
+function extractPlainCodeText(children: ReactNode): string | undefined {
+	if (typeof children === "string") return children;
+	if (Array.isArray(children) && children.every((child) => typeof child === "string")) {
+		return children.join("");
+	}
+	return undefined;
+}
+
+function InlineCodeChip({ children }: { children: ReactNode }) {
+	const ancestry = useContext(LinkAncestryContext);
+	const openFile = useContext(MarkdownFileOpenerContext);
+	const resolveFile = useContext(MarkdownFileResolverContext);
+
+	if (ancestry === "file") return <code className="code-chip">{children}</code>;
+
+	const text = extractPlainCodeText(children);
+	const parsed = text ? parseInlineFileRef(text) : null;
+	if (!parsed) return <code className="code-chip">{children}</code>;
+
+	const resolvedPath = ancestry === "none" && openFile ? resolveFile?.(parsed.path) : undefined;
+	if (openFile && resolvedPath) {
+		const fullTitle = formatFileLinkTitle({
+			path: resolvedPath,
+			...(parsed.line !== undefined ? { line: parsed.line } : {}),
+			...(parsed.endLine !== undefined ? { endLine: parsed.endLine } : {}),
+		});
+		return (
+			<button
+				type="button"
+				title={`Open ${fullTitle}`}
+				data-file-chip={parsed.path}
+				data-file-chip-target={resolvedPath}
+				{...(parsed.line !== undefined ? { "data-file-line": String(parsed.line) } : {})}
+				{...(parsed.endLine !== undefined ? { "data-file-end-line": String(parsed.endLine) } : {})}
+				className="code-chip code-chip-file code-chip-file-openable"
+				onClick={() => {
+					openFile({
+						path: resolvedPath,
+						isDir: false,
+						...(parsed.line !== undefined ? { line: parsed.line } : {}),
+						...(parsed.endLine !== undefined ? { endLine: parsed.endLine } : {}),
+					});
+				}}
+			>
+				<FileTypeIcon path={parsed.path} size={13} />
+				<span>{children}</span>
+			</button>
+		);
+	}
+
+	return (
+		<code
+			className="code-chip code-chip-file"
+			data-file-chip={parsed.path}
+			{...(parsed.line !== undefined ? { "data-file-line": String(parsed.line) } : {})}
+			{...(parsed.endLine !== undefined ? { "data-file-end-line": String(parsed.endLine) } : {})}
+		>
+			<FileTypeIcon path={parsed.path} size={13} />
+			<span>{children}</span>
+		</code>
+	);
+}
+
+function MarkdownFileLink({ parsed, children }: { parsed: ParsedFileLink; children: ReactNode }) {
+	const openFile = useContext(MarkdownFileOpenerContext);
+	const { copied, copy } = useCopyFeedback();
+	const canOpen = Boolean(openFile && !parsed.isDir);
+	const fullTitle = formatFileLinkTitle(parsed);
+	const title = copied ? `Copied ${fullTitle}` : canOpen ? `Open ${fullTitle}` : `Copy ${fullTitle}`;
+
+	return (
+		<a
+			href={parsed.href}
+			title={title}
+			data-file-link={parsed.path}
+			{...(parsed.line !== undefined ? { "data-file-line": String(parsed.line) } : {})}
+			{...(parsed.endLine !== undefined ? { "data-file-end-line": String(parsed.endLine) } : {})}
+			className="file-ref-link"
+			onClick={(event) => {
+				event.preventDefault();
+				if (canOpen) {
+					openFile!({
+						path: parsed.path,
+						isDir: parsed.isDir,
+						...(parsed.line !== undefined ? { line: parsed.line } : {}),
+						...(parsed.endLine !== undefined ? { endLine: parsed.endLine } : {}),
+					});
+				} else {
+					void copy(fullTitle);
+				}
+			}}
+		>
+			<FileTypeIcon path={parsed.path} isDir={parsed.isDir} size={14} />
+			<LinkAncestryContext.Provider value="file">
+				<span className="file-ref-label">{children || parsed.basename}</span>
+			</LinkAncestryContext.Provider>
+		</a>
+	);
+}
 
 const MENTION_CHIP_CLASS =
 	"rounded-sm border border-line bg-soft px-1 py-px font-mono text-[12.5px] font-medium text-ink";
@@ -83,6 +206,10 @@ export const markdownUrlTransform: UrlTransform = (url, key, node) => {
 		if (classified.kind === "external") return classified.href;
 		return "";
 	}
+	if (key === "href" && node.tagName === "a") {
+		const fileLink = parseFileLinkHref(url);
+		if (fileLink) return fileLink.href;
+	}
 	return defaultUrlTransform(url);
 };
 
@@ -95,13 +222,17 @@ function createMarkdownComponents(streaming: boolean): Components {
 			if (match || text.includes("\n")) {
 				return <CodeBlock code={text.replace(/\n$/, "")} language={match?.[1]} streaming={streaming} />;
 			}
-			return <code className="code-chip">{children}</code>;
+			return <InlineCodeChip>{children}</InlineCodeChip>;
 		},
-		a: ({ href, children }) => (
-			<a href={href} target="_blank" rel="noreferrer noopener">
-				{children}
-			</a>
-		),
+		a: ({ href, children }) => {
+			const fileLink = parseFileLinkHref(href);
+			if (fileLink) return <MarkdownFileLink parsed={fileLink}>{children}</MarkdownFileLink>;
+			return (
+				<a href={href} target="_blank" rel="noreferrer noopener">
+					<LinkAncestryContext.Provider value="external">{children}</LinkAncestryContext.Provider>
+				</a>
+			);
+		},
 		table: ({ children }) => (
 			<div className="max-w-full overflow-x-auto" data-markdown-table="">
 				<table>{children}</table>

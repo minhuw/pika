@@ -47,7 +47,7 @@
 		"croner": "^10.0.1",
 		"diff": "^8.0.4",
 		"nanoid": "^5.1.16",
-		"unbash": "^6.0.4"
+		"unbash": "catalog:"
 	},
 	"devDependencies": {
 		"@earendil-works/pi-agent-core": "catalog:",

@@ -1,7 +1,8 @@
 import { type ReactNode, useEffect, useState } from "react";
 import { BUTTON, Callout, cx } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
-import { useDesktop } from "../../lib/desktop";
+import { type DesktopLocalNodeStatus, describeLocalNodeLinkIssue, useDesktop } from "../../lib/desktop";
+import { useHealth } from "../../lib/relay";
 import type { WorkspaceSummary } from "../../lib/types";
 import type { Change } from "../../nodes/changes";
 import { SidebarGlyph } from "../../nodes/chrome/Chrome";
@@ -212,9 +213,16 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 						canClosePane={(key) => props.terminalCtrl.paneTabOf(key) !== undefined}
 						onClosePane={props.onClosePane}
 						onKill={props.onKillAgentOrTerminal}
-						{...(props.ready && props.place && props.canAgent
-							? { onNewThread: () => props.agentCtrl.openDraftThread(props.ready!.info.id, props.place!), canNewThread: !busy }
-							: {})}
+						{...(() => {
+							const targetNode =
+								props.ready && props.canAgent
+									? props.ready
+									: props.snapshot.nodes.find((v) => v.link.kind === "ready" && props.terminalCtrl.ops.can(v.info.id, "agent"));
+							const targetPlace = targetNode?.info.id === props.ready?.info.id ? props.place : undefined;
+							return targetNode
+								? { onNewThread: () => props.agentCtrl.openDraftThread(targetNode.info.id, targetPlace), canNewThread: !busy }
+								: { canNewThread: false };
+						})()}
 						onAddNode={() => shell.setAddNodeOpen(true)}
 						onManageNodes={() => shell.openClientSettings("nodes")}
 						onCollapse={collapseSidebar}
@@ -511,11 +519,8 @@ export function NodeGate({ client, view, fingerprint }: { client: NodesClient; v
 
 export function NodeLinkState({ view, client }: { view: NodeView; client: NodesClient }) {
 	const desktop = useDesktop();
-	const [localStatus, setLocalStatus] = useState<{
-		matchesLocal: boolean;
-		running: boolean;
-		error?: string;
-	} | null>(null);
+	const health = useHealth();
+	const [localStatus, setLocalStatus] = useState<(DesktopLocalNodeStatus & { matchesLocal: boolean; error?: string }) | null>(null);
 	const [startingLocal, setStartingLocal] = useState(false);
 
 	useEffect(() => {
@@ -534,6 +539,7 @@ export function NodeLinkState({ view, client }: { view: NodeView; client: NodesC
 						status.nodeRegistered && (!status.nodePublicKey || !view.info.publicKey || status.nodePublicKey === view.info.publicKey),
 					);
 					setLocalStatus({
+						...status,
 						matchesLocal,
 						running: Boolean(status.running),
 						...(status.startError ? { error: status.startError } : {}),
@@ -556,12 +562,15 @@ export function NodeLinkState({ view, client }: { view: NodeView; client: NodesC
 		try {
 			const res = await startFn();
 			setLocalStatus((prev) => ({
+				...prev,
+				...res.status,
 				matchesLocal: prev?.matchesLocal ?? true,
 				running: Boolean(res.status?.running ?? res.ok),
 				...(res.error ? { error: res.error } : res.status?.startError ? { error: res.status.startError } : {}),
 			}));
 		} catch (error) {
 			setLocalStatus((prev) => ({
+				...prev,
 				matchesLocal: prev?.matchesLocal ?? true,
 				running: false,
 				error: errorMessage(error),
@@ -575,6 +584,12 @@ export function NodeLinkState({ view, client }: { view: NodeView; client: NodesC
 	const id = view.info.id;
 	if (!view.info.online) {
 		const showLocalControls = Boolean(localStatus?.matchesLocal && desktop.bridge?.localNode?.start);
+		const linkIssue = showLocalControls
+			? describeLocalNodeLinkIssue(localStatus, {
+					...(health.data?.version ? { serverVersion: health.data.version } : {}),
+					...(desktop.config?.origin ? { currentOrigin: desktop.config.origin, currentBasePath: desktop.config.basePath } : {}),
+				})
+			: null;
 		return (
 			<>
 				<p className="mt-2 text-muted">This node is offline. It connects again when pika-node reaches the server.</p>
@@ -585,8 +600,15 @@ export function NodeLinkState({ view, client }: { view: NodeView; client: NodesC
 						</Callout>
 					</div>
 				)}
+				{showLocalControls && !localStatus?.error && linkIssue && (
+					<div className="mt-3" data-local-node-link-issue="">
+						<Callout tone={linkIssue.tone} title={linkIssue.title}>
+							{linkIssue.detail}
+						</Callout>
+					</div>
+				)}
 				{showLocalControls && (
-					<div className="mt-4 flex items-center gap-3">
+					<div className="mt-4 flex flex-wrap items-center gap-3">
 						<button
 							type="button"
 							className={BUTTON.primary}
@@ -597,8 +619,10 @@ export function NodeLinkState({ view, client }: { view: NodeView; client: NodesC
 							{startingLocal ? "Starting local node…" : localStatus?.running ? "Restart local node" : "Start local node"}
 						</button>
 						{localStatus?.running && !startingLocal && (
-							<span className="text-[12.5px] text-muted" role="status">
-								Local daemon running; waiting for server connection…
+							<span className="text-[12px] text-muted" role="status" data-local-node-status-text="">
+								{localStatus.linkError
+									? `Local daemon${localStatus.daemonVersion ? ` v${localStatus.daemonVersion}` : ""} running · ${localStatus.linkError}`
+									: `Local daemon${localStatus.daemonVersion ? ` v${localStatus.daemonVersion}` : ""} running; waiting for server connection…`}
 							</span>
 						)}
 					</div>

@@ -1,7 +1,7 @@
 import { OutputBlock } from "../../components/code";
 import { Icon } from "../../components/icons";
-import { Toggle } from "../../components/ui";
-import { args, argString, okResult, PendingResult, resultText, type ToolRenderProps } from "./shared";
+import { cx, Toggle } from "../../components/ui";
+import { args, argString, okResult, PendingResult, resultText, ToolErrorCallout, type ToolRenderProps } from "./shared";
 
 export interface WebLink {
 	url: string;
@@ -72,20 +72,34 @@ function displayUrl(url: string): { host: string; rest: string } {
 	}
 }
 
-export function LinkCard({ link }: { link: WebLink }) {
+export function LinkCard({ link, compact = false }: { link: WebLink; compact?: boolean }) {
 	const { host, rest } = displayUrl(link.url);
 	return (
 		<a
 			href={link.url}
 			target="_blank"
 			rel="noreferrer noopener"
-			className="flex min-w-0 items-start gap-3 border-b border-line px-1 py-1.5 hover:bg-hover"
+			className={cx(
+				"flex min-w-0 items-start transition-colors",
+				compact
+					? "gap-2 rounded-[4px] px-1.5 py-1.5 hover:bg-page/75"
+					: "gap-3 border-b border-line px-1 py-1.5 hover:bg-hover",
+			)}
 			data-link-card=""
 		>
-			<Icon name="globe" className="mt-1 shrink-0 text-muted" />
+			<Icon name="globe" size={compact ? 12 : undefined} className={cx("shrink-0", compact ? "mt-0.5 text-subtle" : "mt-1 text-muted")} />
 			<span className="min-w-0 flex-1">
-				<span className="block truncate text-[13.5px] font-medium underline decoration-ink/30 underline-offset-[3px]">{link.title ?? host}</span>
-				<span className="block truncate text-[12px] text-muted">
+				<span
+					className={cx(
+						"block truncate font-medium",
+						compact
+							? "font-sans text-[12px] text-ink"
+							: "text-[13px] underline decoration-ink/30 underline-offset-[3px]",
+					)}
+				>
+					{link.title ?? host}
+				</span>
+				<span className={cx("block truncate", compact ? "font-mono text-[11px] text-subtle" : "text-[12px] text-muted")}>
 					{host}
 					{rest}
 				</span>
@@ -112,6 +126,11 @@ export function WebTool({ call, result }: ToolRenderProps) {
 				<Toggle className="mt-2 text-[14px]" label={<span className="text-muted">Result text</span>}>
 					<OutputBlock text={text} />
 				</Toggle>
+			)}
+			{result?.isError && (
+				<div className="mt-2">
+					<ToolErrorCallout result={result} />
+				</div>
 			)}
 			{!result && <PendingResult />}
 		</div>

@@ -142,7 +142,7 @@
 	--color-sidebar: #f5f5f3;
 	--color-soft: #fbfbfa;
 	--color-hover: rgb(28 27 25 / 0.06);
-	--color-code: #f0efec;
+	--color-code: #eeeff2;
 	--color-raised: #ffffff;
 	--color-float: #ffffff;
 	--color-ink: #171716;
@@ -184,6 +184,22 @@
 	--color-red-glyph: #c82c23;
 	--color-on-red: #ffffff;
 	--color-red-soft: rgb(200 44 35 / 0.1);
+
+	/* Deterministic binary-hashed CLI chip tones (7 non-red Graphite-harmonized hues, >=5:1 contrast). */
+	--color-cli-amber: #8f510a;
+	--color-cli-amber-bg: rgb(180 105 14 / 0.1);
+	--color-cli-violet: #6d45a6;
+	--color-cli-violet-bg: rgb(120 78 184 / 0.1);
+	--color-cli-sage: #1c6b47;
+	--color-cli-sage-bg: rgb(28 118 76 / 0.1);
+	--color-cli-indigo: #3d4da8;
+	--color-cli-indigo-bg: rgb(68 85 190 / 0.1);
+	--color-cli-teal: #136972;
+	--color-cli-teal-bg: rgb(20 116 128 / 0.1);
+	--color-cli-rust: #9f461d;
+	--color-cli-rust-bg: rgb(184 82 34 / 0.1);
+	--color-cli-blue: #215ab8;
+	--color-cli-blue-bg: rgb(37 99 235 / 0.1);
 
 	/* Telemetry & frosted chart tooltip glass surfaces, plus strict ambient-only elevation shadows (no 1px border rings). */
 	--color-hud: #ffffff;
@@ -306,7 +322,7 @@
 	--color-sidebar: #141413;
 	--color-soft: #1b1b19;
 	--color-hover: rgb(248 246 240 / 0.068);
-	--color-code: #21211e;
+	--color-code: #242528;
 	--color-raised: #242421;
 	--color-float: #20201d;
 	--color-ink: #f0efe9;
@@ -346,6 +362,21 @@
 	--color-red-glyph: #f6796d;
 	--color-on-red: #141413;
 	--color-red-soft: rgb(246 121 109 / 0.14);
+
+	--color-cli-amber: #eab354;
+	--color-cli-amber-bg: rgb(234 179 84 / 0.14);
+	--color-cli-violet: #bfa0f5;
+	--color-cli-violet-bg: rgb(191 160 245 / 0.14);
+	--color-cli-sage: #6cd4a2;
+	--color-cli-sage-bg: rgb(108 212 162 / 0.14);
+	--color-cli-indigo: #95a4f7;
+	--color-cli-indigo-bg: rgb(149 164 247 / 0.14);
+	--color-cli-teal: #5ecad4;
+	--color-cli-teal-bg: rgb(94 202 212 / 0.14);
+	--color-cli-rust: #eb966b;
+	--color-cli-rust-bg: rgb(235 150 107 / 0.14);
+	--color-cli-blue: #75b2f8;
+	--color-cli-blue-bg: rgb(117 178 248 / 0.14);
 
 	--color-hud: #191917;
 	--color-hud-bezel: #141412;
@@ -542,13 +573,284 @@
 	.code-chip {
 		font-family: var(--font-mono);
 		font-size: 0.86em;
-		padding: 0.12em 0.38em;
+		padding: 0.08em 0.36em;
 		border-radius: var(--radius-xs);
-		border: 1px solid color-mix(in srgb, var(--color-line) 80%, transparent);
 		background: var(--color-code);
 		color: var(--color-chip);
 		font-variant-numeric: normal;
+		box-decoration-break: clone;
+		-webkit-box-decoration-break: clone;
 	}
+
+	.code-chip-file {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.32em;
+		vertical-align: -0.17em;
+		padding: 0.05em 0.38em 0.05em 0.28em;
+		line-height: 1.35;
+	}
+	button.code-chip-file-openable {
+		cursor: pointer;
+		border: 0;
+		text-align: left;
+		transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+	}
+	button.code-chip-file-openable:hover {
+		background: var(--color-blue-soft);
+		color: var(--color-blue);
+	}
+	button.code-chip-file-openable:focus-visible {
+		outline: 2px solid var(--color-accent);
+		outline-offset: 1px;
+	}
+
+	.cli-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		flex-shrink: 0;
+		border-radius: var(--radius-xs);
+		padding: 1px 6px;
+		font-family: var(--font-mono);
+		font-size: 11px;
+		font-weight: 500;
+		line-height: 1.35;
+		background: var(--color-soft);
+		color: var(--color-ink);
+	}
+	.cli-chip-branded {
+		padding: 1px 6px 1px 4.5px;
+		background: var(--color-code);
+		color: var(--color-chip);
+	}
+	.cli-chip-mcp {
+		font-family: var(--font-sans);
+	}
+	.cli-chip[data-cli-tone="amber"] { background: var(--color-cli-amber-bg); color: var(--color-cli-amber); }
+	.cli-chip[data-cli-tone="violet"] { background: var(--color-cli-violet-bg); color: var(--color-cli-violet); }
+	.cli-chip[data-cli-tone="sage"] { background: var(--color-cli-sage-bg); color: var(--color-cli-sage); }
+	.cli-chip[data-cli-tone="indigo"] { background: var(--color-cli-indigo-bg); color: var(--color-cli-indigo); }
+	.cli-chip[data-cli-tone="teal"] { background: var(--color-cli-teal-bg); color: var(--color-cli-teal); }
+	.cli-chip[data-cli-tone="rust"] { background: var(--color-cli-rust-bg); color: var(--color-cli-rust); }
+	.cli-chip[data-cli-tone="blue"] { background: var(--color-cli-blue-bg); color: var(--color-cli-blue); }
+
+	.cli-logo-git { color: #f05032; }
+	.cli-logo-github { color: #1f2328; }
+	.cli-logo-gitlab { color: #e24329; }
+	.cli-logo-pnpm { color: #f69220; }
+	.cli-logo-npm { color: #cb3837; }
+	.cli-logo-yarn { color: #2c8ebb; }
+	.cli-logo-bun { color: #cf8c3c; }
+	.cli-logo-node { color: #3c873a; }
+	.cli-logo-deno { color: #1f2328; }
+	.cli-logo-rust { color: #c84b1d; }
+	.cli-logo-python { color: #3776ab; }
+	.cli-logo-pytest { color: #0a9edc; }
+	.cli-logo-vitest { color: #6e9a19; }
+	.cli-logo-vite { color: #646cff; }
+	.cli-logo-typescript { color: #2364c7; }
+	.cli-logo-biome { color: #2563eb; }
+	.cli-logo-eslint { color: #4b32c3; }
+	.cli-logo-prettier { color: #56b3b4; }
+	.cli-logo-turbo { color: #e01e5a; }
+	.cli-logo-next { color: #1f2328; }
+	.cli-logo-astro { color: #1f2328; }
+	.cli-logo-electron { color: #2b7b94; }
+	.cli-logo-go { color: #00add8; }
+	.cli-logo-java { color: #2d6ca8; }
+	.cli-logo-ruby { color: #cc342d; }
+	.cli-logo-php { color: #6c72a8; }
+	.cli-logo-swift { color: #e84e36; }
+	.cli-logo-zig { color: #d98218; }
+	.cli-logo-flutter { color: #027dfd; }
+	.cli-logo-docker { color: #1d63ed; }
+	.cli-logo-kubernetes { color: #326ce5; }
+	.cli-logo-cloudflare { color: #f38020; }
+	.cli-logo-terraform { color: #7b42bc; }
+	.cli-logo-aws { color: #e07b00; }
+	.cli-logo-gcloud { color: #4285f4; }
+	.cli-logo-azure { color: #0078d4; }
+	.cli-logo-fly { color: #7b3fe4; }
+	.cli-logo-netlify { color: #009485; }
+	.cli-logo-firebase { color: #e88b00; }
+	.cli-logo-nginx { color: #009639; }
+	.cli-logo-caddy { color: #1f88c0; }
+	.cli-logo-tailscale { color: #1f2328; }
+	.cli-logo-curl { color: #0b5d8c; }
+	.cli-logo-sql { color: #1d7591; }
+	.cli-logo-redis { color: #d82c20; }
+	.cli-logo-mongodb { color: #138a3e; }
+	.cli-logo-prisma { color: #2d3748; }
+	.cli-logo-ffmpeg { color: #1a8a38; }
+	.cli-logo-ollama { color: #1f2328; }
+	.cli-logo-huggingface { color: #d98d00; }
+	.cli-logo-brew { color: #c46e0a; }
+	.cli-logo-playwright { color: #2ead33; }
+	.cli-logo-linear { color: #5e6ad2; }
+	.cli-logo-notion { color: #1f2328; }
+	.cli-logo-figma { color: #a259ff; }
+	.cli-logo-slack { color: #36c5f0; }
+	.cli-logo-supabase { color: #1f9d64; }
+	.cli-logo-vercel { color: #1f2328; }
+	.cli-logo-stripe { color: #635bff; }
+	.cli-logo-sentry { color: #6c5fc7; }
+	.cli-logo-jira { color: #0052cc; }
+	.cli-logo-confluence { color: #1868db; }
+	.cli-logo-gdrive { color: #4285f4; }
+	.cli-logo-gmail { color: #d93025; }
+	.cli-logo-gcal { color: #1a73e8; }
+	.cli-logo-gdocs { color: #1a73e8; }
+	.cli-logo-gsheets { color: #188038; }
+	.cli-logo-gslides { color: #e37400; }
+	.cli-logo-posthog { color: #1d4aff; }
+	.cli-logo-datadog { color: #632ca6; }
+	.cli-logo-grafana { color: #e6522c; }
+	.cli-logo-exa { color: #1f40ed; }
+	.cli-logo-firecrawl { color: #e8590c; }
+	.cli-logo-brave { color: #e64a19; }
+	.cli-logo-context7 { color: #158046; }
+
+	[data-theme="dark"] .cli-logo-git { color: #f47056; }
+	[data-theme="dark"] .cli-logo-github { color: #f0efe9; }
+	[data-theme="dark"] .cli-logo-gitlab { color: #fc6d26; }
+	[data-theme="dark"] .cli-logo-pnpm { color: #f8a642; }
+	[data-theme="dark"] .cli-logo-npm { color: #ee6b6a; }
+	[data-theme="dark"] .cli-logo-yarn { color: #5cb4dd; }
+	[data-theme="dark"] .cli-logo-bun { color: #f2c68d; }
+	[data-theme="dark"] .cli-logo-node { color: #6cc268; }
+	[data-theme="dark"] .cli-logo-deno { color: #f0efe9; }
+	[data-theme="dark"] .cli-logo-rust { color: #ea784a; }
+	[data-theme="dark"] .cli-logo-python { color: #68a8df; }
+	[data-theme="dark"] .cli-logo-vitest { color: #98cc2c; }
+	[data-theme="dark"] .cli-logo-vite { color: #8b92ff; }
+	[data-theme="dark"] .cli-logo-typescript { color: #68aaf7; }
+	[data-theme="dark"] .cli-logo-biome { color: #60a5fa; }
+	[data-theme="dark"] .cli-logo-eslint { color: #8c7cf0; }
+	[data-theme="dark"] .cli-logo-turbo { color: #ff5c8a; }
+	[data-theme="dark"] .cli-logo-next { color: #f0efe9; }
+	[data-theme="dark"] .cli-logo-astro { color: #f0efe9; }
+	[data-theme="dark"] .cli-logo-electron { color: #74cde6; }
+	[data-theme="dark"] .cli-logo-go { color: #4ec4d4; }
+	[data-theme="dark"] .cli-logo-java { color: #6ca6e0; }
+	[data-theme="dark"] .cli-logo-ruby { color: #f26d66; }
+	[data-theme="dark"] .cli-logo-php { color: #a5ace6; }
+	[data-theme="dark"] .cli-logo-swift { color: #ff7a61; }
+	[data-theme="dark"] .cli-logo-zig { color: #f7a41d; }
+	[data-theme="dark"] .cli-logo-flutter { color: #54c5f8; }
+	[data-theme="dark"] .cli-logo-docker { color: #60a5ee; }
+	[data-theme="dark"] .cli-logo-kubernetes { color: #689af5; }
+	[data-theme="dark"] .cli-logo-cloudflare { color: #f79e4f; }
+	[data-theme="dark"] .cli-logo-terraform { color: #a97be0; }
+	[data-theme="dark"] .cli-logo-aws { color: #ffab40; }
+	[data-theme="dark"] .cli-logo-azure { color: #5eb3ff; }
+	[data-theme="dark"] .cli-logo-fly { color: #b18aff; }
+	[data-theme="dark"] .cli-logo-netlify { color: #2dd4bf; }
+	[data-theme="dark"] .cli-logo-firebase { color: #ffca28; }
+	[data-theme="dark"] .cli-logo-nginx { color: #4cd97b; }
+	[data-theme="dark"] .cli-logo-caddy { color: #5cc2f2; }
+	[data-theme="dark"] .cli-logo-tailscale { color: #f0efe9; }
+	[data-theme="dark"] .cli-logo-curl { color: #5cb4e8; }
+	[data-theme="dark"] .cli-logo-sql { color: #5fb4cf; }
+	[data-theme="dark"] .cli-logo-redis { color: #ff6b61; }
+	[data-theme="dark"] .cli-logo-mongodb { color: #4ade80; }
+	[data-theme="dark"] .cli-logo-prisma { color: #cbd5e1; }
+	[data-theme="dark"] .cli-logo-ffmpeg { color: #58cc78; }
+	[data-theme="dark"] .cli-logo-ollama { color: #f0efe9; }
+	[data-theme="dark"] .cli-logo-huggingface { color: #ffd21e; }
+	[data-theme="dark"] .cli-logo-brew { color: #f5a638; }
+	[data-theme="dark"] .cli-logo-playwright { color: #48c750; }
+	[data-theme="dark"] .cli-logo-linear { color: #8a94f5; }
+	[data-theme="dark"] .cli-logo-notion { color: #f0efe9; }
+	[data-theme="dark"] .cli-logo-supabase { color: #3ecf8e; }
+	[data-theme="dark"] .cli-logo-vercel { color: #f0efe9; }
+	[data-theme="dark"] .cli-logo-stripe { color: #8f88ff; }
+	[data-theme="dark"] .cli-logo-sentry { color: #a397f5; }
+	[data-theme="dark"] .cli-logo-jira { color: #579dff; }
+	[data-theme="dark"] .cli-logo-confluence { color: #66a3ff; }
+	[data-theme="dark"] .cli-logo-gmail { color: #f6796d; }
+	[data-theme="dark"] .cli-logo-gcal { color: #68aaf7; }
+	[data-theme="dark"] .cli-logo-gdocs { color: #68aaf7; }
+	[data-theme="dark"] .cli-logo-gsheets { color: #52d183; }
+	[data-theme="dark"] .cli-logo-gslides { color: #f5ba42; }
+	[data-theme="dark"] .cli-logo-datadog { color: #a97be0; }
+	[data-theme="dark"] .cli-logo-grafana { color: #ff8559; }
+	[data-theme="dark"] .cli-logo-exa { color: #6d8cff; }
+	[data-theme="dark"] .cli-logo-firecrawl { color: #ff8a4c; }
+	[data-theme="dark"] .cli-logo-brave { color: #ff7c52; }
+	[data-theme="dark"] .cli-logo-context7 { color: #52d183; }
+
+	.file-ref-link,
+	.prose-pika a.file-ref-link {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.28em;
+		vertical-align: -0.17em;
+		padding: 0.04em 0.28em 0.04em 0.2em;
+		margin: 0 -0.06em;
+		border-radius: var(--radius-xs);
+		color: var(--color-blue);
+		text-decoration: none;
+		transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+	}
+	.file-ref-link:hover,
+	.prose-pika a.file-ref-link:hover {
+		background: var(--color-blue-soft);
+		text-decoration: underline;
+		text-decoration-color: color-mix(in srgb, var(--color-blue) 55%, transparent);
+		text-underline-offset: 2px;
+	}
+	.file-ref-link:focus-visible,
+	.prose-pika a.file-ref-link:focus-visible {
+		outline: 2px solid var(--color-accent);
+		outline-offset: 1px;
+	}
+	.file-ref-link .code-chip {
+		background: transparent;
+		padding: 0;
+		color: inherit;
+		font-size: 0.92em;
+	}
+	.file-ref-label {
+		line-height: 1.3;
+	}
+
+	.file-icon-folder { color: var(--color-muted); }
+	.file-icon-rust { color: #c84b1d; }
+	.file-icon-typescript { color: #2364c7; }
+	.file-icon-react { color: #0f87a8; }
+	.file-icon-javascript { color: #b07b09; }
+	.file-icon-python { color: #2d6ca8; }
+	.file-icon-go { color: #0d8899; }
+	.file-icon-json { color: #a86e14; }
+	.file-icon-markdown { color: #4a6484; }
+	.file-icon-css { color: #5b4ec4; }
+	.file-icon-html { color: #c44d2b; }
+	.file-icon-shell { color: #1c7d44; }
+	.file-icon-config { color: #6b5ca5; }
+	.file-icon-sql { color: #1d7591; }
+	.file-icon-docker { color: #1b6ec2; }
+	.file-icon-git { color: #c64428; }
+	.file-icon-image { color: #9c4b8f; }
+	.file-icon-code,
+	.file-icon-file { color: var(--color-muted); }
+
+	[data-theme="dark"] .file-icon-rust { color: #ea784a; }
+	[data-theme="dark"] .file-icon-typescript { color: #68aaf7; }
+	[data-theme="dark"] .file-icon-react { color: #55c4e2; }
+	[data-theme="dark"] .file-icon-javascript { color: #e5b94c; }
+	[data-theme="dark"] .file-icon-python { color: #6ca6e0; }
+	[data-theme="dark"] .file-icon-go { color: #4ec4d4; }
+	[data-theme="dark"] .file-icon-json { color: #dfab4d; }
+	[data-theme="dark"] .file-icon-markdown { color: #8ca7c8; }
+	[data-theme="dark"] .file-icon-css { color: #9b91f2; }
+	[data-theme="dark"] .file-icon-html { color: #eb7f5e; }
+	[data-theme="dark"] .file-icon-shell { color: #58cc88; }
+	[data-theme="dark"] .file-icon-config { color: #a79ad9; }
+	[data-theme="dark"] .file-icon-sql { color: #5fb4cf; }
+	[data-theme="dark"] .file-icon-docker { color: #60a5ee; }
+	[data-theme="dark"] .file-icon-git { color: #ec7960; }
+	[data-theme="dark"] .file-icon-image { color: #d384c6; }
 
 	.prose-pika {
 		font-family: var(--font-reading);
@@ -685,6 +987,9 @@
 	.prose-thinking .code-chip {
 		font-size: 11px;
 		padding: 0.08em 0.34em;
+	}
+	.prose-thinking .code-chip-file {
+		padding: 0.05em 0.34em 0.05em 0.24em;
 	}
 	.prose-thinking .code-block {
 		font-size: 11px;

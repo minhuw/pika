@@ -44,6 +44,32 @@ export function worktreePathFor(checkout: Pick<Checkout, "path" | "settings">, n
 /** A git checkout that can make worktrees: one with a main worktree (not a folder, not a bare repository). */
 export const makesWorktrees = (checkout: Pick<Checkout, "kind" | "worktrees">): boolean => checkout.kind === "git" && checkout.worktrees.some((worktree) => worktree.isMain);
 
+const INTERNAL_HERDER_WORKTREE_RE = /(?:^|\/)\.git\/herder\/worktrees(?:\/|$)/;
+
+/**
+ * Filters out ephemeral internal orchestration worktrees (`<commonDir>/herder/worktrees/*` and `pika/worker/*` branches)
+ * even when connected to an older node daemon that still emits them in `checkout.worktrees`.
+ */
+export function isInternalOrchestrationWorktree(
+	worktree: Pick<Worktree, "path" | "branch" | "isMain">,
+	commonDir?: string,
+): boolean {
+	if (worktree.isMain) return false;
+	if (worktree.branch?.startsWith("pika/worker/")) return true;
+	const normPath = worktree.path.replace(/\\/g, "/");
+	if (commonDir) {
+		const normCommon = commonDir.replace(/\\/g, "/").replace(/\/+$/, "");
+		const herderRoot = `${normCommon}/herder/worktrees`;
+		if (normPath === herderRoot || normPath.startsWith(`${herderRoot}/`)) return true;
+	}
+	return INTERNAL_HERDER_WORKTREE_RE.test(normPath);
+}
+
+/** User-visible worktrees of a checkout (excludes internal Herder / worker pool slots). */
+export function visibleWorktrees(checkout: Pick<Checkout, "commonDir" | "worktrees">): Worktree[] {
+	return checkout.worktrees.filter((worktree) => !isInternalOrchestrationWorktree(worktree, checkout.commonDir));
+}
+
 /** One worktree card. */
 export interface RailWorktree {
 	place: string;
@@ -102,7 +128,7 @@ export function worktreeCards(checkout: Checkout): RailWorktree[] {
 		const title = sanitize(baseName(checkout.path));
 		return [{ place: placeKey(checkout.id, checkout.path), path: checkout.path, title, label: title, isMain: true, linked: false, prunable: false, locked: false, detached: false }];
 	}
-	return checkout.worktrees.map((worktree: Worktree) => {
+	return visibleWorktrees(checkout).map((worktree: Worktree) => {
 		const branch = worktree.branch ? sanitize(worktree.branch) : undefined;
 		const title = sanitize(baseName(worktree.path));
 		const meta = branch ?? worktree.head?.slice(0, 7);

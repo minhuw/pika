@@ -641,7 +641,7 @@ export function devPreview(mode: string): Plugin {
 					res.end(JSON.stringify(publishing));
 					return;
 				}
-				if (u.pathname === "/api/v1/visitor-view") {
+				if (u.pathname === "/api/v1/visitor-view" || u.pathname === "/api/public/visitor-view") {
 					res.statusCode = 204;
 					res.end();
 					return;

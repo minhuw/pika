@@ -632,7 +632,7 @@ export function SessionListPage() {
 		<EmptyState title="No sessions">Nothing matches these filters.</EmptyState>
 	) : items.length === 0 ? (
 		<EmptyState title="No sessions yet" visual={<PikaLogo size={40} />}>
-			{api.publicView ? "No projects have been published yet." : <>Run <code className="code-chip">/pika login</code> in pi on each machine. Sessions appear here as they run.</>}
+			{api.publicView ? "No projects have been published yet." : <>Enroll a machine with <code className="code-chip">pika-node join</code> (Settings → Nodes). Sessions appear here as they run.</>}
 		</EmptyState>
 	) : (
 		<div ref={listRef} className="relative" style={{ height: virtualizer.getTotalSize() }} data-session-list="">

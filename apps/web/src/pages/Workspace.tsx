@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { useSignOut } from "../components/Layout";
+import { MarkdownFileOpenerContext, type MarkdownFileTarget } from "../components/Markdown";
 import { useApi } from "../lib/api";
 import { getDesktopBridge, useDesktop } from "../lib/desktop";
 import { RELAY_BADGE_POLL_MS, useHealth, useOnlineSessions } from "../lib/relay";
@@ -291,6 +292,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 		placeShown,
 		newTerminal,
 		openBrowserTab,
+		onAssignAgentWorkspace: serverWorkspaces.handleAssignAgentWorkspace,
 	});
 
 	openBrowserTabRef.current = (node, agentId) => {
@@ -531,6 +533,18 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 		[allChanges, openCodeSidebar, ready, terminalCtrl],
 	);
 
+	const onOpenMarkdownFile = useCallback(
+		(target: MarkdownFileTarget) => {
+			if (!ready || target.isDir) return;
+			terminalCtrl.openEditor(ready.info.id, fileTab(target.path), {
+				focus: true,
+				...(target.line !== undefined ? { at: { line: target.line } } : {}),
+			});
+			if (layout.majorMode !== "code") openCodeSidebar("files");
+		},
+		[layout.majorMode, openCodeSidebar, ready, terminalCtrl],
+	);
+
 	const mintIceServers = useCallback(
 		() => (api ? api.mintIceServers() : Promise.resolve({ iceServers: [], ttl: 0, provider: "none" })),
 		[api],
@@ -626,7 +640,8 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 
 	return (
 		<AgentStreamProvider value={client}>
-			<WorkspaceFrame
+			<MarkdownFileOpenerContext.Provider value={ready ? onOpenMarkdownFile : undefined}>
+				<WorkspaceFrame
 				darwinDesktop={darwinDesktop}
 				activityRail={activityRail}
 				sidebar={
@@ -811,6 +826,8 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 					theme={theme}
 					lingerWarning={lingerWarning}
 					canAgent={canAgent}
+					workspaces={serverWorkspaces.workspaces}
+					onCreateWorkspace={() => shell.setCreatingWorkspace(true)}
 					changedFileItems={changedFileItems}
 					onSelectChangedFile={onSelectChangedFile}
 					onSelectChatroom={cmd.handleSelectChatroom}
@@ -843,6 +860,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 					healthRevision={health.data?.revision}
 				/>
 			</WorkspaceFrame>
+			</MarkdownFileOpenerContext.Provider>
 		</AgentStreamProvider>
 	);
 }

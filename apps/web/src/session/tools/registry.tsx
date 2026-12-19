@@ -38,22 +38,14 @@ import {
 	swarmBoardSummary,
 } from "./extensions";
 import { CodemodeTool, countEditDiff, EditTool, editPairs, ReadTool, readRange, toolPath, WriteTool } from "./files";
-import { argNumber, argString, lineCount, okResult, resultText, type ToolRenderProps } from "./shared";
+import { McpTool } from "./mcp";
+import { argNumber, argString, lineCount, okResult, parseToolName, resultText, type ToolName, type ToolRenderProps } from "./shared";
 import { WebTool } from "./web";
 
-export interface ToolName {
-	/** The name as called, e.g. `mcp__exa__web_search_exa`. */
-	full: string;
-	/** The tool's own name without an MCP prefix, e.g. `web_search_exa`. */
-	base: string;
-	/** The MCP server for `mcp__<server>__<tool>` names. */
-	server?: string;
-}
+export { parseToolName, type ToolName };
 
-export function parseToolName(name: string): ToolName {
-	const match = /^mcp__(.+?)__(.+)$/.exec(name);
-	if (match) return { full: name, base: match[2], server: match[1] };
-	return { full: name, base: name };
+function WebOrMcpTool(props: ToolRenderProps) {
+	return parseToolName(props.call.name).server !== undefined ? <McpTool {...props} enableWebLinks /> : <WebTool {...props} />;
 }
 
 export interface ToolRenderer {
@@ -107,9 +99,43 @@ function bashMetric(_call: ToolCall, result?: ToolResultMessage): ReactNode {
 	if (!result) return null;
 	const parsed = parseBashOutput(resultText(result), result.isError);
 	if (parsed.exitCode !== null) {
-		return <span className={parsed.exitCode === 0 ? "text-subtle tnum" : "text-red tnum"}>exit {parsed.exitCode}</span>;
+		return (
+			<span
+				title={`exit ${parsed.exitCode}`}
+				aria-label={`exit ${parsed.exitCode}`}
+				className={parsed.exitCode === 0 ? "text-subtle/80 tnum" : "font-medium text-red tnum"}
+			>
+				→ {parsed.exitCode}
+			</span>
+		);
 	}
-	if (result.isError) return <span className="text-red">failed</span>;
+	if (result.isError) return <span className="font-medium text-red">failed</span>;
+	return null;
+}
+
+function workerSummary(call: ToolCall): string | undefined {
+	const action = argString(call, "action");
+	const detail = argString(call, "description", "role", "workerId", "worker_id", "cardId");
+	if (action && detail) return `${action} ${detail}`;
+	return action ?? detail;
+}
+
+function workerMetric(_call: ToolCall, result?: ToolResultMessage): ReactNode {
+	if (result?.isError) return <span className="text-red">error</span>;
+	return null;
+}
+
+function boardSummary(call: ToolCall): string | undefined {
+	return swarmBoardSummary(call) ?? argString(call, "title", "cardId", "id", "action", "status");
+}
+
+function agentsMdLintMetric(_call: ToolCall, result?: ToolResultMessage): ReactNode {
+	if (!result) return null;
+	if (result.isError) return <span className="text-red">error</span>;
+	const text = resultText(result);
+	const findings = text.match(/(\d+)\s+findings?/i);
+	if (findings) return <span className="text-amber tnum">{findings[1]} {findings[1] === "1" ? "finding" : "findings"}</span>;
+	if (/no findings/i.test(text)) return <span className="text-subtle">clean</span>;
 	return null;
 }
 
@@ -298,10 +324,28 @@ const builtins: ToolRenderer[] = [
 	{
 		id: "swarm-board",
 		icon: "sessions",
-		match: (name) => name.server === undefined && name.base.toLowerCase() === "swarm_board",
+		match: (name) => name.server === undefined && (name.base.toLowerCase() === "swarm_board" || name.base.toLowerCase() === "board"),
 		label: () => "Board",
-		summary: swarmBoardSummary,
+		summary: boardSummary,
 		Component: SwarmBoardTool,
+	},
+	{
+		id: "worker",
+		icon: "agent",
+		match: (name) => name.server === undefined && name.base.toLowerCase() === "worker",
+		label: () => "Worker",
+		summary: workerSummary,
+		metric: workerMetric,
+		Component: GenericTool,
+	},
+	{
+		id: "agents-md-lint",
+		icon: "check",
+		match: (name) => name.server === undefined && name.base.toLowerCase() === "agents_md_lint",
+		label: () => "Lint",
+		summary: (call) => argString(call, "path") ?? "AGENTS.md",
+		metric: agentsMdLintMetric,
+		Component: GenericTool,
 	},
 	{
 		id: "web",
@@ -311,7 +355,16 @@ const builtins: ToolRenderer[] = [
 			(name.server !== undefined && (MCP_WEB_SERVER.test(name.server) || MCP_WEB_TOOL.test(name.base))),
 		label: (name) => (name.base.toLowerCase().includes("fetch") ? "Fetch" : "Web"),
 		summary: (call) => argString(call, "query", "q", "url"),
-		Component: WebTool,
+		handlesErrors: true,
+		Component: WebOrMcpTool,
+	},
+	{
+		id: "mcp",
+		icon: "plug",
+		match: (name) => name.server !== undefined,
+		label: () => "MCP",
+		handlesErrors: true,
+		Component: McpTool,
 	},
 	{
 		id: "agent",

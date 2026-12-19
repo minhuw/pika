@@ -108,7 +108,7 @@ describe("WorklogGroupView", () => {
 		fireEvent.click(summary);
 		expect(group.dataset.worklogExpanded).toBe("true");
 		expect(summary.textContent).toContain("Collapse");
-		expect(screen.getByText("src/app.ts")).toBeTruthy();
+		expect(group.querySelector("[data-worklog-step='a-1:tool:tc-1']")?.textContent).toContain("src/app.ts");
 
 		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-worklog-step-trigger='a-2:tool:tc-2']")!);
 		expect(screen.getByText("AssertionError: expected 1 to be 2")).toBeTruthy();
@@ -135,7 +135,7 @@ describe("DraftThreadView", () => {
 		const onSubmitDraft = vi.fn(async () => {});
 		render(<DraftThreadView nodeName="macbook" home={HOME} checkouts={[repo, folderCheckout("b", `${HOME}/notes`)]} activeWorktreePath={`${HOME}/pika-fix`} providers={PROVIDERS} onSubmitDraft={onSubmitDraft} />);
 
-		expect(screen.getByRole("heading", { name: "New thread" })).toBeTruthy();
+		expect(screen.getByRole("heading", { name: "New Agent" })).toBeTruthy();
 		expect(document.querySelector("[data-draft-node='macbook']")).not.toBeNull();
 		expect(document.querySelector("[data-draft-worktree-picker]")!.textContent).toContain("pika · fix/ui");
 		expect(document.querySelector("[data-model-picker-trigger]")!.textContent).toContain("Claude Sonnet 4.5");
@@ -154,6 +154,49 @@ describe("DraftThreadView", () => {
 				cwd: `${HOME}/pika-fix`, checkoutId: repo.id, createWorktreeBranch: "feat/harness-ui",
 				provider: "anthropic", model: "claude-sonnet-4-5", thinking: "high", message: "Implement composer dock", images: [],
 			}),
+		);
+	});
+
+	it("supports Machine switching and optional Workspace selection in DraftTargetHeader", async () => {
+		const onSubmitDraft = vi.fn(async () => {});
+		const onSelectNode = vi.fn();
+		const wsList = [
+			{ id: "ws-launch", slug: "launch", name: "v0.4 Launch", roomName: "ws-launch", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", memberCount: 1, unreadCount: 0 },
+			{ id: "ws-docs", slug: "docs", name: "Docs Sprint", roomName: "ws-docs", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", memberCount: 0, unreadCount: 0 },
+		];
+		render(
+			<DraftThreadView
+				nodeId="mac"
+				nodeName="MacBook"
+				availableNodes={[{ id: "mac", name: "MacBook" }, { id: "linux", name: "Linux Box" }]}
+				onSelectNode={onSelectNode}
+				workspaces={wsList}
+				initialWorkspaceId="ws-launch"
+				home={HOME}
+				checkouts={[gitCheckout("a", `${HOME}/pika`)]}
+				providers={PROVIDERS}
+				onSubmitDraft={onSubmitDraft}
+			/>,
+		);
+
+		expect(document.querySelector("[data-draft-workspace-picker]")?.textContent).toContain("v0.4 Launch");
+		fireEvent.click(document.querySelector("[data-draft-node-picker]")!);
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Linux Box" }));
+		expect(onSelectNode).toHaveBeenCalledWith("linux", { workspaceId: "ws-launch" });
+
+		fireEvent.click(document.querySelector("[data-draft-workspace-picker]")!);
+		fireEvent.click(await screen.findByText("Docs Sprint"));
+		expect(document.querySelector("[data-draft-workspace-picker]")?.textContent).toContain("Docs Sprint");
+
+		const textarea = document.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
+		fireEvent.change(textarea, { target: { value: "Kick off launch checklist" } });
+		fireEvent.click(document.querySelector("[data-composer-send]")!);
+		await waitFor(() =>
+			expect(onSubmitDraft).toHaveBeenCalledWith(expect.objectContaining({
+				cwd: `${HOME}/pika`,
+				workspaceId: "ws-docs",
+				message: "Kick off launch checklist",
+			})),
 		);
 	});
 

@@ -33,17 +33,24 @@ function pad(n: number): string {
 	return String(n).padStart(2, "0");
 }
 
-/** A short duration: `840ms`, `3.4s`, `42s`, `1m 05s`, `2h 10m`. */
-export function formatSpan(ms: number | undefined): string {
-	if (ms === undefined || !Number.isFinite(ms) || ms < 0) return "—";
-	if (ms < 1000) return `${Math.round(ms)}ms`;
-	if (ms < 10_000) return `${(ms / 1000).toFixed(1)}s`;
+/** Splits a short duration into separate `{ value, unit }` parts for aligned tabular columns (`"910"` + `"ms"`, `"6.0"` + `"s"`). */
+export function splitSpanParts(ms: number | undefined): { value: string; unit: string } {
+	if (ms === undefined || !Number.isFinite(ms) || ms < 0) return { value: "—", unit: "" };
+	const roundedMs = Math.round(ms);
+	if (roundedMs < 1000) return { value: String(roundedMs), unit: "ms" };
+	if (ms < 10_000) return { value: (ms / 1000).toFixed(1), unit: "s" };
 	const seconds = Math.round(ms / 1000);
-	if (seconds < 60) return `${seconds}s`;
+	if (seconds < 60) return { value: String(seconds), unit: "s" };
 	const hours = Math.floor(seconds / 3600);
 	const minutes = Math.floor((seconds % 3600) / 60);
-	if (hours > 0) return `${hours}h ${pad(minutes)}m`;
-	return `${minutes}m ${pad(seconds % 60)}s`;
+	if (hours > 0) return { value: `${hours}h ${pad(minutes)}`, unit: "m" };
+	return { value: `${minutes}m ${pad(seconds % 60)}`, unit: "s" };
+}
+
+/** A short duration: `840ms`, `3.4s`, `42s`, `1m 05s`, `2h 10m`. */
+export function formatSpan(ms: number | undefined): string {
+	const { value, unit } = splitSpanParts(ms);
+	return `${value}${unit}`;
 }
 
 /** A network phase, finer than `formatSpan`: `310 ms`, `1.42 s`, `12.3 s`, then as `formatSpan`. */

@@ -319,8 +319,8 @@ export function ActiveSessionsPage({ chatroomsPath = "/chatrooms", embedded = fa
 					<ErrorState error={sessions.error} onRetry={() => void sessions.refetch()} />
 				) : items.length === 0 ? (
 					<EmptyState title="No sessions online">
-						pi sessions logged into pika appear here while they run, through the relay extension. Start pi on a machine that
-						ran <Code>/pika login</Code>, and it shows up within seconds.
+						pi sessions connected to pika appear here while they run, through relay. Start an agent on a machine enrolled
+						with <Code>pika-node join</Code> (Settings → Nodes), and it shows up within seconds.
 					</EmptyState>
 				) : (
 					<div data-online-sessions="">

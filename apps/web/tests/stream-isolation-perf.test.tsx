@@ -591,7 +591,12 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 			entry: { type: "message", id: "wl-tr1", parentId: "wl-e1", timestamp: "2026-12-07T10:00:02.000Z", message: { role: "toolResult", toolCallId: "tc-1", toolName: "read", isError: false, content: [{ type: "text", text: "ok" }] } },
 		});
 		await sendEv(fake, agent, 2, { type: "message_update", agentId: agent.agentId, messageId: "msg-step-2", contentIndex: 0, kind: "thinking_delta", delta: "Planning second tool call." });
-		await waitFor(() => expect(container.querySelector("[data-agent-streaming='msg-step-2']")).not.toBeNull());
+		await waitFor(() => expect(container.querySelector("[data-worklog-step='msg-step-2:live-thinking']")).not.toBeNull());
+		// Folded into the single active WorklogGroupView — never split into a duplicate second spinning thinking row.
+		expect(container.querySelector("[data-thinking-block]")).toBeNull();
+		expect(container.querySelector("[data-agent-streaming='msg-step-2']")).toBeNull();
+		expect(container.querySelectorAll("[data-worklog-group]").length).toBe(1);
+		expect(container.querySelector("[data-worklog-thinking-summary]")?.textContent).toBe("Thinking");
 
 		await sendEv(fake, agent, 3, {
 			type: "entry_appended",
@@ -610,6 +615,40 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		expect(mergedWorklog.dataset.worklogExpanded).toBe("true");
 		fireEvent.click(mergedWorklog.querySelector("[data-worklog-summary]")!);
 		expect(mergedWorklog.dataset.worklogExpanded).toBe("false");
+		await teardown(unmount, client);
+	});
+
+	it("never renders toolcall_delta JSON arguments as streaming assistant prose and shows a compact Preparing indicator instead", async () => {
+		const agent = makeAgent({ agentId: "ag-toolcall-stream", leafId: "tc-u1" });
+		const { fake, client } = await createConnectedClient(agent, [makeEntry("tc-u1", "user", "Edit schema.rs")]);
+		const { container, unmount } = render(<ThreadHarness client={client} />);
+		await waitFor(() => expect(container.querySelector("[data-entry-id='tc-u1']")).not.toBeNull());
+
+		await sendEv(fake, agent, 1, { type: "message_update", agentId: agent.agentId, messageId: "msg-tc-1", contentIndex: 0, kind: "toolcall_start", delta: "", toolName: "edit" });
+		await sendEv(fake, agent, 2, { type: "message_update", agentId: agent.agentId, messageId: "msg-tc-1", contentIndex: 0, kind: "toolcall_delta", delta: '{"path":"schema.rs","oldText":"PRAGMA user_version = 1;"}' });
+
+		const indicator = await waitFor(() => {
+			const el = container.querySelector<HTMLElement>("[data-streaming-toolcall='msg-tc-1']");
+			expect(el).not.toBeNull();
+			return el!;
+		});
+		expect(indicator.textContent).toContain("Preparing edit…");
+		expect(container.querySelector("[data-agent-streaming='msg-tc-1']")).toBeNull();
+		expect(container.textContent).not.toContain("oldText");
+
+		await sendEv(fake, agent, 3, {
+			type: "entry_appended",
+			agentId: agent.agentId,
+			entry: {
+				type: "message",
+				id: "tc-e1",
+				parentId: "tc-u1",
+				timestamp: "2026-12-07T10:00:05.000Z",
+				message: { role: "assistant", content: [{ type: "toolCall", id: "call-1", name: "edit", arguments: { path: "schema.rs" } }] },
+			},
+		});
+		await waitFor(() => expect(container.querySelector("[data-worklog-group]")).not.toBeNull());
+		expect(container.querySelector("[data-streaming-toolcall='msg-tc-1']")).toBeNull();
 		await teardown(unmount, client);
 	});
 });

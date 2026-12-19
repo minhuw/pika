@@ -5,8 +5,15 @@ import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AppProviders, AppRoutes } from "../src/App";
 import { PikaApi } from "../src/lib/api";
-import type { DesktopLocalNodePolicy, DesktopLocalNodeStatus, DesktopState, PikaDesktopBridge } from "../src/lib/desktop";
+import {
+	type DesktopLocalNodePolicy,
+	type DesktopLocalNodeStatus,
+	type DesktopState,
+	describeLocalNodeLinkIssue,
+	type PikaDesktopBridge,
+} from "../src/lib/desktop";
 import { ClientSettingsView, type ClientSettingsSection } from "../src/nodes/chrome/ClientSettingsView";
+import { NodeLinkState } from "../src/pages/workspace/WorkspaceSidebars";
 import { loadModelPreferences } from "../src/nodes/workspace/modelPreferences";
 import { firstRender, renderApp, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
@@ -217,5 +224,59 @@ describe("ClientSettingsView", () => {
 		expect(onClose).not.toHaveBeenCalled();
 		fireEvent.keyDown(window, { key: "Escape" });
 		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
+	it("surfaces actionable local pika-node link and version-mismatch diagnostics in NodeLinkState and Desktop settings", async () => {
+		expect(
+			describeLocalNodeLinkIssue(
+				{ running: true, daemonVersion: "0.3.0", serverUrl: "https://pika-dev.example", linkState: "offline", linkUrl: "wss://pika-dev.example/api/node/ws", linkError: "HTTP 404" },
+				{ serverVersion: "0.2.0", currentOrigin: "https://pika-dev.example", currentBasePath: "/" },
+			),
+		).toEqual({
+			tone: "yellow",
+			title: "Local pika-node and server versions do not match",
+			detail: expect.stringContaining("Local daemon v0.3.0 received HTTP 404"),
+		});
+		expect(
+			describeLocalNodeLinkIssue(
+				{ running: true, serverUrl: "https://other.example", linkState: "online" },
+				{ serverVersion: "0.3.0", currentOrigin: "https://pika-dev.example", currentBasePath: "/" },
+			)?.title,
+		).toBe("Local pika-node is registered to a different server");
+		expect(
+			describeLocalNodeLinkIssue(
+				{ running: true, serverUrl: "https://pika-dev.example", linkState: "offline", linkError: "credential revoked" },
+				{ serverVersion: "0.3.0", currentOrigin: "https://pika-dev.example", currentBasePath: "/" },
+			),
+		).toMatchObject({ tone: "red", title: "Local pika-node authentication rejected" });
+
+		const { desktop } = createMockDesktopState({
+			nodeRegistered: true,
+			nodePublicKey: "pub-local",
+			serverUrl: "https://pika.example",
+			daemonVersion: "0.3.0",
+			linkState: "offline",
+			linkUrl: "wss://pika.example/api/node/ws",
+			linkError: "HTTP 404",
+		});
+		const healthFetch = (async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.2.0", basePath: "/", features: ["nodes"] });
+			return jsonResponse({});
+		}) as typeof fetch;
+
+		const offlineView = makeNodeView("mini", [], { ready: false, publicKey: "pub-local" });
+		const stubClient = {} as never;
+		const { unmount } = renderWithDesktop(<NodeLinkState view={offlineView} client={stubClient} />, healthFetch, desktop);
+		const issue = await waitEl("[data-local-node-link-issue]");
+		expect(issue.textContent).toContain("Local pika-node and server versions do not match");
+		expect(issue.textContent).toContain("v0.3.0");
+		expect(issue.textContent).toContain("v0.2.0");
+		expect(q("[data-local-node-status-text]")?.textContent).toContain("HTTP 404");
+		unmount();
+
+		renderWithDesktop(<ClientSettingsView section="desktop" onSelectSection={noop} onClose={noop} />, healthFetch, desktop);
+		const settingsIssue = await waitEl("[data-local-node-link-issue]");
+		expect(settingsIssue.textContent).toContain("Local pika-node and server versions do not match");
 	});
 });

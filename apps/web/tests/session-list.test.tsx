@@ -227,8 +227,8 @@ describe("session list", () => {
 		renderList(list, path);
 		const empty = (await screen.findByText(heading)).closest<HTMLElement>("[data-state=empty]")!;
 		if (firstRun) {
-			expect(empty.textContent).toContain("Run /pika login in pi on each machine. Sessions appear here as they run.");
-			expect(empty.querySelector("code")?.textContent).toBe("/pika login");
+			expect(empty.textContent).toContain("Enroll a machine with pika-node join (Settings → Nodes). Sessions appear here as they run.");
+			expect(empty.querySelector("code")?.textContent).toBe("pika-node join");
 			expect(empty.querySelector("svg[data-pika-logo]")).not.toBeNull();
 		} else {
 			expect(within(empty).getByText("No sessions")).toBeTruthy();

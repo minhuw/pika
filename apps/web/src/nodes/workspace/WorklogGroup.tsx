@@ -1,14 +1,20 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CodeBlock, OutputBlock } from "../../components/code";
+import { classifyCliToolLogo, CliToolLogo, formatMcpServerName } from "../../components/CliToolLogo";
+import { FileTypeIcon, formatFileLinkTitle } from "../../components/FileTypeIcon";
+import { Icon } from "../../components/icons";
+import { MarkdownFileOpenerContext, MarkdownFileResolverContext, type MarkdownFileTarget } from "../../components/Markdown";
 import { StreamingMarkdown } from "../../components/StreamingMarkdown";
 import { cx } from "../../components/ui";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui-shadcn/collapsible";
 import { formatCount } from "../../lib/format";
+import { cliToneForCommand, extractBashCommands } from "../../lib/shell-commands";
 import type { ImageContent, TextContent, ToolCall, ToolResultMessage } from "../../lib/types";
 import { asRecord } from "../../session/timeline";
+import { parseBashOutput } from "../../session/tools/bash";
 import { editDiffCounts, findToolRenderer, parseToolName } from "../../session/tools/registry";
-import { Chevron } from "../../session/tools/shared";
-import { parseEpochMs, resolveToolCallSummary, resolveToolDurationMs, TranscriptToolRow } from "../../session/transcript";
+import { argNumber, argString, Chevron } from "../../session/tools/shared";
+import { AlignedSpan, parseEpochMs, resolveToolCallSummary, resolveToolDurationMs, TranscriptToolRow } from "../../session/transcript";
 import { formatSpan } from "../../trace/format";
 import { firstStringArg } from "../../trace/kinds";
 import {
@@ -55,6 +61,7 @@ export interface WorklogBlock {
 	hasPending: boolean;
 	thinkingCount?: number;
 	toolCount?: number;
+	mcpCount?: number;
 	thinkingDurationMs?: number;
 	toolDurationMs?: number;
 	diffAdded?: number;
@@ -90,8 +97,130 @@ const APPROVAL_OUTCOME_TONES: ReadonlySet<ApprovalResolutionItem["outcomeTone"]>
 const SUMMARY_TRIGGER_CLASS =
 	"group/wl -ml-1.5 inline-flex max-w-full min-h-[24px] items-center gap-2 rounded-[5px] px-1.5 py-0.5 text-left text-[12px] text-subtle outline-none transition-colors duration-100 hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent";
 const STEP_TRIGGER_CLASS =
-	"flex min-h-[24px] w-full items-center gap-2 rounded-[4px] px-1.5 text-left text-[12px] outline-none transition-colors duration-100 hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent";
+	"group/step flex min-h-[26px] w-full items-center gap-2 rounded-[4px] px-1.5 text-left text-[12px] outline-none transition-colors duration-100 hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent";
 const WORKLOG_PANEL_CLASS = "ml-[5px] border-l border-line py-1 pl-3.5";
+const FILE_TOOL_IDS = new Set(["read", "edit", "write"]);
+const READ_ONLY_TOOL_IDS = new Set(["read", "fff", "recall", "agents-md-lint"]);
+const MCP_RESOURCE_TOOLS = new Set(["list_mcp_resources", "read_mcp_resource"]);
+const READ_ONLY_BASH_RE = /^(?:git\s+(?:status|diff|log|show|branch|rev-parse)\b|sed\s+-n\b|head\b|tail\b|cat\b|rg\b|grep\b|ls\b|find\b|wc\b|curl\s+-s\b)/;
+
+function isMcpToolName(name: string | undefined): boolean {
+	if (!name) return false;
+	return parseToolName(name).server !== undefined || MCP_RESOURCE_TOOLS.has(name);
+}
+
+function parseMcpCall(call: ToolCall): { server: string; tool: string } | null {
+	const parsed = parseToolName(call.name);
+	if (parsed.server) return { server: parsed.server, tool: parsed.base };
+	if (MCP_RESOURCE_TOOLS.has(call.name)) {
+		return {
+			server: argString(call, "server") ?? "mcp",
+			tool: call.name === "list_mcp_resources" ? "list_resources" : "read_resource",
+		};
+	}
+	return null;
+}
+
+/**
+ * Extracts an explicit short heading from a thinking block only when the model wrote one
+ * (e.g. `### Plan` or standalone bold opener `**Check CSS diff**`); returns `undefined` for plain prose.
+ */
+export function extractThinkingHeading(thinkingText: string | undefined): string | undefined {
+	if (!thinkingText) return undefined;
+	const firstLine = thinkingText
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.find(Boolean);
+	if (!firstLine) return undefined;
+	const headingMatch = /^#{1,4}\s+(.+?)\s*#*$/.exec(firstLine);
+	const boldMatch = /^\*\*([^*]+)\*\*\s*$/.exec(firstLine);
+	const candidate = (headingMatch?.[1] ?? boldMatch?.[1])
+		?.replace(/`([^`]+)`/g, "$1")
+		.replace(/\*\*([^*]+)\*\*/g, "$1")
+		.trim();
+	if (!candidate || candidate.length < 2 || candidate.length > 72) return undefined;
+	if (/[,;:]$/.test(candidate)) return undefined;
+	return candidate;
+}
+
+export type WorklogLayout = "flat" | "grouped" | "actions";
+
+function normalizePosixDir(dir: string | undefined): string {
+	if (!dir) return "";
+	const norm = dir.replace(/\\/g, "/").trim();
+	return norm === "/" ? "/" : norm.replace(/\/+$/, "");
+}
+
+/** Strips the active agent working directory prefix from an absolute path for readable worklog rows. */
+export function stripCwdPrefix(rawPath: string, cwd?: string): string {
+	const normCwd = normalizePosixDir(cwd);
+	if (!normCwd || normCwd === "/") return rawPath;
+	const normPath = rawPath.replace(/\\/g, "/");
+	const prefix = `${normCwd}/`;
+	if (normPath.startsWith(prefix)) return normPath.slice(prefix.length);
+	return rawPath;
+}
+
+/** Splits a display path into muted directory prefix + highlighted basename while preserving full `textContent`. */
+export function splitDisplayPath(displayPath: string): { dir?: string; base: string } {
+	const slash = displayPath.lastIndexOf("/");
+	if (slash < 0 || slash === displayPath.length - 1) return { base: displayPath };
+	return { dir: displayPath.slice(0, slash + 1), base: displayPath.slice(slash + 1) };
+}
+
+/** Strips redundant leading `cd <cwd> && ` / `cd "<cwd>"; ` boilerplate from Bash one-liners. */
+export function stripCwdFromBashCommand(command: string, cwd?: string): string {
+	const normCwd = normalizePosixDir(cwd);
+	if (!normCwd) return command;
+	const escaped = normCwd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const re = new RegExp(`^cd\\s+(?:"${escaped}\\/?"|'${escaped}\\/?'|${escaped}\\/?)\\s*(?:&&|;)\\s*`);
+	return command.replace(re, "");
+}
+
+function resolveWorklogFilePath(rawPath: string | undefined, cwd: string | undefined): string | undefined {
+	if (!rawPath) return undefined;
+	const cleaned = rawPath.replace(/:\d+(?:-\d+)?$/, "").replace(/\\/g, "/").trim();
+	if (!cleaned) return undefined;
+	const normCwd = normalizePosixDir(cwd);
+	const combined = cleaned.startsWith("/")
+		? cleaned
+		: normCwd
+			? normCwd === "/"
+				? `/${cleaned}`
+				: `${normCwd}/${cleaned}`
+			: "";
+	if (!combined.startsWith("/")) return undefined;
+	const parts: string[] = [];
+	for (const seg of combined.split("/")) {
+		if (!seg || seg === ".") continue;
+		if (seg === "..") parts.pop();
+		else parts.push(seg);
+	}
+	return `/${parts.join("/")}`;
+}
+
+function extractReadLineRange(call: ToolCall, rawSummary: string): { line?: number; endLine?: number } {
+	const offset = argNumber(call, "offset", "startLine");
+	const limit = argNumber(call, "limit");
+	const explicitEnd = argNumber(call, "endLine");
+	if (offset !== undefined && offset >= 1) {
+		const line = Math.floor(offset);
+		const endLine =
+			explicitEnd !== undefined && explicitEnd >= line
+				? Math.floor(explicitEnd)
+				: limit !== undefined && limit > 0
+					? line + Math.floor(limit) - 1
+					: undefined;
+		return { line, ...(endLine !== undefined ? { endLine } : {}) };
+	}
+	const suffix = /:(\d+)(?:-(\d+))?$/.exec(rawSummary);
+	if (!suffix) return {};
+	const line = Number.parseInt(suffix[1]!, 10);
+	const endLine = suffix[2] ? Number.parseInt(suffix[2], 10) : undefined;
+	return Number.isFinite(line) && line >= 1
+		? { line, ...(endLine !== undefined && Number.isFinite(endLine) && endLine >= line ? { endLine } : {}) }
+		: {};
+}
 const THINKING_FOLLOW_THRESHOLD_PX = 24;
 const isOversizedStub = (entry: AgentAttachEntry): entry is OversizedSessionEntryStub => "oversized" in entry && entry.oversized === true;
 const finiteNonNegative = (value: unknown): number | undefined =>
@@ -306,7 +435,7 @@ function computeStepDiffStats(name: string, argsObject: Record<string, unknown> 
 }
 
 function summarizeWorklogSteps(steps: readonly WorklogStep[]) {
-	let thinkingCount = 0, toolCount = 0, thinkingDurationTotal = 0, toolDurationTotal = 0, diffAdded = 0, diffRemoved = 0;
+	let thinkingCount = 0, toolCount = 0, mcpCount = 0, thinkingDurationTotal = 0, toolDurationTotal = 0, diffAdded = 0, diffRemoved = 0;
 	let hasThinkingDuration = false, hasToolDuration = false;
 
 	for (const step of steps) {
@@ -316,6 +445,7 @@ function summarizeWorklogSteps(steps: readonly WorklogStep[]) {
 			if (dur !== undefined) { thinkingDurationTotal += dur; hasThinkingDuration = true; }
 		} else {
 			toolCount += 1;
+			if (isMcpToolName(step.toolName)) mcpCount += 1;
 			const dur = finiteNonNegative(step.durationMs);
 			if (dur !== undefined) { toolDurationTotal += dur; hasToolDuration = true; }
 			const diff = step.diffStats ?? (step.toolName ? computeStepDiffStats(step.toolName, step.argsObject ?? parseArgsObject(step.argsText)) : undefined);
@@ -324,7 +454,7 @@ function summarizeWorklogSteps(steps: readonly WorklogStep[]) {
 	}
 
 	return {
-		thinkingCount, toolCount,
+		thinkingCount, toolCount, mcpCount,
 		thinkingDurationMs: hasThinkingDuration ? thinkingDurationTotal : undefined,
 		toolDurationMs: hasToolDuration ? toolDurationTotal : undefined,
 		diffAdded, diffRemoved,
@@ -332,9 +462,9 @@ function summarizeWorklogSteps(steps: readonly WorklogStep[]) {
 }
 
 function resolveWorklogStats(block: WorklogBlock) {
-	if (block.thinkingCount !== undefined && block.toolCount !== undefined && block.diffAdded !== undefined && block.diffRemoved !== undefined) {
+	if (block.thinkingCount !== undefined && block.toolCount !== undefined && block.mcpCount !== undefined && block.diffAdded !== undefined && block.diffRemoved !== undefined) {
 		return {
-			thinkingCount: block.thinkingCount, toolCount: block.toolCount,
+			thinkingCount: block.thinkingCount, toolCount: block.toolCount, mcpCount: block.mcpCount,
 			thinkingDurationMs: block.thinkingDurationMs, toolDurationMs: block.toolDurationMs,
 			diffAdded: block.diffAdded, diffRemoved: block.diffRemoved,
 		};
@@ -354,7 +484,7 @@ function finalizeWorklog(draft: { steps: WorklogStep[]; entryIds: string[] }): W
 	const lastEntryId = draft.entryIds[draft.entryIds.length - 1] ?? firstEntryId;
 	return {
 		kind: "worklog", id: `worklog:${firstEntryId}`, steps: draft.steps, entryIds: draft.entryIds, firstEntryId, lastEntryId,
-		errorCount, hasPending, thinkingCount: stats.thinkingCount, toolCount: stats.toolCount,
+		errorCount, hasPending, thinkingCount: stats.thinkingCount, toolCount: stats.toolCount, mcpCount: stats.mcpCount,
 		...(stats.thinkingDurationMs !== undefined ? { thinkingDurationMs: stats.thinkingDurationMs } : {}),
 		...(stats.toolDurationMs !== undefined ? { toolDurationMs: stats.toolDurationMs } : {}),
 		diffAdded: stats.diffAdded, diffRemoved: stats.diffRemoved,
@@ -594,19 +724,46 @@ function useControllableOpen(
 	return [open, handleOpenChange] as const;
 }
 
-function WorklogThinkingRow({ step, isLive, defaultExpanded = false }: { step: WorklogStep; isLive: boolean; defaultExpanded?: boolean }) {
+function WorklogThinkingRow({
+	step, isLive, defaultExpanded = false,
+}: { step: WorklogStep; isLive: boolean; defaultExpanded?: boolean }) {
 	const [open, setOpen] = useState(defaultExpanded);
 	const duration = step.thinkingDurationMs ?? step.durationMs;
+	const visibleDuration = duration !== undefined && duration > 0 ? duration : undefined;
 	const hasDetail = Boolean(step.thinkingText);
+	const heading = useMemo(() => extractThinkingHeading(step.thinkingText), [step.thinkingText]);
 	const rowContent = (
 		<>
-			<span className="shrink-0 italic font-medium">{step.status === "running" && isLive ? "Thinking" : "Thought"}</span>
-			{step.summary && <span className="min-w-0 flex-1 truncate text-[11px] text-subtle">{step.summary}</span>}
-			{(hasDetail || duration !== undefined || step.thinkingTokens !== undefined) && (
-				<span className="ml-auto flex shrink-0 items-center gap-2 font-mono text-[11px] text-subtle tnum">
-					{duration !== undefined && <span data-step-duration="">{formatSpan(duration)}</span>}
-					{step.thinkingTokens !== undefined && <span data-step-tokens="">{formatCount(step.thinkingTokens)} tok</span>}
-					{hasDetail && <Chevron open={open} size={9} />}
+			<span className="inline-flex w-4 shrink-0 items-center justify-center" aria-hidden="true">
+				{step.status === "running" && isLive ? (
+					<StatusGlyph mark="working" size={11} />
+				) : (
+					<Icon name="sparkle" size={11} className="text-hud-think/80 transition-colors group-hover/step:text-hud-think" />
+				)}
+			</span>
+			<span className="shrink-0 font-medium text-hud-think/85 transition-colors group-hover/step:text-hud-think">
+				{step.status === "running" && isLive ? "Thinking" : "Thought"}
+			</span>
+			<span className="flex min-w-0 flex-1 items-center gap-2 pr-3">
+				{heading && (
+					<span className="min-w-0 truncate text-[12px] text-muted transition-colors group-hover/step:text-ink" data-thinking-heading="">
+						{heading}
+					</span>
+				)}
+				{step.thinkingTokens !== undefined && (
+					<span className="shrink-0 font-mono text-[11px] text-subtle/80 tnum" data-step-tokens="">
+						{formatCount(step.thinkingTokens)} tok
+					</span>
+				)}
+			</span>
+			{(hasDetail || visibleDuration !== undefined) && (
+				<span className="ml-auto flex shrink-0 items-center justify-end gap-1.5 font-mono text-[11px] text-subtle tnum">
+					<AlignedSpan ms={visibleDuration} dataAttr />
+					{hasDetail && (
+						<span className={cx("inline-flex w-3 shrink-0 items-center justify-center transition-opacity duration-100", !open && "opacity-0 group-hover/step:opacity-100 group-focus-visible/step:opacity-100")}>
+							<Chevron open={open} size={9} />
+						</span>
+					)}
 				</span>
 			)}
 		</>
@@ -614,19 +771,30 @@ function WorklogThinkingRow({ step, isLive, defaultExpanded = false }: { step: W
 
 	if (!hasDetail) {
 		return (
-			<div className="flex min-h-[24px] items-center gap-2 rounded-[4px] px-1.5 text-[12px] text-muted" data-worklog-step={step.id} data-step-kind="thinking" data-step-status={step.status}>
+			<div
+				className="group/step flex min-h-[26px] items-center gap-2 rounded-[4px] px-1.5 text-[12px] text-muted"
+				data-worklog-step={step.id}
+				data-step-kind="thinking"
+				data-step-status={step.status}
+			>
 				{rowContent}
 			</div>
 		);
 	}
 
 	return (
-		<Collapsible open={open} onOpenChange={setOpen} data-worklog-step={step.id} data-step-kind="thinking" data-step-status={step.status}>
+		<Collapsible
+			open={open}
+			onOpenChange={setOpen}
+			data-worklog-step={step.id}
+			data-step-kind="thinking"
+			data-step-status={step.status}
+		>
 			<CollapsibleTrigger type="button" data-worklog-step-trigger={step.id} className={cx(STEP_TRIGGER_CLASS, "text-muted hover:text-ink")}>
 				{rowContent}
 			</CollapsibleTrigger>
 			<CollapsiblePanel className="my-0 py-0" data-worklog-step-detail={step.id}>
-				<div className="mt-1 mb-1.5 ml-1.5 border-l border-line pl-3">
+				<div className="mt-1 mb-1.5 ml-[13px] border-l border-line pl-3">
 					<ThinkingScrollBody text={step.thinkingText ?? ""} open={open} isLive={isLive && step.status === "running"} />
 				</div>
 			</CollapsiblePanel>
@@ -634,15 +802,158 @@ function WorklogThinkingRow({ step, isLive, defaultExpanded = false }: { step: W
 	);
 }
 
-function WorklogToolRow({ step, isLive }: { step: WorklogStep; isLive: boolean }) {
+function ToolEntityChip({ name, kind }: { name: string; kind: "bash" | "mcp" }) {
+	const logoKind = classifyCliToolLogo(name);
+	const displayLabel = kind === "mcp" ? formatMcpServerName(name) : name;
+	const attrs = kind === "bash" ? { "data-bash-cli": name } : { "data-mcp-server-chip": name };
+	const mcpClass = kind === "mcp" ? "cli-chip-mcp" : undefined;
+	if (logoKind) {
+		return (
+			<span {...attrs} className={cx("cli-chip cli-chip-branded", mcpClass)}>
+				<CliToolLogo kind={logoKind} size={12} />
+				<span>{displayLabel}</span>
+			</span>
+		);
+	}
+	return (
+		<span {...attrs} data-cli-tone={cliToneForCommand(name)} className={cx("cli-chip", mcpClass)}>
+			{displayLabel}
+		</span>
+	);
+}
+
+function BashCliChips({ commands, max = 4 }: { commands: readonly string[]; max?: number }) {
+	const visible = commands.slice(0, max);
+	const overflow = commands.length - visible.length;
+	return (
+		<span className="inline-flex max-w-full min-w-0 items-center gap-1 overflow-hidden align-middle" data-bash-cli-list="">
+			{visible.map((cmd) => (
+				<ToolEntityChip key={cmd} name={cmd} kind="bash" />
+			))}
+			{overflow > 0 && <span className="shrink-0 font-mono text-[11px] text-subtle tnum">+{overflow}</span>}
+		</span>
+	);
+}
+
+function WorklogFileTargetLabel({
+	displayPath,
+	fileTarget,
+	onOpenFile,
+}: {
+	displayPath: string;
+	fileTarget?: MarkdownFileTarget;
+	onOpenFile?: (target: MarkdownFileTarget) => void;
+}) {
+	const { dir, base } = splitDisplayPath(displayPath);
+	if (onOpenFile && fileTarget) {
+		return (
+			<button
+				type="button"
+				data-worklog-open-file={fileTarget.path}
+				{...(fileTarget.line !== undefined ? { "data-worklog-open-line": String(fileTarget.line) } : {})}
+				title={`Open ${formatFileLinkTitle(fileTarget)}`}
+				onClick={() => onOpenFile(fileTarget)}
+				className="group/file pointer-events-auto relative z-10 min-w-0 max-w-full cursor-pointer truncate rounded-[3px] text-left font-mono text-[11px] outline-none transition-colors hover:underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-accent"
+			>
+				{dir && <span className="text-subtle transition-colors group-hover/file:text-blue/80">{dir}</span>}
+				<span className="font-medium text-ink transition-colors group-hover/file:text-blue">{base}</span>
+			</button>
+		);
+	}
+	return (
+		<>
+			{dir && <span className="text-subtle">{dir}</span>}
+			<span className="font-medium text-ink">{base}</span>
+		</>
+	);
+}
+
+interface ToolRowDisplay {
+	node: ReactNode;
+	title?: string;
+	fileIconPath?: string;
+	hasTarget: boolean;
+	interactive?: boolean;
+	triggerAriaLabel?: string;
+	isChips?: boolean;
+}
+
+function formatToolRowDisplay(
+	rendererId: string,
+	rawSummary: string | undefined,
+	cwd: string | undefined,
+	call: ToolCall,
+	openFile: ((target: MarkdownFileTarget) => void) | undefined,
+	resolveFile: ((rawPath: string) => string | undefined) | undefined,
+): ToolRowDisplay {
+	if (!rawSummary) return { node: undefined, hasTarget: false };
+	if (FILE_TOOL_IDS.has(rendererId)) {
+		const stripped = stripCwdPrefix(rawSummary, cwd);
+		const iconPath = stripped.replace(/:\d+(?:-\d+)?$/, "");
+		const absPath = resolveWorklogFilePath(rawSummary, cwd) ?? resolveFile?.(iconPath);
+		const range = rendererId === "read" ? extractReadLineRange(call, rawSummary) : {};
+		const fileTarget: MarkdownFileTarget | undefined = openFile && absPath ? { path: absPath, isDir: false, ...range } : undefined;
+		const interactive = Boolean(fileTarget);
+		return {
+			node: <WorklogFileTargetLabel displayPath={stripped} fileTarget={fileTarget} onOpenFile={openFile} />,
+			title: interactive ? undefined : rawSummary,
+			fileIconPath: iconPath,
+			hasTarget: true,
+			interactive,
+			triggerAriaLabel: interactive ? `Toggle ${rendererId} details for ${stripped}` : undefined,
+		};
+	}
+	if (rendererId === "bash") {
+		const cleaned = stripCwdFromBashCommand(rawSummary, cwd);
+		const commands = extractBashCommands(rawSummary);
+		if (commands.length > 0) {
+			return {
+				node: <BashCliChips commands={commands} />,
+				title: cleaned || rawSummary,
+				hasTarget: true,
+				isChips: true,
+			};
+		}
+		return {
+			node: cleaned,
+			title: rawSummary !== cleaned ? rawSummary : undefined,
+			hasTarget: Boolean(cleaned),
+		};
+	}
+	return { node: rawSummary, hasTarget: true };
+}
+
+function WorklogToolRow({ step, isLive, cwd }: { step: WorklogStep; isLive: boolean; cwd?: string }) {
 	const [open, setOpen] = useState(false);
+	const openFile = useContext(MarkdownFileOpenerContext);
+	const resolveFile = useContext(MarkdownFileResolverContext);
 	const { call, result } = useMemo(() => stepToToolRenderProps(step), [step]);
 	const renderer = useMemo(() => findToolRenderer(call.name), [call.name]);
 	const parsedName = useMemo(() => parseToolName(call.name), [call.name]);
-	const label = renderer.label ? renderer.label(parsedName) : step.toolName || step.verb;
-	const summary = renderer.summary?.(call) ?? step.summary;
+	const mcp = useMemo(() => parseMcpCall(call), [call]);
+	const label = mcp ? "MCP" : renderer.label ? renderer.label(parsedName) : step.toolName || step.verb;
+	const rawSummary = renderer.summary?.(call) ?? step.summary;
 	const summaryTone = renderer.summaryTone?.(call) ?? "muted";
 	const metric = renderer.metric?.(call, result);
+	const display = useMemo<ToolRowDisplay>(() => {
+		if (mcp) {
+			const argPreview = rawSummary || firstStringArg(call.arguments);
+			return {
+				node: (
+					<span className="inline-flex max-w-full min-w-0 items-center gap-1.5 overflow-hidden align-middle">
+						<ToolEntityChip name={mcp.server} kind="mcp" />
+						<span className="shrink-0 font-mono text-[11px] font-medium text-ink">{mcp.tool}</span>
+						{argPreview && <span className="min-w-0 truncate font-mono text-[11px] text-subtle">{argPreview}</span>}
+					</span>
+				),
+				title: `${mcp.server} / ${mcp.tool}${argPreview ? ` — ${argPreview}` : ""}`,
+				hasTarget: true,
+				isChips: true,
+			};
+		}
+		return formatToolRowDisplay(renderer.id, rawSummary, cwd, call, openFile, resolveFile);
+	}, [call, cwd, mcp, openFile, rawSummary, renderer.id, resolveFile]);
+	const visibleDuration = step.durationMs !== undefined && step.durationMs > 0 ? step.durationMs : undefined;
 
 	return (
 		<TranscriptToolRow
@@ -651,32 +962,391 @@ function WorklogToolRow({ step, isLive }: { step: WorklogStep; isLive: boolean }
 			renderer={renderer}
 			open={open}
 			onOpenChange={setOpen}
-			summary={summary}
-			summaryClassName={cx("text-[11px]", summaryTone === "blue" ? "text-blue" : "text-muted")}
-			durationMs={step.durationMs}
-			durationClassName="text-subtle"
+			summary={display.node}
+			summaryTitle={display.title}
+			interactiveSummary={display.interactive}
+			triggerAriaLabel={display.triggerAriaLabel}
+			summaryClassName={cx(
+				display.isChips ? "inline-flex items-center" : "text-[11px]",
+				!display.isChips &&
+					(summaryTone === "blue"
+						? "text-blue"
+						: renderer.id === "bash"
+							? "text-ink/85"
+							: "text-muted"),
+			)}
+			inlineMetric={metric}
+			durationMs={visibleDuration}
 			durationDataAttr
+			reserveDurationColumn
+			alignDurationUnits
+			chevronClassName={cx(
+				"text-subtle transition-opacity duration-100",
+				!open && "opacity-0 group-hover/step:opacity-100 group-focus-visible/step:opacity-100 group-has-[:focus-visible]/step:opacity-100",
+			)}
 			leading={
 				<>
-					{(step.status === "error" || (step.status === "running" && isLive)) && <StatusGlyph mark={stepPaneMark(step, isLive)} size={11} />}
-					<span className={cx("shrink-0 font-medium", step.status === "error" ? "text-red" : "text-ink")}>{label}</span>
+					<span className="inline-flex w-4 shrink-0 items-center justify-center" aria-hidden="true">
+						{step.status === "error" || (step.status === "running" && isLive) ? (
+							<StatusGlyph mark={stepPaneMark(step, isLive)} size={11} />
+						) : mcp ? (
+							<Icon name="plug" size={12} className="text-blue/80 transition-colors group-hover/step:text-blue" />
+						) : display.fileIconPath ? (
+							<FileTypeIcon path={display.fileIconPath} size={13} />
+						) : (
+							<Icon name={renderer.icon} size={12} className="text-subtle transition-colors group-hover/step:text-muted" />
+						)}
+					</span>
+					<span
+						className={cx(
+							"shrink-0 font-medium transition-colors",
+							step.status === "error"
+								? "text-red"
+								: mcp
+									? "text-blue/90 group-hover/step:text-blue"
+									: display.hasTarget
+										? "text-muted group-hover/step:text-ink"
+										: "text-ink",
+						)}
+					>
+						{label}
+					</span>
 				</>
 			}
-			trailing={metric}
 			trailingClassName="font-mono text-[11px]"
 			triggerClassName={STEP_TRIGGER_CLASS}
-			panelClassName="mt-1.5 mb-2 ml-2 border-l border-line pl-3"
+			panelClassName="mt-1.5 mb-2 ml-[13px] border-l border-line pl-3"
 			chevronSize={9}
-			rootAttrs={{ "data-worklog-step": step.id, "data-step-kind": "tool", "data-step-status": step.status }}
+			rootAttrs={{
+				"data-worklog-step": step.id,
+				"data-step-kind": "tool",
+				"data-step-category": mcp ? "mcp" : "tool",
+				...(mcp ? { "data-mcp-server": mcp.server } : {}),
+				"data-step-status": step.status,
+			}}
 			triggerAttrs={{ "data-worklog-step-trigger": step.id }}
 			panelAttrs={{ "data-worklog-step-detail": step.id }}
 		/>
 	);
 }
 
+type FlatStreamItem =
+	| { kind: "thinking"; step: WorklogStep; live: boolean }
+	| { kind: "single"; step: WorklogStep }
+	| BundledToolRun;
+
+/**
+ * Builds a flat peer stream of thinking notes and tool steps (never nesting tools underneath thoughts).
+ * When `bundleTools` is true, consecutive `>= 2` compatible completed tools collapse into a 1-click expandable bundle.
+ */
+function buildFlatWorklogItems(
+	steps: readonly WorklogStep[],
+	options: {
+		cwd?: string;
+		bundleTools: boolean;
+		includeThinking: boolean;
+		liveThinkingStep?: WorklogStep;
+		liveThinkingActive?: boolean;
+	},
+): FlatStreamItem[] {
+	const out: FlatStreamItem[] = [];
+	let pendingTools: WorklogStep[] = [];
+
+	const flushTools = () => {
+		if (pendingTools.length === 0) return;
+		if (options.bundleTools) {
+			for (const entry of groupConsecutiveTools(pendingTools, options.cwd)) {
+				out.push(entry);
+			}
+		} else {
+			for (const step of pendingTools) out.push({ kind: "single", step });
+		}
+		pendingTools = [];
+	};
+
+	for (const step of steps) {
+		if (step.kind === "thinking") {
+			if (!options.includeThinking) continue;
+			flushTools();
+			out.push({ kind: "thinking", step, live: false });
+		} else {
+			pendingTools.push(step);
+		}
+	}
+	flushTools();
+
+	if (options.liveThinkingStep && (options.includeThinking || options.liveThinkingActive)) {
+		out.push({
+			kind: "thinking",
+			step: options.liveThinkingStep,
+			live: Boolean(options.liveThinkingActive),
+		});
+	}
+	return out;
+}
+
+type ToolBundleBucket = "edit" | "check" | "bash" | "mcp" | "board" | "worker" | null;
+
+function classifyToolBucket(step: WorklogStep, cwd?: string): ToolBundleBucket {
+	if (step.status !== "done") return null;
+	const { call } = stepToToolRenderProps(step);
+	if (isMcpToolName(call.name)) return "mcp";
+	const renderer = findToolRenderer(call.name);
+	if (renderer.id === "edit" || renderer.id === "write") return "edit";
+	if (READ_ONLY_TOOL_IDS.has(renderer.id)) return "check";
+	if (renderer.id === "worker") {
+		const action = typeof step.argsObject?.action === "string" ? step.argsObject.action.toLowerCase() : "";
+		return action === "status" || action === "wait" ? "check" : "worker";
+	}
+	if (renderer.id === "swarm-board") return "board";
+	if (renderer.id === "bash") {
+		const rawCmd = renderer.summary?.(call) ?? step.summary ?? "";
+		const cleaned = stripCwdFromBashCommand(rawCmd, cwd).trim();
+		return READ_ONLY_BASH_RE.test(cleaned) ? "check" : "bash";
+	}
+	return null;
+}
+
+interface BundledToolRun {
+	kind: "bundle";
+	id: string;
+	bucket: Exclude<ToolBundleBucket, null>;
+	steps: WorklogStep[];
+}
+
+type GroupedToolItem = { kind: "single"; step: WorklogStep } | BundledToolRun;
+
+function groupConsecutiveTools(tools: readonly WorklogStep[], cwd?: string): GroupedToolItem[] {
+	const out: GroupedToolItem[] = [];
+	let i = 0;
+	while (i < tools.length) {
+		const first = tools[i]!;
+		const bucket = classifyToolBucket(first, cwd);
+		if (!bucket) {
+			out.push({ kind: "single", step: first });
+			i += 1;
+			continue;
+		}
+		let j = i + 1;
+		while (j < tools.length && classifyToolBucket(tools[j]!, cwd) === bucket) j += 1;
+		if (j - i >= 2) {
+			out.push({ kind: "bundle", id: `bundle:${first.id}:${j - i}`, bucket, steps: tools.slice(i, j) });
+		} else {
+			out.push({ kind: "single", step: first });
+		}
+		i = j;
+	}
+	return out;
+}
+
+const BUNDLE_META: Record<Exclude<ToolBundleBucket, null>, { icon: "pencil" | "search" | "terminal" | "plug" | "sessions" | "agent"; noun: string }> = {
+	edit: { icon: "pencil", noun: "edits" },
+	check: { icon: "search", noun: "checks" },
+	bash: { icon: "terminal", noun: "commands" },
+	mcp: { icon: "plug", noun: "MCP calls" },
+	board: { icon: "sessions", noun: "board updates" },
+	worker: { icon: "agent", noun: "worker actions" },
+};
+
+function WorklogBundleRow({ bundle, isLive, cwd }: { bundle: BundledToolRun; isLive: boolean; cwd?: string }) {
+	const [open, setOpen] = useState(false);
+	const openFile = useContext(MarkdownFileOpenerContext);
+	const resolveFile = useContext(MarkdownFileResolverContext);
+	const meta = BUNDLE_META[bundle.bucket];
+	const { preview, singleFilePath, singleFileAbsPath, bashCommands, bashFullTitle, mcpServers, bashExitCode, totalDurationMs, diffAdded, diffRemoved } = useMemo(() => {
+		const labels: string[] = [];
+		const filePaths = new Map<string, string>();
+		const collectedBash: string[] = [];
+		const collectedMcpServers: string[] = [];
+		const bashRawLines: string[] = [];
+		let dur = 0;
+		let added = 0;
+		let removed = 0;
+		let allBashExitZero = bundle.bucket === "bash" && bundle.steps.length > 0;
+		for (const step of bundle.steps) {
+			if (step.durationMs && step.durationMs > 0) dur += step.durationMs;
+			const diff = step.diffStats ?? (step.toolName ? computeStepDiffStats(step.toolName, step.argsObject ?? parseArgsObject(step.argsText)) : undefined);
+			if (diff) { added += diff.added; removed += diff.removed; }
+			const { call, result } = stepToToolRenderProps(step);
+			const mcpCall = parseMcpCall(call);
+			if (mcpCall && bundle.bucket === "mcp") {
+				if (!collectedMcpServers.includes(mcpCall.server)) collectedMcpServers.push(mcpCall.server);
+				continue;
+			}
+			const renderer = findToolRenderer(call.name);
+			if (allBashExitZero) {
+				const parsed = result ? parseBashOutput(step.resultText ?? "", step.status === "error") : null;
+				if (parsed?.exitCode !== 0) allBashExitZero = false;
+			}
+			const raw = renderer.summary?.(call) ?? step.summary;
+			if (raw) {
+				if (FILE_TOOL_IDS.has(renderer.id)) {
+					const stripped = stripCwdPrefix(raw, cwd);
+					const cleanDisplay = stripped.replace(/:\d+(?:-\d+)?$/, "");
+					if (!filePaths.has(cleanDisplay)) filePaths.set(cleanDisplay, raw);
+					const short = splitDisplayPath(stripped).base;
+					if (short && !labels.includes(short)) labels.push(short);
+				} else if (renderer.id === "bash") {
+					const cleaned = stripCwdFromBashCommand(raw, cwd);
+					if (cleaned) bashRawLines.push(cleaned);
+					const extracted = extractBashCommands(raw);
+					if (bundle.bucket === "bash") {
+						for (const cmd of extracted) {
+							if (!collectedBash.includes(cmd)) collectedBash.push(cmd);
+						}
+					} else if (extracted.length > 0) {
+						for (const cmd of extracted) {
+							if (!labels.includes(cmd)) labels.push(cmd);
+						}
+					} else {
+						const short = truncateLine(cleaned, 26);
+						if (short && !labels.includes(short)) labels.push(short);
+					}
+				} else {
+					const short = truncateLine(raw, 26);
+					if (short && !labels.includes(short)) labels.push(short);
+				}
+			}
+		}
+		const singleEntry = bundle.bucket === "edit" && filePaths.size === 1 ? [...filePaths.entries()][0] : undefined;
+		const resolvedAbs = singleEntry ? (resolveWorklogFilePath(singleEntry[1], cwd) ?? resolveFile?.(singleEntry[0])) : undefined;
+		return {
+			preview: labels.slice(0, 4).join(", ") + (labels.length > 4 ? ", …" : ""),
+			singleFilePath: singleEntry?.[0],
+			singleFileAbsPath: resolvedAbs,
+			bashCommands: collectedBash,
+			bashFullTitle: bashRawLines.length > 0 ? bashRawLines.join("\n") : undefined,
+			mcpServers: collectedMcpServers,
+			bashExitCode: allBashExitZero ? 0 : undefined,
+			totalDurationMs: dur > 0 ? dur : undefined,
+			diffAdded: added,
+			diffRemoved: removed,
+		};
+	}, [bundle.bucket, bundle.steps, cwd, resolveFile]);
+
+	const singleFileTarget: MarkdownFileTarget | undefined =
+		openFile && singleFilePath && singleFileAbsPath ? { path: singleFileAbsPath, isDir: false } : undefined;
+	const interactive = Boolean(singleFileTarget);
+	const isMcpBundle = bundle.bucket === "mcp";
+
+	const mainContent = (
+		<>
+			<span className="inline-flex w-4 shrink-0 items-center justify-center" aria-hidden="true">
+				{singleFilePath ? (
+					<FileTypeIcon path={singleFilePath} size={13} />
+				) : (
+					<Icon
+						name={meta.icon}
+						size={12}
+						className={isMcpBundle ? "text-blue/80 transition-colors group-hover/step:text-blue" : "text-subtle group-hover/step:text-muted"}
+					/>
+				)}
+			</span>
+			<span className={cx("shrink-0 font-medium tnum transition-colors", isMcpBundle ? "text-blue/90 group-hover/step:text-blue" : "text-muted group-hover/step:text-ink")}>
+				{bundle.steps.length} {meta.noun}
+			</span>
+			<span className="flex min-w-0 flex-1 items-center gap-2 pr-3">
+				{isMcpBundle && mcpServers.length > 0 ? (
+					<span className="inline-flex max-w-full min-w-0 items-center gap-1 overflow-hidden align-middle">
+						{mcpServers.slice(0, 4).map((server) => (
+							<ToolEntityChip key={server} name={server} kind="mcp" />
+						))}
+						{mcpServers.length > 4 && <span className="shrink-0 font-mono text-[11px] text-subtle tnum">+{mcpServers.length - 4}</span>}
+					</span>
+				) : bundle.bucket === "bash" && bashCommands.length > 0 ? (
+					<span className="inline-flex min-w-0 max-w-full items-center" title={bashFullTitle}>
+						<BashCliChips commands={bashCommands} />
+					</span>
+				) : singleFilePath ? (
+					<span className={cx("min-w-0 font-mono text-[11px]", interactive ? "flex max-w-full items-center" : "truncate text-subtle")}>
+						<WorklogFileTargetLabel displayPath={singleFilePath} fileTarget={singleFileTarget} onOpenFile={openFile} />
+					</span>
+				) : preview ? (
+					<span className="min-w-0 truncate font-mono text-[11px] text-subtle">{preview}</span>
+				) : null}
+				{(diffAdded > 0 || diffRemoved > 0) && (
+					<span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] tnum">
+						{diffAdded > 0 && <span className="text-green">+{formatCount(diffAdded)}</span>}
+						{diffRemoved > 0 && <span className="text-red">-{formatCount(diffRemoved)}</span>}
+					</span>
+				)}
+				{bashExitCode !== undefined && (
+					<span
+						title={`exit ${bashExitCode}`}
+						aria-label={`exit ${bashExitCode}`}
+						className="shrink-0 font-mono text-[11px] text-subtle/80 tnum"
+					>
+						→ {bashExitCode}
+					</span>
+				)}
+			</span>
+		</>
+	);
+
+	const trailingContent = (
+		<span className={cx("ml-auto flex shrink-0 items-center justify-end gap-1.5 font-mono text-[11px] tnum", interactive && "pointer-events-none relative z-10")}>
+			<AlignedSpan ms={totalDurationMs} />
+			<span
+				className={cx(
+					"inline-flex w-3 shrink-0 items-center justify-center text-subtle transition-opacity duration-100",
+					!open && "opacity-0 group-hover/step:opacity-100 group-focus-visible/step:opacity-100 group-has-[:focus-visible]/step:opacity-100",
+				)}
+			>
+				<Chevron open={open} size={9} />
+			</span>
+		</span>
+	);
+
+	return (
+		<Collapsible open={open} onOpenChange={setOpen} data-worklog-bundle={bundle.bucket} data-worklog-bundle-count={String(bundle.steps.length)}>
+			{interactive ? (
+				<div className={cx(STEP_TRIGGER_CLASS, "relative")}>
+					<CollapsibleTrigger
+						type="button"
+						aria-label={`Toggle ${bundle.steps.length} ${meta.noun} for ${singleFilePath}`}
+						className="absolute inset-0 cursor-pointer rounded-[4px] outline-none focus-visible:outline-2 focus-visible:outline-accent"
+					/>
+					<span className="pointer-events-none relative z-10 flex min-w-0 flex-1 items-center gap-2">
+						{mainContent}
+					</span>
+					{trailingContent}
+				</div>
+			) : (
+				<CollapsibleTrigger type="button" className={STEP_TRIGGER_CLASS}>
+					{mainContent}
+					{trailingContent}
+				</CollapsibleTrigger>
+			)}
+			<CollapsiblePanel className="my-0 py-0">
+				<div className="my-0.5 ml-[13px] space-y-0.5 border-l border-line/80 pl-2.5">
+					{bundle.steps.map((step) => (
+						<WorklogToolRow key={step.id} step={step} isLive={isLive} cwd={cwd} />
+					))}
+				</div>
+			</CollapsiblePanel>
+		</Collapsible>
+	);
+}
+
+export interface WorklogLiveActivity {
+	/** Active streaming message id contributing to this ongoing worklog. */
+	messageId: string;
+	/** Live thinking text for the next step before its entry commits. */
+	thinking?: string;
+	/** True while thinking tokens are actively streaming (false once toolcall or prose starts). */
+	thinkingActive?: boolean;
+	/** Compact status label while tool-call arguments are streaming (e.g. `Preparing edit…`). */
+	pendingToolsLabel?: string;
+}
+
 export interface WorklogGroupViewProps {
 	block: WorklogBlock;
 	isLive?: boolean;
+	liveActivity?: WorklogLiveActivity;
+	/** Active agent working directory; stripped from displayed file paths and `cd <cwd> && ` Bash commands. */
+	cwd?: string;
+	/** Visual arrangement of expanded steps: `flat` (peer stream with round breathing), `grouped` (flat + bundled consecutive tools), or `actions` (actions-first with inline thought toggle). */
+	layout?: WorklogLayout;
 	defaultExpanded?: boolean;
 	expanded?: boolean;
 	onExpandedChange?: (expanded: boolean) => void;
@@ -689,19 +1359,46 @@ export interface WorklogGroupViewProps {
 }
 
 export const WorklogGroupView = memo(function WorklogGroupView({
-	block, isLive = false, defaultExpanded = false, expanded: controlledExpanded, onExpandedChange,
+	block, isLive = false, liveActivity, cwd, layout = "grouped", defaultExpanded = false, expanded: controlledExpanded, onExpandedChange,
 	turnKey, onToggleExpanded, defaultThinkingExpanded = false, onFork, onNavigateTree, className,
 }: WorklogGroupViewProps) {
 	const [expanded, handleOpenChange] = useControllableOpen(controlledExpanded, defaultExpanded, onExpandedChange, turnKey ?? block.id, onToggleExpanded);
+	const [showActionsThinking, setShowActionsThinking] = useState(false);
 	const stats = useMemo(() => resolveWorklogStats(block), [block]);
 	const latestRunningStep = useMemo(() => {
 		if (!isLive) return undefined;
 		for (let i = block.steps.length - 1; i >= 0; i -= 1) {
 			if (block.steps[i]!.status === "running") return block.steps[i];
 		}
-		return block.steps[block.steps.length - 1];
+		return undefined;
 	}, [block.steps, isLive]);
-	const thinkingVerb = isLive && stats.toolCount === 0 ? "Thinking" : "Thought";
+	const hasLiveThinking = Boolean(liveActivity?.thinking);
+	const isThinkingLive = Boolean(isLive && liveActivity?.thinkingActive);
+	const displayThinkingCount = stats.thinkingCount + (hasLiveThinking ? 1 : 0);
+	const thinkingVerb = isThinkingLive || (isLive && stats.toolCount === 0 && !liveActivity?.pendingToolsLabel) ? "Thinking" : "Thought";
+	const liveThinkingStep = useMemo<WorklogStep | undefined>(() => {
+		if (!liveActivity?.thinking) return undefined;
+		const active = Boolean(isLive && liveActivity.thinkingActive);
+		return {
+			id: `${liveActivity.messageId}:live-thinking`,
+			kind: "thinking",
+			entryId: liveActivity.messageId,
+			verb: active ? "Thinking" : "Thought",
+			summary: truncateLine(liveActivity.thinking) || "Reasoning",
+			thinkingText: liveActivity.thinking,
+			status: active ? "running" : "done",
+		};
+	}, [isLive, liveActivity?.messageId, liveActivity?.thinking, liveActivity?.thinkingActive]);
+	const livePreview = useMemo<{ text: string; mono: boolean } | undefined>(() => {
+		if (!isLive || expanded) return undefined;
+		if (liveActivity?.pendingToolsLabel) return { text: liveActivity.pendingToolsLabel, mono: false };
+		if (liveActivity?.thinking && liveActivity.thinkingActive) {
+			const line = truncateLine(liveActivity.thinking, 76);
+			if (line) return { text: line, mono: false };
+		}
+		if (latestRunningStep) return { text: stepLivePreview(latestRunningStep), mono: true };
+		return undefined;
+	}, [expanded, isLive, latestRunningStep, liveActivity?.pendingToolsLabel, liveActivity?.thinking, liveActivity?.thinkingActive]);
 
 	return (
 		<Collapsible
@@ -717,18 +1414,37 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 				<Chevron open={expanded} size={10} />
 				{isLive ? <StatusGlyph mark="working" size={11} /> : block.errorCount > 0 ? <StatusGlyph mark="error" size={11} /> : null}
 
-				{stats.thinkingCount > 0 && (
+				{displayThinkingCount > 0 && (
 					<span className={cx("shrink-0 font-medium tnum transition-colors", isLive ? "text-ink" : "text-muted group-hover/wl:text-ink")} data-worklog-thinking-summary="">
-						{stats.thinkingDurationMs !== undefined ? `${thinkingVerb} ${formatSpan(stats.thinkingDurationMs)}` : thinkingVerb}
+						{!isThinkingLive && stats.thinkingDurationMs !== undefined && stats.thinkingDurationMs > 0 ? `${thinkingVerb} ${formatSpan(stats.thinkingDurationMs)}` : thinkingVerb}
 					</span>
 				)}
 
-				{stats.toolCount > 0 && (
-					<span className={cx("shrink-0 tnum transition-colors", stats.thinkingCount === 0 ? "font-medium text-muted group-hover/wl:text-ink" : "text-subtle group-hover/wl:text-muted")} data-worklog-tools-summary="">
-						{stats.toolCount} {stats.toolCount === 1 ? "tool" : "tools"}
-						{stats.toolDurationMs !== undefined ? ` (${formatSpan(stats.toolDurationMs)})` : ""}
-					</span>
-				)}
+				{stats.toolCount > 0 && (() => {
+					const localToolCount = Math.max(0, stats.toolCount - stats.mcpCount);
+					const durSuffix = stats.toolDurationMs !== undefined && stats.toolDurationMs > 0 ? `(${formatSpan(stats.toolDurationMs)})` : "";
+					return (
+						<>
+							{localToolCount > 0 && (
+								<span className={cx("shrink-0 tnum transition-colors", displayThinkingCount === 0 ? "font-medium text-muted group-hover/wl:text-ink" : "text-subtle group-hover/wl:text-muted")} data-worklog-tools-summary="">
+									{localToolCount} {localToolCount === 1 ? "tool" : "tools"}
+									{stats.mcpCount === 0 && durSuffix ? ` ${durSuffix}` : ""}
+								</span>
+							)}
+							{stats.mcpCount > 0 && (
+								<span className="shrink-0 font-medium text-blue/90 tnum transition-colors group-hover/wl:text-blue" data-worklog-mcp-summary="">
+									{stats.mcpCount} MCP
+									{localToolCount === 0 && durSuffix ? ` ${durSuffix}` : ""}
+								</span>
+							)}
+							{localToolCount > 0 && stats.mcpCount > 0 && durSuffix && (
+								<span className="shrink-0 text-subtle tnum transition-colors group-hover/wl:text-muted">
+									{durSuffix}
+								</span>
+							)}
+						</>
+					);
+				})()}
 
 				{(stats.diffAdded > 0 || stats.diffRemoved > 0) && (
 					<span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] tnum" data-worklog-diff="">
@@ -743,8 +1459,10 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 					</span>
 				)}
 
-				{isLive && !expanded && latestRunningStep && (
-					<span className="min-w-0 truncate font-mono text-[11px] text-subtle">{stepLivePreview(latestRunningStep)}</span>
+				{livePreview && (
+					<span className={cx("min-w-0 truncate text-[11px] text-subtle", livePreview.mono && "font-mono")} data-worklog-live-preview="">
+						{livePreview.text}
+					</span>
 				)}
 
 				<span className="shrink-0 text-[11px] text-subtle/80 opacity-0 transition-opacity duration-100 group-hover/wl:opacity-100 group-focus-visible/wl:opacity-100" data-worklog-toggle-label="">
@@ -752,15 +1470,52 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 				</span>
 			</CollapsibleTrigger>
 
-			<CollapsiblePanel className="my-0 py-0" data-worklog-steps="">
+			<CollapsiblePanel className="my-0 py-0" data-worklog-steps="" data-worklog-layout={layout}>
 				<div className={cx(WORKLOG_PANEL_CLASS, "space-y-1")}>
+					{layout === "actions" && displayThinkingCount > 0 && (
+						<div className="mb-1 flex items-center justify-between px-1.5 text-[11px] text-subtle">
+							<span>{showActionsThinking ? "All steps" : "Actions only"}</span>
+							<button
+								type="button"
+								onClick={() => setShowActionsThinking((prev) => !prev)}
+								data-worklog-toggle-thoughts=""
+								className="rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+							>
+								{showActionsThinking ? `Hide thoughts (${displayThinkingCount})` : `Show thoughts (${displayThinkingCount})`}
+							</button>
+						</div>
+					)}
 					<div className="space-y-0.5">
-						{block.steps.map((step) =>
-							step.kind === "thinking" ? (
-								<WorklogThinkingRow key={step.id} step={step} isLive={isLive} defaultExpanded={defaultThinkingExpanded} />
+						{buildFlatWorklogItems(block.steps, {
+							cwd,
+							bundleTools: layout === "grouped" || layout === "actions",
+							includeThinking: layout !== "actions" || showActionsThinking,
+							liveThinkingStep,
+							liveThinkingActive: Boolean(isLive && liveActivity?.thinkingActive),
+						}).map((entry) =>
+							entry.kind === "thinking" ? (
+								<WorklogThinkingRow
+									key={entry.step.id}
+									step={entry.step}
+									isLive={entry.live}
+									defaultExpanded={defaultThinkingExpanded}
+								/>
+							) : entry.kind === "bundle" ? (
+								<WorklogBundleRow key={entry.id} bundle={entry} isLive={isLive} cwd={cwd} />
 							) : (
-								<WorklogToolRow key={step.id} step={step} isLive={isLive} />
+								<WorklogToolRow key={entry.step.id} step={entry.step} isLive={isLive} cwd={cwd} />
 							),
+						)}
+						{liveActivity?.pendingToolsLabel && (
+							<div
+								className="flex min-h-[26px] items-center gap-2 rounded-[4px] px-1.5 text-[12px] text-subtle"
+								data-streaming-toolcall={liveActivity.messageId}
+							>
+								<span className="inline-flex w-4 shrink-0 items-center justify-center">
+									<StatusGlyph mark="working" size={11} />
+								</span>
+								<span>{liveActivity.pendingToolsLabel}</span>
+							</div>
 						)}
 					</div>
 					{(onFork || onNavigateTree) && (
@@ -777,6 +1532,7 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 
 export interface StreamingThinkingBlockProps {
 	thinking: string;
+	isLive?: boolean;
 	durationMs?: number;
 	tokens?: number;
 	defaultExpanded?: boolean;
@@ -787,18 +1543,21 @@ export interface StreamingThinkingBlockProps {
 }
 
 export const StreamingThinkingBlock = memo(function StreamingThinkingBlock({
-	thinking, durationMs, tokens, defaultExpanded = false, expanded: controlledExpanded, onExpandedChange, turnKey, onToggleExpanded,
+	thinking, isLive = true, durationMs, tokens, defaultExpanded = false, expanded: controlledExpanded, onExpandedChange, turnKey, onToggleExpanded,
 }: StreamingThinkingBlockProps) {
 	const [open, handleOpenChange] = useControllableOpen(controlledExpanded, defaultExpanded, onExpandedChange, turnKey, onToggleExpanded);
 	const preview = truncateLine(thinking, 76);
+	const verb = isLive ? "Thinking" : "Thought";
 
 	return (
-		<Collapsible open={open} onOpenChange={handleOpenChange} className="space-y-1" data-thinking-block="" data-thinking-expanded={open ? "true" : "false"}>
+		<Collapsible open={open} onOpenChange={handleOpenChange} className="space-y-1" data-thinking-block="" data-thinking-live={isLive ? "true" : "false"} data-thinking-expanded={open ? "true" : "false"}>
 			<CollapsibleTrigger type="button" data-thinking-trigger="" className={SUMMARY_TRIGGER_CLASS}>
 				<Chevron open={open} size={10} />
-				<StatusGlyph mark="working" size={11} />
-				<span className="shrink-0 font-medium text-ink tnum">{durationMs !== undefined ? `Thinking ${formatSpan(durationMs)}` : "Thinking"}</span>
-				{!open && preview && <span className="min-w-0 truncate text-[11px] text-subtle">{preview}</span>}
+				{isLive && <StatusGlyph mark="working" size={11} />}
+				<span className={cx("shrink-0 font-medium tnum transition-colors", isLive ? "text-ink" : "text-muted group-hover/wl:text-ink")}>
+					{durationMs !== undefined && durationMs > 0 ? `${verb} ${formatSpan(durationMs)}` : verb}
+				</span>
+				{!open && isLive && preview && <span className="min-w-0 truncate text-[11px] text-subtle">{preview}</span>}
 				<span className="flex shrink-0 items-center gap-2 text-[11px] text-subtle tnum">
 					{tokens !== undefined && <span className="font-mono">{formatCount(tokens)} tok</span>}
 					<span className="opacity-0 transition-opacity duration-100 group-hover/wl:opacity-100 group-focus-visible/wl:opacity-100">{open ? "Collapse" : "Expand"}</span>
@@ -806,7 +1565,7 @@ export const StreamingThinkingBlock = memo(function StreamingThinkingBlock({
 			</CollapsibleTrigger>
 			<CollapsiblePanel className="my-0 py-0" data-thinking-body="">
 				<div className={WORKLOG_PANEL_CLASS}>
-					<ThinkingScrollBody text={thinking} open={open} isLive />
+					<ThinkingScrollBody text={thinking} open={open} isLive={isLive} />
 				</div>
 			</CollapsiblePanel>
 		</Collapsible>

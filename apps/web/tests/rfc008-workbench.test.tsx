@@ -27,8 +27,8 @@ const apiAgent = (id: string, extra?: Partial<AgentInfo>) => makeAgent(id, { cwd
 const canvasBase = { onSpawnConversation: asyncNoop, onUpdateTools: asyncNoop, onAttach: noop, onDetach: noop, onCommand: asyncNoop, onRespond: asyncNoop, onStop: asyncNoop };
 
 function selectGroupBy(container: HTMLElement, mode: "workspace" | "project" | "machine" | "directory" | "recents") {
-	fireEvent.click(q("[data-rail-menu]", container)!);
-	fireEvent.click(q(`[data-menu-item='view-${mode}']`, q("[data-rail-options-menu]")!)!);
+	fireEvent.click(q("[data-group-by-trigger]", container)!);
+	fireEvent.click(q(`[data-group-by-option='${mode}']`, q("[data-group-by-menu]")!)!);
 }
 
 async function withRfc8Workspace(opts: MountWorkspacePageOptions, run: (ctx: Awaited<ReturnType<typeof mountWorkspacePage>>) => Promise<void>) {

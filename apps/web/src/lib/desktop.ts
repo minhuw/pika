@@ -40,10 +40,18 @@ export interface DesktopRtcHelperInstallResult {
 	error?: string;
 }
 
+export type DesktopLocalNodeLinkState = "connecting" | "online" | "offline" | "disabled";
+
 export interface DesktopLocalNodeStatus {
 	installed?: boolean;
 	running?: boolean;
 	pid?: number;
+	daemonVersion?: string;
+	daemonBuildNumber?: number;
+	linkState?: DesktopLocalNodeLinkState;
+	linkUrl?: string;
+	linkError?: string;
+	linkSince?: number;
 	nodeId?: string;
 	nodeHome?: string;
 	platform?: string;
@@ -243,6 +251,86 @@ export const DesktopContext = createContext<DesktopState>({
 	setConfig: () => {},
 	markUnpaired: () => {},
 });
+
+export interface LocalNodeLinkIssue {
+	tone: "yellow" | "red";
+	title: string;
+	detail: string;
+}
+
+function normalizeServerBaseUrl(raw: string | undefined, basePath?: string): string | undefined {
+	const trimmed = raw?.trim();
+	if (!trimmed) return undefined;
+	try {
+		const parsed = new URL(trimmed);
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+		const path = basePath !== undefined ? normalizeBase(basePath) : parsed.pathname;
+		const cleanPath = path.replace(/\/+$/, "");
+		return cleanPath && cleanPath !== "/" ? `${parsed.origin}${cleanPath}` : parsed.origin;
+	} catch {
+		return undefined;
+	}
+}
+
+function parseMajorMinor(version: string | undefined): [number, number] | undefined {
+	const match = version?.trim().match(/^v?(\d+)\.(\d+)/);
+	return match ? [Number(match[1]), Number(match[2])] : undefined;
+}
+
+/** Formats actionable local-node connection diagnostics when the daemon is running but cannot connect to the server. */
+export function describeLocalNodeLinkIssue(
+	status: Pick<DesktopLocalNodeStatus, "running" | "daemonVersion" | "serverUrl" | "linkState" | "linkUrl" | "linkError"> | null | undefined,
+	context: { serverVersion?: string; currentOrigin?: string; currentBasePath?: string } = {},
+): LocalNodeLinkIssue | null {
+	if (!status?.running) return null;
+	const registeredServer = normalizeServerBaseUrl(status.serverUrl);
+	const currentServer = normalizeServerBaseUrl(context.currentOrigin, context.currentBasePath);
+	if (registeredServer && currentServer && registeredServer !== currentServer) {
+		return {
+			tone: "yellow",
+			title: "Local pika-node is registered to a different server",
+			detail: `Local daemon is configured for ${registeredServer}, while this app is connected to ${currentServer}.`,
+		};
+	}
+	if (status.linkState === "online") return null;
+	if (status.linkState === "disabled") {
+		return {
+			tone: "yellow",
+			title: "Local pika-node is not enrolled with a server",
+			detail: "Pair this machine from Settings → Machines or run pika-node join to connect it.",
+		};
+	}
+	const err = status.linkError?.trim();
+	if (!err) return null;
+	if (/\b(4401|401|403)\b|revoked/i.test(err)) {
+		return {
+			tone: "red",
+			title: "Local pika-node authentication rejected",
+			detail: `${err}. This machine's credential may have been revoked or rotated — re-enroll it from Settings → Machines.`,
+		};
+	}
+	const daemonMM = parseMajorMinor(status.daemonVersion);
+	const serverMM = parseMajorMinor(context.serverVersion);
+	if (/\b404\b/i.test(err) && daemonMM && serverMM && (daemonMM[0] !== serverMM[0] || daemonMM[1] !== serverMM[1])) {
+		return {
+			tone: "yellow",
+			title: "Local pika-node and server versions do not match",
+			detail: `Local daemon v${status.daemonVersion} received ${err}${status.linkUrl ? ` from ${status.linkUrl}` : ""}, while this server reports v${context.serverVersion}. Upgrade the server and local node to matching versions.`,
+		};
+	}
+	if (/\b4410\b|replaced by a newer connection/i.test(err)) {
+		return {
+			tone: "yellow",
+			title: "Another pika-node is using this credential",
+			detail: `${err}. Stop the duplicate daemon or re-enroll one of the machines.`,
+		};
+	}
+	return {
+		tone: "yellow",
+		title: "Local pika-node cannot reach the server",
+		detail: `${err}${status.linkUrl ? ` (${status.linkUrl})` : ""}`,
+	};
+}
 
 export function useDesktop(): DesktopState {
 	return useContext(DesktopContext);

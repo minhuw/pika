@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject, type ReactNode } from "react";
+import { FileTypeIcon } from "../components/FileTypeIcon";
 import { Icon } from "../components/icons";
 import { copyText } from "../lib/clipboard";
 import { BUTTON, Callout, cx, Segmented } from "../components/ui";
@@ -375,7 +376,7 @@ function TreeLevel({
 									</svg>
 								)}
 							</span>
-							<Icon name={entry.kind === "dir" ? "folder" : "file"} size={13} className="shrink-0 text-muted" />
+							<FileTypeIcon path={path} isDir={entry.kind === "dir"} size={14} />
 							<span className={cx("min-w-0 truncate", entry.kind === "symlink" && "italic")}>{sanitize(entry.name)}</span>
 						</button>
 						{open && <TreeLevel tree={tree} view={view} dir={path} depth={depth + 1} hidden={hidden} activePath={activePath} onOpen={onOpen} onMenu={onMenu} />}
@@ -718,6 +719,7 @@ export function ChangesList({
 											<span className="w-3 shrink-0 text-center font-mono text-[11.5px] text-muted" aria-label={codeName(change.code)}>
 												{change.code}
 											</span>
+											<FileTypeIcon path={change.path} size={13} />
 											<span className={cx("min-w-0 shrink truncate", change.code === "D" && "line-through")}>{sanitize(baseName(change.relative))}</span>
 											{dir && <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted">{sanitize(dir)}</span>}
 										</button>

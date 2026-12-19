@@ -49,14 +49,16 @@ import { parseOrchestrationView } from "../nodes/workspace/orchestration";
 import { placeKey, railNode } from "../nodes/workspace/places";
 import { AgentStatusBadge } from "../nodes/workspace/status";
 import { buildDesignBotsFixture } from "./designBotsFixtures";
+import { WorklogVariantsPreview } from "./WorklogVariantsPreview";
 
-type StudioPreset = "messy" | "empty" | "dense";
+type StudioPreset = "messy" | "empty" | "dense" | "worklog";
 type StudioState = "idle" | "model-unmatched" | "model-benchmark" | "telemetry" | "inspector";
 
 const PRESETS: readonly { id: StudioPreset; label: string }[] = [
 	{ id: "messy", label: "Messy (Carrel)" },
 	{ id: "empty", label: "Empty" },
 	{ id: "dense", label: "Dense (Live)" },
+	{ id: "worklog", label: "Worklog (3)" },
 ];
 
 const STATES: readonly { id: StudioState; label: string }[] = [
@@ -1553,6 +1555,8 @@ export function DesignPlayground() {
 									/>
 								</div>
 							</>
+						) : preset === "worklog" ? (
+							<WorklogVariantsPreview />
 						) : (
 							<>
 								<WorkspaceTopStrip

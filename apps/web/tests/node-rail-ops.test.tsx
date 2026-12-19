@@ -220,13 +220,17 @@ describe("the rail's operations", () => {
 	beforeEach(() => { localStorage.clear(); Element.prototype.scrollIntoView = () => {}; calls = {}; });
 	afterEach(() => { localStorage.clear(); vi.useRealTimers(); });
 
-	const mountRail = (opts: { nodes: RailHarnessProps["nodes"]; capabilities?: readonly string[]; railNode?: RailNode; railNodeOf?: (id: string) => RailNode; place?: string } & Pick<RailHarnessProps, "onNewThread" | "onAddNode" | "onManageNodes" | "onCreateWorkspace">) => {
+	const mountRail = (opts: { nodes: RailHarnessProps["nodes"]; capabilities?: readonly string[]; railNode?: RailNode; railNodeOf?: (id: string) => RailNode; place?: string } & Pick<RailHarnessProps, "onNewThread" | "canNewThread" | "workspaces" | "onAddNode" | "onManageNodes" | "onCreateWorkspace">) => {
 		const commandsRef: React.RefObject<PageCommands> = { current: {} };
 		const { nodes, capabilities = ALL, railNode = RAIL, railNodeOf, place = MAIN, ...cb } = opts;
+		const ops = {
+			...makeRailOps(calls, capabilities),
+			connected: (id: string) => nodes.some((n) => n.info.id === id && n.link.kind === "ready"),
+		};
 		const view = render(
 			<RailHarness
 				wrapper="aside" nodes={nodes} railNodeOf={railNodeOf ?? (() => railNode)} currentNode="mac" currentPlace={place}
-				commandsRef={commandsRef} ops={makeRailOps(calls, capabilities)} {...cb}
+				commandsRef={commandsRef} ops={ops} {...cb}
 				onAgent={(k) => (calls.agent ??= []).push([k])} onPlace={(n, at) => (calls.place ??= []).push([n, at])}
 				canClosePane={(k) => !k.endsWith("gone")} onClosePane={(k) => (calls.closePane ??= []).push([k])}
 				onKill={(k: string, confirm?: boolean) => (calls.kill ??= []).push([k, confirm])}
@@ -236,8 +240,8 @@ describe("the rail's operations", () => {
 	};
 
 	const switchView = (c: HTMLElement, view: "workspace" | "project" | "machine" | "directory" | "recents") => {
-		fireEvent.click(q(c, "[data-rail-menu]"));
-		fireEvent.click(q(document, `[data-rail-options-menu] [data-menu-item='view-${view}']`));
+		fireEvent.click(q(c, "[data-group-by-trigger]"));
+		fireEvent.click(q(document, `[data-group-by-menu] [data-group-by-option='${view}']`));
 	};
 	const HEADING = `project:mac\nrepo:${REPO.repository}`;
 	const card = (c: HTMLElement, path: string) => q(c, `[data-worktree-card='${path}'] [data-worktree-open]`);
@@ -382,28 +386,58 @@ describe("the rail's operations", () => {
 		expect(container.querySelector(`[data-worktree-card='${DEFAULT_REPO}-fix']`)).not.toBeNull();
 	});
 
-	it("offers grouping and New / Add Repository from the ⋯ menu, hides empty Other, and shows node menus with 2+ nodes", () => {
-		const views = ["view-workspace", "view-project", "view-machine", "view-directory", "view-recents"];
-		const { container, unmount } = mountRail({ nodes: [node("mac", [])] });
+	it("offers pure Create menu from + (never Group by, even offline), hides empty Other, and supports Workspace/Directory quick-add", () => {
+		const { container, unmount } = mountRail({ nodes: [node("mac", [])], onCreateWorkspace: vi.fn(), onAddNode: vi.fn() });
 		fireEvent.click(q(container, "[data-rail-add]"));
 		const menu = q(document, "[data-add-menu]");
-		expect(items(menu)).toEqual([...views, "new-rpc-agent", "new-terminal", "new-worktree", "add-checkout"]);
-		expect([...menu.querySelectorAll("[data-menu-header]")].map((h) => h.textContent)).toEqual(["Group by", "repo · main · mac"]);
+		expect(menu.textContent).not.toContain("Group by");
+		expect(items(menu)).toEqual(["new-rpc-agent", "create-workspace", "add-checkout", "new-worktree", "new-terminal", "add-node"]);
 		clickItem(menu, /New Worktree/);
 		expect(calls.newWorktree).toEqual([["mac", REPO.id]]);
 		unmount();
+
+		const onCreateWorkspace = vi.fn();
+		const onAddNode = vi.fn();
+		const offlineNode = makeNodeView("mini", [], { ready: false, home: DEFAULT_HOME });
+		const offlineView = mountRail({ nodes: [offlineNode], railNode: rail("mini", []), place: OTHER, canNewThread: false, onCreateWorkspace, onAddNode });
+		expect(q<HTMLButtonElement>(offlineView.container, "[data-new-rpc-agent]").disabled).toBe(true);
+		expect(q(offlineView.container, "[data-new-rpc-agent]").textContent).toContain("Offline");
+		fireEvent.click(q(offlineView.container, "[data-rail-add]"));
+		const offlineMenu = q(document, "[data-add-menu]");
+		expect(offlineMenu.textContent).not.toContain("Group by");
+		expect(items(offlineMenu)).toEqual(["new-rpc-agent", "create-workspace", "add-checkout", "add-node"]);
+		expect(q(offlineMenu, "[data-menu-item='new-rpc-agent']").getAttribute("aria-disabled")).toBe("true");
+		clickItem(offlineMenu, /New Workspace/);
+		expect(onCreateWorkspace).toHaveBeenCalledTimes(1);
+		offlineView.unmount();
 
 		const empty = mountRail({ nodes: [node("mac", [])], railNode: rail("mac", []), place: OTHER });
 		expect(empty.container.querySelector(`[data-worktree-card='${OTHER}']`)).toBeNull();
 		expect(empty.container.querySelector("[data-node]")).toBeNull();
 		fireEvent.click(q(empty.container, "[data-rail-add]"));
 		const plain = q(document, "[data-add-menu]");
-		expect(items(plain)).toEqual([...views, "new-rpc-agent", "new-terminal", "add-checkout"]);
-		clickItem(plain, /Add Repository/);
+		expect(items(plain)).toEqual(["new-rpc-agent", "add-checkout", "new-terminal"]);
+		clickItem(plain, /Add Existing Repository/);
 		expect(calls.addCheckout).toEqual([["mac"]]);
 		fireEvent.click(q(empty.container, "[data-empty-add-checkout]"));
 		expect(calls.addCheckout).toHaveLength(2);
 		empty.unmount();
+
+		const customDir = `${DEFAULT_HOME}/scratch-lab`;
+		const ws = { id: "ws-1", slug: "launch", name: "Launch", roomName: "ws-launch", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", memberCount: 0, unreadCount: 0 };
+		const wsRail = mountRail({
+			nodes: [node("mac", [ag("custom", { cwd: customDir, checkoutId: undefined, worktreePath: undefined })])],
+			railNode: rail("mac", []),
+			place: OTHER,
+			workspaces: [ws],
+		});
+		switchView(wsRail.container, "workspace");
+		fireEvent.click(q(wsRail.container, "[data-workspace-new-thread='ws-1']"));
+		expect(calls.newRpcAgent?.at(-1)).toEqual(["mac", OTHER, { workspaceId: "ws-1" }]);
+		switchView(wsRail.container, "directory");
+		fireEvent.click(q(wsRail.container, `[data-directory-new-thread='${customDir}']`));
+		expect(calls.newRpcAgent?.at(-1)).toEqual(["mac", OTHER, { cwd: customDir }]);
+		wsRail.unmount();
 
 		const multi = mountRail({ nodes: [node("mac", []), node("linux", [])], railNode: rail("mac", []), place: OTHER });
 		switchView(multi.container, "machine");
@@ -425,7 +459,7 @@ describe("the rail's operations", () => {
 
 		const bgMenu = openMenuFor(q(single.container, "[data-rail-list]"), "data-sidebar-bg-menu");
 		expect(items(bgMenu)).toEqual(expect.arrayContaining(["new-thread", "add-checkout", "add-node", "create-workspace", "group-by", "collapse-all"]));
-		clickItem(bgMenu, /Add Machine \/ Node/);
+		clickItem(bgMenu, /Add Machine/);
 		expect(onAddNode).toHaveBeenCalledTimes(1);
 
 		switchView(single.container, "directory");

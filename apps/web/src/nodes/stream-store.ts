@@ -1,11 +1,17 @@
 import type { AgentContextUsage, AgentTelemetrySnapshot, OrchestrationStateSnapshot } from "./contract";
 
+export interface StreamingPendingTool {
+	contentIndex: number;
+	name?: string;
+}
+
 export interface StreamingMessageState {
 	messageId: string;
 	contentIndex: number;
 	kind: string;
 	text: string;
 	thinking: string;
+	pendingTools?: readonly StreamingPendingTool[];
 }
 
 export interface StreamingBashState {
@@ -34,6 +40,7 @@ export interface AgentMessageUpdateInput {
 	contentIndex: number;
 	kind: string;
 	delta: string;
+	toolName?: string;
 }
 
 export interface AgentBashUpdateInput {
@@ -71,6 +78,7 @@ interface MessageAcc {
 	kind: string;
 	textChunks: string[];
 	thinkingChunks: string[];
+	pendingTools: Map<number, StreamingPendingTool>;
 	materialized: StreamingMessageState | null;
 }
 
@@ -119,6 +127,7 @@ const materializeMessage = (acc: MessageAcc): StreamingMessageState =>
 		kind: acc.kind,
 		text: joinChunks(acc.textChunks),
 		thinking: joinChunks(acc.thinkingChunks),
+		...(acc.pendingTools.size > 0 ? { pendingTools: Object.freeze([...acc.pendingTools.values()]) } : {}),
 	}));
 
 const materializeBash = (acc: BashAcc): StreamingBashState =>
@@ -220,11 +229,22 @@ export class AgentStreamStore {
 		const key = streamKey(node, agentId);
 		const bucket = this.#bucket(key);
 		const isThinking = update.kind === "thinking" || update.kind === "thinking_delta";
+		const isText = update.kind === "text" || update.kind === "text_delta";
+		const isToolCall = update.kind === "toolcall_start" || update.kind === "toolcall_delta" || update.kind === "toolcall_end";
+		if (!isThinking && !isText && !isToolCall) return;
 		bucket.lastClearedMessageId = undefined;
 
 		let acc = bucket.messageById.get(update.messageId);
 		if (!acc) {
-			acc = { messageId: update.messageId, contentIndex: update.contentIndex, kind: update.kind, textChunks: [], thinkingChunks: [], materialized: null };
+			acc = {
+				messageId: update.messageId,
+				contentIndex: update.contentIndex,
+				kind: update.kind,
+				textChunks: [],
+				thinkingChunks: [],
+				pendingTools: new Map(),
+				materialized: null,
+			};
 			bucket.messageById.set(update.messageId, acc);
 			bucket.messageOrder.push(acc);
 		} else {
@@ -232,7 +252,18 @@ export class AgentStreamStore {
 			acc.kind = update.kind;
 			acc.materialized = null;
 		}
-		if (update.delta.length > 0) (isThinking ? acc.thinkingChunks : acc.textChunks).push(update.delta);
+		if (isThinking && update.delta.length > 0) {
+			acc.thinkingChunks.push(update.delta);
+		} else if (isText && update.delta.length > 0) {
+			acc.textChunks.push(update.delta);
+		} else if (isToolCall) {
+			const existing = acc.pendingTools.get(update.contentIndex);
+			const nextName = update.toolName?.trim() || existing?.name;
+			acc.pendingTools.set(update.contentIndex, {
+				contentIndex: update.contentIndex,
+				...(nextName ? { name: nextName } : {}),
+			});
+		}
 		bucket.messagesDirty = true;
 		this.#markDirty(key);
 	}

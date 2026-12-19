@@ -1,0 +1,362 @@
+import { Component, lazy, Suspense, useMemo, useState, type CSSProperties, type ErrorInfo, type ReactNode } from "react";
+import { type DiffLine, unifiedDiff } from "../lib/diff";
+import { useAppliedTheme } from "../lib/theme";
+import { FileTypeIcon } from "./FileTypeIcon";
+import { cx } from "./ui";
+
+const LazyPierreDiffSurface = lazy(() => import("./PierreDiffSurface"));
+
+const PROSE_WRAP_EXTENSIONS = new Set(["md", "mdx", "markdown", "txt", "rst", "adoc"]);
+const SKIPPED_LINES_RE = /^⋯ (\d+) unchanged line/;
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+
+function shouldDefaultWrap(path: string | undefined): boolean {
+	if (!path) return false;
+	const clean = path.trim().toLowerCase();
+	const dot = clean.lastIndexOf(".");
+	if (dot < 0 || dot === clean.length - 1) return false;
+	return PROSE_WRAP_EXTENSIONS.has(clean.slice(dot + 1));
+}
+
+/**
+ * Probes whether the current runtime supports `@pierre/diffs`'s Shadow DOM + constructable stylesheet
+ * requirements (true in Chromium/WebKit/Gecko/Electron, false in jsdom test environments).
+ */
+export function supportsPierreDiffRuntime(): boolean {
+	if (typeof window === "undefined" || typeof HTMLElement === "undefined" || typeof customElements === "undefined") return false;
+	if (typeof CSSStyleSheet === "undefined" || typeof CSSStyleSheet.prototype.replaceSync !== "function") return false;
+	if (typeof ShadowRoot === "undefined" || !("adoptedStyleSheets" in ShadowRoot.prototype)) return false;
+	return true;
+}
+
+/** Ensures bare unified diff hunks (`@@ -1 +1 @@`) include `---`/`+++` headers so patch parsers detect filename & language. */
+export function normalizeUnifiedPatch(rawPatch: string, filePath?: string): string {
+	const trimmed = rawPatch.replace(/\r\n/g, "\n");
+	if (/^diff --git\s/m.test(trimmed) || (/^---\s+\S/m.test(trimmed) && /^\+\+\+\s+\S/m.test(trimmed))) {
+		return trimmed;
+	}
+	if (/^@@\s+-\d+/m.test(trimmed)) {
+		const name = (filePath?.trim() || "file.txt").replace(/^\/+/, "");
+		return `--- a/${name}\n+++ b/${name}\n${trimmed}`;
+	}
+	return trimmed;
+}
+
+interface ParsedFallbackLine {
+	kind: "context" | "add" | "del" | "hunk";
+	text: string;
+	oldLabel: string;
+	newLabel: string;
+}
+
+function parsePatchForFallback(rawPatch: string): ParsedFallbackLine[] {
+	const rawLines = rawPatch.replace(/\r\n/g, "\n").split("\n");
+	if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") rawLines.pop();
+	const out: ParsedFallbackLine[] = [];
+	let oldLine = 1;
+	let newLine = 1;
+	let sawHunk = false;
+
+	for (const line of rawLines) {
+		if (line.startsWith("diff --git ") || line.startsWith("index ") || line.startsWith("--- ") || line.startsWith("+++ ")) {
+			continue;
+		}
+		const hunk = HUNK_HEADER_RE.exec(line);
+		if (hunk) {
+			sawHunk = true;
+			oldLine = Number.parseInt(hunk[1]!, 10);
+			newLine = Number.parseInt(hunk[2]!, 10);
+			out.push({ kind: "hunk", text: line, oldLabel: "⋯", newLabel: "⋯" });
+			continue;
+		}
+		if (line.startsWith("+")) {
+			out.push({ kind: "add", text: line.slice(1), oldLabel: "", newLabel: String(newLine++) });
+		} else if (line.startsWith("-")) {
+			out.push({ kind: "del", text: line.slice(1), oldLabel: String(oldLine++), newLabel: "" });
+		} else if (line.startsWith(" ")) {
+			out.push({ kind: "context", text: line.slice(1), oldLabel: String(oldLine++), newLabel: String(newLine++) });
+		} else if (sawHunk && line === "\\ No newline at end of file") {
+			out.push({ kind: "hunk", text: line, oldLabel: "", newLabel: "" });
+		} else {
+			out.push({ kind: "context", text: line, oldLabel: String(oldLine++), newLabel: String(newLine++) });
+		}
+	}
+	return out;
+}
+
+function formatDiffLinesForFallback(lines: readonly DiffLine[]): ParsedFallbackLine[] {
+	let oldLine = 1;
+	let newLine = 1;
+	return lines.map((line) => {
+		const skipped = line.kind === "context" ? SKIPPED_LINES_RE.exec(line.text) : null;
+		if (skipped) {
+			const count = Number(skipped[1]);
+			oldLine += count;
+			newLine += count;
+			return { kind: "hunk", text: line.text, oldLabel: "⋯", newLabel: "⋯" };
+		}
+		if (line.kind === "context") {
+			return { kind: "context", text: line.text, oldLabel: String(oldLine++), newLabel: String(newLine++) };
+		}
+		if (line.kind === "del") {
+			return { kind: "del", text: line.text, oldLabel: String(oldLine++), newLabel: "" };
+		}
+		return { kind: "add", text: line.text, oldLabel: "", newLabel: String(newLine++) };
+	});
+}
+
+/** Computes added / removed line counts from either `before`/`after` contents or a raw unified patch. */
+export function computeDiffSummary(opts: { before?: string; after?: string; patch?: string }): { added: number; removed: number } {
+	if (opts.before !== undefined && opts.after !== undefined && (opts.before !== "" || opts.after !== "")) {
+		if (opts.before === opts.after) return { added: 0, removed: 0 };
+		const lines = unifiedDiff(opts.before, opts.after, 0);
+		let added = 0;
+		let removed = 0;
+		for (const line of lines) {
+			if (line.kind === "add") added += 1;
+			else if (line.kind === "del") removed += 1;
+		}
+		return { added, removed };
+	}
+	if (opts.patch) {
+		let added = 0;
+		let removed = 0;
+		for (const line of opts.patch.replace(/\r\n/g, "\n").split("\n")) {
+			if (line.startsWith("+") && !line.startsWith("+++ ")) added += 1;
+			else if (line.startsWith("-") && !line.startsWith("--- ")) removed += 1;
+		}
+		return { added, removed };
+	}
+	return { added: 0, removed: 0 };
+}
+
+const FALLBACK_STYLE: Record<ParsedFallbackLine["kind"], { sign: string; row: string; gutter: string; code: string }> = {
+	add: { sign: "+", row: "bg-green-soft", gutter: "border-green/20 text-green/75", code: "text-green" },
+	del: { sign: "-", row: "bg-red-soft", gutter: "border-red/20 text-red/75", code: "text-red" },
+	context: { sign: " ", row: "", gutter: "border-line/60 text-subtle", code: "text-ink" },
+	hunk: { sign: " ", row: "bg-sidebar/70 py-0.5", gutter: "border-line/60 text-subtle", code: "text-muted italic" },
+};
+
+export interface FallbackDiffViewProps {
+	path?: string;
+	before?: string;
+	after?: string;
+	patch?: string;
+	lines?: readonly DiffLine[];
+	wrap?: boolean;
+	bare?: boolean;
+	maxHeight?: string;
+}
+
+/** Lightweight synchronous unified diff fallback (used while `@pierre/diffs` loads, in jsdom, or on malformed patches). */
+export function FallbackDiffView({ before, after, patch, lines, wrap = false, bare = false, maxHeight = "26rem" }: FallbackDiffViewProps) {
+	const rows = useMemo<ParsedFallbackLine[]>(() => {
+		if (lines) return formatDiffLinesForFallback(lines);
+		if (before !== undefined && after !== undefined && (before !== "" || after !== "")) {
+			return formatDiffLinesForFallback(unifiedDiff(before, after, 3));
+		}
+		if (patch) return parsePatchForFallback(patch);
+		return [];
+	}, [after, before, lines, patch]);
+
+	if (rows.length === 0) {
+		return (
+			<div className="px-3 py-2.5 text-[12px] text-subtle" data-diff-unchanged="">
+				No textual changes.
+			</div>
+		);
+	}
+
+	return (
+		<pre
+			className={cx(
+				"font-mono text-[12px] leading-[1.6] bg-page overflow-auto",
+				!bare && "rounded-[4px] border border-line",
+				wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre",
+			)}
+			style={bare ? undefined : { maxHeight }}
+			data-fallback-diff=""
+		>
+			{rows.map((row, index) => {
+				const style = FALLBACK_STYLE[row.kind];
+				const lineKind = row.kind === "hunk" ? "context" : row.kind;
+				return (
+					<div key={index} className={cx("flex items-baseline", wrap ? "w-full" : "w-max min-w-full", style.row)}>
+						<span aria-hidden="true" className={cx("tnum w-9 shrink-0 border-r px-1.5 text-right text-[11px] select-none", style.gutter)}>
+							{row.oldLabel}
+						</span>
+						<span aria-hidden="true" className={cx("tnum w-9 shrink-0 border-r px-1.5 text-right text-[11px] select-none", style.gutter)}>
+							{row.newLabel}
+						</span>
+						<span className={cx("min-w-0 flex-1 px-2.5", style.code)} data-diff-line={lineKind}>
+							<span className="mr-2 inline-block w-3 select-none opacity-75">{style.sign}</span>
+							{row.text}
+						</span>
+					</div>
+				);
+			})}
+		</pre>
+	);
+}
+
+class DiffErrorBoundary extends Component<{ fallback: ReactNode; children: ReactNode }, { failed: boolean }> {
+	state = { failed: false };
+	static getDerivedStateFromError(): { failed: boolean } {
+		return { failed: true };
+	}
+	componentDidCatch(_error: Error, _info: ErrorInfo): void {
+		// Fallback view renders cleanly; never crash the surrounding approval card or transcript.
+	}
+	render() {
+		return this.state.failed ? this.props.fallback : this.props.children;
+	}
+}
+
+export interface CodeDiffViewerProps {
+	path: string;
+	before?: string;
+	after?: string;
+	patch?: string;
+	isNewFile?: boolean;
+	/** Optional leading metadata badges rendered in the header (e.g. tool pill, `new file` pill). */
+	badges?: ReactNode;
+	/** Compact mode omits filename text in the header when the parent already shows `PathLine`. */
+	compactHeader?: boolean;
+	defaultDiffStyle?: "unified" | "split";
+	defaultWrap?: boolean;
+	maxHeight?: string;
+	className?: string;
+}
+
+const TOGGLE_BTN_BASE =
+	"inline-flex h-6 items-center rounded-[4px] px-1.5 text-[11px] font-medium transition-colors duration-(--dur-fast) ease-(--ease-standard)";
+
+/**
+ * Shared Graphite diff viewer powered by lazy-loaded `@pierre/diffs` (`shiki-js` + `jsdiff`, zero WASM)
+ * with live Light/Dark theming, Unified/Split + Wrap toggles, and a resilient synchronous fallback.
+ */
+export function CodeDiffViewer({
+	path,
+	before,
+	after,
+	patch,
+	isNewFile = false,
+	badges,
+	compactHeader = false,
+	defaultDiffStyle = "unified",
+	defaultWrap,
+	maxHeight = "26rem",
+	className,
+}: CodeDiffViewerProps) {
+	const theme = useAppliedTheme();
+	const [diffStyle, setDiffStyle] = useState<"unified" | "split">(defaultDiffStyle);
+	const [wrap, setWrap] = useState<boolean>(() => defaultWrap ?? shouldDefaultWrap(path));
+
+	const stats = useMemo(() => computeDiffSummary({ before, after, patch }), [after, before, patch]);
+	const hasChanges = Boolean(
+		(before !== undefined && after !== undefined && before !== after) ||
+		(patch && patch.trim().length > 0),
+	);
+	const canUsePierre = supportsPierreDiffRuntime();
+
+	const hostThemeVars = useMemo(
+		() =>
+			({
+				"--pika-diff-bg": "var(--color-page)",
+				"--pika-diff-buffer": "var(--color-sidebar)",
+				"--pika-diff-sep": "var(--color-soft)",
+			}) as CSSProperties,
+		[],
+	);
+
+	const fallback = <FallbackDiffView path={path} before={before} after={after} patch={patch} wrap={wrap} bare />;
+
+	return (
+		<div
+			className={cx("overflow-hidden rounded-[6px] border border-line bg-page", className)}
+			style={hostThemeVars}
+			data-diff=""
+			data-diff-style={diffStyle}
+			data-diff-wrap={wrap ? "true" : "false"}
+		>
+			<div className="flex min-h-8 flex-wrap items-center justify-between gap-2 border-b border-line/80 bg-sidebar/75 px-2.5 py-1 text-[11px]">
+				<div className="flex min-w-0 items-center gap-1.5">
+					{!compactHeader && (
+						<>
+							<FileTypeIcon path={path || "file.txt"} size={13} />
+							<span className="min-w-0 truncate font-mono text-[12px] font-medium text-ink" title={path}>
+								{path || "change"}
+							</span>
+						</>
+					)}
+					{badges}
+					{(stats.added > 0 || stats.removed > 0) && (
+						<span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] tnum" data-diff-stats="">
+							{stats.added > 0 && <span className="text-green">+{stats.added}</span>}
+							{stats.removed > 0 && <span className="text-red">−{stats.removed}</span>}
+						</span>
+					)}
+				</div>
+
+				{hasChanges && (
+					<div className="ml-auto flex shrink-0 items-center gap-1">
+						<div className="inline-flex items-center rounded-[4px] bg-page/70 p-0.5" role="group" aria-label="Diff layout">
+							<button
+								type="button"
+								onClick={() => setDiffStyle("unified")}
+								aria-pressed={diffStyle === "unified"}
+								data-diff-toggle="unified"
+								className={cx(TOGGLE_BTN_BASE, diffStyle === "unified" ? "bg-hover text-ink" : "text-subtle hover:text-ink")}
+							>
+								Unified
+							</button>
+							<button
+								type="button"
+								onClick={() => setDiffStyle("split")}
+								aria-pressed={diffStyle === "split"}
+								data-diff-toggle="split"
+								className={cx(TOGGLE_BTN_BASE, diffStyle === "split" ? "bg-hover text-ink" : "text-subtle hover:text-ink")}
+							>
+								Split
+							</button>
+						</div>
+						<button
+							type="button"
+							onClick={() => setWrap((prev) => !prev)}
+							aria-pressed={wrap}
+							data-diff-toggle="wrap"
+							className={cx(TOGGLE_BTN_BASE, wrap ? "bg-hover text-ink" : "text-subtle hover:bg-hover/60 hover:text-ink")}
+						>
+							Wrap
+						</button>
+					</div>
+				)}
+			</div>
+
+			<div className="overflow-auto bg-page" style={{ maxHeight }}>
+				{!hasChanges ? (
+					<div className="px-3 py-2.5 text-[12px] text-subtle" data-diff-unchanged="">
+						No textual changes.
+					</div>
+				) : canUsePierre ? (
+					<DiffErrorBoundary fallback={fallback}>
+						<Suspense fallback={fallback}>
+							<LazyPierreDiffSurface
+								path={path}
+								before={before}
+								after={after}
+								patch={patch}
+								isNewFile={isNewFile}
+								diffStyle={diffStyle}
+								wrap={wrap}
+								theme={theme}
+							/>
+						</Suspense>
+					</DiffErrorBoundary>
+				) : (
+					fallback
+				)}
+			</div>
+		</div>
+	);
+}
