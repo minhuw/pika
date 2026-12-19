@@ -27,7 +27,8 @@ pub use http::{
     WsAcceptPlan, build_model_catalog_response, mem_pool_busy_response, pct_decode,
 };
 pub use ingest::{
-    IngestBatchWire, IngestStreamWire, MAX_REPREPARE_ATTEMPTS, StagedLineRef, resolve_staged_batch,
+    IngestBatchWire, IngestStreamWire, MAX_REPREPARE_ATTEMPTS, StagedLineRef, map_ingest_core_error,
+    resolve_staged_batch,
 };
 
 use http::{

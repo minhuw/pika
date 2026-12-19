@@ -288,8 +288,7 @@ pub async fn handle_herder_run_detail<M: Meta, O: Objects>(
                 .get_all(&seg.sidecar)
                 .await
                 .map_err(|e| map_object_err(e, "read_unavailable"))?;
-            let pdx = decode_pdx(codec, &pdx_bytes)
-                .map_err(|e| ReadError::from_err(anyhow::anyhow!("{e}")))?;
+            let pdx = decode_pdx(codec, &pdx_bytes).map_err(map_mem_pool_err)?;
             for ev in pdx.herder_events {
                 metas.insert(ev.seq, ev);
             }

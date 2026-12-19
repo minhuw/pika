@@ -111,8 +111,7 @@ pub(super) async fn assemble_session_data_from_pin<M: ReadPinMeta, O: Objects>(
             .get_all(&seg.sidecar)
             .await
             .map_err(|e| map_object_err(e, "read_unavailable"))?;
-        let pdx = decode_pdx(env.codec, &pdx_bytes)
-            .map_err(|e| ReadError::from_err(anyhow::anyhow!("{e}")))?;
+        let pdx = decode_pdx(env.codec, &pdx_bytes).map_err(map_mem_pool_err)?;
         reducer.extend_sealed_pdx(pdx);
     }
 

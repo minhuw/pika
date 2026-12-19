@@ -58,13 +58,13 @@ fn split_inline_lines<'a>(
             .checked_add(1)
             .ok_or_else(|| CoreError::BadRequest("inline line next overflow".to_owned()))?;
         if next > bytes.len() || bytes[end] != b'\n' {
-            return Err(CoreError::Conflict(
+            return Err(CoreError::StorageInconsistency(
                 "tail_chunks inline_bytes line delimiter mismatch".to_owned(),
             ));
         }
         let slice = &bytes[cursor..end];
         if sha256_128(slice) != entry.sha256_128 {
-            return Err(CoreError::Conflict(
+            return Err(CoreError::StorageInconsistency(
                 "tail_chunks inline_bytes checksum mismatch".to_owned(),
             ));
         }
@@ -72,7 +72,7 @@ fn split_inline_lines<'a>(
         cursor = next;
     }
     if cursor != bytes.len() {
-        return Err(CoreError::Conflict(
+        return Err(CoreError::StorageInconsistency(
             "tail_chunks inline_bytes trailing bytes".to_owned(),
         ));
     }
@@ -406,7 +406,7 @@ where
             let tc_start = u64::try_from(tc.start_off)?;
             let tc_end = u64::try_from(tc.end_off)?;
             if tc_start != cur_off || tc_end < tc_start {
-                return Err(CoreError::Conflict(format!(
+                return Err(CoreError::StorageInconsistency(format!(
                     "tail_chunk seq {} bounds {tc_start}..{tc_end} invalid for expected {cur_off}",
                     tc.chunk_seq
                 )));
@@ -424,7 +424,7 @@ where
 
             if let Some(inline) = &tc.inline_bytes {
                 if u64::try_from(inline.len())? != tc_end - tc_start {
-                    return Err(CoreError::Conflict(format!(
+                    return Err(CoreError::StorageInconsistency(format!(
                         "tail_chunk seq {} inline length {} != {}",
                         tc.chunk_seq,
                         inline.len(),
@@ -456,13 +456,13 @@ where
                 } {
                     for (_seq, _off, raw) in frame.iter() {
                         let Some(exp) = expected_idx.get(line_in_chunk) else {
-                            return Err(CoreError::Conflict(format!(
+                            return Err(CoreError::StorageInconsistency(format!(
                                 "staged object {stg_key} yielded more lines than expected {}",
                                 expected_idx.len()
                             )));
                         };
                         if raw.len() != exp.line_len as usize || sha256_128(raw) != exp.sha256_128 {
-                            return Err(CoreError::Conflict(format!(
+                            return Err(CoreError::StorageInconsistency(format!(
                                 "staged object {stg_key} checksum mismatch"
                             )));
                         }
@@ -480,7 +480,7 @@ where
                     }
                 }
                 if line_in_chunk != expected_idx.len() {
-                    return Err(CoreError::Conflict(format!(
+                    return Err(CoreError::StorageInconsistency(format!(
                         "staged object {stg_key} line count {line_in_chunk} != expected {}",
                         expected_idx.len()
                     )));

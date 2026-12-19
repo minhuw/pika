@@ -1022,7 +1022,7 @@ pub fn decode_pdx_section_slice(
     }
     let raw = codec.decompress(compressed_slice)?;
     if raw.len() != entry.raw_len as usize {
-        return Err(CoreError::Conflict(format!(
+        return Err(CoreError::StorageInconsistency(format!(
             "pdx decompressed section length {} != expected {}",
             raw.len(),
             entry.raw_len

@@ -393,7 +393,7 @@ where
     let mut abs_off = tail_base_off;
     while cur < bytes.len() {
         let Some(nl_rel) = bytes[cur..].iter().position(|&b| b == b'\n') else {
-            return Err(CoreError::Conflict(
+            return Err(CoreError::StorageInconsistency(
                 "inline tail missing newline delimiter".to_owned(),
             ));
         };

@@ -173,7 +173,9 @@ mod entrypoints {
     use std::collections::{BTreeSet, HashMap};
 
     use futures_util::StreamExt;
-    use pika_backend::handlers::{IngestBatchWire, pct_decode, resolve_staged_batch};
+    use pika_backend::handlers::{
+        IngestBatchWire, map_ingest_core_error, pct_decode, resolve_staged_batch,
+    };
     use pika_backend::jobs::JobMessage;
     use pika_backend::platform::{
         BodyDecodeError, ChunkedGzipDecoder, DO_MAX_COMMIT_BATCH_BYTES, DO_MAX_CONTROL_RPC_BYTES,
@@ -182,7 +184,8 @@ mod entrypoints {
     use pika_backend::read::{
         EntriesQuery, ReadError, TurnsQuery, handle_session_entries_with_pin,
         handle_session_image_with_pin, handle_session_raw_with_pin, handle_session_trace_with_plan,
-        handle_session_turns_with_pin, handle_session_updates_with_pin,
+        handle_session_turns_with_pin, handle_session_updates_with_pin, map_read_core_error,
+        map_search_core_error,
     };
     use pika_backend::serde::Serialize;
     use pika_backend::serde::de::DeserializeOwned;
@@ -204,7 +207,7 @@ mod entrypoints {
     use pika_core::read_pin::{PreloadedTailChunks, ReadScope};
     use pika_core::search_index::pipeline::{
         ResolveGroupsInput, ResolveGroupsOutput, SearchCatalog, SearchPlan, SearchRequest,
-        SessionMeta, is_search_busy,
+        SessionMeta,
     };
     use pika_core::tokenizer::ParsedQuery;
     use pika_core::traits::{Clock, IdGen};
@@ -657,7 +660,7 @@ mod entrypoints {
             Ok((pika_core::ingest::PrepareOutcome::Gap { key, length }, _)) => {
                 return json_val(409, req_id, &json!({ "error": "gap", "key": key, "length": length }));
             }
-            Err(e) => return json_err(e.http_status(), req_id, &e.to_string()),
+            Err(e) => return edge_ingest_core_err(&e, req_id),
         };
 
         register_intents_rpc(stub, uid, req_id, intents, 16 * 1024).await;
@@ -719,10 +722,7 @@ mod entrypoints {
         )
         .await
         {
-            if matches!(e, pika_core::CoreError::MemPoolBusy(_)) {
-                return mem_pool_busy_stream_response(req_id);
-            }
-            return json_err(e.http_status(), req_id, &e.to_string());
+            return map_edge_read_err(map_read_core_error(&e), req_id);
         }
         let mut headers = vec![
             ("content-type".to_owned(), "application/x-ndjson; charset=utf-8".to_owned()),
@@ -869,17 +869,17 @@ mod entrypoints {
             Ok((val, r2_collect_ms, r2_project_ms)) => {
                 owner_json_ok(scope, req_id, r2_collect_ms, Some(r2_project_ms), &val)
             }
-            Err(CoreError::MemPoolBusy(_)) => mem_pool_busy_stream_response(req_id),
-            Err(e) if is_search_busy(&e) => json_stream_response(
-                503,
-                vec![
-                    ("retry-after".to_owned(), "1".to_owned()),
-                    (HEADER_REQ_ID.to_owned(), req_id.to_owned()),
-                ],
-                &json!({ "error": "search_busy", "message": e.to_string() }),
-            ),
-            Err(e) => json_err(e.http_status(), req_id, &e.to_string()),
+            Err(e) => map_edge_read_err(map_search_core_error(&e), req_id),
         }
+    }
+
+    /// `RFC-009` §3.4 ingest mapping (shared with Native via `map_ingest_core_error`).
+    fn edge_ingest_core_err(e: &CoreError, req_id: &str) -> Result<Response> {
+        if matches!(e, CoreError::MemPoolBusy(_)) {
+            return mem_pool_busy_stream_response(req_id);
+        }
+        let (status, code) = map_ingest_core_error(e);
+        json_val(status, req_id, &json!({ "error": code, "message": e.to_string() }))
     }
 
     fn map_edge_read_err(e: ReadError, req_id: &str) -> Result<Response> {
@@ -1009,7 +1009,7 @@ mod entrypoints {
         let updates_summary = plan_resp.updates_summary.clone();
         let trace_plan = match plan_resp.into_trace_plan() {
             Ok(p) => p,
-            Err(e) => return Ok(Some(json_err(e.http_status(), req_id, &e.to_string())?)),
+            Err(e) => return Ok(Some(map_edge_read_err(map_read_core_error(&e), req_id)?)),
         };
 
         let tail_cache = fetch_tail_chunks_for_pin(stub, uid, req_id, &trace_plan.pin).await;
