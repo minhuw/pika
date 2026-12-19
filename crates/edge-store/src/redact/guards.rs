@@ -37,13 +37,13 @@ pub(super) fn image_url_end(s: &str) -> Option<usize> {
 
 /// A bare key is often a map key. Use the assignment rule's strict predicate in JSON too. `visit_in` keeps
 /// replacement values explicitly, so fields replaced during discovery cannot consume another string's spans.
-pub(super) fn secret_field(key: &str, s: &str) -> bool {
+pub fn secret_field(key: &str, s: &str) -> bool {
     secret_name(key) && (!key.eq_ignore_ascii_case("key") || bare_key(s))
 }
 
 /// The field supplies secrecy, but examples and code references are still examples and code. A plain numeric
 /// token is not a line reference here, and whitespace in a real passphrase is allowed.
-pub(super) fn field_reference(s: &str) -> bool {
+pub fn field_reference(s: &str) -> bool {
     let v = auth_payload(s.trim());
     if v.starts_with("[REDACTED") || id_shaped(v.as_bytes()) { return false; }
     field_placeholder(v)

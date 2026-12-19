@@ -9,6 +9,7 @@
 //! - [`util`]: std-only helpers (+ feature-gated hashing/base64 helpers).
 //! - `archive` (feature `archive`): `.pjl` segment archive codec.
 //! - `search` (feature `search`): tokenizer and `.pix`/`.ppos`/`.pdc` split-triplet codecs.
+//! - `redact` (feature `redact`): domain-blind streaming credential redactor (`RuleSet`, `Scope`, `JsonStreamHook`).
 //!
 //! This crate carries no SQL and no Pika domain identifiers; domain crates (`pika-core`) layer
 //! catalog, fold, and privacy policy on top and convert [`StoreError`] at their own boundary.
@@ -25,6 +26,9 @@ pub mod archive;
 
 #[cfg(feature = "search")]
 pub mod search;
+
+#[cfg(feature = "redact")]
+pub mod redact;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
