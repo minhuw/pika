@@ -542,7 +542,7 @@ impl CoreHarness {
     }
 
     pub async fn prepare(&self, batch: &Batch) -> CoreResult<PrepareOutcome> {
-        prepare_batch(&self.cfg, self.uid, &self.meta, &self.objs, &self.codec, &self.clock, &self.ids, batch).await
+        prepare_batch(&self.cfg, self.uid, &self.meta, &self.objs, &self.codec, &self.clock, &self.ids, batch.clone()).await
     }
 
     pub fn commit_tx(&self, prices: &PriceTable, prep: &PreparedBatch) -> CoreResult<CommitOutcome> {
@@ -626,7 +626,7 @@ pub fn full_prices() -> PriceTable {
 }
 
 pub fn stream_batch(key: &str, offset: u64, lines: Vec<String>, meta: Option<JsonVal>) -> StreamBatch {
-    StreamBatch { key: key.into(), kind: "session".into(), offset, lines, path: None, meta, goal_md: None, plan_md: None }
+    StreamBatch { key: key.into(), kind: "session".into(), offset, lines, staged_lines: Vec::new(), path: None, meta, goal_md: None, plan_md: None }
 }
 
 pub fn session_batch(key: &str, offset: u64, lines: Vec<String>, meta: Option<JsonVal>) -> Batch {

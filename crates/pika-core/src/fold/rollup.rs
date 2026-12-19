@@ -294,18 +294,259 @@ pub fn encode_priced_calls_chunk(
     Ok(comp)
 }
 
+pub const MAX_PRICED_CALLS_PER_CHUNK: usize = 2_048;
+pub const MAX_PRICED_CALLS_RAW_BYTES: usize = 256 * 1024;
+
+pub fn priced_call_tuple_raw_len(t: &PricedCallTuple) -> usize {
+    4 + if t.turn_idx.is_some() { 5 } else { 1 }
+        + 8
+        + match &t.model {
+            Some(m) => 1 + 4 + m.len(),
+            None => 1,
+        }
+        + 32
+        + 8
+        + 1
+}
+
+/// Peeks only the leading 4-byte `u32` tuple count from a zstd-compressed `session_priced_calls`
+/// chunk using `ZstdStreamDecoder` without decompressing the entire chunk into memory.
+pub fn peek_priced_calls_count(codec: &dyn ZstdCodec, calls_zst: &[u8]) -> CoreResult<usize> {
+    let mut header = [0u8; 4];
+    let mut got = 0usize;
+    let mut dec = codec
+        .new_stream_decoder()
+        .map_err(|e| CoreError::StorageInconsistency(format!("zstd decoder init: {e}")))?;
+    for part in calls_zst.chunks(16 * 1024) {
+        let mut stop = false;
+        let res = dec.feed(part, &mut |chunk| {
+            let need = 4 - got;
+            let take = need.min(chunk.len());
+            header[got..got + take].copy_from_slice(&chunk[..take]);
+            got += take;
+            if got == 4 {
+                stop = true;
+                anyhow::bail!("peek_done");
+            }
+            Ok(())
+        });
+        if stop {
+            return Ok(u32::from_le_bytes(header) as usize);
+        }
+        res.map_err(|e| CoreError::StorageInconsistency(format!("corrupt priced_calls zstd: {e}")))?;
+    }
+    let mut stop = false;
+    let res = dec.finish(&mut |chunk| {
+        let need = 4 - got;
+        let take = need.min(chunk.len());
+        header[got..got + take].copy_from_slice(&chunk[..take]);
+        got += take;
+        if got == 4 {
+            stop = true;
+            anyhow::bail!("peek_done");
+        }
+        Ok(())
+    });
+    if stop || got == 4 {
+        return Ok(u32::from_le_bytes(header) as usize);
+    }
+    res.map_err(|e| CoreError::StorageInconsistency(format!("corrupt priced_calls zstd: {e}")))?;
+    Err(CoreError::BadRequest("EOF in priced_calls header".to_owned()))
+}
+
+/// Streams a zstd-compressed `session_priced_calls` chunk through `ZstdStreamDecoder` and invokes
+/// `on_tuple` for each [`PricedCallTuple`] in O(1) RAM (handling both new `v0.4.0` chunks and
+/// legacy `v0.3.0` `100k`-tuple chunks safely inside `PikaDO`).
+pub fn for_each_priced_call_in_chunk<F>(
+    codec: &dyn ZstdCodec,
+    calls_zst: &[u8],
+    mut on_tuple: F,
+) -> CoreResult<()>
+where
+    F: FnMut(PricedCallTuple) -> CoreResult<()>,
+{
+    let mut dec = codec
+        .new_stream_decoder()
+        .map_err(|e| CoreError::StorageInconsistency(format!("zstd decoder init: {e}")))?;
+    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut expected_count: Option<usize> = None;
+    let mut emitted = 0usize;
+    let mut cb_err: Option<CoreError> = None;
+
+    let drain = |buf: &mut Vec<u8>,
+                 expected_count: &mut Option<usize>,
+                 emitted: &mut usize,
+                 on_tuple: &mut F|
+     -> CoreResult<()> {
+        let mut pos = 0usize;
+        if expected_count.is_none() {
+            if buf.len() < 4 {
+                return Ok(());
+            }
+            let cnt = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+            *expected_count = Some(cnt);
+            pos = 4;
+        }
+        let target = expected_count.unwrap();
+        while *emitted < target {
+            let start = pos;
+            if buf.len() - pos < 5 {
+                pos = start;
+                break;
+            }
+            let seq = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            let turn_idx = match buf[pos] {
+                0 => {
+                    pos += 1;
+                    None
+                }
+                1 => {
+                    pos += 1;
+                    if buf.len() - pos < 4 {
+                        pos = start;
+                        break;
+                    }
+                    let v = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap());
+                    pos += 4;
+                    Some(v)
+                }
+                other => {
+                    return Err(CoreError::BadRequest(format!(
+                        "invalid turn_idx tag {other} in priced_calls"
+                    )));
+                }
+            };
+            if buf.len() - pos < 9 {
+                pos = start;
+                break;
+            }
+            let day = i64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
+            pos += 8;
+            let model = match buf[pos] {
+                0 => {
+                    pos += 1;
+                    None
+                }
+                1 => {
+                    pos += 1;
+                    if buf.len() - pos < 4 {
+                        pos = start;
+                        break;
+                    }
+                    let mlen = usize::try_from(u32::from_le_bytes(
+                        buf[pos..pos + 4].try_into().unwrap(),
+                    ))
+                    .map_err(|_| CoreError::BadRequest("priced_calls model len overflow".to_owned()))?;
+                    pos += 4;
+                    if mlen > 64 * 1024 {
+                        return Err(CoreError::BadRequest(format!(
+                            "priced_calls model len {mlen} exceeds limit"
+                        )));
+                    }
+                    if buf.len() - pos < mlen {
+                        pos = start;
+                        break;
+                    }
+                    let s = std::str::from_utf8(&buf[pos..pos + mlen])
+                        .map_err(|e| CoreError::BadRequest(format!("invalid utf8 model: {e}")))?
+                        .to_owned();
+                    pos += mlen;
+                    Some(s)
+                }
+                other => {
+                    return Err(CoreError::BadRequest(format!(
+                        "invalid model tag {other} in priced_calls"
+                    )));
+                }
+            };
+            if buf.len() - pos < 41 {
+                pos = start;
+                break;
+            }
+            let tokens = [
+                i64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap()),
+                i64::from_le_bytes(buf[pos + 8..pos + 16].try_into().unwrap()),
+                i64::from_le_bytes(buf[pos + 16..pos + 24].try_into().unwrap()),
+                i64::from_le_bytes(buf[pos + 24..pos + 32].try_into().unwrap()),
+            ];
+            pos += 32;
+            let prev_cost = f64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
+            pos += 8;
+            let pricing_state = buf[pos];
+            pos += 1;
+
+            *emitted += 1;
+            on_tuple(PricedCallTuple {
+                seq,
+                turn_idx,
+                day,
+                model,
+                tokens,
+                prev_cost,
+                pricing_state,
+            })?;
+        }
+        if pos > 0 {
+            buf.drain(..pos);
+        }
+        Ok(())
+    };
+
+    for part in calls_zst.chunks(32 * 1024) {
+        let res = dec.feed(part, &mut |chunk| {
+            buf.extend_from_slice(chunk);
+            if let Err(e) = drain(&mut buf, &mut expected_count, &mut emitted, &mut on_tuple) {
+                cb_err = Some(e);
+                anyhow::bail!("priced_calls callback error");
+            }
+            Ok(())
+        });
+        if let Some(e) = cb_err.take() {
+            return Err(e);
+        }
+        res.map_err(|e| CoreError::StorageInconsistency(format!("corrupt priced_calls zstd: {e}")))?;
+    }
+    let res = dec.finish(&mut |chunk| {
+        buf.extend_from_slice(chunk);
+        if let Err(e) = drain(&mut buf, &mut expected_count, &mut emitted, &mut on_tuple) {
+            cb_err = Some(e);
+            anyhow::bail!("priced_calls callback error");
+        }
+        Ok(())
+    });
+    if let Some(e) = cb_err.take() {
+        return Err(e);
+    }
+    res.map_err(|e| CoreError::StorageInconsistency(format!("corrupt priced_calls zstd: {e}")))?;
+
+    let Some(target) = expected_count else {
+        return Err(CoreError::BadRequest("EOF in priced_calls".to_owned()));
+    };
+    if emitted != target {
+        return Err(CoreError::BadRequest("EOF in priced_calls".to_owned()));
+    }
+    if !buf.is_empty() {
+        return Err(CoreError::BadRequest("trailing bytes in priced_calls".to_owned()));
+    }
+    Ok(())
+}
+
 pub fn decode_priced_calls_chunk(
     codec: &dyn ZstdCodec,
     calls_zst: &[u8],
 ) -> CoreResult<Vec<PricedCallTuple>> {
-    let raw = codec.decompress(calls_zst)?;
-    decode_priced_call_tuples(&raw)
+    let mut out = Vec::new();
+    for_each_priced_call_in_chunk(codec, calls_zst, |t| {
+        out.push(t);
+        Ok(())
+    })?;
+    Ok(out)
 }
 
-/// Packs `tuples` into `session_priced_calls` chunks each `<= PRICED_CALLS_MAX_BYTES` (`256 KiB`).
-///
-/// Uses a single-compression fast path when the full slice fits, and ratio-guided
-/// exponential probing + binary search when splitting across multiple chunks.
+/// Packs `tuples` into `session_priced_calls` chunks enforcing BOTH:
+/// - `<= MAX_PRICED_CALLS_PER_CHUNK` (`2_048`) tuples AND `<= MAX_PRICED_CALLS_RAW_BYTES` (`256 KiB`) raw
+/// - `<= PRICED_CALLS_MAX_BYTES` (`256 KiB`) compressed.
 pub fn pack_priced_calls_chunks(
     codec: &dyn ZstdCodec,
     start_chunk_idx: i64,
@@ -324,11 +565,27 @@ pub fn pack_priced_calls_chunks(
     let mut chunk_idx = start_chunk_idx;
     let mut pos = 0usize;
     while pos < tuples.len() {
-        let rest = &tuples[pos..];
+        // Bound the candidate slice to <= MAX_PRICED_CALLS_PER_CHUNK tuples and
+        // <= MAX_PRICED_CALLS_RAW_BYTES raw bytes (always admitting >= 1 tuple).
+        let max_count = (tuples.len() - pos).min(MAX_PRICED_CALLS_PER_CHUNK);
+        let mut raw_bytes = 4usize; // leading u32 count
+        let mut raw_fit = 0usize;
+        for t in &tuples[pos..pos + max_count] {
+            let tlen = priced_call_tuple_raw_len(t);
+            if raw_fit > 0 && raw_bytes.saturating_add(tlen) > MAX_PRICED_CALLS_RAW_BYTES {
+                break;
+            }
+            raw_bytes = raw_bytes.saturating_add(tlen);
+            raw_fit += 1;
+        }
+        let rest = &tuples[pos..pos + raw_fit.max(1)];
+
         let full_comp = compress_slice(rest)?;
         if full_comp.len() <= PRICED_CALLS_MAX_BYTES {
             out.push((chunk_idx, full_comp));
-            break;
+            chunk_idx += 1;
+            pos += rest.len();
+            continue;
         }
         if rest.len() == 1 {
             assert_priced_calls_bound(&full_comp)?;

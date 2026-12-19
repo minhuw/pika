@@ -13,7 +13,10 @@ use crate::pdx::{
 };
 use crate::pjl::{LineIndexEntry, StreamingPjlWriter, decode_line_index};
 use crate::pjl_cursor::PjlFrameCursor;
-use crate::traits::{Clock, IdGen, MaybeSend, MaybeSync, Meta, MetaRead, MetaTx, Objects, ZstdCodec};
+use crate::traits::{
+    Clock, IdGen, IntentSink, IntentUploadSink, Meta, MetaIntentSink, MetaRead, MetaTx, Objects,
+    ZstdCodec,
+};
 use crate::util::{serde_b64, sha256_128};
 use crate::{
     CoreError, CoreResult, EngineConfig, ObjectsError, StreamBucket, segment_pdx_key,
@@ -233,7 +236,7 @@ pub fn plan_seal(
         return Ok(None);
     }
     let prev_sidecar = if sr.sealed_len > 0 {
-        catalog::list_segments_covering(r, stream_id, sr.sealed_len - 1, sr.sealed_len)?
+        catalog::list_segments_covering(r, stream_id, sr.sealed_len - 1, sr.sealed_len, None)?
             .into_iter()
             .last()
             .map(|s| s.sidecar)
@@ -307,7 +310,7 @@ pub fn plan_seal(
 /// `ObjectIntentRow` (initial keys + multipart upload IDs) through `on_intent`.
 /// Returns `Ok(None)` when a concurrent sealer/GC removed a required input object (`RetryConcurrent`).
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_seal<O, F>(
+pub async fn execute_seal<O, I>(
     cfg: &EngineConfig,
     uid: &str,
     plan: &SealPlan,
@@ -315,11 +318,11 @@ pub async fn execute_seal<O, F>(
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    on_intent: &F,
+    on_intents: &I,
 ) -> CoreResult<Option<SealExecution>>
 where
     O: Objects,
-    F: Fn(ObjectIntentRow) -> CoreResult<()> + MaybeSend + MaybeSync,
+    I: IntentSink,
 {
     validate_uid(uid).map_err(|e| CoreError::BadRequest(e.to_string()))?;
     if plan.slice_chunks.is_empty() {
@@ -366,16 +369,20 @@ where
     let pdx_key = segment_pdx_key(uid, bucket, sid_u32, expected_sealed_len_u64, &ulid);
     let expires_at = now_ms + cfg.intent_ttl_ms;
 
-    on_intent(ObjectIntentRow {
-        key: pjl_key.clone(),
-        upload_id: None,
-        expires_at,
-    })?;
-    on_intent(ObjectIntentRow {
-        key: pdx_key.clone(),
-        upload_id: None,
-        expires_at,
-    })?;
+    on_intents
+        .register_intents(&[
+            ObjectIntentRow {
+                key: pjl_key.clone(),
+                upload_id: None,
+                expires_at,
+            },
+            ObjectIntentRow {
+                key: pdx_key.clone(),
+                upload_id: None,
+                expires_at,
+            },
+        ])
+        .await?;
 
     let acc_lines: usize = plan
         .slice_chunks
@@ -388,13 +395,7 @@ where
         expected_sealed_len_u64,
         expected_sealed_seq_u32,
     );
-    let upload_sink = |key: &str, upload_id: &str| -> CoreResult<()> {
-        on_intent(ObjectIntentRow {
-            key: key.to_owned(),
-            upload_id: Some(upload_id.to_owned()),
-            expires_at,
-        })
-    };
+    let upload_sink = IntentUploadSink::new(on_intents, expires_at);
 
     let mut all_facts: Vec<TailLineFacts> = Vec::with_capacity(acc_lines);
     let mut retired_staged: Vec<String> = Vec::new();
@@ -674,11 +675,8 @@ pub async fn seal_stream_with_budget(
         return Ok(SealOutcome::NothingToSeal);
     };
 
-    let on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
-        meta.tx(|tx| catalog::insert_object_intents(tx, &[row]))?;
-        Ok(())
-    };
-    let Some(exec) = execute_seal(cfg, uid, &plan, objs, codec, clock, id_gen, &on_intent).await?
+    let intent_sink = MetaIntentSink(meta);
+    let Some(exec) = execute_seal(cfg, uid, &plan, objs, codec, clock, id_gen, &intent_sink).await?
     else {
         return Ok(SealOutcome::RetryConcurrent);
     };
@@ -763,14 +761,11 @@ mod tests {
                 lines: vec![
                     r#"{"type":"session","id":"s-race","version":3,"timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp/r"}"#.into(),
                 ],
-                path: None,
-                meta: None,
-                goal_md: None,
-                plan_md: None,
+                ..Default::default()
             }],
         };
         let PrepareOutcome::Prepared(prepared) =
-            prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &batch)
+            prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, batch)
                 .await
                 .unwrap()
         else {

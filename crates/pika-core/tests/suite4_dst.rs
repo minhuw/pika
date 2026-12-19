@@ -1520,6 +1520,7 @@ fn mk_sb(
         kind: kind.into(),
         offset,
         lines,
+        staged_lines: Vec::new(),
         path: None,
         meta,
         goal_md: None,
@@ -1998,7 +1999,7 @@ impl StorageSim {
                 codec.as_ref(),
                 &worker_clock,
                 id_gen.as_ref(),
-                &batch_clone,
+                batch_clone,
             )
             .await
         });
@@ -2755,7 +2756,7 @@ impl StorageSim {
                 // Check contiguous partition [0, sealed_len) via segments and [sealed_len, length) via tail_chunks.
                 self.meta
                     .read(|r| {
-                        let segs = catalog::list_segments_covering(r, sr.id, 0, sr.length)?;
+                        let segs = catalog::list_segments_covering(r, sr.id, 0, sr.length, None)?;
                         let mut off = 0i64;
                         let mut seq = 0i64;
                         for seg in &segs {
@@ -3561,6 +3562,7 @@ impl SearchSim {
                 kind: "session".into(),
                 offset: s.next_off,
                 lines: lines.clone(),
+                staged_lines: Vec::new(),
                 path: None,
                 meta: Some(json!({"project": s.project, "projectKey": format!("repo:https://github.com/org/{}", s.project)})),
                 goal_md: None,
@@ -3577,7 +3579,7 @@ impl SearchSim {
                 self.codec.as_ref(),
                 &self.do_clock,
                 self.id_gen.as_ref(),
-                &batch,
+                batch,
             ))
             .unwrap()
             {

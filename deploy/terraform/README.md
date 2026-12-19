@@ -191,6 +191,17 @@ Apply Terraform to attach `cloudflare_workers_custom_domain`, then re-sync and r
 
 Because `routes` is intentionally omitted from `wrangler.toml`, Terraform remains the sole owner of the custom domain and subsequent `wrangler deploy` runs will not conflict with it.
 
+## Required R2 Bucket Lifecycle Rule (Manual Wrangler Operators)
+
+When provisioning via Terraform (`deploy/terraform/main.tf`), each R2 bucket automatically configures a `cloudflare_r2_bucket_lifecycle` rule (`abort_multipart_uploads_transition`, `max_age = 86400` / 24 hours).
+
+If you create or manage the `PIKA_OBJECTS` R2 bucket manually with Wrangler instead of Terraform, you **MUST** configure the 24-hour abort-incomplete-multipart lifecycle rule on the bucket so any Worker isolate crash in the narrow window between `create_multipart_upload` and `PikaDO` `UploadIdSink` intent persistence is automatically reclaimed (`RFC-009` §6.1 `4A.3`):
+
+```bash
+wrangler r2 bucket lifecycle add pika-objects abort-incomplete-multipart \
+  --abort-multipart-age 86400
+```
+
 ## CI / GitHub Actions
 
 See `.github/workflows/deploy-cloudflare.yml` for automated PR validation (`fmt`, `validate`, guarded `plan`) and manual `workflow_dispatch` (`plan`, `apply`, `deploy`, `apply-and-deploy`). CI sets `CI=true` / `GITHUB_ACTIONS=true` and injects credentials directly via GitHub Secrets/Variables (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `TF_STATE_BUCKET`, plus optional `TF_STATE_KEY`, `CLOUDFLARE_ZONE_ID`, `PIKA_CUSTOM_DOMAIN`, `PIKA_TURN_KEY_ID`, `PIKA_TURN_API_TOKEN`, `PIKA_TAIL_INGEST_SECRET`); setting `PIKA_TAIL_INGEST_SECRET` automatically enables `pika-tail` (`TF_VAR_enable_tail_worker=true`) without storing the secret in Terraform state. 1Password is never invoked in CI.

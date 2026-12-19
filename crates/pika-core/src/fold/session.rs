@@ -9,9 +9,9 @@ use super::parse::{
 };
 use super::reducer::{SessionTurnState, TurnSpillMode};
 use super::rollup::{
-    OUTCOME_ABORTED, OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_UNKNOWN, PricedCallTuple,
-    SessionDayAgg, call_outcome, compute_timing_metrics, decode_priced_calls_chunk,
-    pack_priced_calls_chunks,
+    MAX_PRICED_CALLS_PER_CHUNK, OUTCOME_ABORTED, OUTCOME_COMPLETED, OUTCOME_FAILED,
+    OUTCOME_UNKNOWN, PricedCallTuple, SessionDayAgg, call_outcome, compute_timing_metrics,
+    for_each_priced_call_in_chunk, pack_priced_calls_chunks, peek_priced_calls_count,
 };
 use super::state::recompute_session_meta_fields;
 use crate::catalog::{self, SessionCatalogRow, SessionLinkRow, StreamToolCallRow};
@@ -243,6 +243,7 @@ pub fn fold_session_lines(
                     true,
                     false,
                     TurnSpillMode::CheckpointCompact,
+                    f.rehydrate_from_raw,
                 );
             }
             SessionLineFact::Assistant {
@@ -375,16 +376,19 @@ pub fn fold_session_lines(
                     }
                 }
 
+                let effective_tc_count =
+                    (line.tool_call_count as usize).max(tool_calls.len());
                 turn_state.apply_assistant_turn(
                     seq,
                     f.offset,
                     f.wire_len,
                     *tokens,
                     *recorded_cost,
-                    tool_calls.len(),
+                    effective_tc_count,
                     final_text.as_deref(),
                     stop_reason.as_deref(),
                     TurnSpillMode::CheckpointCompact,
+                    f.rehydrate_from_raw,
                 );
 
                 if !in_dream {
@@ -648,6 +652,7 @@ pub fn fold_session_lines(
                         false,
                         true,
                         TurnSpillMode::CheckpointCompact,
+                        f.rehydrate_from_raw,
                     );
                 }
             }
@@ -728,17 +733,36 @@ pub fn fold_session_lines(
     }
 
     if !new_priced_calls.is_empty() {
-        let existing = catalog::list_session_priced_calls(tx, stream_id)?;
-        let (chunk_idx, mut combined) = match existing.last() {
-            Some((idx, zst)) => {
-                let decoded = decode_priced_calls_chunk(codec, zst)?;
-                (*idx, decoded)
+        const APPEND_NEW_CHUNK_ZST_BYTES: usize = 128 * 1024;
+        match catalog::get_last_session_priced_calls_chunk(tx, stream_id)? {
+            Some((last_idx, zst)) => {
+                let start_fresh = zst.len() >= APPEND_NEW_CHUNK_ZST_BYTES
+                    || peek_priced_calls_count(codec, &zst)?
+                        .saturating_add(new_priced_calls.len())
+                        > MAX_PRICED_CALLS_PER_CHUNK;
+                if start_fresh {
+                    for (idx, comp) in
+                        pack_priced_calls_chunks(codec, last_idx + 1, &new_priced_calls)?
+                    {
+                        catalog::upsert_session_priced_calls_chunk(tx, stream_id, idx, &comp)?;
+                    }
+                } else {
+                    let mut combined = Vec::new();
+                    for_each_priced_call_in_chunk(codec, &zst, |t| {
+                        combined.push(t);
+                        Ok(())
+                    })?;
+                    combined.extend(new_priced_calls);
+                    for (idx, comp) in pack_priced_calls_chunks(codec, last_idx, &combined)? {
+                        catalog::upsert_session_priced_calls_chunk(tx, stream_id, idx, &comp)?;
+                    }
+                }
             }
-            None => (0, Vec::new()),
-        };
-        combined.extend(new_priced_calls);
-        for (idx, comp) in pack_priced_calls_chunks(codec, chunk_idx, &combined)? {
-            catalog::upsert_session_priced_calls_chunk(tx, stream_id, idx, &comp)?;
+            None => {
+                for (idx, comp) in pack_priced_calls_chunks(codec, 0, &new_priced_calls)? {
+                    catalog::upsert_session_priced_calls_chunk(tx, stream_id, idx, &comp)?;
+                }
+            }
         }
     }
 

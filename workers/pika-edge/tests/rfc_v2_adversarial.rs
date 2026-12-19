@@ -180,8 +180,11 @@ async fn adversarial_80mib_gzip_bomb_413_and_stage_line() {
     // 1. Direct ChunkedGzipDecoder verification: MUST abort at 8 MiB + 1 B
     let (mut dec, mut aborted, mut bytes_fed_out) = (ChunkedGzipDecoder::new(MAX_BATCH_RAW_BYTES), false, 0usize);
     for slice in bomb_gz.chunks(4096) {
-        match dec.feed_chunk(slice) {
-            Ok(out) => bytes_fed_out += out.len(),
+        match dec.drain_chunk(slice, |out| {
+            bytes_fed_out += out.len();
+            Ok(())
+        }) {
+            Ok(()) => {}
             Err(e) => {
                 let s = e.to_string();
                 assert!(s.contains("413") || s.contains("limit") || s.contains("exceeds"));
@@ -220,7 +223,8 @@ async fn adversarial_80mib_gzip_bomb_413_and_stage_line() {
     let sj = json_body(&stage_resp);
     let staged_key = sj["stagedKey"].as_str().unwrap().to_owned();
     assert!(staged_key.starts_with("u/default/staging/"));
-    assert_eq!(sj["rawBytes"].as_u64().unwrap(), big_line.len() as u64);
+    assert_eq!(sj["rawBytes"].as_u64().unwrap(), (big_line.len() + 1) as u64);
+    assert_eq!(sj["wireBytes"].as_u64().unwrap(), (big_line.len() + 1) as u64);
 
     let l0 = session_hdr("sess-staged", "2026-06-01T00:00:00Z", "/tmp/staged");
     let ing_staged = h
@@ -539,18 +543,18 @@ async fn adversarial_zero_bulk_io_do_split_rpc_pipeline() {
             kind: "session".into(),
             offset: 0,
             lines: vec![l0, l1],
-            path: None,
-            meta: None,
-            goal_md: None,
-            plan_md: None,
+            ..Default::default()
         }],
     };
 
-    // 1. Worker fetches compact IngestPlan from PikaDO (<= 1 MiB, zero R2 I/O)
+    // 1. Worker fetches compact IngestPlan from PikaDO (<= 200 KiB, zero R2 I/O)
     let plan = do_ingest_heads(&h.meta, &IngestHeadsReq::from_batch(&batch)).unwrap();
 
     // 2. Worker runs sans-I/O execute_ingest outside PikaDO using MemoryTestObjects
-    let (outcome, intents) = worker_prepare_ingest(
+    let on_intents = |rows: &[pika_core::catalog::ObjectIntentRow]| {
+        do_register_intents(&h.meta, RegisterIntentsReq { intents: rows.to_vec() })
+    };
+    let outcome = worker_prepare_ingest(
         &h.engine_cfg,
         uid,
         &plan,
@@ -558,7 +562,9 @@ async fn adversarial_zero_bulk_io_do_split_rpc_pipeline() {
         &h.codec,
         &h.clock,
         &h.id_gen,
-        &batch,
+        batch,
+        &on_intents,
+        None,
     )
     .await
     .unwrap();
@@ -566,7 +572,6 @@ async fn adversarial_zero_bulk_io_do_split_rpc_pipeline() {
         PrepareOutcome::Prepared(p) => p,
         other => panic!("expected PrepareOutcome::Prepared, got {other:?}"),
     };
-    do_register_intents(&h.meta, RegisterIntentsReq { intents }).unwrap();
 
     // 3. PikaDO commits compact CommitPlan with NoObjects (ZERO R2 access inside DO)
     let rpc_body = serde_json::to_vec(&CommitBatchRpc::from_prepared(
@@ -753,13 +758,17 @@ async fn adversarial_queue_worker_seal_flush_hot_and_owner_edge_reads() {
                 }
             }
             let qcaps = IsolateCaps::for_role(IsolateRole::QueueWorker);
-            let (intents, commit_opt) = worker_execute_seal(
-                &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, &qcaps,
+            let intents_seen = std::sync::Mutex::new(Vec::new());
+            let on_intents = |rows: &[pika_core::catalog::ObjectIntentRow]| {
+                intents_seen.lock().unwrap().extend_from_slice(rows);
+                do_register_intents(&h.meta, RegisterIntentsReq { intents: rows.to_vec() })
+            };
+            let commit_opt = worker_execute_seal(
+                &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, &qcaps, &on_intents,
             )
             .await
             .unwrap();
-            assert!(!intents.is_empty(), "Seal must emit object_intents for .pjl/.pdx");
-            do_register_intents(&h.meta, RegisterIntentsReq { intents }).unwrap();
+            assert!(!intents_seen.into_inner().unwrap().is_empty(), "Seal must emit object_intents for .pjl/.pdx");
             assert!(do_job_commit(&h.engine_cfg, &h.meta, &h.clock, commit_opt.expect("Seal commit")).unwrap().committed);
         }
         other => panic!("expected Seal plan, got {other:?}"),
@@ -772,13 +781,17 @@ async fn adversarial_queue_worker_seal_flush_hot_and_owner_edge_reads() {
         JobBeginRpcResp::FlushHot { plan, .. } => {
             assert!(!plan.rows.is_empty());
             let qcaps = IsolateCaps::for_role(IsolateRole::QueueWorker);
-            let (intents, commit_opt) = worker_execute_flush_hot(
-                &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, &qcaps,
+            let intents_seen = std::sync::Mutex::new(Vec::new());
+            let on_intents = |rows: &[pika_core::catalog::ObjectIntentRow]| {
+                intents_seen.lock().unwrap().extend_from_slice(rows);
+                do_register_intents(&h.meta, RegisterIntentsReq { intents: rows.to_vec() })
+            };
+            let commit_opt = worker_execute_flush_hot(
+                &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, &qcaps, &on_intents,
             )
             .await
             .unwrap();
-            assert_eq!(intents.len(), 3, "FlushHot must emit 3 object_intents (.pix/.ppos/.pdc)");
-            do_register_intents(&h.meta, RegisterIntentsReq { intents }).unwrap();
+            assert_eq!(intents_seen.into_inner().unwrap().len(), 3, "FlushHot must emit 3 object_intents (.pix/.ppos/.pdc)");
             assert!(do_job_commit(&h.engine_cfg, &h.meta, &h.clock, commit_opt.expect("FlushHot commit")).unwrap().committed);
         }
         other => panic!("expected FlushHot plan, got {other:?}"),
@@ -841,12 +854,14 @@ async fn adversarial_split_rpc_real_object_search_compact_and_preloaded_tail() {
         let job = JobMessage::FlushHot { uid: uid.into(), force_all: true, req_id: None };
         match do_job_begin(&h.engine_cfg, &h.meta, &h.codec, &h.clock, &h.id_gen, &h.prices, &job).unwrap() {
             JobBeginRpcResp::FlushHot { plan, .. } => {
-                let (intents, commit) = worker_execute_flush_hot(
-                    &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, qcaps,
+                let on_intents = |rows: &[pika_core::catalog::ObjectIntentRow]| {
+                    do_register_intents(&h.meta, RegisterIntentsReq { intents: rows.to_vec() })
+                };
+                let commit = worker_execute_flush_hot(
+                    &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, qcaps, &on_intents,
                 )
                 .await
                 .unwrap();
-                do_register_intents(&h.meta, RegisterIntentsReq { intents }).unwrap();
                 assert!(do_job_commit(&h.engine_cfg, &h.meta, &h.clock, commit.unwrap()).unwrap().committed);
             }
             other => panic!("expected FlushHot plan, got {other:?}"),
@@ -885,13 +900,17 @@ async fn adversarial_split_rpc_real_object_search_compact_and_preloaded_tail() {
     match do_job_begin(&h.engine_cfg, &h.meta, &h.codec, &h.clock, &h.id_gen, &h.prices, &compact_job).unwrap() {
         JobBeginRpcResp::CompactSplits { plan, .. } => {
             assert_eq!(plan.inputs.len(), 2);
-            let (intents, commit) = worker_execute_compact_splits(
-                &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, &qcaps,
+            let intents_seen = std::sync::Mutex::new(Vec::new());
+            let on_intents = |rows: &[pika_core::catalog::ObjectIntentRow]| {
+                intents_seen.lock().unwrap().extend_from_slice(rows);
+                do_register_intents(&h.meta, RegisterIntentsReq { intents: rows.to_vec() })
+            };
+            let commit = worker_execute_compact_splits(
+                &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, &qcaps, &on_intents,
             )
             .await
             .unwrap();
-            assert_eq!(intents.len(), 3);
-            do_register_intents(&h.meta, RegisterIntentsReq { intents }).unwrap();
+            assert_eq!(intents_seen.into_inner().unwrap().len(), 3);
             assert!(do_job_commit(&h.engine_cfg, &h.meta, &h.clock, commit.unwrap()).unwrap().committed);
         }
         other => panic!("expected CompactSplits plan, got {other:?}"),

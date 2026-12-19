@@ -724,10 +724,11 @@ async fn unsealed_64mib_backlog_seal_stream_completes_in_4_slices_under_48mib() 
     let id_gen = SeqIdGen::new();
     let cfg = EngineConfig::default();
 
-    // Stage 16 chunks * 4 MiB = 64 MiB raw JSONL via real ingest prepare_batch + commit_batch!
-    // Each chunk = 64 lines of 64 KiB (256 lines per 16 MiB slice -> exact 4 x 16 MiB slices).
-    const CHUNKS: u32 = 16;
-    const LINES_PER_CHUNK: u32 = 64;
+    // Stage 32 chunks * 2 MiB = 64 MiB raw JSONL via real ingest prepare_batch + commit_batch!
+    // Each chunk = 32 lines of 64 KiB (256 lines per 16 MiB slice -> exact 4 x 16 MiB slices,
+    // staying strictly under RFC-009 Step 4A.2 `MAX_COMMIT_BATCH_RPC_BYTES = 3 MiB`).
+    const CHUNKS: u32 = 32;
+    const LINES_PER_CHUNK: u32 = 32;
     const TARGET_LINE_BYTES: usize = 64 * 1024;
     let stream_key = "session:proj/2026-01-01T00-00-00_sess64mb.jsonl";
 
@@ -776,7 +777,7 @@ async fn unsealed_64mib_backlog_seal_stream_completes_in_4_slices_under_48mib() 
                 }
                 let batch = session_batch(self.stream_key, start_off, lines, None);
                 let PrepareOutcome::Prepared(prep) = prepare_batch(
-                    self.cfg, "default", self.meta, self.objs, self.codec, self.clock, self.id_gen, &batch,
+                    self.cfg, "default", self.meta, self.objs, self.codec, self.clock, self.id_gen, batch,
                 )
                 .await
                 .unwrap()
@@ -844,7 +845,7 @@ async fn unsealed_64mib_backlog_seal_stream_completes_in_4_slices_under_48mib() 
     // Verify RFC-007 §3.1.3 poison-job half-split (attempt_count == 2 -> 8 MiB slice)
     // and 3-strike quarantine (attempt_count >= 3 -> skipped).
     let poison_start_off = cur_off;
-    sctx.stage('p', "2026-01-01T00:01:00.000Z", 4, &mut cur_off, &mut cur_seq, false).await;
+    sctx.stage('p', "2026-01-01T00:01:00.000Z", 8, &mut cur_off, &mut cur_seq, false).await;
 
     // Record 2 attempts -> strike 2 halves slice budget to 8 MiB!
     meta.tx(|tx| {

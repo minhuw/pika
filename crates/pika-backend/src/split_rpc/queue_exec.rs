@@ -1,14 +1,16 @@
 //! QueueWorker R2-to-R2 job execution (`SweepGc`, `Seal`, `FlushHot`, `CompactSplits`)
 //! delegating directly to native Stage-2 sans-I/O `pika-core` executors (zero fake `Meta` adapters!).
 
-use pika_core::catalog::{ObjectIntentRow, RetiredObjectRow};
+use pika_core::catalog::RetiredObjectRow;
 use pika_core::gc::GcStats;
 use pika_core::mem_cap::MemOpClass;
 use pika_core::seal::{SealPlan, execute_seal};
 use pika_core::search_index::ops::{
     CompactSplitsPlan, FlushHotPlan, execute_compact_splits, execute_flush_hot,
 };
-use pika_core::traits::{Clock, IdGen, MAX_DELETE_BATCH_KEYS, Objects, ObjectsError, ZstdCodec};
+use pika_core::traits::{
+    Clock, IdGen, IntentSink, MAX_DELETE_BATCH_KEYS, Objects, ObjectsError, ZstdCodec,
+};
 use pika_core::{CoreResult, EngineConfig};
 
 use crate::platform::IsolateCaps;
@@ -102,9 +104,9 @@ pub async fn worker_execute_sweep_gc<O: Objects>(
 }
 
 /// Stage-2 `Seal` execution inside `QueueWorker` (zero `Meta`/SQLite).
-/// Expects `plan.slice_chunks` inline chunks to be hydrated via `/__internal/read-tail-chunk`.
+/// Registers intents BEFORE R2 uploads via async `&self` [`IntentSink`].
 #[allow(clippy::too_many_arguments)]
-pub async fn worker_execute_seal<O: Objects>(
+pub async fn worker_execute_seal<O: Objects, I: IntentSink>(
     engine_cfg: &EngineConfig,
     uid: &str,
     plan: &SealPlan,
@@ -113,24 +115,21 @@ pub async fn worker_execute_seal<O: Objects>(
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
     caps: &IsolateCaps,
-) -> CoreResult<(Vec<ObjectIntentRow>, Option<JobCommitRpcReq>)> {
+    on_intents: &I,
+) -> CoreResult<Option<JobCommitRpcReq>> {
     let _permit = caps.try_acquire(MemOpClass::QueueSealSlice)?;
-    let intents = std::sync::Mutex::new(Vec::new());
-    let on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
-        intents.lock().unwrap().push(row);
-        Ok(())
-    };
-    let exec_opt = execute_seal(engine_cfg, uid, plan, objs, codec, clock, id_gen, &on_intent).await?;
-    let commit = exec_opt.map(|exec| JobCommitRpcReq::Seal {
+    let exec_opt =
+        execute_seal(engine_cfg, uid, plan, objs, codec, clock, id_gen, on_intents).await?;
+    Ok(exec_opt.map(|exec| JobCommitRpcReq::Seal {
         uid: uid.to_owned(),
         exec,
-    });
-    Ok((intents.into_inner().unwrap(), commit))
+    }))
 }
 
 /// Stage-2 `FlushHot` execution inside `QueueWorker` (zero `Meta`/SQLite).
+/// Registers intents BEFORE R2 uploads via async `&self` [`IntentSink`].
 #[allow(clippy::too_many_arguments)]
-pub async fn worker_execute_flush_hot<O: Objects>(
+pub async fn worker_execute_flush_hot<O: Objects, I: IntentSink>(
     engine_cfg: &EngineConfig,
     uid: &str,
     plan: &FlushHotPlan,
@@ -139,27 +138,21 @@ pub async fn worker_execute_flush_hot<O: Objects>(
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
     caps: &IsolateCaps,
-) -> CoreResult<(Vec<ObjectIntentRow>, Option<JobCommitRpcReq>)> {
+    on_intents: &I,
+) -> CoreResult<Option<JobCommitRpcReq>> {
     let _permit = caps.try_acquire(MemOpClass::QueueFlushHot)?;
-    let intents = std::sync::Mutex::new(Vec::new());
-    let on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
-        intents.lock().unwrap().push(row);
-        Ok(())
-    };
     let outcome =
-        execute_flush_hot(engine_cfg, uid, plan, objs, codec, clock, id_gen, &on_intent).await?;
-    Ok((
-        intents.into_inner().unwrap(),
-        Some(JobCommitRpcReq::FlushHot {
-            uid: uid.to_owned(),
-            outcome,
-        }),
-    ))
+        execute_flush_hot(engine_cfg, uid, plan, objs, codec, clock, id_gen, on_intents).await?;
+    Ok(Some(JobCommitRpcReq::FlushHot {
+        uid: uid.to_owned(),
+        outcome,
+    }))
 }
 
 /// Stage-2 `CompactSplits` k-way streaming merge inside `QueueWorker` (zero `Meta`/SQLite).
+/// Registers intents BEFORE R2 uploads via async `&self` [`IntentSink`].
 #[allow(clippy::too_many_arguments)]
-pub async fn worker_execute_compact_splits<O: Objects>(
+pub async fn worker_execute_compact_splits<O: Objects, I: IntentSink>(
     engine_cfg: &EngineConfig,
     uid: &str,
     plan: &CompactSplitsPlan,
@@ -168,13 +161,9 @@ pub async fn worker_execute_compact_splits<O: Objects>(
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
     caps: &IsolateCaps,
-) -> CoreResult<(Vec<ObjectIntentRow>, Option<JobCommitRpcReq>)> {
+    on_intents: &I,
+) -> CoreResult<Option<JobCommitRpcReq>> {
     let _permit = caps.try_acquire(MemOpClass::QueueCompactSplits)?;
-    let intents = std::sync::Mutex::new(Vec::new());
-    let on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
-        intents.lock().unwrap().push(row);
-        Ok(())
-    };
     let outcome = execute_compact_splits(
         engine_cfg,
         uid,
@@ -183,14 +172,11 @@ pub async fn worker_execute_compact_splits<O: Objects>(
         codec,
         clock,
         id_gen,
-        &on_intent,
+        on_intents,
     )
     .await?;
-    Ok((
-        intents.into_inner().unwrap(),
-        Some(JobCommitRpcReq::CompactSplits {
-            uid: uid.to_owned(),
-            outcome,
-        }),
-    ))
+    Ok(Some(JobCommitRpcReq::CompactSplits {
+        uid: uid.to_owned(),
+        outcome,
+    }))
 }

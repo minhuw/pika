@@ -443,3 +443,189 @@ async fn bots_native_server_vault_webhooks_and_ws_sync() {
     server_task.abort();
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn step4a_native_stage_line_truth_table_gzip_32mib_incompressible_and_8_plus_32_mib_batch() {
+    let dir = TempDir::new().unwrap();
+    let cfg = test_config(&dir);
+    let rt = ServerRuntime::open(cfg).unwrap();
+    let user = rt.users.get_or_open("default").unwrap();
+    let node = http_node_create(
+        user.meta.as_ref(),
+        &pika::runtime::SystemClock,
+        &UlidIdGen,
+        "step4a-node",
+        None,
+    )
+    .unwrap();
+    let node_token = node["token"].as_str().unwrap().to_owned();
+    let auth = format!("Bearer {node_token}");
+    let app = router(rt.app_state());
+
+    // 5-row canonical `\n` + LF/CRLF/lone-CR truth table + empty + invalid UTF-8 + trailing slash
+    let (st, _, _) = send(
+        &app,
+        Method::PUT,
+        "/api/node/ingest/stage-line",
+        &[("authorization", &auth), ("content-type", "application/octet-stream")],
+        vec![],
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "empty stage-line must 400");
+
+    let (st, _, body) = send(
+        &app,
+        Method::PUT,
+        "/api/node/ingest/stage-line",
+        &[("authorization", &auth), ("content-type", "application/octet-stream")],
+        b"foo\nbar".to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&body)["error"], "invalid_staged_line");
+
+    let (st, _, body) = send(
+        &app,
+        Method::PUT,
+        "/api/node/ingest/stage-line",
+        &[("authorization", &auth), ("content-type", "application/octet-stream")],
+        vec![0xff, 0xfe, b'\n'],
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&body)["error"], "invalid_staged_utf8");
+
+    // Trailing slash routing + lone-CR & CRLF verbatim preservation
+    for (path, payload, expected_wire) in [
+        ("/api/node/ingest/stage-line", b"foo".as_slice(), b"foo\n".as_slice()),
+        ("/api/node/ingest/stage-line/", b"foo\n".as_slice(), b"foo\n".as_slice()),
+        ("/api/node/ingest/stage-line", b"foo\r\n".as_slice(), b"foo\r\n".as_slice()),
+        ("/api/node/ingest/stage-line", b"foo\rbar".as_slice(), b"foo\rbar\n".as_slice()),
+    ] {
+        let (st, _, body) = send(
+            &app,
+            Method::PUT,
+            path,
+            &[("authorization", &auth), ("content-type", "application/octet-stream")],
+            payload.to_vec(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "path={path} body={}", String::from_utf8_lossy(&body));
+        let j = json_body(&body);
+        assert_eq!(j["rawBytes"], expected_wire.len() as u64);
+        assert_eq!(j["wireBytes"], expected_wire.len() as u64);
+        assert_eq!(j["sha256"], pika_core::util::sha256_hex(expected_wire));
+    }
+
+    // 32 MiB incompressible gzipped `stage-line` (~33,557,015 B compressed > 32 MiB, <= 32 MiB + 64 KiB)
+    // Deterministic PRNG filling ASCII printable chars (valid UTF-8, zero '\n', incompressible)
+    let raw_content_len = (32 * 1024 * 1024) - 1;
+    let mut big_line = Vec::with_capacity(raw_content_len + 1);
+    let prefix = br#"{"type":"message","id":"m-big","message":{"role":"user","content":""#;
+    let suffix = br#""}}"#;
+    big_line.extend_from_slice(prefix);
+    let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+    let fill_len = raw_content_len - prefix.len() - suffix.len();
+    for _ in 0..fill_len {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        // 64 printable safe JSON ASCII bytes ('0'..'o', avoiding '"' and '\\')
+        let ch = b'A' + ((rng as u8) % 26) + if (rng & 32) != 0 { 32 } else { 0 };
+        big_line.push(ch);
+    }
+    big_line.extend_from_slice(suffix);
+    big_line.push(b'\n');
+    assert_eq!(big_line.len(), 32 * 1024 * 1024);
+
+    // Gzip with Compression::none() (stored blocks -> guaranteed > 32 MiB wire framing overhead!)
+    let mut gz = GzEncoder::new(Vec::with_capacity(big_line.len() + 8192), Compression::none());
+    gz.write_all(&big_line).unwrap();
+    let gz_wire = gz.finish().unwrap();
+    assert!(
+        gz_wire.len() > 32 * 1024 * 1024,
+        "stored-block gzip of 32 MiB must exceed 32 MiB on wire: {}",
+        gz_wire.len()
+    );
+
+    let (st, _, stage_resp) = send(
+        &app,
+        Method::PUT,
+        "/api/node/ingest/stage-line",
+        &[
+            ("authorization", &auth),
+            ("content-type", "application/octet-stream"),
+            ("content-encoding", "GZIP"),
+        ],
+        gz_wire,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "32 MiB gzipped stage-line failed: {}", String::from_utf8_lossy(&stage_resp));
+    let sj = json_body(&stage_resp);
+    let staged_key = sj["stagedKey"].as_str().unwrap().to_owned();
+    let staged_sha = sj["sha256"].as_str().unwrap().to_owned();
+    assert_eq!(sj["rawBytes"], 32 * 1024 * 1024);
+    assert_eq!(sj["wireBytes"], 32 * 1024 * 1024);
+    assert_eq!(staged_sha, pika_core::util::sha256_hex(&big_line));
+
+    // Separate inline (`~7.5 MiB`) + staged (`32 MiB`) = `~39.5 MiB` batch succeeds 200 on Native!
+    let ts = pika::runtime::SystemClock.now_ms();
+    let iso = pika_core::util::format_iso_ms(ts);
+    let hdr_line = json!({ "type": "session", "id": "sess-40m", "timestamp": iso, "cwd": "/work/big" }).to_string();
+    let pad = "a".repeat(250_000);
+    let mut inline_lines = vec![hdr_line];
+    for i in 0..30 {
+        inline_lines.push(
+            json!({
+                "type": "message",
+                "id": format!("u-{i}"),
+                "timestamp": iso,
+                "message": { "role": "user", "content": pad, "timestamp": ts }
+            })
+            .to_string(),
+        );
+    }
+    let batch_payload = serde_json::to_vec(&json!({
+        "streams": [{
+            "key": "session:sess-40m",
+            "kind": "session",
+            "offset": 0,
+            "lines": inline_lines,
+            "stagedLines": [{
+                "stagedKey": staged_key,
+                "sha256": staged_sha,
+                "rawBytes": 32 * 1024 * 1024
+            }],
+            "meta": { "project": "big", "host": "dev" }
+        }]
+    }))
+    .unwrap();
+    let mut gz_b = GzEncoder::new(Vec::new(), Compression::fast());
+    gz_b.write_all(&batch_payload).unwrap();
+    let gz_batch = gz_b.finish().unwrap();
+
+    let (st, _, b_resp) = send(
+        &app,
+        Method::POST,
+        "/api/node/ingest/batch",
+        &[
+            ("authorization", &auth),
+            ("content-type", "application/json"),
+            ("content-encoding", "gzip"),
+        ],
+        gz_batch,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "~7.5 MiB inline + 32 MiB staged batch must succeed 200: {}",
+        String::from_utf8_lossy(&b_resp)
+    );
+    let bj = json_body(&b_resp);
+    let expected_len: u64 = inline_lines.iter().map(|l| l.len() as u64 + 1).sum::<u64>()
+        + (32 * 1024 * 1024) as u64;
+    assert_eq!(bj["streams"]["session:sess-40m"]["length"], expected_len);
+
+    rt.shutdown().await;
+}

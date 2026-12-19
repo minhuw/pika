@@ -244,7 +244,7 @@ fn tail_chunk_split_planner_bounds_rows() {
             fact_bytes: b"f4",
         },
     ];
-    let planned = plan_tail_chunk_splits(100, 0, &inputs).unwrap();
+    let planned = plan_tail_chunk_splits(100, 0, &inputs, false).unwrap();
     assert_eq!(planned.len(), 3);
     assert_eq!(planned[0].line_count, 2);
     assert!(!planned[0].needs_staging);

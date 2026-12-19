@@ -34,6 +34,10 @@ pub use edge_store::{StoreError, StoreResult};
 pub use traits::{ObjResult, ObjectsError};
 
 pub const DEFAULT_MAX_BATCH_LINES: usize = 4_096;
+pub const MAX_INGEST_BATCH_STREAMS: usize = 256;
+pub const MAX_STAGED_LINES_PER_BATCH: usize = 1;
+pub const MAX_COMMIT_BATCH_RPC_BYTES: usize = 3 * 1024 * 1024;
+pub const MAX_BATCH_COVERING_SEGMENTS: usize = 256;
 pub const DEFAULT_CLIENT_MAX_BATCH_BYTES: usize = 8 << 20;
 pub const DEFAULT_RPC_MAX_BATCH_BYTES: usize = 32 << 20;
 pub const DEFAULT_FLUSH_HOT_BYTES: usize = 4 << 20;
@@ -274,6 +278,10 @@ pub fn segment_pdx_key(
 
 pub fn staging_key(uid: &str, ulid: &str) -> String {
     format!("u/{uid}/staging/{ulid}")
+}
+
+pub fn tail_key(uid: &str, ulid: &str) -> String {
+    format!("u/{uid}/tail/{ulid}.pjl")
 }
 
 pub fn overflow_key(uid: &str, ulid: &str) -> String {

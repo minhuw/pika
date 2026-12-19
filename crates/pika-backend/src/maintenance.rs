@@ -96,7 +96,7 @@ pub fn request_search_busy_flush(tx: &mut dyn MetaTx) -> CoreResult<()> {
 }
 
 /// Extracts the embedded ULID millisecond timestamp from known `pika-core` R2 object keys
-/// (`staging/<ulid>`, `overflow/<ulid>`, `idx/<ulid>.{pix,ppos,pdc}`, and
+/// (`staging/<ulid>`, `tail/<ulid>.pjl`, `overflow/<ulid>`, `idx/<ulid>.{pix,ppos,pdc}`, and
 /// `{s,h}/<8hex>/{j,d}/<16hex>-<ulid>.{pjl,pdx}`).
 pub fn extract_key_ulid_ms(key: &str, uid: &str) -> Option<i64> {
     let prefix = format!("u/{uid}/");
@@ -104,6 +104,9 @@ pub fn extract_key_ulid_ms(key: &str, uid: &str) -> Option<i64> {
 
     let ulid_str = if let Some(u) = rest.strip_prefix("staging/") {
         (!u.contains('/')).then_some(u)?
+    } else if let Some(file) = rest.strip_prefix("tail/") {
+        let stem = file.strip_suffix(".pjl")?;
+        (!stem.contains('/')).then_some(stem)?
     } else if let Some(u) = rest.strip_prefix("overflow/") {
         (!u.contains('/')).then_some(u)?
     } else if let Some(file) = rest.strip_prefix("idx/") {

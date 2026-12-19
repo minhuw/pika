@@ -9,16 +9,16 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
 
+use super::extract::{for_each_array_elem, for_each_obj_field, raw_str_prefix_str};
 use super::parse::{
     FOLD_TEXT_INLINE_LIMIT, LineFactPayload, SUMMARY_CHARS, SessionLineFact, TailLineFacts,
-    content_text,
 };
 use crate::pdx::{
     PdxAssistantFact, PdxCompactionTokens, PdxEntryMeta, PdxFile, PdxFoldCheckpoint, PdxModelCall,
     PdxOwnerTraceSummaries, PdxSpillRef, PdxSpokesmanRewrite, PdxToolCall, PdxToolSummary,
     PdxTurn, PdxUsageEvent, RunProgressState, SessionFoldCheckpoint,
 };
-use crate::util::{cut_chars, one_line, parse_json_lenient};
+use crate::util::{cut_bytes, cut_chars, one_line};
 
 const MAX_TRACE_DURATION_MS: f64 = 7.0 * 24.0 * 3600.0 * 1000.0;
 
@@ -95,60 +95,214 @@ pub fn tool_summary_from_value(name: &str, args: &Value) -> String {
     cut_to_chars(summary, SUMMARY_CHARS)
 }
 
-/// Canonical 160-char tool summary from raw JSON arguments string.
+/// Canonical 160-char tool summary from raw JSON arguments string using zero-DOM streaming
+/// (`RFC-009` §6.1 `4A.4`: O(1) RAM even on `10–30 MiB` integer-array / string `arguments`).
 pub fn tool_summary_from_json(name: &str, raw_args: &str) -> String {
-    match parse_json_lenient(raw_args) {
-        Ok(val) if val.is_object() => tool_summary_from_value(name, &val),
-        Ok(Value::Null) => String::new(),
-        _ => cut_chars(&one_line(raw_args), SUMMARY_CHARS).to_owned(),
+    const FIELD_PREFIX_CAP: usize = 2048;
+    let trimmed = raw_args.trim();
+    if trimmed == "null" {
+        return String::new();
     }
+    if !trimmed.starts_with('{') {
+        return cut_chars(&one_line(cut_bytes(raw_args, FIELD_PREFIX_CAP)), SUMMARY_CHARS)
+            .to_owned();
+    }
+
+    let mut f_command: Option<String> = None;
+    let mut f_cmd: Option<String> = None;
+    let mut f_path: Option<String> = None;
+    let mut f_file_path: Option<String> = None;
+    let mut f_offset: Option<String> = None;
+    let mut f_limit: Option<String> = None;
+    let mut f_pattern: Option<String> = None;
+    let mut f_query: Option<String> = None;
+    let mut f_url: Option<String> = None;
+    let mut f_subagent_type: Option<String> = None;
+    let mut f_description: Option<String> = None;
+    let mut fallback_short: Option<String> = None;
+    let mut fallback_first: Option<String> = None;
+
+    let decode_str_nonempty = |v: &str| -> Option<(String, usize)> {
+        let (s, total) = raw_str_prefix_str(v, FIELD_PREFIX_CAP)?;
+        (!s.trim().is_empty()).then_some((s, total))
+    };
+    let decode_num_or_str = |v: &str| -> Option<String> {
+        if v.starts_with('"') {
+            let (s, _) = decode_str_nonempty(v)?;
+            return Some(s.trim().to_owned());
+        }
+        if v.len() <= 64 && matches!(v.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {
+            return Some(v.to_owned());
+        }
+        None
+    };
+
+    let ok = for_each_obj_field(trimmed, |k, v| {
+        match k {
+            "command" => f_command = decode_str_nonempty(v).map(|(s, _)| s),
+            "cmd" => f_cmd = decode_str_nonempty(v).map(|(s, _)| s),
+            "path" => f_path = decode_str_nonempty(v).map(|(s, _)| s),
+            "file_path" => f_file_path = decode_str_nonempty(v).map(|(s, _)| s),
+            "offset" => f_offset = decode_num_or_str(v),
+            "limit" => f_limit = decode_num_or_str(v),
+            "pattern" => f_pattern = decode_str_nonempty(v).map(|(s, _)| s),
+            "query" => f_query = decode_str_nonempty(v).map(|(s, _)| s),
+            "url" => f_url = decode_str_nonempty(v).map(|(s, _)| s),
+            "subagent_type" => f_subagent_type = decode_str_nonempty(v).map(|(s, _)| s),
+            "description" => f_description = decode_str_nonempty(v).map(|(s, _)| s),
+            _ => {}
+        }
+        if (fallback_short.is_none() || fallback_first.is_none())
+            && v.starts_with('"')
+            && let Some((s, total)) = decode_str_nonempty(v)
+        {
+            if fallback_short.is_none()
+                && total <= s.len()
+                && s.chars().nth(SUMMARY_CHARS).is_none()
+            {
+                fallback_short = Some(one_line(&s));
+            }
+            if fallback_first.is_none() {
+                fallback_first = Some(one_line(first_line(&s)));
+            }
+        }
+    });
+
+    if !ok {
+        return cut_chars(&one_line(cut_bytes(raw_args, FIELD_PREFIX_CAP)), SUMMARY_CHARS)
+            .to_owned();
+    }
+
+    let path = || f_path.clone().or_else(|| f_file_path.clone());
+    let text = match name.to_ascii_lowercase().as_str() {
+        "bash" | "shell" | "powershell" => {
+            f_command.or(f_cmd).map(|c| one_line(first_line(&c)))
+        }
+        "read" => path().map(|p| {
+            let range = match (f_offset.as_deref(), f_limit.as_deref()) {
+                (Some(offset), Some(limit)) => format!(":{offset}-{limit}"),
+                (Some(offset), None) => format!(":{offset}"),
+                (None, Some(limit)) => format!(":-{limit}"),
+                (None, None) => String::new(),
+            };
+            one_line(&format!("{p}{range}"))
+        }),
+        "write" | "edit" => path().map(|p| one_line(&p)),
+        "grep" | "find" | "ls" | "glob" => match (f_pattern, path()) {
+            (Some(pattern), Some(path)) => Some(one_line(&format!("{pattern} in {path}"))),
+            (pattern, path) => pattern.or(path).map(|s| one_line(&s)),
+        },
+        "web_search" => f_query.map(|s| one_line(&s)),
+        "web_fetch" => f_url.map(|s| one_line(&s)),
+        "agent" => match (f_subagent_type, f_description) {
+            (Some(ty), Some(desc)) => Some(one_line(&format!("{ty}: {desc}"))),
+            (ty, desc) => ty.or(desc).map(|s| one_line(&s)),
+        },
+        _ => None,
+    };
+    let summary = text.unwrap_or_else(|| fallback_short.or(fallback_first).unwrap_or_default());
+    cut_to_chars(summary, SUMMARY_CHARS)
 }
 
-/// Extracts `(full_text, thinking, duration_ms)` for public trace redaction from a raw assistant line.
-pub fn extract_assistant_trace_facts(line: &str) -> (Option<String>, bool, Option<f64>) {
-    let Ok(v) = serde_json::from_str::<Value>(line).or_else(|_| parse_json_lenient(line)) else {
-        return (None, false, None);
-    };
-    let msg = v.get("message");
-    let mut text = None;
+fn extract_content_text_streaming(content_raw: &str, trim_parts: bool) -> (Option<String>, bool) {
     let mut thinking = false;
-    if let Some(content) = msg.and_then(|m| m.get("content")) {
-        if let Some(s) = content.as_str() {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                text = Some(trimmed.to_owned());
-            }
-        } else if let Some(arr) = content.as_array() {
-            let mut texts = Vec::new();
-            for item in arr {
-                let kind = item.get("type").and_then(Value::as_str);
-                if kind == Some("thinking") {
-                    thinking = true;
-                } else if kind == Some("text")
-                    && let Some(t) = item.get("text").and_then(Value::as_str)
-                    && !t.trim().is_empty()
+    if content_raw.starts_with('"') {
+        let Some((s, _)) = raw_str_prefix_str(content_raw, 4 * 1024 * 1024) else {
+            return (None, false);
+        };
+        let t = s.trim();
+        return ((!t.is_empty()).then(|| t.to_owned()), false);
+    }
+    if !content_raw.starts_with('[') {
+        return (None, false);
+    }
+    let mut out = String::new();
+    let _ = for_each_array_elem(content_raw, |item| {
+        let mut kind: Option<&str> = None;
+        let mut text_raw: Option<&str> = None;
+        if !for_each_obj_field(item, |k, v| match k {
+            "type" => kind = Some(v),
+            "text" => text_raw = Some(v),
+            _ => {}
+        }) {
+            return;
+        }
+        let kind_str = kind.and_then(|k| raw_str_prefix_str(k, 32).map(|(s, _)| s));
+        match kind_str.as_deref() {
+            Some("thinking") => thinking = true,
+            Some("text") => {
+                if let Some(tr) = text_raw
+                    && let Some((t, _)) = raw_str_prefix_str(tr, 4 * 1024 * 1024)
                 {
-                    texts.push(t.trim().to_owned());
+                    let piece = if trim_parts { t.trim() } else { t.as_str() };
+                    if !piece.is_empty() {
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(piece);
+                    }
                 }
             }
-            if !texts.is_empty() {
-                text = Some(texts.join("\n"));
-            }
+            _ => {}
         }
+    });
+    let trimmed = out.trim();
+    let text = if trimmed.is_empty() {
+        None
+    } else if trim_parts {
+        Some(out)
+    } else {
+        Some(trimmed.to_owned())
+    };
+    (text, thinking)
+}
+
+/// Extracts `(full_text, thinking, duration_ms)` for public trace redaction from a raw assistant line
+/// using zero-DOM streaming (`RFC-009` §6.1 `4A.4`).
+pub fn extract_assistant_trace_facts(line: &str) -> (Option<String>, bool, Option<f64>) {
+    let mut msg_raw: Option<&str> = None;
+    let mut top_content: Option<&str> = None;
+    if !for_each_obj_field(line, |k, v| match k {
+        "message" => msg_raw = Some(v),
+        "content" => top_content = Some(v),
+        _ => {}
+    }) {
+        return (None, false, None);
     }
-    if text.is_none() {
-        let ct = content_text(
-            msg.and_then(|m| m.get("content"))
-                .or_else(|| v.get("content")),
-        );
-        if !ct.trim().is_empty() {
-            text = Some(ct.trim().to_owned());
-        }
+
+    let mut msg_content: Option<&str> = None;
+    let mut msg_usage: Option<&str> = None;
+    if let Some(m) = msg_raw {
+        let _ = for_each_obj_field(m, |k, v| match k {
+            "content" => msg_content = Some(v),
+            "usage" => msg_usage = Some(v),
+            _ => {}
+        });
     }
-    let duration_ms = msg
-        .and_then(|m| m.get("usage"))
-        .and_then(|u| u.get("durationMs").or_else(|| u.get("duration_ms")))
-        .and_then(Value::as_f64)
+
+    let (mut text, thinking) = match msg_content {
+        Some(c) => extract_content_text_streaming(c, true),
+        None => (None, false),
+    };
+    if text.is_none()
+        && let Some(c) = msg_content.or(top_content)
+    {
+        let (fallback, _) = extract_content_text_streaming(c, false);
+        text = fallback;
+    }
+
+    let mut dur_raw: Option<&str> = None;
+    if let Some(u) = msg_usage {
+        let _ = for_each_obj_field(u, |k, v| match k {
+            "durationMs" => dur_raw = Some(v),
+            "duration_ms" if dur_raw.is_none() => dur_raw = Some(v),
+            _ => {}
+        });
+    }
+    let duration_ms = dur_raw
+        .filter(|s| s.len() <= 64)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_f64())
         .filter(|&d| d.is_finite() && (0.0..=MAX_TRACE_DURATION_MS).contains(&d));
     (text, thinking, duration_ms)
 }
@@ -232,6 +386,7 @@ impl SessionTurnState {
         role_is_user: bool,
         only_if_idle: bool,
         spill_mode: TurnSpillMode,
+        rehydrate_from_raw: bool,
     ) -> Option<PdxTurn> {
         if only_if_idle && self.run_progress.is_in_progress(self.open_turn.is_some()) {
             return None;
@@ -244,27 +399,19 @@ impl SessionTurnState {
 
         let (stored_text, spill) = match spill_mode {
             TurnSpillMode::InlineFull => (user_text.to_owned(), None),
-            TurnSpillMode::SealPdx => (
-                user_text.to_owned(),
-                (user_text.len() > FOLD_TEXT_INLINE_LIMIT).then_some(PdxSpillRef {
+            TurnSpillMode::SealPdx | TurnSpillMode::CheckpointCompact => {
+                let needs_spill = rehydrate_from_raw || user_text.len() > FOLD_TEXT_INLINE_LIMIT;
+                let text = if user_text.len() > FOLD_TEXT_INLINE_LIMIT {
+                    cut_chars(user_text, FOLD_TEXT_INLINE_LIMIT).to_owned()
+                } else {
+                    user_text.to_owned()
+                };
+                let spill_ref = needs_spill.then_some(PdxSpillRef {
                     seq,
                     offset,
                     len: wire_len,
-                }),
-            ),
-            TurnSpillMode::CheckpointCompact => {
-                if user_text.len() > FOLD_TEXT_INLINE_LIMIT {
-                    (
-                        cut_chars(user_text, FOLD_TEXT_INLINE_LIMIT).to_owned(),
-                        Some(PdxSpillRef {
-                            seq,
-                            offset,
-                            len: wire_len,
-                        }),
-                    )
-                } else {
-                    (user_text.to_owned(), None)
-                }
+                });
+                (text, spill_ref)
             }
         };
 
@@ -318,6 +465,7 @@ impl SessionTurnState {
         final_text: Option<&str>,
         stop_reason: Option<&str>,
         spill_mode: TurnSpillMode,
+        rehydrate_from_raw: bool,
     ) {
         self.apply_usage_to_turn(tokens, recorded_cost);
         if let Some(turn) = &mut self.open_turn {
@@ -332,7 +480,7 @@ impl SessionTurnState {
                         turn.final_text_spill = None;
                     }
                     TurnSpillMode::SealPdx | TurnSpillMode::CheckpointCompact => {
-                        if ft.len() > FOLD_TEXT_INLINE_LIMIT {
+                        if rehydrate_from_raw || ft.len() > FOLD_TEXT_INLINE_LIMIT {
                             turn.final_text = None;
                             turn.final_text_spill = Some(PdxSpillRef {
                                 seq,
@@ -619,14 +767,26 @@ impl SessionReducer {
                 let resolved_cow: std::borrow::Cow<'_, str> =
                     if !user_text.is_empty() || raw_line.is_none() {
                         std::borrow::Cow::Borrowed(user_text.as_str())
-                    } else if let Some(raw) = raw_line
-                        && let Ok(v) = parse_json_lenient(raw)
-                    {
-                        std::borrow::Cow::Owned(content_text(
-                            v.get("message")
-                                .and_then(|m| m.get("content"))
-                                .or_else(|| v.get("content")),
-                        ))
+                    } else if let Some(raw) = raw_line {
+                        let mut msg_raw: Option<&str> = None;
+                        let mut top_c: Option<&str> = None;
+                        let _ = for_each_obj_field(raw, |k, v| match k {
+                            "message" => msg_raw = Some(v),
+                            "content" => top_c = Some(v),
+                            _ => {}
+                        });
+                        let mut msg_c: Option<&str> = None;
+                        if let Some(m) = msg_raw {
+                            let _ = for_each_obj_field(m, |k, v| {
+                                if k == "content" {
+                                    msg_c = Some(v);
+                                }
+                            });
+                        }
+                        match msg_c.or(top_c).and_then(|c| extract_content_text_streaming(c, false).0) {
+                            Some(t) => std::borrow::Cow::Owned(t),
+                            None => std::borrow::Cow::Borrowed(""),
+                        }
                     } else {
                         std::borrow::Cow::Borrowed("")
                     };
@@ -640,6 +800,7 @@ impl SessionReducer {
                     true,
                     false,
                     self.spill_mode,
+                    f.rehydrate_from_raw,
                 ) {
                     self.turns_map.insert(closed.idx, closed);
                 }
@@ -659,6 +820,7 @@ impl SessionReducer {
                     false,
                     true,
                     self.spill_mode,
+                    f.rehydrate_from_raw,
                 ) {
                     self.turns_map.insert(closed.idx, closed);
                 }
@@ -683,6 +845,7 @@ impl SessionReducer {
                 thinking,
                 duration_ms,
                 tool_calls,
+                tool_call_count,
                 ..
             } => {
                 let effective_at = at.or(*msg_ts).or_else(|| self.turn_state.fallback_at());
@@ -729,9 +892,13 @@ impl SessionReducer {
                 });
                 for tc in tool_calls {
                     let summary = tc
-                        .arguments
-                        .as_deref()
-                        .map(|a| tool_summary_from_json(tc.name.as_deref().unwrap_or(""), a))
+                        .summary_160
+                        .clone()
+                        .or_else(|| {
+                            tc.arguments
+                                .as_deref()
+                                .map(|a| tool_summary_from_json(tc.name.as_deref().unwrap_or(""), a))
+                        })
                         .unwrap_or_default();
                     if !summary.is_empty() {
                         self.owner_trace.tool_summaries.push(PdxToolSummary {
@@ -749,16 +916,18 @@ impl SessionReducer {
                         entry.duration_ms = Some(ended - started);
                     }
                 }
+                let effective_tc_count = (*tool_call_count as usize).max(tool_calls.len());
                 self.turn_state.apply_assistant_turn(
                     f.seq,
                     f.offset,
                     f.wire_len,
                     *tokens,
                     *recorded_cost,
-                    tool_calls.len(),
+                    effective_tc_count,
                     final_text.as_deref(),
                     stop_reason.as_deref(),
                     self.spill_mode,
+                    f.rehydrate_from_raw,
                 );
             }
             SessionLineFact::ToolResult {

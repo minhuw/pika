@@ -1,11 +1,12 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
-use std::io::{self, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
+use flate2::bufread::MultiGzDecoder as BufReadMultiGzDecoder;
 use flate2::write::MultiGzDecoder;
 pub use pika_core::mem_cap::{
     DEFAULT_MEM_POOL_TIMEOUT_MS, IsolateMemoryPool, IsolateRole, MemOpClass, MemPermit,
@@ -27,6 +28,19 @@ pub const MAX_BATCH_RAW_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum single line size for `PUT /api/node/ingest/stage-line` (`32 MiB`, RFC-007 §3.1.2).
 pub const MAX_STAGE_LINE_RAW_BYTES: usize = 32 * 1024 * 1024;
+
+/// Compressed gzip framing overhead admitted on top of raw caps (`64 KiB`, `RFC-009` §6.1 `4A.1`:
+/// accommodates incompressible `32 MiB` RFC 1952+1951 stored-block expansion `33,557,015 B`).
+pub const GZIP_COMPRESSED_OVERHEAD_BYTES: usize = 64 * 1024;
+
+/// Bounded per-step decompressed pull slice for [`ChunkedGzipDecoder`] (`64 KiB`).
+pub const GZIP_PULL_SLICE_BYTES: usize = 64 * 1024;
+
+/// Canonical `Content-Encoding: gzip` check shared by Native (`handlers/ingest.rs`) and Edge
+/// (`workers/pika-edge/src/lib.rs`) (`RFC-009` §6.1 `4A.1`).
+pub fn is_gzip_content_encoding(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"))
+}
 
 /// Hard control RPC frame cap for `PikaDO::fetch` (`1 MiB`, RFC-007 §3.1.1).
 pub const DO_MAX_CONTROL_RPC_BYTES: usize = 1024 * 1024;
@@ -88,15 +102,6 @@ pub trait GzipChunkSink {
 impl<F: FnMut(&[u8]) -> Result<(), BodyDecodeError>> GzipChunkSink for F {
     fn push_chunk(&mut self, buf: &[u8]) -> Result<(), BodyDecodeError> {
         (self)(buf)
-    }
-}
-
-struct VecChunkSink(Vec<u8>);
-
-impl GzipChunkSink for VecChunkSink {
-    fn push_chunk(&mut self, buf: &[u8]) -> Result<(), BodyDecodeError> {
-        self.0.extend_from_slice(buf);
-        Ok(())
     }
 }
 
@@ -202,44 +207,226 @@ impl<F: FnMut(&[u8]) -> Result<(), BodyDecodeError>> StreamingGzipDecoder<F> {
     }
 }
 
-/// Async-friendly chunked streaming gzip decoder built directly on [`StreamingGzipDecoder`]:
-/// each `feed_chunk` feeds one compressed slice and immediately drains any newly decompressed
-/// bytes while strictly enforcing `max_raw_bytes` byte-by-byte (`413` at `max_raw_bytes + 1 B`).
-pub struct ChunkedGzipDecoder(StreamingGzipDecoder<VecChunkSink>);
+struct ChunkQueueReader {
+    chunks: VecDeque<Vec<u8>>,
+    front_pos: usize,
+    eof: bool,
+}
 
-impl ChunkedGzipDecoder {
-    pub fn new(max_bytes: usize) -> Self {
-        Self(StreamingGzipDecoder::with_sink(
-            max_bytes,
-            VecChunkSink(Vec::new()),
-        ))
+impl ChunkQueueReader {
+    fn new() -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            front_pos: 0,
+            eof: false,
+        }
     }
 
-    pub fn written_bytes(&self) -> usize {
-        self.0.written_bytes()
+    fn push(&mut self, chunk: &[u8]) {
+        if !chunk.is_empty() {
+            self.chunks.push_back(chunk.to_vec());
+        }
     }
 
-    pub fn feed_chunk(&mut self, compressed_chunk: &[u8]) -> Result<Vec<u8>, BodyDecodeError> {
-        self.0.feed(compressed_chunk)?;
-        Ok(std::mem::take(&mut self.0.decoder.get_mut().sink.0))
+    fn mark_eof(&mut self) {
+        self.eof = true;
     }
 
-    pub fn finish(self) -> Result<(usize, Vec<u8>), BodyDecodeError> {
-        self.0.finish().map(|(written, sink)| (written, sink.0))
+    fn trim_front(&mut self) {
+        while let Some(front) = self.chunks.front() {
+            if self.front_pos >= front.len() {
+                self.chunks.pop_front();
+                self.front_pos = 0;
+            } else {
+                break;
+            }
+        }
     }
 }
 
-/// Decodes gzip `bytes` in bounded chunks enforcing `max_bytes` strictly byte-by-byte.
+impl BufRead for ChunkQueueReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.trim_front();
+        if let Some(front) = self.chunks.front() {
+            Ok(&front[self.front_pos..])
+        } else if self.eof {
+            Ok(&[])
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "awaiting next gzip input chunk",
+            ))
+        }
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.front_pos = self.front_pos.saturating_add(amt);
+        self.trim_front();
+    }
+}
+
+impl Read for ChunkQueueReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let avail = self.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(0);
+        }
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+/// Pull-based bounded-output streaming gzip decoder (`RFC-009` §6.1 `4A.1`).
+///
+/// Backed by `flate2::bufread::MultiGzDecoder` over a custom `BufRead` chunk queue that returns
+/// `io::ErrorKind::WouldBlock` when drained before [`Self::mark_eof`]. Drains at most
+/// `GZIP_PULL_SLICE_BYTES` (`64 KiB`) decompressed bytes per [`Self::pull_next`] call so even a
+/// highly compressible `32 MiB` gzip payload (`~33 KiB` compressed) streams in flat `~6 MiB` RAM
+/// instead of synchronously exploding to `37–53 MiB`.
+pub struct ChunkedGzipDecoder {
+    decoder: BufReadMultiGzDecoder<ChunkQueueReader>,
+    max_bytes: usize,
+    written: usize,
+    scratch: Vec<u8>,
+    saw_input: bool,
+    eof_marked: bool,
+    finished: bool,
+}
+
+impl ChunkedGzipDecoder {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            decoder: BufReadMultiGzDecoder::new(ChunkQueueReader::new()),
+            max_bytes,
+            written: 0,
+            scratch: vec![0u8; GZIP_PULL_SLICE_BYTES],
+            saw_input: false,
+            eof_marked: false,
+            finished: false,
+        }
+    }
+
+    pub fn written_bytes(&self) -> usize {
+        self.written
+    }
+
+    pub fn push_input(&mut self, compressed_chunk: &[u8]) {
+        if !compressed_chunk.is_empty() {
+            self.saw_input = true;
+            self.decoder.get_mut().push(compressed_chunk);
+        }
+    }
+
+    pub fn mark_eof(&mut self) {
+        self.eof_marked = true;
+        self.decoder.get_mut().mark_eof();
+    }
+
+    /// Pulls the next bounded (`<= 64 KiB`) decompressed slice, enforcing `max_bytes` strictly
+    /// byte-by-byte (`413` at `max_bytes + 1 B`). Returns `Ok(None)` when all queued input has
+    /// been drained (before `mark_eof`) or when the gzip stream has reached validated EOF.
+    pub fn pull_next(&mut self) -> Result<Option<&[u8]>, BodyDecodeError> {
+        if self.finished {
+            return Ok(None);
+        }
+        loop {
+            match self.decoder.read(&mut self.scratch) {
+                Ok(0) => {
+                    if !self.eof_marked {
+                        // A member ended cleanly while awaiting more input (multi-member or EOF).
+                        return Ok(None);
+                    }
+                    // Reject empty non-gzip stream when EOF is reached without any header.
+                    if !self.saw_input {
+                        return Err(BodyDecodeError::InvalidGzip(
+                            "invalid gzip body: empty stream".to_owned(),
+                        ));
+                    }
+                    // Ensure no unconsumed trailing bytes remain in the queue.
+                    let rem = self.decoder.get_mut();
+                    rem.trim_front();
+                    if !rem.chunks.is_empty() {
+                        return Err(BodyDecodeError::InvalidGzip(
+                            "invalid gzip body: trailing garbage after gzip stream".to_owned(),
+                        ));
+                    }
+                    self.finished = true;
+                    return Ok(None);
+                }
+                Ok(n) => {
+                    let next = self.written.saturating_add(n);
+                    if next > self.max_bytes {
+                        return Err(BodyDecodeError::TooLarge {
+                            limit_bytes: self.max_bytes,
+                        });
+                    }
+                    self.written = next;
+                    return Ok(Some(&self.scratch[..n]));
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if self.eof_marked {
+                        return Err(BodyDecodeError::InvalidGzip(format!(
+                            "invalid gzip body: unexpected EOF: {err}"
+                        )));
+                    }
+                    return Ok(None);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(BodyDecodeError::InvalidGzip(format!(
+                        "invalid gzip body: {err}"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Convenience helper feeding `compressed_chunk` and invoking `on_slice` for each bounded
+    /// `<= 64 KiB` decompressed slice without buffering the whole chunk's output.
+    pub fn drain_chunk(
+        &mut self,
+        compressed_chunk: &[u8],
+        mut on_slice: impl FnMut(&[u8]) -> Result<(), BodyDecodeError>,
+    ) -> Result<(), BodyDecodeError> {
+        self.push_input(compressed_chunk);
+        while let Some(slice) = self.pull_next()? {
+            on_slice(slice)?;
+        }
+        Ok(())
+    }
+
+    /// Marks EOF and drains any final `<= 64 KiB` decompressed slices, validating CRC32/ISIZE.
+    pub fn finish_drain(
+        mut self,
+        mut on_slice: impl FnMut(&[u8]) -> Result<(), BodyDecodeError>,
+    ) -> Result<usize, BodyDecodeError> {
+        self.mark_eof();
+        while let Some(slice) = self.pull_next()? {
+            on_slice(slice)?;
+        }
+        Ok(self.written)
+    }
+}
+
+/// Decodes gzip `bytes` in bounded `<= 64 KiB` pull slices enforcing `max_bytes` strictly byte-by-byte.
 pub fn decode_gzip_body(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, BodyDecodeError> {
     let mut out = Vec::with_capacity(bytes.len().min(max_bytes));
-    let mut dec = StreamingGzipDecoder::new(max_bytes, |chunk| {
-        out.extend_from_slice(chunk);
-        Ok(())
-    });
+    let mut dec = ChunkedGzipDecoder::new(max_bytes);
     for part in bytes.chunks(256 * 1024) {
-        dec.feed(part)?;
+        dec.drain_chunk(part, |slice| {
+            out.extend_from_slice(slice);
+            Ok(())
+        })?;
     }
-    let _ = dec.finish()?;
+    let _ = dec.finish_drain(|slice| {
+        out.extend_from_slice(slice);
+        Ok(())
+    })?;
     Ok(out)
 }
 

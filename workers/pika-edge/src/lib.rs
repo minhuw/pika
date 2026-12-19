@@ -169,17 +169,17 @@ impl ui::AssetFetchBackend for WorkerAssetsBackend {
 
 #[cfg(target_arch = "wasm32")]
 mod entrypoints {
-    use std::cell::RefCell;
     use std::collections::{BTreeSet, HashMap};
 
     use futures_util::StreamExt;
     use pika_backend::handlers::{
-        IngestBatchWire, map_ingest_core_error, pct_decode, resolve_staged_batch,
+        IngestBatchWire, StageLineValidator, ingest_core_err_json, pct_decode, resolve_staged_batch,
     };
     use pika_backend::jobs::JobMessage;
     use pika_backend::platform::{
         BodyDecodeError, ChunkedGzipDecoder, DO_MAX_COMMIT_BATCH_BYTES, DO_MAX_CONTROL_RPC_BYTES,
-        IsolateCaps, MAX_BATCH_RAW_BYTES, MAX_STAGE_LINE_RAW_BYTES,
+        GZIP_COMPRESSED_OVERHEAD_BYTES, IsolateCaps, MAX_BATCH_RAW_BYTES, MAX_STAGE_LINE_RAW_BYTES,
+        is_gzip_content_encoding,
     };
     use pika_backend::read::{
         EntriesQuery, ReadError, TurnsQuery, handle_session_entries_with_pin,
@@ -201,7 +201,7 @@ mod entrypoints {
     };
     use pika_backend::telemetry_api::{ServerTimingMetrics, resolve_req_id};
     use pika_core::catalog::ObjectIntentRow;
-    use pika_core::ingest::IngestPlan;
+    use pika_core::ingest::{IngestHeadQuery, IngestPlan};
     use pika_core::mem_cap::{IsolateRole, MemOpClass, current_heap_bytes, wasm_memory_mb};
     use pika_core::object_writer::BufferedObjectWriter;
     use pika_core::read_pin::{PreloadedTailChunks, ReadScope};
@@ -210,9 +210,12 @@ mod entrypoints {
         SessionMeta,
     };
     use pika_core::tokenizer::ParsedQuery;
-    use pika_core::traits::{Clock, IdGen};
+    use pika_core::traits::{Clock, IdGen, IntentSink, IntentUploadSink};
     use pika_core::util::base64_decode;
-    use pika_core::{CoreError, CoreResult, EngineConfig, staging_key, validate_uid};
+    use pika_core::{
+        CoreError, CoreResult, EngineConfig, MAX_BATCH_COVERING_SEGMENTS, MAX_INGEST_BATCH_STREAMS,
+        staging_key, validate_uid,
+    };
     use serde_json::json;
     use worker::{
         Context, Env, Headers, MessageBatch, MessageExt, Method, Request, RequestInit, Response,
@@ -302,10 +305,9 @@ mod entrypoints {
     }
 
     fn is_gzip_req(req: &Request) -> Result<bool> {
-        Ok(req
-            .headers()
-            .get("content-encoding")?
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip")))
+        Ok(is_gzip_content_encoding(
+            req.headers().get("content-encoding")?.as_deref(),
+        ))
     }
 
     async fn auth_node_rpc(
@@ -350,17 +352,47 @@ mod entrypoints {
         req_id: &str,
         intents: Vec<ObjectIntentRow>,
         max_resp_bytes: usize,
-    ) {
-        if !intents.is_empty() {
-            let _ = call_do_rpc::<_, serde_json::Value>(
-                stub,
-                uid,
-                req_id,
-                "/__internal/register-intents",
-                &RegisterIntentsReq { intents },
-                max_resp_bytes,
+    ) -> std::result::Result<(), (u16, String)> {
+        if intents.is_empty() {
+            return Ok(());
+        }
+        let _: serde_json::Value = call_do_rpc(
+            stub,
+            uid,
+            req_id,
+            "/__internal/register-intents",
+            &RegisterIntentsReq { intents },
+            max_resp_bytes,
+        )
+        .await?;
+        Ok(())
+    }
+
+    struct EdgeIntentSink<'a> {
+        stub: &'a Stub,
+        uid: &'a str,
+        req_id: &'a str,
+        max_resp_bytes: usize,
+    }
+
+    impl IntentSink for EdgeIntentSink<'_> {
+        async fn register_intents(
+            &self,
+            intents: &[ObjectIntentRow],
+        ) -> CoreResult<()> {
+            register_intents_rpc(
+                self.stub,
+                self.uid,
+                self.req_id,
+                intents.to_vec(),
+                self.max_resp_bytes,
             )
-            .await;
+            .await
+            .map_err(|(status, msg)| {
+                CoreError::ServiceUnavailable(format!(
+                    "register-intents RPC failed (HTTP {status}): {msg}"
+                ))
+            })
         }
     }
 
@@ -459,28 +491,39 @@ mod entrypoints {
         let now_ms = WasmClock.now_ms();
         let key = staging_key(uid, &WasmIdGen::default().next_ulid(now_ms));
         let is_gzip = is_gzip_req(&req)?;
-
-        let slab_pool = pika_core::object_writer::SlabPool::new(2);
-        let mut writer = BufferedObjectWriter::new(key.clone(), &slab_pool);
-        let mut hasher = StreamingSha256::new();
-        let mut raw_bytes = 0usize;
-        let pending_intents: RefCell<Vec<ObjectIntentRow>> = RefCell::new(Vec::new());
         let expires_at = now_ms.saturating_add(EngineConfig::default().intent_ttl_ms);
 
-        let on_upload_id = |k: &str, upload_id: &str| -> CoreResult<()> {
-            pending_intents.borrow_mut().push(ObjectIntentRow {
-                key: k.to_owned(),
-                upload_id: Some(upload_id.to_owned()),
-                expires_at,
-            });
-            Ok(())
+        let intent_sink = EdgeIntentSink {
+            stub,
+            uid,
+            req_id,
+            max_resp_bytes: 16 * 1024,
         };
+        // RFC-009 §6.1 4A.3: Register initial intent BEFORE uploading any bytes to R2,
+        // failing closed on RPC error.
+        if let Err(err) = intent_sink
+            .register_intents(&[ObjectIntentRow {
+                key: key.clone(),
+                upload_id: None,
+                expires_at,
+            }])
+            .await
+        {
+            return edge_ingest_core_err(&err, req_id);
+        }
+
+        let upload_sink = IntentUploadSink::new(&intent_sink, expires_at);
+        let mut writer = BufferedObjectWriter::with_global_pool(key.clone());
+        let mut hasher = StreamingSha256::new();
+        let mut validator = StageLineValidator::new(MAX_STAGE_LINE_RAW_BYTES);
 
         let Ok(mut stream) = req.stream() else {
             return json_err(400, req_id, "empty_body");
         };
 
         let mut gzip_dec = is_gzip.then(|| ChunkedGzipDecoder::new(MAX_STAGE_LINE_RAW_BYTES));
+        let mut compressed_bytes = 0usize;
+        let max_compressed = MAX_STAGE_LINE_RAW_BYTES + GZIP_COMPRESSED_OVERHEAD_BYTES;
         let mut stage_err: Option<(u16, String, Option<String>)> = None;
 
         'stream: while let Some(chunk_res) = stream.next().await {
@@ -488,52 +531,86 @@ mod entrypoints {
                 stage_err = Some((400, "stream_read_error".to_owned(), None));
                 break;
             };
+            if is_gzip {
+                compressed_bytes = compressed_bytes.saturating_add(part.len());
+                if compressed_bytes > max_compressed {
+                    stage_err = Some((413, "payload_too_large".to_owned(), None));
+                    break 'stream;
+                }
+            }
             for slice in part.chunks(256 * 1024) {
-                let decoded_buf;
-                let data: &[u8] = if let Some(ref mut dec) = gzip_dec {
-                    match dec.feed_chunk(slice) {
-                        Ok(d) => {
-                            decoded_buf = d;
-                            &decoded_buf
-                        }
-                        Err(e) => {
-                            let (st, code) = decode_gzip_err(e);
+                if let Some(ref mut dec) = gzip_dec {
+                    dec.push_input(slice);
+                    loop {
+                        let data = match dec.pull_next() {
+                            Ok(Some(d)) => d,
+                            Ok(None) => break,
+                            Err(e) => {
+                                let (st, code) = decode_gzip_err(e);
+                                stage_err = Some((st, code.to_owned(), None));
+                                break 'stream;
+                            }
+                        };
+                        if let Err(err) = validator.push_chunk(data) {
+                            let (st, code) = err.status_and_code();
                             stage_err = Some((st, code.to_owned(), None));
+                            break 'stream;
+                        }
+                        hasher.update(data);
+                        if let Err(err) = writer.write(&objs, data, &upload_sink).await {
+                            stage_err = Some((
+                                err.http_status(),
+                                "stage_failed".to_owned(),
+                                Some(err.to_string()),
+                            ));
                             break 'stream;
                         }
                     }
                 } else {
-                    if raw_bytes.saturating_add(slice.len()) > MAX_STAGE_LINE_RAW_BYTES {
-                        stage_err = Some((413, "payload_too_large".to_owned(), None));
+                    if let Err(err) = validator.push_chunk(slice) {
+                        let (st, code) = err.status_and_code();
+                        stage_err = Some((st, code.to_owned(), None));
                         break 'stream;
                     }
-                    slice
-                };
-                if !data.is_empty() {
-                    hasher.update(data);
-                    raw_bytes = raw_bytes.saturating_add(data.len());
-                    if let Err(err) = writer.write(&objs, data, &on_upload_id).await {
-                        stage_err = Some((err.http_status(), "stage_failed".to_owned(), Some(err.to_string())));
+                    hasher.update(slice);
+                    if let Err(err) = writer.write(&objs, slice, &upload_sink).await {
+                        stage_err = Some((
+                            err.http_status(),
+                            "stage_failed".to_owned(),
+                            Some(err.to_string()),
+                        ));
                         break 'stream;
                     }
                 }
             }
         }
         if stage_err.is_none()
-            && let Some(dec) = gzip_dec
+            && let Some(mut dec) = gzip_dec
         {
-            match dec.finish() {
-                Ok((_, tail)) if !tail.is_empty() => {
-                    hasher.update(&tail);
-                    raw_bytes = raw_bytes.saturating_add(tail.len());
-                    if let Err(err) = writer.write(&objs, &tail, &on_upload_id).await {
-                        stage_err = Some((err.http_status(), "stage_failed".to_owned(), Some(err.to_string())));
+            dec.mark_eof();
+            loop {
+                let data = match dec.pull_next() {
+                    Ok(Some(d)) => d,
+                    Ok(None) => break,
+                    Err(e) => {
+                        let (st, code) = decode_gzip_err(e);
+                        stage_err = Some((st, code.to_owned(), None));
+                        break;
                     }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    let (st, code) = decode_gzip_err(e);
+                };
+                if let Err(err) = validator.push_chunk(data) {
+                    let (st, code) = err.status_and_code();
                     stage_err = Some((st, code.to_owned(), None));
+                    break;
+                }
+                hasher.update(data);
+                if let Err(err) = writer.write(&objs, data, &upload_sink).await {
+                    stage_err = Some((
+                        err.http_status(),
+                        "stage_failed".to_owned(),
+                        Some(err.to_string()),
+                    ));
+                    break;
                 }
             }
         }
@@ -546,15 +623,131 @@ mod entrypoints {
             return json_val(status, req_id, &body);
         }
 
-        let mut intents = pending_intents.into_inner();
-        intents.push(ObjectIntentRow { key: key.clone(), upload_id: None, expires_at });
-        register_intents_rpc(stub, uid, req_id, intents, 16 * 1024).await;
-
-        if let Err(err) = writer.finish(&objs).await.map_err(CoreError::from) {
-            return json_val(err.http_status(), req_id, &json!({ "error": "stage_failed", "message": err.to_string() }));
+        let (needs_lf, wire_bytes) = match validator.finish() {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = writer.abort(&objs).await;
+                let (st, code) = err.status_and_code();
+                return json_err(st, req_id, code);
+            }
+        };
+        if needs_lf {
+            hasher.update(b"\n");
+            if let Err(err) = writer.write(&objs, b"\n", &upload_sink).await {
+                let _ = writer.abort(&objs).await;
+                return json_val(
+                    err.http_status(),
+                    req_id,
+                    &json!({ "error": "stage_failed", "message": err.to_string() }),
+                );
+            }
         }
 
-        json_val(200, req_id, &json!({ "stagedKey": key, "rawBytes": raw_bytes, "sha256": hasher.finish_hex() }))
+        if let Err(err) = writer.finish(&objs).await.map_err(CoreError::from) {
+            return json_val(
+                err.http_status(),
+                req_id,
+                &json!({ "error": "stage_failed", "message": err.to_string() }),
+            );
+        }
+
+        json_val(
+            200,
+            req_id,
+            &json!({
+                "stagedKey": key,
+                "rawBytes": wire_bytes,
+                "wireBytes": wire_bytes,
+                "sha256": hasher.finish_hex(),
+            }),
+        )
+    }
+
+    async fn fetch_ingest_heads_merged(
+        stub: &Stub,
+        uid: &str,
+        req_id: &str,
+        queries: Vec<IngestHeadQuery>,
+    ) -> std::result::Result<IngestPlan, (u16, serde_json::Value)> {
+        let mut merged = IngestPlan::default();
+        let mut stack: Vec<Vec<IngestHeadQuery>> = vec![queries];
+        let mut total_covering_segments = 0usize;
+
+        while let Some(chunk) = stack.pop() {
+            if chunk.is_empty() {
+                continue;
+            }
+            let req = IngestHeadsReq { streams: chunk.clone() };
+            match call_do_rpc::<_, IngestPlan>(
+                stub,
+                uid,
+                req_id,
+                "/__internal/ingest-heads",
+                &req,
+                256 * 1024,
+            )
+            .await
+            {
+                Ok(part) => {
+                    for sp in part.streams.values() {
+                        total_covering_segments =
+                            total_covering_segments.saturating_add(sp.covering_segments.len());
+                    }
+                    if total_covering_segments > MAX_BATCH_COVERING_SEGMENTS {
+                        return Err((
+                            413,
+                            json!({
+                                "error": "overlap_too_fragmented",
+                                "message": format!(
+                                    "batch covering segments {} exceed max {}",
+                                    total_covering_segments, MAX_BATCH_COVERING_SEGMENTS
+                                ),
+                            }),
+                        ));
+                    }
+                    merged.deleted_keys.extend(part.deleted_keys);
+                    merged.streams.extend(part.streams);
+                }
+                Err((413, raw_msg)) => {
+                    let parsed = serde_json::from_str::<serde_json::Value>(&raw_msg).ok();
+                    let code = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("error"))
+                        .and_then(|v| v.as_str());
+                    if code == Some("plan_split_required") && chunk.len() > 1 {
+                        let fit_count = parsed
+                            .as_ref()
+                            .and_then(|v| {
+                                v.get("fitCount")
+                                    .or_else(|| v.get("details").and_then(|d| d.get("fitCount")))
+                            })
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n as usize)
+                            .unwrap_or(0);
+                        let split_at = if fit_count == 0 {
+                            (chunk.len() / 2).max(1)
+                        } else {
+                            fit_count.clamp(1, chunk.len() - 1)
+                        };
+                        let (left, right) = chunk.split_at(split_at);
+                        stack.push(right.to_vec());
+                        stack.push(left.to_vec());
+                        continue;
+                    }
+                    if let Some(val) = parsed {
+                        return Err((413, val));
+                    }
+                    return Err((413, json!({ "error": raw_msg })));
+                }
+                Err((status, raw_msg)) => {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_msg) {
+                        return Err((status, val));
+                    }
+                    return Err((status, json!({ "error": raw_msg })));
+                }
+            }
+        }
+        Ok(merged)
     }
 
     async fn handle_edge_ingest_batch(
@@ -569,7 +762,7 @@ mod entrypoints {
             Err((status, _)) => return json_err(status, req_id, "unauthorized"),
         };
 
-        let Some((_permit, r2_sem)) = EDGE_CAPS.with(|c| {
+        let Some((mut permit, r2_sem)) = EDGE_CAPS.with(|c| {
             c.try_acquire(MemOpClass::EdgeIngestPrepare)
                 .ok()
                 .map(|p| (p, c.r2_fetch.clone()))
@@ -579,24 +772,31 @@ mod entrypoints {
 
         let is_gzip = is_gzip_req(&req)?;
 
-        // RFC-007 §3.1.2: Stream <= 256 KiB chunks through byte-by-byte 8 MiB raw cap!
+        // RFC-007 §3.1.2 / RFC-009 4A.1: Stream bounded <= 64 KiB pull slices through 8 MiB raw cap
+        // and compressed framing cap `8 MiB + 64 KiB`.
         let Ok(mut stream) = req.stream() else {
             return json_err(400, req_id, "empty_body");
         };
         let mut raw_body = Vec::new();
         let mut gzip_dec = is_gzip.then(|| ChunkedGzipDecoder::new(MAX_BATCH_RAW_BYTES));
+        let mut compressed_bytes = 0usize;
+        let max_compressed = MAX_BATCH_RAW_BYTES + GZIP_COMPRESSED_OVERHEAD_BYTES;
         while let Some(chunk_res) = stream.next().await {
             let Ok(part) = chunk_res else {
                 return json_err(400, req_id, "stream_read_error");
             };
             if let Some(ref mut dec) = gzip_dec {
+                compressed_bytes = compressed_bytes.saturating_add(part.len());
+                if compressed_bytes > max_compressed {
+                    return json_err(413, req_id, "payload_too_large");
+                }
                 for slice in part.chunks(256 * 1024) {
-                    match dec.feed_chunk(slice) {
-                        Ok(d) => raw_body.extend_from_slice(&d),
-                        Err(e) => {
-                            let (st, code) = decode_gzip_err(e);
-                            return json_err(st, req_id, code);
-                        }
+                    if let Err(e) = dec.drain_chunk(slice, |d| {
+                        raw_body.extend_from_slice(d);
+                        Ok(())
+                    }) {
+                        let (st, code) = decode_gzip_err(e);
+                        return json_err(st, req_id, code);
                     }
                 }
             } else {
@@ -607,21 +807,27 @@ mod entrypoints {
             }
         }
         if let Some(dec) = gzip_dec {
-            match dec.finish() {
-                Ok((_, tail)) => raw_body.extend_from_slice(&tail),
-                Err(e) => {
-                    let (st, code) = decode_gzip_err(e);
-                    return json_err(st, req_id, code);
-                }
+            if let Err(e) = dec.finish_drain(|d| {
+                raw_body.extend_from_slice(d);
+                Ok(())
+            }) {
+                let (st, code) = decode_gzip_err(e);
+                return json_err(st, req_id, code);
             }
         }
 
         let Ok(wire) = serde_json::from_slice::<IngestBatchWire>(&raw_body) else {
             return json_err(400, req_id, "invalid_json");
         };
+        // Drop raw_body immediately after JSON parse (`RFC-009` §6.1 `4A.4`).
+        drop(raw_body);
+
+        if wire.streams.len() > MAX_INGEST_BATCH_STREAMS {
+            return json_err(400, req_id, "batch_too_many_streams");
+        }
 
         let objs = R2Objects::new(env.bucket("PIKA_OBJECTS")?, r2_sem);
-        let (batch, _) = match resolve_staged_batch(&objs, uid, wire).await {
+        let (batch, _has_staged_lines) = match resolve_staged_batch(&objs, uid, wire).await {
             Ok(b) => b,
             Err(resp) => {
                 let mut hdrs = resp.headers;
@@ -635,40 +841,60 @@ mod entrypoints {
         let id_gen = WasmIdGen::default();
         let codec = StructuredZstdCodec;
 
-        // Stage 1: fetch compact IngestPlan from PikaDO (zero R2 access inside PikaDO).
+        // Stage 1: fetch budgeted/split IngestPlan from PikaDO (zero R2 access inside PikaDO).
         let heads_req = IngestHeadsReq::from_batch(&batch);
-        let plan: IngestPlan = match call_do_rpc(
-            stub, uid, req_id, "/__internal/ingest-heads", &heads_req, 256 * 1024,
-        )
-        .await
-        {
-            Ok(p) => p,
-            Err((status, msg)) => return json_err(status, req_id, &msg),
-        };
+        let plan: IngestPlan =
+            match fetch_ingest_heads_merged(stub, uid, req_id, heads_req.streams).await {
+                Ok(p) => p,
+                Err((status, body)) => return json_val(status, req_id, &body),
+            };
 
-        // Stage 2: run sans-I/O execute_ingest against R2 outside PikaDO.
-        let (prepared, intents) = match worker_prepare_ingest(
-            &engine_cfg, uid, &plan, &objs, &codec, &clock, &id_gen, &batch,
+        // Stage 2: run sans-I/O by-value execute_ingest against R2 outside PikaDO, registering
+        // intents via fail-closed async EdgeIntentSink BEFORE every R2 upload.
+        let intent_sink = EdgeIntentSink {
+            stub,
+            uid,
+            req_id,
+            max_resp_bytes: 16 * 1024,
+        };
+        let prepared = match worker_prepare_ingest(
+            &engine_cfg,
+            uid,
+            &plan,
+            &objs,
+            &codec,
+            &clock,
+            &id_gen,
+            batch,
+            &intent_sink,
+            Some(&mut permit),
         )
         .await
         {
-            Ok((pika_core::ingest::PrepareOutcome::Prepared(pb), intents)) => (pb, intents),
-            Ok((pika_core::ingest::PrepareOutcome::Conflict { key, length }, _)) => {
+            Ok(pika_core::ingest::PrepareOutcome::Prepared(pb)) => pb,
+            Ok(pika_core::ingest::PrepareOutcome::Conflict { key, length }) => {
                 return json_val(409, req_id, &json!({ "error": "conflict", "key": key, "length": length }));
             }
-            Ok((pika_core::ingest::PrepareOutcome::Gap { key, length }, _)) => {
+            Ok(pika_core::ingest::PrepareOutcome::Gap { key, length }) => {
                 return json_val(409, req_id, &json!({ "error": "gap", "key": key, "length": length }));
             }
             Err(e) => return edge_ingest_core_err(&e, req_id),
         };
 
-        register_intents_rpc(stub, uid, req_id, intents, 16 * 1024).await;
-
         let commit_rpc = CommitBatchRpc::from_prepared(
-            uid.to_owned(), node.node_id, node.name, Some(req_id.to_owned()), prepared,
+            uid.to_owned(),
+            node.node_id,
+            node.name,
+            Some(req_id.to_owned()),
+            prepared,
         );
         match call_do_rpc::<_, CommitBatchRpcResp>(
-            stub, uid, req_id, "/__internal/commit-batch", &commit_rpc, DO_MAX_COMMIT_BATCH_BYTES,
+            stub,
+            uid,
+            req_id,
+            "/__internal/commit-batch",
+            &commit_rpc,
+            DO_MAX_COMMIT_BATCH_BYTES,
         )
         .await
         {
@@ -680,7 +906,13 @@ mod entrypoints {
                 json_val(409, req_id, &json!({ "error": "gap", "key": key, "length": length }))
             }
             Ok(CommitBatchRpcResp::Reprepare) => json_err(409, req_id, "reprepare"),
-            Err((status, msg)) => json_err(status, req_id, &msg),
+            Err((status, msg)) => {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg) {
+                    json_val(status, req_id, &val)
+                } else {
+                    json_err(status, req_id, &msg)
+                }
+            }
         }
     }
 
@@ -877,8 +1109,8 @@ mod entrypoints {
         if matches!(e, CoreError::MemPoolBusy(_)) {
             return mem_pool_busy_stream_response(req_id);
         }
-        let (status, code) = map_ingest_core_error(e);
-        json_val(status, req_id, &json!({ "error": code, "message": e.to_string() }))
+        let (status, body) = ingest_core_err_json(e);
+        json_val(status, req_id, &body)
     }
 
     fn map_edge_read_err(e: ReadError, req_id: &str) -> Result<Response> {
@@ -1364,11 +1596,15 @@ mod entrypoints {
 
         let stub = env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?;
 
-        // RFC-007 Phase 2: Bulk R2 ingest pipelines run in EdgeWorker, NEVER inside PikaDO!
-        if req.method() == Method::Put && resolved.rel_path == "/api/node/ingest/stage-line" {
+        // RFC-007 Phase 2 / RFC-009 4A.3: Bulk R2 ingest pipelines run in EdgeWorker, NEVER inside PikaDO!
+        if req.method() == Method::Put
+            && resolved.rel_path.trim_end_matches('/') == "/api/node/ingest/stage-line"
+        {
             return handle_edge_stage_line(req, &env, &stub, &resolved.uid, &req_id).await;
         }
-        if req.method() == Method::Post && resolved.rel_path == "/api/node/ingest/batch" {
+        if req.method() == Method::Post
+            && resolved.rel_path.trim_end_matches('/') == "/api/node/ingest/batch"
+        {
             return handle_edge_ingest_batch(req, &env, &stub, &resolved.uid, &req_id).await;
         }
 
@@ -1472,7 +1708,13 @@ mod entrypoints {
                 continue;
             };
 
-            let job_out: std::result::Result<(Vec<ObjectIntentRow>, Option<JobCommitRpcReq>), ()> =
+            let intent_sink = EdgeIntentSink {
+                stub: &stub,
+                uid: &uid,
+                req_id: &req_id,
+                max_resp_bytes: 64 * 1024,
+            };
+            let job_out: std::result::Result<Option<JobCommitRpcReq>, ()> =
                 match begin {
                     JobBeginRpcResp::Quarantined { .. } | JobBeginRpcResp::CompletedInDo { .. } => {
                         msg.ack();
@@ -1482,7 +1724,10 @@ mod entrypoints {
                         worker_execute_sweep_gc(&objs, &caps, expired_intents, due)
                             .await
                             .map(|(_, ids)| {
-                                (Vec::new(), Some(JobCommitRpcReq::SweepGc { uid: uid.clone(), succeeded_retired_ids: ids }))
+                                Some(JobCommitRpcReq::SweepGc {
+                                    uid: uid.clone(),
+                                    succeeded_retired_ids: ids,
+                                })
                             })
                             .map_err(|_| ())
                     }
@@ -1496,32 +1741,55 @@ mod entrypoints {
                             }
                         }
                         worker_execute_seal(
-                            &engine_cfg, &uid, &plan, &objs, &codec, &clock, &id_gen, &caps,
+                            &engine_cfg,
+                            &uid,
+                            &plan,
+                            &objs,
+                            &codec,
+                            &clock,
+                            &id_gen,
+                            &caps,
+                            &intent_sink,
                         )
                         .await
                         .map_err(|_| ())
                     }
                     JobBeginRpcResp::FlushHot { plan, .. } => {
                         worker_execute_flush_hot(
-                            &engine_cfg, &uid, &plan, &objs, &codec, &clock, &id_gen, &caps,
+                            &engine_cfg,
+                            &uid,
+                            &plan,
+                            &objs,
+                            &codec,
+                            &clock,
+                            &id_gen,
+                            &caps,
+                            &intent_sink,
                         )
                         .await
                         .map_err(|_| ())
                     }
                     JobBeginRpcResp::CompactSplits { plan, .. } => {
                         worker_execute_compact_splits(
-                            &engine_cfg, &uid, &plan, &objs, &codec, &clock, &id_gen, &caps,
+                            &engine_cfg,
+                            &uid,
+                            &plan,
+                            &objs,
+                            &codec,
+                            &clock,
+                            &id_gen,
+                            &caps,
+                            &intent_sink,
                         )
                         .await
                         .map_err(|_| ())
                     }
                 };
 
-            let Ok((intents, Some(commit_req))) = job_out else {
+            let Ok(Some(commit_req)) = job_out else {
                 msg.retry();
                 continue;
             };
-            register_intents_rpc(&stub, &uid, &req_id, intents, 64 * 1024).await;
             let commit = call_do_rpc::<_, serde_json::Value>(
                 &stub, &uid, &req_id, "/__internal/job-commit", &commit_req, 64 * 1024,
             )

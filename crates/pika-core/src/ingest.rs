@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::catalog::{self, ObjectIntentRow, SegmentRow, TailChunkRow, TailLineInput};
 use crate::fold::{
@@ -10,19 +12,55 @@ use crate::fold::{
     fold_herder_lines, fold_session_lines,
 };
 use crate::gc;
+use crate::mem_cap::MemPermit;
+use crate::object_writer::BufferedObjectWriter;
 use crate::pdx::PdxStreamKind;
 use crate::pjl::{
-    LineIndexEntry, OverlapVerify, PJL_MAX_LINE_BYTES, PjlSegmentRef, decode_line_index,
-    encode_line_index, encode_pjl, verify_segments_overlap,
+    LineIndexEntry, OverlapVerify, PJL_MAX_LINE_BYTES, PjlSegmentRef, StreamingPjlWriter,
+    decode_line_index, encode_line_index, verify_segments_overlap,
 };
 use crate::pricing::PriceTable;
 use crate::reprice;
 use crate::traits::{
-    Clock, IdGen, MaybeSend, MaybeSync, Meta, MetaRead, MetaTx, Objects, ZstdCodec,
-    put_object_bytes,
+    Clock, IdGen, IntentSink, IntentUploadSink, Meta, MetaIntentSink, MetaRead, MetaTx, Objects,
+    ObjectsError, ZstdCodec,
 };
 use crate::util::serde_b64;
-use crate::{CoreError, CoreResult, EngineConfig, staging_key, validate_uid};
+use crate::{
+    CoreError, CoreResult, EngineConfig, MAX_COMMIT_BATCH_RPC_BYTES, MAX_INGEST_BATCH_STREAMS,
+    MAX_STAGED_LINES_PER_BATCH, tail_key, validate_uid,
+};
+
+const COMMIT_BATCH_ENVELOPE_MARGIN_BYTES: usize = 4 * 1024;
+const VERIFY_TAIL_OVERLAP_PAGE_LIMIT: usize = 8;
+
+#[derive(Default)]
+struct CountingWriter(usize);
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_serialized_len<T: Serialize + ?Sized>(val: &T) -> usize {
+    let mut w = CountingWriter(0);
+    let _ = serde_json::to_writer(&mut w, val);
+    w.0
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedLineRef {
+    pub staged_key: String,
+    pub raw_bytes: usize,
+    pub sha256: String,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,7 +71,7 @@ pub struct Batch {
     pub streams: Vec<StreamBatch>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamBatch {
     pub key: String,
@@ -42,6 +80,8 @@ pub struct StreamBatch {
     #[serde(default)]
     pub lines: Vec<String>,
     #[serde(default)]
+    pub staged_lines: Vec<StagedLineRef>,
+    #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
     pub meta: Option<Value>,
@@ -49,6 +89,22 @@ pub struct StreamBatch {
     pub goal_md: Option<String>,
     #[serde(default)]
     pub plan_md: Option<String>,
+}
+
+impl StreamBatch {
+    pub fn total_wire_bytes(&self) -> u64 {
+        let inline: u64 = self
+            .lines
+            .iter()
+            .map(|l| (l.len() as u64).saturating_add(1))
+            .sum();
+        let staged: u64 = self.staged_lines.iter().map(|s| s.raw_bytes as u64).sum();
+        inline.saturating_add(staged)
+    }
+
+    pub fn has_any_lines(&self) -> bool {
+        !self.lines.is_empty() || !self.staged_lines.is_empty()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -69,6 +125,10 @@ pub struct BatchResponse {
 pub struct VerifiedSealedOverlap {
     pub stream_key: String,
     pub sealed_len: u64,
+    #[serde(default)]
+    pub overlap_start: u64,
+    #[serde(default)]
+    pub overlap_end: u64,
     pub segment_objects: Vec<String>,
 }
 
@@ -82,7 +142,6 @@ pub struct PreparedChunk {
     pub staged_object: Option<String>,
     pub staged_bytes: u64,
     pub line_entries: Vec<LineIndexEntry>,
-    pub line_facts: Vec<TailLineFacts>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -121,6 +180,8 @@ pub struct IngestHeadQuery {
     pub offset: u64,
     #[serde(default = "default_true")]
     pub has_lines: bool,
+    #[serde(default)]
+    pub wire_bytes: u64,
 }
 
 fn default_true() -> bool {
@@ -136,14 +197,8 @@ pub struct StreamHeadPlan {
     pub sealed_len: i64,
     pub line_count: i64,
     pub sealed_seq: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TailChunkLineIndex {
-    pub start_off: i64,
-    #[serde(with = "serde_b64::vec")]
-    pub line_index: Vec<u8>,
+    #[serde(default)]
+    pub offset_exact_seq: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,7 +206,10 @@ pub struct TailChunkLineIndex {
 pub struct IngestStreamPlan {
     pub stream: Option<StreamHeadPlan>,
     pub covering_segments: Vec<SegmentRow>,
-    pub tail_chunks: Vec<TailChunkLineIndex>,
+    #[serde(default)]
+    pub queried_overlap_start: u64,
+    #[serde(default)]
+    pub queried_overlap_end: u64,
 }
 
 /// Sans-I/O Stage-1 snapshot produced by [`plan_ingest`] / [`plan_ingest_queries`] from `MetaRead`.
@@ -198,42 +256,47 @@ fn retire_chunk_objects(chunks: &[PreparedChunk], retired: &mut Vec<String>) {
     retired.extend(chunks.iter().filter_map(|c| c.staged_object.clone()));
 }
 
-fn stage_object_upload(
-    pending_intents: &mut Vec<ObjectIntentRow>,
-    staged_intent_keys: &mut Vec<String>,
-    pending_uploads: &mut Vec<(String, Vec<u8>)>,
-    key: String,
-    expires_at: i64,
-    bytes: Vec<u8>,
-) -> String {
-    pending_intents.push(ObjectIntentRow {
-        key: key.clone(),
-        upload_id: None,
-        expires_at,
-    });
-    staged_intent_keys.push(key.clone());
-    pending_uploads.push((key.clone(), bytes));
-    key
+fn is_overlap_covered(
+    prepared: &PreparedBatch,
+    stream_key: &str,
+    stream_offset: u64,
+    stream_end_off: u64,
+    sealed_len: u64,
+) -> bool {
+    let needed_end = stream_end_off.min(sealed_len);
+    prepared.verified_overlaps.iter().any(|v| {
+        v.stream_key == stream_key
+            && v.sealed_len == sealed_len
+            && v.overlap_start <= stream_offset
+            && v.overlap_end >= needed_end
+    })
 }
 
-fn is_overlap_covered(prepared: &PreparedBatch, stream_key: &str, sealed_len: u64) -> bool {
-    prepared
-        .verified_overlaps
-        .iter()
-        .any(|v| v.stream_key == stream_key && v.sealed_len == sealed_len)
-}
-
-fn validate_batch_syntax(
+pub fn validate_batch_syntax(
     cfg: &EngineConfig,
     uid: &str,
     batch: &Batch,
 ) -> CoreResult<Vec<(PdxStreamKind, String)>> {
     validate_uid(uid).map_err(|e| CoreError::BadRequest(e.to_string()))?;
 
+    if batch.streams.len() > MAX_INGEST_BATCH_STREAMS {
+        return Err(CoreError::BadRequest(format!(
+            "batch_too_many_streams: batch stream count {} exceeds max {}",
+            batch.streams.len(),
+            MAX_INGEST_BATCH_STREAMS
+        )));
+    }
+
+    let staging_prefix = format!("u/{uid}/staging/");
     let mut total_lines = 0usize;
-    let mut total_body_bytes = 0usize;
+    let mut total_inline_wire_bytes = 0usize;
+    let mut total_staged_lines = 0usize;
+
     for s in &batch.streams {
-        total_lines = total_lines.saturating_add(s.lines.len());
+        total_lines = total_lines
+            .saturating_add(s.lines.len())
+            .saturating_add(s.staged_lines.len());
+        total_staged_lines = total_staged_lines.saturating_add(s.staged_lines.len());
         for l in &s.lines {
             let wire = l
                 .len()
@@ -245,21 +308,45 @@ fn validate_batch_syntax(
                     s.key
                 )));
             }
-            total_body_bytes = total_body_bytes.saturating_add(wire);
+            total_inline_wire_bytes = total_inline_wire_bytes.saturating_add(wire);
         }
-        for (doc_field, doc) in [("goalMd", &s.goal_md), ("planMd", &s.plan_md)] {
-            if let Some(content) = doc {
-                if content.len() > catalog::HERDER_DOC_MAX_BYTES {
-                    return Err(CoreError::PayloadTooLarge(format!(
-                        "{doc_field} in {} ({} bytes) exceeds {} limit",
-                        s.key,
-                        content.len(),
-                        catalog::HERDER_DOC_MAX_BYTES
-                    )));
-                }
-                total_body_bytes = total_body_bytes.saturating_add(content.len());
+        for staged in &s.staged_lines {
+            if !staged.staged_key.starts_with(&staging_prefix)
+                || staged.staged_key[staging_prefix.len()..].is_empty()
+                || staged.staged_key[staging_prefix.len()..].contains('/')
+                || staged.raw_bytes == 0
+            {
+                return Err(CoreError::BadRequest(format!(
+                    "invalid_staged_line: invalid staged reference {}",
+                    staged.staged_key
+                )));
+            }
+            if staged.raw_bytes > PJL_MAX_LINE_BYTES {
+                return Err(CoreError::PayloadTooLarge(format!(
+                    "staged line in {} ({} bytes) exceeds {PJL_MAX_LINE_BYTES} limit",
+                    s.key, staged.raw_bytes
+                )));
             }
         }
+        // `goalMd`/`planMd` are bounded independently by `HERDER_DOC_MAX_BYTES` and excluded from
+        // inline line wire byte cap (`RFC-009` §6.1 `4A.1`).
+        for (doc_field, doc) in [("goalMd", &s.goal_md), ("planMd", &s.plan_md)] {
+            if let Some(content) = doc
+                && content.len() > catalog::HERDER_DOC_MAX_BYTES
+            {
+                return Err(CoreError::PayloadTooLarge(format!(
+                    "{doc_field} in {} ({} bytes) exceeds {} limit",
+                    s.key,
+                    content.len(),
+                    catalog::HERDER_DOC_MAX_BYTES
+                )));
+            }
+        }
+    }
+    if total_staged_lines > MAX_STAGED_LINES_PER_BATCH {
+        return Err(CoreError::BadRequest(format!(
+            "batch staged line count {total_staged_lines} exceeds max {MAX_STAGED_LINES_PER_BATCH}"
+        )));
     }
     if total_lines > cfg.max_batch_lines {
         return Err(CoreError::PayloadTooLarge(format!(
@@ -267,9 +354,9 @@ fn validate_batch_syntax(
             cfg.max_batch_lines
         )));
     }
-    if total_body_bytes > cfg.max_batch_bytes {
+    if total_inline_wire_bytes > cfg.max_batch_bytes {
         return Err(CoreError::PayloadTooLarge(format!(
-            "batch body {total_body_bytes} bytes exceeds max_batch_bytes ({})",
+            "batch inline wire bytes {total_inline_wire_bytes} exceeds max_batch_bytes ({})",
             cfg.max_batch_bytes
         )));
     }
@@ -291,6 +378,7 @@ fn validate_batch_syntax(
             )));
         };
         for l in &s.lines {
+            // Strictly reject embedded LF (`0x0a`); preserve CR (`0x0d`) verbatim (`4A.1`).
             if l.contains('\n') {
                 return Err(CoreError::BadRequest(format!(
                     "a line of {} contains a newline",
@@ -310,53 +398,190 @@ fn validate_batch_syntax(
 }
 
 /// Stage 1 (`plan_ingest_queries`, pure `MetaRead`, zero `Objects`):
-/// snapshots stream heads, covering segments, unsealed tail chunk line indexes, and
-/// `deleted_streams` tombstones for the requested stream keys.
+/// snapshots stream heads, covering sealed segments (with exact queried bounds), full-tail
+/// `LAG()` contiguity + 4-byte `offset_exact_seq`, and `deleted_streams` tombstones.
 pub fn plan_ingest_queries(
     r: &dyn MetaRead,
     stream_queries: &[IngestHeadQuery],
     max_rows: usize,
 ) -> CoreResult<IngestPlan> {
-    let check_keys: Vec<String> = stream_queries
-        .iter()
-        .take(max_rows)
-        .map(|q| q.key.clone())
-        .collect();
+    if stream_queries.len() > max_rows {
+        return Err(CoreError::PayloadTooLarge(format!(
+            "ingest-heads stream count {} exceeds limit {max_rows}",
+            stream_queries.len()
+        )));
+    }
+    let check_keys: Vec<String> = stream_queries.iter().map(|q| q.key.clone()).collect();
 
     let deleted_keys = catalog::filter_deleted_streams(r, &check_keys)?;
     let mut streams = BTreeMap::new();
-    for q in stream_queries.iter().take(max_rows) {
+    for q in stream_queries {
         if deleted_keys.contains(&q.key) || streams.contains_key(&q.key) {
             continue;
         }
         let row = catalog::get_stream_by_key(r, &q.key)?;
         let snap = match row {
             Some(sr) => {
-                let sealed_len_u64 = u64::try_from(sr.sealed_len).unwrap_or(0);
-                let cur_len_u64 = u64::try_from(sr.length).unwrap_or(0);
-                let covering_segments = if q.offset < sealed_len_u64 {
-                    catalog::list_segments_covering(r, sr.id, 0, sr.sealed_len)?
-                        .into_iter()
-                        .take(max_rows)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let tail_chunks = if q.has_lines
-                    && q.offset < cur_len_u64
-                    && q.offset >= sealed_len_u64
-                {
-                    catalog::list_tail_chunks_range(r, sr.id, sr.sealed_len, sr.length)?
-                        .into_iter()
-                        .take(max_rows)
-                        .map(|tc| TailChunkLineIndex {
-                            start_off: tc.start_off,
-                            line_index: tc.line_index,
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let sealed_len_u64 = u64::try_from(sr.sealed_len).map_err(|_| {
+                    CoreError::StorageInconsistency(format!(
+                        "key={}: negative sealed_len {}",
+                        q.key, sr.sealed_len
+                    ))
+                })?;
+                let cur_len_u64 = u64::try_from(sr.length).map_err(|_| {
+                    CoreError::StorageInconsistency(format!(
+                        "key={}: negative stream length {}",
+                        q.key, sr.length
+                    ))
+                })?;
+
+                let (covering_segments, queried_overlap_start, queried_overlap_end) =
+                    if q.has_lines && q.offset < sealed_len_u64 {
+                        let ov_start = q.offset;
+                        let ov_end = if q.wire_bytes > 0 {
+                            q.offset.saturating_add(q.wire_bytes).min(sealed_len_u64)
+                        } else {
+                            sealed_len_u64
+                        };
+                        let seg_limit = if max_rows == usize::MAX {
+                            None
+                        } else {
+                            Some(max_rows.saturating_add(1))
+                        };
+                        let segs = catalog::list_segments_covering(
+                            r,
+                            sr.id,
+                            i64::try_from(ov_start)?,
+                            i64::try_from(ov_end)?,
+                            seg_limit,
+                        )?;
+                        if max_rows != usize::MAX && segs.len() > max_rows {
+                            return Err(CoreError::PayloadTooLarge(format!(
+                                "overlap_too_fragmented: key={} covering segments exceed {max_rows}",
+                                q.key
+                            )));
+                        }
+                        (segs, ov_start, ov_end)
+                    } else {
+                        (Vec::new(), 0, 0)
+                    };
+
+                // Full-tail `LAG()` contiguity check + in-DO exact `offset_exact_seq` (`4A.1` #3).
+                let offset_exact_seq =
+                    if q.has_lines && q.offset >= sealed_len_u64 && q.offset < cur_len_u64 {
+                        let Some(target) = catalog::find_tail_chunk_covering_offset(
+                            r,
+                            sr.id,
+                            i64::try_from(q.offset)?,
+                        )?
+                        else {
+                            return Err(CoreError::StorageInconsistency(format!(
+                                "key={}: missing covering tail_chunk for offset {} in [{}, {})",
+                                q.key, q.offset, sealed_len_u64, cur_len_u64
+                            )));
+                        };
+                        let audit = catalog::audit_tail_contiguity_lag(
+                            r,
+                            sr.id,
+                            target.chunk_seq,
+                            sr.sealed_len,
+                        )?;
+                        let expected_total = sr
+                            .sealed_seq
+                            .checked_add(audit.total_tail_lines);
+                        if audit.chunk_count == 0
+                            || audit.bad_idx != 0
+                            || audit.bad_span != 0
+                            || audit.bad_first != 0
+                            || audit.bad_link != 0
+                            || audit.last_end != sr.length
+                            || expected_total != Some(sr.line_count)
+                        {
+                            return Err(CoreError::StorageInconsistency(format!(
+                                "key={}: tail_chunks contiguity audit failed (chunks={}, bad_idx={}, bad_span={}, bad_first={}, bad_link={}, last_end={}, stream_len={}, expected_lines={:?}, line_count={})",
+                                q.key,
+                                audit.chunk_count,
+                                audit.bad_idx,
+                                audit.bad_span,
+                                audit.bad_first,
+                                audit.bad_link,
+                                audit.last_end,
+                                sr.length,
+                                expected_total,
+                                sr.line_count
+                            )));
+                        }
+
+                        let target_start = u64::try_from(target.start_off).map_err(|_| {
+                            CoreError::StorageInconsistency(format!(
+                                "key={}: negative target chunk start_off {}",
+                                q.key, target.start_off
+                            ))
+                        })?;
+                        let target_end = u64::try_from(target.end_off).map_err(|_| {
+                            CoreError::StorageInconsistency(format!(
+                                "key={}: negative target chunk end_off {}",
+                                q.key, target.end_off
+                            ))
+                        })?;
+                        let expected_span = target_end.checked_sub(target_start).ok_or_else(|| {
+                            CoreError::StorageInconsistency(format!(
+                                "key={}: inverted target chunk span [{target_start}, {target_end})",
+                                q.key
+                            ))
+                        })?;
+                        let sealed_seq_u32 = u32::try_from(sr.sealed_seq).map_err(|_| {
+                            CoreError::StorageInconsistency(format!(
+                                "key={}: sealed_seq {} out of u32 range",
+                                q.key, sr.sealed_seq
+                            ))
+                        })?;
+                        let preceding_u32 = u32::try_from(audit.preceding_lines).map_err(|_| {
+                            CoreError::StorageInconsistency(format!(
+                                "key={}: preceding_lines {} out of u32 range",
+                                q.key, audit.preceding_lines
+                            ))
+                        })?;
+                        let mut cur_seq = sealed_seq_u32.checked_add(preceding_u32).ok_or_else(|| {
+                            CoreError::StorageInconsistency(format!(
+                                "key={}: tail seq overflow",
+                                q.key
+                            ))
+                        })?;
+                        let entries = decode_line_index(&target.line_index).map_err(|e| {
+                            CoreError::StorageInconsistency(format!(
+                                "key={}: corrupt target tail_chunk line_index: {e}",
+                                q.key
+                            ))
+                        })?;
+                        let mut cur_off = target_start;
+                        let mut sum_span = 0u64;
+                        let mut found = None;
+                        for entry in entries {
+                            if cur_off == q.offset {
+                                found = Some(cur_seq);
+                            }
+                            let wire = u64::from(entry.line_len) + 1;
+                            sum_span = sum_span.checked_add(wire).ok_or_else(|| {
+                                CoreError::StorageInconsistency(format!(
+                                    "key={}: target tail_chunk span overflow",
+                                    q.key
+                                ))
+                            })?;
+                            cur_off = cur_off.saturating_add(wire);
+                            cur_seq = cur_seq.saturating_add(1);
+                        }
+                        if sum_span != expected_span {
+                            return Err(CoreError::StorageInconsistency(format!(
+                                "key={}: target tail_chunk line_index sum {sum_span} != span {expected_span}",
+                                q.key
+                            )));
+                        }
+                        found
+                    } else {
+                        None
+                    };
+
                 IngestStreamPlan {
                     stream: Some(StreamHeadPlan {
                         id: sr.id,
@@ -365,9 +590,11 @@ pub fn plan_ingest_queries(
                         sealed_len: sr.sealed_len,
                         line_count: sr.line_count,
                         sealed_seq: sr.sealed_seq,
+                        offset_exact_seq,
                     }),
                     covering_segments,
-                    tail_chunks,
+                    queried_overlap_start,
+                    queried_overlap_end,
                 }
             }
             None => IngestStreamPlan::default(),
@@ -388,18 +615,76 @@ pub fn plan_ingest(r: &dyn MetaRead, batch: &Batch) -> CoreResult<IngestPlan> {
         .map(|s| IngestHeadQuery {
             key: s.key.clone(),
             offset: s.offset,
-            has_lines: !s.lines.is_empty(),
+            has_lines: s.has_any_lines(),
+            wire_bytes: s.total_wire_bytes(),
         })
         .collect();
     plan_ingest_queries(r, &stream_queries, usize::MAX)
 }
 
-/// Stage 2 (`execute_ingest`, pure `Objects` + CPU, zero `Meta`):
-/// validates syntax/limits, verifies sealed overlaps via `.pjl` Range reads, runs CPU-only
-/// `extract_line`, emits `ObjectIntentRow`s through `on_intents` BEFORE uploading staged/overflow
-/// objects, and returns [`PrepareOutcome`].
+fn upgrade_ingest_permit(
+    permit: &mut Option<&mut MemPermit>,
+    max_single_staged_bytes: usize,
+    inline_wire_bytes: usize,
+    accumulated_extracted_bytes: usize,
+) -> CoreResult<()> {
+    if let Some(p) = permit.as_deref_mut() {
+        let want = max_single_staged_bytes
+            .saturating_add(inline_wire_bytes)
+            .saturating_add(accumulated_extracted_bytes)
+            .saturating_add(20 * 1024 * 1024)
+            .clamp(24 * 1024 * 1024, 68 * 1024 * 1024);
+        p.try_upgrade_to(want)?;
+    }
+    Ok(())
+}
+
+struct PendingInlineStageChunk {
+    chunk_idx: usize,
+    line_start: usize,
+    line_end: usize,
+    start_off: u64,
+    start_seq: u32,
+}
+
+enum StagedSealedState {
+    None,
+    /// Staged-only stream starting at `s.offset < sealed_len`.
+    StagedOnly { sealed_len: u64, cur_len: u64 },
+    /// Mixed inline+staged stream where `inline_end_off < sealed_len`.
+    MixedAfterInline {
+        sealed_len: u64,
+        cur_len: u64,
+        expected_seq: u32,
+    },
+}
+
+struct Phase1StreamState {
+    prepared: PreparedStream,
+    raw_inline_lines: Vec<String>,
+    pending_inline_stage_chunks: Vec<PendingInlineStageChunk>,
+    staged_ref: Option<StagedLineRef>,
+    staged_off: u64,
+    staged_seq: u32,
+    staged_sealed: StagedSealedState,
+    deleted: bool,
+    existing_sealed_len: u64,
+}
+
+/// Stage 2 (`execute_ingest`, pure `Objects` + CPU, zero `Meta`, consuming `batch` by value):
+///
+/// Runs in two ordered phases (`RFC-009` §6.1 `4A.1`/`4A.2`/`4A.3`/`4A.4`):
+/// - **Phase 1 (Inline streams):** Validates syntax/caps/gaps/overlaps, extracts inline lines,
+///   verifies exact serialized JSON size of `CommitBatchRpc` (`<= 3 MiB`) BEFORE uploading any
+///   inline `tail/` `.pjl` objects, registers intents via async `&self` [`IntentSink`] BEFORE
+///   uploading, appends every `tail/` key to `staged_intent_keys`, and drops inline `lines` (`-8 MiB`).
+/// - **Phase 2 (Single staged line):** Runs 0-B `head_size` pre-check, streams the single staged
+///   object into a single exact-capacity `Vec<u8>` verifying SHA-256 + canonical `\n` + UTF-8,
+///   verifies any sealed overlap (deriving exact footer `base_seq`), extracts line facts, checks
+///   `inline_commit_bytes + staged_extracted_bytes <= 3 MiB` BEFORE registering/uploading the
+///   staged `tail/` `.pjl`, streams `&raw` through `StreamingPjlWriter`, and drops `raw`.
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_ingest<O, F>(
+pub async fn execute_ingest<O, I>(
     cfg: &EngineConfig,
     uid: &str,
     plan: &IngestPlan,
@@ -407,36 +692,107 @@ pub async fn execute_ingest<O, F>(
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    batch: &Batch,
-    on_intents: &F,
+    batch: Batch,
+    on_intents: &I,
+    mut permit: Option<&mut MemPermit>,
 ) -> CoreResult<PrepareOutcome>
 where
     O: Objects,
-    F: Fn(&[ObjectIntentRow]) -> CoreResult<()> + MaybeSend + MaybeSync,
+    I: IntentSink,
 {
-    let parsed_kinds = validate_batch_syntax(cfg, uid, batch)?;
+    let parsed_kinds = validate_batch_syntax(cfg, uid, &batch)?;
     let empty_snap = IngestStreamPlan::default();
 
-    // Validate kinds, early gaps, and Range-verify any sealed overlaps, while recording the
-    // true `start_seq` at `s.offset` for every stream (so staged `.pjl` footers carry exact seqs).
-    let mut verified_overlaps: Vec<VerifiedSealedOverlap> = Vec::new();
-    let mut stream_start_seqs: Vec<u32> = Vec::with_capacity(batch.streams.len());
-    for (s, (stream_kind, _)) in batch.streams.iter().zip(parsed_kinds.iter()) {
+    // Compute total non-deleted inline wire bytes and max staged size for batch staging + permit sizing.
+    let mut total_inline_wire_bytes = 0usize;
+    let mut max_single_staged_bytes = 0usize;
+    for s in &batch.streams {
         if plan.deleted_keys.contains(&s.key) {
-            stream_start_seqs.push(0);
             continue;
         }
-        let _ = stream_kind;
+        for l in &s.lines {
+            total_inline_wire_bytes = total_inline_wire_bytes.saturating_add(l.len() + 1);
+        }
+        for st in &s.staged_lines {
+            max_single_staged_bytes = max_single_staged_bytes.max(st.raw_bytes);
+        }
+    }
+    let batch_force_stage = total_inline_wire_bytes > cfg.max_batch_inline_bytes;
+    upgrade_ingest_permit(
+        &mut permit,
+        max_single_staged_bytes,
+        total_inline_wire_bytes,
+        0,
+    )?;
+
+    let now_ms = clock.now_ms();
+    let expires_at = now_ms + cfg.intent_ttl_ms;
+    let mut verified_overlaps: Vec<VerifiedSealedOverlap> = Vec::new();
+    let mut staged_intent_keys: Vec<String> = Vec::new();
+    let mut total_overflows = 0u64;
+    let mut commit_rpc_bytes: usize = COMMIT_BATCH_ENVELOPE_MARGIN_BYTES;
+    let mut accumulated_extracted_bytes: usize = 0;
+
+    let mut phase1_states: Vec<Phase1StreamState> = Vec::with_capacity(batch.streams.len());
+
+    // =========================================================================
+    // Phase 1: Validate heads/overlaps & extract ALL inline streams before any R2 upload.
+    // =========================================================================
+    for (s, (stream_kind, name)) in batch.streams.into_iter().zip(parsed_kinds) {
+        if plan.deleted_keys.contains(&s.key) {
+            let wire_total = s.total_wire_bytes();
+            let mut raw_wire_lens: Vec<u64> = s.lines.iter().map(|l| l.len() as u64 + 1).collect();
+            raw_wire_lens.extend(s.staged_lines.iter().map(|st| st.raw_bytes as u64));
+            let ps = PreparedStream {
+                key: s.key,
+                stream_kind,
+                kind_str: s.kind,
+                name,
+                offset: s.offset,
+                end_off: s.offset.saturating_add(wire_total),
+                meta_json: s.meta.as_ref().map(Value::to_string),
+                goal_md: None,
+                plan_md: None,
+                lines: Vec::new(),
+                raw_wire_lens,
+                chunks: Vec::new(),
+            };
+            let ps_len = json_serialized_len(&ps).saturating_add(1);
+            commit_rpc_bytes = commit_rpc_bytes.saturating_add(ps_len);
+            phase1_states.push(Phase1StreamState {
+                prepared: ps,
+                raw_inline_lines: Vec::new(),
+                pending_inline_stage_chunks: Vec::new(),
+                staged_ref: None,
+                staged_off: 0,
+                staged_seq: 0,
+                staged_sealed: StagedSealedState::None,
+                deleted: true,
+                existing_sealed_len: 0,
+            });
+            continue;
+        }
+
         let snap = plan.streams.get(&s.key).unwrap_or(&empty_snap);
-        match &snap.stream {
+        let has_lines = s.has_any_lines();
+        let inline_wire_total: u64 = s.lines.iter().map(|l| l.len() as u64 + 1).sum();
+        let inline_end_off = s
+            .offset
+            .checked_add(inline_wire_total)
+            .ok_or_else(|| CoreError::PayloadTooLarge("stream offset overflow".to_owned()))?;
+        let staged_ref = s.staged_lines.into_iter().next();
+
+        let mut existing_sealed_len = 0u64;
+        let mut staged_sealed = StagedSealedState::None;
+        let base_seq: u32 = match &snap.stream {
             None => {
                 if s.offset > 0 {
                     return Ok(PrepareOutcome::Gap {
-                        key: s.key.clone(),
+                        key: s.key,
                         length: 0,
                     });
                 }
-                stream_start_seqs.push(0);
+                0
             }
             Some(existing) => {
                 if existing.kind != s.kind {
@@ -448,136 +804,103 @@ where
                 let cur_len = u64::try_from(existing.length).unwrap_or(0);
                 if s.offset > cur_len {
                     return Ok(PrepareOutcome::Gap {
-                        key: s.key.clone(),
+                        key: s.key,
                         length: cur_len,
                     });
                 }
                 let sealed_len = u64::try_from(existing.sealed_len).unwrap_or(0);
+                existing_sealed_len = sealed_len;
                 let line_count_u32 = u32::try_from(existing.line_count).unwrap_or(0);
-                if s.offset < sealed_len && !s.lines.is_empty() {
-                    let slices: Vec<&[u8]> = s.lines.iter().map(String::as_bytes).collect();
-                    let seg_refs: Vec<PjlSegmentRef> = snap
-                        .covering_segments
-                        .iter()
-                        .map(PjlSegmentRef::try_from)
-                        .collect::<CoreResult<Vec<_>>>()?;
-                    match verify_segments_overlap(
-                        objs,
-                        &seg_refs,
-                        s.offset,
-                        sealed_len,
-                        &slices,
-                    )
-                    .await?
-                    {
-                        OverlapVerify::Conflict { .. } => {
-                            return Ok(PrepareOutcome::Conflict {
-                                key: s.key.clone(),
-                                length: cur_len,
-                            });
-                        }
-                        OverlapVerify::Matched {
-                            matched_lines,
-                            next_seq,
-                            ..
-                        } => {
-                            verified_overlaps.push(VerifiedSealedOverlap {
-                                stream_key: s.key.clone(),
-                                sealed_len,
-                                segment_objects: snap
-                                    .covering_segments
-                                    .iter()
-                                    .map(|seg| seg.object.clone())
-                                    .collect(),
-                            });
-                            let matched_u32 = u32::try_from(matched_lines).unwrap_or(0);
-                            stream_start_seqs.push(next_seq.saturating_sub(matched_u32));
-                        }
-                    }
-                } else if !s.lines.is_empty() && s.offset < cur_len {
-                    let mut cur_off = sealed_len;
-                    let mut cur_seq = u32::try_from(existing.sealed_seq).unwrap_or(0);
-                    let mut found_seq = None;
-                    'tc_loop: for tc in &snap.tail_chunks {
-                        let tc_start = u64::try_from(tc.start_off).unwrap_or(0);
-                        if tc_start != cur_off {
-                            break;
-                        }
-                        for entry in decode_line_index(&tc.line_index)? {
-                            if cur_off == s.offset {
-                                found_seq = Some(cur_seq);
-                                break 'tc_loop;
+
+                if s.offset < sealed_len && has_lines {
+                    if !s.lines.is_empty() {
+                        let slices: Vec<&[u8]> = s.lines.iter().map(String::as_bytes).collect();
+                        let seg_refs: Vec<PjlSegmentRef> = snap
+                            .covering_segments
+                            .iter()
+                            .map(PjlSegmentRef::try_from)
+                            .collect::<CoreResult<Vec<_>>>()?;
+                        match verify_segments_overlap(
+                            objs,
+                            &seg_refs,
+                            s.offset,
+                            sealed_len,
+                            &slices,
+                        )
+                        .await?
+                        {
+                            OverlapVerify::Conflict { .. } => {
+                                return Ok(PrepareOutcome::Conflict {
+                                    key: s.key,
+                                    length: cur_len,
+                                });
                             }
-                            cur_off = cur_off.saturating_add(u64::from(entry.line_len) + 1);
-                            cur_seq = cur_seq.saturating_add(1);
+                            OverlapVerify::Matched {
+                                matched_lines,
+                                next_off,
+                                next_seq,
+                            } => {
+                                let matched_u32 = u32::try_from(matched_lines).unwrap_or(0);
+                                let computed_base = next_seq.saturating_sub(matched_u32);
+                                if staged_ref.is_some() && inline_end_off < sealed_len {
+                                    // Mixed overlap: staged line also starts inside sealed range.
+                                    if next_off != inline_end_off {
+                                        return Ok(PrepareOutcome::Conflict {
+                                            key: s.key,
+                                            length: cur_len,
+                                        });
+                                    }
+                                    staged_sealed = StagedSealedState::MixedAfterInline {
+                                        sealed_len,
+                                        cur_len,
+                                        expected_seq: next_seq,
+                                    };
+                                } else {
+                                    let vo = VerifiedSealedOverlap {
+                                        stream_key: s.key.clone(),
+                                        sealed_len,
+                                        overlap_start: snap.queried_overlap_start,
+                                        overlap_end: snap.queried_overlap_end,
+                                        segment_objects: snap
+                                            .covering_segments
+                                            .iter()
+                                            .map(|seg| seg.object.clone())
+                                            .collect(),
+                                    };
+                                    commit_rpc_bytes = commit_rpc_bytes
+                                        .saturating_add(json_serialized_len(&vo).saturating_add(1));
+                                    verified_overlaps.push(vo);
+                                }
+                                computed_base
+                            }
                         }
+                    } else {
+                        // Staged-only overlap (`s.lines.is_empty() && staged_ref.is_some()`):
+                        // Defer footer-derived `base_seq` computation to Phase 2 (never passing
+                        // empty `&[]` to `verify_segments_overlap`).
+                        staged_sealed = StagedSealedState::StagedOnly {
+                            sealed_len,
+                            cur_len,
+                        };
+                        0
                     }
-                    if found_seq.is_none() && cur_off == s.offset {
-                        found_seq = Some(cur_seq);
-                    }
-                    let Some(exact_seq) = found_seq else {
+                } else if has_lines && s.offset < cur_len {
+                    let Some(exact_seq) = existing.offset_exact_seq else {
                         return Ok(PrepareOutcome::Conflict {
-                            key: s.key.clone(),
+                            key: s.key,
                             length: cur_len,
                         });
                     };
-                    stream_start_seqs.push(exact_seq);
+                    exact_seq
                 } else {
-                    stream_start_seqs.push(line_count_u32);
+                    line_count_u32
                 }
             }
-        }
-    }
+        };
 
-    // Compute total non-deleted stream wire bytes for batch staging threshold.
-    let mut total_stream_wire_bytes = 0usize;
-    for s in &batch.streams {
-        if plan.deleted_keys.contains(&s.key) {
-            continue;
-        }
-        for l in &s.lines {
-            total_stream_wire_bytes = total_stream_wire_bytes.saturating_add(l.len() + 1);
-        }
-    }
-    let batch_force_stage = total_stream_wire_bytes > cfg.max_batch_inline_bytes;
-
-    let now_ms = clock.now_ms();
-    let expires_at = now_ms + cfg.intent_ttl_ms;
-    let mut pending_intents: Vec<ObjectIntentRow> = Vec::new();
-    let mut pending_uploads: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut staged_intent_keys: Vec<String> = Vec::new();
-    let mut total_overflows = 0u64;
-
-    let mut prepared_streams = Vec::with_capacity(batch.streams.len());
-    for ((s, (stream_kind, name)), base_seq) in batch
-        .streams
-        .iter()
-        .zip(parsed_kinds)
-        .zip(stream_start_seqs)
-    {
-        if plan.deleted_keys.contains(&s.key) {
-            let wire_total: u64 = s.lines.iter().map(|l| l.len() as u64 + 1).sum();
-            prepared_streams.push(PreparedStream {
-                key: s.key.clone(),
-                stream_kind,
-                kind_str: s.kind.clone(),
-                name,
-                offset: s.offset,
-                end_off: s.offset.saturating_add(wire_total),
-                meta_json: s.meta.as_ref().map(Value::to_string),
-                goal_md: None,
-                plan_md: None,
-                lines: Vec::new(),
-                raw_wire_lens: s.lines.iter().map(|l| l.len() as u64 + 1).collect(),
-                chunks: Vec::new(),
-            });
-            continue;
-        }
-
-        // Extract lines (outside Meta::tx) using exact `base_seq` computed at `s.offset` so both
-        // `TailLineFacts` and staged `.pjl` footers carry accurate line sequence numbers.
+        // Extract inline lines.
         let mut cur_off = s.offset;
-        let mut stream_wire_bytes = 0usize;
+        let mut stream_inline_wire_bytes = 0usize;
         let mut extracted_lines = Vec::with_capacity(s.lines.len());
         let mut raw_wire_lens = Vec::with_capacity(s.lines.len());
         let mut line_entries = Vec::with_capacity(s.lines.len());
@@ -585,7 +908,7 @@ where
 
         for (i, raw_line) in s.lines.iter().enumerate() {
             let wire = raw_line.len() + 1;
-            stream_wire_bytes = stream_wire_bytes.saturating_add(wire);
+            stream_inline_wire_bytes = stream_inline_wire_bytes.saturating_add(wire);
             raw_wire_lens.push(wire as u64);
             let tentative_seq = base_seq.saturating_add(u32::try_from(i).unwrap_or(0));
             let ext = extract_line(stream_kind, tentative_seq, cur_off, raw_line, cfg);
@@ -601,9 +924,12 @@ where
         }
 
         let stream_force_stage =
-            batch_force_stage || stream_wire_bytes > cfg.max_stream_inline_bytes;
+            batch_force_stage || stream_inline_wire_bytes > cfg.max_stream_inline_bytes;
 
         let mut chunks = Vec::new();
+        let mut pending_inline_stage_chunks = Vec::new();
+        let mut reserved_intent_bytes = 0usize;
+
         if !s.lines.is_empty() {
             let tail_inputs: Vec<TailLineInput<'_>> = s
                 .lines
@@ -616,46 +942,33 @@ where
                     fact_bytes: fact_b.as_slice(),
                 })
                 .collect();
-            let planned = catalog::plan_tail_chunk_splits(s.offset, 0, &tail_inputs)?;
+            let planned =
+                catalog::plan_tail_chunk_splits(s.offset, 0, &tail_inputs, stream_force_stage)?;
 
             let mut line_cursor = 0usize;
             for pc in planned {
                 let end_cursor = line_cursor + pc.line_count;
                 let chunk_entries = line_entries[line_cursor..end_cursor].to_vec();
-                let chunk_facts: Vec<TailLineFacts> = extracted_lines[line_cursor..end_cursor]
-                    .iter()
-                    .map(|e| e.facts.clone())
-                    .collect();
                 let needs_stage = stream_force_stage || pc.needs_staging;
                 if needs_stage {
-                    let ulid = id_gen.next_ulid(now_ms);
-                    let raw_slices: Vec<&[u8]> = s.lines[line_cursor..end_cursor]
-                        .iter()
-                        .map(String::as_bytes)
-                        .collect();
-                    let pjl_bytes = encode_pjl(
-                        codec,
-                        pc.start_off,
-                        base_seq.saturating_add(u32::try_from(line_cursor).unwrap_or(0)),
-                        &raw_slices,
-                    )?;
-                    let staged_bytes = u64::try_from(pjl_bytes.len())?;
-                    let stg_key = stage_object_upload(
-                        &mut pending_intents,
-                        &mut staged_intent_keys,
-                        &mut pending_uploads,
-                        staging_key(uid, &ulid),
-                        expires_at,
-                        pjl_bytes,
-                    );
+                    let chunk_idx = chunks.len();
+                    let placeholder_key = tail_key(uid, "01ZZZZZZZZZZZZZZZZZZZZZZZZ");
+                    reserved_intent_bytes =
+                        reserved_intent_bytes.saturating_add(placeholder_key.len() + 4);
                     chunks.push(PreparedChunk {
                         start_off: pc.start_off,
                         end_off: pc.end_off,
                         inline_bytes: None,
-                        staged_object: Some(stg_key),
-                        staged_bytes,
+                        staged_object: Some(placeholder_key),
+                        staged_bytes: 0,
                         line_entries: chunk_entries,
-                        line_facts: chunk_facts,
+                    });
+                    pending_inline_stage_chunks.push(PendingInlineStageChunk {
+                        chunk_idx,
+                        line_start: line_cursor,
+                        line_end: end_cursor,
+                        start_off: pc.start_off,
+                        start_seq: base_seq.saturating_add(u32::try_from(line_cursor).unwrap_or(0)),
                     });
                 } else {
                     chunks.push(PreparedChunk {
@@ -665,43 +978,393 @@ where
                         staged_object: None,
                         staged_bytes: 0,
                         line_entries: chunk_entries,
-                        line_facts: chunk_facts,
                     });
                 }
                 line_cursor = end_cursor;
             }
         }
 
-        prepared_streams.push(PreparedStream {
-            key: s.key.clone(),
+        let staged_seq = base_seq.saturating_add(u32::try_from(s.lines.len()).unwrap_or(0));
+        let ps = PreparedStream {
+            key: s.key,
             stream_kind,
-            kind_str: s.kind.clone(),
+            kind_str: s.kind,
             name,
             offset: s.offset,
             end_off: cur_off,
             meta_json: s.meta.as_ref().map(Value::to_string),
-            goal_md: s.goal_md.clone(),
-            plan_md: s.plan_md.clone(),
+            goal_md: s.goal_md,
+            plan_md: s.plan_md,
             lines: extracted_lines,
             raw_wire_lens,
             chunks,
+        };
+        let ps_json_len = json_serialized_len(&ps)
+            .saturating_add(reserved_intent_bytes)
+            .saturating_add(1);
+        commit_rpc_bytes = commit_rpc_bytes.saturating_add(ps_json_len);
+        accumulated_extracted_bytes = accumulated_extracted_bytes.saturating_add(ps_json_len);
+
+        // Enforce `<= MAX_COMMIT_BATCH_RPC_BYTES` (`3 MiB`) BEFORE uploading any inline objects!
+        if commit_rpc_bytes > MAX_COMMIT_BATCH_RPC_BYTES {
+            return Err(CoreError::PayloadTooLarge(format!(
+                "batch_commit_too_large: commit-batch payload {commit_rpc_bytes} exceeds {MAX_COMMIT_BATCH_RPC_BYTES} limit"
+            )));
+        }
+
+        phase1_states.push(Phase1StreamState {
+            prepared: ps,
+            raw_inline_lines: s.lines,
+            pending_inline_stage_chunks,
+            staged_ref,
+            staged_off: cur_off,
+            staged_seq,
+            staged_sealed,
+            deleted: false,
+            existing_sealed_len,
         });
     }
 
-    if !pending_intents.is_empty() {
-        on_intents(&pending_intents)?;
-        let intent_exp = clock.now_ms() + cfg.intent_ttl_ms;
-        let upload_sink = |key: &str, upload_id: &str| -> CoreResult<()> {
-            on_intents(&[ObjectIntentRow {
-                key: key.to_owned(),
-                upload_id: Some(upload_id.to_owned()),
-                expires_at: intent_exp,
-            }])
-        };
-        for (key, data) in pending_uploads {
-            put_object_bytes(objs, &key, data, &upload_sink).await?;
+    upgrade_ingest_permit(
+        &mut permit,
+        max_single_staged_bytes,
+        total_inline_wire_bytes,
+        accumulated_extracted_bytes,
+    )?;
+
+    // Upload any Phase-1 inline `tail/` objects (registering intents BEFORE upload via `IntentSink`)
+    // and immediately drop every stream's `raw_inline_lines` (freeing up to 8 MiB before Phase 2!).
+    let upload_sink = IntentUploadSink::new(on_intents, expires_at);
+    for st in &mut phase1_states {
+        for pc in st.pending_inline_stage_chunks.drain(..) {
+            let ulid = id_gen.next_ulid(now_ms);
+            let key = tail_key(uid, &ulid);
+            on_intents
+                .register_intents(&[ObjectIntentRow {
+                    key: key.clone(),
+                    upload_id: None,
+                    expires_at,
+                }])
+                .await?;
+            let mut writer = StreamingPjlWriter::new(
+                BufferedObjectWriter::with_global_pool(key.clone()),
+                pc.start_off,
+                pc.start_seq,
+            );
+            let upload_res: CoreResult<u64> = async {
+                for line in &st.raw_inline_lines[pc.line_start..pc.line_end] {
+                    writer
+                        .push_line(objs, codec, line.as_bytes(), &upload_sink)
+                        .await?;
+                }
+                let (written, _end_off, _cnt) = writer.finish(objs, codec, &upload_sink).await?;
+                Ok(written)
+            }
+            .await;
+            let written = match upload_res {
+                Ok(w) => w,
+                Err(e) => {
+                    return Err(e);
+                }
+            };
+            staged_intent_keys.push(key.clone());
+            let chunk = &mut st.prepared.chunks[pc.chunk_idx];
+            chunk.staged_object = Some(key);
+            chunk.staged_bytes = written;
         }
+        // Drop inline raw strings immediately before Phase 2.
+        st.raw_inline_lines = Vec::new();
     }
+
+    // =========================================================================
+    // Phase 2: Stream single allowed staged line (0-B head check -> exact Vec ->
+    // verify SHA-256/canonical `\n`/UTF-8 -> sealed overlap -> extract -> budget
+    // check BEFORE `tail/` upload -> stream `&raw` into `StreamingPjlWriter` -> drop).
+    // =========================================================================
+    for st in &mut phase1_states {
+        if st.deleted {
+            continue;
+        }
+        let Some(staged) = st.staged_ref.take() else {
+            continue;
+        };
+
+        let actual_size = match objs.head_size(&staged.staged_key).await {
+            Ok(sz) => sz,
+            Err(ObjectsError::NotFound(_)) => {
+                return Err(CoreError::NotFound(format!(
+                    "staged_line_not_found: {}",
+                    staged.staged_key
+                )));
+            }
+            Err(e) => return Err(CoreError::from(e)),
+        };
+        if actual_size == 0 || actual_size > PJL_MAX_LINE_BYTES as u64 {
+            return Err(CoreError::PayloadTooLarge(format!(
+                "staged line {} size {actual_size} exceeds {PJL_MAX_LINE_BYTES} limit",
+                staged.staged_key
+            )));
+        }
+        if actual_size != staged.raw_bytes as u64 {
+            return Err(CoreError::Conflict(format!(
+                "staged_line_mismatch: {} head_size {actual_size} != declared {}",
+                staged.staged_key, staged.raw_bytes
+            )));
+        }
+
+        upgrade_ingest_permit(
+            &mut permit,
+            staged.raw_bytes,
+            0, // Phase-1 inline lines already dropped!
+            accumulated_extracted_bytes,
+        )?;
+
+        let mut raw = Vec::with_capacity(staged.raw_bytes);
+        let mut hasher = Sha256::new();
+        let mut stream_overflow = false;
+        let stream_res = objs
+            .get_range_stream(&staged.staged_key, 0, actual_size, &mut |chunk| {
+                if raw.len().saturating_add(chunk.len()) > staged.raw_bytes {
+                    stream_overflow = true;
+                    anyhow::bail!("staged object grew beyond head_size");
+                }
+                hasher.update(chunk);
+                raw.extend_from_slice(chunk);
+                Ok(())
+            })
+            .await;
+        match stream_res {
+            Ok(()) => {}
+            Err(ObjectsError::NotFound(_)) => {
+                return Err(CoreError::NotFound(format!(
+                    "staged_line_not_found: {}",
+                    staged.staged_key
+                )));
+            }
+            Err(e) if stream_overflow => {
+                return Err(CoreError::Conflict(format!(
+                    "staged_line_mismatch: {}: {e}",
+                    staged.staged_key
+                )));
+            }
+            Err(e) => return Err(CoreError::from(e)),
+        }
+
+        if raw.len() != staged.raw_bytes || hex::encode(hasher.finalize()) != staged.sha256 {
+            return Err(CoreError::Conflict(format!(
+                "staged_line_mismatch: {}",
+                staged.staged_key
+            )));
+        }
+        if !raw.ends_with(b"\n") || raw[..raw.len() - 1].contains(&b'\n') {
+            return Err(CoreError::BadRequest(format!(
+                "invalid_staged_line: {} must end with a single LF and contain no embedded LF",
+                staged.staged_key
+            )));
+        }
+        let line_content_bytes = &raw[..raw.len() - 1];
+        let line_str = std::str::from_utf8(line_content_bytes).map_err(|_| {
+            CoreError::BadRequest(format!("invalid_staged_utf8: {}", staged.staged_key))
+        })?;
+
+        let snap = plan.streams.get(&st.prepared.key).unwrap_or(&empty_snap);
+        let staged_seq: u32 = match st.staged_sealed {
+            StagedSealedState::None => st.staged_seq,
+            StagedSealedState::StagedOnly {
+                sealed_len,
+                cur_len,
+            } => {
+                let seg_refs: Vec<PjlSegmentRef> = snap
+                    .covering_segments
+                    .iter()
+                    .map(PjlSegmentRef::try_from)
+                    .collect::<CoreResult<Vec<_>>>()?;
+                match verify_segments_overlap(
+                    objs,
+                    &seg_refs,
+                    st.staged_off,
+                    sealed_len,
+                    &[line_content_bytes],
+                )
+                .await?
+                {
+                    OverlapVerify::Conflict { .. } => {
+                        return Ok(PrepareOutcome::Conflict {
+                            key: st.prepared.key.clone(),
+                            length: cur_len,
+                        });
+                    }
+                    OverlapVerify::Matched {
+                        matched_lines,
+                        next_seq,
+                        ..
+                    } => {
+                        if matched_lines != 1 {
+                            return Ok(PrepareOutcome::Conflict {
+                                key: st.prepared.key.clone(),
+                                length: cur_len,
+                            });
+                        }
+                        let vo = VerifiedSealedOverlap {
+                            stream_key: st.prepared.key.clone(),
+                            sealed_len,
+                            overlap_start: snap.queried_overlap_start,
+                            overlap_end: snap.queried_overlap_end,
+                            segment_objects: snap
+                                .covering_segments
+                                .iter()
+                                .map(|seg| seg.object.clone())
+                                .collect(),
+                        };
+                        commit_rpc_bytes = commit_rpc_bytes
+                            .saturating_add(json_serialized_len(&vo).saturating_add(1));
+                        verified_overlaps.push(vo);
+                        next_seq.saturating_sub(1)
+                    }
+                }
+            }
+            StagedSealedState::MixedAfterInline {
+                sealed_len,
+                cur_len,
+                expected_seq,
+            } => {
+                let seg_refs: Vec<PjlSegmentRef> = snap
+                    .covering_segments
+                    .iter()
+                    .map(PjlSegmentRef::try_from)
+                    .collect::<CoreResult<Vec<_>>>()?;
+                match verify_segments_overlap(
+                    objs,
+                    &seg_refs,
+                    st.staged_off,
+                    sealed_len,
+                    &[line_content_bytes],
+                )
+                .await?
+                {
+                    OverlapVerify::Conflict { .. } => {
+                        return Ok(PrepareOutcome::Conflict {
+                            key: st.prepared.key.clone(),
+                            length: cur_len,
+                        });
+                    }
+                    OverlapVerify::Matched {
+                        matched_lines,
+                        next_seq,
+                        ..
+                    } => {
+                        if matched_lines != 1 || next_seq != expected_seq.saturating_add(1) {
+                            return Ok(PrepareOutcome::Conflict {
+                                key: st.prepared.key.clone(),
+                                length: cur_len,
+                            });
+                        }
+                        let vo = VerifiedSealedOverlap {
+                            stream_key: st.prepared.key.clone(),
+                            sealed_len,
+                            overlap_start: snap.queried_overlap_start,
+                            overlap_end: snap.queried_overlap_end,
+                            segment_objects: snap
+                                .covering_segments
+                                .iter()
+                                .map(|seg| seg.object.clone())
+                                .collect(),
+                        };
+                        commit_rpc_bytes = commit_rpc_bytes
+                            .saturating_add(json_serialized_len(&vo).saturating_add(1));
+                        verified_overlaps.push(vo);
+                        expected_seq
+                    }
+                }
+            }
+        };
+
+        let staged_end_off = st
+            .staged_off
+            .checked_add(raw.len() as u64)
+            .ok_or_else(|| CoreError::PayloadTooLarge("stream offset overflow".to_owned()))?;
+        let ext = extract_line(st.prepared.stream_kind, staged_seq, st.staged_off, line_str, cfg);
+        total_overflows = total_overflows.saturating_add(ext.tool_call_part_overflows);
+        let entry = LineIndexEntry::from_line(line_content_bytes)?;
+
+        let fully_sealed_covered = staged_end_off <= st.existing_sealed_len;
+        let placeholder_key = (!fully_sealed_covered)
+            .then(|| tail_key(uid, "01ZZZZZZZZZZZZZZZZZZZZZZZZ"));
+        let placeholder_chunk = PreparedChunk {
+            start_off: st.staged_off,
+            end_off: staged_end_off,
+            inline_bytes: None,
+            staged_object: placeholder_key.clone(),
+            staged_bytes: 0,
+            line_entries: vec![entry],
+        };
+        let staged_extracted_bytes = json_serialized_len(&ext)
+            .saturating_add(json_serialized_len(&placeholder_chunk))
+            .saturating_add(placeholder_key.as_ref().map_or(0, |k| k.len() + 4))
+            .saturating_add(32);
+
+        // Enforce `<= MAX_COMMIT_BATCH_RPC_BYTES` (`3 MiB`) BEFORE registering/uploading `tail/`!
+        if commit_rpc_bytes.saturating_add(staged_extracted_bytes) > MAX_COMMIT_BATCH_RPC_BYTES {
+            drop(raw);
+            return Err(CoreError::PayloadTooLarge(format!(
+                "batch_commit_too_large: commit-batch payload {} exceeds {MAX_COMMIT_BATCH_RPC_BYTES} limit",
+                commit_rpc_bytes.saturating_add(staged_extracted_bytes)
+            )));
+        }
+        commit_rpc_bytes = commit_rpc_bytes.saturating_add(staged_extracted_bytes);
+        accumulated_extracted_bytes =
+            accumulated_extracted_bytes.saturating_add(staged_extracted_bytes);
+
+        let chunk = if fully_sealed_covered {
+            PreparedChunk {
+                start_off: st.staged_off,
+                end_off: staged_end_off,
+                inline_bytes: None,
+                staged_object: None,
+                staged_bytes: 0,
+                line_entries: vec![entry],
+            }
+        } else {
+            let ulid = id_gen.next_ulid(now_ms);
+            let key = tail_key(uid, &ulid);
+            on_intents
+                .register_intents(&[ObjectIntentRow {
+                    key: key.clone(),
+                    upload_id: None,
+                    expires_at,
+                }])
+                .await?;
+            let mut writer = StreamingPjlWriter::new(
+                BufferedObjectWriter::with_global_pool(key.clone()),
+                st.staged_off,
+                staged_seq,
+            );
+            writer
+                .push_line(objs, codec, line_content_bytes, &upload_sink)
+                .await?;
+            let (written, _end_off, _cnt) = writer.finish(objs, codec, &upload_sink).await?;
+            staged_intent_keys.push(key.clone());
+            PreparedChunk {
+                start_off: st.staged_off,
+                end_off: staged_end_off,
+                inline_bytes: None,
+                staged_object: Some(key),
+                staged_bytes: written,
+                line_entries: vec![entry],
+            }
+        };
+
+        let wire_len_u64 = raw.len() as u64;
+        drop(raw);
+
+        st.prepared.lines.push(ext);
+        st.prepared.raw_wire_lens.push(wire_len_u64);
+        st.prepared.chunks.push(chunk);
+        st.prepared.end_off = staged_end_off;
+    }
+
+    let prepared_streams: Vec<PreparedStream> =
+        phase1_states.into_iter().map(|s| s.prepared).collect();
 
     Ok(PrepareOutcome::Prepared(PreparedBatch {
         streams: prepared_streams,
@@ -722,16 +1385,29 @@ pub async fn prepare_batch(
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    batch: &Batch,
+    batch: Batch,
 ) -> CoreResult<PrepareOutcome> {
-    let _ = validate_batch_syntax(cfg, uid, batch)?;
+    prepare_batch_with_permit(cfg, uid, meta, objs, codec, clock, id_gen, batch, None).await
+}
+
+/// Native convenience wrapper forwarding an active [`MemPermit`] into [`execute_ingest`].
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_batch_with_permit(
+    cfg: &EngineConfig,
+    uid: &str,
+    meta: &impl Meta,
+    objs: &impl Objects,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    batch: Batch,
+    permit: Option<&mut MemPermit>,
+) -> CoreResult<PrepareOutcome> {
+    let _ = validate_batch_syntax(cfg, uid, &batch)?;
     let plan = meta
-        .read(|r| Ok(plan_ingest(r, batch)?))
+        .read(|r| Ok(plan_ingest(r, &batch)?))
         .map_err(|e| e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal))?;
-    let record_intents = |intents: &[ObjectIntentRow]| -> CoreResult<()> {
-        meta.tx(|tx| catalog::insert_object_intents(tx, intents))?;
-        Ok(())
-    };
+    let intent_sink = MetaIntentSink(meta);
     execute_ingest(
         cfg,
         uid,
@@ -741,7 +1417,8 @@ pub async fn prepare_batch(
         clock,
         id_gen,
         batch,
-        &record_intents,
+        &intent_sink,
+        permit,
     )
     .await
 }
@@ -808,26 +1485,51 @@ fn verify_tail_overlap(
         return Ok(Ok(new_start_idx));
     }
 
-    let tail_chunks = catalog::list_tail_chunks_range(
-        tx,
-        stream_id,
-        i64::try_from(sealed_len).unwrap_or(0),
-        i64::try_from(current_length).unwrap_or(i64::MAX),
-    )?;
-    let mut tail_map: BTreeMap<u64, LineIndexEntry> = BTreeMap::new();
-    for tc in tail_chunks {
-        let mut off = u64::try_from(tc.start_off).unwrap_or(0);
-        for entry in decode_line_index(&tc.line_index)? {
-            tail_map.insert(off, entry);
-            off += u64::from(entry.line_len) + 1;
+    // Paginated O(1 chunk)-RAM tail overlap check (`LIMIT 8`, zero `BTreeMap`, `4A.2` #4).
+    let min_unsealed_off = unsealed_overlaps.first().unwrap().0;
+    let last_unsealed_start = unsealed_overlaps.last().unwrap().0;
+    let range_end = last_unsealed_start.saturating_add(1);
+    let mut after_chunk_seq = -1i64;
+    let mut ov_idx = 0usize;
+
+    while ov_idx < unsealed_overlaps.len() {
+        let page = catalog::list_tail_chunks_index_page(
+            tx,
+            stream_id,
+            after_chunk_seq,
+            i64::try_from(min_unsealed_off)?,
+            i64::try_from(range_end)?,
+            VERIFY_TAIL_OVERLAP_PAGE_LIMIT,
+        )?;
+        if page.is_empty() {
+            break;
+        }
+        for tc in &page {
+            after_chunk_seq = tc.chunk_seq;
+            let mut off = u64::try_from(tc.start_off).unwrap_or(0);
+            for existing_entry in decode_line_index(&tc.line_index)? {
+                if ov_idx < unsealed_overlaps.len() && unsealed_overlaps[ov_idx].0 < off {
+                    return Ok(Err(()));
+                }
+                if ov_idx < unsealed_overlaps.len() && unsealed_overlaps[ov_idx].0 == off {
+                    if unsealed_overlaps[ov_idx].1 != existing_entry {
+                        return Ok(Err(()));
+                    }
+                    ov_idx += 1;
+                }
+                off = off.saturating_add(u64::from(existing_entry.line_len) + 1);
+            }
+            if ov_idx >= unsealed_overlaps.len() {
+                break;
+            }
+        }
+        if page.len() < VERIFY_TAIL_OVERLAP_PAGE_LIMIT {
+            break;
         }
     }
 
-    for (off, incoming_entry) in unsealed_overlaps {
-        match tail_map.get(&off) {
-            Some(existing_entry) if *existing_entry == incoming_entry => {}
-            _ => return Ok(Err(())),
-        }
+    if ov_idx < unsealed_overlaps.len() {
+        return Ok(Err(()));
     }
 
     Ok(Ok(new_start_idx))
@@ -873,7 +1575,19 @@ pub fn commit_batch(
             if u64::try_from(sr.sealed_len).unwrap_or(0) != v.sealed_len {
                 return Ok(CommitOutcome::Reprepare);
             }
-            let segs = catalog::list_segments_covering(tx, sr.id, 0, sr.sealed_len)?;
+            let q_start = i64::try_from(v.overlap_start)?;
+            let q_end = if v.overlap_end > v.overlap_start {
+                i64::try_from(v.overlap_end)?
+            } else {
+                sr.sealed_len
+            };
+            let segs = catalog::list_segments_covering(
+                tx,
+                sr.id,
+                q_start,
+                q_end,
+                Some(v.segment_objects.len().saturating_add(1)),
+            )?;
             let seg_objs: Vec<String> = segs.into_iter().map(|s| s.object).collect();
             if seg_objs != v.segment_objects {
                 return Ok(CommitOutcome::Reprepare);
@@ -887,7 +1601,14 @@ pub fn commit_batch(
         }
         if let Some(sr) = catalog::get_stream_by_key(tx, &stream.key)? {
             let sealed_len = u64::try_from(sr.sealed_len).unwrap_or(0);
-            if stream.offset < sealed_len && !is_overlap_covered(prepared, &stream.key, sealed_len)
+            if stream.offset < sealed_len
+                && !is_overlap_covered(
+                    prepared,
+                    &stream.key,
+                    stream.offset,
+                    stream.end_off,
+                    sealed_len,
+                )
             {
                 return Ok(CommitOutcome::Reprepare);
             }
@@ -979,7 +1700,13 @@ pub fn commit_batch(
         }
         if stream.offset < sealed_len
             && !stream.lines.is_empty()
-            && !is_overlap_covered(prepared, &stream.key, sealed_len)
+            && !is_overlap_covered(
+                prepared,
+                &stream.key,
+                stream.offset,
+                stream.end_off,
+                sealed_len,
+            )
         {
             return Ok(CommitOutcome::Reprepare);
         }
@@ -1035,10 +1762,11 @@ pub fn commit_batch(
                 .unwrap_or(0);
             let mut next_chunk_seq = start_chunk_seq;
 
-            // Map each line offset to its stamped ExtractedLine
-            let mut stamped_by_off: BTreeMap<u64, &ExtractedLine> = BTreeMap::new();
+            // Map each new line offset directly to its stamped `TailLineFacts` (zero duplicate
+            // `PreparedChunk.line_facts`!).
+            let mut stamped_by_off: BTreeMap<u64, &TailLineFacts> = BTreeMap::new();
             for ext in &stamped_lines {
-                stamped_by_off.insert(ext.facts.offset, ext);
+                stamped_by_off.insert(ext.facts.offset, &ext.facts);
             }
 
             for chunk in &stream.chunks {
@@ -1078,15 +1806,22 @@ pub fn commit_batch(
                     )));
                 };
                 let sliced_entries = &chunk.line_entries[slice_start..];
-                let sliced_facts: Vec<TailLineFacts> = chunk.line_facts[slice_start..]
-                    .iter()
-                    .map(|f| {
-                        stamped_by_off
-                            .get(&f.offset)
-                            .map(|s| s.facts.clone())
-                            .unwrap_or_else(|| f.clone())
-                    })
-                    .collect();
+                let mut sliced_facts: Vec<TailLineFacts> = Vec::with_capacity(sliced_entries.len());
+                let mut fact_off = chunk_start_off;
+                for entry in sliced_entries {
+                    let Some(f) = stamped_by_off.get(&fact_off) else {
+                        return Err(CoreError::Internal(anyhow!(
+                            "missing stamped line facts at offset {fact_off} in {}",
+                            stream.key
+                        )));
+                    };
+                    sliced_facts.push((*f).clone());
+                    fact_off = fact_off
+                        .checked_add(u64::from(entry.line_len) + 1)
+                        .ok_or_else(|| {
+                            CoreError::PayloadTooLarge("chunk offset overflow".to_owned())
+                        })?;
+                }
                 let inline_sliced = match &chunk.inline_bytes {
                     Some(bytes) => {
                         let skip = usize::try_from(chunk_start_off - chunk.start_off)
@@ -1286,8 +2021,6 @@ mod tests {
         let id_gen = SeqIdGen::new();
         let prices = PriceTable::default();
 
-        // Prepare a valid 2-stream + 1-overflow-doc batch where stream 1 stages objects and
-        // writes searchable rows, and stream 2 will trigger a CoreError::BadRequest mid-commit.
         let batch = Batch {
             client: None,
             streams: vec![
@@ -1299,26 +2032,21 @@ mod tests {
                         hdr("s-ok"),
                         user_msg("u1", &"staged-payload-".repeat(8), "2025-01-01T00:00:01Z"),
                     ],
-                    path: None,
                     meta: Some(json!({"project": "proj"})),
-                    goal_md: None,
-                    plan_md: None,
+                    ..Default::default()
                 },
                 StreamBatch {
                     key: "session:s-bad".into(),
                     kind: "session".into(),
                     offset: 0,
                     lines: vec![hdr("s-bad")],
-                    path: None,
-                    meta: None,
-                    goal_md: None,
-                    plan_md: None,
+                    ..Default::default()
                 },
             ],
         };
 
         let PrepareOutcome::Prepared(prepared) =
-            prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &batch)
+            prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, batch)
                 .await
                 .unwrap()
         else {
@@ -1328,10 +2056,15 @@ mod tests {
             !prepared.staged_intent_keys.is_empty(),
             "expected staged chunk intents"
         );
+        assert!(
+            prepared
+                .staged_intent_keys
+                .iter()
+                .all(|k| k.starts_with("u/default/tail/") && k.ends_with(".pjl")),
+            "expected tail/ keys in staged_intent_keys: {:?}",
+            prepared.staged_intent_keys
+        );
 
-        // Concurrently insert `session:s-bad` with a mismatched `kind` so stream 2 returns
-        // `Err(CoreError::BadRequest)` inside `commit_batch` AFTER stream 1 has mutated tables
-        // and consumed `object_intents`.
         meta.tx(|tx| {
             tx.execute(
                 "INSERT INTO streams (key, kind, node_id) VALUES (?1, 'herder-journal', 'mac')",
@@ -1361,8 +2094,6 @@ mod tests {
             "expected preserved BadRequest, got {err:?}"
         );
 
-        // Verify FULL transaction rollback: zero partial rows for s-ok/search_hot,
-        // unchanged catalog_rev, and ALL object_intents remain intact!
         meta.read(|r| {
             assert!(
                 catalog::get_stream_by_key(r, "session:s-ok")?.is_none(),
@@ -1410,24 +2141,18 @@ mod tests {
                     kind: "session".into(),
                     offset: 0,
                     lines: vec![hdr("s-dup")],
-                    path: None,
-                    meta: None,
-                    goal_md: None,
-                    plan_md: None,
+                    ..Default::default()
                 },
                 StreamBatch {
                     key: "session:s-dup".into(),
                     kind: "session".into(),
                     offset: 0,
                     lines: vec![hdr("s-dup")],
-                    path: None,
-                    meta: None,
-                    goal_md: None,
-                    plan_md: None,
+                    ..Default::default()
                 },
             ],
         };
-        let err = prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &dup_streams)
+        let err = prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, dup_streams)
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::BadRequest(ref m) if m.contains("duplicate stream key")));
@@ -1440,13 +2165,11 @@ mod tests {
                 kind: "session".into(),
                 offset: 0,
                 lines: vec![hdr("s-doc")],
-                path: None,
-                meta: None,
                 goal_md: Some("# goal".into()),
-                plan_md: None,
+                ..Default::default()
             }],
         };
-        let err = prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &bad_doc_kind)
+        let err = prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, bad_doc_kind)
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::BadRequest(ref m) if m.contains("herder-journal")));
@@ -1461,7 +2184,7 @@ mod tests {
     #[tokio::test]
     async fn partial_overlap_tail_slicing_works_for_inline_and_staged_chunks() {
         let mut cfg = EngineConfig {
-            max_stream_inline_bytes: 120, // small enough to force staging on 2 lines
+            max_stream_inline_bytes: 120,
             ..Default::default()
         };
 
@@ -1477,7 +2200,6 @@ mod tests {
         let l1 = user_msg("u1", &"A".repeat(80), "2025-01-01T00:00:01Z");
         let l2 = user_msg("u2", &"B".repeat(20), "2025-01-01T00:00:02Z");
 
-        // Commit l0 inline first.
         let b0 = Batch {
             client: None,
             streams: vec![StreamBatch {
@@ -1485,14 +2207,11 @@ mod tests {
                 kind: "session".into(),
                 offset: 0,
                 lines: vec![l0.clone()],
-                path: None,
-                meta: None,
-                goal_md: None,
-                plan_md: None,
+                ..Default::default()
             }],
         };
         let PrepareOutcome::Prepared(p0) =
-            prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &b0)
+            prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, b0)
                 .await
                 .unwrap()
         else {
@@ -1504,7 +2223,6 @@ mod tests {
             CommitOutcome::Committed(_)
         ));
 
-        // Partial overlap [l0, l1] forced to stage (1 chunk [0, len(l0)+len(l1)) sliced at len(l0)).
         let b1 = Batch {
             client: None,
             streams: vec![StreamBatch {
@@ -1512,14 +2230,11 @@ mod tests {
                 kind: "session".into(),
                 offset: 0,
                 lines: vec![l0.clone(), l1.clone()],
-                path: None,
-                meta: None,
-                goal_md: None,
-                plan_md: None,
+                ..Default::default()
             }],
         };
         let PrepareOutcome::Prepared(p1) =
-            prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &b1)
+            prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, b1)
                 .await
                 .unwrap()
         else {
@@ -1532,7 +2247,6 @@ mod tests {
             CommitOutcome::Committed(_)
         ));
 
-        // Partial overlap [l1, l2] inline (bump inline threshold temporarily).
         cfg.max_stream_inline_bytes = 64 * 1024;
         let l0_len = (l0.len() + 1) as u64;
         let b2 = Batch {
@@ -1542,14 +2256,11 @@ mod tests {
                 kind: "session".into(),
                 offset: l0_len,
                 lines: vec![l1.clone(), l2.clone()],
-                path: None,
-                meta: None,
-                goal_md: None,
-                plan_md: None,
+                ..Default::default()
             }],
         };
         let PrepareOutcome::Prepared(p2) =
-            prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, &b2)
+            prepare_batch(&cfg, "default", &meta, &objs, &codec, &clock, &id_gen, b2)
                 .await
                 .unwrap()
         else {
@@ -1562,7 +2273,6 @@ mod tests {
             CommitOutcome::Committed(_)
         ));
 
-        // ReadPin before seal reconstructs exact [l0, l1, l2] with seq 0, 1, 2.
         let pin = meta
             .read(|r| Ok(acquire_read_pin(r, &cfg, "session:s-ov", ReadScope::Owner, clock.now_ms())?))
             .unwrap();
@@ -1577,7 +2287,6 @@ mod tests {
         assert_eq!(read_lines[2].seq, 2);
         assert_eq!(read_lines[2].bytes, l2.as_bytes());
 
-        // Seal succeeds and sealed ReadPin matches byte-for-byte.
         let sr = meta
             .read(|r| catalog::get_stream_by_key(r, "session:s-ov"))
             .unwrap()

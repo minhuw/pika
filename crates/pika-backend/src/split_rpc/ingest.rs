@@ -2,14 +2,19 @@
 //! by native 3-stage sans-I/O `pika_core::ingest::{plan_ingest_queries, execute_ingest, commit_batch_tx}`,
 //! plus streaming SHA-256 helper.
 
-use pika_core::catalog::{self, ObjectIntentRow};
+use std::io::Write;
+
+use pika_core::catalog;
 use pika_core::ingest::{
     Batch, BatchResponse, CommitOutcome, IngestHeadQuery, IngestPlan, PrepareOutcome,
     PreparedBatch, commit_batch_tx, execute_ingest, plan_ingest_queries,
 };
+use pika_core::mem_cap::MemPermit;
 use pika_core::pricing::PriceTable;
-use pika_core::traits::{Clock, IdGen, Meta, Objects, QueryTag, SqlReadTagExt, SqlTxTagExt, ZstdCodec};
-use pika_core::{CoreError, CoreResult, EngineConfig};
+use pika_core::traits::{
+    Clock, IdGen, IntentSink, Meta, Objects, QueryTag, SqlReadTagExt, SqlTxTagExt, ZstdCodec,
+};
+use pika_core::{CoreError, CoreResult, EngineConfig, MAX_INGEST_BATCH_STREAMS};
 use serde::{Deserialize, Serialize};
 
 use crate::handlers::DispatchEffects;
@@ -17,8 +22,28 @@ use crate::jobs::JobMessage;
 use crate::maintenance::{IDLE_FLUSH_HOT_MS, record_search_hot_activity};
 use crate::platform::{DO_MAX_COMMIT_BATCH_BYTES, IsolateCaps};
 
-use super::DO_MAX_SQL_LIMIT;
 use super::common::downcast_core_err;
+use super::{DO_MAX_PLAN_RPC_BYTES, DO_MAX_SQL_LIMIT};
+
+#[derive(Default)]
+struct CountingWriter(usize);
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_serialized_len<T: Serialize + ?Sized>(val: &T) -> usize {
+    let mut w = CountingWriter(0);
+    let _ = serde_json::to_writer(&mut w, val);
+    w.0
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,26 +61,149 @@ impl IngestHeadsReq {
                 .map(|s| IngestHeadQuery {
                     key: s.key.clone(),
                     offset: s.offset,
-                    has_lines: !s.lines.is_empty(),
+                    has_lines: s.has_any_lines(),
+                    wire_bytes: s.total_wire_bytes(),
                 })
                 .collect(),
         }
     }
 }
 
-/// Stage 1 inside `PikaDO` (`POST /__internal/ingest-heads`, ZERO R2 I/O).
-pub fn do_ingest_heads<M: Meta>(meta: &M, req: &IngestHeadsReq) -> CoreResult<IngestPlan> {
+/// Budgeted outcome for `POST /__internal/ingest-heads` (`RFC-009` §6.1 `4A.2` item 2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IngestHeadsRpcOutcome {
+    Plan(IngestPlan),
+    SplitRequired {
+        max_plan_bytes: usize,
+        fit_count: usize,
+    },
+    OverlapTooFragmented {
+        key: String,
+        max_plan_bytes: usize,
+    },
+}
+
+/// Stage 1 inside `PikaDO` (`POST /__internal/ingest-heads`, ZERO R2 I/O):
+/// enforces `MAX_INGEST_BATCH_STREAMS` (`256`) and measures exact accumulated `IngestPlan`
+/// serialized JSON bytes against `DO_MAX_PLAN_RPC_BYTES` (`200 KiB`), returning a tiny
+/// `SplitRequired` signal on multi-stream overflow or `OverlapTooFragmented` on single-stream
+/// overflow so `EdgeWorker` never sees `502`.
+pub fn do_ingest_heads_budgeted<M: Meta>(
+    meta: &M,
+    req: &IngestHeadsReq,
+) -> CoreResult<IngestHeadsRpcOutcome> {
+    if req.streams.len() > MAX_INGEST_BATCH_STREAMS {
+        return Err(CoreError::BadRequest(format!(
+            "batch_too_many_streams: stream count {} exceeds max {}",
+            req.streams.len(),
+            MAX_INGEST_BATCH_STREAMS
+        )));
+    }
+    if req.streams.is_empty() {
+        return Ok(IngestHeadsRpcOutcome::Plan(IngestPlan::default()));
+    }
+
     meta.read(|r| {
         let rt = r.tagged(QueryTag::IngestCommit);
-        Ok(plan_ingest_queries(&rt, &req.streams, DO_MAX_SQL_LIMIT)?)
+        let mut combined = IngestPlan::default();
+        let mut fit_count = 0usize;
+        // Fixed JSON envelope margin for `{"deletedKeys":[...],"streams":{...}}`.
+        let mut acc_bytes = 64usize;
+
+        for q in &req.streams {
+            let single = match plan_ingest_queries(&rt, std::slice::from_ref(q), DO_MAX_SQL_LIMIT) {
+                Ok(p) => p,
+                Err(CoreError::PayloadTooLarge(m)) if m.starts_with("overlap_too_fragmented") => {
+                    if req.streams.len() > 1 {
+                        return Ok(IngestHeadsRpcOutcome::SplitRequired {
+                            max_plan_bytes: DO_MAX_PLAN_RPC_BYTES,
+                            fit_count,
+                        });
+                    }
+                    return Ok(IngestHeadsRpcOutcome::OverlapTooFragmented {
+                        key: q.key.clone(),
+                        max_plan_bytes: DO_MAX_PLAN_RPC_BYTES,
+                    });
+                }
+                Err(e) => return Err(e.into()),
+            };
+
+            let mut entry_bytes = 0usize;
+            for dk in &single.deleted_keys {
+                if !combined.deleted_keys.contains(dk) {
+                    entry_bytes = entry_bytes.saturating_add(json_serialized_len(dk) + 1);
+                }
+            }
+            for (k, v) in &single.streams {
+                if !combined.streams.contains_key(k) {
+                    entry_bytes = entry_bytes
+                        .saturating_add(json_serialized_len(k))
+                        .saturating_add(json_serialized_len(v))
+                        .saturating_add(2);
+                }
+            }
+
+            if acc_bytes.saturating_add(entry_bytes) > DO_MAX_PLAN_RPC_BYTES {
+                if req.streams.len() > 1 {
+                    return Ok(IngestHeadsRpcOutcome::SplitRequired {
+                        max_plan_bytes: DO_MAX_PLAN_RPC_BYTES,
+                        fit_count,
+                    });
+                }
+                return Ok(IngestHeadsRpcOutcome::OverlapTooFragmented {
+                    key: q.key.clone(),
+                    max_plan_bytes: DO_MAX_PLAN_RPC_BYTES,
+                });
+            }
+
+            acc_bytes = acc_bytes.saturating_add(entry_bytes);
+            combined.deleted_keys.extend(single.deleted_keys);
+            combined.streams.extend(single.streams);
+            fit_count += 1;
+        }
+
+        // Exact final serialized JSON check to guarantee `<= DO_MAX_PLAN_RPC_BYTES`.
+        if json_serialized_len(&combined) > DO_MAX_PLAN_RPC_BYTES {
+            if req.streams.len() > 1 {
+                return Ok(IngestHeadsRpcOutcome::SplitRequired {
+                    max_plan_bytes: DO_MAX_PLAN_RPC_BYTES,
+                    fit_count: fit_count.saturating_sub(1),
+                });
+            }
+            return Ok(IngestHeadsRpcOutcome::OverlapTooFragmented {
+                key: req.streams[0].key.clone(),
+                max_plan_bytes: DO_MAX_PLAN_RPC_BYTES,
+            });
+        }
+
+        Ok(IngestHeadsRpcOutcome::Plan(combined))
     })
     .map_err(downcast_core_err)
 }
 
-/// Stage 2 inside `EdgeWorker` (ZERO `Meta`/SQLite): runs native [`execute_ingest`] against
-/// `Objects` and collects any `ObjectIntentRow`s to register with `PikaDO`.
+/// Convenience wrapper returning `IngestPlan` directly (used by unit/adversarial tests).
+pub fn do_ingest_heads<M: Meta>(meta: &M, req: &IngestHeadsReq) -> CoreResult<IngestPlan> {
+    match do_ingest_heads_budgeted(meta, req)? {
+        IngestHeadsRpcOutcome::Plan(plan) => Ok(plan),
+        IngestHeadsRpcOutcome::SplitRequired {
+            max_plan_bytes,
+            fit_count,
+        } => Err(CoreError::PayloadTooLarge(format!(
+            "plan_split_required: fitCount={fit_count} maxPlanBytes={max_plan_bytes}"
+        ))),
+        IngestHeadsRpcOutcome::OverlapTooFragmented {
+            key,
+            max_plan_bytes,
+        } => Err(CoreError::PayloadTooLarge(format!(
+            "overlap_too_fragmented: key={key} maxPlanBytes={max_plan_bytes}"
+        ))),
+    }
+}
+
+/// Stage 2 inside `EdgeWorker` (ZERO `Meta`/SQLite): runs native [`execute_ingest`] by value
+/// against `Objects`, registering intents BEFORE every R2 upload via async `&self` [`IntentSink`].
 #[allow(clippy::too_many_arguments)]
-pub async fn worker_prepare_ingest<O: Objects>(
+pub async fn worker_prepare_ingest<O: Objects, I: IntentSink>(
     cfg: &EngineConfig,
     uid: &str,
     plan: &IngestPlan,
@@ -63,15 +211,23 @@ pub async fn worker_prepare_ingest<O: Objects>(
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    batch: &Batch,
-) -> CoreResult<(PrepareOutcome, Vec<ObjectIntentRow>)> {
-    let intents = std::sync::Mutex::new(Vec::new());
-    let collect = |rows: &[ObjectIntentRow]| -> CoreResult<()> {
-        intents.lock().unwrap().extend_from_slice(rows);
-        Ok(())
-    };
-    let outcome = execute_ingest(cfg, uid, plan, objs, codec, clock, id_gen, batch, &collect).await?;
-    Ok((outcome, intents.into_inner().unwrap()))
+    batch: Batch,
+    on_intents: &I,
+    permit: Option<&mut MemPermit>,
+) -> CoreResult<PrepareOutcome> {
+    execute_ingest(
+        cfg,
+        uid,
+        plan,
+        objs,
+        codec,
+        clock,
+        id_gen,
+        batch,
+        on_intents,
+        permit,
+    )
+    .await
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

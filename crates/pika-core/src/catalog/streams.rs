@@ -53,6 +53,7 @@ pub fn plan_tail_chunk_splits(
     start_off: u64,
     start_chunk_seq: i64,
     lines: &[TailLineInput<'_>],
+    force_stage: bool,
 ) -> Result<Vec<PlannedTailChunk>> {
     if lines.is_empty() {
         return Ok(Vec::new());
@@ -66,29 +67,40 @@ pub fn plan_tail_chunk_splits(
     let mut cur_facts = Vec::new();
     let mut cur_lines = 0usize;
 
-    let flush_inline = |chunks: &mut Vec<PlannedTailChunk>,
-                        cur_seq: &mut i64,
-                        cur_start_off: u64,
-                        cur_off: u64,
-                        cur_lines: &mut usize,
-                        cur_inline: &mut Vec<u8>,
-                        cur_line_index: &mut Vec<u8>,
-                        cur_facts: &mut Vec<u8>|
+    let flush_chunk = |chunks: &mut Vec<PlannedTailChunk>,
+                       cur_seq: &mut i64,
+                       cur_start_off: u64,
+                       cur_off: u64,
+                       cur_lines: &mut usize,
+                       cur_inline: &mut Vec<u8>,
+                       cur_line_index: &mut Vec<u8>,
+                       cur_facts: &mut Vec<u8>|
      -> Result<()> {
         if *cur_lines == 0 {
             return Ok(());
         }
-        assert_row_bound(
-            "tail_chunks",
-            estimated_tail_chunk_bytes(Some(cur_inline), None, cur_line_index, cur_facts),
-        )?;
+        let est = if force_stage {
+            estimated_tail_chunk_bytes(
+                None,
+                Some("u/default/tail/01ZZZZZZZZZZZZZZZZZZZZZZZZ.pjl"),
+                cur_line_index,
+                cur_facts,
+            )
+        } else {
+            estimated_tail_chunk_bytes(Some(cur_inline), None, cur_line_index, cur_facts)
+        };
+        assert_row_bound("tail_chunks", est)?;
         chunks.push(PlannedTailChunk {
             chunk_seq: *cur_seq,
             start_off: cur_start_off,
             end_off: cur_off,
             line_count: *cur_lines,
-            inline_bytes: Some(std::mem::take(cur_inline)),
-            needs_staging: false,
+            inline_bytes: if force_stage {
+                None
+            } else {
+                Some(std::mem::take(cur_inline))
+            },
+            needs_staging: force_stage,
             line_index: std::mem::take(cur_line_index),
             facts: std::mem::take(cur_facts),
         });
@@ -99,10 +111,11 @@ pub fn plan_tail_chunk_splits(
 
     for line in lines {
         let line_wire_len = line.raw_line.len() + 1; // + '\n'
+        let single_meta_est = line.line_index_entry.len() + line.fact_bytes.len() + 128;
         let single_inline_est = line_wire_len + line.line_index_entry.len() + line.fact_bytes.len() + 64;
 
-        if single_inline_est > TAIL_CHUNK_SPLIT_THRESHOLD {
-            flush_inline(
+        if !force_stage && single_inline_est > TAIL_CHUNK_SPLIT_THRESHOLD {
+            flush_chunk(
                 &mut chunks,
                 &mut cur_seq,
                 cur_start_off,
@@ -114,7 +127,7 @@ pub fn plan_tail_chunk_splits(
             )?;
             let staged_est = estimated_tail_chunk_bytes(
                 None,
-                Some("u/default/staging/01ZZZZZZZZZZZZZZZZZZZZZZZZ"),
+                Some("u/default/tail/01ZZZZZZZZZZZZZZZZZZZZZZZZ.pjl"),
                 &line.line_index_entry,
                 line.fact_bytes,
             );
@@ -136,9 +149,13 @@ pub fn plan_tail_chunk_splits(
             continue;
         }
 
-        let projected = cur_inline.len() + cur_line_index.len() + cur_facts.len() + single_inline_est;
+        let projected = if force_stage {
+            cur_line_index.len() + cur_facts.len() + single_meta_est
+        } else {
+            cur_inline.len() + cur_line_index.len() + cur_facts.len() + single_inline_est
+        };
         if cur_lines > 0 && projected > TAIL_CHUNK_SPLIT_THRESHOLD {
-            flush_inline(
+            flush_chunk(
                 &mut chunks,
                 &mut cur_seq,
                 cur_start_off,
@@ -151,15 +168,17 @@ pub fn plan_tail_chunk_splits(
             cur_start_off = cur_off;
         }
 
-        cur_inline.extend_from_slice(line.raw_line);
-        cur_inline.push(b'\n');
+        if !force_stage {
+            cur_inline.extend_from_slice(line.raw_line);
+            cur_inline.push(b'\n');
+        }
         cur_line_index.extend_from_slice(&line.line_index_entry);
         cur_facts.extend_from_slice(line.fact_bytes);
         cur_off += line_wire_len as u64;
         cur_lines += 1;
     }
 
-    flush_inline(
+    flush_chunk(
         &mut chunks,
         &mut cur_seq,
         cur_start_off,
@@ -605,17 +624,148 @@ pub fn list_segments_covering(
     stream_id: i64,
     start_off: i64,
     end_off: i64,
+    limit: Option<usize>,
 ) -> Result<Vec<SegmentRow>> {
-    r.query_map(
-        &format!(
-            "SELECT {} FROM {}
-             WHERE stream_id = ?1 AND end_off > ?2 AND start_off < ?3 ORDER BY start_off ASC",
-            SegmentRow::COLS,
-            SegmentRow::TABLE,
+    match limit {
+        Some(lim) => {
+            let lim_i64 = i64::try_from(lim).unwrap_or(i64::MAX);
+            r.query_map(
+                &format!(
+                    "SELECT {} FROM {}
+                     WHERE stream_id = ?1 AND end_off > ?2 AND start_off < ?3
+                     ORDER BY start_off ASC LIMIT ?4",
+                    SegmentRow::COLS,
+                    SegmentRow::TABLE,
+                ),
+                sql_params!(stream_id, start_off, end_off, lim_i64),
+                SegmentRow::from_row,
+            )
+        }
+        None => r.query_map(
+            &format!(
+                "SELECT {} FROM {}
+                 WHERE stream_id = ?1 AND end_off > ?2 AND start_off < ?3 ORDER BY start_off ASC",
+                SegmentRow::COLS,
+                SegmentRow::TABLE,
+            ),
+            sql_params!(stream_id, start_off, end_off),
+            SegmentRow::from_row,
         ),
-        sql_params!(stream_id, start_off, end_off),
-        SegmentRow::from_row,
+    }
+}
+
+/// Lightweight projection of a `tail_chunks` row containing only `(chunk_seq, start_off, end_off, line_index)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailChunkIndexProj {
+    pub chunk_seq: i64,
+    pub start_off: i64,
+    pub end_off: i64,
+    pub line_index: Vec<u8>,
+}
+
+/// Paginated projection of `tail_chunks` (`chunk_seq, start_off, end_off, line_index`) covering
+/// `[start_off, end_off)` strictly after `after_chunk_seq`, avoiding loading `inline_bytes`/`facts`.
+pub fn list_tail_chunks_index_page(
+    r: &dyn MetaRead,
+    stream_id: i64,
+    after_chunk_seq: i64,
+    start_off: i64,
+    end_off: i64,
+    limit: usize,
+) -> Result<Vec<TailChunkIndexProj>> {
+    let lim_i64 = i64::try_from(limit.max(1)).unwrap_or(8);
+    r.query_map(
+        "SELECT chunk_seq, start_off, end_off, line_index FROM tail_chunks
+         WHERE stream_id = ?1 AND chunk_seq > ?2 AND end_off > ?3 AND start_off < ?4
+         ORDER BY chunk_seq ASC LIMIT ?5",
+        sql_params!(stream_id, after_chunk_seq, start_off, end_off, lim_i64),
+        |row| {
+            Ok(TailChunkIndexProj {
+                chunk_seq: row.get_i64(0)?,
+                start_off: row.get_i64(1)?,
+                end_off: row.get_i64(2)?,
+                line_index: row.get_blob(3)?.to_vec(),
+            })
+        },
     )
+}
+
+/// Finds the single covering `tail_chunks` row where `start_off <= offset AND end_off > offset`.
+pub fn find_tail_chunk_covering_offset(
+    r: &dyn MetaRead,
+    stream_id: i64,
+    offset: i64,
+) -> Result<Option<TailChunkIndexProj>> {
+    r.query_opt_map(
+        "SELECT chunk_seq, start_off, end_off, line_index FROM tail_chunks
+         WHERE stream_id = ?1 AND start_off <= ?2 AND end_off > ?2
+         ORDER BY chunk_seq ASC LIMIT 1",
+        sql_params!(stream_id, offset),
+        |row| {
+            Ok(TailChunkIndexProj {
+                chunk_seq: row.get_i64(0)?,
+                start_off: row.get_i64(1)?,
+                end_off: row.get_i64(2)?,
+                line_index: row.get_blob(3)?.to_vec(),
+            })
+        },
+    )
+}
+
+/// Result of O(1)-memory SQLite `LAG()` window contiguity audit across ALL `tail_chunks` of a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TailContiguityAudit {
+    pub chunk_count: i64,
+    pub preceding_lines: i64,
+    pub total_tail_lines: i64,
+    pub bad_idx: i64,
+    pub bad_span: i64,
+    pub bad_first: i64,
+    pub bad_link: i64,
+    pub last_end: i64,
+}
+
+/// Validates strict adjacent-chunk contiguity across ALL `tail_chunks` of `stream_id` in one
+/// O(1)-memory SQLite window query (`RFC-009` §6.1 `4A.1` item 3).
+pub fn audit_tail_contiguity_lag(
+    r: &dyn MetaRead,
+    stream_id: i64,
+    target_chunk_seq: i64,
+    sealed_len: i64,
+) -> Result<TailContiguityAudit> {
+    r.query_opt_map(
+        "WITH ordered AS (
+           SELECT chunk_seq, start_off, end_off, length(line_index) AS idx_len,
+                  LAG(end_off) OVER (ORDER BY chunk_seq ASC) AS prev_end,
+                  ROW_NUMBER() OVER (ORDER BY chunk_seq ASC) AS rn
+           FROM tail_chunks
+           WHERE stream_id = ?1
+         )
+         SELECT
+           COUNT(*) AS chunk_count,
+           COALESCE(SUM(CASE WHEN chunk_seq < ?2 THEN idx_len / 20 ELSE 0 END), 0) AS preceding_lines,
+           COALESCE(SUM(idx_len / 20), 0) AS total_tail_lines,
+           COALESCE(SUM(CASE WHEN idx_len = 0 OR idx_len % 20 != 0 THEN 1 ELSE 0 END), 0) AS bad_idx,
+           COALESCE(SUM(CASE WHEN end_off <= start_off THEN 1 ELSE 0 END), 0) AS bad_span,
+           COALESCE(SUM(CASE WHEN rn = 1 AND start_off != ?3 THEN 1 ELSE 0 END), 0) AS bad_first,
+           COALESCE(SUM(CASE WHEN prev_end IS NOT NULL AND prev_end != start_off THEN 1 ELSE 0 END), 0) AS bad_link,
+           COALESCE(MAX(end_off), ?3) AS last_end
+         FROM ordered",
+        sql_params!(stream_id, target_chunk_seq, sealed_len),
+        |row| {
+            Ok(TailContiguityAudit {
+                chunk_count: row.get_i64(0)?,
+                preceding_lines: row.get_i64(1)?,
+                total_tail_lines: row.get_i64(2)?,
+                bad_idx: row.get_i64(3)?,
+                bad_span: row.get_i64(4)?,
+                bad_first: row.get_i64(5)?,
+                bad_link: row.get_i64(6)?,
+                last_end: row.get_i64(7)?,
+            })
+        },
+    )?
+    .ok_or_else(|| anyhow::anyhow!("tail contiguity audit returned no row"))
 }
 
 pub fn list_tail_chunks_range(

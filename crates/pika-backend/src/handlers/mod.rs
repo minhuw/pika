@@ -27,7 +27,8 @@ pub use http::{
     WsAcceptPlan, build_model_catalog_response, mem_pool_busy_response, pct_decode,
 };
 pub use ingest::{
-    IngestBatchWire, IngestStreamWire, MAX_REPREPARE_ATTEMPTS, StagedLineRef, map_ingest_core_error,
+    IngestBatchWire, IngestStreamWire, MAX_REPREPARE_ATTEMPTS, StageLineValidationError,
+    StageLineValidator, StagedLineRef, ingest_core_err_json, map_ingest_core_error,
     resolve_staged_batch,
 };
 
@@ -212,7 +213,7 @@ where
     if method == "POST" && path == "/api/node/join" {
         return (ws_routes::handle_node_join_route(env, req), effects);
     }
-    if method == "PUT" && path == "/api/node/ingest/stage-line" {
+    if method == "PUT" && path.trim_end_matches('/') == "/api/node/ingest/stage-line" {
         return (ingest::handle_stage_line_route(env, req).await, effects);
     }
     if method == "POST" && path == "/api/node/ingest/batch" {

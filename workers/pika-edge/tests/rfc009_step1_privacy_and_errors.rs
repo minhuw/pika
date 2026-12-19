@@ -149,6 +149,9 @@ impl<'a> FaultObjects<'a> {
 
 impl Objects for FaultObjects<'_> {
     async fn head_size(&self, key: &str) -> ObjResult<u64> {
+        if self.fail_get_range_transient.load(Ordering::SeqCst) {
+            return Err(ObjectsError::Transient(anyhow!("injected head_size transient")));
+        }
         self.inner.head_size(key).await
     }
     async fn put(&self, key: &str, data: Vec<u8>) -> ObjResult<()> {

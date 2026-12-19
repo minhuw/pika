@@ -4,7 +4,7 @@
  * zero-`pkn_` worker isolation, and `dream.activity` -> `dream.preempt` IPC fanout.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -73,7 +73,7 @@ function createFakeIngestTransport(options: {
 					end += Buffer.byteLength(line, "utf8") + 1;
 				}
 				for (const ref of stream.stagedLines ?? []) {
-					end += ref.rawBytes + 1;
+					end += ref.rawBytes;
 				}
 				streams[stream.key] = { length: end };
 			}
@@ -88,7 +88,7 @@ function createFakeIngestTransport(options: {
 			const sha = createHash("sha256").update(`${req.streamKey}:${req.offset}:${req.rawBytes}`).digest("hex");
 			return {
 				status: 200,
-				text: JSON.stringify({ stagedKey: `staged/${sha}`, sha256: sha, rawBytes: req.rawBytes }),
+				text: JSON.stringify({ stagedKey: `staged/${sha}`, sha256: sha, rawBytes: req.rawBytes, wireBytes: req.rawBytes }),
 				computedSha256: sha,
 			};
 		},
@@ -295,9 +295,10 @@ describe("Wave 2 daemon-owned IngestService", () => {
 				const url = req.url ?? "";
 				seenUrls.push(`${req.method} ${url}`);
 				if (req.method === "PUT" && url.startsWith("/api/node/ingest/stage-line")) {
-					const sha = createHash("sha256").update(raw).digest("hex");
+					const canonical = raw.length > 0 && raw[raw.length - 1] === 0x0a ? raw : Buffer.concat([raw, Buffer.from([0x0a])]);
+					const sha = createHash("sha256").update(canonical).digest("hex");
 					res.writeHead(200, { "content-type": "application/json" });
-					res.end(JSON.stringify({ stagedKey: `staged/${sha}`, sha256: sha, rawBytes: raw.length }));
+					res.end(JSON.stringify({ stagedKey: `staged/${sha}`, sha256: sha, rawBytes: canonical.length, wireBytes: canonical.length }));
 					return;
 				}
 				if (req.method === "POST" && url === "/api/node/ingest/batch") {
@@ -307,7 +308,7 @@ describe("Wave 2 daemon-owned IngestService", () => {
 					for (const s of parsed.streams) {
 						let end = s.offset;
 						for (const l of s.lines) end += Buffer.byteLength(l, "utf8") + 1;
-						for (const r of s.stagedLines ?? []) end += r.rawBytes + 1;
+						for (const r of s.stagedLines ?? []) end += r.rawBytes;
 						streams[s.key] = { length: end };
 					}
 					res.writeHead(200, { "content-type": "application/json" });
@@ -490,5 +491,268 @@ process.on("message", (msg) => {
 			});
 			return res.response.data.preempted.length >= 1;
 		}, 5_000, "sibling worker received dream.preempt");
+	});
+});
+
+describe("RFC-009 Step 4A IngestService hardening", () => {
+	it("aligns measureNextLine boundary (maxBytes content + LF -> too_large, maxBytes-1 + LF -> staged), preserves BOM & CR verbatim, and flushes valid lines before invalid UTF-8", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+
+		const token = `pkn_${randomBytes(32).toString("base64url")}`;
+		const fake = createFakeIngestTransport();
+		const service = new IngestService({
+			dir: join(home.home, "pika"),
+			getServer: () => ({ url: "https://pika.example", credential: token }),
+			transport: fake.transport,
+			stageLineThresholdBytes: 64,
+			maxStagedLineBytes: 128,
+			scanIntervalMs: 60_000,
+		});
+		cleanups.push(() => service.stop());
+
+		// 1. Exact boundary: 128-byte content + \n = 129 wire bytes > 128 -> local too_large with 0 uploads
+		const tooLargeFile = join(home.agentSessions, "sess-too-large.jsonl");
+		writeFileSync(tooLargeFile, `${"a".repeat(128)}\n`, "utf8");
+		await service.openStream({ key: "session:too-large", kind: "session", path: tooLargeFile });
+
+		// 2. Exact max: 127-byte content + \n = 128 wire bytes == 128 -> staged & accepted
+		const exactMaxFile = join(home.agentSessions, "sess-exact-max.jsonl");
+		writeFileSync(exactMaxFile, `${"b".repeat(127)}\n`, "utf8");
+		await service.openStream({ key: "session:exact-max", kind: "session", path: exactMaxFile });
+
+		// 3. BOM + CRLF + lone-CR preserved verbatim; valid line before invalid UTF-8 is still flushed!
+		const bomCrlfFile = join(home.agentSessions, "sess-bom-crlf.jsonl");
+		const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+		const validLine1 = Buffer.concat([bom, Buffer.from('{"a":"x\ry"}\r\n', "utf8")]);
+		const invalidLine2 = Buffer.from([0xff, 0xfe, 0x0a]);
+		writeFileSync(bomCrlfFile, Buffer.concat([validLine1, invalidLine2]));
+		await service.openStream({ key: "session:bom-crlf", kind: "session", path: bomCrlfFile });
+
+		// 4. Invalid UTF-8 on line 0 halts that stream cleanly without blocking siblings
+		const invalidLine0File = join(home.agentSessions, "sess-invalid-0.jsonl");
+		writeFileSync(invalidLine0File, Buffer.from([0xff, 0xfe, 0x0a]));
+		await service.openStream({ key: "session:invalid-0", kind: "session", path: invalidLine0File });
+
+		await service.flush();
+
+		expect(fake.staged.map((r) => r.streamKey)).toEqual(["session:exact-max"]);
+		expect(fake.staged[0]!.rawBytes).toBe(128);
+
+		const allSentStreams = fake.batches.flatMap((b) => b.payload.streams);
+		expect(allSentStreams.some((s) => s.key === "session:too-large")).toBe(false);
+		expect(allSentStreams.some((s) => s.key === "session:invalid-0")).toBe(false);
+
+		const exactSent = allSentStreams.find((s) => s.key === "session:exact-max");
+		expect(exactSent?.stagedLines?.[0]?.rawBytes).toBe(128);
+
+		const bomSent = allSentStreams.find((s) => s.key === "session:bom-crlf");
+		expect(bomSent?.lines).toEqual([`\ufeff{"a":"x\ry"}\r`]);
+		expect(Buffer.byteLength(bomSent!.lines[0]!, "utf8") + 1).toBe(validLine1.length);
+	});
+
+	it("evicts #stagedCache and re-PUTs on 404 staged_line_not_found, resets stagedRetries on accept, and bounds retries at 3", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+
+		const token = `pkn_${randomBytes(32).toString("base64url")}`;
+		let missOnce = true;
+		const fake = createFakeIngestTransport({
+			onBatch: (batch) => {
+				const hasStaged = batch.payload.streams.some((s) => (s.stagedLines?.length ?? 0) > 0);
+				if (hasStaged && missOnce) {
+					missOnce = false;
+					return { status: 404, text: JSON.stringify({ error: "staged_line_not_found" }) };
+				}
+				return undefined;
+			},
+		});
+		const service = new IngestService({
+			dir: join(home.home, "pika"),
+			getServer: () => ({ url: "https://pika.example", credential: token }),
+			transport: fake.transport,
+			stageLineThresholdBytes: 64,
+			maxStagedLineBytes: 4096,
+			scanIntervalMs: 60_000,
+		});
+		cleanups.push(() => service.stop());
+
+		const f = join(home.agentSessions, "sess-evict.jsonl");
+		writeFileSync(f, `${JSON.stringify({ msg: "x".repeat(120) })}\n`, "utf8");
+		await service.openStream({ key: "session:evict", kind: "session", path: f });
+		await service.flush();
+
+		const readCursor = (dir: string, key: string): { length: number; stopped?: string } =>
+			JSON.parse(readFileSync(join(dir, "streams", `${encodeURIComponent(key)}.json`), "utf8"));
+
+		// First PUT -> POST 404 staged_line_not_found -> evict cache -> second PUT -> POST 200
+		expect(fake.staged).toHaveLength(2);
+		expect(fake.batches).toHaveLength(2);
+		const evictStatus = readCursor(join(home.home, "pika"), "session:evict");
+		expect(evictStatus.stopped).toBeUndefined();
+		expect(evictStatus.length).toBeGreaterThan(0);
+
+		// Persistent staged_line_mismatch exhausts stagedRetries <= 3 (initial + 3 retries = 4 PUTs)
+		const fake2 = createFakeIngestTransport({
+			onBatch: () => ({ status: 409, text: JSON.stringify({ error: "staged_line_mismatch" }) }),
+		});
+		const service2 = new IngestService({
+			dir: join(home.home, "pika2"),
+			getServer: () => ({ url: "https://pika.example", credential: token }),
+			transport: fake2.transport,
+			stageLineThresholdBytes: 64,
+			maxStagedLineBytes: 4096,
+			scanIntervalMs: 60_000,
+		});
+		cleanups.push(() => service2.stop());
+		await service2.openStream({ key: "session:evict-fail", kind: "session", path: f });
+		await service2.flush();
+		expect(fake2.staged.length).toBeLessThanOrEqual(4);
+		const failStatus = readCursor(join(home.home, "pika2"), "session:evict-fail");
+		expect(failStatus.stopped).toContain("staged_line_mismatch");
+	});
+
+	it("isolates stream-scoped 400 PUT/POST and 409 storage_inconsistency while making progress on healthy siblings", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+
+		const token = `pkn_${randomBytes(32).toString("base64url")}`;
+		const fBadUtf8 = join(home.agentSessions, "bad-utf8.jsonl");
+		const fBadLine = join(home.agentSessions, "bad-line.jsonl");
+		const fCorrupt = join(home.agentSessions, "corrupt.jsonl");
+		const fHealthy = join(home.agentSessions, "healthy.jsonl");
+		writeFileSync(fBadUtf8, `${"u".repeat(96)}\n`, "utf8");
+		writeFileSync(fBadLine, `${"l".repeat(96)}\n`, "utf8");
+		writeFileSync(fCorrupt, `{"ok":false}\n`, "utf8");
+		writeFileSync(fHealthy, `{"ok":true}\n`, "utf8");
+
+		let badLinePutCalls = 0;
+		let ready = false;
+		const fake = createFakeIngestTransport({
+			onStageLine: (req) => {
+				if (req.streamKey === "session:bad-utf8") {
+					return { status: 400, text: JSON.stringify({ error: "invalid_staged_utf8" }) };
+				}
+				if (req.streamKey === "session:bad-line") {
+					badLinePutCalls++;
+					// Simulate concurrent rewrite changing totalBytes on attempt 1 so bounded retry fires once
+					if (badLinePutCalls === 1) {
+						writeFileSync(fBadLine, `${"l".repeat(112)}\n`, "utf8");
+					}
+					return { status: 400, text: JSON.stringify({ error: "invalid_staged_line" }) };
+				}
+				return undefined;
+			},
+			onBatch: (batch) => {
+				if (batch.payload.streams.some((s) => s.key === "session:corrupt")) {
+					return {
+						status: 409,
+						text: JSON.stringify({ error: "storage_inconsistency", key: "session:corrupt" }),
+					};
+				}
+				return undefined;
+			},
+		});
+
+		const service = new IngestService({
+			dir: join(home.home, "pika"),
+			getServer: () => (ready ? { url: "https://pika.example", credential: token } : undefined),
+			transport: fake.transport,
+			stageLineThresholdBytes: 64,
+			maxStagedLineBytes: 4096,
+			scanIntervalMs: 60_000,
+		});
+		cleanups.push(() => service.stop());
+
+		await service.openStream({ key: "session:bad-utf8", kind: "session", path: fBadUtf8 });
+		await service.openStream({ key: "session:bad-line", kind: "session", path: fBadLine });
+		await service.openStream({ key: "session:corrupt", kind: "session", path: fCorrupt });
+		await service.openStream({ key: "session:healthy", kind: "session", path: fHealthy });
+		ready = true;
+		await service.flush();
+
+		const readCursor = (key: string): { length: number; stopped?: string } =>
+			JSON.parse(readFileSync(join(home.home, "pika", "streams", `${encodeURIComponent(key)}.json`), "utf8"));
+
+		// invalid_staged_utf8 halts immediately (1 PUT), invalid_staged_line retries at most once (2 PUTs)
+		expect(fake.staged.filter((r) => r.streamKey === "session:bad-utf8")).toHaveLength(1);
+		expect(badLinePutCalls).toBe(2);
+		expect(readCursor("session:bad-utf8").stopped).toContain("invalid UTF-8");
+		expect(readCursor("session:bad-line").stopped).toContain("invalid_staged_line");
+		expect(readCursor("session:corrupt").stopped).toContain("storage inconsistency");
+
+		// Healthy sibling still uploaded and advanced its cursor!
+		const healthy = readCursor("session:healthy");
+		expect(healthy.stopped).toBeUndefined();
+		expect(healthy.length).toBe(Buffer.byteLength(`{"ok":true}\n`, "utf8"));
+	});
+
+	it("bisects sticky #maxUnits on 413 batch_commit_too_large, preserves solo heads, handles Herder docs under shrunk budget, and recovers on accept", async () => {
+		const home = tempHome();
+		const ws = tempWorkspace();
+		cleanups.push(() => {
+			home.cleanup();
+			ws.cleanup();
+		});
+		ensureDirs(home);
+
+		const token = `pkn_${randomBytes(32).toString("base64url")}`;
+		let ready = false;
+		const batchStreamCounts: number[] = [];
+		const fake = createFakeIngestTransport({
+			onBatch: (batch) => {
+				batchStreamCounts.push(batch.payload.streams.length);
+				// Reject any multi-stream batch with > 2 streams to force sticky #maxUnits bisection
+				if (batch.payload.streams.length > 2) {
+					return { status: 413, text: JSON.stringify({ error: "batch_commit_too_large" }) };
+				}
+				return undefined;
+			},
+		});
+
+		const service = new IngestService({
+			dir: join(home.home, "pika"),
+			getServer: () => (ready ? { url: "https://pika.example", credential: token } : undefined),
+			transport: fake.transport,
+			stageLineThresholdBytes: 512,
+			maxStagedLineBytes: 4096,
+			scanIntervalMs: 60_000,
+		});
+		cleanups.push(() => service.stop());
+
+		// Open 6 small streams so first attempt sends all together -> 413 -> bisects -> succeeds!
+		for (let i = 0; i < 6; i++) {
+			const f = join(home.agentSessions, `s${i}.jsonl`);
+			writeFileSync(f, `{"i":${i}}\n`, "utf8");
+			await service.openStream({ key: `session:s${i}`, kind: "session", path: f });
+		}
+		// Also attach a Herder run with goalMd + planMd so it flushes cleanly alongside shrunk budgets
+		const hDir = join(ws.dir, "herder-run-bisect");
+		mkdirSync(hDir, { recursive: true });
+		const jPath = join(hDir, "journal.jsonl");
+		const gPath = join(hDir, "goal.md");
+		const pPath = join(hDir, "plan.md");
+		writeFileSync(jPath, "", "utf8");
+		writeFileSync(gPath, "# Goal\n", "utf8");
+		writeFileSync(pPath, "# Plan\n", "utf8");
+		service.herderRun({ runId: "run_bisect", journalPath: jPath, goalPath: gPath, planPath: pPath });
+
+		ready = true;
+		await service.flush();
+
+		expect(batchStreamCounts[0]).toBeGreaterThan(2);
+		for (let i = 0; i < 6; i++) {
+			const st: { length: number; stopped?: string } = JSON.parse(
+				readFileSync(join(home.home, "pika", "streams", `${encodeURIComponent(`session:s${i}`)}.json`), "utf8"),
+			);
+			expect(st.stopped).toBeUndefined();
+			expect(st.length).toBeGreaterThan(0);
+		}
+		const herderSent = fake.batches.flatMap((b) => b.payload.streams).find((s) => s.key === "herder:run_bisect");
+		expect(herderSent?.goalMd).toBe("# Goal\n");
+		expect(herderSent?.planMd).toBe("# Plan\n");
 	});
 });
