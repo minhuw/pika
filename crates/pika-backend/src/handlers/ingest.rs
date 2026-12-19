@@ -472,3 +472,54 @@ where
     // prefix-mismatch `conflict`, which halts the client stream).
     HttpResponse::err(409, "reprepare")
 }
+
+#[cfg(test)]
+mod error_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn map_ingest_core_error_matches_rfc009_table() {
+        let cases: Vec<(CoreError, u16, &str)> = vec![
+            (CoreError::NotFound("missing".into()), 404, "not_found"),
+            (
+                CoreError::ServiceUnavailable("r2 timeout".into()),
+                503,
+                "service_unavailable",
+            ),
+            (
+                CoreError::Conflict("precondition".into()),
+                409,
+                "reprepare",
+            ),
+            (
+                CoreError::StorageInconsistency("checksum mismatch".into()),
+                409,
+                "storage_inconsistency",
+            ),
+            (CoreError::BadRequest("bad".into()), 400, "bad_request"),
+            (
+                CoreError::PayloadTooLarge("too big".into()),
+                413,
+                "payload_too_large",
+            ),
+            (CoreError::MemPoolBusy("busy".into()), 503, "mem_pool_busy"),
+            (
+                CoreError::ScopeLimitExceeded("overflow".into()),
+                503,
+                "scope_limit_exceeded",
+            ),
+            (
+                CoreError::Internal(anyhow::anyhow!("boom")),
+                500,
+                "internal_error",
+            ),
+        ];
+        for (err, status, code) in cases {
+            assert_eq!(
+                map_ingest_core_error(&err),
+                (status, code),
+                "unexpected ingest mapping for {err:?}"
+            );
+        }
+    }
+}

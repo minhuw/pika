@@ -455,3 +455,158 @@ fn parse_cursor_i64_str(cursor: Option<&str>) -> Result<Option<(i64, String)>, R
         })
         .transpose()
 }
+
+#[cfg(test)]
+mod error_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn map_read_core_error_matches_rfc009_table() {
+        let cases: Vec<(CoreError, u16, &str, Option<u64>)> = vec![
+            (CoreError::NotFound("gone".into()), 404, "not_found", None),
+            (
+                CoreError::ServiceUnavailable("object missing: k".into()),
+                503,
+                "read_unavailable",
+                None,
+            ),
+            (
+                CoreError::Conflict("precondition".into()),
+                503,
+                "read_unavailable",
+                None,
+            ),
+            (
+                CoreError::StorageInconsistency("bad checksum".into()),
+                503,
+                "storage_inconsistency",
+                None,
+            ),
+            (
+                CoreError::BadRequest("invalid".into()),
+                400,
+                "bad_request",
+                None,
+            ),
+            (
+                CoreError::PayloadTooLarge("big".into()),
+                413,
+                "too_large",
+                None,
+            ),
+            (
+                CoreError::MemPoolBusy("full".into()),
+                503,
+                "mem_pool_busy",
+                Some(1),
+            ),
+            (
+                CoreError::ScopeLimitExceeded("overflow".into()),
+                503,
+                "scope_limit_exceeded",
+                None,
+            ),
+            (
+                CoreError::Internal(anyhow::anyhow!("boom")),
+                500,
+                "internal_error",
+                None,
+            ),
+        ];
+        for (err, status, code, retry_after) in cases {
+            let mapped = map_read_core_error(&err);
+            assert_eq!(
+                (mapped.status, mapped.error, mapped.retry_after_secs),
+                (status, code, retry_after),
+                "unexpected read mapping for {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_search_core_error_matches_rfc009_table() {
+        let cases: Vec<(CoreError, u16, &str, Option<u64>, bool)> = vec![
+            (CoreError::NotFound("gone".into()), 404, "not_found", None, false),
+            (
+                CoreError::ServiceUnavailable("search index object missing: k".into()),
+                503,
+                "service_unavailable",
+                None,
+                false,
+            ),
+            (
+                CoreError::Conflict("catalog_rev conflict".into()),
+                503,
+                "service_unavailable",
+                Some(1),
+                false,
+            ),
+            (
+                CoreError::StorageInconsistency("corrupt pdc".into()),
+                503,
+                "storage_inconsistency",
+                None,
+                false,
+            ),
+            (
+                CoreError::BadRequest("bad query".into()),
+                400,
+                "bad_request",
+                None,
+                false,
+            ),
+            (
+                CoreError::MemPoolBusy("full".into()),
+                503,
+                "mem_pool_busy",
+                Some(1),
+                false,
+            ),
+            (
+                CoreError::ScopeLimitExceeded("overflow".into()),
+                503,
+                "scope_limit_exceeded",
+                None,
+                false,
+            ),
+            (
+                CoreError::ServiceUnavailable("SearchBusy: hot backlog".into()),
+                503,
+                "search_busy",
+                Some(1),
+                true,
+            ),
+        ];
+        for (err, status, code, retry_after, busy) in cases {
+            let mapped = map_search_core_error(&err);
+            assert_eq!(
+                (
+                    mapped.status,
+                    mapped.error,
+                    mapped.retry_after_secs,
+                    mapped.busy_search
+                ),
+                (status, code, retry_after, busy),
+                "unexpected search mapping for {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_object_err_distinguishes_not_found_transient_conflict_and_invalid() {
+        let nf = map_object_err(ObjectsError::NotFound("k".into()), "read_unavailable");
+        assert_eq!((nf.status, nf.error), (503, "read_unavailable"));
+
+        let tr = map_object_err(
+            ObjectsError::Transient(anyhow::anyhow!("r2 503")),
+            "read_unavailable",
+        );
+        assert_eq!((tr.status, tr.error), (503, "service_unavailable"));
+
+        let cf = map_object_err(ObjectsError::Conflict("etag".into()), "read_unavailable");
+        assert_eq!((cf.status, cf.error), (503, "read_unavailable"));
+
+        let inv = map_object_err(ObjectsError::InvalidInput("range".into()), "read_unavailable");
+        assert_eq!((inv.status, inv.error), (400, "bad_request"));
+    }
+}
