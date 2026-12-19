@@ -44,6 +44,7 @@ mod guards;
 mod json;
 mod pika;
 mod rules;
+mod window;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;

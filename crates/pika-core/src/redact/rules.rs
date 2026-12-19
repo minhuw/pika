@@ -11,8 +11,9 @@ use super::guards::{
     hidden_in_url, image_url_end, key_at, name_marker, names_fold, names_pattern, no_ids,
     not_a_slug, not_a_variable, secret_field, secret_name, secret_value,
 };
-use super::json::{json_candidates, json_leaves, json_offsets, json_prefix_leaves, write_bytes};
-use super::{MAX_SCOPE_BYTES, MIN_KNOWN, REDACTED, STREAM_SMALL_STRING_BYTES, STREAM_STRING_OVERLAP_BYTES, STREAM_STRING_WINDOW_BYTES};
+use super::json::{json_candidates, json_leaves, json_offsets, json_prefix_leaves};
+use super::window::{PlainSource, Sink, VerifyBudget, discover_stream, scrub_stream};
+use super::{MAX_SCOPE_BYTES, MIN_KNOWN, REDACTED, STREAM_SMALL_STRING_BYTES};
 use crate::util::xxh3_64;
 use crate::{CoreError, CoreResult};
 use serde_json::Value;
@@ -24,6 +25,13 @@ pub(super) struct Span {
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) kind: &'static str,
+    pub(super) reached_eof: bool,
+}
+
+impl Span {
+    pub(super) const fn new(start: usize, end: usize, kind: &'static str) -> Self {
+        Self { start, end, kind, reached_eof: false }
+    }
 }
 
 /// One kind of credential. The match is group 1 when the pattern has one, else all of it.
@@ -285,7 +293,7 @@ pub(super) fn find(s: &str, known: &mut Known) -> Discovery {
 pub(super) fn discover(s: &str, known: &mut Known, depth: usize, cut: bool, fragment: bool) -> Discovery {
     let mut out = Discovery::default();
     if data_url(s) {
-        out.spans.push(Span { start: 0, end: s.len(), kind: KEEP_SPAN });
+        out.spans.push(Span::new(0, s.len(), KEEP_SPAN));
         return out;
     }
     let mut leaves = Vec::new();
@@ -329,19 +337,19 @@ pub(super) fn discover(s: &str, known: &mut Known, depth: usize, cut: bool, frag
         if !leaf.complete { *offsets.last_mut().unwrap() = content_end; }
         let secret = secret_field(&leaf.key, &leaf.text);
         if leaf.image || data_url(&leaf.text) || is_marker(&leaf.text) || contextual_identifier(&leaf.key, &leaf.text) {
-            out.spans.push(Span { start: leaf.start + 1, end: content_end, kind: KEEP_SPAN });
+            out.spans.push(Span::new(leaf.start + 1, content_end, KEEP_SPAN));
             continue;
         }
         let child = discover(&leaf.text, known, depth + 1, !leaf.complete || cut && leaf.text.contains(['{', '[']), !leaf.complete);
         let reference = field_reference(&leaf.text) || !leaf.complete && field_placeholder_prefix(&leaf.text);
         if secret_name(&leaf.key) && reference && !child.redacts() {
-            out.spans.push(Span { start: leaf.start + 1, end: content_end, kind: KEEP_SPAN });
+            out.spans.push(Span::new(leaf.start + 1, content_end, KEEP_SPAN));
             continue;
         }
         if secret {
             if leaf.complete { known.learn_field(&leaf.key, &leaf.text); }
             if leaf.text != REDACTED {
-                out.spans.push(Span { start: leaf.start + 1, end: content_end, kind: if leaf.complete { "" } else { "SECRET" } });
+                out.spans.push(Span::new(leaf.start + 1, content_end, if leaf.complete { "" } else { "SECRET" }));
             }
         } else {
             append_remapped_child(&mut out, child, &offsets);
@@ -364,9 +372,7 @@ pub(super) fn discover(s: &str, known: &mut Known, depth: usize, cut: bool, frag
 }
 
 fn append_remapped_child(out: &mut Discovery, child: Discovery, offsets: &[usize]) {
-    out.spans.extend(child.spans.into_iter().map(|f| Span {
-        start: offsets[f.start], end: offsets[f.end], kind: f.kind,
-    }));
+    out.spans.extend(child.spans.into_iter().map(|f| Span::new(offsets[f.start], offsets[f.end], f.kind)));
     out.encoded.extend(child.encoded.into_iter().map(|e| Encoded {
         text: e.text, offsets: e.offsets.into_iter().map(|i| offsets[i]).collect(),
     }));
@@ -380,7 +386,7 @@ pub(super) fn discover_plain(s: &str, start: usize, end: usize, known: &mut Know
         if let Some(len) = image_url_end(&s[at..end]) {
             discover_rules(s, last, at, known, out, false);
             last = at + len;
-            out.spans.push(Span { start: at, end: last, kind: KEEP_SPAN });
+            out.spans.push(Span::new(at, last, KEEP_SPAN));
         }
     }
     discover_rules(s, last, end, known, out, cut);
@@ -393,12 +399,52 @@ fn discover_rules(s: &str, start: usize, end: usize, known: &mut Known, out: &mu
     for f in &spans {
         if !cut || f.end != text.len() { known.learn(&text[f.start..f.end], f.kind); }
     }
-    out.spans.extend(spans.into_iter().map(|f| Span { start: start + f.start, end: start + f.end, kind: f.kind }));
+    out.spans.extend(spans.into_iter().map(|f| Span {
+        start: start + f.start,
+        end: start + f.end,
+        kind: f.kind,
+        reached_eof: f.reached_eof,
+    }));
     for (i, _) in text.match_indices("[REDACTED") {
         if let Some(marker) = REDACTION_MARKERS.iter().find(|m| text[i..].starts_with(**m)) {
-            out.spans.push(Span { start: start + i, end: start + i + marker.len(), kind: KEEP_SPAN });
+            out.spans.push(Span::new(start + i, start + i + marker.len(), KEEP_SPAN));
         }
     }
+}
+
+/// Finds all plain-text rule spans, image `KEEP_SPAN`s, and redaction-marker `KEEP_SPAN`s
+/// in `s` without mutating any [`Known`] table, sorted and resolved via [`first_and_longest`].
+pub(super) fn find_plain_spans(s: &str, set: &RuleSet) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut last = 0usize;
+    let push_segment = |seg_start: usize, seg_end: usize, spans: &mut Vec<Span>| {
+        let text = &s[seg_start..seg_end];
+        for f in find_rules(text, set) {
+            spans.push(Span {
+                start: seg_start + f.start,
+                end: seg_start + f.end,
+                kind: f.kind,
+                reached_eof: f.reached_eof,
+            });
+        }
+        for (i, _) in text.match_indices("[REDACTED") {
+            if let Some(marker) = REDACTION_MARKERS.iter().find(|m| text[i..].starts_with(**m)) {
+                spans.push(Span::new(seg_start + i, seg_start + i + marker.len(), KEEP_SPAN));
+            }
+        }
+    };
+    for (at, _) in s.match_indices("data:image/") {
+        if at < last {
+            continue;
+        }
+        if let Some(len) = image_url_end(&s[at..]) {
+            push_segment(last, at, &mut spans);
+            last = at + len;
+            spans.push(Span::new(at, last, KEEP_SPAN));
+        }
+    }
+    push_segment(last, s.len(), &mut spans);
+    first_and_longest(spans)
 }
 
 
@@ -460,7 +506,7 @@ impl Rule {
         {
             return;
         }
-        found.push(Span { start: a, end: b, kind: self.kind });
+        found.push(Span::new(a, b, self.kind));
     }
 }
 
@@ -468,68 +514,308 @@ impl Rule {
 static KEY_HEADER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----").unwrap());
 
+/// Anchored END line of a PEM/PGP private key, used by streaming `open_key_skip`.
+pub(super) static KEY_END_ANCHORED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----").unwrap());
+
+const MAX_ARMOR_HEADER_LINES: usize = 16;
+const MAX_ARMOR_HEADER_BYTES: usize = 2048;
+
 /// Finds the private keys whose END line is missing, cut off or never pasted: the header and the base64 lines after
 /// it, through the last of them, so what follows the key is kept. A header with no key lines after it only names
 /// one. A key with its END line is the PRIVATE_KEY rule's, whose longer find wins.
 fn open_keys(s: &str, found: &mut Vec<Span>) {
     for header in KEY_HEADER.find_iter(s) {
-        if let Some(end) = key_lines_end(s.as_bytes(), header.end()) {
-            found.push(Span { start: header.start(), end, kind: "PRIVATE_KEY" });
+        let (end, reached_eof) = key_lines_end(s.as_bytes(), header.end());
+        if let Some(end) = end {
+            found.push(Span { start: header.start(), end, kind: "PRIVATE_KEY", reached_eof });
         }
     }
 }
 
-/// Where the base64 lines that start on the line after `at` end, if any do. Every line of a key but its last is as
-/// long as its first, 64 or 70 characters, so a line of another length ends the key; a short last line is taken only
-/// when it reads like base64, not a word (`Done`) on a line of its own after the key. Spaces and tabs a terminal or an
-/// editor left at a line's end, the header's included, are skipped before its break, including JSON-escaped tabs.
-fn key_lines_end(b: &[u8], mut at: usize) -> Option<usize> {
-    let tail = |line: &[u8]| line.len() >= 16 || line.iter().any(|&c| c.is_ascii_digit() || b"+/=".contains(&c));
-    let blanks_end = |mut i: usize| {
-        while i < b.len() {
-            if b" \t".contains(&b[i]) {
-                i += 1;
-            } else if b[i..].starts_with(b"\\t") {
-                i += 2;
-            } else {
+/// Returns the start offset of the first `KEY_HEADER` at `header.start() > 0` that is NOT covered
+/// by a complete (`!reached_eof`) span in sorted disjoint `rule_spans` AND whose [`key_lines_end`]
+/// scan genuinely reached `buf.len()`. Used in `!at_eof` streaming windows to clamp `commit_end`
+/// without clamping unconditionally on adversarial repeated headers.
+pub(super) fn open_key_clamp_start(buf: &str, rule_spans: &[Span]) -> Option<usize> {
+    if !buf.contains("PRIVATE KEY") {
+        return None;
+    }
+    for header in KEY_HEADER.find_iter(buf) {
+        if header.start() == 0 {
+            continue;
+        }
+        let idx = rule_spans.partition_point(|f| f.end <= header.start());
+        let covered = rule_spans
+            .get(idx)
+            .is_some_and(|f| f.start <= header.start() && f.end >= header.end() && !f.reached_eof);
+        if covered {
+            continue;
+        }
+        let (_, reached_eof) = key_lines_end(buf.as_bytes(), header.end());
+        if reached_eof {
+            return Some(header.start());
+        }
+    }
+    None
+}
+
+pub(super) fn key_base64_tail(line: &[u8]) -> bool {
+    line.len() >= 16 || line.iter().any(|&c| c.is_ascii_digit() || b"+/=".contains(&c))
+}
+
+pub(super) fn is_pgp_crc(line: &[u8]) -> bool {
+    line.len() == 5
+        && line[0] == b'='
+        && line[1..].iter().all(|&c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
+}
+
+fn is_partial_pgp_crc(line: &[u8]) -> bool {
+    !line.is_empty()
+        && line.len() <= 5
+        && line[0] == b'='
+        && line[1..].iter().all(|&c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
+}
+
+pub(super) fn blanks_end(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() {
+        if b" \t".contains(&b[i]) {
+            i += 1;
+        } else if b[i..].starts_with(b"\\t") {
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn is_partial_line_break_at_eof(b: &[u8], i: usize) -> bool {
+    let rest = &b[i..];
+    !rest.is_empty()
+        && [b"\r\n".as_slice(), b"\\r\\n", b"\\n", b"\\t"]
+            .iter()
+            .any(|tok| tok.len() > rest.len() && tok.starts_with(rest))
+}
+
+fn is_partial_end_marker(tail: &[u8]) -> bool {
+    if tail.is_empty() || tail.len() > 80 {
+        return false;
+    }
+    const PREFIX: &[u8] = b"-----END ";
+    if tail.len() <= PREFIX.len() {
+        return PREFIX.starts_with(tail);
+    }
+    tail.starts_with(PREFIX)
+        && tail[PREFIX.len()..]
+            .iter()
+            .all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b' ' || c == b'-')
+}
+
+/// Where the base64 lines that start on the line after `at` end, if any do, plus `reached_eof`
+/// indicating whether the scan genuinely touched `b.len()`.
+///
+/// Skips optional RFC 1421 / RFC 4880 armor header lines (`<= 16` lines / `<= 2 KiB`) and an
+/// optional single separating blank line before base64 lines (including PGP `=XXXX` CRC24 trailer
+/// lines). Every line of a key but its last is as long as its first, 64 or 70 characters, so a
+/// line of another length ends the key; a short last line is taken only when it reads like base64,
+/// not a word (`Done`) on a line of its own after the key.
+fn key_lines_end(b: &[u8], at: usize) -> (Option<usize>, bool) {
+    let after_blanks = blanks_end(b, at);
+    if after_blanks == b.len() || is_partial_line_break_at_eof(b, after_blanks) {
+        return (None, true);
+    }
+    let Some(mut line_start) = line_break(b, after_blanks) else {
+        return (None, false);
+    };
+
+    // Phase 1: optional RFC 1421 / RFC 4880 armor header lines + optional single blank line.
+    let mut header_lines = 0usize;
+    let mut header_bytes = 0usize;
+    let mut saw_blank = false;
+    while header_lines < MAX_ARMOR_HEADER_LINES {
+        let s = blanks_end(b, line_start);
+        if s == b.len() || is_partial_line_break_at_eof(b, s) {
+            return (None, true);
+        }
+        if let Some(next) = line_break(b, s) {
+            line_start = next;
+            saw_blank = true;
+            break;
+        }
+        let mut p = s;
+        while p < b.len() && (b[p].is_ascii_alphanumeric() || b[p] == b'-') {
+            p += 1;
+        }
+        if p > s && b[s].is_ascii_alphabetic() {
+            if p == b.len() && p - s <= 64 && header_bytes + (p - line_start) <= MAX_ARMOR_HEADER_BYTES {
+                let tok = &b[s..p];
+                if tok.contains(&b'-') || (tok.len() < 16 && !key_base64_tail(tok)) {
+                    return (None, true);
+                }
                 break;
             }
+            if p < b.len() && b[p] == b':' {
+                let valid_after_colon = p + 1 == b.len()
+                    || b[p + 1] == b' '
+                    || b[p + 1] == b'\t'
+                    || line_break(b, p + 1).is_some()
+                    || is_partial_line_break_at_eof(b, p + 1);
+                if valid_after_colon {
+                    let mut q = p + 1;
+                    let mut exceeded = false;
+                    while q < b.len() {
+                        if header_bytes + (q - line_start) > MAX_ARMOR_HEADER_BYTES {
+                            exceeded = true;
+                            break;
+                        }
+                        if line_break(b, q).is_some() || is_partial_line_break_at_eof(b, q) {
+                            break;
+                        }
+                        if b[q] == b'\r' || b[q] == b'\n' {
+                            break;
+                        }
+                        q += 1;
+                    }
+                    if exceeded {
+                        break;
+                    }
+                    if q == b.len() || is_partial_line_break_at_eof(b, q) {
+                        return (None, true);
+                    }
+                    if let Some(next) = line_break(b, q) {
+                        let line_len = next - line_start;
+                        if header_bytes + line_len > MAX_ARMOR_HEADER_BYTES {
+                            break;
+                        }
+                        header_bytes += line_len;
+                        header_lines += 1;
+                        line_start = next;
+                        continue;
+                    }
+                    break;
+                }
+            }
         }
-        i
-    };
-    let mut full = 0;
-    let mut end = None;
-    while let Some(start) = line_break(b, blanks_end(at)) {
-        let start = blanks_end(start);
+        break;
+    }
+    if !saw_blank {
+        let s = blanks_end(b, line_start);
+        if s == b.len() || is_partial_line_break_at_eof(b, s) {
+            return (None, true);
+        }
+        if let Some(next) = line_break(b, s) {
+            line_start = next;
+        }
+    }
+
+    // Phase 2: base64 body lines + optional PGP `=XXXX` CRC24 line + partial `-----END` detection.
+    let mut full = 0usize;
+    let mut end: Option<usize> = None;
+    let mut saw_short_tail = false;
+    loop {
+        let start = blanks_end(b, line_start);
+        if start == b.len() || is_partial_line_break_at_eof(b, start) {
+            return (end, true);
+        }
+        if end.is_some() && is_partial_end_marker(&b[start..]) {
+            return (end, true);
+        }
         let mut j = start;
         while j < b.len() && (b[j].is_ascii_alphanumeric() || b"+/=".contains(&b[j])) {
             j += 1;
         }
-        let k = blanks_end(j);
-        // a line ends at a break, at the text's end (where a cut leaves it), or at the quote closing a string
+        let k = blanks_end(b, j);
         let line = &b[start..j];
-        if line.is_empty() || k < b.len() && line_break(b, k).is_none() && !b"\"'`".contains(&b[k]) {
-            break;
+        let at_end_of_buf = j == b.len() || k == b.len() || is_partial_line_break_at_eof(b, k);
+        let next_brk = line_break(b, k);
+        if line.is_empty() || (!at_end_of_buf && next_brk.is_none() && !b"\"'`".contains(&b[k])) {
+            return (end, false);
+        }
+        if saw_short_tail {
+            if is_pgp_crc(line) {
+                end = Some(j);
+                if at_end_of_buf {
+                    return (end, true);
+                }
+                if let Some(next) = next_brk {
+                    let ns = blanks_end(b, next);
+                    if ns == b.len()
+                        || is_partial_line_break_at_eof(b, ns)
+                        || is_partial_end_marker(&b[ns..])
+                    {
+                        return (end, true);
+                    }
+                }
+                return (end, false);
+            }
+            if j == b.len() && is_partial_pgp_crc(line) {
+                return (end, true);
+            }
+            return (end, false);
+        }
+        if full > 0 && is_pgp_crc(line) {
+            end = Some(j);
+            if at_end_of_buf {
+                return (end, true);
+            }
+            if let Some(next) = next_brk {
+                let ns = blanks_end(b, next);
+                if ns == b.len()
+                    || is_partial_line_break_at_eof(b, ns)
+                    || is_partial_end_marker(&b[ns..])
+                {
+                    return (end, true);
+                }
+            }
+            return (end, false);
+        }
+        if full > 0 && j == b.len() && is_partial_pgp_crc(line) {
+            return (end, true);
         }
         if full == 0 {
-            if line.len() < 16 && !(k == b.len() && tail(line)) {
-                break;
+            if line.len() < 16 {
+                if at_end_of_buf {
+                    if k == b.len() && key_base64_tail(line) {
+                        return (Some(j), true);
+                    }
+                    if j == b.len() {
+                        return (None, true);
+                    }
+                }
+                return (None, false);
             }
             full = line.len();
-        } else if line.len() > full || line.len() < full && !tail(line) {
-            break;
+            end = Some(j);
+        } else if line.len() > full {
+            return (end, false);
+        } else if line.len() < full {
+            if j == b.len() {
+                if key_base64_tail(line) {
+                    return (Some(j), true);
+                }
+                return (end, true);
+            }
+            if !key_base64_tail(line) {
+                return (end, false);
+            }
+            end = Some(j);
+            saw_short_tail = true;
+        } else {
+            end = Some(j);
         }
-        end = Some(j);
-        at = j;
-        if line.len() < full {
-            break;
+        if at_end_of_buf {
+            return (end, true);
         }
+        let Some(next) = next_brk else {
+            return (end, false);
+        };
+        line_start = next;
     }
-    end
 }
 
 /// The position after the line break at `s[i]`, a real one or one escaped in a JSON string; `None` if there is none.
-fn line_break(s: &[u8], i: usize) -> Option<usize> {
+pub(super) fn line_break(s: &[u8], i: usize) -> Option<usize> {
     [&b"\r\n"[..], b"\n", b"\\r\\n", b"\\n"].iter().find(|brk| s[i..].starts_with(brk)).map(|brk| i + brk.len())
 }
 
@@ -588,7 +874,7 @@ fn cut_tail(s: &str, set: &RuleSet) -> Option<Span> {
     }
     let window = &s[from..];
     let bytes = s.as_bytes();
-    let span = |m: regex::Match<'_>, kind| Span { start: from + m.start(), end: s.len(), kind };
+    let span = |m: regex::Match<'_>, kind| Span::new(from + m.start(), s.len(), kind);
     let lower = ascii_lower(window);
     let token_marker = set.rules.iter().filter(|r| matches!(r.kind, "API_KEY" | "TOKEN"))
         .any(|r| r.markers.iter().any(|m| window.contains(m.as_str())));
@@ -644,13 +930,13 @@ fn open_key_at_end(s: &str) -> Option<Span> {
         }
         body |= !line.is_empty();
     }
-    body.then(|| Span { start: header.start(), end: s.len(), kind: "PRIVATE_KEY" })
+    body.then(|| Span::new(header.start(), s.len(), "PRIVATE_KEY"))
 }
 
 
 /// The first to start, and of those the longest, wins where spans overlap; of two the same, the one found first,
 /// so a key in API_KEY=… is an API_KEY, not a SECRET.
-fn first_and_longest(mut found: Vec<Span>) -> Vec<Span> {
+pub(super) fn first_and_longest(mut found: Vec<Span>) -> Vec<Span> {
     found.sort_by(|x, y| x.start.cmp(&y.start).then(y.end.cmp(&x.end)));
     let mut next = 0;
     found.retain(|f| {
@@ -672,12 +958,20 @@ pub(super) struct Known {
     entries: Vec<(String, &'static str)>,
     hashes: HashSet<u64>,
     pub(super) total_bytes: usize,
+    pub(super) max_entry_len: usize,
     limit_exceeded: bool,
 }
 
 impl Known {
     pub(super) fn new(rules: &'static RuleSet) -> Self {
-        Self { rules, entries: Vec::new(), hashes: HashSet::new(), total_bytes: 0, limit_exceeded: false }
+        Self {
+            rules,
+            entries: Vec::new(),
+            hashes: HashSet::new(),
+            total_bytes: 0,
+            max_entry_len: 0,
+            limit_exceeded: false,
+        }
     }
 
     /// An empty set over the same rules, for finds that are not learned.
@@ -685,7 +979,43 @@ impl Known {
         Self::new(self.rules)
     }
 
-    fn learn(&mut self, v: &str, kind: &'static str) {
+    pub(super) fn max_entry_len(&self) -> usize {
+        self.max_entry_len
+    }
+
+    pub(super) fn entries(&self) -> &[(String, &'static str)] {
+        &self.entries
+    }
+
+    /// Conservative cheap pre-filter returning `false` only when `apply(s, &find(s, &mut self.scratch()), self)`
+    /// is guaranteed to return `None`.
+    #[allow(dead_code)]
+    pub(super) fn may_change(&self, s: &str) -> bool {
+        if s.contains('"') {
+            return true;
+        }
+        if s.len() >= 3 {
+            if s.contains("PRIVATE KEY") {
+                return true;
+            }
+            let mut lower: Option<Cow<'_, str>> = None;
+            for rule in &self.rules.rules {
+                if !rule.markers.is_empty() && !rule.markers.iter().any(|m| s.contains(m.as_str())) {
+                    continue;
+                }
+                if !rule.fold.is_empty() {
+                    let lower = lower.get_or_insert_with(|| ascii_lower(s));
+                    if !rule.fold.iter().any(|m| lower.contains(m.as_str())) {
+                        continue;
+                    }
+                }
+                return true;
+            }
+        }
+        self.entries.iter().any(|(v, _)| s.contains(v.as_str()))
+    }
+
+    pub(super) fn learn(&mut self, v: &str, kind: &'static str) {
         if v.chars().count() < MIN_KNOWN || v.contains("[REDACTED") {
             return;
         }
@@ -700,6 +1030,9 @@ impl Known {
             return;
         }
         self.total_bytes = projected;
+        if v.len() > self.max_entry_len {
+            self.max_entry_len = v.len();
+        }
         self.hashes.insert(h);
         self.entries.push((v.to_owned(), kind));
     }
@@ -724,26 +1057,33 @@ impl Known {
     }
 }
 
-fn append_known_echoes(
+pub(super) fn is_protected(rule_spans: &[Span], a: usize, b: usize) -> bool {
+    let at = rule_spans.partition_point(|f| f.end <= a);
+    rule_spans[at..]
+        .iter()
+        .take_while(|f| f.start < b)
+        .any(|f| f.kind == KEEP_SPAN)
+}
+
+pub(super) fn append_known_echoes(
     text: &str,
     rule_spans: &[Span],
     known: &Known,
     offsets: Option<&[usize]>,
+    last_committed_byte: Option<u8>,
+    max_entry_len: Option<usize>,
     found: &mut Vec<Span>,
 ) {
-    let protected = |a, b| {
-        let at = rule_spans.partition_point(|f| f.end <= a);
-        rule_spans[at..]
-            .iter()
-            .take_while(|f| f.start < b)
-            .any(|f| f.kind == KEEP_SPAN)
-    };
+    let prev = if offsets.is_none() { last_committed_byte } else { None };
     for (v, kind) in &known.entries {
+        if max_entry_len.is_some_and(|cap| v.len() > cap) {
+            continue;
+        }
         for (i, _) in text.match_indices(v.as_str()) {
             let end = i + v.len();
             let (a, b) = offsets.map_or((i, end), |map| (map[i], map[end]));
-            if stands_alone(text.as_bytes(), i, end) && !protected(a, b) {
-                found.push(Span { start: a, end: b, kind });
+            if stands_alone(text.as_bytes(), i, end, prev) && !is_protected(rule_spans, a, b) {
+                found.push(Span::new(a, b, kind));
             }
         }
     }
@@ -775,9 +1115,9 @@ fn render_redacted_spans(s: &str, end: usize, spans: &[Span]) -> String {
 /// `s` with the rules' finds and every known value in it replaced; `None` when nothing is.
 pub(super) fn apply(s: &str, rules: &Discovery, known: &Known) -> Option<String> {
     let mut found = rules.spans.clone();
-    append_known_echoes(s, &rules.spans, known, None, &mut found);
+    append_known_echoes(s, &rules.spans, known, None, None, None, &mut found);
     for encoded in &rules.encoded {
-        append_known_echoes(&encoded.text, &rules.spans, known, Some(&encoded.offsets), &mut found);
+        append_known_echoes(&encoded.text, &rules.spans, known, Some(&encoded.offsets), None, None, &mut found);
     }
     if !found.iter().any(|f| f.kind != KEEP_SPAN) {
         return None;
@@ -786,10 +1126,14 @@ pub(super) fn apply(s: &str, rules: &Discovery, known: &Known) -> Option<String>
 }
 
 /// Says `s[a..b]`, a known value, is the value itself and not a piece of a longer word: no letter or digit against
-/// either end that is a letter or digit.
-fn stands_alone(s: &[u8], a: usize, b: usize) -> bool {
+/// either end that is a letter or digit. When `a == 0`, checks `last_committed_byte` so window drains do not
+/// falsely split a word like `x|secret1234`.
+pub(super) fn stands_alone(s: &[u8], a: usize, b: usize, last_committed_byte: Option<u8>) -> bool {
     let alnum = |c: u8| c.is_ascii_alphanumeric();
-    !(a > 0 && alnum(s[a - 1]) && alnum(s[a])) && !(b < s.len() && alnum(s[b]) && alnum(s[b - 1]))
+    let left_byte = if a > 0 { Some(s[a - 1]) } else { last_committed_byte };
+    let left_blocked = left_byte.is_some_and(|lb| alnum(lb) && alnum(s[a]));
+    let right_blocked = b < s.len() && alnum(s[b]) && alnum(s[b - 1]);
+    !left_blocked && !right_blocked
 }
 
 
@@ -798,74 +1142,55 @@ pub(super) fn discover_text_windowed(s: &str, known: &mut Known) -> CoreResult<(
         let _ = find(s, known);
         return known.check_limit();
     }
-    let mut start = 0usize;
-    while start < s.len() {
-        let mut end = (start + STREAM_STRING_WINDOW_BYTES).min(s.len());
-        while end < s.len() && !s.is_char_boundary(end) {
-            end += 1;
-        }
-        let window = &s[start..end];
-        let mut out = Discovery::default();
-        discover_plain(window, 0, window.len(), known, &mut out, false);
-        known.check_limit()?;
-        if end >= s.len() {
-            break;
-        }
-        let mut next = end.saturating_sub(STREAM_STRING_OVERLAP_BYTES);
-        while next > start && !s.is_char_boundary(next) {
-            next -= 1;
-        }
-        start = next.max(start + 1);
-    }
-    Ok(())
+    discover_stream(PlainSource::new(s), known)
 }
 
 /// Applies rules + learned `known` values to `buf[..commit_limit]` and returns `(emitted_end, redacted_prefix)`.
-/// Extends `commit_limit` past any redaction span straddling it so credentials are never split.
-pub(super) fn redact_window_prefix(buf: &str, target_commit: usize, known: &Known) -> (usize, String) {
-    let mut scratch = known.scratch();
-    let mut rules = Discovery::default();
-    discover_plain(buf, 0, buf.len(), &mut scratch, &mut rules, false);
-
-    let mut found = rules.spans.clone();
-    append_known_echoes(buf, &rules.spans, known, None, &mut found);
+/// Respects `at_eof` clamping (`KEY_HEADER` `reached_eof` and spans touching `buf.len()`/`reached_eof`).
+pub(super) fn redact_window_prefix_at_eof(
+    buf: &str,
+    target_commit: usize,
+    known: &Known,
+    at_eof: bool,
+    last_committed_byte: Option<u8>,
+) -> (usize, String) {
+    let rule_spans = find_plain_spans(buf, known.rules);
+    let mut found = rule_spans.clone();
+    append_known_echoes(buf, &rule_spans, known, None, last_committed_byte, None, &mut found);
     let merged = first_and_longest(found);
 
     let mut commit_end = target_commit.min(buf.len());
     while commit_end > 0 && !buf.is_char_boundary(commit_end) {
         commit_end -= 1;
     }
-    for f in &merged {
-        if f.start < commit_end && f.end > commit_end {
-            commit_end = f.end;
+    if !at_eof {
+        if let Some(hdr_start) = open_key_clamp_start(buf, &rule_spans) {
+            commit_end = commit_end.min(hdr_start);
+        }
+        for f in &merged {
+            if f.start >= commit_end {
+                break;
+            }
+            if f.end == buf.len() || f.reached_eof {
+                commit_end = commit_end.min(f.start);
+                break;
+            }
+            if f.end > commit_end {
+                commit_end = f.end;
+            }
         }
     }
 
     (commit_end, render_redacted_spans(buf, commit_end, &merged))
 }
 
+/// Applies rules + learned `known` values to `buf[..commit_limit]` and returns `(emitted_end, redacted_prefix)`.
+/// Extends `commit_limit` past any redaction span straddling it so credentials are never split.
+pub(super) fn redact_window_prefix(buf: &str, target_commit: usize, known: &Known) -> (usize, String) {
+    redact_window_prefix_at_eof(buf, target_commit, known, target_commit >= buf.len(), None)
+}
+
 pub(super) fn scrub_large_plain_text_into(s: &str, known: &Known, out: &mut impl Write) -> CoreResult<()> {
-    let mut pos = 0usize;
-    let mut buf = String::with_capacity(STREAM_STRING_WINDOW_BYTES + STREAM_STRING_OVERLAP_BYTES);
-    while pos < s.len() || !buf.is_empty() {
-        if pos < s.len() && buf.len() < STREAM_STRING_WINDOW_BYTES {
-            let mut take_end = (pos + (STREAM_STRING_WINDOW_BYTES - buf.len())).min(s.len());
-            while take_end < s.len() && !s.is_char_boundary(take_end) {
-                take_end += 1;
-            }
-            buf.push_str(&s[pos..take_end]);
-            pos = take_end;
-        }
-        if pos >= s.len() {
-            let (_, redacted) = redact_window_prefix(&buf, buf.len(), known);
-            write_bytes(out, redacted.as_bytes())?;
-            buf.clear();
-            break;
-        }
-        let target = buf.len().saturating_sub(STREAM_STRING_OVERLAP_BYTES);
-        let (committed, redacted) = redact_window_prefix(&buf, target, known);
-        write_bytes(out, redacted.as_bytes())?;
-        buf.drain(..committed);
-    }
-    Ok(())
+    let budget = VerifyBudget::new(s.len().saturating_mul(4).saturating_add(65_536));
+    scrub_stream(PlainSource::new(s), known, Sink::Raw, &budget, out)
 }
