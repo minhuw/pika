@@ -57,6 +57,18 @@ Run from the repository root with Node `>=22.19.0`, `pnpm` `>=10`, and stable Ru
 - `crates/pika-server/` debug builds and `cargo test` work without the web dist bundle; build `apps/web/` first (`pnpm run build:web`) for release builds and `apps/desktop/`.
 - Orchestration tests (`packages/agent-modules/orchestration/vitest.config.ts`, 30 s timeout) use `packages/agent-modules/orchestration/tests/support/git-fixture.ts` (cleaned up in `finally`) and injectable `WorkerRuntime` executors or Pi's faux provider — never live providers.
 
+## Authoring RFCs
+
+Before proposing or marking any RFC in `docs/rfcs/` ready for sign-off:
+
+- **Isolate fault domains by RFC or independent Step:** Never tangle unrelated structural refactors, data-plane/ingest changes, breaking wire cutovers, and upgrade state machines in one coupled delivery. Separate internal refactors from breaking contract cutovers into distinct RFCs or strictly isolated Steps that each land, verify, and roll back independently.
+- **Pin one baseline commit and verify every symbol in code:** Measure LOC, file lists, error enums, and lockfile dependency versions from one committed `HEAD` (never mix `HEAD` with uncommitted edits). Never invent traits, methods, or variants without verifying dyn-compatibility (`E0038`), orphan rules, and independent Cargo feature builds (`--no-default-features` and single features).
+- **Trace symmetric pairs end-to-end:** Never alter one side of a paired invariant without checking the other — prepare vs. commit (`crates/pika-core/src/ingest.rs`), streaming vs. DOM redaction (`crates/pika-core/src/redact/`), `crates/pika-backend/` vs. `workers/pika-edge/` pre-dispatch and query parsing, and `package.json` vs. `.github/workflows/ci.yml`, `Dockerfile`, and `.github/workflows/pika-image.yml`.
+- **Design from shipped-binary physics, not clean-room steady state:** Either declare an explicit clean-slate cutover (no mixed-version support) or trace actual already-shipped peers — Cloudflare Worker/DO rolling deploy skew, published `pika-node` supervisor/CLI/ingest behavior, OS installers (`apps/desktop/scripts/install-mac.mjs`), and release workflows (`.github/workflows/release-node.yml`).
+- **Verify physical resource and RPC limits on the full path:** Check actual object formats, GC/intent ownership, `DO_MAX_SQL_LIMIT` bounds, per-RPC response caps (`ingest-heads` vs. `commit-batch`), and already-held `IsolateMemoryPool` permits (`crates/pika-core/src/mem_cap.rs`) against worst-case incompressible inputs before claiming bounded memory.
+- **Keep RFC claims grounded:** Use relative Markdown links (never local `file://` URIs), cite only real test suites/scripts, and never claim `verified`, `zero regression`, or `0 remaining P1 findings` from static analysis or author-guided spot checks.
+- **Self-review with unanchored counterexamples, not patch spot checks:** Before handing an RFC for sign-off, run fresh read-only reviewers with no edit-focused prompt anchoring, and force 5 concrete falsification checks: (1) cross-stage boundary truth tables (`N-1`, `N`, `N+1` × delimiter variants), (2) whole-batch / whole-page / whole-session multiplicity (`N × medium` inputs that bypass single-line caps), (3) worst-case encoding/duplication amplification (base64 `4/3×`, JSON escaping `6×`, cloned `facts`/`drafts`), (4) every GC & lifecycle exit path (orphan GC, TTL `expire_intents_to_retired` → `sweep_gc`, commit consumption), and (5) algebraic invariant counterexamples (overlapping + gapped intervals breaking `SUM == diff`).
+
 ## Do not touch
 
 - Generated build and dependency state (node_modules, Cargo target directories, web dist output, Electron out/dist/test-results, and the pika-node .node-path file).
