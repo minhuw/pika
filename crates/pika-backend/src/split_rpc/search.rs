@@ -139,7 +139,7 @@ pub async fn worker_execute_search<C: SearchCatalog, O: Objects, Z: ZstdCodec>(
         run_search_with_catalog(cfg, catalog, objs, codec, clock, params).await?;
     let mut val = serde_json::to_value(&res).map_err(|e| CoreError::Internal(e.into()))?;
     if scope != ReadScope::Owner {
-        scrub_content(&mut val);
+        scrub_content(&mut val)?;
     }
     Ok((val, r2_collect_ms, r2_project_ms))
 }

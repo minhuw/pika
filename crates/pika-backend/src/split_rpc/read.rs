@@ -244,7 +244,7 @@ pub fn do_read_tail_chunk<M: Meta>(
     .map_err(downcast_core_err)
 }
 
-/// Streams a pinned session's verbatim (Owner/Agent) or two-pass redacted (Public) NDJSON lines
+/// Streams a pinned session's verbatim (Owner) or two-pass redacted (Public/Agent) NDJSON lines
 /// directly in `EdgeWorker` using `PjlFrameCursor` without materializing `Vec<PjlLine>`.
 #[allow(clippy::too_many_arguments)]
 pub async fn worker_stream_session_ndjson<M: ReadPinMeta, O: Objects, Z: ZstdCodec, W: std::io::Write>(
@@ -257,13 +257,16 @@ pub async fn worker_stream_session_ndjson<M: ReadPinMeta, O: Objects, Z: ZstdCod
     footers: Option<&HashMap<String, PjlFooter>>,
     out: &mut W,
 ) -> CoreResult<usize> {
-    let op = if pin.scope == ReadScope::Public {
+    // Every non-Owner scope (Public AND Agent) is session-scoped two-pass redacted, failing
+    // closed with `ScopeLimitExceeded` (`RFC-009` §3.3); only Owner streams verbatim lines.
+    let redact = pin.scope != ReadScope::Owner;
+    let op = if redact {
         MemOpClass::EdgePublicTwoPassRead
     } else {
         MemOpClass::EdgePagedRead
     };
     let _permit = caps.try_acquire(op)?;
-    if pin.scope == ReadScope::Public {
+    if redact {
         pika_core::read_pin::stream_two_pass_redacted_session(
             pin,
             tail_cache,

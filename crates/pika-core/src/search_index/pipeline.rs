@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::{self, SETTING_CATALOG_REV, chunk_params, placeholders};
 use crate::fold::{MARK_END, MARK_START, TITLE_CHARS};
-use crate::redact::{self, Scope};
+use crate::redact::{self, PikaScope};
 use crate::search_seam::{DocKey, SearchKind};
 use crate::tokenizer::{ParsedQuery, QueryToken, Token, parsed_query_matches_tokens, tokenize};
 use crate::traits::{Clock, MetaRead, Objects, SqlVal, ZstdCodec, assert_bind_limit};
@@ -2178,11 +2178,13 @@ async fn project_single_candidate<O: Objects, Z: ZstdCodec>(
             .map(|(_, kind, text)| text.len() + 3 >= kind.cap())
             .collect();
         {
-            let mut scope = Scope::new();
+            let mut scope = PikaScope::new();
             for ((_, _, text), &cut) in parts.iter_mut().zip(&flags) {
                 scope.maybe_cut_text(text, cut);
             }
-            scope.finish();
+            // Hit-scoped, fail-closed (`RFC-009` §3.3): stale-rules sibling re-redaction never
+            // projects partially scrubbed `.pdc` text; overflow is `503 scope_limit_exceeded`.
+            scope.finish()?;
         }
 
         let Some((_, _, scrubbed_text)) = parts
@@ -2761,7 +2763,7 @@ pub fn build_snippet(
 fn scrub_response<'a>(
     titles: impl IntoIterator<Item = &'a mut String>,
     hits: impl IntoIterator<Item = &'a mut Hit>,
-) {
+) -> CoreResult<()> {
     let mut hits: Vec<_> = hits.into_iter().collect();
     let marked: Vec<String> = hits
         .iter_mut()
@@ -2771,7 +2773,7 @@ fn scrub_response<'a>(
             raw
         })
         .collect();
-    let mut scope = Scope::new();
+    let mut scope = PikaScope::new();
     for title in titles {
         scope.cut_text(title, TITLE_CHARS);
     }
@@ -2779,7 +2781,8 @@ fn scrub_response<'a>(
         scope.cut_text(&mut hit.session_title, TITLE_CHARS);
         scope.text(&mut hit.snippet);
     }
-    scope.finish();
+    // Response-scoped, fail-closed (`RFC-009` §3.3): nothing is rendered on overflow.
+    scope.finish()?;
     for (hit, marked) in hits.into_iter().zip(marked) {
         hit.snippet = if hit.snippet == marked.replace([MARK_START, MARK_END], "") {
             render_snippet(&marked)
@@ -2787,6 +2790,7 @@ fn scrub_response<'a>(
             escape_html(&hit.snippet)
         };
     }
+    Ok(())
 }
 
 fn make_hit(entry: ProjectedEntry, meta: Option<&SessionMeta>) -> Hit {
@@ -2809,7 +2813,7 @@ pub fn finalize_search(
     plan: &SearchPlan,
     groups: &GroupResolution,
     projected: ProjectedHits,
-) -> SearchResults {
+) -> CoreResult<SearchResults> {
     match projected {
         ProjectedHits::Entries {
             hits,
@@ -2828,8 +2832,8 @@ pub fn finalize_search(
             } else {
                 None
             };
-            scrub_response(std::iter::empty(), items.iter_mut());
-            SearchResults::Entries(SearchPage { items, next_cursor })
+            scrub_response(std::iter::empty(), items.iter_mut())?;
+            Ok(SearchResults::Entries(SearchPage { items, next_cursor }))
         }
         ProjectedHits::Sessions { groups: pgroups } => {
             let mut items = Vec::with_capacity(pgroups.len());
@@ -2862,11 +2866,11 @@ pub fn finalize_search(
                 titles.push(&mut item.session_title);
                 all_hits.extend(item.hits.iter_mut());
             }
-            scrub_response(titles, all_hits);
-            SearchResults::Sessions(SearchPage {
+            scrub_response(titles, all_hits)?;
+            Ok(SearchResults::Sessions(SearchPage {
                 items,
                 next_cursor: None,
-            })
+            }))
         }
     }
 }
@@ -3052,14 +3056,14 @@ pub async fn run_search_with_catalog<C: SearchCatalog, O: Objects, Z: ZstdCodec>
                             has_more: final_has_more,
                             need_backfill_cursor: None,
                         },
-                    );
+                    )?;
                 }
                 ProjectedHits::Sessions { groups: pgroups } => {
                     break 'backfill finalize_search(
                         &plan,
                         &groups,
                         ProjectedHits::Sessions { groups: pgroups },
-                    );
+                    )?;
                 }
             }
         };

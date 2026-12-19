@@ -15,6 +15,7 @@ use std::collections::{BTreeSet, HashMap};
 use pika_core::catalog::{self, get_published_projects, list_session_priced_calls};
 use pika_core::gc::session_stream_key;
 use pika_core::read_pin::{ReadPin, ReadScope, acquire_read_pin};
+use pika_core::search_index::pipeline::is_search_busy;
 use pika_core::sql_params;
 use pika_core::traits::{Clock, Meta, MetaRead};
 use pika_core::util::{base64_decode, base64url_encode, format_iso_ms, parse_iso_ms};
@@ -139,37 +140,104 @@ fn bad_read(msg: impl Into<String>) -> ReadError {
     ReadError::with_message(400, "bad_request", msg)
 }
 
+/// Maps a catalog-referenced object fetch failure (`.pdx` sidecar, sealed `.pjl`) on a
+/// general read path (`RFC-009` §3.4): a live object miss stays `503 <not_found_code>`
+/// (`read_unavailable`), `Transient` is `503 service_unavailable`, a precondition race is
+/// `503 read_unavailable`, and invalid input is `400 bad_request` — never `500`.
 fn map_object_err(e: ObjectsError, not_found_code: &'static str) -> ReadError {
     match e {
         ObjectsError::NotFound(_) => ReadError::new(503, not_found_code),
-        other => ReadError::from_err(anyhow::anyhow!("{other}")),
+        ObjectsError::Transient(err) => {
+            ReadError::with_message(503, "service_unavailable", format!("{err:#}"))
+        }
+        ObjectsError::Conflict(msg) => ReadError::with_message(503, "read_unavailable", msg),
+        ObjectsError::InvalidInput(msg) => ReadError::with_message(400, "bad_request", msg),
+    }
+}
+
+fn mem_pool_busy_read_err(msg: String) -> ReadError {
+    ReadError {
+        status: 503,
+        error: "mem_pool_busy",
+        message: Some(msg),
+        retry_after_secs: Some(1),
+        busy_search: false,
+        body: None,
+    }
+}
+
+/// Context-aware `CoreError` → HTTP mapping for general session reads (Native + Edge
+/// entries/raw/image/turns/updates/trace/export, `RFC-009` §3.4 "General Reads" column).
+///
+/// `ServiceUnavailable` (live catalog-referenced object miss via `map_object_miss`, or a
+/// transient store failure) and `Conflict` (optimistic precondition race) both surface as
+/// `503 read_unavailable`; `StorageInconsistency` (structural / checksum corruption) is
+/// `503 storage_inconsistency`; `ScopeLimitExceeded` fails closed with
+/// `503 scope_limit_exceeded`.
+pub fn map_read_core_error(err: &CoreError) -> ReadError {
+    match err {
+        CoreError::MemPoolBusy(msg) => mem_pool_busy_read_err(msg.clone()),
+        CoreError::ScopeLimitExceeded(msg) => {
+            ReadError::with_message(503, "scope_limit_exceeded", msg.clone())
+        }
+        CoreError::NotFound(_) => ReadError::not_found(),
+        CoreError::PayloadTooLarge(msg) => ReadError::with_message(413, "too_large", msg.clone()),
+        CoreError::StorageInconsistency(msg) => {
+            ReadError::with_message(503, "storage_inconsistency", msg.clone())
+        }
+        CoreError::BadRequest(msg) => ReadError::with_message(400, "bad_request", msg.clone()),
+        CoreError::ServiceUnavailable(msg) | CoreError::Conflict(msg) => {
+            ReadError::with_message(503, "read_unavailable", msg.clone())
+        }
+        CoreError::Internal(e) => {
+            ReadError::with_message(500, "internal_error", format!("{e:#}"))
+        }
+    }
+}
+
+/// Context-aware `CoreError` → HTTP mapping for search (Native `read/search.rs` + Edge
+/// `handle_edge_search`, `RFC-009` §3.4 "Search Paths" column).
+///
+/// Search-index lock contention keeps `503 search_busy` + `Retry-After: 1`; `Conflict`
+/// (including `catalog_rev` retry exhaustion) and `ServiceUnavailable` stay
+/// `503 service_unavailable` (never `409`), `Conflict` adding `Retry-After: 1`.
+pub fn map_search_core_error(err: &CoreError) -> ReadError {
+    if is_search_busy(err) {
+        return ReadError {
+            status: 503,
+            error: "search_busy",
+            message: Some(err.to_string()),
+            retry_after_secs: Some(1),
+            busy_search: true,
+            body: None,
+        };
+    }
+    match err {
+        CoreError::MemPoolBusy(msg) => mem_pool_busy_read_err(msg.clone()),
+        CoreError::ScopeLimitExceeded(msg) => {
+            ReadError::with_message(503, "scope_limit_exceeded", msg.clone())
+        }
+        CoreError::ServiceUnavailable(msg) => {
+            ReadError::with_message(503, "service_unavailable", msg.clone())
+        }
+        CoreError::Conflict(msg) => ReadError {
+            retry_after_secs: Some(1),
+            ..ReadError::with_message(503, "service_unavailable", msg.clone())
+        },
+        CoreError::Internal(e) => {
+            ReadError::with_message(500, "internal_error", format!("{e:#}"))
+        }
+        CoreError::NotFound(msg) => ReadError::with_message(404, "not_found", msg.clone()),
+        CoreError::PayloadTooLarge(msg) => ReadError::with_message(413, "too_large", msg.clone()),
+        CoreError::StorageInconsistency(msg) => {
+            ReadError::with_message(503, "storage_inconsistency", msg.clone())
+        }
+        CoreError::BadRequest(msg) => ReadError::with_message(400, "bad_request", msg.clone()),
     }
 }
 
 fn map_mem_pool_err(err: CoreError) -> ReadError {
-    match err {
-        CoreError::MemPoolBusy(msg) => ReadError {
-            status: 503,
-            error: "mem_pool_busy",
-            message: Some(msg),
-            retry_after_secs: Some(1),
-            busy_search: false,
-            body: None,
-        },
-        CoreError::ScopeLimitExceeded(msg) => {
-            ReadError::with_message(503, "scope_limit_exceeded", msg)
-        }
-        CoreError::NotFound(_) => ReadError::not_found(),
-        CoreError::PayloadTooLarge(msg) => ReadError::with_message(413, "too_large", msg),
-        CoreError::StorageInconsistency(msg) => {
-            ReadError::with_message(503, "storage_inconsistency", msg)
-        }
-        CoreError::BadRequest(msg) => ReadError::with_message(400, "bad_request", msg),
-        CoreError::ServiceUnavailable(msg) | CoreError::Conflict(msg) => {
-            ReadError::with_message(503, "read_unavailable", msg)
-        }
-        CoreError::Internal(e) => ReadError::from_err(e),
-    }
+    map_read_core_error(&err)
 }
 
 fn acquire_read_permit(caps: &IsolateCaps, op: MemOpClass) -> Result<MemPermit, ReadError> {
@@ -386,4 +454,159 @@ fn parse_cursor_i64_str(cursor: Option<&str>) -> Result<Option<(i64, String)>, R
             Ok((cursor_int(&vals, 0)?, cursor_str(&vals, 1)?.to_owned()))
         })
         .transpose()
+}
+
+#[cfg(test)]
+mod error_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn map_read_core_error_matches_rfc009_table() {
+        let cases: Vec<(CoreError, u16, &str, Option<u64>)> = vec![
+            (CoreError::NotFound("gone".into()), 404, "not_found", None),
+            (
+                CoreError::ServiceUnavailable("object missing: k".into()),
+                503,
+                "read_unavailable",
+                None,
+            ),
+            (
+                CoreError::Conflict("precondition".into()),
+                503,
+                "read_unavailable",
+                None,
+            ),
+            (
+                CoreError::StorageInconsistency("bad checksum".into()),
+                503,
+                "storage_inconsistency",
+                None,
+            ),
+            (
+                CoreError::BadRequest("invalid".into()),
+                400,
+                "bad_request",
+                None,
+            ),
+            (
+                CoreError::PayloadTooLarge("big".into()),
+                413,
+                "too_large",
+                None,
+            ),
+            (
+                CoreError::MemPoolBusy("full".into()),
+                503,
+                "mem_pool_busy",
+                Some(1),
+            ),
+            (
+                CoreError::ScopeLimitExceeded("overflow".into()),
+                503,
+                "scope_limit_exceeded",
+                None,
+            ),
+            (
+                CoreError::Internal(anyhow::anyhow!("boom")),
+                500,
+                "internal_error",
+                None,
+            ),
+        ];
+        for (err, status, code, retry_after) in cases {
+            let mapped = map_read_core_error(&err);
+            assert_eq!(
+                (mapped.status, mapped.error, mapped.retry_after_secs),
+                (status, code, retry_after),
+                "unexpected read mapping for {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_search_core_error_matches_rfc009_table() {
+        let cases: Vec<(CoreError, u16, &str, Option<u64>, bool)> = vec![
+            (CoreError::NotFound("gone".into()), 404, "not_found", None, false),
+            (
+                CoreError::ServiceUnavailable("search index object missing: k".into()),
+                503,
+                "service_unavailable",
+                None,
+                false,
+            ),
+            (
+                CoreError::Conflict("catalog_rev conflict".into()),
+                503,
+                "service_unavailable",
+                Some(1),
+                false,
+            ),
+            (
+                CoreError::StorageInconsistency("corrupt pdc".into()),
+                503,
+                "storage_inconsistency",
+                None,
+                false,
+            ),
+            (
+                CoreError::BadRequest("bad query".into()),
+                400,
+                "bad_request",
+                None,
+                false,
+            ),
+            (
+                CoreError::MemPoolBusy("full".into()),
+                503,
+                "mem_pool_busy",
+                Some(1),
+                false,
+            ),
+            (
+                CoreError::ScopeLimitExceeded("overflow".into()),
+                503,
+                "scope_limit_exceeded",
+                None,
+                false,
+            ),
+            (
+                CoreError::ServiceUnavailable("SearchBusy: hot backlog".into()),
+                503,
+                "search_busy",
+                Some(1),
+                true,
+            ),
+        ];
+        for (err, status, code, retry_after, busy) in cases {
+            let mapped = map_search_core_error(&err);
+            assert_eq!(
+                (
+                    mapped.status,
+                    mapped.error,
+                    mapped.retry_after_secs,
+                    mapped.busy_search
+                ),
+                (status, code, retry_after, busy),
+                "unexpected search mapping for {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_object_err_distinguishes_not_found_transient_conflict_and_invalid() {
+        let nf = map_object_err(ObjectsError::NotFound("k".into()), "read_unavailable");
+        assert_eq!((nf.status, nf.error), (503, "read_unavailable"));
+
+        let tr = map_object_err(
+            ObjectsError::Transient(anyhow::anyhow!("r2 503")),
+            "read_unavailable",
+        );
+        assert_eq!((tr.status, tr.error), (503, "service_unavailable"));
+
+        let cf = map_object_err(ObjectsError::Conflict("etag".into()), "read_unavailable");
+        assert_eq!((cf.status, cf.error), (503, "read_unavailable"));
+
+        let inv = map_object_err(ObjectsError::InvalidInput("range".into()), "read_unavailable");
+        assert_eq!((inv.status, inv.error), (400, "bad_request"));
+    }
 }

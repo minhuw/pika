@@ -4,7 +4,7 @@ use pika_core::catalog::HIDDEN_SESSION_IDS_SQL;
 use pika_core::pdx::{PdxHerderEvent, decode_pdx};
 use pika_core::pjl_cursor::stream_pinned_lines;
 use pika_core::read_pin::{ReadScope, acquire_read_pin};
-use pika_core::redact::Scope;
+use pika_core::redact::PikaScope;
 use pika_core::sql_params;
 use pika_core::traits::{Clock, Meta, MetaReadExt, Objects, SqlRow, SqlVal, ZstdCodec};
 use pika_core::util::{format_iso_ms, parse_json_lenient};
@@ -162,20 +162,25 @@ pub fn handle_herder_runs<M: Meta>(
         params.push((limit + 1).into());
 
         let runs = tx.query_map(&sql, &params, |r| run_summary_from_row(r, &names))?;
-        let mut page_res = build_page(runs, limit, |run| {
+        let page_res = build_page(runs, limit, |run| {
             vec![json!(run.last_at_ms), json!(run.run_id)]
         });
+        Ok(page_res)
+    })
+    .map_err(ReadError::from_err)
+    .and_then(|mut page_res| {
+        // Response-scoped, fail-closed (`RFC-009` §3.3), outside `meta.read` so overflow is
+        // `503 scope_limit_exceeded`, never `500`.
         if scope != ReadScope::Owner {
-            let mut sc = Scope::new();
+            let mut sc = PikaScope::new();
             for run in &mut page_res.items {
                 sc.text(&mut run.title);
                 sc.text(&mut run.repo);
             }
-            sc.finish();
+            sc.finish().map_err(map_mem_pool_err)?;
         }
         Ok(page_res)
     })
-    .map_err(ReadError::from_err)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -288,8 +293,7 @@ pub async fn handle_herder_run_detail<M: Meta, O: Objects>(
                 .get_all(&seg.sidecar)
                 .await
                 .map_err(|e| map_object_err(e, "read_unavailable"))?;
-            let pdx = decode_pdx(codec, &pdx_bytes)
-                .map_err(|e| ReadError::from_err(anyhow::anyhow!("{e}")))?;
+            let pdx = decode_pdx(codec, &pdx_bytes).map_err(map_mem_pool_err)?;
             for ev in pdx.herder_events {
                 metas.insert(ev.seq, ev);
             }
@@ -329,7 +333,7 @@ pub async fn handle_herder_run_detail<M: Meta, O: Objects>(
     }
 
     if scope != ReadScope::Owner {
-        let mut redact_scope = Scope::new();
+        let mut redact_scope = PikaScope::new();
         redact_scope.text(&mut run.title);
         redact_scope.text(&mut run.repo);
         if let Some(ref mut g) = goal {
@@ -366,7 +370,7 @@ pub async fn handle_herder_run_detail<M: Meta, O: Objects>(
                 redact_scope.text(p);
             }
         }
-        redact_scope.finish();
+        redact_scope.finish().map_err(map_mem_pool_err)?;
     }
 
     Ok(RunDetail {

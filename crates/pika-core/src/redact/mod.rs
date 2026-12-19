@@ -42,6 +42,7 @@
 
 mod guards;
 mod json;
+mod pika;
 mod rules;
 
 use std::borrow::Cow;
@@ -51,6 +52,8 @@ use std::io::Write;
 use serde_json::Value;
 
 pub use guards::secret_name;
+pub use pika::{PIKA_RULES, PikaScope, scrub_content, scrub_cut_text, scrub_text};
+pub use rules::{CutGuard, RuleSet, TokenRule};
 pub(crate) use json::{decode_json_string_chunk, json_string_decoded_len};
 
 use guards::field_reference;
@@ -82,40 +85,36 @@ pub const REDACTED: &str = "[REDACTED]";
 /// would turn up all over ordinary text; 8 is what the assignment rule asks of a value.
 pub const MIN_KNOWN: usize = 8;
 
-fn scrub_text_inner(s: &str, cut: bool) -> Cow<'_, str> {
-    let mut known = Known::default();
+/// Fails closed: a text whose own learned values overflow [`MAX_SCOPE_BYTES`] becomes [`REDACTED`] whole.
+fn scrub_text_inner<'s>(rules: &'static RuleSet, s: &'s str, cut: bool) -> Cow<'s, str> {
+    let mut known = Known::new(rules);
     let spans = discover(s, &mut known, 0, cut, false);
+    if known.check_limit().is_err() {
+        return Cow::Borrowed(REDACTED);
+    }
     match apply(s, &spans, &known) {
         Some(out) => Cow::Owned(out),
         None => Cow::Borrowed(s),
     }
 }
 
-/// Scrubs one text on its own: borrowed back unchanged, with nothing allocated, when nothing is found.
-pub fn scrub_text(s: &str) -> Cow<'_, str> {
-    scrub_text_inner(s, false)
+/// Scrubs one text on its own with `rules`: borrowed back unchanged, with nothing allocated, when nothing is found.
+pub fn scrub_text_with<'s>(rules: &'static RuleSet, s: &'s str) -> Cow<'s, str> {
+    scrub_text_inner(rules, s, false)
 }
 
-/// Scrubs text that pika stored cut at its end: a title cut from the first prompt, a turn's reply, a search document
-/// at its cap. The cut may have left only the start of a credential, which no rule recognises without its end, so that
-/// start becomes the marker of its kind too. Everything else is scrubbed as [`scrub_text`] does; ordinary text at the
-/// end is kept.
-pub fn scrub_cut_text(s: &str) -> Cow<'_, str> {
-    scrub_text_inner(s, true)
-}
-
-/// Scrubs one piece of session content (an entry's raw line, a tool call's arguments) in a scope of its own.
-pub fn scrub_content(value: &mut Value) {
-    let mut scope = Scope::new();
-    scope.content(value);
-    scope.finish();
+/// Scrubs text stored cut at its end: a title cut from the first prompt, a turn's reply, a search document at its
+/// cap. The cut may have left only the start of a credential, which no rule recognises without its end, so that
+/// start becomes the marker of its kind too. Everything else is scrubbed as [`scrub_text_with`] does; ordinary text
+/// at the end is kept.
+pub fn scrub_cut_text_with<'s>(rules: &'static RuleSet, s: &'s str) -> Cow<'s, str> {
+    scrub_text_inner(rules, s, true)
 }
 
 /// One response's scrubbing. Each string given to it is read by the rules once, when it is given; [`Scope::finish`]
 /// then replaces what they found, and every value of [`MIN_KNOWN`] characters or more found anywhere in the scope, in
 /// every string. Strings are changed only by `finish`, apart from secret-named fields, which become [`REDACTED`]
 /// at once.
-#[derive(Default)]
 pub struct Scope<'a> {
     targets: Vec<Target<'a>>,
     /// The rules' finds, one list per string scrubbed as text, in the order the strings were read.
@@ -129,8 +128,14 @@ enum Target<'a> {
 }
 
 impl<'a> Scope<'a> {
-    pub fn new() -> Self {
-        Self::default()
+    /// A scope finding credentials with `rules`.
+    pub fn with_rules(rules: &'static RuleSet) -> Self {
+        Self { targets: Vec::new(), spans: Vec::new(), known: Known::new(rules) }
+    }
+
+    /// The rules this scope finds credentials with.
+    pub fn rules(&self) -> &'static RuleSet {
+        self.known.rules
     }
 
     /// A text of the response: a title, a snippet, a command, a log line.
@@ -192,8 +197,11 @@ impl<'a> Scope<'a> {
         });
     }
 
-    /// Replaces what was found, in every string given.
-    pub fn finish(self) {
+    /// Replaces what was found, in every string given. Fails closed with [`CoreError::ScopeLimitExceeded`], before
+    /// any string is changed, when the values learned in the scope overflowed [`MAX_SCOPE_BYTES`]; the caller must
+    /// then serve none of them.
+    pub fn finish(self) -> CoreResult<()> {
+        self.known.check_limit()?;
         let Scope {
             targets,
             spans,
@@ -218,6 +226,7 @@ impl<'a> Scope<'a> {
                 }),
             }
         }
+        Ok(())
     }
 
     /// Tracked byte size of the learned cross-session secret set.
@@ -241,29 +250,44 @@ impl<'a> Scope<'a> {
         self.known.check_limit()
     }
 
-    /// Pass-2 application of rules + learned secrets to a single plain text string.
-    pub fn apply_text<'b>(&self, s: &'b str) -> Cow<'b, str> {
+    /// Pass-2 application of rules + learned secrets to a single plain text string. Fails closed when the scope's
+    /// learned set overflowed or a large text cannot be scrubbed: the caller must not fall back to `s`.
+    pub fn apply_text<'b>(&self, s: &'b str) -> CoreResult<Cow<'b, str>> {
+        self.known.check_limit()?;
         if s.len() <= STREAM_SMALL_STRING_BYTES {
-            let mut scratch = Known::default();
+            let mut scratch = self.known.scratch();
             let found = find(s, &mut scratch);
-            match apply(s, &found, &self.known) {
+            Ok(match apply(s, &found, &self.known) {
                 Some(out) => Cow::Owned(out),
                 None => Cow::Borrowed(s),
-            }
+            })
         } else {
             let mut out = Vec::new();
-            let _ = scrub_large_plain_text_into(s, &self.known, &mut out);
-            match String::from_utf8(out) {
-                Ok(res) if res == s => Cow::Borrowed(s),
-                Ok(res) => Cow::Owned(res),
-                Err(_) => Cow::Borrowed(s),
-            }
+            scrub_large_plain_text_into(s, &self.known, &mut out)?;
+            let res = String::from_utf8(out).map_err(|e| CoreError::Internal(e.into()))?;
+            Ok(if res == s { Cow::Borrowed(s) } else { Cow::Owned(res) })
         }
     }
 
+    /// Pass-2 counterpart of [`Scope::maybe_cut_text`]: the rules and the scope's learned values applied to `s`, and
+    /// when `cut`, the start of a credential the cut may have left at its end too.
+    pub fn apply_maybe_cut_text<'b>(&self, s: &'b str, cut: bool) -> CoreResult<Cow<'b, str>> {
+        if !cut {
+            return self.apply_text(s);
+        }
+        self.known.check_limit()?;
+        let mut scratch = self.known.scratch();
+        let found = discover(s, &mut scratch, 0, true, false);
+        Ok(match apply(s, &found, &self.known) {
+            Some(out) => Cow::Owned(out),
+            None => Cow::Borrowed(s),
+        })
+    }
+
     /// Pass-2 application of rules + learned secrets to an in-memory parsed JSON value.
-    pub fn apply_value(&self, value: &mut Value) {
-        let mut scratch = Known::default();
+    pub fn apply_value(&self, value: &mut Value) -> CoreResult<()> {
+        self.known.check_limit()?;
+        let mut scratch = self.known.scratch();
         let mut per_str = Vec::new();
         visit(value, true, false, &mut |key, s, treat| match treat {
             Treat::Text => {
@@ -290,37 +314,31 @@ impl<'a> Scope<'a> {
                 }
             }
         });
+        Ok(())
     }
 
     /// Unified zero-DOM Pass-2 streaming redaction of one raw JSONL line into `out`
     /// (`RFC-007` §3.2.1–3.2.2), applying memory omission (`memory_calls`), secret-field redaction,
     /// collision-free key renaming, and cross-session echo scrubbing in `<= 4 MiB` flat RAM.
-    pub fn scrub_line_streaming<W: Write>(
+    pub(crate) fn scrub_line_streaming_omit_memory<W: Write>(
         &self,
         line: &str,
         memory_calls: &BTreeSet<String>,
         out: &mut W,
     ) -> CoreResult<()> {
+        self.known.check_limit()?;
         stream_scrub_json_line_into(line, memory_calls, &self.known, out)
-    }
-
-    /// Pass-2 convenience redaction returning an owned `String`.
-    pub fn scrub_line(&self, line: &str, memory_calls: &BTreeSet<String>) -> CoreResult<String> {
-        let mut buf = Vec::with_capacity(line.len().min(STREAM_SMALL_STRING_BYTES));
-        self.scrub_line_streaming(line, memory_calls, &mut buf)?;
-        String::from_utf8(buf).map_err(|e| CoreError::Internal(e.into()))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::rules::RULES;
     use super::*;
 
     /// Every rule is skipped by a plain substring check unless one of its markers is in the text.
     #[test]
     fn every_rule_has_a_marker() {
-        for rule in RULES.iter() {
+        for rule in PIKA_RULES.rules.iter() {
             assert!(
                 !rule.markers.is_empty() || !rule.fold.is_empty(),
                 "{} has no marker",
@@ -357,10 +375,10 @@ mod tests {
         let mut json_val =
             serde_json::json!({ "header": format!("Bearer {token}"), "note": "ok" });
         let mut echo_text = format!("seen {token} earlier");
-        let mut scope = Scope::new();
+        let mut scope = PikaScope::new();
         scope.content(&mut json_val);
         scope.text(&mut echo_text);
-        scope.finish();
+        scope.finish().unwrap();
         assert!(!json_val.to_string().contains(&token));
         assert_eq!(echo_text, "seen [REDACTED:API_KEY] earlier");
 
@@ -389,23 +407,23 @@ mod tests {
 
         let mut cut_str = "prefix pko_AbCd012345".to_owned();
         let mut sibling = "later pko_AbCd012345 in prose".to_owned();
-        let mut cut_scope = Scope::new();
+        let mut cut_scope = PikaScope::new();
         cut_scope.cut_text(&mut cut_str, 18);
         cut_scope.text(&mut sibling);
-        cut_scope.finish();
+        cut_scope.finish().unwrap();
         assert_eq!(cut_str, "prefix [REDACTED:API_KEY]");
         assert_eq!(sibling, "later pko_AbCd012345 in prose");
 
         let mut uncut = "prefix pko_AbCd012345".to_owned();
-        let mut s_uncut = Scope::new();
+        let mut s_uncut = PikaScope::new();
         s_uncut.maybe_cut_text(&mut uncut, false);
-        s_uncut.finish();
+        s_uncut.finish().unwrap();
         assert_eq!(uncut, "prefix pko_AbCd012345");
 
         let mut is_cut = "prefix pko_AbCd012345".to_owned();
-        let mut s_cut = Scope::new();
+        let mut s_cut = PikaScope::new();
         s_cut.maybe_cut_text(&mut is_cut, true);
-        s_cut.finish();
+        s_cut.finish().unwrap();
         assert_eq!(is_cut, "prefix [REDACTED:API_KEY]");
     }
 
@@ -431,7 +449,7 @@ mod tests {
         let prefixed = format!("my_{secret}");
         assert_eq!(scrub_text(&prefixed), prefixed);
 
-        let mut scope = Scope::new();
+        let mut scope = PikaScope::new();
         let mut hit_limit = false;
         for i in 0..35_000u32 {
             let line = format!(r#"{{"text":"token sk-proj-{i:08}ABCDEFGHIJKLMNOPQRSTUV"}}"#);
@@ -470,7 +488,7 @@ mod tests {
             format!("not json at all {k1} tail"),
         ];
 
-        let mut scope = Scope::new();
+        let mut scope = PikaScope::new();
         for l in &lines {
             scope.discover(l).unwrap();
         }
@@ -482,10 +500,10 @@ mod tests {
             let expected_val: Value = match crate::util::parse_json_lenient(l) {
                 Ok(mut v) => {
                     crate::read_pin::omit_memory(&mut v, &mem_calls);
-                    scope.apply_value(&mut v);
+                    scope.apply_value(&mut v).unwrap();
                     v
                 }
-                Err(_) => Value::String(scope.apply_text(l).into_owned()),
+                Err(_) => Value::String(scope.apply_text(l).unwrap().into_owned()),
             };
             assert_eq!(streamed_val, expected_val, "parity mismatch on line: {l}");
         }
