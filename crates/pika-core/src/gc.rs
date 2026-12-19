@@ -644,6 +644,7 @@ mod tests {
             complete_multipart,
             abort_multipart,
             get_range,
+            get_range_stream,
             get_stream,
             list_page,
         );

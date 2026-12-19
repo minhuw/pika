@@ -262,6 +262,43 @@ impl Objects for DiskObjects {
         Ok(buf)
     }
 
+    async fn get_range_stream<F>(
+        &self,
+        key: &str,
+        start: u64,
+        end_exclusive: u64,
+        on_chunk: &mut F,
+    ) -> ObjResult<()>
+    where
+        F: FnMut(&[u8]) -> Result<()> + pika_core::traits::MaybeSend,
+    {
+        let mut f = File::open(self.key_path(key)).map_err(|e| io_open_err(key, e))?;
+        let file_len = f.metadata().map_err(io_transient)?.len();
+        let end = end_exclusive.min(file_len);
+        if start > end || start > file_len {
+            return Err(ObjectsError::InvalidInput(format!(
+                "invalid range {start}..{end_exclusive} for len {file_len}"
+            )));
+        }
+        let mut remaining = end - start;
+        if remaining == 0 {
+            return Ok(());
+        }
+        f.seek(SeekFrom::Start(start)).map_err(io_transient)?;
+        let chunk_cap = (64 * 1024).min(usize::try_from(remaining).unwrap_or(64 * 1024));
+        let mut buf = vec![0u8; chunk_cap];
+        while remaining > 0 {
+            let want = buf.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
+            let n = f.read(&mut buf[..want]).map_err(io_transient)?;
+            if n == 0 {
+                break;
+            }
+            remaining -= n as u64;
+            on_chunk(&buf[..n]).map_err(ObjectsError::Transient)?;
+        }
+        Ok(())
+    }
+
     async fn get_stream<F>(&self, key: &str, on_chunk: &mut F) -> ObjResult<()>
     where
         F: FnMut(&[u8]) -> Result<()> + pika_core::traits::MaybeSend,

@@ -198,18 +198,88 @@ mod wasm_impl {
                 .await
                 .map_err(|e| map_worker_err("get_range", key, e))?
                 .ok_or_else(|| ObjectsError::NotFound(key.to_owned()))?;
+            let actual_len = length.min(obj.size().saturating_sub(start));
+            let cap = usize::try_from(actual_len).map_err(|_| {
+                ObjectsError::InvalidInput(format!(
+                    "range length {actual_len} exceeds usize for {key}"
+                ))
+            })?;
             let body = obj
                 .body()
                 .ok_or_else(|| ObjectsError::NotFound(format!("missing R2 body for {key}")))?;
             let mut stream = body
                 .stream()
                 .map_err(|e| map_worker_err("get_range_stream", key, e))?;
-            let mut out = Vec::with_capacity(usize::try_from(length).unwrap_or(0).min(256 * 1024));
+            let mut out = Vec::new();
+            out.try_reserve_exact(cap).map_err(|e| {
+                ObjectsError::Transient(anyhow!(
+                    "get_range({key}) reserve {cap} bytes failed: {e}"
+                ))
+            })?;
             while let Some(chunk_res) = stream.next().await {
                 let chunk = chunk_res.map_err(|e| map_worker_err("get_range_chunk", key, e))?;
                 out.extend_from_slice(&chunk);
             }
             Ok(out)
+        }
+
+        async fn get_range_stream<F>(
+            &self,
+            key: &str,
+            start: u64,
+            end_exclusive: u64,
+            on_chunk: &mut F,
+        ) -> ObjResult<()>
+        where
+            F: FnMut(&[u8]) -> Result<()> + pika_core::traits::MaybeSend,
+        {
+            if start > end_exclusive {
+                return Err(ObjectsError::InvalidInput(format!(
+                    "invalid range {start}..{end_exclusive} for {key}"
+                )));
+            }
+            if start == end_exclusive {
+                let sz = self.head_size(key).await?;
+                if start > sz {
+                    return Err(ObjectsError::InvalidInput(format!(
+                        "range start {start} > object size {sz} for {key}"
+                    )));
+                }
+                return Ok(());
+            }
+            let length = end_exclusive - start;
+            if start > MAX_JS_SAFE_INT || length > MAX_JS_SAFE_INT {
+                return Err(ObjectsError::InvalidInput(format!(
+                    "range {start}..{end_exclusive} exceeds JS MAX_SAFE_INTEGER for {key}"
+                )));
+            }
+
+            let _permit = self.r2_sem.acquire().await;
+            let obj = self
+                .bucket
+                .get(key)
+                .range(Range::OffsetWithLength {
+                    offset: start,
+                    length,
+                })
+                .execute()
+                .await
+                .map_err(|e| map_worker_err("get_range_stream", key, e))?
+                .ok_or_else(|| ObjectsError::NotFound(key.to_owned()))?;
+            let body = obj
+                .body()
+                .ok_or_else(|| ObjectsError::NotFound(format!("missing R2 body for {key}")))?;
+            let mut stream = body
+                .stream()
+                .map_err(|e| map_worker_err("get_range_stream_open", key, e))?;
+            while let Some(chunk_res) = stream.next().await {
+                let chunk =
+                    chunk_res.map_err(|e| map_worker_err("get_range_stream_chunk", key, e))?;
+                if !chunk.is_empty() {
+                    on_chunk(&chunk).map_err(ObjectsError::Transient)?;
+                }
+            }
+            Ok(())
         }
 
         async fn get_stream<F>(&self, key: &str, on_chunk: &mut F) -> ObjResult<()>

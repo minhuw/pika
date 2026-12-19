@@ -322,9 +322,140 @@ impl Objects for MemoryTestObjects {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RealZstd;
 
+struct RealZstdStreamEncoder {
+    enc: zstd::stream::raw::Encoder<'static>,
+    scratch: Vec<u8>,
+}
+
+impl pika_core::traits::ZstdStreamEncoder for RealZstdStreamEncoder {
+    fn write_chunk(&mut self, raw: &[u8], out: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+        let mut in_buf = InBuffer::around(raw);
+        while in_buf.pos < in_buf.src.len() {
+            let mut out_buf = OutBuffer::around(self.scratch.as_mut_slice());
+            self.enc.run(&mut in_buf, &mut out_buf)?;
+            if !out_buf.as_slice().is_empty() {
+                out(out_buf.as_slice())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_into(mut self: Box<Self>, out: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        use zstd::stream::raw::{Operation, OutBuffer};
+        loop {
+            let mut out_buf = OutBuffer::around(self.scratch.as_mut_slice());
+            let rem = self.enc.finish(&mut out_buf, true)?;
+            if !out_buf.as_slice().is_empty() {
+                out(out_buf.as_slice())?;
+            }
+            if rem == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct RealZstdStreamDecoder {
+    dec: zstd::stream::raw::Decoder<'static>,
+    scratch: Vec<u8>,
+    started: bool,
+    finished: bool,
+}
+
+impl pika_core::traits::ZstdStreamDecoder for RealZstdStreamDecoder {
+    fn feed(&mut self, comp: &[u8], out: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+        if comp.is_empty() {
+            return Ok(());
+        }
+        if self.finished {
+            anyhow::bail!("trailing bytes after zstd frame");
+        }
+        self.started = true;
+        let mut in_buf = InBuffer::around(comp);
+        let mut last_full = false;
+        while in_buf.pos < in_buf.src.len() {
+            let mut out_buf = OutBuffer::around(self.scratch.as_mut_slice());
+            let hint = self.dec.run(&mut in_buf, &mut out_buf)?;
+            last_full = out_buf.pos() == out_buf.capacity();
+            if !out_buf.as_slice().is_empty() {
+                out(out_buf.as_slice())?;
+            }
+            if hint == 0 {
+                self.finished = true;
+                if in_buf.pos < in_buf.src.len() {
+                    anyhow::bail!("trailing bytes after zstd frame");
+                }
+                return Ok(());
+            }
+        }
+        while last_full && !self.finished {
+            let mut empty_in = InBuffer::around(&[]);
+            let mut out_buf = OutBuffer::around(self.scratch.as_mut_slice());
+            let hint = self.dec.run(&mut empty_in, &mut out_buf)?;
+            last_full = out_buf.pos() == out_buf.capacity();
+            if !out_buf.as_slice().is_empty() {
+                out(out_buf.as_slice())?;
+            }
+            if hint == 0 {
+                self.finished = true;
+                break;
+            }
+            if out_buf.as_slice().is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self: Box<Self>, out: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+        if !self.started {
+            anyhow::bail!("truncated empty zstd stream");
+        }
+        while !self.finished {
+            let mut empty_in = InBuffer::around(&[]);
+            let mut out_buf = OutBuffer::around(self.scratch.as_mut_slice());
+            let hint = self.dec.run(&mut empty_in, &mut out_buf)?;
+            if !out_buf.as_slice().is_empty() {
+                out(out_buf.as_slice())?;
+            }
+            if hint == 0 {
+                self.finished = true;
+                break;
+            }
+            if out_buf.as_slice().is_empty() {
+                anyhow::bail!("incomplete zstd frame");
+            }
+        }
+        Ok(())
+    }
+}
+
 impl ZstdCodec for RealZstd {
     fn compress(&self, raw: &[u8], level: i32) -> Result<Vec<u8>> { Ok(zstd::bulk::compress(raw, level)?) }
     fn decompress(&self, frame: &[u8]) -> Result<Vec<u8>> { Ok(zstd::stream::decode_all(frame)?) }
+    fn new_stream_encoder(
+        &self,
+        level: i32,
+    ) -> Result<Box<dyn pika_core::traits::ZstdStreamEncoder>> {
+        Ok(Box::new(RealZstdStreamEncoder {
+            enc: zstd::stream::raw::Encoder::new(level)?,
+            scratch: vec![0u8; 64 * 1024],
+        }))
+    }
+    fn new_stream_decoder(&self) -> Result<Box<dyn pika_core::traits::ZstdStreamDecoder>> {
+        let mut dec = zstd::stream::raw::Decoder::new()?;
+        dec.set_parameter(zstd::stream::raw::DParameter::WindowLogMax(23))?;
+        Ok(Box::new(RealZstdStreamDecoder {
+            dec,
+            scratch: vec![0u8; 64 * 1024],
+            started: false,
+            finished: false,
+        }))
+    }
 }
 
 pub struct ManualClock(pub AtomicI64);

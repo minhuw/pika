@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use crate::catalog::SegmentRow;
 use crate::pjl::{
-    PjlDecodedFrame, PjlFooter, PjlLine, decode_single_frame, fetch_pjl_footer, plan_pjl_frames,
+    PjlDecodedFrame, PjlFooter, PjlLine, fetch_pjl_footer, plan_pjl_frames, verify_decoded_frame,
 };
 use crate::read_pin::{
     InlineChunkSnap, ReadPin, ReadPinMeta, check_pin_deadline, load_sealed_fallback,
@@ -141,8 +141,10 @@ impl PjlFrameCursor {
         self.end_frame_exclusive.saturating_sub(self.next_frame_idx)
     }
 
-    /// Range-reads and decompresses the next single `.pjl` frame (dropping any previously cached
-    /// frame BEFORE allocating the next frame).
+    /// Range-streams and decompresses the next single `.pjl` frame (dropping any previously cached
+    /// frame BEFORE allocating the next frame). Uses `Objects::get_range_stream` (1 subrequest per
+    /// frame) directly through `ZstdStreamDecoder` into a single pre-allocated `Vec` sized to
+    /// `f.raw_len` (`RFC-009` §6.1 `4A.4`).
     pub async fn next_frame(
         &mut self,
         objs: &impl Objects,
@@ -161,16 +163,76 @@ impl PjlFrameCursor {
                 .comp_off
                 .checked_add(u64::from(f.comp_len))
                 .ok_or_else(|| CoreError::BadRequest("pjl frame comp_end overflow".to_owned()))?;
-            let comp_bytes = objs.get_range(&self.key, f.comp_off, comp_end).await?;
-            let decoded = decode_single_frame(
-                codec,
+            let raw_len = usize::try_from(f.raw_len)
+                .map_err(|_| CoreError::BadRequest("frame raw_len exceeds usize".to_owned()))?;
+            let mut raw = Vec::new();
+            raw.try_reserve_exact(raw_len).map_err(|e| {
+                CoreError::ServiceUnavailable(format!(
+                    "pjl frame {f_idx} reserve {raw_len} bytes failed: {e}"
+                ))
+            })?;
+
+            let mut decoder = codec.new_stream_decoder().map_err(|e| {
+                CoreError::StorageInconsistency(format!(
+                    "init pjl frame {f_idx} zstd decoder: {e:#}"
+                ))
+            })?;
+            let mut decode_err: Option<CoreError> = None;
+            let stream_res = objs
+                .get_range_stream(&self.key, f.comp_off, comp_end, &mut |chunk| {
+                    let mut overflow = false;
+                    let feed_res = decoder.feed(chunk, &mut |decoded_chunk| {
+                        if raw.len().saturating_add(decoded_chunk.len()) > raw_len {
+                            overflow = true;
+                            return Err(anyhow::anyhow!(
+                                "pjl frame {f_idx} decompressed length exceeds expected {}",
+                                f.raw_len
+                            ));
+                        }
+                        raw.extend_from_slice(decoded_chunk);
+                        Ok(())
+                    });
+                    if let Err(e) = feed_res {
+                        let msg = if overflow {
+                            e.to_string()
+                        } else {
+                            format!("corrupt pjl frame {f_idx} zstd payload: {e:#}")
+                        };
+                        decode_err = Some(CoreError::StorageInconsistency(msg));
+                        return Err(anyhow::anyhow!("pjl frame decode aborted"));
+                    }
+                    Ok(())
+                })
+                .await;
+            // Surface callback decode errors ahead of `ObjectsError::Transient` (`RFC-009` §6.1 4A.4).
+            if let Some(err) = decode_err {
+                return Err(err);
+            }
+            stream_res?;
+            decoder
+                .finish(&mut |decoded_chunk| {
+                    if raw.len().saturating_add(decoded_chunk.len()) > raw_len {
+                        return Err(anyhow::anyhow!(
+                            "pjl frame {f_idx} decompressed length exceeds expected {}",
+                            f.raw_len
+                        ));
+                    }
+                    raw.extend_from_slice(decoded_chunk);
+                    Ok(())
+                })
+                .map_err(|e| {
+                    CoreError::StorageInconsistency(format!(
+                        "corrupt pjl frame {f_idx} zstd payload: {e:#}"
+                    ))
+                })?;
+
+            let decoded = verify_decoded_frame(
                 &self.footer,
                 f_idx,
-                &comp_bytes,
+                raw,
                 self.seq_bounds,
                 self.off_bounds,
             )?;
-            drop(comp_bytes);
             if !decoded.is_empty() {
                 return Ok(Some(decoded));
             }
@@ -531,5 +593,88 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 200);
+    }
+
+    #[tokio::test]
+    async fn pjl_frame_cursor_uses_single_range_stream_and_maps_decode_errors_to_inconsistency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingObjects {
+            inner: MemoryObjects,
+            range_stream_calls: AtomicUsize,
+            range_calls: AtomicUsize,
+        }
+
+        impl Objects for CountingObjects {
+            crate::delegate_objects_methods!(
+                head_size,
+                put,
+                create_multipart,
+                upload_multipart_part,
+                complete_multipart,
+                abort_multipart,
+                get_stream,
+                delete_batch,
+                list_page,
+            );
+            async fn get_range(
+                &self,
+                key: &str,
+                start: u64,
+                end_exclusive: u64,
+            ) -> crate::traits::ObjResult<Vec<u8>> {
+                self.range_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.get_range(key, start, end_exclusive).await
+            }
+            async fn get_range_stream<F>(
+                &self,
+                key: &str,
+                start: u64,
+                end_exclusive: u64,
+                on_chunk: &mut F,
+            ) -> crate::traits::ObjResult<()>
+            where
+                F: FnMut(&[u8]) -> anyhow::Result<()> + crate::traits::MaybeSend,
+            {
+                self.range_stream_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner
+                    .get_range_stream(key, start, end_exclusive, on_chunk)
+                    .await
+            }
+        }
+
+        let codec = RealZstd;
+        let objs = CountingObjects {
+            inner: MemoryObjects::default(),
+            range_stream_calls: AtomicUsize::new(0),
+            range_calls: AtomicUsize::new(0),
+        };
+        let line = format!("{{\"payload\":\"{}\"}}", "Z".repeat(300_000));
+        let pjl = encode_pjl(&codec, 0, 0, &[line.as_bytes()]).unwrap();
+        objs.put("big.pjl", pjl.clone()).await.unwrap();
+
+        let mut cursor = PjlFrameCursor::open(&objs, "big.pjl").await.unwrap();
+        let range_before = objs.range_calls.load(Ordering::SeqCst);
+        let frame = cursor.next_frame(&objs, &codec).await.unwrap().unwrap();
+        assert_eq!(objs.range_stream_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            objs.range_calls.load(Ordering::SeqCst),
+            range_before,
+            "next_frame must stream via get_range_stream, not get_range"
+        );
+        assert_eq!(frame.line_bytes(0).unwrap().2, line.as_bytes());
+        assert!(cursor.next_frame(&objs, &codec).await.unwrap().is_none());
+
+        // Corrupt compressed payload bytes -> must surface StorageInconsistency (NOT ServiceUnavailable/Transient).
+        let mut corrupt = pjl;
+        corrupt[4] ^= 0xFF;
+        corrupt[5] ^= 0xFF;
+        objs.put("corrupt.pjl", corrupt).await.unwrap();
+        let mut bad_cursor = PjlFrameCursor::open(&objs, "corrupt.pjl").await.unwrap();
+        let err = bad_cursor.next_frame(&objs, &codec).await.unwrap_err();
+        assert!(
+            matches!(err, CoreError::StorageInconsistency(_)),
+            "expected StorageInconsistency, got {err:?}"
+        );
     }
 }

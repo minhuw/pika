@@ -17,6 +17,8 @@ pub const PJL_LINE_INDEX_ENTRY_LEN: usize = 20;
 pub const PJL_TRAILER_LEN: usize = 12;
 pub const PJL_ZSTD_LEVEL: i32 = 3;
 pub const PJL_DEFAULT_TAIL_READ_BYTES: u64 = 64 * 1024;
+pub const PJL_PASSTHROUGH_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const PJL_STREAM_ENCODE_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -398,6 +400,91 @@ impl StreamingPjlWriter {
         E: From<StoreError>,
         S: UploadIdSink<E>,
     {
+        let wire_len = line
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| E::from(StoreError::PayloadTooLarge("line wire_len overflow".to_owned())))?;
+        if wire_len > PJL_FRAME_TARGET_BYTES {
+            // Stream oversized lines (> 256 KiB..=32 MiB) directly through `ZstdStreamEncoder`
+            // into `BufferedObjectWriter` without copying `line` into `pending_raw` or
+            // buffering a full compressed frame in RAM (`RFC-009` §6.1 4A.4).
+            let entry = LineIndexEntry::from_line(line)?;
+            if !self.state.pending_raw.is_empty() {
+                self.flush_pending_frame(objs, codec, sink).await?;
+                let next_idx = self.state.line_entries.len();
+                self.state.reset_pending_cursor(next_idx)?;
+            }
+            let dst_comp_off = self.writer.bytes_written();
+            let raw_off = self.state.total_raw_off;
+            let start_line_idx = u32::try_from(self.state.line_entries.len()).map_err(|_| {
+                E::from(StoreError::PayloadTooLarge("line index exceeds u32".to_owned()))
+            })?;
+            let raw_len = u32::try_from(wire_len).map_err(|_| {
+                E::from(StoreError::PayloadTooLarge("raw pjl frame exceeds u32".to_owned()))
+            })?;
+
+            let mut encoder = codec
+                .new_stream_encoder(PJL_ZSTD_LEVEL)
+                .map_err(|e| E::from(StoreError::Io(e)))?;
+            let mut comp_buf = Vec::new();
+            for chunk in line.chunks(PJL_STREAM_ENCODE_CHUNK_BYTES) {
+                encoder
+                    .write_chunk(chunk, &mut |out_bytes| {
+                        comp_buf.extend_from_slice(out_bytes);
+                        Ok(())
+                    })
+                    .map_err(|e| E::from(StoreError::Io(e)))?;
+                if !comp_buf.is_empty() {
+                    self.writer.write(objs, &comp_buf, sink).await?;
+                    comp_buf.clear();
+                }
+            }
+            encoder
+                .write_chunk(b"\n", &mut |out_bytes| {
+                    comp_buf.extend_from_slice(out_bytes);
+                    Ok(())
+                })
+                .map_err(|e| E::from(StoreError::Io(e)))?;
+            if !comp_buf.is_empty() {
+                self.writer.write(objs, &comp_buf, sink).await?;
+                comp_buf.clear();
+            }
+            encoder
+                .finish_into(&mut |out_bytes| {
+                    comp_buf.extend_from_slice(out_bytes);
+                    Ok(())
+                })
+                .map_err(|e| E::from(StoreError::Io(e)))?;
+            if !comp_buf.is_empty() {
+                self.writer.write(objs, &comp_buf, sink).await?;
+                comp_buf.clear();
+            }
+
+            let comp_len_u64 = self.writer.bytes_written().saturating_sub(dst_comp_off);
+            let comp_len = u32::try_from(comp_len_u64).map_err(|_| {
+                E::from(StoreError::PayloadTooLarge("compressed pjl frame exceeds u32".to_owned()))
+            })?;
+            self.state.frames.push(FrameDirEntry {
+                comp_off: dst_comp_off,
+                comp_len,
+                raw_off,
+                raw_len,
+                start_line_idx,
+                line_count: 1,
+            });
+            self.state.line_entries.push(entry);
+            self.state.total_raw_off = self
+                .state
+                .total_raw_off
+                .checked_add(u64::from(raw_len))
+                .ok_or_else(|| {
+                    E::from(StoreError::PayloadTooLarge("pjl total_raw_off overflow".to_owned()))
+                })?;
+            let next_idx = self.state.line_entries.len();
+            self.state.reset_pending_cursor(next_idx)?;
+            return Ok(entry);
+        }
+
         let (idx, entry, wire_len_u64, flush_before) = self.state.prepare_line(line)?;
         if flush_before {
             self.flush_pending_frame(objs, codec, sink).await?;
@@ -411,6 +498,105 @@ impl StreamingPjlWriter {
             self.state.reset_pending_cursor(next_idx)?;
         }
         Ok(entry)
+    }
+
+    /// Flushes any buffered normal lines into a preceding compressed frame, then streams a
+    /// verified single-line compressed frame `[src_comp_off, src_comp_off + src_comp_len)` from
+    /// `src_key` directly into the underlying [`BufferedObjectWriter`] in bounded `2 MiB` range
+    /// chunks while remapping [`FrameDirEntry`], pushing [`LineIndexEntry`], advancing
+    /// `total_raw_off`, and resetting the pending cursor (`RFC-009` §6.1 `4A.4`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn push_passthrough_frame<O, E, S>(
+        &mut self,
+        objs: &O,
+        codec: &dyn ZstdCodec,
+        src_key: &str,
+        src_comp_off: u64,
+        src_comp_len: u32,
+        line_entry: LineIndexEntry,
+        sink: &S,
+    ) -> Result<(), E>
+    where
+        O: Objects,
+        E: From<StoreError>,
+        S: UploadIdSink<E>,
+    {
+        if src_comp_len == 0 {
+            return Err(E::from(StoreError::InvalidInput(
+                "passthrough frame comp_len cannot be zero".to_owned(),
+            )));
+        }
+        let raw_len = line_entry
+            .line_len
+            .checked_add(1)
+            .ok_or_else(|| {
+                E::from(StoreError::PayloadTooLarge("passthrough raw_len overflow".to_owned()))
+            })?;
+        if usize::try_from(raw_len).is_ok_and(|n| n > PJL_MAX_LINE_BYTES) {
+            return Err(E::from(StoreError::PayloadTooLarge(format!(
+                "passthrough line length {raw_len} exceeds {PJL_MAX_LINE_BYTES} byte limit"
+            ))));
+        }
+        let src_comp_end = src_comp_off
+            .checked_add(u64::from(src_comp_len))
+            .ok_or_else(|| {
+                E::from(StoreError::InvalidInput("passthrough comp_end overflow".to_owned()))
+            })?;
+
+        // Flush any buffered preceding normal lines first so output frames stay strictly ordered.
+        if !self.state.pending_raw.is_empty() {
+            self.flush_pending_frame(objs, codec, sink).await?;
+            let next_idx = self.state.line_entries.len();
+            self.state.reset_pending_cursor(next_idx)?;
+        }
+
+        let dst_comp_off = self.writer.bytes_written();
+        let raw_off = self.state.total_raw_off;
+        let start_line_idx = u32::try_from(self.state.line_entries.len()).map_err(|_| {
+            E::from(StoreError::PayloadTooLarge("line index exceeds u32".to_owned()))
+        })?;
+
+        let mut cur = src_comp_off;
+        while cur < src_comp_end {
+            let chunk_end = cur
+                .saturating_add(PJL_PASSTHROUGH_CHUNK_BYTES as u64)
+                .min(src_comp_end);
+            let chunk = objs
+                .get_range(src_key, cur, chunk_end)
+                .await
+                .map_err(|e| E::from(StoreError::from(e)))?;
+            let expected_len = usize::try_from(chunk_end - cur).map_err(|_| {
+                E::from(StoreError::InvalidInput("passthrough chunk length overflow".to_owned()))
+            })?;
+            if chunk.len() != expected_len {
+                return Err(E::from(StoreError::StorageInconsistency(format!(
+                    "passthrough frame range {cur}..{chunk_end} returned {} bytes (expected {expected_len})",
+                    chunk.len()
+                ))));
+            }
+            self.writer.write(objs, &chunk, sink).await?;
+            cur = chunk_end;
+        }
+
+        self.state.frames.push(FrameDirEntry {
+            comp_off: dst_comp_off,
+            comp_len: src_comp_len,
+            raw_off,
+            raw_len,
+            start_line_idx,
+            line_count: 1,
+        });
+        self.state.line_entries.push(line_entry);
+        self.state.total_raw_off = self
+            .state
+            .total_raw_off
+            .checked_add(u64::from(raw_len))
+            .ok_or_else(|| {
+                E::from(StoreError::PayloadTooLarge("pjl total_raw_off overflow".to_owned()))
+            })?;
+        let next_idx = self.state.line_entries.len();
+        self.state.reset_pending_cursor(next_idx)?;
+        Ok(())
     }
 
     pub async fn finish<O, E, S>(
@@ -746,15 +932,31 @@ pub fn decode_single_frame(
     seq_bounds: Option<(u32, u32)>,
     off_bounds: Option<(u64, u64)>,
 ) -> StoreResult<PjlDecodedFrame> {
+    let _frame = footer
+        .frames
+        .get(frame_idx)
+        .ok_or_else(|| StoreError::InvalidInput("pjl frame_idx out of bounds".to_owned()))?;
+    let raw = codec.decompress(comp_bytes).map_err(|e| {
+        StoreError::StorageInconsistency(format!("corrupt pjl frame {frame_idx} zstd payload: {e:#}"))
+    })?;
+    verify_decoded_frame(footer, frame_idx, raw, seq_bounds, off_bounds)
+}
+
+/// Integrity-checks an already-decompressed `.pjl` frame (raw length, newline delimiters, and
+/// per-line `sha256_128`) and builds zero-copy line spans filtered by `seq_bounds`/`off_bounds`.
+pub fn verify_decoded_frame(
+    footer: &PjlFooter,
+    frame_idx: usize,
+    raw: Vec<u8>,
+    seq_bounds: Option<(u32, u32)>,
+    off_bounds: Option<(u64, u64)>,
+) -> StoreResult<PjlDecodedFrame> {
     let frame: &FrameDirEntry = footer
         .frames
         .get(frame_idx)
         .ok_or_else(|| StoreError::InvalidInput("pjl frame_idx out of bounds".to_owned()))?;
     let raw_len = usize::try_from(frame.raw_len)
         .map_err(|_| StoreError::InvalidInput("frame raw_len exceeds usize".to_owned()))?;
-    let raw = codec.decompress(comp_bytes).map_err(|e| {
-        StoreError::StorageInconsistency(format!("corrupt pjl frame {frame_idx} zstd payload: {e:#}"))
-    })?;
     if raw.len() != raw_len {
         return Err(StoreError::StorageInconsistency(format!(
             "pjl frame decompressed length {} != expected {}",
@@ -1097,11 +1299,119 @@ pub async fn verify_segments_overlap(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::io::{NoopUploadIdSink, Objects};
+    use crate::io::{NoopUploadIdSink, Objects, ZstdStreamDecoder, ZstdStreamEncoder};
     use crate::object_writer::SlabPool;
     use crate::test_support::MemoryObjects;
 
     struct RealZstd;
+
+    struct RealStreamEncoder {
+        enc: zstd::stream::raw::Encoder<'static>,
+        scratch: Vec<u8>,
+    }
+
+    impl ZstdStreamEncoder for RealStreamEncoder {
+        fn write_chunk(
+            &mut self,
+            raw: &[u8],
+            out: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+        ) -> anyhow::Result<()> {
+            use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+            let mut in_buf = InBuffer::around(raw);
+            while in_buf.pos < in_buf.src.len() {
+                let mut out_buf = OutBuffer::around(self.scratch.as_mut_slice());
+                self.enc.run(&mut in_buf, &mut out_buf)?;
+                if !out_buf.as_slice().is_empty() {
+                    out(out_buf.as_slice())?;
+                }
+            }
+            Ok(())
+        }
+
+        fn finish_into(
+            mut self: Box<Self>,
+            out: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+        ) -> anyhow::Result<()> {
+            use zstd::stream::raw::{Operation, OutBuffer};
+            loop {
+                let mut out_buf = OutBuffer::around(self.scratch.as_mut_slice());
+                let rem = self.enc.finish(&mut out_buf, true)?;
+                if !out_buf.as_slice().is_empty() {
+                    out(out_buf.as_slice())?;
+                }
+                if rem == 0 {
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct RealStreamDecoder {
+        dec: zstd::stream::raw::Decoder<'static>,
+        scratch: Vec<u8>,
+        started: bool,
+        finished: bool,
+    }
+
+    impl ZstdStreamDecoder for RealStreamDecoder {
+        fn feed(
+            &mut self,
+            comp: &[u8],
+            out: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+        ) -> anyhow::Result<()> {
+            use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+            if comp.is_empty() {
+                return Ok(());
+            }
+            if self.finished {
+                anyhow::bail!("trailing bytes after zstd frame");
+            }
+            self.started = true;
+            let mut in_buf = InBuffer::around(comp);
+            while in_buf.pos < in_buf.src.len() {
+                let mut out_buf = OutBuffer::around(self.scratch.as_mut_slice());
+                let hint = self.dec.run(&mut in_buf, &mut out_buf)?;
+                if !out_buf.as_slice().is_empty() {
+                    out(out_buf.as_slice())?;
+                }
+                if hint == 0 {
+                    self.finished = true;
+                    if in_buf.pos < in_buf.src.len() {
+                        anyhow::bail!("trailing bytes after zstd frame");
+                    }
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        fn finish(
+            mut self: Box<Self>,
+            out: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+        ) -> anyhow::Result<()> {
+            use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+            if !self.started {
+                anyhow::bail!("truncated empty zstd stream");
+            }
+            while !self.finished {
+                let mut in_buf = InBuffer::around(&[]);
+                let mut out_buf = OutBuffer::around(self.scratch.as_mut_slice());
+                let hint = self.dec.run(&mut in_buf, &mut out_buf)?;
+                if !out_buf.as_slice().is_empty() {
+                    out(out_buf.as_slice())?;
+                }
+                if hint == 0 {
+                    self.finished = true;
+                    break;
+                }
+                if out_buf.as_slice().is_empty() {
+                    anyhow::bail!("incomplete zstd frame");
+                }
+            }
+            Ok(())
+        }
+    }
 
     impl ZstdCodec for RealZstd {
         fn compress(&self, raw: &[u8], level: i32) -> anyhow::Result<Vec<u8>> {
@@ -1110,6 +1420,22 @@ mod tests {
 
         fn decompress(&self, frame: &[u8]) -> anyhow::Result<Vec<u8>> {
             Ok(zstd::stream::decode_all(frame)?)
+        }
+
+        fn new_stream_encoder(&self, level: i32) -> anyhow::Result<Box<dyn ZstdStreamEncoder>> {
+            Ok(Box::new(RealStreamEncoder {
+                enc: zstd::stream::raw::Encoder::new(level)?,
+                scratch: vec![0u8; 64 * 1024],
+            }))
+        }
+
+        fn new_stream_decoder(&self) -> anyhow::Result<Box<dyn ZstdStreamDecoder>> {
+            Ok(Box::new(RealStreamDecoder {
+                dec: zstd::stream::raw::Decoder::new()?,
+                scratch: vec![0u8; 64 * 1024],
+                started: false,
+                finished: false,
+            }))
         }
     }
 
@@ -1392,5 +1718,99 @@ mod tests {
         assert_eq!(bytes, expected.len() as u64);
         assert_eq!(end_off, decode_pjl_footer_from_object(&expected).unwrap().end_off);
         assert_eq!(objs.get_all("seg.pjl").await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn streaming_pjl_writer_push_passthrough_flushes_pending_raw_and_roundtrips() {
+        let z = RealZstd;
+        let objs = MemoryObjects::default();
+        let pool = SlabPool::new(1);
+
+        // Source staged object containing one oversized (> 256 KiB) line.
+        let big_line = format!("{{\"big\":\"{}\"}}", "B".repeat(320_000)).into_bytes();
+        let src_pjl = encode_pjl(&z, 0, 0, &[&big_line]).unwrap();
+        let src_footer = decode_pjl_footer_from_object(&src_pjl).unwrap();
+        assert_eq!(src_footer.frames.len(), 1);
+        assert_eq!(src_footer.frames[0].line_count, 1);
+        objs.put("staged.pjl", src_pjl).await.unwrap();
+
+        let line0 = b"{\"seq\":10,\"msg\":\"before-1\"}";
+        let line1 = b"{\"seq\":11,\"msg\":\"before-2\"}";
+        let line3 = b"{\"seq\":13,\"msg\":\"after\"}";
+
+        let mut w = StreamingPjlWriter::new(BufferedObjectWriter::new("dst.pjl", &pool), 500, 10);
+        // Push two small lines so `pending_raw` is non-empty before passthrough.
+        w.push_line::<_, StoreError, _>(&objs, &z, line0, &NoopUploadIdSink)
+            .await
+            .unwrap();
+        w.push_line::<_, StoreError, _>(&objs, &z, line1, &NoopUploadIdSink)
+            .await
+            .unwrap();
+        // Passthrough must flush `pending_raw` first, then stream-copy the compressed frame.
+        w.push_passthrough_frame::<_, StoreError, _>(
+            &objs,
+            &z,
+            "staged.pjl",
+            src_footer.frames[0].comp_off,
+            src_footer.frames[0].comp_len,
+            src_footer.lines[0],
+            &NoopUploadIdSink,
+        )
+        .await
+        .unwrap();
+        // Push another normal line after passthrough.
+        w.push_line::<_, StoreError, _>(&objs, &z, line3, &NoopUploadIdSink)
+            .await
+            .unwrap();
+
+        let (pjl_bytes, end_off, line_count) = w
+            .finish::<_, StoreError, _>(&objs, &z, &NoopUploadIdSink)
+            .await
+            .unwrap();
+        assert_eq!(line_count, 4);
+        let expected_raw_len =
+            (line0.len() + 1 + line1.len() + 1 + big_line.len() + 1 + line3.len() + 1) as u64;
+        assert_eq!(end_off, 500 + expected_raw_len);
+
+        let dst_bytes = objs.get_all("dst.pjl").await.unwrap();
+        assert_eq!(dst_bytes.len() as u64, pjl_bytes);
+        let dst_footer = decode_pjl_footer_from_object(&dst_bytes).unwrap();
+        assert_eq!(dst_footer.frames.len(), 3);
+        assert_eq!(dst_footer.frames[0].start_line_idx, 0);
+        assert_eq!(dst_footer.frames[0].line_count, 2);
+        assert_eq!(dst_footer.frames[1].start_line_idx, 2);
+        assert_eq!(dst_footer.frames[1].line_count, 1);
+        assert_eq!(dst_footer.frames[1].comp_len, src_footer.frames[0].comp_len);
+        assert_eq!(dst_footer.frames[2].start_line_idx, 3);
+        assert_eq!(dst_footer.frames[2].line_count, 1);
+
+        let decoded = read_pjl_range(&z, &objs, "dst.pjl", &dst_footer, 500, end_off)
+            .await
+            .unwrap();
+        assert_eq!(decoded.len(), 4);
+        assert_eq!(decoded[0].seq, 10);
+        assert_eq!(decoded[0].bytes, line0);
+        assert_eq!(decoded[1].seq, 11);
+        assert_eq!(decoded[1].bytes, line1);
+        assert_eq!(decoded[2].seq, 12);
+        assert_eq!(decoded[2].bytes, big_line);
+        assert_eq!(decoded[3].seq, 13);
+        assert_eq!(decoded[3].bytes, line3);
+
+        // Missing source object maps to StoreError::NotFound (for SealRetryConcurrent).
+        let mut w2 = StreamingPjlWriter::new(BufferedObjectWriter::new("dst2.pjl", &pool), 0, 0);
+        let err = w2
+            .push_passthrough_frame::<_, StoreError, _>(
+                &objs,
+                &z,
+                "missing.pjl",
+                0,
+                16,
+                src_footer.lines[0],
+                &NoopUploadIdSink,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::NotFound(_)));
     }
 }

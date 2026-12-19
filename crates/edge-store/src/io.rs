@@ -3,7 +3,7 @@
 use std::fmt;
 use std::future::Future;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::StoreError;
@@ -154,6 +154,27 @@ pub trait Objects: MaybeSend + MaybeSync {
         start: u64,
         end_exclusive: u64,
     ) -> impl Future<Output = ObjResult<Vec<u8>>> + MaybeSend;
+
+    /// Streams byte range `[start, end_exclusive)` incrementally in chunks, avoiding buffering the
+    /// full range in memory. Default implementation falls back to [`Self::get_range`] for mocks.
+    fn get_range_stream<F>(
+        &self,
+        key: &str,
+        start: u64,
+        end_exclusive: u64,
+        on_chunk: &mut F,
+    ) -> impl Future<Output = ObjResult<()>> + MaybeSend
+    where
+        F: FnMut(&[u8]) -> Result<()> + MaybeSend,
+    {
+        async move {
+            let bytes = self.get_range(key, start, end_exclusive).await?;
+            if !bytes.is_empty() {
+                on_chunk(&bytes).map_err(ObjectsError::Transient)?;
+            }
+            Ok(())
+        }
+    }
 
     fn get_stream<F>(
         &self,
@@ -331,16 +352,11 @@ pub trait ZstdCodec: MaybeSend + MaybeSync {
     fn compress(&self, raw: &[u8], level: i32) -> Result<Vec<u8>>;
     fn decompress(&self, frame: &[u8]) -> Result<Vec<u8>>;
 
-    /// Streaming encoder; Step 1 ships a default that reports "not implemented".
-    fn new_stream_encoder(&self, level: i32) -> Result<Box<dyn ZstdStreamEncoder>> {
-        let _ = level;
-        Err(anyhow!("streaming zstd not implemented"))
-    }
+    /// Creates a streaming single-frame zstd encoder.
+    fn new_stream_encoder(&self, level: i32) -> Result<Box<dyn ZstdStreamEncoder>>;
 
-    /// Streaming decoder; Step 1 ships a default that reports "not implemented".
-    fn new_stream_decoder(&self) -> Result<Box<dyn ZstdStreamDecoder>> {
-        Err(anyhow!("streaming zstd not implemented"))
-    }
+    /// Creates a streaming single-frame zstd decoder (must reject 0-byte streams and trailing bytes).
+    fn new_stream_decoder(&self) -> Result<Box<dyn ZstdStreamDecoder>>;
 }
 
 pub trait Clock: MaybeSend + MaybeSync {
@@ -403,12 +419,45 @@ mod tests {
     }
 
     #[test]
-    fn zstd_codec_streaming_defaults_are_object_safe_and_report_unimplemented() {
+    fn zstd_codec_streaming_is_object_safe_and_roundtrips_mock() {
         let z: &dyn ZstdCodec = &MockZstd;
-        let enc = z.new_stream_encoder(3).err().expect("default encoder must error");
-        assert!(enc.to_string().contains("streaming zstd not implemented"));
-        let dec = z.new_stream_decoder().err().expect("default decoder must error");
-        assert!(dec.to_string().contains("streaming zstd not implemented"));
+        let mut enc = z.new_stream_encoder(3).unwrap();
+        let mut comp = Vec::new();
+        enc.write_chunk(b"hello ", &mut |c| {
+            comp.extend_from_slice(c);
+            Ok(())
+        })
+        .unwrap();
+        enc.write_chunk(b"streaming", &mut |c| {
+            comp.extend_from_slice(c);
+            Ok(())
+        })
+        .unwrap();
+        enc.finish_into(&mut |c| {
+            comp.extend_from_slice(c);
+            Ok(())
+        })
+        .unwrap();
+
+        let mut dec = z.new_stream_decoder().unwrap();
+        let mut raw = Vec::new();
+        for b in comp.chunks(2) {
+            dec.feed(b, &mut |c| {
+                raw.extend_from_slice(c);
+                Ok(())
+            })
+            .unwrap();
+        }
+        dec.finish(&mut |c| {
+            raw.extend_from_slice(c);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(raw, b"hello streaming");
+
+        // 0-byte stream rejected.
+        let dec_empty = z.new_stream_decoder().unwrap();
+        assert!(dec_empty.finish(&mut |_| Ok(())).is_err());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
