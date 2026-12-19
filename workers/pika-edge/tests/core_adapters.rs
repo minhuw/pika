@@ -83,10 +83,7 @@ impl AdapterEnv {
                 kind: "session".into(),
                 offset: 0,
                 lines: lines.clone(),
-                path: None,
-                meta: None,
-                goal_md: None,
-                plan_md: None,
+                ..Default::default()
             }],
         };
         let prep = match prepare_batch(
@@ -97,7 +94,7 @@ impl AdapterEnv {
             &self.codec,
             &self.clock,
             &self.id_gen,
-            &batch,
+            batch,
         )
         .await
         .unwrap()

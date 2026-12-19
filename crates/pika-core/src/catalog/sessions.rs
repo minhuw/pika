@@ -407,6 +407,40 @@ pub fn list_session_priced_calls(r: &dyn MetaRead, sid: i64) -> Result<Vec<(i64,
     )
 }
 
+pub fn get_last_session_priced_calls_chunk(
+    r: &dyn MetaRead,
+    sid: i64,
+) -> Result<Option<(i64, Vec<u8>)>> {
+    r.query_opt_map(
+        "SELECT chunk_idx, calls_zst FROM session_priced_calls WHERE sid = ?1 ORDER BY chunk_idx DESC LIMIT 1",
+        sql_params!(sid),
+        |row| Ok((row.col(0)?, row.col(1)?)),
+    )
+}
+
+pub fn max_session_priced_calls_chunk_idx(r: &dyn MetaRead, sid: i64) -> Result<Option<i64>> {
+    Ok(r.query_scalar::<Option<i64>>(
+        "SELECT MAX(chunk_idx) FROM session_priced_calls WHERE sid = ?1",
+        sql_params!(sid),
+    )?
+    .flatten())
+}
+
+pub fn get_next_session_priced_calls_chunk(
+    r: &dyn MetaRead,
+    sid: i64,
+    after_chunk_idx: i64,
+    max_chunk_idx: i64,
+) -> Result<Option<(i64, Vec<u8>)>> {
+    r.query_opt_map(
+        "SELECT chunk_idx, calls_zst FROM session_priced_calls
+         WHERE sid = ?1 AND chunk_idx > ?2 AND chunk_idx <= ?3
+         ORDER BY chunk_idx ASC LIMIT 1",
+        sql_params!(sid, after_chunk_idx, max_chunk_idx),
+        |row| Ok((row.col(0)?, row.col(1)?)),
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionLinkRow {
     pub sid: i64,

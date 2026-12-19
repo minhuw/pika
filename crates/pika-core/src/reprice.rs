@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog;
 use crate::fold::{
-    PricedCallTuple, SessionDayAgg, decode_priced_calls_chunk, pack_priced_calls_chunks,
+    MAX_PRICED_CALLS_PER_CHUNK, MAX_PRICED_CALLS_RAW_BYTES, PricedCallTuple, SessionDayAgg,
+    for_each_priced_call_in_chunk, pack_priced_calls_chunks, priced_call_tuple_raw_len,
 };
 use crate::pricing::{ESTIMATED, PriceTable, RECORDED, UNPRICED};
 use crate::traits::{MetaReadExt, MetaTx, ZstdCodec};
@@ -17,9 +18,50 @@ pub struct RepriceChunkResult {
     pub has_more: bool,
 }
 
-/// Synchronously reprices a single session using `session_priced_calls` (zero `.pdx`/R2 reads).
-/// Updates `session_priced_calls`, `sessions.cost`, and `session_day` (`cost`, `estimated_cost`,
-/// `unpriced_requests`). Returns the number of calls whose cost or pricing state changed.
+fn eval_reprice_tuple(
+    t: &PricedCallTuple,
+    table: &PriceTable,
+) -> Option<(f64, u8, f64, f64, i64)> {
+    if t.pricing_state == RECORDED as u8 {
+        return None;
+    }
+    let (new_cost, new_state) = match t.model.as_deref().and_then(|m| table.get(m)) {
+        Some(price) => (
+            price.cost(t.tokens[0], t.tokens[1], t.tokens[2], t.tokens[3]),
+            ESTIMATED as u8,
+        ),
+        None => (0.0, UNPRICED as u8),
+    };
+    if new_cost == t.prev_cost && new_state == t.pricing_state {
+        return None;
+    }
+    let old_est = if t.pricing_state == ESTIMATED as u8 {
+        t.prev_cost
+    } else {
+        0.0
+    };
+    let new_est = if new_state == ESTIMATED as u8 {
+        new_cost
+    } else {
+        0.0
+    };
+    let old_unp = i64::from(t.pricing_state == UNPRICED as u8);
+    let new_unp = i64::from(new_state == UNPRICED as u8);
+    Some((
+        new_cost,
+        new_state,
+        new_cost - t.prev_cost,
+        new_est - old_est,
+        new_unp - old_unp,
+    ))
+}
+
+/// Synchronously reprices a single session using `session_priced_calls` (zero `.pdx`/R2 reads) in
+/// bounded O(1)-chunk RAM (`RFC-009` §6.1 `4A.2`):
+/// - Pass 1 streams `0..=old_max_idx` read-only via `for_each_priced_call_in_chunk` to check
+///   whether any call changes (returning `Ok(0)` with zero writes if unchanged).
+/// - Pass 2 streams `0..=old_max_idx`, flushes repriced batches (`<= 2_048` tuples / `<= 256 KiB`
+///   raw) into disjoint indices starting at `old_max_idx + 1`, then atomically deletes `<= old_max_idx`.
 pub fn reprice_session(
     tx: &mut dyn MetaTx,
     codec: &dyn ZstdCodec,
@@ -27,70 +69,94 @@ pub fn reprice_session(
     sid: u32,
 ) -> CoreResult<usize> {
     let sid_i64 = i64::from(sid);
-    let chunks = catalog::list_session_priced_calls(tx, sid_i64)?;
-    if chunks.is_empty() {
+    let Some(old_max_idx) = catalog::max_session_priced_calls_chunk_idx(tx, sid_i64)? else {
         return Ok(0);
-    }
+    };
 
+    // Pass 1: read-only scan across chunks `chunk_idx > -1 && chunk_idx <= old_max_idx`.
     let mut changed_calls = 0usize;
     let mut cost_delta = 0.0f64;
     let mut day_deltas: BTreeMap<(i64, String), (f64, f64, i64)> = BTreeMap::new();
-    let mut all_tuples: Vec<PricedCallTuple> = Vec::new();
-
-    for (_chunk_idx, zst) in &chunks {
-        let mut tuples = decode_priced_calls_chunk(codec, zst)?;
-        for t in &mut tuples {
-            if t.pricing_state != RECORDED as u8 {
-                let (new_cost, new_state) = match t.model.as_deref().and_then(|m| table.get(m)) {
-                    Some(price) => (
-                        price.cost(t.tokens[0], t.tokens[1], t.tokens[2], t.tokens[3]),
-                        ESTIMATED as u8,
-                    ),
-                    None => (0.0, UNPRICED as u8),
-                };
-                if new_cost != t.prev_cost || new_state != t.pricing_state {
-                    let old_est = if t.pricing_state == ESTIMATED as u8 {
-                        t.prev_cost
-                    } else {
-                        0.0
-                    };
-                    let new_est = if new_state == ESTIMATED as u8 {
-                        new_cost
-                    } else {
-                        0.0
-                    };
-                    let old_unp = i64::from(t.pricing_state == UNPRICED as u8);
-                    let new_unp = i64::from(new_state == UNPRICED as u8);
-
-                    let dcost = new_cost - t.prev_cost;
-                    cost_delta += dcost;
-                    let model_key = t.model.clone().unwrap_or_default();
-                    let entry = day_deltas.entry((t.day, model_key)).or_insert((0.0, 0.0, 0));
-                    entry.0 += dcost;
-                    entry.1 += new_est - old_est;
-                    entry.2 += new_unp - old_unp;
-
-                    t.prev_cost = new_cost;
-                    t.pricing_state = new_state;
-                    changed_calls += 1;
-                }
+    let mut after_idx = -1i64;
+    while let Some((chunk_idx, zst)) =
+        catalog::get_next_session_priced_calls_chunk(tx, sid_i64, after_idx, old_max_idx)?
+    {
+        after_idx = chunk_idx;
+        for_each_priced_call_in_chunk(codec, &zst, |t| {
+            if let Some((_new_cost, _new_state, dcost, dest, dunp)) = eval_reprice_tuple(&t, table)
+            {
+                cost_delta += dcost;
+                let model_key = t.model.unwrap_or_default();
+                let entry = day_deltas.entry((t.day, model_key)).or_insert((0.0, 0.0, 0));
+                entry.0 += dcost;
+                entry.1 += dest;
+                entry.2 += dunp;
+                changed_calls += 1;
             }
-        }
-        all_tuples.extend(tuples);
+            Ok(())
+        })?;
     }
 
     if changed_calls == 0 {
         return Ok(0);
     }
 
-    // Re-pack `session_priced_calls` cleanly within 256 KiB chunks.
-    tx.execute(
-        "DELETE FROM session_priced_calls WHERE sid = ?1",
-        sql_params![sid_i64],
-    )?;
-    for (chunk_idx, comp) in pack_priced_calls_chunks(codec, 0, &all_tuples)? {
-        catalog::upsert_session_priced_calls_chunk(tx, sid_i64, chunk_idx, &comp)?;
+    // Pass 2: stream chunks `0..=old_max_idx` into disjoint indices starting at `old_max_idx + 1`.
+    let mut next_new_idx = old_max_idx
+        .checked_add(1)
+        .ok_or_else(|| CoreError::PayloadTooLarge("session_priced_calls chunk_idx overflow".into()))?;
+    let mut batch: Vec<PricedCallTuple> = Vec::new();
+    let mut batch_raw_bytes = 4usize;
+
+    let flush_batch = |tx: &mut dyn MetaTx,
+                       batch: &mut Vec<PricedCallTuple>,
+                       batch_raw_bytes: &mut usize,
+                       next_new_idx: &mut i64|
+     -> CoreResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let packed = pack_priced_calls_chunks(codec, *next_new_idx, batch)?;
+        let count = i64::try_from(packed.len())?;
+        for (idx, comp) in packed {
+            catalog::upsert_session_priced_calls_chunk(tx, sid_i64, idx, &comp)?;
+        }
+        *next_new_idx = next_new_idx.checked_add(count).ok_or_else(|| {
+            CoreError::PayloadTooLarge("session_priced_calls chunk_idx overflow".into())
+        })?;
+        batch.clear();
+        *batch_raw_bytes = 4;
+        Ok(())
+    };
+
+    let mut after_idx = -1i64;
+    while let Some((chunk_idx, zst)) =
+        catalog::get_next_session_priced_calls_chunk(tx, sid_i64, after_idx, old_max_idx)?
+    {
+        after_idx = chunk_idx;
+        for_each_priced_call_in_chunk(codec, &zst, |mut t| {
+            if let Some((new_cost, new_state, _, _, _)) = eval_reprice_tuple(&t, table) {
+                t.prev_cost = new_cost;
+                t.pricing_state = new_state;
+            }
+            let tlen = priced_call_tuple_raw_len(&t);
+            if !batch.is_empty()
+                && (batch.len() >= MAX_PRICED_CALLS_PER_CHUNK
+                    || batch_raw_bytes.saturating_add(tlen) > MAX_PRICED_CALLS_RAW_BYTES)
+            {
+                flush_batch(tx, &mut batch, &mut batch_raw_bytes, &mut next_new_idx)?;
+            }
+            batch_raw_bytes = batch_raw_bytes.saturating_add(tlen);
+            batch.push(t);
+            Ok(())
+        })?;
     }
+    flush_batch(tx, &mut batch, &mut batch_raw_bytes, &mut next_new_idx)?;
+
+    tx.execute(
+        "DELETE FROM session_priced_calls WHERE sid = ?1 AND chunk_idx <= ?2",
+        sql_params![sid_i64, old_max_idx],
+    )?;
 
     // Update `sessions.cost` preserving any non-model summary usage costs and unchanged calls.
     if let Some(cur_cost) = tx.query_scalar::<f64>(

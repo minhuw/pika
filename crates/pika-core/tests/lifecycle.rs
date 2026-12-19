@@ -624,14 +624,16 @@ async fn test_65537_tool_calls_and_many_medium_args_tail_chunks_bound_and_seal()
     for tc in &chunks {
         assert!(tc.facts.len() < 65_536, "facts len={}", tc.facts.len());
     }
+    // RFC-009 Step 4A.2 caps `assistant_tool_calls` / `stream_tool_calls` / `rebuilt_calls`
+    // at `<= 256` non-memory calls per line while preserving exact `tool_call_count` on turns.
     assert_eq!(
         h.meta.query_i64("SELECT COUNT(*) FROM stream_tool_calls WHERE sid = ?1", &[SqlVal::Int(sr_a.id)]),
-        65_537
+        256
     );
 
     let pdx_a = h.seal_pdx(sr_a.id).await;
-    assert_eq!(pdx_a.tool_calls.len(), 65_537);
-    assert_eq!(pdx_a.entries[2].tool_call_ids.len(), 65_537);
+    assert_eq!(pdx_a.tool_calls.len(), 256);
+    assert_eq!(pdx_a.entries[2].tool_call_ids.len(), 256);
     assert_eq!(pdx_a.turns[0].tool_calls, 65_537);
 
     // Case B: 200 toolCalls each with 3_500-byte arguments (~700 KB total)

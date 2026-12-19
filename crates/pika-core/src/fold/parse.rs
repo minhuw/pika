@@ -44,6 +44,16 @@ pub const FACTS_REWRITE_INLINE_LIMIT: usize = 64 * 1024;
 pub const FACTS_TOOL_CALL_COUNT_INLINE_LIMIT: usize = 128;
 pub const FACTS_TOOL_ARGS_INLINE_LIMIT: usize = 32 * 1024;
 pub const FACTS_MAX_LINE_BYTES: usize = 64 * 1024;
+/// Maximum serialized JSON bytes across ALL `doc_drafts` emitted for a single entry (`RFC-009` §6.1 `4A.2`).
+pub const MAX_ENTRY_DOC_DRAFTS_JSON_BYTES: usize = 256 * 1024;
+/// Maximum non-memory `assistant_tool_calls` retained per line (`RFC-009` §6.1 `4A.2`).
+pub const MAX_ASSISTANT_TOOL_CALLS_PER_LINE: usize = 256;
+/// Maximum serialized JSON bytes of `assistant_tool_calls` per line (`RFC-009` §6.1 `4A.2`).
+pub const MAX_ASSISTANT_TOOL_CALLS_JSON_BYTES: usize = 128 * 1024;
+/// Hard ceiling on preserved `is_memory == true` tool calls per line.
+pub const MAX_MEMORY_TOOL_CALLS_PER_LINE: usize = 1_024;
+/// Maximum per-line tool arguments bytes preserved during `.pdx` rehydration (`RFC-009` §6.1 `4A.4`).
+pub const MAX_PDX_LINE_TOOL_ARGS_BYTES: usize = 256 * 1024;
 
 pub fn is_memory_tool(name: &str) -> bool {
     MEMORY_TOOL_NAMES.contains(&name)
@@ -169,6 +179,8 @@ pub struct ExtractedToolCall {
     pub arguments: Option<String>,
     pub part: Option<u16>,
     pub is_memory: bool,
+    #[serde(default)]
+    pub summary_160: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -204,6 +216,8 @@ pub enum SessionLineFact {
         duration_ms: Option<f64>,
         tool_calls: Vec<ExtractedToolCall>,
         tool_call_ids: Vec<String>,
+        #[serde(default)]
+        tool_call_count: u32,
     },
     ToolResult {
         call_id: Option<String>,
@@ -339,6 +353,8 @@ pub struct TailLineFacts {
 pub struct ExtractedLine {
     pub facts: TailLineFacts,
     pub assistant_tool_calls: Vec<ExtractedToolCall>,
+    #[serde(default)]
+    pub tool_call_count: u32,
     pub doc_drafts: Vec<DocDraft>,
     pub tool_call_part_overflows: u64,
 }

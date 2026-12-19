@@ -8,17 +8,18 @@ mod wasm_do {
         AuthError, IceServersResponse, TurnHttpClient, cloudflare_turn_url,
         parse_cloudflare_turn_response,
     };
-    use pika_backend::handlers::{DispatchEffects, HandlerContext};
+    use pika_backend::handlers::{DispatchEffects, HandlerContext, ingest_core_err_json};
     use pika_backend::jobs::JobMessage;
     use pika_backend::platform::{
         DO_MAX_COMMIT_BATCH_BYTES, DO_MAX_CONTROL_RPC_BYTES, IsolateCaps,
     };
     use pika_backend::split_rpc::{
-        AuthNodeReq, AuthOwnerReq, IngestHeadsReq, JobCommitRpcReq, NoObjects, ReadPinRpcReq,
-        ReadTailChunkReq, RegisterIntentsReq, SearchPlanRpcReq, SearchResolveRpcReq,
-        SessionReadPlanReq, do_acquire_read_pin, do_auth_node, do_auth_owner, do_commit_batch,
-        do_ingest_heads, do_job_begin, do_job_commit, do_read_tail_chunk, do_register_intents,
-        do_search_plan, do_search_resolve, do_session_read_plan,
+        AuthNodeReq, AuthOwnerReq, IngestHeadsReq, IngestHeadsRpcOutcome, JobCommitRpcReq,
+        NoObjects, ReadPinRpcReq, ReadTailChunkReq, RegisterIntentsReq, SearchPlanRpcReq,
+        SearchResolveRpcReq, SessionReadPlanReq, do_acquire_read_pin, do_auth_node, do_auth_owner,
+        do_commit_batch, do_ingest_heads_budgeted, do_job_begin, do_job_commit,
+        do_read_tail_chunk, do_register_intents, do_search_plan, do_search_resolve,
+        do_session_read_plan,
     };
     use pika_backend::telemetry_api::TelemetryState;
     use pika_backend::ws_hub::{
@@ -275,7 +276,43 @@ mod wasm_do {
                 }
                 "/__internal/ingest-heads" => {
                     let parsed: IngestHeadsReq = parse_rpc!(&body);
-                    core_rpc(do_ingest_heads(meta, &parsed))
+                    match do_ingest_heads_budgeted(meta, &parsed) {
+                        Ok(IngestHeadsRpcOutcome::Plan(plan)) => json_response(200, &plan),
+                        Ok(IngestHeadsRpcOutcome::SplitRequired {
+                            max_plan_bytes,
+                            fit_count,
+                        }) => json_response(
+                            413,
+                            &serde_json::json!({
+                                "error": "plan_split_required",
+                                "maxPlanBytes": max_plan_bytes,
+                                "fitCount": fit_count,
+                                "details": {
+                                    "maxPlanBytes": max_plan_bytes,
+                                    "fitCount": fit_count,
+                                }
+                            }),
+                        ),
+                        Ok(IngestHeadsRpcOutcome::OverlapTooFragmented {
+                            key,
+                            max_plan_bytes,
+                        }) => json_response(
+                            413,
+                            &serde_json::json!({
+                                "error": "overlap_too_fragmented",
+                                "key": key,
+                                "maxPlanBytes": max_plan_bytes,
+                                "details": {
+                                    "key": key,
+                                    "maxPlanBytes": max_plan_bytes,
+                                }
+                            }),
+                        ),
+                        Err(e) => {
+                            let (status, payload) = ingest_core_err_json(&e);
+                            json_response(status, &payload)
+                        }
+                    }
                 }
                 "/__internal/commit-batch" => {
                     match do_commit_batch(

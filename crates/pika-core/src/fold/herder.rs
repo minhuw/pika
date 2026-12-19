@@ -75,6 +75,7 @@ pub(super) fn extract_herder_line(
             }),
         },
         assistant_tool_calls: Vec::new(),
+        tool_call_count: 0,
         doc_drafts: Vec::new(),
         tool_call_part_overflows: 0,
     }

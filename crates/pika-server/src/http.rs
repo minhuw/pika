@@ -17,6 +17,9 @@ use pika_backend::auth::{
 use pika_backend::handlers::{
     HandlerContext, HttpRequest, HttpResponse, handle_http_request_with_ctx,
 };
+use pika_backend::platform::{
+    GZIP_COMPRESSED_OVERHEAD_BYTES, MAX_STAGE_LINE_RAW_BYTES, is_gzip_content_encoding,
+};
 use pika_backend::routing::{
     RouteError, is_internal_route, is_model_catalog_route, is_tail_ingest_route,
     resolve_worker_request,
@@ -123,7 +126,25 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
     let body_bytes = if matches!(parts.method, Method::GET | Method::HEAD) || ws_upgrade.is_some() {
         Vec::new()
     } else {
-        match axum::body::to_bytes(body, state.config.max_body).await {
+        // Admit RFC 1952+1951 compressed gzip framing overhead (+64 KiB) on `PUT /api/node/ingest/stage-line`
+        // while `ChunkedGzipDecoder` enforces the exact `32 MiB` decompressed cap (`RFC-009` §6.1 `4A.1`).
+        let is_gzip_stage_line = parts.method == Method::PUT
+            && resolved.rel_path.trim_end_matches('/') == "/api/node/ingest/stage-line"
+            && is_gzip_content_encoding(
+                parts
+                    .headers
+                    .get(axum::http::header::CONTENT_ENCODING)
+                    .and_then(|v| v.to_str().ok()),
+            );
+        let body_limit = if is_gzip_stage_line {
+            state
+                .config
+                .max_body
+                .max(MAX_STAGE_LINE_RAW_BYTES + GZIP_COMPRESSED_OVERHEAD_BYTES)
+        } else {
+            state.config.max_body
+        };
+        match axum::body::to_bytes(body, body_limit).await {
             Ok(bytes) => bytes.to_vec(),
             Err(_) => {
                 return into_axum_response(HttpResponse::err(413, "payload_too_large"), is_head);

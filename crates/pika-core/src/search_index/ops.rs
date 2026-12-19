@@ -15,8 +15,8 @@ use crate::catalog::{
 use crate::object_writer::{BufferedObjectWriter, SlabPool};
 use crate::search_seam::{DocKey, SearchKind};
 use crate::traits::{
-    Clock, IdGen, MaybeSend, MaybeSync, Meta, MetaRead, MetaReadExt, MetaTx, Objects, ZstdCodec,
-    put_object_bytes,
+    Clock, IdGen, IntentSink, IntentUploadSink, Meta, MetaIntentSink, MetaRead, MetaReadExt,
+    MetaTx, Objects, ZstdCodec, put_object_bytes,
 };
 use crate::util::serde_b64;
 use crate::{CoreError, CoreResult, EngineConfig, index_triplet_keys, sql_params};
@@ -520,7 +520,7 @@ pub fn plan_flush_hot_tx(
 /// deduplicates `plan.rows` by `DocKey`, builds `.pix`/`.ppos`/`.pdc`, emits 3 `ObjectIntentRow`s
 /// via `on_intent` BEFORE uploading objects, and returns [`FlushHotOutcome`].
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_flush_hot<O, F>(
+pub async fn execute_flush_hot<O, I>(
     cfg: &EngineConfig,
     uid: &str,
     plan: &FlushHotPlan,
@@ -528,11 +528,11 @@ pub async fn execute_flush_hot<O, F>(
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    on_intent: &F,
+    on_intents: &I,
 ) -> CoreResult<FlushHotOutcome>
 where
     O: Objects,
-    F: Fn(ObjectIntentRow) -> CoreResult<()> + MaybeSend + MaybeSync,
+    I: IntentSink,
 {
     let split_ulid = id_gen.next_ulid(clock.now_ms());
     let mut by_key: BTreeMap<[u8; 18], SplitInputDoc<SearchKind>> = BTreeMap::new();
@@ -545,21 +545,27 @@ where
     let (pix_key, ppos_key, pdc_key) = index_triplet_keys(uid, &split_ulid);
     let intent_exp = clock.now_ms() + cfg.intent_ttl_ms;
 
-    for key in [&pix_key, &ppos_key, &pdc_key] {
-        on_intent(ObjectIntentRow {
-            key: key.clone(),
-            upload_id: None,
-            expires_at: intent_exp,
-        })?;
-    }
+    on_intents
+        .register_intents(&[
+            ObjectIntentRow {
+                key: pix_key.clone(),
+                upload_id: None,
+                expires_at: intent_exp,
+            },
+            ObjectIntentRow {
+                key: ppos_key.clone(),
+                upload_id: None,
+                expires_at: intent_exp,
+            },
+            ObjectIntentRow {
+                key: pdc_key.clone(),
+                upload_id: None,
+                expires_at: intent_exp,
+            },
+        ])
+        .await?;
 
-    let upload_sink = |key: &str, upload_id: &str| -> CoreResult<()> {
-        on_intent(ObjectIntentRow {
-            key: key.to_owned(),
-            upload_id: Some(upload_id.to_owned()),
-            expires_at: intent_exp,
-        })
-    };
+    let upload_sink = IntentUploadSink::new(on_intents, intent_exp);
 
     let pix_bytes = u64::try_from(built.pix_bytes.len())?;
     let ppos_bytes = u64::try_from(built.ppos_bytes.len())?;
@@ -650,12 +656,9 @@ pub async fn flush_search_hot(
 
     let lease_id = plan.lease_id.clone();
     let result = async {
-        let on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
-            meta.tx(|tx| catalog::insert_object_intents(tx, &[row]))?;
-            Ok(())
-        };
+        let intent_sink = MetaIntentSink(meta);
         let outcome =
-            execute_flush_hot(cfg, uid, &plan, objs, codec, clock, id_gen, &on_intent).await?;
+            execute_flush_hot(cfg, uid, &plan, objs, codec, clock, id_gen, &intent_sink).await?;
         let commit_now = clock.now_ms();
         let info = meta
             .tx(|tx| Ok(commit_flush_hot_tx(tx, uid, &outcome, commit_now)?))
@@ -832,7 +835,7 @@ pub fn plan_compact_splits_tx(
 /// streams k-way `.pdc` + `.pix` + `.ppos` merge directly into `Objects` using bounded slabs,
 /// reporting every `ObjectIntentRow` (initial triplet + multipart upload IDs) via `on_intent`.
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_compact_splits<O, F>(
+pub async fn execute_compact_splits<O, I>(
     cfg: &EngineConfig,
     uid: &str,
     plan: &CompactSplitsPlan,
@@ -840,11 +843,11 @@ pub async fn execute_compact_splits<O, F>(
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    on_intent: &F,
+    on_intents: &I,
 ) -> CoreResult<CompactSplitsOutcome>
 where
     O: Objects,
-    F: Fn(ObjectIntentRow) -> CoreResult<()> + MaybeSend + MaybeSync,
+    I: IntentSink,
 {
     let input_segs = &plan.inputs;
     let dead_upto: HashMap<u32, u32> = plan.dead_upto.iter().copied().collect();
@@ -970,24 +973,30 @@ where
 
     let (out_pix, out_ppos, out_pdc) = index_triplet_keys(uid, &out_ulid);
     let intent_exp = clock.now_ms() + cfg.intent_ttl_ms;
-    for key in [&out_pix, &out_ppos, &out_pdc] {
-        on_intent(ObjectIntentRow {
-            key: key.clone(),
-            upload_id: None,
-            expires_at: intent_exp,
-        })?;
-    }
+    on_intents
+        .register_intents(&[
+            ObjectIntentRow {
+                key: out_pix.clone(),
+                upload_id: None,
+                expires_at: intent_exp,
+            },
+            ObjectIntentRow {
+                key: out_ppos.clone(),
+                upload_id: None,
+                expires_at: intent_exp,
+            },
+            ObjectIntentRow {
+                key: out_pdc.clone(),
+                upload_id: None,
+                expires_at: intent_exp,
+            },
+        ])
+        .await?;
 
     let pool = SlabPool::global();
     let mut pdc_writer =
         StreamingPdcWriter::new(codec, BufferedObjectWriter::new(out_pdc.clone(), pool));
-    let upload_sink = |key: &str, uid_str: &str| -> CoreResult<()> {
-        on_intent(ObjectIntentRow {
-            key: key.to_owned(),
-            upload_id: Some(uid_str.to_owned()),
-            expires_at: intent_exp,
-        })
-    };
+    let upload_sink = IntentUploadSink::new(on_intents, intent_exp);
 
     let mut new_metas: Vec<DocMeta> = Vec::new();
     let mut new_bitmap = RoaringBitmap::new();
@@ -1479,12 +1488,9 @@ async fn merge_index_segments_inner(
 
     let lease_id = plan.lease_id.clone();
     let result = async {
-        let on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
-            meta.tx(|tx| catalog::insert_object_intents(tx, &[row]))?;
-            Ok(())
-        };
+        let intent_sink = MetaIntentSink(meta);
         let outcome =
-            execute_compact_splits(cfg, uid, &plan, objs, codec, clock, id_gen, &on_intent)
+            execute_compact_splits(cfg, uid, &plan, objs, codec, clock, id_gen, &intent_sink)
                 .await?;
         let commit_now = clock.now_ms();
         meta.tx(|tx| Ok(commit_compact_splits_tx(tx, cfg, uid, &outcome, commit_now)?))

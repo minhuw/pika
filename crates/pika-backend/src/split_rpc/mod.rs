@@ -24,8 +24,12 @@ mod search;
 
 /// Maximum inline tail chunk size returned by `POST /__internal/read-tail-chunk` (`384 KiB`).
 pub const DO_MAX_TAIL_CHUNK_RPC_BYTES: usize = 384 * 1024;
-/// Maximum `ReadPin` / `SessionReadPlan` JSON payload emitted by `PikaDO` (`128 KiB`).
-pub const DO_MAX_PLAN_RPC_BYTES: usize = 128 * 1024;
+/// Maximum serialized JSON payload emitted by `PikaDO` across `256 KiB`-capped plan RPCs (`200 KiB`,
+/// `RFC-009` §6.1 `4A.2`).
+pub const DO_MAX_PLAN_RPC_BYTES: usize = 200 * 1024;
+/// Maximum serialized JSON payload emitted by `PikaDO` across `512 KiB`-capped priced plan RPCs
+/// (`448 KiB`, `RFC-009` §6.1 `4A.2`).
+pub const DO_MAX_PRICED_PLAN_RPC_BYTES: usize = 448 * 1024;
 /// Hard SQLite `LIMIT` ceiling for all DO internal RPC queries (`RFC-007`).
 pub const DO_MAX_SQL_LIMIT: usize = 500;
 
@@ -36,8 +40,8 @@ pub use auth::{
 };
 pub use common::NoObjects;
 pub use ingest::{
-    CommitBatchRpc, CommitBatchRpcResp, IngestHeadsReq, StreamingSha256, do_commit_batch,
-    do_ingest_heads, worker_prepare_ingest,
+    CommitBatchRpc, CommitBatchRpcResp, IngestHeadsReq, IngestHeadsRpcOutcome, StreamingSha256,
+    do_commit_batch, do_ingest_heads, do_ingest_heads_budgeted, worker_prepare_ingest,
 };
 pub use jobs::{
     JobBeginRpcResp, JobCommitRpcReq, JobCommitRpcResp, do_job_begin, do_job_commit,

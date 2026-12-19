@@ -246,6 +246,7 @@ async fn cli_rfc008_ambiguous_project_delete_and_reindex_preserves_identity() {
             json!({"type":"session","id":id,"timestamp":"2026-06-01T10:00:00Z","cwd":cwd}).to_string(),
             json!({"type":"message","id":msg_id,"timestamp":"2026-06-01T10:00:01Z","message":{"role":"user","content":msg}}).to_string(),
         ],
+        staged_lines: Vec::new(),
         path: None,
         meta,
         goal_md: None,
@@ -261,7 +262,7 @@ async fn cli_rfc008_ambiguous_project_delete_and_reindex_preserves_identity() {
     };
     let PrepareOutcome::Prepared(prep) = prepare_batch(
         &rt.engine_config, "default", user.meta.as_ref(), &rt.objects,
-        &pika::runtime::RealZstd, &SystemClock, &UlidIdGen, &batch,
+        &pika::runtime::RealZstd, &SystemClock, &UlidIdGen, batch,
     )
     .await
     .unwrap()

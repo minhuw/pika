@@ -709,6 +709,70 @@ pub trait Meta: MaybeSend + MaybeSync {
         F: FnOnce(&mut dyn MetaTx) -> Result<R>;
 }
 
+/// Async `&self` sink for registering `ObjectIntentRow`s BEFORE uploading bytes to `Objects`
+/// (`RFC-009` §6.1 `4A.3`), failing closed on any RPC/SQLite error.
+pub trait IntentSink: MaybeSend + MaybeSync {
+    fn register_intents(
+        &self,
+        intents: &[crate::catalog::ObjectIntentRow],
+    ) -> impl std::future::Future<Output = crate::CoreResult<()>> + MaybeSend;
+}
+
+impl<F> IntentSink for F
+where
+    F: Fn(&[crate::catalog::ObjectIntentRow]) -> crate::CoreResult<()> + MaybeSend + MaybeSync,
+{
+    async fn register_intents(
+        &self,
+        intents: &[crate::catalog::ObjectIntentRow],
+    ) -> crate::CoreResult<()> {
+        (self)(intents)
+    }
+}
+
+/// Adapts an async [`IntentSink`] into an [`UploadIdSink<CoreError>`] for multipart uploads.
+pub struct IntentUploadSink<'a, S: IntentSink> {
+    sink: &'a S,
+    expires_at: i64,
+}
+
+impl<'a, S: IntentSink> IntentUploadSink<'a, S> {
+    pub fn new(sink: &'a S, expires_at: i64) -> Self {
+        Self { sink, expires_at }
+    }
+}
+
+impl<S: IntentSink> UploadIdSink<crate::CoreError> for IntentUploadSink<'_, S> {
+    async fn on_upload_id(&self, key: &str, upload_id: &str) -> crate::CoreResult<()> {
+        let row = [crate::catalog::ObjectIntentRow {
+            key: key.to_owned(),
+            upload_id: Some(upload_id.to_owned()),
+            expires_at: self.expires_at,
+        }];
+        self.sink.register_intents(&row).await
+    }
+}
+
+/// Native `Meta`-backed [`IntentSink`] persisting intents synchronously via `meta.tx`.
+pub struct MetaIntentSink<'a, M: Meta>(pub &'a M);
+
+impl<M: Meta> IntentSink for MetaIntentSink<'_, M> {
+    async fn register_intents(
+        &self,
+        intents: &[crate::catalog::ObjectIntentRow],
+    ) -> crate::CoreResult<()> {
+        if intents.is_empty() {
+            return Ok(());
+        }
+        self.0
+            .tx(|tx| crate::catalog::insert_object_intents(tx, intents))
+            .map_err(|e| {
+                e.downcast::<crate::CoreError>()
+                    .unwrap_or_else(crate::CoreError::Internal)
+            })
+    }
+}
+
 /// Scoped [`Meta`] wrapper that routes every `read`/`tx` call through a [`QueryTagCounters`] sink.
 /// Shared by standalone native `pika-server` and Cloudflare `PikaDO`.
 pub struct CountedMeta<'a, M> {

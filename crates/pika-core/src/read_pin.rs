@@ -144,7 +144,7 @@ pub fn acquire_read_pin(
     let snapshot_end_off = u64::try_from(sr.length)?;
 
     let segments = if sealed_len > 0 {
-        catalog::list_segments_covering(r, sr.id, 0, sr.sealed_len)?
+        catalog::list_segments_covering(r, sr.id, 0, sr.sealed_len, None)?
     } else {
         Vec::new()
     };
@@ -304,6 +304,7 @@ impl<M: Meta> ReadPinMeta for M {
                 pin.stream_id,
                 i64::try_from(c_start)?,
                 i64::try_from(c_end)?,
+                None,
             )?;
             Ok(Ok(segs))
         })?
@@ -352,6 +353,7 @@ impl<M: Meta> ReadPinMeta for M {
                     pin.stream_id,
                     i64::try_from(c_start)?,
                     i64::try_from(c_end)?,
+                    None,
                 )?;
                 Ok(InlineChunkSnap::Sealed(segs))
             }

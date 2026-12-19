@@ -25,6 +25,10 @@ import { VERSION } from "./paths.ts";
 import type { ServerConfig } from "./store.ts";
 
 export const MAX_BATCH_BYTES = 8 * 1024 * 1024 - 64 * 1024;
+export const MAX_BATCH_LINES = 4_096;
+export const MAX_INGEST_BATCH_STREAMS = 256;
+export const MAX_STAGED_LINES_PER_BATCH = 1;
+export const MAX_COMMIT_BATCH_RPC_BYTES = 3 * 1024 * 1024;
 export const STAGE_LINE_THRESHOLD_BYTES = 8 * 1024 * 1024;
 export const MAX_STAGED_LINE_BYTES = 32 * 1024 * 1024;
 export const MAX_INLINE_HERDER_DOC_BYTES = 256 * 1024;
@@ -104,6 +108,10 @@ export type MeasuredLine =
 	| { kind: "line"; lineBytes: number; totalBytes: number }
 	| { kind: "too_large"; seenBytes: number };
 
+export type ReadLinesResult =
+	| { kind: "ok"; lines: string[] }
+	| { kind: "invalid_utf8"; offset: number };
+
 interface PendingHerderDocs {
 	goal?: { content: string; sha256: string };
 	plan?: { content: string; sha256: string };
@@ -114,6 +122,8 @@ interface Stream {
 	open: number;
 	size?: number;
 	gapRetries: number;
+	stagedRetries: number;
+	invalidStagedRetries: number;
 	pendingDocs?: PendingHerderDocs;
 }
 
@@ -177,7 +187,8 @@ async function raceTimeout<T>(promise: Promise<T> | undefined, ms: number): Prom
 	}
 }
 
-/** Streams `[offset, end)` in bounded chunks to measure the next newline-terminated line without buffering it. */
+/** Streams `[offset, end)` in bounded chunks to measure the next newline-terminated line without buffering it.
+ * `maxBytes` is the maximum canonical wire size (`lineBytes + 1 <= maxBytes`, matching `PJL_MAX_LINE_BYTES`). */
 export async function measureNextLine(
 	path: string,
 	offset: number,
@@ -189,27 +200,31 @@ export async function measureNextLine(
 	try {
 		const buf = Buffer.allocUnsafe(SCAN_CHUNK);
 		let pos = offset;
-		const limit = Math.min(end, offset + maxBytes + 1);
+		const limit = Math.min(end, offset + maxBytes);
 		while (pos < limit) {
 			const { bytesRead } = await handle.read(buf, 0, Math.min(buf.length, limit - pos), pos);
 			if (bytesRead <= 0) return { kind: "incomplete" };
 			const nl = buf.subarray(0, bytesRead).indexOf(0x0a);
 			if (nl >= 0) {
 				const lineBytes = pos - offset + nl;
-				return lineBytes > maxBytes
-					? { kind: "too_large", seenBytes: lineBytes }
-					: { kind: "line", lineBytes, totalBytes: lineBytes + 1 };
+				const totalBytes = lineBytes + 1;
+				return totalBytes > maxBytes
+					? { kind: "too_large", seenBytes: totalBytes }
+					: { kind: "line", lineBytes, totalBytes };
 			}
 			pos += bytesRead;
 		}
-		return pos - offset > maxBytes ? { kind: "too_large", seenBytes: pos - offset } : { kind: "incomplete" };
+		return pos - offset >= maxBytes ? { kind: "too_large", seenBytes: pos - offset } : { kind: "incomplete" };
 	} finally {
 		await handle.close();
 	}
 }
 
-/** Reads complete newline-terminated lines between `offset` and `end`. */
-export async function readLines(path: string, offset: number, end: number, maxBytes: number): Promise<string[]> {
+const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** Reads complete newline-terminated lines between `offset` and `end` with strict line-by-line UTF-8
+ * decoding (`ignoreBOM: true` preserves leading UTF-8 BOM `0xEF 0xBB 0xBF` and preserves `\r` verbatim). */
+export async function readLines(path: string, offset: number, end: number, maxBytes: number): Promise<ReadLinesResult> {
 	const handle = await open(path, "r");
 	try {
 		let want = Math.max(1, Math.min(end - offset, maxBytes));
@@ -218,8 +233,24 @@ export async function readLines(path: string, offset: number, end: number, maxBy
 			const { bytesRead } = await handle.read(buffer, 0, want, offset);
 			const chunk = buffer.subarray(0, bytesRead);
 			const last = chunk.lastIndexOf(0x0a);
-			if (last >= 0) return chunk.subarray(0, last).toString("utf8").split("\n");
-			if (bytesRead < want || offset + bytesRead >= end) return [];
+			if (last >= 0) {
+				const lines: string[] = [];
+				let lineStart = 0;
+				while (lineStart <= last) {
+					const nl = chunk.indexOf(0x0a, lineStart);
+					if (nl < 0 || nl > last) break;
+					const lineSlice = chunk.subarray(lineStart, nl);
+					try {
+						lines.push(strictUtf8Decoder.decode(lineSlice));
+					} catch {
+						if (lines.length > 0) return { kind: "ok", lines };
+						return { kind: "invalid_utf8", offset: offset + lineStart };
+					}
+					lineStart = nl + 1;
+				}
+				return { kind: "ok", lines };
+			}
+			if (bytesRead < want || offset + bytesRead >= end) return { kind: "ok", lines: [] };
 			want = Math.min(end - offset, want * 2);
 		}
 	} finally {
@@ -346,8 +377,10 @@ export class IngestService {
 	#scanning = false;
 	#failures = 0;
 	#budget = MAX_BATCH_BYTES;
+	#maxUnits = MAX_BATCH_LINES;
 	#acceptedStreak = 0;
 	#oneItem = false;
+	#bisectQueue: string[] = [];
 	#inflight?: ClientRequest;
 	#closed = false;
 	#lastSuccess?: number;
@@ -463,7 +496,7 @@ export class IngestService {
 		await this.store.init();
 		for (const state of await this.store.loadActiveStreams()) {
 			if (this.#streams.has(state.key)) continue;
-			const stream: Stream = { state, open: 0, gapRetries: 0 };
+			const stream: Stream = { state, open: 0, gapRetries: 0, stagedRetries: 0, invalidStagedRetries: 0 };
 			this.#streams.set(state.key, stream);
 			if (state.kind === "herder-journal") {
 				await this.#refreshHerderDocs(stream);
@@ -495,7 +528,7 @@ export class IngestService {
 					length: 0,
 					updatedAt: new Date().toISOString(),
 				};
-				stream = { state, open: 0, gapRetries: 0 };
+				stream = { state, open: 0, gapRetries: 0, stagedRetries: 0, invalidStagedRetries: 0 };
 				this.#streams.set(descriptor.key, stream);
 			}
 			stream.open++;
@@ -730,7 +763,8 @@ export class IngestService {
 		let size = BATCH_OVERHEAD;
 		let solo: (() => Promise<void>) | undefined;
 		const oversized = (bytes: number) => BATCH_OVERHEAD + bytes > this.#budget;
-		const room = (bytes: number) => !(this.#oneItem && batch.units > 0) && size + bytes <= this.#budget;
+		const room = (bytes: number) =>
+			!(this.#oneItem && batch.units > 0) && batch.units < this.#maxUnits && size + bytes <= this.#budget;
 		const add = (bytes: number, item: NonNullable<Batch["first"]>, units = 1) => {
 			size += bytes;
 			batch.units += units;
@@ -784,9 +818,9 @@ export class IngestService {
 		const stageThreshold = this.#options.stageLineThresholdBytes ?? STAGE_LINE_THRESHOLD_BYTES;
 		const maxStaged = this.#options.maxStagedLineBytes ?? MAX_STAGED_LINE_BYTES;
 
-		for (const stream of this.#streams.values()) {
+		const processStream = async (stream: Stream): Promise<void> => {
 			const { state } = stream;
-			if (state.stopped) continue;
+			if (state.stopped) return;
 			if (state.kind === "herder-journal" && !stream.pendingDocs) {
 				await this.#refreshHerderDocs(stream);
 			}
@@ -802,7 +836,7 @@ export class IngestService {
 						pushStream(stream, state.length, bytes, 1, { lines: [] }, docs);
 					}
 				}
-				continue;
+				return;
 			}
 			stream.size = info.size;
 			if (info.size < state.length) {
@@ -810,7 +844,7 @@ export class IngestService {
 					state,
 					`the source file is shorter (${info.size} bytes) than the uploaded length (${state.length} bytes)`,
 				);
-				continue;
+				return;
 			}
 			const overhead = STREAM_OVERHEAD + jsonBytes(state.path) + (state.meta ? jsonBytes(state.meta) : 0) + docs.extraBytes;
 			if (info.size === state.length) {
@@ -821,15 +855,21 @@ export class IngestService {
 						pushStream(stream, state.length, overhead, 1, { lines: [] }, docs);
 					}
 				}
-				continue;
+				return;
 			}
-			if (!room(overhead)) continue;
+			// Unblock Herder streams carrying goalMd + planMd when `#budget` shrunk to MIN_BATCH_BYTES (256 KiB),
+			// while NEVER emitting `{ lines: [] }` with no docHashes (`RFC-009` §6.1 `4A.1`).
+			if (hasPendingDocs && oversized(overhead)) {
+				solo ??= async () => pushStream(stream, state.length, overhead, 1, { lines: [] }, docs);
+				return;
+			}
+			if (!room(overhead)) return;
 
-			if (info.size - state.length > stageThreshold) {
+			if (info.size - state.length >= stageThreshold) {
 				const measured = await measureNextLine(state.path, state.length, info.size, maxStaged);
 				if (measured.kind === "incomplete") {
 					if (hasPendingDocs && room(overhead)) pushStream(stream, state.length, overhead, 1, { lines: [] }, docs);
-					continue;
+					return;
 				}
 				if (measured.kind === "too_large") {
 					await this.#stopStream(
@@ -837,50 +877,115 @@ export class IngestService {
 						`the line at byte ${state.length} exceeds the ${Math.round(maxStaged / (1024 * 1024))} MiB staged-line limit`,
 						{ note: true, touch: true },
 					);
-					continue;
+					return;
 				}
-				if (measured.lineBytes > stageThreshold) {
+				if (measured.totalBytes >= stageThreshold) {
 					solo ??= async () =>
 						pushStream(
 							stream,
 							state.length + measured.totalBytes,
 							overhead + 256,
 							1,
-							{ lines: [], pendingStage: { path: state.path, offset: state.length, rawBytes: measured.lineBytes } },
+							{ lines: [], pendingStage: { path: state.path, offset: state.length, rawBytes: measured.totalBytes } },
 							docs,
 						);
-					continue;
+					return;
 				}
 			}
 
-			const lines = await readLines(
+			const readRes = await readLines(
 				state.path,
 				state.length,
 				Math.min(info.size, state.length + stageThreshold + 1),
 				Math.max(1, Math.min(stageThreshold, this.#budget - size - overhead)),
 			);
+			if (readRes.kind === "invalid_utf8") {
+				await this.#stopStream(
+					state,
+					`invalid UTF-8 at byte ${readRes.offset}`,
+					{ note: true, touch: true },
+				);
+				return;
+			}
+			const { lines } = readRes;
 			const taken: string[] = [];
 			let end = state.length;
 			let bytes = overhead;
 			for (const line of lines) {
 				const lineBytes = jsonBytes(line) + 1;
-				if (!room(bytes + lineBytes) || (this.#oneItem && taken.length)) break;
+				if (!room(bytes + lineBytes) || batch.units + taken.length >= this.#maxUnits || (this.#oneItem && taken.length)) {
+					break;
+				}
 				taken.push(line);
 				bytes += lineBytes;
-				end += Buffer.byteLength(line) + 1;
+				end += Buffer.byteLength(line, "utf8") + 1;
 			}
 			if (taken.length) {
 				pushStream(stream, end, bytes, taken.length, { lines: taken }, docs);
-				continue;
+				return;
 			}
 			const first = lines[0];
-			if (first !== undefined && oversized(overhead + jsonBytes(first) + 1)) {
-				solo ??= async () =>
-					pushStream(stream, state.length + Buffer.byteLength(first) + 1, overhead + jsonBytes(first) + 1, 1, { lines: [first] }, docs);
-				continue;
+			if (first !== undefined) {
+				const firstJsonBytes = overhead + jsonBytes(first) + 1;
+				if (BATCH_OVERHEAD + firstJsonBytes > MAX_BATCH_BYTES) {
+					const wireBytes = Buffer.byteLength(first, "utf8") + 1;
+					if (wireBytes <= maxStaged) {
+						solo ??= async () =>
+							pushStream(
+								stream,
+								state.length + wireBytes,
+								overhead + 256,
+								1,
+								{ lines: [], pendingStage: { path: state.path, offset: state.length, rawBytes: wireBytes } },
+								docs,
+							);
+					} else {
+						await this.#stopStream(
+							state,
+							`the line at byte ${state.length} exceeds the ${Math.round(maxStaged / (1024 * 1024))} MiB staged-line limit`,
+							{ note: true, touch: true },
+						);
+					}
+					return;
+				}
+				if (oversized(firstJsonBytes)) {
+					solo ??= async () =>
+						pushStream(
+							stream,
+							state.length + Buffer.byteLength(first, "utf8") + 1,
+							firstJsonBytes,
+							1,
+							{ lines: [first] },
+							docs,
+						);
+					return;
+				}
 			}
 			if (hasPendingDocs && room(overhead)) {
 				pushStream(stream, state.length, overhead, 1, { lines: [] }, docs);
+			}
+		};
+
+		if (this.#bisectQueue.length > 0) {
+			while (this.#bisectQueue.length > 0) {
+				const headKey = this.#bisectQueue[0]!;
+				const stream = this.#streams.get(headKey);
+				if (stream && !stream.state.stopped) {
+					await processStream(stream);
+				}
+				if (batch.units > 0 || solo !== undefined) {
+					break;
+				}
+				this.#bisectQueue.shift();
+			}
+		}
+
+		if (batch.units === 0 && solo === undefined && this.#bisectQueue.length === 0) {
+			for (const stream of this.#streams.values()) {
+				if (batch.streams.length >= MAX_INGEST_BATCH_STREAMS || batch.units >= this.#maxUnits) {
+					break;
+				}
+				await processStream(stream);
 			}
 		}
 
@@ -1001,14 +1106,59 @@ export class IngestService {
 			if (this.#closed) return "stop";
 			if (res.status === 401) return this.#haltUnauthorized(server.credential);
 			if (res.status === 413) return this.#tooLargeItem({ key: stream.key, offset: stream.offset });
+			if (res.status === 400) {
+				const parsedErr = parseJsonObject(res.text) ?? {};
+				const errCode = typeof parsedErr.error === "string" ? parsedErr.error : "bad_request";
+				const target = this.#streams.get(stream.key);
+				if (target) {
+					if (errCode === "invalid_staged_utf8") {
+						await this.#stopStream(
+							target.state,
+							`stage-line rejected invalid UTF-8 at byte ${stream.offset}`,
+							{ note: true, touch: true },
+						);
+						if (this.#bisectQueue[0] === stream.key) this.#bisectQueue.shift();
+						return "progress";
+					}
+					if (errCode === "invalid_staged_line") {
+						const maxStaged = this.#options.maxStagedLineBytes ?? MAX_STAGED_LINE_BYTES;
+						if (++target.invalidStagedRetries <= 1) {
+							const info = await stat(target.state.path).catch(() => undefined);
+							if (!info) return "progress";
+							const measured = await measureNextLine(target.state.path, target.state.length, info.size, maxStaged);
+							if (measured.kind === "incomplete") return "progress";
+							if (measured.kind === "line" && measured.totalBytes !== pending.rawBytes) {
+								return "progress";
+							}
+						}
+						await this.#stopStream(
+							target.state,
+							`stage-line rejected line at byte ${stream.offset} (${errCode})`,
+							{ note: true, touch: true },
+						);
+						if (this.#bisectQueue[0] === stream.key) this.#bisectQueue.shift();
+						return "progress";
+					}
+					await this.#stopStream(
+						target.state,
+						`stage-line rejected line at byte ${stream.offset} (${errCode})`,
+						{ note: true, touch: true },
+					);
+					if (this.#bisectQueue[0] === stream.key) this.#bisectQueue.shift();
+				}
+				return "progress";
+			}
 			if (res.status !== 200 && res.status !== 201) {
 				return this.#retryError(`stage-line answered ${res.status}${res.text ? `: ${res.text.slice(0, 200)}` : ""}`);
 			}
 			const parsed = parseJsonObject(res.text) ?? {};
 			const stagedKey = typeof parsed.stagedKey === "string" ? parsed.stagedKey.trim() : "";
-			const rawBytes = typeof parsed.rawBytes === "number" && Number.isFinite(parsed.rawBytes) ? parsed.rawBytes : pending.rawBytes;
+			const rawBytes =
+				typeof parsed.rawBytes === "number" && Number.isSafeInteger(parsed.rawBytes) && parsed.rawBytes > 0
+					? parsed.rawBytes
+					: undefined;
 			const digest = typeof parsed.sha256 === "string" && parsed.sha256.trim() ? parsed.sha256.trim() : (res.computedSha256 ?? "");
-			if (!stagedKey || !digest) {
+			if (!stagedKey || !digest || rawBytes === undefined || rawBytes <= 0) {
 				return this.#retryError(`${server.url} answered ${res.status} to stage-line without { stagedKey, rawBytes, sha256 }`);
 			}
 			staged = { stagedKey, rawBytes, sha256: digest };
@@ -1043,26 +1193,136 @@ export class IngestService {
 		}
 		if (this.#closed) return "stop";
 		const parsed = parseJsonObject(response.text) ?? {};
+		const details = isRecord(parsed.details) ? parsed.details : undefined;
+		const errCode = typeof parsed.error === "string" ? parsed.error : undefined;
+		const errKey =
+			typeof parsed.key === "string"
+				? parsed.key
+				: typeof details?.key === "string"
+					? details.key
+					: undefined;
+		const errStagedKey =
+			typeof parsed.stagedKey === "string"
+				? parsed.stagedKey
+				: typeof details?.stagedKey === "string"
+					? details.stagedKey
+					: undefined;
+		const errLength =
+			typeof parsed.length === "number"
+				? parsed.length
+				: typeof details?.length === "number"
+					? details.length
+					: undefined;
+
+		const findStagedBatchStream = (): BatchStream | undefined => {
+			if (errStagedKey) {
+				const matched = batch.streams.find((bs) => bs.stagedLines?.some((sl) => sl.stagedKey === errStagedKey));
+				if (matched) return matched;
+			}
+			const stagedStreams = batch.streams.filter((bs) => (bs.stagedLines?.length ?? 0) > 0);
+			return stagedStreams.length === 1 ? stagedStreams[0] : undefined;
+		};
+
+		const queueBisectOrHaltSingle = async (reason: string): Promise<Outcome> => {
+			if (batch.streams.length > 1) {
+				for (const bs of batch.streams) {
+					if (!this.#bisectQueue.includes(bs.key)) this.#bisectQueue.push(bs.key);
+				}
+				return "progress";
+			}
+			const sole = batch.streams[0];
+			if (sole) {
+				const st = this.#streams.get(sole.key);
+				if (st) await this.#stopStream(st.state, reason, { note: true, touch: true });
+				if (this.#bisectQueue[0] === sole.key) this.#bisectQueue.shift();
+			}
+			return "progress";
+		};
+
 		if (response.status === 200) {
 			return isRecord(parsed.streams)
 				? this.#accepted(server, batch, parsed)
 				: this.#retryError(`${server.url} answered 200 without an ingest result; it may not be a pika server`);
 		}
 		if (response.status === 401) return this.#haltUnauthorized(server.credential);
-		if (response.status === 409 && typeof parsed.key === "string" && typeof parsed.length === "number") {
-			const stream = this.#streams.get(parsed.key);
-			if (!stream) return this.#retryError(`unexpected 409 for ${parsed.key}`);
-			if (parsed.error === "gap" && parsed.length < stream.state.length && ++stream.gapRetries <= 3) {
-				stream.state.length = parsed.length;
+		if (
+			(response.status === 404 && errCode === "staged_line_not_found") ||
+			(response.status === 409 && errCode === "staged_line_mismatch")
+		) {
+			const targetBs = findStagedBatchStream();
+			if (targetBs) {
+				this.#stagedCache.delete(`${targetBs.key}:${targetBs.offset}`);
+				const target = this.#streams.get(targetBs.key);
+				if (target) {
+					if (++target.stagedRetries <= 3) {
+						return "progress";
+					}
+					await this.#stopStream(
+						target.state,
+						`staged line at byte ${targetBs.offset} failed after ${target.stagedRetries} attempts (${errCode})`,
+						{ note: true, touch: true },
+					);
+					if (this.#bisectQueue[0] === targetBs.key) this.#bisectQueue.shift();
+					return "progress";
+				}
+			}
+			return this.#retryError(`server answered ${response.status} (${errCode})`);
+		}
+		if (response.status === 400) {
+			const stagedBs = findStagedBatchStream();
+			if (stagedBs) this.#stagedCache.delete(`${stagedBs.key}:${stagedBs.offset}`);
+			const targetKey = errKey ?? stagedBs?.key;
+			if (targetKey) {
+				const target = this.#streams.get(targetKey);
+				if (target) {
+					await this.#stopStream(
+						target.state,
+						`server rejected stream (${errCode ?? "bad_request"})${response.text ? `: ${response.text.slice(0, 160)}` : ""}`,
+						{ note: true, touch: true },
+					);
+					if (this.#bisectQueue[0] === targetKey) this.#bisectQueue.shift();
+					return "progress";
+				}
+			}
+			return queueBisectOrHaltSingle(
+				`server rejected batch (${errCode ?? "bad_request"})${response.text ? `: ${response.text.slice(0, 160)}` : ""}`,
+			);
+		}
+		if (response.status === 409 && errCode === "storage_inconsistency") {
+			if (errKey) {
+				const stream = this.#streams.get(errKey);
+				if (stream) {
+					await this.#stopStream(
+						stream.state,
+						`storage inconsistency reported by server for ${errKey}`,
+						{ note: true, touch: true },
+					);
+					if (this.#bisectQueue[0] === errKey) this.#bisectQueue.shift();
+					return "progress";
+				}
+			}
+			return queueBisectOrHaltSingle("storage inconsistency reported by server");
+		}
+		if (response.status === 409 && errKey !== undefined && errLength !== undefined) {
+			const stream = this.#streams.get(errKey);
+			if (!stream) return this.#retryError(`unexpected 409 for ${errKey}`);
+			if (errCode === "gap" && errLength < stream.state.length && ++stream.gapRetries <= 3) {
+				stream.state.length = errLength;
 				await this.#touchStream(stream.state);
 			} else {
 				const reason =
-					parsed.error === "gap"
-						? `the server keeps reporting a gap at ${parsed.length} bytes`
-						: `conflict: the server's first ${parsed.length} bytes differ from the local file`;
+					errCode === "gap"
+						? `the server keeps reporting a gap at ${errLength} bytes`
+						: `conflict: the server's first ${errLength} bytes differ from the local file`;
 				await this.#stopStream(stream.state, reason, { note: true, touch: true });
+				if (this.#bisectQueue[0] === errKey) this.#bisectQueue.shift();
 			}
 			return "progress";
+		}
+		if (response.status === 409 && errCode !== "reprepare") {
+			return queueBisectOrHaltSingle(
+				`server rejected batch with 409 (${errCode ?? "conflict"})`,
+			);
 		}
 		if (response.status === 413) return this.#tooLarge(batch);
 		return this.#retryError(`server answered ${response.status}${response.text ? `: ${response.text.slice(0, 200)}` : ""}`);
@@ -1071,8 +1331,9 @@ export class IngestService {
 	async #tooLarge(batch: Batch): Promise<Outcome> {
 		this.#acceptedStreak = 0;
 		if (batch.units > 1) {
+			this.#maxUnits = Math.max(1, Math.floor(batch.units / 2));
 			if (this.#budget > MIN_BATCH_BYTES) this.#budget = Math.max(MIN_BATCH_BYTES, Math.floor(this.#budget / 2));
-			else this.#oneItem = true;
+			else if (this.#maxUnits <= 1) this.#oneItem = true;
 			return "progress";
 		}
 		return this.#tooLargeItem(batch.first!);
@@ -1119,6 +1380,8 @@ export class IngestService {
 			if (length !== stream.state.length) progressed = true;
 			stream.state.length = length;
 			stream.gapRetries = 0;
+			stream.stagedRetries = 0;
+			stream.invalidStagedRetries = 0;
 			if (item.docHashes) {
 				progressed = true;
 				const prevDocs = this.#ackedDocs(stream.state, server.url);
@@ -1143,8 +1406,12 @@ export class IngestService {
 			await this.#touchStream(stream.state);
 		}
 		if (!progressed) return this.#retryError("the server accepted a batch without advancing any stream");
-		if (this.#budget < MAX_BATCH_BYTES && ++this.#acceptedStreak >= BUDGET_RECOVERY_STREAK) {
+		if (batch.streams.length === 1 && this.#bisectQueue[0] === batch.streams[0]?.key) {
+			this.#bisectQueue.shift();
+		}
+		if ((this.#budget < MAX_BATCH_BYTES || this.#maxUnits < MAX_BATCH_LINES) && ++this.#acceptedStreak >= BUDGET_RECOVERY_STREAK) {
 			this.#budget = Math.min(MAX_BATCH_BYTES, this.#budget + BUDGET_RECOVERY_STEP);
+			this.#maxUnits = Math.min(MAX_BATCH_LINES, Math.max(this.#maxUnits * 2, this.#maxUnits + 1));
 			this.#acceptedStreak = 0;
 		}
 		return "progress";
