@@ -702,6 +702,16 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 					<span className="tnum text-[12px] text-muted" data-trajectory-counts="">
 						{plural(trace.turns.length, "turn")} · {formatCount(trace.records.length)} {trace.records.length === 1 ? "record" : "records"}
 					</span>
+					{trace.truncated && (
+						<span
+							role="status"
+							data-trace-truncated-notice=""
+							className="rounded-sm border border-line bg-soft px-2 py-0.5 text-[12px] text-muted"
+							title="The server truncated trailing trace records or turns to stay within the 16 MiB trace payload budget."
+						>
+							Trace truncated — switch to Transcript for full history
+						</span>
+					)}
 					<div className="ml-auto flex shrink-0 items-center gap-3">
 						{timed && (
 							<span

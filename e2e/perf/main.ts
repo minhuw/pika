@@ -721,7 +721,7 @@ async function startSelfCheckServer(tokens: Record<string, string>): Promise<{
 			const runId = decodeURIComponent(path.slice("/api/v1/herder/runs/".length));
 			const goal = documents.get(`herder:${runId}:goal.md`)?.content ?? null;
 			const planDoc = documents.get(`herder:${runId}:plan.md`)?.content ?? null;
-			sendJson(res, 200, { run: { runId }, goal, plan: planDoc, events: [], steps: [] });
+			sendJson(res, 200, { run: { runId }, goal, plan: planDoc, events: [], steps: [], totalEvents: 0 });
 			return;
 		}
 

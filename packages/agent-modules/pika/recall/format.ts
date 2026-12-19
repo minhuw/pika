@@ -9,17 +9,17 @@ export interface SessionSummary extends DeviceTimes {
 export interface Turn { index: number; startSeq: number; endSeq: number; userText?: string; at?: string; toolCalls?: number; toolErrors?: number; finalText?: string; customType?: string }
 export interface ToolRecord { kind: "tool"; seq: number; turn?: number; callId?: string; name?: string; isError?: boolean; summary?: string; childSessionId?: string }
 export interface TraceChild { sessionId: string; agentType?: string; description?: string; kind?: string; title?: string }
-export interface Trace { turns?: unknown[]; records?: { kind: string }[]; children?: TraceChild[] }
+export interface Trace { turns?: unknown[]; records?: { kind: string }[]; children?: TraceChild[]; truncated?: boolean }
 export interface Entry { seq: number; id?: string; type?: string; timestamp?: string; raw?: unknown; truncated?: boolean }
 export interface RunSummary extends DeviceTimes { runId: string; repo?: string; status?: string; verdict?: string; stepCount?: number; sessionId?: string }
 export interface RunEvent { seq: number; t?: string; at?: string; data?: unknown }
 export interface RunStep {
 	key: string; id?: string; task?: string; role?: string; label?: string; phase?: string; status?: string; attempts?: number; sessionId?: string; commit?: string; startedAt?: string; endedAt?: string;
 }
-export interface RunDetail { run: RunSummary; goal?: string; plan?: string; events?: RunEvent[]; steps?: RunStep[] }
+export interface RunDetail { run: RunSummary; goal?: string; plan?: string; events?: RunEvent[]; steps?: RunStep[]; totalEvents?: number; nextFrom?: number; truncated?: boolean }
 export interface SearchRequest { query: string; project?: string; sort: string }
-export interface OverviewInput { session: SessionSummary; turns: Turn[]; total: number; trace: Trace; fromTurn: number }
-export interface EntriesInput { session: SessionSummary; entries: Entry[]; seq: number; from: number; to: number }
+export interface OverviewInput { session: SessionSummary; turns: Turn[]; total?: number; hasMore?: boolean; trace: Trace; fromTurn: number }
+export interface EntriesInput { session: SessionSummary; entries: Entry[]; seq?: number; from: number; to: number; truncatedByBudget?: boolean; nextFrom?: number }
 export interface RunsRequest { project?: string; more: boolean }
 export interface RunInput { detail: RunDetail; fromEvent: number }
 
@@ -99,12 +99,13 @@ export function formatSearch(groups: SearchGroup[], request: SearchRequest): str
 	return lines.join("\n");
 }
 
-export function formatOverview({ session, turns, total, trace, fromTurn }: OverviewInput): { text: string; shown: number[]; next?: number } {
+export function formatOverview({ session, turns, total, hasMore = false, trace, fromTurn }: OverviewInput): { text: string; shown: number[]; next?: number } {
+	const turnCountLabel = total !== undefined ? plural(total, "turn") : trace.truncated ? "turns (truncated)" : "turns";
 	const lines = [
 		PREAMBLE,
 		`Session ${session.id}: ${JSON.stringify(foldSpaces(session.title ?? "") || "untitled")}`,
 		`Project ${session.project ?? "unknown"} · cwd ${session.cwd ?? "unknown"} · device ${session.deviceName || session.device || "unknown"}`,
-		`Started ${minute(session.startedAt)} · last active ${minute(session.lastAt)} · models ${session.models?.length ? session.models.join(", ") : "none"} · ${plural(total, "turn")}`,
+		`Started ${minute(session.startedAt)} · last active ${minute(session.lastAt)} · models ${session.models?.length ? session.models.join(", ") : "none"} · ${turnCountLabel}`,
 	];
 	if (session.parentSessionId) lines.push(`Parent session ${session.parentSessionId}`);
 	if (session.herderRunId) lines.push(`A step of Herder run ${session.herderRunId}; read the run with recall_herder({ runId: "${session.herderRunId}" })`);
@@ -126,19 +127,30 @@ export function formatOverview({ session, turns, total, trace, fromTurn }: Overv
 	}
 	const pending = turns.filter((t) => t.index >= fromTurn);
 	if (!pending.length) {
-		lines.push("", total ? `No turn ${fromTurn}: the session has ${plural(total, "turn")} (0 to ${total - 1}).` : "The session has no turns.");
+		const emptyMsg =
+			total !== undefined
+				? total > 0
+					? `No turn ${fromTurn}: the session has ${plural(total, "turn")} (0 to ${total - 1}).`
+					: "The session has no turns."
+				: hasMore
+					? `No turns loaded starting at ${fromTurn}; more turns remain on the server.`
+					: fromTurn > 0
+						? `No turn ${fromTurn}.`
+						: "The session has no turns.";
+		lines.push("", emptyMsg);
 		return { text: lines.join("\n"), shown: [] };
 	}
 	const { shown, next: stopNext } = appendBudgeted(lines, pending, (t) => t.index, (t) => turnBlock(t, tools.get(t.index) ?? []), {
 		blankSep: true, clipFirst: (rem) => Math.max(2_000, rem),
 	});
 	const last = shown.at(-1)!;
-	const next = stopNext ?? (last < total - 1 ? last + 1 : undefined);
+	const next = stopNext ?? (hasMore || (total !== undefined && last < total - 1) ? last + 1 : undefined);
+	const ofTotal = total !== undefined ? ` of ${total}` : "";
 	lines.push(
 		"",
 		next === undefined
-			? `Shown turns ${shown[0]} to ${last} of ${total}: the end of the session.`
-			: `Shown turns ${shown[0]} to ${last} of ${total}. Continue with recall_read({ sessionId: "${session.id}", fromTurn: ${next} }).`,
+			? `Shown turns ${shown[0]} to ${last}${ofTotal}: the end of the session.`
+			: `Shown turns ${shown[0]} to ${last}${ofTotal}. Continue with recall_read({ sessionId: "${session.id}", fromTurn: ${next} }).`,
 		"Read the entries around a point with recall_read({ sessionId, seq }), using a seq from a turn's range.",
 	);
 	return { text: lines.join("\n"), shown, next };
@@ -163,18 +175,33 @@ function turnBlock(turn: Turn, tools: ToolRecord[]): string {
 	return lines.join("\n");
 }
 
-export function formatEntries({ session, entries, seq, from, to }: EntriesInput): { text: string; next?: number } {
-	const lines = [PREAMBLE, `Session ${session.id}: ${JSON.stringify(foldSpaces(session.title ?? "") || "untitled")}, entries ${from} to ${to} around seq ${seq}`];
+export function formatEntries({ session, entries, seq, from, to, truncatedByBudget = false, nextFrom }: EntriesInput): { text: string; next?: number } {
+	const title = `Session ${session.id}: ${JSON.stringify(foldSpaces(session.title ?? "") || "untitled")}`;
+	const makeHeader = (displayFrom: number) =>
+		seq !== undefined ? `${title}, entries ${displayFrom} to ${to} around seq ${seq}` : `${title}, entries ${displayFrom} to ${to}`;
 	if (!entries.length) {
+		const lines = [PREAMBLE, makeHeader(from)];
+		if (truncatedByBudget && nextFrom !== undefined) {
+			lines.push("", `Server response budget was reached before returning entries. Continue with recall_read({ sessionId: "${session.id}", fromSeq: ${nextFrom} }).`);
+			return { text: lines.join("\n"), next: nextFrom };
+		}
 		lines.push("", session.entryCount !== undefined ? `No entries there: the session has ${plural(session.entryCount, "entry", "entries")} (seq 0 to ${session.entryCount - 1}).` : "No entries there.");
 		return { text: lines.join("\n") };
 	}
-	const { shown, next: stopNext } = appendBudgeted(lines, entries, (e) => e.seq, entryBlock, { blankSep: true, clipFirst: (rem) => rem });
+	let lines = [PREAMBLE, makeHeader(from)];
+	let budgeted = appendBudgeted(lines, entries, (e) => e.seq, entryBlock, { blankSep: true, clipFirst: (rem) => rem });
+	if (seq !== undefined && entries.some((e) => e.seq >= seq) && (budgeted.shown.at(-1) ?? -1) < seq) {
+		const trimmed = entries.filter((e) => e.seq >= seq);
+		lines = [PREAMBLE, makeHeader(seq)];
+		budgeted = appendBudgeted(lines, trimmed, (e) => e.seq, entryBlock, { blankSep: true, clipFirst: (rem) => rem });
+	}
+	const { shown, next: stopNext } = budgeted;
 	const last = shown.at(-1)!;
 	const end = session.entryCount !== undefined ? session.entryCount - 1 : undefined;
-	const more = stopNext !== undefined || end === undefined || last < end;
-	lines.push("", more ? `Continue after seq ${last} with recall_read({ sessionId: "${session.id}", seq: ${last + 5} }).` : `Seq ${last} is the last entry of the session.`);
-	return { text: lines.join("\n"), ...(more ? { next: last + 5 } : {}) };
+	const more = Boolean(truncatedByBudget) || stopNext !== undefined || end === undefined || last < end;
+	const next = more ? last + 1 : undefined;
+	lines.push("", next !== undefined ? `Continue after seq ${last} with recall_read({ sessionId: "${session.id}", fromSeq: ${next} }).` : `Seq ${last} is the last entry of the session.`);
+	return { text: lines.join("\n"), ...(next !== undefined ? { next } : {}) };
 }
 
 export function formatRuns(runs: RunSummary[], request: RunsRequest): string {
@@ -197,12 +224,13 @@ export function formatRuns(runs: RunSummary[], request: RunsRequest): string {
 export function formatRun({ detail, fromEvent }: RunInput): { text: string; shown: number[]; next?: number } {
 	const { run } = detail;
 	const events = detail.events ?? [];
+	const totalEvents = detail.totalEvents ?? events.length;
 	const steps = detail.steps ?? [];
 	const lines = [
 		PREAMBLE,
 		`Herder run ${run.runId}: ${JSON.stringify(clip(foldSpaces(run.title ?? ""), 300) || "untitled")}`,
 		`Project ${run.repo || "unknown"} · device ${run.deviceName || run.device || "unknown"} · ${runState(run)}`,
-		`Started ${minute(run.startedAt)} · last active ${minute(run.lastAt)} · ${plural(steps.length, "step")} · ${plural(events.length, "journal event")}`,
+		`Started ${minute(run.startedAt)} · last active ${minute(run.lastAt)} · ${plural(steps.length, "step")} · ${plural(totalEvents, "journal event")}`,
 	];
 	if (run.sessionId) lines.push(`Orchestrated in session ${run.sessionId}; read it with recall_read({ sessionId: "${run.sessionId}" })`);
 	if (fromEvent === 0) {
@@ -223,16 +251,21 @@ export function formatRun({ detail, fromEvent }: RunInput): { text: string; show
 	}
 	const pending = events.filter((e) => e.seq >= fromEvent);
 	if (!pending.length) {
-		lines.push("", events.length ? `No event ${fromEvent}: the journal has ${plural(events.length, "event")}.` : "The journal has no events.");
+		if (detail.truncated && detail.nextFrom !== undefined) {
+			lines.push("", `Server response budget was reached before returning events. Continue with recall_herder({ runId: "${run.runId}", fromEvent: ${detail.nextFrom} }).`);
+			return { text: lines.join("\n"), shown: [], next: detail.nextFrom };
+		}
+		lines.push("", totalEvents ? `No event ${fromEvent}: the journal has ${plural(totalEvents, "event")}.` : "The journal has no events.");
 		return { text: lines.join("\n"), shown: [] };
 	}
 	lines.push("", "## Journal");
-	const { shown, next } = appendBudgeted(lines, pending, (e) => e.seq, eventLine, { blankSep: false });
+	const { shown, next: budgetNext } = appendBudgeted(lines, pending, (e) => e.seq, eventLine, { blankSep: false });
+	const next = budgetNext ?? (detail.truncated && detail.nextFrom !== undefined ? detail.nextFrom : undefined);
 	lines.push(
 		"",
 		next === undefined
-			? `Shown events ${shown[0]} to ${shown.at(-1)} of ${events.length}: the end of the journal.`
-			: `Shown events ${shown[0]} to ${shown.at(-1)} of ${events.length}. Continue with recall_herder({ runId: "${run.runId}", fromEvent: ${next} }).`,
+			? `Shown events ${shown[0]} to ${shown.at(-1)} of ${totalEvents}: the end of the journal.`
+			: `Shown events ${shown[0]} to ${shown.at(-1)} of ${totalEvents}. Continue with recall_herder({ runId: "${run.runId}", fromEvent: ${next} }).`,
 	);
 	if (steps.some((s) => s.sessionId)) lines.push("Read a step's session with recall_read({ sessionId }).");
 	return { text: lines.join("\n"), shown, next };

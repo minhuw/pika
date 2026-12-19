@@ -7,7 +7,7 @@ import { BUTTON, Callout, cx, ErrorState, Pill, SkeletonLines, Toggle } from "..
 import { useApi, type PikaApi } from "../lib/api";
 import { useCopyFeedback } from "../lib/clipboard";
 import { formatCount, formatDateTime, plural } from "../lib/format";
-import type { Entry, ModelRequest } from "../lib/types";
+import type { EntriesPage, Entry, ModelRequest } from "../lib/types";
 import { useScrollMargin } from "../lib/virtual";
 import {
 	newMessageStart,
@@ -76,6 +76,7 @@ interface EntryCache {
 	bySeq: Map<number, Entry | null>;
 	byId: Map<string, Entry>;
 	windowsUsed: number;
+	windowSize: number;
 }
 
 function seedEntryCache(queryClient: QueryClient, sessionId: string): EntryCache {
@@ -85,13 +86,23 @@ function seedEntryCache(queryClient: QueryClient, sessionId: string): EntryCache
 		bySeq.set(item.seq, item);
 		if (item.id) byId.set(item.id, item);
 	};
-	for (const [, data] of queryClient.getQueriesData<{ items: Entry[] }>({ queryKey: ["entries", sessionId] })) {
+	for (const [, data] of queryClient.getQueriesData<EntriesPage>({ queryKey: ["entries", sessionId] })) {
 		for (const item of data?.items ?? []) record(item);
 	}
 	for (const [, data] of queryClient.getQueriesData<Entry | null>({ queryKey: ["entry", sessionId] })) {
 		if (data) record(data);
 	}
-	return { bySeq, byId, windowsUsed: 0 };
+	return { bySeq, byId, windowsUsed: 0, windowSize: WINDOW };
+}
+
+function recordRange(cache: EntryCache, lo: number, hi: number, items: Entry[]) {
+	for (let k = lo; k <= hi; k++) {
+		if (!cache.bySeq.has(k)) cache.bySeq.set(k, null);
+	}
+	for (const item of items) {
+		cache.bySeq.set(item.seq, item);
+		if (item.id) cache.byId.set(item.id, item);
+	}
 }
 
 async function pageBackward(api: PikaApi, sessionId: string, cache: EntryCache, ceilingSeq: number, maxWindows: number): Promise<number> {
@@ -99,16 +110,62 @@ async function pageBackward(api: PikaApi, sessionId: string, cache: EntryCache, 
 	while (s >= 0 && cache.bySeq.has(s)) s--;
 	if (s < 0 || cache.windowsUsed >= maxWindows) return -1;
 	cache.windowsUsed++;
-	const from = Math.max(0, s - WINDOW + 1);
-	const page = await api.entries(sessionId, { from, to: s, limit: WINDOW });
-	for (let k = from; k <= s; k++) {
-		if (!cache.bySeq.has(k)) cache.bySeq.set(k, null);
+	const from = Math.max(0, s - cache.windowSize + 1);
+	const page = await api.entries(sessionId, { from, to: s, limit: s - from + 1 });
+
+	// Outer 1: !page.truncatedByBudget — record range, regrow windowSize toward WINDOW, step below `from`.
+	if (!page.truncatedByBudget) {
+		recordRange(cache, from, s, page.items);
+		cache.windowSize = Math.min(WINDOW, cache.windowSize * 2);
+		return from - 1;
 	}
-	for (const item of page.items) {
-		cache.bySeq.set(item.seq, item);
-		if (item.id) cache.byId.set(item.id, item);
+
+	// Outer 2: defensive empty-truncated page — terminate immediately.
+	if (page.items.length === 0) return -1;
+
+	const coveredEnd = page.items[page.items.length - 1]!.seq;
+	if (coveredEnd < from) return -1;
+
+	// Outer 3: truncated but reached `s` (e.g. windowSize === 1 or stopped right on `s`) — shrink without regrowing.
+	if (coveredEnd >= s) {
+		recordRange(cache, from, s, page.items);
+		cache.windowSize = Math.max(1, Math.min(cache.windowSize, Math.max(1, page.items.length)));
+		return from - 1;
 	}
-	return from - 1;
+
+	// Outer 4: truncated with coveredEnd < s — shrink only on truncation, then bisect downward from `s`.
+	cache.windowSize = Math.max(1, Math.min(cache.windowSize, Math.floor((s - from + 1) / 2)));
+	recordRange(cache, from, coveredEnd, page.items);
+
+	let covEnd = coveredEnd;
+	let step = Math.min(Math.max(1, Math.floor(cache.windowSize / 2)), s - covEnd);
+	while (covEnd < s) {
+		if (cache.windowsUsed >= maxWindows) return -1;
+		const subFrom = Math.max(covEnd + 1, s - step + 1);
+		cache.windowsUsed++;
+		const subPage = await api.entries(sessionId, { from: subFrom, to: s, limit: s - subFrom + 1 });
+
+		if (!subPage.truncatedByBudget) {
+			recordRange(cache, subFrom, s, subPage.items);
+			return subFrom - 1;
+		}
+		if (subPage.items.length === 0) return -1;
+
+		const subCoveredEnd = subPage.items[subPage.items.length - 1]!.seq;
+		if (subCoveredEnd < subFrom) return -1;
+
+		if (subCoveredEnd >= s) {
+			recordRange(cache, subFrom, s, subPage.items);
+			cache.windowSize = Math.max(1, Math.min(cache.windowSize, Math.max(1, subPage.items.length)));
+			return subFrom - 1;
+		}
+
+		cache.windowSize = Math.max(1, Math.min(cache.windowSize, Math.floor((s - subFrom + 1) / 2)));
+		recordRange(cache, subFrom, subCoveredEnd, subPage.items);
+		covEnd = Math.max(covEnd, subCoveredEnd);
+		step = Math.min(Math.max(1, Math.floor((s - subFrom + 1) / 2)), s - covEnd);
+	}
+	return covEnd - 1;
 }
 
 async function walkAncestry(
@@ -165,7 +222,9 @@ export async function loadContextAncestry(
 ): Promise<ContextAncestryResult> {
 	const cache = seedEntryCache(queryClient, sessionId);
 	if (!cache.bySeq.has(targetSeq)) {
-		await pageBackward(api, sessionId, cache, targetSeq, MAX_ANCESTRY_WINDOWS);
+		cache.windowsUsed++;
+		const page = await api.entries(sessionId, { from: targetSeq, to: targetSeq, limit: 1 });
+		recordRange(cache, targetSeq, targetSeq, page.items);
 	}
 	const targetEntry = cache.bySeq.get(targetSeq) ?? null;
 	if (!targetEntry) {

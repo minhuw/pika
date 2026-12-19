@@ -550,7 +550,7 @@ export class PikaApi {
 		return this.request(`sessions/${encodeURIComponent(id)}/turns`, { cursor, limit });
 	}
 
-	entries(id: string, range: { from?: number; to?: number; limit?: number }): Promise<{ items: Entry[] }> {
+	entries(id: string, range: { from?: number; to?: number; limit?: number }): Promise<{ items: Entry[]; nextFrom?: number; truncatedByBudget?: boolean }> {
 		return this.request(`sessions/${encodeURIComponent(id)}/entries`, range);
 	}
 
@@ -580,8 +580,8 @@ export class PikaApi {
 		return this.request("herder/runs", { cursor, limit });
 	}
 
-	herderRun(id: string): Promise<RunDetail> {
-		return this.request(`herder/runs/${encodeURIComponent(id)}`);
+	herderRun(id: string, opts?: { from?: number; limit?: number }): Promise<RunDetail> {
+		return this.request(`herder/runs/${encodeURIComponent(id)}`, opts);
 	}
 
 	/** Every memory scope, user scope first; owner only. */

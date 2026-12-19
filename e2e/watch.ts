@@ -117,8 +117,19 @@ export class SessionWatcher {
 }
 
 /** Entries from seq `from` on; the seq of a line is its index in the file. */
-async function allEntriesFrom(api: ReadApi, sessionId: string, from: number) {
-	if (from === 0) return allEntries(api, sessionId);
-	const page = await api.get<{ items: { offset: number }[] }>(`sessions/${encodeURIComponent(sessionId)}/entries?from=${from}&limit=1000`);
-	return page?.items;
+async function allEntriesFrom(api: ReadApi, sessionId: string, startFrom: number) {
+	if (startFrom === 0) return allEntries(api, sessionId);
+	const out: { seq: number; offset: number }[] = [];
+	for (let from = startFrom; ;) {
+		const page = await api.get<{ items: { seq: number; offset: number }[]; nextFrom?: number; truncatedByBudget?: boolean }>(
+			`sessions/${encodeURIComponent(sessionId)}/entries?from=${from}&limit=1000`,
+		);
+		if (!page) return out.length ? out : undefined;
+		out.push(...page.items);
+		const hasMore = page.truncatedByBudget === true || page.items.length >= 1000;
+		const last = page.items[page.items.length - 1];
+		const nextFrom = page.nextFrom ?? (last ? last.seq + 1 : undefined);
+		if (!hasMore || nextFrom === undefined || nextFrom <= from) return out;
+		from = nextFrom;
+	}
 }

@@ -570,8 +570,22 @@ export function recallSummary(call: ToolCall): string | undefined {
 	if (base === "recall_read") {
 		const sessionId = argString(call, "sessionId");
 		const seq = argNumber(call, "seq");
+		const fromSeq = argNumber(call, "fromSeq");
 		const fromTurn = argNumber(call, "fromTurn");
-		const suffix = seq !== undefined ? ` seq ${seq}` : fromTurn !== undefined ? ` turn ${fromTurn}` : "";
+		const suffix =
+			seq !== undefined && seq > 0
+				? ` seq ${seq}`
+				: fromSeq !== undefined && fromSeq > 0
+					? ` from seq ${fromSeq}`
+					: fromTurn !== undefined && fromTurn > 0
+						? ` turn ${fromTurn}`
+						: seq !== undefined
+							? ` seq ${seq}`
+							: fromSeq !== undefined
+								? ` from seq ${fromSeq}`
+								: fromTurn !== undefined
+									? ` turn ${fromTurn}`
+									: "";
 		return sessionId ? `${sessionId}${suffix}` : undefined;
 	}
 	if (base === "recall_herder") {
@@ -598,6 +612,7 @@ export function RecallTool({ call, result }: ToolRenderProps) {
 	const scope = argString(call, "scope");
 	const sort = argString(call, "sort");
 	const seq = argNumber(call, "seq");
+	const fromSeq = argNumber(call, "fromSeq");
 	const fromTurn = argNumber(call, "fromTurn");
 	const fromEvent = argNumber(call, "fromEvent");
 	const ok = okResult(result);
@@ -613,6 +628,7 @@ export function RecallTool({ call, result }: ToolRenderProps) {
 				{!project && scope && <MetaField label="Scope" value={scope} mono tone="muted" />}
 				{sort && <MetaField label="Sort" value={sort} tone="muted" />}
 				{seq !== undefined && <MetaField label="Seq" value={seq} mono tone="muted" />}
+				{fromSeq !== undefined && <MetaField label="From seq" value={fromSeq} mono tone="muted" />}
 				{fromTurn !== undefined && <MetaField label="From turn" value={fromTurn} mono tone="muted" />}
 				{fromEvent !== undefined && <MetaField label="From event" value={fromEvent} mono tone="muted" />}
 			</MetaRow>

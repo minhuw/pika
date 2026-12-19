@@ -179,6 +179,9 @@ export interface RunDetail {
 	plan?: string;
 	events: { seq: number; t: string }[];
 	steps: { key: string; id: string; role: string; status: string; sessionId?: string }[];
+	totalEvents?: number;
+	nextFrom?: number;
+	truncated?: boolean;
 }
 
 /** A unified v2 node, as `GET /api/v1/nodes` lists it. */
@@ -200,10 +203,13 @@ export const nodes = async (api: ReadApi): Promise<NodeSummary[]> => (await api.
 export async function allEntries(api: ReadApi, sessionId: string): Promise<Entry[] | undefined> {
 	const out: Entry[] = [];
 	for (let from = 0; ;) {
-		const page = await api.get<{ items: Entry[] }>(`sessions/${encodeURIComponent(sessionId)}/entries?from=${from}&limit=1000`);
+		const page = await api.get<{ items: Entry[]; nextFrom?: number; truncatedByBudget?: boolean }>(`sessions/${encodeURIComponent(sessionId)}/entries?from=${from}&limit=1000`);
 		if (!page) return out.length ? out : undefined;
 		out.push(...page.items);
-		if (page.items.length < 1000) return out;
-		from = page.items[page.items.length - 1]!.seq + 1;
+		const hasMore = page.truncatedByBudget === true || page.items.length >= 1000;
+		const last = page.items[page.items.length - 1];
+		const nextFrom = page.nextFrom ?? (last ? last.seq + 1 : undefined);
+		if (!hasMore || nextFrom === undefined || nextFrom <= from) return out;
+		from = nextFrom;
 	}
 }

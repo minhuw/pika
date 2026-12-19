@@ -1,5 +1,5 @@
 import { AlertTriangle, GitBranch, Lock, Send, Square, Wrench, X } from "lucide-react";
-import { type FormEvent, useContext, useEffect, useState } from "react";
+import { type FormEvent, useContext, useEffect, useRef, useState } from "react";
 import { UI_ICON_STROKE } from "../../components/icons";
 import { Markdown } from "../../components/Markdown";
 import { BUTTON, cx } from "../../components/ui";
@@ -468,7 +468,11 @@ export function OrchestrationInspector({
 	const readonlyNote = READONLY_NOTES[selection.kind];
 
 	const [turns, setTurns] = useState<Turn[] | null>(null);
+	const [turnsNextCursor, setTurnsNextCursor] = useState<string | null>(null);
 	const [loadingTurns, setLoadingTurns] = useState(false);
+	const [loadingMoreTurns, setLoadingMoreTurns] = useState(false);
+	const turnsSessionRef = useRef<string | undefined>(details.sessionId);
+	turnsSessionRef.current = details.sessionId;
 	const [stoppingKind, setStoppingKind] = useState<StopTaskTarget["kind"] | null>(null);
 	const [stopStatus, setStopStatus] = useState<string>();
 	const [stopError, setStopError] = useState<string>();
@@ -488,20 +492,53 @@ export function OrchestrationInspector({
 	useEffect(() => {
 		if (!details.sessionId || !api) {
 			setTurns(null);
+			setTurnsNextCursor(null);
 			setLoadingTurns(false);
+			setLoadingMoreTurns(false);
 			return;
 		}
 		let cancelled = false;
 		setLoadingTurns(true);
+		setTurnsNextCursor(null);
+		setLoadingMoreTurns(false);
 		void api
 			.turns(details.sessionId)
-			.then((res) => !cancelled && setTurns(res.items))
-			.catch(() => !cancelled && setTurns(null))
+			.then((res) => {
+				if (cancelled) return;
+				setTurns(res.items);
+				setTurnsNextCursor(res.nextCursor ?? null);
+			})
+			.catch(() => {
+				if (cancelled) return;
+				setTurns(null);
+				setTurnsNextCursor(null);
+			})
 			.finally(() => !cancelled && setLoadingTurns(false));
 		return () => {
 			cancelled = true;
 		};
 	}, [api, details.sessionId]);
+
+	const loadMoreTurns = async () => {
+		const sessionId = details.sessionId;
+		if (!sessionId || !api || !turnsNextCursor || loadingMoreTurns) return;
+		setLoadingMoreTurns(true);
+		try {
+			const res = await api.turns(sessionId, turnsNextCursor);
+			if (turnsSessionRef.current !== sessionId) return;
+			setTurns((prev) => {
+				const existing = prev ?? [];
+				const seen = new Set(existing.map((t) => t.index));
+				const appended = res.items.filter((t) => !seen.has(t.index));
+				return appended.length > 0 ? [...existing, ...appended] : existing;
+			});
+			setTurnsNextCursor(res.nextCursor ?? null);
+		} catch {
+			// Preserve loaded turns; caller may retry.
+		} finally {
+			if (turnsSessionRef.current === sessionId) setLoadingMoreTurns(false);
+		}
+	};
 
 	const triggerStop = async (spec: StopButtonSpec) => {
 		if (stoppingKind) return;
@@ -711,6 +748,20 @@ export function OrchestrationInspector({
 								)}
 							</article>
 						))}
+						{turnsNextCursor !== null && (
+							<div className="flex items-center justify-between gap-2 border-t border-line pt-2.5" data-orchestration-turns-truncated="">
+								<span className="font-sans text-[12px] text-subtle">More turns available</span>
+								<button
+									type="button"
+									disabled={loadingMoreTurns}
+									onClick={() => void loadMoreTurns()}
+									data-orchestration-load-more-turns=""
+									className={cx(BUTTON.secondary, "h-7 rounded-[6px] px-2.5 font-sans text-[12px]")}
+								>
+									{loadingMoreTurns ? "Loading…" : "Load more turns"}
+								</button>
+							</div>
+						)}
 					</div>
 				) : details.summary ? (
 					<section className="space-y-1.5" aria-label="Latest output" data-orchestration-output="">

@@ -149,3 +149,76 @@ it("reports unknown Herder runs directly and names step runs in recall_read", as
 	env.pika.routes.set("sessions/step-s2/turns", { body: { items: [], nextCursor: null } });
 	expect((await env.call("recall_read", { sessionId: "step-s2" })).text).toContain(`Parent session orch-1\nA step of Herder run ${RUN}; read the run with recall_herder({ runId: "${RUN}" })\n`);
 });
+
+it("paginates server-truncated Herder runs via inclusive ?from=N without skipping events under local BUDGET", async () => {
+	const total = 150;
+	const allEvents = Array.from({ length: total }, (_, i) => ({
+		seq: i,
+		t: "decision.recorded",
+		at: "2026-10-21T10:00:00.000Z",
+		data: { v: 1, t: "decision.recorded", question: `question ${i} ${"q".repeat(300)}`, answer: "yes" },
+	}));
+	// Server returns at most 100 events per page with totalEvents, nextFrom, and truncated.
+	env.pika.routes.set(`herder/runs/${RUN}`, (req) => {
+		const from = Number(req.query.get("from") ?? 0);
+		const slice = allEvents.filter((e) => e.seq >= from).slice(0, 100);
+		const last = slice.at(-1);
+		const truncated = last !== undefined && last.seq < total - 1;
+		return {
+			body: {
+				run: SUMMARY,
+				goal: "Goal",
+				plan: "Plan",
+				steps: [],
+				events: slice,
+				totalEvents: total,
+				...(truncated ? { truncated: true, nextFrom: last.seq + 1 } : {}),
+			},
+		};
+	});
+
+	// Page 1: server returns 0..99 (truncated, nextFrom: 100), but local BUDGET stops earlier (~event 50).
+	// budgetNext MUST take precedence over detail.nextFrom so events ~50..99 are never skipped!
+	const first = await env.call("recall_herder", { runId: RUN });
+	expect(first.isError).toBe(false);
+	expect(env.pika.requestsTo(`herder/runs/${RUN}`).at(-1)!.query.get("from")).toBe("0");
+	expect(first.text).toContain("150 journal events");
+	const next1 = (first.details as { next?: { fromEvent: number } }).next!.fromEvent;
+	expect(next1).toBeGreaterThan(10);
+	expect(next1).toBeLessThan(100);
+	expect(first.text).toContain(`Shown events 0 to ${next1 - 1} of 150. Continue with recall_herder({ runId: "${RUN}", fromEvent: ${next1} }).`);
+
+	// Request near server boundary (fromEvent: 95) where server returns only 95..99 (5 events, all fit local BUDGET).
+	// Must fall through to detail.nextFrom = 100 so server-truncated events 100..149 are reached!
+	const allSmall = Array.from({ length: 120 }, (_, i) => ({
+		seq: i,
+		t: "decision.recorded",
+		at: "2026-10-21T10:00:00.000Z",
+		data: { v: 1, t: "decision.recorded", question: `q${i}`, answer: "ok" },
+	}));
+	env.pika.routes.set(`herder/runs/${RUN}`, (req) => {
+		const from = Number(req.query.get("from") ?? 0);
+		const slice = allSmall.filter((e) => e.seq >= from).slice(0, 80);
+		const last = slice.at(-1);
+		const truncated = last !== undefined && last.seq < allSmall.length - 1;
+		return {
+			body: {
+				run: SUMMARY,
+				goal: "Goal",
+				plan: "Plan",
+				steps: [],
+				events: slice,
+				totalEvents: allSmall.length,
+				...(truncated ? { truncated: true, nextFrom: last.seq + 1 } : {}),
+			},
+		};
+	});
+	const page1 = await env.call("recall_herder", { runId: RUN, fromEvent: 0 });
+	expect(page1.details).toEqual({ runId: RUN, events: Array.from({ length: 80 }, (_, i) => i), next: { fromEvent: 80 } });
+	expect(page1.text).toContain(`Shown events 0 to 79 of 120. Continue with recall_herder({ runId: "${RUN}", fromEvent: 80 }).`);
+
+	const page2 = await env.call("recall_herder", { runId: RUN, fromEvent: 80 });
+	expect(env.pika.requestsTo(`herder/runs/${RUN}`).at(-1)!.query.get("from")).toBe("80");
+	expect(page2.details).toEqual({ runId: RUN, events: Array.from({ length: 40 }, (_, i) => 80 + i) });
+	expect(page2.text).toContain("Shown events 80 to 119 of 120: the end of the journal.");
+});

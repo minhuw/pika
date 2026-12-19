@@ -24,7 +24,6 @@ const ACTIVE_STREAMS = 12;
 const CHUNK_LINES = 64;
 const MAX_BATCH_LINES = 4_096;
 const MAX_BATCH_BYTES = 8 * 1024 * 1024;
-const MAX_SINGLE_LINE_BYTES = 32 * 1024 * 1024;
 const AHEAD = 64;
 
 interface WorkerInit {
@@ -459,18 +458,10 @@ export async function runLoad(options: LoadOptions): Promise<LoadStats> {
 				while (end < o.stream.lines.length && lines.length < CHUNK_LINES && totalLines < MAX_BATCH_LINES) {
 					const line = o.stream.lines[end]!;
 					const lineLen = Buffer.byteLength(line, "utf8") + 1;
-					if (lineLen > MAX_SINGLE_LINE_BYTES) {
-						throw new Error(`single line exceeds 32 MiB limit (${lineLen} bytes)`);
+					if (lineLen > MAX_BATCH_BYTES) {
+						throw new Error(`single line exceeds 8 MiB inline batch limit (${lineLen} bytes)`);
 					}
 					if (totalRawBytes + lineLen > MAX_BATCH_BYTES) {
-						if (totalLines === 0) {
-							// Single line > 8 MiB (up to 32 MiB): send alone in this batch.
-							lines.push(line);
-							streamBytes += lineLen;
-							totalRawBytes += lineLen;
-							totalLines += 1;
-							end += 1;
-						}
 						break;
 					}
 					lines.push(line);

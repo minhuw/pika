@@ -473,8 +473,19 @@ async function checkLinks(api: ReadApi, cwd: string, ids: { mainId: string; chil
 	const runDir = join(cwd, ".git", "herder", "runs", runId);
 	const journal = read(join(runDir, "journal.jsonl")).split("\n").filter(Boolean);
 	const run = await waitFor(async () => {
-		const value = await api.get<RunDetail>(`herder/runs/${runId}`);
-		return value && value.events.length === journal.length && value.goal !== undefined && value.plan !== undefined ? value : undefined;
+		const first = await api.get<RunDetail>(`herder/runs/${runId}`);
+		if (!first) return undefined;
+		const events = [...first.events];
+		let cur = first;
+		while (cur.truncated && cur.nextFrom !== undefined) {
+			const next = await api.get<RunDetail>(`herder/runs/${runId}?from=${cur.nextFrom}`);
+			if (!next || next.events.length === 0) break;
+			events.push(...next.events);
+			if (next.nextFrom === cur.nextFrom) break;
+			cur = next;
+		}
+		const value: RunDetail = { ...first, events };
+		return value.events.length === journal.length && value.goal !== undefined && value.plan !== undefined ? value : undefined;
 	}, 10_000, "the Herder run's journal, goal, and plan");
 	checkEqual(run.goal, read(join(runDir, "goal.md")), "the Herder run's goal");
 	checkEqual(run.plan, read(join(runDir, "plan.md")), "the Herder run's plan");
@@ -492,7 +503,17 @@ async function checkTurns(api: ReadApi, mainId: string, mainFile: string): Promi
 	const entries = lines(mainFile);
 	const role = (entry: Record<string, unknown> | undefined) => (entry?.message as { role?: string } | undefined)?.role;
 	const users = entries.filter((entry) => entry.type === "message" && role(entry) === "user").length;
-	const turns = (await api.get<{ items: Turn[] }>(`sessions/${mainId}/turns?limit=1000`))?.items ?? [];
+	const turns: Turn[] = [];
+	let turnsCursor: string | null | undefined;
+	do {
+		const qs = turnsCursor
+			? `sessions/${mainId}/turns?limit=1000&cursor=${encodeURIComponent(turnsCursor)}`
+			: `sessions/${mainId}/turns?limit=1000`;
+		const page = await api.get<{ items: Turn[]; nextCursor?: string | null }>(qs);
+		if (!page) break;
+		turns.push(...page.items);
+		turnsCursor = page.nextCursor;
+	} while (turnsCursor);
 	checkEqual(turns.length, users + 1, "the main session's turns: one per user prompt plus one for the /herder prompt");
 	const prompts = [PROMPTS.inspect, PROMPTS.delegate, PROMPTS.herder, PROMPTS.offline, PROMPTS.resumed, PROMPTS.online, PROMPTS.local];
 	checkEqual(turns.length, prompts.length, "the main session's turn count");

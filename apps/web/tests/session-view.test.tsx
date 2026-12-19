@@ -1,6 +1,8 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildTimeline } from "../src/session/timeline";
+import { ENTRY_PAGE_SIZE, nextEntryPageFrom } from "../src/session/TurnList";
+import { recallSummary, RecallTool } from "../src/session/tools/extensions";
 import { repositoryLink } from "../src/trace/Header";
 import { assistantMessage, customMessage, entry, header, iso, summary, toolCall, toolResultMessage, turn, userMessage } from "./support/fixtures";
 import { firstRender, mockLayout, renderApp } from "./support/render";
@@ -172,5 +174,99 @@ describe("buildTimeline", () => {
 	it("skips a displayed extension message that is the turn's prompt", () => {
 		const prompt = { type: "custom_message", id: "c1", parentId: null, timestamp: iso(1000), customType: "herder:prompt", content: "/herder: run started", display: true };
 		expect(buildTimeline([entry(1, prompt), entry(2, { ...prompt, id: "c2", content: "follow-up" })], 1).map((i) => `${i.kind}:${i.seq}`)).toEqual(["custom-message:2"]);
+	});
+});
+
+describe("RFC-009 Step 4A.5 TurnList pagination, truncated trace notice, & recall_read fromSeq card", () => {
+	it("computes nextEntryPageFrom across sparse, budget-truncated, empty-truncated, and boundary cases", () => {
+		const e = (seq: number) => entry(seq, userMessage(`m${seq}`));
+		// Sparse trailing turn (< ENTRY_PAGE_SIZE, not truncated) -> undefined (zero spurious fetch).
+		expect(nextEntryPageFrom({ items: [e(10), e(15)] }, 10, 50)).toBeUndefined();
+		// Budget-truncated page with < ENTRY_PAGE_SIZE items -> advances via nextFrom.
+		expect(nextEntryPageFrom({ items: [e(10), e(11)], truncatedByBudget: true, nextFrom: 12 }, 10, 50)).toBe(12);
+		// Budget-truncated page without explicit nextFrom -> falls back to last.seq + 1.
+		expect(nextEntryPageFrom({ items: [e(10), e(11)], truncatedByBudget: true }, 10, 50)).toBe(12);
+		// Defensive empty truncated page without advancing nextFrom -> undefined (no spinner / duplicate key).
+		expect(nextEntryPageFrom({ items: [], truncatedByBudget: true }, 10, 50)).toBeUndefined();
+		expect(nextEntryPageFrom({ items: [], truncatedByBudget: true, nextFrom: 10 }, 10, 50)).toBeUndefined();
+		// Defensive empty truncated page with advancing nextFrom <= endSeq -> advances cleanly.
+		expect(nextEntryPageFrom({ items: [], truncatedByBudget: true, nextFrom: 25 }, 10, 50)).toBe(25);
+		// Boundary entry: last.seq === endSeq (even if truncatedByBudget or full page) -> undefined (no bogus Load more).
+		expect(nextEntryPageFrom({ items: [e(49), e(50)], truncatedByBudget: true, nextFrom: 51 }, 49, 50)).toBeUndefined();
+		const fullPage = Array.from({ length: ENTRY_PAGE_SIZE }, (_, i) => e(i));
+		expect(nextEntryPageFrom({ items: fullPage }, 0, ENTRY_PAGE_SIZE - 1)).toBeUndefined();
+		expect(nextEntryPageFrom({ items: fullPage }, 0, ENTRY_PAGE_SIZE + 5)).toBe(ENTRY_PAGE_SIZE);
+	});
+
+	it("paginates budget-truncated turn entries in TurnList and handles empty-truncated without infinite spinner", async () => {
+		const f = sessionFixture();
+		const baseServer = createFakeServer({ sessions: [f] });
+		const entryCalls: string[] = [];
+		const fetchImpl: typeof fetch = async (input, init) => {
+			const url = new URL(String(input), "http://localhost");
+			if (url.pathname.endsWith("/entries")) {
+				entryCalls.push(`${url.pathname}${url.search}`);
+				const from = Number(url.searchParams.get("from"));
+				if (from === 2) {
+					return jsonResponse({ items: f.entries.slice(2, 4), nextFrom: 4, truncatedByBudget: true });
+				}
+				return jsonResponse({ items: f.entries.slice(4, 10) });
+			}
+			return baseServer.fetch(input, init);
+		};
+		renderApp("/s/s1?view=transcript", fetchImpl);
+		fireEvent.click(await screen.findByRole("button", { name: /3 model calls/ }, firstRender));
+		await screen.findByText("Let me run the tests first.");
+		// Truncated page 1 auto-advances via nextFrom=4 even though only 2 items were returned, loading page 2.
+		await screen.findByText("Context compacted");
+		expect(entryCalls).toEqual(["/api/v1/sessions/s1/entries?from=2&to=9&limit=200", "/api/v1/sessions/s1/entries?from=4&to=9&limit=200"]);
+		expect(screen.queryByLabelText("Loading entries")).toBeNull();
+	});
+
+	it("does not spin indefinitely on a defensive empty truncated entry page", async () => {
+		const f = sessionFixture();
+		const baseServer = createFakeServer({ sessions: [f] });
+		const fetchImpl: typeof fetch = async (input, init) => {
+			const url = new URL(String(input), "http://localhost");
+			if (url.pathname.endsWith("/entries")) {
+				return jsonResponse({ items: [], truncatedByBudget: true });
+			}
+			return baseServer.fetch(input, init);
+		};
+		renderApp("/s/s1?view=transcript", fetchImpl);
+		fireEvent.click(await screen.findByRole("button", { name: /3 model calls/ }, firstRender));
+		expect(await screen.findByText("No entries in this turn")).toBeTruthy();
+		expect(screen.queryByLabelText("Loading entries")).toBeNull();
+	});
+
+	it("surfaces truncated trace indicators in Header and Trajectory when SessionTrace.truncated is true", async () => {
+		const f = sessionFixture();
+		const server = createFakeServer({
+			sessions: [f],
+			traces: {
+				s1: {
+					sessionId: "s1",
+					startedAt: Date.parse(iso(0)),
+					lastAt: Date.parse(iso(5000)),
+					turns: [{ index: 0, startSeq: 2, endSeq: 9, durationMs: 5000, userText: "Fix", modelCalls: 1, toolCalls: 0, toolErrors: 0, cost: 0.1, tokens: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0 } }],
+					records: [],
+					children: [],
+					truncated: true,
+				},
+			},
+		});
+		renderApp("/s/s1", server.fetch);
+		await screen.findByRole("heading", { name: "Fix the failing test" }, firstRender);
+		await waitFor(() => expect(document.querySelector("[data-trace-truncated]")).toBeTruthy());
+		expect(document.querySelector("[data-trace-truncated-notice]")?.textContent).toContain("Trace truncated");
+	});
+
+	it("renders recall_read fromSeq in recallSummary and RecallTool", () => {
+		const call = { type: "toolCall" as const, id: "c1", name: "recall_read", arguments: { sessionId: "s-42", fromSeq: 120 } };
+		expect(recallSummary(call)).toBe("s-42 from seq 120");
+		expect(recallSummary({ type: "toolCall" as const, id: "c2", name: "recall_read", arguments: { sessionId: "s-42", seq: 0, fromSeq: 120 } })).toBe("s-42 from seq 120");
+		const { container } = render(<RecallTool call={call} result={undefined} />);
+		expect(container.textContent).toContain("From seq");
+		expect(container.textContent).toContain("120");
 	});
 });

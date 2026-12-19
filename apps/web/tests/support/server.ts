@@ -327,6 +327,7 @@ export function createFakeServer({
 	sessions = [],
 	facets,
 	runs = [],
+	herderEventLimit,
 	hits = [],
 	password,
 	authMode,
@@ -352,6 +353,8 @@ export function createFakeServer({
 	sessions?: FakeSession[];
 	facets?: Facets;
 	runs?: RunDetail[];
+	/** Optional per-page event cap on `GET /api/v1/herder/runs/:id` to simulate 4 MiB response truncation. */
+	herderEventLimit?: number;
 	/** Search hits; the fake matches `q` against the snippet text and applies device/project via the sessions. */
 	hits?: SearchHit[];
 	/** Requires a login cookie for everything but `me` and `login`. */
@@ -955,7 +958,29 @@ export function createFakeServer({
 		if (parts[0] === "herder" && parts[1] === "runs") {
 			if (parts.length === 2) return json(200, page(runs.map((run) => run.run), params, 50));
 			const run = runsById.get(parts[2]);
-			return run ? json(200, run) : json(404, { error: "not found" });
+			if (!run) return json(404, { error: "not found" });
+			const from = params.has("from") ? Number(params.get("from")) : 0;
+			const requestedLimit = params.has("limit") ? Number(params.get("limit")) : undefined;
+			const effectiveLimit =
+				requestedLimit !== undefined && Number.isFinite(requestedLimit)
+					? herderEventLimit !== undefined
+						? Math.min(requestedLimit, herderEventLimit)
+						: requestedLimit
+					: herderEventLimit;
+			const totalEvents = run.totalEvents ?? run.events.length;
+			const filtered = from > 0 ? run.events.filter((ev) => ev.seq >= from) : run.events;
+			const sliced = effectiveLimit !== undefined ? filtered.slice(0, effectiveLimit) : filtered;
+			const hasMoreBySlice = sliced.length < filtered.length;
+			const truncated = hasMoreBySlice || (from === 0 && effectiveLimit === undefined && Boolean(run.truncated));
+			const lastSeq = sliced[sliced.length - 1]?.seq;
+			const nextFrom = hasMoreBySlice && lastSeq !== undefined ? lastSeq + 1 : truncated ? run.nextFrom : undefined;
+			return json(200, {
+				...run,
+				events: sliced,
+				totalEvents,
+				...(truncated ? { truncated: true } : {}),
+				...(nextFrom !== undefined ? { nextFrom } : {}),
+			});
 		}
 		if (parts[0] === "memory" && method === "GET") {
 			if (parts.length === 1) return json(200, { scopes: memory.scopes });

@@ -726,15 +726,17 @@ export async function runBench(options: BenchOptions): Promise<BenchResult> {
 				const rEntries = await client.getV1(`sessions/${id}/entries?from=0&limit=200`);
 				if (measured) {
 					bundle.e.samples.push({ tags: [], ms: rEntries.elapsedMs });
-					const body = decodeReplyJson(rEntries) as { items?: unknown[] };
+					const body = decodeReplyJson(rEntries) as { items?: unknown[]; truncatedByBudget?: boolean };
 					const fallbackExpected = plan.sessions >= 200 ? (bundle.isBig ? 5_000 : 20_000) : bundle.isBig ? 60 : 120;
 					const wantLen = Math.min(200, bundle.expectedSize ?? fallbackExpected);
+					const budgetBounded = body.truncatedByBudget === true && Array.isArray(body.items) && body.items.length > 0;
 					const badLen =
-						bundle.expectedSize !== undefined
+						!budgetBounded &&
+						(bundle.expectedSize !== undefined
 							? !Array.isArray(body.items) || body.items.length !== wantLen
 							: !Array.isArray(body.items) ||
 								(samples >= SAMPLES && plan.sessions >= 200 && body.items.length !== 200) ||
-								body.items.length < wantLen;
+								body.items.length < wantLen);
 					if (badLen) {
 						bundle.e.empty += 1;
 						failures.push(`sessions/${id}/entries returned ${body.items?.length ?? 0} entries, want ${wantLen}`);

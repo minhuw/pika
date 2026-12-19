@@ -182,4 +182,28 @@ describe("Herder runs", () => {
 		expect(await screen.findByRole("heading", { name: "Live run" })).toBeTruthy();
 		expect(sessionHref($("[data-launch='1'] [data-step='impl-T2-1']"))).toBe("/s/s-live");
 	});
+
+	it("merges multi-page truncated Herder run events via Load more without dropping page-1 metadata", async () => {
+		const detail = runDetail();
+		const server = createFakeServer({ runs: [detail], herderEventLimit: 15 });
+		renderApp(`/runs/${RUN}`, server.fetch);
+
+		expect(await screen.findByRole("heading", { name: "Add pika search" })).toBeTruthy();
+		// Page 1 has run.started (Orchestrating session), Launch 1, and truncation banner with Load more events.
+		expect(screen.getByRole("link", { name: "Orchestrating session" }).getAttribute("href")).toBe("/s/orch-1");
+		expect($("[data-launch='1']")).toBeTruthy();
+		expect(document.querySelector("[data-launch='2']")).toBeNull();
+		const banner = $("[data-herder-truncated]");
+		expect(banner.textContent).toContain("Showing 15 of 24 journal events");
+
+		// Clicking Load more fetches ?from=15 and merges page 2 while preserving page 1 metadata & events.
+		fireEvent.click($("[data-herder-load-more]"));
+		await screen.findByText("Deliver as a series?");
+		expect(server.calls).toContain(`/api/v1/herder/runs/${RUN}?from=15`);
+		expect(screen.getByRole("link", { name: "Orchestrating session" }).getAttribute("href")).toBe("/s/orch-1");
+		expect($("[data-launch='1']")).toBeTruthy();
+		expect($("[data-launch='2']")).toBeTruthy();
+		expect($("[data-section='delivery']")).toBeTruthy();
+		expect(document.querySelector("[data-herder-truncated]")).toBeNull();
+	});
 });

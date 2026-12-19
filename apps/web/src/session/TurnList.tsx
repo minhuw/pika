@@ -8,7 +8,7 @@ import { useApi } from "../lib/api";
 import { dataId } from "../lib/dataId";
 import { formatCost, formatDateTime, formatDuration, plural } from "../lib/format";
 import { useShortcuts } from "../lib/keyboard";
-import type { Entry, Turn } from "../lib/types";
+import type { EntriesPage, Entry, Turn } from "../lib/types";
 import { useViewState } from "../lib/viewState";
 import { useScrollMargin } from "../lib/virtual";
 import { turnStart } from "../trace/kinds";
@@ -30,9 +30,30 @@ type Row =
 interface TurnEntries {
 	entries: Entry[];
 	pages: Entry[][];
+	lastFrom?: number;
+	lastPageTruncated: boolean;
+	lastNextFrom?: number;
 	loading: boolean;
 	error: unknown;
 	hasMore: boolean;
+}
+
+/**
+ * Computes the next `from` seq for an entry page inside `[lastFrom, endSeq]`, or `undefined` when
+ * the turn is complete or cannot safely advance (zero duplicate query keys, zero spurious fetch on
+ * sparse turns, zero fetch past `endSeq`, zero permanent spinner on empty truncated pages).
+ */
+export function nextEntryPageFrom(
+	data: Pick<EntriesPage, "items" | "nextFrom" | "truncatedByBudget">,
+	lastFrom: number,
+	endSeq: number,
+): number | undefined {
+	const last = data.items[data.items.length - 1];
+	if (last && last.seq >= endSeq) return undefined;
+	const hasMoreHint = Boolean(data.truncatedByBudget) || data.items.length >= ENTRY_PAGE_SIZE;
+	const nextFrom = data.nextFrom ?? (last ? last.seq + 1 : undefined);
+	const canAdvance = hasMoreHint && nextFrom !== undefined && nextFrom > lastFrom && nextFrom <= endSeq;
+	return canAdvance ? nextFrom : undefined;
 }
 
 export function entriesKey(sessionId: string, turn: Pick<Turn, "endSeq">, from: number) {
@@ -204,11 +225,11 @@ export function TurnList({
 		let from = turn.startSeq;
 		for (let page = 0; page < pages; page++) {
 			entryQueries.push({ turn, from });
-			const data = queryClient.getQueryData<{ items: Entry[] }>(entriesKey(sessionId, turn, from));
+			const data = queryClient.getQueryData<EntriesPage>(entriesKey(sessionId, turn, from));
 			if (!data) break;
-			const last = data.items[data.items.length - 1];
-			if (!last || data.items.length < ENTRY_PAGE_SIZE || last.seq >= turn.endSeq) break;
-			from = last.seq + 1;
+			const nextFrom = nextEntryPageFrom(data, from, turn.endSeq);
+			if (nextFrom === undefined) break;
+			from = nextFrom;
 		}
 	}
 
@@ -227,10 +248,24 @@ export function TurnList({
 
 	const { rows, byTurn } = useMemo(() => {
 		const byTurn = new Map<number, TurnEntries>();
-		entryQueries.forEach(({ turn }, i) => {
+		entryQueries.forEach(({ turn, from }, i) => {
 			const result = entryResults[i];
-			const state = byTurn.get(turn.index) ?? { entries: [], pages: [], loading: false, error: null, hasMore: false };
-			if (result?.data) state.pages.push(result.data.items);
+			const state = byTurn.get(turn.index) ?? {
+				entries: [],
+				pages: [],
+				lastFrom: undefined,
+				lastPageTruncated: false,
+				lastNextFrom: undefined,
+				loading: false,
+				error: null,
+				hasMore: false,
+			};
+			if (result?.data) {
+				state.pages.push(result.data.items);
+				state.lastFrom = from;
+				state.lastPageTruncated = Boolean(result.data.truncatedByBudget);
+				state.lastNextFrom = result.data.nextFrom;
+			}
 			if (result?.isPending) state.loading = true;
 			if (result?.isError) state.error = result.error;
 			byTurn.set(turn.index, state);
@@ -240,7 +275,15 @@ export function TurnList({
 			state.entries = state.pages.flat();
 			const lastPage = state.pages[state.pages.length - 1];
 			const lastSeq = state.entries[state.entries.length - 1]?.seq ?? -1;
-			const complete = !lastPage || lastPage.length < ENTRY_PAGE_SIZE || lastSeq >= turn.endSeq;
+			const canAdvance =
+				lastPage !== undefined &&
+				state.lastFrom !== undefined &&
+				nextEntryPageFrom(
+					{ items: lastPage, nextFrom: state.lastNextFrom, truncatedByBudget: state.lastPageTruncated },
+					state.lastFrom,
+					turn.endSeq,
+				) !== undefined;
+			const complete = !lastPage || !canAdvance || lastSeq >= turn.endSeq;
 			const requested = expanded.get(index) ?? 0;
 			if (!state.loading && !state.error && !complete) {
 				if (state.pages.length < requested) state.loading = true;

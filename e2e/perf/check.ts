@@ -96,6 +96,8 @@ interface EntriesDto {
 		readonly raw: Record<string, unknown>;
 		readonly requestId?: string;
 	}>;
+	readonly nextFrom?: number;
+	readonly truncatedByBudget?: boolean;
 }
 
 interface TraceDto {
@@ -357,8 +359,11 @@ export async function runCheck(options: CheckOptions): Promise<Record<string, nu
 					if (raw.customType === "pi-extensions.context-snapshot") contextSnapshotCount += 1;
 				}
 			}
-			from = page.items[page.items.length - 1]!.seq + 1;
-			if (page.items.length < 1000) break;
+			const hasMore = page.truncatedByBudget === true || page.items.length >= 1000;
+			const last = page.items[page.items.length - 1];
+			const nextFrom = page.nextFrom ?? (last ? last.seq + 1 : undefined);
+			if (!hasMore || nextFrom === undefined || nextFrom <= from) break;
+			from = nextFrom;
 		}
 		if (sid === plan.bigSessions[0] || plan.timedSessionIds.slice(0, 2).includes(sid)) {
 			const trace = await getJson<TraceDto>(options.baseUrl, `/api/v1/sessions/${encodeURIComponent(sid)}/trace`);
@@ -442,11 +447,22 @@ export async function runCheck(options: CheckOptions): Promise<Record<string, nu
 			ownerMarkerHits.items.every((it) => !(it.snippet ?? "").includes(pubSecret.token));
 		checkBool("ownerMarkerScrubbed", ownerScrubbed, "snippet contains [REDACTED:API_KEY] without raw pko_");
 
-		const ownerRawEntries = await getJson<EntriesDto>(
-			options.baseUrl,
-			`/api/v1/sessions/${encodeURIComponent(pubSecret.sessionId)}/entries?from=0&limit=500`,
-		);
-		const ownerRawPreserved = ownerRawEntries.items.some((e) => JSON.stringify(e.raw).includes(pubSecret.token));
+		let ownerRawPreserved = false;
+		for (let rawFrom = 0; ;) {
+			const ownerRawEntries = await getJson<EntriesDto>(
+				options.baseUrl,
+				`/api/v1/sessions/${encodeURIComponent(pubSecret.sessionId)}/entries?from=${rawFrom}&limit=500`,
+			);
+			if (ownerRawEntries.items.some((e) => JSON.stringify(e.raw).includes(pubSecret.token))) {
+				ownerRawPreserved = true;
+				break;
+			}
+			const hasMore = ownerRawEntries.truncatedByBudget === true || ownerRawEntries.items.length >= 500;
+			const last = ownerRawEntries.items[ownerRawEntries.items.length - 1];
+			const nextFrom = ownerRawEntries.nextFrom ?? (last ? last.seq + 1 : undefined);
+			if (!hasMore || nextFrom === undefined || nextFrom <= rawFrom) break;
+			rawFrom = nextFrom;
+		}
 		checkBool("ownerRawSecretPreserved", ownerRawPreserved, "owner raw session entries retain ingested pko_ token");
 
 		const pubTokenHits = await getJson<SearchPageDto>(

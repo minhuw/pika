@@ -294,12 +294,21 @@ export interface RunStep {
 	endedAt?: string;
 }
 
+export interface EntriesPage {
+	items: Entry[];
+	nextFrom?: number;
+	truncatedByBudget?: boolean;
+}
+
 export interface RunDetail {
 	run: RunSummary;
 	goal?: string;
 	plan?: string;
 	events: RunEvent[];
 	steps: RunStep[];
+	totalEvents?: number;
+	nextFrom?: number;
+	truncated?: boolean;
 }
 
 /** A memory scope: the single user scope, or a project's. */
@@ -531,6 +540,7 @@ export interface SessionTrace {
 	turns: TraceTurn[];
 	records: TraceRecord[];
 	children: TraceChild[];
+	truncated?: boolean;
 }
 
 /**

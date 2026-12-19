@@ -273,3 +273,195 @@ describe("client-side context reconstruction without requestId", () => {
 		expect([prevNorm.system, prevNorm.messages.map((m) => [m.role, m.blocks[0]])]).toEqual(["Early prompt", [["user", { kind: "text", text: "Early user" }]]]);
 	});
 });
+
+describe("RFC-009 Step 4A.5 budget-truncated context ancestry pagination", () => {
+	function budgetedFetch(
+		entriesBySeq: Map<number, { entry: Entry; bytes: number }>,
+		budgetBytes = 8 * 1024 * 1024,
+	) {
+		const calls: Array<{ from: number; to: number; limit: number }> = [];
+		const fetchImpl: typeof fetch = async (input) => {
+			const url = new URL(String(input), "http://localhost");
+			const from = Number(url.searchParams.get("from") ?? 0);
+			const to = Number(url.searchParams.get("to") ?? Number.POSITIVE_INFINITY);
+			const limit = Number(url.searchParams.get("limit") ?? 200);
+			calls.push({ from, to, limit });
+			const items: Entry[] = [];
+			let used = 0;
+			let truncatedByBudget = false;
+			for (let seq = from; seq <= to && items.length < limit; seq++) {
+				const rec = entriesBySeq.get(seq);
+				if (!rec) continue;
+				if (items.length > 0 && used + rec.bytes > budgetBytes) {
+					truncatedByBudget = true;
+					break;
+				}
+				items.push(rec.entry);
+				used += rec.bytes;
+			}
+			const last = items[items.length - 1];
+			return new Response(
+				JSON.stringify({
+					items,
+					...(truncatedByBudget && last ? { truncatedByBudget: true, nextFrom: last.seq + 1 } : {}),
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			);
+		};
+		return { fetch: fetchImpl, calls };
+	}
+
+	it("fetches targetSeq directly first and reconstructs 302-entry heavy-ancestor session without pinning windowSize to 1", async () => {
+		const map = new Map<number, { entry: Entry; bytes: number }>();
+		map.set(0, { entry: entry(0, header("s-302")), bytes: 1024 });
+		map.set(1, { entry: snap(1, "e-1", null, { preamble: "Heavy prompt" }), bytes: 1024 });
+		let prev = "e-1";
+		for (let seq = 2; seq <= 300; seq++) {
+			const bytes = seq === 299 ? Math.floor(7.9 * 1024 * 1024) : seq === 300 ? 1024 * 1024 : 1024;
+			map.set(seq, { entry: u(seq, (prev = `e-${seq}`), seq === 2 ? "e-1" : `e-${seq - 1}`, `Msg ${seq}`, seq * 100), bytes });
+		}
+		map.set(301, { entry: a(301, "e-301", prev, "Target reply", 40_000), bytes: 1024 });
+
+		const mock = budgetedFetch(map);
+		const res = await loadContextAncestry(new PikaApi("/", mock.fetch), new QueryClient({ defaultOptions: { queries: { retry: false } } }), "s-302", 301);
+
+		// First request MUST be a direct single-entry fetch for targetSeq = 301.
+		expect(mock.calls[0]).toEqual({ from: 301, to: 301, limit: 1 });
+		expect(res.request).not.toBeNull();
+		const norm = normCtx(res.request);
+		expect(norm.system).toBe("Heavy prompt");
+		// All user messages 2..300 (299 messages) reconstructed cleanly without gaps.
+		expect(norm.messages).toHaveLength(299);
+		expect(norm.messages[0]!.blocks[0]).toEqual({ kind: "text", text: "Msg 2" });
+		expect(norm.messages[298]!.blocks[0]).toEqual({ kind: "text", text: "Msg 300" });
+		// windowSize regrew / did not stay pinned to 1 -> far fewer than 50 windows used.
+		expect(mock.calls.length).toBeLessThan(15);
+	});
+
+	it("bisects heavy suffix 95..100 without skipping [96..99] and with zero duplicate [subFrom, s] requests", async () => {
+		const map = new Map<number, { entry: Entry; bytes: number }>();
+		map.set(0, { entry: entry(0, header("s-bisect")), bytes: 1024 });
+		map.set(1, { entry: snap(1, "e-1", null, { preamble: "Bisect prompt" }), bytes: 1024 });
+		let prev = "e-1";
+		for (let seq = 2; seq <= 100; seq++) {
+			const bytes = seq >= 95 ? 5 * 1024 * 1024 : 1024;
+			map.set(seq, { entry: u(seq, (prev = `e-${seq}`), seq === 2 ? "e-1" : `e-${seq - 1}`, `Msg ${seq}`, seq * 100), bytes });
+		}
+		map.set(101, { entry: a(101, "e-101", prev, "Done", 20_000), bytes: 1024 });
+
+		const mock = budgetedFetch(map);
+		const res = await loadContextAncestry(new PikaApi("/", mock.fetch), new QueryClient({ defaultOptions: { queries: { retry: false } } }), "s-bisect", 101);
+		expect(res.request).not.toBeNull();
+		const norm = normCtx(res.request);
+		expect(norm.system).toBe("Bisect prompt");
+		// Every single entry 2..100 (including 96, 97, 98, 99) is present!
+		expect(norm.messages).toHaveLength(99);
+		for (const seq of [95, 96, 97, 98, 99, 100]) {
+			expect(norm.messages[seq - 2]!.blocks[0]).toEqual({ kind: "text", text: `Msg ${seq}` });
+		}
+		// Zero duplicate (from, to) requests.
+		const keys = mock.calls.map((c) => `${c.from}:${c.to}`);
+		expect(new Set(keys).size).toBe(keys.length);
+	});
+
+	it("handles outer empty-truncated, outer coveredEnd === s, sparse missing ceiling, and post-compaction scanBudget", async () => {
+		// 1. Outer defensive empty-truncated page returns -1 cleanly (no crash or loop).
+		let emptyCalls = 0;
+		const emptyTruncFetch: typeof fetch = async (input) => {
+			emptyCalls++;
+			const url = new URL(String(input), "http://localhost");
+			const from = Number(url.searchParams.get("from"));
+			const to = Number(url.searchParams.get("to"));
+			if (from === 5 && to === 5) {
+				return new Response(JSON.stringify({ items: [a(5, "e-5", "e-4", "Reply", 5000)] }), { status: 200 });
+			}
+			return new Response(JSON.stringify({ items: [], truncatedByBudget: true }), { status: 200 });
+		};
+		const emptyRes = await loadContextAncestry(new PikaApi("/", emptyTruncFetch), new QueryClient({ defaultOptions: { queries: { retry: false } } }), "s-empty", 5);
+		expect(emptyRes.request).toBeNull();
+		expect(emptyCalls).toBe(2);
+
+		// 2. Outer Outcome 3 (truncatedByBudget && coveredEnd === s) + missing sparse ceiling zero-spin.
+		const sparseCalls: string[] = [];
+		const sparseFetch: typeof fetch = async (input) => {
+			const url = new URL(String(input), "http://localhost");
+			const from = Number(url.searchParams.get("from"));
+			const to = Number(url.searchParams.get("to"));
+			sparseCalls.push(`${from}:${to}`);
+			if (from === 10 && to === 10) {
+				return new Response(JSON.stringify({ items: [a(10, "e-10", "e-2", "Reply", 10_000)] }), { status: 200 });
+			}
+			if (from <= 2 && to >= 2) {
+				// Truncated at seq 2 while seq 3..9 are missing; if subFrom > 2 returns empty non-truncated.
+				if (to === 9 && from === 0) {
+					return new Response(
+						JSON.stringify({
+							items: [snap(1, "e-1", null, { preamble: "Sparse prompt" }), u(2, "e-2", "e-1", "User 2", 2000)],
+							truncatedByBudget: true,
+							nextFrom: 3,
+						}),
+						{ status: 200 },
+					);
+				}
+				return new Response(JSON.stringify({ items: [snap(1, "e-1", null, { preamble: "Sparse prompt" }), u(2, "e-2", "e-1", "User 2", 2000)], truncatedByBudget: true }), { status: 200 });
+			}
+			// Sparse gap [3..9]: empty non-truncated response.
+			return new Response(JSON.stringify({ items: [] }), { status: 200 });
+		};
+		const sparseRes = await loadContextAncestry(new PikaApi("/", sparseFetch), new QueryClient({ defaultOptions: { queries: { retry: false } } }), "s-sparse", 10);
+		expect(normCtx(sparseRes.request).system).toBe("Sparse prompt");
+		expect(new Set(sparseCalls).size).toBe(sparseCalls.length);
+		expect(sparseCalls.length).toBeLessThan(10);
+
+		// 3. Outer Outcome 3 where truncatedByBudget && coveredEnd === s (windowSize shrinks without regrowing).
+		const exactEndCalls: Array<{ from: number; to: number }> = [];
+		const exactEndFetch: typeof fetch = async (input) => {
+			const url = new URL(String(input), "http://localhost");
+			const from = Number(url.searchParams.get("from"));
+			const to = Number(url.searchParams.get("to"));
+			exactEndCalls.push({ from, to });
+			if (from === 3 && to === 3) {
+				return new Response(JSON.stringify({ items: [a(3, "e-3", "e-2", "Reply", 3000)] }), { status: 200 });
+			}
+			const items = [snap(1, "e-1", null, { preamble: "Exact end" }), u(2, "e-2", "e-1", "User 2", 2000)].filter((e) => e.seq >= from && e.seq <= to);
+			return new Response(JSON.stringify({ items, truncatedByBudget: true }), { status: 200 });
+		};
+		const exactRes = await loadContextAncestry(new PikaApi("/", exactEndFetch), new QueryClient({ defaultOptions: { queries: { retry: false } } }), "s-exact", 3);
+		expect(normCtx(exactRes.request).system).toBe("Exact end");
+		expect(exactEndCalls).toHaveLength(2);
+
+		// 4. Post-compaction scanBudget (PREVIOUS_WINDOWS = 10) is strictly honored inside inner bisect loop.
+		let budgetCalls = 0;
+		const postCompFetch: typeof fetch = async (input) => {
+			budgetCalls++;
+			const url = new URL(String(input), "http://localhost");
+			const from = Number(url.searchParams.get("from"));
+			const to = Number(url.searchParams.get("to"));
+			if (from === 2005 && to === 2005) {
+				return new Response(JSON.stringify({ items: [a(2005, "a-late", "u-late", "Late", 5000)] }), { status: 200 });
+			}
+			if (from <= 2004 && to >= 2002) {
+				const items = [
+					comp(2002, "c-none", "missing-far-back", "Summary", "c-none"),
+					snap(2003, "s-late", "c-none", { preamble: "Late prompt" }),
+					u(2004, "u-late", "s-late", "Late user", 4000),
+				].filter((e) => e.seq >= from && e.seq <= to);
+				return new Response(JSON.stringify({ items }), { status: 200 });
+			}
+			// Every pre-compaction fetch truncates at `from` to force deep inner bisecting.
+			return new Response(
+				JSON.stringify({
+					items: [u(from, `filler-${from}`, `filler-${from - 1}`, "Big", from * 10)],
+					truncatedByBudget: true,
+					nextFrom: from + 1,
+				}),
+				{ status: 200 },
+			);
+		};
+		const budgetRes = await loadContextAncestry(new PikaApi("/", postCompFetch), new QueryClient({ defaultOptions: { queries: { retry: false } } }), "s-budget", 2005);
+		expect(budgetRes.request).not.toBeNull();
+		expect(budgetRes.previousReconstructed).toBeNull();
+		// 1 (target 2005) + 1 (2002..2004) + at most PREVIOUS_WINDOWS (10) = 12 total calls.
+		expect(budgetCalls).toBeLessThanOrEqual(12);
+	});
+});

@@ -185,7 +185,7 @@ Every path is under `{base}/api/v1/`. Cursors are opaque strings, and `limit` de
   - `nodes` lists the root and its descendants depth-first in pre-order, each session followed by its whole subtree. Siblings are ordered as the trace's `children`: by `startedAt`, those without one last, then by id. `depth` is 0 for the root, 1 for its children, and so on. Each session is listed once, even if links form a cycle. `parentToolCallId` is the link's, as in `GET sessions/:id`'s `children`.
   - At most 2,000 nodes are listed, at most 32 deep. When either limit leaves out a session, `truncated: true` is set. The sessions on the path from the root to `:id`, and `:id` itself, are always listed at their pre-order positions, even past the node limit.
   - In the public namespace, the upward walk stops below an unpublished parent, the downward walk skips unpublished children and their subtrees, and every node is a public `SessionSummary`. A node whose parent is unpublished has neither `parentSessionId` nor `parentToolCallId`.
-- **`GET sessions/:id/turns`** accepts `cursor` and `limit` (default 100). It returns `{ items: Turn[], nextCursor }`, with one `Turn` per user prompt, or per displayed extension message (a `custom_message` with `display: true`) that starts a run while the session is idle:
+- **`GET sessions/:id/turns`** accepts `cursor`, inclusive `from` (a 0-based turn index; supplying both `from` and `cursor` returns `400 bad_request`), and `limit` (default 100). Responses are capped at an 8 MiB serialized payload budget (always returning at least one turn and setting `nextCursor` when stopped early by budget or `limit`). It returns `{ items: Turn[], nextCursor }`, with one `Turn` per user prompt, or per displayed extension message (a `custom_message` with `display: true`) that starts a run while the session is idle:
   ```
   { index, startSeq, endSeq, userText, at, durationMs,
     modelCalls, toolCalls, toolErrors, cost, tokens, finalText, customType?, spokesman? }
@@ -199,7 +199,7 @@ Every path is under `{base}/api/v1/`. Cursors are opaque strings, and `limit` de
     - anything else, or missing: in progress if the reply has tool calls, whether or not their results have arrived; otherwise ended.
 
     A displayed extension message saved during a run, such as a subagent notice steered between a tool result and the next model call, stays inside its turn and changes neither its `userText` nor its `finalText`. A displayed message before the session's first turn starts one.
-- **`GET sessions/:id/entries`** accepts `from` (a seq), `to`, and `limit` (default 200, max 1000). It returns `{ items: Entry[] }`, where `Entry` is:
+- **`GET sessions/:id/entries`** accepts inclusive `from` (a seq; `after` is an inclusive alias), `to`, and `limit` (default 200, max 1000). Responses are capped at an 8 MiB serialized payload budget (always returning at least one entry when available). It returns `{ items: Entry[], nextFrom?, truncatedByBudget? }` (`nextFrom` is `lastReturnedSeq + 1` and `truncatedByBudget: true` is set when stopped early by the byte budget), where `Entry` is:
   ```
   { seq, offset, id, parentId, type, timestamp, raw, requestId?, truncated? }
   ```
@@ -220,7 +220,8 @@ Every path is under `{base}/api/v1/`. Cursors are opaque strings, and `limit` de
               modelCalls, toolCalls, toolErrors, cost, tokens, reports? }],
     records: (Llm | Tool | Compaction | BranchSummary)[],
     children: [{ sessionId, parentToolCallId?, agentType?, description?, kind, startedAt?, lastAt?,
-                 entryCount, tokens, cost, title, ticket? }] }
+                 entryCount, tokens, cost, title, ticket? }],
+    truncated? }
   Llm           = { kind: "llm", seq, turn?, start?, end?, sentAt?, responseAt?, firstTokenAt?, firstToken?,
                     model?, stopReason?, error?,
                     input, output, cacheRead, cacheWrite, cost, requestId?, text?, thinking?, toolCalls, spokesmanSeq? }
@@ -229,6 +230,7 @@ Every path is under `{base}/api/v1/`. Cursors are opaque strings, and `limit` de
   Compaction    = { kind: "compaction", seq, turn?, at?, tokensBefore? }
   BranchSummary = { kind: "branch-summary", seq, turn?, at? }
   ```
+  - `truncated: true` is set when the serialized trace payload is capped at the 16 MiB response budget (truncating trailing `records` first, then trailing `turns` if needed) and omitted when the trace is complete.
   - `turns` are the session's turns as `GET sessions/:id/turns` gives them, without `finalText`, with `userText` cut to 200 characters.
   - `reports` is present on a turn whose `customType` is `superagent-report`: `[{ ticketId, kind, title }]`, at most 50, one per report header in the whole (in public, scrubbed) prompt before it is cut. A header is a line `#<ticketId> <kind> · <title>` that opens the text or follows a blank line, with `ticketId` from 1 to 1,000,000,000 and `kind` 1 to 32 lowercase letters or `-`; titles are trimmed, control characters become spaces, and they are cut to 200 characters. Other lines are ignored.
   - `records` are sorted by `seq`. A tool call has its assistant message's seq and follows it, in the message's order; a tool result without its call has the result's seq.
@@ -243,7 +245,7 @@ Every path is under `{base}/api/v1/`. Cursors are opaque strings, and `limit` de
 - **`GET requests/:id`** returns `{ id, sessionId, fidelity, api, model, at, complete, payload }`, where `payload` is the reconstructed request and `model` the bare name of the uploaded `model`. The uploaded `provider` is stored but not returned. Block text is spliced in verbatim, so escapes of unpaired UTF-16 surrogates in context messages come back exactly as the client split them.
 - **Herder runs:**
   - `GET herder/runs` accepts `repo`, `cursor`, and `limit`, and returns `{ items: RunSummary[], nextCursor }`, newest `lastAt` first; `repo` lists only the runs whose `repo` is that name. `RunSummary` is `{ runId, device, deviceName, repo, title, status, verdict?, startedAt, lastAt, stepCount, sessionId? }`. `repo` is the journal stream's `meta.repo` when it is a valid project name, else the basename of `run.started`'s `repo`. `sessionId` is the orchestrating session, `run.started`'s `sessionId`.
-  - `GET herder/runs/:id` returns `{ run: RunSummary, goal?, plan?, events: [{ seq, t, at, data }], steps: [{ key, id, task?, role, label?, phase?, status, attempts, sessionId?, commit?, startedAt?, endedAt? }] }`.
+  - `GET herder/runs/:id` accepts optional inclusive `from` (event seq, default `0`) and `limit` query parameters, capping each response's `events` page at a 4 MiB serialized byte budget. It returns `{ run: RunSummary, goal?, plan?, events: [{ seq, t, at, data }], steps: [{ key, id, task?, role, label?, phase?, status, attempts, sessionId?, commit?, startedAt?, endedAt? }], totalEvents, nextFrom?, truncated? }` (`nextFrom` is `lastReturnedSeq + 1` and `truncated: true` is set when more events remain).
 - **`GET search`** accepts `q`, `device` (an id), `project`, `sort`, `prefix`, `group`, `cursor`, and `limit`. It returns `{ items: [{ sessionId, sessionTitle, seq, entryId, kind, snippet, at }], nextCursor }`.
   - Every word of `q`, or `"quoted phrase"`, must match; operators and special characters are plain text.
   - Chinese, Japanese, and Korean text, written without spaces between words, is indexed as overlapping pairs of characters: a word of two or more such characters matches wherever they appear together, also inside a longer run, and a single one matches only where it stands alone.

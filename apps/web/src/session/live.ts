@@ -2,7 +2,7 @@ import { useQueryClient, type InfiniteData, type QueryClient } from "@tanstack/r
 import { useEffect, useRef } from "react";
 import { useApi } from "../lib/api";
 import { isLive, TRACE_REFRESH_MS } from "../lib/liveness";
-import type { Entry, Page, SessionDetail, SessionUpdates, Turn } from "../lib/types";
+import type { EntriesPage, Page, SessionDetail, SessionUpdates, Turn } from "../lib/types";
 import { traceKey } from "../trace/data";
 import { entriesKey } from "./TurnList";
 
@@ -17,7 +17,7 @@ function knownLastSeq(queryClient: QueryClient, session: SessionDetail): number 
 
 /** Moves an expanded turn's cached entry pages to its new `endSeq` and marks them for refetch. */
 function carryEntries(queryClient: QueryClient, sessionId: string, before: Turn, after: Turn) {
-	for (const [key, data] of queryClient.getQueriesData<{ items: Entry[] }>({ queryKey: ["entries", sessionId] })) {
+	for (const [key, data] of queryClient.getQueriesData<EntriesPage>({ queryKey: ["entries", sessionId] })) {
 		const from = key[2];
 		if (typeof from !== "number" || key[3] !== before.endSeq || from < before.startSeq || from > before.endSeq || !data) continue;
 		const next = entriesKey(sessionId, after, from);

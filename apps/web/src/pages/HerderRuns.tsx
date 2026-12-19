@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery } from "@tanstack/react-query";
 import { useMemo, type ReactNode } from "react";
 import { Link, useParams } from "react-router";
 import { Icon, PikaLogo } from "../components/icons";
@@ -251,8 +251,37 @@ function runProperties(detail: RunDetail, sessionId?: string): Property[] {
 export function HerderRunPage() {
 	const { id = "" } = useParams();
 	const api = useApi();
-	const run = useQuery({ queryKey: ["herder-run", id], queryFn: () => api.herderRun(id) });
-	const view = useMemo(() => (run.data ? buildRunView(run.data) : undefined), [run.data]);
+	const run = useInfiniteQuery({
+		queryKey: ["herder-run", id],
+		queryFn: ({ pageParam }) => api.herderRun(id, pageParam !== undefined ? { from: pageParam } : undefined),
+		initialPageParam: undefined as number | undefined,
+		getNextPageParam: (last) => (last.truncated && last.nextFrom !== undefined ? last.nextFrom : undefined),
+	});
+	const mergedDetail = useMemo<RunDetail | undefined>(() => {
+		const pages = run.data?.pages;
+		if (!pages || pages.length === 0) return undefined;
+		const first = pages[0]!;
+		const last = pages[pages.length - 1]!;
+		if (pages.length === 1) return first;
+		const seen = new Set<number>();
+		const events: RunDetail["events"] = [];
+		for (const page of pages) {
+			for (const ev of page.events) {
+				if (seen.has(ev.seq)) continue;
+				seen.add(ev.seq);
+				events.push(ev);
+			}
+		}
+		events.sort((a, b) => a.seq - b.seq);
+		return {
+			...first,
+			events,
+			totalEvents: last.totalEvents ?? first.totalEvents,
+			nextFrom: last.nextFrom,
+			truncated: last.truncated,
+		};
+	}, [run.data]);
+	const view = useMemo(() => (mergedDetail ? buildRunView(mergedDetail) : undefined), [mergedDetail]);
 
 	if (run.error instanceof ApiError && run.error.status === 404) return <NotFoundPage what="run" />;
 	return (
@@ -261,30 +290,54 @@ export function HerderRunPage() {
 				<Link to="/runs" className={cx("px-1", LINK)}>
 					Herder runs
 				</Link>
-				{run.data?.run.repo && (
+				{mergedDetail?.run.repo && (
 					<>
 						<span>/</span>
-						<span className="px-1">{run.data.run.repo}</span>
+						<span className="px-1">{mergedDetail.run.repo}</span>
 					</>
 				)}
 			</nav>
 			{run.isPending ? (
 				<SkeletonLines lines={6} />
-			) : run.isError ? (
+			) : run.isError && !mergedDetail ? (
 				<ErrorState error={run.error} onRetry={() => void run.refetch()} />
 			) : (
+				mergedDetail &&
 				view && (
 					<>
-						<PageTitle>{run.data.run.title || run.data.run.runId}</PageTitle>
-						<Properties items={runProperties(run.data, view.sessionId)} />
+						<PageTitle>{mergedDetail.run.title || mergedDetail.run.runId}</PageTitle>
+						<Properties items={runProperties(mergedDetail, view.sessionId)} />
 						<div className="space-y-1 border-y border-line py-2">
 							<Toggle label={<span className="font-medium">Goal</span>}>
-								{run.data.goal ? <Markdown text={run.data.goal} className="pb-3" /> : <div className="pb-2 text-[13px] text-muted">No goal uploaded</div>}
+								{mergedDetail.goal ? <Markdown text={mergedDetail.goal} className="pb-3" /> : <div className="pb-2 text-[13px] text-muted">No goal uploaded</div>}
 							</Toggle>
 							<Toggle label={<span className="font-medium">Plan</span>}>
-								{run.data.plan ? <Markdown text={run.data.plan} className="pb-3" /> : <div className="pb-2 text-[13px] text-muted">No plan uploaded</div>}
+								{mergedDetail.plan ? <Markdown text={mergedDetail.plan} className="pb-3" /> : <div className="pb-2 text-[13px] text-muted">No plan uploaded</div>}
 							</Toggle>
 						</div>
+						{mergedDetail.truncated && (
+							<div
+								role="status"
+								data-herder-truncated=""
+								className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-sm border border-line bg-soft px-3 py-2 text-[13px] text-muted"
+							>
+								<span>
+									Showing {mergedDetail.events.length}
+									{mergedDetail.totalEvents !== undefined ? ` of ${mergedDetail.totalEvents}` : ""} journal events; later events are truncated to fit the response budget.
+								</span>
+								{run.hasNextPage && (
+									<button
+										type="button"
+										disabled={run.isFetchingNextPage}
+										onClick={() => void run.fetchNextPage()}
+										className={BUTTON.secondary}
+										data-herder-load-more=""
+									>
+										{run.isFetchingNextPage ? "Loading…" : "Load more events"}
+									</button>
+								)}
+							</div>
+						)}
 
 						<H2>Timeline</H2>
 						{view.launches.length ? (

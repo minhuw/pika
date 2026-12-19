@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { PikaLink as Link } from "../components/PikaLink";
 import { Icon, type IconName } from "../components/icons";
 import { ModelMark } from "../components/ModelName";
-import { cx } from "../components/ui";
+import { cx, Pill } from "../components/ui";
 import { useCopyFeedback } from "../lib/clipboard";
 import { deviceLabel } from "../lib/devices";
 import { formatCost, formatCount, formatDateTime, formatDuration, formatRelative, plural, totalTokens } from "../lib/format";
@@ -423,6 +423,15 @@ export function KpiStrip({ session, trace, onOpenTree }: { session: SessionDetai
 				}
 				title="The most tokens one model call read (input, cache read, and cache write), and what the latest call read; the bar runs from 0 to that peak, and each compaction is a tick where the context stood when it was compacted"
 			/>
+			{trace?.truncated && (
+				<span
+					className="inline-flex items-center text-[11px]"
+					data-trace-truncated=""
+					title="This trace payload was capped at the server response budget; switch to Transcript to inspect all entries."
+				>
+					<Pill tone="yellow">Partial trace</Pill>
+				</span>
+			)}
 		</div>
 	);
 }

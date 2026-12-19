@@ -7,6 +7,8 @@ import type {
 	OrchestrationStateSnapshot,
 	StopTaskTarget,
 } from "../src/nodes/contract";
+import { ApiContext, PikaApi } from "../src/lib/api";
+import type { Turn } from "../src/lib/types";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
 import { ModeStatusPill } from "../src/nodes/workspace/ModeStatusPill";
@@ -744,5 +746,66 @@ describe("Interactive OrchestrationInspector (Worktree, Steer, Stop & Read-only 
 		// Toggle Swarm off via composer ModeStatusPill -> typed set_swarm RPC
 		fireEvent.click(q<HTMLButtonElement>("[data-mode-option='swarm']", container)!);
 		await waitFor(() => expect(commands).toContainEqual({ type: "orchestration", action: "set_swarm", enabled: false }));
+	});
+
+	it("surfaces a Load more turns control in OrchestrationInspector when /turns returns nextCursor", async () => {
+		const turnPage1: Turn = {
+			index: 0,
+			startSeq: 0,
+			endSeq: 2,
+			userText: "First prompt",
+			at: "2026-10-20T10:00:00.000Z",
+			durationMs: 1000,
+			modelCalls: 1,
+			toolCalls: 0,
+			toolErrors: 0,
+			cost: 0,
+			tokens: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0 },
+			finalText: "First answer",
+		};
+		const turnPage2: Turn = {
+			...turnPage1,
+			index: 1,
+			startSeq: 3,
+			endSeq: 5,
+			userText: "Second prompt",
+			finalText: "Second answer",
+		};
+		const requestedCursors: (string | null)[] = [];
+		const mockFetch: typeof fetch = async (input) => {
+			const url = new URL(String(input), "http://localhost");
+			const cursor = url.searchParams.get("cursor");
+			requestedCursors.push(cursor);
+			if (!cursor) {
+				return jsonResponse({ items: [turnPage1], nextCursor: "c1" });
+			}
+			return jsonResponse({ items: [turnPage2], nextCursor: null });
+		};
+		const api = new PikaApi("/", mockFetch);
+		const view = parseOrchestrationView(sampleSnapshot());
+		const soloWorker = view.standaloneWorkers[0]!;
+		const { container } = render(
+			<ApiContext.Provider value={api}>
+				<OrchestrationInspector
+					selection={{
+						kind: "worker",
+						worker: {
+							...soloWorker,
+							sessionId: "sess-paged",
+						},
+					}}
+					connected
+					onClose={() => {}}
+				/>
+			</ApiContext.Provider>,
+		);
+
+		await waitFor(() => expect(container.textContent).toContain("First answer"));
+		const loadMore = q<HTMLButtonElement>("[data-orchestration-load-more-turns]", container)!;
+		expect(loadMore).toBeTruthy();
+		fireEvent.click(loadMore);
+		await waitFor(() => expect(container.textContent).toContain("Second answer"));
+		expect(requestedCursors).toEqual([null, "c1"]);
+		expect(q("[data-orchestration-load-more-turns]", container)).toBeNull();
 	});
 });
