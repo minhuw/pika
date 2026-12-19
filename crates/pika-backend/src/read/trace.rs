@@ -30,7 +30,7 @@ use super::assembly::{
 };
 use super::{
     ReadError, acquire_session_pin_with_priced_tx, is_row_visible_in_scope,
-    load_published_projects_tx, set_opt,
+    load_published_projects_tx, map_mem_pool_err, set_opt,
 };
 
 const TIMING_BEFORE_MS: i64 = 60_000;
@@ -355,7 +355,7 @@ fn build_trace_payload(
     children: Vec<TraceChildSnapshot>,
     asm: SessionAssembly,
     redact: bool,
-) -> Value {
+) -> Result<Value, ReadError> {
     let SessionAssembly {
         pin,
         entries,
@@ -591,7 +591,7 @@ fn build_trace_payload(
             records: pt_records,
             children: pt_children,
         };
-        redact_and_finish_public_trace(&mut pt, &pin.memory_calls);
+        redact_and_finish_public_trace(&mut pt, &pin.memory_calls).map_err(map_mem_pool_err)?;
         pt_turns = pt.turns;
         pt_records = pt.records;
         pt_children = pt.children;
@@ -711,7 +711,7 @@ fn build_trace_payload(
     });
     set_opt(&mut payload, "startedAt", started_at);
     set_opt(&mut payload, "lastAt", last_at);
-    payload
+    Ok(payload)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -796,7 +796,7 @@ pub async fn handle_session_trace_with_plan<M: ReadPinMeta, O: Objects>(
         caps,
     };
     let asm = assemble_session_data_from_pin(&env, pin, &priced_chunks, redact).await?;
-    let payload = build_trace_payload(session_id, started_at, last_at, children, asm, redact);
+    let payload = build_trace_payload(session_id, started_at, last_at, children, asm, redact)?;
 
     let raw_bytes =
         serde_json::to_vec(&payload).map_err(|_| ReadError::new(500, "internal_error"))?;

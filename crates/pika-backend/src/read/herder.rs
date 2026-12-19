@@ -162,20 +162,25 @@ pub fn handle_herder_runs<M: Meta>(
         params.push((limit + 1).into());
 
         let runs = tx.query_map(&sql, &params, |r| run_summary_from_row(r, &names))?;
-        let mut page_res = build_page(runs, limit, |run| {
+        let page_res = build_page(runs, limit, |run| {
             vec![json!(run.last_at_ms), json!(run.run_id)]
         });
+        Ok(page_res)
+    })
+    .map_err(ReadError::from_err)
+    .and_then(|mut page_res| {
+        // Response-scoped, fail-closed (`RFC-009` §3.3), outside `meta.read` so overflow is
+        // `503 scope_limit_exceeded`, never `500`.
         if scope != ReadScope::Owner {
             let mut sc = PikaScope::new();
             for run in &mut page_res.items {
                 sc.text(&mut run.title);
                 sc.text(&mut run.repo);
             }
-            let _ = sc.finish(); // TODO(RFC-009 privacy): fail closed
+            sc.finish().map_err(map_mem_pool_err)?;
         }
         Ok(page_res)
     })
-    .map_err(ReadError::from_err)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -365,7 +370,7 @@ pub async fn handle_herder_run_detail<M: Meta, O: Objects>(
                 redact_scope.text(p);
             }
         }
-        let _ = redact_scope.finish(); // TODO(RFC-009 privacy): fail closed
+        redact_scope.finish().map_err(map_mem_pool_err)?;
     }
 
     Ok(RunDetail {

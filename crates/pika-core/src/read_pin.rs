@@ -936,7 +936,9 @@ pub fn redact_entries_batch(
         for item in &mut items {
             scope.content(&mut item.raw);
         }
-        let _ = scope.finish(); // TODO(RFC-009 privacy): fail closed
+        // Page-scoped: an overflowing page fails closed (`503 scope_limit_exceeded`), never
+        // emitting partially scrubbed entries.
+        scope.finish()?;
         for item in &mut items {
             truncate_strings(&mut item.raw);
         }
@@ -946,10 +948,13 @@ pub fn redact_entries_batch(
 }
 
 /// Redacts one raw JSONL line using the unified zero-DOM streaming scanner (`RFC-007` §3.2.2).
-pub fn redact_raw_line(line: &str, memory_calls: &BTreeSet<String>) -> String {
+///
+/// Line-scoped and fail-closed (`RFC-009` §3.3): a discovery overflow
+/// ([`CoreError::ScopeLimitExceeded`]) or scrub failure propagates instead of collapsing to `""`.
+pub fn redact_raw_line(line: &str, memory_calls: &BTreeSet<String>) -> CoreResult<String> {
     let mut scope = PikaScope::new();
-    let _ = scope.discover(line);
-    scope.scrub_line(line, memory_calls).unwrap_or_default()
+    scope.discover(line)?;
+    scope.scrub_line(line, memory_calls)
 }
 
 /// Streaming single-line redaction writing directly into `out` (`<= 4 MiB` flat RAM even on
@@ -1071,10 +1076,13 @@ fn cut_to_trace(s: &mut String, max: usize) {
 /// Scrubs a public/agent `PublicTrace` in one `redact::Scope` (clearing memory tool arguments so
 /// their summary stays empty), then runs `finish_public` (`one_line`, `tool_summary`,
 /// `200`-char `user_text`, and `160`-char summaries).
+///
+/// Session-scoped and fail-closed (`RFC-009` §3.3): returns [`CoreError::ScopeLimitExceeded`]
+/// without touching any string when the learned secret set overflows.
 pub fn redact_and_finish_public_trace(
     trace: &mut PublicTrace,
     memory_calls: &BTreeSet<String>,
-) {
+) -> CoreResult<()> {
     let mut scope = PikaScope::new();
     for t in &mut trace.turns {
         scope.cut_text(&mut t.user_text, USER_TEXT_CHARS);
@@ -1113,7 +1121,7 @@ pub fn redact_and_finish_public_trace(
         }
         scope.cut_text(&mut child.title, TITLE_CHARS);
     }
-    let _ = scope.finish(); // TODO(RFC-009 privacy): fail closed
+    scope.finish()?;
 
     // finish_public
     for rec in &mut trace.records {
@@ -1141,6 +1149,7 @@ pub fn redact_and_finish_public_trace(
     for t in &mut trace.turns {
         cut_to_trace(&mut t.user_text, PUBLIC_USER_TEXT_CHARS);
     }
+    Ok(())
 }
 
 #[cfg(test)]

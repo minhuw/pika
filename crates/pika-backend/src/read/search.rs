@@ -62,7 +62,8 @@ pub async fn handle_search<M: Meta, O: Objects, Z: ZstdCodec>(
 
     let mut val = serde_json::to_value(&res).map_err(|_| ReadError::new(500, "internal_error"))?;
     if scope != ReadScope::Owner {
-        let _ = scrub_content(&mut val); // TODO(RFC-009 privacy): fail closed
+        // Response-scoped, fail-closed (`RFC-009` §3.3): `503 scope_limit_exceeded`.
+        scrub_content(&mut val).map_err(|e| map_search_core_error(&e))?;
     }
     Ok(val)
 }

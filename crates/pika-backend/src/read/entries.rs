@@ -223,7 +223,7 @@ pub async fn handle_session_entries_with_pin<M: ReadPinMeta, O: Objects>(
     };
 
     let scrubbed = redact_entries_batch(&batch_input, scope, mem_set, image_url_prefix)
-        .map_err(|e| ReadError::from_err(anyhow::anyhow!("{e}")))?;
+        .map_err(map_mem_pool_err)?;
 
     let items: Vec<Value> = scrubbed
         .into_iter()
@@ -342,7 +342,7 @@ pub async fn handle_session_raw_with_pin<M: ReadPinMeta, O: Objects>(
             serde_json::to_string(&value).map_err(|_| ReadError::new(500, "internal_error"))
         }
     } else {
-        Ok(redact_raw_line(&raw_str, &pin.memory_calls))
+        redact_raw_line(&raw_str, &pin.memory_calls).map_err(map_mem_pool_err)
     }
 }
 

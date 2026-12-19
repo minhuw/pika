@@ -387,7 +387,7 @@ async fn test_seal_rehydrate_read_pin_concurrent_seal_redaction_and_gc() {
             title: "T".repeat(300),
         }],
     };
-    redact_and_finish_public_trace(&mut trace, &BTreeSet::new());
+    redact_and_finish_public_trace(&mut trace, &BTreeSet::new()).unwrap();
     assert!(trace.turns[0].user_text.chars().count() <= 200);
     let PublicTraceRecord::Tool { arguments, summary, .. } = &trace.records[1] else {
         panic!();

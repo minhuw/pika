@@ -10,7 +10,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::sessions::{SUMMARY_AFTER_IDX, SUMMARY_COLUMNS, SessionSummary, summary_from_row_inner};
-use super::{ReadError, is_row_visible_in_scope, load_device_names_tx, load_published_projects_tx};
+use super::{
+    ReadError, is_row_visible_in_scope, load_device_names_tx, load_published_projects_tx,
+    map_mem_pool_err,
+};
 
 const MAX_TREE_NODES: usize = 2000;
 const MAX_TREE_DEPTH: usize = 32;
@@ -193,7 +196,11 @@ pub fn handle_tree<M: Meta>(
                 for node in &mut nodes {
                     s.cut_text(&mut node.summary.title, TITLE_CHARS);
                 }
-                let _ = s.finish(); // TODO(RFC-009 privacy): fail closed
+                // Response-scoped, fail-closed (`RFC-009` §3.3): lifted out of `meta.read` as a
+                // `ReadError` so overflow is `503 scope_limit_exceeded`, never `500`.
+                if let Err(e) = s.finish() {
+                    return Ok(Some(Err(map_mem_pool_err(e))));
+                }
                 for node in &mut nodes {
                     if let Some(ref pid) = node.summary.parent_session_id
                         && !visible_ids.contains(pid)
@@ -212,7 +219,7 @@ pub fn handle_tree<M: Meta>(
             if truncated {
                 out["truncated"] = json!(true);
             }
-            return Ok(Some(out));
+            return Ok(Some(Ok(out)));
         }
 
         let link_rows = tx.query(
@@ -258,8 +265,8 @@ pub fn handle_tree<M: Meta>(
                 "children": children_map.get(&ext_id).cloned().unwrap_or_default(),
             }));
         }
-        Ok(Some(json!({ "roots": roots })))
+        Ok(Some(Ok(json!({ "roots": roots }))))
     })
     .map_err(ReadError::from_err)?
-    .ok_or_else(ReadError::not_found)
+    .ok_or_else(ReadError::not_found)?
 }

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::{
     Page, ReadError, Tokens, bad_read, build_page, is_row_visible_in_scope, is_session_hidden_tx,
     is_session_visible_in_scope, load_device_names_tx, load_published_projects_tx,
-    parse_cursor_i64_str, verify_session_visible_tx,
+    map_mem_pool_err, parse_cursor_i64_str, verify_session_visible_tx,
 };
 
 const LIST_LIMIT: i64 = 50;
@@ -91,13 +91,15 @@ fn scrub_summary_with_scope<'a>(sc: &mut PikaScope<'a>, summary: &'a mut Session
     }
 }
 
-fn scrub_summary_in_scope(summary: &mut SessionSummary, scope: ReadScope) {
+/// Response-scoped, fail-closed summary scrub (`RFC-009` §3.3): an overflowing scope is
+/// `503 scope_limit_exceeded`, never a `500` or an unscrubbed `200`.
+fn scrub_summary_in_scope(summary: &mut SessionSummary, scope: ReadScope) -> Result<(), ReadError> {
     if scope == ReadScope::Owner {
-        return;
+        return Ok(());
     }
     let mut s = PikaScope::new();
     scrub_summary_with_scope(&mut s, summary);
-    let _ = s.finish(); // TODO(RFC-009 privacy): fail closed
+    s.finish().map_err(map_mem_pool_err)
 }
 
 pub(super) fn summary_from_row_inner(
@@ -445,15 +447,20 @@ pub fn handle_list_sessions<M: Meta>(
                     s.hidden_by = None;
                 }
             }
-            let mut sc = PikaScope::new();
-            for s in &mut result.items {
-                scrub_summary_with_scope(&mut sc, s);
-            }
-            let _ = sc.finish(); // TODO(RFC-009 privacy): fail closed
         }
         Ok(result)
     })
     .map_err(ReadError::from_err)
+    .and_then(|mut result| {
+        if scope != ReadScope::Owner && !result.items.is_empty() {
+            let mut sc = PikaScope::new();
+            for s in &mut result.items {
+                scrub_summary_with_scope(&mut sc, s);
+            }
+            sc.finish().map_err(map_mem_pool_err)?;
+        }
+        Ok(result)
+    })
 }
 
 pub fn handle_get_session<M: Meta>(
@@ -535,18 +542,24 @@ pub fn handle_get_session<M: Meta>(
                     ch.summary.hidden_by = None;
                 }
             }
-            let mut sc = PikaScope::new();
-            scrub_summary_with_scope(&mut sc, &mut summary);
-            for ch in &mut children {
-                scrub_summary_with_scope(&mut sc, &mut ch.summary);
-            }
-            let _ = sc.finish(); // TODO(RFC-009 privacy): fail closed
         }
 
         Ok(Some(SessionDetail { summary, children }))
     })
     .map_err(ReadError::from_err)?
     .ok_or_else(ReadError::not_found)
+    .and_then(|mut detail| {
+        if scope != ReadScope::Owner {
+            let SessionDetail { summary, children } = &mut detail;
+            let mut sc = PikaScope::new();
+            scrub_summary_with_scope(&mut sc, summary);
+            for ch in children.iter_mut() {
+                scrub_summary_with_scope(&mut sc, &mut ch.summary);
+            }
+            sc.finish().map_err(map_mem_pool_err)?;
+        }
+        Ok(detail)
+    })
 }
 
 pub fn handle_facets<M: Meta>(meta: &M, scope: ReadScope) -> Result<Value, ReadError> {
@@ -658,8 +671,11 @@ pub fn load_session_summary_for_updates<M: Meta>(
             let mut hidden_cache = HashMap::new();
             mark_summary_hidden_tx(tx, &hidden_ids, &mut hidden_cache, &mut summary)?;
         }
-        scrub_summary_in_scope(&mut summary, scope);
         Ok(Ok((last_seq, last_at, summary)))
     })
     .map_err(ReadError::from_err)?
+    .and_then(|(last_seq, last_at, mut summary)| {
+        scrub_summary_in_scope(&mut summary, scope)?;
+        Ok((last_seq, last_at, summary))
+    })
 }
