@@ -268,6 +268,7 @@ interface BufferedMessageDelta {
 	contentIndex: number;
 	deltaKind: string;
 	delta: string;
+	toolName?: string;
 }
 
 interface BufferedBashDelta {
@@ -307,18 +308,28 @@ export class DeltaCoalescer {
 			const contentIndex = typeof event.contentIndex === "number" ? event.contentIndex : 0;
 			const deltaKind = String(event.kind ?? "text_delta");
 			const delta = String(event.delta ?? "");
+			const toolName = typeof event.toolName === "string" && event.toolName ? event.toolName : undefined;
 			if (
 				this.#buffer?.kind === "message_update" &&
 				this.#buffer.agentId === agentId &&
 				this.#buffer.messageId === messageId &&
 				this.#buffer.contentIndex === contentIndex &&
-				this.#buffer.deltaKind === deltaKind
+				this.#buffer.deltaKind === deltaKind &&
+				this.#buffer.toolName === toolName
 			) {
 				this.#buffer.delta += delta;
 				return;
 			}
 			this.flush();
-			this.#buffer = { kind: "message_update", agentId, messageId, contentIndex, deltaKind, delta };
+			this.#buffer = {
+				kind: "message_update",
+				agentId,
+				messageId,
+				contentIndex,
+				deltaKind,
+				delta,
+				...(toolName ? { toolName } : {}),
+			};
 			this.#arm();
 			return;
 		}
@@ -374,6 +385,7 @@ export class DeltaCoalescer {
 				contentIndex: buf.contentIndex,
 				kind: buf.deltaKind,
 				delta: buf.delta,
+				...(buf.toolName ? { toolName: buf.toolName } : {}),
 			});
 		} else {
 			this.#emit({
@@ -669,6 +681,39 @@ export function computeConversationAllowedTools(
 		}
 	}
 	return allowed;
+}
+
+/**
+ * Builds the static formatting guidance injected into `systemPromptOptions.sections.formatting`
+ * (pinned for the lifetime of the session so prompt prefix caches hold).
+ */
+export function buildFormattingPromptSection(options: { includeFileLinks: boolean }): string {
+	const lines = [
+		"Response formatting:",
+		options.includeFileLinks
+			? "- Wrap code identifiers, types, commands, CLI flags, config keys, environment variables, version tags, and route/directory snippets (e.g. `/api/health`, `src/`) in inline backticks (`like_this`), not plain text."
+			: "- Wrap code identifiers, types, commands, CLI flags, config keys, environment variables, version tags, and path snippets in inline backticks (`like_this`), not plain text.",
+		"- Keep HTTP(S) URLs bare or as standard Markdown links (never inside backticks).",
+	];
+	if (options.includeFileLinks) {
+		lines.push(
+			"- When referencing workspace files, prefer clickable Markdown links using the basename (or `basename:line`) and an absolute `file://` URL — e.g. `[schema.rs](file:///abs/path/schema.rs)` or `[global.css:273](file:///abs/path/global.css#L273)` (do not wrap the link label in backticks).",
+		);
+	}
+	return lines.join("\n");
+}
+
+/** Pins static `systemPromptOptions.sections.formatting` on `before_agent_start` without breaking prefix cache. */
+export function createFormattingPromptExtension(options: { includeFileLinks: boolean }): ExtensionFactory {
+	const section = buildFormattingPromptSection(options);
+	return (pi) => {
+		pi.on("before_agent_start", (event) => {
+			if (event.systemPromptOptions) {
+				event.systemPromptOptions.sections ??= {};
+				event.systemPromptOptions.sections.formatting = section;
+			}
+		});
+	};
 }
 
 /** Shared defense-in-depth active-tool allowlist + `tool_call` barrier for Conversation and Bot profiles. */
@@ -1007,19 +1052,46 @@ export function projectSessionEvent(
 				type?: string;
 				contentIndex?: number;
 				delta?: string;
+				partial?: { content?: Array<{ type?: string; name?: string }> };
+				toolCall?: { name?: string };
 			};
 		};
 		const ame = raw.assistantMessageEvent;
-		if (!ame || typeof ame.delta !== "string") return undefined;
+		if (!ame || typeof ame.type !== "string") return undefined;
 		const messageId = typeof raw.message?.id === "string" && raw.message.id.length > 0 ? raw.message.id : `m${raw.message?.timestamp ?? 0}`;
-		return {
-			type: "message_update",
-			agentId,
-			messageId,
-			contentIndex: typeof ame.contentIndex === "number" ? ame.contentIndex : 0,
-			kind: typeof ame.type === "string" ? ame.type : "text_delta",
-			delta: ame.delta,
-		};
+		const contentIndex = typeof ame.contentIndex === "number" ? ame.contentIndex : 0;
+
+		if (ame.type === "text_delta" || ame.type === "thinking_delta") {
+			if (typeof ame.delta !== "string") return undefined;
+			return {
+				type: "message_update",
+				agentId,
+				messageId,
+				contentIndex,
+				kind: ame.type,
+				delta: ame.delta,
+			};
+		}
+		if (ame.type === "toolcall_start") {
+			const block = Array.isArray(ame.partial?.content) ? ame.partial.content[contentIndex] : undefined;
+			const rawToolName =
+				(block?.type === "toolCall" && typeof block.name === "string" && block.name.trim()) ||
+				(typeof ame.toolCall?.name === "string" && ame.toolCall.name.trim()) ||
+				"";
+			const toolName = rawToolName ? rawToolName.slice(0, 128) : undefined;
+			// Keep `delta: ""` so older clients that only check `isThinking` never append tool names into prose text.
+			return {
+				type: "message_update",
+				agentId,
+				messageId,
+				contentIndex,
+				kind: "toolcall_start",
+				delta: "",
+				...(toolName ? { toolName } : {}),
+			};
+		}
+		// Never stream raw `toolcall_delta` JSON argument chunks as chat text; telemetry already ran on the raw event.
+		return undefined;
 	}
 	if (event.type === "bash_execution_update") {
 		return {
@@ -2080,6 +2152,9 @@ async function runWorkerMain(): Promise<void> {
 					: createRuntimeExtensions(host, enabledOptional).extensions;
 
 		const extraFactories: ExtensionFactory[] = [];
+		if (!init.skipAgentModules) {
+			extraFactories.push(createFormattingPromptExtension({ includeFileLinks: !isConversation }));
+		}
 		if (isBot && typeof init.maxTurns === "number" && Number.isSafeInteger(init.maxTurns) && init.maxTurns > 0) {
 			extraFactories.push(
 				createBotMaxTurnsGuardExtension(init.maxTurns, () => {

@@ -60,6 +60,7 @@ import {
 	type LocalNodeAdminBootstrapResult,
 	type LocalNodeClientTrustResult,
 	type LocalNodeLingerInfo,
+	type LocalNodeLinkState,
 	type LocalNodeServiceSpec,
 	type LocalNodeStatus,
 	type RtcHelperInstallResult,
@@ -608,6 +609,42 @@ export class LocalNodeController {
 		}
 	}
 
+	private readDaemonStateSummary(expectedPid: number | undefined): {
+		daemonVersion?: string;
+		daemonBuildNumber?: number;
+		linkState?: LocalNodeLinkState;
+		linkUrl?: string;
+		linkError?: string;
+		linkSince?: number;
+	} {
+		if (!existsSync(this.paths.state)) return {};
+		try {
+			const raw = JSON.parse(readFileSync(this.paths.state, "utf8")) as Record<string, unknown>;
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+			const statePid = typeof raw.pid === "number" ? toPosInt(raw.pid) : undefined;
+			if (expectedPid !== undefined && statePid !== undefined && statePid !== expectedPid) return {};
+			const daemonVersion = typeof raw.version === "string" && raw.version.trim() ? raw.version.trim() : undefined;
+			const daemonBuildNumber = typeof raw.buildNumber === "number" ? toPosInt(raw.buildNumber) : undefined;
+			const link = raw.link && typeof raw.link === "object" && !Array.isArray(raw.link) ? (raw.link as Record<string, unknown>) : undefined;
+			const rawState = link?.state;
+			const linkState: LocalNodeLinkState | undefined =
+				rawState === "connecting" || rawState === "online" || rawState === "offline" || rawState === "disabled" ? rawState : undefined;
+			const linkUrl = typeof link?.url === "string" && link.url.trim() ? link.url.trim() : undefined;
+			const linkError = typeof link?.error === "string" && link.error.trim() ? link.error.trim() : undefined;
+			const linkSince = typeof link?.since === "number" && Number.isFinite(link.since) && link.since >= 0 ? link.since : undefined;
+			return {
+				...(daemonVersion ? { daemonVersion } : {}),
+				...(daemonBuildNumber !== undefined ? { daemonBuildNumber } : {}),
+				...(linkState ? { linkState } : {}),
+				...(linkUrl ? { linkUrl } : {}),
+				...(linkError ? { linkError } : {}),
+				...(linkSince !== undefined ? { linkSince } : {}),
+			};
+		} catch {
+			return {};
+		}
+	}
+
 	private isServiceInstalled(spec: LocalNodeServiceSpec): boolean {
 		if (spec.targetPath) return existsSync(spec.targetPath);
 		return spec.platform === "win32" && this.execFn("schtasks", ["/QUERY", "/TN", WINDOWS_TASK_NAME]) !== undefined;
@@ -694,11 +731,13 @@ export class LocalNodeController {
 		const nodeIdentity = readIdentitySummary(this.paths.identity, true);
 		const adminKeyFingerprint = readIdentitySummary(this.getClientIdentityPath(), false)?.fingerprint;
 		const effectiveStartError = this.lastStartError ?? (!runtime.runnable ? runtime.error : undefined);
+		const daemonState = running ? this.readDaemonStateSummary(detectedPid) : {};
 
 		return {
 			installed: this.isServiceInstalled(spec),
 			running,
 			...(detectedPid !== undefined && running ? { pid: detectedPid } : {}),
+			...daemonState,
 			nodeHome: this.paths.home,
 			platform: spec.platform,
 			...(spec.targetPath ? { servicePath: spec.targetPath } : {}),

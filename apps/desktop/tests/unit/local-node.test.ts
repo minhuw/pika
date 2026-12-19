@@ -636,4 +636,68 @@ describe("Automatic local pika-node runtime resolution, launchd supervision, and
 		expect(persisted[0]?.role).toBe("admin");
 		expect(persisted[0]?.futurePerClientFlag).toEqual({ tier: "v1.2" });
 	});
+
+	it("surfaces daemon version and server link diagnostics from run/state.json when PID matches", () => {
+		const fakeHome = makeTempDir("pika-state-home-");
+		const userDataDir = makeTempDir("pika-state-ud-");
+		const nodeHome = join(fakeHome, ".pika-node");
+		seedRegisteredConfig(nodeHome, "https://pika-dev.example");
+		mkdirSync(join(nodeHome, "run"), { recursive: true, mode: 0o700 });
+
+		const livePid = 77123;
+		let running = true;
+		writeFileSync(join(nodeHome, "run", "daemon.pid"), `${livePid}\n`);
+		writeFileSync(
+			join(nodeHome, "run", "state.json"),
+			JSON.stringify({
+				version: "0.3.0",
+				buildNumber: 3,
+				pid: livePid,
+				link: {
+					state: "offline",
+					url: "wss://pika-dev.example/api/node/ws",
+					error: "HTTP 404",
+					since: 1700000000000,
+				},
+			}),
+		);
+
+		const localNode = new LocalNodeController({
+			userDataDir,
+			nodeHome,
+			homeDir: fakeHome,
+			platform: "darwin",
+			env: {},
+			isPidAlive: (pid) => running && pid === livePid,
+			execFn: () => "",
+		});
+
+		expect(localNode.getStatus()).toMatchObject({
+			running: true,
+			pid: livePid,
+			daemonVersion: "0.3.0",
+			daemonBuildNumber: 3,
+			linkState: "offline",
+			linkUrl: "wss://pika-dev.example/api/node/ws",
+			linkError: "HTTP 404",
+			linkSince: 1700000000000,
+		});
+
+		// Ignore stale state.json from another PID
+		writeFileSync(
+			join(nodeHome, "run", "state.json"),
+			JSON.stringify({ version: "0.2.0", pid: livePid + 1, link: { state: "offline", error: "stale" } }),
+		);
+		expect(localNode.getStatus().linkError).toBeUndefined();
+		expect(localNode.getStatus().daemonVersion).toBeUndefined();
+
+		// Omit daemon link diagnostics when daemon is stopped
+		running = false;
+		writeFileSync(
+			join(nodeHome, "run", "state.json"),
+			JSON.stringify({ version: "0.3.0", pid: livePid, link: { state: "offline", error: "HTTP 404" } }),
+		);
+		expect(localNode.getStatus().running).toBe(false);
+		expect(localNode.getStatus().linkError).toBeUndefined();
+	});
 });

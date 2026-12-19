@@ -682,6 +682,59 @@ describe("AgentTelemetryTracker live HUD aggregation", () => {
 		expect(summarizeToolArgs("relay_post", { room: "#backend", text: "hi" })).toBe("#backend");
 	});
 
+	it("projects toolcall_start with empty delta + toolName and drops raw toolcall_delta JSON argument chunks", () => {
+		expect(
+			projectSessionEvent("a1", {
+				type: "message_update",
+				message: { id: "m1", timestamp: 100 },
+				assistantMessageEvent: {
+					type: "toolcall_start",
+					contentIndex: 1,
+					partial: { content: [{ type: "text", text: "" }, { type: "toolCall", name: "edit" }] },
+				},
+			} as never),
+		).toEqual({
+			type: "message_update",
+			agentId: "a1",
+			messageId: "m1",
+			contentIndex: 1,
+			kind: "toolcall_start",
+			delta: "",
+			toolName: "edit",
+		});
+
+		expect(
+			projectSessionEvent("a1", {
+				type: "message_update",
+				message: { id: "m1", timestamp: 100 },
+				assistantMessageEvent: {
+					type: "toolcall_delta",
+					contentIndex: 1,
+					delta: '{"path":"src/index.ts","oldText":"abc"}',
+				},
+			} as never),
+		).toBeUndefined();
+
+		expect(
+			projectSessionEvent("a1", {
+				type: "message_update",
+				message: { id: "m1", timestamp: 100 },
+				assistantMessageEvent: {
+					type: "text_delta",
+					contentIndex: 0,
+					delta: "Checking file",
+				},
+			} as never),
+		).toEqual({
+			type: "message_update",
+			agentId: "a1",
+			messageId: "m1",
+			contentIndex: 0,
+			kind: "text_delta",
+			delta: "Checking file",
+		});
+	});
+
 	it("restores persisted telemetry snapshot cleanly on wake/rebind and continues accumulating turns", () => {
 		let now = 20_000;
 		const tracker = new AgentTelemetryTracker({

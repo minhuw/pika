@@ -117,10 +117,18 @@ export interface RtcHelperInstallResult {
 	error?: string;
 }
 
+export type LocalNodeLinkState = "connecting" | "online" | "offline" | "disabled";
+
 export interface LocalNodeStatus {
 	installed: boolean;
 	running: boolean;
 	pid?: number;
+	daemonVersion?: string;
+	daemonBuildNumber?: number;
+	linkState?: LocalNodeLinkState;
+	linkUrl?: string;
+	linkError?: string;
+	linkSince?: number;
 	nodeHome: string;
 	platform: LocalNodeServicePlatform;
 	servicePath?: string;

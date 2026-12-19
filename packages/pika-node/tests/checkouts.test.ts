@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { checkoutId, Checkouts, listOf, parseWorktrees, place, worktreeSlug, worktreeTarget, type CheckoutList } from "../src/checkouts.ts";
+import { checkoutId, Checkouts, isInternalOrchestrationWorktree, listOf, parseWorktrees, place, worktreeSlug, worktreeTarget, type CheckoutList } from "../src/checkouts.ts";
 import { isCheckout, LIMITS, type Checkout } from "@pika/protocol/protocol";
 import { loadConfig, saveConfig, type Config } from "../src/store.ts";
 import { errorCode, git, tempHome, until } from "./support.ts";
@@ -89,6 +89,18 @@ describe("pure helpers", () => {
         expect(cut.truncated).toBe(true);
         expect(JSON.stringify(cut).length).toBeLessThan(LIMITS.maxRecordBytes);
         expect(listOf([named("a", "/a")])).toMatchObject({ truncated: false });
+    });
+
+    it("identifies internal orchestration worktrees under <commonDir>/herder/worktrees and pika/worker/* branches", () => {
+        expect(isInternalOrchestrationWorktree({ path: "/w/repo/.git/herder/worktrees/workers/w-7-3795b7", branch: "pika/worker/w-7-3795b7", isMain: false }, "/w/repo/.git")).toBe(true);
+        expect(isInternalOrchestrationWorktree({ path: "/w/repo/.git/herder/worktrees/run-1/ro-abcdef123456", isMain: false }, "/w/repo/.git")).toBe(true);
+        expect(isInternalOrchestrationWorktree({ path: "/w/bare.git/herder/worktrees/run-1/rw-0", isMain: false }, "/w/bare.git")).toBe(true);
+        expect(isInternalOrchestrationWorktree({ path: "/w/other-path", branch: "pika/worker/w-9-008f0b", isMain: false }, "/w/repo/.git")).toBe(true);
+        // Never hides main worktree or user-created worktrees (even inside `.worktrees/`).
+        expect(isInternalOrchestrationWorktree({ path: "/w/repo", branch: "main", isMain: true }, "/w/repo/.git")).toBe(false);
+        expect(isInternalOrchestrationWorktree({ path: "/w/repo", branch: "pika/worker/weird-main", isMain: true }, "/w/repo/.git")).toBe(false);
+        expect(isInternalOrchestrationWorktree({ path: "/w/repo-feat", branch: "feat/login", isMain: false }, "/w/repo/.git")).toBe(false);
+        expect(isInternalOrchestrationWorktree({ path: "/w/repo/.worktrees/swarm-audit", branch: "swarm/audit", isMain: false }, "/w/repo/.git")).toBe(false);
     });
 });
 
@@ -312,5 +324,20 @@ describe("Checkouts", () => {
         mkdirSync(join(r, ".pi", "pika"), { recursive: true });
         writeFileSync(join(r, ".pi", "pika", "project.json"), JSON.stringify({ project: "seen" }));
         await until(() => scans.slice(named).some(s => s.changed && byPath(s.list, r)?.project === "seen"), 10_000, "project.json noticed");
+    });
+
+    it("excludes ephemeral internal orchestration worktrees (.git/herder/worktrees and pika/worker/*) from checkout scans", async () => {
+        const r = repo(join(base, "orch-filter"));
+        const workerPath = join(r, ".git", "herder", "worktrees", "workers", "w-7-3795b7");
+        const herderSlotPath = join(r, ".git", "herder", "worktrees", "run-1", "ro-0123456789ab");
+        const userWorktreePath = join(base, "orch-filter-feat");
+        git(r, "worktree", "add", "-q", "-b", "pika/worker/w-7-3795b7", workerPath);
+        git(r, "worktree", "add", "-q", "--detach", herderSlotPath);
+        git(r, "worktree", "add", "-q", "-b", "feat/ui", userWorktreePath);
+        config = { version: 1, roots: [], checkouts: [r] };
+        await checkouts.scan();
+        const found = byPath(checkouts.list, r)!;
+        expect(found.worktrees.map((w) => w.branch)).toEqual(["main", "feat/ui"]);
+        expect(found.worktrees.map((w) => w.path)).toEqual([r, realpathSync(userWorktreePath)]);
     });
 });

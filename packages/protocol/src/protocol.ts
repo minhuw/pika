@@ -1278,7 +1278,7 @@ export interface AgentCommandResponse { command: string; data?: Record<string, u
 
 const agentEventVariants = {
 	message_update: s.obj(
-		{ agentId: id, messageId: safeId, contentIndex: int(0), kind: label(64), delta: str(LIMITS.maxAgentEventBytes) },
+		{ agentId: id, messageId: safeId, contentIndex: int(0), kind: label(64), delta: str(LIMITS.maxAgentEventBytes), toolName: s.opt(label(128)) },
 		// Delta-only invariant (RFC-004 §3.2): forbid full `message` echoes.
 		{ rawCheck: v => data(v, "message") === undefined },
 	),

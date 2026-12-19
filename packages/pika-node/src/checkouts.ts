@@ -140,6 +140,24 @@ export const worktreeTarget = (main: string, name: string, location?: string): s
 /** Whether `path` is `dir` or lies inside it. */
 export const inside = (path: string, dir: string): boolean => path === dir || path.startsWith(dir.endsWith(sep) ? dir : dir + sep);
 
+const INTERNAL_HERDER_WORKTREE_RE = /(?:^|\/)\.git\/herder\/worktrees(?:\/|$)/;
+
+/**
+ * Whether a git worktree is an ephemeral internal orchestration slot (Herder pooled `ro-*`/`rw-*` or
+ * isolated subagent worker worktree under `<git-common-dir>/herder/worktrees/` or branch `pika/worker/*`).
+ * Never matches the main worktree or user-created worktrees.
+ */
+export function isInternalOrchestrationWorktree(
+    worktree: Pick<Worktree, "path" | "branch" | "isMain">,
+    commonDir?: string,
+): boolean {
+    if (worktree.isMain) return false;
+    if (worktree.branch?.startsWith("pika/worker/")) return true;
+    if (commonDir && inside(worktree.path, join(commonDir, "herder", "worktrees"))) return true;
+    const normalizedPath = worktree.path.replace(/\\/g, "/");
+    return INTERNAL_HERDER_WORKTREE_RE.test(normalizedPath);
+}
+
 export interface Placement { checkoutId: string; worktreePath: string }
 
 /**
@@ -257,8 +275,9 @@ async function gitCheckout(commonDir: string, at: string, source: Checkout["sour
         try { return { ...worktree, path: await realpath(worktree.path) }; }
         catch { return worktree; }
     }));
-    const worktrees = all.slice(0, LIMITS.maxWorktrees);
-    const main = all.find(worktree => worktree.isMain);
+    const visible = all.filter(worktree => !isInternalOrchestrationWorktree(worktree, commonDir));
+    const worktrees = visible.slice(0, LIMITS.maxWorktrees);
+    const main = visible.find(worktree => worktree.isMain) ?? all.find(worktree => worktree.isMain);
     // The rules of resolveRepository (extensions/pika/repository.ts): `project.json` lives in the main checkout, the
     // common dir's parent for a `.git` dir.
     const checkoutDir = win32.basename(commonDir) === ".git" ? dirname(commonDir) : undefined;
@@ -288,7 +307,7 @@ async function gitCheckout(commonDir: string, at: string, source: Checkout["sour
         ...(info.repository ? { repository: info.repository } : {}),
         project, name: name ?? project, ...(name ? { named: true as const } : {}),
         source, settings: config.checkoutSettings?.[id] ?? {}, worktrees,
-        ...(all.length > worktrees.length ? { truncated: true as const } : {}),
+        ...(visible.length > worktrees.length ? { truncated: true as const } : {}),
     };
     return { checkout, watch };
 }

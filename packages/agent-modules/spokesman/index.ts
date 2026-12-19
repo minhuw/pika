@@ -175,7 +175,7 @@ export function buildSpokesmanPrompt(input: SpokesmanPromptInput): { systemPromp
 		"1. Answer the user's latest request directly in the opening sentence.",
 		"2. State clearly what was done, the outcome, where changes or evidence live, and any next step or caveat.",
 		"3. Ground your explanation in the [Work record] so internal labels, shorthand, or tool outputs are explained plainly.",
-		"4. Keep all fenced code blocks, inline code, identifiers, commands, file paths, line numbers, URLs, and exact numbers accurate and unchanged.",
+		"4. Keep all fenced code blocks, inline code, identifiers, commands, file paths, clickable `file://` file links (e.g. `[basename](file:///abs/path#L10-L20)`), line numbers, URLs, and exact numbers accurate; wrap code identifiers, commands, CLI flags, config keys, env vars, and versions in inline backticks while keeping web URLs out of backticks.",
 		"5. Do not invent facts, tool runs, or file edits not supported by the [Work record] or draft response.",
 		`6. ${languageRule}`,
 		"7. Output ONLY the rewritten response with no preamble, meta-commentary, or wrapper tags.",

@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
+import { buildFormattingPromptSection, createFormattingPromptExtension } from "../src/agent-host.ts";
 import { Daemon, type Peer } from "../src/daemon.ts";
 import { ensureDirs } from "../src/paths.ts";
 import { LIMITS, utf8Length, type NodeMessage, type Snapshot, type TerminalInfo } from "@pika/protocol/protocol";
@@ -285,4 +286,28 @@ describe("backpressure", () => {
         expect(slow.outputs(id)[0]!.seq).toBe(resync.snapshot.outputSequence + 1);
         daemon.handle(fast, { type: "term.kill", id: "k", terminalId: id, signal: "SIGKILL" });
     }, 60_000);
+});
+
+describe("formatting prompt section", () => {
+    it("pins static inline-code and file:// link formatting rules on before_agent_start", () => {
+        const handlers: Record<string, (event: { systemPromptOptions?: { sections?: Record<string, string> } }) => void> = {};
+        const fakePi = {
+            on: (name: string, fn: (event: { systemPromptOptions?: { sections?: Record<string, string> } }) => void) => {
+                handlers[name] = fn;
+            },
+        };
+        createFormattingPromptExtension({ includeFileLinks: true })(fakePi as never);
+        const first: { systemPromptOptions: { sections: Record<string, string> } } = { systemPromptOptions: { sections: {} } };
+        const second: { systemPromptOptions: { sections: Record<string, string> } } = { systemPromptOptions: { sections: {} } };
+        handlers.before_agent_start!(first);
+        handlers.before_agent_start!(second);
+        expect(first.systemPromptOptions.sections.formatting).toBe(buildFormattingPromptSection({ includeFileLinks: true }));
+        expect(second.systemPromptOptions.sections.formatting).toBe(first.systemPromptOptions.sections.formatting);
+        expect(first.systemPromptOptions.sections.formatting).toContain("inline backticks");
+        expect(first.systemPromptOptions.sections.formatting).toContain("file://");
+
+        const convSection = buildFormattingPromptSection({ includeFileLinks: false });
+        expect(convSection).toContain("inline backticks");
+        expect(convSection).not.toContain("file://");
+    });
 });
