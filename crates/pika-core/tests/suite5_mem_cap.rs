@@ -33,7 +33,7 @@ use pika_core::pjl::{PJL_MAX_LINE_BYTES, StreamingPjlWriter};
 use pika_core::pjl_cursor::{PjlFrameCursor, stream_pinned_lines};
 use pika_core::pricing::PriceTable;
 use pika_core::read_pin::{ReadPin, ReadScope as PinReadScope, stream_two_pass_redacted_session};
-use pika_core::redact::{RULES_VERSION, Scope};
+use pika_core::redact::{RULES_VERSION, PikaScope};
 use pika_core::seal::{MAX_SEAL_SLICE_BYTES, SealOutcome, seal_stream};
 use pika_core::search_index::codec::{SplitInputDoc, write_split_triplet};
 use pika_core::search_index::{
@@ -654,7 +654,7 @@ fn single_32mib_jsonl_line_extract_and_redact_under_4mib_scanner_overhead() {
                 assert!(!doc.scrubbed_text.contains(ticket));
             }
 
-            let mut scope = Scope::new();
+            let mut scope = PikaScope::new();
             scope.discover(&big_line).unwrap();
             let mut sink = StreamingLeakCheckSink::new(needles.clone());
             scope

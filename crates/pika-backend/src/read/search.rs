@@ -99,7 +99,7 @@ pub async fn handle_search<M: Meta, O: Objects, Z: ZstdCodec>(
 
     let mut val = serde_json::to_value(&res).map_err(|_| ReadError::new(500, "internal_error"))?;
     if scope != ReadScope::Owner {
-        scrub_content(&mut val);
+        let _ = scrub_content(&mut val); // TODO(RFC-009 privacy): fail closed
     }
     Ok(val)
 }

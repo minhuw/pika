@@ -1451,7 +1451,7 @@ fn plan_object_key_renames(s: &str, obj_start: usize, known: &Known) -> Option<V
     let bytes = s.as_bytes();
     let mut i = obj_start + 1;
     let mut kbuf = String::new();
-    let mut dummy = Known::default();
+    let mut dummy = known.scratch();
     loop {
         json_blanks(s, &mut i);
         match bytes.get(i) {
@@ -1549,7 +1549,7 @@ fn stream_scrub_json_value(
                         write_bytes(out, raw_token)
                     };
                 }
-                let mut dummy = Known::default();
+                let mut dummy = known.scratch();
                 let found = find(scratch, &mut dummy);
                 if secret_field(key, scratch) {
                     if field_reference(scratch) && !found.redacts() {
@@ -2094,7 +2094,7 @@ pub(super) fn stream_scrub_json_line_into(
             out,
         )
     } else if line.len() <= STREAM_SMALL_STRING_BYTES {
-        let mut dummy = Known::default();
+        let mut dummy = known.scratch();
         let found = find(line, &mut dummy);
         match apply(line, &found, known) {
             Some(scrubbed) => write_json_quoted(&scrubbed, out),
