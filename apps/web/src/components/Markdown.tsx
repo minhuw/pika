@@ -199,6 +199,29 @@ function rehypeHighlightMentions() {
 export const REMARK_PLUGINS = [remarkGfm];
 export const REHYPE_MENTIONS = [rehypeHighlightMentions];
 
+const STREAMING_FILE_SCHEME = "pika-streaming-file://";
+const STREAMING_LINK_SCHEME = "pika-streaming-link://";
+
+function StreamingPendingFileLink({ href, children }: { href: string; children: ReactNode }) {
+	const rawLabel = (() => {
+		try {
+			return decodeURIComponent(href.slice(STREAMING_FILE_SCHEME.length));
+		} catch {
+			return href.slice(STREAMING_FILE_SCHEME.length);
+		}
+	})();
+	const isDir = rawLabel.endsWith("/");
+	const iconPath = rawLabel.replace(/:\d+(?:-\d+)?$/, "").replace(/\/+$/, "") || rawLabel;
+	return (
+		<span className="file-ref-link opacity-90" data-streaming-file-link={iconPath}>
+			<FileTypeIcon path={iconPath} isDir={isDir} size={14} />
+			<LinkAncestryContext.Provider value="file">
+				<span className="file-ref-label">{children || rawLabel}</span>
+			</LinkAncestryContext.Provider>
+		</span>
+	);
+}
+
 export const markdownUrlTransform: UrlTransform = (url, key, node) => {
 	if (key === "src" && node.tagName === "img") {
 		const classified = classifyImageSrc(url);
@@ -207,6 +230,9 @@ export const markdownUrlTransform: UrlTransform = (url, key, node) => {
 		return "";
 	}
 	if (key === "href" && node.tagName === "a") {
+		if (url.startsWith(STREAMING_FILE_SCHEME) || url.startsWith(STREAMING_LINK_SCHEME)) {
+			return url;
+		}
 		const fileLink = parseFileLinkHref(url);
 		if (fileLink) return fileLink.href;
 	}
@@ -225,6 +251,16 @@ function createMarkdownComponents(streaming: boolean): Components {
 			return <InlineCodeChip>{children}</InlineCodeChip>;
 		},
 		a: ({ href, children }) => {
+			if (href?.startsWith(STREAMING_FILE_SCHEME)) {
+				return <StreamingPendingFileLink href={href}>{children}</StreamingPendingFileLink>;
+			}
+			if (href?.startsWith(STREAMING_LINK_SCHEME)) {
+				return (
+					<span className="text-blue/80 underline decoration-blue/30 underline-offset-[3px]" data-streaming-link="">
+						{children}
+					</span>
+				);
+			}
 			const fileLink = parseFileLinkHref(href);
 			if (fileLink) return <MarkdownFileLink parsed={fileLink}>{children}</MarkdownFileLink>;
 			return (

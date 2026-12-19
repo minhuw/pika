@@ -1209,6 +1209,24 @@
 	animation: pika-cursor-breath 920ms ease-in-out infinite;
 }
 
+/* Inline streaming caret placed inside the active tail text container so finishing never shifts height. */
+.prose-pika[data-streaming-cursor="true"] > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+.prose-pika[data-streaming-cursor="true"] > :is(ul, ol):last-child > li:last-child:not(:has(> ul, > ol, > p))::after,
+.prose-pika[data-streaming-cursor="true"] > :is(ul, ol):last-child > li:last-child > p:last-child::after,
+.prose-pika[data-streaming-cursor="true"] > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child:not(:has(> p))::after,
+.prose-pika[data-streaming-cursor="true"] > blockquote:last-child > p:last-child::after {
+	content: "";
+	display: inline-block;
+	width: 1.5px;
+	height: 1em;
+	margin-left: 2px;
+	vertical-align: -0.14em;
+	border-radius: 1px;
+	background-color: color-mix(in oklab, var(--color-ink) 65%, transparent);
+	animation: pika-cursor-breath 920ms ease-in-out infinite;
+	pointer-events: none;
+}
+
 @keyframes pika-val-roll {
 	from {
 		opacity: 0.45;
@@ -1276,6 +1294,11 @@
 	.pika-rollback-nudge,
 	.pika-hairline-sweep::after,
 	.pika-stream-cursor,
+	.prose-pika[data-streaming-cursor="true"] > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+	.prose-pika[data-streaming-cursor="true"] > :is(ul, ol):last-child > li:last-child:not(:has(> ul, > ol, > p))::after,
+	.prose-pika[data-streaming-cursor="true"] > :is(ul, ol):last-child > li:last-child > p:last-child::after,
+	.prose-pika[data-streaming-cursor="true"] > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child:not(:has(> p))::after,
+	.prose-pika[data-streaming-cursor="true"] > blockquote:last-child > p:last-child::after,
 	.pika-val-roll,
 	.pika-restore-wash {
 		animation: none;
@@ -1288,8 +1311,13 @@
 		opacity: 0.45;
 		will-change: auto;
 	}
-	.pika-stream-cursor {
-		opacity: 0.5;
+	.pika-stream-cursor,
+	.prose-pika[data-streaming-cursor="true"] > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+	.prose-pika[data-streaming-cursor="true"] > :is(ul, ol):last-child > li:last-child:not(:has(> ul, > ol, > p))::after,
+	.prose-pika[data-streaming-cursor="true"] > :is(ul, ol):last-child > li:last-child > p:last-child::after,
+	.prose-pika[data-streaming-cursor="true"] > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child:not(:has(> p))::after,
+	.prose-pika[data-streaming-cursor="true"] > blockquote:last-child > p:last-child::after {
+		opacity: 0.45;
 	}
 	.surface-composer {
 		transition: none;

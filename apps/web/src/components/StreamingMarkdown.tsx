@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
+import { parseInlineFileRef } from "./FileTypeIcon";
 import {
 	REHYPE_MENTIONS,
 	REMARK_PLUGINS,
@@ -168,27 +169,31 @@ function isListItemLine(line: string, allowDeepIndent = false): boolean {
 	return false;
 }
 
-function isTableDelimiterLine(line: string): boolean {
+function countTableDelimiterColumns(line: string): number {
 	const trimmed = line.trim();
-	if (trimmed.length === 0 || !trimmed.includes("|") || !trimmed.includes("-")) return false;
+	if (trimmed.length === 0 || !trimmed.includes("|") || !trimmed.includes("-")) return 0;
 	const inner = trimmed.replace(/^\|/, "").replace(/\|$/, "");
-	if (inner.length === 0) return false;
+	if (inner.length === 0) return 0;
 	const cells = inner.split("|");
 	let dashCells = 0;
 	for (const cell of cells) {
 		const c = cell.trim();
-		if (c.length === 0) return false;
+		if (c.length === 0) return 0;
 		let start = 0;
 		let end = c.length;
 		if (c.charCodeAt(start) === 58) start++; // :
 		if (end > start && c.charCodeAt(end - 1) === 58) end--; // :
-		if (end <= start) return false;
+		if (end <= start) return 0;
 		for (let i = start; i < end; i++) {
-			if (c.charCodeAt(i) !== 45) return false; // -
+			if (c.charCodeAt(i) !== 45) return 0; // -
 		}
 		dashCells++;
 	}
-	return dashCells > 0;
+	return dashCells;
+}
+
+function isTableDelimiterLine(line: string): boolean {
+	return countTableDelimiterColumns(line) > 0;
 }
 
 function isIndentedContinuation(line: string): boolean {
@@ -449,20 +454,87 @@ export interface SmoothStreamOptions {
 	reducedMotion?: boolean;
 }
 
-const FAST_BACKLOG_THRESHOLD = 120;
-const FAST_BACKLOG_RATE = 0.3;
-const STEADY_RATE = 0.16;
-const MAX_VISUAL_LAG_MS = 120;
+const FAST_BACKLOG_THRESHOLD = 160;
+const STEADY_DRAIN_MS = 145;
+const FAST_DRAIN_TARGET_MS = 85;
+const MAX_VISUAL_LAG_MS = 150;
 const FAST_DRAIN_MS = 80;
 const FRAME_UNIT_MS = 16.6667;
+const MIN_CHARS_PER_MS = 0.035;
 const WORD_SNAP_LIMIT = 8;
+const MAX_INVISIBLE_LINK_URL_SKIP = 320;
 
 function isWordBoundaryChar(code: number): boolean {
-	return code === 32 || code === 9 || code === 10 || code === 13 || code === 44 || code === 46 || code === 59 || code === 58;
+	return (
+		code === 32 ||
+		code === 9 ||
+		code === 10 ||
+		code === 13 ||
+		code === 44 ||
+		code === 46 ||
+		code === 59 ||
+		code === 58 ||
+		code === 33 ||
+		code === 63
+	);
 }
 
-/** Avoids splitting UTF-16 surrogate pairs and snaps short distances to word/whitespace boundaries. */
-function alignRevealIndex(text: string, minIndex: number, candidate: number): number {
+/** CJK ideographs, kana, hangul, and full-width CJK punctuation act as natural reveal boundaries. */
+function isCjkOrFullWidthBoundary(code: number): boolean {
+	return (
+		(code >= 0x3000 && code <= 0x303f) || // CJK symbols & punctuation
+		(code >= 0x3040 && code <= 0x30ff) || // Hiragana & Katakana
+		(code >= 0x3400 && code <= 0x4dbf) || // CJK Extension A
+		(code >= 0x4e00 && code <= 0x9fff) || // CJK Unified Ideographs
+		(code >= 0xac00 && code <= 0xd7af) || // Hangul Syllables
+		(code >= 0xff00 && code <= 0xff60) // Full-width ASCII & punctuation
+	);
+}
+
+/**
+ * If `index` lands inside a complete Markdown link URL `](url)` already present in `text`,
+ * jumps straight past the closing `)` so invisible URL characters (e.g. long `file://` paths)
+ * never stall the visible typing cadence.
+ */
+function skipCompleteMarkdownLinkUrl(text: string, index: number): number {
+	const len = text.length;
+	if (index <= 2 || index >= len) return index;
+
+	// Scan backward on the same line for `](` without hitting `)` or `\n` first.
+	const backFloor = Math.max(0, index - MAX_INVISIBLE_LINK_URL_SKIP);
+	let openParen = -1;
+	for (let i = index - 1; i >= backFloor; i--) {
+		const ch = text.charCodeAt(i);
+		if (ch === 10 || ch === 13 || ch === 41) break; // \n, \r, )
+		if (ch === 40 && i > 0 && text.charCodeAt(i - 1) === 93) {
+			// Found `](`
+			openParen = i;
+			break;
+		}
+	}
+	if (openParen === -1) return index;
+
+	// Scan forward on the same line for matching `)`.
+	const fwdCeil = Math.min(len, openParen + MAX_INVISIBLE_LINK_URL_SKIP);
+	let depth = 1;
+	for (let i = openParen + 1; i < fwdCeil; i++) {
+		const ch = text.charCodeAt(i);
+		if (ch === 10 || ch === 13) return index;
+		if (ch === 40) depth++;
+		else if (ch === 41) {
+			depth--;
+			if (depth === 0) return i + 1;
+		}
+	}
+	return index;
+}
+
+/**
+ * Aligns a candidate reveal index so streaming never tears UTF-16 surrogates, Markdown paired
+ * delimiters (`**`, `~~`), invisible `](url)` spans, or mid-syllable Latin words, while letting
+ * CJK text glide naturally character-by-character.
+ */
+export function alignRevealIndex(text: string, minIndex: number, candidate: number): number {
 	const len = text.length;
 	let next = Math.max(minIndex, Math.min(len, candidate));
 	if (next >= len) return len;
@@ -474,17 +546,325 @@ function alignRevealIndex(text: string, minIndex: number, candidate: number): nu
 	}
 	if (next >= len) return len;
 
-	// If already right after whitespace/punctuation, stop cleanly.
-	if (isWordBoundaryChar(text.charCodeAt(next - 1))) return next;
+	// Skip complete invisible Markdown link URLs `](...)` in zero frames.
+	const afterLink = skipCompleteMarkdownLinkUrl(text, next);
+	if (afterLink !== next) return afterLink;
 
-	// Look ahead a few characters for a clean word/newline boundary so words do not tear mid-syllable.
+	// Never stop mid-pair on `**` or `~~`, or right after a backslash escape.
+	const lastCode = text.charCodeAt(next - 1);
+	const currCode = text.charCodeAt(next);
+	if ((lastCode === 42 && currCode === 42) || (lastCode === 126 && currCode === 126) || lastCode === 92) {
+		next++;
+		if (next >= len) return len;
+	}
+
+	const settledPrev = text.charCodeAt(next - 1);
+	if (isWordBoundaryChar(settledPrev) || isCjkOrFullWidthBoundary(settledPrev)) {
+		return next;
+	}
+	if (isCjkOrFullWidthBoundary(text.charCodeAt(next))) {
+		return next;
+	}
+
+	// Look ahead a few characters for a clean Latin word/newline/CJK boundary so words do not tear mid-syllable.
 	const limit = Math.min(len, next + WORD_SNAP_LIMIT);
 	for (let i = next; i < limit; i++) {
-		if (isWordBoundaryChar(text.charCodeAt(i))) {
+		const code = text.charCodeAt(i);
+		if (isWordBoundaryChar(code)) {
 			return i + 1;
+		}
+		if (isCjkOrFullWidthBoundary(code)) {
+			return i;
 		}
 	}
 	return next;
+}
+
+interface InlineMarker {
+	readonly marker: "**" | "~~" | "*";
+	readonly start: number;
+	readonly contentStart: number;
+}
+
+function isWhitespaceCode(code: number): boolean {
+	return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+function isAsciiWordCode(code: number): boolean {
+	return (
+		(code >= 48 && code <= 57) || // 0-9
+		(code >= 65 && code <= 90) || // A-Z
+		(code >= 97 && code <= 122) || // a-z
+		code === 95 // _
+	);
+}
+
+function countPipeColumns(headerLine: string): number {
+	const trimmed = headerLine.trim();
+	if (!trimmed.startsWith("|")) return 0;
+	const inner = trimmed.replace(/^\|/, "").replace(/\|$/, "");
+	if (!inner.includes("|")) return 0;
+	const cells = inner.split("|");
+	return cells.length >= 2 && cells.some((cell) => cell.trim().length > 0) ? cells.length : 0;
+}
+
+/**
+ * Heals incomplete Markdown syntax in the single active tail block while streaming so raw tokens
+ * (`**`, `` ` ``, `[file](file:///...`, partial tables, partial fence openings/closings) never
+ * flash and snap layout backward. Never mutates completed blocks (`[0..k-2]`).
+ */
+export function healStreamingMarkdownTail(raw: string, kind: MarkdownBlockKind): string {
+	if (raw.length === 0) return raw;
+
+	// 1. Unclosed fenced code block: stabilize opening header line and strip partial closing fence ticks.
+	if (kind === "fence") {
+		const firstNl = raw.indexOf("\n");
+		const openingLine = firstNl === -1 ? raw : raw.slice(0, firstNl);
+		const fence = matchFenceOpen(openingLine);
+		if (!fence) return raw;
+		if (firstNl === -1) {
+			// Opening fence info line only (e.g. "```ts"): add newline so CodeBlock frame appears immediately.
+			return `${raw}\n`;
+		}
+		const lastNl = raw.lastIndexOf("\n");
+		const tailLine = raw.slice(lastNl + 1);
+		const trimmedTail = tailLine.trim();
+		if (trimmedTail.length > 0 && trimmedTail.length < fence.length) {
+			let allFenceChar = true;
+			for (let i = 0; i < trimmedTail.length; i++) {
+				if (trimmedTail[i] !== fence.char) {
+					allFenceChar = false;
+					break;
+				}
+			}
+			if (allFenceChar && countLeadingSpaces(tailLine) <= 3) {
+				return raw.slice(0, lastNl);
+			}
+		}
+		return raw;
+	}
+
+	let text = raw;
+
+	// 2. Partial GFM table delimiter line right under a pipe-framed header row.
+	if (kind === "paragraph" || kind === "table") {
+		const lastNl = text.lastIndexOf("\n");
+		if (lastNl !== -1) {
+			const tailLine = text.slice(lastNl + 1);
+			const prevNl = text.lastIndexOf("\n", lastNl - 1);
+			const prevLine = text.slice(prevNl + 1, lastNl);
+			const headerCols = countPipeColumns(prevLine);
+			if (
+				headerCols >= 2 &&
+				tailLine.trim().length > 0 &&
+				/^\s*\|[\s|:-]*$/.test(tailLine) &&
+				countTableDelimiterColumns(tailLine) !== headerCols
+			) {
+				const syntheticDelim = `| ${Array.from({ length: headerCols }, () => "---").join(" | ")} |`;
+				return `${text.slice(0, lastNl + 1)}${syntheticDelim}`;
+			}
+		}
+	}
+
+	// 3. Partial opening fence ticks alone on the final line (e.g. "\n``" right before "```").
+	const lastNewline = text.lastIndexOf("\n");
+	const trailingLine = lastNewline === -1 ? text : text.slice(lastNewline + 1);
+	if (/^\s{0,3}(?:`{1,2}|~{1,2})$/.test(trailingLine)) {
+		text = lastNewline === -1 ? "" : text.slice(0, lastNewline);
+		if (text.length === 0) return "";
+	}
+
+	// 4. Single-pass inline scanner for code spans, incomplete links/images, and bold/italic/strike.
+	const len = text.length;
+	let i = 0;
+	let openCodeTicks = 0;
+	let openCodeStart = -1;
+	let openCodeContentStart = -1;
+	const stack: InlineMarker[] = [];
+	let pendingLinkPatch: { replaceFrom: number; replacement: string } | null = null;
+	let atLineStart = true;
+
+	while (i < len) {
+		const ch = text[i]!;
+
+		if (ch === "\n") {
+			atLineStart = true;
+			i++;
+			continue;
+		}
+		if (atLineStart && (ch === " " || ch === "\t")) {
+			i++;
+			continue;
+		}
+		const wasAtLineStart = atLineStart;
+		atLineStart = false;
+
+		// Backtick code spans take precedence over all other inline syntax.
+		if (ch === "`") {
+			let runEnd = i;
+			while (runEnd < len && text[runEnd] === "`") runEnd++;
+			const runLen = runEnd - i;
+			if (openCodeTicks === 0) {
+				openCodeTicks = runLen;
+				openCodeStart = i;
+				openCodeContentStart = runEnd;
+			} else if (runLen === openCodeTicks) {
+				openCodeTicks = 0;
+				openCodeStart = -1;
+				openCodeContentStart = -1;
+			}
+			i = runEnd;
+			continue;
+		}
+
+		if (openCodeTicks > 0) {
+			i++;
+			continue;
+		}
+
+		// Skip escaped characters.
+		if (ch === "\\" && i + 1 < len) {
+			i += 2;
+			continue;
+		}
+
+		// Markdown link or image: `[label](url)` or `![alt](url)`.
+		if (ch === "[" || (ch === "!" && text[i + 1] === "[")) {
+			const isImage = ch === "!";
+			const openBracket = isImage ? i + 1 : i;
+			let closeBracket = -1;
+			let scan = openBracket + 1;
+			while (scan < len) {
+				const c = text[scan]!;
+				if (c === "\n" || c === "[") break;
+				if (c === "\\" && scan + 1 < len) {
+					scan += 2;
+					continue;
+				}
+				if (c === "]") {
+					closeBracket = scan;
+					break;
+				}
+				scan++;
+			}
+
+			if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
+				const urlStart = closeBracket + 2;
+				let depth = 1;
+				let closeParen = -1;
+				for (let p = urlStart; p < len; p++) {
+					const pc = text[p]!;
+					if (pc === "\n") break;
+					if (pc === "\\" && p + 1 < len) {
+						p++;
+						continue;
+					}
+					if (pc === "(") depth++;
+					else if (pc === ")") {
+						depth--;
+						if (depth === 0) {
+							closeParen = p;
+							break;
+						}
+					}
+				}
+				if (closeParen !== -1) {
+					i = closeParen + 1;
+					continue;
+				}
+				// Incomplete link/image reaching EOF on the same line.
+				if (text.indexOf("\n", urlStart) === -1) {
+					const label = text.slice(openBracket + 1, closeBracket);
+					const partialUrl = text.slice(urlStart);
+					if (isImage) {
+						pendingLinkPatch = { replaceFrom: i, replacement: "" };
+					} else if (label.length > 0) {
+						const looksLikeFile =
+							partialUrl.startsWith("file:") ||
+							(partialUrl.length > 0 && "file://".startsWith(partialUrl) && Boolean(parseInlineFileRef(label)));
+						const syntheticHref = looksLikeFile
+							? `pika-streaming-file://${encodeURIComponent(label)}`
+							: "pika-streaming-link://pending";
+						pendingLinkPatch = { replaceFrom: i, replacement: `[${label}](${syntheticHref})` };
+					}
+					break;
+				}
+			}
+			i++;
+			continue;
+		}
+
+		// Paired `**` (bold) and `~~` (strikethrough).
+		if ((ch === "*" && text[i + 1] === "*") || (ch === "~" && text[i + 1] === "~")) {
+			const marker: "**" | "~~" = ch === "*" ? "**" : "~~";
+			const topIdx = stack.findLastIndex((entry) => entry.marker === marker);
+			if (topIdx !== -1) {
+				stack.splice(topIdx, 1);
+			} else {
+				stack.push({ marker, start: i, contentStart: i + 2 });
+			}
+			i += 2;
+			continue;
+		}
+
+		// Single `*` italic (ignoring list bullets at line start and arithmetic like `a * b`).
+		if (ch === "*") {
+			const nextChar = text[i + 1];
+			if (wasAtLineStart && (nextChar === undefined || nextChar === " " || nextChar === "\t")) {
+				i++;
+				continue;
+			}
+			const prevCode = i > 0 ? text.charCodeAt(i - 1) : 32;
+			const nextCode = nextChar !== undefined ? text.charCodeAt(i + 1) : 32;
+			const topIdx = stack.findLastIndex((entry) => entry.marker === "*");
+			if (topIdx !== -1 && !isWhitespaceCode(prevCode)) {
+				stack.splice(topIdx, 1);
+			} else if (topIdx === -1 && nextChar !== undefined && !isWhitespaceCode(nextCode) && !isAsciiWordCode(prevCode)) {
+				stack.push({ marker: "*", start: i, contentStart: i + 1 });
+			}
+			i++;
+			continue;
+		}
+
+		i++;
+	}
+
+	let out = pendingLinkPatch ? `${text.slice(0, pendingLinkPatch.replaceFrom)}${pendingLinkPatch.replacement}` : text;
+
+	// Close or strip trailing unclosed inline code span.
+	if (openCodeTicks > 0) {
+		if (openCodeContentStart >= out.length) {
+			out = out.slice(0, openCodeStart);
+		} else {
+			out += "`".repeat(openCodeTicks);
+		}
+	}
+
+	// Trim any dangling freshly opened formatting markers with zero content characters after them.
+	while (stack.length > 0) {
+		const top = stack[stack.length - 1]!;
+		if (top.start <= out.length && out.slice(top.contentStart).trim().length === 0) {
+			out = out.slice(0, top.start);
+			stack.pop();
+		} else {
+			break;
+		}
+	}
+
+	// Close remaining open formatting markers in LIFO order before trailing horizontal whitespace
+	// (CommonMark §6.2 forbids right-flanking delimiters preceded by spaces).
+	if (stack.length > 0) {
+		const closing = stack
+			.slice()
+			.reverse()
+			.map((entry) => entry.marker)
+			.join("");
+		const trailingWs = /[ \t]+$/.exec(out)?.[0] ?? "";
+		const core = trailingWs ? out.slice(0, out.length - trailingWs.length) : out;
+		out = `${core}${closing}${trailingWs}`;
+	}
+
+	return out;
 }
 
 function readReducedMotion(): boolean {
@@ -506,8 +886,10 @@ function prefixSample(text: string, len: number): string {
 }
 
 /**
- * Decouples bursty 100-300ms relay chunks from visual cadence via an adaptive rAF cursor.
- * - Steady rate `0.16`, catching up at `0.30` when backlog > 120 chars, bounded to `< 120ms` visual lag.
+ * Decouples bursty relay chunks from visual cadence via a velocity-smoothed rAF cursor.
+ * - Eases throughput velocity with an asymmetric EMA + sub-character fractional accumulator so
+ *   bursty network packets glide steadily instead of jumping frame-1 after pauses.
+ * - Snaps cleanly across CJK boundaries, paired Markdown delimiters, and complete invisible URLs.
  * - Fast-drains any remaining backlog in `<= 80ms` when `streaming` transitions to `false`.
  * - Bypassed with 0ms lag under `prefers-reduced-motion: reduce`, hidden tabs, or non-rAF environments.
  * - 100% React Compiler compliant (zero render-time ref reads/writes).
@@ -526,7 +908,9 @@ export function useSmoothStreamText(targetText: string, options: SmoothStreamOpt
 
 	const targetRef = useRef(targetText);
 	const streamingRef = useRef(streaming);
-	const cursorRef = useRef(targetText.length);
+	const cursorRef = useRef(revealed.len);
+	const speedRef = useRef(0);
+	const carryRef = useRef(0);
 	const rafRef = useRef<number | null>(null);
 	const lastTimeRef = useRef<number | null>(null);
 	const drainStartRef = useRef<number | null>(null);
@@ -559,6 +943,8 @@ export function useSmoothStreamText(targetText: string, options: SmoothStreamOpt
 			}
 			lastTimeRef.current = null;
 			drainStartRef.current = null;
+			speedRef.current = 0;
+			carryRef.current = 0;
 		};
 
 		if (bypass) {
@@ -602,8 +988,9 @@ export function useSmoothStreamText(targetText: string, options: SmoothStreamOpt
 			const backlog = target.length - cursor;
 
 			if (backlog <= 0) {
-				lastTimeRef.current = 0;
+				lastTimeRef.current = null;
 				drainStartRef.current = null;
+				carryRef.current = 0;
 				return;
 			}
 
@@ -611,7 +998,7 @@ export function useSmoothStreamText(targetText: string, options: SmoothStreamOpt
 			const dtMs = lastTimeRef.current !== null ? Math.min(50, Math.max(4, now - lastTimeRef.current)) : FRAME_UNIT_MS;
 			lastTimeRef.current = now;
 
-			let nextIndex: number;
+			let nextIndex = cursor;
 			if (!isLive) {
 				const started = drainStartRef.current ?? now;
 				drainStartRef.current = started;
@@ -623,13 +1010,30 @@ export function useSmoothStreamText(targetText: string, options: SmoothStreamOpt
 					const step = Math.max(Math.ceil((backlog * dtMs) / remaining), Math.ceil(backlog * 0.45));
 					nextIndex = alignRevealIndex(target, cursor + 1, cursor + step);
 				}
+				carryRef.current = 0;
 			} else {
 				const frames = dtMs / FRAME_UNIT_MS;
-				const rate = backlog > FAST_BACKLOG_THRESHOLD ? FAST_BACKLOG_RATE : STEADY_RATE;
-				const fraction = 1 - (1 - rate) ** frames;
-				const lagCapStep = Math.ceil((backlog * dtMs) / MAX_VISUAL_LAG_MS);
-				const rawStep = Math.max(2, Math.ceil(backlog * fraction), lagCapStep);
-				nextIndex = alignRevealIndex(target, cursor + 1, cursor + rawStep);
+				const drainWindow = backlog > FAST_BACKLOG_THRESHOLD ? FAST_DRAIN_TARGET_MS : STEADY_DRAIN_MS;
+				const desiredSpeed = Math.max(MIN_CHARS_PER_MS, backlog / drainWindow);
+				if (speedRef.current <= 0) {
+					speedRef.current = Math.max(MIN_CHARS_PER_MS, desiredSpeed * 0.65);
+				} else {
+					const rate = desiredSpeed > speedRef.current ? 0.24 : 0.12;
+					const alpha = 1 - (1 - rate) ** frames;
+					speedRef.current += (desiredSpeed - speedRef.current) * alpha;
+				}
+				const lagCapAdvance = (backlog * dtMs) / MAX_VISUAL_LAG_MS;
+				const exactAdvance = Math.max(speedRef.current * dtMs, lagCapAdvance) + carryRef.current;
+				const wholeChars = Math.floor(exactAdvance);
+				if (wholeChars < 1) {
+					carryRef.current = exactAdvance;
+					rafRef.current = requestAnimationFrame(tick);
+					return;
+				}
+				const aligned = alignRevealIndex(target, cursor + 1, cursor + wholeChars);
+				const consumed = aligned - cursor;
+				carryRef.current = consumed > wholeChars ? 0 : exactAdvance - consumed;
+				nextIndex = aligned;
 			}
 
 			cursorRef.current = nextIndex;
@@ -638,8 +1042,9 @@ export function useSmoothStreamText(targetText: string, options: SmoothStreamOpt
 			if (nextIndex < target.length) {
 				rafRef.current = requestAnimationFrame(tick);
 			} else {
-				lastTimeRef.current = 0;
+				lastTimeRef.current = null;
 				drainStartRef.current = null;
+				carryRef.current = 0;
 			}
 		};
 
@@ -698,9 +1103,9 @@ export interface StreamingMarkdownProps {
 }
 
 /**
- * Incremental block-memoized Markdown renderer with adaptive rAF stream pacing.
+ * Incremental block-memoized Markdown renderer with velocity-smoothed rAF pacing and incomplete-syntax healing.
  * Completed blocks `[0..k-2]` render via `FrozenMarkdownBlock` with 0 re-parses; only the active
- * tail block `[k-1]` updates per frame, keeping identical element keys across stream -> settled handoff.
+ * tail block `[k-1]` updates per frame, healing open Markdown delimiters/links/tables/fences cleanly.
  */
 export const StreamingMarkdown = memo(function StreamingMarkdown({
 	text,
@@ -716,24 +1121,30 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
 	});
 	const blocks = useMemo(() => splitMarkdownBlocks(displayedText), [displayedText]);
 	const lastIdx = blocks.length - 1;
+	const tailBlock = lastIdx >= 0 ? blocks[lastIdx] : undefined;
+	const healedTailSource = useMemo(
+		() => (streaming && tailBlock ? healStreamingMarkdownTail(tailBlock.raw, tailBlock.kind) : tailBlock?.raw ?? ""),
+		[streaming, tailBlock],
+	);
+	const showInlineCursor = showCursor && streaming && blocks.length > 0;
 
 	return (
-		<div className={cx("prose-pika", className)} data-streaming-markdown={streaming ? "live" : "settled"}>
-			{blocks.map((block, idx) => (
-				<FrozenMarkdownBlock
-					key={idx}
-					source={block.raw}
-					highlightMentions={highlightMentions}
-					streaming={streaming && idx === lastIdx}
-				/>
-			))}
-			{showCursor && streaming && (
-				<span
-					className="pika-stream-cursor ml-0.5 inline-block h-[1em] w-[1.5px] align-text-bottom bg-ink/70"
-					aria-hidden="true"
-					data-stream-cursor=""
-				/>
-			)}
+		<div
+			className={cx("prose-pika", className)}
+			data-streaming-markdown={streaming ? "live" : "settled"}
+			data-streaming-cursor={showInlineCursor ? "true" : undefined}
+		>
+			{blocks.map((block, idx) => {
+				const isTail = idx === lastIdx;
+				return (
+					<FrozenMarkdownBlock
+						key={idx}
+						source={isTail ? healedTailSource : block.raw}
+						highlightMentions={highlightMentions}
+						streaming={streaming && isTail}
+					/>
+				);
+			})}
 		</div>
 	);
 });

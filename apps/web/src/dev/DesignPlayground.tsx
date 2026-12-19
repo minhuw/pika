@@ -49,9 +49,10 @@ import { parseOrchestrationView } from "../nodes/workspace/orchestration";
 import { placeKey, railNode } from "../nodes/workspace/places";
 import { AgentStatusBadge } from "../nodes/workspace/status";
 import { buildDesignBotsFixture } from "./designBotsFixtures";
+import { StreamingPreview } from "./StreamingPreview";
 import { WorklogVariantsPreview } from "./WorklogVariantsPreview";
 
-type StudioPreset = "messy" | "empty" | "dense" | "worklog";
+type StudioPreset = "messy" | "empty" | "dense" | "worklog" | "streaming";
 type StudioState = "idle" | "model-unmatched" | "model-benchmark" | "telemetry" | "inspector";
 
 const PRESETS: readonly { id: StudioPreset; label: string }[] = [
@@ -59,6 +60,7 @@ const PRESETS: readonly { id: StudioPreset; label: string }[] = [
 	{ id: "empty", label: "Empty" },
 	{ id: "dense", label: "Dense (Live)" },
 	{ id: "worklog", label: "Worklog (3)" },
+	{ id: "streaming", label: "Streaming" },
 ];
 
 const STATES: readonly { id: StudioState; label: string }[] = [
@@ -1557,6 +1559,8 @@ export function DesignPlayground() {
 							</>
 						) : preset === "worklog" ? (
 							<WorklogVariantsPreview />
+						) : preset === "streaming" ? (
+							<StreamingPreview />
 						) : (
 							<>
 								<WorkspaceTopStrip
