@@ -6,7 +6,9 @@
 pub mod codec;
 pub mod ops;
 pub mod pipeline;
+pub mod validated_pdc;
 
+pub use validated_pdc::ValidatedPdcReader;
 pub use codec::{
     DocMeta, PDC_TARGET_FRAME_BYTES, PDC_ZSTD_LEVEL, PdcDoc, PdcReader, PdcWriter, PixFooter,
     PixReader, TermMeta, TermMetaSSTable, write_split_triplet,
@@ -38,7 +40,7 @@ mod tests {
     use crate::search_seam::{DocKey, SearchDoc, SearchKind, add_search_docs};
     use crate::traits::test_support::{FixedClock, MemoryObjects, RealZstd, RusqliteMeta, SeqIdGen};
     use crate::traits::{
-        MIN_MULTIPART_PART_BYTES, Meta, ObjResult, Objects, put_object_bytes,
+        MIN_MULTIPART_PART_BYTES, Meta, NoopUploadIdSink, ObjResult, Objects, put_object_bytes,
         validate_multipart_part_sizes,
     };
     use std::sync::Mutex;
@@ -138,13 +140,13 @@ mod tests {
             },
         ];
         let built = write_split_triplet(&codec, docs).unwrap();
-        put_object_bytes(&objs, "u/default/search/s1.pix", built.pix_bytes.clone())
+        put_object_bytes::<_, crate::StoreError, _>(&objs, "u/default/search/s1.pix", built.pix_bytes.clone(), &NoopUploadIdSink)
             .await
             .unwrap();
-        put_object_bytes(&objs, "u/default/search/s1.ppos", built.ppos_bytes.clone())
+        put_object_bytes::<_, crate::StoreError, _>(&objs, "u/default/search/s1.ppos", built.ppos_bytes.clone(), &NoopUploadIdSink)
             .await
             .unwrap();
-        put_object_bytes(&objs, "u/default/search/s1.pdc", built.pdc_bytes.clone())
+        put_object_bytes::<_, crate::StoreError, _>(&objs, "u/default/search/s1.pdc", built.pdc_bytes.clone(), &NoopUploadIdSink)
             .await
             .unwrap();
 
@@ -182,7 +184,7 @@ mod tests {
             decode_ppos_doc(&ppos_bytes[skips[0].ppos_block_rel_off as usize..], 0, 2).unwrap();
         assert_eq!(positions, vec![0, 2]);
 
-        let pdc = PdcReader::open(&objs, "u/default/search/s1.pdc").await.unwrap();
+        let pdc = ValidatedPdcReader::open(&objs, "u/default/search/s1.pdc").await.unwrap();
         let f0 = pdc
             .read_frames(&objs, &codec, m0.pdc_block, m0.pdc_block)
             .await
@@ -216,7 +218,7 @@ mod tests {
         }
         let big = write_split_triplet(&codec, big_docs).unwrap();
         assert!(big.pdc_bytes.len() > MIN_MULTIPART_PART_BYTES);
-        put_object_bytes(&objs, "u/default/search/big.pdc", big.pdc_bytes.clone())
+        put_object_bytes::<_, crate::StoreError, _>(&objs, "u/default/search/big.pdc", big.pdc_bytes.clone(), &NoopUploadIdSink)
             .await
             .unwrap();
         {

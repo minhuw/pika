@@ -15,13 +15,15 @@ use crate::catalog::{
 use crate::object_writer::{BufferedObjectWriter, SlabPool};
 use crate::search_seam::{DocKey, SearchKind};
 use crate::traits::{
-    Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, Objects, ZstdCodec, put_object_bytes,
+    Clock, IdGen, MaybeSend, MaybeSync, Meta, MetaRead, MetaReadExt, MetaTx, Objects, ZstdCodec,
+    put_object_bytes,
 };
 use crate::util::serde_b64;
 use crate::{CoreError, CoreResult, EngineConfig, index_triplet_keys, sql_params};
 
+use super::ValidatedPdcReader;
 use super::codec::{
-    DictStreamCursor, DocMeta, META_PAGE_DOCS, PdcDoc, PdcReader, PixReader, SplitInputDoc,
+    DictStreamCursor, DocMeta, META_PAGE_DOCS, PdcDoc, PixReader, SplitInputDoc,
     StreamingPdcWriter, StreamingTermPostingWriter, TermMeta, TermMetaSSTable, decode_ppos_block,
     decode_posting_block, decode_skip_table, finalize_pix_streaming, is_doc_dead,
     write_split_triplet,
@@ -318,7 +320,7 @@ pub async fn plan_tombstone_rewrites(
             continue;
         }
         let (pix_key, _, _) = index_triplet_keys(uid, &seg.id);
-        let mut pix = match PixReader::open(objs, &pix_key).await {
+        let mut pix = match PixReader::open(objs, &pix_key).await.map_err(CoreError::from) {
             Ok(p) => p,
             Err(CoreError::NotFound(_)) => continue,
             Err(e) => return Err(e),
@@ -328,7 +330,7 @@ pub async fn plan_tombstone_rewrites(
         let mut needs_rewrite = false;
 
         'pages: for page_idx in 0..page_count {
-            let page = match pix.get_meta_page(objs, page_idx).await {
+            let page = match pix.get_meta_page(objs, page_idx).await.map_err(CoreError::from) {
                 Ok(p) => p,
                 Err(CoreError::NotFound(_)) => {
                     needs_rewrite = false;
@@ -420,7 +422,7 @@ pub fn plan_size_tiered_merges(
     Ok(groups)
 }
 
-fn search_hot_to_input_doc(row: SearchHotRow) -> CoreResult<SplitInputDoc> {
+fn search_hot_to_input_doc(row: SearchHotRow) -> CoreResult<SplitInputDoc<SearchKind>> {
     let kind = SearchKind::from_u8(row.kind)
         .map_err(|e| CoreError::BadRequest(format!("invalid search_hot kind: {e}")))?;
     Ok(SplitInputDoc {
@@ -526,19 +528,19 @@ pub async fn execute_flush_hot<O, F>(
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    on_intent: &mut F,
+    on_intent: &F,
 ) -> CoreResult<FlushHotOutcome>
 where
     O: Objects,
-    F: FnMut(ObjectIntentRow) -> CoreResult<()>,
+    F: Fn(ObjectIntentRow) -> CoreResult<()> + MaybeSend + MaybeSync,
 {
     let split_ulid = id_gen.next_ulid(clock.now_ms());
-    let mut by_key: BTreeMap<[u8; 18], SplitInputDoc> = BTreeMap::new();
+    let mut by_key: BTreeMap<[u8; 18], SplitInputDoc<SearchKind>> = BTreeMap::new();
     for row in &plan.rows {
         let doc = search_hot_to_input_doc(row.clone())?;
         by_key.insert(doc.key.to_be_bytes(), doc);
     }
-    let docs: Vec<SplitInputDoc> = by_key.into_values().collect();
+    let docs: Vec<SplitInputDoc<SearchKind>> = by_key.into_values().collect();
     let built = write_split_triplet(codec, docs)?;
     let (pix_key, ppos_key, pdc_key) = index_triplet_keys(uid, &split_ulid);
     let intent_exp = clock.now_ms() + cfg.intent_ttl_ms;
@@ -551,13 +553,21 @@ where
         })?;
     }
 
+    let upload_sink = |key: &str, upload_id: &str| -> CoreResult<()> {
+        on_intent(ObjectIntentRow {
+            key: key.to_owned(),
+            upload_id: Some(upload_id.to_owned()),
+            expires_at: intent_exp,
+        })
+    };
+
     let pix_bytes = u64::try_from(built.pix_bytes.len())?;
     let ppos_bytes = u64::try_from(built.ppos_bytes.len())?;
     let pdc_bytes = u64::try_from(built.pdc_bytes.len())?;
     let total_bytes = pix_bytes + ppos_bytes + pdc_bytes;
-    put_object_bytes(objs, &pix_key, built.pix_bytes).await?;
-    put_object_bytes(objs, &ppos_key, built.ppos_bytes).await?;
-    put_object_bytes(objs, &pdc_key, built.pdc_bytes).await?;
+    put_object_bytes(objs, &pix_key, built.pix_bytes, &upload_sink).await?;
+    put_object_bytes(objs, &ppos_key, built.ppos_bytes, &upload_sink).await?;
+    put_object_bytes(objs, &pdc_key, built.pdc_bytes, &upload_sink).await?;
 
     Ok(FlushHotOutcome {
         lease_id: plan.lease_id.clone(),
@@ -640,12 +650,12 @@ pub async fn flush_search_hot(
 
     let lease_id = plan.lease_id.clone();
     let result = async {
-        let mut on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
+        let on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
             meta.tx(|tx| catalog::insert_object_intents(tx, &[row]))?;
             Ok(())
         };
         let outcome =
-            execute_flush_hot(cfg, uid, &plan, objs, codec, clock, id_gen, &mut on_intent).await?;
+            execute_flush_hot(cfg, uid, &plan, objs, codec, clock, id_gen, &on_intent).await?;
         let commit_now = clock.now_ms();
         let info = meta
             .tx(|tx| Ok(commit_flush_hot_tx(tx, uid, &outcome, commit_now)?))
@@ -830,11 +840,11 @@ pub async fn execute_compact_splits<O, F>(
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    on_intent: &mut F,
+    on_intent: &F,
 ) -> CoreResult<CompactSplitsOutcome>
 where
     O: Objects,
-    F: FnMut(ObjectIntentRow) -> CoreResult<()>,
+    F: Fn(ObjectIntentRow) -> CoreResult<()> + MaybeSend + MaybeSync,
 {
     let input_segs = &plan.inputs;
     let dead_upto: HashMap<u32, u32> = plan.dead_upto.iter().copied().collect();
@@ -876,7 +886,7 @@ where
             }
         }
         pix_readers.push(pix_r);
-        pdc_readers.push(PdcReader::open(objs, &pdc_key).await?);
+        pdc_readers.push(ValidatedPdcReader::open(objs, &pdc_key).await?);
     }
 
     // Phase A: K-way descending DocKey merge across input metadata pages + batched .pdc rewrite.
@@ -885,7 +895,7 @@ where
         doc_count: u32,
         cached_page_idx: Option<usize>,
         cached_page: Vec<DocMeta>,
-        cached_pdc_frames: Vec<(u32, Vec<PdcDoc>)>,
+        cached_pdc_frames: Vec<(u32, Vec<PdcDoc<SearchKind>>)>,
     }
 
     let mut cursors: Vec<InputCursor> = pix_readers
@@ -971,9 +981,9 @@ where
     let pool = SlabPool::global();
     let mut pdc_writer =
         StreamingPdcWriter::new(codec, BufferedObjectWriter::new(out_pdc.clone(), pool));
-    let mut on_pdc_upload_id = |uid_str: &str| {
+    let upload_sink = |key: &str, uid_str: &str| -> CoreResult<()> {
         on_intent(ObjectIntentRow {
-            key: out_pdc.clone(),
+            key: key.to_owned(),
             upload_id: Some(uid_str.to_owned()),
             expires_at: intent_exp,
         })
@@ -1021,7 +1031,7 @@ where
             .iter()
             .any(|(b, _)| *b == top.meta.pdc_block)
         {
-            let total_frames = pdc_readers[idx].frame_offsets.len().saturating_sub(1);
+            let total_frames = pdc_readers[idx].frame_offsets().len().saturating_sub(1);
             let max_frame = u32::try_from(total_frames.saturating_sub(1)).unwrap_or(0);
             let end_block = top
                 .meta
@@ -1050,7 +1060,7 @@ where
             .ok_or_else(|| CoreError::BadRequest("merge old_ord out of bounds".into()))?;
         *slot = new_ord;
         let (new_pdc_block, new_pdc_slot) = pdc_writer
-            .push(objs, src_doc, &mut on_pdc_upload_id)
+            .push(objs, src_doc, &upload_sink)
             .await?;
         new_metas.push(DocMeta {
             sid: top.meta.sid,
@@ -1087,13 +1097,13 @@ where
     }
 
     // Finish Phase A: flushes .pdc and returns its 5 MiB slab to SlabPool BEFORE Phase B!
-    let pdc_bytes = pdc_writer.finish(objs, &mut on_pdc_upload_id).await?;
+    let pdc_bytes = pdc_writer.finish(objs, &upload_sink).await?;
 
     // Phase B: Streaming k-way dictionary + postings + positions merge (`O(1)` per-term RAM)
     // using two 5 MiB BufferedObjectWriters (reusing Phase A's slab) + 1 MiB SequentialRangeReaders.
     let mut dict_cursors: Vec<DictStreamCursor> = pix_readers
         .iter()
-        .map(DictStreamCursor::from_pix_reader)
+        .map(|pix| DictStreamCursor::from_pix_reader(pix).map_err(CoreError::from))
         .collect::<CoreResult<Vec<_>>>()?;
 
     #[derive(Clone, Eq, PartialEq)]
@@ -1142,21 +1152,6 @@ where
 
     let mut pix_writer = BufferedObjectWriter::new(out_pix.clone(), pool);
     let mut ppos_writer = BufferedObjectWriter::new(out_ppos.clone(), pool);
-    let on_intent_ref = std::sync::Mutex::new(on_intent);
-    let mut on_pix_upload_id = |uid_str: &str| {
-        (on_intent_ref.lock().unwrap())(ObjectIntentRow {
-            key: out_pix.clone(),
-            upload_id: Some(uid_str.to_owned()),
-            expires_at: intent_exp,
-        })
-    };
-    let mut on_ppos_upload_id = |uid_str: &str| {
-        (on_intent_ref.lock().unwrap())(ObjectIntentRow {
-            key: out_ppos.clone(),
-            upload_id: Some(uid_str.to_owned()),
-            expires_at: intent_exp,
-        })
-    };
 
     let mut dict_builder = Dictionary::<TermMetaSSTable>::builder(Vec::new())
         .map_err(|e| CoreError::Internal(e.into()))?;
@@ -1313,20 +1308,14 @@ where
             pw.push_doc(
                 objs,
                 &mut ppos_writer,
-                &mut on_ppos_upload_id,
+                &upload_sink,
                 ord,
                 &merged_positions[s..e],
             )
             .await?;
         }
         let out_tm = pw
-            .finish(
-                objs,
-                &mut pix_writer,
-                &mut ppos_writer,
-                &mut on_pix_upload_id,
-                &mut on_ppos_upload_id,
-            )
+            .finish(objs, &mut pix_writer, &mut ppos_writer, &upload_sink)
             .await?;
         dict_builder
             .insert(&cur_term, &out_tm)
@@ -1354,7 +1343,7 @@ where
     let pix_bytes = finalize_pix_streaming(
         objs,
         pix_writer,
-        &mut on_pix_upload_id,
+        &upload_sink,
         &new_metas,
         dict_buf,
         doc_count,
@@ -1490,12 +1479,12 @@ async fn merge_index_segments_inner(
 
     let lease_id = plan.lease_id.clone();
     let result = async {
-        let mut on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
+        let on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
             meta.tx(|tx| catalog::insert_object_intents(tx, &[row]))?;
             Ok(())
         };
         let outcome =
-            execute_compact_splits(cfg, uid, &plan, objs, codec, clock, id_gen, &mut on_intent)
+            execute_compact_splits(cfg, uid, &plan, objs, codec, clock, id_gen, &on_intent)
                 .await?;
         let commit_now = clock.now_ms();
         meta.tx(|tx| Ok(commit_compact_splits_tx(tx, cfg, uid, &outcome, commit_now)?))

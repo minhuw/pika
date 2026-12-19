@@ -464,10 +464,9 @@ mod entrypoints {
         let pending_intents: RefCell<Vec<ObjectIntentRow>> = RefCell::new(Vec::new());
         let expires_at = now_ms.saturating_add(EngineConfig::default().intent_ttl_ms);
 
-        let key_for_cb = key.clone();
-        let mut on_upload_id = |upload_id: &str| {
+        let on_upload_id = |k: &str, upload_id: &str| -> CoreResult<()> {
             pending_intents.borrow_mut().push(ObjectIntentRow {
-                key: key_for_cb.clone(),
+                key: k.to_owned(),
                 upload_id: Some(upload_id.to_owned()),
                 expires_at,
             });
@@ -510,7 +509,7 @@ mod entrypoints {
                 if !data.is_empty() {
                     hasher.update(data);
                     raw_bytes = raw_bytes.saturating_add(data.len());
-                    if let Err(err) = writer.write(&objs, data, &mut on_upload_id).await {
+                    if let Err(err) = writer.write(&objs, data, &on_upload_id).await {
                         stage_err = Some((err.http_status(), "stage_failed".to_owned(), Some(err.to_string())));
                         break 'stream;
                     }
@@ -524,7 +523,7 @@ mod entrypoints {
                 Ok((_, tail)) if !tail.is_empty() => {
                     hasher.update(&tail);
                     raw_bytes = raw_bytes.saturating_add(tail.len());
-                    if let Err(err) = writer.write(&objs, &tail, &mut on_upload_id).await {
+                    if let Err(err) = writer.write(&objs, &tail, &on_upload_id).await {
                         stage_err = Some((err.http_status(), "stage_failed".to_owned(), Some(err.to_string())));
                     }
                 }
@@ -548,7 +547,7 @@ mod entrypoints {
         intents.push(ObjectIntentRow { key: key.clone(), upload_id: None, expires_at });
         register_intents_rpc(stub, uid, req_id, intents, 16 * 1024).await;
 
-        if let Err(err) = writer.finish(&objs).await {
+        if let Err(err) = writer.finish(&objs).await.map_err(CoreError::from) {
             return json_val(err.http_status(), req_id, &json!({ "error": "stage_failed", "message": err.to_string() }));
         }
 

@@ -23,7 +23,7 @@ use pika_core::catalog::{
 use pika_core::fold::extract_line;
 use pika_core::ingest::{PrepareOutcome, commit_batch_tx, prepare_batch};
 use pika_core::mem_cap::{
-    CapAlloc, IsolateMemoryPool, IsolateRole, MemOpClass, PERMIT_EDGE_INGEST_PREPARE,
+    CapAlloc, IsolateMemoryPool, IsolateRole, MemOpClass, PERMIT_EDGE_INGEST_PREPARE, PikaMemoryPoolExt,
     PERMIT_EDGE_PAGED_READ, PERMIT_EDGE_PUBLIC_TWO_PASS_READ, PERMIT_QUEUE_COMPACT_SPLITS,
     PERMIT_QUEUE_SEAL_SLICE, assert_mem_cap, assert_mem_cap_sync, measure_mem_cap_sync,
 };
@@ -388,7 +388,7 @@ async fn synthetic_274_7mb_session_pjl_cursor_8mib_and_two_pass_redaction_16mib(
 
         let writer = BufferedObjectWriter::with_global_pool(&pjl_key);
         let mut pjl_writer = StreamingPjlWriter::new(writer, seg_start_off, seg_start_seq);
-        let mut no_intent = |_uid: &str| -> pika_core::CoreResult<()> { Ok(()) };
+        let no_intent = |_k: &str, _uid: &str| -> pika_core::CoreResult<()> { Ok(()) };
 
         for line_seq in seg_start_seq..seg_end_seq {
             let line = if line_seq == 0 {
@@ -402,12 +402,12 @@ async fn synthetic_274_7mb_session_pjl_cursor_8mib_and_two_pass_redaction_16mib(
             };
             expected_total_bytes += line.len() as u64;
             pjl_writer
-                .push_line(&objs, &codec, line, &mut no_intent)
+                .push_line(&objs, &codec, line, &no_intent)
                 .await
                 .unwrap();
         }
         let (pjl_bytes, end_off, _line_count) = pjl_writer
-            .finish(&objs, &codec, &mut no_intent)
+            .finish(&objs, &codec, &no_intent)
             .await
             .unwrap();
         cur_off = end_off;

@@ -120,13 +120,13 @@ where
     let mut hasher = Sha256::new();
     let mut raw_bytes = 0usize;
     let mut writer = BufferedObjectWriter::with_global_pool(key.clone());
-    let mut on_upload_id = |upload_id: &str| {
+    let on_upload_id = |k: &str, upload_id: &str| -> Result<(), CoreError> {
         env.meta
             .tx(|tx| {
                 insert_object_intents(
                     tx,
                     &[ObjectIntentRow {
-                        key: key.clone(),
+                        key: k.to_owned(),
                         upload_id: Some(upload_id.to_owned()),
                         expires_at,
                     }],
@@ -152,7 +152,7 @@ where
             };
             if !chunk.is_empty() {
                 write_chunk(&mut hasher, &mut raw_bytes, &chunk);
-                if let Err(err) = writer.write(env.objs, &chunk, &mut on_upload_id).await {
+                if let Err(err) = writer.write(env.objs, &chunk, &on_upload_id).await {
                     let _ = writer.abort(env.objs).await;
                     return stage_failed_resp(&err);
                 }
@@ -167,7 +167,7 @@ where
         };
         if !tail.is_empty() {
             write_chunk(&mut hasher, &mut raw_bytes, &tail);
-            if let Err(err) = writer.write(env.objs, &tail, &mut on_upload_id).await {
+            if let Err(err) = writer.write(env.objs, &tail, &on_upload_id).await {
                 let _ = writer.abort(env.objs).await;
                 return stage_failed_resp(&err);
             }
@@ -175,14 +175,14 @@ where
     } else {
         for chunk in req.body.chunks(256 * 1024) {
             write_chunk(&mut hasher, &mut raw_bytes, chunk);
-            if let Err(err) = writer.write(env.objs, chunk, &mut on_upload_id).await {
+            if let Err(err) = writer.write(env.objs, chunk, &on_upload_id).await {
                 let _ = writer.abort(env.objs).await;
                 return stage_failed_resp(&err);
             }
         }
     }
 
-    if let Err(err) = writer.finish(env.objs).await {
+    if let Err(err) = writer.finish(env.objs).await.map_err(CoreError::from) {
         return stage_failed_resp(&err);
     }
 

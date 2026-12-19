@@ -1,0 +1,33 @@
+[package]
+name = "edge-store"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+description = "Zero-SQL, domain-blind storage primitives (objects I/O, memory caps, streaming writers, PJL archive, search codecs, redaction engine) shared by Pika's Edge and native runtimes."
+
+[features]
+default = []
+archive = ["dep:sha2", "dep:base64ct"]
+search = ["dep:roaring", "dep:tantivy-bitpacker", "dep:tantivy-common", "dep:tantivy-sstable"]
+redact = ["dep:regex", "dep:xxhash-rust", "dep:serde_json", "dep:base64ct"]
+test-support = []
+
+[dependencies]
+anyhow = "1.0.104"
+serde = { version = "1.0.229", features = ["derive"] }
+ulid = { version = "1.2", default-features = false }
+# Strictly feature-scoped optional dependencies (zero optional deps active under --no-default-features):
+base64ct = { version = "1.8.3", features = ["alloc"], optional = true }
+regex = { version = "1", optional = true }
+roaring = { version = "0.11", optional = true }
+serde_json = { version = "1.0.154", features = ["preserve_order", "raw_value"], optional = true }
+sha2 = { version = "0.11.1", optional = true }
+tantivy-bitpacker = { version = "0.27", optional = true }
+tantivy-common = { version = "0.27", optional = true }
+tantivy-sstable = { version = "0.27", default-features = false, optional = true }
+xxhash-rust = { version = "0.8", features = ["xxh3"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+zstd = "0.14.3"

@@ -12,13 +12,14 @@ use crate::fold::{
 use crate::gc;
 use crate::pdx::PdxStreamKind;
 use crate::pjl::{
-    LineIndexEntry, OverlapVerify, PJL_MAX_LINE_BYTES, decode_line_index, encode_line_index,
-    encode_pjl, verify_segments_overlap,
+    LineIndexEntry, OverlapVerify, PJL_MAX_LINE_BYTES, PjlSegmentRef, decode_line_index,
+    encode_line_index, encode_pjl, verify_segments_overlap,
 };
 use crate::pricing::PriceTable;
 use crate::reprice;
 use crate::traits::{
-    Clock, IdGen, Meta, MetaRead, MetaTx, Objects, ZstdCodec, put_object_bytes,
+    Clock, IdGen, MaybeSend, MaybeSync, Meta, MetaRead, MetaTx, Objects, ZstdCodec,
+    put_object_bytes,
 };
 use crate::util::serde_b64;
 use crate::{CoreError, CoreResult, EngineConfig, staging_key, validate_uid};
@@ -407,11 +408,11 @@ pub async fn execute_ingest<O, F>(
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
     batch: &Batch,
-    on_intents: &mut F,
+    on_intents: &F,
 ) -> CoreResult<PrepareOutcome>
 where
     O: Objects,
-    F: FnMut(&[ObjectIntentRow]) -> CoreResult<()>,
+    F: Fn(&[ObjectIntentRow]) -> CoreResult<()> + MaybeSend + MaybeSync,
 {
     let parsed_kinds = validate_batch_syntax(cfg, uid, batch)?;
     let empty_snap = IngestStreamPlan::default();
@@ -455,9 +456,14 @@ where
                 let line_count_u32 = u32::try_from(existing.line_count).unwrap_or(0);
                 if s.offset < sealed_len && !s.lines.is_empty() {
                     let slices: Vec<&[u8]> = s.lines.iter().map(String::as_bytes).collect();
+                    let seg_refs: Vec<PjlSegmentRef> = snap
+                        .covering_segments
+                        .iter()
+                        .map(PjlSegmentRef::try_from)
+                        .collect::<CoreResult<Vec<_>>>()?;
                     match verify_segments_overlap(
                         objs,
-                        &snap.covering_segments,
+                        &seg_refs,
                         s.offset,
                         sealed_len,
                         &slices,
@@ -684,8 +690,16 @@ where
 
     if !pending_intents.is_empty() {
         on_intents(&pending_intents)?;
+        let intent_exp = clock.now_ms() + cfg.intent_ttl_ms;
+        let upload_sink = |key: &str, upload_id: &str| -> CoreResult<()> {
+            on_intents(&[ObjectIntentRow {
+                key: key.to_owned(),
+                upload_id: Some(upload_id.to_owned()),
+                expires_at: intent_exp,
+            }])
+        };
         for (key, data) in pending_uploads {
-            put_object_bytes(objs, &key, data).await?;
+            put_object_bytes(objs, &key, data, &upload_sink).await?;
         }
     }
 
@@ -714,7 +728,7 @@ pub async fn prepare_batch(
     let plan = meta
         .read(|r| Ok(plan_ingest(r, batch)?))
         .map_err(|e| e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal))?;
-    let mut record_intents = |intents: &[ObjectIntentRow]| -> CoreResult<()> {
+    let record_intents = |intents: &[ObjectIntentRow]| -> CoreResult<()> {
         meta.tx(|tx| catalog::insert_object_intents(tx, intents))?;
         Ok(())
     };
@@ -727,7 +741,7 @@ pub async fn prepare_batch(
         clock,
         id_gen,
         batch,
-        &mut record_intents,
+        &record_intents,
     )
     .await
 }

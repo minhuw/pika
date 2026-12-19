@@ -65,13 +65,13 @@ pub async fn worker_prepare_ingest<O: Objects>(
     id_gen: &dyn IdGen,
     batch: &Batch,
 ) -> CoreResult<(PrepareOutcome, Vec<ObjectIntentRow>)> {
-    let mut intents = Vec::new();
-    let mut collect = |rows: &[ObjectIntentRow]| -> CoreResult<()> {
-        intents.extend_from_slice(rows);
+    let intents = std::sync::Mutex::new(Vec::new());
+    let collect = |rows: &[ObjectIntentRow]| -> CoreResult<()> {
+        intents.lock().unwrap().extend_from_slice(rows);
         Ok(())
     };
-    let outcome = execute_ingest(cfg, uid, plan, objs, codec, clock, id_gen, batch, &mut collect).await?;
-    Ok((outcome, intents))
+    let outcome = execute_ingest(cfg, uid, plan, objs, codec, clock, id_gen, batch, &collect).await?;
+    Ok((outcome, intents.into_inner().unwrap()))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

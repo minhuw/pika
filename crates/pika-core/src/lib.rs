@@ -30,6 +30,7 @@ use std::fmt;
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 
+pub use edge_store::{StoreError, StoreResult};
 pub use traits::{ObjResult, ObjectsError};
 
 pub const DEFAULT_MAX_BATCH_LINES: usize = 4_096;
@@ -188,6 +189,23 @@ impl From<anyhow::Error> for CoreError {
 impl From<std::num::TryFromIntError> for CoreError {
     fn from(err: std::num::TryFromIntError) -> Self {
         Self::BadRequest(format!("integer conversion overflow: {err}"))
+    }
+}
+
+/// `StoreError -> CoreError` at the `pika-core` public boundary (`RFC-009` §3.4).
+impl From<StoreError> for CoreError {
+    fn from(err: StoreError) -> Self {
+        match err {
+            StoreError::PayloadTooLarge(msg) => Self::PayloadTooLarge(msg),
+            StoreError::Conflict(msg) => Self::Conflict(msg),
+            StoreError::StorageInconsistency(msg) => Self::StorageInconsistency(msg),
+            StoreError::NotFound(msg) => Self::NotFound(msg),
+            StoreError::InvalidInput(msg) => Self::BadRequest(msg),
+            StoreError::Unavailable(msg) => Self::ServiceUnavailable(msg),
+            StoreError::MemPoolBusy(msg) => Self::MemPoolBusy(msg),
+            StoreError::ScopeLimitExceeded(msg) => Self::ScopeLimitExceeded(msg),
+            StoreError::Io(err) => Self::Internal(err),
+        }
     }
 }
 

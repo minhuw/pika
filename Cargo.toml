@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/pika-core", "crates/pika-backend", "crates/pika-server"]
+members = ["crates/edge-store", "crates/pika-core", "crates/pika-backend", "crates/pika-server"]
 resolver = "3"
 
 # Password hashing (PBKDF2-HMAC-SHA256) is much faster in debug/test runs when sha2 is optimized.

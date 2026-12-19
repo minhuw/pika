@@ -9,7 +9,9 @@ use std::task::{Context, Poll, Waker};
 use flate2::write::MultiGzDecoder;
 pub use pika_core::mem_cap::{
     DEFAULT_MEM_POOL_TIMEOUT_MS, IsolateMemoryPool, IsolateRole, MemOpClass, MemPermit,
+    PikaMemoryPoolExt,
 };
+use pika_core::traits::MaybeSend;
 use pika_core::model_catalog::{
     ModelCatalogResponse, canonical_json_and_etag, default_model_catalog,
 };
@@ -429,7 +431,7 @@ impl IsolateCaps {
         self.mem_pool.try_acquire_class(op)
     }
 
-    pub async fn acquire_with_timeout<T: Future>(
+    pub async fn acquire_with_timeout<T: Future + MaybeSend>(
         &self,
         op: MemOpClass,
         timeout_fut: T,
