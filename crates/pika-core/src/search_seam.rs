@@ -7,44 +7,7 @@ use crate::catalog::{
 use crate::sql_params;
 use crate::traits::{MetaTx, SqlVal, assert_bind_limit};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocKey {
-    pub at_ms: i64,
-    pub sid: u32,
-    pub seq: u32,
-    pub part: u16,
-}
-
-impl DocKey {
-    pub const BYTE_LEN: usize = 18;
-
-    #[inline]
-    pub fn to_be_bytes(self) -> [u8; Self::BYTE_LEN] {
-        let mut out = [0u8; Self::BYTE_LEN];
-        let flipped_ts = (self.at_ms as u64) ^ (1u64 << 63);
-        out[0..8].copy_from_slice(&flipped_ts.to_be_bytes());
-        out[8..12].copy_from_slice(&self.sid.to_be_bytes());
-        out[12..16].copy_from_slice(&self.seq.to_be_bytes());
-        out[16..18].copy_from_slice(&self.part.to_be_bytes());
-        out
-    }
-
-    #[inline]
-    pub fn from_be_bytes(b: &[u8; Self::BYTE_LEN]) -> Self {
-        let flipped_ts = u64::from_be_bytes(b[0..8].try_into().unwrap());
-        let at_ms = (flipped_ts ^ (1u64 << 63)) as i64;
-        let sid = u32::from_be_bytes(b[8..12].try_into().unwrap());
-        let seq = u32::from_be_bytes(b[12..16].try_into().unwrap());
-        let part = u16::from_be_bytes(b[16..18].try_into().unwrap());
-        Self {
-            at_ms,
-            sid,
-            seq,
-            part,
-        }
-    }
-}
+pub use edge_store::search::codec::DocKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -84,6 +47,13 @@ impl SearchKind {
             4 => Ok(Self::Title),
             other => bail!("invalid SearchKind {other}"),
         }
+    }
+}
+
+impl From<SearchKind> for u8 {
+    #[inline]
+    fn from(kind: SearchKind) -> Self {
+        kind as u8
     }
 }
 

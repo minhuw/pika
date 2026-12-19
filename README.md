@@ -10,6 +10,7 @@ Standalone control plane, trajectory store, relay, local node daemon, headless a
 
 | Directory | Role |
 | --- | --- |
+| [`crates/edge-store`](crates/edge-store/) | Zero-SQL, domain-blind Rust storage primitives (`io`, `mem_cap`, `object_writer`, `archive::pjl`, `search::{tokenizer,codec}`, `redact`) compiled cleanly for both native and `wasm32-unknown-unknown`. |
 | [`crates/pika-core`](crates/pika-core/) | Shared Rust storage engine, `CapAlloc` / `IsolateMemoryPool` bounded-memory runtime, `O(Block)` streaming `.pjl`/`.pdx` and `ObjectSearchIndex`, redaction, and telemetry rollups. |
 | [`crates/pika-backend`](crates/pika-backend/) | Shared `wasm32`-clean Rust backend & domain layer (`auth`, `handlers`, `jobs`, `maintenance`, `memory`, `nodes_v2`, `platform`, `read`, `routing`, `split_rpc`, `telemetry_api`, `ui`, `ws_hub`) powering both `workers/pika-edge` and `crates/pika-server`. |
 | [`crates/pika-server`](crates/pika-server/) | Thin standalone native Rust adapter (`pika` binary): Axum HTTP/WebSocket transport, per-user `rusqlite` metadata, local filesystem object store, background job loop, embedded web UI, and CLI over `pika-core` + `pika-backend`. See [`crates/pika-server/README.md`](crates/pika-server/README.md). |
@@ -112,9 +113,9 @@ pnpm test
 pnpm run build
 pnpm run test:desktop:e2e
 
-# Rust workspace (pika-core + pika-backend + pika-server)
+# Rust workspace (edge-store + pika-core + pika-backend + pika-server)
 PIKA_PRICES=off cargo test --locked --workspace
-cargo clippy --locked --no-deps -p pika-backend -p pika --all-targets -- -D warnings
+cargo clippy --locked --no-deps -p edge-store -p pika-core -p pika-backend -p pika --all-targets -- -D warnings
 
 # Cloudflare Worker (workers/pika-edge) + wasm32 check & Tail Worker (workers/pika-tail)
 cargo test --locked --manifest-path workers/pika-edge/Cargo.toml

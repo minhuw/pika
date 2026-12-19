@@ -9,7 +9,8 @@ use pika_core::pdx::{
 };
 use pika_core::pjl::{encode_pjl, fetch_pjl_footer, read_pjl_range};
 use pika_core::pricing::ESTIMATED;
-use pika_core::search_index::codec::{PdcReader, SplitInputDoc, write_split_triplet};
+use pika_core::search_index::ValidatedPdcReader;
+use pika_core::search_index::codec::{SplitInputDoc, write_split_triplet};
 use pika_core::search_seam::{DocKey, SearchKind};
 use pika_core::traits::{Objects, ZstdCodec};
 use pika_edge::zstd_codec::StructuredZstdCodec;
@@ -58,7 +59,7 @@ async fn assert_pdc_roundtrip<E: ZstdCodec, D: ZstdCodec>(
     }];
     let triplet = write_split_triplet(enc, docs).unwrap();
     objs.put(key, triplet.pdc_bytes).await.unwrap();
-    let reader = PdcReader::open(objs, key).await.unwrap();
+    let reader = ValidatedPdcReader::open(objs, key).await.unwrap();
     let frames = reader.read_frames(objs, dec, 0, 0).await.unwrap();
     assert_eq!(frames[0].1[0].text, expected_text);
 }

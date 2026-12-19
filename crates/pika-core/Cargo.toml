@@ -10,6 +10,7 @@ rusqlite = ["dep:rusqlite"]
 
 [dependencies]
 anyhow = "1.0.104"
+edge-store = { path = "../edge-store", features = ["archive", "search", "redact"] }
 base64ct = { version = "1.8.3", features = ["alloc"] }
 hex = "0.4.3"
 regex = "1"
@@ -25,6 +26,7 @@ ulid = { version = "1.2", default-features = false }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
+edge-store = { path = "../edge-store", features = ["test-support"] }
 rusqlite = { version = "0.41.0", features = ["bundled"] }
 stateright = "0.31"
 tempfile = "3.27.0"

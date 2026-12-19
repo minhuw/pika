@@ -43,7 +43,7 @@ Applies to all HTTP routes across the four canonical namespaces (`/api/v1/*`, `/
 ### 1.4 Forward-Safe Storage & Write-Back-Verified Rollback
 
 - **Server SQLite (`PikaDO` & `rusqlite`, `crates/pika-core/src/catalog/`):**
-  - Clean-start schema baseline is `PRAGMA user_version = 1` (`crates/pika-core/src/catalog/ddl.rs` & `schema.rs`). Subsequent migrations MUST be **additive and idempotent** (`CREATE TABLE IF NOT EXISTS`, `ALTER TABLE ... ADD COLUMN ... DEFAULT ...`, or new namespaced keys in the `settings` KV table).
+  - Clean-start schema baseline is `settings.schema_version = 1` on both `wasm32` DO SQLite and native `rusqlite` (native additionally sets `PRAGMA user_version = 1`; DO SQLite forbids `PRAGMA user_version`; `crates/pika-core/src/catalog/ddl.rs` & `schema.rs`). Subsequent migrations MUST be **additive and idempotent** (`CREATE TABLE IF NOT EXISTS`, `ALTER TABLE ... ADD COLUMN ... DEFAULT ...`, or new namespaced keys in the `settings` KV table).
   - Never drop or destructively rewrite tables/columns read by the previous Worker version, because old and new Worker/DO isolates can briefly overlap during a Cloudflare deploy.
 - **R2 / Object Storage Formats (PJL / PDX / PDC):**
   - Always deploy **reader support** for a new binary/envelope format version first, verify rollout, and enable **writer output** in a subsequent release.
@@ -101,6 +101,7 @@ By default, Pika bumps **in lockstep** across the monorepo so Server, Web, Deskt
 When the user approves a version bump, update **all** applicable sources of truth:
 
 - **Rust workspace & Cloudflare Worker**
+  - `crates/edge-store/Cargo.toml`
   - `crates/pika-core/Cargo.toml`
   - `crates/pika-backend/Cargo.toml` — **source of `/api/health` `version`** (`env!("CARGO_PKG_VERSION")` in `crates/pika-backend/src/handlers/admin.rs`). Bumping `crates/pika-server/Cargo.toml` or `workers/pika-edge/Cargo.toml` without `crates/pika-backend/Cargo.toml` will still report the old version on `/api/health`!
   - `crates/pika-server/Cargo.toml`

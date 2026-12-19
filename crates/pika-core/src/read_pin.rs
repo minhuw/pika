@@ -428,7 +428,7 @@ pub(crate) async fn load_segment_footer<'a>(
     }
     let res: CoreResult<PjlFooter> = async {
         let size = objs.head_size(seg_object).await?;
-        fetch_pjl_footer(objs, seg_object, size).await
+        Ok(fetch_pjl_footer(objs, seg_object, size).await?)
     }
     .await;
     match res {
@@ -487,7 +487,9 @@ async fn read_from_segments(
         }
         check_pin_deadline(clock, pin_deadline_ms)?;
         let footer = load_segment_footer(meta, objs, stream_key, &seg.object, footers).await?;
-        let lines = match read_pjl_range(codec, objs, &seg.object, &footer, req_start, req_end).await
+        let lines = match read_pjl_range(codec, objs, &seg.object, &footer, req_start, req_end)
+            .await
+            .map_err(CoreError::from)
         {
             Ok(l) => l,
             Err(CoreError::NotFound(m)) => {
@@ -596,7 +598,7 @@ pub async fn read_pinned_lines_with_footers(
             let staged_res: CoreResult<Vec<PjlLine>> = async {
                 let size = objs.head_size(stg_key).await?;
                 let footer = fetch_pjl_footer(objs, stg_key, size).await?;
-                read_pjl_range(codec, objs, stg_key, &footer, c_start, c_end).await
+                Ok(read_pjl_range(codec, objs, stg_key, &footer, c_start, c_end).await?)
             }
             .await;
 

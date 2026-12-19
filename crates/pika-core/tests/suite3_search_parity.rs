@@ -1391,7 +1391,7 @@ async fn suite3_adversarial_corrupt_pix_pdc_prefix_and_skip_bounds_never_panic()
 
     // G1.1: Corrupt .pix dict offsets -> Err / 503, 0 panics
     h.objs.insert("bad_pix_a.pix", patch_pix_footer(&orig_pix, |f| f.dict_index_rel_off = f.dict_len + 10));
-    assert_eq!(PixReader::open(&h.objs, "bad_pix_a.pix").await.err().unwrap().http_status(), 400);
+    assert_eq!(pika_core::CoreError::from(PixReader::open(&h.objs, "bad_pix_a.pix").await.err().unwrap()).http_status(), 400);
 
     let mut padded_pix = vec![0u8; FOOTER_TAIL_READ_BYTES + 4096];
     let tail_copy_start = padded_pix.len() - orig_pix.len();
@@ -1412,10 +1412,10 @@ async fn suite3_adversarial_corrupt_pix_pdc_prefix_and_skip_bounds_never_panic()
         out
     };
     h.objs.insert("bad_pix_b.pix", pix_g11_b);
-    assert_eq!(PixReader::open(&h.objs, "bad_pix_b.pix").await.err().unwrap().http_status(), 400);
+    assert_eq!(pika_core::CoreError::from(PixReader::open(&h.objs, "bad_pix_b.pix").await.err().unwrap()).http_status(), 400);
 
     h.objs.insert(pix_key.clone(), patch_pix_footer(&orig_pix, |f| { f.dict_start = u64::MAX - 4; f.dict_index_rel_off = 100; f.dict_len = 200; }));
-    assert_eq!(PixReader::open(&h.objs, &pix_key).await.err().unwrap().http_status(), 400);
+    assert_eq!(pika_core::CoreError::from(PixReader::open(&h.objs, &pix_key).await.err().unwrap()).http_status(), 400);
     assert_eq!(h.search(&SearchRequestParams { q: Some("alpha"), ..Default::default() }).await.unwrap_err().http_status(), 503);
     h.objs.insert(pix_key.clone(), orig_pix.clone());
 
@@ -1435,10 +1435,10 @@ async fn suite3_adversarial_corrupt_pix_pdc_prefix_and_skip_bounds_never_panic()
         out
     };
     h.objs.insert("bad_pdc_nonmono.pdc", make_bad_pdc(37, 10));
-    assert_eq!(PdcReader::open(&h.objs, "bad_pdc_nonmono.pdc").await.err().unwrap().http_status(), 400);
+    assert_eq!(pika_core::CoreError::from(PdcReader::open(&h.objs, "bad_pdc_nonmono.pdc").await.err().unwrap()).http_status(), 400);
 
     h.objs.insert(pdc_key.clone(), make_bad_pdc(0, pdc_fs as u64 + 5000));
-    assert_eq!(PdcReader::open(&h.objs, &pdc_key).await.err().unwrap().http_status(), 400);
+    assert_eq!(pika_core::CoreError::from(PdcReader::open(&h.objs, &pdc_key).await.err().unwrap()).http_status(), 400);
     assert_eq!(h.search(&SearchRequestParams { q: Some("alpha"), ..Default::default() }).await.unwrap_err().http_status(), 503);
 
     let mut bad_pdc_u32max = vec![0u8; 32];
@@ -1447,7 +1447,7 @@ async fn suite3_adversarial_corrupt_pix_pdc_prefix_and_skip_bounds_never_panic()
     bad_pdc_u32max[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
     bad_pdc_u32max[28..32].copy_from_slice(&PDC_MAGIC);
     h.objs.insert("bad_pdc_u32max.pdc", bad_pdc_u32max);
-    assert_eq!(PdcReader::open(&h.objs, "bad_pdc_u32max.pdc").await.err().unwrap().http_status(), 400);
+    assert_eq!(pika_core::CoreError::from(PdcReader::open(&h.objs, "bad_pdc_u32max.pdc").await.err().unwrap()).http_status(), 400);
     h.objs.insert(pdc_key, orig_pdc);
 
     // G1.3: Disordered / non-contiguous / out-of-bounds prefix TermMeta.post_range
@@ -1478,7 +1478,7 @@ async fn suite3_adversarial_corrupt_pix_pdc_prefix_and_skip_bounds_never_panic()
     let mut raw_pfoo = orig_pix[tm_pfoo.post_range.start as usize..tm_pfoo.post_range.end as usize].to_vec();
     assert!(u32::from_le_bytes(raw_pfoo[0..4].try_into().unwrap()) >= 2, "need >= 2 blocks to test skip[0].last_ord");
     raw_pfoo[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert_eq!(decode_all_postings(&raw_pfoo).err().unwrap().http_status(), 400);
+    assert_eq!(pika_core::CoreError::from(decode_all_postings(&raw_pfoo).err().unwrap()).http_status(), 400);
 
     for (offset, bytes) in [
         (tm_pfoo.post_range.start as usize + 4, u32::MAX.to_le_bytes().as_slice()),
@@ -1496,16 +1496,17 @@ async fn suite3_adversarial_corrupt_pix_pdc_prefix_and_skip_bounds_never_panic()
 
 #[tokio::test]
 async fn suite3_adversarial_ppos_pdc_and_dict_cursor_bounds() {
-    use pika_core::search_index::codec::{DictStreamCursor, decode_pdc_frame, decode_ppos_block, decode_ppos_doc};
+    use pika_core::search_index::ValidatedPdcReader;
+    use pika_core::search_index::codec::{DictStreamCursor, decode_ppos_block, decode_ppos_doc};
 
     // Gap 1a & 1b
-    assert_eq!(decode_ppos_doc(&[0], 0, u32::MAX).unwrap_err().http_status(), 400);
-    assert_eq!(decode_ppos_doc(&[0], 0, 2).unwrap_err().http_status(), 400);
-    assert_eq!(decode_ppos_block(&[0], &[10_000_000]).unwrap_err().http_status(), 400);
-    assert_eq!(decode_ppos_block(&[0], &vec![1; 1_000]).unwrap_err().http_status(), 400);
+    assert_eq!(pika_core::CoreError::from(decode_ppos_doc(&[0], 0, u32::MAX).unwrap_err()).http_status(), 400);
+    assert_eq!(pika_core::CoreError::from(decode_ppos_doc(&[0], 0, 2).unwrap_err()).http_status(), 400);
+    assert_eq!(pika_core::CoreError::from(decode_ppos_block(&[0], &[10_000_000]).unwrap_err()).http_status(), 400);
+    assert_eq!(pika_core::CoreError::from(decode_ppos_block(&[0], &vec![1; 1_000]).unwrap_err()).http_status(), 400);
     assert_eq!(decode_ppos_doc(&[0], 0, 1).unwrap(), vec![0]);
     if usize::BITS > 32 {
-        assert_eq!(decode_ppos_doc(&[0], (u32::MAX as usize) + 1, 1).unwrap_err().http_status(), 400);
+        assert_eq!(pika_core::CoreError::from(decode_ppos_doc(&[0], (u32::MAX as usize) + 1, 1).unwrap_err()).http_status(), 400);
     }
 
     // Gap 1c: Legitimate repeated term at positions [0, 1]
@@ -1522,8 +1523,8 @@ async fn suite3_adversarial_ppos_pdc_and_dict_cursor_bounds() {
 
     // Gap 1d & 1e
     let compressed = h.codec.compress(&[1u8, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF], 3).unwrap();
-    assert_eq!(decode_pdc_frame(&h.codec, &compressed).unwrap_err().http_status(), 400);
-    assert_eq!(DictStreamCursor::new("k.pix".into(), u64::MAX, 1).err().unwrap().http_status(), 400);
+    assert_eq!(ValidatedPdcReader::decode_frame(&h.codec, &compressed).unwrap_err().http_status(), 400);
+    assert_eq!(pika_core::CoreError::from(DictStreamCursor::new("k.pix".into(), u64::MAX, 1).err().unwrap()).http_status(), 400);
 }
 
 #[tokio::test]
@@ -1599,4 +1600,181 @@ async fn suite3_adversarial_merge_index_segments_corrupt_inputs_never_panic_or_o
     h.objs.insert(ppos1_key, orig_ppos1);
     let merged = h.merge_segments(&seg_ids).await.unwrap().unwrap();
     assert_eq!(merged.docs, 142);
+}
+
+/// RFC-009 §3.2 seam 5 / §8 Step 1 mandatory test:
+/// Inject invalid `.pdc` `kind` bytes (`5` and `255`) across ALL 3 production `ValidatedPdcReader`
+/// sites (`ops.rs:1032` compaction, `pipeline.rs:2147` stale-rules sibling re-redaction, and
+/// `pipeline.rs:2222` current-rules candidate fetch), verifying fail-closed rejection and zero
+/// corrupt segments published.
+#[tokio::test]
+async fn suite3_invalid_pdc_kind_rejected_across_all_three_production_paths() {
+    use pika_core::catalog::list_index_segments;
+    use pika_core::index_triplet_keys;
+    use pika_core::redact::RULES_VERSION;
+    use pika_core::search_index::codec::{PdcDoc, PdcWriter};
+    use pika_core::search_seam::SearchDoc;
+
+    for bad_kind in [5u8, 255u8] {
+        // --- Path 1: ops.rs:1032 (merge_index_segments / execute_compact_splits) ---
+        {
+            let h = s3_harness();
+            h.meta
+                .tx(|tx| {
+                    seed_session(tx, 1, "s-m1", Some("p"), Some("M1"), None, 50_000, 1)?;
+                    add_search_docs(
+                        tx,
+                        &[make_search_doc(
+                            10_000,
+                            1,
+                            0,
+                            0,
+                            SearchKind::User,
+                            Some("e0"),
+                            "cobalt merge one",
+                        )],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let seg1 = h.flush_hot(true).await.unwrap();
+
+            h.meta
+                .tx(|tx| {
+                    seed_session(tx, 2, "s-m2", Some("p"), Some("M2"), None, 51_000, 1)?;
+                    add_search_docs(
+                        tx,
+                        &[make_search_doc(
+                            11_000,
+                            2,
+                            0,
+                            0,
+                            SearchKind::User,
+                            Some("e1"),
+                            "cobalt merge two",
+                        )],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let seg2 = h.flush_hot(true).await.unwrap();
+
+            let (_, _, pdc1_key) = index_triplet_keys("default", &seg1.id);
+            let mut w = PdcWriter::new(&h.codec);
+            w.push(&PdcDoc::<u8> {
+                part: 0,
+                kind: bad_kind,
+                entry_id: Some("e0".into()),
+                text: "cobalt merge one".into(),
+            })
+            .unwrap();
+            h.objs.insert(pdc1_key, w.finish().unwrap());
+
+            let seg_ids = vec![seg1.id.clone(), seg2.id.clone()];
+            let err = h
+                .merge_segments(&seg_ids)
+                .await
+                .expect_err("invalid pdc kind must fail compaction");
+            assert_eq!(err.http_status(), 400);
+            assert!(err.to_string().contains("invalid pdc kind"), "{err}");
+
+            // Zero corrupt merged segment published: catalog still holds only the 2 original segments.
+            let remaining: Vec<String> = h
+                .meta
+                .read(|r| Ok(list_index_segments(r)?.into_iter().map(|s| s.id).collect()))
+                .unwrap();
+            assert_eq!(remaining.len(), 2);
+            assert!(remaining.contains(&seg1.id));
+            assert!(remaining.contains(&seg2.id));
+        }
+
+        // --- Path 2: pipeline.rs:2147 (stale rules_ver < RULES_VERSION sibling re-redaction) ---
+        {
+            let h = s3_harness();
+            let mut stale_doc: SearchDoc = make_search_doc(
+                20_000,
+                1,
+                0,
+                0,
+                SearchKind::Assistant,
+                Some("e-stale"),
+                "quartz stale candidate",
+            );
+            stale_doc.rules_ver = RULES_VERSION.saturating_sub(1);
+            h.meta
+                .tx(|tx| {
+                    seed_session(tx, 1, "s-stale", Some("p"), Some("Stale"), None, 50_000, 1)?;
+                    add_search_docs(tx, &[stale_doc])?;
+                    Ok(())
+                })
+                .unwrap();
+            let seg = h.flush_hot(true).await.unwrap();
+
+            let (_, _, pdc_key) = index_triplet_keys("default", &seg.id);
+            let mut w = PdcWriter::new(&h.codec);
+            w.push(&PdcDoc::<u8> {
+                part: 0,
+                kind: bad_kind,
+                entry_id: Some("e-stale".into()),
+                text: "quartz stale candidate".into(),
+            })
+            .unwrap();
+            h.objs.insert(pdc_key, w.finish().unwrap());
+
+            let err = h
+                .search(&SearchRequestParams {
+                    q: Some("quartz"),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.http_status(), 503);
+            assert!(err.to_string().contains("invalid pdc kind"), "{err}");
+        }
+
+        // --- Path 3: pipeline.rs:2222 (current rules_ver == RULES_VERSION candidate fetch) ---
+        {
+            let h = s3_harness();
+            h.meta
+                .tx(|tx| {
+                    seed_session(tx, 1, "s-cur", Some("p"), Some("Cur"), None, 50_000, 1)?;
+                    add_search_docs(
+                        tx,
+                        &[make_search_doc(
+                            30_000,
+                            1,
+                            0,
+                            0,
+                            SearchKind::User,
+                            Some("e-cur"),
+                            "amber current candidate",
+                        )],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let seg = h.flush_hot(true).await.unwrap();
+
+            let (_, _, pdc_key) = index_triplet_keys("default", &seg.id);
+            let mut w = PdcWriter::new(&h.codec);
+            w.push(&PdcDoc::<u8> {
+                part: 0,
+                kind: bad_kind,
+                entry_id: Some("e-cur".into()),
+                text: "amber current candidate".into(),
+            })
+            .unwrap();
+            h.objs.insert(pdc_key, w.finish().unwrap());
+
+            let err = h
+                .search(&SearchRequestParams {
+                    q: Some("amber"),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.http_status(), 503);
+            assert!(err.to_string().contains("invalid pdc kind"), "{err}");
+        }
+    }
 }

@@ -18,8 +18,9 @@ use crate::traits::{Clock, MetaRead, Objects, SqlVal, ZstdCodec, assert_bind_lim
 use crate::util::{base64_decode, base64url_encode, escape_html, format_iso_ms, serde_b64};
 use crate::{CoreError, CoreResult, EngineConfig, index_triplet_keys, sql_params};
 
+use super::ValidatedPdcReader;
 use super::codec::{
-    DocMeta, PdcDoc, PdcReader, PixReader, PostingBlock, SkipEntry, TermMeta, decode_all_postings,
+    DocMeta, PdcDoc, PixReader, PostingBlock, SkipEntry, TermMeta, decode_all_postings,
     decode_ppos_block, decode_posting_block, decode_skip_table, is_doc_dead,
 };
 use super::ops::IndexSegmentInfo;
@@ -1920,7 +1921,7 @@ impl<'a, O: Objects, Z: ZstdCodec> ObjectSearchIndex<'a, O, Z> {
     ) -> CoreResult<(ProjectedHits, usize)> {
         let mut pdc_fetches = 0usize;
         let mut pix_cache: HashMap<String, PixReader> = HashMap::new();
-        let mut pdc_cache: HashMap<String, PdcReader> = HashMap::new();
+        let mut pdc_cache: HashMap<String, ValidatedPdcReader> = HashMap::new();
 
         match picks {
             ProjectionPlan::Entries {
@@ -2045,11 +2046,11 @@ async fn get_or_open_pdc<'c, O: Objects>(
     objs: &O,
     uid: &str,
     seg_id: &str,
-    cache: &'c mut HashMap<String, PdcReader>,
-) -> CoreResult<&'c mut PdcReader> {
+    cache: &'c mut HashMap<String, ValidatedPdcReader>,
+) -> CoreResult<&'c mut ValidatedPdcReader> {
     if !cache.contains_key(seg_id) {
         let (_, _, pdc_key) = index_triplet_keys(uid, seg_id);
-        let reader = PdcReader::open(objs, &pdc_key).await?;
+        let reader = ValidatedPdcReader::open(objs, &pdc_key).await?;
         cache.insert(seg_id.to_owned(), reader);
     }
     Ok(cache.get_mut(seg_id).unwrap())
@@ -2064,7 +2065,7 @@ async fn project_single_candidate<O: Objects, Z: ZstdCodec>(
     cand: &Candidate,
     pdc_fetches: &mut usize,
     pix_cache: &mut HashMap<String, PixReader>,
-    pdc_cache: &mut HashMap<String, PdcReader>,
+    pdc_cache: &mut HashMap<String, ValidatedPdcReader>,
 ) -> CoreResult<Option<ProjectedEntry>> {
     if cand.rules_ver < redact::RULES_VERSION {
         // All-caller .pdc sibling-scope scrubbing (Owner, Public, Agent).
@@ -2145,7 +2146,7 @@ async fn project_single_candidate<O: Objects, Z: ZstdCodec>(
                 };
                 let pdc = get_or_open_pdc(objs, &plan.uid, seg_id, pdc_cache).await?;
                 let frames = pdc.read_frames(objs, codec, min_block, max_block).await?;
-                let frame_map: HashMap<u32, Vec<PdcDoc>> = frames.into_iter().collect();
+                let frame_map: HashMap<u32, Vec<PdcDoc<SearchKind>>> = frames.into_iter().collect();
 
                 let mut parts = Vec::with_capacity(metas_for_seq.len());
                 let mut target_eid = None;

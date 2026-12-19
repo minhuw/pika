@@ -115,17 +115,17 @@ pub async fn worker_execute_seal<O: Objects>(
     caps: &IsolateCaps,
 ) -> CoreResult<(Vec<ObjectIntentRow>, Option<JobCommitRpcReq>)> {
     let _permit = caps.try_acquire(MemOpClass::QueueSealSlice)?;
-    let mut intents = Vec::new();
-    let mut on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
-        intents.push(row);
+    let intents = std::sync::Mutex::new(Vec::new());
+    let on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
+        intents.lock().unwrap().push(row);
         Ok(())
     };
-    let exec_opt = execute_seal(engine_cfg, uid, plan, objs, codec, clock, id_gen, &mut on_intent).await?;
+    let exec_opt = execute_seal(engine_cfg, uid, plan, objs, codec, clock, id_gen, &on_intent).await?;
     let commit = exec_opt.map(|exec| JobCommitRpcReq::Seal {
         uid: uid.to_owned(),
         exec,
     });
-    Ok((intents, commit))
+    Ok((intents.into_inner().unwrap(), commit))
 }
 
 /// Stage-2 `FlushHot` execution inside `QueueWorker` (zero `Meta`/SQLite).
@@ -141,15 +141,15 @@ pub async fn worker_execute_flush_hot<O: Objects>(
     caps: &IsolateCaps,
 ) -> CoreResult<(Vec<ObjectIntentRow>, Option<JobCommitRpcReq>)> {
     let _permit = caps.try_acquire(MemOpClass::QueueFlushHot)?;
-    let mut intents = Vec::new();
-    let mut on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
-        intents.push(row);
+    let intents = std::sync::Mutex::new(Vec::new());
+    let on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
+        intents.lock().unwrap().push(row);
         Ok(())
     };
     let outcome =
-        execute_flush_hot(engine_cfg, uid, plan, objs, codec, clock, id_gen, &mut on_intent).await?;
+        execute_flush_hot(engine_cfg, uid, plan, objs, codec, clock, id_gen, &on_intent).await?;
     Ok((
-        intents,
+        intents.into_inner().unwrap(),
         Some(JobCommitRpcReq::FlushHot {
             uid: uid.to_owned(),
             outcome,
@@ -170,9 +170,9 @@ pub async fn worker_execute_compact_splits<O: Objects>(
     caps: &IsolateCaps,
 ) -> CoreResult<(Vec<ObjectIntentRow>, Option<JobCommitRpcReq>)> {
     let _permit = caps.try_acquire(MemOpClass::QueueCompactSplits)?;
-    let mut intents = Vec::new();
-    let mut on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
-        intents.push(row);
+    let intents = std::sync::Mutex::new(Vec::new());
+    let on_intent = |row: ObjectIntentRow| -> CoreResult<()> {
+        intents.lock().unwrap().push(row);
         Ok(())
     };
     let outcome = execute_compact_splits(
@@ -183,11 +183,11 @@ pub async fn worker_execute_compact_splits<O: Objects>(
         codec,
         clock,
         id_gen,
-        &mut on_intent,
+        &on_intent,
     )
     .await?;
     Ok((
-        intents,
+        intents.into_inner().unwrap(),
         Some(JobCommitRpcReq::CompactSplits {
             uid: uid.to_owned(),
             outcome,

@@ -490,6 +490,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "edge-store"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "base64ct",
+ "regex",
+ "roaring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tantivy-bitpacker",
+ "tantivy-common",
+ "tantivy-sstable",
+ "tokio",
+ "ulid",
+ "xxhash-rust",
+ "zstd",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1181,6 +1201,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64ct",
+ "edge-store",
  "hex",
  "regex",
  "roaring",

@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   rust-workspace:
-    name: Rust workspace (pika-core + pika-backend + pika-server)
+    name: Rust workspace (edge-store + pika-core + pika-backend + pika-server)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -24,6 +24,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
+          targets: wasm32-unknown-unknown
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
@@ -34,7 +35,35 @@ jobs:
         run: cargo test --locked --workspace
 
       - name: Run clippy
-        run: cargo clippy --locked --no-deps -p pika-backend -p pika --all-targets -- -D warnings
+        run: cargo clippy --locked --no-deps -p edge-store -p pika-core -p pika-backend -p pika --all-targets -- -D warnings
+
+      - name: Check edge-store feature matrix (native + wasm32)
+        run: |
+          for flags in \
+            "--no-default-features" \
+            "--no-default-features --features archive" \
+            "--no-default-features --features search" \
+            "--no-default-features --features redact" \
+            "--no-default-features --features test-support" \
+            "--all-features"; do
+            cargo check --locked -p edge-store $flags --all-targets
+            cargo check --locked -p edge-store --target wasm32-unknown-unknown $flags --all-targets
+          done
+          cargo clippy --locked -p edge-store --target wasm32-unknown-unknown --all-features --all-targets -- -D warnings
+
+  rust-msrv:
+    name: Rust MSRV (1.89)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@1.89.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace on Rust 1.89
+        run: cargo check --locked --workspace
 
   pika-edge:
     name: Cloudflare Worker (workers/pika-edge + wasm32)
