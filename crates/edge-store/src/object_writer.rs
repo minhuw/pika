@@ -13,6 +13,9 @@ use crate::io::{MIN_MULTIPART_PART_BYTES, MultipartUploadedPart, NoopUploadIdSin
 use crate::{StoreError, StoreResult};
 
 pub const OBJECT_SLAB_BYTES: usize = MIN_MULTIPART_PART_BYTES;
+#[cfg(target_arch = "wasm32")]
+pub const DEFAULT_MAX_CACHED_SLABS: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_CACHED_SLABS: usize = 4;
 
 /// Per-isolate reusable `5 MiB` slab pool to prevent `wasm32` `dlmalloc` fragmentation.

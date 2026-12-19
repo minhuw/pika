@@ -10,7 +10,7 @@ use anyhow::{Result, anyhow, bail};
 
 use crate::io::{
     Clock, IdGen, MAX_DELETE_BATCH_KEYS, MaybeSend, MultipartUploadedPart, ObjResult, ObjectListPage, Objects,
-    ObjectsError, ZstdCodec, validate_multipart_part_sizes,
+    ObjectsError, ZstdCodec, ZstdStreamDecoder, ZstdStreamEncoder, validate_multipart_part_sizes,
 };
 
 /// Identity "codec" framing raw bytes behind a 4-byte magic so corrupt frames are still detected.
@@ -19,6 +19,66 @@ use crate::io::{
 pub struct MockZstd;
 
 const MOCK_ZSTD_MAGIC: [u8; 4] = *b"MZS1";
+
+struct MockZstdStreamEncoder {
+    header_emitted: bool,
+}
+
+impl ZstdStreamEncoder for MockZstdStreamEncoder {
+    fn write_chunk(&mut self, raw: &[u8], out: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        if !self.header_emitted {
+            self.header_emitted = true;
+            out(&MOCK_ZSTD_MAGIC)?;
+        }
+        if !raw.is_empty() {
+            out(raw)?;
+        }
+        Ok(())
+    }
+
+    fn finish_into(mut self: Box<Self>, out: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        if !self.header_emitted {
+            self.header_emitted = true;
+            out(&MOCK_ZSTD_MAGIC)?;
+        }
+        Ok(())
+    }
+}
+
+struct MockZstdStreamDecoder {
+    header_buf: [u8; 4],
+    header_len: usize,
+    header_verified: bool,
+}
+
+impl ZstdStreamDecoder for MockZstdStreamDecoder {
+    fn feed(&mut self, mut comp: &[u8], out: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        if !self.header_verified {
+            let need = MOCK_ZSTD_MAGIC.len() - self.header_len;
+            let take = need.min(comp.len());
+            self.header_buf[self.header_len..self.header_len + take].copy_from_slice(&comp[..take]);
+            self.header_len += take;
+            comp = &comp[take..];
+            if self.header_len == MOCK_ZSTD_MAGIC.len() {
+                if self.header_buf != MOCK_ZSTD_MAGIC {
+                    bail!("invalid mock zstd frame");
+                }
+                self.header_verified = true;
+            }
+        }
+        if self.header_verified && !comp.is_empty() {
+            out(comp)?;
+        }
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>, _out: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        if !self.header_verified {
+            bail!("truncated mock zstd frame");
+        }
+        Ok(())
+    }
+}
 
 impl ZstdCodec for MockZstd {
     fn compress(&self, raw: &[u8], _level: i32) -> Result<Vec<u8>> {
@@ -33,6 +93,20 @@ impl ZstdCodec for MockZstd {
             Some(raw) => Ok(raw.to_vec()),
             None => bail!("invalid mock zstd frame"),
         }
+    }
+
+    fn new_stream_encoder(&self, _level: i32) -> Result<Box<dyn ZstdStreamEncoder>> {
+        Ok(Box::new(MockZstdStreamEncoder {
+            header_emitted: false,
+        }))
+    }
+
+    fn new_stream_decoder(&self) -> Result<Box<dyn ZstdStreamDecoder>> {
+        Ok(Box::new(MockZstdStreamDecoder {
+            header_buf: [0u8; 4],
+            header_len: 0,
+            header_verified: false,
+        }))
     }
 }
 
@@ -203,6 +277,23 @@ impl Objects for MemoryObjects {
             )));
         }
         Ok(bytes[start..end].to_vec())
+    }
+
+    async fn get_range_stream<F>(
+        &self,
+        key: &str,
+        start: u64,
+        end_exclusive: u64,
+        on_chunk: &mut F,
+    ) -> ObjResult<()>
+    where
+        F: FnMut(&[u8]) -> Result<()> + MaybeSend,
+    {
+        let slice = self.get_range(key, start, end_exclusive).await?;
+        for chunk in slice.chunks(16 * 1024) {
+            on_chunk(chunk).map_err(|e| ObjectsError::Transient(anyhow!(e)))?;
+        }
+        Ok(())
     }
 
     async fn get_stream<F>(&self, key: &str, on_chunk: &mut F) -> ObjResult<()>

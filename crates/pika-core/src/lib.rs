@@ -347,6 +347,22 @@ macro_rules! delegate_objects_method {
             self.inner.get_range(key, start, end_exclusive).await
         }
     };
+    (get_range_stream) => {
+        async fn get_range_stream<F>(
+            &self,
+            key: &str,
+            start: u64,
+            end_exclusive: u64,
+            on_chunk: &mut F,
+        ) -> crate::traits::ObjResult<()>
+        where
+            F: FnMut(&[u8]) -> anyhow::Result<()> + crate::traits::MaybeSend,
+        {
+            self.inner
+                .get_range_stream(key, start, end_exclusive, on_chunk)
+                .await
+        }
+    };
     (get_stream) => {
         async fn get_stream<F>(
             &self,

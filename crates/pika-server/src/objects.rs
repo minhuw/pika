@@ -391,6 +391,51 @@ impl Objects for LocalObjects {
         .map_err(|e| ObjectsError::Transient(anyhow::anyhow!("get_range join failed: {e}")))?
     }
 
+    async fn get_range_stream<F>(
+        &self,
+        key: &str,
+        start: u64,
+        end_exclusive: u64,
+        on_chunk: &mut F,
+    ) -> ObjResult<()>
+    where
+        F: FnMut(&[u8]) -> Result<()> + pika_core::traits::MaybeSend,
+    {
+        if end_exclusive < start {
+            return Err(ObjectsError::InvalidInput(format!(
+                "invalid byte range {start}..{end_exclusive}"
+            )));
+        }
+        let dest = self.resolve_key(key)?;
+        let mut file = match std::fs::File::open(&dest) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(ObjectsError::NotFound(key.to_owned()));
+            }
+            Err(e) => return Err(io_err("open object range stream", e)),
+        };
+        let mut remaining = end_exclusive - start;
+        if remaining == 0 {
+            return Ok(());
+        }
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| io_err("seek object range stream", e))?;
+        let buf_len = STREAM_CHUNK_BYTES.min(usize::try_from(remaining).unwrap_or(STREAM_CHUNK_BYTES));
+        let mut buf = vec![0u8; buf_len];
+        while remaining > 0 {
+            let want = buf.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
+            let n = file
+                .read(&mut buf[..want])
+                .map_err(|e| io_err("read object range stream", e))?;
+            if n == 0 {
+                break;
+            }
+            remaining -= n as u64;
+            on_chunk(&buf[..n]).map_err(ObjectsError::Transient)?;
+        }
+        Ok(())
+    }
+
     async fn get_stream<F>(&self, key: &str, on_chunk: &mut F) -> ObjResult<()>
     where
         F: FnMut(&[u8]) -> Result<()> + pika_core::traits::MaybeSend,
@@ -570,6 +615,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tail, part2);
+
+        // Streaming range read across chunk boundary matches exact slice.
+        let mut streamed = Vec::new();
+        let mut chunk_count = 0usize;
+        objs.get_range_stream(
+            k3,
+            (MIN_MULTIPART_PART_BYTES - 100_000) as u64,
+            (MIN_MULTIPART_PART_BYTES + part2.len()) as u64,
+            &mut |c| {
+                chunk_count += 1;
+                streamed.extend_from_slice(c);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(chunk_count >= 2);
+        assert_eq!(streamed.len(), 100_000 + part2.len());
+        assert_eq!(&streamed[100_000..], part2.as_slice());
 
         // No leftover files in .tmp or .multipart.
         assert_eq!(

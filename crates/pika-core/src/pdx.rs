@@ -1,14 +1,31 @@
 use serde::{Deserialize, Serialize};
 
+use crate::object_writer::BufferedObjectWriter;
 use crate::pricing::{ESTIMATED, RECORDED, UNPRICED};
-use crate::traits::{Objects, ZstdCodec};
-use crate::{CoreError, CoreResult};
+use crate::traits::{MaybeSend, Objects, UploadIdSink, ZstdCodec, ZstdStreamEncoder};
+use crate::util::{cut_chars, one_line};
+use crate::{CoreError, CoreResult, StoreError};
 
 pub const PDX_MAGIC: [u8; 4] = *b"PDX1";
 pub const PDX_VERSION: u16 = 1;
 pub const PDX_HEADER_LEN: usize = 36;
 pub const PDX_DIR_ENTRY_LEN: usize = 18;
 pub const PDX_ZSTD_LEVEL: i32 = 3;
+/// Raw decompressed section byte threshold above which callers should stream-decode `.pdx`
+/// sections (`SectionTag::{ToolCalls, Turns, SpokesmanRewrites}`) over `ZstdStreamDecoder`
+/// instead of materializing the full raw section (`RFC-009` §6.1 `4A.4`).
+pub const MAX_PDX_SECTION_STREAM_THRESHOLD: usize = 2 * 1024 * 1024;
+const PDX_STREAM_ENCODE_SCRATCH_BYTES: usize = 64 * 1024;
+const PDX_TOOL_SUMMARY_CHARS: usize = 160;
+const PDX_TOOL_SUMMARY_VAL_MAX_BYTES: usize = 2 * 1024;
+const PDX_TOOL_SUMMARY_RAW_PREFIX_BYTES: usize = 1024;
+
+/// Returns `true` when `entry.raw_len` exceeds [`MAX_PDX_SECTION_STREAM_THRESHOLD`] (`2 MiB`) and
+/// should be decoded incrementally via the streaming section decoders.
+#[inline]
+pub fn should_stream_pdx_section(entry: &PdxSectionDirEntry) -> bool {
+    (entry.raw_len as usize) > MAX_PDX_SECTION_STREAM_THRESHOLD
+}
 
 pub const PRICING_STATE_RECORDED: u8 = RECORDED as u8;
 pub const PRICING_STATE_ESTIMATED: u8 = ESTIMATED as u8;
@@ -381,34 +398,129 @@ pub enum PdxSection {
     FoldCheckpoint(PdxFoldCheckpoint),
 }
 
-struct BinWriter(Vec<u8>);
+struct BinStreamSink<'a> {
+    enc: Box<dyn ZstdStreamEncoder>,
+    comp: &'a mut Vec<u8>,
+    flushed_raw: u64,
+}
 
-impl BinWriter {
+struct BinWriter<'a> {
+    buf: Vec<u8>,
+    stream: Option<BinStreamSink<'a>>,
+}
+
+impl<'a> BinWriter<'a> {
     fn new() -> Self {
-        Self(Vec::new())
+        Self {
+            buf: Vec::new(),
+            stream: None,
+        }
     }
 
-    fn write_u8(&mut self, v: u8) {
-        self.0.push(v);
+    fn new_streaming(enc: Box<dyn ZstdStreamEncoder>, comp: &'a mut Vec<u8>) -> Self {
+        Self {
+            buf: Vec::with_capacity(PDX_STREAM_ENCODE_SCRATCH_BYTES),
+            stream: Some(BinStreamSink {
+                enc,
+                comp,
+                flushed_raw: 0,
+            }),
+        }
     }
 
-    fn write_u32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+    fn flush_stream_buf(&mut self) -> CoreResult<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(sink) = self.stream.as_mut() {
+            let chunk = &self.buf;
+            sink.enc
+                .write_chunk(chunk, &mut |c| {
+                    sink.comp.extend_from_slice(c);
+                    Ok(())
+                })
+                .map_err(CoreError::Internal)?;
+            sink.flushed_raw = sink
+                .flushed_raw
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| CoreError::PayloadTooLarge("pdx raw section overflow".to_owned()))?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> CoreResult<()> {
+        if self.stream.is_none() {
+            self.buf.extend_from_slice(bytes);
+            return Ok(());
+        }
+        if self.buf.len().saturating_add(bytes.len()) <= PDX_STREAM_ENCODE_SCRATCH_BYTES {
+            self.buf.extend_from_slice(bytes);
+            if self.buf.len() >= PDX_STREAM_ENCODE_SCRATCH_BYTES {
+                self.flush_stream_buf()?;
+            }
+            return Ok(());
+        }
+        self.flush_stream_buf()?;
+        if bytes.len() >= PDX_STREAM_ENCODE_SCRATCH_BYTES {
+            if let Some(sink) = self.stream.as_mut() {
+                for chunk in bytes.chunks(PDX_STREAM_ENCODE_SCRATCH_BYTES) {
+                    sink.enc
+                        .write_chunk(chunk, &mut |c| {
+                            sink.comp.extend_from_slice(c);
+                            Ok(())
+                        })
+                        .map_err(CoreError::Internal)?;
+                    sink.flushed_raw = sink
+                        .flushed_raw
+                        .checked_add(chunk.len() as u64)
+                        .ok_or_else(|| {
+                            CoreError::PayloadTooLarge("pdx raw section overflow".to_owned())
+                        })?;
+                }
+            }
+        } else {
+            self.buf.extend_from_slice(bytes);
+        }
+        Ok(())
+    }
+
+    fn finish_streaming(mut self) -> CoreResult<u32> {
+        self.flush_stream_buf()?;
+        let sink = self
+            .stream
+            .take()
+            .ok_or_else(|| CoreError::BadRequest("BinWriter not in streaming mode".to_owned()))?;
+        let comp = sink.comp;
+        sink.enc
+            .finish_into(&mut |c| {
+                comp.extend_from_slice(c);
+                Ok(())
+            })
+            .map_err(CoreError::Internal)?;
+        u32::try_from(sink.flushed_raw)
+            .map_err(|_| CoreError::PayloadTooLarge("pdx raw section exceeds u32".to_owned()))
+    }
+
+    fn write_u8(&mut self, v: u8) -> CoreResult<()> {
+        self.write_bytes(&[v])
+    }
+
+    fn write_u32(&mut self, v: u32) -> CoreResult<()> {
+        self.write_bytes(&v.to_le_bytes())
     }
 
     fn write_str(&mut self, s: &str) -> CoreResult<()> {
         let len = u32::try_from(s.len())
             .map_err(|_| CoreError::PayloadTooLarge("pdx string exceeds u32".to_owned()))?;
-        self.write_u32(len);
-        self.0.extend_from_slice(s.as_bytes());
-        Ok(())
+        self.write_u32(len)?;
+        self.write_bytes(s.as_bytes())
     }
 
     fn write_vec_len(&mut self, len: usize) -> CoreResult<()> {
         let len = u32::try_from(len)
             .map_err(|_| CoreError::PayloadTooLarge("pdx vec exceeds u32".to_owned()))?;
-        self.write_u32(len);
-        Ok(())
+        self.write_u32(len)
     }
 }
 
@@ -454,7 +566,7 @@ impl<'a> BinReader<'a> {
 }
 
 trait BinEncode {
-    fn encode(&self, w: &mut BinWriter) -> CoreResult<()>;
+    fn encode(&self, w: &mut BinWriter<'_>) -> CoreResult<()>;
 }
 
 trait BinDecode: Sized {
@@ -462,9 +574,8 @@ trait BinDecode: Sized {
 }
 
 impl BinEncode for u8 {
-    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
-        w.write_u8(*self);
-        Ok(())
+    fn encode(&self, w: &mut BinWriter<'_>) -> CoreResult<()> {
+        w.write_u8(*self)
     }
 }
 impl BinDecode for u8 {
@@ -474,9 +585,8 @@ impl BinDecode for u8 {
 }
 
 impl BinEncode for bool {
-    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
-        w.write_u8(u8::from(*self));
-        Ok(())
+    fn encode(&self, w: &mut BinWriter<'_>) -> CoreResult<()> {
+        w.write_u8(u8::from(*self))
     }
 }
 impl BinDecode for bool {
@@ -493,9 +603,8 @@ macro_rules! impl_le_codec {
     ($($ty:ty => $size:literal),* $(,)?) => {
         $(
             impl BinEncode for $ty {
-                fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
-                    w.0.extend_from_slice(&self.to_le_bytes());
-                    Ok(())
+                fn encode(&self, w: &mut BinWriter<'_>) -> CoreResult<()> {
+                    w.write_bytes(&self.to_le_bytes())
                 }
             }
             impl BinDecode for $ty {
@@ -510,7 +619,7 @@ macro_rules! impl_le_codec {
 impl_le_codec!(u32 => 4, u64 => 8, i64 => 8, f64 => 8);
 
 impl BinEncode for String {
-    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+    fn encode(&self, w: &mut BinWriter<'_>) -> CoreResult<()> {
         w.write_str(self)
     }
 }
@@ -525,7 +634,7 @@ impl BinDecode for String {
 }
 
 impl BinEncode for [i64; 4] {
-    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+    fn encode(&self, w: &mut BinWriter<'_>) -> CoreResult<()> {
         for v in self {
             v.encode(w)?;
         }
@@ -539,16 +648,13 @@ impl BinDecode for [i64; 4] {
 }
 
 impl<T: BinEncode> BinEncode for Option<T> {
-    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+    fn encode(&self, w: &mut BinWriter<'_>) -> CoreResult<()> {
         match self {
             Some(v) => {
-                w.write_u8(1);
+                w.write_u8(1)?;
                 v.encode(w)
             }
-            None => {
-                w.write_u8(0);
-                Ok(())
-            }
+            None => w.write_u8(0),
         }
     }
 }
@@ -563,7 +669,7 @@ impl<T: BinDecode> BinDecode for Option<T> {
 }
 
 impl<T: BinEncode> BinEncode for [T] {
-    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+    fn encode(&self, w: &mut BinWriter<'_>) -> CoreResult<()> {
         w.write_vec_len(self.len())?;
         for item in self {
             item.encode(w)?;
@@ -572,7 +678,7 @@ impl<T: BinEncode> BinEncode for [T] {
     }
 }
 impl<T: BinEncode> BinEncode for Vec<T> {
-    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+    fn encode(&self, w: &mut BinWriter<'_>) -> CoreResult<()> {
         self.as_slice().encode(w)
     }
 }
@@ -590,7 +696,7 @@ impl<T: BinDecode> BinDecode for Vec<T> {
 macro_rules! pdx_codec {
     ($ty:ident { $($field:ident),* $(,)? }) => {
         impl BinEncode for $ty {
-            fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+            fn encode(&self, w: &mut BinWriter<'_>) -> CoreResult<()> {
                 $(self.$field.encode(w)?;)*
                 Ok(())
             }
@@ -642,7 +748,7 @@ pdx_codec!(HerderStepCheckpoint {
 });
 
 impl BinEncode for SessionFoldCheckpoint {
-    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+    fn encode(&self, w: &mut BinWriter<'_>) -> CoreResult<()> {
         self.session_id.encode(w)?;
         self.device.encode(w)?;
         self.project.encode(w)?;
@@ -742,7 +848,7 @@ impl BinDecode for SessionFoldCheckpoint {
 }
 
 impl BinEncode for HerderFoldCheckpoint {
-    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+    fn encode(&self, w: &mut BinWriter<'_>) -> CoreResult<()> {
         self.run_id.encode(w)?;
         self.device.encode(w)?;
         self.repo.encode(w)?;
@@ -815,14 +921,14 @@ impl BinDecode for HerderFoldCheckpoint {
 }
 
 impl BinEncode for PdxFoldCheckpoint {
-    fn encode(&self, w: &mut BinWriter) -> CoreResult<()> {
+    fn encode(&self, w: &mut BinWriter<'_>) -> CoreResult<()> {
         match self {
             Self::Session(s) => {
-                w.write_u8(0);
+                w.write_u8(0)?;
                 s.encode(w)
             }
             Self::Herder(h) => {
-                w.write_u8(1);
+                w.write_u8(1)?;
                 h.encode(w)
             }
         }
@@ -844,7 +950,51 @@ impl BinDecode for PdxFoldCheckpoint {
 fn encode_bin<T: BinEncode + ?Sized>(val: &T) -> CoreResult<Vec<u8>> {
     let mut w = BinWriter::new();
     val.encode(&mut w)?;
-    Ok(w.0)
+    Ok(w.buf)
+}
+
+fn encode_section_compressed<T: BinEncode + ?Sized>(
+    codec: &dyn ZstdCodec,
+    val: &T,
+) -> CoreResult<(u32, Vec<u8>)> {
+    let enc = codec
+        .new_stream_encoder(PDX_ZSTD_LEVEL)
+        .map_err(CoreError::Internal)?;
+    let mut comp = Vec::new();
+    let mut w = BinWriter::new_streaming(enc, &mut comp);
+    val.encode(&mut w)?;
+    let raw_len = w.finish_streaming()?;
+    Ok((raw_len, comp))
+}
+
+fn write_pdx_header_and_dir(
+    stream_kind: PdxStreamKind,
+    start_off: u64,
+    end_off: u64,
+    start_seq: u32,
+    end_seq: u32,
+    dir: &[PdxSectionDirEntry],
+    out: &mut Vec<u8>,
+) -> CoreResult<()> {
+    let section_count = u16::try_from(dir.len())
+        .map_err(|_| CoreError::PayloadTooLarge("pdx section_count exceeds u16".to_owned()))?;
+    out.extend_from_slice(&PDX_MAGIC);
+    out.extend_from_slice(&PDX_VERSION.to_le_bytes());
+    out.push(stream_kind as u8);
+    out.push(0); // flags
+    out.extend_from_slice(&start_off.to_le_bytes());
+    out.extend_from_slice(&end_off.to_le_bytes());
+    out.extend_from_slice(&start_seq.to_le_bytes());
+    out.extend_from_slice(&end_seq.to_le_bytes());
+    out.extend_from_slice(&section_count.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    for entry in dir {
+        out.extend_from_slice(&(entry.tag as u16).to_le_bytes());
+        out.extend_from_slice(&entry.comp_off.to_le_bytes());
+        out.extend_from_slice(&entry.comp_len.to_le_bytes());
+        out.extend_from_slice(&entry.raw_len.to_le_bytes());
+    }
+    Ok(())
 }
 
 pub fn encode_section_payload(section: &PdxSection) -> CoreResult<Vec<u8>> {
@@ -880,67 +1030,162 @@ pub fn decode_section_payload(tag: SectionTag, raw: &[u8]) -> CoreResult<PdxSect
     Ok(out)
 }
 
+/// Encodes `pdx` one section at a time (streaming each section through `ZstdStreamEncoder` with a
+/// `64 KiB` scratch buffer rather than materializing all 9 raw sections simultaneously).
 pub fn encode_pdx(codec: &dyn ZstdCodec, pdx: &PdxFile) -> CoreResult<Vec<u8>> {
-    let raw_sections: [(SectionTag, Vec<u8>); 9] = [
-        (SectionTag::Entries, encode_bin(&pdx.entries)?),
-        (SectionTag::Turns, encode_bin(&pdx.turns)?),
-        (SectionTag::ModelCalls, encode_bin(&pdx.model_calls)?),
-        (SectionTag::ToolCalls, encode_bin(&pdx.tool_calls)?),
-        (SectionTag::UsageEvents, encode_bin(&pdx.usage_events)?),
-        (SectionTag::HerderEvents, encode_bin(&pdx.herder_events)?),
-        (SectionTag::SpokesmanRewrites, encode_bin(&pdx.spokesman_rewrites)?),
-        (SectionTag::OwnerTraceSummaries, encode_bin(&pdx.owner_trace_summaries)?),
-        (SectionTag::FoldCheckpoint, encode_bin(&pdx.fold_checkpoint)?),
-    ];
-
-    let section_count = raw_sections.len() as u16;
-    let payload_start = PdxHeader::dir_end_offset(section_count) as u64;
+    const SECTION_COUNT: u16 = 9;
+    let payload_start = PdxHeader::dir_end_offset(SECTION_COUNT) as u64;
     let mut cur_off = payload_start;
-    let mut dir = Vec::with_capacity(raw_sections.len());
-    let mut blobs = Vec::with_capacity(raw_sections.len());
+    let mut dir = Vec::with_capacity(SECTION_COUNT as usize);
+    let mut blobs = Vec::with_capacity(SECTION_COUNT as usize);
 
-    for (tag, raw) in &raw_sections {
-        let raw_len = u32::try_from(raw.len())
-            .map_err(|_| CoreError::PayloadTooLarge("pdx raw section exceeds u32".to_owned()))?;
-        let comp = codec.compress(raw, PDX_ZSTD_LEVEL)?;
-        let comp_len = u32::try_from(comp.len())
-            .map_err(|_| CoreError::PayloadTooLarge("pdx compressed section exceeds u32".to_owned()))?;
-        dir.push(PdxSectionDirEntry {
-            tag: *tag,
-            comp_off: cur_off,
-            comp_len,
-            raw_len,
-        });
-        cur_off = cur_off
-            .checked_add(u64::from(comp_len))
-            .ok_or_else(|| CoreError::PayloadTooLarge("pdx total size overflow".to_owned()))?;
-        blobs.push(comp);
+    macro_rules! push_section {
+        ($tag:expr, $val:expr) => {{
+            let (raw_len, comp) = encode_section_compressed(codec, $val)?;
+            let comp_len = u32::try_from(comp.len()).map_err(|_| {
+                CoreError::PayloadTooLarge("pdx compressed section exceeds u32".to_owned())
+            })?;
+            dir.push(PdxSectionDirEntry {
+                tag: $tag,
+                comp_off: cur_off,
+                comp_len,
+                raw_len,
+            });
+            cur_off = cur_off
+                .checked_add(u64::from(comp_len))
+                .ok_or_else(|| CoreError::PayloadTooLarge("pdx total size overflow".to_owned()))?;
+            blobs.push(comp);
+        }};
     }
+
+    push_section!(SectionTag::Entries, &pdx.entries);
+    push_section!(SectionTag::Turns, &pdx.turns);
+    push_section!(SectionTag::ModelCalls, &pdx.model_calls);
+    push_section!(SectionTag::ToolCalls, &pdx.tool_calls);
+    push_section!(SectionTag::UsageEvents, &pdx.usage_events);
+    push_section!(SectionTag::HerderEvents, &pdx.herder_events);
+    push_section!(SectionTag::SpokesmanRewrites, &pdx.spokesman_rewrites);
+    push_section!(SectionTag::OwnerTraceSummaries, &pdx.owner_trace_summaries);
+    push_section!(SectionTag::FoldCheckpoint, &pdx.fold_checkpoint);
 
     let out_cap = usize::try_from(cur_off)
         .map_err(|_| CoreError::PayloadTooLarge("pdx output exceeds usize".to_owned()))?;
     let mut out = Vec::with_capacity(out_cap);
-    out.extend_from_slice(&PDX_MAGIC);
-    out.extend_from_slice(&PDX_VERSION.to_le_bytes());
-    out.push(pdx.stream_kind as u8);
-    out.push(0); // flags
-    out.extend_from_slice(&pdx.start_off.to_le_bytes());
-    out.extend_from_slice(&pdx.end_off.to_le_bytes());
-    out.extend_from_slice(&pdx.start_seq.to_le_bytes());
-    out.extend_from_slice(&pdx.end_seq.to_le_bytes());
-    out.extend_from_slice(&section_count.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-
-    for entry in &dir {
-        out.extend_from_slice(&(entry.tag as u16).to_le_bytes());
-        out.extend_from_slice(&entry.comp_off.to_le_bytes());
-        out.extend_from_slice(&entry.comp_len.to_le_bytes());
-        out.extend_from_slice(&entry.raw_len.to_le_bytes());
-    }
+    write_pdx_header_and_dir(
+        pdx.stream_kind,
+        pdx.start_off,
+        pdx.end_off,
+        pdx.start_seq,
+        pdx.end_seq,
+        &dir,
+        &mut out,
+    )?;
     for blob in blobs {
         out.extend_from_slice(&blob);
     }
     Ok(out)
+}
+
+/// Consumes `pdx`, encodes and compresses one section at a time (dropping each source section
+/// immediately after compression), and streams header + directory + compressed section blobs
+/// directly into `writer` (dropping each compressed blob immediately after writing, eliminating
+/// the `2×` `out: Vec<u8>` copy) (`RFC-009` §6.1 `4A.4`).
+pub async fn encode_pdx_streaming<O, E, S>(
+    codec: &dyn ZstdCodec,
+    pdx: PdxFile,
+    mut writer: BufferedObjectWriter,
+    objs: &O,
+    sink: &S,
+) -> Result<u64, E>
+where
+    O: Objects,
+    E: From<CoreError> + From<StoreError>,
+    S: UploadIdSink<E>,
+{
+    let PdxFile {
+        stream_kind,
+        start_off,
+        end_off,
+        start_seq,
+        end_seq,
+        entries,
+        turns,
+        model_calls,
+        tool_calls,
+        usage_events,
+        herder_events,
+        spokesman_rewrites,
+        owner_trace_summaries,
+        fold_checkpoint,
+    } = pdx;
+
+    const SECTION_COUNT: u16 = 9;
+    let payload_start = PdxHeader::dir_end_offset(SECTION_COUNT) as u64;
+    let mut cur_off = payload_start;
+    let mut dir = Vec::with_capacity(SECTION_COUNT as usize);
+    let mut blobs = Vec::with_capacity(SECTION_COUNT as usize);
+
+    let build_res: CoreResult<()> = (|| {
+        macro_rules! push_owned_section {
+            ($tag:expr, $val:expr) => {{
+                let owned = $val;
+                let (raw_len, comp) = encode_section_compressed(codec, &owned)?;
+                drop(owned);
+                let comp_len = u32::try_from(comp.len()).map_err(|_| {
+                    CoreError::PayloadTooLarge("pdx compressed section exceeds u32".to_owned())
+                })?;
+                dir.push(PdxSectionDirEntry {
+                    tag: $tag,
+                    comp_off: cur_off,
+                    comp_len,
+                    raw_len,
+                });
+                cur_off = cur_off.checked_add(u64::from(comp_len)).ok_or_else(|| {
+                    CoreError::PayloadTooLarge("pdx total size overflow".to_owned())
+                })?;
+                blobs.push(comp);
+            }};
+        }
+
+        push_owned_section!(SectionTag::Entries, entries);
+        push_owned_section!(SectionTag::Turns, turns);
+        push_owned_section!(SectionTag::ModelCalls, model_calls);
+        push_owned_section!(SectionTag::ToolCalls, tool_calls);
+        push_owned_section!(SectionTag::UsageEvents, usage_events);
+        push_owned_section!(SectionTag::HerderEvents, herder_events);
+        push_owned_section!(SectionTag::SpokesmanRewrites, spokesman_rewrites);
+        push_owned_section!(SectionTag::OwnerTraceSummaries, owner_trace_summaries);
+        push_owned_section!(SectionTag::FoldCheckpoint, fold_checkpoint);
+        Ok(())
+    })();
+
+    if let Err(err) = build_res {
+        let _ = writer.abort(objs).await;
+        return Err(E::from(err));
+    }
+
+    let mut header_buf = Vec::with_capacity(PdxHeader::dir_end_offset(SECTION_COUNT));
+    if let Err(err) =
+        write_pdx_header_and_dir(stream_kind, start_off, end_off, start_seq, end_seq, &dir, &mut header_buf)
+    {
+        let _ = writer.abort(objs).await;
+        return Err(E::from(err));
+    }
+    if let Err(err) = writer.write(objs, &header_buf, sink).await {
+        let _ = writer.abort(objs).await;
+        return Err(err);
+    }
+    drop(header_buf);
+
+    for blob in blobs {
+        if let Err(err) = writer.write(objs, &blob, sink).await {
+            let _ = writer.abort(objs).await;
+            return Err(err);
+        }
+        drop(blob);
+    }
+
+    writer.finish(objs).await.map_err(E::from)
 }
 
 pub fn decode_pdx_header(bytes: &[u8]) -> CoreResult<PdxHeader> {
@@ -1132,6 +1377,2164 @@ pub fn decode_pdx(codec: &dyn ZstdCodec, bytes: &[u8]) -> CoreResult<PdxFile> {
         fold_checkpoint: fold_checkpoint
             .ok_or_else(|| CoreError::BadRequest("pdx missing FoldCheckpoint section".to_owned()))?,
     })
+}
+
+// ============================================================================
+// Streaming `.pdx` section decoders (`RFC-009` §6.1 4A.4)
+// ============================================================================
+
+/// Streaming UTF-8 validator that handles multi-byte codepoints split across arbitrary chunk
+/// boundaries and yields valid `&str` chunks to a caller sink in `O(1)` RAM.
+#[derive(Default)]
+struct Utf8StreamValidator {
+    pending: [u8; 4],
+    pending_len: usize,
+}
+
+impl Utf8StreamValidator {
+    fn push(&mut self, mut bytes: &[u8], on_str: &mut impl FnMut(&str)) -> CoreResult<()> {
+        if self.pending_len > 0 {
+            let expected = match self.pending[0] {
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                _ => return Err(CoreError::BadRequest("invalid utf8 in pdx".to_owned())),
+            };
+            let need = expected - self.pending_len;
+            let take = need.min(bytes.len());
+            self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&bytes[..take]);
+            self.pending_len += take;
+            bytes = &bytes[take..];
+            if self.pending_len < expected {
+                return Ok(());
+            }
+            let s = std::str::from_utf8(&self.pending[..expected])
+                .map_err(|e| CoreError::BadRequest(format!("invalid utf8 in pdx: {e}")))?;
+            on_str(s);
+            self.pending_len = 0;
+        }
+
+        if !bytes.is_empty() {
+            match std::str::from_utf8(bytes) {
+                Ok(s) => {
+                    on_str(s);
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        let s = std::str::from_utf8(&bytes[..valid]).expect("valid utf8 prefix");
+                        on_str(s);
+                    }
+                    if e.error_len().is_some() {
+                        return Err(CoreError::BadRequest(format!("invalid utf8 in pdx: {e}")));
+                    }
+                    let tail = &bytes[valid..];
+                    self.pending[..tail.len()].copy_from_slice(tail);
+                    self.pending_len = tail.len();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> CoreResult<()> {
+        if self.pending_len != 0 {
+            return Err(CoreError::BadRequest("invalid utf8 in pdx: truncated sequence".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+/// Zero-DOM streaming JSON scanner extracting the canonical 160-char tool argument summary
+/// matching `fold::reducer::tool_summary_from_value` in `O(1)` RAM (`< 16 KiB`), even on
+/// `10–30 MiB` `{"nums":[0,0,...]}` or huge string arguments.
+#[derive(Default)]
+pub struct StreamingToolArgsSummarizer {
+    raw_prefix: String,
+    root_state: JsonRootState,
+    // Depth-1 object parser state
+    depth: usize,
+    obj_phase: JsonObjPhase,
+    in_string: bool,
+    escape: bool,
+    unicode_digits: u8,
+    unicode_acc: u16,
+    high_surrogate: Option<u16>,
+    cur_key: String,
+    cur_key_overflow: bool,
+    cur_val_kind: JsonValKind,
+    cur_val_buf: String,
+    cur_val_chars: usize,
+    cur_val_has_non_ws: bool,
+    cur_val_truncated: bool,
+    // Captured top-level fields (last-duplicate-key wins)
+    command: Option<String>,
+    cmd: Option<String>,
+    path: Option<String>,
+    file_path: Option<String>,
+    offset: Option<String>,
+    limit: Option<String>,
+    pattern: Option<String>,
+    query: Option<String>,
+    url: Option<String>,
+    subagent_type: Option<String>,
+    description: Option<String>,
+    // Fallback string candidates
+    first_short_str: Option<String>,
+    first_any_str: Option<String>,
+    saw_malformed: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum JsonRootState {
+    #[default]
+    LeadingWs,
+    Object,
+    Null,
+    Other,
+    Done,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum JsonObjPhase {
+    #[default]
+    ExpectKeyOrEnd,
+    InKey,
+    ExpectColon,
+    ExpectValue,
+    InScalarVal,
+    InNested,
+    ExpectCommaOrEnd,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum JsonValKind {
+    #[default]
+    None,
+    String,
+    Number,
+    OtherLiteral,
+}
+
+impl StreamingToolArgsSummarizer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_str(&mut self, chunk: &str) {
+        if self.raw_prefix.len() < PDX_TOOL_SUMMARY_RAW_PREFIX_BYTES {
+            let rem = PDX_TOOL_SUMMARY_RAW_PREFIX_BYTES - self.raw_prefix.len();
+            let mut take = rem.min(chunk.len());
+            while take > 0 && !chunk.is_char_boundary(take) {
+                take -= 1;
+            }
+            self.raw_prefix.push_str(&chunk[..take]);
+        }
+        if self.saw_malformed || matches!(self.root_state, JsonRootState::Other | JsonRootState::Done) {
+            return;
+        }
+        for ch in chunk.chars() {
+            self.step_char(ch);
+            if self.saw_malformed || matches!(self.root_state, JsonRootState::Other | JsonRootState::Done) {
+                break;
+            }
+        }
+    }
+
+    fn step_char(&mut self, ch: char) {
+        match self.root_state {
+            JsonRootState::LeadingWs => {
+                if ch.is_ascii_whitespace() {
+                    return;
+                }
+                match ch {
+                    '{' => {
+                        self.root_state = JsonRootState::Object;
+                        self.depth = 1;
+                        self.obj_phase = JsonObjPhase::ExpectKeyOrEnd;
+                    }
+                    'n' => {
+                        self.root_state = JsonRootState::Null;
+                    }
+                    _ => {
+                        self.root_state = JsonRootState::Other;
+                    }
+                }
+            }
+            JsonRootState::Null => {
+                if !matches!(ch, 'u' | 'l') && !ch.is_ascii_whitespace() {
+                    self.root_state = JsonRootState::Other;
+                }
+            }
+            JsonRootState::Object => self.step_object_char(ch),
+            JsonRootState::Other | JsonRootState::Done => {}
+        }
+    }
+
+    fn flush_high_surrogate_to_val(&mut self) {
+        if self.high_surrogate.take().is_some() {
+            self.push_decoded_char('\u{FFFD}');
+        }
+    }
+
+    fn push_decoded_char(&mut self, ch: char) {
+        match self.obj_phase {
+            JsonObjPhase::InKey => {
+                if self.cur_key.len() < 64 {
+                    self.cur_key.push(ch);
+                } else {
+                    self.cur_key_overflow = true;
+                }
+            }
+            JsonObjPhase::InScalarVal if self.cur_val_kind == JsonValKind::String => {
+                self.cur_val_chars += 1;
+                if !ch.is_whitespace() {
+                    self.cur_val_has_non_ws = true;
+                }
+                if self.cur_val_buf.len() + ch.len_utf8() <= PDX_TOOL_SUMMARY_VAL_MAX_BYTES {
+                    self.cur_val_buf.push(ch);
+                } else {
+                    self.cur_val_truncated = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn step_string_char(&mut self, ch: char) -> bool {
+        if self.unicode_digits > 0 {
+            let Some(d) = ch.to_digit(16) else {
+                self.saw_malformed = true;
+                return false;
+            };
+            self.unicode_acc = (self.unicode_acc << 4) | (d as u16);
+            self.unicode_digits -= 1;
+            if self.unicode_digits == 0 {
+                let code = self.unicode_acc;
+                if let Some(hi) = self.high_surrogate.take() {
+                    if (0xDC00..=0xDFFF).contains(&code) {
+                        let cp = 0x10000 + (((u32::from(hi) - 0xD800) << 10) | (u32::from(code) - 0xDC00));
+                        let c = char::from_u32(cp).unwrap_or('\u{FFFD}');
+                        self.push_decoded_char(c);
+                    } else {
+                        self.push_decoded_char('\u{FFFD}');
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            self.high_surrogate = Some(code);
+                        } else {
+                            self.push_decoded_char(char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}'));
+                        }
+                    }
+                } else if (0xD800..=0xDBFF).contains(&code) {
+                    self.high_surrogate = Some(code);
+                } else {
+                    self.push_decoded_char(char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}'));
+                }
+            }
+            return false;
+        }
+        if self.escape {
+            self.escape = false;
+            if ch == 'u' {
+                self.unicode_digits = 4;
+                self.unicode_acc = 0;
+                return false;
+            }
+            self.flush_high_surrogate_to_val();
+            let decoded = match ch {
+                '"' => '"',
+                '\\' => '\\',
+                '/' => '/',
+                'b' => '\u{0008}',
+                'f' => '\u{000C}',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                other => other,
+            };
+            self.push_decoded_char(decoded);
+            return false;
+        }
+        if ch == '\\' {
+            self.escape = true;
+            return false;
+        }
+        self.flush_high_surrogate_to_val();
+        if ch == '"' {
+            self.in_string = false;
+            return true;
+        }
+        self.push_decoded_char(ch);
+        false
+    }
+
+    fn finish_scalar_value(&mut self) {
+        let key = if self.cur_key_overflow { "" } else { self.cur_key.as_str() };
+        match self.cur_val_kind {
+            JsonValKind::String => {
+                if self.cur_val_has_non_ws {
+                    let val = std::mem::take(&mut self.cur_val_buf);
+                    match key {
+                        "command" => self.command = Some(val.clone()),
+                        "cmd" => self.cmd = Some(val.clone()),
+                        "path" => self.path = Some(val.clone()),
+                        "file_path" => self.file_path = Some(val.clone()),
+                        "offset" => self.offset = Some(val.trim().to_owned()),
+                        "limit" => self.limit = Some(val.trim().to_owned()),
+                        "pattern" => self.pattern = Some(val.clone()),
+                        "query" => self.query = Some(val.clone()),
+                        "url" => self.url = Some(val.clone()),
+                        "subagent_type" => self.subagent_type = Some(val.clone()),
+                        "description" => self.description = Some(val.clone()),
+                        _ => {}
+                    }
+                    if self.first_short_str.is_none()
+                        && !self.cur_val_truncated
+                        && self.cur_val_chars <= PDX_TOOL_SUMMARY_CHARS
+                    {
+                        self.first_short_str = Some(val.clone());
+                    }
+                    if self.first_any_str.is_none() {
+                        self.first_any_str = Some(val);
+                    }
+                }
+            }
+            JsonValKind::Number => {
+                let val = std::mem::take(&mut self.cur_val_buf);
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    match key {
+                        "offset" => self.offset = Some(trimmed.to_owned()),
+                        "limit" => self.limit = Some(trimmed.to_owned()),
+                        _ => {}
+                    }
+                }
+            }
+            JsonValKind::None | JsonValKind::OtherLiteral => {}
+        }
+        self.cur_key.clear();
+        self.cur_key_overflow = false;
+        self.cur_val_kind = JsonValKind::None;
+        self.cur_val_buf.clear();
+        self.cur_val_chars = 0;
+        self.cur_val_has_non_ws = false;
+        self.cur_val_truncated = false;
+    }
+
+    fn step_object_char(&mut self, ch: char) {
+        match self.obj_phase {
+            JsonObjPhase::ExpectKeyOrEnd => {
+                if ch.is_ascii_whitespace() {
+                    return;
+                }
+                match ch {
+                    '}' => {
+                        self.depth = 0;
+                        self.root_state = JsonRootState::Done;
+                    }
+                    '"' => {
+                        self.cur_key.clear();
+                        self.cur_key_overflow = false;
+                        self.in_string = true;
+                        self.escape = false;
+                        self.unicode_digits = 0;
+                        self.high_surrogate = None;
+                        self.obj_phase = JsonObjPhase::InKey;
+                    }
+                    _ => self.saw_malformed = true,
+                }
+            }
+            JsonObjPhase::InKey => {
+                if self.step_string_char(ch) {
+                    self.obj_phase = JsonObjPhase::ExpectColon;
+                }
+            }
+            JsonObjPhase::ExpectColon => {
+                if ch.is_ascii_whitespace() {
+                    return;
+                }
+                if ch == ':' {
+                    self.obj_phase = JsonObjPhase::ExpectValue;
+                } else {
+                    self.saw_malformed = true;
+                }
+            }
+            JsonObjPhase::ExpectValue => {
+                if ch.is_ascii_whitespace() {
+                    return;
+                }
+                self.cur_val_buf.clear();
+                self.cur_val_chars = 0;
+                self.cur_val_has_non_ws = false;
+                self.cur_val_truncated = false;
+                match ch {
+                    '"' => {
+                        self.cur_val_kind = JsonValKind::String;
+                        self.in_string = true;
+                        self.escape = false;
+                        self.unicode_digits = 0;
+                        self.high_surrogate = None;
+                        self.obj_phase = JsonObjPhase::InScalarVal;
+                    }
+                    '{' | '[' => {
+                        self.cur_val_kind = JsonValKind::None;
+                        self.depth += 1;
+                        self.in_string = false;
+                        self.escape = false;
+                        self.obj_phase = JsonObjPhase::InNested;
+                    }
+                    '-' | '0'..='9' => {
+                        self.cur_val_kind = JsonValKind::Number;
+                        self.cur_val_buf.push(ch);
+                        self.obj_phase = JsonObjPhase::InScalarVal;
+                    }
+                    't' | 'f' | 'n' => {
+                        self.cur_val_kind = JsonValKind::OtherLiteral;
+                        self.obj_phase = JsonObjPhase::InScalarVal;
+                    }
+                    _ => self.saw_malformed = true,
+                }
+            }
+            JsonObjPhase::InScalarVal => match self.cur_val_kind {
+                JsonValKind::String => {
+                    if self.step_string_char(ch) {
+                        self.finish_scalar_value();
+                        self.obj_phase = JsonObjPhase::ExpectCommaOrEnd;
+                    }
+                }
+                JsonValKind::Number => {
+                    if matches!(ch, '0'..='9' | '.' | 'e' | 'E' | '+' | '-') {
+                        if self.cur_val_buf.len() < 64 {
+                            self.cur_val_buf.push(ch);
+                        }
+                    } else {
+                        self.finish_scalar_value();
+                        self.obj_phase = JsonObjPhase::ExpectCommaOrEnd;
+                        self.step_object_char(ch);
+                    }
+                }
+                JsonValKind::OtherLiteral => {
+                    if ch.is_ascii_alphabetic() {
+                        // skip true/false/null letters
+                    } else {
+                        self.finish_scalar_value();
+                        self.obj_phase = JsonObjPhase::ExpectCommaOrEnd;
+                        self.step_object_char(ch);
+                    }
+                }
+                JsonValKind::None => {}
+            },
+            JsonObjPhase::InNested => {
+                if self.in_string {
+                    if self.escape {
+                        self.escape = false;
+                    } else if ch == '\\' {
+                        self.escape = true;
+                    } else if ch == '"' {
+                        self.in_string = false;
+                    }
+                    return;
+                }
+                match ch {
+                    '"' => self.in_string = true,
+                    '{' | '[' => self.depth += 1,
+                    '}' | ']' => {
+                        self.depth -= 1;
+                        if self.depth == 1 {
+                            self.cur_key.clear();
+                            self.cur_key_overflow = false;
+                            self.obj_phase = JsonObjPhase::ExpectCommaOrEnd;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            JsonObjPhase::ExpectCommaOrEnd => {
+                if ch.is_ascii_whitespace() {
+                    return;
+                }
+                match ch {
+                    ',' => self.obj_phase = JsonObjPhase::ExpectKeyOrEnd,
+                    '}' => {
+                        self.depth = 0;
+                        self.root_state = JsonRootState::Done;
+                    }
+                    _ => self.saw_malformed = true,
+                }
+            }
+        }
+    }
+
+    pub fn finish(&self, tool_name: &str) -> String {
+        fn first_line(s: &str) -> &str {
+            let s = s.trim_start();
+            s.split(['\n', '\r']).next().unwrap_or(s)
+        }
+        fn cut_to_chars(mut s: String, max: usize) -> String {
+            let len = cut_chars(&s, max).len();
+            s.truncate(len);
+            s
+        }
+
+        if self.root_state == JsonRootState::Null && self.raw_prefix.trim() == "null" {
+            return String::new();
+        }
+        if self.saw_malformed || self.root_state != JsonRootState::Done {
+            return cut_chars(&one_line(&self.raw_prefix), PDX_TOOL_SUMMARY_CHARS).to_owned();
+        }
+        let path = || self.path.as_deref().or(self.file_path.as_deref());
+        let text = match tool_name.to_ascii_lowercase().as_str() {
+            "bash" | "shell" | "powershell" => self
+                .command
+                .as_deref()
+                .or(self.cmd.as_deref())
+                .map(|c| one_line(first_line(c))),
+            "read" => path().map(|p| {
+                let range = match (self.offset.as_deref(), self.limit.as_deref()) {
+                    (Some(o), Some(l)) => format!(":{o}-{l}"),
+                    (Some(o), None) => format!(":{o}"),
+                    (None, Some(l)) => format!(":-{l}"),
+                    (None, None) => String::new(),
+                };
+                one_line(&format!("{p}{range}"))
+            }),
+            "write" | "edit" => path().map(one_line),
+            "grep" | "find" | "ls" | "glob" => match (self.pattern.as_deref(), path()) {
+                (Some(pat), Some(p)) => Some(one_line(&format!("{pat} in {p}"))),
+                (pat, p) => pat.or(p).map(one_line),
+            },
+            "web_search" => self.query.as_deref().map(one_line),
+            "web_fetch" => self.url.as_deref().map(one_line),
+            "agent" => match (self.subagent_type.as_deref(), self.description.as_deref()) {
+                (Some(ty), Some(desc)) => Some(one_line(&format!("{ty}: {desc}"))),
+                (ty, desc) => ty.or(desc).map(one_line),
+            },
+            _ => None,
+        };
+        let summary = text.unwrap_or_else(|| {
+            if let Some(short) = &self.first_short_str {
+                one_line(short)
+            } else if let Some(any) = &self.first_any_str {
+                one_line(first_line(any))
+            } else {
+                String::new()
+            }
+        });
+        cut_to_chars(summary, PDX_TOOL_SUMMARY_CHARS)
+    }
+}
+
+/// Push-fed binary input buffer shared by streaming `.pdx` section parsers.
+#[derive(Default)]
+struct StreamBinBuf {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl StreamBinBuf {
+    fn push(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if self.pos > 0 && (self.pos == self.buf.len() || self.buf.len() >= 64 * 1024) {
+            self.compact();
+        }
+        self.buf.extend_from_slice(data);
+    }
+
+    fn compact(&mut self) {
+        if self.pos == 0 {
+            return;
+        }
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else {
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(self.buf.len() - self.pos);
+            self.pos = 0;
+        }
+    }
+
+    #[inline]
+    fn available(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    fn try_read_u8(&mut self) -> Option<u8> {
+        if self.available() < 1 {
+            return None;
+        }
+        let v = self.buf[self.pos];
+        self.pos += 1;
+        Some(v)
+    }
+
+    fn try_read_u32(&mut self) -> Option<u32> {
+        if self.available() < 4 {
+            return None;
+        }
+        let v = u32::from_le_bytes(self.buf[self.pos..self.pos + 4].try_into().unwrap());
+        self.pos += 4;
+        Some(v)
+    }
+
+    fn try_read_i64(&mut self) -> Option<i64> {
+        if self.available() < 8 {
+            return None;
+        }
+        let v = i64::from_le_bytes(self.buf[self.pos..self.pos + 8].try_into().unwrap());
+        self.pos += 8;
+        Some(v)
+    }
+
+    fn try_read_opt_u32(&mut self) -> CoreResult<Option<Option<u32>>> {
+        if self.available() < 1 {
+            return Ok(None);
+        }
+        match self.buf[self.pos] {
+            0 => {
+                self.pos += 1;
+                Ok(Some(None))
+            }
+            1 => {
+                if self.available() < 5 {
+                    return Ok(None);
+                }
+                let v = u32::from_le_bytes(self.buf[self.pos + 1..self.pos + 5].try_into().unwrap());
+                self.pos += 5;
+                Ok(Some(Some(v)))
+            }
+            other => Err(CoreError::BadRequest(format!("invalid option tag {other}"))),
+        }
+    }
+
+    fn try_read_opt_i64(&mut self) -> CoreResult<Option<Option<i64>>> {
+        if self.available() < 1 {
+            return Ok(None);
+        }
+        match self.buf[self.pos] {
+            0 => {
+                self.pos += 1;
+                Ok(Some(None))
+            }
+            1 => {
+                if self.available() < 9 {
+                    return Ok(None);
+                }
+                let v = i64::from_le_bytes(self.buf[self.pos + 1..self.pos + 9].try_into().unwrap());
+                self.pos += 9;
+                Ok(Some(Some(v)))
+            }
+            other => Err(CoreError::BadRequest(format!("invalid option tag {other}"))),
+        }
+    }
+
+    fn try_read_opt_bool(&mut self) -> CoreResult<Option<Option<bool>>> {
+        if self.available() < 1 {
+            return Ok(None);
+        }
+        match self.buf[self.pos] {
+            0 => {
+                self.pos += 1;
+                Ok(Some(None))
+            }
+            1 => {
+                if self.available() < 2 {
+                    return Ok(None);
+                }
+                let b = match self.buf[self.pos + 1] {
+                    0 => false,
+                    1 => true,
+                    other => return Err(CoreError::BadRequest(format!("invalid bool tag {other}"))),
+                };
+                self.pos += 2;
+                Ok(Some(Some(b)))
+            }
+            other => Err(CoreError::BadRequest(format!("invalid option tag {other}"))),
+        }
+    }
+
+    fn try_read_opt_spill(&mut self) -> CoreResult<Option<Option<PdxSpillRef>>> {
+        if self.available() < 1 {
+            return Ok(None);
+        }
+        match self.buf[self.pos] {
+            0 => {
+                self.pos += 1;
+                Ok(Some(None))
+            }
+            1 => {
+                if self.available() < 17 {
+                    return Ok(None);
+                }
+                let p = self.pos + 1;
+                let seq = u32::from_le_bytes(self.buf[p..p + 4].try_into().unwrap());
+                let offset = u64::from_le_bytes(self.buf[p + 4..p + 12].try_into().unwrap());
+                let len = u32::from_le_bytes(self.buf[p + 12..p + 16].try_into().unwrap());
+                self.pos += 17;
+                Ok(Some(Some(PdxSpillRef { seq, offset, len })))
+            }
+            other => Err(CoreError::BadRequest(format!("invalid option tag {other}"))),
+        }
+    }
+}
+
+/// Incremental UTF-8 string reader that feeds decoded `&str` chunks to a sink without needing the
+/// entire string contiguous in memory.
+struct StreamStringReader {
+    remaining: usize,
+    utf8: Utf8StreamValidator,
+}
+
+impl StreamStringReader {
+    fn new(len: usize) -> Self {
+        Self {
+            remaining: len,
+            utf8: Utf8StreamValidator::default(),
+        }
+    }
+
+    /// Consumes available bytes from `buf`, returning `Ok(true)` once all `len` bytes are read
+    /// and UTF-8 validated.
+    fn step(&mut self, buf: &mut StreamBinBuf, on_str: &mut impl FnMut(&str)) -> CoreResult<bool> {
+        if self.remaining == 0 {
+            self.utf8.finish()?;
+            return Ok(true);
+        }
+        let take = buf.available().min(self.remaining);
+        if take == 0 {
+            return Ok(false);
+        }
+        let slice = &buf.buf[buf.pos..buf.pos + take];
+        self.utf8.push(slice, on_str)?;
+        buf.pos += take;
+        self.remaining -= take;
+        if self.remaining == 0 {
+            self.utf8.finish()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+trait SectionStreamParser {
+    fn feed(&mut self, chunk: &[u8]) -> CoreResult<()>;
+    fn finish(&mut self) -> CoreResult<()>;
+}
+
+fn stream_decode_section_from_slice<P: SectionStreamParser>(
+    codec: &dyn ZstdCodec,
+    entry: &PdxSectionDirEntry,
+    compressed_slice: &[u8],
+    parser: &mut P,
+) -> CoreResult<()> {
+    if compressed_slice.len() != entry.comp_len as usize {
+        return Err(CoreError::BadRequest(format!(
+            "pdx compressed section length {} != expected {}",
+            compressed_slice.len(),
+            entry.comp_len
+        )));
+    }
+    let mut decoder = codec.new_stream_decoder().map_err(|e| {
+        CoreError::StorageInconsistency(format!(
+            "init pdx section {:?} zstd decoder: {e:#}",
+            entry.tag
+        ))
+    })?;
+    let expected_raw = u64::from(entry.raw_len);
+    let mut total_decoded = 0u64;
+    let mut parse_err: Option<CoreError> = None;
+
+    for chunk in compressed_slice.chunks(64 * 1024) {
+        let feed_res = decoder.feed(chunk, &mut |raw_chunk| {
+            total_decoded = total_decoded.saturating_add(raw_chunk.len() as u64);
+            if total_decoded > expected_raw {
+                parse_err = Some(CoreError::StorageInconsistency(format!(
+                    "pdx decompressed section length exceeds expected {}",
+                    entry.raw_len
+                )));
+                return Err(anyhow::anyhow!("pdx raw_len overflow"));
+            }
+            if let Err(e) = parser.feed(raw_chunk) {
+                parse_err = Some(e);
+                return Err(anyhow::anyhow!("pdx parse error"));
+            }
+            Ok(())
+        });
+        if let Some(err) = parse_err {
+            return Err(err);
+        }
+        feed_res.map_err(|e| {
+            CoreError::StorageInconsistency(format!(
+                "corrupt pdx section {:?} zstd payload: {e:#}",
+                entry.tag
+            ))
+        })?;
+    }
+
+    let fin_res = decoder.finish(&mut |raw_chunk| {
+        total_decoded = total_decoded.saturating_add(raw_chunk.len() as u64);
+        if total_decoded > expected_raw {
+            parse_err = Some(CoreError::StorageInconsistency(format!(
+                "pdx decompressed section length exceeds expected {}",
+                entry.raw_len
+            )));
+            return Err(anyhow::anyhow!("pdx raw_len overflow"));
+        }
+        if let Err(e) = parser.feed(raw_chunk) {
+            parse_err = Some(e);
+            return Err(anyhow::anyhow!("pdx parse error"));
+        }
+        Ok(())
+    });
+    if let Some(err) = parse_err {
+        return Err(err);
+    }
+    fin_res.map_err(|e| {
+        CoreError::StorageInconsistency(format!(
+            "corrupt pdx section {:?} zstd payload: {e:#}",
+            entry.tag
+        ))
+    })?;
+
+    if total_decoded != expected_raw {
+        return Err(CoreError::StorageInconsistency(format!(
+            "pdx decompressed section length {total_decoded} != expected {}",
+            entry.raw_len
+        )));
+    }
+    parser.finish()
+}
+
+async fn stream_decode_section_from_objects<P: SectionStreamParser + MaybeSend>(
+    codec: &dyn ZstdCodec,
+    objs: &impl Objects,
+    key: &str,
+    entry: &PdxSectionDirEntry,
+    parser: &mut P,
+) -> CoreResult<()> {
+    let end = entry
+        .comp_off
+        .checked_add(u64::from(entry.comp_len))
+        .ok_or_else(|| CoreError::BadRequest("pdx range end overflow".to_owned()))?;
+    let mut decoder = codec.new_stream_decoder().map_err(|e| {
+        CoreError::StorageInconsistency(format!(
+            "init pdx section {:?} zstd decoder: {e:#}",
+            entry.tag
+        ))
+    })?;
+    let expected_raw = u64::from(entry.raw_len);
+    let mut total_decoded = 0u64;
+    let mut decode_err: Option<CoreError> = None;
+
+    let stream_res = objs
+        .get_range_stream(key, entry.comp_off, end, &mut |comp_chunk| {
+            let feed_res = decoder.feed(comp_chunk, &mut |raw_chunk| {
+                total_decoded = total_decoded.saturating_add(raw_chunk.len() as u64);
+                if total_decoded > expected_raw {
+                    decode_err = Some(CoreError::StorageInconsistency(format!(
+                        "pdx decompressed section length exceeds expected {}",
+                        entry.raw_len
+                    )));
+                    return Err(anyhow::anyhow!("pdx raw_len overflow"));
+                }
+                if let Err(e) = parser.feed(raw_chunk) {
+                    decode_err = Some(e);
+                    return Err(anyhow::anyhow!("pdx parse error"));
+                }
+                Ok(())
+            });
+            if decode_err.is_some() {
+                return Err(anyhow::anyhow!("pdx section decode aborted"));
+            }
+            if let Err(e) = feed_res {
+                decode_err = Some(CoreError::StorageInconsistency(format!(
+                    "corrupt pdx section {:?} zstd payload: {e:#}",
+                    entry.tag
+                )));
+                return Err(anyhow::anyhow!("pdx section zstd decode aborted"));
+            }
+            Ok(())
+        })
+        .await;
+    // Surface callback decode/parse errors ahead of `ObjectsError::Transient`.
+    if let Some(err) = decode_err {
+        return Err(err);
+    }
+    stream_res?;
+
+    let fin_res = decoder.finish(&mut |raw_chunk| {
+        total_decoded = total_decoded.saturating_add(raw_chunk.len() as u64);
+        if total_decoded > expected_raw {
+            decode_err = Some(CoreError::StorageInconsistency(format!(
+                "pdx decompressed section length exceeds expected {}",
+                entry.raw_len
+            )));
+            return Err(anyhow::anyhow!("pdx raw_len overflow"));
+        }
+        if let Err(e) = parser.feed(raw_chunk) {
+            decode_err = Some(e);
+            return Err(anyhow::anyhow!("pdx parse error"));
+        }
+        Ok(())
+    });
+    if let Some(err) = decode_err {
+        return Err(err);
+    }
+    fin_res.map_err(|e| {
+        CoreError::StorageInconsistency(format!(
+            "corrupt pdx section {:?} zstd payload: {e:#}",
+            entry.tag
+        ))
+    })?;
+
+    if total_decoded != expected_raw {
+        return Err(CoreError::StorageInconsistency(format!(
+            "pdx decompressed section length {total_decoded} != expected {}",
+            entry.raw_len
+        )));
+    }
+    parser.finish()
+}
+
+// ----------------------------------------------------------------------------
+// Streaming `SectionTag::ToolCalls` decoder
+// ----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolArgsMode {
+    /// Retain `arguments` inline when its byte length is `<= max_bytes` (or unbounded when
+    /// `None`); oversized arguments fall back to `DropAndSummarize` in `O(1)` RAM.
+    KeepInline { max_bytes: Option<usize> },
+    /// Always stream `arguments` through [`StreamingToolArgsSummarizer`] (when `want_summary`
+    /// returns `true`) and store `arguments: None` in `O(1)` RAM.
+    DropAndSummarize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamedPdxToolCall {
+    pub tool_call: PdxToolCall,
+    /// Zero-DOM 160-char tool summary computed when `arguments` was dropped and `want_summary`
+    /// returned `true`.
+    pub summary_160: Option<String>,
+    /// True whenever a `Some(arguments)` field was dropped during streaming decode.
+    pub arguments_dropped: bool,
+}
+
+enum ToolCallParseState {
+    NeedCount,
+    NextItem,
+    CallIdLen,
+    CallId(StreamStringReader),
+    NameTag,
+    NameLen,
+    Name(StreamStringReader),
+    ArgsTag,
+    ArgsLen,
+    ArgsKeep(StreamStringReader),
+    ArgsSummarize(StreamStringReader, Box<StreamingToolArgsSummarizer>),
+    ArgsSkip(StreamStringReader),
+    Turn,
+    CallSeq,
+    ResultSeq,
+    IsError,
+    StartedAt,
+    EndedAt,
+    DurationMs,
+    OutputSize,
+    Done,
+}
+
+struct ToolCallsStreamParser<W, F> {
+    buf: StreamBinBuf,
+    state: ToolCallParseState,
+    remaining_items: u32,
+    mode: ToolArgsMode,
+    want_summary: W,
+    on_item: F,
+    // Current item accumulators
+    call_id: String,
+    name: Option<String>,
+    name_buf: String,
+    arguments: Option<String>,
+    args_buf: String,
+    summary_160: Option<String>,
+    arguments_dropped: bool,
+    turn: Option<u32>,
+    call_seq: Option<u32>,
+    result_seq: Option<u32>,
+    is_error: Option<bool>,
+    started_at: Option<i64>,
+    ended_at: Option<i64>,
+    duration_ms: Option<i64>,
+    output_size: Option<i64>,
+}
+
+impl<W, F> ToolCallsStreamParser<W, F>
+where
+    W: FnMut(&str) -> bool,
+    F: FnMut(StreamedPdxToolCall) -> CoreResult<()>,
+{
+    fn new(mode: ToolArgsMode, want_summary: W, on_item: F) -> Self {
+        Self {
+            buf: StreamBinBuf::default(),
+            state: ToolCallParseState::NeedCount,
+            remaining_items: 0,
+            mode,
+            want_summary,
+            on_item,
+            call_id: String::new(),
+            name: None,
+            name_buf: String::new(),
+            arguments: None,
+            args_buf: String::new(),
+            summary_160: None,
+            arguments_dropped: false,
+            turn: None,
+            call_seq: None,
+            result_seq: None,
+            is_error: None,
+            started_at: None,
+            ended_at: None,
+            duration_ms: None,
+            output_size: None,
+        }
+    }
+
+    fn reset_item(&mut self) {
+        self.call_id.clear();
+        self.name = None;
+        self.name_buf.clear();
+        self.arguments = None;
+        self.args_buf.clear();
+        self.summary_160 = None;
+        self.arguments_dropped = false;
+        self.turn = None;
+        self.call_seq = None;
+        self.result_seq = None;
+        self.is_error = None;
+        self.started_at = None;
+        self.ended_at = None;
+        self.duration_ms = None;
+        self.output_size = None;
+    }
+
+    fn drive(&mut self) -> CoreResult<()> {
+        loop {
+            match &mut self.state {
+                ToolCallParseState::NeedCount => {
+                    let Some(n) = self.buf.try_read_u32() else {
+                        return Ok(());
+                    };
+                    self.remaining_items = n;
+                    self.state = ToolCallParseState::NextItem;
+                }
+                ToolCallParseState::NextItem => {
+                    if self.remaining_items == 0 {
+                        self.state = ToolCallParseState::Done;
+                        return Ok(());
+                    }
+                    self.remaining_items -= 1;
+                    self.reset_item();
+                    self.state = ToolCallParseState::CallIdLen;
+                }
+                ToolCallParseState::CallIdLen => {
+                    let Some(n) = self.buf.try_read_u32() else {
+                        return Ok(());
+                    };
+                    let len = usize::try_from(n)
+                        .map_err(|_| CoreError::BadRequest("pdx len exceeds usize".to_owned()))?;
+                    self.state = ToolCallParseState::CallId(StreamStringReader::new(len));
+                }
+                ToolCallParseState::CallId(reader) => {
+                    let done = reader.step(&mut self.buf, &mut |s| self.call_id.push_str(s))?;
+                    if !done {
+                        return Ok(());
+                    }
+                    self.state = ToolCallParseState::NameTag;
+                }
+                ToolCallParseState::NameTag => {
+                    let Some(tag) = self.buf.try_read_u8() else {
+                        return Ok(());
+                    };
+                    match tag {
+                        0 => {
+                            self.name = None;
+                            self.state = ToolCallParseState::ArgsTag;
+                        }
+                        1 => self.state = ToolCallParseState::NameLen,
+                        other => {
+                            return Err(CoreError::BadRequest(format!("invalid option tag {other}")));
+                        }
+                    }
+                }
+                ToolCallParseState::NameLen => {
+                    let Some(n) = self.buf.try_read_u32() else {
+                        return Ok(());
+                    };
+                    let len = usize::try_from(n)
+                        .map_err(|_| CoreError::BadRequest("pdx len exceeds usize".to_owned()))?;
+                    self.state = ToolCallParseState::Name(StreamStringReader::new(len));
+                }
+                ToolCallParseState::Name(reader) => {
+                    let done = reader.step(&mut self.buf, &mut |s| self.name_buf.push_str(s))?;
+                    if !done {
+                        return Ok(());
+                    }
+                    self.name = Some(std::mem::take(&mut self.name_buf));
+                    self.state = ToolCallParseState::ArgsTag;
+                }
+                ToolCallParseState::ArgsTag => {
+                    let Some(tag) = self.buf.try_read_u8() else {
+                        return Ok(());
+                    };
+                    match tag {
+                        0 => {
+                            self.arguments = None;
+                            self.state = ToolCallParseState::Turn;
+                        }
+                        1 => self.state = ToolCallParseState::ArgsLen,
+                        other => {
+                            return Err(CoreError::BadRequest(format!("invalid option tag {other}")));
+                        }
+                    }
+                }
+                ToolCallParseState::ArgsLen => {
+                    let Some(n) = self.buf.try_read_u32() else {
+                        return Ok(());
+                    };
+                    let len = usize::try_from(n)
+                        .map_err(|_| CoreError::BadRequest("pdx len exceeds usize".to_owned()))?;
+                    let keep_inline = match self.mode {
+                        ToolArgsMode::KeepInline { max_bytes: None } => true,
+                        ToolArgsMode::KeepInline { max_bytes: Some(max) } => len <= max,
+                        ToolArgsMode::DropAndSummarize => false,
+                    };
+                    if keep_inline {
+                        self.state = ToolCallParseState::ArgsKeep(StreamStringReader::new(len));
+                    } else {
+                        self.arguments_dropped = true;
+                        if (self.want_summary)(&self.call_id) {
+                            self.state = ToolCallParseState::ArgsSummarize(
+                                StreamStringReader::new(len),
+                                Box::new(StreamingToolArgsSummarizer::new()),
+                            );
+                        } else {
+                            self.state = ToolCallParseState::ArgsSkip(StreamStringReader::new(len));
+                        }
+                    }
+                }
+                ToolCallParseState::ArgsKeep(reader) => {
+                    let done = reader.step(&mut self.buf, &mut |s| self.args_buf.push_str(s))?;
+                    if !done {
+                        return Ok(());
+                    }
+                    self.arguments = Some(std::mem::take(&mut self.args_buf));
+                    self.state = ToolCallParseState::Turn;
+                }
+                ToolCallParseState::ArgsSummarize(reader, summarizer) => {
+                    let done = reader.step(&mut self.buf, &mut |s| summarizer.push_str(s))?;
+                    if !done {
+                        return Ok(());
+                    }
+                    let tool_name = self.name.as_deref().unwrap_or("");
+                    self.summary_160 = Some(summarizer.finish(tool_name));
+                    self.arguments = None;
+                    self.state = ToolCallParseState::Turn;
+                }
+                ToolCallParseState::ArgsSkip(reader) => {
+                    let done = reader.step(&mut self.buf, &mut |_| {})?;
+                    if !done {
+                        return Ok(());
+                    }
+                    self.arguments = None;
+                    self.state = ToolCallParseState::Turn;
+                }
+                ToolCallParseState::Turn => {
+                    let Some(v) = self.buf.try_read_opt_u32()? else {
+                        return Ok(());
+                    };
+                    self.turn = v;
+                    self.state = ToolCallParseState::CallSeq;
+                }
+                ToolCallParseState::CallSeq => {
+                    let Some(v) = self.buf.try_read_opt_u32()? else {
+                        return Ok(());
+                    };
+                    self.call_seq = v;
+                    self.state = ToolCallParseState::ResultSeq;
+                }
+                ToolCallParseState::ResultSeq => {
+                    let Some(v) = self.buf.try_read_opt_u32()? else {
+                        return Ok(());
+                    };
+                    self.result_seq = v;
+                    self.state = ToolCallParseState::IsError;
+                }
+                ToolCallParseState::IsError => {
+                    let Some(v) = self.buf.try_read_opt_bool()? else {
+                        return Ok(());
+                    };
+                    self.is_error = v;
+                    self.state = ToolCallParseState::StartedAt;
+                }
+                ToolCallParseState::StartedAt => {
+                    let Some(v) = self.buf.try_read_opt_i64()? else {
+                        return Ok(());
+                    };
+                    self.started_at = v;
+                    self.state = ToolCallParseState::EndedAt;
+                }
+                ToolCallParseState::EndedAt => {
+                    let Some(v) = self.buf.try_read_opt_i64()? else {
+                        return Ok(());
+                    };
+                    self.ended_at = v;
+                    self.state = ToolCallParseState::DurationMs;
+                }
+                ToolCallParseState::DurationMs => {
+                    let Some(v) = self.buf.try_read_opt_i64()? else {
+                        return Ok(());
+                    };
+                    self.duration_ms = v;
+                    self.state = ToolCallParseState::OutputSize;
+                }
+                ToolCallParseState::OutputSize => {
+                    let Some(v) = self.buf.try_read_opt_i64()? else {
+                        return Ok(());
+                    };
+                    self.output_size = v;
+                    let item = StreamedPdxToolCall {
+                        tool_call: PdxToolCall {
+                            call_id: std::mem::take(&mut self.call_id),
+                            name: self.name.take(),
+                            arguments: self.arguments.take(),
+                            turn: self.turn.take(),
+                            call_seq: self.call_seq.take(),
+                            result_seq: self.result_seq.take(),
+                            is_error: self.is_error.take(),
+                            started_at: self.started_at.take(),
+                            ended_at: self.ended_at.take(),
+                            duration_ms: self.duration_ms.take(),
+                            output_size: self.output_size.take(),
+                        },
+                        summary_160: self.summary_160.take(),
+                        arguments_dropped: self.arguments_dropped,
+                    };
+                    (self.on_item)(item)?;
+                    self.state = ToolCallParseState::NextItem;
+                }
+                ToolCallParseState::Done => return Ok(()),
+            }
+        }
+    }
+}
+
+impl<W, F> SectionStreamParser for ToolCallsStreamParser<W, F>
+where
+    W: FnMut(&str) -> bool,
+    F: FnMut(StreamedPdxToolCall) -> CoreResult<()>,
+{
+    fn feed(&mut self, chunk: &[u8]) -> CoreResult<()> {
+        self.buf.push(chunk);
+        self.drive()
+    }
+
+    fn finish(&mut self) -> CoreResult<()> {
+        self.drive()?;
+        if !matches!(self.state, ToolCallParseState::Done) {
+            return Err(CoreError::BadRequest("unexpected EOF in pdx section".to_owned()));
+        }
+        if self.buf.available() != 0 {
+            return Err(CoreError::BadRequest(format!(
+                "trailing {} bytes in pdx section",
+                self.buf.available()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Streams `SectionTag::ToolCalls` from a compressed byte slice over `ZstdStreamDecoder` in `O(1)`
+/// RAM per item.
+pub fn stream_decode_pdx_tool_calls_slice<W, F>(
+    codec: &dyn ZstdCodec,
+    entry: &PdxSectionDirEntry,
+    compressed_slice: &[u8],
+    mode: ToolArgsMode,
+    want_summary: W,
+    on_item: F,
+) -> CoreResult<()>
+where
+    W: FnMut(&str) -> bool,
+    F: FnMut(StreamedPdxToolCall) -> CoreResult<()>,
+{
+    if entry.tag != SectionTag::ToolCalls {
+        return Err(CoreError::BadRequest(format!(
+            "expected ToolCalls section, got {:?}",
+            entry.tag
+        )));
+    }
+    let mut parser = ToolCallsStreamParser::new(mode, want_summary, on_item);
+    stream_decode_section_from_slice(codec, entry, compressed_slice, &mut parser)
+}
+
+/// Streams `SectionTag::ToolCalls` directly from object storage via `Objects::get_range_stream` +
+/// `ZstdStreamDecoder` in `O(1)` RAM per item.
+pub async fn read_pdx_tool_calls_streaming<W, F>(
+    codec: &dyn ZstdCodec,
+    objs: &impl Objects,
+    key: &str,
+    header: &PdxHeader,
+    mode: ToolArgsMode,
+    want_summary: W,
+    on_item: F,
+) -> CoreResult<()>
+where
+    W: FnMut(&str) -> bool + MaybeSend,
+    F: FnMut(StreamedPdxToolCall) -> CoreResult<()> + MaybeSend,
+{
+    let Some(entry) = header.section(SectionTag::ToolCalls) else {
+        return Ok(());
+    };
+    let mut parser = ToolCallsStreamParser::new(mode, want_summary, on_item);
+    stream_decode_section_from_objects(codec, objs, key, entry, &mut parser).await
+}
+
+// ----------------------------------------------------------------------------
+// Streaming `SectionTag::Turns` decoder
+// ----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnDecodeAction {
+    /// Stream-skip the entire turn (still validating wire format & UTF-8 in `O(1)` RAM) and do
+    /// not invoke `on_turn`.
+    Skip,
+    /// Retain full `user_text` and `final_text` verbatim.
+    Full,
+    /// Trim `user_text` to at most `max_user_text_chars` Unicode scalar values (setting
+    /// `was_truncated_in_decode = true` whenever any chars were dropped) and optionally drop
+    /// `final_text` in `O(1)` RAM.
+    Bounded {
+        max_user_text_chars: Option<usize>,
+        drop_final_text: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamedPdxTurn {
+    pub turn: PdxTurn,
+    /// Set `true` whenever `user_text` was trimmed during streaming decode (so Public/Agent
+    /// `/trace` knows NEVER to feed a pre-cut string to Pass-2 redaction!).
+    pub was_truncated_in_decode: bool,
+    /// Set `true` whenever a `Some(final_text)` field was dropped during streaming decode.
+    pub final_text_dropped_in_decode: bool,
+}
+
+enum TurnParseState {
+    NeedCount,
+    NextItem,
+    Header,
+    UserTextLen,
+    UserText(StreamStringReader),
+    UserTextSpill,
+    At,
+    FixedScalars,
+    FinalTextTag,
+    FinalTextLen,
+    FinalText(StreamStringReader),
+    FinalTextSpill,
+    StartCustomTypeTag,
+    StartCustomTypeLen,
+    StartCustomType(StreamStringReader),
+    Done,
+}
+
+struct TurnsStreamParser<S, F> {
+    buf: StreamBinBuf,
+    state: TurnParseState,
+    remaining_items: u32,
+    select_action: S,
+    on_turn: F,
+    // Current turn fields
+    action: TurnDecodeAction,
+    idx: u32,
+    start_seq: u32,
+    end_seq: u32,
+    user_text: String,
+    user_text_chars: usize,
+    was_truncated_in_decode: bool,
+    user_text_spill: Option<PdxSpillRef>,
+    at: Option<i64>,
+    duration_ms: i64,
+    model_calls: u32,
+    tool_calls: u32,
+    tool_errors: u32,
+    tokens: [i64; 4],
+    recorded_cost: f64,
+    final_text: Option<String>,
+    final_text_buf: String,
+    final_text_dropped_in_decode: bool,
+    final_text_spill: Option<PdxSpillRef>,
+    start_custom_type: Option<String>,
+    start_custom_type_buf: String,
+}
+
+impl<S, F> TurnsStreamParser<S, F>
+where
+    S: FnMut(u32, u32, u32) -> TurnDecodeAction,
+    F: FnMut(StreamedPdxTurn) -> CoreResult<()>,
+{
+    fn new(select_action: S, on_turn: F) -> Self {
+        Self {
+            buf: StreamBinBuf::default(),
+            state: TurnParseState::NeedCount,
+            remaining_items: 0,
+            select_action,
+            on_turn,
+            action: TurnDecodeAction::Full,
+            idx: 0,
+            start_seq: 0,
+            end_seq: 0,
+            user_text: String::new(),
+            user_text_chars: 0,
+            was_truncated_in_decode: false,
+            user_text_spill: None,
+            at: None,
+            duration_ms: 0,
+            model_calls: 0,
+            tool_calls: 0,
+            tool_errors: 0,
+            tokens: [0; 4],
+            recorded_cost: 0.0,
+            final_text: None,
+            final_text_buf: String::new(),
+            final_text_dropped_in_decode: false,
+            final_text_spill: None,
+            start_custom_type: None,
+            start_custom_type_buf: String::new(),
+        }
+    }
+
+    fn reset_item(&mut self) {
+        self.user_text.clear();
+        self.user_text_chars = 0;
+        self.was_truncated_in_decode = false;
+        self.user_text_spill = None;
+        self.at = None;
+        self.duration_ms = 0;
+        self.model_calls = 0;
+        self.tool_calls = 0;
+        self.tool_errors = 0;
+        self.tokens = [0; 4];
+        self.recorded_cost = 0.0;
+        self.final_text = None;
+        self.final_text_buf.clear();
+        self.final_text_dropped_in_decode = false;
+        self.final_text_spill = None;
+        self.start_custom_type = None;
+        self.start_custom_type_buf.clear();
+    }
+
+    fn drive(&mut self) -> CoreResult<()> {
+        loop {
+            match &mut self.state {
+                TurnParseState::NeedCount => {
+                    let Some(n) = self.buf.try_read_u32() else {
+                        return Ok(());
+                    };
+                    self.remaining_items = n;
+                    self.state = TurnParseState::NextItem;
+                }
+                TurnParseState::NextItem => {
+                    if self.remaining_items == 0 {
+                        self.state = TurnParseState::Done;
+                        return Ok(());
+                    }
+                    self.remaining_items -= 1;
+                    self.reset_item();
+                    self.state = TurnParseState::Header;
+                }
+                TurnParseState::Header => {
+                    if self.buf.available() < 12 {
+                        return Ok(());
+                    }
+                    self.idx = self.buf.try_read_u32().unwrap();
+                    self.start_seq = self.buf.try_read_u32().unwrap();
+                    self.end_seq = self.buf.try_read_u32().unwrap();
+                    self.action = (self.select_action)(self.idx, self.start_seq, self.end_seq);
+                    self.state = TurnParseState::UserTextLen;
+                }
+                TurnParseState::UserTextLen => {
+                    let Some(n) = self.buf.try_read_u32() else {
+                        return Ok(());
+                    };
+                    let len = usize::try_from(n)
+                        .map_err(|_| CoreError::BadRequest("pdx len exceeds usize".to_owned()))?;
+                    self.state = TurnParseState::UserText(StreamStringReader::new(len));
+                }
+                TurnParseState::UserText(reader) => {
+                    let action = self.action;
+                    let user_text = &mut self.user_text;
+                    let user_text_chars = &mut self.user_text_chars;
+                    let truncated = &mut self.was_truncated_in_decode;
+                    let done = reader.step(&mut self.buf, &mut |s| match action {
+                        TurnDecodeAction::Skip => {}
+                        TurnDecodeAction::Full => user_text.push_str(s),
+                        TurnDecodeAction::Bounded {
+                            max_user_text_chars: None,
+                            ..
+                        } => user_text.push_str(s),
+                        TurnDecodeAction::Bounded {
+                            max_user_text_chars: Some(max_chars),
+                            ..
+                        } => {
+                            if *user_text_chars >= max_chars {
+                                if !s.is_empty() {
+                                    *truncated = true;
+                                }
+                                return;
+                            }
+                            for ch in s.chars() {
+                                if *user_text_chars < max_chars {
+                                    user_text.push(ch);
+                                    *user_text_chars += 1;
+                                } else {
+                                    *truncated = true;
+                                    break;
+                                }
+                            }
+                        }
+                    })?;
+                    if !done {
+                        return Ok(());
+                    }
+                    self.state = TurnParseState::UserTextSpill;
+                }
+                TurnParseState::UserTextSpill => {
+                    let Some(v) = self.buf.try_read_opt_spill()? else {
+                        return Ok(());
+                    };
+                    self.user_text_spill = v;
+                    self.state = TurnParseState::At;
+                }
+                TurnParseState::At => {
+                    let Some(v) = self.buf.try_read_opt_i64()? else {
+                        return Ok(());
+                    };
+                    self.at = v;
+                    self.state = TurnParseState::FixedScalars;
+                }
+                TurnParseState::FixedScalars => {
+                    // duration_ms (8) + model_calls (4) + tool_calls (4) + tool_errors (4)
+                    // + tokens ([i64; 4] = 32) + recorded_cost (8) = 60 bytes.
+                    if self.buf.available() < 60 {
+                        return Ok(());
+                    }
+                    self.duration_ms = self.buf.try_read_i64().unwrap();
+                    self.model_calls = self.buf.try_read_u32().unwrap();
+                    self.tool_calls = self.buf.try_read_u32().unwrap();
+                    self.tool_errors = self.buf.try_read_u32().unwrap();
+                    self.tokens = [
+                        self.buf.try_read_i64().unwrap(),
+                        self.buf.try_read_i64().unwrap(),
+                        self.buf.try_read_i64().unwrap(),
+                        self.buf.try_read_i64().unwrap(),
+                    ];
+                    let cost_bits = self.buf.try_read_i64().unwrap() as u64;
+                    self.recorded_cost = f64::from_bits(cost_bits);
+                    self.state = TurnParseState::FinalTextTag;
+                }
+                TurnParseState::FinalTextTag => {
+                    let Some(tag) = self.buf.try_read_u8() else {
+                        return Ok(());
+                    };
+                    match tag {
+                        0 => {
+                            self.final_text = None;
+                            self.state = TurnParseState::FinalTextSpill;
+                        }
+                        1 => self.state = TurnParseState::FinalTextLen,
+                        other => {
+                            return Err(CoreError::BadRequest(format!("invalid option tag {other}")));
+                        }
+                    }
+                }
+                TurnParseState::FinalTextLen => {
+                    let Some(n) = self.buf.try_read_u32() else {
+                        return Ok(());
+                    };
+                    let len = usize::try_from(n)
+                        .map_err(|_| CoreError::BadRequest("pdx len exceeds usize".to_owned()))?;
+                    if matches!(
+                        self.action,
+                        TurnDecodeAction::Bounded {
+                            drop_final_text: true,
+                            ..
+                        }
+                    ) {
+                        self.final_text_dropped_in_decode = true;
+                    }
+                    self.state = TurnParseState::FinalText(StreamStringReader::new(len));
+                }
+                TurnParseState::FinalText(reader) => {
+                    let keep = matches!(
+                        self.action,
+                        TurnDecodeAction::Full
+                            | TurnDecodeAction::Bounded {
+                                drop_final_text: false,
+                                ..
+                            }
+                    );
+                    let final_text_buf = &mut self.final_text_buf;
+                    let done = reader.step(&mut self.buf, &mut |s| {
+                        if keep {
+                            final_text_buf.push_str(s);
+                        }
+                    })?;
+                    if !done {
+                        return Ok(());
+                    }
+                    self.final_text = if keep {
+                        Some(std::mem::take(&mut self.final_text_buf))
+                    } else {
+                        None
+                    };
+                    self.state = TurnParseState::FinalTextSpill;
+                }
+                TurnParseState::FinalTextSpill => {
+                    let Some(v) = self.buf.try_read_opt_spill()? else {
+                        return Ok(());
+                    };
+                    self.final_text_spill = v;
+                    self.state = TurnParseState::StartCustomTypeTag;
+                }
+                TurnParseState::StartCustomTypeTag => {
+                    let Some(tag) = self.buf.try_read_u8() else {
+                        return Ok(());
+                    };
+                    match tag {
+                        0 => {
+                            self.start_custom_type = None;
+                            self.emit_turn_if_kept()?;
+                            self.state = TurnParseState::NextItem;
+                        }
+                        1 => self.state = TurnParseState::StartCustomTypeLen,
+                        other => {
+                            return Err(CoreError::BadRequest(format!("invalid option tag {other}")));
+                        }
+                    }
+                }
+                TurnParseState::StartCustomTypeLen => {
+                    let Some(n) = self.buf.try_read_u32() else {
+                        return Ok(());
+                    };
+                    let len = usize::try_from(n)
+                        .map_err(|_| CoreError::BadRequest("pdx len exceeds usize".to_owned()))?;
+                    self.state = TurnParseState::StartCustomType(StreamStringReader::new(len));
+                }
+                TurnParseState::StartCustomType(reader) => {
+                    let keep = self.action != TurnDecodeAction::Skip;
+                    let sct_buf = &mut self.start_custom_type_buf;
+                    let done = reader.step(&mut self.buf, &mut |s| {
+                        if keep {
+                            sct_buf.push_str(s);
+                        }
+                    })?;
+                    if !done {
+                        return Ok(());
+                    }
+                    self.start_custom_type = if keep {
+                        Some(std::mem::take(&mut self.start_custom_type_buf))
+                    } else {
+                        None
+                    };
+                    self.emit_turn_if_kept()?;
+                    self.state = TurnParseState::NextItem;
+                }
+                TurnParseState::Done => return Ok(()),
+            }
+        }
+    }
+
+    fn emit_turn_if_kept(&mut self) -> CoreResult<()> {
+        if self.action == TurnDecodeAction::Skip {
+            return Ok(());
+        }
+        let item = StreamedPdxTurn {
+            turn: PdxTurn {
+                idx: self.idx,
+                start_seq: self.start_seq,
+                end_seq: self.end_seq,
+                user_text: std::mem::take(&mut self.user_text),
+                user_text_spill: self.user_text_spill.take(),
+                at: self.at.take(),
+                duration_ms: self.duration_ms,
+                model_calls: self.model_calls,
+                tool_calls: self.tool_calls,
+                tool_errors: self.tool_errors,
+                tokens: self.tokens,
+                recorded_cost: self.recorded_cost,
+                final_text: self.final_text.take(),
+                final_text_spill: self.final_text_spill.take(),
+                start_custom_type: self.start_custom_type.take(),
+            },
+            was_truncated_in_decode: self.was_truncated_in_decode,
+            final_text_dropped_in_decode: self.final_text_dropped_in_decode,
+        };
+        (self.on_turn)(item)
+    }
+}
+
+impl<S, F> SectionStreamParser for TurnsStreamParser<S, F>
+where
+    S: FnMut(u32, u32, u32) -> TurnDecodeAction,
+    F: FnMut(StreamedPdxTurn) -> CoreResult<()>,
+{
+    fn feed(&mut self, chunk: &[u8]) -> CoreResult<()> {
+        self.buf.push(chunk);
+        self.drive()
+    }
+
+    fn finish(&mut self) -> CoreResult<()> {
+        self.drive()?;
+        if !matches!(self.state, TurnParseState::Done) {
+            return Err(CoreError::BadRequest("unexpected EOF in pdx section".to_owned()));
+        }
+        if self.buf.available() != 0 {
+            return Err(CoreError::BadRequest(format!(
+                "trailing {} bytes in pdx section",
+                self.buf.available()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Streams `SectionTag::Turns` from a compressed byte slice over `ZstdStreamDecoder` in `O(1)`
+/// RAM per turn, supporting per-turn `Skip` / `Full` / `Bounded` projection and tracking
+/// `was_truncated_in_decode`.
+pub fn stream_decode_pdx_turns_slice<S, F>(
+    codec: &dyn ZstdCodec,
+    entry: &PdxSectionDirEntry,
+    compressed_slice: &[u8],
+    select_action: S,
+    on_turn: F,
+) -> CoreResult<()>
+where
+    S: FnMut(u32, u32, u32) -> TurnDecodeAction,
+    F: FnMut(StreamedPdxTurn) -> CoreResult<()>,
+{
+    if entry.tag != SectionTag::Turns {
+        return Err(CoreError::BadRequest(format!(
+            "expected Turns section, got {:?}",
+            entry.tag
+        )));
+    }
+    let mut parser = TurnsStreamParser::new(select_action, on_turn);
+    stream_decode_section_from_slice(codec, entry, compressed_slice, &mut parser)
+}
+
+/// Streams `SectionTag::Turns` directly from object storage via `Objects::get_range_stream` +
+/// `ZstdStreamDecoder` in `O(1)` RAM per turn.
+pub async fn read_pdx_turns_streaming<S, F>(
+    codec: &dyn ZstdCodec,
+    objs: &impl Objects,
+    key: &str,
+    header: &PdxHeader,
+    select_action: S,
+    on_turn: F,
+) -> CoreResult<()>
+where
+    S: FnMut(u32, u32, u32) -> TurnDecodeAction + MaybeSend,
+    F: FnMut(StreamedPdxTurn) -> CoreResult<()> + MaybeSend,
+{
+    let Some(entry) = header.section(SectionTag::Turns) else {
+        return Ok(());
+    };
+    let mut parser = TurnsStreamParser::new(select_action, on_turn);
+    stream_decode_section_from_objects(codec, objs, key, entry, &mut parser).await
+}
+
+// ----------------------------------------------------------------------------
+// Streaming `SectionTag::SpokesmanRewrites` decoder
+// ----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RewriteDecodeAction {
+    /// Stream-skip the rewrite (still validating wire format & UTF-8 in `O(1)` RAM) and do not
+    /// invoke `on_rewrite`.
+    Skip,
+    /// Retain full `original_text` and `rewritten_text` verbatim.
+    Full,
+    /// Stream-skip `original_text` and `rewritten_text` in `O(1)` RAM while tracking
+    /// `is_empty_sentinel` (`"" && ""`) and `has_non_whitespace_rewritten` (`!trim().is_empty()`).
+    MetadataOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamedPdxSpokesmanRewrite {
+    pub rewrite: PdxSpokesmanRewrite,
+    /// True when both `original_text` and `rewritten_text` were `""` (spilled sentinel).
+    pub is_empty_sentinel: bool,
+    /// True when `rewritten_text` contained at least one non-whitespace char.
+    pub has_non_whitespace_rewritten: bool,
+    /// True when `original_text` and `rewritten_text` were dropped in `MetadataOnly` mode.
+    pub text_dropped_in_decode: bool,
+}
+
+enum RewriteParseState {
+    NeedCount,
+    NextItem,
+    Seq,
+    TargetIdLen,
+    TargetId(StreamStringReader),
+    OrigLen,
+    Orig(StreamStringReader),
+    RewrittenLen,
+    Rewritten(StreamStringReader),
+    OrigModelTag,
+    OrigModelLen,
+    OrigModel(StreamStringReader),
+    SpokesmanModelTag,
+    SpokesmanModelLen,
+    SpokesmanModel(StreamStringReader),
+    Done,
+}
+
+struct SpokesmanRewritesStreamParser<S, F> {
+    buf: StreamBinBuf,
+    state: RewriteParseState,
+    remaining_items: u32,
+    select_action: S,
+    on_rewrite: F,
+    // Current rewrite fields
+    action: RewriteDecodeAction,
+    seq: u32,
+    target_entry_id: String,
+    orig_len: usize,
+    rewritten_len: usize,
+    original_text: String,
+    rewritten_text: String,
+    has_non_whitespace_rewritten: bool,
+    original_model: Option<String>,
+    orig_model_buf: String,
+    spokesman_model: Option<String>,
+    spokesman_model_buf: String,
+}
+
+impl<S, F> SpokesmanRewritesStreamParser<S, F>
+where
+    S: FnMut(u32, &str) -> RewriteDecodeAction,
+    F: FnMut(StreamedPdxSpokesmanRewrite) -> CoreResult<()>,
+{
+    fn new(select_action: S, on_rewrite: F) -> Self {
+        Self {
+            buf: StreamBinBuf::default(),
+            state: RewriteParseState::NeedCount,
+            remaining_items: 0,
+            select_action,
+            on_rewrite,
+            action: RewriteDecodeAction::Full,
+            seq: 0,
+            target_entry_id: String::new(),
+            orig_len: 0,
+            rewritten_len: 0,
+            original_text: String::new(),
+            rewritten_text: String::new(),
+            has_non_whitespace_rewritten: false,
+            original_model: None,
+            orig_model_buf: String::new(),
+            spokesman_model: None,
+            spokesman_model_buf: String::new(),
+        }
+    }
+
+    fn reset_item(&mut self) {
+        self.seq = 0;
+        self.target_entry_id.clear();
+        self.orig_len = 0;
+        self.rewritten_len = 0;
+        self.original_text.clear();
+        self.rewritten_text.clear();
+        self.has_non_whitespace_rewritten = false;
+        self.original_model = None;
+        self.orig_model_buf.clear();
+        self.spokesman_model = None;
+        self.spokesman_model_buf.clear();
+    }
+
+    fn emit_if_kept(&mut self) -> CoreResult<()> {
+        if self.action == RewriteDecodeAction::Skip {
+            return Ok(());
+        }
+        let is_empty_sentinel = self.orig_len == 0 && self.rewritten_len == 0;
+        let text_dropped_in_decode = self.action == RewriteDecodeAction::MetadataOnly;
+        let item = StreamedPdxSpokesmanRewrite {
+            rewrite: PdxSpokesmanRewrite {
+                seq: self.seq,
+                target_entry_id: std::mem::take(&mut self.target_entry_id),
+                original_text: std::mem::take(&mut self.original_text),
+                rewritten_text: std::mem::take(&mut self.rewritten_text),
+                original_model: self.original_model.take(),
+                spokesman_model: self.spokesman_model.take(),
+            },
+            is_empty_sentinel,
+            has_non_whitespace_rewritten: self.has_non_whitespace_rewritten,
+            text_dropped_in_decode,
+        };
+        (self.on_rewrite)(item)
+    }
+
+    fn drive(&mut self) -> CoreResult<()> {
+        loop {
+            match &mut self.state {
+                RewriteParseState::NeedCount => {
+                    let Some(n) = self.buf.try_read_u32() else {
+                        return Ok(());
+                    };
+                    self.remaining_items = n;
+                    self.state = RewriteParseState::NextItem;
+                }
+                RewriteParseState::NextItem => {
+                    if self.remaining_items == 0 {
+                        self.state = RewriteParseState::Done;
+                        return Ok(());
+                    }
+                    self.remaining_items -= 1;
+                    self.reset_item();
+                    self.state = RewriteParseState::Seq;
+                }
+                RewriteParseState::Seq => {
+                    let Some(v) = self.buf.try_read_u32() else {
+                        return Ok(());
+                    };
+                    self.seq = v;
+                    self.state = RewriteParseState::TargetIdLen;
+                }
+                RewriteParseState::TargetIdLen => {
+                    let Some(n) = self.buf.try_read_u32() else {
+                        return Ok(());
+                    };
+                    let len = usize::try_from(n)
+                        .map_err(|_| CoreError::BadRequest("pdx len exceeds usize".to_owned()))?;
+                    self.state = RewriteParseState::TargetId(StreamStringReader::new(len));
+                }
+                RewriteParseState::TargetId(reader) => {
+                    let done =
+                        reader.step(&mut self.buf, &mut |s| self.target_entry_id.push_str(s))?;
+                    if !done {
+                        return Ok(());
+                    }
+                    self.action = (self.select_action)(self.seq, &self.target_entry_id);
+                    self.state = RewriteParseState::OrigLen;
+                }
+                RewriteParseState::OrigLen => {
+                    let Some(n) = self.buf.try_read_u32() else {
+                        return Ok(());
+                    };
+                    let len = usize::try_from(n)
+                        .map_err(|_| CoreError::BadRequest("pdx len exceeds usize".to_owned()))?;
+                    self.orig_len = len;
+                    self.state = RewriteParseState::Orig(StreamStringReader::new(len));
+                }
+                RewriteParseState::Orig(reader) => {
+                    let keep = self.action == RewriteDecodeAction::Full;
+                    let orig = &mut self.original_text;
+                    let done = reader.step(&mut self.buf, &mut |s| {
+                        if keep {
+                            orig.push_str(s);
+                        }
+                    })?;
+                    if !done {
+                        return Ok(());
+                    }
+                    self.state = RewriteParseState::RewrittenLen;
+                }
+                RewriteParseState::RewrittenLen => {
+                    let Some(n) = self.buf.try_read_u32() else {
+                        return Ok(());
+                    };
+                    let len = usize::try_from(n)
+                        .map_err(|_| CoreError::BadRequest("pdx len exceeds usize".to_owned()))?;
+                    self.rewritten_len = len;
+                    self.state = RewriteParseState::Rewritten(StreamStringReader::new(len));
+                }
+                RewriteParseState::Rewritten(reader) => {
+                    let keep = self.action == RewriteDecodeAction::Full;
+                    let rew = &mut self.rewritten_text;
+                    let non_ws = &mut self.has_non_whitespace_rewritten;
+                    let done = reader.step(&mut self.buf, &mut |s| {
+                        if !*non_ws && !s.trim().is_empty() {
+                            *non_ws = true;
+                        }
+                        if keep {
+                            rew.push_str(s);
+                        }
+                    })?;
+                    if !done {
+                        return Ok(());
+                    }
+                    self.state = RewriteParseState::OrigModelTag;
+                }
+                RewriteParseState::OrigModelTag => {
+                    let Some(tag) = self.buf.try_read_u8() else {
+                        return Ok(());
+                    };
+                    match tag {
+                        0 => {
+                            self.original_model = None;
+                            self.state = RewriteParseState::SpokesmanModelTag;
+                        }
+                        1 => self.state = RewriteParseState::OrigModelLen,
+                        other => {
+                            return Err(CoreError::BadRequest(format!("invalid option tag {other}")));
+                        }
+                    }
+                }
+                RewriteParseState::OrigModelLen => {
+                    let Some(n) = self.buf.try_read_u32() else {
+                        return Ok(());
+                    };
+                    let len = usize::try_from(n)
+                        .map_err(|_| CoreError::BadRequest("pdx len exceeds usize".to_owned()))?;
+                    self.state = RewriteParseState::OrigModel(StreamStringReader::new(len));
+                }
+                RewriteParseState::OrigModel(reader) => {
+                    let keep = self.action != RewriteDecodeAction::Skip;
+                    let buf_s = &mut self.orig_model_buf;
+                    let done = reader.step(&mut self.buf, &mut |s| {
+                        if keep {
+                            buf_s.push_str(s);
+                        }
+                    })?;
+                    if !done {
+                        return Ok(());
+                    }
+                    self.original_model = if keep {
+                        Some(std::mem::take(&mut self.orig_model_buf))
+                    } else {
+                        None
+                    };
+                    self.state = RewriteParseState::SpokesmanModelTag;
+                }
+                RewriteParseState::SpokesmanModelTag => {
+                    let Some(tag) = self.buf.try_read_u8() else {
+                        return Ok(());
+                    };
+                    match tag {
+                        0 => {
+                            self.spokesman_model = None;
+                            self.emit_if_kept()?;
+                            self.state = RewriteParseState::NextItem;
+                        }
+                        1 => self.state = RewriteParseState::SpokesmanModelLen,
+                        other => {
+                            return Err(CoreError::BadRequest(format!("invalid option tag {other}")));
+                        }
+                    }
+                }
+                RewriteParseState::SpokesmanModelLen => {
+                    let Some(n) = self.buf.try_read_u32() else {
+                        return Ok(());
+                    };
+                    let len = usize::try_from(n)
+                        .map_err(|_| CoreError::BadRequest("pdx len exceeds usize".to_owned()))?;
+                    self.state = RewriteParseState::SpokesmanModel(StreamStringReader::new(len));
+                }
+                RewriteParseState::SpokesmanModel(reader) => {
+                    let keep = self.action != RewriteDecodeAction::Skip;
+                    let buf_s = &mut self.spokesman_model_buf;
+                    let done = reader.step(&mut self.buf, &mut |s| {
+                        if keep {
+                            buf_s.push_str(s);
+                        }
+                    })?;
+                    if !done {
+                        return Ok(());
+                    }
+                    self.spokesman_model = if keep {
+                        Some(std::mem::take(&mut self.spokesman_model_buf))
+                    } else {
+                        None
+                    };
+                    self.emit_if_kept()?;
+                    self.state = RewriteParseState::NextItem;
+                }
+                RewriteParseState::Done => return Ok(()),
+            }
+        }
+    }
+}
+
+impl<S, F> SectionStreamParser for SpokesmanRewritesStreamParser<S, F>
+where
+    S: FnMut(u32, &str) -> RewriteDecodeAction,
+    F: FnMut(StreamedPdxSpokesmanRewrite) -> CoreResult<()>,
+{
+    fn feed(&mut self, chunk: &[u8]) -> CoreResult<()> {
+        self.buf.push(chunk);
+        self.drive()
+    }
+
+    fn finish(&mut self) -> CoreResult<()> {
+        self.drive()?;
+        if !matches!(self.state, RewriteParseState::Done) {
+            return Err(CoreError::BadRequest("unexpected EOF in pdx section".to_owned()));
+        }
+        if self.buf.available() != 0 {
+            return Err(CoreError::BadRequest(format!(
+                "trailing {} bytes in pdx section",
+                self.buf.available()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Streams `SectionTag::SpokesmanRewrites` from a compressed byte slice over `ZstdStreamDecoder`
+/// in `O(1)` RAM per rewrite.
+pub fn stream_decode_pdx_spokesman_rewrites_slice<S, F>(
+    codec: &dyn ZstdCodec,
+    entry: &PdxSectionDirEntry,
+    compressed_slice: &[u8],
+    select_action: S,
+    on_rewrite: F,
+) -> CoreResult<()>
+where
+    S: FnMut(u32, &str) -> RewriteDecodeAction,
+    F: FnMut(StreamedPdxSpokesmanRewrite) -> CoreResult<()>,
+{
+    if entry.tag != SectionTag::SpokesmanRewrites {
+        return Err(CoreError::BadRequest(format!(
+            "expected SpokesmanRewrites section, got {:?}",
+            entry.tag
+        )));
+    }
+    let mut parser = SpokesmanRewritesStreamParser::new(select_action, on_rewrite);
+    stream_decode_section_from_slice(codec, entry, compressed_slice, &mut parser)
+}
+
+/// Streams `SectionTag::SpokesmanRewrites` directly from object storage via
+/// `Objects::get_range_stream` + `ZstdStreamDecoder` in `O(1)` RAM per rewrite.
+pub async fn read_pdx_spokesman_rewrites_streaming<S, F>(
+    codec: &dyn ZstdCodec,
+    objs: &impl Objects,
+    key: &str,
+    header: &PdxHeader,
+    select_action: S,
+    on_rewrite: F,
+) -> CoreResult<()>
+where
+    S: FnMut(u32, &str) -> RewriteDecodeAction + MaybeSend,
+    F: FnMut(StreamedPdxSpokesmanRewrite) -> CoreResult<()> + MaybeSend,
+{
+    let Some(entry) = header.section(SectionTag::SpokesmanRewrites) else {
+        return Ok(());
+    };
+    let mut parser = SpokesmanRewritesStreamParser::new(select_action, on_rewrite);
+    stream_decode_section_from_objects(codec, objs, key, entry, &mut parser).await
 }
 
 #[cfg(test)]
@@ -1395,5 +3798,241 @@ mod tests {
         let mut corrupt_entries = vec![0u8; 8];
         corrupt_entries[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_section_payload(SectionTag::Entries, &corrupt_entries).is_err());
+    }
+
+    #[tokio::test]
+    async fn encode_pdx_streaming_and_streaming_section_decoders_roundtrip() {
+        use crate::object_writer::SlabPool;
+
+        let z = RealZstd;
+        let mut pdx = sample_pdx();
+
+        // Populate large ToolCalls, Turns (with multi-byte UTF-8 > 200 chars), and SpokesmanRewrites
+        // (including both an empty spilled sentinel and a whitespace-only rewrite).
+        let huge_nums: String = format!(
+            "{{\"nums\":[{}],\"path\":\"src/lib.rs\",\"offset\":10,\"limit\":42}}",
+            "0,".repeat(20_000) + "0"
+        );
+        pdx.tool_calls.push(PdxToolCall {
+            call_id: "c-huge".into(),
+            name: Some("read".into()),
+            arguments: Some(huge_nums),
+            turn: Some(2),
+            call_seq: Some(10),
+            result_seq: Some(11),
+            is_error: Some(false),
+            started_at: Some(200),
+            ended_at: Some(250),
+            duration_ms: Some(50),
+            output_size: Some(1234),
+        });
+        let long_user_text = format!("{}🎉{}", "a".repeat(199), "b".repeat(500));
+        pdx.turns.push(PdxTurn {
+            idx: 2,
+            start_seq: 9,
+            end_seq: 12,
+            user_text: long_user_text.clone(),
+            user_text_spill: None,
+            at: Some(1_700_000_000_900),
+            duration_ms: 99,
+            model_calls: 1,
+            tool_calls: 2,
+            tool_errors: 0,
+            tokens: [1, 2, 3, 4],
+            recorded_cost: 0.125,
+            final_text: Some("long final answer".repeat(50)),
+            final_text_spill: None,
+            start_custom_type: Some("custom_start".into()),
+        });
+        pdx.spokesman_rewrites.push(PdxSpokesmanRewrite {
+            seq: 12,
+            target_entry_id: "e10".into(),
+            original_text: String::new(),
+            rewritten_text: String::new(),
+            original_model: Some("m1".into()),
+            spokesman_model: None,
+        });
+        pdx.spokesman_rewrites.push(PdxSpokesmanRewrite {
+            seq: 13,
+            target_entry_id: "e11".into(),
+            original_text: "orig".into(),
+            rewritten_text: "   \n\t  ".into(),
+            original_model: None,
+            spokesman_model: Some("m2".into()),
+        });
+
+        let pool = SlabPool::new(1);
+        let objs = MemoryObjects::default();
+        let writer = BufferedObjectWriter::new("stream.pdx", &pool);
+        let noop_sink = |_: &str, _: &str| -> CoreResult<()> { Ok(()) };
+        let written = encode_pdx_streaming::<_, CoreError, _>(
+            &z,
+            pdx.clone(),
+            writer,
+            &objs,
+            &noop_sink,
+        )
+        .await
+        .unwrap();
+
+        let stored = objs.get_all("stream.pdx").await.unwrap();
+        assert_eq!(stored.len() as u64, written);
+        assert_eq!(decode_pdx(&z, &stored).unwrap(), pdx);
+
+        let header = decode_pdx_header(&stored).unwrap();
+
+        // 1. Streaming ToolCalls: Full round-trip AND DropAndSummarize (zero-DOM summary parity).
+        let mut full_tcs = Vec::new();
+        read_pdx_tool_calls_streaming(
+            &z,
+            &objs,
+            "stream.pdx",
+            &header,
+            ToolArgsMode::KeepInline { max_bytes: None },
+            |_| false,
+            |item| {
+                assert!(!item.arguments_dropped);
+                full_tcs.push(item.tool_call);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(full_tcs, pdx.tool_calls);
+
+        let mut dropped_tcs = Vec::new();
+        read_pdx_tool_calls_streaming(
+            &z,
+            &objs,
+            "stream.pdx",
+            &header,
+            ToolArgsMode::DropAndSummarize,
+            |_| true,
+            |item| {
+                dropped_tcs.push(item);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(dropped_tcs.len(), 2);
+        assert!(dropped_tcs[0].arguments_dropped);
+        assert_eq!(dropped_tcs[0].tool_call.arguments, None);
+        assert_eq!(dropped_tcs[0].summary_160.as_deref(), Some("ls"));
+        assert!(dropped_tcs[1].arguments_dropped);
+        assert_eq!(dropped_tcs[1].tool_call.arguments, None);
+        assert_eq!(dropped_tcs[1].summary_160.as_deref(), Some("src/lib.rs:10-42"));
+        assert_eq!(dropped_tcs[1].tool_call.output_size, Some(1234));
+
+        // 2. Streaming Turns: Full round-trip AND Bounded (200 chars, drop_final_text, was_truncated_in_decode).
+        let mut full_turns = Vec::new();
+        read_pdx_turns_streaming(
+            &z,
+            &objs,
+            "stream.pdx",
+            &header,
+            |_, _, _| TurnDecodeAction::Full,
+            |t| {
+                assert!(!t.was_truncated_in_decode);
+                full_turns.push(t.turn);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(full_turns, pdx.turns);
+
+        let mut bounded_turns = Vec::new();
+        read_pdx_turns_streaming(
+            &z,
+            &objs,
+            "stream.pdx",
+            &header,
+            |_, _, _| TurnDecodeAction::Bounded {
+                max_user_text_chars: Some(200),
+                drop_final_text: true,
+            },
+            |t| {
+                bounded_turns.push(t);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(bounded_turns.len(), 2);
+        assert!(!bounded_turns[0].was_truncated_in_decode);
+        assert_eq!(bounded_turns[0].turn.user_text, "hello");
+        assert!(bounded_turns[1].was_truncated_in_decode);
+        assert!(bounded_turns[1].final_text_dropped_in_decode);
+        assert_eq!(bounded_turns[1].turn.user_text.chars().count(), 200);
+        assert!(bounded_turns[1].turn.user_text.ends_with('🎉'));
+        assert_eq!(bounded_turns[1].turn.final_text, None);
+        assert_eq!(
+            bounded_turns[1].turn.start_custom_type.as_deref(),
+            Some("custom_start")
+        );
+
+        // Windowed skip on Turns.
+        let mut only_turn_2 = Vec::new();
+        read_pdx_turns_streaming(
+            &z,
+            &objs,
+            "stream.pdx",
+            &header,
+            |idx, _, _| {
+                if idx == 2 {
+                    TurnDecodeAction::Full
+                } else {
+                    TurnDecodeAction::Skip
+                }
+            },
+            |t| {
+                only_turn_2.push(t.turn);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(only_turn_2, vec![pdx.turns[1].clone()]);
+
+        // 3. Streaming SpokesmanRewrites: Full round-trip AND MetadataOnly sentinel/whitespace tracking.
+        let mut full_rewrites = Vec::new();
+        read_pdx_spokesman_rewrites_streaming(
+            &z,
+            &objs,
+            "stream.pdx",
+            &header,
+            |_, _| RewriteDecodeAction::Full,
+            |r| {
+                full_rewrites.push(r.rewrite);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(full_rewrites, pdx.spokesman_rewrites);
+
+        let mut meta_rewrites = Vec::new();
+        read_pdx_spokesman_rewrites_streaming(
+            &z,
+            &objs,
+            "stream.pdx",
+            &header,
+            |_, _| RewriteDecodeAction::MetadataOnly,
+            |r| {
+                meta_rewrites.push(r);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(meta_rewrites.len(), 3);
+        assert!(!meta_rewrites[0].is_empty_sentinel);
+        assert!(meta_rewrites[0].has_non_whitespace_rewritten);
+        assert!(meta_rewrites[0].text_dropped_in_decode);
+        assert!(meta_rewrites[1].is_empty_sentinel);
+        assert!(!meta_rewrites[1].has_non_whitespace_rewritten);
+        assert!(!meta_rewrites[2].is_empty_sentinel);
+        assert!(!meta_rewrites[2].has_non_whitespace_rewritten);
     }
 }
