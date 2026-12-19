@@ -12,7 +12,7 @@ use super::rules::{
     first_and_longest, is_pgp_crc, is_protected, key_base64_tail, line_break, open_key_clamp_start,
 };
 use super::{REDACTED, STREAM_STRING_WINDOW_BYTES};
-use crate::{CoreError, CoreResult};
+use crate::{StoreError, StoreResult};
 
 const WINDOW_BYTES: usize = STREAM_STRING_WINDOW_BYTES; // 64 KiB
 const MIN_OVERLAP_BYTES: usize = 4 * 1024; // 4 KiB (covers 2048/4096-bit RSA PEM)
@@ -24,7 +24,7 @@ const VERIFY_CHUNK_BYTES: usize = 4 * 1024; // 4 KiB look-ahead chunks for >32 K
 /// Forward-only decoded-UTF-8 source, cheap to Clone for look-ahead (verification of >32 KiB learned secrets peeks a clone).
 pub(super) trait DecodedSource: Clone {
     /// Appends up to ~`max` decoded bytes (whole chars only) to `out`; Ok(false) once exhausted and nothing was appended.
-    fn fill(&mut self, out: &mut String, max: usize) -> CoreResult<bool>;
+    fn fill(&mut self, out: &mut String, max: usize) -> StoreResult<bool>;
 }
 
 #[derive(Clone)]
@@ -40,7 +40,7 @@ impl<'s> PlainSource<'s> {
 }
 
 impl DecodedSource for PlainSource<'_> {
-    fn fill(&mut self, out: &mut String, max: usize) -> CoreResult<bool> {
+    fn fill(&mut self, out: &mut String, max: usize) -> StoreResult<bool> {
         if self.pos >= self.s.len() || max == 0 {
             return Ok(false);
         }
@@ -69,7 +69,7 @@ impl<'s> JsonInnerSource<'s> {
 }
 
 impl DecodedSource for JsonInnerSource<'_> {
-    fn fill(&mut self, out: &mut String, max: usize) -> CoreResult<bool> {
+    fn fill(&mut self, out: &mut String, max: usize) -> StoreResult<bool> {
         if self.pos >= self.raw_inner.len() || max == 0 {
             return Ok(false);
         }
@@ -89,7 +89,7 @@ pub(super) enum Sink {
 }
 
 impl Sink {
-    fn write(self, s: &str, out: &mut impl Write) -> CoreResult<()> {
+    fn write(self, s: &str, out: &mut impl Write) -> StoreResult<()> {
         match self {
             Sink::Raw => write_bytes(out, s.as_bytes()),
             Sink::JsonEscaped => write_json_escaped(s, out),
@@ -97,7 +97,7 @@ impl Sink {
     }
 }
 
-pub(super) fn write_json_escaped(s: &str, out: &mut impl Write) -> CoreResult<()> {
+pub(super) fn write_json_escaped(s: &str, out: &mut impl Write) -> StoreResult<()> {
     let bytes = s.as_bytes();
     let mut last = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
@@ -137,11 +137,11 @@ impl VerifyBudget {
         Self { remaining: Cell::new(limit) }
     }
 
-    pub(super) fn spend(&self, n: usize) -> CoreResult<()> {
+    pub(super) fn spend(&self, n: usize) -> StoreResult<()> {
         let rem = self.remaining.get();
         if n > rem {
             self.remaining.set(0);
-            return Err(CoreError::ScopeLimitExceeded(
+            return Err(StoreError::ScopeLimitExceeded(
                 "streaming redaction verification budget exceeded".into(),
             ));
         }
@@ -150,7 +150,7 @@ impl VerifyBudget {
     }
 }
 
-fn fill_to<S: DecodedSource>(src: &mut S, buf: &mut String, target: usize) -> CoreResult<bool> {
+fn fill_to<S: DecodedSource>(src: &mut S, buf: &mut String, target: usize) -> StoreResult<bool> {
     while buf.len() < target {
         let need = target - buf.len();
         if !src.fill(buf, need)? {
@@ -168,7 +168,7 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-fn emit_marker(kind: &str, sink: Sink, out: &mut impl Write) -> CoreResult<()> {
+fn emit_marker(kind: &str, sink: Sink, out: &mut impl Write) -> StoreResult<()> {
     if kind.is_empty() {
         sink.write(REDACTED, out)
     } else {
@@ -187,7 +187,7 @@ fn open_key_skip<S: DecodedSource>(
     eof: &mut bool,
     was_mid_line: bool,
     last_committed_byte: &mut Option<u8>,
-) -> CoreResult<()> {
+) -> StoreResult<()> {
     if !*eof && buf.len() < WINDOW_BYTES && !fill_to(src, buf, WINDOW_BYTES)? {
         *eof = true;
     }
@@ -315,7 +315,7 @@ fn keep_data_url_skip<S: DecodedSource, W: Write>(
     eof: &mut bool,
     mut emit: Option<(Sink, &mut W)>,
     last_committed_byte: &mut Option<u8>,
-) -> CoreResult<()> {
+) -> StoreResult<()> {
     loop {
         if buf.is_empty() {
             if *eof {
@@ -349,7 +349,7 @@ fn keep_data_url_skip<S: DecodedSource, W: Write>(
 
 /// Pass 1: discover over the whole source in 64 KiB windows, 4 KiB overlap, learning only spans
 /// that end at/before the committed point (deferred learning, PEM clamp, `open_key_skip`, `keep_data_url_skip`).
-pub(super) fn discover_stream<S: DecodedSource>(mut src: S, known: &mut Known) -> CoreResult<()> {
+pub(super) fn discover_stream<S: DecodedSource>(mut src: S, known: &mut Known) -> StoreResult<()> {
     let mut buf = String::with_capacity(WINDOW_BYTES + 64);
     let mut eof = false;
     let mut dummy_last: Option<u8> = None;
@@ -388,7 +388,7 @@ pub(super) fn discover_stream<S: DecodedSource>(mut src: S, known: &mut Known) -
                 keep_data_url_skip::<_, Vec<u8>>(&mut src, &mut buf, &mut eof, None, &mut dummy_last)?;
                 continue;
             }
-            return Err(CoreError::ScopeLimitExceeded(
+            return Err(StoreError::ScopeLimitExceeded(
                 "streaming discovery span filled entire 64 KiB window".into(),
             ));
         }
@@ -421,7 +421,7 @@ pub(super) fn discover_stream<S: DecodedSource>(mut src: S, known: &mut Known) -
         known.check_limit()?;
 
         if commit_end == 0 {
-            return Err(CoreError::ScopeLimitExceeded(
+            return Err(StoreError::ScopeLimitExceeded(
                 "streaming discovery made zero forward progress".into(),
             ));
         }
@@ -457,7 +457,7 @@ fn emit_redacted_window_spans(
     spans: &[WindowSpan],
     sink: Sink,
     out: &mut impl Write,
-) -> CoreResult<()> {
+) -> StoreResult<()> {
     let mut last = 0usize;
     for w in spans {
         let f = w.span;
@@ -517,7 +517,7 @@ fn verify_long_secret_at<S: DecodedSource>(
     last_committed_byte: Option<u8>,
     src: &S,
     budget: &VerifyBudget,
-) -> CoreResult<bool> {
+) -> StoreResult<bool> {
     if is_shadowed_by_earlier(pre_merged, idx) {
         return Ok(false);
     }
@@ -617,7 +617,7 @@ fn append_long_known_echoes<S: DecodedSource>(
     src: &S,
     budget: &VerifyBudget,
     out_spans: &mut Vec<WindowSpan>,
-) -> CoreResult<()> {
+) -> StoreResult<()> {
     if target_commit == 0 {
         return Ok(());
     }
@@ -710,7 +710,7 @@ pub(super) fn scrub_stream<S: DecodedSource>(
     sink: Sink,
     budget: &VerifyBudget,
     out: &mut impl Write,
-) -> CoreResult<()> {
+) -> StoreResult<()> {
     let overlap = MIN_OVERLAP_BYTES.max(known.max_entry_len().min(MAX_DYNAMIC_OVERLAP_BYTES));
     let has_long_entries = known.max_entry_len() > MAX_DYNAMIC_OVERLAP_BYTES;
     let mut buf = String::with_capacity(WINDOW_BYTES + 64);
@@ -798,7 +798,7 @@ pub(super) fn scrub_stream<S: DecodedSource>(
                 keep_data_url_skip(&mut src, &mut buf, &mut eof, Some((sink, out)), &mut last_committed_byte)?;
                 continue;
             }
-            return Err(CoreError::ScopeLimitExceeded(
+            return Err(StoreError::ScopeLimitExceeded(
                 "streaming redaction span filled entire 64 KiB window".into(),
             ));
         }
@@ -856,7 +856,7 @@ pub(super) fn scrub_stream<S: DecodedSource>(
         }
 
         if commit_end == 0 {
-            return Err(CoreError::ScopeLimitExceeded(
+            return Err(StoreError::ScopeLimitExceeded(
                 "streaming redaction made zero forward progress".into(),
             ));
         }
@@ -872,7 +872,9 @@ pub(super) fn scrub_stream<S: DecodedSource>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::redact::PIKA_RULES;
+    use std::sync::LazyLock;
+    use super::super::RuleSet;
+    static STD_RULES: LazyLock<RuleSet> = LazyLock::new(RuleSet::standard);
 
     fn make_b64_lines(num_lines: usize, line_len: usize, seed: usize) -> String {
         const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -887,8 +889,8 @@ mod tests {
         s
     }
 
-    fn run_discover_and_scrub(input: &str) -> CoreResult<(Known, String)> {
-        let mut known = Known::new(&PIKA_RULES);
+    fn run_discover_and_scrub(input: &str) -> StoreResult<(Known, String)> {
+        let mut known = Known::new(&STD_RULES);
         discover_stream(PlainSource::new(input), &mut known)?;
         let budget = VerifyBudget::new(input.len().saturating_mul(4).saturating_add(65_536));
         let mut out = Vec::new();
@@ -896,14 +898,16 @@ mod tests {
         Ok((known, String::from_utf8(out).unwrap()))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[derive(Clone)]
     struct CountingSource<'s> {
         inner: PlainSource<'s>,
         fills: std::rc::Rc<Cell<usize>>,
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     impl DecodedSource for CountingSource<'_> {
-        fn fill(&mut self, out: &mut String, max: usize) -> CoreResult<bool> {
+        fn fill(&mut self, out: &mut String, max: usize) -> StoreResult<bool> {
             self.fills.set(self.fills.get() + 1);
             self.inner.fill(out, max)
         }
@@ -995,7 +999,7 @@ mod tests {
             inner: PlainSource::new(&input),
             fills: fills.clone(),
         };
-        let mut known = Known::new(&PIKA_RULES);
+        let mut known = Known::new(&STD_RULES);
         discover_stream(src, &mut known).unwrap();
         let discover_fills = fills.get();
         let expected_windows = input.len() / (WINDOW_BYTES - MIN_OVERLAP_BYTES) + 4;
@@ -1108,7 +1112,7 @@ mod tests {
         assert_eq!(scrubbed, expected);
 
         // Also exercise the rewired rules.rs plain-text entrypoints directly.
-        let mut known_plain = Known::new(&PIKA_RULES);
+        let mut known_plain = Known::new(&STD_RULES);
         super::super::rules::discover_text_windowed(&input, &mut known_plain).unwrap();
         let mut out_plain = Vec::new();
         super::super::rules::scrub_large_plain_text_into(&input, &known_plain, &mut out_plain).unwrap();
@@ -1119,7 +1123,7 @@ mod tests {
     #[test]
     fn json_inner_source_data_image_with_nul_escapes_valid_json() {
         let raw_inner = format!("data:image/png;base64,\\u0000{}", "A".repeat(100_000));
-        let known = Known::new(&PIKA_RULES);
+        let known = Known::new(&STD_RULES);
         let budget = VerifyBudget::new(raw_inner.len() * 4 + 65_536);
         let mut out = Vec::new();
         out.push(b'"');
@@ -1143,7 +1147,7 @@ mod tests {
         // 2 KiB learned secret straddling 64 KiB boundary.
         let secret_2k = format!("tok2k_{}", "Z9x8Y7w6".repeat(256));
         assert!(secret_2k.len() > 2 * 1024 && secret_2k.len() < 4 * 1024);
-        let mut known_2k = Known::new(&PIKA_RULES);
+        let mut known_2k = Known::new(&STD_RULES);
         known_2k.learn_field("api_secret", &secret_2k);
         assert_eq!(known_2k.max_entry_len(), secret_2k.len());
 
@@ -1168,7 +1172,7 @@ mod tests {
         assert_eq!(secret_40k.len(), 40_960);
         assert!(!secret_40k.is_char_boundary(32_768));
 
-        let mut known_40k = Known::new(&PIKA_RULES);
+        let mut known_40k = Known::new(&STD_RULES);
         known_40k.learn_field("secret_blob", &secret_40k);
         assert_eq!(known_40k.max_entry_len(), 40_960);
 
@@ -1205,7 +1209,7 @@ mod tests {
     #[test]
     fn stands_alone_across_window_drain_does_not_over_redact() {
         let secret = "secret1234";
-        let mut known = Known::new(&PIKA_RULES);
+        let mut known = Known::new(&STD_RULES);
         known.learn_field("token", secret);
 
         // overlap = 4096, window = 65536 -> first drain commits 61_440 bytes.
@@ -1239,7 +1243,7 @@ mod tests {
     fn verification_budget_exhaustion_fails_closed() {
         // Repeating-40KiB-secret bomb: prefix starts with '!' so stands_alone is true at every '!' position.
         let secret = format!("{}B", "!A".repeat(20_000));
-        let mut known = Known::new(&PIKA_RULES);
+        let mut known = Known::new(&STD_RULES);
         known.learn_field("secret_blob", &secret);
 
         let haystack = "!A".repeat(100_000);
@@ -1248,7 +1252,7 @@ mod tests {
         let err = scrub_stream(PlainSource::new(&haystack), &known, Sink::Raw, &budget, &mut out)
             .expect_err("repeating 40 KiB verification bomb must fail closed");
         assert!(
-            matches!(err, CoreError::ScopeLimitExceeded(_)),
+            matches!(err, StoreError::ScopeLimitExceeded(_)),
             "expected ScopeLimitExceeded, got {err:?}"
         );
     }
@@ -1257,21 +1261,21 @@ mod tests {
     #[test]
     fn full_window_non_pem_non_keep_span_fails_closed() {
         let huge_api_key = format!("sk-{}", "a".repeat(70_000));
-        let mut known = Known::new(&PIKA_RULES);
+        let mut known = Known::new(&STD_RULES);
         let err1 = discover_stream(PlainSource::new(&huge_api_key), &mut known)
             .expect_err("70 KiB sk- key in discover_stream must fail closed");
-        assert!(matches!(err1, CoreError::ScopeLimitExceeded(_)));
+        assert!(matches!(err1, StoreError::ScopeLimitExceeded(_)));
 
         let budget = VerifyBudget::new(huge_api_key.len() * 4 + 65_536);
         let mut out = Vec::new();
         let err2 = scrub_stream(PlainSource::new(&huge_api_key), &known, Sink::Raw, &budget, &mut out)
             .expect_err("70 KiB sk- key in scrub_stream must fail closed");
-        assert!(matches!(err2, CoreError::ScopeLimitExceeded(_)));
+        assert!(matches!(err2, StoreError::ScopeLimitExceeded(_)));
     }
 
     #[test]
     fn known_may_change_and_max_entry_len() {
-        let mut known = Known::new(&PIKA_RULES);
+        let mut known = Known::new(&STD_RULES);
         assert_eq!(known.max_entry_len(), 0);
         assert!(!known.may_change("plain boring text 12345"));
         assert!(known.may_change("contains \"quote\""));

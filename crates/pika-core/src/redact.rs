@@ -10,13 +10,13 @@ use std::sync::LazyLock;
 
 use serde_json::Value;
 
-use super::json::{
-    ArrayElementAction, FieldAction, JsonStreamHook, NoopHook, decode_small_json_string,
-    for_each_obj_field, json_blanks, json_end, write_json_quoted,
+pub use edge_store::redact::*;
+
+use edge_store::redact::json::{
+    decode_small_json_string, for_each_obj_field, json_blanks, json_end, write_json_quoted,
 };
-use super::{
-    RuleSet, Scope, STREAM_SMALL_STRING_BYTES, TokenRule, scrub_cut_text_with, scrub_text_with,
-};
+
+const STREAM_SMALL_STRING_BYTES: usize = 256 * 1024;
 use crate::fold::{CONTEXT_SNAPSHOT_CUSTOM_TYPE, MEMORY_CUSTOM_TYPE, is_memory_tool};
 use crate::read_pin::{OMITTED_RESULT, OMITTED_SECTION};
 use crate::{CoreError, CoreResult};
@@ -79,7 +79,7 @@ static OMITTED_RESULT_FIELD_JSON: LazyLock<Vec<u8>> = LazyLock::new(|| {
 });
 
 /// Scrubs one text on its own with [`PIKA_RULES`]: borrowed back unchanged, with nothing allocated, when nothing is
-/// found; [`super::REDACTED`] whole when its own learned values overflow [`super::MAX_SCOPE_BYTES`].
+/// found; [`REDACTED`] whole when its own learned values overflow [`MAX_SCOPE_BYTES`].
 pub fn scrub_text(s: &str) -> Cow<'_, str> {
     scrub_text_with(&PIKA_RULES, s)
 }
@@ -585,7 +585,7 @@ pub fn omit_memory_line_streaming<W: Write>(
     out: &mut W,
 ) -> CoreResult<()> {
     let hook = PikaOmitMemoryHook::new(memory_calls);
-    super::apply_json_hook_only_streaming(line, &hook, out)
+    apply_json_hook_only_streaming(line, &hook, out).map_err(CoreError::from)
 }
 
 // ---- `PikaScope` newtype ------------------------------------------------------------------------------------
@@ -641,7 +641,7 @@ impl<'a> PikaScope<'a> {
 
     /// See [`Scope::finish`]: fails closed with [`CoreError::ScopeLimitExceeded`] before changing any string.
     pub fn finish(self) -> CoreResult<()> {
-        self.0.finish()
+        self.0.finish().map_err(CoreError::from)
     }
 
     /// See [`Scope::known_bytes`].
@@ -651,34 +651,34 @@ impl<'a> PikaScope<'a> {
 
     /// See [`Scope::discover_text`].
     pub fn discover_text(&mut self, s: &str) -> CoreResult<()> {
-        self.0.discover_text(s)
+        self.0.discover_text(s).map_err(CoreError::from)
     }
 
     /// Pass-1 discovery over one raw JSONL line using [`NoopHook`]. Memory blocks are read like
     /// everything else, so a secret inside an omitted block that is echoed elsewhere is still
     /// learned and replaced in Pass 2.
     pub fn discover(&mut self, line: &str) -> CoreResult<()> {
-        self.0.discover_with_hook(line, &NoopHook)
+        self.0.discover_with_hook(line, &NoopHook).map_err(CoreError::from)
     }
 
     /// Pass-1 discovery over one raw JSONL line with a custom [`JsonStreamHook`].
     pub fn discover_with_hook<H: JsonStreamHook>(&mut self, line: &str, hook: &H) -> CoreResult<()> {
-        self.0.discover_with_hook(line, hook)
+        self.0.discover_with_hook(line, hook).map_err(CoreError::from)
     }
 
     /// See [`Scope::apply_text`].
     pub fn apply_text<'b>(&self, s: &'b str) -> CoreResult<Cow<'b, str>> {
-        self.0.apply_text(s)
+        self.0.apply_text(s).map_err(CoreError::from)
     }
 
     /// See [`Scope::apply_maybe_cut_text`].
     pub fn apply_maybe_cut_text<'b>(&self, s: &'b str, cut: bool) -> CoreResult<Cow<'b, str>> {
-        self.0.apply_maybe_cut_text(s, cut)
+        self.0.apply_maybe_cut_text(s, cut).map_err(CoreError::from)
     }
 
     /// See [`Scope::apply_value`].
     pub fn apply_value(&self, value: &mut Value) -> CoreResult<()> {
-        self.0.apply_value(value)
+        self.0.apply_value(value).map_err(CoreError::from)
     }
 
     /// Zero-DOM Pass-2 streaming redaction of one raw JSONL line into `out` with a custom hook.
@@ -688,7 +688,7 @@ impl<'a> PikaScope<'a> {
         hook: &H,
         out: &mut W,
     ) -> CoreResult<()> {
-        self.0.scrub_line_streaming_with_hook(line, hook, out)
+        self.0.scrub_line_streaming_with_hook(line, hook, out).map_err(CoreError::from)
     }
 
     /// Pass-2 convenience redaction with a custom hook returning an owned `String`.
@@ -697,7 +697,7 @@ impl<'a> PikaScope<'a> {
         line: &str,
         hook: &H,
     ) -> CoreResult<String> {
-        self.0.scrub_line_with_hook(line, hook)
+        self.0.scrub_line_with_hook(line, hook).map_err(CoreError::from)
     }
 
     /// Zero-DOM Pass-2 streaming redaction of one raw JSONL line into `out`, applying pika's memory omission
@@ -709,7 +709,7 @@ impl<'a> PikaScope<'a> {
         out: &mut W,
     ) -> CoreResult<()> {
         let hook = PikaOmitMemoryHook::new(memory_calls);
-        self.0.scrub_line_streaming_with_hook(line, &hook, out)
+        self.0.scrub_line_streaming_with_hook(line, &hook, out).map_err(CoreError::from)
     }
 
     /// Pass-2 convenience redaction returning an owned `String`.
@@ -723,7 +723,7 @@ impl<'a> PikaScope<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::redact::{MAX_SCOPE_BYTES, REDACTED};
+    
 
     #[test]
     fn ruleset_precedence_pko_in_authorization_stays_api_key_while_standard_uses_token() {
@@ -848,5 +848,154 @@ mod tests {
         let err = scope.finish().expect_err("expected ScopeLimitExceeded");
         assert!(matches!(err, CoreError::ScopeLimitExceeded(_)));
         assert_eq!(target, "echo sk-proj-00000001ABCDEFGHIJKLMNOPQRSTUV");
+    }
+
+    #[test]
+    fn pko_owner_tokens_full_cut_echo_and_negatives() {
+        const { assert!(RULES_VERSION == 16) };
+
+        let token = format!("pko_{}", "AbCdEf0123_-".repeat(3) + "XyZ9876");
+        assert_eq!(token.len(), 47);
+
+        let input = format!("Authorization: Bearer {token} done");
+        let scrubbed = scrub_text(&input);
+        assert!(!scrubbed.contains(&token));
+        assert!(scrubbed.contains("[REDACTED:API_KEY]"));
+
+        let mut json_val =
+            serde_json::json!({ "header": format!("Bearer {token}"), "note": "ok" });
+        let mut echo_text = format!("seen {token} earlier");
+        let mut scope = PikaScope::new();
+        scope.content(&mut json_val);
+        scope.text(&mut echo_text);
+        scope.finish().unwrap();
+        assert!(!json_val.to_string().contains(&token));
+        assert_eq!(echo_text, "seen [REDACTED:API_KEY] earlier");
+
+        let short = format!("pko_{}", "A".repeat(42));
+        let long = format!("pko_{}", "A".repeat(44));
+        let prefixed = format!("my_{token}");
+        let suffixed = format!("{token}_extra");
+        let bad_char = format!("pko_{}+{}", "A".repeat(20), "B".repeat(22));
+        for unchanged in ["pko_foo", &short, &long, &prefixed, &suffixed, &bad_char] {
+            assert_eq!(scrub_text(unchanged), unchanged, "should not match {unchanged}");
+        }
+
+        assert_eq!(
+            scrub_cut_text("token is pko_AbCd0123"),
+            "token is [REDACTED:API_KEY]"
+        );
+        assert_eq!(
+            scrub_cut_text("token is pko_FAKE01"),
+            "token is [REDACTED:API_KEY]"
+        );
+        assert_eq!(scrub_cut_text("token is pko_foo"), "token is pko_foo");
+        assert_eq!(
+            scrub_cut_text("token is my_pko_AbCd0123"),
+            "token is my_pko_AbCd0123"
+        );
+
+        let mut cut_str = "prefix pko_AbCd012345".to_owned();
+        let mut sibling = "later pko_AbCd012345 in prose".to_owned();
+        let mut cut_scope = PikaScope::new();
+        cut_scope.cut_text(&mut cut_str, 18);
+        cut_scope.text(&mut sibling);
+        cut_scope.finish().unwrap();
+        assert_eq!(cut_str, "prefix [REDACTED:API_KEY]");
+        assert_eq!(sibling, "later pko_AbCd012345 in prose");
+
+        let mut uncut = "prefix pko_AbCd012345".to_owned();
+        let mut s_uncut = PikaScope::new();
+        s_uncut.maybe_cut_text(&mut uncut, false);
+        s_uncut.finish().unwrap();
+        assert_eq!(uncut, "prefix pko_AbCd012345");
+
+        let mut is_cut = "prefix pko_AbCd012345".to_owned();
+        let mut s_cut = PikaScope::new();
+        s_cut.maybe_cut_text(&mut is_cut, true);
+        s_cut.finish().unwrap();
+        assert_eq!(is_cut, "prefix [REDACTED:API_KEY]");
+    }
+
+    #[test]
+    fn pkt_join_tickets_full_pinned_cut_and_scope_limit() {
+        let secret = format!("pkt_{}", "AbCdEf0123_-".repeat(3) + "XyZ9876");
+        let pin_hash = "0123456789abcdef".repeat(4);
+        let pinned = format!("{secret}.{pin_hash}");
+
+        let msg1 = format!("join with {secret} now");
+        let s1 = scrub_text(&msg1);
+        assert_eq!(s1, "join with [REDACTED:API_KEY] now");
+
+        let msg2 = format!("pika-node join {pinned} done");
+        let s2 = scrub_text(&msg2);
+        assert_eq!(s2, "pika-node join [REDACTED:API_KEY] done");
+
+        assert_eq!(
+            scrub_cut_text("ticket pkt_AbCd0123"),
+            "ticket [REDACTED:API_KEY]"
+        );
+
+        let prefixed = format!("my_{secret}");
+        assert_eq!(scrub_text(&prefixed), prefixed);
+
+        let mut scope = PikaScope::new();
+        let mut hit_limit = false;
+        for i in 0..35_000u32 {
+            let line = format!(r#"{{"text":"token sk-proj-{i:08}ABCDEFGHIJKLMNOPQRSTUV"}}"#);
+            match scope.discover(&line) {
+                Ok(()) => {}
+                Err(CoreError::ScopeLimitExceeded(_)) => {
+                    hit_limit = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(
+            hit_limit,
+            "expected Scope::discover to fail closed at MAX_SCOPE_BYTES"
+        );
+    }
+
+    #[test]
+    fn unified_streaming_scanner_matches_dom_omit_memory_key_collisions_and_echoes() {
+        let mem_calls: BTreeSet<String> = ["tc-mem-1".to_owned()].into_iter().collect();
+        let k1 = "sk-proj-AAAABBBBCCCCDDDDEEEE1111";
+        let k2 = "sk-proj-FFFFGGGGHHHHIIII2222";
+        let lines = vec![
+            // Renamed key collision + secret field echo
+            format!(r#"{{"{k1}":1,"{k2}":2,"[REDACTED:API_KEY]":3,"password":"MyUltraSecretPass99","echo":"saw MyUltraSecretPass99 and {k1}"}}"#),
+            // Assistant memory tool call + normal tool call
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"tc-mem-1","name":"bash","arguments":{"command":"secret"}},{"type":"toolCall","id":"tc-ok","name":"read","arguments":{"path":"/tmp/x"}}]}}"#.to_owned(),
+            // ToolResult with details.nestedCalls memory tool
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"tc-mem-1","toolName":"bash","content":[{"type":"text","text":"private memory"}],"details":{"extra":1,"nestedCalls":{"calls":[{"id":"n1","name":"memory_read","status":"ok","arguments":{"q":"secret"}},{"id":"n2","name":"read","status":"ok","arguments":{"path":"a.rs"}}]}}}}"#.to_owned(),
+            // System message with sections.memory
+            r#"{"type":"message","message":{"role":"system","sections":{"memory":"SECRET_MEM_BLOCK"},"content":"before SECRET_MEM_BLOCK after"}}"#.to_owned(),
+            // Image block preserved
+            r#"{"type":"image","mimeType":"image\/png","data":"sk-proj-AAAABBBBCCCCDDDDEEEE1111"}"#.to_owned(),
+            // Invalid JSON plain text fallback
+            format!("not json at all {k1} tail"),
+        ];
+
+        let mut scope = PikaScope::new();
+        for l in &lines {
+            scope.discover(l).unwrap();
+        }
+        for l in &lines {
+            let streamed = scope.scrub_line(l, &mem_calls).unwrap();
+            let streamed_val: Value = serde_json::from_str(&streamed).unwrap();
+
+            // Compare against in-memory Value reference (`omit_memory` + `apply_value`)
+            let expected_val: Value = match crate::util::parse_json_lenient(l) {
+                Ok(mut v) => {
+                    crate::read_pin::omit_memory(&mut v, &mem_calls);
+                    scope.apply_value(&mut v).unwrap();
+                    v
+                }
+                Err(_) => Value::String(scope.apply_text(l).unwrap().into_owned()),
+            };
+            assert_eq!(streamed_val, expected_val, "parity mismatch on line: {l}");
+        }
     }
 }

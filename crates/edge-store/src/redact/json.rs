@@ -18,7 +18,7 @@ use super::window::{
     scrub_stream, write_json_escaped,
 };
 use super::{STREAM_SMALL_STRING_BYTES, STREAM_STRING_WINDOW_BYTES};
-use crate::{CoreError, CoreResult};
+use crate::{StoreError, StoreResult};
 
 // ---- In-memory Value helpers (for Scope::content / Scope::strings / Scope::apply_value) ----------------------
 
@@ -708,13 +708,13 @@ pub fn is_secret_field_value_with(rules: &'static RuleSet, key: &str, val: &str)
 }
 
 #[inline]
-pub(super) fn write_bytes(out: &mut impl Write, bytes: &[u8]) -> CoreResult<()> {
+pub(super) fn write_bytes(out: &mut impl Write, bytes: &[u8]) -> StoreResult<()> {
     out.write_all(bytes)
-        .map_err(|e| CoreError::Internal(e.into()))
+        .map_err(|e| StoreError::Io(e.into()))
 }
 
 /// Writes `s` as a quoted, RFC 8259 JSON-escaped string (`"..."`) into `out`.
-pub fn write_json_quoted(s: &str, out: &mut impl Write) -> CoreResult<()> {
+pub fn write_json_quoted(s: &str, out: &mut impl Write) -> StoreResult<()> {
     write_bytes(out, b"\"")?;
     write_json_escaped(s, out)?;
     write_bytes(out, b"\"")
@@ -1360,7 +1360,7 @@ impl<'s> SmallReplaceSource<'s> {
 }
 
 impl DecodedSource for SmallReplaceSource<'_> {
-    fn fill(&mut self, out: &mut String, max: usize) -> CoreResult<bool> {
+    fn fill(&mut self, out: &mut String, max: usize) -> StoreResult<bool> {
         let start_len = out.len();
         self.drain_pending(out, start_len, max);
         while out.len().saturating_sub(start_len) < max {
@@ -1631,7 +1631,7 @@ impl<'s, 'b> RollingReplaceSource<'s, 'b> {
         }
     }
 
-    fn verify_match(&self) -> CoreResult<bool> {
+    fn verify_match(&self) -> StoreResult<bool> {
         let mut hay = self.lag.clone();
         let mut ndl = JsonDecodedByteCursor::new(self.needle_raw);
         let mut remaining = self.needle_len;
@@ -1678,7 +1678,7 @@ impl<'s, 'b> RollingReplaceSource<'s, 'b> {
 }
 
 impl DecodedSource for RollingReplaceSource<'_, '_> {
-    fn fill(&mut self, out: &mut String, max: usize) -> CoreResult<bool> {
+    fn fill(&mut self, out: &mut String, max: usize) -> StoreResult<bool> {
         let start_len = out.len();
         if self.pending_repl_pos.is_some() {
             self.emit_repl(out, start_len, max);
@@ -1822,7 +1822,7 @@ enum DiscoverFrame<S> {
     },
 }
 
-fn discover_object_key(s: &str, k_start: usize, k_end: usize, known: &mut Known, key_buf: &mut String) -> CoreResult<()> {
+fn discover_object_key(s: &str, k_start: usize, k_end: usize, known: &mut Known, key_buf: &mut String) -> StoreResult<()> {
     let k_raw = &s.as_bytes()[k_start + 1..k_end.saturating_sub(1)];
     if !k_raw.contains(&b'\\') && k_raw.len() <= SMALL_KEY_LIMIT {
         let _ = find(&s[k_start + 1..k_end.saturating_sub(1)], known);
@@ -1843,7 +1843,7 @@ pub(super) fn stream_discover_json_line_with_hook<H: JsonStreamHook>(
     line: &str,
     hook: &H,
     known: &mut Known,
-) -> CoreResult<()> {
+) -> StoreResult<()> {
     let Some(image_objs) = validate_and_collect_image_objs(line) else {
         return discover_text_windowed(line, known);
     };
@@ -2078,7 +2078,7 @@ impl<'s> DiffWriter<'s> {
         }
     }
 
-    fn finish_check(&mut self) -> CoreResult<bool> {
+    fn finish_check(&mut self) -> StoreResult<bool> {
         if self.changed {
             return Ok(true);
         }
@@ -2150,7 +2150,7 @@ fn check_key_redacts_and_len(
     dummy: &mut Known,
     kbuf: &mut String,
     budget: &VerifyBudget,
-) -> CoreResult<(bool, usize)> {
+) -> StoreResult<(bool, usize)> {
     let k_raw = &s.as_bytes()[k_start + 1..k_end.saturating_sub(1)];
     if !k_raw.contains(&b'\\') {
         let decoded_len = k_raw.len();
@@ -2199,7 +2199,7 @@ fn scan_redacted_key_objects<H: JsonStreamHook>(
     hook: &H,
     known: &Known,
     budget: &VerifyBudget,
-) -> CoreResult<KeyScanPlan> {
+) -> StoreResult<KeyScanPlan> {
     let bytes = s.as_bytes();
     let mut pos = 0usize;
     json_blanks(s, &mut pos);
@@ -2280,19 +2280,19 @@ fn scan_redacted_key_objects<H: JsonStreamHook>(
                             any_redacted_key_in_line = true;
                             if kc >= 2 {
                                 if dkb > MAX_KEY_RENAME_BYTES {
-                                    return Err(CoreError::ScopeLimitExceeded(format!(
+                                    return Err(StoreError::ScopeLimitExceeded(format!(
                                         "redacted JSON object keys ({dkb} B) exceeded MAX_KEY_RENAME_BYTES ({MAX_KEY_RENAME_BYTES} B)"
                                     )));
                                 }
                                 if collision_objs.len() >= MAX_COLLISION_OBJS {
-                                    return Err(CoreError::ScopeLimitExceeded(format!(
+                                    return Err(StoreError::ScopeLimitExceeded(format!(
                                         "redacted JSON collision objects exceeded cap ({MAX_COLLISION_OBJS})"
                                     )));
                                 }
                                 planned_rename_scan =
                                     planned_rename_scan.saturating_add(obj_end - os);
                                 if planned_rename_scan > max_planned_rename_scan {
-                                    return Err(CoreError::ScopeLimitExceeded(format!(
+                                    return Err(StoreError::ScopeLimitExceeded(format!(
                                         "planned key-rename scan ({planned_rename_scan} B) exceeded cap ({max_planned_rename_scan} B)"
                                     )));
                                 }
@@ -2413,7 +2413,7 @@ fn plan_object_key_renames(
     obj_start: usize,
     known: &Known,
     budget: &VerifyBudget,
-) -> CoreResult<Vec<String>> {
+) -> StoreResult<Vec<String>> {
     let mut raw_keys: Vec<(bool, String)> = Vec::new();
     let mut total_key_bytes = 0usize;
     let bytes = s.as_bytes();
@@ -2433,7 +2433,7 @@ fn plan_object_key_renames(
                 if kp >= k_raw.len() {
                     total_key_bytes = total_key_bytes.saturating_add(kbuf.len());
                     if total_key_bytes > MAX_KEY_RENAME_BYTES {
-                        return Err(CoreError::ScopeLimitExceeded(format!(
+                        return Err(StoreError::ScopeLimitExceeded(format!(
                             "object key rename exceeded MAX_KEY_RENAME_BYTES ({MAX_KEY_RENAME_BYTES} B)"
                         )));
                     }
@@ -2447,7 +2447,7 @@ fn plan_object_key_renames(
                     let decoded_len = json_string_decoded_len(k_raw);
                     total_key_bytes = total_key_bytes.saturating_add(decoded_len);
                     if total_key_bytes > MAX_KEY_RENAME_BYTES {
-                        return Err(CoreError::ScopeLimitExceeded(format!(
+                        return Err(StoreError::ScopeLimitExceeded(format!(
                             "object key rename exceeded MAX_KEY_RENAME_BYTES ({MAX_KEY_RENAME_BYTES} B)"
                         )));
                     }
@@ -2463,7 +2463,7 @@ fn plan_object_key_renames(
                         &mut scrubbed_bytes,
                     )?;
                     let scrubbed = String::from_utf8(scrubbed_bytes)
-                        .map_err(|e| CoreError::Internal(e.into()))?;
+                        .map_err(|e| StoreError::Io(e.into()))?;
                     let changed = scrubbed != orig;
                     raw_keys.push((changed, scrubbed));
                 }
@@ -2494,7 +2494,7 @@ fn stream_normalized_json_string(
     raw_inner: &[u8],
     scratch: &mut String,
     out: &mut impl Write,
-) -> CoreResult<()> {
+) -> StoreResult<()> {
     if !has_lone_surrogate(raw_inner) {
         return write_bytes(out, raw_token);
     }
@@ -2512,7 +2512,7 @@ fn stream_source_hook_only<S: DecodedSource>(
     mut src: S,
     scratch: &mut String,
     out: &mut impl Write,
-) -> CoreResult<()> {
+) -> StoreResult<()> {
     write_bytes(out, b"\"")?;
     loop {
         scratch.clear();
@@ -2538,7 +2538,7 @@ fn emit_object_key(
     key_buf: &mut String,
     scratch: &mut String,
     out: &mut impl Write,
-) -> CoreResult<()> {
+) -> StoreResult<()> {
     if let Some(names) = renamed_keys {
         return write_json_quoted(&names[key_idx], out);
     }
@@ -2585,7 +2585,7 @@ fn emit_json_string_value(
     key_buf: &mut String,
     scratch: &mut String,
     out: &mut impl Write,
-) -> CoreResult<()> {
+) -> StoreResult<()> {
     let bytes = s.as_bytes();
     let raw_token = &bytes[start..end];
     let raw_inner = &bytes[start + 1..end.saturating_sub(1)];
@@ -2772,7 +2772,7 @@ pub(super) fn stream_scrub_json_line_with_hook<H: JsonStreamHook>(
     hook: &H,
     known: Option<&Known>,
     out: &mut impl Write,
-) -> CoreResult<()> {
+) -> StoreResult<()> {
     let budget = VerifyBudget::new(line.len().saturating_mul(4).saturating_add(65_536));
     let Some(image_objs) = validate_and_collect_image_objs(line) else {
         // Invalid JSON fallback: stream directly into `out` without a 32-64 MiB intermediate buffer.
@@ -3166,7 +3166,7 @@ mod tests {
         let err = scope
             .scrub_line_streaming_with_hook(&over_cap, &NoopHook, &mut out_buf)
             .expect_err("expected ScopeLimitExceeded on >2MiB collision object");
-        assert!(matches!(err, CoreError::ScopeLimitExceeded(_)));
+        assert!(matches!(err, StoreError::ScopeLimitExceeded(_)));
         assert!(out_buf.is_empty(), "must fail closed BEFORE emitting byte 0");
     }
 
@@ -3234,7 +3234,7 @@ mod tests {
         let err = scope2
             .scrub_line_streaming_with_hook(&bomb, &NoopHook, &mut out_bomb)
             .expect_err("expected ScopeLimitExceeded on 1000-level colliding-key bomb");
-        assert!(matches!(err, CoreError::ScopeLimitExceeded(_)));
+        assert!(matches!(err, StoreError::ScopeLimitExceeded(_)));
         assert!(
             out_bomb.is_empty(),
             "colliding-key bomb must fail closed BEFORE byte 0"
@@ -3300,7 +3300,7 @@ mod tests {
 
     #[test]
     fn replace_sub_zero_small_utf8_100kib_300kib_and_budget_bomb() {
-        let repl = "[memory omitted]";
+        let repl = "[section omitted]";
         let secret = "sk-proj-REPLSUBSECRET0123456789ABCDEF";
 
         // 1. 0 B needle ("") — zero underflow, no-op on both <=256 KiB and >256 KiB
@@ -3310,15 +3310,15 @@ mod tests {
         assert!(!out0.contains(secret));
         assert!(out0.contains("[REDACTED:API_KEY]"));
 
-        // 2. 6 B needle ("memory", substring of repl "[memory omitted]") — zero double-replacement
+        // 2. 6 B needle ("section", substring of repl "[section omitted]") — zero double-replacement
         //    and multi-byte UTF-8 "ab中cd" straddling the 64 KiB boundary — zero panic!
         let mut utf8_hay = "x".repeat(65_530);
         utf8_hay.push_str("ab中cd");
-        utf8_hay.push_str("memory");
+        utf8_hay.push_str("section");
         utf8_hay.push_str(&"y".repeat(210 * 1024));
-        utf8_hay.push_str("memory");
+        utf8_hay.push_str("section");
         utf8_hay.push_str(secret);
-        let out6 = run_replace_sub("memory", &utf8_hay, repl);
+        let out6 = run_replace_sub("section", &utf8_hay, repl);
         assert_eq!(out6.matches(repl).count(), 2);
         assert!(out6.contains("ab中cd"));
         assert!(!out6.contains(secret));
@@ -3333,25 +3333,25 @@ mod tests {
         assert!(!out_utf8.contains("ab中cd"));
 
         // 3. 100 KiB needle (64 KiB <= needle <= 256 KiB — rolling hash, zero livelock!)
-        let needle_100k = format!("BEGIN_MEM_{}_中_END_MEM", "M".repeat(100 * 1024));
+        let needle_100k = format!("BEGIN_SEC_{}_中_END_SEC", "M".repeat(100 * 1024));
         let content_100k = format!(
             "head_中_{needle_100k}_mid {secret} tail_{}",
             "T".repeat(120 * 1024)
         );
         let out_100k = run_replace_sub(&needle_100k, &content_100k, repl);
         assert_eq!(out_100k.matches(repl).count(), 1);
-        assert!(!out_100k.contains("BEGIN_MEM_"));
+        assert!(!out_100k.contains("BEGIN_SEC_"));
         assert!(!out_100k.contains(secret));
         assert!(out_100k.contains("[REDACTED:API_KEY]"));
-        assert!(out_100k.starts_with("head_中_[memory omitted]_mid "));
+        assert!(out_100k.starts_with("head_中_[section omitted]_mid "));
 
         // 4. 300 KiB needle (> 256 KiB — O(1) RAM, incremental EOF tail drain, zero leak!)
-        let needle_300k = format!("BIG_MEM_{}_🚀_END", "B".repeat(300 * 1024));
+        let needle_300k = format!("BIG_SEC_{}_🚀_END", "B".repeat(300 * 1024));
         let tail_300k = "Z".repeat(90 * 1024);
         let content_300k = format!("pre_{needle_300k}_post {secret} {tail_300k}");
         let out_300k = run_replace_sub(&needle_300k, &content_300k, repl);
         assert_eq!(out_300k.matches(repl).count(), 1);
-        assert!(!out_300k.contains("BIG_MEM_"));
+        assert!(!out_300k.contains("BIG_SEC_"));
         assert!(!out_300k.contains(secret));
         assert!(out_300k.ends_with(&tail_300k));
 
@@ -3369,7 +3369,7 @@ mod tests {
         let err = src
             .fill(&mut out_chunk, STREAM_STRING_WINDOW_BYTES)
             .expect_err("expected ScopeLimitExceeded when verification budget exhausted");
-        assert!(matches!(err, CoreError::ScopeLimitExceeded(_)));
+        assert!(matches!(err, StoreError::ScopeLimitExceeded(_)));
         assert!(
             out_chunk.is_empty(),
             "must fail closed before emitting any candidate match byte"

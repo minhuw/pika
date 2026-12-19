@@ -15,7 +15,7 @@ use super::json::{json_candidates, json_leaves, json_offsets, json_prefix_leaves
 use super::window::{PlainSource, Sink, VerifyBudget, discover_stream, scrub_stream};
 use super::{MAX_SCOPE_BYTES, MIN_KNOWN, REDACTED, STREAM_SMALL_STRING_BYTES};
 use crate::util::xxh3_64;
-use crate::{CoreError, CoreResult};
+use crate::{StoreError, StoreResult};
 use serde_json::Value;
 
 // ---- finding --------------------------------------------------------------------------------------------------
@@ -149,7 +149,7 @@ fn build_rules(extra: Vec<Rule>) -> Vec<Rule> {
             at: Some(hidden_in_url),
             ..rule("PASSWORD", re(r#"[A-Za-z][A-Za-z0-9+.-]*://[^\t\n\x0C\r :@/?#"'<>]*:([^\t\n\x0C\r @/?#"'<>]{3,})@"#))
         },
-        // the credential of an Authorization header, as a log, a curl -H or a JSON body writes it (pika's own). Docs
+        // the credential of an Authorization header, as a log, a curl -H or a JSON body writes it (header scrubbing). Docs
         // write a name in its place (Bearer ACCESS_TOKEN, Basic username:password), which the guards turn away.
         Rule {
             fold: strings(&["authori"]),
@@ -1037,9 +1037,9 @@ impl Known {
         self.entries.push((v.to_owned(), kind));
     }
 
-    pub(super) fn check_limit(&self) -> CoreResult<()> {
+    pub(super) fn check_limit(&self) -> StoreResult<()> {
         if self.limit_exceeded || self.total_bytes > MAX_SCOPE_BYTES {
-            return Err(CoreError::ScopeLimitExceeded(format!(
+            return Err(StoreError::ScopeLimitExceeded(format!(
                 "redaction scope secret set exceeded MAX_SCOPE_BYTES ({MAX_SCOPE_BYTES} B)"
             )));
         }
@@ -1137,7 +1137,7 @@ pub(super) fn stands_alone(s: &[u8], a: usize, b: usize, last_committed_byte: Op
 }
 
 
-pub(super) fn discover_text_windowed(s: &str, known: &mut Known) -> CoreResult<()> {
+pub(super) fn discover_text_windowed(s: &str, known: &mut Known) -> StoreResult<()> {
     if s.len() <= STREAM_SMALL_STRING_BYTES {
         let _ = find(s, known);
         return known.check_limit();
@@ -1145,7 +1145,7 @@ pub(super) fn discover_text_windowed(s: &str, known: &mut Known) -> CoreResult<(
     discover_stream(PlainSource::new(s), known)
 }
 
-pub(super) fn scrub_large_plain_text_into(s: &str, known: &Known, out: &mut impl Write) -> CoreResult<()> {
+pub(super) fn scrub_large_plain_text_into(s: &str, known: &Known, out: &mut impl Write) -> StoreResult<()> {
     let budget = VerifyBudget::new(s.len().saturating_mul(4).saturating_add(65_536));
     scrub_stream(PlainSource::new(s), known, Sink::Raw, &budget, out)
 }
