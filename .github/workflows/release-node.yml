@@ -3,8 +3,11 @@ name: Release pika-node
 # Builds platform release tarballs for `pika-node` (including `pika-rtc-helper` and
 # `PikaRtcHelper.app` on macOS), generates a monotonic `manifest.json` targeting
 # GitHub Releases as the independent release origin (RFC-004 §3.1.3), signs
-# `manifest.json` with Ed25519 (`PIKA_NODE_SIGNING_KEY_PEM`), and publishes the
-# GitHub Release on `node-v*` tag pushes.
+# `manifest.json` with Ed25519 (`PIKA_NODE_SIGNING_KEY_PEM`), verifies live upgrade
+# from the previous published release, and uploads the signed `pika-node-release-bundle`
+# artifact for `.github/workflows/release.yml` to publish atomically on `vX.Y.Z` tags.
+#
+# Manual `workflow_dispatch` runs build, sign, and verify artifacts ONLY (no release is published).
 #
 # Required GitHub Secrets (for signed releases):
 #   - PIKA_NODE_SIGNING_KEY_PEM  Ed25519 PKCS#8 PEM private key matching the embedded
@@ -15,13 +18,16 @@ name: Release pika-node
 #   - MACOS_CERT_PASSWORD        Password protecting the `.p12` archive
 
 on:
-  push:
-    tags:
-      - node-v*
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Official release tag (e.g. v0.5.0)
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       build_number:
-        description: Optional monotonic buildNumber override (defaults to github.run_number)
+        description: Optional monotonic buildNumber override for dry-run artifacts (defaults to paths.ts BUILD_NUMBER)
         type: string
         required: false
         default: ""
@@ -62,13 +68,16 @@ jobs:
           cache: pnpm
 
       - name: Check tag matches packages/pika-node version and BUILD_NUMBER
-        if: startsWith(github.ref, 'refs/tags/node-v')
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           pkg_version=$(node -p 'JSON.parse(require("node:fs").readFileSync("packages/pika-node/package.json", "utf8")).version')
           src_version=$(node -p 'require("node:fs").readFileSync("packages/pika-node/src/paths.ts", "utf8").match(/export\s+const\s+VERSION\s*=\s*"([^"]+)"/)?.[1] ?? ""')
           src_build=$(node -p 'require("node:fs").readFileSync("packages/pika-node/src/paths.ts", "utf8").match(/export\s+const\s+BUILD_NUMBER\s*=\s*(\d+)/)?.[1] ?? ""')
-          if [[ "${GITHUB_REF_NAME#node-v}" != "$pkg_version" ]]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match packages/pika-node/package.json version $pkg_version"
+          tag_version="${RELEASE_TAG#v}"
+          if [[ "$tag_version" != "$pkg_version" ]]; then
+            echo "::error::tag $RELEASE_TAG does not match packages/pika-node/package.json version $pkg_version"
             exit 1
           fi
           if [[ "$src_version" != "$pkg_version" ]]; then
@@ -123,16 +132,17 @@ jobs:
       - name: Build platform tarball and unsigned manifest
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
           MANUAL_BUILD_NUMBER: ${{ inputs.build_number }}
         run: |
           version=$(node -p 'JSON.parse(require("node:fs").readFileSync("packages/pika-node/package.json", "utf8")).version')
           src_build=$(node -p 'require("node:fs").readFileSync("packages/pika-node/src/paths.ts", "utf8").match(/export\s+const\s+BUILD_NUMBER\s*=\s*(\d+)/)?.[1] ?? ""')
-          tag="${GITHUB_REF_NAME}"
           extra_args=(--allow-unsigned)
-          if [[ "$tag" == node-v* ]]; then
+          if [[ -n "${RELEASE_TAG:-}" ]]; then
+            tag="$RELEASE_TAG"
             build_number="$src_build"
           else
-            tag="node-v${version}"
+            tag="v${version}"
             build_number="${MANUAL_BUILD_NUMBER:-$src_build}"
             if [[ "$build_number" != "$src_build" ]]; then
               extra_args+=(--sync-staged-build-number)
@@ -165,13 +175,13 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  release:
-    name: Sign manifest & publish GitHub Release
+  sign-and-verify:
+    name: Sign manifest & verify upgrade
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
@@ -194,15 +204,22 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          CURRENT_TAG: ${{ github.ref_name }}
+          CURRENT_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           prev_json=$(gh api --paginate --slurp "repos/${GH_REPO}/releases?per_page=100" | jq -c --arg current_tag "${CURRENT_TAG}" '
-            [flatten(1)[] | select(.draft == false and (.tag_name | startswith("node-v")) and .tag_name != $current_tag)]
+            [flatten(1)[]
+              | select(
+                  .draft == false
+                  and .tag_name != "node-stable"
+                  and .tag_name != $current_tag
+                  and ((.tag_name | startswith("v")) or (.tag_name | startswith("node-v")))
+                  and any(.assets[]; .name == "pika-node-manifest.json" or .name == "manifest.json")
+                )]
             | sort_by(.published_at) | reverse | .[0] // empty
           ')
           if [[ -z "$prev_json" ]]; then
             echo "found=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::No previous published node-v* release found; treating this as a first release (clean-env fresh install check)."
+            echo "::notice::No previous published pika-node release found; treating this as a first release (clean-env fresh install check)."
             exit 0
           fi
           prev_tag=$(jq -r '.tag_name' <<<"$prev_json")
@@ -228,6 +245,7 @@ jobs:
       - name: Merge, enforce monotonic BUILD_NUMBER, and Ed25519-sign release manifest
         env:
           PIKA_NODE_SIGNING_KEY_PEM: ${{ secrets.PIKA_NODE_SIGNING_KEY_PEM }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
           PREV_FOUND: ${{ steps.prev.outputs.found }}
           PREV_BUILD_NUMBER: ${{ steps.prev.outputs.build_number }}
         run: |
@@ -237,7 +255,7 @@ jobs:
             merge_args+=(--min-build-number "$PREV_BUILD_NUMBER")
           fi
           if [[ -z "${PIKA_NODE_SIGNING_KEY_PEM:-}" ]]; then
-            if [[ "${GITHUB_REF}" == refs/tags/node-v* ]]; then
+            if [[ -n "${RELEASE_TAG:-}" ]]; then
               echo "::error::Missing required GitHub Secret: PIKA_NODE_SIGNING_KEY_PEM"
               exit 1
             fi
@@ -392,51 +410,3 @@ jobs:
           path: ${{ runner.temp }}/node-release
           if-no-files-found: error
           retention-days: 30
-
-      - name: Publish immutable GitHub Release and update component-scoped node-stable channel
-        if: startsWith(github.ref, 'refs/tags/node-v')
-        working-directory: ${{ runner.temp }}/node-release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          shopt -s nullglob
-          assets=(pika-node-*.tar.gz pika-node-manifest.json manifest.json manifest.json.sig manifest-*.json manifest-*.json.sig manifest.pub.pem SHA256SUMS.txt)
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "::error::Release $TAG already exists. Published release artifacts are immutable; cut a new SemVer version and BUILD_NUMBER instead of overwriting."
-            exit 1
-          fi
-          version="${TAG#node-v}"
-          extra_args=()
-          is_prerelease=false
-          if [[ "$version" == *-* ]]; then
-            extra_args+=(--prerelease)
-            is_prerelease=true
-          fi
-          gh release create "$TAG" \
-            --latest=false \
-            --title "Pika Node ${version}" \
-            --generate-notes \
-            "${extra_args[@]}" \
-            "${assets[@]}"
-
-          # Update component-scoped `node-stable` channel pointer ONLY on stable releases (never prereleases).
-          # Versioned `node-v*` tarballs and manifests stay 100% immutable; `node-stable` only publishes the
-          # signed manifest pointer referencing the immutable `node-vX.Y.Z` artifact URLs.
-          if [[ "$is_prerelease" == "false" && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            channel_assets=(pika-node-manifest.json manifest.json manifest.json.sig manifest.pub.pem)
-            if gh release view "node-stable" >/dev/null 2>&1; then
-              gh release upload "node-stable" --clobber "${channel_assets[@]}"
-              gh release edit "node-stable" \
-                --latest=false \
-                --title "Pika Node Stable Channel (v${version})" \
-                --notes "Component-scoped stable channel pointer for \`pika-node\`. Current immutable release: \`${TAG}\`."
-            else
-              gh release create "node-stable" \
-                --latest=false \
-                --title "Pika Node Stable Channel (v${version})" \
-                --notes "Component-scoped stable channel pointer for \`pika-node\`. Current immutable release: \`${TAG}\`." \
-                "${channel_assets[@]}"
-            fi
-          fi

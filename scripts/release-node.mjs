@@ -32,7 +32,7 @@ Options:
   --min-build-number <int>    Fail unless buildNumber > min-build-number
   --platform <os-arch>        Target platform label (default: ${process.platform}-${process.arch})
   --repo <owner/name>         GitHub repository (default: $GITHUB_REPOSITORY or minhuw/pika)
-  --tag <tag>                 Release tag (default: node-v<version>)
+  --tag <tag>                 Release tag (default: v<version>)
   --release-base-url <url>    Independent release origin base URL
                               (default: https://github.com/<repo>/releases/download/<tag>)
   --out-dir <dir>             Output directory (default: dist/node-release)
@@ -868,7 +868,7 @@ async function buildPlatformRelease(opts) {
 
 	const platform = opts.platform ?? `${process.platform}-${process.arch}`;
 	const repo = opts.repo ?? process.env.GITHUB_REPOSITORY ?? "minhuw/pika";
-	const tag = opts.tag ?? `node-v${version}`;
+	const tag = opts.tag ?? `v${version}`;
 	const releaseBaseUrl = (opts.releaseBaseUrl ?? `https://github.com/${repo}/releases/download/${tag}`).replace(/\/+$/, "");
 	const outDir = path.resolve(opts.outDir ?? path.join(repoRoot, "dist/node-release"));
 	fs.mkdirSync(outDir, { recursive: true });

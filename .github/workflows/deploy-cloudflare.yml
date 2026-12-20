@@ -46,6 +46,13 @@ on:
       - workers/pika-edge/wrangler.toml.example
       - workers/pika-tail/**
       - .github/workflows/deploy-cloudflare.yml
+  workflow_call:
+    inputs:
+      action:
+        description: Action to run (plan, apply, deploy, apply-and-deploy)
+        type: string
+        required: false
+        default: deploy
   workflow_dispatch:
     inputs:
       action:
@@ -142,7 +149,7 @@ jobs:
 
   terraform:
     name: Terraform (${{ inputs.action }})
-    if: github.event_name == 'workflow_dispatch' && inputs.action != 'deploy'
+    if: github.event_name != 'pull_request' && inputs.action != 'deploy'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -240,7 +247,7 @@ jobs:
   deploy:
     name: Deploy Cloudflare Worker
     needs: [terraform]
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && (inputs.action == 'deploy' || inputs.action == 'apply-and-deploy') && (needs.terraform.result == 'success' || needs.terraform.result == 'skipped') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (inputs.action == 'deploy' || inputs.action == 'apply-and-deploy') && (needs.terraform.result == 'success' || needs.terraform.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -333,3 +340,25 @@ jobs:
             extra_flags+=(--sync-tail-secret)
           fi
           ./scripts/deploy-edge.sh --tf-dir "$TF_DIR" "${extra_flags[@]}"
+
+      - name: Verify live Worker /api/health version
+        if: vars.PIKA_CUSTOM_DOMAIN != ''
+        env:
+          PIKA_CUSTOM_DOMAIN: ${{ vars.PIKA_CUSTOM_DOMAIN }}
+        run: |
+          expected=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/pika-backend/Cargo.toml | head -1)
+          url="https://${PIKA_CUSTOM_DOMAIN}/api/health"
+          echo "Verifying $url reports version $expected..."
+          body=""
+          for attempt in $(seq 1 15); do
+            body=$(curl -fsS "$url" 2>/dev/null || true)
+            actual=$(jq -r '.version // empty' <<<"$body" 2>/dev/null || true)
+            if [[ "$actual" == "$expected" ]]; then
+              echo "Verified live health: $body"
+              exit 0
+            fi
+            echo "Attempt $attempt/15: got version='${actual:-<unreachable>}' (expected '$expected'), retrying in 2s..."
+            sleep 2
+          done
+          echo "::error::Live $url did not report expected version $expected (last body: ${body:-<empty>})"
+          exit 1
