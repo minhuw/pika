@@ -712,7 +712,6 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 					onFocus={terminalCtrl.onLayerFocus}
 					onKill={terminalCtrl.onLayerKill}
 					onOpenFile={terminalCtrl.onLayerOpen}
-					onSeen={terminalCtrl.onSeen}
 					onSetupAction={terminalCtrl.onSetupAction}
 				/>
 			</div>

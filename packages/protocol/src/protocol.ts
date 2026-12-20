@@ -527,7 +527,7 @@ export type Snapshot = Infer<typeof snapshotSchema>;
 
 const terminalInfoSchema = s.obj({
 	terminalId: id, title: str(4 * KiB), cwd: absPath, cols, rows, pid: int(0), createdAt: time,
-	argv: s.arr(anyStr, LIMITS.maxArgv + 2, 1), exited: s.opt(exitStatus), unread: s.opt(s.bool),
+	argv: s.arr(anyStr, LIMITS.maxArgv + 2, 1), exited: s.opt(exitStatus),
 	label: s.opt(label(TERMINAL_LABEL)), checkoutId: s.opt(checkoutIdSchema), worktreePath: s.opt(absPath), role: s.opt(label(32)),
 });
 export type TerminalInfo = Infer<typeof terminalInfoSchema>;
@@ -1559,8 +1559,6 @@ const noticeSchemas = {
 		{ refine: m => (m.writerEpoch === undefined) === (m.inSeq === undefined) },
 	),
 	"term.resize": s.obj({ terminalId: id, cols, rows, claim: s.opt(s.bool) }),
-	"pane.seen": byTermId,
-	"pane.unread": byTermId,
 	"browser.ack": s.obj({ agentId: id, frameSeq: int(1) }),
 	"browser.input": s.obj({ agentId: id, event: browserInputEvent }),
 	"rtc.offer": rtcOfferAnswer,
@@ -1692,7 +1690,6 @@ const nodeEventSchemas = {
 	"term.placed": s.obj({ terminalId: id, checkoutId: s.nullable(checkoutIdSchema), worktreePath: s.nullable(absPath) }),
 	"term.exit": s.obj({ terminalId: id, code: exitCode, signal: exitSignal }),
 	"fs.changed": s.obj({ watch: id, path: absPath, kind: s.lit("change", "rename", "gone") }),
-	"pane.unread": s.obj({ terminalId: id, unread: s.bool }),
 	"agent.created": s.obj({ agent: agentInfoSchema, clientNonce: s.opt(safeId) }),
 	"agent.status": s.obj({ agent: agentInfoSchema, availableCommands: s.opt(s.arr(agentSlashCommandSchema, LIMITS.maxAvailableCommands)) }),
 	"agent.removed": byAgentId,

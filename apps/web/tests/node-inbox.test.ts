@@ -25,11 +25,10 @@ const track = () => {
 };
 
 describe("rawSection & agentRawSection", () => {
-	it("sorts plain terminals by unread and exit code", () => {
+	it("sorts plain terminals by exit code", () => {
 		for (const [t, want] of [
 			[terminal("a", { exited: { code: 2, signal: null } }), "failed"],
-			[terminal("a", { unread: true }), "done"],
-			[terminal("a", { unread: false }), "quiet"],
+			[terminal("a", { exited: { code: 0, signal: null } }), "quiet"],
 			[terminal("a"), "quiet"],
 		] as const) expect(rawSection(t)).toBe(want);
 	});
@@ -71,12 +70,12 @@ describe("InboxTracker", () => {
 		expect([["a", "b", "c"].map((id) => next.placements.get(`n1\nagent:${id}`)?.section), next.nextAt]).toEqual([["needs", "failed", "quiet"], undefined]);
 	});
 
-	it("keeps a seen done terminal in Done while it is selected, and lets it go when the user moves away", () => {
+	it("keeps a seen done agent in Done while it is selected, and lets it go when the user moves away", () => {
 		const t = new InboxTracker();
-		t.observe([termEntry("a", { unread: true })], 0, "n1\na");
+		t.observe([agentEntry("a", { runState: "idle" }, { unread: true })], 0, "n1\nagent:a");
 		expect([
-			t.observe([termEntry("a", { unread: false })], 100, "n1\na").placements.get("n1\na"),
-			t.observe([termEntry("a", { unread: false })], 200, "n1\nb").placements.get("n1\na"),
+			t.observe([agentEntry("a", { runState: "idle" }, { unread: false })], 100, "n1\nagent:a").placements.get("n1\nagent:a"),
+			t.observe([agentEntry("a", { runState: "idle" }, { unread: false })], 200, "n1\nagent:b").placements.get("n1\nagent:a"),
 		]).toMatchObject([{ section: "done", held: true, since: 0 }, { section: "quiet", held: false, since: 200 }]);
 	});
 

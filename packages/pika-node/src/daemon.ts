@@ -94,7 +94,6 @@ interface Attachment {
 interface Pty {
 	id: string;
 	terminal: Terminal;
-	unread: boolean;
 	deduper: TerminalInputDeduper;
 	cwd: string;
 	realCwd: string;
@@ -854,23 +853,6 @@ export class Daemon {
 				this.#resize(pty, peer, notice.cols, notice.rows, notice.claim === true);
 				return;
 			}
-			case "pane.seen": {
-				const pty = this.#terminal(notice.terminalId);
-				if (pty.unread) {
-					pty.unread = false;
-					this.#broadcast({ type: "pane.unread", terminalId: pty.id, unread: false });
-				}
-				return;
-			}
-			case "pane.unread": {
-				const pty = this.#terminal(notice.terminalId);
-				if (pty.terminal.exited) throw new NodeError("exited", "the terminal has exited");
-				if (!pty.unread) {
-					pty.unread = true;
-					this.#broadcast({ type: "pane.unread", terminalId: pty.id, unread: true });
-				}
-				return;
-			}
 			case "browser.ack": {
 				this.browser.ack(peer, notice.agentId, notice.frameSeq);
 				return;
@@ -901,7 +883,6 @@ export class Daemon {
 	}
 
 	#info(pty: Pty): TerminalInfo {
-		const unread = !pty.terminal.exited && pty.unread;
 		return {
 			terminalId: pty.id,
 			title: pty.terminal.title,
@@ -912,7 +893,6 @@ export class Daemon {
 			createdAt: pty.createdAt,
 			argv: pty.argv,
 			...(pty.terminal.exited ? { exited: pty.terminal.exited } : {}),
-			...(unread ? { unread: true } : {}),
 			...(pty.label ? { label: pty.label } : {}),
 			...(pty.placed ? { checkoutId: pty.placed.checkoutId, worktreePath: pty.placed.worktreePath } : {}),
 			...(pty.role ? { role: pty.role } : {}),
@@ -964,10 +944,6 @@ export class Daemon {
 				exit: (code, signal) => {
 					if (!pty) return;
 					this.#broadcast({ type: "term.exit", terminalId: id, code, signal }, pty);
-					if (pty.unread) {
-						pty.unread = false;
-						this.#broadcast({ type: "pane.unread", terminalId: id, unread: false });
-					}
 					this.onTerminalsChanged();
 					this.checkouts.poke();
 				},
@@ -982,7 +958,6 @@ export class Daemon {
 		pty = {
 			id,
 			terminal,
-			unread: false,
 			deduper,
 			cwd,
 			realCwd,

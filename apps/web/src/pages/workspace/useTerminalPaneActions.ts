@@ -572,7 +572,6 @@ export function useTerminalPaneActions(params: {
 			void openEditor(node, fileTab(path), { source: terminalId, ...(at ? { at } : {}) }),
 		[openEditor],
 	);
-	const onSeen = useCallback((node: string, terminalId: string) => client?.seen(node, terminalId), [client]);
 
 	return {
 		showPane,
@@ -588,6 +587,5 @@ export function useTerminalPaneActions(params: {
 		onLayerFocus,
 		onLayerKill,
 		onLayerOpen,
-		onSeen,
 	};
 }

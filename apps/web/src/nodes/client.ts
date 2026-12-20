@@ -485,14 +485,6 @@ export class NodesClient {
 		});
 	}
 
-	seen(node: string, terminalId: string): void {
-		this.#notifyBestEffort(node, { type: "pane.seen", terminalId });
-	}
-
-	markUnread(node: string, terminalId: string): void {
-		this.#notifyBestEffort(node, { type: "pane.unread", terminalId });
-	}
-
 	async renameTerminal(node: string, terminalId: string, label: string | null): Promise<void> {
 		const entry = this.#entry(node);
 		const lane = termLane(terminalId, "label");
@@ -1369,12 +1361,6 @@ export class NodesClient {
 	#notify(node: string, payload: Parameters<NodeChannel["notify"]>[0]): Promise<void> {
 		const channel = this.channel(node);
 		return channel ? channel.notify(payload) : Promise.reject(new ChannelClosed("not_ready"));
-	}
-
-	#notifyBestEffort(node: string, payload: Parameters<NodeChannel["notify"]>[0]): void {
-		this.channel(node)
-			?.notify(payload)
-			.catch((error: unknown) => this.#fail(node, error));
 	}
 
 	async #mutateTerminal<K extends "term.create">(node: string, type: K, params: Requests[K]): Promise<TerminalInfo> {

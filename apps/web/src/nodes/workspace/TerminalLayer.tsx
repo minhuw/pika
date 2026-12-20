@@ -46,8 +46,6 @@ export interface TerminalLayerProps {
 	onFocus: (node: string, terminalId: string) => void;
 	onKill: (node: string, terminal: TerminalInfo) => void;
 	onOpenFile: (node: string, terminalId: string, path: string, at?: { line: number; column?: number }) => void;
-	/** The terminal shows while the page is visible and it has unread output: `pane.seen`. */
-	onSeen: (node: string, terminalId: string) => void;
 	/** The footer of an exited setup terminal (`SetupFooter`) chose an action for its pane. */
 	onSetupAction: (node: string, terminalId: string, action: SetupAction) => Promise<void>;
 }
@@ -82,7 +80,6 @@ const LayerItem = memo(function LayerItem({
 	onFocus,
 	onKill,
 	onOpenFile,
-	onSeen,
 	onSetupAction,
 }: TerminalLayerProps & { entry: LayerTerminal }) {
 	const { node, terminal } = entry;
@@ -123,7 +120,6 @@ const LayerItem = memo(function LayerItem({
 	}, [registry, node, id]);
 
 	const visible = box !== null && box.width >= 1 && box.height >= 1;
-	const unread = terminal.unread === true;
 
 	const handle = useCallback(
 		(commands: TerminalHandle | null) => {
@@ -138,16 +134,6 @@ const LayerItem = memo(function LayerItem({
 		registry.setRenderer(node, id, visible ? renderer : undefined);
 		return () => registry.setRenderer(node, id, undefined);
 	}, [registry, node, id, visible, renderer]);
-
-	useEffect(() => {
-		if (!visible || !unread) return;
-		const mark = () => {
-			if (document.visibilityState === "visible") onSeen(node, id);
-		};
-		mark();
-		document.addEventListener("visibilitychange", mark);
-		return () => document.removeEventListener("visibilitychange", mark);
-	}, [visible, unread, node, id, onSeen]);
 
 	return (
 		<div

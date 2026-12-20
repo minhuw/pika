@@ -287,51 +287,60 @@ describe("quick open ranking", () => {
 describe("PaneAlerts", () => {
 	const feed = (
 		a: PaneAlerts,
-		list: TerminalInfo[],
-		ctx: { node?: string; terminalId?: string; agentId?: string; visible: boolean },
-		agents: AgentInfo[] = [],
+		agents: AgentInfo[],
+		ctx: { node?: string; agentId?: string; visible: boolean },
+		list: TerminalInfo[] = [],
 	) => a.update([node("n1", list, agents)], ctx);
 	const req = (title: string): PendingAgentUIRequest => ({ id: "req-1", method: "confirm", title, message: title, createdAt: 2 });
 
-	it("alerts when an agent starts waiting or a pane finishes, never for the state it first had", () => {
+	it("alerts when an agent starts waiting or finishes, never for the state it first had", () => {
 		const alerts = new PaneAlerts();
-		const away = { node: "n1", terminalId: "t9", visible: true };
+		const away = { node: "n1", agentId: "a9", visible: true };
 		const ag1 = makeAgent("a1", { name: "Worker 1", runState: "waiting_approval", pendingRequests: [req("Old")] });
 		const ag2Running = makeAgent("a2", { name: "Worker 2", runState: "running" });
 		const ag2Waiting = makeAgent("a2", { name: "Worker 2", runState: "waiting_approval", pendingRequests: [req("Allow \x1b[31mwrite?")] });
-		expect(feed(alerts, [term("t1", { unread: true }), term("t2")], away, [ag1, ag2Running])).toEqual([]);
-		expect(feed(alerts, [term("t1", { unread: true }), term("t2")], away, [ag1, ag2Waiting])).toEqual([
-			{ node: "n1", terminalId: "agent:a2", agentId: "a2", kind: "waiting", title: "Worker 2", body: "Allow write?" },
+		const ag2Done = makeAgent("a2", { name: "Worker 2", runState: "idle" });
+		expect(feed(alerts, [ag1, ag2Running], away)).toEqual([]);
+		expect(feed(alerts, [ag1, ag2Waiting], away)).toEqual([
+			{ node: "n1", agentId: "a2", kind: "waiting", title: "Worker 2", body: "Allow write?" },
 		]);
-		const doneTerms = [term("t1", { unread: true }), term("t2", { unread: true })];
-		expect(feed(alerts, doneTerms, away, [ag1, ag2Waiting])).toEqual([{ node: "n1", terminalId: "t2", kind: "done", title: "title t2", body: "Finished on n1" }]);
-		expect(feed(alerts, doneTerms, away, [ag1, ag2Waiting])).toEqual([]);
+		expect(feed(alerts, [ag1, ag2Running], away)).toEqual([]);
+		expect(feed(alerts, [ag1, ag2Done], away)).toEqual([
+			{ node: "n1", agentId: "a2", kind: "done", title: "Worker 2", body: "Finished on n1" },
+		]);
+		expect(feed(alerts, [ag1, ag2Done], away)).toEqual([]);
 	});
 
-	it("stays quiet for the pane on screen in a visible page, and alerts for it in a hidden one", () => {
+	it("stays quiet for the agent on screen in a visible page, and alerts for it in a hidden one", () => {
 		const alerts = new PaneAlerts();
-		feed(alerts, [term("t1")], { visible: true });
-		expect(feed(alerts, [term("t1", { unread: true })], { node: "n1", terminalId: "t1", visible: true })).toEqual([]);
-		feed(alerts, [term("t1")], { visible: true });
-		expect(feed(alerts, [term("t1", { unread: true })], { node: "n1", terminalId: "t1", visible: false })).toHaveLength(1);
+		const running = makeAgent("a1", { name: "Worker 1", runState: "running" });
+		const done = makeAgent("a1", { name: "Worker 1", runState: "waiting_input" });
+		feed(alerts, [running], { visible: true });
+		expect(feed(alerts, [done], { node: "n1", agentId: "a1", visible: true })).toEqual([]);
+		feed(alerts, [running], { visible: true });
+		expect(feed(alerts, [done], { node: "n1", agentId: "a1", visible: false })).toEqual([
+			{ node: "n1", agentId: "a1", kind: "done", title: "Worker 1", body: "Finished on n1" },
+		]);
 	});
 
-	it("remembers panes across a reconnect, and ignores exited ones", () => {
+	it("remembers agents across a reconnect, and ignores archived ones", () => {
 		const alerts = new PaneAlerts();
 		const hidden = { visible: false };
-		feed(alerts, [term("t1")], hidden);
+		feed(alerts, [makeAgent("a1", { name: "Worker 1", runState: "running" })], hidden);
 		feed(alerts, [], hidden);
-		expect(feed(alerts, [term("t1", { unread: true })], hidden)).toHaveLength(1);
-		feed(alerts, [term("t2")], hidden);
-		expect(feed(alerts, [term("t2", { unread: true, exited: { code: 0, signal: null } })], hidden)).toEqual([]);
+		expect(feed(alerts, [makeAgent("a1", { name: "Worker 1", runState: "idle" })], hidden)).toEqual([
+			{ node: "n1", agentId: "a1", kind: "done", title: "Worker 1", body: "Finished on n1" },
+		]);
+		feed(alerts, [makeAgent("a2", { name: "Worker 2", runState: "running" })], hidden);
+		expect(feed(alerts, [makeAgent("a2", { name: "Worker 2", runState: "idle", archived: true })], hidden)).toEqual([]);
 	});
 
-	it("counts waiting agents and finished panes for the tab's title", () => {
+	it("counts waiting agents for the tab's title", () => {
 		const agWait = makeAgent("a1", { runState: "waiting_approval", pendingRequests: [req("Confirm?")] });
 		const agWait2 = makeAgent("a2", { runState: "waiting_approval", pendingRequests: [req("Confirm?")] });
-		const nodes = [node("n1", [term("t1"), term("t2", { unread: true })], [agWait]), node("n2", [term("t4")], [agWait2])];
-		expect(paneCounts(nodes)).toEqual({ waiting: 2, done: 1 });
-		for (const [counts, title] of [[{ waiting: 2, done: 1 }, "(2 waiting, 1 done) pika"], [{ waiting: 0, done: 3 }, "(3 done) pika"], [{ waiting: 0, done: 0 }, "pika"]] as const) expect(countedTitle("pika", counts)).toBe(title);
+		const nodes = [node("n1", [term("t1")], [agWait]), node("n2", [term("t4")], [agWait2])];
+		expect(paneCounts(nodes)).toEqual({ waiting: 2 });
+		for (const [counts, working, title] of [[{ waiting: 2 }, 0, "(2 waiting) pika"], [{ waiting: 0 }, 3, "(3 working) pika"], [{ waiting: 0 }, 0, "pika"]] as const) expect(countedTitle("pika", counts, working)).toBe(title);
 	});
 });
 

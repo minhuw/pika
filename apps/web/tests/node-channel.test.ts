@@ -54,9 +54,9 @@ describe("a channel to a pinned node", () => {
 		await channel.notify({ type: "term.input", terminalId: "t1", data: "ls\r" });
 		await settle();
 		expect(node.received.map((m) => m.type)).toEqual(["term.list", "term.kill", "term.input"]);
-		await Promise.all([node.send({ type: "term.output", terminalId: "t1", seq: 1, data: "hi" }), node.send({ type: "pane.unread", terminalId: "t1", unread: true })]);
+		await Promise.all([node.send({ type: "term.output", terminalId: "t1", seq: 1, data: "hi" }), node.send({ type: "term.title", terminalId: "t1", title: "hi" })]);
 		await settle();
-		expect(events).toEqual(["term.output", "pane.unread"]);
+		expect(events).toEqual(["term.output", "term.title"]);
 	});
 	it("rejects open requests when the node closes the channel", async () => {
 		const { channel } = await openChannel({ allow: true, pinned: true });
@@ -88,7 +88,7 @@ describe("a channel to an unpinned node", () => {
 	it("asks for confirmation when the node already allows the client, and never sends an inner message", async () => {
 		const { channel, events } = await openChannel({ allow: true });
 		expect(channel.state).toMatchObject({ kind: "confirm", nodeFingerprint: node.identity.fingerprint, welcome: { node: "node-1" } });
-		await expectClosedOps(channel, { type: "pane.seen", terminalId: "t1" });
+		await expectClosedOps(channel, { type: "term.input", terminalId: "t1", data: "x" });
 		await node.send({ type: "term.output", terminalId: "t1", seq: 1, data: "x" });
 		await settle();
 		expect([events, sentTypes(node), node.received]).toEqual([[], ["hs1", "hs3"], []]);

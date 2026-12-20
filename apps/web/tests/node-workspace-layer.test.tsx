@@ -30,7 +30,7 @@ function Page({ ws, registry, terminals }: { ws: Workspace | undefined; registry
 	return (
 		<div>
 			{ws && <WorkspaceView node="n1" nodeName="node01" home={DEFAULT_HOME} ws={ws} theme="light" diffInline={false} terminals={new Map(infos.map((t) => [t.terminalId, t]))} editors={new EditorStore()} editorSnapshot={{ tabs: [] }} editorKeys={[]} slots={registry.forNode("n1")} actions={stubActions()} onDiffInline={noop} onLayout={() => registry.layoutChanged()} />}
-			<TerminalLayer registry={registry} terminals={entries} theme="light" onFocus={noop} onKill={noop} onOpenFile={noop} onSeen={noop} onSetupAction={noopAsync} />
+			<TerminalLayer registry={registry} terminals={entries} theme="light" onFocus={noop} onKill={noop} onOpenFile={noop} onSetupAction={noopAsync} />
 		</div>
 	);
 }
@@ -105,8 +105,8 @@ describe("the WebGL renderer", () => {
 });
 
 describe("pane marks & setup footer", () => {
-	it("pane marks say done (unread), idle, an error exit, or a plain exit; a tab shows its loudest pane", () => {
-		for (const [more, want] of [[{ unread: true }, "done"], [{ unread: false }, "idle"], [{ exited: { code: 2, signal: null } }, "error"], [{ exited: { code: null, signal: "SIGHUP" } }, "exited"], [{ exited: { code: 0, signal: null } }, "exited"]] as [Partial<TerminalInfo>, string][]) expect(paneMark(makeTerminal("t", more))).toBe(want);
+	it("pane marks say idle, an error exit, or a plain exit; a tab shows its loudest pane", () => {
+		for (const [more, want] of [[{}, "idle"], [{ exited: { code: 2, signal: null } }, "error"], [{ exited: { code: null, signal: "SIGHUP" } }, "exited"], [{ exited: { code: 0, signal: null } }, "exited"]] as [Partial<TerminalInfo>, string][]) expect(paneMark(makeTerminal("t", more))).toBe(want);
 		expect([strongestMark(["idle", "done", "waiting", "working"]), strongestMark(["idle", "working"])]).toEqual(["waiting", "working"]);
 	});
 	it("setup footer says a script finished, failed with its code, or was stopped by a signal", () => {

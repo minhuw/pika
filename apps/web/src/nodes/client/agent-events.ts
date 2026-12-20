@@ -727,9 +727,6 @@ export function applyTerminalOrNodeEvent(
 			reprojectTerminals(entry);
 			callbacks.emit();
 			return true;
-		case "pane.unread":
-			update(event.terminalId, (info) => ({ ...info, unread: event.unread }));
-			return true;
 		case "term.title":
 			update(event.terminalId, (info) => ({ ...info, title: sanitize(event.title) }));
 			return true;

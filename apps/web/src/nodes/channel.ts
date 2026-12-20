@@ -155,7 +155,7 @@ export class NodeChannel {
 		});
 	}
 
-	/** A message without a reply (`term.input`, `term.resize`, `pane.seen`). */
+	/** A message without a reply (`term.input`, `term.resize`). */
 	notify(notice: Notice): Promise<void> {
 		return this.#seal(notice);
 	}

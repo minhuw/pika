@@ -21,7 +21,7 @@ import { agentMark } from "../../nodes/workspace/status";
 import { type NodeWorkspaces, OTHER } from "../../nodes/workspace/store";
 import { preloadTerminalView } from "../../nodes/workspace/TerminalLayer";
 import { keyItemOf, ProjectKeys, WorkspaceProjects, type WorkspaceProjectsSnapshot } from "../../nodes/workspace-projects";
-import { agentWorkspaceUrl, workspaceUrl } from "./store";
+import { agentWorkspaceUrl } from "./store";
 
 export const EMPTY_NODES_SNAPSHOT: NodesSnapshot = { status: "loading", nodes: [] };
 export const EMPTY_EDITORS_SNAPSHOT: EditorSnapshot = { tabs: [] };
@@ -285,15 +285,13 @@ export function useNotificationPermission(): [NotificationPermissionState, () =>
 }
 
 /**
- * Browser notifications for panes that start waiting or finish while the page is hidden or shows another pane; a
- * click brings the page forward on that pane. The tab's title counts waiting and finished panes on every node.
+ * Browser notifications for managed agents that start waiting or finish while the page is hidden or shows another
+ * agent; a click brings the page forward on that agent. The tab's title counts waiting agents on every node.
  */
 export function usePaneAlerts(
 	snapshot: NodesSnapshot,
 	nodeId: string | undefined,
-	terminalId: string | undefined,
 	activeAgentId: string | undefined,
-	show: (node: string, terminalId: string) => void,
 	showAgent: (node: string, agentId: string) => void,
 	working: number,
 ) {
@@ -301,21 +299,16 @@ export function usePaneAlerts(
 	const alerts = useRef(new PaneAlerts());
 	const notifications = useRef(new Map<string, Notification>());
 	const baseTitle = useRef(document.title);
-	const showRef = useRef(show);
-	showRef.current = show;
 	const showAgentRef = useRef(showAgent);
 	showAgentRef.current = showAgent;
 
 	useEffect(() => {
 		const visible = document.visibilityState === "visible";
-		const fired = alerts.current.update(snapshot.nodes, { node: nodeId, terminalId, agentId: activeAgentId, visible });
-		const onScreen =
-			nodeId && activeAgentId ? `agent:${nodeId}:${activeAgentId}` : nodeId && terminalId ? `${nodeId}\n${terminalId}` : undefined;
+		const fired = alerts.current.update(snapshot.nodes, { node: nodeId, agentId: activeAgentId, visible });
+		const onScreen = nodeId && activeAgentId ? `agent:${nodeId}:${activeAgentId}` : undefined;
 		if (visible && onScreen) {
 			if (desktop.bridge) {
-				const id =
-					activeAgentId && nodeId ? `agent:${nodeId}:${activeAgentId}` : nodeId && terminalId ? `term:${nodeId}:${terminalId}` : undefined;
-				if (id) desktop.bridge.closeNotification(id);
+				desktop.bridge.closeNotification(onScreen);
 			} else {
 				notifications.current.get(onScreen)?.close();
 				notifications.current.delete(onScreen);
@@ -323,17 +316,15 @@ export function usePaneAlerts(
 		}
 		if (desktop.bridge) {
 			for (const alert of fired) {
-				const id = alert.agentId ? `agent:${alert.node}:${alert.agentId}` : `term:${alert.node}:${alert.terminalId}`;
-				const route = alert.agentId
-					? agentWorkspaceUrl(alert.node, alert.agentId)
-					: workspaceUrl(alert.node, encodeURIComponent(alert.terminalId));
+				const id = `agent:${alert.node}:${alert.agentId}`;
+				const route = agentWorkspaceUrl(alert.node, alert.agentId);
 				desktop.bridge.notify({ id, title: alert.title, body: alert.body, route });
 			}
 			return;
 		}
 		if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
 		for (const alert of fired) {
-			const key = alert.agentId ? `agent:${alert.node}:${alert.agentId}` : `${alert.node}\n${alert.terminalId}`;
+			const key = `agent:${alert.node}:${alert.agentId}`;
 			let notification: Notification;
 			try {
 				notification = new Notification(alert.title, { body: alert.body, tag: `pika-node:${key}` });
@@ -345,15 +336,14 @@ export function usePaneAlerts(
 			notifications.current.set(key, notification);
 			notification.onclick = () => {
 				window.focus();
-				if (alert.agentId) showAgentRef.current(alert.node, alert.agentId);
-				else showRef.current(alert.node, alert.terminalId);
+				showAgentRef.current(alert.node, alert.agentId);
 				notification.close();
 			};
 			notification.onclose = () => {
 				if (notifications.current.get(key) === notification) notifications.current.delete(key);
 			};
 		}
-	}, [snapshot, nodeId, terminalId, activeAgentId, desktop.bridge]);
+	}, [snapshot, nodeId, activeAgentId, desktop.bridge]);
 
 	useEffect(() => {
 		document.title = countedTitle(baseTitle.current, paneCounts(snapshot.nodes), working);

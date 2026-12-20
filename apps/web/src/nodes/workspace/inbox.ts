@@ -15,7 +15,7 @@ export const STALE_MS = 30 * 60_000;
 
 export function rawSection(terminal: TerminalInfo): Section {
 	if (terminal.exited) return terminal.exited.code !== null && terminal.exited.code !== 0 ? "failed" : "quiet";
-	return terminal.unread ? "done" : "quiet";
+	return "quiet";
 }
 
 export function agentRawSection(agent: AgentInfo, unread = false): Section {
@@ -52,7 +52,7 @@ function entrySignature(entry: InboxEntry): string {
 		return JSON.stringify([agent.runState, agent.exited ?? null, agent.leafId ?? null, agent.generation, agent.pendingRequests.map((r) => r.id), Boolean(entry.unread)]);
 	}
 	if (!entry.terminal) return "empty";
-	return JSON.stringify([entry.terminal.exited ?? null, Boolean(entry.terminal.unread)]);
+	return JSON.stringify([entry.terminal.exited ?? null]);
 }
 
 export interface InboxEntry {

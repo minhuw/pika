@@ -485,7 +485,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 		nodeClient,
 	});
 
-	usePaneAlerts(snapshot, ready?.info.id, onScreen, activeAgent, terminalCtrl.showPane, agentCtrl.showAgent, inbox.layout.working.length);
+	usePaneAlerts(snapshot, ready?.info.id, activeAgent, agentCtrl.showAgent, inbox.layout.working.length);
 
 	const cmd = useWorkspaceCommands({
 		shell,

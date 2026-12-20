@@ -143,13 +143,13 @@ describe("Deck client", () => {
 		expect(server.channels).toBe(3); // enrolment, confirmation, pinned
 	});
 
-	it("reconnects a pinned node by itself, and applies pane unread updates in place", async () => {
+	it("reconnects a pinned node by itself, and applies terminal updates in place", async () => {
 		const { node, store, client: first } = await setup({ pair: true });
 		first.dispose();
 		const { client: c, send } = await setup({ node, store, terminals: [shell, { ...shell, terminalId: "t2", title: "pi" }] });
 		expect(link(c).kind).toBe("ready");
-		await send({ type: "pane.unread", terminalId: "t2", unread: true });
-		expect(node0(c).terminals.map((t) => [t.terminalId, t.unread])).toEqual([["t1", undefined], ["t2", true]]);
+		await send({ type: "term.title", terminalId: "t2", title: "updated" });
+		expect(node0(c).terminals.map((t) => [t.terminalId, t.title])).toEqual([["t1", shell.title], ["t2", "updated"]]);
 	});
 
 	it("lists terminals once per channel and then follows term.created and term.removed", async () => {
@@ -181,7 +181,7 @@ describe("Deck client", () => {
 		expect(node.received.filter((m) => m.type === "term.list")).toHaveLength(1);
 	});
 
-	it("reads the daemon's capabilities, follows term.renamed, and sends renames and unread marks", async () => {
+	it("reads the daemon's capabilities, follows term.renamed, and sends renames", async () => {
 		const { node, client: c, send } = await setup({
 			caps: ["bots", "rtc"],
 			onMessage: (m, fake) => void (m.type === "term.rename" && reply(fake, m.id, { terminal: { ...shell, label: "Built" } })),
@@ -199,10 +199,6 @@ describe("Deck client", () => {
 		expect(first().label).toBe("Other");
 		await send({ type: "term.renamed", terminalId: "t1", label: null });
 		expect(first()).not.toHaveProperty("label");
-
-		c.markUnread("node-1", "t1");
-		await settle();
-		expect(node.received.some((m) => m.type === "pane.unread" && m.terminalId === "t1")).toBe(true);
 	});
 
 	it("gives each ready channel its own file layer, and passes node events to listeners", async () => {
@@ -215,10 +211,10 @@ describe("Deck client", () => {
 
 		const seen: string[] = [];
 		const stop = c.onEvent((id, e) => seen.push(`${id}:${e.type}`));
-		await node.send({ type: "pane.unread", terminalId: "t1", unread: true });
+		await node.send({ type: "term.resized", terminalId: "t1", cols: 100, rows: 30, owned: true });
 		await node.send({ type: "term.title", terminalId: "t1", title: "updated" });
 		await settle();
-		expect(seen).toEqual(["node-1:pane.unread", "node-1:term.title"]);
+		expect(seen).toEqual(["node-1:term.resized", "node-1:term.title"]);
 		stop();
 
 		node.closeChannel("node_offline");

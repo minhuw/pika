@@ -165,7 +165,6 @@ describe("inner messages", () => {
 		expectParsed(parseClientMessage, [
 			{ type: "term.create", id: "1", cols: 80, rows: 24, argv: ["pi"], env: { FOO: "bar" } },
 			{ type: "term.input", terminalId: "t1", data: "ls\r" },
-			{ type: "pane.seen", terminalId: "t1" },
 			{ type: "fs.write", id: "2", path: "/a", encoding: "utf8", data: "x", expected: { absent: true } },
 			{ type: "fs.write", id: "2", path: "/a", encoding: "utf8", data: "x", expected: { mtimeMs: 1, size: 1 } },
 			{ type: "fs.uploadChunk", id: "3", upload: "u1", offset: 0, data: b64(10) },
@@ -193,7 +192,7 @@ describe("inner messages", () => {
 		]);
 	});
 
-	it("parses the rail's requests and notices: checkouts, worktrees, names, unread", () => {
+	it("parses the rail's requests and notices: checkouts, worktrees, names", () => {
 		const settings = { worktreeLocation: "/w", worktreeBase: "origin/main", setupScript: "npm ci\nnpm run build" };
 		const upd = (o: Record<string, unknown> = {}) => ({ type: "checkout.update", id: "1", checkoutId: CID, ...o });
 		expect(parseClientMessage(upd({ settings }))).toMatchObject({ ok: true, message: { settings } });
@@ -207,7 +206,6 @@ describe("inner messages", () => {
 			{ type: "worktree.remove", id: "1", checkoutId: CID, path: "/a", deleteBranch: true, force: false },
 			{ type: "term.rename", id: "1", terminalId: "t1", label: "Reviewer" },
 			{ type: "term.rename", id: "1", terminalId: "t1", label: null },
-			{ type: "pane.unread", terminalId: "t1" },
 		], [
 			{ type: "checkout.add", id: "1", path: "a" },
 			{ type: "checkout.hide", id: "1", checkoutId: CID.toUpperCase() },
@@ -227,7 +225,11 @@ describe("inner messages", () => {
 		for (const type of ["projects.list", "projects.add", "git.worktreeAdd", "git.worktreeRemove"]) {
 			expect(parseClientMessage({ type, id: "1", path: "/a" })).toMatchObject({ ok: false, reason: "unknown" });
 		}
+		for (const type of ["pane.seen", "pane.unread"]) {
+			expect(parseClientMessage({ type, terminalId: "t1" })).toMatchObject({ ok: false, reason: "unknown" });
+		}
 		expect(parseNodeMessage({ type: "projects.changed" })).toMatchObject({ ok: false, reason: "unknown" });
+		expect(parseNodeMessage({ type: "pane.unread", terminalId: "t1", unread: true })).toMatchObject({ ok: false, reason: "unknown" });
 		expect(parseNodeMessage({ type: "term.created", terminal: makeTerminal({ label: "Mine" }) })).toMatchObject({ ok: true, message: { terminal: { label: "Mine" } } });
 		expectParsed(parseNodeMessage, [
 			{ type: "term.renamed", terminalId: "t1", label: "Reviewer" },
@@ -247,14 +249,12 @@ describe("inner messages", () => {
 			{ type: "reply", id: "1", error: { code: "conflict", message: "changed", current: { size: 1, mtimeMs: 2 } } },
 			{ type: "term.output", terminalId: "t1", seq: 1, data: "hi" },
 			{ type: "term.exit", terminalId: "t1", code: null, signal: "SIGHUP" },
-			{ type: "term.created", terminal: makeTerminal({ unread: true }) },
-			{ type: "pane.unread", terminalId: "t1", unread: true },
-			{ type: "pane.unread", terminalId: "t1", unread: false },
 		], [
 			{ type: "reply", id: "1" },
 			{ type: "reply", id: "1", result: {}, error: { code: "io", message: "" } },
 			{ type: "term.output", terminalId: "t1", seq: 0, data: "hi" },
 			{ type: "pane.unread", terminalId: "t1" },
+			{ type: "pane.unread", terminalId: "t1", unread: true },
 			{ type: "pane.status", terminalId: "t1", status: null },
 			{ type: "pane.open", terminalId: "t1", path: "/a" },
 			{ type: "pane.diff", terminalId: "t1", path: "/a", staged: false },
