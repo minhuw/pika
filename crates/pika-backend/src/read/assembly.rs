@@ -1280,34 +1280,7 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
                 }
                 tc.arguments = None;
                 if let Some(&idx) = tool_calls_map.get(&tc.call_id) {
-                    let slot = &mut tool_calls[idx];
-                    if slot.name.is_none() {
-                        slot.name = tc.name;
-                    }
-                    if slot.turn.is_none() {
-                        slot.turn = tc.turn;
-                    }
-                    if slot.call_seq.is_none() {
-                        slot.call_seq = tc.call_seq;
-                    }
-                    if slot.started_at.is_none() {
-                        slot.started_at = tc.started_at;
-                    }
-                    if tc.result_seq.is_some() {
-                        slot.result_seq = tc.result_seq;
-                    }
-                    if tc.is_error.is_some() {
-                        slot.is_error = tc.is_error;
-                    }
-                    if tc.ended_at.is_some() {
-                        slot.ended_at = tc.ended_at;
-                    }
-                    if tc.duration_ms.is_some() {
-                        slot.duration_ms = tc.duration_ms;
-                    }
-                    if tc.output_size.is_some() {
-                        slot.output_size = tc.output_size;
-                    }
+                    merge_trace_tool_call(&mut tool_calls[idx], tc);
                 } else {
                     let item_est = 220 + tc.call_id.len() + tc.name.as_ref().map_or(0, String::len);
                     if est_turns_bytes.saturating_add(est_records_bytes).saturating_add(item_est)
@@ -1660,7 +1633,10 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
                         *turn_costs.entry(tidx).or_default() += ue.recorded_cost;
                     }
                 }
-                for (_, mut tc) in std::mem::take(&mut tail_reducer.tool_calls_map) {
+                for cid in tail_reducer.tool_call_order.drain(..) {
+                    let Some(mut tc) = tail_reducer.tool_calls_map.remove(&cid) else {
+                        continue;
+                    };
                     if records_truncated {
                         continue;
                     }
@@ -1673,34 +1649,7 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
                     }
                     tc.arguments = None;
                     if let Some(&idx) = tool_calls_map.get(&tc.call_id) {
-                        let slot = &mut tool_calls[idx];
-                        if slot.name.is_none() {
-                            slot.name = tc.name;
-                        }
-                        if slot.turn.is_none() {
-                            slot.turn = tc.turn;
-                        }
-                        if slot.call_seq.is_none() {
-                            slot.call_seq = tc.call_seq;
-                        }
-                        if slot.started_at.is_none() {
-                            slot.started_at = tc.started_at;
-                        }
-                        if tc.result_seq.is_some() {
-                            slot.result_seq = tc.result_seq;
-                        }
-                        if tc.is_error.is_some() {
-                            slot.is_error = tc.is_error;
-                        }
-                        if tc.ended_at.is_some() {
-                            slot.ended_at = tc.ended_at;
-                        }
-                        if tc.duration_ms.is_some() {
-                            slot.duration_ms = tc.duration_ms;
-                        }
-                        if tc.output_size.is_some() {
-                            slot.output_size = tc.output_size;
-                        }
+                        merge_trace_tool_call(&mut tool_calls[idx], tc);
                     } else {
                         let item_est = 220 + tc.call_id.len() + tc.name.as_ref().map_or(0, String::len);
                         if est_turns_bytes.saturating_add(est_records_bytes).saturating_add(item_est)
@@ -1715,7 +1664,7 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
                         }
                     }
                 }
-                tail_reducer.tool_call_order.clear();
+                tail_reducer.tool_calls_map.clear();
                 tail_reducer.entries.clear();
                 tail_reducer.spokesman_rewrites.clear();
                 tail_reducer.owner_trace.compaction_tokens.clear();
@@ -1785,6 +1734,41 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
         call_costs,
         truncated: records_truncated || turns_truncated,
     })
+}
+
+/// Merges a partial `PdxToolCall` (from a subsequent sealed segment or incremental unsealed tail
+/// line) into an existing trace slot, recomputing `duration_ms` once both `started_at` and
+/// `ended_at` are known so unsealed-tail and sealed-`.pdx` traces match byte-for-byte.
+fn merge_trace_tool_call(slot: &mut PdxToolCall, tc: PdxToolCall) {
+    if slot.name.is_none() {
+        slot.name = tc.name;
+    }
+    if slot.turn.is_none() {
+        slot.turn = tc.turn;
+    }
+    if slot.call_seq.is_none() {
+        slot.call_seq = tc.call_seq;
+    }
+    if slot.started_at.is_none() {
+        slot.started_at = tc.started_at;
+    }
+    if tc.result_seq.is_some() {
+        slot.result_seq = tc.result_seq;
+    }
+    if tc.is_error.is_some() {
+        slot.is_error = tc.is_error;
+    }
+    if tc.ended_at.is_some() {
+        slot.ended_at = tc.ended_at;
+    }
+    if let Some(d) = tc.duration_ms {
+        slot.duration_ms = Some(d);
+    } else if let (Some(ended), Some(started)) = (slot.ended_at, slot.started_at) {
+        slot.duration_ms = Some(ended - started);
+    }
+    if tc.output_size.is_some() {
+        slot.output_size = tc.output_size;
+    }
 }
 
 /// Zero-allocation helper to extract full text from a `message.content` (or top-level `content`)

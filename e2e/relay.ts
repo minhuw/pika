@@ -393,14 +393,16 @@ export async function checkRelay(browser: Ui, t: RelayTargets): Promise<void> {
 
 		// 8. Renaming Node A on `/settings/nodes` updates relay sessions & `/active` dashboard; Message -> Send reaches B.
 		await browser.go("/settings/nodes");
-		await browser.click(`[data-node="${ma.deviceId}"] button[aria-label^="Rename"]`);
-		await browser.visible("[data-dialog=rename-node] input");
-		await browser.page.$eval("[data-dialog=rename-node] input", (input) => input.select());
-		await browser.page.type("[data-dialog=rename-node] input", RENAMED_A);
-		await browser.click("[data-dialog=rename-node] button[type=submit]");
-		await browser.visible("[data-notice=green]");
-		checkEqual(await browser.textOf("[data-notice=green]"), `Renamed ${ma.device} to ${RENAMED_A}.`, "notice after renaming Node A");
-		checkEqual(await browser.textOf(`[data-node="${ma.deviceId}"] [data-node-label]`), RENAMED_A, "Node A row after rename");
+		await browser.click(`[data-open-node="${ma.deviceId}"]`);
+		await browser.visible(`[data-node-detail="${ma.deviceId}"]`);
+		await browser.click(`[data-rename-node-btn="${ma.deviceId}"]`);
+		await browser.visible("[data-rename-node-input]");
+		await browser.page.$eval("[data-rename-node-input]", (input) => (input as HTMLInputElement).select());
+		await browser.page.type("[data-rename-node-input]", RENAMED_A);
+		await browser.click("[data-rename-node-save]");
+		await browser.visible("[data-settings-toast]");
+		checkEqual(await browser.textOf("[data-settings-toast]"), `Renamed ${ma.device} to ${RENAMED_A}.`, "notice after renaming Node A");
+		checkEqual(await browser.textOf(`[data-node-detail="${ma.deviceId}"] h2`), RENAMED_A, "Node A heading after rename");
 
 		// Ana's workstation now sorts before Bo's notebook.
 		checkEqual(
@@ -449,10 +451,13 @@ export async function checkRelay(browser: Ui, t: RelayTargets): Promise<void> {
 
 		// 9. Revoking Node B on `/settings/nodes` closes its `/api/node/ws` socket with 4401 within 2 seconds.
 		await browser.go("/settings/nodes");
+		await browser.click(`[data-open-node="${mb.deviceId}"]`);
+		await browser.visible(`[data-node-detail="${mb.deviceId}"]`);
 		const tRevoke = Date.now();
-		await browser.click(`[data-node="${mb.deviceId}"] button[aria-label^="Revoke"]`);
-		await browser.click("[role=dialog] button::-p-text(Revoke)");
-		await browser.visible("[data-notice=green]");
+		await browser.click(`[data-revoke-node-btn="${mb.deviceId}"]`);
+		await browser.visible("[data-revoke-node-confirm]");
+		await browser.click("[data-confirm-revoke-node]");
+		await browser.visible("[data-settings-toast]");
 		const closeB = await withTimeout(connB.closed, 2_500, "B's /api/node/ws 4401 close");
 		checkEqual(closeB.code, 4401, "revoking Node B closes /api/node/ws with 4401");
 		check(Date.now() - tRevoke <= 2_500, `Node B revocation teardown took ${Date.now() - tRevoke} ms`);

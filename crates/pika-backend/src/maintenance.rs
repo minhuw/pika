@@ -237,9 +237,15 @@ fn decide_hot_flush(
 }
 
 pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMaintenanceStats> {
+    let cutoff = now_ms.saturating_sub(ws_state::RELAY_TTL_MS);
+    tx.execute(
+        "UPDATE relay_events SET status = 'expired' \
+         WHERE status = 'queued' AND id IN (SELECT id FROM relay_mailbox WHERE sent_at <= ?1)",
+        sql_params!(cutoff),
+    )?;
     let expired_mailbox = tx.execute(
         "DELETE FROM relay_mailbox WHERE sent_at <= ?1",
-        sql_params!(now_ms.saturating_sub(ws_state::RELAY_TTL_MS)),
+        sql_params!(cutoff),
     )?;
 
     // Preserve `ws_state::remembered_owner` invariant: keep rows while queued mailbox items exist.

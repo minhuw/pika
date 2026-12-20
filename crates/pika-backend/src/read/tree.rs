@@ -192,9 +192,17 @@ pub fn handle_tree<M: Meta>(
             if scope != ReadScope::Owner {
                 let visible_ids: HashSet<String> =
                     nodes.iter().map(|n| n.summary.id.clone()).collect();
+                if scope == ReadScope::Public {
+                    for node in &mut nodes {
+                        node.summary.link = None;
+                    }
+                }
                 let mut s = PikaScope::new();
                 for node in &mut nodes {
                     s.cut_text(&mut node.summary.title, TITLE_CHARS);
+                    if let Some(ref mut link) = node.summary.link {
+                        s.content(link);
+                    }
                 }
                 // Response-scoped, fail-closed (`RFC-009` §3.3): lifted out of `meta.read` as a
                 // `ReadError` so overflow is `503 scope_limit_exceeded`, never `500`.

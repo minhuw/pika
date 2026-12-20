@@ -23,7 +23,7 @@ const READ = new Set([
 ]);
 const WRITE = new Set(["edit", "write", "apply_patch", "codemode", "multiedit", "multi_edit", "notebookedit"]);
 /** Tools whose calls spawn child sessions. */
-const AGENT = new Set(["agent", "subagentworkflow", "task"]);
+const AGENT = new Set(["agent", "worker", "subagentworkflow", "task"]);
 
 export function toolFamily(name: string): Family {
 	const parsed = parseToolName(name);
@@ -80,6 +80,7 @@ const BADGES: Record<string, string> = {
 	codemode: "CODE",
 	notebookedit: "EDIT",
 	agent: "AGENT",
+	worker: "AGENT",
 	task: "AGENT",
 	subagentworkflow: "FLOW",
 };

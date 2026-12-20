@@ -652,6 +652,111 @@ pub(super) fn deliver_room_message<M: Meta>(
     })
 }
 
+pub(super) fn resolve_direct_target_tx(
+    tx: &dyn MetaRead,
+    target: &str,
+) -> anyhow::Result<Option<Value>> {
+    let row = tx.query_opt(
+        "SELECT p.node_id, COALESCE(d.name, p.node_id), p.name, p.title, NULLIF(p.project, '') \
+         FROM relay_presence p \
+         LEFT JOIN nodes d ON d.id = p.node_id \
+         WHERE p.session_id = ?1",
+        sql_params!(target),
+    )?;
+    let row = match row {
+        Some(r) => Some(r),
+        None => tx.query_opt(
+            "SELECT s.node_id, COALESCE(d.name, s.node_id), s.name, s.title, NULLIF(s.project, '') \
+             FROM sessions s \
+             LEFT JOIN nodes d ON d.id = s.node_id \
+             WHERE s.id = ?1",
+            sql_params!(target),
+        )?,
+    };
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    let mut c = r.cursor();
+    let (device, device_name): (String, String) = (c.take()?, c.take()?);
+    let (name, title, project) = (c.opt_str()?, c.opt_str()?, c.opt_str()?);
+    let mut obj = json!({
+        "sessionId": target,
+        "device": device,
+        "deviceName": device_name,
+    });
+    set_opt(&mut obj, "name", name);
+    set_opt(&mut obj, "title", title);
+    set_opt(&mut obj, "project", project);
+    Ok(Some(obj))
+}
+
+pub(super) fn expire_relay_mailbox<M: Meta>(
+    meta: &M,
+    transport: Option<&dyn WsTransport>,
+    now_ms: i64,
+    ttl_ms: i64,
+) -> anyhow::Result<usize> {
+    let cutoff = now_ms.saturating_sub(ttl_ms.max(0));
+    let notify_senders = transport.is_some();
+    let (deleted, notices) = meta.tx(|tx| {
+        let expired_ids: Vec<String> = tx.query_col(
+            "SELECT DISTINCT id FROM relay_mailbox WHERE sent_at <= ?1 LIMIT 500",
+            sql_params!(cutoff),
+        )?;
+        if expired_ids.is_empty() {
+            return Ok((0usize, Vec::new()));
+        }
+        let deleted = tx.execute(
+            "DELETE FROM relay_mailbox WHERE sent_at <= ?1",
+            sql_params!(cutoff),
+        )?;
+        let mut notices = Vec::new();
+        for msg_id in &expired_ids {
+            let updated = tx.execute(
+                "UPDATE relay_events SET status = 'expired' WHERE id = ?1 AND status = 'queued'",
+                sql_params!(msg_id),
+            )?;
+            if updated > 0
+                && notify_senders
+                && let Some(r) = tx.query_opt(
+                    "SELECT from_json, to_json FROM relay_events WHERE id = ?1",
+                    sql_params!(msg_id),
+                )?
+            {
+                let from_val: Value = serde_json::from_str(r.get_str(0)?).unwrap_or(Value::Null);
+                let to_val: Value = serde_json::from_str(r.get_str(1)?).unwrap_or(Value::Null);
+                if let Some(s_sid) = val_str(&from_val, &["sessionId"]) {
+                    let sender_conns = tx.query_col::<String>(
+                        "SELECT conn_id FROM relay_presence WHERE session_id = ?1 AND conn_id IS NOT NULL LIMIT 64",
+                        sql_params!(s_sid),
+                    )?;
+                    if !sender_conns.is_empty() {
+                        notices.push((sender_conns, msg_id.clone(), to_val));
+                    }
+                }
+            }
+        }
+        Ok((deleted, notices))
+    })?;
+    if let Some(t) = transport {
+        for (sender_conns, msg_id, to_val) in notices {
+            let frame = json!({
+                "type": "status",
+                "id": msg_id,
+                "messageId": msg_id,
+                "status": "expired",
+                "to": to_val,
+                "at": now_ms,
+            })
+            .to_string();
+            for scid in sender_conns {
+                t.send_text(&scid, &frame);
+            }
+        }
+    }
+    Ok(deleted)
+}
+
 pub(super) fn deliver_direct_message<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,
@@ -660,7 +765,7 @@ pub(super) fn deliver_direct_message<M: Meta>(
     skip_conn_id: Option<&str>,
     payload: Option<&Value>,
     msg: &RelayMessageSpec<'_>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let targets = meta.tx(|tx| {
         insert_relay_event_tx(
             tx,
@@ -716,10 +821,12 @@ pub(super) fn deliver_direct_message<M: Meta>(
     set_opt(&mut out_frame, "replyTo", msg.reply_to);
     set_opt(&mut out_frame, "payload", payload);
     let out_str = out_frame.to_string();
+    let mut pushed = false;
     for tcid in targets {
         if skip_conn_id != Some(tcid.as_str()) {
             transport.send_text(&tcid, &out_str);
+            pushed = true;
         }
     }
-    Ok(())
+    Ok(pushed)
 }

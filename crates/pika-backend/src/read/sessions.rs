@@ -125,10 +125,9 @@ pub(super) fn summary_from_row_inner(
         cache_write: c.take()?,
     };
     let (cost, parent_session_id): (f64, Option<String>) = (c.take()?, c.take()?);
-    let link_raw = c.opt_str()?;
-    let link = (!is_tree)
-        .then(|| link_raw.and_then(|s| serde_json::from_str::<Value>(s).ok()))
-        .flatten();
+    let link = c
+        .opt_str()?
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
     let (child_count, herder_run_id, repository): (i64, Option<String>, Option<String>) =
         (c.take()?, c.take()?, c.take()?);
     let kind = c.opt_str()?.unwrap_or("agent").to_owned();

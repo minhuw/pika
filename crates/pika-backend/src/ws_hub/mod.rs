@@ -137,7 +137,7 @@ impl HubHttpError {
 }
 
 pub use agents::http_agents_list;
-pub use alarms::{has_pending_hello_sockets, on_alarm_ws};
+pub use alarms::{has_pending_hello_sockets, on_alarm_ws, on_alarm_ws_with_ttl};
 pub use boards::{http_relay_board_detail, http_relay_room_boards};
 pub use deck::{
     DeckProjectInput, deck_project_key, http_deck_project_create, http_deck_project_delete,

@@ -2532,3 +2532,94 @@ async fn step4a5_raw_hook_only_key_order_safe_image_and_compressible_32mib_expor
     // Suppress unused-import warning on `JobMessage` if not needed elsewhere.
     let _ = std::mem::size_of::<JobMessage>();
 }
+
+#[tokio::test]
+async fn step4a5_trace_unsealed_vs_sealed_duration_ms_byte_parity() {
+    let mut h = WorkerHarness::none_auth();
+    let (_nid, auth) = setup_published_node(&mut h, "/w/trace-parity").await;
+
+    let sid = "sess-trace-parity";
+    let skey = format!("session:{sid}");
+    let tool_res = json!({
+        "type": "message",
+        "id": "tr_1",
+        "timestamp": "2026-06-01T00:00:02.500Z",
+        "message": {
+            "role": "toolResult",
+            "toolCallId": "call_parity_1",
+            "toolName": "bash",
+            "content": [{ "type": "text", "text": "ok" }],
+            "isError": false
+        }
+    })
+    .to_string();
+    let lines = vec![
+        session_hdr(sid, "2026-06-01T00:00:00.000Z", "/w/trace-parity"),
+        user_msg("u1", "2026-06-01T00:00:00.500Z", "run check"),
+        assistant_msg(
+            "a1",
+            "2026-06-01T00:00:01.000Z",
+            "running",
+            vec![("call_parity_1", "bash", json!({ "command": "echo hi" }))],
+        ),
+        tool_res,
+        assistant_msg("a2", "2026-06-01T00:00:03.000Z", "done", vec![]),
+    ];
+    assert_eq!(
+        h.ingest_batch(
+            &auth,
+            json!({ "streams": [{ "key": skey, "kind": "session", "offset": 0, "lines": lines }] })
+        )
+        .await
+        .status,
+        200
+    );
+
+    // Unsealed tail trace MUST compute tool `durationMs` and match post-seal trace byte-for-byte.
+    let unsealed = handle_session_trace(
+        &h.engine_cfg,
+        &h.meta,
+        &h.objs,
+        &h.codec,
+        &h.clock,
+        &h.sems,
+        sid,
+        ReadScope::Owner,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(unsealed.status, 200);
+    let unsealed_json: Value = serde_json::from_slice(&unsealed.body).unwrap();
+    let tool_rec = unsealed_json["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["callId"] == "call_parity_1")
+        .expect("tool record present");
+    assert_eq!(tool_rec["durationMs"], json!(1500));
+
+    // Seal into `.pdx` and verify identical bytes.
+    seal_all(&h, &skey).await;
+    let sealed = handle_session_trace(
+        &h.engine_cfg,
+        &h.meta,
+        &h.objs,
+        &h.codec,
+        &h.clock,
+        &h.sems,
+        sid,
+        ReadScope::Owner,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sealed.status, 200);
+    assert_eq!(
+        String::from_utf8_lossy(&unsealed.body),
+        String::from_utf8_lossy(&sealed.body),
+        "unsealed tail trace must match sealed .pdx trace byte-for-byte"
+    );
+}

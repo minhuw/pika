@@ -254,7 +254,7 @@ describe("record kinds", () => {
 		const cases: [string, string, string][] = [
 			["bash", "shell", "BASH"], ["powershell", "shell", "PWSH"], ["read", "read", "READ"], ["grep", "read", "GREP"], ["find", "read", "FIND"], ["ls", "read", "LS"],
 			["glob", "read", "GLOB"], ["web_fetch", "read", "WEB"], ["web_search", "read", "WEB"], ["edit", "write", "EDIT"], ["write", "write", "WRITE"], ["apply_patch", "write", "PATCH"],
-			["codemode", "write", "CODE"], ["Agent", "agent", "AGENT"], ["SubagentWorkflow", "agent", "FLOW"], ["mcp__github__create_issue", "other", "MCP"], ["mcp__exa__web_search_exa", "read", "WEB"], ["todo_write", "other", "TOOL"],
+			["codemode", "write", "CODE"], ["Agent", "agent", "AGENT"], ["worker", "agent", "AGENT"], ["SubagentWorkflow", "agent", "FLOW"], ["mcp__github__create_issue", "other", "MCP"], ["mcp__exa__web_search_exa", "read", "WEB"], ["todo_write", "other", "TOOL"],
 		];
 		for (const [name, family, badge] of cases) {
 			const r = tool(1, name, T, T + 1);

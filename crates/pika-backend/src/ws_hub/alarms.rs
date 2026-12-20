@@ -1,10 +1,12 @@
 use pika_core::sql_params;
 use pika_core::traits::{Meta, MetaReadExt};
 
+use super::delivery::expire_relay_mailbox;
 use super::helpers::delete_conn_ephemeral_tx;
 use super::nodes::broadcast_nodes_to_browsers;
 use super::{
-    WS_CLOSE_HELLO_TIMEOUT, WS_CLOSE_UNAUTHORIZED, WS_HELLO_TIMEOUT_MS, WsKind, WsTransport,
+    MAILBOX_TTL_MS, WS_CLOSE_HELLO_TIMEOUT, WS_CLOSE_UNAUTHORIZED, WS_HELLO_TIMEOUT_MS, WsKind,
+    WsTransport,
 };
 
 /// Returns `true` iff any active socket has not yet finished `hello`.
@@ -23,6 +25,16 @@ pub fn on_alarm_ws<M: Meta>(
     transport: &dyn WsTransport,
     now_ms: i64,
 ) -> anyhow::Result<Option<i64>> {
+    on_alarm_ws_with_ttl(meta, transport, now_ms, MAILBOX_TTL_MS)
+}
+
+pub fn on_alarm_ws_with_ttl<M: Meta>(
+    meta: &M,
+    transport: &dyn WsTransport,
+    now_ms: i64,
+    relay_ttl_ms: i64,
+) -> anyhow::Result<Option<i64>> {
+    let _ = expire_relay_mailbox(meta, Some(transport), now_ms, relay_ttl_ms)?;
     let conns = transport.list_conns();
     if conns.is_empty() {
         return Ok(None);

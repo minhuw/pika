@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::delivery::{
     RelayMessageSpec, RoomDeliveryTarget, RoomSendOutcome, deliver_direct_message,
-    deliver_room_message, extract_mentions,
+    deliver_room_message, extract_mentions, resolve_direct_target_tx,
 };
 use super::helpers::{
     enrich_device_name, load_device_names, normalize_room_name, parse_json_arr, room_target_val,
@@ -266,7 +266,12 @@ pub fn http_relay_post_message<M: Meta>(
     }
 
     let target = target_sid.expect("checked above");
-    let to_val = json!({ "sessionId": target });
+    let Some(to_val) = meta
+        .read(|tx| resolve_direct_target_tx(tx, &target))
+        .map_err(HubHttpError::from_err)?
+    else {
+        return Err(HubHttpError::new(400, "unknown_session"));
+    };
     let to_json = to_val.to_string();
     let spec = RelayMessageSpec {
         msg_id: &msg_id,
@@ -278,12 +283,12 @@ pub fn http_relay_post_message<M: Meta>(
         hops: 0,
         now,
     };
-    deliver_direct_message(meta, transport, &target, &to_json, None, None, &spec)
+    let pushed = deliver_direct_message(meta, transport, &target, &to_json, None, None, &spec)
         .map_err(HubHttpError::from_err)?;
 
     Ok(json!({
         "id": msg_id,
-        "status": "queued",
+        "status": if pushed { "delivered" } else { "queued" },
         "to": to_val,
     }))
 }

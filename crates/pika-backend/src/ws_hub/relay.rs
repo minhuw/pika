@@ -12,7 +12,7 @@ use super::agents::{
 use super::delivery::{
     RejectedRelayEvent, RelayMessageSpec, RoomDeliveryTarget, RoomSendOutcome,
     deliver_direct_message, deliver_room_message, extract_mentions, handle_relay_ack,
-    load_mailbox_rows_tx, record_rejected_relay_event, send_mailbox_item,
+    load_mailbox_rows_tx, record_rejected_relay_event, resolve_direct_target_tx, send_mailbox_item,
 };
 use super::helpers::{
     broadcast_relay_conns, consume_ws_rate_limit, load_device_names, normalize_room_name,
@@ -748,7 +748,9 @@ fn handle_relay_v2_send<M: Meta>(
 
     if let Some(target) = target_sid {
         let msg_id = id_gen.next_ulid(now);
-        let to_val = json!({ "sessionId": target });
+        let to_val = meta
+            .read(|tx| resolve_direct_target_tx(tx, &target))?
+            .unwrap_or_else(|| json!({ "sessionId": target }));
         let to_json = to_val.to_string();
         let spec = RelayMessageSpec {
             msg_id: &msg_id,
@@ -760,7 +762,7 @@ fn handle_relay_v2_send<M: Meta>(
             hops,
             now,
         };
-        deliver_direct_message(
+        let pushed = deliver_direct_message(
             meta,
             transport,
             &target,
@@ -777,7 +779,7 @@ fn handle_relay_v2_send<M: Meta>(
                     "type": "sent",
                     "clientId": cid,
                     "id": msg_id,
-                    "status": "queued",
+                    "status": if pushed { "delivered" } else { "queued" },
                     "to": to_val,
                 }),
             );

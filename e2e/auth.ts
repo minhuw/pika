@@ -64,14 +64,12 @@ async function signJoinTicket(privateKey: CryptoKey, pktSecret: string, nodePubl
 	return toBase64Url(new Uint8Array(sig));
 }
 
-/** The id a node row shows (its first 8 characters) and the whole id its `data-node-id` and title hold. */
-async function nodeIdShown(browser: Ui, row: string): Promise<{ text: string; full: string }> {
-	const [text, full, title] = await browser.page.$eval(`${row} [data-node-id]`, (node) => [
-		(node as HTMLElement).innerText,
+/** The full node id shown in the node detail view (`[data-node-id]`). */
+async function nodeIdShown(browser: Ui, scope: string): Promise<{ text: string; full: string }> {
+	const [text, full] = await browser.page.$eval(`${scope} [data-node-id]`, (node) => [
+		(node as HTMLElement).innerText.trim(),
 		node.getAttribute("data-node-id") ?? "",
-		node.getAttribute("title") ?? "",
 	]);
-	checkEqual(title, full, "the title of a node row's id");
 	return { text, full };
 }
 
@@ -198,12 +196,15 @@ export async function checkNodeJoinFlow(browser: Ui, machine: NewMachine, t: Aut
 		`the joined node ${joined.nodeId}`,
 	);
 
-	// Reload `/settings/nodes` and confirm the joined node row renders with its label and short ID.
+	// Reload `/settings/nodes` and confirm the joined node row renders with its label and full ID in detail view.
 	await browser.go("/settings/nodes");
 	const row = `[data-node="${joined.nodeId}"]`;
 	await browser.visible(row);
-	checkEqual(await browser.textOf(`${row} [data-node-label]`), t.device, "the joined node's row label");
-	checkEqual(await nodeIdShown(browser, row), { text: `${joined.nodeId.slice(0, 8)}…`, full: joined.nodeId }, "the id the joined node's row shows");
+	check((await browser.textOf(row)).includes(t.device), "the joined node's row does not name the node");
+	await browser.click(`[data-open-node="${joined.nodeId}"]`);
+	const detail = `[data-node-detail="${joined.nodeId}"]`;
+	await browser.visible(detail);
+	checkEqual(await nodeIdShown(browser, detail), { text: joined.nodeId, full: joined.nodeId }, "the id the joined node's detail view shows");
 	noSecrets(machine);
 	browser.noProblems("while enrolling a v2 node via join ticket");
 	log(`join: minted pkt_ in Add Node modal, joined ${joined.nodeId} (${t.device}), verified idempotent retry and upload`);
@@ -213,15 +214,19 @@ export async function checkNodeJoinFlow(browser: Ui, machine: NewMachine, t: Aut
 /** Renaming the node on the Nodes page changes its name everywhere it is shown, while keeping its id. */
 export async function checkRename(browser: Ui, t: AuthTargets, joined: JoinedNode): Promise<void> {
 	await browser.go("/settings/nodes");
-	const row = `[data-node="${joined.id}"]`;
-	const dialog = "[data-dialog=rename-node]";
+	await browser.click(`[data-open-node="${joined.id}"]`);
+	const detail = `[data-node-detail="${joined.id}"]`;
+	await browser.visible(detail);
 	const open = async () => {
-		await browser.click(`${row} button[aria-label^="Rename"]`);
-		await browser.visible(`${dialog} input`);
-		checkEqual(await browser.page.$eval(`${dialog} input`, (input) => input.value), t.device, "the name the rename dialog starts with");
-		check((await browser.textOf(dialog)).includes(`Rename ${t.device}`), "the rename dialog does not name the node");
-		await browser.page.$eval(`${dialog} input`, (input) => input.select());
-		await browser.page.type(`${dialog} input`, t.renamed);
+		await browser.click(`[data-rename-node-btn="${joined.id}"]`);
+		await browser.visible("[data-rename-node-input]");
+		checkEqual(
+			await browser.page.$eval("[data-rename-node-input]", (input) => (input as HTMLInputElement).value),
+			t.device,
+			"the name the rename input starts with",
+		);
+		await browser.page.$eval("[data-rename-node-input]", (input) => (input as HTMLInputElement).select());
+		await browser.page.type("[data-rename-node-input]", t.renamed);
 	};
 	const theme = browser.theme;
 	for (const each of [theme === "dark" ? "light" : "dark", theme] as const) {
@@ -229,15 +234,18 @@ export async function checkRename(browser: Ui, t: AuthTargets, joined: JoinedNod
 		await open();
 		await browser.shot("23-nodes-rename");
 		if (each !== theme) {
-			await browser.click(`${dialog} button::-p-text(Cancel)`);
-			await browser.page.waitForSelector(dialog, { hidden: true });
+			await browser.click('button[aria-label="Cancel rename"]');
+			await browser.page.waitForSelector("[data-rename-node-form]", { hidden: true });
 		}
 	}
-	await browser.click(`${dialog} button[type=submit]`);
-	await browser.visible("[data-notice=green]");
-	checkEqual(await browser.textOf("[data-notice=green]"), `Renamed ${t.device} to ${t.renamed}.`, "the notice after renaming");
-	await browser.page.waitForSelector(dialog, { hidden: true });
-	checkEqual([await browser.textOf(`${row} [data-node-label]`), (await nodeIdShown(browser, row)).full], [t.renamed, joined.id], "the renamed node's row");
+	await browser.click("[data-rename-node-save]");
+	await waitFor(
+		async () => (await browser.textOf("[data-settings-toast]").catch(() => "")) === `Renamed ${t.device} to ${t.renamed}.`,
+		5_000,
+		"the notice after renaming",
+	);
+	await browser.page.waitForSelector("[data-rename-node-form]", { hidden: true });
+	checkEqual([await browser.textOf(`${detail} h2`), (await nodeIdShown(browser, detail)).full], [t.renamed, joined.id], "the renamed node's detail header");
 	checkEqual((await nodes(t.api)).find((item) => item.id === joined.id)?.name, t.renamed, "the renamed node in GET /api/v1/nodes");
 	checkEqual((await t.api.get<SessionSummary>(`sessions/${joined.sessionId}`))?.deviceName, t.renamed, "the node name of the renamed node's session");
 
@@ -257,25 +265,31 @@ export async function checkNodes(browser: Ui, machine: NewMachine, t: AuthTarget
 	await browser.go("/settings/nodes");
 	const row = `[data-node="${joined.id}"]`;
 	await browser.visible(row);
-	await browser.visible(`${row} [data-read-access="off"]`);
+	await browser.click(`[data-open-node="${joined.id}"]`);
+	const detail = `[data-node-detail="${joined.id}"]`;
+	await browser.visible(detail);
+	await browser.visible(`${detail} [data-read-access="off"]`);
 	checkEqual((await t.api.agentRaw("sessions", joined.token)).status, 403, "agent read API returns 403 when readAccess is off");
 
 	// Enable read access via UI switch -> agent read API returns 200.
-	await browser.click(`${row} [data-read-access="off"] button[role="switch"]`);
-	await browser.visible(`${row} [data-read-access="on"]`);
+	await browser.click(`${detail} [data-read-access="off"] [role="switch"]`);
+	await browser.visible(`${detail} [data-read-access="on"]`);
 	checkEqual((await t.api.agentRaw("sessions", joined.token)).status, 200, "agent read API returns 200 when readAccess is on");
 
-	await browser.visible("[data-browser-sessions] ::-p-text(This browser)");
 	for (const theme of [browser.theme, browser.theme === "dark" ? "light" : "dark"] as const) {
 		await browser.setTheme(theme);
 		await browser.shot("17-nodes");
 	}
 
-	await browser.click(`${row} button[aria-label^="Revoke"]`);
-	check((await browser.textOf("[role=dialog]")).includes(`Revoke ${t.renamed}?`), "the revoke confirmation does not name the node");
-	await browser.click("[role=dialog] button::-p-text(Revoke)");
-	await browser.visible("[data-notice=green]");
-	checkEqual(await browser.textOf("[data-notice=green]"), `Revoked ${t.renamed}.`, "the notice after revoking");
+	await browser.click(`[data-revoke-node-btn="${joined.id}"]`);
+	await browser.visible("[data-revoke-node-confirm]");
+	check((await browser.textOf("[data-revoke-node-confirm]")).includes(`Revoke ${t.renamed}?`), "the revoke confirmation does not name the node");
+	await browser.click("[data-confirm-revoke-node]");
+	await waitFor(
+		async () => (await browser.textOf("[data-settings-toast]").catch(() => "")) === `Revoked ${t.renamed}.`,
+		5_000,
+		"the notice after revoking",
+	);
 	await waitFor(async () => (await browser.count(row)) === 0, 5_000, "the revoked node to leave the list");
 	check(!(await nodes(t.api)).some((item) => item.id === joined.id), "the revoked node is still listed by GET /api/v1/nodes");
 
@@ -329,7 +343,7 @@ async function onLoginPage(browser: Ui, label: string): Promise<void> {
  * signing out everywhere retires every session, the driver's included. The browser ends on the login page.
  */
 export async function checkBrowserSessions(browser: Ui, t: AuthTargets): Promise<void> {
-	await browser.go("/settings/nodes");
+	await browser.go("/settings/sessions");
 	const first = await browserCookie(browser, t);
 	type Item = { id: string; userAgent?: string; ip?: string; current: boolean };
 	const listed = (await (await fetch(`${t.url}/api/v1/auth/sessions`, { headers: { cookie: first } })).json()) as { items: Item[] };
@@ -337,8 +351,10 @@ export async function checkBrowserSessions(browser: Ui, t: AuthTargets): Promise
 	checkEqual(current.length, 1, "current sessions in auth/sessions");
 	check(current[0]!.userAgent?.includes("Chrome") && current[0]!.ip === "127.0.0.1", `the browser's session: ${JSON.stringify(current[0])}`);
 	check(listed.items.length >= 2, "auth/sessions does not list the driver's session next to the browser's");
-	check((await browser.textOf(`[data-browser-session="${current[0]!.id}"]`)).includes("This browser"), "the Nodes page does not mark this browser's session");
+	await browser.visible(`[data-browser-session="${current[0]!.id}"]`);
+	check((await browser.textOf(`[data-browser-session="${current[0]!.id}"]`)).includes("Current"), "the Account & Sessions page does not mark this browser's session");
 
+	await browser.go("/");
 	await browser.click("header[data-sign-band] button::-p-text(Sign out)");
 	await onLoginPage(browser, "signing out");
 	checkEqual(await status(t.url, first), 401, "a read route with the cookie of a signed-out browser");
@@ -359,8 +375,10 @@ export async function checkBrowserSessions(browser: Ui, t: AuthTargets): Promise
 	check(second !== first, "signing in again reused the retired session");
 	log("sessions: opening /settings/nodes signed out returns there after signing in");
 
-	await browser.click("button::-p-text(Sign out everywhere)");
-	await browser.click("[role=dialog] button::-p-text(Sign out everywhere)");
+	await browser.go("/settings/sessions");
+	await browser.click("[data-sign-out-everywhere]");
+	await browser.visible("[data-sign-out-everywhere-confirm]");
+	await browser.click("[data-confirm-sign-out-everywhere]");
 	await onLoginPage(browser, "signing out everywhere");
 	checkEqual(await status(t.url, second), 401, "a read route with the browser's cookie after signing out everywhere");
 	checkEqual((await t.api.raw("facets")).status, 401, "a read route with the driver's cookie after signing out everywhere");

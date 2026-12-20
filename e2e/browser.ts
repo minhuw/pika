@@ -160,7 +160,16 @@ function browserUi(browser: Browser, page: Page, options: { url: string; artifac
 		async setTheme(theme) {
 			ui.theme = theme;
 			if (await page.evaluate(() => document.documentElement.dataset.theme) === theme) return;
-			await ui.click("[data-theme-toggle]");
+			if ((await page.$("[data-theme-toggle]")) !== null) {
+				await ui.click("[data-theme-toggle]");
+			} else {
+				await page.evaluate((want) => {
+					try {
+						window.localStorage.setItem("pika-theme", want);
+					} catch {}
+					document.documentElement.dataset.theme = want;
+				}, theme);
+			}
 			await waitFor(() => page.evaluate((want) => document.documentElement.dataset.theme === want, theme), 5_000, `the ${theme} theme`);
 		},
 		expect({ count = 1, ...rest }) {
@@ -297,7 +306,7 @@ export async function checkViewer(ui: Ui, t: BrowserTargets): Promise<void> {
 	// 5. The subagent nests inline under its Agent call.
 	await click("[data-work-strip='0']");
 	await click("[data-work-strip='1']");
-	await click("[data-tool='agent'] > button[aria-expanded=false]");
+	await click("[data-tool='worker'] > button[aria-expanded=false]");
 	await visible("[data-agent-card]");
 	await click(`[data-inline-toggle="${t.childId}"] button`);
 	await visible(`[data-inline-session="${t.childId}"] [data-turn='0']`);
@@ -409,7 +418,7 @@ export async function checkViewer(ui: Ui, t: BrowserTargets): Promise<void> {
 	await page.waitForSelector("[data-context-drawer]", { hidden: true });
 	await click("[data-work-strip='0']");
 	await click("[data-work-strip='1']");
-	await click("[data-tool='agent'] > button[aria-expanded=false]");
+	await click("[data-tool='worker'] > button[aria-expanded=false]");
 	await click(`[data-inline-toggle="${t.childId}"] button`);
 	await visible(`[data-inline-session="${t.childId}"] [data-turn='0']`);
 	await shot("07-subagent");

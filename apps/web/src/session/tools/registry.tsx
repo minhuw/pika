@@ -2,7 +2,7 @@ import type { ComponentType, ReactNode } from "react";
 import type { IconName } from "../../components/icons";
 import { formatCount } from "../../lib/format";
 import type { ToolCall, ToolResultMessage } from "../../lib/types";
-import { AgentTool, GenericTool } from "./agent";
+import { AgentTool, GenericTool, WorkerTool } from "./agent";
 import { askUserMetric, askUserSummary, AskUserTool } from "./ask-user";
 import { BashTool, parseBashOutput } from "./bash";
 import {
@@ -347,7 +347,7 @@ const builtins: ToolRenderer[] = [
 		label: () => "Worker",
 		summary: workerSummary,
 		metric: workerMetric,
-		Component: GenericTool,
+		Component: WorkerTool,
 	},
 	{
 		id: "agents-md-lint",

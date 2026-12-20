@@ -40,7 +40,7 @@ export function AgentTool({ call, result }: ToolRenderProps) {
 	const { AgentChild } = useSessionSlots();
 	const details = agentDetails(result?.details);
 	const child = childrenByToolCall.get(call.id);
-	const type = argString(call, "subagent_type") ?? details.subagentType ?? child?.link?.agentType ?? "agent";
+	const type = argString(call, "subagent_type") ?? argString(call, "role") ?? details.subagentType ?? child?.link?.agentType ?? "agent";
 	const description = argString(call, "description") ?? details.description ?? child?.link?.description;
 	const prompt = argString(call, "prompt");
 	// The child's models are bare names already; the tool's own may name a route.
@@ -90,6 +90,15 @@ export function AgentTool({ call, result }: ToolRenderProps) {
 			{child && AgentChild && <AgentChild child={child} toolCallId={call.id} />}
 		</div>
 	);
+}
+
+export function WorkerTool(props: ToolRenderProps) {
+	const { childrenByToolCall } = useSessionView();
+	const action = argString(props.call, "action");
+	if (childrenByToolCall.has(props.call.id) || action === "spawn") {
+		return <AgentTool {...props} />;
+	}
+	return <GenericTool {...props} />;
 }
 
 export function GenericTool({ call, result }: ToolRenderProps) {

@@ -73,7 +73,7 @@ export function familyOf(name: string): string {
 	if (["bash", "shell", "powershell", "sh", "zsh"].includes(base)) return "shell";
 	if (["read", "grep", "find", "ls", "glob", "web_fetch", "web_search"].includes(base)) return "read";
 	if (["edit", "write", "apply_patch", "codemode"].includes(base)) return "write";
-	if (["agent", "subagentworkflow"].includes(base)) return "agent";
+	if (["agent", "worker", "subagentworkflow"].includes(base)) return "agent";
 	return "other";
 }
 
@@ -169,7 +169,7 @@ export async function checkTrace(api: ReadApi, ids: { mainId: string; childId: s
 		["call_bash_1", "bash", "cat data.txt && ls"],
 		["call_read_1", "read", "notes.md"],
 		["call_edit_1", "edit", "notes.md"],
-		[AGENT_CALL_ID, "Agent", "worker: Summarize the README"],
+		[AGENT_CALL_ID, "worker", "spawn"],
 		["call_offline", "bash", "echo offline check"],
 	];
 	for (const [callId, name, summary] of expected) {

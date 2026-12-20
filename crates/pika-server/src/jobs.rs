@@ -8,7 +8,7 @@ use anyhow::Result;
 use pika_backend::handlers::DispatchEffects;
 use pika_backend::jobs::{JobMessage, run_job};
 use pika_backend::maintenance::{job_outcome_needs_followup_alarm, run_alarm_tick};
-use pika_backend::ws_hub::on_alarm_ws;
+use pika_backend::ws_hub::on_alarm_ws_with_ttl;
 use pika_core::catalog::{self, SETTING_PRICE_GEN};
 use pika_core::traits::{Clock, Meta, SqlVal};
 use pika_core::EngineConfig;
@@ -239,9 +239,15 @@ async fn run_ws_tick_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch::Re
             continue;
         }
         let now_ms = SystemClock.now_ms();
+        let relay_ttl_ms = i64::try_from(inner.config.relay.ttl.as_millis()).unwrap_or(300_000);
         let _ = tokio::task::spawn_blocking(move || {
             for user in active {
-                let _ = on_alarm_ws(user.meta.as_ref(), user.ws.as_ref(), now_ms);
+                let _ = on_alarm_ws_with_ttl(
+                    user.meta.as_ref(),
+                    user.ws.as_ref(),
+                    now_ms,
+                    relay_ttl_ms,
+                );
             }
         })
         .await;
