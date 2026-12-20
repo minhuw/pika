@@ -1,4 +1,4 @@
-import { ArrowDown, Ellipsis } from "lucide-react";
+import { ArrowDown, Ellipsis, GitBranch, GitFork } from "lucide-react";
 import { memo, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import { CodeDiffViewer } from "../../components/CodeDiffViewer";
 import { createWorkspaceFileResolver } from "../../components/FileTypeIcon";
@@ -9,8 +9,11 @@ import { StreamingMarkdown } from "../../components/StreamingMarkdown";
 import { BUTTON, Callout, cx, Pill } from "../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
 import { useCopyFeedback } from "../../lib/clipboard";
+import { formatCount } from "../../lib/format";
 import { classifyImageContent } from "../../lib/safe-image";
+import { formatSpan } from "../../trace/format";
 import { NodeRequestError } from "../channel";
+import { tip } from "../chrome/Tooltips";
 import {
 	agentLabel, homePath, isSpawningPhase, reconcileOptimisticPromptsWithEntries,
 	type AgentThreadState, type OptimisticUserPrompt, type SpawnPhase, type StreamingBashState, type StreamingMessageState,
@@ -30,6 +33,7 @@ import { FloatingHighlightsCard, type FloatingHighlightsCardProps, type Floating
 import { isThinkingLevel, saveLastSelection, type HarnessModelProvider } from "./modelPreferences";
 import { OrchestrationInspector } from "./OrchestrationInspector";
 import { parseOrchestrationView, resolveLiveOrchestrationSelection, type OrchestrationSelection } from "./orchestration";
+import { extractRunReceipt, type RunReceipt, RunReceiptBar } from "./RunTimeline";
 import { agentMark, StatusGlyph, WorkingRing } from "./status";
 import type { SurfaceContextChip } from "./surfaceContext";
 import {
@@ -41,7 +45,7 @@ import { asRecord, contentImages, contentText } from "../../session/timeline";
 import { useDelayedPending } from "./useDelayedPending";
 import {
 	collectWorklogKeys, groupTranscriptEntries, hasVisibleTranscriptItems, StreamingBashBlock, StreamingThinkingBlock, WorklogGroupView,
-	type ApprovalResolutionItem, type AssistantProseItem, type TranscriptGroupItem, type WorklogLiveActivity,
+	type ApprovalResolutionItem, type AssistantProseItem, type TranscriptGroupItem, type WorklogBlock, type WorklogLiveActivity,
 } from "./WorklogGroup";
 
 export interface AgentThreadDraftControls {
@@ -133,7 +137,6 @@ const APPROVAL_BTN_PRESS =
 	"transition-[background-color,border-color,color,scale] duration-(--dur-press) ease-(--ease-out-cubic) active:scale-[var(--scale-press)] motion-reduce:transition-none";
 const APPROVAL_INPUT_CLASS =
 	"h-8 w-full rounded-[4px] border border-line-strong bg-page px-2.5 text-[13px] text-ink outline-none focus:border-accent";
-const ENTRY_ACTION_BTN = "text-[11px] text-subtle hover:text-ink disabled:opacity-40";
 const HEADER_ACTION_BTN = "inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] ws-ghost disabled:opacity-45";
 
 function ApprovalOutcomeGlyph({ tone, animate = true }: { tone: ResolvedApprovalRecord["outcomeTone"]; animate?: boolean }) {
@@ -608,12 +611,51 @@ function EntryActionBar({
 }) {
 	const { copied, copy } = useCopyFeedback();
 	return (
-		<div className={cx("mt-1.5 flex items-center gap-3 opacity-0 transition-opacity duration-(--dur-micro) ease-(--ease-standard) group-hover/entry:opacity-100 focus-within:opacity-100 motion-reduce:transition-none", className)}>
-			{copyTextValue && <button type="button" onClick={() => void copy(copyTextValue)} className="text-[11px] text-subtle hover:text-ink" data-entry-copy={entryId}>{copied ? "Copied" : "Copy"}</button>}
-			<button type="button" disabled={!connected} onClick={() => onFork(entryId)} className={ENTRY_ACTION_BTN} data-entry-fork={entryId}>Fork here</button>
-			<button type="button" disabled={!connected} onClick={() => onNavigateTree(entryId)} className={ENTRY_ACTION_BTN} data-entry-navigate={entryId}>Navigate branch</button>
+		<div className={cx("flex items-center gap-0.5 opacity-0 transition-opacity duration-(--dur-micro) ease-(--ease-standard) group-hover/entry:opacity-100 focus-within:opacity-100 motion-reduce:transition-none", className)}>
+			{copyTextValue && (
+				<button
+					type="button"
+					onClick={() => void copy(copyTextValue)}
+					aria-label={copied ? "Copied response" : "Copy response"}
+					{...tip(copied ? "Copied" : "Copy response")}
+					className={cx("inline-flex size-6 cursor-pointer items-center justify-center rounded-[5px] transition-colors hover:bg-hover", copied ? "text-green" : "text-muted hover:text-ink")}
+					data-entry-copy={entryId}
+				>
+					<Icon name={copied ? "check" : "copy"} size={13} />
+				</button>
+			)}
+			<button
+				type="button"
+				disabled={!connected}
+				onClick={() => onFork(entryId)}
+				aria-label="Fork from checkpoint"
+				{...tip("Fork from checkpoint")}
+				className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-35"
+				data-entry-fork={entryId}
+			>
+				<GitFork size={13} strokeWidth={1.55} absoluteStrokeWidth aria-hidden="true" />
+			</button>
+			<button
+				type="button"
+				disabled={!connected}
+				onClick={() => onNavigateTree(entryId)}
+				aria-label="Navigate branch tree"
+				{...tip("Navigate branch tree")}
+				className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-35"
+				data-entry-navigate={entryId}
+			>
+				<GitBranch size={13} strokeWidth={1.55} absoluteStrokeWidth aria-hidden="true" />
+			</button>
 		</div>
 	);
+}
+
+export interface AssistantRunSummary {
+	readonly runIndex: number;
+	readonly durationMs: number;
+	readonly toolCount: number;
+	readonly errorCount: number;
+	readonly receipt?: RunReceipt;
 }
 
 export interface AssistantMessageSurfaceProps {
@@ -625,16 +667,24 @@ export interface AssistantMessageSurfaceProps {
 	surface?: "agent" | "conversation";
 	connected: boolean;
 	compact?: boolean;
+	runSummary?: AssistantRunSummary;
 	onFork?: (entryId: string) => void;
 	onNavigateTree?: (targetId: string) => void;
 }
 
 export const AssistantMessageSurface = memo(function AssistantMessageSurface({
-	surfaceId, entryId, text, images, streaming, surface = "agent", connected, compact = false, onFork, onNavigateTree,
+	surfaceId, entryId, text, images, streaming, surface = "agent", connected, compact = false, runSummary, onFork, onNavigateTree,
 }: AssistantMessageSurfaceProps) {
+	const metaParts: string[] = [];
+	if (runSummary) {
+		if (runSummary.durationMs > 0) metaParts.push(formatSpan(runSummary.durationMs));
+		if (runSummary.toolCount > 0) metaParts.push(`${formatCount(runSummary.toolCount)} ${runSummary.toolCount === 1 ? "tool" : "tools"}`);
+		if (runSummary.errorCount > 0) metaParts.push(`${runSummary.errorCount} err`);
+	}
+
 	return (
 		<div
-			className={cx("group/entry space-y-1.5 font-reading text-ink", compact ? "text-[13px] leading-[1.52]" : "text-[15px] leading-[1.62]")}
+			className={cx("group/entry space-y-1.5 font-reading text-ink", compact ? "text-[13px] leading-[1.52]" : "text-[14px] leading-[1.65]")}
 			data-assistant-surface={surfaceId}
 			{...(streaming
 				? surface === "conversation" ? { "data-conversation-streaming": surfaceId } : { "data-agent-streaming": surfaceId }
@@ -651,7 +701,13 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 					})}
 				</div>
 			)}
-			<div className="relative mt-0.5 -mb-1 flex h-[16px] items-center" data-assistant-footer-slot={streaming ? "streaming" : "settled"}>
+			{!streaming && runSummary?.receipt?.hasDeliverables && (
+				<div className="pt-1">
+					<RunReceiptBar receipt={runSummary.receipt} />
+				</div>
+			)}
+			{!streaming && runSummary && <div className="mt-2 border-t border-line/60" aria-hidden="true" />}
+			<div className="relative mt-1 flex h-[16px] items-center justify-between gap-2" data-assistant-footer-slot={streaming ? "streaming" : "settled"}>
 				<span
 					aria-hidden={!streaming}
 					className={cx(
@@ -661,9 +717,25 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 				>
 					{streaming && (<><StatusGlyph mark="working" size={11} /><span>Streaming…</span></>)}
 				</span>
-				{!streaming && entryId && onFork && onNavigateTree && (
-					<div className="absolute inset-0 flex items-center">
-						<EntryActionBar entryId={entryId} copyTextValue={text || undefined} connected={connected} onFork={onFork} onNavigateTree={onNavigateTree} className="mt-0 h-[16px]" />
+				{!streaming && (
+					<div className="absolute inset-0 flex items-center justify-between gap-2">
+						{runSummary ? (
+							<div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] leading-none text-subtle/85 tnum" data-run-checkpoint={entryId ?? surfaceId}>
+								<span className="size-1.5 shrink-0 rounded-full bg-line-strong" aria-hidden="true" />
+								<span>Run #{runSummary.runIndex}</span>
+								{metaParts.length > 0 && (
+									<>
+										<span className="text-line-strong">·</span>
+										<span className={cx(runSummary.errorCount > 0 && "text-muted")}>{metaParts.join(" · ")}</span>
+									</>
+								)}
+							</div>
+						) : (
+							<span />
+						)}
+						{entryId && onFork && onNavigateTree && (
+							<EntryActionBar entryId={entryId} copyTextValue={text || undefined} connected={connected} onFork={onFork} onNavigateTree={onNavigateTree} className="h-[16px]" />
+						)}
 					</div>
 				)}
 			</div>
@@ -680,6 +752,7 @@ export const AssistantProseView = memo(function AssistantProseView({
 export interface UserPromptBubbleProps {
 	surfaceId: string;
 	entryId?: string;
+	runIndex?: number;
 	text: string;
 	imageCount: number;
 	optimistic: boolean;
@@ -691,26 +764,79 @@ export interface UserPromptBubbleProps {
 }
 
 export const UserPromptBubble = memo(function UserPromptBubble({
-	surfaceId, entryId, text, imageCount, optimistic, surface = "agent", connected, compact = false, onFork, onNavigateTree,
+	surfaceId, entryId, runIndex, text, imageCount, optimistic, surface = "agent", connected, compact = false, onFork, onNavigateTree,
 }: UserPromptBubbleProps) {
+	const [expanded, setExpanded] = useState(false);
+	const isLong = !compact && (text.length > 260 || text.split("\n").length > 5);
+
 	return (
 		<div
-			className={cx("group/entry relative mt-2.5 flex flex-col items-end first:mt-0", optimistic && "pika-bubble-morph")}
+			className={cx(
+				"group/entry relative first:mt-0",
+				compact ? "mt-3" : "mt-5",
+				optimistic && "pika-bubble-morph",
+			)}
 			data-user-surface={surfaceId}
 			data-agent-user-prompt=""
+			{...(runIndex !== undefined ? { "data-run-directive": String(runIndex) } : {})}
 			{...(optimistic
 				? surface === "conversation" ? { "data-conversation-optimistic-prompt": surfaceId } : { "data-agent-optimistic-prompt": surfaceId }
 				: entryId ? { "data-entry-id": entryId } : {})}
 		>
-			<div className={cx("w-fit max-w-[82%] rounded-[10px] border border-line/70 bg-[var(--ws-subtle,var(--color-soft))] px-3 py-1.5 font-reading text-ink", compact ? "text-[13px] leading-[1.48]" : "text-[15px] leading-[1.52]")}>
-				{text && <p className="whitespace-pre-wrap break-words">{text}</p>}
-				{imageCount > 0 && <p className={cx("mt-1 text-muted", optimistic ? "text-[11.5px]" : "text-[11px]")}>{imageCount} attached image(s)</p>}
-			</div>
-			{!optimistic && entryId && onFork && onNavigateTree && (
-				<div className="absolute top-full right-1 z-10 flex h-[18px] items-center pt-0.5">
-					<EntryActionBar entryId={entryId} copyTextValue={text || undefined} connected={connected} onFork={onFork} onNavigateTree={onNavigateTree} className="mt-0" />
+			<div
+				className={cx(
+					"flex items-start gap-2.5 rounded-[6px] border border-line/80 bg-[var(--ws-subtle,var(--color-sidebar))]/70 transition-colors",
+					compact ? "px-2.5 py-1.5" : "px-3 py-2",
+				)}
+			>
+				{runIndex !== undefined && (
+					<span
+						className={cx(
+							"mt-[3px] inline-flex h-[18px] shrink-0 items-center rounded-[4px] border border-line/80 bg-page px-1.5 font-mono text-[11px] font-medium leading-none text-muted tnum",
+							optimistic && "border-blue/35 bg-blue/10 text-blue",
+						)}
+					>
+						#{runIndex}
+					</span>
+				)}
+				<div className="min-w-0 flex-1">
+					{text && (
+						<p
+							className={cx(
+								"whitespace-pre-wrap break-words font-reading font-medium text-ink",
+								compact ? "text-[13px] leading-[1.48]" : "text-[14px] leading-[1.52]",
+								isLong && !expanded && "line-clamp-4",
+							)}
+						>
+							{text}
+						</p>
+					)}
+					{(imageCount > 0 || isLong) && (
+						<div className="mt-1 flex items-center gap-2.5 text-[11px] text-subtle">
+							{imageCount > 0 && <span>{imageCount} attached image(s)</span>}
+							{isLong && (
+								<button
+									type="button"
+									onClick={() => setExpanded((v) => !v)}
+									className="cursor-pointer font-medium text-muted hover:text-ink"
+								>
+									{expanded ? "Show less" : "Show full directive"}
+								</button>
+							)}
+						</div>
+					)}
 				</div>
-			)}
+				{!optimistic && entryId && onFork && onNavigateTree && (
+					<EntryActionBar
+						entryId={entryId}
+						copyTextValue={text || undefined}
+						connected={connected}
+						onFork={onFork}
+						onNavigateTree={onNavigateTree}
+						className="mt-px shrink-0"
+					/>
+				)}
+			</div>
 		</div>
 	);
 });
@@ -986,6 +1112,62 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 		liveStreamingMessages.length > 1,
 	);
 
+	const runTimelineMeta = useMemo(() => {
+		const userRunIndex = new Map<number, number>();
+		const assistantSummary = new Map<number, AssistantRunSummary>();
+		const worklogTrailingReceipt = new Map<number, RunReceipt>();
+
+		let currentRunIdx = 0;
+		let runWorklogs: WorklogBlock[] = [];
+		let lastAssistantIdx: number | null = null;
+		let lastWorklogIdx: number | null = null;
+
+		const finalizeRun = () => {
+			if (currentRunIdx === 0 && runWorklogs.length === 0 && lastAssistantIdx === null) return;
+			const runNumber = currentRunIdx > 0 ? currentRunIdx : 1;
+			const receipt = extractRunReceipt(runWorklogs, cwd);
+			if (lastAssistantIdx !== null) {
+				const toolCount = runWorklogs.reduce((sum, w) => sum + (w.toolCount ?? 0), 0);
+				const errorCount = runWorklogs.reduce((sum, w) => sum + w.errorCount, 0);
+				const durationMs = runWorklogs.reduce((sum, w) => sum + (w.thinkingDurationMs ?? 0) + (w.toolDurationMs ?? 0), 0);
+				assistantSummary.set(lastAssistantIdx, {
+					runIndex: runNumber,
+					durationMs,
+					toolCount,
+					errorCount,
+					...(receipt.hasDeliverables ? { receipt } : {}),
+				});
+			} else if (lastWorklogIdx !== null && receipt.hasDeliverables) {
+				worklogTrailingReceipt.set(lastWorklogIdx, receipt);
+			}
+		};
+
+		grouped.forEach((item, index) => {
+			const isUser =
+				item.kind === "entry" &&
+				!isOversizedStub(item.entry) &&
+				asRecord((item.entry as SessionEntryRecord).message)?.role === "user";
+			if (isUser) {
+				finalizeRun();
+				currentRunIdx += 1;
+				userRunIndex.set(index, currentRunIdx);
+				runWorklogs = [];
+				lastAssistantIdx = null;
+				lastWorklogIdx = null;
+				return;
+			}
+			if (item.kind === "worklog") {
+				runWorklogs.push(item);
+				lastWorklogIdx = index;
+			} else if (item.kind === "assistant") {
+				lastAssistantIdx = index;
+			}
+		});
+		finalizeRun();
+
+		return { userRunIndex, assistantSummary, worklogTrailingReceipt, totalRuns: currentRunIdx };
+	}, [cwd, grouped]);
+
 	grouped.forEach((item, index) => {
 		if (item.kind === "worklog") {
 			const worklogKeys = collectWorklogKeys(item, handoffKeys);
@@ -1008,9 +1190,14 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 					{...(connected ? { onFork, onNavigateTree } : {})}
 				/>,
 			);
+			const trailingReceipt = runTimelineMeta.worklogTrailingReceipt.get(index);
+			if (trailingReceipt && !worklogIsLive && !(isTrailing && liveStreamingMessages.length > 0)) {
+				nodes.push(<RunReceiptBar key={`receipt:${item.id}`} receipt={trailingReceipt} />);
+			}
 		} else if (item.kind === "assistant") {
 			const surfaceKey = handoffKeys.get(item.id) ?? item.id;
-			nodes.push(<AssistantMessageSurface key={surfaceKey} surfaceId={surfaceKey} entryId={item.id} text={item.text} images={item.images} streaming={false} surface={surface} connected={connected} compact={compact} onFork={onFork} onNavigateTree={onNavigateTree} />);
+			const summary = surface === "agent" ? runTimelineMeta.assistantSummary.get(index) : undefined;
+			nodes.push(<AssistantMessageSurface key={surfaceKey} surfaceId={surfaceKey} entryId={item.id} text={item.text} images={item.images} streaming={false} surface={surface} connected={connected} compact={compact} {...(summary ? { runSummary: summary } : {})} onFork={onFork} onNavigateTree={onNavigateTree} />);
 		} else if (item.kind === "approval_resolution") {
 			nodes.push(<ApprovalCard key={handoffKeys.get(item.entryId) ?? item.id} agentId={agentId} entryId={item.entryId} persisted resolved={approvalResolutionToRecord(item)} />);
 		} else {
@@ -1018,7 +1205,8 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 			const userRecord = !isOversizedStub(item.entry) ? (item.entry as SessionEntryRecord) : undefined;
 			const userMsg = userRecord ? asRecord(userRecord.message) : undefined;
 			if (userRecord && userMsg?.role === "user") {
-				nodes.push(<UserPromptBubble key={entryKey} surfaceId={entryKey} entryId={userRecord.id} text={contentText(userMsg.content, "")} imageCount={contentImages(userMsg.content).length} optimistic={false} surface={surface} connected={connected} compact={compact} onFork={onFork} onNavigateTree={onNavigateTree} />);
+				const runIndex = surface === "agent" ? runTimelineMeta.userRunIndex.get(index) : undefined;
+				nodes.push(<UserPromptBubble key={entryKey} surfaceId={entryKey} entryId={userRecord.id} {...(runIndex !== undefined ? { runIndex } : {})} text={contentText(userMsg.content, "")} imageCount={contentImages(userMsg.content).length} optimistic={false} surface={surface} connected={connected} compact={compact} onFork={onFork} onNavigateTree={onNavigateTree} />);
 			} else {
 				nodes.push(<SessionEntryView key={entryKey} entry={item.entry} loadedContent={loadedEntries?.[item.entry.id]} loadingEntry={loadingEntries.has(item.entry.id)} connected={connected} compact={compact} {...(onReadEntry ? { onReadEntry } : {})} onFork={onFork} onNavigateTree={onNavigateTree} />);
 			}
@@ -1026,9 +1214,10 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 		for (const approval of anchoredApprovals.get(index) ?? []) nodes.push(renderApproval(approval));
 	});
 
-	for (const prompt of visibleOptimisticPrompts) {
-		nodes.push(<UserPromptBubble key={prompt.id} surfaceId={prompt.id} text={prompt.text} imageCount={prompt.imageCount} optimistic surface={surface} connected={connected} compact={compact} />);
-	}
+	visibleOptimisticPrompts.forEach((prompt, idx) => {
+		const runIndex = surface === "agent" ? runTimelineMeta.totalRuns + idx + 1 : undefined;
+		nodes.push(<UserPromptBubble key={prompt.id} surfaceId={prompt.id} {...(runIndex !== undefined ? { runIndex } : {})} text={prompt.text} imageCount={prompt.imageCount} optimistic surface={surface} connected={connected} compact={compact} />);
+	});
 	if (showPendingStatus) {
 		nodes.push(
 			<div key="__pending-status__" className="row-in inline-flex items-center gap-2 py-1 text-[12.5px] text-subtle" {...(spawnPhase ? { "data-speculative-phase": spawnPhase } : {})} {...(surface === "conversation" ? { "data-conversation-pending-status": "" } : { "data-agent-pending-status": "" })}>

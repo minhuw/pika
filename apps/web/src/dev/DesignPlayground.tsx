@@ -50,10 +50,11 @@ import { placeKey, railNode } from "../nodes/workspace/places";
 import { AgentStatusBadge } from "../nodes/workspace/status";
 import { AskUserPreview } from "./AskUserPreview";
 import { buildDesignBotsFixture } from "./designBotsFixtures";
+import { RunTimelinePreview } from "./RunTimelinePreview";
 import { StreamingPreview } from "./StreamingPreview";
 import { WorklogVariantsPreview } from "./WorklogVariantsPreview";
 
-type StudioPreset = "messy" | "empty" | "dense" | "worklog" | "streaming" | "ask";
+type StudioPreset = "messy" | "empty" | "dense" | "worklog" | "streaming" | "ask" | "timeline";
 type StudioState = "idle" | "model-unmatched" | "model-benchmark" | "telemetry" | "inspector";
 
 const PRESETS: readonly { id: StudioPreset; label: string }[] = [
@@ -63,6 +64,7 @@ const PRESETS: readonly { id: StudioPreset; label: string }[] = [
 	{ id: "worklog", label: "Worklog (3)" },
 	{ id: "streaming", label: "Streaming" },
 	{ id: "ask", label: "Ask UI" },
+	{ id: "timeline", label: "Run Timeline" },
 ];
 
 const STATES: readonly { id: StudioState; label: string }[] = [
@@ -1565,6 +1567,8 @@ export function DesignPlayground() {
 							<StreamingPreview />
 						) : preset === "ask" ? (
 							<AskUserPreview />
+						) : preset === "timeline" ? (
+							<RunTimelinePreview />
 						) : (
 							<>
 								<WorkspaceTopStrip

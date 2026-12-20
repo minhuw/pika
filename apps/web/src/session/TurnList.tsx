@@ -131,7 +131,7 @@ function TurnHead({
 				<span className="tnum ml-auto">{formatDateTime(turn.at)}</span>
 			</div>
 			{turn.userText ? (
-				<Markdown text={turn.userText} className="max-w-[760px] text-[15px]" />
+				<Markdown text={turn.userText} className="max-w-[760px] text-[14px]" />
 			) : (
 				<div className="text-muted italic">(empty prompt)</div>
 			)}
@@ -150,7 +150,7 @@ function TurnFoot({ turn }: { turn: Turn }) {
 							<KindBullet family="llm" size={14} />
 							Answer
 						</div>
-						<Markdown text={turn.finalText} className="max-w-[760px] text-[15px]" />
+						<Markdown text={turn.finalText} className="max-w-[760px] text-[14px]" />
 					</div>
 				)}
 			</div>

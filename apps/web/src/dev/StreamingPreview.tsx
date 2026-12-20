@@ -240,7 +240,7 @@ export function StreamingPreview() {
 										<span className="text-[12px] font-medium text-muted">Raw bursty chunks · 无语法自愈 · 独立底行光标</span>
 									</div>
 								</header>
-								<div className="p-5 font-reading text-[15px] leading-[1.62] text-ink">
+								<div className="p-5 font-reading text-[14px] leading-[1.65] text-ink">
 									{fedText ? (
 										<>
 											<Markdown text={fedText} />
@@ -262,7 +262,7 @@ export function StreamingPreview() {
 									<span className="text-[12px] font-medium text-ink">Velocity EMA + 语法自愈 + 零跳行内联光标</span>
 								</div>
 							</header>
-							<div className="p-5 font-reading text-[15px] leading-[1.62] text-ink">
+							<div className="p-5 font-reading text-[14px] leading-[1.65] text-ink">
 								{!fedText && <span className="font-sans text-[12px] text-subtle">Waiting for first chunk…</span>}
 								<StreamingMarkdown key={runId} text={fedText} streaming={streaming} showCursor={streaming && fedText.length > 0} />
 							</div>

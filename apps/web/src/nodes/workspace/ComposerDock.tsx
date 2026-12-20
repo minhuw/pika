@@ -1112,7 +1112,7 @@ export function ComposerDock({
 					{...(isConversation ? { "data-conversation-input": "" } : { "data-agent-composer": "" })}
 					className={cx(
 						"block max-h-48 w-full resize-none overflow-y-auto border-0 bg-transparent font-reading text-ink outline-none [field-sizing:content] placeholder:text-subtle",
-						compact ? "min-h-[40px] px-3 pt-2.5 pb-1 text-[13px] leading-[1.5]" : "min-h-[46px] px-4 pt-3 pb-1.5 text-[15px] leading-[1.55]",
+						compact ? "min-h-[40px] px-3 pt-2.5 pb-1 text-[13px] leading-[1.5]" : "min-h-[42px] px-4 pt-2.5 pb-1.5 text-[14px] leading-[1.55]",
 					)}
 				/>
 

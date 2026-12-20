@@ -1,3 +1,4 @@
+import { GitBranch, GitFork } from "lucide-react";
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CodeBlock, OutputBlock } from "../../components/code";
 import { classifyCliToolLogo, CliToolLogo, formatMcpServerName } from "../../components/CliToolLogo";
@@ -21,6 +22,7 @@ import {
 	sanitize, type AgentAttachEntry, type AgentImage, type OversizedSessionEntryStub,
 	type PendingAgentUIRequest, type SessionEntryRecord,
 } from "../contract";
+import { tip } from "../chrome/Tooltips";
 import { StatusGlyph, type PaneMark } from "./status";
 
 export type WorklogStepKind = "thinking" | "tool";
@@ -1519,9 +1521,31 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 						)}
 					</div>
 					{(onFork || onNavigateTree) && (
-						<div className="mt-1.5 flex items-center gap-3 border-t border-line/70 px-1.5 pt-1.5 text-[11px] text-subtle">
-							{onFork && <button type="button" onClick={() => onFork(block.lastEntryId)} className="hover:text-ink" data-worklog-fork={block.lastEntryId}>Fork here</button>}
-							{onNavigateTree && <button type="button" onClick={() => onNavigateTree(block.lastEntryId)} className="hover:text-ink" data-worklog-navigate={block.lastEntryId}>Navigate branch</button>}
+						<div className="mt-1.5 flex items-center justify-end gap-0.5 border-t border-line/60 px-1 pt-1 text-subtle">
+							{onFork && (
+								<button
+									type="button"
+									onClick={() => onFork(block.lastEntryId)}
+									aria-label="Fork from checkpoint"
+									{...tip("Fork from checkpoint")}
+									data-worklog-fork={block.lastEntryId}
+									className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ink"
+								>
+									<GitFork size={12} strokeWidth={1.6} absoluteStrokeWidth aria-hidden="true" />
+								</button>
+							)}
+							{onNavigateTree && (
+								<button
+									type="button"
+									onClick={() => onNavigateTree(block.lastEntryId)}
+									aria-label="Navigate branch tree"
+									{...tip("Navigate branch tree")}
+									data-worklog-navigate={block.lastEntryId}
+									className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ink"
+								>
+									<GitBranch size={12} strokeWidth={1.6} absoluteStrokeWidth aria-hidden="true" />
+								</button>
+							)}
 						</div>
 					)}
 				</div>
