@@ -2,6 +2,7 @@
 //! `index_dead_upto`, and `index_dead_doc`), respecting the `<= 90` bind-parameter cap.
 
 use std::collections::BTreeSet;
+use std::io::{self, Write};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,27 @@ use super::{
     PoisonJobAction, assert_row_bound, blob_fixed, chunk_params, dedup_strs, delete_in_chunks,
     placeholders, record_poison_attempt,
 };
+
+struct CountingWriter(usize);
+
+impl Write for CountingWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_json_len<T: Serialize>(v: &T) -> usize {
+    let mut cw = CountingWriter(0);
+    let _ = serde_json::to_writer(&mut cw, v);
+    cw.0
+}
 
 sql_table_row! {
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +63,7 @@ pub fn list_search_hot_after(
     byte_budget: usize,
     max_docs: usize,
 ) -> Result<Vec<SearchHotRow>> {
-    let page_limit = 512usize.min(max_docs.max(1));
+    let page_limit = 16usize.min(max_docs.max(1));
     let mut out = Vec::new();
     let mut cursor = after_hot_seq;
     let mut bytes_acc = 0usize;
@@ -75,6 +97,101 @@ pub fn list_search_hot_after(
         if fetched < page_limit {
             break;
         }
+    }
+    Ok(out)
+}
+
+/// Fetches `search_hot` rows after `after_hot_seq` in `<= 16`-row SQL batches under an exact
+/// serialized JSON byte budget (`RFC-009` §6.1 `4A.2`).
+///
+/// Buffers one complete `(sid, seq)` group at a time so every entry fitting within
+/// `json_byte_budget` stays strictly indivisible in a single `.pdc` split. Only when `out` is
+/// still empty (e.g., a legacy `v0.3.0` multi-part entry alone exceeding `json_byte_budget`)
+/// does it split at a part boundary, always admitting at least 1 row.
+pub fn list_search_hot_after_serialized(
+    r: &dyn MetaRead,
+    after_hot_seq: i64,
+    json_byte_budget: usize,
+    max_docs: usize,
+) -> Result<Vec<SearchHotRow>> {
+    let max_docs = max_docs.max(1);
+    let page_limit = 16usize.min(max_docs);
+    let mut out = Vec::new();
+    let mut out_bytes = 0usize;
+    let mut pending_group: Vec<SearchHotRow> = Vec::new();
+    let mut pending_bytes = 0usize;
+    let mut pending_key: Option<(u32, u32)> = None;
+    let mut cursor = after_hot_seq;
+    let sql = format!(
+        "SELECT {} FROM {} WHERE hot_seq > ?1 ORDER BY hot_seq ASC LIMIT ?2",
+        SearchHotRow::COLS,
+        SearchHotRow::TABLE,
+    );
+
+    'outer: loop {
+        let rows = r.query(&sql, sql_params!(cursor, page_limit as i64))?;
+        if rows.is_empty() {
+            break;
+        }
+        let fetched = rows.len();
+        for row in rows {
+            let item = SearchHotRow::from_row(&row)?;
+            cursor = item.hot_seq;
+            let key = (item.sid, item.seq);
+            let item_bytes = serialized_json_len(&item).saturating_add(1);
+
+            if pending_key.is_some() && pending_key != Some(key) {
+                // Commit the completed previous group (which was already validated to fit).
+                out.append(&mut pending_group);
+                out_bytes = out_bytes.saturating_add(pending_bytes);
+                pending_bytes = 0;
+                if out_bytes >= json_byte_budget || out.len() >= max_docs {
+                    break 'outer;
+                }
+            }
+
+            let next_bytes = out_bytes
+                .saturating_add(pending_bytes)
+                .saturating_add(item_bytes);
+            let next_docs = out.len().saturating_add(pending_group.len()).saturating_add(1);
+
+            if !out.is_empty() && (next_bytes > json_byte_budget || next_docs > max_docs) {
+                // Reject the entire in-progress group so it stays intact for the next flush.
+                pending_group.clear();
+                break 'outer;
+            }
+
+            if out.is_empty()
+                && !pending_group.is_empty()
+                && (next_bytes > json_byte_budget || next_docs > max_docs)
+            {
+                // First group alone exceeds budget (legacy v0.3.0 multi-part entry): flush the
+                // prefix collected so far and split cleanly at the part boundary.
+                out.append(&mut pending_group);
+                break 'outer;
+            }
+
+            pending_key = Some(key);
+            pending_bytes = pending_bytes.saturating_add(item_bytes);
+            pending_group.push(item);
+
+            // If this single first row alone already met/exceeded the budget, admit it and stop
+            // once `out` is empty and no more rows can fit.
+            if out.is_empty()
+                && pending_group.len() == 1
+                && (pending_bytes >= json_byte_budget || max_docs == 1)
+            {
+                out.append(&mut pending_group);
+                break 'outer;
+            }
+        }
+        if fetched < page_limit {
+            break;
+        }
+    }
+
+    if !pending_group.is_empty() {
+        out.append(&mut pending_group);
     }
     Ok(out)
 }
@@ -170,6 +287,29 @@ pub fn list_index_segments(r: &dyn MetaRead) -> Result<Vec<IndexSegmentRow>> {
         &[],
         IndexSegmentRow::from_row,
     )
+}
+
+pub fn list_index_segments_by_ids(
+    r: &dyn MetaRead,
+    ids: &[String],
+) -> Result<Vec<IndexSegmentRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unique = dedup_strs(ids);
+    let mut out = Vec::with_capacity(unique.len());
+    for chunk in chunk_params(&unique, 0, 1) {
+        let sql = format!(
+            "SELECT {} FROM {} WHERE id IN ({})",
+            IndexSegmentRow::COLS,
+            IndexSegmentRow::TABLE,
+            placeholders(1, chunk.len()),
+        );
+        let params: Vec<SqlVal> = chunk.iter().map(|&id| id.into()).collect();
+        assert_bind_limit(&params)?;
+        out.extend(r.query_map(&sql, &params, IndexSegmentRow::from_row)?);
+    }
+    Ok(out)
 }
 
 pub fn count_index_segments_by_ids(r: &dyn MetaRead, ids: &[String]) -> Result<usize> {
@@ -330,9 +470,76 @@ pub fn delete_flush_lease(tx: &mut dyn MetaTx, lease_id: &str) -> Result<usize> 
     tx.execute("DELETE FROM flush_leases WHERE lease_id = ?1", sql_params!(lease_id))
 }
 
-pub fn min_open_lease_gen(r: &dyn MetaRead) -> Result<Option<u64>> {
-    Ok(r.query_scalar::<Option<u64>>("SELECT MIN(lease_gen) FROM flush_leases", &[])?
-        .flatten())
+/// Atomically deletes `lease_id` and returns `true` iff 1 unexpired (`expires_at > now_ms`) row
+/// was deleted (`RFC-009` §6.1 `4A.2`). Cleans up any stale expired row with `lease_id` while
+/// returning `false` so expired/superseded workers never decrement durable `attempt_count`.
+pub fn delete_live_flush_lease(
+    tx: &mut dyn MetaTx,
+    lease_id: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    let deleted_live = tx.execute(
+        "DELETE FROM flush_leases WHERE lease_id = ?1 AND expires_at > ?2",
+        sql_params!(lease_id, now_ms),
+    )?;
+    if deleted_live > 0 {
+        return Ok(true);
+    }
+    let _ = tx.execute(
+        "DELETE FROM flush_leases WHERE lease_id = ?1",
+        sql_params!(lease_id),
+    )?;
+    Ok(false)
+}
+
+pub fn insert_seal_lease(
+    tx: &mut dyn MetaTx,
+    lease_id: &str,
+    stream_id: i64,
+    expires_at: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO flush_leases (lease_id, kind, start_hot_seq, max_hot_seq, input_ids, lease_gen, expires_at)
+         VALUES (?1, 'seal', ?2, NULL, NULL, 0, ?3)",
+        sql_params!(lease_id, stream_id, expires_at),
+    )?;
+    Ok(())
+}
+
+pub fn min_live_lease_expiry_for_kind(
+    r: &dyn MetaRead,
+    kind: &str,
+    now_ms: i64,
+) -> Result<Option<i64>> {
+    r.query_opt(
+        "SELECT MIN(expires_at) FROM flush_leases WHERE kind = ?1 AND expires_at > ?2",
+        sql_params!(kind, now_ms),
+    )?
+    .map(|row| row.get_opt_i64(0))
+    .transpose()
+    .map(Option::flatten)
+}
+
+pub fn min_live_seal_lease_expiry(
+    r: &dyn MetaRead,
+    stream_id: i64,
+    now_ms: i64,
+) -> Result<Option<i64>> {
+    r.query_opt(
+        "SELECT MIN(expires_at) FROM flush_leases WHERE kind = 'seal' AND start_hot_seq = ?1 AND expires_at > ?2",
+        sql_params!(stream_id, now_ms),
+    )?
+    .map(|row| row.get_opt_i64(0))
+    .transpose()
+    .map(Option::flatten)
+}
+
+pub fn min_open_lease_gen(r: &dyn MetaRead, now_ms: i64) -> Result<Option<u64>> {
+    Ok(r.query_scalar::<Option<u64>>(
+        "SELECT MIN(lease_gen) FROM flush_leases WHERE kind IN ('flush', 'merge') AND expires_at > ?1",
+        sql_params!(now_ms),
+    )?
+    .flatten())
 }
 
 sql_table_row! {
@@ -364,6 +571,36 @@ pub fn list_dead_upto(r: &dyn MetaRead) -> Result<Vec<DeadUptoRow>> {
     )
 }
 
+/// Paginates `index_dead_upto` strictly ascending by `sid` WITHOUT filtering by `gen`
+/// (`RFC-009` §6.1 `4A.2`: `ON CONFLICT DO UPDATE` overwrites `gen` in place).
+pub fn list_dead_upto_page(
+    r: &dyn MetaRead,
+    after_sid: Option<u32>,
+    limit: usize,
+) -> Result<Vec<DeadUptoRow>> {
+    let lim = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+    match after_sid {
+        Some(sid) => r.query_map(
+            &format!(
+                "SELECT {} FROM {} WHERE sid > ?1 ORDER BY sid ASC LIMIT ?2",
+                DeadUptoRow::COLS,
+                DeadUptoRow::TABLE,
+            ),
+            sql_params!(sid, lim),
+            DeadUptoRow::from_row,
+        ),
+        None => r.query_map(
+            &format!(
+                "SELECT {} FROM {} ORDER BY sid ASC LIMIT ?1",
+                DeadUptoRow::COLS,
+                DeadUptoRow::TABLE,
+            ),
+            sql_params!(lim),
+            DeadUptoRow::from_row,
+        ),
+    }
+}
+
 pub fn list_dead_doc(r: &dyn MetaRead) -> Result<Vec<DeadDocRow>> {
     r.query_map(
         &format!(
@@ -374,6 +611,36 @@ pub fn list_dead_doc(r: &dyn MetaRead) -> Result<Vec<DeadDocRow>> {
         &[],
         DeadDocRow::from_row,
     )
+}
+
+/// Paginates `index_dead_doc` strictly ascending by `(sid, seq, part)` WITHOUT filtering by `gen`
+/// (`RFC-009` §6.1 `4A.2`: `ON CONFLICT DO UPDATE` overwrites `gen` in place).
+pub fn list_dead_doc_page(
+    r: &dyn MetaRead,
+    after: Option<(u32, u32, u16)>,
+    limit: usize,
+) -> Result<Vec<DeadDocRow>> {
+    let lim = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+    match after {
+        Some((sid, seq, part)) => r.query_map(
+            &format!(
+                "SELECT {} FROM {} WHERE (sid, seq, part) > (?1, ?2, ?3) ORDER BY sid ASC, seq ASC, part ASC LIMIT ?4",
+                DeadDocRow::COLS,
+                DeadDocRow::TABLE,
+            ),
+            sql_params!(sid, seq, part, lim),
+            DeadDocRow::from_row,
+        ),
+        None => r.query_map(
+            &format!(
+                "SELECT {} FROM {} ORDER BY sid ASC, seq ASC, part ASC LIMIT ?1",
+                DeadDocRow::COLS,
+                DeadDocRow::TABLE,
+            ),
+            sql_params!(lim),
+            DeadDocRow::from_row,
+        ),
+    }
 }
 
 pub fn delete_dead_upto_sids(tx: &mut dyn MetaTx, sids: &[u32]) -> Result<usize> {

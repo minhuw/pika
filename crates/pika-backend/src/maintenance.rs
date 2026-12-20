@@ -16,7 +16,8 @@ use pika_core::read_pin::{ReadScope, acquire_read_pin};
 use pika_core::reprice::{RepriceChunkResult, reprice_chunk, reprice_session};
 use pika_core::seal::SealOutcome;
 use pika_core::search_index::ops::{
-    flush_search_hot, plan_size_tiered_merges, sweep_search_tombstones, tombstone_gc_status,
+    flush_search_hot, has_eligible_tombstone_purge, plan_size_tiered_merges,
+    sweep_search_tombstones, tombstone_gc_status,
 };
 use pika_core::traits::{
     Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, Objects, SqlVal, ZstdCodec,
@@ -476,7 +477,16 @@ pub fn plan_alarm_jobs<M: Meta>(
             let status = tombstone_gc_status(cfg, r, now_ms).map_err(anyhow::Error::new)?;
             if !is_setting_set(r, SETTING_COMPACT_QUARANTINED_AT)? {
                 let tiers = plan_size_tiered_merges(cfg, r, now_ms).map_err(anyhow::Error::new)?;
-                if !tiers.is_empty() || status.dead_upto_count + status.dead_doc_count > 0 {
+                let can_purge_any_tombstone =
+                    if status.dead_upto_count + status.dead_doc_count > 0 {
+                        has_eligible_tombstone_purge(r, now_ms).map_err(anyhow::Error::new)?
+                    } else {
+                        false
+                    };
+                if !tiers.is_empty()
+                    || !status.rewrite_needed_ids.is_empty()
+                    || can_purge_any_tombstone
+                {
                     jobs.push(JobMessage::CompactSplits {
                         uid: uid.to_owned(),
                         req_id: None,
@@ -488,7 +498,7 @@ pub fn plan_alarm_jobs<M: Meta>(
             let target_price_gen = catalog::get_u64_setting(r, SETTING_PRICE_GEN)?.unwrap_or(0);
             let target_i64 = i64::try_from(target_price_gen).unwrap_or(i64::MAX);
             if r.exists(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE price_gen < ?1)",
+                "SELECT 1 FROM sessions WHERE price_gen < ?1 LIMIT 1",
                 sql_params!(target_i64),
             )? {
                 jobs.push(JobMessage::RepriceChunk {
@@ -514,12 +524,35 @@ pub fn plan_alarm_jobs<M: Meta>(
                 });
             }
 
-            let next = due_times
-                .into_iter()
-                .flatten()
-                .filter(|&t| t > now_ms)
-                .chain(next_hot_flush)
-                .min();
+            // Always include active lease expiry AND future tombstone 18 h rewrite deadlines in
+            // `next_alarm_ms`, strictly filtered via `.filter(|&t| t > now_ms)` (never clamping
+            // `<= now_ms` to `now_ms + 1_000`, avoiding 1s alarm storms on quarantined DOs!).
+            let due_lease = r
+                .query_opt(
+                    "SELECT MIN(expires_at) FROM flush_leases WHERE expires_at > ?1",
+                    sql_params!(now_ms),
+                )?
+                .map(|row| row.get_opt_i64(0))
+                .transpose()?
+                .flatten();
+            let due_dead_upto = min_opt_i64(r, "SELECT MIN(at) FROM index_dead_upto")?
+                .map(|ts| ts.saturating_add(cfg.tombstone_rewrite_age_ms));
+            let due_dead_doc = min_opt_i64(r, "SELECT MIN(at) FROM index_dead_doc")?
+                .map(|ts| ts.saturating_add(cfg.tombstone_rewrite_age_ms));
+
+            let next = [
+                due_intent,
+                due_retired,
+                due_archived_room,
+                due_lease,
+                due_dead_upto,
+                due_dead_doc,
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|&t| t > now_ms)
+            .chain(next_hot_flush.filter(|&t| t > now_ms))
+            .min();
             Ok((status.alert_over_22h, next))
         })
         .map_err(downcast_core_err)?;
@@ -603,7 +636,7 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
                 )))
             })?;
             let exists = r.exists(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE price_gen < ?1)",
+                "SELECT 1 FROM sessions WHERE price_gen < ?1 LIMIT 1",
                 sql_params!(target_i64),
             )?;
             Ok((target, exists))
@@ -627,13 +660,13 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
     let has_due_gc = meta
         .read(|r| {
             Ok(r.exists(
-                "SELECT EXISTS(SELECT 1 FROM object_intents WHERE expires_at <= ?1)",
+                "SELECT 1 FROM object_intents WHERE expires_at <= ?1 LIMIT 1",
                 sql_params!(now_ms),
             )? || r.exists(
-                "SELECT EXISTS(SELECT 1 FROM retired_objects WHERE delete_after <= ?1)",
+                "SELECT 1 FROM retired_objects WHERE delete_after <= ?1 LIMIT 1",
                 sql_params!(now_ms),
             )? || r.exists(
-                "SELECT EXISTS(SELECT 1 FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL AND archived_at <= ?1)",
+                "SELECT 1 FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL AND archived_at <= ?1 LIMIT 1",
                 sql_params!(archived_cutoff),
             )?)
         })
@@ -681,11 +714,11 @@ pub async fn run_alarm_tick<M: Meta, O: Objects>(
                 || repriced_has_more
                 || cursor_active
                 || r.exists(
-                    "SELECT EXISTS(SELECT 1 FROM retired_objects WHERE delete_after <= ?1)",
+                    "SELECT 1 FROM retired_objects WHERE delete_after <= ?1 LIMIT 1",
                     sql_params!(now_ms),
                 )?
                 || r.exists(
-                    "SELECT EXISTS(SELECT 1 FROM object_intents WHERE expires_at <= ?1)",
+                    "SELECT 1 FROM object_intents WHERE expires_at <= ?1 LIMIT 1",
                     sql_params!(now_ms),
                 )?;
             if due_now {
@@ -860,7 +893,15 @@ pub async fn reindex_user<M: Meta, O: Objects>(
         // non-derived tables (`workspaces`, `node_agents`, `projects`, `relay_*`, `memory_*`, etc.)
         // are NEVER cleared by `pika reindex`.
         for table in catalog::REINDEX_CLEAR_TABLES {
-            tx.execute(&format!("DELETE FROM {table}"), &[])?;
+            if *table == "flush_leases" {
+                // Preserve active `'seal'` leases across `pika reindex` (`RFC-009` §6.1 `4A.2`).
+                tx.execute(
+                    "DELETE FROM flush_leases WHERE kind IN ('flush', 'merge')",
+                    &[],
+                )?;
+            } else {
+                tx.execute(&format!("DELETE FROM {table}"), &[])?;
+            }
         }
         catalog::set_u64_setting(tx, SETTING_FLUSHED_HOT_SEQ, 0)?;
         catalog::set_u64_setting(tx, SETTING_TOMBSTONE_GEN, 0)?;

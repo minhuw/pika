@@ -1975,13 +1975,15 @@ pub fn rehydrate_line_facts_for_pdx(
                             return;
                         }
 
-                        // Compute zero-DOM `summary_160` BEFORE clearing oversized `arguments`!
-                        // (Keep per-call `<= RAW_META_MAX_BYTES` until Step 4A.5 migrates Public
-                        // `/trace` to Pass-1 `.pjl` reads so multi-call secrets remain visible.)
+                        // Enforce `MAX_PDX_LINE_TOOL_ARGS_BYTES = 256 KiB` per line and compute
+                        // zero-DOM `summary_160` BEFORE clearing oversized `arguments` (`RFC-009` §6.1 `4A.4`).
                         let (args_str, summary_160) = match bargs {
-                            Some(a) if a.len() <= RAW_META_MAX_BYTES => {
-                                let _ = &mut line_args_bytes;
-                                let _ = MAX_PDX_LINE_TOOL_ARGS_BYTES;
+                            Some(a)
+                                if a.len() <= RAW_META_MAX_BYTES
+                                    && line_args_bytes.saturating_add(a.len())
+                                        <= MAX_PDX_LINE_TOOL_ARGS_BYTES =>
+                            {
+                                line_args_bytes = line_args_bytes.saturating_add(a.len());
                                 (Some(a.to_owned()), None)
                             }
                             Some(a) => {

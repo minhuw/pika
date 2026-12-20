@@ -3,6 +3,7 @@
 //! `collect`, `resolve_groups_compact`, `project`, `finalize_search`) across `PikaDO` + `EdgeWorker`.
 
 use std::collections::{BTreeSet, HashMap};
+use std::io::{self, Write};
 
 use pika_core::catalog::{self, SETTING_CATALOG_REV};
 use pika_core::mem_cap::MemOpClass;
@@ -11,11 +12,11 @@ use pika_core::redact::scrub_content;
 use pika_core::search_index::ReadScope as SearchScope;
 use pika_core::search_index::pipeline::{
     ResolveGroupsInput, ResolveGroupsOutput, SearchCatalog, SearchPlan, SearchRequest,
-    SearchRequestParams, SessionMeta, begin_search, load_session_metas, resolve_groups_compact,
-    run_search_with_catalog,
+    SearchRequestParams, SessionMeta, begin_search, is_search_busy, load_session_metas,
+    resolve_groups_compact, run_search_with_catalog,
 };
 use pika_core::tokenizer::ParsedQuery;
-use pika_core::traits::{Clock, Meta, Objects, QueryTag, SqlReadTagExt, ZstdCodec};
+use pika_core::traits::{Clock, Meta, MetaReadExt, Objects, QueryTag, SqlReadTagExt, ZstdCodec};
 use pika_core::{CoreError, CoreResult, EngineConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,6 +24,40 @@ use serde_json::Value;
 use crate::platform::IsolateCaps;
 
 use super::common::downcast_core_err;
+
+/// Hard serialized JSON ceiling on `POST /__internal/search-plan` (`3 MiB < 4 MiB` RPC cap,
+/// `RFC-009` §6.1 `4A.2`).
+pub const DO_MAX_SEARCH_PLAN_RPC_BYTES: usize = 3 * 1024 * 1024;
+
+struct CountingWriter(usize);
+
+impl Write for CountingWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Budgeted outcome of `POST /__internal/search-plan` inside `PikaDO` (`RFC-009` §6.1 `4A.2`):
+/// - `Plan`: fits within `DO_MAX_SEARCH_PLAN_RPC_BYTES` (`3 MiB`).
+/// - `BusySearch`: `search_hot` overflowed (or plan `> 3 MiB` while `search_hot` is non-empty);
+///   `PikaDO` should set `SETTING_SEARCH_BUSY_FLUSH`, enqueue `FlushHot`, schedule alarm, and return `503 SearchBusy`.
+/// - `CompactRequired`: `search_hot` is EMPTY yet `active_segments` + tombstones exceed `3 MiB`;
+///   `PikaDO` should enqueue `CompactSplits`, schedule alarm, and return `503 service_unavailable`
+///   (never entering a no-op `FlushHot` loop!).
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug)]
+pub enum SearchPlanRpcOutcome {
+    Plan(SearchPlan),
+    BusySearch,
+    CompactRequired,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,26 +84,76 @@ pub enum SearchResolveRpcResp {
     CatalogRev(u64),
 }
 
+/// Stage 1 inside `PikaDO` (`POST /__internal/search-plan`, ZERO R2 I/O) with exact
+/// `DO_MAX_SEARCH_PLAN_RPC_BYTES` (`3 MiB`) budget enforcement and empty-hot `CompactSplits`
+/// classification (`RFC-009` §6.1 `4A.2`).
+pub fn do_search_plan_budgeted<M: Meta>(
+    engine_cfg: &EngineConfig,
+    meta: &M,
+    clock: &dyn Clock,
+    rpc: &SearchPlanRpcReq,
+) -> CoreResult<SearchPlanRpcOutcome> {
+    do_search_plan_budgeted_with_limit(
+        engine_cfg,
+        meta,
+        clock,
+        rpc,
+        DO_MAX_SEARCH_PLAN_RPC_BYTES,
+    )
+}
+
+/// Configurable-limit helper for [`do_search_plan_budgeted`] (also used by unit/integration tests).
+pub fn do_search_plan_budgeted_with_limit<M: Meta>(
+    engine_cfg: &EngineConfig,
+    meta: &M,
+    clock: &dyn Clock,
+    rpc: &SearchPlanRpcReq,
+    max_plan_bytes: usize,
+) -> CoreResult<SearchPlanRpcOutcome> {
+    meta.read(|r| {
+        let rt = r.tagged(QueryTag::SearchBegin);
+        match begin_search(&rt, engine_cfg, clock, &rpc.uid, &rpc.req, Some(&rpc.q)) {
+            Ok(plan) => {
+                let mut cw = CountingWriter(0);
+                serde_json::to_writer(&mut cw, &plan)
+                    .map_err(|e| anyhow::Error::new(CoreError::Internal(e.into())))?;
+                if cw.0 <= max_plan_bytes {
+                    Ok(SearchPlanRpcOutcome::Plan(plan))
+                } else {
+                    let has_hot = rt.exists("SELECT 1 FROM search_hot LIMIT 1", &[])?;
+                    if has_hot {
+                        Ok(SearchPlanRpcOutcome::BusySearch)
+                    } else {
+                        Ok(SearchPlanRpcOutcome::CompactRequired)
+                    }
+                }
+            }
+            Err(e) if is_search_busy(&e) => Ok(SearchPlanRpcOutcome::BusySearch),
+            Err(e) => Err(anyhow::Error::new(e)),
+        }
+    })
+    .map_err(downcast_core_err)
+}
+
 /// Stage 1 inside `PikaDO` (`POST /__internal/search-plan`, ZERO R2 I/O):
-/// delegates directly to `pika_core::search_index::pipeline::begin_search`.
+/// enforces `DO_MAX_SEARCH_PLAN_RPC_BYTES` (`3 MiB`) and returns `SearchBusy` ONLY when
+/// `search_hot` is non-empty (otherwise returns non-`SearchBusy` `ServiceUnavailable`).
 pub fn do_search_plan<M: Meta>(
     engine_cfg: &EngineConfig,
     meta: &M,
     clock: &dyn Clock,
     rpc: &SearchPlanRpcReq,
 ) -> CoreResult<SearchPlan> {
-    meta.read(|r| {
-        let rt = r.tagged(QueryTag::SearchBegin);
-        Ok(begin_search(
-            &rt,
-            engine_cfg,
-            clock,
-            &rpc.uid,
-            &rpc.req,
-            Some(&rpc.q),
-        )?)
-    })
-    .map_err(downcast_core_err)
+    match do_search_plan_budgeted(engine_cfg, meta, clock, rpc)? {
+        SearchPlanRpcOutcome::Plan(plan) => Ok(plan),
+        SearchPlanRpcOutcome::BusySearch => Err(CoreError::ServiceUnavailable(
+            "SearchBusy: search plan budget exceeded, flush scheduled".into(),
+        )),
+        SearchPlanRpcOutcome::CompactRequired => Err(CoreError::ServiceUnavailable(
+            "search plan exceeds 3 MiB RPC budget with empty search_hot; compaction scheduled"
+                .into(),
+        )),
+    }
 }
 
 /// Stage 3 & metadata follow-up inside `PikaDO` (`POST /__internal/search-resolve`, ZERO R2 I/O):

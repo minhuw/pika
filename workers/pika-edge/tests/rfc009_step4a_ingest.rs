@@ -592,7 +592,15 @@ async fn step4a1_mixed_and_staged_only_overlap_across_sealed_segments() {
             .expect("expected SealExecution");
             let out = h_ref
                 .meta
-                .tx(|tx| Ok(commit_seal_tx(tx, &h_ref.engine_cfg, &prep, h_ref.clock.now_ms())?))
+                .tx(|tx| {
+                    Ok(commit_seal_tx(
+                        tx,
+                        &h_ref.engine_cfg,
+                        &prep,
+                        h_ref.clock.now_ms(),
+                        None,
+                    )?)
+                })
                 .unwrap();
             assert!(matches!(out, SealOutcome::Sealed { .. }));
         }
@@ -1619,7 +1627,15 @@ async fn step4a3_pre_upload_intent_fail_closed_delayed_seal_ttl_and_tail_orphan_
     .expect("expected SealExecution");
     let seal_out = h
         .meta
-        .tx(|tx| Ok(commit_seal_tx(tx, &h.engine_cfg, &sealed_prep, h.clock.now_ms())?))
+        .tx(|tx| {
+            Ok(commit_seal_tx(
+                tx,
+                &h.engine_cfg,
+                &sealed_prep,
+                h.clock.now_ms(),
+                None,
+            )?)
+        })
         .unwrap();
     assert!(matches!(seal_out, SealOutcome::Sealed { .. }));
 }

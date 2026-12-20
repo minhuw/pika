@@ -521,6 +521,8 @@ async fn step1_all_non_owner_http_and_split_rpc_sites_return_503_scope_limit_exc
     let ovf_pdx_key = ovf_segs[0].sidecar.clone();
     let mut ovf_pdx =
         pika_core::pdx::decode_pdx(&h.codec, &h.objs.get_bytes(&ovf_pdx_key).unwrap()).unwrap();
+    ovf_pdx.turns[0].user_text = huge.clone();
+    ovf_pdx.turns[0].user_text_spill = None;
     ovf_pdx.turns[0].final_text = Some(huge.clone());
     ovf_pdx.turns[0].final_text_spill = None;
     h.objs.insert(

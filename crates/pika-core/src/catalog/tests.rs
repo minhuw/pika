@@ -585,11 +585,19 @@ fn search_index_catalog_helpers_and_90_bind_chunking() {
             1_000,
             600
         )?);
-        assert_eq!(min_open_lease_gen(tx)?, Some(4));
-        assert_eq!(delete_flush_lease(tx, "m3")?, 1);
-        assert_eq!(min_open_lease_gen(tx)?, Some(5));
+        // Active `'seal'` lease (lease_gen = 0) must NEVER suppress `min_open_lease_gen`.
+        insert_seal_lease(tx, "seal:test-ulid-1", 42, 2_000)?;
+        assert_eq!(min_open_lease_gen(tx, 600)?, Some(4));
+        // Expired leases at `now_ms = 1_000` are excluded even before purge runs.
+        assert_eq!(min_open_lease_gen(tx, 1_000)?, None);
+        assert!(delete_live_flush_lease(tx, "m3", 600)?);
+        assert!(!delete_live_flush_lease(tx, "m3", 600)?);
+        assert_eq!(min_open_lease_gen(tx, 600)?, Some(5));
         assert_eq!(purge_expired_flush_leases(tx, 1_000)?, 2);
-        assert_eq!(min_open_lease_gen(tx)?, None);
+        assert_eq!(min_open_lease_gen(tx, 1_000)?, None);
+        // Expired seal lease returns `false` from `delete_live_flush_lease` and deletes the stale row.
+        assert!(!delete_live_flush_lease(tx, "seal:test-ulid-1", 2_000)?);
+        assert!(get_flush_lease(tx, "seal:test-ulid-1")?.is_none());
 
         // > 90 bind-param chunking for dead_upto & dead_doc deletes.
         let mut sids = Vec::new();

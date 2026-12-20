@@ -54,6 +54,16 @@ pub const MAX_ASSISTANT_TOOL_CALLS_JSON_BYTES: usize = 128 * 1024;
 pub const MAX_MEMORY_TOOL_CALLS_PER_LINE: usize = 1_024;
 /// Maximum per-line tool arguments bytes preserved during `.pdx` rehydration (`RFC-009` §6.1 `4A.4`).
 pub const MAX_PDX_LINE_TOOL_ARGS_BYTES: usize = 256 * 1024;
+/// Maximum total tool arguments bytes stored inline per `.pdx` segment (`RFC-009` §6.1 `4A.4`).
+pub const MAX_PDX_SEGMENT_TOOL_ARGS_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum non-memory tool calls retained per `.pdx` segment (`RFC-009` §6.1 `4A.4`).
+pub const MAX_PDX_SEGMENT_TOOL_CALLS: usize = 4_096;
+/// Maximum total spokesman rewrite text bytes stored inline per `.pdx` segment (`RFC-009` §6.1 `4A.4`).
+pub const MAX_PDX_SEGMENT_SPOKESMAN_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum total `PdxModelCall.error_message` bytes stored at full length per `.pdx` segment (`RFC-009` §6.1 `4A.4`).
+pub const MAX_PDX_SEGMENT_ERROR_BYTES: usize = 512 * 1024;
+/// Truncated byte ceiling for `PdxModelCall.error_message` once `MAX_PDX_SEGMENT_ERROR_BYTES` is reached.
+pub const PDX_EXCESS_ERROR_CUT_BYTES: usize = 256;
 
 pub fn is_memory_tool(name: &str) -> bool {
     MEMORY_TOOL_NAMES.contains(&name)

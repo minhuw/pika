@@ -11,7 +11,9 @@ use serde_json::Value;
 
 use super::extract::{for_each_array_elem, for_each_obj_field, raw_str_prefix_str};
 use super::parse::{
-    FOLD_TEXT_INLINE_LIMIT, LineFactPayload, SUMMARY_CHARS, SessionLineFact, TailLineFacts,
+    FOLD_TEXT_INLINE_LIMIT, LineFactPayload, MAX_PDX_SEGMENT_ERROR_BYTES,
+    MAX_PDX_SEGMENT_SPOKESMAN_BYTES, MAX_PDX_SEGMENT_TOOL_ARGS_BYTES, MAX_PDX_SEGMENT_TOOL_CALLS,
+    PDX_EXCESS_ERROR_CUT_BYTES, SUMMARY_CHARS, SessionLineFact, TailLineFacts, is_memory_tool,
 };
 use crate::pdx::{
     PdxAssistantFact, PdxCompactionTokens, PdxEntryMeta, PdxFile, PdxFoldCheckpoint, PdxModelCall,
@@ -551,6 +553,10 @@ pub struct SessionReducer {
     pub owner_trace: PdxOwnerTraceSummaries,
     timing_by_entry: HashMap<String, usize>,
     pub last_checkpoint: Option<SessionFoldCheckpoint>,
+    segment_tool_args_bytes: usize,
+    segment_non_mem_tool_calls: usize,
+    segment_spokesman_bytes: usize,
+    segment_error_bytes: usize,
 }
 
 fn new_pdx_tool_call(call_id: &str) -> PdxToolCall {
@@ -624,6 +630,10 @@ impl SessionReducer {
             owner_trace: PdxOwnerTraceSummaries::default(),
             timing_by_entry: HashMap::new(),
             last_checkpoint: None,
+            segment_tool_args_bytes: 0,
+            segment_non_mem_tool_calls: 0,
+            segment_spokesman_bytes: 0,
+            segment_error_bytes: 0,
         }
     }
 
@@ -642,6 +652,10 @@ impl SessionReducer {
             owner_trace: PdxOwnerTraceSummaries::default(),
             timing_by_entry: HashMap::new(),
             last_checkpoint: None,
+            segment_tool_args_bytes: 0,
+            segment_non_mem_tool_calls: 0,
+            segment_spokesman_bytes: 0,
+            segment_error_bytes: 0,
         }
     }
 
@@ -859,6 +873,18 @@ impl SessionReducer {
                     pricing_state: *pricing_state,
                 });
                 let mc_idx = self.model_calls.len();
+                let stored_error_message = match error_message {
+                    Some(em) if self.spill_mode == TurnSpillMode::SealPdx => {
+                        let next_err = self.segment_error_bytes.saturating_add(em.len());
+                        if next_err <= MAX_PDX_SEGMENT_ERROR_BYTES {
+                            self.segment_error_bytes = next_err;
+                            Some(em.clone())
+                        } else {
+                            Some(cut_bytes(em, PDX_EXCESS_ERROR_CUT_BYTES).to_owned())
+                        }
+                    }
+                    other => other.clone(),
+                };
                 self.model_calls.push(PdxModelCall {
                     seq: f.seq,
                     entry_id: entry_id.clone(),
@@ -874,7 +900,7 @@ impl SessionReducer {
                     recorded_cost: *recorded_cost,
                     pricing_state: *pricing_state,
                     response_id: response_id.clone(),
-                    error_message: error_message.clone(),
+                    error_message: stored_error_message,
                     request_id: request_id.clone(),
                     timing: None,
                 });
@@ -890,7 +916,20 @@ impl SessionReducer {
                     thinking: *thinking,
                     duration_ms: *duration_ms,
                 });
+                let seal_mode = self.spill_mode == TurnSpillMode::SealPdx;
                 for tc in tool_calls {
+                    let is_mem = tc.is_memory || tc.name.as_deref().is_some_and(is_memory_tool);
+                    let already_tracked = self.tool_calls_map.contains_key(&tc.call_id);
+                    if seal_mode
+                        && !is_mem
+                        && !already_tracked
+                        && self.segment_non_mem_tool_calls >= MAX_PDX_SEGMENT_TOOL_CALLS
+                    {
+                        continue;
+                    }
+                    if seal_mode && !is_mem && !already_tracked {
+                        self.segment_non_mem_tool_calls += 1;
+                    }
                     let summary = tc
                         .summary_160
                         .clone()
@@ -906,9 +945,21 @@ impl SessionReducer {
                             summary_160: summary,
                         });
                     }
+                    let stored_args = match &tc.arguments {
+                        Some(args) if seal_mode => {
+                            let next_args = self.segment_tool_args_bytes.saturating_add(args.len());
+                            if next_args <= MAX_PDX_SEGMENT_TOOL_ARGS_BYTES {
+                                self.segment_tool_args_bytes = next_args;
+                                Some(args.clone())
+                            } else {
+                                None
+                            }
+                        }
+                        other => other.clone(),
+                    };
                     let entry = self.get_or_insert_tool_call(&tc.call_id);
                     entry.name = tc.name.clone();
-                    entry.arguments = tc.arguments.clone();
+                    entry.arguments = stored_args;
                     entry.turn = turn_idx;
                     entry.call_seq = Some(f.seq);
                     entry.started_at = f.ts;
@@ -941,19 +992,29 @@ impl SessionReducer {
                 if let Some(cid) = call_id {
                     let turn_idx = self.turn_state.cur_turn_idx();
                     let existed = self.tool_calls_map.contains_key(cid);
-                    let entry = self.get_or_insert_tool_call(cid);
-                    if !existed {
-                        entry.turn = turn_idx;
-                    }
-                    if entry.name.is_none() {
-                        entry.name = tool_name.clone();
-                    }
-                    entry.result_seq = Some(f.seq);
-                    entry.is_error = Some(*is_error);
-                    entry.ended_at = res_ts.or(f.ts);
-                    entry.output_size = Some(*output_size);
-                    if let (Some(ended), Some(started)) = (entry.ended_at, entry.started_at) {
-                        entry.duration_ms = Some(ended - started);
+                    let is_mem = tool_name.as_deref().is_some_and(is_memory_tool);
+                    let admit = existed
+                        || self.spill_mode != TurnSpillMode::SealPdx
+                        || is_mem
+                        || self.segment_non_mem_tool_calls < MAX_PDX_SEGMENT_TOOL_CALLS;
+                    if admit {
+                        if !existed && self.spill_mode == TurnSpillMode::SealPdx && !is_mem {
+                            self.segment_non_mem_tool_calls += 1;
+                        }
+                        let entry = self.get_or_insert_tool_call(cid);
+                        if !existed {
+                            entry.turn = turn_idx;
+                        }
+                        if entry.name.is_none() {
+                            entry.name = tool_name.clone();
+                        }
+                        entry.result_seq = Some(f.seq);
+                        entry.is_error = Some(*is_error);
+                        entry.ended_at = res_ts.or(f.ts);
+                        entry.output_size = Some(*output_size);
+                        if let (Some(ended), Some(started)) = (entry.ended_at, entry.started_at) {
+                            entry.duration_ms = Some(ended - started);
+                        }
                     }
                 }
                 if *is_error {
@@ -1019,11 +1080,34 @@ impl SessionReducer {
                 original_model,
                 spokesman_model,
             } => {
+                // In `SealPdx` mode (`RFC-009` §6.1 `4A.4`), store complete inline text ONLY when
+                // BOTH texts are `<= FOLD_TEXT_INLINE_LIMIT (2,048 B)` AND segment running
+                // spokesman bytes stay `<= 2 MiB`; otherwise spill via empty sentinels `""` (zero
+                // pre-cut prefix ever persisted in `.pdx`!).
+                let (stored_orig, stored_rewr) = if self.spill_mode == TurnSpillMode::SealPdx {
+                    let combined = original_text.len().saturating_add(rewritten_text.len());
+                    let can_inline = !f.rehydrate_from_raw
+                        && !original_text.is_empty()
+                        && !rewritten_text.is_empty()
+                        && original_text.len() <= FOLD_TEXT_INLINE_LIMIT
+                        && rewritten_text.len() <= FOLD_TEXT_INLINE_LIMIT
+                        && self.segment_spokesman_bytes.saturating_add(combined)
+                            <= MAX_PDX_SEGMENT_SPOKESMAN_BYTES;
+                    if can_inline {
+                        self.segment_spokesman_bytes =
+                            self.segment_spokesman_bytes.saturating_add(combined);
+                        (original_text.clone(), rewritten_text.clone())
+                    } else {
+                        (String::new(), String::new())
+                    }
+                } else {
+                    (original_text.clone(), rewritten_text.clone())
+                };
                 self.spokesman_rewrites.push(PdxSpokesmanRewrite {
                     seq: f.seq,
                     target_entry_id: target_entry_id.clone(),
-                    original_text: original_text.clone(),
-                    rewritten_text: rewritten_text.clone(),
+                    original_text: stored_orig,
+                    rewritten_text: stored_rewr,
                     original_model: original_model.clone(),
                     spokesman_model: spokesman_model.clone(),
                 });

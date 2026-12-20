@@ -61,10 +61,12 @@ pub use schema::{
 pub use search::{
     DeadDocRow, DeadUptoRow, FlushLeaseRow, IndexSegmentRow, SearchHotRow,
     count_index_segments_by_ids, delete_dead_doc_keys, delete_dead_upto_sids,
-    delete_flush_lease, delete_index_segments, delete_search_hot_upto, get_flush_lease,
-    insert_index_segment, list_dead_doc, list_dead_upto, list_flush_leases,
-    list_index_segments, list_search_hot_after, list_search_hot_by_sid_seq,
-    list_search_hot_desc, min_open_lease_gen, purge_expired_flush_leases,
+    delete_flush_lease, delete_index_segments, delete_live_flush_lease, delete_search_hot_upto,
+    get_flush_lease, insert_index_segment, insert_seal_lease, list_dead_doc, list_dead_doc_page,
+    list_dead_upto, list_dead_upto_page, list_flush_leases, list_index_segments,
+    list_index_segments_by_ids, list_search_hot_after, list_search_hot_after_serialized,
+    list_search_hot_by_sid_seq, list_search_hot_desc, min_live_lease_expiry_for_kind,
+    min_live_seal_lease_expiry, min_open_lease_gen, purge_expired_flush_leases,
     quarantine_flush_lease, record_flush_lease_attempt, try_acquire_flush_lease,
     try_acquire_merge_lease,
 };

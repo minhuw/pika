@@ -11,14 +11,16 @@ mod wasm_do {
     use pika_backend::handlers::{DispatchEffects, HandlerContext, ingest_core_err_json};
     use pika_backend::jobs::JobMessage;
     use pika_backend::platform::{
-        DO_MAX_COMMIT_BATCH_BYTES, DO_MAX_CONTROL_RPC_BYTES, IsolateCaps,
+        DO_MAX_COMMIT_BATCH_BYTES, DO_MAX_CONTROL_RPC_BYTES, DO_MAX_JOB_COMMIT_RPC_BYTES,
+        IsolateCaps,
     };
     use pika_backend::split_rpc::{
-        AuthNodeReq, AuthOwnerReq, IngestHeadsReq, IngestHeadsRpcOutcome, JobCommitRpcReq,
-        NoObjects, ReadPinRpcReq, ReadTailChunkReq, RegisterIntentsReq, SearchPlanRpcReq,
-        SearchResolveRpcReq, SessionReadPlanReq, do_acquire_read_pin, do_auth_node, do_auth_owner,
-        do_commit_batch, do_ingest_heads_budgeted, do_job_begin, do_job_commit,
-        do_read_tail_chunk, do_register_intents, do_search_plan, do_search_resolve,
+        AuthNodeReq, AuthOwnerReq, CompactTombstonesPageReq, IngestHeadsReq,
+        IngestHeadsRpcOutcome, JobCommitRpcReq, NoObjects, ReadPinRpcReq, ReadTailChunkReq,
+        RegisterIntentsReq, SearchPlanRpcOutcome, SearchPlanRpcReq, SearchResolveRpcReq,
+        SessionReadPlanReq, do_acquire_read_pin, do_auth_node, do_auth_owner, do_commit_batch,
+        do_compact_tombstones_page, do_ingest_heads_budgeted, do_job_begin, do_job_commit,
+        do_read_tail_chunk, do_register_intents, do_search_plan_budgeted, do_search_resolve,
         do_session_read_plan,
     };
     use pika_backend::telemetry_api::TelemetryState;
@@ -38,7 +40,9 @@ mod wasm_do {
         console_warn, durable_object,
     };
 
-    use super::{SETTING_WORKER_UID, plan_alarm_jobs, validate_js_date_ms};
+    use super::{
+        SETTING_WORKER_UID, plan_alarm_jobs, request_search_busy_flush, validate_js_date_ms,
+    };
     use crate::do_meta::DoMeta;
     use crate::platform::{
         WasmClock, WasmIdGen, read_request_bounded, read_response_bounded, streamed_response,
@@ -241,10 +245,10 @@ mod wasm_do {
             req: &mut Request,
             meta: &CountedMeta<'_, DoMeta>,
         ) -> Result<Response> {
-            let max_bytes = if path == "/__internal/commit-batch" {
-                DO_MAX_COMMIT_BATCH_BYTES
-            } else {
-                DO_MAX_CONTROL_RPC_BYTES
+            let max_bytes = match path {
+                "/__internal/commit-batch" => DO_MAX_COMMIT_BATCH_BYTES,
+                "/__internal/job-commit" => DO_MAX_JOB_COMMIT_RPC_BYTES,
+                _ => DO_MAX_CONTROL_RPC_BYTES,
             };
             let body = match read_request_bounded(req, max_bytes).await {
                 Ok(b) => b,
@@ -347,7 +351,40 @@ mod wasm_do {
                 }
                 "/__internal/search-plan" => {
                     let parsed: SearchPlanRpcReq = parse_rpc!(&body);
-                    core_rpc(do_search_plan(&engine_cfg, meta, &clock, &parsed))
+                    match do_search_plan_budgeted(&engine_cfg, meta, &clock, &parsed) {
+                        Ok(SearchPlanRpcOutcome::Plan(plan)) => json_response(200, &plan),
+                        Ok(SearchPlanRpcOutcome::BusySearch) => {
+                            let now = clock.now_ms();
+                            let _ = meta.tx(|tx| Ok(request_search_busy_flush(tx)?));
+                            let mut effects = DispatchEffects::default();
+                            effects.queued_jobs.push((
+                                JobMessage::FlushHot {
+                                    uid: parsed.uid.clone(),
+                                    force_all: true,
+                                    req_id: None,
+                                },
+                                None,
+                            ));
+                            effects.schedule_alarm_ms = Some(now);
+                            self.flush_effects(effects).await;
+                            json_err(503, "SearchBusy: hot scan budget exceeded, flush scheduled")
+                        }
+                        Ok(SearchPlanRpcOutcome::CompactRequired) => {
+                            let now = clock.now_ms();
+                            let mut effects = DispatchEffects::default();
+                            effects.queued_jobs.push((
+                                JobMessage::CompactSplits {
+                                    uid: parsed.uid.clone(),
+                                    req_id: None,
+                                },
+                                None,
+                            ));
+                            effects.schedule_alarm_ms = Some(now);
+                            self.flush_effects(effects).await;
+                            json_err(503, "service_unavailable")
+                        }
+                        Err(e) => json_err(e.http_status(), e.to_string()),
+                    }
                 }
                 "/__internal/search-resolve" => {
                     let parsed: SearchResolveRpcReq = parse_rpc!(&body);
@@ -356,7 +393,7 @@ mod wasm_do {
                 "/__internal/job-begin" => {
                     let job: JobMessage = parse_rpc!(&body);
                     let id_gen = WasmIdGen::default();
-                    core_rpc(do_job_begin(
+                    match do_job_begin(
                         &engine_cfg,
                         meta,
                         &codec,
@@ -364,7 +401,19 @@ mod wasm_do {
                         &id_gen,
                         &prices,
                         &job,
-                    ))
+                    ) {
+                        Ok(resp) => {
+                            if let Some(alarm_ms) = resp.followup_alarm_ms(clock.now_ms()) {
+                                let _ = self.schedule_alarm_at(alarm_ms).await;
+                            }
+                            json_response(200, &resp)
+                        }
+                        Err(e) => json_err(e.http_status(), e.to_string()),
+                    }
+                }
+                "/__internal/compact-tombstones-page" => {
+                    let parsed: CompactTombstonesPageReq = parse_rpc!(&body);
+                    core_rpc(do_compact_tombstones_page(meta, &clock, &parsed))
                 }
                 "/__internal/job-commit" => {
                     let commit_req: JobCommitRpcReq = parse_rpc!(&body);

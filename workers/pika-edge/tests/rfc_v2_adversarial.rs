@@ -637,7 +637,8 @@ async fn adversarial_zero_bulk_io_do_split_rpc_pipeline() {
     let gc_job = JobMessage::SweepGc { uid: uid.into(), req_id: Some("req_gc_split1".into()) };
     match do_job_begin(&h.engine_cfg, &h.meta, &h.codec, &h.clock, &h.id_gen, &h.prices, &gc_job).unwrap() {
         JobBeginRpcResp::SweepGc { expired_intents, due, .. } => {
-            let (stats, succeeded_retired_ids) = worker_execute_sweep_gc(&h.objs, &h.sems, expired_intents, due).await.unwrap();
+            let permit = h.sems.try_acquire(MemOpClass::QueueSweepGc).unwrap();
+            let (stats, succeeded_retired_ids) = worker_execute_sweep_gc(&h.objs, &permit, expired_intents, due).await.unwrap();
             assert_eq!(stats.objects_deleted, 1);
             assert!(
                 do_job_commit(&h.engine_cfg, &h.meta, &h.clock, JobCommitRpcReq::SweepGc { uid: uid.into(), succeeded_retired_ids })
@@ -758,13 +759,23 @@ async fn adversarial_queue_worker_seal_flush_hot_and_owner_edge_reads() {
                 }
             }
             let qcaps = IsolateCaps::for_role(IsolateRole::QueueWorker);
+            let permit = qcaps.try_acquire(MemOpClass::QueueSealSlice).unwrap();
             let intents_seen = std::sync::Mutex::new(Vec::new());
             let on_intents = |rows: &[pika_core::catalog::ObjectIntentRow]| {
                 intents_seen.lock().unwrap().extend_from_slice(rows);
                 do_register_intents(&h.meta, RegisterIntentsReq { intents: rows.to_vec() })
             };
             let commit_opt = worker_execute_seal(
-                &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, &qcaps, &on_intents,
+                &h.engine_cfg,
+                uid,
+                &plan,
+                &h.objs,
+                &h.codec,
+                &h.clock,
+                &h.id_gen,
+                &permit,
+                &on_intents,
+                &pika_core::seal::NoopSealInlineFetcher,
             )
             .await
             .unwrap();
@@ -781,13 +792,14 @@ async fn adversarial_queue_worker_seal_flush_hot_and_owner_edge_reads() {
         JobBeginRpcResp::FlushHot { plan, .. } => {
             assert!(!plan.rows.is_empty());
             let qcaps = IsolateCaps::for_role(IsolateRole::QueueWorker);
+            let permit = qcaps.try_acquire(MemOpClass::QueueFlushHot).unwrap();
             let intents_seen = std::sync::Mutex::new(Vec::new());
             let on_intents = |rows: &[pika_core::catalog::ObjectIntentRow]| {
                 intents_seen.lock().unwrap().extend_from_slice(rows);
                 do_register_intents(&h.meta, RegisterIntentsReq { intents: rows.to_vec() })
             };
             let commit_opt = worker_execute_flush_hot(
-                &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, &qcaps, &on_intents,
+                &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, &permit, &on_intents,
             )
             .await
             .unwrap();
@@ -857,8 +869,9 @@ async fn adversarial_split_rpc_real_object_search_compact_and_preloaded_tail() {
                 let on_intents = |rows: &[pika_core::catalog::ObjectIntentRow]| {
                     do_register_intents(&h.meta, RegisterIntentsReq { intents: rows.to_vec() })
                 };
+                let permit = qcaps.try_acquire(MemOpClass::QueueFlushHot).unwrap();
                 let commit = worker_execute_flush_hot(
-                    &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, qcaps, &on_intents,
+                    &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, &permit, &on_intents,
                 )
                 .await
                 .unwrap();
@@ -905,8 +918,9 @@ async fn adversarial_split_rpc_real_object_search_compact_and_preloaded_tail() {
                 intents_seen.lock().unwrap().extend_from_slice(rows);
                 do_register_intents(&h.meta, RegisterIntentsReq { intents: rows.to_vec() })
             };
+            let permit = qcaps.try_acquire(MemOpClass::QueueCompactSplits).unwrap();
             let commit = worker_execute_compact_splits(
-                &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, &qcaps, &on_intents,
+                &h.engine_cfg, uid, &plan, &h.objs, &h.codec, &h.clock, &h.id_gen, &permit, &on_intents,
             )
             .await
             .unwrap();

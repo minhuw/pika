@@ -254,6 +254,8 @@ async fn native_server_fail_closed_privacy_extract_line_and_storage_inconsistenc
             pika_core::pdx::decode_pdx(&codec, &rt.objects.get_all(&seg.sidecar).await.unwrap())
                 .unwrap();
         for t in &mut ovf_pdx.turns {
+            t.user_text = huge.clone();
+            t.user_text_spill = None;
             t.final_text = Some(huge.clone());
             t.final_text_spill = None;
         }
