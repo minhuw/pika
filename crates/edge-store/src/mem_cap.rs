@@ -91,17 +91,23 @@ fn apply_global_delta(delta: isize) {
         GLOBAL_PEAK_BYTES.fetch_max(next, Ordering::Relaxed);
     } else if delta < 0 {
         let sub = delta.unsigned_abs();
-        let _ = LIVE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            Some(cur.saturating_sub(sub))
-        });
+        let mut cur = LIVE_BYTES.load(Ordering::Relaxed);
+        while let Err(actual) = LIVE_BYTES.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(sub),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = actual;
+        }
     }
 }
 
 #[inline]
 fn notify_task_stack(st: &LocalAllocState, delta: isize) {
     let depth = st.task_depth.get();
-    for i in 0..depth {
-        let ptr = st.task_stack[i].get();
+    for slot in st.task_stack.iter().take(depth) {
+        let ptr = slot.get();
         if !ptr.is_null() {
             // SAFETY: pointer is registered by active TaskMemGuard on this thread's stack
             // and removed before the owning Arc drops.
