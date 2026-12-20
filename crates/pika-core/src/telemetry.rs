@@ -920,8 +920,8 @@ mod tests {
             &mut b.ingest_stage_r2_ms,
             &mut b.node_session_rehydrate_ms,
         ] {
-            for idx in 0..LATENCY_BUCKETS {
-                hist.buckets[idx] = 10 + ((seed as u32 + idx as u32 * 7) % 500);
+            for (idx, bucket) in hist.buckets.iter_mut().enumerate() {
+                *bucket = 10 + ((seed as u32 + idx as u32 * 7) % 500);
             }
         }
         b
