@@ -84,7 +84,7 @@ export class ApiError extends Error {
 		readonly status: number,
 		message: string,
 		readonly body?: unknown,
-		/** Seconds to wait, from a 429's `retryAfter` or its `Retry-After` header. */
+		/** Seconds to wait, from a 429/503's `details.retryAfter` or its `Retry-After` header. */
 		readonly retryAfter?: number,
 		/** The `X-Pika-Req-Id` sent on owner API calls for Cloud trace correlation. */
 		readonly reqId?: string,
@@ -102,8 +102,13 @@ export function apiErrorCode(cause: unknown): string | undefined {
 }
 
 function retryAfterOf(body: unknown, header: string | null): number | undefined {
-	const fromBody = body && typeof body === "object" && "retryAfter" in body ? (body as { retryAfter: unknown }).retryAfter : undefined;
-	const value = Number(fromBody ?? header ?? Number.NaN);
+	const details =
+		body && typeof body === "object" && "details" in body && (body as { details?: unknown }).details && typeof (body as { details?: unknown }).details === "object"
+			? ((body as { details: Record<string, unknown> }).details)
+			: undefined;
+	const fromBody = details && "retryAfter" in details ? details.retryAfter : undefined;
+	const rawHeader = header?.trim() || undefined;
+	const value = Number(fromBody ?? rawHeader ?? Number.NaN);
 	return Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
@@ -396,7 +401,10 @@ export class PikaApi {
 			const detail =
 				body && typeof body === "object" && "error" in body ? String((body as { error: unknown }).error) : response.statusText;
 			if (response.status === 401 && path !== "login") for (const listener of this.unauthorizedListeners) listener();
-			const retryAfter = response.status === 429 ? retryAfterOf(body, response.headers.get("Retry-After")) : undefined;
+			const retryAfter =
+				response.status === 429 || response.status === 503
+					? retryAfterOf(body, response.headers.get("Retry-After"))
+					: undefined;
 			throw new ApiError(response.status, detail || `HTTP ${response.status}`, body, retryAfter, reqId);
 		}
 		const text = await response.text();

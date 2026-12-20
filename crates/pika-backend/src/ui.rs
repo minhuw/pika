@@ -33,13 +33,19 @@ impl AssetFetchBackend for MapUiAssets {
     }
 }
 
+fn is_non_ui_namespace(rel_path: &str) -> bool {
+    let trimmed = rel_path.trim_start_matches('/').trim_end_matches('/');
+    matches!(trimmed, "api" | "auth" | "__internal")
+        || trimmed.starts_with("api/")
+        || trimmed.starts_with("auth/")
+        || trimmed.starts_with("__internal/")
+}
+
 pub fn is_ui_candidate_request(method: &str, rel_path: &str) -> bool {
     if method != "GET" && method != "HEAD" {
         return false;
     }
-    let path = rel_path.trim_end_matches('/');
-    let path = if path.is_empty() { "/" } else { path };
-    path != "/api" && !path.starts_with("/api/") && path != "/auth/client/authorize"
+    !is_non_ui_namespace(rel_path)
 }
 
 pub async fn prefetch_ui_assets<B: AssetFetchBackend + ?Sized>(
@@ -51,10 +57,10 @@ pub async fn prefetch_ui_assets<B: AssetFetchBackend + ?Sized>(
     if method != "GET" && method != "HEAD" {
         return map;
     }
-    let trimmed = rel_path.trim_start_matches('/');
-    if trimmed == "api" || trimmed.starts_with("api/") {
+    if is_non_ui_namespace(rel_path) {
         return map;
     }
+    let trimmed = rel_path.trim_start_matches('/');
     if trimmed.starts_with("assets/") {
         if let Some(asset) = backend.fetch_asset(trimmed).await {
             map.insert(trimmed, asset.content_type, asset.bytes);
@@ -356,8 +362,7 @@ fn serve_ui_inner(
         return resp;
     }
     let is_head = method == "HEAD";
-    let trimmed = rel_path.trim_start_matches('/');
-    if trimmed == "api" || trimmed.starts_with("api/") {
+    if is_non_ui_namespace(rel_path) {
         return UiResponse::new(
             404,
             "application/json",
@@ -368,6 +373,7 @@ fn serve_ui_inner(
             },
         );
     }
+    let trimmed = rel_path.trim_start_matches('/');
 
     if trimmed.starts_with("assets/") {
         if let Some(asset) = assets.and_then(|s| s.get_asset(trimmed)) {

@@ -3,12 +3,12 @@ use std::collections::BTreeMap;
 use pika_core::CoreError;
 use pika_core::model_catalog::if_none_match_matches;
 use serde::Serialize;
-use serde_json::json;
 use url::form_urlencoded;
 
+use crate::api_error::ApiError;
 use crate::auth::{
     AuthError, NoopTurnHttpClient, TurnHttpClient, WorkerConfig, build_clear_session_cookie,
-    check_api_v1_csrf, session_cookie_path,
+    check_api_v1_origin_csrf, session_cookie_path,
 };
 use crate::jobs::JobMessage;
 use crate::memory::MemoryError;
@@ -97,7 +97,7 @@ impl HttpResponse {
     }
 
     pub fn err(status: u16, code: &str) -> Self {
-        Self::json(status, &json!({ "error": code }))
+        ApiError::new(status, code).into_http_response()
     }
 
     pub fn empty(status: u16) -> Self {
@@ -185,82 +185,31 @@ impl Default for HandlerContext<'static, NoopTurnHttpClient> {
 }
 
 pub fn mem_pool_busy_response(message: Option<&str>) -> HttpResponse {
-    let mut val = json!({
-        "error": "mem_pool_busy",
-        "reason": "mem_pool_busy",
-    });
-    if let Some(m) = message {
-        val["message"] = json!(m);
-    }
-    HttpResponse::json(503, &val)
-        .with_header("retry-after", "1")
-        .with_no_store()
-}
-
-fn error_json_response(
-    status: u16,
-    error: &str,
-    message: Option<&str>,
-    retry_after_secs: Option<u64>,
-    retry_in_body: bool,
-) -> HttpResponse {
-    let mut val = json!({ "error": error });
-    if let Some(msg) = message {
-        val["message"] = json!(msg);
-    }
-    if retry_in_body && let Some(ra) = retry_after_secs {
-        val["retryAfter"] = json!(ra);
-    }
-    let mut resp = HttpResponse::json(status, &val);
-    if let Some(ra) = retry_after_secs {
-        resp = resp.with_header("retry-after", ra.to_string());
-    }
-    resp
+    ApiError::mem_pool_busy(message).into_http_response()
 }
 
 pub(super) fn map_auth_err(e: AuthError) -> HttpResponse {
-    error_json_response(
-        e.status,
-        e.error,
-        e.message.as_deref(),
-        e.retry_after_secs,
-        true,
-    )
+    ApiError::from(e).into_http_response()
 }
 
 pub(super) fn map_read_err(e: ReadError) -> HttpResponse {
-    if e.error == "mem_pool_busy" {
-        return mem_pool_busy_response(e.message.as_deref());
-    }
-    if let Some(body) = e.body {
-        return HttpResponse::json(e.status, &body);
-    }
-    error_json_response(
-        e.status,
-        e.error,
-        e.message.as_deref(),
-        e.retry_after_secs,
-        false,
-    )
+    ApiError::from(e).into_http_response()
 }
 
 pub(super) fn map_memory_err(e: MemoryError) -> HttpResponse {
-    HttpResponse::json(e.status, &e.body)
+    ApiError::from(e).into_http_response()
 }
 
 pub(super) fn map_hub_err(e: HubHttpError) -> HttpResponse {
-    HttpResponse::err(e.status, e.error)
+    ApiError::from(e).into_http_response()
 }
 
 pub(super) fn map_vault_err(e: crate::vault::VaultError) -> HttpResponse {
-    HttpResponse::json(e.status, &json!({ "error": e.code, "message": e.message })).with_no_store()
+    ApiError::from(e).into_http_response()
 }
 
 pub(super) fn map_body_decode_err(err: BodyDecodeError) -> HttpResponse {
-    match err {
-        BodyDecodeError::TooLarge { .. } => HttpResponse::err(413, "payload_too_large"),
-        BodyDecodeError::InvalidGzip(_) => HttpResponse::err(400, "invalid_gzip"),
-    }
+    ApiError::from(err).into_http_response()
 }
 
 pub(super) fn ok_json<T: Serialize + ?Sized>(val: &T) -> HttpResponse {
@@ -305,10 +254,6 @@ pub(super) fn clear_cookie_hdr(req: &HttpRequest, cfg: &WorkerConfig, uid: &str)
     build_clear_session_cookie(&c_path, is_https(req, cfg))
 }
 
-pub(super) fn qp_any<'a>(qp: &'a BTreeMap<String, String>, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|k| qp.get(*k).map(String::as_str))
-}
-
 pub(super) type ParseResult<T> = Result<T, Box<HttpResponse>>;
 
 pub(super) trait IntoHttpResponse {
@@ -327,33 +272,20 @@ impl IntoHttpResponse for Box<HttpResponse> {
     }
 }
 
-pub(super) fn parse_opt_any<T: std::str::FromStr>(
-    qp: &BTreeMap<String, String>,
-    keys: &[&str],
-) -> ParseResult<Option<T>> {
-    match qp_any(qp, keys) {
-        None => Ok(None),
-        Some(s) => s
-            .trim()
-            .parse::<T>()
-            .map(Some)
-            .map_err(|_| Box::new(HttpResponse::err(400, "bad_request"))),
-    }
-}
-
 pub(super) fn bad_request_msg(msg: &str) -> HttpResponse {
-    HttpResponse::json(400, &json!({ "error": "bad_request", "message": msg }))
+    ApiError::bad_request(msg).into_http_response()
 }
 
 pub(super) fn stage_failed_resp(err: &CoreError) -> HttpResponse {
-    HttpResponse::json(
-        err.http_status(),
-        &json!({ "error": "stage_failed", "message": err.to_string() }),
-    )
+    ApiError::new(err.http_status(), "stage_failed")
+        .with_message(err.to_string())
+        .into_http_response()
 }
 
 pub(super) fn conflict_gap_resp(code: &str, key: String, length: u64) -> HttpResponse {
-    HttpResponse::json(409, &json!({ "error": code, "key": key, "length": length }))
+    ApiError::new(409, code)
+        .with_details(serde_json::json!({ "key": key, "length": length }))
+        .into_http_response()
 }
 
 pub(super) fn parse_json_body<T: serde::de::DeserializeOwned>(req: &HttpRequest) -> ParseResult<T> {
@@ -384,33 +316,44 @@ pub(super) fn parse_json_or_default<T: serde::de::DeserializeOwned + Default>(
     }
 }
 
-pub(super) fn check_csrf(
-    req: &HttpRequest,
+pub(super) fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+pub(super) fn check_origin_csrf_from_parts(
+    method: &str,
+    headers: &[(String, String)],
+    url_scheme: &str,
     cfg: &WorkerConfig,
     uses_bearer: bool,
 ) -> Result<(), AuthError> {
-    check_api_v1_csrf(
-        &req.method,
-        req.header("content-type"),
-        req.header("origin"),
-        req.header("referer"),
-        req.header("sec-fetch-site"),
-        req.header("host"),
-        is_https(req, cfg),
+    check_api_v1_origin_csrf(
+        method,
+        header_value(headers, "origin"),
+        header_value(headers, "referer"),
+        header_value(headers, "sec-fetch-site"),
+        header_value(headers, "host"),
+        is_https_from_parts(headers, url_scheme, cfg),
         uses_bearer,
     )
 }
 
-pub(super) fn client_ip(req: &HttpRequest, cfg: &WorkerConfig) -> String {
+pub(super) fn client_ip_from_parts(
+    headers: &[(String, String)],
+    peer_ip: Option<&str>,
+    cfg: &WorkerConfig,
+) -> String {
     if cfg.trust_proxy {
-        if let Some(ip) = req
-            .header("cf-connecting-ip")
+        if let Some(ip) = header_value(headers, "cf-connecting-ip")
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             return ip.to_owned();
         }
-        if let Some(xff) = req.header("x-forwarded-for")
+        if let Some(xff) = header_value(headers, "x-forwarded-for")
             && let Some(ip) = xff
                 .split(',')
                 .rev()
@@ -420,22 +363,32 @@ pub(super) fn client_ip(req: &HttpRequest, cfg: &WorkerConfig) -> String {
             return ip.to_owned();
         }
     }
-    req.peer_ip
-        .as_deref()
+    peer_ip
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("127.0.0.1")
         .to_owned()
 }
 
-pub(super) fn is_https(req: &HttpRequest, cfg: &WorkerConfig) -> bool {
+pub(super) fn client_ip(req: &HttpRequest, cfg: &WorkerConfig) -> String {
+    client_ip_from_parts(&req.headers, req.peer_ip.as_deref(), cfg)
+}
+
+pub(super) fn is_https_from_parts(
+    headers: &[(String, String)],
+    url_scheme: &str,
+    cfg: &WorkerConfig,
+) -> bool {
     let forwarded_proto = if cfg.trust_proxy {
-        req.header("x-forwarded-proto")
+        header_value(headers, "x-forwarded-proto")
     } else {
         None
     };
-    cfg.cookie_secure
-        .is_secure(forwarded_proto, &req.url_scheme)
+    cfg.cookie_secure.is_secure(forwarded_proto, url_scheme)
+}
+
+pub(super) fn is_https(req: &HttpRequest, cfg: &WorkerConfig) -> bool {
+    is_https_from_parts(&req.headers, &req.url_scheme, cfg)
 }
 
 pub(super) fn has_ws_upgrade(req: &HttpRequest) -> bool {
@@ -444,10 +397,7 @@ pub(super) fn has_ws_upgrade(req: &HttpRequest) -> bool {
         .unwrap_or(false)
 }
 
-pub(super) fn normalize_path(path: &str) -> &str {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() { "/" } else { trimmed }
-}
+pub(super) use crate::routing::normalize_path;
 
 pub(super) fn strip_api_prefix<'a>(path: &'a str, prefix: &str) -> &'a str {
     let sub = path.strip_prefix(prefix).unwrap_or("");

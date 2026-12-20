@@ -8,7 +8,11 @@ use pika_core::traits::{Clock, Meta, QueryTag, SqlTxTagExt};
 use pika_core::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{AuthError, WorkerConfig, authenticate_node_pkn, authenticate_owner};
+use crate::auth::{
+    AuthError, WorkerConfig, authenticate_node_pkn, authenticate_owner, parse_bearer_token,
+};
+use crate::handlers::{PreflightOutcome, PreflightRequest, preflight_http_request};
+use crate::route_table::{RouteId, RouteMatch, match_route};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,12 +65,8 @@ pub fn do_auth_owner<M: Meta>(
     clock: &dyn Clock,
     req: &AuthOwnerReq,
 ) -> Result<AuthOwnerResp, AuthError> {
-    if let Some(auth) = req.authorization.as_deref()
-        && let Some(tok) = auth
-            .trim()
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.trim().strip_prefix("bearer "))
-        && tok.trim().starts_with("pkn_")
+    if let Some(tok) = parse_bearer_token(req.authorization.as_deref())
+        && tok.starts_with("pkn_")
     {
         return Err(AuthError::new(403, "forbidden"));
     }
@@ -82,6 +82,95 @@ pub fn do_auth_owner<M: Meta>(
         ok: true,
         interactive: principal.is_interactive_session(),
     })
+}
+
+/// Small allowlist of HTTP request headers forwarded from `EdgeWorker` to `PikaDO`
+/// `POST /__internal/preflight` so oversized custom headers cannot blow `DO_MAX_CONTROL_RPC_BYTES`.
+pub const PREFLIGHT_ALLOWLIST_HEADERS: &[&str] = &[
+    "authorization",
+    "cookie",
+    "origin",
+    "referer",
+    "sec-fetch-site",
+    "content-type",
+    "content-encoding",
+    "upgrade",
+    "host",
+    "x-forwarded-proto",
+    "cf-connecting-ip",
+    "x-forwarded-for",
+    "x-pika-tail-secret",
+];
+
+/// Filters post-sanitization headers to the small Stage 1–3 preflight allowlist (`RFC-009` §6.2 #4).
+pub fn filter_preflight_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(k, _)| {
+            PREFLIGHT_ALLOWLIST_HEADERS
+                .iter()
+                .any(|allowed| k.eq_ignore_ascii_case(allowed))
+        })
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+        .collect()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightRpcReq {
+    pub method: String,
+    pub rel_path: String,
+    pub raw_query: String,
+    pub headers: Vec<(String, String)>,
+    pub url_scheme: String,
+    pub explicit_user_mount: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightShortCircuit {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+/// Typed JSON discriminator returned by `POST /__internal/preflight` (`RFC-009` §6.2 #4):
+/// `{ "proceed": true }` vs `{ "shortCircuit": { "status", "headers", "body" } }`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PreflightRpcResp {
+    Proceed(bool),
+    ShortCircuit(PreflightShortCircuit),
+}
+
+/// Executes Stage 1–3 preflight inside `PikaDO` (`POST /__internal/preflight`) with ZERO body
+/// buffering and ZERO Stage-4 route mutation.
+pub fn do_preflight<M: Meta>(
+    worker_cfg: &WorkerConfig,
+    meta: &M,
+    clock: &dyn Clock,
+    uid: &str,
+    req: &PreflightRpcReq,
+) -> PreflightRpcResp {
+    let preflight_req = PreflightRequest {
+        method: &req.method,
+        rel_path: &req.rel_path,
+        query: &req.raw_query,
+        headers: &req.headers,
+        url_scheme: &req.url_scheme,
+        explicit_user_mount: req.explicit_user_mount,
+        peer_ip: None,
+    };
+    match preflight_http_request(worker_cfg, meta, clock, uid, &preflight_req) {
+        PreflightOutcome::Proceed(_) | PreflightOutcome::UiFallback => {
+            PreflightRpcResp::Proceed(true)
+        }
+        PreflightOutcome::ShortCircuit(resp) => PreflightRpcResp::ShortCircuit(PreflightShortCircuit {
+            status: resp.status,
+            headers: resp.headers,
+            body: String::from_utf8_lossy(&resp.body).into_owned(),
+        }),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -115,68 +204,99 @@ pub enum BulkReadRoute<'a> {
     HerderRun(&'a str),
 }
 
-/// Classifies a bulk read path (`/api/v1`, `/api/public`, `/api/node/agent`).
-/// Returns `Err("bad_request")` for syntactically invalid numeric path parameters (e.g. non-integer seq).
+/// Classifies a bulk read path (`/api/v1`, `/api/public`, `/api/node/agent`) using the shared
+/// `matchit 0.7` route table. Returns `Err("bad_request")` for syntactically invalid numeric path
+/// parameters (e.g. non-integer seq).
 pub fn parse_bulk_read_route(
     rel_path: &str,
 ) -> Result<Option<(ReadScope, BulkReadRoute<'_>)>, &'static str> {
-    let (scope, sub) = if let Some(s) = rel_path.strip_prefix("/api/v1") {
-        (ReadScope::Owner, s)
-    } else if let Some(s) = rel_path.strip_prefix("/api/public") {
-        if s.starts_with("/webhooks") {
-            return Ok(None);
+    let RouteMatch::Matched(matched) = match_route(rel_path) else {
+        return Ok(None);
+    };
+    let Some(scope) = matched.id.bulk_read_scope() else {
+        return Ok(None);
+    };
+    let norm = crate::routing::normalize_path(rel_path);
+    let sub = match scope {
+        ReadScope::Owner => norm.strip_prefix("/api/v1").unwrap_or(""),
+        ReadScope::Public => norm.strip_prefix("/api/public").unwrap_or(""),
+        ReadScope::Agent => norm.strip_prefix("/api/node/agent").unwrap_or(""),
+    };
+    let route = match matched.id {
+        RouteId::OwnerSearch | RouteId::PublicSearch | RouteId::AgentSearch => BulkReadRoute::Search,
+        RouteId::OwnerHerderRun | RouteId::AgentHerderRun => {
+            let run_id = sub.strip_prefix("/herder/runs/").unwrap_or("");
+            BulkReadRoute::HerderRun(run_id)
         }
-        (ReadScope::Public, s)
-    } else if let Some(s) = rel_path.strip_prefix("/api/node/agent") {
-        (ReadScope::Agent, s)
-    } else {
-        return Ok(None);
-    };
-
-    if sub == "/search" {
-        return Ok(Some((scope, BulkReadRoute::Search)));
-    }
-    if scope != ReadScope::Public
-        && let Some(run_id) = sub.strip_prefix("/herder/runs/")
-        && !run_id.is_empty()
-        && !run_id.contains('/')
-    {
-        return Ok(Some((scope, BulkReadRoute::HerderRun(run_id))));
-    }
-    let Some(rest) = sub.strip_prefix("/sessions/") else {
-        return Ok(None);
-    };
-    let mut segs = rest.splitn(2, '/');
-    let sid_raw = segs.next().unwrap_or("");
-    if sid_raw.is_empty() {
-        return Ok(None);
-    }
-    let route = match segs.next() {
-        Some("export") if scope != ReadScope::Agent => Some(BulkReadRoute::Export(sid_raw)),
-        Some("entries") => Some(BulkReadRoute::Entries(sid_raw)),
-        Some("updates") if scope != ReadScope::Agent => Some(BulkReadRoute::Updates(sid_raw)),
-        Some("turns") => Some(BulkReadRoute::Turns(sid_raw)),
-        Some("trace") => Some(BulkReadRoute::Trace(sid_raw)),
-        Some(entry_sub) if entry_sub.starts_with("entries/") && scope != ReadScope::Agent => {
-            let parts: Vec<&str> = entry_sub
-                .strip_prefix("entries/")
+        RouteId::OwnerSessionExport | RouteId::PublicSessionExport => {
+            let sid = sub
+                .strip_prefix("/sessions/")
+                .and_then(|r| r.strip_suffix("/export"))
+                .unwrap_or("");
+            BulkReadRoute::Export(sid)
+        }
+        RouteId::OwnerSessionEntries
+        | RouteId::PublicSessionEntries
+        | RouteId::AgentSessionEntries => {
+            let sid = sub
+                .strip_prefix("/sessions/")
+                .and_then(|r| r.strip_suffix("/entries"))
+                .unwrap_or("");
+            BulkReadRoute::Entries(sid)
+        }
+        RouteId::OwnerSessionUpdates | RouteId::PublicSessionUpdates => {
+            let sid = sub
+                .strip_prefix("/sessions/")
+                .and_then(|r| r.strip_suffix("/updates"))
+                .unwrap_or("");
+            BulkReadRoute::Updates(sid)
+        }
+        RouteId::OwnerSessionTurns | RouteId::PublicSessionTurns | RouteId::AgentSessionTurns => {
+            let sid = sub
+                .strip_prefix("/sessions/")
+                .and_then(|r| r.strip_suffix("/turns"))
+                .unwrap_or("");
+            BulkReadRoute::Turns(sid)
+        }
+        RouteId::OwnerSessionTrace | RouteId::PublicSessionTrace | RouteId::AgentSessionTrace => {
+            let sid = sub
+                .strip_prefix("/sessions/")
+                .and_then(|r| r.strip_suffix("/trace"))
+                .unwrap_or("");
+            BulkReadRoute::Trace(sid)
+        }
+        RouteId::OwnerSessionEntryRaw | RouteId::PublicSessionEntryRaw => {
+            let sid = sub
+                .strip_prefix("/sessions/")
+                .and_then(|r| r.split('/').next())
+                .unwrap_or("");
+            let seq = matched
+                .param_raw("seq")
                 .unwrap_or("")
-                .split('/')
-                .collect();
-            if parts.len() == 2 && parts[1] == "raw" {
-                let seq = parts[0].parse::<i64>().map_err(|_| "bad_request")?;
-                Some(BulkReadRoute::EntryRaw(sid_raw, seq))
-            } else if parts.len() == 3 && parts[1] == "image" {
-                let seq = parts[0].parse::<i64>().map_err(|_| "bad_request")?;
-                let idx = parts[2].parse::<usize>().map_err(|_| "bad_request")?;
-                Some(BulkReadRoute::EntryImage(sid_raw, seq, idx))
-            } else {
-                None
-            }
+                .parse::<i64>()
+                .map_err(|_| "bad_request")?;
+            BulkReadRoute::EntryRaw(sid, seq)
         }
-        _ => None,
+        RouteId::OwnerSessionEntryImage | RouteId::PublicSessionEntryImage => {
+            let sid = sub
+                .strip_prefix("/sessions/")
+                .and_then(|r| r.split('/').next())
+                .unwrap_or("");
+            let seq = matched
+                .param_raw("seq")
+                .unwrap_or("")
+                .parse::<i64>()
+                .map_err(|_| "bad_request")?;
+            let idx = matched
+                .param_raw("idx")
+                .unwrap_or("")
+                .parse::<usize>()
+                .map_err(|_| "bad_request")?;
+            BulkReadRoute::EntryImage(sid, seq, idx)
+        }
+        _ => return Ok(None),
     };
-    Ok(route.map(|r| (scope, r)))
+    Ok(Some((scope, route)))
 }
 
 /// Checks whether a request targets a bulk read route handled via streaming R2 in `EdgeWorker`.

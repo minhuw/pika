@@ -2,84 +2,29 @@ use pika_core::read_pin::ReadScope;
 use pika_core::traits::{Meta, Objects, ZstdCodec};
 use serde_json::Value;
 
-use crate::auth::{TurnHttpClient, authenticate_node_pkn};
+use crate::auth::{NodePrincipal, TurnHttpClient};
 use crate::memory::{
     DreamCommitRequest, DreamLeaseRequest, DreamReleaseRequest, ForgetNoteRequest, SaveNoteRequest,
-    UsedNotesRequest, ViewMode, handle_acquire_dream_lease, handle_commit_dream_lease,
-    handle_forget_note, handle_list_batches, handle_list_revisions, handle_owner_delete_note,
-    handle_owner_scope_notes, handle_owner_scopes, handle_release_dream_lease,
-    handle_renew_dream_lease, handle_revert_batch, handle_save_note, handle_search_memory,
-    handle_used_notes, handle_view_memory,
+    UsedNotesRequest, handle_acquire_dream_lease, handle_commit_dream_lease, handle_forget_note,
+    handle_list_batches, handle_list_revisions, handle_owner_delete_note, handle_owner_scope_notes,
+    handle_owner_scopes, handle_release_dream_lease, handle_renew_dream_lease, handle_revert_batch,
+    handle_save_note, handle_search_memory, handle_used_notes, handle_view_memory,
 };
+use crate::query::{QueryParams, parse_agent_memory_search_limit, parse_agent_memory_view};
 use crate::ui::user_mount_base;
 
 use super::DispatchEnv;
 use super::http::{
-    DispatchEffects, HttpRequest, HttpResponse, bad_request_msg, is_single_segment, map_auth_err,
-    or_ret, or_ret_some, parse_memory_json, pct_decode, resp_mem, strip_api_prefix,
+    DispatchEffects, HttpRequest, HttpResponse, bad_request_msg, or_ret, or_ret_some,
+    parse_memory_json, pct_decode, resp_mem, strip_api_prefix,
 };
 use super::read_routes::dispatch_read_routes;
 
-fn is_agent_allowlisted(method: &str, subpath: &str) -> bool {
-    if method == "GET" {
-        if matches!(
-            subpath,
-            "/sessions"
-                | "/facets"
-                | "/tree"
-                | "/statistics"
-                | "/usage"
-                | "/search"
-                | "/herder/runs"
-                | "/memory"
-                | "/memory/search"
-        ) {
-            return true;
-        }
-        if let Some(run_id) = subpath.strip_prefix("/herder/runs/") {
-            return is_single_segment(run_id);
-        }
-        if let Some(rest) = subpath.strip_prefix("/sessions/") {
-            let mut segs = rest.splitn(2, '/');
-            let sid = segs.next().unwrap_or("");
-            if sid.is_empty() {
-                return false;
-            }
-            return matches!(
-                segs.next(),
-                None | Some("entries") | Some("tree") | Some("turns") | Some("trace")
-            );
-        }
-        return false;
-    }
-    if method == "POST" {
-        if matches!(
-            subpath,
-            "/memory/notes" | "/memory/used" | "/memory/dream/lease"
-        ) {
-            return true;
-        }
-        if let Some(nid) = subpath
-            .strip_prefix("/memory/notes/")
-            .and_then(|r| r.strip_suffix("/forget"))
-        {
-            return is_single_segment(nid);
-        }
-        if let Some(rest) = subpath.strip_prefix("/memory/dream/") {
-            let mut segs = rest.splitn(2, '/');
-            let id = segs.next().unwrap_or("");
-            if id.is_empty() {
-                return false;
-            }
-            return matches!(segs.next(), Some("renew") | Some("commit") | Some("release"));
-        }
-    }
-    false
-}
-
 pub(super) async fn handle_agent_routes<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
+    node: &NodePrincipal,
     req: &HttpRequest,
+    qp: &QueryParams,
     path: &str,
     effects: &mut DispatchEffects,
 ) -> HttpResponse
@@ -91,58 +36,36 @@ where
 {
     let subpath = strip_api_prefix(path, "/api/node/agent");
 
-    if !is_agent_allowlisted(&req.method, subpath) {
-        return HttpResponse::err(404, "not_found");
-    }
-
-    let node = match authenticate_node_pkn(env.meta, req.header("authorization")) {
-        Ok(n) => n,
-        Err(e) => return map_auth_err(e),
-    };
-    if !node.read_access {
-        return HttpResponse::err(403, "read_access_denied");
-    }
-
     let mount_base = user_mount_base(&env.worker_cfg.base_path, env.uid, req.explicit_user_mount);
     if let Some(resp) =
-        dispatch_read_routes(env, &mount_base, ReadScope::Agent, req, subpath, effects).await
+        dispatch_read_routes(env, &mount_base, ReadScope::Agent, req, qp, subpath, effects).await
     {
         return resp;
     }
 
     match (req.method.as_str(), subpath) {
         ("GET", "/memory") => {
-            let qp = req.query_params();
-            let mode = match qp.get("view").map(String::as_str) {
-                None | Some("") | Some("full") => ViewMode::Full,
-                Some("index") => ViewMode::Index,
-                Some(_) => return bad_request_msg("view must be full or index"),
-            };
+            let mode = or_ret!(parse_agent_memory_view(qp).map_err(|e| e.into_http_response()));
             resp_mem(handle_view_memory(
                 env.meta,
-                qp.get("scopeKey").map(String::as_str),
-                qp.get("projectName").map(String::as_str),
+                qp.get("scopeKey"),
+                qp.get("projectName"),
                 mode,
             ))
         }
         ("GET", "/memory/search") => {
-            let qp = req.query_params();
-            let q = qp.get("q").map(String::as_str).unwrap_or("");
-            let limit = match qp.get("limit").filter(|s| !s.is_empty()) {
-                None => None,
-                Some(raw) => match raw.parse::<usize>() {
-                    Ok(n) => Some(n),
-                    Err(_) => return bad_request_msg("limit must be 1 to 100"),
-                },
-            };
+            let q = qp.get("q").unwrap_or("");
+            let limit = or_ret!(
+                parse_agent_memory_search_limit(qp).map_err(|e| e.into_http_response())
+            );
             resp_mem(handle_search_memory(
                 env.meta,
                 q,
-                qp.get("scopeKey").map(String::as_str),
-                qp.get("projectName").map(String::as_str),
-                qp.get("scope").map(String::as_str),
-                qp.get("category").map(String::as_str),
-                qp.get("tier").map(String::as_str),
+                qp.get("scopeKey"),
+                qp.get("projectName"),
+                qp.get("scope"),
+                qp.get("category"),
+                qp.get("tier"),
                 limit,
             ))
         }
@@ -228,6 +151,7 @@ where
 pub(super) fn dispatch_owner_memory_routes<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
     req: &HttpRequest,
+    qp: &QueryParams,
     subpath: &str,
 ) -> Option<HttpResponse>
 where
@@ -239,7 +163,6 @@ where
     match (req.method.as_str(), subpath) {
         ("GET", "/memory") => Some(resp_mem(handle_owner_scopes(env.meta))),
         ("GET", "/memory/notes") => {
-            let qp = req.query_params();
             let Some(scope) = qp.get("scopeKey").or_else(|| qp.get("scope")) else {
                 return Some(bad_request_msg("scopeKey is required"));
             };
@@ -269,7 +192,6 @@ where
             Some(resp_mem(handle_list_revisions(env.meta, &nid)))
         }
         ("GET", "/memory/batches") => {
-            let qp = req.query_params();
             let Some(scope) = qp.get("scopeKey").or_else(|| qp.get("scope")) else {
                 return Some(bad_request_msg("scopeKey is required"));
             };

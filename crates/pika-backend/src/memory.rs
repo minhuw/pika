@@ -13,6 +13,8 @@ use pika_core::{decode_sql_row, sql_params};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 
+use crate::api_error::ApiError;
+
 
 pub const LIMIT_BYTES: usize = 8192;
 pub const LIMIT_LINES: usize = 200;
@@ -52,7 +54,7 @@ fn iso_opt<S: Serializer>(ms: &Option<i64>, s: S) -> Result<S::Ok, S::Error> {
 #[derive(Debug, Clone)]
 pub struct MemoryError {
     pub status: u16,
-    pub body: Value,
+    pub error: ApiError,
 }
 
 impl std::fmt::Display for MemoryError {
@@ -64,97 +66,73 @@ impl std::fmt::Display for MemoryError {
 impl std::error::Error for MemoryError {}
 
 impl MemoryError {
+    fn from_api(error: ApiError) -> Self {
+        let status = error.status;
+        Self { status, error }
+    }
+
     fn from_tx(err: anyhow::Error) -> Self {
         err.downcast::<Self>().unwrap_or_else(Self::from_err)
     }
 
     pub fn bad_request(message: impl Into<String>) -> Self {
-        Self {
-            status: 400,
-            body: json!({ "error": "bad_request", "message": message.into() }),
-        }
+        Self::from_api(ApiError::new(400, "bad_request").with_message(message))
     }
 
     pub fn not_found() -> Self {
-        Self {
-            status: 404,
-            body: json!({ "error": "not_found" }),
-        }
+        Self::from_api(ApiError::new(404, "not_found"))
     }
 
     pub fn revision_conflict(note: &MemoryNote) -> Self {
-        Self {
-            status: 409,
-            body: json!({ "error": "revision_conflict", "note": note }),
-        }
+        Self::from_api(ApiError::new(409, "revision_conflict").with_details(json!({ "note": note })))
     }
 
     pub fn dream_revision_conflict(note: &MemoryNote, change: usize) -> Self {
-        Self {
-            status: 409,
-            body: json!({ "error": "revision_conflict", "note": note, "change": change }),
-        }
+        Self::from_api(
+            ApiError::new(409, "revision_conflict")
+                .with_details(json!({ "note": note, "change": change })),
+        )
     }
 
     pub fn memory_full(full: &Overfull) -> Self {
-        Self {
-            status: 422,
-            body: json!({
-                "error": "memory_full",
-                "budget": "per_scope",
-                "indexBytes": full.bytes,
-                "indexLines": full.lines,
-                "limitBytes": LIMIT_BYTES,
-                "limitLines": LIMIT_LINES,
-                "project": full.project,
-            }),
-        }
+        Self::from_api(ApiError::new(422, "memory_full").with_details(json!({
+            "budget": "per_scope",
+            "indexBytes": full.bytes,
+            "indexLines": full.lines,
+            "limitBytes": LIMIT_BYTES,
+            "limitLines": LIMIT_LINES,
+            "project": full.project,
+        })))
     }
 
     pub fn dream_busy(expires_at: i64) -> Self {
-        Self {
-            status: 409,
-            body: json!({ "error": "dream_busy", "expiresAt": format_iso_ms(expires_at) }),
-        }
+        Self::from_api(
+            ApiError::new(409, "dream_busy")
+                .with_details(json!({ "expiresAt": format_iso_ms(expires_at) })),
+        )
     }
 
     pub fn dream_not_due(reason: &'static str, retry_at: Option<i64>) -> Self {
-        Self {
-            status: 409,
-            body: json!({
-                "error": "dream_not_due",
-                "reason": reason,
-                "retryAt": retry_at.map(format_iso_ms),
-            }),
-        }
+        Self::from_api(ApiError::new(409, "dream_not_due").with_details(json!({
+            "reason": reason,
+            "retryAt": retry_at.map(format_iso_ms),
+        })))
     }
 
     pub fn lease_lost() -> Self {
-        Self {
-            status: 409,
-            body: json!({ "error": "lease_lost" }),
-        }
+        Self::from_api(ApiError::new(409, "lease_lost"))
     }
 
     pub fn already_reverted() -> Self {
-        Self {
-            status: 409,
-            body: json!({ "error": "already_reverted" }),
-        }
+        Self::from_api(ApiError::new(409, "already_reverted"))
     }
 
     pub fn revert_conflict(notes: Vec<String>) -> Self {
-        Self {
-            status: 409,
-            body: json!({ "error": "revert_conflict", "notes": notes }),
-        }
+        Self::from_api(ApiError::new(409, "revert_conflict").with_details(json!({ "notes": notes })))
     }
 
     pub fn from_err(err: anyhow::Error) -> Self {
-        Self {
-            status: 500,
-            body: json!({ "error": "internal_error", "message": err.to_string() }),
-        }
+        Self::from_api(ApiError::new(500, "internal_error").with_message(err.to_string()))
     }
 }
 
@@ -1705,11 +1683,7 @@ fn check_sources(
 }
 
 fn wrap_change_err(change_idx: usize, err: MemoryError) -> MemoryError {
-    let msg = err
-        .body
-        .get("message")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let msg = (!err.error.message.is_empty()).then(|| err.error.message.clone());
     if err.status == 400 {
         return MemoryError::bad_request(format!(
             "changes[{change_idx}]: {}",

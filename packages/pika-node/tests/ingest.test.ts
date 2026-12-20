@@ -207,14 +207,14 @@ describe("Wave 2 daemon-owned IngestService", () => {
 				if (return401) return { status: 401, text: JSON.stringify({ error: "unauthorized" }) };
 				if (return413Once) {
 					return413Once = false;
-					return { status: 413, text: JSON.stringify({ error: "too_large" }) };
+					return { status: 413, text: JSON.stringify({ error: "payload_too_large" }) };
 				}
 				if (return409Once) {
 					return409Once = false;
 					const first = batch.payload.streams[0]!;
 					return {
 						status: 409,
-						text: JSON.stringify({ error: "gap", key: first.key, length: 0 }),
+						text: JSON.stringify({ error: "gap", details: { key: first.key, length: 0 } }),
 					};
 				}
 				return undefined;
@@ -383,7 +383,7 @@ process.on("message", (msg) => {
 			pendingHttp.set(callId, (resp) => {
 				send({ type: "command_reply", reqId: msg.reqId, ok: true, data: { initHadCredential, resp } });
 			});
-			send({ type: "agent.http", callId, request: { method: "GET", path: "/memory", query: { view: "index" }, resolveProjectScope: true } });
+			send({ type: "agent.http", callId, request: { method: "GET", path: "/memory", query: { view: "index", emptyKey: "" }, resolveProjectScope: true } });
 			return;
 		}
 		if (text === "CALL_BAD_PATH") {
@@ -468,6 +468,7 @@ process.on("message", (msg) => {
 		const parsedUrl = new URL(fetched[0]!.url);
 		expect(parsedUrl.pathname).toBe("/api/node/agent/memory");
 		expect(parsedUrl.searchParams.get("scopeKey")).toBe(expectedScopeKey);
+		expect(parsedUrl.searchParams.has("emptyKey")).toBe(false);
 		expect(parsedUrl.searchParams.get("view")).toBe("index");
 
 		// 2. Path traversal attempt is rejected by daemon with 400 before any fetch occurs
@@ -650,7 +651,7 @@ describe("RFC-009 Step 4A IngestService hardening", () => {
 				if (batch.payload.streams.some((s) => s.key === "session:corrupt")) {
 					return {
 						status: 409,
-						text: JSON.stringify({ error: "storage_inconsistency", key: "session:corrupt" }),
+						text: JSON.stringify({ error: "storage_inconsistency", details: { key: "session:corrupt" } }),
 					};
 				}
 				return undefined;

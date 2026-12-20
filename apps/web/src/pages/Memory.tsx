@@ -288,8 +288,8 @@ function changeLabel(change: MemoryBatchChange): string {
 /** Why an undo failed; a conflict names the notes changed since the batch, by title where the batch knows it. */
 function undoError(batch: MemoryBatch, cause: unknown): string {
 	if (apiErrorCode(cause) === "revert_conflict") {
-		const body = (cause as ApiError).body as { notes?: unknown };
-		const notes = Array.isArray(body.notes) ? body.notes.map(String) : [];
+		const body = (cause as ApiError).body as { details?: { notes?: unknown } };
+		const notes = Array.isArray(body.details?.notes) ? body.details.notes.map(String) : [];
 		const names = notes.map((id) => {
 			const title = batch.changes.find((change) => change.noteId === id)?.title;
 			return title ? `“${title}” (${id})` : id;

@@ -12,17 +12,16 @@ use pika_core::util::valid_project_key;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::auth::{TurnHttpClient, authenticate_node_pkn};
+use crate::api_error::ApiError;
+use crate::auth::{NodePrincipal, TurnHttpClient};
 use crate::jobs::JobMessage;
+use crate::query::{QueryParams, parse_extension_usage_days, parse_telemetry_days};
 use crate::read::{
     AdoptLocalProjectRequest, PatchPublishingRequest, handle_adopt_local_project,
     handle_extension_usage, handle_get_publishing, handle_get_session,
     handle_list_adopt_candidates, handle_patch_publishing, handle_visitor_origins,
 };
-use crate::telemetry_api::{
-    HEADER_PIKA_TAIL_SECRET, TailWorkerBatch, TelemetryState, handle_get_telemetry,
-    handle_tail_ingest, verify_tail_ingest_secret,
-};
+use crate::telemetry_api::{TailWorkerBatch, TelemetryState, handle_get_telemetry, handle_tail_ingest};
 use crate::ui::user_mount_base;
 use crate::vault::{
     MagpieNodeSyncAckRequest, MagpieVaultRecord, PutMagpieSettingsRequest, VaultError,
@@ -33,9 +32,8 @@ use crate::ws_hub::{WsTransport, broadcast_magpie_sync_to_nodes, push_pending_no
 
 use super::DispatchEnv;
 use super::http::{
-    DispatchEffects, HttpRequest, HttpResponse, is_single_segment, map_auth_err, map_read_err,
-    ok_json, or_ret, or_ret_some, parse_json_body, parse_json_body_no_store, pct_decode, resp_read,
-    resp_vault,
+    DispatchEffects, HttpRequest, HttpResponse, is_single_segment, map_read_err, ok_json, or_ret,
+    or_ret_some, parse_json_body, parse_json_body_no_store, pct_decode, resp_read, resp_vault,
 };
 
 pub(super) fn handle_tail_ingest_route<M, O, Z, T>(
@@ -48,21 +46,14 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
-    if !verify_tail_ingest_secret(
-        env.worker_cfg.tail_ingest_secret.as_deref(),
-        req.header(HEADER_PIKA_TAIL_SECRET),
-    ) {
-        return HttpResponse::err(403, "forbidden").with_no_store();
-    }
     let payload: TailWorkerBatch = or_ret!(parse_json_body(req));
     let fallback_telem = TelemetryState::new();
     let telem = env.ctx.telemetry.unwrap_or(&fallback_telem);
     let resp = match handle_tail_ingest(env.meta, env.codec, env.clock, telem, payload) {
         Ok(val) => ok_json(&val),
-        Err(e) => HttpResponse::json(
-            e.http_status(),
-            &json!({ "error": "tail_ingest_error", "message": e.to_string() }),
-        ),
+        Err(e) => ApiError::new(e.http_status(), "tail_ingest_error")
+            .with_message(e.to_string())
+            .into_http_response(),
     };
     resp.with_no_store()
 }
@@ -117,6 +108,7 @@ where
 
 pub(super) fn handle_node_magpie_sync_route<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
+    node: &NodePrincipal,
     req: &HttpRequest,
 ) -> HttpResponse
 where
@@ -125,13 +117,6 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
-    if !env.worker_cfg.nodes_enabled {
-        return HttpResponse::err(404, "nodes_disabled");
-    }
-    let node = or_ret!(
-        authenticate_node_pkn(env.meta, req.header("authorization"))
-            .map_err(|e| map_auth_err(e).with_no_store())
-    );
     if req.method == "GET" {
         resp_vault(get_node_magpie_payload(
             env.meta,
@@ -151,7 +136,7 @@ where
 /// RFC-006 §4.2: Owner-only telemetry endpoint (`cookie` / `Bearer pko_` only; `pkn_` rejected above).
 pub(super) fn handle_telemetry_route<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
-    req: &HttpRequest,
+    qp: &QueryParams,
 ) -> HttpResponse
 where
     M: Meta,
@@ -159,14 +144,7 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
-    let qp = req.query_params();
-    let days = match qp.get("days") {
-        None => None,
-        Some(s) => match s.trim().parse::<u32>() {
-            Ok(d @ (7 | 30 | 90)) => Some(d),
-            _ => return HttpResponse::err(400, "invalid_days"),
-        },
-    };
+    let days = or_ret!(parse_telemetry_days(qp).map_err(|e| e.into_http_response()));
     let fallback_tel = TelemetryState::new();
     let tel = env.ctx.telemetry.unwrap_or(&fallback_tel);
     handle_get_telemetry(
@@ -427,6 +405,7 @@ where
 pub(super) fn dispatch_owner_admin_routes<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
     req: &HttpRequest,
+    qp: &QueryParams,
     subpath: &str,
     effects: &mut DispatchEffects,
 ) -> Option<HttpResponse>
@@ -438,11 +417,13 @@ where
 {
     match (req.method.as_str(), subpath) {
         ("GET", "/extension-usage") => {
-            let qp = req.query_params();
+            let days = or_ret_some!(
+                parse_extension_usage_days(qp).map_err(|e| e.into_http_response())
+            );
             return Some(resp_read(handle_extension_usage(
                 env.meta,
                 env.clock,
-                qp.get("days").map(String::as_str),
+                days.as_deref(),
             )));
         }
         ("GET", "/visitor-origins") => {
@@ -524,8 +505,7 @@ where
     if (req.method == "GET" && subpath == "/projects/deletion")
         || (req.method == "DELETE" && subpath == "/projects")
     {
-        let qp = req.query_params();
-        let target = qp.get("projectKey").map(String::as_str).unwrap_or("");
+        let target = qp.get("projectKey").unwrap_or("");
         if req.method == "GET" {
             return Some(preview_project_delete_resp(env.meta, target));
         }

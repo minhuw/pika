@@ -5,7 +5,7 @@ import { batch, currentDream, dream, dreamLimits, type FakeChild, note, useDream
 
 const OK: Answer = { body: { batch: batch(), index: "", indexBytes: 0, indexLines: 0 } };
 const REFUSED: Answer = { status: 400, body: { error: "bad_request", message: "a source names no entry" } };
-const CONFLICT: Answer = { status: 409, body: { error: "revision_conflict", note: note({ id: "aaaaaaaaaaaa", revision: 2 }), change: 0 } };
+const CONFLICT: Answer = { status: 409, body: { error: "revision_conflict", details: { note: note({ id: "aaaaaaaaaaaa", revision: 2 }), change: 0 } } };
 const env = useDreamEnv({ session: true });
 const commit = async (child: FakeChild) => { await child.save(); return !(await child.commit()).isError; };
 

@@ -15,11 +15,14 @@ use pika_backend::auth::{
     parse_cloudflare_turn_response, stored_password_hash,
 };
 use pika_backend::handlers::{
-    HandlerContext, HttpRequest, HttpResponse, handle_http_request_with_ctx,
+    HandlerContext, HttpRequest, HttpResponse, PreflightOutcome, PreflightRequest,
+    handle_http_request_preflighted, preflight_http_request,
 };
 use pika_backend::platform::{
-    GZIP_COMPRESSED_OVERHEAD_BYTES, MAX_STAGE_LINE_RAW_BYTES, is_gzip_content_encoding,
+    DO_MAX_CONTROL_RPC_BYTES, GZIP_COMPRESSED_OVERHEAD_BYTES, MAX_STAGE_LINE_RAW_BYTES,
+    is_gzip_content_encoding,
 };
+use pika_backend::route_table::RouteId;
 use pika_backend::routing::{
     RouteError, is_internal_route, is_model_catalog_route, is_tail_ingest_route,
     resolve_worker_request,
@@ -110,11 +113,16 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
     let method_str = parts.method.as_str().to_owned();
     let url_scheme = parts.uri.scheme_str().unwrap_or("http").to_owned();
     let headers = extract_headers(&parts.headers);
-    let ws_upgrade = if parts
-        .headers
-        .get(axum::http::header::UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"))
+    let ws_upgrade = if parts.method == Method::GET
+        && matches!(
+            resolved.rel_path.as_str(),
+            "/api/node/ws" | "/api/v1/node/connect"
+        )
+        && parts
+            .headers
+            .get(axum::http::header::UPGRADE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"))
     {
         WebSocketUpgrade::from_request_parts(&mut parts, &state)
             .await
@@ -123,40 +131,99 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
         None
     };
 
-    let body_bytes = if matches!(parts.method, Method::GET | Method::HEAD) || ws_upgrade.is_some() {
-        Vec::new()
-    } else {
-        // Admit RFC 1952+1951 compressed gzip framing overhead (+64 KiB) on `PUT /api/node/ingest/stage-line`
-        // while `ChunkedGzipDecoder` enforces the exact `32 MiB` decompressed cap (`RFC-009` §6.1 `4A.1`).
-        let is_gzip_stage_line = parts.method == Method::PUT
-            && resolved.rel_path.trim_end_matches('/') == "/api/node/ingest/stage-line"
-            && is_gzip_content_encoding(
-                parts
-                    .headers
-                    .get(axum::http::header::CONTENT_ENCODING)
-                    .and_then(|v| v.to_str().ok()),
-            );
-        let body_limit = if is_gzip_stage_line {
-            state
-                .config
-                .max_body
-                .max(MAX_STAGE_LINE_RAW_BYTES + GZIP_COMPRESSED_OVERHEAD_BYTES)
-        } else {
-            state.config.max_body
-        };
-        match axum::body::to_bytes(body, body_limit).await {
-            Ok(bytes) => bytes.to_vec(),
-            Err(_) => {
-                return into_axum_response(HttpResponse::err(413, "payload_too_large"), is_head);
-            }
-        }
-    };
-
     let user = match state.users.get_or_open_async(&resolved.uid).await {
         Ok(u) => u,
         Err(e) => {
             tracing::warn!("open user {:?} failed: {e:#}", resolved.uid);
             return into_axum_response(HttpResponse::err(500, "internal_error"), is_head);
+        }
+    };
+
+    let prices = state.model_catalog.price_snapshot().table;
+    let is_catalog_req = is_model_catalog_route(&resolved.rel_path);
+    let turn_client = UreqTurnClient;
+    let counters = Arc::new(pika_core::traits::QueryTagCounters::new());
+    let timed_meta = pika_core::traits::CountedMeta::new(user.meta.as_ref(), Arc::clone(&counters));
+    let started = std::time::Instant::now();
+    let ctx = HandlerContext {
+        telemetry: Some(&user.telemetry),
+        turn_client: &turn_client,
+        is_wasm: false,
+        db_size_bytes: user.meta.db_size_bytes(),
+        query_counters: Some(counters.as_ref()),
+        sql_dur_ms: Some(0.0),
+        model_catalog: Some(state.model_catalog.as_ref()),
+    };
+
+    // RFC-009 §6.2 #4: Pre-body Stage 1-3 preflight returning already-authenticated `PreflightAuth`
+    // (single `authenticate_owner` txn!) BEFORE reading or rejecting oversized bodies with `413`.
+    let preflight_req = PreflightRequest {
+        method: &method_str,
+        rel_path: &resolved.rel_path,
+        query: &query,
+        headers: &headers,
+        url_scheme: &url_scheme,
+        explicit_user_mount: resolved.explicit_user_mount,
+        peer_ip: peer_ip.as_deref(),
+    };
+    let preflight = preflight_http_request(
+        state.backend_config.as_ref(),
+        &timed_meta,
+        &SystemClock,
+        &resolved.uid,
+        &preflight_req,
+    );
+
+    let body_bytes = match &preflight {
+        PreflightOutcome::ShortCircuit(_) | PreflightOutcome::UiFallback => Vec::new(),
+        PreflightOutcome::Proceed(passed) => {
+            if matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
+                || ws_upgrade.is_some()
+            {
+                Vec::new()
+            } else {
+                // Admit RFC 1952+1951 compressed gzip framing overhead (+64 KiB) on `PUT /api/node/ingest/stage-line`
+                // while `ChunkedGzipDecoder` enforces the exact `32 MiB` decompressed cap (`RFC-009` §6.1 `4A.1`).
+                let is_gzip_stage_line = passed.route.id == RouteId::NodeIngestStageLine
+                    && is_gzip_content_encoding(
+                        parts
+                            .headers
+                            .get(axum::http::header::CONTENT_ENCODING)
+                            .and_then(|v| v.to_str().ok()),
+                    );
+                let body_limit = if is_gzip_stage_line {
+                    state
+                        .config
+                        .max_body
+                        .max(MAX_STAGE_LINE_RAW_BYTES + GZIP_COMPRESSED_OVERHEAD_BYTES)
+                } else if passed.route.id == RouteId::PublicWebhook {
+                    pika_backend::bots::MAX_WEBHOOK_BODY_BYTES
+                } else if matches!(
+                    passed.route.id,
+                    RouteId::NodeIngestStageLine | RouteId::NodeIngestBatch
+                ) {
+                    state.config.max_body
+                } else {
+                    state.config.max_body.min(DO_MAX_CONTROL_RPC_BYTES)
+                };
+                match axum::body::to_bytes(body, body_limit).await {
+                    Ok(bytes) => bytes.to_vec(),
+                    Err(_) => {
+                        let (resp, _) = pika_backend::handlers::finalize_http_response(
+                            &timed_meta,
+                            &RealZstd,
+                            &SystemClock,
+                            &UlidIdGen,
+                            &ctx,
+                            &headers,
+                            &resolved.rel_path,
+                            HttpResponse::err(413, "payload_too_large"),
+                            pika_backend::handlers::DispatchEffects::default(),
+                        );
+                        return into_axum_response(resp, is_head);
+                    }
+                }
+            }
         }
     };
 
@@ -171,22 +238,7 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
         peer_ip,
     };
 
-    let prices = state.model_catalog.price_snapshot().table;
-    let is_catalog_req = is_model_catalog_route(&backend_req.rel_path);
-    let turn_client = UreqTurnClient;
-    let counters = Arc::new(pika_core::traits::QueryTagCounters::new());
-    let timed_meta = pika_core::traits::CountedMeta::new(user.meta.as_ref(), Arc::clone(&counters));
-    let started = std::time::Instant::now();
-    let ctx = HandlerContext {
-        telemetry: Some(&user.telemetry),
-        turn_client: &turn_client,
-        is_wasm: false,
-        db_size_bytes: user.meta.db_size_bytes(),
-        query_counters: Some(counters.as_ref()),
-        sql_dur_ms: Some(0.0),
-        model_catalog: Some(state.model_catalog.as_ref()),
-    };
-    let (mut resp, effects) = handle_http_request_with_ctx(
+    let (mut resp, effects) = handle_http_request_preflighted(
         state.backend_config.as_ref(),
         &state.engine_config,
         &timed_meta,
@@ -201,6 +253,7 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
         &ctx,
         &resolved.uid,
         &backend_req,
+        preflight,
     )
     .await;
     // Refine native `sql;dur=` on owner `/api/v1/*` responses with real measured wall time.

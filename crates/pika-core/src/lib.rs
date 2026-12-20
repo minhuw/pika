@@ -135,6 +135,11 @@ pub enum CoreError {
     StorageInconsistency(String),
     NotFound(String),
     ServiceUnavailable(String),
+    /// Search hot-scan / plan budget contention (`503 search_busy` + `Retry-After: 1` + `FlushHot`).
+    BusySearch(String),
+    /// Search catalog revision changed mid-query (`503 catalog_rev_conflict` internally for 4-attempt retry;
+    /// mapped to `503 service_unavailable` + `Retry-After: 1` publicly without forcing `FlushHot`).
+    CatalogRevConflict(String),
     MemPoolBusy(String),
     ScopeLimitExceeded(String),
     BadRequest(String),
@@ -150,6 +155,8 @@ impl CoreError {
             Self::Conflict(_) => 409,
             Self::NotFound(_) => 404,
             Self::ServiceUnavailable(_)
+            | Self::BusySearch(_)
+            | Self::CatalogRevConflict(_)
             | Self::StorageInconsistency(_)
             | Self::MemPoolBusy(_)
             | Self::ScopeLimitExceeded(_) => 503,
@@ -167,6 +174,8 @@ impl fmt::Display for CoreError {
             Self::StorageInconsistency(msg) => write!(f, "storage inconsistency: {msg}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::ServiceUnavailable(msg) => write!(f, "service unavailable: {msg}"),
+            Self::BusySearch(msg) => write!(f, "search busy: {msg}"),
+            Self::CatalogRevConflict(msg) => write!(f, "catalog rev conflict: {msg}"),
             Self::MemPoolBusy(msg) => write!(f, "memory pool busy: {msg}"),
             Self::ScopeLimitExceeded(msg) => write!(f, "redaction scope limit exceeded: {msg}"),
             Self::BadRequest(msg) => write!(f, "bad request: {msg}"),

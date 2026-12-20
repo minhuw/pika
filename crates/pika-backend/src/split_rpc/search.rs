@@ -146,8 +146,8 @@ pub fn do_search_plan<M: Meta>(
 ) -> CoreResult<SearchPlan> {
     match do_search_plan_budgeted(engine_cfg, meta, clock, rpc)? {
         SearchPlanRpcOutcome::Plan(plan) => Ok(plan),
-        SearchPlanRpcOutcome::BusySearch => Err(CoreError::ServiceUnavailable(
-            "SearchBusy: search plan budget exceeded, flush scheduled".into(),
+        SearchPlanRpcOutcome::BusySearch => Err(CoreError::BusySearch(
+            "search plan budget exceeded, flush scheduled".into(),
         )),
         SearchPlanRpcOutcome::CompactRequired => Err(CoreError::ServiceUnavailable(
             "search plan exceeds 3 MiB RPC budget with empty search_hot; compaction scheduled"

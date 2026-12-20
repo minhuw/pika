@@ -2,9 +2,10 @@
 //! (`/api/node/sync/bots/*`), and public signed webhook ingest (`/api/public/webhooks/:hookId`).
 
 use pika_core::traits::{Meta, Objects, ZstdCodec};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::auth::{TurnHttpClient, authenticate_node_pkn};
+use crate::api_error::ApiError;
+use crate::auth::{NodePrincipal, TurnHttpClient};
 use crate::bots::{
     AckDeliveryRequest, BotError, CreateAutomationRequest, CreateBotRequest, CreateWebhookRequest,
     MoveBotRequest, NodeBotMemoryRequest, NodeCreateNeedRequest, NodeCreateRunRequest,
@@ -18,20 +19,17 @@ use crate::bots::{
     patch_bot_automation, patch_bot_need_from_node, patch_bot_run_from_node, patch_bot_webhook,
     resolve_bot_need, rotate_bot_webhook_secret, undo_bot_memory, update_bot_memory_from_node,
 };
+use crate::query::{QueryParams, parse_bot_runs_limit};
 use crate::ui::user_mount_base;
 
 use super::DispatchEnv;
 use super::http::{
-    HttpRequest, HttpResponse, is_https, is_single_segment, map_auth_err, or_ret, or_ret_some,
+    HttpRequest, HttpResponse, is_https, is_single_segment, or_ret, or_ret_some,
     parse_json_body_no_store, parse_json_or_default, pct_decode, strip_api_prefix,
 };
 
 fn map_bot_err(err: BotError) -> HttpResponse {
-    let body = match err.message {
-        Some(msg) => json!({ "error": err.code, "message": msg }),
-        None => json!({ "error": err.code }),
-    };
-    HttpResponse::json(err.status, &body).with_no_store()
+    ApiError::from(err).into_http_response()
 }
 
 fn resp_bot(status: u16, res: Result<Value, BotError>) -> HttpResponse {
@@ -127,6 +125,7 @@ where
 /// Node-authenticated Bot sync routes (`/api/node/sync/bots*`, strictly `Bearer pkn_`).
 pub(super) fn handle_node_bot_sync_routes<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
+    node: &NodePrincipal,
     req: &HttpRequest,
     path: &str,
 ) -> HttpResponse
@@ -136,13 +135,6 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
-    if !env.worker_cfg.nodes_enabled {
-        return HttpResponse::err(404, "nodes_disabled").with_no_store();
-    }
-    let node = or_ret!(
-        authenticate_node_pkn(env.meta, req.header("authorization"))
-            .map_err(|e| map_auth_err(e).with_no_store())
-    );
     let sub = strip_api_prefix(path, "/api/node/sync/bots");
     let method = req.method.as_str();
 
@@ -242,6 +234,7 @@ where
 pub(super) fn dispatch_owner_bot_routes<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
     req: &HttpRequest,
+    qp: &QueryParams,
     subpath: &str,
 ) -> Option<HttpResponse>
 where
@@ -379,23 +372,14 @@ where
         }
         ("GET", [id_raw, "runs"]) => {
             let id = pct_decode(id_raw);
-            let qp = req.query_params();
-            let limit = match qp.get("limit") {
-                None => 50usize,
-                Some(raw) => match raw.trim().parse::<usize>() {
-                    Ok(n) if n >= 1 => n,
-                    _ => return Some(HttpResponse::err(400, "invalid_limit").with_no_store()),
-                },
-            };
+            let limit = or_ret_some!(
+                parse_bot_runs_limit(qp).map_err(|e| e.with_no_store().into_http_response())
+            );
             Some(resp_bot(200, list_bot_runs(env.meta, &id, limit)))
         }
         ("GET", [id_raw, "needs"]) => {
             let id = pct_decode(id_raw);
-            let qp = req.query_params();
-            Some(resp_bot(
-                200,
-                list_bot_needs(env.meta, &id, qp.get("status").map(String::as_str)),
-            ))
+            Some(resp_bot(200, list_bot_needs(env.meta, &id, qp.get("status"))))
         }
         ("POST", [id_raw, "needs", need_raw, "resolve"]) => {
             let id = pct_decode(id_raw);

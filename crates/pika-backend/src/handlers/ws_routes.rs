@@ -3,12 +3,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::{
-    AuthMode, CreateJoinTicketRequest, JoinNodeRequest, OwnerPrincipal, RTC_ICE_TTL_SECS,
-    TurnHttpClient, authenticate_node_pkn, authenticate_owner, build_coturn_ice_servers,
-    build_stun_only_ice_servers, check_and_record_rtc_ice_rate_limit, create_join_ticket,
-    is_same_origin_or_public, parse_bearer_token, patch_node, redeem_join_ticket,
+    CreateJoinTicketRequest, JoinNodeRequest, NodePrincipal, OwnerPrincipal, RTC_ICE_TTL_SECS,
+    TurnHttpClient, build_coturn_ice_servers, build_stun_only_ice_servers,
+    check_and_record_rtc_ice_rate_limit, create_join_ticket, patch_node, redeem_join_ticket,
 };
-use crate::read::parse_bool_param;
+use crate::query::{
+    QueryParams, parse_relay_events_limit, parse_relay_room_detail_query,
+    parse_relay_rooms_include_archived,
+};
 use crate::ws_hub::{
     AssignAgentWorkspaceInput, CreateRelayRoomInput, DeckProjectInput, PostRelayMessageInput,
     RoomMemberActionInput, WS_CLOSE_UNAUTHORIZED, WS_HELLO_TIMEOUT_MS, WorkspaceCreateInput,
@@ -25,9 +27,9 @@ use crate::ws_hub::{
 
 use super::DispatchEnv;
 use super::http::{
-    DispatchEffects, HttpRequest, HttpResponse, has_ws_upgrade, is_https, is_single_segment,
-    map_auth_err, map_hub_err, map_read_err, ok_json, or_ret, or_ret_some, parse_json_body,
-    parse_json_or_default, pct_decode, resp_hub, resp_hub_opt,
+    DispatchEffects, HttpRequest, HttpResponse, has_ws_upgrade, is_single_segment, map_auth_err,
+    map_hub_err, ok_json, or_ret, or_ret_some, parse_json_body, parse_json_or_default, pct_decode,
+    resp_hub, resp_hub_opt,
 };
 
 fn new_ws_attachment(conn_id: String, kind: WsKind, now: i64, hello_done: bool) -> WsAttachment {
@@ -55,9 +57,6 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
-    if !env.worker_cfg.nodes_enabled {
-        return HttpResponse::err(404, "nodes_disabled");
-    }
     let body: JoinNodeRequest = or_ret!(parse_json_body(req));
     redeem_join_ticket(env.meta, env.clock, env.id_gen, body)
         .map_or_else(map_auth_err, |v| ok_json(&v))
@@ -66,6 +65,7 @@ where
 
 pub(super) fn handle_node_ws_connect<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
+    node: &NodePrincipal,
     req: &HttpRequest,
     effects: &mut DispatchEffects,
 ) -> HttpResponse
@@ -75,24 +75,20 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
-    if !(env.worker_cfg.nodes_enabled || env.worker_cfg.relay_enabled) {
-        return HttpResponse::err(404, "nodes_disabled");
-    }
-    let node =
-        or_ret!(authenticate_node_pkn(env.meta, req.header("authorization")).map_err(map_auth_err));
     if !has_ws_upgrade(req) {
         return HttpResponse::err(426, "upgrade_required");
     }
     let now = env.clock.now_ms();
     let mut att = new_ws_attachment(env.id_gen.next_ulid(now), WsKind::Node, now, false);
-    att.node_id = Some(node.node_id);
-    att.token_hash = Some(node.token_hash);
+    att.node_id = Some(node.node_id.clone());
+    att.token_hash = Some(node.token_hash.clone());
     effects.push_alarm(now + WS_HELLO_TIMEOUT_MS);
     HttpResponse::ws_accept(att, Vec::new())
 }
 
 pub(super) fn handle_node_browser_ws_connect<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
+    principal: &OwnerPrincipal,
     req: &HttpRequest,
     _effects: &mut DispatchEffects,
 ) -> HttpResponse
@@ -102,50 +98,6 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
-    if !env.worker_cfg.nodes_enabled {
-        return HttpResponse::err(404, "nodes_disabled");
-    }
-    let auth_hdr = req.header("authorization");
-    // Valid Bearer pko_... bypasses Origin check and AuthMode::None insecure guard;
-    // AuthMode::None without Bearer pko_ or PIKA_NODES_INSECURE returns 404 nodes_disabled.
-    let principal = if let Some(bearer) = parse_bearer_token(auth_hdr) {
-        if !bearer.starts_with("pko_") {
-            return HttpResponse::err(401, "unauthorized");
-        }
-        or_ret!(
-            authenticate_owner(env.meta, env.worker_cfg, env.clock, auth_hdr, None, None)
-                .map_err(map_auth_err)
-        )
-    } else {
-        if env.worker_cfg.auth_mode == AuthMode::None && !env.worker_cfg.nodes_insecure {
-            return HttpResponse::err(404, "nodes_disabled");
-        }
-        if req.header("origin").is_none() {
-            return HttpResponse::err(403, "forbidden_origin");
-        }
-        or_ret!(
-            is_same_origin_or_public(
-                req.header("origin"),
-                req.header("referer"),
-                req.header("host"),
-                is_https(req, env.worker_cfg),
-                env.worker_cfg.public_origin.as_deref(),
-            )
-            .map_err(map_auth_err)
-        );
-        or_ret!(
-            authenticate_owner(
-                env.meta,
-                env.worker_cfg,
-                env.clock,
-                None,
-                req.header("cookie"),
-                None,
-            )
-            .map_err(map_auth_err)
-        )
-    };
-
     if !has_ws_upgrade(req) {
         return HttpResponse::err(426, "upgrade_required");
     }
@@ -153,10 +105,12 @@ where
     let mut att = new_ws_attachment(env.id_gen.next_ulid(now), WsKind::NodeBrowser, now, true);
     match principal {
         OwnerPrincipal::OwnerToken { id, token_hash, .. } => {
-            att.owner_token_hash = Some(token_hash);
-            att.owner_token_id = Some(id);
+            att.owner_token_hash = Some(token_hash.clone());
+            att.owner_token_id = Some(id.clone());
         }
-        OwnerPrincipal::Cookie { session_hash } => att.owner_session_hash = Some(session_hash),
+        OwnerPrincipal::Cookie { session_hash } => {
+            att.owner_session_hash = Some(session_hash.clone());
+        }
         _ => {}
     }
     let initial_frames = build_node_browser_initial_frames(env.meta, env.ws_transport);
@@ -279,6 +233,7 @@ where
 pub(super) fn dispatch_owner_hub_routes<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
     req: &HttpRequest,
+    qp: &QueryParams,
     subpath: &str,
 ) -> Option<HttpResponse>
 where
@@ -318,21 +273,9 @@ where
         if is_single_segment(rest) {
             let name = pct_decode(rest);
             if req.method == "GET" {
-                let qp = req.query_params();
-                let limit = match qp.get("limit") {
-                    None => 100usize,
-                    Some(raw) => match raw.trim().parse::<usize>() {
-                        Ok(l) if l >= 1 => l,
-                        _ => return Some(HttpResponse::err(400, "invalid")),
-                    },
-                };
-                let after = match qp.get("after") {
-                    None => 0u64,
-                    Some(raw) => match raw.trim().parse::<u64>() {
-                        Ok(a) => a,
-                        Err(_) => return Some(HttpResponse::err(400, "invalid")),
-                    },
-                };
+                let (limit, after) = or_ret_some!(
+                    parse_relay_room_detail_query(qp).map_err(|e| e.into_http_response())
+                );
                 return Some(resp_hub_opt(
                     http_relay_room_detail(env.meta, &name, limit, after),
                     "unknown_room",
@@ -364,12 +307,12 @@ where
         ("GET", "/relay/sessions") => Some(resp_hub(http_relay_sessions(env.meta))),
         ("GET", "/relay/remembered") => Some(resp_hub(http_relay_remembered(env.meta))),
         ("GET", "/relay/events") => {
-            let qp = req.query_params();
-            let limit = qp.get("limit").and_then(|s| s.parse().ok()).unwrap_or(100);
+            let limit =
+                or_ret_some!(parse_relay_events_limit(qp).map_err(|e| e.into_http_response()));
             Some(resp_hub(http_relay_events(
                 env.meta,
                 limit,
-                qp.get("session").map(String::as_str),
+                qp.get("session"),
             )))
         }
         ("POST", "/relay/messages") => {
@@ -383,13 +326,9 @@ where
             )))
         }
         ("GET", "/relay/rooms") => {
-            let qp = req.query_params();
-            let include_archived = match qp.get("includeArchived").map(String::as_str) {
-                None | Some("") => false,
-                Some(raw) => {
-                    or_ret_some!(parse_bool_param("includeArchived", raw).map_err(map_read_err))
-                }
-            };
+            let include_archived = or_ret_some!(
+                parse_relay_rooms_include_archived(qp).map_err(|e| e.into_http_response())
+            );
             Some(resp_hub(http_relay_rooms_list_with_options(
                 env.meta,
                 include_archived,
@@ -444,11 +383,10 @@ where
             })
         }
         ("GET", "/agents") => {
-            let qp = req.query_params();
             Some(resp_hub(http_agents_list(
                 env.meta,
-                qp.get("kind").map(String::as_str),
-                qp.get("workspaceId").map(String::as_str),
+                qp.get("kind"),
+                qp.get("workspaceId"),
             )))
         }
         ("POST", "/workspace/project-keys") => {

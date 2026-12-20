@@ -38,7 +38,7 @@ describe("staging and committing", () => {
 	});
 	it("a revision conflict returns the conflicting note to the model and discards the staged changes", async () => {
 		const stored = note({ id: "cccccccccccc", revision: 5, title: "Stored title", body: "Stored body" });
-		env.serve({ commit: { status: 409, body: { error: "revision_conflict", note: stored, change: 1 } } });
+		env.serve({ commit: { status: 409, body: { error: "revision_conflict", details: { note: stored, change: 1 } } } });
 		const child = await dream(env);
 		await child.save(); await child.forget("cccccccccccc", 2);
 		const res = await child.commit();
@@ -47,8 +47,8 @@ describe("staging and committing", () => {
 		expect(currentDream()).toMatchObject({ staged: [], ended: false });
 	});
 	it.each([
-		["a full index", { status: 422, body: { error: "memory_full", indexBytes: 9000, indexLines: 210, limitBytes: 8192, limitLines: 200 } }, /^memory_full: .* 9000 bytes and 210 lines/],
-		["a full user scope", { status: 422, body: { error: "memory_full", budget: "per_scope", indexBytes: 9000, indexLines: 210, limitBytes: 8192, limitLines: 200, project: null } }, /^memory_full: with this note the user scope's memory index alone would be 9000 bytes and 210 lines, over its independent limit of 8192 bytes and 200 lines\. Do not downgrade a user-wide rule into the project scope/],
+		["a full index", { status: 422, body: { error: "memory_full", details: { indexBytes: 9000, indexLines: 210, limitBytes: 8192, limitLines: 200 } } }, /^memory_full: .* 9000 bytes and 210 lines/],
+		["a full user scope", { status: 422, body: { error: "memory_full", details: { budget: "per_scope", indexBytes: 9000, indexLines: 210, limitBytes: 8192, limitLines: 200, project: null } } }, /^memory_full: with this note the user scope's memory index alone would be 9000 bytes and 210 lines, over its independent limit of 8192 bytes and 200 lines\. Do not downgrade a user-wide rule into the project scope/],
 		["a bad request", { status: 400, body: { error: "bad_request", message: "a save needs 1 to 20 sources" } }, /^the pika server refused the commit \(HTTP 400 bad_request\): a save needs 1 to 20 sources\./],
 	])("a commit failing with %s discards the staged changes", async (_name, answer, text) => {
 		env.serve({ commit: answer });

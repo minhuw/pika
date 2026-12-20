@@ -71,11 +71,17 @@ function modelRuntimeOf(registry: unknown): ModelRuntime | undefined {
 function leaseRefusal(error: unknown): string {
 	if (!(error instanceof MemoryServerError)) return errorText(error);
 	const { status, body } = error;
+	const details = body.details && typeof body.details === "object" && !Array.isArray(body.details)
+		? (body.details as Record<string, unknown>)
+		: undefined;
 	const code = typeof body.error === "string" ? body.error : undefined;
-	if (status === 409 && code === "dream_busy") return `another dream holds this project's lease${typeof body.expiresAt === "string" ? ` until ${body.expiresAt}` : ""}`;
-	if (status === 409 && code === "dream_not_due") return `${NOT_DUE_REASON.get(body.reason) ?? "it is not due"}${typeof body.retryAt === "string" ? `; next possible at ${body.retryAt}` : ""}`;
+	if (status === 409 && code === "dream_busy") return `another dream holds this project's lease${typeof details?.expiresAt === "string" ? ` until ${details.expiresAt}` : ""}`;
+	if (status === 409 && code === "dream_not_due") return `${NOT_DUE_REASON.get(details?.reason) ?? "it is not due"}${typeof details?.retryAt === "string" ? `; next possible at ${details.retryAt}` : ""}`;
 	if (status === 404) return "the pika server has no memory dream API (HTTP 404): it needs a newer pika";
-	if (status === 400) return `the pika server refused the request: ${typeof body.message === "string" ? body.message : "bad request"}`;
+	if (status === 400) {
+		const reason = typeof body.message === "string" && body.message.trim() ? body.message.trim() : "bad request";
+		return `the pika server refused the request: ${reason}`;
+	}
 	return error.message;
 }
 

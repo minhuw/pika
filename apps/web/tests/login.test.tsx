@@ -91,7 +91,7 @@ describe("login", () => {
 		expect([Boolean(await screen.findByText("Too many attempts. Try again in 14 minutes.")), server.state.authenticated]).toEqual([true, false]);
 	});
 	it("words the rate-limit wait in minutes or seconds", () => {
-		const lim = (retryAfter?: number) => new ApiError(429, "too_many_attempts", { error: "too_many_attempts", retryAfter }, retryAfter);
+		const lim = (retryAfter?: number) => new ApiError(429, "too_many_attempts", { error: "too_many_attempts", ...(retryAfter !== undefined ? { details: { retryAfter } } : {}) }, retryAfter);
 		expect([loginErrorMessage(lim(45)), loginErrorMessage(lim(61)), loginErrorMessage(lim(undefined)), loginErrorMessage(new ApiError(401, "invalid_password")), formatWait(1), formatWait(60), formatWait(900)])
 			.toEqual(["Too many attempts. Try again in 45 seconds.", "Too many attempts. Try again in 2 minutes.", "Too many attempts. Try again later.", "Wrong password", "1 second", "1 minute", "15 minutes"]);
 	});

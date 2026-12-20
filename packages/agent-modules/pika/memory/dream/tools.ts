@@ -115,18 +115,22 @@ function explainCommit(error: unknown, changes: Change[], run: DreamRun, kept: n
 	const fail = (text: string, details: CommitDetails = {}) => failure([...before, text].join("\n\n"), { discarded, ...details });
 	if (!(error instanceof MemoryServerError)) return fail(`${errorText(error)} ${lost}`);
 	const { status, body } = error;
+	const details = isRecord(body.details) ? body.details : undefined;
 	const code = typeof body.error === "string" ? body.error : undefined;
 	if (status === 409 && code === "lease_lost") { run.stop("stopped", "lost its lease"); return fail(`lease_lost: this dream no longer holds its lease, so it ends now. ${lost}`); }
 	if (status === 409 && code === "revision_conflict") {
-		const note = isRecord(body.note) ? (body.note as unknown as Note) : undefined;
-		const index = typeof body.change === "number" ? body.change : undefined;
+		const note = isRecord(details?.note) ? (details.note as unknown as Note) : undefined;
+		const index = typeof details?.change === "number" ? details.change : undefined;
 		const change = index !== undefined ? changes[index] : undefined;
 		const which = change ? `change ${index! + 1} (${change.op}${change.id ? ` of note ${change.id}` : ""} at expected revision ${change.expectedRevision})` : "a change";
 		const current = note ? ` Note ${note.id} is at revision ${note.revision}; its current state:\n\n${formatNote(note)}\n\n` : " ";
 		return fail(`revision_conflict: ${which} no longer matches its note.${current}${lost} Merge with the current state, stage every change again with the current revisions, and commit again.`, note ? { note } : {});
 	}
-	if (status === 422) return fail(`${formatFull(body as FullAnswer).replace("Nothing was saved. ", "")} ${lost} Stage the changes again with fewer or shorter notes.`);
-	if (status === 400) return fail(`the pika server refused the commit (HTTP 400 bad_request): ${typeof body.message === "string" ? body.message : "no reason given"}. ${lost}`);
+	if (status === 422) return fail(`${formatFull((details ?? {}) as FullAnswer).replace("Nothing was saved. ", "")} ${lost} Stage the changes again with fewer or shorter notes.`);
+	if (status === 400) {
+		const reason = typeof body.message === "string" && body.message.trim() ? body.message.trim() : "no reason given";
+		return fail(`the pika server refused the commit (HTTP 400 bad_request): ${reason}. ${lost}`);
+	}
 	if (status === 404) return fail(`the pika server has no memory dream API (HTTP 404): it needs a newer pika. ${lost}`);
 	return fail(`${error.message} ${lost}`);
 }

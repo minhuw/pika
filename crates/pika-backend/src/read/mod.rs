@@ -62,7 +62,7 @@ pub use turns::{
     MAX_TURNS_PAGE_BYTES, PreparedTurnsStream, SpokesmanResponse, Turn, TurnsQuery, Updates,
     handle_session_turns, handle_session_turns_bytes, handle_session_turns_with_pin,
     handle_session_updates, handle_session_updates_bytes, handle_session_updates_with_pin,
-    prepare_session_turns_stream, prepare_session_updates_stream,
+    prepare_session_turns_stream, prepare_session_updates_stream, validate_turns_query,
 };
 pub use visitors::{VisitorViewRequest, handle_record_visitor_view, handle_visitor_origins};
 
@@ -76,7 +76,7 @@ pub struct ReadError {
     pub message: Option<String>,
     pub retry_after_secs: Option<u64>,
     pub busy_search: bool,
-    pub body: Option<Box<Value>>,
+    pub details: Option<Box<Value>>,
 }
 
 impl ReadError {
@@ -87,7 +87,7 @@ impl ReadError {
             message: None,
             retry_after_secs: None,
             busy_search: false,
-            body: None,
+            details: None,
         }
     }
 
@@ -98,18 +98,18 @@ impl ReadError {
             message: Some(message.into()),
             retry_after_secs: None,
             busy_search: false,
-            body: None,
+            details: None,
         }
     }
 
-    pub fn with_body(status: u16, error: &'static str, body: Value) -> Self {
+    pub fn with_details(status: u16, error: &'static str, details: Value) -> Self {
         Self {
             status,
             error,
             message: None,
             retry_after_secs: None,
             busy_search: false,
-            body: Some(Box::new(body)),
+            details: Some(Box::new(details)),
         }
     }
 
@@ -164,7 +164,7 @@ fn mem_pool_busy_read_err(msg: String) -> ReadError {
         message: Some(msg),
         retry_after_secs: Some(1),
         busy_search: false,
-        body: None,
+        details: Some(Box::new(serde_json::json!({ "retryable": true, "reason": "mem_pool_busy" }))),
     }
 }
 
@@ -183,11 +183,27 @@ pub fn map_read_core_error(err: &CoreError) -> ReadError {
             ReadError::with_message(503, "scope_limit_exceeded", msg.clone())
         }
         CoreError::NotFound(_) => ReadError::not_found(),
-        CoreError::PayloadTooLarge(msg) => ReadError::with_message(413, "too_large", msg.clone()),
-        CoreError::StorageInconsistency(msg) => {
-            ReadError::with_message(503, "storage_inconsistency", msg.clone())
+        CoreError::PayloadTooLarge(msg) => {
+            ReadError::with_message(413, "payload_too_large", msg.clone())
         }
+        CoreError::StorageInconsistency(msg) => ReadError {
+            details: Some(Box::new(serde_json::json!({ "retryable": false, "scope": "storage" }))),
+            ..ReadError::with_message(503, "storage_inconsistency", msg.clone())
+        },
         CoreError::BadRequest(msg) => ReadError::with_message(400, "bad_request", msg.clone()),
+        CoreError::BusySearch(msg) => ReadError {
+            status: 503,
+            error: "search_busy",
+            message: Some(msg.clone()),
+            retry_after_secs: Some(1),
+            busy_search: true,
+            details: Some(Box::new(serde_json::json!({ "retryable": true }))),
+        },
+        CoreError::CatalogRevConflict(msg) => ReadError {
+            retry_after_secs: Some(1),
+            details: Some(Box::new(serde_json::json!({ "retryable": true }))),
+            ..ReadError::with_message(503, "read_unavailable", msg.clone())
+        },
         CoreError::ServiceUnavailable(msg) | CoreError::Conflict(msg) => {
             ReadError::with_message(503, "read_unavailable", msg.clone())
         }
@@ -198,11 +214,11 @@ pub fn map_read_core_error(err: &CoreError) -> ReadError {
 }
 
 /// Context-aware `CoreError` → HTTP mapping for search (Native `read/search.rs` + Edge
-/// `handle_edge_search`, `RFC-009` §3.4 "Search Paths" column).
+/// `handle_edge_search`, `RFC-009` §3.4 "Search Paths" column & §6.2 #2).
 ///
-/// Search-index lock contention keeps `503 search_busy` + `Retry-After: 1`; `Conflict`
-/// (including `catalog_rev` retry exhaustion) and `ServiceUnavailable` stay
-/// `503 service_unavailable` (never `409`), `Conflict` adding `Retry-After: 1`.
+/// `BusySearch` maps to `503 search_busy` + `Retry-After: 1` (triggering `FlushHot`);
+/// exhausted `CatalogRevConflict` and `Conflict` map to `503 service_unavailable` + `Retry-After: 1`
+/// WITHOUT forcing `FlushHot`.
 pub fn map_search_core_error(err: &CoreError) -> ReadError {
     if is_search_busy(err) {
         return ReadError {
@@ -211,10 +227,23 @@ pub fn map_search_core_error(err: &CoreError) -> ReadError {
             message: Some(err.to_string()),
             retry_after_secs: Some(1),
             busy_search: true,
-            body: None,
+            details: Some(Box::new(serde_json::json!({ "retryable": true }))),
         };
     }
     match err {
+        CoreError::BusySearch(msg) => ReadError {
+            status: 503,
+            error: "search_busy",
+            message: Some(msg.clone()),
+            retry_after_secs: Some(1),
+            busy_search: true,
+            details: Some(Box::new(serde_json::json!({ "retryable": true }))),
+        },
+        CoreError::CatalogRevConflict(msg) => ReadError {
+            retry_after_secs: Some(1),
+            details: Some(Box::new(serde_json::json!({ "retryable": true }))),
+            ..ReadError::with_message(503, "service_unavailable", msg.clone())
+        },
         CoreError::MemPoolBusy(msg) => mem_pool_busy_read_err(msg.clone()),
         CoreError::ScopeLimitExceeded(msg) => {
             ReadError::with_message(503, "scope_limit_exceeded", msg.clone())
@@ -230,10 +259,13 @@ pub fn map_search_core_error(err: &CoreError) -> ReadError {
             ReadError::with_message(500, "internal_error", format!("{e:#}"))
         }
         CoreError::NotFound(msg) => ReadError::with_message(404, "not_found", msg.clone()),
-        CoreError::PayloadTooLarge(msg) => ReadError::with_message(413, "too_large", msg.clone()),
-        CoreError::StorageInconsistency(msg) => {
-            ReadError::with_message(503, "storage_inconsistency", msg.clone())
+        CoreError::PayloadTooLarge(msg) => {
+            ReadError::with_message(413, "payload_too_large", msg.clone())
         }
+        CoreError::StorageInconsistency(msg) => ReadError {
+            details: Some(Box::new(serde_json::json!({ "retryable": false, "scope": "storage" }))),
+            ..ReadError::with_message(503, "storage_inconsistency", msg.clone())
+        },
         CoreError::BadRequest(msg) => ReadError::with_message(400, "bad_request", msg.clone()),
     }
 }
@@ -493,7 +525,7 @@ mod error_mapping_tests {
             (
                 CoreError::PayloadTooLarge("big".into()),
                 413,
-                "too_large",
+                "payload_too_large",
                 None,
             ),
             (
@@ -572,7 +604,14 @@ mod error_mapping_tests {
                 false,
             ),
             (
-                CoreError::ServiceUnavailable("SearchBusy: hot backlog".into()),
+                CoreError::CatalogRevConflict("catalog_rev changed".into()),
+                503,
+                "service_unavailable",
+                Some(1),
+                false,
+            ),
+            (
+                CoreError::BusySearch("hot backlog".into()),
                 503,
                 "search_busy",
                 Some(1),

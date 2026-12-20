@@ -93,6 +93,10 @@ pub struct TurnsQuery {
     pub from: Option<i64>,
 }
 
+pub fn validate_turns_query(query: &TurnsQuery) -> Result<(), ReadError> {
+    parse_turns_query(query).map(|_| ())
+}
+
 pub(crate) fn parse_turns_query(query: &TurnsQuery) -> Result<(i64, Option<i64>), ReadError> {
     let has_cursor = query.cursor.as_deref().is_some_and(|s| !s.is_empty());
     if query.from.is_some() && has_cursor {

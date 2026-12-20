@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { ApiError, PikaApi } from "../src/lib/api";
+import { formatError } from "../src/components/messenger/helpers";
+import { ApiError, apiErrorCode, PikaApi } from "../src/lib/api";
 import { normalizeBase, readBasePath, withBase } from "../src/lib/base";
 import { deviceLabel, deviceOptions, isValidDeviceName, shortUserAgent } from "../src/lib/devices";
+import { isRelayDisabled } from "../src/lib/relay";
 import { jsonResponse } from "./support/workspace";
 
 const okFetch = (body: unknown = { items: [] }) => vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => jsonResponse(body));
@@ -63,17 +65,32 @@ describe("PikaApi", () => {
 			String(input), init?.method ?? "GET", init?.body === undefined ? undefined : JSON.parse(String(init.body)), (init?.headers as Record<string, string> | undefined)?.["Content-Type"],
 		])).toEqual(cases.map(([, path, method = "GET", body]) => [`/pika/api/v1/${path}`, method, body, body === undefined ? undefined : "application/json"]));
 	});
-	it("reads a 429's wait from the body, or from Retry-After", async () => {
-		const limited = (body: unknown, headers: Record<string, string> = {}) => new PikaApi("/", (async () => new Response(JSON.stringify(body), { status: 429, headers })) as typeof fetch);
-		const fromBody = await limited({ error: "too_many_attempts", retryAfter: 120 }).login("x").catch((e: unknown) => e);
-		const fromHeader = await limited({ error: "too_many_attempts" }, { "Retry-After": "30" }).login("x").catch((e: unknown) => e);
+	it("reads a 429/503 wait from details.retryAfter or Retry-After, ignoring blank headers", async () => {
+		const respond = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+			new PikaApi("/", (async () => new Response(JSON.stringify(body), { status, headers })) as typeof fetch);
+		const fromBody = await respond(429, { error: "too_many_attempts", details: { retryAfter: 120 } }).login("x").catch((e: unknown) => e);
+		const fromHeader = await respond(429, { error: "too_many_attempts" }, { "Retry-After": "30" }).login("x").catch((e: unknown) => e);
+		const from503 = await respond(503, { error: "search_busy", details: { retryable: true } }, { "Retry-After": "1" }).me().catch((e: unknown) => e);
+		const blankHeader = await respond(503, { error: "search_busy" }, { "Retry-After": "   " }).me().catch((e: unknown) => e);
 		expect(fromBody).toBeInstanceOf(ApiError);
-		expect([fromBody, (fromHeader as ApiError).retryAfter]).toEqual([expect.objectContaining({ message: "too_many_attempts", retryAfter: 120 }), 30]);
+		expect([
+			fromBody,
+			(fromHeader as ApiError).retryAfter,
+			(from503 as ApiError).retryAfter,
+			(blankHeader as ApiError).retryAfter,
+		]).toEqual([expect.objectContaining({ message: "too_many_attempts", retryAfter: 120 }), 30, 1, undefined]);
 	});
 	it("throws ApiError with the status and server error", async () => {
 		const error = await new PikaApi("/", (async () => jsonResponse({ error: "not found" }, 404)) as typeof fetch).session("missing").catch((e: unknown) => e);
 		expect(error).toBeInstanceOf(ApiError);
 		expect(error).toMatchObject({ status: 404, message: "not found" });
+	});
+	it("parses canonical Step 4B ApiError codes for relay 413 too_large and relay_disabled", () => {
+		const relayTooLarge = new ApiError(413, "too_large", { error: "too_large", message: "message exceeds 32 KiB" });
+		expect(apiErrorCode(relayTooLarge)).toBe("too_large");
+		expect(formatError(relayTooLarge)).toBe("The message is too long: the limit is 32 KiB.");
+		const relayOff = new ApiError(404, "relay off", { error: "relay_disabled" });
+		expect(isRelayDisabled(relayOff)).toBe(true);
 	});
 });
 

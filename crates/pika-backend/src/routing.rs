@@ -5,15 +5,21 @@
 
 use crate::ui;
 
+/// Trims trailing `/` characters while preserving `"/"` for root and internal `//` segments.
+pub fn normalize_path(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() { "/" } else { trimmed }
+}
+
 pub fn is_internal_route(rel_path: &str) -> bool {
-    let trimmed = rel_path.trim_start_matches('/');
+    let trimmed = normalize_path(rel_path).trim_start_matches('/');
     trimmed == "__internal" || trimmed.starts_with("__internal/")
 }
 
 /// Returns `true` for the secret-authenticated Cloudflare Tail Worker ingest route
 /// (`POST /__internal/tail-ingest`, RFC-006 §5.5).
 pub fn is_tail_ingest_route(rel_path: &str) -> bool {
-    rel_path.trim_start_matches('/') == "__internal/tail-ingest"
+    normalize_path(rel_path).trim_start_matches('/') == "__internal/tail-ingest"
 }
 
 /// Canonical relative route path for the 3-tier cached Model Catalog API.
@@ -92,10 +98,10 @@ pub fn resolve_worker_request(
             None => (rest, "/"),
         };
         let uid = strict_percent_decode_uid(raw_uid)?;
-        let rel = if tail.is_empty() { "/" } else { tail };
+        let rel = normalize_path(if tail.is_empty() { "/" } else { tail });
         (uid, rel.to_owned(), true)
     } else {
-        let rel = if stripped.is_empty() { "/" } else { stripped };
+        let rel = normalize_path(if stripped.is_empty() { "/" } else { stripped });
         let default_uid = if single_user.trim().is_empty() {
             pika_core::DEFAULT_UID
         } else {

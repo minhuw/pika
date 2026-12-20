@@ -34,9 +34,11 @@ pub const DO_MAX_PRICED_PLAN_RPC_BYTES: usize = 448 * 1024;
 pub const DO_MAX_SQL_LIMIT: usize = 500;
 
 pub use auth::{
-    AuthNodeReq, AuthNodeResp, AuthOwnerReq, AuthOwnerResp, BulkReadRoute, RegisterIntentsReq,
-    do_auth_node, do_auth_owner, do_register_intents, is_bulk_ingest_route, is_bulk_read_subpath,
-    parse_bulk_read_route, parse_query_map, validate_bulk_auth_config,
+    AuthNodeReq, AuthNodeResp, AuthOwnerReq, AuthOwnerResp, BulkReadRoute,
+    PREFLIGHT_ALLOWLIST_HEADERS, PreflightRpcReq, PreflightRpcResp, PreflightShortCircuit,
+    RegisterIntentsReq, do_auth_node, do_auth_owner, do_preflight, do_register_intents,
+    filter_preflight_headers, is_bulk_ingest_route, is_bulk_read_subpath, parse_bulk_read_route,
+    parse_query_map, validate_bulk_auth_config,
 };
 pub(crate) use common::json_serialized_len;
 pub use common::NoObjects;

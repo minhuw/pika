@@ -57,7 +57,7 @@ fn non_empty(s: Option<&str>) -> Option<&str> {
 
 #[inline]
 pub fn is_search_busy(err: &CoreError) -> bool {
-    matches!(err, CoreError::ServiceUnavailable(msg) if msg.starts_with("SearchBusy"))
+    matches!(err, CoreError::BusySearch(_))
 }
 
 /// Maps missing (`.pix`/`.ppos`/`.pdc` `NotFound`) or corrupt (codec `BadRequest`) index object
@@ -160,8 +160,9 @@ pub fn parse_search_request(params: &SearchRequestParams<'_>) -> CoreResult<Sear
     if exclude.is_some() && group != GroupMode::Session {
         return Err(CoreError::BadRequest("exclude needs group=session".into()));
     }
-    let prefix = match non_empty(params.prefix) {
-        None | Some("false") | Some("0") => false,
+    let prefix = match params.prefix {
+        None => false,
+        Some("false") | Some("0") => false,
         Some("true") | Some("1") => true,
         Some(_) => return Err(CoreError::BadRequest("prefix must be true or false".into())),
     };
@@ -734,8 +735,8 @@ pub fn begin_search(
             let elapsed_ms = u64::try_from(clock.now_ms().saturating_sub(start_ms).max(0))
                 .unwrap_or(u64::MAX);
             if scanned_bytes > cfg.hot_scan_budget_bytes || elapsed_ms > cfg.hot_scan_budget_ms {
-                return Err(CoreError::ServiceUnavailable(
-                    "SearchBusy: hot scan budget exceeded, flush scheduled".into(),
+                return Err(CoreError::BusySearch(
+                    "hot scan budget exceeded, flush scheduled".into(),
                 ));
             }
 
@@ -793,8 +794,8 @@ pub fn begin_search(
                 if entry.rules_ver < redact::RULES_VERSION {
                     let next_json = hot_json_bytes.saturating_add(entry_json_bytes());
                     if next_json > MAX_SEARCH_PLAN_HOT_JSON_BYTES {
-                        return Err(CoreError::ServiceUnavailable(
-                            "SearchBusy: hot scan JSON budget exceeded, flush scheduled".into(),
+                        return Err(CoreError::BusySearch(
+                            "hot scan JSON budget exceeded, flush scheduled".into(),
                         ));
                     }
                     hot_json_bytes = next_json;
@@ -804,8 +805,8 @@ pub fn begin_search(
             }
             let next_json = hot_json_bytes.saturating_add(entry_json_bytes());
             if next_json > MAX_SEARCH_PLAN_HOT_JSON_BYTES {
-                return Err(CoreError::ServiceUnavailable(
-                    "SearchBusy: hot scan JSON budget exceeded, flush scheduled".into(),
+                return Err(CoreError::BusySearch(
+                    "hot scan JSON budget exceeded, flush scheduled".into(),
                 ));
             }
             hot_json_bytes = next_json;
@@ -2562,7 +2563,7 @@ pub fn resolve_groups_compact(
 ) -> CoreResult<ResolveGroupsOutput> {
     let current_rev = catalog::get_u64_setting(r, SETTING_CATALOG_REV)?.unwrap_or(0);
     if current_rev != input.catalog_rev {
-        return Err(CoreError::Conflict("catalog_rev changed".into()));
+        return Err(CoreError::CatalogRevConflict("catalog_rev changed".into()));
     }
 
     if input.req.group == GroupMode::Entry {
@@ -3142,7 +3143,7 @@ pub async fn run_search_with_catalog<C: SearchCatalog, O: Objects, Z: ZstdCodec>
             let resolve_in = ResolveGroupsInput::from_plan_window(&plan, &window);
             let (groups, mut picks) = match catalog.resolve_groups(&resolve_in).await {
                 Ok(out) => out.materialize(&window)?,
-                Err(CoreError::Conflict(_)) if attempts < 4 => continue 'retry,
+                Err(CoreError::CatalogRevConflict(_)) if attempts < 4 => continue 'retry,
                 Err(e) => return Err(e),
             };
             if let ProjectionPlan::Entries { ref mut limit, .. } = picks {

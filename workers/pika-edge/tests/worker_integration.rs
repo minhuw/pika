@@ -532,7 +532,7 @@ async fn group4_memory_crud_search_and_dream_leases() {
         .await;
     assert_eq!(conflict.status, 409);
     assert_eq!(json_body(&conflict)["error"], "dream_busy");
-    assert!(json_body(&conflict)["expiresAt"].is_string());
+    assert!(json_body(&conflict)["details"]["expiresAt"].is_string());
 
     let renew = h.post_json(&format!("/api/node/agent/memory/dream/{lease_id}/renew"), auth_h(), json!({})).await;
     assert_eq!(renew.status, 200);
@@ -635,7 +635,7 @@ async fn group4_memory_crud_search_and_dream_leases() {
     let conflict_rev = h.post_json(&format!("/api/v1/memory/batches/{b2_id}/revert"), vec![], json!({})).await;
     assert_eq!(conflict_rev.status, 409);
     assert_eq!(json_body(&conflict_rev)["error"], "revert_conflict");
-    assert_eq!(json_body(&conflict_rev)["notes"], json!([n2_id]));
+    assert_eq!(json_body(&conflict_rev)["details"]["notes"], json!([n2_id]));
 }
 
 // =========================================================================
@@ -1422,8 +1422,8 @@ async fn group11_tier5_worker_adversarial_regressions() {
             .await;
         if r.status == 422 {
             let b = json_body(&r);
-            assert_eq!((&b["error"], &b["budget"], &b["limitBytes"], &b["limitLines"]), (&json!("memory_full"), &json!("per_scope"), &json!(8192), &json!(200)));
-            assert_eq!(b["project"]["key"], budget_proj_key);
+            assert_eq!((&b["error"], &b["details"]["budget"], &b["details"]["limitBytes"], &b["details"]["limitLines"]), (&json!("memory_full"), &json!("per_scope"), &json!(8192), &json!(200)));
+            assert_eq!(b["details"]["project"]["key"], budget_proj_key);
             overflow_hit = true;
             break;
         }

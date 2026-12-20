@@ -22,7 +22,7 @@ describe("the idle trigger", () => {
 		const h = await env.start(); fakeTimers(); await h.run("one"); await vi.advanceTimersByTimeAsync(2 * MINUTE); await env.waitLease();
 	});
 	it("ends quietly on dream_not_due and does not ask again until the next agent_settled", async () => {
-		env.serve({ lease: { status: 409, body: { error: "dream_not_due", reason: "cooldown", retryAt: "2026-11-08T14:00:00Z" } } });
+		env.serve({ lease: { status: 409, body: { error: "dream_not_due", details: { reason: "cooldown", retryAt: "2026-11-08T14:00:00Z" } } } });
 		const h = await env.start(); fakeTimers(); await h.run("one"); await vi.advanceTimersByTimeAsync(20 * MINUTE); await env.waitLease();
 		await advance(120 * MINUTE); expect([env.leases().length, env.spawner.children, env.ui.notes, env.ui.status()]).toEqual([1, [], [], undefined]);
 	});
@@ -86,7 +86,7 @@ describe("/memory", () => {
 	});
 	it("dream says why no dream starts", async () => {
 		const h = await env.start();
-		env.serve({ lease: { status: 409, body: { error: "dream_busy", expiresAt: "2026-11-08T10:15:00Z" } } });
+		env.serve({ lease: { status: 409, body: { error: "dream_busy", details: { expiresAt: "2026-11-08T10:15:00Z" } } } });
 		await env.cmd("dream", h); expect(env.lastNote).toEqual({ message: "pika memory: no dream: another dream holds this project's lease until 2026-11-08T10:15:00Z.", type: "warning" });
 		env.workspace.disableDaemon();
 		await env.cmd("dream", h); expect(env.lastMsg).toBe("pika memory: no dream: pika is not connected to a server.");

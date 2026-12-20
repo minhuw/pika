@@ -49,7 +49,7 @@ describe("daemon dream preemption", () => {
 describe("the next dream, in-memory sessions, and ! commands", () => {
 	it("asked for right after one stopped, waits for that one's release instead of finding its lease busy", async () => {
 		let held = false;
-		env.pika.routes.set("POST memory/dream/lease", (req) => held ? { status: 409, body: { error: "dream_busy", expiresAt: "2026-11-08T10:15:00Z" } } : (held = true, { body: { lease: lease({ mode: (req.body as { mode: "auto" | "manual" }).mode }), sessions: [] } }));
+		env.pika.routes.set("POST memory/dream/lease", (req) => held ? { status: 409, body: { error: "dream_busy", details: { expiresAt: "2026-11-08T10:15:00Z" } } } : (held = true, { body: { lease: lease({ mode: (req.body as { mode: "auto" | "manual" }).mode }), sessions: [] } }));
 		env.pika.routes.set(`POST memory/dream/${LEASE_ID}/release`, () => { setTimeout(() => { held = false; }, 290); return { delayMs: 300, body: {} }; });
 		const spawner = fakeSpawner();
 		const h = await env.start();

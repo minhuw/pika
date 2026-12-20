@@ -1,7 +1,7 @@
 // Relay on the web: availability, the shared queries, and labels for sessions and messages (docs/RELAY.md).
 import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { useEffect } from "react";
-import { ApiError, useApi } from "./api";
+import { ApiError, apiErrorCode, useApi } from "./api";
 import { deviceLabel } from "./devices";
 import { formatDuration } from "./format";
 import { useNow } from "./hooks";
@@ -35,7 +35,7 @@ export type RelayAvailability = "loading" | "error" | "on" | "off";
 
 /** A 404 `relay_disabled`, which every relay route answers when relay is off. */
 export function isRelayDisabled(error: unknown): boolean {
-	return error instanceof ApiError && error.status === 404 && error.message === "relay_disabled";
+	return error instanceof ApiError && error.status === 404 && apiErrorCode(error) === "relay_disabled";
 }
 
 export function relayAvailability(health: UseQueryResult<Health>, ...errors: unknown[]): RelayAvailability {
@@ -117,6 +117,9 @@ const REASONS: Record<string, { short: string; long: string }> = {
 	managed_room: { short: "managed room", long: "This room is managed automatically by Pika and cannot be edited or deleted directly." },
 	reserved_room_prefix: { short: "reserved prefix", long: "Room names starting with ws- or proj- are reserved for managed Workspace and Project rooms." },
 	room_archived: { short: "archived room", long: "This project room is archived and read-only until peer agents become active again." },
+	room_full: { short: "room full", long: "This room has reached its member limit." },
+	empty_message: { short: "empty message", long: "The message cannot be empty." },
+	invalid_room_name: { short: "invalid room name", long: "That room name is not valid." },
 	workspace_limit_reached: { short: "limit reached", long: "Workspace limit reached (200 maximum). Delete an unused Workspace before creating another." },
 };
 

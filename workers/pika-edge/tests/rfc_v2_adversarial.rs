@@ -153,7 +153,8 @@ async fn adversarial_20_concurrent_mem_pool_shedding_503() {
         .await;
     assert_eq!(shed_resp.status, 503);
     assert_eq!(shed_resp.header("retry-after"), Some("1"));
-    assert_eq!(json_body(&shed_resp)["reason"], "mem_pool_busy");
+    assert_eq!(json_body(&shed_resp)["error"], "mem_pool_busy");
+    assert_eq!(json_body(&shed_resp)["details"]["reason"], "mem_pool_busy");
 
     drop(held);
     let tel = json_body(&h.get("/api/v1/telemetry?days=7").await);

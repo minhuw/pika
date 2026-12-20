@@ -81,6 +81,16 @@ jobs:
         with:
           workspaces: workers/pika-edge
 
+      - name: Assert single matchit 0.7.x in worker Cargo.lock
+        run: |
+          count=$(grep -c '^name = "matchit"$' workers/pika-edge/Cargo.lock)
+          test "$count" -eq 1 || { echo "expected exactly 1 matchit entry in workers/pika-edge/Cargo.lock, got $count"; exit 1; }
+          ver=$(awk '/^name = "matchit"$/{getline; gsub(/"/, "", $3); print $3}' workers/pika-edge/Cargo.lock)
+          case "$ver" in
+            0.7.*) echo "verified single matchit $ver in workers/pika-edge/Cargo.lock" ;;
+            *) echo "expected matchit 0.7.x in workers/pika-edge/Cargo.lock, got $ver"; exit 1 ;;
+          esac
+
       - name: Run worker host tests
         run: cargo test --locked --manifest-path workers/pika-edge/Cargo.toml
 

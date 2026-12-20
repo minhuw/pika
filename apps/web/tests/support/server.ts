@@ -88,6 +88,7 @@ const RELAY_EVENTS_MAX = 500;
 /** The HTTP status of a refused web send. */
 function relayRejectionStatus(reason: string): number {
 	if (reason === "rate_limited" || reason === "mailbox_full") return 429;
+	if (reason === "too_large") return 413;
 	if (reason === "unknown_room") return 404;
 	return reason === "not_member" ? 403 : 400;
 }
@@ -442,7 +443,7 @@ export function createFakeServer({
 			});
 		}
 		const conflicts = [...touched].filter(([id, { last }]) => stored.notes.find((note) => note.id === id)?.revision !== last).map(([id]) => id);
-		if (conflicts.length) return json(409, { error: "revert_conflict", notes: conflicts });
+		if (conflicts.length) return json(409, { error: "revert_conflict", details: { notes: conflicts } });
 		const now = new Date().toISOString();
 		for (const [id, { first, created }] of touched) {
 			const note = stored.notes.find((item) => item.id === id)!;
@@ -533,7 +534,7 @@ export function createFakeServer({
 		}
 		if (parts[0] === "login" && method === "POST") {
 			if (state.failedLogins >= LOGIN_FAILURES) {
-				return json(429, { error: "too_many_attempts", retryAfter: loginRetryAfter }, { "Retry-After": String(loginRetryAfter) });
+				return json(429, { error: "too_many_attempts", details: { retryAfter: loginRetryAfter } }, { "Retry-After": String(loginRetryAfter) });
 			}
 			if (password !== undefined && (body as { password?: string }).password !== password) {
 				state.failedLogins += 1;

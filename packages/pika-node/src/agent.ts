@@ -1830,7 +1830,7 @@ export class AgentManager {
 		}
 		if (enrichedQuery) {
 			for (const [k, v] of Object.entries(enrichedQuery)) {
-				if (v !== undefined) url.searchParams.set(k, String(v));
+				if (v !== undefined && v !== "") url.searchParams.set(k, String(v));
 			}
 		}
 

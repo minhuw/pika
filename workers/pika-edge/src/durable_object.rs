@@ -4,27 +4,32 @@ pub use pika_backend::maintenance::*;
 mod wasm_do {
     use std::sync::Arc;
 
+    use pika_backend::ApiError;
     use pika_backend::auth::{
         AuthError, IceServersResponse, TurnHttpClient, cloudflare_turn_url,
         parse_cloudflare_turn_response,
     };
-    use pika_backend::handlers::{DispatchEffects, HandlerContext, ingest_core_err_json};
+    use pika_backend::handlers::{
+        DispatchEffects, HandlerContext, PreflightOutcome, PreflightRequest,
+        handle_http_request_preflighted, ingest_core_err_api, preflight_http_request,
+    };
     use pika_backend::jobs::JobMessage;
     use pika_backend::platform::{
         DO_MAX_COMMIT_BATCH_BYTES, DO_MAX_CONTROL_RPC_BYTES, DO_MAX_JOB_COMMIT_RPC_BYTES,
         IsolateCaps,
     };
+    use pika_backend::route_table::RouteId;
     use pika_backend::split_rpc::{
-        AuthNodeReq, AuthOwnerReq, CompactTombstonesPageReq, HerderRunDocReq,
-        HerderRunPageReq, HerderRunPlanReq, IngestHeadsReq, IngestHeadsRpcOutcome,
-        JobCommitRpcReq, NoObjects, ReadPinPageOutcome, ReadPinPageReq, ReadPinRpcReq,
-        ReadSealedFallbackReq, ReadTailChunkReq, RegisterIntentsReq, SearchPlanRpcOutcome,
-        SearchPlanRpcReq, SearchResolveRpcReq, SessionReadPlanReq, StreamDeletedReq,
-        do_acquire_read_pin, do_auth_node, do_auth_owner, do_commit_batch,
-        do_compact_tombstones_page, do_herder_run_doc, do_herder_run_page, do_herder_run_plan,
-        do_ingest_heads_budgeted, do_job_begin, do_job_commit, do_read_pin_page,
-        do_read_sealed_fallback, do_read_tail_chunk, do_register_intents,
-        do_search_plan_budgeted, do_search_resolve, do_session_read_plan, do_stream_deleted,
+        AuthNodeReq, AuthOwnerReq, CompactTombstonesPageReq, HerderRunDocReq, HerderRunPageReq,
+        HerderRunPlanReq, IngestHeadsReq, IngestHeadsRpcOutcome, JobCommitRpcReq, NoObjects,
+        PreflightRpcReq, ReadPinPageOutcome, ReadPinPageReq, ReadPinRpcReq, ReadSealedFallbackReq,
+        ReadTailChunkReq, RegisterIntentsReq, SearchPlanRpcOutcome, SearchPlanRpcReq,
+        SearchResolveRpcReq, SessionReadPlanReq, StreamDeletedReq, do_acquire_read_pin,
+        do_auth_node, do_auth_owner, do_commit_batch, do_compact_tombstones_page,
+        do_herder_run_doc, do_herder_run_page, do_herder_run_plan, do_ingest_heads_budgeted,
+        do_job_begin, do_job_commit, do_preflight, do_read_pin_page, do_read_sealed_fallback,
+        do_read_tail_chunk, do_register_intents, do_search_plan_budgeted, do_search_resolve,
+        do_session_read_plan, do_stream_deleted,
     };
     use pika_backend::telemetry_api::TelemetryState;
     use pika_backend::ws_hub::{
@@ -96,8 +101,19 @@ mod wasm_do {
         )
     }
 
+    fn api_err_response(api: ApiError) -> Result<Response> {
+        let status = api.status;
+        let bytes = serde_json::to_vec(&api)
+            .map_err(|e| worker::Error::RustError(format!("serialize api error: {e}")))?;
+        let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
+        for (k, v) in api.headers {
+            headers.push((k, v));
+        }
+        streamed_response(status, headers, bytes)
+    }
+
     fn json_err(status: u16, error: impl Into<String>) -> Result<Response> {
-        json_response(status, &serde_json::json!({ "error": error.into() }))
+        api_err_response(ApiError::new(status, error))
     }
 
     fn body_read_err(code: u16) -> Result<Response> {
@@ -111,7 +127,7 @@ mod wasm_do {
     fn core_rpc<T: pika_backend::serde::Serialize>(res: pika_core::CoreResult<T>) -> Result<Response> {
         match res {
             Ok(resp) => json_response(200, &resp),
-            Err(e) => json_err(e.http_status(), e.to_string()),
+            Err(e) => api_err_response(ApiError::from_core_for_do_rpc(&e)),
         }
     }
 
@@ -128,7 +144,7 @@ mod wasm_do {
         ($res:expr) => {
             match $res {
                 Ok(resp) => json_response(200, &resp),
-                Err(e) => json_err(e.status, e.error),
+                Err(e) => api_err_response(ApiError::from(e)),
             }
         };
     }
@@ -245,6 +261,7 @@ mod wasm_do {
         async fn handle_internal_rpc(
             &self,
             path: &str,
+            uid: &str,
             req: &mut Request,
             meta: &CountedMeta<'_, DoMeta>,
         ) -> Result<Response> {
@@ -264,6 +281,12 @@ mod wasm_do {
             let prices = PriceTable::default();
 
             match path {
+                "/__internal/preflight" => {
+                    let parsed: PreflightRpcReq = parse_rpc!(&body);
+                    let worker_cfg = crate::worker_config_from_env(&self.env);
+                    let resp = do_preflight(&worker_cfg, meta, &clock, uid, &parsed);
+                    json_response(200, &resp)
+                }
                 "/__internal/auth-node" => {
                     let parsed: AuthNodeReq = parse_rpc!(&body);
                     status_rpc!(do_auth_node(meta, &parsed))
@@ -288,37 +311,26 @@ mod wasm_do {
                         Ok(IngestHeadsRpcOutcome::SplitRequired {
                             max_plan_bytes,
                             fit_count,
-                        }) => json_response(
-                            413,
-                            &serde_json::json!({
-                                "error": "plan_split_required",
-                                "maxPlanBytes": max_plan_bytes,
-                                "fitCount": fit_count,
-                                "details": {
+                        }) => api_err_response(
+                            ApiError::new(413, "plan_split_required").with_details(
+                                serde_json::json!({
                                     "maxPlanBytes": max_plan_bytes,
                                     "fitCount": fit_count,
-                                }
-                            }),
+                                }),
+                            ),
                         ),
                         Ok(IngestHeadsRpcOutcome::OverlapTooFragmented {
                             key,
                             max_plan_bytes,
-                        }) => json_response(
-                            413,
-                            &serde_json::json!({
-                                "error": "overlap_too_fragmented",
-                                "key": key,
-                                "maxPlanBytes": max_plan_bytes,
-                                "details": {
+                        }) => api_err_response(
+                            ApiError::new(413, "overlap_too_fragmented").with_details(
+                                serde_json::json!({
                                     "key": key,
                                     "maxPlanBytes": max_plan_bytes,
-                                }
-                            }),
+                                }),
+                            ),
                         ),
-                        Err(e) => {
-                            let (status, payload) = ingest_core_err_json(&e);
-                            json_response(status, &payload)
-                        }
+                        Err(e) => api_err_response(ingest_core_err_api(&e)),
                     }
                 }
                 "/__internal/commit-batch" => {
@@ -337,7 +349,7 @@ mod wasm_do {
                             self.flush_effects(effects).await;
                             json_response(200, &resp)
                         }
-                        Err(e) => json_err(e.http_status(), e.to_string()),
+                        Err(e) => api_err_response(ingest_core_err_api(&e)),
                     }
                 }
                 "/__internal/read-pin" => {
@@ -349,7 +361,7 @@ mod wasm_do {
                     match do_read_pin_page(&engine_cfg, meta, &parsed) {
                         Ok(ReadPinPageOutcome::Page(page)) => json_response(200, &page),
                         Ok(ReadPinPageOutcome::PinStale) => json_err(409, "pin_stale"),
-                        Err(e) => json_err(e.http_status(), e.to_string()),
+                        Err(e) => api_err_response(ApiError::from_core_for_do_rpc(&e)),
                     }
                 }
                 "/__internal/read-tail-chunk" => {
@@ -381,7 +393,7 @@ mod wasm_do {
                             doc.into_bytes(),
                         ),
                         Ok(None) => json_err(404, "not_found"),
-                        Err(e) => json_err(e.status, e.error),
+                        Err(e) => api_err_response(ApiError::from(e)),
                     }
                 }
                 "/__internal/search-plan" => {
@@ -402,7 +414,9 @@ mod wasm_do {
                             ));
                             effects.schedule_alarm_ms = Some(now);
                             self.flush_effects(effects).await;
-                            json_err(503, "SearchBusy: hot scan budget exceeded, flush scheduled")
+                            api_err_response(ApiError::search_busy(Some(
+                                "hot scan budget exceeded, flush scheduled",
+                            )))
                         }
                         Ok(SearchPlanRpcOutcome::CompactRequired) => {
                             let now = clock.now_ms();
@@ -416,9 +430,13 @@ mod wasm_do {
                             ));
                             effects.schedule_alarm_ms = Some(now);
                             self.flush_effects(effects).await;
-                            json_err(503, "service_unavailable")
+                            api_err_response(
+                                ApiError::new(503, "service_unavailable").with_message(
+                                    "search plan exceeds RPC budget; compaction scheduled",
+                                ),
+                            )
                         }
-                        Err(e) => json_err(e.http_status(), e.to_string()),
+                        Err(e) => api_err_response(ApiError::from_core_for_do_rpc(&e)),
                     }
                 }
                 "/__internal/search-resolve" => {
@@ -443,7 +461,7 @@ mod wasm_do {
                             }
                             json_response(200, &resp)
                         }
-                        Err(e) => json_err(e.http_status(), e.to_string()),
+                        Err(e) => api_err_response(ApiError::from_core_for_do_rpc(&e)),
                     }
                 }
                 "/__internal/compact-tombstones-page" => {
@@ -459,7 +477,7 @@ mod wasm_do {
                             }
                             json_response(200, &resp)
                         }
-                        Err(e) => json_err(e.http_status(), e.to_string()),
+                        Err(e) => api_err_response(ApiError::from_core_for_do_rpc(&e)),
                     }
                 }
                 _ => json_err(404, "not_found"),
@@ -555,9 +573,11 @@ mod wasm_do {
             let query = url.query().unwrap_or("").to_owned();
 
             // Internal Worker/Queue -> DO split RPCs (never exposed externally; EdgeWorker strips header).
+            // Normalize trailing slash so root-mount `POST /__internal/tail-ingest/` matches Native (`RFC-009` §6.2 #1).
+            let path_norm = pika_backend::routing::normalize_path(&path);
             if req.method() == Method::Post
-                && path.starts_with("/__internal/")
-                && path != "/__internal/tail-ingest"
+                && path_norm.starts_with("/__internal/")
+                && path_norm != "/__internal/tail-ingest"
             {
                 if req.headers().get(HEADER_INTERNAL_JOB)?.as_deref()
                     != Some(INTERNAL_JOB_HEADER_VALUE)
@@ -565,12 +585,14 @@ mod wasm_do {
                     self.finish_do_event(start_ms, "control", Some(counters.as_ref()));
                     return json_err(404, "not_found");
                 }
-                let trigger = if path == "/__internal/commit-batch" {
+                let trigger = if path_norm == "/__internal/commit-batch" {
                     "ingest"
                 } else {
                     "control"
                 };
-                let resp = self.handle_internal_rpc(&path, &mut req, &counted_meta).await;
+                let resp = self
+                    .handle_internal_rpc(path_norm, &uid, &mut req, &counted_meta)
+                    .await;
                 self.finish_do_event(start_ms, trigger, Some(counters.as_ref()));
                 return resp;
             }
@@ -588,42 +610,73 @@ mod wasm_do {
                 &worker_cfg.single_user,
             ) {
                 Ok(r) => r.rel_path,
-                Err(_) => path.clone(),
+                Err(_) => pika_backend::routing::normalize_path(&path).to_owned(),
             };
 
             let mut hdrs = Vec::new();
             for (k, v) in req.headers().entries() {
                 hdrs.push((k, v));
             }
-            let is_ws = hdrs.iter().any(|(k, v)| {
-                k.eq_ignore_ascii_case("upgrade") && v.trim().eq_ignore_ascii_case("websocket")
-            });
-            // RFC-007 §3.2: Hard <= 1 MiB cap on DO control RPCs (bulk bodies never enter PikaDO).
-            let body = if is_ws || matches!(req.method(), Method::Get | Method::Head) {
-                Vec::new()
-            } else {
-                match read_request_bounded(&mut req, DO_MAX_CONTROL_RPC_BYTES).await {
-                    Ok(b) => b,
-                    Err(code) => {
-                        self.finish_do_event(start_ms, "control", Some(counters.as_ref()));
-                        return body_read_err(code);
+            let method_str = req.method().to_string();
+            let url_scheme = url.scheme().to_owned();
+            // RFC-009 §6.2 #4: Restrict WebSocket upgrade handling strictly to GET on
+            // `/api/node/ws` or `/api/v1/node/connect` (closing body-cap bypass on POST + Upgrade).
+            let is_ws = req.method() == Method::Get
+                && matches!(rel_path.as_str(), "/api/node/ws" | "/api/v1/node/connect")
+                && hdrs.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("upgrade") && v.trim().eq_ignore_ascii_case("websocket")
+                });
+
+            let clock = WasmClock;
+            // Pre-body Stage 1-3 preflight before buffering/rejecting oversized bodies (`RFC-009` §6.2 #4).
+            let preflight_req = PreflightRequest {
+                method: &method_str,
+                rel_path: &rel_path,
+                query: &query,
+                headers: &hdrs,
+                url_scheme: &url_scheme,
+                explicit_user_mount: explicit_mount,
+                peer_ip: None,
+            };
+            let preflight =
+                preflight_http_request(&worker_cfg, &counted_meta, &clock, &uid, &preflight_req);
+
+            let body = match &preflight {
+                PreflightOutcome::ShortCircuit(_) | PreflightOutcome::UiFallback => Vec::new(),
+                PreflightOutcome::Proceed(passed) => {
+                    if is_ws
+                        || matches!(req.method(), Method::Get | Method::Head | Method::Options)
+                    {
+                        Vec::new()
+                    } else {
+                        let max_bytes = if passed.route.id == RouteId::PublicWebhook {
+                            pika_backend::bots::MAX_WEBHOOK_BODY_BYTES
+                        } else {
+                            DO_MAX_CONTROL_RPC_BYTES
+                        };
+                        match read_request_bounded(&mut req, max_bytes).await {
+                            Ok(b) => b,
+                            Err(code) => {
+                                self.finish_do_event(start_ms, "control", Some(counters.as_ref()));
+                                return body_read_err(code);
+                            }
+                        }
                     }
                 }
             };
 
             let http_req = crate::handlers::HttpRequest {
-                method: req.method().to_string(),
+                method: method_str,
                 rel_path,
                 query,
                 headers: hdrs,
                 body,
-                url_scheme: url.scheme().to_owned(),
+                url_scheme,
                 explicit_user_mount: explicit_mount,
                 peer_ip: None,
             };
 
             let engine_cfg = EngineConfig::default();
-            let clock = WasmClock;
             let id_gen = WasmIdGen::default();
             let codec = StructuredZstdCodec;
             let prices = PriceTable::default();
@@ -639,7 +692,7 @@ mod wasm_do {
                 model_catalog: None,
             };
 
-            let (resp, effects) = crate::handlers::handle_http_request_with_ctx(
+            let (resp, effects) = handle_http_request_preflighted(
                 &worker_cfg,
                 &engine_cfg,
                 &counted_meta,
@@ -654,6 +707,7 @@ mod wasm_do {
                 &ctx,
                 &uid,
                 &http_req,
+                preflight,
             )
             .await;
 

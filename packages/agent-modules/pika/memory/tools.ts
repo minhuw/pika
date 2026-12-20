@@ -112,12 +112,16 @@ async function explain(
 ): Promise<AgentToolResult<WriteDetails>> {
 	if (!(error instanceof MemoryServerError)) return failure(errorText(error));
 	const { status, body } = error;
+	const details = isRecord(body.details) ? body.details : undefined;
 	if (status === 409) {
-		const note = isRecord(body.note) ? (body.note as unknown as Note) : undefined;
+		const note = isRecord(details?.note) ? (details.note as unknown as Note) : undefined;
 		return failure(formatConflict(note, o.expected, o.tool), note ? { note } : {});
 	}
-	if (status === 422) return failure(formatFull(body as FullAnswer));
-	if (status === 400) return failure(`the pika server refused the request (HTTP 400 bad_request): ${typeof body.message === "string" ? body.message : "no reason given"}.`);
+	if (status === 422) return failure(formatFull((details ?? {}) as FullAnswer));
+	if (status === 400) {
+		const reason = typeof body.message === "string" && body.message.trim() ? body.message.trim() : "no reason given";
+		return failure(`the pika server refused the request (HTTP 400 bad_request): ${reason}.`);
+	}
 	if (status === 404) return failure(await notFound(o.host, o.cwd, o.id, o.scope, o.scopeParams, o.signal));
 	return failure(error.message);
 }

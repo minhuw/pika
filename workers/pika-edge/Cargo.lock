@@ -741,6 +741,7 @@ dependencies = [
  "flate2",
  "getrandom",
  "hex",
+ "matchit",
  "pika-core",
  "serde",
  "serde_json",

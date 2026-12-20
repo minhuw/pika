@@ -6,23 +6,28 @@ use pika_core::ingest::{
 };
 use pika_core::object_writer::BufferedObjectWriter;
 use pika_core::traits::{Meta, Objects, SqlVal, ZstdCodec};
-use pika_core::{CoreError, MAX_COMMIT_BATCH_RPC_BYTES, MAX_STAGED_LINES_PER_BATCH, ObjectsError, staging_key};
+use pika_core::{
+    CoreError, MAX_COMMIT_BATCH_RPC_BYTES, MAX_INGEST_BATCH_STREAMS, MAX_STAGED_LINES_PER_BATCH,
+    ObjectsError, staging_key,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::auth::{TurnHttpClient, authenticate_node_pkn, parse_bearer_token};
+use crate::api_error::ApiError;
+use crate::auth::{NodePrincipal, TurnHttpClient};
 use crate::jobs::JobMessage;
 use crate::maintenance::{IDLE_FLUSH_HOT_MS, record_search_hot_activity};
 use crate::platform::{
     ChunkedGzipDecoder, GZIP_COMPRESSED_OVERHEAD_BYTES, MAX_BATCH_RAW_BYTES,
     MAX_STAGE_LINE_RAW_BYTES, MemOpClass, decode_gzip_body, is_gzip_content_encoding,
 };
+use crate::split_rpc::DO_MAX_PLAN_RPC_BYTES;
 
 use super::DispatchEnv;
 use super::http::{
-    DispatchEffects, HttpRequest, HttpResponse, conflict_gap_resp, map_auth_err,
-    map_body_decode_err, mem_pool_busy_response, ok_json, or_ret, stage_failed_resp,
+    DispatchEffects, HttpRequest, HttpResponse, conflict_gap_resp, map_body_decode_err,
+    mem_pool_busy_response, ok_json, or_ret, stage_failed_resp,
 };
 
 pub const MAX_REPREPARE_ATTEMPTS: usize = 8;
@@ -184,6 +189,8 @@ pub fn map_ingest_core_error(err: &CoreError) -> (u16, &'static str) {
         }
         CoreError::NotFound(_) => (404, "not_found"),
         CoreError::ServiceUnavailable(_) => (503, "service_unavailable"),
+        CoreError::BusySearch(_) => (503, "search_busy"),
+        CoreError::CatalogRevConflict(_) => (503, "service_unavailable"),
         CoreError::MemPoolBusy(_) => (503, "mem_pool_busy"),
         CoreError::ScopeLimitExceeded(_) => (503, "scope_limit_exceeded"),
         CoreError::BadRequest(m) if m.starts_with("batch_too_many_streams") => {
@@ -202,44 +209,102 @@ pub fn map_ingest_core_error(err: &CoreError) -> (u16, &'static str) {
 
 fn extract_err_key(msg: &str) -> Option<&str> {
     let rest = msg.split("key=").nth(1)?;
-    let key = rest.split([':', ' ']).next()?;
+    let key = rest.split_whitespace().next()?.trim_end_matches(':');
     (!key.is_empty()).then_some(key)
 }
 
 fn extract_err_staged_key(msg: &str) -> Option<&str> {
     let idx = msg.find("u/")?;
     let rest = &msg[idx..];
-    let key = rest.split([' ', ':', ',', '}']).next()?;
+    let key = rest.split([' ', ',', '}']).next()?.trim_end_matches(':');
     key.contains("/staging/").then_some(key)
 }
 
-pub fn ingest_core_err_json(err: &CoreError) -> (u16, Value) {
+fn extract_err_max_plan_bytes(msg: &str) -> Option<usize> {
+    let rest = msg.split("maxPlanBytes=").nth(1)?;
+    rest.split_whitespace().next()?.parse::<usize>().ok()
+}
+
+/// Maps a [`CoreError`] from ingest preparation/commit into canonical [`ApiError`] with structured
+/// `details` per `RFC-009` §6.2 #3.
+pub fn ingest_core_err_api(err: &CoreError) -> ApiError {
+    if matches!(err, CoreError::MemPoolBusy(_)) {
+        return ApiError::mem_pool_busy(Some(&err.to_string()));
+    }
     let (status, code) = map_ingest_core_error(err);
     let msg = err.to_string();
-    let mut obj = serde_json::Map::new();
-    obj.insert("error".to_owned(), Value::String(code.to_owned()));
-    obj.insert("message".to_owned(), Value::String(msg.clone()));
-    if code == "batch_commit_too_large" {
-        obj.insert(
-            "maxCommitBytes".to_owned(),
-            Value::Number((MAX_COMMIT_BATCH_RPC_BYTES as u64).into()),
-        );
+    let mut api = ApiError::new(status, code).with_message(msg.clone());
+    let mut details = serde_json::Map::new();
+    match code {
+        "reprepare" => {
+            details.insert("retryable".to_owned(), Value::Bool(true));
+        }
+        "storage_inconsistency" => {
+            details.insert("retryable".to_owned(), Value::Bool(false));
+            details.insert("scope".to_owned(), Value::String("storage".to_owned()));
+            if let Some(k) = extract_err_key(&msg) {
+                details.insert("key".to_owned(), Value::String(k.to_owned()));
+            }
+        }
+        "batch_too_many_streams" => {
+            details.insert(
+                "maxStreams".to_owned(),
+                Value::Number((MAX_INGEST_BATCH_STREAMS as u64).into()),
+            );
+        }
+        "batch_commit_too_large" => {
+            details.insert(
+                "maxCommitBytes".to_owned(),
+                Value::Number((MAX_COMMIT_BATCH_RPC_BYTES as u64).into()),
+            );
+        }
+        "overlap_too_fragmented" => {
+            if let Some(k) = extract_err_key(&msg) {
+                details.insert("key".to_owned(), Value::String(k.to_owned()));
+            }
+            let max_plan = extract_err_max_plan_bytes(&msg).unwrap_or(DO_MAX_PLAN_RPC_BYTES);
+            details.insert(
+                "maxPlanBytes".to_owned(),
+                Value::Number((max_plan as u64).into()),
+            );
+        }
+        "staged_line_not_found" | "staged_line_mismatch" => {
+            if let Some(sk) = extract_err_staged_key(&msg) {
+                details.insert("stagedKey".to_owned(), Value::String(sk.to_owned()));
+            }
+        }
+        "invalid_staged_line" | "invalid_staged_utf8" => {
+            if let Some(sk) = extract_err_staged_key(&msg) {
+                details.insert("stagedKey".to_owned(), Value::String(sk.to_owned()));
+            }
+            if let Some(k) = extract_err_key(&msg) {
+                details.insert("key".to_owned(), Value::String(k.to_owned()));
+            }
+        }
+        _ => {
+            if let Some(k) = extract_err_key(&msg) {
+                details.insert("key".to_owned(), Value::String(k.to_owned()));
+            }
+            if let Some(sk) = extract_err_staged_key(&msg) {
+                details.insert("stagedKey".to_owned(), Value::String(sk.to_owned()));
+            }
+        }
     }
-    if let Some(k) = extract_err_key(&msg) {
-        obj.insert("key".to_owned(), Value::String(k.to_owned()));
+    if !details.is_empty() {
+        api = api.with_details(Value::Object(details));
     }
-    if let Some(sk) = extract_err_staged_key(&msg) {
-        obj.insert("stagedKey".to_owned(), Value::String(sk.to_owned()));
-    }
-    (status, Value::Object(obj))
+    api
+}
+
+pub fn ingest_core_err_json(err: &CoreError) -> (u16, Value) {
+    let api = ingest_core_err_api(err);
+    let status = api.status;
+    let val = serde_json::to_value(&api).unwrap_or_else(|_| json!({ "error": api.code }));
+    (status, val)
 }
 
 fn ingest_core_err_resp(err: &CoreError) -> HttpResponse {
-    if matches!(err, CoreError::MemPoolBusy(_)) {
-        return mem_pool_busy_response(Some(&err.to_string()));
-    }
-    let (status, body) = ingest_core_err_json(err);
-    HttpResponse::json(status, &body)
+    ingest_core_err_api(err).into_http_response()
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -286,9 +351,6 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
-    if let Err(e) = authenticate_node_pkn(env.meta, req.header("authorization")) {
-        return map_auth_err(e);
-    }
     let _permit = match env.caps.try_acquire(MemOpClass::EdgeIngestPrepare) {
         Ok(p) => p,
         Err(err) => return mem_pool_busy_response(Some(&err.to_string())),
@@ -465,46 +527,41 @@ pub async fn resolve_staged_batch<O: Objects>(
                 || staged.raw_bytes == 0
                 || staged.raw_bytes > MAX_STAGE_LINE_RAW_BYTES
             {
-                return Err(Box::new(HttpResponse::json(
-                    400,
-                    &json!({
-                        "error": "invalid_staged_line",
-                        "stagedKey": staged.staged_key,
-                    }),
-                )));
+                return Err(Box::new(
+                    ApiError::new(400, "invalid_staged_line")
+                        .with_details(json!({
+                            "stagedKey": staged.staged_key,
+                            "key": s.key,
+                        }))
+                        .into_http_response(),
+                ));
             }
             let actual_size = match objs.head_size(&staged.staged_key).await {
                 Ok(sz) => sz,
                 Err(ObjectsError::NotFound(_)) => {
-                    return Err(Box::new(HttpResponse::json(
-                        404,
-                        &json!({
-                            "error": "staged_line_not_found",
-                            "stagedKey": staged.staged_key,
-                        }),
-                    )));
+                    return Err(Box::new(
+                        ApiError::new(404, "staged_line_not_found")
+                            .with_details(json!({ "stagedKey": staged.staged_key }))
+                            .into_http_response(),
+                    ));
                 }
                 Err(ObjectsError::InvalidInput(msg)) => {
-                    return Err(Box::new(HttpResponse::json(
-                        400,
-                        &json!({ "error": "bad_request", "message": msg }),
-                    )));
+                    return Err(Box::new(ApiError::bad_request(msg).into_http_response()));
                 }
                 Err(err @ (ObjectsError::Transient(_) | ObjectsError::Conflict(_))) => {
-                    return Err(Box::new(HttpResponse::json(
-                        503,
-                        &json!({ "error": "service_unavailable", "message": err.to_string() }),
-                    )));
+                    return Err(Box::new(
+                        ApiError::new(503, "service_unavailable")
+                            .with_message(err.to_string())
+                            .into_http_response(),
+                    ));
                 }
             };
             if actual_size != staged.raw_bytes as u64 {
-                return Err(Box::new(HttpResponse::json(
-                    409,
-                    &json!({
-                        "error": "staged_line_mismatch",
-                        "stagedKey": staged.staged_key,
-                    }),
-                )));
+                return Err(Box::new(
+                    ApiError::new(409, "staged_line_mismatch")
+                        .with_details(json!({ "stagedKey": staged.staged_key }))
+                        .into_http_response(),
+                ));
             }
             has_staged_lines = true;
         }
@@ -594,6 +651,7 @@ fn enqueue_post_ingest_jobs<M, O, Z, T>(
 
 pub(super) async fn handle_ingest_route<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
+    node: &NodePrincipal,
     req: &HttpRequest,
     effects: &mut DispatchEffects,
 ) -> HttpResponse
@@ -603,19 +661,7 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
-    let auth_hdr = req.header("authorization");
-    let device_name = if let Some(bearer) = parse_bearer_token(auth_hdr) {
-        if bearer.starts_with("pkn_") {
-            match authenticate_node_pkn(env.meta, auth_hdr) {
-                Ok(node) => node.node_id,
-                Err(e) => return map_auth_err(e),
-            }
-        } else {
-            return HttpResponse::err(401, "unauthorized");
-        }
-    } else {
-        return HttpResponse::err(401, "unauthorized");
-    };
+    let device_name = node.node_id.clone();
 
     let mut permit = match env.caps.try_acquire(MemOpClass::EdgeIngestPrepare) {
         Ok(p) => p,
@@ -707,7 +753,9 @@ where
 
     // `CommitOutcome::Reprepare` exhaustion: the client must re-prepare (never a confirmed
     // prefix-mismatch `conflict`, which halts the client stream).
-    HttpResponse::err(409, "reprepare")
+    ApiError::new(409, "reprepare")
+        .with_details(json!({ "retryable": true }))
+        .into_http_response()
 }
 
 #[cfg(test)]

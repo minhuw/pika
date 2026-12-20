@@ -1,4 +1,4 @@
-import { ApiError } from "../../lib/api";
+import { ApiError, apiErrorCode } from "../../lib/api";
 import { deviceLabel } from "../../lib/devices";
 import { bareModelOf } from "../../lib/model";
 import { plainLine, reasonMessage, sessionLabel, shortId } from "../../lib/relay";
@@ -29,11 +29,11 @@ export const MAX_ROOM_MESSAGES = 150;
 export const READER_QUERY = "(min-width: 1280px)";
 /** How close to the bottom the conversation must be for a new message to keep it pinned there. */
 export const STICK_PX = 80;
-const REFUSED_STATUSES = new Set([400, 403, 404, 409, 429]);
+const REFUSED_STATUSES = new Set([400, 403, 404, 409, 413, 429]);
 
 export function formatError(cause: unknown): string {
 	if (cause instanceof ApiError && REFUSED_STATUSES.has(cause.status)) {
-		return reasonMessage(cause.message);
+		return reasonMessage(apiErrorCode(cause) ?? cause.message);
 	}
 	return cause instanceof Error ? cause.message : String(cause);
 }

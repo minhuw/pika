@@ -1196,22 +1196,22 @@ export class IngestService {
 		const details = isRecord(parsed.details) ? parsed.details : undefined;
 		const errCode = typeof parsed.error === "string" ? parsed.error : undefined;
 		const errKey =
-			typeof parsed.key === "string"
-				? parsed.key
-				: typeof details?.key === "string"
-					? details.key
+			typeof details?.key === "string"
+				? details.key
+				: typeof parsed.key === "string"
+					? parsed.key
 					: undefined;
 		const errStagedKey =
-			typeof parsed.stagedKey === "string"
-				? parsed.stagedKey
-				: typeof details?.stagedKey === "string"
-					? details.stagedKey
+			typeof details?.stagedKey === "string"
+				? details.stagedKey
+				: typeof parsed.stagedKey === "string"
+					? parsed.stagedKey
 					: undefined;
 		const errLength =
-			typeof parsed.length === "number"
-				? parsed.length
-				: typeof details?.length === "number"
-					? details.length
+			typeof details?.length === "number"
+				? details.length
+				: typeof parsed.length === "number"
+					? parsed.length
 					: undefined;
 
 		const findStagedBatchStream = (): BatchStream | undefined => {

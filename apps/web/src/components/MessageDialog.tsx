@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Link } from "react-router";
-import { ApiError, useApi } from "../lib/api";
+import { ApiError, apiErrorCode, useApi } from "../lib/api";
 import { deviceLabel } from "../lib/devices";
 import { MAX_TEXT_BYTES, reasonMessage, RELAY_EVENTS_KEY, sessionLabel, targetLabel, utf8Length } from "../lib/relay";
 import type { OnlineSession } from "../lib/types";
@@ -84,9 +84,9 @@ export function MessageDialog({ session, onClose }: { session: OnlineSession; on
 			setText("");
 			setUrgent(false);
 		} catch (cause) {
-			// 400 and 429 carry a rejection reason, and 404 says relay is off; anything else is a plain error.
-			const refused = cause instanceof ApiError && [400, 404, 429].includes(cause.status);
-			setResult({ status: "rejected", text: refused ? reasonMessage(cause.message) : cause instanceof Error ? cause.message : String(cause) });
+			// Refused statuses carry a rejection reason, and 404 says relay is off; anything else is a plain error.
+			const refused = cause instanceof ApiError && [400, 403, 404, 409, 413, 429].includes(cause.status);
+			setResult({ status: "rejected", text: refused ? reasonMessage(apiErrorCode(cause) ?? cause.message) : cause instanceof Error ? cause.message : String(cause) });
 		} finally {
 			sending.current = false;
 			setBusy(false);

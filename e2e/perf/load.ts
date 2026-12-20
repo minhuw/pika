@@ -214,13 +214,22 @@ async function postBatch(
 				return { rawBytes: raw.length, gzipBytes: gzipped.length };
 			}
 			if (res.status === 409) {
-				const errBody = JSON.parse(res.body.toString("utf8")) as { error?: string; key?: string; length?: number };
-				if (errBody.error === "conflict" && errBody.key && errBody.length === expectedLengths.get(errBody.key)) {
+				const errBody = JSON.parse(res.body.toString("utf8")) as {
+					error?: string;
+					details?: { key?: string; length?: number };
+				};
+				if (errBody.error === "reprepare") {
+					lastErr = new Error(`reprepare: ${res.body.toString("utf8")}`);
+				} else if (
+					errBody.error === "conflict" &&
+					errBody.details?.key &&
+					errBody.details.length === expectedLengths.get(errBody.details.key)
+				) {
 					return { rawBytes: raw.length, gzipBytes: gzipped.length };
+				} else {
+					throw new Error(`HTTP 409 from ingest: ${res.body.toString("utf8")}`);
 				}
-				throw new Error(`HTTP 409 from ingest: ${res.body.toString("utf8")}`);
-			}
-			if (res.status === 503 || res.status === 429 || res.status >= 500) {
+			} else if (res.status === 503 || res.status === 429 || res.status >= 500) {
 				lastErr = new Error(`HTTP ${res.status}: ${res.body.toString("utf8")}`);
 			} else {
 				throw new Error(`HTTP ${res.status} from ingest: ${res.body.toString("utf8")}`);

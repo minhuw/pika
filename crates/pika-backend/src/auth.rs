@@ -376,7 +376,9 @@ pub fn parse_bearer_token(auth_header: Option<&str>) -> Option<&str> {
         return None;
     }
     let (scheme, rest) = hdr.split_at(6);
-    if !scheme.eq_ignore_ascii_case("bearer") {
+    if !scheme.eq_ignore_ascii_case("bearer")
+        || !rest.as_bytes().first().is_some_and(u8::is_ascii_whitespace)
+    {
         return None;
     }
     let rest = rest.trim_start();
@@ -498,10 +500,12 @@ pub fn is_same_origin_or_public(
     Ok(())
 }
 
+/// Stage-2 Origin / Referer / Sec-Fetch-Site CSRF check for `/api/v1/*` mutations
+/// (no `Content-Type` / `415` inspection — `415` runs in Stage 3 strictly after `405 Allow`,
+/// `RFC-009` §6.2 #4).
 #[allow(clippy::too_many_arguments)]
-pub fn check_api_v1_csrf(
+pub fn check_api_v1_origin_csrf(
     method: &str,
-    content_type: Option<&str>,
     origin_hdr: Option<&str>,
     referer_hdr: Option<&str>,
     sec_fetch_site: Option<&str>,
@@ -521,12 +525,41 @@ pub fn check_api_v1_csrf(
     if !uses_bearer {
         is_same_origin(origin_hdr, referer_hdr, host_hdr, is_https)?;
     }
+    Ok(())
+}
+
+/// Stage-3 strictly header-only `Content-Type: application/json` validation (`415`).
+pub fn check_json_content_type(content_type: Option<&str>) -> Result<(), AuthError> {
+    let ct = content_type.unwrap_or("").trim();
+    let media = ct.split(';').next().unwrap_or("").trim();
+    if !media.eq_ignore_ascii_case("application/json") {
+        return Err(AuthError::new(415, "unsupported_media_type"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_api_v1_csrf(
+    method: &str,
+    content_type: Option<&str>,
+    origin_hdr: Option<&str>,
+    referer_hdr: Option<&str>,
+    sec_fetch_site: Option<&str>,
+    host_hdr: Option<&str>,
+    is_https: bool,
+    uses_bearer: bool,
+) -> Result<(), AuthError> {
+    check_api_v1_origin_csrf(
+        method,
+        origin_hdr,
+        referer_hdr,
+        sec_fetch_site,
+        host_hdr,
+        is_https,
+        uses_bearer,
+    )?;
     if matches!(method, "POST" | "PATCH") {
-        let ct = content_type.unwrap_or("").trim();
-        let media = ct.split(';').next().unwrap_or("").trim();
-        if !media.eq_ignore_ascii_case("application/json") {
-            return Err(AuthError::new(415, "unsupported_media_type"));
-        }
+        check_json_content_type(content_type)?;
     }
     Ok(())
 }

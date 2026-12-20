@@ -1,0 +1,1087 @@
+//! Canonical `matchit 0.7` route table and Stage 1 / Stage 3 structural & query rules shared
+//! across Native (`crates/pika-server`), `PikaDO`, and Cloudflare `EdgeWorker` (`RFC-009` §6.2).
+
+use std::sync::OnceLock;
+
+use pika_core::read_pin::ReadScope;
+
+use crate::api_error::ApiError;
+use crate::auth::{WorkerConfig, check_json_content_type};
+use crate::handlers::{HttpResponse, pct_decode};
+use crate::query::{
+    QueryParams, parse_agent_memory_search_limit, parse_agent_memory_view, parse_bot_runs_limit,
+    parse_entries_query, parse_extension_usage_days, parse_herder_detail_query,
+    parse_herder_list_query, parse_raw_omit_memory, parse_relay_events_limit,
+    parse_relay_room_detail_query, parse_relay_rooms_include_archived, parse_search_query,
+    parse_session_list_query, parse_statistics_query, parse_telemetry_days,
+    parse_turns_query_params, parse_updates_since, parse_usage_query,
+};
+use crate::routing::normalize_path;
+
+/// Every recognized HTTP / WebSocket route in Pika.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RouteId {
+    // Internal & health
+    InternalTailIngest,
+    Health,
+
+    // Namespace 1: /api/node/*
+    NodeWs,
+    NodeJoin,
+    NodeIngestStageLine,
+    NodeIngestBatch,
+    NodeSyncMagpie,
+    NodeSyncMagpieAck,
+    NodeSyncBots,
+    NodeSyncBotDeliveryAck,
+    NodeSyncBotMemory,
+    NodeSyncBotRuns,
+    NodeSyncBotRun,
+    NodeSyncBotNeeds,
+    NodeSyncBotNeed,
+    AgentSessions,
+    AgentSession,
+    AgentSessionEntries,
+    AgentSessionTree,
+    AgentSessionTurns,
+    AgentSessionTrace,
+    AgentFacets,
+    AgentTree,
+    AgentStatistics,
+    AgentUsage,
+    AgentSearch,
+    AgentHerderRuns,
+    AgentHerderRun,
+    AgentMemory,
+    AgentMemorySearch,
+    AgentMemoryNotes,
+    AgentMemoryNoteForget,
+    AgentMemoryUsed,
+    AgentMemoryDreamLease,
+    AgentMemoryDreamRenew,
+    AgentMemoryDreamCommit,
+    AgentMemoryDreamRelease,
+
+    // Namespace 2: /api/public/*
+    PublicWebhook,
+    PublicStatistics,
+    PublicUsage,
+    PublicVisitorView,
+    PublicSessions,
+    PublicSession,
+    PublicSessionTree,
+    PublicSessionEntries,
+    PublicSessionEntryRaw,
+    PublicSessionEntryImage,
+    PublicSessionUpdates,
+    PublicSessionTurns,
+    PublicSessionTrace,
+    PublicSessionExport,
+    PublicFacets,
+    PublicTree,
+    PublicSearch,
+
+    // Namespace 3: /auth/*
+    AuthClientAuthorize,
+    AuthClientsToken,
+
+    // Namespace 4: /api/v1/*
+    OwnerNodeBrowserWs,
+    OwnerMe,
+    OwnerLogin,
+    OwnerLogout,
+    OwnerModelCatalog,
+    OwnerAuthSessions,
+    OwnerAuthSessionsRevokeAll,
+    OwnerAuthSession,
+    OwnerAuthClients,
+    OwnerAuthClientsSelf,
+    OwnerAuthClient,
+    OwnerTelemetry,
+    OwnerRtcIceServers,
+    OwnerNodes,
+    OwnerNodesJoinTickets,
+    OwnerNode,
+    OwnerSessions,
+    OwnerSession,
+    OwnerSessionDeletion,
+    OwnerSessionTree,
+    OwnerSessionEntries,
+    OwnerSessionEntryRaw,
+    OwnerSessionEntryImage,
+    OwnerSessionUpdates,
+    OwnerSessionTurns,
+    OwnerSessionTrace,
+    OwnerSessionExport,
+    OwnerFacets,
+    OwnerTree,
+    OwnerStatistics,
+    OwnerUsage,
+    OwnerSearch,
+    OwnerHerderRuns,
+    OwnerHerderRun,
+    OwnerExtensionUsage,
+    OwnerVisitorOrigins,
+    OwnerSettingsMagpie,
+    OwnerSettingsPublishing,
+    OwnerProjects,
+    OwnerProjectsDeletion,
+    OwnerProjectsAdoptCandidates,
+    OwnerProjectsAdoptLocal,
+    OwnerMemory,
+    OwnerMemoryNotes,
+    OwnerMemoryNote,
+    OwnerMemoryNoteRevisions,
+    OwnerMemoryBatches,
+    OwnerMemoryBatchRevert,
+    OwnerBots,
+    OwnerBot,
+    OwnerBotMove,
+    OwnerBotMemoryUndo,
+    OwnerBotAutomations,
+    OwnerBotAutomation,
+    OwnerBotWebhooks,
+    OwnerBotWebhook,
+    OwnerBotWebhookRotate,
+    OwnerBotWebhookDeliveries,
+    OwnerBotRuns,
+    OwnerBotNeeds,
+    OwnerBotNeedResolve,
+    OwnerRelaySessions,
+    OwnerRelayRemembered,
+    OwnerRelayEvents,
+    OwnerRelayMessages,
+    OwnerRelayRooms,
+    OwnerRelayRoom,
+    OwnerRelayRoomMembers,
+    OwnerRelayRoomBoards,
+    OwnerRelayBoard,
+    OwnerWorkspaces,
+    OwnerWorkspace,
+    OwnerWorkspaceAssignAgent,
+    OwnerAgents,
+    OwnerDeckProjectKeys,
+    OwnerDeckProjects,
+    OwnerDeckProject,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchedRoute {
+    pub id: RouteId,
+    /// Raw (un-percent-decoded) captured path parameters in matchit insertion order.
+    pub params: Vec<(String, String)>,
+}
+
+impl MatchedRoute {
+    pub fn param_raw(&self, name: &str) -> Option<&str> {
+        self.params
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn param_decoded(&self, name: &str) -> String {
+        self.param_raw(name).map(pct_decode).unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteMatch {
+    Matched(MatchedRoute),
+    NotFound,
+    UiFallback,
+}
+
+fn build_router() -> matchit::Router<RouteId> {
+    let mut r = matchit::Router::new();
+    let entries: &[(&str, RouteId)] = &[
+        // Internal & health
+        ("/__internal/tail-ingest", RouteId::InternalTailIngest),
+        ("/api/health", RouteId::Health),
+        // Namespace 1: /api/node/*
+        ("/api/node/ws", RouteId::NodeWs),
+        ("/api/node/join", RouteId::NodeJoin),
+        ("/api/node/ingest/stage-line", RouteId::NodeIngestStageLine),
+        ("/api/node/ingest/batch", RouteId::NodeIngestBatch),
+        ("/api/node/sync/magpie", RouteId::NodeSyncMagpie),
+        ("/api/node/sync/magpie/ack", RouteId::NodeSyncMagpieAck),
+        ("/api/node/sync/bots", RouteId::NodeSyncBots),
+        (
+            "/api/node/sync/bots/deliveries/:deliveryId/ack",
+            RouteId::NodeSyncBotDeliveryAck,
+        ),
+        (
+            "/api/node/sync/bots/:botId/memory",
+            RouteId::NodeSyncBotMemory,
+        ),
+        ("/api/node/sync/bots/:botId/runs", RouteId::NodeSyncBotRuns),
+        (
+            "/api/node/sync/bots/:botId/runs/:runId",
+            RouteId::NodeSyncBotRun,
+        ),
+        (
+            "/api/node/sync/bots/:botId/needs",
+            RouteId::NodeSyncBotNeeds,
+        ),
+        (
+            "/api/node/sync/bots/:botId/needs/:needId",
+            RouteId::NodeSyncBotNeed,
+        ),
+        ("/api/node/agent/sessions", RouteId::AgentSessions),
+        ("/api/node/agent/sessions/:sid", RouteId::AgentSession),
+        (
+            "/api/node/agent/sessions/:sid/entries",
+            RouteId::AgentSessionEntries,
+        ),
+        (
+            "/api/node/agent/sessions/:sid/tree",
+            RouteId::AgentSessionTree,
+        ),
+        (
+            "/api/node/agent/sessions/:sid/turns",
+            RouteId::AgentSessionTurns,
+        ),
+        (
+            "/api/node/agent/sessions/:sid/trace",
+            RouteId::AgentSessionTrace,
+        ),
+        ("/api/node/agent/facets", RouteId::AgentFacets),
+        ("/api/node/agent/tree", RouteId::AgentTree),
+        ("/api/node/agent/statistics", RouteId::AgentStatistics),
+        ("/api/node/agent/usage", RouteId::AgentUsage),
+        ("/api/node/agent/search", RouteId::AgentSearch),
+        ("/api/node/agent/herder/runs", RouteId::AgentHerderRuns),
+        ("/api/node/agent/herder/runs/:runId", RouteId::AgentHerderRun),
+        ("/api/node/agent/memory", RouteId::AgentMemory),
+        ("/api/node/agent/memory/search", RouteId::AgentMemorySearch),
+        ("/api/node/agent/memory/notes", RouteId::AgentMemoryNotes),
+        (
+            "/api/node/agent/memory/notes/:noteId/forget",
+            RouteId::AgentMemoryNoteForget,
+        ),
+        ("/api/node/agent/memory/used", RouteId::AgentMemoryUsed),
+        (
+            "/api/node/agent/memory/dream/lease",
+            RouteId::AgentMemoryDreamLease,
+        ),
+        (
+            "/api/node/agent/memory/dream/:leaseId/renew",
+            RouteId::AgentMemoryDreamRenew,
+        ),
+        (
+            "/api/node/agent/memory/dream/:leaseId/commit",
+            RouteId::AgentMemoryDreamCommit,
+        ),
+        (
+            "/api/node/agent/memory/dream/:leaseId/release",
+            RouteId::AgentMemoryDreamRelease,
+        ),
+        // Namespace 2: /api/public/*
+        ("/api/public/webhooks/:hookId", RouteId::PublicWebhook),
+        ("/api/public/statistics", RouteId::PublicStatistics),
+        ("/api/public/usage", RouteId::PublicUsage),
+        ("/api/public/visitor-view", RouteId::PublicVisitorView),
+        ("/api/public/sessions", RouteId::PublicSessions),
+        ("/api/public/sessions/:sid", RouteId::PublicSession),
+        ("/api/public/sessions/:sid/tree", RouteId::PublicSessionTree),
+        (
+            "/api/public/sessions/:sid/entries",
+            RouteId::PublicSessionEntries,
+        ),
+        (
+            "/api/public/sessions/:sid/entries/:seq/raw",
+            RouteId::PublicSessionEntryRaw,
+        ),
+        (
+            "/api/public/sessions/:sid/entries/:seq/image/:idx",
+            RouteId::PublicSessionEntryImage,
+        ),
+        (
+            "/api/public/sessions/:sid/updates",
+            RouteId::PublicSessionUpdates,
+        ),
+        (
+            "/api/public/sessions/:sid/turns",
+            RouteId::PublicSessionTurns,
+        ),
+        (
+            "/api/public/sessions/:sid/trace",
+            RouteId::PublicSessionTrace,
+        ),
+        (
+            "/api/public/sessions/:sid/export",
+            RouteId::PublicSessionExport,
+        ),
+        ("/api/public/facets", RouteId::PublicFacets),
+        ("/api/public/tree", RouteId::PublicTree),
+        ("/api/public/search", RouteId::PublicSearch),
+        // Namespace 3: /auth/*
+        ("/auth/client/authorize", RouteId::AuthClientAuthorize),
+        ("/auth/clients/token", RouteId::AuthClientsToken),
+        // Namespace 4: /api/v1/*
+        ("/api/v1/node/connect", RouteId::OwnerNodeBrowserWs),
+        ("/api/v1/me", RouteId::OwnerMe),
+        ("/api/v1/login", RouteId::OwnerLogin),
+        ("/api/v1/logout", RouteId::OwnerLogout),
+        ("/api/v1/model-catalog", RouteId::OwnerModelCatalog),
+        ("/api/v1/auth/sessions", RouteId::OwnerAuthSessions),
+        (
+            "/api/v1/auth/sessions/revoke-all",
+            RouteId::OwnerAuthSessionsRevokeAll,
+        ),
+        ("/api/v1/auth/sessions/:sid", RouteId::OwnerAuthSession),
+        ("/api/v1/auth/clients", RouteId::OwnerAuthClients),
+        ("/api/v1/auth/clients/self", RouteId::OwnerAuthClientsSelf),
+        ("/api/v1/auth/clients/:id", RouteId::OwnerAuthClient),
+        ("/api/v1/telemetry", RouteId::OwnerTelemetry),
+        ("/api/v1/rtc/ice-servers", RouteId::OwnerRtcIceServers),
+        ("/api/v1/nodes", RouteId::OwnerNodes),
+        ("/api/v1/nodes/join-tickets", RouteId::OwnerNodesJoinTickets),
+        ("/api/v1/nodes/:id", RouteId::OwnerNode),
+        ("/api/v1/sessions", RouteId::OwnerSessions),
+        ("/api/v1/sessions/:sid", RouteId::OwnerSession),
+        (
+            "/api/v1/sessions/:sid/deletion",
+            RouteId::OwnerSessionDeletion,
+        ),
+        ("/api/v1/sessions/:sid/tree", RouteId::OwnerSessionTree),
+        (
+            "/api/v1/sessions/:sid/entries",
+            RouteId::OwnerSessionEntries,
+        ),
+        (
+            "/api/v1/sessions/:sid/entries/:seq/raw",
+            RouteId::OwnerSessionEntryRaw,
+        ),
+        (
+            "/api/v1/sessions/:sid/entries/:seq/image/:idx",
+            RouteId::OwnerSessionEntryImage,
+        ),
+        (
+            "/api/v1/sessions/:sid/updates",
+            RouteId::OwnerSessionUpdates,
+        ),
+        ("/api/v1/sessions/:sid/turns", RouteId::OwnerSessionTurns),
+        ("/api/v1/sessions/:sid/trace", RouteId::OwnerSessionTrace),
+        ("/api/v1/sessions/:sid/export", RouteId::OwnerSessionExport),
+        ("/api/v1/facets", RouteId::OwnerFacets),
+        ("/api/v1/tree", RouteId::OwnerTree),
+        ("/api/v1/statistics", RouteId::OwnerStatistics),
+        ("/api/v1/usage", RouteId::OwnerUsage),
+        ("/api/v1/search", RouteId::OwnerSearch),
+        ("/api/v1/herder/runs", RouteId::OwnerHerderRuns),
+        ("/api/v1/herder/runs/:runId", RouteId::OwnerHerderRun),
+        ("/api/v1/extension-usage", RouteId::OwnerExtensionUsage),
+        ("/api/v1/visitor-origins", RouteId::OwnerVisitorOrigins),
+        ("/api/v1/settings/magpie", RouteId::OwnerSettingsMagpie),
+        (
+            "/api/v1/settings/publishing",
+            RouteId::OwnerSettingsPublishing,
+        ),
+        ("/api/v1/projects", RouteId::OwnerProjects),
+        ("/api/v1/projects/deletion", RouteId::OwnerProjectsDeletion),
+        (
+            "/api/v1/projects/adopt-candidates",
+            RouteId::OwnerProjectsAdoptCandidates,
+        ),
+        (
+            "/api/v1/projects/adopt-local",
+            RouteId::OwnerProjectsAdoptLocal,
+        ),
+        ("/api/v1/memory", RouteId::OwnerMemory),
+        ("/api/v1/memory/notes", RouteId::OwnerMemoryNotes),
+        ("/api/v1/memory/notes/:id", RouteId::OwnerMemoryNote),
+        (
+            "/api/v1/memory/notes/:id/revisions",
+            RouteId::OwnerMemoryNoteRevisions,
+        ),
+        ("/api/v1/memory/batches", RouteId::OwnerMemoryBatches),
+        (
+            "/api/v1/memory/batches/:id/revert",
+            RouteId::OwnerMemoryBatchRevert,
+        ),
+        ("/api/v1/bots", RouteId::OwnerBots),
+        ("/api/v1/bots/:id", RouteId::OwnerBot),
+        ("/api/v1/bots/:id/move", RouteId::OwnerBotMove),
+        ("/api/v1/bots/:id/memory/undo", RouteId::OwnerBotMemoryUndo),
+        ("/api/v1/bots/:id/automations", RouteId::OwnerBotAutomations),
+        (
+            "/api/v1/bots/:id/automations/:autoId",
+            RouteId::OwnerBotAutomation,
+        ),
+        ("/api/v1/bots/:id/webhooks", RouteId::OwnerBotWebhooks),
+        ("/api/v1/bots/:id/webhooks/:hookId", RouteId::OwnerBotWebhook),
+        (
+            "/api/v1/bots/:id/webhooks/:hookId/rotate",
+            RouteId::OwnerBotWebhookRotate,
+        ),
+        (
+            "/api/v1/bots/:id/webhooks/:hookId/deliveries",
+            RouteId::OwnerBotWebhookDeliveries,
+        ),
+        ("/api/v1/bots/:id/runs", RouteId::OwnerBotRuns),
+        ("/api/v1/bots/:id/needs", RouteId::OwnerBotNeeds),
+        (
+            "/api/v1/bots/:id/needs/:needId/resolve",
+            RouteId::OwnerBotNeedResolve,
+        ),
+        ("/api/v1/relay/sessions", RouteId::OwnerRelaySessions),
+        ("/api/v1/relay/remembered", RouteId::OwnerRelayRemembered),
+        ("/api/v1/relay/events", RouteId::OwnerRelayEvents),
+        ("/api/v1/relay/messages", RouteId::OwnerRelayMessages),
+        ("/api/v1/relay/rooms", RouteId::OwnerRelayRooms),
+        ("/api/v1/relay/rooms/:name", RouteId::OwnerRelayRoom),
+        (
+            "/api/v1/relay/rooms/:name/members",
+            RouteId::OwnerRelayRoomMembers,
+        ),
+        (
+            "/api/v1/relay/rooms/:name/boards",
+            RouteId::OwnerRelayRoomBoards,
+        ),
+        ("/api/v1/relay/boards/:sid", RouteId::OwnerRelayBoard),
+        ("/api/v1/workspaces", RouteId::OwnerWorkspaces),
+        ("/api/v1/workspaces/:id", RouteId::OwnerWorkspace),
+        (
+            "/api/v1/workspaces/agents/:nodeId/:agentId",
+            RouteId::OwnerWorkspaceAssignAgent,
+        ),
+        ("/api/v1/agents", RouteId::OwnerAgents),
+        (
+            "/api/v1/workspace/project-keys",
+            RouteId::OwnerDeckProjectKeys,
+        ),
+        ("/api/v1/workspace/projects", RouteId::OwnerDeckProjects),
+        ("/api/v1/workspace/projects/*key", RouteId::OwnerDeckProject),
+    ];
+
+    for (pattern, id) in entries {
+        r.insert(*pattern, *id)
+            .unwrap_or_else(|e| panic!("failed to insert route {pattern:?}: {e}"));
+    }
+    r
+}
+
+fn router() -> &'static matchit::Router<RouteId> {
+    static ROUTER: OnceLock<matchit::Router<RouteId>> = OnceLock::new();
+    ROUTER.get_or_init(build_router)
+}
+
+fn has_reserved_namespace(path_norm: &str) -> bool {
+    for prefix in ["/api", "/auth", "/__internal"] {
+        if path_norm == prefix
+            || path_norm
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Stage-1 structural route match (normalizes trailing slash, rejects empty `:param` segments on `//`).
+pub fn match_route(rel_path: &str) -> RouteMatch {
+    let path_norm = normalize_path(rel_path);
+    if let Ok(m) = router().at(path_norm) {
+        let id = *m.value;
+        let mut params = Vec::new();
+        for (k, v) in m.params.iter() {
+            // `matchit 0.7` binds `""` for `:param` on `//` (e.g. `/api/v1/sessions//entries`).
+            // Reject empty non-catchall `:param` segments and empty catchall `*key` with `404`.
+            if v.is_empty() {
+                return RouteMatch::NotFound;
+            }
+            params.push((k.to_owned(), v.to_owned()));
+        }
+        return RouteMatch::Matched(MatchedRoute { id, params });
+    }
+    if has_reserved_namespace(path_norm) {
+        RouteMatch::NotFound
+    } else {
+        RouteMatch::UiFallback
+    }
+}
+
+impl RouteId {
+    pub const fn allow_header(self) -> &'static str {
+        match self {
+            Self::InternalTailIngest
+            | Self::NodeJoin
+            | Self::NodeIngestBatch
+            | Self::NodeSyncMagpieAck
+            | Self::NodeSyncBotDeliveryAck
+            | Self::NodeSyncBotMemory
+            | Self::NodeSyncBotRuns
+            | Self::NodeSyncBotNeeds
+            | Self::AgentMemoryNotes
+            | Self::AgentMemoryNoteForget
+            | Self::AgentMemoryUsed
+            | Self::AgentMemoryDreamLease
+            | Self::AgentMemoryDreamRenew
+            | Self::AgentMemoryDreamCommit
+            | Self::AgentMemoryDreamRelease
+            | Self::PublicWebhook
+            | Self::PublicVisitorView
+            | Self::AuthClientsToken
+            | Self::OwnerLogin
+            | Self::OwnerLogout
+            | Self::OwnerAuthSessionsRevokeAll
+            | Self::OwnerRtcIceServers
+            | Self::OwnerNodesJoinTickets
+            | Self::OwnerProjectsAdoptLocal
+            | Self::OwnerMemoryBatchRevert
+            | Self::OwnerBotMove
+            | Self::OwnerBotMemoryUndo
+            | Self::OwnerBotWebhookRotate
+            | Self::OwnerBotNeedResolve
+            | Self::OwnerRelayMessages
+            | Self::OwnerDeckProjectKeys => "POST",
+
+            Self::NodeIngestStageLine | Self::OwnerWorkspaceAssignAgent => "PUT",
+
+            Self::NodeSyncBotRun | Self::NodeSyncBotNeed => "PATCH",
+
+            Self::OwnerAuthSession
+            | Self::OwnerAuthClientsSelf
+            | Self::OwnerAuthClient
+            | Self::OwnerProjects
+            | Self::OwnerMemoryNote => "DELETE",
+
+            Self::Health
+            | Self::NodeWs
+            | Self::NodeSyncMagpie
+            | Self::NodeSyncBots
+            | Self::AgentSessions
+            | Self::AgentSession
+            | Self::AgentSessionEntries
+            | Self::AgentSessionTree
+            | Self::AgentSessionTurns
+            | Self::AgentSessionTrace
+            | Self::AgentFacets
+            | Self::AgentTree
+            | Self::AgentStatistics
+            | Self::AgentUsage
+            | Self::AgentSearch
+            | Self::AgentHerderRuns
+            | Self::AgentHerderRun
+            | Self::AgentMemory
+            | Self::AgentMemorySearch
+            | Self::PublicSessions
+            | Self::PublicSession
+            | Self::PublicSessionTree
+            | Self::PublicSessionEntries
+            | Self::PublicSessionEntryRaw
+            | Self::PublicSessionEntryImage
+            | Self::PublicSessionUpdates
+            | Self::PublicSessionTurns
+            | Self::PublicSessionTrace
+            | Self::PublicSessionExport
+            | Self::PublicFacets
+            | Self::PublicTree
+            | Self::PublicSearch
+            | Self::OwnerNodeBrowserWs
+            | Self::OwnerMe
+            | Self::OwnerAuthSessions
+            | Self::OwnerTelemetry
+            | Self::OwnerSessions
+            | Self::OwnerSessionDeletion
+            | Self::OwnerSessionTree
+            | Self::OwnerSessionEntries
+            | Self::OwnerSessionEntryRaw
+            | Self::OwnerSessionEntryImage
+            | Self::OwnerSessionUpdates
+            | Self::OwnerSessionTurns
+            | Self::OwnerSessionTrace
+            | Self::OwnerSessionExport
+            | Self::OwnerFacets
+            | Self::OwnerTree
+            | Self::OwnerStatistics
+            | Self::OwnerUsage
+            | Self::OwnerSearch
+            | Self::OwnerHerderRuns
+            | Self::OwnerHerderRun
+            | Self::OwnerExtensionUsage
+            | Self::OwnerVisitorOrigins
+            | Self::OwnerProjectsDeletion
+            | Self::OwnerProjectsAdoptCandidates
+            | Self::OwnerMemory
+            | Self::OwnerMemoryNoteRevisions
+            | Self::OwnerMemoryBatches
+            | Self::OwnerBotWebhookDeliveries
+            | Self::OwnerBotRuns
+            | Self::OwnerBotNeeds
+            | Self::OwnerRelaySessions
+            | Self::OwnerRelayRemembered
+            | Self::OwnerRelayEvents
+            | Self::OwnerRelayRoomBoards
+            | Self::OwnerRelayBoard
+            | Self::OwnerAgents => "GET",
+
+            Self::OwnerModelCatalog => "GET, HEAD",
+            Self::PublicStatistics | Self::PublicUsage => "GET, OPTIONS",
+            Self::AuthClientAuthorize
+            | Self::OwnerAuthClients
+            | Self::OwnerNodes
+            | Self::OwnerMemoryNotes
+            | Self::OwnerBots
+            | Self::OwnerBotAutomations
+            | Self::OwnerBotWebhooks
+            | Self::OwnerRelayRooms
+            | Self::OwnerRelayRoomMembers
+            | Self::OwnerWorkspaces
+            | Self::OwnerDeckProjects => "GET, POST",
+            Self::OwnerSettingsPublishing => "GET, PATCH",
+            Self::OwnerRelayRoom => "GET, DELETE",
+            Self::OwnerNode
+            | Self::OwnerBotAutomation
+            | Self::OwnerBotWebhook
+            | Self::OwnerWorkspace
+            | Self::OwnerDeckProject => "PATCH, DELETE",
+            Self::OwnerSession | Self::OwnerBot => "GET, PATCH, DELETE",
+            Self::OwnerSettingsMagpie => "GET, PUT, DELETE",
+        }
+    }
+
+    pub fn allows_method(self, method: &str) -> bool {
+        self.allow_header()
+            .split(',')
+            .any(|m| m.trim() == method)
+    }
+
+    pub const fn is_strict_query_route(self) -> bool {
+        !matches!(
+            self,
+            Self::AuthClientAuthorize | Self::AuthClientsToken | Self::InternalTailIngest | Self::Health
+        )
+    }
+
+    pub const fn is_api_v1(self) -> bool {
+        matches!(
+            self,
+            Self::OwnerNodeBrowserWs
+                | Self::OwnerMe
+                | Self::OwnerLogin
+                | Self::OwnerLogout
+                | Self::OwnerModelCatalog
+                | Self::OwnerAuthSessions
+                | Self::OwnerAuthSessionsRevokeAll
+                | Self::OwnerAuthSession
+                | Self::OwnerAuthClients
+                | Self::OwnerAuthClientsSelf
+                | Self::OwnerAuthClient
+                | Self::OwnerTelemetry
+                | Self::OwnerRtcIceServers
+                | Self::OwnerNodes
+                | Self::OwnerNodesJoinTickets
+                | Self::OwnerNode
+                | Self::OwnerSessions
+                | Self::OwnerSession
+                | Self::OwnerSessionDeletion
+                | Self::OwnerSessionTree
+                | Self::OwnerSessionEntries
+                | Self::OwnerSessionEntryRaw
+                | Self::OwnerSessionEntryImage
+                | Self::OwnerSessionUpdates
+                | Self::OwnerSessionTurns
+                | Self::OwnerSessionTrace
+                | Self::OwnerSessionExport
+                | Self::OwnerFacets
+                | Self::OwnerTree
+                | Self::OwnerStatistics
+                | Self::OwnerUsage
+                | Self::OwnerSearch
+                | Self::OwnerHerderRuns
+                | Self::OwnerHerderRun
+                | Self::OwnerExtensionUsage
+                | Self::OwnerVisitorOrigins
+                | Self::OwnerSettingsMagpie
+                | Self::OwnerSettingsPublishing
+                | Self::OwnerProjects
+                | Self::OwnerProjectsDeletion
+                | Self::OwnerProjectsAdoptCandidates
+                | Self::OwnerProjectsAdoptLocal
+                | Self::OwnerMemory
+                | Self::OwnerMemoryNotes
+                | Self::OwnerMemoryNote
+                | Self::OwnerMemoryNoteRevisions
+                | Self::OwnerMemoryBatches
+                | Self::OwnerMemoryBatchRevert
+                | Self::OwnerBots
+                | Self::OwnerBot
+                | Self::OwnerBotMove
+                | Self::OwnerBotMemoryUndo
+                | Self::OwnerBotAutomations
+                | Self::OwnerBotAutomation
+                | Self::OwnerBotWebhooks
+                | Self::OwnerBotWebhook
+                | Self::OwnerBotWebhookRotate
+                | Self::OwnerBotWebhookDeliveries
+                | Self::OwnerBotRuns
+                | Self::OwnerBotNeeds
+                | Self::OwnerBotNeedResolve
+                | Self::OwnerRelaySessions
+                | Self::OwnerRelayRemembered
+                | Self::OwnerRelayEvents
+                | Self::OwnerRelayMessages
+                | Self::OwnerRelayRooms
+                | Self::OwnerRelayRoom
+                | Self::OwnerRelayRoomMembers
+                | Self::OwnerRelayRoomBoards
+                | Self::OwnerRelayBoard
+                | Self::OwnerWorkspaces
+                | Self::OwnerWorkspace
+                | Self::OwnerWorkspaceAssignAgent
+                | Self::OwnerAgents
+                | Self::OwnerDeckProjectKeys
+                | Self::OwnerDeckProjects
+                | Self::OwnerDeckProject
+        )
+    }
+
+    pub const fn is_ws_route(self) -> bool {
+        matches!(self, Self::NodeWs | Self::OwnerNodeBrowserWs)
+    }
+
+    pub const fn is_no_store_error(self) -> bool {
+        matches!(
+            self,
+            Self::InternalTailIngest
+                | Self::NodeSyncMagpie
+                | Self::NodeSyncMagpieAck
+                | Self::NodeSyncBots
+                | Self::NodeSyncBotDeliveryAck
+                | Self::NodeSyncBotMemory
+                | Self::NodeSyncBotRuns
+                | Self::NodeSyncBotRun
+                | Self::NodeSyncBotNeeds
+                | Self::NodeSyncBotNeed
+                | Self::AgentSessions
+                | Self::AgentSession
+                | Self::AgentSessionEntries
+                | Self::AgentSessionTree
+                | Self::AgentSessionTurns
+                | Self::AgentSessionTrace
+                | Self::AgentFacets
+                | Self::AgentTree
+                | Self::AgentStatistics
+                | Self::AgentUsage
+                | Self::AgentSearch
+                | Self::AgentHerderRuns
+                | Self::AgentHerderRun
+                | Self::AgentMemory
+                | Self::AgentMemorySearch
+                | Self::AgentMemoryNotes
+                | Self::AgentMemoryNoteForget
+                | Self::AgentMemoryUsed
+                | Self::AgentMemoryDreamLease
+                | Self::AgentMemoryDreamRenew
+                | Self::AgentMemoryDreamCommit
+                | Self::AgentMemoryDreamRelease
+                | Self::PublicWebhook
+                | Self::PublicStatistics
+                | Self::PublicUsage
+                | Self::PublicVisitorView
+                | Self::PublicSessions
+                | Self::PublicSession
+                | Self::PublicSessionTree
+                | Self::PublicSessionEntries
+                | Self::PublicSessionEntryRaw
+                | Self::PublicSessionEntryImage
+                | Self::PublicSessionUpdates
+                | Self::PublicSessionTurns
+                | Self::PublicSessionTrace
+                | Self::PublicSessionExport
+                | Self::PublicFacets
+                | Self::PublicTree
+                | Self::PublicSearch
+                | Self::AuthClientAuthorize
+                | Self::AuthClientsToken
+                | Self::OwnerBots
+                | Self::OwnerBot
+                | Self::OwnerBotMove
+                | Self::OwnerBotMemoryUndo
+                | Self::OwnerBotAutomations
+                | Self::OwnerBotAutomation
+                | Self::OwnerBotWebhooks
+                | Self::OwnerBotWebhook
+                | Self::OwnerBotWebhookRotate
+                | Self::OwnerBotWebhookDeliveries
+                | Self::OwnerBotRuns
+                | Self::OwnerBotNeeds
+                | Self::OwnerBotNeedResolve
+        )
+    }
+
+    pub const fn bulk_read_scope(self) -> Option<ReadScope> {
+        match self {
+            Self::OwnerSearch
+            | Self::OwnerSessionExport
+            | Self::OwnerSessionEntries
+            | Self::OwnerSessionEntryRaw
+            | Self::OwnerSessionEntryImage
+            | Self::OwnerSessionUpdates
+            | Self::OwnerSessionTurns
+            | Self::OwnerSessionTrace
+            | Self::OwnerHerderRun => Some(ReadScope::Owner),
+
+            Self::PublicSearch
+            | Self::PublicSessionExport
+            | Self::PublicSessionEntries
+            | Self::PublicSessionEntryRaw
+            | Self::PublicSessionEntryImage
+            | Self::PublicSessionUpdates
+            | Self::PublicSessionTurns
+            | Self::PublicSessionTrace => Some(ReadScope::Public),
+
+            Self::AgentSearch
+            | Self::AgentSessionEntries
+            | Self::AgentSessionTurns
+            | Self::AgentSessionTrace
+            | Self::AgentHerderRun => Some(ReadScope::Agent),
+
+            _ => None,
+        }
+    }
+
+    pub const fn is_nodes_gated(self) -> bool {
+        matches!(
+            self,
+            Self::NodeJoin
+                | Self::NodeSyncMagpie
+                | Self::NodeSyncMagpieAck
+                | Self::NodeSyncBots
+                | Self::NodeSyncBotDeliveryAck
+                | Self::NodeSyncBotMemory
+                | Self::NodeSyncBotRuns
+                | Self::NodeSyncBotRun
+                | Self::NodeSyncBotNeeds
+                | Self::NodeSyncBotNeed
+                | Self::OwnerNodeBrowserWs
+                | Self::OwnerNodes
+                | Self::OwnerNodesJoinTickets
+                | Self::OwnerNode
+                | Self::OwnerDeckProjectKeys
+                | Self::OwnerDeckProjects
+                | Self::OwnerDeckProject
+        )
+    }
+
+    pub const fn is_relay_gated(self) -> bool {
+        matches!(
+            self,
+            Self::OwnerRelaySessions
+                | Self::OwnerRelayRemembered
+                | Self::OwnerRelayEvents
+                | Self::OwnerRelayMessages
+                | Self::OwnerRelayRooms
+                | Self::OwnerRelayRoom
+                | Self::OwnerRelayRoomMembers
+                | Self::OwnerRelayRoomBoards
+                | Self::OwnerRelayBoard
+        )
+    }
+
+    /// Runs Stage 3 validation (`405 Allow` -> header-only `415` -> numeric path params -> strict
+    /// raw query-string validation) identically on Native, `PikaDO`, and `EdgeWorker` (`RFC-009` §6.2 #4).
+    pub fn validate_stage3(
+        self,
+        method: &str,
+        matched: &MatchedRoute,
+        raw_query: &str,
+        content_type: Option<&str>,
+        worker_cfg: &WorkerConfig,
+    ) -> Result<QueryParams, Box<HttpResponse>> {
+        let wrap = |mut resp: HttpResponse| -> Box<HttpResponse> {
+            if self.is_no_store_error() {
+                resp = resp.with_no_store();
+            }
+            Box::new(resp)
+        };
+
+        // 3a. Method check -> 405 Method Not Allowed + RFC 9110 Allow header (before 415 & 413!)
+        if !self.allows_method(method) {
+            return Err(wrap(
+                ApiError::method_not_allowed(self.allow_header()).into_http_response(),
+            ));
+        }
+
+        // 3b. Route-level exception: `POST /api/public/visitor-view` short-circuits 204 when
+        // `!visitor_analytics_enabled` BEFORE `415` and BEFORE body `413` (`RFC-009` §6.2 #4).
+        if self == Self::PublicVisitorView {
+            let qp = QueryParams::parse_strict(raw_query)
+                .map_err(|e| wrap(e.into_http_response()))?;
+            if !worker_cfg.visitor_analytics_enabled {
+                return Err(Box::new(HttpResponse::empty(204).with_no_store()));
+            }
+            if let Some(ct) = content_type
+                && !ct.to_ascii_lowercase().starts_with("application/json")
+            {
+                return Err(wrap(ApiError::unsupported_media_type().into_http_response()));
+            }
+            return Ok(qp);
+        }
+
+        // 3c. Strictly header-only `Content-Type` validation (`415 unsupported_media_type`)
+        // strictly AFTER `405 Allow` (`RFC-009` §6.2 #4):
+        // - Unconditional `application/json` on `POST`/`PATCH` `/api/v1/*` (incl. `POST /api/v1/login`)
+        //   and `POST /auth/clients/token`.
+        // - On `POST /auth/client/authorize`: accept `application/json`,
+        //   `application/x-www-form-urlencoded`, OR missing `Content-Type` ONLY when `!raw_query.is_empty()`.
+        if (self.is_api_v1() && matches!(method, "POST" | "PATCH"))
+            || (self == Self::AuthClientsToken && method == "POST")
+        {
+            check_json_content_type(content_type)
+                .map_err(|e| wrap(ApiError::from(e).into_http_response()))?;
+        } else if self == Self::AuthClientAuthorize && method == "POST" {
+            let ct = content_type
+                .unwrap_or("")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let ok_ct = ct == "application/json"
+                || ct == "application/x-www-form-urlencoded"
+                || (ct.is_empty() && !raw_query.is_empty());
+            if !ok_ct {
+                return Err(wrap(ApiError::unsupported_media_type().into_http_response()));
+            }
+        }
+
+        // 3d. Numeric path param validation (BEFORE session/resource lookup!).
+        match self {
+            Self::OwnerSessionEntryRaw | Self::PublicSessionEntryRaw => {
+                let raw_seq = matched.param_raw("seq").unwrap_or("");
+                if raw_seq.parse::<i64>().is_err() {
+                    return Err(wrap(
+                        ApiError::bad_request("invalid entry seq").into_http_response(),
+                    ));
+                }
+            }
+            Self::OwnerSessionEntryImage | Self::PublicSessionEntryImage => {
+                let raw_seq = matched.param_raw("seq").unwrap_or("");
+                let raw_idx = matched.param_raw("idx").unwrap_or("");
+                if raw_seq.parse::<i64>().is_err() || raw_idx.parse::<usize>().is_err() {
+                    return Err(wrap(
+                        ApiError::bad_request("invalid entry seq or image index")
+                            .into_http_response(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+
+        // 3e. Strict raw-query-string parsing & route-specific query validation
+        // (exempting `/auth/*` PKCE/HTML forms, `/__internal/tail-ingest`, `/api/health`).
+        if !self.is_strict_query_route() {
+            return Ok(QueryParams::default());
+        }
+        let qp = QueryParams::parse_strict(raw_query)
+            .map_err(|e| wrap(e.into_http_response()))?;
+
+        // Validate route-specific query parameters in Stage 3 (before body 413 and before 404 lookup).
+        let q_res: Result<(), ApiError> = match (self, method) {
+            (Self::OwnerTelemetry, "GET") => parse_telemetry_days(&qp).map(|_| ()),
+            (Self::OwnerExtensionUsage, "GET") => parse_extension_usage_days(&qp).map(|_| ()),
+            (Self::OwnerStatistics | Self::PublicStatistics | Self::AgentStatistics, "GET") => {
+                parse_statistics_query(&qp).map(|_| ())
+            }
+            (Self::OwnerUsage | Self::PublicUsage | Self::AgentUsage, "GET") => {
+                parse_usage_query(&qp).map(|_| ())
+            }
+            (Self::OwnerSessions | Self::PublicSessions | Self::AgentSessions, "GET") => {
+                parse_session_list_query(&qp).map(|_| ())
+            }
+            (
+                Self::OwnerSessionEntries | Self::PublicSessionEntries | Self::AgentSessionEntries,
+                "GET",
+            ) => parse_entries_query(&qp, self != Self::OwnerSessionEntries).map(|_| ()),
+            (Self::OwnerSessionEntryRaw | Self::PublicSessionEntryRaw, "GET") => {
+                parse_raw_omit_memory(&qp, self != Self::OwnerSessionEntryRaw).map(|_| ())
+            }
+            (Self::OwnerSessionUpdates | Self::PublicSessionUpdates, "GET") => {
+                parse_updates_since(&qp).map(|_| ())
+            }
+            (
+                Self::OwnerSessionTurns | Self::PublicSessionTurns | Self::AgentSessionTurns,
+                "GET",
+            ) => parse_turns_query_params(&qp).map(|_| ()),
+            (Self::OwnerSearch, "GET") => parse_search_query(&qp, ReadScope::Owner).map(|_| ()),
+            (Self::PublicSearch, "GET") => parse_search_query(&qp, ReadScope::Public).map(|_| ()),
+            (Self::AgentSearch, "GET") => parse_search_query(&qp, ReadScope::Agent).map(|_| ()),
+            (Self::OwnerHerderRuns | Self::AgentHerderRuns, "GET") => {
+                parse_herder_list_query(&qp).map(|_| ())
+            }
+            (Self::OwnerHerderRun | Self::AgentHerderRun, "GET") => {
+                parse_herder_detail_query(&qp).map(|_| ())
+            }
+            (Self::AgentMemory, "GET") => parse_agent_memory_view(&qp).map(|_| ()),
+            (Self::AgentMemorySearch, "GET") => parse_agent_memory_search_limit(&qp).map(|_| ()),
+            (Self::OwnerBotRuns, "GET") => parse_bot_runs_limit(&qp).map(|_| ()),
+            (Self::OwnerRelayRooms, "GET") => parse_relay_rooms_include_archived(&qp).map(|_| ()),
+            (Self::OwnerRelayRoom, "GET") => parse_relay_room_detail_query(&qp).map(|_| ()),
+            (Self::OwnerRelayEvents, "GET") => parse_relay_events_limit(&qp).map(|_| ()),
+            _ => Ok(()),
+        };
+        q_res.map_err(|e| wrap(e.into_http_response()))?;
+
+        Ok(qp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_table_builds_and_rejects_empty_params_and_wrong_segment_counts() {
+        assert!(matches!(
+            match_route("/api/public/webhooks/hook-1"),
+            RouteMatch::Matched(m) if m.id == RouteId::PublicWebhook && m.param_raw("hookId") == Some("hook-1")
+        ));
+        assert_eq!(match_route("/api/public/webhooks/a/b"), RouteMatch::NotFound);
+        assert_eq!(match_route("/api/public/webhooks//"), RouteMatch::NotFound);
+
+        // Multi-segment catchall *key
+        assert!(matches!(
+            match_route("/api/v1/workspace/projects/repo:https://github.com/org/repo"),
+            RouteMatch::Matched(m)
+                if m.id == RouteId::OwnerDeckProject
+                    && m.param_raw("key") == Some("repo:https://github.com/org/repo")
+        ));
+
+        // Wrong segment count on workspaces/agents
+        assert_eq!(
+            match_route("/api/v1/workspaces/agents/onlyone"),
+            RouteMatch::NotFound
+        );
+        assert!(matches!(
+            match_route("/api/v1/workspaces/agents/n1/a1"),
+            RouteMatch::Matched(m) if m.id == RouteId::OwnerWorkspaceAssignAgent
+                && m.param_raw("nodeId") == Some("n1")
+                && m.param_raw("agentId") == Some("a1")
+        ));
+
+        // Empty non-catchall `:param` segments on `//` MUST return NotFound
+        for bad in [
+            "/api/v1/sessions//entries",
+            "/api/v1/bots//runs",
+            "/api/v1/relay/rooms//members",
+            "/api/v1/sessions//turns",
+            "/api/v1/nodes//extra",
+        ] {
+            assert_eq!(match_route(bad), RouteMatch::NotFound, "expected 404 for {bad}");
+        }
+
+        // Unmatched /auth/* and /__internal/* MUST return NotFound (NOT UiFallback)
+        assert_eq!(match_route("/auth/unknown"), RouteMatch::NotFound);
+        assert_eq!(match_route("/__internal/unknown"), RouteMatch::NotFound);
+        assert_eq!(match_route("/api/unknown"), RouteMatch::NotFound);
+
+        // SPA paths fall back to UI
+        assert_eq!(match_route("/"), RouteMatch::UiFallback);
+        assert_eq!(match_route("/settings/nodes"), RouteMatch::UiFallback);
+        assert_eq!(match_route("/assets/app.js"), RouteMatch::UiFallback);
+    }
+}

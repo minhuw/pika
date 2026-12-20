@@ -62,7 +62,7 @@ describe("in a session", () => {
 
 	it("/memory log reports empty branches, lists branch activity, and is offered in completions and usage", async () => {
 		env.pika.routes.set("POST memory/notes", { body: { note: note({ id: "n-1", title: "Pitfall", hook: "run npm ci first" }), index: INDEX, indexBytes: INDEX.length, indexLines: 7, scopeIndexBytes: INDEX.length, scopeIndexLines: 7 } });
-		env.pika.routes.set("POST memory/notes/abc/forget", { status: 409, body: { error: "revision_conflict", note: note({ id: "abc", revision: 4 }) } });
+		env.pika.routes.set("POST memory/notes/abc/forget", { status: 409, body: { error: "revision_conflict", details: { note: note({ id: "abc", revision: 4 }) } } });
 		const h = await env.start();
 		await env.cmd("log", h); expect(env.lastNote).toEqual({ message: "No memory activity on this branch.", type: "info" });
 		await env.cmd("log now", h); expect(env.lastNote).toEqual({ message: "Usage: /memory [status|dream|stop|log]", type: "error" });

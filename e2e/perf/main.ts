@@ -405,7 +405,7 @@ async function startSelfCheckServer(tokens: Record<string, string>): Promise<{
 			let totalLines = 0;
 			for (const s of batch.streams ?? []) totalLines += s.lines.length;
 			if (totalLines > 4096) {
-				sendJson(res, 413, { error: "too_large" });
+				sendJson(res, 413, { error: "payload_too_large" });
 				return;
 			}
 
@@ -423,7 +423,7 @@ async function startSelfCheckServer(tokens: Record<string, string>): Promise<{
 					let off = 0;
 					for (const l of arr) off += Buffer.byteLength(l, "utf8") + 1;
 					if (st.offset !== off) {
-						sendJson(res, 409, { error: "conflict", key: st.key, length: off });
+						sendJson(res, 409, { error: "conflict", details: { key: st.key, length: off } });
 						return;
 					}
 					for (const l of st.lines) {
@@ -439,7 +439,7 @@ async function startSelfCheckServer(tokens: Record<string, string>): Promise<{
 				let sess = sessions.get(sidStr);
 				if (!sess) {
 					if (st.offset !== 0) {
-						sendJson(res, 409, { error: "conflict", key: st.key, length: 0 });
+						sendJson(res, 409, { error: "conflict", details: { key: st.key, length: 0 } });
 						return;
 					}
 					const headerLine = st.lines[0] ? (JSON.parse(st.lines[0]) as { cwd?: string; parentSession?: string; timestamp?: string }) : {};
@@ -479,7 +479,7 @@ async function startSelfCheckServer(tokens: Record<string, string>): Promise<{
 				}
 
 				if (st.offset !== sess.offset) {
-					sendJson(res, 409, { error: "conflict", key: st.key, length: sess.offset });
+					sendJson(res, 409, { error: "conflict", details: { key: st.key, length: sess.offset } });
 					return;
 				}
 

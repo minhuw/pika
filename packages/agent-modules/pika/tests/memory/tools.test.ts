@@ -189,7 +189,7 @@ it("memory_save creates and updates notes with canonical scopeKey (no scope fiel
 
 it("memory_save returns the current note on a revision conflict", async () => {
 	const stored = note({ revision: 3, title: "Stored title", body: "Stored body" });
-	onSave({ status: 409, body: { error: "revision_conflict", note: stored } });
+	onSave({ status: 409, body: { error: "revision_conflict", details: { note: stored } } });
 	expectHas((await expectErr(save({ ...PROJ, id: stored.id, expectedRevision: 2, title: "Mine", body: "b" }), /revision_conflict/)).text, [
 		`revision_conflict: note ${stored.id} is at revision 3, not 2; it changed since you read it. Its current state:`,
 		`## [${stored.id}] Stored title\nscope: project ${PROJECT} · category: project · revision: 3`,
@@ -211,13 +211,13 @@ it("memory_save passes tier: archival directly without a pre-save capability pro
 });
 
 it("memory_save explains a full per-scope memory and passes a bad request's message", async () => {
-	const base = { error: "memory_full", budget: "per_scope", indexBytes: 8300, indexLines: 150, limitBytes: 8192, limitLines: 200 };
+	const baseDetails = { budget: "per_scope", indexBytes: 8300, indexLines: 150, limitBytes: 8192, limitLines: 200 };
 	const other = { key: "repo:https://example.com/other", kind: "project", label: "other" };
 	const merge = "Nothing was saved. Merge related notes into one, shorten titles and hooks, or memory_forget notes that are no longer useful, then save again.";
 	const arch = 'Detailed reference or lookup notes can be saved with tier: "archival" (uses no index budget).';
 	for (const [status, body, args, expected, absent] of [
-		[422, { ...base, project: other }, PROJ, `memory_full: with this note project other's memory index alone would be 8300 bytes and 150 lines, over its independent limit of 8192 bytes and 200 lines. ${merge} ${arch}`, []],
-		[422, { ...base, project: null }, {}, `memory_full: with this note the user scope's memory index alone would be 8300 bytes and 150 lines, over its independent limit of 8192 bytes and 200 lines. Nothing was saved. Do not downgrade a user-wide rule into the project scope to work around a full user scope; either merge/shorten/forget user-scope notes, demote cold reference notes to tier: "archival", or tell the user. ${arch}`, []],
+		[422, { error: "memory_full", details: { ...baseDetails, project: other } }, PROJ, `memory_full: with this note project other's memory index alone would be 8300 bytes and 150 lines, over its independent limit of 8192 bytes and 200 lines. ${merge} ${arch}`, []],
+		[422, { error: "memory_full", details: { ...baseDetails, project: null } }, {}, `memory_full: with this note the user scope's memory index alone would be 8300 bytes and 150 lines, over its independent limit of 8192 bytes and 200 lines. Nothing was saved. Do not downgrade a user-wide rule into the project scope to work around a full user scope; either merge/shorten/forget user-scope notes, demote cold reference notes to tier: "archival", or tell the user. ${arch}`, []],
 		[400, { error: "bad_request", message: "hook must be one line" }, { hook: "a\nb" }, "the pika server refused the request (HTTP 400 bad_request): hook must be one line.", []],
 	] as [number, Record<string, unknown>, ToolArgs, string, string[]][]) {
 		onSave({ status, body });
@@ -255,7 +255,7 @@ it("memory_forget posts the revision, canonical scopeKey + projectName, and sess
 		method: "POST",
 		body: { expectedRevision: 1, scopeKey: PROJECT_SCOPE.key, projectName: PROJECT, sessionId: env.h.session.sessionId, reason: "obsolete" },
 	});
-	onForget(gone.id, { status: 409, body: { error: "revision_conflict", note: { ...gone, revision: 5, deletedAt: null } } });
+	onForget(gone.id, { status: 409, body: { error: "revision_conflict", details: { note: { ...gone, revision: 5, deletedAt: null } } } });
 	expectHas((await expectErr(forget({ id: gone.id, expectedRevision: 1 }), /is at revision 5, not 1/)).text, ["If it should still go, call memory_forget again with expectedRevision 5."]);
 });
 
@@ -270,7 +270,7 @@ it("summarizes a successful save or forget by action, revision, and scope withou
 	const bare = "Forgot note x (now revision 3) in user: T — H\nmore";
 	expect([first.isError, writeSummary(saveAction(s), first.details, first.text), updated.isError, writeSummary(saveAction(upd), updated.details, updated.text), forgot.isError, writeSummary("forgot", forgot.details, forgot.text), writeSummary("forgot", {}, bare), writeSummary(saveAction(s), undefined, bare)])
 		.toEqual([false, `created · rev 1 · project ${PROJECT}`, false, "updated · rev 4 · user", false, `forgot · rev 3 · project ${PROJECT}`, "Forgot note x (now revision 3) in user: T — H", "Forgot note x (now revision 3) in user: T — H"]);
-	onSave({ status: 409, body: { error: "revision_conflict", note: { ...created, revision: 5 } } });
+	onSave({ status: 409, body: { error: "revision_conflict", details: { note: { ...created, revision: 5 } } } });
 	const refused = await save(upd);
 	expect([refused.isError, firstLine(refused.text)]).toEqual([true, refused.text.split("\n")[0]]);
 	for (const name of ["memory_read", "memory_save", "memory_forget"]) {

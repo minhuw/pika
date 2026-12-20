@@ -317,8 +317,8 @@ pub fn validate_batch_syntax(
                 || staged.raw_bytes == 0
             {
                 return Err(CoreError::BadRequest(format!(
-                    "invalid_staged_line: invalid staged reference {}",
-                    staged.staged_key
+                    "invalid_staged_line: key={} invalid staged reference {}",
+                    s.key, staged.staged_key
                 )));
             }
             if staged.raw_bytes > PJL_MAX_LINE_BYTES {
@@ -1158,13 +1158,16 @@ where
         }
         if !raw.ends_with(b"\n") || raw[..raw.len() - 1].contains(&b'\n') {
             return Err(CoreError::BadRequest(format!(
-                "invalid_staged_line: {} must end with a single LF and contain no embedded LF",
-                staged.staged_key
+                "invalid_staged_line: key={} {} must end with a single LF and contain no embedded LF",
+                st.prepared.key, staged.staged_key
             )));
         }
         let line_content_bytes = &raw[..raw.len() - 1];
         let line_str = std::str::from_utf8(line_content_bytes).map_err(|_| {
-            CoreError::BadRequest(format!("invalid_staged_utf8: {}", staged.staged_key))
+            CoreError::BadRequest(format!(
+                "invalid_staged_utf8: key={} {}",
+                st.prepared.key, staged.staged_key
+            ))
         })?;
 
         let snap = plan.streams.get(&st.prepared.key).unwrap_or(&empty_snap);

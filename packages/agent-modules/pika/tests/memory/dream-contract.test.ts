@@ -45,7 +45,7 @@ describe("one dream per process and preemption", () => {
 
 describe("the idle trigger ends quietly", () => {
 	it.each([
-		["dream_busy", async () => env.serve({ lease: { status: 409, body: { error: "dream_busy", expiresAt: "2026-11-08T10:15:00Z" } } }), true],
+		["dream_busy", async () => env.serve({ lease: { status: 409, body: { error: "dream_busy", details: { expiresAt: "2026-11-08T10:15:00Z" } } } }), true],
 		["a server error", async () => env.serve({ lease: { status: 500, body: { error: "internal" } } }), true],
 		["unreachable server", async () => { await env.pika.stop(); }, false],
 	])("on %s", async (_name, setup, checkRetry) => {

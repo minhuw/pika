@@ -1176,10 +1176,10 @@ pub async fn handle_session_entries_bytes<M: Meta, O: Objects>(
     query: EntriesQuery,
     image_url_prefix: Option<&str>,
 ) -> Result<Vec<u8>, ReadError> {
+    let pin = acquire_session_read_pin(cfg, meta, clock, session_id, scope)?;
     if entries_seq_range(&query).is_none() {
         return Ok(br#"{"items":[]}"#.to_vec());
     }
-    let pin = acquire_session_read_pin(cfg, meta, clock, session_id, scope)?;
     handle_session_entries_bytes_with_pin(
         cfg,
         &pin,
