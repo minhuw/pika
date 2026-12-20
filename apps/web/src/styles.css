@@ -932,22 +932,49 @@
 		border: 0;
 		border-top: 1px solid var(--color-line);
 	}
+	.prose-pika [data-markdown-table] {
+		margin-top: 0.75rem;
+		margin-bottom: 0.75rem;
+	}
 	.prose-pika table {
+		width: 100%;
 		border-collapse: collapse;
-		font-size: 0.93em;
+		font-size: 13px;
+		line-height: 1.55;
+		color: var(--color-ink);
 	}
 	.prose-pika th,
 	.prose-pika td {
-		border: 1px solid var(--color-line);
-		padding: 0.3em 0.6em;
+		border: 0;
+		border-bottom: 1px solid color-mix(in srgb, var(--color-line) 72%, transparent);
+		padding: 10px 14px;
 		text-align: left;
-		overflow-wrap: normal;
+		vertical-align: middle;
+		overflow-wrap: break-word;
 		word-break: normal;
+	}
+	.prose-pika th + th,
+	.prose-pika td + td {
+		border-left: 1px solid color-mix(in srgb, var(--color-line) 48%, transparent);
 	}
 	.prose-pika th {
 		font-weight: 600;
-		background: var(--color-soft);
+		color: var(--color-ink);
+		background: color-mix(in srgb, var(--color-sidebar) 52%, var(--color-page));
+		border-bottom: 1px solid var(--color-line);
 		white-space: nowrap;
+	}
+	.prose-pika tbody tr:last-child td {
+		border-bottom: 0;
+	}
+	.prose-pika tbody tr {
+		transition: background-color 120ms ease;
+	}
+	.prose-pika tbody tr:hover td {
+		background: color-mix(in srgb, var(--color-sidebar) 45%, transparent);
+	}
+	.prose-pika td .code-chip {
+		font-size: 12px;
 	}
 	.prose-pika input[type="checkbox"] {
 		margin-right: 0.4em;
@@ -998,6 +1025,11 @@
 	}
 	.prose-thinking table {
 		font-size: 11px;
+		line-height: 1.45;
+	}
+	.prose-thinking th,
+	.prose-thinking td {
+		padding: 5px 9px;
 	}
 
 	.code-block {

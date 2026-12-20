@@ -11,6 +11,7 @@ import {
 	parseFileLinkHref,
 	parseInlineFileRef,
 } from "./FileTypeIcon";
+import { InteractiveMarkdownTable } from "./InteractiveMarkdownTable";
 import { cx } from "./ui";
 
 export interface MarkdownFileTarget {
@@ -269,11 +270,16 @@ function createMarkdownComponents(streaming: boolean): Components {
 				</a>
 			);
 		},
-		table: ({ children }) => (
-			<div className="max-w-full overflow-x-auto" data-markdown-table="">
-				<table>{children}</table>
-			</div>
-		),
+		table: ({ children }) =>
+			streaming ? (
+				<div className="overflow-hidden rounded-[6px] border border-line bg-page" data-markdown-table="">
+					<div className="max-w-full overflow-x-auto">
+						<table className="!my-0 !w-full">{children}</table>
+					</div>
+				</div>
+			) : (
+				<InteractiveMarkdownTable>{children}</InteractiveMarkdownTable>
+			),
 		img: ({ src, alt, title }) => {
 			const classified = classifyImageSrc(typeof src === "string" ? src : undefined);
 			if (classified.kind === "allowed") {

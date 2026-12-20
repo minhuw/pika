@@ -1,4 +1,4 @@
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
@@ -133,6 +133,51 @@ export interface ToolCardOutputSectionProps {
 	attrPrefix: "bash" | "mcp";
 }
 
+function renderHighlightedLine(line: string, matcher: RegExp | string): ReactNode {
+	if (typeof matcher === "string") {
+		const lowerLine = line.toLowerCase();
+		const lowerNeedle = matcher.toLowerCase();
+		if (!lowerNeedle) return line;
+		const parts: ReactNode[] = [];
+		let cursor = 0;
+		let idx = lowerLine.indexOf(lowerNeedle, cursor);
+		let key = 0;
+		while (idx !== -1) {
+			if (idx > cursor) parts.push(line.slice(cursor, idx));
+			parts.push(
+				<mark key={key++} className="rounded-[2px] bg-yellow/25 px-0.5 text-ink">
+					{line.slice(idx, idx + lowerNeedle.length)}
+				</mark>,
+			);
+			cursor = idx + lowerNeedle.length;
+			idx = lowerLine.indexOf(lowerNeedle, cursor);
+		}
+		if (cursor < line.length) parts.push(line.slice(cursor));
+		return parts.length > 0 ? parts : line;
+	}
+
+	const flags = matcher.flags.includes("g") ? matcher.flags : `${matcher.flags}g`;
+	const re = new RegExp(matcher.source, flags);
+	const parts: ReactNode[] = [];
+	let cursor = 0;
+	let key = 0;
+	for (const match of line.matchAll(re)) {
+		const start = match.index ?? 0;
+		const text = match[0] ?? "";
+		if (!text) continue;
+		if (start > cursor) parts.push(line.slice(cursor, start));
+		parts.push(
+			<mark key={key++} className="rounded-[2px] bg-yellow/25 px-0.5 text-ink">
+				{text}
+			</mark>,
+		);
+		cursor = start + text.length;
+		if (parts.length > 80) break;
+	}
+	if (cursor < line.length) parts.push(line.slice(cursor));
+	return parts.length > 0 ? parts : line;
+}
+
 export function ToolCardOutputSection({
 	output,
 	copyText,
@@ -148,6 +193,10 @@ export function ToolCardOutputSection({
 }: ToolCardOutputSectionProps) {
 	const [expanded, setExpanded] = useState(false);
 	const [showAllChars, setShowAllChars] = useState(false);
+	const [filterOpen, setFilterOpen] = useState(false);
+	const [filterQuery, setFilterQuery] = useState("");
+	const [filterRegex, setFilterRegex] = useState(false);
+	const filterInputRef = useRef<HTMLInputElement>(null);
 	const { copied: copiedOutput, copy: copyOutput } = useCopyFeedback();
 
 	const effectiveCopy = copyText ?? output;
@@ -160,6 +209,51 @@ export function ToolCardOutputSection({
 	const canFoldLines = !customBody && lines.length > LONG_OUTPUT_LINE_THRESHOLD && hiddenLineCount >= 3;
 	const canFoldChars = !customBody && !canFoldLines && output.length > LONG_OUTPUT_CHAR_THRESHOLD;
 	const isLong = canFoldLines || canFoldChars;
+	const canFilter = !customBody && lines.length > LONG_OUTPUT_LINE_THRESHOLD;
+
+	const filterResult = useMemo(() => {
+		const trimmed = filterQuery.trim();
+		if (!canFilter || !filterOpen || !trimmed) {
+			return { active: false as const, error: undefined as string | undefined, matches: [] as Array<{ lineNo: number; text: string }>, matcher: null as RegExp | string | null };
+		}
+		if (filterRegex) {
+			try {
+				const re = new RegExp(trimmed, "i");
+				const matches: Array<{ lineNo: number; text: string }> = [];
+				for (let i = 0; i < lines.length; i++) {
+					const text = lines[i]!;
+					if (re.test(text)) matches.push({ lineNo: i + 1, text });
+				}
+				return { active: true as const, error: undefined, matches, matcher: re };
+			} catch (err) {
+				return {
+					active: true as const,
+					error: err instanceof Error ? err.message : "Invalid regex",
+					matches: [] as Array<{ lineNo: number; text: string }>,
+					matcher: null,
+				};
+			}
+		}
+		const needle = trimmed.toLowerCase();
+		const matches: Array<{ lineNo: number; text: string }> = [];
+		for (let i = 0; i < lines.length; i++) {
+			const text = lines[i]!;
+			if (text.toLowerCase().includes(needle)) matches.push({ lineNo: i + 1, text });
+		}
+		return { active: true as const, error: undefined, matches, matcher: trimmed };
+	}, [canFilter, filterOpen, filterQuery, filterRegex, lines]);
+
+	const toggleFilter = () => {
+		setFilterOpen((open) => {
+			const next = !open;
+			if (next) {
+				queueMicrotask(() => filterInputRef.current?.focus());
+			} else {
+				setFilterQuery("");
+			}
+			return next;
+		});
+	};
 
 	const tooManyChars = expanded && output.length > DISPLAY_CHAR_LIMIT && !showAllChars;
 	const renderedFull = tooManyChars ? output.slice(0, DISPLAY_CHAR_LIMIT) : output;
@@ -228,7 +322,23 @@ export function ToolCardOutputSection({
 				</div>
 				<div className="flex shrink-0 items-center gap-1.5">
 					{headerExtra}
-					{isLong && expanded && (
+					{canFilter && (
+						<button
+							type="button"
+							onClick={toggleFilter}
+							aria-pressed={filterOpen}
+							title={filterOpen ? "Close output filter" : "Filter output lines"}
+							aria-label={filterOpen ? "Close output filter" : "Filter output lines"}
+							{...{ [`data-${attrPrefix}-filter-toggle`]: "" }}
+							className={cx(
+								"inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-[4px] transition-colors focus-visible:outline-2 focus-visible:outline-accent",
+								filterOpen ? "bg-page text-ink" : "text-subtle hover:bg-hover hover:text-ink",
+							)}
+						>
+							<Icon name="search" size={12} />
+						</button>
+					)}
+					{isLong && expanded && !filterResult.active && (
 						<button
 							type="button"
 							onClick={() => setExpanded(false)}
@@ -251,8 +361,99 @@ export function ToolCardOutputSection({
 				</div>
 			</div>
 
+			{canFilter && filterOpen && (
+				<div
+					className={cx(
+						"mb-1.5 flex items-center gap-1.5 rounded-[4px] border bg-page/90 px-2 py-1",
+						filterResult.error ? "border-red/50" : "border-line",
+					)}
+					{...{ [`data-${attrPrefix}-filter-bar`]: "" }}
+				>
+					<Icon name="search" size={11} className="shrink-0 text-subtle" />
+					<input
+						ref={filterInputRef}
+						type="text"
+						value={filterQuery}
+						onChange={(e) => setFilterQuery(e.target.value)}
+						onKeyDown={(e) => {
+							if (e.key === "Escape") {
+								e.preventDefault();
+								setFilterQuery("");
+								setFilterOpen(false);
+							}
+						}}
+						placeholder={filterRegex ? "Filter by regex…" : "Filter lines…"}
+						aria-label="Filter output lines"
+						{...{ [`data-${attrPrefix}-filter-input`]: "" }}
+						className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-ink outline-none placeholder:text-subtle"
+					/>
+					{filterResult.active && (
+						<span
+							className={cx(
+								"shrink-0 font-mono text-[11px] tnum",
+								filterResult.error || filterResult.matches.length === 0 ? "text-red" : "text-subtle",
+							)}
+							{...{ [`data-${attrPrefix}-filter-count`]: "" }}
+						>
+							{filterResult.error ? "invalid" : `${formatCount(filterResult.matches.length)}/${formatCount(lines.length)}`}
+						</span>
+					)}
+					<button
+						type="button"
+						onClick={() => setFilterRegex((v) => !v)}
+						aria-pressed={filterRegex}
+						title="Use regular expression"
+						aria-label="Use regular expression"
+						{...{ [`data-${attrPrefix}-filter-regex`]: "" }}
+						className={cx(
+							"inline-flex h-4 shrink-0 cursor-pointer items-center rounded-[3px] px-1 font-mono text-[11px] transition-colors",
+							filterRegex ? "bg-blue/15 font-medium text-blue" : "text-subtle hover:bg-hover hover:text-ink",
+						)}
+					>
+						.*
+					</button>
+					{filterQuery && (
+						<button
+							type="button"
+							onClick={() => setFilterQuery("")}
+							title="Clear filter"
+							aria-label="Clear filter"
+							className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-[3px] text-subtle hover:bg-hover hover:text-ink"
+						>
+							<Icon name="close" size={10} />
+						</button>
+					)}
+				</div>
+			)}
+
 			{customBody ? (
 				customBody
+			) : filterResult.active ? (
+				filterResult.error ? (
+					<div className="font-sans text-[11px] text-red" {...{ [`data-${attrPrefix}-filter-error`]: "" }}>
+						{filterResult.error}
+					</div>
+				) : filterResult.matches.length === 0 ? (
+					<div className="py-1 font-sans text-[11px] italic text-subtle" {...{ [`data-${attrPrefix}-filter-empty`]: "" }}>
+						No lines match “{filterQuery.trim()}”.
+					</div>
+				) : (
+					<div className="max-h-[420px] overflow-auto pr-1 font-mono text-[12px] leading-[1.5]" {...{ [`data-${attrPrefix}-filter-matches`]: "" }}>
+						{filterResult.matches.slice(0, 500).map((item) => (
+							<div key={item.lineNo} className="flex items-start gap-2.5">
+								<span className="w-[4ch] shrink-0 select-none text-right text-[11px] text-subtle/70 tnum">{item.lineNo}</span>
+								<span className={cx("min-w-0 flex-1 whitespace-pre-wrap break-words", isError ? "text-ink" : "text-ink/90")}>
+									{filterResult.matcher ? renderHighlightedLine(item.text, filterResult.matcher) : item.text}
+								</span>
+							</div>
+						))}
+						{filterResult.matches.length > 500 && (
+							<div className="mt-1 font-sans text-[11px] italic text-subtle">
+								Showing first 500 of {formatCount(filterResult.matches.length)} matching lines.
+							</div>
+						)}
+					</div>
+				)
 			) : hasOutputText ? (
 				!isLong ? (
 					<pre className={preClass}>{output}</pre>

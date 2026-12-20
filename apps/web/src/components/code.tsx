@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useCopyFeedback } from "../lib/clipboard";
 import { getCachedHighlight, highlightCodeSync, loadHighlighter, normalizeLanguage } from "../lib/highlight";
+import { Icon } from "./icons";
 import { cx } from "./ui";
 
 const HIGHLIGHT_LIMIT = 200_000;
@@ -107,9 +108,14 @@ export function CodeBlock({
 					type="button"
 					onClick={() => void copy(code)}
 					aria-label="Copy code"
-					className="rounded-sm px-1.5 py-0.5 text-[11px] text-muted transition-colors hover:bg-hover hover:text-ink"
+					title={copied ? "Copied" : "Copy code"}
+					data-code-copy=""
+					className={cx(
+						"inline-flex size-5 cursor-pointer items-center justify-center rounded-[4px] transition-colors hover:bg-hover",
+						copied ? "text-green" : "text-subtle hover:text-ink",
+					)}
 				>
-					{copied ? "Copied" : "Copy"}
+					<Icon name={copied ? "check" : "copy"} size={12} />
 				</button>
 			</div>
 			<pre

@@ -107,6 +107,20 @@ describe("tool renderers", () => {
 		fireEvent.click(node.querySelector("[data-bash-collapse-output]")!);
 		expect(node.querySelector("[data-bash-output-folded]")).not.toBeNull();
 
+		// Inline output line filter narrows long output with match count & regex support.
+		fireEvent.click(node.querySelector("[data-bash-filter-toggle]")!);
+		const filterInput = node.querySelector<HTMLInputElement>("[data-bash-filter-input]")!;
+		fireEvent.change(filterInput, { target: { value: "line 22" } });
+		expect(node.querySelector("[data-bash-filter-count]")?.textContent).toBe("1/30");
+		expect(node.querySelector("[data-bash-filter-matches]")?.textContent).toContain("line 22: test output");
+		fireEvent.click(node.querySelector("[data-bash-filter-regex]")!);
+		fireEvent.change(filterInput, { target: { value: "line (1|2)0:" } });
+		expect(node.querySelector("[data-bash-filter-count]")?.textContent).toBe("2/30");
+		fireEvent.change(filterInput, { target: { value: "[invalid" } });
+		expect(node.querySelector("[data-bash-filter-error]")).not.toBeNull();
+		fireEvent.keyDown(filterInput, { key: "Escape" });
+		expect(node.querySelector("[data-bash-filter-bar]")).toBeNull();
+
 		// Clicking truncated fullOutputPath opens log file in Code Editor.
 		fireEvent.click(node.querySelector("[data-bash-open-log='/tmp/pi-long.log']")!);
 		expect(opened).toEqual([{ path: "/tmp/pi-long.log", isDir: false }]);
@@ -192,15 +206,27 @@ describe("tool renderers", () => {
 		expect(node.querySelector("[data-mcp-param='labels'] [data-mcp-param-chips]")?.textContent).toBe("uimcp");
 
 		// Params -> JSON toggle shows verbatim formatted JSON arguments.
-		fireEvent.click(within(node).getByRole("button", { name: "JSON" }));
+		fireEvent.click(within(node.querySelector("[data-mcp-args-toggle]")!).getByRole("button", { name: "JSON" }));
 		expect(node.querySelector("[data-mcp-raw-args] pre[data-language='json']")?.textContent).toContain('"repo": "minhuw/pika"');
 
-		// Minified JSON array auto-pretty-prints, folds long output, and toggles Pretty|Raw.
+		// Homogeneous JSON object array auto-upgrades to interactive Table | JSON | Raw view.
+		const outputToggle = node.querySelector<HTMLElement>("[data-mcp-output-toggle]")!;
+		expect(node.querySelector("[data-mcp-table]")).not.toBeNull();
+		expect(node.textContent).toContain("Table · 4 rows");
+		// Sort descending by `number` column (`43` first) and filter to `#42`.
+		fireEvent.click(node.querySelector("[data-mcp-table-sort='number']")!);
+		fireEvent.click(node.querySelector("[data-mcp-table-sort='number']")!);
+		expect(node.querySelector("[data-mcp-table] tbody tr")?.textContent).toContain("43");
+		fireEvent.change(node.querySelector("[data-mcp-table-filter]")!, { target: { value: "PR #42" } });
+		expect(node.querySelectorAll("[data-mcp-table] tbody tr")).toHaveLength(1);
+
+		// Switching output toggle to JSON shows folded pretty JSON; Raw shows minified raw string.
+		fireEvent.click(within(outputToggle).getByRole("button", { name: "JSON" }));
 		expect(node.querySelector("[data-mcp-output-folded]")).not.toBeNull();
 		expect(node.textContent).toContain("JSON · 4 items");
 		fireEvent.click(node.querySelector("[data-mcp-expand-output]")!);
 		expect(node.querySelector("[data-mcp-output-full]")?.textContent).toContain('"number": 43');
-		fireEvent.click(within(node).getByRole("button", { name: "Raw" }));
+		fireEvent.click(within(outputToggle).getByRole("button", { name: "Raw" }));
 		expect(node.textContent).toContain('[{"number":40');
 
 		// Empty output collapses to compact `Output · No output` strip with `ok` badge and no Copy output button.
