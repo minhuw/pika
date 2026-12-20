@@ -9,7 +9,8 @@ use std::collections::HashMap;
 
 use crate::catalog::SegmentRow;
 use crate::pjl::{
-    PjlDecodedFrame, PjlFooter, PjlLine, fetch_pjl_footer, plan_pjl_frames, verify_decoded_frame,
+    FrameDirEntry, PjlDecodedFrame, PjlFooter, PjlLine, fetch_pjl_footer, plan_pjl_frames,
+    verify_decoded_frame,
 };
 use crate::read_pin::{
     InlineChunkSnap, ReadPin, ReadPinMeta, check_pin_deadline, load_sealed_fallback,
@@ -139,6 +140,24 @@ impl PjlFrameCursor {
     #[inline]
     pub fn remaining_frames(&self) -> usize {
         self.end_frame_exclusive.saturating_sub(self.next_frame_idx)
+    }
+
+    #[inline]
+    pub fn next_frame_entry(&self) -> Option<&FrameDirEntry> {
+        if self.next_frame_idx < self.end_frame_exclusive {
+            self.footer.frames.get(self.next_frame_idx)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn advance_frame(&mut self) {
+        self.current_frame = None;
+        self.current_line_idx = 0;
+        if self.next_frame_idx < self.end_frame_exclusive {
+            self.next_frame_idx += 1;
+        }
     }
 
     /// Range-streams and decompresses the next single `.pjl` frame (dropping any previously cached

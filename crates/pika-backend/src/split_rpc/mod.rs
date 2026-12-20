@@ -44,7 +44,9 @@ pub use ingest::{
     do_commit_batch, do_ingest_heads, do_ingest_heads_budgeted, worker_prepare_ingest,
 };
 pub use jobs::{
-    JobBeginRpcResp, JobCommitRpcReq, JobCommitRpcResp, do_job_begin, do_job_commit,
+    CompactTombstonesPageReq, CompactTombstonesPageResp, EDGE_FLUSH_HOT_HALVED_JSON_BUDGET_BYTES,
+    EDGE_FLUSH_HOT_JSON_BUDGET_BYTES, EDGE_QUEUE_LEASE_TTL_MS, JobBeginRpcResp, JobCommitRpcReq,
+    JobCommitRpcResp, do_compact_tombstones_page, do_job_begin, do_job_commit,
 };
 pub use queue_exec::{
     worker_execute_compact_splits, worker_execute_flush_hot, worker_execute_seal,
@@ -56,6 +58,8 @@ pub use read::{
     do_session_read_plan, session_stream_key, worker_stream_session_ndjson,
 };
 pub use search::{
-    LocalSplitSearchCatalog, SearchPlanRpcReq, SearchResolveRpcReq, SearchResolveRpcResp,
-    do_search_plan, do_search_resolve, search_params_from_query_map, worker_execute_search,
+    DO_MAX_SEARCH_PLAN_RPC_BYTES, LocalSplitSearchCatalog, SearchPlanRpcOutcome, SearchPlanRpcReq,
+    SearchResolveRpcReq, SearchResolveRpcResp, do_search_plan, do_search_plan_budgeted,
+    do_search_plan_budgeted_with_limit, do_search_resolve, search_params_from_query_map,
+    worker_execute_search,
 };

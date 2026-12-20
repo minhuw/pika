@@ -191,12 +191,13 @@ mod entrypoints {
     use pika_backend::serde::de::DeserializeOwned;
     use pika_backend::split_rpc::{
         AuthNodeReq, AuthNodeResp, AuthOwnerReq, AuthOwnerResp, BulkReadRoute, CommitBatchRpc,
-        CommitBatchRpcResp, IngestHeadsReq, JobBeginRpcResp, JobCommitRpcReq, ReadPinRpcReq,
-        ReadPinRpcResp, ReadTailChunkReq, ReadTailChunkResp, RegisterIntentsReq, SearchPlanRpcReq,
-        SearchResolveRpcReq, SearchResolveRpcResp, SessionReadPlanReq, SessionReadPlanResp,
-        StreamingSha256, parse_bulk_read_route, parse_query_map, search_params_from_query_map,
-        session_stream_key, worker_execute_compact_splits, worker_execute_flush_hot,
-        worker_execute_seal, worker_execute_search, worker_execute_sweep_gc, worker_prepare_ingest,
+        CommitBatchRpcResp, CompactTombstonesPageReq, CompactTombstonesPageResp, IngestHeadsReq,
+        JobBeginRpcResp, JobCommitRpcReq, ReadPinRpcReq, ReadPinRpcResp, ReadTailChunkReq,
+        ReadTailChunkResp, RegisterIntentsReq, SearchPlanRpcReq, SearchResolveRpcReq,
+        SearchResolveRpcResp, SessionReadPlanReq, SessionReadPlanResp, StreamingSha256,
+        parse_bulk_read_route, parse_query_map, search_params_from_query_map, session_stream_key,
+        worker_execute_compact_splits, worker_execute_flush_hot, worker_execute_seal,
+        worker_execute_search, worker_execute_sweep_gc, worker_prepare_ingest,
         worker_stream_session_ndjson,
     };
     use pika_backend::telemetry_api::{ServerTimingMetrics, resolve_req_id};
@@ -205,6 +206,7 @@ mod entrypoints {
     use pika_core::mem_cap::{IsolateRole, MemOpClass, current_heap_bytes, wasm_memory_mb};
     use pika_core::object_writer::BufferedObjectWriter;
     use pika_core::read_pin::{PreloadedTailChunks, ReadScope};
+    use pika_core::seal::SealInlineFetcher;
     use pika_core::search_index::pipeline::{
         ResolveGroupsInput, ResolveGroupsOutput, SearchCatalog, SearchPlan, SearchRequest,
         SessionMeta,
@@ -394,6 +396,54 @@ mod entrypoints {
                 ))
             })
         }
+    }
+
+    struct EdgeSealInlineFetcher<'a> {
+        stub: &'a Stub,
+        uid: &'a str,
+        req_id: &'a str,
+    }
+
+    impl SealInlineFetcher for EdgeSealInlineFetcher<'_> {
+        async fn fetch_inline_chunk(
+            &self,
+            stream_id: i64,
+            start_off: u64,
+        ) -> CoreResult<Option<Vec<u8>>> {
+            match call_do_rpc::<_, ReadTailChunkResp>(
+                self.stub,
+                self.uid,
+                self.req_id,
+                "/__internal/read-tail-chunk",
+                &ReadTailChunkReq {
+                    stream_id,
+                    start_off,
+                },
+                512 * 1024,
+            )
+            .await
+            {
+                Ok(resp) => match resp.inline_bytes_b64.as_deref() {
+                    Some(b64) => base64_decode(b64).map(Some).ok_or_else(|| {
+                        CoreError::StorageInconsistency(
+                            "invalid base64 inline_bytes from read-tail-chunk".into(),
+                        )
+                    }),
+                    None => Ok(None),
+                },
+                Err((404, _)) => Ok(None),
+                Err((status, msg)) => Err(CoreError::ServiceUnavailable(format!(
+                    "read-tail-chunk RPC failed (HTTP {status}): {msg}"
+                ))),
+            }
+        }
+    }
+
+    fn is_transient_stage2_err(err: &CoreError) -> bool {
+        matches!(
+            err,
+            CoreError::ServiceUnavailable(_) | CoreError::MemPoolBusy(_)
+        )
     }
 
     async fn fetch_inline_tail_chunk(
@@ -1695,10 +1745,31 @@ mod entrypoints {
                 continue;
             };
             let req_id = resolve_req_id(job.req_id(), &id_gen);
+
+            // RFC-009 §6.1 4A.2: Acquire `MemPermit` BEFORE calling `/__internal/job-begin` so
+            // `MemPoolBusy` retries via `msg.retry()` with 0 DO RPCs and 0 `attempt_count` burn.
+            let op_class = match job {
+                JobMessage::Seal { .. } => Some(MemOpClass::QueueSealSlice),
+                JobMessage::FlushHot { .. } => Some(MemOpClass::QueueFlushHot),
+                JobMessage::CompactSplits { .. } => Some(MemOpClass::QueueCompactSplits),
+                JobMessage::SweepGc { .. } => Some(MemOpClass::QueueSweepGc),
+                JobMessage::RepriceChunk { .. } => None,
+            };
+            let permit = match op_class {
+                Some(op) => match caps.try_acquire(op) {
+                    Ok(p) => Some(p),
+                    Err(_) => {
+                        msg.retry();
+                        continue;
+                    }
+                },
+                None => None,
+            };
+
             let stub = namespace.get_by_name(&uid)?;
 
-            // RFC-007 §3.1.3: Atomically increment durable `attempt_count` in PikaDO BEFORE
-            // touching R2; attempt 2 halves fan-in/slice budgets; attempt 3 quarantines target.
+            // RFC-007 §3.1.3 / RFC-009 §6.1 4A.2: Atomically check live leases (`InFlight`),
+            // increment durable `attempt_count`, clean up expired leases, and plan inside PikaDO.
             let Ok(begin) = call_do_rpc::<_, JobBeginRpcResp>(
                 &stub, &uid, &req_id, "/__internal/job-begin", job, 1024 * 1024,
             )
@@ -1714,62 +1785,112 @@ mod entrypoints {
                 req_id: &req_id,
                 max_resp_bytes: 64 * 1024,
             };
-            let job_out: std::result::Result<Option<JobCommitRpcReq>, ()> =
-                match begin {
-                    JobBeginRpcResp::Quarantined { .. } | JobBeginRpcResp::CompletedInDo { .. } => {
-                        msg.ack();
-                        continue;
-                    }
-                    JobBeginRpcResp::SweepGc { expired_intents, due, .. } => {
-                        worker_execute_sweep_gc(&objs, &caps, expired_intents, due)
-                            .await
-                            .map(|(_, ids)| {
-                                Some(JobCommitRpcReq::SweepGc {
-                                    uid: uid.clone(),
-                                    succeeded_retired_ids: ids,
-                                })
+
+            let mut active_lease_id: Option<String> = None;
+            let mut seal_retry_ctx: Option<(i64, String)> = None;
+            let job_out: CoreResult<Option<JobCommitRpcReq>> = match begin {
+                JobBeginRpcResp::Quarantined { .. }
+                | JobBeginRpcResp::CompletedInDo { .. }
+                | JobBeginRpcResp::InFlight { .. } => {
+                    msg.ack();
+                    continue;
+                }
+                JobBeginRpcResp::SweepGc {
+                    expired_intents,
+                    due,
+                    ..
+                } => {
+                    let p = permit.as_ref().expect("QueueSweepGc permit acquired");
+                    worker_execute_sweep_gc(&objs, p, expired_intents, due)
+                        .await
+                        .map(|(_, ids)| {
+                            Some(JobCommitRpcReq::SweepGc {
+                                uid: uid.clone(),
+                                succeeded_retired_ids: ids,
                             })
-                            .map_err(|_| ())
+                        })
+                }
+                JobBeginRpcResp::Seal { plan, .. } => {
+                    if let Some(lid) = plan.lease_id.clone() {
+                        active_lease_id = Some(lid.clone());
+                        seal_retry_ctx = Some((plan.stream_id, lid));
                     }
-                    JobBeginRpcResp::Seal { mut plan, .. } => {
-                        for tc in &mut plan.slice_chunks {
-                            if tc.staged_object.is_none() && tc.inline_bytes.is_none() {
-                                tc.inline_bytes = fetch_inline_tail_chunk(
-                                    &stub, &uid, &req_id, tc.stream_id, tc.start_off as u64,
-                                )
-                                .await;
+                    let p = permit.as_ref().expect("QueueSealSlice permit acquired");
+                    let inline_fetcher = EdgeSealInlineFetcher {
+                        stub: &stub,
+                        uid: &uid,
+                        req_id: &req_id,
+                    };
+                    worker_execute_seal(
+                        &engine_cfg,
+                        &uid,
+                        &plan,
+                        &objs,
+                        &codec,
+                        &clock,
+                        &id_gen,
+                        p,
+                        &intent_sink,
+                        &inline_fetcher,
+                    )
+                    .await
+                }
+                JobBeginRpcResp::FlushHot { plan, .. } => {
+                    active_lease_id = Some(plan.lease_id.clone());
+                    let p = permit.as_ref().expect("QueueFlushHot permit acquired");
+                    worker_execute_flush_hot(
+                        &engine_cfg,
+                        &uid,
+                        &plan,
+                        &objs,
+                        &codec,
+                        &clock,
+                        &id_gen,
+                        p,
+                        &intent_sink,
+                    )
+                    .await
+                }
+                JobBeginRpcResp::CompactSplits { mut plan, .. } => {
+                    active_lease_id = Some(plan.lease_id.clone());
+                    let p = permit.as_ref().expect("QueueCompactSplits permit acquired");
+                    let mut page_err: Option<CoreError> = None;
+                    while !plan.tombstones_complete() {
+                        let page_req = CompactTombstonesPageReq {
+                            lease_id: plan.lease_id.clone(),
+                            unique_ids: plan.unique_ids.clone(),
+                            dead_upto_done: plan.dead_upto_done,
+                            after_dead_upto_sid: plan.next_dead_upto_after,
+                            dead_doc_done: plan.dead_doc_done,
+                            after_dead_doc: plan.next_dead_doc_after,
+                        };
+                        match call_do_rpc::<_, CompactTombstonesPageResp>(
+                            &stub,
+                            &uid,
+                            &req_id,
+                            "/__internal/compact-tombstones-page",
+                            &page_req,
+                            256 * 1024,
+                        )
+                        .await
+                        {
+                            Ok(page) => {
+                                plan.dead_upto.extend(page.dead_upto);
+                                plan.dead_docs.extend(page.dead_docs);
+                                plan.dead_upto_done = page.dead_upto_done;
+                                plan.next_dead_upto_after = page.next_dead_upto_after;
+                                plan.dead_doc_done = page.dead_doc_done;
+                                plan.next_dead_doc_after = page.next_dead_doc_after;
+                            }
+                            Err(rpc_err) => {
+                                page_err = Some(map_rpc_err(rpc_err));
+                                break;
                             }
                         }
-                        worker_execute_seal(
-                            &engine_cfg,
-                            &uid,
-                            &plan,
-                            &objs,
-                            &codec,
-                            &clock,
-                            &id_gen,
-                            &caps,
-                            &intent_sink,
-                        )
-                        .await
-                        .map_err(|_| ())
                     }
-                    JobBeginRpcResp::FlushHot { plan, .. } => {
-                        worker_execute_flush_hot(
-                            &engine_cfg,
-                            &uid,
-                            &plan,
-                            &objs,
-                            &codec,
-                            &clock,
-                            &id_gen,
-                            &caps,
-                            &intent_sink,
-                        )
-                        .await
-                        .map_err(|_| ())
-                    }
-                    JobBeginRpcResp::CompactSplits { plan, .. } => {
+                    if let Some(err) = page_err {
+                        Err(err)
+                    } else {
                         worker_execute_compact_splits(
                             &engine_cfg,
                             &uid,
@@ -1778,26 +1899,72 @@ mod entrypoints {
                             &codec,
                             &clock,
                             &id_gen,
-                            &caps,
+                            p,
                             &intent_sink,
                         )
                         .await
-                        .map_err(|_| ())
                     }
-                };
-
-            let Ok(Some(commit_req)) = job_out else {
-                msg.retry();
-                continue;
+                }
             };
-            let commit = call_do_rpc::<_, serde_json::Value>(
-                &stub, &uid, &req_id, "/__internal/job-commit", &commit_req, 64 * 1024,
-            )
-            .await;
-            if commit.is_ok() {
-                msg.ack();
-            } else {
-                msg.retry();
+
+            match job_out {
+                Ok(Some(commit_req)) => {
+                    let commit = call_do_rpc::<_, serde_json::Value>(
+                        &stub,
+                        &uid,
+                        &req_id,
+                        "/__internal/job-commit",
+                        &commit_req,
+                        64 * 1024,
+                    )
+                    .await;
+                    if commit.is_ok() {
+                        msg.ack();
+                    } else {
+                        msg.retry();
+                    }
+                }
+                Ok(None) => {
+                    if let Some((stream_id, lease_id)) = seal_retry_ctx {
+                        let retry_req = JobCommitRpcReq::SealRetryConcurrent {
+                            uid: uid.clone(),
+                            stream_id,
+                            lease_id,
+                        };
+                        let _ = call_do_rpc::<_, serde_json::Value>(
+                            &stub,
+                            &uid,
+                            &req_id,
+                            "/__internal/job-commit",
+                            &retry_req,
+                            64 * 1024,
+                        )
+                        .await;
+                        msg.ack();
+                    } else {
+                        msg.retry();
+                    }
+                }
+                Err(err) => {
+                    if let Some(lease_id) = active_lease_id {
+                        let abort_req = JobCommitRpcReq::AbortLease {
+                            uid: uid.clone(),
+                            lease_id,
+                            job: job.clone(),
+                            transient: is_transient_stage2_err(&err),
+                        };
+                        let _ = call_do_rpc::<_, serde_json::Value>(
+                            &stub,
+                            &uid,
+                            &req_id,
+                            "/__internal/job-commit",
+                            &abort_req,
+                            64 * 1024,
+                        )
+                        .await;
+                    }
+                    msg.retry();
+                }
             }
         }
         Ok(())

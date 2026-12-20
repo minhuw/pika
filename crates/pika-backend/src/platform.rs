@@ -45,6 +45,10 @@ pub fn is_gzip_content_encoding(value: Option<&str>) -> bool {
 /// Hard control RPC frame cap for `PikaDO::fetch` (`1 MiB`, RFC-007 §3.1.1).
 pub const DO_MAX_CONTROL_RPC_BYTES: usize = 1024 * 1024;
 
+/// Hard `/__internal/job-commit` frame cap for `PikaDO::fetch` (`2 MiB`, `RFC-009` §6.1 `4A.2`:
+/// accommodates full `512 KiB` raw / `~683 KiB` base64url `sid_bitmap` + `input_ids` + intents).
+pub const DO_MAX_JOB_COMMIT_RPC_BYTES: usize = 2 * 1024 * 1024;
+
 /// Hard `/__internal/commit-batch` frame cap for `PikaDO::fetch` (`4 MiB`, RFC-007 §3.1.1).
 pub const DO_MAX_COMMIT_BATCH_BYTES: usize = 4 * 1024 * 1024;
 

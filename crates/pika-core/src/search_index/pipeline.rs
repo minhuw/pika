@@ -34,6 +34,10 @@ pub const GROUP_HITS: usize = 3;
 pub const SNIPPET_TOKENS: usize = 24;
 pub const RECENCY_SECS: f64 = 30.0 * 86_400.0;
 pub const MAX_TREE_DEPTH: usize = 32;
+const SEARCH_HOT_SQL_PAGE_LIMIT: usize = 16;
+/// Hard serialized JSON-escaped text ceiling across `hot_docs` + `hot_siblings` + stale
+/// `skipped_for_cursor` inside `begin_search` (`RFC-009` §6.1 `4A.2`).
+pub const MAX_SEARCH_PLAN_HOT_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 const CURSOR_PREFIX: &str = "cur:";
 const HIDDEN_FILTER_SQL: &str = " AND s.id NOT IN (
@@ -685,10 +689,19 @@ pub fn begin_search(
         if req.group == GroupMode::Entry
             && req.sort == SortOrder::Newest
             && let Some(cursor_key) = req.cursor
-            && seg.min_key >= cursor_key
         {
-            // Every doc in this split has key >= min_key >= cursor_key.
-            continue;
+            // For stale `rules_ver < RULES_VERSION`, skip ONLY on strict `>` over
+            // `(at_ms, sid, seq)` so sibling parts of the cursor entry split across segments
+            // remain available for cross-source sibling redaction (`RFC-009` §6.1 `4A.2`).
+            let skip = if seg.rules_ver < redact::RULES_VERSION {
+                (seg.min_key.at_ms, seg.min_key.sid, seg.min_key.seq)
+                    > (cursor_key.at_ms, cursor_key.sid, cursor_key.seq)
+            } else {
+                seg.min_key >= cursor_key
+            };
+            if skip {
+                continue;
+            }
         }
         if seg.rules_ver < redact::RULES_VERSION {
             has_stale_rules_ver = true;
@@ -696,7 +709,8 @@ pub fn begin_search(
         active_segments.push(seg);
     }
 
-    // Scan search_hot within hot_scan_budget_bytes and hot_scan_budget_ms.
+    // Scan search_hot within hot_scan_budget_bytes, hot_scan_budget_ms, and the 2 MiB JSON-escaped
+    // text cap using `<= 16`-row SQL pages (`RFC-009` §6.1 `4A.2`).
     let need_ranking_stats =
         req.sort == SortOrder::Relevance || req.group == GroupMode::Session;
     let mut hot_docs = Vec::new();
@@ -705,10 +719,11 @@ pub fn begin_search(
     let mut hot_corpus_docs = 0u64;
     let mut hot_corpus_tokens = 0u64;
     let mut scanned_bytes = 0usize;
+    let mut hot_json_bytes = 0usize;
     let mut before_hot_seq: Option<i64> = None;
 
     loop {
-        let page = catalog::list_search_hot_desc(r, before_hot_seq, 512)?;
+        let page = catalog::list_search_hot_desc(r, before_hot_seq, SEARCH_HOT_SQL_PAGE_LIMIT)?;
         if page.is_empty() {
             break;
         }
@@ -758,26 +773,55 @@ pub fn begin_search(
                 rules_ver: row.rules_ver,
                 text: row.text,
             };
+            let entry_json_bytes = || -> usize {
+                edge_store::redact::json::escaped_json_len(&entry.text)
+                    .saturating_add(
+                        entry
+                            .entry_id
+                            .as_deref()
+                            .map_or(0, edge_store::redact::json::escaped_json_len),
+                    )
+                    .saturating_add(128)
+            };
             if req.group == GroupMode::Entry
                 && req.sort == SortOrder::Newest
                 && let Some(cursor_key) = req.cursor
                 && key >= cursor_key
             {
-                skipped_for_cursor.push(entry);
+                // Buffer cursor-skipped rows ONLY when `rules_ver < RULES_VERSION` so current-version
+                // rows never bloat `skipped_for_cursor` inside `PikaDO`'s 16 MiB pool.
+                if entry.rules_ver < redact::RULES_VERSION {
+                    let next_json = hot_json_bytes.saturating_add(entry_json_bytes());
+                    if next_json > MAX_SEARCH_PLAN_HOT_JSON_BYTES {
+                        return Err(CoreError::ServiceUnavailable(
+                            "SearchBusy: hot scan JSON budget exceeded, flush scheduled".into(),
+                        ));
+                    }
+                    hot_json_bytes = next_json;
+                    skipped_for_cursor.push(entry);
+                }
                 continue;
             }
+            let next_json = hot_json_bytes.saturating_add(entry_json_bytes());
+            if next_json > MAX_SEARCH_PLAN_HOT_JSON_BYTES {
+                return Err(CoreError::ServiceUnavailable(
+                    "SearchBusy: hot scan JSON budget exceeded, flush scheduled".into(),
+                ));
+            }
+            hot_json_bytes = next_json;
             if entry.rules_ver < redact::RULES_VERSION {
                 has_stale_rules_ver = true;
             }
             hot_docs.push(entry);
         }
-        if fetched < 512 {
+        if fetched < SEARCH_HOT_SQL_PAGE_LIMIT {
             break;
         }
     }
 
-    // Preserve all sibling parts of any stale-rules_ver hot `(sid, seq)` whose surviving parts
-    // lie below `cursor_key` so sibling-scope scrubbing never loses earlier parts.
+    // Preserve all sibling parts of any stale-rules_ver hot `(sid, seq)` matching either
+    // surviving `hot_docs` OR the cursor entry `(at_ms, sid, seq)` so cross-source Split↔Hot
+    // sibling-scope scrubbing never loses earlier/later parts (`RFC-009` §6.1 `4A.2`).
     let mut hot_siblings: HashMap<(u32, u32), Vec<HotDocEntry>> = HashMap::new();
     if !skipped_for_cursor.is_empty() {
         let stale_sid_seqs: BTreeSet<(u32, u32)> = hot_docs
@@ -785,14 +829,17 @@ pub fn begin_search(
             .filter(|h| h.rules_ver < redact::RULES_VERSION)
             .map(|h| (h.key.sid, h.key.seq))
             .collect();
-        if !stale_sid_seqs.is_empty() {
-            for h in skipped_for_cursor {
-                if stale_sid_seqs.contains(&(h.key.sid, h.key.seq)) {
-                    hot_siblings
-                        .entry((h.key.sid, h.key.seq))
-                        .or_default()
-                        .push(h);
-                }
+        let cursor_triple = req.cursor.map(|c| (c.at_ms, c.sid, c.seq));
+        for h in skipped_for_cursor {
+            let matches_hot = stale_sid_seqs.contains(&(h.key.sid, h.key.seq));
+            let matches_cursor =
+                cursor_triple == Some((h.key.at_ms, h.key.sid, h.key.seq));
+            if matches_hot || matches_cursor {
+                has_stale_rules_ver = true;
+                hot_siblings
+                    .entry((h.key.sid, h.key.seq))
+                    .or_default()
+                    .push(h);
             }
         }
     }
@@ -2057,6 +2104,104 @@ async fn get_or_open_pdc<'c, O: Objects>(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn load_split_siblings_for_ord<O: Objects, Z: ZstdCodec>(
+    objs: &O,
+    codec: &Z,
+    plan: &SearchPlan,
+    seg_id: &str,
+    anchor_ord: u32,
+    target_sid: u32,
+    target_seq: u32,
+    pdc_fetches: &mut usize,
+    pix_cache: &mut HashMap<String, PixReader>,
+    pdc_cache: &mut HashMap<String, ValidatedPdcReader>,
+) -> CoreResult<Vec<PdcDoc<SearchKind>>> {
+    *pdc_fetches += 1;
+    if *pdc_fetches > plan.max_pdc_fetches {
+        return Err(CoreError::ServiceUnavailable(
+            "max_pdc_fetches exceeded during stale rules_ver backfill".into(),
+        ));
+    }
+    let (min_block, max_block, metas_for_seq) = {
+        let pix = get_or_open_pix(objs, &plan.uid, seg_id, pix_cache).await?;
+        let doc_count = pix.footer.doc_count;
+        let mut lo = anchor_ord;
+        while lo > 0 {
+            let m = pix.get_doc_meta(objs, lo - 1).await?;
+            if m.sid == target_sid && m.seq == target_seq {
+                lo -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut hi = anchor_ord;
+        while hi + 1 < doc_count {
+            let m = pix.get_doc_meta(objs, hi + 1).await?;
+            if m.sid == target_sid && m.seq == target_seq {
+                hi += 1;
+            } else {
+                break;
+            }
+        }
+        let mut metas = Vec::with_capacity((hi - lo + 1) as usize);
+        let mut min_b = u32::MAX;
+        let mut max_b = 0u32;
+        for ord in lo..=hi {
+            let m = pix.get_doc_meta(objs, ord).await?;
+            min_b = min_b.min(m.pdc_block);
+            max_b = max_b.max(m.pdc_block);
+            metas.push(m);
+        }
+        (min_b, max_b, metas)
+    };
+    let pdc = get_or_open_pdc(objs, &plan.uid, seg_id, pdc_cache).await?;
+    let frames = pdc.read_frames(objs, codec, min_block, max_block).await?;
+    let frame_map: HashMap<u32, Vec<PdcDoc<SearchKind>>> = frames.into_iter().collect();
+
+    let mut out = Vec::with_capacity(metas_for_seq.len());
+    for m in metas_for_seq {
+        let doc = frame_map
+            .get(&m.pdc_block)
+            .and_then(|docs| docs.get(m.pdc_slot as usize))
+            .ok_or_else(|| {
+                CoreError::BadRequest(format!(
+                    "missing pdc slot ({}, {})",
+                    m.pdc_block, m.pdc_slot
+                ))
+            })?;
+        out.push(doc.clone());
+    }
+    Ok(out)
+}
+
+/// Binary-searches a `.pix` segment's descending `DocMeta` table for `(at_ms, sid, seq)`.
+async fn find_split_sibling_anchor<O: Objects>(
+    objs: &O,
+    plan: &SearchPlan,
+    seg_id: &str,
+    target: (i64, u32, u32),
+    pix_cache: &mut HashMap<String, PixReader>,
+) -> CoreResult<Option<u32>> {
+    let pix = get_or_open_pix(objs, &plan.uid, seg_id, pix_cache).await?;
+    let mut lo = 0u32;
+    let mut hi = pix.footer.doc_count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let m = pix.get_doc_meta(objs, mid).await?;
+        let key = (m.at_ms, m.sid, m.seq);
+        if key == target {
+            return Ok(Some(mid));
+        } else if key > target {
+            // Descending order: larger keys sit at lower ordinals.
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn project_single_candidate<O: Objects, Z: ZstdCodec>(
     objs: &O,
     codec: &Z,
@@ -2068,109 +2213,110 @@ async fn project_single_candidate<O: Objects, Z: ZstdCodec>(
     pdc_cache: &mut HashMap<String, ValidatedPdcReader>,
 ) -> CoreResult<Option<ProjectedEntry>> {
     if cand.rules_ver < redact::RULES_VERSION {
-        // All-caller .pdc sibling-scope scrubbing (Owner, Public, Agent).
-        let (mut parts, entry_id, cand_kind) = match &cand.source {
-            CandidateSource::Hot => {
-                let mut rows: Vec<&HotDocEntry> = plan
-                    .hot_docs
-                    .iter()
-                    .filter(|h| h.key.sid == cand.key.sid && h.key.seq == cand.key.seq)
-                    .collect();
-                if let Some(siblings) = plan.hot_siblings.get(&(cand.key.sid, cand.key.seq)) {
-                    rows.extend(siblings.iter());
-                }
-                rows.sort_by_key(|h| h.key.part);
-                rows.dedup_by_key(|h| h.key.part);
-                let mut parts: Vec<(u16, SearchKind, String)> = rows
-                    .iter()
-                    .map(|h| (h.key.part, h.kind, h.text.clone()))
-                    .collect();
-                if parts.is_empty()
-                    && let Some(txt) = &cand.inline_text
-                {
-                    parts.push((
-                        cand.key.part,
-                        cand.kind.unwrap_or(SearchKind::Assistant),
-                        txt.clone(),
-                    ));
-                }
-                (
-                    parts,
-                    cand.entry_id.clone(),
-                    cand.kind.unwrap_or(SearchKind::Assistant),
-                )
-            }
-            CandidateSource::Split {
-                seg_id,
-                local_ord,
-                pdc_block: _,
-                pdc_slot: _,
-            } => {
-                *pdc_fetches += 1;
-                if *pdc_fetches > plan.max_pdc_fetches {
-                    return Err(CoreError::ServiceUnavailable(
-                        "max_pdc_fetches exceeded during stale rules_ver backfill".into(),
-                    ));
-                }
-                let (min_block, max_block, metas_for_seq) = {
-                    let pix = get_or_open_pix(objs, &plan.uid, seg_id, pix_cache).await?;
-                    let doc_count = pix.footer.doc_count;
-                    let mut lo = *local_ord;
-                    while lo > 0 {
-                        let m = pix.get_doc_meta(objs, lo - 1).await?;
-                        if m.sid == cand.key.sid && m.seq == cand.key.seq {
-                            lo -= 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    let mut hi = *local_ord;
-                    while hi + 1 < doc_count {
-                        let m = pix.get_doc_meta(objs, hi + 1).await?;
-                        if m.sid == cand.key.sid && m.seq == cand.key.seq {
-                            hi += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    let mut metas = Vec::with_capacity((hi - lo + 1) as usize);
-                    let mut min_b = u32::MAX;
-                    let mut max_b = 0u32;
-                    for ord in lo..=hi {
-                        let m = pix.get_doc_meta(objs, ord).await?;
-                        min_b = min_b.min(m.pdc_block);
-                        max_b = max_b.max(m.pdc_block);
-                        metas.push(m);
-                    }
-                    (min_b, max_b, metas)
-                };
-                let pdc = get_or_open_pdc(objs, &plan.uid, seg_id, pdc_cache).await?;
-                let frames = pdc.read_frames(objs, codec, min_block, max_block).await?;
-                let frame_map: HashMap<u32, Vec<PdcDoc<SearchKind>>> = frames.into_iter().collect();
+        // All-caller sibling-scope scrubbing (Owner, Public, Agent) across BOTH `hot_docs` +
+        // `hot_siblings` AND every matching split in `plan.active_segments` (`RFC-009` §6.1 `4A.2`).
+        let mut parts_by_part: BTreeMap<u16, (SearchKind, String)> = BTreeMap::new();
+        let mut entry_id = cand.entry_id.clone();
+        let mut cand_kind = cand.kind.unwrap_or(SearchKind::Assistant);
 
-                let mut parts = Vec::with_capacity(metas_for_seq.len());
-                let mut target_eid = None;
-                let mut target_kind = SearchKind::Assistant;
-                for m in metas_for_seq {
-                    let doc = frame_map
-                        .get(&m.pdc_block)
-                        .and_then(|docs| docs.get(m.pdc_slot as usize))
-                        .ok_or_else(|| {
-                            CoreError::BadRequest(format!(
-                                "missing pdc slot ({}, {})",
-                                m.pdc_block, m.pdc_slot
-                            ))
-                        })?;
-                    if m.part == cand.key.part {
-                        target_eid = doc.entry_id.clone();
-                        target_kind = doc.kind;
-                    }
-                    parts.push((doc.part, doc.kind, doc.text.clone()));
-                }
-                parts.sort_by_key(|(part, _, _)| *part);
-                (parts, target_eid, target_kind)
+        // 1. Gather any sibling parts present in `hot_docs` + `hot_siblings` (newest first).
+        for h in plan
+            .hot_docs
+            .iter()
+            .filter(|h| h.key.sid == cand.key.sid && h.key.seq == cand.key.seq)
+        {
+            parts_by_part
+                .entry(h.key.part)
+                .or_insert_with(|| (h.kind, h.text.clone()));
+        }
+        if let Some(siblings) = plan.hot_siblings.get(&(cand.key.sid, cand.key.seq)) {
+            for h in siblings {
+                parts_by_part
+                    .entry(h.key.part)
+                    .or_insert_with(|| (h.kind, h.text.clone()));
             }
-        };
+        }
+        if matches!(cand.source, CandidateSource::Hot)
+            && !parts_by_part.contains_key(&cand.key.part)
+            && let Some(txt) = &cand.inline_text
+        {
+            parts_by_part.insert(cand.key.part, (cand_kind, txt.clone()));
+        }
+
+        // 2. If candidate comes from a specific Split, load its segment directly around `local_ord`.
+        let mut scanned_seg_id: Option<&str> = None;
+        if let CandidateSource::Split {
+            seg_id, local_ord, ..
+        } = &cand.source
+        {
+            scanned_seg_id = Some(seg_id.as_str());
+            let docs = load_split_siblings_for_ord(
+                objs,
+                codec,
+                plan,
+                seg_id,
+                *local_ord,
+                cand.key.sid,
+                cand.key.seq,
+                pdc_fetches,
+                pix_cache,
+                pdc_cache,
+            )
+            .await?;
+            for doc in docs {
+                if doc.part == cand.key.part {
+                    entry_id = doc.entry_id.clone();
+                    cand_kind = doc.kind;
+                }
+                parts_by_part
+                    .entry(doc.part)
+                    .or_insert((doc.kind, doc.text));
+            }
+        }
+
+        // 3. Cross-source sibling gathering across all other active segments whose `sid_bitmap`
+        //    and `[min_key, max_key]` cover `(cand.key.at_ms, cand.key.sid, cand.key.seq)`.
+        let target_triple = (cand.key.at_ms, cand.key.sid, cand.key.seq);
+        for seg in &plan.active_segments {
+            if scanned_seg_id == Some(seg.id.as_str()) {
+                continue;
+            }
+            if !seg.sid_bitmap.contains(cand.key.sid) {
+                continue;
+            }
+            let seg_min = (seg.min_key.at_ms, seg.min_key.sid, seg.min_key.seq);
+            let seg_max = (seg.max_key.at_ms, seg.max_key.sid, seg.max_key.seq);
+            if target_triple < seg_min || target_triple > seg_max {
+                continue;
+            }
+            if let Some(anchor_ord) =
+                find_split_sibling_anchor(objs, plan, &seg.id, target_triple, pix_cache).await?
+            {
+                let docs = load_split_siblings_for_ord(
+                    objs,
+                    codec,
+                    plan,
+                    &seg.id,
+                    anchor_ord,
+                    cand.key.sid,
+                    cand.key.seq,
+                    pdc_fetches,
+                    pix_cache,
+                    pdc_cache,
+                )
+                .await?;
+                for doc in docs {
+                    parts_by_part
+                        .entry(doc.part)
+                        .or_insert((doc.kind, doc.text));
+                }
+            }
+        }
+
+        let mut parts: Vec<(u16, SearchKind, String)> = parts_by_part
+            .into_iter()
+            .map(|(part, (kind, text))| (part, kind, text))
+            .collect();
 
         // Scrub all sibling parts together in ONE Scope using byte-cap `maybe_cut_text`.
         let flags: Vec<bool> = parts

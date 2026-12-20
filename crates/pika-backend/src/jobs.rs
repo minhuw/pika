@@ -10,7 +10,7 @@ use pika_core::search_index::ops::{
     plan_tombstone_rewrites, purge_eligible_tombstones, tombstone_gc_status,
 };
 use pika_core::telemetry::{AnomalyDetail, AnomalyKind, insert_telemetry_anomaly};
-use pika_core::traits::{Clock, IdGen, Meta, Objects, QueryTag, SqlTxTagExt, ZstdCodec};
+use pika_core::traits::{Clock, IdGen, Meta, MetaTx, Objects, QueryTag, SqlTxTagExt, ZstdCodec};
 use pika_core::{CoreError, CoreResult, EngineConfig, validate_uid};
 use serde::{Deserialize, Serialize};
 
@@ -139,80 +139,72 @@ pub enum JobAttemptDecision {
     Quarantined { target: String, attempts: i64 },
 }
 
-/// Atomically increments durable `attempt_count` in SQLite BEFORE starting bulk work in `QueueWorker`
-/// (`RFC-007` §3.1.3). On attempt `>= 3`, quarantines the target and records a `job_quarantined`
-/// anomaly so retries halt permanently.
-pub fn begin_job_attempt<M: Meta>(
-    meta: &M,
+/// Transactional implementation of [`begin_job_attempt`] so callers can compose live-lease checks,
+/// attempt increments, expired-lease cleanup, and planning in a single atomic SQLite transaction.
+pub(crate) fn begin_job_attempt_tx(
+    tx: &mut dyn MetaTx,
     now_ms: i64,
     msg: &JobMessage,
-) -> CoreResult<JobAttemptDecision> {
+) -> anyhow::Result<JobAttemptDecision> {
     let req_id = msg.req_id().map(str::to_owned);
     match msg {
         JobMessage::Seal { stream_id, .. } => {
             let sid = *stream_id;
-            meta.tx(|tx| {
-                let mut t = tx.tagged_tx(QueryTag::GcSweep);
-                let Some(head) = catalog::get_stream_by_id(&t, sid)? else {
-                    return Ok(JobAttemptDecision::Run {
-                        attempt: 1,
-                        halved: false,
-                    });
-                };
-                if head.quarantined_at.is_some() {
-                    return Ok(JobAttemptDecision::Quarantined {
-                        target: format!("stream:{sid}"),
-                        attempts: head.attempt_count,
-                    });
-                }
-                let action = catalog::record_stream_seal_attempt(&mut t, sid, now_ms)?;
-                let attempt = head.attempt_count.saturating_add(1);
-                if action == catalog::PoisonJobAction::Quarantined {
-                    let _ = insert_telemetry_anomaly(
-                        &mut t,
-                        now_ms,
-                        AnomalyKind::JobQuarantined,
-                        "job:seal",
-                        &AnomalyDetail {
-                            req_id: req_id.clone(),
-                            code: Some(format!("stream_{sid}_quarantined")),
-                            ..Default::default()
-                        },
-                    );
-                    return Ok(JobAttemptDecision::Quarantined {
-                        target: format!("stream:{sid}"),
-                        attempts: attempt,
-                    });
-                }
-                Ok(JobAttemptDecision::Run {
-                    attempt,
-                    halved: action == catalog::PoisonJobAction::HalfSplit,
-                })
+            let mut t = tx.tagged_tx(QueryTag::GcSweep);
+            let Some(head) = catalog::get_stream_by_id(&t, sid)? else {
+                return Ok(JobAttemptDecision::Run {
+                    attempt: 1,
+                    halved: false,
+                });
+            };
+            if head.quarantined_at.is_some() {
+                return Ok(JobAttemptDecision::Quarantined {
+                    target: format!("stream:{sid}"),
+                    attempts: head.attempt_count,
+                });
+            }
+            let action = catalog::record_stream_seal_attempt(&mut t, sid, now_ms)?;
+            let attempt = head.attempt_count.saturating_add(1);
+            if action == catalog::PoisonJobAction::Quarantined {
+                let _ = insert_telemetry_anomaly(
+                    &mut t,
+                    now_ms,
+                    AnomalyKind::JobQuarantined,
+                    "job:seal",
+                    &AnomalyDetail {
+                        req_id,
+                        code: Some(format!("stream_{sid}_quarantined")),
+                        ..Default::default()
+                    },
+                );
+                return Ok(JobAttemptDecision::Quarantined {
+                    target: format!("stream:{sid}"),
+                    attempts: attempt,
+                });
+            }
+            Ok(JobAttemptDecision::Run {
+                attempt,
+                halved: action == catalog::PoisonJobAction::HalfSplit,
             })
-            .map_err(downcast_core_err)
         }
-        JobMessage::FlushHot { .. } => {
-            begin_setting_job_attempt(
-                meta,
-                now_ms,
-                SETTING_FLUSH_HOT_ATTEMPTS,
-                SETTING_FLUSH_HOT_QUARANTINED_AT,
-                "job:flush_hot",
-                "flush_hot",
-                req_id.as_deref(),
-            )
-        }
-        JobMessage::CompactSplits { .. } => {
-            begin_setting_job_attempt(
-                meta,
-                now_ms,
-                SETTING_COMPACT_ATTEMPTS,
-                SETTING_COMPACT_QUARANTINED_AT,
-                "job:compact_splits",
-                "compact_splits",
-                req_id.as_deref(),
-            )
-        }
+        JobMessage::FlushHot { .. } => begin_setting_job_attempt_tx(
+            tx,
+            now_ms,
+            SETTING_FLUSH_HOT_ATTEMPTS,
+            SETTING_FLUSH_HOT_QUARANTINED_AT,
+            "job:flush_hot",
+            "flush_hot",
+            req_id.as_deref(),
+        ),
+        JobMessage::CompactSplits { .. } => begin_setting_job_attempt_tx(
+            tx,
+            now_ms,
+            SETTING_COMPACT_ATTEMPTS,
+            SETTING_COMPACT_QUARANTINED_AT,
+            "job:compact_splits",
+            "compact_splits",
+            req_id.as_deref(),
+        ),
         JobMessage::RepriceChunk { .. } | JobMessage::SweepGc { .. } => {
             Ok(JobAttemptDecision::Run {
                 attempt: 1,
@@ -222,70 +214,141 @@ pub fn begin_job_attempt<M: Meta>(
     }
 }
 
-fn begin_setting_job_attempt<M: Meta>(
+/// Atomically increments durable `attempt_count` in SQLite BEFORE starting bulk work in `QueueWorker`
+/// (`RFC-007` §3.1.3). On attempt `>= 3`, quarantines the target and records a `job_quarantined`
+/// anomaly so retries halt permanently.
+pub fn begin_job_attempt<M: Meta>(
     meta: &M,
+    now_ms: i64,
+    msg: &JobMessage,
+) -> CoreResult<JobAttemptDecision> {
+    if matches!(
+        msg,
+        JobMessage::RepriceChunk { .. } | JobMessage::SweepGc { .. }
+    ) {
+        return Ok(JobAttemptDecision::Run {
+            attempt: 1,
+            halved: false,
+        });
+    }
+    meta.tx(|tx| begin_job_attempt_tx(tx, now_ms, msg))
+        .map_err(downcast_core_err)
+}
+
+fn begin_setting_job_attempt_tx(
+    tx: &mut dyn MetaTx,
     now_ms: i64,
     attempts_key: &str,
     quarantine_key: &str,
     entry_tag: &str,
     target_name: &str,
     req_id: Option<&str>,
-) -> CoreResult<JobAttemptDecision> {
-    meta.tx(|tx| {
-        let mut t = tx.tagged_tx(QueryTag::SearchFlush);
-        if catalog::get_u64_setting(&t, quarantine_key)?.is_some_and(|v| v > 0) {
-            let cur = catalog::get_u64_setting(&t, attempts_key)?.unwrap_or(MAX_JOB_ATTEMPTS as u64);
-            return Ok(JobAttemptDecision::Quarantined {
-                target: target_name.to_owned(),
-                attempts: cur as i64,
-            });
-        }
-        let next = catalog::get_u64_setting(&t, attempts_key)?
-            .unwrap_or(0)
-            .saturating_add(1);
-        catalog::set_u64_setting(&mut t, attempts_key, next)?;
-        if next as i64 >= MAX_JOB_ATTEMPTS {
-            catalog::set_u64_setting(&mut t, quarantine_key, now_ms.max(1) as u64)?;
-            let _ = insert_telemetry_anomaly(
-                &mut t,
-                now_ms,
-                AnomalyKind::JobQuarantined,
-                entry_tag,
-                &AnomalyDetail {
-                    req_id: req_id.map(str::to_owned),
-                    code: Some(format!("{target_name}_quarantined")),
-                    ..Default::default()
-                },
-            );
-            return Ok(JobAttemptDecision::Quarantined {
-                target: target_name.to_owned(),
-                attempts: next as i64,
-            });
-        }
-        Ok(JobAttemptDecision::Run {
-            attempt: next as i64,
-            halved: next >= 2,
-        })
+) -> anyhow::Result<JobAttemptDecision> {
+    let mut t = tx.tagged_tx(QueryTag::SearchFlush);
+    if catalog::get_u64_setting(&t, quarantine_key)?.is_some_and(|v| v > 0) {
+        let cur = catalog::get_u64_setting(&t, attempts_key)?.unwrap_or(MAX_JOB_ATTEMPTS as u64);
+        return Ok(JobAttemptDecision::Quarantined {
+            target: target_name.to_owned(),
+            attempts: cur as i64,
+        });
+    }
+    let next = catalog::get_u64_setting(&t, attempts_key)?
+        .unwrap_or(0)
+        .saturating_add(1);
+    catalog::set_u64_setting(&mut t, attempts_key, next)?;
+    if next as i64 >= MAX_JOB_ATTEMPTS {
+        catalog::set_u64_setting(&mut t, quarantine_key, now_ms.max(1) as u64)?;
+        let _ = insert_telemetry_anomaly(
+            &mut t,
+            now_ms,
+            AnomalyKind::JobQuarantined,
+            entry_tag,
+            &AnomalyDetail {
+                req_id: req_id.map(str::to_owned),
+                code: Some(format!("{target_name}_quarantined")),
+                ..Default::default()
+            },
+        );
+        return Ok(JobAttemptDecision::Quarantined {
+            target: target_name.to_owned(),
+            attempts: next as i64,
+        });
+    }
+    Ok(JobAttemptDecision::Run {
+        attempt: next as i64,
+        halved: next >= 2,
     })
-    .map_err(downcast_core_err)
 }
 
-/// Resets durable `attempt_count` to `0` strictly AFTER a job commits cleanly.
-pub fn complete_job_attempt<M: Meta>(meta: &M, msg: &JobMessage) -> CoreResult<()> {
+/// Transactional implementation of [`complete_job_attempt`], resetting durable `attempt_count`
+/// AND quarantine markers cleanly after commit (`RFC-009` §6.1 `4A.2`).
+pub(crate) fn complete_job_attempt_tx(tx: &mut dyn MetaTx, msg: &JobMessage) -> anyhow::Result<()> {
     match msg {
-        JobMessage::Seal { stream_id, .. } => {
-            let sid = *stream_id;
-            meta.tx(|tx| catalog::reset_stream_seal_attempt(tx, sid))
-                .map_err(downcast_core_err)
+        JobMessage::Seal { stream_id, .. } => catalog::reset_stream_seal_attempt(tx, *stream_id),
+        JobMessage::FlushHot { .. } => {
+            catalog::set_u64_setting(tx, SETTING_FLUSH_HOT_ATTEMPTS, 0)?;
+            catalog::set_u64_setting(tx, SETTING_FLUSH_HOT_QUARANTINED_AT, 0)?;
+            Ok(())
         }
-        JobMessage::FlushHot { .. } => meta
-            .tx(|tx| catalog::set_u64_setting(tx, SETTING_FLUSH_HOT_ATTEMPTS, 0))
-            .map_err(downcast_core_err),
-        JobMessage::CompactSplits { .. } => meta
-            .tx(|tx| catalog::set_u64_setting(tx, SETTING_COMPACT_ATTEMPTS, 0))
-            .map_err(downcast_core_err),
+        JobMessage::CompactSplits { .. } => {
+            catalog::set_u64_setting(tx, SETTING_COMPACT_ATTEMPTS, 0)?;
+            catalog::set_u64_setting(tx, SETTING_COMPACT_QUARANTINED_AT, 0)?;
+            Ok(())
+        }
         JobMessage::RepriceChunk { .. } | JobMessage::SweepGc { .. } => Ok(()),
     }
+}
+
+/// Decrements durable `attempt_count = MAX(attempt_count - 1, 0)` (and clears `quarantined_at` if
+/// set) strictly AFTER verifying a live lease was deleted via `catalog::delete_live_flush_lease`
+/// (`RFC-009` §6.1 `4A.2`).
+pub(crate) fn decrement_job_attempt_tx(
+    tx: &mut dyn MetaTx,
+    msg: &JobMessage,
+) -> anyhow::Result<()> {
+    match msg {
+        JobMessage::Seal { stream_id, .. } => {
+            tx.execute(
+                "UPDATE streams
+                 SET attempt_count = MAX(attempt_count - 1, 0),
+                     quarantined_at = NULL
+                 WHERE id = ?1",
+                &[pika_core::traits::SqlVal::Int(*stream_id)],
+            )?;
+            Ok(())
+        }
+        JobMessage::FlushHot { .. } => {
+            let cur = catalog::get_u64_setting(tx, SETTING_FLUSH_HOT_ATTEMPTS)?.unwrap_or(0);
+            let next = cur.saturating_sub(1);
+            catalog::set_u64_setting(tx, SETTING_FLUSH_HOT_ATTEMPTS, next)?;
+            if (next as i64) < MAX_JOB_ATTEMPTS {
+                catalog::set_u64_setting(tx, SETTING_FLUSH_HOT_QUARANTINED_AT, 0)?;
+            }
+            Ok(())
+        }
+        JobMessage::CompactSplits { .. } => {
+            let cur = catalog::get_u64_setting(tx, SETTING_COMPACT_ATTEMPTS)?.unwrap_or(0);
+            let next = cur.saturating_sub(1);
+            catalog::set_u64_setting(tx, SETTING_COMPACT_ATTEMPTS, next)?;
+            if (next as i64) < MAX_JOB_ATTEMPTS {
+                catalog::set_u64_setting(tx, SETTING_COMPACT_QUARANTINED_AT, 0)?;
+            }
+            Ok(())
+        }
+        JobMessage::RepriceChunk { .. } | JobMessage::SweepGc { .. } => Ok(()),
+    }
+}
+
+/// Resets durable `attempt_count` (and quarantine markers) to `0` strictly AFTER a job commits cleanly.
+pub fn complete_job_attempt<M: Meta>(meta: &M, msg: &JobMessage) -> CoreResult<()> {
+    if matches!(
+        msg,
+        JobMessage::RepriceChunk { .. } | JobMessage::SweepGc { .. }
+    ) {
+        return Ok(());
+    }
+    meta.tx(|tx| complete_job_attempt_tx(tx, msg))
+        .map_err(downcast_core_err)
 }
 
 /// Clears quarantine state for `flush_hot` or `compact_splits` or a stream (admin/recovery helper).

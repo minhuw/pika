@@ -1,10 +1,14 @@
 //! QueueWorker R2-to-R2 job execution (`SweepGc`, `Seal`, `FlushHot`, `CompactSplits`)
 //! delegating directly to native Stage-2 sans-I/O `pika-core` executors (zero fake `Meta` adapters!).
+//!
+//! All executors require the caller (`QueueWorker`) to have acquired the matching [`MemPermit`]
+//! **BEFORE** calling `/__internal/job-begin` (`RFC-009` §6.1 `4A.2`), guaranteeing `MemPoolBusy`
+//! retries with 0 DO RPCs and 0 `attempt_count` burn.
 
 use pika_core::catalog::RetiredObjectRow;
 use pika_core::gc::GcStats;
-use pika_core::mem_cap::MemOpClass;
-use pika_core::seal::{SealPlan, execute_seal};
+use pika_core::mem_cap::MemPermit;
+use pika_core::seal::{SealInlineFetcher, SealPlan, execute_seal_with_inline_fetcher};
 use pika_core::search_index::ops::{
     CompactSplitsPlan, FlushHotPlan, execute_compact_splits, execute_flush_hot,
 };
@@ -13,19 +17,16 @@ use pika_core::traits::{
 };
 use pika_core::{CoreResult, EngineConfig};
 
-use crate::platform::IsolateCaps;
-
 use super::jobs::JobCommitRpcReq;
 
-/// Executes `SweepGc` R2 deletions inside `QueueWorker` (outside `PikaDO`), returning
-/// `(GcStats, succeeded_retired_ids)` to commit back to `PikaDO` via `/__internal/job-commit`.
+/// Executes `SweepGc` R2 deletions inside `QueueWorker` (outside `PikaDO`) under a pre-acquired
+/// `QueueSweepGc` [`MemPermit`], returning `(GcStats, succeeded_retired_ids)`.
 pub async fn worker_execute_sweep_gc<O: Objects>(
     objs: &O,
-    caps: &IsolateCaps,
+    _permit: &MemPermit,
     expired_intents: usize,
     due: Vec<RetiredObjectRow>,
 ) -> CoreResult<(GcStats, Vec<i64>)> {
-    let _permit = caps.try_acquire(MemOpClass::QueueSweepGc)?;
     let retired_scanned = due.len();
     let mut succeeded_ids = Vec::new();
     let mut single_items: Vec<(i64, String)> = Vec::new();
@@ -103,10 +104,11 @@ pub async fn worker_execute_sweep_gc<O: Objects>(
     Ok((stats, succeeded_ids))
 }
 
-/// Stage-2 `Seal` execution inside `QueueWorker` (zero `Meta`/SQLite).
-/// Registers intents BEFORE R2 uploads via async `&self` [`IntentSink`].
+/// Stage-2 `Seal` execution inside `QueueWorker` (zero `Meta`/SQLite) under a pre-acquired
+/// `QueueSealSlice` [`MemPermit`], lazily fetching stripped inline tail chunks one at a time via
+/// `inline_fetcher` and registering intents BEFORE R2 uploads via async `&self` [`IntentSink`].
 #[allow(clippy::too_many_arguments)]
-pub async fn worker_execute_seal<O: Objects, I: IntentSink>(
+pub async fn worker_execute_seal<O: Objects, I: IntentSink, F: SealInlineFetcher>(
     engine_cfg: &EngineConfig,
     uid: &str,
     plan: &SealPlan,
@@ -114,19 +116,30 @@ pub async fn worker_execute_seal<O: Objects, I: IntentSink>(
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    caps: &IsolateCaps,
+    _permit: &MemPermit,
     on_intents: &I,
+    inline_fetcher: &F,
 ) -> CoreResult<Option<JobCommitRpcReq>> {
-    let _permit = caps.try_acquire(MemOpClass::QueueSealSlice)?;
-    let exec_opt =
-        execute_seal(engine_cfg, uid, plan, objs, codec, clock, id_gen, on_intents).await?;
+    let exec_opt = execute_seal_with_inline_fetcher(
+        engine_cfg,
+        uid,
+        plan,
+        objs,
+        codec,
+        clock,
+        id_gen,
+        on_intents,
+        inline_fetcher,
+    )
+    .await?;
     Ok(exec_opt.map(|exec| JobCommitRpcReq::Seal {
         uid: uid.to_owned(),
         exec,
     }))
 }
 
-/// Stage-2 `FlushHot` execution inside `QueueWorker` (zero `Meta`/SQLite).
+/// Stage-2 `FlushHot` execution inside `QueueWorker` (zero `Meta`/SQLite) under a pre-acquired
+/// `QueueFlushHot` [`MemPermit`].
 /// Registers intents BEFORE R2 uploads via async `&self` [`IntentSink`].
 #[allow(clippy::too_many_arguments)]
 pub async fn worker_execute_flush_hot<O: Objects, I: IntentSink>(
@@ -137,10 +150,9 @@ pub async fn worker_execute_flush_hot<O: Objects, I: IntentSink>(
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    caps: &IsolateCaps,
+    _permit: &MemPermit,
     on_intents: &I,
 ) -> CoreResult<Option<JobCommitRpcReq>> {
-    let _permit = caps.try_acquire(MemOpClass::QueueFlushHot)?;
     let outcome =
         execute_flush_hot(engine_cfg, uid, plan, objs, codec, clock, id_gen, on_intents).await?;
     Ok(Some(JobCommitRpcReq::FlushHot {
@@ -149,7 +161,8 @@ pub async fn worker_execute_flush_hot<O: Objects, I: IntentSink>(
     }))
 }
 
-/// Stage-2 `CompactSplits` k-way streaming merge inside `QueueWorker` (zero `Meta`/SQLite).
+/// Stage-2 `CompactSplits` k-way streaming merge inside `QueueWorker` (zero `Meta`/SQLite) under a
+/// pre-acquired `QueueCompactSplits` [`MemPermit`].
 /// Registers intents BEFORE R2 uploads via async `&self` [`IntentSink`].
 #[allow(clippy::too_many_arguments)]
 pub async fn worker_execute_compact_splits<O: Objects, I: IntentSink>(
@@ -160,10 +173,9 @@ pub async fn worker_execute_compact_splits<O: Objects, I: IntentSink>(
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    caps: &IsolateCaps,
+    _permit: &MemPermit,
     on_intents: &I,
 ) -> CoreResult<Option<JobCommitRpcReq>> {
-    let _permit = caps.try_acquire(MemOpClass::QueueCompactSplits)?;
     let outcome = execute_compact_splits(
         engine_cfg,
         uid,

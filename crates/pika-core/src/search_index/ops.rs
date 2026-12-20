@@ -42,7 +42,6 @@ fn verify_merge_fence(
     let lease_ok = catalog::get_flush_lease(tx, lease_id)?
         .is_some_and(|l| l.kind == "merge" && l.expires_at > commit_now);
     if !lease_ok || catalog::count_index_segments_by_ids(tx, unique_ids)? != unique_ids.len() {
-        let _ = catalog::delete_flush_lease(tx, lease_id);
         return Err(CoreError::Conflict("merge CAS fence failed".into()).into());
     }
     Ok(())
@@ -111,13 +110,39 @@ pub struct TombstoneGcStatus {
     pub dead_doc_count: usize,
 }
 
+/// Read-only check returning `true` iff at least one `index_dead_upto` or `index_dead_doc`
+/// tombstone is currently eligible for zero-R2-read purge (`RFC-009` §6.1 `4A.2`).
+pub fn has_eligible_tombstone_purge(r: &dyn MetaRead, now_ms: i64) -> CoreResult<bool> {
+    let dead_upto = catalog::list_dead_upto(r)?;
+    let dead_doc = catalog::list_dead_doc(r)?;
+    if dead_upto.is_empty() && dead_doc.is_empty() {
+        return Ok(false);
+    }
+    let min_open_lease_gen = catalog::min_open_lease_gen(r, now_ms)?;
+    let seg_rows = catalog::list_index_segments(r)?;
+    let mut segs = Vec::with_capacity(seg_rows.len());
+    for row in &seg_rows {
+        segs.push(IndexSegmentInfo::from_row(row)?);
+    }
+    let is_eligible = |sid: u32, dead_gen: u64| -> bool {
+        if min_open_lease_gen.is_some_and(|lg| lg < dead_gen) {
+            return false;
+        }
+        !segs
+            .iter()
+            .any(|seg| seg.built_gen < dead_gen && seg.sid_bitmap.contains(sid))
+    };
+    Ok(dead_upto.iter().any(|d| is_eligible(d.sid, d.dead_gen))
+        || dead_doc.iter().any(|d| is_eligible(d.sid, d.dead_gen)))
+}
+
 /// Zero-R2-read tombstone purge (`RFC-001` §1.2.3, `RFC-003` §4.5):
 /// purges `(sid, gen)` from `index_dead_upto` / `index_dead_doc` iff:
-/// 1. Zero open (unexpired) `flush_leases` have `lease_gen < gen`, AND
+/// 1. Zero open (unexpired) `flush_leases` (`kind IN ('flush', 'merge')`) have `lease_gen < gen`, AND
 /// 2. Every `index_segments` row whose `sid_bitmap` contains `sid` has `built_gen >= gen`.
 pub fn purge_eligible_tombstones(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<usize> {
     catalog::purge_expired_flush_leases(tx, now_ms)?;
-    let min_open_lease_gen = catalog::min_open_lease_gen(tx)?;
+    let min_open_lease_gen = catalog::min_open_lease_gen(tx, now_ms)?;
     let seg_rows = catalog::list_index_segments(tx)?;
     let mut segs = Vec::with_capacity(seg_rows.len());
     for row in &seg_rows {
@@ -485,6 +510,42 @@ pub fn plan_flush_hot_tx(
     });
     let max_docs = max_docs_override.unwrap_or(cfg.max_split_docs).max(1);
     let rows = catalog::list_search_hot_after(tx, start_hot_seq, budget, max_docs)?;
+    finish_plan_flush_hot_tx(tx, cfg, now_ms, id_gen, start_hot_seq, lease_gen, rows)
+}
+
+/// Stage 1 (`plan_flush_hot_tx_serialized`, pure `MetaTx`, zero `Objects`):
+/// Edge DO variant enforcing an exact serialized JSON byte budget (`<= 768 KiB` attempt 1,
+/// `<= 384 KiB` attempt 2) while keeping `(sid, seq)` groups indivisible (`RFC-009` §6.1 `4A.2`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_flush_hot_tx_serialized(
+    tx: &mut dyn MetaTx,
+    cfg: &EngineConfig,
+    now_ms: i64,
+    id_gen: &dyn IdGen,
+    max_docs: usize,
+    json_byte_budget: usize,
+) -> CoreResult<Option<FlushHotPlan>> {
+    let start_hot_seq =
+        i64::try_from(catalog::get_u64_setting(tx, SETTING_FLUSHED_HOT_SEQ)?.unwrap_or(0))?;
+    let lease_gen = catalog::get_u64_setting(tx, SETTING_TOMBSTONE_GEN)?.unwrap_or(0);
+    let rows = catalog::list_search_hot_after_serialized(
+        tx,
+        start_hot_seq,
+        json_byte_budget,
+        max_docs.max(1),
+    )?;
+    finish_plan_flush_hot_tx(tx, cfg, now_ms, id_gen, start_hot_seq, lease_gen, rows)
+}
+
+fn finish_plan_flush_hot_tx(
+    tx: &mut dyn MetaTx,
+    cfg: &EngineConfig,
+    now_ms: i64,
+    id_gen: &dyn IdGen,
+    start_hot_seq: i64,
+    lease_gen: u64,
+    rows: Vec<SearchHotRow>,
+) -> CoreResult<Option<FlushHotPlan>> {
     if rows.is_empty() {
         return Ok(None);
     }
@@ -610,14 +671,12 @@ pub fn commit_flush_hot_tx(
         .is_some_and(|l| l.kind == "flush" && l.expires_at > commit_now);
     let cur_flushed = catalog::get_u64_setting(tx, SETTING_FLUSHED_HOT_SEQ)?.unwrap_or(0);
     if !lease_ok || cur_flushed != u64::try_from(outcome.start_hot_seq)? {
-        let _ = catalog::delete_flush_lease(tx, &outcome.lease_id);
         return Err(CoreError::Conflict("flush CAS fence failed".into()));
     }
     let (pix_key, ppos_key, pdc_key) = index_triplet_keys(uid, &outcome.segment.id);
     let intents_ok =
         catalog::consume_unexpired_intents(tx, &[pix_key, ppos_key, pdc_key], commit_now)?;
     if !intents_ok {
-        let _ = catalog::delete_flush_lease(tx, &outcome.lease_id);
         return Err(CoreError::Conflict("flush object_intents expired".into()));
     }
     catalog::set_u64_setting(
@@ -740,6 +799,128 @@ impl SequentialRangeReader {
     }
 }
 
+/// Compact input segment metadata carried over DO RPC in [`CompactSplitsPlan`] (`RFC-009` §6.1 `4A.2`).
+/// Drops `sid_bitmap` BLOBs since `PikaDO` already computes the `sid_bitmap` union for tombstone filtering.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactInputSegment {
+    pub id: String,
+    pub docs: u32,
+    pub rules_ver: u32,
+}
+
+/// Bounded page of tombstones matching a compaction's `input_sids` union (`RFC-009` §6.1 `4A.2`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactTombstonesPage {
+    pub dead_upto: Vec<(u32, u32)>,
+    pub dead_docs: Vec<(u32, u32, u16)>,
+    pub dead_upto_done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_dead_upto_after: Option<u32>,
+    pub dead_doc_done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_dead_doc_after: Option<(u32, u32, u16)>,
+}
+
+/// Scans at most one bounded SQL batch (`LIMIT sql_batch_limit`) per table from `index_dead_upto`
+/// and (once `dead_upto_done`) `index_dead_doc`, **unfiltered by `gen`**, filtering emitted rows
+/// against `input_sids` and advancing `next_*_after` to the **last scanned SQL row** so large runs
+/// of non-matching tombstones always make bounded forward progress (`RFC-009` §6.1 `4A.2`).
+#[allow(clippy::too_many_arguments)]
+pub fn scan_compact_tombstones_page(
+    r: &dyn MetaRead,
+    input_sids: &RoaringBitmap,
+    mut dead_upto_done: bool,
+    mut after_dead_upto_sid: Option<u32>,
+    mut dead_doc_done: bool,
+    mut after_dead_doc: Option<(u32, u32, u16)>,
+    sql_batch_limit: usize,
+    max_json_bytes: usize,
+) -> CoreResult<CompactTombstonesPage> {
+    const ENVELOPE_MARGIN_BYTES: usize = 1024;
+    const DEAD_UPTO_TUPLE_MAX_JSON_BYTES: usize = 24;
+    const DEAD_DOC_TUPLE_MAX_JSON_BYTES: usize = 32;
+
+    let batch_lim = sql_batch_limit.max(1);
+    let mut est_bytes = ENVELOPE_MARGIN_BYTES.min(max_json_bytes);
+    let mut dead_upto: Vec<(u32, u32)> = Vec::new();
+    let mut dead_docs: Vec<(u32, u32, u16)> = Vec::new();
+    let mut hit_budget = false;
+
+    if !dead_upto_done {
+        let rows = catalog::list_dead_upto_page(r, after_dead_upto_sid, batch_lim)?;
+        let fetched = rows.len();
+        let mut stopped_early = false;
+        for row in rows {
+            if input_sids.contains(row.sid) {
+                let next_est = est_bytes.saturating_add(DEAD_UPTO_TUPLE_MAX_JSON_BYTES);
+                if (!dead_upto.is_empty() || !dead_docs.is_empty()) && next_est > max_json_bytes {
+                    stopped_early = true;
+                    hit_budget = true;
+                    break;
+                }
+                est_bytes = next_est;
+                dead_upto.push((row.sid, row.upto_seq));
+            }
+            after_dead_upto_sid = Some(row.sid);
+        }
+        if !stopped_early && fetched < batch_lim {
+            dead_upto_done = true;
+            after_dead_upto_sid = None;
+        }
+    }
+
+    if dead_upto_done && !dead_doc_done && !hit_budget {
+        let rows = catalog::list_dead_doc_page(r, after_dead_doc, batch_lim)?;
+        let fetched = rows.len();
+        let mut stopped_early = false;
+        for row in rows {
+            if input_sids.contains(row.sid) {
+                let next_est = est_bytes.saturating_add(DEAD_DOC_TUPLE_MAX_JSON_BYTES);
+                if (!dead_upto.is_empty() || !dead_docs.is_empty()) && next_est > max_json_bytes {
+                    stopped_early = true;
+                    break;
+                }
+                est_bytes = next_est;
+                dead_docs.push((row.sid, row.seq, row.part));
+            }
+            after_dead_doc = Some((row.sid, row.seq, row.part));
+        }
+        if !stopped_early && fetched < batch_lim {
+            dead_doc_done = true;
+            after_dead_doc = None;
+        }
+    }
+
+    Ok(CompactTombstonesPage {
+        dead_upto,
+        dead_docs,
+        dead_upto_done,
+        next_dead_upto_after: if dead_upto_done { None } else { after_dead_upto_sid },
+        dead_doc_done,
+        next_dead_doc_after: if dead_doc_done { None } else { after_dead_doc },
+    })
+}
+
+/// Computes the union of `sid_bitmap` across the requested `unique_ids`.
+pub fn union_segment_sids(
+    r: &dyn MetaRead,
+    unique_ids: &[String],
+) -> CoreResult<Option<(Vec<IndexSegmentRow>, RoaringBitmap)>> {
+    let rows = catalog::list_index_segments_by_ids(r, unique_ids)?;
+    if rows.len() != unique_ids.len() {
+        return Ok(None);
+    }
+    let mut union = RoaringBitmap::new();
+    for row in &rows {
+        let bm = RoaringBitmap::deserialize_from(&row.sid_bitmap[..])
+            .map_err(|e| CoreError::BadRequest(format!("invalid sid_bitmap for {}: {e}", row.id)))?;
+        union |= bm;
+    }
+    Ok(Some((rows, union)))
+}
+
 /// Stage-1 sans-I/O plan for [`merge_index_segments`] produced by [`plan_compact_splits_tx`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -747,10 +928,25 @@ pub struct CompactSplitsPlan {
     pub lease_id: String,
     pub lease_gen: u64,
     pub unique_ids: Vec<String>,
-    pub inputs: Vec<IndexSegmentRow>,
+    pub inputs: Vec<CompactInputSegment>,
     pub dead_upto: Vec<(u32, u32)>,
     pub dead_docs: Vec<(u32, u32, u16)>,
     pub has_more_groups: bool,
+    #[serde(default)]
+    pub dead_upto_done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_dead_upto_after: Option<u32>,
+    #[serde(default)]
+    pub dead_doc_done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_dead_doc_after: Option<(u32, u32, u16)>,
+}
+
+impl CompactSplitsPlan {
+    #[inline]
+    pub fn tombstones_complete(&self) -> bool {
+        self.dead_upto_done && self.dead_doc_done
+    }
 }
 
 /// Stage-2 sans-I/O outcome for [`merge_index_segments`] produced by [`execute_compact_splits`].
@@ -765,8 +961,10 @@ pub struct CompactSplitsOutcome {
 }
 
 /// Stage 1 (`plan_compact_splits_tx`, pure `MetaTx`, zero `Objects`):
-/// verifies all `input_ids` exist, acquires a `'merge'` lease in `flush_leases`, and snapshots
-/// input `IndexSegmentRow`s + `dead_upto` / `dead_doc` tombstones.
+/// verifies all `input_ids` exist, acquires a `'merge'` lease in `flush_leases`, computes the
+/// `sid_bitmap` union in SQLite/DO, emits compact [`CompactInputSegment`]s (dropping `sid_bitmap`
+/// BLOBs), and loads tombstones filtered to `input_sids` (unfiltered by `gen`) within
+/// `max_tombstone_json_bytes` (or completely when `max_tombstone_json_bytes == usize::MAX`).
 #[allow(clippy::too_many_arguments)]
 pub fn plan_compact_splits_tx(
     tx: &mut dyn MetaTx,
@@ -775,7 +973,8 @@ pub fn plan_compact_splits_tx(
     id_gen: &dyn IdGen,
     input_ids: &[String],
     has_more_groups: bool,
-    max_tombstones: usize,
+    max_tombstone_json_bytes: usize,
+    sql_batch_limit: usize,
 ) -> CoreResult<Option<CompactSplitsPlan>> {
     if input_ids.is_empty() {
         return Ok(None);
@@ -786,9 +985,9 @@ pub fn plan_compact_splits_tx(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    if catalog::count_index_segments_by_ids(tx, &unique_ids)? != unique_ids.len() {
+    let Some((mut input_rows, input_sids)) = union_segment_sids(tx, &unique_ids)? else {
         return Ok(None);
-    }
+    };
     let lease_gen = catalog::get_u64_setting(tx, SETTING_TOMBSTONE_GEN)?.unwrap_or(0);
     let lease_id = id_gen.next_ulid(now_ms);
     let ok = catalog::try_acquire_merge_lease(
@@ -802,24 +1001,63 @@ pub fn plan_compact_splits_tx(
     if !ok {
         return Ok(None);
     }
-    let all_segs = catalog::list_index_segments(tx)?;
-    let wanted: BTreeSet<&str> = unique_ids.iter().map(String::as_str).collect();
-    let mut inputs: Vec<IndexSegmentRow> = all_segs
-        .into_iter()
-        .filter(|s| wanted.contains(s.id.as_str()))
-        .collect();
     // Order newest ULID first so duplicate DocKey dedup always keeps the newest segment.
-    inputs.sort_by(|a, b| b.id.cmp(&a.id));
-    let dead_upto: Vec<(u32, u32)> = catalog::list_dead_upto(tx)?
+    input_rows.sort_by(|a, b| b.id.cmp(&a.id));
+    let inputs: Vec<CompactInputSegment> = input_rows
         .into_iter()
-        .take(max_tombstones)
-        .map(|d| (d.sid, d.upto_seq))
+        .map(|s| CompactInputSegment {
+            id: s.id,
+            docs: s.docs,
+            rules_ver: s.rules_ver,
+        })
         .collect();
-    let dead_docs: Vec<(u32, u32, u16)> = catalog::list_dead_doc(tx)?
-        .into_iter()
-        .take(max_tombstones)
-        .map(|d| (d.sid, d.seq, d.part))
-        .collect();
+
+    let mut dead_upto = Vec::new();
+    let mut dead_docs = Vec::new();
+    let mut dead_upto_done = false;
+    let mut next_dead_upto_after = None;
+    let mut dead_doc_done = false;
+    let mut next_dead_doc_after = None;
+
+    if max_tombstone_json_bytes == usize::MAX {
+        // Native caller: drain all pages in bounded SQL batches with zero silent truncation.
+        while !dead_upto_done || !dead_doc_done {
+            let page = scan_compact_tombstones_page(
+                tx,
+                &input_sids,
+                dead_upto_done,
+                next_dead_upto_after,
+                dead_doc_done,
+                next_dead_doc_after,
+                sql_batch_limit,
+                usize::MAX,
+            )?;
+            dead_upto.extend(page.dead_upto);
+            dead_docs.extend(page.dead_docs);
+            dead_upto_done = page.dead_upto_done;
+            next_dead_upto_after = page.next_dead_upto_after;
+            dead_doc_done = page.dead_doc_done;
+            next_dead_doc_after = page.next_dead_doc_after;
+        }
+    } else {
+        let page = scan_compact_tombstones_page(
+            tx,
+            &input_sids,
+            false,
+            None,
+            false,
+            None,
+            sql_batch_limit,
+            max_tombstone_json_bytes,
+        )?;
+        dead_upto = page.dead_upto;
+        dead_docs = page.dead_docs;
+        dead_upto_done = page.dead_upto_done;
+        next_dead_upto_after = page.next_dead_upto_after;
+        dead_doc_done = page.dead_doc_done;
+        next_dead_doc_after = page.next_dead_doc_after;
+    }
+
     Ok(Some(CompactSplitsPlan {
         lease_id,
         lease_gen,
@@ -828,6 +1066,10 @@ pub fn plan_compact_splits_tx(
         dead_upto,
         dead_docs,
         has_more_groups,
+        dead_upto_done,
+        next_dead_upto_after,
+        dead_doc_done,
+        next_dead_doc_after,
     }))
 }
 
@@ -1424,7 +1666,6 @@ pub fn commit_compact_splits_tx(
                 commit_now,
             )?;
             if !intents_ok {
-                let _ = catalog::delete_flush_lease(tx, &outcome.lease_id);
                 return Err(CoreError::Conflict("merge object_intents expired".into()));
             }
             catalog::delete_index_segments(tx, &outcome.unique_ids)?;
@@ -1479,6 +1720,7 @@ async fn merge_index_segments_inner(
                 input_ids,
                 false,
                 usize::MAX,
+                500,
             )?)
         })
         .map_err(downcast_core_err)?

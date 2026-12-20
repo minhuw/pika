@@ -637,6 +637,9 @@ async fn test_65537_tool_calls_and_many_medium_args_tail_chunks_bound_and_seal()
     assert_eq!(pdx_a.turns[0].tool_calls, 65_537);
 
     // Case B: 200 toolCalls each with 3_500-byte arguments (~700 KB total)
+    // RFC-009 Step 4A.4 caps per-line inline `arguments` at `MAX_PDX_LINE_TOOL_ARGS_BYTES` (256 KiB)
+    // while preserving ALL 200 `PdxToolCall` rows and populating `owner_trace_summaries.tool_summaries`
+    // via zero-DOM `tool_summary_from_json` before clearing excess `arguments = None`.
     let arg_val = "A".repeat(3_500);
     h.ingest_session(
         &prices,
@@ -653,7 +656,25 @@ async fn test_65537_tool_calls_and_many_medium_args_tail_chunks_bound_and_seal()
     let sr_b = h.meta.stream("session:s-200med");
     let pdx_b = h.seal_pdx(sr_b.id).await;
     assert_eq!(pdx_b.tool_calls.len(), 200);
-    assert!(pdx_b.tool_calls[199].arguments.as_deref().unwrap_or("").contains(&arg_val));
+    assert!(pdx_b.tool_calls[0].arguments.as_deref().unwrap_or("").contains(&arg_val));
+    let total_inline_args: usize = pdx_b
+        .tool_calls
+        .iter()
+        .filter_map(|tc| tc.arguments.as_deref().map(str::len))
+        .sum();
+    assert!(
+        total_inline_args <= pika_core::fold::MAX_PDX_LINE_TOOL_ARGS_BYTES,
+        "per-line inline tool args {total_inline_args} exceeded 256 KiB cap"
+    );
+    assert!(pdx_b.tool_calls[199].arguments.is_none());
+    let summary_199 = pdx_b
+        .owner_trace_summaries
+        .tool_summaries
+        .iter()
+        .find(|s| s.call_id == pdx_b.tool_calls[199].call_id)
+        .expect("capped tool call must still populate owner_trace_summaries.tool_summaries");
+    assert_eq!(summary_199.summary_160.len(), 160);
+    assert!(summary_199.summary_160.chars().all(|c| c == 'A'));
 }
 
 #[tokio::test]
