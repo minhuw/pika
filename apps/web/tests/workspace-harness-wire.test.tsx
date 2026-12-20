@@ -461,7 +461,7 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 			return client;
 		};
 		const fakeFetch = defaultWorkspaceFetch((url) => {
-			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.3.0", basePath: "/", features: ["nodes", "relay"] });
+			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", basePath: "/", features: ["nodes", "relay"] });
 			if (url.includes("/api/v1/relay/rooms/")) return jsonResponse({ room: { name: "ws-auth", members: [] }, messages: [] });
 			if (url.includes("/api/v1/relay/")) return jsonResponse({ items: [] });
 			return undefined;

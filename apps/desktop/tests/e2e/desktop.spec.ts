@@ -506,7 +506,7 @@ test("9. Live fetch exclusion hardening (//, case, trailing /, %2f) & authMode=n
 		const auth = req.headers.authorization ?? null;
 		recorded.push({ url, auth });
 		if (url === "/u/alice/api/health") {
-			return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, version: "0.3.0", features: ["nodes", "relay", "agent", "bots"] }));
+			return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, version: "0.4.0", features: ["nodes", "relay", "agent", "bots"] }));
 		}
 		if (url === "/u/alice/api/v1/me") {
 			return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ authenticated: Boolean(auth), passwordRequired: true, authMode: "password" }));
@@ -577,7 +577,7 @@ test("10. WebSocketBridge client-initiated ws.close(1000) & addInitScript pre-po
 	const mockHub = await startInlineHttpServer((req, res) => {
 		const body =
 			req.url === "/u/alice/api/health"
-				? { ok: true, version: "0.3.0", features: ["nodes", "relay", "agent", "bots"] }
+				? { ok: true, version: "0.4.0", features: ["nodes", "relay", "agent", "bots"] }
 				: req.url === "/u/alice/api/v1/me"
 					? { authenticated: true, passwordRequired: false, authMode: "none" }
 					: { items: [] };

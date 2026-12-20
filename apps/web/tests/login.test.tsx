@@ -46,7 +46,7 @@ describe("login", () => {
 		const f = within(form);
 		expect([form.querySelector("svg[data-pika-logo]")?.getAttribute("aria-hidden"), Boolean(f.getByRole("heading", { name: "Sign in to pika" })), Boolean(f.getByText("This server is password protected.")), document.activeElement, (f.getByRole("button", { name: "Continue" }) as HTMLButtonElement).disabled])
 			.toEqual(["true", true, true, f.getByLabelText("Password"), true]);
-		await waitFor(() => expect(document.querySelector("[data-server-version]")?.textContent).toBe("pika 0.3.0 (56b7f44)"));
+		await waitFor(() => expect(document.querySelector("[data-server-version]")?.textContent).toBe("pika 0.4.0 (56b7f44)"));
 		expect(form.contains(document.querySelector("[data-server-version]"))).toBe(false);
 	});
 	it("shows no version line on the login page while health is failing", async () => {

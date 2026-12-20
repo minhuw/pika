@@ -258,9 +258,9 @@ Nodes let you run headless `AgentSession` SDK workers, inspect `BrowserTab` / `D
 - **Behind a proxy:** `/api/node/` must stay open to daemons and needs WebSocket upgrades (see [Reverse proxy](#reverse-proxy)). The browser's socket is under `api/v1/` and stays behind the proxy's login.
 - **Projects:** daemons report checkouts (clones and their worktrees), never projects. Workspace groups them into projects by a key the server computes with memory's rules (`POST api/v1/workspace/project-keys`): checkouts of one repository URL, on any node, are one project with the same key as its memory scope; a checkout without a remote is its own project per node (`local:<name>@node:<node id>`). The project names, collapsed states, and publication flags you set are stored on the server (`api/v1/workspace/projects` and `api/v1/settings/publishing`, backed by the unified `projects` SQLite table), so every browser shows them; `pika reindex` leaves them alone.
 
-### Upgrading to `0.3.0` (clean-slate baseline)
+### Upgrading to `0.4.0` (clean-slate baseline)
 
-- **Clean-slate baseline:** `v0.3.0` (`BUILD_NUMBER = 3`, SQLite `PRAGMA user_version = 1`) removes pre-`0.2` / v1–v26 legacy migration tooling (`pika migrate-v2`, `pika node adopt-device`, `published_project_conflicts`, legacy `deck_projects` / `workspace_projects` consolidated into `projects`, `/api/v1/deck/*`, legacy short-name project deletion, WS v1 server-ping, and `RelayBrowser`) and consolidates routes into four namespaces (`/api/v1/*`, `/api/node/*`, `/api/public/*`, `/auth/*`). Upgrade Server, Web, Desktop, and `pika-node` together to `0.3.0+`; see [`COMPATIBILITY.md`](../../COMPATIBILITY.md).
+- **Clean-slate baseline:** `v0.4.0` (`BUILD_NUMBER = 4`, SQLite `settings.schema_version = 1` / `PRAGMA user_version = 1`) moves structured HTTP error fields into canonical `ApiError.details`, enforces strict raw-query validation on JSON API routes, and removes `TerminalInfo.unread` / `pane.unread` / `pane.seen`, while preserving all existing R2/local object data and SQLite databases untouched. Upgrade Server, Web, Desktop, and `pika-node` together to `0.4.0+`; see [`COMPATIBILITY.md`](../../COMPATIBILITY.md) and [`docs/rfcs/RFC-009.md`](../../docs/rfcs/RFC-009.md) §7.
 - **Two-token auth & node enrollment:** Unified `nodes` (`pkn_`) and `owner_tokens` (`pko_`) power all node, ingest, relay, and desktop connections. Enroll machines with `pika-node join <url>` (using a Join Ticket from **Settings → Nodes**) or `pika node create <name>`.
 - **Telemetry & bounded memory:** Zero-timer `telemetry_hourly` and `telemetry_anomalies` tables, `GET /api/v1/telemetry?days=7|30|90`, `PUT /api/node/ingest/stage-line` (`<= 32 MiB`) alongside `8 MiB` `/api/node/ingest/batch`, `POST /api/v1/rtc/ice-servers`, and optional `workers/pika-tail` (`POST /__internal/tail-ingest`).
 
@@ -408,7 +408,7 @@ Instead of `password set`, mount the password as a file, such as a Docker or Com
 
 To upgrade, `docker pull` the tag and recreate the container with the same volume; the server migrates the database when it opens it. Coming from 0.1, read [Upgrading from 0.1](#upgrading-from-01) first.
 
-The bottom right corner of the UI shows the version and commit the server runs, such as `pika 0.3.0 (a1b2c3d)`; `docker exec pika pika --version` and `curl …/api/health` say the same. `edge` keeps the version of the last release, so compare the commit with the latest one on `main` to tell whether it is up to date.
+The bottom right corner of the UI shows the version and commit the server runs, such as `pika 0.4.0 (a1b2c3d)`; `docker exec pika pika --version` and `curl …/api/health` say the same. `edge` keeps the version of the last release, so compare the commit with the latest one on `main` to tell whether it is up to date.
 
 ### Building it yourself
 

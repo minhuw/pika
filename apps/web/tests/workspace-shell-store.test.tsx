@@ -55,7 +55,7 @@ function makeDialogsProps(
 		permission: "default",
 		requestPermission: vi.fn(),
 		rendererFallback: undefined,
-		healthVersion: "0.3.0",
+		healthVersion: "0.4.0",
 		healthRevision: "abc1234",
 		navigate: vi.fn(),
 		signOut: undefined,
@@ -368,7 +368,7 @@ describe("WorkspaceShellStore dual-mount isolation", () => {
 		} as unknown as NodesClient;
 		const fetchImpl = (async (input: RequestInfo | URL) => {
 			const url = String(input);
-			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.3.0", basePath: "/", features: ["nodes"] });
+			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", basePath: "/", features: ["nodes"] });
 			return jsonResponse({ items: [], bots: [], keys: [] });
 		}) as typeof fetch;
 

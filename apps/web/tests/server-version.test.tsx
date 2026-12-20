@@ -14,11 +14,11 @@ describe("server version", () => {
 		renderApp("/", createFakeServer({ revision: "56b7f44" }).fetch);
 		const line = await versionLine();
 		expect([line.textContent, line.title, screen.getByRole("contentinfo").previousElementSibling?.tagName, screen.getByRole("banner").querySelector("[data-server-version]")])
-			.toEqual(["pika 0.3.0 (56b7f44)", "pika 0.3.0, built from commit 56b7f44", "MAIN", null]);
+			.toEqual(["pika 0.4.0 (56b7f44)", "pika 0.4.0, built from commit 56b7f44", "MAIN", null]);
 	});
 	it("shows only the version when the server's build recorded no commit", async () => {
 		renderApp("/", createFakeServer({}).fetch);
-		expect((await versionLine()).textContent).toBe("pika 0.3.0");
+		expect((await versionLine()).textContent).toBe("pika 0.4.0");
 	});
 	it("shows nothing while health is failing", async () => {
 		const server = createFakeServer({ revision: "56b7f44" });

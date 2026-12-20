@@ -91,7 +91,7 @@ The server reads TTL and heartbeat from internal configuration so tests can shor
 
 - `PIKA_RELAY` = `on` (default) | `off`. When off, every relay route answers 404 `{ error: "relay_disabled" }` and the WebSocket upgrade is refused with that response.
 - `GET {base}/api/health` gains `features: string[]`, containing `"relay"` when relay is on. Older servers have no `features`; the extension treats that as "no relay".
-- Version 0.3.0.
+- Version 0.4.0.
 
 ### Unified Node WebSocket Framing & Error Semantics (`GET {base}/api/node/ws`)
 

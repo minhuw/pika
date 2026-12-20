@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "edge-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64ct",
@@ -734,7 +734,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pika-backend"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "pika-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64ct",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "pika-edge"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "edge-store",

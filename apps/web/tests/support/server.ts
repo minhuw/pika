@@ -515,7 +515,7 @@ export function createFakeServer({
 				state.healthFailures -= 1;
 				return json(503, { error: "unavailable" });
 			}
-			const health = { ok: true, version: "0.3.0", basePath: base, features, ...(revision ? { revision } : {}) };
+			const health = { ok: true, version: "0.4.0", basePath: base, features, ...(revision ? { revision } : {}) };
 			return json(200, health);
 		}
 		if (!url.pathname.startsWith(prefix)) return json(404, { error: "not found" });
